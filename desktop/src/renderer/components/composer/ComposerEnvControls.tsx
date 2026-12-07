@@ -8,7 +8,7 @@ import {
   Trash2
 } from "lucide-react";
 import { getDesktopClient } from "../../lib/client";
-import { translate } from "../../lib/i18n";
+import { useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import {
   NerdFolderIcon,
@@ -39,7 +39,7 @@ export const ComposerEnvPopovers: React.FC<{
   const refreshGit = useDesktopStore((s) => s.refreshGit);
   const removeWorktree = useDesktopStore((s) => s.removeWorktree);
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [pathDraft, setPathDraft] = useState(cwd);
   const [wtBranch, setWtBranch] = useState("");
   const [wtIncludeSync, setWtIncludeSync] = useState(true);
@@ -64,11 +64,7 @@ export const ComposerEnvPopovers: React.FC<{
       });
       setWtBranch("");
       if (res.copiedIncludes.length > 0) {
-        setWtResultNote(
-          isZh
-            ? `已同步 ${res.copiedIncludes.join(", ")}`
-            : `Synced ${res.copiedIncludes.join(", ")}`
-        );
+        setWtResultNote(t("ccs.composer.syncedIncludes", { items: res.copiedIncludes.join(", ") }));
       }
       if (res.path) {
         await switchWorkspace(res.path);
@@ -93,7 +89,7 @@ export const ComposerEnvPopovers: React.FC<{
           style={{ boxShadow: "var(--shadow-popover)" }}
         >
           <div className="mb-1 px-2 py-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-            {isZh ? "运行环境" : "Execution Environment"}
+            {t("ccs.composer.execEnvHeader")}
           </div>
 
           <button
@@ -113,7 +109,7 @@ export const ComposerEnvPopovers: React.FC<{
               <div>
                 <div className="text-[12px] font-medium text-[var(--text-primary)]">Local</div>
                 <div className="text-[10.5px] text-[var(--text-muted)]">
-                  {isZh ? "本机 Rust 原生引擎与沙箱" : "Local workspace & Rust engine"}
+                  {t("ccs.composer.localEnvDesc")}
                 </div>
               </div>
             </div>
@@ -141,9 +137,7 @@ export const ComposerEnvPopovers: React.FC<{
                   Cloud (Managed/Self-hosted)
                 </div>
                 <div className="text-[10.5px] text-[var(--text-muted)]">
-                  {isZh
-                    ? "托管容器 / 远端 Equaxis 节点"
-                    : "Managed or self-hosted Equaxis runner"}
+                  {t("ccs.composer.cloudEnvDesc")}
                 </div>
               </div>
             </div>
@@ -161,7 +155,8 @@ export const ComposerEnvPopovers: React.FC<{
                 type="button"
                 onClick={() => void refreshSshHosts()}
                 className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                title={translate(locale, "settingsSshRefresh")}
+                aria-label={t("settingsSshRefresh")}
+                title={t("settingsSshRefresh")}
               >
                 <RefreshCw className="h-3 w-3" />
               </button>
@@ -169,7 +164,7 @@ export const ComposerEnvPopovers: React.FC<{
 
             {sshHosts.length === 0 ? (
               <div className="px-2 py-1.5 text-[11px] text-[var(--text-muted)]">
-                {translate(locale, "settingsSshEmpty")}
+                {t("settingsSshEmpty")}
               </div>
             ) : (
               <div className="max-h-36 space-y-0.5 overflow-y-auto">
@@ -221,7 +216,7 @@ export const ComposerEnvPopovers: React.FC<{
         >
           <div className="mb-2 flex items-center justify-between">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              {translate(locale, "switchWorkspace")}
+              {t("switchWorkspace")}
             </span>
             <button
               type="button"
@@ -232,7 +227,7 @@ export const ComposerEnvPopovers: React.FC<{
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50"
             >
               <NerdFolderIcon open className="h-3 w-3 text-[var(--accent-primary)]" />
-              {translate(locale, "pickDirectory")}
+              {t("pickDirectory")}
             </button>
           </div>
 
@@ -248,21 +243,21 @@ export const ComposerEnvPopovers: React.FC<{
             <input
               value={pathDraft}
               onChange={(e) => setPathDraft(e.target.value)}
-              placeholder={translate(locale, "enterPathPlaceholder")}
+              placeholder={t("enterPathPlaceholder")}
               className="h-8 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
             <button
               type="submit"
               className="h-8 rounded-lg bg-[var(--accent-primary)] px-3 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
             >
-              {translate(locale, "applyPath")}
+              {t("applyPath")}
             </button>
           </form>
 
           {recentWorkspaces.length > 0 && (
             <div className="mt-3">
               <div className="mb-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-                {translate(locale, "recentWorkspaces")}
+                {t("recentWorkspaces")}
               </div>
               <div className="max-h-40 space-y-0.5 overflow-y-auto">
                 {recentWorkspaces.map((item) => (
@@ -302,15 +297,13 @@ export const ComposerEnvPopovers: React.FC<{
           >
             <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]">
               <NerdGitWorktreeIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>
-                {isZh ? "创建新分支隔离 Worktree" : "Create isolated branch worktree"}
-              </span>
+              <span>{t("ccs.composer.createWorktreeTitle")}</span>
             </div>
             <div className="flex items-center gap-1.5">
               <input
                 value={wtBranch}
                 onChange={(e) => setWtBranch(e.target.value)}
-                placeholder={translate(locale, "branchNamePlaceholder")}
+                placeholder={t("branchNamePlaceholder")}
                 className="h-7 min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
               />
               <button
@@ -318,7 +311,7 @@ export const ComposerEnvPopovers: React.FC<{
                 disabled={creatingWt || !wtBranch.trim() || !cwd}
                 className="h-7 shrink-0 rounded-lg bg-[var(--accent-primary)] px-2.5 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
               >
-                {creatingWt ? "..." : translate(locale, "createBtn")}
+                {creatingWt ? "..." : t("createBtn")}
               </button>
             </div>
             <label className="mt-2 flex cursor-pointer items-center gap-1.5 text-[10.5px] text-[var(--text-secondary)]">
@@ -328,11 +321,7 @@ export const ComposerEnvPopovers: React.FC<{
                 onChange={(e) => setWtIncludeSync(e.target.checked)}
                 className="accent-[var(--accent-primary)]"
               />
-              <span>
-                {isZh
-                  ? "自动按 .worktreeinclude 同步 .env 等忽略文件"
-                  : "Auto-sync .env via .worktreeinclude"}
-              </span>
+              <span>{t("ccs.composer.syncIncludesLabel")}</span>
             </label>
             {wtResultNote && (
               <div className="mt-1.5 text-[10.5px] text-[var(--accent-primary)]">{wtResultNote}</div>
@@ -341,13 +330,13 @@ export const ComposerEnvPopovers: React.FC<{
 
           <div className="mb-1 flex items-center justify-between px-1">
             <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              {translate(locale, "worktreesTitle")} ({worktrees.length})
+              {t("worktreesTitle")} ({worktrees.length})
             </span>
           </div>
 
           {worktrees.length === 0 ? (
             <div className="px-2 py-2 text-[11px] text-[var(--text-muted)]">
-              {translate(locale, "noWorktrees")}
+              {t("noWorktrees")}
             </div>
           ) : (
             <div className="max-h-44 space-y-1 overflow-y-auto">
@@ -372,7 +361,7 @@ export const ComposerEnvPopovers: React.FC<{
                     >
                       <span
                         title={
-                          wt.dirty ? translate(locale, "dirty") : translate(locale, "clean")
+                          wt.dirty ? t("dirty") : t("clean")
                         }
                         className={`h-2 w-2 shrink-0 rounded-full ${
                           wt.dirty ? "bg-[var(--status-warn)]" : "bg-[var(--status-ok)]"
@@ -383,7 +372,7 @@ export const ComposerEnvPopovers: React.FC<{
                       </span>
                       {wt.isMain && (
                         <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[9.5px] text-[var(--text-muted)]">
-                          {translate(locale, "mainWorktree")}
+                          {t("mainWorktree")}
                         </span>
                       )}
                       {wt.changedCount > 0 && (
@@ -397,7 +386,8 @@ export const ComposerEnvPopovers: React.FC<{
                       <button
                         type="button"
                         onClick={() => void removeWorktree(wt.path, wt.dirty)}
-                        title={translate(locale, "removeWorktree")}
+                        aria-label={t("removeWorktree")}
+                        title={t("removeWorktree")}
                         className="rounded p-1 text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] group-hover:opacity-100"
                       >
                         <Trash2 className="h-3 w-3" />
@@ -424,12 +414,12 @@ export const ComposerEnvBar: React.FC<{
   const gitStatus = useDesktopStore((s) => s.gitStatus);
   const executionEnv = useDesktopStore((s) => s.executionEnv);
   const selectedSshHost = useDesktopStore((s) => s.selectedSshHost);
-  const isZh = locale === "zh";
+  const t = useT(locale);
 
   if (!showEnvBar) return <div />;
 
   const folderName = cwd ? cwd.split(/[/\\]/).filter(Boolean).pop() ?? cwd : "Workspace";
-  const branchLabel = gitStatus?.isRepo ? gitStatus.branch || "HEAD" : isZh ? "非 Git" : "No Git";
+  const branchLabel = gitStatus?.isRepo ? gitStatus.branch || "HEAD" : t("ccs.composer.noGit");
   const envLabel =
     executionEnv === "cloud"
       ? "Cloud"
@@ -459,7 +449,7 @@ export const ComposerEnvBar: React.FC<{
       <button
         type="button"
         onClick={() => onToggleMenu("dir")}
-        title={cwd || translate(locale, "switchWorkspace")}
+        title={cwd || t("switchWorkspace")}
         className="inline-flex h-6 max-w-[180px] items-center gap-1 rounded-md px-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       >
         <NerdFolderIcon className="h-3 w-3" useSemanticColor={false} />
@@ -477,7 +467,7 @@ export const ComposerEnvBar: React.FC<{
         <span className="truncate font-mono text-[11px]">{branchLabel}</span>
         {gitStatus?.dirty && (
           <span
-            title={translate(locale, "dirty")}
+            title={t("dirty")}
             className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-warn)]"
           />
         )}

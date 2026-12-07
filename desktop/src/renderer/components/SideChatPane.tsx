@@ -175,6 +175,7 @@ export const SideChatPane: React.FC = () => {
             type="button"
             disabled={!draft.trim() || sideChatLoading}
             onClick={() => void handleSubmit()}
+            aria-label={locale === "zh" ? "发送提问" : "Send message"}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-35"
           >
             <ArrowUp className="h-3.5 w-3.5" />

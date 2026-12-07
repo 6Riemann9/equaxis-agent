@@ -255,7 +255,7 @@ export class AcpAdapter implements AgentBackend {
       try {
         listener(event);
       } catch {
-        // 单个订阅方异常不影响其他监听者
+        // catch-ok: 隔离单个事件订阅方回调异常，避免影响其他监听者
       }
     }
   }
@@ -265,7 +265,7 @@ export class AcpAdapter implements AgentBackend {
       try {
         listener(info);
       } catch {
-        // 忽略退出监听器异常
+        // catch-ok: 隔离退出监听器回调异常，避免阻断后续清理
       }
     }
   }
@@ -534,7 +534,7 @@ export class AcpAdapter implements AgentBackend {
         child.stdin.end();
       }
     } catch {
-      // ignore
+      // catch-ok: 停止后端时 stdin 可能已提前关闭
     }
 
     if (child.exitCode === null && child.signalCode === null) {
@@ -553,7 +553,7 @@ export class AcpAdapter implements AgentBackend {
       child.stdout.destroy();
       child.stderr.destroy();
     } catch {
-      // ignore
+      // catch-ok: 销毁子进程 stdio 流句柄时可能已被回收
     }
 
     if (child.exitCode === null && child.signalCode === null && pid) {
@@ -862,7 +862,7 @@ export class AcpAdapter implements AgentBackend {
       try {
         this.writeJsonLine({ jsonrpc: "2.0", id, result: {} });
       } catch {
-        // ignore
+        // catch-ok: 回写 ping 响应时传输通道可能已随进程退出关闭
       }
       return;
     }
@@ -925,7 +925,7 @@ export class AcpAdapter implements AgentBackend {
             result: { outcome: { outcome: "cancelled" } }
           });
         } catch {
-          // ignore
+          // catch-ok: 权限超时取消回写时通道可能已关闭
         }
         this.emit({
           sessionId: this.sessionId,
@@ -968,7 +968,7 @@ export class AcpAdapter implements AgentBackend {
         error: { code: -32601, message: `Unsupported ACP client method: ${method}` }
       });
     } catch {
-      // ignore
+      // catch-ok: 回写未支持方法错误响应时通道可能已关闭
     }
   }
 

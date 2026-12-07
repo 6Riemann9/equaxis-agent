@@ -235,10 +235,15 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {
             Ok(None) => {
                 if start.elapsed() >= GIT_CMD_TIMEOUT {
                     let _ = child.kill();
-                    let _ = child.wait().map_err(|e| format!("git {:?} timed out: {}", args, e))?;
+                    let _ = child
+                        .wait()
+                        .map_err(|e| format!("git {:?} timed out: {}", args, e))?;
                     let _ = out_handle.join();
                     let _ = err_handle.join();
-                    return Err(format!("git {:?} timed out after {:?}", args, GIT_CMD_TIMEOUT));
+                    return Err(format!(
+                        "git {:?} timed out after {:?}",
+                        args, GIT_CMD_TIMEOUT
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -310,11 +315,16 @@ fn run_git_with_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Output,
             Ok(None) => {
                 if start.elapsed() >= GIT_CMD_TIMEOUT {
                     let _ = child.kill();
-                    let _ = child.wait().map_err(|e| format!("git {:?} timed out: {}", args, e))?;
+                    let _ = child
+                        .wait()
+                        .map_err(|e| format!("git {:?} timed out: {}", args, e))?;
                     let _ = in_handle.join();
                     let _ = out_handle.join();
                     let _ = err_handle.join();
-                    return Err(format!("git {:?} timed out after {:?}", args, GIT_CMD_TIMEOUT));
+                    return Err(format!(
+                        "git {:?} timed out after {:?}",
+                        args, GIT_CMD_TIMEOUT
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1119,10 +1129,8 @@ fn worktree_dirty_count(wt_path: &Path) -> (bool, usize) {
         }
         count += 1;
         // Rename/copy entries (`R ` or `C `) have an extra NUL-separated orig path.
-        if tok.len() >= 2 && (tok[0] == b'R' || tok[0] == b'C') {
-            if i < tokens.len() {
-                i += 1;
-            }
+        if tok.len() >= 2 && (tok[0] == b'R' || tok[0] == b'C') && i < tokens.len() {
+            i += 1;
         }
     }
     (count > 0, count)
@@ -1212,10 +1220,7 @@ pub fn git_worktrees(params: GitCwdParams) -> Result<Vec<GitWorktreeInfo>, Strin
         } else if let Some(h) = line.strip_prefix("HEAD ") {
             cur_head = h.to_string();
         } else if let Some(b) = line.strip_prefix("branch ") {
-            cur_branch = b
-                .strip_prefix("refs/heads/")
-                .unwrap_or(b)
-                .to_string();
+            cur_branch = b.strip_prefix("refs/heads/").unwrap_or(b).to_string();
         } else if line == "detached" {
             cur_branch = "(detached)".to_string();
         } else if line == "bare" {
@@ -1451,8 +1456,10 @@ fn extract_single_hunk_patch(
         return Err("No diff hunks available for this file".to_string());
     }
 
+    type RawHunkEntry = (Vec<u8>, (usize, usize, usize, usize));
+
     let mut header_bytes: Vec<u8> = Vec::new();
-    let mut hunks: Vec<(Vec<u8>, (usize, usize, usize, usize))> = Vec::new();
+    let mut hunks: Vec<RawHunkEntry> = Vec::new();
     let mut seen_hunk = false;
 
     for line in raw_diff.split_inclusive(|&b| b == b'\n') {
@@ -1485,9 +1492,13 @@ fn extract_single_hunk_patch(
         return Err("No diff hunks found in file diff".to_string());
     }
 
-    let (target_hunk, (old_start, _, new_start, _)) = hunks
-        .get(hunk_index)
-        .ok_or_else(|| format!("Hunk index {} is out of range ({} hunks)", hunk_index, hunks.len()))?;
+    let (target_hunk, (old_start, _, new_start, _)) = hunks.get(hunk_index).ok_or_else(|| {
+        format!(
+            "Hunk index {} is out of range ({} hunks)",
+            hunk_index,
+            hunks.len()
+        )
+    })?;
 
     if let Some(exp_old) = expected_old_start {
         if *old_start != exp_old {
@@ -1509,7 +1520,11 @@ fn extract_single_hunk_patch(
     Ok(patch)
 }
 
-fn run_git_apply_reverse(repo_root: &Path, extra_flag: Option<&str>, patch: &[u8]) -> Result<(), String> {
+fn run_git_apply_reverse(
+    repo_root: &Path,
+    extra_flag: Option<&str>,
+    patch: &[u8],
+) -> Result<(), String> {
     let mut args = vec!["apply", "--reverse", "--whitespace=nowarn"];
     if let Some(flag) = extra_flag {
         args.push(flag);
@@ -1538,14 +1553,23 @@ pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !has_head {
-        return Err("Hunk-level discard is only supported for modified tracked text files".to_string());
+        return Err(
+            "Hunk-level discard is only supported for modified tracked text files".to_string(),
+        );
     }
 
-    let tracked_out = run_git(&canon_cwd, &["ls-tree", "-r", "--name-only", "HEAD", "--", &rel_slash])?;
+    let tracked_out = run_git(
+        &canon_cwd,
+        &["ls-tree", "-r", "--name-only", "HEAD", "--", &rel_slash],
+    )?;
     if !tracked_out.status.success()
-        || String::from_utf8_lossy(&tracked_out.stdout).trim().is_empty()
+        || String::from_utf8_lossy(&tracked_out.stdout)
+            .trim()
+            .is_empty()
     {
-        return Err("Hunk-level discard is only supported for modified tracked text files".to_string());
+        return Err(
+            "Hunk-level discard is only supported for modified tracked text files".to_string(),
+        );
     }
 
     let mut diff_args: Vec<&str> = vec!["diff", "--unified=3", "--no-color", "--no-ext-diff"];
@@ -1570,9 +1594,12 @@ pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String
         Some(true) => run_git_apply_reverse(&repo_root, Some("--cached"), &patch)?,
         Some(false) => run_git_apply_reverse(&repo_root, None, &patch)?,
         None => {
-            let has_staged = run_git(&canon_cwd, &["diff", "--cached", "--quiet", "--", &rel_slash])
-                .map(|o| !o.status.success())
-                .unwrap_or(false);
+            let has_staged = run_git(
+                &canon_cwd,
+                &["diff", "--cached", "--quiet", "--", &rel_slash],
+            )
+            .map(|o| !o.status.success())
+            .unwrap_or(false);
             if has_staged {
                 if run_git_apply_reverse(&repo_root, Some("--index"), &patch).is_err() {
                     run_git_apply_reverse(&repo_root, None, &patch)?;
@@ -1844,7 +1871,10 @@ diff --git a/single.txt b/single.txt
         })
         .unwrap_err();
         assert!(stale_err.contains("no longer matches"));
-        assert_eq!(fs::read_to_string(repo.join("multi.txt")).unwrap(), modified);
+        assert_eq!(
+            fs::read_to_string(repo.join("multi.txt")).unwrap(),
+            modified
+        );
 
         // Revert only hunk 1; hunk 0 must remain untouched
         git_discard_hunk(GitDiscardHunkParams {
@@ -1878,7 +1908,10 @@ diff --git a/single.txt b/single.txt
             staged: None,
         })
         .unwrap();
-        assert_eq!(fs::read_to_string(repo.join("multi.txt")).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(repo.join("multi.txt")).unwrap(),
+            original
+        );
         assert!(!git_status(GitCwdParams { cwd: cwd_str }).unwrap().dirty);
     }
 
@@ -1928,7 +1961,10 @@ diff --git a/single.txt b/single.txt
         assert!(raw_after.contains("row 1 staged\r\n"));
         assert!(raw_after.contains("row 25\r\n"));
         assert!(!raw_after.contains("row 25 staged"));
-        assert_eq!(raw_after.matches('\r').count(), raw_after.matches('\n').count());
+        assert_eq!(
+            raw_after.matches('\r').count(),
+            raw_after.matches('\n').count()
+        );
 
         // Reject traversal & untracked file
         let trav = git_discard_hunk(GitDiscardHunkParams {
@@ -1983,7 +2019,10 @@ diff --git a/single.txt b/single.txt
 
         let mut created_paths = Vec::with_capacity(5);
         for h in handles {
-            let res = h.join().unwrap().expect("concurrent git_worktree_create must succeed");
+            let res = h
+                .join()
+                .unwrap()
+                .expect("concurrent git_worktree_create must succeed");
             assert!(res.ok);
             created_paths.push(res.path);
         }
@@ -2004,7 +2043,10 @@ diff --git a/single.txt b/single.txt
             })
             .collect();
         for h in rm_handles {
-            let res = h.join().unwrap().expect("concurrent git_worktree_remove must succeed");
+            let res = h
+                .join()
+                .unwrap()
+                .expect("concurrent git_worktree_remove must succeed");
             assert!(res.ok);
         }
 

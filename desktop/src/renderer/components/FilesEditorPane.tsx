@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import type { FileTreeNode } from "@shared/protocol";
 import { isHtmlFilePath } from "../lib/chat-file-links";
-import { translate } from "../lib/i18n";
+import { useT } from "../lib/i18n";
 import {
   ensureHighlighterReady,
   highlightCodeToHtmlSync,
@@ -165,7 +165,7 @@ export const FilesEditorPane: React.FC = () => {
   const setCommandPaletteOpen = useDesktopStore((s) => s.setCommandPaletteOpen);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [treeFilter, setTreeFilter] = useState("");
   const [showFileTree, setShowFileTree] = useState(true);
   const [fileTreePos, setFileTreePos] = useState<FileTreePosition>("auto");
@@ -351,12 +351,13 @@ export const FilesEditorPane: React.FC = () => {
     >
       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-2.5 py-2">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-          {translate(locale, "filesTitle")}
+          {t("filesTitle")}
         </span>
         <button
           type="button"
           onClick={() => void refreshFileTree()}
-          title={translate(locale, "refreshTree")}
+          aria-label={t("refreshTree")}
+          title={t("refreshTree")}
           className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
           <RefreshCw className={`h-3 w-3 ${treeLoading ? "animate-spin" : ""}`} />
@@ -369,7 +370,7 @@ export const FilesEditorPane: React.FC = () => {
           <input
             value={treeFilter}
             onChange={(e) => setTreeFilter(e.target.value)}
-            placeholder={isZh ? "筛选文件..." : "Filter files..."}
+            placeholder={t("ccs.files.filterPlaceholder")}
             className="min-w-0 flex-1 bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
           />
         </div>
@@ -378,7 +379,7 @@ export const FilesEditorPane: React.FC = () => {
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
         {filteredTree.length === 0 ? (
           <div className="px-2 py-4 text-center text-[11px] text-[var(--text-muted)]">
-            {translate(locale, "emptyTree")}
+            {t("emptyTree")}
           </div>
         ) : (
           filteredTree.map((node) => (
@@ -412,17 +413,17 @@ export const FilesEditorPane: React.FC = () => {
               {isDirty && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)]" />
-                  {autoSave ? (isZh ? "自动保存中" : "Auto-saving") : isZh ? "未保存" : "Unsaved"}
+                  {autoSave ? t("ccs.files.autoSaving") : t("ccs.files.unsaved")}
                 </span>
               )}
               <span className="hidden tabular-nums font-mono text-[10px] text-[var(--text-muted)] md:inline">
                 {inferLanguageFromPath(currentRelPath)} · {lineCount}{" "}
-                {translate(locale, "fileLines")} · {draftSizeKb} KB
+                {t("fileLines")} · {draftSizeKb} KB
               </span>
             </>
           ) : (
             <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-              {isZh ? "工作区文件" : "Workspace files"}
+              {t("ccs.files.workspaceFiles")}
             </span>
           )}
         </div>
@@ -436,7 +437,7 @@ export const FilesEditorPane: React.FC = () => {
                 className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50"
               >
                 <AtSign className="h-3 w-3 text-[var(--accent-primary)]" />
-                <span>{translate(locale, "fileInsertRef")}</span>
+                <span>{t("fileInsertRef")}</span>
               </button>
 
               {isCurrentHtml && (
@@ -444,11 +445,11 @@ export const FilesEditorPane: React.FC = () => {
                   type="button"
                   data-testid="files-preview-html-btn"
                   onClick={() => void handlePreviewHtml()}
-                  title={isZh ? "在 Preview 中预览此 HTML 页面" : "Preview this HTML file"}
+                  title={t("ccs.files.previewHtmlTitle")}
                   className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
                 >
                   <NerdPreviewGlobeIcon className="h-3 w-3" />
-                  <span>{isZh ? "预览" : "Preview"}</span>
+                  <span>{t("ccs.files.previewBtn")}</span>
                 </button>
               )}
 
@@ -462,12 +463,12 @@ export const FilesEditorPane: React.FC = () => {
                 {justSaved ? (
                   <>
                     <Check className="h-3 w-3" />
-                    <span>{isZh ? "已保存" : "Saved"}</span>
+                    <span>{t("ccs.files.saved")}</span>
                   </>
                 ) : (
                   <>
                     <Save className="h-3 w-3" />
-                    <span>{editorSaving ? (isZh ? "保存中" : "Saving") : isZh ? "保存" : "Save"}</span>
+                    <span>{editorSaving ? t("ccs.files.saving") : t("ccs.files.save")}</span>
                   </>
                 )}
               </button>
@@ -477,7 +478,8 @@ export const FilesEditorPane: React.FC = () => {
           <button
             type="button"
             onClick={() => setCollapseEpoch((c) => c + 1)}
-            title={isZh ? "折叠全部文件夹" : "Collapse all folders"}
+            aria-label={t("a11y.collapseAllFolders")}
+            title={t("a11y.collapseAllFolders")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <ChevronsDownUp className="h-3.5 w-3.5" />
@@ -486,7 +488,8 @@ export const FilesEditorPane: React.FC = () => {
           <button
             type="button"
             onClick={() => setShowFileTree((v) => !v)}
-            title={isZh ? "显隐文件树" : "Show file tree"}
+            aria-label={t("a11y.showFileTree")}
+            title={t("a11y.showFileTree")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               showFileTree
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -502,7 +505,8 @@ export const FilesEditorPane: React.FC = () => {
             onClick={() => setMenuOpen((v) => !v)}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            title={isZh ? "更多文件与编辑器选项" : "More editor options"}
+            aria-label={t("a11y.moreEditorOptions")}
+            title={t("a11y.moreEditorOptions")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
               menuOpen
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
@@ -515,7 +519,7 @@ export const FilesEditorPane: React.FC = () => {
           {menuOpen && (
             <div
               role="menu"
-              aria-label={isZh ? "Files 选项" : "Files options"}
+              aria-label={t("ccs.files.optionsAria")}
               className="absolute right-0 top-full z-50 mt-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
               style={{ boxShadow: "var(--shadow-popover)" }}
             >
@@ -528,7 +532,7 @@ export const FilesEditorPane: React.FC = () => {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "跳转到文件或搜索" : "Go to file or search"}</span>
+                <span>{t("ccs.files.gotoFile")}</span>
                 <kbd className="font-mono text-[10.5px] text-[var(--text-muted)]">Ctrl+K</kbd>
               </button>
 
@@ -541,7 +545,7 @@ export const FilesEditorPane: React.FC = () => {
                 onClick={() => setShowFileTree((v) => !v)}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "显示文件树" : "Show file tree"}</span>
+                <span>{t("ccs.files.showFileTree")}</span>
                 {showFileTree && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
               </button>
 
@@ -551,19 +555,13 @@ export const FilesEditorPane: React.FC = () => {
                 onClick={cycleTreePos}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "文件树位置" : "File tree position"}</span>
+                <span>{t("ccs.files.treePosition")}</span>
                 <span className="font-mono text-[11px] capitalize text-[var(--text-muted)]">
                   {fileTreePos === "auto"
-                    ? isZh
-                      ? "自动"
-                      : "Automatic"
+                    ? t("ccs.files.posAuto")
                     : fileTreePos === "left"
-                      ? isZh
-                        ? "左侧"
-                        : "Left"
-                      : isZh
-                        ? "右侧"
-                        : "Right"}
+                      ? t("ccs.files.posLeft")
+                      : t("ccs.files.posRight")}
                 </span>
               </button>
 
@@ -576,7 +574,7 @@ export const FilesEditorPane: React.FC = () => {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "折叠全部文件夹" : "Collapse all folders"}</span>
+                <span>{t("ccs.files.collapseAll")}</span>
                 <ChevronsDownUp className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               </button>
 
@@ -589,7 +587,7 @@ export const FilesEditorPane: React.FC = () => {
                 onClick={() => setWordWrap((v) => !v)}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "自动换行" : "Word wrap"}</span>
+                <span>{t("ccs.files.wordWrap")}</span>
                 {wordWrap && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
               </button>
 
@@ -600,7 +598,7 @@ export const FilesEditorPane: React.FC = () => {
                 onClick={() => setAutoSave((v) => !v)}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "自动保存" : "Auto save"}</span>
+                <span>{t("ccs.files.autoSave")}</span>
                 {autoSave && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
               </button>
 
@@ -610,9 +608,9 @@ export const FilesEditorPane: React.FC = () => {
                 onClick={() => setTabSize((s) => (s === 2 ? 4 : 2))}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "缩进宽度" : "Tab size"}</span>
+                <span>{t("ccs.files.tabSize")}</span>
                 <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                  {tabSize} {isZh ? "空格" : "spaces"}
+                  {tabSize} {t("ccs.files.spacesUnit")}
                 </span>
               </button>
 
@@ -627,7 +625,7 @@ export const FilesEditorPane: React.FC = () => {
                 }}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <span>{isZh ? "更多代码设置" : "More settings"}</span>
+                <span>{t("ccs.files.moreSettings")}</span>
                 <NerdChevronIcon direction="right" className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               </button>
             </div>
@@ -650,12 +648,10 @@ export const FilesEditorPane: React.FC = () => {
                 <NerdFolderIcon open className="h-5 w-5" />
               </div>
               <div className="text-[13px] font-medium text-[var(--text-primary)]">
-                {isZh ? "打开的文件将显示在这里" : "Open files appear here"}
+                {t("ccs.files.emptyTitle")}
               </div>
               <p className="mt-1 max-w-xs text-[12px] leading-relaxed text-[var(--text-muted)]">
-                {isZh
-                  ? "从文件树中选择文件，或直接点击对话消息中的文件路径。"
-                  : "Pick a file in the tree, or click a file path in the conversation."}
+                {t("ccs.files.emptyDesc")}
               </p>
             </div>
           ) : previewFileLoading ? (
@@ -665,7 +661,7 @@ export const FilesEditorPane: React.FC = () => {
           ) : isBinary ? (
             <div className="p-4">
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-[12px] text-[var(--text-muted)]">
-                {translate(locale, "fileBinary")}
+                {t("fileBinary")}
               </div>
             </div>
           ) : (
@@ -674,10 +670,7 @@ export const FilesEditorPane: React.FC = () => {
                 <div className="flex items-center gap-2 border-b border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-3 py-1.5 text-[11px] text-[var(--status-warn)]">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                   <span>
-                    {translate(locale, "fileTruncated")} —{" "}
-                    {isZh
-                      ? "已锁定为只读以防覆盖截断内容"
-                      : "Locked to read-only to prevent truncating file on disk"}
+                    {t("fileTruncated")} — {t("ccs.files.truncatedReadOnly")}
                   </span>
                 </div>
               )}

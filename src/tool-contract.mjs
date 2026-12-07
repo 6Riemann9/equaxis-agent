@@ -534,3 +534,110 @@ export function wrapToolExecution(descriptorOrOptions, maybeExecutor, maybeOptio
     });
   };
 }
+
+/**
+ * 校验单次工具结果是否满足声明的 resultContract 契约。
+ */
+export function validateToolResult(toolName, result, contract = {}) {
+  return evaluateResultContract(toolName, result, contract ?? {});
+}
+
+/**
+ * 构建工具执行结果校验中间件；仅当声明了 resultContract 且尚未校验时执行校验。
+ */
+export function createResultMiddleware(contracts = {}) {
+  return async function resultMiddleware(task, rawResult, context = {}) {
+    const pipeline = context?.[CONTRACT_PIPELINE_SYMBOL];
+    if (pipeline?.resultValidated) {
+      return {
+        data: rawResult,
+        validation: {
+          toolName: task.toolName,
+          complete: true,
+          usable: true,
+          confidence: 1,
+          missing: [],
+          warnings: [],
+          alreadyValidated: true
+        }
+      };
+    }
+
+    const declaredContract = task?.resultContract ?? contracts?.[task.toolName];
+    if (declaredContract === undefined || declaredContract === null) {
+      return {
+        data: rawResult,
+        validation: {
+          toolName: task.toolName,
+          complete: true,
+          usable: true,
+          confidence: 1,
+          missing: [],
+          warnings: [],
+          skipped: true
+        }
+      };
+    }
+
+    const validation = validateToolResult(task.toolName, rawResult, declaredContract);
+    if (pipeline) pipeline.resultValidated = true;
+    if (!validation.complete) {
+      const error = new Error(`RESULT_INCOMPLETE: ${JSON.stringify(validation)}`);
+      error.code = "RESULT_INCOMPLETE";
+      error.validation = validation;
+      throw error;
+    }
+    return { data: rawResult, validation };
+  };
+}
+
+const SCHEMA_LINTER_IDENTIFIER = /^[a-z][a-z0-9_]{1,63}$/;
+
+/**
+ * 静态检查工具定义 Schema 的命名、描述、参数约束与风险元数据完整度。
+ */
+export function lintToolSchema(tool) {
+  const errors = [];
+  const warnings = [];
+  const schema = tool?.inputSchema ?? tool?.parameters;
+  if (!tool?.name || !SCHEMA_LINTER_IDENTIFIER.test(String(tool.name))) {
+    errors.push("name must be snake_case and 2-64 chars");
+  }
+  if (!tool?.description || String(tool.description).trim().length < 20) {
+    warnings.push("description should explain when and when not to use the tool");
+  }
+  if (!schema || schema.type !== "object") {
+    errors.push("input schema must be an object");
+  }
+  const properties = schema?.properties ?? {};
+  const required = schema?.required ?? [];
+  if (Object.keys(properties).length > 12) {
+    warnings.push("tool has too many parameters; split by responsibility or use staged operations");
+  }
+  if (/^(run|execute|handle|manage|do|process)$/i.test(String(tool?.name ?? ""))) {
+    warnings.push("generic tool name suggests an overly broad responsibility");
+  }
+  for (const field of required) {
+    if (!Object.hasOwn(properties, field)) errors.push(`required field is not declared: ${field}`);
+  }
+  if (schema && schema.additionalProperties !== false) {
+    warnings.push("set additionalProperties=false to reject hallucinated fields");
+  }
+  for (const [name, property] of Object.entries(properties)) {
+    if (!SCHEMA_LINTER_IDENTIFIER.test(name)) warnings.push(`property should use snake_case: ${name}`);
+    if (!property.description) warnings.push(`property needs a description: ${name}`);
+    if (property.type === "string" && property.enum && property.enum.length > 12) {
+      warnings.push(`enum is too large; use a lookup tool: ${name}`);
+    }
+    if ((property.type === "integer" || property.type === "number") && property.minimum === undefined && property.maximum === undefined) {
+      warnings.push(`numeric property needs a safe range: ${name}`);
+    }
+  }
+  const metadata = tool?.metadata ?? {};
+  if (!metadata.risk) warnings.push("declare metadata.risk");
+  if (metadata.readOnly === undefined) warnings.push("declare metadata.readOnly");
+  if (metadata.readOnly === false && metadata.idempotent !== true) {
+    warnings.push("write tools should declare idempotent=true or a compensation strategy");
+  }
+  return { valid: errors.length === 0, errors, warnings };
+}

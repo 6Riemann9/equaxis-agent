@@ -89,6 +89,16 @@ export const HELP_TOPICS = Object.freeze({
     usage: "equaxis versions <list|add> [<json|@file>]",
     examples: ["equaxis versions list"]
   },
+  ext: {
+    group: "Extensions",
+    summary: "Scaffold, validate and pack Equaxis/Pi extensions (ext init | validate | pack)",
+    usage: "equaxis ext <init|validate|pack> [target] [--dir <dir>] [--out-dir <dir>] [--json]",
+    examples: [
+      "equaxis ext init my-tool",
+      "equaxis ext validate ./my-tool",
+      "equaxis ext pack ./my-tool --out-dir ./dist"
+    ]
+  },
   help: {
     group: "Session & Diagnostics",
     summary: "Display top-level CLI help or detailed usage for one subcommand",
@@ -101,6 +111,7 @@ const GROUP_ORDER = Object.freeze([
   "Core & Health",
   "Models & Config",
   "Runtime & Hub",
+  "Extensions",
   "Session & Diagnostics"
 ]);
 

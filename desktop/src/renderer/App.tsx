@@ -8,6 +8,7 @@ import { getDesktopClient } from "./lib/client";
 import { normalizeProjectPathKey } from "./lib/layout-presets";
 import { orderQuickSwitchSessions, readSessionSortBy } from "./lib/session-order";
 import { TopNavBar } from "./components/TopNavBar";
+import { useWindowBootstrap } from "./hooks/useWindowBootstrap";
 import { useDesktopStore } from "./store/useDesktopStore";
 
 // 主视图与全局弹窗按需懒加载，避免非首屏路由与弹窗代码打入入口主包
@@ -175,45 +176,8 @@ export const App: React.FC = () => {
     };
   }, [cwd]);
 
-  // 响应系统托盘等主进程下发的跨端导航/操作指令
-  useEffect(() => {
-    const api = getDesktopClient();
-    if (typeof api.onAppAction !== "function") return;
-    return api.onAppAction((action) => {
-      const state = useDesktopStore.getState();
-      if (action.type === "new_session") {
-        state.setSidebarView("sessions");
-        void state.createSession();
-      } else if (action.type === "open_command_palette") {
-        state.setCommandPaletteOpen(true);
-      } else if (action.type === "open_settings") {
-        state.openSettingsAt(action.tab || "general");
-      } else if (action.type === "switch_route") {
-        if (action.route === "chat" || action.route === "code") {
-          state.setSidebarView("sessions");
-          state.setTopMode(action.route);
-        } else {
-          state.setSidebarView(action.route);
-        }
-      } else if (action.type === "select_session") {
-        state.setSidebarView("sessions");
-        const directHit = state.sessions.find((s) => s.id === action.sessionId);
-        if (directHit) {
-          void state.selectSession(directHit);
-        } else {
-          void state.refreshSessions().then(() => {
-            const refreshedHit = useDesktopStore
-              .getState()
-              .sessions.find((s) => s.id === action.sessionId);
-            if (refreshedHit) void useDesktopStore.getState().selectSession(refreshedHit);
-          });
-        }
-      } else if (action.type === "check_updates") {
-        state.openSettingsAt("system");
-        void state.checkUpdates();
-      }
-    });
-  }, []);
+  // 解析多窗口启动参数并响应系统托盘与 Deep Link 下发的跨端导航/操作指令
+  const windowBootstrap = useWindowBootstrap();
 
   useEffect(() => {
     if (!serverLayoutPresets) return;
@@ -399,6 +363,7 @@ export const App: React.FC = () => {
 
   return (
     <div
+      data-compact-window={windowBootstrap.compact ? "true" : "false"}
       className={`flex h-screen w-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] ${
         draggingSidebar ? "select-none" : ""
       }`}

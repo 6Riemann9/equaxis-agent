@@ -7,6 +7,7 @@ import type {
   SshHostEntry
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
+import { registerLocaleHook, type Locale } from "../lib/i18n";
 import { resolveEffectiveProjectDefault } from "../lib/model-identity";
 import { resolveEffectiveDefaultPermissionMode } from "../lib/permission-defaults";
 import {
@@ -280,7 +281,11 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
           await get().refreshWorkspace(initialCwd);
         }
 
-        if ((serverSettings ?? get().settings).privacy.checkUpdatesOnStart) {
+        const resolvedSettings = serverSettings ?? get().settings;
+        if (
+          resolvedSettings.privacy.checkUpdatesOnStart &&
+          resolvedSettings.system.networkProfile !== "offline"
+        ) {
           void get().checkUpdates().catch(() => undefined);
         }
       } catch (err) {
@@ -299,3 +304,9 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
     return run;
   }
 }));
+
+function useStoreLocale(): Locale {
+  return useDesktopStore((s) => s.locale ?? s.settings.appearance.locale ?? "zh");
+}
+
+registerLocaleHook(useStoreLocale);

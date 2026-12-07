@@ -155,6 +155,23 @@ export function pickWelcomeGreeting(options: {
   return pool[hashWelcomeSeed(rawSeed) % pool.length];
 }
 
+let fallbackSeedSeq = 0;
+
+/**
+ * 为尚未持久化 sessionId 的临时欢迎语槽位生成稳定前缀随机种子（优先 WebCrypto）。
+ */
+export function createFallbackGreetingSeed(prefix: string): string {
+  const cryptoObj = typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+    const bytes = new Uint8Array(4);
+    cryptoObj.getRandomValues(bytes);
+    const suffix = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `${prefix}-${Date.now()}-${suffix}`;
+  }
+  fallbackSeedSeq += 1;
+  return `${prefix}-${Date.now()}-${fallbackSeedSeq.toString(36)}`;
+}
+
 /** 欢迎语跨会话防连续重复追踪器 */
 export interface GreetingRotationTracker {
   assigned: Map<string, number>;

@@ -26,7 +26,13 @@ export { getPrivacyOverview } from "./settings/privacy.js";
 export { getUsageSummary } from "./settings/usage.js";
 export { clearStorageTarget, getStorageStats } from "./settings/storage.js";
 
-export { readMcpConfig, saveMcpServers } from "./settings/mcp.js";
+export {
+  probeMcpServer,
+  probeRemoteMcpServers,
+  readMcpConfig,
+  saveMcpServers,
+  type McpProbeResult
+} from "./settings/mcp.js";
 
 export {
   deleteDesktopSkill,

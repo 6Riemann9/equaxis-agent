@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { executeToolPlan, IdempotencyStore } from "../src/tool-executor.mjs";
-import { createResultMiddleware } from "../src/result-middleware.mjs";
+import { executeToolPlan, IdempotencyStore } from "../src/tool-scheduler.mjs";
+import { createResultMiddleware } from "../src/tool-contract.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

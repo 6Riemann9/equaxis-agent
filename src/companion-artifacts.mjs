@@ -75,12 +75,12 @@ export function snapshotWorkspace(workspaceDir, { maxFiles = SNAPSHOT_LIMITS.max
           try {
             record.hash = createHash("sha256").update(fs.readFileSync(absolute)).digest("hex").slice(0, 32);
           } catch {
-            // unreadable: fall back to size+mtime
+            // catch-ok: 文本文件读取失败时回退使用 size+mtime 变更检测
           }
         }
         files.set(relPath, record);
       } catch {
-        // a file that vanished mid-walk is simply not part of the snapshot
+        // catch-ok: 遍历工作区期间文件被并发删除或无权 lstat 时从快照跳过
       }
     }
   };
@@ -100,7 +100,7 @@ function copyBaseline(root, beforeDir, snapshot) {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.copyFileSync(source, target);
     } catch {
-      // an unreadable file just means "no baseline"; the manifest still lists it
+      // catch-ok: 不可读文件跳过内容备份但仍保留于清单元数据中
     }
   }
 }
@@ -134,7 +134,7 @@ export function captureResult(rootDir, taskId, workspaceDir) {
     const record = JSON.parse(fs.readFileSync(path.join(dir, "baseline.json"), "utf8"));
     before = new Map(record.files ?? []);
   } catch {
-    // no baseline (task started before artifacts existed): everything is "added"
+    // catch-ok: 缺少或损坏 baseline.json 时按全量新增计算产物差异
   }
   const after = snapshotWorkspace(workspaceDir);
   const added = [];
@@ -344,7 +344,8 @@ export function artifactDiff({ rootDir, taskId, workspace, relPath }) {
     }
     afterText = fs.readFileSync(absolute, "utf8");
   } catch (error) {
-    return { ok: false, error: String(error?.message ?? error) };
+    const code = error && typeof error === "object" && "code" in error ? error.code : "";
+    return { ok: false, error: code === "ENOENT" ? "artifact is gone" : "failed to read artifact" };
   }
   const baselinePath = resolveContainedPath(readBaselineDir(rootDir, taskId), relPath);
   let beforeText = "";

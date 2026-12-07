@@ -1,0 +1,53 @@
+/**
+ * 文件记忆统计、检索结果与知识图谱协议类型。
+ */
+
+export interface MemoryStatsData {
+  ok: boolean;
+  backend: string;
+  totalMemories: number;
+  totalEntities: number;
+  totalFacts: number;
+  wings: number;
+  error?: string;
+}
+
+export interface MemorySearchItem {
+  id: string;
+  content: string;
+  wing?: string;
+  room?: string;
+  hall?: string;
+  score?: number;
+  createdAt?: string;
+}
+
+export interface MemoryGraphNode {
+  id: string;
+  label: string;
+  kind: string;
+  degree: number;
+}
+
+export interface MemoryGraphEdge {
+  source: string;
+  target: string;
+  predicate: string;
+  weight?: number;
+}
+
+export interface MemoryGraphData {
+  ok: boolean;
+  nodes: MemoryGraphNode[];
+  edges: MemoryGraphEdge[];
+  error?: string;
+}
+
+export interface MemoryEntityDetail {
+  ok: boolean;
+  entity: string;
+  incoming: Array<{ subject: string; predicate: string; source?: string }>;
+  outgoing: Array<{ predicate: string; object: string; source?: string }>;
+  neighbors: Array<{ name: string; degree: number }>;
+  error?: string;
+}

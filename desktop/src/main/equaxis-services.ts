@@ -442,6 +442,7 @@ export class EquaxisServices {
         wings: Number(status?.wings ?? 0)
       };
     } catch (err) {
+      console.warn("[equaxis-services] memoryStats failed:", err);
       return {
         ok: false,
         backend: "unconfigured",
@@ -449,7 +450,7 @@ export class EquaxisServices {
         totalEntities: 0,
         totalFacts: 0,
         wings: 0,
-        error: err instanceof Error ? err.message : String(err)
+        error: "Memory backend unavailable"
       };
     }
   }
@@ -491,11 +492,12 @@ export class EquaxisServices {
       }));
       return { ok: true, nodes, edges };
     } catch (err) {
+      console.warn("[equaxis-services] memoryGraph failed:", err);
       return {
         ok: false,
         nodes: [],
         edges: [],
-        error: err instanceof Error ? err.message : String(err)
+        error: "Failed to build memory graph"
       };
     }
   }
@@ -544,13 +546,14 @@ export class EquaxisServices {
         }))
       };
     } catch (err) {
+      console.warn("[equaxis-services] memoryEntity failed:", err);
       return {
         ok: false,
         entity: trimmed,
         incoming: [],
         outgoing: [],
         neighbors: [],
-        error: err instanceof Error ? err.message : String(err)
+        error: "Failed to query memory entity"
       };
     }
   }

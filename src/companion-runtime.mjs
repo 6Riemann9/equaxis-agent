@@ -60,7 +60,7 @@ export function createDefaultContextEnricher({
         );
       }
     } catch {
-      // fail-open：记忆读取异常绝不能阻断任务执行
+      // catch-ok: fail-open 原则，记忆读取异常不阻断队友任务执行
     }
 
     // 2. 仅在代码索引已持久化时做轻量符号匹配，不主动触发全仓 TypeScript AST 扫描
@@ -91,7 +91,7 @@ export function createDefaultContextEnricher({
         }
       }
     } catch {
-      // fail-open：代码索引异常绝不能阻断任务执行
+      // catch-ok: fail-open 原则，代码索引读取异常不阻断队友任务执行
     }
 
     if (!sections.length) return "";
@@ -530,7 +530,7 @@ export async function runCompanionWorker(options) {
           const manifest = captureResult(artifactRoot, task.id, workspacePath);
           store.recordArtifacts(task.id, { counts: manifest.counts, capturedAt: manifest.capturedAt, partial: true });
         } catch {
-          // best effort: the failure reason matters more than the manifest
+          // catch-ok: 任务失败后兜底采集部分产物清单元数据尽力而为，保留主失败原因
         }
       }
       store.fail(task.id, error);

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { NotificationDispatchResult, NotificationSoundPreset } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import { useT } from "../../lib/i18n";
 import { playNotificationSound } from "../../lib/sound";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import {
@@ -27,7 +28,8 @@ type TestTarget = "all" | "webhook" | "ntfy" | "telegram";
 export const NotificationsTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
-  const isZh = settings.appearance.locale === "zh";
+  const locale = settings.appearance.locale;
+  const t = useT(locale);
   const notif = settings.notifications;
 
   const [webhookUrl, setWebhookUrl] = useState(notif.channels.webhookUrl);
@@ -128,10 +130,8 @@ export const NotificationsTab: React.FC = () => {
       }
       if (perm === "granted") {
         try {
-          new window.Notification("Equaxis Desktop · 测试通知", {
-            body: isZh
-              ? "浏览器通知横幅与提示音已响应。"
-              : "Browser notification banner and chime verified."
+          new window.Notification(t("sx.notif.webTestTitle"), {
+            body: t("sx.notif.webTestBody")
           });
           webBannerSent = true;
         } catch {
@@ -178,12 +178,8 @@ export const NotificationsTab: React.FC = () => {
   return (
     <div className="space-y-6">
       <SettingSection
-        title={isZh ? "通知策略与提示音" : "Delivery & sound cues"}
-        description={
-          isZh
-            ? "配置系统横幅、Web Audio 合成提示音与任务栏注意力提醒"
-            : "Configure OS banners, synthesized chimes, focus gating, and taskbar attention"
-        }
+        title={t("sx.notif.sectionTitle")}
+        description={t("sx.notif.sectionDesc")}
         action={
           <button
             type="button"
@@ -197,18 +193,14 @@ export const NotificationsTab: React.FC = () => {
             ) : (
               <Send className="h-3.5 w-3.5" />
             )}
-            <span>{isZh ? "发送测试通知" : "Send test notification"}</span>
+            <span>{t("sx.notif.sendTest")}</span>
           </button>
         }
       >
         <SettingRow
           icon={<Bell className="h-4 w-4 text-[var(--accent-primary)]" />}
-          title={isZh ? "开启桌面端通知" : "Enable notifications"}
-          description={
-            isZh
-              ? "关闭后将暂停所有事件通知、提示音及远端推送渠道"
-              : "Master switch for all desktop banners, sound cues, and remote channels"
-          }
+          title={t("sx.notif.enableTitle")}
+          description={t("sx.notif.enableDesc")}
           control={
             <ToggleSwitch
               checked={notif.enabled}
@@ -220,15 +212,11 @@ export const NotificationsTab: React.FC = () => {
 
         <SettingRow
           indented
-          title={isZh ? "系统原生横幅通知" : "Native OS notifications"}
+          title={t("sx.notif.nativeTitle")}
           description={
             hasElectronBridge
-              ? isZh
-                ? "通过系统通知中心弹窗提示；在 Web 模式下自动降级为浏览器 Notification"
-                : "Show desktop banners via OS notification center (or Web Notifications fallback)"
-              : isZh
-                ? `当前运行于 Web Bridge，浏览器权限：${browserPerm}`
-                : `Running in Web Bridge; browser permission: ${browserPerm}`
+              ? t("sx.notif.nativeDescElectron")
+              : t("sx.notif.nativeDescWebBridge", { perm: browserPerm })
           }
           control={
             <div className="flex items-center gap-2">
@@ -238,7 +226,7 @@ export const NotificationsTab: React.FC = () => {
                   onClick={() => void requestBrowserPermission()}
                   className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
                 >
-                  {isZh ? "授权浏览器" : "Allow"}
+                  {t("sx.notif.allowBrowser")}
                 </button>
               )}
               <ToggleSwitch
@@ -256,12 +244,8 @@ export const NotificationsTab: React.FC = () => {
         <SettingRow
           icon={<Volume2 className="h-4 w-4" />}
           indented
-          title={isZh ? "播放完成与提醒提示音" : "Play sound cues"}
-          description={
-            isZh
-              ? "内置柔和音频合成器，无需联网或外部音频文件"
-              : "Synthesized via Web Audio API with zero external audio assets"
-          }
+          title={t("sx.notif.soundTitle")}
+          description={t("sx.notif.soundDesc")}
           control={
             <ToggleSwitch
               checked={notif.soundEnabled}
@@ -276,12 +260,8 @@ export const NotificationsTab: React.FC = () => {
 
         <SettingRow
           indented
-          title={isZh ? "提示音风格" : "Sound preset"}
-          description={
-            isZh
-              ? "选择温和提示音、清脆铃声或仅保持视觉提醒"
-              : "Pick subtle chime, crisp bell, or silent visual alerts"
-          }
+          title={t("sx.notif.presetTitle")}
+          description={t("sx.notif.presetDesc")}
           control={
             <div className="flex items-center gap-2">
               <SegmentedControl<NotificationSoundPreset>
@@ -294,9 +274,9 @@ export const NotificationsTab: React.FC = () => {
                   }
                 }}
                 options={[
-                  { value: "subtle", label: isZh ? "柔和" : "Subtle" },
-                  { value: "bell", label: isZh ? "铃声" : "Bell" },
-                  { value: "none", label: isZh ? "静音" : "None" }
+                  { value: "subtle", label: t("sx.notif.presetSubtle") },
+                  { value: "bell", label: t("sx.notif.presetBell") },
+                  { value: "none", label: t("sx.notif.presetNone") }
                 ]}
               />
               <button
@@ -305,11 +285,11 @@ export const NotificationsTab: React.FC = () => {
                   masterDisabled || !notif.soundEnabled || notif.soundPreset === "none"
                 }
                 onClick={() => playNotificationSound(notif.soundPreset)}
-                title={isZh ? "试听当前提示音" : "Preview sound"}
+                title={t("sx.notif.previewSoundTitle")}
                 className="inline-flex h-8 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-40"
               >
                 <Play className="h-3 w-3" />
-                <span>{isZh ? "试听" : "Play"}</span>
+                <span>{t("sx.notif.previewSoundBtn")}</span>
               </button>
             </div>
           }
@@ -317,12 +297,8 @@ export const NotificationsTab: React.FC = () => {
 
         <SettingRow
           indented
-          title={isZh ? "仅窗口失焦或最小化时触发" : "Only when window is unfocused"}
-          description={
-            isZh
-              ? "避免你在当前窗口紧盯输出时频繁弹出重复提醒"
-              : "Suppress alerts while Equaxis is actively focused in the foreground"
-          }
+          title={t("sx.notif.unfocusedTitle")}
+          description={t("sx.notif.unfocusedDesc")}
           control={
             <ToggleSwitch
               checked={notif.onlyWhenUnfocused}
@@ -337,12 +313,8 @@ export const NotificationsTab: React.FC = () => {
 
         <SettingRow
           indented
-          title={isZh ? "需要关注时任务栏闪烁" : "Flash taskbar on attention"}
-          description={
-            isZh
-              ? "会话完成或触发高风险审批时闪烁窗口任务栏图标（与旧版 Code 设置双向同步）"
-              : "Highlight taskbar icon when turn finishes or approval awaits"
-          }
+          title={t("sx.notif.flashTitle")}
+          description={t("sx.notif.flashDesc")}
           control={
             <ToggleSwitch
               checked={notif.flashTaskbar}
@@ -375,12 +347,8 @@ export const NotificationsTab: React.FC = () => {
           <div className="min-w-0 flex-1 space-y-1">
             <div className="font-medium">
               {testResult.delivered
-                ? isZh
-                  ? "测试通知已发送"
-                  : "Test notification dispatched"
-                : isZh
-                  ? "未能通过可用通道投递测试通知"
-                  : "No active notification channel delivered"}
+                ? t("sx.notif.testDispatched")
+                : t("sx.notif.testNoChannel")}
             </div>
             <div className="flex flex-wrap gap-2 font-mono text-[11px] opacity-90">
               <span>native:{String(testResult.channels.native)}</span>
@@ -407,20 +375,12 @@ export const NotificationsTab: React.FC = () => {
       )}
 
       <SettingSection
-        title={isZh ? "按事件粒度订阅" : "Event subscriptions"}
-        description={
-          isZh
-            ? "精细控制哪些运行时事件需要触发提醒与推送"
-            : "Choose which agent and scheduler events emit notifications"
-        }
+        title={t("sx.notif.eventsTitle")}
+        description={t("sx.notif.eventsDesc")}
       >
         <SettingRow
-          title={isZh ? "Agent 单轮执行完成" : "Agent turn completed"}
-          description={
-            isZh
-              ? "长耗时任务生成最终答复并进入等待输入状态时提醒"
-              : "Notify when an agent run finishes and awaits next prompt"
-          }
+          title={t("sx.notif.eventCompletedTitle")}
+          description={t("sx.notif.eventCompletedDesc")}
           control={
             <ToggleSwitch
               checked={notif.events.agentCompleted}
@@ -433,12 +393,8 @@ export const NotificationsTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "需要人工审批工具调用" : "Approval requested"}
-          description={
-            isZh
-              ? "触发危险 Shell 命令或高权限操作弹窗等待确认时立即提醒"
-              : "Notify immediately when a tool execution asks for approval"
-          }
+          title={t("sx.notif.eventApprovalTitle")}
+          description={t("sx.notif.eventApprovalDesc")}
           control={
             <ToggleSwitch
               checked={notif.events.approvalRequested}
@@ -451,12 +407,8 @@ export const NotificationsTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "执行异常或中断报错" : "Agent error or failure"}
-          description={
-            isZh
-              ? "模型接口报错、进程异常退出或上下文运行失败时提醒（自动 5s 去重）"
-              : "Notify when an agent turn fails or reports a runtime error"
-          }
+          title={t("sx.notif.eventErrorTitle")}
+          description={t("sx.notif.eventErrorDesc")}
           control={
             <ToggleSwitch
               checked={notif.events.agentError}
@@ -469,12 +421,8 @@ export const NotificationsTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={isZh ? "定时任务执行结束" : "Scheduled task completed"}
-          description={
-            isZh
-              ? "后台定时巡检或自动化流水线跑完后汇总推送通知"
-              : "Notify when a background scheduled workflow finishes"
-          }
+          title={t("sx.notif.eventScheduleTitle")}
+          description={t("sx.notif.eventScheduleDesc")}
           control={
             <ToggleSwitch
               checked={notif.events.scheduleCompleted}
@@ -489,12 +437,8 @@ export const NotificationsTab: React.FC = () => {
       </SettingSection>
 
       <SettingSection
-        title={isZh ? "远程推送通道（可选）" : "Remote push channels (optional)"}
-        description={
-          isZh
-            ? "离开电脑时把任务状态同步至手机或团队群；导出配置时会自动剔除 Bot Token"
-            : "Forward events via Webhook, ntfy, or Telegram; Bot tokens are redacted on export"
-        }
+        title={t("sx.notif.channelsTitle")}
+        description={t("sx.notif.channelsDesc")}
         action={
           <button
             type="button"
@@ -505,12 +449,8 @@ export const NotificationsTab: React.FC = () => {
             {savingChannels && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             <span>
               {channelSaved
-                ? isZh
-                  ? "已保存"
-                  : "Saved"
-                : isZh
-                  ? "保存渠道配置"
-                  : "Save channels"}
+                ? t("sx.notif.channelsSaved")
+                : t("sx.notif.channelsSaveBtn")}
             </span>
           </button>
         }
@@ -534,7 +474,7 @@ export const NotificationsTab: React.FC = () => {
                 onClick={() => void runNotificationTest("webhook")}
                 className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline disabled:opacity-40"
               >
-                {isZh ? "测试 Webhook" : "Test Webhook"}
+                {t("sx.notif.testWebhook")}
               </button>
             </div>
             <input
@@ -557,7 +497,7 @@ export const NotificationsTab: React.FC = () => {
                 onClick={() => void runNotificationTest("ntfy")}
                 className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline disabled:opacity-40"
               >
-                {isZh ? "测试 ntfy" : "Test ntfy"}
+                {t("sx.notif.testNtfy")}
               </button>
             </div>
             <input
@@ -586,7 +526,8 @@ export const NotificationsTab: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setShowTelegramToken((v) => !v)}
-                  title={showTelegramToken ? (isZh ? "隐藏" : "Hide") : isZh ? "显示" : "Show"}
+                  aria-label={showTelegramToken ? t("a11y.hideToken") : t("a11y.showToken")}
+                  title={showTelegramToken ? t("sx.notif.hide") : t("sx.notif.show")}
                   className="absolute top-1 right-2 rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   {showTelegramToken ? (
@@ -611,7 +552,7 @@ export const NotificationsTab: React.FC = () => {
                   onClick={() => void runNotificationTest("telegram")}
                   className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline disabled:opacity-40"
                 >
-                  {isZh ? "测试 Telegram" : "Test Telegram"}
+                  {t("sx.notif.testTelegram")}
                 </button>
               </div>
               <input

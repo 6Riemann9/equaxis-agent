@@ -106,7 +106,14 @@ test("pickWelcomeGreeting 同会话保持稳定，新建不同会话可轮换覆
 
 test("getWelcomePlaceholder 与 i18n.ts、ChatModeView.tsx、ChatThreadPane.tsx 文案对齐", async () => {
   const { getWelcomePlaceholder } = await loadWelcomeCopy();
-  const i18nSrc = fs.readFileSync(path.join(desktopRoot, "src", "renderer", "lib", "i18n.ts"), "utf8");
+  const zhChatSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "lib", "locales", "zh", "chat.ts"),
+    "utf8"
+  );
+  const enChatSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "lib", "locales", "en", "chat.ts"),
+    "utf8"
+  );
   const chatViewSrc = fs.readFileSync(path.join(desktopRoot, "src", "renderer", "components", "ChatModeView.tsx"), "utf8");
   const codeViewSrc = fs.readFileSync(path.join(desktopRoot, "src", "renderer", "components", "ChatThreadPane.tsx"), "utf8");
 
@@ -115,8 +122,8 @@ test("getWelcomePlaceholder 与 i18n.ts、ChatModeView.tsx、ChatThreadPane.tsx 
   assert.equal(getWelcomePlaceholder("code", "zh"), "描述改动，@ 引用文件，/ 调用命令…");
   assert.equal(getWelcomePlaceholder("code", "en"), "Describe a change, @ for files, / for commands…");
 
-  assert.ok(i18nSrc.includes(getWelcomePlaceholder("code", "zh")));
-  assert.ok(i18nSrc.includes(getWelcomePlaceholder("code", "en")));
+  assert.ok(zhChatSrc.includes(getWelcomePlaceholder("code", "zh")));
+  assert.ok(enChatSrc.includes(getWelcomePlaceholder("code", "en")));
 
   assert.match(chatViewSrc, /pickSessionWelcomeGreeting/);
   assert.match(chatViewSrc, /useDayPeriod/);

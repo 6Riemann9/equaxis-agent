@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { GitCommitHorizontal, History, RefreshCw, RotateCcw, Undo2, X } from "lucide-react";
 import type { CheckpointBackend, ShadowCheckpointDiffResult, ShadowCheckpointMeta } from "@shared/rpc/domains/git";
 import { getDesktopClient } from "../lib/client";
+import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import {
   executeCheckpointRestore, formatCheckpointTime, previewCheckpointRestoreImpact,
@@ -36,7 +37,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const refreshGit = useDesktopStore((s) => s.refreshGit);
   const refreshFileTree = useDesktopStore((s) => s.refreshFileTree);
-  const isZh = locale === "zh";
+  const t = useT(locale);
 
   const [checkpoints, setCheckpoints] = useState<ShadowCheckpointMeta[]>(() => initialCheckpoints ?? []);
   const [backend, setBackend] = useState<CheckpointBackend | null>(initialBackend);
@@ -127,9 +128,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
         mode, cwd, checkpoint, api: getDesktopClient() as CheckpointCapableApi,
         activeSessionId, activeSessionPath, refreshGit, refreshFileTree, onRestoreWithConversation
       });
-      setStatusNote(isZh
-        ? `已回滚至 ${checkpoint.label || checkpoint.id}（恢复 ${res.restoredCount} 项，清理 ${res.deletedCount} 项）`
-        : `Restored to ${checkpoint.label || checkpoint.id} (${res.restoredCount} restored, ${res.deletedCount} deleted)`);
+      setStatusNote(t("vm.checkpointBar.restoredBanner", { label: checkpoint.label || checkpoint.id, restored: res.restoredCount, deleted: res.deletedCount }));
       await loadCheckpoints();
       if (onAfterRestore) await onAfterRestore();
     } catch (err) {
@@ -144,7 +143,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
           <History className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-          <span className="truncate">{isZh ? "影子快照时间线" : "Shadow Checkpoints"}</span>
+          <span className="truncate">{t("vm.checkpointBar.title")}</span>
           <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
             {checkpoints.length}
           </span>
@@ -156,7 +155,9 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
         </div>
         <button
           type="button" data-testid="checkpoint-refresh-btn" disabled={loadingList}
-          onClick={() => void loadCheckpoints()} title={isZh ? "刷新影子快照" : "Refresh checkpoints"}
+          onClick={() => void loadCheckpoints()}
+          aria-label={t("a11y.refreshCheckpoints")}
+          title={t("a11y.refreshCheckpoints")}
           className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
         >
           <RefreshCw className={`h-3 w-3 ${loadingList ? "animate-spin" : ""}`} />
@@ -182,9 +183,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
           ))}
         </div>
       ) : (
-        <p className="mt-1 text-[10.5px] text-[var(--text-muted)]">
-          {isZh ? "暂无影子快照（执行编辑或命令后自动生成）" : "No shadow checkpoints yet"}
-        </p>
+        <p className="mt-1 text-[10.5px] text-[var(--text-muted)]">{t("vm.checkpointBar.empty")}</p>
       )}
 
       {selectedCheckpoint && (
@@ -193,7 +192,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
             <div className="min-w-0 text-[11px] font-medium text-[var(--text-primary)]">
               <span className="truncate">{selectedCheckpoint.label || selectedCheckpoint.id}</span>
               <span className="ml-2 font-mono text-[10px] text-[var(--text-muted)]">
-                {selectedCheckpoint.fileCount} {isZh ? "文件" : "files"}
+                {t("vm.checkpointBar.filesCount", { count: selectedCheckpoint.fileCount })}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -203,7 +202,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
                 className="inline-flex items-center gap-1 rounded-md border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:brightness-95 disabled:opacity-50"
               >
                 <RotateCcw className="h-3 w-3 text-[var(--status-warn)]" />
-                <span>{isZh ? "仅回滚代码" : "Restore Code Only"}</span>
+                <span>{t("vm.checkpointBar.restoreCodeOnly")}</span>
               </button>
               <button
                 type="button" data-testid="checkpoint-restore-sync-btn" disabled={restoring || previewing}
@@ -211,10 +210,11 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
                 className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
               >
                 <Undo2 className="h-3 w-3" />
-                <span>{isZh ? "代码+对话同步回滚" : "Restore Code + Chat"}</span>
+                <span>{t("vm.checkpointBar.restoreSync")}</span>
               </button>
               <button
                 type="button" onClick={() => { setSelectedId(null); setDiffResult(null); }}
+                aria-label={t("a11y.closeCheckpointDetail")}
                 className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-3 w-3" />
@@ -222,7 +222,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
             </div>
           </div>
           {loadingDiff ? (
-            <div className="mt-1.5 text-[10.5px] text-[var(--text-muted)]">{isZh ? "正在计算快照 Diff..." : "Computing checkpoint diff..."}</div>
+            <div className="mt-1.5 text-[10.5px] text-[var(--text-muted)]">{t("vm.checkpointBar.computingDiff")}</div>
           ) : diffResult ? (
             <div className="mt-1.5 space-y-1.5">
               <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
@@ -246,7 +246,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
 
       {statusNote && <div data-testid="checkpoint-status-banner" className="mt-1.5 rounded bg-[var(--status-ok-soft)] px-2 py-1 text-[10.5px] text-[var(--status-ok)]">{statusNote}</div>}
       {errorMsg && <div className="mt-1.5 rounded bg-[var(--status-danger-soft)] px-2 py-1 text-[10.5px] text-[var(--status-danger)]">{errorMsg}</div>}
-      <CheckpointRestoreDialog preview={pendingPreview} isZh={isZh} restoring={restoring} onCancel={() => setPendingPreview(null)} onConfirm={() => void handleConfirmRestore()} />
+      <CheckpointRestoreDialog preview={pendingPreview} locale={locale} restoring={restoring} onCancel={() => setPendingPreview(null)} onConfirm={() => void handleConfirmRestore()} />
     </section>
   );
 };

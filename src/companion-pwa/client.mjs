@@ -1,887 +1,466 @@
 /**
- * Companion PWA 前端脚本模块：基于 fetch + ReadableStream 消费带 Bearer 头的 SSE 流，
- * 并在失败时自动降级到 1.2s/4s 轮询；内置零依赖 SVG 协作拓扑面板与成本预算进度展示。
+ * Companion PWA 客户端与离线审批队列模块：
+ *   - 导出纯 JS 离线审批队列状态机 createOfflineApprovalQueue（离线暂存、序列化/反序列化、clientDecisionId 幂等去重、重连按序回放、409 收敛与退避重试）
+ *   - 导出交互式离线审批与 Hunk Diff 表单 HTML 片段生成器
+ *   - 聚合输出零构建直出的完整浏览器脚本 APP_JS
  */
 
-export const APP_JS = `/* Companion web app. Talks to the same HTTP API the CLI uses. */
-"use strict";
+import { APP_CHAT_AND_DATA_JS } from "./client/chat-data.mjs";
+import { APP_CORE_AND_SSE_JS } from "./client/core-sse.mjs";
+import { APP_EVENTS_AND_INIT_JS } from "./client/events.mjs";
+import { APP_PANELS_AND_ARTIFACTS_JS } from "./client/panels.mjs";
+import {
+  createHunkDiffToolkit,
+  escapeHtml,
+  renderHunkDiffHtml
+} from "./hunk-diff.mjs";
 
-const TOKEN_KEY = "companion-token";
-const NAMES_KEY = "companion-open";
-const NL = String.fromCharCode(10);
-const CR_RE = new RegExp(String.fromCharCode(13) + "$");
-const POLL_MS = 4000;
-const LIVE_MS = 1200;
+export const OFFLINE_APPROVAL_QUEUE_KEY = "companion-offline-approvals-v1";
 
-const $ = (id) => document.getElementById(id);
-const state = {
-  teammate: localStorage.getItem(NAMES_KEY) || "",
-  status: null,
-  thread: null,
-  progress: null,
-  budget: null,
-  topology: null,
-  panel: "",
-  timer: null,
-  live: null,
-  sseMode: false,
-  globalAbort: null,
-  globalRetry: null,
-  refreshQueued: null,
-  taskAbort: null,
-  taskStreamId: ""
-};
+/**
+ * 纯 JS 离线审批队列状态机（同时运行于 Node 单测与浏览器 PWA）。
+ */
+export function createOfflineApprovalQueue(options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const storage = opts.storage || null;
+  const storageKey = String(opts.storageKey || "companion-offline-approvals-v1");
+  const now = typeof opts.now === "function" ? opts.now : () => Date.now();
+  const setTimer = typeof opts.setTimer === "function" ? opts.setTimer : setTimeout;
+  const clearTimer = typeof opts.clearTimer === "function" ? opts.clearTimer : clearTimeout;
+  const baseDelayMs = Math.max(1, Number(opts.baseDelayMs) || 1000);
+  const maxDelayMs = Math.max(baseDelayMs, Number(opts.maxDelayMs) || 30000);
+  const backoffFactor = Math.max(1, Number(opts.backoffFactor) || 2);
+  const maxRetries = Math.max(1, Math.floor(Number(opts.maxRetries) || 5));
+  const maxSeenIds = 200;
+  const listeners = new Set();
+  if (typeof opts.onStateChange === "function") listeners.add(opts.onStateChange);
 
-function token() { return localStorage.getItem(TOKEN_KEY) || ""; }
+  let online = opts.online !== undefined ? Boolean(opts.online) : true;
+  let items = [];
+  let resolved = [];
+  let seenIds = {};
+  let nextSeq = 1;
+  let activeFlush = null;
+  let rerunFlush = false;
+  let retryTimer = null;
 
-async function api(path, options) {
-  const init = Object.assign({ headers: { authorization: "Bearer " + token() } }, options || {});
-  if (init.body) init.headers = { authorization: "Bearer " + token(), "content-type": "application/json" };
-  const res = await fetch(path, init);
-  if (res.status === 401) throw Object.assign(new Error("unauthorized"), { code: 401 });
-  if (!res.ok) {
-    let detail = "HTTP " + res.status;
-    try { detail = (await res.json()).error || detail; } catch (e) { void e; }
-    throw Object.assign(new Error(detail), { code: res.status });
+  const submitFn = typeof opts.submit === "function"
+    ? opts.submit
+    : async (entry) => {
+        if (typeof fetch !== "function") throw new Error("no submit transport available");
+        const res = await fetch("/approval/" + encodeURIComponent(entry.requestId), {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ decision: entry.decision, clientDecisionId: entry.clientDecisionId, note: entry.note || "" })
+        });
+        let body = null;
+        try { body = await res.json(); } catch (e) { void e; }
+        if (res.status === 409) return Object.assign({ status: 409, conflict: true }, body || {});
+        if (!res.ok) throw Object.assign(new Error((body && body.error) || ("HTTP " + res.status)), { status: res.status, code: res.status, body });
+        return body || { ok: true };
+      };
+
+  function isoNow() { return new Date(now()).toISOString(); }
+  function genId() {
+    if (typeof opts.idGenerator === "function") return String(opts.idGenerator());
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return "cdec_" + crypto.randomUUID();
+    return "cdec_" + now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
   }
-  return res.json();
-}
-
-function post(path, body) { return api(path, { method: "POST", body: JSON.stringify(body) }); }
-
-function esc(value) {
-  return String(value === undefined || value === null ? "" : value)
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-
-function when(iso) {
-  if (!iso) return "";
-  const ms = Date.now() - Date.parse(iso);
-  if (!Number.isFinite(ms)) return "";
-  if (ms < 60000) return "just now";
-  if (ms < 3600000) return Math.floor(ms / 60000) + "m ago";
-  if (ms < 86400000) return Math.floor(ms / 3600000) + "h ago";
-  return Math.floor(ms / 86400000) + "d ago";
-}
-
-function money(value) {
-  const n = Number(value || 0);
-  return "$" + n.toFixed(n < 0.01 ? 5 : 3);
-}
-
-function toast(text) {
-  const el = $("toast");
-  el.textContent = text;
-  el.classList.add("show");
-  clearTimeout(el._timer);
-  el._timer = setTimeout(() => el.classList.remove("show"), 2600);
-}
-
-function setConn(kind, text) {
-  const el = $("conn");
-  el.textContent = text;
-  el.style.color = kind === "ok" ? "var(--ok)" : kind === "err" ? "var(--bad)" : "var(--dim)";
-}
-
-/* ---------------- SSE via fetch + ReadableStream ---------------- */
-
-async function consumeSse(path, handlers) {
-  const res = await fetch(path, {
-    headers: {
-      authorization: "Bearer " + token(),
-      accept: "text/event-stream"
-    },
-    signal: handlers.signal
-  });
-  if (res.status === 401) throw Object.assign(new Error("unauthorized"), { code: 401 });
-  if (!res.ok || !res.body) throw Object.assign(new Error("HTTP " + res.status), { code: res.status });
-  if (handlers.onOpen) handlers.onOpen();
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    const step = await reader.read();
-    if (step.done) break;
-    buffer += decoder.decode(step.value, { stream: true });
-    const frames = buffer.split(NL + NL);
-    buffer = frames.pop() || "";
-    for (const frame of frames) {
-      const trimmed = frame.trim();
-      if (!trimmed || trimmed.startsWith(":")) continue;
-      let eventName = "message";
-      const dataLines = [];
-      for (const rawLine of frame.split(NL)) {
-        const line = rawLine.replace(CR_RE, "");
-        if (line.startsWith("event:")) eventName = line.slice(6).trim();
-        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+  function clone(item) { return Object.assign({}, item); }
+  function cancelRetryTimer() {
+    if (retryTimer !== null) { clearTimer(retryTimer); retryTimer = null; }
+  }
+  function rememberSeen(clientDecisionId, meta) {
+    seenIds[clientDecisionId] = Object.assign({ at: isoNow() }, meta);
+    const keys = Object.keys(seenIds);
+    if (keys.length > maxSeenIds) {
+      for (const k of keys.slice(0, keys.length - maxSeenIds)) delete seenIds[k];
+    }
+  }
+  function snapshot() {
+    const retryWaitCount = items.filter((e) => e.status === "retry_wait").length;
+    return {
+      version: 1,
+      online,
+      flushing: Boolean(activeFlush),
+      nextSeq,
+      items: items.map(clone),
+      resolved: resolved.map(clone),
+      seenIds: Object.assign({}, seenIds),
+      stats: {
+        pending: items.length,
+        retryWait: retryWaitCount,
+        synced: resolved.filter((e) => e.status === "synced").length,
+        converged: resolved.filter((e) => e.status === "converged_conflict").length,
+        failed: resolved.filter((e) => e.status === "failed").length
       }
-      if (dataLines.length && handlers.onEvent) {
-        handlers.onEvent(eventName, dataLines.join(NL));
-      }
-    }
+    };
   }
-}
-
-function scheduleRefresh() {
-  if (state.refreshQueued) return;
-  state.refreshQueued = setTimeout(() => {
-    state.refreshQueued = null;
-    refresh();
-  }, 120);
-}
-
-function stopGlobalStream() {
-  clearTimeout(state.globalRetry);
-  state.globalRetry = null;
-  if (state.globalAbort) {
-    state.globalAbort.abort();
-    state.globalAbort = null;
-  }
-  state.sseMode = false;
-}
-
-function startGlobalStream() {
-  if (!token() || document.hidden) return;
-  if (state.globalAbort) return;
-  const controller = new AbortController();
-  state.globalAbort = controller;
-  consumeSse("/events", {
-    signal: controller.signal,
-    onOpen() {
-      state.sseMode = true;
-      setConn("ok", "live · sse");
-    },
-    onEvent(name, raw) {
-      if (name === "budget") {
-        try {
-          const parsed = JSON.parse(raw);
-          if (parsed && parsed.kind === "budget_exceeded") toast(parsed.text || "budget exceeded");
-        } catch (e) { void e; }
-      }
-      if (name === "task" || name === "feed" || name === "approvals" || name === "budget") {
-        scheduleRefresh();
-      }
-    }
-  }).catch((error) => {
-    if (controller.signal.aborted) return;
-    if (error && error.code === 401) {
-      setConn("err", "bad token");
-      openPanel("settings");
-      return;
-    }
-    setConn("ok", "live · poll");
-  }).finally(() => {
-    if (state.globalAbort === controller) state.globalAbort = null;
-    state.sseMode = false;
-    if (!controller.signal.aborted && token() && !document.hidden) {
-      clearTimeout(state.globalRetry);
-      state.globalRetry = setTimeout(startGlobalStream, 5000);
-    }
-  });
-}
-
-function stopTaskStream() {
-  if (state.taskAbort) {
-    state.taskAbort.abort();
-    state.taskAbort = null;
-  }
-  state.taskStreamId = "";
-}
-
-function syncTaskStream(runningTask) {
-  if (!runningTask || !token() || document.hidden) {
-    stopTaskStream();
-    return;
-  }
-  if (state.taskStreamId === runningTask.id && state.taskAbort) return;
-  stopTaskStream();
-  const controller = new AbortController();
-  state.taskAbort = controller;
-  state.taskStreamId = runningTask.id;
-  consumeSse("/progress/" + encodeURIComponent(runningTask.id) + "/stream", {
-    signal: controller.signal,
-    onEvent(name, raw) {
-      let data = null;
-      try { data = JSON.parse(raw); } catch { return; }
-      if (name === "progress") {
-        state.progress = { taskId: runningTask.id, status: data.status || "running", progress: data };
-        renderChat();
-      } else if (name === "done") {
-        stopTaskStream();
-        scheduleRefresh();
-      }
-    }
-  }).catch(() => {
-    // SSE 失败时自动回退到 1.2s LIVE_MS 轮询
-  }).finally(() => {
-    if (state.taskAbort === controller) {
-      state.taskAbort = null;
-      state.taskStreamId = "";
-    }
-  });
-}
-
-/* ---------------- sidebar ---------------- */
-
-function initials(name) {
-  return String(name).replace(/[^a-z0-9]/gi, " ").trim().split(/\\s+/).slice(0, 2).map((part) => part[0] || "").join("").toUpperCase();
-}
-
-function budgetClass(spend, limit) {
-  if (limit === null || limit === undefined || limit <= 0) return "";
-  const ratio = spend / limit;
-  if (ratio >= 1) return "over";
-  if (ratio >= 0.8) return "warn";
-  return "";
-}
-
-function renderBudgetStrip(budget) {
-  const host = $("budget-strip");
-  if (!host) return;
-  if (!budget || (budget.teamBudgetUsd === null && !(budget.teammates || []).some((t) => t.budgetUsd !== null))) {
-    host.hidden = true;
-    host.innerHTML = "";
-    return;
-  }
-  host.hidden = false;
-  if (budget.teamBudgetUsd !== null) {
-    const pct = budget.teamBudgetUsd > 0 ? Math.min(100, Math.round((budget.teamSpendUsd / budget.teamBudgetUsd) * 100)) : 100;
-    const cls = budgetClass(budget.teamSpendUsd, budget.teamBudgetUsd);
-    host.innerHTML = '<div class="budget-head"><span>Team budget</span><strong>' + esc(money(budget.teamSpendUsd)) + " / " + esc(money(budget.teamBudgetUsd)) + "</strong></div>"
-      + '<div class="budget-bar"><div class="budget-fill ' + cls + '" style="width:' + pct + '%"></div></div>';
-  } else {
-    host.innerHTML = '<div class="budget-head"><span>Team spend</span><strong>' + esc(money(budget.teamSpendUsd || 0)) + "</strong></div>";
-  }
-}
-
-function renderBots(status) {
-  const host = $("botlist");
-  const bots = status.teammateDetails || [];
-  if (!bots.length) {
-    host.innerHTML = '<p class="muted" style="padding:8px">No teammates yet. Create one with <code>companion create &lt;name&gt;</code>.</p>';
-    return;
-  }
-  host.innerHTML = bots.map((bot) => {
-    const running = bot.running;
-    const last = bot.lastTask;
-    const preview = running
-      ? "working: " + running.instruction.slice(0, 42)
-      : last
-        ? (last.status === "failed" ? "failed: " : "") + String(last.instruction || "").slice(0, 42)
-        : (bot.persona || "idle").slice(0, 42);
-    const dot = running ? "busy" : "live";
-    const active = state.teammate === bot.name ? " active" : "";
-    const spendVal = bot.spend && bot.spend.totalCostUsd ? bot.spend.totalCostUsd : 0;
-    const spendBadge = bot.budgetUsd !== null && bot.budgetUsd !== undefined
-      ? money(spendVal) + "/" + money(bot.budgetUsd)
-      : (spendVal ? money(spendVal) : "");
-    return '<button class="bot' + active + '" data-name="' + esc(bot.name) + '">'
-      + '<span class="avatar' + (running ? " busy" : "") + '">' + esc(initials(bot.name)) + "</span>"
-      + '<span class="who"><span class="name">' + esc(bot.name)
-      + (spendBadge ? ' <span class="muted" style="font-weight:400;font-size:11px">' + esc(spendBadge) + "</span>" : "")
-      + '</span><span class="preview">' + esc(preview) + "</span></span>"
-      + '<span class="dot ' + dot + '"></span>'
-      + "</button>";
-  }).join("");
-}
-
-/* ---------------- chat ---------------- */
-
-function bubble(turn) {
-  const mine = '<div class="row me"><div class="bubble">' + esc(turn.instruction) + "</div></div>";
-  if (turn.status === "pending") {
-    return mine + '<div class="row bot"><div class="bubble"><span class="typing"><i></i><i></i><i></i></span>'
-      + ' <span class="muted">queued</span>'
-      + ' <button class="ghost danger cancel-task" data-id="' + esc(turn.id) + '">cancel</button>'
-      + "</div></div>";
-  }
-  const failed = turn.status === "failed";
-  const body = turn.result || turn.error || (turn.status === "cancelled" ? "(cancelled)" : "(running…)");
-  const meta = [turn.status, turn.usage ? (turn.usage.totalTokens ? turn.usage.totalTokens + " tok" : "") : "", turn.usage && turn.usage.costUsd ? money(turn.usage.costUsd) : "", when(turn.finishedAt || turn.createdAt)]
-    .filter(Boolean).join(" · ");
-  const chips = [];
-  if (turn.artifacts && turn.artifacts.counts) chips.push('<span class="chip">' + esc(artifactLabel(turn.artifacts.counts)) + "</span>");
-  return mine
-    + '<div class="row bot' + (failed ? " err" : "") + '"><div class="bubble">'
-    + '<div class="author">' + esc(state.teammate || "teammate") + "</div>"
-    + '<div class="msgtext">' + esc(String(body).slice(0, 4000)) + "</div>"
-    + '<div class="meta">' + esc(meta)
-    + (turn.artifacts && turn.artifacts.counts ? ' <button class="ghost show-files" data-id="' + esc(turn.id) + '">files</button>' : "")
-    + "</div>"
-    + '<div class="files" id="files-' + esc(turn.id) + '" hidden></div>'
-    + (chips.length ? '<div class="chips">' + chips.join("") + "</div>" : "")
-    + "</div></div>";
-}
-
-function cancelButton(progress) {
-  if (!progress || !progress.taskId) return "";
-  return ' <button class="ghost danger cancel-task" data-id="' + esc(progress.taskId) + '">stop</button>';
-}
-
-function typingBubble(progress) {
-  if (!progress) return "";
-  const stateText = progress.progress || {};
-  const thinking = stateText.thinking ? '<div class="thinking">' + esc(stateText.thinking.slice(-600)) + "</div>" : "";
-  const tools = (stateText.tools || []).length
-    ? '<div class="tools">' + stateText.tools.slice(-4).map((tool) => "<div>" + (tool.running ? "▸ " : "✓ ") + esc(tool.name) + " " + esc(tool.args) + "</div>").join("") + "</div>"
-    : "";
-  const text = stateText.text ? '<div class="msgtext">' + esc(stateText.text.slice(-2000)) + "</div>" : "";
-  const label = text || thinking || tools ? "" : '<span class="typing"><i></i><i></i><i></i></span> <span class="muted">working…</span>';
-  return '<div class="row bot"><div class="bubble">'
-    + '<div class="author">' + esc(state.teammate || "teammate") + "</div>"
-    + label + text + thinking + tools + cancelButton(progress) + "</div></div>";
-}
-
-function renderChat() {
-  const host = $("messages");
-  const thread = state.thread;
-  if (!thread) { host.innerHTML = ""; return; }
-  const turns = thread.turns || [];
-  if (!turns.length) {
-    host.innerHTML = '<div class="empty">Nothing here yet.' + NL + '<span class="muted">Write a message below — it runs in its own workspace, with its own files and memory.</span></div>';
-    return;
-  }
-  const running = turns.find((turn) => turn.status === "running");
-  const body = turns.map(bubble).join("");
-  const live = running ? typingBubble(state.progress) : "";
-  host.innerHTML = body + live + (thread.continuous ? "" : '<p class="muted" style="text-align:center;font-size:12px">cold start: this teammate does not keep context between tasks</p>');
-  host.scrollTop = host.scrollHeight;
-}
-
-function openTeammate(name) {
-  state.teammate = name;
-  localStorage.setItem(NAMES_KEY, name);
-  $("chatpane").hidden = false;
-  document.body.classList.add("chat-open");
-  $("chat-name").textContent = "@" + name;
-  state.thread = null;
-  state.progress = null;
-  stopTaskStream();
-  $("messages").innerHTML = '<div class="empty">loading…</div>';
-  refresh();
-}
-
-function showList() {
-  state.teammate = "";
-  localStorage.removeItem(NAMES_KEY);
-  stopTaskStream();
-  document.body.classList.remove("chat-open");
-  $("chatpane").hidden = true;
-}
-
-/* ---------------- data ---------------- */
-
-async function refresh() {
-  if (!token()) { stopGlobalStream(); stopTaskStream(); openPanel("settings"); setConn("err", "no token"); return; }
-  try {
-    const status = await api("/status");
-    state.status = status;
-    state.budget = status.budget || null;
-    renderBots(status);
-    renderBudgetStrip(state.budget);
-    setConn("ok", state.sseMode ? "live · sse" : "live");
-    startGlobalStream();
-    if (state.teammate) {
-      const bot = (status.teammateDetails || []).find((entry) => entry.name === state.teammate);
-      $("chat-sub").textContent = bot
-        ? [
-            bot.model || "default model",
-            "context: " + (bot.context ? "continuous" : "cold start"),
-            bot.spend && bot.spend.totalCostUsd ? money(bot.spend.totalCostUsd) : ""
-          ].filter(Boolean).join(" · ")
-        : "";
-      state.thread = await api("/thread/" + encodeURIComponent(state.teammate) + "?n=30");
-      const running = (state.thread.turns || []).find((turn) => turn.status === "running");
-      if (running) {
-        if (!state.taskStreamId || state.taskStreamId !== running.id) {
-          state.progress = await api("/progress/" + encodeURIComponent(running.id)).catch(() => null);
-        }
-        syncTaskStream(running);
-      } else {
-        state.progress = null;
-        stopTaskStream();
-      }
-      renderChat();
-    } else {
-      stopTaskStream();
-    }
-    const approvals = await api("/approvals").catch(() => ({ pending: [] }));
-    const badge = $("approvals-badge");
-    badge.hidden = !(approvals.pending || []).length;
-    badge.textContent = String((approvals.pending || []).length);
-    if (state.panel === "approvals") renderApprovals(approvals);
-    else if (state.panel === "topology") loadTopology();
-    else if (state.panel === "budget") loadBudget();
-  } catch (error) {
-    if (error.code === 401) { stopGlobalStream(); stopTaskStream(); setConn("err", "bad token"); openPanel("settings"); }
-    else setConn("err", "offline");
-  }
-}
-
-function startPolling() {
-  clearInterval(state.timer);
-  state.timer = setInterval(() => {
-    if (!document.hidden && !state.sseMode) refresh();
-  }, POLL_MS);
-  clearInterval(state.live);
-  state.live = setInterval(async () => {
-    if (document.hidden || !state.teammate || !state.thread) return;
-    const running = (state.thread.turns || []).find((turn) => turn.status === "running");
-    if (!running || state.taskStreamId === running.id) return;
+  function persist() {
+    if (!storage || typeof storage.setItem !== "function") return;
     try {
-      state.progress = await api("/progress/" + encodeURIComponent(running.id));
-      renderChat();
-    } catch { /* transient */ }
-  }, LIVE_MS);
-}
+      storage.setItem(storageKey, JSON.stringify({ version: 1, nextSeq, items, resolved: resolved.slice(-50), seenIds }));
+    } catch (e) { void e; }
+  }
+  function emitChange() {
+    const snap = snapshot();
+    for (const fn of listeners) {
+      try { fn(snap); } catch (e) { void e; }
+    }
+  }
+  function serialize() {
+    return JSON.stringify({ version: 1, nextSeq, items: items.map(clone), resolved: resolved.map(clone), seenIds: Object.assign({}, seenIds) });
+  }
+  function restore(raw) {
+    let parsed = raw;
+    if (typeof raw === "string") {
+      try { parsed = JSON.parse(raw); } catch (err) { return { ok: false, error: err && err.message ? err.message : "invalid JSON", count: items.length }; }
+    }
+    if (!parsed || typeof parsed !== "object") return { ok: false, error: "invalid snapshot", count: items.length };
+    const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+    const rawResolved = Array.isArray(parsed.resolved) ? parsed.resolved : [];
+    items = rawItems
+      .filter((e) => e && typeof e.requestId === "string" && (e.decision === "approve" || e.decision === "deny"))
+      .map((e, idx) => ({
+        seq: Number.isFinite(e.seq) ? Number(e.seq) : idx + 1,
+        requestId: e.requestId,
+        decision: e.decision,
+        clientDecisionId: typeof e.clientDecisionId === "string" && e.clientDecisionId ? e.clientDecisionId : genId(),
+        note: typeof e.note === "string" ? e.note.slice(0, 500) : "",
+        status: e.status === "submitting" ? "queued" : (e.status || "queued"),
+        attempts: Math.max(0, Number(e.attempts) || 0),
+        lastError: e.lastError || null,
+        nextRetryAt: Number.isFinite(e.nextRetryAt) ? Number(e.nextRetryAt) : null,
+        createdAt: e.createdAt || isoNow(),
+        updatedAt: e.updatedAt || isoNow()
+      }))
+      .sort((a, b) => a.seq - b.seq);
+    resolved = rawResolved.filter((e) => e && e.requestId).map(clone).slice(-50);
+    seenIds = parsed.seenIds && typeof parsed.seenIds === "object" ? Object.assign({}, parsed.seenIds) : {};
+    for (const e of items) if (!seenIds[e.clientDecisionId]) rememberSeen(e.clientDecisionId, { requestId: e.requestId, decision: e.decision, status: e.status });
+    const maxItemSeq = items.reduce((m, e) => Math.max(m, e.seq), 0);
+    nextSeq = Math.max(Number(parsed.nextSeq) || 1, maxItemSeq + 1);
+    persist();
+    emitChange();
+    return { ok: true, count: items.length };
+  }
 
-/* ---------------- panels ---------------- */
+  if (opts.initialState !== undefined && opts.initialState !== null) {
+    restore(opts.initialState);
+  } else if (storage && typeof storage.getItem === "function") {
+    try {
+      const saved = storage.getItem(storageKey);
+      if (saved) restore(saved);
+    } catch (e) { void e; }
+  }
 
-function openPanel(kind) {
-  state.panel = kind;
-  const titles = {
-    approvals: "Needs your approval",
-    routines: "Scheduled routines",
-    topology: "Collaboration topology",
-    budget: "Cost budgets",
-    settings: "Connection",
-    log: "Task log"
+  function enqueue(input) {
+    const src = input && typeof input === "object" ? input : {};
+    const requestId = String(src.requestId || "").trim();
+    const decision = String(src.decision || "").trim();
+    if (!requestId) throw new Error("requestId is required");
+    if (decision !== "approve" && decision !== "deny") throw new Error('decision must be "approve" or "deny"');
+    const clientDecisionId = typeof src.clientDecisionId === "string" && src.clientDecisionId.trim()
+      ? src.clientDecisionId.trim().slice(0, 128) : genId();
+    const note = typeof src.note === "string" ? src.note.trim().slice(0, 500) : "";
+
+    const activeByCid = items.find((e) => e.clientDecisionId === clientDecisionId);
+    if (activeByCid) return { ok: true, deduplicated: true, reason: "clientDecisionId", entry: clone(activeByCid) };
+    const resolvedByCid = resolved.find((e) => e.clientDecisionId === clientDecisionId);
+    if (resolvedByCid) return { ok: true, deduplicated: true, reason: "clientDecisionId", entry: clone(resolvedByCid) };
+    if (Object.prototype.hasOwnProperty.call(seenIds, clientDecisionId)) {
+      return { ok: true, deduplicated: true, reason: "clientDecisionId", entry: clone(seenIds[clientDecisionId]) };
+    }
+
+    const activeByReq = items.find((e) => e.requestId === requestId);
+    if (activeByReq) {
+      if (activeByReq.decision === decision) {
+        return { ok: true, deduplicated: true, reason: "requestId", entry: clone(activeByReq) };
+      }
+      if (activeByReq.status !== "submitting") {
+        activeByReq.decision = decision;
+        activeByReq.note = note;
+        activeByReq.clientDecisionId = clientDecisionId;
+        activeByReq.status = "queued";
+        activeByReq.attempts = 0;
+        activeByReq.nextRetryAt = null;
+        activeByReq.lastError = null;
+        activeByReq.updatedAt = isoNow();
+        rememberSeen(clientDecisionId, { requestId, decision, status: "queued" });
+        persist(); emitChange();
+        return { ok: true, deduplicated: false, updated: true, entry: clone(activeByReq) };
+      }
+    }
+
+    const entry = {
+      seq: nextSeq++, requestId, decision, clientDecisionId, note,
+      status: "queued", attempts: 0, lastError: null, nextRetryAt: null,
+      createdAt: src.createdAt || isoNow(), updatedAt: isoNow()
+    };
+    items.push(entry);
+    rememberSeen(clientDecisionId, { requestId, decision, status: "queued" });
+    persist(); emitChange();
+    return { ok: true, deduplicated: false, entry: clone(entry) };
+  }
+
+  function extractHttpStatus(errOrRes) {
+    if (!errOrRes || typeof errOrRes !== "object") return null;
+    if (typeof errOrRes.status === "number") return errOrRes.status;
+    if (typeof errOrRes.code === "number") return errOrRes.code;
+    return null;
+  }
+
+  function moveToResolved(entry, patch) {
+    const idx = items.findIndex((e) => e.clientDecisionId === entry.clientDecisionId);
+    if (idx !== -1) items.splice(idx, 1);
+    const settled = Object.assign({}, entry, patch, { resolvedAt: isoNow(), updatedAt: isoNow() });
+    resolved.push(settled);
+    if (resolved.length > 50) resolved = resolved.slice(-50);
+    rememberSeen(settled.clientDecisionId, { requestId: settled.requestId, decision: settled.decision, status: settled.status, existingDecision: settled.existingDecision || null });
+    return settled;
+  }
+
+  function scheduleBackoff(delayMs) {
+    cancelRetryTimer();
+    if (!online || !items.length) return;
+    retryTimer = setTimer(() => {
+      retryTimer = null;
+      if (online) void flush();
+    }, Math.max(0, delayMs));
+    if (retryTimer && typeof retryTimer.unref === "function") retryTimer.unref();
+  }
+
+  async function runFlush(flushOpts = {}) {
+    const summary = { processed: 0, synced: 0, converged: 0, failed: 0, deferred: 0, skippedOffline: !online };
+    if (!online || !items.length) return summary;
+    cancelRetryTimer();
+
+    while (online && items.length > 0) {
+      const head = items[0];
+      const curNow = now();
+      if (head.status === "retry_wait" && !flushOpts.ignoreBackoff && head.nextRetryAt && head.nextRetryAt > curNow) {
+        summary.deferred = items.length;
+        scheduleBackoff(head.nextRetryAt - curNow);
+        break;
+      }
+      head.status = "submitting";
+      head.updatedAt = isoNow();
+      persist(); emitChange();
+
+      let res = null;
+      let err = null;
+      try {
+        res = await submitFn(clone(head));
+      } catch (thrown) {
+        err = thrown;
+      }
+
+      const status = extractHttpStatus(err || res);
+      const isConflict = status === 409 || Boolean((res && res.conflict) || (err && err.conflict));
+      if (isConflict) {
+        const payload = err && err.body ? err.body : (res || err || {});
+        const settled = moveToResolved(head, {
+          status: "converged_conflict",
+          conflict: true,
+          existingDecision: payload.existingDecision || payload.decision || null
+        });
+        persist(); emitChange();
+        if (typeof opts.onConverged === "function") opts.onConverged(clone(settled), payload);
+        summary.processed += 1; summary.converged += 1;
+        continue;
+      }
+
+      const isPermanent = status === 400 || status === 404;
+      if (isPermanent) {
+        const msg = (err && err.message) || (res && res.error) || ("HTTP " + status);
+        const settled = moveToResolved(head, { status: "failed", permanent: true, lastError: msg });
+        persist(); emitChange();
+        if (typeof opts.onError === "function") opts.onError(clone(settled), err || new Error(msg));
+        summary.processed += 1; summary.failed += 1;
+        continue;
+      }
+
+      const isFailure = Boolean(err) || (status !== null && status >= 400) || (res && res.ok === false);
+      if (!isFailure) {
+        const settled = moveToResolved(head, { status: "synced", serverResponse: res ?? null });
+        persist(); emitChange();
+        if (typeof opts.onSynced === "function") opts.onSynced(clone(settled), res);
+        summary.processed += 1; summary.synced += 1;
+        continue;
+      }
+
+      if (!online) {
+        head.status = "queued";
+        head.nextRetryAt = null;
+        head.updatedAt = isoNow();
+        persist(); emitChange();
+        summary.deferred = items.length;
+        break;
+      }
+
+      head.attempts += 1;
+      head.lastError = (err && err.message) || (res && res.error) || (status ? "HTTP " + status : "submit failed");
+      if (head.attempts >= maxRetries) {
+        const settled = moveToResolved(head, { status: "failed", permanent: false, lastError: head.lastError });
+        persist(); emitChange();
+        if (typeof opts.onError === "function") opts.onError(clone(settled), err || new Error(head.lastError));
+        summary.processed += 1; summary.failed += 1;
+        continue;
+      }
+
+      const delay = Math.min(maxDelayMs, Math.round(baseDelayMs * Math.pow(backoffFactor, head.attempts - 1)));
+      head.status = "retry_wait";
+      head.retryDelayMs = delay;
+      head.nextRetryAt = now() + delay;
+      head.updatedAt = isoNow();
+      persist(); emitChange();
+      summary.deferred = items.length;
+      scheduleBackoff(delay);
+      break;
+    }
+    return summary;
+  }
+
+  function flush(flushOpts = {}) {
+    if (activeFlush) {
+      rerunFlush = true;
+      return activeFlush;
+    }
+    activeFlush = (async () => {
+      let last = await runFlush(flushOpts);
+      while (rerunFlush && online && items.length > 0) {
+        rerunFlush = false;
+        if (items[0].status === "retry_wait" && !flushOpts.ignoreBackoff) break;
+        last = await runFlush(flushOpts);
+      }
+      return last;
+    })().finally(() => { activeFlush = null; rerunFlush = false; });
+    return activeFlush;
+  }
+
+  function setOnline(nextOnline, setOpts = {}) {
+    online = Boolean(nextOnline);
+    if (!online) {
+      cancelRetryTimer();
+      emitChange();
+      return Promise.resolve(snapshot());
+    }
+    for (const entry of items) {
+      if (entry.status === "retry_wait") {
+        entry.nextRetryAt = null;
+        entry.status = "queued";
+      }
+    }
+    persist(); emitChange();
+    if (setOpts.autoFlush !== false && items.length > 0) return flush({ ignoreBackoff: true });
+    return Promise.resolve({ processed: 0, synced: 0, converged: 0, failed: 0, deferred: 0, skippedOffline: false });
+  }
+
+  async function submitOrQueue(input) {
+    const enq = enqueue(input);
+    if (!online) return Object.assign({}, enq, { queuedOffline: true, online: false, flushed: null });
+    const flushed = await flush({ ignoreBackoff: true });
+    return Object.assign({}, enq, { queuedOffline: false, online: true, flushed });
+  }
+
+  function retryFailed() {
+    const recoverable = resolved.filter((e) => e.status === "failed" && !e.permanent);
+    if (!recoverable.length) return 0;
+    resolved = resolved.filter((e) => !(e.status === "failed" && !e.permanent));
+    for (const entry of recoverable) {
+      items.push(Object.assign({}, entry, { status: "queued", attempts: 0, nextRetryAt: null, lastError: null, updatedAt: isoNow() }));
+    }
+    items.sort((a, b) => a.seq - b.seq);
+    persist(); emitChange();
+    if (online) void flush({ ignoreBackoff: true });
+    return recoverable.length;
+  }
+
+  return {
+    enqueue,
+    submitOrQueue,
+    flush,
+    setOnline,
+    isOnline: () => online,
+    list: () => items.map(clone),
+    getState: snapshot,
+    snapshot,
+    serialize,
+    restore,
+    retryFailed,
+    clearResolved: () => { resolved = []; persist(); emitChange(); },
+    remove: (clientDecisionId) => {
+      const before = items.length;
+      items = items.filter((e) => e.clientDecisionId !== clientDecisionId);
+      if (items.length !== before) { persist(); emitChange(); return true; }
+      return false;
+    },
+    subscribe: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+    destroy: () => { cancelRetryTimer(); listeners.clear(); }
   };
-  $("panel-title").textContent = titles[kind] || kind;
-  $("panel").hidden = false;
-  $("panel-body").innerHTML = '<p class="muted">loading…</p>';
-  if (kind === "approvals") loadApprovals();
-  else if (kind === "routines") loadRoutines();
-  else if (kind === "topology") loadTopology();
-  else if (kind === "budget") loadBudget();
-  else if (kind === "settings") renderSettings();
-  else if (kind === "log") renderLog();
 }
 
-function closePanel() {
-  state.panel = "";
-  $("panel").hidden = true;
-}
-
-async function loadApprovals() {
-  try { renderApprovals(await api("/approvals")); }
-  catch (error) { $("panel-body").innerHTML = '<p class="muted">' + esc(error.message) + "</p>"; }
-}
-
-function renderApprovals(payload) {
-  const pending = (payload && payload.pending) || [];
-  const history = (payload && payload.history) || [];
-  const body = $("panel-body");
-  if (!pending.length) {
-    body.innerHTML = '<p class="muted">Nothing waiting. High-risk teammate actions park here until you decide.</p>'
-      + (history.length ? '<h4 class="muted">recent decisions</h4>' + history.slice(0, 8).map((entry) =>
-        '<div class="card"><div class="row2"><span>' + esc(entry.requestId.slice(0, 8)) + "</span><span class=\\"muted\\" style=\\"margin-left:auto\\">" + esc(entry.decision) + "</span></div></div>").join("") : "");
-    return;
-  }
-  body.innerHTML = pending.map((request) =>
-    '<div class="card"><div class="row2"><strong>' + esc(request.toolName) + "</strong>"
-    + '<span class="muted" style="margin-left:auto">' + esc(Math.round((request.ageMs || 0) / 1000)) + "s ago</span></div>"
-    + '<div class="reason">' + esc(request.reason) + "</div>"
-    + (request.summary ? "<pre>" + esc(String(request.summary).slice(0, 1200)) + "</pre>" : "")
-    + '<div class="actions">'
-    + '<button class="approve primary" data-id="' + esc(request.requestId) + '">Approve</button>'
-    + '<button class="deny danger" data-id="' + esc(request.requestId) + '">Deny</button>'
-    + "</div></div>"
+/** 渲染离线审批队列与交互式裁决表单 HTML 片段（全字段严格 HTML 转义）。 */
+export function buildOfflineApprovalHtml({ pending = [], queueState = null, online = true, diffHtml = "" } = {}) {
+  const state = queueState || { items: [], resolved: [], stats: { pending: 0, converged: 0, failed: 0 } };
+  const items = Array.isArray(state.items) ? state.items : [];
+  const resolved = Array.isArray(state.resolved) ? state.resolved : [];
+  const statusText = online ? "Online · auto-sync ready" : "Offline · decisions staged locally";
+  const statusClass = online ? "ok" : "warn";
+  const queueRows = items.map((item) =>
+    '<div class="offline-item" data-client-decision-id="' + escapeHtml(item.clientDecisionId) + '">'
+    + '<span class="offline-tag">' + escapeHtml(item.decision) + "</span>"
+    + '<span class="offline-req">' + escapeHtml(item.requestId) + "</span>"
+    + '<span class="muted" style="margin-left:auto">' + escapeHtml(item.status)
+    + (item.attempts ? " (#" + item.attempts + ")" : "") + "</span></div>"
   ).join("");
-}
+  const recentConverged = resolved.filter((e) => e.status === "converged_conflict").slice(-3).map((e) =>
+    '<div class="offline-item converged"><span>' + escapeHtml(e.requestId)
+    + '</span><span class="muted" style="margin-left:auto">converged (' + escapeHtml(e.existingDecision || "decided") + ")</span></div>"
+  ).join("");
+  const optionsHtml = pending.map((req) =>
+    '<option value="' + escapeHtml(req.requestId) + '">' + escapeHtml(req.toolName || "tool") + " · " + escapeHtml(req.requestId.slice(0, 12)) + "</option>"
+  ).join("");
+  const formHtml = pending.length
+    ? '<form id="offline-approval-form" data-offline-approval-form="1" class="card offline-form">'
+      + '<div class="field"><label for="offline-req-select">Pending request</label>'
+      + '<select id="offline-req-select" name="requestId">' + optionsHtml + "</select></div>"
+      + '<div class="field"><label for="offline-note-input">Decision note (optional)</label>'
+      + '<input id="offline-note-input" name="note" type="text" placeholder="reason or context"></div>'
+      + '<div class="actions">'
+      + '<button type="submit" name="decision" value="approve" class="primary">Queue / Approve</button>'
+      + '<button type="submit" name="decision" value="deny" class="danger">Queue / Deny</button>'
+      + "</div></form>"
+    : "";
 
-async function loadRoutines() {
-  const body = $("panel-body");
-  const status = state.status || await api("/status").catch(() => ({ routineDetails: [], teammates: [] })).then((value) => value);
-  const routines = status.routineDetails || [];
-  const teammates = status.teammates || [];
-  body.innerHTML = '<div id="routine-form">'
-    + '<div class="field"><label>Teammate</label><select id="routine-teammate">' + teammates.map((name) => '<option value="' + esc(name) + '">@' + esc(name) + "</option>").join("") + "</select></div>"
-    + '<div class="field"><label>Every</label><select id="routine-every">'
-    + '<option value="15m">every 15m</option><option value="30m" selected>every 30m</option>'
-    + '<option value="1h">every 1h</option><option value="6h">every 6h</option><option value="1d">every 1d</option>'
-    + "</select></div>"
-    + '<div class="field"><label>Instruction</label><textarea id="routine-instruction" rows="3" placeholder="What should run on this schedule?"></textarea></div>'
-    + '<div class="actions"><button id="routine-save" class="primary">Create routine</button><span id="routine-msg" class="muted"></span></div>'
-    + "</div><div id='routines' style='margin-top:14px'></div>"
-    + (teammates.length ? "" : '<p class="muted">Create a teammate first.</p>');
-  $("routines").innerHTML = routines.length
-    ? routines.map((routine) =>
-      '<div class="card"><div class="row2"><strong>@' + esc(routine.teammate) + "</strong>"
-      + '<span class="muted">every ' + esc(Math.round(routine.everyMs / 60000)) + "m</span>"
-      + '<span class="muted" style="margin-left:auto">' + esc(routine.nextRunAt ? "next " + when(routine.nextRunAt) : "due now") + "</span>"
-      + '<button class="ghost remove-routine danger" data-id="' + esc(routine.id) + '">remove</button></div>'
-      + '<div class="muted" style="margin-top:6px">' + esc(routine.instruction) + "</div></div>").join("")
-    : '<p class="muted">No routines.</p>';
-}
-
-function renderTopologySvg(topo) {
-  const nodes = (topo && topo.nodes) || [];
-  const edges = (topo && topo.edges) || [];
-  const W = 380;
-  const H = 250;
-  if (!nodes.length) {
-    return '<svg class="topo-svg" viewBox="0 0 380 120" role="img" aria-label="Collaboration topology"><text x="190" y="64" text-anchor="middle" class="topo-node-sub">No teammates yet</text></svg>';
-  }
-  const pos = {};
-  const cx = W / 2;
-  const cy = H / 2;
-  const rx = nodes.length <= 2 ? 95 : 122;
-  const ry = nodes.length <= 2 ? 1 : 80;
-  nodes.forEach((node, idx) => {
-    const angle = (Math.PI * 2 * idx) / nodes.length - Math.PI / 2;
-    pos[node.name] = {
-      x: Math.round(cx + Math.cos(angle) * rx),
-      y: Math.round(cy + Math.sin(angle) * ry)
-    };
-  });
-  const colors = { delegate: "var(--accent-ink)", hire: "var(--ok)", message: "var(--warn)", report: "var(--dim)" };
-  const svgEdges = edges.map((edge, idx) => {
-    const a = pos[edge.from];
-    const b = pos[edge.to];
-    if (!a || !b) return "";
-    const stroke = colors[edge.kind] || "var(--dim)";
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy) || 1;
-    const pad = 24;
-    const sx = a.x + (dx / len) * pad;
-    const sy = a.y + (dy / len) * pad;
-    const tx = b.x - (dx / len) * (pad + 4);
-    const ty = b.y - (dy / len) * (pad + 4);
-    const offset = ((idx % 3) - 1) * 14;
-    const mx = (sx + tx) / 2 - (dy / len) * offset;
-    const my = (sy + ty) / 2 + (dx / len) * offset;
-    return '<path d="M ' + sx.toFixed(1) + " " + sy.toFixed(1) + " Q " + mx.toFixed(1) + " " + my.toFixed(1) + " " + tx.toFixed(1) + " " + ty.toFixed(1)
-      + '" fill="none" stroke="' + stroke + '" stroke-width="1.8" marker-end="url(#topo-arrow)"/>'
-      + '<text x="' + mx.toFixed(1) + '" y="' + (my - 3).toFixed(1) + '" text-anchor="middle" class="topo-edge-label">'
-      + esc(edge.kind + " x" + edge.count) + "</text>";
-  }).join("");
-  const svgNodes = nodes.map((node) => {
-    const p = pos[node.name];
-    const stroke = node.activeTasks ? "var(--warn)" : "var(--accent-ink)";
-    return '<g transform="translate(' + p.x + "," + p.y + ')">'
-      + '<circle r="21" fill="var(--card)" stroke="' + stroke + '" stroke-width="2"/>'
-      + '<text y="4" text-anchor="middle" class="topo-node-label">@' + esc(node.name.slice(0, 10)) + "</text>"
-      + '<text y="33" text-anchor="middle" class="topo-node-sub">' + esc(money(node.spendUsd || 0)) + "</text>"
-      + "</g>";
-  }).join("");
-  return '<svg class="topo-svg" viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Collaboration topology">'
-    + '<defs><marker id="topo-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
-    + '<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-ink)"/></marker></defs>'
-    + svgEdges + svgNodes + "</svg>";
-}
-
-async function loadTopology() {
-  try {
-    const topo = await api("/topology");
-    state.topology = topo;
-    renderTopology(topo);
-  } catch (error) {
-    $("panel-body").innerHTML = '<p class="muted">' + esc(error.message) + "</p>";
-  }
-}
-
-function renderTopology(topo) {
-  const body = $("panel-body");
-  const edges = (topo && topo.edges) || [];
-  const chains = (topo && topo.chains) || [];
-  const summary = (topo && topo.summary) || {};
-  body.innerHTML = renderTopologySvg(topo)
-    + '<div class="topo-legend">'
-    + '<span class="chip">nodes: ' + esc(summary.teammates || 0) + "</span>"
-    + '<span class="chip">delegations: ' + esc(summary.delegations || 0) + "</span>"
-    + '<span class="chip">hires: ' + esc(summary.hires || 0) + "</span>"
-    + '<span class="chip">messages: ' + esc(summary.messages || 0) + "</span>"
+  return '<section class="offline-queue-box" data-offline-queue="1">'
+    + '<div class="offline-queue-head"><span class="hdiff-badge ' + statusClass + '" data-offline-banner="1">' + escapeHtml(statusText) + "</span>"
+    + '<span class="muted">queued: ' + items.length + "</span>"
+    + (items.length ? '<button type="button" id="offline-replay" class="ghost">Replay</button>' : "")
+    + (resolved.some((e) => e.status === "failed" && !e.permanent) ? '<button type="button" id="offline-retry" class="ghost">Retry failed</button>' : "")
+    + (resolved.length ? '<button type="button" id="offline-clear" class="ghost">Clear</button>' : "")
     + "</div>"
-    + (edges.length
-      ? edges.map((edge) => '<div class="card"><div class="row2"><strong>@' + esc(edge.from) + " → @" + esc(edge.to) + "</strong>"
-          + '<span class="chip" style="margin-left:auto">' + esc(edge.kind + " · " + edge.count) + "</span></div></div>").join("")
-      : '<p class="muted">No collaboration edges recorded yet.</p>')
-    + (chains.length
-      ? '<h4 class="muted">Recent delegation chains</h4>' + chains.slice(-6).reverse().map((c) =>
-          '<div class="card"><div class="row2"><span>@' + esc(c.from) + " → @" + esc(c.to) + "</span>"
-          + '<span class="muted" style="margin-left:auto">' + esc(c.status) + " · depth " + esc(c.depth) + "</span></div></div>").join("")
-      : "");
+    + (queueRows ? '<div class="offline-list">' + queueRows + "</div>" : "")
+    + (recentConverged ? '<div class="offline-list">' + recentConverged + "</div>" : "")
+    + formHtml
+    + (diffHtml ? '<div class="offline-diff-wrap">' + diffHtml + "</div>" : "")
+    + "</section>";
 }
 
-async function loadBudget() {
-  try {
-    const budget = await api("/budget");
-    state.budget = budget;
-    renderBudgetStrip(budget);
-    renderBudgetPanel(budget);
-  } catch (error) {
-    $("panel-body").innerHTML = '<p class="muted">' + esc(error.message) + "</p>";
-  }
+/** 组合生成带自适应 Hunk 折叠 Diff 与离线审批表单的完整 HTML 片段。 */
+export function buildInteractiveDiffFormHtml({ diff = "", pending = [], queueState = null, online = true, diffOptions = {} } = {}) {
+  const diffHtml = diff ? renderHunkDiffHtml(diff, diffOptions) : "";
+  return buildOfflineApprovalHtml({ pending, queueState, online, diffHtml });
 }
 
-function renderBudgetPanel(budget) {
-  const teamPct = budget.teamBudgetUsd ? Math.min(100, Math.round((budget.teamSpendUsd / budget.teamBudgetUsd) * 100)) : 0;
-  const teamCls = budgetClass(budget.teamSpendUsd, budget.teamBudgetUsd);
-  const rows = (budget.teammates || []).map((t) => {
-    const pct = t.budgetUsd ? Math.min(100, Math.round((t.spendUsd / t.budgetUsd) * 100)) : 0;
-    const cls = budgetClass(t.spendUsd, t.budgetUsd);
-    return '<div class="card"><div class="row2"><strong>@' + esc(t.name) + "</strong>"
-      + '<span class="muted" style="margin-left:auto">' + esc(money(t.spendUsd)) + (t.budgetUsd !== null ? " / " + esc(money(t.budgetUsd)) : " (unlimited)") + "</span></div>"
-      + (t.budgetUsd !== null ? '<div class="budget-bar" style="margin-top:8px"><div class="budget-fill ' + cls + '" style="width:' + pct + '%"></div></div>' : "")
-      + '<div class="actions"><input class="teammate-budget-input" data-name="' + esc(t.name) + '" type="number" min="0" step="0.01" placeholder="USD cap (empty = clear)" value="' + (t.budgetUsd !== null ? esc(t.budgetUsd) : "") + '">'
-      + '<button class="save-teammate-budget" data-name="' + esc(t.name) + '">Set</button></div></div>';
-  }).join("");
-  $("panel-body").innerHTML = '<div class="card">'
-    + '<div class="row2"><strong>Team budget</strong><span class="muted" style="margin-left:auto">'
-    + esc(money(budget.teamSpendUsd || 0)) + (budget.teamBudgetUsd !== null ? " / " + esc(money(budget.teamBudgetUsd)) : " (unlimited)") + "</span></div>"
-    + (budget.teamBudgetUsd !== null ? '<div class="budget-bar" style="margin-top:8px"><div class="budget-fill ' + teamCls + '" style="width:' + teamPct + '%"></div></div>' : "")
-    + '<div class="field" style="margin-top:12px"><label>Team cap (USD, empty to clear)</label>'
-    + '<input id="team-budget-input" type="number" min="0" step="0.01" placeholder="e.g. 5.00" value="' + (budget.teamBudgetUsd !== null ? esc(budget.teamBudgetUsd) : "") + '"></div>'
-    + '<div class="actions"><button id="team-budget-save" class="primary">Update team cap</button></div></div>'
-    + (rows || '<p class="muted">No teammates yet.</p>');
-}
+const HUNK_DIFF_RUNTIME_JS = "var __companionHunkDiff = (" + createHunkDiffToolkit.toString() + ")();\nvar escapeHtml = __companionHunkDiff.escapeHtml;";
+const OFFLINE_QUEUE_RUNTIME_JS = "var createOfflineApprovalQueue = " + createOfflineApprovalQueue.toString() + ";\nvar buildOfflineApprovalHtml = " + buildOfflineApprovalHtml.toString() + ";";
 
-function renderSettings() {
-  $("panel-body").innerHTML = '<div class="card">'
-    + '<p class="muted">Paste the bearer token printed by <code>companion serve</code> (it lives in <code>.pi/companion/webhook-token</code>). It stays in this browser only.</p>'
-    + '<div class="field"><label>Token</label><input id="token-input" type="password" placeholder="bearer token" value="' + esc(token()) + '"></div>'
-    + '<div class="actions"><button id="token-save" class="primary">Save</button></div>'
-    + "</div>";
-}
-
-async function renderLog() {
-  if (!state.teammate) { $("panel-body").innerHTML = '<p class="muted">Open a teammate first.</p>'; return; }
-  const turns = (state.thread && state.thread.turns) || [];
-  const target = turns.slice().reverse().find((turn) => turn.status === "running") || turns[turns.length - 1];
-  if (!target) { $("panel-body").innerHTML = '<p class="muted">No task yet.</p>'; return; }
-  try {
-    const payload = await api("/log/" + encodeURIComponent(target.id) + "?lines=120");
-    $("panel-body").innerHTML = '<p class="muted">' + esc(target.id.slice(0, 8)) + " · " + esc(target.status) + "</p><pre style=\\"margin:0;font:12px/1.4 var(--mono);white-space:pre-wrap;color:var(--ink-soft);background:var(--sunken);border-radius:10px;padding:12px\\">"
-      + esc((payload.lines || []).join(NL)) + "</pre>";
-  } catch (error) {
-    $("panel-body").innerHTML = '<p class="muted">' + esc(error.message) + "</p>";
-  }
-}
-
-/* ---------------- artifacts ---------------- */
-
-function artifactLabel(counts) {
-  const parts = [];
-  if (counts.added) parts.push(counts.added + " added");
-  if (counts.modified) parts.push(counts.modified + " modified");
-  if (counts.deleted) parts.push(counts.deleted + " deleted");
-  return parts.join(", ") || "no file changes";
-}
-
-async function showFiles(taskId) {
-  const host = document.getElementById("files-" + taskId);
-  if (!host) return;
-  if (!host.hidden) { host.hidden = true; return; }
-  host.hidden = false;
-  host.innerHTML = '<p class="muted">loading…</p>';
-  try {
-    const manifest = await api("/artifacts/" + encodeURIComponent(taskId));
-    const rows = [];
-    const add = (kind, item) => {
-      rows.push('<div class="file"><span class="muted" style="width:64px">' + esc(kind) + "</span>"
-        + '<span style="flex:1;overflow:hidden;text-overflow:ellipsis">' + esc(item.path) + "</span>"
-        + '<a href="/artifact/' + encodeURIComponent(taskId) + '/raw?path=' + encodeURIComponent(item.path) + '">get</a>'
-        + (kind !== "deleted" && item.diffable ? ' <button class="ghost diff-btn" data-id="' + esc(taskId) + '" data-path="' + esc(item.path) + '">diff</button>' : "")
-        + "</div>");
-    };
-    (manifest.added || []).forEach((item) => add("added", item));
-    (manifest.modified || []).forEach((item) => add("modified", item));
-    (manifest.deleted || []).forEach((item) => add("deleted", item));
-    host.innerHTML = '<div class="card" style="padding:8px 10px">' + (rows.join("") || '<span class="muted">no file changes</span>') + "</div>"
-      + '<div class="actions" style="display:flex;gap:8px;margin-top:8px">'
-      + '<a class="chip" href="/patch/' + encodeURIComponent(taskId) + '">patch</a>'
-      + '<button class="ghost danger revert-task" data-id="' + esc(taskId) + '">revert task</button>'
-      + "</div>"
-      + '<div class="diff" id="diff-' + esc(taskId) + '" hidden></div>';
-  } catch (error) {
-    host.innerHTML = '<p class="muted">' + esc(error.message) + "</p>";
-  }
-}
-
-async function showDiff(taskId, relPath) {
-  const box = document.getElementById("diff-" + taskId);
-  if (!box) return;
-  box.hidden = false;
-  box.textContent = "loading…";
-  try {
-    const diff = await api("/artifact/" + encodeURIComponent(taskId) + "/diff?path=" + encodeURIComponent(relPath));
-    box.innerHTML = (diff.hunks || []).map((hunk) => {
-      const cls = hunk.type === "added" ? "a" : hunk.type === "removed" ? "r" : "c";
-      const sign = hunk.type === "added" ? "+" : hunk.type === "removed" ? "-" : " ";
-      return '<span class="' + cls + '">' + esc(sign + " " + hunk.text) + "</span>";
-    }).join(NL);
-  } catch (error) {
-    box.textContent = error.message;
-  }
-}
-
-/* ---------------- events ---------------- */
-
-$("botlist").addEventListener("click", (event) => {
-  const button = event.target.closest(".bot");
-  if (!button) return;
-  openTeammate(button.dataset.name);
-});
-
-$("send").addEventListener("click", async () => {
-  const input = $("input");
-  const text = input.value.trim();
-  if (!text || !state.teammate) return;
-  input.value = "";
-  input.style.height = "auto";
-  $("send").disabled = true;
-  try {
-    await post("/task/" + encodeURIComponent(state.teammate), { instruction: text });
-    toast(state.status && state.status.queue ? "queued for @" + state.teammate : "queued");
-    await refresh();
-  } catch (error) {
-    toast("send failed: " + error.message);
-    input.value = text;
-  } finally {
-    $("send").disabled = false;
-  }
-});
-
-$("input").addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey) {
-    event.preventDefault();
-    $("send").click();
-  }
-});
-$("input").addEventListener("input", (event) => {
-  const el = event.target;
-  el.style.height = "auto";
-  el.style.height = Math.min(140, el.scrollHeight) + "px";
-});
-
-$("messages").addEventListener("click", async (event) => {
-  const target = event.target;
-  if (target.classList.contains("show-files")) { showFiles(target.dataset.id); return; }
-  if (target.classList.contains("diff-btn")) { showDiff(target.dataset.id, target.dataset.path); return; }
-  if (target.classList.contains("revert-task")) {
-    const id = target.dataset.id;
-    if (!confirm("Undo every change this task made in its workspace?")) return;
-    target.disabled = true;
-    try {
-      const result = await post("/revert/" + encodeURIComponent(id), {});
-      toast("reverted: " + result.restored.length + " restored, " + result.removed.length + " removed");
-      await refresh();
-    } catch (error) {
-      target.disabled = false;
-      toast("revert refused: " + error.message);
-    }
-    return;
-  }
-  if (target.classList.contains("cancel-task")) {
-    target.disabled = true;
-    try {
-      const result = await post("/cancel/" + encodeURIComponent(target.dataset.id), {});
-      toast(result.state === "cancelling" ? "stop requested — the worker will end it" : "cancelled");
-      await refresh();
-    } catch (error) { toast("cancel failed: " + error.message); target.disabled = false; }
-  }
-});
-
-$("panel-body").addEventListener("click", async (event) => {
-  const target = event.target;
-  if (target.id === "routine-save") {
-    const teammate = $("routine-teammate").value;
-    const every = $("routine-every").value;
-    const instruction = $("routine-instruction").value.trim();
-    const msg = $("routine-msg");
-    if (!instruction) { msg.textContent = "write an instruction first"; return; }
-    target.disabled = true;
-    try {
-      await post("/routine", { teammate, instruction, every });
-      await refresh();
-      await loadRoutines();
-    } catch (error) {
-      msg.textContent = error.message;
-      target.disabled = false;
-    }
-    return;
-  }
-  if (target.classList.contains("remove-routine")) {
-    target.disabled = true;
-    try {
-      await post("/routine/" + encodeURIComponent(target.dataset.id) + "/remove", {});
-      await loadRoutines();
-    } catch (error) { toast(error.message); }
-    return;
-  }
-  if (target.id === "team-budget-save") {
-    const raw = $("team-budget-input").value.trim();
-    const teamBudgetUsd = raw === "" ? null : Number(raw);
-    try {
-      await post("/budget", { teamBudgetUsd });
-      toast("team budget updated");
-      await loadBudget();
-      await refresh();
-    } catch (error) { toast(error.message); }
-    return;
-  }
-  if (target.classList.contains("save-teammate-budget")) {
-    const name = target.dataset.name;
-    const input = $("panel-body").querySelector('.teammate-budget-input[data-name="' + name + '"]');
-    const raw = input ? input.value.trim() : "";
-    const budgetUsd = raw === "" ? null : Number(raw);
-    try {
-      await post("/budget", { teammate: name, budgetUsd });
-      toast("budget updated for @" + name);
-      await loadBudget();
-      await refresh();
-    } catch (error) { toast(error.message); }
-    return;
-  }
-  if (target.id === "token-save") {
-    localStorage.setItem(TOKEN_KEY, $("token-input").value.trim());
-    closePanel();
-    stopGlobalStream();
-    refresh();
-    return;
-  }
-  const decision = target.classList.contains("approve") ? "approve" : target.classList.contains("deny") ? "deny" : null;
-  if (decision) {
-    target.disabled = true;
-    try {
-      await post("/approval/" + encodeURIComponent(target.dataset.id), { decision });
-      await loadApprovals();
-      await refresh();
-    } catch (error) { toast(error.message); target.disabled = false; }
-  }
-});
-
-$("refresh").addEventListener("click", refresh);
-$("back").addEventListener("click", showList);
-$("panel-close").addEventListener("click", closePanel);
-$("panel").addEventListener("click", (event) => { if (event.target.id === "panel") closePanel(); });
-$("open-approvals").addEventListener("click", () => openPanel("approvals"));
-$("open-routines").addEventListener("click", () => openPanel("routines"));
-$("open-topology").addEventListener("click", () => openPanel("topology"));
-$("open-budget").addEventListener("click", () => openPanel("budget"));
-$("open-settings").addEventListener("click", () => openPanel("settings"));
-$("chat-log").addEventListener("click", () => openPanel("log"));
-$("chat-reset").addEventListener("click", async () => {
-  if (!state.teammate) return;
-  try {
-    await post("/reset/" + encodeURIComponent(state.teammate), {});
-    toast("conversation cleared");
-    await refresh();
-  } catch (error) { toast(error.message); }
-});
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) { stopGlobalStream(); stopTaskStream(); }
-  else refresh();
-});
-
-refresh();
-startPolling();
-if (!state.teammate) showList();
-
-if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("/sw.js").catch(() => {});
-}
-`;
+export const APP_JS = [
+  APP_CORE_AND_SSE_JS,
+  HUNK_DIFF_RUNTIME_JS,
+  OFFLINE_QUEUE_RUNTIME_JS,
+  APP_CHAT_AND_DATA_JS,
+  APP_PANELS_AND_ARTIFACTS_JS,
+  APP_EVENTS_AND_INIT_JS
+].join("\n\n");

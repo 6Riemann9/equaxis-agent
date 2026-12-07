@@ -9,10 +9,13 @@ import {
   normalizeDetachedSession,
   parseUrlSafe,
   readJsonBody,
+  safeHubHttpErrorMessage,
   sendJsonResponse
 } from "./http-utils.mjs";
 import { createManagedSessionRegistry } from "./managed-sessions.mjs";
+import { createSessionSubscriberLockManager, resolveRequestClientId } from "./subscriber-lock.mjs";
 import { ALL_SWARM_ROUTES, SWARM_GET_ROUTES, SWARM_POST_ROUTES, createSwarmRoutes } from "./swarm-routes.mjs";
+import { DEFAULT_MAX_SYNC_BUNDLE_BYTES, readHubSyncBundle, writeHubSyncBundle } from "../sync-vault.mjs";
 import {
   MAX_CONTROL_BODY_BYTES,
   MAX_PROMPT_BODY_BYTES,
@@ -42,6 +45,13 @@ const KNOWN_ROUTES = new Set([
   "/sessions/compact",
   "/sessions/stop",
   "/sessions/events",
+  "/sessions/subscribers",
+  "/sessions/subscribe",
+  "/sessions/unsubscribe",
+  "/sessions/lock/claim",
+  "/sessions/lock/release",
+  "/sessions/lock/handover",
+  "/sync/bundle",
   "/events",
   "/approvals",
   "/approvals/resolve",
@@ -60,6 +70,7 @@ export async function startHubControlPlane(
     parsedPort,
     version,
     maxEventBufferSize,
+    maxSyncBundleBytes: rawMaxSyncBundleBytes,
     cliPathOverride,
     platform,
     spawnImpl,
@@ -112,6 +123,13 @@ export async function startHubControlPlane(
   let stopPromise = null;
 
   const eventBuffer = createManagedEventBuffer(maxEventBufferSize, () => token);
+  const subscriberLock = createSessionSubscriberLockManager({ eventBuffer, token });
+  const syncBundleFile =
+    files.syncBundleFile ?? path.join(path.dirname(files.stateFile), "sync-bundle.json");
+  const maxSyncBundleBytes =
+    Number.isInteger(rawMaxSyncBundleBytes) && rawMaxSyncBundleBytes > 0
+      ? rawMaxSyncBundleBytes
+      : DEFAULT_MAX_SYNC_BUNDLE_BYTES;
   let swarmRoutes = null;
   const sessions = createManagedSessionRegistry({
     platform,
@@ -123,6 +141,7 @@ export async function startHubControlPlane(
     runtimeState,
     storage,
     token,
+    subscriberLock,
     onSessionEvent: (ev) => swarmRoutes?.onSessionEvent(ev),
     onSessionExit: (sessionId, info) => swarmRoutes?.onSessionExit(sessionId, info)
   });
@@ -350,6 +369,20 @@ export async function startHubControlPlane(
     void shutdown({ exitProcess: true });
   };
 
+  const ensureJsonContentType = (req, res) => {
+    const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+    const hasTransferEncoding = Boolean(req.headers["transfer-encoding"]);
+    if (contentType && !contentType.includes("application/json")) {
+      sendJsonResponse(res, 415, { ok: false, error: "Content-Type must be application/json" });
+      return false;
+    }
+    if (!contentType && (Number(req.headers["content-length"] ?? 0) > 0 || hasTransferEncoding)) {
+      sendJsonResponse(res, 415, { ok: false, error: "Content-Type must be application/json" });
+      return false;
+    }
+    return true;
+  };
+
   const server = http.createServer(async (req, res) => {
     try {
       const headerCheck =
@@ -486,6 +519,35 @@ export async function startHubControlPlane(
         return;
       }
 
+      if (pathname === "/sessions/subscribers") {
+        if (method !== "GET") {
+          sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+          return;
+        }
+        const rawSid = parsedUrl.searchParams.get("sessionId") ?? "";
+        sendJsonResponse(res, 200, subscriberLock.listSubscribers(rawSid));
+        return;
+      }
+
+      if (pathname === "/sync/bundle") {
+        if (method === "GET") {
+          sendJsonResponse(res, 200, readHubSyncBundle(syncBundleFile));
+          return;
+        }
+        if (method === "PUT") {
+          if (!ensureJsonContentType(req, res)) return;
+          const body = await readJsonBody(req, maxSyncBundleBytes);
+          sendJsonResponse(
+            res,
+            200,
+            writeHubSyncBundle(syncBundleFile, body, { maxBytes: maxSyncBundleBytes, storage, token })
+          );
+          return;
+        }
+        sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+        return;
+      }
+
       if (SWARM_GET_ROUTES.has(pathname)) {
         if (method !== "GET") {
           sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
@@ -500,22 +562,7 @@ export async function startHubControlPlane(
         return;
       }
 
-      const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
-      const hasTransferEncoding = Boolean(req.headers["transfer-encoding"]);
-      if (contentType && !contentType.includes("application/json")) {
-        sendJsonResponse(res, 415, {
-          ok: false,
-          error: "Content-Type must be application/json"
-        });
-        return;
-      }
-      if (!contentType && (Number(req.headers["content-length"] ?? 0) > 0 || hasTransferEncoding)) {
-        sendJsonResponse(res, 415, {
-          ok: false,
-          error: "Content-Type must be application/json"
-        });
-        return;
-      }
+      if (!ensureJsonContentType(req, res)) return;
 
       const needsLargeBody =
         pathname === "/sessions/prompt" ||
@@ -548,38 +595,36 @@ export async function startHubControlPlane(
         return;
       }
 
-      if (pathname === "/sessions/prompt") {
-        sendJsonResponse(res, 200, await sessions.promptManagedSession(body));
+      if (pathname === "/sessions/lock/handover") {
+        const headerId = typeof req.headers["x-equaxis-client-id"] === "string"
+          ? sanitizeIdentifier(req.headers["x-equaxis-client-id"])
+          : "";
+        const handoverParams =
+          headerId && !body.toClientId && !body.targetClientId && !body.nextClientId && !body.clientId
+            ? { ...body, toClientId: headerId }
+            : body;
+        sendJsonResponse(res, 200, subscriberLock.handoverWriteLock(handoverParams));
         return;
       }
 
-      if (pathname === "/sessions/abort") {
-        sendJsonResponse(res, 200, await sessions.abortManagedSession(body));
-        return;
-      }
+      const SESSION_POST_HANDLERS = {
+        "/sessions/subscribe": (b) => subscriberLock.subscribe(b),
+        "/sessions/unsubscribe": (b) => subscriberLock.unsubscribe(b),
+        "/sessions/lock/claim": (b) => subscriberLock.claimWriteLock(b),
+        "/sessions/lock/release": (b) => subscriberLock.releaseWriteLock(b),
+        "/sessions/prompt": (b) => sessions.promptManagedSession(b),
+        "/sessions/abort": (b) => sessions.abortManagedSession(b),
+        "/sessions/mode": (b) => sessions.setManagedSessionMode(b),
+        "/sessions/model": (b) => sessions.setManagedSessionModel(b),
+        "/sessions/thinking": (b) => sessions.setManagedSessionThinkingLevel(b),
+        "/sessions/compact": (b) => sessions.compactManagedSession(b),
+        "/sessions/stop": (b) => sessions.stopManagedSession(b)
+      };
 
-      if (pathname === "/sessions/mode") {
-        sendJsonResponse(res, 200, await sessions.setManagedSessionMode(body));
-        return;
-      }
-
-      if (pathname === "/sessions/model") {
-        sendJsonResponse(res, 200, await sessions.setManagedSessionModel(body));
-        return;
-      }
-
-      if (pathname === "/sessions/thinking") {
-        sendJsonResponse(res, 200, await sessions.setManagedSessionThinkingLevel(body));
-        return;
-      }
-
-      if (pathname === "/sessions/compact") {
-        sendJsonResponse(res, 200, await sessions.compactManagedSession(body));
-        return;
-      }
-
-      if (pathname === "/sessions/stop") {
-        sendJsonResponse(res, 200, await sessions.stopManagedSession(body));
+      if (Object.hasOwn(SESSION_POST_HANDLERS, pathname)) {
+        const reqClientId = resolveRequestClientId(req.headers, body);
+        const withClientId = reqClientId ? { ...body, clientId: reqClientId } : body;
+        sendJsonResponse(res, 200, await SESSION_POST_HANDLERS[pathname](withClientId));
         return;
       }
 
@@ -608,9 +653,30 @@ export async function startHubControlPlane(
       }
     } catch (error) {
       const code = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+      const errCode = typeof error?.code === "string" && error.code ? error.code : undefined;
+      storage.appendLog(
+        "warn",
+        "http_request_failed",
+        {
+          method: req?.method ?? "",
+          path: req?.url ?? "",
+          statusCode: code,
+          ...(errCode ? { code: errCode } : {}),
+          error: error instanceof Error ? error.message : String(error)
+        },
+        token
+      );
       sendJsonResponse(res, code, {
         ok: false,
-        error: error instanceof Error ? error.message : String(error)
+        ...(errCode ? { code: errCode } : {}),
+        error: safeHubHttpErrorMessage(code, errCode),
+        ...(error?.sessionId ? { sessionId: error.sessionId } : {}),
+        ...(error?.holder !== undefined ? { holder: error.holder } : {}),
+        ...(error?.holderClientId ? { holderClientId: error.holderClientId } : {}),
+        ...(error?.holderClientType ? { holderClientType: error.holderClientType } : {}),
+        ...(error?.lockEpoch !== undefined ? { lockEpoch: error.lockEpoch } : {}),
+        ...(error?.expectedLockEpoch !== undefined ? { expectedLockEpoch: error.expectedLockEpoch } : {}),
+        ...(error?.seq !== undefined ? { seq: error.seq } : {})
       });
     }
   });
@@ -693,6 +759,14 @@ export async function startHubControlPlane(
     getEventsSince: (opts) => eventBuffer.query(opts),
     listManagedApprovals: sessions.listManagedApprovals,
     resolveManagedApproval: sessions.resolveManagedApproval,
+    listSessionSubscribers: subscriberLock.listSubscribers,
+    subscribeSession: subscriberLock.subscribe,
+    unsubscribeSession: subscriberLock.unsubscribe,
+    claimSessionWriteLock: subscriberLock.claimWriteLock,
+    releaseSessionWriteLock: subscriberLock.releaseWriteLock,
+    handoverSessionWriteLock: subscriberLock.handoverWriteLock,
+    getSyncBundle: () => readHubSyncBundle(syncBundleFile),
+    putSyncBundle: (b) => writeHubSyncBundle(syncBundleFile, b, { maxBytes: maxSyncBundleBytes, storage, token }),
     swarm: swarmRoutes.dispatch,
     getPort: () => boundPort
   });

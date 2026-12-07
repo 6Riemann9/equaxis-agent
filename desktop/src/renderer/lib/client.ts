@@ -138,7 +138,7 @@ class WebSocketEventBus {
           nextSince = highestPageCursor;
         }
       } catch {
-        // 增量补拉失败时不阻断后续实时事件继续消费
+        // catch-ok: 增量事件补拉失败时不阻断后续实时 WebSocket 事件继续消费
       } finally {
         if (!this.closedManually) {
           const buffered = this.pendingGapBuffer.splice(0, this.pendingGapBuffer.length);
@@ -210,7 +210,7 @@ class WebSocketEventBus {
               })
             );
           } catch {
-            // 忽略单次恢复消息发送失败，等待后续重连
+            // catch-ok: 重连瞬间发送 resume 消息失败时由后续心跳或重连兜底
           }
         }
       };
@@ -284,7 +284,7 @@ class WebSocketEventBus {
               break;
           }
         } catch {
-          // Ignore malformed frame
+          // catch-ok: 忽略格式异常的 WebSocket 服务端帧，保持长连接存活
         }
       };
 
@@ -355,7 +355,7 @@ class WebSocketEventBus {
       try {
         this.ws.close();
       } catch {
-        // ignore
+        // catch-ok: 销毁客户端时尽力关闭已有 WebSocket 连接
       }
       this.ws = null;
     }

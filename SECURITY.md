@@ -15,10 +15,9 @@ Hub Daemon, and Electron Desktop workbench:
 **Do not open a public issue for security problems.** Report privately so the issue can be
 fixed before it is disclosed.
 
-- Preferred: GitHub **private vulnerability reporting** — *Security → Report a vulnerability*
-  on the repository (https://github.com/6Riemann9/equaxis-agent/security/advisories).
-- Alternative: open a draft issue titled `[SECURITY]` (visible only to maintainers until
-  published).
+- Report privately through GitHub **Private Vulnerability Reporting** — *Security → Report a vulnerability*
+  on the repository (https://github.com/6Riemann9/equaxis-agent/security/advisories/new).
+- Never attach unredacted `.env`, `~/.pi/agent/auth.json`, or `hub.token` files; when sharing logs, use `equaxis diagnostics --json` or Desktop's redacted diagnostics bundle export.
 
 Please include:
 

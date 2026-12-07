@@ -285,8 +285,14 @@ test("verify-release-signing --mode release requires CycloneDX SBOMs in SHA256SU
     [`Equaxis-Desktop-${version}-mac-universal.dmg`]: Buffer.from("mac-universal-dmg"),
     [`Equaxis-Desktop-${version}-mac-universal.zip`]: Buffer.from("mac-universal-zip"),
     [`Equaxis-Desktop-${version}-mac-universal.zip.blockmap`]: Buffer.from("mac-universal-blockmap"),
-    [`Equaxis-Desktop-${version}-linux-x64.AppImage`]: Buffer.from("linux-appimage"),
+    [`Equaxis-Desktop-${version}-linux-x86_64.AppImage`]: Buffer.from("linux-appimage-x64"),
+    [`Equaxis-Desktop-${version}-linux-amd64.deb`]: Buffer.from("linux-deb-x64"),
+    [`Equaxis-Desktop-${version}-linux-x86_64.rpm`]: Buffer.from("linux-rpm-x64"),
+    [`Equaxis-Desktop-${version}-linux-arm64.AppImage`]: Buffer.from("linux-appimage-arm64"),
+    [`Equaxis-Desktop-${version}-linux-arm64.deb`]: Buffer.from("linux-deb-arm64"),
+    [`Equaxis-Desktop-${version}-linux-aarch64.rpm`]: Buffer.from("linux-rpm-arm64"),
     "equaxis-native-linux-x64": Buffer.from("native-linux"),
+    "equaxis-native-linux-arm64": Buffer.from("native-linux-arm64"),
     "equaxis-native-windows-x64.exe": Buffer.from("native-win-x64"),
     "equaxis-native-windows-arm64.exe": Buffer.from("native-win-arm64"),
     "equaxis-native-macos-universal": Buffer.from("native-mac-universal"),
@@ -326,9 +332,19 @@ test("verify-release-signing --mode release requires CycloneDX SBOMs in SHA256SU
     path.join(releaseDir, "latest-linux.yml"),
     buildUpdateYaml([
       {
-        url: `Equaxis-Desktop-${version}-linux-x64.AppImage`,
-        sha512: sha512Of(`Equaxis-Desktop-${version}-linux-x64.AppImage`),
-        size: payloads[`Equaxis-Desktop-${version}-linux-x64.AppImage`].byteLength
+        url: `Equaxis-Desktop-${version}-linux-x86_64.AppImage`,
+        sha512: sha512Of(`Equaxis-Desktop-${version}-linux-x86_64.AppImage`),
+        size: payloads[`Equaxis-Desktop-${version}-linux-x86_64.AppImage`].byteLength
+      }
+    ])
+  );
+  fs.writeFileSync(
+    path.join(releaseDir, "latest-linux-arm64.yml"),
+    buildUpdateYaml([
+      {
+        url: `Equaxis-Desktop-${version}-linux-arm64.AppImage`,
+        sha512: sha512Of(`Equaxis-Desktop-${version}-linux-arm64.AppImage`),
+        size: payloads[`Equaxis-Desktop-${version}-linux-arm64.AppImage`].byteLength
       }
     ])
   );

@@ -2,56 +2,28 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Clock, RefreshCw } from "lucide-react";
 import type { StartupTraceStageName, SystemDiagnosticsSnapshot } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
-import { useDesktopStore } from "../../store/useDesktopStore";
+import { useT, type I18nKey, type Locale } from "../../lib/i18n";
 import { SettingSection } from "./SettingsPrimitives";
 
-export interface StartupTraceSectionProps {
+interface StartupTraceLocaleOverride {
+  /** 可选覆盖语言；默认读取桌面端当前 locale */
+  isZh: boolean;
+}
+
+export interface StartupTraceSectionProps extends Partial<StartupTraceLocaleOverride> {
   /** 可选注入的诊断快照；未提供时组件自动调用 systemDiagnostics RPC 拉取 */
   diagnostics?: SystemDiagnosticsSnapshot | null;
-  /** 可选覆盖语言；默认读取桌面端当前 locale */
-  isZh?: boolean;
   className?: string;
 }
 
-const STAGE_LABELS: Record<StartupTraceStageName, { zh: string; en: string }> = {
-  processStart: { zh: "进程启动", en: "Process Start" },
-  readSettings: { zh: "读取本地配置", en: "Read Settings" },
-  whenReady: { zh: "Electron 就绪", en: "Electron Ready" },
-  runtimeInit: { zh: "运行时与 IPC 初始化", en: "Runtime & IPC Init" },
-  windowReady: { zh: "主窗口就绪", en: "Window Ready" },
-  rendererFirstPaint: { zh: "渲染层首帧绘制", en: "Renderer First Paint" }
+const STAGE_LABEL_KEYS: Record<StartupTraceStageName, I18nKey> = {
+  processStart: "sx.startupTrace.stage.processStart",
+  readSettings: "sx.startupTrace.stage.readSettings",
+  whenReady: "sx.startupTrace.stage.whenReady",
+  runtimeInit: "sx.startupTrace.stage.runtimeInit",
+  windowReady: "sx.startupTrace.stage.windowReady",
+  rendererFirstPaint: "sx.startupTrace.stage.rendererFirstPaint"
 };
-
-const TEXT_PACK = {
-  zh: {
-    title: "冷启动分段耗时轨迹",
-    description: "记录主进程启动到渲染层首帧绘制的各阶段耗时与噪声抑制统计",
-    refresh: "刷新",
-    refreshAria: "刷新冷启动诊断轨迹",
-    loading: "正在读取冷启动性能快照…",
-    empty: "暂未采集到启动轨迹数据",
-    totalPrefix: "总冷启动",
-    suppressedPrefix: "已过滤 SQLite 噪声",
-    colStage: "阶段",
-    colDelta: "阶段耗时",
-    colOffset: "累计偏移",
-    errorPrefix: "获取启动诊断失败："
-  },
-  en: {
-    title: "Cold Startup Trace",
-    description: "Stage-by-stage timing from main process boot to renderer first paint",
-    refresh: "Refresh",
-    refreshAria: "Refresh cold startup trace",
-    loading: "Loading startup trace snapshot…",
-    empty: "No startup trace stages recorded yet",
-    totalPrefix: "Total",
-    suppressedPrefix: "Suppressed SQLite warnings",
-    colStage: "Stage",
-    colDelta: "Delta",
-    colOffset: "Offset",
-    errorPrefix: "Failed to load diagnostics: "
-  }
-} as const;
 
 function formatDurationMs(value: number): string {
   if (!Number.isFinite(value) || value < 0) return "0 ms";
@@ -69,9 +41,13 @@ export const StartupTraceSection: React.FC<StartupTraceSectionProps> = ({
   isZh: isZhOverride,
   className = ""
 }) => {
-  const storeLocale = useDesktopStore((s) => s.locale);
-  const langKey = (isZhOverride !== undefined ? isZhOverride : storeLocale === "zh") ? "zh" : "en";
-  const t = TEXT_PACK[langKey];
+  let overrideLocale: Locale | undefined;
+  if (isZhOverride === true) {
+    overrideLocale = "zh";
+  } else if (isZhOverride === false) {
+    overrideLocale = "en";
+  }
+  const t = useT(overrideLocale);
 
   const isControlled = controlledDiagnostics !== undefined;
   const [fetchedDiagnostics, setFetchedDiagnostics] = useState<SystemDiagnosticsSnapshot | null>(
@@ -111,20 +87,20 @@ export const StartupTraceSection: React.FC<StartupTraceSectionProps> = ({
   return (
     <div className={className} data-testid="startup-trace-section">
       <SettingSection
-        title={t.title}
-        description={t.description}
+        title={t("sx.startupTrace.title")}
+        description={t("sx.startupTrace.description")}
         action={
           !isControlled ? (
             <button
               type="button"
               data-testid="startup-trace-refresh-btn"
-              aria-label={t.refreshAria}
+              aria-label={t("sx.startupTrace.refreshAria")}
               disabled={loading}
               onClick={() => void loadDiagnostics()}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] disabled:opacity-50"
             >
               <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-              <span>{t.refresh}</span>
+              <span>{t("sx.startupTrace.refresh")}</span>
             </button>
           ) : null
         }
@@ -136,11 +112,11 @@ export const StartupTraceSection: React.FC<StartupTraceSectionProps> = ({
                 <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
                   <Clock className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                   <span>
-                    {t.totalPrefix}: {formatDurationMs(totalElapsedMs)}
+                    {t("sx.startupTrace.totalPrefix")}: {formatDurationMs(totalElapsedMs)}
                   </span>
                 </span>
                 <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                  {t.suppressedPrefix}: {trace.suppressedWarnings}
+                  {t("sx.startupTrace.suppressedPrefix")}: {trace.suppressedWarnings}
                 </span>
               </div>
               {activeDiagnostics && (
@@ -154,7 +130,7 @@ export const StartupTraceSection: React.FC<StartupTraceSectionProps> = ({
             </div>
 
             {stages.length === 0 ? (
-              <div className="px-4.5 py-3 text-[12px] text-[var(--text-muted)]">{t.empty}</div>
+              <div className="px-4.5 py-3 text-[12px] text-[var(--text-muted)]">{t("sx.startupTrace.empty")}</div>
             ) : (
               <div className="overflow-x-auto px-4.5 py-2.5">
                 <table
@@ -163,14 +139,14 @@ export const StartupTraceSection: React.FC<StartupTraceSectionProps> = ({
                 >
                   <thead>
                     <tr className="border-b border-[var(--border-subtle)]/60 text-[10.5px] text-[var(--text-muted)]">
-                      <th className="py-1.5 pr-3 font-medium">{t.colStage}</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">{t.colDelta}</th>
-                      <th className="py-1.5 text-right font-medium">{t.colOffset}</th>
+                      <th className="py-1.5 pr-3 font-medium">{t("sx.startupTrace.colStage")}</th>
+                      <th className="py-1.5 pr-3 text-right font-medium">{t("sx.startupTrace.colDelta")}</th>
+                      <th className="py-1.5 text-right font-medium">{t("sx.startupTrace.colOffset")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border-subtle)]/40">
                     {stages.map((item) => {
-                      const stageMeta = STAGE_LABELS[item.stage];
+                      const stageKey = STAGE_LABEL_KEYS[item.stage];
                       const sharePct =
                         totalElapsedMs > 0
                           ? Math.min(100, Math.max(4, Math.round((item.deltaMs / totalElapsedMs) * 100)))
@@ -180,7 +156,7 @@ export const StartupTraceSection: React.FC<StartupTraceSectionProps> = ({
                           <td className="py-1.5 pr-3">
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-medium text-[var(--text-primary)]">
-                                {stageMeta ? stageMeta[langKey] : item.stage}
+                                {stageKey ? t(stageKey) : item.stage}
                               </span>
                               <span className="font-mono text-[10px] text-[var(--text-muted)]">
                                 {item.stage}
@@ -209,7 +185,11 @@ export const StartupTraceSection: React.FC<StartupTraceSectionProps> = ({
           </>
         ) : (
           <div className="px-4.5 py-3 text-[12px] text-[var(--text-muted)]">
-            {errorMsg ? `${t.errorPrefix}${errorMsg}` : loading ? t.loading : t.empty}
+            {errorMsg
+              ? `${t("sx.startupTrace.errorPrefix")}${errorMsg}`
+              : loading
+                ? t("sx.startupTrace.loading")
+                : t("sx.startupTrace.empty")}
           </div>
         )}
       </SettingSection>

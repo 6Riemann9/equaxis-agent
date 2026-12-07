@@ -151,7 +151,7 @@ function resolveCanonicalPath(targetPath: string): string {
         const realAncestor = fs.realpathSync.native(probe);
         return tail.length > 0 ? path.join(realAncestor, ...tail) : realAncestor;
       } catch {
-        // 继续向上探测存在的祖先目录
+        // catch-ok: 祖先目录尚不存在时继续向上探测真实路径
       }
     }
   }
@@ -253,7 +253,7 @@ export class PreviewManager {
       try {
         listener(snapshot);
       } catch {
-        // 单个监听器错误不影响其它订阅方
+        // catch-ok: 隔离单个预览状态监听器异常，防止影响其它订阅方
       }
     }
   }
@@ -342,7 +342,7 @@ export class PreviewManager {
       try {
         child.kill();
       } catch {
-        // ignore
+        // catch-ok: 停止预览子进程时目标进程可能已先行退出
       }
     }
   }
@@ -392,9 +392,17 @@ export class PreviewManager {
         }
       }
 
+      const rootPrefix = canonicalRoot.endsWith(path.sep) ? canonicalRoot : `${canonicalRoot}${path.sep}`;
       const rel = decodedPath.replace(/^\/+/, "");
-      let candidate = path.resolve(canonicalRoot, rel);
-      if (!isPathInsideDir(canonicalRoot, candidate)) {
+      const resolvedTarget = path.resolve(canonicalRoot, rel);
+      let candidate =
+        resolvedTarget === canonicalRoot
+          ? path.join(canonicalRoot, "index.html")
+          : resolvedTarget;
+      if (
+        !candidate.startsWith(rootPrefix) ||
+        !isPathInsideDir(canonicalRoot, candidate)
+      ) {
         sendPlainError(res, 403, "Forbidden");
         return;
       }
@@ -407,7 +415,14 @@ export class PreviewManager {
       try {
         let stat = fs.statSync(candidate);
         if (stat.isDirectory()) {
-          const indexFile = path.join(candidate, "index.html");
+          const indexFile = path.resolve(candidate, "index.html");
+          if (
+            !indexFile.startsWith(rootPrefix) ||
+            !isPathInsideDir(canonicalRoot, indexFile)
+          ) {
+            sendPlainError(res, 403, "Forbidden");
+            return;
+          }
           if (!fs.existsSync(indexFile)) {
             sendPlainError(res, 404, "Not found");
             return;
@@ -421,7 +436,10 @@ export class PreviewManager {
         }
 
         const canonicalFile = resolveCanonicalPath(candidate);
-        if (!isPathInsideDir(canonicalRoot, canonicalFile)) {
+        if (
+          !canonicalFile.startsWith(rootPrefix) ||
+          !isPathInsideDir(canonicalRoot, canonicalFile)
+        ) {
           sendPlainError(res, 403, "Forbidden");
           return;
         }

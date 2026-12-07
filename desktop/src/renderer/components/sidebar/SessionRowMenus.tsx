@@ -28,10 +28,11 @@ import type {
   TeleportTarget
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
-import { translate, type Locale } from "../../lib/i18n";
+import { useT, type Locale } from "../../lib/i18n";
 import type { SessionSortBy } from "../../lib/session-order";
 import { normalizeProjectPathKey } from "../../lib/sidebar-projects";
 import { NerdTerminalIcon } from "../NerdIcons";
+import { SessionExportItem, SessionNewWindowItem } from "./SessionExportItem";
 
 type ViewSubmenu = "group" | "sort" | "show" | null;
 
@@ -111,6 +112,11 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
   onViewAll,
   onClose
 }) => {
+  let propLocale: Locale = "en";
+  if (isZh) {
+    propLocale = "zh";
+  }
+  const t = useT(propLocale);
   const [viewSubmenu, setViewSubmenu] = useState<ViewSubmenu>(null);
 
   useEffect(() => {
@@ -139,16 +145,12 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
         onClick={() => setViewSubmenu((v) => (v === "group" ? null : "group"))}
         className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
-        <span>{isZh ? "分组" : "Group by"}</span>
+        <span>{t("sx.sidebar.viewGroupBy")}</span>
         <span className="flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
           <span>
             {sessionGroupBy === "project"
-              ? isZh
-                ? "文件夹"
-                : "Folder"
-              : isZh
-                ? "不分组"
-                : "None"}
+              ? t("sx.sidebar.viewGroupFolder")
+              : t("sx.sidebar.viewGroupNone")}
           </span>
           <ChevronRight
             className={`h-3.5 w-3.5 transition-transform ${
@@ -161,8 +163,8 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
         <div className="my-0.5 space-y-0.5 rounded-lg bg-[var(--bg-canvas)]/70 p-1">
           {(
             [
-              { id: "project", label: isZh ? "文件夹" : "Folder" },
-              { id: "recent", label: isZh ? "不分组" : "None" }
+              { id: "project", label: t("sx.sidebar.viewGroupFolder") },
+              { id: "recent", label: t("sx.sidebar.viewGroupNone") }
             ] as const
           ).map((opt) => (
             <button
@@ -189,20 +191,14 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
         onClick={() => setViewSubmenu((v) => (v === "sort" ? null : "sort"))}
         className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
-        <span>{isZh ? "排序" : "Sort by"}</span>
+        <span>{t("sx.sidebar.viewSortBy")}</span>
         <span className="flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
           <span>
             {sortBy === "updated"
-              ? isZh
-                ? "最近更新"
-                : "Last updated"
+              ? t("sx.sidebar.viewSortUpdated")
               : sortBy === "created"
-                ? isZh
-                  ? "创建时间"
-                  : "Created"
-                : isZh
-                  ? "名称"
-                  : "Name"}
+                ? t("sx.sidebar.viewSortCreated")
+                : t("sx.sidebar.viewSortName")}
           </span>
           <ChevronRight
             className={`h-3.5 w-3.5 transition-transform ${
@@ -215,9 +211,9 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
         <div className="my-0.5 space-y-0.5 rounded-lg bg-[var(--bg-canvas)]/70 p-1">
           {(
             [
-              { id: "updated", label: isZh ? "最近更新" : "Last updated" },
-              { id: "created", label: isZh ? "创建时间" : "Created" },
-              { id: "name", label: isZh ? "名称" : "Name" }
+              { id: "updated", label: t("sx.sidebar.viewSortUpdated") },
+              { id: "created", label: t("sx.sidebar.viewSortCreated") },
+              { id: "name", label: t("sx.sidebar.viewSortName") }
             ] as const
           ).map((opt) => (
             <button
@@ -244,7 +240,7 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
         onClick={() => setViewSubmenu((v) => (v === "show" ? null : "show"))}
         className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
-        <span>{isZh ? "显示" : "Show"}</span>
+        <span>{t("sx.sidebar.viewShow")}</span>
         <ChevronRight
           className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform ${
             viewSubmenu === "show" ? "rotate-90" : ""
@@ -258,7 +254,7 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
             onClick={() => onChangeFilter("active")}
             className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            <span>{isZh ? "活跃会话" : "Active"}</span>
+            <span>{t("sx.sidebar.viewShowActive")}</span>
             {sessionFilter === "active" && (
               <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
             )}
@@ -268,7 +264,7 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
             onClick={() => onChangeFilter("archived")}
             className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            <span>{isZh ? "已归档" : "Archived"}</span>
+            <span>{t("sx.sidebar.viewShowArchived")}</span>
             {sessionFilter === "archived" && (
               <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
             )}
@@ -278,7 +274,7 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
             onClick={() => onToggleSearch()}
             className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            <span>{isZh ? "搜索栏" : "Search bar"}</span>
+            <span>{t("sx.sidebar.viewShowSearchBar")}</span>
             {showSearch && (
               <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
             )}
@@ -298,7 +294,7 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
         }}
         className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:cursor-default disabled:text-[var(--text-muted)] disabled:hover:bg-transparent"
       >
-        {isZh ? "恢复默认" : "Reset to defaults"}
+        {t("sx.sidebar.viewResetDefaults")}
       </button>
 
       <button
@@ -310,7 +306,7 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
         }}
         className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
-        {isZh ? "查看全部" : "View all"}
+        {t("sx.sidebar.viewAll")}
       </button>
     </div>,
     document.body
@@ -347,6 +343,8 @@ export interface SessionRowActionMenuProps {
   onMoveToProject: (session: DesktopSessionInfo, targetProjectPath: string) => void;
   /** 归档或恢复归档会话回调 */
   onToggleArchive: (session: DesktopSessionInfo) => void;
+  /** 导出脱敏 HTML 会话回调（可选） */
+  onExportHtml?: (session: DesktopSessionInfo) => void;
   /** 确认永久删除会话回调 */
   onDelete: (session: DesktopSessionInfo) => void;
   /** 关闭菜单回调 */
@@ -357,23 +355,10 @@ export interface SessionRowActionMenuProps {
  * 侧边栏单条会话的上下文更多操作菜单（含重命名、置顶、分屏、Teleport、移动到项目、归档与删除二次确认）。
  */
 export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
-  session,
-  pos,
-  locale,
-  isPinned,
-  isArchived,
-  availableProjects,
-  menuRef,
-  onRename,
-  onTogglePin,
-  onCompareSplit,
-  onOpenTeleport,
-  onMoveToProject,
-  onToggleArchive,
-  onDelete,
-  onClose
+  session, pos, locale, isPinned, isArchived, availableProjects, menuRef,
+  onRename, onTogglePin, onCompareSplit, onOpenTeleport, onMoveToProject, onToggleArchive, onExportHtml, onDelete, onClose
 }) => {
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [moveSubmenuOpen, setMoveSubmenuOpen] = useState(false);
 
@@ -422,7 +407,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
         <Pencil className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-        <span>{isZh ? "重命名" : "Rename"}</span>
+        <span>{t("sx.sidebar.rowRename")}</span>
       </button>
 
       <button
@@ -436,8 +421,8 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
         <Pin className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
         <span>
           {isPinned
-            ? translate(locale, "unpinSession")
-            : translate(locale, "pinSession")}
+            ? t("unpinSession")
+            : t("pinSession")}
         </span>
       </button>
 
@@ -450,7 +435,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
         <SplitSquareHorizontal className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-        <span>{isZh ? "分屏对比" : "Compare split"}</span>
+        <span>{t("sx.sidebar.rowCompareSplit")}</span>
       </button>
 
       <button
@@ -463,7 +448,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
         <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-        <span>{isZh ? "接力 / Teleport" : "Teleport"}</span>
+        <span>{t("sx.sidebar.rowTeleport")}</span>
       </button>
 
       {/* 跨项目会话迁移子菜单 */}
@@ -479,7 +464,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
       >
         <span className="flex min-w-0 items-center gap-2">
           <FolderInput className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
-          <span className="truncate">{isZh ? "移动到项目…" : "Move to project…"}</span>
+          <span className="truncate">{t("sx.sidebar.rowMoveToProject")}</span>
         </span>
         <ChevronRight
           className={`h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] transition-transform ${
@@ -495,7 +480,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
         >
           {movableProjects.length === 0 ? (
             <div className="px-2 py-1 text-[11.5px] text-[var(--text-muted)]">
-              {isZh ? "暂无其他可用项目" : "No other projects"}
+              {t("sx.sidebar.rowNoOtherProjects")}
             </div>
           ) : (
             movableProjects.map((proj) => (
@@ -520,23 +505,20 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
 
       <div className="my-1 h-px bg-[var(--border-subtle)]" />
 
-      <button
-        type="button"
-        onClick={() => {
-          onToggleArchive(session);
-          onClose?.();
-        }}
-        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-      >
+      <SessionNewWindowItem session={session} locale={locale} onClose={onClose} />
+
+      <SessionExportItem session={session} locale={locale} onExportHtml={onExportHtml} onClose={onClose} />
+
+      <button type="button" onClick={() => { onToggleArchive(session); onClose?.(); }} className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]">
         {isArchived ? (
           <>
             <ArchiveRestore className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>{translate(locale, "unarchiveSession")}</span>
+            <span>{t("unarchiveSession")}</span>
           </>
         ) : (
           <>
             <Archive className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>{translate(locale, "archiveSession")}</span>
+            <span>{t("archiveSession")}</span>
           </>
         )}
       </button>
@@ -553,14 +535,14 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
             }}
             className="flex-1 rounded-md bg-[var(--status-danger)] px-2 py-1 text-[11px] font-semibold text-white hover:opacity-90"
           >
-            {translate(locale, "confirmDeleteSession")}
+            {t("confirmDeleteSession")}
           </button>
           <button
             type="button"
             onClick={() => setConfirmDelete(false)}
             className="rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
           >
-            {isZh ? "取消" : "Cancel"}
+            {t("sx.sidebar.cancel")}
           </button>
         </div>
       ) : (
@@ -574,7 +556,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)]"
         >
           <Trash2 className="h-3.5 w-3.5" />
-          <span>{translate(locale, "deleteSession")}</span>
+          <span>{t("deleteSession")}</span>
         </button>
       )}
     </div>,
@@ -632,6 +614,11 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
   menuRef,
   onClose
 }) => {
+  let propLocale: Locale = "en";
+  if (isZh) {
+    propLocale = "zh";
+  }
+  const t = useT(propLocale);
   const [teleportStatus, setTeleportStatus] = useState<TeleportLockState | null>(null);
   const [teleportLoading, setTeleportLoading] = useState(false);
   const [teleportBusyTarget, setTeleportBusyTarget] = useState<
@@ -665,14 +652,14 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
         case "companion":
           return "Companion Worker";
         case "pwa":
-          return isZh ? "手机 PWA" : "Mobile PWA";
+          return t("sx.sidebar.teleportHolderPwa");
         case "desktop":
           return "Desktop";
         default:
-          return isZh ? "空闲" : "Unlocked";
+          return t("sx.sidebar.teleportHolderUnlocked");
       }
     },
-    [isZh]
+    [t]
   );
 
   const copyCommandText = useCallback(async (text: string): Promise<boolean> => {
@@ -755,11 +742,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
       if (!res.ok) {
         setTeleportNotice({
           kind: "error",
-          text:
-            res.error ||
-            (isZh
-              ? "接力 seq 冲突，已同步最新锁状态"
-              : "Teleport sequence conflict; refreshed lock state")
+          text: res.error || t("sx.sidebar.teleportSeqConflict")
         });
         return;
       }
@@ -768,9 +751,10 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
       }
       setTeleportNotice({
         kind: "ok",
-        text: isZh
-          ? `已接力至 ${formatTeleportHolderLabel(target)} (seq #${res.seq})`
-          : `Teleported to ${formatTeleportHolderLabel(target)} (seq #${res.seq})`
+        text: t("sx.sidebar.teleportSuccess", {
+          holder: formatTeleportHolderLabel(target),
+          seq: res.seq
+        })
       });
     } catch (err) {
       setTeleportNotice({
@@ -799,23 +783,15 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
       if (!res.ok) {
         setTeleportNotice({
           kind: "error",
-          text:
-            res.error ||
-            (isZh
-              ? "释放锁发生 seq 冲突，已刷新状态"
-              : "Release failed due to sequence conflict")
+          text: res.error || t("sx.sidebar.teleportReleaseConflict")
         });
         return;
       }
       setTeleportNotice({
         kind: "ok",
         text: res.released
-          ? isZh
-            ? `接力锁已释放 (seq #${res.seq})`
-            : `Teleport lock released (seq #${res.seq})`
-          : isZh
-            ? "当前会话未持有接力锁"
-            : "No active teleport lock"
+          ? t("sx.sidebar.teleportLockReleased", { seq: res.seq })
+          : t("sx.sidebar.teleportNoActiveLock")
       });
     } catch (err) {
       setTeleportNotice({
@@ -836,7 +812,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
       ref={menuRef}
       data-testid="session-teleport-panel"
       role="dialog"
-      aria-label={isZh ? "跨端会话接力" : "Session Teleport"}
+      aria-label={t("sx.sidebar.teleportPanelAria")}
       style={{
         top: pos.top,
         left: pos.left,
@@ -849,7 +825,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
         <div className="flex min-w-0 items-center gap-1.5">
           <ArrowLeftRight className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
           <span className="truncate font-semibold">
-            {isZh ? "跨端接力 / Teleport" : "Session Teleport"}
+            {t("sx.sidebar.teleportPanelTitle")}
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -858,7 +834,8 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
             data-testid="teleport-refresh-btn"
             disabled={teleportLoading}
             onClick={() => void refreshTeleportStatus(session)}
-            title={isZh ? "刷新锁状态" : "Refresh lock status"}
+            aria-label={t("a11y.refreshLockStatus")}
+            title={t("a11y.refreshLockStatus")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
             <RefreshCw className={`h-3 w-3 ${teleportLoading ? "animate-spin" : ""}`} />
@@ -866,7 +843,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
           <button
             type="button"
             onClick={onClose}
-            aria-label={isZh ? "关闭接力面板" : "Close teleport panel"}
+            aria-label={t("sx.sidebar.teleportCloseAria")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-3.5 w-3.5" />
@@ -881,7 +858,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
               <>
                 <Lock className="h-3 w-3 text-[var(--status-warn)]" />
                 <span>
-                  {isZh ? "持有端：" : "Holder: "}
+                  {t("sx.sidebar.teleportHolderPrefix")}
                   {formatTeleportHolderLabel(teleportStatus.holder)}
                 </span>
               </>
@@ -889,14 +866,14 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
               <>
                 <Unlock className="h-3 w-3 text-[var(--status-warn)]" />
                 <span className="text-[var(--status-warn)]">
-                  {isZh ? "旧锁已过期（可接管）" : "Stale lock (recoverable)"}
+                  {t("sx.sidebar.teleportStaleLock")}
                 </span>
               </>
             ) : (
               <>
                 <Unlock className="h-3 w-3 text-[var(--status-ok)]" />
                 <span className="text-[var(--text-secondary)]">
-                  {isZh ? "未锁定（可安全接力）" : "Unlocked"}
+                  {t("sx.sidebar.teleportUnlockedStatus")}
                 </span>
               </>
             )}
@@ -923,7 +900,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
         >
           <span className="flex items-center gap-2">
             <NerdTerminalIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-            <span>{isZh ? "在 CLI 打开" : "Open in CLI"}</span>
+            <span>{t("sx.sidebar.teleportOpenCli")}</span>
           </span>
           <span className="font-mono text-[10px] text-[var(--text-muted)]">
             equaxis teleport
@@ -939,7 +916,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
         >
           <span className="flex items-center gap-2">
             <Bot className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>{isZh ? "发往 Companion Worker" : "Send to Companion Worker"}</span>
+            <span>{t("sx.sidebar.teleportSendCompanion")}</span>
           </span>
           <span className="font-mono text-[10px] text-[var(--text-muted)]">worker</span>
         </button>
@@ -953,7 +930,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
         >
           <span className="flex items-center gap-2">
             <Smartphone className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>{isZh ? "手机 PWA 接管" : "Hand off to Mobile PWA"}</span>
+            <span>{t("sx.sidebar.teleportHandoffPwa")}</span>
           </span>
           <span className="font-mono text-[10px] text-[var(--text-muted)]">pwa</span>
         </button>
@@ -968,7 +945,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
           >
             <span className="flex items-center gap-2">
               <Monitor className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "接回 Desktop" : "Reclaim in Desktop"}</span>
+              <span>{t("sx.sidebar.teleportReclaimDesktop")}</span>
             </span>
             <span className="font-mono text-[10px] text-[var(--text-muted)]">desktop</span>
           </button>
@@ -978,7 +955,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
       {teleportCommand && (
         <div className="mt-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2">
           <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px] text-[var(--text-muted)]">
-            <span>{isZh ? "接力命令（不含凭据）" : "Teleport CLI command"}</span>
+            <span>{t("sx.sidebar.teleportCliCommand")}</span>
             <button
               type="button"
               data-testid="teleport-copy-cmd-btn"
@@ -988,12 +965,12 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
               {teleportCopied ? (
                 <>
                   <Check className="h-3 w-3 text-[var(--status-ok)]" />
-                  <span>{isZh ? "已复制" : "Copied"}</span>
+                  <span>{t("sx.sidebar.teleportCopied")}</span>
                 </>
               ) : (
                 <>
                   <Copy className="h-3 w-3" />
-                  <span>{isZh ? "复制" : "Copy"}</span>
+                  <span>{t("sx.sidebar.teleportCopy")}</span>
                 </>
               )}
             </button>
@@ -1022,7 +999,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
 
       <div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
         <span className="text-[10.5px] text-[var(--text-muted)]">
-          {isZh ? "seq 乐观锁防跨端双写" : "Monotonic seq anti-dual-write"}
+          {t("sx.sidebar.teleportSeqNote")}
         </span>
         <button
           type="button"
@@ -1035,7 +1012,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
           className="flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
         >
           <Unlock className="h-3 w-3" />
-          <span>{isZh ? "释放锁" : "Release lock"}</span>
+          <span>{t("sx.sidebar.teleportReleaseLock")}</span>
         </button>
       </div>
     </div>,

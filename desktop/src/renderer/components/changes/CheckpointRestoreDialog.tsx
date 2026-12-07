@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { AlertTriangle, FileCode2, History, MessageSquareWarning, RotateCcw, Trash2, Undo2, X } from "lucide-react";
+import { createTranslator, useT, type Locale } from "../../lib/i18n";
 import { formatCheckpointTime, type CheckpointRestorePreview } from "./ChangesDiffHelpers";
 
 const DEFAULT_VISIBLE_FILE_LIMIT = 12;
 
-export interface CheckpointRestoreDialogProps {
+export interface CheckpointRestoreDialogProps extends Partial<{ isZh: boolean }> {
   preview: CheckpointRestorePreview | null;
-  isZh: boolean;
+  locale?: Locale;
   restoring: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -17,7 +18,7 @@ interface PreviewFileListProps {
   emptyText: string;
   expanded: boolean;
   onToggleExpand: () => void;
-  isZh: boolean;
+  locale: Locale;
   dangerTone?: boolean;
 }
 
@@ -27,9 +28,10 @@ const PreviewFileList: React.FC<PreviewFileListProps> = ({
   emptyText,
   expanded,
   onToggleExpand,
-  isZh,
+  locale,
   dangerTone = false
 }) => {
+  const t = createTranslator(locale);
   if (files.length === 0) {
     return <p className="mt-1 text-[11px] text-[var(--text-muted)]">{emptyText}</p>;
   }
@@ -60,7 +62,7 @@ const PreviewFileList: React.FC<PreviewFileListProps> = ({
           onClick={onToggleExpand}
           className="text-[10.5px] font-medium text-[var(--accent-primary)] hover:underline"
         >
-          {isZh ? `+${hiddenCount} 项（展开全部）` : `+${hiddenCount} more (show all)`}
+          {t("checkpoint.expandMore", { count: hiddenCount })}
         </button>
       )}
     </div>
@@ -74,10 +76,17 @@ const PreviewFileList: React.FC<PreviewFileListProps> = ({
 export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = ({
   preview,
   isZh,
+  locale,
   restoring,
   onCancel,
   onConfirm
 }) => {
+  const storeT = useT();
+  let resolvedLocale: Locale = storeT.locale;
+  if (locale) resolvedLocale = locale;
+  else if (isZh === true) resolvedLocale = "zh";
+  else if (isZh === false) resolvedLocale = "en";
+  const t = createTranslator(resolvedLocale);
   const [showAllRestored, setShowAllRestored] = useState(false);
   const [showAllDeleted, setShowAllDeleted] = useState(false);
 
@@ -135,25 +144,19 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
               >
                 {isSyncMode ? <Undo2 className="h-3 w-3" /> : <RotateCcw className="h-3 w-3 text-[var(--status-warn)]" />}
                 <span>
-                  {isSyncMode
-                    ? isZh
-                      ? "代码+对话同步回滚"
-                      : "Restore Code + Chat"
-                    : isZh
-                      ? "仅回滚代码"
-                      : "Restore Code Only"}
+                  {isSyncMode ? t("checkpoint.syncTitle") : t("checkpoint.codeOnlyTitle")}
                 </span>
               </span>
             </div>
             <p className="font-mono text-[10.5px] text-[var(--text-muted)]">
-              {isZh ? "快照时间" : "Snapshot"}: {formatCheckpointTime(checkpoint.createdAt)} · {checkpoint.id}
+              {t("checkpoint.snapshotLabel")}: {formatCheckpointTime(checkpoint.createdAt)} · {checkpoint.id}
             </p>
           </div>
           <button
             type="button"
             disabled={restoring}
             onClick={onCancel}
-            aria-label={isZh ? "关闭" : "Close"}
+            aria-label={t("checkpoint.closeAria")}
             className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
             <X className="h-4 w-4" />
@@ -169,7 +172,7 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
             <div className="flex items-center justify-between text-[11.5px] font-medium text-[var(--text-secondary)]">
               <span className="inline-flex items-center gap-1.5">
                 <FileCode2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                <span>{isZh ? "将被恢复的文件" : "Files to Restore"}</span>
+                <span>{t("checkpoint.filesToRestore")}</span>
               </span>
               <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10.5px] text-[var(--text-primary)]">
                 {restoredFiles.length}
@@ -177,10 +180,10 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
             </div>
             <PreviewFileList
               files={restoredFiles}
-              emptyText={isZh ? "无变更文件需恢复" : "No modified files to restore"}
+              emptyText={t("checkpoint.noFilesToRestore")}
               expanded={showAllRestored}
               onToggleExpand={() => setShowAllRestored(true)}
-              isZh={isZh}
+              locale={t.locale}
             />
           </div>
 
@@ -200,7 +203,7 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
                 }`}
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                <span>{isZh ? "将被删除的新增文件" : "Added Files to Delete"}</span>
+                <span>{t("checkpoint.filesToDelete")}</span>
               </span>
               <span
                 className={`rounded px-1.5 py-0.2 font-mono text-[10.5px] ${
@@ -214,10 +217,10 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
             </div>
             <PreviewFileList
               files={deletedFiles}
-              emptyText={isZh ? "无新增文件将被删除" : "No added files will be deleted"}
+              emptyText={t("checkpoint.noFilesToDelete")}
               expanded={showAllDeleted}
               onToggleExpand={() => setShowAllDeleted(true)}
-              isZh={isZh}
+              locale={t.locale}
               dangerTone={deletedFiles.length > 0}
             />
           </div>
@@ -238,34 +241,26 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
                 ) : (
                   <MessageSquareWarning className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                 )}
-                <span>{isZh ? "对话历史影响" : "Conversation Impact"}</span>
+                <span>{t("checkpoint.conversationImpact")}</span>
               </span>
               {isSyncMode && (
                 <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.2 font-mono text-[10.5px] text-[var(--text-primary)]">
-                  {isZh
-                    ? `${removedTurnsCount} 轮 / ${removedMessagesCount} 条`
-                    : `${removedTurnsCount} turn(s) / ${removedMessagesCount} msg(s)`}
+                  {t("checkpoint.turnsMsgsBadge", { turns: removedTurnsCount, msgs: removedMessagesCount })}
                 </span>
               )}
             </div>
             {isSyncMode ? (
               <div className="mt-1 space-y-1 text-[11px] text-[var(--text-secondary)]">
                 <p>
-                  {isZh
-                    ? `将回退 ${removedTurnsCount} 轮对话（移除 ${removedMessagesCount} 条后续消息）。`
-                    : `Will rewind ${removedTurnsCount} conversation turn(s) (${removedMessagesCount} message(s)).`}
+                  {t("checkpoint.rewindSummary", { turns: removedTurnsCount, msgs: removedMessagesCount })}
                 </p>
                 <p className="text-[var(--text-primary)]">
-                  {isZh
-                    ? "将自动创建 .bak 备份文件，刷新或重启后仍生效。"
-                    : "Automatically creates a .bak backup file; changes persist across refresh or restart."}
+                  {t("checkpoint.backupNote")}
                 </p>
               </div>
             ) : (
               <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
-                {isZh
-                  ? "仅回滚工作区代码，保留全部对话记录。"
-                  : "Restores workspace code only; all conversation messages will be preserved."}
+                {t("checkpoint.codeOnlyNote")}
               </p>
             )}
           </div>
@@ -280,7 +275,7 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
             onClick={onCancel}
             className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
-            {isZh ? "取消" : "Cancel"}
+            {t("checkpoint.cancel")}
           </button>
           <button
             type="button"
@@ -291,13 +286,7 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
           >
             {isSyncMode ? <Undo2 className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" />}
             <span>
-              {restoring
-                ? isZh
-                  ? "正在回滚..."
-                  : "Restoring..."
-                : isZh
-                  ? "确认回滚"
-                  : "Confirm Restore"}
+              {restoring ? t("checkpoint.restoring") : t("checkpoint.confirmRestore")}
             </span>
           </button>
         </div>

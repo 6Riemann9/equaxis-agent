@@ -331,6 +331,25 @@ export async function cleanupChildProcess(
   return outcome;
 }
 
+function parseWindowsCreationDateMs(value) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    // Windows PowerShell 5.1 ConvertTo-Json serializes DateTime as /Date(ms)/
+    const msMatch = /^\/Date\((-?\d+)(?:[+-]\d{4})?\)\/$/.exec(trimmed);
+    if (msMatch) {
+      const ms = Number(msMatch[1]);
+      return Number.isFinite(ms) ? ms : null;
+    }
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
 export function parseWindowsProcessTable(stdout) {
   const trimmed = String(stdout ?? "").trim();
   if (!trimmed) return [];
@@ -343,7 +362,11 @@ export function parseWindowsProcessTable(stdout) {
       const pid = Number(row.ProcessId);
       const ppid = Number(row.ParentProcessId);
       if (Number.isInteger(pid) && pid > 0 && Number.isInteger(ppid) && ppid >= 0) {
-        entries.push({ pid, ppid });
+        const entry = { pid, ppid };
+        if (Object.prototype.hasOwnProperty.call(row, "CreationDate")) {
+          entry.createdAtMs = parseWindowsCreationDateMs(row.CreationDate);
+        }
+        entries.push(entry);
       }
     }
     return entries;
@@ -366,29 +389,63 @@ export function parsePosixProcessTable(stdout) {
   return entries;
 }
 
-export function findDescendantPids(rootPid, entries) {
+export function findDescendantPids(rootPid, entries, options = {}) {
   if (!Number.isInteger(rootPid) || rootPid <= 1 || !Array.isArray(entries)) {
     return [];
   }
+  const byPid = new Map();
   const byParent = new Map();
   for (const entry of entries) {
     if (!entry || !Number.isInteger(entry.pid) || !Number.isInteger(entry.ppid)) continue;
+    byPid.set(entry.pid, entry);
     let bucket = byParent.get(entry.ppid);
     if (!bucket) {
       bucket = [];
       byParent.set(entry.ppid, bucket);
     }
-    bucket.push(entry.pid);
+    bucket.push(entry);
   }
+
+  const minCreatedAtMs =
+    typeof options?.minCreatedAtMs === "number" && Number.isFinite(options.minCreatedAtMs)
+      ? options.minCreatedAtMs
+      : null;
 
   const descendants = [];
   const visited = new Set([rootPid]);
   const queue = [rootPid];
   while (queue.length > 0) {
     const current = queue.shift();
+    const parentEntry = byPid.get(current);
+    const parentCreatedAtMs =
+      parentEntry && typeof parentEntry.createdAtMs === "number" && Number.isFinite(parentEntry.createdAtMs)
+        ? parentEntry.createdAtMs
+        : null;
     const children = byParent.get(current) ?? [];
-    for (const childPid of children) {
+    for (const childEntry of children) {
+      const childPid = childEntry.pid;
       if (childPid <= 1 || childPid === process.pid || visited.has(childPid)) {
+        continue;
+      }
+      if (parentCreatedAtMs !== null) {
+        // Skip protected system processes (CreationDate: null) and older processes matched via Windows PID reuse
+        if (childEntry.createdAtMs === null) {
+          continue;
+        }
+        if (
+          typeof childEntry.createdAtMs === "number" &&
+          Number.isFinite(childEntry.createdAtMs) &&
+          childEntry.createdAtMs < parentCreatedAtMs
+        ) {
+          continue;
+        }
+      }
+      if (
+        minCreatedAtMs !== null &&
+        typeof childEntry.createdAtMs === "number" &&
+        Number.isFinite(childEntry.createdAtMs) &&
+        childEntry.createdAtMs < minCreatedAtMs
+      ) {
         continue;
       }
       visited.add(childPid);
@@ -413,13 +470,13 @@ function execFileStdout(file, args, options, execFileImpl = execFile) {
 
 export async function collectDescendantPids(
   rootPid,
-  { platform = process.platform, execFileImpl = execFile } = {},
+  { platform = process.platform, execFileImpl = execFile, minCreatedAtMs = null } = {},
 ) {
   if (!Number.isInteger(rootPid) || rootPid <= 1) return [];
   try {
     if (platform === "win32") {
       const psScript =
-        "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress";
+        "Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | Select-Object ProcessId,ParentProcessId,CreationDate | ConvertTo-Json -Compress";
       let stdout = "";
       try {
         stdout = await execFileStdout(
@@ -436,7 +493,7 @@ export async function collectDescendantPids(
           execFileImpl,
         );
       }
-      return findDescendantPids(rootPid, parseWindowsProcessTable(stdout));
+      return findDescendantPids(rootPid, parseWindowsProcessTable(stdout), { minCreatedAtMs });
     }
 
     const stdout = await execFileStdout(
@@ -445,7 +502,7 @@ export async function collectDescendantPids(
       { windowsHide: true, timeout: 5000 },
       execFileImpl,
     );
-    return findDescendantPids(rootPid, parsePosixProcessTable(stdout));
+    return findDescendantPids(rootPid, parsePosixProcessTable(stdout), { minCreatedAtMs });
   } catch {
     return [];
   }
@@ -506,6 +563,7 @@ export async function main(argv = process.argv.slice(2)) {
     `smoke-desktop: launching ${target.bridgeEntry} on ${port} (cwd: ${cwd}, native: ${target.nativeBinary})`,
   );
 
+  const childSpawnedAtMs = Date.now() - 2000;
   const child = spawn(
     process.execPath,
     [target.bridgeEntry, "--port", String(port), "--cwd", cwd],
@@ -541,7 +599,7 @@ export async function main(argv = process.argv.slice(2)) {
   }
   const snapshotDescendants = async () => {
     if (!Number.isInteger(child.pid) || child.pid <= 1) return;
-    const descendants = await collectDescendantPids(child.pid);
+    const descendants = await collectDescendantPids(child.pid, { minCreatedAtMs: childSpawnedAtMs });
     for (const pid of descendants) {
       trackedPids.add(pid);
     }

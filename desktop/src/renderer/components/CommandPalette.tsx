@@ -4,6 +4,7 @@ import type { FileSearchMatch, SessionSearchHit } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
+import { useFocusTrap } from "../lib/useFocusTrap";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 interface PaletteCommand {
@@ -45,6 +46,7 @@ export const CommandPalette: React.FC = () => {
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [totalScanned, setTotalScanned] = useState<number>(0);
   const [selectedIdx, setSelectedIdx] = useState(0);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
@@ -251,8 +253,13 @@ export const CommandPalette: React.FC = () => {
     setSessionHits([]);
     setSearchMeta(null);
     setSelectedIdx(0);
-    window.requestAnimationFrame(() => inputRef.current?.focus());
   }, [open]);
+
+  useFocusTrap(dialogRef, {
+    active: open,
+    initialFocusRef: inputRef,
+    onEscape: () => setOpen(false)
+  });
 
   useEffect(() => {
     if (!open || !isSessionMode) {
@@ -352,11 +359,6 @@ export const CommandPalette: React.FC = () => {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      setOpen(false);
-      return;
-    }
     if (entries.length === 0) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
@@ -380,6 +382,11 @@ export const CommandPalette: React.FC = () => {
       }}
     >
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={locale === "zh" ? "命令面板与文件检索" : "Command Palette"}
+        data-testid="command-palette-modal"
         className="eq-modal-enter w-full max-w-2xl overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--glass-bg)] backdrop-blur-[18px]"
         style={{ boxShadow: "var(--shadow-popover)" }}
       >

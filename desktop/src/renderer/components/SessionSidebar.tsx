@@ -8,7 +8,7 @@ import type { BackgroundApprovalItem, BackgroundSessionTaskItem, DesktopSessionI
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { formatElapsedCompact } from "../lib/agent-activity";
 import { getDesktopClient } from "../lib/client";
-import { translate } from "../lib/i18n";
+import { useT, type TranslatorFn } from "../lib/i18n";
 import { isSwarmWorkerSession } from "../lib/swarm-sessions";
 import { useImeSafeEnter } from "../lib/useImeSafeEnter";
 import { orderQuickSwitchSessions, readSessionSortBy, SESSION_SORT_STORAGE_KEY, sortSessionList, type SessionSortBy } from "../lib/session-order";
@@ -20,6 +20,7 @@ import { NerdChatStreamIcon, NerdCodeWorkspaceIcon, NerdCoworkMeshIcon } from ".
 import { ProjectCreateModal } from "./ProjectCreateModal";
 import { WorktreeExitModal } from "./WorktreeExitModal";
 import { ProjectGroupMenu } from "./sidebar/ProjectGroupMenu";
+import { exportSessionHtmlAndDownload } from "./sidebar/SessionExportItem";
 import { clampPopoverPosition, SessionRowActionMenu, SessionTeleportPopover, SessionViewMenu } from "./sidebar/SessionRowMenus";
 import { SidebarSwarmBucket } from "./sidebar/SidebarSwarmBucket";
 
@@ -52,10 +53,10 @@ function toPointRect(x: number, y: number): DOMRect {
 function resolveSessionProjectLabel(
   sessionCwd: string,
   registeredProjects: readonly RegisteredProjectItem[],
-  isZh: boolean
+  t: TranslatorFn
 ): string {
   const normSession = normalizeProjectPathKey(sessionCwd);
-  if (!normSession) return isZh ? "临时" : "Scratch";
+  if (!normSession) return t("sx.sidebar.scratchPill");
   let bestMatch: RegisteredProjectItem | null = null;
   let bestLen = -1;
   for (const proj of registeredProjects) {
@@ -68,7 +69,7 @@ function resolveSessionProjectLabel(
     }
   }
   if (bestMatch) return bestMatch.name?.trim() || extractProjectName(bestMatch.path);
-  if (normSession.includes("/.equaxis/scratch-sessions")) return isZh ? "临时" : "Scratch";
+  if (normSession.includes("/.equaxis/scratch-sessions")) return t("sx.sidebar.scratchPill");
   return extractProjectName(sessionCwd);
 }
 
@@ -92,7 +93,7 @@ export const SessionSidebar: React.FC = () => {
   const backgroundTasks = useDesktopStore((s) => s.backgroundTasks);
   const hubDaemonManaged = useDesktopStore((s) => Boolean(s.settings.system.hubDaemonManaged));
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [sortBy, setSortBy] = useState<SessionSortBy>(readSessionSortBy);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readCollapsedGroups);
   const [expandedLongGroups, setExpandedLongGroups] = useState<Record<string, boolean>>({});
@@ -249,8 +250,8 @@ export const SessionSidebar: React.FC = () => {
   }, [sessionMeta, sessions, sortBy]);
 
   const projectGroups = useMemo(
-    () => buildSidebarProjectGroups({ registeredProjects, sessions: filteredSessions, activeCwd: cwd, sessionGroupBy, isZh, searchQuery: query, sessionMeta }),
-    [registeredProjects, filteredSessions, cwd, sessionGroupBy, isZh, query, sessionMeta]
+    () => buildSidebarProjectGroups({ registeredProjects, sessions: filteredSessions, activeCwd: cwd, sessionGroupBy, isZh: t.locale === "zh", searchQuery: query, sessionMeta }),
+    [registeredProjects, filteredSessions, cwd, sessionGroupBy, t, query, sessionMeta]
   );
 
   const projectGroupCount = useMemo(() => projectGroups.filter((g) => g.kind === "project").length, [projectGroups]);
@@ -413,7 +414,7 @@ export const SessionSidebar: React.FC = () => {
     const isTeleportOpen = activeMenu?.kind === "teleport" && activeMenu.session.id === session.id;
     const quickSlot = sessionFilter === "archived" ? undefined : quickSlotBySessionId.get(session.id);
     const rowTooltip = quickSlot ? `${title} (${formatShortcutForDisplay(`Mod+Alt+${quickSlot}`)})` : title;
-    const projectPill = sessionGroupBy === "recent" ? resolveSessionProjectLabel(session.cwd, registeredProjects, isZh) : "";
+    const projectPill = sessionGroupBy === "recent" ? resolveSessionProjectLabel(session.cwd, registeredProjects, t) : "";
     const rowStateClass = isActive
       ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
       : isSplit ? "bg-[var(--status-warn-soft)] font-medium text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]";
@@ -429,22 +430,22 @@ export const SessionSidebar: React.FC = () => {
         className={`group relative z-10 flex h-8 cursor-pointer items-center justify-between gap-1.5 rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${isExiting ? "pointer-events-none opacity-55" : ""} ${rowStateClass}`}
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          {session.isRunning && <span title={translate(locale, "sessionRunning")} className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--accent-primary)]" />}
+          {session.isRunning && <span title={t("sessionRunning")} className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--accent-primary)]" />}
           {isEditing ? renderInlineInput("session", session.id, undefined, "h-6 text-[12px]") : <span className="truncate">{title}</span>}
         </div>
         {!isEditing && (
           <div className="flex shrink-0 items-center gap-0.5">
             {projectPill && <span data-testid={`session-project-pill-${session.id}`} title={session.cwd || projectPill} className="max-w-[78px] shrink-0 truncate rounded bg-[var(--bg-canvas)]/80 px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">{projectPill}</span>}
-            {isExiting && <span className="mr-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">{isZh ? "删除中…" : "Deleting…"}</span>}
+            {isExiting && <span className="mr-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">{t("sx.sidebar.deleting")}</span>}
             {isSplit && <SplitSquareHorizontal className="h-3 w-3 text-[var(--status-warn)]" />}
             {isPinned && !isRowMenuOpen && !isTeleportOpen && <Pin className="h-2.5 w-2.5 text-[var(--accent-primary)] group-hover:hidden" />}
             <button
-              type="button" data-session-teleport-trigger="true" data-testid={`session-teleport-btn-${session.id}`} title={isZh ? "跨端接力 / Teleport" : "Teleport session"}
+              type="button" data-session-teleport-trigger="true" data-testid={`session-teleport-btn-${session.id}`} aria-label={t("a11y.teleportSession")} title={t("a11y.teleportSession")}
               onClick={(e) => { e.stopPropagation(); setActiveMenu(isTeleportOpen ? null : { kind: "teleport", session, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 304, 480, true) }); }}
               className={`flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${isTeleportOpen ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] opacity-100" : isActive || isRowMenuOpen ? "opacity-75 group-hover:opacity-100" : "opacity-0 group-hover:opacity-100"}`}
             ><ArrowLeftRight className="h-3.5 w-3.5" /></button>
             <button
-              type="button" data-session-more-trigger="true" data-testid={`session-more-btn-${session.id}`} title={isZh ? "更多操作" : "More actions"}
+              type="button" data-session-more-trigger="true" data-testid={`session-more-btn-${session.id}`} aria-label={t("a11y.moreActions")} title={t("a11y.moreActions")}
               onClick={(e) => { e.stopPropagation(); setActiveMenu(isRowMenuOpen ? null : { kind: "row", session, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 196, 300, true) }); }}
               className={`flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${isActive || isRowMenuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"}`}
             ><MoreHorizontal className="h-3.5 w-3.5" /></button>
@@ -458,7 +459,7 @@ export const SessionSidebar: React.FC = () => {
     <aside className="flex h-full w-full flex-col overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] select-none">
       {/* 顶部工作模式切换栏（同心物理弹簧胶囊） */}
       <div className="border-b border-[var(--border-subtle)] px-2.5 pt-2.5 pb-2">
-        <div ref={modeBarRef} role="tablist" aria-label="Workspace mode" className="relative grid grid-cols-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-[3px]">
+        <div ref={modeBarRef} role="tablist" aria-label={t("sx.sidebar.workspaceModeAria")} className="relative grid grid-cols-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-[3px]">
           <div ref={modePillRef} aria-hidden="true" className="eq-spring-pill pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-md opacity-0 transition-opacity duration-150" />
           {([{ id: "chat" as const, labelKey: "navChat" as const, icon: NerdChatStreamIcon }, { id: "code" as const, labelKey: "navCode" as const, icon: NerdCodeWorkspaceIcon }] as const).map(({ id, labelKey, icon: Icon }) => {
             const active = sidebarView === "sessions" && topMode === id;
@@ -469,7 +470,7 @@ export const SessionSidebar: React.FC = () => {
                 className={`relative z-10 flex h-7 items-center justify-center gap-1.5 rounded-md text-[12px] font-medium transition-colors active:scale-[0.96] ${active ? "font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"}`}
               >
                 <Icon className={`h-3.5 w-3.5 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`} />
-                <span>{translate(locale, labelKey)}</span>
+                <span>{t(labelKey)}</span>
               </button>
             );
           })}
@@ -482,13 +483,13 @@ export const SessionSidebar: React.FC = () => {
           <button type="button" data-testid="sidebar-new-session-btn" onClick={() => void handleNewSession()} disabled={creating} className="flex h-8 min-w-0 flex-1 items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[12.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] active:scale-[0.985] disabled:opacity-60">
             <span className="flex items-center gap-2 truncate">
               <span className="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)]"><Plus className="h-3 w-3 stroke-[2.25]" /></span>
-              <span className="truncate">{translate(locale, "newSession")}</span>
+              <span className="truncate">{t("newSession")}</span>
             </span>
             {formatShortcutForDisplay(shortcuts.newSession) && (
               <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">{formatShortcutForDisplay(shortcuts.newSession)}</kbd>
             )}
           </button>
-          <button type="button" data-testid="sidebar-new-project-btn" title={isZh ? "新建或打开项目" : "New or open project"} aria-label={isZh ? "新建或打开项目" : "New or open project"} onClick={() => setProjectModalOpen(true)} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-primary)] active:scale-[0.96]">
+          <button type="button" data-testid="sidebar-new-project-btn" title={t("sx.sidebar.newOrOpenProject")} aria-label={t("sx.sidebar.newOrOpenProject")} onClick={() => setProjectModalOpen(true)} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-primary)] active:scale-[0.96]">
             <FolderPlus className="h-3.5 w-3.5" />
           </button>
         </div>
@@ -504,7 +505,7 @@ export const SessionSidebar: React.FC = () => {
               <button key={id} type="button" onClick={() => useDesktopStore.getState().setSidebarView(active ? "sessions" : id)} className={`flex h-8 w-full items-center justify-between rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${active ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}>
                 <span className="flex items-center gap-2">
                   <Icon className={`h-3.5 w-3.5 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`} />
-                  <span>{translate(locale, labelKey)}</span>
+                  <span>{t(labelKey)}</span>
                 </span>
                 {count > 0 && <span className={`tabular-nums rounded-full px-1.5 py-0.5 font-mono text-[10px] ${warn ? "bg-[var(--status-warn-soft)] font-medium text-[var(--status-warn)]" : "bg-[var(--bg-surface)] text-[var(--text-muted)]"}`}>{count}</span>}
               </button>
@@ -519,14 +520,14 @@ export const SessionSidebar: React.FC = () => {
           <div className="flex items-center justify-between gap-1.5">
             <button type="button" onClick={() => setBgExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-medium text-[var(--text-primary)]">
               <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${bgRunningCount > 0 ? "animate-pulse bg-[var(--accent-primary)]" : bgPendingCount > 0 ? "bg-[var(--status-warn)]" : "bg-[var(--text-muted)]"}`} />
-              <span className="truncate">{isZh ? "后台任务" : "Background"}</span>
+              <span className="truncate">{t("sx.sidebar.bgTasks")}</span>
               {(backgroundTasks?.managedByHub || hubDaemonManaged) && <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">Hub</span>}
             </button>
             <div className="flex shrink-0 items-center gap-1">
-              {bgRunningCount > 0 && <span data-testid="sidebar-bg-running-count" className="tabular-nums rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)]">{isZh ? `运行 ${bgRunningCount}` : `${bgRunningCount} run`}</span>}
-              {bgPendingCount > 0 && <span data-testid="sidebar-bg-pending-count" className="tabular-nums rounded-full bg-[var(--status-warn-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--status-warn)]">{isZh ? `审批 ${bgPendingCount}` : `${bgPendingCount} apr`}</span>}
+              {bgRunningCount > 0 && <span data-testid="sidebar-bg-running-count" className="tabular-nums rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)]">{t("sx.sidebar.bgRunningBadge", { count: bgRunningCount })}</span>}
+              {bgPendingCount > 0 && <span data-testid="sidebar-bg-pending-count" className="tabular-nums rounded-full bg-[var(--status-warn-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--status-warn)]">{t("sx.sidebar.bgPendingBadge", { count: bgPendingCount })}</span>}
               {(bgActiveSessions.length > 0 || bgPendingApprovals.length > 0) && (
-                <button type="button" onClick={() => setBgExpanded((v) => !v)} aria-label={isZh ? "展开或折叠后台任务" : "Toggle background tasks"} className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]">{bgExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}</button>
+                <button type="button" onClick={() => setBgExpanded((v) => !v)} aria-label={t("sx.sidebar.toggleBgTasksAria")} className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]">{bgExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}</button>
               )}
             </div>
           </div>
@@ -561,10 +562,10 @@ export const SessionSidebar: React.FC = () => {
                     {item.summary && <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-secondary)]">{item.summary}</div>}
                     <div className="mt-1.5 flex items-center gap-1.5">
                       <button type="button" data-testid={`sidebar-bg-approve-${item.id}`} disabled={resolvingBgApprovalId !== null} onClick={() => void handleSidebarBackgroundApproval(item, "approve")} className="flex-1 rounded bg-[var(--accent-primary)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-50">
-                        {busy ? "..." : isZh ? "✓ 批准" : "✓ Approve"}
+                        {busy ? "..." : t("sx.sidebar.bgApprove")}
                       </button>
                       <button type="button" data-testid={`sidebar-bg-deny-${item.id}`} disabled={resolvingBgApprovalId !== null} onClick={() => void handleSidebarBackgroundApproval(item, "deny")} className="flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50">
-                        {isZh ? "✕ 拒绝" : "✕ Deny"}
+                        {t("sx.sidebar.bgDeny")}
                       </button>
                     </div>
                   </div>
@@ -580,29 +581,29 @@ export const SessionSidebar: React.FC = () => {
         <div className="border-b border-[var(--border-subtle)] px-2.5 py-1.5">
           <div className="relative flex items-center">
             <Search className="pointer-events-none absolute left-2 h-3 w-3 text-[var(--text-muted)]" />
-            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={translate(locale, "filterSessionsPlaceholder")} autoFocus className="h-7 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-6 pl-6.5 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]" />
-            <button type="button" onClick={() => { setQuery(""); setShowSearch(false); }} aria-label={isZh ? "关闭搜索" : "Close search"} className="absolute right-1.5 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"><X className="h-3 w-3" /></button>
+            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("filterSessionsPlaceholder")} autoFocus className="h-7 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-6 pl-6.5 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]" />
+            <button type="button" onClick={() => { setQuery(""); setShowSearch(false); }} aria-label={t("sx.sidebar.closeSearchAria")} className="absolute right-1.5 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"><X className="h-3 w-3" /></button>
           </div>
         </div>
       )}
 
       {/* 「项目与会话」统一标题栏 */}
-      <div data-testid="sidebar-projects-header" aria-label={isZh ? "项目与会话" : "Projects & Sessions"} className="flex items-center justify-between gap-1 border-b border-[var(--border-subtle)]/70 px-2.5 py-1.5">
+      <div data-testid="sidebar-projects-header" aria-label={t("sx.sidebar.projectsHeaderAria")} className="flex items-center justify-between gap-1 border-b border-[var(--border-subtle)]/70 px-2.5 py-1.5">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className="truncate text-[11px] font-semibold tracking-wide text-[var(--text-muted)]">
-            {sessionGroupBy === "recent" ? (isZh ? `全部会话 (${recentTotalCount})` : `All Sessions (${recentTotalCount})`) : isZh ? `项目 (${projectGroupCount})` : `Projects (${projectGroupCount})`}
+            {sessionGroupBy === "recent" ? t("sx.sidebar.allSessionsCount", { count: recentTotalCount }) : t("sx.sidebar.projectsCount", { count: projectGroupCount })}
           </span>
           {sessionGroupBy === "project" && projectGroups.length > 0 && (
-            <button type="button" data-testid="sidebar-collapse-all-btn" onClick={handleToggleCollapseAll} title={allCollapsed ? (isZh ? "全部展开" : "Expand all") : isZh ? "全部折叠" : "Collapse all"} className="flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[10.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+            <button type="button" data-testid="sidebar-collapse-all-btn" onClick={handleToggleCollapseAll} title={allCollapsed ? t("sx.sidebar.expandAllTitle") : t("sx.sidebar.collapseAllTitle")} className="flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[10.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
               {allCollapsed ? <ChevronsUpDown className="h-3 w-3" /> : <ChevronsDownUp className="h-3 w-3" />}
-              <span>{allCollapsed ? (isZh ? "全部展开" : "Expand") : isZh ? "全部折叠" : "Collapse"}</span>
+              <span>{allCollapsed ? t("sx.sidebar.expandAllBtn") : t("sx.sidebar.collapseAllBtn")}</span>
             </button>
           )}
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
-          <button type="button" data-testid="sidebar-search-toggle-btn" aria-pressed={showSearch} title={isZh ? "搜索会话与项目" : "Search sessions & projects"} onClick={() => setShowSearch((prev) => { if (prev) setQuery(""); return !prev; })} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${showSearch || query.trim() ? "bg-[var(--bg-elevated)] text-[var(--accent-primary)]" : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}><Search className="h-3.5 w-3.5" /></button>
-          <button type="button" data-testid="session-view-menu-btn" aria-haspopup="menu" aria-expanded={activeMenu?.kind === "view"} title={isZh ? "分组与排序选项" : "View & filter options"} onClick={(e) => setActiveMenu(activeMenu?.kind === "view" ? null : { kind: "view", ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 232, 260, true) })} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${activeMenu?.kind === "view" || sessionFilter === "archived" || sessionGroupBy === "recent" ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]" : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}><ListFilter className="h-3.5 w-3.5" /></button>
-          <button type="button" data-testid="session-quick-new-btn" disabled={creating} title={translate(locale, "newSession")} onClick={() => void handleNewSession()} className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"><Plus className="h-3.5 w-3.5" /></button>
+          <button type="button" data-testid="sidebar-search-toggle-btn" aria-pressed={showSearch} aria-label={t("a11y.searchSessionsProjects")} title={t("a11y.searchSessionsProjects")} onClick={() => setShowSearch((prev) => { if (prev) setQuery(""); return !prev; })} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${showSearch || query.trim() ? "bg-[var(--bg-elevated)] text-[var(--accent-primary)]" : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}><Search className="h-3.5 w-3.5" /></button>
+          <button type="button" data-testid="session-view-menu-btn" aria-haspopup="menu" aria-expanded={activeMenu?.kind === "view"} aria-label={t("a11y.viewFilterOptions")} title={t("a11y.viewFilterOptions")} onClick={(e) => setActiveMenu(activeMenu?.kind === "view" ? null : { kind: "view", ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 232, 260, true) })} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${activeMenu?.kind === "view" || sessionFilter === "archived" || sessionGroupBy === "recent" ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]" : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}><ListFilter className="h-3.5 w-3.5" /></button>
+          <button type="button" data-testid="session-quick-new-btn" disabled={creating} aria-label={t("newSession")} title={t("newSession")} onClick={() => void handleNewSession()} className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"><Plus className="h-3.5 w-3.5" /></button>
         </div>
       </div>
 
@@ -612,14 +613,14 @@ export const SessionSidebar: React.FC = () => {
           <div data-testid="sidebar-action-error" className="mb-2 flex items-start gap-1.5 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2.5 py-1.5 text-[11px] text-[var(--status-danger)]">
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span className="min-w-0 flex-1 break-all">{actionError}</span>
-            <button type="button" onClick={() => setActionError(null)} aria-label={isZh ? "关闭提示" : "Dismiss"} className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/15"><X className="h-3 w-3" /></button>
+            <button type="button" onClick={() => setActionError(null)} aria-label={t("sx.sidebar.dismissErrorAria")} className="shrink-0 rounded p-0.5 hover:bg-[var(--status-danger)]/15"><X className="h-3 w-3" /></button>
           </div>
         )}
 
         <div ref={mercuryStageRef} onPointerLeave={hideMercuryPlate} className="relative">
           <div ref={mercuryPlateRef} aria-hidden="true" className="eq-mercury-plate pointer-events-none absolute top-0 right-0 left-0 rounded-md opacity-0 transition-opacity duration-150" />
           {projectGroups.length === 0 ? (
-            <div className="relative z-10 px-2.5 py-6 text-center text-[11.5px] text-[var(--text-muted)]">{translate(locale, "noSessionsFiltered")}</div>
+            <div className="relative z-10 px-2.5 py-6 text-center text-[11.5px] text-[var(--text-muted)]">{t("noSessionsFiltered")}</div>
           ) : (
             <div className="space-y-2.5">
               {projectGroups.map((group) => {
@@ -647,10 +648,10 @@ export const SessionSidebar: React.FC = () => {
                         className={`group/proj relative z-10 flex h-7 items-center justify-between gap-1 rounded-md px-1.5 text-[12px] transition-colors ${group.isActiveProject ? "bg-[var(--bg-hover)]/65 text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/50 hover:text-[var(--text-primary)]"}`}
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-1">
-                          <button type="button" onClick={() => toggleGroupCollapsed(group.key)} aria-label={isCollapsed ? (isZh ? "展开分组" : "Expand") : isZh ? "折叠分组" : "Collapse"} className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]">
+                          <button type="button" onClick={() => toggleGroupCollapsed(group.key)} aria-label={isCollapsed ? t("sx.sidebar.expandGroupAria") : t("sx.sidebar.collapseGroupAria")} className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]">
                             {isCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                           </button>
-                          {isProject && <span title={group.isActiveProject ? (isZh ? "当前活跃项目" : "Active project") : group.path} className={`h-1.5 w-1.5 shrink-0 rounded-full ${group.isActiveProject ? "bg-[var(--accent-primary)] ring-2 ring-[var(--accent-soft)]" : "bg-[var(--text-muted)]/40"}`} />}
+                          {isProject && <span title={group.isActiveProject ? t("sx.sidebar.activeProjectTitle") : group.path} className={`h-1.5 w-1.5 shrink-0 rounded-full ${group.isActiveProject ? "bg-[var(--accent-primary)] ring-2 ring-[var(--accent-soft)]" : "bg-[var(--text-muted)]/40"}`} />}
                           {isEditingProj ? (
                             renderInlineInput("project", group.key, `project-rename-input-${group.key}`, "h-5.5 text-[11.5px]")
                           ) : (
@@ -667,9 +668,9 @@ export const SessionSidebar: React.FC = () => {
 
                         {!isEditingProj && (
                           <div className="flex shrink-0 items-center gap-1">
-                            {group.pinned && <Pin className="h-2.5 w-2.5 shrink-0 text-[var(--accent-primary)]" aria-label={isZh ? "已置顶" : "Pinned"} />}
+                            {group.pinned && <Pin className="h-2.5 w-2.5 shrink-0 text-[var(--accent-primary)]" aria-label={t("sx.sidebar.pinnedAria")} />}
                             {group.runningCount > 0 && (
-                              <span data-testid={`project-running-badge-${group.key}`} title={isZh ? `${group.runningCount} 个会话运行中` : `${group.runningCount} running`} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--status-ok-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--status-ok)]">
+                              <span data-testid={`project-running-badge-${group.key}`} title={t("sx.sidebar.projectRunningTitle", { count: group.runningCount })} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--status-ok-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--status-ok)]">
                                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--status-ok)]" />
                                 {group.runningCount}
                               </span>
@@ -677,11 +678,11 @@ export const SessionSidebar: React.FC = () => {
                             <span className="tabular-nums shrink-0 rounded-full bg-[var(--bg-canvas)]/75 px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">{group.totalCount}</span>
                             {isProject ? (
                               <div className={`flex items-center gap-0.5 transition-opacity ${group.isActiveProject || isProjMenuOpen ? "opacity-100" : "opacity-60 group-hover/proj:opacity-100"}`}>
-                                <button type="button" data-testid={`project-new-session-btn-${group.key}`} disabled={creating} title={isZh ? "在此项目新建会话" : "New session in project"} onClick={(e) => { e.stopPropagation(); void handleNewSession(group.path); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-45"><Plus className="h-3 w-3" /></button>
-                                <button type="button" data-project-more-trigger="true" data-testid={`project-more-btn-${group.key}`} title={isZh ? "项目更多操作" : "Project actions"} onClick={(e) => { e.stopPropagation(); setActiveMenu(isProjMenuOpen ? null : { kind: "project", group, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 212, 260, true) }); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"><MoreHorizontal className="h-3 w-3" /></button>
+                                <button type="button" data-testid={`project-new-session-btn-${group.key}`} disabled={creating} aria-label={t("a11y.newSessionInProject")} title={t("a11y.newSessionInProject")} onClick={(e) => { e.stopPropagation(); void handleNewSession(group.path); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-45"><Plus className="h-3 w-3" /></button>
+                                <button type="button" data-project-more-trigger="true" data-testid={`project-more-btn-${group.key}`} aria-label={t("a11y.projectActions")} title={t("a11y.projectActions")} onClick={(e) => { e.stopPropagation(); setActiveMenu(isProjMenuOpen ? null : { kind: "project", group, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 212, 260, true) }); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"><MoreHorizontal className="h-3 w-3" /></button>
                               </div>
                             ) : (
-                              <button type="button" data-testid="unassigned-new-session-btn" disabled={creating} title={isZh ? "新建临时会话" : "New scratch session"} onClick={(e) => { e.stopPropagation(); void handleCreateUnassignedSession(); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] opacity-65 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] group-hover/proj:opacity-100 disabled:opacity-45"><Plus className="h-3 w-3" /></button>
+                              <button type="button" data-testid="unassigned-new-session-btn" disabled={creating} aria-label={t("a11y.newScratchSession")} title={t("a11y.newScratchSession")} onClick={(e) => { e.stopPropagation(); void handleCreateUnassignedSession(); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] opacity-65 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] group-hover/proj:opacity-100 disabled:opacity-45"><Plus className="h-3 w-3" /></button>
                             )}
                           </div>
                         )}
@@ -694,11 +695,11 @@ export const SessionSidebar: React.FC = () => {
                           isProject ? (
                             <button type="button" data-testid={`project-empty-new-btn-${group.key}`} disabled={creating} onClick={() => void handleNewSession(group.path)} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-3 text-left text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:opacity-50">
                               <Plus className="h-3 w-3 shrink-0" />
-                              <span>{isZh ? "暂无会话 · 点击新建" : "No sessions · Click to create"}</span>
+                              <span>{t("sx.sidebar.emptyProjectNew")}</span>
                             </button>
                           ) : (group.swarmItems?.length ?? 0) === 0 ? (
                             <div className="relative z-10 px-2.5 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
-                              {sessions.length === 0 ? translate(locale, "noSessions") : translate(locale, "noSessionsFiltered")}
+                              {sessions.length === 0 ? t("noSessions") : t("noSessionsFiltered")}
                             </div>
                           ) : null
                         ) : (
@@ -707,7 +708,7 @@ export const SessionSidebar: React.FC = () => {
                             {showExpandToggle && (
                               <button type="button" data-testid={`project-expand-btn-${group.key}`} onClick={() => setExpandedLongGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
                                 <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${isLongExpanded ? "rotate-180" : ""}`} />
-                                <span>{hiddenCount > 0 ? (isZh ? `展开其余 ${hiddenCount} 条会话` : `Show ${hiddenCount} more sessions`) : isZh ? "收起会话" : "Show fewer"}</span>
+                                <span>{hiddenCount > 0 ? t("sx.sidebar.expandMoreSessions", { count: hiddenCount }) : t("sx.sidebar.collapseExtraSessions")}</span>
                               </button>
                             )}
                           </>
@@ -717,7 +718,7 @@ export const SessionSidebar: React.FC = () => {
                             groupKey={group.key}
                             swarmItems={group.swarmItems!}
                             activeSessionId={activeSessionId}
-                            isZh={isZh}
+                            isZh={t.locale === "zh"}
                             autoExpand={Boolean(query.trim())}
                             onSelectSession={(s) => void useDesktopStore.getState().selectSession(s).catch(reportActionError)}
                           />
@@ -735,7 +736,7 @@ export const SessionSidebar: React.FC = () => {
       {/* Portal 弹层：视图筛选、单行会话操作、跨端 Teleport 与项目操作菜单 */}
       {activeMenu?.kind === "view" && (
         <SessionViewMenu
-          pos={{ top: activeMenu.top, left: activeMenu.left }} isZh={isZh} menuRef={menuBoxRef}
+          pos={{ top: activeMenu.top, left: activeMenu.left }} isZh={t.locale === "zh"} menuRef={menuBoxRef}
           sessionGroupBy={sessionGroupBy} onChangeGroupBy={(g) => useDesktopStore.getState().setSessionGroupBy(g)}
           sortBy={sortBy} onChangeSortBy={setSortBy}
           sessionFilter={sessionFilter} onChangeFilter={(f) => useDesktopStore.getState().setSessionFilter(f)}
@@ -761,18 +762,19 @@ export const SessionSidebar: React.FC = () => {
           onCompareSplit={(t) => void runAction(() => useDesktopStore.getState().selectSession(t, { split: true }))}
           onOpenTeleport={(t, rect) => setActiveMenu({ kind: "teleport", session: t, ...clampPopoverPosition(rect, 304, 480, true) })}
           onMoveToProject={(t, targetPath) => void runAction(() => useDesktopStore.getState().reassignSession(t.id, targetPath))}
+          onExportHtml={(t) => void runAction(() => exportSessionHtmlAndDownload(t.id))}
           onToggleArchive={(t) => { if (sessionMeta[t.id]?.archived) void runAction(() => useDesktopStore.getState().archiveSession(t.id, false)); else void handleSessionExit("archive", t); }}
           onDelete={(t) => void handleSessionExit("delete", t)} onClose={() => setActiveMenu(null)}
         />
       )}
 
       {activeMenu?.kind === "teleport" && (
-        <SessionTeleportPopover session={activeMenu.session} pos={{ top: activeMenu.top, left: activeMenu.left }} cwd={cwd} isZh={isZh} menuRef={menuBoxRef} onClose={() => setActiveMenu(null)} />
+        <SessionTeleportPopover session={activeMenu.session} pos={{ top: activeMenu.top, left: activeMenu.left }} cwd={cwd} isZh={t.locale === "zh"} menuRef={menuBoxRef} onClose={() => setActiveMenu(null)} />
       )}
 
       {activeMenu?.kind === "project" && (
         <ProjectGroupMenu
-          group={activeMenu.group} pos={{ top: activeMenu.top, left: activeMenu.left }} isZh={isZh} menuRef={menuBoxRef}
+          group={activeMenu.group} pos={{ top: activeMenu.top, left: activeMenu.left }} isZh={t.locale === "zh"} menuRef={menuBoxRef}
           onSwitchProject={(p) => void runAction(() => useDesktopStore.getState().switchWorkspace(p))}
           onNewSession={(p) => void handleNewSession(p)}
           onStartRename={(g) => startInlineEdit("project", g.key, g.path, g.label)}
@@ -785,8 +787,8 @@ export const SessionSidebar: React.FC = () => {
 
       {/* 底部全局设置与快捷键速查入口 */}
       <div className="flex items-center gap-1 border-t border-[var(--border-subtle)] p-2">
-        <button type="button" onClick={() => useDesktopStore.getState().setSettingsOpen(true)} className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 text-[12.5px] text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.985]"><Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" /><span className="truncate">{translate(locale, "settingsLabel")}</span></button>
-        <button type="button" data-testid="sidebar-shortcuts-btn" onClick={() => useDesktopStore.getState().setShortcutCheatsheetOpen(true)} title={isZh ? "键盘快捷键速查" : "Keyboard shortcuts"} aria-label={isZh ? "键盘快捷键速查" : "Keyboard shortcuts"} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"><Keyboard className="h-3.5 w-3.5" /></button>
+        <button type="button" onClick={() => useDesktopStore.getState().setSettingsOpen(true)} className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 text-[12.5px] text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.985]"><Settings className="h-3.5 w-3.5 text-[var(--text-muted)]" /><span className="truncate">{t("settingsLabel")}</span></button>
+        <button type="button" data-testid="sidebar-shortcuts-btn" onClick={() => useDesktopStore.getState().setShortcutCheatsheetOpen(true)} title={t("sx.sidebar.keyboardShortcuts")} aria-label={t("sx.sidebar.keyboardShortcuts")} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"><Keyboard className="h-3.5 w-3.5" /></button>
       </div>
       <WorktreeExitModal open={Boolean(worktreeExitPrompt)} action={worktreeExitPrompt?.action ?? "archive"} session={worktreeExitPrompt?.session ?? null} worktree={worktreeExitPrompt?.worktree ?? null} mainBranch={worktreeExitPrompt ? resolveMainBranch(worktreeExitPrompt.worktrees) : "main"} onRemoveWorktree={worktreeExitPrompt ? (wt, force) => removeSessionWorktree(worktreeExitPrompt.session.cwd, wt, worktreeExitPrompt.worktrees, force) : undefined} onClose={() => setWorktreeExitPrompt(null)} />
       <ProjectCreateModal open={projectModalOpen} initialMode="create" switchOnSuccess onClose={() => setProjectModalOpen(false)} />

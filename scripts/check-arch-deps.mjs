@@ -21,6 +21,8 @@ export const DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST = new Set([
   "packages/protocol/hooks-schema.mjs",
   "packages/protocol/approval-events.mjs",
   "packages/protocol/workspace-events.mjs",
+  "packages/protocol/pr-core.mjs",
+  "packages/protocol/ssh-core.mjs",
   "packages/memory/index.mjs",
   "packages/observability/index.mjs",
   "packages/sandbox/index.mjs",
@@ -38,6 +40,7 @@ export const DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST = new Set([
   "src/model-slots.mjs",
   "src/runtime-profiles.mjs",
   "src/extension-compat.mjs",
+  "src/extension-marketplace.mjs",
   "src/extension-runtime-services.mjs",
   "src/companion-store.mjs",
   "src/browser-runtime.mjs"
@@ -300,9 +303,13 @@ function matchImportPattern(specifier, importsMap) {
     if (!wildcard) continue;
     const targetPattern = pickTarget(val);
     if (!targetPattern) continue;
+    const starTargetIdx = targetPattern.indexOf("*");
     return {
       matchedKey: pattern,
-      relTarget: targetPattern.replace("*", wildcard)
+      relTarget:
+        starTargetIdx === -1
+          ? targetPattern
+          : `${targetPattern.slice(0, starTargetIdx)}${wildcard}${targetPattern.slice(starTargetIdx + 1)}`
     };
   }
   return null;

@@ -229,7 +229,7 @@ export class SubagentRuntime {
         try {
           this.stateStore?.record?.("failed", task);
         } catch {
-          // persistence is best-effort
+          // catch-ok: 重启修复中断任务状态时持久化失败不阻断恢复加载
         }
       }
     }
@@ -295,7 +295,7 @@ export class SubagentRuntime {
         const preamble = this.wisdomPreamble({ projectRoot: request.wisdomRoot, taskIds: dependencies });
         if (preamble) prompt = `${preamble}\n\n${prompt}`;
       } catch {
-        // best effort
+        // catch-ok: 读取前置任务智慧摘要尽力而为，失败时不阻断子代理派生
       }
     }
     const controller = new AbortController();
@@ -444,7 +444,7 @@ export class SubagentRuntime {
           const preamble = this.wisdomPreamble({ projectRoot: options.wisdomRoot, taskIds: dependencies });
           if (preamble) prompt = `${preamble}\n\n${prompt}`;
         } catch {
-          // best effort
+          // catch-ok: 读取编排依赖智慧摘要尽力而为，缺失时直接运行原提示词
         }
       }
       spawned.push(this.spawn({
@@ -684,7 +684,7 @@ export class SubagentRuntime {
         try {
           this.onTaskComplete(task);
         } catch {
-          // Wisdom/notifications must never break task finalization.
+          // catch-ok: 完成回调/通知属于尽力而为扩展点，绝不阻断任务收尾与队列排空
         }
       }
       task.resolve();

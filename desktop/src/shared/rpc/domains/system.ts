@@ -4,9 +4,15 @@ import type {
   BackgroundApprovalResolveResult,
   BackgroundTasksSnapshot,
   BootstrapPayload,
+  DiagnosticBundleExportInput,
+  DiagnosticBundleExportResult,
   NotificationDispatchInput,
   NotificationDispatchResult,
   SshHostEntry,
+  SshWorkspaceConnectParams,
+  SshWorkspaceListFilesParams,
+  SshWorkspaceListFilesResult,
+  SshWorkspaceStatus,
   StartupTraceSnapshot,
   SystemDiagnosticsSnapshot,
   UpdateCheckResult,
@@ -21,6 +27,10 @@ export const SYSTEM_RPC_METHODS = [
   "pickDirectory",
   "switchWorkspace",
   "sshHostsList",
+  "sshWorkspaceConnect",
+  "sshWorkspaceDisconnect",
+  "sshWorkspaceStatus",
+  "sshWorkspaceListFiles",
   "notificationsDispatch",
   "notificationsTest",
   "systemCheckUpdates",
@@ -32,7 +42,8 @@ export const SYSTEM_RPC_METHODS = [
   "backgroundApprovalResolve",
   "agentEventsDelta",
   "systemDiagnostics",
-  "startupMarkRendererFirstPaint"
+  "startupMarkRendererFirstPaint",
+  "diagnosticsExportBundle"
 ] as const;
 
 /** 系统领域 RPC 参数与返回类型契约 */
@@ -52,6 +63,26 @@ export interface SystemRpcSchema {
   sshHostsList: {
     params: void;
     result: SshHostEntry[];
+  };
+  sshWorkspaceConnect: {
+    params: SshWorkspaceConnectParams;
+    result: SshWorkspaceStatus;
+  };
+  sshWorkspaceDisconnect: {
+    params?: {
+      reason?: string;
+    };
+    result: SshWorkspaceStatus;
+  };
+  sshWorkspaceStatus: {
+    params?: {
+      checkHealth?: boolean;
+    };
+    result: SshWorkspaceStatus;
+  };
+  sshWorkspaceListFiles: {
+    params?: SshWorkspaceListFilesParams;
+    result: SshWorkspaceListFilesResult;
   };
   notificationsDispatch: {
     params: NotificationDispatchInput;
@@ -126,5 +157,9 @@ export interface SystemRpcSchema {
       recorded: boolean;
       startupTrace: StartupTraceSnapshot;
     };
+  };
+  diagnosticsExportBundle: {
+    params?: DiagnosticBundleExportInput;
+    result: DiagnosticBundleExportResult;
   };
 }

@@ -362,7 +362,7 @@ test("I7: DesktopRuntime 阻断降级/跨通道投毒并保留旧式 GitHub rele
     appVersion: "0.6.0",
     ...makeRuntimePaths(legacyDir),
     notificationFetchImpl: async (url) => {
-      if (String(url).includes("api.github.com")) {
+      if (new URL(String(url)).hostname === "api.github.com") {
         return new Response(JSON.stringify({ tag_name: "v0.9.1" }), { status: 200 });
       }
       return new Response("ok", { status: 200 });
@@ -488,6 +488,24 @@ test("D3 & I7 UI: 设置页包含通道切换、下载校验/安装重启按钮�
     "settings",
     "SystemAndDevTabs.tsx"
   );
+  const sysTabPath = path.join(
+    desktopRoot,
+    "src",
+    "renderer",
+    "components",
+    "settings",
+    "system",
+    "SystemTab.tsx"
+  );
+  const devTabPath = path.join(
+    desktopRoot,
+    "src",
+    "renderer",
+    "components",
+    "settings",
+    "system",
+    "DeveloperTab.tsx"
+  );
   const sysUpdatePath = path.join(
     desktopRoot,
     "src",
@@ -504,6 +522,15 @@ test("D3 & I7 UI: 设置页包含通道切换、下载校验/安装重启按钮�
     "settings",
     "CustomizeTabs.tsx"
   );
+  const customizeNoticePath = path.join(
+    desktopRoot,
+    "src",
+    "renderer",
+    "components",
+    "settings",
+    "customize",
+    "SavedNoticeBanner.tsx"
+  );
   const hooksPanelPath = path.join(
     desktopRoot,
     "src",
@@ -513,10 +540,13 @@ test("D3 & I7 UI: 设置页包含通道切换、下载校验/安装重启按钮�
     "HooksOrchestratorPanel.tsx"
   );
 
-  const sysDevSrc = fs.readFileSync(sysDevPath, "utf8");
+  const sysDevBarrelSrc = fs.readFileSync(sysDevPath, "utf8");
+  const sysTabSrc = fs.readFileSync(sysTabPath, "utf8");
+  const devTabSrc = fs.readFileSync(devTabPath, "utf8");
+  const sysDevSrc = `${sysDevBarrelSrc}\n${sysTabSrc}\n${devTabSrc}`;
   const sysUpdateSrc = fs.readFileSync(sysUpdatePath, "utf8");
   const combinedSysSrc = `${sysDevSrc}\n${sysUpdateSrc}`;
-  const customizeSrc = fs.readFileSync(customizePath, "utf8");
+  const customizeSrc = `${fs.readFileSync(customizePath, "utf8")}\n${fs.readFileSync(customizeNoticePath, "utf8")}`;
   const hooksSrc = fs.readFileSync(hooksPanelPath, "utf8");
 
   assert.match(sysDevSrc, /systemCheckUpdates\(\{\s*channel:\s*updateChannel\s*\}\)/);
@@ -527,12 +557,40 @@ test("D3 & I7 UI: 设置页包含通道切换、下载校验/安装重启按钮�
   assert.match(combinedSysSrc, /system-update-download-result/);
   assert.match(combinedSysSrc, /system-update-install-result/);
 
+  const settingsZhLocale = fs.readFileSync(
+    path.join(repoRoot, "desktop", "src", "renderer", "lib", "locales", "zh", "settings.ts"),
+    "utf8"
+  );
+  const settingsEnLocale = fs.readFileSync(
+    path.join(repoRoot, "desktop", "src", "renderer", "lib", "locales", "en", "settings.ts"),
+    "utf8"
+  );
+  const hooksZhLocale = fs.readFileSync(
+    path.join(repoRoot, "desktop", "src", "renderer", "lib", "locales", "zh", "hooks.ts"),
+    "utf8"
+  );
+  const hooksEnLocale = fs.readFileSync(
+    path.join(repoRoot, "desktop", "src", "renderer", "lib", "locales", "en", "hooks.ts"),
+    "utf8"
+  );
+
   const zhNotice = "配置已保存，运行中会话将在下一条消息自动应用新配置";
   const enNotice = "Saved. Active sessions will apply the new config on the next message.";
-  for (const src of [sysDevSrc, customizeSrc, hooksSrc]) {
-    assert.ok(src.includes(zhNotice), "缺少中文下一条消息生效提示");
-    assert.ok(src.includes(enNotice), "缺少英文下一条消息生效提示");
-  }
+  assert.ok(customizeSrc.includes(zhNotice), "缺少中文下一条消息生效提示");
+  assert.ok(customizeSrc.includes(enNotice), "缺少英文下一条消息生效提示");
+  assert.ok(
+    sysDevSrc.includes("dev.nextMessageNotice") &&
+      settingsZhLocale.includes(zhNotice) &&
+      settingsEnLocale.includes(enNotice),
+    "DeveloperTab 与 settings 双语词库缺少下一条消息生效提示"
+  );
+  assert.ok(
+    hooksSrc.includes("hooks.rpcSavedNotice") &&
+      hooksSrc.includes("hooks.importAppliedNotice") &&
+      hooksZhLocale.includes(zhNotice) &&
+      hooksEnLocale.includes(enNotice),
+    "HooksOrchestratorPanel 与 hooks 双语词库缺少下一条消息生效提示"
+  );
 });
 
 test("M12-9: systemInstallUpdate 拒绝未下载或已篡改的暂存包，完好校验后拉起安装器并触发应用退出", async (t) => {

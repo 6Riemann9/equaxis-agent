@@ -8,6 +8,7 @@ import { AgentBridge } from "./agent-bridge.js";
 import { BrowserManager } from "./browser-manager.js";
 import * as backgroundOps from "./desktop-runtime/background-tasks.js";
 import * as checkpointOps from "./desktop-runtime/checkpoint-ops.js";
+import * as marketplaceOps from "./desktop-runtime/marketplace-ops.js";
 import { AgentNotificationDispatcher } from "./desktop-runtime/notification-helpers.js";
 import * as projectOps from "./desktop-runtime/project-session-handlers.js";
 import { createDesktopRpcHandlers } from "./desktop-runtime/rpc-handlers.js";
@@ -26,6 +27,8 @@ import { DesktopUpdateController, readDesktopPackageVersion } from "./desktop-ru
 import { WorkspaceAuthManager } from "./desktop-runtime/workspace-auth.js";
 import * as workspaceOps from "./desktop-runtime/workspace-ops.js";
 import { EquaxisServices } from "./equaxis-services.js";
+import { readGitImageDiff } from "./git-image-diff.js";
+import { readEvalBenchSnapshot, runMultiModelCompare, type EvalBenchLiveRunner, type ModelCompareRunner } from "./model-eval-service.js";
 import { getDesktopWorkspaceTrustStatus, setDesktopWorkspaceTrust } from "./workspace-trust-service.js";
 import { NativeClient } from "./native-client.js";
 import type { NotificationTestTarget } from "./notifications-service.js";
@@ -34,6 +37,7 @@ import type { PrService } from "./pr-service.js";
 import type { DesktopScheduleRunner } from "./schedule-runner.js";
 import { SessionIndexService } from "./session-index-service.js";
 import { defaultStartupTracer, type StartupTracer } from "./startup-trace.js";
+import { SshWorkspaceManager } from "./ssh-workspace-manager.js";
 import { TeleportService } from "./teleport-service.js";
 
 export type { DesktopRpcMethod, DesktopRuntimeOptions, EquaxisAutoUpdaterOptions };
@@ -55,6 +59,7 @@ export class DesktopRuntime implements DesktopRpcApi {
   readonly scheduleRunner: DesktopScheduleRunner;
   readonly prService: PrService;
   readonly teleportService: TeleportService;
+  readonly sshWorkspaceManager: SshWorkspaceManager;
 
   private readonly paths: ResolvedRuntimePaths;
   private readonly workspaceAuth: WorkspaceAuthManager;
@@ -62,6 +67,8 @@ export class DesktopRuntime implements DesktopRpcApi {
   private readonly notificationDispatcher = new AgentNotificationDispatcher();
   private readonly swarmClientPool: swarmOps.SwarmOpsContext["clientPool"] = new Map();
   private readonly pickDirectoryImpl?: () => Promise<string | null>;
+  private readonly modelCompareRunner?: ModelCompareRunner;
+  private readonly evalBenchLiveRunner?: EvalBenchLiveRunner;
   private readonly agentEventUnsubscribe: () => void;
   private readonly startupTracer: StartupTracer;
   private readonly contexts: ReturnType<typeof createDesktopContextBuilders>;
@@ -74,6 +81,8 @@ export class DesktopRuntime implements DesktopRpcApi {
     this.repoRoot = this.paths.repoRoot;
     this.defaultCwd = this.paths.defaultCwd;
     this.pickDirectoryImpl = options.pickDirectoryImpl;
+    this.modelCompareRunner = options.modelCompareRunner;
+    this.evalBenchLiveRunner = options.evalBenchLiveRunner;
     this.startupTracer = options.startupTracer ?? defaultStartupTracer;
     this.teleportService =
       options.teleportService ??
@@ -102,6 +111,7 @@ export class DesktopRuntime implements DesktopRpcApi {
       legacyFetchImpl: options.notificationFetchImpl,
       updaterInstallDeps: options.updaterInstallDeps
     });
+    this.sshWorkspaceManager = new SshWorkspaceManager({ sshConfigFile: this.paths.sshConfigFile, transport: options.sshWorkspaceTransport, repoRoot: this.repoRoot });
 
     this.nativeClient = new NativeClient({ desktopRoot: this.desktopRoot, repoRoot: this.repoRoot });
     this.services = new EquaxisServices({ repoRoot: this.repoRoot });
@@ -252,6 +262,9 @@ export class DesktopRuntime implements DesktopRpcApi {
 
   async gitDiff(params: { cwd: string; filePath?: string; staged?: boolean }): Promise<P.GitDiffResult> {
     return await this.nativeClient.gitDiff({ ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) });
+  }
+  async gitImageDiff(params: { cwd: string; filePath: string; oldPath?: string }): Promise<P.GitImageDiffResult> {
+    return readGitImageDiff({ ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) });
   }
 
   async gitWorktrees(params: { cwd: string }): Promise<P.GitWorktreeInfo[]> {
@@ -517,6 +530,10 @@ export class DesktopRuntime implements DesktopRpcApi {
   async sshHostsList(): Promise<P.SshHostEntry[]> {
     return workspaceOps.sshHostsListOperation(this.contexts.getWorkspaceOpsContext());
   }
+  sshWorkspaceConnect = (params: P.SshWorkspaceConnectParams) => this.sshWorkspaceManager.connect(params);
+  sshWorkspaceDisconnect = (params?: { reason?: string }) => this.sshWorkspaceManager.disconnect(params);
+  sshWorkspaceStatus = (params?: { checkHealth?: boolean }) => this.sshWorkspaceManager.getStatus(params);
+  sshWorkspaceListFiles = (params?: P.SshWorkspaceListFilesParams) => this.sshWorkspaceManager.listRemoteFiles(params);
 
   async scheduledList(params: { cwd: string }): Promise<P.ScheduledTaskItem[]> {
     return await workspaceOps.scheduledListOperation(this.contexts.getWorkspaceOpsContext(), params);
@@ -630,24 +647,20 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await settingsOps.settingsVoiceTranscribeOperation(this.contexts.getSettingsOpsContext(), params);
   }
 
-  async modelsConfigGet(params: { cwd: string }): Promise<P.ModelsConfigSnapshot> {
-    return await settingsOps.modelsConfigGetOperation(this.contexts.getSettingsOpsContext(), params);
+  modelsConfigGet = (params: { cwd: string }) => settingsOps.modelsConfigGetOperation(this.contexts.getSettingsOpsContext(), params);
+  modelsProviderUpsert = (params: { cwd: string; provider: P.ModelProviderUpsertInput }) => settingsOps.modelsProviderUpsertOperation(this.contexts.getSettingsOpsContext(), params);
+  modelsProviderDelete = (params: { cwd: string; providerId: string }) => settingsOps.modelsProviderDeleteOperation(this.contexts.getSettingsOpsContext(), params);
+  modelsSlotUpdate = (params: { cwd: string; slotId: P.ModelSlotId; provider?: string; model?: string; clear?: boolean }) => settingsOps.modelsSlotUpdateOperation(this.contexts.getSettingsOpsContext(), params);
+  modelsProviderTest = (params: P.ModelConnectionTestInput) => settingsOps.modelsProviderTestOperation(this.contexts.getSettingsOpsContext(), params);
+
+  async modelsCompare(params: P.MultiModelCompareInput): Promise<P.MultiModelCompareResult> {
+    const cwd = this.assertAuthorizedWorkspace(params?.cwd);
+    return await runMultiModelCompare({ ...params, cwd }, { repoRoot: this.repoRoot, modelRunner: this.modelCompareRunner });
   }
 
-  async modelsProviderUpsert(params: { cwd: string; provider: P.ModelProviderUpsertInput }): Promise<P.ModelsConfigSnapshot> {
-    return await settingsOps.modelsProviderUpsertOperation(this.contexts.getSettingsOpsContext(), params);
-  }
-
-  async modelsProviderDelete(params: { cwd: string; providerId: string }): Promise<P.ModelsConfigSnapshot> {
-    return await settingsOps.modelsProviderDeleteOperation(this.contexts.getSettingsOpsContext(), params);
-  }
-
-  async modelsSlotUpdate(params: { cwd: string; slotId: P.ModelSlotId; provider?: string; model?: string; clear?: boolean }): Promise<P.ModelsConfigSnapshot> {
-    return await settingsOps.modelsSlotUpdateOperation(this.contexts.getSettingsOpsContext(), params);
-  }
-
-  async modelsProviderTest(params: P.ModelConnectionTestInput): Promise<P.ModelConnectionTestResult> {
-    return await settingsOps.modelsProviderTestOperation(this.contexts.getSettingsOpsContext(), params);
+  async evalBenchSnapshot(params?: { cwd?: string; runLive?: boolean }): Promise<P.EvalBenchSnapshotResult> {
+    const cwd = params?.cwd?.trim() ? this.assertAuthorizedWorkspace(params.cwd) : this.defaultCwd;
+    return await readEvalBenchSnapshot({ cwd, repoRoot: this.repoRoot, runLive: Boolean(params?.runLive), runLiveImpl: this.evalBenchLiveRunner });
   }
 
   async projectsList(): Promise<P.RegisteredProjectItem[]> {
@@ -690,7 +703,7 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await projectOps.sessionsReassignOperation(this.contexts.getProjectSessionContext(), params);
   }
 
-  async sessionsExport(params: { sessionId: string; format: "json" | "markdown"; saveToDisk?: boolean }): Promise<P.SessionExportResult> {
+  async sessionsExport(params: { sessionId: string; format: "json" | "markdown" | "html"; saveToDisk?: boolean }): Promise<P.SessionExportResult> {
     return await projectOps.sessionsExportOperation(this.contexts.getProjectSessionContext(), params);
   }
 
@@ -741,11 +754,19 @@ export class DesktopRuntime implements DesktopRpcApi {
   async startupMarkRendererFirstPaint(
     _params?: { paintedAtMs?: number }
   ): Promise<{ recorded: boolean; startupTrace: P.StartupTraceSnapshot }> {
-    const recorded = this.startupTracer.mark("rendererFirstPaint");
-    return {
-      recorded,
+    return { recorded: this.startupTracer.mark("rendererFirstPaint"), startupTrace: this.startupTracer.snapshot() };
+  }
+
+  async diagnosticsExportBundle(
+    params?: P.DiagnosticBundleExportInput
+  ): Promise<P.DiagnosticBundleExportResult> {
+    const { exportDiagnosticBundle } = await import("./diagnostics-bundle.js");
+    return await exportDiagnosticBundle({
+      outputDir: params?.outputDir,
+      cwd: params?.cwd,
+      desktopRoot: this.desktopRoot,
       startupTrace: this.startupTracer.snapshot()
-    };
+    });
   }
 
   async invokeRpc(method: string, params: unknown): Promise<unknown> {
@@ -756,55 +777,30 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await this.rpcHandlers[method](normalizedParams);
   }
 
-  async browserStatus(): Promise<P.BrowserRuntimeStatus> {
-    return await this.browserManager.getStatus();
+  browserStatus = (): Promise<P.BrowserRuntimeStatus> => this.browserManager.getStatus();
+  browserDetect = (): Promise<P.DetectedBrowserEntry[]> => this.browserManager.detectBrowsers();
+  browserTestConnection = (params?: { override?: Partial<P.DesktopBrowserSettings> }): Promise<P.BrowserConnectionTestResult> =>
+    this.browserManager.testConnection(params?.override);
+  browserLaunch = (): Promise<P.BrowserRuntimeStatus> => this.browserManager.launch();
+  browserStop = (): Promise<P.BrowserRuntimeStatus> => this.browserManager.stop();
+  browserNavigate = (params: { url: string }): Promise<P.BrowserNavigateResult> =>
+    this.browserManager.navigate(String(params?.url ?? ""));
+  browserScreenshot = (params?: { fullPage?: boolean }): Promise<P.BrowserScreenshotResult> =>
+    this.browserManager.screenshot(Boolean(params?.fullPage));
+  browserClearProfile = (): Promise<{ cleared: boolean; profileDir: string }> =>
+    this.browserManager.clearProfile();
+
+  private getTasksOpsContext(): tasksOps.TasksOpsContext {
+    return { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth };
   }
 
-  async browserDetect(): Promise<P.DetectedBrowserEntry[]> {
-    return await this.browserManager.detectBrowsers();
-  }
-
-  async browserTestConnection(params?: { override?: Partial<P.DesktopBrowserSettings> }): Promise<P.BrowserConnectionTestResult> {
-    return await this.browserManager.testConnection(params?.override);
-  }
-
-  async browserLaunch(): Promise<P.BrowserRuntimeStatus> {
-    return await this.browserManager.launch();
-  }
-
-  async browserStop(): Promise<P.BrowserRuntimeStatus> {
-    return await this.browserManager.stop();
-  }
-
-  async browserNavigate(params: { url: string }): Promise<P.BrowserNavigateResult> {
-    return await this.browserManager.navigate(String(params?.url ?? ""));
-  }
-
-  async browserScreenshot(params?: { fullPage?: boolean }): Promise<P.BrowserScreenshotResult> {
-    return await this.browserManager.screenshot(Boolean(params?.fullPage));
-  }
-
-  async browserClearProfile(): Promise<{ cleared: boolean; profileDir: string }> {
-    return await this.browserManager.clearProfile();
-  }
-
-  async tasksGet(params: P.TaskGraphSnapshotResult extends never ? never : Parameters<DesktopRpcApi["tasksGet"]>[0]): Promise<P.TaskGraphSnapshotResult> {
-    return await tasksOps.tasksGetOperation(
-      { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth },
-      params
-    );
-  }
-
-  async tasksUpdate(params: Parameters<DesktopRpcApi["tasksUpdate"]>[0]): Promise<P.TaskGraphSnapshotResult> {
-    return await tasksOps.tasksUpdateOperation(
-      { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth },
-      params
-    );
-  }
-
-  async tasksClear(params: Parameters<DesktopRpcApi["tasksClear"]>[0]): Promise<P.TaskGraphSnapshotResult> {
-    return await tasksOps.tasksClearOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
-  }
+  tasksGet = (params: Parameters<DesktopRpcApi["tasksGet"]>[0]) => tasksOps.tasksGetOperation(this.getTasksOpsContext(), params);
+  tasksUpdate = (params: Parameters<DesktopRpcApi["tasksUpdate"]>[0]) => tasksOps.tasksUpdateOperation(this.getTasksOpsContext(), params);
+  tasksClear = (params: Parameters<DesktopRpcApi["tasksClear"]>[0]) => tasksOps.tasksClearOperation(this.getTasksOpsContext(), params);
+  marketplaceCatalog = (params: Parameters<DesktopRpcApi["marketplaceCatalog"]>[0]) => marketplaceOps.marketplaceCatalogOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
+  marketplaceReview = (params: Parameters<DesktopRpcApi["marketplaceReview"]>[0]) => marketplaceOps.marketplaceReviewOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
+  marketplaceInstall = (params: Parameters<DesktopRpcApi["marketplaceInstall"]>[0]) => marketplaceOps.marketplaceInstallOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
+  marketplaceRollback = (params: Parameters<DesktopRpcApi["marketplaceRollback"]>[0]) => marketplaceOps.marketplaceRollbackOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
 
   private getCheckpointOpsContext(): checkpointOps.CheckpointOpsContext {
     return { repoRoot: this.repoRoot, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth };
@@ -847,6 +843,7 @@ export class DesktopRuntime implements DesktopRpcApi {
       this.agentBridge.dispose({ detachOnly }),
       this.previewManager.dispose(),
       this.browserManager.dispose(),
+      this.sshWorkspaceManager.dispose(),
       this.sessionIndexService.dispose(),
       this.nativeClient.dispose()
     ]);

@@ -1,20 +1,25 @@
 import type {
+  EvalBenchSnapshotResult,
   ModelConnectionTestInput,
   ModelConnectionTestResult,
   ModelDescriptor,
   ModelProviderUpsertInput,
   ModelsConfigSnapshot,
-  ModelSlotId
+  ModelSlotId,
+  MultiModelCompareInput,
+  MultiModelCompareResult
 } from "../../protocol.js";
 
-/** 模型列表、供应商与推理槽位配置领域 RPC 方法列表 */
+/** 模型列表、供应商、槽位配置与多模型评测领域 RPC 方法列表 */
 export const MODELS_RPC_METHODS = [
   "modelsList",
   "modelsConfigGet",
   "modelsProviderUpsert",
   "modelsProviderDelete",
   "modelsSlotUpdate",
-  "modelsProviderTest"
+  "modelsProviderTest",
+  "modelsCompare",
+  "evalBenchSnapshot"
 ] as const;
 
 /** 模型管理领域 RPC 参数与返回类型契约 */
@@ -54,5 +59,13 @@ export interface ModelsRpcSchema {
   modelsProviderTest: {
     params: ModelConnectionTestInput;
     result: ModelConnectionTestResult;
+  };
+  modelsCompare: {
+    params: MultiModelCompareInput;
+    result: MultiModelCompareResult;
+  };
+  evalBenchSnapshot: {
+    params?: { cwd?: string; runLive?: boolean };
+    result: EvalBenchSnapshotResult;
   };
 }

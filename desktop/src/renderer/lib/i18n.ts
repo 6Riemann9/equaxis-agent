@@ -1,575 +1,150 @@
+import {
+  enMessages,
+  MESSAGES,
+  zhMessages,
+  type I18nKey,
+  type LocaleSchema
+} from "./locales";
+
 export type Locale = "zh" | "en";
+export type LocaleCode = Locale | (string & {});
+export type { I18nKey, LocaleSchema };
+export { enMessages, MESSAGES, zhMessages };
 
-const MESSAGES = {
-  zh: {
-    appName: "Equaxis Desktop",
-    tagline: "精密光学与东方青瓷桌面工作台",
-    switchWorkspace: "切换工作区目录",
-    pickDirectory: "选择目录",
-    enterPathPlaceholder: "输入本地项目绝对路径...",
-    applyPath: "切换",
-    recentWorkspaces: "最近工作区",
-    noGitRepo: "非 Git 仓库",
-    rustEngine: "Rust Core",
-    engineUnavailable: "原生引擎未就绪",
-    permissionMode: "权限模式",
-    shiftTabHint: "Shift+Tab 切换",
-    sandboxOnlyBypass: "非沙箱环境禁用 Bypass（需 bwrap/container/os-sandbox 隔离沙箱）",
-    sandboxedBadge: "沙箱已隔离",
-    hostBadge: "宿主机模式",
-    searchFilesCommands: "搜索文件或命令",
-    toggleSidebar: "切换侧栏 (Ctrl+B)",
-    toggleRightPanel: "切换右侧工作台",
-    toggleTerminal: "切换集成终端 (Ctrl+`)",
-    switchLanguage: "切换为 English",
-    switchThemeLight: "切换汝窑瓷青主题",
-    switchThemeDark: "切换暮墨温玉暗色主题",
+export type TranslateVars = Record<string, string | number>;
 
-    // TopNavBar
-    navChat: "对话",
-    navCowork: "Cowork",
-    navCode: "代码",
-    navBack: "返回上一视图",
-    navForward: "前进下一视图",
-    openSettings: "打开设置",
-
-    // SessionSidebar
-    sessionsTitle: "并行会话",
-    worktreesTitle: "Worktrees 隔离工作树",
-    filesTitle: "文件浏览器",
-    newSession: "新建会话",
-    newSessionIsolated: "隔离 Worktree",
-    navScheduled: "定时任务",
-    navCustomize: "自定义",
-    filterSessionsPlaceholder: "筛选会话、项目或分支...",
-    filterActive: "活跃",
-    filterArchived: "已归档",
-    groupRecent: "最近",
-    groupProject: "按项目",
-    sessionRunning: "运行中",
-    sessionIdle: "就绪",
-    noSessions: "暂无会话",
-    noSessionsFiltered: "无匹配的会话记录",
-    pinSession: "置顶会话",
-    unpinSession: "取消置顶",
-    archiveSession: "归档会话",
-    unarchiveSession: "取消归档",
-    deleteSession: "删除会话",
-    confirmDeleteSession: "确认永久删除",
-    splitCompareHint: "Ctrl+点击 分屏对比",
-    pinnedGroup: "已置顶",
-    justNow: "刚刚",
-    minutesAgo: "{n} 分钟前",
-    hoursAgo: "{n} 小时前",
-    daysAgo: "{n} 天前",
-    engineStatusReady: "Equaxis · Rust 0.6",
-    engineStatusOffline: "Equaxis · Bridge",
-    settingsLabel: "设置",
-    createWorktree: "新建 Worktree",
-    branchNamePlaceholder: "分支名，如 feat/auth-flow",
-    createBtn: "创建",
-    removeWorktree: "清理移除",
-    mainWorktree: "主工作树",
-    dirty: "有未提交变更",
-    clean: "干净",
-    noWorktrees: "暂无额外 Worktree",
-    refreshTree: "刷新文件树",
-    emptyTree: "目录为空或尚未加载",
-
-    // Chat / Workspace
-    welcomeTitle: "准备写点什么？",
-    welcomeSubtitle: "Rust 原生文件/Git/PTY 引擎 × Equaxis 智能体运行时 × 确定性安全护栏",
-    checkEngineOk: "Rust 原生引擎在线",
-    checkEngineDown: "Rust 引擎离线（请先构建 desktop/native）",
-    checkBridgeWeb: "HTTP/WS Bridge 本地调试模式",
-    checkBridgeElectron: "Electron IPC 零开销直连",
-    quickPromptReviewTitle: "架构与变更审查",
-    quickPromptReviewDesc: "检查当前 Git Diff 中的潜在缺陷、类型隐患与边界条件",
-    quickPromptReviewText: "/code-review 请审查当前工作区全部未提交变更，指出潜在 Bug、安全风险与改进建议。",
-    quickPromptExplainTitle: "极速代码库导览",
-    quickPromptExplainDesc: "梳理项目核心模块架构、数据流与关键入口文件",
-    quickPromptExplainText: "请分析当前工作区目录结构、核心入口与模块依赖关系，输出精简技术导览。",
-    quickPromptFixTitle: "定位并修复测试失败",
-    quickPromptFixDesc: "运行校验命令并针对报错给出最小高质修复",
-    quickPromptFixText: "请运行当前项目主要测试与类型检查，定位失败原因并给出修复方案。",
-    quickPromptPlanTitle: "只读探索与方案规划",
-    quickPromptPlanDesc: "在不修改文件的前提下制定分步实施计划",
-    quickPromptPlanText: "请先在只读模式下调研相关代码，制定一份清晰的实施计划供我确认。",
-
-    planBannerTitle: "只读规划护栏已开启（Plan Mode）",
-    planBannerDesc: "已拦截所有写入、文件编辑与变更性命令；Agent 仅可执行只读探索并生成方案。",
-    planConfirmTitle: "执行计划已生成，等待确认",
-    planConfirmDesc: "你可以授权按受控自治模式（Auto）一次性执行，或切回默认逐项审批模式逐步放行。",
-    planExecAuto: "按 Auto 模式执行",
-    planExecStep: "逐步审批执行",
-    planAddFeedback: "补充修改意见",
-
-    thinkingLabel: "推理思考过程",
-    toolRunning: "执行中",
-    toolDone: "已完成",
-    toolError: "失败",
-    copyCode: "复制代码",
-    copied: "已复制",
-    queuedReviewComments: "待发送行内评审",
-    clearAll: "清空",
-    composerPlaceholder: "描述改动，@ 引用文件，/ 调用命令…",
-    send: "发送",
-    stop: "中止",
-    compact: "压缩上下文",
-    modelLabel: "模型",
-    thinkingDepth: "思考强度",
-    rustSearchTiming: "Rust 搜索耗时",
-    matchesCount: "项匹配",
-    noMatches: "未找到匹配文件或命令",
-    jumpBottom: "回到底部",
-
-    // Verbosity & Execution Env
-    verbosityNormal: "标准",
-    verbosityVerbose: "详尽",
-    verbositySummary: "精简",
-    envLocal: "Local",
-    envCloud: "Cloud",
-    envSsh: "SSH",
-
-    // SideChat
-    sideChatTitle: "Side chat",
-    sideChatSubtitle: "独立侧聊",
-    sideChatPlaceholder: "快速提问...",
-
-    // Diff / Changes
-    tabDiff: "代码变更 Diff",
-    tabPreview: "应用预览",
-    tabGovernance: "治理与记忆",
-    tabFile: "文件预览",
-    diffUnified: "Unified 单栏",
-    diffSplit: "Side-by-Side 并排",
-    diffFilesCount: "变更文件",
-    diffNoChanges: "暂无变更",
-    diffBinary: "二进制文件，无法渲染文本差异",
-    diffDiscard: "撤销更改",
-    diffDiscardConfirm: "确定要丢弃对该文件的未提交修改吗？",
-    diffDiscardHunk: "撤销此块",
-    diffDiscardHunkConfirm: "确认撤销",
-    diffRunCodeReview: "一键 /code-review",
-    diffAddComment: "添加行内评论",
-    diffCommentPlaceholder: "针对第 {line} 行撰写定向修改意见（提交后自动附带到 Agent 输入框队列）...",
-    diffCommentSave: "加入回喂队列",
-    diffCommentCancel: "取消",
-    diffSendCommentsNow: "立即回喂 {count} 条评论给 Agent",
-
-    // PreviewPane
-    previewStart: "启动 Dev Server",
-    previewStop: "停止服务",
-    previewRefresh: "刷新页面",
-    previewOpenExternal: "浏览器打开",
-    previewViewportDesktop: "桌面",
-    previewViewportTablet: "平板",
-    previewViewportMobile: "手机",
-    previewScript: "启动脚本",
-    previewNoScripts: "未在 package.json 发现可启动脚本",
-    previewLogsTitle: "Dev Server 控制台日志",
-    previewFeedErrors: "把报错喂给 Agent",
-    previewEmptyTitle: "托管应用实时预览",
-    previewEmptyDesc: "选择一个 npm script 启动本地开发服务器，在右侧实时调试并捕获 stderr/控制台报错。",
-
-    // GovernancePane
-    govHarnessTitle: "Harness 运行时体检",
-    govDoctor: "Doctor 检查",
-    govProfile: "运行档位",
-    govPolicyVersion: "策略版本",
-    govReliability: "可靠性模式",
-    govEvalSuccess: "Eval 成功率",
-    govTraceCost: "Trace / 成本",
-    govApprovalsTitle: "待处理审批队列",
-    govApprove: "批准",
-    govDeny: "拒绝",
-    govNoApprovals: "当前无挂起审批请求",
-    govMemoryTitle: "Memory Wiki 图谱与笔记检索",
-    govMemorySearchPlaceholder: "检索记忆笔记与 Wiki...",
-    govMemorySearchBtn: "检索",
-    govGraphTitle: "交互式知识图谱（点击节点钻取关系）",
-    govGraphNoData: "暂无知识图谱节点数据",
-    govEntityDetail: "实体关系详情",
-    govIncoming: "入边关系",
-    govOutgoing: "出边关系",
-    govNeighbors: "邻接实体",
-    govRefresh: "刷新状态",
-
-    // FilePreviewPane
-    filePreviewEmpty: "在左侧文件树点击任意文件，或按 Ctrl+K 搜索打开代码编辑",
-    fileLines: "行",
-    fileTruncated: "文件过大，已截断预览",
-    fileBinary: "检测到二进制文件，暂不支持文本编辑",
-    fileInsertRef: "@引用到对话",
-
-    // Terminal
-    terminalTitle: "集成终端 (Rust PTY)",
-    terminalNewTab: "新建终端",
-    terminalClear: "清屏",
-    terminalSendOutput: "发送近期输出给 Agent",
-    terminalNoTabs: "暂无终端会话，点击 + 创建原生 PTY",
-    terminalExited: "进程已退出",
-
-    // CommandPalette
-    palettePlaceholder: "搜索文件或输入 > 执行命令...",
-    paletteCommandsHeader: "快捷命令",
-    paletteFilesHeader: "工作区文件",
-    paletteTip: "↑↓ 选择 · Enter 打开 · Esc 关闭",
-    cmdSwitchTheme: "循环切换三套主题（暮墨 / 瓷青 / 宣纸）",
-    cmdSwitchLocale: "切换 语言（简体中文 / English）",
-    cmdNewSession: "新建 Agent 会话",
-    cmdToggleSidebar: "展开 / 收起 会话侧栏",
-    cmdToggleRight: "打开 / 关闭 变更审查窗格",
-    cmdToggleTerminal: "打开 / 关闭 集成终端窗格",
-    cmdOpenDiff: "打开 Changes (Diff) 窗格",
-    cmdOpenFiles: "打开 Files 代码编辑器窗格",
-    cmdOpenPreview: "打开 App Preview 预览窗格",
-    cmdOpenSideChat: "打开 / 关闭 Side chat 便签侧聊",
-    cmdOpenGovernance: "打开 Customize · Equaxis Harness 治理",
-    cmdOpenScheduled: "打开 Scheduled 定时任务视图",
-    cmdOpenCustomize: "打开 Customize 扩展与知识图谱视图",
-    cmdOpenSettings: "打开桌面端设置 (Settings)",
-    cmdModeChat: "切换到顶部 Chat 通用对话模式",
-    cmdModeCowork: "打开 Cowork 协同控制台",
-    cmdModeCode: "切换到顶部 Code 开发工作台模式",
-    cmdToggleVerbosity: "切换消息详略模式 (Normal / Verbose / Summary)",
-    cmdCodeReview: "触发 /code-review 变更审查",
-    cmdCyclePermission: "循环切换权限模式 (Shift+Tab)",
-    cmdCompact: "压缩当前会话上下文 (/compact)",
-
-    // SettingsModal
-    settingsTitle: "设置",
-    settingsSubtitle: "外观体验、隐私与权限、用量统计、系统托盘、本地 MCP 与扩展定制",
-    settingsSearchPlaceholder: "搜索设置...",
-    settingsTabGeneral: "通用",
-    settingsTabSystem: "应用设置",
-    settingsTabAppearance: "外观",
-    settingsTabShortcuts: "快捷键",
-    settingsTabNotifications: "通知",
-    settingsTabModels: "模型配置",
-    settingsTabBrowser: "浏览器",
-    settingsTabPrivacy: "隐私与权限",
-    settingsTabUsage: "用量统计",
-    settingsTabCode: "代码开发",
-    settingsTabCowork: "Cowork",
-    settingsTabImportExport: "导入与导出",
-    settingsTabSsh: "SSH 远程",
-    settingsTabDeveloper: "开发者",
-    settingsTabHooks: "Hooks 编排",
-    settingsTabSkills: "Skills",
-    settingsTabConnectors: "Connectors",
-    settingsTabPlugins: "Plugins",
-    settingsTabProjects: "项目列表",
-    settingsTabUnassigned: "未归属项目 / 会话",
-    settingsAppearance: "外观与主题",
-    settingsThemeDarkLabel: "01 暮墨温玉（Twilight Ink）",
-    settingsThemeDarkDesc: "暮靛层墨 #1C202C 柔和四阶暗色层次，搭配温玉青与暖朱锚点",
-    settingsThemeLightLabel: "02 汝窑瓷青（Ru Celadon）",
-    settingsThemeLightDesc: "雨过天青清冷青白瓷釉 #F2F6F8 适合全天舒适聚焦",
-    settingsLanguage: "界面语言",
-    settingsVerbosityLabel: "默认消息详略模式",
-    settingsRuntimeInfo: "运行时信息",
-    settingsPermissionsIntro: "Equaxis 采用 6 档确定性权限策略；所有敏感写入与命令均在主进程 Strategy Gate 校验。",
-    settingsCurrentMode: "当前激活档位",
-    settingsSandboxStatus: "运行环境隔离状态",
-    settingsSshIntro: "读取自 ~/.ssh/config",
-    settingsSshEmpty: "未在 ~/.ssh/config 中发现可用 SSH 主机配置",
-    settingsSshRefresh: "重新探测",
-    settingsShortcutsIntro: "全局快捷键与工作台交互手势一览：",
-    settingsClose: "关闭"
-  },
-  en: {
-    appName: "Equaxis Desktop",
-    tagline: "Kinetic Optical & Celadon Workbench",
-    switchWorkspace: "Switch workspace directory",
-    pickDirectory: "Browse",
-    enterPathPlaceholder: "Enter absolute project path...",
-    applyPath: "Open",
-    recentWorkspaces: "Recent Workspaces",
-    noGitRepo: "Not a Git repo",
-    rustEngine: "Rust Core",
-    engineUnavailable: "Native engine offline",
-    permissionMode: "Permission Mode",
-    shiftTabHint: "Shift+Tab to cycle",
-    sandboxOnlyBypass: "Bypass is blocked on host (requires bwrap/container/os-sandbox)",
-    sandboxedBadge: "Sandboxed",
-    hostBadge: "Host Mode",
-    searchFilesCommands: "Search files or commands",
-    toggleSidebar: "Toggle Sidebar (Ctrl+B)",
-    toggleRightPanel: "Toggle Right Workbench",
-    toggleTerminal: "Toggle Terminal (Ctrl+`)",
-    switchLanguage: "Switch to 简体中文",
-    switchThemeLight: "Switch to Ru Celadon (Light)",
-    switchThemeDark: "Switch to Twilight Ink (Dark)",
-
-    // TopNavBar
-    navChat: "Chat",
-    navCowork: "Cowork",
-    navCode: "Code",
-    navBack: "Back",
-    navForward: "Forward",
-    openSettings: "Open Settings",
-
-    // SessionSidebar
-    sessionsTitle: "Parallel Sessions",
-    worktreesTitle: "Worktrees",
-    filesTitle: "Explorer",
-    newSession: "New session",
-    newSessionIsolated: "Isolated Worktree",
-    navScheduled: "Scheduled",
-    navCustomize: "Customize",
-    filterSessionsPlaceholder: "Filter sessions, repo, branch...",
-    filterActive: "Active",
-    filterArchived: "Archived",
-    groupRecent: "Recent",
-    groupProject: "Project",
-    sessionRunning: "Running",
-    sessionIdle: "Ready",
-    noSessions: "No sessions yet",
-    noSessionsFiltered: "No matching sessions",
-    pinSession: "Pin session",
-    unpinSession: "Unpin session",
-    archiveSession: "Archive session",
-    unarchiveSession: "Restore session",
-    deleteSession: "Delete session",
-    confirmDeleteSession: "Confirm delete",
-    splitCompareHint: "Ctrl+Click to compare side-by-side",
-    pinnedGroup: "Pinned",
-    justNow: "Just now",
-    minutesAgo: "{n}m ago",
-    hoursAgo: "{n}h ago",
-    daysAgo: "{n}d ago",
-    engineStatusReady: "Equaxis · Rust 0.6",
-    engineStatusOffline: "Equaxis · Bridge",
-    settingsLabel: "Settings",
-    createWorktree: "New Worktree",
-    branchNamePlaceholder: "Branch name, e.g. feat/auth-flow",
-    createBtn: "Create",
-    removeWorktree: "Remove",
-    mainWorktree: "Main",
-    dirty: "Dirty",
-    clean: "Clean",
-    noWorktrees: "No extra worktrees",
-    refreshTree: "Refresh tree",
-    emptyTree: "Directory is empty or loading",
-
-    // Chat / Workspace
-    welcomeTitle: "Ready when you are.",
-    welcomeSubtitle: "Rust Native FS/Git/PTY Engine × Equaxis Agent Runtime × Deterministic Guardrails",
-    checkEngineOk: "Rust Native Engine Ready",
-    checkEngineDown: "Rust Engine Unavailable (build desktop/native)",
-    checkBridgeWeb: "HTTP/WS Bridge Mode",
-    checkBridgeElectron: "Electron Direct IPC",
-    quickPromptReviewTitle: "Review Workspace Diff",
-    quickPromptReviewDesc: "Audit uncommitted Git changes for bugs, edge cases & safety",
-    quickPromptReviewText: "/code-review Please review all uncommitted changes in the workspace and highlight bugs, risks, and improvements.",
-    quickPromptExplainTitle: "Codebase Architecture Tour",
-    quickPromptExplainDesc: "Map core modules, data flow, and entry points",
-    quickPromptExplainText: "Analyze the workspace layout, core entry points, and module dependencies, then summarize concisely.",
-    quickPromptFixTitle: "Diagnose & Fix Checks",
-    quickPromptFixDesc: "Run project checks and propose minimal targeted fixes",
-    quickPromptFixText: "Run the primary test suite and typechecker, isolate any failures, and fix them cleanly.",
-    quickPromptPlanTitle: "Read-Only Exploration & Plan",
-    quickPromptPlanDesc: "Investigate safely and produce a step-by-step plan",
-    quickPromptPlanText: "Explore the relevant files in read-only mode and output a clear implementation plan for confirmation.",
-
-    planBannerTitle: "Plan Mode Guardrail Active (Read-Only)",
-    planBannerDesc: "All file writes and mutating shell commands are blocked; agent can only inspect and propose a plan.",
-    planConfirmTitle: "Execution Plan Ready for Confirmation",
-    planConfirmDesc: "Proceed autonomously under deterministic Auto guardrails, or step through with manual approvals.",
-    planExecAuto: "Execute with Auto",
-    planExecStep: "Step-by-step Approval",
-    planAddFeedback: "Refine Plan",
-
-    thinkingLabel: "Reasoning Trace",
-    toolRunning: "Running",
-    toolDone: "Done",
-    toolError: "Error",
-    copyCode: "Copy",
-    copied: "Copied",
-    queuedReviewComments: "Queued Review Comments",
-    clearAll: "Clear",
-    composerPlaceholder: "Describe a change, @ for files, / for commands…",
-    send: "Send",
-    stop: "Stop",
-    compact: "Compact Context",
-    modelLabel: "Model",
-    thinkingDepth: "Thinking Level",
-    rustSearchTiming: "Rust search",
-    matchesCount: "matches",
-    noMatches: "No matching files or commands",
-    jumpBottom: "Jump to latest",
-
-    // Verbosity & Execution Env
-    verbosityNormal: "Normal",
-    verbosityVerbose: "Verbose",
-    verbositySummary: "Summary",
-    envLocal: "Local",
-    envCloud: "Cloud",
-    envSsh: "SSH",
-
-    // SideChat
-    sideChatTitle: "Side chat",
-    sideChatSubtitle: "Side note",
-    sideChatPlaceholder: "Ask a quick question...",
-
-    // Diff / Changes
-    tabDiff: "Changes Diff",
-    tabPreview: "App Preview",
-    tabGovernance: "Governance & Memory",
-    tabFile: "File Preview",
-    diffUnified: "Unified",
-    diffSplit: "Side-by-Side",
-    diffFilesCount: "Changed files",
-    diffNoChanges: "No changes",
-    diffBinary: "Binary file — text diff omitted",
-    diffDiscard: "Discard",
-    diffDiscardConfirm: "Discard all uncommitted changes in this file?",
-    diffDiscardHunk: "Revert hunk",
-    diffDiscardHunkConfirm: "Confirm",
-    diffRunCodeReview: "Run /code-review",
-    diffAddComment: "Add inline comment",
-    diffCommentPlaceholder: "Write targeted feedback for line {line} (queued for the next agent turn)...",
-    diffCommentSave: "Queue Comment",
-    diffCommentCancel: "Cancel",
-    diffSendCommentsNow: "Send {count} comments to Agent",
-
-    // PreviewPane
-    previewStart: "Start Dev Server",
-    previewStop: "Stop",
-    previewRefresh: "Reload",
-    previewOpenExternal: "Open External",
-    previewViewportDesktop: "Desktop",
-    previewViewportTablet: "Tablet",
-    previewViewportMobile: "Mobile",
-    previewScript: "Script",
-    previewNoScripts: "No dev scripts found in package.json",
-    previewLogsTitle: "Dev Server Logs",
-    previewFeedErrors: "Send Errors to Agent",
-    previewEmptyTitle: "Managed App Preview",
-    previewEmptyDesc: "Launch a local package.json script to preview live UI and capture console/stderr errors.",
-
-    // GovernancePane
-    govHarnessTitle: "Harness Runtime Diagnostics",
-    govDoctor: "Doctor Checks",
-    govProfile: "Profile",
-    govPolicyVersion: "Policy Version",
-    govReliability: "Reliability",
-    govEvalSuccess: "Eval Pass Rate",
-    govTraceCost: "Traces / Cost",
-    govApprovalsTitle: "Approval Queue",
-    govApprove: "Approve",
-    govDeny: "Deny",
-    govNoApprovals: "No pending approval requests",
-    govMemoryTitle: "Memory Wiki & Notes",
-    govMemorySearchPlaceholder: "Search memory notes & wiki...",
-    govMemorySearchBtn: "Search",
-    govGraphTitle: "Interactive Knowledge Graph (click a node to inspect)",
-    govGraphNoData: "No knowledge graph nodes available",
-    govEntityDetail: "Entity Relationships",
-    govIncoming: "Incoming",
-    govOutgoing: "Outgoing",
-    govNeighbors: "Neighbors",
-    govRefresh: "Refresh",
-
-    // FilePreviewPane
-    filePreviewEmpty: "Select any file from the tree or press Ctrl+K to open and edit code",
-    fileLines: "lines",
-    fileTruncated: "File truncated for preview",
-    fileBinary: "Binary file cannot be edited as text",
-    fileInsertRef: "@Mention in Chat",
-
-    // Terminal
-    terminalTitle: "Integrated Terminal (Rust PTY)",
-    terminalNewTab: "New Terminal",
-    terminalClear: "Clear",
-    terminalSendOutput: "Send Recent Output to Agent",
-    terminalNoTabs: "No active terminal tabs. Click + to spawn a native PTY.",
-    terminalExited: "Exited",
-
-    // CommandPalette
-    palettePlaceholder: "Search files or type > for commands...",
-    paletteCommandsHeader: "Commands",
-    paletteFilesHeader: "Workspace Files",
-    paletteTip: "↑↓ Navigate · Enter Open · Esc Close",
-    cmdSwitchTheme: "Cycle Theme (Twilight / Celadon / Atelier)",
-    cmdSwitchLocale: "Switch Language (中文 / English)",
-    cmdNewSession: "Create New Agent Session",
-    cmdToggleSidebar: "Toggle Session Sidebar",
-    cmdToggleRight: "Toggle Changes Diff Pane",
-    cmdToggleTerminal: "Toggle Integrated Terminal Pane",
-    cmdOpenDiff: "Open Changes (Diff) Pane",
-    cmdOpenFiles: "Open Files Editor Pane",
-    cmdOpenPreview: "Open App Preview Pane",
-    cmdOpenSideChat: "Toggle Side Chat Scratchpad",
-    cmdOpenGovernance: "Open Customize · Equaxis Harness",
-    cmdOpenScheduled: "Open Scheduled Tasks View",
-    cmdOpenCustomize: "Open Customize & Knowledge Graph View",
-    cmdOpenSettings: "Open Settings Modal",
-    cmdModeChat: "Switch to Top Chat Mode",
-    cmdModeCowork: "Open Cowork Console",
-    cmdModeCode: "Switch to Top Code Workbench Mode",
-    cmdToggleVerbosity: "Cycle Verbosity (Normal / Verbose / Summary)",
-    cmdCodeReview: "Trigger /code-review",
-    cmdCyclePermission: "Cycle Permission Mode (Shift+Tab)",
-    cmdCompact: "Compact Active Session (/compact)",
-
-    // SettingsModal
-    settingsTitle: "Settings",
-    settingsSubtitle: "Appearance, privacy & permissions, usage analytics, system, MCP & extensions",
-    settingsSearchPlaceholder: "Search settings...",
-    settingsTabGeneral: "General",
-    settingsTabSystem: "App settings",
-    settingsTabAppearance: "Appearance",
-    settingsTabShortcuts: "Shortcuts",
-    settingsTabNotifications: "Notifications",
-    settingsTabModels: "Models",
-    settingsTabBrowser: "Browser",
-    settingsTabPrivacy: "Privacy",
-    settingsTabUsage: "Usage",
-    settingsTabCode: "Code",
-    settingsTabCowork: "Cowork",
-    settingsTabImportExport: "Import & export",
-    settingsTabSsh: "SSH Remote",
-    settingsTabDeveloper: "Developer",
-    settingsTabHooks: "Hooks",
-    settingsTabSkills: "Skills",
-    settingsTabConnectors: "Connectors",
-    settingsTabPlugins: "Plugins",
-    settingsTabProjects: "Projects",
-    settingsTabUnassigned: "Unassigned sessions",
-    settingsAppearance: "Appearance",
-    settingsThemeDarkLabel: "01 Twilight Ink (Dark)",
-    settingsThemeDarkDesc: "Layered twilight slate #1C202C with warm jade accent & coral dot",
-    settingsThemeLightLabel: "02 Ru Celadon (Light)",
-    settingsThemeLightDesc: "Crisp celadon porcelain glaze #F2F6F8 tuned for daytime focus",
-    settingsLanguage: "Language",
-    settingsVerbosityLabel: "Default Verbosity",
-    settingsRuntimeInfo: "Runtime Diagnostics",
-    settingsPermissionsIntro: "Equaxis enforces 6 deterministic permission tiers in the main process Strategy Gate.",
-    settingsCurrentMode: "Active Tier",
-    settingsSandboxStatus: "Sandbox Isolation",
-    settingsSshIntro: "Loaded from ~/.ssh/config",
-    settingsSshEmpty: "No SSH hosts discovered in ~/.ssh/config",
-    settingsSshRefresh: "Rescan",
-    settingsShortcutsIntro: "Global shortcuts and workbench interactions:",
-    settingsClose: "Close"
-  }
-} as const;
-
-export type I18nKey = keyof typeof MESSAGES.zh;
-
-export function translate(
-  locale: Locale,
+export type TranslatorFn<L extends string = Locale> = ((
   key: I18nKey,
-  vars?: Record<string, string | number>
+  vars?: TranslateVars
+) => string) & {
+  readonly locale: L;
+};
+
+let readLocaleHook: () => LocaleCode = () => "zh";
+const extraLocales = new Map<string, Partial<Record<I18nKey, string>>>();
+const translatorCache = new Map<string, TranslatorFn<string>>();
+
+/**
+ * 由全局 Store 模块在初始化阶段注册响应式语言读取 Hook，避免 `i18n.ts` 反向静态依赖 React/Store。
+ */
+export function registerLocaleHook(hook: () => LocaleCode): void {
+  readLocaleHook = hook;
+}
+
+/** 规范化内置语言标识，非 `"en"` 值统一回退至 `"zh"` */
+export function normalizeLocale(locale?: string | null): Locale {
+  return locale === "en" ? "en" : "zh";
+}
+
+function normalizeCustomLocaleKey(localeCode: string): string {
+  return String(localeCode ?? "").trim().toLowerCase();
+}
+
+/**
+ * 注册或更新第三方扩展语种词库（缺失键自动按 `en -> zh` 顺序回退，无需修改内置代码）。
+ */
+export function registerLocaleMessages(
+  localeCode: string,
+  messages: Partial<Record<I18nKey, string>>
 ): string {
-  const dict = MESSAGES[locale] ?? MESSAGES.zh;
-  let value: string = dict[key] ?? MESSAGES.zh[key] ?? String(key);
+  const key = normalizeCustomLocaleKey(localeCode);
+  if (!key || key === "zh" || key === "en") {
+    throw new Error(`Invalid extension locale code: "${localeCode}"`);
+  }
+  const existing = extraLocales.get(key) ?? {};
+  extraLocales.set(key, { ...existing, ...messages });
+  translatorCache.delete(key);
+  return key;
+}
+
+/**
+ * 注销动态注册的扩展语种词库。
+ */
+export function unregisterLocaleMessages(localeCode: string): boolean {
+  const key = normalizeCustomLocaleKey(localeCode);
+  translatorCache.delete(key);
+  return extraLocales.delete(key);
+}
+
+/**
+ * 列出当前已注册的内置与扩展语种标识。
+ */
+export function listRegisteredLocales(): string[] {
+  return ["zh", "en", ...extraLocales.keys()];
+}
+
+function resolveActiveLocale(locale?: string | null): LocaleCode {
+  const normalizedKey = normalizeCustomLocaleKey(locale ?? "");
+  if (normalizedKey === "zh" || normalizedKey === "en") return normalizedKey;
+  if (normalizedKey && extraLocales.has(normalizedKey)) return normalizedKey;
+  return normalizeLocale(locale);
+}
+
+/**
+ * 按指定语言与键名获取词条（扩展语种缺键时回退至英文/中文），并替换 `{var}` 占位插值变量。
+ */
+export function translate(
+  locale: LocaleCode,
+  key: I18nKey,
+  vars?: TranslateVars
+): string {
+  const safeLocale = resolveActiveLocale(locale);
+  const customDict = extraLocales.get(safeLocale);
+  let value: string =
+    customDict?.[key] ??
+    (safeLocale === "en" || customDict ? MESSAGES.en[key] : MESSAGES.zh[key]) ??
+    MESSAGES.zh[key] ??
+    String(key);
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
       value = value.replaceAll(`{${k}}`, String(v));
     }
   }
   return value;
+}
+
+/**
+ * 创建绑定特定语言的轻量翻译器函数（同一语言返回稳定引用，附带只读 `locale` 字段）。
+ */
+export function createTranslator(locale?: Locale): TranslatorFn<Locale>;
+export function createTranslator<L extends LocaleCode>(locale: L): TranslatorFn<L>;
+export function createTranslator(locale: LocaleCode = "zh"): TranslatorFn<string> {
+  const safeLocale = resolveActiveLocale(locale);
+  const cached = translatorCache.get(safeLocale);
+  if (cached) return cached;
+
+  const fn = ((key: I18nKey, vars?: TranslateVars) =>
+    translate(safeLocale, key, vars)) as ((
+    key: I18nKey,
+    vars?: TranslateVars
+  ) => string) & { locale: string };
+  Object.defineProperty(fn, "locale", {
+    value: safeLocale,
+    enumerable: true,
+    writable: false
+  });
+  translatorCache.set(safeLocale, fn);
+  return fn;
+}
+
+/**
+ * React 组件级多语种翻译 Hook：自动订阅当前桌面语言状态，支持扩展语种平滑切换。
+ */
+export function useT(overrideLocale?: Locale): TranslatorFn<Locale>;
+export function useT<L extends LocaleCode>(overrideLocale: L): TranslatorFn<L>;
+export function useT(overrideLocale?: LocaleCode): TranslatorFn<string> {
+  const storeLocale = readLocaleHook();
+  const effectiveLocale =
+    overrideLocale !== undefined && String(overrideLocale).trim()
+      ? resolveActiveLocale(overrideLocale)
+      : resolveActiveLocale(storeLocale);
+  return createTranslator(effectiveLocale);
+}
+
+/**
+ * 为携带既有双语字段（如 `labelZh`/`labelEn`）的外部协议元数据对象按语言取值。
+ */
+export function selectByLocale<T>(locale: LocaleCode, zhValue: T, enValue: T): T {
+  const resolved = resolveActiveLocale(locale);
+  return resolved === "zh" ? zhValue : enValue;
 }

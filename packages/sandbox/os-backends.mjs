@@ -122,7 +122,7 @@ export function resolveProtectedTargets(spec, { includeGlobs = true, maxDepth = 
           collectMatchingProtectedTargets(base, relPatterns, targets, maxDepth);
         }
       } catch {
-        // ignore non-existent or non-local mock roots
+        // catch-ok: 跳过不存在、不可访问或测试虚拟的受保护根目录
       }
     }
   }
@@ -181,7 +181,7 @@ const LINUX_NETNS_UDS_BRIDGE_SCRIPT = [
  *   reason?: string;
  *   includeReason?: boolean;
  * }} input
- * @returns {{ networkEnforcedByKernel: boolean; networkIsolationMode: "kernel-none" | "kernel-allowlist" | "kernel-loopback" | "proxy-env" | "unrestricted"; networkIsolationReason?: string }}
+ * @returns {{ networkEnforcedByKernel: boolean; networkIsolationMode: "kernel-none" | "kernel-allowlist" | "kernel-loopback" | "kernel-wfp" | "proxy-env" | "unrestricted"; networkIsolationReason?: string }}
  */
 export function resolveNetworkIsolationMetadata({
   spec,
@@ -222,7 +222,7 @@ export function resolveNetworkIsolationMetadata({
 
   const netPolicy = spec?.network;
   let networkEnforcedByKernel = false;
-  /** @type {"kernel-none" | "kernel-allowlist" | "kernel-loopback" | "proxy-env" | "unrestricted"} */
+  /** @type {"kernel-none" | "kernel-allowlist" | "kernel-loopback" | "kernel-wfp" | "proxy-env" | "unrestricted"} */
   let networkIsolationMode = "unrestricted";
   let computedReason = "";
 
@@ -250,6 +250,17 @@ export function resolveNetworkIsolationMetadata({
       networkEnforcedByKernel = true;
       networkIsolationMode = netPolicy === "loopback" ? "kernel-loopback" : "kernel-allowlist";
       computedReason = `Linux bwrap --unshare-net with 0o600 UDS filtering proxy bridge enforces ${networkIsolationMode}`;
+    } else if (
+      !fallbackUsed &&
+      isWindowsBackend &&
+      wfpEvaluation?.wfpRulesActive === true &&
+      !wfpEvaluation?.requiresElevation
+    ) {
+      networkEnforcedByKernel = true;
+      networkIsolationMode = "kernel-wfp";
+      computedReason = String(
+        wfpEvaluation?.reason || "Windows WFP AppContainer SID kernel allowlist service active and elevated"
+      );
     } else if (backend !== "ssh" && validProxyPort) {
       networkEnforcedByKernel = false;
       networkIsolationMode = "proxy-env";
@@ -288,7 +299,8 @@ export function resolveNetworkIsolationMetadata({
       kernelNetworkEnforced !== undefined ||
       (wfpEvaluation !== null && wfpEvaluation !== undefined) ||
       networkIsolationMode === "kernel-allowlist" ||
-      networkIsolationMode === "kernel-loopback"
+      networkIsolationMode === "kernel-loopback" ||
+      networkIsolationMode === "kernel-wfp"
   );
 
   return {
@@ -421,7 +433,7 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
           bwrapArgs.push("--ro-bind-try", realNodeBin, realNodeBin);
         }
       } catch {
-        // ignore realpath failure
+        // catch-ok: 解析 Node 二进制真实路径失败时保留原路径挂载
       }
     }
   }
@@ -472,7 +484,7 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
         maskedFile = true;
       }
     } catch {
-      // ignore stat failure
+      // catch-ok: 读取受保护文件 stat 失败时回退通用只读绑定
     }
     if (!maskedFile) {
       bwrapArgs.push("--ro-bind-try", prot, prot);
@@ -535,7 +547,7 @@ function canonicalizeSeatbeltPath(target) {
       return resolvePosix(fs.realpathSync.native(str));
     }
   } catch {
-    // fallback to posix normalization for non-existent / mock paths
+    // catch-ok: 不存在或虚拟测试路径回退 POSIX 规范化路径
   }
   return resolvePosix(str);
 }
@@ -722,7 +734,7 @@ export function buildContainerInvocation(spec, command, args = [], options = {})
         runArgs.push("-v", `${prot}:${prot}:ro`);
       }
     } catch {
-      // ignore unreachable target
+      // catch-ok: 跳过不可访问的宿主机受保护路径覆盖挂载
     }
   }
 

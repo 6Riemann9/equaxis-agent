@@ -81,7 +81,7 @@ test("M13-8: 默认安全策略基线采用 Prompt Injection block/high、Sandbo
   });
   assert.equal(DEFAULT_EQUAXIS_CONFIG.sandbox.fallbackAllowed, false);
   assert.equal(
-    DEFAULT_EQUAXIS_CONFIG.sandbox.network.allowedHosts.includes("raw.githubusercontent.com"),
+    DEFAULT_EQUAXIS_CONFIG.sandbox.network.allowedHosts.some((h) => h === "raw.githubusercontent.com"),
     false,
     "通用 sandbox allowedHosts 默认不应敞开 raw.githubusercontent.com"
   );

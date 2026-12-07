@@ -4,7 +4,15 @@ import {
   type SessionContextUsage,
   formatCompactTokens
 } from "../../lib/composer-attachments";
+import { useT, type Locale } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
+
+function resolveContextLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {
+  if (locale) return locale;
+  if (legacyIsZh === true) return "zh";
+  if (legacyIsZh === false) return "en";
+  return undefined;
+}
 
 /** 计算上下文环形指示器与进度条渲染指标 */
 export function getContextRingMetrics(contextUsage: SessionContextUsage) {
@@ -39,8 +47,8 @@ export const ComposerContextPopover: React.FC<{
   const locale = useDesktopStore((s) => s.locale);
   const compactSession = useDesktopStore((s) => s.compactSession);
   const openPane = useDesktopStore((s) => s.openPane);
+  const t = useT(locale);
   const [compacting, setCompacting] = useState(false);
-  const isZh = locale === "zh";
 
   if (!open) return null;
 
@@ -53,7 +61,7 @@ export const ComposerContextPopover: React.FC<{
       style={{ boxShadow: "var(--shadow-popover)" }}
     >
       <div className="flex items-center justify-between">
-        <span className="font-semibold">{isZh ? "上下文窗口" : "Context window"}</span>
+        <span className="font-semibold">{t("ccs.composer.contextWindow")}</span>
         <span className="tabular-nums font-mono text-[11px] font-semibold text-[var(--text-secondary)]">
           {contextUsage.percent}%
         </span>
@@ -76,19 +84,19 @@ export const ComposerContextPopover: React.FC<{
 
       <div className="mt-2.5 space-y-1 border-t border-[var(--border-subtle)] pt-2 text-[11px] text-[var(--text-secondary)]">
         <div className="flex justify-between">
-          <span>{isZh ? "对话与工具记录" : "Messages & tools"}</span>
+          <span>{t("ccs.composer.messagesAndTools")}</span>
           <span className="tabular-nums font-mono">
             {formatCompactTokens(contextUsage.messageTokens)}
           </span>
         </div>
         <div className="flex justify-between">
-          <span>{isZh ? "系统与全局指令" : "System instructions"}</span>
+          <span>{t("ccs.composer.systemInstructions")}</span>
           <span className="tabular-nums font-mono">
             {formatCompactTokens(contextUsage.systemTokens)}
           </span>
         </div>
         <div className="flex justify-between">
-          <span>{isZh ? "当前输入与附件" : "Draft & attachments"}</span>
+          <span>{t("ccs.composer.draftAndAttachments")}</span>
           <span className="tabular-nums font-mono">
             {formatCompactTokens(contextUsage.draftTokens)}
           </span>
@@ -112,13 +120,7 @@ export const ComposerContextPopover: React.FC<{
         >
           <Minimize2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
           <span>
-            {compacting
-              ? isZh
-                ? "压缩中..."
-                : "Compacting..."
-              : isZh
-                ? "压缩上下文 (/compact)"
-                : "Compact (/compact)"}
+            {compacting ? t("ccs.composer.compacting") : t("ccs.composer.compactCmd")}
           </span>
         </button>
 
@@ -129,7 +131,7 @@ export const ComposerContextPopover: React.FC<{
               onClose();
               openPane("inspector");
             }}
-            title={isZh ? "打开 Context 检查面板" : "Open Context inspector"}
+            title={t("ccs.composer.openInspectorTitle")}
             className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Layers className="h-3.5 w-3.5" />
@@ -144,9 +146,10 @@ export const ComposerContextPopover: React.FC<{
 /** 底部栏上下文窗口占用环形按钮 */
 export const ComposerContextRingButton: React.FC<{
   contextUsage: SessionContextUsage;
-  isZh: boolean;
+  locale?: Locale;
   onToggle: () => void;
-}> = ({ contextUsage, isZh, onToggle }) => {
+} & Partial<{ isZh: boolean }>> = ({ contextUsage, locale, isZh, onToggle }) => {
+  const t = useT(resolveContextLocale(locale, isZh));
   const { ringRadius, ringCircumference, visibleArcPercent, ringDashOffset, ringColor } =
     getContextRingMetrics(contextUsage);
 
@@ -155,12 +158,12 @@ export const ComposerContextRingButton: React.FC<{
       type="button"
       data-testid="composer-context-ring"
       onClick={onToggle}
-      aria-label={isZh ? "查看上下文窗口占用" : "View context window usage"}
-      title={
-        isZh
-          ? `上下文 ${formatCompactTokens(contextUsage.usedTokens)} / ${formatCompactTokens(contextUsage.contextWindow)} (${contextUsage.percent}%)`
-          : `Context ${formatCompactTokens(contextUsage.usedTokens)} / ${formatCompactTokens(contextUsage.contextWindow)} (${contextUsage.percent}%)`
-      }
+      aria-label={t("ccs.composer.contextRingAria")}
+      title={t("ccs.composer.contextRingTitle", {
+        used: formatCompactTokens(contextUsage.usedTokens),
+        total: formatCompactTokens(contextUsage.contextWindow),
+        percent: contextUsage.percent
+      })}
       className="flex h-6 w-6 items-center justify-center rounded-full transition-colors hover:bg-[var(--bg-hover)]"
     >
       <svg viewBox="0 0 18 18" className="h-[18px] w-[18px] -rotate-90">

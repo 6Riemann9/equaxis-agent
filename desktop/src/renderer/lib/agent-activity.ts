@@ -2,6 +2,7 @@
  * 推导当前会话实时活动状态与耗时格式化工具（零 DOM/React 依赖）。
  */
 import type { ChatMessage } from "@shared/protocol";
+import { createTranslator } from "./i18n";
 
 export type AgentActivityPhase = "waiting" | "thinking" | "tool" | "writing";
 
@@ -37,7 +38,7 @@ export function deriveAgentActivity(options: {
   const { isRunning, messages, locale } = options;
   if (!isRunning) return null;
 
-  const isZh = locale === "zh";
+  const t = createTranslator(locale);
   let lastUserIdx = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i]?.role === "user") {
@@ -63,7 +64,7 @@ export function deriveAgentActivity(options: {
   if (!latestAssistant) {
     return {
       phase: "waiting",
-      label: isZh ? "正在等待模型响应…" : "Waiting for model response…",
+      label: t("activity.waitingModel"),
       startedAt: fallbackStart
     };
   }
@@ -80,7 +81,7 @@ export function deriveAgentActivity(options: {
   if (runningTool) {
     return {
       phase: "tool",
-      label: isZh ? `正在执行工具 ${runningTool.name}` : `Running ${runningTool.name}`,
+      label: t("activity.runningTool", { name: runningTool.name }),
       ...(runningTool.argsSummary ? { detail: runningTool.argsSummary } : {}),
       toolName: runningTool.name,
       startedAt: runningTool.startedAt ?? latestAssistant.timestamp ?? fallbackStart
@@ -90,7 +91,7 @@ export function deriveAgentActivity(options: {
   if (latestAssistant.streaming && latestAssistant.text.trim().length > 0) {
     return {
       phase: "writing",
-      label: isZh ? "正在生成回复…" : "Generating response…",
+      label: t("activity.writing"),
       startedAt: latestAssistant.timestamp ?? fallbackStart
     };
   }
@@ -99,7 +100,7 @@ export function deriveAgentActivity(options: {
   if (tools.length > 0) {
     return {
       phase: "waiting",
-      label: isZh ? "工具执行完成，正在等待模型继续…" : "Tool finished, waiting for next step…",
+      label: t("activity.toolFinished"),
       startedAt: latestAssistant.timestamp ?? fallbackStart
     };
   }
@@ -107,14 +108,14 @@ export function deriveAgentActivity(options: {
   if (latestAssistant.streaming && (latestAssistant.thinking ?? "").trim().length > 0) {
     return {
       phase: "thinking",
-      label: isZh ? "正在深度思考…" : "Thinking…",
+      label: t("activity.thinking"),
       startedAt: latestAssistant.timestamp ?? fallbackStart
     };
   }
 
   return {
     phase: "waiting",
-    label: isZh ? "正在等待模型响应…" : "Waiting for model response…",
+    label: t("activity.waitingModel"),
     startedAt: fallbackStart
   };
 }

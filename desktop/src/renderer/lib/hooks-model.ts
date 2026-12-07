@@ -1,6 +1,7 @@
 /**
  * Hooks 五大生命周期编排模型与导入导出校验（纯 TypeScript，零 DOM / Node / React 依赖）。
  */
+import { createTranslator } from "./i18n";
 
 export const HOOK_LIFECYCLE_EVENTS = [
   "SessionStart",
@@ -446,7 +447,7 @@ export function validateHookRuleInput(
   } = {}
 ): HookValidationResult {
   const locale = options.locale ?? "zh";
-  const isZh = locale === "zh";
+  const t = createTranslator(locale);
   const errors: string[] = [];
   const fieldErrors: Partial<Record<string, string>> = {};
 
@@ -457,55 +458,51 @@ export function validateHookRuleInput(
   const rawId = typeof input.id === "string" ? input.id.trim() : "";
   if (rawId) {
     if (rawId.includes("..") || !SAFE_RULE_ID_RE.test(rawId)) {
-      const msg = isZh
-        ? "规则 ID 仅允许字母、数字、._-，且禁止 .. 与空白"
-        : "Rule ID may only contain letters, digits, ._- without '..' or spaces";
+      const msg = t("hooks.model.invalidIdFormat");
       fieldErrors.id = msg;
       errors.push(msg);
     } else if (existingSet.has(rawId)) {
-      const msg = isZh ? `规则 ID "${rawId}" 已存在` : `Rule ID "${rawId}" already exists`;
+      const msg = t("hooks.model.duplicateId", { id: rawId });
       fieldErrors.id = msg;
       errors.push(msg);
     }
   } else if (options.requireId) {
-    const msg = isZh ? "规则 ID 不能为空" : "Rule ID is required";
+    const msg = t("hooks.model.emptyId");
     fieldErrors.id = msg;
     errors.push(msg);
   }
 
   const rawName = typeof input.name === "string" ? input.name.trim() : "";
   if (!rawName || /[\0\r\n]/.test(String(input.name ?? "")) || rawName.length > 200) {
-    const msg = isZh ? "请填写规则名称（1-200 字符，单行）" : "Rule name is required (1-200 single-line chars)";
+    const msg = t("hooks.model.invalidName");
     fieldErrors.name = msg;
     errors.push(msg);
   }
 
   const event = typeof input.event === "string" ? input.event.trim() : "";
   if (!VALID_EVENT_SET.has(event)) {
-    const msg = isZh ? "请选择有效的生命周期事件" : "Invalid hook lifecycle event";
+    const msg = t("hooks.model.invalidEvent");
     fieldErrors.event = msg;
     errors.push(msg);
   }
 
   const matcher = typeof input.matcher === "string" ? input.matcher.trim() : "";
   if (!isValidHookMatcher(matcher)) {
-    const msg = isZh
-      ? "Matcher 仅支持精确名、通配符 * 或前缀 foo*"
-      : "Matcher must be an exact name, '*', or prefix 'foo*'";
+    const msg = t("hooks.model.invalidMatcher");
     fieldErrors.matcher = msg;
     errors.push(msg);
   }
 
   const command = typeof input.command === "string" ? input.command.trim() : "";
   if (!command || /[\0\r\n]/.test(String(input.command ?? ""))) {
-    const msg = isZh ? "执行命令禁止为空，且不得含控制换行" : "Command cannot be empty or contain newlines";
+    const msg = t("hooks.model.invalidCommand");
     fieldErrors.command = msg;
     errors.push(msg);
   }
 
   if (input.args !== undefined) {
     if (!Array.isArray(input.args) || input.args.some((a) => typeof a !== "string" || a.includes("\0"))) {
-      const msg = isZh ? "args 必须为不含 NUL 字节的字符串数组" : "args must be a string array without NUL bytes";
+      const msg = t("hooks.model.invalidArgs");
       fieldErrors.argsText = msg;
       errors.push(msg);
     }
@@ -521,28 +518,26 @@ export function validateHookRuleInput(
   if (rawTimeout !== undefined && rawTimeout !== "") {
     const num = typeof rawTimeout === "number" ? rawTimeout : Number(String(rawTimeout).trim());
     if (!Number.isFinite(num)) {
-      const msg = isZh
-        ? `超时时间必须为数字（系统将夹紧至 ${MIN_HOOK_TIMEOUT_MS}..${MAX_HOOK_TIMEOUT_MS}ms）`
-        : `Timeout must be a finite number (clamped to ${MIN_HOOK_TIMEOUT_MS}..${MAX_HOOK_TIMEOUT_MS}ms)`;
+      const msg = t("hooks.model.invalidTimeout", { min: MIN_HOOK_TIMEOUT_MS, max: MAX_HOOK_TIMEOUT_MS });
       fieldErrors.timeoutMs = msg;
       errors.push(msg);
     }
   }
 
   if (!VALID_POLICY_SET.has(String(input.onFailure ?? ""))) {
-    const msg = isZh ? "失败策略仅支持 block / warn / ignore" : "onFailure must be block, warn, or ignore";
+    const msg = t("hooks.model.invalidOnFailure");
     fieldErrors.onFailure = msg;
     errors.push(msg);
   }
 
   if (typeof input.enabled !== "boolean") {
-    const msg = isZh ? "enabled 必须为布尔值" : "enabled must be a boolean";
+    const msg = t("hooks.model.invalidEnabled");
     fieldErrors.enabled = msg;
     errors.push(msg);
   }
 
   if (input.description !== undefined && (typeof input.description !== "string" || input.description.includes("\0"))) {
-    const msg = isZh ? "描述文本不得包含 NUL 字节" : "Description must not contain NUL bytes";
+    const msg = t("hooks.model.invalidDescription");
     fieldErrors.description = msg;
     errors.push(msg);
   }
@@ -816,11 +811,11 @@ export function parseAndValidateHooksConfigJson(
   rawJson: string,
   locale: "zh" | "en" = "zh"
 ): { ok: true; config: HooksConfigDocument; hooks: HookRule[] } | { ok: false; errors: string[] } {
-  const isZh = locale === "zh";
+  const t = createTranslator(locale);
   if (typeof rawJson !== "string" || !rawJson.trim()) {
     return {
       ok: false,
-      errors: [isZh ? "导入内容不能为空" : "Imported JSON cannot be empty"]
+      errors: [t("hooks.model.importEmpty")]
     };
   }
 
@@ -831,9 +826,9 @@ export function parseAndValidateHooksConfigJson(
     return {
       ok: false,
       errors: [
-        isZh
-          ? `JSON 解析失败: ${error instanceof Error ? error.message : String(error)}`
-          : `JSON parse failed: ${error instanceof Error ? error.message : String(error)}`
+        t("hooks.model.jsonParseFailed", {
+          msg: error instanceof Error ? error.message : String(error)
+        })
       ]
     };
   }
@@ -841,34 +836,24 @@ export function parseAndValidateHooksConfigJson(
   if (!isPlainObject(parsed)) {
     return {
       ok: false,
-      errors: [isZh ? "根节点必须为 JSON 对象" : "Root configuration must be a JSON object"]
+      errors: [t("hooks.model.rootMustBeObject")]
     };
   }
 
   const errors: string[] = [];
   for (const key of Object.keys(parsed)) {
     if (!ALLOWED_ROOT_KEYS.has(key)) {
-      errors.push(
-        isZh ? `包含未知根字段 "${key}"` : `Unknown root key "${key}"`
-      );
+      errors.push(t("hooks.model.unknownRootKey", { key }));
     }
   }
   if (parsed.version !== undefined && parsed.version !== HOOKS_CONFIG_SCHEMA_VERSION) {
-    errors.push(
-      isZh
-        ? `version 必须为 ${HOOKS_CONFIG_SCHEMA_VERSION}`
-        : `version must be ${HOOKS_CONFIG_SCHEMA_VERSION}`
-    );
+    errors.push(t("hooks.model.versionMismatch", { version: HOOKS_CONFIG_SCHEMA_VERSION }));
   }
   if (parsed.schemaVersion !== undefined && parsed.schemaVersion !== HOOKS_CONFIG_SCHEMA_VERSION) {
-    errors.push(
-      isZh
-        ? `schemaVersion 必须为 ${HOOKS_CONFIG_SCHEMA_VERSION}`
-        : `schemaVersion must be ${HOOKS_CONFIG_SCHEMA_VERSION}`
-    );
+    errors.push(t("hooks.model.schemaVersionMismatch", { version: HOOKS_CONFIG_SCHEMA_VERSION }));
   }
   if (!Array.isArray(parsed.hooks)) {
-    errors.push(isZh ? "缺少有效的 hooks 数组" : "Missing valid 'hooks' array");
+    errors.push(t("hooks.model.missingHooksArray"));
     return { ok: false, errors };
   }
 
@@ -879,39 +864,32 @@ export function parseAndValidateHooksConfigJson(
     const rawRule = parsed.hooks[i];
     const prefix = `hooks[${i}]`;
     if (!isPlainObject(rawRule)) {
-      errors.push(isZh ? `${prefix} 必须为 JSON 对象` : `${prefix} must be an object`);
+      errors.push(t("hooks.model.ruleNotObject", { prefix }));
       continue;
     }
 
     for (const key of Object.keys(rawRule)) {
       if (!ALLOWED_RULE_KEYS.has(key)) {
-        errors.push(isZh ? `${prefix} 包含非法字段 "${key}"` : `${prefix} has unknown field "${key}"`);
+        errors.push(t("hooks.model.ruleUnknownField", { prefix, key }));
       }
     }
 
-    if (rawRule.id !== undefined && typeof rawRule.id !== "string") {
-      errors.push(isZh ? `${prefix}.id 必须为字符串` : `${prefix}.id must be a string`);
-    }
-    if (rawRule.name !== undefined && typeof rawRule.name !== "string") {
-      errors.push(isZh ? `${prefix}.name 必须为字符串` : `${prefix}.name must be a string`);
-    }
-    if (rawRule.matcher !== undefined && typeof rawRule.matcher !== "string") {
-      errors.push(isZh ? `${prefix}.matcher 必须为字符串` : `${prefix}.matcher must be a string`);
-    }
-    if (rawRule.description !== undefined && typeof rawRule.description !== "string") {
-      errors.push(isZh ? `${prefix}.description 必须为字符串` : `${prefix}.description must be a string`);
+    for (const field of ["id", "name", "matcher", "description"] as const) {
+      if (rawRule[field] !== undefined && typeof rawRule[field] !== "string") {
+        errors.push(t("hooks.model.ruleFieldString", { prefix, field }));
+      }
     }
     if (rawRule.enabled !== undefined && typeof rawRule.enabled !== "boolean") {
-      errors.push(isZh ? `${prefix}.enabled 必须为布尔值` : `${prefix}.enabled must be boolean`);
+      errors.push(t("hooks.model.ruleEnabledBool", { prefix }));
     }
     if (rawRule.args !== undefined && (!Array.isArray(rawRule.args) || rawRule.args.some((a) => typeof a !== "string" || a.includes("\0")))) {
-      errors.push(isZh ? `${prefix}.args 必须为合法字符串数组` : `${prefix}.args must be an array of strings`);
+      errors.push(t("hooks.model.ruleArgsStrings", { prefix }));
     }
     if (rawRule.timeoutMs !== undefined && (typeof rawRule.timeoutMs !== "number" || !Number.isFinite(rawRule.timeoutMs))) {
-      errors.push(isZh ? `${prefix}.timeoutMs 必须为有限数字` : `${prefix}.timeoutMs must be a finite number`);
+      errors.push(t("hooks.model.ruleTimeoutFinite", { prefix }));
     }
     if (rawRule.scope !== undefined && (typeof rawRule.scope !== "string" || !VALID_SCOPE_SET.has(rawRule.scope))) {
-      errors.push(isZh ? `${prefix}.scope 必须为 project 或 global` : `${prefix}.scope must be 'project' or 'global'`);
+      errors.push(t("hooks.model.ruleScopeEnum", { prefix }));
     }
 
     const ruleId = typeof rawRule.id === "string" ? rawRule.id.trim() : "";

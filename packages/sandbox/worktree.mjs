@@ -185,7 +185,7 @@ export function syncWorktreeIncludes(projectRoot, targetWorktree) {
       fs.copyFileSync(safeSrc, safeDst);
       copied.push(relPath);
     } catch {
-      // 越界、符号链接或恶意路径规则一律跳过，绝不报错扩散
+      // catch-ok: 越界、符号链接或非法 .worktreeinclude 路径规则安全跳过，防止异常扩散
     }
   }
   return copied;
@@ -250,12 +250,12 @@ export async function removeWorktree(projectRoot, id, options = {}) {
   try {
     await execGit(execImpl, ["worktree", "remove", "--force", target], projectRoot);
   } catch {
-    // 尽力移除残余目录
+    // catch-ok: git worktree remove 失败时交由后续 fs.rmSync 兜底移除目录
   }
   try {
     fs.rmSync(target, { recursive: true, force: true });
   } catch {
-    // ignore
+    // catch-ok: 兜底清理 worktree 残留目录尽力而为
   }
   if (options.branch) {
     try {

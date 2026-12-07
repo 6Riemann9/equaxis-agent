@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import type { ConnectorPolicyMap, McpConfigData } from "../../shared/protocol";
 import { getDesktopClient } from "../lib/client";
+import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 function estimateTokensFromText(text: string | undefined | null): number {
@@ -74,7 +75,7 @@ export const ContextInspectorPane: React.FC = () => {
   const compactSession = useDesktopStore((s) => s.compactSession);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
-  const isZh = locale === "zh";
+  const t = useT(locale);
 
   const [mcpConfig, setMcpConfig] = useState<McpConfigData | null>(null);
   const [connectorPolicies, setConnectorPolicies] = useState<ConnectorPolicyMap>({});
@@ -159,35 +160,35 @@ export const ContextInspectorPane: React.FC = () => {
     const segments = [
       {
         id: "messages",
-        label: isZh ? "对话消息与工具输出" : "Messages & tools",
+        label: t("inspector.messages"),
         tokens: messageTokens,
         colorClass: "bg-[var(--accent-primary)]",
         dotClass: "bg-[var(--accent-primary)]"
       },
       {
         id: "instructions",
-        label: isZh ? "全局指令约束" : "Instructions",
+        label: t("inspector.instructions"),
         tokens: instructionTokens,
         colorClass: "bg-sky-400",
         dotClass: "bg-sky-400"
       },
       {
         id: "mcp",
-        label: isZh ? `MCP 工具元数据 (${enabledMcpServers.length})` : `MCP schemas (${enabledMcpServers.length})`,
+        label: t("inspector.mcpSchemas", { count: enabledMcpServers.length }),
         tokens: mcpToolTokens,
         colorClass: "bg-[var(--status-warn)]",
         dotClass: "bg-[var(--status-warn)]"
       },
       {
         id: "skills",
-        label: isZh ? `技能与斜杠命令 (${slashCommands.length})` : `Skills & commands (${slashCommands.length})`,
+        label: t("inspector.skillsCommands", { count: slashCommands.length }),
         tokens: skillCommandTokens,
         colorClass: "bg-[var(--status-ok)]",
         dotClass: "bg-[var(--status-ok)]"
       },
       {
         id: "memory",
-        label: isZh ? "记忆库检索注入" : "Memory",
+        label: t("inspector.memory"),
         tokens: memoryTokens,
         colorClass: "bg-violet-400",
         dotClass: "bg-violet-400"
@@ -204,7 +205,7 @@ export const ContextInspectorPane: React.FC = () => {
     slashCommands.length,
     memoryStats,
     contextWindow,
-    isZh
+    t
   ]);
 
   const activePolicyEntries = useMemo(
@@ -256,10 +257,8 @@ export const ContextInspectorPane: React.FC = () => {
 
   const envLabel =
     executionEnv === "ssh"
-      ? `SSH · ${selectedSshHost || (isZh ? "未选主机" : "unassigned")}`
-      : isZh
-        ? "Local · 本机工作区"
-        : "Local · Host workspace";
+      ? `SSH · ${selectedSshHost || t("inspector.unassignedHost")}`
+      : t("inspector.localWorkspace");
 
   const observedUsage = harnessSnapshot?.observability?.usage;
 
@@ -277,14 +276,14 @@ export const ContextInspectorPane: React.FC = () => {
           <div className="mb-2.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
               <Server className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "运行环境" : "Environment"}</span>
+              <span>{t("inspector.env")}</span>
             </div>
             <button
               type="button"
               onClick={() => openSettingsAt("ssh")}
               className="rounded px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              {isZh ? "配置环境" : "Configure"}
+              {t("inspector.configure")}
             </button>
           </div>
 
@@ -303,7 +302,7 @@ export const ContextInspectorPane: React.FC = () => {
 
             <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]">
               <div className="truncate" title={cwd}>
-                {cwd || (isZh ? "未绑定工作目录" : "No workspace selected")}
+                {cwd || t("inspector.noWorkspace")}
               </div>
             </div>
 
@@ -322,12 +321,10 @@ export const ContextInspectorPane: React.FC = () => {
                   <FolderGit2 className="h-3 w-3" />
                   <span>
                     {worktrees.length > 0
-                      ? isZh
-                        ? `${worktrees.length} 个 Worktree`
-                        : `${worktrees.length} worktree${worktrees.length > 1 ? "s" : ""}`
-                      : isZh
-                        ? "单工作树"
-                        : "Single tree"}
+                      ? worktrees.length === 1
+                        ? t("inspector.worktreesOne", { count: worktrees.length })
+                        : t("inspector.worktreesMany", { count: worktrees.length })
+                      : t("inspector.singleTree")}
                   </span>
                 </span>
               </div>
@@ -372,7 +369,7 @@ export const ContextInspectorPane: React.FC = () => {
           <div className="mb-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
               <Cpu className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "上下文" : "Context"}</span>
+              <span>{t("inspector.context")}</span>
             </div>
             <button
               type="button"
@@ -386,7 +383,7 @@ export const ContextInspectorPane: React.FC = () => {
               ) : (
                 <Minimize2 className="h-3 w-3 text-[var(--accent-primary)]" />
               )}
-              <span>{compacting ? (isZh ? "压缩中..." : "Compacting...") : isZh ? "压缩会话" : "Compact session"}</span>
+              <span>{compacting ? t("inspector.compacting") : t("inspector.compactSession")}</span>
             </button>
           </div>
 
@@ -394,7 +391,7 @@ export const ContextInspectorPane: React.FC = () => {
           <div className="mb-2 flex items-baseline justify-between gap-2">
             <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
               {activeModelDescriptor?.name ||
-                (activeModel ? `${activeModel.provider}/${activeModel.id}` : isZh ? "默认模型" : "Default model")}
+                (activeModel ? `${activeModel.provider}/${activeModel.id}` : t("inspector.defaultModel"))}
             </span>
             <span className="shrink-0 font-mono text-[11px] font-semibold text-[var(--text-primary)]">
               ~{formatCompactNumber(tokenBreakdown.totalEstimated)} / {formatCompactNumber(contextWindow)}
@@ -438,18 +435,12 @@ export const ContextInspectorPane: React.FC = () => {
 
           <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1 border-t border-[var(--border-subtle)] pt-2 text-[10px] text-[var(--text-muted)]">
             <span>
-              {hasKnownContextWindow
-                ? isZh
-                  ? "~估算"
-                  : "~Estimated"
-                : isZh
-                  ? "~估算 (128k)"
-                  : "~Estimated (128k)"}
+              {hasKnownContextWindow ? t("inspector.estimated") : t("inspector.estimated128k")}
             </span>
             {observedUsage && observedUsage.totalTokens > 0 ? (
               <span className="inline-flex items-center gap-1 font-mono text-[var(--text-secondary)]">
                 <Database className="h-3 w-3 text-[var(--accent-primary)]" />
-                {isZh ? "累计观测" : "Observed"}: {formatCompactNumber(observedUsage.totalTokens)}
+                {t("inspector.observed")}: {formatCompactNumber(observedUsage.totalTokens)}
               </span>
             ) : null}
           </div>
@@ -463,14 +454,14 @@ export const ContextInspectorPane: React.FC = () => {
           <div className="mb-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
               <Plug className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "连接器" : "Connectors"}</span>
+              <span>{t("inspector.connectors")}</span>
             </div>
             <button
               type="button"
               onClick={() => openSettingsAt("connectors")}
               className="rounded px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              {isZh ? "策略管理" : "Manage"}
+              {t("inspector.manage")}
             </button>
           </div>
 
@@ -482,13 +473,13 @@ export const ContextInspectorPane: React.FC = () => {
 
           {(mcpConfig?.servers ?? []).length === 0 && activePolicyEntries.length === 0 ? (
             <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3 py-2.5 text-center text-[11px] text-[var(--text-muted)]">
-              <p>{isZh ? "当前尚未配置 MCP 服务或自定义工具策略" : "No MCP servers or active connector rules configured"}</p>
+              <p>{t("inspector.noConnectors")}</p>
               <button
                 type="button"
                 onClick={() => openSettingsAt("developer")}
                 className="mt-1.5 text-[10.5px] text-[var(--accent-primary)] hover:underline"
               >
-                {isZh ? "前往配置 MCP 服务..." : "Configure MCP servers..."}
+                {t("inspector.configureMcp")}
               </button>
             </div>
           ) : (
@@ -517,7 +508,7 @@ export const ContextInspectorPane: React.FC = () => {
                         : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
                     }`}
                   >
-                    {srv.enabled ? (isZh ? "已启用" : "Enabled") : isZh ? "已停用" : "Off"}
+                    {srv.enabled ? t("inspector.enabled") : t("inspector.off")}
                   </span>
                 </div>
               ))}
@@ -539,16 +530,16 @@ export const ContextInspectorPane: React.FC = () => {
                     }`}
                   >
                     <ShieldCheck className="h-2.5 w-2.5" />
-                    {decision === "allow" ? (isZh ? "自动放行" : "Allow") : isZh ? "执行确认" : "Ask"}
+                    {decision === "allow" ? t("inspector.allow") : t("inspector.ask")}
                   </span>
                 </div>
               ))}
 
               {blockedPolicyCount > 0 ? (
                 <div className="pt-0.5 text-[10px] text-[var(--text-muted)]">
-                  {isZh
-                    ? `另有 ${blockedPolicyCount} 项工具策略处于拦截 (block) 状态`
-                    : `${blockedPolicyCount} connector rule${blockedPolicyCount > 1 ? "s" : ""} blocked`}
+                  {blockedPolicyCount === 1
+                    ? t("inspector.blockedRulesOne", { count: blockedPolicyCount })
+                    : t("inspector.blockedRulesMany", { count: blockedPolicyCount })}
                 </div>
               ) : null}
             </div>
@@ -563,7 +554,7 @@ export const ContextInspectorPane: React.FC = () => {
           <div className="mb-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
               <FileCode2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{isZh ? "变更文件" : "Outputs"}</span>
+              <span>{t("inspector.outputs")}</span>
             </div>
             <span className="rounded bg-[var(--bg-chrome)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
               {outputFiles.length}
@@ -572,7 +563,7 @@ export const ContextInspectorPane: React.FC = () => {
 
           {outputFiles.length === 0 ? (
             <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3 py-2.5 text-center text-[11px] text-[var(--text-muted)]">
-              {isZh ? "暂无变更文件" : "No outputs yet"}
+              {t("inspector.noOutputs")}
             </div>
           ) : (
             <div className="space-y-1">
@@ -619,9 +610,7 @@ export const ContextInspectorPane: React.FC = () => {
               })}
               {outputFiles.length > 20 ? (
                 <div className="pt-1 text-center text-[10px] text-[var(--text-muted)]">
-                  {isZh
-                    ? `仅展示前 20 项（共 ${outputFiles.length} 个变更文件）`
-                    : `Showing 20 of ${outputFiles.length} changed files`}
+                  {t("inspector.outputsTruncated", { count: outputFiles.length })}
                 </div>
               ) : null}
             </div>

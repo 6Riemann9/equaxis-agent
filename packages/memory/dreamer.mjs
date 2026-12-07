@@ -175,7 +175,7 @@ function acquireDreamLock(memoryRoot, staleLockMs, nowMs) {
             fs.renameSync(staleClaimPath, lockPath);
           }
         } catch {
-          // 归还失败不影响安全退让
+          // catch-ok: 抢占过期锁竞态失败时归还尽力而为，安全退让即可
         }
         return { acquired: false, lockPath };
       }
@@ -183,7 +183,7 @@ function acquireDreamLock(memoryRoot, staleLockMs, nowMs) {
       try {
         fs.unlinkSync(staleClaimPath);
       } catch {
-        // 清理失败交由 tryCreate 兜底判定
+        // catch-ok: 清理过期锁声明失败交由 tryCreate 兜底判定
       }
       tryCreate();
     } catch {
@@ -193,7 +193,7 @@ function acquireDreamLock(memoryRoot, staleLockMs, nowMs) {
         try {
           fs.unlinkSync(staleClaimPath);
         } catch {
-          // 忽略残留过期锁清理错误
+          // catch-ok: 退出抢占流程时尽力清理残留 staleClaim 文件
         }
       }
     }
@@ -211,7 +211,7 @@ function acquireDreamLock(memoryRoot, staleLockMs, nowMs) {
           fs.unlinkSync(lockPath);
         }
       } catch {
-        // 忽略锁清理异常
+        // catch-ok: 释放 Dreaming 锁文件尽力而为，已移除或失效可安全忽略
       }
     }
   };

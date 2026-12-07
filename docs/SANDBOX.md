@@ -13,7 +13,7 @@ Equaxis 的所有外部命令执行、子进程派生、容器挂载及远程操
 | 层级（Tier） | 隔离粒度 | 适用场景与核心边界 |
 | --- | --- | --- |
 | `host` | 路径守卫 + 环境变量净化 | 受限本地读/安全工具；仅依靠策略门禁、保护路径掩码、`buildSanitizedEnv` 与工作区校验，不提供 OS 级内核拦截 |
-| `worktree` | Git Worktree 临时副本隔离 | 通过独立工作树隔离代码修改，结合 `.worktreeinclude` 同步受控未跟踪资产，避免污染主工作区 |
+| `worktree` | Git Worktree 临时副本隔离 | 通过独立工作树隔离代码修改，结合 `.worktreeinclude` 同步受控未跟踪资产，避免污染主工作区；多代理协作时的独立 `worktree` 共享、Diff 审查与合入流程见 [SWARM_AND_TODOS.md](SWARM_AND_TODOS.md) |
 | `os-sandbox` | 操作系统内核/系统原生沙箱 | 默认首选本地强隔离层：在 Windows、macOS、Linux 下调用各自原生隔离机制限制文件系统写入、进程能力与网络外联 |
 | `container` | 无特权 OCI 容器（Docker / Podman） | 用于高风险依赖构建、跨发行版测试或全隔离执行；通过 [container-session.mjs](../packages/sandbox/container-session.mjs) 的 `ContainerSession` 复用持久容器以消除冷启动开销 |
 | `ssh` | 远程主机受控通道 | 通过 [ssh-backend.mjs](../packages/sandbox/ssh-backend.mjs) 校验远程主机配置并执行受控 SSH 命令 |
@@ -95,4 +95,4 @@ Equaxis 采用“默认先入沙箱、遇阻方才提权”的安全哲学：
 - 各平台沙箱可用性探针结果（Linux `bwrap` 与 UDS 内核网桥状态、macOS `sandbox-exec`、Windows AppContainer / WFP 探针详情、容器引擎连通性）；
 - 网络策略与真实内核强制状态（`networkIsolationMode` / `networkEnforcedByKernel`）。
 
-如需进一步核查当前环境下的沙箱与策略联动行为，可参考 [POLICY.md](POLICY.md) 与 [WINDOWS_REGRESSION_MATRIX.md](WINDOWS_REGRESSION_MATRIX.md)。
+如需进一步核查当前环境下的沙箱与策略联动行为，可参考 [POLICY.md](POLICY.md)、[WINDOWS_REGRESSION_MATRIX.md](WINDOWS_REGRESSION_MATRIX.md) 与 [TROUBLESHOOTING.md](TROUBLESHOOTING.md)。

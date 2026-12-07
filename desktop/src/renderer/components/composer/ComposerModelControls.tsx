@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Check, ChevronRight, Search } from "lucide-react";
+import { Check, ChevronRight, Search, WifiOff } from "lucide-react";
 import {
   ALL_THINKING_LEVELS,
   THINKING_LEVEL_META,
@@ -8,7 +8,8 @@ import {
   resolveSupportedThinkingLevels,
   supportsThinkingAdjustment
 } from "../../../shared/thinking-levels";
-import { translate } from "../../lib/i18n";
+import { selectByLocale, useT } from "../../lib/i18n";
+import { filterModelsForNetworkProfile, isLocalModelProvider, normalizeNetworkProfile } from "../../lib/network-profile";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ProviderIcon } from "../ProviderIcon";
 
@@ -31,11 +32,15 @@ export const ComposerModelMenu: React.FC<{
   const activeModel = useDesktopStore((s) => s.activeModel);
   const projectDefaultModel = useDesktopStore((s) => s.projectDefaultModel);
   const thinkingLevel = useDesktopStore((s) => s.thinkingLevel);
+  const networkProfile = useDesktopStore((s) =>
+    normalizeNetworkProfile(s.settings?.system?.networkProfile)
+  );
   const setModel = useDesktopStore((s) => s.setModel);
   const setThinkingLevel = useDesktopStore((s) => s.setThinkingLevel);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
-  const isZh = locale === "zh";
+  const t = useT(locale);
   const [query, setQuery] = useState("");
+  const isOffline = networkProfile === "offline";
 
   useEffect(() => {
     if (!open) {
@@ -44,9 +49,10 @@ export const ComposerModelMenu: React.FC<{
   }, [open]);
 
   const displayModels = useMemo(() => {
-    const list = [...models];
+    const list = filterModelsForNetworkProfile(models, networkProfile);
     if (
       projectDefaultModel &&
+      (!isOffline || isLocalModelProvider({ provider: projectDefaultModel.provider })) &&
       !list.some(
         (m) => m.provider === projectDefaultModel.provider && m.id === projectDefaultModel.id
       )
@@ -59,6 +65,7 @@ export const ComposerModelMenu: React.FC<{
     }
     if (
       activeModel &&
+      (!isOffline || isLocalModelProvider({ provider: activeModel.provider })) &&
       !list.some((m) => m.provider === activeModel.provider && m.id === activeModel.id)
     ) {
       list.unshift({
@@ -68,7 +75,7 @@ export const ComposerModelMenu: React.FC<{
       });
     }
     return list;
-  }, [models, activeModel, projectDefaultModel]);
+  }, [models, activeModel, projectDefaultModel, networkProfile, isOffline]);
 
   const activeModelObj = useMemo(
     () =>
@@ -118,7 +125,7 @@ export const ComposerModelMenu: React.FC<{
       <div className="mb-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2.5">
         <div className="mb-2 flex items-center justify-between gap-2">
           <span className="text-[11px] font-semibold tracking-wide text-[var(--text-secondary)]">
-            {translate(locale, "thinkingDepth")}
+            {t("thinkingDepth")}
           </span>
           {canAdjustThinking ? (
             <div className="flex items-center gap-1.5">
@@ -126,15 +133,15 @@ export const ComposerModelMenu: React.FC<{
                 data-testid="thinking-level-badge"
                 className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--accent-primary)]"
               >
-                {isZh ? activeMeta.zh : activeMeta.en}
+                {selectByLocale(locale, activeMeta.zh, activeMeta.en)}
               </span>
               <span className="text-[10px] text-[var(--text-muted)]">
-                {isZh ? `${supportedLevels.length} 档` : `${supportedLevels.length} levels`}
+                {t("ccs.composer.thinkingLevelsCount", { count: supportedLevels.length })}
               </span>
             </div>
           ) : (
             <span className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
-              {isZh ? "不支持" : "Unavailable"}
+              {t("ccs.composer.thinkingUnavailable")}
             </span>
           )}
         </div>
@@ -161,8 +168,8 @@ export const ComposerModelMenu: React.FC<{
               <input
                 type="range"
                 data-testid="thinking-level-slider"
-                aria-label={translate(locale, "thinkingDepth")}
-                aria-valuetext={isZh ? activeMeta.zh : activeMeta.en}
+                aria-label={t("thinkingDepth")}
+                aria-valuetext={selectByLocale(locale, activeMeta.zh, activeMeta.en)}
                 min={0}
                 max={supportedLevels.length - 1}
                 step={1}
@@ -201,7 +208,7 @@ export const ComposerModelMenu: React.FC<{
                         : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    {isZh ? tickMeta.shortZh : tickMeta.shortEn}
+                    {selectByLocale(locale, tickMeta.shortZh, tickMeta.shortEn)}
                   </button>
                 );
               })}
@@ -211,7 +218,7 @@ export const ComposerModelMenu: React.FC<{
               data-testid="thinking-level-desc"
               className="mt-1.5 text-[11px] leading-relaxed text-[var(--text-secondary)]"
             >
-              {isZh ? activeMeta.descZh : activeMeta.descEn}
+              {selectByLocale(locale, activeMeta.descZh, activeMeta.descEn)}
             </p>
           </div>
         ) : (
@@ -219,16 +226,23 @@ export const ComposerModelMenu: React.FC<{
             data-testid="thinking-level-unsupported"
             className="text-[11px] leading-relaxed text-[var(--text-muted)]"
           >
-            {isZh
-              ? "当前模型不支持思考强度调节，将直接输出回答。"
-              : "This model does not support thinking level adjustment."}
+            {t("ccs.composer.thinkingUnsupportedDesc")}
           </p>
         )}
       </div>
 
       <div>
+        {isOffline && (
+          <div
+            data-testid="composer-offline-banner"
+            className="mb-1.5 flex items-center gap-1.5 rounded-md border border-[var(--status-danger)]/35 bg-[var(--status-danger)]/10 px-2 py-1 text-[10.5px] font-medium text-[var(--status-danger)]"
+          >
+            <WifiOff className="h-3 w-3 shrink-0" />
+            <span>{t("m18.net.composerOfflineBanner")}</span>
+          </div>
+        )}
         <div className="mb-1 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-          {translate(locale, "modelLabel")}
+          {t("modelLabel")}
         </div>
         {displayModels.length > 8 && (
           <div className="relative mb-1.5">
@@ -237,7 +251,7 @@ export const ComposerModelMenu: React.FC<{
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={isZh ? "筛选模型或服务商…" : "Filter model or provider…"}
+              placeholder={t("ccs.composer.filterModelsPlaceholder")}
               className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-chrome)] py-1 pl-6 pr-2 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
             />
           </div>
@@ -246,7 +260,7 @@ export const ComposerModelMenu: React.FC<{
           {displayModels.length === 0 ? (
             <div className="space-y-2 px-2 py-2.5">
               <div className="text-[11.5px] text-[var(--text-muted)]">
-                {isZh ? "尚未配置可用模型（使用默认运行时）" : "No models configured (default runtime)"}
+                {isOffline ? t("m18.net.composerOfflineEmpty") : t("ccs.composer.noModelsConfigured")}
               </div>
               <button
                 type="button"
@@ -257,12 +271,12 @@ export const ComposerModelMenu: React.FC<{
                 }}
                 className="flex w-full items-center justify-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18"
               >
-                <span>{isZh ? "去设置配置模型 →" : "Configure in Settings →"}</span>
+                <span>{t("ccs.composer.configureModelsBtn")}</span>
               </button>
             </div>
           ) : filteredModels.length === 0 ? (
             <div className="px-2 py-2 text-[11.5px] text-[var(--text-muted)]">
-              {isZh ? "未匹配到模型" : "No matching models"}
+              {t("ccs.composer.noMatchingModels")}
             </div>
           ) : (
             filteredModels.map((m) => {
@@ -304,7 +318,7 @@ export const ComposerModelMenu: React.FC<{
                         </span>
                         {isDefault && (
                           <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--accent-primary)]">
-                            {isZh ? "默认" : "Default"}
+                            {t("ccs.composer.defaultTag")}
                           </span>
                         )}
                       </div>
@@ -332,7 +346,7 @@ export const ComposerModelMenu: React.FC<{
             }}
             className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            <span>{isZh ? "管理模型与服务商…" : "Manage models & providers…"}</span>
+            <span>{t("ccs.composer.manageModels")}</span>
             <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           </button>
         </div>
@@ -349,12 +363,15 @@ export const ComposerModelButton: React.FC<{
   const models = useDesktopStore((s) => s.models);
   const activeModel = useDesktopStore((s) => s.activeModel);
   const thinkingLevel = useDesktopStore((s) => s.thinkingLevel);
-  const isZh = locale === "zh";
+  const isOffline = useDesktopStore(
+    (s) => normalizeNetworkProfile(s.settings?.system?.networkProfile) === "offline"
+  );
+  const t = useT(locale);
 
   const activeModelObj = models.find(
     (m) => activeModel && m.provider === activeModel.provider && m.id === activeModel.id
   );
-  const modelShortName = activeModelObj?.name || activeModel?.id || (isZh ? "默认模型" : "Default");
+  const modelShortName = activeModelObj?.name || activeModel?.id || t("ccs.composer.defaultModel");
   const providerName = activeModelObj?.provider || activeModel?.provider || "";
   const modelLabel =
     providerName && !modelShortName.toLowerCase().includes(providerName.toLowerCase())
@@ -363,7 +380,7 @@ export const ComposerModelButton: React.FC<{
   const canAdjust = supportsThinkingAdjustment(activeModelObj);
   const effectiveLevel = clampThinkingLevelForModel(activeModelObj, thinkingLevel);
   const thinkingMeta = getThinkingLevelMeta(effectiveLevel);
-  const thinkingLabel = isZh ? thinkingMeta.shortZh : thinkingMeta.shortEn;
+  const thinkingLabel = selectByLocale(locale, thinkingMeta.shortZh, thinkingMeta.shortEn);
   const hideThinkingSuffix = activeModelObj?.reasoning === false && !canAdjust;
 
   return (
@@ -384,6 +401,14 @@ export const ComposerModelButton: React.FC<{
         />
       )}
       <span className="truncate font-medium text-[var(--text-primary)]">{modelLabel}</span>
+      {isOffline && (
+        <span
+          data-testid="composer-offline-tag"
+          className="shrink-0 rounded bg-[var(--status-danger)]/15 px-1 py-0.5 text-[10px] font-medium text-[var(--status-danger)]"
+        >
+          {t("m18.net.composerOfflineButtonTag")}
+        </span>
+      )}
       {!hideThinkingSuffix && (
         <span className="shrink-0 text-[var(--text-muted)]">{thinkingLabel}</span>
       )}
