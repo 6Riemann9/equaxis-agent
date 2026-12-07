@@ -174,6 +174,7 @@ export interface ManagedPiRpcClientOptions {
   startupSettleMs?: number;
   maxStderrBytes?: number;
   onMalformedLine?: (line: string, error: unknown) => void;
+  onRpcResponse?: (response: RpcResponseEnvelope) => void;
   spawnImpl?: (
     command: string,
     args: readonly string[],
@@ -222,7 +223,7 @@ interface PendingRpcRequest {
   reject: (err: Error) => void;
 }
 
-interface RpcResponseEnvelope {
+export interface RpcResponseEnvelope {
   id?: string;
   type: "response";
   command?: string;
@@ -696,6 +697,9 @@ export class ManagedPiRpcClient {
     ) {
       const pending = this.pendingRequests.get(data.id)!;
       this.pendingRequests.delete(data.id);
+      // Invoke before resolving so adapters snapshot stream counters before subsequent
+      // lines in the same stdout chunk run synchronously and resolve microtasks execute.
+      this.options.onRpcResponse?.(data as RpcResponseEnvelope);
       pending.resolve(data as RpcResponseEnvelope);
       return;
     }

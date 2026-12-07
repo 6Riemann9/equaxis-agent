@@ -185,11 +185,18 @@ export class PiRpcAdapter implements AgentBackend {
     this.autoRetryOnTtftStallDefault = options.autoRetryOnTtftStall !== false;
   }
 
+  private lastPromptResponseSettledCounter: number | null = null;
+
   private async loadPiModule(): Promise<PiCodingAgentModule> {
     if (this.loadPiModuleFn) {
       return await this.loadPiModuleFn();
     }
     const repoRoot = this.repoRoot;
+    const onRpcResponse = (resp: { command?: string }) => {
+      if (resp?.command === "prompt") {
+        this.lastPromptResponseSettledCounter = this.streamState.settledCounter;
+      }
+    };
     return {
       RpcClient: class extends ManagedPiRpcClient {
         constructor(options: {
@@ -198,7 +205,7 @@ export class PiRpcAdapter implements AgentBackend {
           env?: Record<string, string | undefined>;
           args?: string[];
         }) {
-          super({ ...options, repoRoot });
+          super({ ...options, repoRoot, onRpcResponse });
         }
       } as unknown as PiCodingAgentModule["RpcClient"]
     };
@@ -671,6 +678,7 @@ export class PiRpcAdapter implements AgentBackend {
       effectiveBehavior = undefined;
     }
 
+    this.lastPromptResponseSettledCounter = null;
     let startSeqBefore = this.streamState.agentStartCounter;
     let settledSeqBefore = this.streamState.settledCounter;
     try {
@@ -702,6 +710,7 @@ export class PiRpcAdapter implements AgentBackend {
                 // catch-ok: 清空滞留队列失败时仍尝试兜底重发
               });
             }
+            this.lastPromptResponseSettledCounter = null;
             startSeqBefore = this.streamState.agentStartCounter;
             settledSeqBefore = this.streamState.settledCounter;
             disposition = await this.rpc.prompt(params.message, params.images, undefined);
@@ -711,8 +720,17 @@ export class PiRpcAdapter implements AgentBackend {
         }
 
         const alreadyStarted = this.streamState.agentStartCounter > startSeqBefore;
+        const settledAtResponse = this.lastPromptResponseSettledCounter;
+        const settledBeforeOrAtResponse =
+          (settledAtResponse ?? this.streamState.settledCounter) > settledSeqBefore;
+        const settledAfterResponse =
+          settledAtResponse !== null && this.streamState.settledCounter > settledAtResponse;
         const spuriousPriorSettle =
-          disposition === "started" && Boolean(effectiveBehavior) && !alreadyStarted;
+          disposition === "started" &&
+          Boolean(effectiveBehavior) &&
+          !alreadyStarted &&
+          settledBeforeOrAtResponse &&
+          !settledAfterResponse;
         if (alreadySettled && !spuriousPriorSettle) {
           this.stallWatchdog.endTurn();
           if (!effectiveBehavior && !alreadyStarted) {
