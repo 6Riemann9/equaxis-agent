@@ -15,7 +15,8 @@ const DEFAULT_TOOLS = [
   { name: "task_update", namespace: "tasks", connector: "task-graph", summary: "Atomically update a task item status, dependencies, owner, or completion evidence.", keywords: ["task", "task_update", "progress", "blocked", "任务更新"] },
   { name: "task_list", namespace: "tasks", connector: "task-graph", summary: "Query the session task graph filtered by status, owner, or readiness.", keywords: ["task", "task_list", "todos", "status", "任务列表"] },
   { name: "swarm", namespace: "swarm", connector: "swarm-runtime", summary: "Coordinate named swarm workers, shared message board, worktrees, and model switching.", keywords: ["swarm", "worker", "multi-agent", "worktree", "协作", "多智能体"] },
-  { name: "web_crawl", namespace: "web", connector: "web-crawler", summary: "Fetch public HTTP(S) pages with SSRF and redirect checks.", keywords: ["web", "http", "url", "网页", "抓取"] },
+  { name: "web_search", namespace: "web", connector: "web-crawler", summary: "Search the web via multi-engine zero-config cascade (DuckDuckGo/Bing/Wikipedia/API) with optional top-page extraction.", keywords: ["web", "search", "internet", "query", "research", "google", "bing", "duckduckgo", "联网", "搜索", "查询", "调研"] },
+  { name: "web_crawl", namespace: "web", connector: "web-crawler", summary: "Fetch public HTTP/HTTPS pages (single or batch URLs) as structured Markdown with proxy/TUN and SSRF checks.", keywords: ["web", "http", "https", "url", "fetch", "scrape", "read", "markdown", "docs", "网页", "抓取", "正文"] },
   { name: "memory", namespace: "memory", connector: "memory-mcp", summary: "View, create, replace, insert, delete, or rename durable project memory files (MEMORY.md, notes/, wiki/).", keywords: ["memory", "view", "create", "notes", "wiki", "search", "记忆", "笔记", "搜索"] },
   { name: "advisor_consult", namespace: "advisor", connector: "mcp-bridge", summary: "Prepare a redacted recommendation-only advisor request for risky decisions.", keywords: ["advisor", "review", "recommend", "risk", "建议", "审查"] },
   { name: "lsp_probe", namespace: "protocol", connector: "lsp-adapter", summary: "Run an LSP initialize/definition/diagnostics probe using memory or a configured stdio server.", keywords: ["lsp", "language", "definition", "diagnostics", "语言服务器"] },
@@ -38,7 +39,14 @@ function scoreTool(tool, queryTokens) {
   for (const token of queryTokens) {
     if (nameTokens.includes(token)) score += 5;
     else if (searchable.includes(token)) score += 2;
-    else if (searchable.some((candidate) => candidate.includes(token) || token.includes(candidate))) score += 1;
+    else if (
+      searchable.some(
+        (candidate) =>
+          candidate.length >= 2 &&
+          token.length >= 2 &&
+          (candidate.includes(token) || token.includes(candidate))
+      )
+    ) score += 1;
   }
   return score;
 }

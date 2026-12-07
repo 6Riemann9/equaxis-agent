@@ -86,6 +86,20 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     }
   }
 
+  /** 读取当前运行时已注册且非 hidden 的真实工具名集合；未暴露或为空时返回 null 兼容轻量 mock。 */
+  function getRegisteredToolNames(api: ExtensionAPI): Set<string> | null {
+    const getter = (api as unknown as { getAllTools?: () => Array<{ name: string; exposure?: string }> }).getAllTools;
+    if (typeof getter !== "function") return null;
+    try {
+      const list = getter.call(api);
+      if (!Array.isArray(list) || list.length === 0) return null;
+      return new Set(list.filter((tool) => tool?.name && tool.exposure !== "hidden").map((tool) => tool.name));
+    } catch {
+      // catch-ok: 运行期暂未暴露完整工具池时回退 null，不阻断静态目录检索。
+      return null;
+    }
+  }
+
   /** 动态索引 Pi 运行时已注册的非 MCP 扩展/内置工具，补全静态 9 工具目录的盲区。 */
   function liveExtensionCandidates(
     query: string,
@@ -183,10 +197,10 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     name: "tool_search",
     label: "Tool Search",
     description:
-      "Search and auto-activate deferred Equaxis & MCP tools on demand (including swarm, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, and MCP tools).",
+      "Search and auto-activate deferred Equaxis & MCP tools on demand (including web_search, web_crawl, browser_action, swarm, subagent_*, companion_*, wiki_*, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, and MCP tools).",
     promptSnippet: "Find and activate deferred Equaxis/MCP tools by task or capability",
     promptGuidelines: [
-      "Specialty tools (swarm, lsp_query, skill_search/list/learn/install, settings_panel, ast_*, code_graph_*, MCP tools) start deferred to keep context slim; call tool_search to activate them before use.",
+      "Specialty tools (web_search, web_crawl, browser_action, swarm, subagent_*, companion_*, wiki_*, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, MCP tools) start deferred to keep context slim; call tool_search to activate them before use.",
       "Prefer the highest-scoring candidate, then call the newly activated tool on the next turn."
     ],
     parameters: ToolSearchSchema,
@@ -227,7 +241,15 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
       }
 
       const defaultToolCatalog = init.value;
-      const results = defaultToolCatalog.search(params.query, params);
+      const registeredNames = getRegisteredToolNames(pi);
+      const rawResults = defaultToolCatalog.search(params.query, {
+        ...params,
+        limit: registeredNames ? Math.max(limit * 2, 10) : limit
+      });
+      // 运行时若已知真实注册工具池，剔除当前未加载的静态幽灵条目，避免激活返回 [] 误导模型。
+      const results = registeredNames
+        ? rawResults.filter((item: { name: string }) => registeredNames.has(item.name))
+        : rawResults;
       const seenNames = new Set<string>([
         ...mcpResults.map((item) => item.name),
         ...results.map((item: { name: string }) => item.name)

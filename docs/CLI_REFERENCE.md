@@ -114,7 +114,7 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 | `sandbox` | `sandbox.ts` | `degrade` | `bash`, `powershell` | `/sandbox` |
 | `skills` | `skills.ts` | `degrade` | `skill_search`, `skill_list`, `skill_learn`, `skill_install` | `/skills` |
 | `memory` | `memory.ts` | `degrade` | `memory` | `/memory`, `/memory-search`, `/memory-dream` |
-| `web-crawler` | `web-crawler.ts` | `degrade` | `web_crawl` | `/web-fetch` |
+| `web-crawler` | `web-crawler.ts` | `degrade` | `web_search`, `web_crawl` | `/web-search`, `/web-fetch` |
 | `browser` | `browser.ts` | `degrade` | `browser_action` | `/browser` |
 | `tool-catalog` | `tool-catalog.ts` | `degrade` | `tool_search` | — |
 | `tool-scheduler` | `tool-scheduler.ts` | `degrade` | `tool_schedule` | — |
@@ -146,7 +146,7 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 
 ## 5. Interactive Slash Commands & Keyboard Shortcuts
 
-Total extension slash commands discovered (49):
+Total extension slash commands discovered (50):
 
 | Slash Command | Owner Extension | Discovery |
 |---|---|---|
@@ -198,6 +198,7 @@ Total extension slash commands discovered (49):
 | `/theme` | `.pi/extensions/equaxis-tui.ts` | AST |
 | `/tui` | `.pi/extensions/equaxis-tui.ts` | AST |
 | `/web-fetch` | `.pi/extensions/web-crawler.ts` | AST |
+| `/web-search` | `.pi/extensions/web-crawler.ts` | AST |
 | `/workflows` | `.pi/extensions/vendor/my-pi-setup/extensions/workflows` | contracts.json |
 
 ### Keyboard Shortcuts

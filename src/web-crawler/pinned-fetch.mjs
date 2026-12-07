@@ -2,6 +2,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import zlib from "node:zlib";
+import { assertSafeProxyTargetUrl, dispatchProxiedHop, resolveProxyUrlForTarget } from "./proxy.mjs";
 import { resolveAndPinUrl } from "./ssrf.mjs";
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 1_500_000;
@@ -518,6 +519,7 @@ export function createPinnedFetch(options = {}) {
     : 5;
   const httpRequestImpl = options.httpRequest ?? http.request;
   const httpsRequestImpl = options.httpsRequest ?? https.request;
+  const customTransportInjected = Boolean(options.httpRequest || options.httpsRequest);
 
   return async function pinnedFetch(inputUrl, init = {}) {
     const signal = init?.signal;
@@ -539,28 +541,57 @@ export function createPinnedFetch(options = {}) {
     for (let hop = 0; hop <= maxRedirects; hop += 1) {
       if (signal?.aborted) throw getAbortReason(signal);
 
-      const target = hop === 0 && preResolved && preResolved.url.href === currentUrl.href
-        ? preResolved
-        : await resolveAndPinUrl(currentUrl, { resolveHost });
+      const proxyUrl = (!customTransportInjected || options.proxyUrl)
+        ? resolveProxyUrlForTarget(currentUrl, options.env ?? process.env, options.proxyUrl)
+        : null;
 
-      if (signal?.aborted) throw getAbortReason(signal);
+      let target;
+      let outcome;
+      if (proxyUrl) {
+        const safe = assertSafeProxyTargetUrl(currentUrl);
+        target = { url: safe.url };
+        if (signal?.aborted) throw getAbortReason(signal);
+        const hopHeaders = { ...baseHeaders };
+        if (hop > 0 || !("host" in hopHeaders)) hopHeaders.host = target.url.host;
+        if (!("accept-encoding" in hopHeaders)) hopHeaders["accept-encoding"] = "gzip, deflate, br";
+        outcome = await dispatchProxiedHop({
+          targetUrl: target.url,
+          proxyUrl,
+          method,
+          headers: hopHeaders,
+          body,
+          signal,
+          redirectMode,
+          redirected: hop > 0,
+          maxResponseBytes,
+          createBodyStream: createPinnedBodyStream,
+          buildResponse: buildPinnedResponse,
+          toHeaders: toHeadersInstance
+        });
+      } else {
+        target = hop === 0 && preResolved && preResolved.url.href === currentUrl.href
+          ? preResolved
+          : await resolveAndPinUrl(currentUrl, { resolveHost, allowTunFakeIp: options.allowTunFakeIp });
 
-      const hopHeaders = { ...baseHeaders };
-      if (hop > 0 || !("host" in hopHeaders)) hopHeaders.host = target.url.host;
-      if (!("accept-encoding" in hopHeaders)) hopHeaders["accept-encoding"] = "gzip, deflate, br";
+        if (signal?.aborted) throw getAbortReason(signal);
 
-      const outcome = await dispatchPinnedHop({
-        target,
-        method,
-        headers: hopHeaders,
-        body,
-        signal,
-        redirectMode,
-        redirected: hop > 0,
-        maxResponseBytes,
-        httpRequestImpl,
-        httpsRequestImpl
-      });
+        const hopHeaders = { ...baseHeaders };
+        if (hop > 0 || !("host" in hopHeaders)) hopHeaders.host = target.url.host;
+        if (!("accept-encoding" in hopHeaders)) hopHeaders["accept-encoding"] = "gzip, deflate, br";
+
+        outcome = await dispatchPinnedHop({
+          target,
+          method,
+          headers: hopHeaders,
+          body,
+          signal,
+          redirectMode,
+          redirected: hop > 0,
+          maxResponseBytes,
+          httpRequestImpl,
+          httpsRequestImpl
+        });
+      }
 
       if (outcome.kind === "response") return outcome.response;
       if (hop >= maxRedirects) throw new Error("Too many redirects while fetching page");

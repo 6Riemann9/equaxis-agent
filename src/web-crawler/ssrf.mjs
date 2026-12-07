@@ -66,6 +66,16 @@ export function isBlockedIpAddress(address) {
   return true;
 }
 
+/**
+ * 识别常见本机代理 TUN/Fake-IP 虚拟段（198.18.0.0/15，RFC 2544）。
+ * 仅对非 IP 字面量且非内网名的外网域名 DNS 解析结果按开关放行；URL 字面量 IP 仍一律按私网拦截。
+ */
+export function isTunFakeIpAddress(address) {
+  const bytes = parseIpv4Bytes(String(address ?? "").trim());
+  if (!bytes) return false;
+  return bytes[0] === 198 && (bytes[1] === 18 || bytes[1] === 19);
+}
+
 function isBlockedHostname(hostname) {
   const raw = String(hostname ?? "").toLowerCase();
   if (!raw || raw.includes("%") || /\s/.test(raw)) return true;
@@ -80,10 +90,9 @@ function isBlockedHostname(hostname) {
 }
 
 /**
- * 执行完整协议、凭据、本地域名、非规范 IPv4/IPv6 与 DNS 解析校验，
- * 返回固定可用于连接阶段 Pinning 的目标信息 `{ url, hostname, port, pinnedAddresses }`。
+ * 校验目标 URL 的协议、凭据、本地域名、端口及字面量 IP 安全性，供直连与代理路径共用。
  */
-export async function resolveAndPinUrl(rawUrl, options = {}) {
+export function assertSafeUrlSyntaxAndHost(rawUrl) {
   const parsed = rawUrl instanceof URL ? rawUrl : new URL(String(rawUrl));
   const hostname = parsed.hostname.replace(/^\[(.*)\]$/, "$1");
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
@@ -103,10 +112,21 @@ export async function resolveAndPinUrl(rawUrl, options = {}) {
 
   const directIpVersion = net.isIP(hostname);
   const flexibleIpv4 = parseIpv4Bytes(hostname);
+  if ((directIpVersion || flexibleIpv4) && isBlockedIpAddress(hostname)) {
+    throw new Error(`Blocked private or reserved network address: ${hostname}`);
+  }
+
+  return { url: parsed, hostname, port, directIpVersion, flexibleIpv4 };
+}
+
+/**
+ * 执行完整协议、凭据、本地域名、非规范 IPv4/IPv6 与 DNS 解析校验，
+ * 返回固定可用于连接阶段 Pinning 的目标信息 `{ url, hostname, port, pinnedAddresses }`。
+ */
+export async function resolveAndPinUrl(rawUrl, options = {}) {
+  const { url: parsed, hostname, port, directIpVersion, flexibleIpv4 } = assertSafeUrlSyntaxAndHost(rawUrl);
+
   if (directIpVersion || flexibleIpv4) {
-    if (isBlockedIpAddress(hostname)) {
-      throw new Error(`Blocked private or reserved network address: ${hostname}`);
-    }
     const pinnedAddresses = flexibleIpv4
       ? [{ address: flexibleIpv4.join("."), family: 4 }]
       : [{ address: hostname, family: directIpVersion }];
@@ -118,10 +138,15 @@ export async function resolveAndPinUrl(rawUrl, options = {}) {
     throw new Error(`DNS resolution returned no addresses for host: ${hostname}`);
   }
 
+  const allowTunFakeIp = options.allowTunFakeIp ?? (process.env.EQUAXIS_WEB_BLOCK_TUN_FAKE_IP !== "1");
+  const normalizedHost = hostname.toLowerCase().replace(/\.+$/, "");
+  const isFqdn = normalizedHost.includes(".");
+
   const pinnedAddresses = [];
   for (const entry of addresses) {
     const rawAddr = String(entry?.address ?? "").trim();
-    if (!rawAddr || isBlockedIpAddress(rawAddr)) {
+    const tunFakeIpAllowed = Boolean(allowTunFakeIp && isFqdn && rawAddr && isTunFakeIpAddress(rawAddr));
+    if (!rawAddr || (!tunFakeIpAllowed && isBlockedIpAddress(rawAddr))) {
       throw new Error(`Blocked private or reserved network address: ${hostname} -> ${entry?.address ?? "invalid"}`);
     }
     const normalizedIpv4 = parseIpv4Bytes(rawAddr);

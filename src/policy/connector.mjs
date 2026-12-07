@@ -201,10 +201,10 @@ function normalizeConnectorPolicies(policies) {
 function getConnectorCategoryCandidates(lowerToolName) {
   /** @type {string[]} */
   const candidates = [];
-  if (lowerToolName.startsWith("web_search")) {
-    candidates.push("search", "firecrawl", "browser");
-  } else if (lowerToolName === "web_crawl" || lowerToolName === "web_fetch") {
+  if (lowerToolName === "web_crawl" || lowerToolName === "web_fetch") {
     candidates.push("web-crawler", "browser", "search", "firecrawl");
+  } else if (lowerToolName.startsWith("web_search")) {
+    candidates.push("web-crawler", "search", "firecrawl", "browser");
   } else if (lowerToolName.startsWith("web_")) {
     candidates.push("browser", "search", "firecrawl");
   } else if (
