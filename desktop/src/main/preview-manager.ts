@@ -394,9 +394,13 @@ export class PreviewManager {
 
       const rootPrefix = canonicalRoot.endsWith(path.sep) ? canonicalRoot : `${canonicalRoot}${path.sep}`;
       const rel = decodedPath.replace(/^\/+/, "");
-      let candidate = path.resolve(canonicalRoot, rel);
+      const resolvedTarget = path.resolve(canonicalRoot, rel);
+      let candidate =
+        resolvedTarget === canonicalRoot
+          ? path.join(canonicalRoot, "index.html")
+          : resolvedTarget;
       if (
-        (candidate !== canonicalRoot && !candidate.startsWith(rootPrefix)) ||
+        !candidate.startsWith(rootPrefix) ||
         !isPathInsideDir(canonicalRoot, candidate)
       ) {
         sendPlainError(res, 403, "Forbidden");
