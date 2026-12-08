@@ -351,9 +351,6 @@ pub fn resolve_sandboxed_path_allow_missing(
 
 /// Check whether metadata represents a symlink or Windows reparse point (including NTFS junctions).
 pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -362,7 +359,7 @@ pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Remove a file, symlink, Windows directory symlink/junction, or directory
