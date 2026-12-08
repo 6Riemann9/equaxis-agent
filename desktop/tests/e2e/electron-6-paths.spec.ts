@@ -289,6 +289,7 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       expect(fs.existsSync(path.join(expectedWtDir, "wt-uncommitted.ts"))).toBe(true);
 
       // 通过侧栏会话操作菜单触发归档退出 -> 弹出 WorktreeExitModal
+      await window.getByTestId(`session-row-${sessionId}`).hover();
       await window.getByTestId(`session-more-btn-${sessionId}`).click();
       await window
         .getByTestId("session-row-menu")
@@ -324,6 +325,7 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       const { window, pageErrors } = ctx;
       const sessionId = await createSessionFromSidebar(window);
 
+      await window.getByTestId(`session-row-${sessionId}`).hover();
       await window.getByTestId(`session-more-btn-${sessionId}`).click();
       await window.getByTestId("row-menu-teleport-btn").click();
 

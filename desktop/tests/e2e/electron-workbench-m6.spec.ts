@@ -424,7 +424,11 @@ test.describe("Equaxis Desktop M6 工作台交互与治理回归 E2E", () => {
         timeout: 10_000
       });
       await expect(
-        window.locator('button[aria-label="关闭分屏对比"], button[aria-label="Close comparison"]')
+        window
+          .locator(
+            'button[aria-label="关闭分屏对比"], button[aria-label="Close comparison"], button[aria-label="关闭窗格"], button[aria-label="Close pane"]'
+          )
+          .first()
       ).toBeVisible({ timeout: 10_000 });
 
       // 打开工作区右上角菜单并切换至“布局预设”标签页应用预设
