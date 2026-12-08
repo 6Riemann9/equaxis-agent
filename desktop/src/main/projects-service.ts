@@ -1072,7 +1072,7 @@ export function reassignSessionFileSafe(params: {
           try {
             fsApi.unlinkSync(destPath);
           } catch {
-            // best-effort rollback to avoid leaving duplicate session files
+            // catch-ok: 回滚删除目标文件仅尽力而为，保留并抛出原始 unlinkErr 避免掩盖主错误
           }
         }
         throw unlinkErr;
@@ -1083,7 +1083,7 @@ export function reassignSessionFileSafe(params: {
       try {
         fsApi.unlinkSync(tmpPath);
       } catch {
-        // ignore cleanup error
+        // catch-ok: 清理临时迁移文件失败仅作收尾忽略，避免覆盖主流程结果或抛出次要异常
       }
     }
   }
