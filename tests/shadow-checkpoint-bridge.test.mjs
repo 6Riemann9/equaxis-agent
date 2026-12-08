@@ -222,3 +222,61 @@ test("NativeClient 桥接适配器支持 mock 代理与二进制缺失自动降�
   const fallbackSnap = await createTurnCheckpoint({ cwd: ws, label: "nc-fallback" }, { nativeClient: unavailableNc });
   assert.equal(fallbackSnap.backend, "workspace-guard");
 });
+
+test("shadow-git 为空时合并并优先路由 .pi/runtime/checkpoints/chk_* 工具链降级快照", async (t) => {
+  const ws = makeTempDir(t, "equaxis-shadow-merged-");
+  const srcDir = path.join(ws, "src");
+  fs.mkdirSync(srcDir, { recursive: true });
+  const mathFile = path.join(srcDir, "math.mjs");
+  fs.writeFileSync(mathFile, "export const v = 1;\n", "utf8");
+
+  const unavailableNc = {
+    getBinaryResolution: () => ({ path: null, candidates: [] }),
+    isRunning: () => false
+  };
+  const created = await createTurnCheckpoint(
+    { cwd: ws, id: "chk_tool_1", label: "edit src/math.mjs", files: ["src/math.mjs"] },
+    { nativeClient: unavailableNc }
+  );
+  assert.equal(created.id, "chk_tool_1");
+
+  fs.writeFileSync(mathFile, "export const v = 2;\nexport const w = 3;\n", "utf8");
+
+  const mockNcWithEmptyShadow = {
+    async checkpointList() {
+      return { checkpoints: [], shadowDir: "/s.git", elapsedMs: 1 };
+    },
+    async checkpointDiff() {
+      throw new Error("should not call shadow-git checkpointDiff for workspace-guard chk_tool_1");
+    },
+    async checkpointRestore() {
+      throw new Error("should not call shadow-git checkpointRestore for workspace-guard chk_tool_1");
+    }
+  };
+
+  const listed = await listTurnCheckpoints({ cwd: ws }, { nativeClient: mockNcWithEmptyShadow });
+  assert.equal(listed.backend, "workspace-guard");
+  assert.equal(listed.checkpoints.length, 1);
+  assert.equal(listed.checkpoints[0].id, "chk_tool_1");
+
+  const diffRes = await diffTurnCheckpoint({ cwd: ws, from: "chk_tool_1" }, { nativeClient: mockNcWithEmptyShadow });
+  assert.equal(diffRes.backend, "workspace-guard");
+  assert.ok(diffRes.files.some((f) => f.path === "src/math.mjs" && f.status === "modified"));
+  assert.match(diffRes.unifiedDiff, /w = 3/);
+
+  const dryRes = await restoreTurnCheckpoint(
+    { cwd: ws, id: "chk_tool_1", dryRun: true },
+    { nativeClient: mockNcWithEmptyShadow }
+  );
+  assert.equal(dryRes.backend, "workspace-guard");
+  assert.equal(dryRes.dryRun, true);
+  assert.ok(dryRes.restoredFiles.includes("src/math.mjs"));
+
+  const restored = await restoreTurnCheckpoint(
+    { cwd: ws, id: "chk_tool_1", dryRun: false },
+    { nativeClient: mockNcWithEmptyShadow }
+  );
+  assert.equal(restored.backend, "workspace-guard");
+  assert.equal(restored.ok, true);
+  assert.equal(fs.readFileSync(mathFile, "utf8"), "export const v = 1;\n");
+});

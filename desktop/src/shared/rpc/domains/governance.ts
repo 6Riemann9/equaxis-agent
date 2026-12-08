@@ -79,7 +79,7 @@ export interface GovernanceRpcSchema {
     result: ApprovalItem[];
   };
   approvalsResolve: {
-    params: { cwd: string; id: string; decision: ApprovalDecision; sessionId?: string };
+    params: { cwd: string; id: string; decision: ApprovalDecision; sessionId?: string; responseValue?: string };
     result: { ok: boolean; rememberedRule?: SessionApprovalRuleItem };
   };
   sessionApprovalRulesList: {

@@ -4,6 +4,7 @@ import type { ExecutionEnv, SessionMetaOverride } from "../../shared/protocol.js
 import { atomicWriteJsonFile, readJsonObjectSafe } from "./shared.js";
 
 const VALID_EXECUTION_ENVS = new Set<ExecutionEnv>(["local", "cloud", "ssh"]);
+const VALID_SESSION_MODES = new Set<"chat" | "code">(["chat", "code"]);
 
 export interface PersistedUiStateDoc {
   version: number;
@@ -13,6 +14,21 @@ export interface PersistedUiStateDoc {
 
 export function defaultUiStatePath(): string {
   return path.join(os.homedir(), ".equaxis", "desktop-ui-state.json");
+}
+
+function sanitizePinnedMessageIds(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 200) break;
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 function sanitizeSessionMetaEntry(raw: unknown): SessionMetaOverride | null {
@@ -34,6 +50,13 @@ function sanitizeSessionMetaEntry(raw: unknown): SessionMetaOverride | null {
   }
   if (typeof rec.sshHost === "string" && rec.sshHost.trim().length > 0) {
     out.sshHost = rec.sshHost.trim();
+  }
+  if (typeof rec.mode === "string" && VALID_SESSION_MODES.has(rec.mode as "chat" | "code")) {
+    out.mode = rec.mode as "chat" | "code";
+  }
+  const pinnedMessageIds = sanitizePinnedMessageIds(rec.pinnedMessageIds);
+  if (pinnedMessageIds) {
+    out.pinnedMessageIds = pinnedMessageIds;
   }
 
   return Object.keys(out).length > 0 ? out : null;
@@ -153,6 +176,30 @@ export function updateSessionMeta(
         current.sshHost = trimmed;
       } else {
         delete current.sshHost;
+      }
+    }
+  }
+
+  if ("mode" in patch) {
+    if (patch.mode === null || patch.mode === "") {
+      delete current.mode;
+    } else if (typeof patch.mode === "string") {
+      if (!VALID_SESSION_MODES.has(patch.mode as "chat" | "code")) {
+        throw new Error(`Invalid session mode: "${patch.mode}"`);
+      }
+      current.mode = patch.mode as "chat" | "code";
+    }
+  }
+
+  if ("pinnedMessageIds" in patch) {
+    if (patch.pinnedMessageIds === null) {
+      delete current.pinnedMessageIds;
+    } else {
+      const cleaned = sanitizePinnedMessageIds(patch.pinnedMessageIds);
+      if (cleaned) {
+        current.pinnedMessageIds = cleaned;
+      } else {
+        delete current.pinnedMessageIds;
       }
     }
   }

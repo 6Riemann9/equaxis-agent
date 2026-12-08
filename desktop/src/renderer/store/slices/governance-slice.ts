@@ -446,7 +446,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     });
   },
 
-  resolveApproval: async (id, decision) => {
+  resolveApproval: async (id, decision, responseValue) => {
     const cwd = get().cwd;
     if (!cwd) return;
     const sessionId = get().activeSessionId ?? undefined;
@@ -454,7 +454,8 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
       cwd,
       id,
       decision,
-      ...(sessionId ? { sessionId } : {})
+      ...(sessionId ? { sessionId } : {}),
+      ...(responseValue !== undefined ? { responseValue } : {})
     });
     await get().refreshGovernance(cwd);
   },

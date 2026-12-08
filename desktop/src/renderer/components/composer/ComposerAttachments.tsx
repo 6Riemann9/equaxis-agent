@@ -1,5 +1,5 @@
 import React from "react";
-import { FileText, Folder, Paperclip, X } from "lucide-react";
+import { FileText, Folder, Paperclip, Quote, X } from "lucide-react";
 import type { ChatMessageAttachment, InlineReviewComment } from "@shared/protocol";
 import { type ComposerAttachment, formatByteSize } from "../../lib/composer-attachments";
 import { type Locale, useT } from "../../lib/i18n";
@@ -21,7 +21,7 @@ export interface ComposerAttachmentStripProps {
   onClearReviewComments: () => void;
 }
 
-/** 输入框顶部待发送附件与代码评审批注条 */
+/** 输入框顶部待发送附件、结构化引用与代码评审批注条 */
 export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = ({
   attachments,
   activeComments,
@@ -31,16 +31,62 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
   onClearReviewComments
 }) => {
   const t = useT(locale);
-  if (attachments.length === 0 && activeComments.length === 0) return null;
+  const stripAttachments = attachments.filter(
+    (att) => att.kind !== "command" && att.kind !== "mention"
+  );
+  if (stripAttachments.length === 0 && activeComments.length === 0) return null;
+
+  const quoteAttachments = stripAttachments.filter(
+    (att): att is Extract<ComposerAttachment, { kind: "quote" }> => att.kind === "quote"
+  );
+  const mediaAndFileAttachments = stripAttachments.filter((att) => att.kind !== "quote");
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-3 py-2">
-      {attachments.map((att) =>
+    <div className="flex min-w-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-3 py-2">
+      {quoteAttachments.map((att) => {
+        const lineCount = att.content.split("\n").length;
+        return (
+          <div
+            key={att.id}
+            data-testid="composer-quote-card"
+            title={att.content}
+            className="flex w-full min-w-0 max-w-full items-start justify-between gap-2 rounded-lg border-l-2 border-[var(--accent-primary)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)]"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="mb-0.5 flex items-center gap-1.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                <Quote className="h-3 w-3 shrink-0" />
+                <span>{t("ccs.chat.quoteLabel")}</span>
+                {lineCount > 1 && (
+                  <span className="font-normal text-[var(--text-muted)]">
+                    · {t("ccs.chat.quoteLines", { count: lineCount })}
+                  </span>
+                )}
+              </div>
+              <div className="line-clamp-2 whitespace-pre-wrap break-words text-[var(--text-secondary)]">
+                {att.content}
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="composer-quote-remove-btn"
+              aria-label={t("a11y.removeQuote")}
+              title={t("a11y.removeQuote")}
+              onClick={() => onRemoveAttachment(att.id)}
+              className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        );
+      })}
+
+      {mediaAndFileAttachments.map((att) =>
         att.kind === "image" ? (
           <div
             key={att.id}
             data-testid="composer-attachment-chip"
-            className="inline-flex max-w-[200px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 pl-1 pr-1.5 text-[11px] text-[var(--text-primary)]"
+            className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 pl-1 pr-1.5 text-[11px] text-[var(--text-primary)]"
+            style={{ maxWidth: "min(100%, 200px)" }}
           >
             <img
               src={att.previewUrl}
@@ -52,7 +98,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
               type="button"
               aria-label={t("a11y.removeImage", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
-              className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="shrink-0 rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <X className="h-3 w-3" />
             </button>
@@ -62,7 +108,8 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
             key={att.id}
             data-testid="composer-attachment-chip"
             title={att.path}
-            className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
+            className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
+            style={{ maxWidth: "min(100%, 220px)" }}
           >
             <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
             <span className="truncate font-medium">{att.name}</span>
@@ -70,7 +117,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
               type="button"
               aria-label={t("a11y.removeFolder", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
-              className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="shrink-0 rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <X className="h-3 w-3" />
             </button>
@@ -80,7 +127,8 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
             key={att.id}
             data-testid="composer-attachment-chip"
             title={att.path}
-            className="inline-flex max-w-[280px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
+            className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
+            style={{ maxWidth: "min(100%, 280px)" }}
           >
             <Paperclip className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
             <span className="truncate font-medium">{att.name}</span>
@@ -94,7 +142,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
               type="button"
               aria-label={t("a11y.removeFileRef", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
-              className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="shrink-0 rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <X className="h-3 w-3" />
             </button>
@@ -104,7 +152,8 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
             key={att.id}
             data-testid="composer-attachment-chip"
             title={att.path ?? att.name}
-            className="inline-flex max-w-[240px] items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
+            className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
+            style={{ maxWidth: "min(100%, 240px)" }}
           >
             <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
             <span className="truncate font-medium">{att.name}</span>
@@ -115,7 +164,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
               type="button"
               aria-label={t("a11y.removeAttachment", { name: att.name })}
               onClick={() => onRemoveAttachment(att.id)}
-              className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="shrink-0 rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <X className="h-3 w-3" />
             </button>
@@ -127,17 +176,18 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
         <span
           key={rc.id}
           title={rc.body}
-          className="inline-flex max-w-[240px] items-center gap-1 rounded-lg border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
+          className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-lg border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
+          style={{ maxWidth: "min(100%, 240px)" }}
         >
-          <span className="truncate font-mono text-[10.5px] text-[var(--accent-primary)]">
+          <span className="min-w-0 truncate font-mono text-[10.5px] text-[var(--accent-primary)]">
             {rc.filePath}:{rc.line}
           </span>
-          <span className="truncate text-[var(--text-secondary)]">{rc.body}</span>
+          <span className="min-w-0 truncate text-[var(--text-secondary)]">{rc.body}</span>
           <button
             type="button"
             aria-label={t("a11y.removeReviewComment", { target: `${rc.filePath}:${rc.line}` })}
             onClick={() => onRemoveReviewComment(rc.id)}
-            className="ml-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            className="ml-0.5 shrink-0 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
           >
             <X className="h-3 w-3" />
           </button>
@@ -157,17 +207,18 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
   );
 };
 
-/** 历史消息气泡内展示已发送附件列表 */
+/** 历史消息气泡内展示已发送附件列表（引用附件由 UserMessageContent 独立卡片渲染） */
 export const MessageAttachmentsList: React.FC<{
   attachments?: ChatMessageAttachment[];
 }> = ({ attachments }) => {
   const locale = useDesktopStore((s) => s.locale);
   const t = useT(locale);
-  if (!attachments || attachments.length === 0) return null;
+  const displayItems = attachments?.filter((att) => att.kind !== "quote") ?? [];
+  if (displayItems.length === 0) return null;
 
   return (
     <div className="mt-2 flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)] pt-2">
-      {attachments.map((att, idx) =>
+      {displayItems.map((att, idx) =>
         att.kind === "image" && att.previewUrl ? (
           <SharedAttachmentImageButton
             key={`${att.name}-${idx}`}

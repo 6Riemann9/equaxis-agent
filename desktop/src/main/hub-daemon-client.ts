@@ -7,6 +7,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type {
   AgentStreamEvent,
+  ApprovalDecision,
   ApprovalItem,
   PermissionMode
 } from "../shared/protocol.js";
@@ -698,8 +699,9 @@ export class HubDaemonClient {
 
   async resolveApproval(params: {
     approvalId: string;
-    decision: "approve" | "deny";
+    decision: ApprovalDecision;
     sessionId?: string;
+    responseValue?: string;
   }): Promise<{ ok: boolean; resolved?: boolean; sessionId?: string }> {
     return await this.requestAuthenticated("POST", "/approvals/resolve", params);
   }
@@ -884,21 +886,40 @@ export class HubDaemonBackend implements AgentBackend {
       const aid = String(item.id || item.approvalId || "");
       if (!aid) continue;
       nextIds.add(aid);
-      if (!this.pendingApprovals.has(aid)) {
-        const normalized: ApprovalItem = {
-          id: aid,
-          toolName: item.toolName,
-          summary: item.summary,
-          risk: item.risk,
-          createdAt: item.createdAt,
-          status: item.status
-        };
+      const normalized: ApprovalItem = {
+        id: aid,
+        toolName: item.toolName,
+        summary: item.summary,
+        risk: item.risk,
+        createdAt: item.createdAt,
+        status: item.status,
+        ...(item.interactionKind ? { interactionKind: item.interactionKind } : {}),
+        ...(item.dialogMethod ? { dialogMethod: item.dialogMethod } : {}),
+        ...(Array.isArray(item.options) ? { options: item.options } : {}),
+        ...(item.placeholder ? { placeholder: item.placeholder } : {}),
+        ...(item.reason ? { reason: item.reason } : {}),
+        ...(item.ruleId ? { ruleId: item.ruleId } : {}),
+        ...(item.allowHint ? { allowHint: item.allowHint } : {}),
+        ...(item.signature ? { signature: item.signature } : {}),
+        ...(item.timeoutMs !== undefined ? { timeoutMs: item.timeoutMs } : {}),
+        ...(item.isEscalation !== undefined ? { isEscalation: item.isEscalation } : {}),
+        ...(item.rememberForSession !== undefined
+          ? { rememberForSession: item.rememberForSession }
+          : {})
+      };
+      const existing = this.pendingApprovals.get(aid);
+      if (!existing) {
         this.pendingApprovals.set(aid, normalized);
         this.emit({
           sessionId: this.sessionId,
           type: "approval_requested",
           approval: normalized
         });
+      } else if (
+        (!existing.options && normalized.options) ||
+        (!existing.interactionKind && normalized.interactionKind)
+      ) {
+        this.pendingApprovals.set(aid, normalized);
       }
     }
     for (const existingId of [...this.pendingApprovals.keys()]) {
@@ -1264,16 +1285,19 @@ export class HubDaemonBackend implements AgentBackend {
 
   async resolveApprovalRemote(
     approvalId: string,
-    decision: "approve" | "deny"
+    decision: ApprovalDecision,
+    responseValue?: string
   ): Promise<boolean> {
     if (!this.sessionId) return false;
     try {
       await this.client.resolveApproval({
         approvalId,
         decision,
-        sessionId: this.sessionId
+        sessionId: this.sessionId,
+        ...(responseValue !== undefined ? { responseValue } : {})
       });
       this.pendingApprovals.delete(approvalId);
+      this.wakePoll();
       await this.pollOnce().catch(() => {});
       return true;
     } catch (err) {
@@ -1284,11 +1308,16 @@ export class HubDaemonBackend implements AgentBackend {
     }
   }
 
-  resolveApprovalDialog(approvalId: string, decision: "approve" | "deny"): boolean {
+  resolveApprovalDialog(
+    approvalId: string,
+    decision: ApprovalDecision,
+    responseValue?: string
+  ): boolean {
     const known = this.pendingApprovals.has(approvalId);
     if (!known && !this.alive) return false;
     this.pendingApprovals.delete(approvalId);
-    void this.resolveApprovalRemote(approvalId, decision).catch(() => {});
+    this.wakePoll();
+    void this.resolveApprovalRemote(approvalId, decision, responseValue).catch(() => {});
     return true;
   }
 

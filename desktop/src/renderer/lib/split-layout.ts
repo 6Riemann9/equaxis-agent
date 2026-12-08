@@ -52,6 +52,34 @@ const CANONICAL_PANE_ORDER: readonly WorkspacePaneId[] = [
   "swarm"
 ];
 
+export const SESSION_PANE_PREFIX = "session:";
+
+export function isSessionPaneId(pane: string): pane is `session:${string}` {
+  return pane.startsWith(SESSION_PANE_PREFIX) && pane.length > SESSION_PANE_PREFIX.length;
+}
+
+export function makeSessionPaneId(sessionId: string): WorkspacePaneId {
+  return `${SESSION_PANE_PREFIX}${sessionId}` as WorkspacePaneId;
+}
+
+export function extractSessionPaneId(pane: WorkspacePaneId): string | null {
+  return isSessionPaneId(pane) ? pane.slice(SESSION_PANE_PREFIX.length) : null;
+}
+
+export function isValidWorkspacePane(pane: string): pane is WorkspacePaneId {
+  return VALID_PANES.has(pane) || isSessionPaneId(pane);
+}
+
+export function collectOpenSessionIds(root: SplitLayoutNode | null | undefined): string[] {
+  if (!root) return [];
+  const out: string[] = [];
+  for (const pane of collectPanes(root)) {
+    const sid = extractSessionPaneId(pane);
+    if (sid) out.push(sid);
+  }
+  return out;
+}
+
 export function clampRatio(ratio: number, min = 0.12, max = 0.88): number {
   if (typeof ratio !== "number" || !Number.isFinite(ratio)) return 0.5;
   const clamped = Math.min(max, Math.max(min, ratio));
@@ -338,19 +366,130 @@ export function toggleParentSplitDirection(
 export function resetPaneLayout(openPanes: WorkspacePaneId[]): SplitLayoutNode {
   const unique: WorkspacePaneId[] = [];
   for (const pane of openPanes) {
-    if (VALID_PANES.has(pane) && !unique.includes(pane)) {
+    if (isValidWorkspacePane(pane) && !unique.includes(pane)) {
       unique.push(pane);
     }
   }
   if (unique.length === 0) {
     return createDefaultLayout();
   }
-  unique.sort((a, b) => CANONICAL_PANE_ORDER.indexOf(a) - CANONICAL_PANE_ORDER.indexOf(b));
+  const rank = (p: WorkspacePaneId): number => {
+    const idx = CANONICAL_PANE_ORDER.indexOf(p);
+    return idx === -1 ? 0.5 : idx;
+  };
+  unique.sort((a, b) => rank(a) - rank(b));
   let layout: SplitLayoutNode = createLeaf(unique[0]);
   for (let i = 1; i < unique.length; i += 1) {
     layout = insertPane(layout, unique[i]);
   }
   return layout;
+}
+
+/** 将窗格插入（或若已存在则移动）到指定目标窗格与停靠方位，支持任意数量会话窗格平铺 */
+export function insertPaneAtZone(
+  root: SplitLayoutNode,
+  pane: WorkspacePaneId,
+  targetPane: WorkspacePaneId | null,
+  zone: PaneDropZone
+): SplitLayoutNode {
+  if (containsPane(root, pane)) {
+    return movePane(root, pane, targetPane, zone);
+  }
+
+  const incomingLeaf = createLeaf(pane);
+
+  if (zone === "center") {
+    if (targetPane && containsPane(root, targetPane)) {
+      return replaceLeaf(root, targetPane, incomingLeaf);
+    }
+    return root.type === "leaf" ? incomingLeaf : root;
+  }
+
+  switch (zone) {
+    case "root-left":
+      return createSplit("horizontal", 0.5, incomingLeaf, root);
+    case "root-right":
+      return createSplit("horizontal", 0.5, root, incomingLeaf);
+    case "root-top":
+      return createSplit("vertical", 0.5, incomingLeaf, root);
+    case "root-bottom":
+      return createSplit("vertical", 0.5, root, incomingLeaf);
+  }
+
+  const effTarget =
+    targetPane && containsPane(root, targetPane)
+      ? targetPane
+      : root.type === "leaf"
+        ? root.pane
+        : null;
+
+  if (!effTarget) {
+    return createSplit(
+      zone === "top" || zone === "bottom" ? "vertical" : "horizontal",
+      0.5,
+      zone === "left" || zone === "top" ? incomingLeaf : root,
+      zone === "left" || zone === "top" ? root : incomingLeaf
+    );
+  }
+
+  const targetLeaf = createLeaf(effTarget);
+  let replacement: SplitLayoutNode;
+  switch (zone) {
+    case "left":
+      replacement = createSplit("horizontal", 0.5, incomingLeaf, targetLeaf);
+      break;
+    case "right":
+      replacement = createSplit("horizontal", 0.5, targetLeaf, incomingLeaf);
+      break;
+    case "top":
+      replacement = createSplit("vertical", 0.5, incomingLeaf, targetLeaf);
+      break;
+    case "bottom":
+      replacement = createSplit("vertical", 0.5, targetLeaf, incomingLeaf);
+      break;
+  }
+  return replaceLeaf(root, effTarget, replacement);
+}
+
+/** 切换主会话焦点时将原主槽位与已打开的分屏会话槽位原地互换，保证画面各框体位置不变且不重复 */
+export function swapSessionLeafWithPrimary(
+  root: SplitLayoutNode,
+  nextActiveSessionId: string,
+  prevActiveSessionId: string | null
+): SplitLayoutNode {
+  const nextLeafPane = makeSessionPaneId(nextActiveSessionId);
+  if (!containsPane(root, nextLeafPane)) {
+    return root;
+  }
+  const hasPrimary = containsPane(root, "chat");
+  const canMovePrevToLeaf = Boolean(
+    hasPrimary &&
+      prevActiveSessionId &&
+      prevActiveSessionId !== nextActiveSessionId &&
+      !containsPane(root, makeSessionPaneId(prevActiveSessionId))
+  );
+  const replacementForPrimary =
+    canMovePrevToLeaf && prevActiveSessionId
+      ? createLeaf(makeSessionPaneId(prevActiveSessionId))
+      : null;
+
+  const mapNode = (node: SplitLayoutNode): SplitLayoutNode => {
+    if (node.type === "leaf") {
+      if (node.pane === nextLeafPane) return createLeaf("chat");
+      if (node.pane === "chat" && replacementForPrimary) return replacementForPrimary;
+      return node;
+    }
+    const nextFirst = mapNode(node.first);
+    const nextSecond = mapNode(node.second);
+    if (nextFirst === node.first && nextSecond === node.second) return node;
+    return createSplit(node.direction, node.ratio, nextFirst, nextSecond);
+  };
+
+  if (hasPrimary && !replacementForPrimary) {
+    const withoutDup = removeLeaf(root, nextLeafPane);
+    return withoutDup ?? createDefaultLayout();
+  }
+  return mapNode(root);
 }
 
 export function validateAndNormalizeLayout(raw: unknown): SplitLayoutNode {
@@ -363,10 +502,10 @@ export function validateAndNormalizeLayout(raw: unknown): SplitLayoutNode {
     const rec = node as Record<string, unknown>;
     if (rec.type === "leaf") {
       const pane = rec.pane;
-      if (typeof pane !== "string" || !VALID_PANES.has(pane)) {
+      if (typeof pane !== "string" || !isValidWorkspacePane(pane)) {
         return null;
       }
-      const typedPane = pane as WorkspacePaneId;
+      const typedPane = pane;
       if (seen.has(typedPane)) {
         return null;
       }

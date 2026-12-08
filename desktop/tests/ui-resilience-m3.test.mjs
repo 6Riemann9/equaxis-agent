@@ -1109,7 +1109,7 @@ test("D7: diff-limits 常量、超过 400 行自动折叠判定与 buildLimitedD
 });
 
 test("D7: ChangesPane 对超过 400 行的 Diff 文件默认折叠，小文件正常展开；ChatModeView 接入 useVirtualizer 并正常 SSR 渲染", async () => {
-  const { useDesktopStore, ChangesPane, ChatModeView } = await loadUiBundle();
+  const { useDesktopStore, ChangesPane, ChatModeView, executeComposerSubmit } = await loadUiBundle();
 
   useDesktopStore.setState({
     locale: "zh",
@@ -1226,6 +1226,167 @@ test("D7: ChangesPane 对超过 400 行的 Diff 文件默认折叠，小文件�
   });
   const chatHtml = renderToStaticMarkup(React.createElement(ChatModeView));
   assert.ok(chatHtml.includes('data-testid="chat-mode-scroll"'));
+
+  // 验证 ChatModeView 在有消息态与空态下开启 splitSessionId 均渲染右侧对照面板
+  useDesktopStore.setState({
+    topMode: "chat",
+    activeSessionId: "s-chat-1",
+    splitSessionId: "s-chat-2",
+    sessions: [
+      {
+        id: "s-chat-1",
+        path: "s-chat-1.jsonl",
+        cwd: "D:\\repo",
+        name: "Chat 1",
+        createdAt: "2026-12-05T10:00:00.000Z",
+        updatedAt: "2026-12-05T10:00:00.000Z",
+        messageCount: 1,
+        firstMessage: "hi",
+        isRunning: false,
+        permissionMode: "default"
+      },
+      {
+        id: "s-chat-2",
+        path: "s-chat-2.jsonl",
+        cwd: "D:\\repo",
+        name: "Chat 2",
+        createdAt: "2026-12-05T10:01:00.000Z",
+        updatedAt: "2026-12-05T10:01:00.000Z",
+        messageCount: 1,
+        firstMessage: "compare",
+        isRunning: false,
+        permissionMode: "default"
+      }
+    ],
+    messagesBySession: {
+      "s-chat-1": [{ id: "m1", role: "user", text: "hi", timestamp: 1 }],
+      "s-chat-2": [{ id: "m2", role: "user", text: "右边对照内容", timestamp: 2 }]
+    }
+  });
+  const streamSplitHtml = renderToStaticMarkup(React.createElement(ChatModeView));
+  assert.ok(streamSplitHtml.includes('data-testid="chat-mode-split-compare"'));
+  assert.ok(streamSplitHtml.includes("对比会话"));
+  assert.ok(streamSplitHtml.includes("Chat 2"));
+  assert.ok(streamSplitHtml.includes('aria-label="关闭分屏对比"'));
+  assert.equal(
+    streamSplitHtml.split('data-testid="composer-textarea"').length - 1,
+    2,
+    "开启分屏对比后左右两个对话窗口都应直接拥有可发送输入框，不能设成只读"
+  );
+
+  useDesktopStore.setState({
+    splitCompareSide: "top",
+    messagesBySession: {
+      "s-chat-1": [],
+      "s-chat-2": [{ id: "m2", role: "user", text: "右边对照内容", timestamp: 2 }]
+    }
+  });
+  const emptySplitHtml = renderToStaticMarkup(React.createElement(ChatModeView));
+  assert.ok(emptySplitHtml.includes('data-testid="chat-mode-split-compare"'));
+  assert.ok(emptySplitHtml.includes("Chat 2"));
+  assert.ok(emptySplitHtml.includes("flex-col"));
+  assert.equal(
+    emptySplitHtml.split('data-testid="composer-textarea"').length - 1,
+    2,
+    "欢迎态开启分屏对比也应各自显示独立输入框"
+  );
+
+  // 验证 Chat 模式多会话平铺树同时渲染 3 个独立会话窗格
+  useDesktopStore.setState({
+    topMode: "chat",
+    activeSessionId: "s-chat-1",
+    splitSessionId: null,
+    splitCompareSide: "right",
+    chatMaximizedPane: null,
+    chatPaneLayout: {
+      type: "split",
+      id: "split:horizontal:chat__session:s-chat-2+session:s-chat-3",
+      direction: "horizontal",
+      ratio: 0.5,
+      first: { type: "leaf", id: "leaf:chat", pane: "chat" },
+      second: {
+        type: "split",
+        id: "split:vertical:session:s-chat-2__session:s-chat-3",
+        direction: "vertical",
+        ratio: 0.5,
+        first: { type: "leaf", id: "leaf:session:s-chat-2", pane: "session:s-chat-2" },
+        second: { type: "leaf", id: "leaf:session:s-chat-3", pane: "session:s-chat-3" }
+      }
+    },
+    sessions: [
+      ...useDesktopStore.getState().sessions,
+      {
+        id: "s-chat-3",
+        path: "s-chat-3.jsonl",
+        cwd: "D:\\repo",
+        name: "Chat 3",
+        createdAt: "2026-12-05T10:02:00.000Z",
+        updatedAt: "2026-12-05T10:02:00.000Z",
+        messageCount: 0,
+        firstMessage: "third",
+        isRunning: false,
+        permissionMode: "default"
+      }
+    ]
+  });
+  const chatMultiHtml = renderToStaticMarkup(React.createElement(ChatModeView));
+  assert.ok(chatMultiHtml.includes('data-testid="chat-multi-split-root"'));
+  assert.ok(chatMultiHtml.includes('data-testid="chat-split-leaf-chat"'));
+  assert.ok(chatMultiHtml.includes('data-testid="chat-split-leaf-session:s-chat-2"'));
+  assert.ok(chatMultiHtml.includes('data-testid="chat-split-leaf-session:s-chat-3"'));
+  assert.ok(chatMultiHtml.includes("Chat 3"));
+  assert.equal(
+    chatMultiHtml.split('data-testid="composer-textarea"').length - 1,
+    3,
+    "3 个并存对话窗格必须同时渲染 3 个等高对齐的独立输入框，无需先点击激活"
+  );
+  assert.equal(chatMultiHtml.includes("tile-activate-session-"), false);
+
+  // 验证按 sessionId 隔离的草稿与定向直发（不污染主会话草稿）
+  useDesktopStore.setState({
+    activeSessionId: "s-chat-1",
+    composerDraft: "main-draft",
+    composerDraftsBySession: { "s-chat-1": "main-draft" }
+  });
+  useDesktopStore.getState().setComposerDraft("hello-tile-2", "s-chat-2");
+  assert.equal(useDesktopStore.getState().composerDraft, "main-draft");
+  assert.equal(useDesktopStore.getState().composerDraftsBySession["s-chat-2"], "hello-tile-2");
+
+  const recordedSends = [];
+  const submitTargetOk = await executeComposerSubmit({
+    mode: "code",
+    locale: "zh",
+    activeSessionId: "s-chat-2",
+    targetSessionId: "s-chat-2",
+    activeMessagesCount: 1,
+    composerDraft: "direct message",
+    attachments: [],
+    reviewCommentsCount: 0,
+    setComposerDraft: (val) => useDesktopStore.getState().setComposerDraft(val, "s-chat-2"),
+    setAttachments: (upd) => useDesktopStore.getState().setComposerAttachments(upd, "s-chat-2"),
+    setAttachmentErrors: () => {},
+    setSubmitError: () => {},
+    closeMenus: () => {},
+    sendPrompt: async (text, _comments, opts) => {
+      recordedSends.push({ text, opts });
+      return true;
+    },
+    compactSession: async () => true,
+    setPermissionMode: async () => {}
+  });
+  assert.equal(submitTargetOk, true);
+  assert.equal(recordedSends.length, 1);
+  assert.equal(recordedSends[0]?.text, "direct message");
+  assert.equal(recordedSends[0]?.opts?.targetSessionId, "s-chat-2");
+
+  useDesktopStore.setState({
+    composerDraft: "",
+    composerDraftsBySession: {},
+    splitCompareSide: "right",
+    splitSessionId: null,
+    chatPaneLayout: { type: "leaf", id: "leaf:chat", pane: "chat" },
+    chatMaximizedPane: null
+  });
 });
 
 // =====================================================================

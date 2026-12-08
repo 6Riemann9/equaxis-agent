@@ -589,6 +589,8 @@ test("ProjectGroupMenu 与 SessionRowMenus 可正常编译渲染并保留全部�
       })
     );
     assert.ok(viewMenuHtml.includes('data-testid="session-view-menu"'));
+    assert.ok(viewMenuHtml.includes('data-testid="view-menu-group-trigger"'));
+    assert.ok(viewMenuHtml.includes('data-testid="view-menu-archived-switch"'));
 
     const rowMenuHtml = renderToStaticMarkup(
       React.createElement(SessionRowActionMenu, {
@@ -689,4 +691,127 @@ test("isInternalWorktreePath 识别并过滤 .pi/runtime/worktrees 等伪项目�
     groups[0].items.map((s) => s.id),
     ["s-main", "s-manual-wt"]
   );
+});
+
+test("partitionPinnedSessions、formatCompactRelativeAge 与多维度分组（repo / environment / status）", async () => {
+  const { sidebarProjects } = await loadLibModules();
+  const {
+    buildSidebarProjectGroups,
+    formatCompactRelativeAge,
+    partitionPinnedSessions
+  } = sidebarProjects;
+
+  const baseNow = Date.parse("2026-12-08T00:00:00.000Z");
+  assert.equal(formatCompactRelativeAge("2026-12-07T23:59:30.000Z", baseNow), "<1m");
+  assert.equal(formatCompactRelativeAge("2026-12-07T23:55:00.000Z", baseNow), "5m");
+  assert.equal(formatCompactRelativeAge("2026-12-07T21:00:00.000Z", baseNow), "3h");
+  assert.equal(formatCompactRelativeAge("2026-12-04T00:00:00.000Z", baseNow), "4d");
+  assert.equal(formatCompactRelativeAge("2024-12-01T00:00:00.000Z", baseNow), "2y");
+
+  const projects = [
+    makeProject({ id: "p-main", name: "equaxis-agent", path: "D:\\code\\equaxis-agent", lastOpenedAt: 3000 }),
+    makeProject({ id: "p-api", name: "gateway-api", path: "D:\\code\\gateway-api", lastOpenedAt: 2000 })
+  ];
+  const sessions = [
+    makeSession({ id: "s-pin", cwd: "D:\\code\\gateway-api", name: "模型网关 ASR", updatedAt: "2026-12-07T10:00:00.000Z" }),
+    makeSession({ id: "s-appr", cwd: "D:\\code\\equaxis-agent", name: "等待审批会话", updatedAt: "2026-12-07T12:00:00.000Z" }),
+    makeSession({
+      id: "s-wt-run",
+      cwd: "D:\\code\\equaxis-agent\\.pi\\runtime\\worktrees\\feat-group",
+      name: "Worktree 运行中",
+      isRunning: true,
+      updatedAt: "2026-12-07T13:00:00.000Z"
+    }),
+    makeSession({
+      id: "s-scratch",
+      cwd: "C:\\Users\\EDY\\.equaxis\\scratch-sessions",
+      name: "临时草稿",
+      updatedAt: "2026-12-07T08:00:00.000Z"
+    }),
+    makeSession({
+      id: "s-arch",
+      cwd: "D:\\code\\gateway-api",
+      name: "已归档旧任务",
+      updatedAt: "2026-12-01T08:00:00.000Z"
+    })
+  ];
+  const sessionMeta = {
+    "s-pin": { pinned: true },
+    "s-arch": { archived: true }
+  };
+
+  const part = partitionPinnedSessions({
+    sessions,
+    sessionMeta,
+    registeredProjects: projects
+  });
+  assert.deepEqual(
+    part.pinnedSessions.map((s) => s.id),
+    ["s-pin"]
+  );
+  assert.equal(part.regularSessions.some((s) => s.id === "s-pin"), false);
+
+  const partSearched = partitionPinnedSessions({
+    sessions,
+    sessionMeta,
+    searchQuery: "gateway-api",
+    registeredProjects: projects
+  });
+  assert.deepEqual(
+    partSearched.pinnedSessions.map((s) => s.id),
+    ["s-pin"]
+  );
+
+  // repo 模式：worktree 并入主仓库，scratch 归入 repo:__no_repo__ 且置后
+  const repoGroups = buildSidebarProjectGroups({
+    registeredProjects: projects,
+    sessions: part.regularSessions,
+    activeCwd: "D:\\code\\equaxis-agent",
+    sessionGroupBy: "repo",
+    isZh: true,
+    sessionMeta
+  });
+  assert.equal(repoGroups[0]?.kind, "repo");
+  assert.equal(repoGroups[0]?.label, "equaxis-agent");
+  assert.deepEqual(
+    repoGroups[0]?.items.map((s) => s.id),
+    ["s-appr", "s-wt-run"]
+  );
+  assert.equal(repoGroups[repoGroups.length - 1]?.key, "repo:__no_repo__");
+  assert.equal(repoGroups[repoGroups.length - 1]?.label, "无 Repo");
+
+  // environment 模式：本地 / Worktree 隔离 / 临时空间
+  const envGroups = buildSidebarProjectGroups({
+    registeredProjects: projects,
+    sessions: part.regularSessions,
+    activeCwd: "D:\\code\\equaxis-agent",
+    sessionGroupBy: "environment",
+    isZh: true,
+    sessionMeta
+  });
+  assert.deepEqual(
+    envGroups.map((g) => g.key),
+    ["env:local", "env:worktree", "env:scratch"]
+  );
+  assert.deepEqual(envGroups[1]?.items.map((s) => s.id), ["s-wt-run"]);
+  assert.deepEqual(envGroups[2]?.items.map((s) => s.id), ["s-scratch"]);
+
+  // status 模式：待审批 > 运行中 > 已归档 > 空闲
+  const statusGroups = buildSidebarProjectGroups({
+    registeredProjects: projects,
+    sessions: part.regularSessions,
+    activeCwd: "D:\\code\\equaxis-agent",
+    sessionGroupBy: "status",
+    isZh: true,
+    sessionMeta,
+    pendingApprovalSessionIds: new Set(["s-appr"])
+  });
+  assert.deepEqual(
+    statusGroups.map((g) => g.key),
+    ["status:approval", "status:running", "status:archived", "status:idle"]
+  );
+  assert.deepEqual(statusGroups[0]?.items.map((s) => s.id), ["s-appr"]);
+  assert.deepEqual(statusGroups[1]?.items.map((s) => s.id), ["s-wt-run"]);
+  assert.deepEqual(statusGroups[2]?.items.map((s) => s.id), ["s-arch"]);
+  assert.deepEqual(statusGroups[3]?.items.map((s) => s.id), ["s-scratch"]);
 });

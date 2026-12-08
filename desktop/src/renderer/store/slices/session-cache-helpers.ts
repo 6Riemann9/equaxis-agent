@@ -1,5 +1,6 @@
 import type { ChatMessage, DesktopSessionInfo } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import { collectOpenSessionIds } from "../../lib/split-layout";
 import {
   computeTrimmedWindowMeta,
   DEFAULT_MAX_MESSAGES_PER_SESSION,
@@ -137,11 +138,16 @@ export function commitBufferedDeltaBatch(
     nextAccessOrder = touchSessionAccess(nextAccessOrder, sid);
   }
 
+  const openExemptIds = [
+    ...collectOpenSessionIds(state.paneLayout),
+    ...collectOpenSessionIds(state.chatPaneLayout)
+  ];
   const pruned = pruneSessionCaches({
     messagesBySession: nextMessagesBySession,
     accessOrder: nextAccessOrder,
     activeSessionId: state.activeSessionId,
     splitSessionId: state.splitSessionId,
+    exemptSessionIds: openExemptIds,
     streamingSessionIds: nextStreamingIds,
     sessions: state.sessions
   });
@@ -233,6 +239,10 @@ export function commitSessionCacheUpdate(params: {
     };
   }
 
+  const openExemptIds = [
+    ...collectOpenSessionIds(params.state.paneLayout),
+    ...collectOpenSessionIds(params.state.chatPaneLayout)
+  ];
   const pruned = pruneSessionCaches({
     messagesBySession: nextMessagesBySession,
     accessOrder: nextAccessOrder,
@@ -240,6 +250,7 @@ export function commitSessionCacheUpdate(params: {
       params.activeSessionId !== undefined ? params.activeSessionId : params.state.activeSessionId,
     splitSessionId:
       params.splitSessionId !== undefined ? params.splitSessionId : params.state.splitSessionId,
+    exemptSessionIds: openExemptIds,
     streamingSessionIds: params.streamingSessionIds ?? params.state.streamingSessionIds,
     sessions: params.sessions ?? params.state.sessions
   });

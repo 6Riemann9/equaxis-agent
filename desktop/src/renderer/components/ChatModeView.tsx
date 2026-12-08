@@ -2,14 +2,19 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertCircle,
-  ArrowDown
+  ArrowDown,
+  Pin,
+  X
 } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { useIsSessionAborting } from "../lib/abort-state";
 import { formatApprovalSystemNoticeText } from "../lib/approval-display";
 import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
+import { appendQuoteAttachment } from "../lib/composer-attachments";
+import { wrapPromptInstruction } from "@shared/prompt-instruction";
 import {
   buildMessageIndexToDisplayIndex,
+  extractCompletedAskUserItems,
   groupMessagesIntoTurnItems,
   type AssistantTurnGroup
 } from "../lib/chat-turn-groups";
@@ -24,12 +29,24 @@ import { useDayPeriod } from "../lib/useDayPeriod";
 import { createFallbackGreetingSeed, getWelcomePlaceholder, pickSessionWelcomeGreeting } from "../lib/welcome-copy";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
+import { collectPanes } from "../lib/split-layout";
 import { ChatMarkdownContent } from "./ChatMarkdownContent";
+import { ChatThreadPane } from "./ChatThreadPane";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
+import { getCleanUserMessageText, UserMessageContent } from "./chat/UserMessageContent";
+import { ChatSplitWorkspace } from "./workspace/ChatSplitWorkspace";
 import { EquaxisMark } from "./EquaxisMark";
+import { SideChatPane } from "./SideChatPane";
 import { UserAvatar } from "./UserAvatar";
+import { AskUserSummaryCard } from "./chat/AskUserSummaryCard";
 import { AssistantTurnWorkFold } from "./chat/AssistantTurnWorkFold";
+import { ChatContextMenu, useChatContextMenu } from "./chat/ChatContextMenu";
 import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
+import {
+  AssistantMessageActionBar,
+  UserMessageActionBar,
+  UserMessageInlineEditor
+} from "./chat/ChatMessageActionBar";
 import {
   CopyMessageButton,
   HighlightedText,
@@ -38,6 +55,7 @@ import {
   SharedThinkingFold,
   SharedToolCard
 } from "./chat/ChatMessageShared";
+import { ChatSelectionPopover } from "./chat/ChatSelectionPopover";
 import {
   computeAnchoredScrollTop,
   LoadOlderMessagesBanner
@@ -58,6 +76,16 @@ export const ChatMessageItem: React.FC<{
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
   onRefinePlan: () => void;
+  isPinned?: boolean;
+  isSessionRunning?: boolean;
+  isEditing?: boolean;
+  submittingEdit?: boolean;
+  onStartEdit?: () => void;
+  onCancelEdit?: () => void;
+  onSubmitEdit?: (nextText: string) => void;
+  onRetry?: () => void;
+  onFork?: (targetMessageId: string) => void;
+  onTogglePin?: (targetMessageId: string) => void;
 }> = React.memo(({
   message,
   turnGroup,
@@ -72,7 +100,17 @@ export const ChatMessageItem: React.FC<{
   activeFindSection = null,
   onExecuteAuto,
   onExecuteStep,
-  onRefinePlan
+  onRefinePlan,
+  isPinned = false,
+  isSessionRunning = false,
+  isEditing = false,
+  submittingEdit = false,
+  onStartEdit,
+  onCancelEdit,
+  onSubmitEdit,
+  onRetry,
+  onFork,
+  onTogglePin
 }) => {
   const t = useT(locale);
   if (message.role === "system") {
@@ -96,23 +134,55 @@ export const ChatMessageItem: React.FC<{
   }
 
   if (message.role === "user") {
+    const cleanCopyText = getCleanUserMessageText(message.text);
     return (
       <div
         data-find-active={isActiveFindMatch ? "true" : undefined}
-        className={`mx-auto flex w-full ${widthClass} items-end justify-end gap-2.5 py-1`}
+        data-chat-message-root="true"
+        className={`group/user mx-auto flex w-full ${widthClass} flex-col items-end py-1`}
       >
-        <div
-          className={`max-w-[82%] rounded-2xl bg-[var(--bg-surface)]/92 px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)] ${
-            isActiveFindMatch ? "ring-1 ring-[var(--accent-primary)]/60" : ""
-          }`}
-          style={{ fontFamily: "var(--font-response)" }}
-        >
-          <div className="whitespace-pre-wrap">
-            <HighlightedText text={message.text} query={highlightQuery} active={isActiveFindMatch} />
-          </div>
-          <MessageAttachmentsList attachments={message.attachments} />
+        <div className="flex w-full items-end justify-end gap-2.5">
+          {isEditing && onCancelEdit && onSubmitEdit ? (
+            <UserMessageInlineEditor
+              initialText={cleanCopyText}
+              locale={locale}
+              submitting={submittingEdit}
+              onCancel={onCancelEdit}
+              onSubmit={onSubmitEdit}
+            />
+          ) : (
+            <div
+              className={`max-w-[82%] rounded-2xl bg-[var(--bg-surface)]/92 px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)] ${
+                isActiveFindMatch ? "ring-1 ring-[var(--accent-primary)]/60" : ""
+              }`}
+              style={{ fontFamily: "var(--font-response)" }}
+            >
+              <UserMessageContent
+                text={message.text}
+                attachments={message.attachments}
+                locale={locale}
+                highlightQuery={highlightQuery}
+                isActiveFindMatch={isActiveFindMatch}
+                attachmentsSlot={<MessageAttachmentsList attachments={message.attachments} />}
+              />
+            </div>
+          )}
+          {userAvatar && <UserAvatar avatar={userAvatar} sizeClass="h-7 w-7" />}
         </div>
-        {userAvatar && <UserAvatar avatar={userAvatar} sizeClass="h-7 w-7" />}
+        {!isEditing && (
+          <div className={userAvatar ? "pr-9" : undefined}>
+            <UserMessageActionBar
+              timestamp={message.timestamp}
+              copyText={cleanCopyText}
+              locale={locale}
+              disabledActions={isSessionRunning}
+              onFork={onFork ? () => onFork(message.entryId ?? message.id) : undefined}
+              onRetry={onRetry}
+              onEdit={onStartEdit}
+            />
+          </div>
+        )}
+        <span className="hidden" aria-hidden="true" data-message-copy-value={cleanCopyText} />
       </div>
     );
   }
@@ -123,11 +193,13 @@ export const ChatMessageItem: React.FC<{
       headerMsg.modelLabel || turnGroup.messages.find((m) => Boolean(m.modelLabel))?.modelLabel;
     const copyText =
       turnGroup.finalMessage?.text ?? (!turnGroup.hasProcess ? headerMsg.text : "");
+    const askUserItems = extractCompletedAskUserItems(turnGroup.messages);
     const turnAborted = !turnGroup.isActive && Boolean(headerMsg.aborted);
 
     return (
       <div
         data-find-active={isActiveFindMatch ? "true" : undefined}
+        data-chat-message-root="true"
         className={`group mx-auto w-full ${widthClass} ${
           isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/40" : ""
         }`}
@@ -143,6 +215,12 @@ export const ChatMessageItem: React.FC<{
                 {displayModelLabel && (
                   <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
                     · {displayModelLabel}
+                  </span>
+                )}
+                {isPinned && (
+                  <span className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                    <Pin className="h-2.5 w-2.5" />
+                    {t("ccs.chat.pinnedBadge")}
                   </span>
                 )}
                 {turnAborted && (
@@ -173,6 +251,8 @@ export const ChatMessageItem: React.FC<{
               activeFindSection={activeFindSection}
             />
 
+            <AskUserSummaryCard items={askUserItems} locale={locale} />
+
             {turnGroup.finalMessage?.text ? (
               <ChatMarkdownContent
                 text={turnGroup.finalMessage.text}
@@ -200,15 +280,31 @@ export const ChatMessageItem: React.FC<{
                 onRefinePlan={onRefinePlan}
               />
             )}
+
+            {!turnGroup.isActive && (onFork || onTogglePin || copyText.trim().length > 0) && (
+              <AssistantMessageActionBar
+                timestamp={headerMsg.timestamp}
+                copyText={copyText}
+                locale={locale}
+                pinned={isPinned}
+                disabledActions={isSessionRunning}
+                onFork={onFork ? () => onFork(headerMsg.entryId ?? headerMsg.id) : undefined}
+                onTogglePin={onTogglePin ? () => onTogglePin(turnGroup.id) : undefined}
+              />
+            )}
+            <span className="hidden" aria-hidden="true" data-message-copy-value={copyText} />
           </div>
         </div>
       </div>
     );
   }
 
+  const askUserItems = extractCompletedAskUserItems([message]);
+
   return (
     <div
       data-find-active={isActiveFindMatch ? "true" : undefined}
+      data-chat-message-root="true"
       className={`group mx-auto w-full ${widthClass} ${
         isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/40" : ""
       }`}
@@ -224,6 +320,12 @@ export const ChatMessageItem: React.FC<{
               {message.modelLabel && (
                 <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
                   · {message.modelLabel}
+                </span>
+              )}
+              {isPinned && (
+                <span className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                  <Pin className="h-2.5 w-2.5" />
+                  {t("ccs.chat.pinnedBadge")}
                 </span>
               )}
               {!message.streaming && message.aborted && (
@@ -289,6 +391,8 @@ export const ChatMessageItem: React.FC<{
             </div>
           )}
 
+          <AskUserSummaryCard items={askUserItems} locale={locale} />
+
           {message.planPending && !message.streaming && (
             <PlanConfirmCard
               locale={locale}
@@ -297,6 +401,19 @@ export const ChatMessageItem: React.FC<{
               onRefinePlan={onRefinePlan}
             />
           )}
+
+          {!message.streaming && (onFork || onTogglePin || message.text.trim().length > 0) && (
+            <AssistantMessageActionBar
+              timestamp={message.timestamp}
+              copyText={message.text}
+              locale={locale}
+              pinned={isPinned}
+              disabledActions={isSessionRunning}
+              onFork={onFork ? () => onFork(message.entryId ?? message.id) : undefined}
+              onTogglePin={onTogglePin ? () => onTogglePin(message.id) : undefined}
+            />
+          )}
+          <span className="hidden" aria-hidden="true" data-message-copy-value={message.text} />
         </div>
       </div>
     </div>
@@ -306,6 +423,7 @@ export const ChatMessageItem: React.FC<{
 export const ChatModeView: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const sessions = useDesktopStore((s) => s.sessions);
+  const sessionMeta = useDesktopStore((s) => s.sessionMeta);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const messagesBySession = useDesktopStore((s) => s.messagesBySession);
   const messageWindowBySession = useDesktopStore((s) => s.messageWindowBySession);
@@ -315,6 +433,19 @@ export const ChatModeView: React.FC = () => {
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
   const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
+  const setComposerAttachments = useDesktopStore((s) => s.setComposerAttachments);
+  const compactSession = useDesktopStore((s) => s.compactSession);
+  const openSideChatWithQuote = useDesktopStore((s) => s.openSideChatWithQuote);
+  const sideChatDrawerOpen = useDesktopStore((s) => s.sideChatDrawerOpen);
+  const setSideChatDrawerOpen = useDesktopStore((s) => s.setSideChatDrawerOpen);
+  const splitSessionId = useDesktopStore((s) => s.splitSessionId);
+  const splitCompareSide = useDesktopStore((s) => s.splitCompareSide);
+  const setSplitSessionId = useDesktopStore((s) => s.setSplitSessionId);
+  const chatPaneLayout = useDesktopStore((s) => s.chatPaneLayout);
+  const chatMaximizedPane = useDesktopStore((s) => s.chatMaximizedPane);
+  const forkSessionAtMessage = useDesktopStore((s) => s.forkSessionAtMessage);
+  const rewindAndResendMessage = useDesktopStore((s) => s.rewindAndResendMessage);
+  const togglePinMessage = useDesktopStore((s) => s.togglePinMessage);
   const resolveApproval = useDesktopStore((s) => s.resolveApproval);
   const revokeSessionApprovalRule = useDesktopStore((s) => s.revokeSessionApprovalRule);
   const abortAgent = useDesktopStore((s) => s.abortAgent);
@@ -330,9 +461,16 @@ export const ChatModeView: React.FC = () => {
   const t = useT(locale);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [scrollBottomTick, setScrollBottomTick] = useState(0);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [submittingEdit, setSubmittingEdit] = useState(false);
   const paneRootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contextMenu = useChatContextMenu(scrollRef);
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const pinnedMessageSet = useMemo(
+    () => new Set(activeSessionId ? sessionMeta[activeSessionId]?.pinnedMessageIds ?? [] : []),
+    [activeSessionId, sessionMeta]
+  );
   const outerStickRef = useRef(true);
   const fallbackGreetingSeedRef = useRef(createFallbackGreetingSeed("chat"));
   const dayPeriod = useDayPeriod();
@@ -349,7 +487,24 @@ export const ChatModeView: React.FC = () => {
     [welcomeLocale, activeSessionId, dayPeriod]
   );
   const outerProgrammaticRef = useRef(false);
+  const programmaticResetRafRef = useRef<number | null>(null);
   const outerLastScrollTopRef = useRef(0);
+  const clearProgrammaticScrollTimer = useCallback(() => {
+    if (programmaticResetRafRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(programmaticResetRafRef.current);
+      programmaticResetRafRef.current = null;
+    }
+  }, []);
+  const markProgrammaticScroll = useCallback(() => {
+    outerProgrammaticRef.current = true;
+    clearProgrammaticScrollTimer();
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      programmaticResetRafRef.current = window.requestAnimationFrame(() => {
+        outerProgrammaticRef.current = false;
+        programmaticResetRafRef.current = null;
+      });
+    }
+  }, [clearProgrammaticScrollTimer]);
   const pendingAnchorRef = useRef<{
     scrollHeight: number;
     scrollTop: number;
@@ -396,18 +551,51 @@ export const ChatModeView: React.FC = () => {
     resolveScrollIndex: (messageIndex) => messageIndexToDisplayIndex.get(messageIndex) ?? messageIndex,
     onBeforeProgrammaticScroll: () => {
       outerStickRef.current = false;
-      outerProgrammaticRef.current = true;
+      markProgrammaticScroll();
       setShowScrollBottom(true);
     }
   });
 
+  useEffect(() => clearProgrammaticScrollTimer, [clearProgrammaticScrollTimer]);
+
   useEffect(() => {
     outerStickRef.current = true;
     outerProgrammaticRef.current = false;
+    clearProgrammaticScrollTimer();
     pendingAnchorRef.current = null;
+    setEditingMessageId(null);
     setShowScrollBottom(false);
     setScrollBottomTick((n) => n + 1);
   }, [activeSessionId]);
+
+  useEffect(() => {
+    if (!sideChatDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSideChatDrawerOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sideChatDrawerOpen, setSideChatDrawerOpen]);
+
+  const handleQuoteSelection = useCallback(
+    (selectedText: string) => {
+      if (!selectedText.trim()) return;
+      setComposerAttachments((prev) => appendQuoteAttachment(prev, selectedText));
+      window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
+    },
+    [setComposerAttachments]
+  );
+
+  const handlePlanFromSelection = useCallback(
+    async (selectedText: string) => {
+      await setPermissionMode("plan");
+      if (selectedText.trim()) {
+        setComposerAttachments((prev) => appendQuoteAttachment(prev, selectedText));
+        window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
+      }
+    },
+    [setPermissionMode, setComposerAttachments]
+  );
 
   useLayoutEffect(() => {
     const pending = pendingAnchorRef.current;
@@ -440,11 +628,13 @@ export const ChatModeView: React.FC = () => {
       }
     }
 
-    outerProgrammaticRef.current = true;
-    el.scrollTop = nextScrollTop;
+    if (Math.abs(nextScrollTop - el.scrollTop) > 0.5) {
+      markProgrammaticScroll();
+      el.scrollTop = nextScrollTop;
+    }
     outerLastScrollTopRef.current = el.scrollTop;
     pendingAnchorRef.current = null;
-  }, [displayItems, virtualizer]);
+  }, [displayItems, virtualizer, markProgrammaticScroll]);
 
   // 跟随流式输出滚动到底部
   useEffect(() => {
@@ -456,17 +646,20 @@ export const ChatModeView: React.FC = () => {
       const lastRendered = vItems.some((item) => item.index === displayItems.length - 1);
       if (lastRendered) {
         if (computeDistanceFromBottom(el) > 2) {
-          outerProgrammaticRef.current = true;
-          el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
-          outerLastScrollTopRef.current = el.scrollTop;
+          const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          if (Math.abs(targetTop - el.scrollTop) > 0.5) {
+            markProgrammaticScroll();
+            el.scrollTop = targetTop;
+            outerLastScrollTopRef.current = el.scrollTop;
+          }
         }
       } else {
-        outerProgrammaticRef.current = true;
+        markProgrammaticScroll();
         virtualizer.scrollToIndex(displayItems.length - 1, { align: "end" });
       }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [displayItems, scrollBottomTick, virtualizer]);
+  }, [displayItems, scrollBottomTick, virtualizer, markProgrammaticScroll]);
 
   // 内容折叠回缩到可视底部阈值内时自动恢复吸底状态，隐藏多余的「回到底部」悬浮按钮
   useEffect(() => {
@@ -515,6 +708,7 @@ export const ChatModeView: React.FC = () => {
       isProgrammatic: wasProgrammatic
     });
     outerProgrammaticRef.current = false;
+    clearProgrammaticScrollTimer();
     outerLastScrollTopRef.current = el.scrollTop;
     if (nextFollow !== outerStickRef.current) {
       outerStickRef.current = nextFollow;
@@ -537,6 +731,7 @@ export const ChatModeView: React.FC = () => {
       if (!el || !canPauseAutoFollowOnUpwardWheel(el, 48)) return;
       virtualizer.cancelScroll();
       outerProgrammaticRef.current = false;
+      clearProgrammaticScrollTimer();
       if (outerStickRef.current) {
         outerStickRef.current = false;
         setShowScrollBottom(true);
@@ -549,7 +744,7 @@ export const ChatModeView: React.FC = () => {
       await loadLatestMessagesWindow(activeSessionId);
     }
     outerStickRef.current = true;
-    outerProgrammaticRef.current = true;
+    const el = scrollRef.current;
     const latestMsgs = activeSessionId
       ? (useDesktopStore.getState().messagesBySession[activeSessionId] ?? messages)
       : messages;
@@ -557,6 +752,9 @@ export const ChatModeView: React.FC = () => {
       isSessionRunning: Boolean(activeSession?.isRunning)
     }).length;
     if (latestLen > 0) {
+      if (!el || !isNearBottom(el, 2)) {
+        markProgrammaticScroll();
+      }
       virtualizer.scrollToIndex(latestLen - 1, { align: "end" });
     }
     setShowScrollBottom(false);
@@ -571,20 +769,80 @@ export const ChatModeView: React.FC = () => {
       placeholder={getWelcomePlaceholder("chat", welcomeLocale)}
       onSubmitted={() => {
         outerStickRef.current = true;
-        outerProgrammaticRef.current = true;
         setShowScrollBottom(false);
         setScrollBottomTick((n) => n + 1);
       }}
     />
   );
 
+  const sideChatDrawerNode = sideChatDrawerOpen ? (
+    <aside
+      data-testid="chat-mode-sidechat-drawer"
+      className="flex h-full w-80 shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-canvas)] lg:w-96"
+    >
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 text-[12px]">
+        <span className="font-semibold text-[var(--text-primary)]">
+          {t("ccs.chat.sideAskTitle")}
+        </span>
+        <button
+          type="button"
+          onClick={() => setSideChatDrawerOpen(false)}
+          aria-label={t("ccs.chat.closeSideChat")}
+          title={t("ccs.chat.closeSideChat")}
+          className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      <div className="min-h-0 flex-1">
+        <SideChatPane />
+      </div>
+    </aside>
+  ) : null;
+
+  const isChatMultiSplit = Boolean(
+    chatMaximizedPane || (chatPaneLayout && collectPanes(chatPaneLayout).length > 1)
+  );
+  if (isChatMultiSplit) {
+    return (
+      <div className="relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
+        <ChatSplitWorkspace />
+        {sideChatDrawerNode}
+      </div>
+    );
+  }
+
+  const isVerticalSplit = splitCompareSide === "top" || splitCompareSide === "bottom";
+  const compareFirst = splitCompareSide === "left" || splitCompareSide === "top";
+  const splitBorderClass =
+    splitCompareSide === "left"
+      ? "border-r"
+      : splitCompareSide === "top"
+        ? "border-b"
+        : splitCompareSide === "bottom"
+          ? "border-t"
+          : "border-l";
+
+  const splitComparePane = splitSessionId ? (
+    <div
+      data-testid="chat-mode-split-compare"
+      className={`flex min-h-0 min-w-0 flex-1 flex-col ${splitBorderClass} border-[var(--border-subtle)] bg-[var(--bg-canvas)]`}
+    >
+      <ChatThreadPane
+        sessionId={splitSessionId}
+        isSplitCompare
+        onCloseSplit={() => setSplitSessionId(null)}
+      />
+    </div>
+  ) : null;
+
   // 空状态：居中简洁欢迎标题与输入框
   if (messages.length === 0) {
-    return (
-      <div className="flex h-full w-full flex-col items-center justify-center overflow-y-auto bg-[var(--bg-canvas)] px-6 py-10">
+    const emptyPrimaryNode = (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-y-auto bg-[var(--bg-canvas)] px-6 py-10">
         <div className={`flex w-full ${widthClass} flex-col items-center`}>
-          <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--text-primary)]">
-            <EquaxisMark className="h-6 w-6" />
+          <div data-testid="welcome-brand-logo" className="mb-3.5 flex items-center justify-center text-[var(--text-primary)]">
+            <EquaxisMark className="h-10 w-10" />
           </div>
 
           <h1 className="font-display-equaxis mb-7 text-center text-[32px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[36px]">
@@ -595,17 +853,48 @@ export const ChatModeView: React.FC = () => {
         </div>
       </div>
     );
+    return (
+      <div className="relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]">
+        <div
+          data-workspace-drop-root="true"
+          className={`flex min-h-0 min-w-0 flex-1 overflow-hidden ${
+            splitSessionId && isVerticalSplit ? "flex-col" : "flex-row"
+          }`}
+        >
+          {compareFirst ? (
+            <>
+              {splitComparePane}
+              {emptyPrimaryNode}
+            </>
+          ) : (
+            <>
+              {emptyPrimaryNode}
+              {splitComparePane}
+            </>
+          )}
+        </div>
+        {sideChatDrawerNode}
+      </div>
+    );
   }
 
   // 对话流视图
   return (
     <div
       ref={paneRootRef}
+      data-workspace-drop-root="true"
       data-chat-find-scope="true"
       onFocusCapture={find.markScopeActive}
       onPointerDownCapture={find.markScopeActive}
-      className="relative flex h-full w-full flex-col bg-[var(--bg-canvas)]"
+      className="relative flex h-full w-full overflow-hidden bg-[var(--bg-canvas)]"
     >
+      <div
+        className={`flex min-h-0 min-w-0 flex-1 overflow-hidden ${
+          splitSessionId && isVerticalSplit ? "flex-col" : "flex-row"
+        }`}
+      >
+        {compareFirst && splitComparePane}
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <ChatFindBar {...find.barProps} />
       <div
         ref={scrollRef}
@@ -616,6 +905,7 @@ export const ChatModeView: React.FC = () => {
           virtualizer.cancelScroll();
           outerProgrammaticRef.current = false;
         }}
+        onContextMenu={contextMenu.handleContextMenu}
         className="flex-1 overflow-y-auto px-6 [overflow-anchor:none]"
       >
         <LoadOlderMessagesBanner
@@ -683,6 +973,34 @@ export const ChatModeView: React.FC = () => {
                     setComposerDraft(t("ccs.chat.planRefinePrefix"));
                     composerTextareaRef.current?.focus();
                   }}
+                  isPinned={pinnedMessageSet.has(turnGroup ? turnGroup.id : rowMsg.id)}
+                  isSessionRunning={Boolean(activeSession?.isRunning)}
+                  isEditing={editingMessageId === rowMsg.id}
+                  submittingEdit={submittingEdit}
+                  onStartEdit={() => setEditingMessageId(rowMsg.id)}
+                  onCancelEdit={() => setEditingMessageId(null)}
+                  onSubmitEdit={(nextText) => {
+                    if (!activeSessionId || submittingEdit) return;
+                    setSubmittingEdit(true);
+                    void rewindAndResendMessage(activeSessionId, rowMsg.id, nextText).finally(
+                      () => {
+                        setSubmittingEdit(false);
+                        setEditingMessageId(null);
+                      }
+                    );
+                  }}
+                  onRetry={() => {
+                    if (!activeSessionId || !rowMsg.text.trim()) return;
+                    void rewindAndResendMessage(activeSessionId, rowMsg.id, rowMsg.text);
+                  }}
+                  onFork={(targetMsgId) => {
+                    if (!activeSessionId) return;
+                    void forkSessionAtMessage(activeSessionId, targetMsgId);
+                  }}
+                  onTogglePin={(targetMsgId) => {
+                    if (!activeSessionId) return;
+                    void togglePinMessage(activeSessionId, targetMsgId);
+                  }}
                 />
               </div>
             );
@@ -739,6 +1057,42 @@ export const ChatModeView: React.FC = () => {
       <div className="shrink-0 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)] to-transparent px-6 pt-2 pb-5">
         {composerNode}
       </div>
+
+      <ChatSelectionPopover
+        containerRef={scrollRef}
+        locale={locale}
+        onQuote={handleQuoteSelection}
+        onSideAsk={(selected) => openSideChatWithQuote(selected)}
+      />
+      <ChatContextMenu
+        state={contextMenu.menuState}
+        locale={locale}
+        onClose={contextMenu.closeMenu}
+        actions={{
+          onCopy: (text) => {
+            if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(text).catch(() => undefined);
+            }
+          },
+          onSideAsk: (selected) => openSideChatWithQuote(selected),
+          onPlanSelection: (selected) => void handlePlanFromSelection(selected),
+          onCompact: () => void compactSession(),
+          onLearn: () =>
+            void sendPrompt("/learn", undefined, {
+              promptPrefix: wrapPromptInstruction(t("ccs.composer.learnPromptTemplate"))
+            }),
+          onGrillMe: () =>
+            void sendPrompt("/grill-me", undefined, {
+              promptPrefix: wrapPromptInstruction(t("ccs.composer.grillMePromptTemplate"))
+            })
+        }}
+      />
+      </div>
+
+      {!compareFirst && splitComparePane}
+      </div>
+
+      {sideChatDrawerNode}
     </div>
   );
 };

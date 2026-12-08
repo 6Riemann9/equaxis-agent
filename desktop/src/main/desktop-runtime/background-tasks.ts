@@ -77,10 +77,16 @@ export async function approvalsResolveOperation(
     id: string;
     decision: ApprovalDecision;
     sessionId?: string;
+    responseValue?: string;
   }
 ): Promise<{ ok: boolean; rememberedRule?: SessionApprovalRuleItem }> {
   const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
-  const res = await ctx.services.approvalsResolve(cwd, params.id, params.decision);
+  const res = await ctx.services.approvalsResolve(
+    cwd,
+    params.id,
+    params.decision,
+    params.responseValue
+  );
   const rememberedRule =
     params.decision === "approve_session"
       ? ctx.agentBridge.listSessionApprovalRules(params.sessionId, cwd).at(-1)

@@ -6,6 +6,13 @@ import {
 } from "@shared/approval-notice";
 import { createTranslator, type Locale } from "./i18n";
 
+/** 判断审批条目是否为非安全授权类的 ask_user 交互提问 */
+export function isAskUserApprovalItem(
+  item?: { interactionKind?: string; toolName?: string } | null
+): boolean {
+  return Boolean(item && (item.interactionKind === "ask_user" || item.toolName === "ask_user"));
+}
+
 const ZH_INNER_REASON_MAP: ReadonlyArray<readonly [string, string]> = [
   ["command not in the safe allowlist", "不在安全命令白名单中"],
   ["allowlisted dev command", "白名单开发命令"],

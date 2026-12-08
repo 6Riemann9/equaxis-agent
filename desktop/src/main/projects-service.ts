@@ -1086,6 +1086,18 @@ export function formatSessionExport(
     if (msg.thinking?.trim()) {
       lines.push("", "<details><summary>Thinking</summary>", "", msg.thinking.trim(), "", "</details>");
     }
+    const quoteAttachments = Array.isArray(msg.attachments)
+      ? msg.attachments.filter((att) => att.kind === "quote" && att.content?.trim())
+      : [];
+    for (const q of quoteAttachments) {
+      const quoted = (q.content ?? "")
+        .replace(/\r\n/g, "\n")
+        .trim()
+        .split("\n")
+        .map((line) => (line.trim() ? `> ${line}` : ">"))
+        .join("\n");
+      if (quoted) lines.push("", quoted);
+    }
     if (msg.text?.trim()) {
       lines.push("", msg.text.trim());
     }

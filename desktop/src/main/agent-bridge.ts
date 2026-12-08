@@ -248,9 +248,9 @@ export class AgentBridge {
       }
     }
 
-    this.services.onApprovalResolved(({ id, decision }) => {
+    this.services.onApprovalResolved(({ id, decision, responseValue }) => {
       for (const runtime of this.runtimes.values()) {
-        runtime.backend.resolveApprovalDialog?.(id, decision);
+        runtime.backend.resolveApprovalDialog?.(id, decision, responseValue);
       }
     });
   }

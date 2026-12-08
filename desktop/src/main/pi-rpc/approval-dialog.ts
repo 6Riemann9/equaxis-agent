@@ -127,8 +127,21 @@ export function resolvePendingApprovalDialog(
     recordSessionApprovalRuleInList(host.sessionApprovalRules, dialog.toolName, sig, host.sessionId);
   }
 
-  const responsePayload: ExtensionUiResponsePayload =
-    dialog.method === "confirm"
+  const responsePayload: ExtensionUiResponsePayload = !dialog.isApproval
+    ? dialog.method === "confirm"
+      ? { confirmed: decision === "approve" || decision === "approve_session" }
+      : dialog.method === "select"
+        ? decision === "deny"
+          ? { cancelled: true }
+          : typeof responseValue === "string" && responseValue.trim()
+            ? { value: responseValue.trim() }
+            : dialog.options?.[0]
+              ? { value: dialog.options[0] }
+              : { cancelled: true }
+        : decision === "deny"
+          ? { cancelled: true }
+          : { value: responseValue ?? "" }
+    : dialog.method === "confirm"
       ? { confirmed: decision === "approve" || decision === "approve_session" }
       : dialog.method === "select"
         ? pickSelectOptionForDecision(dialog.options, decision)
@@ -166,6 +179,10 @@ export function getPendingApprovalsList(
       risk: dialog.risk || "high",
       createdAt: dialog.createdAt,
       status: "pending",
+      interactionKind: dialog.isApproval ? "approval" : "ask_user",
+      dialogMethod: dialog.method,
+      ...(dialog.options ? { options: dialog.options } : {}),
+      ...(dialog.placeholder ? { placeholder: dialog.placeholder } : {}),
       ...(dialog.reason ? { reason: dialog.reason } : {}),
       ...(dialog.ruleId ? { ruleId: dialog.ruleId } : {}),
       ...(dialog.allowHint ? { allowHint: dialog.allowHint } : {}),
@@ -310,6 +327,10 @@ export function handleExtensionUiDialogRequest(
     const summary = rawMessage.trim() || rawTitle.trim() || `${method} requested`;
     const createdAt = new Date().toISOString();
     const options = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
+    const placeholder =
+      typeof raw.placeholder === "string" && raw.placeholder.trim()
+        ? raw.placeholder.trim()
+        : undefined;
     const existing = host.pendingApprovalDialogs.get(approvalId);
     if (existing?.timer) clearTimeout(existing.timer);
     const timer = scheduleDialogTimeout(host, approvalId, reqId, rawTimeout);
@@ -319,6 +340,7 @@ export function handleExtensionUiDialogRequest(
       approvalId,
       method,
       options,
+      ...(placeholder ? { placeholder } : {}),
       toolName: "ask_user",
       summary,
       risk: "low",
@@ -339,6 +361,10 @@ export function handleExtensionUiDialogRequest(
         risk: "low",
         createdAt,
         status: "pending",
+        interactionKind: "ask_user",
+        dialogMethod: method,
+        ...(options ? { options } : {}),
+        ...(placeholder ? { placeholder } : {}),
         ...(rawTitle.trim() ? { reason: rawTitle.trim() } : {}),
         timeoutMs: rawTimeout,
         isEscalation: false,

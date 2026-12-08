@@ -449,7 +449,7 @@ export class DesktopRuntime implements DesktopRpcApi {
     );
   }
 
-  async approvalsResolve(params: { cwd: string; id: string; decision: P.ApprovalDecision; sessionId?: string }): Promise<{ ok: boolean; rememberedRule?: P.SessionApprovalRuleItem }> {
+  async approvalsResolve(params: { cwd: string; id: string; decision: P.ApprovalDecision; sessionId?: string; responseValue?: string }): Promise<{ ok: boolean; rememberedRule?: P.SessionApprovalRuleItem }> {
     return await backgroundOps.approvalsResolveOperation(
       { workspaceAuth: this.workspaceAuth, services: this.services, agentBridge: this.agentBridge },
       params

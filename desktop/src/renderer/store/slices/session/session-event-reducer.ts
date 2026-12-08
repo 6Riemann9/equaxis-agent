@@ -14,6 +14,7 @@ import type {
   ToolExecutionCard
 } from "@shared/protocol";
 import { resolveSyncedActiveModel } from "../../../lib/model-identity";
+import { isAskUserApprovalItem } from "../../../lib/approval-display";
 import {
   addStreamingId,
   commitBufferedDeltaBatch,
@@ -372,6 +373,9 @@ export function reduceAgentEvent(
               status: resolvedStatus,
               output: event.output && event.output.length > 0 ? event.output : t.output,
               durationMs: event.durationMs ?? t.durationMs,
+              ...(event.diffAdded !== undefined ? { diffAdded: event.diffAdded } : {}),
+              ...(event.diffRemoved !== undefined ? { diffRemoved: event.diffRemoved } : {}),
+              ...(event.askUser ? { askUser: event.askUser } : {}),
               ...(nextApproval ? { approval: nextApproval } : {})
             };
           })
@@ -488,24 +492,27 @@ export function reduceAgentEvent(
     }
     case "approval_requested": {
       if (isAbortedWindow) return {};
-      const attached = attachApprovalToTurnMessages(prevMessages, {
-        id: event.approval.id,
-        toolName: event.approval.toolName,
-        summary: event.approval.summary,
-        approval: {
+      const isAskUser = isAskUserApprovalItem(event.approval);
+      if (!isAskUser) {
+        const attached = attachApprovalToTurnMessages(prevMessages, {
           id: event.approval.id,
-          risk: event.approval.risk,
-          reason: event.approval.reason,
+          toolName: event.approval.toolName,
           summary: event.approval.summary,
-          isEscalation: event.approval.isEscalation,
-          status: "pending"
+          approval: {
+            id: event.approval.id,
+            risk: event.approval.risk,
+            reason: event.approval.reason,
+            summary: event.approval.summary,
+            isEscalation: event.approval.isEscalation,
+            status: "pending"
+          }
+        });
+        if (attached.attached) {
+          nextMessages = removeRedundantTurnApprovalNotices(
+            attached.messages,
+            event.approval.summary
+          );
         }
-      });
-      if (attached.attached) {
-        nextMessages = removeRedundantTurnApprovalNotices(
-          attached.messages,
-          event.approval.summary
-        );
       }
       if (sessionId && state.activeSessionId && sessionId !== state.activeSessionId) {
         break;
@@ -523,23 +530,25 @@ export function reduceAgentEvent(
     case "approval_resolved": {
       const removed = state.approvals.find((a) => a.id === event.id);
       nextApprovals = state.approvals.filter((a) => a.id !== event.id);
-      const nextApprovalStatus: ToolApprovalRecord["status"] =
-        event.outcome ?? (event.decision === "deny" ? "denied" : "approved");
-      nextMessages = updateToolApprovalOutcomeInMessages(
-        prevMessages,
-        event.id,
-        nextApprovalStatus,
-        event.decision
-      );
-      if (event.outcome === "timeout") {
-        const targetName = removed?.toolName ? ` (${removed.toolName})` : "";
-        const reasonText = event.reason ? `：${event.reason}` : "";
-        nextMessages = appendDeduplicatedSystemMessage(nextMessages, {
-          id: makeLocalId("approval-timeout"),
-          role: "system",
-          text: `审批已超时${targetName}${reasonText}`,
-          timestamp: Date.now()
-        });
+      if (!isAskUserApprovalItem(removed)) {
+        const nextApprovalStatus: ToolApprovalRecord["status"] =
+          event.outcome ?? (event.decision === "deny" ? "denied" : "approved");
+        nextMessages = updateToolApprovalOutcomeInMessages(
+          prevMessages,
+          event.id,
+          nextApprovalStatus,
+          event.decision
+        );
+        if (event.outcome === "timeout") {
+          const targetName = removed?.toolName ? ` (${removed.toolName})` : "";
+          const reasonText = event.reason ? `：${event.reason}` : "";
+          nextMessages = appendDeduplicatedSystemMessage(nextMessages, {
+            id: makeLocalId("approval-timeout"),
+            role: "system",
+            text: `审批已超时${targetName}${reasonText}`,
+            timestamp: Date.now()
+          });
+        }
       }
       break;
     }

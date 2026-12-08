@@ -95,6 +95,8 @@ export interface SessionMetaOverride {
   customName?: string;
   env?: ExecutionEnv;
   sshHost?: string;
+  mode?: "chat" | "code";
+  pinnedMessageIds?: string[];
 }
 
 export interface GlobalSessionEntry extends DesktopSessionInfo {

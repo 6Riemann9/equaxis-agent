@@ -1,24 +1,23 @@
 /** Model-facing schema descriptions for the ask_user question and answer options. */
 export const ASK_USER_PARAMETER_DESCRIPTIONS = {
-  optionLabel: "Short display label for this option",
-  optionDescription: "Optional one-line description shown below the label",
-  question: "The question to ask the user",
-  options:
-    "Between 2 and 5 answer options. A free-form 'write my own answer' option is always appended automatically - never include one yourself.",
+  optionLabel: "Short choice label (mark recommended first)",
+  optionDescription: "Optional one-line note",
+  question: "Question to ask user",
+  options: "2-5 options (free-form entry auto-added)",
 };
 
 /** Describes the ask_user tool's question shape and dismissible free-form fallback. */
 export const ASK_USER_TOOL_DESCRIPTION =
-  "Ask the user a single multiple-choice question (2-5 options). A free-form 'write my own answer' option is always added automatically, and the user may dismiss the question without answering. Ask exactly one question per call.";
+  "Ask user a multiple-choice question when requirements are ambiguous. One question per call.";
 
 /** Adds ask_user's multiple-choice capability to the model's available-tools prompt. */
 export const ASK_USER_PROMPT_SNIPPET =
-  "Ask the user a multiple-choice question (2-5 options plus a free-form answer)";
+  "Proactively ask the user a structured multiple-choice question when facing ambiguity";
 
 /** Guides the model to use ask_user for enumerable answers and one question at a time. */
 export const ASK_USER_PROMPT_GUIDELINES = [
-  "When asking the user a question whose likely answers can be enumerated, use the ask_user tool instead of asking in plain text.",
-  "Ask one question per ask_user call; ask follow-up questions in subsequent calls.",
+  "When user intent, scope, directory placement, or implementation tradeoff is ambiguous and likely choices can be enumerated, proactively call ask_user instead of guessing silently or asking in plain text.",
+  "Put the recommended choice first when clear and append '(推荐)' or '(Recommended)'. Ask one focused question per ask_user call; ask follow-up questions in subsequent calls.",
 ];
 
 /** Builds the behavioral tool-result message returned to the parent model for an ask_user outcome. */

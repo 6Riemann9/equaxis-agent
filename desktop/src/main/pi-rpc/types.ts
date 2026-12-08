@@ -68,6 +68,7 @@ export interface PendingApprovalDialogEntry {
   approvalId: string;
   method: "select" | "confirm" | "input" | "editor";
   options?: string[];
+  placeholder?: string;
   toolName: string;
   summary: string;
   risk: string;

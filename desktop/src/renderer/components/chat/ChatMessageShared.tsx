@@ -46,6 +46,7 @@ import {
 } from "../NerdIcons";
 import { isSwarmToolName, SwarmToolOpenPill } from "../swarm/SwarmLaunchCard";
 import { PaneErrorBoundary } from "../ui/PaneErrorBoundary";
+import { AskUserPromptCard } from "./AskUserPromptCard";
 import { ToolApprovalHeader } from "./ToolApprovalHeader";
 
 const McpAppSandboxView = React.lazy(() =>
@@ -621,7 +622,7 @@ export const InlineApprovalsBar: React.FC<{
   sessionApprovalRules: readonly SessionApprovalRuleItem[];
   locale: Locale;
   widthClass: string;
-  onResolveApproval: (id: string, decision: ApprovalDecision) => Promise<void> | void;
+  onResolveApproval: (id: string, decision: ApprovalDecision, responseValue?: string) => Promise<void> | void;
   onRevokeSessionRule: (params: { id?: string }) => Promise<void> | void;
 }> = ({
   approvals,
@@ -645,12 +646,33 @@ export const InlineApprovalsBar: React.FC<{
 
   if (approvals.length === 0 && sessionApprovalRules.length === 0) return null;
 
+  const askUserItems = approvals.filter(
+    (item) => item.interactionKind === "ask_user" || item.toolName === "ask_user"
+  );
+  const securityApprovals = approvals.filter(
+    (item) => item.interactionKind !== "ask_user" && item.toolName !== "ask_user"
+  );
+  const hasSecurityBanner = securityApprovals.length > 0 || sessionApprovalRules.length > 0;
+
   return (
     <div
       data-testid="inline-approvals-bar"
-      className="shrink-0 space-y-2 border-t border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-4 py-2.5"
+      className={`shrink-0 space-y-2 border-t px-4 py-2.5 ${
+        hasSecurityBanner
+          ? "border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)]"
+          : "border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60"
+      }`}
     >
-      {approvals.map((item) => {
+      {askUserItems.map((item) => (
+        <AskUserPromptCard
+          key={item.id}
+          item={item}
+          locale={locale}
+          widthClass={widthClass}
+          onResolve={onResolveApproval}
+        />
+      ))}
+      {securityApprovals.map((item) => {
         const riskBadge = formatApprovalRiskBadge(item.risk, t);
         const canRememberSession =
           item.rememberForSession !== false &&

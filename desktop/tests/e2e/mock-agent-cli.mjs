@@ -63,6 +63,8 @@ function extractPromptDirectives(rawPrompt) {
   const cleanPrompt = text
     .replace(/<equaxis_user_preferences>[\s\S]*?<\/equaxis_user_preferences>\s*/g, "")
     .replace(/<equaxis_plan_mode>[\s\S]*?<\/equaxis_plan_mode>\s*(?:User request:\s*)?/g, "")
+    .replace(/<equaxis_command_instruction>[\s\S]*?<\/equaxis_command_instruction>\s*/gi, "")
+    .replace(/<equaxis_quote>[\s\S]*?<\/equaxis_quote>\s*/gi, "")
     .trim();
   const wantsApproval = /\[E2E_APPROVAL\]/i.test(cleanPrompt);
   const wantsHighApproval = /\[E2E:APPROVAL_HIGH\]/i.test(cleanPrompt);

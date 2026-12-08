@@ -22,6 +22,15 @@ export const zhChatTools = {
   "chatTools.workedStepToolSummary": "共 {steps} 步 · {tools} 次工具调用",
   "chatTools.workingInProgress": "正在思考与执行…",
   "chatTools.toggleWorkLog": "展开或收起思考与工具执行过程",
+  "chatTools.workCmdOne": "运行 1 条命令",
+  "chatTools.workCmdMany": "运行 {count} 条命令",
+  "chatTools.workEditOne": "编辑 1 个文件",
+  "chatTools.workEditMany": "编辑 {count} 个文件",
+  "chatTools.workCreateOne": "创建 1 个文件",
+  "chatTools.workCreateMany": "创建 {count} 个文件",
+  "chatTools.workFailedCount": "{count} 失败",
+  "chatTools.workJoiner": "，",
+  "chatTools.workCountAria": "代码改动 +{added} -{removed}",
 
   // 图片 Lightbox
   "chatTools.lightboxTitle": "图片预览",

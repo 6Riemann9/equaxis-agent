@@ -6,6 +6,13 @@ import {
   isCredentialErrorText,
   summarizeToolArgs
 } from "../agent-backend.js";
+import {
+  countDiffLines,
+  extractAskUserSkeleton,
+  extractAskUserToolData,
+  extractToolFilePath,
+  extractWriteAddedLines
+} from "../agent-bridge/tool-card-meta.js";
 import { routeEquaxisStatusEvent } from "../equaxis-event-router.js";
 import {
   handleExtensionUiDialogRequest,
@@ -157,12 +164,19 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
       streamState.currentMessageId = messageId;
     }
     streamState.lastAssistantMessageId = messageId;
+    const toolName = String(raw.toolName ?? "tool");
+    const filePath = extractToolFilePath(raw.args);
+    const writeAdded = extractWriteAddedLines(toolName, raw.args);
+    const askUserSkeleton = toolName === "ask_user" ? extractAskUserSkeleton(raw.args) : undefined;
     const tool: ToolExecutionCard = {
       id: String(raw.toolCallId ?? `tool_${Date.now()}`),
-      name: String(raw.toolName ?? "tool"),
+      name: toolName,
       argsSummary: summarizeToolArgs(raw.args),
       status: "running",
-      startedAt: Date.now()
+      startedAt: Date.now(),
+      ...(filePath ? { filePath } : {}),
+      ...(writeAdded !== undefined ? { diffAdded: writeAdded } : {}),
+      ...(askUserSkeleton ? { askUser: askUserSkeleton } : {})
     };
     ctx.activeTools.set(tool.id, tool);
     ctx.toolMessageByCallId.set(tool.id, messageId);
@@ -184,6 +198,7 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
 
   if (type === "tool_execution_end") {
     const toolId = String(raw.toolCallId ?? "");
+    const activeTool = ctx.activeTools.get(toolId);
     const messageId =
       ctx.toolMessageByCallId.get(toolId) ??
       streamState.currentMessageId ??
@@ -205,6 +220,17 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
       (Boolean(raw.isError) && /\b(?:command aborted|tool execution was aborted)\b/i.test(output));
     const status = isAborted ? "aborted" : raw.isError ? "error" : "done";
     const durationMs = typeof raw.durationMs === "number" ? raw.durationMs : undefined;
+    let diffAdded = activeTool?.diffAdded;
+    let diffRemoved = activeTool?.diffRemoved;
+    if (typeof resultDetails?.diff === "string" && resultDetails.diff.length > 0) {
+      const counted = countDiffLines(resultDetails.diff);
+      diffAdded = counted.added;
+      diffRemoved = counted.removed;
+    }
+    const askUser =
+      activeTool?.name === "ask_user"
+        ? extractAskUserToolData(activeTool.askUser, resultDetails, output)
+        : undefined;
     ctx.emit({
       sessionId,
       type: "tool_end",
@@ -212,7 +238,10 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
       toolId,
       status,
       output,
-      durationMs
+      durationMs,
+      ...(diffAdded !== undefined ? { diffAdded } : {}),
+      ...(diffRemoved !== undefined ? { diffRemoved } : {}),
+      ...(askUser ? { askUser } : {})
     });
     return;
   }

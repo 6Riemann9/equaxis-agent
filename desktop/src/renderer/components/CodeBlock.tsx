@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Play } from "lucide-react";
+import { isRunnableShellCodeBlock } from "../lib/chat-interactions";
 import { highlightCodeToHtml, highlightCodeToHtmlSync } from "../lib/shiki";
 import { splitTextByFindQuery } from "../lib/chat-find";
 import { translate } from "../lib/i18n";
@@ -11,6 +12,7 @@ interface CodeBlockProps {
   showLineNumbers?: boolean;
   className?: string;
   headerRight?: React.ReactNode;
+  allowRun?: boolean;
   highlightQuery?: string;
   isActiveFindMatch?: boolean;
 }
@@ -21,6 +23,7 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
   showLineNumbers = false,
   className = "",
   headerRight,
+  allowRun = true,
   highlightQuery = "",
   isActiveFindMatch = false
 }) => {
@@ -28,11 +31,13 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
   const locale = useDesktopStore((s) => s.locale);
   const darkCodeTheme = useDesktopStore((s) => s.settings.code.darkCodeTheme);
   const lightCodeTheme = useDesktopStore((s) => s.settings.code.lightCodeTheme);
+  const runCommandInTerminal = useDesktopStore((s) => s.runCommandInTerminal);
   const selectedCodeTheme = theme === "dark" ? darkCodeTheme : lightCodeTheme;
   const [html, setHtml] = useState<string>(
     () => highlightCodeToHtmlSync(code, language, theme, selectedCodeTheme) ?? ""
   );
   const [copied, setCopied] = useState(false);
+  const [sentRun, setSentRun] = useState(false);
 
   useEffect(() => {
     const syncRendered = highlightCodeToHtmlSync(code, language, theme, selectedCodeTheme);
@@ -59,6 +64,14 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
     }
   };
 
+  const runnable = allowRun && isRunnableShellCodeBlock(language, code);
+
+  const handleRunInTerminal = () => {
+    runCommandInTerminal(code);
+    setSentRun(true);
+    window.setTimeout(() => setSentRun(false), 1600);
+  };
+
   const cleanQuery = highlightQuery.trim();
   const hasCodeFindHit = Boolean(cleanQuery && code.toLowerCase().includes(cleanQuery.toLowerCase()));
 
@@ -76,8 +89,32 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
         <span className="font-mono text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
           {language || "text"}
         </span>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           {headerRight}
+          {runnable && (
+            <button
+              type="button"
+              data-testid="code-block-run-btn"
+              onClick={handleRunInTerminal}
+              aria-label={
+                sentRun
+                  ? translate(locale, "ccs.chat.sentToTerminal")
+                  : translate(locale, "ccs.chat.runInTerminal")
+              }
+              title={
+                sentRun
+                  ? translate(locale, "ccs.chat.sentToTerminal")
+                  : translate(locale, "ccs.chat.runInTerminal")
+              }
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
+            >
+              {sentRun ? (
+                <Check className="h-3 w-3 text-[var(--status-ok)]" />
+              ) : (
+                <Play className="h-3 w-3" />
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={handleCopy}

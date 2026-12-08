@@ -3,30 +3,88 @@ import type {
   RegisteredProjectItem,
   SessionMetaOverride
 } from "@shared/protocol";
-import { createTranslator, type Locale } from "./i18n";
+import { createTranslator, type Locale, type TranslatorFn } from "./i18n";
 import { isSwarmWorkerSession } from "./swarm-sessions";
 
 /** 侧边栏项目折叠状态持久化存储键 */
 export const SIDEBAR_COLLAPSED_STORAGE_KEY = "equaxis.sidebar.collapsedGroups.v1";
 
+/** 侧边栏会话分组依据持久化存储键 */
+export const SESSION_GROUP_BY_STORAGE_KEY = "equaxis.desktop.sessionGroupBy.v1";
+
+/** 侧边栏支持的会话分组维度 */
+export type SessionGroupBy = "project" | "repo" | "environment" | "status" | "recent";
+
+const VALID_GROUP_BYS = new Set<SessionGroupBy>([
+  "project",
+  "repo",
+  "environment",
+  "status",
+  "recent"
+]);
+
+/**
+ * 安全读取持久化保存的侧边栏会话分组依据，缺失或非法时回退为 `project`。
+ */
+export function readSessionGroupBy(): SessionGroupBy {
+  if (typeof localStorage === "undefined") return "project";
+  try {
+    const raw = localStorage.getItem(SESSION_GROUP_BY_STORAGE_KEY) as SessionGroupBy | null;
+    if (raw && VALID_GROUP_BYS.has(raw)) return raw;
+  } catch {
+    // catch-ok: 忽略无痕模式或存储受限异常
+  }
+  return "project";
+}
+
+/**
+ * 安全写入侧边栏会话分组依据至本地存储。
+ */
+export function writeSessionGroupBy(groupBy: SessionGroupBy): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(SESSION_GROUP_BY_STORAGE_KEY, groupBy);
+  } catch {
+    // catch-ok: 忽略无痕模式或存储配额限制异常
+  }
+}
+
+/**
+ * 将时间戳或 ISO 字符串格式化为侧边栏紧凑相对时长（`<1m`、`5m`、`21h`、`4d`、`1y`）。
+ */
+export function formatCompactRelativeAge(
+  isoOrMs: string | number | undefined,
+  nowMs = Date.now()
+): string {
+  if (isoOrMs === undefined || isoOrMs === null || isoOrMs === "") return "";
+  const ts = typeof isoOrMs === "number" ? isoOrMs : Date.parse(isoOrMs);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return "<1m";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  if (diffSec < 31_536_000) return `${Math.floor(diffSec / 86400)}d`;
+  return `${Math.floor(diffSec / 31_536_000)}y`;
+}
+
 /** 多项目视图下每个项目组默认展示的最大会话条数 */
 export const SIDEBAR_DEFAULT_VISIBLE_SESSIONS = 6;
 
 /**
- * 侧边栏项目分组数据结构（兼容已注册项目、未归属会话与全量视图）。
+ * 侧边栏项目/维度分组数据结构（兼容项目、Repo、环境、状态、未归属与全量视图）。
  */
 export interface SidebarProjectGroup {
-  /** 分组唯一标识（项目 ID、规范化路径、`__all__` 或 `__unassigned__`） */
+  /** 分组唯一标识 */
   key: string;
-  /** 分组类型：真实项目 | 未归属临时会话 | 全部会话视图 */
-  kind: "project" | "unassigned" | "all";
+  /** 分组类型 */
+  kind: "project" | "unassigned" | "all" | "repo" | "environment" | "status";
   /** 分组展示名称 */
   label: string;
-  /** 分组对应工作区路径（未归属组为空字符串） */
+  /** 分组对应工作区路径（非路径维度为空字符串） */
   path: string;
   /** 目录在磁盘上是否存在 */
   exists: boolean;
-  /** 是否为当前活跃工作区所属项目 */
+  /** 是否为当前活跃工作区所属项目或仓库 */
   isActiveProject: boolean;
   /** 是否置顶 */
   pinned: boolean;
@@ -47,7 +105,7 @@ export interface SidebarProjectGroup {
 }
 
 /**
- * 构建侧边栏项目分组列表的入参。
+ * 构建侧边栏分组列表的入参。
  */
 export interface BuildSidebarProjectGroupsParams {
   /** 已注册项目列表 */
@@ -56,14 +114,18 @@ export interface BuildSidebarProjectGroupsParams {
   sessions: readonly DesktopSessionInfo[];
   /** 当前活跃工作区目录 */
   activeCwd: string;
-  /** 分组方式：按项目或按最近全部 */
-  sessionGroupBy: "project" | "recent";
+  /** 分组方式 */
+  sessionGroupBy: SessionGroupBy;
   /** 当前界面是否为简体中文 */
   isZh: boolean;
   /** 可选搜索关键词 */
   searchQuery?: string;
   /** 可选会话元数据覆盖（用于匹配自定义重命名） */
   sessionMeta?: Record<string, SessionMetaOverride>;
+  /** 处于待审批状态的会话 ID 集合（用于按状态分组） */
+  pendingApprovalSessionIds?: ReadonlySet<string>;
+  /** 处于运行中状态的会话 ID 集合（用于按状态分组） */
+  runningSessionIds?: ReadonlySet<string>;
 }
 
 /**
@@ -180,11 +242,137 @@ function sessionMatchesQuery(
   );
 }
 
+function isScratchSessionPath(rawPath: string): boolean {
+  const norm = normalizeProjectPathKey(rawPath);
+  return !norm || norm.includes("/.equaxis/scratch-sessions");
+}
+
+function stripWorktreeRawSuffix(rawPath: string): string {
+  return rawPath
+    .trim()
+    .replace(
+      /(?:[/\\])(?:\.pi[/\\]runtime[/\\]worktrees|\.worktrees|\.equaxis[/\\]worktrees)(?:[/\\].*)?$/i,
+      ""
+    );
+}
+
 /**
- * 构建侧边栏多项目分组树：
- * - `recent` 模式返回单组 `__all__`；
- * - `project` 模式聚合全部有效已注册项目（含 0 会话空白项目）、自动补入活跃目录、
- *   按精确匹配与 Worktree 最长前缀匹配归并会话，未命中者归入底部 `__unassigned__` 分组。
+ * 将已置顶的普通会话抽离至独立列表，确保下方各分组不再重复出现。
+ */
+export function partitionPinnedSessions(params: {
+  sessions: readonly DesktopSessionInfo[];
+  sessionMeta?: Record<string, SessionMetaOverride>;
+  searchQuery?: string;
+  registeredProjects?: readonly RegisteredProjectItem[];
+}): { pinnedSessions: DesktopSessionInfo[]; regularSessions: DesktopSessionInfo[] } {
+  const { sessions, sessionMeta, searchQuery, registeredProjects } = params;
+  const q = typeof searchQuery === "string" ? searchQuery.trim().toLowerCase() : "";
+  const pinnedSessions: DesktopSessionInfo[] = [];
+  const regularSessions: DesktopSessionInfo[] = [];
+
+  for (const session of sessions) {
+    if (!isSwarmWorkerSession(session) && Boolean(sessionMeta?.[session.id]?.pinned)) {
+      if (!q) {
+        pinnedSessions.push(session);
+        continue;
+      }
+      const normSession = normalizeProjectPathKey(session.cwd);
+      const projectMatched =
+        Boolean(registeredProjects?.length && normSession) &&
+        registeredProjects!.some((proj) => {
+          const normProj = normalizeProjectPathKey(proj.path);
+          if (!normProj) return false;
+          const prefix = normProj.endsWith("/") ? normProj : `${normProj}/`;
+          if (normSession !== normProj && !normSession.startsWith(prefix)) return false;
+          return (
+            (typeof proj.name === "string" && proj.name.toLowerCase().includes(q)) ||
+            proj.path.toLowerCase().includes(q) ||
+            normProj.includes(q)
+          );
+        });
+      if (projectMatched || sessionMatchesQuery(session, q, sessionMeta)) {
+        pinnedSessions.push(session);
+      }
+      continue;
+    }
+    regularSessions.push(session);
+  }
+
+  return { pinnedSessions, regularSessions };
+}
+
+function finalizeBucketGroups(
+  rawGroups: Iterable<SidebarProjectGroup>,
+  q: string,
+  sessionMeta: Record<string, SessionMetaOverride> | undefined,
+  keepEmpty: boolean
+): SidebarProjectGroup[] {
+  const result: SidebarProjectGroup[] = [];
+  for (const group of rawGroups) {
+    const rawSwarmItems = group.swarmItems ?? [];
+    if (!keepEmpty && group.items.length === 0 && rawSwarmItems.length === 0) {
+      continue;
+    }
+    if (q) {
+      const groupMatched =
+        group.label.toLowerCase().includes(q) ||
+        group.path.toLowerCase().includes(q) ||
+        normalizeProjectPathKey(group.path).includes(q);
+      const matchedItems = group.items.filter((s) => sessionMatchesQuery(s, q, sessionMeta));
+      const matchedSwarm = rawSwarmItems.filter((s) => sessionMatchesQuery(s, q, sessionMeta));
+      if (!groupMatched && matchedItems.length === 0 && matchedSwarm.length === 0) {
+        continue;
+      }
+      const nextItems = groupMatched ? group.items : matchedItems;
+      const nextSwarm = groupMatched ? rawSwarmItems : matchedSwarm;
+      if (!keepEmpty && nextItems.length === 0 && nextSwarm.length === 0) {
+        continue;
+      }
+      result.push({
+        ...group,
+        items: nextItems,
+        totalCount: nextItems.length,
+        runningCount: nextItems.filter((s) => s.isRunning).length,
+        ...(nextSwarm.length > 0
+          ? {
+              swarmItems: nextSwarm,
+              swarmRunningCount: nextSwarm.filter((s) => s.isRunning).length
+            }
+          : { swarmItems: undefined, swarmRunningCount: 0 })
+      });
+    } else {
+      result.push({
+        ...group,
+        totalCount: group.items.length,
+        runningCount: group.items.filter((s) => s.isRunning).length,
+        ...(rawSwarmItems.length > 0
+          ? {
+              swarmItems: rawSwarmItems,
+              swarmRunningCount: rawSwarmItems.filter((s) => s.isRunning).length
+            }
+          : { swarmItems: undefined, swarmRunningCount: 0 })
+      });
+    }
+  }
+  return result;
+}
+
+function pushSessionToGroup(group: SidebarProjectGroup, session: DesktopSessionInfo): void {
+  if (isSwarmWorkerSession(session)) {
+    if (!group.swarmItems) group.swarmItems = [];
+    group.swarmItems.push(session);
+  } else {
+    group.items.push(session);
+  }
+}
+
+/**
+ * 构建侧边栏多维度分组树：
+ * - `recent`（无）：返回单组 `__all__`；
+ * - `repo`：按代码仓库根路径聚合（Worktree 并入主仓库，无 Repo 归入末尾）；
+ * - `environment`：按执行环境（本地 / Worktree / 临时空间）分组；
+ * - `status`：按会话状态（待审批 / 运行中 / 已归档 / 空闲）分组；
+ * - `project`：聚合全部有效已注册项目、活跃目录与底部 `__unassigned__`。
  */
 export function buildSidebarProjectGroups(
   params: BuildSidebarProjectGroupsParams
@@ -196,7 +384,9 @@ export function buildSidebarProjectGroups(
     sessionGroupBy,
     isZh,
     searchQuery,
-    sessionMeta
+    sessionMeta,
+    pendingApprovalSessionIds,
+    runningSessionIds
   } = params;
   const q = typeof searchQuery === "string" ? searchQuery.trim().toLowerCase() : "";
   let locale: Locale = "en";
@@ -232,6 +422,174 @@ export function buildSidebarProjectGroups(
           : {})
       }
     ];
+  }
+
+  if (sessionGroupBy === "repo") {
+    const activeRepoNorm = normalizeProjectPathKey(stripWorktreeRawSuffix(activeCwd));
+    const projectByNorm = new Map<string, RegisteredProjectItem>();
+    for (const proj of registeredProjects) {
+      if (!proj?.exists) continue;
+      const normProj = normalizeProjectPathKey(proj.path);
+      if (!normProj || isInternalWorktreePath(normProj)) continue;
+      if (!projectByNorm.has(normProj)) projectByNorm.set(normProj, proj);
+    }
+    const sortedProjKeysDesc = Array.from(projectByNorm.keys()).sort((a, b) => b.length - a.length);
+    const repoBuckets = new Map<string, SidebarProjectGroup>();
+    const repoLatestUpdated = new Map<string, number>();
+
+    for (const session of sessions) {
+      const scratch = isScratchSessionPath(session.cwd);
+      let bucketKey = "repo:__no_repo__";
+      let bucketLabel = t("sx.sidebar.repoNone");
+      let bucketPath = "";
+      let isActiveRepo = false;
+
+      if (!scratch) {
+        const strippedRaw = stripWorktreeRawSuffix(session.cwd);
+        const repoNorm = normalizeProjectPathKey(strippedRaw);
+        const exactProj = repoNorm ? projectByNorm.get(repoNorm) : undefined;
+        const prefixProjKey = exactProj
+          ? repoNorm
+          : findLongestPrefixProjectKey(repoNorm, sortedProjKeysDesc);
+        const matchedProj = prefixProjKey ? projectByNorm.get(prefixProjKey) : undefined;
+        const resolvedNorm = matchedProj ? prefixProjKey! : repoNorm;
+        if (resolvedNorm) {
+          bucketKey = `repo:${resolvedNorm}`;
+          bucketPath = matchedProj?.path || strippedRaw;
+          bucketLabel = matchedProj?.name?.trim() || extractBasename(bucketPath);
+          isActiveRepo = Boolean(activeRepoNorm && (activeRepoNorm === resolvedNorm || activeRepoNorm.startsWith(`${resolvedNorm}/`)));
+        }
+      }
+
+      let bucket = repoBuckets.get(bucketKey);
+      if (!bucket) {
+        bucket = {
+          key: bucketKey,
+          kind: "repo",
+          label: bucketLabel,
+          path: bucketPath,
+          exists: bucketKey !== "repo:__no_repo__",
+          isActiveProject: isActiveRepo,
+          pinned: false,
+          lastOpenedAt: 0,
+          totalCount: 0,
+          runningCount: 0,
+          items: [],
+          swarmItems: [],
+          swarmRunningCount: 0
+        };
+        repoBuckets.set(bucketKey, bucket);
+      }
+      pushSessionToGroup(bucket, session);
+      const updatedTs = Date.parse(session.updatedAt) || 0;
+      if (updatedTs > (repoLatestUpdated.get(bucketKey) ?? 0)) {
+        repoLatestUpdated.set(bucketKey, updatedTs);
+      }
+    }
+
+    const visibleRepoGroups = finalizeBucketGroups(repoBuckets.values(), q, sessionMeta, false);
+    visibleRepoGroups.sort((a, b) => {
+      if (a.key === "repo:__no_repo__") return 1;
+      if (b.key === "repo:__no_repo__") return -1;
+      if (a.isActiveProject !== b.isActiveProject) return a.isActiveProject ? -1 : 1;
+      const updDiff = (repoLatestUpdated.get(b.key) ?? 0) - (repoLatestUpdated.get(a.key) ?? 0);
+      if (updDiff !== 0) return updDiff;
+      return a.label.localeCompare(b.label);
+    });
+    return visibleRepoGroups;
+  }
+
+  if (sessionGroupBy === "environment") {
+    const envOrder: Array<{ key: string; label: string }> = [
+      { key: "env:local", label: t("sx.sidebar.envLocal") },
+      { key: "env:worktree", label: t("sx.sidebar.envWorktree") },
+      { key: "env:scratch", label: t("sx.sidebar.envScratch") }
+    ];
+    const envBuckets = new Map<string, SidebarProjectGroup>(
+      envOrder.map(({ key, label }) => [
+        key,
+        {
+          key,
+          kind: "environment",
+          label,
+          path: "",
+          exists: true,
+          isActiveProject: false,
+          pinned: false,
+          lastOpenedAt: 0,
+          totalCount: 0,
+          runningCount: 0,
+          items: [],
+          swarmItems: [],
+          swarmRunningCount: 0
+        }
+      ])
+    );
+
+    for (const session of sessions) {
+      const targetKey = isScratchSessionPath(session.cwd)
+        ? "env:scratch"
+        : isInternalWorktreePath(session.cwd)
+          ? "env:worktree"
+          : "env:local";
+      const bucket = envBuckets.get(targetKey);
+      if (bucket) pushSessionToGroup(bucket, session);
+    }
+
+    return finalizeBucketGroups(
+      envOrder.map(({ key }) => envBuckets.get(key)!),
+      q,
+      sessionMeta,
+      false
+    );
+  }
+
+  if (sessionGroupBy === "status") {
+    const statusOrder: Array<{ key: string; label: string }> = [
+      { key: "status:approval", label: t("sx.sidebar.statusApproval") },
+      { key: "status:running", label: t("sx.sidebar.statusRunning") },
+      { key: "status:archived", label: t("sx.sidebar.statusArchived") },
+      { key: "status:idle", label: t("sx.sidebar.statusIdle") }
+    ];
+    const statusBuckets = new Map<string, SidebarProjectGroup>(
+      statusOrder.map(({ key, label }) => [
+        key,
+        {
+          key,
+          kind: "status",
+          label,
+          path: "",
+          exists: true,
+          isActiveProject: false,
+          pinned: false,
+          lastOpenedAt: 0,
+          totalCount: 0,
+          runningCount: 0,
+          items: [],
+          swarmItems: [],
+          swarmRunningCount: 0
+        }
+      ])
+    );
+
+    for (const session of sessions) {
+      const targetKey = pendingApprovalSessionIds?.has(session.id)
+        ? "status:approval"
+        : session.isRunning || runningSessionIds?.has(session.id)
+          ? "status:running"
+          : sessionMeta?.[session.id]?.archived
+            ? "status:archived"
+            : "status:idle";
+      const bucket = statusBuckets.get(targetKey);
+      if (bucket) pushSessionToGroup(bucket, session);
+    }
+
+    return finalizeBucketGroups(
+      statusOrder.map(({ key }) => statusBuckets.get(key)!),
+      q,
+      sessionMeta,
+      false
+    );
   }
 
   const activeNormKey = normalizeProjectPathKey(activeCwd);
@@ -346,47 +704,7 @@ export function buildSidebarProjectGroups(
   }
 
   // 4. 应用搜索过滤与统计计数更新
-  const visibleProjectGroups: SidebarProjectGroup[] = [];
-  for (const group of groupByNormPath.values()) {
-    const rawSwarmItems = group.swarmItems ?? [];
-    if (q) {
-      const groupMatched =
-        group.label.toLowerCase().includes(q) ||
-        group.path.toLowerCase().includes(q) ||
-        normalizeProjectPathKey(group.path).includes(q);
-      const matchedItems = group.items.filter((s) => sessionMatchesQuery(s, q, sessionMeta));
-      const matchedSwarm = rawSwarmItems.filter((s) => sessionMatchesQuery(s, q, sessionMeta));
-      if (!groupMatched && matchedItems.length === 0 && matchedSwarm.length === 0) {
-        continue;
-      }
-      const nextItems = groupMatched ? group.items : matchedItems;
-      const nextSwarm = groupMatched ? rawSwarmItems : matchedSwarm;
-      visibleProjectGroups.push({
-        ...group,
-        items: nextItems,
-        totalCount: nextItems.length,
-        runningCount: nextItems.filter((s) => s.isRunning).length,
-        ...(nextSwarm.length > 0
-          ? {
-              swarmItems: nextSwarm,
-              swarmRunningCount: nextSwarm.filter((s) => s.isRunning).length
-            }
-          : { swarmItems: undefined, swarmRunningCount: 0 })
-      });
-    } else {
-      visibleProjectGroups.push({
-        ...group,
-        totalCount: group.items.length,
-        runningCount: group.items.filter((s) => s.isRunning).length,
-        ...(rawSwarmItems.length > 0
-          ? {
-              swarmItems: rawSwarmItems,
-              swarmRunningCount: rawSwarmItems.filter((s) => s.isRunning).length
-            }
-          : { swarmItems: undefined, swarmRunningCount: 0 })
-      });
-    }
-  }
+  const visibleProjectGroups = finalizeBucketGroups(groupByNormPath.values(), q, sessionMeta, true);
 
   // 5. 项目排序：置顶优先 -> 最近打开时间倒序 -> 名称字母序
   visibleProjectGroups.sort((a, b) => {
@@ -488,6 +806,52 @@ export function readCollapsedGroups(): Record<string, boolean> {
   } catch {
     return {};
   }
+}
+
+/**
+ * 解析侧边栏分组头部计数文案（统一处理对话模式与代码模式下 5 种分组维度）。
+ */
+export function resolveSidebarHeaderLabel(params: {
+  isChatMode: boolean;
+  sessionGroupBy: SessionGroupBy;
+  recentTotalCount: number;
+  projectGroupCount: number;
+  groupCount: number;
+  t: TranslatorFn;
+}): string {
+  const { isChatMode, sessionGroupBy, recentTotalCount, projectGroupCount, groupCount, t } = params;
+  if (isChatMode) return t("sx.sidebar.chatSessionsCount", { count: recentTotalCount });
+  if (sessionGroupBy === "recent") return t("sx.sidebar.allSessionsCount", { count: recentTotalCount });
+  if (sessionGroupBy === "repo") return t("sx.sidebar.reposCount", { count: groupCount });
+  if (sessionGroupBy === "environment") return t("sx.sidebar.environmentsCount", { count: groupCount });
+  if (sessionGroupBy === "status") return t("sx.sidebar.statusesCount", { count: groupCount });
+  return t("sx.sidebar.projectsCount", { count: projectGroupCount });
+}
+
+/**
+ * 在不分组视图下解析单条会话所属项目的展示徽标文本。
+ */
+export function resolveSessionProjectLabel(
+  sessionCwd: string,
+  registeredProjects: readonly RegisteredProjectItem[],
+  t: TranslatorFn
+): string {
+  const normSession = normalizeProjectPathKey(sessionCwd);
+  if (!normSession) return t("sx.sidebar.scratchPill");
+  let bestMatch: RegisteredProjectItem | null = null;
+  let bestLen = -1;
+  for (const proj of registeredProjects) {
+    const normProj = normalizeProjectPathKey(proj.path);
+    if (!normProj) continue;
+    const prefix = normProj.endsWith("/") ? normProj : `${normProj}/`;
+    if ((normSession === normProj || normSession.startsWith(prefix)) && normProj.length > bestLen) {
+      bestLen = normProj.length;
+      bestMatch = proj;
+    }
+  }
+  if (bestMatch) return bestMatch.name?.trim() || extractBasename(bestMatch.path);
+  if (normSession.includes("/.equaxis/scratch-sessions")) return t("sx.sidebar.scratchPill");
+  return extractBasename(sessionCwd);
 }
 
 /**

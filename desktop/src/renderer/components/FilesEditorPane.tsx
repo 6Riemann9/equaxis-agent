@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { FileTreeNode } from "@shared/protocol";
 import { isHtmlFilePath } from "../lib/chat-file-links";
+import { appendMentionAttachment } from "../lib/composer-attachments";
 import { useT } from "../lib/i18n";
 import {
   ensureHighlighterReady,
@@ -161,7 +162,7 @@ export const FilesEditorPane: React.FC = () => {
   const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
   const setEditorDraft = useDesktopStore((s) => s.setEditorDraft);
   const saveFileEditor = useDesktopStore((s) => s.saveFileEditor);
-  const appendToComposer = useDesktopStore((s) => s.appendToComposer);
+  const setComposerAttachments = useDesktopStore((s) => s.setComposerAttachments);
   const setCommandPaletteOpen = useDesktopStore((s) => s.setCommandPaletteOpen);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
@@ -433,7 +434,7 @@ export const FilesEditorPane: React.FC = () => {
             <>
               <button
                 type="button"
-                onClick={() => appendToComposer(`@${currentRelPath} `)}
+                onClick={() => setComposerAttachments((prev) => appendMentionAttachment(prev, currentRelPath))}
                 className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50"
               >
                 <AtSign className="h-3 w-3 text-[var(--accent-primary)]" />

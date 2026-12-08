@@ -78,6 +78,12 @@ export class StreamStallWatchdog {
     this.reschedule();
   }
 
+  beginSubTurn(): void {
+    if (!this.active) return;
+    this.hasProgress = false;
+    this.reschedule();
+  }
+
   noteProgress(): void {
     if (!this.active) return;
     this.hasProgress = true;

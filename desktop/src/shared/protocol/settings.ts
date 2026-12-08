@@ -25,7 +25,7 @@ export type TopNavMode = "chat" | "code";
 
 export type SidebarView = "sessions" | "cowork" | "scheduled" | "customize";
 
-export type WorkspacePaneId =
+export type BuiltinWorkspacePaneId =
   | "chat"
   | "diff"
   | "files"
@@ -34,6 +34,10 @@ export type WorkspacePaneId =
   | "sidechat"
   | "inspector"
   | "swarm";
+
+export type SessionWorkspacePaneId = `session:${string}`;
+
+export type WorkspacePaneId = BuiltinWorkspacePaneId | SessionWorkspacePaneId;
 
 export type VerbosityMode = "normal" | "verbose" | "summary";
 

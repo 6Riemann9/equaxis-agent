@@ -233,3 +233,40 @@ test("getPaneDockSide resolves direct parent split side accurately", async () =>
   const resetWithInspector = m.resetPaneLayout(["inspector", "chat"]);
   assert.deepEqual(m.collectPanes(resetWithInspector), ["chat", "inspector"]);
 });
+
+test("dynamic session:* panes support 3+ concurrent sessions, insertPaneAtZone, and in-place focus swap", async () => {
+  const m = await loadSplitLayout();
+  const s2 = m.makeSessionPaneId("sess-2");
+  const s3 = m.makeSessionPaneId("sess-3");
+  const s4 = m.makeSessionPaneId("sess-4");
+
+  assert.equal(m.isSessionPaneId(s2), true);
+  assert.equal(m.extractSessionPaneId(s2), "sess-2");
+
+  // 1 -> 2 -> 3 -> 4 sessions tiled simultaneously across horizontal & vertical splits
+  let layout = m.createDefaultLayout();
+  layout = m.insertPaneAtZone(layout, s2, "chat", "right");
+  layout = m.insertPaneAtZone(layout, s3, s2, "bottom");
+  layout = m.insertPaneAtZone(layout, s4, "chat", "left");
+  assert.deepEqual(m.collectPanes(layout), [s4, "chat", s2, s3]);
+
+  // Moving an already-open session pane repositions it cleanly
+  const moved = m.insertPaneAtZone(layout, s3, s4, "top");
+  assert.deepEqual(m.collectPanes(moved), [s3, s4, "chat", s2]);
+
+  // Swapping active primary focus keeps slots stationary with zero duplicates
+  const swapped = m.swapSessionLeafWithPrimary(layout, "sess-2", "sess-1");
+  assert.deepEqual(
+    m.collectPanes(swapped),
+    [s4, m.makeSessionPaneId("sess-1"), "chat", s3]
+  );
+
+  // Validation & reset preserve valid session:* leaves
+  const normalized = m.validateAndNormalizeLayout(swapped);
+  assert.deepEqual(
+    m.collectPanes(normalized),
+    [s4, m.makeSessionPaneId("sess-1"), "chat", s3]
+  );
+  const reset = m.resetPaneLayout(["terminal", s2, "chat"]);
+  assert.deepEqual(m.collectPanes(reset), ["chat", s2, "terminal"]);
+});

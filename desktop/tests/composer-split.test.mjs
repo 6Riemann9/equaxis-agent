@@ -228,13 +228,13 @@ test("拆分后的 ComposerBox、MessageAttachmentsList 与子组件辅助函数
   const builtins = slashMod.getBuiltinSlashCommands(true);
   assert.deepEqual(
     builtins.map((c) => c.name),
-    ["code-review", "ultrareview", "compact", "plan", "swarm"]
+    ["code-review", "ultrareview", "compact", "plan", "btw", "learn", "grill-me", "swarm"]
   );
   const merged = slashMod.mergeSlashCommands(builtins, [
     { name: "compact", description: "duplicate ignored", source: "custom" },
     { name: "deploy", description: "Deploy app", source: "skill" }
   ]);
-  assert.equal(merged.length, 6);
+  assert.equal(merged.length, 9);
   assert.equal(slashMod.filterSlashCommands(merged, "dep")[0]?.name, "deploy");
   assert.equal(slashMod.filterSlashCommands(merged, "swa")[0]?.name, "swarm");
 
@@ -249,6 +249,63 @@ test("拆分后的 ComposerBox、MessageAttachmentsList 与子组件辅助函数
   assert.equal(parsedTask.promptText, "实现贪吃蛇并行开发");
   assert.match(parsedTask.promptPrefix || "", /swarm/);
   assert.equal(slashMod.parseSwarmSlashCommand("hello world", true).matched, false);
+
+  const slashMenuHtml = renderToStaticMarkup(
+    React.createElement(slashMod.ComposerSlashMenu, {
+      open: true,
+      commands: builtins,
+      selectedIdx: 6,
+      locale: "zh",
+      onSelectCommand: () => {}
+    })
+  );
+  assert.ok(slashMenuHtml.includes('data-selected="true"'));
+  const selectedButtons = slashMenuHtml
+    .split("</button>")
+    .filter((chunk) => chunk.includes('data-selected="true"'));
+  assert.equal(selectedButtons.length, 1);
+  assert.ok(selectedButtons[0].includes(builtins[6].name));
+
+  for (const menuFile of ["ComposerSlashMenu.tsx", "ComposerFileSearchMenu.tsx"]) {
+    const src = fs.readFileSync(path.join(composerDir, menuFile), "utf8");
+    assert.ok(
+      src.includes('scrollIntoView({ block: "nearest" })'),
+      `${menuFile} 缺少方向键自动滚动跟随 scrollIntoView({ block: "nearest" })`
+    );
+  }
+
+  const manyCommands = Array.from({ length: 25 }, (_, i) => ({
+    name: `cmd-${i + 1}`,
+    description: i === 24 ? "alpha prefix match fallback" : `Command #${i + 1}`,
+    source: "extension"
+  }));
+  manyCommands.push({ name: "alpha-first", description: "unrelated", source: "skill" });
+  const allUnfiltered = slashMod.filterSlashCommands(manyCommands, "");
+  assert.equal(allUnfiltered.length, 26, "空查询应完整返回全部斜杠命令，不得被硬截断为 10 条");
+
+  const ranked = slashMod.filterSlashCommands(manyCommands, "alpha");
+  assert.equal(ranked[0]?.name, "alpha-first", "名称前缀匹配应优先排在描述匹配之前");
+  assert.equal(ranked[1]?.name, "cmd-25");
+
+  const filteredSlashHtml = renderToStaticMarkup(
+    React.createElement(slashMod.ComposerSlashMenu, {
+      open: true,
+      commands: builtins,
+      selectedIdx: 0,
+      locale: "zh",
+      query: "pl",
+      totalCount: 52,
+      onSelectCommand: () => {}
+    })
+  );
+  assert.ok(filteredSlashHtml.includes("/pl"));
+  assert.ok(filteredSlashHtml.includes("8 / 52 条命令"));
+
+  const composerSrc = fs.readFileSync(composerBoxPath, "utf8");
+  const triggerMatch = /const slashMatch = (\/.*?\/)\.exec\(before\);/.exec(composerSrc);
+  assert.ok(triggerMatch, "ComposerBox 应包含斜杠触发正则");
+  const slashTriggerRegex = new RegExp(triggerMatch[1].slice(1, -1));
+  assert.equal(slashTriggerRegex.test("/skill:demo-test"), true, "斜杠触发正则应支持冒号触发 Skill 命令");
 
   assert.equal(permMod.getPermissionLabel("plan", "en"), "Plan mode");
   assert.equal(permMod.getPermissionLabel("default", "zh"), "询问权限");

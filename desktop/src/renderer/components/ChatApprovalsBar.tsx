@@ -8,6 +8,7 @@ import type {
 } from "@shared/protocol";
 import { localizeApprovalReason } from "../lib/approval-display";
 import { type Locale, type TranslatorFn, useT } from "../lib/i18n";
+import { AskUserPromptCard } from "./chat/AskUserPromptCard";
 
 function formatApprovalRiskBadge(risk: string | undefined, t: TranslatorFn) {
   const normalized = String(risk ?? "high").toLowerCase();
@@ -40,11 +41,11 @@ export interface ChatApprovalsBarProps {
   sessionApprovalRules: readonly SessionApprovalRuleItem[];
   locale: Locale;
   widthClass: string;
-  onResolveApproval: (id: string, decision: ApprovalDecision) => Promise<void>;
+  onResolveApproval: (id: string, decision: ApprovalDecision, responseValue?: string) => Promise<void>;
   onRevokeSessionRule: (params?: { id?: string }) => Promise<void>;
 }
 
-/** 会话线程底部的内联待审批卡片与本会话已放行规则条 */
+/** 会话线程底部的内联待审批卡片、主动提问卡片与本会话已放行规则条 */
 export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
   approvals,
   sessionApprovalRules,
@@ -58,12 +59,33 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
     return null;
   }
 
+  const askUserItems = approvals.filter(
+    (item) => item.interactionKind === "ask_user" || item.toolName === "ask_user"
+  );
+  const securityApprovals = approvals.filter(
+    (item) => item.interactionKind !== "ask_user" && item.toolName !== "ask_user"
+  );
+  const hasSecurityBanner = securityApprovals.length > 0 || sessionApprovalRules.length > 0;
+
   return (
     <div
       data-testid="inline-approvals-bar"
-      className="shrink-0 space-y-2 border-t border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-4 py-2.5"
+      className={`shrink-0 space-y-2 border-t px-4 py-2.5 ${
+        hasSecurityBanner
+          ? "border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)]"
+          : "border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60"
+      }`}
     >
-      {approvals.map((item) => {
+      {askUserItems.map((item) => (
+        <AskUserPromptCard
+          key={item.id}
+          item={item}
+          locale={locale}
+          widthClass={widthClass}
+          onResolve={onResolveApproval}
+        />
+      ))}
+      {securityApprovals.map((item) => {
         const riskBadge = formatApprovalRiskBadge(item.risk, t);
         const canRememberSession =
           !item.isEscalation && String(item.risk).toLowerCase() !== "blocked";

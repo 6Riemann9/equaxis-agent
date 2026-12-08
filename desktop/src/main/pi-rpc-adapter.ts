@@ -151,7 +151,7 @@ export class PiRpcAdapter implements AgentBackend {
   private readonly defaultDedupWindowMs?: number;
   private readonly autoRetryOnTtftStallDefault: boolean;
 
-  private activeTtftTimeoutMs = 45_000;
+  private activeTtftTimeoutMs = 30_000;
   private activeStreamIdleTimeoutMs = 90_000;
   private readonly stallWatchdog = new StreamStallWatchdog(
     () => ({
@@ -161,7 +161,8 @@ export class PiRpcAdapter implements AgentBackend {
     }),
     (waitingTtft) => this.handleStreamStall(waitingTtft)
   );
-  private ttftRetriedForTurn = false;
+  private stallRetryCount = 0;
+  private turnHadTools = false;
   private lastPromptParams: AgentBackendPromptParams | null = null;
   private lastPromptSignature: string | null = null;
   private lastPromptAt = 0;
@@ -310,17 +311,31 @@ export class PiRpcAdapter implements AgentBackend {
     if (!rpc || this.stopping) return;
     await rpc.abort().catch(() => {});
 
-    if (waitingTtft && !this.ttftRetriedForTurn && this.lastPromptParams && this.autoRetryOnTtftStallDefault) {
-      this.ttftRetriedForTurn = true;
+    if (
+      waitingTtft &&
+      this.stallRetryCount < 2 &&
+      this.lastPromptParams &&
+      this.autoRetryOnTtftStallDefault
+    ) {
+      this.stallRetryCount += 1;
+      const isSubTurn = this.turnHadTools;
       this.streamState.isRunning = false;
       this.emit({
         sessionId: this.sessionId,
         type: "system_notice",
         level: "warn",
-        message: `[stream_stalled] 首字输出超时 (${this.activeTtftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
+        message: isSubTurn
+          ? `[stream_stalled] 上游模型在工具完成后 ${this.activeTtftTimeoutMs}ms 内未返回首字，正在中止并自动续跑`
+          : `[stream_stalled] 首字输出超时 (${this.activeTtftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
       });
       try {
-        await this.dispatchPromptInternal(this.lastPromptParams, true);
+        const retryPayload = isSubTurn
+          ? {
+              message:
+                "Continue from the completed tool results above without repeating already-executed tool calls."
+            }
+          : this.lastPromptParams;
+        await this.dispatchPromptInternal(retryPayload, true);
         return;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -343,6 +358,8 @@ export class PiRpcAdapter implements AgentBackend {
     const evType = String(raw?.type ?? "");
     if (evType === "agent_start") {
       this.stallWatchdog.startTurn();
+    } else if (evType === "turn_start") {
+      this.stallWatchdog.beginSubTurn();
     } else if (evType === "message_update") {
       const delta = raw?.assistantMessageEvent?.delta;
       const aeType = raw?.assistantMessageEvent?.type;
@@ -350,9 +367,13 @@ export class PiRpcAdapter implements AgentBackend {
         this.stallWatchdog.noteProgress();
       }
     } else if (evType === "tool_execution_start") {
+      this.turnHadTools = true;
       this.stallWatchdog.noteProgress();
     } else if (evType === "agent_end" || evType === "agent_settled") {
       this.stallWatchdog.endTurn();
+      // 回合正常结束后重置短窗去重态，避免后续 < 1500ms 合法重发同文本被误吞
+      this.lastPromptSignature = null;
+      this.lastPromptAt = 0;
     }
 
     handlePiRpcEvent(
@@ -417,7 +438,8 @@ export class PiRpcAdapter implements AgentBackend {
     this.resetTransientRunState(false);
     this.stagedStructuredEvents.length = 0;
     this.sessionApprovalRules.length = 0;
-    this.ttftRetriedForTurn = false;
+    this.stallRetryCount = 0;
+    this.turnHadTools = false;
     this.lastPromptParams = null;
     this.lastPromptSignature = null;
     this.lastPromptAt = 0;
@@ -428,7 +450,7 @@ export class PiRpcAdapter implements AgentBackend {
     this.activeTtftTimeoutMs = resolveNonNegativeTimeoutMs(
       startExtra.ttftTimeoutMs ?? this.defaultTtftTimeoutMs,
       "EQUAXIS_LLM_TTFT_TIMEOUT_MS",
-      45_000
+      30_000
     );
     this.activeStreamIdleTimeoutMs = resolveNonNegativeTimeoutMs(
       startExtra.streamIdleTimeoutMs ?? this.defaultStreamIdleTimeoutMs,
@@ -610,7 +632,8 @@ export class PiRpcAdapter implements AgentBackend {
     this.lastPromptSignature = signature;
     this.lastPromptAt = now;
     if (!isStallRetry) {
-      this.ttftRetriedForTurn = false;
+      this.stallRetryCount = 0;
+      this.turnHadTools = false;
       this.lastPromptParams = {
         message: params.message,
         ...(params.images ? { images: params.images } : {}),

@@ -444,6 +444,27 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     }
   }, [active, paneVisible, compact]);
 
+  // 发送从对话代码块「运行」触发的待执行终端命令
+  const pendingTerminalCommand = useDesktopStore((s) => s.pendingTerminalCommand);
+  const consumePendingTerminalCommand = useDesktopStore((s) => s.consumePendingTerminalCommand);
+  useEffect(() => {
+    if (!active || !pendingTerminalCommand || tab.status !== "ready" || !tab.ptyId) {
+      return;
+    }
+    const ptyId = tab.ptyId;
+    const cmd = consumePendingTerminalCommand();
+    if (!cmd) return;
+    const timer = window.setTimeout(() => {
+      void getDesktopClient()
+        .ptyWrite({
+          id: ptyId,
+          dataBase64: encodeUtf8ToBase64(`${cmd}\r`)
+        })
+        .catch(() => undefined);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [active, pendingTerminalCommand, tab.status, tab.ptyId, consumePendingTerminalCommand]);
+
   const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     const term = termRef.current;
     if (!term) return;

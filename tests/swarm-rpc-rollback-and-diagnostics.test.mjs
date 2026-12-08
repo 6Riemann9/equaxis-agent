@@ -423,3 +423,81 @@ test("BUG-024+: onIdleStall 先于 abort 发射 error(stream_stalled) 且不重�
     "onForceIdle 不得在 agent_settled 后重复发送 status:isRunning=false"
   );
 });
+
+test("工具完成后新子回合 (turn_start) 0-token 假死按 ttftTimeoutMs 快速触发中止并自动续跑", async (t) => {
+  const promptMessages = [];
+  let abortCount = 0;
+  let activeChild = null;
+
+  const backend = createDefaultPiRpcSessionBackend({
+    cliPath: "mock-subturn-ttft-cli.mjs",
+    spawnImpl: () => {
+      activeChild = createFakeChild((cmd, ch) => {
+        if (cmd.type === "get_state") {
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "get_state", success: true, data: {} })}\n`);
+          return;
+        }
+        if (cmd.type === "abort") {
+          abortCount += 1;
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "abort", success: true })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "agent_end" })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "agent_settled" })}\n`);
+          return;
+        }
+        if (cmd.type === "prompt") {
+          promptMessages.push(cmd.message);
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "agent_start" })}\n`);
+          if (promptMessages.length === 1) {
+            // 子回合 1 正常产流并执行工具，随后 turn_start 开启子回合 2 但 0-token 假死
+            ch.stdout.write(`${JSON.stringify({ type: "turn_start" })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "checking" } })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "tool_execution_start", toolCallId: "tc-sub-1", toolName: "bash", args: { command: "git diff --stat" } })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "tool_execution_end", toolCallId: "tc-sub-1", isError: false, result: { content: [{ type: "text", text: "1 file changed" }] } })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "turn_end" })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "turn_start" })}\n`);
+          } else {
+            // 自动续跑回合成功返回最终文本并收尾
+            ch.stdout.write(`${JSON.stringify({ type: "turn_start" })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "continued ok" } })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop" } })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "agent_end" })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "agent_settled" })}\n`);
+          }
+          return;
+        }
+        ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} })}\n`);
+      });
+      return activeChild;
+    }
+  });
+  t.after(() => backend.stop().catch(() => null));
+
+  const events = [];
+  backend.onEvent((ev) => events.push(ev));
+
+  await backend.start({
+    sessionId: "sess-subturn-ttft",
+    cwd: process.cwd(),
+    ttftTimeoutMs: 60,
+    streamIdleTimeoutMs: 600
+  });
+
+  const startedAt = Date.now();
+  await backend.prompt({ message: "run diff check" });
+
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline && !events.some((e) => e.type === "text_delta" && e.delta === "continued ok")) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const elapsed = Date.now() - startedAt;
+
+  assert.equal(abortCount, 1);
+  assert.equal(promptMessages.length, 2);
+  assert.match(promptMessages[1], /Continue from the completed tool results above/);
+  assert.equal(elapsed < 450, true, `应在 ttftTimeoutMs 内完成自动续跑，而非干等 streamIdleTimeoutMs (elapsed=${elapsed}ms)`);
+  assert.ok(events.some((e) => e.type === "system_notice" && e.level === "warn" && /stream_stalled/.test(e.message)));
+  assert.equal(events.some((e) => e.type === "error"), false);
+});

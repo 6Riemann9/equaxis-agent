@@ -7,6 +7,7 @@ import type {
   BackgroundTasksSnapshot,
   BootstrapPayload,
   BrandThemeId,
+  BuiltinWorkspacePaneId,
   ChatMessage,
   ChatMessageAttachment,
   CompanionOverviewData,
@@ -56,15 +57,17 @@ import type {
 } from "@shared/protocol";
 import type { ComposerAttachment } from "../../lib/composer-attachments";
 import type { Locale } from "../../lib/i18n";
+import type { SplitCompareSide } from "../../lib/session-screen-drop";
 import type { McpAppResourceInput } from "../../lib/mcp-apps";
 import type { QueuedPromptItem } from "../../lib/prompt-queue";
 import type { PaneDropZone, SplitDirection, SplitLayoutNode } from "../../lib/split-layout";
+import type { SessionGroupBy } from "../../lib/sidebar-projects";
 import type { SessionMessageWindowMeta } from "../session-retention";
 
 export type RightTab = "diff" | "preview" | "governance" | "file";
 export type ThemeMode = "dark" | "light";
 export type SessionFilter = "active" | "archived";
-export type SessionGroupBy = "recent" | "project";
+export type { SessionGroupBy };
 
 export interface NavHistoryEntry {
   topMode: TopNavMode;
@@ -81,7 +84,7 @@ export interface TerminalTabItem {
   recentOutput: string;
 }
 
-export type SecondaryPaneId = Exclude<WorkspacePaneId, "chat">;
+export type SecondaryPaneId = Exclude<BuiltinWorkspacePaneId, "chat">;
 
 /** 跨 Slice 共享的异步请求世代计数器，用于丢弃过期并发响应 */
 export const storeEpochs = {
@@ -138,6 +141,7 @@ export interface LayoutSlice {
   // Shell & navigation
   topMode: TopNavMode;
   sidebarView: SidebarView;
+  lastActiveSessionByMode: Record<TopNavMode, string | null>;
   navHistory: NavHistoryEntry[];
   navHistoryIndex: number;
   sidebarOpen: boolean;
@@ -162,7 +166,10 @@ export interface LayoutSlice {
   openPanes: WorkspacePaneId[];
   minimizedPanes: SecondaryPaneId[];
   maximizedPane: WorkspacePaneId | null;
+  chatPaneLayout: SplitLayoutNode;
+  chatMaximizedPane: WorkspacePaneId | null;
   splitCompareRatio: number;
+  splitCompareSide: SplitCompareSide;
   customLayoutPresets: WorkspaceLayoutPreset[];
   projectLayoutBindings: Record<string, string>;
   activeLayoutPresetId: string | null;
@@ -222,7 +229,18 @@ export interface LayoutSlice {
   togglePaneSplitDirection: (pane: WorkspacePaneId) => void;
   resetPaneLayout: () => void;
   setSplitCompareRatio: (ratio: number) => void;
+  setSplitCompareSide: (side: SplitCompareSide) => void;
   setMaximizedPane: (pane: WorkspacePaneId | null) => void;
+
+  moveChatPane: (
+    sourcePane: WorkspacePaneId,
+    targetPane: WorkspacePaneId | null,
+    zone: PaneDropZone
+  ) => void;
+  closeChatPane: (pane: WorkspacePaneId) => void;
+  setChatSplitRatio: (splitId: string, ratio: number) => void;
+  toggleChatPaneSplitDirection: (pane: WorkspacePaneId) => void;
+  setChatMaximizedPane: (pane: WorkspacePaneId | null) => void;
 
   syncLayoutPresetsFromSettings: (settingsPresets?: DesktopLayoutPresetsSettings) => void;
   applyLayoutPreset: (presetId: string, opts?: { skipPersist?: boolean }) => boolean;
@@ -266,6 +284,7 @@ export interface WorkspaceSlice {
 
   terminalTabs: TerminalTabItem[];
   activeTerminalTabId: string | null;
+  pendingTerminalCommand: string | null;
 
   switchWorkspace: (nextCwd: string) => Promise<void>;
   pickWorkspaceDirectory: () => Promise<void>;
@@ -306,6 +325,8 @@ export interface WorkspaceSlice {
   setTerminalTabPty: (tabId: string, ptyId: string, title?: string) => void;
   markTerminalTabExited: (ptyId: string, code: number | null) => void;
   appendTerminalOutput: (ptyId: string, chunk: string) => void;
+  runCommandInTerminal: (command: string) => void;
+  consumePendingTerminalCommand: () => string | null;
 }
 
 /** 会话管理、消息缓存淘汰、Agent 流式事件、输入草稿与 SideChat Slice */
@@ -336,6 +357,8 @@ export interface SessionSlice {
   reviewComments: InlineReviewComment[];
   composerDraft: string;
   composerAttachments: ComposerAttachment[];
+  composerDraftsBySession: Record<string, string>;
+  composerAttachmentsBySession: Record<string, ComposerAttachment[]>;
 
   executionEnv: ExecutionEnv;
   sshHosts: SshHostEntry[];
@@ -343,6 +366,8 @@ export interface SessionSlice {
 
   sideChatMessages: SideChatMessage[];
   sideChatLoading: boolean;
+  sideChatQuotedText: string | null;
+  sideChatDrawerOpen: boolean;
 
   setExecutionEnv: (env: ExecutionEnv) => void;
   setSelectedSshHost: (alias: string | null) => void;
@@ -354,7 +379,12 @@ export interface SessionSlice {
   reassignSession: (sessionId: string, targetCwd: string) => Promise<void>;
   selectSession: (
     session: DesktopSessionInfo,
-    opts?: { split?: boolean; keepWorkspace?: boolean }
+    opts?: { split?: boolean; splitSide?: SplitCompareSide; keepWorkspace?: boolean }
+  ) => Promise<void>;
+  /** 将指定会话直接平铺打开到工作区二分屏树的指定窗格与停靠方位（支持 2/3/4+ 多会话并存） */
+  openSessionInSplit: (
+    session: DesktopSessionInfo,
+    opts?: { targetPane?: WorkspacePaneId | null; zone?: PaneDropZone; mode?: TopNavMode }
   ) => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
   /** 向上分页拉取指定会话更早的历史消息并从尾部截断以维持内存窗口上限 */
@@ -378,16 +408,18 @@ export interface SessionSlice {
     cwd?: string;
     isolatedWorktree?: boolean;
     branchName?: string;
+    mode?: TopNavMode;
   }) => Promise<DesktopSessionInfo | null>;
   setPermissionMode: (mode: PermissionMode, opts?: { markExplicit?: boolean }) => Promise<void>;
   cyclePermissionMode: () => Promise<void>;
   clearPermissionNotice: () => void;
 
-  setComposerDraft: (value: string) => void;
+  setComposerDraft: (value: string, sessionId?: string) => void;
   setComposerAttachments: (
-    updater: ComposerAttachment[] | ((prev: ComposerAttachment[]) => ComposerAttachment[])
+    updater: ComposerAttachment[] | ((prev: ComposerAttachment[]) => ComposerAttachment[]),
+    sessionId?: string
   ) => void;
-  appendToComposer: (snippet: string) => void;
+  appendToComposer: (snippet: string, sessionId?: string) => void;
   sendPrompt: (
     text: string,
     overrideComments?: InlineReviewComment[],
@@ -406,8 +438,8 @@ export interface SessionSlice {
   removeQueuedPrompt: (sessionId: string, itemId: string) => void;
   steerQueuedPrompt: (sessionId: string, itemId: string) => Promise<boolean>;
   flushNextQueuedPrompt: (sessionId: string) => Promise<boolean>;
-  abortAgent: () => Promise<void>;
-  compactSession: () => Promise<boolean | void>;
+  abortAgent: (targetSessionId?: string) => Promise<void>;
+  compactSession: (targetSessionId?: string) => Promise<boolean | void>;
   setModel: (provider: string, modelId: string) => Promise<void>;
   setThinkingLevel: (level: string) => Promise<void>;
   handleAgentEvent: (event: AgentStreamEvent) => void;
@@ -421,6 +453,12 @@ export interface SessionSlice {
 
   askSideChat: (question: string) => Promise<void>;
   clearSideChat: () => void;
+  openSideChatWithQuote: (quote?: string | null) => void;
+  clearSideChatQuote: () => void;
+  setSideChatDrawerOpen: (open: boolean) => void;
+  forkSessionAtMessage: (sessionId: string, targetMessageId: string) => Promise<DesktopSessionInfo | null>;
+  rewindAndResendMessage: (sessionId: string, messageId: string, nextText: string) => Promise<boolean>;
+  togglePinMessage: (sessionId: string, messageId: string) => Promise<void>;
 
   addReviewComment: (comment: Omit<InlineReviewComment, "id" | "createdAt">) => void;
   removeReviewComment: (id: string) => void;
@@ -469,7 +507,7 @@ export interface GovernanceSlice {
   removeProject: (projectPath: string) => Promise<void>;
   pruneMissingProjects: () => Promise<void>;
   refreshGovernance: (targetCwd?: string) => Promise<void>;
-  resolveApproval: (id: string, decision: ApprovalDecision) => Promise<void>;
+  resolveApproval: (id: string, decision: ApprovalDecision, responseValue?: string) => Promise<void>;
   refreshSessionApprovalRules: (targetCwd?: string, sessionId?: string) => Promise<void>;
   revokeSessionApprovalRule: (params?: {
     id?: string;

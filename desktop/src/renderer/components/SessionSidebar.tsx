@@ -4,25 +4,29 @@ import {
   FolderPlus, Keyboard, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings, SlidersHorizontal,
   SplitSquareHorizontal, X
 } from "lucide-react";
-import type { BackgroundApprovalItem, BackgroundSessionTaskItem, DesktopSessionInfo, GitWorktreeInfo, RegisteredProjectItem } from "@shared/protocol";
+import type { DesktopSessionInfo, GitWorktreeInfo } from "@shared/protocol";
 import { resolveSessionDisplayTitle } from "@shared/session-naming";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
-import { formatElapsedCompact } from "../lib/agent-activity";
-import { getDesktopClient } from "../lib/client";
-import { useT, type TranslatorFn } from "../lib/i18n";
+import { isAskUserApprovalItem } from "../lib/approval-display";
+import { useT } from "../lib/i18n";
 import { isSwarmWorkerSession } from "../lib/swarm-sessions";
 import { useImeSafeEnter } from "../lib/useImeSafeEnter";
-import { orderQuickSwitchSessions, readSessionSortBy, SESSION_SORT_STORAGE_KEY, sortSessionList, type SessionSortBy } from "../lib/session-order";
-import { buildSidebarProjectGroups, normalizeProjectPathKey, readCollapsedGroups, resolveGroupVisibleItems, SIDEBAR_DEFAULT_VISIBLE_SESSIONS, writeCollapsedGroups, type SidebarProjectGroup } from "../lib/sidebar-projects";
+import { filterSessionsByMode, orderQuickSwitchSessions, readManualSessionOrder, readSessionSortBy, SESSION_SORT_STORAGE_KEY, sortSessionList, writeManualSessionOrder, type SessionSortBy } from "../lib/session-order";
+import { buildSidebarProjectGroups, formatCompactRelativeAge, partitionPinnedSessions, readCollapsedGroups, resolveGroupVisibleItems, resolveSessionProjectLabel, resolveSidebarHeaderLabel, SIDEBAR_DEFAULT_VISIBLE_SESSIONS, writeCollapsedGroups, type SidebarProjectGroup } from "../lib/sidebar-projects";
 import { BRAND_THEME_META, createSpring, isReducedMotionActive, useSpringIndicator, type SpringController } from "../lib/spring";
-import { findMainWorktree, findSessionWorktree, normalizeWorktreePath, resolveMainBranch, resolveWorktreeExitPlan, type WorktreeExitAction } from "../lib/worktree-exit";
+import { resolveMainBranch, type WorktreeExitAction } from "../lib/worktree-exit";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { NerdChatStreamIcon, NerdCodeWorkspaceIcon, NerdCoworkMeshIcon } from "./NerdIcons";
 import { ProjectCreateModal } from "./ProjectCreateModal";
 import { WorktreeExitModal } from "./WorktreeExitModal";
 import { ProjectGroupMenu } from "./sidebar/ProjectGroupMenu";
+import { performSessionExitFlow, removeSessionWorktree } from "./sidebar/session-exit";
+import { SessionDragOverlay } from "./sidebar/SessionDragOverlay";
 import { exportSessionHtmlAndDownload } from "./sidebar/SessionExportItem";
 import { clampPopoverPosition, SessionRowActionMenu, SessionTeleportPopover, SessionViewMenu } from "./sidebar/SessionRowMenus";
+import { SidebarBackgroundTasksPanel } from "./sidebar/SidebarBackgroundTasksPanel";
+import { SidebarGroupLeadingIcon, SidebarPinnedSection } from "./sidebar/SidebarPinnedSection";
+import { useSessionDrag } from "./sidebar/useSessionDrag";
 
 type ActiveMenuState =
   | { kind: "view"; top: number; left: number }
@@ -38,39 +42,9 @@ type InlineEditState = {
   value: string;
 };
 
-/** 从完整目录路径中提取末端文件夹名作为回退展示名称 */
-function extractProjectName(cwd: string): string {
-  const parts = cwd.split(/[/\\]/).filter(Boolean);
-  return parts[parts.length - 1] ?? (cwd || "workspace");
-}
-
 /** 构造用于右键菜单视口边界裁剪的虚拟坐标矩形 */
 function toPointRect(x: number, y: number): DOMRect {
   return { left: x, right: x, top: y, bottom: y, width: 0, height: 0, x, y, toJSON: () => ({}) } as DOMRect;
-}
-
-/** 在不分组视图下解析单条会话所属项目的展示徽标文本 */
-function resolveSessionProjectLabel(
-  sessionCwd: string,
-  registeredProjects: readonly RegisteredProjectItem[],
-  t: TranslatorFn
-): string {
-  const normSession = normalizeProjectPathKey(sessionCwd);
-  if (!normSession) return t("sx.sidebar.scratchPill");
-  let bestMatch: RegisteredProjectItem | null = null;
-  let bestLen = -1;
-  for (const proj of registeredProjects) {
-    const normProj = normalizeProjectPathKey(proj.path);
-    if (!normProj) continue;
-    const prefix = normProj.endsWith("/") ? normProj : `${normProj}/`;
-    if ((normSession === normProj || normSession.startsWith(prefix)) && normProj.length > bestLen) {
-      bestLen = normProj.length;
-      bestMatch = proj;
-    }
-  }
-  if (bestMatch) return bestMatch.name?.trim() || extractProjectName(bestMatch.path);
-  if (normSession.includes("/.equaxis/scratch-sessions")) return t("sx.sidebar.scratchPill");
-  return extractProjectName(sessionCwd);
 }
 
 /** 桌面端左侧栏：整合模式切换、后台任务、多项目会话树与操作弹层 */
@@ -95,14 +69,12 @@ export const SessionSidebar: React.FC = () => {
 
   const t = useT(locale);
   const [sortBy, setSortBy] = useState<SessionSortBy>(readSessionSortBy);
+  const [manualOrder, setManualOrder] = useState<string[]>(readManualSessionOrder);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readCollapsedGroups);
   const [expandedLongGroups, setExpandedLongGroups] = useState<Record<string, boolean>>({});
   const [showSearch, setShowSearch] = useState(false);
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
-  const [bgExpanded, setBgExpanded] = useState(true);
-  const [bgNowMs, setBgNowMs] = useState(() => Date.now());
-  const [resolvingBgApprovalId, setResolvingBgApprovalId] = useState<string | null>(null);
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [exitingSessionIds, setExitingSessionIds] = useState<string[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -183,22 +155,6 @@ export const SessionSidebar: React.FC = () => {
     };
   }, [cwd, hubDaemonManaged]);
 
-  const bgActiveSessions = useMemo(
-    () => (backgroundTasks?.sessions ?? []).filter((s) => s.isRunning || s.pendingApprovalCount > 0 || s.detached),
-    [backgroundTasks]
-  );
-  const bgPendingApprovals = backgroundTasks?.pendingApprovals ?? [];
-  const bgRunningCount = backgroundTasks?.totalRunning ?? 0;
-  const bgPendingCount = backgroundTasks?.totalPendingApprovals ?? bgPendingApprovals.length;
-  const hasRunningBgSession = bgActiveSessions.some((s) => s.isRunning);
-
-  useEffect(() => {
-    if (!hasRunningBgSession) return;
-    setBgNowMs(Date.now());
-    const timer = window.setInterval(() => setBgNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [hasRunningBgSession]);
-
   useEffect(() => {
     try { localStorage.setItem(SESSION_SORT_STORAGE_KEY, sortBy); } catch { /* 忽略存储异常 */ }
   }, [sortBy]);
@@ -234,52 +190,104 @@ export const SessionSidebar: React.FC = () => {
   const getSessionTitle = (session: DesktopSessionInfo): string =>
     resolveSessionDisplayTitle(session, sessionMeta[session.id]?.customName);
 
-  // 按归档状态过滤并排序后的基础会话列表（搜索词交给 buildSidebarProjectGroups 统一匹配项目名与会话名）
+  const isChatMode = topMode === "chat";
+  const effectiveGroupBy = isChatMode ? "recent" : sessionGroupBy;
+
+  // 按当前模式与归档状态过滤并排序后的基础会话列表（搜索词交给 buildSidebarProjectGroups 统一匹配）
   const filteredSessions = useMemo(() => {
-    const list = sessions.filter((s) =>
+    const modeFiltered = filterSessionsByMode(sessions, sessionMeta, topMode);
+    const list = modeFiltered.filter((s) =>
       sessionFilter === "archived" ? Boolean(sessionMeta[s.id]?.archived) : !sessionMeta[s.id]?.archived
     );
-    return sortSessionList(list, sessionMeta, sortBy);
-  }, [sessionFilter, sessionMeta, sessions, sortBy]);
+    return sortSessionList(list, sessionMeta, sortBy, manualOrder);
+  }, [sessions, sessionMeta, topMode, sessionFilter, sortBy, manualOrder]);
 
   const quickSlotBySessionId = useMemo(() => {
     const map = new Map<string, number>();
-    const normalSessions = sessions.filter((s) => !isSwarmWorkerSession(s));
-    orderQuickSwitchSessions(normalSessions, sessionMeta, sortBy).slice(0, 9).forEach((s, i) => map.set(s.id, i + 1));
+    const normalSessions = filterSessionsByMode(sessions, sessionMeta, topMode).filter((s) => !isSwarmWorkerSession(s));
+    orderQuickSwitchSessions(normalSessions, sessionMeta, sortBy, manualOrder).slice(0, 9).forEach((s, i) => map.set(s.id, i + 1));
     return map;
-  }, [sessionMeta, sessions, sortBy]);
+  }, [sessionMeta, sessions, topMode, sortBy, manualOrder]);
+
+  const securityApprovals = useMemo(
+    () => approvals.filter((item) => !isAskUserApprovalItem(item)),
+    [approvals]
+  );
+
+  const { pendingApprovalSessionIds, runningSessionIds } = useMemo(() => {
+    const pendingIds = new Set<string>();
+    const runningIds = new Set<string>();
+    for (const item of backgroundTasks?.sessions ?? []) {
+      const hasSecurityApproval =
+        item.pendingApprovalCount > 0 &&
+        ((item.pendingApprovals ?? []).length === 0 ||
+          (item.pendingApprovals ?? []).some((a) => !isAskUserApprovalItem(a)));
+      if (hasSecurityApproval) pendingIds.add(item.sessionId);
+      if (item.isRunning) runningIds.add(item.sessionId);
+    }
+    for (const approval of backgroundTasks?.pendingApprovals ?? []) {
+      if (approval.sessionId && !isAskUserApprovalItem(approval)) {
+        pendingIds.add(approval.sessionId);
+      }
+    }
+    if (securityApprovals.length > 0 && activeSessionId) {
+      pendingIds.add(activeSessionId);
+    }
+    return { pendingApprovalSessionIds: pendingIds, runningSessionIds: runningIds };
+  }, [backgroundTasks, securityApprovals.length, activeSessionId]);
+
+  const { pinnedSessions, regularSessions } = useMemo(
+    () =>
+      partitionPinnedSessions({
+        sessions: filteredSessions,
+        sessionMeta,
+        searchQuery: query,
+        registeredProjects
+      }),
+    [filteredSessions, sessionMeta, query, registeredProjects]
+  );
 
   const projectGroups = useMemo(
-    () => buildSidebarProjectGroups({ registeredProjects, sessions: filteredSessions, activeCwd: cwd, sessionGroupBy, isZh: t.locale === "zh", searchQuery: query, sessionMeta }),
-    [registeredProjects, filteredSessions, cwd, sessionGroupBy, t, query, sessionMeta]
+    () => buildSidebarProjectGroups({
+      registeredProjects,
+      sessions: regularSessions,
+      activeCwd: cwd,
+      sessionGroupBy: effectiveGroupBy,
+      isZh: t.locale === "zh",
+      searchQuery: query,
+      sessionMeta,
+      pendingApprovalSessionIds,
+      runningSessionIds
+    }),
+    [registeredProjects, regularSessions, cwd, effectiveGroupBy, t, query, sessionMeta, pendingApprovalSessionIds, runningSessionIds]
   );
 
   const projectGroupCount = useMemo(() => projectGroups.filter((g) => g.kind === "project").length, [projectGroups]);
-  const recentTotalCount = projectGroups[0]?.totalCount ?? filteredSessions.length;
-  const allCollapsed = projectGroups.length > 0 && projectGroups.every((g) => Boolean(collapsedGroups[g.key]));
+  const recentTotalCount = pinnedSessions.length + (projectGroups[0]?.totalCount ?? 0);
+  const collapsibleGroupKeys = useMemo(() => {
+    const keys = projectGroups.map((g) => g.key);
+    if (pinnedSessions.length > 0) keys.unshift("__pinned__");
+    return keys;
+  }, [projectGroups, pinnedSessions.length]);
+  const allCollapsed = collapsibleGroupKeys.length > 0 && collapsibleGroupKeys.every((key) => Boolean(collapsedGroups[key]));
   const enabledSchedulesCount = scheduledTasks.filter((t) => t.enabled).length;
-
-  const handleLocateBackgroundSession = (bgSess: BackgroundSessionTaskItem) =>
-    runAction(async () => {
-      const store = useDesktopStore.getState();
-      const existing = sessions.find((s) => s.id === bgSess.sessionId);
-      if (existing) { await store.selectSession(existing); return; }
-      if (bgSess.cwd && normalizeProjectPathKey(bgSess.cwd) !== normalizeProjectPathKey(cwd)) await store.switchWorkspace(bgSess.cwd);
-      else await store.refreshSessions();
-      const afterSwitch = useDesktopStore.getState().sessions.find((s) => s.id === bgSess.sessionId);
-      if (afterSwitch) await useDesktopStore.getState().selectSession(afterSwitch);
-    });
-
-  const handleSidebarBackgroundApproval = async (item: BackgroundApprovalItem, decision: "approve" | "deny") => {
-    if (resolvingBgApprovalId) return;
-    setResolvingBgApprovalId(item.id);
-    try {
-      await runAction(() => useDesktopStore.getState().resolveBackgroundApproval({
-        approvalId: item.id, decision,
-        ...(item.sessionId ? { sessionId: item.sessionId } : {}), ...(item.cwd ? { cwd: item.cwd } : {})
-      }));
-    } finally { setResolvingBgApprovalId(null); }
-  };
+  const currentOrderedIds = useMemo(
+    () => [...pinnedSessions, ...regularSessions].map((s) => s.id),
+    [pinnedSessions, regularSessions]
+  );
+  const applyManualOrder = useCallback((nextOrder: string[]) => {
+    setManualOrder(nextOrder);
+    writeManualSessionOrder(nextOrder);
+    setSortBy("manual");
+  }, []);
+  const { sessionDrag, startPendingSessionDrag, suppressClickRef } = useSessionDrag({
+    listRootRef: mercuryStageRef,
+    sessionMeta,
+    currentOrderedIds,
+    applyManualOrder,
+    onExpandProjectKey: (groupKey) => setCollapsedGroups((prev) => (prev[groupKey] ? { ...prev, [groupKey]: false } : prev)),
+    runAction
+  });
 
   const handleCreateSessionTask = async (task: () => Promise<unknown>) => {
     if (creating) return;
@@ -296,7 +304,7 @@ export const SessionSidebar: React.FC = () => {
   const handleToggleCollapseAll = () => {
     if (allCollapsed) { setCollapsedGroups({}); return; }
     const next: Record<string, boolean> = { ...collapsedGroups };
-    for (const group of projectGroups) next[group.key] = true;
+    for (const key of collapsibleGroupKeys) next[key] = true;
     setCollapsedGroups(next);
   };
 
@@ -330,56 +338,13 @@ export const SessionSidebar: React.FC = () => {
     onBlur: () => { const cur = inlineEditRef.current; if (cur) void commitInlineEdit(cur.kind, cur.key); }
   });
 
-  const executeSessionExitAction = async (action: WorktreeExitAction, sessionId: string) => {
-    const store = useDesktopStore.getState();
-    if (action === "archive") await store.archiveSession(sessionId, true);
-    else await store.deleteSession(sessionId);
-  };
-
-  const removeSessionWorktree = async (
-    sessionCwd: string, wt: GitWorktreeInfo, allWorktrees: readonly GitWorktreeInfo[], force: boolean
-  ) => {
-    const store = useDesktopStore.getState();
-    const mainWt = findMainWorktree(allWorktrees);
-    const anyMainWt = allWorktrees.find((w) => w.isMain) ?? null;
-    const normWt = normalizeWorktreePath(wt.path);
-    const normStoreCwd = normalizeWorktreePath(store.cwd);
-    // 若当前活跃工作区正是即将移除的 Worktree，先切回主工作树避免 Windows 目录句柄占用
-    if (normStoreCwd === normWt && mainWt && normalizeWorktreePath(mainWt.path) !== normWt) {
-      await store.switchWorkspace(mainWt.path);
-      await store.removeWorktree(wt.path, force);
-      return;
-    }
-    if (normStoreCwd !== normWt && allWorktrees.some((w) => normalizeWorktreePath(w.path) === normStoreCwd)) {
-      await store.removeWorktree(wt.path, force);
-      return;
-    }
-    await getDesktopClient().gitWorktreeRemove({ cwd: mainWt?.path ?? anyMainWt?.path ?? sessionCwd, worktreePath: wt.path, force });
-  };
-
   const handleSessionExit = async (action: WorktreeExitAction, session: DesktopSessionInfo) => {
     if (exitingSessionsRef.current.has(session.id)) return;
     exitingSessionsRef.current.add(session.id);
     setActionError(null);
     setExitingSessionIds((prev) => (prev.includes(session.id) ? prev : [...prev, session.id]));
     try {
-      if (!session.cwd) { await executeSessionExitAction(action, session.id); return; }
-      const worktrees = await getDesktopClient().gitWorktrees({ cwd: session.cwd }).catch(() => [] as GitWorktreeInfo[]);
-      const matchedWt = findSessionWorktree(session.cwd, worktrees);
-      const plan = resolveWorktreeExitPlan(action, matchedWt);
-      if (plan === "none" || !matchedWt) { await executeSessionExitAction(action, session.id); return; }
-      if (plan === "auto-clean") {
-        try {
-          await removeSessionWorktree(session.cwd, matchedWt, worktrees, false);
-        } catch {
-          const refreshed = await getDesktopClient().gitWorktrees({ cwd: session.cwd }).catch(() => [] as GitWorktreeInfo[]);
-          const latestWt = findSessionWorktree(session.cwd, refreshed);
-          if (latestWt) { setWorktreeExitPrompt({ action, session, worktree: latestWt, worktrees: refreshed }); return; }
-        }
-        await executeSessionExitAction(action, session.id);
-        return;
-      }
-      setWorktreeExitPrompt({ action, session, worktree: matchedWt, worktrees });
+      await performSessionExitFlow({ action, session, onPromptDirty: setWorktreeExitPrompt });
     } catch (err) {
       reportActionError(err);
     } finally {
@@ -402,8 +367,13 @@ export const SessionSidebar: React.FC = () => {
     />
   );
 
-  /** 渲染单条会话行（水银悬停背板、快捷键提示、不分组项目胶囊及行内重命名） */
-  const renderSessionRow = (session: DesktopSessionInfo) => {
+  /** 渲染单条会话行（支持水银悬停背板、跨区拖拽、紧凑时长、置顶取消及行内重命名） */
+  const renderSessionRow = (
+    session: DesktopSessionInfo,
+    opts?: { inPinnedSection?: boolean; isFirstInSection?: boolean; projectPath?: string }
+  ) => {
+    const inPinnedSection = Boolean(opts?.inPinnedSection);
+    const isBeingDragged = Boolean(sessionDrag?.active && sessionDrag.session.id === session.id);
     const isPinned = Boolean(sessionMeta[session.id]?.pinned);
     const isExiting = exitingSessionIds.includes(session.id);
     const isActive = sidebarView === "sessions" && session.id === activeSessionId;
@@ -413,8 +383,15 @@ export const SessionSidebar: React.FC = () => {
     const isRowMenuOpen = activeMenu?.kind === "row" && activeMenu.session.id === session.id;
     const isTeleportOpen = activeMenu?.kind === "teleport" && activeMenu.session.id === session.id;
     const quickSlot = sessionFilter === "archived" ? undefined : quickSlotBySessionId.get(session.id);
-    const rowTooltip = quickSlot ? `${title} (${formatShortcutForDisplay(`Mod+Alt+${quickSlot}`)})` : title;
-    const projectPill = sessionGroupBy === "recent" ? resolveSessionProjectLabel(session.cwd, registeredProjects, t) : "";
+    const projectLabel = resolveSessionProjectLabel(session.cwd, registeredProjects, t);
+    const baseTooltip = inPinnedSection && projectLabel ? `${title} · ${projectLabel}` : title;
+    const rowTooltip = quickSlot ? `${baseTooltip} (${formatShortcutForDisplay(`Mod+Alt+${quickSlot}`)})` : baseTooltip;
+    const projectPill =
+      !isChatMode && !inPinnedSection && (effectiveGroupBy === "recent" || effectiveGroupBy === "environment" || effectiveGroupBy === "status")
+        ? projectLabel
+        : "";
+    const ageLabel = formatCompactRelativeAge(session.updatedAt);
+    const hasRowMenuOpen = isRowMenuOpen || isTeleportOpen;
     const rowStateClass = isActive
       ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
       : isSplit ? "bg-[var(--status-warn-soft)] font-medium text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]";
@@ -424,10 +401,26 @@ export const SessionSidebar: React.FC = () => {
     return (
       <div
         key={session.id} data-testid={`session-row-${session.id}`} role="button" tabIndex={0} title={rowTooltip}
+        draggable={false}
+        onDragStart={(e) => e.preventDefault()}
+        data-session-drop-row={session.id}
+        data-session-in-pinned={inPinnedSection ? "true" : undefined}
+        data-session-first-in-section={opts?.isFirstInSection ? "true" : undefined}
+        data-session-project-path={opts?.projectPath || undefined}
         onPointerEnter={(e) => trackMercuryPlate(e.currentTarget, isActive)}
-        onClick={(e) => { if (!isEditing) selectThis(e.ctrlKey || e.metaKey); }}
+        onPointerDown={(e) => {
+          if (e.button !== 0 || isEditing) return;
+          const target = e.target as HTMLElement | null;
+          if (target?.closest("button, a, input, select, [role='menuitem']")) return;
+          e.preventDefault();
+          startPendingSessionDrag(session, title, e.clientX, e.clientY, e.currentTarget.getBoundingClientRect());
+        }}
+        onClick={(e) => {
+          if (suppressClickRef.current) return;
+          if (!isEditing) selectThis(e.ctrlKey || e.metaKey);
+        }}
         onKeyDown={(e) => { if (!isEditing && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); selectThis(e.ctrlKey || e.metaKey); } }}
-        className={`group relative z-10 flex h-8 cursor-pointer items-center justify-between gap-1.5 rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${isExiting ? "pointer-events-none opacity-55" : ""} ${rowStateClass}`}
+        className={`group relative z-10 flex h-8 touch-none cursor-pointer items-center justify-between gap-1.5 rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${isExiting ? "pointer-events-none opacity-55" : isBeingDragged ? "opacity-35" : ""} ${rowStateClass}`}
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {session.isRunning && <span title={t("sessionRunning")} className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--accent-primary)]" />}
@@ -435,20 +428,44 @@ export const SessionSidebar: React.FC = () => {
         </div>
         {!isEditing && (
           <div className="flex shrink-0 items-center gap-0.5">
-            {projectPill && <span data-testid={`session-project-pill-${session.id}`} title={session.cwd || projectPill} className="max-w-[78px] shrink-0 truncate rounded bg-[var(--bg-canvas)]/80 px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">{projectPill}</span>}
+            {projectPill && !hasRowMenuOpen && (
+              <span data-testid={`session-project-pill-${session.id}`} title={session.cwd || projectPill} className="max-w-[56px] shrink-0 truncate rounded bg-[var(--bg-canvas)]/80 px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] group-hover:hidden group-focus-within:hidden">{projectPill}</span>
+            )}
             {isExiting && <span className="mr-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">{t("sx.sidebar.deleting")}</span>}
             {isSplit && <SplitSquareHorizontal className="h-3 w-3 text-[var(--status-warn)]" />}
-            {isPinned && !isRowMenuOpen && !isTeleportOpen && <Pin className="h-2.5 w-2.5 text-[var(--accent-primary)] group-hover:hidden" />}
-            <button
-              type="button" data-session-teleport-trigger="true" data-testid={`session-teleport-btn-${session.id}`} aria-label={t("a11y.teleportSession")} title={t("a11y.teleportSession")}
-              onClick={(e) => { e.stopPropagation(); setActiveMenu(isTeleportOpen ? null : { kind: "teleport", session, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 304, 480, true) }); }}
-              className={`flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${isTeleportOpen ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] opacity-100" : isActive || isRowMenuOpen ? "opacity-75 group-hover:opacity-100" : "opacity-0 group-hover:opacity-100"}`}
-            ><ArrowLeftRight className="h-3.5 w-3.5" /></button>
-            <button
-              type="button" data-session-more-trigger="true" data-testid={`session-more-btn-${session.id}`} aria-label={t("a11y.moreActions")} title={t("a11y.moreActions")}
-              onClick={(e) => { e.stopPropagation(); setActiveMenu(isRowMenuOpen ? null : { kind: "row", session, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 196, 300, true) }); }}
-              className={`flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${isActive || isRowMenuOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"}`}
-            ><MoreHorizontal className="h-3.5 w-3.5" /></button>
+            {ageLabel && !hasRowMenuOpen && (
+              <span title={session.updatedAt} className="tabular-nums shrink-0 px-0.5 text-[10.5px] text-[var(--text-muted)] group-hover:hidden group-focus-within:hidden">
+                {ageLabel}
+              </span>
+            )}
+            {isPinned && !inPinnedSection && !hasRowMenuOpen && <Pin className="h-2.5 w-2.5 text-[var(--accent-primary)] group-hover:hidden group-focus-within:hidden" />}
+            <div className={hasRowMenuOpen ? "flex items-center gap-0.5" : "hidden items-center gap-0.5 group-hover:flex group-focus-within:flex"}>
+              {inPinnedSection && (
+                <button
+                  type="button"
+                  data-testid={`session-unpin-btn-${session.id}`}
+                  aria-label={t("sx.sidebar.unpinSessionAria")}
+                  title={t("sx.sidebar.unpinSessionAria")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void runAction(() => useDesktopStore.getState().pinSession(session.id));
+                  }}
+                  className="flex h-5.5 w-5.5 items-center justify-center rounded-md text-[var(--accent-primary)] hover:bg-[var(--bg-surface)]"
+                >
+                  <Pin className="h-3 w-3" />
+                </button>
+              )}
+              <button
+                type="button" data-session-teleport-trigger="true" data-testid={`session-teleport-btn-${session.id}`} aria-label={t("a11y.teleportSession")} title={t("a11y.teleportSession")}
+                onClick={(e) => { e.stopPropagation(); setActiveMenu(isTeleportOpen ? null : { kind: "teleport", session, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 304, 480, true) }); }}
+                className={`flex h-5.5 w-5.5 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${isTeleportOpen ? "bg-[var(--bg-surface)] text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`}
+              ><ArrowLeftRight className="h-3.5 w-3.5" /></button>
+              <button
+                type="button" data-session-more-trigger="true" data-testid={`session-more-btn-${session.id}`} aria-label={t("a11y.moreActions")} title={t("a11y.moreActions")}
+                onClick={(e) => { e.stopPropagation(); setActiveMenu(isRowMenuOpen ? null : { kind: "row", session, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 196, 300, true) }); }}
+                className={`flex h-5.5 w-5.5 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${isRowMenuOpen ? "bg-[var(--bg-surface)] text-[var(--text-primary)]" : "text-[var(--text-muted)]"}`}
+              ><MoreHorizontal className="h-3.5 w-3.5" /></button>
+            </div>
           </div>
         )}
       </div>
@@ -489,14 +506,16 @@ export const SessionSidebar: React.FC = () => {
               <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">{formatShortcutForDisplay(shortcuts.newSession)}</kbd>
             )}
           </button>
-          <button type="button" data-testid="sidebar-new-project-btn" title={t("sx.sidebar.newOrOpenProject")} aria-label={t("sx.sidebar.newOrOpenProject")} onClick={() => setProjectModalOpen(true)} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-primary)] active:scale-[0.96]">
-            <FolderPlus className="h-3.5 w-3.5" />
-          </button>
+          {!isChatMode && (
+            <button type="button" data-testid="sidebar-new-project-btn" title={t("sx.sidebar.newOrOpenProject")} aria-label={t("sx.sidebar.newOrOpenProject")} onClick={() => setProjectModalOpen(true)} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-primary)] active:scale-[0.96]">
+              <FolderPlus className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
 
         <div className="space-y-0.5 pt-1">
           {[
-            { id: "cowork" as const, labelKey: "navCowork" as const, icon: NerdCoworkMeshIcon, count: approvals.length, warn: true },
+            { id: "cowork" as const, labelKey: "navCowork" as const, icon: NerdCoworkMeshIcon, count: securityApprovals.length, warn: true },
             { id: "scheduled" as const, labelKey: "navScheduled" as const, icon: Clock, count: enabledSchedulesCount, warn: false },
             { id: "customize" as const, labelKey: "navCustomize" as const, icon: SlidersHorizontal, count: 0, warn: false }
           ].map(({ id, labelKey, icon: Icon, count, warn }) => {
@@ -515,66 +534,15 @@ export const SessionSidebar: React.FC = () => {
       </div>
 
       {/* 后台托管任务与跨会话快捷审批 */}
-      {(bgActiveSessions.length > 0 || bgPendingApprovals.length > 0 || hubDaemonManaged) && (
-        <div data-testid="sidebar-background-tasks" className="border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/45 px-2.5 py-2">
-          <div className="flex items-center justify-between gap-1.5">
-            <button type="button" onClick={() => setBgExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] font-medium text-[var(--text-primary)]">
-              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${bgRunningCount > 0 ? "animate-pulse bg-[var(--accent-primary)]" : bgPendingCount > 0 ? "bg-[var(--status-warn)]" : "bg-[var(--text-muted)]"}`} />
-              <span className="truncate">{t("sx.sidebar.bgTasks")}</span>
-              {(backgroundTasks?.managedByHub || hubDaemonManaged) && <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">Hub</span>}
-            </button>
-            <div className="flex shrink-0 items-center gap-1">
-              {bgRunningCount > 0 && <span data-testid="sidebar-bg-running-count" className="tabular-nums rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-primary)]">{t("sx.sidebar.bgRunningBadge", { count: bgRunningCount })}</span>}
-              {bgPendingCount > 0 && <span data-testid="sidebar-bg-pending-count" className="tabular-nums rounded-full bg-[var(--status-warn-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--status-warn)]">{t("sx.sidebar.bgPendingBadge", { count: bgPendingCount })}</span>}
-              {(bgActiveSessions.length > 0 || bgPendingApprovals.length > 0) && (
-                <button type="button" onClick={() => setBgExpanded((v) => !v)} aria-label={t("sx.sidebar.toggleBgTasksAria")} className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]">{bgExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}</button>
-              )}
-            </div>
-          </div>
-          {bgExpanded && (bgActiveSessions.length > 0 || bgPendingApprovals.length > 0) && (
-            <div className="mt-1.5 space-y-1">
-              {bgActiveSessions.slice(0, 4).map((bgSess) => {
-                const matched = sessions.find((s) => s.id === bgSess.sessionId);
-                const label = matched ? getSessionTitle(matched) : bgSess.name?.trim() || bgSess.sessionId.slice(0, 8);
-                const startedTs = Date.parse(bgSess.startedAt || "");
-                const liveElapsedMs = bgSess.isRunning && Number.isFinite(startedTs) ? Math.max(bgSess.elapsedMs, bgNowMs - startedTs) : bgSess.elapsedMs;
-                return (
-                  <button key={bgSess.sessionId} type="button" data-testid={`sidebar-bg-session-${bgSess.sessionId}`} onClick={() => void handleLocateBackgroundSession(bgSess)} title={bgSess.cwd || label} className="flex w-full items-center justify-between gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 px-2 py-1 text-left text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]">
-                    <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${bgSess.pendingApprovalCount > 0 ? "bg-[var(--status-warn)]" : bgSess.isRunning ? "animate-pulse bg-[var(--accent-primary)]" : "bg-[var(--text-muted)]"}`} />
-                      <span className="truncate">{label}</span>
-                      {bgSess.detached && <span className="shrink-0 font-mono text-[9.5px] text-[var(--text-muted)]">detach</span>}
-                    </span>
-                    <span className="tabular-nums shrink-0 font-mono text-[10px] text-[var(--text-muted)]">{formatElapsedCompact(liveElapsedMs)}</span>
-                  </button>
-                );
-              })}
-              {bgPendingApprovals.slice(0, 4).map((item) => {
-                const busy = resolvingBgApprovalId === item.id;
-                return (
-                  <div key={`${item.sessionId}-${item.id}`} data-testid={`sidebar-bg-approval-${item.id}`} className="rounded-md border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)]/45 px-2 py-1.5 text-[11px]">
-                    <div className="flex items-center justify-between gap-1.5">
-                      <span className="truncate font-medium text-[var(--text-primary)]">{item.toolName}</span>
-                      {item.sessionId && (
-                        <button type="button" onClick={() => { const t = bgActiveSessions.find((s) => s.sessionId === item.sessionId); if (t) void handleLocateBackgroundSession(t); }} className="shrink-0 font-mono text-[9.5px] text-[var(--accent-primary)] hover:underline">{item.sessionId.slice(0, 6)}</button>
-                      )}
-                    </div>
-                    {item.summary && <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-secondary)]">{item.summary}</div>}
-                    <div className="mt-1.5 flex items-center gap-1.5">
-                      <button type="button" data-testid={`sidebar-bg-approve-${item.id}`} disabled={resolvingBgApprovalId !== null} onClick={() => void handleSidebarBackgroundApproval(item, "approve")} className="flex-1 rounded bg-[var(--accent-primary)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-50">
-                        {busy ? "..." : t("sx.sidebar.bgApprove")}
-                      </button>
-                      <button type="button" data-testid={`sidebar-bg-deny-${item.id}`} disabled={resolvingBgApprovalId !== null} onClick={() => void handleSidebarBackgroundApproval(item, "deny")} className="flex-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50">
-                        {t("sx.sidebar.bgDeny")}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
+      <SidebarBackgroundTasksPanel
+        backgroundTasks={backgroundTasks}
+        hubDaemonManaged={hubDaemonManaged}
+        sessions={sessions}
+        cwd={cwd}
+        locale={locale}
+        getSessionTitle={getSessionTitle}
+        runAction={runAction}
+      />
 
       {/* 按需展开的搜索栏 */}
       {showSearch && (
@@ -591,9 +559,9 @@ export const SessionSidebar: React.FC = () => {
       <div data-testid="sidebar-projects-header" aria-label={t("sx.sidebar.projectsHeaderAria")} className="flex items-center justify-between gap-1 border-b border-[var(--border-subtle)]/70 px-2.5 py-1.5">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className="truncate text-[11px] font-semibold tracking-wide text-[var(--text-muted)]">
-            {sessionGroupBy === "recent" ? t("sx.sidebar.allSessionsCount", { count: recentTotalCount }) : t("sx.sidebar.projectsCount", { count: projectGroupCount })}
+            {resolveSidebarHeaderLabel({ isChatMode, sessionGroupBy: effectiveGroupBy, recentTotalCount, projectGroupCount, groupCount: projectGroups.length, t })}
           </span>
-          {sessionGroupBy === "project" && projectGroups.length > 0 && (
+          {effectiveGroupBy !== "recent" && collapsibleGroupKeys.length > 0 && (
             <button type="button" data-testid="sidebar-collapse-all-btn" onClick={handleToggleCollapseAll} title={allCollapsed ? t("sx.sidebar.expandAllTitle") : t("sx.sidebar.collapseAllTitle")} className="flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[10.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
               {allCollapsed ? <ChevronsUpDown className="h-3 w-3" /> : <ChevronsDownUp className="h-3 w-3" />}
               <span>{allCollapsed ? t("sx.sidebar.expandAllBtn") : t("sx.sidebar.collapseAllBtn")}</span>
@@ -602,7 +570,7 @@ export const SessionSidebar: React.FC = () => {
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
           <button type="button" data-testid="sidebar-search-toggle-btn" aria-pressed={showSearch} aria-label={t("a11y.searchSessionsProjects")} title={t("a11y.searchSessionsProjects")} onClick={() => setShowSearch((prev) => { if (prev) setQuery(""); return !prev; })} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${showSearch || query.trim() ? "bg-[var(--bg-elevated)] text-[var(--accent-primary)]" : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}><Search className="h-3.5 w-3.5" /></button>
-          <button type="button" data-testid="session-view-menu-btn" aria-haspopup="menu" aria-expanded={activeMenu?.kind === "view"} aria-label={t("a11y.viewFilterOptions")} title={t("a11y.viewFilterOptions")} onClick={(e) => setActiveMenu(activeMenu?.kind === "view" ? null : { kind: "view", ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 232, 260, true) })} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${activeMenu?.kind === "view" || sessionFilter === "archived" || sessionGroupBy === "recent" ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]" : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}><ListFilter className="h-3.5 w-3.5" /></button>
+          <button type="button" data-testid="session-view-menu-btn" aria-haspopup="menu" aria-expanded={activeMenu?.kind === "view"} aria-label={t("a11y.viewFilterOptions")} title={t("a11y.viewFilterOptions")} onClick={(e) => setActiveMenu(activeMenu?.kind === "view" ? null : { kind: "view", ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 232, 260, true) })} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${activeMenu?.kind === "view" || sessionFilter === "archived" || (!isChatMode && sessionGroupBy !== "project") ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]" : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}><ListFilter className="h-3.5 w-3.5" /></button>
           <button type="button" data-testid="session-quick-new-btn" disabled={creating} aria-label={t("newSession")} title={t("newSession")} onClick={() => void handleNewSession()} className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"><Plus className="h-3.5 w-3.5" /></button>
         </div>
       </div>
@@ -619,39 +587,67 @@ export const SessionSidebar: React.FC = () => {
 
         <div ref={mercuryStageRef} onPointerLeave={hideMercuryPlate} className="relative">
           <div ref={mercuryPlateRef} aria-hidden="true" className="eq-mercury-plate pointer-events-none absolute top-0 right-0 left-0 rounded-md opacity-0 transition-opacity duration-150" />
-          {projectGroups.length === 0 ? (
+          {pinnedSessions.length === 0 && projectGroups.length === 0 ? (
             <div className="relative z-10 px-2.5 py-6 text-center text-[11.5px] text-[var(--text-muted)]">{t("noSessionsFiltered")}</div>
           ) : (
             <div className="space-y-2.5">
+              <SidebarPinnedSection
+                pinnedSessions={pinnedSessions}
+                hasProjectGroups={projectGroups.length > 0}
+                showProjectsListLabel={!isChatMode && effectiveGroupBy === "project"}
+                collapsed={Boolean(collapsedGroups.__pinned__)}
+                isDraggingSession={Boolean(sessionDrag?.active)}
+                isPinnedDropActive={Boolean(sessionDrag?.active && sessionDrag.target?.kind === "pinned")}
+                locale={locale}
+                onToggleCollapsed={() => toggleGroupCollapsed("__pinned__")}
+                renderSessionRow={renderSessionRow}
+              />
+
               {projectGroups.map((group) => {
                 const isAllMode = group.kind === "all";
                 const isProject = group.kind === "project";
+                const isUnassigned = group.kind === "unassigned";
                 const isCollapsed = !isAllMode && Boolean(collapsedGroups[group.key]);
                 const isEditingProj = isProject && inlineEdit?.kind === "project" && inlineEdit.key === group.key;
                 const isProjMenuOpen = activeMenu?.kind === "project" && activeMenu.group.key === group.key;
                 const isLongExpanded = Boolean(expandedLongGroups[group.key]);
+                const collapseGroupTotal = isProject ? projectGroupCount : projectGroups.length;
                 const { visibleItems, hiddenCount } = resolveGroupVisibleItems(
-                  group, isLongExpanded, Boolean(query.trim()), projectGroupCount, activeSessionId
+                  group, isLongExpanded, Boolean(query.trim()), collapseGroupTotal, activeSessionId
                 );
-                const showExpandToggle = !query.trim() && (hiddenCount > 0 || (isLongExpanded && projectGroupCount > 1 && group.items.length > SIDEBAR_DEFAULT_VISIBLE_SESSIONS));
+                const showExpandToggle = !query.trim() && (hiddenCount > 0 || (isLongExpanded && collapseGroupTotal > 1 && group.items.length > SIDEBAR_DEFAULT_VISIBLE_SESSIONS));
+                const isProjectDropActive = Boolean(sessionDrag?.active && sessionDrag.target?.kind === "project" && sessionDrag.target.projectKey === group.key);
 
                 return (
-                  <div key={group.key} data-testid={isProject ? `project-group-${group.key}` : `session-group-${group.key}`} className="space-y-0.5">
+                  <div
+                    key={group.key}
+                    data-testid={isProject ? `project-group-${group.key}` : `session-group-${group.key}`}
+                    data-session-drop-project-group={isProject ? group.path : undefined}
+                    data-session-drop-project-key={group.key}
+                    data-session-drop-project-label={group.label}
+                    data-session-drop-first-id={group.items[0]?.id}
+                    className="space-y-0.5"
+                  >
                     {!isAllMode && (
                       <div
                         data-testid={`project-header-${group.key}`}
+                        data-session-drop-project-header={isProject ? "true" : undefined}
+                        data-session-drop-project={isProject ? group.path : undefined}
+                        data-session-drop-project-key={group.key}
+                        data-session-drop-project-label={group.label}
+                        data-session-drop-first-id={group.items[0]?.id}
                         onContextMenu={(e) => {
                           if (!isProject) return;
                           e.preventDefault();
                           setActiveMenu({ kind: "project", group, ...clampPopoverPosition(toPointRect(e.clientX, e.clientY), 212, 260, false) });
                         }}
-                        className={`group/proj relative z-10 flex h-7 items-center justify-between gap-1 rounded-md px-1.5 text-[12px] transition-colors ${group.isActiveProject ? "bg-[var(--bg-hover)]/65 text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/50 hover:text-[var(--text-primary)]"}`}
+                        className={`group/proj relative z-10 flex h-7 items-center justify-between gap-1 rounded-md px-1.5 text-[12px] transition-colors ${isProjectDropActive ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/50" : group.isActiveProject ? "bg-[var(--bg-hover)]/65 text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/50 hover:text-[var(--text-primary)]"}`}
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-1">
                           <button type="button" onClick={() => toggleGroupCollapsed(group.key)} aria-label={isCollapsed ? t("sx.sidebar.expandGroupAria") : t("sx.sidebar.collapseGroupAria")} className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]">
                             {isCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                           </button>
-                          {isProject && <span title={group.isActiveProject ? t("sx.sidebar.activeProjectTitle") : group.path} className={`h-1.5 w-1.5 shrink-0 rounded-full ${group.isActiveProject ? "bg-[var(--accent-primary)] ring-2 ring-[var(--accent-soft)]" : "bg-[var(--text-muted)]/40"}`} />}
+                          <SidebarGroupLeadingIcon group={group} activeProjectTitle={t("sx.sidebar.activeProjectTitle")} />
                           {isEditingProj ? (
                             renderInlineInput("project", group.key, `project-rename-input-${group.key}`, "h-5.5 text-[11.5px]")
                           ) : (
@@ -681,9 +677,9 @@ export const SessionSidebar: React.FC = () => {
                                 <button type="button" data-testid={`project-new-session-btn-${group.key}`} disabled={creating} aria-label={t("a11y.newSessionInProject")} title={t("a11y.newSessionInProject")} onClick={(e) => { e.stopPropagation(); void handleNewSession(group.path); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-45"><Plus className="h-3 w-3" /></button>
                                 <button type="button" data-project-more-trigger="true" data-testid={`project-more-btn-${group.key}`} aria-label={t("a11y.projectActions")} title={t("a11y.projectActions")} onClick={(e) => { e.stopPropagation(); setActiveMenu(isProjMenuOpen ? null : { kind: "project", group, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 212, 260, true) }); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"><MoreHorizontal className="h-3 w-3" /></button>
                               </div>
-                            ) : (
+                            ) : isUnassigned ? (
                               <button type="button" data-testid="unassigned-new-session-btn" disabled={creating} aria-label={t("a11y.newScratchSession")} title={t("a11y.newScratchSession")} onClick={(e) => { e.stopPropagation(); void handleCreateUnassignedSession(); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] opacity-65 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] group-hover/proj:opacity-100 disabled:opacity-45"><Plus className="h-3 w-3" /></button>
-                            )}
+                            ) : null}
                           </div>
                         )}
                       </div>
@@ -704,7 +700,12 @@ export const SessionSidebar: React.FC = () => {
                           ) : null
                         ) : (
                           <>
-                            {visibleItems.map(renderSessionRow)}
+                            {visibleItems.map((s, idx) =>
+                              renderSessionRow(s, {
+                                isFirstInSection: idx === 0,
+                                projectPath: isProject ? group.path : undefined
+                              })
+                            )}
                             {showExpandToggle && (
                               <button type="button" data-testid={`project-expand-btn-${group.key}`} onClick={() => setExpandedLongGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
                                 <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${isLongExpanded ? "rotate-180" : ""}`} />
@@ -738,6 +739,7 @@ export const SessionSidebar: React.FC = () => {
             setShowSearch(false); setQuery(""); setCollapsedGroups({}); setExpandedLongGroups({});
           }}
           onViewAll={() => { setCollapsedGroups({}); useDesktopStore.getState().setSessionFilter("active"); setQuery(""); }}
+          hideGroupBy={isChatMode}
           onClose={() => setActiveMenu(null)}
         />
       )}
@@ -782,6 +784,7 @@ export const SessionSidebar: React.FC = () => {
       </div>
       <WorktreeExitModal open={Boolean(worktreeExitPrompt)} action={worktreeExitPrompt?.action ?? "archive"} session={worktreeExitPrompt?.session ?? null} worktree={worktreeExitPrompt?.worktree ?? null} mainBranch={worktreeExitPrompt ? resolveMainBranch(worktreeExitPrompt.worktrees) : "main"} onRemoveWorktree={worktreeExitPrompt ? (wt, force) => removeSessionWorktree(worktreeExitPrompt.session.cwd, wt, worktreeExitPrompt.worktrees, force) : undefined} onClose={() => setWorktreeExitPrompt(null)} />
       <ProjectCreateModal open={projectModalOpen} initialMode="open" switchOnSuccess onClose={() => setProjectModalOpen(false)} />
+      <SessionDragOverlay drag={sessionDrag} locale={locale} />
     </aside>
   );
 };

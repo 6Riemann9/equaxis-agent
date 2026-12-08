@@ -1,17 +1,19 @@
 import React, { Suspense, useEffect, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, RefreshCw, X } from "lucide-react";
-import { ChatModeView } from "./components/ChatModeView";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcuts";
 import type { WorkspaceTrustStatus } from "@shared/protocol";
 import { getDesktopClient } from "./lib/client";
 import { normalizeProjectPathKey } from "./lib/layout-presets";
-import { orderQuickSwitchSessions, readSessionSortBy } from "./lib/session-order";
+import { filterSessionsByMode, orderQuickSwitchSessions, readSessionSortBy } from "./lib/session-order";
 import { TopNavBar } from "./components/TopNavBar";
 import { useWindowBootstrap } from "./hooks/useWindowBootstrap";
 import { useDesktopStore } from "./store/useDesktopStore";
 
 // 主视图与全局弹窗按需懒加载，避免非首屏路由与弹窗代码打入入口主包
+const ChatModeView = React.lazy(() =>
+  import("./components/ChatModeView").then((m) => ({ default: m.ChatModeView }))
+);
 const CodeWorkspace = React.lazy(() =>
   import("./components/CodeWorkspace").then((m) => ({ default: m.CodeWorkspace }))
 );
@@ -247,8 +249,9 @@ export const App: React.FC = () => {
 
       const slotIdx = matchSessionSlotShortcut(e);
       if (slotIdx !== null) {
+        const modeSessions = filterSessionsByMode(state.sessions, state.sessionMeta, state.topMode);
         const ordered = orderQuickSwitchSessions(
-          state.sessions,
+          modeSessions,
           state.sessionMeta,
           readSessionSortBy()
         );
