@@ -231,11 +231,12 @@ export const SessionSidebar: React.FC = () => {
         pendingIds.add(approval.sessionId);
       }
     }
-    if (securityApprovals.length > 0 && activeSessionId) {
-      pendingIds.add(activeSessionId);
+    for (const approval of securityApprovals) {
+      const owner = approval.sessionId || activeSessionId;
+      if (owner) pendingIds.add(owner);
     }
     return { pendingApprovalSessionIds: pendingIds, runningSessionIds: runningIds };
-  }, [backgroundTasks, securityApprovals.length, activeSessionId]);
+  }, [backgroundTasks, securityApprovals, activeSessionId]);
 
   const { pinnedSessions, regularSessions } = useMemo(
     () =>

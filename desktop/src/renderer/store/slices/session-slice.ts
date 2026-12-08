@@ -14,7 +14,8 @@ import { createSessionCrudActions } from "./session/session-crud-actions";
 import { createSessionStreamBuffer } from "./session/session-stream-buffer";
 import { createSessionWatchdog } from "./session/session-watchdog";
 import { createSideChatActions } from "./session/side-chat-actions";
-import type { DesktopSliceCreator, SessionSlice } from "./types";
+import { mergeServerSessionsWithLocal } from "./session-helpers";
+import { storeEpochs, type DesktopSliceCreator, type SessionSlice } from "./types";
 
 export { commitSessionCacheUpdate } from "./session-cache-helpers";
 export { reduceAgentEvent } from "./session/session-event-reducer";
@@ -102,6 +103,9 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     onDeltaEnqueued: (sessionId) => {
       lastEventAtBySession.set(sessionId, Date.now());
       watchdogRef?.scheduleStreamingWatchdog();
+    },
+    onBatchCommitted: () => {
+      watchdogRef?.syncStreamingWatchdog();
     }
   });
   const watchdog = createSessionWatchdog({
@@ -109,7 +113,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     set,
     lastEventAtBySession,
     approvalSessionById,
-    clearSessionPendingDeltas: streamBuffer.clearSessionPendingDeltas
+    clearSessionPendingDeltas: streamBuffer.clearSessionPendingDeltas,
+    hasPendingStreamWork: streamBuffer.hasPendingDeltas
   });
   watchdogRef = watchdog;
 
@@ -190,13 +195,16 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
 
     const client = getDesktopClient();
     if (typeof client.sessionsList !== "function") return;
+    const listEpoch = ++storeEpochs.sessionsRefresh;
     void client
       .sessionsList()
       .then((fresh) => {
+        if (storeEpochs.sessionsRefresh !== listEpoch) return;
         if (!Array.isArray(fresh) || fresh.length === 0) return;
         set((state) => {
+          const baseMerged = mergeServerSessionsWithLocal(fresh, state);
           const prevById = new Map(state.sessions.map((s) => [s.id, s]));
-          const merged = fresh.map((item) => {
+          const merged = baseMerged.map((item) => {
             const prev = prevById.get(item.id);
             const fallbackMsg = prev?.firstMessage || (item.id === event.sessionId ? firstUserText : "");
             const promoted = promoteSessionTitleFromFirstMessage(item, fallbackMsg);

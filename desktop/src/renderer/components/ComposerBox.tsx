@@ -33,7 +33,7 @@ import {
   ComposerSlashMenu, filterSlashCommands, getBuiltinSlashCommands,
   mergeSlashCommands
 } from "./composer/ComposerSlashMenu";
-import { executeComposerSubmit, type ComposerSubmitDeps } from "./composer/composer-submit";
+import { executeComposerSubmit, resolveComposerLiveSubmit, type ComposerSubmitDeps } from "./composer/composer-submit";
 import { ComposerInlineTokens, matchQuickInlineToken } from "./composer/SlashCommandPill";
 import { ComposerVoiceButton, ComposerVoiceErrorBanner, useVoiceDictation } from "./composer/ComposerVoiceControls";
 
@@ -413,39 +413,29 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   };
 
   const handleSubmit = async (forceSteer = false) => {
-    if (submittingRef.current) return;
-    const liveState = useDesktopStore.getState();
-    const liveSessionId = sessionIdProp ?? liveState.activeSessionId ?? activeSessionId;
-    const liveIsExternal = Boolean(sessionIdProp && sessionIdProp !== liveState.activeSessionId);
-    const liveTargetArg = liveIsExternal ? liveSessionId ?? undefined : undefined;
-    const readLiveDraft = () => {
-      const st = useDesktopStore.getState();
-      return liveIsExternal && liveSessionId
-        ? st.composerDraftsBySession?.[liveSessionId] ?? ""
-        : st.composerDraft;
-    };
-    const readLiveAtts = () => {
-      const st = useDesktopStore.getState();
-      return liveIsExternal && liveSessionId
-        ? st.composerAttachmentsBySession?.[liveSessionId] ?? EMPTY_ATTACHMENTS
-        : st.composerAttachments;
-    };
-    const liveMessagesCount =
-      (liveSessionId ? liveState.messagesBySession[liveSessionId]?.length : undefined) ??
-      activeMessages.length;
-    submittingRef.current = true;
-    setSubmitting(true);
+    const snap = resolveComposerLiveSubmit(() => useDesktopStore.getState(), {
+      sessionIdProp,
+      fallbackSessionId: activeSessionId,
+      fallbackMidTurnSendMode: midTurnSendMode,
+      fallbackMessagesCount: activeMessages.length,
+      forceSteer
+    });
+    if (submittingRef.current && !snap.isQueueEligible) return;
+    if (!snap.isQueueEligible) {
+      submittingRef.current = true;
+      setSubmitting(true);
+    }
     try {
       await executeComposerSubmit({
-        mode, locale, isRunning, midTurnSendMode, forceSteer, activeSessionId: liveSessionId,
-        targetSessionId: liveTargetArg, activeMessagesCount: liveMessagesCount,
-        composerDraft: readLiveDraft(), attachments: readLiveAtts(),
-        reviewCommentsCount: liveState.reviewComments.length, reviewComments: liveState.reviewComments,
-        readComposerDraft: readLiveDraft, readAttachments: readLiveAtts,
-        setComposerDraft: (val) => setComposerDraft(val, liveTargetArg),
-        setAttachments: (upd) => setAttachments(upd, liveTargetArg),
-        setAttachmentErrors, setSubmitError,
-        closeMenus: () => { setAtState((p) => ({ ...p, open: false })); setSlashState((p) => ({ ...p, open: false })); setOpenMenu(null); },
+        mode, locale, isRunning: snap.liveIsRunning, midTurnSendMode: snap.liveMidTurnMode, forceSteer,
+        activeSessionId: snap.liveSessionId, targetSessionId: snap.liveTargetArg,
+        activeMessagesCount: snap.liveMessagesCount,
+        composerDraft: snap.readLiveDraft(), attachments: snap.readLiveAtts(),
+        reviewCommentsCount: snap.liveState.reviewComments.length, reviewComments: snap.liveState.reviewComments,
+        readComposerDraft: snap.readLiveDraft, readAttachments: snap.readLiveAtts,
+        setComposerDraft: (val) => setComposerDraft(val, snap.liveTargetArg),
+        setAttachments: (upd) => setAttachments(upd, snap.liveTargetArg),
+        setAttachmentErrors, setSubmitError, closeMenus: closeAllMenus,
         sendPrompt, enqueuePrompt, compactSession, setPermissionMode,
         openSideChatWithQuote, askSideChat,
         openSwarmPane: () => { const st = useDesktopStore.getState(); st.setTopMode("code"); st.openPane("swarm"); void st.loadSwarmsList(resolveSwarmCwd(st)); },
@@ -453,15 +443,17 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         onSubmitted
       });
     } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
+      if (!snap.isQueueEligible) {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
     }
   };
 
   const composerIme = useImeSafeEnter<HTMLTextAreaElement>({
     allowShiftEnter: true,
     onEnter: (e) => {
-      if (!submittingRef.current) void handleSubmit(Boolean(isRunning && (e.ctrlKey || e.metaKey)));
+      void handleSubmit(Boolean(isRunning && (e.ctrlKey || e.metaKey)));
     }
   });
 
@@ -724,7 +716,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                     type="button"
                     data-testid={midTurnSendMode === "queue" ? "composer-queue-btn" : "composer-steer-btn"}
                     onClick={() => void handleSubmit()}
-                    disabled={submitting}
+                    disabled={submitting && midTurnSendMode !== "queue"}
                     title={midTurnSendMode === "queue" ? t("ccs.composer.queueTitle") : t("ccs.composer.steerTitle")}
                     aria-label={midTurnSendMode === "queue" ? t("ccs.composer.queueAria") : t("ccs.composer.steerAria")}
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20 disabled:cursor-not-allowed disabled:opacity-45"

@@ -185,7 +185,8 @@ export function resolvePendingApprovalDialog(
 }
 
 export function getPendingApprovalsList(
-  pendingApprovalDialogs: ReadonlyMap<string, PendingApprovalDialogEntry>
+  pendingApprovalDialogs: ReadonlyMap<string, PendingApprovalDialogEntry>,
+  sessionId?: string
 ): ApprovalItem[] {
   const items: ApprovalItem[] = [];
   for (const dialog of pendingApprovalDialogs.values()) {
@@ -196,6 +197,7 @@ export function getPendingApprovalsList(
       risk: dialog.risk || "high",
       createdAt: dialog.createdAt,
       status: "pending",
+      ...(sessionId ? { sessionId } : {}),
       interactionKind: dialog.isApproval ? "approval" : "ask_user",
       dialogMethod: dialog.method,
       ...(dialog.options ? { options: dialog.options } : {}),
@@ -389,6 +391,7 @@ export function handleExtensionUiDialogRequest(
         risk: "low",
         createdAt,
         status: "pending",
+        sessionId: host.sessionId,
         interactionKind: "ask_user",
         dialogMethod: method,
         ...(options ? { options } : {}),
@@ -500,6 +503,7 @@ export function handleExtensionUiDialogRequest(
       risk,
       createdAt,
       status: "pending",
+      sessionId: host.sessionId,
       reason: approvalEvent.reason,
       ...(approvalEvent.ruleId ? { ruleId: approvalEvent.ruleId } : {}),
       ...(approvalEvent.allowHint ? { allowHint: approvalEvent.allowHint } : {}),

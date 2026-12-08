@@ -228,7 +228,14 @@ rl.on("line", (line) => {
     binaryPath: path.join(os.tmpdir(), "nonexistent-native.exe")
   });
   const services = new EquaxisServices({ repoRoot });
-  const bridge = new AgentBridge({ repoRoot, nativeClient, services, cliPath: mockCliPath });
+  const bridge = new AgentBridge({
+    repoRoot,
+    nativeClient,
+    services,
+    settingsFile: path.join(tempDir, "settings.json"),
+    piAgentHomeDir: path.join(tempDir, "pi-home"),
+    cliPath: mockCliPath
+  });
 
   t.after(async () => {
     await bridge.dispose();
@@ -343,6 +350,8 @@ rl.on("line", (line) => {
     repoRoot,
     nativeClient,
     services,
+    settingsFile: path.join(tempDir, "settings.json"),
+    piAgentHomeDir: path.join(tempDir, "pi-home"),
     cliPath: mockCliPath,
     backendFactory: () =>
       new PiRpcAdapter({
@@ -504,7 +513,14 @@ rl.on("line", (line) => {
       binaryPath: path.join(os.tmpdir(), "nonexistent-native.exe")
     });
     const services = new EquaxisServices({ repoRoot });
-    const bridge = new AgentBridge({ repoRoot, nativeClient, services, cliPath: mockCliPath });
+    const bridge = new AgentBridge({
+      repoRoot,
+      nativeClient,
+      services,
+      settingsFile: path.join(tempDir, "settings.json"),
+      piAgentHomeDir: path.join(tempDir, "pi-home"),
+      cliPath: mockCliPath
+    });
 
     t.after(async () => {
       await bridge.dispose();
@@ -645,6 +661,8 @@ rl.on("line", (line) => {
       repoRoot,
       nativeClient,
       services,
+      settingsFile: path.join(tempDir, "settings.json"),
+      piAgentHomeDir: path.join(tempDir, "pi-home"),
       cliPath: mockCliPath,
       backendFactory: () =>
         new PiRpcAdapter({

@@ -340,15 +340,7 @@ export const ScheduledTasksView: React.FC = () => {
     setErrorMsg(null);
     try {
       const targetTask = scheduledTasks.find((t) => t.id === id);
-      if (targetTask?.cwd && cwd && !isSameWorkspacePath(targetTask.cwd, cwd)) {
-        const remaining = await getDesktopClient().scheduledDelete({
-          cwd: targetTask.cwd,
-          id
-        });
-        useDesktopStore.setState({ scheduledTasks: remaining });
-      } else {
-        await deleteScheduledTask(id);
-      }
+      await deleteScheduledTask(id, targetTask?.cwd);
       if (editingId === id) {
         resetForm();
         setFormOpen(false);

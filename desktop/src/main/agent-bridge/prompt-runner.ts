@@ -422,7 +422,7 @@ export function getPendingApprovalsOperation(
     for (const item of runtime.backend.getPendingApprovals?.() ?? []) {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
-      items.push(item);
+      items.push(item.sessionId ? item : { ...item, sessionId: runtime.sessionId });
     }
   }
   return items;

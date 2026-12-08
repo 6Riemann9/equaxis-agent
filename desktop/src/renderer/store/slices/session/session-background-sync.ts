@@ -1,5 +1,6 @@
 import type { BackgroundTasksSnapshot } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
+import { fetchVisibleApprovals } from "../session-helpers";
 import type { DesktopSliceCreator, SessionSlice } from "../types";
 
 type SliceSet = Parameters<DesktopSliceCreator<SessionSlice>>[0];
@@ -86,8 +87,7 @@ export function createSessionBackgroundSync(
       await get().refreshBackgroundTasks();
       const targetCwd = params.cwd || get().cwd;
       if (targetCwd) {
-        void api
-          .approvalsList({ cwd: targetCwd })
+        void fetchVisibleApprovals(api, get(), { primaryCwd: targetCwd })
           .then((approvals) => {
             if (get().cwd === targetCwd) {
               set({ approvals });

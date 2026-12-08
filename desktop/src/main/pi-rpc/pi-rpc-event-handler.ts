@@ -29,7 +29,9 @@ export interface PiRpcStreamState {
   currentModelLabel?: string;
   thinkingLevel?: string;
   agentStartCounter: number;
+  agentEndCounter?: number;
   settledCounter: number;
+  awaitingNextTurnStart?: boolean;
   turnInProgress?: boolean;
   interruptingForSteer?: boolean;
 }
@@ -112,6 +114,7 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
 
   if (type === "agent_start") {
     streamState.agentStartCounter += 1;
+    streamState.awaitingNextTurnStart = false;
     streamState.isRunning = true;
     ctx.emit({ sessionId, type: "status", isRunning: true });
     return;
@@ -297,6 +300,7 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
   }
 
   if (type === "agent_end") {
+    streamState.agentEndCounter = (streamState.agentEndCounter ?? 0) + 1;
     streamState.turnInProgress = false;
     if (!streamState.interruptingForSteer) {
       ctx.emit({ sessionId, type: "agent_end" });
@@ -306,6 +310,10 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
 
   if (type === "agent_settled") {
     streamState.settledCounter += 1;
+    if (streamState.awaitingNextTurnStart) {
+      streamState.awaitingNextTurnStart = false;
+      return;
+    }
     streamState.isRunning = false;
     streamState.turnInProgress = false;
     streamState.currentMessageId = null;

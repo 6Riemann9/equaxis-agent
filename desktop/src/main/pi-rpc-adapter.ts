@@ -138,7 +138,9 @@ export class PiRpcAdapter implements AgentBackend {
     lastAssistantMessageId: null,
     currentModelLabel: undefined,
     agentStartCounter: 0,
+    agentEndCounter: 0,
     settledCounter: 0,
+    awaitingNextTurnStart: false,
     turnInProgress: false,
     interruptingForSteer: false
   };
@@ -235,6 +237,7 @@ export class PiRpcAdapter implements AgentBackend {
     this.stallWatchdog.endTurn();
     this.streamState.isRunning = false;
     this.streamState.turnInProgress = false;
+    this.streamState.awaitingNextTurnStart = false;
     this.streamState.currentMessageId = null;
     this.streamState.interruptingForSteer = false;
     this.activeTools.clear();
@@ -737,6 +740,7 @@ export class PiRpcAdapter implements AgentBackend {
 
     this.lastPromptResponseSettledCounter = null;
     let startSeqBefore = this.streamState.agentStartCounter;
+    let endSeqBefore = this.streamState.agentEndCounter ?? 0;
     let settledSeqBefore = this.streamState.settledCounter;
     try {
       let disposition: string;
@@ -769,6 +773,7 @@ export class PiRpcAdapter implements AgentBackend {
             }
             this.lastPromptResponseSettledCounter = null;
             startSeqBefore = this.streamState.agentStartCounter;
+            endSeqBefore = this.streamState.agentEndCounter ?? 0;
             settledSeqBefore = this.streamState.settledCounter;
             disposition = await this.rpc.prompt(params.message, params.images, undefined);
             effectiveBehavior = undefined;
@@ -777,26 +782,40 @@ export class PiRpcAdapter implements AgentBackend {
         }
 
         const alreadyStarted = this.streamState.agentStartCounter > startSeqBefore;
+        const alreadyEnded = (this.streamState.agentEndCounter ?? 0) > endSeqBefore;
         const settledAtResponse = this.lastPromptResponseSettledCounter;
         const settledBeforeOrAtResponse =
           (settledAtResponse ?? this.streamState.settledCounter) > settledSeqBefore;
         const settledAfterResponse =
           settledAtResponse !== null && this.streamState.settledCounter > settledAtResponse;
+        const priorTurnEndedUnsettled =
+          (this.streamState.agentEndCounter ?? 0) > settledSeqBefore;
         const spuriousPriorSettle =
           disposition === "started" &&
-          Boolean(effectiveBehavior) &&
+          (Boolean(effectiveBehavior) || priorTurnEndedUnsettled) &&
           !alreadyStarted &&
           settledBeforeOrAtResponse &&
           !settledAfterResponse;
-        if (alreadySettled && !spuriousPriorSettle) {
+        if (
+          (alreadySettled || (alreadyEnded && (alreadyStarted || !effectiveBehavior))) &&
+          !spuriousPriorSettle
+        ) {
           this.stallWatchdog.endTurn();
-          if (!effectiveBehavior && !alreadyStarted) {
+          if (alreadySettled && !alreadyEnded && !effectiveBehavior && !alreadyStarted) {
             this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
             if (!this.streamState.isRunning) {
               this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
             }
           }
         } else {
+          if (
+            disposition === "started" &&
+            !alreadyStarted &&
+            priorTurnEndedUnsettled &&
+            !alreadySettled
+          ) {
+            this.streamState.awaitingNextTurnStart = true;
+          }
           this.streamState.isRunning = true;
           if (!this.stallWatchdog.isActive()) {
             this.stallWatchdog.startTurn();
@@ -1002,7 +1021,7 @@ export class PiRpcAdapter implements AgentBackend {
   }
 
   getPendingApprovals(): ApprovalItem[] {
-    return getPendingApprovalsList(this.pendingApprovalDialogs);
+    return getPendingApprovalsList(this.pendingApprovalDialogs, this.sessionId);
   }
 
   listSessionApprovalRules(): SessionApprovalRuleItem[] {

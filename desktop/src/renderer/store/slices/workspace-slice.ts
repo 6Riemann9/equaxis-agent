@@ -14,7 +14,7 @@ import {
   removePane as removeSplitLayoutPane
 } from "../../lib/split-layout";
 import { persistMinimizedPanes, persistPaneLayout } from "./layout-slice";
-import { emptyWorkspaceScopedCaches } from "./session-helpers";
+import { emptyWorkspaceScopedCaches, mergeServerSessionsWithLocal } from "./session-helpers";
 import {
   isSameOrSubClientPath,
   makeLocalId,
@@ -219,6 +219,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const cwd = targetCwd ?? get().cwd;
     if (!cwd) return;
     const epoch = storeEpochs.workspace;
+    const sessionsEpoch = ++storeEpochs.sessionsRefresh;
     const api = getDesktopClient();
 
     set({ treeLoading: true });
@@ -230,12 +231,13 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
         .then(async (sessions) => {
           if (
             storeEpochs.workspace !== epoch ||
+            storeEpochs.sessionsRefresh !== sessionsEpoch ||
             normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
           ) {
             return;
           }
           const allSessions = Array.isArray(sessions) ? sessions : [];
-          set({ sessions: allSessions });
+          set((state) => ({ sessions: mergeServerSessionsWithLocal(allSessions, state) }));
 
           // 根据设置自动归档超时非活跃、未运行、非置顶会话
           const archivePolicy = get().settings.code.archiveInactiveSessions;

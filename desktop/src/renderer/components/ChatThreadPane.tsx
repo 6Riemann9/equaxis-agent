@@ -128,6 +128,7 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
         isPinned={isPinned}
         isSessionRunning={isSessionRunning}
         isReadOnly={isReadOnly}
+        submittingEdit={submittingEdit}
         onExecuteAuto={onExecuteAuto}
         onExecuteStep={onExecuteStep}
         onExecuteSwarm={onExecuteSwarm}
@@ -608,16 +609,38 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
 
   const handleRetryMessage = useCallback(
     (msgId?: string, text?: string) => {
-      if (!targetSessionId || !msgId || !text?.trim()) return;
-      void rewindAndResendMessage(targetSessionId, msgId, text);
+      if (!targetSessionId || !msgId || submittingEditRef.current) return;
+      const targetMsg = messages.find((m) => m.id === msgId);
+      const hasPayload = Boolean(
+        text?.trim() ||
+          targetMsg?.attachments?.length ||
+          targetMsg?.reviewComments?.length ||
+          targetMsg?.images?.length
+      );
+      if (!hasPayload) return;
+      submittingEditRef.current = true;
+      setSubmittingEdit(true);
+      void rewindAndResendMessage(
+        targetSessionId,
+        msgId,
+        text ?? targetMsg?.text ?? ""
+      ).finally(() => {
+        submittingEditRef.current = false;
+        setSubmittingEdit(false);
+      });
     },
-    [targetSessionId, rewindAndResendMessage]
+    [targetSessionId, messages, rewindAndResendMessage]
   );
 
   const handleForkMessage = useCallback(
     (targetMsgId: string) => {
-      if (!targetSessionId) return;
-      void forkSessionAtMessage(targetSessionId, targetMsgId);
+      if (!targetSessionId || submittingEditRef.current) return;
+      submittingEditRef.current = true;
+      setSubmittingEdit(true);
+      void forkSessionAtMessage(targetSessionId, targetMsgId).finally(() => {
+        submittingEditRef.current = false;
+        setSubmittingEdit(false);
+      });
     },
     [targetSessionId, forkSessionAtMessage]
   );

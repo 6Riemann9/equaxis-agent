@@ -94,7 +94,8 @@ export const storeEpochs = {
   fileTreeRefresh: 0,
   fileOpen: 0,
   governanceRefresh: 0,
-  sessionSelect: 0
+  sessionSelect: 0,
+  sessionsRefresh: 0
 };
 
 /** 生成渲染层本地消息/页签/批注 ID */
@@ -526,7 +527,7 @@ export interface GovernanceSlice {
   searchMemory: (query: string) => Promise<void>;
   refreshScheduled: (targetCwd?: string) => Promise<void>;
   upsertScheduledTask: (task: Omit<ScheduledTaskItem, "source">) => Promise<void>;
-  deleteScheduledTask: (id: string) => Promise<void>;
+  deleteScheduledTask: (id: string, targetCwd?: string) => Promise<void>;
   runScheduledNow: (
     id: string,
     targetCwd?: string

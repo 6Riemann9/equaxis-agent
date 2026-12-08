@@ -15,7 +15,11 @@ import {
   commitSessionCacheUpdate,
   removeStreamingId
 } from "../session-cache-helpers";
-import { appendDeduplicatedSystemMessage, filterApprovalsForSession } from "../session-helpers";
+import {
+  appendDeduplicatedSystemMessage,
+  fetchVisibleApprovals,
+  mergeReviewComments
+} from "../session-helpers";
 import { makeLocalId, type DesktopSliceCreator, type SessionSlice } from "../types";
 import type { SessionBackgroundSyncActions } from "./session-background-sync";
 import { reduceAgentEvent } from "./session-event-reducer";
@@ -74,7 +78,10 @@ export function createSessionAgentActions(deps: {
   let refreshGitDebounce: ReturnType<typeof setTimeout> | null = null;
   let pendingAgentEndRefresh = false;
   const inFlightAborts = abortingSessions ?? new Map<string, Promise<void>>();
+  const abortEpochBySession = new Map<string, number>();
   const inFlightSends = new Set<string>();
+  const awaitingBackendStartForSend = new Map<string, number>();
+  let nextSendAttemptSeq = 0;
 
   const settleMessagesOnAbort = (messages: readonly ChatMessage[]): ChatMessage[] => {
     let changed = false;
@@ -166,6 +173,8 @@ export function createSessionAgentActions(deps: {
   return {
     setPermissionMode: async (mode, opts) => {
       const { bootstrap, cwd, activeSessionId, locale } = get();
+      const targetSessionId = activeSessionId;
+      const targetCwd = cwd;
       const sandboxed = Boolean(bootstrap?.sandboxed);
       if (mode === "bypass" && !sandboxed) {
         set({ permissionNotice: translate(locale, "sandboxOnlyBypass") });
@@ -175,27 +184,32 @@ export function createSessionAgentActions(deps: {
       const api = getDesktopClient();
       try {
         const check = await api.setPermissionMode({
-          sessionId: activeSessionId ?? "preview",
-          cwd,
+          sessionId: targetSessionId ?? "preview",
+          cwd: targetCwd,
           mode
         });
+        const stillSameTarget =
+          get().activeSessionId === targetSessionId && get().cwd === targetCwd;
         if (!check.ok) {
-          set({ permissionNotice: check.reason || translate(locale, "sandboxOnlyBypass") });
+          if (stillSameTarget) {
+            set({ permissionNotice: check.reason || translate(locale, "sandboxOnlyBypass") });
+          }
           return;
         }
-        if (activeSessionId) {
-          if (opts?.markExplicit !== false) explicitSessionPermissionModes.set(activeSessionId, check.mode);
-          else explicitSessionPermissionModes.delete(activeSessionId);
+        if (targetSessionId) {
+          if (opts?.markExplicit !== false) explicitSessionPermissionModes.set(targetSessionId, check.mode);
+          else explicitSessionPermissionModes.delete(targetSessionId);
         }
         set((state) => ({
-          permissionMode: check.mode,
-          permissionNotice: null,
+          ...(stillSameTarget ? { permissionMode: check.mode, permissionNotice: null } : {}),
           sessions: state.sessions.map((s) =>
-            s.id === state.activeSessionId ? { ...s, permissionMode: check.mode } : s
+            targetSessionId && s.id === targetSessionId ? { ...s, permissionMode: check.mode } : s
           )
         }));
       } catch (err) {
-        set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+        if (get().activeSessionId === targetSessionId && get().cwd === targetCwd) {
+          set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+        }
       }
     },
 
@@ -320,12 +334,23 @@ export function createSessionAgentActions(deps: {
             // catch-ok: 等待在途手动停止结束后再发送后续消息
           });
         }
+        const abortEpochBeforeWindow = abortEpochBySession.get(sessionId) ?? 0;
+        if (get().messageWindowBySession?.[sessionId]?.hasMoreAfter) {
+          await get().loadLatestMessagesWindow(sessionId);
+          // loadLatestMessagesWindow 异步期间若用户点击中止，立刻撤回发送且不得抹除 manuallyAbortedSessions 守卫
+          if (
+            (abortEpochBySession.get(sessionId) ?? 0) !== abortEpochBeforeWindow ||
+            inFlightAborts.has(sessionId)
+          ) {
+            return false;
+          }
+        }
+        if ((abortEpochBySession.get(sessionId) ?? 0) !== abortEpochBeforeWindow) {
+          return false;
+        }
         manuallyAbortedSessions.delete(sessionId);
         inFlightAborts.delete(sessionId);
         setSessionAbortingState(sessionId, false);
-        if (get().messageWindowBySession?.[sessionId]?.hasMoreAfter) {
-          await get().loadLatestMessagesWindow(sessionId);
-        }
 
         const activeSessionRecord = get().sessions.find((s) => s.id === sessionId);
         const wasRunning = Boolean(
@@ -355,6 +380,8 @@ export function createSessionAgentActions(deps: {
           text: displayText,
           reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
           attachments: displayAttachments,
+          ...(promptImages && promptImages.length > 0 ? { images: promptImages } : {}),
+          ...(opts?.promptPrefix ? { promptPrefix: opts.promptPrefix } : {}),
           timestamp: Date.now()
         };
 
@@ -432,17 +459,25 @@ export function createSessionAgentActions(deps: {
               messagesBySession: cache.messagesBySession,
               sessionAccessOrder: cache.sessionAccessOrder,
               messageWindowBySession: cache.messageWindowBySession,
+              ...(cache.composerDraftsBySession
+                ? { composerDraftsBySession: cache.composerDraftsBySession }
+                : {}),
+              ...(cache.composerAttachmentsBySession
+                ? { composerAttachmentsBySession: cache.composerAttachmentsBySession }
+                : {}),
+              ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {}),
               streamingSessionIds: nextStreamingIds,
               sessions: nextSessions,
               permissionNotice: reasonText,
               ...(!overrideComments && commentsToSend.length > 0
-                ? { reviewComments: commentsToSend }
+                ? { reviewComments: mergeReviewComments(commentsToSend, state.reviewComments) }
                 : {})
             };
           });
           watchdog.syncStreamingWatchdog();
         };
 
+        const sendAttemptToken = ++nextSendAttemptSeq;
         try {
           const { activeModel, thinkingLevel, executionEnv, selectedSshHost, sessionMeta } = get();
           const meta = sessionId ? sessionMeta[sessionId] : undefined;
@@ -452,6 +487,7 @@ export function createSessionAgentActions(deps: {
           const outgoingMessage = opts?.promptPrefix
             ? `${opts.promptPrefix}\n\n${displayText}`
             : displayText;
+          awaitingBackendStartForSend.set(sessionId!, sendAttemptToken);
           const result = await api.agentSend({
             sessionId,
             cwd,
@@ -506,17 +542,29 @@ export function createSessionAgentActions(deps: {
                 messagesBySession: cache.messagesBySession,
                 sessionAccessOrder: cache.sessionAccessOrder,
                 messageWindowBySession: cache.messageWindowBySession,
+                ...(cache.composerDraftsBySession
+                  ? { composerDraftsBySession: cache.composerDraftsBySession }
+                  : {}),
+                ...(cache.composerAttachmentsBySession
+                  ? { composerAttachmentsBySession: cache.composerAttachmentsBySession }
+                  : {}),
+                ...(cache.taskGraphsBySession
+                  ? { taskGraphsBySession: cache.taskGraphsBySession }
+                  : {}),
                 streamingSessionIds: nextStreamingIds,
                 sessions: nextSessions,
                 ...(!overrideComments && commentsToSend.length > 0
-                  ? { reviewComments: commentsToSend }
+                  ? { reviewComments: mergeReviewComments(commentsToSend, state.reviewComments) }
                   : {})
               };
             });
             watchdog.syncStreamingWatchdog();
             return false;
           }
-          if (result.disposition === "aborted") {
+          if (
+            result.disposition === "aborted" ||
+            (abortEpochBySession.get(sessionId!) ?? 0) !== abortEpochBeforeWindow
+          ) {
             set((state) => {
               const nextSessions = state.sessions.map((s) =>
                 s.id === sessionId ? { ...s, isRunning: false } : s
@@ -548,6 +596,10 @@ export function createSessionAgentActions(deps: {
         } catch (err) {
           rollbackWithNotice(err instanceof Error ? err.message : String(err), "err");
           return false;
+        } finally {
+          if (awaitingBackendStartForSend.get(sessionId!) === sendAttemptToken) {
+            awaitingBackendStartForSend.delete(sessionId!);
+          }
         }
       } finally {
         inFlightSends.delete(sendLockKey);
@@ -606,6 +658,8 @@ export function createSessionAgentActions(deps: {
         watchdog.syncStreamingWatchdog();
       };
 
+      abortEpochBySession.set(sessionId, (abortEpochBySession.get(sessionId) ?? 0) + 1);
+      awaitingBackendStartForSend.delete(sessionId);
       manuallyAbortedSessions.add(sessionId);
       setSessionAbortingState(sessionId, true);
       settleUiStopped();
@@ -651,13 +705,14 @@ export function createSessionAgentActions(deps: {
     }) as unknown as SessionSlice["compactSession"],
 
     setModel: async (provider, modelId) => {
+      const targetSessionId = get().activeSessionId;
       const prevModel = get().activeModel;
       set({ activeModel: { provider, id: modelId } });
-      const sessionId = get().activeSessionId;
-      if (sessionId) {
+      if (targetSessionId) {
         try {
-          await getDesktopClient().agentSetModel({ sessionId, provider, modelId });
+          await getDesktopClient().agentSetModel({ sessionId: targetSessionId, provider, modelId });
         } catch (err) {
+          if (get().activeSessionId !== targetSessionId) return;
           const reason = err instanceof Error ? err.message : String(err);
           const fallbackLabel = prevModel ? `${prevModel.provider}/${prevModel.id}` : "previous model";
           set({
@@ -669,13 +724,14 @@ export function createSessionAgentActions(deps: {
     },
 
     setThinkingLevel: async (level) => {
+      const targetSessionId = get().activeSessionId;
       const prevThinkingLevel = get().thinkingLevel;
       set({ thinkingLevel: level });
-      const sessionId = get().activeSessionId;
-      if (sessionId) {
+      if (targetSessionId) {
         try {
-          await getDesktopClient().agentSetThinkingLevel({ sessionId, level });
+          await getDesktopClient().agentSetThinkingLevel({ sessionId: targetSessionId, level });
         } catch (err) {
+          if (get().activeSessionId !== targetSessionId) return;
           const reason = err instanceof Error ? err.message : String(err);
           set({
             thinkingLevel: prevThinkingLevel,
@@ -697,6 +753,24 @@ export function createSessionAgentActions(deps: {
       ) {
         if (isAbortedWindow) return;
         streamBuffer.enqueueDeltaEvent(event);
+        return;
+      }
+
+      // 遇新回合运行信号、错误或结束事件时清除等待首帧起跑标记；仍在途等待新一轮 agentSend 时屏蔽上一轮延迟抵达的 status(false)
+      if (
+        (event.type === "status" && event.isRunning) ||
+        event.type === "message_start" ||
+        event.type === "tool_start" ||
+        event.type === "agent_end" ||
+        event.type === "error"
+      ) {
+        awaitingBackendStartForSend.delete(event.sessionId);
+      } else if (
+        !isAbortedWindow &&
+        event.type === "status" &&
+        !event.isRunning &&
+        awaitingBackendStartForSend.has(event.sessionId)
+      ) {
         return;
       }
 
@@ -800,17 +874,16 @@ export function createSessionAgentActions(deps: {
         const currentCwd = get().cwd;
         if (currentCwd) {
           const client = getDesktopClient();
-          void client
-            .approvalsList({ cwd: currentCwd })
+          void fetchVisibleApprovals(client, get(), {
+            primaryCwd: currentCwd,
+            approvalSessionMap: approvalSessionById
+          })
             .then((approvals) => {
               if (get().cwd === currentCwd && !inFlightAborts.has(sessionId)) {
-                set({
-                  approvals: filterApprovalsForSession(
-                    approvals,
-                    get().activeSessionId,
-                    approvalSessionById
-                  )
-                });
+                for (const item of approvals) {
+                  if (item.sessionId) approvalSessionById.set(item.id, item.sessionId);
+                }
+                set({ approvals });
               }
             })
             .catch(() => undefined);

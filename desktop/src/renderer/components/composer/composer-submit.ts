@@ -2,7 +2,7 @@ import type { InlineReviewComment, MidTurnSendMode } from "@shared/protocol";
 import type { ComposerAttachment } from "../../lib/composer-attachments";
 import { extractPromptImages, formatAttachmentPromptPrefix, toChatMessageAttachments } from "../../lib/composer-attachments";
 import { createTranslator, type Locale } from "../../lib/i18n";
-import type { SessionSlice } from "../../store/slices/types";
+import type { DesktopStoreState, SessionSlice } from "../../store/slices/types";
 import { parseCompositeSlashCommands } from "./ComposerSlashMenu";
 
 export interface ComposerSubmitDeps extends Partial<{ isZh: boolean }> {
@@ -36,6 +36,74 @@ export interface ComposerSubmitDeps extends Partial<{ isZh: boolean }> {
   readAttachments?: () => ComposerAttachment[];
 }
 
+const EMPTY_LIVE_ATTACHMENTS: ComposerAttachment[] = [];
+
+/** 实时读取 Store 最新会话运行态与草稿/附件快照，避免冷启动异步阻塞并发排队 */
+export function resolveComposerLiveSubmit(
+  getLiveState: () => Pick<
+    DesktopStoreState,
+    | "activeSessionId"
+    | "sessions"
+    | "streamingSessionIds"
+    | "settings"
+    | "composerDraft"
+    | "composerDraftsBySession"
+    | "composerAttachments"
+    | "composerAttachmentsBySession"
+    | "messagesBySession"
+    | "reviewComments"
+  >,
+  opts: {
+    sessionIdProp?: string;
+    fallbackSessionId: string | null;
+    fallbackMidTurnSendMode: MidTurnSendMode;
+    fallbackMessagesCount: number;
+    forceSteer: boolean;
+  }
+) {
+  const liveState = getLiveState();
+  const liveSessionId = opts.sessionIdProp ?? liveState.activeSessionId ?? opts.fallbackSessionId;
+  const liveSession = liveSessionId
+    ? liveState.sessions.find((s) => s.id === liveSessionId) ?? null
+    : null;
+  const liveIsRunning = Boolean(
+    liveSession?.isRunning ||
+      (liveSessionId ? liveState.streamingSessionIds.includes(liveSessionId) : false)
+  );
+  const liveMidTurnMode = liveState.settings.code.midTurnSendMode ?? opts.fallbackMidTurnSendMode;
+  const isQueueEligible = Boolean(
+    liveIsRunning && liveMidTurnMode === "queue" && !opts.forceSteer && liveSessionId
+  );
+  const liveIsExternal = Boolean(opts.sessionIdProp && opts.sessionIdProp !== liveState.activeSessionId);
+  const liveTargetArg = liveIsExternal ? liveSessionId ?? undefined : undefined;
+  const readLiveDraft = () => {
+    const st = getLiveState();
+    return liveIsExternal && liveSessionId
+      ? st.composerDraftsBySession?.[liveSessionId] ?? ""
+      : st.composerDraft;
+  };
+  const readLiveAtts = () => {
+    const st = getLiveState();
+    return liveIsExternal && liveSessionId
+      ? st.composerAttachmentsBySession?.[liveSessionId] ?? EMPTY_LIVE_ATTACHMENTS
+      : st.composerAttachments;
+  };
+  const liveMessagesCount =
+    (liveSessionId ? liveState.messagesBySession[liveSessionId]?.length : undefined) ??
+    opts.fallbackMessagesCount;
+  return {
+    liveState,
+    liveSessionId,
+    liveIsRunning,
+    liveMidTurnMode,
+    isQueueEligible,
+    liveTargetArg,
+    liveMessagesCount,
+    readLiveDraft,
+    readLiveAtts
+  };
+}
+
 const inFlightComposerSubmitLocks = new Set<string>();
 
 /** 执行 Composer 提交：组合前导命令胶囊与正文，参数校验后立即乐观清空并在失败/拒绝时精确回滚 */
@@ -46,14 +114,45 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
   const activeCommentsCount = deps.mode === "chat" ? 0 : deps.reviewCommentsCount;
   if (!text && activeCommentsCount === 0 && prevAttachments.length === 0) return false;
 
+  const resolvedLocale: Locale = deps.locale ?? (deps.isZh === false ? "en" : "zh");
+  const t = createTranslator(resolvedLocale);
+  const commandAttachments = prevAttachments.filter((a) => a.kind === "command");
+  const mentionAttachments = prevAttachments.filter((a) => a.kind === "mention");
+  const nonInlineAttachments = prevAttachments.filter(
+    (a) => a.kind !== "command" && a.kind !== "mention"
+  );
+  const hasInlineTokens = commandAttachments.length > 0 || mentionAttachments.length > 0;
+  const commandPrefixTokens = commandAttachments.map((c) => `/${c.name}`);
+  const mentionPrefixTokens = mentionAttachments.map((m) => `@${m.path}`);
+  const combinedText = [...commandPrefixTokens, ...mentionPrefixTokens, text]
+    .filter(Boolean)
+    .join(" ")
+    .trim();
+  const parsed = parseCompositeSlashCommands(combinedText, resolvedLocale);
+
+  const isPureQueueSubmit = Boolean(
+    deps.isRunning &&
+      deps.midTurnSendMode === "queue" &&
+      !deps.forceSteer &&
+      deps.enqueuePrompt &&
+      deps.activeSessionId &&
+      !(parsed.isCompactOnly && nonInlineAttachments.length === 0 && activeCommentsCount === 0) &&
+      !(parsed.isBtw && nonInlineAttachments.length === 0 && activeCommentsCount === 0) &&
+      !parsed.switchToPlan &&
+      !(parsed.openSwarm && parsed.openSwarmOnly && nonInlineAttachments.length === 0 && activeCommentsCount === 0)
+  );
+
   const lockKey = deps.activeSessionId || "__new_session__";
-  if (inFlightComposerSubmitLocks.has(lockKey)) return false;
-  inFlightComposerSubmitLocks.add(lockKey);
+  // 仅异步发送与控制命令需要互斥锁；运行态 queue 模式同步入队不得被冷启动 sendPrompt 阻塞
+  let acquiredSubmitLock = false;
+  if (!isPureQueueSubmit) {
+    if (inFlightComposerSubmitLocks.has(lockKey)) return false;
+    inFlightComposerSubmitLocks.add(lockKey);
+    acquiredSubmitLock = true;
+  }
 
   try {
     deps.setSubmitError(null);
-    const resolvedLocale: Locale = deps.locale ?? (deps.isZh === false ? "en" : "zh");
-    const t = createTranslator(resolvedLocale);
     const clearOptimistically = (clearAttachments = false): void => {
       deps.setComposerDraft("");
       if (clearAttachments) {
@@ -91,20 +190,6 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
     };
     const toErrorMessage = (err: unknown, fallback: string): string =>
       err instanceof Error && err.message ? err.message : fallback;
-
-    const commandAttachments = prevAttachments.filter((a) => a.kind === "command");
-    const mentionAttachments = prevAttachments.filter((a) => a.kind === "mention");
-    const nonInlineAttachments = prevAttachments.filter(
-      (a) => a.kind !== "command" && a.kind !== "mention"
-    );
-    const hasInlineTokens = commandAttachments.length > 0 || mentionAttachments.length > 0;
-    const commandPrefixTokens = commandAttachments.map((c) => `/${c.name}`);
-    const mentionPrefixTokens = mentionAttachments.map((m) => `@${m.path}`);
-    const combinedText = [...commandPrefixTokens, ...mentionPrefixTokens, text]
-      .filter(Boolean)
-      .join(" ")
-      .trim();
-    const parsed = parseCompositeSlashCommands(combinedText, resolvedLocale);
 
     if (parsed.isCompactOnly && nonInlineAttachments.length === 0 && activeCommentsCount === 0) {
       if (!deps.activeSessionId) return failAndRestore(t("ccs.composer.compactNoSession"), hasInlineTokens);
@@ -198,6 +283,8 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
       return failAndRestore(toErrorMessage(err, sendFallback), true);
     }
   } finally {
-    inFlightComposerSubmitLocks.delete(lockKey);
+    if (acquiredSubmitLock) {
+      inFlightComposerSubmitLocks.delete(lockKey);
+    }
   }
 }

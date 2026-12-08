@@ -19,6 +19,11 @@ import {
   readInitialThemePreference,
   THEME_STORAGE_KEY
 } from "./layout-slice";
+import {
+  collectOpenVisibleCwds,
+  collectOpenVisibleSessionIds,
+  filterApprovalsForSession
+} from "./session-helpers";
 import { normalizeClientPath, storeEpochs, type DesktopSliceCreator, type GovernanceSlice } from "./types";
 
 export const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
@@ -178,7 +183,11 @@ function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch):
 }
 
 /** 创建设置中心、模型、项目、审批、记忆、治理快照、调度任务与 Companion Slice */
-export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set, get) => ({
+export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set, get) => {
+  let settingsWriteQueue = Promise.resolve();
+  let latestSettingsWriteSeq = 0;
+
+  return {
   settings: DEFAULT_CLIENT_SETTINGS,
   updateStatus: null,
   checkingUpdates: false,
@@ -222,6 +231,7 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     const prevResolved = applySettingsToDom(prevSettings);
     const optimistic = mergeSettingsPatch(prevSettings, patch);
     const resolved = applySettingsToDom(optimistic);
+    const writeSeq = ++latestSettingsWriteSeq;
     try {
       localStorage.setItem(THEME_STORAGE_KEY, optimistic.appearance.theme);
       localStorage.setItem(BRAND_THEME_STORAGE_KEY, resolved.brandTheme);
@@ -237,37 +247,46 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
       locale: optimistic.appearance.locale
     });
 
-    try {
-      const saved = await getDesktopClient().settingsUpdate({ patch });
-      const savedResolved = applySettingsToDom(saved);
-      set({
-        settings: saved,
-        theme: savedResolved.theme,
-        brandTheme: savedResolved.brandTheme,
-        themePreference: saved.appearance.theme,
-        locale: saved.appearance.locale
-      });
-    } catch (err) {
-      if (opts?.throwOnError) {
-        applySettingsToDom(prevSettings);
-        try {
-          localStorage.setItem(THEME_STORAGE_KEY, prevSettings.appearance.theme);
-          localStorage.setItem(BRAND_THEME_STORAGE_KEY, prevResolved.brandTheme);
-          localStorage.setItem(LOCALE_STORAGE_KEY, prevSettings.appearance.locale);
-        } catch {
-          // catch-ok: localStorage 不可用或配额超限时跳过设置回滚写入
+    const runWrite = settingsWriteQueue.catch(() => undefined).then(async () => {
+      try {
+        const saved = await getDesktopClient().settingsUpdate({ patch });
+        // 仅当当前写入仍是最新批次时覆写本地状态，避免并发串行响应倒灌覆盖更新设置
+        if (latestSettingsWriteSeq === writeSeq) {
+          const savedResolved = applySettingsToDom(saved);
+          set({
+            settings: saved,
+            theme: savedResolved.theme,
+            brandTheme: savedResolved.brandTheme,
+            themePreference: saved.appearance.theme,
+            locale: saved.appearance.locale
+          });
         }
-        set({
-          settings: prevSettings,
-          theme: prevResolved.theme,
-          brandTheme: prevResolved.brandTheme,
-          themePreference: prevSettings.appearance.theme,
-          locale: prevSettings.appearance.locale
-        });
-        throw err;
+      } catch (err) {
+        if (opts?.throwOnError) {
+          if (latestSettingsWriteSeq === writeSeq) {
+            applySettingsToDom(prevSettings);
+            try {
+              localStorage.setItem(THEME_STORAGE_KEY, prevSettings.appearance.theme);
+              localStorage.setItem(BRAND_THEME_STORAGE_KEY, prevResolved.brandTheme);
+              localStorage.setItem(LOCALE_STORAGE_KEY, prevSettings.appearance.locale);
+            } catch {
+              // catch-ok: localStorage 不可用或配额超限时跳过设置回滚写入
+            }
+            set({
+              settings: prevSettings,
+              theme: prevResolved.theme,
+              brandTheme: prevResolved.brandTheme,
+              themePreference: prevSettings.appearance.theme,
+              locale: prevSettings.appearance.locale
+            });
+          }
+          throw err;
+        }
+        // 桥接未就绪时保留本地已应用的视图设置
       }
-      // 桥接未就绪时保留本地已应用的视图设置
-    }
+    });
+    settingsWriteQueue = runWrite.catch(() => undefined);
+    await runWrite;
   },
 
   refreshModels: async () => {
@@ -413,12 +432,19 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     const govEpoch = ++storeEpochs.governanceRefresh;
     const api = getDesktopClient();
     const activeSessionId = get().activeSessionId ?? undefined;
-    const [harnessSnapshot, memoryStats, memoryGraph, approvals, sessionApprovalRules, companionOverview] =
+    const approvalCwds = collectOpenVisibleCwds(get(), cwd);
+    const [harnessSnapshot, memoryStats, memoryGraph, rawApprovalLists, sessionApprovalRules, companionOverview] =
       await Promise.all([
         api.harnessSnapshot({ cwd }).catch(() => null),
         api.memoryStats({ cwd }).catch(() => null),
         api.memoryGraph({ cwd, limit: 36 }).catch(() => null),
-        api.approvalsList({ cwd }).catch(() => [] as ApprovalItem[]),
+        typeof api.approvalsList === "function"
+          ? Promise.all(
+              approvalCwds.map((target) =>
+                api.approvalsList({ cwd: target }).catch(() => [] as ApprovalItem[])
+              )
+            )
+          : Promise.resolve([] as ApprovalItem[][]),
         typeof api.sessionApprovalRulesList === "function"
           ? api
               .sessionApprovalRulesList({
@@ -436,28 +462,53 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     ) {
       return;
     }
+    const seenApprovalIds = new Set<string>();
+    const mergedApprovals: ApprovalItem[] = [];
+    for (const list of rawApprovalLists) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item?.id || seenApprovalIds.has(item.id)) continue;
+        seenApprovalIds.add(item.id);
+        mergedApprovals.push(item);
+      }
+    }
+    const latestState = get();
+    const approvals = filterApprovalsForSession(
+      mergedApprovals,
+      collectOpenVisibleSessionIds(latestState),
+      undefined,
+      latestState.activeSessionId
+    );
     set({
       harnessSnapshot,
       memoryStats,
       memoryGraph,
       approvals,
-      sessionApprovalRules,
+      sessionApprovalRules: Array.isArray(sessionApprovalRules) ? sessionApprovalRules : [],
       companionOverview
     });
   },
 
   resolveApproval: async (id, decision, responseValue) => {
-    const cwd = get().cwd;
-    if (!cwd) return;
-    const sessionId = get().activeSessionId ?? undefined;
+    const state = get();
+    const targetApproval =
+      state.approvals.find((a) => a.id === id) ??
+      state.backgroundTasks?.pendingApprovals?.find((a) => a.id === id);
+    const sessionId = targetApproval?.sessionId ?? state.activeSessionId ?? undefined;
+    const sessionCwd = sessionId
+      ? state.sessions.find((s) => s.id === sessionId)?.cwd
+      : undefined;
+    const targetCwd =
+      (targetApproval as { cwd?: string } | undefined)?.cwd || sessionCwd || state.cwd;
+    if (!targetCwd) return;
     await getDesktopClient().approvalsResolve({
-      cwd,
+      cwd: targetCwd,
       id,
       decision,
       ...(sessionId ? { sessionId } : {}),
       ...(responseValue !== undefined ? { responseValue } : {})
     });
-    await get().refreshGovernance(cwd);
+    await get().refreshGovernance(state.cwd || targetCwd);
   },
 
   refreshSessionApprovalRules: async (targetCwd, sessionId) => {
@@ -534,21 +585,36 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
       .scheduledList({ cwd })
       .catch(() => [] as ScheduledTaskItem[]);
     if (storeEpochs.workspace !== wEpoch || get().cwd !== cwd) return;
-    set({ scheduledTasks });
+    set({ scheduledTasks: Array.isArray(scheduledTasks) ? scheduledTasks : [] });
   },
 
   upsertScheduledTask: async (task) => {
-    const cwd = task.cwd || get().cwd;
-    if (!cwd) return;
-    const scheduledTasks = await getDesktopClient().scheduledUpsert({ cwd, task });
-    set({ scheduledTasks });
+    const currentCwd = get().cwd;
+    const targetCwd = task.cwd?.trim() || currentCwd;
+    if (!targetCwd) return;
+    const scheduledTasks = await getDesktopClient().scheduledUpsert({ cwd: targetCwd, task });
+    if (currentCwd && normalizeClientPath(targetCwd) === normalizeClientPath(currentCwd)) {
+      set({ scheduledTasks });
+    } else if (get().scheduledTasks.some((item) => item.id === task.id)) {
+      set((state) => ({
+        scheduledTasks: state.scheduledTasks.filter((item) => item.id !== task.id)
+      }));
+    }
   },
 
-  deleteScheduledTask: async (id) => {
-    const cwd = get().cwd;
-    if (!cwd) return;
-    const scheduledTasks = await getDesktopClient().scheduledDelete({ cwd, id });
-    set({ scheduledTasks });
+  deleteScheduledTask: async (id, targetCwdArg) => {
+    const currentCwd = get().cwd;
+    const matchedTask = get().scheduledTasks.find((item) => item.id === id);
+    const targetCwd = targetCwdArg?.trim() || matchedTask?.cwd?.trim() || currentCwd;
+    if (!targetCwd) return;
+    const scheduledTasks = await getDesktopClient().scheduledDelete({ cwd: targetCwd, id });
+    if (currentCwd && normalizeClientPath(targetCwd) === normalizeClientPath(currentCwd)) {
+      set({ scheduledTasks });
+    } else {
+      set((state) => ({
+        scheduledTasks: state.scheduledTasks.filter((item) => item.id !== id)
+      }));
+    }
   },
 
   runScheduledNow: async (id, targetCwd) => {
@@ -560,4 +626,5 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     }
     return res;
   }
-});
+  };
+};

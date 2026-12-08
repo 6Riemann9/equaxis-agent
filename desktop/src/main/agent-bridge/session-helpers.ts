@@ -31,7 +31,11 @@ import type { EquaxisServices } from "../equaxis-services.js";
 import { resolvePiAgentDir } from "../settings/shared.js";
 import { buildMissingWorkspaceError, isExistingDirectory } from "../pi-rpc-transport.js";
 import { validateExecutionEnv, validateSshHost } from "./config-signature.js";
-import { mapSessionMessagesToChat } from "./message-mapper.js";
+import {
+  extractProjectionMessagesWithEntryId,
+  mapSessionMessagesToChat,
+  type SessionProjectionWithEntries
+} from "./message-mapper.js";
 import type {
   InMemorySessionRecord,
   ManagedSessionRuntime,
@@ -445,8 +449,8 @@ export async function sessionsReadOperation(
   const id = sm.getSessionId();
   const cwd = sm.getCwd();
   const header = sm.getHeader();
-  const projection = sm.buildSessionProjection();
-  const messages = mapSessionMessagesToChat(projection.messages);
+  const projection = sm.buildSessionProjection() as SessionProjectionWithEntries;
+  const messages = mapSessionMessagesToChat(extractProjectionMessagesWithEntryId(projection));
   const firstUser = stripEquaxisControlBlocks(messages.find((m) => m.role === "user")?.text ?? "");
 
   if (params.permissionMode) {
