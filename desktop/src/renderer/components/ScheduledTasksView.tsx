@@ -25,13 +25,16 @@ import type {
   ScheduledTaskItem,
   ScheduledTaskRunRecord
 } from "@shared/protocol";
+import { isValidScheduleExpression } from "@shared/schedule-validation";
 import { getDesktopClient } from "../lib/client";
 import { selectByLocale, useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
+import { isSameWorkspacePath } from "./settings/project-config-helpers";
 
 const CRON_PRESETS = [
   { expr: "0 9 * * 1-5", labelZh: "工作日 09:00", labelEn: "Weekdays 09:00" },
-  { expr: "*/30 * * * *", labelZh: "每 30 分钟", labelEn: "Every 30m" },
+  { expr: "*/30 * * * *", labelZh: "每 30 分钟 (Cron)", labelEn: "Every 30m (Cron)" },
+  { expr: "every 30m", labelZh: "每 30 分钟间隔", labelEn: "Every 30m" },
   { expr: "0 18 * * *", labelZh: "每日 18:00", labelEn: "Daily 18:00" },
   { expr: "0 2 * * 0", labelZh: "每周日 02:00", labelEn: "Sundays 02:00" }
 ] as const;
@@ -248,6 +251,11 @@ export const ScheduledTasksView: React.FC = () => {
       return;
     }
 
+    if (!isValidScheduleExpression(trimmedSchedule)) {
+      setErrorMsg(t("vm.scheduled.invalidSchedule"));
+      return;
+    }
+
     const trimmedBudget = maxBudgetUsdInput.trim();
     let parsedBudget: number | undefined;
     if (trimmedBudget !== "") {
@@ -331,7 +339,20 @@ export const ScheduledTasksView: React.FC = () => {
     setBusyId(id);
     setErrorMsg(null);
     try {
-      await deleteScheduledTask(id);
+      const targetTask = scheduledTasks.find((t) => t.id === id);
+      if (targetTask?.cwd && cwd && !isSameWorkspacePath(targetTask.cwd, cwd)) {
+        const remaining = await getDesktopClient().scheduledDelete({
+          cwd: targetTask.cwd,
+          id
+        });
+        useDesktopStore.setState({ scheduledTasks: remaining });
+      } else {
+        await deleteScheduledTask(id);
+      }
+      if (editingId === id) {
+        resetForm();
+        setFormOpen(false);
+      }
       setConfirmDeleteId(null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -483,8 +504,18 @@ export const ScheduledTasksView: React.FC = () => {
                   value={schedule}
                   onChange={(e) => setSchedule(e.target.value)}
                   placeholder="0 9 * * 1-5"
-                  className="h-9 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 font-mono text-[13px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+                  aria-invalid={Boolean(schedule.trim()) && !isValidScheduleExpression(schedule)}
+                  className={`h-9 w-full rounded-xl border bg-[var(--bg-input)] px-3 font-mono text-[13px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none ${
+                    schedule.trim() && !isValidScheduleExpression(schedule)
+                      ? "border-[var(--status-danger)] focus:border-[var(--status-danger)]"
+                      : "border-[var(--border-subtle)] focus:border-[var(--accent-primary)]"
+                  }`}
                 />
+                {schedule.trim() && !isValidScheduleExpression(schedule) && (
+                  <p className="mt-1 text-[11px] text-[var(--status-danger)]">
+                    {t("vm.scheduled.invalidSchedule")}
+                  </p>
+                )}
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
                   {CRON_PRESETS.map((preset) => (
                     <button
@@ -535,7 +566,7 @@ export const ScheduledTasksView: React.FC = () => {
                         type="button"
                         onClick={() => setTargetCwd(ws)}
                         className={`max-w-[260px] truncate rounded-md border px-2 py-0.5 font-mono text-[10.5px] ${
-                          targetCwd === ws
+                          isSameWorkspacePath(targetCwd, ws)
                             ? "border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] text-[var(--accent-primary)]"
                             : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                         }`}
@@ -585,11 +616,9 @@ export const ScheduledTasksView: React.FC = () => {
                       aria-checked={isolatedWorktree}
                       aria-label={t("a11y.runIsolatedWorktree")}
                       onClick={() => {
-                        setIsolatedWorktree((prev) => {
-                          const next = !prev;
-                          if (!next) setEnforceIsolatedWorktree(false);
-                          return next;
-                        });
+                        const next = !isolatedWorktree;
+                        setIsolatedWorktree(next);
+                        if (!next) setEnforceIsolatedWorktree(false);
                       }}
                       className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
                         isolatedWorktree
@@ -618,11 +647,9 @@ export const ScheduledTasksView: React.FC = () => {
                       aria-checked={enforceIsolatedWorktree}
                       aria-label={t("a11y.enforceIsolatedWorktree")}
                       onClick={() => {
-                        setEnforceIsolatedWorktree((prev) => {
-                          const next = !prev;
-                          if (next) setIsolatedWorktree(true);
-                          return next;
-                        });
+                        const next = !enforceIsolatedWorktree;
+                        setEnforceIsolatedWorktree(next);
+                        if (next) setIsolatedWorktree(true);
                       }}
                       className={`mt-0.5 relative h-5 w-9 shrink-0 rounded-full transition-colors ${
                         enforceIsolatedWorktree

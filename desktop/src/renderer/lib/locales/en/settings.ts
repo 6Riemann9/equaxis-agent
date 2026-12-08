@@ -112,10 +112,15 @@ export const enSettings = {
   "prefs.privacy.localInference": "Local",
   "prefs.privacy.section": "Privacy",
   "prefs.privacy.redactDiagnostics": "Redact credentials in diagnostics",
+  "prefs.privacy.redactFullEnforced": "full (enforced)",
+  "prefs.privacy.redactEnforcedDesc": "API keys, tokens, and proxy credentials are always stripped from diagnostic and settings exports",
   "prefs.privacy.localTelemetry": "Record local usage telemetry",
+  "prefs.privacy.localTelemetryDesc": "Stored locally in .pi/runtime/telemetry & session files only (never uploaded); clearable in App settings → Storage",
+  "prefs.privacy.localTelemetryBadge": "Local Only",
   "prefs.privacy.checkUpdatesOnStart": "Check for updates on startup",
   "prefs.privacy.defaultPermissionMode": "Default Permission Mode",
   "prefs.privacy.defaultPermissionDesc": "Saved as the global default and applied immediately; project overrides take precedence",
+  "prefs.privacy.projectOverrideActive": "Active project overrides default permission ({mode}); saved global default without overriding active session",
   "prefs.privacy.bypassDisabledInCode": "Disabled in Code settings (allowBypassInSandbox = false)",
 
   // UsageTab
@@ -203,6 +208,7 @@ export const enSettings = {
   "prefs.io.importTitle": "Import from Equaxis JSON bundle",
   "prefs.io.chooseFile": "Import...",
   "prefs.io.confirmApply": "Apply",
+  "prefs.io.noWorkspaceWarning": "Open a workspace project before exporting or importing settings",
 
   // SystemTab
   "sys.proxyUrlRequired": "Proxy URL is required in custom mode",
@@ -225,6 +231,8 @@ export const enSettings = {
   "sys.detachOnQuitDescOn": "Detach on exit without killing running Hub sessions; disable to terminate hosted sessions when quitting",
   "sys.detachOnQuitDescOff": "Requires Hub Daemon managed sessions above; direct mode still terminates local child processes on quit",
   "sys.storage": "Storage",
+  "sys.storageRequiresWorkspace": "Open a workspace project to inspect or clear local storage",
+  "sys.storageError": "Storage operation failed: {msg}",
   "sys.hide": "Hide",
   "sys.manage": "Manage",
   "sys.total": "Total",
@@ -268,6 +276,7 @@ export const enSettings = {
   "shortcuts.unbindShortcut": "Unbind shortcut",
   "shortcuts.resetToDefault": "Reset to {combo}",
   "shortcuts.builtinTitle": "Built-in local shortcuts",
+  "shortcuts.builtinPrefix": "Built-in shortcut",
 
   // SshRemoteTab
   "ssh.execEnvTitle": "Execution environment",
@@ -277,6 +286,10 @@ export const enSettings = {
 
   // DeveloperTab
   "dev.nextMessageNotice": "Saved. Active sessions will apply the new config on the next message.",
+  "dev.noWorkspaceError": "Open a workspace project before saving MCP servers",
+  "dev.emptyServerName": "Server name cannot be empty",
+  "dev.duplicateServerName": "Server \"{name}\" already exists; choose a unique name",
+  "dev.invalidJson": "Invalid configuration JSON: {msg}",
   "dev.addServer": "Add server",
   "dev.editConfigJson": "Edit config",
   "dev.serverNamePlaceholder": "Server name (e.g. github)",
@@ -321,6 +334,7 @@ export const enSettings = {
 
   // BrowserTab
   "browserTab.clearedProfile": "Cleared profile directory: {dir}",
+  "browserTab.cdpRequired": "CDP endpoint URL is required in CDP mode (e.g. http://127.0.0.1:9222)",
   "browserTab.sectionTitle": "Browser mode & live runtime",
   "browserTab.sectionDesc": "Give Agent real JS rendering, DOM interaction, screenshots, and Console/Network diagnostics",
   "browserTab.testBtn": "Test",
@@ -405,5 +419,7 @@ export const enSettings = {
   "voiceTab.hintCustomOpen": "Custom fields open: click Save to apply; audio capped at 25MB, no plaintext keys stored",
   "voiceTab.hintAutoSave": "Dropdown selections auto-save; audio capped at 25MB, MIME-checked, no plaintext keys",
   "voiceTab.saved": "Saved",
-  "voiceTab.saveBtn": "Save voice STT"
+  "voiceTab.saveBtn": "Save voice STT",
+  "voiceTab.endpointRequired": "Enter a valid HTTPS or loopback endpoint URL before enabling cloud STT",
+  "voiceTab.binaryRequired": "Specify a Whisper CLI command or executable path before enabling Local Whisper"
 } as const satisfies Record<keyof typeof zhSettings, string>;

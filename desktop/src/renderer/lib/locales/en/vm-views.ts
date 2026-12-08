@@ -4,6 +4,7 @@ import type { zhVmViews } from "../zh/vm-views";
 export const enVmViews = {
   // ScheduledTasksView
   "vm.scheduled.missingFields": "Please fill in task name, cron/interval, target repository, and prompt.",
+  "vm.scheduled.invalidSchedule": "Invalid schedule format: use a 5-field cron (e.g. 0 9 * * 1-5) or interval (e.g. every 30m / every 1h).",
   "vm.scheduled.invalidBudget": "Per-run budget limit (USD) must be a non-negative finite number.",
   "vm.scheduled.title": "Scheduled",
   "vm.scheduled.refresh": "Refresh",

@@ -25,6 +25,17 @@ import {
 
 type TestTarget = "all" | "webhook" | "ntfy" | "telegram";
 
+function isValidHttpEndpointUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 export const NotificationsTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
@@ -75,6 +86,17 @@ export const NotificationsTab: React.FC = () => {
     telegramChatId.trim() !== notif.channels.telegramChatId;
 
   const persistChannels = async (): Promise<boolean> => {
+    const nextWebhook = webhookUrl.trim();
+    const nextNtfy = ntfyUrl.trim();
+    if (!isValidHttpEndpointUrl(nextWebhook)) {
+      setChannelError(t("sx.notif.invalidUrl", { field: "Webhook URL" }));
+      return false;
+    }
+    if (!isValidHttpEndpointUrl(nextNtfy)) {
+      setChannelError(t("sx.notif.invalidUrl", { field: "ntfy Topic URL" }));
+      return false;
+    }
+
     setSavingChannels(true);
     setChannelError(null);
     setChannelSaved(false);
@@ -83,8 +105,8 @@ export const NotificationsTab: React.FC = () => {
         {
           notifications: {
             channels: {
-              webhookUrl: webhookUrl.trim(),
-              ntfyUrl: ntfyUrl.trim(),
+              webhookUrl: nextWebhook,
+              ntfyUrl: nextNtfy,
               telegramBotToken: telegramBotToken.trim(),
               telegramChatId: telegramChatId.trim()
             }
@@ -104,6 +126,7 @@ export const NotificationsTab: React.FC = () => {
   };
 
   const runNotificationTest = async (target: TestTarget) => {
+    if (!notif.enabled || testingTarget !== null) return;
     if (channelsDirty) {
       const ok = await persistChannels();
       if (!ok) return;
@@ -184,7 +207,7 @@ export const NotificationsTab: React.FC = () => {
           <button
             type="button"
             data-testid="notifications-test-btn"
-            disabled={testingTarget !== null}
+            disabled={masterDisabled || testingTarget !== null}
             onClick={() => void runNotificationTest("all")}
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3 text-[12px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/15 disabled:opacity-50"
           >
@@ -442,7 +465,7 @@ export const NotificationsTab: React.FC = () => {
         action={
           <button
             type="button"
-            disabled={savingChannels || (!channelsDirty && !channelSaved)}
+            disabled={savingChannels || !channelsDirty}
             onClick={() => void persistChannels()}
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-50"
           >
@@ -470,7 +493,7 @@ export const NotificationsTab: React.FC = () => {
               </label>
               <button
                 type="button"
-                disabled={!webhookUrl.trim() || testingTarget !== null}
+                disabled={masterDisabled || !webhookUrl.trim() || testingTarget !== null}
                 onClick={() => void runNotificationTest("webhook")}
                 className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline disabled:opacity-40"
               >
@@ -493,7 +516,7 @@ export const NotificationsTab: React.FC = () => {
               </label>
               <button
                 type="button"
-                disabled={!ntfyUrl.trim() || testingTarget !== null}
+                disabled={masterDisabled || !ntfyUrl.trim() || testingTarget !== null}
                 onClick={() => void runNotificationTest("ntfy")}
                 className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline disabled:opacity-40"
               >
@@ -547,7 +570,10 @@ export const NotificationsTab: React.FC = () => {
                 <button
                   type="button"
                   disabled={
-                    !telegramBotToken.trim() || !telegramChatId.trim() || testingTarget !== null
+                    masterDisabled ||
+                    !telegramBotToken.trim() ||
+                    !telegramChatId.trim() ||
+                    testingTarget !== null
                   }
                   onClick={() => void runNotificationTest("telegram")}
                   className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline disabled:opacity-40"

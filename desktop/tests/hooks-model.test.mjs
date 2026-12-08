@@ -331,3 +331,49 @@ test("hooks-model log timeline filtering and summary counts", async () => {
   assert.equal(m.filterHookLogs(logs, { status: "timeout" }).length, 1);
   assert.equal(m.filterHookLogs(logs, { query: "dangerous" }).length, 1);
 });
+
+test("hooks-model 过滤视图上下移仅交换可见邻项，saveDesktopHooksConfig 支持 clearLogs 清空后端日志", async (t) => {
+  const m = await loadHooksModel();
+  const baseRule = {
+    enabled: true,
+    matcher: "*",
+    command: "node",
+    args: ["check.mjs"],
+    timeoutMs: 5000,
+    onFailure: "warn"
+  };
+  const rules = [
+    { ...baseRule, id: "a", name: "Rule A", event: "PostToolUse" },
+    { ...baseRule, id: "b", name: "Rule B (Hidden)", event: "PreToolUse" },
+    { ...baseRule, id: "c", name: "Rule C", event: "PostToolUse" }
+  ];
+  const visibleIds = ["a", "c"];
+  const movedDown = m.reorderHookRule(rules, "a", "down", visibleIds);
+  assert.deepEqual(
+    movedDown.map((r) => r.id),
+    ["c", "b", "a"]
+  );
+  const movedUp = m.reorderHookRule(movedDown, "a", "up", ["c", "a"]);
+  assert.deepEqual(
+    movedUp.map((r) => r.id),
+    ["a", "b", "c"]
+  );
+
+  const { saveDesktopHooksConfig } = await (await import("./load-main.mjs")).loadMainModule("desktop-settings");
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-hooks-clear-logs-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const globalHooksFile = path.join(tempDir, "hooks.json");
+  const logFile = path.join(tempDir, "hooks-log.jsonl");
+  fs.writeFileSync(
+    logFile,
+    JSON.stringify({ runId: "1", timestamp: new Date().toISOString(), event: "PreToolUse", ruleId: "a", ruleName: "A", ok: true, status: "ok", durationMs: 1 }) + "\n",
+    "utf8"
+  );
+  const cleared = saveDesktopHooksConfig(tempDir, [], {
+    scope: "global",
+    globalHooksFile,
+    logFile,
+    clearLogs: true
+  });
+  assert.equal(cleared.logs.length, 0);
+});

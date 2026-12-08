@@ -106,10 +106,12 @@ export async function listDesktopSkills(
   _repoRoot: string = resolveRepoRoot(),
   userSkillsDir: string = defaultUserSkillsDir()
 ): Promise<SkillItem[]> {
-  const resolvedCwd = path.resolve(cwd);
-  const projectSkillsDir = path.join(resolvedCwd, ".pi", "skills");
-
   const userItems = loadSkillsFromDirectoryLocal(userSkillsDir, "user");
+  const trimmedCwd = String(cwd ?? "").trim();
+  if (!trimmedCwd) {
+    return [...userItems].sort((a, b) => a.name.localeCompare(b.name));
+  }
+  const projectSkillsDir = path.join(path.resolve(trimmedCwd), ".pi", "skills");
   const projectItems =
     resolveRealPathBestEffort(projectSkillsDir) !== resolveRealPathBestEffort(userSkillsDir)
       ? loadSkillsFromDirectoryLocal(projectSkillsDir, "project")
@@ -137,8 +139,14 @@ export async function upsertDesktopSkill(
   }
 
   const scope: "user" | "project" = skill.scope === "project" ? "project" : "user";
+  const trimmedCwd = String(cwd ?? "").trim();
+  if (scope === "project" && !trimmedCwd) {
+    throw new Error("Workspace cwd is required for project-scoped skill");
+  }
   const baseDir =
-    scope === "project" ? path.join(path.resolve(cwd), ".pi", "skills") : path.resolve(userSkillsDir);
+    scope === "project"
+      ? path.join(path.resolve(trimmedCwd), ".pi", "skills")
+      : path.resolve(userSkillsDir);
   fs.mkdirSync(baseDir, { recursive: true });
 
   const targetDir = path.join(baseDir, name);
@@ -175,7 +183,7 @@ export async function upsertDesktopSkill(
   const content = `${frontmatter}\n\n${body}\n`;
   fs.writeFileSync(targetFile, content, "utf8");
 
-  return await listDesktopSkills(cwd, repoRoot, userSkillsDir);
+  return await listDesktopSkills(trimmedCwd, repoRoot, userSkillsDir);
 }
 
 /** 安全删除允许目录内的 `SKILL.md` 文件并清理空目录。 */
@@ -194,10 +202,11 @@ export async function deleteDesktopSkill(
     throw new Error(`Refusing to delete non-SKILL.md file: ${raw}`);
   }
 
-  const allowedRoots = [
-    resolveRealPathBestEffort(userSkillsDir),
-    resolveRealPathBestEffort(path.join(path.resolve(cwd), ".pi", "skills"))
-  ];
+  const trimmedCwd = String(cwd ?? "").trim();
+  const allowedRoots = [resolveRealPathBestEffort(userSkillsDir)];
+  if (trimmedCwd) {
+    allowedRoots.push(resolveRealPathBestEffort(path.join(path.resolve(trimmedCwd), ".pi", "skills")));
+  }
   const realTarget = resolveRealPathBestEffort(abs);
   const matchedRoot = allowedRoots.find(
     (root) => realTarget !== root && isSameOrInsidePath(root, realTarget)
@@ -221,5 +230,5 @@ export async function deleteDesktopSkill(
     }
   }
 
-  return await listDesktopSkills(cwd, repoRoot, userSkillsDir);
+  return await listDesktopSkills(trimmedCwd, repoRoot, userSkillsDir);
 }

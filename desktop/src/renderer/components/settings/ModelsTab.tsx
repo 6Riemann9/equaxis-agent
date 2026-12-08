@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -27,10 +27,11 @@ import type {
 import { getDesktopClient } from "../../lib/client";
 import { useT, type I18nKey, type TranslatorFn } from "../../lib/i18n";
 import { pickRecommendedDefaultModel } from "../../lib/provider-icons";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ProviderIcon } from "../ProviderIcon";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
-import { SelectControl, SettingRow, SettingSection, ToggleSwitch } from "./SettingsPrimitives";
+import { SelectControl, SettingRow, SettingSection } from "./SettingsPrimitives";
 import { API_PROTOCOLS, NEW_PROVIDER_PRESETS, type ProviderPreset } from "./model-presets";
 
 const ModelEvalWorkbench = React.lazy(() =>
@@ -114,38 +115,70 @@ export const ModelsTab: React.FC = () => {
   const [testResult, setTestResult] = useState<ModelConnectionTestResult | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [savedToast, setSavedToast] = useState<string | null>(null);
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  const loadSeqRef = useRef(0);
+  const presetMenuRef = useRef<HTMLDivElement>(null);
 
   const showToast = (text: string) => {
     setSavedToast(text);
     window.setTimeout(() => setSavedToast(null), 1800);
   };
 
+  useEffect(() => {
+    if (!presetMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (presetMenuRef.current && !presetMenuRef.current.contains(e.target as Node)) {
+        setPresetMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setPresetMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [presetMenuOpen]);
+
   const loadSnapshot = useCallback(
     async (preferredProviderId?: string) => {
-      if (!cwd) return;
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       setErrorMsg(null);
       try {
-        const res = await api.modelsConfigGet({ cwd });
+        const res = await api.modelsConfigGet({ cwd: cwd || "" });
+        if (loadSeqRef.current !== seq) return;
         setSnapshot(res);
+        const currentSelectedId = selectedIdRef.current;
         const targetId =
           (preferredProviderId && res.providers.some((p) => p.id === preferredProviderId)
             ? preferredProviderId
             : null) ??
-          (res.providers.some((p) => p.id === selectedId) ? selectedId : null) ??
+          (res.providers.some((p) => p.id === currentSelectedId) ? currentSelectedId : null) ??
           res.providers[0]?.id ??
           "";
         if (targetId) {
           setSelectedId(targetId);
+          selectedIdRef.current = targetId;
           const match = res.providers.find((p) => p.id === targetId);
           if (match) {
             setDraft(providerToDraft(match));
           }
         }
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        if (loadSeqRef.current === seq) {
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setLoading(false);
+        if (loadSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -205,6 +238,7 @@ export const ModelsTab: React.FC = () => {
 
   const handleSelectProvider = (provider: ModelProviderSummary) => {
     setSelectedId(provider.id);
+    selectedIdRef.current = provider.id;
     setDraft(providerToDraft(provider));
     setCatalogQuery("");
     setTestResult(null);
@@ -231,6 +265,7 @@ export const ModelsTab: React.FC = () => {
     }
 
     setSelectedId(candidateId);
+    selectedIdRef.current = candidateId;
     setDraft({
       id: candidateId,
       isNewCustom: preset.id !== "ollama",
@@ -263,18 +298,18 @@ export const ModelsTab: React.FC = () => {
   };
 
   const handleSlotChange = async (slotId: ModelSlotId, combinedValue: string) => {
-    if (!cwd || savingSlotId) return;
+    if (savingSlotId || (!cwd && slotId !== "main")) return;
     setSavingSlotId(slotId);
     setErrorMsg(null);
     try {
       let next: ModelsConfigSnapshot;
       if (!combinedValue) {
-        next = await api.modelsSlotUpdate({ cwd, slotId, clear: true });
+        next = await api.modelsSlotUpdate({ cwd: cwd || "", slotId, clear: true });
       } else {
         const slashIdx = combinedValue.indexOf("/");
         const provider = combinedValue.slice(0, slashIdx);
         const model = combinedValue.slice(slashIdx + 1);
-        next = await api.modelsSlotUpdate({ cwd, slotId, provider, model });
+        next = await api.modelsSlotUpdate({ cwd: cwd || "", slotId, provider, model });
       }
       setSnapshot(next);
       await refreshModels();
@@ -302,22 +337,36 @@ export const ModelsTab: React.FC = () => {
   };
 
   const handleFallbackModelChange = async (combinedValue: string) => {
-    if (!combinedValue) {
-      await updateSettings({ code: { fallbackProvider: "", fallbackModel: "" } });
-      return;
+    setErrorMsg(null);
+    try {
+      if (!combinedValue) {
+        await updateSettings({ code: { fallbackProvider: "", fallbackModel: "" } }, { throwOnError: true });
+        if (snapshot) {
+          setSnapshot({ ...snapshot, fallbackProvider: "", fallbackModel: "" });
+        }
+        showToast(t("sx.models.toastFallbackCleared"));
+        return;
+      }
+      const slashIdx = combinedValue.indexOf("/");
+      const fallbackProvider = combinedValue.slice(0, slashIdx);
+      const fallbackModel = combinedValue.slice(slashIdx + 1);
+      await updateSettings({ code: { fallbackProvider, fallbackModel } }, { throwOnError: true });
+      if (snapshot) {
+        setSnapshot({ ...snapshot, fallbackProvider, fallbackModel });
+      }
+      showToast(t("sx.models.toastFallbackSaved"));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
     }
-    const slashIdx = combinedValue.indexOf("/");
-    const fallbackProvider = combinedValue.slice(0, slashIdx);
-    const fallbackModel = combinedValue.slice(slashIdx + 1);
-    await updateSettings({ code: { fallbackProvider, fallbackModel } });
-    if (snapshot) {
-      setSnapshot({ ...snapshot, fallbackProvider, fallbackModel });
-    }
-    showToast(t("sx.models.toastFallbackSaved"));
   };
 
   const handleSaveProvider = async () => {
-    if (!cwd || !draft || savingProvider) return;
+    if (!draft || savingProvider) return;
+    const updatedId = draft.id.trim();
+    if (!updatedId || updatedId.includes("/")) {
+      setErrorMsg(t("sx.models.invalidProviderId"));
+      return;
+    }
     setSavingProvider(true);
     setErrorMsg(null);
 
@@ -330,9 +379,9 @@ export const ModelsTab: React.FC = () => {
 
     try {
       const next = await api.modelsProviderUpsert({
-        cwd,
+        cwd: cwd || "",
         provider: {
-          id: draft.id.trim(),
+          id: updatedId,
           name: draft.name.trim(),
           api: draft.api,
           baseUrl: draft.baseUrl.trim(),
@@ -343,8 +392,8 @@ export const ModelsTab: React.FC = () => {
         }
       });
       setSnapshot(next);
-      const updatedId = draft.id.trim();
       setSelectedId(updatedId);
+      selectedIdRef.current = updatedId;
       const refreshedProvider = next.providers.find((p) => p.id === updatedId);
       if (refreshedProvider) {
         setDraft(providerToDraft(refreshedProvider));
@@ -359,16 +408,17 @@ export const ModelsTab: React.FC = () => {
   };
 
   const handleDeleteProvider = async () => {
-    if (!cwd || !draft || savingProvider) return;
+    if (!draft || savingProvider) return;
     setSavingProvider(true);
     setErrorMsg(null);
     try {
-      const next = await api.modelsProviderDelete({ cwd, providerId: draft.id });
+      const next = await api.modelsProviderDelete({ cwd: cwd || "", providerId: draft.id });
       setSnapshot(next);
       const nextSelected =
         next.providers.find((p) => p.id === draft.id) ?? next.providers[0] ?? null;
       if (nextSelected) {
         setSelectedId(nextSelected.id);
+        selectedIdRef.current = nextSelected.id;
         setDraft(providerToDraft(nextSelected));
       } else {
         setDraft(null);
@@ -590,7 +640,11 @@ export const ModelsTab: React.FC = () => {
                     )}
                   </div>
                   <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                    {slot.error ? slot.error : getSlotDesc(slot.slot, t)}
+                    {slot.error
+                      ? slot.error
+                      : !cwd && slot.slot !== "main"
+                        ? t("sx.models.projectSlotNeedsWorkspace")
+                        : getSlotDesc(slot.slot, t)}
                   </p>
                 </div>
               </div>
@@ -598,7 +652,7 @@ export const ModelsTab: React.FC = () => {
               <div className="flex shrink-0 items-center gap-1.5">
                 <EquaxisSelect
                   ariaLabel={getSlotTitle(slot.slot, t)}
-                  disabled={savingSlotId === slot.slot}
+                  disabled={savingSlotId === slot.slot || (!cwd && slot.slot !== "main")}
                   value={currentVal}
                   onChange={(val) => void handleSlotChange(slot.slot, val)}
                   searchable
@@ -638,57 +692,43 @@ export const ModelsTab: React.FC = () => {
         })}
 
         <SettingRow
-          title={t("sx.models.autoSwitchTitle")}
-          description={t("sx.models.autoSwitchDesc")}
+          icon={
+            settings.code.fallbackProvider ? (
+              <ProviderIcon
+                providerId={settings.code.fallbackProvider} modelId={settings.code.fallbackModel}
+                name={providerMap.get(settings.code.fallbackProvider)?.name} api={providerMap.get(settings.code.fallbackProvider)?.api}
+                baseUrl={providerMap.get(settings.code.fallbackProvider)?.baseUrl} size="sm" showBadgeFrame
+              />
+            ) : (
+              <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-[var(--bg-elevated)] text-[var(--text-muted)] ring-1 ring-inset ring-[var(--border-subtle)]">
+                <Cpu className="h-3 w-3" />
+              </span>
+            )
+          }
+          title={t("sx.models.fallbackTargetTitle")}
+          description={t("sx.models.fallbackAdvisoryDesc")}
           control={
-            <ToggleSwitch
-              checked={settings.code.autoSwitchModels}
-              label="Auto switch fallback model"
-              onChange={(autoSwitchModels) => void updateSettings({ code: { autoSwitchModels } })}
+            <EquaxisSelect
+              ariaLabel="Fallback model"
+              value={fallbackCombined}
+              onChange={(val) => void handleFallbackModelChange(val)}
+              searchable
+              searchPlaceholder={t("sx.models.searchPlaceholder")}
+              emptyText={t("sx.models.emptyOption")}
+              className="w-[232px]"
+              options={[
+                {
+                  value: "",
+                  label: t("sx.models.autoPickCatalog")
+                }
+              ]}
+              groups={availableOptionsByProvider.map(([providerId, opts]) => ({
+                label: providerId,
+                options: opts
+              }))}
             />
           }
         />
-
-        {settings.code.autoSwitchModels && (
-          <SettingRow
-            indented
-            icon={
-              settings.code.fallbackProvider ? (
-                <ProviderIcon
-                  providerId={settings.code.fallbackProvider} modelId={settings.code.fallbackModel}
-                  name={providerMap.get(settings.code.fallbackProvider)?.name} api={providerMap.get(settings.code.fallbackProvider)?.api}
-                  baseUrl={providerMap.get(settings.code.fallbackProvider)?.baseUrl} size="sm" showBadgeFrame
-                />
-              ) : (
-                <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-[var(--bg-elevated)] text-[var(--text-muted)] ring-1 ring-inset ring-[var(--border-subtle)]">
-                  <Cpu className="h-3 w-3" />
-                </span>
-              )
-            }
-            title={t("sx.models.fallbackTargetTitle")}
-            control={
-              <EquaxisSelect
-                ariaLabel="Fallback model"
-                value={fallbackCombined}
-                onChange={(val) => void handleFallbackModelChange(val)}
-                searchable
-                searchPlaceholder={t("sx.models.searchPlaceholder")}
-                emptyText={t("sx.models.emptyOption")}
-                className="w-[232px]"
-                options={[
-                  {
-                    value: "",
-                    label: t("sx.models.autoPickCatalog")
-                  }
-                ]}
-                groups={availableOptionsByProvider.map(([providerId, opts]) => ({
-                  label: providerId,
-                  options: opts
-                }))}
-              />
-            }
-          />
-        )}
       </SettingSection>
 
       {/* 2. 服务商、API Key 与自定义模型管理 */}
@@ -696,7 +736,7 @@ export const ModelsTab: React.FC = () => {
         title={t("sx.models.providersTitle")}
         description={t("sx.models.providersDesc")}
         action={
-          <div className="relative">
+          <div ref={presetMenuRef} className="relative">
             <button
               type="button"
               data-testid="models-add-provider-btn"
@@ -729,7 +769,7 @@ export const ModelsTab: React.FC = () => {
                         size="sm"
                         showBadgeFrame
                       />
-                      <span className="truncate">{preset.label}</span>
+                      <span className="truncate">{t(preset.labelKey)}</span>
                     </span>
                     <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
                       {preset.api.split("-")[0]}
@@ -1195,7 +1235,7 @@ export const ModelsTab: React.FC = () => {
                     value={newModelId}
                     onChange={(e) => setNewModelId(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") {
+                      if (e.key === "Enter" && !isImeComposingKeyEvent(e)) {
                         e.preventDefault();
                         handleAddModel();
                       }

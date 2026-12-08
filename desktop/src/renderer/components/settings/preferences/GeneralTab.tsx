@@ -20,25 +20,48 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const avatarFileInputRef = useRef<HTMLInputElement | null>(null);
+  const savingInstrRef = useRef(false);
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setDisplayName(settings.profile.displayName);
+  }, [settings.profile.displayName]);
+
+  useEffect(() => {
     setAvatar(toAvatarTextInput(settings.profile.avatar));
+  }, [settings.profile.avatar]);
+
+  useEffect(() => {
     setGlobalInstructions(settings.profile.globalInstructions);
-  }, [
-    settings.profile.displayName,
-    settings.profile.avatar,
-    settings.profile.globalInstructions
-  ]);
+  }, [settings.profile.globalInstructions]);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    };
+  }, []);
 
   const flashSaved = () => {
     setSavedFlag(true);
-    window.setTimeout(() => setSavedFlag(false), 1500);
+    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    savedTimerRef.current = setTimeout(() => setSavedFlag(false), 1500);
   };
 
   const commitProfilePatch = async (patch: Partial<typeof settings.profile>) => {
     await updateSettings({ profile: patch });
     flashSaved();
+  };
+
+  const handleSaveInstructions = async () => {
+    if (savingInstrRef.current || globalInstructions === settings.profile.globalInstructions) {
+      return;
+    }
+    savingInstrRef.current = true;
+    try {
+      await commitProfilePatch({ globalInstructions });
+    } finally {
+      savingInstrRef.current = false;
+    }
   };
 
   const handleAvatarFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -194,7 +217,8 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
             {globalInstructions !== settings.profile.globalInstructions && (
               <button
                 type="button"
-                onClick={() => void commitProfilePatch({ globalInstructions })}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void handleSaveInstructions()}
                 className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
                 {t("prefs.general.saveInstructions")}
@@ -205,11 +229,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
             rows={3}
             value={globalInstructions}
             onChange={(e) => setGlobalInstructions(e.target.value)}
-            onBlur={() => {
-              if (globalInstructions !== settings.profile.globalInstructions) {
-                void commitProfilePatch({ globalInstructions });
-              }
-            }}
+            onBlur={() => void handleSaveInstructions()}
             placeholder={t("prefs.general.globalInstructionsPlaceholder")}
             className="w-full rounded-xl border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
           />

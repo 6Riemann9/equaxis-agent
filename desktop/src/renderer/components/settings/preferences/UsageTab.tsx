@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, RefreshCw, Table2 } from "lucide-react";
 import type { UsageModeBreakdown, UsageSummaryData } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
@@ -24,17 +24,22 @@ export const UsageTab: React.FC = () => {
   const [data, setData] = useState<UsageSummaryData | null>(null);
   const [loading, setLoading] = useState(false);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const fetchSeqRef = useRef(0);
 
   const fetchUsage = async (windowDays: 7 | 30 | 90) => {
     if (!cwd) return;
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     try {
       const res = await getDesktopClient().usageSummary({ cwd, days: windowDays });
+      if (fetchSeqRef.current !== seq) return;
       setData(res);
     } catch {
       // catch-ok: 用量汇总刷新失败时保留上一次成功加载的数据
     } finally {
-      setLoading(false);
+      if (fetchSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   };
 
@@ -42,6 +47,12 @@ export const UsageTab: React.FC = () => {
     void fetchUsage(days);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cwd, days]);
+
+  useEffect(() => {
+    return () => {
+      fetchSeqRef.current += 1;
+    };
+  }, []);
 
   const modeCards: Array<{ key: "chat" | "cowork" | "code"; title: string; color: string; stats?: UsageModeBreakdown }> = [
     { key: "chat", title: "Chat", color: "#3B82F6", stats: data?.byMode.chat },

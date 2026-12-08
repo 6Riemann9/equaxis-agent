@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -90,7 +90,7 @@ export const CustomizeView: React.FC = () => {
   const setTopMode = useDesktopStore((s) => s.setTopMode);
   const setSidebarView = useDesktopStore((s) => s.setSidebarView);
   const openPane = useDesktopStore((s) => s.openPane);
-  const setSettingsOpen = useDesktopStore((s) => s.setSettingsOpen);
+  const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
   const t = useT(locale);
   const [activeTab, setActiveTab] = useState<CustomizeTab>("connectors");
@@ -147,15 +147,23 @@ export const CustomizeView: React.FC = () => {
   // Memory & Knowledge Graph 状态
   const [memQuery, setMemQuery] = useState("");
   const [searchingMem, setSearchingMem] = useState(false);
+  const [memError, setMemError] = useState<string | null>(null);
   const [selectedEntity, setSelectedEntity] = useState<string | null>(null);
   const [entityTrail, setEntityTrail] = useState<string[]>([]);
   const [entityDetail, setEntityDetail] = useState<MemoryEntityDetail | null>(null);
   const [loadingEntity, setLoadingEntity] = useState(false);
+  const entityReqSeqRef = useRef(0);
 
   useEffect(() => {
     if (!cwd) return;
     void refreshGovernance(cwd);
   }, [cwd, refreshGovernance]);
+
+  useEffect(() => {
+    return () => {
+      entityReqSeqRef.current += 1;
+    };
+  }, [cwd]);
 
   const handleRefresh = async () => {
     if (!cwd || refreshing) return;
@@ -174,7 +182,7 @@ export const CustomizeView: React.FC = () => {
     const adapterDetail = byId.get("protocol-adapters")?.detail ?? "";
     const protocolToolsDetail = byId.get("protocol-tools")?.detail ?? "";
     const extDetail = byId.get("extension-contracts")?.detail ?? "";
-    const memoryDetail = byId.get("memory-store")?.detail ?? "";
+    const memoryDetail = byId.get("memory-port")?.detail ?? "";
 
     const lsp = parseAdapterStatus(adapterDetail, "lsp");
     const dap = parseAdapterStatus(adapterDetail, "dap");
@@ -275,13 +283,23 @@ export const CustomizeView: React.FC = () => {
 
   const handleTryCommand = (cmd: SlashCommandItem, runImmediately: boolean) => {
     const text = `/${cmd.name}${runImmediately ? "" : " "}`;
+    const switchingMode = useDesktopStore.getState().topMode !== "code";
     setSidebarView("sessions");
     setTopMode("code");
     openPane("chat");
     if (runImmediately) {
-      void sendPrompt(text.trim(), []);
+      if (switchingMode) {
+        window.setTimeout(() => {
+          void useDesktopStore.getState().sendPrompt(text.trim(), []);
+        }, 120);
+      } else {
+        void sendPrompt(text.trim(), []);
+      }
     } else {
-      setComposerDraft(text);
+      const existingDraft = useDesktopStore.getState().composerDraft;
+      setComposerDraft(
+        existingDraft.trim() ? `${existingDraft.replace(/\s+$/, "")}\n${text}` : text
+      );
     }
   };
 
@@ -299,6 +317,7 @@ export const CustomizeView: React.FC = () => {
   // Knowledge Graph 节点点击钻取
   const inspectEntity = async (entityName: string, pushTrail = true) => {
     if (!cwd || !entityName) return;
+    const seq = ++entityReqSeqRef.current;
     setSelectedEntity(entityName);
     if (pushTrail) {
       setEntityTrail((prev) =>
@@ -308,11 +327,15 @@ export const CustomizeView: React.FC = () => {
     setLoadingEntity(true);
     try {
       const detail = await getDesktopClient().memoryEntity({ cwd, entity: entityName });
+      if (entityReqSeqRef.current !== seq) return;
       setEntityDetail(detail);
     } catch {
+      if (entityReqSeqRef.current !== seq) return;
       setEntityDetail(null);
     } finally {
-      setLoadingEntity(false);
+      if (entityReqSeqRef.current === seq) {
+        setLoadingEntity(false);
+      }
     }
   };
 
@@ -368,8 +391,11 @@ export const CustomizeView: React.FC = () => {
     const q = memQuery.trim();
     if (!q || searchingMem) return;
     setSearchingMem(true);
+    setMemError(null);
     try {
       await searchMemory(q);
+    } catch (err) {
+      setMemError(err instanceof Error ? err.message : String(err));
     } finally {
       setSearchingMem(false);
     }
@@ -476,7 +502,7 @@ export const CustomizeView: React.FC = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setSettingsOpen(true)}
+                  onClick={() => openSettingsAt("privacy")}
                   className="rounded-lg border border-[var(--border-subtle)] px-3 py-1 text-[12px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                 >
                   {t("sx.customize.permissionSettingsBtn")}
@@ -898,6 +924,12 @@ export const CustomizeView: React.FC = () => {
                     <span>{searchingMem ? t("sx.customize.searching") : t("sx.customize.searchBtn")}</span>
                   </button>
                 </form>
+
+                {memError && (
+                  <div className="mt-3 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3.5 py-2 text-[12px] text-[var(--status-danger)]">
+                    {memError}
+                  </div>
+                )}
 
                 {memoryResults.length > 0 && (
                   <div className="mt-4 grid max-h-64 grid-cols-1 gap-2.5 overflow-y-auto md:grid-cols-2">

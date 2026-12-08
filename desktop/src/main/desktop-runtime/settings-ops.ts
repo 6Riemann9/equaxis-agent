@@ -142,12 +142,13 @@ export async function hooksGetOperation(
 
 export async function hooksSaveOperation(
   ctx: SettingsOpsContext,
-  params: { cwd: string; hooks: P.HookRuleRecord[]; scope?: P.HookRuleScope }
+  params: { cwd: string; hooks: P.HookRuleRecord[]; scope?: P.HookRuleScope; clearLogs?: boolean }
 ): Promise<P.HooksConfigData> {
   const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
   return saveDesktopHooksConfig(cwd, params.hooks, {
     scope: params.scope,
-    globalHooksFile: ctx.hooksGlobalFile
+    globalHooksFile: ctx.hooksGlobalFile,
+    clearLogs: Boolean(params.clearLogs)
   });
 }
 
@@ -212,7 +213,8 @@ export async function skillsListOperation(
   ctx: SettingsOpsContext,
   params: { cwd: string }
 ): Promise<P.SkillItem[]> {
-  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
+  const rawCwd = String(params.cwd ?? "").trim();
+  const cwd = rawCwd ? ctx.workspaceAuth.assertAuthorizedWorkspace(rawCwd) : "";
   return await listDesktopSkills(cwd, ctx.repoRoot, ctx.userSkillsDir);
 }
 
@@ -220,7 +222,11 @@ export async function skillsUpsertOperation(
   ctx: SettingsOpsContext,
   params: { cwd: string; skill: P.SkillUpsertInput }
 ): Promise<P.SkillItem[]> {
-  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
+  const rawCwd = String(params.cwd ?? "").trim();
+  const cwd =
+    params.skill?.scope === "project" || rawCwd
+      ? ctx.workspaceAuth.assertAuthorizedWorkspace(rawCwd)
+      : "";
   return await upsertDesktopSkill(cwd, params.skill, ctx.repoRoot, ctx.userSkillsDir);
 }
 
@@ -228,7 +234,8 @@ export async function skillsDeleteOperation(
   ctx: SettingsOpsContext,
   params: { cwd: string; filePath: string }
 ): Promise<P.SkillItem[]> {
-  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
+  const rawCwd = String(params.cwd ?? "").trim();
+  const cwd = rawCwd ? ctx.workspaceAuth.assertAuthorizedWorkspace(rawCwd) : "";
   return await deleteDesktopSkill(cwd, params.filePath, ctx.repoRoot, ctx.userSkillsDir);
 }
 
@@ -253,19 +260,29 @@ export async function extensionsUpdateOperation(
   return await updateExtensionsOrProfile(cwd, params, ctx.services, { repoRoot: ctx.repoRoot });
 }
 
+function resolveModelsWorkspaceCwd(ctx: SettingsOpsContext, rawCwd?: string): string {
+  const trimmed = typeof rawCwd === "string" ? rawCwd.trim() : "";
+  if (trimmed) {
+    return ctx.workspaceAuth.assertAuthorizedWorkspace(trimmed);
+  }
+  const active = ctx.workspaceAuth.getActiveWorkspaceCwd().trim();
+  if (active) return active;
+  return ctx.piAgentHomeDir ? path.resolve(ctx.piAgentHomeDir) : ctx.repoRoot;
+}
+
 export async function modelsConfigGetOperation(
   ctx: SettingsOpsContext,
-  params: { cwd: string }
+  params: { cwd?: string }
 ): Promise<P.ModelsConfigSnapshot> {
-  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
+  const cwd = resolveModelsWorkspaceCwd(ctx, params?.cwd);
   return await getModelsConfigSnapshot(cwd, getModelServiceOptions(ctx));
 }
 
 export async function modelsProviderUpsertOperation(
   ctx: SettingsOpsContext,
-  params: { cwd: string; provider: P.ModelProviderUpsertInput }
+  params: { cwd?: string; provider: P.ModelProviderUpsertInput }
 ): Promise<P.ModelsConfigSnapshot> {
-  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
+  const cwd = resolveModelsWorkspaceCwd(ctx, params?.cwd);
   const snapshot = await upsertModelProvider(cwd, params.provider, getModelServiceOptions(ctx));
   ctx.agentBridge.invalidateIdleRuntimes?.();
   return snapshot;
@@ -273,9 +290,9 @@ export async function modelsProviderUpsertOperation(
 
 export async function modelsProviderDeleteOperation(
   ctx: SettingsOpsContext,
-  params: { cwd: string; providerId: string }
+  params: { cwd?: string; providerId: string }
 ): Promise<P.ModelsConfigSnapshot> {
-  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
+  const cwd = resolveModelsWorkspaceCwd(ctx, params?.cwd);
   const snapshot = await deleteModelProvider(cwd, params.providerId, getModelServiceOptions(ctx));
   ctx.agentBridge.invalidateIdleRuntimes?.();
   return snapshot;
@@ -283,9 +300,13 @@ export async function modelsProviderDeleteOperation(
 
 export async function modelsSlotUpdateOperation(
   ctx: SettingsOpsContext,
-  params: { cwd: string; slotId: P.ModelSlotId; provider?: string; model?: string; clear?: boolean }
+  params: { cwd?: string; slotId: P.ModelSlotId; provider?: string; model?: string; clear?: boolean }
 ): Promise<P.ModelsConfigSnapshot> {
-  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
+  const hasExplicitCwd = typeof params?.cwd === "string" && params.cwd.trim().length > 0;
+  if (!hasExplicitCwd && params.slotId !== "main") {
+    throw new Error(`Missing workspace cwd for project-scoped slot "${params.slotId}"`);
+  }
+  const cwd = resolveModelsWorkspaceCwd(ctx, params?.cwd);
   const snapshot = await updateModelSlot(cwd, params, getModelServiceOptions(ctx));
   ctx.agentBridge.invalidateIdleRuntimes?.();
   return snapshot;

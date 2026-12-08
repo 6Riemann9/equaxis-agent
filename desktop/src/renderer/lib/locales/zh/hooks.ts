@@ -9,6 +9,7 @@ export const zhHooks = {
   "hooks.policy.warn": "warn (告警)",
   "hooks.policy.ignore": "ignore (忽略)",
   "hooks.rpcSavedNotice": "已保存 {count} 条 Hook 规则至 {path}。配置已保存，运行中会话将在下一条消息自动应用新配置",
+  "hooks.noWorkspaceSaveError": "当前未打开工作区目录，请先打开一个项目后再保存 Hooks 配置或清空日志。",
   "hooks.clipboardFallbackNotice": "已将当前配置填入下方文本框，可手动复制。",
   "hooks.importAppliedNotice": "成功导入并应用 {count} 条 Hook 规则。配置已保存，运行中会话将在下一条消息自动应用新配置",
   "hooks.title": "Hooks 生命周期编排器",

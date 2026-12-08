@@ -63,8 +63,7 @@ export const HooksRuleList: React.FC<{
         </div>
       ) : (
         <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
-          {filteredHooks.map((rule) => {
-            const fullIndex = hooks.findIndex((item) => item.id === rule.id);
+          {filteredHooks.map((rule, visIndex) => {
             const confirming = confirmDeleteId === rule.id;
             const cmdLine = [rule.command, ...rule.args].join(" ");
             return (
@@ -121,7 +120,7 @@ export const HooksRuleList: React.FC<{
                   />
                   <button
                     type="button"
-                    disabled={fullIndex <= 0}
+                    disabled={visIndex <= 0}
                     onClick={() => onReorderRule(rule.id, "up")}
                     title={t("hooks.moveUp")}
                     aria-label={t("hooks.moveUp")}
@@ -131,7 +130,7 @@ export const HooksRuleList: React.FC<{
                   </button>
                   <button
                     type="button"
-                    disabled={fullIndex === -1 || fullIndex >= hooks.length - 1}
+                    disabled={visIndex >= filteredHooks.length - 1}
                     onClick={() => onReorderRule(rule.id, "down")}
                     title={t("hooks.moveDown")}
                     aria-label={t("hooks.moveDown")}

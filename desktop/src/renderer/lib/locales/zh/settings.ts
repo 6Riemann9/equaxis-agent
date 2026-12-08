@@ -110,10 +110,15 @@ export const zhSettings = {
   "prefs.privacy.localInference": "本地推理",
   "prefs.privacy.section": "隐私与诊断",
   "prefs.privacy.redactDiagnostics": "导出与诊断脱敏",
+  "prefs.privacy.redactFullEnforced": "始终脱敏 (full)",
+  "prefs.privacy.redactEnforcedDesc": "导出诊断包与设置备份时始终强制剔除 API Key、Token 与代理凭据，不可关闭",
   "prefs.privacy.localTelemetry": "记录本地用量与耗时",
+  "prefs.privacy.localTelemetryDesc": "仅存储在本地 .pi/runtime/telemetry 与会话目录，不上传云端；可在「应用设置 → 本机存储空间」清理",
+  "prefs.privacy.localTelemetryBadge": "仅限本机",
   "prefs.privacy.checkUpdatesOnStart": "启动时检查更新",
   "prefs.privacy.defaultPermissionMode": "默认权限模式",
   "prefs.privacy.defaultPermissionDesc": "作为全局默认权限并立即应用到当前会话；若项目单独配置则以项目设置为准",
+  "prefs.privacy.projectOverrideActive": "当前项目已单独配置默认权限「{mode}」：仅保存全局默认值，未覆盖当前项目会话",
   "prefs.privacy.bypassDisabledInCode": "已在 Code 设置中关闭允许 Bypass 模式（allowBypassInSandbox = false）",
 
   // UsageTab
@@ -201,6 +206,7 @@ export const zhSettings = {
   "prefs.io.importTitle": "从 JSON 文件恢复配置与连接器策略",
   "prefs.io.chooseFile": "选择文件...",
   "prefs.io.confirmApply": "确认应用",
+  "prefs.io.noWorkspaceWarning": "请先打开一个工作区项目后再导出或导入设置备份",
 
   // SystemTab
   "sys.proxyUrlRequired": "自定义代理模式需填写有效的代理地址",
@@ -223,6 +229,8 @@ export const zhSettings = {
   "sys.detachOnQuitDescOn": "开启后退出桌面端仅 Detach 分离连接并保留后台运行；关闭则在退出时按旧行为终止全部托管会话",
   "sys.detachOnQuitDescOff": "需开启上方「Hub Daemon 常驻托管会话」后生效；直管模式下退出仍直接终止本地子进程",
   "sys.storage": "本机存储空间",
+  "sys.storageRequiresWorkspace": "需打开工作区项目后才可分析或清理本机存储空间",
+  "sys.storageError": "读取或清理存储空间失败：{msg}",
   "sys.hide": "收起",
   "sys.manage": "管理...",
   "sys.total": "总计",
@@ -266,6 +274,7 @@ export const zhSettings = {
   "shortcuts.unbindShortcut": "解绑快捷键",
   "shortcuts.resetToDefault": "恢复默认 ({combo})",
   "shortcuts.builtinTitle": "编辑器与输入内置快捷键",
+  "shortcuts.builtinPrefix": "编辑器内置快捷键",
 
   // SshRemoteTab
   "ssh.execEnvTitle": "默认执行环境",
@@ -275,6 +284,10 @@ export const zhSettings = {
 
   // DeveloperTab
   "dev.nextMessageNotice": "配置已保存，运行中会话将在下一条消息自动应用新配置",
+  "dev.noWorkspaceError": "请先打开工作区项目后再保存 MCP 服务器配置",
+  "dev.emptyServerName": "服务名称不能为空",
+  "dev.duplicateServerName": "服务名称 \"{name}\" 已存在，请换一个唯一名称",
+  "dev.invalidJson": "配置 JSON 格式无效：{msg}",
   "dev.addServer": "新增服务",
   "dev.editConfigJson": "编辑配置 JSON",
   "dev.serverNamePlaceholder": "服务器名称 (如 github)",
@@ -319,6 +332,7 @@ export const zhSettings = {
 
   // BrowserTab
   "browserTab.clearedProfile": "已清理用户目录：{dir}",
+  "browserTab.cdpRequired": "CDP 模式下必须填写本地回环 CDP 端点 URL（如 http://127.0.0.1:9222）",
   "browserTab.sectionTitle": "浏览器模式与实时状态",
   "browserTab.sectionDesc": "为 Agent 提供真实 JS 渲染、DOM 交互、截图与 Console/Network 排查能力",
   "browserTab.testBtn": "检测环境",
@@ -403,5 +417,7 @@ export const zhSettings = {
   "voiceTab.hintCustomOpen": "已展开自定义输入：修改后点击右侧按钮生效；音频限制 ≤25MB，绝不保存明文密钥",
   "voiceTab.hintAutoSave": "选择下拉选项即自动保存；音频限制 ≤25MB，白名单 MIME 校验，绝不保存明文密钥",
   "voiceTab.saved": "已保存",
-  "voiceTab.saveBtn": "保存语音设置"
+  "voiceTab.saveBtn": "保存语音设置",
+  "voiceTab.endpointRequired": "启用云端兼容语音识别前请填写有效的 HTTPS 或本机 loopback 端点 URL",
+  "voiceTab.binaryRequired": "启用本地 Whisper 前请填写 CLI 命令名称或可执行文件路径"
 } as const;

@@ -627,3 +627,82 @@ test("getUsageSummary 尊崇隔离 piAgentHomeDir、按 mtime 降序扫描超 12
   assert.equal(summary.byMode.code.totalTokens, 3250);
   assert.ok(Math.abs(summary.byMode.code.costUsd - 0.03) < 1e-9);
 });
+
+test("updateDesktopSettings 支持 browser.profileDir 传空串重置默认值及无 cwd 时查看/保存全局模型配置", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-browser-models-"));
+  const settingsFile = path.join(tempDir, "settings.json");
+  const wsDir = path.join(tempDir, "ws");
+  const customProfile = path.join(tempDir, "custom-browser-profile");
+  fs.mkdirSync(wsDir, { recursive: true });
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const defaultSettings = readDesktopSettings(settingsFile);
+  const withCustom = updateDesktopSettings(
+    { browser: { profileDir: customProfile } },
+    settingsFile
+  );
+  assert.equal(withCustom.browser.profileDir, path.resolve(customProfile));
+
+  const cleared = updateDesktopSettings({ browser: { profileDir: "" } }, settingsFile);
+  assert.equal(cleared.browser.profileDir, defaultSettings.browser.profileDir);
+
+  const homeDir = path.join(tempDir, "home");
+  const userSkillsDir = path.join(tempDir, "user-skills");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(userSkillsDir, { recursive: true });
+  const rt = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: wsDir,
+    piAgentHomeDir: homeDir,
+    userSkillsDir,
+    settingsFile,
+    autoStartScheduleRunner: false
+  });
+  t.after(async () => {
+    await rt.dispose();
+  });
+
+  const snap = await rt.invokeRpc("modelsConfigGet", { cwd: "" });
+  assert.ok(Array.isArray(snap.providers) && snap.providers.length > 0);
+  await assert.rejects(
+    () => rt.invokeRpc("modelsSlotUpdate", { cwd: "", slotId: "dream", clear: true }),
+    /Missing workspace cwd for project-scoped slot/i
+  );
+
+  // 无工作区时应允许用户级 skillsList / skillsUpsert / skillsDelete，并拦截项目级写入
+  const initialSkills = await rt.invokeRpc("skillsList", { cwd: "" });
+  assert.deepEqual(initialSkills, []);
+  const afterAddSkill = await rt.invokeRpc("skillsUpsert", {
+    cwd: "",
+    skill: {
+      name: "global-helper",
+      scope: "user",
+      description: "Global skill without workspace",
+      category: "general",
+      triggers: [],
+      body: "# Global Helper\n"
+    }
+  });
+  assert.equal(afterAddSkill.length, 1);
+  assert.equal(afterAddSkill[0].scope, "user");
+  await assert.rejects(
+    () =>
+      rt.invokeRpc("skillsUpsert", {
+        cwd: "",
+        skill: {
+          name: "proj-only",
+          scope: "project",
+          description: "Project skill",
+          category: "",
+          triggers: [],
+          body: "# Fail"
+        }
+      }),
+    /Missing workspace cwd/i
+  );
+  const afterDeleteSkill = await rt.invokeRpc("skillsDelete", {
+    cwd: "",
+    filePath: afterAddSkill[0].filePath
+  });
+  assert.deepEqual(afterDeleteSkill, []);
+});

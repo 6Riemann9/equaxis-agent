@@ -199,6 +199,7 @@ export const VoiceSettingsSection: React.FC = () => {
   };
 
   const handleSaveVoiceSettings = async (override?: Partial<DesktopVoiceSettings>) => {
+    const nextEnabled = override?.enabled ?? voiceEnabledDraft;
     const nextProvider = override?.provider ?? voiceProviderDraft;
     const nextEndpoint = (override?.endpoint ?? voiceEndpointDraft).trim();
     const fallbackModel = nextProvider === "local-whisper" ? "base" : "whisper-1";
@@ -206,7 +207,18 @@ export const VoiceSettingsSection: React.FC = () => {
     const rawLang = (override?.language ?? voiceLanguageDraft).trim();
     const nextLang =
       nextProvider === "browser-speech" ? resolveBrowserSpeechLang(rawLang) : rawLang || "zh-CN";
-    const nextBinary = (override?.localBinary ?? voiceBinaryDraft).trim() || "whisper";
+    const rawBinary = (override?.localBinary ?? voiceBinaryDraft).trim();
+    if (nextEnabled && nextProvider === "openai-compatible" && !nextEndpoint) {
+      setVoiceEnabledDraft(false);
+      setVoiceError(t("voiceTab.endpointRequired"));
+      return;
+    }
+    if (nextEnabled && nextProvider === "local-whisper" && !rawBinary) {
+      setVoiceEnabledDraft(false);
+      setVoiceError(t("voiceTab.binaryRequired"));
+      return;
+    }
+    const nextBinary = rawBinary || "whisper";
     const nextEnvVar = (override?.apiKeyEnvVar ?? voiceEnvVarDraft).trim();
 
     setVoiceSaving(true);
@@ -214,7 +226,7 @@ export const VoiceSettingsSection: React.FC = () => {
     setVoiceSaved(false);
     try {
       const payload: DesktopVoiceSettings = {
-        enabled: override?.enabled ?? voiceEnabledDraft,
+        enabled: nextEnabled,
         provider: nextProvider,
         endpoint: nextEndpoint,
         model: nextModel,
@@ -222,10 +234,13 @@ export const VoiceSettingsSection: React.FC = () => {
         localBinary: nextBinary,
         apiKeyEnvVar: nextEnvVar
       };
-      lastSyncedVoiceJsonRef.current = JSON.stringify(payload);
       await updateSettings({ voice: payload }, { throwOnError: true });
+      lastSyncedVoiceJsonRef.current = JSON.stringify(payload);
       markSavedTransient();
     } catch (err) {
+      if (override?.enabled !== undefined) {
+        setVoiceEnabledDraft(normalizeVoiceSettings(settings.voice).enabled);
+      }
       setVoiceError(err instanceof Error ? err.message : String(err));
     } finally {
       setVoiceSaving(false);
@@ -365,6 +380,16 @@ export const VoiceSettingsSection: React.FC = () => {
             checked={voiceEnabledDraft}
             label="Enable voice dictation"
             onChange={(next) => {
+              if (next && voiceProviderDraft === "openai-compatible" && !voiceEndpointDraft.trim()) {
+                setVoiceEnabledDraft(false);
+                setVoiceError(t("voiceTab.endpointRequired"));
+                return;
+              }
+              if (next && voiceProviderDraft === "local-whisper" && !voiceBinaryDraft.trim()) {
+                setVoiceEnabledDraft(false);
+                setVoiceError(t("voiceTab.binaryRequired"));
+                return;
+              }
               setVoiceEnabledDraft(next);
               void handleSaveVoiceSettings({ enabled: next });
             }}

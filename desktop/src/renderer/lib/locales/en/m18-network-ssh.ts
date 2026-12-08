@@ -76,5 +76,6 @@ export const enM18NetworkSsh: Record<keyof typeof zhM18NetworkSsh, string> = {
   "m18.ssh.filesSourceNative": "Source: native-tunnel",
   "m18.ssh.filesSourceSshLs": "Source: ssh-ls fallback",
   "m18.ssh.filesTruncated": "Listing truncated to first {count} entries",
+  "m18.ssh.invalidPort": "SSH port must be an integer between 1 and 65535",
   "m18.ssh.errorPrefix": "Error: "
 };

@@ -43,6 +43,7 @@ export const HookRuleForm: React.FC<{
 
   return (
     <form
+      noValidate
       onSubmit={onSubmit}
       className="space-y-3.5 rounded-xl border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)] p-4"
     >
@@ -71,7 +72,6 @@ export const HookRuleForm: React.FC<{
             {t("hooks.fieldName")}
           </span>
           <input
-            required
             value={draft.name}
             onChange={(e) => onChangeDraft((prev) => ({ ...prev, name: e.target.value }))}
             placeholder={t("hooks.fieldNamePlaceholder")}
@@ -128,7 +128,6 @@ export const HookRuleForm: React.FC<{
             {t("hooks.fieldMatcher")}
           </span>
           <input
-            required
             value={draft.matcher}
             onChange={(e) => onChangeDraft((prev) => ({ ...prev, matcher: e.target.value }))}
             placeholder="* / bash / mcp__*"
@@ -156,7 +155,6 @@ export const HookRuleForm: React.FC<{
             {t("hooks.fieldCommand")}
           </span>
           <input
-            required
             value={draft.command}
             onChange={(e) => onChangeDraft((prev) => ({ ...prev, command: e.target.value }))}
             placeholder="node / python3 / ./scripts/hook.mjs"
@@ -191,8 +189,6 @@ export const HookRuleForm: React.FC<{
           <div className="flex items-center gap-2">
             <input
               type="number"
-              min={MIN_HOOK_TIMEOUT_MS}
-              max={MAX_HOOK_TIMEOUT_MS}
               step={100}
               value={draft.timeoutMs}
               onChange={(e) =>

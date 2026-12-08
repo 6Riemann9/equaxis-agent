@@ -63,7 +63,7 @@ export const BrowserTab: React.FC = () => {
   const [clearingProfile, setClearingProfile] = useState(false);
   const [profileMessage, setProfileMessage] = useState<string | null>(null);
 
-  const [navUrl, setNavUrl] = useState("http://127.0.0.1:30142/");
+  const [navUrl, setNavUrl] = useState("");
   const [navLoading, setNavLoading] = useState(false);
   const [shotLoading, setShotLoading] = useState(false);
   const [screenshot, setScreenshot] = useState<BrowserScreenshotResult | null>(null);
@@ -112,24 +112,50 @@ export const BrowserTab: React.FC = () => {
 
   const handleDetectBrowsers = async () => {
     setDetecting(true);
+    setRuntimeError(null);
     try {
       const list = await api.browserDetect();
       setDetected(list);
+    } catch (err) {
+      setRuntimeError(err instanceof Error ? err.message : String(err));
     } finally {
       setDetecting(false);
     }
   };
 
+  const buildDraftBrowserPatch = () => ({
+    executablePath: executablePathDraft.trim(),
+    cdpEndpoint: cdpEndpointDraft.trim() || "http://127.0.0.1:9222",
+    profileDir: profileDirDraft.trim(),
+    allowedDomains: parseDomainText(allowedDomainsDraft),
+    blockedDomains: parseDomainText(blockedDomainsDraft)
+  });
+
   const handleTestConnection = async () => {
     setTesting(true);
     setTestResult(null);
     setRuntimeError(null);
+    const trimmedCdp = cdpEndpointDraft.trim();
+    if (b.mode === "cdp" && !trimmedCdp) {
+      setTestResult({
+        ok: false,
+        mode: b.mode,
+        tabs: [],
+        detectedBrowsers: detected,
+        error: t("browserTab.cdpRequired")
+      });
+      setTesting(false);
+      return;
+    }
     try {
       const res = await api.browserTestConnection({
         override: {
           mode: b.mode,
           executablePath: executablePathDraft.trim(),
-          cdpEndpoint: cdpEndpointDraft.trim() || b.cdpEndpoint
+          cdpEndpoint: trimmedCdp || b.cdpEndpoint,
+          profileDir: profileDirDraft.trim(),
+          allowedDomains: parseDomainText(allowedDomainsDraft),
+          blockedDomains: parseDomainText(blockedDomainsDraft)
         }
       });
       setTestResult(res);
@@ -158,6 +184,19 @@ export const BrowserTab: React.FC = () => {
         setStatus(next);
         setScreenshot(null);
       } else {
+        if (b.mode === "cdp" && !cdpEndpointDraft.trim()) {
+          throw new Error(t("browserTab.cdpRequired"));
+        }
+        const draftPatch = buildDraftBrowserPatch();
+        const isDraftDirty =
+          draftPatch.executablePath !== b.executablePath ||
+          draftPatch.cdpEndpoint !== b.cdpEndpoint ||
+          draftPatch.profileDir !== b.profileDir ||
+          JSON.stringify(draftPatch.allowedDomains) !== JSON.stringify(b.allowedDomains) ||
+          JSON.stringify(draftPatch.blockedDomains) !== JSON.stringify(b.blockedDomains);
+        if (isDraftDirty) {
+          await updateSettings({ browser: draftPatch }, { throwOnError: true });
+        }
         const next = await api.browserLaunch();
         setStatus(next);
       }
@@ -221,15 +260,12 @@ export const BrowserTab: React.FC = () => {
     setSaveError(null);
     setSavedNotice(false);
     try {
+      if (b.mode === "cdp" && !cdpEndpointDraft.trim()) {
+        throw new Error(t("browserTab.cdpRequired"));
+      }
       await updateSettings(
         {
-          browser: {
-            executablePath: executablePathDraft.trim(),
-            cdpEndpoint: cdpEndpointDraft.trim() || "http://127.0.0.1:9222",
-            profileDir: profileDirDraft.trim() || undefined,
-            allowedDomains: parseDomainText(allowedDomainsDraft),
-            blockedDomains: parseDomainText(blockedDomainsDraft)
-          }
+          browser: buildDraftBrowserPatch()
         },
         { throwOnError: true }
       );

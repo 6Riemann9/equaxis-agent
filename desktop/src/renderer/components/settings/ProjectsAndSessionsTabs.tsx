@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -38,6 +38,7 @@ import {
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import { selectByLocale, useT, type TranslatorFn } from "../../lib/i18n";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import {
@@ -52,8 +53,10 @@ import {
   configToDraft,
   decodeModelKey,
   describeProjectModelSetting,
+  filterVisibleSelectedIds,
   formatFileSize,
   isSameWorkspacePath,
+  pruneSelectedIdsByVisible,
   type ProjectDraft
 } from "./project-config-helpers";
 import { ProjectExternalRootsSection } from "./ProjectExternalRootsSection";
@@ -82,7 +85,7 @@ function triggerBrowserDownload(fileName: string, content: string, format: "json
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /**
@@ -124,7 +127,7 @@ export const ProjectDetailTab: React.FC = () => {
 
   const selectedProject = useMemo(
     () =>
-      registeredProjects.find((p) => p.path === selectedPath) ??
+      registeredProjects.find((p) => isSameWorkspacePath(p.path, selectedPath)) ??
       registeredProjects[0] ??
       null,
     [registeredProjects, selectedPath]
@@ -150,37 +153,53 @@ export const ProjectDetailTab: React.FC = () => {
   const [manualPathInput, setManualPathInput] = useState("");
   const [addingProject, setAddingProject] = useState(false);
   const [debugOptionsOpen, setDebugOptionsOpen] = useState(false);
+  const loadConfigSeqRef = useRef(0);
 
   const loadConfig = useCallback(async (projectPath: string) => {
+    const seq = ++loadConfigSeqRef.current;
     setLoading(true);
     setError(null);
     setSaveNotice(null);
     try {
       const data = await getDesktopClient().projectConfigGet({ projectPath });
+      if (loadConfigSeqRef.current !== seq) return;
       setConfig(data);
       setDraft(configToDraft(data));
     } catch (err) {
+      if (loadConfigSeqRef.current !== seq) return;
       setConfig(null);
       setDraft(null);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (loadConfigSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    if (!selectedProject) {
-      setConfig(null);
-      setDraft(null);
-      setNameInput("");
-      return;
-    }
-    setNameInput(selectedProject.name);
-    if (selectedPath !== selectedProject.path) {
+    setNameInput(selectedProject?.name ?? "");
+  }, [selectedProject?.path, selectedProject?.name]);
+
+  useEffect(() => {
+    if (selectedProject && !isSameWorkspacePath(selectedPath, selectedProject.path)) {
       setSelectedPath(selectedProject.path);
     }
+  }, [selectedProject, selectedPath, setSelectedPath]);
+
+  useEffect(() => {
+    if (!selectedProject) {
+      loadConfigSeqRef.current += 1;
+      setLoading(false);
+      setConfig(null);
+      setDraft(null);
+      return;
+    }
     void loadConfig(selectedProject.path);
-  }, [selectedProject?.path, loadConfig, selectedPath, setSelectedPath]);
+    return () => {
+      loadConfigSeqRef.current += 1;
+    };
+  }, [selectedProject?.path, loadConfig]);
 
   const isDirty = useMemo(() => {
     if (!config || !draft) return false;
@@ -325,14 +344,16 @@ export const ProjectDetailTab: React.FC = () => {
   );
 
   const permissionOptions = useMemo(() => {
-    const opts: Array<{ value: PermissionMode | ""; label: string }> = [
+    const opts: Array<{ value: PermissionMode | ""; label: string; disabled?: boolean }> = [
       { value: "", label: t("projects.permNoOverride") }
     ];
     for (const meta of PERMISSION_MODES) {
       const label = selectByLocale(t.locale, meta.labelZh, meta.label);
+      const disabled = Boolean(meta.requiresSandbox && !sandboxed);
       opts.push({
         value: meta.id,
-        label: meta.requiresSandbox && !sandboxed ? `${label} (${t("projects.sandboxOnlyTag")})` : label
+        label: disabled ? `${label} (${t("projects.sandboxOnlyTag")})` : label,
+        disabled
       });
     }
     return opts;
@@ -463,7 +484,7 @@ export const ProjectDetailTab: React.FC = () => {
             </button>
             <button type="button" disabled={!selectedProject.exists} onClick={() => { void switchWorkspace(selectedProject.path); setOpen(false); }} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45">
               <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              <span>{activeCwd === selectedProject.path ? t("projects.activeWorkspace") : t("projects.openWorkspace")}</span>
+              <span>{isSameWorkspacePath(activeCwd, selectedProject.path) ? t("projects.activeWorkspace") : t("projects.openWorkspace")}</span>
             </button>
             <button type="button" data-testid="project-remove-btn" disabled={removing || pruningMissing} onClick={() => void handleRemoveProject()} className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-muted)] hover:border-[var(--status-danger)]/40 hover:text-[var(--status-danger)] disabled:cursor-wait disabled:opacity-50">
               {removing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
@@ -495,7 +516,7 @@ export const ProjectDetailTab: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-1.5">
-            <input value={nameInput} onChange={(e) => setNameInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void handleRenameProject(); } }} aria-label={t("projects.displayNameAria")} className="h-7 w-40 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]" />
+            <input value={nameInput} onChange={(e) => setNameInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !isImeComposingKeyEvent(e)) { e.preventDefault(); void handleRenameProject(); } }} aria-label={t("projects.displayNameAria")} className="h-7 w-40 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]" />
             <button type="button" disabled={!nameInput.trim() || nameInput.trim() === selectedProject.name} onClick={() => void handleRenameProject()} className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-40">{t("projects.rename")}</button>
           </div>
         </div>
@@ -593,12 +614,21 @@ export const ProjectDetailTab: React.FC = () => {
             <SettingRow
               icon={<Shield className="h-4 w-4 text-[var(--accent-primary)]" />}
               title={t("projects.defaultPermMode")}
-              description={t("projects.defaultPermDesc")}
+              description={
+                !sandboxed
+                  ? `${t("projects.defaultPermDesc")} · ${t("sandboxOnlyBypass")}`
+                  : t("projects.defaultPermDesc")
+              }
               control={
                 <SelectControl
                   value={draft.defaultPermissionMode}
                   options={permissionOptions}
-                  onChange={(val) => setDraft({ ...draft, defaultPermissionMode: val === "bypass" && !sandboxed ? draft.defaultPermissionMode : val })}
+                  onChange={(val) =>
+                    setDraft({
+                      ...draft,
+                      defaultPermissionMode: val === "bypass" && !sandboxed ? draft.defaultPermissionMode : val
+                    })
+                  }
                   className="min-w-[220px]"
                 />
               }
@@ -782,6 +812,7 @@ export const SessionsGovernanceTab: React.FC = () => {
   const selectSession = useDesktopStore((s) => s.selectSession);
   const archiveSession = useDesktopStore((s) => s.archiveSession);
   const deleteSession = useDesktopStore((s) => s.deleteSession);
+  const reassignSession = useDesktopStore((s) => s.reassignSession);
   const createUnassignedSession = useDesktopStore((s) => s.createUnassignedSession);
   const refreshProjects = useDesktopStore((s) => s.refreshProjects);
   const setOpen = useDesktopStore((s) => s.setSettingsOpen);
@@ -851,6 +882,26 @@ export const SessionsGovernanceTab: React.FC = () => {
     [registeredProjects]
   );
 
+  const visibleIdSet = useMemo(
+    () => new Set(visibleEntries.map((item) => item.id)),
+    [visibleEntries]
+  );
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const next = pruneSelectedIdsByVisible(prev, visibleIdSet);
+      if (next.size === prev.size) return prev;
+      if (next.size === 0) setConfirmBatchDelete(false);
+      return next;
+    });
+  }, [visibleIdSet]);
+
+  const visibleSelectedCount = useMemo(
+    () => filterVisibleSelectedIds(selectedIds, visibleEntries).length,
+    [selectedIds, visibleEntries]
+  );
+
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -896,20 +947,32 @@ export const SessionsGovernanceTab: React.FC = () => {
   };
 
   const handleBatchDelete = async () => {
-    const ids = [...selectedIds];
+    const ids = filterVisibleSelectedIds(selectedIds, visibleEntries);
     if (ids.length === 0) return;
     setBusyId("__batch__");
     setError(null);
     setNotice(null);
+    const errors: Array<{ sessionId: string; error: string }> = [];
+    let deletedCount = 0;
     try {
-      const res = await getDesktopClient().sessionsDelete({ sessionIds: ids });
+      for (const id of ids) {
+        try {
+          await deleteSession(id);
+          deletedCount += 1;
+        } catch (err) {
+          errors.push({
+            sessionId: id,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
       setConfirmBatchDelete(false);
       await Promise.all([loadAll(), refreshProjects(), triggerStoreSessionsRefresh()]);
-      if (res.errors.length > 0) {
-        setError(res.errors.map((e) => `${e.sessionId}: ${e.error}`).join("; "));
+      if (errors.length > 0) {
+        setError(errors.map((e) => `${e.sessionId}: ${e.error}`).join("; "));
       }
-      if (res.deletedIds.length > 0) {
-        setNotice(t("sessionsGov.deletedBatch", { count: res.deletedIds.length }));
+      if (deletedCount > 0) {
+        setNotice(t("sessionsGov.deletedBatch", { count: deletedCount }));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -919,7 +982,7 @@ export const SessionsGovernanceTab: React.FC = () => {
   };
 
   const handleBatchArchive = async (archived: boolean) => {
-    const ids = [...selectedIds];
+    const ids = filterVisibleSelectedIds(selectedIds, visibleEntries);
     if (ids.length === 0) return;
     setBusyId("__batch__");
     setError(null);
@@ -935,9 +998,24 @@ export const SessionsGovernanceTab: React.FC = () => {
     }
   };
 
+  const handleArchiveOne = async (entry: GlobalSessionEntry) => {
+    if (busyId) return;
+    setBusyId(entry.id);
+    setError(null);
+    setNotice(null);
+    try {
+      await archiveSession(entry.id, !entry.archived);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleReassign = async (entry: GlobalSessionEntry) => {
     const defaultTarget =
-      availableTargetProjects.find((p) => p.path !== entry.cwd)?.path ??
+      availableTargetProjects.find((p) => !isSameWorkspacePath(p.path, entry.cwd))?.path ??
       availableTargetProjects[0]?.path ??
       "";
     const targetCwd = reassignTargets[entry.id] || defaultTarget;
@@ -946,12 +1024,12 @@ export const SessionsGovernanceTab: React.FC = () => {
     setError(null);
     setNotice(null);
     try {
-      const res = await getDesktopClient().sessionsReassign({
-        sessionId: entry.id,
-        targetCwd
-      });
+      await reassignSession(entry.id, targetCwd);
       await Promise.all([loadAll(), refreshProjects(), triggerStoreSessionsRefresh()]);
-      setNotice(t("sessionsGov.reassigned", { target: res.session.registeredProjectName || targetCwd }));
+      const targetName =
+        availableTargetProjects.find((p) => isSameWorkspacePath(p.path, targetCwd))?.name ||
+        targetCwd;
+      setNotice(t("sessionsGov.reassigned", { target: targetName }));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1044,11 +1122,11 @@ export const SessionsGovernanceTab: React.FC = () => {
         </div>
       )}
 
-      {selectedIds.size > 0 && (
+      {visibleSelectedCount > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)]/35 px-3.5 py-2.5">
           <div className="flex items-center gap-3 text-[12px]">
             <span className="font-semibold text-[var(--text-primary)]">
-              {t("sessionsGov.selectedCount", { count: selectedIds.size })}
+              {t("sessionsGov.selectedCount", { count: visibleSelectedCount })}
             </span>
             <button
               type="button"
@@ -1133,7 +1211,7 @@ export const SessionsGovernanceTab: React.FC = () => {
           visibleEntries.map((entry) => {
             const isChecked = selectedIds.has(entry.id);
             const targetDefault =
-              availableTargetProjects.find((p) => p.path !== entry.cwd)?.path ??
+              availableTargetProjects.find((p) => !isSameWorkspacePath(p.path, entry.cwd))?.path ??
               availableTargetProjects[0]?.path ??
               "";
             const targetValue = reassignTargets[entry.id] || targetDefault;
@@ -1220,7 +1298,11 @@ export const SessionsGovernanceTab: React.FC = () => {
                         />
                         <button
                           type="button"
-                          disabled={busyId === entry.id || !targetValue || targetValue === entry.cwd}
+                          disabled={
+                            busyId === entry.id ||
+                            !targetValue ||
+                            isSameWorkspacePath(targetValue, entry.cwd)
+                          }
                           onClick={() => void handleReassign(entry)}
                           className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-40"
                         >
@@ -1260,12 +1342,9 @@ export const SessionsGovernanceTab: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      disabled={busyId === entry.id}
-                      onClick={async () => {
-                        await archiveSession(entry.id, !entry.archived);
-                        await loadAll();
-                      }}
-                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      disabled={busyId === entry.id || busyId === "__batch__"}
+                      onClick={() => void handleArchiveOne(entry)}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
                     >
                       {entry.archived ? (
                         <>

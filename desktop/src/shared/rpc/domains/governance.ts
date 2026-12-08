@@ -146,6 +146,7 @@ export interface GovernanceRpcSchema {
       cwd: string;
       hooks: HookRuleRecord[];
       scope?: HookRuleScope;
+      clearLogs?: boolean;
     };
     result: HooksConfigData;
   };

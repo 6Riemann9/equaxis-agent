@@ -74,5 +74,6 @@ export const zhM18NetworkSsh = {
   "m18.ssh.filesSourceNative": "来源：native-tunnel",
   "m18.ssh.filesSourceSshLs": "来源：ssh-ls 降级",
   "m18.ssh.filesTruncated": "列表已截断，仅展示前 {count} 项",
+  "m18.ssh.invalidPort": "SSH 端口必须为 1–65535 之间的整数",
   "m18.ssh.errorPrefix": "错误："
 } as const;

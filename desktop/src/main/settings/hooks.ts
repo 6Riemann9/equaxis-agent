@@ -219,6 +219,7 @@ export function saveDesktopHooksConfig(
     globalHooksFile?: string;
     projectHooksFile?: string;
     logFile?: string;
+    clearLogs?: boolean;
   } = {}
 ): HooksConfigData {
   const resolvedCwd = path.resolve(cwd);
@@ -226,6 +227,9 @@ export function saveDesktopHooksConfig(
   const globalConfigPath = path.resolve(options.globalHooksFile ?? defaultHooksConfigPath());
   const projectConfigPath = path.resolve(
     options.projectHooksFile ?? path.join(resolvedCwd, ".pi", "hooks.json")
+  );
+  const logPath = path.resolve(
+    options.logFile ?? path.join(resolvedCwd, ".pi", "runtime", "hooks-log.jsonl")
   );
   const targetPath = scope === "project" ? projectConfigPath : globalConfigPath;
 
@@ -240,9 +244,13 @@ export function saveDesktopHooksConfig(
     hooks: persistedHooks
   });
 
+  if (options.clearLogs && fs.existsSync(logPath)) {
+    fs.writeFileSync(logPath, "", "utf8");
+  }
+
   return readDesktopHooksConfig(resolvedCwd, {
     globalHooksFile: globalConfigPath,
     projectHooksFile: projectConfigPath,
-    logFile: options.logFile
+    logFile: logPath
   });
 }
