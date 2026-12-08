@@ -66,7 +66,8 @@ async function loadRendererBundle() {
             'export { createTranslator } from "./src/renderer/lib/i18n.ts";',
             'export { AssistantTurnWorkFold } from "./src/renderer/components/chat/AssistantTurnWorkFold.tsx";',
             'export { UserMessageActionBar, UserMessageInlineEditor, AssistantMessageActionBar } from "./src/renderer/components/chat/ChatMessageActionBar.tsx";',
-            'export { AskUserPromptCard } from "./src/renderer/components/chat/AskUserPromptCard.tsx";',
+            'export { AskUserPromptCard, handleAskUserPromptKeyDown } from "./src/renderer/components/chat/AskUserPromptCard.tsx";',
+            'export { hasVisibleBlockingOverlay } from "./src/renderer/lib/useFocusTrap.ts";',
             'export { AskUserSummaryCard } from "./src/renderer/components/chat/AskUserSummaryCard.tsx";',
             'export { ChatSelectionPopover } from "./src/renderer/components/chat/ChatSelectionPopover.tsx";',
             'export { ChatContextMenu, shouldBypassChatContextMenu } from "./src/renderer/components/chat/ChatContextMenu.tsx";',
@@ -1181,4 +1182,149 @@ test("12. 多斜杠命令组合解析、行内命令胶囊提交与消息气泡�
   assert.equal(inlineSent.length, 1);
   assert.equal(inlineSent[0].txt, "/swarm @README.md @package.json 对比配置");
   assert.deepEqual(inlineMixedAtts, []);
+});
+
+test('13. AskUserPromptCard 快捷键在 <div role="menu" inert> 常驻关闭浮层下正常触发，在真实可见浮层下阻塞', async () => {
+  const m = await loadRendererBundle();
+
+  const createOverlayEl = ({
+    attrs = {},
+    inert = false,
+    hidden = false,
+    closestMatch = false,
+    style = undefined,
+    rect = undefined
+  } = {}) => ({
+    inert,
+    hidden,
+    style,
+    hasAttribute: (name) => Object.prototype.hasOwnProperty.call(attrs, name),
+    getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+    closest: () => (closestMatch ? {} : null),
+    ...(rect ? { getBoundingClientRect: () => rect } : {})
+  });
+
+  const makeKeyEvent = (key, target = null) => {
+    let prevented = false;
+    let stopped = false;
+    return {
+      event: {
+        key,
+        target,
+        preventDefault: () => {
+          prevented = true;
+        },
+        stopPropagation: () => {
+          stopped = true;
+        }
+      },
+      wasPrevented: () => prevented,
+      wasStopped: () => stopped
+    };
+  };
+
+  const parsedOptions = [{ rawValue: "option-one" }, { rawValue: "option-two" }];
+
+  // 1) Code 模式常驻挂载的关闭态 WorkspaceRightMenu: <div role="menu" data-state="closed" aria-hidden="true" inert>
+  const closedRightMenu = createOverlayEl({
+    inert: true,
+    attrs: {
+      role: "menu",
+      "data-state": "closed",
+      "aria-hidden": "true",
+      inert: ""
+    }
+  });
+  const hiddenVariantsDoc = {
+    querySelectorAll: () => [
+      closedRightMenu,
+      createOverlayEl({ hidden: true, attrs: { role: "dialog", hidden: "" } }),
+      createOverlayEl({ attrs: { role: "menu", "aria-hidden": "true" } }),
+      createOverlayEl({ attrs: { role: "listbox", "data-state": "closed" } }),
+      createOverlayEl({ closestMatch: true, attrs: { role: "menu" } }),
+      createOverlayEl({ style: { display: "none" }, attrs: { role: "dialog" } }),
+      createOverlayEl({ style: { opacity: "0" }, attrs: { role: "menu" } }),
+      createOverlayEl({
+        rect: { width: 0, height: 0 },
+        attrs: { role: "dialog" }
+      })
+    ]
+  };
+
+  const calls = [];
+  const k1 = makeKeyEvent("1");
+  const handledDigit = m.handleAskUserPromptKeyDown({
+    event: k1.event,
+    method: "select",
+    parsedOptions,
+    submitAnswer: (decision, selected) => calls.push({ decision, selected }),
+    doc: hiddenVariantsDoc
+  });
+  assert.equal(handledDigit, true);
+  assert.equal(k1.wasPrevented(), true);
+  assert.equal(k1.wasStopped(), true);
+  assert.deepEqual(calls, [{ decision: "approve", selected: "option-one" }]);
+
+  const kEsc = makeKeyEvent("Escape");
+  const handledEsc = m.handleAskUserPromptKeyDown({
+    event: kEsc.event,
+    method: "select",
+    parsedOptions,
+    submitAnswer: (decision, selected) => calls.push({ decision, selected }),
+    doc: hiddenVariantsDoc
+  });
+  assert.equal(handledEsc, true);
+  assert.equal(kEsc.wasPrevented(), true);
+  assert.deepEqual(calls[1], { decision: "deny", selected: undefined });
+
+  // 2) 当存在真实打开且可见的 [role="menu"] 或 [role="dialog"] 时，仍应阻塞 1..N 与 Esc
+  const visibleMenuDoc = {
+    querySelectorAll: () => [
+      closedRightMenu,
+      createOverlayEl({
+        attrs: { role: "menu", "data-state": "open", "aria-hidden": "false" },
+        rect: { width: 280, height: 220 }
+      })
+    ]
+  };
+  const blockedCalls = [];
+  const blockedK1 = makeKeyEvent("1");
+  assert.equal(
+    m.handleAskUserPromptKeyDown({
+      event: blockedK1.event,
+      method: "select",
+      parsedOptions,
+      submitAnswer: (decision, selected) => blockedCalls.push({ decision, selected }),
+      doc: visibleMenuDoc
+    }),
+    false
+  );
+  assert.equal(blockedK1.wasPrevented(), false);
+  assert.deepEqual(blockedCalls, []);
+
+  const visibleDialogDoc = {
+    querySelectorAll: () => [
+      createOverlayEl({
+        attrs: { role: "dialog" },
+        rect: { width: 480, height: 320 }
+      })
+    ]
+  };
+  const blockedEsc = makeKeyEvent("Escape");
+  assert.equal(
+    m.handleAskUserPromptKeyDown({
+      event: blockedEsc.event,
+      method: "select",
+      parsedOptions,
+      submitAnswer: (decision, selected) => blockedCalls.push({ decision, selected }),
+      doc: visibleDialogDoc
+    }),
+    false
+  );
+  assert.equal(blockedEsc.wasPrevented(), false);
+  assert.deepEqual(blockedCalls, []);
+
+  // 3) 直接校验 App.tsx 使用的 hasVisibleBlockingOverlay('[role="dialog"]') 过滤器
+  assert.equal(m.hasVisibleBlockingOverlay(hiddenVariantsDoc, '[role="dialog"]'), false);
+  assert.equal(m.hasVisibleBlockingOverlay(visibleDialogDoc, '[role="dialog"]'), true);
 });

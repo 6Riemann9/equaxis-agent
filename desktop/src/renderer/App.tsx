@@ -12,6 +12,7 @@ import {
   readSessionSortBy
 } from "./lib/session-order";
 import { isSwarmWorkerSession } from "./lib/swarm-sessions";
+import { hasVisibleBlockingOverlay } from "./lib/useFocusTrap";
 import { TopNavBar } from "./components/TopNavBar";
 import { useWindowBootstrap } from "./hooks/useWindowBootstrap";
 import { useDesktopStore } from "./store/useDesktopStore";
@@ -259,7 +260,7 @@ export const App: React.FC = () => {
       if (
         !state.settingsOpen &&
         typeof document !== "undefined" &&
-        document.querySelector('[role="dialog"]')
+        hasVisibleBlockingOverlay(document, '[role="dialog"]')
       ) {
         return;
       }
