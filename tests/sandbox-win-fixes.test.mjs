@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
 import { createManagedStreamDecoder } from "../packages/sandbox/spawn-managed.mjs";
 import {
+  buildWindowsSandboxBashToolMetadata,
   classifySandboxDenial,
   createNetworkFilterProxy,
   createSandboxSession,
@@ -593,3 +594,47 @@ test(
     assert.equal(fullStream.includes("λ"), false, `got λ in stream: ${fullStream}`);
   }
 );
+
+test("buildWindowsSandboxBashToolMetadata 为 Windows os-sandbox 前置注入 PowerShell 语法提示并保持非受限场景不变", () => {
+  const baseDef = {
+    description: "Execute a bash command in the current working directory.",
+    promptSnippet: "Execute bash commands (ls, grep, find, etc.)",
+    promptGuidelines: ["Inspect PI_* env vars if needed."]
+  };
+
+  const winPs5 = buildWindowsSandboxBashToolMetadata(baseDef, {
+    platform: "win32",
+    sandboxEnabled: true,
+    defaultTier: "os-sandbox",
+    shellKind: "powershell"
+  });
+  assert.match(String(winPs5.description), /Windows PowerShell 5\.1/);
+  assert.match(String(winPs5.description), /&&/);
+  assert.match(String(winPs5.description), /\/dev\/null/);
+  assert.match(String(winPs5.promptSnippet), /Windows PowerShell 5\.1/);
+  assert.ok(
+    Array.isArray(winPs5.promptGuidelines) &&
+      winPs5.promptGuidelines.length === 2 &&
+      /Windows PowerShell 5\.1/.test(winPs5.promptGuidelines[1])
+  );
+
+  const winPwsh = buildWindowsSandboxBashToolMetadata(baseDef, {
+    platform: "win32",
+    sandboxEnabled: true,
+    defaultTier: "os-sandbox",
+    shellKind: "pwsh"
+  });
+  assert.match(String(winPwsh.description), /PowerShell 7 \(pwsh\)/);
+  assert.match(String(winPwsh.promptSnippet), /PowerShell 7/);
+
+  for (const unchangedOpts of [
+    { platform: "linux", sandboxEnabled: true, defaultTier: "os-sandbox" },
+    { platform: "win32", sandboxEnabled: true, defaultTier: "host" },
+    { platform: "win32", sandboxEnabled: false, defaultTier: "os-sandbox" }
+  ]) {
+    const unchanged = buildWindowsSandboxBashToolMetadata(baseDef, unchangedOpts);
+    assert.equal(unchanged.description, baseDef.description);
+    assert.equal(unchanged.promptSnippet, baseDef.promptSnippet);
+    assert.deepEqual(unchanged.promptGuidelines, baseDef.promptGuidelines);
+  }
+});

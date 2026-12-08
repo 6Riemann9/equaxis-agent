@@ -99,9 +99,10 @@ export function useChatFindController(options: {
   messages: readonly ChatMessage[];
   paneRootRef: React.RefObject<HTMLElement | null>;
   virtualizer: VirtualizerScrollLike;
+  resolveScrollIndex?: (messageIndex: number, messageId: string) => number;
   onBeforeProgrammaticScroll?: () => void;
 }) {
-  const { scopeId, isPrimaryPane, sessionId, messages, paneRootRef, virtualizer, onBeforeProgrammaticScroll } = options;
+  const { scopeId, isPrimaryPane, sessionId, messages, paneRootRef, virtualizer, resolveScrollIndex, onBeforeProgrammaticScroll } = options;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [hitIndex, setHitIndex] = useState(0);
@@ -122,9 +123,12 @@ export function useChatFindController(options: {
     (hit: ChatFindHit | undefined) => {
       if (!hit) return;
       onBeforeProgrammaticScroll?.();
-      virtualizer.scrollToIndex(hit.messageIndex, { align: "center" });
+      const targetIndex = resolveScrollIndex
+        ? resolveScrollIndex(hit.messageIndex, hit.messageId)
+        : hit.messageIndex;
+      virtualizer.scrollToIndex(targetIndex, { align: "center" });
     },
-    [onBeforeProgrammaticScroll, virtualizer]
+    [onBeforeProgrammaticScroll, resolveScrollIndex, virtualizer]
   );
 
   const handleQueryChange = useCallback(

@@ -53,24 +53,112 @@ export function resolveUserSettingsFilePath(
   return path.join(path.resolve(homeDir), ".pi", "agent", "settings.json");
 }
 
+function sameFsPath(a: string, b: string): boolean {
+  const pa = path.resolve(a);
+  const pb = path.resolve(b);
+  return process.platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+}
+
+export interface EquaxisMagpieConfig {
+  file: string;
+  providerId: string;
+  defaultModel: string;
+  defaultThinkingLevel: string | null;
+  baseUrl: string;
+  apiKey: string;
+  api: string;
+  models: unknown[];
+}
+
 /**
- * 读取生效中的默认主模型：优先项目 `.pi/settings.json`，缺失或字段不完整时回退全局用户配置。
+ * 解析 Equaxis 独立 Magpie 配置文件路径（默认 `<homeDir>/.equaxis/magpie.json`）。
+ * 若 `PI_CODING_AGENT_DIR` 指向非默认隔离目录且未显式传入 `EQUAXIS_MAGPIE_CONFIG`，返回 `null`。
+ */
+export function resolveEquaxisMagpieConfigPath(
+  homeDir: string = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env
+): string | null {
+  const override = typeof env?.EQUAXIS_MAGPIE_CONFIG === "string" ? env.EQUAXIS_MAGPIE_CONFIG.trim() : "";
+  if (override) {
+    return path.resolve(override);
+  }
+  const resolvedHome = path.resolve(homeDir);
+  const defaultAgentDir = path.join(resolvedHome, ".pi", "agent");
+  const customAgentDir =
+    typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  if (customAgentDir && !sameFsPath(customAgentDir, defaultAgentDir)) {
+    return null;
+  }
+  return path.join(resolvedHome, ".equaxis", "magpie.json");
+}
+
+/**
+ * 读取激活态 `~/.equaxis/magpie.json`（仅当 `baseUrl` 与 `apiKey` 均非空时生效）。
+ */
+export function readEquaxisMagpieConfig(
+  homeDir: string = os.homedir(),
+  env: NodeJS.ProcessEnv = process.env
+): EquaxisMagpieConfig | null {
+  const filePath = resolveEquaxisMagpieConfigPath(homeDir, env);
+  if (!filePath) return null;
+  const parsed = readJsonObjectSafe(filePath);
+  if (!parsed.exists || parsed.error) return null;
+  const data = parsed.data;
+  const baseUrl = typeof data.baseUrl === "string" ? data.baseUrl.trim() : "";
+  const apiKey = typeof data.apiKey === "string" ? data.apiKey.trim() : "";
+  if (!baseUrl || !apiKey) return null;
+  const providerId =
+    typeof data.defaultProvider === "string" && data.defaultProvider.trim()
+      ? data.defaultProvider.trim()
+      : "magpie";
+  const defaultModel = typeof data.defaultModel === "string" ? data.defaultModel.trim() : "";
+  const defaultThinkingLevel =
+    typeof data.defaultThinkingLevel === "string" && data.defaultThinkingLevel.trim()
+      ? data.defaultThinkingLevel.trim()
+      : null;
+  const api = typeof data.api === "string" && data.api.trim() ? data.api.trim() : "openai-completions";
+  const models = Array.isArray(data.models) ? data.models : [];
+  return {
+    file: filePath,
+    providerId,
+    defaultModel,
+    defaultThinkingLevel,
+    baseUrl,
+    apiKey,
+    api,
+    models
+  };
+}
+
+/**
+ * 读取生效中的默认主模型：优先项目 `.pi/settings.json`，其次激活态 `~/.equaxis/magpie.json`，最后回退全局用户配置。
  */
 export function readDefaultMainModel(
   cwd?: string,
   homeDir: string = os.homedir(),
   env: NodeJS.ProcessEnv = process.env
 ): { provider: string; id: string } | null {
-  const candidates: string[] = [];
   if (cwd && cwd.trim()) {
-    candidates.push(path.join(path.resolve(cwd), ".pi", "settings.json"));
+    const parsed = readJsonObjectSafe(path.join(path.resolve(cwd), ".pi", "settings.json"));
+    if (parsed.exists && !parsed.error) {
+      const settings = parsed.data;
+      const provider =
+        typeof settings.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
+      const id = typeof settings.defaultModel === "string" ? settings.defaultModel.trim() : "";
+      if (provider && id) {
+        return { provider, id };
+      }
+    }
   }
-  candidates.push(resolveUserSettingsFilePath(homeDir, env));
 
-  for (const filePath of candidates) {
-    const parsed = readJsonObjectSafe(filePath);
-    if (!parsed.exists || parsed.error) continue;
-    const settings = parsed.data;
+  const magpie = readEquaxisMagpieConfig(homeDir, env);
+  if (magpie && magpie.defaultModel) {
+    return { provider: magpie.providerId, id: magpie.defaultModel };
+  }
+
+  const userParsed = readJsonObjectSafe(resolveUserSettingsFilePath(homeDir, env));
+  if (userParsed.exists && !userParsed.error) {
+    const settings = userParsed.data;
     const provider =
       typeof settings.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
     const id = typeof settings.defaultModel === "string" ? settings.defaultModel.trim() : "";

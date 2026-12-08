@@ -70,7 +70,8 @@ async function loadRendererBundle() {
             'export { ChatApprovalsBar } from "./src/renderer/components/ChatApprovalsBar.tsx";',
             'export { AgentActivityBar } from "./src/renderer/components/AgentActivityBar.tsx";',
             'export { ChatModeView, ChatMessageItem } from "./src/renderer/components/ChatModeView.tsx";',
-            'export { MessageRow } from "./src/renderer/components/ChatThreadPane.tsx";'
+            'export { MessageRow } from "./src/renderer/components/ChatThreadPane.tsx";',
+            'export { groupMessagesIntoTurnItems, buildMessageIndexToDisplayIndex } from "./src/renderer/lib/chat-turn-groups.ts";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -758,6 +759,20 @@ test("BUG-004: 审批记录中文 i18n、命令行去重、锚定在工具执行
     localizeApprovalReason(parsedBlockedAcp?.reason, "en"),
     "Blocked ACP permission request in plan mode"
   );
+  const planGuardReason =
+    "Plan Mode read-only guard blocked non-read-only bash command (command not in the safe allowlist)";
+  assert.equal(
+    localizeApprovalReason(planGuardReason, "zh"),
+    "Plan Mode 只读护栏已阻断非只读 bash 命令：不在安全命令白名单中"
+  );
+  assert.equal(localizeApprovalReason(planGuardReason, "en"), planGuardReason);
+  const dontAskReason =
+    "Don't Ask mode rejected interactive-approval operation: command not in the safe allowlist";
+  assert.equal(
+    localizeApprovalReason(dontAskReason, "zh"),
+    "Don't Ask 模式已自动拒绝需审批操作：不在安全命令白名单中"
+  );
+  assert.equal(localizeApprovalReason(dontAskReason, "en"), dontAskReason);
 
   // 验证中文界面下 system_notice(blocked_mode) 挂靠 SharedToolCard 后展示中文化拦截原因
   useDesktopStore.setState({ locale: "zh" });
@@ -818,4 +833,278 @@ test("BUG-004: 审批记录中文 i18n、命令行去重、锚定在工具执行
   } finally {
     useDesktopStore.setState({ locale: prevLocale });
   }
+});
+
+test("AssistantTurnWorkFold：多步过程出答案后自动融合折叠为「已运行 X 秒」，待审批与搜索自动展开", async () => {
+  const {
+    useDesktopStore,
+    groupMessagesIntoTurnItems,
+    buildMessageIndexToDisplayIndex,
+    ChatMessageItem,
+    MessageRow
+  } = await loadRendererBundle();
+
+  const userMsg = { id: "u-turn-1", role: "user", text: "Check math module", timestamp: 9_000 };
+  const a1 = {
+    id: "a-step-1",
+    role: "assistant",
+    thinking: "Inspect math exports first",
+    text: "I'll read src/math.mjs first.",
+    tools: [
+      {
+        id: "tool-1",
+        name: "read",
+        argsSummary: "src/math.mjs",
+        output: "HIDDEN_READ_OUTPUT_MARKER",
+        status: "done",
+        durationMs: 200
+      }
+    ],
+    timestamp: 10_000,
+    modelLabel: "deepworks/DeepSeek-V4.1-Flash"
+  };
+  const a2 = {
+    id: "a-step-2",
+    role: "assistant",
+    text: "Running npm test to confirm:",
+    tools: [
+      {
+        id: "tool-2",
+        name: "bash",
+        argsSummary: "npm test",
+        output: "HIDDEN_BASH_OUTPUT_MARKER",
+        status: "done",
+        durationMs: 300
+      }
+    ],
+    timestamp: 18_000
+  };
+  const a3 = {
+    id: "a-step-final",
+    role: "assistant",
+    thinking: "All checks green, summarize clearly",
+    text: "Final concise answer: all checks green.",
+    timestamp: 25_000
+  };
+
+  const displayItems = groupMessagesIntoTurnItems([userMsg, a1, a2, a3]);
+  assert.equal(displayItems.length, 2);
+  assert.equal(displayItems[0].kind, "message");
+  assert.equal(displayItems[1].kind, "assistant_turn");
+
+  const group = displayItems[1].group;
+  assert.equal(group.elapsedMs, 15_000);
+  assert.equal(group.processSteps.length, 3);
+  assert.equal(group.toolCount, 2);
+  assert.equal(group.finalMessage?.id, "a-step-final");
+
+  const indexMap = buildMessageIndexToDisplayIndex(displayItems);
+  assert.equal(indexMap.get(0), 0);
+  assert.equal(indexMap.get(1), 1);
+  assert.equal(indexMap.get(2), 1);
+  assert.equal(indexMap.get(3), 1);
+
+  const prevLocale = useDesktopStore.getState().locale;
+  useDesktopStore.setState({ locale: "zh" });
+  try {
+    const noop = () => {};
+    const threadHtml = renderToStaticMarkup(
+      React.createElement(MessageRow, {
+        message: group.lastMessage,
+        turnGroup: group,
+        verbosity: "normal",
+        widthClass: "max-w-3xl",
+        defaultView: "normal",
+        userAvatar: "",
+        onExecuteAuto: noop,
+        onExecuteStep: noop,
+        onExecuteSwarm: noop,
+        onRefinePlan: noop
+      })
+    );
+    const chatHtml = renderToStaticMarkup(
+      React.createElement(ChatMessageItem, {
+        message: group.lastMessage,
+        turnGroup: group,
+        locale: "zh",
+        widthClass: "max-w-3xl",
+        defaultView: "normal",
+        verbosity: "normal",
+        userAvatar: "",
+        onExecuteAuto: noop,
+        onExecuteStep: noop,
+        onRefinePlan: noop
+      })
+    );
+
+    for (const html of [threadHtml, chatHtml]) {
+      assert.ok(html.includes('data-testid="assistant-work-fold-toggle"'));
+      const toggleHtml = html.match(/data-testid="assistant-work-fold-toggle"[\s\S]*?<\/button>/)?.[0] ?? "";
+      assert.ok(toggleHtml.includes("-rotate-90"), "collapsed work fold chevron should point right (-rotate-90)");
+      assert.equal(
+        /(?:^|[\s"])rotate-90(?:[\s"]|$)/.test(toggleHtml),
+        false,
+        "collapsed work fold chevron should not rotate left"
+      );
+      assert.ok(html.includes("已运行 15 秒"));
+      assert.ok(html.includes("Final concise answer: all checks green."));
+      assert.equal(html.includes('data-testid="assistant-work-fold-body"'), false);
+      assert.equal(html.includes("HIDDEN_READ_OUTPUT_MARKER"), false);
+      assert.equal(html.includes("HIDDEN_BASH_OUTPUT_MARKER"), false);
+      assert.equal(html.split(">Equaxis<").length - 1, 1, "merged turn should show Equaxis header once");
+    }
+
+    // 待审批或页内搜索命中中间步骤时必须自动展开过程面板
+    const pendingItems = groupMessagesIntoTurnItems([
+      userMsg,
+      a1,
+      {
+        ...a2,
+        tools: [
+          {
+            ...a2.tools[0],
+            status: "running",
+            approval: { risk: "high", reason: "Run shell", status: "pending" }
+          }
+        ]
+      }
+    ]);
+    assert.equal(pendingItems[1].kind, "assistant_turn");
+    const pendingHtml = renderToStaticMarkup(
+      React.createElement(MessageRow, {
+        message: pendingItems[1].group.lastMessage,
+        turnGroup: pendingItems[1].group,
+        verbosity: "normal",
+        widthClass: "max-w-3xl",
+        defaultView: "normal",
+        userAvatar: "",
+        onExecuteAuto: noop,
+        onExecuteStep: noop,
+        onExecuteSwarm: noop,
+        onRefinePlan: noop
+      })
+    );
+    assert.ok(pendingHtml.includes('data-testid="assistant-work-fold-body"'));
+    assert.ok(pendingHtml.includes("npm test"));
+    const pendingToggleHtml =
+      pendingHtml.match(/data-testid="assistant-work-fold-toggle"[\s\S]*?<\/button>/)?.[0] ?? "";
+    assert.equal(pendingToggleHtml.includes("rotate-90"), false, "expanded work fold chevron should point down");
+
+    const searchExpandedHtml = renderToStaticMarkup(
+      React.createElement(ChatMessageItem, {
+        message: group.lastMessage,
+        turnGroup: group,
+        locale: "zh",
+        widthClass: "max-w-3xl",
+        defaultView: "normal",
+        verbosity: "normal",
+        userAvatar: "",
+        highlightQuery: "math.mjs",
+        activeHitMessageId: a1.id,
+        activeFindSection: "text",
+        onExecuteAuto: noop,
+        onExecuteStep: noop,
+        onRefinePlan: noop
+      })
+    );
+    assert.ok(searchExpandedHtml.includes('data-testid="assistant-work-fold-body"'));
+    const searchToggleHtml =
+      searchExpandedHtml.match(/data-testid="assistant-work-fold-toggle"[\s\S]*?<\/button>/)?.[0] ?? "";
+    assert.equal(searchToggleHtml.includes("rotate-90"), false, "search-expanded work fold chevron should point down");
+    assert.ok(searchExpandedHtml.includes("chat-find-highlight"));
+    assert.ok(searchExpandedHtml.includes("math.mjs"));
+  } finally {
+    useDesktopStore.setState({ locale: prevLocale });
+  }
+});
+
+test("单条助手消息渲染顺序：thinking 优先于过渡文案，过渡文案优先于工具卡片", async () => {
+  const { useDesktopStore, ChatMessageItem, MessageRow } = await loadRendererBundle();
+  const prevLocale = useDesktopStore.getState().locale;
+  useDesktopStore.setState({ locale: "zh" });
+  try {
+    const singleMsg = {
+      id: "single-order-1",
+      role: "assistant",
+      thinking: "UNIQUE_THINKING_MARKER",
+      text: "UNIQUE_TRANSITION_TEXT_BEFORE_TOOL",
+      tools: [
+        {
+          id: "t-ord-1",
+          name: "read",
+          argsSummary: "UNIQUE_TOOL_SUMMARY_AFTER_TEXT",
+          status: "done"
+        }
+      ],
+      timestamp: 1_000
+    };
+    const noop = () => {};
+    const threadHtml = renderToStaticMarkup(
+      React.createElement(MessageRow, {
+        message: singleMsg,
+        verbosity: "normal",
+        widthClass: "max-w-3xl",
+        defaultView: "thinking",
+        userAvatar: "",
+        onExecuteAuto: noop,
+        onExecuteStep: noop,
+        onExecuteSwarm: noop,
+        onRefinePlan: noop
+      })
+    );
+    const chatHtml = renderToStaticMarkup(
+      React.createElement(ChatMessageItem, {
+        message: singleMsg,
+        locale: "zh",
+        widthClass: "max-w-3xl",
+        defaultView: "thinking",
+        verbosity: "normal",
+        userAvatar: "",
+        onExecuteAuto: noop,
+        onExecuteStep: noop,
+        onRefinePlan: noop
+      })
+    );
+
+    for (const html of [threadHtml, chatHtml]) {
+      const idxThinking = html.indexOf("UNIQUE_THINKING_MARKER");
+      const idxText = html.indexOf("UNIQUE_TRANSITION_TEXT_BEFORE_TOOL");
+      const idxTool = html.indexOf("UNIQUE_TOOL_SUMMARY_AFTER_TEXT");
+      assert.ok(idxThinking !== -1 && idxText !== -1 && idxTool !== -1);
+      assert.ok(idxThinking < idxText, "thinking must appear before transition text");
+      assert.ok(idxText < idxTool, "transition text must appear before tool cards");
+    }
+  } finally {
+    useDesktopStore.setState({ locale: prevLocale });
+  }
+});
+
+test("SharedToolCard 折叠态箭头朝右、展开态箭头朝下且不残留 rotate-90", async () => {
+  const { SharedToolCard } = await loadRendererBundle();
+  const baseTool = {
+    id: "t-chev-1",
+    name: "bash",
+    argsSummary: "git status --porcelain",
+    status: "done",
+    output: "M src/a.ts"
+  };
+
+  const collapsedHtml = renderToStaticMarkup(
+    React.createElement(SharedToolCard, {
+      tool: baseTool,
+      verbosity: "normal"
+    })
+  );
+  const collapsedBtn = collapsedHtml.match(/<button[\s\S]*?<\/button>/)?.[0] ?? "";
+  assert.ok(collapsedBtn.includes("-rotate-90"), "collapsed SharedToolCard chevron should point right (-rotate-90)");
+  assert.equal(/(?:^|[\s"])rotate-90(?:[\s"]|$)/.test(collapsedBtn), false);
+
+  const expandedHtml = renderToStaticMarkup(
+    React.createElement(SharedToolCard, {
+      tool: { ...baseTool, status: "error" },
+      verbosity: "normal"
+    })
+  );
+  const expandedBtn = expandedHtml.match(/<button[\s\S]*?<\/button>/)?.[0] ?? "";
+  assert.equal(expandedBtn.includes("rotate-90"), false, "expanded SharedToolCard chevron should point down (no rotate-90)");
 });

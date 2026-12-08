@@ -17,7 +17,7 @@ import { resolveSupportedThinkingLevels } from "../shared/thinking-levels.js";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
-import { readDefaultMainModel, resolveUserSettingsFilePath } from "./project-model-guard.js";
+import { readDefaultMainModel, readEquaxisMagpieConfig, resolveUserSettingsFilePath } from "./project-model-guard.js";
 import {
   decodeAuthEntryApiKey,
   encodeEncryptedApiKeyEntry,
@@ -139,7 +139,7 @@ type CatalogModelEntry = { name?: string | null; reasoning?: boolean; thinkingLe
 
 interface ModelSlotsModule {
   loadBuiltinCatalog: () => Map<string, Map<string, CatalogModelEntry>>;
-  loadModelCatalog: (homeDir?: string) => Map<string, Map<string, CatalogModelEntry>>;
+  loadModelCatalog: (homeDir?: string, env?: NodeJS.ProcessEnv) => Map<string, Map<string, CatalogModelEntry>>;
   resolveUserPiSettingsPath?: (homeDir?: string, env?: NodeJS.ProcessEnv) => string;
   listModelSlots: (args: {
     effective: Record<string, unknown>;
@@ -605,11 +605,11 @@ function buildUserModelDescriptor(
 }
 
 /**
- * 读取 `~/.pi/agent/models.json` 中已定义的服务商模型列表，供 `AgentBridge.modelsList` 实时合并使用。
+ * 读取 `~/.pi/agent/models.json` 与 `~/.equaxis/magpie.json` 中已定义的服务商模型列表，供 `AgentBridge.modelsList` 实时合并使用。
  */
 export function readUserDefinedModels(homeDir: string = os.homedir()): ModelDescriptor[] {
   const modelsDoc = readUserModelsDoc(path.join(path.resolve(homeDir), ".pi", "agent", "models.json"));
-  const descriptors: ModelDescriptor[] = [];
+  let descriptors: ModelDescriptor[] = [];
   for (const [provider, entry] of Object.entries(modelsDoc.providers)) {
     const providerApi = typeof entry?.api === "string" && entry.api.trim() ? entry.api.trim() : undefined;
     if (!Array.isArray(entry?.models)) continue;
@@ -618,12 +618,24 @@ export function readUserDefinedModels(homeDir: string = os.homedir()): ModelDesc
       if (desc) descriptors.push(desc);
     }
   }
+  const magpieConfig = readEquaxisMagpieConfig(homeDir);
+  if (magpieConfig && magpieConfig.models.length > 0) {
+    const magpieDescriptors: ModelDescriptor[] = [];
+    for (const item of magpieConfig.models) {
+      const desc = buildUserModelDescriptor(magpieConfig.providerId, item, magpieConfig.api);
+      if (desc) magpieDescriptors.push(desc);
+    }
+    if (magpieDescriptors.length > 0) {
+      descriptors = descriptors.filter((item) => item.provider !== magpieConfig.providerId);
+      descriptors.push(...magpieDescriptors);
+    }
+  }
   return descriptors;
 }
 
 /**
- * 读取当前环境与 `~/.pi/agent/` 中已完成配置的服务商 ID 集合（含自定义 `models.json`、
- * `auth.json` 有效凭据以及内置服务商对应的 API Key 环境变量）。
+ * 读取当前环境与 `~/.pi/agent/`、`~/.equaxis/magpie.json` 中已完成配置的服务商 ID 集合
+ *（含自定义 `models.json`、`auth.json` 有效凭据以及内置服务商对应的 API Key 环境变量）。
  */
 export function readConfiguredProviderIds(
   homeDir: string = os.homedir(),
@@ -639,6 +651,11 @@ export function readConfiguredProviderIds(
     if (id.trim()) {
       configured.add(id.trim());
     }
+  }
+
+  const magpieConfig = readEquaxisMagpieConfig(homeDir, env);
+  if (magpieConfig && PROVIDER_ID_RE.test(magpieConfig.providerId)) {
+    configured.add(magpieConfig.providerId);
   }
 
   for (const id of Object.keys(authDoc)) {
@@ -685,18 +702,40 @@ export async function getModelsConfigSnapshot(
 
   const builtinCatalog = slotsMod.loadBuiltinCatalog();
   const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
+  const magpieConfig = readEquaxisMagpieConfig(paths.homeDir, paths.env);
+  if (magpieConfig && PROVIDER_ID_RE.test(magpieConfig.providerId)) {
+    modelsDoc.providers[magpieConfig.providerId] = {
+      name: "Magpie",
+      baseUrl: magpieConfig.baseUrl,
+      apiKey: magpieConfig.apiKey,
+      api: magpieConfig.api,
+      models: magpieConfig.models
+    };
+  }
   const authDoc = readAuthDoc(paths.authJsonPath);
-  // 同时读取项目级与用户级 settings.json，按「项目显式配置优先、用户级兜底」保证变更后快照立即可见
+  // 同时读取项目级、独立 ~/.equaxis/magpie.json 与用户级 settings.json，按「项目显式配置优先、Magpie 次之、用户级兜底」保证变更后快照立即可见
   const projectPiSettings = readJsonObjectSafe(paths.projectSettingsPath) ?? {};
+  const equaxisMagpieSettings: Record<string, unknown> =
+    magpieConfig && magpieConfig.defaultModel
+      ? {
+          defaultProvider: magpieConfig.providerId,
+          defaultModel: magpieConfig.defaultModel,
+          ...(magpieConfig.defaultThinkingLevel
+            ? { defaultThinkingLevel: magpieConfig.defaultThinkingLevel }
+            : {})
+        }
+      : {};
   const userPiSettingsPath = slotsMod.resolveUserPiSettingsPath
     ? slotsMod.resolveUserPiSettingsPath(paths.homeDir, paths.env)
     : paths.userSettingsPath;
   const userPiSettings = readJsonObjectSafe(userPiSettingsPath) ?? {};
   const piSettings = hasExplicitMainSettings(projectPiSettings)
     ? projectPiSettings
-    : hasExplicitMainSettings(userPiSettings)
-      ? userPiSettings
-      : projectPiSettings;
+    : hasExplicitMainSettings(equaxisMagpieSettings)
+      ? equaxisMagpieSettings
+      : hasExplicitMainSettings(userPiSettings)
+        ? userPiSettings
+        : projectPiSettings;
   const layers = equaxisConfigMod.loadEquaxisConfigLayers(path.resolve(cwd), {
     globalConfigPath: paths.globalEquaxisConfigPath
   });
@@ -815,7 +854,7 @@ export async function getModelsConfigSnapshot(
     cwd: path.resolve(cwd),
     homeDir: paths.homeDir,
     env: paths.env,
-    catalog: slotsMod.loadModelCatalog(paths.homeDir)
+    catalog: slotsMod.loadModelCatalog(paths.homeDir, paths.env)
   });
 
   const slots: ModelSlotSummary[] = rawSlots.map((slot) => ({

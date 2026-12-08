@@ -69,11 +69,17 @@ export function recordL1GateDecision({ projectRoot, traceDir, toolCallId, toolNa
   }
 }
 
-export function writeWebApprovalRequest(projectRoot, cfg, requestId, toolName, summary, reason) {
+export function writeWebApprovalRequest(projectRoot, cfg, requestId, toolName, summary, reason, risk) {
   const web = cfg.approval?.webQueue;
   if (!web?.enabled) return null;
   try {
-    return persistApprovalRequest(projectRoot, cfg.traceDir, { requestId, toolName, summary, reason });
+    return persistApprovalRequest(projectRoot, cfg.traceDir, {
+      requestId,
+      toolName,
+      summary,
+      reason,
+      ...(risk ? { risk } : {})
+    });
   } catch {
     return null;
   }
@@ -222,7 +228,15 @@ export async function requestToolApproval({
 
   let webRequestId = null;
   try {
-    webRequestId = writeWebApprovalRequest(projectRoot, config, event.toolCallId, event.toolName, summary, classification.reason);
+    webRequestId = writeWebApprovalRequest(
+      projectRoot,
+      config,
+      event.toolCallId,
+      event.toolName,
+      summary,
+      classification.reason,
+      classification.risk
+    );
   } catch (error) {
     emitApproval("approval_queue_write_failed", {
       level: "warn",
@@ -239,6 +253,20 @@ export async function requestToolApproval({
   let rephrase = false;
   let resolvedOutcome = null;
   let resolvedReason = "";
+  let webDecisionSynced = false;
+  const ensureWebDecisionSynced = (decisionValue) => {
+    if (!webRequestId || webDecisionSynced) return;
+    webDecisionSynced = true;
+    syncWebApprovalDecisionSafe({
+      projectRoot,
+      config,
+      ctx,
+      toolCallId: event.toolCallId,
+      decision: decisionValue,
+      trace,
+      parentSpanId: approvalSpanId
+    });
+  };
 
   if (state.batchApprovedTurn && config.approval?.batchPerTurn) {
     approved = true;
@@ -348,6 +376,7 @@ export async function requestToolApproval({
       webController.abort();
       if (raceOutcome.source === "web") {
         controller.abort();
+        webDecisionSynced = true;
         approved = raceOutcome.value === "approve";
         resolvedOutcome = approved ? "approved" : "denied";
         resolvedReason = approved ? "Approved via web queue" : "Denied via web queue";
@@ -423,6 +452,7 @@ export async function requestToolApproval({
       if (timeoutTimer) clearTimeout(timeoutTimer);
       ctx.signal?.removeEventListener?.("abort", forwardAbort);
       if (resolvedOutcome) {
+        ensureWebDecisionSynced(approved ? "approve" : "deny");
         try {
           const resolvedEvent = createApprovalResolvedEvent({
             approvalId: event.toolCallId,
@@ -451,17 +481,7 @@ export async function requestToolApproval({
     }
 
     if (rephrase) {
-      if (webRequestId) {
-        syncWebApprovalDecisionSafe({
-          projectRoot,
-          config,
-          ctx,
-          toolCallId: event.toolCallId,
-          decision: "deny",
-          trace,
-          parentSpanId: approvalSpanId
-        });
-      }
+      ensureWebDecisionSynced("deny");
       return rejectBlockedCall({
         eventName: "approval_denied_rephrase",
         outcome: "denied",
@@ -482,6 +502,7 @@ export async function requestToolApproval({
     const webTimeout = resolveApprovalTimeoutMs(config, { preferWebQueue: true });
     const webDecision = await waitForWebApproval(projectRoot, config, event.toolCallId, ctx.signal);
     if (webDecision === null) {
+      ensureWebDecisionSynced("deny");
       const isAborted = Boolean(ctx.signal?.aborted);
       return rejectBlockedCall({
         eventName: isAborted ? "approval_cancelled" : "tool_blocked",
@@ -492,22 +513,13 @@ export async function requestToolApproval({
           : "Reliability Harness: high-risk action blocked; no web approval decision arrived in time"
       });
     }
+    webDecisionSynced = true;
     approved = webDecision === "approve";
     resolvedOutcome = approved ? "approved" : "denied";
     resolvedReason = approved ? "Approved via web queue" : "Denied via web queue";
   }
 
-  if (webRequestId) {
-    syncWebApprovalDecisionSafe({
-      projectRoot,
-      config,
-      ctx,
-      toolCallId: event.toolCallId,
-      decision: approved ? "approve" : "deny",
-      trace,
-      parentSpanId: approvalSpanId
-    });
-  }
+  ensureWebDecisionSynced(approved ? "approve" : "deny");
 
   if (!approved) {
     if (resolvedOutcome === "timeout") {

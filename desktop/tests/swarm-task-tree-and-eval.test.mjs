@@ -251,6 +251,7 @@ test("SwarmTaskTreeView 与 SwarmOverviewPane: SSR 渲染树形/时间线模式�
   assert.match(treeHtml, /data-testid="swarm-task-tree-view"/);
   assert.match(treeHtml, /data-testid="swarm-tree-node-todo:t1"/);
   assert.match(treeHtml, /data-testid="swarm-jump-worker-todo:t1"/);
+  assert.match(treeHtml, /flex max-w-full flex-wrap items-center gap-1\.5/);
   assert.match(treeHtml, /33\.3%/);
 
   const timelineHtml = renderToStaticMarkup(

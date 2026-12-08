@@ -468,8 +468,8 @@ export const SharedToolCard: React.FC<{
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
           <NerdChevronIcon
-            direction="right"
-            className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-150 ${expanded ? "rotate-90" : ""}`}
+            direction={expanded ? "down" : "right"}
+            className="h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-150"
           />
           {tool.status === "running" ? (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--status-ok)]" />

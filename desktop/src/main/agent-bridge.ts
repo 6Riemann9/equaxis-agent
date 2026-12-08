@@ -301,6 +301,9 @@ export class AgentBridge {
       getOrCreateHubClient: () => this.getOrCreateHubClient(),
       nowMs: () => this.nowImpl(),
       isSessionProtected: (sessionId) => this.isSessionProtected(sessionId),
+      onApprovalsCancelled: (cwd, approvalIds, reason) => {
+        void this.services.dismissQueuedApprovals(cwd, approvalIds, reason).catch(() => undefined);
+      },
       maxActiveRuntimes: this.maxActiveRuntimes,
       idleTtlMs: this.idleTtlMs
     };

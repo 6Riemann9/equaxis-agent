@@ -11,6 +11,7 @@ import {
 } from "../../../lib/permission-defaults";
 import { clearSessionQueueFromMap } from "../../../lib/prompt-queue";
 import { collectPanes, insertPane } from "../../../lib/split-layout";
+import { isSwarmWorkerSession } from "../../../lib/swarm-sessions";
 import { removeSessionAccess, touchSessionAccess } from "../../session-retention";
 import { persistPaneLayout } from "../layout-slice";
 import { commitSessionCacheUpdate, removeStreamingId } from "../session-cache-helpers";
@@ -380,6 +381,7 @@ export function createSessionCrudActions(deps: {
       const sEpoch = ++storeEpochs.sessionSelect;
       const shouldSwitchWorkspace = Boolean(
         !opts?.keepWorkspace &&
+          !isSwarmWorkerSession(session) &&
           session.cwd &&
           normalizeClientPath(session.cwd) !== normalizeClientPath(get().cwd)
       );

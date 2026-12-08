@@ -61,6 +61,7 @@ export interface RuntimeCoordinatorContext {
   getOrCreateHubClient: () => HubDaemonClient;
   nowMs: () => number;
   isSessionProtected: (sessionId: string) => boolean;
+  onApprovalsCancelled?: (cwd: string, approvalIds: readonly string[], reason: string) => void;
   maxActiveRuntimes: number;
   idleTtlMs: number;
 }
@@ -115,6 +116,7 @@ export async function stopRuntimeEntry(
     ctx.sessionFiles.set(runtime.sessionId, runtime.sessionFile);
   }
   const wasRunning = runtime.isRunning;
+  const pendingBeforeStop = runtime.backend.getPendingApprovals?.() ?? [];
   runtime.unsubscribeEvents();
   runtime.unsubscribeExit();
   runtime.isRunning = false;
@@ -122,6 +124,23 @@ export async function stopRuntimeEntry(
   try {
     await runtime.backend.stop({ terminateRemote });
   } finally {
+    if (pendingBeforeStop.length > 0) {
+      for (const item of pendingBeforeStop) {
+        ctx.emit({
+          sessionId: runtime.sessionId,
+          type: "approval_resolved",
+          id: item.id,
+          decision: "deny",
+          outcome: "cancelled",
+          reason: "Runtime stopped"
+        });
+      }
+      ctx.onApprovalsCancelled?.(
+        runtime.cwd,
+        pendingBeforeStop.map((item) => item.id),
+        "Runtime stopped"
+      );
+    }
     if (wasRunning) {
       ctx.emit({ sessionId: runtime.sessionId, type: "status", isRunning: false });
     }
@@ -355,6 +374,12 @@ async function createRuntimeInternal(
       runtime.currentModelLabel = ev.modelLabel;
     }
     ctx.emit(ev);
+    if (
+      ev.type === "approval_resolved" &&
+      (ev.outcome === "cancelled" || ev.outcome === "timeout")
+    ) {
+      ctx.onApprovalsCancelled?.(runtime.cwd, [ev.id], ev.reason || ev.outcome);
+    }
     if (ev.type === "status" && !ev.isRunning && runtime.pendingRestart) {
       schedulePendingRestartTeardown(ctx, runtime);
     }
@@ -363,9 +388,27 @@ async function createRuntimeInternal(
   runtime.unsubscribeExit =
     backend.onExit?.(() => {
       if (ctx.runtimes.get(params.sessionId) !== runtime) return;
+      const pendingOnExit = runtime.backend.getPendingApprovals?.() ?? [];
       runtime.unsubscribeEvents();
       runtime.unsubscribeExit();
       ctx.runtimes.delete(params.sessionId);
+      if (pendingOnExit.length > 0) {
+        for (const item of pendingOnExit) {
+          ctx.emit({
+            sessionId: params.sessionId,
+            type: "approval_resolved",
+            id: item.id,
+            decision: "deny",
+            outcome: "cancelled",
+            reason: "Agent process exited"
+          });
+        }
+        ctx.onApprovalsCancelled?.(
+          runtime.cwd,
+          pendingOnExit.map((item) => item.id),
+          "Agent process exited"
+        );
+      }
       if (runtime.isRunning) {
         runtime.isRunning = false;
         ctx.emit({ sessionId: params.sessionId, type: "status", isRunning: false });

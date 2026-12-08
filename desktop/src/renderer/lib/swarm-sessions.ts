@@ -139,11 +139,16 @@ export function findReturnMainSession(
   }
 
   const currentNormCwd = normalizeProjectPathKey(currentSession?.cwd || "");
+  const worktreeSuffixIdx = currentNormCwd.search(
+    /\/(?:\.pi\/runtime\/worktrees|\.worktrees|\.equaxis\/worktrees)(?:\/|$)/
+  );
+  const targetNormCwd =
+    worktreeSuffixIdx > 0 ? currentNormCwd.slice(0, worktreeSuffixIdx) : currentNormCwd;
   const sorted = [...normalSessions].sort((a, b) =>
     (b.updatedAt || "").localeCompare(a.updatedAt || "")
   );
-  if (currentNormCwd) {
-    const sameProject = sorted.find((s) => normalizeProjectPathKey(s.cwd || "") === currentNormCwd);
+  if (targetNormCwd) {
+    const sameProject = sorted.find((s) => normalizeProjectPathKey(s.cwd || "") === targetNormCwd);
     if (sameProject) return sameProject;
   }
   return sorted[0] ?? null;

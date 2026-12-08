@@ -222,6 +222,11 @@ export function computeRuntimeConfigSignature(params: {
   appendConfigFileToHash(hash, "user_pi_models", path.join(resolvedAgentDir, "models.json"));
   appendConfigFileToHash(
     hash,
+    "user_equaxis_magpie",
+    path.join(path.dirname(globalEquaxisPath), "magpie.json")
+  );
+  appendConfigFileToHash(
+    hash,
     "project_pi_auth",
     resolvedCwd ? path.join(resolvedCwd, ".pi", "auth.json") : undefined
   );

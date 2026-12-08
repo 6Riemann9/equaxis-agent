@@ -770,3 +770,134 @@ test("A12: plan & dontAsk do NOT kill non-approval ask-user select/confirm/input
     });
   }
 });
+
+test("approvalsList 保留文件队列 medium 风险且 liveDialogs 优先；切换模式/停机与中止不再遗留孤儿审批", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-m1-orphan-"));
+  const workspaceDir = path.join(tempDir, "ws");
+  const reqDir = path.join(workspaceDir, ".pi", "runtime", "approvals", "requests");
+  fs.mkdirSync(reqDir, { recursive: true });
+  t.after(async () => removeDirWithRetry(tempDir));
+
+  // 1) 文件队列孤儿/延迟条目必须保留真实 risk=medium 与 reason，不再硬编码为 high
+  fs.writeFileSync(
+    path.join(reqDir, "apr-med-orphan.json"),
+    JSON.stringify({
+      requestId: "apr-med-orphan",
+      toolName: "bash",
+      summary: "node src/slow-task.mjs 15",
+      reason: "command not in safe allowlist",
+      risk: "medium",
+      requestedAt: new Date().toISOString()
+    }),
+    "utf8"
+  );
+
+  const mockCliPath = path.join(tempDir, "mock-orphan-cli.mjs");
+  fs.writeFileSync(
+    mockCliPath,
+    `
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === "prompt") {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    if (String(msg.message ?? "").startsWith("/")) {
+      return;
+    }
+    process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      type: "extension_ui_request",
+      id: "st-med-live",
+      method: "setStatus",
+      statusKey: "equaxis.event",
+      statusText: "equaxis.event:v1:" + JSON.stringify({
+        version: 1,
+        kind: "approval.request",
+        approvalId: "apr-med-orphan",
+        toolCallId: "apr-med-orphan",
+        toolName: "bash",
+        risk: "medium",
+        reason: "live structured medium risk",
+        summary: "node src/slow-task.mjs 15",
+        allowHint: "Add slow-task rule",
+        rememberForSession: true
+      })
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      type: "extension_ui_request",
+      id: "req-med-live",
+      method: "select",
+      title: "[approval:apr-med-orphan] Medium-risk bash action",
+      message: "node src/slow-task.mjs 15",
+      options: ["Approve this call", "Approve for this session", "Deny this call"]
+    }) + "\\n");
+    return;
+  }
+  if (msg.type === "abort") {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "abort", success: true, data: {} }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+    return;
+  }
+  process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: msg.type, success: true, data: {} }) + "\\n");
+});
+    `.trim(),
+    "utf8"
+  );
+
+  const runtime = new DesktopRuntime({
+    desktopRoot,
+    repoRoot,
+    defaultCwd: workspaceDir,
+    uiStateFile: path.join(tempDir, "state", "ui-state.json"),
+    schedulesFile: path.join(tempDir, "state", "schedules.json"),
+    scheduleRunsFile: path.join(tempDir, "state", "runs.json"),
+    settingsFile: path.join(tempDir, "state", "settings.json"),
+    connectorPoliciesFile: path.join(tempDir, "state", "policies.json"),
+    projectsFile: path.join(tempDir, "state", "projects.json"),
+    scratchSessionsDir: path.join(tempDir, "state", "scratch-sessions"),
+    agentCliPath: mockCliPath,
+    autoStartScheduleRunner: false
+  });
+  t.after(() => runtime.dispose());
+
+  const services = new EquaxisServices({ repoRoot });
+  const initialQueued = await services.approvalsList(workspaceDir);
+  assert.equal(initialQueued.length, 1);
+  assert.equal(initialQueued[0].risk, "medium");
+  assert.equal(initialQueued[0].reason, "command not in safe allowlist");
+
+  const created = await runtime.invokeRpc("sessionsCreate", { cwd: workspaceDir, permissionMode: "default" });
+  const sid = created.session.id;
+  await runtime.invokeRpc("agentSend", {
+    sessionId: sid,
+    cwd: workspaceDir,
+    sessionFile: created.session.path,
+    message: "run slow task",
+    permissionMode: "default"
+  });
+
+  // 确认内存态 structured liveDialog 优先于文件队列（保留 allowHint / rememberForSession）
+  const liveItem = await waitForCondition(async () => {
+    const list = await runtime.invokeRpc("approvalsList", { cwd: workspaceDir });
+    return list.find((item) => item.id === "apr-med-orphan" && item.allowHint === "Add slow-task rule");
+  });
+  assert.ok(liveItem, "approvalsList should prefer liveDialogs metadata over raw queue file");
+  assert.equal(liveItem.risk, "medium");
+
+  // 2) 中止会话或停机时，不仅要消除内存挂起审批，还必须自动写入 decision 关闭文件队列孤儿条目
+  await runtime.invokeRpc("agentAbort", { sessionId: sid });
+  const afterAbortEmpty = await waitForCondition(async () => {
+    const list = await runtime.invokeRpc("approvalsList", { cwd: workspaceDir });
+    const bg = await runtime.invokeRpc("backgroundTasksSnapshot", { cwd: workspaceDir });
+    return list.length === 0 && bg.totalPendingApprovals === 0;
+  });
+  assert.equal(afterAbortEmpty, true, "abort must clear both live and queued orphan approvals");
+});

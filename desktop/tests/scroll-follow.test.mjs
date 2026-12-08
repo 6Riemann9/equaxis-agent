@@ -44,8 +44,9 @@ after(() => {
   }
 });
 
-test("computeDistanceFromBottom and isNearBottom handle normal, unoverflowed, and clamped metrics", async () => {
-  const { computeDistanceFromBottom, isNearBottom } = await loadScrollFollow();
+test("computeDistanceFromBottom, isNearBottom and canPauseAutoFollowOnUpwardWheel handle normal, unoverflowed, and clamped metrics", async () => {
+  const { computeDistanceFromBottom, isNearBottom, canPauseAutoFollowOnUpwardWheel } =
+    await loadScrollFollow();
 
   assert.equal(
     computeDistanceFromBottom({ scrollHeight: 1000, scrollTop: 776, clientHeight: 224 }),
@@ -67,6 +68,23 @@ test("computeDistanceFromBottom and isNearBottom handle normal, unoverflowed, an
   assert.equal(
     isNearBottom({ scrollHeight: 1000, scrollTop: 751, clientHeight: 224 }, 24),
     false
+  );
+
+  assert.equal(
+    canPauseAutoFollowOnUpwardWheel({ scrollHeight: 200, scrollTop: 0, clientHeight: 224 }, 48),
+    false
+  );
+  assert.equal(
+    canPauseAutoFollowOnUpwardWheel({ scrollHeight: 500, scrollTop: 0, clientHeight: 500 }, 48),
+    false
+  );
+  assert.equal(
+    canPauseAutoFollowOnUpwardWheel({ scrollHeight: 548, scrollTop: 0, clientHeight: 500 }, 48),
+    false
+  );
+  assert.equal(
+    canPauseAutoFollowOnUpwardWheel({ scrollHeight: 549, scrollTop: 49, clientHeight: 500 }, 48),
+    true
   );
 });
 
@@ -194,13 +212,17 @@ test("shiki sync cache and anti-bounce markdown/virtualizer guards hold", async 
   // 4. 虚拟列表稳定性：getItemKey、paddingStart/End 与不依赖 stickToBottom/showScrollBottom
   const threadSrc = readRenderer("ChatThreadPane.tsx");
   const chatModeSrc = readRenderer("ChatModeView.tsx");
-  assert.ok(threadSrc.includes("getItemKey: (index) => messages[index]?.id ?? index"));
+  assert.ok(threadSrc.includes("getItemKey: (index) => displayItems[index]?.id ?? index"));
   assert.ok(threadSrc.includes("paddingStart: 16") && threadSrc.includes("paddingEnd: 16"));
+  assert.ok(threadSrc.includes("canPauseAutoFollowOnUpwardWheel"));
+  assert.ok(threadSrc.includes("isNearBottom("));
   assert.ok(threadSrc.includes("React.memo("));
   assert.equal(threadSrc.includes("[messages, stickToBottom, virtualizer]"), false);
 
-  assert.ok(chatModeSrc.includes("getItemKey: (index) => messages[index]?.id ?? index"));
+  assert.ok(chatModeSrc.includes("getItemKey: (index) => displayItems[index]?.id ?? index"));
   assert.ok(chatModeSrc.includes("paddingStart: 32") && chatModeSrc.includes("paddingEnd: 32"));
+  assert.ok(chatModeSrc.includes("canPauseAutoFollowOnUpwardWheel"));
+  assert.ok(chatModeSrc.includes("isNearBottom("));
   assert.ok(chatModeSrc.includes("React.memo("));
   assert.equal(chatModeSrc.includes("[messages, showScrollBottom, virtualizer]"), false);
 });

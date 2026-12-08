@@ -69,6 +69,9 @@ interface MemoryPortModule {
 }
 
 interface ApprovalQueueModule {
+  approvalRoot: (projectRoot: string, traceDir?: string) => string;
+  approvalRequestPath: (root: string, requestId: string) => string;
+  approvalDecisionPath: (root: string, requestId: string) => string;
   listPendingApprovals: (
     projectRoot: string,
     traceDir?: string
@@ -77,15 +80,19 @@ interface ApprovalQueueModule {
     toolName: string;
     summary?: string;
     reason?: string;
+    risk?: string;
     requestedAt?: string;
   }>;
   writeApprovalDecision: (
     projectRoot: string,
     traceDir: string,
     requestId: string,
-    decision: "approve" | "deny"
+    decision: "approve" | "deny",
+    meta?: { note?: string } | null
   ) => string;
 }
+
+const VALID_APPROVAL_RISKS = new Set(["low", "medium", "high", "blocked"]);
 
 interface RuntimeProfilesModule {
   profileExtensionSelection: (
@@ -564,14 +571,50 @@ export class EquaxisServices {
     const traceDir = String(config?.reliability?.traceDir ?? ".pi/runtime");
     const mod = await importRepoModule<ApprovalQueueModule>("src/approval-queue.mjs", this.repoRoot);
     const pending = mod.listPendingApprovals(resolvedCwd, traceDir);
-    return pending.map((item) => ({
-      id: item.requestId,
-      toolName: item.toolName,
-      summary: item.summary ?? "",
-      risk: "high",
-      createdAt: item.requestedAt ?? new Date().toISOString(),
-      status: "pending"
-    }));
+    return pending.map((item) => {
+      const normalizedRisk = typeof item.risk === "string" ? item.risk.trim().toLowerCase() : "";
+      const risk = VALID_APPROVAL_RISKS.has(normalizedRisk) ? normalizedRisk : "high";
+      return {
+        id: item.requestId,
+        toolName: item.toolName,
+        summary: item.summary ?? "",
+        risk,
+        ...(item.reason ? { reason: item.reason } : {}),
+        createdAt: item.requestedAt ?? new Date().toISOString(),
+        status: "pending"
+      };
+    });
+  }
+
+  /** 将已取消/中止/退出子进程的挂起审批在文件队列中标记为拒绝，防止残留为孤儿待审批项 */
+  async dismissQueuedApprovals(
+    cwd: string,
+    approvalIds: readonly string[],
+    reason?: string
+  ): Promise<number> {
+    const uniqueIds = [
+      ...new Set(approvalIds.map((id) => String(id ?? "").trim()).filter(Boolean))
+    ];
+    if (!cwd || !cwd.trim() || uniqueIds.length === 0) return 0;
+    const resolvedCwd = path.resolve(cwd);
+    const config = await this.loadConfigSafe(resolvedCwd);
+    const traceDir = String(config?.reliability?.traceDir ?? ".pi/runtime");
+    const mod = await importRepoModule<ApprovalQueueModule>("src/approval-queue.mjs", this.repoRoot);
+    const root = mod.approvalRoot(resolvedCwd, traceDir);
+    let dismissed = 0;
+    const noteMeta = reason?.trim() ? { note: reason.trim() } : null;
+    for (const id of uniqueIds) {
+      const reqPath = mod.approvalRequestPath(root, id);
+      const decPath = mod.approvalDecisionPath(root, id);
+      if (fs.existsSync(reqPath) && !fs.existsSync(decPath)) {
+        mod.writeApprovalDecision(resolvedCwd, traceDir, id, "deny", noteMeta);
+        dismissed += 1;
+      }
+    }
+    if (dismissed > 0) {
+      this.harnessCache.delete(resolvedCwd);
+    }
+    return dismissed;
   }
 
   async approvalsResolve(

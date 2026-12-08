@@ -631,7 +631,8 @@ export class PiRpcAdapter implements AgentBackend {
       this.streamState.isRunning &&
       (this.activeTools.size > 0 ||
         this.streamState.currentMessageId !== null ||
-        this.streamState.turnInProgress)
+        this.streamState.turnInProgress ||
+        this.pendingApprovalDialogs.size > 0)
     ) {
       const epochBefore = this.abortEpoch;
       this.streamState.interruptingForSteer = true;

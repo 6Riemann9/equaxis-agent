@@ -448,3 +448,91 @@ test("A9: requestToolApproval 超时触发 abort 后若 select 异步 reject 不
     fs.rmSync(ws, { recursive: true, force: true });
   }
 });
+
+test("approval-queue 保留 risk 且 requestToolApproval 中止/取消时自动收口不留孤儿请求", async () => {
+  const queueMod = await import(
+    pathToFileURL(path.join(repoRoot, "src", "approval-queue.mjs")).href
+  );
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-approval-orphan-"));
+  try {
+    queueMod.writeApprovalRequest(ws, ".pi/runtime", {
+      requestId: "req-risk-med",
+      toolName: "bash",
+      summary: "node src/slow-task.mjs 15",
+      reason: "not in safe allowlist",
+      risk: "medium"
+    });
+    const pendingBefore = queueMod.listPendingApprovals(ws, ".pi/runtime");
+    assert.equal(pendingBefore.length, 1);
+    assert.equal(pendingBefore[0].risk, "medium");
+
+    // 1) select 期间外部 AbortSignal 取消时，webQueue 请求必须自动写入 deny 决策并清空待审批列表
+    const abortCtrl = new AbortController();
+    const cancelRes = await requestToolApproval({
+      event: { toolCallId: "tc-cancel-queue", toolName: "bash", input: { command: "node src/slow-task.mjs 15" } },
+      ctx: {
+        cwd: ws,
+        hasUI: true,
+        signal: abortCtrl.signal,
+        ui: {
+          notify: () => {},
+          setStatus: () => {},
+          select: (_title, _opts, opts) =>
+            new Promise((resolve) => {
+              opts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+              setTimeout(() => abortCtrl.abort(), 15);
+            })
+        }
+      },
+      state: makeState(),
+      config: { approval: { timeoutMs: 5000, webQueue: { enabled: true } }, traceDir: ".pi/runtime" },
+      projectRoot: ws,
+      classification: { risk: "medium", reason: "not in allowlist", approval: true },
+      decision: { toolCallId: "tc-cancel-queue", toolName: "bash" },
+      trace: () => {},
+      updateStatus: () => {}
+    });
+    assert.equal(cancelRes.approved, false);
+    assert.equal(cancelRes.outcome, "cancelled");
+    assert.equal(
+      queueMod.readApprovalDecision(ws, ".pi/runtime", "tc-cancel-queue")?.decision,
+      "deny"
+    );
+
+    // 2) select 抛出异常时同样必须同步收口，绝不遗留孤儿请求文件
+    await assert.rejects(() =>
+      requestToolApproval({
+        event: { toolCallId: "tc-throw-queue", toolName: "bash", input: { command: "echo hi" } },
+        ctx: {
+          cwd: ws,
+          hasUI: true,
+          ui: {
+            notify: () => {},
+            setStatus: () => {},
+            select: async () => {
+              throw new Error("ui disconnected");
+            }
+          }
+        },
+        state: makeState(),
+        config: { approval: { timeoutMs: 5000, webQueue: { enabled: true } }, traceDir: ".pi/runtime" },
+        projectRoot: ws,
+        classification: { risk: "medium", reason: "needs confirmation", approval: true },
+        decision: { toolCallId: "tc-throw-queue", toolName: "bash" },
+        trace: () => {},
+        updateStatus: () => {}
+      })
+    );
+    assert.equal(
+      queueMod.readApprovalDecision(ws, ".pi/runtime", "tc-throw-queue")?.decision,
+      "deny"
+    );
+    const remainingPending = queueMod.listPendingApprovals(ws, ".pi/runtime");
+    assert.deepEqual(
+      remainingPending.map((item) => item.requestId),
+      ["req-risk-med"]
+    );
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});

@@ -415,6 +415,39 @@ function classifySingleAstCommand(cmd, extraCommands, options = {}) {
   return { allowlisted: false, category: null };
 }
 
+function isPlainStaticAstCommand(node) {
+  return (
+    node?.type === "Command" &&
+    node.assignments.length === 0 &&
+    Boolean(node.name) &&
+    !node.name.hasVariable
+  );
+}
+
+function countSafeReadAstCommands(node) {
+  if (isPlainStaticAstCommand(node)) return 1;
+  if (
+    node?.type === "Pipeline" &&
+    !node.negated &&
+    Array.isArray(node.commands) &&
+    node.commands.length >= 2 &&
+    node.commands.every(isPlainStaticAstCommand)
+  ) {
+    return node.commands.length;
+  }
+  return -1;
+}
+
+function classifyAllowlistedReadList(commands, extraCommands, options) {
+  let seenDevVersion = false;
+  for (const cmd of commands) {
+    const match = classifySingleAstCommand(cmd, extraCommands, { ...options, inPipeline: true });
+    if (!match.allowlisted) return { allowlisted: false, category: null };
+    if (match.category === "dev-version") seenDevVersion = true;
+  }
+  return { allowlisted: true, category: seenDevVersion ? "dev-version" : "read" };
+}
+
 /**
  * 基于语法树 AST 判定命令是否命中确定性只读/开发白名单并返回命中类别。
  *
@@ -448,7 +481,7 @@ export function classifyAllowlistCommand(command, extraCommands = [], options = 
   if (!body) return { allowlisted: false, category: null };
 
   if (body.type === "Command" && analysis.commands.length === 1) {
-    if (body.assignments.length > 0 || body.name?.hasVariable) {
+    if (!isPlainStaticAstCommand(body)) {
       return { allowlisted: false, category: null };
     }
     return classifySingleAstCommand(analysis.commands[0], extraCommands, { ...options, inPipeline: false });
@@ -460,15 +493,29 @@ export function classifyAllowlistCommand(command, extraCommands = [], options = 
     !body.negated &&
     analysis.commands.length === body.commands.length &&
     body.commands.length >= 2 &&
-    body.commands.every((n) => n.type === "Command" && n.assignments.length === 0 && n.name && !n.name.hasVariable)
+    body.commands.every(isPlainStaticAstCommand)
   ) {
-    let seenDevVersion = false;
-    for (const cmd of analysis.commands) {
-      const match = classifySingleAstCommand(cmd, extraCommands, { ...options, inPipeline: true });
-      if (!match.allowlisted) return { allowlisted: false, category: null };
-      if (match.category === "dev-version") seenDevVersion = true;
+    return classifyAllowlistedReadList(analysis.commands, extraCommands, options);
+  }
+
+  // 纯只读分号 `;` 顺序执行放行：匹配 PowerShell 5.1 推荐语法，且每一段（单命令或只读管道）均为确定性只读命令
+  if (
+    body.type === "List" &&
+    Array.isArray(body.operators) &&
+    body.operators.length > 0 &&
+    body.operators.every((op) => op === ";") &&
+    Array.isArray(body.items) &&
+    body.items.length >= 1
+  ) {
+    let totalCommands = 0;
+    for (const item of body.items) {
+      const count = countSafeReadAstCommands(item);
+      if (count <= 0) return { allowlisted: false, category: null };
+      totalCommands += count;
     }
-    return { allowlisted: true, category: seenDevVersion ? "dev-version" : "read" };
+    if (totalCommands === analysis.commands.length && totalCommands > 0) {
+      return classifyAllowlistedReadList(analysis.commands, extraCommands, options);
+    }
   }
 
   return { allowlisted: false, category: null };
