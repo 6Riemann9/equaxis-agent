@@ -312,3 +312,104 @@ export function formatSessionHtmlExport(detail: SessionDetailPayload): SessionEx
     content
   };
 }
+
+function redactExportJsonPayload(value: unknown): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactExportJsonPayload(item));
+  if (typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactExportJsonPayload(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * 导出离线脱敏 JSON / Markdown / HTML 会话记录，统一执行 `#protocol/secrets` full 脱敏。
+ */
+export function formatSessionExportDocument(
+  detail: SessionDetailPayload,
+  format: "json" | "markdown" | "html"
+): SessionExportResult {
+  if (format === "html") {
+    return formatSessionHtmlExport(detail);
+  }
+  const rawTitle = detail.session.name || detail.session.firstMessage || detail.session.id;
+  const title = redact(rawTitle);
+  const slug = sanitizeExportFileSlug(title);
+  if (format === "json") {
+    const redactedPayload = redactExportJsonPayload({
+      exportedAt: new Date().toISOString(),
+      session: detail.session,
+      model: detail.model ?? null,
+      thinkingLevel: detail.thinkingLevel ?? null,
+      messages: detail.messages
+    });
+    return {
+      format: "json",
+      fileName: `equaxis-${slug}.json`,
+      content: `${JSON.stringify(redactedPayload, null, 2)}\n`
+    };
+  }
+
+  const lines: string[] = [
+    `# ${title}`,
+    "",
+    `- **Session ID**: \`${redact(detail.session.id)}\``,
+    `- **Workspace**: \`${redact(detail.session.cwd || "(none)")}\``,
+    `- **Created**: ${redact(detail.session.createdAt)}`,
+    `- **Updated**: ${redact(detail.session.updatedAt)}`
+  ];
+  if (detail.model) {
+    lines.push(`- **Model**: \`${redact(`${detail.model.provider}/${detail.model.id}`)}\``);
+  }
+  lines.push("", "---", "");
+
+  for (const msg of detail.messages) {
+    const roleLabel =
+      msg.role === "user" ? "User" : msg.role === "assistant" ? "Assistant" : "System";
+    lines.push(`## ${roleLabel}`);
+    const safeThinking = msg.thinking?.trim() ? redact(msg.thinking).trim() : "";
+    if (safeThinking) {
+      lines.push("", "<details><summary>Thinking</summary>", "", safeThinking, "", "</details>");
+    }
+    const quoteAttachments = Array.isArray(msg.attachments)
+      ? msg.attachments.filter((att) => att.kind === "quote" && att.content?.trim())
+      : [];
+    for (const q of quoteAttachments) {
+      const quoted = redact(q.content ?? "")
+        .replace(/\r\n/g, "\n")
+        .trim()
+        .split("\n")
+        .map((line) => (line.trim() ? `> ${line}` : ">"))
+        .join("\n");
+      if (quoted) lines.push("", quoted);
+    }
+    const safeText = msg.text?.trim() ? redact(msg.text).trim() : "";
+    if (safeText) {
+      lines.push("", safeText);
+    }
+    if (Array.isArray(msg.tools) && msg.tools.length > 0) {
+      lines.push("");
+      for (const tool of msg.tools) {
+        lines.push(`- Tool \`${redact(tool.name)}\` (${tool.status}): ${redact(tool.argsSummary)}`);
+        if (tool.output?.trim()) {
+          const safeOut = redact(tool.output).trim().slice(0, 4000);
+          if (safeOut) {
+            lines.push("  ```text", safeOut, "  ```");
+          }
+        }
+      }
+    }
+    lines.push("");
+  }
+
+  return {
+    format: "markdown",
+    fileName: `equaxis-${slug}.md`,
+    content: redact(`${lines.join("\n").trimEnd()}\n`)
+  };
+}

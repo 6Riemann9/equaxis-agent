@@ -12,7 +12,7 @@ import { deriveSessionTitleFromMessage, isPlaceholderSessionName, stripEquaxisCo
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import { defaultEquaxisHomeDir, resolvePiAgentDir } from "./settings/shared.js";
-import { formatSessionHtmlExport, sanitizeExportFileSlug } from "./session-export-html.js";
+import { formatSessionExportDocument } from "./session-export-html.js";
 import {
   assertResolvableProjectProvider,
   readDefaultMainModel,
@@ -969,6 +969,40 @@ export function deleteSessionFileSafe(
   }
 }
 
+const TRANSIENT_WIN_LOCK_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+const DEFAULT_WIN_LOCK_RETRY_DELAYS_MS = [15, 30, 60, 120, 200] as const;
+
+function sleepSyncBestEffort(delayMs: number): void {
+  if (!(delayMs > 0)) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.trunc(delayMs));
+  } catch {
+    const until = Date.now() + delayMs;
+    while (Date.now() < until) {
+      // fallback busy wait when SharedArrayBuffer is unavailable
+    }
+  }
+}
+
+function runSyncWithWinLockRetry<T>(
+  op: () => T,
+  delaysMs: readonly number[] = DEFAULT_WIN_LOCK_RETRY_DELAYS_MS
+): T {
+  let attempt = 0;
+  while (true) {
+    try {
+      return op();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code ?? "";
+      if (!TRANSIENT_WIN_LOCK_CODES.has(code) || attempt >= delaysMs.length) {
+        throw err;
+      }
+      sleepSyncBestEffort(delaysMs[attempt]);
+      attempt += 1;
+    }
+  }
+}
+
 /**
  * 将会话文件归属到指定项目目录：重写第 1 行 header.cwd 并原子迁移到对应编码目录。
  */
@@ -977,7 +1011,11 @@ export function reassignSessionFileSafe(params: {
   targetCwd: string;
   piAgentHomeDir?: string;
   sessionIndex?: SessionIndexStore;
+  retryDelaysMs?: readonly number[];
+  fsOps?: Pick<typeof fs, "writeFileSync" | "renameSync" | "unlinkSync" | "existsSync">;
 }): { newPath: string; newCwd: string } {
+  const fsApi = params.fsOps ?? fs;
+  const retryDelays = params.retryDelaysMs ?? DEFAULT_WIN_LOCK_RETRY_DELAYS_MS;
   const targetResolved = path.resolve(params.targetCwd);
   if (isRootFilesystemPath(targetResolved) || !isExistingDirectory(targetResolved)) {
     throw new Error(`Invalid target project directory: ${targetResolved}`);
@@ -1001,7 +1039,7 @@ export function reassignSessionFileSafe(params: {
 
   const sameDestination =
     normalizePathForCompare(realPath) === normalizePathForCompare(destPath);
-  if (!sameDestination && fs.existsSync(destPath)) {
+  if (!sameDestination && fsApi.existsSync(destPath)) {
     const stem = path.basename(baseName, ".jsonl");
     destPath = path.join(destDir, `${stem}-${Date.now()}.jsonl`);
   }
@@ -1011,15 +1049,39 @@ export function reassignSessionFileSafe(params: {
     `.${baseName}.${process.pid}.${Date.now()}.tmp`
   );
   try {
-    fs.writeFileSync(tmpPath, nextContent, "utf8");
-    fs.renameSync(tmpPath, destPath);
-    if (!sameDestination && fs.existsSync(realPath)) {
-      fs.unlinkSync(realPath);
+    fsApi.writeFileSync(tmpPath, nextContent, "utf8");
+    try {
+      runSyncWithWinLockRetry(() => fsApi.renameSync(tmpPath, destPath), retryDelays);
+    } catch (renameErr) {
+      const code = (renameErr as NodeJS.ErrnoException | undefined)?.code ?? "";
+      if (sameDestination && process.platform === "win32" && TRANSIENT_WIN_LOCK_CODES.has(code)) {
+        // 同路径迁移遇到 Windows 文件锁占用时，回退重试直接覆写目标文件
+        runSyncWithWinLockRetry(
+          () => fsApi.writeFileSync(destPath, nextContent, "utf8"),
+          retryDelays
+        );
+      } else {
+        throw renameErr;
+      }
+    }
+    if (!sameDestination && fsApi.existsSync(realPath)) {
+      try {
+        runSyncWithWinLockRetry(() => fsApi.unlinkSync(realPath), retryDelays);
+      } catch (unlinkErr) {
+        if (fsApi.existsSync(destPath)) {
+          try {
+            fsApi.unlinkSync(destPath);
+          } catch {
+            // best-effort rollback to avoid leaving duplicate session files
+          }
+        }
+        throw unlinkErr;
+      }
     }
   } finally {
-    if (fs.existsSync(tmpPath)) {
+    if (fsApi.existsSync(tmpPath)) {
       try {
-        fs.unlinkSync(tmpPath);
+        fsApi.unlinkSync(tmpPath);
       } catch {
         // ignore cleanup error
       }
@@ -1040,81 +1102,7 @@ export function formatSessionExport(
   detail: SessionDetailPayload,
   format: "json" | "markdown" | "html"
 ): SessionExportResult {
-  if (format === "html") {
-    return formatSessionHtmlExport(detail);
-  }
-  const title = detail.session.name || detail.session.firstMessage || detail.session.id;
-  const slug = sanitizeExportFileSlug(title);
-  if (format === "json") {
-    return {
-      format: "json",
-      fileName: `equaxis-${slug}.json`,
-      content: `${JSON.stringify(
-        {
-          exportedAt: new Date().toISOString(),
-          session: detail.session,
-          model: detail.model ?? null,
-          thinkingLevel: detail.thinkingLevel ?? null,
-          messages: detail.messages
-        },
-        null,
-        2
-      )}\n`
-    };
-  }
-
-  const lines: string[] = [
-    `# ${title}`,
-    "",
-    `- **Session ID**: \`${detail.session.id}\``,
-    `- **Workspace**: \`${detail.session.cwd || "(none)"}\``,
-    `- **Created**: ${detail.session.createdAt}`,
-    `- **Updated**: ${detail.session.updatedAt}`
-  ];
-  if (detail.model) {
-    lines.push(`- **Model**: \`${detail.model.provider}/${detail.model.id}\``);
-  }
-  lines.push("", "---", "");
-
-  for (const msg of detail.messages) {
-    const roleLabel =
-      msg.role === "user" ? "User" : msg.role === "assistant" ? "Assistant" : "System";
-    lines.push(`## ${roleLabel}`);
-    if (msg.thinking?.trim()) {
-      lines.push("", "<details><summary>Thinking</summary>", "", msg.thinking.trim(), "", "</details>");
-    }
-    const quoteAttachments = Array.isArray(msg.attachments)
-      ? msg.attachments.filter((att) => att.kind === "quote" && att.content?.trim())
-      : [];
-    for (const q of quoteAttachments) {
-      const quoted = (q.content ?? "")
-        .replace(/\r\n/g, "\n")
-        .trim()
-        .split("\n")
-        .map((line) => (line.trim() ? `> ${line}` : ">"))
-        .join("\n");
-      if (quoted) lines.push("", quoted);
-    }
-    if (msg.text?.trim()) {
-      lines.push("", msg.text.trim());
-    }
-    if (Array.isArray(msg.tools) && msg.tools.length > 0) {
-      lines.push("");
-      for (const tool of msg.tools) {
-        lines.push(`- Tool \`${tool.name}\` (${tool.status}): ${tool.argsSummary}`);
-        if (tool.output?.trim()) {
-          lines.push("  ```text", tool.output.trim().slice(0, 4000), "  ```");
-        }
-      }
-    }
-    lines.push("");
-  }
-
-  return {
-    format: "markdown",
-    fileName: `equaxis-${slug}.md`,
-    content: `${lines.join("\n").trimEnd()}\n`
-  };
+  return formatSessionExportDocument(detail, format);
 }
 
 function statFileSizeSafe(filePath: string | undefined): number {

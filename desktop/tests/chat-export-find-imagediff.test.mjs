@@ -272,6 +272,28 @@ test("(a) 会话脱敏 HTML 导出：结构完整、Markdown/思考/工具安全
   assert.equal(viaService.format, "html");
   assert.equal(viaService.fileName, exported.fileName);
   assert.equal(exportMod.sanitizeExportFileSlug("  hello/world:test*  "), "hello-world-test");
+
+  // [P0-06] json 与 markdown 格式同样必须经过完整密钥脱敏
+  for (const fmt of ["json", "markdown"]) {
+    const out = projectsMod.formatSessionExport(detail, fmt);
+    assert.equal(out.format, fmt);
+    for (const leaked of [
+      secretOpenAi,
+      secretAnthropic,
+      "tok_1234567890abcdef",
+      secretGhp,
+      "topsecret99",
+      "super-secret-value-42"
+    ]) {
+      assert.equal(out.content.includes(leaked), false, `${fmt} 导出不得泄漏敏感值: ${leaked}`);
+    }
+    assert.ok(out.content.includes("[REDACTED]"), `${fmt} 导出应包含 [REDACTED] 脱敏占位`);
+    if (fmt === "json") {
+      const parsedJson = JSON.parse(out.content);
+      assert.equal(parsedJson.session.id, detail.session.id);
+      assert.equal(Array.isArray(parsedJson.messages), true);
+    }
+  }
 });
 
 test("(b) chat-find 查询、大小写不敏感、高亮分片、循环步进与分屏焦点仲裁", async () => {

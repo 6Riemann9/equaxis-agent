@@ -594,3 +594,79 @@ test("useWindowBootstrap helpers and tray bilingual export menu integrate cleanl
   zhDiag?.click?.();
   assert.equal(exported, 1);
 });
+
+test("[P0-06] diagnosticsExportBundle rejects unauthorized outputDir and reads @earendil-works/pi-coding-agent piVersion", async (t) => {
+  const { exportDiagnosticBundle } = await loadTsModule("src/main/diagnostics-bundle.ts");
+  const { DesktopRuntime } = await loadTsModule("src/main/desktop-runtime.ts", ["better-sqlite3", "ws", "@earendil-works/*"]);
+
+  const diagOnlyOut = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-diag-piv-"));
+  tempBundleDirs.push(diagOnlyOut);
+  const directBundle = await exportDiagnosticBundle({
+    outputDir: diagOnlyOut,
+    repoRoot: REPO_ROOT,
+    desktopRoot: DESKTOP_ROOT,
+    settings: { system: { proxyMode: "direct" } },
+    recentLogs: "ok"
+  });
+  const directEntries = readZipEntriesViaZlib(fs.readFileSync(directBundle.filePath));
+  const versionInfo = JSON.parse(directEntries.get("version-info.json"));
+  const expectedPiPkg = JSON.parse(
+    fs.readFileSync(
+      path.join(REPO_ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "package.json"),
+      "utf8"
+    )
+  );
+  assert.equal(versionInfo.piVersion, expectedPiPkg.version, "piVersion must match @earendil-works/pi-coding-agent");
+
+  const sandboxTmp = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-diag-auth-"));
+  tempBundleDirs.push(sandboxTmp);
+  const authorizedWs = path.join(sandboxTmp, "workspace");
+  const unauthorizedOutside = path.join(sandboxTmp, "outside-secret-dir");
+  const stateDir = path.join(sandboxTmp, "state");
+  fs.mkdirSync(authorizedWs, { recursive: true });
+  fs.mkdirSync(unauthorizedOutside, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const runtime = new DesktopRuntime({
+    desktopRoot: DESKTOP_ROOT,
+    repoRoot: REPO_ROOT,
+    defaultCwd: authorizedWs,
+    settingsFile: path.join(stateDir, "settings.json"),
+    projectsFile: path.join(stateDir, "projects.json"),
+    autoStartScheduleRunner: false
+  });
+  t.after(async () => {
+    await runtime.dispose();
+  });
+
+  await assert.rejects(
+    () => runtime.diagnosticsExportBundle({ outputDir: unauthorizedOutside }),
+    /Unauthorized diagnostic export directory/
+  );
+  assert.equal(fs.readdirSync(unauthorizedOutside).length, 0);
+
+  // 工作区内逃逸到工作区外的符号链接目录也必须被拒绝
+  const escapeLink = path.join(authorizedWs, "escape-link");
+  let linkCreated = false;
+  try {
+    fs.symlinkSync(unauthorizedOutside, escapeLink, process.platform === "win32" ? "junction" : "dir");
+    linkCreated = true;
+  } catch {
+    linkCreated = false;
+  }
+  if (linkCreated) {
+    await assert.rejects(
+      () => runtime.diagnosticsExportBundle({ outputDir: path.join(escapeLink, "sub") }),
+      /Unauthorized diagnostic export directory/
+    );
+    assert.equal(fs.readdirSync(unauthorizedOutside).length, 0);
+  }
+
+  // 默认安全目录与工作区内子目录允许导出
+  const allowedSubdir = path.join(authorizedWs, "diag-export");
+  const okRes = await runtime.diagnosticsExportBundle({ outputDir: allowedSubdir });
+  assert.equal(okRes.ok, true);
+  assert.ok(fs.existsSync(okRes.filePath));
+  const okZip = readZipEntriesViaZlib(fs.readFileSync(okRes.filePath));
+  assert.equal(JSON.parse(okZip.get("version-info.json")).piVersion, expectedPiPkg.version);
+});

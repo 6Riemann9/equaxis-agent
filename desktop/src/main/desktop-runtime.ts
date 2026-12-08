@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type * as P from "../shared/protocol.js";
 import {
   isDesktopRpcMethod,
@@ -26,6 +28,7 @@ import type { DesktopRuntimeOptions, EquaxisAutoUpdaterOptions } from "./desktop
 import { DesktopUpdateController, readDesktopPackageVersion } from "./desktop-runtime/updater-controller.js";
 import { WorkspaceAuthManager } from "./desktop-runtime/workspace-auth.js";
 import * as workspaceOps from "./desktop-runtime/workspace-ops.js";
+import { defaultEquaxisHomeDir } from "./desktop-settings.js";
 import { EquaxisServices } from "./equaxis-services.js";
 import { readGitImageDiff } from "./git-image-diff.js";
 import { readEvalBenchSnapshot, runMultiModelCompare, type EvalBenchLiveRunner, type ModelCompareRunner } from "./model-eval-service.js";
@@ -760,11 +763,22 @@ export class DesktopRuntime implements DesktopRpcApi {
   async diagnosticsExportBundle(
     params?: P.DiagnosticBundleExportInput
   ): Promise<P.DiagnosticBundleExportResult> {
+    const cwd = params?.cwd ? this.assertAuthorizedWorkspace(params.cwd) : undefined;
+    const settingsDiagDir = path.join(path.dirname(path.resolve(this.paths.settingsFile)), "diagnostics");
+    const defaultDiagDir = path.join(defaultEquaxisHomeDir(), "diagnostics");
+    const allowedOutputRoots = [
+      ...this.workspaceAuth.getAuthorizedWorkspaceRoots(),
+      defaultDiagDir,
+      settingsDiagDir
+    ];
     const { exportDiagnosticBundle } = await import("./diagnostics-bundle.js");
     return await exportDiagnosticBundle({
       outputDir: params?.outputDir,
-      cwd: params?.cwd,
+      cwd,
+      repoRoot: this.repoRoot,
       desktopRoot: this.desktopRoot,
+      settingsPath: this.paths.settingsFile,
+      allowedOutputRoots,
       startupTrace: this.startupTracer.snapshot()
     });
   }

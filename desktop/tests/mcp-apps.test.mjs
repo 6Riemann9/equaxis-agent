@@ -490,6 +490,7 @@ test("mcp-sandbox-protocol 提供独立隔离协议响应、严格安全头、40
   assert.equal(okRes.status, 200);
   assert.equal(okRes.body, "<html><body>one</body></html>");
   assert.match(okRes.headers["Content-Security-Policy"], /script-src 'unsafe-inline'/);
+  assert.match(okRes.headers["Content-Security-Policy"], /sandbox allow-scripts/);
   assert.match(okRes.headers["Content-Security-Policy"], /frame-ancestors equaxis:/);
   assert.match(okRes.headers["Content-Security-Policy"], /connect-src 'none'/);
   assert.equal(okRes.headers["X-Content-Type-Options"], "nosniff");

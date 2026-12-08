@@ -605,3 +605,57 @@ test("worktree 隔离目录不被 readProjectRegistry 或 switchWorkspace 污染
     "worktree 目录应保持内存读写授权（用于查看 Swarm 子对话历史）"
   );
 });
+
+test("[P2-41] reassignSessionFileSafe 在 Windows 瞬时 EBUSY/EPERM 锁冲突下自动重试恢复", (t) => {
+  const fx = makeWorkspaceFixtures(t);
+  const encA = getPiEncodedSessionDir(fx.projectA, fx.homeDir);
+  fs.mkdirSync(encA, { recursive: true });
+  const sessFile = path.join(encA, "2026-12-08_retry-lock.jsonl");
+  fs.writeFileSync(
+    sessFile,
+    [
+      JSON.stringify({ type: "session", id: "sess-lock-1", cwd: fx.projectA, timestamp: "2026-12-08T00:00:00Z" }),
+      JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: "hi" }] } })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  let renameAttempts = 0;
+  let unlinkAttempts = 0;
+  const fakeFsOps = {
+    existsSync: (p) => fs.existsSync(p),
+    writeFileSync: (p, data, enc) => fs.writeFileSync(p, data, enc),
+    renameSync: (src, dst) => {
+      renameAttempts += 1;
+      if (renameAttempts <= 2) {
+        const err = new Error("EBUSY: resource busy or locked");
+        err.code = "EBUSY";
+        throw err;
+      }
+      fs.renameSync(src, dst);
+    },
+    unlinkSync: (p) => {
+      unlinkAttempts += 1;
+      if (unlinkAttempts === 1) {
+        const err = new Error("EPERM: operation not permitted");
+        err.code = "EPERM";
+        throw err;
+      }
+      fs.unlinkSync(p);
+    }
+  };
+
+  const res = reassignSessionFileSafe({
+    sessionPath: sessFile,
+    targetCwd: fx.projectB,
+    piAgentHomeDir: fx.homeDir,
+    retryDelaysMs: [1, 1, 1, 1],
+    fsOps: fakeFsOps
+  });
+
+  assert.equal(renameAttempts, 3);
+  assert.equal(unlinkAttempts, 2);
+  assert.equal(res.newCwd, path.resolve(fx.projectB));
+  assert.equal(fs.existsSync(res.newPath), true);
+  assert.equal(fs.existsSync(sessFile), false);
+});

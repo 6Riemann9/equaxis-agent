@@ -146,6 +146,8 @@ test("M13-4 & M13-5: 导航隔离、window.open 限流与伪造 IPC senderFrame 
     isAllowedOrigin: (u) => isTrustedAppOrigin(u, { isPackaged: true, env: {}, appScheme: "equaxis" })
   });
   assert.deepEqual(winOpenHandler({ url: "https://example.com", referrer: { url: "http://127.0.0.1:3000" } }), { action: "deny" });
+  assert.deepEqual(winOpenHandler({ url: "https://example.com/no-ref-str", referrer: { url: "" } }), { action: "deny" });
+  assert.deepEqual(winOpenHandler({ url: "https://example.com/no-ref-obj" }), { action: "deny" });
   assert.equal(opened.length, 0);
   winOpenHandler({ url: "https://example.com/1", referrer: { url: "equaxis://app/index.html" } });
   winOpenHandler({ url: "https://example.com/2", referrer: { url: "equaxis://app/index.html" } });
