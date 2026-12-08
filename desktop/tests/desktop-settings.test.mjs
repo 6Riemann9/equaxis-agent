@@ -546,3 +546,84 @@ test("updateDesktopSettings 支持安全图片 Data URL 头像并拦截 SVG 或�
   const afterClear = updateDesktopSettings({ profile: { avatar: "" } }, settingsFile);
   assert.equal(afterClear.profile.avatar, "");
 });
+
+test("getUsageSummary 尊崇隔离 piAgentHomeDir、按 mtime 降序扫描超 120 文件，并按天分摊跨天会话用量", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-usage-isolation-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const piHome = path.join(tempDir, "isolated-home");
+  const sessionsDir = path.join(piHome, ".pi", "agent", "sessions", "proj-1");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const wsDir = path.join(tempDir, "workspace");
+  fs.mkdirSync(path.join(wsDir, ".pi", "runtime", "telemetry"), { recursive: true });
+  fs.writeFileSync(
+    path.join(wsDir, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, observability: { storage: "workspace" } }),
+    "utf8"
+  );
+
+  // 1) 写入 125 个旧 session 文件与 1 个最新 mtime 的 session 文件（测试不因 >120 上限漏扫最新）
+  const baseDate = new Date("2026-12-02T00:00:00.000Z");
+  for (let i = 0; i < 125; i += 1) {
+    const f = path.join(sessionsDir, `000-old-${String(i).padStart(3, "0")}.jsonl`);
+    fs.writeFileSync(
+      f,
+      JSON.stringify({ type: "session", id: `old-${i}` }) + "\n",
+      "utf8"
+    );
+    const oldTime = new Date(baseDate.getTime() - (200 - i) * 1000);
+    fs.utimesSync(f, oldTime, oldTime);
+  }
+  const newestFile = path.join(sessionsDir, "zzz-newest.jsonl");
+  fs.writeFileSync(
+    newestFile,
+    [
+      JSON.stringify({ type: "session", id: "sess-newest-only" }),
+      JSON.stringify({
+        type: "message",
+        timestamp: "2026-12-03T08:00:00.000Z",
+        message: { role: "assistant", usage: { input: 200, output: 50, totalTokens: 250 } }
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const newestTime = new Date("2026-12-03T09:00:00.000Z");
+  fs.utimesSync(newestFile, newestTime, newestTime);
+
+  // 2) 注入跨天累计 telemetry 事件：Day1 (2026-12-02) 累计 1000/$0.01，Day2 (2026-12-03) 累计 3000/$0.03
+  const { createRotatingJsonlStore } = await import(
+    pathToFileURL(path.join(repoRoot, "packages", "observability", "index.mjs")).href
+  );
+  const store = createRotatingJsonlStore({
+    dir: path.join(wsDir, ".pi", "runtime", "telemetry"),
+    fileName: "events.jsonl"
+  });
+  store.append({
+    timestamp: "2026-12-02T22:00:00.000Z",
+    source: "reliability",
+    event: "turn_end",
+    sessionId: "sess-multiday",
+    data: { mode: "code", costUsd: 0.01, sessionUsage: { inputTokens: 800, outputTokens: 200, totalTokens: 1000 } }
+  });
+  store.append({
+    timestamp: "2026-12-03T02:00:00.000Z",
+    source: "reliability",
+    event: "turn_end",
+    sessionId: "sess-multiday",
+    data: { mode: "code", costUsd: 0.03, sessionUsage: { inputTokens: 2300, outputTokens: 700, totalTokens: 3000 } }
+  });
+
+  const services = new EquaxisServices({ repoRoot });
+  const summary = await getUsageSummary(wsDir, 7, services, {
+    repoRoot,
+    piAgentHomeDir: piHome,
+    now: new Date("2026-12-03T12:00:00.000Z")
+  });
+
+  const day1 = summary.daily.find((d) => d.date === "2026-12-02");
+  const day2 = summary.daily.find((d) => d.date === "2026-12-03");
+  assert.equal(day1?.code, 1000);
+  assert.equal(day2?.code, 2250); // 2000 增量 + 250 zzz-newest
+  assert.equal(summary.byMode.code.totalTokens, 3250);
+  assert.ok(Math.abs(summary.byMode.code.costUsd - 0.03) < 1e-9);
+});

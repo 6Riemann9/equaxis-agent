@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type {
   UsageDailyPoint,
@@ -8,6 +7,7 @@ import type {
 } from "../../shared/protocol.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import { importRepoModule } from "../paths.js";
+import { resolvePiAgentDir } from "./shared.js";
 
 function emptyUsageBreakdown(): UsageModeBreakdown {
   return {
@@ -101,9 +101,11 @@ function extractTokenFields(usageObj: unknown): {
 
 function collectJsonlFilesBounded(rootDir: string, maxFiles: number): string[] {
   if (!rootDir || !fs.existsSync(rootDir)) return [];
-  const results: string[] = [];
+  const candidates: Array<{ file: string; mtimeMs: number }> = [];
   const stack: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
-  while (stack.length > 0 && results.length < maxFiles) {
+  const maxScan = Math.max(maxFiles * 16, 2000);
+
+  while (stack.length > 0 && candidates.length < maxScan) {
     const current = stack.pop()!;
     let entries: fs.Dirent[];
     try {
@@ -112,18 +114,24 @@ function collectJsonlFilesBounded(rootDir: string, maxFiles: number): string[] {
       continue;
     }
     for (const entry of entries) {
-      if (results.length >= maxFiles) break;
+      if (candidates.length >= maxScan) break;
       const full = path.join(current.dir, entry.name);
       if (entry.isDirectory()) {
         if (current.depth < 3) {
           stack.push({ dir: full, depth: current.depth + 1 });
         }
       } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        results.push(full);
+        try {
+          const stat = fs.statSync(full);
+          candidates.push({ file: full, mtimeMs: stat.mtimeMs });
+        } catch {
+          // catch-ok
+        }
       }
     }
   }
-  return results;
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates.slice(0, maxFiles).map((c) => c.file);
 }
 
 /** 聚合指定天数内的 Equaxis 本地遥测与 Pi 会话用量，自动去重避免重复统计。 */
@@ -134,6 +142,7 @@ export async function getUsageSummary(
   options: {
     repoRoot?: string;
     piSessionsDir?: string;
+    piAgentHomeDir?: string;
     now?: Date;
   } = {}
 ): Promise<UsageSummaryData> {
@@ -205,11 +214,12 @@ export async function getUsageSummary(
       for (const ev of telemetry.events) {
         if (!ev || typeof ev !== "object") continue;
         const day = extractDayKey(ev.timestamp);
-        if (!day || !dailyMap.has(day)) continue;
         const mode = detectModeFromTelemetryEvent(ev);
         const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+        const inWindow = Boolean(day && dailyMap.has(day));
 
         if (
+          inWindow &&
           (ev.event === "tool_result" || ev.event === "tool_execution_end") &&
           /^(web_crawl|web_fetch|web_search|search)$/i.test(String(data.toolName ?? ev.target ?? ""))
         ) {
@@ -226,17 +236,44 @@ export async function getUsageSummary(
           (typeof data.costUsd === "number" && data.incremental !== true);
 
         if (isCumulative && sessionId) {
-          sessionsSeenInTelemetry.add(sessionId);
+          if (inWindow) sessionsSeenInTelemetry.add(sessionId);
           const prev = cumulativeBySession.get(sessionId);
-          if (!prev || usage.totalTokens >= prev.totalTokens) {
-            cumulativeBySession.set(sessionId, {
-              mode,
-              day,
-              ...usage,
-              costUsd: Math.max(prev?.costUsd ?? 0, Number(data.costUsd ?? 0) || 0)
+          const curCost = Math.max(0, Number(data.costUsd ?? 0) || 0);
+          const isReset = Boolean(prev && usage.totalTokens < prev.totalTokens);
+          const deltaInput = isReset ? usage.inputTokens : Math.max(0, usage.inputTokens - (prev?.inputTokens ?? 0));
+          const deltaOutput = isReset ? usage.outputTokens : Math.max(0, usage.outputTokens - (prev?.outputTokens ?? 0));
+          const deltaCacheRead = isReset ? usage.cacheReadTokens : Math.max(0, usage.cacheReadTokens - (prev?.cacheReadTokens ?? 0));
+          const deltaCacheWrite = isReset ? usage.cacheWriteTokens : Math.max(0, usage.cacheWriteTokens - (prev?.cacheWriteTokens ?? 0));
+          const deltaTotal = isReset ? usage.totalTokens : Math.max(0, usage.totalTokens - (prev?.totalTokens ?? 0));
+          const deltaCost = isReset ? curCost : Math.max(0, curCost - (prev?.costUsd ?? 0));
+
+          if (inWindow && day && (deltaTotal > 0 || deltaCost > 0)) {
+            const added = addIntoBreakdown(byMode[mode], {
+              inputTokens: deltaInput,
+              outputTokens: deltaOutput,
+              cacheReadTokens: deltaCacheRead,
+              cacheWriteTokens: deltaCacheWrite,
+              totalTokens: deltaTotal,
+              costUsd: deltaCost
             });
+            const bucket = dailyMap.get(day);
+            if (bucket && added > 0) {
+              bucket[mode] += added;
+              bucket.total += added;
+            }
           }
-        } else {
+
+          cumulativeBySession.set(sessionId, {
+            mode,
+            day: day ?? prev?.day ?? "",
+            inputTokens: isReset ? usage.inputTokens : Math.max(prev?.inputTokens ?? 0, usage.inputTokens),
+            outputTokens: isReset ? usage.outputTokens : Math.max(prev?.outputTokens ?? 0, usage.outputTokens),
+            cacheReadTokens: isReset ? usage.cacheReadTokens : Math.max(prev?.cacheReadTokens ?? 0, usage.cacheReadTokens),
+            cacheWriteTokens: isReset ? usage.cacheWriteTokens : Math.max(prev?.cacheWriteTokens ?? 0, usage.cacheWriteTokens),
+            totalTokens: isReset ? usage.totalTokens : Math.max(prev?.totalTokens ?? 0, usage.totalTokens),
+            costUsd: isReset ? curCost : Math.max(prev?.costUsd ?? 0, curCost)
+          });
+        } else if (inWindow && day) {
           const added = addIntoBreakdown(byMode[mode], {
             ...usage,
             costUsd: Number(data.costUsd ?? 0) || 0
@@ -248,15 +285,6 @@ export async function getUsageSummary(
           }
         }
       }
-
-      for (const entry of cumulativeBySession.values()) {
-        const added = addIntoBreakdown(byMode[entry.mode], entry);
-        const bucket = dailyMap.get(entry.day);
-        if (bucket && added > 0) {
-          bucket[entry.mode] += added;
-          bucket.total += added;
-        }
-      }
     }
   } catch {
     // 遥测模块不可用时退回会话日志扫描
@@ -264,7 +292,7 @@ export async function getUsageSummary(
 
   // 补充扫描 Pi 本地会话 JSONL（忽略已在遥测中聚合的 sessionId，避免双倍计算）
   const piSessionsDir =
-    options.piSessionsDir ?? path.join(os.homedir(), ".pi", "agent", "sessions");
+    options.piSessionsDir ?? path.join(resolvePiAgentDir(options.piAgentHomeDir), "sessions");
   const sessionFiles = collectJsonlFilesBounded(piSessionsDir, 120);
   let sessionLogsUsed = false;
 

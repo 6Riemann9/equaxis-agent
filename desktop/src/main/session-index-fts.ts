@@ -148,7 +148,7 @@ export function buildFtsTrigramQuery(terms: string[]): {
   const shortTerms: string[] = [];
 
   for (const rawTerm of terms) {
-    const term = rawTerm.trim();
+    const term = rawTerm.replace(/\0/g, "").trim();
     if (!term) continue;
     if (Array.from(term).length >= 3) {
       const escaped = term.replace(/"/g, '""');
@@ -162,6 +162,55 @@ export function buildFtsTrigramQuery(terms: string[]): {
     ftsQuery: longParts.length > 0 ? longParts.join(" ") : null,
     shortTerms
   };
+}
+
+function buildPlainTableQuery<TRecord>(
+  db: SqliteDatabaseSync,
+  options: {
+    terms: string[];
+    cwdKey?: string;
+    fromMs?: number;
+    toMs?: number;
+    maxRows: number;
+    rowToRecord: (row: Record<string, unknown>) => TRecord;
+  }
+): TRecord[] {
+  const clauses: string[] = [];
+  const params: SqliteParamValue[] = [];
+  if (options.cwdKey) {
+    clauses.push("s.cwd_key = ?");
+    params.push(options.cwdKey);
+  }
+  if (typeof options.fromMs === "number" && Number.isFinite(options.fromMs)) {
+    clauses.push("s.modified_ms >= ?");
+    params.push(options.fromMs);
+  }
+  if (typeof options.toMs === "number" && Number.isFinite(options.toMs)) {
+    clauses.push("s.modified_ms <= ?");
+    params.push(options.toMs);
+  }
+  for (const rawTerm of options.terms) {
+    if (rawTerm.includes("\0")) {
+      // NUL 控制字符在会话正文中不可能出现，安全返回空集避免 SQLite C 字符串截断或崩溃
+      return [];
+    }
+    const lower = rawTerm.trim().toLowerCase();
+    if (!lower) continue;
+    clauses.push(
+      "instr(lower(s.name || char(10) || s.first_message || char(10) || s.search_text || char(10) || s.cwd || char(10) || s.id), ?) > 0"
+    );
+    params.push(lower);
+  }
+  const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const sql = `
+    SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
+    FROM session_index s
+    ${whereClause}
+    ORDER BY s.modified_ms DESC, s.path ASC
+    LIMIT ?
+  `;
+  params.push(options.maxRows);
+  return getCachedStatement(db, sql).all(...params).map(options.rowToRecord);
 }
 
 /**
@@ -179,18 +228,27 @@ export function querySqliteSessionsFts<TRecord>(
     rowToRecord: (row: Record<string, unknown>) => TRecord;
   }
 ): TRecord[] {
+  const maxRows = Math.min(Math.max((options.limit ?? 50) * 4, 150), 1000);
+  if (options.terms.some((t) => t.includes("\0"))) {
+    return [];
+  }
   const { ftsQuery, shortTerms } = options.ftsEnabled
     ? buildFtsTrigramQuery(options.terms)
     : { ftsQuery: null, shortTerms: options.terms };
 
-  const clauses: string[] = [];
-  const params: SqliteParamValue[] = [];
-  const maxRows = Math.min(Math.max((options.limit ?? 50) * 4, 150), 1000);
-
-  if (ftsQuery) {
-    clauses.push("session_index_fts MATCH ?");
-    params.push(ftsQuery);
+  if (!ftsQuery) {
+    return buildPlainTableQuery(db, {
+      terms: shortTerms,
+      cwdKey: options.cwdKey,
+      fromMs: options.fromMs,
+      toMs: options.toMs,
+      maxRows,
+      rowToRecord: options.rowToRecord
+    });
   }
+
+  const clauses: string[] = ["session_index_fts MATCH ?"];
+  const params: SqliteParamValue[] = [ftsQuery];
   if (options.cwdKey) {
     clauses.push("s.cwd_key = ?");
     params.push(options.cwdKey);
@@ -211,7 +269,7 @@ export function querySqliteSessionsFts<TRecord>(
     params.push(lower);
   }
 
-  const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const whereClause = `WHERE ${clauses.join(" AND ")}`;
   const ftsOnly =
     Boolean(ftsQuery) &&
     !options.cwdKey &&
@@ -221,36 +279,43 @@ export function querySqliteSessionsFts<TRecord>(
   const sql = ftsOnly
     ? `
       WITH fts_hits AS (
-        SELECT rowid
+        SELECT rowid, bm25(session_index_fts, 10.0, 6.0, 2.0, 1.0, 1.0) AS fts_rank
         FROM session_index_fts
         WHERE session_index_fts MATCH ?
-        ORDER BY rowid DESC
+        ORDER BY fts_rank ASC, rowid DESC
         LIMIT ?
       )
       SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
       FROM fts_hits
       JOIN session_index s ON s.rowid = fts_hits.rowid
-      ORDER BY s.modified_ms DESC
+      ORDER BY fts_hits.fts_rank ASC, s.modified_ms DESC
     `
-    : ftsQuery
-      ? `
+    : `
       SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
       FROM session_index_fts
       JOIN session_index s ON s.rowid = session_index_fts.rowid
       ${whereClause}
       ORDER BY bm25(session_index_fts, 10.0, 6.0, 2.0, 1.0, 1.0) ASC, s.modified_ms DESC
       LIMIT ?
-    `
-      : `
-      SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
-      FROM session_index s
-      ${whereClause}
-      ORDER BY s.modified_ms DESC, s.path ASC
-      LIMIT ?
     `;
 
-  params.push(maxRows);
-  return getCachedStatement(db, sql).all(...params).map(options.rowToRecord);
+  try {
+    return getCachedStatement(db, sql).all(...params, maxRows).map(options.rowToRecord);
+  } catch {
+    // catch-ok: FTS5 MATCH 对特殊控制符/畸形语法或损坏索引抛错时平滑降级为主表检索
+    try {
+      return buildPlainTableQuery(db, {
+        terms: options.terms,
+        cwdKey: options.cwdKey,
+        fromMs: options.fromMs,
+        toMs: options.toMs,
+        maxRows,
+        rowToRecord: options.rowToRecord
+      });
+    } catch {
+      return [];
+    }
+  }
 }
 
 /** 对检索候选会话记录执行精确子串复核与多维相关性评分排序 */

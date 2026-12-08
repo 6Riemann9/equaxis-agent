@@ -940,3 +940,54 @@ test("projects-service 集成：buildGlobalSessionEntries、queryIndexedGlobalSe
   deleteSessionFileSafe(fileGone, fx.homeDir, store);
   assert.equal(store.getByPath(fileGone), undefined);
 });
+
+test("FTS5 检索对 NUL 控制符、畸形语法安全降级不崩溃，且按相关性排序不被 rowid DESC 提前截断", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-fts-safety-"));
+  const store = new SessionIndexStore({ dbPath: path.join(root, "fts-safety.sqlite") });
+  t.after(() => {
+    store.close();
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 40 });
+  });
+
+  const baseMs = Date.parse("2026-12-01T00:00:00.000Z");
+  const rows = [];
+  // 先写入一条标题精确匹配的早期 rowid 记录，再写入 220 条仅在正文末端包含目标词的新 rowid 记录
+  rows.push({
+    id: "sess-title-match",
+    path: path.join(root, "p", "sess-title.jsonl"),
+    cwd: path.join(root, "p"),
+    name: "magpie_target_token 标题直接命中",
+    firstMessage: "排查 magpie_target_token 排序",
+    messageCount: 2,
+    createdAt: new Date(baseMs).toISOString(),
+    modifiedAt: new Date(baseMs + 500_000).toISOString(),
+    fileSizeBytes: 512,
+    mtimeMs: baseMs + 500_000,
+    searchText: "magpie_target_token 标题直接命中"
+  });
+  for (let i = 0; i < 220; i += 1) {
+    const ts = new Date(baseMs + i * 1000).toISOString();
+    rows.push({
+      id: `sess-noise-${i}`,
+      path: path.join(root, "p", `noise-${i}.jsonl`),
+      cwd: path.join(root, "p"),
+      name: `普通任务 ${i}`,
+      firstMessage: `日常巡检 ${i}`,
+      messageCount: 1,
+      createdAt: ts,
+      modifiedAt: ts,
+      fileSizeBytes: 256,
+      mtimeMs: baseMs + i * 1000,
+      searchText: `正文填充词 magpie_target_token 编号 ${i}`
+    });
+  }
+  store.upsertRecordsBatch(rows);
+
+  const ranked = store.searchIndexedSessions({ query: "magpie_target_token", limit: 10 });
+  assert.ok(ranked.length > 0);
+  assert.equal(ranked[0].id, "sess-title-match");
+
+  assert.deepEqual(store.searchIndexedSessions({ query: "hello\u0000world" }), []);
+  assert.deepEqual(store.searchIndexedSessions({ query: 'unmatched"quote\u0000' }), []);
+  assert.deepEqual(store.searchIndexedSessions({ query: "NEAR(a b" }), []);
+});
