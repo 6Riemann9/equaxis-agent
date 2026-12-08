@@ -1,5 +1,6 @@
 mod checkpoint_engine;
 mod fs_engine;
+mod git_diff_parser;
 mod git_engine;
 mod path_guard;
 mod pty_engine;
