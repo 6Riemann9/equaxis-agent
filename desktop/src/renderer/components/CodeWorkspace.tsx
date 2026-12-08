@@ -395,18 +395,27 @@ export const CodeWorkspace: React.FC = () => {
   const renderPaneContent = (pane: WorkspacePaneId) => {
     const tileSessionId = extractSessionPaneId(pane);
     if (tileSessionId) {
-      return <ChatThreadPane sessionId={tileSessionId} isWorkspaceTile />;
+      return (
+        <ChatThreadPane
+          sessionId={tileSessionId}
+          isWorkspaceTile
+          findScopeId={`code-tile:${pane}`}
+          isPrimaryFindPane={false}
+        />
+      );
     }
     switch (pane) {
       case "chat":
         if (splitSessionId && !openPanes.includes(makeSessionPaneId(splitSessionId))) {
           const isVerticalSplit = splitCompareSide === "top" || splitCompareSide === "bottom";
           const compareFirst = splitCompareSide === "left" || splitCompareSide === "top";
-          const activePaneNode = <ChatThreadPane />;
+          const activePaneNode = <ChatThreadPane findScopeId="code-primary" isPrimaryFindPane />;
           const comparePaneNode = (
             <ChatThreadPane
               sessionId={splitSessionId}
               isSplitCompare
+              findScopeId={`code-split:${splitSessionId}`}
+              isPrimaryFindPane={false}
               onCloseSplit={() => setSplitSessionId(null)}
             />
           );
@@ -494,7 +503,7 @@ export const CodeWorkspace: React.FC = () => {
             </div>
           );
         }
-        return <ChatThreadPane isWorkspaceTile={isMultiPane} />;
+        return <ChatThreadPane isWorkspaceTile={isMultiPane} findScopeId="code-primary" isPrimaryFindPane />;
       case "diff":
         return <ChangesPane />;
       case "files":

@@ -77,6 +77,7 @@ export const HighlightedText: React.FC<{
           <mark
             key={idx}
             data-testid="chat-find-highlight"
+            data-find-active={active ? "true" : undefined}
             className={
               active
                 ? "rounded-sm bg-[var(--accent-primary)]/35 px-0.5 text-[var(--text-primary)] ring-1 ring-[var(--accent-primary)]"

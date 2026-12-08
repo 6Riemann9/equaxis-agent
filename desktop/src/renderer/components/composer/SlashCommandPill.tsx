@@ -75,6 +75,7 @@ export const SlashCommandIcon: React.FC<{
 export interface SlashCommandPillProps {
   name: string;
   variant: "composer" | "message";
+  children?: React.ReactNode;
   onRemove?: () => void;
   removeLabel?: string;
   testId?: string;
@@ -86,6 +87,7 @@ export interface SlashCommandPillProps {
 export const SlashCommandPill: React.FC<SlashCommandPillProps> = ({
   name,
   variant,
+  children,
   onRemove,
   removeLabel,
   testId
@@ -131,7 +133,7 @@ export const SlashCommandPill: React.FC<SlashCommandPillProps> = ({
       className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)]/85 bg-[var(--bg-elevated)]/85 px-2 py-0.5 text-[12px] font-medium leading-snug text-[var(--text-primary)] shadow-[0_1px_1px_rgba(0,0,0,0.04)] align-baseline"
     >
       <SlashCommandIcon name={name} className="h-3.5 w-3.5 shrink-0" />
-      <span className="leading-none">{name}</span>
+      <span className="leading-none">{children ?? name}</span>
     </span>
   );
 };

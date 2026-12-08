@@ -5,7 +5,13 @@ import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcut
 import type { WorkspaceTrustStatus } from "@shared/protocol";
 import { getDesktopClient } from "./lib/client";
 import { normalizeProjectPathKey } from "./lib/layout-presets";
-import { filterSessionsByMode, orderQuickSwitchSessions, readSessionSortBy } from "./lib/session-order";
+import {
+  filterSessionsByMode,
+  orderQuickSwitchSessions,
+  readManualSessionOrder,
+  readSessionSortBy
+} from "./lib/session-order";
+import { isSwarmWorkerSession } from "./lib/swarm-sessions";
 import { TopNavBar } from "./components/TopNavBar";
 import { useWindowBootstrap } from "./hooks/useWindowBootstrap";
 import { useDesktopStore } from "./store/useDesktopStore";
@@ -249,11 +255,13 @@ export const App: React.FC = () => {
 
       const slotIdx = matchSessionSlotShortcut(e);
       if (slotIdx !== null) {
-        const modeSessions = filterSessionsByMode(state.sessions, state.sessionMeta, state.topMode);
+        const modeSessions = filterSessionsByMode(state.sessions, state.sessionMeta, state.topMode)
+          .filter((session) => !isSwarmWorkerSession(session));
         const ordered = orderQuickSwitchSessions(
           modeSessions,
           state.sessionMeta,
-          readSessionSortBy()
+          readSessionSortBy(),
+          readManualSessionOrder()
         );
         const targetSession = ordered[slotIdx];
         if (targetSession) {
@@ -303,7 +311,12 @@ export const App: React.FC = () => {
 
       if (matchesShortcutEvent(shortcuts.toggleSideChat, e)) {
         e.preventDefault();
-        if (state.sidebarView !== "sessions" || state.topMode !== "code") {
+        if (state.topMode === "chat") {
+          if (state.sidebarView !== "sessions") {
+            state.setSidebarView("sessions");
+          }
+          state.setSideChatDrawerOpen(!state.sideChatDrawerOpen);
+        } else if (state.sidebarView !== "sessions" || state.topMode !== "code") {
           state.setSidebarView("sessions");
           state.setTopMode("code");
           state.openPane("sidechat");

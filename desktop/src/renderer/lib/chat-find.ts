@@ -1,4 +1,5 @@
 import type { ChatMessage } from "@shared/protocol";
+import { stripPromptInstruction } from "../../shared/prompt-instruction";
 
 export type ChatFindSection = "text" | "thinking" | "toolArgs" | "toolOutput";
 
@@ -38,7 +39,9 @@ export function findMatchesInMessages(messages: readonly ChatMessage[], query: s
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i];
     if (!msg) continue;
-    let textCount = countCaseInsensitiveMatches(msg.text ?? "", needleLower);
+    const searchableText =
+      msg.role === "user" ? stripPromptInstruction(msg.text ?? "") : (msg.text ?? "");
+    let textCount = countCaseInsensitiveMatches(searchableText, needleLower);
     if (Array.isArray(msg.attachments)) {
       for (const att of msg.attachments) {
         if (att?.kind === "quote" && att.content) {
