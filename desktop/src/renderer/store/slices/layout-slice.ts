@@ -327,17 +327,19 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
         };
       }
       const nextLastActive = { ...state.lastActiveSessionByMode };
+      const sessionList = state.sessions ?? [];
+      const metaMap = state.sessionMeta ?? {};
       if (
         state.activeSessionId &&
-        resolveSessionMode(state.activeSessionId, state.sessionMeta) === state.topMode
+        resolveSessionMode(state.activeSessionId, metaMap) === state.topMode
       ) {
         nextLastActive[state.topMode] = state.activeSessionId;
       }
-      const candidates = state.sessions.filter(
+      const candidates = sessionList.filter(
         (s) =>
           !isSwarmWorkerSession(s) &&
-          !state.sessionMeta[s.id]?.archived &&
-          resolveSessionMode(s.id, state.sessionMeta) === nextMode
+          !metaMap[s.id]?.archived &&
+          resolveSessionMode(s.id, metaMap) === nextMode
       );
       const preferredId = nextLastActive[nextMode];
       const preferred = preferredId ? candidates.find((s) => s.id === preferredId) : undefined;
