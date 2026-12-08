@@ -32,6 +32,7 @@ import { createFallbackGreetingSeed, getWelcomePlaceholder, pickSessionWelcomeGr
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
 import { collectPanes } from "../lib/split-layout";
+import { filterApprovalsForSession } from "../store/slices/session-helpers";
 import { ChatMarkdownContent } from "./ChatMarkdownContent";
 import { ChatThreadPane } from "./ChatThreadPane";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
@@ -178,7 +179,7 @@ export const ChatMessageItem: React.FC<{
               timestamp={message.timestamp}
               copyText={cleanCopyText}
               locale={locale}
-              disabledActions={isSessionRunning}
+              disabledActions={isSessionRunning || submittingEdit}
               onFork={onFork ? () => onFork(message.entryId ?? message.id) : undefined}
               onRetry={onRetry ? () => onRetry(message.id, message.text) : undefined}
               onEdit={onStartEdit ? () => onStartEdit(message.id) : undefined}
@@ -290,7 +291,7 @@ export const ChatMessageItem: React.FC<{
                 copyText={copyText}
                 locale={locale}
                 pinned={isPinned}
-                disabledActions={isSessionRunning}
+                disabledActions={isSessionRunning || submittingEdit}
                 onFork={onFork ? () => onFork(headerMsg.entryId ?? headerMsg.id) : undefined}
                 onTogglePin={onTogglePin ? () => onTogglePin(turnGroup.id) : undefined}
               />
@@ -460,12 +461,11 @@ export const ChatModeView: React.FC = () => {
   const userAvatar = useDesktopStore((s) => s.settings.profile.avatar);
   const widthClass = getTranscriptWidthClass(transcriptWidth);
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
-  const isActiveAborting = useIsSessionAborting(activeSessionId);
-
   const activeApprovals = useMemo(
-    () => approvals.filter((a) => !a.sessionId || a.sessionId === activeSessionId),
+    () => filterApprovalsForSession(approvals, activeSessionId),
     [approvals, activeSessionId]
   );
+  const isActiveAborting = useIsSessionAborting(activeSessionId);
 
   const t = useT(locale);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -631,16 +631,38 @@ export const ChatModeView: React.FC = () => {
 
   const handleRetryMessage = useCallback(
     (msgId?: string, text?: string) => {
-      if (!activeSessionId || !msgId || !text?.trim()) return;
-      void rewindAndResendMessage(activeSessionId, msgId, text);
+      if (!activeSessionId || !msgId || submittingEditRef.current) return;
+      const targetMsg = messages.find((m) => m.id === msgId);
+      const hasPayload = Boolean(
+        text?.trim() ||
+          targetMsg?.attachments?.length ||
+          targetMsg?.reviewComments?.length ||
+          targetMsg?.images?.length
+      );
+      if (!hasPayload) return;
+      submittingEditRef.current = true;
+      setSubmittingEdit(true);
+      void rewindAndResendMessage(
+        activeSessionId,
+        msgId,
+        text ?? targetMsg?.text ?? ""
+      ).finally(() => {
+        submittingEditRef.current = false;
+        setSubmittingEdit(false);
+      });
     },
-    [activeSessionId, rewindAndResendMessage]
+    [activeSessionId, messages, rewindAndResendMessage]
   );
 
   const handleForkMessage = useCallback(
     (targetMsgId: string) => {
-      if (!activeSessionId) return;
-      void forkSessionAtMessage(activeSessionId, targetMsgId);
+      if (!activeSessionId || submittingEditRef.current) return;
+      submittingEditRef.current = true;
+      setSubmittingEdit(true);
+      void forkSessionAtMessage(activeSessionId, targetMsgId).finally(() => {
+        submittingEditRef.current = false;
+        setSubmittingEdit(false);
+      });
     },
     [activeSessionId, forkSessionAtMessage]
   );

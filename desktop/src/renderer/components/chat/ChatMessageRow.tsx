@@ -160,7 +160,7 @@ export const SystemAndUserMessageRow: React.FC<{
             timestamp={message.timestamp}
             copyText={cleanCopyText}
             locale={locale}
-            disabledActions={isReadOnly || isSessionRunning}
+            disabledActions={isReadOnly || isSessionRunning || submittingEdit}
             onFork={onFork ? () => onFork(message.entryId ?? message.id) : undefined}
             onRetry={onRetry ? () => onRetry(message.id, message.text) : undefined}
             onEdit={onStartEdit ? () => onStartEdit(message.id) : undefined}
@@ -185,6 +185,7 @@ export const AssistantTurnMessageRow: React.FC<{
   isPinned: boolean;
   isSessionRunning: boolean;
   isReadOnly: boolean;
+  submittingEdit?: boolean;
   onExecuteAuto: () => void;
   onExecuteStep: () => void;
   onExecuteSwarm: () => void;
@@ -203,6 +204,7 @@ export const AssistantTurnMessageRow: React.FC<{
   isPinned,
   isSessionRunning,
   isReadOnly,
+  submittingEdit = false,
   onExecuteAuto,
   onExecuteStep,
   onExecuteSwarm,
@@ -325,7 +327,7 @@ export const AssistantTurnMessageRow: React.FC<{
           copyText={copyText}
           locale={locale}
           pinned={isPinned}
-          disabledActions={isReadOnly || isSessionRunning}
+          disabledActions={isReadOnly || isSessionRunning || submittingEdit}
           onFork={onFork ? () => onFork(headerMsg.entryId ?? headerMsg.id) : undefined}
           onTogglePin={onTogglePin ? () => onTogglePin(turnGroup.id) : undefined}
         />
