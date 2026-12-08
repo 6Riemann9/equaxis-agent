@@ -815,3 +815,99 @@ test("partitionPinnedSessions、formatCompactRelativeAge 与多维度分组（re
   assert.deepEqual(statusGroups[2]?.items.map((s) => s.id), ["s-arch"]);
   assert.deepEqual(statusGroups[3]?.items.map((s) => s.id), ["s-scratch"]);
 });
+
+test("isInternalCompanionWorkspacePath 过滤 Companion 队友工作区并防止劫持顶层侧栏项目", async () => {
+  const { sidebarProjects } = await loadLibModules();
+  const { isInternalCompanionWorkspacePath, buildSidebarProjectGroups } = sidebarProjects;
+
+  const docWriterPath = "D:\\test\\my-text-equaxis\\.pi\\companion\\workspaces\\doc-writer";
+  assert.equal(isInternalCompanionWorkspacePath(docWriterPath), true);
+  assert.equal(isInternalCompanionWorkspacePath("/srv/repo/.pi/companion/workspaces/reviewer"), true);
+  assert.equal(isInternalCompanionWorkspacePath("D:\\test\\my-text-equaxis"), false);
+  assert.equal(isInternalCompanionWorkspacePath("D:\\test\\doc-writer"), false);
+  assert.equal(isInternalCompanionWorkspacePath("D:\\test\\my-text-equaxis\\.pi\\companion"), false);
+
+  const mainSession = makeSession({
+    id: "s-main",
+    cwd: "D:\\test\\my-text-equaxis",
+    name: "hello",
+    updatedAt: "2026-12-08T15:50:00.000Z"
+  });
+  const docWriterSession = makeSession({
+    id: "s-doc-writer",
+    cwd: docWriterPath,
+    name: "doc-writer turn",
+    updatedAt: "2026-12-08T16:15:18.000Z"
+  });
+  const mainProj = makeProject({
+    id: "p-main",
+    name: "my-text-equaxis",
+    path: "D:\\test\\my-text-equaxis",
+    lastOpenedAt: 2000
+  });
+  const dirtyCompanionProj = makeProject({
+    id: "p-doc-writer",
+    name: "doc-writer",
+    path: docWriterPath,
+    lastOpenedAt: 999999
+  });
+
+  // 1. activeCwd 误切入 Companion 子目录且注册表中混入伪项目时：仍归属父项目且不再生成 doc-writer 顶层组
+  const groupsWithParent = buildSidebarProjectGroups({
+    registeredProjects: [mainProj, dirtyCompanionProj],
+    sessions: [docWriterSession, mainSession],
+    activeCwd: docWriterPath,
+    sessionGroupBy: "project",
+    isZh: true
+  });
+  assert.equal(groupsWithParent.length, 1);
+  assert.equal(groupsWithParent[0].key, "p-main");
+  assert.equal(groupsWithParent[0].label, "my-text-equaxis");
+  assert.equal(groupsWithParent[0].isActiveProject, true);
+  assert.deepEqual(
+    groupsWithParent[0].items.map((s) => s.id),
+    ["s-doc-writer", "s-main"]
+  );
+
+  // 2. 即使父项目未注册且 activeCwd 指向 Companion 内部目录：也不凭空合成 doc-writer 伪项目组
+  const groupsWithoutParent = buildSidebarProjectGroups({
+    registeredProjects: [],
+    sessions: [docWriterSession],
+    activeCwd: docWriterPath,
+    sessionGroupBy: "project",
+    isZh: true
+  });
+  assert.deepEqual(
+    groupsWithoutParent.map((g) => g.key),
+    ["__unassigned__"]
+  );
+
+  // 3. repo 模式将 Companion 子目录并入主仓库
+  const repoGroups = buildSidebarProjectGroups({
+    registeredProjects: [mainProj],
+    sessions: [docWriterSession, mainSession],
+    activeCwd: "D:\\test\\my-text-equaxis",
+    sessionGroupBy: "repo",
+    isZh: true
+  });
+  assert.equal(repoGroups.length, 1);
+  assert.equal(repoGroups[0].kind, "repo");
+  assert.equal(repoGroups[0].label, "my-text-equaxis");
+
+  // 4. environment 模式下保持 env:local（不误标为 env:worktree）
+  const envGroups = buildSidebarProjectGroups({
+    registeredProjects: [mainProj],
+    sessions: [docWriterSession],
+    activeCwd: "D:\\test\\my-text-equaxis",
+    sessionGroupBy: "environment",
+    isZh: true
+  });
+  assert.deepEqual(
+    envGroups.map((g) => g.key),
+    ["env:local"]
+  );
+  assert.deepEqual(
+    envGroups[0].items.map((s) => s.id),
+    ["s-doc-writer"]
+  );
+});

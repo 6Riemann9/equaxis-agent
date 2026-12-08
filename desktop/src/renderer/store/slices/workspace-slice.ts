@@ -4,6 +4,8 @@ import { encodeUtf8ToBase64, getDesktopClient } from "../../lib/client";
 import { resolveEffectiveProjectDefault } from "../../lib/model-identity";
 import { resolveEffectiveDefaultPermissionMode } from "../../lib/permission-defaults";
 import { resolveSessionMode } from "../../lib/session-order";
+import { isInternalCompanionWorkspacePath } from "../../lib/sidebar-projects";
+import { isSwarmWorkerSession } from "../../lib/swarm-sessions";
 import { normalizeMcpAppResource, type McpAppResourceInput } from "../../lib/mcp-apps";
 import {
   collectOpenSessionIds,
@@ -265,13 +267,15 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             return;
           }
 
-          // 过滤属于当前工作区（精确匹配或子目录 Worktree）的未归档 Code 会话作为自动选中候选
+          // 过滤属于当前工作区（精确匹配或子目录 Worktree）的未归档主会话，排除 Swarm 与 Companion 队友内部会话
           const latestMetaMap = get().sessionMeta;
           const workspaceSessions = allSessions.filter(
             (s) =>
               resolveSessionMode(s.id, latestMetaMap) === "code" &&
               isSameOrSubClientPath(cwd, s.cwd) &&
-              !latestMetaMap[s.id]?.archived
+              !latestMetaMap[s.id]?.archived &&
+              !isSwarmWorkerSession(s) &&
+              !isInternalCompanionWorkspacePath(s.cwd)
           );
           const currentActive = get().activeSessionId;
           const currentActiveSession = currentActive
@@ -283,7 +287,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
 
           if (get().topMode !== "chat" && !activeValidInWorkspace) {
             if (workspaceSessions.length > 0) {
-              await get().selectSession(workspaceSessions[0]);
+              await get().selectSession(workspaceSessions[0], { keepWorkspace: true });
             } else if (currentActive !== null) {
               set({
                 activeSessionId: null,

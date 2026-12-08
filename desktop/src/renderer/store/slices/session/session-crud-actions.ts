@@ -28,6 +28,7 @@ import {
   swapSessionLeafWithPrimary
 } from "../../../lib/split-layout";
 import { isSwarmWorkerSession, resolveSwarmCwd } from "../../../lib/swarm-sessions";
+import { isInternalCompanionWorkspacePath } from "../../../lib/sidebar-projects";
 import { parseCompositeSlashCommands } from "../../../lib/slash-commands";
 import { removeSessionAccess, touchSessionAccess } from "../../session-retention";
 import { persistPaneLayout } from "../layout-slice";
@@ -564,6 +565,7 @@ export function createSessionCrudActions(deps: {
         targetMode !== "chat" &&
           !opts?.keepWorkspace &&
           !isSwarmWorkerSession(session) &&
+          !isInternalCompanionWorkspacePath(session.cwd) &&
           session.cwd &&
           normalizeClientPath(session.cwd) !== normalizeClientPath(get().cwd)
       );

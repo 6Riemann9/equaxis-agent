@@ -147,14 +147,28 @@ export function normalizePathForCompare(targetPath: string): string {
 const INTERNAL_WORKTREE_PATH_RE =
   /(?:^|\/)(?:\.pi\/runtime\/worktrees|\.worktrees|\.equaxis\/worktrees)(?:\/|$)/;
 
+const INTERNAL_COMPANION_WORKSPACE_PATH_RE =
+  /(?:^|\/)\.pi\/companion\/workspaces(?:\/|$)/;
+
+function normalizeSlashPathLower(targetPath: string): string {
+  if (typeof targetPath !== "string") return "";
+  return targetPath.trim().replace(/\\/g, "/").toLowerCase();
+}
+
 /**
  * 判断路径是否位于内部 Worktree 隔离目录（不得注册为侧边栏顶层项目）。
  */
 export function isInternalWorktreePath(targetPath: string): boolean {
-  if (typeof targetPath !== "string") return false;
-  const normalized = targetPath.trim().replace(/\\/g, "/").toLowerCase();
-  if (!normalized) return false;
-  return INTERNAL_WORKTREE_PATH_RE.test(normalized);
+  const normalized = normalizeSlashPathLower(targetPath);
+  return Boolean(normalized && INTERNAL_WORKTREE_PATH_RE.test(normalized));
+}
+
+/**
+ * 判断路径是否位于项目内部 Companion 队友工作区（不得注册为侧边栏顶层项目）。
+ */
+export function isInternalCompanionWorkspacePath(targetPath: string): boolean {
+  const normalized = normalizeSlashPathLower(targetPath);
+  return Boolean(normalized && INTERNAL_COMPANION_WORKSPACE_PATH_RE.test(normalized));
 }
 
 export function isRootFilesystemPath(targetPath: string): boolean {
@@ -329,7 +343,13 @@ export function readProjectRegistry(
     const rawPath = typeof rec.path === "string" ? rec.path.trim() : "";
     if (!rawPath) continue;
     const resolved = path.resolve(rawPath);
-    if (isRootFilesystemPath(resolved) || isInternalWorktreePath(resolved)) continue;
+    if (
+      isRootFilesystemPath(resolved) ||
+      isInternalWorktreePath(resolved) ||
+      isInternalCompanionWorkspacePath(resolved)
+    ) {
+      continue;
+    }
     const key = normalizePathForCompare(resolved);
     const defaultName = path.basename(resolved) || resolved;
     const name =

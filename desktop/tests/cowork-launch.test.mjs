@@ -90,7 +90,9 @@ async function loadModules() {
         }),
         build({
           entryPoints: {
-            "session-helpers": path.join(desktopRoot, "src", "main", "agent-bridge", "session-helpers.ts")
+            "session-helpers": path.join(desktopRoot, "src", "main", "agent-bridge", "session-helpers.ts"),
+            "projects-service": path.join(desktopRoot, "src", "main", "projects-service.ts"),
+            "project-session-handlers": path.join(desktopRoot, "src", "main", "desktop-runtime", "project-session-handlers.ts")
           },
           outdir: mainOutDir,
           outExtension: { ".js": ".mjs" },
@@ -101,16 +103,18 @@ async function loadModules() {
           target: "node22",
           tsconfig: path.join(desktopRoot, "tsconfig.json"),
           alias: getProtocolEsbuildAlias(repoRoot),
-          external: ["electron", "ws", "@earendil-works/*", "fsevents"],
+          external: ["electron", "ws", "@earendil-works/*", "fsevents", "node:sqlite"],
           logLevel: "silent"
         })
       ]);
 
-      const [uiMod, sessionHelpersMod] = await Promise.all([
+      const [uiMod, sessionHelpersMod, projectsServiceMod, projectHandlersMod] = await Promise.all([
         import(pathToFileURL(path.join(uiOutDir, "bundle.mjs")).href),
-        import(pathToFileURL(path.join(mainOutDir, "session-helpers.mjs")).href)
+        import(pathToFileURL(path.join(mainOutDir, "session-helpers.mjs")).href),
+        import(pathToFileURL(path.join(mainOutDir, "projects-service.mjs")).href),
+        import(pathToFileURL(path.join(mainOutDir, "project-session-handlers.mjs")).href)
       ]);
-      return { uiMod, sessionHelpersMod };
+      return { uiMod, sessionHelpersMod, projectsServiceMod, projectHandlersMod };
     })();
   }
   return await compiledPromise;
@@ -305,4 +309,160 @@ test("COWORK_ENABLED 为 false 时，setSidebarView('cowork') 自动回落到 's
   useDesktopStore.setState({ sidebarView: "sessions" });
   useDesktopStore.getState().setSidebarView("cowork");
   assert.equal(useDesktopStore.getState().sidebarView, "sessions");
+});
+
+test("projects-service 与 projectsAddOperation 自动过滤并拒绝注册 Companion 内部工作区", async () => {
+  const { projectsServiceMod, projectHandlersMod } = await loadModules();
+  const { isInternalCompanionWorkspacePath, readProjectRegistry } = projectsServiceMod;
+  const { projectsAddOperation } = projectHandlersMod;
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-proj-companion-"));
+  tempWorkspaces.push(tmpRoot);
+  const projectDir = path.join(tmpRoot, "my-text-equaxis");
+  const companionDir = path.join(projectDir, ".pi", "companion", "workspaces", "doc-writer");
+  fs.mkdirSync(companionDir, { recursive: true });
+
+  assert.equal(isInternalCompanionWorkspacePath(companionDir), true);
+  assert.equal(isInternalCompanionWorkspacePath(projectDir), false);
+
+  const projectsFile = path.join(tmpRoot, "desktop-projects.json");
+  fs.writeFileSync(
+    projectsFile,
+    JSON.stringify({
+      version: 1,
+      projects: [
+        { id: "p-main", name: "my-text-equaxis", path: projectDir, pinned: false, addedAt: 1, lastOpenedAt: 10 },
+        { id: "p-bad", name: "doc-writer", path: companionDir, pinned: false, addedAt: 2, lastOpenedAt: 999 }
+      ]
+    }),
+    "utf8"
+  );
+
+  const cleaned = readProjectRegistry(projectsFile);
+  assert.equal(cleaned.length, 1);
+  assert.equal(path.resolve(cleaned[0].path), path.resolve(projectDir));
+
+  await assert.rejects(
+    projectsAddOperation(
+      {
+        repoRoot: tmpRoot,
+        projectsFile,
+        uiStateFile: path.join(tmpRoot, "ui.json"),
+        scratchSessionsDir: path.join(tmpRoot, "scratch"),
+        workspaceAuth: {
+          recentWorkspaces: [],
+          isScratchWorkspace: () => false,
+          authorizeWorkspace: () => {}
+        },
+        agentBridge: { sessionsList: async () => [] },
+        sessionIndexService: {}
+      },
+      { path: companionDir }
+    ),
+    /Companion internal workspace directory cannot be registered/
+  );
+});
+
+test("selectSession 与 refreshWorkspace 不被 Companion 内部工作区会话劫持工作区 cwd", async () => {
+  const { uiMod } = await loadModules();
+  const { useDesktopStore } = uiMod;
+
+  const mainDir = "D:\\test\\my-text-equaxis";
+  const companionDir = "D:\\test\\my-text-equaxis\\.pi\\companion\\workspaces\\doc-writer";
+  const companionSession = {
+    id: "sess-doc-writer",
+    path: "C:\\sessions\\doc-writer.jsonl",
+    cwd: companionDir,
+    name: "doc-writer turn",
+    updatedAt: "2026-12-08T16:15:18.000Z",
+    isRunning: false,
+    permissionMode: "default"
+  };
+  const mainSession = {
+    id: "sess-main-hello",
+    path: "C:\\sessions\\hello.jsonl",
+    cwd: mainDir,
+    name: "hello",
+    updatedAt: "2026-12-08T15:50:00.000Z",
+    isRunning: false,
+    permissionMode: "default"
+  };
+
+  let switchWorkspaceCalls = [];
+  const sessionListData = [companionSession, mainSession];
+  const prevWindow = globalThis.window;
+  const mockApi = new Proxy(
+    {
+      switchWorkspace: async (params) => {
+        switchWorkspaceCalls.push(params.cwd);
+        return { ok: true };
+      },
+      sessionsRead: async ({ sessionPath }) => ({
+        session: sessionListData.find((s) => s.path === sessionPath) ?? mainSession,
+        messages: [],
+        model: null,
+        thinkingLevel: "off",
+        permissionMode: "default"
+      }),
+      sessionsList: async () => sessionListData,
+      fsTree: async () => [],
+      gitStatus: async () => ({
+        isRepo: false,
+        branch: "",
+        ahead: 0,
+        behind: 0,
+        added: 0,
+        removed: 0,
+        dirty: false,
+        files: [],
+        elapsedMs: 1
+      }),
+      gitDiff: async () => null,
+      gitWorktrees: async () => [],
+      commandsList: async () => [],
+      previewState: async () => ({ active: false, url: null }),
+      approvalsList: async () => [],
+      sessionApprovalRulesList: async () => [],
+      scheduledList: async () => [],
+      memoryStats: async () => null,
+      memoryGraph: async () => null,
+      harnessSnapshot: async () => null,
+      companionOverview: async () => null
+    },
+    {
+      get(target, prop, receiver) {
+        if (Reflect.has(target, prop)) {
+          return Reflect.get(target, prop, receiver);
+        }
+        return async () => null;
+      }
+    }
+  );
+  globalThis.window = { equaxis: mockApi };
+
+  try {
+    useDesktopStore.setState({
+      cwd: mainDir,
+      topMode: "code",
+      activeSessionId: null,
+      activeSessionPath: null,
+      activeSessionCwd: mainDir,
+      sessionMeta: {},
+      sessions: sessionListData
+    });
+
+    // 1. 直接选中 Companion 队友历史会话：不应触发 switchWorkspace 把全局 cwd 切走
+    await useDesktopStore.getState().selectSession(companionSession);
+    assert.equal(useDesktopStore.getState().cwd, mainDir);
+    assert.equal(useDesktopStore.getState().activeSessionId, "sess-doc-writer");
+    assert.deepEqual(switchWorkspaceCalls, []);
+
+    // 2. 重置活跃会话后刷新主工作区：应跳过更新但属于 Companion 的会话，自动选回主会话
+    useDesktopStore.setState({ activeSessionId: null, activeSessionPath: null, cwd: mainDir });
+    await useDesktopStore.getState().refreshWorkspace(mainDir);
+    assert.equal(useDesktopStore.getState().cwd, mainDir);
+    assert.equal(useDesktopStore.getState().activeSessionId, "sess-main-hello");
+  } finally {
+    globalThis.window = prevWindow;
+  }
 });

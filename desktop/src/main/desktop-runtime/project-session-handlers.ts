@@ -23,6 +23,7 @@ import {
   getPiEncodedSessionDir,
   getProjectConfig,
   indexedSessionToDesktopInfo,
+  isInternalCompanionWorkspacePath,
   isRootFilesystemPath,
   normalizePathForCompare,
   readProjectRegistry,
@@ -89,6 +90,9 @@ export async function projectsAddOperation(
   }
   if (isRootFilesystemPath(resolved)) {
     throw new Error("Filesystem root directory cannot be registered as a project");
+  }
+  if (isInternalCompanionWorkspacePath(resolved)) {
+    throw new Error("Companion internal workspace directory cannot be registered as a project");
   }
 
   if (fs.existsSync(resolved)) {
