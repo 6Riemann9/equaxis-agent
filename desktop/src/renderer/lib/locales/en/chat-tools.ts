@@ -24,6 +24,15 @@ export const enChatTools = {
   "chatTools.workedStepToolSummary": "{steps} steps · {tools} tools",
   "chatTools.workingInProgress": "Working…",
   "chatTools.toggleWorkLog": "Toggle thinking and tool work log",
+  "chatTools.workCmdOne": "Ran 1 command",
+  "chatTools.workCmdMany": "Ran {count} commands",
+  "chatTools.workEditOne": "edited 1 file",
+  "chatTools.workEditMany": "edited {count} files",
+  "chatTools.workCreateOne": "created 1 file",
+  "chatTools.workCreateMany": "created {count} files",
+  "chatTools.workFailedCount": "{count} failed",
+  "chatTools.workJoiner": ", ",
+  "chatTools.workCountAria": "Diff stats +{added} -{removed}",
 
   // Image Lightbox
   "chatTools.lightboxTitle": "Image Preview",

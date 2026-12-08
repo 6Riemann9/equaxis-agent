@@ -10,6 +10,7 @@ import { getDesktopClient } from "../lib/client";
 import { registerLocaleHook, type Locale } from "../lib/i18n";
 import { resolveEffectiveProjectDefault } from "../lib/model-identity";
 import { resolveEffectiveDefaultPermissionMode } from "../lib/permission-defaults";
+import { mergeServerAndLocalSessionMeta } from "../lib/session-order";
 import {
   pruneSessionCaches,
   touchSessionAccess,
@@ -262,7 +263,7 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
           projectDefaultPermissionMode,
           permissionMode: initialPermissionMode,
           activeModel: defaultModel,
-          sessionMeta: sessionMeta ?? {},
+          sessionMeta: mergeServerAndLocalSessionMeta(sessionMeta ?? {}),
           sshHosts: sshHosts ?? [],
           selectedSshHost: sshHosts?.[0]?.alias ?? null
         });

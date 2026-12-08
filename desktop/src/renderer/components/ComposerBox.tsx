@@ -1,14 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { CornerDownLeft, ListPlus, Square, X } from "lucide-react";
-import type { FileSearchMatch, InlineReviewComment, MidTurnSendMode } from "@shared/protocol";
+import type { FileSearchMatch, MidTurnSendMode } from "@shared/protocol";
 import { useIsSessionAborting } from "../lib/abort-state";
 import { getDesktopClient } from "../lib/client";
 import {
-  estimateSessionContextUsage, extractPromptImages, formatAttachmentPromptPrefix,
-  isSupportedImageMime, readBrowserFilesToAttachments, toChatMessageAttachments,
-  type ComposerAttachment
+  appendCommandAttachment,
+  appendMentionAttachment,
+  estimateSessionContextUsage,
+  isSupportedImageMime,
+  readBrowserFilesToAttachments,
+  removeLastInlineTokenAttachment,
+  type ComposerAttachment,
+  type ComposerCommandAttachment,
+  type ComposerMentionAttachment
 } from "../lib/composer-attachments";
-import { createTranslator, type Locale, useT } from "../lib/i18n";
+import { useT } from "../lib/i18n";
 import { resolveSwarmCwd } from "../lib/swarm-sessions";
 import { isImeComposingKeyEvent, useImeSafeEnter } from "../lib/useImeSafeEnter";
 import type { SessionSlice } from "../store/slices/types";
@@ -23,13 +29,19 @@ import { ComposerPlusMenu } from "./composer/ComposerPlusMenu";
 import { ComposerQueueDock } from "./composer/ComposerQueueDock";
 import {
   ComposerSlashMenu, filterSlashCommands, getBuiltinSlashCommands,
-  mergeSlashCommands, parseSwarmSlashCommand
+  mergeSlashCommands
 } from "./composer/ComposerSlashMenu";
+import { executeComposerSubmit, type ComposerSubmitDeps } from "./composer/composer-submit";
+import { ComposerInlineTokens, matchQuickInlineToken } from "./composer/SlashCommandPill";
 import { ComposerVoiceButton, ComposerVoiceErrorBanner, useVoiceDictation } from "./composer/ComposerVoiceControls";
 
 export { MessageAttachmentsList };
+export { executeComposerSubmit, type ComposerSubmitDeps };
+
+const EMPTY_ATTACHMENTS: ComposerAttachment[] = [];
 
 export interface ComposerBoxProps {
+  sessionId?: string;
   mode?: "code" | "chat";
   showEnvBar?: boolean;
   placeholder?: string;
@@ -39,159 +51,6 @@ export interface ComposerBoxProps {
 }
 
 type PopoverKind = "plus" | "perm" | "model" | "context" | ComposerEnvMenuKind | null;
-
-export interface ComposerSubmitDeps extends Partial<{ isZh: boolean }> {
-  mode: "code" | "chat";
-  locale?: Locale;
-  isRunning?: boolean;
-  midTurnSendMode?: MidTurnSendMode;
-  forceSteer?: boolean;
-  activeSessionId: string | null;
-  activeMessagesCount: number;
-  composerDraft: string;
-  attachments: ComposerAttachment[];
-  reviewCommentsCount: number;
-  reviewComments?: InlineReviewComment[];
-  setComposerDraft: (value: string) => void;
-  setAttachments: SessionSlice["setComposerAttachments"];
-  setAttachmentErrors: (errors: string[]) => void;
-  setSubmitError: (error: string | null) => void;
-  closeMenus: () => void;
-  sendPrompt: SessionSlice["sendPrompt"];
-  enqueuePrompt?: SessionSlice["enqueuePrompt"];
-  compactSession: SessionSlice["compactSession"];
-  setPermissionMode: SessionSlice["setPermissionMode"];
-  openSwarmPane?: () => void;
-  readPermissionNotice?: () => string | null;
-  onSubmitted?: () => void;
-  readComposerDraft?: () => string;
-  readAttachments?: () => ComposerAttachment[];
-}
-
-const inFlightComposerSubmitLocks = new Set<string>();
-
-/** 执行 Composer 提交：参数校验后立即乐观清空并在失败/拒绝时精确回滚草稿与附件，同会话加锁防冷启动双发 */
-export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<boolean> {
-  const prevDraft = deps.composerDraft;
-  const prevAttachments = [...deps.attachments];
-  const text = prevDraft.trim();
-  const activeCommentsCount = deps.mode === "chat" ? 0 : deps.reviewCommentsCount;
-  if (!text && activeCommentsCount === 0 && prevAttachments.length === 0) return false;
-
-  const lockKey = deps.activeSessionId || "__new_session__";
-  if (inFlightComposerSubmitLocks.has(lockKey)) return false;
-  inFlightComposerSubmitLocks.add(lockKey);
-
-  try {
-    deps.setSubmitError(null);
-    const resolvedLocale: Locale = deps.locale ?? (deps.isZh === false ? "en" : "zh");
-    const t = createTranslator(resolvedLocale);
-    const clearOptimistically = (clearAttachments = false): void => {
-      deps.setComposerDraft("");
-      if (clearAttachments) {
-        deps.setAttachments([]);
-        deps.setAttachmentErrors([]);
-      }
-      deps.closeMenus();
-    };
-    const failAndRestore = (msg: string, restoreAttachments = false): false => {
-      const currentDraft = deps.readComposerDraft?.();
-      const restoredDraft =
-        currentDraft && currentDraft.trim().length > 0 && currentDraft !== prevDraft
-          ? `${prevDraft}\n${currentDraft}`
-          : prevDraft;
-      deps.setComposerDraft(restoredDraft);
-      if (restoreAttachments) {
-        const currentAttachments = deps.readAttachments?.();
-        if (currentAttachments && currentAttachments.length > 0) {
-          const existingIds = new Set(prevAttachments.map((a) => a.id));
-          deps.setAttachments([...prevAttachments, ...currentAttachments.filter((a) => !existingIds.has(a.id))]);
-        } else {
-          deps.setAttachments(prevAttachments);
-        }
-      }
-      deps.setSubmitError(msg);
-      return false;
-    };
-    const finishSuccess = (clearAttachments = false, alreadyCleared = false): true => {
-      if (!alreadyCleared) clearOptimistically(clearAttachments);
-      deps.onSubmitted?.();
-      return true;
-    };
-    const toErrorMessage = (err: unknown, fallback: string): string =>
-      err instanceof Error && err.message ? err.message : fallback;
-
-    if (text === "/compact") {
-      if (!deps.activeSessionId) return failAndRestore(t("ccs.composer.compactNoSession"));
-      if (deps.activeMessagesCount === 0) return failAndRestore(t("ccs.composer.compactEmptySession"));
-      const fallbackMsg = t("ccs.composer.compactFailed");
-      clearOptimistically(false);
-      try {
-        const result = await deps.compactSession();
-        return result === false ? failAndRestore(deps.readPermissionNotice?.() || fallbackMsg) : finishSuccess(false, true);
-      } catch (err) {
-        return failAndRestore(toErrorMessage(err, fallbackMsg));
-      }
-    }
-
-    if (text === "/plan") {
-      clearOptimistically(false);
-      try {
-        await deps.setPermissionMode("plan");
-        const notice = deps.readPermissionNotice?.();
-        return notice ? failAndRestore(notice) : finishSuccess(false, true);
-      } catch (err) {
-        return failAndRestore(toErrorMessage(err, String(err)));
-      }
-    }
-
-    const swarmCmd = parseSwarmSlashCommand(text, resolvedLocale);
-    if (swarmCmd.matched) {
-      deps.openSwarmPane?.();
-      if (swarmCmd.openOnly) return finishSuccess(false);
-    }
-
-    const finalText = swarmCmd.matched ? swarmCmd.promptText : text;
-    const promptImages = extractPromptImages(prevAttachments);
-    const displayAttachments = toChatMessageAttachments(prevAttachments);
-    const basePromptPrefix = formatAttachmentPromptPrefix(prevAttachments);
-    const promptPrefix =
-      swarmCmd.matched && swarmCmd.promptPrefix
-        ? [swarmCmd.promptPrefix, basePromptPrefix].filter(Boolean).join("\n\n")
-        : basePromptPrefix;
-    const sendFallback = t("ccs.composer.sendFailed");
-
-    if (deps.isRunning && deps.midTurnSendMode === "queue" && !deps.forceSteer && deps.enqueuePrompt && deps.activeSessionId) {
-      const queued = deps.enqueuePrompt({
-        sessionId: deps.activeSessionId,
-        text: finalText,
-        reviewComments: deps.mode === "chat" || !deps.reviewComments?.length ? undefined : deps.reviewComments,
-        images: promptImages.length > 0 ? promptImages : undefined,
-        displayAttachments: displayAttachments.length > 0 ? displayAttachments : undefined,
-        promptPrefix: promptPrefix || undefined
-      });
-      return queued ? finishSuccess(true) : failAndRestore(sendFallback, true);
-    }
-
-    // 乐观立即清空输入框与附件后再发起异步 RPC，避免冷启动卡顿期文本滞留诱发重复发送
-    clearOptimistically(true);
-    try {
-      const result = await deps.sendPrompt(finalText, deps.mode === "chat" ? [] : undefined, {
-        images: promptImages.length > 0 ? promptImages : undefined,
-        displayAttachments: displayAttachments.length > 0 ? displayAttachments : undefined,
-        promptPrefix: promptPrefix || undefined,
-        streamingBehavior: deps.isRunning ? "steer" : undefined
-      });
-      return result === false
-        ? failAndRestore(deps.readPermissionNotice?.() || sendFallback, true)
-        : finishSuccess(true, true);
-    } catch (err) {
-      return failAndRestore(toErrorMessage(err, sendFallback), true);
-    }
-  } finally {
-    inFlightComposerSubmitLocks.delete(lockKey);
-  }
-}
 
 const ComposerAlertBanner: React.FC<{
   message: string;
@@ -215,6 +74,7 @@ const ComposerAlertBanner: React.FC<{
 
 /** 桌面端底部指令与附件组合输入框（协调子组件与交互状态） */
 export const ComposerBox: React.FC<ComposerBoxProps> = ({
+  sessionId: sessionIdProp,
   mode = "code",
   showEnvBar = true,
   placeholder,
@@ -233,8 +93,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const slashCommands = useDesktopStore((s) => s.slashCommands);
   const permissionNotice = useDesktopStore((s) => s.permissionNotice);
   const reviewComments = useDesktopStore((s) => s.reviewComments);
-  const composerDraft = useDesktopStore((s) => s.composerDraft);
-  const attachments = useDesktopStore((s) => s.composerAttachments);
+  const storeComposerDraft = useDesktopStore((s) => s.composerDraft);
+  const storeAttachments = useDesktopStore((s) => s.composerAttachments);
+  const composerDraftsBySession = useDesktopStore((s) => s.composerDraftsBySession);
+  const composerAttachmentsBySession = useDesktopStore((s) => s.composerAttachmentsBySession);
   const settings = useDesktopStore((s) => s.settings);
   const settingsOpen = useDesktopStore((s) => s.settingsOpen);
   const commandPaletteOpen = useDesktopStore((s) => s.commandPaletteOpen);
@@ -252,6 +114,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const abortAgent = useDesktopStore((s) => s.abortAgent);
   const compactSession = useDesktopStore((s) => s.compactSession);
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
+  const openSideChatWithQuote = useDesktopStore((s) => s.openSideChatWithQuote);
+  const askSideChat = useDesktopStore((s) => s.askSideChat);
   const clearPermissionNotice = useDesktopStore((s) => s.clearPermissionNotice);
   const removeReviewComment = useDesktopStore((s) => s.removeReviewComment);
   const clearReviewComments = useDesktopStore((s) => s.clearReviewComments);
@@ -262,14 +126,38 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
 
-  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+  const effectiveSessionId = sessionIdProp ?? activeSessionId;
+  const isExternalSession = Boolean(sessionIdProp && sessionIdProp !== activeSessionId);
+  const composerDraft =
+    isExternalSession && effectiveSessionId
+      ? composerDraftsBySession?.[effectiveSessionId] ?? ""
+      : storeComposerDraft;
+  const attachments =
+    isExternalSession && effectiveSessionId
+      ? composerAttachmentsBySession?.[effectiveSessionId] ?? EMPTY_ATTACHMENTS
+      : storeAttachments;
+  const inlineTokens = useMemo(
+    () =>
+      attachments.filter(
+        (att): att is ComposerCommandAttachment | ComposerMentionAttachment =>
+          att.kind === "command" || att.kind === "mention"
+      ),
+    [attachments]
+  );
+  const targetDraftSessionArg = isExternalSession ? effectiveSessionId ?? undefined : undefined;
+  const updateDraft = (val: string) => setComposerDraft(val, targetDraftSessionArg);
+  const updateAttachments: SessionSlice["setComposerAttachments"] = (updater) =>
+    setAttachments(updater, targetDraftSessionArg);
+
+  const activeSession = sessions.find((s) => s.id === effectiveSessionId) ?? null;
+  const effectiveCwd = activeSession?.cwd || cwd;
   const activeMessages = useMemo(
-    () => (activeSessionId ? messagesBySession[activeSessionId] ?? [] : []),
-    [activeSessionId, messagesBySession]
+    () => (effectiveSessionId ? messagesBySession[effectiveSessionId] ?? [] : []),
+    [effectiveSessionId, messagesBySession]
   );
   const activeQueue = useMemo(
-    () => (activeSessionId ? queuedPromptsBySession[activeSessionId] ?? [] : []),
-    [activeSessionId, queuedPromptsBySession]
+    () => (effectiveSessionId ? queuedPromptsBySession[effectiveSessionId] ?? [] : []),
+    [effectiveSessionId, queuedPromptsBySession]
   );
   const isRunning = Boolean(activeSession?.isRunning);
 
@@ -279,7 +167,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const submittingRef = useRef(false);
-  const isAborting = useIsSessionAborting(activeSessionId);
+  const isAborting = useIsSessionAborting(effectiveSessionId);
 
   const voice = useVoiceDictation({ containerRef, textareaRef, locale });
 
@@ -287,7 +175,9 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const [atState, setAtState] = useState<{ open: boolean; start: number; end: number; query: string; matches: FileSearchMatch[]; elapsedMs: number; totalScanned: number; selectedIdx: number }>({
     open: false, start: 0, end: 0, query: "", matches: [], elapsedMs: 0, totalScanned: 0, selectedIdx: 0
   });
-  const [slashState, setSlashState] = useState<{ open: boolean; query: string; selectedIdx: number }>({ open: false, query: "", selectedIdx: 0 });
+  const [slashState, setSlashState] = useState<{ open: boolean; start: number; end: number; query: string; selectedIdx: number }>({
+    open: false, start: 0, end: 0, query: "", selectedIdx: 0
+  });
 
   // 点击外部区域时收起当前打开的弹层
   useEffect(() => {
@@ -306,6 +196,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       if (settingsOpen || commandPaletteOpen) return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "u") {
         if (!containerRef.current || containerRef.current.offsetParent === null) return;
+        if (isExternalSession && !containerRef.current.contains(document.activeElement)) return;
         e.preventDefault();
         setOpenMenu(null);
         fileInputRef.current?.click();
@@ -313,12 +204,16 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [settingsOpen, commandPaletteOpen]);
+  }, [settingsOpen, commandPaletteOpen, isExternalSession]);
 
-  // 输入框内容变更时自适应高度
+  // 输入框内容变更时自适应高度（空草稿短路锁定 32px，避免窄分屏长 placeholder 折行撑高 20px）
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    if (!composerDraft) {
+      el.style.height = "32px";
+      return;
+    }
     el.style.height = "auto";
     const nextHeight = Math.min(Math.max(el.scrollHeight, 32), 200);
     el.style.height = `${nextHeight}px`;
@@ -334,13 +229,35 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     [allCommands, slashState.open, slashState.query]
   );
 
+  const fetchedCommandsCwdRef = useRef<string | null>(null);
+  // 首屏/切换模式竞态导致扩展命令未就绪时，打开斜杠菜单按当前工作区懒补拉一次
+  useEffect(() => {
+    if (!slashState.open || slashCommands.length > 0 || !effectiveCwd) return;
+    if (fetchedCommandsCwdRef.current === effectiveCwd) return;
+    const api = getDesktopClient();
+    if (typeof api.commandsList !== "function") return;
+    fetchedCommandsCwdRef.current = effectiveCwd;
+    let cancelled = false;
+    void api
+      .commandsList({ cwd: effectiveCwd })
+      .then((cmds) => {
+        if (!cancelled && Array.isArray(cmds) && cmds.length > 0) {
+          useDesktopStore.setState({ slashCommands: cmds });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [slashState.open, slashCommands.length, effectiveCwd]);
+
   // @ 检索词变更时防抖调用 Rust fs.search
   useEffect(() => {
-    if (!atState.open || !cwd) return;
+    if (!atState.open || !effectiveCwd) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void getDesktopClient()
-        .fsSearch({ root: cwd, query: atState.query, limit: 10 })
+        .fsSearch({ root: effectiveCwd, query: atState.query, limit: 10 })
         .then((res) => {
           if (cancelled) return;
           setAtState((prev) => ({
@@ -357,7 +274,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [atState.open, atState.query, cwd]);
+  }, [atState.open, atState.query, effectiveCwd]);
 
   const detectTriggers = (value: string, cursor: number) => {
     const before = value.slice(0, cursor);
@@ -376,9 +293,11 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       return;
     }
 
-    const slashMatch = /^\/([a-zA-Z0-9_-]*)$/.exec(before);
+    const slashMatch = /(^|\s)\/([a-zA-Z0-9_.:-]*)$/.exec(before);
     if (slashMatch) {
-      setSlashState({ open: true, query: slashMatch[1] ?? "", selectedIdx: 0 });
+      const query = slashMatch[2] ?? "";
+      const start = cursor - query.length - 1;
+      setSlashState({ open: true, start, end: cursor, query, selectedIdx: 0 });
       setAtState((prev) => ({ ...prev, open: false }));
       return;
     }
@@ -388,26 +307,33 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   };
 
   const applyAtMatch = (relPath: string) => {
-    const before = composerDraft.slice(0, atState.start);
-    const after = composerDraft.slice(atState.end);
-    setComposerDraft(`${before}@${relPath} ${after}`);
+    const before = composerDraft.slice(0, atState.start).replace(/[ \t]+$/, "");
+    const after = composerDraft.slice(atState.end).replace(/^[ \t]+/, "");
+    const nextDraft = before && after ? `${before} ${after}` : `${before}${after}`;
+    updateAttachments((prev) => appendMentionAttachment(prev, relPath));
+    updateDraft(nextDraft);
     setAtState((prev) => ({ ...prev, open: false }));
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
   const applySlashCommand = (cmdName: string) => {
-    setComposerDraft(`/${cmdName} `);
-    setSlashState({ open: false, query: "", selectedIdx: 0 });
+    const before = composerDraft.slice(0, slashState.start).replace(/[ \t]+$/, "");
+    const after = composerDraft.slice(slashState.end).replace(/^[ \t]+/, "");
+    const nextDraft = before && after ? `${before} ${after}` : `${before}${after}`;
+    updateAttachments((prev) => appendCommandAttachment(prev, cmdName));
+    updateDraft(nextDraft);
+    setSlashState({ open: false, start: 0, end: 0, query: "", selectedIdx: 0 });
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
   const triggerInsertSlash = () => {
     const el = textareaRef.current;
-    const next =
-      composerDraft.trim().length === 0 ? "/" : `/${composerDraft.replace(/^\/+/, "")}`;
-    setComposerDraft(next);
+    const trimmedEnd = composerDraft.replace(/[ \t]+$/, "");
+    const next = trimmedEnd.length === 0 ? "/" : `${trimmedEnd} /`;
+    const start = next.length - 1;
+    updateDraft(next);
     setOpenMenu(null);
-    setSlashState({ open: true, query: "", selectedIdx: 0 });
+    setSlashState({ open: true, start, end: next.length, query: "", selectedIdx: 0 });
     setAtState((prev) => ({ ...prev, open: false }));
     window.requestAnimationFrame(() => {
       el?.focus();
@@ -422,7 +348,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       resolveFilePath: (file) => client.getPathForFile?.(file) ?? null
     });
     if (res.added.length > 0) {
-      setAttachments((prev) => [...prev, ...res.added]);
+      updateAttachments((prev) => [...prev, ...res.added]);
     }
     setAttachmentErrors(res.errors.length > 0 ? res.errors : []);
     window.requestAnimationFrame(() => textareaRef.current?.focus());
@@ -431,7 +357,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const addFolderByPath = (rawPath: string) => {
     const trimmed = rawPath.trim();
     if (!trimmed) return;
-    setAttachments((prev) => {
+    updateAttachments((prev) => {
       if (prev.some((a) => a.kind === "folder" && a.path.toLowerCase() === trimmed.toLowerCase())) {
         return prev;
       }
@@ -468,7 +394,21 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const handleSubmit = async (forceSteer = false) => {
     if (submittingRef.current) return;
     const liveState = useDesktopStore.getState();
-    const liveSessionId = liveState.activeSessionId ?? activeSessionId;
+    const liveSessionId = sessionIdProp ?? liveState.activeSessionId ?? activeSessionId;
+    const liveIsExternal = Boolean(sessionIdProp && sessionIdProp !== liveState.activeSessionId);
+    const liveTargetArg = liveIsExternal ? liveSessionId ?? undefined : undefined;
+    const readLiveDraft = () => {
+      const st = useDesktopStore.getState();
+      return liveIsExternal && liveSessionId
+        ? st.composerDraftsBySession?.[liveSessionId] ?? ""
+        : st.composerDraft;
+    };
+    const readLiveAtts = () => {
+      const st = useDesktopStore.getState();
+      return liveIsExternal && liveSessionId
+        ? st.composerAttachmentsBySession?.[liveSessionId] ?? EMPTY_ATTACHMENTS
+        : st.composerAttachments;
+    };
     const liveMessagesCount =
       (liveSessionId ? liveState.messagesBySession[liveSessionId]?.length : undefined) ??
       activeMessages.length;
@@ -477,14 +417,16 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     try {
       await executeComposerSubmit({
         mode, locale, isRunning, midTurnSendMode, forceSteer, activeSessionId: liveSessionId,
-        activeMessagesCount: liveMessagesCount, composerDraft: liveState.composerDraft,
-        attachments: liveState.composerAttachments, reviewCommentsCount: liveState.reviewComments.length,
-        reviewComments: liveState.reviewComments,
-        readComposerDraft: () => useDesktopStore.getState().composerDraft,
-        readAttachments: () => useDesktopStore.getState().composerAttachments,
-        setComposerDraft, setAttachments, setAttachmentErrors, setSubmitError,
+        targetSessionId: liveTargetArg, activeMessagesCount: liveMessagesCount,
+        composerDraft: readLiveDraft(), attachments: readLiveAtts(),
+        reviewCommentsCount: liveState.reviewComments.length, reviewComments: liveState.reviewComments,
+        readComposerDraft: readLiveDraft, readAttachments: readLiveAtts,
+        setComposerDraft: (val) => setComposerDraft(val, liveTargetArg),
+        setAttachments: (upd) => setAttachments(upd, liveTargetArg),
+        setAttachmentErrors, setSubmitError,
         closeMenus: () => { setAtState((p) => ({ ...p, open: false })); setSlashState((p) => ({ ...p, open: false })); setOpenMenu(null); },
         sendPrompt, enqueuePrompt, compactSession, setPermissionMode,
+        openSideChatWithQuote, askSideChat,
         openSwarmPane: () => { const st = useDesktopStore.getState(); st.setTopMode("code"); st.openPane("swarm"); void st.loadSwarmsList(resolveSwarmCwd(st)); },
         readPermissionNotice: () => useDesktopStore.getState().permissionNotice,
         onSubmitted
@@ -562,6 +504,19 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       return;
     }
 
+    if (
+      e.key === "Backspace" &&
+      !slashState.open &&
+      !atState.open &&
+      inlineTokens.length > 0 &&
+      e.currentTarget.selectionStart === 0 &&
+      e.currentTarget.selectionEnd === 0
+    ) {
+      e.preventDefault();
+      updateAttachments((prev) => removeLastInlineTokenAttachment(prev));
+      return;
+    }
+
     composerIme.handleKeyDown(e);
   };
 
@@ -622,19 +577,19 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       )}
 
       <ComposerQueueDock
-        sessionId={activeSessionId}
+        sessionId={effectiveSessionId}
         items={activeQueue}
         isRunning={isRunning}
         locale={locale}
-        onSteer={(id) => activeSessionId && void steerQueuedPrompt(activeSessionId, id)}
-        onUpdate={(id, nextText) => activeSessionId && updateQueuedPrompt(activeSessionId, id, nextText)}
-        onRemove={(id) => activeSessionId && removeQueuedPrompt(activeSessionId, id)}
+        onSteer={(id) => effectiveSessionId && void steerQueuedPrompt(effectiveSessionId, id)}
+        onUpdate={(id, nextText) => effectiveSessionId && updateQueuedPrompt(effectiveSessionId, id, nextText)}
+        onRemove={(id) => effectiveSessionId && removeQueuedPrompt(effectiveSessionId, id)}
       />
 
       {/* 弹层锚点包裹层，确保所有向上弹层位于输入卡片上方且不遮挡输入 */}
       <div className="relative">
         <ComposerFileSearchMenu open={atState.open} query={atState.query} matches={atState.matches} elapsedMs={atState.elapsedMs} selectedIdx={atState.selectedIdx} locale={locale} onSelectMatch={applyAtMatch} />
-        <ComposerSlashMenu open={slashState.open} commands={filteredCommands} selectedIdx={slashState.selectedIdx} locale={locale} onSelectCommand={applySlashCommand} />
+        <ComposerSlashMenu open={slashState.open} commands={filteredCommands} selectedIdx={slashState.selectedIdx} locale={locale} query={slashState.query} totalCount={allCommands.length} onSelectCommand={applySlashCommand} />
 
         <div
           data-testid="composer-card"
@@ -666,7 +621,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
               void ingestFiles(dropped);
             }
           }}
-          className={`relative mx-auto w-full ${widthClass} rounded-2xl border bg-[var(--bg-input)] transition-colors ${
+          className={`relative mx-auto w-full min-w-0 overflow-hidden ${widthClass} rounded-2xl border bg-[var(--bg-input)] transition-colors ${
             isDraggingFiles
               ? "border-dashed border-[var(--accent-primary)] bg-[var(--accent-soft)]"
               : "border-[var(--border-strong)] focus-within:border-[var(--border-focus)]"
@@ -676,7 +631,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
             attachments={attachments}
             activeComments={activeComments}
             locale={locale}
-            onRemoveAttachment={(id) => setAttachments((prev) => prev.filter((item) => item.id !== id))}
+            onRemoveAttachment={(id) => updateAttachments((prev) => prev.filter((item) => item.id !== id))}
             onRemoveReviewComment={removeReviewComment}
             onClearReviewComments={clearReviewComments}
           />
@@ -691,30 +646,57 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
               onTriggerSlash={triggerInsertSlash}
             />
 
-            <textarea
-              ref={textareaRef}
-              data-testid="composer-textarea"
-              rows={1}
-              value={composerDraft}
-              onChange={(e) => {
-                const val = e.target.value;
-                if (submitError) setSubmitError(null);
-                setComposerDraft(val);
-                detectTriggers(val, e.target.selectionStart ?? val.length);
+            <div
+              className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) textareaRef.current?.focus();
               }}
-              onFocus={() => setOpenMenu(null)}
-              onKeyDown={handleComposerKeyDown}
-              onPaste={handlePaste}
-              placeholder={
-                placeholder ??
-                (isRunning
-                  ? midTurnSendMode === "queue"
-                    ? t("ccs.composer.replyQueuePlaceholder")
-                    : t("ccs.composer.replySteerPlaceholder")
-                  : t("composerPlaceholder"))
-              }
-              className="max-h-[200px] min-h-[32px] flex-1 resize-none bg-transparent py-1 text-[13.5px] leading-[22px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
-            />
+            >
+              <ComposerInlineTokens
+                tokens={inlineTokens}
+                locale={locale}
+                onRemove={(id) => updateAttachments((prev) => prev.filter((item) => item.id !== id))}
+              />
+              <textarea
+                ref={textareaRef}
+                data-testid="composer-textarea"
+                rows={1}
+                value={composerDraft}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (submitError) setSubmitError(null);
+                  const quickToken = matchQuickInlineToken(val, allCommands);
+                  if (quickToken) {
+                    updateAttachments((prev) =>
+                      quickToken.kind === "command"
+                        ? appendCommandAttachment(prev, quickToken.value)
+                        : appendMentionAttachment(prev, quickToken.value)
+                    );
+                    updateDraft("");
+                    setSlashState((prev) => ({ ...prev, open: false }));
+                    setAtState((prev) => ({ ...prev, open: false }));
+                    return;
+                  }
+                  updateDraft(val);
+                  detectTriggers(val, e.target.selectionStart ?? val.length);
+                }}
+                onFocus={() => setOpenMenu(null)}
+                onKeyDown={handleComposerKeyDown}
+                onPaste={handlePaste}
+                placeholder={
+                  placeholder ??
+                  (isRunning
+                    ? midTurnSendMode === "queue"
+                      ? t("ccs.composer.replyQueuePlaceholder")
+                      : t("ccs.composer.replySteerPlaceholder")
+                    : t("composerPlaceholder"))
+                }
+                style={inlineTokens.length > 0 ? { minWidth: "120px" } : undefined}
+                className={`max-h-[200px] min-h-[32px] min-w-0 flex-1 resize-none bg-transparent py-1 text-[13.5px] leading-[22px] text-[var(--text-primary)] placeholder:truncate placeholder:text-[var(--text-muted)] outline-none ${
+                  composerDraft ? "" : "overflow-hidden"
+                }`}
+              />
+            </div>
 
             {voice.voiceEnabled && (
               <ComposerVoiceButton
@@ -743,7 +725,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 <button
                   type="button"
                   data-testid="composer-stop-btn"
-                  onClick={() => void abortAgent()}
+                  onClick={() => void abortAgent(effectiveSessionId ?? undefined)}
                   disabled={isAborting}
                   title={isAborting ? t("activity.stopping") : t("stop")}
                   aria-label={isAborting ? t("activity.stopping") : t("stop")}

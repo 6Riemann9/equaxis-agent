@@ -1,0 +1,293 @@
+import React, { useEffect, useRef, useState } from "react";
+import { Check, Copy, GitFork, Pencil, Pin, RotateCcw, Send, X } from "lucide-react";
+import { formatCompactMessageDate, formatRelativeMessageTime } from "../../lib/chat-interactions";
+import { type Locale, useT } from "../../lib/i18n";
+
+function useCopyWithFeedback(text: string): { copied: boolean; triggerCopy: () => void } {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const triggerCopy = () => {
+    if (!text.trim() || typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+      return;
+    }
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopied(true);
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+      })
+      .catch(() => undefined);
+  };
+
+  return { copied, triggerCopy };
+}
+
+export interface UserMessageActionBarProps {
+  timestamp: number;
+  copyText: string;
+  locale: Locale;
+  disabledActions?: boolean;
+  onFork?: () => void;
+  onRetry?: () => void;
+  onEdit?: () => void;
+}
+
+/**
+ * 用户消息气泡下方操作条（日期/时间、分叉、退回重试、编辑重发、复制）。
+ */
+export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
+  timestamp,
+  copyText,
+  locale,
+  disabledActions = false,
+  onFork,
+  onRetry,
+  onEdit
+}) => {
+  const t = useT(locale);
+  const { copied, triggerCopy } = useCopyWithFeedback(copyText);
+  const compactTime = formatCompactMessageDate(timestamp, locale);
+  const fullTime = timestamp > 0 ? new Date(timestamp).toLocaleString() : "";
+
+  const btnCls =
+    "flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-35";
+
+  return (
+    <div
+      data-testid="user-message-action-bar"
+      className="mt-1 flex items-center justify-end gap-0.5 text-[11px] text-[var(--text-muted)] opacity-55 transition-opacity group-hover/user:opacity-100 focus-within:opacity-100"
+    >
+      {compactTime && (
+        <span className="mr-1 tabular-nums text-[11px]" title={fullTime}>
+          {compactTime}
+        </span>
+      )}
+      {onFork && (
+        <button
+          type="button"
+          data-testid="user-msg-fork-btn"
+          disabled={disabledActions}
+          onClick={onFork}
+          aria-label={t("ccs.chat.forkFromHere")}
+          title={t("ccs.chat.forkFromHere")}
+          className={btnCls}
+        >
+          <GitFork className="h-3.5 w-3.5" />
+        </button>
+      )}
+      {onRetry && (
+        <button
+          type="button"
+          data-testid="user-msg-retry-btn"
+          disabled={disabledActions}
+          onClick={onRetry}
+          aria-label={t("ccs.chat.rewindAndRetry")}
+          title={t("ccs.chat.rewindAndRetry")}
+          className={btnCls}
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+        </button>
+      )}
+      {onEdit && (
+        <button
+          type="button"
+          data-testid="user-msg-edit-btn"
+          disabled={disabledActions}
+          onClick={onEdit}
+          aria-label={t("ccs.chat.editAndResend")}
+          title={t("ccs.chat.editAndResend")}
+          className={btnCls}
+        >
+          <Pencil className="h-3.5 w-3.5" />
+        </button>
+      )}
+      <button
+        type="button"
+        data-testid="user-msg-copy-btn"
+        onClick={triggerCopy}
+        aria-label={copied ? t("ccs.chat.copied") : t("ccs.chat.copyUserMessage")}
+        title={copied ? t("ccs.chat.copied") : t("ccs.chat.copyUserMessage")}
+        className={btnCls}
+      >
+        {copied ? (
+          <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+        ) : (
+          <Copy className="h-3.5 w-3.5" />
+        )}
+      </button>
+    </div>
+  );
+};
+
+export interface UserMessageInlineEditorProps {
+  initialText: string;
+  locale: Locale;
+  submitting?: boolean;
+  onCancel: () => void;
+  onSubmit: (nextText: string) => void;
+}
+
+/**
+ * 用户消息原位编辑框：修改后退回该节点并重新发送。
+ */
+export const UserMessageInlineEditor: React.FC<UserMessageInlineEditorProps> = ({
+  initialText,
+  locale,
+  submitting = false,
+  onCancel,
+  onSubmit
+}) => {
+  const t = useT(locale);
+  const [draft, setDraft] = useState(initialText);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, []);
+
+  const canSend = draft.trim().length > 0 && !submitting;
+
+  return (
+    <div
+      data-testid="user-message-inline-editor"
+      className="w-full max-w-[85%] rounded-2xl border border-[var(--accent-primary)]/55 bg-[var(--bg-surface)] p-3 shadow-sm"
+    >
+      <textarea
+        ref={textareaRef}
+        rows={3}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Escape") {
+            e.preventDefault();
+            onCancel();
+          } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && canSend) {
+            e.preventDefault();
+            onSubmit(draft.trim());
+          }
+        }}
+        className="w-full resize-y bg-transparent text-[length:var(--font-transcript-size)] leading-relaxed text-[var(--text-primary)] outline-none"
+        style={{ fontFamily: "var(--font-response)" }}
+      />
+      <div className="mt-2 flex items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={onCancel}
+          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+        >
+          <X className="h-3 w-3" />
+          <span>{t("ccs.chat.cancelEdit")}</span>
+        </button>
+        <button
+          type="button"
+          disabled={!canSend}
+          onClick={() => onSubmit(draft.trim())}
+          className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-40"
+        >
+          <Send className="h-3 w-3" />
+          <span>{t("ccs.chat.saveAndSend")}</span>
+        </button>
+      </div>
+    </div>
+  );
+};
+
+export interface AssistantMessageActionBarProps {
+  timestamp: number;
+  copyText: string;
+  locale: Locale;
+  pinned?: boolean;
+  disabledActions?: boolean;
+  onFork?: () => void;
+  onTogglePin?: () => void;
+}
+
+/**
+ * 助手消息底部左对齐操作栏（复制 Markdown、分叉、收藏置顶、相对时间戳）。
+ */
+export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps> = ({
+  timestamp,
+  copyText,
+  locale,
+  pinned = false,
+  disabledActions = false,
+  onFork,
+  onTogglePin
+}) => {
+  const t = useT(locale);
+  const { copied, triggerCopy } = useCopyWithFeedback(copyText);
+  const relTime = formatRelativeMessageTime(timestamp, t);
+  const fullTime = timestamp > 0 ? new Date(timestamp).toLocaleString() : "";
+
+  const btnCls =
+    "flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-35";
+
+  return (
+    <div
+      data-testid="assistant-message-action-bar"
+      className={`mt-2 flex items-center gap-0.5 text-[11px] text-[var(--text-muted)] transition-opacity ${
+        pinned ? "opacity-100" : "opacity-65 group-hover:opacity-100 focus-within:opacity-100"
+      }`}
+    >
+      {copyText.trim().length > 0 && (
+        <button
+          type="button"
+          data-testid="assistant-msg-copy-btn"
+          onClick={triggerCopy}
+          aria-label={copied ? t("ccs.chat.copied") : t("ccs.chat.copyResponse")}
+          title={copied ? t("ccs.chat.copied") : t("ccs.chat.copyResponse")}
+          className={btnCls}
+        >
+          {copied ? (
+            <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+          ) : (
+            <Copy className="h-3.5 w-3.5" />
+          )}
+        </button>
+      )}
+      {onFork && (
+        <button
+          type="button"
+          data-testid="assistant-msg-fork-btn"
+          disabled={disabledActions}
+          onClick={onFork}
+          aria-label={t("ccs.chat.forkFromHere")}
+          title={t("ccs.chat.forkFromHere")}
+          className={btnCls}
+        >
+          <GitFork className="h-3.5 w-3.5" />
+        </button>
+      )}
+      {onTogglePin && (
+        <button
+          type="button"
+          data-testid="assistant-msg-pin-btn"
+          aria-pressed={pinned}
+          onClick={onTogglePin}
+          aria-label={pinned ? t("ccs.chat.unpinMessage") : t("ccs.chat.pinMessage")}
+          title={pinned ? t("ccs.chat.unpinMessage") : t("ccs.chat.pinMessage")}
+          className={`${btnCls} ${pinned ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]" : ""}`}
+        >
+          <Pin className="h-3.5 w-3.5" />
+        </button>
+      )}
+      {relTime && (
+        <span className="ml-1.5 text-[11px] text-[var(--text-muted)]" title={fullTime}>
+          {relTime}
+        </span>
+      )}
+    </div>
+  );
+};

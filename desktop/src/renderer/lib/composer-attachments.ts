@@ -2,7 +2,11 @@ import type {
   ChatMessage,
   ChatMessageAttachment,
   PromptImageAttachment
-} from "@shared/protocol";
+} from "../../shared/protocol";
+import {
+  buildQuoteSummaryTitle,
+  serializeQuotePromptBlock
+} from "../../shared/prompt-instruction";
 import { createTranslator } from "./i18n";
 
 export const MAX_COMPOSER_ATTACHMENTS = 8;
@@ -51,11 +55,38 @@ export interface ComposerFolderAttachment {
   path: string;
 }
 
+export interface ComposerQuoteAttachment {
+  id: string;
+  kind: "quote";
+  name: string;
+  content: string;
+}
+
+export interface ComposerCommandAttachment {
+  id: string;
+  kind: "command";
+  name: string;
+}
+
+export interface ComposerMentionAttachment {
+  id: string;
+  kind: "mention";
+  path: string;
+  name: string;
+}
+
 export type ComposerAttachment =
   | ComposerImageAttachment
   | ComposerFileAttachment
   | ComposerFileRefAttachment
-  | ComposerFolderAttachment;
+  | ComposerFolderAttachment
+  | ComposerQuoteAttachment
+  | ComposerCommandAttachment
+  | ComposerMentionAttachment;
+
+export const MAX_COMPOSER_COMMANDS = 6;
+export const MAX_COMPOSER_MENTIONS = 12;
+const VALID_COMMAND_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_.:-]*$/;
 
 const SUPPORTED_IMAGE_MIMES = new Set([
   "image/png",
@@ -253,12 +284,119 @@ function escapeXmlAttr(value: string): string {
     .replace(/>/g, "&gt;");
 }
 
+export function createQuoteAttachment(rawText: string): ComposerQuoteAttachment | null {
+  const normalized = rawText.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return null;
+  return {
+    id: makeAttachmentId(),
+    kind: "quote",
+    name: buildQuoteSummaryTitle(normalized),
+    content: normalized
+  };
+}
+
+export function appendQuoteAttachment(
+  existing: ComposerAttachment[],
+  rawText: string
+): ComposerAttachment[] {
+  const quote = createQuoteAttachment(rawText);
+  if (!quote) return existing;
+  if (existing.some((item) => item.kind === "quote" && item.content === quote.content)) {
+    return existing;
+  }
+  if (existing.length >= MAX_COMPOSER_ATTACHMENTS) {
+    return existing;
+  }
+  return [...existing, quote];
+}
+
+export function createCommandAttachment(rawName: string): ComposerCommandAttachment | null {
+  const cleaned = rawName.trim().replace(/^\/+/, "").trim();
+  if (!cleaned || !VALID_COMMAND_NAME_RE.test(cleaned)) return null;
+  return {
+    id: makeAttachmentId(),
+    kind: "command",
+    name: cleaned
+  };
+}
+
+export function appendCommandAttachment(
+  existing: ComposerAttachment[],
+  rawName: string
+): ComposerAttachment[] {
+  const cmd = createCommandAttachment(rawName);
+  if (!cmd) return existing;
+  const targetLower = cmd.name.toLowerCase();
+  if (existing.some((item) => item.kind === "command" && item.name.toLowerCase() === targetLower)) {
+    return existing;
+  }
+  const commandCount = existing.filter((item) => item.kind === "command").length;
+  if (commandCount >= MAX_COMPOSER_COMMANDS) {
+    return existing;
+  }
+  return [...existing, cmd];
+}
+
+export function createMentionAttachment(rawPath: string): ComposerMentionAttachment | null {
+  const cleaned = rawPath.trim().replace(/^@+/, "").trim();
+  if (!cleaned) return null;
+  const parts = cleaned.split(/[/\\]/).filter(Boolean);
+  const name = parts[parts.length - 1] ?? cleaned;
+  return {
+    id: makeAttachmentId(),
+    kind: "mention",
+    path: cleaned,
+    name
+  };
+}
+
+export function appendMentionAttachment(
+  existing: ComposerAttachment[],
+  rawPath: string
+): ComposerAttachment[] {
+  const mention = createMentionAttachment(rawPath);
+  if (!mention) return existing;
+  const targetLower = mention.path.toLowerCase();
+  if (existing.some((item) => item.kind === "mention" && item.path.toLowerCase() === targetLower)) {
+    return existing;
+  }
+  const mentionCount = existing.filter((item) => item.kind === "mention").length;
+  if (mentionCount >= MAX_COMPOSER_MENTIONS) {
+    return existing;
+  }
+  return [...existing, mention];
+}
+
+export function removeLastInlineTokenAttachment(existing: ComposerAttachment[]): ComposerAttachment[] {
+  for (let i = existing.length - 1; i >= 0; i -= 1) {
+    const kind = existing[i]?.kind;
+    if (kind === "command" || kind === "mention") {
+      return [...existing.slice(0, i), ...existing.slice(i + 1)];
+    }
+  }
+  return existing;
+}
+
+export function removeLastCommandAttachment(existing: ComposerAttachment[]): ComposerAttachment[] {
+  for (let i = existing.length - 1; i >= 0; i -= 1) {
+    if (existing[i]?.kind === "command") {
+      return [...existing.slice(0, i), ...existing.slice(i + 1)];
+    }
+  }
+  return existing;
+}
+
 export function formatAttachmentPromptPrefix(attachments: ComposerAttachment[]): string {
   if (attachments.length === 0) return "";
   const blocks: string[] = [];
 
   for (const item of attachments) {
-    if (item.kind === "folder") {
+    if (item.kind === "command" || item.kind === "mention") {
+      continue;
+    } else if (item.kind === "quote") {
+      const serialized = serializeQuotePromptBlock(item.content);
+      if (serialized) blocks.push(serialized);
+    } else if (item.kind === "folder") {
       blocks.push(`<attached_folder path="${escapeXmlAttr(item.path)}" />`);
     } else if (item.kind === "file-ref") {
       const sizeAttr = escapeXmlAttr(formatByteSize(item.size));
@@ -299,42 +437,52 @@ export function extractPromptImages(
 export function toChatMessageAttachments(
   attachments: ComposerAttachment[]
 ): ChatMessageAttachment[] {
-  return attachments.map((item) => {
-    if (item.kind === "image") {
-      return {
+  const mapped: ChatMessageAttachment[] = [];
+  for (const item of attachments) {
+    if (item.kind === "command" || item.kind === "mention") {
+      continue;
+    }
+    if (item.kind === "quote") {
+      mapped.push({
+        kind: "quote",
+        name: item.name,
+        content: item.content
+      });
+    } else if (item.kind === "image") {
+      mapped.push({
         kind: "image",
         name: item.name,
         mimeType: item.mimeType,
         size: item.size,
         previewUrl: item.previewUrl,
         ...(item.path ? { path: item.path } : {})
-      };
-    }
-    if (item.kind === "folder") {
-      return {
+      });
+    } else if (item.kind === "folder") {
+      mapped.push({
         kind: "folder",
         name: item.name,
         path: item.path
-      };
-    }
-    if (item.kind === "file-ref") {
-      return {
+      });
+    } else if (item.kind === "file-ref") {
+      mapped.push({
         kind: "file",
         name: item.name,
         mimeType: item.mimeType || undefined,
         size: item.size,
         path: item.path,
         referenceOnly: true
-      };
+      });
+    } else {
+      mapped.push({
+        kind: "file",
+        name: item.name,
+        mimeType: item.mimeType,
+        size: item.size,
+        ...(item.path ? { path: item.path } : {})
+      });
     }
-    return {
-      kind: "file",
-      name: item.name,
-      mimeType: item.mimeType,
-      size: item.size,
-      ...(item.path ? { path: item.path } : {})
-    };
-  });
+  }
+  return mapped;
 }
 
 function estimateTokens(text: string | undefined | null): number {
@@ -392,7 +540,13 @@ export function estimateSessionContextUsage(input: {
     }
     if (msg.attachments) {
       for (const att of msg.attachments) {
-        messageTokens += att.kind === "image" ? 800 : estimateTokens(att.path ?? att.name) + 16;
+        if (att.kind === "image") {
+          messageTokens += 800;
+        } else if (att.kind === "quote") {
+          messageTokens += estimateTokens(att.content ?? att.name) + 12;
+        } else {
+          messageTokens += estimateTokens(att.path ?? att.name) + 16;
+        }
       }
     }
   }
@@ -404,8 +558,14 @@ export function estimateSessionContextUsage(input: {
   for (const att of input.attachments ?? []) {
     if (att.kind === "image") {
       draftTokens += 1000;
+    } else if (att.kind === "command") {
+      draftTokens += estimateTokens(`/${att.name}`) + 2;
+    } else if (att.kind === "mention") {
+      draftTokens += estimateTokens(`@${att.path}`) + 2;
     } else if (att.kind === "file") {
       draftTokens += estimateTokens(att.content) + 20;
+    } else if (att.kind === "quote") {
+      draftTokens += estimateTokens(att.content) + 12;
     } else if (att.kind === "file-ref") {
       draftTokens += estimateTokens(att.path) + estimateTokens(att.name) + 16;
     } else {
@@ -454,7 +614,13 @@ function readFileAsDataUrl(file: File): Promise<string> {
 }
 
 function getAttachmentSizeBytes(item: ComposerAttachment): number {
-  return item.kind === "folder" || item.kind === "file-ref" ? 0 : item.size;
+  return item.kind === "folder" ||
+    item.kind === "file-ref" ||
+    item.kind === "quote" ||
+    item.kind === "command" ||
+    item.kind === "mention"
+    ? 0
+    : item.size;
 }
 
 function getLocalFilePath(
@@ -485,7 +651,7 @@ export async function readBrowserFilesToAttachments(
   const errors: string[] = [];
   const t = createTranslator(locale);
 
-  let currentCount = existing.length;
+  let currentCount = existing.filter((item) => item.kind !== "command" && item.kind !== "mention").length;
   let totalBytes = existing.reduce((sum, item) => sum + getAttachmentSizeBytes(item), 0);
   const existingRefPaths = new Set<string>();
   for (const item of existing) {

@@ -30,11 +30,11 @@ import type {
 import { getDesktopClient } from "../../lib/client";
 import { useT, type Locale } from "../../lib/i18n";
 import type { SessionSortBy } from "../../lib/session-order";
-import { normalizeProjectPathKey } from "../../lib/sidebar-projects";
+import { normalizeProjectPathKey, type SessionGroupBy } from "../../lib/sidebar-projects";
 import { NerdTerminalIcon } from "../NerdIcons";
 import { SessionExportItem, SessionNewWindowItem } from "./SessionExportItem";
 
-type ViewSubmenu = "group" | "sort" | "show" | null;
+type ViewSubmenu = "group" | "sort" | "advanced" | null;
 
 /**
  * 计算弹出菜单在当前视口内的安全定位坐标，防止溢出屏幕边界。
@@ -66,10 +66,10 @@ export interface SessionViewMenuProps {
   isZh: boolean;
   /** 菜单容器 Ref */
   menuRef: React.RefObject<HTMLDivElement | null>;
-  /** 当前分组方式（按项目文件夹 / 最近全部） */
-  sessionGroupBy: "project" | "recent";
+  /** 当前分组方式 */
+  sessionGroupBy: SessionGroupBy;
   /** 变更分组方式回调 */
-  onChangeGroupBy: (groupBy: "project" | "recent") => void;
+  onChangeGroupBy: (groupBy: SessionGroupBy) => void;
   /** 当前排序方式 */
   sortBy: SessionSortBy;
   /** 变更排序方式回调 */
@@ -88,6 +88,8 @@ export interface SessionViewMenuProps {
   onResetDefaults: () => void;
   /** 一键查看全部活跃会话回调 */
   onViewAll: () => void;
+  /** 是否隐藏分组依据菜单项（对话模式隐藏项目分组入口） */
+  hideGroupBy?: boolean;
   /** 关闭菜单回调 */
   onClose?: () => void;
 }
@@ -110,6 +112,7 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
   isDefaultView,
   onResetDefaults,
   onViewAll,
+  hideGroupBy = false,
   onClose
 }) => {
   let propLocale: Locale = "en";
@@ -127,6 +130,64 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
     return null;
   }
 
+  const archivedOnly = sessionFilter === "archived";
+  const canFlyout =
+    typeof window !== "undefined" && window.innerWidth - (pos.left + 232) >= 164;
+
+  const groupOptions: ReadonlyArray<{ id: SessionGroupBy; label: string }> = [
+    { id: "project", label: t("sx.sidebar.viewGroupFolder") },
+    { id: "repo", label: t("sx.sidebar.viewGroupRepo") },
+    { id: "environment", label: t("sx.sidebar.viewGroupEnvironment") },
+    { id: "status", label: t("sx.sidebar.viewGroupStatus") },
+    { id: "recent", label: t("sx.sidebar.viewGroupNone") }
+  ];
+  const sortOptions: ReadonlyArray<{ id: SessionSortBy; label: string }> = [
+    { id: "updated", label: t("sx.sidebar.viewSortUpdated") },
+    { id: "created", label: t("sx.sidebar.viewSortCreated") },
+    { id: "name", label: t("sx.sidebar.viewSortName") },
+    { id: "manual", label: t("sx.sidebar.viewSortManual") }
+  ];
+  const activeGroupLabel =
+    groupOptions.find((opt) => opt.id === sessionGroupBy)?.label ?? t("sx.sidebar.viewGroupFolder");
+  const activeSortLabel =
+    sortOptions.find((opt) => opt.id === sortBy)?.label ?? t("sx.sidebar.viewSortUpdated");
+
+  const renderOptionList = <T extends string>(
+    options: ReadonlyArray<{ id: T; label: string }>,
+    currentId: T,
+    onPick: (id: T) => void,
+    testIdPrefix?: string
+  ) => (
+    <div
+      style={canFlyout ? { boxShadow: "var(--shadow-popover)" } : undefined}
+      className={
+        canFlyout
+          ? "w-40 space-y-0.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1"
+          : "my-0.5 space-y-0.5 rounded-lg bg-[var(--bg-canvas)]/70 p-1"
+      }
+    >
+      {options.map((opt) => (
+        <button
+          key={opt.id}
+          type="button"
+          data-testid={testIdPrefix ? `${testIdPrefix}-${opt.id}` : undefined}
+          onClick={() => {
+            onPick(opt.id);
+            setViewSubmenu(null);
+          }}
+          className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] transition-colors ${
+            currentId === opt.id
+              ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
+              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          }`}
+        >
+          <span>{opt.label}</span>
+          {currentId === opt.id && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+        </button>
+      ))}
+    </div>
+  );
+
   return createPortal(
     <div
       ref={menuRef}
@@ -139,136 +200,115 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
       }}
       className="eq-modal-enter fixed z-50 w-58 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] text-[var(--text-primary)]"
     >
-      {/* 分组方式 */}
-      <button
-        type="button"
-        onClick={() => setViewSubmenu((v) => (v === "group" ? null : "group"))}
-        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-      >
-        <span>{t("sx.sidebar.viewGroupBy")}</span>
-        <span className="flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
-          <span>
-            {sessionGroupBy === "project"
-              ? t("sx.sidebar.viewGroupFolder")
-              : t("sx.sidebar.viewGroupNone")}
-          </span>
-          <ChevronRight
-            className={`h-3.5 w-3.5 transition-transform ${
-              viewSubmenu === "group" ? "rotate-90" : ""
-            }`}
-          />
-        </span>
-      </button>
-      {viewSubmenu === "group" && (
-        <div className="my-0.5 space-y-0.5 rounded-lg bg-[var(--bg-canvas)]/70 p-1">
-          {(
-            [
-              { id: "project", label: t("sx.sidebar.viewGroupFolder") },
-              { id: "recent", label: t("sx.sidebar.viewGroupNone") }
-            ] as const
-          ).map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              onClick={() => {
-                onChangeGroupBy(opt.id);
-                setViewSubmenu(null);
-              }}
-              className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <span>{opt.label}</span>
-              {sessionGroupBy === opt.id && (
-                <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              )}
-            </button>
-          ))}
+      {/* 分组依据 */}
+      {!hideGroupBy && (
+        <div className="relative">
+          <button
+            type="button"
+            data-testid="view-menu-group-trigger"
+            onMouseEnter={() => {
+              if (canFlyout) setViewSubmenu("group");
+            }}
+            onClick={() => setViewSubmenu((v) => (v === "group" ? null : "group"))}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+          >
+            <span>{t("sx.sidebar.viewGroupBy")}</span>
+            <span className="flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
+              <span>{activeGroupLabel}</span>
+              <ChevronRight
+                className={`h-3.5 w-3.5 transition-transform ${
+                  !canFlyout && viewSubmenu === "group" ? "rotate-90" : ""
+                }`}
+              />
+            </span>
+          </button>
+          {viewSubmenu === "group" &&
+            (canFlyout ? (
+              <div className="absolute top-0 left-full z-50 pl-1.5">
+                {renderOptionList(groupOptions, sessionGroupBy, onChangeGroupBy, "view-group-opt")}
+              </div>
+            ) : (
+              renderOptionList(groupOptions, sessionGroupBy, onChangeGroupBy, "view-group-opt")
+            ))}
         </div>
       )}
 
       {/* 排序方式 */}
+      <div className="relative">
+        <button
+          type="button"
+          data-testid="view-menu-sort-trigger"
+          onMouseEnter={() => {
+            if (canFlyout) setViewSubmenu("sort");
+          }}
+          onClick={() => setViewSubmenu((v) => (v === "sort" ? null : "sort"))}
+          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+        >
+          <span>{t("sx.sidebar.viewSortBy")}</span>
+          <span className="flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
+            <span>{activeSortLabel}</span>
+            <ChevronRight
+              className={`h-3.5 w-3.5 transition-transform ${
+                !canFlyout && viewSubmenu === "sort" ? "rotate-90" : ""
+              }`}
+            />
+          </span>
+        </button>
+        {viewSubmenu === "sort" &&
+          (canFlyout ? (
+            <div className="absolute top-0 left-full z-50 pl-1.5">
+              {renderOptionList(sortOptions, sortBy, onChangeSortBy)}
+            </div>
+          ) : (
+            renderOptionList(sortOptions, sortBy, onChangeSortBy)
+          ))}
+      </div>
+
+      {/* 仅已归档一键开关 */}
       <button
         type="button"
-        onClick={() => setViewSubmenu((v) => (v === "sort" ? null : "sort"))}
+        role="switch"
+        aria-checked={archivedOnly}
+        data-testid="view-menu-archived-switch"
+        onClick={() => {
+          setViewSubmenu(null);
+          onChangeFilter(archivedOnly ? "active" : "archived");
+        }}
         className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
-        <span>{t("sx.sidebar.viewSortBy")}</span>
-        <span className="flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
-          <span>
-            {sortBy === "updated"
-              ? t("sx.sidebar.viewSortUpdated")
-              : sortBy === "created"
-                ? t("sx.sidebar.viewSortCreated")
-                : t("sx.sidebar.viewSortName")}
-          </span>
-          <ChevronRight
-            className={`h-3.5 w-3.5 transition-transform ${
-              viewSubmenu === "sort" ? "rotate-90" : ""
+        <span>{t("sx.sidebar.viewArchivedOnly")}</span>
+        <span
+          aria-hidden="true"
+          className={`inline-flex h-4 w-7 shrink-0 items-center rounded-full p-0.5 transition-colors ${
+            archivedOnly ? "bg-[var(--accent-primary)]" : "bg-[var(--bg-active)]"
+          }`}
+        >
+          <span
+            className={`h-3 w-3 rounded-full bg-[var(--bg-surface)] shadow-xs transition-transform ${
+              archivedOnly ? "translate-x-3" : "translate-x-0"
             }`}
           />
         </span>
       </button>
-      {viewSubmenu === "sort" && (
-        <div className="my-0.5 space-y-0.5 rounded-lg bg-[var(--bg-canvas)]/70 p-1">
-          {(
-            [
-              { id: "updated", label: t("sx.sidebar.viewSortUpdated") },
-              { id: "created", label: t("sx.sidebar.viewSortCreated") },
-              { id: "name", label: t("sx.sidebar.viewSortName") }
-            ] as const
-          ).map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              onClick={() => {
-                onChangeSortBy(opt.id);
-                setViewSubmenu(null);
-              }}
-              className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <span>{opt.label}</span>
-              {sortBy === opt.id && (
-                <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-              )}
-            </button>
-          ))}
-        </div>
-      )}
 
-      {/* 显示筛选 */}
+      <div className="my-1 h-px bg-[var(--border-subtle)]" />
+
+      {/* 高级选项折叠区 */}
       <button
         type="button"
-        onClick={() => setViewSubmenu((v) => (v === "show" ? null : "show"))}
-        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+        data-testid="view-menu-advanced-trigger"
+        onClick={() => setViewSubmenu((v) => (v === "advanced" ? null : "advanced"))}
+        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
       >
-        <span>{t("sx.sidebar.viewShow")}</span>
+        <span>{t("sx.sidebar.viewAdvanced")}</span>
         <ChevronRight
           className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform ${
-            viewSubmenu === "show" ? "rotate-90" : ""
+            viewSubmenu === "advanced" ? "rotate-90" : ""
           }`}
         />
       </button>
-      {viewSubmenu === "show" && (
+      {viewSubmenu === "advanced" && (
         <div className="my-0.5 space-y-0.5 rounded-lg bg-[var(--bg-canvas)]/70 p-1">
-          <button
-            type="button"
-            onClick={() => onChangeFilter("active")}
-            className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <span>{t("sx.sidebar.viewShowActive")}</span>
-            {sessionFilter === "active" && (
-              <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => onChangeFilter("archived")}
-            className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <span>{t("sx.sidebar.viewShowArchived")}</span>
-            {sessionFilter === "archived" && (
-              <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-            )}
-          </button>
           <button
             type="button"
             onClick={() => onToggleSearch()}
@@ -279,35 +319,33 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
               <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
             )}
           </button>
+
+          <button
+            type="button"
+            disabled={isDefaultView}
+            onClick={() => {
+              setViewSubmenu(null);
+              onResetDefaults();
+              onClose?.();
+            }}
+            className="flex w-full items-center rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-default disabled:text-[var(--text-muted)] disabled:hover:bg-transparent"
+          >
+            {t("sx.sidebar.viewResetDefaults")}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setViewSubmenu(null);
+              onViewAll();
+              onClose?.();
+            }}
+            className="flex w-full items-center rounded-md px-2 py-1 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {t("sx.sidebar.viewAll")}
+          </button>
         </div>
       )}
-
-      <div className="my-1 h-px bg-[var(--border-subtle)]" />
-
-      <button
-        type="button"
-        disabled={isDefaultView}
-        onClick={() => {
-          setViewSubmenu(null);
-          onResetDefaults();
-          onClose?.();
-        }}
-        className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:cursor-default disabled:text-[var(--text-muted)] disabled:hover:bg-transparent"
-      >
-        {t("sx.sidebar.viewResetDefaults")}
-      </button>
-
-      <button
-        type="button"
-        onClick={() => {
-          setViewSubmenu(null);
-          onViewAll();
-          onClose?.();
-        }}
-        className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-      >
-        {t("sx.sidebar.viewAll")}
-      </button>
     </div>,
     document.body
   );

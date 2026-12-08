@@ -6,7 +6,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import type { DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { findMatchesInMessages, type ChatFindSection } from "../../lib/chat-find";
-import { formatWorkedDurationLabel, type AssistantTurnGroup } from "../../lib/chat-turn-groups";
+import {
+  formatWorkedDurationLabel,
+  summarizeTurnWorkStats,
+  type AssistantTurnGroup
+} from "../../lib/chat-turn-groups";
 import { useT, type Locale } from "../../lib/i18n";
 import { ChatMarkdownContent } from "../ChatMarkdownContent";
 import { NerdChevronIcon } from "../NerdIcons";
@@ -55,13 +59,40 @@ export const AssistantTurnWorkFold: React.FC<{
 
   const expanded =
     group.hasPendingApproval || hasProcessFindHit || (userOpen !== null ? userOpen : defaultOpen);
+  const workStats = summarizeTurnWorkStats(group);
+  const joiner = t("chatTools.workJoiner");
+  const actionParts: string[] = [];
+  if (workStats.commandCount > 0) {
+    actionParts.push(
+      workStats.commandCount === 1
+        ? t("chatTools.workCmdOne")
+        : t("chatTools.workCmdMany", { count: workStats.commandCount })
+    );
+  }
+  if (workStats.editedFileCount > 0) {
+    actionParts.push(
+      workStats.editedFileCount === 1
+        ? t("chatTools.workEditOne")
+        : t("chatTools.workEditMany", { count: workStats.editedFileCount })
+    );
+  }
+  if (workStats.createdFileCount > 0) {
+    actionParts.push(
+      workStats.createdFileCount === 1
+        ? t("chatTools.workCreateOne")
+        : t("chatTools.workCreateMany", { count: workStats.createdFileCount })
+    );
+  }
+  if (workStats.failedCount > 0) {
+    actionParts.push(t("chatTools.workFailedCount", { count: workStats.failedCount }));
+  }
+  const hasDiffStats = workStats.diffAdded > 0 || workStats.diffRemoved > 0;
+  const actionSummaryText = actionParts.join(joiner);
   const summaryTooltip =
     group.toolCount > 0
       ? t("chatTools.workedStepToolSummary", { steps: group.stepCount, tools: group.toolCount })
       : t("chatTools.workedStepSummary", { steps: group.stepCount });
-  const toggleLabel = group.isActive
-    ? t("chatTools.workingInProgress")
-    : formatWorkedDurationLabel(group.elapsedMs, t);
+  const durationLabel = formatWorkedDurationLabel(group.elapsedMs, t);
 
   return (
     <div data-testid="assistant-work-fold" className="mb-2">
@@ -72,14 +103,42 @@ export const AssistantTurnWorkFold: React.FC<{
         aria-label={t("chatTools.toggleWorkLog")}
         title={summaryTooltip}
         onClick={() => setUserOpen(!expanded)}
-        className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-secondary)] focus-visible:border-[var(--accent-primary)]/70 ${
+        className={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2 py-1 text-left text-[12px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-secondary)] focus-visible:border-[var(--accent-primary)]/70 ${
           expanded ? "border-[var(--border-subtle)] bg-[var(--bg-surface)]/45" : "border-transparent"
         }`}
       >
         {group.isActive && (
           <span className="animate-equaxis-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-ok)]" />
         )}
-        <span>{toggleLabel}</span>
+        {group.isActive ? (
+          <span>{t("chatTools.workingInProgress")}</span>
+        ) : (
+          <>
+            {actionSummaryText && <span>{actionSummaryText}</span>}
+            {hasDiffStats && (
+              <span
+                className="inline-flex items-center gap-1.5 font-mono text-[11.5px]"
+                aria-label={t("chatTools.workCountAria", {
+                  added: workStats.diffAdded,
+                  removed: workStats.diffRemoved
+                })}
+              >
+                {workStats.diffAdded > 0 && (
+                  <span className="text-[var(--status-ok)]">+{workStats.diffAdded}</span>
+                )}
+                {workStats.diffRemoved > 0 && (
+                  <span className="text-[var(--status-danger)]">-{workStats.diffRemoved}</span>
+                )}
+              </span>
+            )}
+            {(actionSummaryText || hasDiffStats) && (
+              <span aria-hidden="true" className="opacity-50">
+                ·
+              </span>
+            )}
+            <span>{durationLabel}</span>
+          </>
+        )}
         <NerdChevronIcon
           direction={expanded ? "down" : "right"}
           className="h-3 w-3 shrink-0 transition-transform duration-150"

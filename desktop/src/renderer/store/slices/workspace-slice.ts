@@ -1,7 +1,9 @@
 import type { GitWorktreeInfo, PermissionMode } from "@shared/protocol";
-import { getDesktopClient } from "../../lib/client";
+import { sanitizeRunnableCommand } from "../../lib/chat-interactions";
+import { encodeUtf8ToBase64, getDesktopClient } from "../../lib/client";
 import { resolveEffectiveProjectDefault } from "../../lib/model-identity";
 import { resolveEffectiveDefaultPermissionMode } from "../../lib/permission-defaults";
+import { resolveSessionMode } from "../../lib/session-order";
 import { normalizeMcpAppResource, type McpAppResourceInput } from "../../lib/mcp-apps";
 import {
   collectPanes,
@@ -52,6 +54,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
 
   terminalTabs: [],
   activeTerminalTabId: null,
+  pendingTerminalCommand: null,
 
   switchWorkspace: async (nextCwd) => {
     const trimmed = nextCwd.trim();
@@ -175,10 +178,13 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             return;
           }
 
-          // 过滤属于当前工作区（精确匹配或子目录 Worktree）的未归档会话作为自动选中候选
+          // 过滤属于当前工作区（精确匹配或子目录 Worktree）的未归档 Code 会话作为自动选中候选
           const latestMetaMap = get().sessionMeta;
           const workspaceSessions = allSessions.filter(
-            (s) => isSameOrSubClientPath(cwd, s.cwd) && !latestMetaMap[s.id]?.archived
+            (s) =>
+              resolveSessionMode(s.id, latestMetaMap) === "code" &&
+              isSameOrSubClientPath(cwd, s.cwd) &&
+              !latestMetaMap[s.id]?.archived
           );
           const currentActive = get().activeSessionId;
           const currentActiveSession = currentActive
@@ -188,7 +194,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             currentActiveSession && isSameOrSubClientPath(cwd, currentActiveSession.cwd)
           );
 
-          if (!activeValidInWorkspace) {
+          if (get().topMode !== "chat" && !activeValidInWorkspace) {
             if (workspaceSessions.length > 0) {
               await get().selectSession(workspaceSessions[0]);
             } else if (currentActive !== null) {
@@ -595,5 +601,41 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
         return { ...t, recentOutput: sliced };
       })
     }));
+  },
+
+  runCommandInTerminal: (rawCommand) => {
+    const cmd = sanitizeRunnableCommand(rawCommand);
+    if (!cmd) return;
+    const state = get();
+    if (state.sidebarView !== "sessions") {
+      state.setSidebarView?.("sessions");
+    }
+    if (state.topMode !== "code") {
+      state.setTopMode?.("code");
+    }
+    state.openPane?.("terminal");
+    const activeTab = state.terminalTabs.find((t) => t.id === state.activeTerminalTabId) ?? state.terminalTabs[0];
+    if (activeTab?.ptyId && activeTab.status === "ready") {
+      set({ pendingTerminalCommand: null });
+      void getDesktopClient()
+        .ptyWrite({
+          id: activeTab.ptyId,
+          dataBase64: encodeUtf8ToBase64(`${cmd}\r`)
+        })
+        .catch(() => undefined);
+      return;
+    }
+    set({ pendingTerminalCommand: cmd });
+    if (state.terminalTabs.length === 0) {
+      state.addTerminalTab();
+    }
+  },
+
+  consumePendingTerminalCommand: () => {
+    const cmd = get().pendingTerminalCommand;
+    if (cmd) {
+      set({ pendingTerminalCommand: null });
+    }
+    return cmd;
   }
 });

@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import type { ApprovalDecision, ApprovalItem, ScheduledTaskItem } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
+import { isAskUserApprovalItem } from "../lib/approval-display";
 import { translate, useT, type Locale } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisSelect } from "./ui/EquaxisSelect";
@@ -237,6 +238,10 @@ export const CoworkModeView: React.FC = () => {
     const passed = checks.filter((c) => c.ok).length;
     return { passed, total: checks.length };
   }, [harnessSnapshot]);
+  const securityApprovals = useMemo(
+    () => approvals.filter((item) => !isAskUserApprovalItem(item)),
+    [approvals]
+  );
 
   return (
     <div className="h-full w-full overflow-y-auto bg-[var(--bg-canvas)] px-6 py-7">
@@ -301,15 +306,15 @@ export const CoworkModeView: React.FC = () => {
               <span>{t("vm.cowork.approvalQueueTitle")}</span>
               <ShieldAlert
                 className={`h-4 w-4 ${
-                  approvals.length > 0 ? "text-[var(--accent-primary)]" : "text-[var(--status-ok)]"
+                  securityApprovals.length > 0 ? "text-[var(--accent-primary)]" : "text-[var(--status-ok)]"
                 }`}
               />
             </div>
             <div className="tabular-nums mt-2 text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
-              {approvals.length}
+              {securityApprovals.length}
             </div>
             <div className="mt-1 text-[11.5px] text-[var(--text-muted)]">
-              {approvals.length > 0
+              {securityApprovals.length > 0
                 ? t("vm.cowork.awaitingDecision")
                 : t("vm.cowork.queueClear")}
             </div>
@@ -384,11 +389,11 @@ export const CoworkModeView: React.FC = () => {
                   </h2>
                 </div>
                 <span className="tabular-nums rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                  {approvals.length} {t("vm.cowork.pendingSuffix")}
+                  {securityApprovals.length} {t("vm.cowork.pendingSuffix")}
                 </span>
               </div>
 
-              {approvals.length === 0 ? (
+              {securityApprovals.length === 0 ? (
                 <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-10 text-center">
                   <ShieldCheck className="mb-2.5 h-8 w-8 text-[var(--status-ok)]/90" />
                   <p className="text-[13.5px] font-medium text-[var(--text-primary)]">
@@ -397,7 +402,7 @@ export const CoworkModeView: React.FC = () => {
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {approvals.map((item) => {
+                  {securityApprovals.map((item) => {
                     const busy = resolvingId === item.id;
                     return (
                       <div

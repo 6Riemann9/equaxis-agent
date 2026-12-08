@@ -132,6 +132,12 @@ test("getWelcomePlaceholder 与 i18n.ts、ChatModeView.tsx、ChatThreadPane.tsx 
   assert.match(codeViewSrc, /pickSessionWelcomeGreeting/);
   assert.match(codeViewSrc, /useDayPeriod/);
   assert.doesNotMatch(codeViewSrc, /今天打算构建什么|What are we building/);
+
+  assert.match(chatViewSrc, /data-testid="welcome-brand-logo"/);
+  assert.match(codeViewSrc, /data-testid="welcome-brand-logo"/);
+  assert.match(chatViewSrc, /<EquaxisMark className="h-10 w-10" \/>/);
+  assert.match(codeViewSrc, /<EquaxisMark className="h-10 w-10" \/>/);
+  assert.doesNotMatch(chatViewSrc, /h-11 w-11 items-center justify-center rounded-2xl bg-\[var\(--accent-soft\)\]/);
 });
 
 test("pickSessionWelcomeGreeting 防连撞：连续新建会话相邻不重复且历史会话稳定锁定", async () => {

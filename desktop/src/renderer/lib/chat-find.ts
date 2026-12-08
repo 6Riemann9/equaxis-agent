@@ -38,7 +38,14 @@ export function findMatchesInMessages(messages: readonly ChatMessage[], query: s
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i];
     if (!msg) continue;
-    const textCount = countCaseInsensitiveMatches(msg.text ?? "", needleLower);
+    let textCount = countCaseInsensitiveMatches(msg.text ?? "", needleLower);
+    if (Array.isArray(msg.attachments)) {
+      for (const att of msg.attachments) {
+        if (att?.kind === "quote" && att.content) {
+          textCount += countCaseInsensitiveMatches(att.content, needleLower);
+        }
+      }
+    }
     if (textCount > 0) hits.push({ messageIndex: i, messageId: msg.id, section: "text", count: textCount });
 
     const thinkingCount = countCaseInsensitiveMatches(msg.thinking ?? "", needleLower);

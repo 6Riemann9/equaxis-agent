@@ -1,5 +1,15 @@
-import type { ChatMessage, ToolExecutionCard } from "@shared/protocol";
+import type { AskUserToolData, ChatMessage, ToolExecutionCard } from "@shared/protocol";
 import type { TranslatorFn } from "./i18n";
+
+export interface TurnWorkSummaryStats {
+  commandCount: number;
+  editedFileCount: number;
+  createdFileCount: number;
+  failedCount: number;
+  diffAdded: number;
+  diffRemoved: number;
+  totalTools: number;
+}
 
 export interface AssistantTurnGroup {
   id: string;
@@ -162,6 +172,72 @@ export function groupMessagesIntoTurnItems(
     i += 1;
   }
 
+  return items;
+}
+
+/**
+ * 汇总单个助手回合的动作明细：命令执行次数、去重编辑/创建文件数、失败数与代码增删行数。
+ */
+export function summarizeTurnWorkStats(group: AssistantTurnGroup): TurnWorkSummaryStats {
+  let commandCount = 0;
+  let failedCount = 0;
+  let diffAdded = 0;
+  let diffRemoved = 0;
+  let totalTools = 0;
+  const editedFiles = new Set<string>();
+  const createdFiles = new Set<string>();
+
+  for (const stepMsg of group.messages) {
+    if (!stepMsg.tools) continue;
+    for (const tool of stepMsg.tools) {
+      totalTools += 1;
+      const lowerName = tool.name.toLowerCase();
+      if (tool.status === "error") {
+        failedCount += 1;
+      }
+      if (/^(?:bash|shell|powershell|pwsh|run_command)$/.test(lowerName)) {
+        commandCount += 1;
+      } else if (/^(?:edit|edit_file|multi_edit|patch)$/.test(lowerName)) {
+        editedFiles.add(tool.filePath || tool.argsSummary || tool.id);
+      } else if (/^(?:write|write_file|create_file)$/.test(lowerName)) {
+        createdFiles.add(tool.filePath || tool.argsSummary || tool.id);
+      }
+      if (typeof tool.diffAdded === "number" && Number.isFinite(tool.diffAdded)) {
+        diffAdded += tool.diffAdded;
+      }
+      if (typeof tool.diffRemoved === "number" && Number.isFinite(tool.diffRemoved)) {
+        diffRemoved += tool.diffRemoved;
+      }
+    }
+  }
+
+  return {
+    commandCount,
+    editedFileCount: editedFiles.size,
+    createdFileCount: createdFiles.size,
+    failedCount,
+    diffAdded,
+    diffRemoved,
+    totalTools
+  };
+}
+
+/**
+ * 从消息集合中提取已完成的 `ask_user` 问答记录，用于在助手消息流展示紧凑问答卡片。
+ */
+export function extractCompletedAskUserItems(
+  messages: readonly ChatMessage[]
+): AskUserToolData[] {
+  const items: AskUserToolData[] = [];
+  for (const msg of messages) {
+    if (!msg.tools) continue;
+    for (const tool of msg.tools) {
+      if (tool.name !== "ask_user" || tool.status === "running") continue;
+      if (tool.askUser && tool.askUser.question) {
+        items.push(tool.askUser);
+      }
+    }
+  }
   return items;
 }
 

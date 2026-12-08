@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import type { FileSearchMatch } from "@shared/protocol";
 import { type Locale, translate } from "../../lib/i18n";
 import { NerdFileIcon } from "../NerdIcons";
@@ -23,6 +23,14 @@ export const ComposerFileSearchMenu: React.FC<ComposerFileSearchMenuProps> = ({
   locale,
   onSelectMatch
 }) => {
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  useEffect(() => {
+    if (!open) return;
+    const activeEl = itemRefs.current[selectedIdx];
+    if (activeEl && typeof activeEl.scrollIntoView === "function") {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [open, selectedIdx, matches.length]);
   if (!open) return null;
 
   return (
@@ -46,7 +54,11 @@ export const ComposerFileSearchMenu: React.FC<ComposerFileSearchMenuProps> = ({
           matches.map((m, idx) => (
             <button
               key={m.relPath}
+              ref={(el) => {
+                itemRefs.current[idx] = el;
+              }}
               type="button"
+              data-selected={idx === selectedIdx ? "true" : undefined}
               onClick={() => onSelectMatch(m.relPath)}
               className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-mono text-[11.5px] transition-colors ${
                 idx === selectedIdx

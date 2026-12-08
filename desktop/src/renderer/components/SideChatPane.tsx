@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { ArrowUp, Eraser, Sparkles, StickyNote } from "lucide-react";
-import { translate } from "../lib/i18n";
+import { ArrowUp, Eraser, Quote, Sparkles, StickyNote, X } from "lucide-react";
+import { translate, useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { CodeBlock } from "./CodeBlock";
 
@@ -41,15 +41,27 @@ export const SideChatPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const sideChatMessages = useDesktopStore((s) => s.sideChatMessages);
   const sideChatLoading = useDesktopStore((s) => s.sideChatLoading);
+  const sideChatQuotedText = useDesktopStore((s) => s.sideChatQuotedText);
   const askSideChat = useDesktopStore((s) => s.askSideChat);
   const clearSideChat = useDesktopStore((s) => s.clearSideChat);
+  const clearSideChatQuote = useDesktopStore((s) => s.clearSideChatQuote);
+  const t = useT(locale);
 
   const [draft, setDraft] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [sideChatMessages, sideChatLoading]);
+
+  useEffect(() => {
+    const onFocus = () => {
+      window.requestAnimationFrame(() => inputRef.current?.focus());
+    };
+    window.addEventListener("equaxis:focus-sidechat", onFocus);
+    return () => window.removeEventListener("equaxis:focus-sidechat", onFocus);
+  }, []);
 
   const handleSubmit = async () => {
     const q = draft.trim();
@@ -120,10 +132,24 @@ export const SideChatPane: React.FC = () => {
             msg.role === "user" ? (
               <div key={msg.id} className="flex justify-end">
                 <div
-                  className="max-w-[88%] rounded-2xl bg-[var(--bg-surface)]/92 px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap"
+                  className="max-w-[88%] rounded-2xl bg-[var(--bg-surface)]/92 px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)]"
                   style={{ fontFamily: "var(--font-response)" }}
                 >
-                  {msg.text}
+                  {msg.quotedText && (
+                    <div
+                      data-testid="sidechat-user-quote-card"
+                      className="mb-1.5 rounded-lg border-l-2 border-[var(--accent-primary)] bg-[var(--bg-elevated)]/75 px-2 py-1 text-[11px] leading-snug text-[var(--text-secondary)]"
+                    >
+                      <div className="mb-0.5 flex items-center gap-1 text-[10px] font-medium text-[var(--accent-primary)]">
+                        <Quote className="h-2.5 w-2.5 shrink-0" />
+                        <span>{t("ccs.chat.quoteLabel")}</span>
+                      </div>
+                      <div className="line-clamp-3 whitespace-pre-wrap break-words">
+                        {msg.quotedText}
+                      </div>
+                    </div>
+                  )}
+                  <div className="whitespace-pre-wrap">{msg.text}</div>
                 </div>
               </div>
             ) : (
@@ -156,8 +182,33 @@ export const SideChatPane: React.FC = () => {
 
       {/* Scratchpad Input */}
       <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-chrome)]/50 p-2.5">
+        {sideChatQuotedText && (
+          <div
+            data-testid="sidechat-quote-banner"
+            className="mb-2 flex items-start justify-between gap-2 rounded-lg border-l-2 border-[var(--accent-primary)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px]"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="text-[10px] font-medium text-[var(--accent-primary)]">
+                {t("ccs.chat.sideChatQuoteLabel")}
+              </div>
+              <div className="line-clamp-2 whitespace-pre-wrap text-[var(--text-secondary)]">
+                {sideChatQuotedText}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={clearSideChatQuote}
+              aria-label={t("ccs.chat.clearQuote")}
+              title={t("ccs.chat.clearQuote")}
+              className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
         <div className="flex items-end gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2 focus-within:border-[var(--accent-primary)]/70">
           <textarea
+            ref={inputRef}
             rows={2}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}

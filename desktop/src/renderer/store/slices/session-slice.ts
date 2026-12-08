@@ -239,6 +239,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     reviewComments: [],
     composerDraft: "",
     composerAttachments: [],
+    composerDraftsBySession: {},
+    composerAttachmentsBySession: {},
 
     executionEnv: "local",
     sshHosts: [],
@@ -246,6 +248,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
 
     sideChatMessages: [],
     sideChatLoading: false,
+    sideChatQuotedText: null,
+    sideChatDrawerOpen: false,
 
     ...sessionCrudActions,
     ...sessionWindowActions,

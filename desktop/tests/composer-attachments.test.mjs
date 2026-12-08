@@ -414,3 +414,127 @@ test("estimateSessionContextUsage estimates path tokens only for file-ref attach
   assert.ok(usage.draftTokens > 0);
   assert.ok(usage.draftTokens < 100);
 });
+
+test("quote attachments serialize cleanly, deduplicate, convert to chat attachments, and count tokens", async () => {
+  const m = await loadComposerAttachments();
+  assert.equal(m.createQuoteAttachment("   \r\n "), null);
+
+  const q1 = m.createQuoteAttachment("第一行引用\r\n第二行引用");
+  assert.ok(q1);
+  assert.equal(q1.kind, "quote");
+  assert.equal(q1.content, "第一行引用\n第二行引用");
+
+  // 相同内容去重，不同内容追加
+  const listAfterDup = m.appendQuoteAttachment([q1], "第一行引用\n第二行引用");
+  assert.equal(listAfterDup.length, 1);
+  const listAfterSecond = m.appendQuoteAttachment(listAfterDup, "另一段引用");
+  assert.equal(listAfterSecond.length, 2);
+
+  const prefix = m.formatAttachmentPromptPrefix(listAfterSecond);
+  assert.match(prefix, /^<equaxis_quote>\n第一行引用\n第二行引用\n<\/equaxis_quote>/);
+  assert.match(prefix, /<equaxis_quote>\n另一段引用\n<\/equaxis_quote>$/);
+
+  const chatAtts = m.toChatMessageAttachments(listAfterSecond);
+  assert.deepEqual(
+    chatAtts.map((a) => ({ kind: a.kind, content: a.content })),
+    [
+      { kind: "quote", content: "第一行引用\n第二行引用" },
+      { kind: "quote", content: "另一段引用" }
+    ]
+  );
+
+  const usage = m.estimateSessionContextUsage({
+    messages: [
+      {
+        id: "u-q-1",
+        role: "user",
+        text: "请分析这段内容",
+        attachments: chatAtts,
+        timestamp: 1
+      }
+    ],
+    attachments: listAfterSecond,
+    contextWindow: 128_000
+  });
+  assert.ok(usage.messageTokens > 20);
+  assert.ok(usage.draftTokens > 20);
+});
+
+test("command attachments deduplicate, enforce cap independently, pop last, and omit prompt/display duplication", async () => {
+  const m = await loadComposerAttachments();
+  assert.equal(m.createCommandAttachment("   /  "), null);
+  assert.equal(m.createCommandAttachment("/usr/local"), null);
+
+  const c1 = m.createCommandAttachment("/btw");
+  assert.ok(c1);
+  assert.equal(c1.kind, "command");
+  assert.equal(c1.name, "btw");
+
+  let list = m.appendCommandAttachment([], "btw");
+  assert.equal(list.length, 1);
+  list = m.appendCommandAttachment(list, "BTW");
+  assert.equal(list.length, 1);
+  list = m.appendCommandAttachment(list, "/goal");
+  assert.equal(list.length, 2);
+  assert.equal(list[1].name, "goal");
+
+  // 超过 MAX_COMPOSER_COMMANDS 上限不再追加，但不占用 8 个文件上限
+  for (const name of ["swarm", "plan", "learn", "grill-me", "compact"]) {
+    list = m.appendCommandAttachment(list, name);
+  }
+  assert.equal(list.length, m.MAX_COMPOSER_COMMANDS);
+
+  // formatAttachmentPromptPrefix 与 toChatMessageAttachments 跳过 command
+  assert.equal(m.formatAttachmentPromptPrefix(list), "");
+  assert.deepEqual(m.toChatMessageAttachments(list), []);
+
+  const usage = m.estimateSessionContextUsage({
+    messages: [],
+    attachments: list,
+    contextWindow: 128_000
+  });
+  assert.ok(usage.draftTokens > 0);
+
+  const popped = m.removeLastCommandAttachment(list);
+  assert.equal(popped.length, m.MAX_COMPOSER_COMMANDS - 1);
+  assert.equal(popped.some((i) => i.name === "grill-me"), false);
+});
+
+test("mention attachments deduplicate, enforce independent cap, pop mixed tokens, and skip chat display duplication", async () => {
+  const m = await loadComposerAttachments();
+  assert.equal(m.createMentionAttachment("  @@  "), null);
+
+  const m1 = m.createMentionAttachment("@desktop/src/App.tsx");
+  assert.ok(m1);
+  assert.equal(m1.kind, "mention");
+  assert.equal(m1.path, "desktop/src/App.tsx");
+  assert.equal(m1.name, "App.tsx");
+
+  let list = m.appendMentionAttachment([], "README.md");
+  assert.equal(list.length, 1);
+  list = m.appendMentionAttachment(list, "@readme.md");
+  assert.equal(list.length, 1);
+
+  for (let i = 0; i < 15; i += 1) {
+    list = m.appendMentionAttachment(list, `src/file-${i}.ts`);
+  }
+  assert.equal(list.length, m.MAX_COMPOSER_MENTIONS);
+  assert.equal(m.formatAttachmentPromptPrefix(list), "");
+  assert.deepEqual(m.toChatMessageAttachments(list), []);
+
+  // 混排 command 与 mention，removeLastInlineTokenAttachment 按尾部顺序移除
+  const mixed = [
+    m.createCommandAttachment("swarm"),
+    m.createMentionAttachment("README.md"),
+    m.createCommandAttachment("plan"),
+    m.createMentionAttachment("package.json")
+  ].filter(Boolean);
+  const afterPop1 = m.removeLastInlineTokenAttachment(mixed);
+  assert.equal(afterPop1.length, 3);
+  assert.equal(afterPop1[afterPop1.length - 1].kind, "command");
+  assert.equal(afterPop1[afterPop1.length - 1].name, "plan");
+  const afterPop2 = m.removeLastInlineTokenAttachment(afterPop1);
+  assert.equal(afterPop2.length, 2);
+  assert.equal(afterPop2[afterPop2.length - 1].kind, "mention");
+  assert.equal(afterPop2[afterPop2.length - 1].path, "README.md");
+});

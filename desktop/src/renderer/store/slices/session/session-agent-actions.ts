@@ -212,20 +212,53 @@ export function createSessionAgentActions(deps: {
 
     clearPermissionNotice: () => set({ permissionNotice: null }),
 
-    setComposerDraft: (composerDraft) => set({ composerDraft }),
+    setComposerDraft: (composerDraft, sessionId) =>
+      set((state) => {
+        const targetId = sessionId ?? state.activeSessionId;
+        const isPrimary = !sessionId || sessionId === state.activeSessionId;
+        const nextBySession =
+          targetId !== null && targetId !== undefined
+            ? { ...state.composerDraftsBySession, [targetId]: composerDraft }
+            : state.composerDraftsBySession;
+        return isPrimary
+          ? { composerDraft, composerDraftsBySession: nextBySession }
+          : { composerDraftsBySession: nextBySession };
+      }),
 
-    setComposerAttachments: (updater) => {
-      set((state) => ({
-        composerAttachments:
-          typeof updater === "function" ? updater(state.composerAttachments) : updater
-      }));
+    setComposerAttachments: (updater, sessionId) => {
+      set((state) => {
+        const targetId = sessionId ?? state.activeSessionId;
+        const isPrimary = !sessionId || sessionId === state.activeSessionId;
+        const prevList = isPrimary
+          ? state.composerAttachments
+          : state.composerAttachmentsBySession?.[sessionId!] ?? [];
+        const nextList = typeof updater === "function" ? updater(prevList) : updater;
+        const nextBySession =
+          targetId !== null && targetId !== undefined
+            ? { ...state.composerAttachmentsBySession, [targetId]: nextList }
+            : state.composerAttachmentsBySession;
+        return isPrimary
+          ? { composerAttachments: nextList, composerAttachmentsBySession: nextBySession }
+          : { composerAttachmentsBySession: nextBySession };
+      });
     },
 
-    appendToComposer: (snippet) => {
+    appendToComposer: (snippet, sessionId) => {
       set((state) => {
-        const cur = state.composerDraft;
+        const targetId = sessionId ?? state.activeSessionId;
+        const isPrimary = !sessionId || sessionId === state.activeSessionId;
+        const cur = isPrimary
+          ? state.composerDraft
+          : state.composerDraftsBySession?.[sessionId!] ?? "";
         const sep = cur && !cur.endsWith("\n") && !cur.endsWith(" ") ? "\n" : "";
-        return { composerDraft: `${cur}${sep}${snippet}` };
+        const nextDraft = `${cur}${sep}${snippet}`;
+        const nextBySession =
+          targetId !== null && targetId !== undefined
+            ? { ...state.composerDraftsBySession, [targetId]: nextDraft }
+            : state.composerDraftsBySession;
+        return isPrimary
+          ? { composerDraft: nextDraft, composerDraftsBySession: nextBySession }
+          : { composerDraftsBySession: nextBySession };
       });
     },
 
@@ -304,7 +337,9 @@ export function createSessionAgentActions(deps: {
             : undefined
           : opts?.streamingBehavior ?? (wasRunning ? "steer" : undefined);
         const cwd = activeSessionRecord?.cwd || get().activeSessionCwd || get().cwd;
-        const permissionMode = get().permissionMode;
+        const permissionMode = opts?.targetSessionId
+          ? activeSessionRecord?.permissionMode ?? get().permissionMode
+          : get().permissionMode;
         const displayText =
           trimmed ||
           (hasAttachments
@@ -438,6 +473,49 @@ export function createSessionAgentActions(deps: {
             rollbackWithNotice(result.disposition || "Request was rejected by policy.", "sys");
             return false;
           }
+          if (result.disposition === "deduplicated") {
+            // 后端短窗防连击去重未触发真实回合：静默撤回乐观气泡并复位本次未运行会话的 UI 态
+            if (!wasRunning) lastEventAtBySession.delete(sessionId!);
+            set((state) => {
+              const nextSessions = state.sessions.map((s) =>
+                s.id === sessionId
+                  ? {
+                      ...s,
+                      ...(wasRunning ? {} : { isRunning: false }),
+                      messageCount: Math.max(0, s.messageCount - 1)
+                    }
+                  : s
+              );
+              const nextStreamingIds = wasRunning
+                ? state.streamingSessionIds
+                : removeStreamingId(state.streamingSessionIds, sessionId!);
+              const withoutOptimistic = (state.messagesBySession[sessionId!] ?? []).filter(
+                (m) => m.id !== userMessage.id
+              );
+              const cache = commitSessionCacheUpdate({
+                state,
+                sessionId: sessionId!,
+                messages: withoutOptimistic,
+                windowMode: "append",
+                touch: true,
+                prune: true,
+                streamingSessionIds: nextStreamingIds,
+                sessions: nextSessions
+              });
+              return {
+                messagesBySession: cache.messagesBySession,
+                sessionAccessOrder: cache.sessionAccessOrder,
+                messageWindowBySession: cache.messageWindowBySession,
+                streamingSessionIds: nextStreamingIds,
+                sessions: nextSessions,
+                ...(!overrideComments && commentsToSend.length > 0
+                  ? { reviewComments: commentsToSend }
+                  : {})
+              };
+            });
+            watchdog.syncStreamingWatchdog();
+            return false;
+          }
           if (result.disposition === "aborted") {
             set((state) => {
               const nextSessions = state.sessions.map((s) =>
@@ -476,9 +554,9 @@ export function createSessionAgentActions(deps: {
       }
     }) as unknown as SessionSlice["sendPrompt"],
 
-    abortAgent: async () => {
+    abortAgent: async (targetSessionId) => {
       streamBuffer.flushPendingDeltas();
-      const sessionId = get().activeSessionId;
+      const sessionId = targetSessionId ?? get().activeSessionId;
       if (!sessionId) return;
       const existingAbort = inFlightAborts.get(sessionId);
       if (existingAbort) {
@@ -551,9 +629,10 @@ export function createSessionAgentActions(deps: {
       await task;
     },
 
-    compactSession: (async (): Promise<boolean> => {
+    compactSession: (async (targetSessionId?: string): Promise<boolean> => {
       const { activeSessionId, locale } = get();
-      if (!activeSessionId) {
+      const sessionId = targetSessionId ?? activeSessionId;
+      if (!sessionId) {
         set({
           permissionNotice:
             locale === "zh"
@@ -563,7 +642,7 @@ export function createSessionAgentActions(deps: {
         return false;
       }
       try {
-        await getDesktopClient().agentCompact({ sessionId: activeSessionId });
+        await getDesktopClient().agentCompact({ sessionId });
         return true;
       } catch (err) {
         set({ permissionNotice: err instanceof Error ? err.message : String(err) });

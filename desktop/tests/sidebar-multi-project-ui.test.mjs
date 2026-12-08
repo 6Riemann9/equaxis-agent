@@ -52,7 +52,10 @@ async function loadCompiledModules() {
         stdin: {
           contents: [
             'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
-            'export { SessionSidebar } from "./src/renderer/components/SessionSidebar.tsx";'
+            'export { SessionSidebar } from "./src/renderer/components/SessionSidebar.tsx";',
+            'export { moveSessionInManualOrder, sortSessionList } from "./src/renderer/lib/session-order.ts";',
+            'export { computeSessionScreenDropTarget } from "./src/renderer/lib/session-screen-drop.ts";',
+            'export { commitSessionDragDrop } from "./src/renderer/components/sidebar/useSessionDrag.ts";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -321,4 +324,474 @@ test("SessionSidebar 在 recent 不分组模式下渲染全部会话计数与所
   assert.ok(html.includes('data-testid="session-project-pill-s-b"'));
   assert.ok(html.includes('data-testid="session-project-pill-s-c"'));
   assert.ok(html.includes("my-text-equaxis"));
+});
+
+test("SessionSidebar 存在置顶会话时渲染独立「已置顶」分区且去重，并支持 Repo/环境/状态分组视图", async () => {
+  const { useDesktopStore, SessionSidebar } = await loadCompiledModules();
+
+  const registeredProjects = [
+    makeProject({ id: "proj-a", name: "equaxis-agent", path: "D:\\work\\equaxis-agent", lastOpenedAt: 3000 }),
+    makeProject({ id: "proj-b", name: "gateway-asr", path: "D:\\work\\gateway-asr", lastOpenedAt: 1000 })
+  ];
+  const sessions = [
+    makeSession({ id: "s-pin-1", cwd: "D:\\work\\gateway-asr", name: "模型网关 ASR" }),
+    makeSession({ id: "s-run-1", cwd: "D:\\work\\equaxis-agent\\.pi\\runtime\\worktrees\\feat-ui", name: "UI 重构", isRunning: true }),
+    makeSession({ id: "s-idle-1", cwd: "D:\\work\\equaxis-agent", name: "常规修复", isRunning: false })
+  ];
+
+  useDesktopStore.setState({
+    locale: "zh",
+    cwd: "D:\\work\\equaxis-agent",
+    topMode: "code",
+    sidebarView: "sessions",
+    sessionGroupBy: "project",
+    sessionFilter: "active",
+    registeredProjects,
+    sessions,
+    activeSessionId: "s-run-1",
+    splitSessionId: null,
+    sessionMeta: { "s-pin-1": { pinned: true } },
+    approvals: [],
+    backgroundTasks: {
+      totalRunning: 1,
+      totalPendingApprovals: 1,
+      managedByHub: false,
+      sessions: [
+        {
+          sessionId: "s-idle-1",
+          cwd: "D:\\work\\equaxis-agent",
+          isRunning: false,
+          pendingApprovalCount: 1,
+          detached: false,
+          elapsedMs: 1000
+        }
+      ],
+      pendingApprovals: []
+    }
+  });
+
+  const pinnedProjectHtml = renderToStaticMarkup(React.createElement(SessionSidebar));
+  assert.ok(pinnedProjectHtml.includes('data-testid="sidebar-pinned-section"'));
+  assert.ok(pinnedProjectHtml.includes("已置顶"));
+  assert.ok(pinnedProjectHtml.includes("项目列表"));
+  assert.ok(pinnedProjectHtml.includes('data-testid="session-unpin-btn-s-pin-1"'));
+  assert.equal(
+    pinnedProjectHtml.includes('data-testid="session-project-pill-s-pin-1"'),
+    false,
+    "置顶区行内不应额外插入项目胶囊挤占标题空间"
+  );
+  assert.ok(
+    pinnedProjectHtml.includes("hidden items-center gap-0.5 group-hover:flex"),
+    "操作按钮默认应隐藏不占位，避免挤压长标题"
+  );
+  assert.equal(
+    pinnedProjectHtml.split('data-testid="session-row-s-pin-1"').length - 1,
+    1,
+    "已置顶会话仅应出现在顶置「已置顶」分区中一次，不应在下方项目组重复渲染"
+  );
+
+  // 切换为按状态分组
+  useDesktopStore.setState({ sessionGroupBy: "status" });
+  const statusHtml = renderToStaticMarkup(React.createElement(SessionSidebar));
+  assert.ok(statusHtml.includes("状态 (2)"));
+  assert.ok(statusHtml.includes('data-testid="session-group-status:approval"'));
+  assert.ok(statusHtml.includes('data-testid="session-group-status:running"'));
+  assert.equal(statusHtml.includes('data-testid="unassigned-new-session-btn"'), false);
+
+  // 切换为按环境分组
+  useDesktopStore.setState({ sessionGroupBy: "environment" });
+  const envHtml = renderToStaticMarkup(React.createElement(SessionSidebar));
+  assert.ok(envHtml.includes("环境 (2)"));
+  assert.ok(envHtml.includes('data-testid="session-group-env:local"'));
+  assert.ok(envHtml.includes('data-testid="session-group-env:worktree"'));
+  assert.equal(envHtml.includes('data-testid="unassigned-new-session-btn"'), false);
+
+  // 切换为按 Repo 分组
+  useDesktopStore.setState({ sessionGroupBy: "repo" });
+  const repoHtml = renderToStaticMarkup(React.createElement(SessionSidebar));
+  assert.ok(repoHtml.includes("Repo (1)"));
+  assert.equal(repoHtml.includes('data-testid="unassigned-new-session-btn"'), false);
+});
+
+test("Chat 与 Code 会话列表及模式切换严格隔离且自动记忆各自上次活跃会话", async () => {
+  const { useDesktopStore, SessionSidebar } = await loadCompiledModules();
+
+  const registeredProjects = [
+    makeProject({ id: "proj-code", name: "equaxis-agent", path: "D:\\work\\equaxis-agent", lastOpenedAt: 5000 })
+  ];
+  const sessions = [
+    makeSession({ id: "code-sess-1", cwd: "D:\\work\\equaxis-agent", name: "重构核心模块" }),
+    makeSession({ id: "chat-sess-1", cwd: "D:\\work\\equaxis-agent", name: "聊聊架构思路" })
+  ];
+  const sessionMeta = {
+    "chat-sess-1": { mode: "chat" }
+  };
+
+  useDesktopStore.setState({
+    locale: "zh",
+    cwd: "D:\\work\\equaxis-agent",
+    topMode: "code",
+    sidebarView: "sessions",
+    sessionGroupBy: "project",
+    sessionFilter: "active",
+    registeredProjects,
+    sessions,
+    activeSessionId: "code-sess-1",
+    lastActiveSessionByMode: { chat: null, code: "code-sess-1" },
+    sessionMeta
+  });
+
+  const codeHtml = renderToStaticMarkup(React.createElement(SessionSidebar));
+  assert.ok(codeHtml.includes('data-testid="session-row-code-sess-1"'));
+  assert.equal(codeHtml.includes('data-testid="session-row-chat-sess-1"'), false, "Code 模式下不得显示 Chat 会话");
+  assert.ok(codeHtml.includes('data-testid="sidebar-new-project-btn"'));
+
+  useDesktopStore.setState({ topMode: "chat", activeSessionId: "chat-sess-1" });
+  const chatHtml = renderToStaticMarkup(React.createElement(SessionSidebar));
+  assert.ok(chatHtml.includes("对话 (1)"));
+  assert.ok(chatHtml.includes('data-testid="session-row-chat-sess-1"'));
+  assert.equal(chatHtml.includes('data-testid="session-row-code-sess-1"'), false, "Chat 模式下不得显示 Code 会话");
+  assert.equal(chatHtml.includes('data-testid="sidebar-new-project-btn"'), false, "Chat 模式应隐藏新建项目按钮");
+  assert.equal(chatHtml.includes('data-testid="project-group-proj-code"'), false, "Chat 模式不应展示代码项目文件夹树");
+  assert.equal(chatHtml.includes('data-testid="session-project-pill-chat-sess-1"'), false, "Chat 模式不展示所属项目胶囊");
+
+  // 验证从 Code 切换到暂无 Chat 会话的空模式时进入干净欢迎页并记忆 Code 活跃会话，切回时自动恢复
+  useDesktopStore.setState({
+    topMode: "code",
+    sessions: [sessions[0]],
+    sessionMeta: {},
+    activeSessionId: "code-sess-1",
+    lastActiveSessionByMode: { chat: null, code: null }
+  });
+  useDesktopStore.getState().setTopMode("chat");
+  assert.equal(useDesktopStore.getState().topMode, "chat");
+  assert.equal(useDesktopStore.getState().activeSessionId, null, "切到空 Chat 模式应回到欢迎页而非残留 Code 会话");
+  assert.equal(useDesktopStore.getState().lastActiveSessionByMode.code, "code-sess-1");
+
+  useDesktopStore.getState().setTopMode("code");
+  assert.equal(useDesktopStore.getState().topMode, "code");
+  assert.equal(useDesktopStore.getState().activeSessionId, "code-sess-1", "切回 Code 模式应自动恢复上次活跃 Code 会话");
+});
+
+test("分屏对比支持对当前活跃会话、最大化面板恢复以及 Chat 模式独立分屏隔离", async () => {
+  const { useDesktopStore } = await loadCompiledModules();
+
+  const origWindow = globalThis.window;
+  globalThis.window = {
+    equaxis: {
+      sessionsRead: async ({ sessionPath }) => ({
+        session: makeSession({
+          id: sessionPath.replace(/\.jsonl$/, ""),
+          path: sessionPath,
+          name: sessionPath
+        }),
+        messages: [{ id: "m-split-1", role: "user", text: `loaded:${sessionPath}`, timestamp: 1 }],
+        model: null,
+        thinkingLevel: "off"
+      })
+    }
+  };
+
+  try {
+    const codeA = makeSession({
+      id: "code-a",
+      path: "code-a.jsonl",
+      cwd: "D:\\work\\repo",
+      name: "命令检查",
+      updatedAt: "2026-12-08T10:00:00.000Z"
+    });
+    const codeB = makeSession({
+      id: "code-b",
+      path: "code-b.jsonl",
+      cwd: "D:\\work\\repo",
+      name: "对照会话",
+      updatedAt: "2026-12-08T09:00:00.000Z"
+    });
+    const chatA = makeSession({
+      id: "chat-a",
+      path: "chat-a.jsonl",
+      cwd: "D:\\work\\repo",
+      name: "Chat A",
+      updatedAt: "2026-12-08T10:00:00.000Z"
+    });
+    const chatB = makeSession({
+      id: "chat-b",
+      path: "chat-b.jsonl",
+      cwd: "D:\\work\\repo",
+      name: "Chat B",
+      updatedAt: "2026-12-08T08:00:00.000Z"
+    });
+
+    // 1. Code 模式：正在查看 codeA 且当前最大化了 diff 面板时，点击当前行「分屏对比」
+    useDesktopStore.setState({
+      locale: "zh",
+      cwd: "D:\\work\\repo",
+      topMode: "code",
+      activeSessionId: "code-a",
+      splitSessionId: null,
+      maximizedPane: "diff",
+      openPanes: ["diff"],
+      paneLayout: { type: "leaf", pane: "diff" },
+      sessions: [codeA, codeB, chatA, chatB],
+      sessionMeta: {
+        "chat-a": { mode: "chat" },
+        "chat-b": { mode: "chat" }
+      },
+      messagesBySession: {}
+    });
+
+    await useDesktopStore.getState().selectSession(codeA, { split: true });
+    let s = useDesktopStore.getState();
+    assert.equal(s.splitSessionId, "code-b", "点击当前活跃会话的分屏对比应自动挑选同模式伴侣会话");
+    assert.equal(s.topMode, "code");
+    assert.equal(s.maximizedPane, null, "分屏对比应退出其他面板最大化以便立即展示分屏");
+    assert.ok(s.openPanes.includes("chat"), "分屏对比应确保 chat 面板在布局中打开");
+
+    // 2. 只有单个会话时，点击当前行仍应进入分屏而不静默失效
+    useDesktopStore.setState({
+      activeSessionId: "code-a",
+      splitSessionId: null,
+      sessions: [codeA],
+      sessionMeta: {}
+    });
+    await useDesktopStore.getState().selectSession(codeA, { split: true });
+    assert.equal(useDesktopStore.getState().splitSessionId, "code-a");
+
+    // 3. Chat 模式：分屏对比应停留在 Chat 模式
+    useDesktopStore.setState({
+      topMode: "chat",
+      activeSessionId: "chat-a",
+      splitSessionId: null,
+      sessions: [codeA, codeB, chatA, chatB],
+      sessionMeta: {
+        "chat-a": { mode: "chat" },
+        "chat-b": { mode: "chat" }
+      },
+      messagesBySession: {}
+    });
+
+    await useDesktopStore.getState().selectSession(chatA, { split: true });
+    s = useDesktopStore.getState();
+    assert.equal(s.topMode, "chat", "Chat 会话分屏对比不得跳回 Code 模式");
+    assert.equal(s.splitSessionId, "chat-b");
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
+test("会话拖拽自由移动支持手动排序、移到最上方、置顶、跨项目迁移与拖入屏幕四向分屏", async () => {
+  const {
+    useDesktopStore,
+    moveSessionInManualOrder,
+    sortSessionList,
+    computeSessionScreenDropTarget,
+    commitSessionDragDrop
+  } = await loadCompiledModules();
+
+  // 1. 手动排序与移至最上方
+  assert.deepEqual(
+    moveSessionInManualOrder(["s1", "s2", "s3"], "s3", null, "top"),
+    ["s3", "s1", "s2"]
+  );
+  assert.deepEqual(
+    moveSessionInManualOrder(["s1", "s2", "s3"], "s3", "s2", "before"),
+    ["s1", "s3", "s2"]
+  );
+  const s1 = makeSession({ id: "s1", cwd: "D:\\work\\p1", name: "S1", updatedAt: "2026-12-08T10:00:00.000Z" });
+  const s2 = makeSession({ id: "s2", cwd: "D:\\work\\p1", name: "S2", updatedAt: "2026-12-08T09:00:00.000Z" });
+  const s3 = makeSession({ id: "s3", cwd: "D:\\work\\p2", name: "S3", updatedAt: "2026-12-08T08:00:00.000Z" });
+  assert.deepEqual(
+    sortSessionList([s1, s2, s3], {}, "manual", ["s3", "s1", "s2"]).map((item) => item.id),
+    ["s3", "s1", "s2"]
+  );
+
+  // 2. 屏幕四向分屏热区命中计算（与终端窗格一致的 28% 边缘 + 中心打开）
+  const mockWsEl = {
+    getBoundingClientRect: () => ({ left: 200, top: 40, right: 1200, bottom: 840, width: 1000, height: 800 })
+  };
+  assert.equal(computeSessionScreenDropTarget(240, 440, mockWsEl)?.zone, "left");
+  assert.equal(computeSessionDropZoneRectCheck(computeSessionScreenDropTarget(1160, 440, mockWsEl)), "right");
+  assert.equal(computeSessionScreenDropTarget(700, 80, mockWsEl)?.zone, "top");
+  assert.equal(computeSessionScreenDropTarget(700, 800, mockWsEl)?.zone, "bottom");
+  assert.equal(computeSessionScreenDropTarget(700, 440, mockWsEl)?.zone, "center");
+
+  function computeSessionDropZoneRectCheck(preview) {
+    assert.ok(preview);
+    assert.equal(preview.rect.left, 500);
+    assert.equal(preview.rect.width, 500);
+    return preview.zone;
+  }
+
+  // 3. commitSessionDragDrop 全路径联动
+  const reassignCalls = [];
+  const pinCalls = [];
+  const origWindow = globalThis.window;
+  globalThis.window = {
+    equaxis: {
+      sessionsRead: async ({ sessionPath }) => ({
+        session: makeSession({ id: sessionPath.replace(/\.jsonl$/, ""), path: sessionPath, name: sessionPath }),
+        messages: [],
+        model: null,
+        thinkingLevel: "off"
+      }),
+      sessionsReassign: async ({ sessionId, targetCwd }) => {
+        reassignCalls.push({ sessionId, targetCwd });
+        return {
+          session: makeSession({ id: sessionId, path: `${sessionId}.jsonl`, cwd: targetCwd, name: sessionId }),
+          sessions: [
+            s1,
+            s2,
+            makeSession({ id: "s3", cwd: targetCwd, name: "S3", updatedAt: "2026-12-08T08:00:00.000Z" })
+          ]
+        };
+      },
+      sessionMetaUpdate: async ({ sessionId, patch }) => {
+        pinCalls.push({ sessionId, patch });
+        return { ...useDesktopStore.getState().sessionMeta, [sessionId]: { ...useDesktopStore.getState().sessionMeta[sessionId], ...patch } };
+      },
+      projectsList: async () => [],
+      sessionTasksList: async () => ({ items: [] })
+    }
+  };
+
+  try {
+    let manualOrder = ["s1", "s2", "s3"];
+    let expandedKey = null;
+    useDesktopStore.setState({
+      cwd: "D:\\work\\p1",
+      topMode: "code",
+      activeSessionId: "s1",
+      splitSessionId: null,
+      splitCompareSide: "right",
+      maximizedPane: "diff",
+      openPanes: ["diff"],
+      paneLayout: { type: "leaf", pane: "diff" },
+      sessions: [s1, s2, s3],
+      sessionMeta: {},
+      messagesBySession: {}
+    });
+
+    // 3a. 拖到「置顶」并移至最上方
+    await commitSessionDragDrop({
+      draggedSession: s3,
+      target: { kind: "pinned" },
+      sessionMeta: useDesktopStore.getState().sessionMeta,
+      currentOrderedIds: manualOrder,
+      applyManualOrder: (next) => {
+        manualOrder = next;
+      }
+    });
+    assert.equal(useDesktopStore.getState().sessionMeta.s3?.pinned, true);
+    assert.deepEqual(manualOrder, ["s3", "s1", "s2"]);
+
+    // 3b. 将已置顶会话拖到另一个项目头部（迁移项目 + 取消置顶 + 展开项目 + 放至顶部）
+    await commitSessionDragDrop({
+      draggedSession: s3,
+      target: {
+        kind: "project",
+        projectKey: "proj-p1",
+        projectPath: "D:\\work\\p1",
+        label: "p1",
+        firstSessionId: "s1"
+      },
+      sessionMeta: useDesktopStore.getState().sessionMeta,
+      currentOrderedIds: manualOrder,
+      applyManualOrder: (next) => {
+        manualOrder = next;
+      },
+      onExpandProjectKey: (k) => {
+        expandedKey = k;
+      }
+    });
+    assert.equal(expandedKey, "proj-p1");
+    assert.equal(reassignCalls[0]?.targetCwd, "D:\\work\\p1");
+    assert.equal(useDesktopStore.getState().sessionMeta.s3?.pinned, false);
+    assert.deepEqual(manualOrder, ["s3", "s1", "s2"]);
+
+    // 3c. 拖入屏幕上方直接加入多会话二分屏树（上方分屏）
+    const topPreview = computeSessionScreenDropTarget(700, 80, mockWsEl);
+    await commitSessionDragDrop({
+      draggedSession: s2,
+      target: { kind: "screen", preview: topPreview },
+      sessionMeta: useDesktopStore.getState().sessionMeta,
+      currentOrderedIds: manualOrder,
+      applyManualOrder: (next) => {
+        manualOrder = next;
+      }
+    });
+    assert.equal(useDesktopStore.getState().maximizedPane, null);
+    assert.ok(useDesktopStore.getState().openPanes.includes("chat"));
+    assert.ok(useDesktopStore.getState().openPanes.includes("session:s2"));
+    assert.equal(useDesktopStore.getState().paneLayout.direction, "vertical");
+    assert.equal(useDesktopStore.getState().paneLayout.first.pane, "session:s2");
+
+    // 3c-2. 再拖入第 3 个会话 s3 到 s2 的右侧，主界面同时容纳 3 个独立对话且互不覆盖
+    const mockMultiWsEl = {
+      getBoundingClientRect: () => ({ left: 200, top: 40, right: 1200, bottom: 840, width: 1000, height: 800 }),
+      querySelectorAll: () => [
+        {
+          getAttribute: (name) => (name === "data-pane-id" ? "chat" : null),
+          getBoundingClientRect: () => ({ left: 200, top: 440, right: 1200, bottom: 840, width: 1000, height: 400 })
+        },
+        {
+          getAttribute: (name) => (name === "data-pane-id" ? "session:s2" : null),
+          getBoundingClientRect: () => ({ left: 200, top: 40, right: 1200, bottom: 440, width: 1000, height: 400 })
+        }
+      ]
+    };
+    const s2RightPreview = computeSessionScreenDropTarget(1100, 240, mockMultiWsEl, "s3");
+    assert.equal(s2RightPreview?.targetPane, "session:s2");
+    assert.equal(s2RightPreview?.zone, "right");
+    await commitSessionDragDrop({
+      draggedSession: s3,
+      target: { kind: "screen", preview: s2RightPreview },
+      sessionMeta: useDesktopStore.getState().sessionMeta,
+      currentOrderedIds: manualOrder,
+      applyManualOrder: (next) => {
+        manualOrder = next;
+      }
+    });
+    assert.ok(useDesktopStore.getState().openPanes.includes("chat"));
+    assert.ok(useDesktopStore.getState().openPanes.includes("session:s2"));
+    assert.ok(useDesktopStore.getState().openPanes.includes("session:s3"));
+
+    // 关闭其中一个对话窗格不影响其余对话继续保留
+    useDesktopStore.getState().closePane("session:s3");
+    assert.equal(useDesktopStore.getState().openPanes.includes("session:s3"), false);
+    assert.ok(useDesktopStore.getState().openPanes.includes("session:s2"));
+
+    // 3d. 拖入屏幕中心（落到 chat 窗格）直接切换为主会话并原地互换槽位不重复
+    const centerPreview = computeSessionScreenDropTarget(700, 640, mockMultiWsEl, "s2");
+    assert.equal(centerPreview?.zone, "center");
+    assert.equal(centerPreview?.targetPane, "chat");
+    await commitSessionDragDrop({
+      draggedSession: s2,
+      target: { kind: "screen", preview: centerPreview },
+      sessionMeta: useDesktopStore.getState().sessionMeta,
+      currentOrderedIds: manualOrder,
+      applyManualOrder: (next) => {
+        manualOrder = next;
+      }
+    });
+    assert.equal(useDesktopStore.getState().activeSessionId, "s2");
+    assert.ok(pinCalls.length >= 2);
+
+    // 3e. 非当前 activeSessionId 的分屏窗格支持定向 abortAgent / compactSession
+    const abortCalls = [];
+    const compactCalls = [];
+    globalThis.window.equaxis.agentAbort = async ({ sessionId }) => {
+      abortCalls.push(sessionId);
+    };
+    globalThis.window.equaxis.agentCompact = async ({ sessionId }) => {
+      compactCalls.push(sessionId);
+    };
+    await useDesktopStore.getState().abortAgent("s1");
+    await useDesktopStore.getState().compactSession("s1");
+    assert.deepEqual(abortCalls, ["s1"]);
+    assert.deepEqual(compactCalls, ["s1"]);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  } finally {
+    globalThis.window = origWindow;
+  }
 });

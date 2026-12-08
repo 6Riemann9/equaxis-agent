@@ -1,7 +1,9 @@
 import type {
+  ChatMessage,
   PermissionMode,
   SessionDetailPayload,
-  SessionMetaOverride
+  SessionMetaOverride,
+  TopNavMode
 } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
 import { resolveEffectiveProjectDefault } from "../../../lib/model-identity";
@@ -10,7 +12,21 @@ import {
   resolveSessionTargetPermissionMode
 } from "../../../lib/permission-defaults";
 import { clearSessionQueueFromMap } from "../../../lib/prompt-queue";
-import { collectPanes, insertPane } from "../../../lib/split-layout";
+import {
+  mergeServerAndLocalSessionMeta,
+  removeLocalSessionMode,
+  resolveSessionMode,
+  writeLocalSessionMode
+} from "../../../lib/session-order";
+import {
+  collectPanes,
+  containsPane,
+  insertPane,
+  insertPaneAtZone,
+  makeSessionPaneId,
+  removePane as removeSplitLayoutPane,
+  swapSessionLeafWithPrimary
+} from "../../../lib/split-layout";
 import { isSwarmWorkerSession } from "../../../lib/swarm-sessions";
 import { removeSessionAccess, touchSessionAccess } from "../../session-retention";
 import { persistPaneLayout } from "../layout-slice";
@@ -37,6 +53,7 @@ export type SessionCrudActions = Pick<
   | "refreshSessions"
   | "reassignSession"
   | "selectSession"
+  | "openSessionInSplit"
   | "setSplitSessionId"
   | "pinSession"
   | "archiveSession"
@@ -44,6 +61,9 @@ export type SessionCrudActions = Pick<
   | "createSession"
   | "deleteSession"
   | "createUnassignedSession"
+  | "forkSessionAtMessage"
+  | "rewindAndResendMessage"
+  | "togglePinMessage"
 >;
 
 function prependRecentWorkspace(list: readonly string[], cwd: string): string[] {
@@ -51,6 +71,49 @@ function prependRecentWorkspace(list: readonly string[], cwd: string): string[] 
     cwd,
     ...list.filter((p) => normalizeClientPath(p) !== normalizeClientPath(cwd))
   ].slice(0, 8);
+}
+
+function resolveSplitCompareTarget(
+  state: DesktopStoreState,
+  requested: DesktopStoreState["sessions"][number]
+): DesktopStoreState["sessions"][number] {
+  if (requested.id !== state.activeSessionId) {
+    return requested;
+  }
+  const targetMode = resolveSessionMode(requested.id, state.sessionMeta);
+  const existingSplit = state.splitSessionId
+    ? state.sessions.find(
+        (s) =>
+          s.id === state.splitSessionId &&
+          s.id !== requested.id &&
+          !isSwarmWorkerSession(s) &&
+          !state.sessionMeta[s.id]?.archived &&
+          resolveSessionMode(s.id, state.sessionMeta) === targetMode
+      )
+    : undefined;
+  if (existingSplit) {
+    return existingSplit;
+  }
+  const reqCwd = requested.cwd ? normalizeClientPath(requested.cwd) : "";
+  const companions = state.sessions.filter(
+    (s) =>
+      s.id !== requested.id &&
+      !isSwarmWorkerSession(s) &&
+      !state.sessionMeta[s.id]?.archived &&
+      resolveSessionMode(s.id, state.sessionMeta) === targetMode
+  );
+  if (companions.length === 0) {
+    return requested;
+  }
+  companions.sort((a, b) => {
+    if (targetMode !== "chat" && reqCwd) {
+      const aSame = normalizeClientPath(a.cwd || "") === reqCwd ? 1 : 0;
+      const bSame = normalizeClientPath(b.cwd || "") === reqCwd ? 1 : 0;
+      if (aSame !== bSame) return bSame - aSame;
+    }
+    return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+  });
+  return companions[0];
 }
 
 function resolveDefaultPermMode(
@@ -96,6 +159,9 @@ export function createSessionCrudActions(deps: {
     persistPatch: SessionMetaOverride,
     extraState?: (state: DesktopStoreState) => Partial<DesktopStoreState>
   ) => {
+    if (persistPatch.mode) {
+      writeLocalSessionMode(sessionId, persistPatch.mode);
+    }
     set((state) => ({
       ...(extraState ? extraState(state) : {}),
       sessionMeta: {
@@ -111,17 +177,23 @@ export function createSessionCrudActions(deps: {
         sessionId,
         patch: persistPatch
       });
-      set({ sessionMeta: updated });
+      set({ sessionMeta: mergeServerAndLocalSessionMeta(updated) });
     } catch {
       // catch-ok: 会话元数据持久化失败时保留前端乐观更新
     }
   };
 
   const commitSplitSessionMessages = (detail: SessionDetailPayload) => {
-    if (get().splitSessionId !== detail.session.id) return;
-    set((state) => {
+    const state = get();
+    const paneId = makeSessionPaneId(detail.session.id);
+    const isOpen =
+      state.splitSessionId === detail.session.id ||
+      (state.paneLayout && containsPane(state.paneLayout, paneId)) ||
+      (state.chatPaneLayout && containsPane(state.chatPaneLayout, paneId));
+    if (!isOpen) return;
+    set((s) => {
       const cache = commitSessionCacheUpdate({
-        state,
+        state: s,
         sessionId: detail.session.id,
         messages: detail.messages,
         preserveNonEmptyMemory: true,
@@ -139,9 +211,14 @@ export function createSessionCrudActions(deps: {
 
   const applyCreatedSessionState = (
     detail: SessionDetailPayload,
-    extra?: (state: DesktopStoreState) => Partial<DesktopStoreState>
+    extra?: (state: DesktopStoreState) => Partial<DesktopStoreState>,
+    sessionMode?: TopNavMode
   ) => {
+    if (sessionMode) {
+      writeLocalSessionMode(detail.session.id, sessionMode);
+    }
     set((state) => {
+      const resolvedMode = sessionMode ?? state.topMode;
       const nextSessions = [
         detail.session,
         ...state.sessions.filter((s) => s.id !== detail.session.id)
@@ -162,6 +239,18 @@ export function createSessionCrudActions(deps: {
         activeSessionPath: detail.session.path,
         activeSessionCwd: detail.session.cwd || state.cwd,
         sidebarView: "sessions",
+        topMode: resolvedMode,
+        lastActiveSessionByMode: {
+          ...state.lastActiveSessionByMode,
+          [resolvedMode]: detail.session.id
+        },
+        sessionMeta: {
+          ...state.sessionMeta,
+          [detail.session.id]: {
+            ...state.sessionMeta[detail.session.id],
+            mode: resolvedMode
+          }
+        },
         messagesBySession: cache.messagesBySession,
         sessionAccessOrder: cache.sessionAccessOrder,
         messageWindowBySession: cache.messageWindowBySession,
@@ -340,25 +429,60 @@ export function createSessionCrudActions(deps: {
       const api = getDesktopClient();
 
       if (opts?.split) {
-        if (session.id === get().activeSessionId) return;
+        const splitTarget = resolveSplitCompareTarget(get(), session);
+        const targetMode = resolveSessionMode(splitTarget.id, get().sessionMeta);
+        const side = opts.splitSide ?? "right";
+        const splitPaneId = makeSessionPaneId(splitTarget.id);
         set((state) => {
-          const nextLayout = insertPane(state.paneLayout, "chat");
+          const isChatMode = targetMode === "chat";
+          if (isChatMode) {
+            const baseChat = state.chatPaneLayout;
+            const nextChatLayout =
+              splitTarget.id === state.activeSessionId
+                ? baseChat
+                : insertPaneAtZone(baseChat, splitPaneId, "chat", side);
+            const cache = commitSessionCacheUpdate({
+              state,
+              sessionId: splitTarget.id,
+              touch: true,
+              prune: true,
+              splitSessionId: splitTarget.id
+            });
+            return {
+              splitSessionId: splitTarget.id,
+              splitCompareSide: side,
+              topMode: targetMode,
+              sidebarView: "sessions",
+              chatPaneLayout: nextChatLayout,
+              chatMaximizedPane: null,
+              messagesBySession: cache.messagesBySession,
+              sessionAccessOrder: cache.sessionAccessOrder,
+              messageWindowBySession: cache.messageWindowBySession
+            };
+          }
+
+          let nextLayout = insertPane(state.paneLayout, "chat");
+          if (splitTarget.id !== state.activeSessionId) {
+            nextLayout = insertPaneAtZone(nextLayout, splitPaneId, "chat", side);
+          }
           if (nextLayout !== state.paneLayout) {
             persistPaneLayout(nextLayout);
           }
           const cache = commitSessionCacheUpdate({
             state,
-            sessionId: session.id,
+            sessionId: splitTarget.id,
             touch: true,
             prune: true,
-            splitSessionId: session.id
+            splitSessionId: splitTarget.id
           });
           return {
-            splitSessionId: session.id,
-            topMode: "code",
+            splitSessionId: splitTarget.id,
+            splitCompareSide: side,
+            topMode: targetMode,
             sidebarView: "sessions",
             paneLayout: nextLayout,
             openPanes: collectPanes(nextLayout),
+            maximizedPane: null,
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
             messageWindowBySession: cache.messageWindowBySession
@@ -367,8 +491,8 @@ export function createSessionCrudActions(deps: {
 
         try {
           const detail = await api.sessionsRead({
-            sessionPath: session.path,
-            permissionMode: session.permissionMode
+            sessionPath: splitTarget.path,
+            permissionMode: splitTarget.permissionMode
           });
           commitSplitSessionMessages(detail);
         } catch {
@@ -379,8 +503,10 @@ export function createSessionCrudActions(deps: {
 
       const wEpoch = storeEpochs.workspace;
       const sEpoch = ++storeEpochs.sessionSelect;
+      const targetMode = resolveSessionMode(session.id, get().sessionMeta);
       const shouldSwitchWorkspace = Boolean(
-        !opts?.keepWorkspace &&
+        targetMode !== "chat" &&
+          !opts?.keepWorkspace &&
           !isSwarmWorkerSession(session) &&
           session.cwd &&
           normalizeClientPath(session.cwd) !== normalizeClientPath(get().cwd)
@@ -390,6 +516,27 @@ export function createSessionCrudActions(deps: {
 
       set((state) => {
         const meta = state.sessionMeta[session.id];
+        const incomingLeaf = makeSessionPaneId(session.id);
+        let nextPaneLayout = state.paneLayout;
+        let nextChatPaneLayout = state.chatPaneLayout;
+        if (targetMode !== "chat" && state.paneLayout && containsPane(state.paneLayout, incomingLeaf)) {
+          nextPaneLayout = swapSessionLeafWithPrimary(
+            state.paneLayout,
+            session.id,
+            state.activeSessionId
+          );
+          persistPaneLayout(nextPaneLayout);
+        } else if (
+          targetMode === "chat" &&
+          state.chatPaneLayout &&
+          containsPane(state.chatPaneLayout, incomingLeaf)
+        ) {
+          nextChatPaneLayout = swapSessionLeafWithPrimary(
+            state.chatPaneLayout,
+            session.id,
+            state.activeSessionId
+          );
+        }
         const nextSplit = state.splitSessionId === session.id ? null : state.splitSessionId;
         const effectiveDefault = resolveDefaultPermMode(
           state,
@@ -411,11 +558,22 @@ export function createSessionCrudActions(deps: {
           splitSessionId: nextSplit
         });
         return {
+          topMode: targetMode,
           activeSessionId: session.id,
           activeSessionPath: session.path,
           activeSessionCwd: session.cwd || state.cwd,
           splitSessionId: nextSplit,
+          ...(nextPaneLayout !== state.paneLayout
+            ? { paneLayout: nextPaneLayout, openPanes: collectPanes(nextPaneLayout) }
+            : {}),
+          ...(nextChatPaneLayout !== state.chatPaneLayout
+            ? { chatPaneLayout: nextChatPaneLayout }
+            : {}),
           sidebarView: "sessions",
+          lastActiveSessionByMode: {
+            ...state.lastActiveSessionByMode,
+            [targetMode]: session.id
+          },
           permissionMode: optimisticPermissionMode,
           executionEnv: meta?.env ?? state.executionEnv,
           selectedSshHost: meta?.sshHost ?? state.selectedSshHost,
@@ -512,9 +670,113 @@ export function createSessionCrudActions(deps: {
       }
     },
 
+    openSessionInSplit: async (session, opts) => {
+      streamBuffer.flushPendingDeltas();
+      const api = getDesktopClient();
+      const zone = opts?.zone ?? "right";
+      const targetPane = opts?.targetPane ?? null;
+      const curState = get();
+      const targetMode = opts?.mode ?? resolveSessionMode(session.id, curState.sessionMeta);
+
+      if (zone === "center" && (!targetPane || targetPane === "chat")) {
+        await get().selectSession(session);
+        return;
+      }
+
+      const splitTarget =
+        session.id === curState.activeSessionId && (!targetPane || targetPane === "chat")
+          ? resolveSplitCompareTarget(curState, session)
+          : session;
+      const incomingPane =
+        splitTarget.id === curState.activeSessionId ? "chat" : makeSessionPaneId(splitTarget.id);
+
+      set((state) => {
+        const isChatMode = targetMode === "chat";
+        if (isChatMode) {
+          const nextChatLayout =
+            incomingPane === "chat" && (!targetPane || targetPane === "chat")
+              ? state.chatPaneLayout
+              : insertPaneAtZone(state.chatPaneLayout, incomingPane, targetPane, zone);
+          const cache = commitSessionCacheUpdate({
+            state,
+            sessionId: splitTarget.id,
+            touch: true,
+            prune: true,
+            splitSessionId: splitTarget.id
+          });
+          return {
+            splitSessionId: splitTarget.id,
+            topMode: "chat",
+            sidebarView: "sessions",
+            chatPaneLayout: nextChatLayout,
+            chatMaximizedPane: null,
+            messagesBySession: cache.messagesBySession,
+            sessionAccessOrder: cache.sessionAccessOrder,
+            messageWindowBySession: cache.messageWindowBySession
+          };
+        }
+
+        let nextLayout = insertPane(state.paneLayout, "chat");
+        if (incomingPane !== "chat" || (targetPane && targetPane !== "chat")) {
+          nextLayout = insertPaneAtZone(nextLayout, incomingPane, targetPane, zone);
+        }
+        if (nextLayout !== state.paneLayout) {
+          persistPaneLayout(nextLayout);
+        }
+        const cache = commitSessionCacheUpdate({
+          state,
+          sessionId: splitTarget.id,
+          touch: true,
+          prune: true,
+          splitSessionId: splitTarget.id
+        });
+        return {
+          splitSessionId: splitTarget.id,
+          topMode: "code",
+          sidebarView: "sessions",
+          paneLayout: nextLayout,
+          openPanes: collectPanes(nextLayout),
+          maximizedPane: null,
+          messagesBySession: cache.messagesBySession,
+          sessionAccessOrder: cache.sessionAccessOrder,
+          messageWindowBySession: cache.messageWindowBySession
+        };
+      });
+
+      try {
+        const detail = await api.sessionsRead({
+          sessionPath: splitTarget.path,
+          permissionMode: splitTarget.permissionMode
+        });
+        commitSplitSessionMessages(detail);
+      } catch {
+        // catch-ok: 多窗格会话读取失败时保留空窗口，不影响主面板
+      }
+    },
+
     setSplitSessionId: (splitSessionId) => {
       if (!splitSessionId) {
-        set({ splitSessionId: null });
+        set((state) => {
+          const targetLeaf = state.splitSessionId ? makeSessionPaneId(state.splitSessionId) : null;
+          let nextPaneLayout = state.paneLayout;
+          let nextChatLayout = state.chatPaneLayout;
+          if (targetLeaf && state.paneLayout && containsPane(state.paneLayout, targetLeaf)) {
+            nextPaneLayout = removeSplitLayoutPane(state.paneLayout, targetLeaf);
+            persistPaneLayout(nextPaneLayout);
+          }
+          if (targetLeaf && state.chatPaneLayout && containsPane(state.chatPaneLayout, targetLeaf)) {
+            nextChatLayout = removeSplitLayoutPane(state.chatPaneLayout, targetLeaf);
+          }
+          return {
+            splitSessionId: null,
+            ...(nextPaneLayout !== state.paneLayout
+              ? { paneLayout: nextPaneLayout, openPanes: collectPanes(nextPaneLayout) }
+              : {}),
+            ...(nextChatLayout !== state.chatPaneLayout
+              ? { chatPaneLayout: nextChatLayout }
+              : {})
+          };
+        });
         return;
       }
       set((state) => ({
@@ -547,10 +809,28 @@ export function createSessionCrudActions(deps: {
         sessionId,
         { archived: nextArchived },
         { archived: nextArchived },
-        (state) => ({
-          splitSessionId:
-            nextArchived && state.splitSessionId === sessionId ? null : state.splitSessionId
-        })
+        (state) => {
+          const leafPane = makeSessionPaneId(sessionId);
+          let nextPaneLayout = state.paneLayout;
+          let nextChatLayout = state.chatPaneLayout;
+          if (nextArchived && state.paneLayout && containsPane(state.paneLayout, leafPane)) {
+            nextPaneLayout = removeSplitLayoutPane(state.paneLayout, leafPane);
+            persistPaneLayout(nextPaneLayout);
+          }
+          if (nextArchived && state.chatPaneLayout && containsPane(state.chatPaneLayout, leafPane)) {
+            nextChatLayout = removeSplitLayoutPane(state.chatPaneLayout, leafPane);
+          }
+          return {
+            splitSessionId:
+              nextArchived && state.splitSessionId === sessionId ? null : state.splitSessionId,
+            ...(nextPaneLayout !== state.paneLayout
+              ? { paneLayout: nextPaneLayout, openPanes: collectPanes(nextPaneLayout) }
+              : {}),
+            ...(nextChatLayout !== state.chatPaneLayout
+              ? { chatPaneLayout: nextChatLayout }
+              : {})
+          };
+        }
       );
     },
 
@@ -565,9 +845,31 @@ export function createSessionCrudActions(deps: {
 
     createSession: async (opts) => {
       streamBuffer.flushPendingDeltas();
+      const targetMode: TopNavMode = opts?.mode ?? (opts?.cwd ? "code" : get().topMode);
       const cwd = opts?.cwd?.trim() || get().cwd;
-      if (!cwd) return null;
+      if (targetMode === "code" && !cwd) return null;
       const api = getDesktopClient();
+
+      if (targetMode === "chat" && !opts?.cwd) {
+        const { permissionMode, executionEnv, selectedSshHost } = get();
+        const detail =
+          typeof api.sessionsCreateUnassigned === "function"
+            ? await api.sessionsCreateUnassigned({
+                permissionMode,
+                executionEnv,
+                ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
+              })
+            : await api.sessionsCreate({
+                cwd: cwd || "",
+                permissionMode,
+                executionEnv,
+                ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
+              });
+        applyCreatedSessionState(detail, undefined, "chat");
+        void patchSessionMetaOptimistic(detail.session.id, { mode: "chat" }, { mode: "chat" });
+        return detail.session;
+      }
+
       const isCrossProject = normalizeClientPath(cwd) !== normalizeClientPath(get().cwd);
 
       // 跨项目新建会话前先更新最近工作区并在后端授权切换到目标项目
@@ -599,11 +901,16 @@ export function createSessionCrudActions(deps: {
         storeEpochs.sessionSelect += 1;
       }
 
-      applyCreatedSessionState(detail, (state) => ({
-        activeSessionCwd: targetCwd || state.cwd,
-        cwd: targetCwd || state.cwd,
-        ...(isCrossProject ? { previewFile: null, activeEditorPath: null } : {})
-      }));
+      applyCreatedSessionState(
+        detail,
+        (state) => ({
+          activeSessionCwd: targetCwd || state.cwd,
+          cwd: targetCwd || state.cwd,
+          ...(isCrossProject ? { previewFile: null, activeEditorPath: null } : {})
+        }),
+        targetMode
+      );
+      void patchSessionMetaOptimistic(detail.session.id, { mode: targetMode }, { mode: targetMode });
 
       if (isCrossProject && targetCwd) {
         await syncTargetWorkspaceContext({
@@ -637,6 +944,7 @@ export function createSessionCrudActions(deps: {
         const reason = res.errors[0]?.error || "Failed to delete session";
         throw new Error(reason);
       }
+      removeLocalSessionMode(sessionId);
       set((state) => {
         const nextMeta = { ...state.sessionMeta };
         delete nextMeta[sessionId];
@@ -645,6 +953,16 @@ export function createSessionCrudActions(deps: {
         const nextWindow = { ...(state.messageWindowBySession ?? {}) };
         delete nextWindow[sessionId];
         const isRemovingActive = state.activeSessionId === sessionId;
+        const leafPane = makeSessionPaneId(sessionId);
+        let nextPaneLayout = state.paneLayout;
+        let nextChatLayout = state.chatPaneLayout;
+        if (state.paneLayout && containsPane(state.paneLayout, leafPane)) {
+          nextPaneLayout = removeSplitLayoutPane(state.paneLayout, leafPane);
+          persistPaneLayout(nextPaneLayout);
+        }
+        if (state.chatPaneLayout && containsPane(state.chatPaneLayout, leafPane)) {
+          nextChatLayout = removeSplitLayoutPane(state.chatPaneLayout, leafPane);
+        }
         return {
           sessions: state.sessions.filter((s) => s.id !== sessionId),
           sessionMeta: nextMeta,
@@ -656,10 +974,20 @@ export function createSessionCrudActions(deps: {
           activeSessionId: isRemovingActive ? null : state.activeSessionId,
           activeSessionPath: isRemovingActive ? null : state.activeSessionPath,
           activeSessionCwd: isRemovingActive ? state.cwd : state.activeSessionCwd,
+          lastActiveSessionByMode: {
+            chat: state.lastActiveSessionByMode.chat === sessionId ? null : state.lastActiveSessionByMode.chat,
+            code: state.lastActiveSessionByMode.code === sessionId ? null : state.lastActiveSessionByMode.code
+          },
           activeModel: isRemovingActive
             ? state.projectDefaultModel ?? state.activeModel
             : state.activeModel,
-          splitSessionId: state.splitSessionId === sessionId ? null : state.splitSessionId
+          splitSessionId: state.splitSessionId === sessionId ? null : state.splitSessionId,
+          ...(nextPaneLayout !== state.paneLayout
+            ? { paneLayout: nextPaneLayout, openPanes: collectPanes(nextPaneLayout) }
+            : {}),
+          ...(nextChatLayout !== state.chatPaneLayout
+            ? { chatPaneLayout: nextChatLayout }
+            : {})
         };
       });
       watchdog.syncStreamingWatchdog();
@@ -669,14 +997,173 @@ export function createSessionCrudActions(deps: {
     createUnassignedSession: async () => {
       streamBuffer.flushPendingDeltas();
       const api = getDesktopClient();
+      const targetMode = get().topMode;
       const { permissionMode, executionEnv, selectedSshHost } = get();
       const detail = await api.sessionsCreateUnassigned({
         permissionMode,
         executionEnv,
         ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
       });
-      applyCreatedSessionState(detail, () => ({ settingsOpen: false }));
+      applyCreatedSessionState(detail, () => ({ settingsOpen: false }), targetMode);
+      void patchSessionMetaOptimistic(detail.session.id, { mode: targetMode }, { mode: targetMode });
       return detail.session;
+    },
+
+    forkSessionAtMessage: async (sessionId, targetMessageId) => {
+      streamBuffer.flushPendingDeltas();
+      const api = getDesktopClient();
+      const state = get();
+      const sourceMode = resolveSessionMode(sessionId, state.sessionMeta);
+      const session = state.sessions.find((s) => s.id === sessionId);
+      const sessionMessages = state.messagesBySession[sessionId] ?? [];
+      const localTarget = sessionMessages.find(
+        (m) => m.id === targetMessageId || m.entryId === targetMessageId
+      );
+
+      let resolvedEntryId = localTarget?.entryId;
+      if (!resolvedEntryId && session?.path && typeof api.sessionsRead === "function") {
+        try {
+          const refreshed = await api.sessionsRead({
+            sessionPath: session.path,
+            permissionMode: session.permissionMode
+          });
+          const matchByRoleText = refreshed.messages.find(
+            (m) =>
+              m.entryId &&
+              localTarget &&
+              m.role === localTarget.role &&
+              m.text.trim() === localTarget.text.trim()
+          );
+          resolvedEntryId = matchByRoleText?.entryId;
+        } catch {
+          // catch-ok: 分叉前刷新 entryId 失败时继续使用已知 ID 或时间戳
+        }
+      }
+
+      const forkRes = await api.sessionFork({
+        sessionId,
+        ...(session?.path ? { sessionPath: session.path } : {}),
+        ...(session?.cwd ? { cwd: session.cwd } : {}),
+        ...(resolvedEntryId
+          ? { upToMessageId: resolvedEntryId }
+          : localTarget?.timestamp
+            ? { upToTimestampMs: localTarget.timestamp }
+            : { upToMessageId: targetMessageId })
+      });
+      if (!forkRes?.detail) return null;
+      applyCreatedSessionState(forkRes.detail, undefined, sourceMode);
+      void patchSessionMetaOptimistic(
+        forkRes.detail.session.id,
+        { mode: sourceMode },
+        { mode: sourceMode }
+      );
+      void get().refreshProjects();
+      return forkRes.session;
+    },
+
+    rewindAndResendMessage: async (sessionId, messageId, nextText) => {
+      const trimmedNext = nextText.trim();
+      if (!trimmedNext) return false;
+      streamBuffer.flushPendingDeltas();
+      const api = getDesktopClient();
+      const state = get();
+      const session = state.sessions.find((s) => s.id === sessionId);
+      let msgs: ChatMessage[] = state.messagesBySession[sessionId] ?? [];
+      let targetIdx = msgs.findIndex((m) => m.id === messageId || m.entryId === messageId);
+      const localTarget = targetIdx >= 0 ? msgs[targetIdx] : undefined;
+
+      // 当前回合刚发送完的消息在内存中可能尚未带 entryId，先重读会话对齐持久化节点 ID
+      if (
+        (!localTarget || !localTarget.entryId) &&
+        session?.path &&
+        typeof api.sessionsRead === "function"
+      ) {
+        try {
+          const refreshed = await api.sessionsRead({
+            sessionPath: session.path,
+            permissionMode: session.permissionMode
+          });
+          if (refreshed.messages.length > 0) {
+            msgs = refreshed.messages;
+            targetIdx = msgs.findIndex((m) => m.id === messageId || m.entryId === messageId);
+            if (targetIdx < 0 && localTarget) {
+              targetIdx = msgs.findIndex(
+                (m) => m.role === localTarget.role && m.text.trim() === localTarget.text.trim()
+              );
+            }
+          }
+        } catch {
+          // catch-ok: 回滚重读失败时退回内存列表按时间戳定位
+        }
+      }
+
+      const targetMsg = targetIdx >= 0 ? msgs[targetIdx] : localTarget;
+      if (!targetMsg) return false;
+
+      let prevPersisted: ChatMessage | undefined;
+      for (let i = Math.max(0, targetIdx) - 1; i >= 0; i -= 1) {
+        const cand = msgs[i];
+        if (cand && (cand.entryId || cand.role !== "system")) {
+          prevPersisted = cand;
+          break;
+        }
+      }
+
+      const rewindRes = await api.sessionRewind({
+        sessionId,
+        ...(session?.path ? { sessionPath: session.path } : {}),
+        ...(session?.cwd ? { cwd: session.cwd } : {}),
+        ...(prevPersisted?.entryId
+          ? { targetMessageId: prevPersisted.entryId }
+          : { beforeTimestampMs: Math.max(0, targetMsg.timestamp - 1) })
+      });
+
+      if (rewindRes?.detail) {
+        set((s) => {
+          const nextSessions = s.sessions.map((item) =>
+            item.id === sessionId
+              ? {
+                  ...item,
+                  messageCount: rewindRes.detail.session.messageCount,
+                  updatedAt: rewindRes.detail.session.updatedAt
+                }
+              : item
+          );
+          const cache = commitSessionCacheUpdate({
+            state: s,
+            sessionId,
+            messages: rewindRes.detail.messages,
+            preserveNonEmptyMemory: false,
+            windowMode: "replace",
+            touch: true,
+            prune: true,
+            sessions: nextSessions
+          });
+          return {
+            sessions: nextSessions,
+            messagesBySession: cache.messagesBySession,
+            sessionAccessOrder: cache.sessionAccessOrder,
+            messageWindowBySession: cache.messageWindowBySession
+          };
+        });
+      }
+
+      const sent = await get().sendPrompt(trimmedNext, [], { targetSessionId: sessionId });
+      return sent !== false;
+    },
+
+    togglePinMessage: async (sessionId, messageId) => {
+      const cleanMsgId = messageId.trim();
+      if (!sessionId || !cleanMsgId) return;
+      const existing = get().sessionMeta[sessionId]?.pinnedMessageIds ?? [];
+      const nextPinned = existing.includes(cleanMsgId)
+        ? existing.filter((id) => id !== cleanMsgId)
+        : [...existing, cleanMsgId];
+      await patchSessionMetaOptimistic(
+        sessionId,
+        { pinnedMessageIds: nextPinned },
+        { pinnedMessageIds: nextPinned }
+      );
     }
   };
 }

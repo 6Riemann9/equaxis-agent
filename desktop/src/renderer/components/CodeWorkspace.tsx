@@ -12,7 +12,8 @@ import {
   StickyNote,
   X
 } from "lucide-react";
-import type { WorkspacePaneId } from "@shared/protocol";
+import type { DesktopSessionInfo, SessionMetaOverride, WorkspacePaneId } from "@shared/protocol";
+import { resolveSessionDisplayTitle } from "@shared/session-naming";
 import {
   computeDropTarget,
   getZoneLabel,
@@ -21,11 +22,15 @@ import {
 } from "../lib/pane-drop-target";
 import {
   clampRatio,
+  extractSessionPaneId,
   getPaneDockSide,
+  isSessionPaneId,
+  makeSessionPaneId,
   type DockSide,
   type SplitLayoutNode
 } from "../lib/split-layout";
 import { useFocusTrap } from "../lib/useFocusTrap";
+import { isAskUserApprovalItem } from "../lib/approval-display";
 import { useT } from "../lib/i18n";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
 import { ChatThreadPane } from "./ChatThreadPane";
@@ -95,8 +100,20 @@ const DockPositionIcon: React.FC<{ side: DockSide }> = ({ side }) => {
 
 function getPaneMeta(
   pane: WorkspacePaneId,
-  _locale: "zh" | "en"
+  _locale: "zh" | "en",
+  sessions: readonly DesktopSessionInfo[] = [],
+  sessionMeta: Record<string, SessionMetaOverride> = {},
+  activeSessionId: string | null = null
 ): { title: string; icon: React.ReactNode } {
+  const tileSessionId = extractSessionPaneId(pane);
+  if (tileSessionId) {
+    const s = sessions.find((item) => item.id === tileSessionId);
+    const title = s ? resolveSessionDisplayTitle(s, sessionMeta[s.id]?.customName) : tileSessionId.slice(0, 8);
+    return {
+      title,
+      icon: <NerdChatStreamIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+    };
+  }
   switch (pane) {
     case "diff":
       return {
@@ -134,10 +151,15 @@ function getPaneMeta(
         icon: <PixelBeeAvatar name="coordinator" size={14} />
       };
     case "chat":
+    default: {
+      const activeSession = activeSessionId ? sessions.find((s) => s.id === activeSessionId) : undefined;
       return {
-        title: "Chat",
+        title: activeSession
+          ? resolveSessionDisplayTitle(activeSession, sessionMeta[activeSession.id]?.customName)
+          : "Chat",
         icon: <NerdChatStreamIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
+    }
   }
 }
 
@@ -156,6 +178,7 @@ export const CodeWorkspace: React.FC = () => {
   const paneLayout = useDesktopStore((s) => s.paneLayout);
   const maximizedPane = useDesktopStore((s) => s.maximizedPane);
   const splitCompareRatio = useDesktopStore((s) => s.splitCompareRatio);
+  const splitCompareSide = useDesktopStore((s) => s.splitCompareSide);
   const approvals = useDesktopStore((s) => s.approvals);
   const swarmsById = useDesktopStore((s) => s.swarmsById);
   const activeSwarmId = useDesktopStore((s) => s.activeSwarmId);
@@ -370,22 +393,45 @@ export const CodeWorkspace: React.FC = () => {
   const isMultiPane = openPanes.length > 1;
 
   const renderPaneContent = (pane: WorkspacePaneId) => {
+    const tileSessionId = extractSessionPaneId(pane);
+    if (tileSessionId) {
+      return <ChatThreadPane sessionId={tileSessionId} isWorkspaceTile />;
+    }
     switch (pane) {
       case "chat":
-        if (splitSessionId) {
+        if (splitSessionId && !openPanes.includes(makeSessionPaneId(splitSessionId))) {
+          const isVerticalSplit = splitCompareSide === "top" || splitCompareSide === "bottom";
+          const compareFirst = splitCompareSide === "left" || splitCompareSide === "top";
+          const activePaneNode = <ChatThreadPane />;
+          const comparePaneNode = (
+            <ChatThreadPane
+              sessionId={splitSessionId}
+              isSplitCompare
+              onCloseSplit={() => setSplitSessionId(null)}
+            />
+          );
+          const firstPaneNode = compareFirst ? comparePaneNode : activePaneNode;
+          const secondPaneNode = compareFirst ? activePaneNode : comparePaneNode;
           return (
-            <div className="relative flex h-full min-w-0 flex-1 overflow-hidden">
+            <div
+              className={`relative flex h-full min-h-0 min-w-0 flex-1 overflow-hidden ${
+                isVerticalSplit ? "flex-col" : "flex-row"
+              }`}
+            >
               <div
-                style={{ flex: `${splitCompareRatio} 1 0%`, minWidth: 160 }}
-                className="flex min-w-0 overflow-hidden"
+                style={{
+                  flex: `${splitCompareRatio} 1 0%`,
+                  ...(isVerticalSplit ? { minHeight: 120 } : { minWidth: 160 })
+                }}
+                className="flex min-h-0 min-w-0 overflow-hidden"
               >
-                <ChatThreadPane />
+                {firstPaneNode}
               </div>
 
-              {/* 可自由拖拽调节对比分屏宽度的分隔条 */}
+              {/* 可自由拖拽调节对比分屏尺寸的分隔条 */}
               <div
                 role="separator"
-                aria-orientation="vertical"
+                aria-orientation={isVerticalSplit ? "horizontal" : "vertical"}
                 onDoubleClick={() => setSplitCompareRatio(0.5)}
                 onPointerDown={(e) => {
                   const parentEl = e.currentTarget.parentElement;
@@ -394,7 +440,7 @@ export const CodeWorkspace: React.FC = () => {
                   setResizeDrag({
                     kind: "compare",
                     splitId: "split-compare",
-                    direction: "horizontal",
+                    direction: isVerticalSplit ? "vertical" : "horizontal",
                     containerEl: parentEl,
                     currentRatio: splitCompareRatio,
                     startClientX: e.clientX,
@@ -403,14 +449,26 @@ export const CodeWorkspace: React.FC = () => {
                   });
                 }}
                 title={t("vm.workspace.splitCompareResizeTitle")}
-                className="group relative z-10 w-[1px] shrink-0 cursor-col-resize bg-[var(--border-subtle)] select-none"
+                className={`group relative z-10 shrink-0 bg-[var(--border-subtle)] select-none ${
+                  isVerticalSplit ? "h-[1px] cursor-row-resize" : "w-[1px] cursor-col-resize"
+                }`}
               >
-                <div className="absolute inset-y-0 -left-[5px] -right-[5px] flex items-center justify-center">
+                <div
+                  className={`absolute flex items-center justify-center ${
+                    isVerticalSplit
+                      ? "inset-x-0 -top-[5px] -bottom-[5px]"
+                      : "inset-y-0 -left-[5px] -right-[5px]"
+                  }`}
+                >
                   <div
-                    className={`h-full transition-colors ${
-                      resizeDrag?.active && resizeDrag.splitId === "split-compare"
-                        ? "w-[2px] bg-[var(--accent-primary)]"
-                        : "w-0 bg-[var(--accent-primary)]/75 group-hover:w-[2px]"
+                    className={`transition-colors ${
+                      isVerticalSplit
+                        ? resizeDrag?.active && resizeDrag.splitId === "split-compare"
+                          ? "h-[2px] w-full bg-[var(--accent-primary)]"
+                          : "h-0 w-full bg-[var(--accent-primary)]/75 group-hover:h-[2px]"
+                        : resizeDrag?.active && resizeDrag.splitId === "split-compare"
+                          ? "h-full w-[2px] bg-[var(--accent-primary)]"
+                          : "h-full w-0 bg-[var(--accent-primary)]/75 group-hover:w-[2px]"
                     }`}
                   />
                 </div>
@@ -425,19 +483,18 @@ export const CodeWorkspace: React.FC = () => {
               </div>
 
               <div
-                style={{ flex: `${1 - splitCompareRatio} 1 0%`, minWidth: 160 }}
-                className="flex min-w-0 overflow-hidden"
+                style={{
+                  flex: `${1 - splitCompareRatio} 1 0%`,
+                  ...(isVerticalSplit ? { minHeight: 120 } : { minWidth: 160 })
+                }}
+                className="flex min-h-0 min-w-0 overflow-hidden"
               >
-                <ChatThreadPane
-                  sessionId={splitSessionId}
-                  isSplitCompare
-                  onCloseSplit={() => setSplitSessionId(null)}
-                />
+                {secondPaneNode}
               </div>
             </div>
           );
         }
-        return <ChatThreadPane />;
+        return <ChatThreadPane isWorkspaceTile={isMultiPane} />;
       case "diff":
         return <ChangesPane />;
       case "files":
@@ -456,7 +513,7 @@ export const CodeWorkspace: React.FC = () => {
   };
 
   const renderLeafPane = (paneId: WorkspacePaneId) => {
-    const meta = getPaneMeta(paneId, locale);
+    const meta = getPaneMeta(paneId, locale, sessions, sessionMeta, activeSessionId);
     const isMax = maximizedPane === paneId;
     const isCardShell = isMultiPane || isMax;
     const showHeader = paneId !== "chat" || isCardShell;
@@ -476,7 +533,9 @@ export const CodeWorkspace: React.FC = () => {
           isDockMenuOpen ? "z-30 overflow-visible" : "overflow-hidden"
         } ${
           isCardShell
-            ? "rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/85"
+            ? paneId === "chat"
+              ? "rounded-xl border border-[var(--accent-primary)]/45 bg-[var(--bg-surface)]/85"
+              : "rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/85"
             : ""
         } ${isSourceDragging ? "opacity-55" : ""}`}
       >
@@ -600,7 +659,7 @@ export const CodeWorkspace: React.FC = () => {
                           <span>{isMax ? t("vm.workspace.restore") : t("vm.workspace.maximize")}</span>
                         </button>
 
-                        {paneId !== "chat" && !isMax && (
+                        {paneId !== "chat" && !isSessionPaneId(paneId) && !isMax && (
                           <button
                             type="button"
                             role="menuitem"
@@ -809,12 +868,15 @@ export const CodeWorkspace: React.FC = () => {
     );
   };
 
-  const draggingMeta = paneDrag?.active ? getPaneMeta(paneDrag.sourcePane, locale) : null;
+  const draggingMeta = paneDrag?.active
+    ? getPaneMeta(paneDrag.sourcePane, locale, sessions, sessionMeta, activeSessionId)
+    : null;
   const activeSwarmObj =
     (activeSwarmId ? swarmsById[activeSwarmId] : null) ?? Object.values(swarmsById)[0] ?? null;
   const swarmTotalCount = activeSwarmObj?.workers.length ?? 0;
   const swarmWorkingCount =
     activeSwarmObj?.workers.filter((w) => w.state === "working").length ?? 0;
+  const securityApprovals = approvals.filter((item) => !isAskUserApprovalItem(item));
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
@@ -849,15 +911,15 @@ export const CodeWorkspace: React.FC = () => {
 
         {/* Right: 精简状态徽章（仅活跃时出现）+ 统一二级工作区菜单 */}
         <div className="relative flex shrink-0 items-center gap-1">
-          {approvals.length > 0 && (
+          {securityApprovals.length > 0 && (
             <button
               type="button"
               onClick={() => togglePane("chat")}
-              title={t("vm.workspace.pendingApprovalsTitle", { count: approvals.length })}
+              title={t("vm.workspace.pendingApprovalsTitle", { count: securityApprovals.length })}
               className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] px-2 text-[11px] font-medium text-[var(--status-warn)] hover:bg-[var(--status-warn)]/15"
             >
               <ShieldAlert className="h-3.5 w-3.5" />
-              <span className="tabular-nums">{t("vm.workspace.pendingApprovalsBadge", { count: approvals.length })}</span>
+              <span className="tabular-nums">{t("vm.workspace.pendingApprovalsBadge", { count: securityApprovals.length })}</span>
             </button>
           )}
           {hasDiffChanges && (
@@ -919,6 +981,7 @@ export const CodeWorkspace: React.FC = () => {
       {/* Recursive Binary Split Workspace Container */}
       <div
         ref={containerRef}
+        data-workspace-drop-root="true"
         className={`relative flex min-h-0 flex-1 overflow-hidden ${
           isMultiPane || maximizedPane ? "p-1.5" : ""
         } ${resizeDrag?.active || paneDrag?.active ? "select-none" : ""}`}

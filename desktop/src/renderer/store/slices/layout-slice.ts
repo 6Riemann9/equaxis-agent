@@ -1,6 +1,7 @@
 import type {
   BrandThemeId,
   DesktopLayoutPresetsSettings,
+  DesktopSessionInfo,
   DesktopSettings,
   ThemePreference,
   TopNavMode,
@@ -11,6 +12,9 @@ import type {
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import type { Locale } from "../../lib/i18n";
+import { resolveSessionMode } from "../../lib/session-order";
+import { isSwarmWorkerSession } from "../../lib/swarm-sessions";
+import { readSessionGroupBy, writeSessionGroupBy } from "../../lib/sidebar-projects";
 import {
   bindLayoutPresetToProject,
   deleteCustomLayoutPreset,
@@ -25,8 +29,10 @@ import {
 } from "../../lib/layout-presets";
 import {
   clampRatio,
+  collectOpenSessionIds,
   collectPanes,
   createDefaultLayout,
+  extractSessionPaneId,
   insertPane,
   movePane as moveSplitLayoutPane,
   removePane as removeSplitLayoutPane,
@@ -37,6 +43,7 @@ import {
 } from "../../lib/split-layout";
 import type {
   DesktopSliceCreator,
+  DesktopStoreState,
   LayoutSlice,
   NavHistoryEntry,
   SecondaryPaneId,
@@ -300,9 +307,74 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     }
   };
 
+  const applyTopModeChange = (
+    nextMode: TopNavMode,
+    nextSidebarView: SidebarView,
+    computeNav: (
+      state: DesktopStoreState
+    ) => { navHistory?: NavHistoryEntry[]; navHistoryIndex: number }
+  ) => {
+    let targetToLoad: DesktopSessionInfo | null = null;
+    set((state) => {
+      if (state.topMode === nextMode && state.sidebarView === nextSidebarView) {
+        return state;
+      }
+      const navPatch = computeNav(state);
+      if (nextMode === state.topMode) {
+        return {
+          sidebarView: nextSidebarView,
+          ...navPatch
+        };
+      }
+      const nextLastActive = { ...state.lastActiveSessionByMode };
+      if (
+        state.activeSessionId &&
+        resolveSessionMode(state.activeSessionId, state.sessionMeta) === state.topMode
+      ) {
+        nextLastActive[state.topMode] = state.activeSessionId;
+      }
+      const candidates = state.sessions.filter(
+        (s) =>
+          !isSwarmWorkerSession(s) &&
+          !state.sessionMeta[s.id]?.archived &&
+          resolveSessionMode(s.id, state.sessionMeta) === nextMode
+      );
+      const preferredId = nextLastActive[nextMode];
+      const preferred = preferredId ? candidates.find((s) => s.id === preferredId) : undefined;
+      const latest =
+        candidates.length > 0
+          ? [...candidates].sort(
+              (a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)
+            )[0]
+          : undefined;
+      const target = preferred ?? latest ?? null;
+      if (target) {
+        nextLastActive[nextMode] = target.id;
+        targetToLoad = target;
+      }
+      return {
+        topMode: nextMode,
+        sidebarView: nextSidebarView,
+        lastActiveSessionByMode: nextLastActive,
+        activeSessionId: target ? target.id : null,
+        activeSessionPath: target ? target.path : null,
+        activeSessionCwd: target ? target.cwd || state.cwd : state.cwd,
+        splitSessionId: null,
+        splitCompareSide: "right",
+        ...navPatch
+      };
+    });
+    if (targetToLoad && typeof get().selectSession === "function") {
+      void get()
+        .selectSession(targetToLoad, nextMode === "chat" ? { keepWorkspace: true } : undefined)
+        .catch(() => undefined);
+    }
+  };
+
   return {
     topMode: "code",
     sidebarView: "sessions",
+    lastActiveSessionByMode: { chat: null, code: null },
     navHistory: [{ topMode: "code", sidebarView: "sessions" }],
     navHistoryIndex: 0,
     sidebarOpen: true,
@@ -313,7 +385,7 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     commandPaletteOpen: false,
     shortcutCheatsheetOpen: false,
     sessionFilter: "active",
-    sessionGroupBy: "project",
+    sessionGroupBy: readSessionGroupBy(),
 
     theme: initialTheme,
     brandTheme: initialBrandTheme,
@@ -325,7 +397,10 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     openPanes: initialOpenPanes,
     minimizedPanes: initialMinimizedPanes,
     maximizedPane: null,
+    chatPaneLayout: createDefaultLayout(),
+    chatMaximizedPane: null,
     splitCompareRatio: 0.5,
+    splitCompareSide: "right",
     customLayoutPresets: initialPresetsState.customPresets,
     projectLayoutBindings: initialPresetsState.projectBindings,
     activeLayoutPresetId: initialPresetsState.activePresetId || null,
@@ -337,16 +412,10 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     terminalHeight: 240,
 
     setTopMode: (topMode: TopNavMode) => {
-      set((state) => {
-        const targetView: SidebarView = "sessions";
-        if (state.topMode === topMode && state.sidebarView === targetView) {
-          return state;
-        }
+      applyTopModeChange(topMode, "sessions", (state) => {
         const base = state.navHistory.slice(0, state.navHistoryIndex + 1);
-        const nextEntry: NavHistoryEntry = { topMode, sidebarView: targetView };
+        const nextEntry: NavHistoryEntry = { topMode, sidebarView: "sessions" };
         return {
-          topMode,
-          sidebarView: targetView,
           navHistory: [...base, nextEntry].slice(-30),
           navHistoryIndex: Math.min(base.length, 29)
         };
@@ -367,31 +436,25 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     },
 
     navigateBack: () => {
-      set((state) => {
-        if (state.navHistoryIndex <= 0) return state;
-        const nextIdx = state.navHistoryIndex - 1;
-        const entry = state.navHistory[nextIdx];
-        if (!entry) return state;
-        return {
-          topMode: entry.topMode,
-          sidebarView: entry.sidebarView,
-          navHistoryIndex: nextIdx
-        };
-      });
+      const cur = get();
+      if (cur.navHistoryIndex <= 0) return;
+      const nextIdx = cur.navHistoryIndex - 1;
+      const entry = cur.navHistory[nextIdx];
+      if (!entry) return;
+      applyTopModeChange(entry.topMode, entry.sidebarView, () => ({
+        navHistoryIndex: nextIdx
+      }));
     },
 
     navigateForward: () => {
-      set((state) => {
-        if (state.navHistoryIndex >= state.navHistory.length - 1) return state;
-        const nextIdx = state.navHistoryIndex + 1;
-        const entry = state.navHistory[nextIdx];
-        if (!entry) return state;
-        return {
-          topMode: entry.topMode,
-          sidebarView: entry.sidebarView,
-          navHistoryIndex: nextIdx
-        };
-      });
+      const cur = get();
+      if (cur.navHistoryIndex >= cur.navHistory.length - 1) return;
+      const nextIdx = cur.navHistoryIndex + 1;
+      const entry = cur.navHistory[nextIdx];
+      if (!entry) return;
+      applyTopModeChange(entry.topMode, entry.sidebarView, () => ({
+        navHistoryIndex: nextIdx
+      }));
     },
 
     setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
@@ -414,7 +477,10 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
     setShortcutCheatsheetOpen: (shortcutCheatsheetOpen) => set({ shortcutCheatsheetOpen }),
     setSessionFilter: (sessionFilter) => set({ sessionFilter }),
-    setSessionGroupBy: (sessionGroupBy) => set({ sessionGroupBy }),
+    setSessionGroupBy: (sessionGroupBy) => {
+      writeSessionGroupBy(sessionGroupBy);
+      set({ sessionGroupBy });
+    },
 
     setTheme: (theme) => {
       void get().updateSettings({ appearance: { theme } });
@@ -503,6 +569,7 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
 
     closePane: (pane) => {
       const tabsToKill = pane === "terminal" ? [...get().terminalTabs] : [];
+      const closedSessionId = extractSessionPaneId(pane);
       set((state) => {
         const nextLayout = removeSplitLayoutPane(state.paneLayout, pane);
         persistPaneLayout(nextLayout);
@@ -510,11 +577,15 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
         if (nextMinimized.length !== state.minimizedPanes.length) {
           persistMinimizedPanes(nextMinimized);
         }
+        const remainingSessionIds = collectOpenSessionIds(nextLayout);
         return {
           paneLayout: nextLayout,
           openPanes: collectPanes(nextLayout),
           minimizedPanes: nextMinimized,
           maximizedPane: state.maximizedPane === pane ? null : state.maximizedPane,
+          ...(closedSessionId && state.splitSessionId === closedSessionId
+            ? { splitSessionId: remainingSessionIds[0] ?? null }
+            : {}),
           ...(pane === "terminal"
             ? { terminalTabs: [], activeTerminalTabId: null, terminalOpen: false }
             : {})
@@ -606,7 +677,50 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
 
     setSplitCompareRatio: (ratio) => set({ splitCompareRatio: clampRatio(ratio, 0.2, 0.8) }),
 
+    setSplitCompareSide: (splitCompareSide) => set({ splitCompareSide }),
+
     setMaximizedPane: (maximizedPane) => set({ maximizedPane }),
+
+    moveChatPane: (sourcePane, targetPane, zone) => {
+      set((state) => {
+        const nextLayout = moveSplitLayoutPane(state.chatPaneLayout, sourcePane, targetPane, zone);
+        if (nextLayout === state.chatPaneLayout) return state;
+        return { chatPaneLayout: nextLayout };
+      });
+    },
+
+    closeChatPane: (pane) => {
+      const closedSessionId = extractSessionPaneId(pane);
+      set((state) => {
+        const nextLayout = removeSplitLayoutPane(state.chatPaneLayout, pane);
+        const remainingSessionIds = collectOpenSessionIds(nextLayout);
+        return {
+          chatPaneLayout: nextLayout,
+          chatMaximizedPane: state.chatMaximizedPane === pane ? null : state.chatMaximizedPane,
+          ...(closedSessionId && state.splitSessionId === closedSessionId
+            ? { splitSessionId: remainingSessionIds[0] ?? null }
+            : {})
+        };
+      });
+    },
+
+    setChatSplitRatio: (splitId, ratio) => {
+      set((state) => {
+        const nextLayout = updateSplitLayoutRatio(state.chatPaneLayout, splitId, ratio);
+        if (nextLayout === state.chatPaneLayout) return state;
+        return { chatPaneLayout: nextLayout };
+      });
+    },
+
+    toggleChatPaneSplitDirection: (pane) => {
+      set((state) => {
+        const nextLayout = toggleParentSplitDirection(state.chatPaneLayout, pane);
+        if (nextLayout === state.chatPaneLayout) return state;
+        return { chatPaneLayout: nextLayout };
+      });
+    },
+
+    setChatMaximizedPane: (chatMaximizedPane) => set({ chatMaximizedPane }),
 
     syncLayoutPresetsFromSettings: (settingsPresets) => {
       if (!settingsPresets) return;
