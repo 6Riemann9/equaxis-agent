@@ -5,8 +5,7 @@ import type {
   DefaultTranscriptView,
   InactiveArchivePolicy,
   OutputStyleOption,
-  TranscriptWidthOption,
-  WorktreeLocationOption
+  TranscriptWidthOption
 } from "@shared/protocol";
 import { useT } from "../../../lib/i18n";
 import { useDesktopStore } from "../../../store/useDesktopStore";
@@ -172,16 +171,6 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
-          title={t("prefs.code.parallelWorkflows")}
-          control={
-            <ToggleSwitch
-              checked={settings.code.parallelWorkflows}
-              label="Parallel workflows"
-              onChange={(parallelWorkflows) => void updateSettings({ code: { parallelWorkflows } })}
-            />
-          }
-        />
-        <SettingRow
           title={t("prefs.code.notifyAttention")}
           control={
             <ToggleSwitch
@@ -198,28 +187,6 @@ export const CodeTab: React.FC = () => {
               checked={settings.code.keepAwakeWhileWorking}
               label="Keep awake while working"
               onChange={(keepAwakeWhileWorking) => void updateSettings({ code: { keepAwakeWhileWorking } })}
-            />
-          }
-        />
-        <SettingRow
-          indented
-          title={t("prefs.code.keepAwakeBattery")}
-          control={
-            <ToggleSwitch
-              checked={settings.code.keepAwakeOnBattery}
-              disabled={!settings.code.keepAwakeWhileWorking}
-              label="Keep awake on battery"
-              onChange={(keepAwakeOnBattery) => void updateSettings({ code: { keepAwakeOnBattery } })}
-            />
-          }
-        />
-        <SettingRow
-          title={t("prefs.code.promptSuggestions")}
-          control={
-            <ToggleSwitch
-              checked={settings.code.promptSuggestions}
-              label="Prompt suggestions"
-              onChange={(promptSuggestions) => void updateSettings({ code: { promptSuggestions } })}
             />
           }
         />
@@ -247,29 +214,6 @@ export const CodeTab: React.FC = () => {
                 { value: "14d", label: t("prefs.code.archive14d") },
                 { value: "30d", label: t("prefs.code.archive30d") }
               ]}
-            />
-          }
-        />
-        <SettingRow
-          title={t("prefs.code.worktreeLocation")}
-          control={
-            <SelectControl<WorktreeLocationOption>
-              value={settings.code.worktreeLocation}
-              onChange={(worktreeLocation) => void updateSettings({ code: { worktreeLocation } })}
-              options={[
-                { value: "inside-project", label: t("prefs.code.worktreeInside") },
-                { value: "global-equaxis", label: t("prefs.code.worktreeGlobal") }
-              ]}
-            />
-          }
-        />
-        <SettingRow
-          title={t("prefs.code.autoSwitchModels")}
-          control={
-            <ToggleSwitch
-              checked={settings.code.autoSwitchModels}
-              label="Auto switch models"
-              onChange={(autoSwitchModels) => void updateSettings({ code: { autoSwitchModels } })}
             />
           }
         />

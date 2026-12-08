@@ -40,6 +40,11 @@ export const zhSxSettings = {
   "sx.plugins.searchPlaceholder": "搜索插件或扩展 ID...",
   "sx.plugins.active": "已激活",
   "sx.plugins.inactive": "未激活",
+  "sx.plugins.loading": "正在加载插件与扩展列表...",
+  "sx.plugins.noWorkspace": "请先打开一个项目工作区后再管理插件启停",
+  "sx.plugins.noWorkspaceBadge": "未选择工作区",
+  "sx.plugins.empty": "当前工作区暂无可配置的扩展插件",
+  "sx.plugins.emptyFiltered": "未找到匹配的插件或扩展",
 
   "sx.skills.searchPlaceholder": "搜索 Skills 与斜杠命令...",
   "sx.skills.scopeAll": "全部",

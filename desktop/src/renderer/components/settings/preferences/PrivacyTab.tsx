@@ -28,6 +28,8 @@ export const PrivacyTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
   const bootstrap = useDesktopStore((s) => s.bootstrap);
   const permissionMode = useDesktopStore((s) => s.permissionMode);
+  const projectDefaultPermissionMode = useDesktopStore((s) => s.projectDefaultPermissionMode);
+  const permissionNotice = useDesktopStore((s) => s.permissionNotice);
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
 
@@ -37,6 +39,8 @@ export const PrivacyTab: React.FC = () => {
 
   const [overview, setOverview] = useState<PrivacyOverviewData | null>(null);
   const [loading, setLoading] = useState(false);
+  const [permError, setPermError] = useState<string | null>(null);
+  const [updatingPerm, setUpdatingPerm] = useState(false);
 
   useEffect(() => {
     if (!cwd) return;
@@ -82,7 +86,7 @@ export const PrivacyTab: React.FC = () => {
           <span>
             {t("prefs.privacy.redact")}:{" "}
             <code className="font-mono text-[var(--text-primary)]">
-              {settings.privacy.redactDiagnostics ? "full" : "minimal"}
+              {t("prefs.privacy.redactFullEnforced")}
             </code>
           </span>
         </div>
@@ -106,26 +110,23 @@ export const PrivacyTab: React.FC = () => {
       <SettingSection title={t("prefs.privacy.section")}>
         <SettingRow
           title={t("prefs.privacy.redactDiagnostics")}
+          description={t("prefs.privacy.redactEnforcedDesc")}
           control={
             <ToggleSwitch
-              checked={settings.privacy.redactDiagnostics}
+              checked
+              disabled
               label="Redact diagnostics"
-              onChange={(redactDiagnostics) =>
-                void updateSettings({ privacy: { redactDiagnostics } })
-              }
+              onChange={() => undefined}
             />
           }
         />
         <SettingRow
           title={t("prefs.privacy.localTelemetry")}
+          description={t("prefs.privacy.localTelemetryDesc")}
           control={
-            <ToggleSwitch
-              checked={settings.privacy.localTelemetryEnabled}
-              label="Local telemetry"
-              onChange={(localTelemetryEnabled) =>
-                void updateSettings({ privacy: { localTelemetryEnabled } })
-              }
-            />
+            <span className="rounded-full bg-[var(--status-ok-soft)] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--status-ok)]">
+              {t("prefs.privacy.localTelemetryBadge")}
+            </span>
           }
         />
         <SettingRow
@@ -160,6 +161,18 @@ export const PrivacyTab: React.FC = () => {
           </span>
         </div>
 
+        {projectDefaultPermissionMode && (
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3.5 py-2 text-[11.5px] text-[var(--text-secondary)]">
+            {t("prefs.privacy.projectOverrideActive", { mode: projectDefaultPermissionMode })}
+          </div>
+        )}
+
+        {(permError || permissionNotice) && (
+          <div className="rounded-xl border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3.5 py-2 text-[11.5px] text-[var(--status-danger)]">
+            {permError || permissionNotice}
+          </div>
+        )}
+
         <div className="space-y-2">
           {PERMISSION_MODES.map((meta) => {
             const selected = meta.id === (settings.code.defaultPermissionMode ?? permissionMode);
@@ -169,10 +182,25 @@ export const PrivacyTab: React.FC = () => {
               <button
                 key={meta.id}
                 type="button"
-                disabled={bypassBlocked}
+                disabled={bypassBlocked || updatingPerm}
                 onClick={() => {
-                  void updateSettings({ code: { defaultPermissionMode: meta.id } });
-                  void setPermissionMode(meta.id, { markExplicit: false });
+                  void (async () => {
+                    setPermError(null);
+                    setUpdatingPerm(true);
+                    try {
+                      await updateSettings(
+                        { code: { defaultPermissionMode: meta.id } },
+                        { throwOnError: true }
+                      );
+                      if (!projectDefaultPermissionMode) {
+                        await setPermissionMode(meta.id, { markExplicit: false });
+                      }
+                    } catch (err) {
+                      setPermError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setUpdatingPerm(false);
+                    }
+                  })();
                 }}
                 className={`flex w-full items-start gap-3 rounded-xl p-3.5 text-left transition-all ${
                   bypassBlocked

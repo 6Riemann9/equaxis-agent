@@ -40,6 +40,11 @@ export const enSxSettings = {
   "sx.plugins.searchPlaceholder": "Search plugins & extensions...",
   "sx.plugins.active": "active",
   "sx.plugins.inactive": "inactive",
+  "sx.plugins.loading": "Loading plugins & extensions...",
+  "sx.plugins.noWorkspace": "Open a workspace project to manage extension toggles",
+  "sx.plugins.noWorkspaceBadge": "No workspace",
+  "sx.plugins.empty": "No configurable extensions found for this workspace",
+  "sx.plugins.emptyFiltered": "No matching plugins or extensions found",
 
   "sx.skills.searchPlaceholder": "Search skills and slash commands...",
   "sx.skills.scopeAll": "All",

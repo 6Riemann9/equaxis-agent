@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Lock, Puzzle, Search } from "lucide-react";
+import { Loader2, Lock, Puzzle, Search } from "lucide-react";
 import type { ExtensionPluginItem, ExtensionsListData } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
 import { useT } from "../../../lib/i18n";
@@ -17,6 +17,7 @@ export const PluginsTab: React.FC = () => {
 
   const [query, setQuery] = useState("");
   const [data, setData] = useState<ExtensionsListData | null>(null);
+  const [loading, setLoading] = useState(false);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -24,11 +25,31 @@ export const PluginsTab: React.FC = () => {
   const nextMessageNotice = getCustomizeNextMessageNotice(t.locale === "zh");
 
   useEffect(() => {
-    if (!cwd) return;
+    if (!cwd) {
+      setData(null);
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setErrorMsg(null);
     void api
       .extensionsList({ cwd })
-      .then((res) => setData(res))
-      .catch(() => undefined);
+      .then((res) => {
+        if (!cancelled) setData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setData(null);
+          setErrorMsg(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [cwd, api]);
 
   useEffect(() => {
@@ -88,10 +109,10 @@ export const PluginsTab: React.FC = () => {
             profile: <strong className="text-[var(--accent-primary)]">{data?.profile ?? "full"}</strong>
           </span>
           <span
-            title={cwd}
+            title={cwd || undefined}
             className="max-w-[180px] truncate rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[var(--text-muted)]"
           >
-            {cwd}
+            {cwd || t("sx.plugins.noWorkspaceBadge")}
           </span>
         </div>
       </div>
@@ -105,73 +126,88 @@ export const PluginsTab: React.FC = () => {
       <SavedNoticeBanner message={savedNotice} testId="plugins-saved-notice" />
 
       <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
-        {filteredExtensions.map((ext) => {
-          const isFatal = ext.failureMode === "fatal";
-          return (
-            <div
-              key={ext.id}
-              className="flex flex-wrap items-start justify-between gap-3 px-4 py-3"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Puzzle className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                  <span className="font-mono text-[13px] font-semibold text-[var(--text-primary)]">
-                    {ext.id}
-                  </span>
-                  <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                    ({ext.entry})
-                  </span>
-                  <span
-                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-medium ${
-                      ext.active
-                        ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-                        : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
-                    }`}
-                  >
-                    {ext.active ? t("sx.plugins.active") : t("sx.plugins.inactive")}
-                  </span>
-                  {isFatal && (
-                    <span className="inline-flex items-center gap-1 rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]">
-                      <Lock className="h-2.5 w-2.5" />
-                      fatal core
+        {loading && !data ? (
+          <div className="flex items-center justify-center gap-2 px-4 py-8 text-[12px] text-[var(--text-muted)]">
+            <Loader2 className="h-4 w-4 animate-spin" />
+            <span>{t("sx.plugins.loading")}</span>
+          </div>
+        ) : !cwd ? (
+          <div className="px-4 py-8 text-center text-[12px] text-[var(--text-muted)]">
+            {t("sx.plugins.noWorkspace")}
+          </div>
+        ) : filteredExtensions.length === 0 ? (
+          <div className="px-4 py-8 text-center text-[12px] text-[var(--text-muted)]">
+            {query.trim() ? t("sx.plugins.emptyFiltered") : t("sx.plugins.empty")}
+          </div>
+        ) : (
+          filteredExtensions.map((ext) => {
+            const isFatal = ext.failureMode === "fatal";
+            return (
+              <div
+                key={ext.id}
+                className="flex flex-wrap items-start justify-between gap-3 px-4 py-3"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Puzzle className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                    <span className="font-mono text-[13px] font-semibold text-[var(--text-primary)]">
+                      {ext.id}
                     </span>
-                  )}
-                </div>
-
-                {ext.notes && (
-                  <p className="mt-1 text-[11.5px] text-[var(--text-secondary)]">{ext.notes}</p>
-                )}
-
-                {ext.provides.length > 0 && (
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {ext.provides.slice(0, 6).map((cap) => (
-                      <span
-                        key={cap}
-                        className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
-                      >
-                        {cap}
-                      </span>
-                    ))}
-                    {ext.provides.length > 6 && (
-                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                        +{ext.provides.length - 6} more
+                    <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                      ({ext.entry})
+                    </span>
+                    <span
+                      className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-medium ${
+                        ext.active
+                          ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                          : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                      }`}
+                    >
+                      {ext.active ? t("sx.plugins.active") : t("sx.plugins.inactive")}
+                    </span>
+                    {isFatal && (
+                      <span className="inline-flex items-center gap-1 rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]">
+                        <Lock className="h-2.5 w-2.5" />
+                        fatal core
                       </span>
                     )}
                   </div>
-                )}
-              </div>
 
-              <div className="shrink-0 pt-0.5">
-                <ToggleSwitch
-                  checked={ext.enabled}
-                  disabled={isFatal || savingId === ext.id}
-                  label={`Toggle extension ${ext.id}`}
-                  onChange={(next) => void handleToggleExtension(ext, next)}
-                />
+                  {ext.notes && (
+                    <p className="mt-1 text-[11.5px] text-[var(--text-secondary)]">{ext.notes}</p>
+                  )}
+
+                  {ext.provides.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {ext.provides.slice(0, 6).map((cap) => (
+                        <span
+                          key={cap}
+                          className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
+                        >
+                          {cap}
+                        </span>
+                      ))}
+                      {ext.provides.length > 6 && (
+                        <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                          +{ext.provides.length - 6} more
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="shrink-0 pt-0.5">
+                  <ToggleSwitch
+                    checked={ext.enabled}
+                    disabled={isFatal || savingId === ext.id}
+                    label={`Toggle extension ${ext.id}`}
+                    onChange={(next) => void handleToggleExtension(ext, next)}
+                  />
+                </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          })
+        )}
       </div>
 
       <MarketplacePanel />

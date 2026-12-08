@@ -112,10 +112,15 @@ export const enSettings = {
   "prefs.privacy.localInference": "Local",
   "prefs.privacy.section": "Privacy",
   "prefs.privacy.redactDiagnostics": "Redact credentials in diagnostics",
+  "prefs.privacy.redactFullEnforced": "full (enforced)",
+  "prefs.privacy.redactEnforcedDesc": "API keys, tokens, and proxy credentials are always stripped from diagnostic and settings exports",
   "prefs.privacy.localTelemetry": "Record local usage telemetry",
+  "prefs.privacy.localTelemetryDesc": "Stored locally in .pi/runtime/telemetry & session files only (never uploaded); clearable in App settings → Storage",
+  "prefs.privacy.localTelemetryBadge": "Local Only",
   "prefs.privacy.checkUpdatesOnStart": "Check for updates on startup",
   "prefs.privacy.defaultPermissionMode": "Default Permission Mode",
   "prefs.privacy.defaultPermissionDesc": "Saved as the global default and applied immediately; project overrides take precedence",
+  "prefs.privacy.projectOverrideActive": "Active project overrides default permission ({mode}); saved global default without overriding active session",
   "prefs.privacy.bypassDisabledInCode": "Disabled in Code settings (allowBypassInSandbox = false)",
 
   // UsageTab

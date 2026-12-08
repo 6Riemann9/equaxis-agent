@@ -110,10 +110,15 @@ export const zhSettings = {
   "prefs.privacy.localInference": "本地推理",
   "prefs.privacy.section": "隐私与诊断",
   "prefs.privacy.redactDiagnostics": "导出与诊断脱敏",
+  "prefs.privacy.redactFullEnforced": "始终脱敏 (full)",
+  "prefs.privacy.redactEnforcedDesc": "导出诊断包与设置备份时始终强制剔除 API Key、Token 与代理凭据，不可关闭",
   "prefs.privacy.localTelemetry": "记录本地用量与耗时",
+  "prefs.privacy.localTelemetryDesc": "仅存储在本地 .pi/runtime/telemetry 与会话目录，不上传云端；可在「应用设置 → 本机存储空间」清理",
+  "prefs.privacy.localTelemetryBadge": "仅限本机",
   "prefs.privacy.checkUpdatesOnStart": "启动时检查更新",
   "prefs.privacy.defaultPermissionMode": "默认权限模式",
   "prefs.privacy.defaultPermissionDesc": "作为全局默认权限并立即应用到当前会话；若项目单独配置则以项目设置为准",
+  "prefs.privacy.projectOverrideActive": "当前项目已单独配置默认权限「{mode}」：仅保存全局默认值，未覆盖当前项目会话",
   "prefs.privacy.bypassDisabledInCode": "已在 Code 设置中关闭允许 Bypass 模式（allowBypassInSandbox = false）",
 
   // UsageTab
