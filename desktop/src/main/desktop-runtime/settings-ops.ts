@@ -142,12 +142,13 @@ export async function hooksGetOperation(
 
 export async function hooksSaveOperation(
   ctx: SettingsOpsContext,
-  params: { cwd: string; hooks: P.HookRuleRecord[]; scope?: P.HookRuleScope }
+  params: { cwd: string; hooks: P.HookRuleRecord[]; scope?: P.HookRuleScope; clearLogs?: boolean }
 ): Promise<P.HooksConfigData> {
   const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
   return saveDesktopHooksConfig(cwd, params.hooks, {
     scope: params.scope,
-    globalHooksFile: ctx.hooksGlobalFile
+    globalHooksFile: ctx.hooksGlobalFile,
+    clearLogs: Boolean(params.clearLogs)
   });
 }
 

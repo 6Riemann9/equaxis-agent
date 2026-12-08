@@ -766,10 +766,27 @@ export function deleteHookRule(rules: readonly HookRule[], id: string): HookRule
 export function reorderHookRule(
   rules: readonly HookRule[],
   id: string,
-  direction: "up" | "down"
+  direction: "up" | "down",
+  visibleIds?: readonly string[]
 ): HookRule[] {
   const idx = rules.findIndex((r) => r.id === id);
   if (idx === -1) return [...rules];
+
+  if (visibleIds && visibleIds.length > 0) {
+    const visIdx = visibleIds.indexOf(id);
+    if (visIdx === -1) return [...rules];
+    const neighborVisIdx = direction === "up" ? visIdx - 1 : visIdx + 1;
+    if (neighborVisIdx < 0 || neighborVisIdx >= visibleIds.length) return [...rules];
+    const neighborId = visibleIds[neighborVisIdx];
+    const neighborIdx = rules.findIndex((r) => r.id === neighborId);
+    if (neighborIdx === -1) return [...rules];
+    const next = [...rules];
+    const tmp = next[idx];
+    next[idx] = next[neighborIdx];
+    next[neighborIdx] = tmp;
+    return next;
+  }
+
   const targetIdx = direction === "up" ? idx - 1 : idx + 1;
   if (targetIdx < 0 || targetIdx >= rules.length) return [...rules];
   const next = [...rules];

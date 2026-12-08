@@ -110,6 +110,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
   const [logStatusFilter, setLogStatusFilter] = useState<HookRuleStatus | "all">("all");
   const [expandedLogIds, setExpandedLogIds] = useState<Record<string, boolean>>({});
   const [testingEvent, setTestingEvent] = useState(false);
+  const saveInFlightRef = useRef(false);
 
   useEffect(() => {
     if (copiedJson) {
@@ -155,35 +156,65 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
     return () => clearTimeout(timer);
   }, [rpcNotice]);
 
-  const commitHooks = (nextHooks: HookRule[]) => {
+  const commitHooks = async (
+    nextHooks: HookRule[],
+    extra?: { clearLogs?: boolean }
+  ): Promise<boolean> => {
+    if (connectRpc) {
+      if (!cwd) {
+        setRpcError(t("hooks.noWorkspaceSaveError"));
+        return false;
+      }
+      if (saveInFlightRef.current) {
+        return false;
+      }
+      const prevHooks = hooks;
+      saveInFlightRef.current = true;
+      setRpcSaving(true);
+      setRpcError(null);
+      if (controlledHooks === undefined) {
+        setInternalHooks(nextHooks);
+      }
+      onChangeHooks?.(nextHooks);
+      try {
+        const saved = await getDesktopClient().hooksSave({
+          cwd,
+          hooks: nextHooks,
+          scope: "global",
+          ...(extra?.clearLogs ? { clearLogs: true } : {})
+        });
+        if (controlledHooks === undefined) {
+          setInternalHooks(saved.hooks as HookRule[]);
+        }
+        if (controlledLogs === undefined) {
+          setInternalLogs(saved.logs as HookExecutionLogEntry[]);
+        }
+        setRpcConfigPath(saved.globalConfigPath);
+        setRpcNotice(
+          t("hooks.rpcSavedNotice", {
+            count: saved.hooks.length,
+            path: saved.globalConfigPath
+          })
+        );
+        return true;
+      } catch (err) {
+        if (controlledHooks === undefined) {
+          setInternalHooks(prevHooks);
+        }
+        onChangeHooks?.(prevHooks);
+        setRpcError(err instanceof Error ? err.message : String(err));
+        return false;
+      } finally {
+        saveInFlightRef.current = false;
+        setRpcSaving(false);
+      }
+    }
+
     if (controlledHooks === undefined) {
       setInternalHooks(nextHooks);
     }
     onChangeHooks?.(nextHooks);
-    if (connectRpc && cwd) {
-      setRpcSaving(true);
-      setRpcError(null);
-      void getDesktopClient()
-        .hooksSave({ cwd, hooks: nextHooks, scope: "global" })
-        .then((saved) => {
-          if (controlledHooks === undefined) {
-            setInternalHooks(saved.hooks as HookRule[]);
-          }
-          setRpcConfigPath(saved.globalConfigPath);
-          setRpcNotice(
-            t("hooks.rpcSavedNotice", {
-              count: saved.hooks.length,
-              path: saved.globalConfigPath
-            })
-          );
-        })
-        .catch((err) => {
-          setRpcError(err instanceof Error ? err.message : String(err));
-        })
-        .finally(() => {
-          setRpcSaving(false);
-        });
-    }
+    return true;
   };
 
   const lifecycleCounts = useMemo(() => countHooksByLifecycle(hooks), [hooks]);
@@ -229,7 +260,7 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
     setPanelMode("rules");
   };
 
-  const handleSubmitForm = (e: React.FormEvent) => {
+  const handleSubmitForm = async (e: React.FormEvent) => {
     e.preventDefault();
     const res = editingRuleId
       ? updateHookRule(hooks, editingRuleId, draft, locale)
@@ -241,14 +272,15 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
       return;
     }
 
-    commitHooks(res.rules);
+    const ok = await commitHooks(res.rules);
+    if (!ok) return;
     setFormErrors([]);
     setFieldErrors({});
     setFormOpen(false);
     setEditingRuleId(null);
   };
 
-  const handleQuickAddPreset = (presetIndex: number) => {
+  const handleQuickAddPreset = async (presetIndex: number) => {
     const preset = HOOK_STARTER_PRESETS[presetIndex];
     if (!preset) return;
     const res = createHookRule(
@@ -259,18 +291,23 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
       },
       locale
     );
-    if (res.ok) {
-      commitHooks(res.rules);
+    if (!res.ok) {
+      setRpcError(res.errors.join("; "));
+      return;
+    }
+    const ok = await commitHooks(res.rules);
+    if (ok) {
       setActiveEvent(preset.rule.event);
     }
   };
 
   const handleToggleRule = (id: string, nextEnabled: boolean) => {
-    commitHooks(toggleHookRule(hooks, id, nextEnabled));
+    void commitHooks(toggleHookRule(hooks, id, nextEnabled));
   };
 
-  const handleDeleteRule = (id: string) => {
-    commitHooks(deleteHookRule(hooks, id));
+  const handleDeleteRule = async (id: string) => {
+    const ok = await commitHooks(deleteHookRule(hooks, id));
+    if (!ok) return;
     if (confirmDeleteId === id) setConfirmDeleteId(null);
     if (editingRuleId === id) {
       setFormOpen(false);
@@ -279,7 +316,8 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
   };
 
   const handleReorderRule = (id: string, direction: "up" | "down") => {
-    commitHooks(reorderHookRule(hooks, id, direction));
+    const visibleIds = filteredHooks.map((r) => r.id);
+    void commitHooks(reorderHookRule(hooks, id, direction, visibleIds));
   };
 
   const handleCopyExportJson = async () => {
@@ -298,11 +336,13 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
     const link = document.createElement("a");
     link.href = url;
     link.download = "hooks.json";
+    document.body.appendChild(link);
     link.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const handleApplyImport = () => {
+  const handleApplyImport = async () => {
     setImportErrors([]);
     setImportNotice(null);
     const parsed = parseAndValidateHooksConfigJson(importText, locale);
@@ -310,8 +350,10 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
       setImportErrors(parsed.errors);
       return;
     }
-    commitHooks(parsed.hooks);
-    setImportNotice(t("hooks.importAppliedNotice", { count: parsed.hooks.length }));
+    const ok = await commitHooks(parsed.hooks);
+    if (ok) {
+      setImportNotice(t("hooks.importAppliedNotice", { count: parsed.hooks.length }));
+    }
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -327,9 +369,13 @@ export const HooksOrchestratorPanel: React.FC<HooksOrchestratorPanelProps> = ({
     }
   };
 
-  const handleClearLogs = () => {
+  const handleClearLogs = async () => {
     if (onClearLogs) {
       onClearLogs();
+      return;
+    }
+    if (connectRpc) {
+      await commitHooks(hooks, { clearLogs: true });
       return;
     }
     setInternalLogs([]);

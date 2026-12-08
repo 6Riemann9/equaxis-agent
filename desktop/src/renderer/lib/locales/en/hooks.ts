@@ -11,6 +11,7 @@ export const enHooks = {
   "hooks.policy.warn": "warn",
   "hooks.policy.ignore": "ignore",
   "hooks.rpcSavedNotice": "Saved {count} hook rule(s) to {path}. Saved. Active sessions will apply the new config on the next message.",
+  "hooks.noWorkspaceSaveError": "No active workspace: open a project workspace before saving Hooks config or clearing logs.",
   "hooks.clipboardFallbackNotice": "Clipboard unavailable; placed exported JSON in the editor below.",
   "hooks.importAppliedNotice": "Imported and applied {count} hook rule(s). Saved. Active sessions will apply the new config on the next message.",
   "hooks.title": "Hooks Lifecycle Orchestrator",
