@@ -957,4 +957,96 @@ test("SwarmHiveGraph 独立 Worker 自动分簇且单簇不重叠，SwarmRosterL
   assert.match(rosterHtml, /flex flex-col gap-2 border-t/);
   assert.match(rosterHtml, /w-full min-w-0 flex-1/);
   assert.match(rosterHtml, /flex flex-wrap items-center justify-end gap-1\.5/);
+  assert.match(rosterHtml, />终止</);
+});
+
+test("PR-5 Swarm UX 修复：Worktree 失败态不绿显、Tabs 横向滚动、+N 分组、本地化计数、错误可关闭与切项目清空", async () => {
+  const { uiMod } = await loadCompiledModules();
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const React = await import("react");
+  const { SwarmOverviewPane, SwarmWorktreeDrawer, SwarmHiveGraph, useDesktopStore } = uiMod;
+
+  // 1) SwarmWorktreeDrawer 当 ok=false 且存在 error 时绝不渲染绿色 preflightPassed 横幅
+  const errDrawerHtml = renderToStaticMarkup(
+    React.createElement(SwarmWorktreeDrawer, {
+      diff: makeSampleDiff({ ok: false, error: "git merge-tree failed", hasConflicts: false, conflictFiles: [] }),
+      locale: "zh",
+      onClose: () => {},
+      onRefreshDiff: () => {},
+      onMergeWorktree: () => {}
+    })
+  );
+  assert.match(errDrawerHtml, /git merge-tree failed/);
+  assert.doesNotMatch(errDrawerHtml, /data-testid="swarm-worktree-conflict-banner"/);
+
+  // 2) SwarmViewTabs 带 overflow-x-auto；SwarmHiveGraph 超 6 组展示 +N 且 zh 本地化 Completed；swarm-error-banner 带关闭按钮
+  const manyWorkers = Array.from({ length: 8 }, (_, idx) => [
+    { name: `group${idx + 1}-1`, state: idx === 0 ? "killed" : "working" },
+    { name: `group${idx + 1}-2`, state: "waiting" }
+  ]).flat();
+  const bigSwarm = makeSampleSwarm({
+    swarmId: "swarm-big",
+    plan: undefined,
+    workers: manyWorkers
+  });
+  const hiveBigHtml = renderToStaticMarkup(React.createElement(SwarmHiveGraph, { overview: bigSwarm, locale: "zh" }));
+  assert.match(hiveBigHtml, /data-testid="swarm-hive-overflow-badge"[^>]*>\+2</);
+  assert.match(hiveBigHtml, /已完成 1\/16/);
+
+  useDesktopStore.setState({
+    cwd: "/ws-a",
+    locale: "zh",
+    swarmsById: { "swarm-big": bigSwarm },
+    activeSwarmId: "swarm-big",
+    swarmError: "stale swarm err",
+    selectedWorkerDiff: makeSampleDiff()
+  });
+  const paneErrHtml = renderToStaticMarkup(React.createElement(SwarmOverviewPane, { overview: bigSwarm, locale: "zh" }));
+  assert.match(paneErrHtml, /data-testid="swarm-view-tabs"[^>]*overflow-x-auto/);
+  assert.match(paneErrHtml, /data-testid="swarm-error-banner"/);
+  assert.match(paneErrHtml, /data-testid="swarm-error-dismiss-btn"/);
+
+  // 3) clearSwarmError 与后继成功动作自动清除 swarmError；switchWorkspace 清空全部 Swarm 缓存
+  useDesktopStore.getState().clearSwarmError();
+  assert.equal(useDesktopStore.getState().swarmError, null);
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    equaxis: new Proxy(
+      {
+        isElectron: false,
+        platform: "win32",
+        swarmPost: async (params) => ({
+          ok: true,
+          message: {
+            seq: 1,
+            swarmId: params.swarmId,
+            agent: "human",
+            text: params.text,
+            time: "2026-12-08T00:00:00.000Z"
+          }
+        })
+      },
+      {
+        get(target, prop) {
+          if (prop in target) return target[prop];
+          if (typeof prop === "symbol") return undefined;
+          return async () => ({ ok: true, sessions: [], files: [], tree: [], swarms: [], config: {} });
+        }
+      }
+    )
+  };
+  try {
+    useDesktopStore.setState({ swarmError: "old error" });
+    await useDesktopStore.getState().postSwarmMessage({ swarmId: "swarm-big", text: "ping @w1-1" });
+    assert.equal(useDesktopStore.getState().swarmError, null);
+
+    await useDesktopStore.getState().switchWorkspace("/ws-b");
+    const afterWs = useDesktopStore.getState();
+    assert.deepEqual(afterWs.swarmsById, {});
+    assert.equal(afterWs.activeSwarmId, null);
+    assert.equal(afterWs.selectedWorkerDiff, null);
+    assert.equal(afterWs.swarmError, null);
+  } finally {
+    globalThis.window = prevWin;
+  }
 });

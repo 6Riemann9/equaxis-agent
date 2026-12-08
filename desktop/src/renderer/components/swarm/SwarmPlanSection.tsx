@@ -89,7 +89,7 @@ export const SwarmOverviewHeader: React.FC<{
         </div>
       </div>
 
-      <nav data-testid="swarm-view-tabs" className="flex items-center gap-4 text-[11.5px]">
+      <nav data-testid="swarm-view-tabs" className="flex items-center gap-4 overflow-x-auto text-[11.5px]">
         {tabs.map((tab) => {
           const active = viewTab === tab.id;
           return (
@@ -98,7 +98,7 @@ export const SwarmOverviewHeader: React.FC<{
               type="button"
               data-testid={`swarm-tab-${tab.id}`}
               onClick={() => onChangeTab(tab.id)}
-              className={`inline-flex items-center gap-1.5 border-b-2 pb-1.5 font-medium transition-colors ${
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 pb-1.5 font-medium transition-colors ${
                 active
                   ? "border-[var(--accent-primary)] text-[var(--text-primary)]"
                   : "border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]"

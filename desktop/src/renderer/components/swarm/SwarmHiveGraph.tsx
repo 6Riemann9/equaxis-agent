@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Pause, Play, SkipBack } from "lucide-react";
 import type { SwarmBoardMessage, SwarmOverviewSnapshot, SwarmWorkerCard } from "@shared/protocol";
 import { useT, type Locale, type TranslatorFn } from "../../lib/i18n";
@@ -79,10 +79,18 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
   const maxIdx = Math.max(0, sortedMessages.length - 1);
   const [cursorIdx, setCursorIdx] = useState<number>(maxIdx);
   const [playing, setPlaying] = useState(false);
+  const graphScopeKey = `${overview.cwd ?? ""}:${overview.swarmId}`;
+  const prevGraphScopeRef = useRef(graphScopeKey);
 
   useEffect(() => {
+    if (prevGraphScopeRef.current !== graphScopeKey) {
+      prevGraphScopeRef.current = graphScopeKey;
+      setPlaying(false);
+      setCursorIdx(maxIdx);
+      return;
+    }
     setCursorIdx((prev) => (prev >= maxIdx - 1 ? maxIdx : Math.min(prev, maxIdx)));
-  }, [maxIdx]);
+  }, [graphScopeKey, maxIdx]);
 
   useEffect(() => {
     if (!playing || sortedMessages.length <= 1) {
@@ -105,7 +113,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
   const isLiveTail = sortedMessages.length === 0 || cursorIdx >= maxIdx;
 
   // 构建蜂巢分组
-  const { clusters, coordPos } = useMemo(() => {
+  const { clusters, coordPos, overflowClusters } = useMemo(() => {
     const grouped = new Map<string, SwarmWorkerCard[]>();
     for (const w of overview.workers) {
       const key = deriveClusterKey(w, overview, t);
@@ -127,7 +135,9 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
       if (mergedOther.length > 0) grouped.set(otherTitle, mergedOther);
     }
 
-    const entries = [...grouped.entries()].slice(0, 6);
+    const allEntries = [...grouped.entries()];
+    const entries = allEntries.slice(0, 6);
+    const overflowCount = Math.max(0, allEntries.length - entries.length);
     const count = entries.length;
     const coord =
       count <= 1
@@ -163,7 +173,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
       return { id: title, title, workers: list, doneCount, x, y, r, strokeTone };
     });
 
-    return { clusters: built, coordPos: coord };
+    return { clusters: built, coordPos: coord, overflowClusters: overflowCount };
   }, [overview, t]);
 
   // 提及图节点坐标映射
@@ -455,7 +465,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                   Coordinator
                 </span>
                 <span className="font-mono text-[9.5px] leading-tight text-[var(--text-muted)]">
-                  {totalDoneWorkers} of {overview.workers.length} done
+                  {t("ccs.swarm.workersDone", { done: totalDoneWorkers, total: overview.workers.length })}
                 </span>
               </div>
 
@@ -509,6 +519,15 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                   </div>
                 </div>
               ))}
+              {overflowClusters > 0 && (
+                <span
+                  data-testid="swarm-hive-overflow-badge"
+                  title={t("ccs.swarm.moreClusters", { count: overflowClusters })}
+                  className="pointer-events-auto absolute bottom-2 right-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-secondary)]"
+                >
+                  +{overflowClusters}
+                </span>
+              )}
             </>
           ) : (
             <>

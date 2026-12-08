@@ -151,5 +151,10 @@ export const zhCcsComposer = {
   "ccs.swarm.filterAll": "全部",
   "ccs.swarm.noMessages": "暂无消息记录，可通过下方输入框发送 @worker 指令",
   "ccs.swarm.mentionPrefix": "快捷点名:",
-  "ccs.swarm.boardPlaceholder": "直接向 Swarm 发送 @worker 指令或反馈 (Enter 发送)..."
+  "ccs.swarm.boardPlaceholder": "直接向 Swarm 发送 @worker 指令或反馈 (Enter 发送)...",
+  "ccs.swarm.dismissError": "关闭错误提示",
+  "ccs.swarm.openSessionFailed": "未找到 @{name} 对应的活跃子会话",
+  "ccs.swarm.moreClusters": "+{count} 个未展示分组",
+  "ccs.swarm.workersDone": "已完成 {done}/{total}",
+  "ccs.swarm.killBtn": "终止"
 } as const;

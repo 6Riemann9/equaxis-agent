@@ -153,5 +153,10 @@ export const enCcsComposer = {
   "ccs.swarm.filterAll": "All",
   "ccs.swarm.noMessages": "No board messages yet",
   "ccs.swarm.mentionPrefix": "Mention:",
-  "ccs.swarm.boardPlaceholder": "Send @worker directive to the shared board (Enter to send)..."
+  "ccs.swarm.boardPlaceholder": "Send @worker directive to the shared board (Enter to send)...",
+  "ccs.swarm.dismissError": "Dismiss error",
+  "ccs.swarm.openSessionFailed": "No active session found for @{name}",
+  "ccs.swarm.moreClusters": "+{count} more cluster(s)",
+  "ccs.swarm.workersDone": "{done} of {total} done",
+  "ccs.swarm.killBtn": "Kill"
 } as const satisfies Record<keyof typeof zhCcsComposer, string>;

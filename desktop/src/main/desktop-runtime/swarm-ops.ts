@@ -213,7 +213,18 @@ export async function swarmOverviewOperation(
   const res = await runReadOnlySwarmQuery(
     ctx,
     cwd,
-    (client) => client.overview(swarmId),
+    async (client) => {
+      if (!ctx.clientPool.has(poolKey(cwd))) {
+        const listRes = await client.listSwarms().catch(() => null);
+        const listIds = Array.isArray(listRes?.swarms)
+          ? listRes.swarms.map((item) => String((item as { swarmId?: unknown })?.swarmId ?? ""))
+          : null;
+        if (listIds && !listIds.includes(swarmId)) {
+          return { overview: null };
+        }
+      }
+      return await client.overview(swarmId);
+    },
     (mod) => mod.readSwarmOverviewFromDisk?.(cwd, swarmId) ?? { overview: null }
   );
   return { ok: true, overview: normalizeOverview(res?.overview, cwd) };

@@ -165,6 +165,10 @@ export function createSwarmRoutes({ sessions, eventBuffer, stateDir = "" } = {})
         case "/swarms":
           return { ok: true, projectRoot: mgr.projectRoot, swarms: mgr.listSwarms() };
         case "/swarms/overview":
+          return {
+            ok: true,
+            overview: typeof mgr.hasSwarm === "function" && !mgr.hasSwarm(swarmId) ? null : mgr.getOverview(swarmId)
+          };
         case "/swarms/status":
           return { ok: true, overview: mgr.getOverview(swarmId) };
         case "/swarms/models":

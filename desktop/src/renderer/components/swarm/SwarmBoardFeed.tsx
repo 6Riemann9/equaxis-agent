@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ArrowUp, Filter, MessageSquare } from "lucide-react";
 import type { SwarmBoardMessage, SwarmWorkerCard } from "@shared/protocol";
 import { useT, type Locale } from "../../lib/i18n";
@@ -10,6 +10,7 @@ export interface SwarmBoardFeedProps {
   workers: SwarmWorkerCard[];
   headSeq: number;
   locale: Locale;
+  scopeKey?: string;
   sending?: boolean;
   draft: string;
   onChangeDraft: (text: string) => void;
@@ -50,6 +51,7 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
   workers,
   headSeq,
   locale,
+  scopeKey,
   sending = false,
   draft,
   onChangeDraft,
@@ -57,6 +59,10 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
 }) => {
   const t = useT(locale);
   const [agentFilter, setAgentFilter] = useState<string>("__all__");
+
+  useEffect(() => {
+    setAgentFilter("__all__");
+  }, [scopeKey]);
 
   const memberNames = useMemo(() => {
     const seen = new Set<string>(["coordinator"]);
