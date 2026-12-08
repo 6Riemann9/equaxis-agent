@@ -26,7 +26,8 @@ static DACL_STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
 static LOW_IL_REFCOUNTS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 
 fn dacl_stripe_lock(path: &Path) -> &'static Mutex<()> {
-    let stripes = DACL_STRIPES.get_or_init(|| (0..DACL_LOCK_STRIPES).map(|_| Mutex::new(())).collect());
+    let stripes =
+        DACL_STRIPES.get_or_init(|| (0..DACL_LOCK_STRIPES).map(|_| Mutex::new(())).collect());
     let key = normalize_win_path_key(path);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in key.as_bytes() {
@@ -302,7 +303,9 @@ pub(super) fn apply_ace_for_cap_sid(
 ) -> Result<(), String> {
     use super::ffi::SUB_CONTAINERS_AND_OBJECTS_INHERIT;
 
-    let _dacl_guard = dacl_stripe_lock(path).lock().unwrap_or_else(|e| e.into_inner());
+    let _dacl_guard = dacl_stripe_lock(path)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let is_dir = fs::symlink_metadata(path)
         .map(|m| m.is_dir())
         .unwrap_or(false);
@@ -468,7 +471,9 @@ pub(super) fn dacl_contains_sid(path: &Path, target_sid: *mut c_void) -> bool {
 }
 
 fn revoke_cap_sid_from_path(path: &Path, cap_sid: *mut c_void) -> bool {
-    let _dacl_guard = dacl_stripe_lock(path).lock().unwrap_or_else(|e| e.into_inner());
+    let _dacl_guard = dacl_stripe_lock(path)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let Ok(Some(handle)) = open_non_reparse_security_handle(path, READ_CONTROL | WRITE_DAC) else {
         return fs::symlink_metadata(path).is_err();
     };

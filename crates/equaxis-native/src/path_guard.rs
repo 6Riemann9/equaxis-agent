@@ -382,7 +382,11 @@ pub fn remove_unfollowed_entry(target: &Path, allow_nonempty_dir: bool) -> Resul
             const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
             if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
                 fs::remove_dir(target).map_err(|e| {
-                    format!("Failed to remove symlink/junction '{}': {}", target.display(), e)
+                    format!(
+                        "Failed to remove symlink/junction '{}': {}",
+                        target.display(),
+                        e
+                    )
                 })?;
                 return Ok(true);
             }
@@ -408,10 +412,7 @@ pub fn remove_unfollowed_entry(target: &Path, allow_nonempty_dir: bool) -> Resul
 
 /// Resolve a relative path inside `root` without dereferencing the leaf path itself,
 /// while rejecting traversal and any intermediate symlink/reparse point components.
-pub fn resolve_sandboxed_leaf_no_follow(
-    root: &Path,
-    rel_path: &str,
-) -> Result<PathBuf, String> {
+pub fn resolve_sandboxed_leaf_no_follow(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let canon_root = canonical_path(root)?;
     if !canon_root.is_dir() {
         return Err(format!(
@@ -917,8 +918,14 @@ mod tests {
                 let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_junc").unwrap();
                 assert_eq!(leaf.file_name().and_then(|n| n.to_str()), Some("tmp_junc"));
                 assert!(remove_unfollowed_entry(&leaf, true).unwrap());
-                assert!(fs::symlink_metadata(&junc).is_err(), "junction must be removed");
-                assert!(important.is_file(), "target file inside protected_src must survive");
+                assert!(
+                    fs::symlink_metadata(&junc).is_err(),
+                    "junction must be removed"
+                );
+                assert!(
+                    important.is_file(),
+                    "target file inside protected_src must survive"
+                );
             }
         }
 
@@ -929,7 +936,10 @@ mod tests {
         let dir_linked = std::os::windows::fs::symlink_dir(&protected, &dir_link).is_ok();
         if dir_linked {
             let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_dir_link").unwrap();
-            assert_eq!(leaf.file_name().and_then(|n| n.to_str()), Some("tmp_dir_link"));
+            assert_eq!(
+                leaf.file_name().and_then(|n| n.to_str()),
+                Some("tmp_dir_link")
+            );
             assert!(remove_unfollowed_entry(&leaf, true).unwrap());
             assert!(fs::symlink_metadata(&dir_link).is_err());
             assert!(important.is_file());
@@ -942,7 +952,10 @@ mod tests {
         let file_linked = std::os::windows::fs::symlink_file(&important, &file_link).is_ok();
         if file_linked {
             let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_file_link").unwrap();
-            assert_eq!(leaf.file_name().and_then(|n| n.to_str()), Some("tmp_file_link"));
+            assert_eq!(
+                leaf.file_name().and_then(|n| n.to_str()),
+                Some("tmp_file_link")
+            );
             assert!(remove_unfollowed_entry(&leaf, false).unwrap());
             assert!(fs::symlink_metadata(&file_link).is_err());
             assert!(important.is_file());

@@ -1252,7 +1252,10 @@ mod suite {
             assert!(res2.acl_cleaned);
             assert_eq!(fs::read_to_string(&shared_file).unwrap(), "from-slow");
 
-            let icacls = std::process::Command::new("icacls").arg(&shared_file).output().unwrap();
+            let icacls = std::process::Command::new("icacls")
+                .arg(&shared_file)
+                .output()
+                .unwrap();
             let icacls_text = String::from_utf8_lossy(&icacls.stdout);
             assert!(
                 !icacls_text.contains("Low Mandatory Level"),
@@ -1309,11 +1312,16 @@ mod suite {
                 junc.to_string_lossy().to_string(),
             ];
 
-            let res = mgr.exec(params).expect("exec with deep files and symlink protected path must succeed");
+            let res = mgr
+                .exec(params)
+                .expect("exec with deep files and symlink protected path must succeed");
             assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
             assert!(res.acl_cleaned);
             assert_eq!(fs::read_to_string(&deep_file).unwrap().trim(), "deep-new");
-            assert_eq!(fs::read_to_string(&last_many_file).unwrap().trim(), "many-new");
+            assert_eq!(
+                fs::read_to_string(&last_many_file).unwrap().trim(),
+                "many-new"
+            );
 
             let _ = fs::remove_dir_all(&base);
         }

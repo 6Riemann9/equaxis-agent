@@ -199,9 +199,13 @@ fn run_git_exec(
     max_stdout_bytes: usize,
 ) -> Result<GitOutput, String> {
     let mut cmd = build_git_command(cwd, args);
-    cmd.stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
@@ -236,18 +240,27 @@ fn run_git_exec(
             Ok(None) => {
                 if start.elapsed() >= GIT_CMD_TIMEOUT {
                     let _ = child.kill();
-                    let _ = child.wait().map_err(|e| format!("git {:?} timed out: {}", args, e))?;
-                    if let Some(h) = in_handle { let _ = h.join(); }
+                    let _ = child
+                        .wait()
+                        .map_err(|e| format!("git {:?} timed out: {}", args, e))?;
+                    if let Some(h) = in_handle {
+                        let _ = h.join();
+                    }
                     let _ = out_handle.join();
                     let _ = err_handle.join();
-                    return Err(format!("git {:?} timed out after {:?}", args, GIT_CMD_TIMEOUT));
+                    return Err(format!(
+                        "git {:?} timed out after {:?}",
+                        args, GIT_CMD_TIMEOUT
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(h) = in_handle { let _ = h.join(); }
+                if let Some(h) = in_handle {
+                    let _ = h.join();
+                }
                 let _ = out_handle.join();
                 let _ = err_handle.join();
                 return Err(format!("Failed waiting for git {:?}: {}", args, e));
@@ -260,12 +273,21 @@ fn run_git_exec(
     }
     let (stdout, stdout_truncated) = out_handle.join().unwrap_or((Vec::new(), false));
     let stderr = err_handle.join().unwrap_or_default();
-    Ok(GitOutput { status, stdout, stderr, stdout_truncated })
+    Ok(GitOutput {
+        status,
+        stdout,
+        stderr,
+        stdout_truncated,
+    })
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {
     let out = run_git_exec(cwd, args, None, MAX_GIT_OUTPUT_BYTES)?;
-    Ok(Output { status: out.status, stdout: out.stdout, stderr: out.stderr })
+    Ok(Output {
+        status: out.status,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
 }
 
 fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<Output, String> {
@@ -281,7 +303,11 @@ fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<Output, String> {
 
 fn run_git_with_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Output, String> {
     let out = run_git_exec(cwd, args, Some(input), MAX_GIT_OUTPUT_BYTES)?;
-    Ok(Output { status: out.status, stdout: out.stdout, stderr: out.stderr })
+    Ok(Output {
+        status: out.status,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
 }
 
 fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
@@ -948,13 +974,21 @@ struct ResolvedGitPaths {
 
 fn is_git_tracked_or_head(repo_root: &Path, repo_rel_slash: &str) -> bool {
     let head_spec = format!("HEAD:{}", repo_rel_slash);
-    run_git(repo_root, &["cat-file", "-e", &head_spec]).map(|o| o.status.success()).unwrap_or(false)
-        || run_git(repo_root, &["ls-files", "--error-unmatch", "--", repo_rel_slash])
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+    run_git(repo_root, &["cat-file", "-e", &head_spec])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+        || run_git(
+            repo_root,
+            &["ls-files", "--error-unmatch", "--", repo_rel_slash],
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
-fn resolve_git_target_paths(canon_cwd: &Path, raw_file_path: &str) -> Result<ResolvedGitPaths, String> {
+fn resolve_git_target_paths(
+    canon_cwd: &Path,
+    raw_file_path: &str,
+) -> Result<ResolvedGitPaths, String> {
     let clean_rel = path_guard::validate_non_empty_rel_path(raw_file_path)?;
     let rel_slash = path_guard::normalize_rel_slashes(&clean_rel);
     let repo_root = git_toplevel(canon_cwd).unwrap_or_else(|| canon_cwd.to_path_buf());
@@ -979,7 +1013,11 @@ fn resolve_git_target_paths(canon_cwd: &Path, raw_file_path: &str) -> Result<Res
     };
 
     let safe_leaf_path = path_guard::resolve_sandboxed_leaf_no_follow(canon_cwd, &cwd_rel_slash)?;
-    Ok(ResolvedGitPaths { repo_root, repo_rel_slash, safe_leaf_path })
+    Ok(ResolvedGitPaths {
+        repo_root,
+        repo_rel_slash,
+        safe_leaf_path,
+    })
 }
 
 /// Generate structured diffs (`files[] -> hunks[] -> lines[]`) with exact `oldLine`/`newLine`.
@@ -990,7 +1028,10 @@ pub fn git_diff(params: GitDiffParams) -> Result<GitDiffResult, String> {
         Some(ref fp) => Some(resolve_git_target_paths(&canon_cwd, fp)?),
         None => None,
     };
-    let git_dir = target.as_ref().map(|t| t.repo_root.as_path()).unwrap_or(&canon_cwd);
+    let git_dir = target
+        .as_ref()
+        .map(|t| t.repo_root.as_path())
+        .unwrap_or(&canon_cwd);
     let safe_file_spec = target.as_ref().map(|t| t.repo_rel_slash.as_str());
 
     let has_head = run_git(git_dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
@@ -1049,7 +1090,13 @@ pub fn git_diff(params: GitDiffParams) -> Result<GitDiffResult, String> {
             .as_ref()
             .map(|t| t.repo_root.clone())
             .unwrap_or_else(|| git_toplevel(&canon_cwd).unwrap_or_else(|| canon_cwd.clone()));
-        let mut ls_args = vec!["ls-files", "--others", "--exclude-standard", "--full-name", "-z"];
+        let mut ls_args = vec![
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+            "-z",
+        ];
         if let Some(fp) = safe_file_spec {
             ls_args.push("--");
             ls_args.push(fp);
@@ -1399,14 +1446,25 @@ pub fn git_discard(params: GitDiscardParams) -> Result<OkResult, String> {
                 let _ = path_guard::remove_unfollowed_entry(&resolved.safe_leaf_path, false);
             }
         }
-        let _ = run_git(&resolved.repo_root, &["reset", "-q", "HEAD", "--", &resolved.repo_rel_slash]);
-        run_git_checked(&resolved.repo_root, &["checkout", "--", &resolved.repo_rel_slash])?;
+        let _ = run_git(
+            &resolved.repo_root,
+            &["reset", "-q", "HEAD", "--", &resolved.repo_rel_slash],
+        );
+        run_git_checked(
+            &resolved.repo_root,
+            &["checkout", "--", &resolved.repo_rel_slash],
+        )?;
         return Ok(OkResult { ok: true });
     }
 
     let in_index = run_git(
         &resolved.repo_root,
-        &["ls-files", "--error-unmatch", "--", &resolved.repo_rel_slash],
+        &[
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            &resolved.repo_rel_slash,
+        ],
     )
     .map(|o| o.status.success())
     .unwrap_or(false);
@@ -1417,7 +1475,10 @@ pub fn git_discard(params: GitDiscardParams) -> Result<OkResult, String> {
                 let _ = path_guard::remove_unfollowed_entry(&resolved.safe_leaf_path, false);
             }
         }
-        run_git_checked(&resolved.repo_root, &["rm", "-f", "--", &resolved.repo_rel_slash])?;
+        run_git_checked(
+            &resolved.repo_root,
+            &["rm", "-f", "--", &resolved.repo_rel_slash],
+        )?;
         return Ok(OkResult { ok: true });
     }
 
@@ -1537,7 +1598,10 @@ pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String
         );
     }
 
-    let tracked_out = run_git(repo_root, &["ls-tree", "-r", "--name-only", "HEAD", "--", rel_slash])?;
+    let tracked_out = run_git(
+        repo_root,
+        &["ls-tree", "-r", "--name-only", "HEAD", "--", rel_slash],
+    )?;
     if !tracked_out.status.success()
         || String::from_utf8_lossy(&tracked_out.stdout)
             .trim()
@@ -2054,8 +2118,14 @@ diff --git a/single.txt b/single.txt
                     file_path: "tmp_junc".to_string(),
                 })
                 .expect("discard junction");
-                assert!(fs::symlink_metadata(&junc).is_err(), "junction must be removed");
-                assert!(important.is_file(), "protected_src/important.ts must survive");
+                assert!(
+                    fs::symlink_metadata(&junc).is_err(),
+                    "junction must be removed"
+                );
+                assert!(
+                    important.is_file(),
+                    "protected_src/important.ts must survive"
+                );
             }
         }
 
@@ -2135,14 +2205,27 @@ diff --git a/single.txt b/single.txt
         let mut mod_lines = base_lines.clone();
         mod_lines[1] = "line 2 edited".to_string();
         mod_lines[27] = "line 28 edited".to_string();
-        fs::write(app_dir.join("src/index.ts"), format!("{}\n", mod_lines.join("\n"))).unwrap();
+        fs::write(
+            app_dir.join("src/index.ts"),
+            format!("{}\n", mod_lines.join("\n")),
+        )
+        .unwrap();
         fs::write(app_dir.join("src/untracked.ts"), "export const u = 1;\n").unwrap();
         fs::write(other_dir.join("secret.ts"), "modified-outside-subws\n").unwrap();
 
         let sub_cwd = app_dir.to_string_lossy().into_owned();
-        let st = git_status(GitCwdParams { cwd: sub_cwd.clone() }).unwrap();
-        assert!(st.files.iter().any(|f| f.path == "packages/app/src/index.ts"));
-        assert!(st.files.iter().any(|f| f.path == "packages/app/src/untracked.ts"));
+        let st = git_status(GitCwdParams {
+            cwd: sub_cwd.clone(),
+        })
+        .unwrap();
+        assert!(st
+            .files
+            .iter()
+            .any(|f| f.path == "packages/app/src/index.ts"));
+        assert!(st
+            .files
+            .iter()
+            .any(|f| f.path == "packages/app/src/untracked.ts"));
 
         // git_diff with repo-root relative path from git_status
         let d_tracked = git_diff(GitDiffParams {
@@ -2183,7 +2266,10 @@ diff --git a/single.txt b/single.txt
             file_path: "packages/app/src/index.ts".to_string(),
         })
         .unwrap();
-        assert_eq!(fs::read_to_string(app_dir.join("src/index.ts")).unwrap(), base);
+        assert_eq!(
+            fs::read_to_string(app_dir.join("src/index.ts")).unwrap(),
+            base
+        );
 
         git_discard(GitDiscardParams {
             cwd: sub_cwd.clone(),

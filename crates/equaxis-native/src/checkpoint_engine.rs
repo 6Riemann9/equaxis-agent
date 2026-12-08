@@ -1623,8 +1623,7 @@ pub fn checkpoint_restore(
         // 1. 先安全删除目标快照之后新增的未忽略文件/叶链接，并逐级回收空目录（绝不跟随 symlink/junction）
         let mut parent_dirs_to_prune: HashSet<PathBuf> = HashSet::new();
         for rel_slash in &to_delete {
-            let safe_target =
-                path_guard::resolve_sandboxed_leaf_no_follow(&canon_cwd, rel_slash)?;
+            let safe_target = path_guard::resolve_sandboxed_leaf_no_follow(&canon_cwd, rel_slash)?;
             if path_guard::remove_unfollowed_entry(&safe_target, false).map_err(|e| {
                 format!(
                     "Failed to remove post-checkpoint file '{}': {}",
