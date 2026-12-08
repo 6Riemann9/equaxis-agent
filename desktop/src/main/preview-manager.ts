@@ -69,6 +69,7 @@ interface ManagedPreview {
   child?: ChildProcess;
   intentionalStop?: boolean;
   seq: number;
+  lineBuffers: { stdout: string; stderr: string; system: string };
   staticServer?: http.Server;
   staticRoot?: string;
   staticPort?: number;
@@ -258,17 +259,32 @@ export class PreviewManager {
     }
   }
 
+  private cwdKey(cwd: string): { resolvedCwd: string; key: string } {
+    const resolvedCwd = path.resolve(cwd);
+    const key = process.platform === "win32" ? resolvedCwd.toLowerCase() : resolvedCwd;
+    return { resolvedCwd, key };
+  }
+
   private pushLog(
     entry: ManagedPreview,
     stream: PreviewLogEntry["stream"],
-    chunk: string
+    chunk: string,
+    flush = false
   ): void {
-    const lines = chunk.replace(/\r\n/g, "\n").split("\n");
+    const combined = `${entry.lineBuffers[stream]}${chunk}`.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const lines = combined.split("\n");
+    if (flush || stream === "system") {
+      entry.lineBuffers[stream] = "";
+    } else {
+      entry.lineBuffers[stream] = lines.pop() ?? "";
+    }
     let urlFound = false;
+    let appended = false;
 
     for (const rawLine of lines) {
       const cleaned = rawLine.replace(ANSI_ESCAPE_RE, "").trimEnd();
       if (!cleaned) continue;
+      appended = true;
 
       entry.seq += 1;
       entry.logs.push({
@@ -293,14 +309,14 @@ export class PreviewManager {
       }
     }
 
-    if (urlFound || lines.some((l) => l.trim().length > 0)) {
+    if (urlFound || appended) {
       this.emitState(entry);
     }
   }
 
   private getOrCreateEntry(cwd: string): ManagedPreview {
-    const resolvedCwd = path.resolve(cwd);
-    let entry = this.servers.get(resolvedCwd);
+    const { resolvedCwd, key } = this.cwdKey(cwd);
+    let entry = this.servers.get(key);
     const scripts = readPackageScripts(resolvedCwd);
     if (!entry) {
       entry = {
@@ -309,10 +325,12 @@ export class PreviewManager {
         revision: 0,
         scripts,
         logs: [],
-        seq: 0
+        seq: 0,
+        lineBuffers: { stdout: "", stderr: "", system: "" }
       };
-      this.servers.set(resolvedCwd, entry);
+      this.servers.set(key, entry);
     } else {
+      entry.cwd = resolvedCwd;
       entry.scripts = scripts;
     }
     return entry;
@@ -544,6 +562,7 @@ export class PreviewManager {
     entry.url = undefined;
     entry.error = undefined;
     entry.logs = [];
+    entry.lineBuffers = { stdout: "", stderr: "", system: "" };
     entry.intentionalStop = false;
 
     const cleanEnv = sanitizePreviewEnv(process.env);
@@ -587,6 +606,8 @@ export class PreviewManager {
 
     child.once("exit", (code, signal) => {
       if (entry.child !== child) return;
+      if (entry.lineBuffers.stdout) this.pushLog(entry, "stdout", "", true);
+      if (entry.lineBuffers.stderr) this.pushLog(entry, "stderr", "", true);
       entry.child = undefined;
       entry.pid = undefined;
       if (entry.intentionalStop || code === 0) {

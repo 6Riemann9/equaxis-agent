@@ -1,4 +1,5 @@
 import React from "react";
+import { createPortal } from "react-dom";
 import {
   Check,
   ExternalLink,
@@ -29,6 +30,8 @@ export const PreviewGlobeMenu: React.FC<{
   onToggleSurfaceMode: () => void;
   onOpenSettings: () => void;
   onCloseMenu: () => void;
+  anchorPos?: { left: number; top: number } | null;
+  menuPanelRef?: React.Ref<HTMLDivElement>;
 }> = ({
   scripts,
   selectedScript,
@@ -44,15 +47,23 @@ export const PreviewGlobeMenu: React.FC<{
   onClearLogs,
   onToggleSurfaceMode,
   onOpenSettings,
-  onCloseMenu
+  onCloseMenu,
+  anchorPos,
+  menuPanelRef
 }) => {
   const t = useT();
 
-  return (
+  const menuBody = (
     <div
+      ref={menuPanelRef}
       data-testid="preview-globe-menu"
-      style={{ boxShadow: "var(--shadow-popover)" }}
-      className="eq-modal-enter absolute left-0 top-8 z-40 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5"
+      style={{
+        boxShadow: "var(--shadow-popover)",
+        ...(anchorPos ? { position: "fixed", left: anchorPos.left, top: anchorPos.top, zIndex: 60 } : {})
+      }}
+      className={`eq-modal-enter max-h-[calc(100vh-80px)] w-60 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 ${
+        anchorPos ? "" : "absolute left-0 top-8 z-40"
+      }`}
     >
       {scripts.length > 0 ? (
         <>
@@ -134,7 +145,7 @@ export const PreviewGlobeMenu: React.FC<{
         onClick={() => {
           onCloseMenu();
           if (previewUrl) {
-            void getDesktopClient().openExternal?.(previewUrl);
+            void getDesktopClient().openExternal?.(previewUrl)?.catch(() => undefined);
           }
         }}
         disabled={!hasUrl || !isRunning}
@@ -178,4 +189,9 @@ export const PreviewGlobeMenu: React.FC<{
       </button>
     </div>
   );
+
+  if (anchorPos && typeof document !== "undefined") {
+    return createPortal(menuBody, document.body);
+  }
+  return menuBody;
 };
