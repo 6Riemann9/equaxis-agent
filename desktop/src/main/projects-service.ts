@@ -11,6 +11,7 @@ import type {
 import { deriveSessionTitleFromMessage, isPlaceholderSessionName, stripEquaxisControlBlocks } from "../shared/session-naming.js";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
+import { defaultEquaxisHomeDir, resolvePiAgentDir } from "./settings/shared.js";
 import { formatSessionHtmlExport, sanitizeExportFileSlug } from "./session-export-html.js";
 import {
   assertResolvableProjectProvider,
@@ -128,11 +129,11 @@ const DANGEROUS_ENV_KEYS = new Set<string>([
 const DANGEROUS_ENV_PREFIXES = ["DYLD_", "EQUAXIS_", "LD_"] as const;
 
 export function defaultProjectsFilePath(): string {
-  return path.join(os.homedir(), ".equaxis", "desktop-projects.json");
+  return path.join(defaultEquaxisHomeDir(), "desktop-projects.json");
 }
 
 export function defaultScratchSessionsDir(): string {
-  return path.join(os.homedir(), ".equaxis", "scratch-sessions");
+  return path.join(defaultEquaxisHomeDir(), "scratch-sessions");
 }
 
 export function normalizePathForCompare(targetPath: string): string {
@@ -190,11 +191,7 @@ export function isSameOrInsidePathNormalized(
 }
 
 export function getPiSessionsRootDir(piUserHomeDir?: string): string {
-  const agentDir = piUserHomeDir?.trim()
-    ? path.join(path.resolve(piUserHomeDir.trim()), ".pi", "agent")
-    : process.env.PI_CODING_AGENT_DIR?.trim() ||
-      path.join(os.homedir(), ".pi", "agent");
-  return resolveRealOrResolved(path.join(agentDir, "sessions"));
+  return resolveRealOrResolved(path.join(resolvePiAgentDir(piUserHomeDir), "sessions"));
 }
 
 export function encodePiSessionDirName(cwd: string): string {

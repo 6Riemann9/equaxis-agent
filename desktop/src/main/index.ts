@@ -286,7 +286,7 @@ function resolveE2eIsolationConfig(): E2eIsolationConfig {
       sshConfigFile: path.join(e2eHomeDir, ".ssh", "config"),
       scratchSessionsDir: path.join(equaxisDir, "scratch-sessions"),
       teleportStateDir: path.join(equaxisDir, "teleport"),
-      piAgentHomeDir: piAgentDir
+      piAgentHomeDir: e2eHomeDir
     });
   }
 

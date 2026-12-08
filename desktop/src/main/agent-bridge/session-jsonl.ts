@@ -6,6 +6,7 @@ import type {
   PermissionMode,
   SessionDetailPayload
 } from "../../shared/protocol.js";
+import { isSameFsPath } from "../../shared/path-utils.js";
 import {
   getPiSessionsRootDir,
   isSameOrInsidePath,
@@ -53,6 +54,7 @@ export interface AuthorizedSessionTarget {
 /** 会话回滚、分叉与分段读取所需上下文边界 */
 export interface SessionRewindForkContext {
   loadPiModule: () => Promise<PiCodingAgentWithSessions>;
+  piAgentHomeDir?: string;
   inMemorySessions: Map<string, InMemorySessionRecord>;
   authorizedSessionPaths: Set<string>;
   sessionFiles: Map<string, string>;
@@ -420,13 +422,14 @@ function resolveNearestRealWithRemainder(targetPath: string): string {
 function assertAuthorizedSessionPath(
   resolvedPath: string,
   inMem: InMemorySessionRecord | undefined,
-  authorizedSessionPaths: Set<string>
+  authorizedSessionPaths: Set<string>,
+  piAgentHomeDir?: string
 ): { exists: boolean } {
   if (path.extname(resolvedPath).toLowerCase() !== ".jsonl") {
     throw new Error(`Refusing to access non-jsonl session file: ${resolvedPath}`);
   }
 
-  const piSessionsRoot = getPiSessionsRootDir();
+  const piSessionsRoot = getPiSessionsRootDir(piAgentHomeDir);
   let lstat: fs.Stats | null = null;
   try {
     lstat = fs.lstatSync(resolvedPath);
@@ -445,7 +448,9 @@ function assertAuthorizedSessionPath(
       );
     }
     const symlinkAuthorized =
-      isSameOrInsidePath(piSessionsRoot, realTarget) || authorizedSessionPaths.has(realTarget);
+      isSameOrInsidePath(piSessionsRoot, realTarget) ||
+      authorizedSessionPaths.has(realTarget) ||
+      [...authorizedSessionPaths].some((p) => isSameFsPath(p, realTarget));
     if (!symlinkAuthorized || path.extname(realTarget).toLowerCase() !== ".jsonl") {
       throw new Error(
         `Refusing to access symlinked session outside authorized Pi storage: ${resolvedPath}`
@@ -467,7 +472,10 @@ function assertAuthorizedSessionPath(
     : resolveNearestRealWithRemainder(resolvedPath);
   const isUnderPiRoot = isSameOrInsidePath(piSessionsRoot, realTarget);
   const isAuthorizedPath =
-    Boolean(inMem) || authorizedSessionPaths.has(resolvedPath) || isUnderPiRoot;
+    Boolean(inMem) ||
+    authorizedSessionPaths.has(resolvedPath) ||
+    [...authorizedSessionPaths].some((p) => isSameFsPath(p, resolvedPath)) ||
+    isUnderPiRoot;
 
   if (!isAuthorizedPath) {
     throw new Error(`Refusing to access session outside authorized Pi storage: ${resolvedPath}`);
@@ -494,7 +502,8 @@ export async function resolveAuthorizedSessionTarget(
   ctx: Pick<
     SessionRewindForkContext,
     "loadPiModule" | "inMemorySessions" | "authorizedSessionPaths" | "sessionFiles"
-  >,
+  > &
+    Partial<Pick<SessionRewindForkContext, "piAgentHomeDir">>,
   params: { sessionPath?: string; sessionId?: string; cwd?: string }
 ): Promise<AuthorizedSessionTarget> {
   const rawPath = typeof params.sessionPath === "string" ? params.sessionPath.trim() : "";
@@ -539,20 +548,21 @@ export async function resolveAuthorizedSessionTarget(
   const resolvedPath = path.resolve(candidatePath);
   if (!matchedInMem) {
     matchedInMem = [...ctx.inMemorySessions.values()].find(
-      (item) => path.resolve(item.path) === resolvedPath
+      (item) => isSameFsPath(item.path, resolvedPath)
     );
   }
 
   const { exists } = assertAuthorizedSessionPath(
     resolvedPath,
     matchedInMem,
-    ctx.authorizedSessionPaths
+    ctx.authorizedSessionPaths,
+    ctx.piAgentHomeDir
   );
 
   let sessionId = rawSessionId || matchedInMem?.id || "";
   if (!sessionId) {
     for (const [sid, filePath] of ctx.sessionFiles.entries()) {
-      if (path.resolve(filePath) === resolvedPath) {
+      if (isSameFsPath(filePath, resolvedPath)) {
         sessionId = sid;
         break;
       }

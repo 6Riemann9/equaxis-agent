@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { resolvePiAgentDir } from "./settings/shared.js";
 
 export const VAULT_STORAGE_TAG = "equaxis-safe-storage";
 const VAULT_ENV_PLACEHOLDER_RE = /^\$\{EQUAXIS_VAULT_KEY_[A-Z0-9_]+\}$/;
@@ -148,18 +149,14 @@ export function buildDecryptedVaultEnv(
     return {};
   }
   const resolvedPath =
-    authJsonPath ??
-    path.join(
-      process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent"),
-      "auth.json"
-    );
+    authJsonPath ?? path.join(resolvePiAgentDir(), "auth.json");
   if (!resolvedPath || !fs.existsSync(resolvedPath)) {
     return {};
   }
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(fs.readFileSync(resolvedPath, "utf8"));
+    parsed = JSON.parse(fs.readFileSync(resolvedPath, "utf8").replace(/^\uFEFF/, ""));
   } catch {
     // catch-ok: 凭据文件尚未初始化或损坏时不向子进程注入任何占位凭据。
     return {};

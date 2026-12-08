@@ -6,6 +6,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
+import { defaultEquaxisHomeDir, resolvePiAgentDir } from "./settings/shared.js";
 import {
   DEFAULT_MAX_SEARCH_TEXT_LENGTH,
   SESSION_INDEX_SCHEMA_VERSION,
@@ -134,7 +135,7 @@ interface PreparedSqliteStatements {
 export function defaultSessionIndexDbPath(): string {
   const override = process.env.EQUAXIS_SESSION_INDEX_DB?.trim();
   if (override) return path.resolve(override);
-  return path.join(os.homedir(), ".equaxis", "session-index.sqlite");
+  return path.join(defaultEquaxisHomeDir(), "session-index.sqlite");
 }
 
 export function defaultSessionIndexJsonPath(dbPath?: string): string {
@@ -144,7 +145,7 @@ export function defaultSessionIndexJsonPath(dbPath?: string): string {
     const stem = path.basename(resolved, path.extname(resolved)) || "session-index";
     return path.join(path.dirname(resolved), `${stem}.json`);
   }
-  return path.join(os.homedir(), ".equaxis", "session-index.json");
+  return path.join(defaultEquaxisHomeDir(), "session-index.json");
 }
 
 /**
@@ -167,10 +168,7 @@ function resolveRealOrAbs(targetPath: string): string {
 }
 
 function resolvePiSessionsRoot(piAgentHomeDir?: string): string {
-  const agentDir = piAgentHomeDir?.trim()
-    ? path.join(path.resolve(piAgentHomeDir.trim()), ".pi", "agent")
-    : process.env.PI_CODING_AGENT_DIR?.trim() ||
-      path.join(os.homedir(), ".pi", "agent");
+  const agentDir = resolvePiAgentDir(piAgentHomeDir);
   return resolveRealOrAbs(path.join(agentDir, "sessions"));
 }
 

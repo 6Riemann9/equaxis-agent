@@ -2,11 +2,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ModelDescriptor } from "../shared/protocol.js";
+import {
+  clampThinkingLevelForModel,
+  type ModelThinkingCapabilities,
+  type ThinkingLevel
+} from "../shared/thinking-levels.js";
+import { buildDecryptedVaultEnv } from "./credential-vault.js";
 import { importRepoModule } from "./paths.js";
+import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "./settings/shared.js";
 
 export interface ModelSlotsCatalogModule {
-  loadBuiltinCatalog: () => Map<string, Map<string, { name?: string | null }>>;
-  loadModelCatalog: (homeDir?: string) => Map<string, Map<string, { name?: string | null }>>;
+  loadBuiltinCatalog: () => Map<string, Map<string, { name?: string | null; reasoning?: boolean; thinkingLevelMap?: Record<string, string | null> }>>;
+  loadModelCatalog: (homeDir?: string) => Map<string, Map<string, { name?: string | null; reasoning?: boolean; thinkingLevelMap?: Record<string, string | null> }>>;
 }
 
 /**
@@ -42,7 +49,7 @@ export function readJsonObjectSafe(
  * 解析全局用户级 `~/.pi/agent/settings.json` 路径（优先读取 `PI_CODING_AGENT_DIR`）。
  */
 export function resolveUserSettingsFilePath(
-  homeDir: string = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
   const customAgentDir =
@@ -50,7 +57,7 @@ export function resolveUserSettingsFilePath(
   if (customAgentDir) {
     return path.join(path.resolve(customAgentDir), "settings.json");
   }
-  return path.join(path.resolve(homeDir), ".pi", "agent", "settings.json");
+  return path.join(resolveEquaxisUserHomeDir(homeDir, env), ".pi", "agent", "settings.json");
 }
 
 function sameFsPath(a: string, b: string): boolean {
@@ -75,18 +82,32 @@ export interface EquaxisMagpieConfig {
  * 若 `PI_CODING_AGENT_DIR` 指向非默认隔离目录且未显式传入 `EQUAXIS_MAGPIE_CONFIG`，返回 `null`。
  */
 export function resolveEquaxisMagpieConfigPath(
-  homeDir: string = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string | null {
   const override = typeof env?.EQUAXIS_MAGPIE_CONFIG === "string" ? env.EQUAXIS_MAGPIE_CONFIG.trim() : "";
   if (override) {
     return path.resolve(override);
   }
-  const resolvedHome = path.resolve(homeDir);
+  const resolvedHome = resolveEquaxisUserHomeDir(homeDir, env);
   const defaultAgentDir = path.join(resolvedHome, ".pi", "agent");
   const customAgentDir =
     typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
   if (customAgentDir && !sameFsPath(customAgentDir, defaultAgentDir)) {
+    if (typeof homeDir !== "string" || !homeDir.trim()) {
+      const resolvedCustom = path.resolve(customAgentDir);
+      if (
+        path.basename(resolvedCustom).toLowerCase() === "agent" &&
+        path.basename(path.dirname(resolvedCustom)).toLowerCase() === ".pi"
+      ) {
+        const siblingMagpie = path.join(
+          path.dirname(path.dirname(resolvedCustom)),
+          ".equaxis",
+          "magpie.json"
+        );
+        if (fs.existsSync(siblingMagpie)) return siblingMagpie;
+      }
+    }
     return null;
   }
   return path.join(resolvedHome, ".equaxis", "magpie.json");
@@ -96,7 +117,7 @@ export function resolveEquaxisMagpieConfigPath(
  * 读取激活态 `~/.equaxis/magpie.json`（仅当 `baseUrl` 与 `apiKey` 均非空时生效）。
  */
 export function readEquaxisMagpieConfig(
-  homeDir: string = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): EquaxisMagpieConfig | null {
   const filePath = resolveEquaxisMagpieConfigPath(homeDir, env);
@@ -135,7 +156,7 @@ export function readEquaxisMagpieConfig(
  */
 export function readDefaultMainModel(
   cwd?: string,
-  homeDir: string = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): { provider: string; id: string } | null {
   if (cwd && cwd.trim()) {
@@ -238,4 +259,68 @@ export async function assertResolvableProjectProvider(params: {
       `Unknown or unresolvable provider "${params.provider}" cannot be written to project .pi/settings.json; configure this provider in ~/.pi/agent/models.json or select an available model`
     );
   }
+}
+
+/**
+ * 解析一次性/瞬时 Pi CLI 子进程所需扩展参数（保留 `.pi/extensions/provider.ts`）、
+ * 按模型能力钳制后的 `--thinking` 档位以及隔离路径/Vault 解密环境变量。
+ */
+export async function resolvePiEphemeralCliConfig(params: {
+  repoRoot: string;
+  piAgentHomeDir?: string;
+  provider?: string;
+  model?: string;
+  thinkingLevels?: readonly string[];
+  preferredThinking?: string;
+}): Promise<{
+  providerExtensionArgs: string[];
+  thinkingLevel: ThinkingLevel;
+  envOverrides: Record<string, string>;
+}> {
+  const homeDir = resolveEquaxisUserHomeDir(params.piAgentHomeDir);
+  const agentDir = resolvePiAgentDir(params.piAgentHomeDir);
+  const providerExt = path.join(params.repoRoot, ".pi", "extensions", "provider.ts");
+  const providerExtensionArgs = fs.existsSync(providerExt) ? ["-e", providerExt] : [];
+
+  let modelCap: ModelThinkingCapabilities | null =
+    Array.isArray(params.thinkingLevels) && params.thinkingLevels.length > 0
+      ? { thinkingLevels: params.thinkingLevels }
+      : null;
+
+  if (!modelCap && params.provider && params.model) {
+    try {
+      const slotsMod = await importRepoModule<ModelSlotsCatalogModule>(
+        "src/model-slots.mjs",
+        params.repoRoot
+      );
+      const catalog = slotsMod.loadModelCatalog(homeDir);
+      const entry = catalog.get(params.provider)?.get(params.model);
+      if (entry) {
+        modelCap = entry;
+      }
+    } catch {
+      // catch-ok: 目录加载失败时回退安全默认值
+    }
+  }
+
+  const thinkingLevel = clampThinkingLevelForModel(modelCap, params.preferredThinking ?? "off");
+  const envOverrides: Record<string, string> = {
+    ...buildDecryptedVaultEnv(path.join(agentDir, "auth.json")),
+    NO_COLOR: "1",
+    FORCE_COLOR: "0",
+    ELECTRON_RUN_AS_NODE: "1",
+    PI_SKIP_VERSION_CHECK: "1"
+  };
+  if (params.piAgentHomeDir?.trim()) {
+    envOverrides.EQUAXIS_HOME = homeDir;
+    envOverrides.PI_CODING_AGENT_DIR = agentDir;
+  } else {
+    const envHome = process.env.EQUAXIS_HOME?.trim() || process.env.EQUAXIS_E2E_HOME?.trim();
+    if (envHome) envOverrides.EQUAXIS_HOME = path.resolve(envHome);
+    if (process.env.PI_CODING_AGENT_DIR?.trim()) {
+      envOverrides.PI_CODING_AGENT_DIR = path.resolve(process.env.PI_CODING_AGENT_DIR.trim());
+    }
+  }
+
+  return { providerExtensionArgs, thinkingLevel, envOverrides };
 }
