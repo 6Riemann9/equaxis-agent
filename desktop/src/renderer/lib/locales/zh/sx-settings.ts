@@ -60,6 +60,7 @@ export const zhSxSettings = {
   "sx.skills.bodyPlaceholder": "在此编写 SKILL.md 过程指引正文（Markdown）...",
   "sx.skills.cancel": "取消",
   "sx.skills.saveBtn": "写入 SKILL.md",
+  "sx.skills.projectNeedsWorkspace": "保存项目级 Skill (.pi/skills) 需要先打开工作区项目，或切换为用户级 (~/.equaxis/skills)",
   "sx.skills.managedHeading": "本地与项目 SKILL.md",
   "sx.skills.empty": "暂无自定义 Skill",
   "sx.skills.confirmDelete": "确认删除",
@@ -138,6 +139,7 @@ export const zhSxSettings = {
   "sx.notif.testTelegram": "测试 Telegram",
   "sx.notif.hide": "隐藏",
   "sx.notif.show": "显示",
+  "sx.notif.invalidUrl": "{field} 必须是以 http:// 或 https:// 开头的有效 URL",
 
   // ModelsTab
   "sx.models.slot.main.title": "主默认模型 (main)",

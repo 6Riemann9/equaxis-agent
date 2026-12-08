@@ -60,6 +60,7 @@ export const enSxSettings = {
   "sx.skills.bodyPlaceholder": "Write SKILL.md procedural instructions (Markdown)...",
   "sx.skills.cancel": "Cancel",
   "sx.skills.saveBtn": "Save SKILL.md",
+  "sx.skills.projectNeedsWorkspace": "Saving a project skill (.pi/skills) requires an active workspace, or switch scope to user (~/.equaxis/skills)",
   "sx.skills.managedHeading": "Managed SKILL.md files",
   "sx.skills.empty": "No custom skills yet",
   "sx.skills.confirmDelete": "Delete",
@@ -138,6 +139,7 @@ export const enSxSettings = {
   "sx.notif.testTelegram": "Test Telegram",
   "sx.notif.hide": "Hide",
   "sx.notif.show": "Show",
+  "sx.notif.invalidUrl": "{field} must be a valid URL starting with http:// or https://",
 
   // ModelsTab
   "sx.models.slot.main.title": "Main model (session default)",

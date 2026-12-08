@@ -101,7 +101,7 @@ async function loadM18Modules() {
               'export { NetworkProfileBadge, NetworkProfileBadgeView } from "./src/renderer/components/NetworkProfileBadge.tsx";',
               'export { ComposerModelMenu, ComposerModelButton } from "./src/renderer/components/composer/ComposerModelControls.tsx";',
               'export { SystemTab } from "./src/renderer/components/settings/system/SystemTab.tsx";',
-              'export { SshWorkspaceConsoleView } from "./src/renderer/components/settings/system/SshWorkspaceConsole.tsx";'
+              'export { SshWorkspaceConsoleView, parseSshPortInput } from "./src/renderer/components/settings/system/SshWorkspaceConsole.tsx";'
             ].join("\n"),
             resolveDir: desktopRoot,
             loader: "ts"
@@ -624,7 +624,8 @@ test("M18-4 / M18-5 UI 渲染验证：NetworkProfileBadge、Composer 离线模�
     ComposerModelMenu,
     ComposerModelButton,
     SystemTab,
-    SshWorkspaceConsoleView
+    SshWorkspaceConsoleView,
+    parseSshPortInput
   } = uiMod;
 
   // 1. NetworkProfileBadgeView 在 online 隐藏，在 low-bandwidth 与 offline 展示
@@ -777,4 +778,10 @@ test("M18-4 / M18-5 UI 渲染验证：NetworkProfileBadge、Composer 离线模�
   assert.ok(degradedHtml.includes("ssh-ls"));
   assert.ok(degradedHtml.includes("src/"));
   assert.ok(degradedHtml.includes("main.ts"));
+
+  assert.deepEqual(parseSshPortInput(""), { ok: true, port: undefined });
+  assert.deepEqual(parseSshPortInput("2222"), { ok: true, port: 2222 });
+  assert.deepEqual(parseSshPortInput("0"), { ok: false });
+  assert.deepEqual(parseSshPortInput("65536"), { ok: false });
+  assert.deepEqual(parseSshPortInput("22abc"), { ok: false });
 });

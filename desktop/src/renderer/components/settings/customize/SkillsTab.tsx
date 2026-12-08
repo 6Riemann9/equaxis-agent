@@ -26,6 +26,8 @@ export const SkillsTab: React.FC = () => {
   const [sortBy, setSortBy] = useState<"name" | "updated">("name");
   const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [editingSkillPath, setEditingSkillPath] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
 
@@ -40,11 +42,16 @@ export const SkillsTab: React.FC = () => {
   const [formBody, setFormBody] = useState("");
 
   useEffect(() => {
-    if (!cwd) return;
+    let cancelled = false;
     void api
-      .skillsList({ cwd })
-      .then((list) => setSkills(list))
+      .skillsList({ cwd: cwd || "" })
+      .then((list) => {
+        if (!cancelled) setSkills(list);
+      })
       .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [cwd, api]);
 
   useEffect(() => {
@@ -78,7 +85,18 @@ export const SkillsTab: React.FC = () => {
     });
   }, [slashCommands, query]);
 
+  const refreshSlashCommands = () => {
+    if (!cwd) return;
+    void api
+      .commandsList({ cwd })
+      .then((nextCommands) => {
+        useDesktopStore.setState({ slashCommands: nextCommands });
+      })
+      .catch(() => undefined);
+  };
+
   const openCreateForm = () => {
+    setEditingSkillPath(null);
     setFormName("");
     setFormScope("user");
     setFormDesc("");
@@ -90,6 +108,7 @@ export const SkillsTab: React.FC = () => {
   };
 
   const openEditForm = (item: SkillItem) => {
+    setEditingSkillPath(item.filePath);
     setFormName(item.name);
     setFormScope(item.scope);
     setFormDesc(item.description);
@@ -102,15 +121,24 @@ export const SkillsTab: React.FC = () => {
 
   const handleSaveSkill = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!cwd) return;
+    if (saving) return;
+    if (!cwd && formScope === "project") {
+      setErrorMsg(t("sx.skills.projectNeedsWorkspace"));
+      return;
+    }
+    const targetName = formName.trim();
+    const targetScope = formScope;
+    const prevPath = editingSkillPath;
+
+    setSaving(true);
     setErrorMsg(null);
     setSavedNotice(null);
     try {
-      const nextList = await api.skillsUpsert({
-        cwd,
+      let nextList = await api.skillsUpsert({
+        cwd: cwd || "",
         skill: {
-          name: formName.trim(),
-          scope: formScope,
+          name: targetName,
+          scope: targetScope,
           description: formDesc.trim(),
           category: formCategory.trim(),
           triggers: formTriggers
@@ -120,33 +148,51 @@ export const SkillsTab: React.FC = () => {
           body: formBody.trim()
         }
       });
+      const savedItem = nextList.find(
+        (item) => item.name === targetName && item.scope === targetScope
+      );
+      if (prevPath && savedItem && savedItem.filePath !== prevPath) {
+        nextList = await api.skillsDelete({ cwd: cwd || "", filePath: prevPath });
+      }
       setSkills(nextList);
       setSavedNotice(nextMessageNotice);
+      setEditingSkillPath(null);
       setEditorOpen(false);
+      refreshSlashCommands();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleDeleteSkill = async (filePath: string) => {
-    if (!cwd) return;
     setErrorMsg(null);
     setSavedNotice(null);
     try {
-      const nextList = await api.skillsDelete({ cwd, filePath });
+      const nextList = await api.skillsDelete({ cwd: cwd || "", filePath });
       setSkills(nextList);
+      if (editingSkillPath === filePath) {
+        setEditingSkillPath(null);
+        setEditorOpen(false);
+      }
       setSavedNotice(nextMessageNotice);
       setConfirmDeletePath(null);
+      refreshSlashCommands();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleUseInChat = (snippet: string) => {
+    const existingDraft = useDesktopStore.getState().composerDraft;
+    const nextDraft = existingDraft.trim()
+      ? `${existingDraft.replace(/\s+$/, "")}\n${snippet}`
+      : snippet;
     setSidebarView("sessions");
     setTopMode("code");
     openPane("chat");
-    setComposerDraft(snippet);
+    setComposerDraft(nextDraft);
     setSettingsOpen(false);
   };
 
@@ -201,6 +247,7 @@ export const SkillsTab: React.FC = () => {
 
       {editorOpen && (
         <form
+          noValidate
           onSubmit={(e) => void handleSaveSkill(e)}
           className="space-y-3 rounded-xl border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)] p-4"
         >
@@ -211,7 +258,10 @@ export const SkillsTab: React.FC = () => {
             <button
               type="button"
               aria-label={t("a11y.closeEditor")}
-              onClick={() => setEditorOpen(false)}
+              onClick={() => {
+                setEditorOpen(false);
+                setEditingSkillPath(null);
+              }}
               className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
               <X className="h-4 w-4" />
@@ -220,7 +270,6 @@ export const SkillsTab: React.FC = () => {
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <input
-              required
               value={formName}
               onChange={(e) => setFormName(e.target.value)}
               placeholder="slug-name (e.g. api-audit)"
@@ -258,7 +307,6 @@ export const SkillsTab: React.FC = () => {
           </div>
 
           <textarea
-            required
             rows={5}
             value={formBody}
             onChange={(e) => setFormBody(e.target.value)}
@@ -269,14 +317,18 @@ export const SkillsTab: React.FC = () => {
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => setEditorOpen(false)}
+              onClick={() => {
+                setEditorOpen(false);
+                setEditingSkillPath(null);
+              }}
               className="rounded-lg border border-[var(--border-subtle)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)]"
             >
               {t("sx.skills.cancel")}
             </button>
             <button
               type="submit"
-              className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
+              disabled={saving}
+              className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               {t("sx.skills.saveBtn")}
             </button>

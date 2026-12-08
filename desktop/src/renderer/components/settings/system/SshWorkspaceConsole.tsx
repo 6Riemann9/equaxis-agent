@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Loader2, PlugZap, RefreshCw, Unplug } from "lucide-react";
 import type {
   SshHostEntry,
@@ -28,11 +28,25 @@ const STATE_LABEL_KEY: Record<SshWorkspaceState, Parameters<ReturnType<typeof us
 };
 
 function stateToneClass(state: SshWorkspaceState): string {
-  if (state === "connected") return "border-emerald-500/40 bg-emerald-500/10 text-emerald-500";
-  if (state === "degraded_no_native") return "border-amber-500/45 bg-amber-500/10 text-amber-500";
+  if (state === "connected") return "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]";
+  if (state === "degraded_no_native") return "border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] text-[var(--status-warn)]";
   if (state === "error") return "border-[var(--status-danger)]/45 bg-[var(--status-danger)]/10 text-[var(--status-danger)]";
   if (state === "disconnected") return "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]";
   return "border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] text-[var(--accent-primary)]";
+}
+
+/** 校验可选 SSH 端口文本：留空返回 undefined，非空须为 1..65535 整数。 */
+export function parseSshPortInput(
+  raw: string
+): { ok: true; port?: number } | { ok: false } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, port: undefined };
+  if (!/^\d+$/.test(trimmed)) return { ok: false };
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    return { ok: false };
+  }
+  return { ok: true, port: parsed };
 }
 
 export interface SshWorkspaceConsoleViewProps {
@@ -79,6 +93,7 @@ export const SshWorkspaceConsoleView: React.FC<SshWorkspaceConsoleViewProps> = (
   const [autoReconnect, setAutoReconnect] = useState(status?.autoReconnect ?? true);
   const [installMissing, setInstallMissing] = useState(false);
   const [browsePath, setBrowsePath] = useState(browsePathInput ?? filesResult?.path ?? status?.remoteDir ?? "~");
+  const [localError, setLocalError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!host && selectedSshHost) setHost(selectedSshHost);
@@ -92,7 +107,7 @@ export const SshWorkspaceConsoleView: React.FC<SshWorkspaceConsoleViewProps> = (
   const isBusy = busyAction !== null;
   const isConnected = currentState === "connected" || currentState === "degraded_no_native";
   const showDegradedCard = currentState === "degraded_no_native" || Boolean(status?.bootstrap && !status.bootstrap.nativeOk);
-  const parsedPort = port.trim() ? Number(port.trim()) : undefined;
+  const displayedError = localError ?? actionError ?? status?.lastError ?? null;
 
   return (
     <section
@@ -161,7 +176,10 @@ export const SshWorkspaceConsoleView: React.FC<SshWorkspaceConsoleViewProps> = (
           <input
             id="m18-ssh-port"
             value={port}
-            onChange={(e) => setPort(e.target.value)}
+            onChange={(e) => {
+              setPort(e.target.value);
+              if (localError) setLocalError(null);
+            }}
             placeholder="22"
             className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
           />
@@ -184,16 +202,22 @@ export const SshWorkspaceConsoleView: React.FC<SshWorkspaceConsoleViewProps> = (
             type="button"
             data-testid="ssh-ws-connect-btn"
             disabled={isBusy || !host.trim()}
-            onClick={() =>
+            onClick={() => {
+              const portCheck = parseSshPortInput(port);
+              if (!portCheck.ok) {
+                setLocalError(t("m18.ssh.invalidPort"));
+                return;
+              }
+              setLocalError(null);
               void onConnect({
                 host: host.trim(),
                 remoteDir: remoteDir.trim() || undefined,
                 user: user.trim() || undefined,
-                port: Number.isFinite(parsedPort) ? parsedPort : undefined,
+                port: portCheck.port,
                 autoReconnect,
                 installMissing
-              })
-            }
+              });
+            }}
             className="inline-flex h-7 items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 text-[11.5px] font-medium text-[var(--accent-ink)] disabled:opacity-50"
           >
             {busyAction === "connect" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <PlugZap className="h-3.5 w-3.5" />}
@@ -232,10 +256,10 @@ export const SshWorkspaceConsoleView: React.FC<SshWorkspaceConsoleViewProps> = (
         </div>
       </div>
 
-      {(actionError || status?.lastError) && (
+      {displayedError && (
         <div className="rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger)]/10 px-3 py-2 text-[11.5px] text-[var(--status-danger)]">
           {t("m18.ssh.errorPrefix")}
-          {actionError ?? status?.lastError}
+          {displayedError}
         </div>
       )}
 
@@ -263,8 +287,11 @@ export const SshWorkspaceConsole: React.FC = () => {
   const [filesResult, setFilesResult] = useState<SshWorkspaceListFilesResult | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const busyActionRef = useRef<string | null>(null);
 
   const runAction = useCallback(async (action: string, task: () => Promise<void>) => {
+    if (busyActionRef.current) return;
+    busyActionRef.current = action;
     setBusyAction(action);
     setActionError(null);
     try {
@@ -272,6 +299,7 @@ export const SshWorkspaceConsole: React.FC = () => {
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
+      busyActionRef.current = null;
       setBusyAction(null);
     }
   }, []);
@@ -304,7 +332,14 @@ export const SshWorkspaceConsole: React.FC = () => {
       onReconnect={() =>
         runAction("reconnect", async () => {
           if (status?.host) {
-            setStatus(await getDesktopClient().sshWorkspaceConnect({ host: status.host, mode: "reconnect" }));
+            const api = getDesktopClient();
+            const res = await api.sshWorkspaceConnect({ host: status.host, mode: "reconnect" });
+            setStatus(res);
+            if (res.state === "connected" || res.state === "degraded_no_native") {
+              setFilesResult(await api.sshWorkspaceListFiles({ path: res.remoteDir ?? "~" }));
+            } else {
+              setFilesResult(null);
+            }
           }
         })
       }

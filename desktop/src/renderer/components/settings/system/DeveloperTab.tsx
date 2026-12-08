@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Activity, CheckCircle2, ExternalLink, FolderOpen, Plus, Terminal, Trash2, X } from "lucide-react";
 import type { ExtensionsListData, McpConfigData, McpServerEntry } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
+import { parseArgsText } from "../../../lib/hooks-model";
 import { useT } from "../../../lib/i18n";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SegmentedControl, SettingRow, SettingSection, ToggleSwitch } from "../SettingsPrimitives";
@@ -64,7 +65,10 @@ export const DeveloperTab: React.FC = () => {
   const projectServers = (mcpData?.servers ?? []).filter((s) => s.scope === "project");
 
   const saveUserServers = async (nextUserServers: McpServerEntry[]) => {
-    if (!cwd) return;
+    if (!cwd) {
+      setErrorMsg(t("dev.noWorkspaceError"));
+      return;
+    }
     setErrorMsg(null);
     setMcpSavedNotice(null);
     try {
@@ -78,24 +82,44 @@ export const DeveloperTab: React.FC = () => {
 
   const handleAddServer = async (e: React.FormEvent) => {
     e.preventDefault();
-    const argsList = newArgs
-      .split(/\s+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    if (!cwd) {
+      setErrorMsg(t("dev.noWorkspaceError"));
+      return;
+    }
+    const trimmedName = newName.trim();
+    if (!trimmedName) {
+      setErrorMsg(t("dev.emptyServerName"));
+      return;
+    }
+    if (userServers.some((srv) => srv.name === trimmedName)) {
+      setErrorMsg(t("dev.duplicateServerName", { name: trimmedName }));
+      return;
+    }
+
+    let parsedArgs: string[] = [];
+    if (newTransport === "stdio") {
+      const argsRes = parseArgsText(newArgs, locale);
+      if (!argsRes.ok) {
+        setErrorMsg(argsRes.error);
+        return;
+      }
+      parsedArgs = argsRes.args;
+    }
+
     const entry: McpServerEntry =
       newTransport === "http"
         ? {
-            name: newName.trim(),
+            name: trimmedName,
             transport: "http",
             url: newUrl.trim(),
             enabled: true,
             scope: "user"
           }
         : {
-            name: newName.trim(),
+            name: trimmedName,
             transport: "stdio",
             command: newCommand.trim(),
-            ...(argsList.length > 0 ? { args: argsList } : {}),
+            ...(parsedArgs.length > 0 ? { args: parsedArgs } : {}),
             enabled: true,
             scope: "user"
           };
@@ -133,9 +157,30 @@ export const DeveloperTab: React.FC = () => {
   };
 
   const handleSaveRawJson = async () => {
-    if (!cwd) return;
+    if (!cwd) {
+      setErrorMsg(t("dev.noWorkspaceError"));
+      return;
+    }
     setErrorMsg(null);
     setMcpSavedNotice(null);
+    try {
+      const parsed = JSON.parse(rawJsonDraft);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setErrorMsg(t("dev.invalidJson", { msg: "JSON root must be an object" }));
+        return;
+      }
+      const mcpServers = (parsed as { mcpServers?: unknown }).mcpServers;
+      if (
+        mcpServers !== undefined &&
+        (!mcpServers || typeof mcpServers !== "object" || Array.isArray(mcpServers))
+      ) {
+        setErrorMsg(t("dev.invalidJson", { msg: "mcpServers must be an object map" }));
+        return;
+      }
+    } catch (err) {
+      setErrorMsg(t("dev.invalidJson", { msg: err instanceof Error ? err.message : String(err) }));
+      return;
+    }
     try {
       const saved = await api.mcpServersSave({
         cwd,
@@ -169,6 +214,12 @@ export const DeveloperTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {!cwd && (
+        <div className="rounded-xl border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-3.5 py-2 text-[12px] text-[var(--status-warn)]">
+          {t("dev.noWorkspaceError")}
+        </div>
+      )}
+
       {errorMsg && (
         <div className="rounded-xl border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3.5 py-2 text-[12px] text-[var(--status-danger)]">
           {errorMsg}
@@ -221,12 +272,12 @@ export const DeveloperTab: React.FC = () => {
 
         {addingServer && (
           <form
+            noValidate
             onSubmit={(e) => void handleAddServer(e)}
             className="space-y-3 rounded-xl border border-[var(--accent-primary)]/40 bg-[var(--bg-elevated)] p-4"
           >
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <input
-                required
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 placeholder={t("dev.serverNamePlaceholder")}
@@ -245,7 +296,6 @@ export const DeveloperTab: React.FC = () => {
             {newTransport === "stdio" ? (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <input
-                  required
                   value={newCommand}
                   onChange={(e) => setNewCommand(e.target.value)}
                   placeholder="Command (e.g. npx)"
@@ -260,7 +310,6 @@ export const DeveloperTab: React.FC = () => {
               </div>
             ) : (
               <input
-                required
                 value={newUrl}
                 onChange={(e) => setNewUrl(e.target.value)}
                 placeholder="https://mcp.example.com/sse"
@@ -477,13 +526,14 @@ export const DeveloperTab: React.FC = () => {
               {api.isElectron && typeof api.openPath === "function" && (
                 <button
                   type="button"
+                  disabled={!mcpData?.userConfigPath}
                   onClick={() => {
                     const dir = mcpData?.userConfigPath
                       ? mcpData.userConfigPath.replace(/[/\\][^/\\]+$/, "")
                       : "";
                     if (dir) void api.openPath?.(dir);
                   }}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
                   <span>~/.equaxis</span>

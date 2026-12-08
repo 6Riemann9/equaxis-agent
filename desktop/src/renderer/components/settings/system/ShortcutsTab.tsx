@@ -4,34 +4,23 @@ import type { WorkbenchShortcutActionId } from "@shared/protocol";
 import {
   ALL_WORKBENCH_SHORTCUT_ACTIONS,
   DEFAULT_WORKBENCH_SHORTCUTS,
-  findShortcutConflicts,
+  findAllShortcutConflicts,
   formatShortcutForDisplay,
-  keyEventToShortcutCombo
+  keyEventToShortcutCombo,
+  normalizeShortcutCombo,
+  type ShortcutConflictTargetId
 } from "@shared/shortcuts";
 import { selectByLocale, useT } from "../../../lib/i18n";
+import { isImeComposingKeyEvent } from "../../../lib/useImeSafeEnter";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SettingRow, SettingSection } from "../SettingsPrimitives";
 
-function keyEventToAccelerator(e: React.KeyboardEvent): string | null {
-  const modifierKeys = new Set(["Control", "Shift", "Alt", "Meta"]);
-  if (modifierKeys.has(e.key)) return null;
-  if (e.key === "Escape") return "__CANCEL__";
-
-  const parts: string[] = [];
-  if (e.ctrlKey) parts.push("Ctrl");
-  if (e.altKey) parts.push("Alt");
-  if (e.shiftKey) parts.push("Shift");
-  if (e.metaKey) parts.push("Super");
-
-  if (parts.length === 0 && !/^F\d{1,2}$/.test(e.key)) {
-    return null;
-  }
-
-  let keyName = e.key;
-  if (keyName === " ") keyName = "Space";
-  else if (keyName.length === 1) keyName = keyName.toUpperCase();
-  parts.push(keyName);
-  return parts.join("+");
+function keyEventToGlobalAccelerator(e: React.KeyboardEvent): string | null {
+  const normalized = keyEventToShortcutCombo(e);
+  if (!normalized || normalized === "__CANCEL__") return normalized;
+  if (!normalized.startsWith("Mod+")) return normalized;
+  const modToken = e.metaKey && !e.ctrlKey ? "CommandOrControl" : "Ctrl";
+  return `${modToken}+${normalized.slice(4)}`;
 }
 
 export const ShortcutsTab: React.FC = () => {
@@ -46,14 +35,24 @@ export const ShortcutsTab: React.FC = () => {
   const [recordingActionId, setRecordingActionId] = useState<WorkbenchShortcutActionId | null>(null);
   const [recorderHint, setRecorderHint] = useState<string | null>(null);
 
-  const conflicts = findShortcutConflicts(settings.shortcuts);
-  const conflictEntries = Object.entries(conflicts);
-  const actionLabelById = new Map(
-    ALL_WORKBENCH_SHORTCUT_ACTIONS.map((a) => [a.id, selectByLocale(t.locale, a.labelZh, a.labelEn)])
+  const conflicts = findAllShortcutConflicts(
+    settings.shortcuts,
+    settings.system.quickEntryShortcut
   );
-  const conflictingActionSet = new Set<WorkbenchShortcutActionId>(
+  const conflictEntries = Object.entries(conflicts);
+  const targetLabelById = new Map<ShortcutConflictTargetId, string>([
+    ...ALL_WORKBENCH_SHORTCUT_ACTIONS.map(
+      (a) => [a.id, selectByLocale(t.locale, a.labelZh, a.labelEn)] as [ShortcutConflictTargetId, string]
+    ),
+    ["__quickEntry__", t("shortcuts.quickEntry")],
+    ["builtin:saveFile", `${t("shortcuts.builtinPrefix")}: ${t("shortcuts.builtin.saveFile")}`],
+    ["builtin:attachFile", `${t("shortcuts.builtinPrefix")}: ${t("shortcuts.builtin.attachFile")}`],
+    ["builtin:quickSwitch", `${t("shortcuts.builtinPrefix")}: ${t("shortcuts.builtin.quickSwitch")}`]
+  ]);
+  const conflictingTargetSet = new Set<ShortcutConflictTargetId>(
     conflictEntries.flatMap(([, ids]) => ids)
   );
+  const quickEntryHasConflict = conflictingTargetSet.has("__quickEntry__");
 
   const builtinLocalShortcuts: Array<{ keys: string; desc: string }> = [
     {
@@ -86,25 +85,47 @@ export const ShortcutsTab: React.FC = () => {
                 }}
                 onBlur={() => setRecordingShortcut(false)}
                 onKeyDown={(e) => {
-                  if (!recordingShortcut) return;
+                  if (!recordingShortcut || isImeComposingKeyEvent(e)) return;
                   e.preventDefault();
                   e.stopPropagation();
-                  const combo = keyEventToAccelerator(e);
-                  if (!combo) return;
-                  setRecordingShortcut(false);
-                  if (combo !== "__CANCEL__") {
-                    void updateSettings({ system: { quickEntryShortcut: combo } });
+                  const combo = keyEventToGlobalAccelerator(e);
+                  if (combo === "__CANCEL__") {
+                    setRecordingShortcut(false);
+                    setRecorderHint(null);
+                    return;
                   }
+                  if (!combo) {
+                    if (
+                      e.key !== "Control" &&
+                      e.key !== "Shift" &&
+                      e.key !== "Alt" &&
+                      e.key !== "Meta"
+                    ) {
+                      setRecorderHint(t("shortcuts.invalidComboHint"));
+                    }
+                    return;
+                  }
+                  setRecordingShortcut(false);
+                  setRecorderHint(null);
+                  void updateSettings({ system: { quickEntryShortcut: combo } }, { throwOnError: true }).catch(
+                    (err) => {
+                      setRecorderHint(err instanceof Error ? err.message : String(err));
+                    }
+                  );
                 }}
                 className={`flex h-8 min-w-[152px] items-center justify-center rounded-lg border px-3 font-mono text-[12px] transition-colors ${
                   recordingShortcut
                     ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-                    : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-primary)]/60"
+                    : quickEntryHasConflict
+                      ? "border-[var(--status-warn)]/60 bg-[var(--bg-surface)] text-[var(--status-warn)]"
+                      : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent-primary)]/60"
                 }`}
               >
                 {recordingShortcut
                   ? t("shortcuts.pressShortcut")
-                  : settings.system.quickEntryShortcut || t("shortcuts.recordShortcut")}
+                  : normalizeShortcutCombo(settings.system.quickEntryShortcut)
+                    ? formatShortcutForDisplay(settings.system.quickEntryShortcut)
+                    : settings.system.quickEntryShortcut || t("shortcuts.recordShortcut")}
               </button>
               {settings.system.quickEntryShortcut && (
                 <button
@@ -170,7 +191,7 @@ export const ShortcutsTab: React.FC = () => {
                   <span className="font-mono font-semibold">
                     {formatShortcutForDisplay(combo)}
                   </span>{" "}
-                  → {ids.map((id) => actionLabelById.get(id) ?? id).join(" / ")}
+                  → {ids.map((id) => targetLabelById.get(id) ?? id).join(" / ")}
                 </div>
               ))}
             </div>
@@ -188,7 +209,7 @@ export const ShortcutsTab: React.FC = () => {
           const combo = settings.shortcuts[action.id] ?? "";
           const display = formatShortcutForDisplay(combo);
           const isCustom = combo !== action.defaultCombo;
-          const hasConflict = conflictingActionSet.has(action.id);
+          const hasConflict = conflictingTargetSet.has(action.id);
 
           return (
             <div
@@ -228,7 +249,7 @@ export const ShortcutsTab: React.FC = () => {
                     }
                   }}
                   onKeyDown={(e) => {
-                    if (!isRecording) return;
+                    if (!isRecording || isImeComposingKeyEvent(e)) return;
                     e.preventDefault();
                     e.stopPropagation();
                     const recorded = keyEventToShortcutCombo(e);
@@ -250,7 +271,11 @@ export const ShortcutsTab: React.FC = () => {
                     }
                     setRecordingActionId(null);
                     setRecorderHint(null);
-                    void updateSettings({ shortcuts: { [action.id]: recorded } });
+                    void updateSettings({ shortcuts: { [action.id]: recorded } }, { throwOnError: true }).catch(
+                      (err) => {
+                        setRecorderHint(err instanceof Error ? err.message : String(err));
+                      }
+                    );
                   }}
                   className={`flex h-8 min-w-[126px] items-center justify-center rounded-lg border px-2.5 font-mono text-[11.5px] transition-colors ${
                     isRecording

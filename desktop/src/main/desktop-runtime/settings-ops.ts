@@ -213,7 +213,8 @@ export async function skillsListOperation(
   ctx: SettingsOpsContext,
   params: { cwd: string }
 ): Promise<P.SkillItem[]> {
-  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
+  const rawCwd = String(params.cwd ?? "").trim();
+  const cwd = rawCwd ? ctx.workspaceAuth.assertAuthorizedWorkspace(rawCwd) : "";
   return await listDesktopSkills(cwd, ctx.repoRoot, ctx.userSkillsDir);
 }
 
@@ -221,7 +222,11 @@ export async function skillsUpsertOperation(
   ctx: SettingsOpsContext,
   params: { cwd: string; skill: P.SkillUpsertInput }
 ): Promise<P.SkillItem[]> {
-  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
+  const rawCwd = String(params.cwd ?? "").trim();
+  const cwd =
+    params.skill?.scope === "project" || rawCwd
+      ? ctx.workspaceAuth.assertAuthorizedWorkspace(rawCwd)
+      : "";
   return await upsertDesktopSkill(cwd, params.skill, ctx.repoRoot, ctx.userSkillsDir);
 }
 
@@ -229,7 +234,8 @@ export async function skillsDeleteOperation(
   ctx: SettingsOpsContext,
   params: { cwd: string; filePath: string }
 ): Promise<P.SkillItem[]> {
-  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
+  const rawCwd = String(params.cwd ?? "").trim();
+  const cwd = rawCwd ? ctx.workspaceAuth.assertAuthorizedWorkspace(rawCwd) : "";
   return await deleteDesktopSkill(cwd, params.filePath, ctx.repoRoot, ctx.userSkillsDir);
 }
 

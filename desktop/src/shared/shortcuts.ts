@@ -295,7 +295,15 @@ export function keyEventToShortcutCombo(e: ShortcutKeyboardLikeEvent): string | 
   if (key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
     return "__CANCEL__";
   }
-  if (key === "Control" || key === "Shift" || key === "Alt" || key === "Meta") {
+  if (
+    key === "Control" ||
+    key === "Shift" ||
+    key === "Alt" ||
+    key === "Meta" ||
+    key === "Process" ||
+    key === "Unidentified" ||
+    (key === "Dead" && !e.code)
+  ) {
     return null;
   }
 
@@ -381,6 +389,56 @@ export function formatShortcutForDisplay(
       return tok;
     })
     .join("+");
+}
+
+export type ShortcutConflictTargetId =
+  | WorkbenchShortcutActionId
+  | "__quickEntry__"
+  | `builtin:${string}`;
+
+const BUILTIN_LOCAL_SHORTCUT_COMBOS: ReadonlyArray<{ id: `builtin:${string}`; combo: string }> = [
+  { id: "builtin:saveFile", combo: "Mod+S" },
+  { id: "builtin:attachFile", combo: "Mod+U" },
+  ...Array.from({ length: 9 }, (_, i) => ({
+    id: "builtin:quickSwitch" as const,
+    combo: `Mod+Alt+${i + 1}`
+  }))
+];
+
+/**
+ * 检测工作台快捷键、Quick Entry 全局热键与内置局部快捷键之间的全部绑定冲突。
+ */
+export function findAllShortcutConflicts(
+  bindings: Partial<DesktopShortcutBindings>,
+  quickEntryShortcut?: string
+): Record<string, ShortcutConflictTargetId[]> {
+  const groups = new Map<string, ShortcutConflictTargetId[]>();
+  const addEntry = (comboRaw: string | undefined, targetId: ShortcutConflictTargetId) => {
+    const normalized = normalizeShortcutCombo(comboRaw ?? "");
+    if (!normalized) return;
+    const list = groups.get(normalized) ?? [];
+    list.push(targetId);
+    groups.set(normalized, list);
+  };
+
+  for (const meta of ALL_WORKBENCH_SHORTCUT_ACTIONS) {
+    addEntry(bindings[meta.id], meta.id);
+  }
+  if (quickEntryShortcut) {
+    addEntry(quickEntryShortcut, "__quickEntry__");
+  }
+  for (const builtin of BUILTIN_LOCAL_SHORTCUT_COMBOS) {
+    addEntry(builtin.combo, builtin.id);
+  }
+
+  const conflicts: Record<string, ShortcutConflictTargetId[]> = {};
+  for (const [combo, targets] of groups.entries()) {
+    const hasEditable = targets.some((t) => !t.startsWith("builtin:"));
+    if (targets.length > 1 && hasEditable) {
+      conflicts[combo] = targets;
+    }
+  }
+  return conflicts;
 }
 
 /**

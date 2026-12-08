@@ -39,7 +39,9 @@ export const SystemTab: React.FC = () => {
   const engineOk = Boolean(bootstrap?.engineHealth?.ok);
   const api = getDesktopClient();
 
-  const [updateChannel, setUpdateChannel] = useState<"stable" | "beta">("stable");
+  const [updateChannel, setUpdateChannel] = useState<"stable" | "beta">(
+    storeUpdateStatus?.channel === "beta" ? "beta" : "stable"
+  );
   const [localUpdateStatus, setLocalUpdateStatus] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdatesLocal, setCheckingUpdatesLocal] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -49,6 +51,7 @@ export const SystemTab: React.FC = () => {
   const [exportingDiag, setExportingDiag] = useState(false);
   const [diagResult, setDiagResult] = useState<DiagnosticBundleExportResult | null>(null);
   const [diagError, setDiagError] = useState<string | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
 
   const handleExportDiagnostics = async () => {
     if (typeof api.diagnosticsExportBundle !== "function") {
@@ -67,7 +70,11 @@ export const SystemTab: React.FC = () => {
     }
   };
 
-  const effectiveUpdateStatus = localUpdateStatus ?? storeUpdateStatus;
+  const rawUpdateStatus = localUpdateStatus ?? storeUpdateStatus;
+  const effectiveUpdateStatus =
+    rawUpdateStatus && (!rawUpdateStatus.channel || rawUpdateStatus.channel === updateChannel)
+      ? rawUpdateStatus
+      : null;
   const isCheckingUpdates = checkingUpdatesLocal || storeCheckingUpdates;
 
   const [manageStorage, setManageStorage] = useState(false);
@@ -106,11 +113,14 @@ export const SystemTab: React.FC = () => {
   const fetchStorage = async () => {
     if (!cwd) return;
     setLoadingStorage(true);
+    setStorageError(null);
     try {
       const res = await api.storageStats({ cwd });
       setStorage(res);
-    } catch {
-      // catch-ok: 存储空间统计获取失败时保持现有空态显示
+    } catch (err) {
+      setStorageError(
+        t("sys.storageError", { msg: err instanceof Error ? err.message : String(err) })
+      );
     } finally {
       setLoadingStorage(false);
     }
@@ -124,9 +134,14 @@ export const SystemTab: React.FC = () => {
   const handleClearStorage = async (target: "logs" | "cache") => {
     if (!cwd || loadingStorage) return;
     setLoadingStorage(true);
+    setStorageError(null);
     try {
       const res = await api.storageClearCache({ cwd, target });
       setStorage(res);
+    } catch (err) {
+      setStorageError(
+        t("sys.storageError", { msg: err instanceof Error ? err.message : String(err) })
+      );
     } finally {
       setLoadingStorage(false);
     }
@@ -273,6 +288,8 @@ export const SystemTab: React.FC = () => {
                 disabled={isCheckingUpdates || downloadingUpdate || installingUpdate}
                 onChange={(channel) => {
                   setUpdateChannel(channel);
+                  setLocalUpdateStatus(null);
+                  useDesktopStore.setState({ updateStatus: null });
                   setDownloadResult(null);
                   setInstallResult(null);
                 }}
@@ -394,6 +411,7 @@ export const SystemTab: React.FC = () => {
           control={
             <ToggleSwitch
               checked={settings.system.detachOnQuit !== false}
+              disabled={!settings.system.hubDaemonManaged}
               label={t("sys.detachOnQuit")}
               onChange={(detachOnQuit) => void updateSettings({ system: { detachOnQuit } })}
             />
@@ -402,21 +420,34 @@ export const SystemTab: React.FC = () => {
 
         <SettingRow
           title={t("sys.storage")}
-          description={storage ? `${formatBytes(storage.totalBytes)} · ${storage.dataDir}` : undefined}
+          description={
+            !cwd
+              ? t("sys.storageRequiresWorkspace")
+              : storage
+                ? `${formatBytes(storage.totalBytes)} · ${storage.dataDir}`
+                : undefined
+          }
           control={
             <button
               type="button"
+              disabled={!cwd}
               onClick={() => {
                 const next = !manageStorage;
                 setManageStorage(next);
                 if (next) void fetchStorage();
               }}
-              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-45"
             >
               {manageStorage ? t("sys.hide") : t("sys.manage")}
             </button>
           }
         />
+
+        {storageError && (
+          <div className="bg-[var(--status-danger-soft)] px-4 py-2 text-[11.5px] text-[var(--status-danger)]">
+            {storageError}
+          </div>
+        )}
 
         {manageStorage && storage && (
           <div className="space-y-3 bg-[var(--bg-canvas)]/40 px-4 py-3.5">

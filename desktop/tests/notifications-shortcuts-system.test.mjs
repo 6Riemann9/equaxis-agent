@@ -10,6 +10,7 @@ import { desktopRoot, loadMainModule, loadSharedModule, repoRoot } from "./load-
 const {
   DEFAULT_WORKBENCH_SHORTCUTS,
   WORKBENCH_SHORTCUT_ACTIONS,
+  findAllShortcutConflicts,
   findShortcutConflicts,
   formatShortcutForDisplay,
   keyEventToShortcutCombo,
@@ -170,6 +171,42 @@ test("shortcuts engine normalizes, matches, detects conflicts, and formats per p
       toggleSideChat: ""
     }),
     { "Mod+N": ["commandPalette", "newSession"] }
+  );
+
+  // 全量冲突检测应涵盖 Quick Entry 与内置快捷键（Mod+S / Mod+U / Mod+Alt+1..9），并阻止 Process/Unidentified
+  assert.deepEqual(
+    findAllShortcutConflicts(
+      {
+        ...DEFAULT_WORKBENCH_SHORTCUTS,
+        toggleTerminal: "Mod+S"
+      },
+      "Ctrl+K"
+    ),
+    {
+      "Mod+K": ["commandPalette", "__quickEntry__"],
+      "Mod+S": ["toggleTerminal", "builtin:saveFile"]
+    }
+  );
+  assert.equal(
+    keyEventToShortcutCombo({
+      key: "Process",
+      code: "KeyK",
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false
+    }),
+    null
+  );
+  assert.equal(
+    keyEventToShortcutCombo({
+      key: "Dead",
+      ctrlKey: true,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false
+    }),
+    null
   );
 });
 

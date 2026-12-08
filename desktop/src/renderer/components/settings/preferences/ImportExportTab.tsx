@@ -3,13 +3,18 @@ import { Download, Upload } from "lucide-react";
 import type { SettingsExportBundle } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
 import { useT } from "../../../lib/i18n";
+import {
+  applySettingsToDom,
+  BRAND_THEME_STORAGE_KEY,
+  LOCALE_STORAGE_KEY,
+  THEME_STORAGE_KEY
+} from "../../../store/slices/layout-slice";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SettingRow, SettingSection, ToggleSwitch } from "../SettingsPrimitives";
 
 export const ImportExportTab: React.FC = () => {
   const cwd = useDesktopStore((s) => s.cwd);
   const locale = useDesktopStore((s) => s.settings.appearance.locale);
-  const updateSettings = useDesktopStore((s) => s.updateSettings);
   const t = useT(locale);
 
   const [includeSessions, setIncludeSessions] = useState(false);
@@ -35,7 +40,7 @@ export const ImportExportTab: React.FC = () => {
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setStatusMessage({
         kind: "ok",
         text: t("prefs.io.exportSuccess")
@@ -79,7 +84,23 @@ export const ImportExportTab: React.FC = () => {
     setStatusMessage(null);
     try {
       const res = await getDesktopClient().settingsImport({ cwd, bundle: pendingBundle });
-      await updateSettings(res.importedSettings);
+      if (res.importedSettings) {
+        const resolved = applySettingsToDom(res.importedSettings);
+        try {
+          localStorage.setItem(THEME_STORAGE_KEY, res.importedSettings.appearance.theme);
+          localStorage.setItem(BRAND_THEME_STORAGE_KEY, resolved.brandTheme);
+          localStorage.setItem(LOCALE_STORAGE_KEY, res.importedSettings.appearance.locale);
+        } catch {
+          // catch-ok: localStorage 不可用或配额超限时忽略外观缓存写入
+        }
+        useDesktopStore.setState({
+          settings: res.importedSettings,
+          theme: resolved.theme,
+          brandTheme: resolved.brandTheme,
+          themePreference: res.importedSettings.appearance.theme,
+          locale: res.importedSettings.appearance.locale
+        });
+      }
       setPendingBundle(null);
       setPendingFileName("");
       setStatusMessage({
@@ -101,6 +122,12 @@ export const ImportExportTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {!cwd && (
+        <div className="rounded-xl border border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)] px-3.5 py-2.5 text-[12px] text-[var(--status-warn)]">
+          {t("prefs.io.noWorkspaceWarning")}
+        </div>
+      )}
+
       {statusMessage && (
         <div
           className={`rounded-xl border px-3.5 py-2.5 text-[12px] ${
@@ -129,9 +156,9 @@ export const ImportExportTab: React.FC = () => {
           control={
             <button
               type="button"
-              disabled={busy}
+              disabled={!cwd || busy}
               onClick={() => void handleExport()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Download className="h-3.5 w-3.5" />
               <span>{t("prefs.io.exportBtn")}</span>
@@ -152,12 +179,19 @@ export const ImportExportTab: React.FC = () => {
           }
           control={
             <div className="flex items-center gap-2">
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]">
+              <label
+                className={`inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] ${
+                  !cwd || busy
+                    ? "cursor-not-allowed opacity-50"
+                    : "cursor-pointer hover:border-[var(--accent-primary)]"
+                }`}
+              >
                 <Upload className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                 <span>{t("prefs.io.chooseFile")}</span>
                 <input
                   type="file"
                   accept=".json,application/json"
+                  disabled={!cwd || busy}
                   className="hidden"
                   onChange={(e) => void handlePickImportFile(e)}
                 />
@@ -165,9 +199,9 @@ export const ImportExportTab: React.FC = () => {
               {pendingBundle && (
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={!cwd || busy}
                   onClick={() => void handleConfirmImport()}
-                  className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
+                  className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {t("prefs.io.confirmApply")}
                 </button>

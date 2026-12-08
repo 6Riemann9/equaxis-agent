@@ -20,9 +20,9 @@ export const SshDegradedNativeCard: React.FC<{
   return (
     <div
       data-testid="ssh-degraded-native-card"
-      className="space-y-1 rounded-lg border border-amber-500/45 bg-amber-500/10 p-3 text-[11.5px]"
+      className="space-y-1 rounded-lg border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] p-3 text-[11.5px]"
     >
-      <div className="flex items-center gap-1.5 font-semibold text-amber-500">
+      <div className="flex items-center gap-1.5 font-semibold text-[var(--status-warn)]">
         <AlertTriangle className="h-4 w-4 shrink-0" />
         <span>{t("m18.ssh.degradedTitle")}</span>
       </div>
@@ -50,7 +50,7 @@ export const SshWorkspaceTelemetryGrid: React.FC<{
             <span>{t("m18.ssh.tunnelHealthTitle")}</span>
           </span>
           {status && status.tunnels.length > 0 && (
-            <span className={status.tunnelHealthy ? "text-emerald-500" : "text-amber-500"}>
+            <span className={status.tunnelHealthy ? "text-[var(--status-ok)]" : "text-[var(--status-warn)]"}>
               {status.tunnelHealthy ? t("m18.ssh.tunnelHealthy") : t("m18.ssh.tunnelUnhealthy")}
             </span>
           )}
@@ -67,7 +67,7 @@ export const SshWorkspaceTelemetryGrid: React.FC<{
                 <span>
                   {tun.channel}: {tun.localHost}:{tun.localPort} → :{tun.remotePort}
                 </span>
-                <span className={tun.healthy ? "text-emerald-500" : "text-[var(--status-danger)]"}>
+                <span className={tun.healthy ? "text-[var(--status-ok)]" : "text-[var(--status-danger)]"}>
                   {tun.latencyMs !== null
                     ? t("m18.ssh.latencyMs", { ms: tun.latencyMs })
                     : tun.status}
@@ -86,7 +86,7 @@ export const SshWorkspaceTelemetryGrid: React.FC<{
           </span>
           <span
             className={
-              status?.ptySync.available ? "text-emerald-500" : "text-[var(--text-muted)]"
+              status?.ptySync.available ? "text-[var(--status-ok)]" : "text-[var(--text-muted)]"
             }
           >
             {status?.ptySync.available
@@ -180,11 +180,12 @@ export const SshRemoteFileBrowserPanel: React.FC<{
               <button
                 key={entry.path}
                 type="button"
+                disabled={disabled}
                 onClick={() => {
                   onChangePath(entry.path);
                   void onBrowseFiles(entry.path);
                 }}
-                className="flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
                 <span className="truncate">{entry.name}/</span>

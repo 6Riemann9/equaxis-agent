@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -50,23 +50,46 @@ export const MarketplacePanel: React.FC<MarketplacePanelProps> = ({ initialCatal
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [reviews, setReviews] = useState<Record<string, MarketplaceReviewResult>>({});
+  const loadSeqRef = useRef(0);
+  const skipInitialFetchRef = useRef(Boolean(initialCatalog));
 
   const loadCatalog = useCallback(async () => {
     if (!cwd) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setErrorMsg(null);
     try {
-      setCatalog(await api.marketplaceCatalog({ cwd, query, kind: kindFilter }));
+      const next = await api.marketplaceCatalog({ cwd, query, kind: kindFilter });
+      if (loadSeqRef.current !== seq) return;
+      setCatalog(next);
     } catch (err) {
+      if (loadSeqRef.current !== seq) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [api, cwd, kindFilter, query]);
 
   useEffect(() => {
-    if (!initialCatalog) void loadCatalog();
-  }, [initialCatalog, loadCatalog]);
+    if (skipInitialFetchRef.current) {
+      skipInitialFetchRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void loadCatalog();
+    }, query ? 250 : 0);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [loadCatalog, query]);
+
+  useEffect(() => {
+    return () => {
+      loadSeqRef.current += 1;
+    };
+  }, []);
 
   const packages = useMemo(() => {
     const list = catalog?.packages ?? [];

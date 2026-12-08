@@ -208,6 +208,7 @@ export const enSettings = {
   "prefs.io.importTitle": "Import from Equaxis JSON bundle",
   "prefs.io.chooseFile": "Import...",
   "prefs.io.confirmApply": "Apply",
+  "prefs.io.noWorkspaceWarning": "Open a workspace project before exporting or importing settings",
 
   // SystemTab
   "sys.proxyUrlRequired": "Proxy URL is required in custom mode",
@@ -230,6 +231,8 @@ export const enSettings = {
   "sys.detachOnQuitDescOn": "Detach on exit without killing running Hub sessions; disable to terminate hosted sessions when quitting",
   "sys.detachOnQuitDescOff": "Requires Hub Daemon managed sessions above; direct mode still terminates local child processes on quit",
   "sys.storage": "Storage",
+  "sys.storageRequiresWorkspace": "Open a workspace project to inspect or clear local storage",
+  "sys.storageError": "Storage operation failed: {msg}",
   "sys.hide": "Hide",
   "sys.manage": "Manage",
   "sys.total": "Total",
@@ -273,6 +276,7 @@ export const enSettings = {
   "shortcuts.unbindShortcut": "Unbind shortcut",
   "shortcuts.resetToDefault": "Reset to {combo}",
   "shortcuts.builtinTitle": "Built-in local shortcuts",
+  "shortcuts.builtinPrefix": "Built-in shortcut",
 
   // SshRemoteTab
   "ssh.execEnvTitle": "Execution environment",
@@ -282,6 +286,10 @@ export const enSettings = {
 
   // DeveloperTab
   "dev.nextMessageNotice": "Saved. Active sessions will apply the new config on the next message.",
+  "dev.noWorkspaceError": "Open a workspace project before saving MCP servers",
+  "dev.emptyServerName": "Server name cannot be empty",
+  "dev.duplicateServerName": "Server \"{name}\" already exists; choose a unique name",
+  "dev.invalidJson": "Invalid configuration JSON: {msg}",
   "dev.addServer": "Add server",
   "dev.editConfigJson": "Edit config",
   "dev.serverNamePlaceholder": "Server name (e.g. github)",
@@ -411,5 +419,7 @@ export const enSettings = {
   "voiceTab.hintCustomOpen": "Custom fields open: click Save to apply; audio capped at 25MB, no plaintext keys stored",
   "voiceTab.hintAutoSave": "Dropdown selections auto-save; audio capped at 25MB, MIME-checked, no plaintext keys",
   "voiceTab.saved": "Saved",
-  "voiceTab.saveBtn": "Save voice STT"
+  "voiceTab.saveBtn": "Save voice STT",
+  "voiceTab.endpointRequired": "Enter a valid HTTPS or loopback endpoint URL before enabling cloud STT",
+  "voiceTab.binaryRequired": "Specify a Whisper CLI command or executable path before enabling Local Whisper"
 } as const satisfies Record<keyof typeof zhSettings, string>;
