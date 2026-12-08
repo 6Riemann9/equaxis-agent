@@ -125,7 +125,7 @@ function collectJsonlFilesBounded(rootDir: string, maxFiles: number): string[] {
           const stat = fs.statSync(full);
           candidates.push({ file: full, mtimeMs: stat.mtimeMs });
         } catch {
-          // catch-ok
+          // catch-ok: 忽略并发删除或无权限读取的单个 JSONL 文件
         }
       }
     }
@@ -287,7 +287,7 @@ export async function getUsageSummary(
       }
     }
   } catch {
-    // 遥测模块不可用时退回会话日志扫描
+    // catch-ok: 遥测模块不可用或读取失败时退回会话日志扫描
   }
 
   // 补充扫描 Pi 本地会话 JSONL（忽略已在遥测中聚合的 sessionId，避免双倍计算）
@@ -337,7 +337,7 @@ export async function getUsageSummary(
         }
       }
     } catch {
-      // 损坏或无权限的会话文件安全跳过
+      // catch-ok: 损坏或无权限读取的单个会话文件安全跳过
     }
   }
 
