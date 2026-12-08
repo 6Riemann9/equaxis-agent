@@ -2,6 +2,7 @@
 export const zhVmViews = {
   // ScheduledTasksView
   "vm.scheduled.missingFields": "请完整填写任务名称、Cron/间隔、目标仓库路径与执行 Prompt。",
+  "vm.scheduled.invalidSchedule": "Cron / 间隔格式无效：请使用标准 5 段式 Cron（如 0 9 * * 1-5）或合法间隔（如 every 30m / every 1h）。",
   "vm.scheduled.invalidBudget": "单次预算上限 (USD) 必须为非负有限数字。",
   "vm.scheduled.title": "定时任务",
   "vm.scheduled.refresh": "刷新",

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ScheduledTaskItem } from "../../shared/protocol.js";
+import { validateScheduleExpression } from "../../shared/schedule-validation.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import { atomicWriteJsonFile, readJsonObjectSafe } from "./shared.js";
 
@@ -564,6 +565,10 @@ export async function upsertScheduledTask(
     const prompt = String(input.prompt ?? "").trim();
     if (!name) throw new Error("Scheduled task name is required");
     if (!schedule) throw new Error("Scheduled task schedule is required");
+    const scheduleCheck = validateScheduleExpression(schedule);
+    if (!scheduleCheck.ok) {
+      throw new Error(scheduleCheck.error);
+    }
     if (!prompt) throw new Error("Scheduled task prompt is required");
 
     const maxBudgetUsd = parseValidatedMaxBudgetUsd(input.maxBudgetUsd);

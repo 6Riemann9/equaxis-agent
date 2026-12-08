@@ -610,3 +610,53 @@ test("真实 Git 隔离 Worktree Patch 采集截断与 DesktopRuntime.invokeRpc(
     /Unauthorized workspace/i
   );
 });
+
+test("schedule-validation 与 upsertScheduledTask 严格拦截非法 Cron 字符串并放行合法 5 段式 Cron 与间隔预设", async (t) => {
+  const validationOut = path.join(tmpBuildDir, "schedule-validation.mjs");
+  await build({
+    entryPoints: [path.join(desktopRoot, "src", "shared", "schedule-validation.ts")],
+    outfile: validationOut,
+    bundle: true,
+    platform: "neutral",
+    format: "esm",
+    target: "node22",
+    tsconfig: path.join(desktopRoot, "tsconfig.json"),
+    logLevel: "silent"
+  });
+  const sv = await import(pathToFileURL(validationOut).href);
+
+  for (const good of ["0 9 * * 1-5", "*/30 * * * *", "0 2 * * 0", "0 18 * * 7", "every 30m", "every 1h", "every 45s"]) {
+    assert.equal(sv.isValidScheduleExpression(good), true, `expected valid: ${good}`);
+  }
+  for (const bad of ["not-a-valid-cron", "", "* * *", "60 * * * *", "* 25 * * *", "* * 0 * *", "*/0 * * * *", "10-5 * * * *", "every 0m"]) {
+    assert.equal(sv.isValidScheduleExpression(bad), false, `expected invalid: ${bad}`);
+  }
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sched-cron-guard-"));
+  const workspaceDir = path.join(tempDir, "workspace");
+  const schedulesFile = path.join(tempDir, "desktop-schedules.json");
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const services = new EquaxisServices({ repoRoot });
+  await assert.rejects(
+    () =>
+      upsertScheduledTask(
+        {
+          cwd: workspaceDir,
+          task: {
+            id: "bad-cron",
+            name: "Bad Cron",
+            schedule: "not-a-valid-cron",
+            prompt: "Run",
+            cwd: workspaceDir,
+            isolatedWorktree: false,
+            enabled: true
+          }
+        },
+        services,
+        schedulesFile
+      ),
+    /Invalid schedule/i
+  );
+});
