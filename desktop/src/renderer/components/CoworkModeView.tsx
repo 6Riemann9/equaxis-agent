@@ -22,7 +22,7 @@ import { getDesktopClient } from "../lib/client";
 import { isAskUserApprovalItem } from "../lib/approval-display";
 import { translate, useT, type Locale } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
-import { EquaxisSelect } from "./ui/EquaxisSelect";
+import { CompanionTeamCard } from "./cowork/CompanionTeamCard";
 
 interface ResolvedLogItem {
   id: string;
@@ -58,10 +58,80 @@ function formatRelativeTime(iso: string | undefined, locale: Locale): string {
   return translate(locale, "vm.cowork.timeDayAgo", { n: diffDay });
 }
 
+const GIT_WORKTREE_UNAVAILABLE_RE =
+  /not a git repository|invalid reference:\s*HEAD|not a valid object name|has no commits yet|does not have any commits|unborn/i;
+
+/**
+ * 判断异常是否表示当前目录不支持 Git Worktree（非 Git 仓库或尚无任何提交）。
+ */
+export function isGitWorktreeUnavailableError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err ?? "");
+  return GIT_WORKTREE_UNAVAILABLE_RE.test(message);
+}
+
+/**
+ * 根据当前工作区路径与 Git 状态，计算 Cowork 启动参数是否可用及是否启用 Worktree 隔离。
+ */
+export function resolveCoworkLaunchOptions(params: {
+  cwd?: string | null;
+  gitStatus?: { isRepo?: boolean } | null;
+}): { canLaunch: boolean; useIsolatedWorktree: boolean } {
+  const trimmedCwd = String(params.cwd ?? "").trim();
+  if (!trimmedCwd) {
+    return { canLaunch: false, useIsolatedWorktree: false };
+  }
+  if (params.gitStatus && params.gitStatus.isRepo === false) {
+    return { canLaunch: true, useIsolatedWorktree: false };
+  }
+  return { canLaunch: true, useIsolatedWorktree: true };
+}
+
+/**
+ * 发起 Cowork 任务会话：显式绑定 `mode: "code"` 与 `cwd`，并在非 Git 或无提交仓库自动降级为当前工作区直连会话。
+ */
+export async function launchCoworkTask<T>(params: {
+  cwd: string;
+  gitStatus?: { isRepo?: boolean } | null;
+  createSession: (opts: {
+    mode: "code";
+    cwd: string;
+    isolatedWorktree: boolean;
+  }) => Promise<T | null>;
+}): Promise<{ session: T | null; isolated: boolean; fallbackUsed: boolean }> {
+  const trimmedCwd = String(params.cwd ?? "").trim();
+  const { canLaunch, useIsolatedWorktree } = resolveCoworkLaunchOptions({
+    cwd: trimmedCwd,
+    gitStatus: params.gitStatus
+  });
+  if (!canLaunch) {
+    return { session: null, isolated: false, fallbackUsed: false };
+  }
+
+  try {
+    const session = await params.createSession({
+      mode: "code",
+      cwd: trimmedCwd,
+      isolatedWorktree: useIsolatedWorktree
+    });
+    return { session, isolated: useIsolatedWorktree, fallbackUsed: false };
+  } catch (err) {
+    if (useIsolatedWorktree && isGitWorktreeUnavailableError(err)) {
+      const session = await params.createSession({
+        mode: "code",
+        cwd: trimmedCwd,
+        isolatedWorktree: false
+      });
+      return { session, isolated: false, fallbackUsed: true };
+    }
+    throw err;
+  }
+}
+
 export const CoworkModeView: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const cwd = useDesktopStore((s) => s.cwd);
   const bootstrap = useDesktopStore((s) => s.bootstrap);
+  const gitStatus = useDesktopStore((s) => s.gitStatus);
   const approvals = useDesktopStore((s) => s.approvals);
   const sessionApprovalRules = useDesktopStore((s) => s.sessionApprovalRules);
   const sessions = useDesktopStore((s) => s.sessions);
@@ -73,8 +143,11 @@ export const CoworkModeView: React.FC = () => {
   const refreshGovernance = useDesktopStore((s) => s.refreshGovernance);
   const refreshScheduled = useDesktopStore((s) => s.refreshScheduled);
   const refreshWorkspace = useDesktopStore((s) => s.refreshWorkspace);
+  const refreshGit = useDesktopStore((s) => s.refreshGit);
   const refreshCompanion = useDesktopStore((s) => s.refreshCompanion);
   const submitCompanionTask = useDesktopStore((s) => s.submitCompanionTask);
+  const startCompanionWorker = useDesktopStore((s) => s.startCompanionWorker);
+  const stopCompanionWorker = useDesktopStore((s) => s.stopCompanionWorker);
   const resolveApproval = useDesktopStore((s) => s.resolveApproval);
   const revokeSessionApprovalRule = useDesktopStore((s) => s.revokeSessionApprovalRule);
   const selectSession = useDesktopStore((s) => s.selectSession);
@@ -89,9 +162,6 @@ export const CoworkModeView: React.FC = () => {
   const [togglingTaskId, setTogglingTaskId] = useState<string | null>(null);
   const [resolvedLog, setResolvedLog] = useState<ResolvedLogItem[]>([]);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [selectedTeammate, setSelectedTeammate] = useState<string>("");
-  const [companionInstruction, setCompanionInstruction] = useState<string>("");
-  const [submittingTask, setSubmittingTask] = useState(false);
   const [creatingCowork, setCreatingCowork] = useState(false);
 
   useEffect(() => {
@@ -99,18 +169,10 @@ export const CoworkModeView: React.FC = () => {
     void refreshGovernance(cwd);
     void refreshScheduled(cwd);
     void refreshCompanion(cwd);
-  }, [cwd, refreshGovernance, refreshScheduled, refreshCompanion]);
-
-  useEffect(() => {
-    const names = companionOverview?.teammates.map((t) => t.name) ?? [];
-    if (names.length === 0) {
-      if (selectedTeammate) setSelectedTeammate("");
-      return;
+    if (!useDesktopStore.getState().gitStatus) {
+      void refreshGit(cwd);
     }
-    if (!selectedTeammate || !names.includes(selectedTeammate)) {
-      setSelectedTeammate(names[0]);
-    }
-  }, [companionOverview, selectedTeammate]);
+  }, [cwd, refreshGovernance, refreshScheduled, refreshCompanion, refreshGit]);
 
   const handleRefreshAll = async () => {
     if (!cwd || refreshing) return;
@@ -127,23 +189,6 @@ export const CoworkModeView: React.FC = () => {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setRefreshing(false);
-    }
-  };
-
-  const handleSubmitCompanionTask = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const teammate = selectedTeammate.trim();
-    const instruction = companionInstruction.trim();
-    if (!teammate || !instruction || submittingTask) return;
-    setSubmittingTask(true);
-    setActionError(null);
-    try {
-      await submitCompanionTask({ teammate, instruction });
-      setCompanionInstruction("");
-    } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmittingTask(false);
     }
   };
 
@@ -185,11 +230,23 @@ export const CoworkModeView: React.FC = () => {
 
   const handleLaunchIsolatedCowork = async () => {
     if (creatingCowork) return;
+    const targetCwd = String(cwd ?? "").trim();
+    if (!targetCwd) {
+      setActionError(t("vm.cowork.noWorkspaceError"));
+      return;
+    }
     setCreatingCowork(true);
     setActionError(null);
     try {
-      const created = await createSession({ isolatedWorktree: true });
-      if (created) {
+      const launched = await launchCoworkTask({
+        cwd: targetCwd,
+        gitStatus,
+        createSession
+      });
+      if (launched.fallbackUsed) {
+        void refreshGit(targetCwd);
+      }
+      if (launched.session) {
         setSidebarView("sessions");
         setTopMode("code");
       }
@@ -253,6 +310,8 @@ export const CoworkModeView: React.FC = () => {
     [approvals]
   );
 
+  const isNonGitRepo = gitStatus?.isRepo === false;
+
   return (
     <div className="h-full w-full overflow-y-auto bg-[var(--bg-canvas)] px-6 py-7">
       <div className="mx-auto max-w-6xl space-y-6">
@@ -278,11 +337,12 @@ export const CoworkModeView: React.FC = () => {
             <button
               type="button"
               disabled={creatingCowork}
+              title={isNonGitRepo ? t("vm.cowork.nonGitTaskHint") : undefined}
               onClick={() => void handleLaunchIsolatedCowork()}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               {creatingCowork ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
-              <span>{t("vm.cowork.newIsolatedTask")}</span>
+              <span>{t(isNonGitRepo ? "vm.cowork.newCoworkTask" : "vm.cowork.newIsolatedTask")}</span>
             </button>
             <button
               type="button"
@@ -415,7 +475,9 @@ export const CoworkModeView: React.FC = () => {
                 <div className="space-y-3">
                   {securityApprovals.map((item) => {
                     const busy = resolvingId === item.id;
-                    return (
+                    const isNonGitRepo = gitStatus?.isRepo === false;
+
+  return (
                       <div
                         key={item.id}
                         className="rounded-xl border border-[var(--accent-primary)]/35 bg-[var(--bg-elevated)] p-4 transition-colors"
@@ -666,159 +728,17 @@ export const CoworkModeView: React.FC = () => {
             </div>
 
             {/* Companion Store 真实队友、任务队列与通知流 */}
-            <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
-              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Users className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
-                  <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                    {t("vm.cowork.teammatesQueue")}
-                  </h2>
-                </div>
-                <span className="tabular-nums font-mono text-[11px] text-[var(--text-muted)]">
-                  {companionOverview?.available
-                    ? `${companionOverview.teammates.length} teammates · $${(
-                        companionOverview.budget?.teamSpendUsd ?? 0
-                      ).toFixed(3)}`
-                    : t("vm.cowork.inactive")}
-                </span>
-              </div>
-
-              {!companionOverview?.available || companionOverview.teammates.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-4 py-6 text-center text-[12px] text-[var(--text-muted)]">
-                  {t("vm.cowork.noTeammates")}
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {/* 队友档案 */}
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    {companionOverview.teammates.map((tm) => (
-                      <div
-                        key={tm.id}
-                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[13px] font-semibold text-[var(--text-primary)]">
-                            @{tm.name}
-                          </span>
-                          <span className="tabular-nums font-mono text-[10.5px] text-[var(--text-muted)]">
-                            ✓{tm.stats.completed} ✕{tm.stats.failed} · ${tm.stats.totalCostUsd.toFixed(3)}
-                          </span>
-                        </div>
-                        {tm.persona && (
-                          <p className="mt-1 line-clamp-2 text-[11.5px] text-[var(--text-secondary)]">
-                            {tm.persona}
-                          </p>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-
-                  {/* 直接向队友提交 FIFO 任务 */}
-                  <form
-                    onSubmit={(e) => void handleSubmitCompanionTask(e)}
-                    className="flex flex-wrap items-center gap-2 rounded-xl bg-[var(--bg-canvas)]/70 p-2.5 ring-1 ring-[var(--border-subtle)]/70"
-                  >
-                    <EquaxisSelect
-                      mono
-                      value={selectedTeammate}
-                      onChange={setSelectedTeammate}
-                      ariaLabel={t("vm.cowork.selectTeammateAria")}
-                      className="min-w-[144px]"
-                      options={companionOverview.teammates.map((tm) => ({
-                        value: tm.name,
-                        label: `@${tm.name}`
-                      }))}
-                    />
-                    <input
-                      value={companionInstruction}
-                      onChange={(e) => setCompanionInstruction(e.target.value)}
-                      placeholder={t("vm.cowork.instructionPlaceholder")}
-                      className="h-8 min-w-[200px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 text-[12.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
-                    />
-                    <button
-                      type="submit"
-                      disabled={submittingTask || !companionInstruction.trim()}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                    >
-                      {submittingTask ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Play className="h-3.5 w-3.5" />
-                      )}
-                      <span>{t("vm.cowork.dispatch")}</span>
-                    </button>
-                  </form>
-
-                  {/* 任务队列与 Feed */}
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                    <div className="space-y-1.5">
-                      <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                        {t("vm.cowork.taskQueue")} ({companionOverview.tasks.length})
-                      </div>
-                      {companionOverview.tasks.length === 0 ? (
-                        <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3 py-3 text-[11.5px] text-[var(--text-muted)]">
-                          {t("vm.cowork.noQueuedTasks")}
-                        </div>
-                      ) : (
-                        <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
-                          {companionOverview.tasks.slice(0, 12).map((task) => (
-                            <div
-                              key={task.id}
-                              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2.5 py-2 text-[11.5px]"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="font-mono text-[11px] text-[var(--accent-primary)]">
-                                  @{task.teammateName ?? task.teammateId}
-                                </span>
-                                <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                                  {task.status}
-                                </span>
-                              </div>
-                              <div className="mt-1 line-clamp-2 text-[var(--text-primary)]">
-                                {task.instruction}
-                              </div>
-                              {task.error && (
-                                <div className="mt-1 truncate font-mono text-[10.5px] text-[var(--status-danger)]">
-                                  {task.error}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
-                        {t("vm.cowork.notificationFeed")} ({companionOverview.feed.length})
-                      </div>
-                      {companionOverview.feed.length === 0 ? (
-                        <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3 py-3 text-[11.5px] text-[var(--text-muted)]">
-                          {t("vm.cowork.noFeedEvents")}
-                        </div>
-                      ) : (
-                        <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
-                          {companionOverview.feed.slice(0, 12).map((entry, idx) => (
-                            <div
-                              key={`${entry.at ?? entry.timestamp ?? idx}-${idx}`}
-                              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2.5 py-2 text-[11.5px]"
-                            >
-                              <div className="flex items-center justify-between gap-2 font-mono text-[10.5px] text-[var(--text-muted)]">
-                                <span>{entry.teammate ?? entry.from ?? entry.kind ?? "companion"}</span>
-                                <span>{formatRelativeTime(entry.at ?? entry.timestamp, locale)}</span>
-                              </div>
-                              <div className="mt-0.5 line-clamp-2 text-[var(--text-secondary)]">
-                                {String(entry.message ?? entry.text ?? JSON.stringify(entry))}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
+            <CompanionTeamCard
+              cwd={cwd}
+              locale={locale}
+              companionOverview={companionOverview}
+              formatRelativeTime={formatRelativeTime}
+              onRefreshCompanion={refreshCompanion}
+              onSubmitTask={submitCompanionTask}
+              onStartWorker={startCompanionWorker}
+              onStopWorker={stopCompanionWorker}
+              onError={setActionError}
+            />
           </section>
 
           {/* Right 5 cols: Background Sessions + Scheduled Daemons */}

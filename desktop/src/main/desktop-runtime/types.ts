@@ -15,6 +15,7 @@ import type {
   ScheduleExecutionResult
 } from "../schedule-runner.js";
 import type { TeleportService } from "../teleport-service.js";
+import type { CompanionWorkerManagerOptions } from "../companion-worker-manager.js";
 import type { StartupTracer } from "../startup-trace.js";
 import type { EvalBenchLiveRunner, ModelCompareRunner } from "../model-eval-service.js";
 import type { SshWorkspaceTransport } from "../ssh-workspace-manager.js";
@@ -71,6 +72,8 @@ export interface DesktopRuntimeOptions {
   sessionIndexSqliteLoader?: () => NodeSqliteModule | null;
   sessionIndexWorkerPath?: string;
   autoStartSessionIndexWatcher?: boolean;
+  autoStartCompanionWorker?: boolean;
+  companionWorkerOptions?: Partial<CompanionWorkerManagerOptions>;
   startupTracer?: StartupTracer;
   modelCompareRunner?: ModelCompareRunner;
   evalBenchLiveRunner?: EvalBenchLiveRunner;

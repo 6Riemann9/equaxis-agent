@@ -76,6 +76,15 @@ export interface CompanionBudgetSummary {
   }>;
 }
 
+export interface CompanionWorkerStatus {
+  running: boolean;
+  managed: boolean;
+  pid: number | null;
+  startedAt: string | null;
+  lastError: string | null;
+  logTail?: string;
+}
+
 export interface CompanionOverviewData {
   available: boolean;
   dir: string;
@@ -84,4 +93,5 @@ export interface CompanionOverviewData {
   feed: CompanionFeedEntry[];
   routines: CompanionRoutineSummary[];
   budget: CompanionBudgetSummary;
+  worker?: CompanionWorkerStatus;
 }

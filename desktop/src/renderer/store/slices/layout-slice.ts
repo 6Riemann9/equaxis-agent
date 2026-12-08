@@ -1,14 +1,15 @@
-import type {
-  BrandThemeId,
-  DesktopLayoutPresetsSettings,
-  DesktopSessionInfo,
-  DesktopSettings,
-  ThemePreference,
-  TopNavMode,
-  SidebarView,
-  TranscriptWidthOption,
-  VerbosityMode,
-  WorkspacePaneId
+import {
+  COWORK_ENABLED,
+  type BrandThemeId,
+  type DesktopLayoutPresetsSettings,
+  type DesktopSessionInfo,
+  type DesktopSettings,
+  type ThemePreference,
+  type TopNavMode,
+  type SidebarView,
+  type TranscriptWidthOption,
+  type VerbosityMode,
+  type WorkspacePaneId
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import type { Locale } from "../../lib/i18n";
@@ -435,7 +436,9 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
       });
     },
 
-    setSidebarView: (sidebarView: SidebarView) => {
+    setSidebarView: (requestedSidebarView: SidebarView) => {
+      const sidebarView: SidebarView =
+        !COWORK_ENABLED && requestedSidebarView === "cowork" ? "sessions" : requestedSidebarView;
       set((state) => {
         if (state.sidebarView === sidebarView) return state;
         const base = state.navHistory.slice(0, state.navHistoryIndex + 1);

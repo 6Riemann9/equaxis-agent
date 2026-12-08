@@ -524,6 +524,8 @@ export interface GovernanceSlice {
     instruction: string;
     priority?: number;
   }) => Promise<CompanionTaskSummary | null>;
+  startCompanionWorker: () => Promise<void>;
+  stopCompanionWorker: () => Promise<void>;
   searchMemory: (query: string) => Promise<void>;
   refreshScheduled: (targetCwd?: string) => Promise<void>;
   upsertScheduledTask: (task: Omit<ScheduledTaskItem, "source">) => Promise<void>;

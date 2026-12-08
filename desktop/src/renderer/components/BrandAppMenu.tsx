@@ -10,7 +10,7 @@ import {
   RefreshCw,
   Settings
 } from "lucide-react";
-import type { BrandThemeId } from "@shared/protocol";
+import { COWORK_ENABLED, type BrandThemeId } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { selectByLocale, useT } from "../lib/i18n";
@@ -37,7 +37,7 @@ const WORKSPACE_ROUTES: ReadonlyArray<{
 }> = [
   { id: "chat", zh: "对话", en: "Chat" },
   { id: "code", zh: "代码", en: "Code" },
-  { id: "cowork", zh: "Cowork", en: "Cowork" },
+  ...(COWORK_ENABLED ? [{ id: "cowork" as const, zh: "Cowork", en: "Cowork" }] : []),
   { id: "scheduled", zh: "定时", en: "Sched" },
   { id: "customize", zh: "扩展", en: "Ext" }
 ];
@@ -95,7 +95,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
   }, [open]);
 
   const activeRoute =
-    sidebarView === "cowork" || sidebarView === "scheduled" || sidebarView === "customize"
+    (COWORK_ENABLED && sidebarView === "cowork") || sidebarView === "scheduled" || sidebarView === "customize"
       ? sidebarView
       : topMode;
   const version = updateStatus?.currentVersion || bootstrap?.equaxisVersion || "1.5.0";
@@ -210,7 +210,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
             <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
               {t("brandMenu.workspace")}
             </div>
-            <div className="grid grid-cols-5 gap-1">
+            <div className={`grid gap-1 ${COWORK_ENABLED ? "grid-cols-5" : "grid-cols-4"}`}>
               {WORKSPACE_ROUTES.map((item) => {
                 const active = activeRoute === item.id;
                 return (

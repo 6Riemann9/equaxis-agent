@@ -2,7 +2,7 @@ import React, { Suspense, useEffect, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, RefreshCw, X } from "lucide-react";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcuts";
-import type { WorkspaceTrustStatus } from "@shared/protocol";
+import { COWORK_ENABLED, type WorkspaceTrustStatus } from "@shared/protocol";
 import { getDesktopClient } from "./lib/client";
 import { normalizeProjectPathKey } from "./lib/layout-presets";
 import {
@@ -87,7 +87,7 @@ export const App: React.FC = () => {
 
   // 依据主视图路由索引变化方向计算 120fps 合成入场位移方向
   const routeKey: RouteKey =
-    sidebarView === "cowork"
+    COWORK_ENABLED && sidebarView === "cowork"
       ? "cowork"
       : sidebarView === "scheduled"
         ? "scheduled"
@@ -404,7 +404,7 @@ export const App: React.FC = () => {
   const openSidebarWidth = Math.min(sidebarWidth, maxAllowedSidebar);
 
   const renderMainRoute = () => {
-    if (sidebarView === "cowork") {
+    if (COWORK_ENABLED && sidebarView === "cowork") {
       return <CoworkModeView />;
     }
     if (sidebarView === "scheduled") {

@@ -7,12 +7,13 @@ import {
   Notification, powerSaveBlocker, protocol, session, shell, Tray
 } from "electron";
 import { resolveNetworkProfilePolicy } from "../shared/network-profile.js";
-import type {
-  BackgroundApprovalItem,
-  BackgroundTasksSnapshot,
-  BrandThemeId,
-  DesktopAppAction,
-  DesktopSettings
+import {
+  COWORK_ENABLED,
+  type BackgroundApprovalItem,
+  type BackgroundTasksSnapshot,
+  type BrandThemeId,
+  type DesktopAppAction,
+  type DesktopSettings
 } from "../shared/protocol.js";
 import { DESKTOP_RPC_METHODS } from "../shared/rpc/registry.js";
 import { createAppIcon, createTrayIcon, resolveAppIconFilePath, resolveNotificationIconPath } from "./app-icons.js";
@@ -1000,6 +1001,7 @@ export async function bootstrapElectronApp(): Promise<void> {
     desktopRoot,
     startupTracer: defaultStartupTracer,
     autoStartSessionIndexWatcher: true,
+    autoStartCompanionWorker: COWORK_ENABLED,
     updaterInstallDeps: { onQuitApp: () => quitLifecycle.onTrayQuit() },
     onSettingsChanged: (nextSettings) => { applySystemSettings(nextSettings); },
     isWindowFocused: () => windowManager.isAnyFocused(),

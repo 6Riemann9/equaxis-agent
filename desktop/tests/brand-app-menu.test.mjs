@@ -161,7 +161,6 @@ test("BrandAppMenu 默认收起并在展开态完整渲染状态抬头、视图�
     "brand-menu-command-palette",
     "brand-menu-route-chat",
     "brand-menu-route-code",
-    "brand-menu-route-cowork",
     "brand-menu-route-scheduled",
     "brand-menu-route-customize",
     "brand-menu-theme-obsidian",
@@ -177,6 +176,7 @@ test("BrandAppMenu 默认收起并在展开态完整渲染状态抬头、视图�
   ]) {
     assert.ok(openHtml.includes(`data-testid="${testId}"`), `缺少 data-testid="${testId}"`);
   }
+  assert.equal(openHtml.includes('data-testid="brand-menu-route-cowork"'), false);
 
   assert.ok(openHtml.includes("Equaxis Desktop"));
   assert.ok(openHtml.includes("v1.5.0"));

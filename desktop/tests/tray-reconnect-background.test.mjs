@@ -1013,7 +1013,8 @@ test("buildTrayMenuTemplate 与 createDesktopTrayMenuHandlers 支持版本头、
   // 验证工作视图子菜单与偏好 checkbox 开关
   const routeMenu = template.find((item) => item.label === "切换工作视图");
   assert.equal(routeMenu?.type, "submenu");
-  assert.equal(routeMenu?.submenu?.length, 5);
+  assert.equal(routeMenu?.submenu?.length, 4);
+  assert.equal(routeMenu?.submenu?.some((item) => item.label?.includes("Cowork")), false);
   routeMenu.submenu.find((item) => item.label.includes("Code"))?.click?.();
 
   const prefMenu = template.find((item) => item.label === "偏好与系统");
@@ -1162,7 +1163,7 @@ test("M15-8: tray-controller 完整支持 zh/en 双语 Tooltip、菜单、后台
   const enViewMenu = enTpl.find((item) => item.label === "Switch View");
   assert.deepEqual(
     enViewMenu?.submenu?.map((item) => item.label),
-    ["Chat", "Code Workbench", "Cowork", "Scheduled Tasks", "Customize & Governance"]
+    ["Chat", "Code Workbench", "Scheduled Tasks", "Customize & Governance"]
   );
   const enPrefMenu = enTpl.find((item) => item.label === "Preferences & System");
   assert.deepEqual(
