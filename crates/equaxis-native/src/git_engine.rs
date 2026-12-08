@@ -1,8 +1,11 @@
+pub use crate::git_diff_parser::parse_unified_diff;
+use crate::git_diff_parser::{
+    build_untracked_diff_file, count_untracked_file_lines, extract_single_hunk_patch,
+};
 use crate::path_guard;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -15,7 +18,6 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const MAX_UNTRACKED_DIFF_FILES: usize = 50;
-const MAX_UNTRACKED_DIFF_BYTES: usize = 512 * 1024;
 const MAX_GIT_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DIFF_FILES: usize = 500;
 const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(20);
@@ -102,6 +104,7 @@ pub struct GitDiffResult {
     pub added: usize,
     pub removed: usize,
     pub elapsed_ms: f64,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
@@ -184,47 +187,51 @@ fn build_git_command(cwd: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-fn read_pipe_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len() < max_bytes {
-                    let take = n.min(max_bytes - out.len());
-                    out.extend_from_slice(&chunk[..take]);
-                } else {
-                    // 已达到内存安全上限，停止继续读取避免 OOM
-                    break;
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    out
+struct GitOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {
+fn run_git_exec(
+    cwd: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    max_stdout_bytes: usize,
+) -> Result<GitOutput, String> {
     let mut cmd = build_git_command(cwd, args);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn git {:?}: {}", args, e))?;
 
+    let in_handle = stdin_bytes.map(|data| {
+        let pipe = child.stdin.take();
+        let payload = data.to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            if let Some(mut w) = pipe {
+                let _ = w.write_all(&payload);
+                let _ = w.flush();
+            }
+        })
+    });
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-
     let out_handle = std::thread::spawn(move || match stdout_pipe {
-        Some(r) => read_pipe_bounded(r, MAX_GIT_OUTPUT_BYTES),
-        None => Vec::new(),
+        Some(r) => path_guard::read_pipe_bounded_flagged(r, max_stdout_bytes),
+        None => (Vec::new(), false),
     });
     let err_handle = std::thread::spawn(move || match stderr_pipe {
-        Some(r) => read_pipe_bounded(r, 256 * 1024),
+        Some(r) => path_guard::read_pipe_bounded_flagged(r, 256 * 1024).0,
         None => Vec::new(),
     });
 
@@ -238,6 +245,9 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {
                     let _ = child
                         .wait()
                         .map_err(|e| format!("git {:?} timed out: {}", args, e))?;
+                    if let Some(h) = in_handle {
+                        let _ = h.join();
+                    }
                     let _ = out_handle.join();
                     let _ = err_handle.join();
                     return Err(format!(
@@ -250,6 +260,9 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = in_handle {
+                    let _ = h.join();
+                }
                 let _ = out_handle.join();
                 let _ = err_handle.join();
                 return Err(format!("Failed waiting for git {:?}: {}", args, e));
@@ -257,12 +270,25 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {
         }
     };
 
-    let stdout = out_handle.join().unwrap_or_default();
+    if let Some(h) = in_handle {
+        let _ = h.join();
+    }
+    let (stdout, stdout_truncated) = out_handle.join().unwrap_or((Vec::new(), false));
     let stderr = err_handle.join().unwrap_or_default();
-    Ok(Output {
+    Ok(GitOutput {
         status,
         stdout,
         stderr,
+        stdout_truncated,
+    })
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Result<Output, String> {
+    let out = run_git_exec(cwd, args, None, MAX_GIT_OUTPUT_BYTES)?;
+    Ok(Output {
+        status: out.status,
+        stdout: out.stdout,
+        stderr: out.stderr,
     })
 }
 
@@ -278,74 +304,11 @@ fn run_git_checked(cwd: &Path, args: &[&str]) -> Result<Output, String> {
 }
 
 fn run_git_with_stdin(cwd: &Path, args: &[&str], input: &[u8]) -> Result<Output, String> {
-    let mut cmd = build_git_command(cwd, args);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn git {:?}: {}", args, e))?;
-
-    let stdin_pipe = child.stdin.take();
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let payload = input.to_vec();
-    let in_handle = std::thread::spawn(move || {
-        use std::io::Write as _;
-        if let Some(mut w) = stdin_pipe {
-            let _ = w.write_all(&payload);
-            let _ = w.flush();
-        }
-    });
-    let out_handle = std::thread::spawn(move || match stdout_pipe {
-        Some(r) => read_pipe_bounded(r, MAX_GIT_OUTPUT_BYTES),
-        None => Vec::new(),
-    });
-    let err_handle = std::thread::spawn(move || match stderr_pipe {
-        Some(r) => read_pipe_bounded(r, 256 * 1024),
-        None => Vec::new(),
-    });
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if start.elapsed() >= GIT_CMD_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child
-                        .wait()
-                        .map_err(|e| format!("git {:?} timed out: {}", args, e))?;
-                    let _ = in_handle.join();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return Err(format!(
-                        "git {:?} timed out after {:?}",
-                        args, GIT_CMD_TIMEOUT
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = in_handle.join();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return Err(format!("Failed waiting for git {:?}: {}", args, e));
-            }
-        }
-    };
-
-    let _ = in_handle.join();
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    let out = run_git_exec(cwd, args, Some(input), MAX_GIT_OUTPUT_BYTES)?;
     Ok(Output {
-        status,
-        stdout,
-        stderr,
+        status: out.status,
+        stdout: out.stdout,
+        stderr: out.stderr,
     })
 }
 
@@ -403,42 +366,6 @@ fn parse_numstat_z(stdout: &[u8]) -> HashMap<String, (usize, usize)> {
         }
     }
     map
-}
-
-fn count_untracked_file_lines(repo_root: &Path, rel_path: &str) -> usize {
-    let Ok(safe_path) = path_guard::resolve_sandboxed_existing_path(repo_root, rel_path) else {
-        return 0;
-    };
-    let Ok(meta) = fs::metadata(&safe_path) else {
-        return 0;
-    };
-    if !meta.is_file() || meta.len() > MAX_UNTRACKED_DIFF_BYTES as u64 {
-        return 0;
-    }
-    let Ok(mut file) = File::open(&safe_path) else {
-        return 0;
-    };
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    if file
-        .by_ref()
-        .take((MAX_UNTRACKED_DIFF_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return 0;
-    }
-    let probe = buf.len().min(8192);
-    if buf[..probe].contains(&0) {
-        return 0;
-    }
-    let Ok(text) = std::str::from_utf8(&buf) else {
-        return 0;
-    };
-    if text.is_empty() {
-        0
-    } else {
-        text.lines().count()
-    }
 }
 
 fn porcelain_xy_to_status(xy: &str) -> String {
@@ -669,339 +596,57 @@ pub fn git_status(params: GitCwdParams) -> Result<GitStatusResult, String> {
     })
 }
 
-fn parse_hunk_range_part(token: &str, prefix: char) -> Option<(usize, usize)> {
-    let rest = token.strip_prefix(prefix)?;
-    if let Some((start_s, count_s)) = rest.split_once(',') {
-        let start = start_s.parse::<usize>().ok()?;
-        let count = count_s.parse::<usize>().ok()?;
-        Some((start, count))
+struct ResolvedGitPaths {
+    repo_root: PathBuf,
+    repo_rel_slash: String,
+    safe_leaf_path: PathBuf,
+}
+
+fn is_git_tracked_or_head(repo_root: &Path, repo_rel_slash: &str) -> bool {
+    let head_spec = format!("HEAD:{}", repo_rel_slash);
+    run_git(repo_root, &["cat-file", "-e", &head_spec])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+        || run_git(
+            repo_root,
+            &["ls-files", "--error-unmatch", "--", repo_rel_slash],
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn resolve_git_target_paths(
+    canon_cwd: &Path,
+    raw_file_path: &str,
+) -> Result<ResolvedGitPaths, String> {
+    let clean_rel = path_guard::validate_non_empty_rel_path(raw_file_path)?;
+    let rel_slash = path_guard::normalize_rel_slashes(&clean_rel);
+    let repo_root = git_toplevel(canon_cwd).unwrap_or_else(|| canon_cwd.to_path_buf());
+    let ws_prefix = path_guard::relative_path_within_root(&repo_root, canon_cwd)
+        .map(|p| path_guard::normalize_rel_slashes(&p))
+        .filter(|s| !s.is_empty());
+
+    let (cwd_rel_slash, repo_rel_slash) = if let Some(ref prefix) = ws_prefix {
+        if let Some(stripped) = path_guard::strip_workspace_prefix(&rel_slash, prefix) {
+            let cwd_has_stripped = fs::symlink_metadata(canon_cwd.join(stripped)).is_ok();
+            let cwd_has_raw = fs::symlink_metadata(canon_cwd.join(&rel_slash)).is_ok();
+            if cwd_has_stripped || !cwd_has_raw || is_git_tracked_or_head(&repo_root, &rel_slash) {
+                (stripped.to_string(), rel_slash)
+            } else {
+                (rel_slash.clone(), format!("{}/{}", prefix, rel_slash))
+            }
+        } else {
+            (rel_slash.clone(), format!("{}/{}", prefix, rel_slash))
+        }
     } else {
-        let start = rest.parse::<usize>().ok()?;
-        Some((start, 1))
-    }
-}
+        (rel_slash.clone(), rel_slash)
+    };
 
-fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
-    let inner = line.strip_prefix("@@ ")?;
-    let end_idx = inner.find(" @@")?;
-    let range_str = &inner[..end_idx];
-    let mut parts = range_str.split_whitespace();
-    let old_tok = parts.next()?;
-    let new_tok = parts.next()?;
-    let (old_start, old_lines) = parse_hunk_range_part(old_tok, '-')?;
-    let (new_start, new_lines) = parse_hunk_range_part(new_tok, '+')?;
-    Some((old_start, old_lines, new_start, new_lines))
-}
-
-fn parse_diff_git_fallback_path(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("diff --git ")?;
-    let rest = rest.strip_prefix("a/")?;
-    // Prefer exact midpoint match when a/X and b/X are identical.
-    for (idx, _) in rest.match_indices(" b/") {
-        let left = &rest[..idx];
-        let right = &rest[idx + 3..];
-        if left == right {
-            return Some(right.to_string());
-        }
-    }
-    rest.rsplit_once(" b/").map(|(_, r)| r.to_string())
-}
-
-struct DiffFileBuilder {
-    path: String,
-    old_path: Option<String>,
-    status: &'static str,
-    added: usize,
-    removed: usize,
-    binary: bool,
-    hunks: Vec<GitDiffHunk>,
-    current_hunk: Option<HunkBuilder>,
-}
-
-struct HunkBuilder {
-    header: String,
-    old_start: usize,
-    old_lines: usize,
-    new_start: usize,
-    new_lines: usize,
-    old_cursor: usize,
-    new_cursor: usize,
-    lines: Vec<GitDiffLine>,
-}
-
-impl DiffFileBuilder {
-    fn new(fallback_path: String) -> Self {
-        Self {
-            path: fallback_path,
-            old_path: None,
-            status: "modified",
-            added: 0,
-            removed: 0,
-            binary: false,
-            hunks: Vec::new(),
-            current_hunk: None,
-        }
-    }
-
-    fn flush_hunk(&mut self) {
-        if let Some(hb) = self.current_hunk.take() {
-            self.hunks.push(GitDiffHunk {
-                header: hb.header,
-                old_start: hb.old_start,
-                old_lines: hb.old_lines,
-                new_start: hb.new_start,
-                new_lines: hb.new_lines,
-                lines: hb.lines,
-            });
-        }
-    }
-
-    fn finish(mut self) -> GitDiffFile {
-        self.flush_hunk();
-        GitDiffFile {
-            path: self.path,
-            old_path: self.old_path,
-            status: self.status,
-            added: self.added,
-            removed: self.removed,
-            binary: self.binary,
-            hunks: self.hunks,
-        }
-    }
-}
-
-/// Parse unified `git diff` output into structured `GitDiffFile` -> `GitDiffHunk` -> `GitDiffLine`.
-pub fn parse_unified_diff(diff_text: &str) -> Vec<GitDiffFile> {
-    let mut files: Vec<GitDiffFile> = Vec::new();
-    let mut current: Option<DiffFileBuilder> = None;
-
-    for raw_line in diff_text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-
-        if line.starts_with("diff --git ") {
-            if let Some(prev) = current.take() {
-                files.push(prev.finish());
-            }
-            let fallback = parse_diff_git_fallback_path(line).unwrap_or_default();
-            current = Some(DiffFileBuilder::new(fallback));
-            continue;
-        }
-
-        let Some(ref mut file) = current else {
-            continue;
-        };
-
-        if let Some(hb) = file.current_hunk.as_mut() {
-            if line.starts_with("@@ ") {
-                // Start of next hunk
-            } else if let Some(rest) = line.strip_prefix('+') {
-                let new_line = hb.new_cursor;
-                hb.new_cursor += 1;
-                file.added += 1;
-                hb.lines.push(GitDiffLine {
-                    line_type: "add",
-                    old_line: None,
-                    new_line: Some(new_line),
-                    content: rest.to_string(),
-                });
-                continue;
-            } else if let Some(rest) = line.strip_prefix('-') {
-                let old_line = hb.old_cursor;
-                hb.old_cursor += 1;
-                file.removed += 1;
-                hb.lines.push(GitDiffLine {
-                    line_type: "del",
-                    old_line: Some(old_line),
-                    new_line: None,
-                    content: rest.to_string(),
-                });
-                continue;
-            } else if let Some(rest) = line.strip_prefix(' ') {
-                let old_line = hb.old_cursor;
-                let new_line = hb.new_cursor;
-                hb.old_cursor += 1;
-                hb.new_cursor += 1;
-                hb.lines.push(GitDiffLine {
-                    line_type: "context",
-                    old_line: Some(old_line),
-                    new_line: Some(new_line),
-                    content: rest.to_string(),
-                });
-                continue;
-            } else if line.starts_with('\\') {
-                // `\ No newline at end of file` — metadata marker, does not consume line numbers.
-                continue;
-            } else if line.is_empty() {
-                let old_consumed = hb.old_cursor.saturating_sub(hb.old_start);
-                let new_consumed = hb.new_cursor.saturating_sub(hb.new_start);
-                if old_consumed < hb.old_lines && new_consumed < hb.new_lines {
-                    let old_line = hb.old_cursor;
-                    let new_line = hb.new_cursor;
-                    hb.old_cursor += 1;
-                    hb.new_cursor += 1;
-                    hb.lines.push(GitDiffLine {
-                        line_type: "context",
-                        old_line: Some(old_line),
-                        new_line: Some(new_line),
-                        content: String::new(),
-                    });
-                    continue;
-                }
-            }
-        }
-
-        if let Some((old_start, old_lines, new_start, new_lines)) = parse_hunk_header(line) {
-            file.flush_hunk();
-            file.current_hunk = Some(HunkBuilder {
-                header: line.to_string(),
-                old_start,
-                old_lines,
-                new_start,
-                new_lines,
-                old_cursor: old_start,
-                new_cursor: new_start,
-                lines: Vec::new(),
-            });
-        } else if line.starts_with("new file mode ") {
-            file.status = "added";
-        } else if line.starts_with("deleted file mode ") {
-            file.status = "deleted";
-        } else if let Some(old) = line.strip_prefix("rename from ") {
-            file.status = "renamed";
-            file.old_path = Some(old.to_string());
-        } else if let Some(new_p) = line.strip_prefix("rename to ") {
-            file.status = "renamed";
-            file.path = new_p.to_string();
-        } else if let Some(old_p) = line.strip_prefix("--- ") {
-            let trimmed_old = old_p.trim_end_matches('\t');
-            if trimmed_old == "/dev/null" {
-                file.status = "added";
-            } else if let Some(stripped) = trimmed_old.strip_prefix("a/") {
-                if file.status == "renamed" && file.old_path.is_none() {
-                    file.old_path = Some(stripped.to_string());
-                } else if file.path.is_empty() {
-                    file.path = stripped.to_string();
-                }
-            }
-        } else if let Some(new_p) = line.strip_prefix("+++ ") {
-            let trimmed_new = new_p.trim_end_matches('\t');
-            if trimmed_new == "/dev/null" {
-                file.status = "deleted";
-            } else if let Some(stripped) = trimmed_new.strip_prefix("b/") {
-                file.path = stripped.to_string();
-            }
-        } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
-            file.binary = true;
-            let body = line
-                .strip_prefix("Binary files ")
-                .and_then(|s| s.strip_suffix(" differ"))
-                .unwrap_or("");
-            if let Some((left, right)) = body.split_once(" and ") {
-                if left == "/dev/null" {
-                    file.status = "added";
-                }
-                if right == "/dev/null" {
-                    file.status = "deleted";
-                    if let Some(lp) = left.strip_prefix("a/") {
-                        file.path = lp.to_string();
-                    }
-                } else if let Some(rp) = right.strip_prefix("b/") {
-                    file.path = rp.to_string();
-                }
-            }
-        } else if line == "GIT binary patch" {
-            file.binary = true;
-        }
-    }
-
-    if let Some(last) = current.take() {
-        files.push(last.finish());
-    }
-
-    files
-}
-
-fn build_untracked_diff_file(repo_root: &Path, rel_path: &str) -> Option<GitDiffFile> {
-    let safe_path = path_guard::resolve_sandboxed_existing_path(repo_root, rel_path).ok()?;
-    let meta = fs::metadata(&safe_path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-
-    if meta.len() > MAX_UNTRACKED_DIFF_BYTES as u64 {
-        return Some(GitDiffFile {
-            path: rel_path.to_string(),
-            old_path: None,
-            status: "added",
-            added: 0,
-            removed: 0,
-            binary: true,
-            hunks: Vec::new(),
-        });
-    }
-
-    let mut file = File::open(&safe_path).ok()?;
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.by_ref()
-        .take((MAX_UNTRACKED_DIFF_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
-
-    let probe = buf.len().min(8192);
-    let is_binary = buf[..probe].contains(&0) || std::str::from_utf8(&buf).is_err();
-    if is_binary {
-        return Some(GitDiffFile {
-            path: rel_path.to_string(),
-            old_path: None,
-            status: "added",
-            added: 0,
-            removed: 0,
-            binary: true,
-            hunks: Vec::new(),
-        });
-    }
-
-    let text = String::from_utf8(buf).ok()?;
-    let raw_lines: Vec<&str> = text.lines().collect();
-    if raw_lines.is_empty() {
-        return Some(GitDiffFile {
-            path: rel_path.to_string(),
-            old_path: None,
-            status: "added",
-            added: 0,
-            removed: 0,
-            binary: false,
-            hunks: Vec::new(),
-        });
-    }
-
-    let count = raw_lines.len();
-    let lines = raw_lines
-        .into_iter()
-        .enumerate()
-        .map(|(idx, line)| GitDiffLine {
-            line_type: "add",
-            old_line: None,
-            new_line: Some(idx + 1),
-            content: line.trim_end_matches('\r').to_string(),
-        })
-        .collect();
-
-    Some(GitDiffFile {
-        path: rel_path.to_string(),
-        old_path: None,
-        status: "added",
-        added: count,
-        removed: 0,
-        binary: false,
-        hunks: vec![GitDiffHunk {
-            header: format!("@@ -0,0 +1,{} @@", count),
-            old_start: 0,
-            old_lines: 0,
-            new_start: 1,
-            new_lines: count,
-            lines,
-        }],
+    let safe_leaf_path = path_guard::resolve_sandboxed_leaf_no_follow(canon_cwd, &cwd_rel_slash)?;
+    Ok(ResolvedGitPaths {
+        repo_root,
+        repo_rel_slash,
+        safe_leaf_path,
     })
 }
 
@@ -1009,15 +654,17 @@ fn build_untracked_diff_file(repo_root: &Path, rel_path: &str) -> Option<GitDiff
 pub fn git_diff(params: GitDiffParams) -> Result<GitDiffResult, String> {
     let start = Instant::now();
     let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
-
-    let safe_file_spec = if let Some(ref fp) = params.file_path {
-        let rel = path_guard::validate_non_empty_rel_path(fp)?;
-        Some(path_guard::normalize_rel_slashes(&rel))
-    } else {
-        None
+    let target = match params.file_path {
+        Some(ref fp) => Some(resolve_git_target_paths(&canon_cwd, fp)?),
+        None => None,
     };
+    let git_dir = target
+        .as_ref()
+        .map(|t| t.repo_root.as_path())
+        .unwrap_or(&canon_cwd);
+    let safe_file_spec = target.as_ref().map(|t| t.repo_rel_slash.as_str());
 
-    let has_head = run_git(&canon_cwd, &["rev-parse", "--verify", "--quiet", "HEAD"])
+    let has_head = run_git(git_dir, &["rev-parse", "--verify", "--quiet", "HEAD"])
         .map(|o| o.status.success())
         .unwrap_or(false);
 
@@ -1025,22 +672,15 @@ pub fn git_diff(params: GitDiffParams) -> Result<GitDiffResult, String> {
     match params.staged {
         Some(true) => args.push("--cached"),
         Some(false) => {}
-        None => {
-            if has_head {
-                args.push("HEAD");
-            } else {
-                args.push("--cached");
-            }
-        }
+        None => args.push(if has_head { "HEAD" } else { "--cached" }),
     }
-
-    if let Some(ref fp) = safe_file_spec {
+    if let Some(fp) = safe_file_spec {
         args.push("--");
-        args.push(fp.as_str());
+        args.push(fp);
     }
 
-    let diff_out = run_git(&canon_cwd, &args)?;
-    if !diff_out.status.success() {
+    let diff_out = run_git_exec(git_dir, &args, None, MAX_GIT_OUTPUT_BYTES)?;
+    if !diff_out.stdout_truncated && !diff_out.status.success() {
         let stderr = String::from_utf8_lossy(&diff_out.stderr).to_lowercase();
         if stderr.contains("not a git repository") {
             return Ok(GitDiffResult {
@@ -1049,6 +689,7 @@ pub fn git_diff(params: GitDiffParams) -> Result<GitDiffResult, String> {
                 added: 0,
                 removed: 0,
                 elapsed_ms: elapsed_ms_rounded(start),
+                truncated: false,
             });
         }
         return Err(format!(
@@ -1057,21 +698,40 @@ pub fn git_diff(params: GitDiffParams) -> Result<GitDiffResult, String> {
         ));
     }
 
-    let diff_text = String::from_utf8_lossy(&diff_out.stdout);
+    let raw_bytes = if diff_out.stdout_truncated {
+        match diff_out.stdout.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => &diff_out.stdout[..=pos],
+            None => &diff_out.stdout[..],
+        }
+    } else {
+        &diff_out.stdout[..]
+    };
+    let diff_text = String::from_utf8_lossy(raw_bytes);
     let mut files = parse_unified_diff(&diff_text);
+    let mut truncated = diff_out.stdout_truncated;
     if files.len() > MAX_DIFF_FILES {
         files.truncate(MAX_DIFF_FILES);
+        truncated = true;
     }
 
     // Include untracked files when not strictly requesting staged-only diff.
     if params.staged != Some(true) {
-        let repo_root = git_toplevel(&canon_cwd).unwrap_or_else(|| canon_cwd.clone());
-        let mut ls_args = vec!["ls-files", "--others", "--exclude-standard", "-z"];
-        if let Some(ref fp) = safe_file_spec {
+        let repo_root = target
+            .as_ref()
+            .map(|t| t.repo_root.clone())
+            .unwrap_or_else(|| git_toplevel(&canon_cwd).unwrap_or_else(|| canon_cwd.clone()));
+        let mut ls_args = vec![
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--full-name",
+            "-z",
+        ];
+        if let Some(fp) = safe_file_spec {
             ls_args.push("--");
-            ls_args.push(fp.as_str());
+            ls_args.push(fp);
         }
-        if let Ok(untracked_out) = run_git(&canon_cwd, &ls_args) {
+        if let Ok(untracked_out) = run_git(git_dir, &ls_args) {
             if untracked_out.status.success() {
                 let mut seen: std::collections::HashSet<String> =
                     files.iter().map(|f| f.path.clone()).collect();
@@ -1105,6 +765,7 @@ pub fn git_diff(params: GitDiffParams) -> Result<GitDiffResult, String> {
         added,
         removed,
         elapsed_ms: elapsed_ms_rounded(start),
+        truncated,
     })
 }
 
@@ -1402,122 +1063,58 @@ pub fn git_worktree_remove(params: GitWorktreeRemoveParams) -> Result<OkResult, 
 /// Discard uncommitted changes for a file inside the repository sandbox.
 pub fn git_discard(params: GitDiscardParams) -> Result<OkResult, String> {
     let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
-    let clean_rel = path_guard::validate_non_empty_rel_path(&params.file_path)?;
-    let rel_slash = path_guard::normalize_rel_slashes(&clean_rel);
+    let resolved = resolve_git_target_paths(&canon_cwd, &params.file_path)?;
 
-    // Ensure the target path (even if missing/deleted in working tree) stays inside sandbox.
-    let safe_target = path_guard::resolve_sandboxed_path_allow_missing(&canon_cwd, &rel_slash)?;
-
-    let head_spec = format!("HEAD:{}", rel_slash);
-    let in_head = run_git(&canon_cwd, &["cat-file", "-e", &head_spec])
+    let head_spec = format!("HEAD:{}", resolved.repo_rel_slash);
+    let in_head = run_git(&resolved.repo_root, &["cat-file", "-e", &head_spec])
         .map(|o| o.status.success())
         .unwrap_or(false);
 
     if in_head {
-        let _ = run_git(&canon_cwd, &["reset", "-q", "HEAD", "--", &rel_slash]);
-        run_git_checked(&canon_cwd, &["checkout", "--", &rel_slash])?;
+        if let Ok(meta) = fs::symlink_metadata(&resolved.safe_leaf_path) {
+            if path_guard::is_symlink_or_reparse(&meta) {
+                let _ = path_guard::remove_unfollowed_entry(&resolved.safe_leaf_path, false);
+            }
+        }
+        let _ = run_git(
+            &resolved.repo_root,
+            &["reset", "-q", "HEAD", "--", &resolved.repo_rel_slash],
+        );
+        run_git_checked(
+            &resolved.repo_root,
+            &["checkout", "--", &resolved.repo_rel_slash],
+        )?;
         return Ok(OkResult { ok: true });
     }
 
     let in_index = run_git(
-        &canon_cwd,
-        &["ls-files", "--error-unmatch", "--", &rel_slash],
+        &resolved.repo_root,
+        &[
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            &resolved.repo_rel_slash,
+        ],
     )
     .map(|o| o.status.success())
     .unwrap_or(false);
 
     if in_index {
-        run_git_checked(&canon_cwd, &["rm", "-f", "--", &rel_slash])?;
+        if let Ok(meta) = fs::symlink_metadata(&resolved.safe_leaf_path) {
+            if path_guard::is_symlink_or_reparse(&meta) {
+                let _ = path_guard::remove_unfollowed_entry(&resolved.safe_leaf_path, false);
+            }
+        }
+        run_git_checked(
+            &resolved.repo_root,
+            &["rm", "-f", "--", &resolved.repo_rel_slash],
+        )?;
         return Ok(OkResult { ok: true });
     }
 
-    // Untracked path: remove safely if it exists.
-    if let Ok(meta) = fs::symlink_metadata(&safe_target) {
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            fs::remove_dir_all(&safe_target)
-                .map_err(|e| format!("Failed to discard directory '{}': {}", rel_slash, e))?;
-        } else {
-            fs::remove_file(&safe_target)
-                .map_err(|e| format!("Failed to discard file '{}': {}", rel_slash, e))?;
-        }
-    }
-
+    // Untracked path: remove safely without ever following leaf symlinks or junctions.
+    path_guard::remove_unfollowed_entry(&resolved.safe_leaf_path, true)?;
     Ok(OkResult { ok: true })
-}
-
-/// Extract a single raw-byte hunk patch (preserving CRLF and `\ No newline` markers) for `git apply --reverse`.
-fn extract_single_hunk_patch(
-    raw_diff: &[u8],
-    hunk_index: usize,
-    expected_old_start: Option<usize>,
-    expected_new_start: Option<usize>,
-) -> Result<Vec<u8>, String> {
-    if raw_diff.is_empty() {
-        return Err("No diff hunks available for this file".to_string());
-    }
-
-    type RawHunkEntry = (Vec<u8>, (usize, usize, usize, usize));
-
-    let mut header_bytes: Vec<u8> = Vec::new();
-    let mut hunks: Vec<RawHunkEntry> = Vec::new();
-    let mut seen_hunk = false;
-
-    for line in raw_diff.split_inclusive(|&b| b == b'\n') {
-        if !seen_hunk
-            && (line.starts_with(b"Binary files ") || line.starts_with(b"GIT binary patch"))
-        {
-            return Err("Hunk-level discard is not supported for binary files".to_string());
-        }
-
-        if line.starts_with(b"@@ ") {
-            let lossy = String::from_utf8_lossy(line);
-            let trimmed = lossy.trim_end_matches(&['\r', '\n'][..]);
-            let parsed = parse_hunk_header(trimmed)
-                .ok_or_else(|| format!("Malformed diff hunk header: {}", trimmed))?;
-            seen_hunk = true;
-            let mut buf = Vec::with_capacity(line.len());
-            buf.extend_from_slice(line);
-            hunks.push((buf, parsed));
-            continue;
-        }
-
-        if !seen_hunk {
-            header_bytes.extend_from_slice(line);
-        } else if let Some((buf, _)) = hunks.last_mut() {
-            buf.extend_from_slice(line);
-        }
-    }
-
-    if hunks.is_empty() {
-        return Err("No diff hunks found in file diff".to_string());
-    }
-
-    let (target_hunk, (old_start, _, new_start, _)) = hunks.get(hunk_index).ok_or_else(|| {
-        format!(
-            "Hunk index {} is out of range ({} hunks)",
-            hunk_index,
-            hunks.len()
-        )
-    })?;
-
-    if let Some(exp_old) = expected_old_start {
-        if *old_start != exp_old {
-            return Err("Hunk no longer matches current diff; please refresh".to_string());
-        }
-    }
-    if let Some(exp_new) = expected_new_start {
-        if *new_start != exp_new {
-            return Err("Hunk no longer matches current diff; please refresh".to_string());
-        }
-    }
-
-    let mut patch = Vec::with_capacity(header_bytes.len() + target_hunk.len() + 1);
-    patch.extend_from_slice(&header_bytes);
-    patch.extend_from_slice(target_hunk);
-    if !patch.ends_with(b"\n") {
-        patch.push(b'\n');
-    }
-    Ok(patch)
 }
 
 fn run_git_apply_reverse(
@@ -1543,13 +1140,11 @@ fn run_git_apply_reverse(
 /// Discard uncommitted changes for a single diff hunk in a tracked text file inside the sandbox.
 pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String> {
     let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
-    let clean_rel = path_guard::validate_non_empty_rel_path(&params.file_path)?;
-    let rel_slash = path_guard::normalize_rel_slashes(&clean_rel);
+    let resolved = resolve_git_target_paths(&canon_cwd, &params.file_path)?;
+    let repo_root = &resolved.repo_root;
+    let rel_slash = &resolved.repo_rel_slash;
 
-    // Ensure the target path resolves strictly inside the repository sandbox.
-    let _safe_target = path_guard::resolve_sandboxed_path_allow_missing(&canon_cwd, &rel_slash)?;
-
-    let has_head = run_git(&canon_cwd, &["rev-parse", "--verify", "--quiet", "HEAD"])
+    let has_head = run_git(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"])
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !has_head {
@@ -1559,8 +1154,8 @@ pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String
     }
 
     let tracked_out = run_git(
-        &canon_cwd,
-        &["ls-tree", "-r", "--name-only", "HEAD", "--", &rel_slash],
+        repo_root,
+        &["ls-tree", "-r", "--name-only", "HEAD", "--", rel_slash],
     )?;
     if !tracked_out.status.success()
         || String::from_utf8_lossy(&tracked_out.stdout)
@@ -1579,9 +1174,9 @@ pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String
         None => diff_args.push("HEAD"),
     }
     diff_args.push("--");
-    diff_args.push(&rel_slash);
+    diff_args.push(rel_slash);
 
-    let diff_out = run_git_checked(&canon_cwd, &diff_args)?;
+    let diff_out = run_git_checked(repo_root, &diff_args)?;
     let patch = extract_single_hunk_patch(
         &diff_out.stdout,
         params.hunk_index,
@@ -1589,23 +1184,19 @@ pub fn git_discard_hunk(params: GitDiscardHunkParams) -> Result<OkResult, String
         params.new_start,
     )?;
 
-    let repo_root = git_toplevel(&canon_cwd).unwrap_or_else(|| canon_cwd.clone());
     match params.staged {
-        Some(true) => run_git_apply_reverse(&repo_root, Some("--cached"), &patch)?,
-        Some(false) => run_git_apply_reverse(&repo_root, None, &patch)?,
+        Some(true) => run_git_apply_reverse(repo_root, Some("--cached"), &patch)?,
+        Some(false) => run_git_apply_reverse(repo_root, None, &patch)?,
         None => {
-            let has_staged = run_git(
-                &canon_cwd,
-                &["diff", "--cached", "--quiet", "--", &rel_slash],
-            )
-            .map(|o| !o.status.success())
-            .unwrap_or(false);
+            let has_staged = run_git(repo_root, &["diff", "--cached", "--quiet", "--", rel_slash])
+                .map(|o| !o.status.success())
+                .unwrap_or(false);
             if has_staged {
-                if run_git_apply_reverse(&repo_root, Some("--index"), &patch).is_err() {
-                    run_git_apply_reverse(&repo_root, None, &patch)?;
+                if run_git_apply_reverse(repo_root, Some("--index"), &patch).is_err() {
+                    run_git_apply_reverse(repo_root, None, &patch)?;
                 }
             } else {
-                run_git_apply_reverse(&repo_root, None, &patch)?;
+                run_git_apply_reverse(repo_root, None, &patch)?;
             }
         }
     }
@@ -2052,5 +1643,204 @@ diff --git a/single.txt b/single.txt
 
         let remaining = git_worktrees(GitCwdParams { cwd: cwd_str }).unwrap();
         assert_eq!(remaining.len(), 1);
+    }
+
+    #[test]
+    fn git_discard_untracked_symlink_and_junction_does_not_delete_targets() {
+        let guard = init_temp_git_repo("equaxis-git-symlink-discard");
+        let repo = &guard.path;
+        let cwd_str = repo.to_string_lossy().into_owned();
+
+        let protected = repo.join("protected_src");
+        fs::create_dir_all(&protected).unwrap();
+        let important = protected.join("important.ts");
+        fs::write(&important, "export const safe = true;\n").unwrap();
+        run_git_checked(repo, &["add", "."]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init"]).unwrap();
+
+        #[cfg(windows)]
+        {
+            let junc = repo.join("tmp_junc");
+            let mk = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&protected)
+                .output()
+                .unwrap();
+            if mk.status.success() {
+                git_discard(GitDiscardParams {
+                    cwd: cwd_str.clone(),
+                    file_path: "tmp_junc".to_string(),
+                })
+                .expect("discard junction");
+                assert!(
+                    fs::symlink_metadata(&junc).is_err(),
+                    "junction must be removed"
+                );
+                assert!(
+                    important.is_file(),
+                    "protected_src/important.ts must survive"
+                );
+            }
+        }
+
+        let dir_link = repo.join("tmp_dir_link");
+        #[cfg(unix)]
+        let dir_linked = std::os::unix::fs::symlink(&protected, &dir_link).is_ok();
+        #[cfg(windows)]
+        let dir_linked = std::os::windows::fs::symlink_dir(&protected, &dir_link).is_ok();
+        if dir_linked {
+            git_discard(GitDiscardParams {
+                cwd: cwd_str.clone(),
+                file_path: "tmp_dir_link".to_string(),
+            })
+            .expect("discard dir symlink");
+            assert!(fs::symlink_metadata(&dir_link).is_err());
+            assert!(important.is_file());
+        }
+
+        let file_link = repo.join("tmp_file_link");
+        #[cfg(unix)]
+        let file_linked = std::os::unix::fs::symlink(&important, &file_link).is_ok();
+        #[cfg(windows)]
+        let file_linked = std::os::windows::fs::symlink_file(&important, &file_link).is_ok();
+        if file_linked {
+            git_discard(GitDiscardParams {
+                cwd: cwd_str,
+                file_path: "tmp_file_link".to_string(),
+            })
+            .expect("discard file symlink");
+            assert!(fs::symlink_metadata(&file_link).is_err());
+            assert!(important.is_file());
+        }
+    }
+
+    #[test]
+    fn git_diff_large_output_truncates_cleanly_without_broken_pipe() {
+        let guard = init_temp_git_repo("equaxis-git-large-diff");
+        let repo = &guard.path;
+        let cwd_str = repo.to_string_lossy().into_owned();
+
+        fs::write(repo.join("big.txt"), "seed\n").unwrap();
+        run_git_checked(repo, &["add", "big.txt"]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init"]).unwrap();
+
+        // Write >8 MiB content so real git diff exceeds MAX_GIT_OUTPUT_BYTES and triggers pipe truncation.
+        let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        let payload = line.repeat(140_000); // ~9.1 MiB
+        assert!(payload.len() > MAX_GIT_OUTPUT_BYTES);
+        fs::write(repo.join("big.txt"), payload).unwrap();
+
+        let res = git_diff(GitDiffParams {
+            cwd: cwd_str,
+            file_path: None,
+            staged: None,
+        })
+        .expect("large >8 MiB git_diff must return truncated result instead of BrokenPipe error");
+        assert!(res.truncated, "expected truncated=true for >8 MiB diff");
+        assert!(!res.files.is_empty());
+    }
+
+    #[test]
+    fn git_diff_discard_and_hunk_work_in_monorepo_subdirectory() {
+        let guard = init_temp_git_repo("equaxis-git-monorepo");
+        let repo = &guard.path;
+        let app_dir = repo.join("packages").join("app");
+        let other_dir = repo.join("packages").join("other");
+        fs::create_dir_all(app_dir.join("src")).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+
+        let base_lines: Vec<String> = (1..=30).map(|n| format!("line {}", n)).collect();
+        let base = format!("{}\n", base_lines.join("\n"));
+        fs::write(app_dir.join("src/index.ts"), &base).unwrap();
+        fs::write(other_dir.join("secret.ts"), "keep\n").unwrap();
+        run_git_checked(repo, &["add", "."]).unwrap();
+        run_git_checked(repo, &["commit", "-m", "init monorepo"]).unwrap();
+
+        let mut mod_lines = base_lines.clone();
+        mod_lines[1] = "line 2 edited".to_string();
+        mod_lines[27] = "line 28 edited".to_string();
+        fs::write(
+            app_dir.join("src/index.ts"),
+            format!("{}\n", mod_lines.join("\n")),
+        )
+        .unwrap();
+        fs::write(app_dir.join("src/untracked.ts"), "export const u = 1;\n").unwrap();
+        fs::write(other_dir.join("secret.ts"), "modified-outside-subws\n").unwrap();
+
+        let sub_cwd = app_dir.to_string_lossy().into_owned();
+        let st = git_status(GitCwdParams {
+            cwd: sub_cwd.clone(),
+        })
+        .unwrap();
+        assert!(st
+            .files
+            .iter()
+            .any(|f| f.path == "packages/app/src/index.ts"));
+        assert!(st
+            .files
+            .iter()
+            .any(|f| f.path == "packages/app/src/untracked.ts"));
+
+        // git_diff with repo-root relative path from git_status
+        let d_tracked = git_diff(GitDiffParams {
+            cwd: sub_cwd.clone(),
+            file_path: Some("packages/app/src/index.ts".to_string()),
+            staged: None,
+        })
+        .unwrap();
+        assert_eq!(d_tracked.files.len(), 1);
+        assert_eq!(d_tracked.files[0].hunks.len(), 2);
+
+        let d_untracked = git_diff(GitDiffParams {
+            cwd: sub_cwd.clone(),
+            file_path: Some("packages/app/src/untracked.ts".to_string()),
+            staged: None,
+        })
+        .unwrap();
+        assert_eq!(d_untracked.files.len(), 1);
+
+        // git_discard_hunk with repo-root relative path
+        let h1 = &d_tracked.files[0].hunks[1];
+        git_discard_hunk(GitDiscardHunkParams {
+            cwd: sub_cwd.clone(),
+            file_path: "packages/app/src/index.ts".to_string(),
+            hunk_index: 1,
+            old_start: Some(h1.old_start),
+            new_start: Some(h1.new_start),
+            staged: None,
+        })
+        .unwrap();
+        let after_hunk = fs::read_to_string(app_dir.join("src/index.ts")).unwrap();
+        assert!(after_hunk.contains("line 2 edited"));
+        assert!(!after_hunk.contains("line 28 edited"));
+
+        // git_discard with repo-root relative paths (tracked + untracked)
+        git_discard(GitDiscardParams {
+            cwd: sub_cwd.clone(),
+            file_path: "packages/app/src/index.ts".to_string(),
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(app_dir.join("src/index.ts")).unwrap(),
+            base
+        );
+
+        git_discard(GitDiscardParams {
+            cwd: sub_cwd.clone(),
+            file_path: "packages/app/src/untracked.ts".to_string(),
+        })
+        .unwrap();
+        assert!(!app_dir.join("src/untracked.ts").exists());
+
+        // Must NOT allow discarding sibling package outside sub_cwd
+        let _ = git_discard(GitDiscardParams {
+            cwd: sub_cwd,
+            file_path: "packages/other/secret.ts".to_string(),
+        });
+        assert_eq!(
+            fs::read_to_string(other_dir.join("secret.ts")).unwrap(),
+            "modified-outside-subws\n"
+        );
     }
 }

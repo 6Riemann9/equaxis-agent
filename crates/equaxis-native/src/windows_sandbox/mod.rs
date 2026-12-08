@@ -197,21 +197,20 @@ mod imp {
         }
 
         pub fn kill(&self, params: SandboxKillParams) -> Result<SandboxKillResult, String> {
-            let (job_to_terminate, ok) = {
+            let ok = {
                 let mut reg = self.registry.lock().map_err(|e| e.to_string())?;
                 if let Some((job_isize, flag)) = reg.active_jobs.get(&params.run_id) {
                     flag.store(true, Ordering::SeqCst);
-                    (Some(*job_isize), true)
+                    // 在持有 registry 锁期间执行 TerminateJobObject，避免释放锁后 worker 线程 CloseHandle 引发 HANDLE 复用误杀
+                    terminate_job_raw(*job_isize, 137);
+                    true
                 } else {
                     let in_flight = reg.in_flight_runs.contains(&params.run_id);
                     // 即便尚未进入 active_jobs（或在排队等待 worker），也先记入 cancelled_runs 封闭竞态窗口
                     reg.mark_cancelled(&params.run_id);
-                    (None, in_flight)
+                    in_flight
                 }
             };
-            if let Some(job_isize) = job_to_terminate {
-                terminate_job_raw(job_isize, 137);
-            }
             Ok(SandboxKillResult {
                 ok,
                 run_id: params.run_id,

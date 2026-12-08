@@ -6,6 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import {
+  EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+  createApprovalRequestEvent,
+  createApprovalResolvedEvent,
+  encodeStructuredApprovalStatus
+} from "#protocol/approval-events";
 import { WORKSPACE_EVENT_STATUS_KEY, encodeWorkspaceEvent } from "#protocol/workspace-events";
 import { startHubControlPlane } from "../src/hub-daemon/control-plane.mjs";
 import { createDaemonLifecycleOps } from "../src/hub-daemon/daemon-lifecycle.mjs";
@@ -1348,4 +1354,252 @@ test("hub pi-rpc-backend 在 auto/plan 模式下放行 ask_user 选项卡片、�
 
     await backend.stop();
   }
+});
+
+test("[P0-02] allowAutoApprove blocks high/blocked risks in auto mode and un-sandboxed bypass", async () => {
+  const stdinCommands = [];
+  let activeChild = null;
+  const backend = createDefaultPiRpcSessionBackend({
+    cliPath: "fake-pi.mjs",
+    isSandboxed: () => false,
+    spawnImpl: () => {
+      activeChild = createFakeChildProcess((cmd, child) => {
+        stdinCommands.push(cmd);
+        if (cmd.type === "get_state") {
+          child.stdout.write(
+            `${JSON.stringify({ type: "response", id: cmd.id, success: true, data: { sessionId: "s-auto", isStreaming: false } })}\n`
+          );
+        } else if (cmd.type === "get_commands") {
+          child.stdout.write(
+            `${JSON.stringify({ type: "response", id: cmd.id, success: true, data: { commands: [{ name: "mode" }] } })}\n`
+          );
+        } else if (cmd.type === "prompt") {
+          child.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, success: true })}\n`);
+        }
+      });
+      return activeChild;
+    }
+  });
+
+  const events = [];
+  backend.onEvent((ev) => events.push(ev));
+  await backend.start({
+    sessionId: "sess-p002-auto",
+    cwd: process.cwd(),
+    permissionMode: "auto"
+  });
+
+  // 1) high-risk structured event in auto mode MUST NOT auto-approve
+  const highReq = createApprovalRequestEvent({
+    approvalId: "ap-high-1",
+    toolCallId: "ap-high-1",
+    toolName: "bash",
+    risk: "high",
+    reason: "Destructive rm -rf",
+    summary: "rm -rf ./tmp"
+  });
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "extension_ui_request",
+      id: "st-high-1",
+      method: "setStatus",
+      statusKey: EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+      statusText: encodeStructuredApprovalStatus(highReq)
+    })}\n`
+  );
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "extension_ui_request",
+      id: "dlg-high-1",
+      method: "select",
+      title: "[approval:ap-high-1] High-risk bash action",
+      message: "rm -rf ./tmp",
+      options: ["Approve this call", "Deny this call"]
+    })}\n`
+  );
+
+  // 2) blocked legacy fallback in auto mode MUST NOT auto-approve
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "extension_ui_request",
+      id: "dlg-blocked-1",
+      method: "confirm",
+      title: "[approval:ap-blocked-1] Blocked bash action",
+      message: "sudo mkfs.ext4 /dev/sda1"
+    })}\n`
+  );
+
+  // 3) medium-risk non-escalation in auto mode IS auto-approved
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "extension_ui_request",
+      id: "dlg-med-1",
+      method: "confirm",
+      title: "[approval:ap-med-1] Medium-risk write action",
+      message: "../notes.md"
+    })}\n`
+  );
+
+  await new Promise((r) => setTimeout(r, 30));
+
+  const autoResponses = stdinCommands.filter((c) => c.type === "extension_ui_response");
+  assert.deepEqual(
+    autoResponses.map((r) => r.id),
+    ["dlg-med-1"],
+    "only medium non-escalation approval may auto-approve in auto mode"
+  );
+  assert.deepEqual(autoResponses[0], {
+    type: "extension_ui_response",
+    id: "dlg-med-1",
+    confirmed: true
+  });
+
+  const requestedIds = events
+    .filter((e) => e.type === "approval_requested")
+    .map((e) => e.approval.id);
+  assert.deepEqual(requestedIds, ["ap-high-1", "ap-blocked-1"]);
+
+  await backend.stop();
+});
+
+test("[P0-07] Hub Daemon isolates staged approvals from ask_user dialogs and purges on approval.resolved", async () => {
+  const stdinCommands = [];
+  let activeChild = null;
+  const backend = createDefaultPiRpcSessionBackend({
+    cliPath: "fake-pi.mjs",
+    isSandboxed: () => false,
+    spawnImpl: () => {
+      activeChild = createFakeChildProcess((cmd, child) => {
+        stdinCommands.push(cmd);
+        if (cmd.type === "get_state") {
+          child.stdout.write(
+            `${JSON.stringify({ type: "response", id: cmd.id, success: true, data: { sessionId: "s-iso", isStreaming: false } })}\n`
+          );
+        } else if (cmd.type === "get_commands") {
+          child.stdout.write(
+            `${JSON.stringify({ type: "response", id: cmd.id, success: true, data: { commands: [] } })}\n`
+          );
+        }
+      });
+      return activeChild;
+    }
+  });
+
+  const events = [];
+  backend.onEvent((ev) => events.push(ev));
+  await backend.start({
+    sessionId: "sess-p007-iso",
+    cwd: process.cwd(),
+    permissionMode: "plan"
+  });
+
+  // 1) Stage approval, then emit ask_user select without tool_execution_start (question options)
+  // and with tool_execution_start — neither may swallow ap-keep-1!
+  const keepEv = createApprovalRequestEvent({
+    approvalId: "ap-keep-1",
+    toolCallId: "ap-keep-1",
+    toolName: "bash",
+    risk: "high",
+    reason: "Push branch",
+    summary: "git push origin main"
+  });
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "extension_ui_request",
+      id: "st-keep-1",
+      method: "setStatus",
+      statusKey: EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+      statusText: encodeStructuredApprovalStatus(keepEv)
+    })}\n`
+  );
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "extension_ui_request",
+      id: "ask-no-tool-start",
+      method: "select",
+      title: "Select target format",
+      options: ["JSON", "Markdown"]
+    })}\n`
+  );
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "tool_execution_start",
+      toolCallId: "tc-ask-1",
+      toolName: "ask_user",
+      args: { question: "Proceed?" }
+    })}\n`
+  );
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "extension_ui_request",
+      id: "ask-confirm-running",
+      method: "confirm",
+      title: "Confirm choice",
+      message: "Continue with SQLite?"
+    })}\n`
+  );
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "tool_execution_end",
+      toolCallId: "tc-ask-1",
+      toolName: "ask_user",
+      result: { content: [{ type: "text", text: "ok" }] },
+      isError: false
+    })}\n`
+  );
+
+  // Now emit approval.resolved for ap-keep-1 before dialog opens -> should clear staged entry
+  const resolvedEv = createApprovalResolvedEvent({
+    approvalId: "ap-keep-1",
+    toolCallId: "ap-keep-1",
+    toolName: "bash",
+    outcome: "approved",
+    reason: "Approved via web"
+  });
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "extension_ui_request",
+      id: "st-res-1",
+      method: "setStatus",
+      statusKey: EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+      statusText: encodeStructuredApprovalStatus(resolvedEv)
+    })}\n`
+  );
+
+  await new Promise((r) => setTimeout(r, 40));
+
+  const autoCancelled = stdinCommands.filter((c) => c.type === "extension_ui_response");
+  assert.equal(autoCancelled.length, 0, "plan mode must never cancel ask_user even when approvals are staged");
+
+  const approvals = events.filter((e) => e.type === "approval_requested").map((e) => e.approval);
+  assert.equal(approvals.length, 2);
+  assert.equal(approvals[0].id, "ask-no-tool-start");
+  assert.equal(approvals[0].interactionKind, "ask_user");
+  assert.equal(approvals[1].id, "ask-confirm-running");
+  assert.equal(approvals[1].interactionKind, "ask_user");
+
+  // Unconsumed staged approval was purged by approval.resolved so opaque confirm is NOT hijacked into "git push origin main"
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "extension_ui_request",
+      id: "req-after-resolve",
+      method: "confirm",
+      title: "Plain prompt",
+      message: "Continue?"
+    })}\n`
+  );
+  await new Promise((r) => setTimeout(r, 30));
+
+  const blockedNotices = events.filter(
+    (e) => e.type === "system_notice" && e.message.includes("Blocked interactive approval")
+  );
+  assert.equal(blockedNotices.length, 0, "resolved staged approval must be purged and never hijack plain confirm");
+  const afterResolveItem = events
+    .filter((e) => e.type === "approval_requested")
+    .map((e) => e.approval)
+    .find((a) => a.id === "req-after-resolve");
+  assert.equal(afterResolveItem?.interactionKind, "ask_user");
+  assert.equal(afterResolveItem?.summary, "Continue?");
+
+  await backend.stop();
 });

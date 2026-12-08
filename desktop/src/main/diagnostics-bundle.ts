@@ -18,7 +18,9 @@ export interface ExportDiagnosticBundleOptions extends DiagnosticBundleExportInp
   settings?: DesktopSettings;
   appVersion?: string;
   piVersion?: string | null;
+  repoRoot?: string;
   desktopRoot?: string;
+  allowedOutputRoots?: readonly string[];
   startupTrace?: StartupTraceSnapshot;
   doctorReport?: Record<string, unknown>;
   recentLogs?: string | string[];
@@ -159,19 +161,110 @@ function scrubLogText(rawText: string, counter: { count: number }): string {
   }).join("\n");
 }
 
-function resolvePiVersion(desktopRoot?: string, explicitPiVersion?: string | null): string | null {
+function resolveCanonicalNearestExisting(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const tail: string[] = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(cursor);
+      return tail.length > 0 ? path.join(real, ...tail) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return abs;
+      tail.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function isInsideRootPath(rootDir: string, candidatePath: string): boolean {
+  const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+  const normCand = process.platform === "win32" ? candidatePath.toLowerCase() : candidatePath;
+  const rel = path.relative(normRoot, normCand);
+  if (rel === "") return true;
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function assertSafeDiagnosticOutputDir(
+  rawOutputDir: string,
+  allowedRoots?: readonly string[]
+): string {
+  const trimmed = rawOutputDir.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    throw new Error("Invalid diagnostic export output directory");
+  }
+  const resolved = path.resolve(trimmed);
+  if (path.dirname(resolved) === resolved) {
+    throw new Error(`Refusing diagnostic export to filesystem root: ${resolved}`);
+  }
+  const canonical = resolveCanonicalNearestExisting(resolved);
+  if (path.dirname(canonical) === canonical) {
+    throw new Error(`Refusing diagnostic export to filesystem root: ${canonical}`);
+  }
+  if (allowedRoots && allowedRoots.length > 0) {
+    const permitted = allowedRoots.some((root) => {
+      if (!root || typeof root !== "string") return false;
+      const canonicalRoot = resolveCanonicalNearestExisting(root);
+      if (path.dirname(canonicalRoot) === canonicalRoot) return false;
+      return isInsideRootPath(canonicalRoot, canonical);
+    });
+    if (!permitted) {
+      throw new Error(
+        `Unauthorized diagnostic export directory: ${rawOutputDir} (must be within an authorized workspace or safe diagnostics directory)`
+      );
+    }
+  }
+  return resolved;
+}
+
+function resolvePiVersion(
+  desktopRoot?: string,
+  explicitPiVersion?: string | null,
+  repoRoot?: string
+): string | null {
   if (explicitPiVersion !== undefined) return explicitPiVersion;
-  const searchBases = [desktopRoot, desktopRoot ? path.dirname(desktopRoot) : undefined, process.cwd()].filter((v): v is string => Boolean(v));
-  for (const base of searchBases) {
-    for (const filePath of [path.join(base, "node_modules", "@mariozechner", "pi-coding-agent", "package.json"), path.join(base, "package.json")]) {
-      try {
-        if (!fs.existsSync(filePath)) continue;
-        const pkg = JSON.parse(fs.readFileSync(filePath, "utf8")) as { name?: string; version?: string; dependencies?: Record<string, string> };
-        if (pkg.name === "@mariozechner/pi-coding-agent" && typeof pkg.version === "string") return pkg.version;
-        const depVer = pkg.dependencies?.["@mariozechner/pi-coding-agent"];
-        if (typeof depVer === "string" && depVer.trim()) return depVer.trim();
-      } catch {
-        // catch-ok: optional package metadata lookup falls back to next candidate
+  const candidates = [
+    repoRoot,
+    desktopRoot,
+    desktopRoot ? path.dirname(desktopRoot) : undefined,
+    desktopRoot ? path.dirname(path.dirname(desktopRoot)) : undefined,
+    process.cwd()
+  ].filter((v): v is string => Boolean(v));
+  const seenBases = new Set<string>();
+  const searchBases = candidates.filter((base) => {
+    const resolved = path.resolve(base);
+    if (seenBases.has(resolved)) return false;
+    seenBases.add(resolved);
+    return true;
+  });
+
+  const pkgNames = ["@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"] as const;
+  for (const pkgName of pkgNames) {
+    const [scope, name] = pkgName.split("/");
+    for (const base of searchBases) {
+      const files = [
+        path.join(base, "node_modules", scope, name, "package.json"),
+        path.join(base, "package.json")
+      ];
+      for (const filePath of files) {
+        try {
+          if (!fs.existsSync(filePath)) continue;
+          const pkg = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+            name?: string;
+            version?: string;
+            dependencies?: Record<string, string>;
+          };
+          if (pkg.name === pkgName && typeof pkg.version === "string" && pkg.version.trim()) {
+            return pkg.version.trim();
+          }
+          const depVer = pkg.dependencies?.[pkgName];
+          if (typeof depVer === "string" && depVer.trim()) {
+            return depVer.trim();
+          }
+        } catch {
+          // catch-ok: optional package metadata lookup falls back to next candidate
+        }
       }
     }
   }
@@ -245,7 +338,8 @@ export async function exportDiagnosticBundle(options: ExportDiagnosticBundleOpti
   const now = options.now ?? new Date();
   const homeDir = options.equaxisHomeDir ?? defaultEquaxisHomeDir();
   const settingsFile = options.settingsPath ?? defaultSettingsPath();
-  const outputDir = options.outputDir?.trim() || path.join(homeDir, "diagnostics");
+  const rawOutputDir = options.outputDir?.trim() || path.join(homeDir, "diagnostics");
+  const outputDir = assertSafeDiagnosticOutputDir(rawOutputDir, options.allowedOutputRoots);
   fs.mkdirSync(outputDir, { recursive: true });
 
   const settings = options.settings ?? readDesktopSettings(settingsFile);
@@ -254,7 +348,7 @@ export async function exportDiagnosticBundle(options: ExportDiagnosticBundleOpti
     appVersion: resolveAppVersion(options.desktopRoot, options.appVersion),
     nodeVersion: process.version,
     electronVersion: process.versions.electron ?? null,
-    piVersion: resolvePiVersion(options.desktopRoot, options.piVersion),
+    piVersion: resolvePiVersion(options.desktopRoot, options.piVersion, options.repoRoot),
     platform: process.platform,
     arch: process.arch,
     exportedAt: now.toISOString()

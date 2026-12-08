@@ -1108,3 +1108,45 @@ test("SharedToolCard 折叠态箭头朝右、展开态箭头朝下且不残留 r
   const expandedBtn = expandedHtml.match(/<button[\s\S]*?<\/button>/)?.[0] ?? "";
   assert.equal(expandedBtn.includes("rotate-90"), false, "expanded SharedToolCard chevron should point down (no rotate-90)");
 });
+
+test("[P0-07] ChatApprovalsBar 与 InlineApprovalsBar 对齐 rememberForSession/展开按钮/实时倒计时/py-0.5 与防连击", async () => {
+  const { ChatApprovalsBar, InlineApprovalsBar } = await loadRendererBundle();
+  const baseApproval = {
+    id: "apr-ui-sync-1",
+    toolName: "bash",
+    summary: "echo " + "very-long-argument-".repeat(10),
+    risk: "high",
+    reason: "Custom approval policy",
+    createdAt: new Date(Date.now() - 5000).toISOString(),
+    timeoutMs: 30_000,
+    status: "pending",
+    isEscalation: false,
+    rememberForSession: false
+  };
+
+  for (const BarComp of [ChatApprovalsBar, InlineApprovalsBar]) {
+    const html = renderToStaticMarkup(
+      React.createElement(BarComp, {
+        approvals: [baseApproval],
+        sessionApprovalRules: [],
+        locale: "zh",
+        widthClass: "max-w-3xl",
+        onResolveApproval: async () => {},
+        onRevokeSessionRule: async () => {}
+      })
+    );
+    assert.equal(html.includes("允许本会话"), false, "rememberForSession === false 时必须隐藏「允许本会话」");
+    assert.ok(html.includes('title="展开完整摘要"'), "长命令行必须渲染可点击展开的 summary 按钮");
+    assert.ok(html.includes("truncate"), "默认折叠态应保持 truncate 并在点击后切换展开");
+    assert.ok(html.includes("tabular-nums"), "倒计时应使用 tabular-nums 实时倒计时格式");
+    assert.equal(html.includes("py-0.2"), false, "不得残留无效 Tailwind 类名 py-0.2");
+    assert.ok(html.includes("py-0.5"), "徽章应使用有效类 py-0.5");
+  }
+
+  const chatApprovalsSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "ChatApprovalsBar.tsx"),
+    "utf8"
+  );
+  assert.ok(chatApprovalsSrc.includes("inFlightIdsRef"), "ChatApprovalsBar 必须包含防连击并发锁");
+  assert.ok(chatApprovalsSrc.includes("disabled={isPendingAction}"), "提交审批期间必须禁用决策按钮");
+});

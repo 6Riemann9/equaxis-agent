@@ -178,7 +178,8 @@ export function createRateLimitedWindowOpenHandler(
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return { action: "deny" };
     }
-    if (options.isAllowedOrigin && details.referrer?.url && !options.isAllowedOrigin(details.referrer.url)) {
+    const referrerUrl = typeof details?.referrer?.url === "string" ? details.referrer.url.trim() : "";
+    if (options.isAllowedOrigin && (!referrerUrl || !options.isAllowedOrigin(referrerUrl))) {
       return { action: "deny" };
     }
 

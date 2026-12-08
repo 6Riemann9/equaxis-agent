@@ -76,8 +76,10 @@ export function parseStructuredStatusApproval(statusText) {
   const trimmed = statusText.trim();
   const canonical = parseStructuredApprovalStatus(EQUAXIS_PROTOCOL_EVENT_STATUS_KEY, trimmed);
   if (canonical) {
+    if (canonical.kind === "approval.resolved") return null;
     return {
       approvalId: canonical.approvalId,
+      ...(canonical.toolCallId ? { toolCallId: canonical.toolCallId } : {}),
       isEscalation: canonical.isEscalation,
       toolName: canonical.toolName,
       summary: canonical.summary,
@@ -98,10 +100,16 @@ export function parseStructuredStatusApproval(statusText) {
     return {
       approvalId:
         typeof parsed.approvalId === "string" && parsed.approvalId ? parsed.approvalId : undefined,
+      ...(typeof parsed.toolCallId === "string" && parsed.toolCallId
+        ? { toolCallId: parsed.toolCallId }
+        : {}),
       isEscalation: parsed.kind === "sandbox.escalation" || parsed.isEscalation === true,
       toolName: typeof parsed.toolName === "string" && parsed.toolName ? parsed.toolName : undefined,
       summary: typeof parsed.summary === "string" && parsed.summary ? parsed.summary : undefined,
-      risk: rawRisk === "high" || rawRisk === "medium" || rawRisk === "low" ? rawRisk : undefined
+      risk:
+        rawRisk === "high" || rawRisk === "medium" || rawRisk === "low" || rawRisk === "blocked"
+          ? rawRisk
+          : undefined
     };
   } catch {
     return null;
@@ -109,12 +117,67 @@ export function parseStructuredStatusApproval(statusText) {
 }
 
 /**
+ * 判断 `select` 对话框选项是否明显属于审批/沙箱决策动作（而非 `ask_user` 普通业务选项）。
+ */
+export function hasApprovalSelectOptions(options) {
+  if (!Array.isArray(options) || options.length === 0) return false;
+  return options.some((opt) => {
+    const text = String(opt ?? "").trim();
+    if (!text) return false;
+    return (
+      /^(?:approve|allow|deny|reject|block|once|retry|cancel|允许|拒绝|取消)\b/i.test(text) ||
+      /(?:approve\s+for\s+this\s+session|allow\s+for\s+(?:this\s+)?session|deny\s+and\s+rephrase|this\s+call|允许本会话)/i.test(
+        text
+      )
+    );
+  });
+}
+
+/**
+ * 判断扩展 UI 对话框请求是否明确为非审批 `ask_user` / 问题交互，禁止消费暂存的结构化审批事件。
+ */
+export function isAskUserDialogRequest(raw, method, hasRunningAskUser = false) {
+  if (raw?.isApproval === false) return true;
+  const interactionKind =
+    typeof raw?.interactionKind === "string" ? raw.interactionKind.trim().toLowerCase() : "";
+  const toolName = typeof raw?.toolName === "string" ? raw.toolName.trim().toLowerCase() : "";
+  const rawKind = typeof raw?.kind === "string" ? raw.kind.trim().toLowerCase() : "";
+  if (
+    interactionKind === "ask_user" ||
+    toolName === "ask_user" ||
+    rawKind === "ask_user" ||
+    rawKind === "question"
+  ) {
+    return true;
+  }
+  const explicitApproval = isApprovalDialogRequest(raw, null);
+  if (explicitApproval) return false;
+  if (hasRunningAskUser) return true;
+  if (method === "select") {
+    return !hasApprovalSelectOptions(raw?.options);
+  }
+  return method === "input" || method === "editor";
+}
+
+/**
  * 判断扩展 UI 对话框请求是否属于权限审批/沙箱提权弹窗；否则按 `ask_user` 主动提问处理。
  */
 export function isApprovalDialogRequest(raw, approvalEvent = null) {
+  if (raw?.isApproval === false) return false;
+  const interactionKind =
+    typeof raw?.interactionKind === "string" ? raw.interactionKind.trim().toLowerCase() : "";
+  const toolName = typeof raw?.toolName === "string" ? raw.toolName.trim().toLowerCase() : "";
+  const rawKind = typeof raw?.kind === "string" ? raw.kind.trim() : "";
+  if (
+    interactionKind === "ask_user" ||
+    toolName === "ask_user" ||
+    rawKind === "ask_user" ||
+    rawKind === "question"
+  ) {
+    return false;
+  }
   if (approvalEvent) return true;
   if (raw?.isApproval === true) return true;
-  const rawKind = typeof raw?.kind === "string" ? raw.kind.trim() : "";
   if (rawKind === "approval.request" || rawKind === "sandbox.escalation") return true;
   if (typeof raw?.approvalId === "string" && raw.approvalId.trim().length > 0) return true;
   const combined = `${String(raw?.title ?? "")}\n${String(raw?.message ?? "")}`;
@@ -206,6 +269,17 @@ export function ensureDefaultSearchToolsFlag(args) {
  */
 export function parseEquaxisStatusPayload(statusKey, statusText) {
   if (statusKey !== "equaxis.event") return { kind: "ignored" };
+  if (
+    statusText === undefined ||
+    statusText === null ||
+    (typeof statusText === "string" && !statusText.trim())
+  ) {
+    return { kind: "clear_approvals" };
+  }
+  const canonical = parseStructuredApprovalStatus(statusKey, statusText);
+  if (canonical?.kind === "approval.resolved") {
+    return { kind: "approval_resolved", resolved: canonical };
+  }
   const structured = parseStructuredStatusApproval(statusText);
   if (structured) return { kind: "approval", structured };
   const wsEvent = decodeWorkspaceEvent(statusKey, statusText);

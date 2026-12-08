@@ -757,16 +757,9 @@ export class DesktopRuntime implements DesktopRpcApi {
     return { recorded: this.startupTracer.mark("rendererFirstPaint"), startupTrace: this.startupTracer.snapshot() };
   }
 
-  async diagnosticsExportBundle(
-    params?: P.DiagnosticBundleExportInput
-  ): Promise<P.DiagnosticBundleExportResult> {
-    const { exportDiagnosticBundle } = await import("./diagnostics-bundle.js");
-    return await exportDiagnosticBundle({
-      outputDir: params?.outputDir,
-      cwd: params?.cwd,
-      desktopRoot: this.desktopRoot,
-      startupTrace: this.startupTracer.snapshot()
-    });
+  async diagnosticsExportBundle(params?: P.DiagnosticBundleExportInput): Promise<P.DiagnosticBundleExportResult> {
+    const extra = { desktopRoot: this.desktopRoot, startupTrace: this.startupTracer.snapshot() };
+    return await settingsOps.diagnosticsExportBundleOperation(this.contexts.getSettingsOpsContext(), params, extra);
   }
 
   async invokeRpc(method: string, params: unknown): Promise<unknown> {

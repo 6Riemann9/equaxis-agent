@@ -1195,5 +1195,135 @@ mod suite {
 
             let _ = fs::remove_dir_all(&base);
         }
+
+        #[test]
+        fn concurrent_same_workspace_preserves_low_il_until_last_task_exits() {
+            let ps_path = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+            if !ps_path.exists() {
+                return;
+            }
+            let base = std::env::temp_dir().join(format!("eq-wsbx-conc-il-{}", Uuid::new_v4()));
+            let ws = base.join("ws");
+            fs::create_dir_all(&ws).unwrap();
+            let shared_file = ws.join("shared.txt");
+            fs::write(&shared_file, "initial\n").unwrap();
+
+            let mgr = Arc::new(SandboxManager::new(Arc::new(|_| {})));
+            let mgr1 = Arc::clone(&mgr);
+            let mgr2 = Arc::clone(&mgr);
+            let ws1 = ws.clone();
+            let ws2 = ws.clone();
+
+            // Task 2 sleeps ~450ms then writes to pre-existing shared.txt; Task 1 exits fast (~30ms).
+            let p2 = base_exec_params(
+                "conc-slow",
+                &ps_path.to_string_lossy(),
+                vec![
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    "Start-Sleep -Milliseconds 450; Set-Content -Path 'shared.txt' -Value 'from-slow' -NoNewline".to_string(),
+                ],
+                &ws2,
+                vec![ws2.to_string_lossy().to_string()],
+                base_env(),
+            );
+            let h2 = std::thread::spawn(move || mgr2.exec(p2));
+            std::thread::sleep(std::time::Duration::from_millis(80));
+
+            let p1 = base_exec_params(
+                "conc-fast",
+                "cmd.exe",
+                vec!["/C".to_string(), "echo fast".to_string()],
+                &ws1,
+                vec![ws1.to_string_lossy().to_string()],
+                base_env(),
+            );
+            let res1 = mgr1.exec(p1).expect("fast task should succeed");
+            assert_eq!(res1.exit_code, 0);
+            assert!(res1.acl_cleaned);
+
+            let res2 = h2.join().unwrap().expect("slow task should succeed");
+            assert_eq!(
+                res2.exit_code, 0,
+                "slow task must not hit EACCES after fast task exits; stderr={}",
+                res2.stderr
+            );
+            assert!(res2.acl_cleaned);
+            assert_eq!(fs::read_to_string(&shared_file).unwrap(), "from-slow");
+
+            let icacls = std::process::Command::new("icacls")
+                .arg(&shared_file)
+                .output()
+                .unwrap();
+            let icacls_text = String::from_utf8_lossy(&icacls.stdout);
+            assert!(
+                !icacls_text.contains("Low Mandatory Level"),
+                "Low Mandatory Level must be cleared after last task exits:\n{}",
+                icacls_text
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn deep_and_many_entries_writable_and_symlink_protected_path_does_not_crash() {
+            let base = std::env::temp_dir().join(format!("eq-wsbx-deep-{}", Uuid::new_v4()));
+            let ws = base.join("ws");
+            let deep_dir = ws.join("a/b/c/d/e/f/g/h");
+            let many_dir = ws.join("many");
+            fs::create_dir_all(&deep_dir).unwrap();
+            fs::create_dir_all(&many_dir).unwrap();
+
+            // Create >1600 regular files and a depth-8 pre-existing file
+            for i in 0..1620 {
+                fs::write(many_dir.join(format!("f_{:04}.txt", i)), "old\n").unwrap();
+            }
+            let deep_file = deep_dir.join("target.txt");
+            fs::write(&deep_file, "deep-old\n").unwrap();
+            let last_many_file = many_dir.join("f_1619.txt");
+
+            // Create .env as a symlink/junction target to verify protected_paths skips symlinks without crashing
+            let real_secret = base.join("outside_secret.txt");
+            fs::write(&real_secret, "SECRET=123\n").unwrap();
+            let env_link = ws.join(".env");
+            let _ = std::os::windows::fs::symlink_file(&real_secret, &env_link);
+            let junc = ws.join(".env-dir");
+            let _ = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&base)
+                .output();
+
+            let mgr = SandboxManager::new(Arc::new(|_| {}));
+            let mut params = base_exec_params(
+                "test-deep-and-symlink",
+                "cmd.exe",
+                vec![
+                    "/C".to_string(),
+                    "echo deep-new>a\\b\\c\\d\\e\\f\\g\\h\\target.txt & echo many-new>many\\f_1619.txt".to_string(),
+                ],
+                &ws,
+                vec![ws.to_string_lossy().to_string()],
+                base_env(),
+            );
+            params.protected_paths = vec![
+                env_link.to_string_lossy().to_string(),
+                junc.to_string_lossy().to_string(),
+            ];
+
+            let res = mgr
+                .exec(params)
+                .expect("exec with deep files and symlink protected path must succeed");
+            assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+            assert!(res.acl_cleaned);
+            assert_eq!(fs::read_to_string(&deep_file).unwrap().trim(), "deep-new");
+            assert_eq!(
+                fs::read_to_string(&last_many_file).unwrap().trim(),
+                "many-new"
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

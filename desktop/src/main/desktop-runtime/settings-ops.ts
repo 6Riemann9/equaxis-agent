@@ -7,6 +7,7 @@ import type { BrowserManager } from "../browser-manager.js";
 import {
   clearStorageTarget,
   deleteDesktopSkill,
+  defaultEquaxisHomeDir,
   exportSettingsBundle,
   getPrivacyOverview,
   getStorageStats,
@@ -327,4 +328,30 @@ export async function notificationsTestOperation(
 ): Promise<P.NotificationDispatchResult> {
   const settings = readDesktopSettings(ctx.settingsFile);
   return await testDesktopNotification(params?.channel ?? "all", settings, ctx.notificationDeps);
+}
+
+/** 校验并导出诊断压缩包到受权工作区或诊断目录 */
+export async function diagnosticsExportBundleOperation(
+  ctx: SettingsOpsContext,
+  params: P.DiagnosticBundleExportInput | undefined,
+  extra: { desktopRoot: string; startupTrace: P.StartupTraceSnapshot }
+): Promise<P.DiagnosticBundleExportResult> {
+  const cwd = params?.cwd ? ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd) : undefined;
+  const settingsDiagDir = path.join(path.dirname(path.resolve(ctx.settingsFile)), "diagnostics");
+  const defaultDiagDir = path.join(defaultEquaxisHomeDir(), "diagnostics");
+  const allowedOutputRoots = [
+    ...ctx.workspaceAuth.getAuthorizedWorkspaceRoots(),
+    defaultDiagDir,
+    settingsDiagDir
+  ];
+  const { exportDiagnosticBundle } = await import("../diagnostics-bundle.js");
+  return await exportDiagnosticBundle({
+    outputDir: params?.outputDir,
+    cwd,
+    repoRoot: ctx.repoRoot,
+    desktopRoot: extra.desktopRoot,
+    settingsPath: ctx.settingsFile,
+    allowedOutputRoots,
+    startupTrace: extra.startupTrace
+  });
 }

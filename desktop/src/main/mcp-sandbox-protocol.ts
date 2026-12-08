@@ -23,7 +23,7 @@ export const MCP_SANDBOX_SCHEME_PRIVILEGE = {
  * 仅允许沙箱自身内联样式/脚本及 data:/blob: 媒体，严禁网络请求、表单提交、嵌套子帧与非宿主嵌入。
  */
 export const MCP_SANDBOX_HTTP_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; frame-ancestors equaxis: http://127.0.0.1:* http://localhost:*; form-action 'none'; base-uri 'none'";
+  "default-src 'none'; sandbox allow-scripts; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; frame-ancestors equaxis: http://127.0.0.1:* http://localhost:*; form-action 'none'; base-uri 'none'";
 
 const DOC_PATH_PATTERN = /^\/([0-9a-f-]{36})\.html$/i;
 

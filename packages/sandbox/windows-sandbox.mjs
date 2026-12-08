@@ -96,6 +96,15 @@ function matchProtectedName(name, patternLower) {
   return lower === patternLower;
 }
 
+function isExistingNonSymlinkPath(targetPath) {
+  try {
+    const st = fs.lstatSync(targetPath);
+    return !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 function collectMatchingPathsRecursive(rootDir, parsedPatterns, out, maxDepth = 8) {
   const visit = (dirPath, depth) => {
     if (depth > maxDepth) return;
@@ -154,14 +163,14 @@ export function expandProtectedPathsForWindows(spec) {
     if (!clean) continue;
 
     if (path.isAbsolute(clean)) {
-      if (fs.existsSync(clean)) out.add(path.resolve(clean));
+      if (isExistingNonSymlinkPath(clean)) out.add(path.resolve(clean));
       continue;
     }
     relativePatterns.push(clean.toLowerCase());
     if (!clean.includes("*")) {
       for (const root of roots) {
         const candidate = path.resolve(root, clean);
-        if (fs.existsSync(candidate)) {
+        if (isExistingNonSymlinkPath(candidate)) {
           out.add(candidate);
         }
       }

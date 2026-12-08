@@ -58,46 +58,118 @@ export function findMatchingSessionApprovalRuleInList(
   return rules.find((rule) => rule.signature === cleanSig);
 }
 
+function enqueueSyncCommand(pendingCommands: string[], command: string): void {
+  const clean = command.trim();
+  if (!clean) return;
+  if (clean === "/approval-rules clear") {
+    pendingCommands.length = 0;
+    pendingCommands.push(clean);
+    return;
+  }
+  if (!pendingCommands.includes("/approval-rules clear") && !pendingCommands.includes(clean)) {
+    pendingCommands.push(clean);
+  }
+}
+
+export async function flushPendingApprovalRuleSyncs(params: {
+  pendingCommands: string[];
+  rpc: PiRpcClientInstance | null;
+  isAlive: boolean;
+  isRunning?: boolean;
+}): Promise<number> {
+  if (params.pendingCommands.length === 0 || !params.rpc || !params.isAlive) {
+    return 0;
+  }
+  let hasCmd = false;
+  try {
+    const commands =
+      typeof params.rpc.getCommands === "function" ? await params.rpc.getCommands() : [];
+    hasCmd = Array.isArray(commands)
+      ? commands.some((cmd) => String(cmd?.name ?? "").replace(/^\//, "") === "approval-rules")
+      : false;
+  } catch (err) {
+    console.warn(
+      `[pi-rpc-adapter] failed to query commands for approval-rules sync: ${fallbackRedactText(
+        err instanceof Error ? err.message : String(err),
+        240,
+        true
+      )}`
+    );
+    return 0;
+  }
+  if (!hasCmd) {
+    return 0;
+  }
+
+  let flushed = 0;
+  while (params.pendingCommands.length > 0) {
+    const cmd = params.pendingCommands.shift()!;
+    try {
+      await params.rpc.prompt(cmd);
+      flushed += 1;
+    } catch (err) {
+      params.pendingCommands.unshift(cmd);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const alreadyBusy = /already processing|specify streamingBehavior/i.test(rawMsg);
+      if (!alreadyBusy || !params.isRunning) {
+        console.warn(
+          `[pi-rpc-adapter] failed to sync approval-rules revoke via RPC: ${fallbackRedactText(
+            rawMsg,
+            240,
+            true
+          )}`
+        );
+      }
+      break;
+    }
+  }
+  return flushed;
+}
+
 export async function revokeSessionApprovalRuleWithSync(params: {
   rules: SessionApprovalRuleItem[];
   idOrSignature?: string;
   rpc: PiRpcClientInstance | null;
   isAlive: boolean;
   isRunning: boolean;
+  pendingCommands?: string[];
 }): Promise<number> {
   const target = typeof params.idOrSignature === "string" ? params.idOrSignature.trim() : "";
+  const queue = params.pendingCommands ?? [];
   let removed = 0;
+
   if (!target || target === "*") {
     removed = params.rules.length;
     params.rules.length = 0;
+    enqueueSyncCommand(queue, "/approval-rules clear");
   } else {
+    const matchedSignatures: string[] = [];
     for (let i = params.rules.length - 1; i >= 0; i -= 1) {
       const rule = params.rules[i];
       if (rule.id === target || rule.signature === target) {
+        const sig = String(rule.signature ?? "").trim();
+        if (sig && !matchedSignatures.includes(sig)) {
+          matchedSignatures.push(sig);
+        }
         params.rules.splice(i, 1);
         removed += 1;
       }
     }
-  }
-  if (params.rpc && params.isAlive && !params.isRunning) {
-    try {
-      const commands =
-        typeof params.rpc.getCommands === "function" ? await params.rpc.getCommands() : [];
-      const hasCmd = Array.isArray(commands)
-        ? commands.some((cmd) => String(cmd?.name ?? "").replace(/^\//, "") === "approval-rules")
-        : false;
-      if (hasCmd) {
-        await params.rpc.prompt(target ? `/approval-rules revoke ${target}` : "/approval-rules clear");
+    if (matchedSignatures.length > 0) {
+      for (const sig of matchedSignatures) {
+        enqueueSyncCommand(queue, `/approval-rules revoke ${sig}`);
       }
-    } catch (err) {
-      console.warn(
-        `[pi-rpc-adapter] failed to sync approval-rules revoke via RPC: ${fallbackRedactText(
-          err instanceof Error ? err.message : String(err),
-          240,
-          true
-        )}`
-      );
+    } else if (!target.startsWith("sar_")) {
+      // Desktop 未命中本地规则表时（如直传签名或 Harness 侧 sar- ID），透传 target
+      enqueueSyncCommand(queue, `/approval-rules revoke ${target}`);
     }
   }
+
+  await flushPendingApprovalRuleSyncs({
+    pendingCommands: queue,
+    rpc: params.rpc,
+    isAlive: params.isAlive,
+    isRunning: params.isRunning
+  });
   return removed;
 }

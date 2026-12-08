@@ -307,18 +307,27 @@ export function revokeSessionApprovalRule(state, idOrSignature) {
   }
   const target = String(idOrSignature ?? "").trim();
   if (!target) return false;
-  let idx = state.sessionApprovalRules.findIndex(
-    (entry) => entry && (entry.id === target || entry.signature === target)
-  );
-  if (idx === -1 && /^\d+$/.test(target)) {
-    const oneBased = Number(target);
-    if (oneBased >= 1 && oneBased <= state.sessionApprovalRules.length) {
-      idx = oneBased - 1;
+  if (target === "*") {
+    state.sessionApprovalRules.length = 0;
+    return true;
+  }
+  let removed = 0;
+  for (let i = state.sessionApprovalRules.length - 1; i >= 0; i -= 1) {
+    const entry = state.sessionApprovalRules[i];
+    if (entry && (entry.id === target || entry.signature === target)) {
+      state.sessionApprovalRules.splice(i, 1);
+      removed += 1;
     }
   }
-  if (idx === -1) return false;
-  state.sessionApprovalRules.splice(idx, 1);
-  return true;
+  if (removed > 0) return true;
+  if (/^\d+$/.test(target)) {
+    const oneBased = Number(target);
+    if (oneBased >= 1 && oneBased <= state.sessionApprovalRules.length) {
+      state.sessionApprovalRules.splice(oneBased - 1, 1);
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

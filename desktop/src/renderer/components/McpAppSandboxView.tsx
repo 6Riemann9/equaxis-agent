@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { EquaxisDesktopApi } from "@shared/protocol";
 import { createTranslator, useT, type Locale } from "../lib/i18n";
 import {
@@ -157,29 +157,69 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
     level: McpAppNotifyLevel;
     message: string;
   } | null>(null);
-  const [pendingConfirm, setPendingConfirm] = useState<{
-    info: McpAppPendingConfirmation;
-    resolve: (approved: boolean) => void;
-  } | null>(null);
+  const [confirmQueue, setConfirmQueue] = useState<
+    Array<{
+      info: McpAppPendingConfirmation;
+      resolve: (approved: boolean) => void;
+    }>
+  >([]);
+  const confirmQueueRef = useRef<
+    Array<{
+      info: McpAppPendingConfirmation;
+      resolve: (approved: boolean) => void;
+    }>
+  >([]);
   const [devStateSnapshot, setDevStateSnapshot] = useState<McpAppDevAppState>(() =>
     activeDevStore.beginReload(appUri, reloadEpoch, nonce)
   );
+
+  const enqueueConfirm = useCallback(
+    (entry: { info: McpAppPendingConfirmation; resolve: (approved: boolean) => void }) => {
+      confirmQueueRef.current = [...confirmQueueRef.current, entry];
+      setConfirmQueue(confirmQueueRef.current);
+    },
+    []
+  );
+
+  const resolveHeadConfirm = useCallback((approved: boolean) => {
+    const [head, ...rest] = confirmQueueRef.current;
+    if (!head) return;
+    confirmQueueRef.current = rest;
+    setConfirmQueue(rest);
+    head.resolve(approved);
+  }, []);
+
+  const rejectAllPendingConfirms = useCallback(() => {
+    const pending = confirmQueueRef.current;
+    if (pending.length === 0) return;
+    confirmQueueRef.current = [];
+    setConfirmQueue([]);
+    for (const entry of pending) {
+      entry.resolve(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      rejectAllPendingConfirms();
+    };
+  }, [rejectAllPendingConfirms]);
 
   useEffect(() => {
     setFrameHeight(MCP_APP_DEFAULT_HEIGHT);
     setBridgeReady(false);
     setReportedTitle(null);
     setLastNotice(null);
-    setPendingConfirm((prev) => {
-      if (prev) prev.resolve(false);
-      return null;
-    });
+    rejectAllPendingConfirms();
     setDevStateSnapshot(activeDevStore.beginReload(appUri, reloadEpoch, nonce));
-  }, [nonce, appUri, reloadEpoch, activeDevStore]);
+  }, [nonce, appUri, reloadEpoch, activeDevStore, rejectAllPendingConfirms]);
 
   const actionBridge = useMemo(() => {
     if (!enableActionBridge) return null;
+    // 沙箱 iframe 严格锁定 sandbox="allow-scripts"（不含 allow-same-origin），Chromium 中其 event.origin 恒为 opaque "null"；
+    // 外层 window message 监听已校验 event.source === iframeRef.current?.contentWindow 且 nonce 精确匹配，故默认显式放行 "null"。
     return createMcpAppActionBridge({
+      allowOpaqueOrigin: true,
       ...bridgePolicy,
       devStateStore: bridgePolicy?.devStateStore ?? activeDevStore,
       confirmAction:
@@ -187,13 +227,13 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
         ((req) =>
           new Promise<boolean>((resolve) => {
             const id = req.requestId || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-            setPendingConfirm({
+            enqueueConfirm({
               info: { id, action: req.action, origin: req.origin, params: req.params },
               resolve
             });
           }))
     });
-  }, [enableActionBridge, bridgePolicy, activeDevStore]);
+  }, [enableActionBridge, bridgePolicy, activeDevStore, enqueueConfirm]);
 
   useEffect(() => {
     if (!sandboxedHtml || typeof registerSandboxDoc !== "function") {
@@ -207,7 +247,14 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
     void registerSandboxDoc(sandboxedHtml)
       .then((url) => {
         if (!cancelled) {
-          setSandboxUrl(typeof url === "string" && url.startsWith("equaxis-sandbox://") ? url : null);
+          const validUrl = typeof url === "string" && url.startsWith("equaxis-sandbox://") ? url : null;
+          if (validUrl) {
+            setSandboxUrl(validUrl);
+            setSandboxProtocolFailed(false);
+          } else {
+            setSandboxUrl(null);
+            setSandboxProtocolFailed(true);
+          }
         }
       })
       .catch(() => {
@@ -471,13 +518,8 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
         enableActionBridge={enableActionBridge}
         devMode={devMode}
         devState={devStateSnapshot}
-        pendingConfirmation={pendingConfirm?.info ?? null}
-        onResolveConfirmation={(approved) => {
-          setPendingConfirm((prev) => {
-            if (prev) prev.resolve(approved);
-            return null;
-          });
-        }}
+        pendingConfirmation={confirmQueue[0]?.info ?? null}
+        onResolveConfirmation={resolveHeadConfirm}
         onClearLogs={() => {
           setDevStateSnapshot(activeDevStore.clearLogs(appUri));
         }}

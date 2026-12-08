@@ -87,6 +87,37 @@ pub(super) fn aborted_exec_result(
     }
 }
 
+struct ActiveJobGuard<'a> {
+    registry: &'a Mutex<RunRegistry>,
+    run_id: String,
+    active: bool,
+}
+
+impl<'a> ActiveJobGuard<'a> {
+    fn new(registry: &'a Mutex<RunRegistry>, run_id: String) -> Self {
+        Self {
+            registry,
+            run_id,
+            active: true,
+        }
+    }
+
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            if let Ok(mut reg) = self.registry.lock() {
+                reg.active_jobs.remove(&self.run_id);
+            }
+        }
+    }
+}
+
+impl Drop for ActiveJobGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 struct SpawnedProcessArgs<'a> {
     run_id: String,
     start: Instant,
@@ -137,6 +168,7 @@ fn run_spawned_process(
     }
 
     let aborted_flag = Arc::new(AtomicBool::new(false));
+    let mut active_job_guard = None;
     let pre_cancelled = if let Ok(mut reg) = registry.lock() {
         if reg.take_cancelled(&run_id) {
             true
@@ -145,6 +177,7 @@ fn run_spawned_process(
                 run_id.clone(),
                 (job.raw() as isize, Arc::clone(&aborted_flag)),
             );
+            active_job_guard = Some(ActiveJobGuard::new(registry, run_id.clone()));
             false
         }
     } else {
@@ -156,6 +189,7 @@ fn run_spawned_process(
             TerminateProcess(child_proc.raw(), 137);
             TerminateJobObject(job.raw(), 137);
         }
+        drop(active_job_guard);
         drop(pipes.stdout_read);
         drop(pipes.stderr_read);
         drop(child_thread);
@@ -198,8 +232,9 @@ fn run_spawned_process(
         }
     }
 
-    if let Ok(mut reg) = registry.lock() {
-        reg.active_jobs.remove(&run_id);
+    // 必须先从 active_jobs 移除并释放锁，再 drop(job) 关闭 Job Object 句柄，彻底消除 kill 并发 UAF
+    if let Some(mut guard) = active_job_guard.take() {
+        guard.release();
     }
     let aborted = aborted_flag.load(Ordering::SeqCst);
 

@@ -446,3 +446,55 @@ test("M19 UI SSR 与 i18n 双语渲染：PluginsTab/MarketplacePanel 与 McpAppS
   assert.ok(confirmHtml.includes("write_patch"));
   assert.ok(confirmHtml.includes("Approve"));
 });
+
+test("[P2-19] Action Bridge 显式支持 opaque 'null' origin 与 McpAppSandboxView 并发队列/协议空回退", async () => {
+  const { mcpApps } = await loadM19UiModules();
+  const { createMcpAppActionBridge } = mcpApps;
+
+  // 1) 未显式允许时拒绝 "null"；开启 allowOpaqueOrigin 或 allowedOrigins:["null"] 时放行并通过 "*" 回传
+  const opaqueResponses = [];
+  const opaqueWindow = {
+    postMessage(msg, targetOrigin) {
+      opaqueResponses.push({ msg, targetOrigin });
+    }
+  };
+  const bridgeAllowNull = createMcpAppActionBridge({
+    allowOpaqueOrigin: true,
+    allowedReadOnlyTools: ["read_metrics"],
+    executeTool: async () => ({ metric: 99 })
+  });
+  const okNull = await bridgeAllowNull.handleBridgeEvent({
+    data: { type: "mcp:action", nonce: "n-null", requestId: "req-null-1", payload: { action: "read_metrics" } },
+    origin: "null",
+    expectedNonce: "n-null",
+    appUri: "ui://sandbox/null-origin",
+    targetWindow: opaqueWindow
+  });
+  assert.equal(okNull?.ok, true);
+  assert.equal(okNull?.code, "OK");
+  assert.equal(opaqueResponses.length, 1);
+  assert.equal(opaqueResponses[0].targetOrigin, "*");
+  assert.equal(opaqueResponses[0].msg.requestId, "req-null-1");
+
+  const bridgeExplicitList = createMcpAppActionBridge({
+    allowedOrigins: ["null"],
+    allowedReadOnlyTools: ["read_metrics"],
+    executeTool: async () => ({ viaList: true })
+  });
+  const okList = await bridgeExplicitList.invokeAction(
+    { action: "read_metrics", origin: "null", appUri: "ui://sandbox/null-list", nonce: "n-list" },
+    { targetWindow: opaqueWindow }
+  );
+  assert.equal(okList.ok, true);
+  assert.equal(opaqueResponses[1].targetOrigin, "*");
+
+  // 2) 验证 McpAppSandboxView 显式开启 allowOpaqueOrigin、FIFO 并发确认队列清理及协议无效 URL 回退 srcDoc
+  const viewSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "McpAppSandboxView.tsx"),
+    "utf8"
+  );
+  assert.ok(viewSrc.includes("allowOpaqueOrigin: true"));
+  assert.ok(viewSrc.includes("confirmQueueRef"));
+  assert.ok(viewSrc.includes("rejectAllPendingConfirms"));
+  assert.ok(viewSrc.includes("setSandboxProtocolFailed(true)"));
+});
