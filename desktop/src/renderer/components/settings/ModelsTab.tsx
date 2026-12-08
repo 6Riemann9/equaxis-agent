@@ -769,7 +769,7 @@ export const ModelsTab: React.FC = () => {
                         size="sm"
                         showBadgeFrame
                       />
-                      <span className="truncate">{preset.label}</span>
+                      <span className="truncate">{t(preset.labelKey)}</span>
                     </span>
                     <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
                       {preset.api.split("-")[0]}

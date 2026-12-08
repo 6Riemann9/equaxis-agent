@@ -1,8 +1,9 @@
 import type { ModelApiProtocol } from "@shared/protocol";
+import type { I18nKey } from "../../lib/i18n";
 
 export interface ProviderPreset {
   presetId: string;
-  label: string;
+  labelKey: I18nKey;
   id: string;
   name: string;
   api: ModelApiProtocol;
@@ -13,7 +14,7 @@ export interface ProviderPreset {
 export const NEW_PROVIDER_PRESETS: readonly ProviderPreset[] = [
   {
     presetId: "openai-compat",
-    label: "OpenAI 兼容中转站",
+    labelKey: "sx.models.preset.openaiCompat",
     id: "custom-openai",
     name: "Custom OpenAI Gateway",
     api: "openai-completions",
@@ -22,7 +23,7 @@ export const NEW_PROVIDER_PRESETS: readonly ProviderPreset[] = [
   },
   {
     presetId: "anthropic-compat",
-    label: "Anthropic Claude 接口",
+    labelKey: "sx.models.preset.anthropicCompat",
     id: "custom-anthropic",
     name: "Custom Anthropic Gateway",
     api: "anthropic-messages",
@@ -31,7 +32,7 @@ export const NEW_PROVIDER_PRESETS: readonly ProviderPreset[] = [
   },
   {
     presetId: "deepseek-compat",
-    label: "DeepSeek 兼容接口",
+    labelKey: "sx.models.preset.deepseekCompat",
     id: "custom-deepseek",
     name: "Custom DeepSeek",
     api: "openai-completions",
@@ -40,7 +41,7 @@ export const NEW_PROVIDER_PRESETS: readonly ProviderPreset[] = [
   },
   {
     presetId: "gemini-compat",
-    label: "Google Gemini 接口",
+    labelKey: "sx.models.preset.geminiCompat",
     id: "custom-gemini",
     name: "Custom Gemini",
     api: "google-generative-ai",
@@ -49,7 +50,7 @@ export const NEW_PROVIDER_PRESETS: readonly ProviderPreset[] = [
   },
   {
     presetId: "ollama-local",
-    label: "Ollama 本地模型",
+    labelKey: "sx.models.preset.ollamaLocal",
     id: "ollama",
     name: "Ollama (Local)",
     api: "openai-completions",
