@@ -1,12 +1,14 @@
-import React from "react";
+import React, { useRef } from "react";
 import { ShieldAlert, ShieldCheck, X } from "lucide-react";
 import type { WorkspaceTrustStatus } from "@shared/protocol";
 import { createTranslator } from "../lib/i18n";
+import { useFocusTrap } from "../lib/useFocusTrap";
 
 export interface WorkspaceTrustModalProps {
   locale: "zh" | "en";
   status: WorkspaceTrustStatus;
   submitting: boolean;
+  errorMessage?: string | null;
   onTrust: () => void;
   onKeepRestricted: () => void;
 }
@@ -19,14 +21,24 @@ export const WorkspaceTrustModal: React.FC<WorkspaceTrustModalProps> = ({
   locale,
   status,
   submitting,
+  errorMessage = null,
   onTrust,
   onKeepRestricted
 }) => {
   const t = createTranslator(locale);
   const fingerprintChanged = status.reason === "git_fingerprint_changed";
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useFocusTrap(dialogRef, {
+    active: true,
+    onEscape: () => {
+      if (!submitting) onKeepRestricted();
+    }
+  });
 
   return (
     <div
+      ref={dialogRef}
       data-testid="workspace-trust-modal"
       role="dialog"
       aria-modal="true"
@@ -74,6 +86,15 @@ export const WorkspaceTrustModal: React.FC<WorkspaceTrustModalProps> = ({
             </ul>
           )}
         </div>
+
+        {errorMessage && (
+          <div
+            role="alert"
+            className="mt-3 rounded-lg border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]"
+          >
+            {errorMessage}
+          </div>
+        )}
 
         <div className="mt-4 flex flex-wrap items-center justify-end gap-2.5">
           <button

@@ -1,6 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { AlertTriangle, FileCode2, History, MessageSquareWarning, RotateCcw, Trash2, Undo2, X } from "lucide-react";
 import { createTranslator, useT, type Locale } from "../../lib/i18n";
+import { useFocusTrap } from "../../lib/useFocusTrap";
 import { formatCheckpointTime, type CheckpointRestorePreview } from "./ChangesDiffHelpers";
 
 const DEFAULT_VISIBLE_FILE_LIMIT = 12;
@@ -89,23 +91,19 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
   const t = createTranslator(resolvedLocale);
   const [showAllRestored, setShowAllRestored] = useState(false);
   const [showAllDeleted, setShowAllDeleted] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setShowAllRestored(false);
     setShowAllDeleted(false);
   }, [preview?.checkpoint.id, preview?.mode]);
 
-  useEffect(() => {
-    if (!preview) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !restoring) {
-        e.preventDefault();
-        onCancel();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [preview, restoring, onCancel]);
+  useFocusTrap(dialogRef, {
+    active: Boolean(preview),
+    onEscape: () => {
+      if (!restoring) onCancel();
+    }
+  });
 
   if (!preview) return null;
 
@@ -114,7 +112,7 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
   const restoredFiles = dryRunResult.restoredFiles ?? [];
   const deletedFiles = dryRunResult.deletedFiles ?? [];
 
-  return (
+  const modalNode = (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
       onMouseDown={(e) => {
@@ -122,8 +120,10 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
+        aria-label={checkpoint.label || checkpoint.id}
         data-testid="checkpoint-restore-confirm-dialog"
         className="w-full max-w-lg rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 font-sans text-[var(--text-primary)] shadow-2xl"
       >
@@ -293,4 +293,9 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
       </div>
     </div>
   );
+
+  if (typeof document !== "undefined" && document.body && typeof document.createElement === "function") {
+    return createPortal(modalNode, document.body);
+  }
+  return modalNode;
 };

@@ -5,6 +5,7 @@ import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import { useFocusTrap } from "../lib/useFocusTrap";
+import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 interface PaletteCommand {
@@ -346,8 +347,6 @@ export const CommandPalette: React.FC = () => {
     }
     setOpen(false);
     if (entry.kind === "session") {
-      setSidebarView("sessions");
-      setTopMode("code");
       await selectSession(entry.hit.session);
     } else if (entry.kind === "file") {
       setSidebarView("sessions");
@@ -359,6 +358,7 @@ export const CommandPalette: React.FC = () => {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposingKeyEvent(e)) return;
     if (entries.length === 0) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();

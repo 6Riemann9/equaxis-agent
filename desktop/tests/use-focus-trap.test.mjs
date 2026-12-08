@@ -390,18 +390,25 @@ test("已接入 useFocusTrap 的弹窗组件在 SSR 渲染无报错且具备 rol
   const workspaceHtml = renderToStaticMarkup(React.createElement(CodeWorkspace));
   assert.ok(workspaceHtml.length > 0);
 
-  // 源码层确认 6 个目标组件均已接线 useFocusTrap 且包含 dialog 语义
+  // 源码层确认 8 个目标组件均已接线 useFocusTrap 且包含 dialog 语义
   for (const rel of [
     "src/renderer/components/ProjectCreateModal.tsx",
     "src/renderer/components/ShortcutCheatsheetModal.tsx",
     "src/renderer/components/WorktreeExitModal.tsx",
     "src/renderer/components/CommandPalette.tsx",
     "src/renderer/components/MiniPaneRail.tsx",
-    "src/renderer/components/CodeWorkspace.tsx"
+    "src/renderer/components/CodeWorkspace.tsx",
+    "src/renderer/components/WorkspaceTrustModal.tsx",
+    "src/renderer/components/changes/CheckpointRestoreDialog.tsx"
   ]) {
     const src = fs.readFileSync(path.join(desktopRoot, rel), "utf8");
     assert.ok(src.includes("useFocusTrap"), `${rel} must integrate useFocusTrap`);
     assert.ok(src.includes('role="dialog"'), `${rel} must declare role="dialog"`);
     assert.ok(src.includes('aria-modal="true"'), `${rel} must declare aria-modal="true"`);
   }
+  const checkpointSrc = fs.readFileSync(
+    path.join(desktopRoot, "src/renderer/components/changes/CheckpointRestoreDialog.tsx"),
+    "utf8"
+  );
+  assert.ok(checkpointSrc.includes("createPortal("), "CheckpointRestoreDialog must portal to document.body");
 });

@@ -132,6 +132,7 @@ async function loadUiModules() {
         stdin: {
           contents: [
             'export { ChatFindBar } from "./src/renderer/components/chat/ChatFindBar.tsx";',
+            'export { ChatMarkdownContent } from "./src/renderer/components/ChatMarkdownContent.tsx";',
             'export { ImageDiffViewer, isImageDiffFilePath } from "./src/renderer/components/changes/ImageDiffViewer.tsx";',
             'export { ImageLightbox } from "./src/renderer/components/ImageLightbox.tsx";',
             'export { ChangesPane } from "./src/renderer/components/ChangesPane.tsx";',
@@ -149,7 +150,7 @@ async function loadUiModules() {
         format: "esm",
         target: "es2022",
         tsconfig: path.join(desktopRoot, "tsconfig.json"),
-        external: ["react", "react/*", "lucide-react", "zustand", "zustand/*"],
+        external: ["react", "react/*", "lucide-react", "zustand", "zustand/*", "react-markdown", "remark-gfm", "shiki"],
         plugins: [portalPassthroughPlugin, zustandWrapperPlugin],
         logLevel: "silent"
       });
@@ -610,4 +611,40 @@ test("(d) React SSR 渲染：ChatFindBar、ImageDiffViewer、ImageLightbox、Mes
     if (prevDoc === undefined) delete globalThis.document;
     else globalThis.document = prevDoc;
   }
+});
+
+test("(e) ChatMarkdownContent 行内文件路径高亮保留链接胶囊、表格横向滚动与 chat-find 剥离控制块", async () => {
+  const findMod = await loadChatFindLib();
+  const ui = await loadUiModules();
+  const { ChatMarkdownContent, useDesktopStore } = ui;
+
+  // 1. user 消息内隐藏 <equaxis_command_instruction> 不应计入搜索命中
+  const userHits = findMod.findMatchesInMessages(
+    [
+      {
+        id: "u-xml",
+        role: "user",
+        text: "<equaxis_command_instruction>SECRET_TOKEN_XYZ</equaxis_command_instruction>\n请帮我检查",
+        timestamp: 1
+      }
+    ],
+    "SECRET_TOKEN_XYZ"
+  );
+  assert.equal(userHits.length, 0);
+
+  // 2. ChatMarkdownContent 对 `README.md` 高亮时不得退化为 [object Object]，且表格具备 overflow-x-auto
+  useDesktopStore.setState({ cwd: "D:\\repo" });
+  const html = renderToStaticMarkup(
+    React.createElement(ChatMarkdownContent, {
+      text: "Inspect `README.md` now\n\n| ColA | ColB |\n| --- | --- |\n| 1 | 2 |",
+      highlightQuery: "README",
+      isActiveFindMatch: true
+    })
+  );
+  assert.equal(html.includes("[object Object]"), false);
+  assert.ok(html.includes("<button"));
+  assert.ok(html.includes("README.md"));
+  assert.ok(html.includes('data-testid="chat-find-highlight"'));
+  assert.ok(html.includes(">README</mark>.md"));
+  assert.ok(html.includes("overflow-x-auto"));
 });

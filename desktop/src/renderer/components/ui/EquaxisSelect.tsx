@@ -33,6 +33,36 @@ export interface EquaxisSelectProps<T extends string = string> {
   dataTestId?: string;
 }
 
+function isTriggerVisibleInAncestors(el: HTMLElement): boolean {
+  const rect = el.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return false;
+  if (
+    rect.bottom <= 0 ||
+    rect.top >= window.innerHeight ||
+    rect.right <= 0 ||
+    rect.left >= window.innerWidth
+  ) {
+    return false;
+  }
+  let parent = el.parentElement;
+  while (parent && parent !== document.body && parent !== document.documentElement) {
+    const style = window.getComputedStyle(parent);
+    if (/(hidden|auto|scroll|clip)/.test(`${style.overflow}${style.overflowY}${style.overflowX}`)) {
+      const pr = parent.getBoundingClientRect();
+      if (
+        rect.bottom <= pr.top ||
+        rect.top >= pr.bottom ||
+        rect.right <= pr.left ||
+        rect.left >= pr.right
+      ) {
+        return false;
+      }
+    }
+    parent = parent.parentElement;
+  }
+  return true;
+}
+
 /**
  * 全站统一主题自适应下拉选单组件：
  * 通过 document.body Portal 与视口防碰撞定位消除裁剪问题，完整支持键盘导航、分组、内联搜索与主题阴影。
@@ -49,8 +79,8 @@ export function EquaxisSelect<T extends string>({
   menuClassName = "",
   size = "md",
   searchable,
-  searchPlaceholder = "筛选选项...",
-  emptyText = "无匹配选项",
+  searchPlaceholder = "Filter options...",
+  emptyText = "No matching options",
   mono = false,
   dataTestId
 }: EquaxisSelectProps<T>) {
@@ -118,9 +148,27 @@ export function EquaxisSelect<T extends string>({
     return undefined;
   }, [open, showSearch]);
 
+  const closeMenu = useCallback(() => {
+    setOpen(false);
+    setQuery("");
+  }, []);
+
   useEffect(() => {
     if (!open) return;
-    const onResizeOrScroll = () => updateMenuPosition();
+    const syncOrCloseOnScrollResize = () => {
+      const triggerEl = triggerRef.current;
+      if (!triggerEl || !isTriggerVisibleInAncestors(triggerEl)) {
+        closeMenu();
+        return;
+      }
+      updateMenuPosition();
+    };
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Node && menuRef.current?.contains(e.target)) {
+        return;
+      }
+      syncOrCloseOnScrollResize();
+    };
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (
@@ -129,38 +177,56 @@ export function EquaxisSelect<T extends string>({
       ) {
         return;
       }
-      setOpen(false);
+      closeMenu();
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposingKeyEvent(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
+        closeMenu();
+        triggerRef.current?.focus({ preventScroll: true });
       }
     };
 
-    window.addEventListener("resize", onResizeOrScroll);
-    window.addEventListener("scroll", onResizeOrScroll, true);
+    window.addEventListener("resize", syncOrCloseOnScrollResize);
+    window.addEventListener("scroll", onScroll, true);
     document.addEventListener("mousedown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
-      window.removeEventListener("resize", onResizeOrScroll);
-      window.removeEventListener("scroll", onResizeOrScroll, true);
+      window.removeEventListener("resize", syncOrCloseOnScrollResize);
+      window.removeEventListener("scroll", onScroll, true);
       document.removeEventListener("mousedown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [open, updateMenuPosition]);
+  }, [open, updateMenuPosition, closeMenu]);
+
+  useEffect(() => {
+    optionRefs.current.length = visibleFlat.length;
+    if (!open) return;
+    if (visibleFlat.length === 0) {
+      if (activeIndex !== -1) setActiveIndex(-1);
+      return;
+    }
+    if (
+      activeIndex < 0 ||
+      activeIndex >= visibleFlat.length ||
+      visibleFlat[activeIndex]?.disabled
+    ) {
+      const clamped = Math.min(Math.max(0, activeIndex), visibleFlat.length - 1);
+      const fallback = !visibleFlat[clamped]?.disabled
+        ? clamped
+        : stepEnabledOptionIndex(visibleFlat, -1, "first");
+      if (fallback !== activeIndex) {
+        setActiveIndex(fallback);
+      }
+    }
+  }, [open, visibleFlat, activeIndex]);
 
   useEffect(() => {
     if (!open || activeIndex < 0) return;
     optionRefs.current[activeIndex]?.scrollIntoView({ block: "nearest" });
   }, [open, activeIndex]);
-
-  const closeMenu = useCallback(() => {
-    setOpen(false);
-    setQuery("");
-  }, []);
 
   const commitValue = useCallback(
     (item: SelectOptionItem<T>) => {
@@ -204,6 +270,12 @@ export function EquaxisSelect<T extends string>({
         commitValue(targetItem);
       }
     } else if (e.key === "Tab") {
+      const focusInMenu =
+        typeof document !== "undefined" &&
+        Boolean(menuRef.current && document.activeElement && menuRef.current.contains(document.activeElement));
+      if (focusInMenu) {
+        triggerRef.current?.focus({ preventScroll: true });
+      }
       closeMenu();
     }
   };
@@ -256,7 +328,7 @@ export function EquaxisSelect<T extends string>({
                 {query && (
                   <button
                     type="button"
-                    aria-label={emptyText === "无匹配选项" ? "清空筛选" : "Clear filter"}
+                    aria-label="Clear filter"
                     onClick={() => {
                       setQuery("");
                       setActiveIndex(stepEnabledOptionIndex(allFlat, -1, "first"));

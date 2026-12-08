@@ -17,7 +17,9 @@ import {
   X
 } from "lucide-react";
 import { translate, useT, type I18nKey } from "../lib/i18n";
+import { normalizeProjectPathKey } from "../lib/layout-presets";
 import { useFocusTrap } from "../lib/useFocusTrap";
+import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
 import {
@@ -330,12 +332,15 @@ export const SettingsModal: React.FC = () => {
     return counts;
   }, [searchMatches]);
 
+  const selectedProjectKey = settingsSelectedProject
+    ? normalizeProjectPathKey(settingsSelectedProject)
+    : "";
   const selectedProjectItem = useMemo(
     () =>
-      registeredProjects.find((p) => p.path === settingsSelectedProject) ??
+      registeredProjects.find((p) => normalizeProjectPathKey(p.path) === selectedProjectKey) ??
       registeredProjects[0] ??
       null,
-    [registeredProjects, settingsSelectedProject]
+    [registeredProjects, selectedProjectKey]
   );
 
   const tabLabelById = useMemo(() => {
@@ -463,6 +468,7 @@ export const SettingsModal: React.FC = () => {
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isImeComposingKeyEvent(e)) return;
                     if (e.key === "Enter" && searchMatches.length > 0) {
                       e.preventDefault();
                       setSettingsActiveTab(searchMatches[0].tab);
@@ -645,7 +651,12 @@ export const SettingsModal: React.FC = () => {
                 ) : (
                   registeredProjects.map((proj) => {
                     const isSelected =
-                      activeTab === "projects" && selectedProjectItem?.path === proj.path;
+                      activeTab === "projects" &&
+                      Boolean(
+                        selectedProjectItem &&
+                          normalizeProjectPathKey(selectedProjectItem.path) ===
+                            normalizeProjectPathKey(proj.path)
+                      );
                     const hits = matchCountByTab.projects ?? 0;
                     return (
                       <button

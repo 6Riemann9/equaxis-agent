@@ -37,6 +37,7 @@ export const ComposerFileSearchMenu: React.FC<ComposerFileSearchMenuProps> = ({
 
   return (
     <div
+      role="listbox"
       className="absolute bottom-full left-0 z-50 mb-2 w-full max-w-xl overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)]"
       style={{ boxShadow: "var(--shadow-popover)" }}
     >

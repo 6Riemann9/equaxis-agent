@@ -101,7 +101,12 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
         targetMainBranch,
         locale
       );
-      await sendPrompt(prompt);
+      const ok = await sendPrompt(prompt);
+      if (ok === false) {
+        setErrorMessage(t("ccs.composer.sendFailed"));
+        setBusyAction(null);
+        return;
+      }
       onClose();
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
