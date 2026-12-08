@@ -1160,3 +1160,192 @@ test("control-plane 与 daemon-lifecycle 真实本地 HTTP 控制面与生命周
   fs.rmSync(files.lockFile, { force: true });
   fs.rmSync(files.pidFile, { force: true });
 });
+
+test("hub pi-rpc-backend 在 auto/plan 模式下放行 ask_user 选项卡片、透传 responseValue 并提取 Diff/问答元数据", async () => {
+  for (const mode of ["auto", "plan"]) {
+    let activeChild = null;
+    const stdinCommands = [];
+    const backend = createDefaultPiRpcSessionBackend({
+      cliPath: "fake-pi.mjs",
+      isSandboxed: () => false,
+      spawnImpl: () => {
+        activeChild = createFakeChildProcess((cmd, child) => {
+          stdinCommands.push(cmd);
+          if (cmd.type === "get_state") {
+            child.stdout.write(
+              `${JSON.stringify({ type: "response", id: cmd.id, success: true, data: { sessionId: `s-${mode}`, isStreaming: false } })}\n`
+            );
+          } else if (cmd.type === "get_commands") {
+            child.stdout.write(
+              `${JSON.stringify({ type: "response", id: cmd.id, success: true, data: { commands: [{ name: "mode" }] } })}\n`
+            );
+          } else if (cmd.type === "prompt" && String(cmd.message).startsWith("/mode")) {
+            child.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, success: true })}\n`);
+          }
+        });
+        return activeChild;
+      }
+    });
+
+    const events = [];
+    backend.onEvent((ev) => events.push(ev));
+    await backend.start({
+      sessionId: `sess-ask-${mode}`,
+      cwd: process.cwd(),
+      permissionMode: mode
+    });
+
+    // 1) 发送 ask_user select 请求（含推荐项与多选项）
+    activeChild.stdout.write(
+      `${JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: `tc-ask-${mode}`,
+        toolName: "ask_user",
+        args: {
+          question: "模板语法用哪种？",
+          options: [
+            { label: "{name} 单花括号 (Recommended)", description: "与 i18n 一致" },
+            { label: "{{name}} 双花括号", description: "Mustache 风格" }
+          ]
+        }
+      })}\n`
+    );
+    activeChild.stdout.write(
+      `${JSON.stringify({
+        type: "extension_ui_request",
+        id: `ask-req-${mode}`,
+        method: "select",
+        title: "模板语法用哪种？",
+        options: ["{name} 单花括号 (Recommended)\n与 i18n 一致", "{{name}} 双花括号\nMustache 风格"]
+      })}\n`
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    // auto 和 plan 模式下绝不能自动选第 1 项或拦截 cancelled
+    const autoUiResponses = stdinCommands.filter((c) => c.type === "extension_ui_response");
+    assert.equal(autoUiResponses.length, 0, `${mode} 模式下 ask_user 绝不能自动应答或被拦截`);
+
+    const reqEvent = events.find((ev) => ev.type === "approval_requested");
+    assert.ok(reqEvent, `${mode} 模式应发射 approval_requested`);
+    assert.equal(reqEvent.approval.interactionKind, "ask_user");
+    assert.equal(reqEvent.approval.dialogMethod, "select");
+    assert.deepEqual(reqEvent.approval.options, [
+      "{name} 单花括号 (Recommended)\n与 i18n 一致",
+      "{{name}} 双花括号\nMustache 风格"
+    ]);
+
+    // 通过 session-approvals 注册表传自定义选项/responseValue 回传
+    const regEvents = [];
+    const res = await resolveManagedApprovalInRegistry({
+      managedSessions: new Map([
+        [
+          `sess-ask-${mode}`,
+          {
+            sessionId: `sess-ask-${mode}`,
+            status: "waiting_approval",
+            isRunning: true,
+            backend,
+            pendingApprovals: new Map([[`ask-req-${mode}`, reqEvent.approval]])
+          }
+        ]
+      ]),
+      storage: { appendLog: () => {} },
+      token: "tok",
+      handleSessionEvent: (_entry, ev) => regEvents.push(ev),
+      rawParams: {
+        sessionId: `sess-ask-${mode}`,
+        approvalId: `ask-req-${mode}`,
+        decision: "approve",
+        responseValue: "{{name}} 双花括号\nMustache 风格"
+      }
+    });
+    assert.equal(res.resolved, true);
+    assert.equal(regEvents[0].decision, "approve");
+
+    const uiReply = stdinCommands.find(
+      (c) => c.type === "extension_ui_response" && c.id === `ask-req-${mode}`
+    );
+    assert.deepEqual(uiReply, {
+      type: "extension_ui_response",
+      id: `ask-req-${mode}`,
+      value: "{{name}} 双花括号\nMustache 风格"
+    });
+
+    // 2) 自定义自由回答与 ask_user/edit 工具元数据提取
+    activeChild.stdout.write(
+      `${JSON.stringify({
+        type: "extension_ui_request",
+        id: `ask-custom-${mode}`,
+        method: "select",
+        title: "目标目录?",
+        options: [".claude/skills/", ".agents/skills/"]
+      })}\n`
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      backend.resolveApprovalDialog(`ask-custom-${mode}`, "approve", "放到 src/templates/"),
+      true
+    );
+    const customReply = stdinCommands.find(
+      (c) => c.type === "extension_ui_response" && c.id === `ask-custom-${mode}`
+    );
+    assert.deepEqual(customReply, {
+      type: "extension_ui_response",
+      id: `ask-custom-${mode}`,
+      value: "放到 src/templates/"
+    });
+
+    activeChild.stdout.write(
+      `${JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: `tc-ask-${mode}`,
+        toolName: "ask_user",
+        result: {
+          content: [{ type: "text", text: "User selected option 2: {{name}} 双花括号" }],
+          details: {
+            question: "模板语法用哪种？",
+            options: ["{name} 单花括号 (Recommended)", "{{name}} 双花括号"],
+            answer: "{{name}} 双花括号",
+            wasCustom: false,
+            cancelled: false
+          }
+        },
+        isError: false
+      })}\n`
+    );
+    activeChild.stdout.write(
+      `${JSON.stringify({
+        type: "tool_execution_start",
+        toolCallId: `tc-edit-${mode}`,
+        toolName: "edit",
+        args: { path: "src/greeter.mjs" }
+      })}\n`
+    );
+    activeChild.stdout.write(
+      `${JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: `tc-edit-${mode}`,
+        toolName: "edit",
+        result: {
+          content: [{ type: "text", text: "ok" }],
+          details: { diff: "--- a/src/greeter.mjs\n+++ b/src/greeter.mjs\n@@ -1 +1,2 @@\n-old\n+new1\n+new2" }
+        },
+        isError: false
+      })}\n`
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    const askStart = events.find((e) => e.type === "tool_start" && e.tool?.id === `tc-ask-${mode}`);
+    const askEnd = events.find((e) => e.type === "tool_end" && e.toolId === `tc-ask-${mode}`);
+    assert.equal(askStart?.tool?.askUser?.question, "模板语法用哪种？");
+    assert.equal(askEnd?.askUser?.answer, "{{name}} 双花括号");
+
+    const editStart = events.find((e) => e.type === "tool_start" && e.tool?.id === `tc-edit-${mode}`);
+    const editEnd = events.find((e) => e.type === "tool_end" && e.toolId === `tc-edit-${mode}`);
+    assert.equal(editStart?.tool?.filePath, "src/greeter.mjs");
+    assert.equal(editEnd?.diffAdded, 2);
+    assert.equal(editEnd?.diffRemoved, 1);
+
+    await backend.stop();
+  }
+});

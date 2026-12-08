@@ -75,7 +75,17 @@ export function syncSessionPendingApprovals(entry, storage, token) {
         summary: String(item?.summary ?? ""),
         risk: String(item?.risk ?? "high"),
         createdAt: typeof item?.createdAt === "string" && item.createdAt ? item.createdAt : nowIso(),
-        status: "pending"
+        status: "pending",
+        ...(item?.interactionKind ? { interactionKind: item.interactionKind } : {}),
+        ...(item?.dialogMethod ? { dialogMethod: item.dialogMethod } : {}),
+        ...(Array.isArray(item?.options) ? { options: item.options } : {}),
+        ...(item?.placeholder ? { placeholder: item.placeholder } : {}),
+        ...(item?.reason ? { reason: item.reason } : {}),
+        ...(item?.timeoutMs !== undefined ? { timeoutMs: item.timeoutMs } : {}),
+        ...(item?.isEscalation !== undefined ? { isEscalation: item.isEscalation } : {}),
+        ...(item?.rememberForSession !== undefined
+          ? { rememberForSession: item.rememberForSession }
+          : {})
       });
     }
   } catch (err) {
@@ -132,14 +142,20 @@ export async function resolveManagedApprovalInRegistry({
     throw createHubError("approvalId is required", "EINVAL", { statusCode: 400 });
   }
   const decision =
-    rawParams.decision === "approve"
-      ? "approve"
-      : rawParams.decision === "deny"
-        ? "deny"
-        : "";
+    rawParams.decision === "approve" ||
+    rawParams.decision === "approve_session" ||
+    rawParams.decision === "deny"
+      ? rawParams.decision
+      : "";
   if (!decision) {
-    throw createHubError("decision must be 'approve' or 'deny'", "EINVAL", { statusCode: 400 });
+    throw createHubError(
+      "decision must be 'approve', 'approve_session' or 'deny'",
+      "EINVAL",
+      { statusCode: 400 }
+    );
   }
+  const responseValue =
+    typeof rawParams.responseValue === "string" ? rawParams.responseValue : undefined;
   const targetSessionId = sanitizeIdentifier(rawParams.sessionId);
   const candidates = targetSessionId
     ? [managedSessions.get(targetSessionId)].filter(Boolean)
@@ -150,9 +166,11 @@ export async function resolveManagedApprovalInRegistry({
     const hadPending = entry.pendingApprovals.has(approvalId);
     let handled = false;
     if (typeof entry.backend?.resolveApprovalDialog === "function") {
-      handled = Boolean(await entry.backend.resolveApprovalDialog(approvalId, decision));
+      handled = Boolean(
+        await entry.backend.resolveApprovalDialog(approvalId, decision, responseValue)
+      );
     } else if (typeof entry.backend?.resolveApproval === "function") {
-      handled = Boolean(await entry.backend.resolveApproval(approvalId, decision));
+      handled = Boolean(await entry.backend.resolveApproval(approvalId, decision, responseValue));
     }
 
     if (hadPending || handled) {

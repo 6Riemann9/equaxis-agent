@@ -180,12 +180,129 @@ function diffBuffersSimple(relPath, beforeBuf, afterBuf) {
   return { file: { path: relPath, status, added, removed, binary: false }, patch };
 }
 
-function loadFallbackMeta(cwd, id, traceDir = DEFAULT_TRACE_DIR) {
+function getFallbackMetaPath(cwd, id, traceDir = DEFAULT_TRACE_DIR) {
   const { absPath: baseDir } = assertPathInside(path.join(traceDir, "checkpoints"), cwd);
   const chkDir = path.join(baseDir, String(id));
-  const metaPath = path.join(chkDir, "meta.json");
+  return { chkDir, metaPath: path.join(chkDir, "meta.json") };
+}
+
+function hasFallbackCheckpoint(cwd, id, traceDir = DEFAULT_TRACE_DIR) {
+  if (typeof id !== "string" || !id.trim()) return false;
+  try {
+    const { metaPath } = getFallbackMetaPath(cwd, id.trim(), traceDir);
+    return fs.existsSync(metaPath);
+  } catch {
+    // 非法或越界 ID 视为不存在对应的 workspace-guard 快照
+    return false;
+  }
+}
+
+function loadFallbackMeta(cwd, id, traceDir = DEFAULT_TRACE_DIR) {
+  const { chkDir, metaPath } = getFallbackMetaPath(cwd, id, traceDir);
   if (!fs.existsSync(metaPath)) throw new ShadowCheckpointError("RPC_ERROR", `Checkpoint not found: ${id}`);
   return { chkDir, meta: JSON.parse(fs.readFileSync(metaPath, "utf8")) };
+}
+
+function listFallbackCheckpointsFormatted({ cwd, traceDir, limit = 25, start = performance.now() }) {
+  const checkpoints = listCheckpoints({ projectRoot: cwd, traceDir, limit }).map((item) => ({
+    id: item.id,
+    commit: item.id,
+    label: item.reason || item.summary || item.id,
+    createdAt: item.createdAt,
+    fileCount: item.files?.length ?? 0,
+    changedCount: item.files?.length ?? 0,
+    skippedLargeFiles: 0
+  }));
+  return {
+    backend: "workspace-guard",
+    shadowDir: null,
+    elapsedMs: Number((performance.now() - start).toFixed(2)),
+    checkpoints
+  };
+}
+
+function diffFallbackCheckpoint({ cwd, traceDir, fromId, toId, maxDiffBytes, start }) {
+  if (typeof fromId !== "string" || !fromId.trim()) {
+    throw new ShadowCheckpointError("INVALID_PARAMS", 'Invalid "from": non-empty string is required');
+  }
+  const fromSnap = loadFallbackMeta(cwd, fromId.trim(), traceDir);
+  const toSnap = toId ? loadFallbackMeta(cwd, String(toId).trim(), traceDir) : null;
+  const toByPath = new Map((toSnap?.meta.files ?? []).map((item) => [item.relPath, item]));
+  const files = [];
+  let added = 0;
+  let removed = 0;
+  let unifiedDiff = "";
+  let truncated = false;
+  for (const entry of fromSnap.meta.files ?? []) {
+    const beforeBuf = entry.existed && entry.backupRel ? readBufferSafe(path.join(fromSnap.chkDir, entry.backupRel)) : null;
+    const toEntry = toByPath.get(entry.relPath);
+    const afterBuf = toSnap
+      ? (toEntry?.existed && toEntry?.backupRel ? readBufferSafe(path.join(toSnap.chkDir, toEntry.backupRel)) : null)
+      : readBufferSafe(assertPathInside(entry.relPath, cwd).absPath);
+    const diffed = diffBuffersSimple(entry.relPath, beforeBuf, afterBuf);
+    if (!diffed) continue;
+    files.push(diffed.file);
+    added += diffed.file.added;
+    removed += diffed.file.removed;
+    if (!truncated && diffed.patch) {
+      const next = unifiedDiff + diffed.patch;
+      if (Buffer.byteLength(next, "utf8") <= maxDiffBytes) unifiedDiff = next;
+      else truncated = true;
+    }
+  }
+  return {
+    backend: "workspace-guard",
+    from: fromSnap.meta.id,
+    to: toSnap ? toSnap.meta.id : null,
+    files,
+    added,
+    removed,
+    unifiedDiff,
+    truncated,
+    shadowDir: null,
+    elapsedMs: Number((performance.now() - start).toFixed(2))
+  };
+}
+
+function restoreFallbackCheckpoint({ cwd, traceDir, targetId, dryRun, start }) {
+  if (typeof targetId !== "string" || !targetId.trim()) {
+    throw new ShadowCheckpointError("INVALID_PARAMS", 'Invalid "id": non-empty string is required');
+  }
+  const cleanId = targetId.trim();
+  const restoredFiles = [];
+  const deletedFiles = [];
+  if (dryRun) {
+    const { chkDir, meta } = loadFallbackMeta(cwd, cleanId, traceDir);
+    for (const entry of meta.files ?? []) {
+      const { absPath, relPath } = assertPathInside(entry.relPath, cwd);
+      if (entry.existed && entry.backupRel) {
+        const backupBuf = readBufferSafe(path.join(chkDir, entry.backupRel));
+        const liveBuf = readBufferSafe(absPath);
+        if (!liveBuf || (backupBuf && !backupBuf.equals(liveBuf))) restoredFiles.push(relPath);
+      } else if (!entry.existed && fs.existsSync(absPath)) {
+        deletedFiles.push(relPath);
+      }
+    }
+  } else {
+    for (const item of restoreCheckpoint({ projectRoot: cwd, id: cleanId, traceDir }).restored ?? []) {
+      if (item.action === "deleted") deletedFiles.push(item.relPath);
+      else restoredFiles.push(item.relPath);
+    }
+  }
+  return {
+    ok: true,
+    backend: "workspace-guard",
+    id: cleanId,
+    commit: cleanId,
+    dryRun,
+    restoredFiles,
+    deletedFiles,
+    restoredCount: restoredFiles.length,
+    deletedCount: deletedFiles.length,
+    skippedLargeFiles: 0,
+    shadowDir: null,
+    elapsedMs: Number((performance.now() - start).toFixed(2))
+  };
 }
 
 /** 创建回合级工作区快照（优先 Rust Shadow Git，不可用时自动降级至 workspace-guard）。 */
@@ -231,16 +348,26 @@ export async function listTurnCheckpoints(params = {}, runtimeOpts = {}) {
   const start = performance.now();
   const cwd = resolveWorkspaceCwd(params.cwd);
   const traceDir = params.traceDir ?? runtimeOpts.traceDir ?? DEFAULT_TRACE_DIR;
+  const limit = Number.isFinite(params.limit) && params.limit > 0 ? Math.floor(params.limit) : 25;
   return await runWithShadowFallback(
     runtimeOpts,
-    async (runtime) => ({ ...(await listShadowCheckpoints({ cwd, ...pickDefined(params, ["shadowDir", "limit"]) }, runtime)), backend: "shadow-git" }),
-    async () => ({
-      backend: "workspace-guard", shadowDir: null, elapsedMs: Number((performance.now() - start).toFixed(2)),
-      checkpoints: listCheckpoints({ projectRoot: cwd, traceDir, limit: params.limit ?? 25 }).map((item) => ({
-        id: item.id, commit: item.id, label: item.reason || item.summary || item.id,
-        createdAt: item.createdAt, fileCount: item.files?.length ?? 0, changedCount: item.files?.length ?? 0, skippedLargeFiles: 0
-      }))
-    })
+    async (runtime) => {
+      const shadowRes = await listShadowCheckpoints({ cwd, ...pickDefined(params, ["shadowDir", "limit"]) }, runtime);
+      const shadowList = Array.isArray(shadowRes.checkpoints) ? shadowRes.checkpoints : [];
+      const fallbackRes = listFallbackCheckpointsFormatted({ cwd, traceDir, limit, start });
+      if (fallbackRes.checkpoints.length === 0) {
+        return { ...shadowRes, backend: "shadow-git" };
+      }
+      const seenIds = new Set(shadowList.map((item) => item.id));
+      const merged = [...shadowList, ...fallbackRes.checkpoints.filter((item) => !seenIds.has(item.id))];
+      merged.sort((a, b) => (Date.parse(b?.createdAt ?? "") || 0) - (Date.parse(a?.createdAt ?? "") || 0));
+      return {
+        ...shadowRes,
+        checkpoints: merged.slice(0, limit),
+        backend: shadowList.length > 0 ? "shadow-git" : "workspace-guard"
+      };
+    },
+    async () => listFallbackCheckpointsFormatted({ cwd, traceDir, limit, start })
   );
 }
 
@@ -252,44 +379,19 @@ export async function diffTurnCheckpoint(params = {}, runtimeOpts = {}) {
   const fromId = params.from ?? params.base ?? params.baseId ?? params.id ?? params.checkpointId;
   const toId = params.to ?? params.target ?? params.targetId;
   const maxDiffBytes = params.maxDiffBytes ?? DEFAULT_MAX_DIFF_BYTES;
+  if (
+    hasFallbackCheckpoint(cwd, fromId, traceDir) &&
+    (toId === undefined || hasFallbackCheckpoint(cwd, toId, traceDir))
+  ) {
+    return diffFallbackCheckpoint({ cwd, traceDir, fromId, toId, maxDiffBytes, start });
+  }
   return await runWithShadowFallback(
     runtimeOpts,
     async (runtime) => ({
       ...(await diffShadowCheckpoint({ cwd, from: fromId, ...(toId !== undefined ? { to: toId } : {}), ...pickDefined(params, ["shadowDir", "maxDiffBytes", "maxFileBytes"]) }, runtime)),
       backend: "shadow-git"
     }),
-    async () => {
-      if (typeof fromId !== "string" || !fromId.trim()) throw new ShadowCheckpointError("INVALID_PARAMS", 'Invalid "from": non-empty string is required');
-      const fromSnap = loadFallbackMeta(cwd, fromId.trim(), traceDir);
-      const toSnap = toId ? loadFallbackMeta(cwd, String(toId).trim(), traceDir) : null;
-      const toByPath = new Map((toSnap?.meta.files ?? []).map((item) => [item.relPath, item]));
-      const files = [];
-      let added = 0;
-      let removed = 0;
-      let unifiedDiff = "";
-      let truncated = false;
-      for (const entry of fromSnap.meta.files ?? []) {
-        const beforeBuf = entry.existed && entry.backupRel ? readBufferSafe(path.join(fromSnap.chkDir, entry.backupRel)) : null;
-        const toEntry = toByPath.get(entry.relPath);
-        const afterBuf = toSnap
-          ? (toEntry?.existed && toEntry?.backupRel ? readBufferSafe(path.join(toSnap.chkDir, toEntry.backupRel)) : null)
-          : readBufferSafe(assertPathInside(entry.relPath, cwd).absPath);
-        const diffed = diffBuffersSimple(entry.relPath, beforeBuf, afterBuf);
-        if (!diffed) continue;
-        files.push(diffed.file);
-        added += diffed.file.added;
-        removed += diffed.file.removed;
-        if (!truncated && diffed.patch) {
-          const next = unifiedDiff + diffed.patch;
-          if (Buffer.byteLength(next, "utf8") <= maxDiffBytes) unifiedDiff = next;
-          else truncated = true;
-        }
-      }
-      return {
-        backend: "workspace-guard", from: fromSnap.meta.id, to: toSnap ? toSnap.meta.id : null,
-        files, added, removed, unifiedDiff, truncated, shadowDir: null, elapsedMs: Number((performance.now() - start).toFixed(2))
-      };
-    }
+    async () => diffFallbackCheckpoint({ cwd, traceDir, fromId, toId, maxDiffBytes, start })
   );
 }
 
@@ -300,40 +402,15 @@ export async function restoreTurnCheckpoint(params = {}, runtimeOpts = {}) {
   const traceDir = params.traceDir ?? runtimeOpts.traceDir ?? DEFAULT_TRACE_DIR;
   const targetId = params.id ?? params.checkpointId ?? params.commit;
   const dryRun = Boolean(params.dryRun);
+  if (hasFallbackCheckpoint(cwd, targetId, traceDir)) {
+    return restoreFallbackCheckpoint({ cwd, traceDir, targetId, dryRun, start });
+  }
   return await runWithShadowFallback(
     runtimeOpts,
     async (runtime) => ({
       ...(await restoreShadowCheckpoint({ cwd, id: targetId, dryRun, ...pickDefined(params, ["shadowDir", "maxFileBytes"]) }, runtime)),
       backend: "shadow-git"
     }),
-    async () => {
-      if (typeof targetId !== "string" || !targetId.trim()) throw new ShadowCheckpointError("INVALID_PARAMS", 'Invalid "id": non-empty string is required');
-      const cleanId = targetId.trim();
-      const restoredFiles = [];
-      const deletedFiles = [];
-      if (dryRun) {
-        const { chkDir, meta } = loadFallbackMeta(cwd, cleanId, traceDir);
-        for (const entry of meta.files ?? []) {
-          const { absPath, relPath } = assertPathInside(entry.relPath, cwd);
-          if (entry.existed && entry.backupRel) {
-            const backupBuf = readBufferSafe(path.join(chkDir, entry.backupRel));
-            const liveBuf = readBufferSafe(absPath);
-            if (!liveBuf || (backupBuf && !backupBuf.equals(liveBuf))) restoredFiles.push(relPath);
-          } else if (!entry.existed && fs.existsSync(absPath)) {
-            deletedFiles.push(relPath);
-          }
-        }
-      } else {
-        for (const item of restoreCheckpoint({ projectRoot: cwd, id: cleanId, traceDir }).restored ?? []) {
-          if (item.action === "deleted") deletedFiles.push(item.relPath);
-          else restoredFiles.push(item.relPath);
-        }
-      }
-      return {
-        ok: true, backend: "workspace-guard", id: cleanId, commit: cleanId, dryRun,
-        restoredFiles, deletedFiles, restoredCount: restoredFiles.length, deletedCount: deletedFiles.length,
-        skippedLargeFiles: 0, shadowDir: null, elapsedMs: Number((performance.now() - start).toFixed(2))
-      };
-    }
+    async () => restoreFallbackCheckpoint({ cwd, traceDir, targetId, dryRun, start })
   );
 }

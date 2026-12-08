@@ -108,10 +108,37 @@ export function parseStructuredStatusApproval(statusText) {
   }
 }
 
+/**
+ * 判断扩展 UI 对话框请求是否属于权限审批/沙箱提权弹窗；否则按 `ask_user` 主动提问处理。
+ */
+export function isApprovalDialogRequest(raw, approvalEvent = null) {
+  if (approvalEvent) return true;
+  if (raw?.isApproval === true) return true;
+  const rawKind = typeof raw?.kind === "string" ? raw.kind.trim() : "";
+  if (rawKind === "approval.request" || rawKind === "sandbox.escalation") return true;
+  if (typeof raw?.approvalId === "string" && raw.approvalId.trim().length > 0) return true;
+  const combined = `${String(raw?.title ?? "")}\n${String(raw?.message ?? "")}`;
+  return (
+    /\[approval:[^\]]+\]/i.test(combined) ||
+    /\[sandbox-escalation\]/i.test(combined) ||
+    /\b(?:low|medium|high)-risk\s+[a-z0-9_:-]+\s+action\b/i.test(combined) ||
+    /\bblocked\s+[a-z0-9_:-]+\s+action\b/i.test(combined) ||
+    /\bsandbox escalation\b/i.test(combined)
+  );
+}
+
 export function pickSelectOptionForDecision(options, decision) {
   const list = Array.isArray(options) ? options.map(String).filter(Boolean) : [];
   if (list.length === 0) {
+    if (decision === "approve_session") return { value: "Approve for this session" };
     return decision === "approve" ? { value: "Approve this call" } : { cancelled: true };
+  }
+  if (decision === "approve_session") {
+    const sessionOpt =
+      list.find((o) => /(session|always|本会话|记住)/i.test(o.trim())) ??
+      list.find((o) => /^(approve|allow|yes|retry|once)/i.test(o.trim())) ??
+      list[0];
+    return { value: sessionOpt };
   }
   if (decision === "approve") {
     const chosen = list.find((o) => /^(approve|allow|yes|retry|once)/i.test(o.trim())) ?? list[0];
@@ -385,7 +412,7 @@ export async function syncInitialModelAndThinking({
  * 创建流式 TTFT 首字假死与分块空闲超时看门狗；存在在途工具或等待人工审批时自动挂起计时避免误杀。
  */
 export function createStreamStallWatchdog({
-  ttftTimeoutMs = 45_000,
+  ttftTimeoutMs = 30_000,
   idleTimeoutMs = 90_000,
   onTtftStall = () => {},
   onIdleStall = () => {}
@@ -429,6 +456,11 @@ export function createStreamStallWatchdog({
       active = true;
       hasProgress = false;
       holdCount = 0;
+      schedule();
+    },
+    beginSubTurn() {
+      if (!active) return;
+      hasProgress = false;
       schedule();
     },
     noteProgress() {
@@ -486,11 +518,12 @@ export function createBackendTurnWatchdog({
   emit,
   hasRetried,
   markRetried,
+  hasTurnTools = () => false,
   getLastPromptParams,
   retryPrompt,
   onForceIdle
 }) {
-  const ttftTimeoutMs = resolveTimeoutSetting(startOpts.ttftTimeoutMs, "EQUAXIS_LLM_TTFT_TIMEOUT_MS", 45_000);
+  const ttftTimeoutMs = resolveTimeoutSetting(startOpts.ttftTimeoutMs, "EQUAXIS_LLM_TTFT_TIMEOUT_MS", 30_000);
   const idleTimeoutMs = resolveTimeoutSetting(startOpts.streamIdleTimeoutMs, "EQUAXIS_STREAM_IDLE_TIMEOUT_MS", 90_000);
   return createStreamStallWatchdog({
     ttftTimeoutMs,
@@ -501,15 +534,25 @@ export function createBackendTurnWatchdog({
       await sendRpc({ type: "abort" }, 3000).catch(() => null);
       if (canRetry) {
         markRetried();
+        const isSubTurn = Boolean(hasTurnTools());
         onForceIdle({ clearTools: false, emitStatus: false });
         emit({
           sessionId,
           type: "system_notice",
           level: "warn",
-          message: `[stream_stalled] 首字输出超时 (${ttftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
+          message: isSubTurn
+            ? `[stream_stalled] 上游模型在工具完成后 ${ttftTimeoutMs}ms 内未返回首字，正在中止并自动续跑`
+            : `[stream_stalled] 首字输出超时 (${ttftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
         });
         try {
-          await retryPrompt({ ...lastPrompt, __stallRetry: true });
+          const retryPayload = isSubTurn
+            ? {
+                message:
+                  "Continue from the completed tool results above without repeating already-executed tool calls.",
+                __stallRetry: true
+              }
+            : { ...lastPrompt, __stallRetry: true };
+          await retryPrompt(retryPayload);
           return;
         } catch (retryErr) {
           emit({
@@ -532,12 +575,13 @@ export function createBackendTurnWatchdog({
 }
 
 /**
- * 解析并移除待决审批弹窗记录，向 Pi 子进程回发响应并广播 `approval_resolved` 事件。
+ * 解析并移除待决审批或主动提问记录，向 Pi 子进程回发响应（含 `ask_user` 的选项/自由输入）并广播 `approval_resolved` 事件。
  */
 export function resolveApprovalDialogEntry({
   pendingApprovalDialogs,
   approvalId,
   decision,
+  responseValue,
   sendExtensionUiResponse,
   emit,
   sessionId,
@@ -558,13 +602,38 @@ export function resolveApprovalDialogEntry({
   if (dialog.timer) clearTimeout(dialog.timer);
   pendingApprovalDialogs.delete(dialogKey);
   syncHold?.();
-  sendExtensionUiResponse(
-    dialog.id,
-    dialog.method === "confirm"
-      ? { confirmed: decision === "approve" }
-      : pickSelectOptionForDecision(dialog.options, decision)
-  );
-  emit({ sessionId, type: "approval_resolved", id: dialog.approvalId, decision });
+
+  const responsePayload =
+    dialog.isApproval === false
+      ? dialog.method === "confirm"
+        ? { confirmed: decision === "approve" || decision === "approve_session" }
+        : dialog.method === "select"
+          ? decision === "deny"
+            ? { cancelled: true }
+            : typeof responseValue === "string" && responseValue.trim()
+              ? { value: responseValue.trim() }
+              : dialog.options?.[0]
+                ? { value: dialog.options[0] }
+                : { cancelled: true }
+          : decision === "deny"
+            ? { cancelled: true }
+            : { value: typeof responseValue === "string" ? responseValue : "" }
+      : dialog.method === "confirm"
+        ? { confirmed: decision === "approve" || decision === "approve_session" }
+        : dialog.method === "select"
+          ? pickSelectOptionForDecision(dialog.options, decision)
+          : decision === "deny"
+            ? { cancelled: true }
+            : { value: typeof responseValue === "string" ? responseValue : "" };
+
+  sendExtensionUiResponse(dialog.id, responsePayload);
+  emit({
+    sessionId,
+    type: "approval_resolved",
+    id: dialog.approvalId,
+    decision,
+    outcome: decision === "deny" ? "denied" : "approved"
+  });
   return true;
 }
 
@@ -575,6 +644,157 @@ export function listPendingApprovalsSnapshot(pendingApprovalDialogs) {
     summary: d.summary,
     risk: d.risk ?? "high",
     createdAt: d.createdAt,
-    status: "pending"
+    status: "pending",
+    interactionKind: d.isApproval === false ? "ask_user" : "approval",
+    ...(d.method ? { dialogMethod: d.method } : {}),
+    ...(Array.isArray(d.options) ? { options: d.options } : {}),
+    ...(d.placeholder ? { placeholder: d.placeholder } : {}),
+    ...(d.reason ? { reason: d.reason } : {}),
+    ...(d.timeoutMs !== undefined ? { timeoutMs: d.timeoutMs } : {}),
+    isEscalation: Boolean(d.isEscalation),
+    ...(d.rememberForSession !== undefined ? { rememberForSession: d.rememberForSession } : {})
   }));
+}
+
+/**
+ * 从工具入参提取目标文件路径（供 Diff 统计与多文件变更去重使用）。
+ */
+export function extractToolFilePath(args) {
+  if (!args || typeof args !== "object") return undefined;
+  for (const key of ["path", "filePath", "file_path", "targetPath"]) {
+    const val = args[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 统计 unified diff 或 Pi `generateEditDiff` 输出文本中的新增/删除行数。
+ */
+export function countDiffLines(diffText) {
+  if (!diffText || typeof diffText !== "string") {
+    return { added: 0, removed: 0 };
+  }
+  let added = 0;
+  let removed = 0;
+  const lines = diffText.split(/\r?\n/);
+  for (const line of lines) {
+    if (!line) continue;
+    if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")) {
+      continue;
+    }
+    if (line.startsWith("+")) {
+      added += 1;
+    } else if (line.startsWith("-")) {
+      removed += 1;
+    }
+  }
+  return { added, removed };
+}
+
+/**
+ * 为 `write` / `write_file` / `create_file` 类工具估算写入内容的新增行数。
+ */
+export function extractWriteAddedLines(toolName, args) {
+  if (!/^(?:write|write_file|create_file)$/i.test(String(toolName ?? ""))) return undefined;
+  if (!args || typeof args !== "object") return undefined;
+  const content = args.content;
+  if (typeof content !== "string") return undefined;
+  if (content.length === 0) return 0;
+  return content.split(/\r?\n/).length;
+}
+
+/**
+ * 从 `ask_user` 工具入参提取初始问答骨架。
+ */
+export function extractAskUserSkeleton(args) {
+  if (!args || typeof args !== "object") return undefined;
+  const question = typeof args.question === "string" ? args.question.trim() : "";
+  if (!question) return undefined;
+  const rawOptions = Array.isArray(args.options) ? args.options : [];
+  const options = rawOptions
+    .map((item) => {
+      if (typeof item === "string") return item.trim();
+      if (item && typeof item === "object" && typeof item.label === "string") {
+        return item.label.trim();
+      }
+      return "";
+    })
+    .filter(Boolean);
+  return {
+    question,
+    options,
+    answer: null
+  };
+}
+
+/**
+ * 提取并归一化 `ask_user` 工具完成的问答结构数据。
+ */
+export function extractAskUserToolData(argsOrSkeleton, details, output) {
+  const skeleton =
+    argsOrSkeleton &&
+    typeof argsOrSkeleton === "object" &&
+    "question" in argsOrSkeleton &&
+    Array.isArray(argsOrSkeleton.options)
+      ? argsOrSkeleton
+      : extractAskUserSkeleton(argsOrSkeleton);
+
+  const det = details && typeof details === "object" ? details : null;
+  const question =
+    (det && typeof det.question === "string" && det.question.trim()) ||
+    skeleton?.question ||
+    "";
+  if (!question) return undefined;
+
+  const options =
+    det && Array.isArray(det.options)
+      ? det.options.map((o) => String(o).trim()).filter(Boolean)
+      : skeleton?.options ?? [];
+
+  if (det && ("answer" in det || "cancelled" in det)) {
+    const answer = typeof det.answer === "string" && det.answer.trim() ? det.answer.trim() : null;
+    return {
+      question,
+      options,
+      answer,
+      wasCustom: det.wasCustom === true,
+      cancelled: det.cancelled === true || answer === null
+    };
+  }
+
+  const trimmedOut = typeof output === "string" ? output.trim() : "";
+  const selectedMatch = /^User selected option \d+:\s*(.+)$/i.exec(trimmedOut);
+  if (selectedMatch?.[1]) {
+    return {
+      question,
+      options,
+      answer: selectedMatch[1].trim(),
+      wasCustom: false,
+      cancelled: false
+    };
+  }
+  const customMatch = /^User wrote their own answer:\s*(.+)$/i.exec(trimmedOut);
+  if (customMatch?.[1]) {
+    return {
+      question,
+      options,
+      answer: customMatch[1].trim(),
+      wasCustom: true,
+      cancelled: false
+    };
+  }
+  if (/User dismissed|Cancelled/i.test(trimmedOut)) {
+    return {
+      question,
+      options,
+      answer: null,
+      wasCustom: false,
+      cancelled: true
+    };
+  }
+
+  return skeleton;
 }

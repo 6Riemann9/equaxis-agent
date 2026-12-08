@@ -9,8 +9,14 @@ import {
 import {
   buildPiRpcChildEnv,
   buildPiRpcSpawnArgs,
+  countDiffLines,
   createBackendTurnWatchdog,
+  extractAskUserSkeleton,
+  extractAskUserToolData,
+  extractToolFilePath,
+  extractWriteAddedLines,
   formatToolOutput,
+  isApprovalDialogRequest,
   listPendingApprovalsSnapshot,
   parseApprovalMetaFallback,
   parseEquaxisStatusPayload,
@@ -76,7 +82,9 @@ export function createDefaultPiRpcSessionBackend({
   let abortRequested = false;
   let stallWatchdog = null;
   let lastPromptParams = null;
-  let ttftRetried = false;
+  let stallRetryCount = 0;
+  let turnHadTools = false;
+  const MAX_STALL_RETRIES_PER_TURN = 2;
 
   const syncWatchdogHold = () => {
     stallWatchdog?.setHoldCount(activeTools.size + pendingApprovalDialogs.size);
@@ -208,14 +216,123 @@ export function createDefaultPiRpcSessionBackend({
       return;
     }
 
-    if (method === "confirm" || method === "select") {
+    if (method === "confirm" || method === "select" || method === "input" || method === "editor") {
       const rawTitle = String(raw.title ?? "");
       const rawMessage = String(raw.message ?? "");
+      const hasRunningAskUser = [...activeTools.values()].some((t) => t.name === "ask_user");
+      let staged = null;
+      if (
+        (method === "confirm" || method === "select") &&
+        stagedStructuredApprovals.length > 0 &&
+        (isApprovalDialogRequest(raw, null) || !hasRunningAskUser)
+      ) {
+        const explicitId =
+          typeof raw.approvalId === "string" && raw.approvalId.trim() ? raw.approvalId.trim() : "";
+        let matchIndex = -1;
+        if (explicitId) {
+          matchIndex = stagedStructuredApprovals.findIndex(
+            (entry) => entry.approvalId === explicitId || entry.toolCallId === explicitId
+          );
+        }
+        if (matchIndex === -1 && reqId) {
+          matchIndex = stagedStructuredApprovals.findIndex(
+            (entry) => entry.approvalId === reqId || entry.toolCallId === reqId
+          );
+        }
+        if (matchIndex === -1) {
+          matchIndex = stagedStructuredApprovals.findIndex((entry) => {
+            const id = entry.approvalId;
+            const tcId = entry.toolCallId;
+            return (
+              (id && (rawTitle.includes(`[approval:${id}]`) || rawMessage.includes(`[approval:${id}]`))) ||
+              (tcId && (rawTitle.includes(`[approval:${tcId}]`) || rawMessage.includes(`[approval:${tcId}]`)))
+            );
+          });
+        }
+        staged =
+          matchIndex !== -1
+            ? stagedStructuredApprovals.splice(matchIndex, 1)[0]
+            : stagedStructuredApprovals.shift();
+      }
+
+      const isApproval = isApprovalDialogRequest(raw, staged);
+      if (!isApproval) {
+        const approvalId = reqId || `ask-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const rawTimeout =
+          typeof raw.timeout === "number" && Number.isFinite(raw.timeout) && raw.timeout > 0
+            ? Math.trunc(raw.timeout)
+            : 0;
+        const summary = rawMessage.trim() || rawTitle.trim() || `${method} requested`;
+        const createdAt = nowIso();
+        const options = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
+        const placeholder =
+          typeof raw.placeholder === "string" && raw.placeholder.trim()
+            ? raw.placeholder.trim()
+            : undefined;
+        const existing = pendingApprovalDialogs.get(approvalId);
+        if (existing?.timer) clearTimeout(existing.timer);
+
+        let timer;
+        if (rawTimeout > 0) {
+          timer = setTimeout(() => {
+            const cur = pendingApprovalDialogs.get(approvalId);
+            if (!cur || cur.id !== reqId) return;
+            pendingApprovalDialogs.delete(approvalId);
+            syncWatchdogHold();
+            sendExtensionUiResponse(reqId, { cancelled: true });
+            emit({
+              sessionId,
+              type: "approval_resolved",
+              id: approvalId,
+              decision: "deny",
+              outcome: "timeout"
+            });
+          }, rawTimeout);
+          timer.unref?.();
+        }
+
+        pendingApprovalDialogs.set(approvalId, {
+          id: reqId,
+          approvalId,
+          method,
+          options,
+          ...(placeholder ? { placeholder } : {}),
+          toolName: "ask_user",
+          summary,
+          risk: "low",
+          createdAt,
+          isEscalation: false,
+          isApproval: false,
+          reason: rawTitle.trim() || summary,
+          timeoutMs: rawTimeout,
+          timer
+        });
+        syncWatchdogHold();
+
+        emit({
+          sessionId,
+          type: "approval_requested",
+          approval: {
+            id: approvalId,
+            toolName: "ask_user",
+            summary,
+            risk: "low",
+            createdAt,
+            status: "pending",
+            interactionKind: "ask_user",
+            dialogMethod: method,
+            ...(options ? { options } : {}),
+            ...(placeholder ? { placeholder } : {}),
+            ...(rawTitle.trim() ? { reason: rawTitle.trim() } : {}),
+            timeoutMs: rawTimeout,
+            isEscalation: false,
+            rememberForSession: false
+          }
+        });
+        return;
+      }
+
       const fallback = parseApprovalMetaFallback(rawTitle, rawMessage, reqId);
-      const stagedIdx = stagedStructuredApprovals.findIndex(
-        (item) => !item.approvalId || item.approvalId === fallback.approvalId
-      );
-      const staged = stagedIdx >= 0 ? stagedStructuredApprovals.splice(stagedIdx, 1)[0] : null;
       const meta = {
         approvalId: staged?.approvalId ?? fallback.approvalId,
         isEscalation: staged?.isEscalation ?? fallback.isEscalation,
@@ -242,9 +359,11 @@ export function createDefaultPiRpcSessionBackend({
       if (allowAutoApprove) {
         if (method === "confirm") {
           sendExtensionUiResponse(reqId, { confirmed: true });
-        } else {
+        } else if (method === "select") {
           const opts = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
           sendExtensionUiResponse(reqId, pickSelectOptionForDecision(opts, "approve"));
+        } else {
+          sendExtensionUiResponse(reqId, { value: "" });
         }
         return;
       }
@@ -267,7 +386,8 @@ export function createDefaultPiRpcSessionBackend({
           sessionId,
           type: "approval_resolved",
           id: meta.approvalId,
-          decision: "deny"
+          decision: "deny",
+          outcome: "timeout"
         });
       }, timeoutMs);
       timer.unref?.();
@@ -282,6 +402,8 @@ export function createDefaultPiRpcSessionBackend({
         risk: meta.risk,
         createdAt,
         isEscalation: meta.isEscalation,
+        isApproval: true,
+        timeoutMs,
         timer
       });
       syncWatchdogHold();
@@ -295,7 +417,12 @@ export function createDefaultPiRpcSessionBackend({
           summary: meta.summary,
           risk: meta.risk,
           createdAt,
-          status: "pending"
+          status: "pending",
+          interactionKind: "approval",
+          dialogMethod: method,
+          ...(options ? { options } : {}),
+          isEscalation: meta.isEscalation,
+          timeoutMs
         }
       });
       emit({
@@ -307,10 +434,6 @@ export function createDefaultPiRpcSessionBackend({
           : `Approval requested (${meta.toolName}): ${meta.summary}`
       });
       return;
-    }
-
-    if (method === "input" || method === "editor") {
-      sendExtensionUiResponse(reqId, { cancelled: true });
     }
   };
 
@@ -337,6 +460,11 @@ export function createDefaultPiRpcSessionBackend({
       isRunning = true;
       stallWatchdog?.startTurn();
       emit({ sessionId, type: "status", isRunning: true });
+      return;
+    }
+
+    if (type === "turn_start") {
+      stallWatchdog?.beginSubTurn();
       return;
     }
 
@@ -377,6 +505,7 @@ export function createDefaultPiRpcSessionBackend({
     }
 
     if (type === "tool_execution_start") {
+      turnHadTools = true;
       stallWatchdog?.noteProgress();
       const messageId =
         currentMessageId ??
@@ -386,12 +515,19 @@ export function createDefaultPiRpcSessionBackend({
         currentMessageId = messageId;
       }
       lastAssistantMessageId = messageId;
+      const toolName = String(raw.toolName ?? "tool");
+      const filePath = extractToolFilePath(raw.args);
+      const writeAdded = extractWriteAddedLines(toolName, raw.args);
+      const askUserSkeleton = toolName === "ask_user" ? extractAskUserSkeleton(raw.args) : undefined;
       const tool = {
         id: String(raw.toolCallId ?? `tool_${Date.now()}`),
-        name: String(raw.toolName ?? "tool"),
+        name: toolName,
         argsSummary: summarizeToolArgs(raw.args),
         status: "running",
-        startedAt: Date.now()
+        startedAt: Date.now(),
+        ...(filePath ? { filePath } : {}),
+        ...(writeAdded !== undefined ? { diffAdded: writeAdded } : {}),
+        ...(askUserSkeleton ? { askUser: askUserSkeleton } : {})
       };
       activeTools.set(tool.id, tool);
       toolMessageByCallId.set(tool.id, messageId);
@@ -417,6 +553,7 @@ export function createDefaultPiRpcSessionBackend({
 
     if (type === "tool_execution_end") {
       const toolId = String(raw.toolCallId ?? "");
+      const activeTool = activeTools.get(toolId);
       const messageId =
         toolMessageByCallId.get(toolId) ?? currentMessageId ?? lastAssistantMessageId;
       activeTools.delete(toolId);
@@ -424,6 +561,19 @@ export function createDefaultPiRpcSessionBackend({
       syncWatchdogHold();
       if (!messageId) return;
       const output = formatToolOutput(raw.result);
+      const resultDetails =
+        raw.result && typeof raw.result === "object" ? raw.result.details : undefined;
+      let diffAdded = activeTool?.diffAdded;
+      let diffRemoved = activeTool?.diffRemoved;
+      if (typeof resultDetails?.diff === "string" && resultDetails.diff.length > 0) {
+        const counted = countDiffLines(resultDetails.diff);
+        diffAdded = counted.added;
+        diffRemoved = counted.removed;
+      }
+      const askUser =
+        activeTool?.name === "ask_user"
+          ? extractAskUserToolData(activeTool.askUser, resultDetails, output)
+          : undefined;
       const toolAborted =
         Boolean(raw.aborted) ||
         (Boolean(raw.isError) &&
@@ -436,7 +586,10 @@ export function createDefaultPiRpcSessionBackend({
         status: toolAborted ? "aborted" : raw.isError ? "error" : "done",
         ...(toolAborted ? { aborted: true } : {}),
         output,
-        ...(typeof raw.durationMs === "number" ? { durationMs: raw.durationMs } : {})
+        ...(typeof raw.durationMs === "number" ? { durationMs: raw.durationMs } : {}),
+        ...(diffAdded !== undefined ? { diffAdded } : {}),
+        ...(diffRemoved !== undefined ? { diffRemoved } : {}),
+        ...(askUser ? { askUser } : {})
       });
       return;
     }
@@ -541,7 +694,8 @@ export function createDefaultPiRpcSessionBackend({
       thinkingLevel = startOpts.thinkingLevel;
       abortRequested = false;
       lastPromptParams = null;
-      ttftRetried = false;
+      stallRetryCount = 0;
+      turnHadTools = false;
       const readyTimeoutMs = resolveTimeoutSetting(startOpts.readyTimeoutMs, "EQUAXIS_PI_RPC_READY_TIMEOUT_MS", 15_000);
       stallWatchdog?.endTurn();
       stallWatchdog = createBackendTurnWatchdog({
@@ -549,10 +703,11 @@ export function createDefaultPiRpcSessionBackend({
         startOpts,
         sendRpc,
         emit,
-        hasRetried: () => ttftRetried,
+        hasRetried: () => stallRetryCount >= MAX_STALL_RETRIES_PER_TURN,
         markRetried: () => {
-          ttftRetried = true;
+          stallRetryCount += 1;
         },
+        hasTurnTools: () => turnHadTools,
         getLastPromptParams: () => lastPromptParams,
         retryPrompt: (nextParams) => api.prompt(nextParams),
         onForceIdle: ({ clearTools, emitStatus }) => {
@@ -693,7 +848,8 @@ export function createDefaultPiRpcSessionBackend({
     async prompt(params) {
       const msgText = String(params?.message ?? "");
       if (!params?.__stallRetry) {
-        ttftRetried = false;
+        stallRetryCount = 0;
+        turnHadTools = false;
         lastPromptParams = params && typeof params === "object" ? { ...params } : { message: msgText };
       }
       abortRequested = false;
@@ -786,11 +942,12 @@ export function createDefaultPiRpcSessionBackend({
         pid: child?.pid ?? undefined
       };
     },
-    resolveApprovalDialog(approvalId, decision) {
+    resolveApprovalDialog(approvalId, decision, responseValue) {
       return resolveApprovalDialogEntry({
         pendingApprovalDialogs,
         approvalId,
         decision,
+        responseValue,
         sendExtensionUiResponse,
         emit,
         sessionId,

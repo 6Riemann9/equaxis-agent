@@ -100,7 +100,7 @@ export default function askUser(pi: ExtensionAPI) {
   pi.registerTool({
     name: "ask_user",
     label: "Ask User",
-    defaultActive: false,
+    defaultActive: true,
     description: ASK_USER_TOOL_DESCRIPTION,
     promptSnippet: ASK_USER_PROMPT_SNIPPET,
     promptGuidelines: ASK_USER_PROMPT_GUIDELINES,
@@ -131,12 +131,54 @@ export default function askUser(pi: ExtensionAPI) {
         );
       }
 
-      if (ctx.mode !== "tui") {
-        return reply(buildAskUserResultMessage({ kind: "no-ui" }));
-      }
-
       if (signal?.aborted) {
         return reply(buildAskUserResultMessage({ kind: "cancelled" }));
+      }
+
+      if (ctx.mode === "rpc") {
+        const optionLabels = params.options.map((o) =>
+          o.description ? `${o.label}\n${o.description}` : o.label,
+        );
+        const chosen = await ctx.ui.select(params.question, optionLabels, {
+          signal,
+        });
+        if (signal?.aborted) {
+          return reply(buildAskUserResultMessage({ kind: "cancelled" }));
+        }
+        if (chosen === undefined) {
+          return reply(buildAskUserResultMessage({ kind: "dismissed" }));
+        }
+        const matchedIdx = params.options.findIndex(
+          (o, idx) => o.label === chosen || optionLabels[idx] === chosen,
+        );
+        if (matchedIdx >= 0) {
+          const picked = params.options[matchedIdx].label;
+          return reply(
+            buildAskUserResultMessage({
+              kind: "selected",
+              answer: picked,
+              index: matchedIdx + 1,
+            }),
+            picked,
+            false,
+          );
+        }
+        const customAnswer = chosen.trim();
+        if (!customAnswer) {
+          return reply(buildAskUserResultMessage({ kind: "dismissed" }));
+        }
+        return reply(
+          buildAskUserResultMessage({
+            kind: "custom",
+            answer: customAnswer,
+          }),
+          customAnswer,
+          true,
+        );
+      }
+
+      if (ctx.mode !== "tui") {
+        return reply(buildAskUserResultMessage({ kind: "no-ui" }));
       }
 
       const allOptions: DisplayOption[] = [
