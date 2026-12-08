@@ -1,5 +1,6 @@
 import { getDesktopClient } from "../../../lib/client";
 import type { DesktopSliceCreator, SessionSlice } from "../types";
+import { settleStreamingMessages } from "./session-event-reducer";
 
 type SliceSet = Parameters<DesktopSliceCreator<SessionSlice>>[0];
 type SliceGet = Parameters<DesktopSliceCreator<SessionSlice>>[1];
@@ -91,6 +92,7 @@ export function createSessionWatchdog(opts: {
   lastEventAtBySession: Map<string, number>;
   approvalSessionById: ReadonlyMap<string, string>;
   clearSessionPendingDeltas: (sessionId: string) => void;
+  hasPendingStreamWork?: () => boolean;
 }): SessionWatchdog {
   let streamingWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
   let streamingWatchdogInFlight = false;
@@ -104,7 +106,7 @@ export function createSessionWatchdog(opts: {
 
   const scheduleStreamingWatchdog = () => {
     if (streamingWatchdogTimer !== null) return;
-    if (opts.get().streamingSessionIds.length === 0) return;
+    if (opts.get().streamingSessionIds.length === 0 && !opts.hasPendingStreamWork?.()) return;
     const timer = setTimeout(() => {
       streamingWatchdogTimer = null;
       void runStreamingWatchdogCheck();
@@ -117,7 +119,7 @@ export function createSessionWatchdog(opts: {
 
   const syncStreamingWatchdog = () => {
     const streamingIds = opts.get().streamingSessionIds;
-    if (streamingIds.length === 0) {
+    if (streamingIds.length === 0 && !opts.hasPendingStreamWork?.()) {
       clearStreamingWatchdog();
       opts.lastEventAtBySession.clear();
       return;
@@ -129,7 +131,7 @@ export function createSessionWatchdog(opts: {
       }
     }
     for (const sid of [...opts.lastEventAtBySession.keys()]) {
-      if (!streamingIds.includes(sid)) {
+      if (!streamingIds.includes(sid) && !opts.hasPendingStreamWork?.()) {
         opts.lastEventAtBySession.delete(sid);
       }
     }
@@ -215,13 +217,14 @@ export function createSessionWatchdog(opts: {
             let nextMessagesBySession = cur.messagesBySession;
             for (const sid of toStopIds) {
               const msgs = nextMessagesBySession[sid];
-              if (msgs && msgs.some((m) => m.streaming)) {
+              if (!msgs) continue;
+              // 超时收尾统一收敛流式消息并将残留 running 工具置为 aborted，解除 LRU 缓存驱逐阻塞
+              const settled = settleStreamingMessages(msgs, false);
+              if (settled !== msgs) {
                 if (nextMessagesBySession === cur.messagesBySession) {
                   nextMessagesBySession = { ...cur.messagesBySession };
                 }
-                nextMessagesBySession[sid] = msgs.map((m) =>
-                  m.streaming ? { ...m, streaming: false } : m
-                );
+                nextMessagesBySession[sid] = settled;
               }
             }
             return {

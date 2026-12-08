@@ -27,11 +27,21 @@ import {
   removePane as removeSplitLayoutPane,
   swapSessionLeafWithPrimary
 } from "../../../lib/split-layout";
-import { isSwarmWorkerSession } from "../../../lib/swarm-sessions";
+import { isSwarmWorkerSession, resolveSwarmCwd } from "../../../lib/swarm-sessions";
+import { parseCompositeSlashCommands } from "../../../lib/slash-commands";
 import { removeSessionAccess, touchSessionAccess } from "../../session-retention";
 import { persistPaneLayout } from "../layout-slice";
 import { commitSessionCacheUpdate, removeStreamingId } from "../session-cache-helpers";
-import { emptyWorkspaceScopedCaches } from "../session-helpers";
+import {
+  collectOpenVisibleSessionIds,
+  emptyWorkspaceScopedCaches,
+  extractReplayPayloadFromMessage,
+  fetchVisibleApprovals,
+  filterApprovalsForSession,
+  mergeServerSessionsWithLocal,
+  resolvePersistedMessageIndex,
+  stripCommandInstructionBlocks
+} from "../session-helpers";
 import {
   normalizeClientPath,
   storeEpochs,
@@ -153,12 +163,21 @@ export function createSessionCrudActions(deps: {
     flushingQueueSessions
   } = deps;
 
+  const inFlightRewinds = new Set<string>();
+  const inFlightForks = new Set<string>();
+  const metaMutationSeqBySession = new Map<string, number>();
+  const inFlightMetaSessions = new Set<string>();
+
   const patchSessionMetaOptimistic = async (
     sessionId: string,
     optimisticPatch: Partial<SessionMetaOverride>,
     persistPatch: SessionMetaOverride,
     extraState?: (state: DesktopStoreState) => Partial<DesktopStoreState>
   ) => {
+    const seq = (metaMutationSeqBySession.get(sessionId) ?? 0) + 1;
+    metaMutationSeqBySession.set(sessionId, seq);
+    inFlightMetaSessions.add(sessionId);
+    const prevMetaEntry = get().sessionMeta[sessionId];
     if (persistPatch.mode) {
       writeLocalSessionMode(sessionId, persistPatch.mode);
     }
@@ -177,9 +196,44 @@ export function createSessionCrudActions(deps: {
         sessionId,
         patch: persistPatch
       });
-      set({ sessionMeta: mergeServerAndLocalSessionMeta(updated) });
-    } catch {
-      // catch-ok: 会话元数据持久化失败时保留前端乐观更新
+      const serverMerged = mergeServerAndLocalSessionMeta(updated);
+      set((state) => {
+        const nextMeta: Record<string, SessionMetaOverride> = { ...state.sessionMeta };
+        for (const [sid, meta] of Object.entries(serverMerged)) {
+          if (sid === sessionId) {
+            if (metaMutationSeqBySession.get(sid) === seq) {
+              nextMeta[sid] = { ...nextMeta[sid], ...meta };
+            }
+          } else if (!inFlightMetaSessions.has(sid)) {
+            nextMeta[sid] = meta;
+          }
+        }
+        return { sessionMeta: nextMeta };
+      });
+    } catch (err) {
+      if (metaMutationSeqBySession.get(sessionId) === seq) {
+        if (persistPatch.mode) {
+          if (prevMetaEntry?.mode) writeLocalSessionMode(sessionId, prevMetaEntry.mode);
+          else removeLocalSessionMode(sessionId);
+        }
+        set((state) => {
+          const nextMeta = { ...state.sessionMeta };
+          if (prevMetaEntry === undefined) {
+            delete nextMeta[sessionId];
+          } else {
+            nextMeta[sessionId] = prevMetaEntry;
+          }
+          return {
+            sessionMeta: nextMeta,
+            permissionNotice:
+              err instanceof Error ? err.message : "Failed to update session metadata"
+          };
+        });
+      }
+    } finally {
+      if (metaMutationSeqBySession.get(sessionId) === seq) {
+        inFlightMetaSessions.delete(sessionId);
+      }
     }
   };
 
@@ -373,11 +427,13 @@ export function createSessionCrudActions(deps: {
     },
 
     refreshSessions: async () => {
+      const epoch = ++storeEpochs.sessionsRefresh;
       try {
         const sessions = await getDesktopClient().sessionsList();
-        if (Array.isArray(sessions)) {
-          set({ sessions });
-        }
+        if (storeEpochs.sessionsRefresh !== epoch || !Array.isArray(sessions)) return;
+        set((state) => ({
+          sessions: mergeServerSessionsWithLocal(sessions, state)
+        }));
       } catch {
         // catch-ok: 后台会话列表刷新失败时保留已有会话缓存
       }
@@ -557,12 +613,21 @@ export function createSessionCrudActions(deps: {
           activeSessionId: session.id,
           splitSessionId: nextSplit
         });
+        const visibleIdsAfter = collectOpenVisibleSessionIds({
+          activeSessionId: session.id,
+          splitSessionId: nextSplit,
+          paneLayout: nextPaneLayout,
+          chatPaneLayout: nextChatPaneLayout
+        });
         return {
           topMode: targetMode,
           activeSessionId: session.id,
           activeSessionPath: session.path,
           activeSessionCwd: session.cwd || state.cwd,
           splitSessionId: nextSplit,
+          approvals: shouldSwitchWorkspace
+            ? []
+            : filterApprovalsForSession(state.approvals, visibleIdsAfter, undefined, session.id),
           ...(nextPaneLayout !== state.paneLayout
             ? { paneLayout: nextPaneLayout, openPanes: collectPanes(nextPaneLayout) }
             : {}),
@@ -665,6 +730,15 @@ export function createSessionCrudActions(deps: {
       } catch {
         // catch-ok: 切换会话读取历史失败时保留乐观状态与缓存消息
       }
+      if (!shouldSwitchWorkspace && typeof api.approvalsList === "function") {
+        void fetchVisibleApprovals(api, get(), { primaryCwd: get().cwd })
+          .then((approvals) => {
+            if (storeEpochs.sessionSelect === sEpoch && get().activeSessionId === session.id) {
+              set({ approvals });
+            }
+          })
+          .catch(() => undefined);
+      }
       if (typeof get().loadSessionTasks === "function") {
         void get().loadSessionTasks(session.id, session.cwd);
       }
@@ -743,6 +817,15 @@ export function createSessionCrudActions(deps: {
         };
       });
 
+      if (typeof api.approvalsList === "function") {
+        void fetchVisibleApprovals(api, get(), { primaryCwd: splitTarget.cwd || get().cwd })
+          .then((approvals) => {
+            if (collectOpenVisibleSessionIds(get()).includes(splitTarget.id)) {
+              set({ approvals });
+            }
+          })
+          .catch(() => undefined);
+      }
       try {
         const detail = await api.sessionsRead({
           sessionPath: splitTarget.path,
@@ -767,8 +850,20 @@ export function createSessionCrudActions(deps: {
           if (targetLeaf && state.chatPaneLayout && containsPane(state.chatPaneLayout, targetLeaf)) {
             nextChatLayout = removeSplitLayoutPane(state.chatPaneLayout, targetLeaf);
           }
+          const remainingVisible = collectOpenVisibleSessionIds({
+            activeSessionId: state.activeSessionId,
+            splitSessionId: null,
+            paneLayout: nextPaneLayout,
+            chatPaneLayout: nextChatLayout
+          });
           return {
             splitSessionId: null,
+            approvals: filterApprovalsForSession(
+              state.approvals,
+              remainingVisible,
+              undefined,
+              state.activeSessionId
+            ),
             ...(nextPaneLayout !== state.paneLayout
               ? { paneLayout: nextPaneLayout, openPanes: collectPanes(nextPaneLayout) }
               : {}),
@@ -859,6 +954,7 @@ export function createSessionCrudActions(deps: {
 
       if (targetMode === "chat" && !opts?.cwd) {
         const { permissionMode, executionEnv, selectedSshHost } = get();
+        storeEpochs.sessionsRefresh += 1;
         const detail =
           typeof api.sessionsCreateUnassigned === "function"
             ? await api.sessionsCreateUnassigned({
@@ -878,42 +974,65 @@ export function createSessionCrudActions(deps: {
       }
 
       const isCrossProject = normalizeClientPath(cwd) !== normalizeClientPath(get().cwd);
-
-      // 跨项目新建会话前先更新最近工作区并在后端授权切换到目标项目
-      if (isCrossProject) {
-        set((state) => ({
-          recentWorkspaces: prependRecentWorkspace(state.recentWorkspaces, cwd)
-        }));
-        if (typeof api.switchWorkspace === "function") {
-          await api.switchWorkspace({ cwd }).catch(() => undefined);
-        }
-      }
-
-      const { executionEnv, selectedSshHost, permissionMode } = get();
-      const detail = await api.sessionsCreate({
-        cwd,
-        isolatedWorktree: opts?.isolatedWorktree,
-        branchName: opts?.branchName,
-        permissionMode,
-        executionEnv,
-        ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
-      });
-
-      const targetCwd = detail.session.cwd || cwd;
       const swEpoch = isCrossProject ? ++storeEpochs.workspace : storeEpochs.workspace;
       if (isCrossProject) {
         storeEpochs.gitRefresh += 1;
         storeEpochs.fileTreeRefresh += 1;
         storeEpochs.governanceRefresh += 1;
         storeEpochs.sessionSelect += 1;
+        storeEpochs.sessionsRefresh += 1;
+        // 跨项目新建会话前先清空旧工作区瞬态缓存并预加载目标项目权限配置，防止旧项目状态/权限串入新项目
+        set((state) => ({
+          cwd,
+          ...emptyWorkspaceScopedCaches(),
+          recentWorkspaces: prependRecentWorkspace(state.recentWorkspaces, cwd)
+        }));
+        if (typeof api.switchWorkspace === "function") {
+          await api.switchWorkspace({ cwd }).catch(() => undefined);
+        }
+        if (storeEpochs.workspace !== swEpoch) return null;
+      } else {
+        storeEpochs.sessionsRefresh += 1;
       }
 
+      let resolvedCreatePermMode = get().permissionMode;
+      if (isCrossProject) {
+        const projCfg =
+          typeof api.projectConfigGet === "function"
+            ? await api.projectConfigGet({ projectPath: cwd }).catch(() => null)
+            : null;
+        if (storeEpochs.workspace !== swEpoch) return null;
+        const nextDefault = resolveEffectiveProjectDefault(projCfg);
+        const nextPermDefault: PermissionMode | null = projCfg?.defaultPermissionMode || null;
+        resolvedCreatePermMode = resolveDefaultPermMode(get(), nextPermDefault);
+        set((state) => ({
+          projectDefaultModel: nextDefault,
+          projectDefaultPermissionMode: nextPermDefault,
+          permissionMode: resolvedCreatePermMode,
+          ...(nextDefault ? { activeModel: nextDefault } : { activeModel: state.activeModel })
+        }));
+      }
+
+      const { executionEnv, selectedSshHost } = get();
+      const detail = await api.sessionsCreate({
+        cwd,
+        isolatedWorktree: opts?.isolatedWorktree,
+        branchName: opts?.branchName,
+        permissionMode: resolvedCreatePermMode,
+        executionEnv,
+        ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
+      });
+      if (isCrossProject && storeEpochs.workspace !== swEpoch) {
+        return detail.session;
+      }
+
+      const targetCwd = detail.session.cwd || cwd;
       applyCreatedSessionState(
         detail,
         (state) => ({
           activeSessionCwd: targetCwd || state.cwd,
           cwd: targetCwd || state.cwd,
-          ...(isCrossProject ? { previewFile: null, activeEditorPath: null } : {})
+          ...(isCrossProject ? emptyWorkspaceScopedCaches() : {})
         }),
         targetMode
       );
@@ -938,19 +1057,17 @@ export function createSessionCrudActions(deps: {
     },
 
     deleteSession: async (sessionId) => {
-      streamBuffer.clearSessionPendingDeltas(sessionId);
-      lastEventAtBySession.delete(sessionId);
-      explicitSessionPermissionModes.delete(sessionId);
-      manuallyAbortedSessions.delete(sessionId);
-      if (get().messageWindowBySession?.[sessionId]?.hasMoreAfter) {
-        await get().loadLatestMessagesWindow(sessionId);
-      }
-      flushingQueueSessions.delete(sessionId);
+      storeEpochs.sessionsRefresh += 1;
       const res = await getDesktopClient().sessionsDelete({ sessionIds: [sessionId] });
       if (!res.deletedIds.includes(sessionId)) {
         const reason = res.errors[0]?.error || "Failed to delete session";
         throw new Error(reason);
       }
+      streamBuffer.clearSessionPendingDeltas(sessionId);
+      lastEventAtBySession.delete(sessionId);
+      explicitSessionPermissionModes.delete(sessionId);
+      manuallyAbortedSessions.delete(sessionId);
+      flushingQueueSessions.delete(sessionId);
       removeLocalSessionMode(sessionId);
       set((state) => {
         const nextMeta = { ...state.sessionMeta };
@@ -959,6 +1076,12 @@ export function createSessionCrudActions(deps: {
         delete nextMessages[sessionId];
         const nextWindow = { ...(state.messageWindowBySession ?? {}) };
         delete nextWindow[sessionId];
+        const nextDrafts = { ...state.composerDraftsBySession };
+        delete nextDrafts[sessionId];
+        const nextAttachments = { ...state.composerAttachmentsBySession };
+        delete nextAttachments[sessionId];
+        const nextTaskGraphs = { ...state.taskGraphsBySession };
+        delete nextTaskGraphs[sessionId];
         const isRemovingActive = state.activeSessionId === sessionId;
         const leafPane = makeSessionPaneId(sessionId);
         let nextPaneLayout = state.paneLayout;
@@ -975,6 +1098,9 @@ export function createSessionCrudActions(deps: {
           sessionMeta: nextMeta,
           messagesBySession: nextMessages,
           messageWindowBySession: nextWindow,
+          composerDraftsBySession: nextDrafts,
+          composerAttachmentsBySession: nextAttachments,
+          taskGraphsBySession: nextTaskGraphs,
           queuedPromptsBySession: clearSessionQueueFromMap(state.queuedPromptsBySession, sessionId),
           sessionAccessOrder: removeSessionAccess(state.sessionAccessOrder, sessionId),
           streamingSessionIds: removeStreamingId(state.streamingSessionIds, sessionId),
@@ -1023,146 +1149,236 @@ export function createSessionCrudActions(deps: {
     },
 
     forkSessionAtMessage: async (sessionId, targetMessageId) => {
-      streamBuffer.flushPendingDeltas();
-      const api = getDesktopClient();
-      const state = get();
-      const sourceMode = resolveSessionMode(sessionId, state.sessionMeta);
-      const session = state.sessions.find((s) => s.id === sessionId);
-      const sessionMessages = state.messagesBySession[sessionId] ?? [];
-      const localTarget = sessionMessages.find(
-        (m) => m.id === targetMessageId || m.entryId === targetMessageId
-      );
+      const forkKey = `${sessionId}\0${targetMessageId}`;
+      if (inFlightForks.has(forkKey)) return null;
+      inFlightForks.add(forkKey);
+      try {
+        streamBuffer.flushPendingDeltas();
+        const api = getDesktopClient();
+        const state = get();
+        const sourceMode = resolveSessionMode(sessionId, state.sessionMeta);
+        const session = state.sessions.find((s) => s.id === sessionId);
+        const sessionMessages = state.messagesBySession[sessionId] ?? [];
+        const localIdx = sessionMessages.findIndex(
+          (m) => m.id === targetMessageId || m.entryId === targetMessageId
+        );
+        let localTarget = localIdx >= 0 ? sessionMessages[localIdx] : undefined;
 
-      let resolvedEntryId = localTarget?.entryId;
-      if (!resolvedEntryId && session?.path && typeof api.sessionsRead === "function") {
-        try {
-          const refreshed = await api.sessionsRead({
-            sessionPath: session.path,
-            permissionMode: session.permissionMode
-          });
-          const matchByRoleText = refreshed.messages.find(
-            (m) =>
-              m.entryId &&
-              localTarget &&
-              m.role === localTarget.role &&
-              m.text.trim() === localTarget.text.trim()
-          );
-          resolvedEntryId = matchByRoleText?.entryId;
-        } catch {
-          // catch-ok: 分叉前刷新 entryId 失败时继续使用已知 ID 或时间戳
+        let resolvedEntryId = localTarget?.entryId;
+        if (!resolvedEntryId && session?.path && typeof api.sessionsRead === "function") {
+          try {
+            const refreshed = await api.sessionsRead({
+              sessionPath: session.path,
+              permissionMode: session.permissionMode
+            });
+            const hasMoreAfter = Boolean(get().messageWindowBySession?.[sessionId]?.hasMoreAfter);
+            const matchedIdx = resolvePersistedMessageIndex(
+              refreshed.messages,
+              sessionMessages,
+              localIdx,
+              targetMessageId,
+              hasMoreAfter
+            );
+            const matched = matchedIdx >= 0 ? refreshed.messages[matchedIdx] : undefined;
+            if (matched) {
+              resolvedEntryId = matched.entryId;
+              localTarget = matched;
+            }
+          } catch {
+            // catch-ok: 分叉前刷新 entryId 失败时继续使用已知 ID 或时间戳
+          }
         }
-      }
 
-      const forkRes = await api.sessionFork({
-        sessionId,
-        ...(session?.path ? { sessionPath: session.path } : {}),
-        ...(session?.cwd ? { cwd: session.cwd } : {}),
-        ...(resolvedEntryId
-          ? { upToMessageId: resolvedEntryId }
-          : localTarget?.timestamp
-            ? { upToTimestampMs: localTarget.timestamp }
-            : { upToMessageId: targetMessageId })
-      });
-      if (!forkRes?.detail) return null;
-      applyCreatedSessionState(forkRes.detail, undefined, sourceMode);
-      void patchSessionMetaOptimistic(
-        forkRes.detail.session.id,
-        { mode: sourceMode },
-        { mode: sourceMode }
-      );
-      void get().refreshProjects();
-      return forkRes.session;
+        const forkRes = await api.sessionFork({
+          sessionId,
+          ...(session?.path ? { sessionPath: session.path } : {}),
+          ...(session?.cwd ? { cwd: session.cwd } : {}),
+          ...(resolvedEntryId
+            ? { upToMessageId: resolvedEntryId }
+            : localTarget?.timestamp
+              ? { upToTimestampMs: localTarget.timestamp }
+              : { upToMessageId: targetMessageId })
+        });
+        if (!forkRes?.detail) return null;
+        applyCreatedSessionState(forkRes.detail, undefined, sourceMode);
+        void patchSessionMetaOptimistic(
+          forkRes.detail.session.id,
+          { mode: sourceMode },
+          { mode: sourceMode }
+        );
+        void get().refreshProjects();
+        return forkRes.session;
+      } finally {
+        inFlightForks.delete(forkKey);
+      }
     },
 
     rewindAndResendMessage: async (sessionId, messageId, nextText) => {
-      const trimmedNext = nextText.trim();
-      if (!trimmedNext) return false;
-      streamBuffer.flushPendingDeltas();
-      const api = getDesktopClient();
-      const state = get();
-      const session = state.sessions.find((s) => s.id === sessionId);
-      let msgs: ChatMessage[] = state.messagesBySession[sessionId] ?? [];
-      let targetIdx = msgs.findIndex((m) => m.id === messageId || m.entryId === messageId);
-      const localTarget = targetIdx >= 0 ? msgs[targetIdx] : undefined;
+      if (inFlightRewinds.has(sessionId)) return false;
+      inFlightRewinds.add(sessionId);
+      try {
+        const trimmedNext = nextText.trim();
+        streamBuffer.flushPendingDeltas();
+        const api = getDesktopClient();
+        const initialState = get();
+        const session = initialState.sessions.find((s) => s.id === sessionId);
+        let msgs: ChatMessage[] = initialState.messagesBySession[sessionId] ?? [];
+        const localIdx = msgs.findIndex((m) => m.id === messageId || m.entryId === messageId);
+        const localTarget = localIdx >= 0 ? msgs[localIdx] : undefined;
 
-      // 当前回合刚发送完的消息在内存中可能尚未带 entryId，先重读会话对齐持久化节点 ID
-      if (
-        (!localTarget || !localTarget.entryId) &&
-        session?.path &&
-        typeof api.sessionsRead === "function"
-      ) {
-        try {
-          const refreshed = await api.sessionsRead({
-            sessionPath: session.path,
-            permissionMode: session.permissionMode
-          });
-          if (refreshed.messages.length > 0) {
-            msgs = refreshed.messages;
-            targetIdx = msgs.findIndex((m) => m.id === messageId || m.entryId === messageId);
-            if (targetIdx < 0 && localTarget) {
-              targetIdx = msgs.findIndex(
-                (m) => m.role === localTarget.role && m.text.trim() === localTarget.text.trim()
+        const hasLocalAttachments = Boolean(
+          localTarget?.attachments?.length ||
+            localTarget?.images?.length ||
+            localTarget?.reviewComments?.length ||
+            localTarget?.promptPrefix
+        );
+        if (!trimmedNext && localTarget && !hasLocalAttachments) {
+          return false;
+        }
+        if (!trimmedNext && !localTarget && (!session?.path || typeof api.sessionsRead !== "function")) {
+          return false;
+        }
+
+        // 若目标会话当前仍在运行或流式输出，先干净中止再执行 JSONL 回滚，避免残留流式事件污染重放
+        const isBusy = Boolean(
+          initialState.sessions.find((s) => s.id === sessionId)?.isRunning ||
+            initialState.streamingSessionIds.includes(sessionId)
+        );
+        if (isBusy && typeof get().abortAgent === "function") {
+          await get().abortAgent(sessionId);
+        }
+
+        let targetIdx = localIdx;
+        // 当前回合刚发送完的消息在内存中可能尚未带 entryId，先重读会话并用位置/倒序规则对齐真实节点 ID
+        if (
+          (!localTarget || !localTarget.entryId) &&
+          session?.path &&
+          typeof api.sessionsRead === "function"
+        ) {
+          try {
+            const refreshed = await api.sessionsRead({
+              sessionPath: session.path,
+              permissionMode: session.permissionMode
+            });
+            if (refreshed.messages.length > 0) {
+              const hasMoreAfter = Boolean(get().messageWindowBySession?.[sessionId]?.hasMoreAfter);
+              const matchedIdx = resolvePersistedMessageIndex(
+                refreshed.messages,
+                msgs,
+                localIdx,
+                messageId,
+                hasMoreAfter
               );
+              msgs = refreshed.messages;
+              targetIdx = matchedIdx;
             }
+          } catch {
+            // catch-ok: 回滚重读失败时退回内存列表按时间戳定位
           }
-        } catch {
-          // catch-ok: 回滚重读失败时退回内存列表按时间戳定位
         }
-      }
 
-      const targetMsg = targetIdx >= 0 ? msgs[targetIdx] : localTarget;
-      if (!targetMsg) return false;
+        const targetMsg = targetIdx >= 0 ? msgs[targetIdx] : localTarget;
+        if (!targetMsg) return false;
 
-      let prevPersisted: ChatMessage | undefined;
-      for (let i = Math.max(0, targetIdx) - 1; i >= 0; i -= 1) {
-        const cand = msgs[i];
-        if (cand && (cand.entryId || cand.role !== "system")) {
-          prevPersisted = cand;
-          break;
+        const replayPayload = extractReplayPayloadFromMessage(targetMsg, localTarget);
+        const hasReplayExtras = Boolean(
+          replayPayload.images?.length ||
+            replayPayload.attachments?.length ||
+            replayPayload.reviewComments?.length ||
+            replayPayload.promptPrefix
+        );
+        if (!trimmedNext && !hasReplayExtras) return false;
+
+        let prevPersisted: ChatMessage | undefined;
+        for (let i = Math.max(0, targetIdx) - 1; i >= 0; i -= 1) {
+          const cand = msgs[i];
+          if (cand && (cand.entryId || cand.role !== "system")) {
+            prevPersisted = cand;
+            break;
+          }
         }
-      }
 
-      const rewindRes = await api.sessionRewind({
-        sessionId,
-        ...(session?.path ? { sessionPath: session.path } : {}),
-        ...(session?.cwd ? { cwd: session.cwd } : {}),
-        ...(prevPersisted?.entryId
-          ? { targetMessageId: prevPersisted.entryId }
-          : { beforeTimestampMs: Math.max(0, targetMsg.timestamp - 1) })
-      });
-
-      if (rewindRes?.detail) {
-        set((s) => {
-          const nextSessions = s.sessions.map((item) =>
-            item.id === sessionId
-              ? {
-                  ...item,
-                  messageCount: rewindRes.detail.session.messageCount,
-                  updatedAt: rewindRes.detail.session.updatedAt
-                }
-              : item
-          );
-          const cache = commitSessionCacheUpdate({
-            state: s,
-            sessionId,
-            messages: rewindRes.detail.messages,
-            preserveNonEmptyMemory: false,
-            windowMode: "replace",
-            touch: true,
-            prune: true,
-            sessions: nextSessions
-          });
-          return {
-            sessions: nextSessions,
-            messagesBySession: cache.messagesBySession,
-            sessionAccessOrder: cache.sessionAccessOrder,
-            messageWindowBySession: cache.messageWindowBySession
-          };
+        const rewindRes = await api.sessionRewind({
+          sessionId,
+          ...(session?.path ? { sessionPath: session.path } : {}),
+          ...(session?.cwd ? { cwd: session.cwd } : {}),
+          ...(prevPersisted?.entryId
+            ? { targetMessageId: prevPersisted.entryId }
+            : { beforeTimestampMs: Math.max(0, targetMsg.timestamp - 1) })
         });
-      }
 
-      const sent = await get().sendPrompt(trimmedNext, [], { targetSessionId: sessionId });
-      return sent !== false;
+        if (rewindRes?.detail) {
+          set((s) => {
+            const nextSessions = s.sessions.map((item) =>
+              item.id === sessionId
+                ? {
+                    ...item,
+                    messageCount: rewindRes.detail.session.messageCount,
+                    updatedAt: rewindRes.detail.session.updatedAt
+                  }
+                : item
+            );
+            const cache = commitSessionCacheUpdate({
+              state: s,
+              sessionId,
+              messages: rewindRes.detail.messages,
+              preserveNonEmptyMemory: false,
+              windowMode: "replace",
+              touch: true,
+              prune: true,
+              sessions: nextSessions
+            });
+            return {
+              sessions: nextSessions,
+              messagesBySession: cache.messagesBySession,
+              sessionAccessOrder: cache.sessionAccessOrder,
+              messageWindowBySession: cache.messageWindowBySession
+            };
+          });
+        }
+
+        const parsed = parseCompositeSlashCommands(trimmedNext, get().locale);
+        if (parsed.isCompactOnly && !hasReplayExtras) {
+          const keptCount = rewindRes?.detail?.messages?.length ?? msgs.slice(0, Math.max(0, targetIdx)).length;
+          if (keptCount === 0) return false;
+          const compactRes = await get().compactSession(sessionId);
+          return compactRes !== false;
+        }
+        if (parsed.switchToPlan) {
+          await get().setPermissionMode("plan");
+          if (get().permissionNotice) return false;
+          if (parsed.switchPlanOnly && !hasReplayExtras) {
+            return true;
+          }
+        }
+        if (parsed.openSwarm) {
+          get().setTopMode("code");
+          get().openPane("swarm");
+          void get().loadSwarmsList?.(resolveSwarmCwd(get()));
+          if (parsed.openSwarmOnly && !hasReplayExtras) {
+            return true;
+          }
+        }
+
+        const baseReplayPrefix =
+          parsed.promptPrefix && replayPayload.promptPrefix
+            ? stripCommandInstructionBlocks(replayPayload.promptPrefix)
+            : replayPayload.promptPrefix;
+        const effectivePromptPrefix = [parsed.promptPrefix, baseReplayPrefix]
+          .filter(Boolean)
+          .join("\n\n");
+        const finalText = parsed.displayText || trimmedNext;
+
+        const sent = await get().sendPrompt(finalText, replayPayload.reviewComments ?? [], {
+          targetSessionId: sessionId,
+          ...(replayPayload.images ? { images: replayPayload.images } : {}),
+          ...(replayPayload.attachments ? { displayAttachments: replayPayload.attachments } : {}),
+          ...(effectivePromptPrefix ? { promptPrefix: effectivePromptPrefix } : {})
+        });
+        return sent !== false;
+      } finally {
+        inFlightRewinds.delete(sessionId);
+      }
     },
 
     togglePinMessage: async (sessionId, messageId) => {

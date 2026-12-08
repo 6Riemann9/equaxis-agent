@@ -12,6 +12,7 @@ export interface SessionStreamBuffer {
   ) => void;
   flushPendingDeltas: () => void;
   clearSessionPendingDeltas: (sessionId: string) => void;
+  hasPendingDeltas: () => boolean;
 }
 
 /**
@@ -20,6 +21,7 @@ export interface SessionStreamBuffer {
 export function createSessionStreamBuffer(opts: {
   set: SliceSet;
   onDeltaEnqueued?: (sessionId: string) => void;
+  onBatchCommitted?: () => void;
 }): SessionStreamBuffer {
   const pendingDeltaMap = new Map<string, BufferedDeltaOp>();
   let deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
@@ -59,13 +61,16 @@ export function createSessionStreamBuffer(opts: {
     }
 
     opts.set((state) => commitBufferedDeltaBatch(state, opsBySession));
+    opts.onBatchCommitted?.();
   };
 
   const enqueueDeltaEvent = (
     event: Extract<AgentStreamEvent, { type: "text_delta" | "thinking_delta" | "tool_update" }>
   ) => {
-    opts.onDeltaEnqueued?.(event.sessionId);
-    if (event.type === "tool_update" && !event.output) return;
+    if (event.type === "tool_update" && !event.output) {
+      opts.onDeltaEnqueued?.(event.sessionId);
+      return;
+    }
 
     const key = `${event.sessionId}\0${event.messageId}`;
     let op = pendingDeltaMap.get(key);
@@ -88,6 +93,9 @@ export function createSessionStreamBuffer(opts: {
       op.toolUpdates.set(event.toolId, event.output);
     }
 
+    // 在增量入队后触发看门狗判定，确保首帧无 agent_start 时也可立即感知待处理流式活动
+    opts.onDeltaEnqueued?.(event.sessionId);
+
     const now = Date.now();
     if (deltaFlushTimer === null && now - lastDeltaCommitAt >= STREAM_THROTTLE_MS) {
       flushPendingDeltas();
@@ -106,6 +114,7 @@ export function createSessionStreamBuffer(opts: {
   return {
     enqueueDeltaEvent,
     flushPendingDeltas,
-    clearSessionPendingDeltas
+    clearSessionPendingDeltas,
+    hasPendingDeltas: () => pendingDeltaMap.size > 0
   };
 }

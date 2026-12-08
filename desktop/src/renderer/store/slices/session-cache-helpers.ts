@@ -1,5 +1,6 @@
-import type { ChatMessage, DesktopSessionInfo } from "@shared/protocol";
+import type { ChatMessage, DesktopSessionInfo, SessionTaskGraph } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import type { ComposerAttachment } from "../../lib/composer-attachments";
 import { collectOpenSessionIds } from "../../lib/split-layout";
 import {
   computeTrimmedWindowMeta,
@@ -138,6 +139,13 @@ export function commitBufferedDeltaBatch(
     nextAccessOrder = touchSessionAccess(nextAccessOrder, sid);
   }
 
+  const extraCachesInput: Record<string, Record<string, unknown>> = {};
+  if (state.composerAttachmentsBySession) {
+    extraCachesInput.composerAttachmentsBySession = state.composerAttachmentsBySession;
+  }
+  if (state.taskGraphsBySession) {
+    extraCachesInput.taskGraphsBySession = state.taskGraphsBySession;
+  }
   const openExemptIds = [
     ...collectOpenSessionIds(state.paneLayout),
     ...collectOpenSessionIds(state.chatPaneLayout)
@@ -149,8 +157,18 @@ export function commitBufferedDeltaBatch(
     splitSessionId: state.splitSessionId,
     exemptSessionIds: openExemptIds,
     streamingSessionIds: nextStreamingIds,
-    sessions: state.sessions
+    sessions: state.sessions,
+    ...(state.composerDraftsBySession ? { draftsBySession: state.composerDraftsBySession } : {}),
+    ...(Object.keys(extraCachesInput).length > 0 ? { extraCaches: extraCachesInput } : {})
   });
+
+  const nextDrafts = pruned.draftsBySession;
+  const nextAtts = pruned.extraCaches?.composerAttachmentsBySession as
+    | Record<string, ComposerAttachment[]>
+    | undefined;
+  const nextGraphs = pruned.extraCaches?.taskGraphsBySession as
+    | Record<string, SessionTaskGraph>
+    | undefined;
 
   return {
     messagesBySession: pruned.messagesBySession,
@@ -159,8 +177,27 @@ export function commitBufferedDeltaBatch(
     messageWindowBySession: omitEvictedWindowMeta(
       nextMessageWindowBySession,
       pruned.evictedSessionIds
-    )
+    ),
+    ...(nextDrafts && nextDrafts !== state.composerDraftsBySession
+      ? { composerDraftsBySession: nextDrafts }
+      : {}),
+    ...(nextAtts && nextAtts !== state.composerAttachmentsBySession
+      ? { composerAttachmentsBySession: nextAtts }
+      : {}),
+    ...(nextGraphs && nextGraphs !== state.taskGraphsBySession
+      ? { taskGraphsBySession: nextGraphs }
+      : {})
   };
+}
+
+/** 构造缓存提交补丁对象，仅携带真实发生过变化的派生缓存映射以减少无效状态 diff */
+export interface CommittedSessionCacheResult {
+  messagesBySession: Record<string, ChatMessage[]>;
+  sessionAccessOrder: string[];
+  messageWindowBySession: Record<string, SessionMessageWindowMeta>;
+  composerDraftsBySession?: Record<string, string>;
+  composerAttachmentsBySession?: Record<string, ComposerAttachment[]>;
+  taskGraphsBySession?: Record<string, SessionTaskGraph>;
 }
 
 /** 提交会话消息更新并执行 LRU 访问更新、滑动窗口元信息更新与缓存裁剪 */
@@ -177,24 +214,27 @@ export function commitSessionCacheUpdate(params: {
   sessions?: DesktopSessionInfo[];
   windowMode?: "replace" | "append";
   messageWindowOverride?: SessionMessageWindowMeta;
-}): {
-  messagesBySession: Record<string, ChatMessage[]>;
-  sessionAccessOrder: string[];
-  messageWindowBySession: Record<string, SessionMessageWindowMeta>;
-} {
+}): CommittedSessionCacheResult {
   let nextMessagesBySession = params.state.messagesBySession;
   let nextMessageWindowBySession: Record<string, SessionMessageWindowMeta> =
     params.state.messageWindowBySession ?? {};
 
   if (params.messages !== undefined) {
     const existingMessages = params.state.messagesBySession[params.sessionId];
-    const isSessionStreaming = params.state.streamingSessionIds.includes(params.sessionId);
+    const hasActiveStreamingInMemory =
+      Array.isArray(existingMessages) &&
+      existingMessages.some(
+        (m) => m.streaming || Boolean(m.tools?.some((t) => t.status === "running"))
+      );
+    const isSessionStreaming =
+      params.state.streamingSessionIds.includes(params.sessionId) ||
+      Boolean(params.streamingSessionIds?.includes(params.sessionId)) ||
+      hasActiveStreamingInMemory;
     const shouldKeepExisting =
       params.preserveNonEmptyMemory === true &&
       Array.isArray(existingMessages) &&
       existingMessages.length > 0 &&
-      (params.messages.length === 0 ||
-        (isSessionStreaming && params.messages.length < existingMessages.length));
+      (params.messages.length === 0 || isSessionStreaming);
     const effectiveMessages = shouldKeepExisting ? existingMessages : params.messages;
     const bounded = trimSessionToolCards(trimSessionMessages(effectiveMessages));
     nextMessagesBySession = {
@@ -239,6 +279,13 @@ export function commitSessionCacheUpdate(params: {
     };
   }
 
+  const extraCachesInput: Record<string, Record<string, unknown>> = {};
+  if (params.state.composerAttachmentsBySession) {
+    extraCachesInput.composerAttachmentsBySession = params.state.composerAttachmentsBySession;
+  }
+  if (params.state.taskGraphsBySession) {
+    extraCachesInput.taskGraphsBySession = params.state.taskGraphsBySession;
+  }
   const openExemptIds = [
     ...collectOpenSessionIds(params.state.paneLayout),
     ...collectOpenSessionIds(params.state.chatPaneLayout)
@@ -252,8 +299,20 @@ export function commitSessionCacheUpdate(params: {
       params.splitSessionId !== undefined ? params.splitSessionId : params.state.splitSessionId,
     exemptSessionIds: openExemptIds,
     streamingSessionIds: params.streamingSessionIds ?? params.state.streamingSessionIds,
-    sessions: params.sessions ?? params.state.sessions
+    sessions: params.sessions ?? params.state.sessions,
+    ...(params.state.composerDraftsBySession
+      ? { draftsBySession: params.state.composerDraftsBySession }
+      : {}),
+    ...(Object.keys(extraCachesInput).length > 0 ? { extraCaches: extraCachesInput } : {})
   });
+
+  const nextDrafts = pruned.draftsBySession;
+  const nextAtts = pruned.extraCaches?.composerAttachmentsBySession as
+    | Record<string, ComposerAttachment[]>
+    | undefined;
+  const nextGraphs = pruned.extraCaches?.taskGraphsBySession as
+    | Record<string, SessionTaskGraph>
+    | undefined;
 
   return {
     messagesBySession: pruned.messagesBySession,
@@ -261,7 +320,16 @@ export function commitSessionCacheUpdate(params: {
     messageWindowBySession: omitEvictedWindowMeta(
       nextMessageWindowBySession,
       pruned.evictedSessionIds
-    )
+    ),
+    ...(nextDrafts && nextDrafts !== params.state.composerDraftsBySession
+      ? { composerDraftsBySession: nextDrafts }
+      : {}),
+    ...(nextAtts && nextAtts !== params.state.composerAttachmentsBySession
+      ? { composerAttachmentsBySession: nextAtts }
+      : {}),
+    ...(nextGraphs && nextGraphs !== params.state.taskGraphsBySession
+      ? { taskGraphsBySession: nextGraphs }
+      : {})
   };
 }
 

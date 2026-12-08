@@ -93,12 +93,16 @@ function applyLocalTaskPatch(
 }
 
 /** 创建会话任务图（Todos / Task Graph）状态切片 */
-export const createTodosSlice: DesktopSliceCreator<TodosSlice> = (set, get) => ({
+export const createTodosSlice: DesktopSliceCreator<TodosSlice> = (set, get) => {
+  const taskLoadEpochBySession = new Map<string, number>();
+
+  return {
   taskGraphsBySession: {},
 
   applyTodoGraph: (sessionId, graph) => {
     const cleanId = typeof sessionId === "string" ? sessionId.trim() : "";
     if (!cleanId) return;
+    taskLoadEpochBySession.set(cleanId, (taskLoadEpochBySession.get(cleanId) ?? 0) + 1);
     set((state) => {
       if (!graph) {
         if (!(cleanId in state.taskGraphsBySession)) return state;
@@ -120,6 +124,8 @@ export const createTodosSlice: DesktopSliceCreator<TodosSlice> = (set, get) => (
     if (!cleanId) return null;
     const api = getDesktopClient() as TasksCapableApi;
     if (typeof api.tasksGet !== "function") return get().taskGraphsBySession[cleanId] ?? null;
+    const reqEpoch = (taskLoadEpochBySession.get(cleanId) ?? 0) + 1;
+    taskLoadEpochBySession.set(cleanId, reqEpoch);
     try {
       const res = await api.tasksGet({
         sessionId: cleanId,
@@ -129,6 +135,11 @@ export const createTodosSlice: DesktopSliceCreator<TodosSlice> = (set, get) => (
         ...(opts?.readyOnly !== undefined ? { readyOnly: opts.readyOnly } : {})
       });
       if (res?.ok) {
+        const cur = get().taskGraphsBySession[cleanId];
+        if (taskLoadEpochBySession.get(cleanId) !== reqEpoch) return cur ?? null;
+        if (cur && res.graph && Number(res.graph.revision ?? 0) < Number(cur.revision ?? 0)) {
+          return cur;
+        }
         get().applyTodoGraph(cleanId, res.graph ?? null);
         return res.graph ?? null;
       }
@@ -175,4 +186,5 @@ export const createTodosSlice: DesktopSliceCreator<TodosSlice> = (set, get) => (
     get().applyTodoGraph(cleanId, null);
     return true;
   }
-});
+  };
+};

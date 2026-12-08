@@ -18,6 +18,8 @@ export type SideChatActions = Pick<
  * 构造 Side Chat 侧边只读便签的提问、引用、抽屉开关与清空 Actions。
  */
 export function createSideChatActions(set: SliceSet, get: SliceGet): SideChatActions {
+  let sideChatEpoch = 0;
+
   return {
     openSideChatWithQuote: (quote) => {
       const cleanQuote = typeof quote === "string" ? quote.trim() : "";
@@ -74,12 +76,14 @@ export function createSideChatActions(set: SliceSet, get: SliceGet): SideChatAct
         sideChatQuotedText: null
       }));
 
+      const requestEpoch = sideChatEpoch;
       try {
         const res = await getDesktopClient().sideChatAsk({
           cwd,
           question: trimmed,
           mainContextSummary
         });
+        if (sideChatEpoch !== requestEpoch) return;
         const fallbackTag = get().locale === "zh" ? "只读降级提示" : "Read-only fallback";
         const replyText =
           res.degraded && res.reason
@@ -96,6 +100,7 @@ export function createSideChatActions(set: SliceSet, get: SliceGet): SideChatAct
           sideChatLoading: false
         }));
       } catch (err) {
+        if (sideChatEpoch !== requestEpoch) return;
         const errMsg: SideChatMessage = {
           id: makeLocalId("sc-e"),
           role: "assistant",
@@ -109,6 +114,9 @@ export function createSideChatActions(set: SliceSet, get: SliceGet): SideChatAct
       }
     },
 
-    clearSideChat: () => set({ sideChatMessages: [] })
+    clearSideChat: () => {
+      sideChatEpoch += 1;
+      set({ sideChatMessages: [], sideChatLoading: false });
+    }
   };
 }

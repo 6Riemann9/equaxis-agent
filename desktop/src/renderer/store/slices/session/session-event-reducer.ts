@@ -22,7 +22,7 @@ import {
   removeStreamingId,
   type BufferedDeltaOp
 } from "../session-cache-helpers";
-import { appendDeduplicatedSystemMessage } from "../session-helpers";
+import { appendDeduplicatedSystemMessage, collectOpenVisibleSessionIds } from "../session-helpers";
 import { makeLocalId, type DesktopStoreState } from "../types";
 
 export interface ReduceAgentEventOptions {
@@ -514,7 +514,8 @@ export function reduceAgentEvent(
           );
         }
       }
-      if (sessionId && state.activeSessionId && sessionId !== state.activeSessionId) {
+      const openVisibleIds = collectOpenVisibleSessionIds(state);
+      if (sessionId && openVisibleIds.length > 0 && !openVisibleIds.includes(sessionId)) {
         break;
       }
       const taggedApproval = {
@@ -554,6 +555,9 @@ export function reduceAgentEvent(
     }
     case "agent_end": {
       shouldTouch = true;
+      nextSessions = state.sessions.map((s) =>
+        s.id === sessionId ? { ...s, isRunning: false } : s
+      );
       nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
       nextMessages = settleStreamingMessages(prevMessages, isAbortedWindow);
       break;
@@ -576,6 +580,13 @@ export function reduceAgentEvent(
     messagesBySession: cache.messagesBySession,
     sessionAccessOrder: cache.sessionAccessOrder,
     messageWindowBySession: cache.messageWindowBySession,
+    ...(cache.composerDraftsBySession
+      ? { composerDraftsBySession: cache.composerDraftsBySession }
+      : {}),
+    ...(cache.composerAttachmentsBySession
+      ? { composerAttachmentsBySession: cache.composerAttachmentsBySession }
+      : {}),
+    ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {}),
     streamingSessionIds: nextStreamingIds,
     sessions: nextSessions,
     ...(nextApprovals !== state.approvals ? { approvals: nextApprovals } : {}),
