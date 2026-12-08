@@ -1,18 +1,28 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { stripAnsiEscapes } from "../../shared/session-naming.js";
 import type { GitStatusResult, HarnessSnapshotData } from "../../shared/protocol.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import type { NativeClient } from "../native-client.js";
 import { killProcessTreeSafe } from "../paths.js";
+import {
+  readEquaxisMagpieConfig,
+  resolvePiEphemeralCliConfig,
+  resolveUserSettingsFilePath
+} from "../project-model-guard.js";
+import {
+  resolveEquaxisUserHomeDir,
+  resolvePiAgentDir
+} from "../settings/shared.js";
 import { readJsonObjectSafe } from "./shared.js";
 
-const SIDE_CHAT_CLI_TIMEOUT_MS = 15_000;
+const SIDE_CHAT_CLI_TIMEOUT_MS = 30_000;
 
 const PROVIDER_ENV_VARS: ReadonlyArray<readonly [string, string]> = [
   ["anthropic", "ANTHROPIC_API_KEY"],
   ["openai", "OPENAI_API_KEY"],
+  ["openai-inprior", "OPENAI_API_KEY"],
   ["deepseek", "DEEPSEEK_API_KEY"],
   ["google", "GEMINI_API_KEY"],
   ["openrouter", "OPENROUTER_API_KEY"],
@@ -26,6 +36,7 @@ export interface SideChatCliRunnerOptions {
   prompt: string;
   args: string[];
   timeoutMs: number;
+  envOverrides?: Record<string, string>;
 }
 
 export type SideChatCliRunner = (
@@ -35,29 +46,16 @@ export type SideChatCliRunner = (
 
 function detectLocalProviderForSideChat(
   cwd: string,
-  repoRoot: string
+  repoRoot: string,
+  piAgentHomeDir?: string
 ): { provider?: string; model?: string; hasKey: boolean } {
-  const settingsCandidates = [
-    path.join(cwd, ".pi", "settings.json"),
-    path.join(repoRoot, ".pi", "settings.json")
-  ];
-  let configuredProvider: string | undefined;
-  let configuredModel: string | undefined;
+  const homeDir = resolveEquaxisUserHomeDir(piAgentHomeDir);
+  const agentDir = resolvePiAgentDir(piAgentHomeDir);
+  const magpieConfig = readEquaxisMagpieConfig(piAgentHomeDir ? homeDir : undefined);
 
-  for (const file of settingsCandidates) {
-    const settings = readJsonObjectSafe(file);
-    if (settings && typeof settings.defaultProvider === "string" && settings.defaultProvider.trim()) {
-      configuredProvider = settings.defaultProvider.trim();
-      if (typeof settings.defaultModel === "string" && settings.defaultModel.trim()) {
-        configuredModel = settings.defaultModel.trim();
-      }
-      break;
-    }
-  }
-
-  const authPath = path.join(os.homedir(), ".pi", "agent", "auth.json");
+  const authPath = path.join(agentDir, "auth.json");
   const authDoc = readJsonObjectSafe(authPath);
-  const modelsPath = path.join(os.homedir(), ".pi", "agent", "models.json");
+  const modelsPath = path.join(agentDir, "models.json");
   const modelsDoc = readJsonObjectSafe(modelsPath);
   const userProviders =
     modelsDoc?.providers && typeof modelsDoc.providers === "object"
@@ -65,7 +63,13 @@ function detectLocalProviderForSideChat(
       : null;
 
   const hasProviderKey = (providerName: string): boolean => {
+    if (magpieConfig && magpieConfig.providerId === providerName) {
+      return true;
+    }
     if (authDoc && providerName in authDoc && authDoc[providerName]) {
+      return true;
+    }
+    if (providerName === "openai-inprior" && authDoc && "openai" in authDoc && authDoc.openai) {
       return true;
     }
     const modelEntry = userProviders?.[providerName];
@@ -79,8 +83,38 @@ function detectLocalProviderForSideChat(
     return false;
   };
 
-  if (configuredProvider && hasProviderKey(configuredProvider)) {
-    return { provider: configuredProvider, model: configuredModel, hasKey: true };
+  // 1. 项目显式 .pi/settings.json > 用户 Magpie > 用户 ~/.pi/agent/settings.json > repoRoot 兜底
+  const projectSettings = readJsonObjectSafe(path.join(cwd, ".pi", "settings.json"));
+  const projProvider =
+    typeof projectSettings?.defaultProvider === "string" ? projectSettings.defaultProvider.trim() : "";
+  const projModel =
+    typeof projectSettings?.defaultModel === "string" ? projectSettings.defaultModel.trim() : "";
+  if (projProvider && hasProviderKey(projProvider)) {
+    return { provider: projProvider, model: projModel || undefined, hasKey: true };
+  }
+
+  if (magpieConfig) {
+    const firstModel = magpieConfig.models
+      .map((m) => (m && typeof m === "object" ? String((m as Record<string, unknown>).id ?? "").trim() : ""))
+      .find(Boolean);
+    return {
+      provider: magpieConfig.providerId,
+      model: magpieConfig.defaultModel || firstModel,
+      hasKey: true
+    };
+  }
+
+  const userSettingsCandidates = [
+    resolveUserSettingsFilePath(homeDir),
+    path.join(repoRoot, ".pi", "settings.json")
+  ];
+  for (const file of userSettingsCandidates) {
+    const settings = readJsonObjectSafe(file);
+    const p = typeof settings?.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
+    const m = typeof settings?.defaultModel === "string" ? settings.defaultModel.trim() : "";
+    if (p && hasProviderKey(p)) {
+      return { provider: p, model: m || undefined, hasKey: true };
+    }
   }
 
   for (const [providerName, envVar] of PROVIDER_ENV_VARS) {
@@ -112,15 +146,16 @@ async function runPiEphemeralCli(
 ): Promise<string | null> {
   if (!fs.existsSync(cliPath)) return null;
 
-  return await new Promise<string | null>((resolve) => {
+  return await new Promise<string | null>((resolve, reject) => {
     const child = spawn(process.execPath, options.args, {
       cwd: options.cwd,
-      env: { ...process.env, NO_COLOR: "1", ELECTRON_RUN_AS_NODE: "1" },
+      env: { ...process.env, ...options.envOverrides, NO_COLOR: "1", ELECTRON_RUN_AS_NODE: "1" },
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"]
     });
 
     let stdout = "";
+    let stderr = "";
     let settled = false;
     const finish = (value: string | null) => {
       if (settled) return;
@@ -144,7 +179,10 @@ async function runPiEphemeralCli(
     }, options.timeoutMs);
     timer.unref?.();
 
-    child.stderr.resume();
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (stderr.length < 8_000) stderr += chunk;
+    });
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       if (stdout.length < 32_000) {
@@ -152,10 +190,21 @@ async function runPiEphemeralCli(
       }
     });
 
-    child.once("error", () => finish(null));
+    child.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
     child.once("close", (code) => {
+      if (settled) return;
       if (code === 0 && stdout.trim()) {
         finish(stdout.trim());
+      } else if (code !== 0) {
+        settled = true;
+        clearTimeout(timer);
+        const detail = stripAnsiEscapes(stderr).trim();
+        reject(new Error(detail || `exit code ${code ?? "null"}`));
       } else {
         finish(null);
       }
@@ -248,6 +297,7 @@ export async function askSideChat(
   params: { cwd: string; question: string; mainContextSummary: string },
   deps: {
     repoRoot: string;
+    piAgentHomeDir?: string;
     nativeClient: NativeClient;
     services: EquaxisServices;
     cliRunner?: SideChatCliRunner;
@@ -282,9 +332,14 @@ export async function askSideChat(
   if (useOfflineOnly) {
     degradeReason = "已开启 EQUAXIS_SIDECHAT_OFFLINE，当前使用只读本地上下文摘要模式";
   } else {
-    const credProbe = detectLocalProviderForSideChat(resolvedCwd, deps.repoRoot);
+    const credProbe = detectLocalProviderForSideChat(
+      resolvedCwd,
+      deps.repoRoot,
+      deps.piAgentHomeDir
+    );
     if (!credProbe.hasKey && !deps.cliRunner) {
-      degradeReason = "未检测到可用模型凭据（环境变量或 ~/.pi/agent/auth.json），已回退为只读本地摘要";
+      degradeReason =
+        "未检测到可用模型凭据（环境变量、~/.equaxis/magpie.json 或 ~/.pi/agent/auth.json），已回退为只读本地摘要";
     } else {
       const piEntry = path.join(
         deps.repoRoot,
@@ -294,6 +349,12 @@ export async function askSideChat(
         "dist",
         "cli.js"
       );
+      const cliCfg = await resolvePiEphemeralCliConfig({
+        repoRoot: deps.repoRoot,
+        piAgentHomeDir: deps.piAgentHomeDir,
+        provider: credProbe.provider,
+        model: credProbe.model
+      });
 
       const prompt = [
         "You are Equaxis Side Chat (read-only ephemeral scratchpad).",
@@ -314,16 +375,18 @@ export async function askSideChat(
         piEntry,
         "--no-session",
         "--no-extensions",
+        ...cliCfg.providerExtensionArgs,
         "--no-mcp",
         "--no-tools",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
         "--no-context-files",
+        "--no-approve",
         "--system-prompt",
         "You are Equaxis, a concise read-only assistant for quick side questions. When greeting users or asked who you are, introduce yourself naturally and concisely as Equaxis without mentioning underlying frameworks or internal harnesses unless explicitly asked. Do not claim to have modified any files or session history.",
         "--thinking",
-        "off",
+        cliCfg.thinkingLevel,
         "--mode",
         "text"
       ];
@@ -341,7 +404,8 @@ export async function askSideChat(
           cwd: resolvedCwd,
           prompt,
           args,
-          timeoutMs: SIDE_CHAT_CLI_TIMEOUT_MS
+          timeoutMs: SIDE_CHAT_CLI_TIMEOUT_MS,
+          envOverrides: cliCfg.envOverrides
         });
         if (cliReply && cliReply.trim().length > 0) {
           return { reply: cliReply.trim(), degraded: false };

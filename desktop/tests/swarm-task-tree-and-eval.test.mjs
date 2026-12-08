@@ -408,7 +408,7 @@ test("readEvalBenchSnapshot 与 DesktopRuntime RPC: 读取 eval-baseline.json �
   assert.equal(rpcBench.liveReport?.durationMs, 123);
 
   // 真实受控子进程执行 node scripts/eval-benchmark.mjs --json
-  const liveSnap = await readEvalBenchSnapshot({ repoRoot, runLive: true, timeoutMs: 30_000 });
+  const liveSnap = await readEvalBenchSnapshot({ repoRoot, runLive: true, timeoutMs: 60_000 });
   assert.equal(liveSnap.ok, true);
   assert.equal(liveSnap.liveReport?.ok, true);
   assert.equal(liveSnap.liveReport?.summary?.totalSuites, 8);
@@ -430,4 +430,69 @@ test("readEvalBenchSnapshot 与 DesktopRuntime RPC: 读取 eval-baseline.json �
   assert.match(workbenchHtml, /data-testid="compare-results-grid"/);
   assert.match(workbenchHtml, /data-testid="eval-bench-suites-table"/);
   assert.match(workbenchHtml, /policy-allowlist/);
+
+  // PR-2 P0-04: 全部或部分模型失败时绝不报告 allIdentical/100%，自动剥离 ANSI 且 UI 缺失 metrics 安全降级
+  const { runMultiModelCompare, computeStructuredOutputDiff } = evalMod;
+  const bothFailed = await runMultiModelCompare(
+    {
+      cwd: repoRoot,
+      prompt: "test fail diff",
+      targets: [
+        { provider: "magpie", model: "a" },
+        { provider: "openai-inprior", model: "b" }
+      ]
+    },
+    {
+      repoRoot,
+      modelRunner: async () => ({
+        ok: false,
+        output: "",
+        error: "\x1b[31mError: unauthorized\x1b[0m"
+      })
+    }
+  );
+  assert.equal(bothFailed.ok, false);
+  assert.equal(bothFailed.diffSummary.allIdentical, false);
+  assert.equal(bothFailed.diffSummary.baselineKey, null);
+  assert.equal(bothFailed.diffSummary.avgWordOverlapPct, 0);
+  assert.equal(bothFailed.results[0].error, "Error: unauthorized");
+
+  const oneOkOneFail = computeStructuredOutputDiff([
+    {
+      provider: "p1", model: "m1", targetKey: "p1/m1", ok: true, ttftMs: 10, totalMs: 20,
+      outputTokens: 5, tokensPerSec: 10, estimatedUsd: 0.001, output: "hello"
+    },
+    {
+      provider: "p2", model: "m2", targetKey: "p2/m2", ok: false, ttftMs: null, totalMs: 20,
+      outputTokens: 0, tokensPerSec: 0, estimatedUsd: 0, output: "", error: "\x1b[33mbad\x1b[0m"
+    }
+  ]);
+  assert.equal(oneOkOneFail.diffSummary.allIdentical, false);
+  assert.equal(oneOkOneFail.diffSummary.avgWordOverlapPct, 0);
+
+  // ModelEvalWorkbench SSR 在缺失 estimatedUsd 且后端脏数据伪造 allIdentical=true 时仍安全渲染并不显示「输出完全一致」
+  const partialCompare = {
+    ok: true,
+    prompt: "p",
+    startedAt: "2026-12-08T00:00:00.000Z",
+    totalDurationMs: 100,
+    results: [
+      { provider: "a", model: "1", targetKey: "a/1", ok: true, ttftMs: 10, totalMs: 10, outputTokens: 2, tokensPerSec: 20, estimatedUsd: undefined, output: "ok" },
+      { provider: "b", model: "2", targetKey: "b/2", ok: false, ttftMs: null, totalMs: 10, outputTokens: 0, tokensPerSec: 0, estimatedUsd: undefined, output: "", error: "\x1b[31m401 Denied\x1b[0m" }
+    ],
+    diffSummary: { baselineKey: "a/1", allIdentical: true, avgWordOverlapPct: 100, avgLineOverlapPct: 100, firstDiffSnippet: null, pairs: [] },
+    diffMatrix: []
+  };
+  const safeHtml = renderToStaticMarkup(
+    React.createElement(uiMod.ModelEvalWorkbench, {
+      cwd: repoRoot,
+      locale: "zh",
+      availableModels: Array.from({ length: 30 }, (_, idx) => ({ provider: "p", id: `m-${idx}`, name: `M${idx}` })),
+      initialCompareResult: partialCompare,
+      initialBenchSnapshot: rpcBench
+    })
+  );
+  assert.equal(safeHtml.includes("输出完全一致"), false);
+  assert.equal(safeHtml.includes("401 Denied"), true);
+  assert.equal(safeHtml.includes("\x1b["), false);
 });

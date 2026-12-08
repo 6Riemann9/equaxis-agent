@@ -6,6 +6,13 @@ const EQUAXIS_PAIRED_TAG_RE = /<(equaxis_[a-z0-9_]+)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const EQUAXIS_STRAY_TAG_RE = /<\/?equaxis_[a-z0-9_]+\b[^>]*>/gi;
 const PLACEHOLDER_HEX_ID_RE = /^Session [0-9a-f]{8}$/i;
 const PLACEHOLDER_BRANCH_RE = /^Session \([^)]+\)$/;
+const ANSI_ESCAPE_RE = /\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07]*(?:\x07|\x1B\\)|\x1B[@-Z\\-_]/g;
+
+/** 剥离终端 ANSI/VT 控制转义序列，避免报错文案在 UI 中出现 `[31m` 等乱码。 */
+export function stripAnsiEscapes(raw: string | undefined | null): string {
+  if (typeof raw !== "string" || !raw) return "";
+  return raw.replace(ANSI_ESCAPE_RE, "");
+}
 
 /**
  * 剥离 `<equaxis_*>` 内部控制块（如 `<equaxis_plan_mode>`、`<equaxis_user_preferences>` 等）及随附引导前缀，

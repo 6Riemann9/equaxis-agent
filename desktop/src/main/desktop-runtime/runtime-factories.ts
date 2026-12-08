@@ -174,6 +174,7 @@ export function createDesktopContextBuilders(deps: {
       schedulesFile: deps.paths.schedulesFile,
       scheduleRunsFile: deps.paths.scheduleRunsFile,
       connectorPoliciesFile: deps.paths.connectorPoliciesFile,
+      piAgentHomeDir: deps.piAgentHomeDir,
       nativeClient: deps.nativeClient,
       services: deps.services,
       agentBridge: deps.agentBridge,

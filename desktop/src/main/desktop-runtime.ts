@@ -655,7 +655,7 @@ export class DesktopRuntime implements DesktopRpcApi {
 
   async modelsCompare(params: P.MultiModelCompareInput): Promise<P.MultiModelCompareResult> {
     const cwd = this.assertAuthorizedWorkspace(params?.cwd);
-    return await runMultiModelCompare({ ...params, cwd }, { repoRoot: this.repoRoot, modelRunner: this.modelCompareRunner });
+    return await runMultiModelCompare({ ...params, cwd }, { repoRoot: this.repoRoot, piAgentHomeDir: this.sessionIndexService.piAgentHomeDir, modelRunner: this.modelCompareRunner });
   }
 
   async evalBenchSnapshot(params?: { cwd?: string; runLive?: boolean }): Promise<P.EvalBenchSnapshotResult> {

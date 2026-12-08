@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, AlertCircle, CheckCircle2, GitCompareArrows, Loader2, Play, Plus, RefreshCw, ShieldCheck, XCircle } from "lucide-react";
 import type { EvalBenchSnapshotResult, ModelDescriptor, MultiModelCompareResult, MultiModelCompareTarget } from "@shared/protocol";
+import { stripAnsiEscapes } from "@shared/session-naming";
 import { getDesktopClient } from "../../lib/client";
 import { useT, type Locale } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
@@ -42,12 +43,17 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
   const api = getDesktopClient();
 
   const baseCandidates = useMemo<MultiModelCompareTarget[]>(
-    () => dedupeTargets((modelsProp ?? storeModels).filter((m) => m?.provider && m?.id).map((m) => ({ provider: m.provider, model: m.id, label: m.name || m.id }))),
+    () => dedupeTargets((modelsProp ?? storeModels).filter((m) => m?.provider && m?.id).map((m) => ({ provider: m.provider, model: m.id, label: m.name || m.id, ...(m.thinkingLevels?.length ? { thinkingLevels: m.thinkingLevels } : {}) }))),
     [modelsProp, storeModels]
   );
   const [customTargets, setCustomTargets] = useState<MultiModelCompareTarget[]>([]);
   const allCandidates = useMemo(() => dedupeTargets([...baseCandidates, ...customTargets]), [baseCandidates, customTargets]);
   const [selectedKeys, setSelectedKeys] = useState<string[]>(() => baseCandidates.slice(0, 2).map(toTargetKey));
+  const userTouchedSelectionRef = useRef(false);
+  const visibleCandidates = useMemo(() => {
+    const picked = new Set(selectedKeys);
+    return dedupeTargets([...customTargets, ...allCandidates.filter((c) => picked.has(toTargetKey(c))), ...allCandidates]).slice(0, Math.max(24, customTargets.length + selectedKeys.length));
+  }, [allCandidates, customTargets, selectedKeys]);
   const [customInput, setCustomInput] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -59,6 +65,7 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
   const [benchError, setBenchError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (userTouchedSelectionRef.current) return;
     setSelectedKeys((prev) => (prev.length >= 2 ? prev : allCandidates.slice(0, 2).map(toTargetKey)));
   }, [allCandidates]);
 
@@ -68,9 +75,9 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
     try {
       const res = await api.evalBenchSnapshot({ ...(effectiveCwd ? { cwd: effectiveCwd } : {}), runLive });
       setBenchSnapshot(res);
-      if (!res.ok && res.error) setBenchError(res.error);
+      if (!res.ok && res.error) setBenchError(stripAnsiEscapes(res.error));
     } catch (err) {
-      setBenchError(err instanceof Error ? err.message : String(err));
+      setBenchError(stripAnsiEscapes(err instanceof Error ? err.message : String(err)));
     } finally {
       setBenchLoading(false);
     }
@@ -81,6 +88,7 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
   }, [initialBenchSnapshot, loadBench]);
 
   const toggleTarget = (key: string) => {
+    userTouchedSelectionRef.current = true;
     setSelectedKeys((prev) => {
       if (prev.includes(key)) return prev.filter((item) => item !== key);
       if (prev.length >= 4) return prev;
@@ -95,6 +103,7 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
     const [provider, model] = [raw.slice(0, slashIdx).trim(), raw.slice(slashIdx + 1).trim()];
     if (!provider || !model) return;
     const key = `${provider}/${model}`;
+    userTouchedSelectionRef.current = true;
     setCustomTargets((prev) => (prev.some((x) => toTargetKey(x) === key) ? prev : [...prev, { provider, model }]));
     setSelectedKeys((prev) => (prev.includes(key) || prev.length >= 4 ? prev : [...prev, key]));
     setCustomInput("");
@@ -120,7 +129,7 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
       });
       setCompareResult(res);
     } catch (err) {
-      setCompareError(err instanceof Error ? err.message : String(err));
+      setCompareError(stripAnsiEscapes(err instanceof Error ? err.message : String(err)));
     } finally {
       setComparing(false);
     }
@@ -151,7 +160,7 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
         </div>
 
         <div className="flex flex-wrap gap-1.5">
-          {allCandidates.slice(0, 24).map((item) => {
+          {visibleCandidates.map((item) => {
             const key = toTargetKey(item);
             const active = selectedKeys.includes(key);
             const disabled = !active && selectedKeys.length >= 4;
@@ -248,11 +257,13 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
                     {t("evalBench.baselineTag")}: {compareResult.diffSummary.baselineKey}
                   </span>
                 )}
-                <span className="font-mono text-[var(--text-secondary)]">
-                  word {compareResult.diffSummary.avgWordOverlapPct}% · line {compareResult.diffSummary.avgLineOverlapPct}%
-                </span>
+                {compareResult.results.filter((r) => r.ok).length >= 2 && (
+                  <span className="font-mono text-[var(--text-secondary)]">
+                    word {compareResult.diffSummary.avgWordOverlapPct}% · line {compareResult.diffSummary.avgLineOverlapPct}%
+                  </span>
+                )}
               </div>
-              {compareResult.diffSummary.allIdentical ? (
+              {compareResult.results.every((r) => r.ok) && compareResult.diffSummary.allIdentical ? (
                 <span className="text-[var(--status-ok)]">{t("evalBench.identicalTag")}</span>
               ) : compareResult.diffSummary.firstDiffSnippet ? (
                 <span className="truncate font-mono text-[10.5px] text-[var(--status-warn)]">
@@ -287,9 +298,9 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
 
                   <div className="mt-2 grid grid-cols-3 gap-1.5 font-mono text-[10.5px] tabular-nums">
                     {[
-                      [t("evalBench.metricTtft"), entry.ttftMs !== null ? `${entry.ttftMs}ms` : "-"],
-                      [t("evalBench.metricSpeed"), `${entry.tokensPerSec} tok/s`],
-                      [t("evalBench.metricUsd"), `$${entry.estimatedUsd.toFixed(5)}`]
+                      [t("evalBench.metricTtft"), typeof entry.ttftMs === "number" && Number.isFinite(entry.ttftMs) ? `${entry.ttftMs}ms` : "-"],
+                      [t("evalBench.metricSpeed"), typeof entry.tokensPerSec === "number" && Number.isFinite(entry.tokensPerSec) ? `${entry.tokensPerSec} tok/s` : "-"],
+                      [t("evalBench.metricUsd"), typeof entry.estimatedUsd === "number" && Number.isFinite(entry.estimatedUsd) ? `$${entry.estimatedUsd.toFixed(5)}` : "-"]
                     ].map(([label, val]) => (
                       <div key={label} className="rounded bg-[var(--bg-surface)] px-2 py-1">
                         <div className="text-[9.5px] text-[var(--text-muted)]">{label}</div>
@@ -299,13 +310,13 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
                   </div>
 
                   <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-[var(--text-muted)]">
-                    <span>{t("evalBench.metricTotalMs")}: {entry.totalMs}ms · {entry.outputTokens} tok</span>
-                    {entry.diffFromBaseline && <span>{t("evalBench.metricOverlap")}: {entry.diffFromBaseline.wordOverlapPct}%</span>}
+                    <span>{t("evalBench.metricTotalMs")}: {typeof entry.totalMs === "number" ? entry.totalMs : 0}ms · {typeof entry.outputTokens === "number" ? entry.outputTokens : 0} tok</span>
+                    {entry.ok && entry.diffFromBaseline && <span>{t("evalBench.metricOverlap")}: {entry.diffFromBaseline.wordOverlapPct}%</span>}
                   </div>
 
                   {entry.error ? (
                     <p className="mt-2 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] p-2 font-mono text-[11px] text-[var(--status-danger)]">
-                      {entry.error}
+                      {stripAnsiEscapes(entry.error)}
                     </p>
                   ) : (
                     <pre className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
