@@ -25,7 +25,10 @@ import {
   isApprovalEventsProtocolLoaded, preloadApprovalEventsProtocol
 } from "./pi-rpc/approval-protocol-loader.js";
 import { handlePiRpcEvent, type PiRpcStreamState } from "./pi-rpc/pi-rpc-event-handler.js";
-import { revokeSessionApprovalRuleWithSync } from "./pi-rpc/session-approval-rules.js";
+import {
+  flushPendingApprovalRuleSyncs,
+  revokeSessionApprovalRuleWithSync
+} from "./pi-rpc/session-approval-rules.js";
 import type {
   ExtensionUiResponsePayload, ParsedStructuredApprovalPayload, PendingApprovalDialogEntry,
   PiCodingAgentModule, PiRpcAdapterOptions, PiRpcClientInstance,
@@ -144,6 +147,7 @@ export class PiRpcAdapter implements AgentBackend {
   private readonly pendingApprovalDialogs = new Map<string, PendingApprovalDialogEntry>();
   private readonly stagedStructuredEvents: StagedStructuredApprovalEntry[] = [];
   private readonly sessionApprovalRules: SessionApprovalRuleItem[] = [];
+  private readonly pendingApprovalRuleSyncCommands: string[] = [];
   private readonly eventListeners = new Set<(event: AgentStreamEvent) => void>();
   private readonly exitListeners = new Set<(info: AgentBackendExitEvent) => void>();
 
@@ -278,12 +282,23 @@ export class PiRpcAdapter implements AgentBackend {
       explicitRepoRoot: this.explicitRepoRoot,
       permissionMode: this.permissionMode,
       isSandboxed: this.isSandboxedFn,
+      hasRunningAskUser: () =>
+        [...this.activeTools.values()].some((tool) => tool.name === "ask_user"),
       pendingApprovalDialogs: this.pendingApprovalDialogs,
       stagedStructuredEvents: this.stagedStructuredEvents,
       sessionApprovalRules: this.sessionApprovalRules,
       sendExtensionUiResponse: (id, payload) => this.sendExtensionUiResponse(id, payload),
       emit: (event) => this.emit(event)
     };
+  }
+
+  private async flushPendingApprovalRules(): Promise<number> {
+    return await flushPendingApprovalRuleSyncs({
+      pendingCommands: this.pendingApprovalRuleSyncCommands,
+      rpc: this.rpc,
+      isAlive: this.isAlive(),
+      isRunning: this.streamState.isRunning
+    });
   }
 
   private async applyStartupSetting(
@@ -395,6 +410,9 @@ export class PiRpcAdapter implements AgentBackend {
     ) {
       this.stallWatchdog.reschedule();
     }
+    if (evType === "agent_settled" && this.pendingApprovalRuleSyncCommands.length > 0) {
+      void this.flushPendingApprovalRules();
+    }
   }
 
   private sendExtensionUiResponse(id: string, payload: ExtensionUiResponsePayload): void {
@@ -441,6 +459,7 @@ export class PiRpcAdapter implements AgentBackend {
     this.resetTransientRunState(false);
     this.stagedStructuredEvents.length = 0;
     this.sessionApprovalRules.length = 0;
+    this.pendingApprovalRuleSyncCommands.length = 0;
     this.stallRetryCount = 0;
     this.turnHadTools = false;
     this.lastPromptParams = null;
@@ -595,6 +614,7 @@ export class PiRpcAdapter implements AgentBackend {
     this.lastPromptSignature = null;
     this.lastPromptAt = 0;
     this.stagedStructuredEvents.length = 0;
+    this.pendingApprovalRuleSyncCommands.length = 0;
     this.unsubscribeRpc?.();
     this.unsubscribeRpc = null;
     this.resetTransientRunState(false);
@@ -622,6 +642,9 @@ export class PiRpcAdapter implements AgentBackend {
     }
     if (!this.rpc) {
       throw new Error("Pi RPC backend is not started");
+    }
+    if (!isStallRetry && !this.streamState.isRunning && this.pendingApprovalRuleSyncCommands.length > 0) {
+      await this.flushPendingApprovalRules();
     }
 
     const dedupWindowMs = resolveNonNegativeTimeoutMs(
@@ -992,7 +1015,8 @@ export class PiRpcAdapter implements AgentBackend {
       idOrSignature,
       rpc: this.rpc,
       isAlive: this.isAlive(),
-      isRunning: this.streamState.isRunning
+      isRunning: this.streamState.isRunning,
+      pendingCommands: this.pendingApprovalRuleSyncCommands
     });
   }
 }

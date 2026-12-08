@@ -13,7 +13,10 @@ import {
   findMatchingSessionApprovalRuleInList,
   recordSessionApprovalRuleInList
 } from "./session-approval-rules.js";
-import { consumeStructuredApprovalEvent } from "./structured-approval-staging.js";
+import {
+  consumeStructuredApprovalEvent,
+  removeStagedStructuredEvent
+} from "./structured-approval-staging.js";
 import type {
   ExtensionUiResponsePayload,
   PendingApprovalDialogEntry,
@@ -54,9 +57,22 @@ export function isApprovalDialogRequest(
   raw: Record<string, any>,
   approvalEvent?: StructuredApprovalEventPayload | null
 ): boolean {
+  if (raw?.isApproval === false) return false;
+  const interactionKind =
+    typeof raw?.interactionKind === "string" ? raw.interactionKind.trim().toLowerCase() : "";
+  const toolName = typeof raw?.toolName === "string" ? raw.toolName.trim().toLowerCase() : "";
+  const rawKind = typeof raw?.kind === "string" ? raw.kind.trim() : "";
+  const rawKindLower = rawKind.toLowerCase();
+  if (
+    interactionKind === "ask_user" ||
+    toolName === "ask_user" ||
+    rawKindLower === "ask_user" ||
+    rawKindLower === "question"
+  ) {
+    return false;
+  }
   if (approvalEvent) return true;
   if (raw?.isApproval === true) return true;
-  const rawKind = typeof raw?.kind === "string" ? raw.kind.trim() : "";
   if (rawKind === "approval.request" || rawKind === "sandbox.escalation") return true;
   if (typeof raw?.approvalId === "string" && raw.approvalId.trim().length > 0) return true;
   const combined = `${String(raw?.title ?? "")}\n${String(raw?.message ?? "")}`;
@@ -74,6 +90,7 @@ export interface ApprovalDialogHost {
   explicitRepoRoot?: string;
   permissionMode: PermissionMode;
   isSandboxed: () => boolean;
+  hasRunningAskUser?: () => boolean;
   pendingApprovalDialogs: Map<string, PendingApprovalDialogEntry>;
   stagedStructuredEvents: StagedStructuredApprovalEntry[];
   sessionApprovalRules: SessionApprovalRuleItem[];
@@ -201,6 +218,11 @@ export function handleStructuredApprovalResolved(
   host: ApprovalDialogHost,
   payload: StructuredApprovalResolvedPayload
 ): void {
+  removeStagedStructuredEvent(
+    host.stagedStructuredEvents,
+    payload.approvalId,
+    payload.toolCallId
+  );
   let dialogKey = payload.approvalId;
   let dialog = host.pendingApprovalDialogs.get(dialogKey);
   if (!dialog && payload.toolCallId) {
@@ -310,9 +332,15 @@ export function handleExtensionUiDialogRequest(
   const rawTitle = String(raw.title ?? "");
   const rawMessage = String(raw.message ?? "");
   const protocol = resolveApprovalProtocol(host.explicitRepoRoot);
+  const explicitApproval = isApprovalDialogRequest(raw, null);
+  const hasRunningAskUser = host.hasRunningAskUser?.() ?? false;
   const stagedEvent =
     method === "confirm" || method === "select"
-      ? consumeStructuredApprovalEvent(host.stagedStructuredEvents, raw, rawTitle, rawMessage, reqId)
+      ? consumeStructuredApprovalEvent(host.stagedStructuredEvents, raw, rawTitle, rawMessage, reqId, {
+          method,
+          hasRunningAskUser,
+          isExplicitApproval: explicitApproval
+        })
       : null;
   const isApproval = isApprovalDialogRequest(raw, stagedEvent);
 

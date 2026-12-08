@@ -88,7 +88,14 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
     }
 
     if (method === "confirm" || method === "select" || method === "input" || method === "editor") {
-      handleExtensionUiDialogRequest(ctx, raw, reqId, method);
+      const dialogHost: ApprovalDialogHost = ctx.hasRunningAskUser
+        ? ctx
+        : {
+            ...ctx,
+            hasRunningAskUser: () =>
+              [...ctx.activeTools.values()].some((tool) => tool?.name === "ask_user")
+          };
+      handleExtensionUiDialogRequest(dialogHost, raw, reqId, method);
     }
     return;
   }
@@ -304,6 +311,7 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
     streamState.currentMessageId = null;
     ctx.activeTools.clear();
     ctx.toolMessageByCallId.clear();
+    ctx.stagedStructuredEvents.length = 0;
     if (!streamState.interruptingForSteer) {
       ctx.emit({ sessionId, type: "status", isRunning: false });
     }

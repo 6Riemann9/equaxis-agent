@@ -13,10 +13,18 @@ const repoRoot = path.resolve(desktopRoot, "..");
 const {
   EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
   createApprovalRequestEvent,
+  createApprovalResolvedEvent,
   createSandboxEscalationEvent,
   encodeStructuredApprovalStatus
 } = await import(
   pathToFileURL(path.join(repoRoot, "packages", "protocol", "approval-events.mjs")).href
+);
+const {
+  addSessionApprovalRule,
+  listSessionApprovalRules,
+  revokeSessionApprovalRule
+} = await import(
+  pathToFileURL(path.join(repoRoot, "src", "harness", "approval-rules.mjs")).href
 );
 
 const RETRYABLE_RM_CODES = new Set(["EPERM", "EBUSY", "ENOTEMPTY", "EACCES"]);
@@ -557,4 +565,254 @@ rl.on("line", async (line) => {
   }
   const outcome = JSON.parse(fs.readFileSync(resultPath, "utf8"));
   assert.equal(outcome.approved, true);
+});
+
+test("[P0-07] staged approval events never hijack ask_user dialogs and are cleared on approval.resolved", async (t) => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-rpc-ask-user-iso-"));
+  t.after(async () => removeDirWithRetry(ws));
+
+  const writes = [];
+  const rpc = createFakeRpc(writes);
+  const adapter = new PiRpcAdapter({
+    repoRoot,
+    sandboxed: false,
+    loadPiModule: async () => ({ RpcClient: function () { return rpc; } })
+  });
+  const events = [];
+  adapter.onEvent((ev) => events.push(ev));
+  t.after(() => adapter.stop());
+
+  await adapter.start({ sessionId: "s-ask-iso", cwd: ws, permissionMode: "plan" });
+
+  // 1) 暂存待审批事件，随后先后触发 select ask_user（无 tool_start 与有 tool_start），都不得吞并队列
+  const aprEv = createApprovalRequestEvent({
+    approvalId: "apr-stay-1",
+    toolCallId: "apr-stay-1",
+    toolName: "bash",
+    risk: "high",
+    reason: "Run dangerous cmd",
+    summary: "rm -rf /tmp/x"
+  });
+  rpc.emitFake({
+    type: "extension_ui_request",
+    id: "st-stay-1",
+    method: "setStatus",
+    statusKey: EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+    statusText: encodeStructuredApprovalStatus(aprEv)
+  });
+
+  rpc.emitFake({
+    type: "extension_ui_request",
+    id: "ask-sel-1",
+    method: "select",
+    title: "Select target database",
+    options: ["PostgreSQL", "SQLite"]
+  });
+  rpc.emitFake({
+    type: "tool_execution_start",
+    toolCallId: "tc-ask-run",
+    toolName: "ask_user",
+    args: { question: "Proceed?" }
+  });
+  rpc.emitFake({
+    type: "extension_ui_request",
+    id: "ask-cfm-1",
+    method: "confirm",
+    title: "Confirm preference",
+    message: "Use TypeScript?"
+  });
+
+  // plan 模式下 ask_user 绝不能被当作审批拦截
+  assert.equal(writes.length, 0);
+  const pending = adapter.getPendingApprovals();
+  assert.equal(pending.length, 2);
+  assert.equal(pending[0].interactionKind, "ask_user");
+  assert.equal(pending[1].interactionKind, "ask_user");
+
+  assert.equal(adapter.resolveApprovalDialog("ask-sel-1", "approve", "PostgreSQL"), true);
+  assert.equal(adapter.resolveApprovalDialog("ask-cfm-1", "approve"), true);
+
+  // 2) 仍保留着的 apr-stay-1 在随后真正到达时可被完整匹配（未受 ask_user 干扰）
+  rpc.emitFake({
+    type: "tool_execution_end",
+    toolCallId: "tc-ask-run",
+    toolName: "ask_user",
+    result: { content: [{ type: "text", text: "done" }] },
+    isError: false
+  });
+  rpc.emitFake({
+    type: "extension_ui_request",
+    id: "req-stay-1",
+    method: "select",
+    title: "[approval:apr-stay-1] High-risk bash action",
+    options: ["Approve this call", "Deny this call"]
+  });
+  const blockedStayNotice = events.filter((e) => e.type === "system_notice").at(-1);
+  assert.ok(blockedStayNotice?.message.includes("rm -rf /tmp/x"));
+
+  // 发送 approval.resolved 清理队列后，不透明 confirm 不得再拾取 apr-stay-2
+  const aprEv2 = createApprovalRequestEvent({
+    approvalId: "apr-stay-2",
+    toolCallId: "apr-stay-2",
+    toolName: "bash",
+    risk: "high",
+    reason: "Deploy",
+    summary: "npm run deploy"
+  });
+  rpc.emitFake({
+    type: "extension_ui_request",
+    id: "st-stay-2",
+    method: "setStatus",
+    statusKey: EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+    statusText: encodeStructuredApprovalStatus(aprEv2)
+  });
+  rpc.emitFake({
+    type: "extension_ui_request",
+    id: "st-res-2",
+    method: "setStatus",
+    statusKey: EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+    statusText: encodeStructuredApprovalStatus(
+      createApprovalResolvedEvent({
+        approvalId: "apr-stay-2",
+        toolCallId: "apr-stay-2",
+        toolName: "bash",
+        outcome: "approved",
+        reason: "Resolved externally"
+      })
+    )
+  });
+  rpc.emitFake({
+    type: "extension_ui_request",
+    id: "req-after-res-2",
+    method: "confirm",
+    title: "Plain check",
+    message: "Continue?"
+  });
+  assert.equal(
+    events.some((e) => e.type === "system_notice" && e.message.includes("npm run deploy")),
+    false
+  );
+  const afterResItem = adapter.getPendingApprovals().find((p) => p.id === "req-after-res-2");
+  assert.equal(afterResItem?.interactionKind, "ask_user");
+  assert.equal(afterResItem?.summary, "Continue?");
+});
+
+test("[P0-07] session approval rule revocation syncs by shared signature and handles isRunning queue/flush", async (t) => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-rpc-rule-revoke-"));
+  t.after(async () => removeDirWithRetry(ws));
+
+  const writes = [];
+  const rpcPrompts = [];
+  let rejectWhileBusy = false;
+  const baseRpc = createFakeRpc(writes);
+  const rpc = {
+    ...baseRpc,
+    getCommands: async () => [{ name: "approval-rules", description: "Manage rules", source: "extension" }],
+    prompt: async (msg) => {
+      if (rejectWhileBusy && String(msg).startsWith("/approval-rules")) {
+        throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp').");
+      }
+      rpcPrompts.push(String(msg));
+      return "handled";
+    }
+  };
+
+  const adapter = new PiRpcAdapter({
+    repoRoot,
+    sandboxed: false,
+    loadPiModule: async () => ({ RpcClient: function () { return rpc; } })
+  });
+  t.after(() => adapter.stop());
+
+  await adapter.start({ sessionId: "s-revoke", cwd: ws, permissionMode: "default" });
+
+  // 1) 在 Harness 侧与 Desktop 侧各自记录同 signature 的规则（ID 前缀分别为 sar- 与 sar_）
+  const harnessState = { sessionApprovalRules: [] };
+  const harnessRule = addSessionApprovalRule(harnessState, {
+    toolName: "bash",
+    signature: "bash:git push",
+    summary: "git push origin feature"
+  });
+  assert.ok(harnessRule.id.startsWith("sar-"));
+
+  const ev1 = createApprovalRequestEvent({
+    approvalId: "apr-sig-1",
+    toolCallId: "apr-sig-1",
+    toolName: "bash",
+    risk: "high",
+    reason: "Push to remote",
+    summary: "git push origin feature",
+    sessionSignature: "bash:git push"
+  });
+  rpc.emitFake({
+    type: "extension_ui_request",
+    id: "st-sig-1",
+    method: "setStatus",
+    statusKey: EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+    statusText: encodeStructuredApprovalStatus(ev1)
+  });
+  rpc.emitFake({
+    type: "extension_ui_request",
+    id: "dlg-sig-1",
+    method: "select",
+    title: "[approval:apr-sig-1] High-risk bash action",
+    options: ["Approve this call", "Approve for this session", "Deny this call"]
+  });
+
+  assert.equal(adapter.resolveApprovalDialog("apr-sig-1", "approve_session"), true);
+  const desktopRules = adapter.listSessionApprovalRules();
+  assert.equal(desktopRules.length, 1);
+  assert.ok(desktopRules[0].id.startsWith("sar_"));
+  assert.equal(desktopRules[0].signature, "bash:git push");
+
+  // 2) 运行中撤销（支持立即执行路径）：按 Desktop ID 撤销应提取并发送 signature，同步撤销 Harness 规则
+  rpc.emitFake({ type: "agent_start" });
+  const removed1 = await adapter.revokeSessionApprovalRule(desktopRules[0].id);
+  assert.equal(removed1, 1);
+  assert.equal(adapter.listSessionApprovalRules().length, 0);
+  assert.equal(rpcPrompts.at(-1), "/approval-rules revoke bash:git push");
+  assert.equal(revokeSessionApprovalRule(harnessState, "bash:git push"), true);
+  assert.equal(listSessionApprovalRules(harnessState).length, 0);
+
+  // 3) 运行中若底层 RPC 暂拒并发 prompt，撤销命令应排队并在 agent_settled 时自动补发
+  const ev2 = createApprovalRequestEvent({
+    approvalId: "apr-sig-2",
+    toolCallId: "apr-sig-2",
+    toolName: "bash",
+    risk: "high",
+    reason: "Push tag",
+    summary: "git push --tags",
+    sessionSignature: "bash:git push --tags"
+  });
+  rpc.emitFake({
+    type: "extension_ui_request",
+    id: "st-sig-2",
+    method: "setStatus",
+    statusKey: EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+    statusText: encodeStructuredApprovalStatus(ev2)
+  });
+  rpc.emitFake({
+    type: "extension_ui_request",
+    id: "dlg-sig-2",
+    method: "select",
+    title: "[approval:apr-sig-2] High-risk bash action",
+    options: ["Approve this call", "Approve for this session", "Deny this call"]
+  });
+  assert.equal(adapter.resolveApprovalDialog("apr-sig-2", "approve_session"), true);
+  const desktopRule2 = adapter.listSessionApprovalRules()[0];
+
+  rejectWhileBusy = true;
+  const countBeforeQueue = rpcPrompts.length;
+  const removed2 = await adapter.revokeSessionApprovalRule(desktopRule2.id);
+  assert.equal(removed2, 1);
+  assert.equal(rpcPrompts.length, countBeforeQueue, "busy rejection should keep revocation queued");
+
+  rejectWhileBusy = false;
+  rpc.emitFake({ type: "agent_settled" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    rpcPrompts.at(-1),
+    "/approval-rules revoke bash:git push --tags",
+    "queued revocation must flush immediately on agent_settled"
+  );
 });

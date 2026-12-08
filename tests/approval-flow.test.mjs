@@ -294,6 +294,16 @@ test("A9: deriveApprovalRuleSignature, session memory auto-allow, and /approval-
     assert.equal(listSessionApprovalRules(state).length, 1);
     revokeSessionApprovalRule(state, "write:src");
     assert.equal(listSessionApprovalRules(state).length, 0);
+    // 手工构造重复签名的异常列表，revokeSessionApprovalRule 应全部清除，并支持 "*" 通配清空
+    state.sessionApprovalRules.push(
+      { id: "sar-dup-1", signature: "bash:git push", toolName: "bash" },
+      { id: "sar-dup-2", signature: "bash:git push", toolName: "bash" }
+    );
+    assert.equal(revokeSessionApprovalRule(state, "bash:git push"), true);
+    assert.equal(listSessionApprovalRules(state).length, 0);
+    addSessionApprovalRule(state, { signature: "edit:src", toolName: "edit" });
+    assert.equal(revokeSessionApprovalRule(state, "*"), true);
+    assert.equal(listSessionApprovalRules(state).length, 0);
     addSessionApprovalRule(state, { signature: "edit:src", toolName: "edit" });
     assert.equal(clearSessionApprovalRules(state), 1);
     assert.equal(listSessionApprovalRules(state).length, 0);

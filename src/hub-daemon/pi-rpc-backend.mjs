@@ -17,6 +17,7 @@ import {
   extractWriteAddedLines,
   formatToolOutput,
   isApprovalDialogRequest,
+  isAskUserDialogRequest,
   listPendingApprovalsSnapshot,
   parseApprovalMetaFallback,
   parseEquaxisStatusPayload,
@@ -188,7 +189,46 @@ export function createDefaultPiRpcSessionBackend({
 
     if (method === "setStatus" && raw.statusKey === "equaxis.event") {
       const parsed = parseEquaxisStatusPayload(raw.statusKey, raw.statusText);
-      if (parsed.kind === "approval") {
+      if (parsed.kind === "clear_approvals") {
+        stagedStructuredApprovals.length = 0;
+      } else if (parsed.kind === "approval_resolved") {
+        const resolved = parsed.resolved;
+        for (let i = stagedStructuredApprovals.length - 1; i >= 0; i -= 1) {
+          const item = stagedStructuredApprovals[i];
+          if (
+            item.approvalId === resolved.approvalId ||
+            (resolved.toolCallId &&
+              (item.approvalId === resolved.toolCallId || item.toolCallId === resolved.toolCallId))
+          ) {
+            stagedStructuredApprovals.splice(i, 1);
+          }
+        }
+        const pendingKey = pendingApprovalDialogs.has(resolved.approvalId)
+          ? resolved.approvalId
+          : resolved.toolCallId && pendingApprovalDialogs.has(resolved.toolCallId)
+            ? resolved.toolCallId
+            : null;
+        if (pendingKey) {
+          const dialog = pendingApprovalDialogs.get(pendingKey);
+          if (dialog?.timer) clearTimeout(dialog.timer);
+          pendingApprovalDialogs.delete(pendingKey);
+          syncWatchdogHold();
+          const decision =
+            resolved.outcome === "approved"
+              ? resolved.rememberForSession
+                ? "approve_session"
+                : "approve"
+              : "deny";
+          emit({
+            sessionId,
+            type: "approval_resolved",
+            id: dialog?.approvalId ?? resolved.approvalId,
+            decision,
+            outcome: resolved.outcome,
+            reason: resolved.reason
+          });
+        }
+      } else if (parsed.kind === "approval") {
         stagedStructuredApprovals.push(parsed.structured);
         if (stagedStructuredApprovals.length > 32) stagedStructuredApprovals.shift();
       } else if (parsed.kind === "todo_updated") {
@@ -221,14 +261,18 @@ export function createDefaultPiRpcSessionBackend({
       const rawTitle = String(raw.title ?? "");
       const rawMessage = String(raw.message ?? "");
       const hasRunningAskUser = [...activeTools.values()].some((t) => t.name === "ask_user");
+      const isAskUser = isAskUserDialogRequest(raw, method, hasRunningAskUser);
       let staged = null;
       if (
+        !isAskUser &&
         (method === "confirm" || method === "select") &&
-        stagedStructuredApprovals.length > 0 &&
-        (isApprovalDialogRequest(raw, null) || !hasRunningAskUser)
+        stagedStructuredApprovals.length > 0
       ) {
         const explicitId =
           typeof raw.approvalId === "string" && raw.approvalId.trim() ? raw.approvalId.trim() : "";
+        const tagMatch =
+          /\[approval:([^\]]+)\]/.exec(rawTitle) ?? /\[approval:([^\]]+)\]/.exec(rawMessage);
+        const taggedId = tagMatch?.[1]?.trim() || "";
         let matchIndex = -1;
         if (explicitId) {
           matchIndex = stagedStructuredApprovals.findIndex(
@@ -250,10 +294,11 @@ export function createDefaultPiRpcSessionBackend({
             );
           });
         }
-        staged =
-          matchIndex !== -1
-            ? stagedStructuredApprovals.splice(matchIndex, 1)[0]
-            : stagedStructuredApprovals.shift();
+        if (matchIndex !== -1) {
+          staged = stagedStructuredApprovals.splice(matchIndex, 1)[0];
+        } else if (!explicitId && !taggedId) {
+          staged = stagedStructuredApprovals.shift();
+        }
       }
 
       const isApproval = isApprovalDialogRequest(raw, staged);
@@ -354,7 +399,10 @@ export function createDefaultPiRpcSessionBackend({
       }
 
       const allowAutoApprove =
-        (!meta.isEscalation && permissionMode === "auto") ||
+        (!meta.isEscalation &&
+          meta.risk !== "high" &&
+          meta.risk !== "blocked" &&
+          permissionMode === "auto") ||
         (permissionMode === "bypass" && isSandboxed());
 
       if (allowAutoApprove) {
@@ -641,6 +689,7 @@ export function createDefaultPiRpcSessionBackend({
       isRunning = false;
       activeTools.clear();
       toolMessageByCallId.clear();
+      stagedStructuredApprovals.length = 0;
       emit({ sessionId, type: "status", isRunning: false });
     }
   };
