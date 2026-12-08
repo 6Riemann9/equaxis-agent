@@ -92,6 +92,7 @@ export const CoworkModeView: React.FC = () => {
   const [selectedTeammate, setSelectedTeammate] = useState<string>("");
   const [companionInstruction, setCompanionInstruction] = useState<string>("");
   const [submittingTask, setSubmittingTask] = useState(false);
+  const [creatingCowork, setCreatingCowork] = useState(false);
 
   useEffect(() => {
     if (!cwd) return;
@@ -183,10 +184,19 @@ export const CoworkModeView: React.FC = () => {
   };
 
   const handleLaunchIsolatedCowork = async () => {
-    const created = await createSession({ isolatedWorktree: true });
-    if (created) {
-      setSidebarView("sessions");
-      setTopMode("code");
+    if (creatingCowork) return;
+    setCreatingCowork(true);
+    setActionError(null);
+    try {
+      const created = await createSession({ isolatedWorktree: true });
+      if (created) {
+        setSidebarView("sessions");
+        setTopMode("code");
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingCowork(false);
     }
   };
 
@@ -267,10 +277,11 @@ export const CoworkModeView: React.FC = () => {
             </span>
             <button
               type="button"
+              disabled={creatingCowork}
               onClick={() => void handleLaunchIsolatedCowork()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
-              <Plus className="h-3.5 w-3.5" />
+              {creatingCowork ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
               <span>{t("vm.cowork.newIsolatedTask")}</span>
             </button>
             <button
@@ -505,7 +516,11 @@ export const CoworkModeView: React.FC = () => {
                     </span>
                     <button
                       type="button"
-                      onClick={() => void revokeSessionApprovalRule({})}
+                      onClick={() =>
+                        void revokeSessionApprovalRule({}).catch((err) =>
+                          setActionError(err instanceof Error ? err.message : String(err))
+                        )
+                      }
                       className="text-[11px] text-[var(--text-muted)] hover:text-[var(--status-danger)]"
                     >
                       {t("vm.cowork.clearAllRules")}
@@ -520,7 +535,11 @@ export const CoworkModeView: React.FC = () => {
                         <span>{rule.signature}</span>
                         <button
                           type="button"
-                          onClick={() => void revokeSessionApprovalRule({ id: rule.id })}
+                          onClick={() =>
+                            void revokeSessionApprovalRule({ id: rule.id }).catch((err) =>
+                              setActionError(err instanceof Error ? err.message : String(err))
+                            )
+                          }
                           className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
                           aria-label={t("a11y.revoke")}
                           title={t("a11y.revoke")}
@@ -614,8 +633,23 @@ export const CoworkModeView: React.FC = () => {
                   <div className="text-[11px] text-[var(--text-muted)]">
                     {t("vm.cowork.doctorHealth")}
                   </div>
-                  <div className="tabular-nums mt-1 font-mono text-[13px] font-semibold text-[var(--status-ok)]">
-                    {doctorPassed.passed}/{doctorPassed.total || 23} PASS
+                  <div
+                    data-testid="cowork-doctor-status"
+                    className={`tabular-nums mt-1 font-mono text-[13px] font-semibold ${
+                      doctorPassed.total > 0 && doctorPassed.passed >= doctorPassed.total
+                        ? "text-[var(--status-ok)]"
+                        : doctorPassed.total === 0
+                          ? "text-[var(--text-muted)]"
+                          : doctorPassed.passed === 0
+                            ? "text-[var(--status-danger)]"
+                            : "text-[var(--status-warn)]"
+                    }`}
+                  >
+                    {doctorPassed.total === 0
+                      ? "0/0 N/A"
+                      : `${doctorPassed.passed}/${doctorPassed.total} ${
+                          doctorPassed.passed >= doctorPassed.total ? "PASS" : "FAIL"
+                        }`}
                   </div>
                 </div>
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3">
@@ -855,9 +889,11 @@ export const CoworkModeView: React.FC = () => {
                         <button
                           type="button"
                           onClick={() => {
-                            void selectSession(s);
                             setSidebarView("sessions");
                             setTopMode("code");
+                            void selectSession(s).catch((err) =>
+                              setActionError(err instanceof Error ? err.message : String(err))
+                            );
                           }}
                           title={t("vm.cowork.inspectInCodeTitle")}
                           className="rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"

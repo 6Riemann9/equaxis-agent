@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Bookmark, Check, LayoutTemplate, Pencil, Plus, RotateCcw, StickyNote, Trash2 } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
+import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { BUILTIN_LAYOUT_PRESETS, getPresetPaneSummary, normalizeProjectPathKey } from "../../lib/layout-presets";
 import { createTranslator, selectByLocale, useT, type Locale } from "../../lib/i18n";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
 import {
+  NerdChatStreamIcon,
   NerdCodeWorkspaceIcon,
   NerdGitDiffIcon,
   NerdInspectorLayersIcon,
@@ -58,6 +60,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
   const storeT = useT();
   const effectiveLocale: Locale = locale ?? storeT.locale;
   const t = createTranslator(effectiveLocale);
+  const shortcuts = useDesktopStore((s) => s.settings?.shortcuts);
   const customLayoutPresets = useDesktopStore((s) => s.customLayoutPresets);
   const projectLayoutBindings = useDesktopStore((s) => s.projectLayoutBindings);
   const activeLayoutPresetId = useDesktopStore((s) => s.activeLayoutPresetId);
@@ -104,17 +107,21 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
     [customLayoutPresets]
   );
 
+  const terminalShortcut = formatShortcutForDisplay(shortcuts?.toggleTerminal || "Mod+`");
+  const sideChatShortcut = formatShortcutForDisplay(shortcuts?.toggleSideChat || "Mod+;");
+
   const paneMenuItems: Array<{
-    id: Exclude<WorkspacePaneId, "chat">;
+    id: WorkspacePaneId;
     label: string;
     icon: React.ReactNode;
     shortcut?: string;
   }> = [
+    { id: "chat", label: "Chat", icon: <NerdChatStreamIcon className="h-3.5 w-3.5" /> },
     { id: "diff", label: "Changes", icon: <NerdGitDiffIcon className="h-3.5 w-3.5" /> },
     { id: "files", label: "Files", icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5" /> },
-    { id: "terminal", label: "Terminal", icon: <NerdTerminalIcon className="h-3.5 w-3.5" />, shortcut: "Ctrl+`" },
+    { id: "terminal", label: "Terminal", icon: <NerdTerminalIcon className="h-3.5 w-3.5" />, shortcut: terminalShortcut },
     { id: "preview", label: "Preview", icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5" /> },
-    { id: "sidechat", label: "Side chat", icon: <StickyNote className="h-3.5 w-3.5" />, shortcut: "Ctrl+;" },
+    { id: "sidechat", label: "Side chat", icon: <StickyNote className="h-3.5 w-3.5" />, shortcut: sideChatShortcut },
     { id: "inspector", label: "Context", icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5" /> },
     {
       id: "swarm",
@@ -182,7 +189,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
         aria-hidden={!menuOpen}
         inert={!menuOpen || undefined}
         aria-label={t("vm.rightMenu.menuAria")}
-        className="eq-popover-panel absolute right-0 top-full z-40 mt-1.5 w-76 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
+        className="eq-popover-panel absolute right-0 top-full z-40 mt-1.5 max-h-[calc(100vh-80px)] w-76 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
         style={{ boxShadow: "var(--shadow-popover)" }}
       >
         {/* 顶部分段：工作区面板 | 布局预设 */}
@@ -219,7 +226,8 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
             <div className="space-y-0.5">
               {paneMenuItems.map((item) => {
                 const active = openPanes.includes(item.id);
-                const isMinimized = minimizedPanes.includes(item.id as SecondaryPaneId);
+                const isMinimized = item.id !== "chat" && minimizedPanes.includes(item.id as SecondaryPaneId);
+                const isLastOpenChat = item.id === "chat" && active && openPanes.length <= 1;
                 return (
                   <button
                     key={item.id}
@@ -227,11 +235,13 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                     data-testid={`pane-menu-item-${item.id}`}
                     role="menuitemcheckbox"
                     aria-checked={active}
+                    disabled={isLastOpenChat}
                     onClick={() => {
+                      if (isLastOpenChat) return;
                       togglePane(item.id);
                       setMenuOpen(false);
                     }}
-                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-all duration-150 active:scale-[0.98] ${
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-all duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60 ${
                       active
                         ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
                         : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -272,7 +282,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
               })}
             </div>
 
-            {isMultiPane && (
+            {(isMultiPane || !openPanes.includes("chat")) && (
               <div className="mt-1.5 border-t border-[var(--border-subtle)] pt-1.5">
                 <button
                   type="button"

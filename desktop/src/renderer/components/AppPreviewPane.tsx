@@ -97,7 +97,9 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   });
 
   const menuRef = useRef<HTMLDivElement>(null);
+  const menuPanelRef = useRef<HTMLDivElement>(null);
   const miniPreviewBoxRef = useRef<HTMLDivElement>(null);
+  const [menuAnchorPos, setMenuAnchorPos] = useState<{ left: number; top: number } | null>(null);
   const prevPreviewMcpAppRef = useRef<McpAppResourceInput | null>(null);
 
   // 监听来自会话流工具卡片展开的 MCP App（ui://）资源，自动切换至沙箱自定义视图渲染
@@ -121,6 +123,15 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   }, [activePreviewMcpApp, applyNormalizedExternalMcpApp]);
 
   useEffect(() => {
+    setAddressError(null);
+    setClearedLogCount(0);
+    setMenuOpen(false);
+    setDetecting(false);
+    setInspecting(false);
+    setNavigating(false);
+  }, [cwd]);
+
+  useEffect(() => {
     setAddressInput(previewState?.url ?? "");
     setAddressError(null);
   }, [previewState?.url, previewState?.targetPath]);
@@ -142,7 +153,11 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   useEffect(() => {
     if (!menuOpen) return;
     const handlePointerDown = (event: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (
+        (!menuRef.current || !menuRef.current.contains(target)) &&
+        (!menuPanelRef.current || !menuPanelRef.current.contains(target))
+      ) {
         setMenuOpen(false);
       }
     };
@@ -186,11 +201,18 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   }, [compact, isRunning, hasUrl]);
 
   const handleDetectServer = async () => {
-    if (!cwd || detecting) return;
+    const targetCwd = cwd;
+    if (!targetCwd || detecting) return;
     setDetecting(true);
     try {
-      const next = await getDesktopClient().previewState({ cwd });
-      setPreviewState(next);
+      const next = await getDesktopClient().previewState({ cwd: targetCwd });
+      const current = useDesktopStore.getState().cwd;
+      const sameCwd =
+        current === targetCwd ||
+        (/^[A-Za-z]:[\\/]/.test(current) && current.toLowerCase() === targetCwd.toLowerCase());
+      if (sameCwd) setPreviewState(next);
+    } catch (err) {
+      setAddressError(err instanceof Error ? err.message : String(err));
     } finally {
       setDetecting(false);
     }
@@ -200,7 +222,11 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
     const targetScript = scriptOverride || selectedScript || scripts[0]?.name || "dev";
     setSelectedScript(targetScript);
     setAddressError(null);
-    await startPreview(targetScript);
+    try {
+      await startPreview(targetScript);
+    } catch (err) {
+      setAddressError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleNavigateSubmit = async (e: React.FormEvent) => {
@@ -222,7 +248,11 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
     const recent = visibleLogs.slice(-25);
     if (recent.length === 0) return;
     const formatted = recent.map((entry) => `[${entry.stream}] ${entry.text}`).join("\n");
-    await sendPrompt(t("preview.feedLogsPrompt", { logs: formatted }));
+    try {
+      await sendPrompt(t("preview.feedLogsPrompt", { logs: formatted }));
+    } catch (err) {
+      setAddressError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleAgentInspect = async () => {
@@ -242,6 +272,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
       const logsSection = formatted ? t("preview.inspectLogsSection", { logs: formatted }) : "";
       const prompt = t("preview.inspectPrompt", { urlJson: JSON.stringify(url), logsSection });
       await sendPrompt(prompt);
+    } catch (err) {
+      setAddressError(err instanceof Error ? err.message : String(err));
     } finally {
       setInspecting(false);
     }
@@ -299,7 +331,19 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
           <button
             type="button"
             data-testid="preview-globe-menu-btn"
-            onClick={() => setMenuOpen((prev) => !prev)}
+            onClick={() => {
+              const next = !menuOpen;
+              if (next && typeof window !== "undefined") {
+                const rect = menuRef.current?.getBoundingClientRect();
+                if (rect) {
+                  setMenuAnchorPos({
+                    left: Math.max(8, Math.min(rect.left, window.innerWidth - 256)),
+                    top: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 160))
+                  });
+                }
+              }
+              setMenuOpen(next);
+            }}
             title={t("preview.globeMenuTitle")}
             aria-label={t("preview.globeMenuTitle")}
             className="flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -318,6 +362,8 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               hasUrl={hasUrl}
               previewUrl={previewState?.url}
               surfaceMode={surfaceMode}
+              anchorPos={menuAnchorPos}
+              menuPanelRef={menuPanelRef}
               onSelectScript={(name) => {
                 setSelectedScript(name);
                 if (isRunning) void handleStart(name);
@@ -437,7 +483,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               {previewState?.url ? (
                 <button
                   type="button"
-                  onClick={() => void getDesktopClient().openExternal?.(previewState.url!)}
+                  onClick={() => void getDesktopClient().openExternal?.(previewState.url!)?.catch(() => undefined)}
                   title={t("preview.openExternally")}
                   aria-label={t("preview.openExternally")}
                   className="shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -451,7 +497,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               {isRunning || isStarting ? (
                 <button
                   type="button"
-                  onClick={() => void stopPreview()}
+                  onClick={() => void stopPreview().catch((err) => setAddressError(err instanceof Error ? err.message : String(err)))}
                   title={t("preview.stopTitle")}
                   aria-label={t("preview.stopTitle")}
                   className="flex h-7 items-center gap-1 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2 text-[11px] font-medium text-[var(--status-danger)] transition hover:bg-[var(--status-danger)]/20"

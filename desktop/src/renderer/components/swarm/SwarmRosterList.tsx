@@ -339,7 +339,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
                     className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2 text-[11px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20 disabled:opacity-50"
                   >
                     {isBusyKill ? <Loader2 className="h-3 w-3 animate-spin" /> : <PowerOff className="h-3 w-3" />}
-                    <span>Kill</span>
+                    <span>{t("ccs.swarm.killBtn")}</span>
                   </button>
                 )}
               </div>

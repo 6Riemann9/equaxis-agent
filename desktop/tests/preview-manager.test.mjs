@@ -449,3 +449,59 @@ test("removeDirWithRetry retries transient EPERM/EBUSY/ENOTEMPTY errors with bac
   );
   assert.equal(fatalAttempts, 1);
 });
+
+test("PreviewManager buffers split stdout URL chunks without stalling in starting and normalizes Windows cwd keys", async (t) => {
+  const tempWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-preview-chunk-"));
+  const chunkScript = path.join(tempWorkspace, "chunked-server.mjs");
+
+  fs.writeFileSync(
+    chunkScript,
+    `
+process.stdout.write("  ➜  Local:   http://localhost:4");
+setTimeout(() => {
+  process.stdout.write("3155/\\n");
+}, 80);
+setInterval(() => {}, 1000);
+    `.trim(),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tempWorkspace, "package.json"),
+    JSON.stringify({ name: "chunk-fixture", scripts: { dev: "node chunked-server.mjs" } }),
+    "utf8"
+  );
+
+  const manager = new PreviewManager({ repoRoot });
+  t.after(async () => {
+    await manager.dispose();
+    await removeDirWithRetry(tempWorkspace);
+  });
+
+  await manager.start(tempWorkspace, "dev");
+  const runningState = await new Promise((resolve, reject) => {
+    const deadline = Date.now() + 8000;
+    const poll = () => {
+      const current = manager.getState(tempWorkspace);
+      if (current.status === "running" && current.url) {
+        resolve(current);
+        return;
+      }
+      if (Date.now() > deadline) {
+        reject(new Error(`Timed out waiting for chunked URL. State: ${JSON.stringify(current)}`));
+        return;
+      }
+      setTimeout(poll, 40);
+    };
+    poll();
+  });
+  assert.equal(runningState.url, "http://localhost:43155/");
+
+  const altCwd =
+    process.platform === "win32" && /^[A-Za-z]:/.test(tempWorkspace)
+      ? `${tempWorkspace[0].toLowerCase()}${tempWorkspace.slice(1)}`
+      : tempWorkspace;
+  assert.equal(manager.getState(altCwd).url, "http://localhost:43155/");
+  const stopped = await manager.stop(altCwd);
+  assert.equal(stopped.status, "stopped");
+  assert.equal(manager.getState(tempWorkspace).status, "stopped");
+});

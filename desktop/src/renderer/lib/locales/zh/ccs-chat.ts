@@ -163,6 +163,8 @@ export const zhCcsChat = {
   "ccs.files.emptyTitle": "打开的文件将显示在这里",
   "ccs.files.emptyDesc": "从文件树中选择文件，或直接点击对话消息中的文件路径。",
   "ccs.files.truncatedReadOnly": "已锁定为只读以防覆盖截断内容",
+  "ccs.files.loadFailed": "读取文件失败",
+  "ccs.files.retry": "重新读取",
 
   // MiniPaneRail & mini-rail/*
   "ccs.mini.sideChatIntro": "独立瞬时便签，不污染主会话：",

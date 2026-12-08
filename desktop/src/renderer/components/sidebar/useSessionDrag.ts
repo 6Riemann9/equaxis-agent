@@ -363,10 +363,14 @@ export function useSessionDrag(params: {
       );
     };
 
+    const cancelDrag = () => {
+      dragRef.current = null;
+      setSessionDrag(null);
+    };
+
     const handleKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
-        dragRef.current = null;
-        setSessionDrag(null);
+        cancelDrag();
       }
     };
 
@@ -374,14 +378,16 @@ export function useSessionDrag(params: {
     window.addEventListener("mousemove", handleMouseMove, true);
     window.addEventListener("pointerup", handleFinish, true);
     window.addEventListener("mouseup", handleFinish, true);
-    window.addEventListener("blur", handleFinish);
+    window.addEventListener("pointercancel", cancelDrag, true);
+    window.addEventListener("blur", cancelDrag);
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.removeEventListener("pointermove", handlePointerMove, true);
       window.removeEventListener("mousemove", handleMouseMove, true);
       window.removeEventListener("pointerup", handleFinish, true);
       window.removeEventListener("mouseup", handleFinish, true);
-      window.removeEventListener("blur", handleFinish);
+      window.removeEventListener("pointercancel", cancelDrag, true);
+      window.removeEventListener("blur", cancelDrag);
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, [isPendingOrDragging, listRootRef]);

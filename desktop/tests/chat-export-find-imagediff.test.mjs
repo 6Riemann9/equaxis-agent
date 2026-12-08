@@ -582,6 +582,54 @@ test("(d) React SSR 渲染：ChatFindBar、ImageDiffViewer、ImageLightbox、Mes
   const changesHtml = renderToStaticMarkup(React.createElement(ChangesPane));
   assert.ok(changesHtml.includes('data-testid="image-diff-viewer"'));
 
+  // 4.1 ChangesPane Side-by-Side 模式必须渲染上下文行已有评论，且不再有逐行撑高滚动条
+  useDesktopStore.setState({
+    gitDiff: {
+      cwd: "D:\\repo",
+      added: 1,
+      removed: 0,
+      elapsedMs: 1,
+      files: [
+        {
+          path: "src/app.ts",
+          status: "modified",
+          added: 1,
+          removed: 0,
+          binary: false,
+          hunks: [
+            {
+              header: "@@ -1,2 +1,3 @@",
+              oldStart: 1,
+              newStart: 1,
+              lines: [
+                { type: "context", oldLine: 1, newLine: 1, content: "const a = 1;" },
+                { type: "add", oldLine: null, newLine: 2, content: "const b = 2;" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    reviewComments: [
+      {
+        id: "rc-ctx-1",
+        filePath: "src/app.ts",
+        side: "new",
+        line: 1,
+        body: "CTX_LINE_COMMENT_E2E",
+        codeSnippet: "const a = 1;",
+        createdAt: Date.now()
+      }
+    ]
+  });
+  const splitChangesHtml = renderToStaticMarkup(
+    React.createElement(ChangesPane, { initialLayoutMode: "split" })
+  );
+  assert.ok(
+    splitChangesHtml.includes("CTX_LINE_COMMENT_E2E"),
+    "Side-by-Side 模式必须渲染上下文行上的已有评论"
+  );
+
   // 4.5 MessageAttachmentsList 对图片附件渲染可打开 Lightbox 的无障碍按钮
   const attachHtml = renderToStaticMarkup(
     React.createElement(MessageAttachmentsList, {

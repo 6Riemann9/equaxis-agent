@@ -53,6 +53,7 @@ async function loadCompiledModules() {
           contents: [
             'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
             'export { SessionSidebar } from "./src/renderer/components/SessionSidebar.tsx";',
+            'export { WorkspaceRightMenu } from "./src/renderer/components/workspace/WorkspaceRightMenu.tsx";',
             'export { moveSessionInManualOrder, sortSessionList } from "./src/renderer/lib/session-order.ts";',
             'export { computeSessionScreenDropTarget } from "./src/renderer/lib/session-screen-drop.ts";',
             'export { commitSessionDragDrop } from "./src/renderer/components/sidebar/useSessionDrag.ts";'
@@ -790,6 +791,181 @@ test("会话拖拽自由移动支持手动排序、移到最上方、置顶、�
     assert.deepEqual(abortCalls, ["s1"]);
     assert.deepEqual(compactCalls, ["s1"]);
 
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
+test("SessionSidebar 正式挂载 SidebarSwarmBucket，且仅有 Swarm Worker 会话的分组不渲染 0 计数或空新建提示", async () => {
+  const { useDesktopStore, SessionSidebar } = await loadCompiledModules();
+
+  const projPath = "D:\\test\\swarm-only-repo";
+  const registeredProjects = [
+    makeProject({
+      id: "proj-swarm",
+      name: "swarm-only-repo",
+      path: projPath,
+      lastOpenedAt: 5000,
+      sessionCount: 1
+    })
+  ];
+  const sessions = [
+    makeSession({
+      id: "swarm-default-worker-alpha",
+      cwd: projPath,
+      name: 'You are "worker-alpha" in Equaxis Swarm "default" (parent: @coordinator, depth: 1).',
+      firstMessage: 'You are "worker-alpha" in Equaxis Swarm "default" (parent: @coordinator, depth: 1).',
+      isRunning: true
+    })
+  ];
+
+  useDesktopStore.setState({
+    locale: "zh",
+    cwd: projPath,
+    topMode: "code",
+    sidebarView: "sessions",
+    sessionGroupBy: "project",
+    sessionFilter: "active",
+    registeredProjects,
+    sessions,
+    activeSessionId: "swarm-default-worker-alpha",
+    splitSessionId: null,
+    sessionMeta: {},
+    scheduledTasks: [],
+    approvals: [],
+    backgroundTasks: null
+  });
+
+  const html = renderToStaticMarkup(React.createElement(SessionSidebar));
+  assert.ok(html.includes('data-testid="sidebar-swarm-bucket-proj-swarm"'), "应正式渲染 SidebarSwarmBucket");
+  assert.ok(html.includes("@worker-alpha"), "activeSessionId 命中时应展开显示 @worker-alpha");
+  assert.equal(html.includes('data-testid="project-empty-new-btn-proj-swarm"'), false, "仅有 Swarm 子会话时不应误渲染空项目新建引导");
+  assert.equal(html.includes(">0</span>"), false, "仅有 Swarm 子会话时项目组头部不应渲染 0 计数空壳");
+});
+
+test("分屏关闭主 chat 晋升剩余会话、删除/归档同步清理最大化态、resetPaneLayout 必恢复 chat 且 WorkspaceRightMenu 含 Chat 入口", async () => {
+  const { useDesktopStore, WorkspaceRightMenu } = await loadCompiledModules();
+  const origWindow = globalThis.window;
+  const sA = makeSession({ id: "chat-a", name: "Chat A" });
+  const sB = makeSession({ id: "chat-b", name: "Chat B" });
+  const sC = makeSession({ id: "chat-c", name: "Chat C" });
+
+  globalThis.window = {
+    equaxis: {
+      sessionsRead: async ({ sessionPath }) => ({
+        session: [sA, sB, sC].find((x) => x.path === sessionPath) ?? sB,
+        messages: []
+      }),
+      sessionsDelete: async ({ sessionIds }) => ({ deletedIds: sessionIds, errors: [] }),
+      sessionMetaUpdate: async ({ sessionId, patch }) => ({ [sessionId]: patch }),
+      projectsList: async () => [],
+      settingsUpdate: async () => ({}),
+      tasksGet: async () => null
+    }
+  };
+
+  try {
+    // 1. resetPaneLayout 在 chat 被关闭时必须恢复 chat
+    useDesktopStore.setState({
+      sessions: [sA, sB, sC],
+      sessionMeta: { "chat-a": { mode: "chat" }, "chat-b": { mode: "chat" }, "chat-c": { mode: "chat" } },
+      activeSessionId: "chat-a",
+      topMode: "code"
+    });
+    useDesktopStore.getState().applyLayoutPreset("focus-chat", { skipPersist: true });
+    useDesktopStore.getState().openPane("files");
+    useDesktopStore.getState().closePane("chat");
+    assert.deepEqual(useDesktopStore.getState().openPanes, ["files"]);
+    useDesktopStore.getState().resetPaneLayout();
+    assert.ok(useDesktopStore.getState().openPanes.includes("chat"), "resetPaneLayout 必须恢复 chat 窗格");
+
+    // 2. Chat 分屏 A + B 关闭主 chat 后安全晋升 B，不再在拖入 C 时出现幽灵复活
+    useDesktopStore.setState({
+      topMode: "chat",
+      activeSessionId: "chat-a",
+      chatPaneLayout: {
+        type: "split",
+        id: "split:horizontal:chat__session:chat-b",
+        direction: "horizontal",
+        ratio: 0.5,
+        first: { type: "leaf", id: "leaf:chat", pane: "chat" },
+        second: { type: "leaf", id: "leaf:session:chat-b", pane: "session:chat-b" }
+      },
+      chatMaximizedPane: "chat"
+    });
+    useDesktopStore.getState().closeChatPane("chat");
+    assert.equal(useDesktopStore.getState().activeSessionId, "chat-b");
+    assert.equal(useDesktopStore.getState().chatPaneLayout.type, "leaf");
+    assert.equal(useDesktopStore.getState().chatPaneLayout.pane, "chat");
+    assert.equal(useDesktopStore.getState().chatMaximizedPane, null);
+
+    // 3. 最大化 session:chat-c 后删除该会话，同步清空 chatMaximizedPane / maximizedPane
+    useDesktopStore.setState({
+      chatPaneLayout: {
+        type: "split",
+        id: "split:horizontal:chat__session:chat-c",
+        direction: "horizontal",
+        ratio: 0.5,
+        first: { type: "leaf", id: "leaf:chat", pane: "chat" },
+        second: { type: "leaf", id: "leaf:session:chat-c", pane: "session:chat-c" }
+      },
+      chatMaximizedPane: "session:chat-c",
+      paneLayout: {
+        type: "split",
+        id: "split:horizontal:chat__session:chat-c",
+        direction: "horizontal",
+        ratio: 0.5,
+        first: { type: "leaf", id: "leaf:chat", pane: "chat" },
+        second: { type: "leaf", id: "leaf:session:chat-c", pane: "session:chat-c" }
+      },
+      openPanes: ["chat", "session:chat-c"],
+      maximizedPane: "session:chat-c",
+      splitSessionId: "chat-c"
+    });
+    await useDesktopStore.getState().deleteSession("chat-c");
+    assert.equal(useDesktopStore.getState().chatMaximizedPane, null);
+    assert.equal(useDesktopStore.getState().maximizedPane, null);
+    assert.equal(useDesktopStore.getState().splitSessionId, null);
+
+    // 4. applyLayoutPreset 清理过期 splitSessionId 与 chatMaximizedPane
+    useDesktopStore.setState({
+      splitSessionId: "chat-b",
+      chatMaximizedPane: "session:chat-b"
+    });
+    useDesktopStore.getState().applyLayoutPreset("focus-chat", { skipPersist: true });
+    assert.equal(useDesktopStore.getState().splitSessionId, null);
+    assert.equal(useDesktopStore.getState().chatMaximizedPane, null);
+
+    // 5. WorkspaceRightMenu 在 chat 被关闭时仍显示 Chat 恢复入口及重置布局按钮，且快捷键遵循配置
+    useDesktopStore.setState((s) => ({
+      settings: {
+        ...s.settings,
+        shortcuts: { ...s.settings.shortcuts, toggleTerminal: "Mod+Alt+T", toggleSideChat: "Mod+Shift+;" }
+      }
+    }));
+    const menuHtml = renderToStaticMarkup(
+      React.createElement(WorkspaceRightMenu, {
+        cwd: "D:\\test\\proj",
+        projectName: "proj",
+        locale: "zh",
+        openPanes: ["files"],
+        minimizedPanes: [],
+        hasSecondaryOpen: true,
+        isMultiPane: false,
+        hasDiffChanges: false,
+        addedCount: 0,
+        removedCount: 0,
+        previewRunning: false,
+        swarmWorkingCount: 0,
+        swarmTotalCount: 0,
+        togglePane: () => {},
+        resetPaneLayout: () => {}
+      })
+    );
+    assert.ok(menuHtml.includes('data-testid="pane-menu-item-chat"'), "应包含恢复 Chat 入口");
+    assert.ok(menuHtml.includes('data-testid="reset-pane-layout-btn"'), "单副面板失去 chat 时也应显示重置布局");
+    assert.equal(menuHtml.includes("Ctrl+`"), false, "不应硬编码默认 Ctrl+` 快捷键");
     await new Promise((resolve) => setTimeout(resolve, 20));
   } finally {
     globalThis.window = origWindow;

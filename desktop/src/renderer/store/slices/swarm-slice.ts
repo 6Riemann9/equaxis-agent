@@ -2,7 +2,7 @@ import type { EquaxisDesktopApi, SwarmBoardMessage, SwarmOverviewSnapshot } from
 import type { SwarmRpcSchema } from "@shared/rpc/domains/swarm";
 import { getDesktopClient } from "../../lib/client";
 import { resolveSwarmCwd } from "../../lib/swarm-sessions";
-import type { DesktopSliceCreator, SwarmSlice } from "./types";
+import { storeEpochs, type DesktopSliceCreator, type SwarmSlice } from "./types";
 
 /** 局部扩展桌面 API 类型：在 `registry.ts` 统一注册前保持独立分支 `typecheck` 通过 */
 type SwarmCapableApi = EquaxisDesktopApi & {
@@ -31,7 +31,7 @@ function extractMentions(text: string): string[] {
 /** 创建 Equaxis Swarm 多智能体协同状态切片 */
 export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
   const safeExec = async <T>(action: string, fn: () => Promise<T>, fallback: T, trackLoading = false): Promise<T> => {
-    if (trackLoading) set({ swarmLoading: true, swarmError: null });
+    set(trackLoading ? { swarmLoading: true, swarmError: null } : { swarmError: null });
     try {
       return await fn();
     } catch (err) {
@@ -52,6 +52,7 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
 
     setActiveSwarmId: (swarmId) => set({ activeSwarmId: swarmId || null, selectedWorkerDiff: null }),
     clearSelectedWorkerDiff: () => set({ selectedWorkerDiff: null }),
+    clearSwarmError: () => set({ swarmError: null }),
 
     applySwarmUpdate: (overview) => {
       const swarmId = typeof overview?.swarmId === "string" ? overview.swarmId.trim() : "";
@@ -103,8 +104,10 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
     loadSwarmsList: async (cwdOverride) => {
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmList !== "function") return Object.values(get().swarmsById);
+      const wsEpoch = storeEpochs.workspace;
       return await safeExec("loadSwarmsList", async () => {
         const res = await api.swarmList!({ cwd: cwdOverride ?? resolveSwarmCwd(get()) });
+        if (storeEpochs.workspace !== wsEpoch) return Object.values(get().swarmsById);
         if (res?.ok && Array.isArray(res.swarms)) {
           for (const item of res.swarms) get().applySwarmUpdate(item);
           return res.swarms;
@@ -119,8 +122,10 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
       if (!cleanId) return null;
       const api = getDesktopClient() as SwarmCapableApi;
       if (typeof api.swarmOverview !== "function") return get().swarmsById[cleanId] ?? null;
+      const wsEpoch = storeEpochs.workspace;
       return await safeExec("loadSwarmOverview", async () => {
         const res = await api.swarmOverview!({ swarmId: cleanId, cwd: cwdOverride ?? resolveSwarmCwd(get(), cleanId) });
+        if (storeEpochs.workspace !== wsEpoch) return get().swarmsById[cleanId] ?? null;
         if (res?.ok && res.overview) {
           get().applySwarmUpdate(res.overview);
           return get().swarmsById[cleanId] ?? res.overview;

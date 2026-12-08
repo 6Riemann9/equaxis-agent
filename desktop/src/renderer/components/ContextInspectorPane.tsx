@@ -250,6 +250,9 @@ export const ContextInspectorPane: React.FC = () => {
     setCompacting(true);
     try {
       await compactSession();
+    } catch (err) {
+      console.warn("[ContextInspectorPane] compactSession failed:", err);
+      useDesktopStore.getState().reportGlobalError?.(err instanceof Error ? err.message : String(err));
     } finally {
       setCompacting(false);
     }

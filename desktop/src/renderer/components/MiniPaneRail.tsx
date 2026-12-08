@@ -169,9 +169,24 @@ const FilesMiniContent: React.FC<{
   const cwd = useDesktopStore((s) => s.cwd);
   const gitDiff = useDesktopStore((s) => s.gitDiff);
   const fileTree = useDesktopStore((s) => s.fileTree);
+  const treeLoading = useDesktopStore((s) => s.treeLoading);
   const previewFile = useDesktopStore((s) => s.previewFile);
   const editorDrafts = useDesktopStore((s) => s.editorDrafts);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
+  const refreshFileTree = useDesktopStore((s) => s.refreshFileTree);
+  const requestedTreeCwdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!cwd) return;
+    if (fileTree.length > 0) {
+      requestedTreeCwdRef.current = cwd;
+      return;
+    }
+    if (requestedTreeCwdRef.current !== cwd && !treeLoading) {
+      requestedTreeCwdRef.current = cwd;
+      void refreshFileTree(cwd);
+    }
+  }, [cwd, fileTree.length, treeLoading, refreshFileTree]);
 
   const [peekLoading, setPeekLoading] = useState(false);
   const [peekError, setPeekError] = useState<string | null>(null);
@@ -317,7 +332,7 @@ const FilesMiniContent: React.FC<{
             )}
             {sortedNodes.length === 0 ? (
               <div className="py-3 text-center text-[var(--text-muted)]">
-                {t("ccs.mini.loadingTree")}
+                {treeLoading ? t("ccs.mini.loadingTree") : t("emptyTree")}
               </div>
             ) : (
               sortedNodes.map((node) => (
@@ -689,7 +704,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
     <div
       ref={overlayRef}
       data-testid="mini-pane-rail"
-      className="pointer-events-none absolute inset-0 z-30 overflow-hidden"
+      className={`pointer-events-none absolute inset-0 overflow-hidden ${miniDrag?.active ? "z-40" : "z-20"}`}
     >
       {renderRail("left", leftPanes, leftCollapseMap)}
       {renderRail("right", rightPanes, rightCollapseMap)}

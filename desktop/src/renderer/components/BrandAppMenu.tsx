@@ -134,7 +134,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
           role="menu"
           aria-label={t("brandMenu.commandAria")}
           style={{ boxShadow: "var(--shadow-popover)" }}
-          className="eq-modal-enter absolute left-0 top-[34px] z-50 w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12px] text-[var(--text-primary)]"
+          className="eq-modal-enter absolute left-0 top-[34px] z-50 max-h-[calc(100vh-52px)] w-72 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12px] text-[var(--text-primary)]"
         >
           {/* 1. 品牌与引擎状态抬头 */}
           <div className="mb-1 flex items-center justify-between rounded-lg bg-[var(--bg-chrome)] px-2.5 py-2">

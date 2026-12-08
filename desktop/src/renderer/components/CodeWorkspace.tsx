@@ -1,4 +1,5 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowLeftRight,
   Columns2,
@@ -184,6 +185,7 @@ export const CodeWorkspace: React.FC = () => {
   const activeSwarmId = useDesktopStore((s) => s.activeSwarmId);
 
   const togglePane = useDesktopStore((s) => s.togglePane);
+  const openPane = useDesktopStore((s) => s.openPane);
   const closePane = useDesktopStore((s) => s.closePane);
   const minimizePane = useDesktopStore((s) => s.minimizePane);
   const movePane = useDesktopStore((s) => s.movePane);
@@ -196,11 +198,12 @@ export const CodeWorkspace: React.FC = () => {
   const setSplitSessionId = useDesktopStore((s) => s.setSplitSessionId);
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const dockMenuRef = useRef<HTMLDivElement>(null);
+  const dockTriggerRef = useRef<HTMLButtonElement | null>(null);
   const dockPopoverRef = useRef<HTMLDivElement>(null);
   const paneElementRefs = useRef<Map<WorkspacePaneId, HTMLElement>>(new Map());
 
   const [dockMenuPane, setDockMenuPane] = useState<WorkspacePaneId | null>(null);
+  const [dockDialogPos, setDockDialogPos] = useState<{ top: number; left: number } | null>(null);
   const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
   const [paneDrag, setPaneDrag] = useState<PaneDragState | null>(null);
   const [miniSideHint, setMiniSideHint] = useState<{
@@ -236,19 +239,44 @@ export const CodeWorkspace: React.FC = () => {
     []
   );
 
+  const calcDockDialogPos = useCallback((rect: DOMRect): { top: number; left: number } => {
+    const winW = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const winH = typeof window !== "undefined" ? window.innerHeight : 800;
+    const dlgW = 216;
+    const dlgH = 264;
+    const left = Math.max(8, Math.min(rect.right - dlgW, winW - dlgW - 8));
+    const preferBelow = rect.bottom + 6 + dlgH <= winH - 8;
+    const top = preferBelow
+      ? Math.max(8, rect.bottom + 6)
+      : Math.max(8, Math.min(rect.top - dlgH - 6, winH - dlgH - 8));
+    return { top, left };
+  }, []);
+
   // 关闭单个窗格停靠位置菜单（指针点击外部），Tab/Esc 与焦点归还交由 useFocusTrap 处理
   useEffect(() => {
     if (!dockMenuPane) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (dockMenuRef.current && !dockMenuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node | null;
+      if (
+        dockPopoverRef.current &&
+        !dockPopoverRef.current.contains(target) &&
+        !dockTriggerRef.current?.contains(target)
+      ) {
         setDockMenuPane(null);
       }
     };
+    const onResize = () => {
+      if (dockTriggerRef.current) {
+        setDockDialogPos(calcDockDialogPos(dockTriggerRef.current.getBoundingClientRect()));
+      }
+    };
     document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("resize", onResize);
     };
-  }, [dockMenuPane]);
+  }, [calcDockDialogPos, dockMenuPane]);
 
   useFocusTrap(dockPopoverRef, {
     active: dockMenuPane !== null,
@@ -302,14 +330,21 @@ export const CodeWorkspace: React.FC = () => {
       resizeDragRef.current = null;
       setResizeDrag(null);
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onPointerUp();
+    };
 
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("blur", onPointerUp);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("blur", onPointerUp);
+      window.removeEventListener("keydown", onKeyDown);
     };
   }, [commitPaneLayout, hasResizeSession, setSplitCompareRatio, setSplitRatio]);
 
@@ -335,17 +370,22 @@ export const CodeWorkspace: React.FC = () => {
       }
       setPaneDrag(null);
     };
+    const onCancel = () => {
+      setPaneDrag(null);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPaneDrag(null);
+      if (e.key === "Escape") onCancel();
     };
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
-    window.addEventListener("pointercancel", onPointerUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
-      window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [isPaneDragging, movePane]);
@@ -446,6 +486,11 @@ export const CodeWorkspace: React.FC = () => {
                   const parentEl = e.currentTarget.parentElement;
                   if (!parentEl || e.button !== 0) return;
                   e.preventDefault();
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch {
+                    // catch-ok: 忽略不支持 pointer capture 的环境，不影响对比分屏拖拽交互
+                  }
                   setResizeDrag({
                     kind: "compare",
                     splitId: "split-compare",
@@ -557,6 +602,11 @@ export const CodeWorkspace: React.FC = () => {
               if (target?.closest("button, a, input, select, [role='menuitem']")) {
                 return;
               }
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                // catch-ok: 忽略不支持 pointer capture 的环境，不影响面板标题栏拖拽交互
+              }
               setDockMenuPane(null);
               setPaneDrag({
                 sourcePane: paneId,
@@ -583,11 +633,20 @@ export const CodeWorkspace: React.FC = () => {
 
             <div className="relative flex shrink-0 items-center gap-0.5">
               {(isMultiPane || isMax) && (
-                <div ref={isDockMenuOpen ? dockMenuRef : undefined} className="relative">
+                <div className="relative">
                   <button
                     type="button"
                     data-testid={`pane-dock-btn-${paneId}`}
-                    onClick={() => setDockMenuPane(isDockMenuOpen ? null : paneId)}
+                    onClick={(e) => {
+                      if (isDockMenuOpen) {
+                        setDockMenuPane(null);
+                        setDockDialogPos(null);
+                      } else {
+                        dockTriggerRef.current = e.currentTarget;
+                        setDockDialogPos(calcDockDialogPos(e.currentTarget.getBoundingClientRect()));
+                        setDockMenuPane(paneId);
+                      }
+                    }}
                     aria-haspopup="menu"
                     aria-expanded={isDockMenuOpen}
                     aria-label={t("a11y.paneLayoutActions")}
@@ -601,122 +660,133 @@ export const CodeWorkspace: React.FC = () => {
                     <MoreHorizontal className="h-3.5 w-3.5" />
                   </button>
 
-                  {isDockMenuOpen && (
-                    <div
-                      ref={dockPopoverRef}
-                      role="dialog"
-                      aria-modal="true"
-                      aria-label={t("a11y.paneActions")}
-                      data-testid={`pane-dock-dialog-${paneId}`}
-                      className="absolute right-0 top-full z-50 mt-1.5 w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
-                      style={{ boxShadow: "var(--shadow-popover)" }}
-                    >
-                      <div role="menu" aria-label={t("a11y.paneActions")}>
-                      {isMultiPane && !isMax && (
-                        <>
-                          <div className="px-1 pb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-                            {t("vm.workspace.moveTo")}
-                          </div>
-                          <div className="grid grid-cols-4 gap-1 pb-1">
-                            {(
-                              [
-                                { side: "left" as const, zone: "root-left" as const, tip: t("vm.workspace.moveToLeft") },
-                                { side: "right" as const, zone: "root-right" as const, tip: t("vm.workspace.moveToRight") },
-                                { side: "top" as const, zone: "root-top" as const, tip: t("vm.workspace.moveToTop") },
-                                { side: "bottom" as const, zone: "root-bottom" as const, tip: t("vm.workspace.moveToBottom") }
-                              ] as const
-                            ).map((opt) => {
-                              const isActiveSide = activeDockSide === opt.side;
-                              return (
-                                <button
-                                  key={opt.side}
-                                  type="button"
-                                  role="menuitem"
-                                  data-testid={`pane-dock-side-${opt.side}`}
-                                  aria-label={opt.tip}
-                                  aria-current={isActiveSide ? "true" : undefined}
-                                  onClick={() => {
-                                    movePane(paneId, null, opt.zone);
-                                    setDockMenuPane(null);
-                                  }}
-                                  className={`group relative flex h-8 items-center justify-center rounded-lg transition-colors ${
-                                    isActiveSide
-                                      ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40"
-                                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                                  }`}
-                                >
-                                  <DockPositionIcon side={opt.side} />
-                                </button>
-                              );
-                            })}
-                          </div>
-                          <div className="my-1.5 border-t border-[var(--border-subtle)]" />
-                        </>
-                      )}
-
-                      <div className="space-y-0.5">
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setMaximizedPane(isMax ? null : paneId);
-                            setDockMenuPane(null);
-                          }}
-                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          {isMax ? <Minimize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" /> : <Maximize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />}
-                          <span>{isMax ? t("vm.workspace.restore") : t("vm.workspace.maximize")}</span>
-                        </button>
-
-                        {paneId !== "chat" && !isSessionPaneId(paneId) && !isMax && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            data-testid={`pane-minimize-btn-${paneId}`}
-                            onClick={() => {
-                              handleMinimizePane(paneId as SecondaryPaneId);
-                              setDockMenuPane(null);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                          >
-                            <PictureInPicture2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                            <span>{t("vm.workspace.minimizePreview")}</span>
-                          </button>
-                        )}
-
+                  {isDockMenuOpen && (() => {
+                    const dialogNode = (
+                      <div
+                        ref={dockPopoverRef}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label={t("a11y.paneActions")}
+                        data-testid={`pane-dock-dialog-${paneId}`}
+                        className={
+                          dockDialogPos && typeof document !== "undefined"
+                            ? "fixed z-[60] w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
+                            : "absolute right-0 top-full z-[60] mt-1.5 w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
+                        }
+                        style={
+                          dockDialogPos && typeof document !== "undefined"
+                            ? { top: dockDialogPos.top, left: dockDialogPos.left, boxShadow: "var(--shadow-popover)" }
+                            : { boxShadow: "var(--shadow-popover)" }
+                        }
+                      >
+                        <div role="menu" aria-label={t("a11y.paneActions")}>
                         {isMultiPane && !isMax && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => {
-                              togglePaneSplitDirection(paneId);
-                              setDockMenuPane(null);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                          >
-                            <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                            <span>{t("vm.workspace.toggleSplitAxis")}</span>
-                          </button>
+                          <>
+                            <div className="px-1 pb-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                              {t("vm.workspace.moveTo")}
+                            </div>
+                            <div className="grid grid-cols-4 gap-1 pb-1">
+                              {(
+                                [
+                                  { side: "left" as const, zone: "root-left" as const, tip: t("vm.workspace.moveToLeft") },
+                                  { side: "right" as const, zone: "root-right" as const, tip: t("vm.workspace.moveToRight") },
+                                  { side: "top" as const, zone: "root-top" as const, tip: t("vm.workspace.moveToTop") },
+                                  { side: "bottom" as const, zone: "root-bottom" as const, tip: t("vm.workspace.moveToBottom") }
+                                ] as const
+                              ).map((opt) => {
+                                const isActiveSide = activeDockSide === opt.side;
+                                return (
+                                  <button
+                                    key={opt.side}
+                                    type="button"
+                                    role="menuitem"
+                                    data-testid={`pane-dock-side-${opt.side}`}
+                                    aria-label={opt.tip}
+                                    aria-current={isActiveSide ? "true" : undefined}
+                                    onClick={() => {
+                                      movePane(paneId, null, opt.zone);
+                                      setDockMenuPane(null);
+                                    }}
+                                    className={`group relative flex h-8 items-center justify-center rounded-lg transition-colors ${
+                                      isActiveSide
+                                        ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40"
+                                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                    }`}
+                                  >
+                                    <DockPositionIcon side={opt.side} />
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div className="my-1.5 border-t border-[var(--border-subtle)]" />
+                          </>
                         )}
 
-                        {isMultiPane && (
+                        <div className="space-y-0.5">
                           <button
                             type="button"
                             role="menuitem"
                             onClick={() => {
-                              resetPaneLayout();
+                              setMaximizedPane(isMax ? null : paneId);
                               setDockMenuPane(null);
                             }}
                             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                           >
-                            <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
-                            <span>{t("vm.workspace.resetLayout")}</span>
+                            {isMax ? <Minimize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" /> : <Maximize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />}
+                            <span>{isMax ? t("vm.workspace.restore") : t("vm.workspace.maximize")}</span>
                           </button>
-                        )}
+
+                          {paneId !== "chat" && !isSessionPaneId(paneId) && !isMax && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              data-testid={`pane-minimize-btn-${paneId}`}
+                              onClick={() => {
+                                handleMinimizePane(paneId as SecondaryPaneId);
+                                setDockMenuPane(null);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            >
+                              <PictureInPicture2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                              <span>{t("vm.workspace.minimizePreview")}</span>
+                            </button>
+                          )}
+
+                          {isMultiPane && !isMax && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                togglePaneSplitDirection(paneId);
+                                setDockMenuPane(null);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            >
+                              <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                              <span>{t("vm.workspace.toggleSplitAxis")}</span>
+                            </button>
+                          )}
+
+                          {isMultiPane && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                resetPaneLayout();
+                                setDockMenuPane(null);
+                              }}
+                              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                              <span>{t("vm.workspace.resetLayout")}</span>
+                            </button>
+                          )}
+                        </div>
+                        </div>
                       </div>
-                      </div>
-                    </div>
-                  )}
+                    );
+                    return typeof document !== "undefined" ? createPortal(dialogNode, document.body) : dialogNode;
+                  })()}
                 </div>
               )}
 
@@ -810,6 +880,11 @@ export const CodeWorkspace: React.FC = () => {
             const parentEl = e.currentTarget.parentElement;
             if (!parentEl || e.button !== 0) return;
             e.preventDefault();
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // catch-ok: 忽略不支持 pointer capture 的环境，不影响分屏拖拽交互
+            }
             setDockMenuPane(null);
             setResizeDrag({
               kind: "tree",
@@ -887,6 +962,44 @@ export const CodeWorkspace: React.FC = () => {
     activeSwarmObj?.workers.filter((w) => w.state === "working").length ?? 0;
   const securityApprovals = approvals.filter((item) => !isAskUserApprovalItem(item));
 
+  const validMaximizedPane = useMemo(() => {
+    if (!maximizedPane || !openPanes.includes(maximizedPane)) return null;
+    const sid = extractSessionPaneId(maximizedPane);
+    if (
+      sid &&
+      sessions.length > 0 &&
+      !sessions.some((s) => s.id === sid && !sessionMeta[s.id]?.archived)
+    ) {
+      return null;
+    }
+    return maximizedPane;
+  }, [maximizedPane, openPanes, sessions, sessionMeta]);
+
+  useEffect(() => {
+    if (maximizedPane && !validMaximizedPane) {
+      setMaximizedPane(null);
+    }
+  }, [maximizedPane, setMaximizedPane, validMaximizedPane]);
+
+  const focusOrOpenChatPane = useCallback(() => {
+    if (!openPanes.includes("chat")) {
+      openPane("chat");
+    }
+    if (validMaximizedPane && validMaximizedPane !== "chat") {
+      setMaximizedPane(null);
+    }
+    if (typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        const chatEl = paneElementRefs.current.get("chat");
+        chatEl?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+        const focusTarget = chatEl?.querySelector<HTMLElement>(
+          '[data-testid="chat-approvals-bar"] button, textarea, [data-testid="composer-input"]'
+        );
+        focusTarget?.focus?.();
+      });
+    }
+  }, [openPane, openPanes, setMaximizedPane, validMaximizedPane]);
+
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* 40px Session Toolbar */}
@@ -923,7 +1036,8 @@ export const CodeWorkspace: React.FC = () => {
           {securityApprovals.length > 0 && (
             <button
               type="button"
-              onClick={() => togglePane("chat")}
+              data-testid="workspace-pending-approvals-badge"
+              onClick={focusOrOpenChatPane}
               title={t("vm.workspace.pendingApprovalsTitle", { count: securityApprovals.length })}
               className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] px-2 text-[11px] font-medium text-[var(--status-warn)] hover:bg-[var(--status-warn)]/15"
             >
@@ -995,12 +1109,12 @@ export const CodeWorkspace: React.FC = () => {
           isMultiPane || maximizedPane ? "p-1.5" : ""
         } ${resizeDrag?.active || paneDrag?.active ? "select-none" : ""}`}
       >
-        {maximizedPane && openPanes.includes(maximizedPane)
-          ? renderLeafPane(maximizedPane)
+        {validMaximizedPane
+          ? renderLeafPane(validMaximizedPane)
           : renderSplitNode(paneLayout)}
 
         {/* 左右双侧自动整理悬浮预览轨 */}
-        {!maximizedPane && minimizedPanes.length > 0 && (
+        {!validMaximizedPane && minimizedPanes.length > 0 && (
           <Suspense fallback={null}>
             <MiniPaneRail latestSideHint={miniSideHint} />
           </Suspense>

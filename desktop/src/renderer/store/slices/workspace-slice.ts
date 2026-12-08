@@ -6,12 +6,14 @@ import { resolveEffectiveDefaultPermissionMode } from "../../lib/permission-defa
 import { resolveSessionMode } from "../../lib/session-order";
 import { normalizeMcpAppResource, type McpAppResourceInput } from "../../lib/mcp-apps";
 import {
+  collectOpenSessionIds,
   collectPanes,
   containsPane,
   insertPane,
+  pruneInvalidSessionPanes,
   removePane as removeSplitLayoutPane
 } from "../../lib/split-layout";
-import { persistPaneLayout } from "./layout-slice";
+import { persistMinimizedPanes, persistPaneLayout } from "./layout-slice";
 import { emptyWorkspaceScopedCaches } from "./session-helpers";
 import {
   isSameOrSubClientPath,
@@ -33,7 +35,18 @@ function stripAnsi(input: string): string {
 const pendingClosedTerminalIds = new Set<string>();
 
 /** 创建工作区、文件树/编辑器、Git、Worktree、终端与 Preview 状态 Slice */
-export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, get) => ({
+export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, get) => {
+  // 按规范化工作区路径保存未落盘草稿，切换工作区再切回时不静默丢失编辑状态
+  const savedEditorByWorkspace = new Map<
+    string,
+    {
+      editorDrafts: Record<string, string>;
+      editorDirty: Record<string, boolean>;
+      activeEditorPath: string | null;
+    }
+  >();
+
+  return {
   cwd: "",
   recentWorkspaces: [],
   gitStatus: null,
@@ -48,6 +61,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   editorDrafts: {},
   editorDirty: {},
   editorSaving: false,
+  editorLoadError: null,
 
   previewState: null,
   activePreviewMcpApp: null,
@@ -65,26 +79,97 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     storeEpochs.governanceRefresh += 1;
     storeEpochs.sessionSelect += 1;
 
-    const isProjectChanged = normalizeClientPath(trimmed) !== normalizeClientPath(get().cwd);
-    const prevRecent = get().recentWorkspaces.filter(
-      (p) => normalizeClientPath(p) !== normalizeClientPath(trimmed)
+    const prevState = get();
+    const prevNorm = normalizeClientPath(prevState.cwd);
+    const nextNorm = normalizeClientPath(trimmed);
+    const isProjectChanged = nextNorm !== prevNorm;
+    if (isProjectChanged && prevNorm) {
+      const hasDirtyDrafts = Object.values(prevState.editorDirty).some(Boolean);
+      if (hasDirtyDrafts) {
+        savedEditorByWorkspace.set(prevNorm, {
+          editorDrafts: { ...prevState.editorDrafts },
+          editorDirty: { ...prevState.editorDirty },
+          activeEditorPath: prevState.activeEditorPath
+        });
+      } else {
+        savedEditorByWorkspace.delete(prevNorm);
+      }
+    }
+    const restoredEditor = isProjectChanged && nextNorm ? savedEditorByWorkspace.get(nextNorm) : undefined;
+    if (restoredEditor) {
+      savedEditorByWorkspace.delete(nextNorm);
+    }
+
+    const prevRecent = prevState.recentWorkspaces.filter(
+      (p) => normalizeClientPath(p) !== nextNorm
     );
-    // 切换不同项目时立即清空旧项目瞬态缓存与活跃会话指针，避免编辑草稿、Git 差异与审批串入新项目
+    const allSessions = prevState.sessions ?? [];
+    let nextPaneLayout = prevState.paneLayout;
+    if (isProjectChanged && allSessions.length > 0 && prevState.paneLayout) {
+      const validIds = new Set(
+        allSessions.filter((s) => !s.cwd || isSameOrSubClientPath(trimmed, s.cwd)).map((s) => s.id)
+      );
+      nextPaneLayout = pruneInvalidSessionPanes(prevState.paneLayout, validIds);
+      if (nextPaneLayout !== prevState.paneLayout) {
+        persistPaneLayout(nextPaneLayout);
+      }
+    }
+    const nextOpenPanes =
+      nextPaneLayout !== prevState.paneLayout ? collectPanes(nextPaneLayout) : prevState.openPanes;
+    const remainingSplitIds =
+      nextPaneLayout !== prevState.paneLayout ? collectOpenSessionIds(nextPaneLayout) : null;
+
+    // 切换不同项目时立即清空旧项目瞬态缓存与活跃会话指针（同时无损恢复目标工作区暂存脏草稿）
     set({
       cwd: trimmed,
       ...(isProjectChanged
         ? {
             ...emptyWorkspaceScopedCaches(),
+            ...(restoredEditor
+              ? {
+                  editorDrafts: restoredEditor.editorDrafts,
+                  editorDirty: restoredEditor.editorDirty,
+                  activeEditorPath: restoredEditor.activeEditorPath
+                }
+              : {}),
+            ...(nextPaneLayout !== prevState.paneLayout
+              ? {
+                  paneLayout: nextPaneLayout,
+                  openPanes: nextOpenPanes,
+                  maximizedPane:
+                    prevState.maximizedPane && !nextOpenPanes.includes(prevState.maximizedPane)
+                      ? null
+                      : prevState.maximizedPane,
+                  splitSessionId:
+                    remainingSplitIds &&
+                    prevState.splitSessionId &&
+                    !remainingSplitIds.includes(prevState.splitSessionId)
+                      ? remainingSplitIds[0] ?? null
+                      : prevState.splitSessionId
+                }
+              : {}),
             activeSessionId: null,
             activeSessionPath: null,
             activeSessionCwd: trimmed
           }
         : {
             previewFile: null,
-            activeEditorPath: null
+            activeEditorPath: null,
+            editorLoadError: null
           }),
       recentWorkspaces: [trimmed, ...prevRecent].slice(0, 8)
     });
+
+    if (restoredEditor?.activeEditorPath) {
+      const restoreRelPath = restoredEditor.activeEditorPath;
+      void getDesktopClient()
+        .fsRead({ root: trimmed, relPath: restoreRelPath, maxBytes: 512 * 1024 })
+        .then((file) => {
+          if (storeEpochs.workspace !== epoch || normalizeClientPath(get().cwd) !== nextNorm) return;
+          set({ previewFile: file });
+        })
+        .catch(() => undefined);
+    }
 
     await getDesktopClient()
       .switchWorkspace?.({ cwd: trimmed })
@@ -247,7 +332,11 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       api.gitDiff({ cwd }).catch(() => null),
       api.gitWorktrees({ cwd }).catch(() => [] as GitWorktreeInfo[])
     ]);
-    if (storeEpochs.workspace !== wEpoch || storeEpochs.gitRefresh !== gEpoch || get().cwd !== cwd) {
+    if (
+      storeEpochs.workspace !== wEpoch ||
+      storeEpochs.gitRefresh !== gEpoch ||
+      normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+    ) {
       return;
     }
     set({ gitStatus, gitDiff, worktrees });
@@ -265,7 +354,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       if (
         storeEpochs.workspace !== wEpoch ||
         storeEpochs.fileTreeRefresh !== fEpoch ||
-        get().cwd !== cwd
+        normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
       ) {
         return;
       }
@@ -284,6 +373,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const cwd = get().cwd;
     if (!cwd || !relPath) return;
     const wEpoch = storeEpochs.workspace;
+    const openEpoch = ++storeEpochs.fileOpen;
     const api = getDesktopClient();
 
     if (get().sidebarView !== "sessions") {
@@ -296,13 +386,18 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     set({
       previewFileLoading: true,
       activeEditorPath: relPath,
+      editorLoadError: null,
       rightPanelOpen: true,
       rightTab: "file"
     });
 
     try {
       const previewFile = await api.fsRead({ root: cwd, relPath, maxBytes: 512 * 1024 });
-      if (storeEpochs.workspace !== wEpoch || normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)) {
+      if (
+        storeEpochs.fileOpen !== openEpoch ||
+        storeEpochs.workspace !== wEpoch ||
+        normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+      ) {
         return;
       }
       set((state) => {
@@ -310,6 +405,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
         return {
           previewFile,
           previewFileLoading: false,
+          editorLoadError: null,
           activeEditorPath: previewFile.relPath,
           editorDrafts: keepDirty
             ? state.editorDrafts
@@ -319,9 +415,13 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
               }
         };
       });
-    } catch {
-      if (storeEpochs.workspace === wEpoch) {
-        set({ previewFileLoading: false });
+    } catch (err) {
+      if (storeEpochs.fileOpen === openEpoch && storeEpochs.workspace === wEpoch) {
+        set({
+          previewFileLoading: false,
+          previewFile: null,
+          editorLoadError: err instanceof Error ? err.message : String(err)
+        });
       }
     }
   },
@@ -343,28 +443,45 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const cwd = get().cwd;
     const content = get().editorDrafts[relPath];
     if (!cwd || !relPath || typeof content !== "string") return false;
+    const wEpoch = storeEpochs.workspace;
     const api = getDesktopClient();
     set({ editorSaving: true });
     try {
       await api.fsWrite({ root: cwd, relPath, content });
-      set((state) => ({
-        editorSaving: false,
-        editorDirty: {
-          ...state.editorDirty,
-          [relPath]: false
-        },
-        previewFile:
-          state.previewFile && state.previewFile.relPath === relPath
-            ? { ...state.previewFile, content }
-            : state.previewFile
-      }));
+      if (
+        storeEpochs.workspace !== wEpoch ||
+        normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+      ) {
+        set({ editorSaving: false });
+        return false;
+      }
+      set((state) => {
+        const unchangedDuringWrite = state.editorDrafts[relPath] === content;
+        return {
+          editorSaving: false,
+          editorDirty: unchangedDuringWrite
+            ? {
+                ...state.editorDirty,
+                [relPath]: false
+              }
+            : state.editorDirty,
+          previewFile:
+            state.previewFile && state.previewFile.relPath === relPath
+              ? { ...state.previewFile, content }
+              : state.previewFile
+        };
+      });
       void get().refreshGit(cwd);
       return true;
     } catch (err) {
-      set({
-        editorSaving: false,
-        permissionNotice: err instanceof Error ? err.message : String(err)
-      });
+      if (storeEpochs.workspace === wEpoch) {
+        set({
+          editorSaving: false,
+          permissionNotice: err instanceof Error ? err.message : String(err)
+        });
+      } else {
+        set({ editorSaving: false });
+      }
       return false;
     }
   },
@@ -372,10 +489,71 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   discardGitFile: async (filePath) => {
     const cwd = get().cwd;
     if (!cwd) return;
+    const wEpoch = storeEpochs.workspace;
     const api = getDesktopClient();
     await api.gitDiscard({ cwd, filePath });
-    if (get().cwd === cwd) {
-      await get().refreshGit(cwd);
+    if (
+      storeEpochs.workspace !== wEpoch ||
+      normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+    ) {
+      return;
+    }
+
+    const normTarget = filePath.replace(/\\/g, "/");
+    set((state) => {
+      const nextDrafts = { ...state.editorDrafts };
+      const nextDirty = { ...state.editorDirty };
+      for (const k of Object.keys(nextDrafts)) {
+        if (k.replace(/\\/g, "/") === normTarget) delete nextDrafts[k];
+      }
+      for (const k of Object.keys(nextDirty)) {
+        if (k.replace(/\\/g, "/") === normTarget) delete nextDirty[k];
+      }
+      const previewMatches = state.previewFile?.relPath.replace(/\\/g, "/") === normTarget;
+      return {
+        editorDrafts: nextDrafts,
+        editorDirty: nextDirty,
+        ...(previewMatches ? { previewFile: null } : {})
+      };
+    });
+
+    await get().refreshGit(cwd);
+    if (
+      storeEpochs.workspace !== wEpoch ||
+      normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+    ) {
+      return;
+    }
+
+    const activePath = get().activeEditorPath;
+    if (activePath && activePath.replace(/\\/g, "/") === normTarget) {
+      try {
+        const refreshed = await api.fsRead({ root: cwd, relPath: activePath, maxBytes: 512 * 1024 });
+        if (
+          storeEpochs.workspace === wEpoch &&
+          normalizeClientPath(get().cwd) === normalizeClientPath(cwd)
+        ) {
+          set((state) => ({
+            previewFile: refreshed,
+            editorLoadError: null,
+            editorDrafts: state.editorDirty[refreshed.relPath]
+              ? state.editorDrafts
+              : {
+                  ...state.editorDrafts,
+                  [refreshed.relPath]: refreshed.content
+                }
+          }));
+        }
+      } catch {
+        // 文件为未跟踪新文件，丢弃后磁盘已不存在，清空激活编辑器路径避免渲染幽灵空内容
+        if (
+          storeEpochs.workspace === wEpoch &&
+          normalizeClientPath(get().cwd) === normalizeClientPath(cwd) &&
+          get().activeEditorPath === activePath
+        ) {
+          set({ activeEditorPath: null, previewFile: null, editorLoadError: null });
+        }
+      }
     }
   },
 
@@ -444,14 +622,28 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   startPreview: async (scriptName) => {
     const cwd = get().cwd;
     if (!cwd) return;
+    const wEpoch = storeEpochs.workspace;
     const previewState = await getDesktopClient().previewStart({ cwd, scriptName });
+    if (
+      storeEpochs.workspace !== wEpoch ||
+      normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+    ) {
+      return;
+    }
     set({ previewState });
   },
 
   stopPreview: async () => {
     const cwd = get().cwd;
     if (!cwd) return;
+    const wEpoch = storeEpochs.workspace;
     const previewState = await getDesktopClient().previewStop({ cwd });
+    if (
+      storeEpochs.workspace !== wEpoch ||
+      normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+    ) {
+      return;
+    }
     set({ previewState });
   },
 
@@ -459,6 +651,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const cwd = get().cwd;
     const trimmed = target.trim();
     if (!cwd || !trimmed) return null;
+    const wEpoch = storeEpochs.workspace;
     if (opts?.focusPane !== false) {
       if (get().sidebarView !== "sessions") {
         get().setSidebarView("sessions");
@@ -469,6 +662,12 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       get().openPane("preview");
     }
     const next = await getDesktopClient().previewOpenTarget({ cwd, target: trimmed });
+    if (
+      storeEpochs.workspace !== wEpoch ||
+      normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
+    ) {
+      return null;
+    }
     set({ previewState: next });
     return next;
   },
@@ -506,7 +705,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       title: `Shell ${index}`,
       cwd,
       status: "connecting",
-      recentOutput: ""
+      recentOutput: "",
+      restartEpoch: 0
     };
     set((state) => {
       const nextLayout = containsPane(state.paneLayout, "terminal")
@@ -515,10 +715,15 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       if (nextLayout !== state.paneLayout) {
         persistPaneLayout(nextLayout);
       }
+      const nextMinimized = state.minimizedPanes.filter((p) => p !== "terminal");
+      if (nextMinimized.length !== state.minimizedPanes.length) {
+        persistMinimizedPanes(nextMinimized);
+      }
       return {
         terminalOpen: true,
         paneLayout: nextLayout,
         openPanes: collectPanes(nextLayout),
+        minimizedPanes: nextMinimized,
         terminalTabs: [...state.terminalTabs, tab],
         activeTerminalTabId: id
       };
@@ -545,12 +750,20 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       if (nextLayout !== state.paneLayout) {
         persistPaneLayout(nextLayout);
       }
+      const nextMinimized =
+        remaining.length === 0
+          ? state.minimizedPanes.filter((p) => p !== "terminal")
+          : state.minimizedPanes;
+      if (nextMinimized.length !== state.minimizedPanes.length) {
+        persistMinimizedPanes(nextMinimized);
+      }
       return {
         terminalTabs: remaining,
         activeTerminalTabId: nextActive,
         terminalOpen: remaining.length > 0 ? state.terminalOpen : false,
         paneLayout: nextLayout,
-        openPanes: collectPanes(nextLayout)
+        openPanes: collectPanes(nextLayout),
+        minimizedPanes: nextMinimized
       };
     });
   },
@@ -563,7 +776,15 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     }
     set((state) => ({
       terminalTabs: state.terminalTabs.map((t) =>
-        t.id === tabId ? { ...t, ptyId: null, status: "connecting", exitCode: null } : t
+        t.id === tabId
+          ? {
+              ...t,
+              ptyId: null,
+              status: "connecting",
+              exitCode: null,
+              restartEpoch: (t.restartEpoch ?? 0) + 1
+            }
+          : t
       )
     }));
   },
@@ -606,15 +827,18 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   runCommandInTerminal: (rawCommand) => {
     const cmd = sanitizeRunnableCommand(rawCommand);
     if (!cmd) return;
-    const state = get();
-    if (state.sidebarView !== "sessions") {
-      state.setSidebarView?.("sessions");
+    const initState = get();
+    if (initState.sidebarView !== "sessions") {
+      initState.setSidebarView?.("sessions");
     }
-    if (state.topMode !== "code") {
-      state.setTopMode?.("code");
+    if (initState.topMode !== "code") {
+      initState.setTopMode?.("code");
     }
-    state.openPane?.("terminal");
-    const activeTab = state.terminalTabs.find((t) => t.id === state.activeTerminalTabId) ?? state.terminalTabs[0];
+    initState.openPane?.("terminal");
+    const latest = get();
+    const activeTab =
+      latest.terminalTabs.find((t) => t.id === latest.activeTerminalTabId) ??
+      latest.terminalTabs[0];
     if (activeTab?.ptyId && activeTab.status === "ready") {
       set({ pendingTerminalCommand: null });
       void getDesktopClient()
@@ -626,8 +850,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       return;
     }
     set({ pendingTerminalCommand: cmd });
-    if (state.terminalTabs.length === 0) {
-      state.addTerminalTab();
+    if (latest.terminalTabs.length === 0) {
+      latest.addTerminalTab();
     }
   },
 
@@ -638,4 +862,5 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     }
     return cmd;
   }
-});
+  };
+};

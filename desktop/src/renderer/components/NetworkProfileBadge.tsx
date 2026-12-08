@@ -37,7 +37,7 @@ export const NetworkProfileBadgeView: React.FC<NetworkProfileBadgeViewProps> = (
   const toneClass = isOffline
     ? "border-[var(--status-danger)]/45 bg-[var(--status-danger)]/10 text-[var(--status-danger)]"
     : resolved === "low-bandwidth"
-      ? "border-amber-500/40 bg-amber-500/10 text-amber-500"
+      ? "border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] text-[var(--status-warn)]"
       : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]";
   const Icon = isOffline ? WifiOff : resolved === "low-bandwidth" ? Gauge : Wifi;
 

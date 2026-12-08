@@ -4,7 +4,7 @@ import path from "node:path";
 import { loadModelCatalog } from "../model-slots.mjs";
 import {
   createBoardStore, forkPiSessionFile, formatWakeupDigest, formatWorkerBriefPrompt,
-  listSwarmIds, readConfigMaxCostUsd, readSessionFileCostUsd, sanitizeHubSessionId, sanitizeSwarmId
+  listSwarmIds, readConfigMaxCostUsd, readSessionFileCostUsd, resolveSwarmDir, sanitizeHubSessionId, sanitizeSwarmId
 } from "./board-store.mjs";
 import {
   DEFAULT_MAX_DEPTH, DEFAULT_MAX_WORKERS, createMemberRecord,
@@ -635,6 +635,12 @@ export function createSwarmManager({
       return { ...res, swarmId: ctx.swarmId, workerName: member.name };
     },
     listModels: () => listCatalogModels(modelCatalogLoader()),
+    hasSwarm: (rawSwarmId = "default") => {
+      const id = sanitizeSwarmId(rawSwarmId);
+      if (contexts.has(id)) return true;
+      const swarmDir = resolveSwarmDir(resolvedRoot, id);
+      return fs.existsSync(path.join(swarmDir, "roster.json")) || fs.existsSync(path.join(swarmDir, "board.jsonl"));
+    },
     getOverview,
     listSwarms: () => {
       for (const id of listSwarmIds(resolvedRoot)) getContext(id);

@@ -189,12 +189,12 @@ export function createSwarmClient({
     load: async () => {
       const explicitStateDir = stateDir || process.env.EQUAXIS_HUB_STATE_DIR?.trim() || undefined;
       if (preferExternal) {
-        const externalConn = await probeHubStateDir(explicitStateDir);
-        if (externalConn) return externalConn;
         if (!explicitStateDir) {
           const projectConn = await discoverProjectLocalHub(resolvedRoot);
           if (projectConn) return projectConn;
         }
+        const externalConn = await probeHubStateDir(explicitStateDir);
+        if (externalConn) return externalConn;
       }
 
       if (!autoStartInProcess) {

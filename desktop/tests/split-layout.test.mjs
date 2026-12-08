@@ -269,4 +269,23 @@ test("dynamic session:* panes support 3+ concurrent sessions, insertPaneAtZone, 
   );
   const reset = m.resetPaneLayout(["terminal", s2, "chat"]);
   assert.deepEqual(m.collectPanes(reset), ["chat", s2, "terminal"]);
+
+  // stripSessionPanes 持久化冷启动恢复剥离遗留 session:* 窗格
+  const stripped = m.validateAndNormalizeLayout(swapped, { stripSessionPanes: true });
+  assert.deepEqual(m.collectPanes(stripped), ["chat"]);
+
+  // pruneInvalidSessionPanes 仅保留有效会话集合内的 session:* 窗格
+  const pruned = m.pruneInvalidSessionPanes(swapped, new Set(["sess-3"]));
+  assert.deepEqual(m.collectPanes(pruned), ["chat", s3]);
+
+  // promoteSessionToPrimary 关闭主 chat 时安全晋升首个 session:* 为主 chat
+  const twoPaneChat = m.insertPaneAtZone(m.createDefaultLayout(), s2, "chat", "right");
+  const promotedTwo = m.promoteSessionToPrimary(twoPaneChat, "chat");
+  assert.equal(promotedTwo.promotedSessionId, "sess-2");
+  assert.deepEqual(m.collectPanes(promotedTwo.layout), ["chat"]);
+
+  const threePaneChat = m.insertPaneAtZone(twoPaneChat, s3, s2, "bottom");
+  const promotedThree = m.promoteSessionToPrimary(threePaneChat, "chat");
+  assert.equal(promotedThree.promotedSessionId, "sess-2");
+  assert.deepEqual(m.collectPanes(promotedThree.layout), ["chat", s3]);
 });

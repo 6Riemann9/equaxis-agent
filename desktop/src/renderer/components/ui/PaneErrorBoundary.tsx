@@ -136,7 +136,7 @@ export class PaneErrorBoundary extends React.Component<
           compact ? "gap-2 px-3 py-3" : "gap-3 px-5 py-6"
         }`}
       >
-        <div className="flex items-center gap-2 text-[var(--accent-danger,#e06c75)]">
+        <div className="flex items-center gap-2 text-[var(--status-danger)]">
           <AlertTriangle className={compact ? "h-4 w-4 shrink-0" : "h-5 w-5 shrink-0"} />
           <span className={compact ? "text-[12px] font-medium" : "text-[13.5px] font-medium"}>
             {title}

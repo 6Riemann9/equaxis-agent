@@ -492,8 +492,12 @@ export function swapSessionLeafWithPrimary(
   return mapNode(root);
 }
 
-export function validateAndNormalizeLayout(raw: unknown): SplitLayoutNode {
+export function validateAndNormalizeLayout(
+  raw: unknown,
+  opts?: { stripSessionPanes?: boolean }
+): SplitLayoutNode {
   const seen = new Set<WorkspacePaneId>();
+  const stripSessions = Boolean(opts?.stripSessionPanes);
 
   const walk = (node: unknown): SplitLayoutNode | null => {
     if (!node || typeof node !== "object" || Array.isArray(node)) {
@@ -503,6 +507,9 @@ export function validateAndNormalizeLayout(raw: unknown): SplitLayoutNode {
     if (rec.type === "leaf") {
       const pane = rec.pane;
       if (typeof pane !== "string" || !isValidWorkspacePane(pane)) {
+        return null;
+      }
+      if (stripSessions && isSessionPaneId(pane)) {
         return null;
       }
       const typedPane = pane;
@@ -528,6 +535,57 @@ export function validateAndNormalizeLayout(raw: unknown): SplitLayoutNode {
   };
 
   return walk(raw) ?? createDefaultLayout();
+}
+
+/**
+ * 关闭目标窗格；若关闭 `"chat"` 且布局中仍有分屏会话窗格 `session:*`，
+ * 将首个剩余会话原地晋升为主 `"chat"` 锚点，避免退化后再次拖入会话导致幽灵复活。
+ */
+export function promoteSessionToPrimary(
+  root: SplitLayoutNode,
+  closedPane: WorkspacePaneId = "chat"
+): { layout: SplitLayoutNode; promotedSessionId: string | null } {
+  const withoutClosed = removeLeaf(root, closedPane);
+  if (!withoutClosed) {
+    return { layout: createDefaultLayout(), promotedSessionId: null };
+  }
+  if (closedPane === "chat") {
+    const remainingSessionIds = collectOpenSessionIds(withoutClosed);
+    const promotedSessionId = remainingSessionIds[0] ?? null;
+    if (promotedSessionId) {
+      const promotedLeaf = makeSessionPaneId(promotedSessionId);
+      return {
+        layout: replaceLeaf(withoutClosed, promotedLeaf, createLeaf("chat")),
+        promotedSessionId
+      };
+    }
+  }
+  return { layout: withoutClosed, promotedSessionId: null };
+}
+
+/**
+ * 从布局树中清理不在有效会话集合内的 `session:*` 窗格，防止跨项目或已删会话残留。
+ */
+export function pruneInvalidSessionPanes(
+  root: SplitLayoutNode,
+  validSessionIds: ReadonlySet<string>
+): SplitLayoutNode {
+  const walk = (node: SplitLayoutNode): SplitLayoutNode | null => {
+    if (node.type === "leaf") {
+      const sid = extractSessionPaneId(node.pane);
+      if (sid && !validSessionIds.has(sid)) {
+        return null;
+      }
+      return node;
+    }
+    const nextFirst = walk(node.first);
+    const nextSecond = walk(node.second);
+    if (!nextFirst) return nextSecond;
+    if (!nextSecond) return nextFirst;
+    if (nextFirst === node.first && nextSecond === node.second) return node;
+    return createSplit(node.direction, node.ratio, nextFirst, nextSecond);
+  };
+  return walk(root) ?? createDefaultLayout();
 }
 
 export type DockSide = "left" | "right" | "top" | "bottom";

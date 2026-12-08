@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   AtSign,
@@ -11,6 +12,7 @@ import {
   Search
 } from "lucide-react";
 import type { FileTreeNode } from "@shared/protocol";
+import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { isHtmlFilePath } from "../lib/chat-file-links";
 import { appendMentionAttachment } from "../lib/composer-attachments";
 import { useT } from "../lib/i18n";
@@ -28,8 +30,51 @@ import {
 } from "./NerdIcons";
 
 const MAX_HIGHLIGHT_CHARS = 150_000;
+const FILES_EDITOR_PREFS_STORAGE_KEY = "equaxis.desktop.filesEditorPrefs.v1";
 
 type FileTreePosition = "auto" | "left" | "right";
+
+interface FilesEditorPrefs {
+  showFileTree: boolean;
+  fileTreePos: FileTreePosition;
+  wordWrap: boolean;
+  autoSave: boolean;
+  tabSize: 2 | 4;
+}
+
+function readFilesEditorPrefs(): FilesEditorPrefs {
+  const defaults: FilesEditorPrefs = {
+    showFileTree: true,
+    fileTreePos: "auto",
+    wordWrap: false,
+    autoSave: false,
+    tabSize: 2
+  };
+  if (typeof localStorage === "undefined") return defaults;
+  try {
+    const raw = localStorage.getItem(FILES_EDITOR_PREFS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const p = JSON.parse(raw) as Partial<FilesEditorPrefs>;
+    return {
+      showFileTree: typeof p.showFileTree === "boolean" ? p.showFileTree : true,
+      fileTreePos: p.fileTreePos === "left" || p.fileTreePos === "right" || p.fileTreePos === "auto" ? p.fileTreePos : "auto",
+      wordWrap: Boolean(p.wordWrap),
+      autoSave: Boolean(p.autoSave),
+      tabSize: p.tabSize === 4 ? 4 : 2
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function writeFilesEditorPrefs(prefs: FilesEditorPrefs): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    localStorage.setItem(FILES_EDITOR_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // catch-ok: 忽略 localStorage 存储配额或隐私模式受限异常，编辑器偏好仅保持内存生效
+  }
+}
 
 function filterTreeNodes(nodes: FileTreeNode[], query: string): FileTreeNode[] {
   const q = query.trim().toLowerCase();
@@ -148,6 +193,7 @@ export const FilesEditorPane: React.FC = () => {
   const theme = useDesktopStore((s) => s.theme);
   const darkCodeTheme = useDesktopStore((s) => s.settings.code.darkCodeTheme);
   const lightCodeTheme = useDesktopStore((s) => s.settings.code.lightCodeTheme);
+  const shortcuts = useDesktopStore((s) => s.settings?.shortcuts);
   const fileTree = useDesktopStore((s) => s.fileTree);
   const treeLoading = useDesktopStore((s) => s.treeLoading);
   const activeEditorPath = useDesktopStore((s) => s.activeEditorPath);
@@ -156,6 +202,7 @@ export const FilesEditorPane: React.FC = () => {
   const editorDrafts = useDesktopStore((s) => s.editorDrafts);
   const editorDirty = useDesktopStore((s) => s.editorDirty);
   const editorSaving = useDesktopStore((s) => s.editorSaving);
+  const editorLoadError = useDesktopStore((s) => s.editorLoadError);
 
   const refreshFileTree = useDesktopStore((s) => s.refreshFileTree);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
@@ -167,26 +214,40 @@ export const FilesEditorPane: React.FC = () => {
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
   const t = useT(locale);
+  const initialPrefs = useMemo(() => readFilesEditorPrefs(), []);
   const [treeFilter, setTreeFilter] = useState("");
-  const [showFileTree, setShowFileTree] = useState(true);
-  const [fileTreePos, setFileTreePos] = useState<FileTreePosition>("auto");
-  const [wordWrap, setWordWrap] = useState(false);
-  const [autoSave, setAutoSave] = useState(false);
-  const [tabSize, setTabSize] = useState<2 | 4>(2);
+  const [showFileTree, setShowFileTree] = useState(initialPrefs.showFileTree);
+  const [fileTreePos, setFileTreePos] = useState<FileTreePosition>(initialPrefs.fileTreePos);
+  const [wordWrap, setWordWrap] = useState(initialPrefs.wordWrap);
+  const [autoSave, setAutoSave] = useState(initialPrefs.autoSave);
+  const [tabSize, setTabSize] = useState<2 | 4>(initialPrefs.tabSize);
   const [collapseEpoch, setCollapseEpoch] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [justSaved, setJustSaved] = useState(false);
   const [highlighterEpoch, setHighlighterEpoch] = useState(0);
+  const [wrappedLineHeights, setWrappedLineHeights] = useState<number[] | null>(null);
 
   const menuRef = useRef<HTMLDivElement>(null);
+  const menuPopoverRef = useRef<HTMLDivElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const highlightRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  const wrapMeasureHostRef = useRef<HTMLDivElement | null>(null);
   const justSavedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    writeFilesEditorPrefs({ showFileTree, fileTreePos, wordWrap, autoSave, tabSize });
+  }, [showFileTree, fileTreePos, wordWrap, autoSave, tabSize]);
 
   useEffect(() => () => {
     if (justSavedTimerRef.current !== null) {
       window.clearTimeout(justSavedTimerRef.current);
+    }
+    if (wrapMeasureHostRef.current && wrapMeasureHostRef.current.parentNode) {
+      wrapMeasureHostRef.current.parentNode.removeChild(wrapMeasureHostRef.current);
+      wrapMeasureHostRef.current = null;
     }
   }, []);
 
@@ -196,12 +257,18 @@ export const FilesEditorPane: React.FC = () => {
   );
 
   const currentRelPath = activeEditorPath;
-  const currentDraft =
-    currentRelPath && typeof editorDrafts[currentRelPath] === "string"
-      ? editorDrafts[currentRelPath]
-      : previewFile && previewFile.relPath === currentRelPath
-        ? previewFile.content
-        : "";
+  const hasMemoryDraft = Boolean(currentRelPath && typeof editorDrafts[currentRelPath] === "string");
+  const hasLoadFailure = Boolean(
+    currentRelPath &&
+      !previewFileLoading &&
+      !hasMemoryDraft &&
+      (editorLoadError || previewFile?.relPath !== currentRelPath)
+  );
+  const currentDraft = hasMemoryDraft && currentRelPath
+    ? editorDrafts[currentRelPath]
+    : previewFile && previewFile.relPath === currentRelPath
+      ? previewFile.content
+      : "";
 
   const isDirty = Boolean(currentRelPath && editorDirty[currentRelPath]);
   const isBinary = Boolean(previewFile && previewFile.relPath === currentRelPath && previewFile.binary);
@@ -256,9 +323,65 @@ export const FilesEditorPane: React.FC = () => {
   }, [currentRelPath, isBinary, currentDraft, currentLang, theme, selectedCodeTheme, highlighterEpoch]);
 
   useEffect(() => {
+    if (!wordWrap || !editorRef.current || typeof document === "undefined" || hasLoadFailure) {
+      setWrappedLineHeights(null);
+      return;
+    }
+    const editorEl = editorRef.current;
+    const measure = () => {
+      const width = editorEl.clientWidth;
+      if (width <= 0) return;
+      const cs = window.getComputedStyle(editorEl);
+      let host = wrapMeasureHostRef.current;
+      if (!host) {
+        host = document.createElement("div");
+        host.setAttribute("aria-hidden", "true");
+        host.style.cssText =
+          "position:fixed;left:-99999px;top:0;visibility:hidden;pointer-events:none;box-sizing:border-box;white-space:pre-wrap;overflow-wrap:break-word;word-break:normal;";
+        document.body.appendChild(host);
+        wrapMeasureHostRef.current = host;
+      }
+      host.style.width = `${width}px`;
+      host.style.paddingLeft = cs.paddingLeft;
+      host.style.paddingRight = cs.paddingRight;
+      host.style.fontFamily = cs.fontFamily;
+      host.style.fontSize = cs.fontSize;
+      host.style.lineHeight = cs.lineHeight;
+      host.style.letterSpacing = cs.letterSpacing;
+      host.style.wordSpacing = cs.wordSpacing;
+      host.style.fontVariantLigatures = cs.fontVariantLigatures;
+      host.style.tabSize = cs.tabSize;
+      const lines = currentDraft ? currentDraft.split("\n") : [""];
+      if (lines.length > 3000) {
+        setWrappedLineHeights(null);
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      const rows: HTMLDivElement[] = [];
+      for (const line of lines) {
+        const row = document.createElement("div");
+        row.textContent = line.length > 0 ? line : "\u00a0";
+        frag.appendChild(row);
+        rows.push(row);
+      }
+      host.textContent = "";
+      host.appendChild(frag);
+      setWrappedLineHeights(rows.map((r) => r.getBoundingClientRect().height));
+    };
+    const raf = window.requestAnimationFrame(measure);
+    const ro = new ResizeObserver(measure);
+    ro.observe(editorEl);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      ro.disconnect();
+    };
+  }, [wordWrap, currentDraft, tabSize, currentRelPath, hasLoadFailure]);
+
+  useEffect(() => {
     if (!menuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node | null;
+      if (!menuRef.current?.contains(target) && !menuPopoverRef.current?.contains(target)) {
         setMenuOpen(false);
       }
     };
@@ -267,11 +390,22 @@ export const FilesEditorPane: React.FC = () => {
         setMenuOpen(false);
       }
     };
+    const onResize = () => {
+      if (moreBtnRef.current) {
+        const rect = moreBtnRef.current.getBoundingClientRect();
+        setMenuPos({
+          top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 260)),
+          left: Math.max(8, Math.min(rect.right - 240, window.innerWidth - 248))
+        });
+      }
+    };
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
     };
   }, [menuOpen]);
 
@@ -457,8 +591,8 @@ export const FilesEditorPane: React.FC = () => {
               <button
                 type="button"
                 onClick={() => void handleSave()}
-                disabled={!isDirty || editorSaving || isBinary || isTruncated}
-                title="Ctrl+S"
+                disabled={!isDirty || editorSaving || isBinary || isTruncated || hasLoadFailure}
+                title={formatShortcutForDisplay("Mod+S")}
                 className="inline-flex h-6 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[10.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {justSaved ? (
@@ -501,9 +635,23 @@ export const FilesEditorPane: React.FC = () => {
           </button>
 
           <button
+            ref={moreBtnRef}
             type="button"
             data-testid="files-more-menu-btn"
-            onClick={() => setMenuOpen((v) => !v)}
+            onClick={(e) => {
+              if (menuOpen) {
+                setMenuOpen(false);
+              } else {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const winW = typeof window !== "undefined" ? window.innerWidth : 1280;
+                const winH = typeof window !== "undefined" ? window.innerHeight : 800;
+                setMenuPos({
+                  top: Math.max(8, Math.min(rect.bottom + 6, winH - 260)),
+                  left: Math.max(8, Math.min(rect.right - 240, winW - 248))
+                });
+                setMenuOpen(true);
+              }
+            }}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             aria-label={t("a11y.moreEditorOptions")}
@@ -517,12 +665,22 @@ export const FilesEditorPane: React.FC = () => {
             <MoreHorizontal className="h-3.5 w-3.5" />
           </button>
 
-          {menuOpen && (
+          {menuOpen && (() => {
+            const menuNode = (
             <div
+              ref={menuPopoverRef}
               role="menu"
               aria-label={t("ccs.files.optionsAria")}
-              className="absolute right-0 top-full z-50 mt-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
-              style={{ boxShadow: "var(--shadow-popover)" }}
+              className={
+                menuPos && typeof document !== "undefined"
+                  ? "fixed z-[60] max-h-[calc(100vh-24px)] w-60 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
+                  : "absolute right-0 top-full z-[60] mt-1.5 max-h-[calc(100vh-80px)] w-60 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
+              }
+              style={
+                menuPos && typeof document !== "undefined"
+                  ? { top: menuPos.top, left: menuPos.left, boxShadow: "var(--shadow-popover)" }
+                  : { boxShadow: "var(--shadow-popover)" }
+              }
             >
               <button
                 type="button"
@@ -534,7 +692,9 @@ export const FilesEditorPane: React.FC = () => {
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <span>{t("ccs.files.gotoFile")}</span>
-                <kbd className="font-mono text-[10.5px] text-[var(--text-muted)]">Ctrl+K</kbd>
+                <kbd className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                  {formatShortcutForDisplay(shortcuts?.commandPalette || "Mod+K")}
+                </kbd>
               </button>
 
               <div className="my-1 border-t border-[var(--border-subtle)]" />
@@ -630,7 +790,9 @@ export const FilesEditorPane: React.FC = () => {
                 <NerdChevronIcon direction="right" className="h-3.5 w-3.5 text-[var(--text-muted)]" />
               </button>
             </div>
-          )}
+            );
+            return typeof document !== "undefined" ? createPortal(menuNode, document.body) : menuNode;
+          })()}
         </div>
       </div>
 
@@ -657,7 +819,22 @@ export const FilesEditorPane: React.FC = () => {
             </div>
           ) : previewFileLoading ? (
             <div className="flex flex-1 items-center justify-center text-[12px] text-[var(--text-muted)]">
-              Loading...
+              {t("common.loading")}
+            </div>
+          ) : hasLoadFailure ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-6 text-center">
+              <div className="rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-4 py-3 text-[12px] text-[var(--status-danger)]">
+                <div className="font-medium">{t("ccs.files.loadFailed")}</div>
+                {editorLoadError && <div className="mt-1 font-mono text-[11px]">{editorLoadError}</div>}
+              </div>
+              <button
+                type="button"
+                onClick={() => void openFileEditor(currentRelPath)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{t("ccs.files.retry")}</span>
+              </button>
             </div>
           ) : isBinary ? (
             <div className="p-4">
@@ -684,7 +861,16 @@ export const FilesEditorPane: React.FC = () => {
                   className="equaxis-editor-code tabular-nums w-12 shrink-0 select-none overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-chrome)]/40 py-3 pr-2 text-right text-[var(--text-muted)]"
                 >
                   {Array.from({ length: lineCount }, (_, idx) => (
-                    <div key={idx}>{idx + 1}</div>
+                    <div
+                      key={idx}
+                      style={
+                        wordWrap && wrappedLineHeights && wrappedLineHeights[idx]
+                          ? { height: wrappedLineHeights[idx] }
+                          : undefined
+                      }
+                    >
+                      {idx + 1}
+                    </div>
                   ))}
                 </div>
 

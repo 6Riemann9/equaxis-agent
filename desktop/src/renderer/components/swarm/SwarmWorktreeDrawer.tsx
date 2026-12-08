@@ -119,37 +119,39 @@ export const SwarmWorktreeDrawer: React.FC<SwarmWorktreeDrawerProps> = ({
             </div>
           )}
 
-          <div
-            data-testid="swarm-worktree-conflict-banner"
-            className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11.5px] ${
-              hasConflicts
-                ? "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
-                : "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-            }`}
-          >
-            <span className="flex items-center gap-1.5 font-medium">
-              {hasConflicts ? (
-                <>
-                  <AlertOctagon className="h-4 w-4 shrink-0" />
-                  <span>
-                    {t("ccs.swarm.conflictsFound", { count: conflictFiles.length })}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <CheckCircle2 className="h-4 w-4 shrink-0" />
-                  <span>
-                    {t("ccs.swarm.preflightPassed")}
-                  </span>
-                </>
-              )}
-            </span>
-            {diff.dirty && (
-              <span className="rounded bg-[var(--bg-canvas)]/70 px-1.5 py-0.5 text-[10px] font-medium">
-                {t("ccs.swarm.dirtyFlag")}
+          {(hasConflicts || diff.ok) && (
+            <div
+              data-testid="swarm-worktree-conflict-banner"
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11.5px] ${
+                hasConflicts
+                  ? "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
+                  : "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+              }`}
+            >
+              <span className="flex items-center gap-1.5 font-medium">
+                {hasConflicts ? (
+                  <>
+                    <AlertOctagon className="h-4 w-4 shrink-0" />
+                    <span>
+                      {t("ccs.swarm.conflictsFound", { count: conflictFiles.length })}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>
+                      {t("ccs.swarm.preflightPassed")}
+                    </span>
+                  </>
+                )}
               </span>
-            )}
-          </div>
+              {diff.dirty && (
+                <span className="rounded bg-[var(--bg-canvas)]/70 px-1.5 py-0.5 text-[10px] font-medium">
+                  {t("ccs.swarm.dirtyFlag")}
+                </span>
+              )}
+            </div>
+          )}
 
           {conflictFiles.length > 0 && (
             <div className="rounded-lg border border-[var(--status-danger)]/35 bg-[var(--bg-canvas)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--status-danger)]">
