@@ -9,26 +9,33 @@ import {
   readDefaultMainModel,
   readUserDefinedModels
 } from "../model-config-service.js";
+import { readEquaxisMagpieConfig } from "../project-model-guard.js";
 import { importRepoModule } from "../paths.js";
+import { listDesktopSkills } from "../settings/skills.js";
 import type { ManagedSessionRuntime } from "./types.js";
 
-/** 读取 `~/.pi/agent/models.json` 中每个自定义服务商配置的 `baseUrl`（用于判定是否为本地服务商）。 */
+/** 读取 `~/.pi/agent/models.json` 与 `~/.equaxis/magpie.json` 中每个自定义服务商配置的 `baseUrl`（用于判定是否为本地服务商）。 */
 export function readUserProviderBaseUrls(homeDir: string = os.homedir()): Map<string, string> {
   const result = new Map<string, string>();
   try {
     const file = path.join(path.resolve(homeDir), ".pi", "agent", "models.json");
-    if (!fs.existsSync(file)) return result;
-    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as {
-      providers?: Record<string, { baseUrl?: unknown }>;
-    };
-    const providers = raw?.providers && typeof raw.providers === "object" ? raw.providers : {};
-    for (const [providerId, cfg] of Object.entries(providers)) {
-      if (typeof cfg?.baseUrl === "string" && cfg.baseUrl.trim()) {
-        result.set(providerId, cfg.baseUrl.trim());
+    if (fs.existsSync(file)) {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as {
+        providers?: Record<string, { baseUrl?: unknown }>;
+      };
+      const providers = raw?.providers && typeof raw.providers === "object" ? raw.providers : {};
+      for (const [providerId, cfg] of Object.entries(providers)) {
+        if (typeof cfg?.baseUrl === "string" && cfg.baseUrl.trim()) {
+          result.set(providerId, cfg.baseUrl.trim());
+        }
       }
     }
   } catch {
     // catch-ok: 读取 models.json baseUrl 失败时不阻断模型列表展示
+  }
+  const magpie = readEquaxisMagpieConfig(homeDir);
+  if (magpie?.baseUrl) {
+    result.set(magpie.providerId, magpie.baseUrl);
   }
   return result;
 }
@@ -273,6 +280,26 @@ export async function commandsListOperation(
         err instanceof Error ? err.message : String(err)
       );
     }
+  }
+
+  // 合并项目与用户目录已安装的 SKILL.md，确保冷启动未拉起本地会话时也可列出 /skill:<name>
+  try {
+    const skills = await listDesktopSkills(resolvedCwd, ctx.repoRoot);
+    for (const skill of skills) {
+      const cmdName = `skill:${skill.name}`;
+      if (!byName.has(cmdName)) {
+        byName.set(cmdName, {
+          name: cmdName,
+          description: skill.description || `Run ${skill.name} skill`,
+          source: "skill"
+        });
+      }
+    }
+  } catch (err) {
+    console.warn(
+      "[agent-bridge] desktop skills list load skipped:",
+      err instanceof Error ? err.message : String(err)
+    );
   }
 
   return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));

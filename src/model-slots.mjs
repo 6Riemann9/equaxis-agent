@@ -214,32 +214,106 @@ function loadUserCatalogFromAgentDir(agentDir) {
   return catalog;
 }
 
+function sameFsPath(a, b) {
+  const pa = path.resolve(a);
+  const pb = path.resolve(b);
+  return process.platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+}
+
+/**
+ * 解析 Equaxis 独立 Magpie 配置文件路径（默认 `<homeDir>/.equaxis/magpie.json`）。
+ * 若 `PI_CODING_AGENT_DIR` 指向非默认的隔离目录且未显式设置 `EQUAXIS_MAGPIE_CONFIG`，返回 `null` 以防单测或隔离运行态串读宿主配置。
+ */
+export function resolveEquaxisMagpieConfigPath(homeDir = os.homedir(), env = process.env) {
+  const override = typeof env?.EQUAXIS_MAGPIE_CONFIG === "string" ? env.EQUAXIS_MAGPIE_CONFIG.trim() : "";
+  if (override) {
+    return path.resolve(override);
+  }
+  const resolvedHome = path.resolve(homeDir || os.homedir());
+  const defaultAgentDir = path.join(resolvedHome, ".pi", "agent");
+  const customAgentDir = typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  if (customAgentDir && !sameFsPath(customAgentDir, defaultAgentDir)) {
+    return null;
+  }
+  return path.join(resolvedHome, ".equaxis", "magpie.json");
+}
+
+/**
+ * 读取并校验激活态的 `~/.equaxis/magpie.json`（仅当同时包含非空 `baseUrl` 与 `apiKey` 时返回解析结果）。
+ */
+export function readEquaxisMagpieConfig(homeDir = os.homedir(), env = process.env) {
+  const filePath = resolveEquaxisMagpieConfigPath(homeDir, env);
+  if (!filePath) return null;
+  const parsed = readPiSettingsSafe(filePath);
+  if (!parsed) return null;
+  const baseUrl = typeof parsed.baseUrl === "string" ? parsed.baseUrl.trim() : "";
+  const apiKey = typeof parsed.apiKey === "string" ? parsed.apiKey.trim() : "";
+  if (!baseUrl || !apiKey) return null;
+  const providerId =
+    typeof parsed.defaultProvider === "string" && parsed.defaultProvider.trim()
+      ? parsed.defaultProvider.trim()
+      : "magpie";
+  const defaultModel = typeof parsed.defaultModel === "string" ? parsed.defaultModel.trim() : "";
+  const defaultThinkingLevel =
+    typeof parsed.defaultThinkingLevel === "string" && parsed.defaultThinkingLevel.trim()
+      ? parsed.defaultThinkingLevel.trim()
+      : null;
+  const api = typeof parsed.api === "string" && parsed.api.trim() ? parsed.api.trim() : "openai-completions";
+  const hasModelsArray = Array.isArray(parsed.models);
+  return {
+    file: filePath,
+    providerId,
+    defaultModel,
+    defaultThinkingLevel,
+    baseUrl,
+    apiKey,
+    api,
+    hasModelsArray,
+    models: hasModelsArray ? parsed.models : [],
+    raw: parsed
+  };
+}
+
 /**
  * The user's own providers (custom gateways etc.): Map<provider, Map<modelId, {name}>>
- * from ~/.pi/agent/models.json and models-store.json. `homeDir` defaults to
- * os.homedir(); tests pass a fixture dir.
+ * from ~/.pi/agent/models.json, models-store.json, and active ~/.equaxis/magpie.json.
+ * `homeDir` defaults to os.homedir(); tests pass a fixture dir.
  */
-export function loadUserCatalog(homeDir = os.homedir()) {
-  const agentDir = path.join(path.resolve(homeDir || os.homedir()), ".pi", "agent");
-  return loadUserCatalogFromAgentDir(agentDir);
+export function loadUserCatalog(homeDir = os.homedir(), env = process.env) {
+  const resolvedHome = path.resolve(homeDir || os.homedir());
+  const agentDir = path.join(resolvedHome, ".pi", "agent");
+  const catalog = loadUserCatalogFromAgentDir(agentDir);
+  const magpie = readEquaxisMagpieConfig(resolvedHome, env);
+  if (magpie && magpie.hasModelsArray) {
+    const modelsMap = new Map();
+    for (const model of providerModels(magpie.raw)) {
+      modelsMap.set(model.id, model);
+    }
+    catalog.set(magpie.providerId, modelsMap);
+  }
+  return catalog;
 }
 
 /** The full catalog: bundled pi-ai providers overlaid by the user's own. */
-export function loadModelCatalog(homeDir = os.homedir()) {
+export function loadModelCatalog(homeDir = os.homedir(), env = process.env) {
   const catalog = loadBuiltinCatalog();
-  for (const [provider, models] of loadUserCatalog(homeDir)) {
+  for (const [provider, models] of loadUserCatalog(homeDir, env)) {
     catalog.set(provider, models);
   }
   return catalog;
 }
 
 /**
- * Credential probe for a provider: a key in ~/.pi/agent/auth.json or an
- * inline `apiKey` on the user's models.json provider entry. Environment
+ * Credential probe for a provider: active ~/.equaxis/magpie.json, a key in ~/.pi/agent/auth.json,
+ * or an inline `apiKey` on the user's models.json provider entry. Environment
  * variables (e.g. DEEPSEEK_API_KEY) are not visible offline - a negative
  * result means "no local key found", never "cannot work".
  */
-export function hasCredentials(provider, homeDir = os.homedir()) {
+export function hasCredentials(provider, homeDir = os.homedir(), env = process.env) {
+  const magpie = readEquaxisMagpieConfig(homeDir, env);
+  if (magpie && provider === magpie.providerId) {
+    return { ok: true, source: "equaxis/magpie.json" };
+  }
   try {
     const auth = JSON.parse(fs.readFileSync(path.join(homeDir, ".pi", "agent", "auth.json"), "utf8"));
     if (auth && typeof auth === "object" && provider in auth) {
@@ -342,38 +416,61 @@ export function resolveUserPiSettingsPath(homeDir = os.homedir(), env = process.
 }
 
 /**
- * 按「项目 <cwd>/.pi/settings.json 优先、用户级 Pi settings.json 兜底」解析主默认模型。
- * 仅当 defaultProvider 与 defaultModel 均非空时命中；绝不回退读取 runtimeRoot/.pi/settings.json。
+ * 按「项目 `<cwd>/.pi/settings.json` 优先、激活态 `~/.equaxis/magpie.json` 次之、用户级 Pi `settings.json` 兜底」解析主默认模型。
+ * 仅当服务商与模型 ID 均非空时命中；绝不回退读取 runtimeRoot/.pi/settings.json。
  */
 export function resolveDefaultMainModel({ cwd, homeDir = os.homedir(), env = process.env } = {}) {
-  const candidates = [];
   if (typeof cwd === "string" && cwd.trim()) {
-    candidates.push({
-      scope: "project",
-      file: path.join(path.resolve(cwd), ".pi", "settings.json")
-    });
+    const projectFile = path.join(path.resolve(cwd), ".pi", "settings.json");
+    const parsed = readPiSettingsSafe(projectFile);
+    if (parsed) {
+      const provider = typeof parsed.defaultProvider === "string" ? parsed.defaultProvider.trim() : "";
+      const model = typeof parsed.defaultModel === "string" ? parsed.defaultModel.trim() : "";
+      if (provider && model) {
+        const thinkingLevel =
+          typeof parsed.defaultThinkingLevel === "string" && parsed.defaultThinkingLevel.trim()
+            ? parsed.defaultThinkingLevel.trim()
+            : null;
+        return {
+          provider,
+          model,
+          thinkingLevel,
+          scope: "project",
+          file: projectFile
+        };
+      }
+    }
   }
-  candidates.push({
-    scope: "user",
-    file: resolveUserPiSettingsPath(homeDir, env)
-  });
 
-  for (const candidate of candidates) {
-    const parsed = readPiSettingsSafe(candidate.file);
-    if (!parsed) continue;
-    const provider = typeof parsed.defaultProvider === "string" ? parsed.defaultProvider.trim() : "";
-    const model = typeof parsed.defaultModel === "string" ? parsed.defaultModel.trim() : "";
-    if (!provider || !model) continue;
-    const thinkingLevel = typeof parsed.defaultThinkingLevel === "string" && parsed.defaultThinkingLevel.trim()
-      ? parsed.defaultThinkingLevel.trim()
-      : null;
+  const magpie = readEquaxisMagpieConfig(homeDir, env);
+  if (magpie && magpie.defaultModel) {
     return {
-      provider,
-      model,
-      thinkingLevel,
-      scope: candidate.scope,
-      file: candidate.file
+      provider: magpie.providerId,
+      model: magpie.defaultModel,
+      thinkingLevel: magpie.defaultThinkingLevel,
+      scope: "magpie",
+      file: magpie.file
     };
+  }
+
+  const userFile = resolveUserPiSettingsPath(homeDir, env);
+  const parsedUser = readPiSettingsSafe(userFile);
+  if (parsedUser) {
+    const provider = typeof parsedUser.defaultProvider === "string" ? parsedUser.defaultProvider.trim() : "";
+    const model = typeof parsedUser.defaultModel === "string" ? parsedUser.defaultModel.trim() : "";
+    if (provider && model) {
+      const thinkingLevel =
+        typeof parsedUser.defaultThinkingLevel === "string" && parsedUser.defaultThinkingLevel.trim()
+          ? parsedUser.defaultThinkingLevel.trim()
+          : null;
+      return {
+        provider,
+        model,
+        thinkingLevel,
+        scope: "user",
+        file: userFile
+      };
+    }
   }
 
   return null;
@@ -389,7 +486,7 @@ export function listModelSlots({ effective, piSettings, cwd, homeDir, env, catal
   const builtinCatalog = loadBuiltinCatalog();
   const resolvedHome = homeDir ?? os.homedir();
   const resolvedEnv = env ?? process.env;
-  const resolvedCatalog = catalog ?? loadModelCatalog(resolvedHome);
+  const resolvedCatalog = catalog ?? loadModelCatalog(resolvedHome, resolvedEnv);
   const builtinAvailable = builtinCatalog.size > 0;
 
   // 仅在调用方仅传 piSettings（未传 cwd/homeDir/env）时保持纯内存兼容行为，避免误读宿主 home
@@ -479,7 +576,7 @@ export function applyModelSlot({
   }
 
   const builtinCatalog = loadBuiltinCatalog();
-  const catalog = loadModelCatalog(homeDir);
+  const catalog = loadModelCatalog(homeDir, env);
   // 若通过 PI_CODING_AGENT_DIR 指定了隔离 agent 目录，将其中自定义服务商目录并入当前目录而不覆盖 homeDir 显式项
   const customAgentDir = typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
   if (customAgentDir) {
