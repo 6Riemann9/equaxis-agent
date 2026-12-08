@@ -659,3 +659,33 @@ test("[P2-41] reassignSessionFileSafe 在 Windows 瞬时 EBUSY/EPERM 锁冲突�
   assert.equal(fs.existsSync(res.newPath), true);
   assert.equal(fs.existsSync(sessFile), false);
 });
+
+test("project-config-helpers 在搜筛变化后严格修剪/过滤隐藏的已勾选项且忽略路径大小写斜杠差异", async (t) => {
+  const { build } = await import("esbuild");
+  const { pathToFileURL } = await import("node:url");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-proj-helper-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const outfile = path.join(tmpDir, "project-config-helpers.mjs");
+  const desktopRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  await build({
+    entryPoints: [path.join(desktopRoot, "src", "renderer", "components", "settings", "project-config-helpers.ts")],
+    outfile,
+    bundle: true,
+    platform: "neutral",
+    format: "esm",
+    target: "node22",
+    tsconfig: path.join(desktopRoot, "tsconfig.json"),
+    logLevel: "silent"
+  });
+  const helpers = await import(pathToFileURL(outfile).href);
+
+  const selected = new Set(["sess-a", "sess-b", "sess-c"]);
+  const visible = new Set(["sess-b"]);
+  const pruned = helpers.pruneSelectedIdsByVisible(selected, visible);
+  assert.deepEqual([...pruned], ["sess-b"]);
+  assert.deepEqual(helpers.filterVisibleSelectedIds(selected, [{ id: "sess-b" }]), ["sess-b"]);
+  assert.deepEqual(helpers.filterVisibleSelectedIds(selected, []), []);
+
+  assert.equal(helpers.isSameWorkspacePath("C:\\Work\\Repo/", "c:/work/repo"), true);
+  assert.equal(helpers.isSameWorkspacePath("C:\\Work\\RepoA", "C:\\Work\\RepoB"), false);
+});

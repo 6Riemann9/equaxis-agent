@@ -42,7 +42,11 @@ export function normalizeWorkspacePathKey(p: string): string {
   return p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
-export function isSameWorkspacePath(a: string, b: string): boolean {
+export function isSameWorkspacePath(
+  a: string | null | undefined,
+  b: string | null | undefined
+): boolean {
+  if (!a || !b) return false;
   const ka = normalizeWorkspacePathKey(a);
   const kb = normalizeWorkspacePathKey(b);
   return Boolean(ka && kb && ka === kb);
@@ -124,4 +128,25 @@ export function describeProjectModelSetting(
     return t("sx.project.descInheritGlobal", { label });
   }
   return t("sx.project.descWritten");
+}
+
+/** 根据当前可见条目过滤或修剪已勾选的会话 ID，避免隐藏项被误操作。 */
+export function pruneSelectedIdsByVisible(
+  selectedIds: ReadonlySet<string>,
+  visibleIds: ReadonlySet<string>
+): Set<string> {
+  const next = new Set<string>();
+  for (const id of selectedIds) {
+    if (visibleIds.has(id)) next.add(id);
+  }
+  return next;
+}
+
+export function filterVisibleSelectedIds(
+  selectedIds: ReadonlySet<string>,
+  visibleEntries: ReadonlyArray<{ id: string }>
+): string[] {
+  if (selectedIds.size === 0 || visibleEntries.length === 0) return [];
+  const visibleIds = new Set(visibleEntries.map((entry) => entry.id));
+  return [...selectedIds].filter((id) => visibleIds.has(id));
 }
