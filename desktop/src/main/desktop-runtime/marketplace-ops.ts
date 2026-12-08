@@ -1,5 +1,6 @@
 import path from "node:path";
 import type * as P from "../../shared/protocol.js";
+import { isSameFsPath, normalizeFsPath } from "../../shared/path-utils.js";
 import { importRepoModule } from "../paths.js";
 import type { WorkspaceAuthManager } from "./workspace-auth.js";
 
@@ -60,7 +61,10 @@ function resolveProjectRoot(ctx: MarketplaceOpsContext, rawCwd?: string): string
 function resolveSafeRegistryPath(ctx: MarketplaceOpsContext, projectRoot: string, rawPath?: string): string | undefined {
   if (typeof rawPath !== "string" || !rawPath.trim()) return undefined;
   const resolved = path.resolve(projectRoot, rawPath.trim());
-  const inProject = resolved === projectRoot || resolved.startsWith(`${projectRoot}${path.sep}`);
+  const normResolved = normalizeFsPath(resolved);
+  const normRoot = normalizeFsPath(projectRoot);
+  const inProject =
+    isSameFsPath(resolved, projectRoot) || normResolved.startsWith(`${normRoot}${path.sep}`);
   if (!inProject && !ctx.workspaceAuth.isAuthorizedPath(resolved)) {
     throw new Error(`Unauthorized registryPath outside workspace: ${rawPath}`);
   }

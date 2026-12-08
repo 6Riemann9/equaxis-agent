@@ -571,4 +571,18 @@ rl.on("line", (line) => {
   const previewOutsideJson = await previewOutsideRes.json();
   assert.equal(previewOutsideJson.ok, false);
   assert.match(previewOutsideJson.error, /outside authorized/i);
+
+  // 6. 畸形百分比编码路径在静态服务层返回 HTTP 400 而非抛出未捕获 URIError 500
+  const rendererDir = path.join(tempDir, "renderer-dist");
+  fs.mkdirSync(rendererDir, { recursive: true });
+  fs.writeFileSync(path.join(rendererDir, "index.html"), "<html>ok</html>", "utf8");
+  const badHandle = await startDesktopBridgeServer({
+    port: 0,
+    runtime,
+    ownsRuntime: false,
+    rendererDistDir: rendererDir
+  });
+  t.after(() => badHandle.close());
+  const badUrlRes = await fetch(`${badHandle.url}/%E0%A4%A`);
+  assert.equal(badUrlRes.status, 400);
 });

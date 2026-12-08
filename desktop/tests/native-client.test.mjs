@@ -316,3 +316,35 @@ test(
     assert.equal(finalStatus.dirty, false);
   }
 );
+
+test("NativeClient 拦截超长无换行 stdout 缓冲避免 OOM 并清理 pending 请求", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-native-oom-"));
+  const mockScript = path.join(tempDir, "mock-oom.mjs");
+  fs.writeFileSync(
+    mockScript,
+    `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", () => {
+  // 输出超 16MB 无换行脏帧
+  process.stdout.write("A".repeat(17 * 1024 * 1024));
+});
+    `.trim(),
+    "utf8"
+  );
+  const dummyBin = path.join(tempDir, "mock-oom.bin");
+  fs.writeFileSync(dummyBin, "mock", "utf8");
+
+  const client = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: dummyBin,
+    spawnImpl: (_cmd, _args, opts) => spawn(process.execPath, [mockScript], opts)
+  });
+  t.after(async () => {
+    await client.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  await assert.rejects(() => client.request("ping", {}, 3000), /buffer limit exceeded/i);
+});

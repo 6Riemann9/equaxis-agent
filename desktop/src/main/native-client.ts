@@ -295,6 +295,16 @@ export class NativeClient {
   }
 
   private handleStdoutChunk(chunk: string): void {
+    const maxStdoutBytes = 16 * 1024 * 1024;
+    if (this.stdoutBuffer.length + chunk.length > maxStdoutBytes) {
+      this.warnMalformedStdoutLine(
+        chunk.slice(0, 200),
+        `stdout frame exceeded ${maxStdoutBytes} bytes limit`
+      );
+      this.stdoutBuffer = "";
+      this.rejectAllPending(new Error("Native stdout buffer limit exceeded"));
+      return;
+    }
     this.stdoutBuffer += chunk;
     while (true) {
       const newlineIndex = this.stdoutBuffer.indexOf("\n");

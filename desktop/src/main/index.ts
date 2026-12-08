@@ -110,10 +110,17 @@ const DESKTOP_CSP = [
 function registerEquaxisProtocol(rendererDistDir: string): void {
   protocol.handle(APP_SCHEME, (request) => {
     const reqUrl = new URL(request.url);
-    const rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
+    let rel: string;
+    try {
+      rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
+    } catch {
+      return new Response("Bad Request", { status: 400 });
+    }
     const rootDir = path.resolve(rendererDistDir);
     const candidate = path.resolve(rootDir, rel || "index.html");
-    const inside = candidate === rootDir || candidate.startsWith(rootDir + path.sep);
+    const normCandidate = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+    const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+    const inside = normCandidate === normRoot || normCandidate.startsWith(normRoot + path.sep);
     if (!inside) {
       return new Response("Forbidden", { status: 403 });
     }

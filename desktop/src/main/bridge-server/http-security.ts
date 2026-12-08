@@ -219,11 +219,20 @@ export function serveStaticRenderer(
     return;
   }
 
-  const normalizedRel = decodeURIComponent(pathname).replace(/^\/+/, "");
+  let normalizedRel: string;
+  try {
+    normalizedRel = decodeURIComponent(pathname).replace(/^\/+/, "");
+  } catch {
+    res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Bad Request");
+    return;
+  }
   const candidate = path.resolve(rendererDistDir, normalizedRel || "index.html");
   const rootPrefix = path.resolve(rendererDistDir);
+  const normCandidate = process.platform === "win32" ? candidate.toLowerCase() : candidate;
+  const normRootPrefix = process.platform === "win32" ? rootPrefix.toLowerCase() : rootPrefix;
   const insideRoot =
-    candidate === rootPrefix || candidate.startsWith(rootPrefix + path.sep);
+    normCandidate === normRootPrefix || normCandidate.startsWith(normRootPrefix + path.sep);
 
   if (!insideRoot) {
     res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });

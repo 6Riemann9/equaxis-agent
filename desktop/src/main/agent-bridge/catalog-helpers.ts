@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ModelDescriptor, SlashCommandItem } from "../../shared/protocol.js";
+import { isSameFsPath } from "../../shared/path-utils.js";
 import { resolveSupportedThinkingLevels } from "../../shared/thinking-levels.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import {
@@ -219,7 +220,7 @@ export async function commandsListOperation(
   // 若该 cwd 有活跃后端会话，优先收集真实扩展/模板/技能命令
   const resolvedCwd = path.resolve(params.cwd);
   for (const runtime of ctx.runtimes.values()) {
-    if (path.resolve(runtime.cwd) !== resolvedCwd || !runtime.backend.getCommands) continue;
+    if (!isSameFsPath(runtime.cwd, resolvedCwd) || !runtime.backend.getCommands) continue;
     try {
       const cmds = await runtime.backend.getCommands();
       for (const cmd of cmds) {

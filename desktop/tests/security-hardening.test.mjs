@@ -1,8 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { desktopRoot, loadMainModule } from "./load-main.mjs";
+import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
+
+const {
+  getDesktopWorkspaceTrustStatus
+} = await loadMainModule("workspace-trust-service");
+const { buildDecryptedVaultEnv, VAULT_STORAGE_TAG } = await loadMainModule("credential-vault");
 
 const {
   assertTrustedIpcSender,
@@ -185,4 +191,39 @@ test("M13-4 & M13-5: 导航隔离、window.open 限流与伪造 IPC senderFrame 
 
   const mainSrc = fs.readFileSync(path.join(desktopRoot, "src", "main", "index.ts"), "utf8");
   assert.equal(mainSrc.includes("corsEnabled: true"), false, "equaxis:// 协议不得启用冗余 corsEnabled: true");
+});
+
+test("PR-2 P2-41/42: workspaceTrust 豁免全量 28+ 内置扩展且 credentialVault 自动剥离 UTF-8 BOM", (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-trust-vault-bom-"));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+
+  const trustStatus = getDesktopWorkspaceTrustStatus(repoRoot, {
+    trustFile: path.join(tempRoot, "trust.json")
+  });
+  assert.equal(
+    trustStatus.riskItems.some((item) => item.startsWith(".pi/extensions/")),
+    false,
+    `主仓 .pi/extensions 内置扩展不应误报为风险项: ${trustStatus.riskItems.join(", ")}`
+  );
+
+  // credentialVault 读取带 UTF-8 BOM 的 auth.json
+  const bomAuthPath = path.join(tempRoot, "auth.json");
+  fs.writeFileSync(
+    bomAuthPath,
+    `\uFEFF${JSON.stringify({
+      openai: {
+        type: "api_key",
+        key: "${EQUAXIS_VAULT_KEY_OPENAI}",
+        storage: VAULT_STORAGE_TAG,
+        encryptedKey: Buffer.from("sk-bom-secret", "utf8").toString("base64")
+      }
+    })}`,
+    "utf8"
+  );
+  const envMap = buildDecryptedVaultEnv(bomAuthPath, {
+    isEncryptionAvailable: () => true,
+    encryptString: (s) => Buffer.from(s, "utf8"),
+    decryptString: (b) => b.toString("utf8")
+  });
+  assert.equal(envMap.EQUAXIS_VAULT_KEY_OPENAI, "sk-bom-secret");
 });

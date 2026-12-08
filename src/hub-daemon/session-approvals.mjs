@@ -4,6 +4,7 @@ import {
   VALID_EXECUTION_ENVS,
   VALID_PERMISSION_MODES,
   createHubError,
+  normalizeFsPathForCompare,
   nowIso,
   sanitizeIdentifier,
   scrubValueSecrets
@@ -108,12 +109,12 @@ export function listManagedApprovalsFromRegistry({
   sessionId = "",
   cwd = ""
 }) {
-  const resolvedCwd = cwd ? path.resolve(cwd) : "";
+  const resolvedCwdKey = cwd ? normalizeFsPathForCompare(cwd) : "";
   const seen = new Set();
   const approvals = [];
   for (const entry of managedSessions.values()) {
     if (sessionId && entry.sessionId !== sessionId) continue;
-    if (resolvedCwd && path.resolve(entry.cwd) !== resolvedCwd) continue;
+    if (resolvedCwdKey && normalizeFsPathForCompare(entry.cwd) !== resolvedCwdKey) continue;
     syncSessionPendingApprovals(entry, storage, token);
     for (const item of entry.pendingApprovals.values()) {
       const dedupeKey = `${entry.sessionId}::${item.id}`;
