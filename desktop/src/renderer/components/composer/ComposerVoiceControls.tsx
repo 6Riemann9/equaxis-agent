@@ -76,7 +76,7 @@ export function useVoiceDictation({
         try {
           track.stop();
         } catch {
-          // ignore
+          // catch-ok: 媒体轨道可能已被释放，尽力停止并继续清理剩余轨道
         }
       }
       mediaStreamRef.current = null;
@@ -88,7 +88,7 @@ export function useVoiceDictation({
       try {
         recognitionRef.current.stop();
       } catch {
-        // ignore
+        // catch-ok: 语音识别未启动或已结束时 stop() 可能抛异常，随后清空引用
       }
       recognitionRef.current = null;
     }
@@ -114,7 +114,7 @@ export function useVoiceDictation({
         try {
           rec.abort?.();
         } catch {
-          // ignore
+          // catch-ok: 组件卸载时识别实例可能已结束，尽力中止即可
         }
         recognitionRef.current = null;
       }
@@ -127,7 +127,7 @@ export function useVoiceDictation({
           try {
             mediaRec.stop();
           } catch {
-            // ignore
+            // catch-ok: 组件卸载时录音器可能已竞态停用，后续会统一释放媒体资源
           }
         }
       }
@@ -218,7 +218,7 @@ export function useVoiceDictation({
           try {
             track.stop();
           } catch {
-            // ignore
+            // catch-ok: 组件已卸载，尽力停止刚获取的音频轨道并继续清理剩余轨道
           }
         }
         return;
