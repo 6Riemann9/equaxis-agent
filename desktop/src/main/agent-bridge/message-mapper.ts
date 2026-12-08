@@ -13,6 +13,14 @@ import {
   extractThinkingFromContent,
   summarizeToolArgs
 } from "../agent-backend.js";
+import {
+  countDiffLines,
+  extractAskUserSkeleton,
+  extractAskUserToolData,
+  extractToolFilePath,
+  extractWriteAddedLines
+} from "./tool-card-meta.js";
+import { parsePersistedUserMessage } from "../../shared/prompt-instruction.js";
 
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const MAX_PROMPT_IMAGES = 8;
@@ -110,11 +118,13 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
     const entryId = typeof msg?.entryId === "string" && msg.entryId ? msg.entryId : undefined;
 
     if (role === "user") {
+      const parsed = parsePersistedUserMessage(extractTextFromContent(msg.content));
       result.push({
         id,
         ...(entryId ? { entryId } : {}),
         role: "user",
-        text: extractTextFromContent(msg.content),
+        text: parsed.text,
+        ...(parsed.attachments.length > 0 ? { attachments: parsed.attachments } : {}),
         timestamp
       });
       return;
@@ -130,11 +140,18 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
 
       for (const block of contentArr) {
         if (block && typeof block === "object" && block.type === "toolCall") {
+          const toolName = String(block.name ?? "tool");
+          const filePath = extractToolFilePath(block.arguments);
+          const writeAdded = extractWriteAddedLines(toolName, block.arguments);
+          const askUser = toolName === "ask_user" ? extractAskUserSkeleton(block.arguments) : undefined;
           const card: ToolExecutionCard = {
             id: String(block.id ?? `tool_${idx}_${tools.length}`),
-            name: String(block.name ?? "tool"),
+            name: toolName,
             argsSummary: summarizeToolArgs(block.arguments),
-            status: isAborted ? "aborted" : "done"
+            status: isAborted ? "aborted" : "done",
+            ...(filePath ? { filePath } : {}),
+            ...(writeAdded !== undefined ? { diffAdded: writeAdded } : {}),
+            ...(askUser ? { askUser } : {})
           };
           tools.push(card);
           toolIndexByCallId.set(card.id, card);
@@ -180,6 +197,17 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
             (Boolean(toolOwnerAbortedByCallId.get(callId)) || isAbortedToolOutputText(output)));
         card.status = resultAborted ? "aborted" : msg.isError ? "error" : "done";
         card.output = output;
+        if (typeof msg.details?.diff === "string" && msg.details.diff.length > 0) {
+          const counted = countDiffLines(msg.details.diff);
+          card.diffAdded = counted.added;
+          card.diffRemoved = counted.removed;
+        }
+        if (card.name === "ask_user") {
+          const askData = extractAskUserToolData(card.askUser, msg.details, output);
+          if (askData) {
+            card.askUser = askData;
+          }
+        }
       }
       return;
     }

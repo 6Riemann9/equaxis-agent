@@ -260,6 +260,7 @@ export class EquaxisServices {
     cwd: string;
     id: string;
     decision: ApprovalDecision;
+    responseValue?: string;
   }) => void;
 
   constructor(options: { repoRoot?: string } = {}) {
@@ -271,7 +272,7 @@ export class EquaxisServices {
   }
 
   onApprovalResolved(
-    cb: (event: { cwd: string; id: string; decision: ApprovalDecision }) => void
+    cb: (event: { cwd: string; id: string; decision: ApprovalDecision; responseValue?: string }) => void
   ): void {
     this.onApprovalResolvedCallback = cb;
   }
@@ -620,16 +621,17 @@ export class EquaxisServices {
   async approvalsResolve(
     cwd: string,
     id: string,
-    decision: ApprovalDecision
+    decision: ApprovalDecision,
+    responseValue?: string
   ): Promise<{ ok: boolean }> {
     const resolvedCwd = path.resolve(cwd);
     const config = await this.loadConfigSafe(resolvedCwd);
     const traceDir = String(config?.reliability?.traceDir ?? ".pi/runtime");
     const mod = await importRepoModule<ApprovalQueueModule>("src/approval-queue.mjs", this.repoRoot);
     const queueDecision: "approve" | "deny" = decision === "approve_session" ? "approve" : decision;
-    mod.writeApprovalDecision(resolvedCwd, traceDir, id, queueDecision);
+    mod.writeApprovalDecision(resolvedCwd, traceDir, id, queueDecision, responseValue ? { note: responseValue } : null);
     this.harnessCache.delete(resolvedCwd);
-    this.onApprovalResolvedCallback?.({ cwd: resolvedCwd, id, decision });
+    this.onApprovalResolvedCallback?.({ cwd: resolvedCwd, id, decision, responseValue });
     return { ok: true };
   }
 

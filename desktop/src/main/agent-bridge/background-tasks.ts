@@ -1,3 +1,4 @@
+import type { ApprovalDecision } from "../../shared/protocol.js";
 import type { AgentBackend } from "../agent-backend.js";
 import type {
   EventCursorRingBuffer,
@@ -10,6 +11,12 @@ import type {
   BackgroundTasksSnapshot,
   ManagedSessionRuntime
 } from "./types.js";
+
+function isAskUserInteraction(item: unknown): boolean {
+  if (!item || typeof item !== "object") return false;
+  const rec = item as { interactionKind?: unknown; toolName?: unknown };
+  return rec.interactionKind === "ask_user" || rec.toolName === "ask_user";
+}
 
 async function listHubSessionsSafe(
   hubEnabled: boolean,
@@ -45,16 +52,18 @@ export async function getBackgroundTasksSnapshotOperation(ctx: {
   const bySession = new Map<string, BackgroundTaskSessionSummary>();
 
   for (const hs of hubSessions) {
-    const pendingApprovals: BackgroundApprovalItem[] = (hs.pendingApprovals ?? []).map((item) => ({
-      id: String(item.id || item.approvalId || ""),
-      toolName: String(item.toolName ?? "tool"),
-      summary: String(item.summary ?? ""),
-      risk: String(item.risk ?? "high"),
-      createdAt: String(item.createdAt ?? new Date().toISOString()),
-      status: String(item.status ?? "pending"),
-      sessionId: hs.sessionId,
-      cwd: hs.cwd
-    }));
+    const pendingApprovals: BackgroundApprovalItem[] = (hs.pendingApprovals ?? [])
+      .filter((item) => !isAskUserInteraction(item))
+      .map((item) => ({
+        id: String(item.id || item.approvalId || ""),
+        toolName: String(item.toolName ?? "tool"),
+        summary: String(item.summary ?? ""),
+        risk: String(item.risk ?? "high"),
+        createdAt: String(item.createdAt ?? new Date().toISOString()),
+        status: String(item.status ?? "pending"),
+        sessionId: hs.sessionId,
+        cwd: hs.cwd
+      }));
     bySession.set(hs.sessionId, {
       sessionId: hs.sessionId,
       cwd: hs.cwd,
@@ -73,11 +82,13 @@ export async function getBackgroundTasksSnapshotOperation(ctx: {
   for (const runtime of ctx.runtimes.values()) {
     const localApprovals: BackgroundApprovalItem[] = (
       runtime.backend.getPendingApprovals?.() ?? []
-    ).map((item) => ({
-      ...item,
-      sessionId: runtime.sessionId,
-      cwd: runtime.cwd
-    }));
+    )
+      .filter((item) => !isAskUserInteraction(item))
+      .map((item) => ({
+        ...item,
+        sessionId: runtime.sessionId,
+        cwd: runtime.cwd
+      }));
 
     const existing = bySession.get(runtime.sessionId);
     if (existing) {
@@ -148,7 +159,9 @@ export async function getBackgroundTasksSnapshotOperation(ctx: {
   };
 }
 
-export async function resolveBackgroundApprovalOperation(
+export async function resolveBackgroundApprovalOperation<
+  D extends ApprovalDecision = ApprovalDecision
+>(
   ctx: {
     runtimes: Map<string, ManagedSessionRuntime>;
     resolveManagedHubConfig: () => { enabled: boolean; detachOnQuit: boolean };
@@ -156,12 +169,13 @@ export async function resolveBackgroundApprovalOperation(
     getOrCreateHubClient: () => HubDaemonClient;
   },
   approvalId: string,
-  decision: "approve" | "deny",
-  sessionId?: string
+  decision: D,
+  sessionId?: string,
+  responseValue?: string
 ): Promise<{
   ok: boolean;
   approvalId: string;
-  decision: "approve" | "deny";
+  decision: D;
   sessionId?: string;
 }> {
   const cleanId = String(approvalId ?? "").trim();
@@ -175,14 +189,18 @@ export async function resolveBackgroundApprovalOperation(
 
   for (const runtime of targetRuntimes) {
     const backend = runtime.backend as AgentBackend & {
-      resolveApprovalRemote?: (id: string, d: "approve" | "deny") => Promise<boolean>;
+      resolveApprovalRemote?: (
+        id: string,
+        d: ApprovalDecision,
+        rv?: string
+      ) => Promise<boolean>;
     };
     if (typeof backend.resolveApprovalRemote === "function") {
-      const ok = await backend.resolveApprovalRemote(cleanId, decision).catch(() => false);
+      const ok = await backend.resolveApprovalRemote(cleanId, decision, responseValue).catch(() => false);
       if (ok) {
         return { ok: true, approvalId: cleanId, decision, sessionId: runtime.sessionId };
       }
-    } else if (runtime.backend.resolveApprovalDialog?.(cleanId, decision)) {
+    } else if (runtime.backend.resolveApprovalDialog?.(cleanId, decision, responseValue)) {
       return { ok: true, approvalId: cleanId, decision, sessionId: runtime.sessionId };
     }
   }
@@ -195,7 +213,8 @@ export async function resolveBackgroundApprovalOperation(
         const res = await client.resolveApproval({
           approvalId: cleanId,
           decision,
-          ...(sessionId ? { sessionId } : {})
+          ...(sessionId ? { sessionId } : {}),
+          ...(responseValue !== undefined ? { responseValue } : {})
         });
         return {
           ok: Boolean(res.ok),

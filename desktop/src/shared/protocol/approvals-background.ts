@@ -20,6 +20,10 @@ export interface ApprovalItem {
   isEscalation?: boolean;
   rememberForSession?: boolean;
   sessionId?: string;
+  interactionKind?: "approval" | "ask_user";
+  dialogMethod?: "select" | "confirm" | "input" | "editor";
+  options?: string[];
+  placeholder?: string;
 }
 
 export interface SessionApprovalRuleItem {

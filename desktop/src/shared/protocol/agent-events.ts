@@ -3,7 +3,7 @@
  */
 
 import type { ApprovalDecision, ApprovalItem, ApprovalOutcome } from "./approvals-background.js";
-import type { ToolExecutionCard } from "./chat.js";
+import type { AskUserToolData, ToolExecutionCard } from "./chat.js";
 import type { SwarmBoardMessage, SwarmOverviewSnapshot } from "./swarm.js";
 import type { SessionTaskGraph } from "./todos.js";
 
@@ -14,7 +14,19 @@ export type AgentStreamEvent =
   | { sessionId: string; type: "thinking_delta"; messageId: string; delta: string; cursor?: number }
   | { sessionId: string; type: "tool_start"; messageId: string; tool: ToolExecutionCard; cursor?: number }
   | { sessionId: string; type: "tool_update"; messageId: string; toolId: string; output: string; cursor?: number }
-  | { sessionId: string; type: "tool_end"; messageId: string; toolId: string; status: "done" | "error" | "aborted"; output?: string; durationMs?: number; cursor?: number }
+  | {
+      sessionId: string;
+      type: "tool_end";
+      messageId: string;
+      toolId: string;
+      status: "done" | "error" | "aborted";
+      output?: string;
+      durationMs?: number;
+      diffAdded?: number;
+      diffRemoved?: number;
+      askUser?: AskUserToolData;
+      cursor?: number;
+    }
   | { sessionId: string; type: "message_end"; messageId: string; planPending?: boolean; expectingTools?: boolean; aborted?: boolean; cursor?: number }
   | { sessionId: string; type: "error"; message: string; cursor?: number }
   | { sessionId: string; type: "agent_end"; cursor?: number }

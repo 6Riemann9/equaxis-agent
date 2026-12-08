@@ -248,3 +248,76 @@ test("ManagedPiRpcClient.start 对不存在的 cwd 精准提示 Workspace direct
     }
   );
 });
+
+test("PiRpcAdapter 工具完成后新子回合 (turn_start) 0-token 假死快速按 ttftTimeoutMs 自动续跑", async (t) => {
+  let emitFn = null;
+  const promptCalls = [];
+  let abortCalls = 0;
+  const proc = { pid: 9992, exitCode: null, signalCode: null, stdin: { writable: true, destroyed: false, write() {} } };
+
+  const adapter = new PiRpcAdapter({
+    repoRoot,
+    ttftTimeoutMs: 55,
+    streamIdleTimeoutMs: 600,
+    loadPiModule: async () => ({
+      RpcClient: class {
+        process = proc;
+        onEvent(cb) {
+          emitFn = cb;
+          return () => { emitFn = null; };
+        }
+        getStderr() { return ""; }
+        async start() {}
+        async stop() {}
+        async getState() { return {}; }
+        async prompt(msg) {
+          promptCalls.push(msg);
+          queueMicrotask(() => {
+            emitFn?.({ type: "agent_start" });
+            emitFn?.({ type: "turn_start" });
+            emitFn?.({ type: "message_start", message: { role: "assistant" } });
+            if (promptCalls.length === 1) {
+              emitFn?.({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "running tool" } });
+              emitFn?.({ type: "tool_execution_start", toolCallId: "tc-adapter-sub", toolName: "bash", args: { command: "git status" } });
+              emitFn?.({ type: "tool_execution_end", toolCallId: "tc-adapter-sub", isError: false, result: { content: [{ type: "text", text: "clean" }] } });
+              emitFn?.({ type: "turn_end" });
+              emitFn?.({ type: "turn_start" });
+            } else {
+              emitFn?.({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "resumed ok" } });
+              emitFn?.({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+              emitFn?.({ type: "agent_end" });
+              emitFn?.({ type: "agent_settled" });
+            }
+          });
+          return "started";
+        }
+        async abort() {
+          abortCalls += 1;
+          emitFn?.({ type: "agent_end" });
+          emitFn?.({ type: "agent_settled" });
+        }
+      }
+    })
+  });
+
+  const events = [];
+  adapter.onEvent((e) => events.push(e));
+  t.after(() => adapter.stop());
+  await adapter.start({ sessionId: "subturn-ttft-adapter", cwd: process.cwd() });
+
+  const t0 = Date.now();
+  await adapter.prompt({ message: "run checks" });
+
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline && !events.some((e) => e.type === "text_delta" && e.delta === "resumed ok")) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const elapsed = Date.now() - t0;
+
+  assert.equal(abortCalls, 1);
+  assert.equal(promptCalls.length, 2);
+  assert.match(promptCalls[1], /Continue from the completed tool results above/);
+  assert.equal(elapsed < 450, true, `PiRpcAdapter 应在 ttftTimeoutMs 内自动续跑 (elapsed=${elapsed}ms)`);
+  assert.ok(events.some((e) => e.type === "system_notice" && e.level === "warn" && /stream_stalled/.test(e.message)));
+  assert.equal(events.some((e) => e.type === "error"), false);
+});

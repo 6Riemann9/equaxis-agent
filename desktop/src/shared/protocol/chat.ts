@@ -22,6 +22,15 @@ export interface ToolApprovalRecord {
   decision?: "approve" | "deny" | "approve_session";
 }
 
+/** Ask-User 主动询问工具问答记录 */
+export interface AskUserToolData {
+  question: string;
+  options: string[];
+  answer: string | null;
+  wasCustom?: boolean;
+  cancelled?: boolean;
+}
+
 export interface ToolExecutionCard {
   id: string;
   name: string;
@@ -31,6 +40,10 @@ export interface ToolExecutionCard {
   durationMs?: number;
   startedAt?: number;
   approval?: ToolApprovalRecord;
+  diffAdded?: number;
+  diffRemoved?: number;
+  filePath?: string;
+  askUser?: AskUserToolData;
 }
 
 export interface PromptImageAttachment {
@@ -41,13 +54,15 @@ export interface PromptImageAttachment {
 }
 
 export interface ChatMessageAttachment {
-  kind: "image" | "file" | "folder";
+  kind: "image" | "file" | "folder" | "quote";
   name: string;
   mimeType?: string;
   size?: number;
   previewUrl?: string;
   path?: string;
   referenceOnly?: boolean;
+  /** 引用片段完整正文（`kind === "quote"` 时使用） */
+  content?: string;
 }
 
 export interface ChatMessage {
@@ -71,5 +86,6 @@ export interface SideChatMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
+  quotedText?: string;
   timestamp: number;
 }

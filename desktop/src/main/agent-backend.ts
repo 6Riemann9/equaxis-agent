@@ -76,7 +76,7 @@ export interface AgentBackend {
   getStderr?(): string;
   onEvent(listener: (event: AgentStreamEvent) => void): () => void;
   onExit?(listener: (info: AgentBackendExitEvent) => void): () => void;
-  resolveApprovalDialog?(approvalId: string, decision: ApprovalDecision): boolean;
+  resolveApprovalDialog?(approvalId: string, decision: ApprovalDecision, responseValue?: string): boolean;
   getPendingApprovals?(): ApprovalItem[];
   listSessionApprovalRules?(): SessionApprovalRuleItem[];
   revokeSessionApprovalRule?(idOrSignature?: string): number | Promise<number>;

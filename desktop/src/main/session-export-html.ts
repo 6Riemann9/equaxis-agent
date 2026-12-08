@@ -200,14 +200,29 @@ function renderMessageHtml(msg: ChatMessage): string {
     ? `<div class="tools-list">${msg.tools.map(renderToolHtml).join("\n")}</div>`
     : "";
 
+  const quoteAttachments = Array.isArray(msg.attachments)
+    ? msg.attachments.filter((att) => att.kind === "quote" && att.content?.trim())
+    : [];
+  const otherAttachments = Array.isArray(msg.attachments)
+    ? msg.attachments.filter((att) => att.kind !== "quote")
+    : [];
+  const quoteHtml =
+    quoteAttachments.length > 0
+      ? quoteAttachments
+          .map(
+            (att) =>
+              `<div class="msg-body"><blockquote class="msg-quote">${escapeHtml(redact(att.content ?? "")).replace(/\r?\n/g, "<br />")}</blockquote></div>`
+          )
+          .join("\n")
+      : "";
   const bodyHtml = msg.text?.trim() ? `<div class="msg-body">${renderMarkdownBlocks(msg.text)}</div>` : "";
-  const attachHtml = Array.isArray(msg.attachments) && msg.attachments.length > 0
-    ? `<div class="attachments-list">${msg.attachments
+  const attachHtml = otherAttachments.length > 0
+    ? `<div class="attachments-list">${otherAttachments
         .map((att) => `<span class="meta-pill">${escapeHtml(redact(att.name))}</span>`)
         .join("")}</div>`
     : "";
 
-  return `<article class="msg msg-${role}"><header class="msg-head"><div class="msg-author"><span class="role-badge role-${role}">${roleLabel}</span>${modelHtml}</div>${timeHtml}</header>${thinkingHtml}${toolsHtml}${bodyHtml}${attachHtml}</article>`;
+  return `<article class="msg msg-${role}"><header class="msg-head"><div class="msg-author"><span class="role-badge role-${role}">${roleLabel}</span>${modelHtml}</div>${timeHtml}</header>${thinkingHtml}${toolsHtml}${quoteHtml}${bodyHtml}${attachHtml}</article>`;
 }
 
 const EXPORT_HTML_STYLES = `
