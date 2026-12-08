@@ -339,6 +339,14 @@ async function createRuntimeInternal(
     lastActiveAtMs: nowMs
   };
 
+  const settleRuntimeRun = () => {
+    if (runtime.runStartedAtMs) {
+      runtime.lastRunElapsedMs = Math.max(0, ctx.nowMs() - runtime.runStartedAtMs);
+    }
+    runtime.runStartedAtMs = null;
+    runtime.isRunning = false;
+  };
+
   runtime.unsubscribeEvents = backend.onEvent((ev) => {
     runtime.lastActiveAtMs = ctx.nowMs();
     if (ev.type === "status") {
@@ -346,10 +354,7 @@ async function createRuntimeInternal(
       if (nextRunning && !runtime.isRunning) {
         runtime.runStartedAtMs = ctx.nowMs();
       } else if (!nextRunning && runtime.isRunning) {
-        if (runtime.runStartedAtMs) {
-          runtime.lastRunElapsedMs = Math.max(0, ctx.nowMs() - runtime.runStartedAtMs);
-        }
-        runtime.runStartedAtMs = null;
+        settleRuntimeRun();
       }
       runtime.isRunning = nextRunning;
       if (!ev.isRunning && !runtime.sessionFile && backend.isAlive()) {
@@ -369,6 +374,11 @@ async function createRuntimeInternal(
             }
           })
           .catch(() => false);
+      }
+    } else if (ev.type === "agent_end") {
+      // agent_end 早于 agent_settled(status:false) 到达时同步收敛 runtime.isRunning，防止 sessionsList() 倒灌复活运行态并阻塞出队
+      if (runtime.isRunning) {
+        settleRuntimeRun();
       }
     } else if (ev.type === "message_start" && ev.modelLabel) {
       runtime.currentModelLabel = ev.modelLabel;

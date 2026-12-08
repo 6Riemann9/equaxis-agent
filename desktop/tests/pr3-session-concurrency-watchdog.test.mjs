@@ -89,7 +89,8 @@ async function loadPr3Bundles() {
               'export { extractProjectionMessagesWithEntryId, mapSessionMessagesToChat } from "./src/main/agent-bridge/message-mapper.ts";',
               'export { truncateEntriesByTimestamp } from "./src/main/agent-bridge/session-jsonl.ts";',
               'export { sessionsReadOperation } from "./src/main/agent-bridge/session-helpers.ts";',
-              'export { getPendingApprovalsOperation } from "./src/main/agent-bridge/prompt-runner.ts";'
+              'export { getPendingApprovalsOperation } from "./src/main/agent-bridge/prompt-runner.ts";',
+              'export { ensureRuntimeOperation } from "./src/main/agent-bridge/runtime-coordinator.ts";'
             ].join("\n"),
             resolveDir: desktopRoot,
             loader: "ts"
@@ -1260,4 +1261,156 @@ test("P1-20, P1-24, P3-11, P1-25, P1-26, P2-39..40: Watchdog/LRU/并发竞态/�
     globalThis.window = prevWin2;
     resetStoreState(useDesktopStore);
   }
+});
+
+test("AUDIT-10-04 主进程竞态: runtime-coordinator 在 agent_end 清零运行态且 PiRpcAdapter 不在 alreadyEnded 后补发 isRunning:true", async () => {
+  const { main } = await loadPr3Bundles();
+  const { PiRpcAdapter, ensureRuntimeOperation } = main;
+
+  // 1) runtime-coordinator: agent_end 到达即清零 runtime.isRunning 与 runStartedAtMs，同时 pendingRestart 等待 status(false) 再拆机
+  let nowCursor = 10_000;
+  let stopCalls = 0;
+  const listeners = new Set();
+  const emittedToBridge = [];
+  const fakeBackend = {
+    kind: "pi",
+    isAlive: () => true,
+    isRunning: () => false,
+    isPermissionModeSynced: () => true,
+    onEvent: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    onExit: () => () => {},
+    start: async () => {},
+    stop: async () => {
+      stopCalls += 1;
+    },
+    setMode: async () => true,
+    getState: async () => ({ sessionFile: "" })
+  };
+  const runtimes = new Map();
+  const ctx = {
+    repoRoot,
+    cliPathOverride: undefined,
+    runtimes,
+    startingRuntimes: new Map(),
+    stoppingRuntimes: new Map(),
+    inMemorySessions: new Map(),
+    sessionFiles: new Map(),
+    authorizedSessionPaths: new Set(),
+    sessionModels: new Map(),
+    sessionThinkingLevels: new Map(),
+    isSandboxed: () => false,
+    resolveManagedHubConfig: () => ({ enabled: false, detachOnQuit: false }),
+    getHubClientIfCreated: () => undefined,
+    hasHubClient: () => false,
+    getOrCreateHubClient: () => {
+      throw new Error("no hub client expected");
+    },
+    nowMs: () => nowCursor,
+    isSessionProtected: () => false,
+    maxActiveRuntimes: 10,
+    idleTtlMs: 0,
+    emit: (ev) => emittedToBridge.push(ev),
+    createBackendForSession: async () => fakeBackend
+  };
+  const runtime = await ensureRuntimeOperation(ctx, {
+    sessionId: "s-coord",
+    cwd: repoRoot,
+    backendKind: "pi",
+    permissionMode: "auto",
+    executionEnv: "local",
+    connectorPolicySignature: "",
+    connectorPoliciesJson: "{}",
+    projectEnvSignature: "",
+    projectEnv: {},
+    proxySignature: "",
+    proxyConfig: { mode: "system", proxyUrl: "", noProxy: "" },
+    browserConfigSignature: "",
+    browserConfigJson: "{}",
+    runtimeConfigSignature: ""
+  });
+  for (const fn of listeners) fn({ sessionId: "s-coord", type: "status", isRunning: true });
+  assert.equal(runtime.isRunning, true);
+  assert.equal(runtime.runStartedAtMs, 10_000);
+
+  nowCursor = 12_500;
+  runtime.pendingRestart = true;
+  for (const fn of listeners) fn({ sessionId: "s-coord", type: "agent_end" });
+  assert.equal(runtime.isRunning, false);
+  assert.equal(runtime.runStartedAtMs, null);
+  assert.equal(runtime.lastRunElapsedMs, 2_500);
+  assert.equal(stopCalls, 0, "pendingRestart 不得在 agent_end 过早停机，须等待 status(false)");
+
+  for (const fn of listeners) fn({ sessionId: "s-coord", type: "status", isRunning: false });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(stopCalls, 1);
+
+  // 2) PiRpcAdapter: rpc.prompt 返回前若已发生 agent_start + agent_end（agent_settled 延迟），绝不补发 status(isRunning: true)
+  let rpcInst = null;
+  let callNum = 0;
+  class FastEndRpc extends EventEmitter {
+    constructor() {
+      super();
+      rpcInst = this;
+    }
+    onEvent(fn) {
+      this.on("event", fn);
+      return () => this.off("event", fn);
+    }
+    onExit(fn) {
+      this.on("exit", fn);
+      return () => this.off("exit", fn);
+    }
+    isAlive() {
+      return true;
+    }
+    async start() {}
+    async stop() {}
+    async abort() {}
+    async setAutoCompaction() {}
+    async setAutoRetry() {}
+    async getState() {
+      return { isStreaming: false, pendingMessageCount: 0 };
+    }
+    async prompt() {
+      callNum += 1;
+      if (callNum === 1) {
+        this.emit("event", { type: "agent_start" });
+        this.emit("event", { type: "agent_end" });
+      }
+      return "started";
+    }
+  }
+  const adapter = new PiRpcAdapter({
+    loadPiModule: async () => ({ RpcClient: FastEndRpc })
+  });
+  const adapterEvs = [];
+  adapter.onEvent((ev) => adapterEvs.push(ev));
+  await adapter.start({ sessionId: "s-fast", cwd: repoRoot });
+  await adapter.prompt({ message: "fast-turn-1", permissionMode: "auto" });
+  const lastEndIdx = adapterEvs.findLastIndex((e) => e.type === "agent_end");
+  assert.ok(lastEndIdx >= 0);
+  const trailingStatusTrue = adapterEvs
+    .slice(lastEndIdx + 1)
+    .some((e) => e.type === "status" && e.isRunning === true);
+  assert.equal(trailingStatusTrue, false, "agent_end 已触发后 prompt 返回不得再补发 isRunning:true");
+
+  // 随后立即出队第二轮（Turn 1 仍未 settled），Turn 2 应正常发射 status(true) 且不被 Turn 1 延迟 agent_settled 误杀
+  const countBeforeTurn2 = adapterEvs.length;
+  await adapter.prompt({ message: "queued-turn-2", permissionMode: "auto" });
+  assert.equal(adapterEvs[countBeforeTurn2]?.type, "status");
+  assert.equal(adapterEvs[countBeforeTurn2]?.isRunning, true);
+  rpcInst.emit("event", { type: "agent_settled", aborted: false });
+  assert.equal(
+    adapterEvs.slice(countBeforeTurn2).some((e) => e.type === "status" && e.isRunning === false),
+    false
+  );
+  rpcInst.emit("event", { type: "agent_start" });
+  rpcInst.emit("event", { type: "agent_end" });
+  rpcInst.emit("event", { type: "agent_settled", aborted: false });
+  assert.equal(adapterEvs.at(-1)?.type, "status");
+  assert.equal(adapterEvs.at(-1)?.isRunning, false);
+  await adapter.stop();
 });

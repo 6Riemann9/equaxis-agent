@@ -740,6 +740,7 @@ export class PiRpcAdapter implements AgentBackend {
 
     this.lastPromptResponseSettledCounter = null;
     let startSeqBefore = this.streamState.agentStartCounter;
+    let endSeqBefore = this.streamState.agentEndCounter ?? 0;
     let settledSeqBefore = this.streamState.settledCounter;
     try {
       let disposition: string;
@@ -772,6 +773,7 @@ export class PiRpcAdapter implements AgentBackend {
             }
             this.lastPromptResponseSettledCounter = null;
             startSeqBefore = this.streamState.agentStartCounter;
+            endSeqBefore = this.streamState.agentEndCounter ?? 0;
             settledSeqBefore = this.streamState.settledCounter;
             disposition = await this.rpc.prompt(params.message, params.images, undefined);
             effectiveBehavior = undefined;
@@ -780,6 +782,7 @@ export class PiRpcAdapter implements AgentBackend {
         }
 
         const alreadyStarted = this.streamState.agentStartCounter > startSeqBefore;
+        const alreadyEnded = (this.streamState.agentEndCounter ?? 0) > endSeqBefore;
         const settledAtResponse = this.lastPromptResponseSettledCounter;
         const settledBeforeOrAtResponse =
           (settledAtResponse ?? this.streamState.settledCounter) > settledSeqBefore;
@@ -793,9 +796,12 @@ export class PiRpcAdapter implements AgentBackend {
           !alreadyStarted &&
           settledBeforeOrAtResponse &&
           !settledAfterResponse;
-        if (alreadySettled && !spuriousPriorSettle) {
+        if (
+          (alreadySettled || (alreadyEnded && (alreadyStarted || !effectiveBehavior))) &&
+          !spuriousPriorSettle
+        ) {
           this.stallWatchdog.endTurn();
-          if (!effectiveBehavior && !alreadyStarted) {
+          if (alreadySettled && !alreadyEnded && !effectiveBehavior && !alreadyStarted) {
             this.emit({ sessionId: this.sessionId, type: "status", isRunning: true });
             if (!this.streamState.isRunning) {
               this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
