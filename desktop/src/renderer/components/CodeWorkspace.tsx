@@ -489,7 +489,7 @@ export const CodeWorkspace: React.FC = () => {
                   try {
                     e.currentTarget.setPointerCapture(e.pointerId);
                   } catch {
-                    // 忽略不支持 pointer capture 的环境
+                    // catch-ok: 忽略不支持 pointer capture 的环境，不影响对比分屏拖拽交互
                   }
                   setResizeDrag({
                     kind: "compare",
@@ -605,7 +605,7 @@ export const CodeWorkspace: React.FC = () => {
               try {
                 e.currentTarget.setPointerCapture(e.pointerId);
               } catch {
-                // 忽略不支持 pointer capture 的环境
+                // catch-ok: 忽略不支持 pointer capture 的环境，不影响面板标题栏拖拽交互
               }
               setDockMenuPane(null);
               setPaneDrag({
@@ -883,7 +883,7 @@ export const CodeWorkspace: React.FC = () => {
             try {
               e.currentTarget.setPointerCapture(e.pointerId);
             } catch {
-              // 忽略不支持 pointer capture 的环境
+              // catch-ok: 忽略不支持 pointer capture 的环境，不影响分屏拖拽交互
             }
             setDockMenuPane(null);
             setResizeDrag({

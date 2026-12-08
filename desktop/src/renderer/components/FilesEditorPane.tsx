@@ -72,7 +72,7 @@ function writeFilesEditorPrefs(prefs: FilesEditorPrefs): void {
   try {
     localStorage.setItem(FILES_EDITOR_PREFS_STORAGE_KEY, JSON.stringify(prefs));
   } catch {
-    // 忽略存储配额受限异常
+    // catch-ok: 忽略 localStorage 存储配额或隐私模式受限异常，编辑器偏好仅保持内存生效
   }
 }
 

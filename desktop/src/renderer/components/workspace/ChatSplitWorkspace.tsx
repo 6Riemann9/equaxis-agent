@@ -179,7 +179,7 @@ export const ChatSplitWorkspace: React.FC = () => {
             try {
               e.currentTarget.setPointerCapture(e.pointerId);
             } catch {
-              // 忽略不支持 pointer capture 的环境
+              // catch-ok: 忽略不支持 pointer capture 的环境，不影响会话分屏拖拽交互
             }
             setPaneDrag({
               sourcePane: paneId,
@@ -275,7 +275,7 @@ export const ChatSplitWorkspace: React.FC = () => {
             try {
               e.currentTarget.setPointerCapture(e.pointerId);
             } catch {
-              // 忽略不支持 pointer capture 的环境
+              // catch-ok: 忽略不支持 pointer capture 的环境，不影响会话分屏拖拽交互
             }
             setResizeDrag({
               kind: "tree",

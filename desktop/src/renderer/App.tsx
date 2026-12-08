@@ -518,7 +518,7 @@ export const App: React.FC = () => {
             try {
               e.currentTarget.setPointerCapture(e.pointerId);
             } catch {
-              // 忽略不支持 pointer capture 的环境
+              // catch-ok: 忽略不支持 pointer capture 的环境，不影响侧边栏拖拽交互
             }
             setDraggingSidebar(true);
           }}
