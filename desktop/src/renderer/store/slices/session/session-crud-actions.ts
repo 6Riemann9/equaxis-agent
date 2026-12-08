@@ -811,6 +811,7 @@ export function createSessionCrudActions(deps: {
         { archived: nextArchived },
         (state) => {
           const leafPane = makeSessionPaneId(sessionId);
+          const isArchivingActive = state.activeSessionId === sessionId;
           let nextPaneLayout = state.paneLayout;
           let nextChatLayout = state.chatPaneLayout;
           if (nextArchived && state.paneLayout && containsPane(state.paneLayout, leafPane)) {
@@ -820,9 +821,15 @@ export function createSessionCrudActions(deps: {
           if (nextArchived && state.chatPaneLayout && containsPane(state.chatPaneLayout, leafPane)) {
             nextChatLayout = removeSplitLayoutPane(state.chatPaneLayout, leafPane);
           }
+          const shouldClearMax =
+            nextArchived && (state.maximizedPane === leafPane || (isArchivingActive && state.maximizedPane === "chat"));
+          const shouldClearChatMax =
+            nextArchived && (state.chatMaximizedPane === leafPane || (isArchivingActive && state.chatMaximizedPane === "chat"));
           return {
             splitSessionId:
               nextArchived && state.splitSessionId === sessionId ? null : state.splitSessionId,
+            ...(shouldClearMax ? { maximizedPane: null } : {}),
+            ...(shouldClearChatMax ? { chatMaximizedPane: null } : {}),
             ...(nextPaneLayout !== state.paneLayout
               ? { paneLayout: nextPaneLayout, openPanes: collectPanes(nextPaneLayout) }
               : {}),
@@ -982,6 +989,12 @@ export function createSessionCrudActions(deps: {
             ? state.projectDefaultModel ?? state.activeModel
             : state.activeModel,
           splitSessionId: state.splitSessionId === sessionId ? null : state.splitSessionId,
+          ...(state.maximizedPane === leafPane || (isRemovingActive && state.maximizedPane === "chat")
+            ? { maximizedPane: null }
+            : {}),
+          ...(state.chatMaximizedPane === leafPane || (isRemovingActive && state.chatMaximizedPane === "chat")
+            ? { chatMaximizedPane: null }
+            : {}),
           ...(nextPaneLayout !== state.paneLayout
             ? { paneLayout: nextPaneLayout, openPanes: collectPanes(nextPaneLayout) }
             : {}),

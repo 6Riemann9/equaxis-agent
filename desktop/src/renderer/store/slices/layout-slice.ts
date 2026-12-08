@@ -34,7 +34,10 @@ import {
   createDefaultLayout,
   extractSessionPaneId,
   insertPane,
+  makeSessionPaneId,
   movePane as moveSplitLayoutPane,
+  promoteSessionToPrimary,
+  pruneInvalidSessionPanes,
   removePane as removeSplitLayoutPane,
   resetPaneLayout as buildResetPaneLayout,
   setSplitRatio as updateSplitLayoutRatio,
@@ -71,7 +74,7 @@ function readInitialPaneLayout() {
   try {
     const raw = localStorage.getItem(PANE_LAYOUT_STORAGE_KEY);
     if (raw) {
-      return validateAndNormalizeLayout(JSON.parse(raw));
+      return validateAndNormalizeLayout(JSON.parse(raw), { stripSessionPanes: true });
     }
   } catch {
     // catch-ok: localStorage 不可用或布局 JSON 损坏时回退默认布局
@@ -354,6 +357,11 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
         nextLastActive[nextMode] = target.id;
         targetToLoad = target;
       }
+      const validIds = new Set(sessionList.filter((s) => !metaMap[s.id]?.archived).map((s) => s.id));
+      const nextChatPaneLayout =
+        sessionList.length > 0
+          ? pruneInvalidSessionPanes(state.chatPaneLayout, validIds)
+          : state.chatPaneLayout;
       return {
         topMode: nextMode,
         sidebarView: nextSidebarView,
@@ -363,6 +371,9 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
         activeSessionCwd: target ? target.cwd || state.cwd : state.cwd,
         splitSessionId: null,
         splitCompareSide: "right",
+        maximizedPane: null,
+        chatMaximizedPane: null,
+        ...(nextChatPaneLayout !== state.chatPaneLayout ? { chatPaneLayout: nextChatPaneLayout } : {}),
         ...navPatch
       };
     });
@@ -572,27 +583,60 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     closePane: (pane) => {
       const tabsToKill = pane === "terminal" ? [...get().terminalTabs] : [];
       const closedSessionId = extractSessionPaneId(pane);
+      let promotedSession: DesktopSessionInfo | null = null;
       set((state) => {
-        const nextLayout = removeSplitLayoutPane(state.paneLayout, pane);
+        const promoted =
+          pane === "chat"
+            ? promoteSessionToPrimary(state.paneLayout, "chat")
+            : { layout: removeSplitLayoutPane(state.paneLayout, pane), promotedSessionId: null };
+        const nextLayout = promoted.layout;
+        const promotedId = promoted.promotedSessionId;
         persistPaneLayout(nextLayout);
         const nextMinimized = state.minimizedPanes.filter((p) => p !== pane);
         if (nextMinimized.length !== state.minimizedPanes.length) {
           persistMinimizedPanes(nextMinimized);
         }
         const remainingSessionIds = collectOpenSessionIds(nextLayout);
+        const targetSession = promotedId
+          ? (state.sessions ?? []).find((s) => s.id === promotedId) ?? null
+          : null;
+        if (targetSession) {
+          promotedSession = targetSession;
+        }
+        const promotedLeaf = promotedId ? makeSessionPaneId(promotedId) : null;
+        const shouldClearMax =
+          state.maximizedPane === pane || (promotedLeaf !== null && state.maximizedPane === promotedLeaf);
         return {
           paneLayout: nextLayout,
           openPanes: collectPanes(nextLayout),
           minimizedPanes: nextMinimized,
-          maximizedPane: state.maximizedPane === pane ? null : state.maximizedPane,
-          ...(closedSessionId && state.splitSessionId === closedSessionId
-            ? { splitSessionId: remainingSessionIds[0] ?? null }
-            : {}),
+          maximizedPane: shouldClearMax ? null : state.maximizedPane,
+          ...(promotedId
+            ? {
+                activeSessionId: promotedId,
+                activeSessionPath: targetSession?.path ?? state.activeSessionPath,
+                activeSessionCwd: targetSession?.cwd || state.cwd,
+                lastActiveSessionByMode: {
+                  ...state.lastActiveSessionByMode,
+                  [state.topMode]: promotedId
+                },
+                ...(state.splitSessionId === promotedId
+                  ? { splitSessionId: remainingSessionIds[0] ?? null }
+                  : {})
+              }
+            : closedSessionId && state.splitSessionId === closedSessionId
+              ? { splitSessionId: remainingSessionIds[0] ?? null }
+              : {}),
           ...(pane === "terminal"
             ? { terminalTabs: [], activeTerminalTabId: null, terminalOpen: false }
             : {})
         };
       });
+      if (promotedSession && typeof get().selectSession === "function") {
+        void get()
+          .selectSession(promotedSession, { keepWorkspace: true })
+          .catch(() => undefined);
+      }
       if (tabsToKill.length > 0) {
         const api = getDesktopClient();
         for (const tab of tabsToKill) {
@@ -667,7 +711,10 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
 
     resetPaneLayout: () => {
       set((state) => {
-        const nextLayout = buildResetPaneLayout(state.openPanes);
+        const panesWithChat: WorkspacePaneId[] = state.openPanes.includes("chat")
+          ? state.openPanes
+          : ["chat", ...state.openPanes];
+        const nextLayout = buildResetPaneLayout(panesWithChat);
         persistPaneLayout(nextLayout);
         return {
           paneLayout: nextLayout,
@@ -693,17 +740,51 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
 
     closeChatPane: (pane) => {
       const closedSessionId = extractSessionPaneId(pane);
+      let promotedSession: DesktopSessionInfo | null = null;
       set((state) => {
-        const nextLayout = removeSplitLayoutPane(state.chatPaneLayout, pane);
+        const promoted =
+          pane === "chat"
+            ? promoteSessionToPrimary(state.chatPaneLayout, "chat")
+            : { layout: removeSplitLayoutPane(state.chatPaneLayout, pane), promotedSessionId: null };
+        const nextLayout = promoted.layout;
+        const promotedId = promoted.promotedSessionId;
         const remainingSessionIds = collectOpenSessionIds(nextLayout);
+        const targetSession = promotedId
+          ? (state.sessions ?? []).find((s) => s.id === promotedId) ?? null
+          : null;
+        if (targetSession) {
+          promotedSession = targetSession;
+        }
+        const promotedLeaf = promotedId ? makeSessionPaneId(promotedId) : null;
+        const shouldClearMax =
+          state.chatMaximizedPane === pane ||
+          (promotedLeaf !== null && state.chatMaximizedPane === promotedLeaf);
         return {
           chatPaneLayout: nextLayout,
-          chatMaximizedPane: state.chatMaximizedPane === pane ? null : state.chatMaximizedPane,
-          ...(closedSessionId && state.splitSessionId === closedSessionId
-            ? { splitSessionId: remainingSessionIds[0] ?? null }
-            : {})
+          chatMaximizedPane: shouldClearMax ? null : state.chatMaximizedPane,
+          ...(promotedId
+            ? {
+                activeSessionId: promotedId,
+                activeSessionPath: targetSession?.path ?? state.activeSessionPath,
+                activeSessionCwd: targetSession?.cwd || state.cwd,
+                lastActiveSessionByMode: {
+                  ...state.lastActiveSessionByMode,
+                  chat: promotedId
+                },
+                ...(state.splitSessionId === promotedId
+                  ? { splitSessionId: remainingSessionIds[0] ?? null }
+                  : {})
+              }
+            : closedSessionId && state.splitSessionId === closedSessionId
+              ? { splitSessionId: remainingSessionIds[0] ?? null }
+              : {})
         };
       });
+      if (promotedSession && typeof get().selectSession === "function") {
+        void get()
+          .selectSession(promotedSession, { keepWorkspace: true })
+          .catch(() => undefined);
+      }
     },
 
     setChatSplitRatio: (splitId, ratio) => {
@@ -741,8 +822,21 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
       if (!target) return false;
 
       const prevOpen = get().openPanes;
-      const nextLayout = validateAndNormalizeLayout(target.layout);
+      const sessions = get().sessions ?? [];
+      const metaMap = get().sessionMeta ?? {};
+      const validIds = new Set(sessions.filter((s) => !metaMap[s.id]?.archived).map((s) => s.id));
+      const normalized = validateAndNormalizeLayout(target.layout, {
+        stripSessionPanes: sessions.length === 0
+      });
+      const nextLayout =
+        sessions.length > 0 ? pruneInvalidSessionPanes(normalized, validIds) : normalized;
       const nextOpen = collectPanes(nextLayout);
+      const remainingSessionIds = collectOpenSessionIds(nextLayout);
+      const prevSplit = get().splitSessionId;
+      const nextSplit =
+        prevSplit && remainingSessionIds.includes(prevSplit)
+          ? prevSplit
+          : remainingSessionIds[0] ?? null;
       const nextMinimized = (target.minimizedPanes ?? []).filter(
         (p): p is SecondaryPaneId => !nextOpen.includes(p)
       );
@@ -769,6 +863,8 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
         openPanes: nextOpen,
         minimizedPanes: nextMinimized,
         maximizedPane: null,
+        chatMaximizedPane: null,
+        splitSessionId: nextSplit,
         activeLayoutPresetId: target.id,
         ...(tabsToKill.length > 0
           ? { terminalTabs: [], activeTerminalTabId: null, terminalOpen: false }

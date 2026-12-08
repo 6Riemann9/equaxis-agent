@@ -689,7 +689,7 @@ export const MiniPaneRail: React.FC<MiniPaneRailProps> = ({ latestSideHint = nul
     <div
       ref={overlayRef}
       data-testid="mini-pane-rail"
-      className="pointer-events-none absolute inset-0 z-30 overflow-hidden"
+      className={`pointer-events-none absolute inset-0 overflow-hidden ${miniDrag?.active ? "z-40" : "z-20"}`}
     >
       {renderRail("left", leftPanes, leftCollapseMap)}
       {renderRail("right", rightPanes, rightCollapseMap)}

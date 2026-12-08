@@ -9,7 +9,7 @@ import {
   type PaneDragState,
   type ResizeDragState
 } from "../../lib/pane-drop-target";
-import { clampRatio, extractSessionPaneId, type SplitLayoutNode } from "../../lib/split-layout";
+import { clampRatio, collectPanes, extractSessionPaneId, type SplitLayoutNode } from "../../lib/split-layout";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ChatThreadPane } from "../ChatThreadPane";
 import { NerdChatStreamIcon } from "../NerdIcons";
@@ -68,13 +68,20 @@ export const ChatSplitWorkspace: React.FC = () => {
       resizeDragRef.current = null;
       setResizeDrag(null);
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onUp();
+    };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", onUp);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onUp);
+      window.removeEventListener("keydown", onKeyDown);
     };
   }, [hasResize, setChatSplitRatio]);
 
@@ -101,17 +108,22 @@ export const ChatSplitWorkspace: React.FC = () => {
       }
       setPaneDrag(null);
     };
+    const onCancel = () => {
+      setPaneDrag(null);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPaneDrag(null);
+      if (e.key === "Escape") onCancel();
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [isPaneDragging, moveChatPane]);
@@ -164,6 +176,11 @@ export const ChatSplitWorkspace: React.FC = () => {
             if (e.button !== 0 || isMax) return;
             const target = e.target as HTMLElement | null;
             if (target?.closest("button, a, input, select")) return;
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // 忽略不支持 pointer capture 的环境
+            }
             setPaneDrag({
               sourcePane: paneId,
               startX: e.clientX,
@@ -255,6 +272,11 @@ export const ChatSplitWorkspace: React.FC = () => {
             const parentEl = e.currentTarget.parentElement;
             if (!parentEl || e.button !== 0) return;
             e.preventDefault();
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // 忽略不支持 pointer capture 的环境
+            }
             setResizeDrag({
               kind: "tree",
               splitId: node.id,
@@ -307,6 +329,23 @@ export const ChatSplitWorkspace: React.FC = () => {
     );
   };
 
+  const validMaximizedPane = useMemo(() => {
+    if (!chatMaximizedPane) return null;
+    if (!collectPanes(chatPaneLayout).includes(chatMaximizedPane)) return null;
+    const sid = extractSessionPaneId(chatMaximizedPane);
+    if (sid) {
+      const exists = sessions.some((s) => s.id === sid && !sessionMeta[s.id]?.archived);
+      if (!exists) return null;
+    }
+    return chatMaximizedPane;
+  }, [chatMaximizedPane, chatPaneLayout, sessions, sessionMeta]);
+
+  useEffect(() => {
+    if (chatMaximizedPane && !validMaximizedPane) {
+      setChatMaximizedPane(null);
+    }
+  }, [chatMaximizedPane, setChatMaximizedPane, validMaximizedPane]);
+
   return (
     <div
       ref={containerRef}
@@ -314,7 +353,7 @@ export const ChatSplitWorkspace: React.FC = () => {
       data-workspace-drop-root="true"
       className="relative flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-canvas)] p-1.5"
     >
-      {chatMaximizedPane ? renderLeaf(chatMaximizedPane) : renderNode(chatPaneLayout)}
+      {validMaximizedPane ? renderLeaf(validMaximizedPane) : renderNode(chatPaneLayout)}
       {dropTarget && (
         <div
           style={{

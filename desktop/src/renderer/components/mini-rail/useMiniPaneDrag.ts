@@ -142,11 +142,13 @@ export function useMiniPaneDrag(params: {
     window.addEventListener("pointermove", handleMove);
     window.addEventListener("pointerup", handleFinish);
     window.addEventListener("pointercancel", handleCancel);
+    window.addEventListener("blur", handleCancel);
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleFinish);
       window.removeEventListener("pointercancel", handleCancel);
+      window.removeEventListener("blur", handleCancel);
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, [isDraggingSession, overlayRef, minimizedPanesRef, setRailState]);
