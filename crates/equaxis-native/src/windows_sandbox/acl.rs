@@ -13,11 +13,32 @@ use super::ffi::{
     TRUSTEE_IS_UNKNOWN, WRITE_DAC, WRITE_OWNER,
 };
 use super::handles::{to_wide_z, AlignedSid, OwnedHandle};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::{Mutex, OnceLock};
+
+const DACL_LOCK_STRIPES: usize = 64;
+static DACL_STRIPES: OnceLock<Vec<Mutex<()>>> = OnceLock::new();
+static LOW_IL_REFCOUNTS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+
+fn dacl_stripe_lock(path: &Path) -> &'static Mutex<()> {
+    let stripes = DACL_STRIPES.get_or_init(|| (0..DACL_LOCK_STRIPES).map(|_| Mutex::new(())).collect());
+    let key = normalize_win_path_key(path);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    &stripes[(hash as usize) % DACL_LOCK_STRIPES]
+}
+
+fn low_il_refcounts() -> &'static Mutex<HashMap<String, usize>> {
+    LOW_IL_REFCOUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 const EXECUTABLE_EXTENSIONS: &[&str] = &["exe", "dll", "sys", "ocx", "pyd", "node", "com", "msi"];
 
@@ -194,6 +215,14 @@ pub(super) fn apply_low_mandatory_label(path: &Path) -> Result<bool, String> {
     if !meta.is_dir() && is_executable_path(path) {
         return Ok(false);
     }
+    let key = normalize_win_path_key(path);
+    let mut map = low_il_refcounts().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(count) = map.get_mut(&key) {
+        if *count > 0 {
+            *count += 1;
+            return Ok(true);
+        }
+    }
     let Some(handle) = open_non_reparse_security_handle(path, READ_CONTROL | WRITE_OWNER)? else {
         return Ok(false);
     };
@@ -209,7 +238,29 @@ pub(super) fn apply_low_mandatory_label(path: &Path) -> Result<bool, String> {
         sddl,
         LABEL_SECURITY_INFORMATION,
     )?;
+    map.insert(key, 1);
     Ok(true)
+}
+
+pub(super) fn release_low_mandatory_label(path: &Path, clear_on_zero: bool) -> bool {
+    let key = normalize_win_path_key(path);
+    let mut map = low_il_refcounts().lock().unwrap_or_else(|e| e.into_inner());
+    let should_clear = match map.get_mut(&key) {
+        Some(count) if *count > 1 => {
+            *count -= 1;
+            false
+        }
+        Some(_) => {
+            map.remove(&key);
+            true
+        }
+        None => false,
+    };
+    if should_clear && clear_on_zero {
+        clear_mandatory_label(path)
+    } else {
+        true
+    }
 }
 
 pub(super) fn clear_mandatory_label(path: &Path) -> bool {
@@ -251,6 +302,7 @@ pub(super) fn apply_ace_for_cap_sid(
 ) -> Result<(), String> {
     use super::ffi::SUB_CONTAINERS_AND_OBJECTS_INHERIT;
 
+    let _dacl_guard = dacl_stripe_lock(path).lock().unwrap_or_else(|e| e.into_inner());
     let is_dir = fs::symlink_metadata(path)
         .map(|m| m.is_dir())
         .unwrap_or(false);
@@ -416,6 +468,7 @@ pub(super) fn dacl_contains_sid(path: &Path, target_sid: *mut c_void) -> bool {
 }
 
 fn revoke_cap_sid_from_path(path: &Path, cap_sid: *mut c_void) -> bool {
+    let _dacl_guard = dacl_stripe_lock(path).lock().unwrap_or_else(|e| e.into_inner());
     let Ok(Some(handle)) = open_non_reparse_security_handle(path, READ_CONTROL | WRITE_DAC) else {
         return fs::symlink_metadata(path).is_err();
     };
@@ -542,13 +595,15 @@ impl AclCleanupGuard {
             return self.cleaned;
         }
         let mut all_ok = true;
-        for path in self.touched_paths.iter().rev() {
-            if !revoke_cap_sid_from_path(path, self.cap_sid.as_ptr()) {
+        let touched = std::mem::take(&mut self.touched_paths);
+        for path in touched.into_iter().rev() {
+            if !revoke_cap_sid_from_path(&path, self.cap_sid.as_ptr()) {
                 all_ok = false;
             }
         }
-        for path in self.labeled_paths.iter().rev() {
-            if !clear_mandatory_label(path) {
+        let labeled = std::mem::take(&mut self.labeled_paths);
+        for path in labeled.into_iter().rev() {
+            if !release_low_mandatory_label(&path, true) {
                 all_ok = false;
             }
         }
@@ -559,6 +614,13 @@ impl AclCleanupGuard {
 
 impl Drop for AclCleanupGuard {
     fn drop(&mut self) {
-        let _ = self.cleanup_now();
+        if self.cleanup_enabled {
+            let _ = self.cleanup_now();
+        } else {
+            let labeled = std::mem::take(&mut self.labeled_paths);
+            for path in labeled.into_iter().rev() {
+                let _ = release_low_mandatory_label(&path, false);
+            }
+        }
     }
 }

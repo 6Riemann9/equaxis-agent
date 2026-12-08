@@ -14,6 +14,9 @@ use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+const MAX_ACL_WALK_ENTRIES: usize = 32_768;
+const MAX_ACL_WALK_DEPTH: usize = 64;
+
 const SKIP_WALK_DIRS: &[&str] = &[
     "node_modules",
     ".git",
@@ -188,7 +191,12 @@ pub(super) fn apply_writable_and_protected_acls(
     }
     let mut visited_keys = HashSet::new();
     for root_str in &allow_roots {
-        let targets = collect_writable_targets(Path::new(root_str), &protected_keys, 1500, 6);
+        let targets = collect_writable_targets(
+            Path::new(root_str),
+            &protected_keys,
+            MAX_ACL_WALK_ENTRIES,
+            MAX_ACL_WALK_DEPTH,
+        );
         for p in targets {
             let key = normalize_win_path_key(&p);
             if !visited_keys.insert(key) {
@@ -214,10 +222,16 @@ pub(super) fn apply_writable_and_protected_acls(
 
     for protected in &params.protected_paths {
         let p = Path::new(protected);
-        if fs::symlink_metadata(p).is_ok() {
-            acl_guard.track(p);
-            apply_ace_for_cap_sid(p, acl_guard.cap_sid(), DENY_ACCESS, FILE_DENY_WRITE_RIGHTS)?;
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            continue;
         }
+        acl_guard.track(p);
+        apply_ace_for_cap_sid(p, acl_guard.cap_sid(), DENY_ACCESS, FILE_DENY_WRITE_RIGHTS)?;
     }
 
     Ok((protected_keys, visited_keys))
@@ -277,7 +291,12 @@ pub(super) fn apply_appcontainer_readonly_runtime_acls(
         if is_windows_system_or_root_path(ro_path) || !ro_path.exists() {
             continue;
         }
-        let targets = collect_writable_targets(ro_path, protected_keys, 1500, 6);
+        let targets = collect_writable_targets(
+            ro_path,
+            protected_keys,
+            MAX_ACL_WALK_ENTRIES,
+            MAX_ACL_WALK_DEPTH,
+        );
         for p in targets {
             let is_root = p == ro_path;
             grant_read_only_path_for_appcontainer(

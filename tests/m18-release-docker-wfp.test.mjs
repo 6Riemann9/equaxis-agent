@@ -25,6 +25,7 @@ import {
   probeSandboxEnvironments,
   resolveNetworkIsolationMetadata
 } from "#sandbox";
+import { expandProtectedPathsForWindows } from "../packages/sandbox/windows-sandbox.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -495,4 +496,49 @@ test("M18-6: windows-sandbox.mjs 与 probe.mjs 仅在提权且 WFP 规则活跃�
   });
   assert.equal(execNonElevatedSpoof.networkEnforcedByKernel, false);
   assert.equal(execNonElevatedSpoof.networkIsolationMode, "proxy-env");
+});
+
+test("expandProtectedPathsForWindows 跳过符号链接/junction 且保留普通受保护文件", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "eq-win-prot-"));
+  const realEnv = path.join(tmp, "real.env");
+  const symlinkEnv = path.join(tmp, ".env");
+  const regularKey = path.join(tmp, "app.key");
+  fs.writeFileSync(realEnv, "SECRET=1\n", "utf8");
+  fs.writeFileSync(regularKey, "KEY=2\n", "utf8");
+  let linkCreated = false;
+  try {
+    fs.symlinkSync(realEnv, symlinkEnv, "file");
+    linkCreated = true;
+  } catch {
+    // 若无文件 symlink 权限则尝试目录 junction
+  }
+  const juncDir = path.join(tmp, "secret-dir");
+  const juncPath = path.join(tmp, ".git");
+  fs.mkdirSync(juncDir, { recursive: true });
+  let juncCreated = false;
+  if (process.platform === "win32") {
+    try {
+      fs.symlinkSync(juncDir, juncPath, "junction");
+      juncCreated = true;
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    const out = expandProtectedPathsForWindows({
+      cwd: tmp,
+      projectRoot: tmp,
+      writablePaths: [tmp],
+      protectedPaths: [".env", ".git", "*.key"]
+    });
+    assert.ok(out.includes(path.resolve(regularKey)), "普通受保护文件应保留");
+    if (linkCreated) {
+      assert.equal(out.includes(path.resolve(symlinkEnv)), false, "symlink .env 必须跳过");
+    }
+    if (juncCreated) {
+      assert.equal(out.includes(path.resolve(juncPath)), false, "junction .git 必须跳过");
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
