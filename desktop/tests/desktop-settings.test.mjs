@@ -627,3 +627,42 @@ test("getUsageSummary 尊崇隔离 piAgentHomeDir、按 mtime 降序扫描超 12
   assert.equal(summary.byMode.code.totalTokens, 3250);
   assert.ok(Math.abs(summary.byMode.code.costUsd - 0.03) < 1e-9);
 });
+
+test("updateDesktopSettings 支持 browser.profileDir 传空串重置默认值及无 cwd 时查看/保存全局模型配置", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-browser-models-"));
+  const settingsFile = path.join(tempDir, "settings.json");
+  const wsDir = path.join(tempDir, "ws");
+  const customProfile = path.join(tempDir, "custom-browser-profile");
+  fs.mkdirSync(wsDir, { recursive: true });
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const defaultSettings = readDesktopSettings(settingsFile);
+  const withCustom = updateDesktopSettings(
+    { browser: { profileDir: customProfile } },
+    settingsFile
+  );
+  assert.equal(withCustom.browser.profileDir, path.resolve(customProfile));
+
+  const cleared = updateDesktopSettings({ browser: { profileDir: "" } }, settingsFile);
+  assert.equal(cleared.browser.profileDir, defaultSettings.browser.profileDir);
+
+  const homeDir = path.join(tempDir, "home");
+  fs.mkdirSync(homeDir, { recursive: true });
+  const rt = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: wsDir,
+    piAgentHomeDir: homeDir,
+    settingsFile,
+    autoStartScheduleRunner: false
+  });
+  t.after(async () => {
+    await rt.dispose();
+  });
+
+  const snap = await rt.invokeRpc("modelsConfigGet", { cwd: "" });
+  assert.ok(Array.isArray(snap.providers) && snap.providers.length > 0);
+  await assert.rejects(
+    () => rt.invokeRpc("modelsSlotUpdate", { cwd: "", slotId: "dream", clear: true }),
+    /Missing workspace cwd for project-scoped slot/i
+  );
+});

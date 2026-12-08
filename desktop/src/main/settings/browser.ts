@@ -132,21 +132,26 @@ export function sanitizeBrowserSettings(
   }
   if (typeof b.headless === "boolean") out.headless = b.headless;
   if (typeof b.persistProfile === "boolean") out.persistProfile = b.persistProfile;
-  if (typeof b.profileDir === "string" && b.profileDir.trim() && !b.profileDir.includes("\0")) {
-    const resolved = path.resolve(b.profileDir.trim().slice(0, 512));
-    const rootDir = path.parse(resolved).root;
-    const homeDir = path.resolve(os.homedir());
-    const sameAsRoot = resolved === rootDir;
-    const sameAsHome =
-      process.platform === "win32"
-        ? resolved.toLowerCase() === homeDir.toLowerCase()
-        : resolved === homeDir;
-    if (sameAsRoot || sameAsHome) {
-      if (strict) {
-        throw new Error(`Refusing unsafe browser.profileDir path: ${resolved}`);
-      }
+  if ("profileDir" in b && typeof b.profileDir === "string" && !b.profileDir.includes("\0")) {
+    const trimmedProfileDir = b.profileDir.trim().slice(0, 512);
+    if (!trimmedProfileDir) {
+      out.profileDir = defaultBrowserProfileDir();
     } else {
-      out.profileDir = resolved;
+      const resolved = path.resolve(trimmedProfileDir);
+      const rootDir = path.parse(resolved).root;
+      const homeDir = path.resolve(os.homedir());
+      const sameAsRoot = resolved === rootDir;
+      const sameAsHome =
+        process.platform === "win32"
+          ? resolved.toLowerCase() === homeDir.toLowerCase()
+          : resolved === homeDir;
+      if (sameAsRoot || sameAsHome) {
+        if (strict) {
+          throw new Error(`Refusing unsafe browser.profileDir path: ${resolved}`);
+        }
+      } else {
+        out.profileDir = resolved;
+      }
     }
   }
   if (typeof b.allowLocalhost === "boolean") out.allowLocalhost = b.allowLocalhost;

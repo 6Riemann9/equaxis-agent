@@ -324,6 +324,7 @@ export const zhSettings = {
 
   // BrowserTab
   "browserTab.clearedProfile": "已清理用户目录：{dir}",
+  "browserTab.cdpRequired": "CDP 模式下必须填写本地回环 CDP 端点 URL（如 http://127.0.0.1:9222）",
   "browserTab.sectionTitle": "浏览器模式与实时状态",
   "browserTab.sectionDesc": "为 Agent 提供真实 JS 渲染、DOM 交互、截图与 Console/Network 排查能力",
   "browserTab.testBtn": "检测环境",

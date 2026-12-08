@@ -326,6 +326,7 @@ export const enSettings = {
 
   // BrowserTab
   "browserTab.clearedProfile": "Cleared profile directory: {dir}",
+  "browserTab.cdpRequired": "CDP endpoint URL is required in CDP mode (e.g. http://127.0.0.1:9222)",
   "browserTab.sectionTitle": "Browser mode & live runtime",
   "browserTab.sectionDesc": "Give Agent real JS rendering, DOM interaction, screenshots, and Console/Network diagnostics",
   "browserTab.testBtn": "Test",
