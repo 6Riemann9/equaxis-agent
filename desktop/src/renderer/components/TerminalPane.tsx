@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
@@ -395,9 +396,9 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       termRef.current = null;
       fitRef.current = null;
     };
-    // Intentionally mount once per tab ID / surface mode
+    // Intentionally mount once per tab ID / surface mode / restartEpoch
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.id, compact]);
+  }, [tab.id, compact, tab.restartEpoch ?? 0]);
 
   // Sync theme, font family, font size and terminal options dynamically
   useEffect(() => {
@@ -719,15 +720,27 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
 
   const [prefs, setPrefs] = useState<TerminalPrefs>(() => readTerminalPrefs());
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [subMenu, setSubMenu] = useState<"cursor" | "scrollback" | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const menuPopoverRef = useRef<HTMLDivElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
   const clearHandlersRef = useRef<Record<string, () => void>>({});
 
   const t = useT(locale);
-  const activeTab = terminalTabs.find((t) => t.id === activeTerminalTabId) ?? null;
+  const activeTab = terminalTabs.find((t) => t.id === activeTerminalTabId) ?? terminalTabs[0] ?? null;
   const paneVisible = compact
     ? minimizedPanes.includes("terminal")
     : openPanes.includes("terminal") && (!maximizedPane || maximizedPane === "terminal");
+
+  useEffect(() => {
+    const liveIds = new Set(terminalTabs.map((item) => item.id));
+    for (const key of Object.keys(clearHandlersRef.current)) {
+      if (!liveIds.has(key)) {
+        delete clearHandlersRef.current[key];
+      }
+    }
+  }, [terminalTabs]);
 
   useEffect(() => {
     if (!menuOpen) {
@@ -735,7 +748,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
       return;
     }
     const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node | null;
+      if (
+        !menuRef.current?.contains(target) &&
+        !menuPopoverRef.current?.contains(target)
+      ) {
         setMenuOpen(false);
       }
     };
@@ -744,11 +761,24 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
         setMenuOpen(false);
       }
     };
+    const onResize = () => {
+      if (moreBtnRef.current) {
+        const rect = moreBtnRef.current.getBoundingClientRect();
+        const winW = window.innerWidth;
+        const winH = window.innerHeight;
+        setMenuPos({
+          top: Math.max(8, Math.min(rect.bottom + 6, winH - 220)),
+          left: Math.max(8, Math.min(rect.right - 224, winW - 232))
+        });
+      }
+    };
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
     };
   }, [menuOpen]);
 
@@ -894,9 +924,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
           </button>
 
           <button
+            ref={moreBtnRef}
             type="button"
             data-testid="terminal-more-menu-btn"
-            onClick={() => setMenuOpen((v) => !v)}
+            onClick={(e) => {
+              if (menuOpen) {
+                setMenuOpen(false);
+              } else {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const winW = typeof window !== "undefined" ? window.innerWidth : 1280;
+                const winH = typeof window !== "undefined" ? window.innerHeight : 800;
+                setMenuPos({
+                  top: Math.max(8, Math.min(rect.bottom + 6, winH - 220)),
+                  left: Math.max(8, Math.min(rect.right - 224, winW - 232))
+                });
+                setMenuOpen(true);
+              }
+            }}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             aria-label={t("a11y.terminalOptions")}
@@ -910,12 +954,22 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
             <MoreHorizontal className="h-3.5 w-3.5" />
           </button>
 
-          {menuOpen && (
+          {menuOpen && (() => {
+            const menuNode = (
             <div
+              ref={menuPopoverRef}
               role="menu"
               aria-label={t("vm.terminal.optionsAria")}
-              className="absolute right-0 top-full z-50 mt-1.5 w-56 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
-              style={{ boxShadow: "var(--shadow-popover)" }}
+              className={
+                menuPos && typeof document !== "undefined"
+                  ? "fixed z-[60] max-h-[calc(100vh-24px)] w-56 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
+                  : "absolute right-0 top-full z-[60] mt-1.5 max-h-[calc(100vh-80px)] w-56 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
+              }
+              style={
+                menuPos && typeof document !== "undefined"
+                  ? { top: menuPos.top, left: menuPos.left, boxShadow: "var(--shadow-popover)" }
+                  : { boxShadow: "var(--shadow-popover)" }
+              }
             >
               {/* Cursor style */}
               <button
@@ -1017,7 +1071,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
                 </div>
               )}
             </div>
-          )}
+            );
+            return typeof document !== "undefined" ? createPortal(menuNode, document.body) : menuNode;
+          })()}
         </div>
       </div>
 

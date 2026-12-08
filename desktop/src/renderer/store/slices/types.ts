@@ -82,6 +82,7 @@ export interface TerminalTabItem {
   status: "connecting" | "ready" | "exited";
   exitCode?: number | null;
   recentOutput: string;
+  restartEpoch?: number;
 }
 
 export type SecondaryPaneId = Exclude<BuiltinWorkspacePaneId, "chat">;
@@ -91,6 +92,7 @@ export const storeEpochs = {
   workspace: 0,
   gitRefresh: 0,
   fileTreeRefresh: 0,
+  fileOpen: 0,
   governanceRefresh: 0,
   sessionSelect: 0
 };
@@ -277,6 +279,7 @@ export interface WorkspaceSlice {
   editorDrafts: Record<string, string>;
   editorDirty: Record<string, boolean>;
   editorSaving: boolean;
+  editorLoadError: string | null;
 
   previewState: PreviewServerState | null;
   /** 从会话流展开到 Preview 窗格的 MCP App（ui://）沙箱资源 */

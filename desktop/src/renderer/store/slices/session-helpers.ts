@@ -10,13 +10,20 @@ export function emptyWorkspaceScopedCaches(): Partial<DesktopStoreState> {
     activeEditorPath: null,
     editorDrafts: {},
     editorDirty: {},
+    editorLoadError: null,
+    previewState: null,
+    activePreviewMcpApp: null,
     gitDiff: null,
     gitStatus: null,
     worktrees: [],
     fileTree: [],
     approvals: [],
     sessionApprovalRules: [],
-    reviewComments: []
+    reviewComments: [],
+    swarmsById: {},
+    activeSwarmId: null,
+    selectedWorkerDiff: null,
+    swarmError: null
   };
 }
 

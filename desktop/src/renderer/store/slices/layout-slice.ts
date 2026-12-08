@@ -112,7 +112,7 @@ function readInitialMinimizedPanes(openPanes: WorkspacePaneId[]): SecondaryPaneI
   }
 }
 
-function persistMinimizedPanes(panes: SecondaryPaneId[]): void {
+export function persistMinimizedPanes(panes: SecondaryPaneId[]): void {
   try {
     localStorage.setItem(MINIMIZED_PANES_STORAGE_KEY, JSON.stringify(panes));
   } catch {

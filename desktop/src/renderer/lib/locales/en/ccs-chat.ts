@@ -165,6 +165,8 @@ export const enCcsChat = {
   "ccs.files.emptyTitle": "Open files appear here",
   "ccs.files.emptyDesc": "Pick a file in the tree, or click a file path in the conversation.",
   "ccs.files.truncatedReadOnly": "Locked to read-only to prevent truncating file on disk",
+  "ccs.files.loadFailed": "Failed to read file",
+  "ccs.files.retry": "Retry",
 
   // MiniPaneRail & mini-rail/*
   "ccs.mini.sideChatIntro": "Isolated scratchpad (ephemeral):",
