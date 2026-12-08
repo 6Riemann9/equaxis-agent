@@ -44,6 +44,9 @@ export const zhCcsComposer = {
   "ccs.composer.compacting": "压缩中...",
   "ccs.composer.compactCmd": "压缩上下文 (/compact)",
   "ccs.composer.openInspectorTitle": "打开 Context 检查面板",
+  "ccs.composer.openContextBtn": "上下文",
+  "ccs.composer.readOnlyBadge": "只读",
+  "ccs.composer.sandboxOnlyBadge": "仅沙箱",
   "ccs.composer.contextRingAria": "查看上下文窗口占用",
   "ccs.composer.contextRingTitle": "上下文 {used} / {total} ({percent}%)",
   "ccs.composer.syncedIncludes": "已同步 {items}",
@@ -77,6 +80,7 @@ export const zhCcsComposer = {
   "ccs.voice.recognitionInterrupted": "语音识别中断",
   "ccs.voice.recordingError": "音频录制发生错误",
   "ccs.voice.noSpeechDetected": "未识别到有效语音内容",
+  "ccs.voice.transcribeFailed": "语音转写失败，请检查语音配置后重试",
   "ccs.voice.settingsBtn": "语音设置",
   "ccs.voice.customLangLabel": "自定义语言代码…",
   "ccs.voice.customLangDesc": "手动填写 BCP-47 / ISO 代码",
@@ -98,6 +102,7 @@ export const zhCcsComposer = {
   "ccs.att.unsupportedBinary": "不支持二进制或未知格式文件: {name}",
   "ccs.att.skippedBinary": "跳过疑似二进制文件: {name}",
   "ccs.att.readFileFailed": "读取文件 {name} 失败",
+  "ccs.att.folderDropUnsupported": "无法解析拖入的文件夹 {name}，请点击 [+] → 添加文件夹",
 
   // Swarm
   "ccs.swarm.otherCluster": "其他",

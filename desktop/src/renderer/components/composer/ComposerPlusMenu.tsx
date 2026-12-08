@@ -27,19 +27,46 @@ const BUILTIN_CONNECTOR_ITEMS = [
   { id: "web-crawler", labelZh: "SSRF 防护爬虫", labelEn: "Web crawler", defaultAllowed: true }
 ] as const;
 
-export interface ComposerPlusMenuProps {
+export interface ComposerPlusButtonProps {
   isOpen: boolean;
   onToggle: () => void;
+}
+
+/** 左侧 [+] 触发按钮（置于输入卡片内部，避免裁切关联弹层） */
+export const ComposerPlusButton: React.FC<ComposerPlusButtonProps> = ({ isOpen, onToggle }) => {
+  const locale = useDesktopStore((s) => s.locale);
+  const t = useT(locale);
+  return (
+    <button
+      type="button"
+      data-testid="composer-plus-btn"
+      onClick={onToggle}
+      aria-label={t("a11y.composerPlusMenu")}
+      title={t("a11y.composerPlusMenu")}
+      aria-expanded={isOpen}
+      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors ${
+        isOpen
+          ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      }`}
+    >
+      <Plus className="h-4 w-4" />
+    </button>
+  );
+};
+
+export interface ComposerPlusMenuProps {
+  isOpen: boolean;
   onClose: () => void;
   onPickFiles: () => void;
   onAddFolderPath: (rawPath: string) => void;
   onTriggerSlash: () => void;
+  onToggle?: () => void;
 }
 
-/** 左侧 [+] 多功能菜单（附件、文件夹、斜杠命令、连接器二级菜单与插件） */
+/** 左侧 [+] 多功能菜单弹层（渲染在 overflow-hidden 输入卡片外部，确保主菜单与 Connectors 二级菜单完整可见） */
 export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
   isOpen,
-  onToggle,
   onClose,
   onPickFiles,
   onAddFolderPath,
@@ -197,29 +224,13 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
     }
   };
 
-  return (
-    <div className="relative shrink-0">
-      <button
-        type="button"
-        data-testid="composer-plus-btn"
-        onClick={onToggle}
-        aria-label={t("a11y.composerPlusMenu")}
-        title={t("a11y.composerPlusMenu")}
-        aria-expanded={isOpen}
-        className={`flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
-          isOpen
-            ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        }`}
-      >
-        <Plus className="h-4 w-4" />
-      </button>
+  if (!isOpen) return null;
 
-      {isOpen && (
+  return (
         <div
           data-testid="composer-plus-menu"
           role="menu"
-          className="eq-modal-enter absolute bottom-full left-0 z-50 mb-2 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] text-[var(--text-primary)]"
+          className="eq-modal-enter absolute bottom-full left-0 z-50 mb-2 w-60 max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] text-[var(--text-primary)]"
           style={{ boxShadow: "var(--shadow-popover)" }}
         >
           <button
@@ -341,7 +352,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
                   className="eq-modal-enter rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12px] @[540px]:w-64"
                   style={{ boxShadow: "var(--shadow-popover)" }}
                 >
-                  <div className="max-h-72 space-y-1 overflow-y-auto">
+                  <div className="max-h-[min(18rem,calc(100vh-10rem))] space-y-1 overflow-y-auto">
                     <div className="px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                       MCP Servers
                     </div>
@@ -443,7 +454,5 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
             <span>{t("ccs.composer.addPlugins")}</span>
           </button>
         </div>
-      )}
-    </div>
   );
 };

@@ -538,3 +538,67 @@ test("mention attachments deduplicate, enforce independent cap, pop mixed tokens
   assert.equal(afterPop2[afterPop2.length - 1].kind, "mention");
   assert.equal(afterPop2[afterPop2.length - 1].path, "README.md");
 });
+
+test("inline tokens do not block quote/folder capacity and folder drops are routed safely", async () => {
+  const m = await loadComposerAttachments();
+  const pills = [
+    ...["swarm", "plan", "learn", "compact", "btw"].map((n) => m.createCommandAttachment(n)),
+    ...["README.md", "src/a.ts", "src/b.ts", "src/c.ts"].map((p) => m.createMentionAttachment(p))
+  ].filter(Boolean);
+  assert.equal(pills.length, 9);
+  assert.equal(m.countRealAttachments(pills), 0);
+
+  // 即使已有 9 个行内胶囊，仍可正常追加 quote 与 folder，直至真实附件达上限 8 个
+  const withQuote = m.appendQuoteAttachment(pills, "selected lines from assistant");
+  assert.equal(withQuote.length, 10);
+  assert.equal(withQuote[withQuote.length - 1].kind, "quote");
+
+  const folderPaths = Array.from({ length: 8 }, (_, idx) => `/repo/dir-${idx}`);
+  const folderRes = m.appendFolderAttachments(withQuote, folderPaths, "zh");
+  assert.equal(folderRes.added.length, 7);
+  assert.equal(folderRes.errors.length, 1);
+
+  // 真实附件满 8 个后，appendQuoteAttachment 应被阻止
+  assert.equal(m.appendQuoteAttachment(folderRes.next, "overflow quote").length, folderRes.next.length);
+
+  // DataTransfer 拖入文件夹条目应转为 folder 附件而非抛 readFileFailed
+  const droppedFolderEntry = {
+    kind: "file",
+    webkitGetAsEntry: () => ({ isDirectory: true }),
+    getAsFile: () => Object.assign(new File([], "docs"), { path: "D:\\repo\\docs" })
+  };
+  const droppedTextEntry = {
+    kind: "file",
+    webkitGetAsEntry: () => ({ isDirectory: false }),
+    getAsFile: () => new File(["hello"], "note.txt", { type: "text/plain" })
+  };
+  const dropRes = await m.ingestDroppedDataTransfer(
+    { items: [droppedFolderEntry, droppedTextEntry], files: [] },
+    pills,
+    "zh"
+  );
+  assert.deepEqual(dropRes.errors, []);
+  assert.equal(dropRes.added.length, 2);
+  assert.equal(dropRes.added[0].kind, "folder");
+  assert.equal(dropRes.added[0].path, "D:\\repo\\docs");
+  assert.equal(dropRes.added[1].kind, "file");
+  assert.equal(dropRes.added[1].name, "note.txt");
+
+  // 无本地路径的拖入文件夹应给出明确中文提示而非 readFileFailed
+  const noPathDrop = await m.ingestDroppedDataTransfer(
+    {
+      items: [
+        {
+          kind: "file",
+          webkitGetAsEntry: () => ({ isDirectory: true }),
+          getAsFile: () => new File([], "orphan-dir")
+        }
+      ],
+      files: []
+    },
+    [],
+    "zh"
+  );
+  assert.equal(noPathDrop.added.length, 0);
+  assert.ok(noPathDrop.errors[0].includes("orphan-dir"));
+});

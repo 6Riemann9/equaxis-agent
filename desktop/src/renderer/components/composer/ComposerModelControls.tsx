@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronRight, Search, WifiOff } from "lucide-react";
 import {
   ALL_THINKING_LEVELS,
@@ -41,11 +41,46 @@ export const ComposerModelMenu: React.FC<{
   const t = useT(locale);
   const [query, setQuery] = useState("");
   const isOffline = networkProfile === "offline";
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [menuBounds, setMenuBounds] = useState<{ maxHeight?: number; placeBelow?: boolean }>({});
 
   useEffect(() => {
     if (!open) {
       setQuery("");
+      setMenuBounds({});
     }
+  }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const updateBounds = () => {
+      const el = menuRef.current;
+      const anchor = el?.parentElement;
+      if (!el || !anchor) return;
+      const anchorRect = anchor.getBoundingClientRect();
+      let clipTop = 8;
+      let clipBottom = window.innerHeight - 8;
+      let ancestor = anchor.parentElement;
+      while (ancestor) {
+        const style = window.getComputedStyle(ancestor);
+        if (/(hidden|auto|scroll|clip)/.test(`${style.overflow} ${style.overflowY}`)) {
+          const rect = ancestor.getBoundingClientRect();
+          clipTop = Math.max(clipTop, rect.top + 8);
+          clipBottom = Math.min(clipBottom, rect.bottom - 8);
+        }
+        ancestor = ancestor.parentElement;
+      }
+      const spaceAbove = Math.max(140, Math.floor(anchorRect.top - clipTop));
+      const spaceBelow = Math.max(140, Math.floor(clipBottom - anchorRect.bottom - 40));
+      const placeBelow = spaceAbove < 300 && spaceBelow > spaceAbove + 60;
+      setMenuBounds({
+        placeBelow,
+        maxHeight: placeBelow ? spaceBelow : spaceAbove
+      });
+    };
+    updateBounds();
+    window.addEventListener("resize", updateBounds);
+    return () => window.removeEventListener("resize", updateBounds);
   }, [open]);
 
   const displayModels = useMemo(() => {
@@ -118,9 +153,15 @@ export const ComposerModelMenu: React.FC<{
 
   return (
     <div
+      ref={menuRef}
       data-testid="composer-model-menu"
-      className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-80 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5"
-      style={{ boxShadow: "var(--shadow-popover)" }}
+      className={`eq-modal-enter absolute right-0 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 ${
+        menuBounds.placeBelow ? "top-full mt-10" : "bottom-full mb-2"
+      }`}
+      style={{
+        boxShadow: "var(--shadow-popover)",
+        ...(menuBounds.maxHeight ? { maxHeight: `${menuBounds.maxHeight}px` } : {})
+      }}
     >
       <div className="mb-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2.5">
         <div className="mb-2 flex items-center justify-between gap-2">

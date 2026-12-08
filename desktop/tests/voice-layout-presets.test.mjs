@@ -551,7 +551,11 @@ test("voice-stt: 安全校验、拒绝明文密钥、SSRF 防护、音频限制�
   );
   assert.equal(
     voiceDictation.appendDictationTranscript("请帮我排查", "构建失败原因"),
-    "请帮我排查 构建失败原因"
+    "请帮我排查构建失败原因"
+  );
+  assert.equal(
+    voiceDictation.appendDictationTranscript("Check build", "logs now"),
+    "Check build logs now"
   );
   assert.equal(voiceDictation.appendDictationTranscript("   ", "hello"), "hello");
   const encodedB64 = voiceDictation.arrayBufferToBase64(new Uint8Array([1, 2, 3, 4]).buffer);

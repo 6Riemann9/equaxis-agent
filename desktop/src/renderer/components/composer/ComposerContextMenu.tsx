@@ -38,12 +38,13 @@ export function getContextRingMetrics(contextUsage: SessionContextUsage) {
 /** 上下文窗口占用详情与压缩操作弹层 */
 export const ComposerContextPopover: React.FC<{
   open: boolean;
+  sessionId?: string;
   mode: "code" | "chat";
   contextUsage: SessionContextUsage;
   hasMessages: boolean;
   isRunning: boolean;
   onClose: () => void;
-}> = ({ open, mode, contextUsage, hasMessages, isRunning, onClose }) => {
+}> = ({ open, sessionId, mode, contextUsage, hasMessages, isRunning, onClose }) => {
   const locale = useDesktopStore((s) => s.locale);
   const compactSession = useDesktopStore((s) => s.compactSession);
   const openPane = useDesktopStore((s) => s.openPane);
@@ -57,7 +58,7 @@ export const ComposerContextPopover: React.FC<{
   return (
     <div
       data-testid="composer-context-popover"
-      className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[12px] text-[var(--text-primary)]"
+      className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[12px] text-[var(--text-primary)]"
       style={{ boxShadow: "var(--shadow-popover)" }}
     >
       <div className="flex items-center justify-between">
@@ -110,7 +111,7 @@ export const ComposerContextPopover: React.FC<{
           onClick={async () => {
             setCompacting(true);
             try {
-              await compactSession();
+              await compactSession(sessionId);
             } finally {
               setCompacting(false);
               onClose();
@@ -135,7 +136,7 @@ export const ComposerContextPopover: React.FC<{
             className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Layers className="h-3.5 w-3.5" />
-            <span>Context</span>
+            <span>{t("ccs.composer.openContextBtn")}</span>
           </button>
         )}
       </div>

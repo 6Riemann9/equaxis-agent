@@ -46,6 +46,9 @@ export const enCcsComposer = {
   "ccs.composer.compacting": "Compacting...",
   "ccs.composer.compactCmd": "Compact (/compact)",
   "ccs.composer.openInspectorTitle": "Open Context inspector",
+  "ccs.composer.openContextBtn": "Context",
+  "ccs.composer.readOnlyBadge": "READ-ONLY",
+  "ccs.composer.sandboxOnlyBadge": "SANDBOX ONLY",
   "ccs.composer.contextRingAria": "View context window usage",
   "ccs.composer.contextRingTitle": "Context {used} / {total} ({percent}%)",
   "ccs.composer.syncedIncludes": "Synced {items}",
@@ -79,6 +82,7 @@ export const enCcsComposer = {
   "ccs.voice.recognitionInterrupted": "Speech recognition interrupted",
   "ccs.voice.recordingError": "Audio recording error",
   "ccs.voice.noSpeechDetected": "No speech detected in recording",
+  "ccs.voice.transcribeFailed": "Voice transcription failed; check STT settings and try again",
   "ccs.voice.settingsBtn": "Voice Settings",
   "ccs.voice.customLangLabel": "Custom language code…",
   "ccs.voice.customLangDesc": "Enter BCP-47 / ISO code manually",
@@ -100,6 +104,7 @@ export const enCcsComposer = {
   "ccs.att.unsupportedBinary": "Unsupported binary or unknown file: {name}",
   "ccs.att.skippedBinary": "Skipped binary-looking file: {name}",
   "ccs.att.readFileFailed": "Failed to read file {name}",
+  "ccs.att.folderDropUnsupported": "Could not resolve dropped folder {name}; use + → Add folder",
 
   // Swarm
   "ccs.swarm.otherCluster": "Other",

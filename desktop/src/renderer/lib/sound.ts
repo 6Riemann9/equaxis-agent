@@ -40,6 +40,20 @@ function scheduleTone(
   osc.stop(startAt + durationSec + 0.02);
 }
 
+function playPresetTones(ctx: AudioContext, preset: NotificationSoundPreset): boolean {
+  const now = ctx.currentTime;
+  if (preset === "bell") {
+    scheduleTone(ctx, now, 783.99, 0.32, 0.08, "sine");
+    scheduleTone(ctx, now + 0.01, 1174.66, 0.28, 0.04, "triangle");
+    scheduleTone(ctx, now + 0.14, 1046.5, 0.36, 0.075, "sine");
+    return true;
+  }
+  // subtle
+  scheduleTone(ctx, now, 587.33, 0.14, 0.055, "sine");
+  scheduleTone(ctx, now + 0.085, 880.0, 0.2, 0.05, "sine");
+  return true;
+}
+
 /**
  * 通过 Web Audio API 合成桌面提示音，无外部音频资源依赖。
  */
@@ -48,17 +62,16 @@ export function playNotificationSound(preset: NotificationSoundPreset): boolean 
   try {
     const ctx = getAudioContext();
     if (!ctx) return false;
-    const now = ctx.currentTime;
-    if (preset === "bell") {
-      scheduleTone(ctx, now, 783.99, 0.32, 0.08, "sine");
-      scheduleTone(ctx, now + 0.01, 1174.66, 0.28, 0.04, "triangle");
-      scheduleTone(ctx, now + 0.14, 1046.5, 0.36, 0.075, "sine");
+    if (ctx.state === "suspended") {
+      void ctx
+        .resume()
+        .then(() => {
+          playPresetTones(ctx, preset);
+        })
+        .catch(() => undefined);
       return true;
     }
-    // subtle
-    scheduleTone(ctx, now, 587.33, 0.14, 0.055, "sine");
-    scheduleTone(ctx, now + 0.085, 880.0, 0.2, 0.05, "sine");
-    return true;
+    return playPresetTones(ctx, preset);
   } catch {
     return false;
   }

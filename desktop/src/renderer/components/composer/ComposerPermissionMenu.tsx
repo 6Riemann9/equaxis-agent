@@ -64,7 +64,7 @@ export const ComposerPermissionMenu: React.FC<{
   return (
     <div
       data-testid="composer-perm-menu"
-      className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-[340px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
+      className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
       style={{ boxShadow: "var(--shadow-popover)" }}
     >
       <div className="mb-1.5 flex items-center justify-between px-2 py-1">
@@ -121,12 +121,12 @@ export const ComposerPermissionMenu: React.FC<{
                   <div className="flex items-center gap-1">
                     {meta.readOnly && (
                       <span className="rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-warn)]">
-                        READ-ONLY
+                        {t("ccs.composer.readOnlyBadge")}
                       </span>
                     )}
                     {meta.requiresSandbox && (
                       <span className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-danger)]">
-                        SANDBOX ONLY
+                        {t("ccs.composer.sandboxOnlyBadge")}
                       </span>
                     )}
                     {selected && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
@@ -152,14 +152,17 @@ export const ComposerPermissionButton: React.FC<{
 }> = ({ onToggle }) => {
   const locale = useDesktopStore((s) => s.locale);
   const permissionMode = useDesktopStore((s) => s.permissionMode);
+  const settings = useDesktopStore((s) => s.settings);
   const t = useT(locale);
+  const shortcutHint =
+    formatShortcutForDisplay(settings.shortcuts.cyclePermissionMode) || t("shiftTabHint");
 
   return (
     <button
       type="button"
       data-testid="composer-perm-btn"
       onClick={onToggle}
-      title={`${t("permissionMode")} (${t("shiftTabHint")})`}
+      title={`${t("permissionMode")} (${shortcutHint})`}
       className={`inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-[12px] font-medium transition-colors ${
         permissionMode === "plan"
           ? "text-[var(--status-warn)] hover:bg-[var(--status-warn-soft)]"
