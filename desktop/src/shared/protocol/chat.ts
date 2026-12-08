@@ -75,6 +75,10 @@ export interface ChatMessage {
   tools?: ToolExecutionCard[];
   reviewComments?: InlineReviewComment[];
   attachments?: ChatMessageAttachment[];
+  /** 发送时附带的图片编码载荷（供重发或编辑回放保留原图） */
+  images?: PromptImageAttachment[];
+  /** 发送时前导控制/附件指令块（供重发或编辑回放保留斜杠命令与附件上下文） */
+  promptPrefix?: string;
   planPending?: boolean;
   aborted?: boolean;
   timestamp: number;

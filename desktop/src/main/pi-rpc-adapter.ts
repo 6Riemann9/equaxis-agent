@@ -138,7 +138,9 @@ export class PiRpcAdapter implements AgentBackend {
     lastAssistantMessageId: null,
     currentModelLabel: undefined,
     agentStartCounter: 0,
+    agentEndCounter: 0,
     settledCounter: 0,
+    awaitingNextTurnStart: false,
     turnInProgress: false,
     interruptingForSteer: false
   };
@@ -235,6 +237,7 @@ export class PiRpcAdapter implements AgentBackend {
     this.stallWatchdog.endTurn();
     this.streamState.isRunning = false;
     this.streamState.turnInProgress = false;
+    this.streamState.awaitingNextTurnStart = false;
     this.streamState.currentMessageId = null;
     this.streamState.interruptingForSteer = false;
     this.activeTools.clear();
@@ -782,9 +785,11 @@ export class PiRpcAdapter implements AgentBackend {
           (settledAtResponse ?? this.streamState.settledCounter) > settledSeqBefore;
         const settledAfterResponse =
           settledAtResponse !== null && this.streamState.settledCounter > settledAtResponse;
+        const priorTurnEndedUnsettled =
+          (this.streamState.agentEndCounter ?? 0) > settledSeqBefore;
         const spuriousPriorSettle =
           disposition === "started" &&
-          Boolean(effectiveBehavior) &&
+          (Boolean(effectiveBehavior) || priorTurnEndedUnsettled) &&
           !alreadyStarted &&
           settledBeforeOrAtResponse &&
           !settledAfterResponse;
@@ -797,6 +802,14 @@ export class PiRpcAdapter implements AgentBackend {
             }
           }
         } else {
+          if (
+            disposition === "started" &&
+            !alreadyStarted &&
+            priorTurnEndedUnsettled &&
+            !alreadySettled
+          ) {
+            this.streamState.awaitingNextTurnStart = true;
+          }
           this.streamState.isRunning = true;
           if (!this.stallWatchdog.isActive()) {
             this.stallWatchdog.startTurn();
@@ -1002,7 +1015,7 @@ export class PiRpcAdapter implements AgentBackend {
   }
 
   getPendingApprovals(): ApprovalItem[] {
-    return getPendingApprovalsList(this.pendingApprovalDialogs);
+    return getPendingApprovalsList(this.pendingApprovalDialogs, this.sessionId);
   }
 
   listSessionApprovalRules(): SessionApprovalRuleItem[] {

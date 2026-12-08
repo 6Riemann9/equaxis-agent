@@ -5,6 +5,7 @@ import {
 } from "../../shared/approval-notice.js";
 import type {
   ChatMessage,
+  ChatMessageAttachment,
   PromptImageAttachment,
   ToolExecutionCard
 } from "../../shared/protocol.js";
@@ -20,7 +21,47 @@ import {
   extractToolFilePath,
   extractWriteAddedLines
 } from "./tool-card-meta.js";
-import { parsePersistedUserMessage } from "../../shared/prompt-instruction.js";
+import {
+  extractReplayPromptPrefix,
+  parsePersistedUserMessage
+} from "../../shared/prompt-instruction.js";
+
+export interface SessionProjectionWithEntries {
+  entries?: Array<{
+    sourceEntry?: { id?: string };
+    messages?: Array<Record<string, any>>;
+  }>;
+  messages: Array<Record<string, any>>;
+  thinkingLevel?: string;
+  model?: { provider: string; modelId: string } | null;
+}
+
+/**
+ * 从 `SessionManager.buildSessionProjection()` 提取消息并注入对应的 `sourceEntry.id` 作为 `entryId`。
+ */
+export function extractProjectionMessagesWithEntryId(
+  projection: SessionProjectionWithEntries
+): Array<Record<string, any>> {
+  if (Array.isArray(projection?.entries) && projection.entries.length > 0) {
+    const result: Array<Record<string, any>> = [];
+    for (const projected of projection.entries) {
+      const entryId =
+        typeof projected?.sourceEntry?.id === "string" && projected.sourceEntry.id
+          ? projected.sourceEntry.id
+          : undefined;
+      const msgs = Array.isArray(projected?.messages) ? projected.messages : [];
+      for (const msg of msgs) {
+        if (entryId && msg && typeof msg === "object") {
+          result.push({ ...msg, entryId });
+        } else if (msg) {
+          result.push(msg);
+        }
+      }
+    }
+    return result;
+  }
+  return Array.isArray(projection?.messages) ? projection.messages : [];
+}
 
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const MAX_PROMPT_IMAGES = 8;
@@ -113,18 +154,47 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
 
   rawMessages.forEach((msg, idx) => {
     const role = String(msg?.role ?? "");
-    const timestamp = typeof msg?.timestamp === "number" ? msg.timestamp : Date.now();
-    const id = `hist_${idx}_${timestamp}`;
+    const timestamp =
+      typeof msg?.timestamp === "number" && Number.isFinite(msg.timestamp)
+        ? msg.timestamp
+        : typeof msg?.timestamp === "string" && Number.isFinite(Date.parse(msg.timestamp))
+          ? Date.parse(msg.timestamp)
+          : 0;
     const entryId = typeof msg?.entryId === "string" && msg.entryId ? msg.entryId : undefined;
+    const id = entryId ? `hist_${entryId}` : `hist_${idx}_${timestamp}`;
 
     if (role === "user") {
-      const parsed = parsePersistedUserMessage(extractTextFromContent(msg.content));
+      const rawText = extractTextFromContent(msg.content);
+      const parsed = parsePersistedUserMessage(rawText);
+      const replayPrefix = extractReplayPromptPrefix(rawText);
+      const contentArr = Array.isArray(msg.content) ? msg.content : [];
+      const images: PromptImageAttachment[] = [];
+      const mergedAttachments: ChatMessageAttachment[] = [...parsed.attachments];
+      contentArr.forEach((block: unknown) => {
+        if (!block || typeof block !== "object") return;
+        const rec = block as Record<string, any>;
+        if (rec.type === "image" && typeof rec.data === "string" && rec.data) {
+          const mimeType = typeof rec.mimeType === "string" && rec.mimeType ? rec.mimeType : "image/png";
+          const ext = mimeType.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
+          const imgName = `image-${images.length + 1}.${ext}`;
+          images.push({ type: "image", data: rec.data, mimeType, name: imgName });
+          mergedAttachments.push({
+            kind: "image",
+            name: imgName,
+            mimeType,
+            previewUrl: `data:${mimeType};base64,${rec.data}`,
+            ...(typeof rec.path === "string" ? { path: rec.path } : {})
+          });
+        }
+      });
       result.push({
         id,
         ...(entryId ? { entryId } : {}),
         role: "user",
         text: parsed.text,
-        ...(parsed.attachments.length > 0 ? { attachments: parsed.attachments } : {}),
+        ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
+        ...(images.length > 0 ? { images } : {}),
+        ...(replayPrefix ? { promptPrefix: replayPrefix } : {}),
         timestamp
       });
       return;

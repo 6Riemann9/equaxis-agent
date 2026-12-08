@@ -8,6 +8,11 @@ import type {
 } from "../../shared/protocol.js";
 import { isSameFsPath } from "../../shared/path-utils.js";
 import {
+  extractProjectionMessagesWithEntryId,
+  mapSessionMessagesToChat,
+  type SessionProjectionWithEntries
+} from "./message-mapper.js";
+import {
   getPiSessionsRootDir,
   isSameOrInsidePath,
   resolveExistingOrNearestReal
@@ -70,16 +75,6 @@ export interface SessionRewindForkContext {
     permissionMode?: PermissionMode;
   }) => Promise<SessionDetailPayload>;
   onSessionFileChanged?: (sessionPath: string) => Promise<void> | void;
-}
-
-export interface SessionProjectionWithEntries {
-  entries?: Array<{
-    sourceEntry?: Record<string, any>;
-    messages?: Array<Record<string, any>>;
-  }>;
-  messages: Array<Record<string, any>>;
-  thinkingLevel: string;
-  model: { provider: string; modelId: string } | null;
 }
 
 export interface ReadRangeCacheEntry {
@@ -232,32 +227,7 @@ export function repairParentChain(entries: SessionEntryRecord[]): SessionEntryRe
   return repaired;
 }
 
-/**
- * 从 `SessionManager.buildSessionProjection()` 提取消息并注入对应的 `sourceEntry.id` 作为 `entryId`。
- */
-export function extractProjectionMessagesWithEntryId(
-  projection: SessionProjectionWithEntries
-): Array<Record<string, any>> {
-  if (Array.isArray(projection?.entries) && projection.entries.length > 0) {
-    const result: Array<Record<string, any>> = [];
-    for (const projected of projection.entries) {
-      const entryId =
-        typeof projected?.sourceEntry?.id === "string" && projected.sourceEntry.id
-          ? projected.sourceEntry.id
-          : undefined;
-      const msgs = Array.isArray(projected?.messages) ? projected.messages : [];
-      for (const msg of msgs) {
-        if (entryId && msg && typeof msg === "object") {
-          result.push({ ...msg, entryId });
-        } else if (msg) {
-          result.push(msg);
-        }
-      }
-    }
-    return result;
-  }
-  return Array.isArray(projection?.messages) ? projection.messages : [];
-}
+export { extractProjectionMessagesWithEntryId, type SessionProjectionWithEntries };
 
 /**
  * 按目标消息索引截断条目序列：保留该条目及之前所有条目，
@@ -316,6 +286,8 @@ export function truncateEntriesByTimestamp(
 ): SessionEntryRecord[] {
   const kept: SessionEntryRecord[] = [];
   const activeToolCallIds = new Set<string>();
+  let lastKeptMessageIdx = -1;
+  let truncatedByCutoff = false;
 
   for (const entry of entries) {
     if (entry.type === "message") {
@@ -325,16 +297,19 @@ export function truncateEntriesByTimestamp(
           typeof entry.message?.toolCallId === "string" ? entry.message.toolCallId : "";
         if (callId ? activeToolCallIds.has(callId) : activeToolCallIds.size > 0) {
           kept.push(entry);
+          lastKeptMessageIdx = kept.length - 1;
         }
         continue;
       }
 
       const ts = extractEntryTimestampMs(entry);
       if (ts !== null && ts > cutoffMs) {
+        truncatedByCutoff = true;
         break;
       }
 
       kept.push(entry);
+      lastKeptMessageIdx = kept.length - 1;
       activeToolCallIds.clear();
       if (role === "assistant" && Array.isArray(entry.message?.content)) {
         for (const block of entry.message.content) {
@@ -352,7 +327,17 @@ export function truncateEntriesByTimestamp(
       continue;
     }
 
+    // compaction / model_change / thinking_level_change 等非消息条目同样按截断时间戳清理未来残留
+    const ts = extractEntryTimestampMs(entry);
+    if (ts !== null && ts > cutoffMs) {
+      truncatedByCutoff = true;
+      break;
+    }
     kept.push(entry);
+  }
+
+  if (truncatedByCutoff && lastKeptMessageIdx >= 0 && lastKeptMessageIdx < kept.length - 1) {
+    return kept.slice(0, lastKeptMessageIdx + 1);
   }
 
   return kept;

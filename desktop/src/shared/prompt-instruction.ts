@@ -174,6 +174,23 @@ export function parsePersistedUserMessage(rawText: string): {
 }
 
 /**
+ * 从持久化用户消息原文中提取可重放的前导指令/附件上下文块（含命令指令、引用、文件夹与文件附件），
+ * 排除会由 agentSend 动态重新注入的偏好设定与 Plan 模式控制块。
+ */
+export function extractReplayPromptPrefix(rawText: string): string {
+  if (typeof rawText !== "string" || !rawText) return "";
+  const REPLAY_BLOCK_RE =
+    /<equaxis_command_instruction\b[^>]*>[\s\S]*?<\/equaxis_command_instruction>|<equaxis_quote>[\s\S]*?<\/equaxis_quote>|<attached_folder\s+path="[^"]*"\s*\/>|<attached_file\s+[^>]*?\/>|<attached_file\s+[^>]*>[\s\S]*?<\/attached_file>/gi;
+  const blocks: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = REPLAY_BLOCK_RE.exec(rawText)) !== null) {
+    const chunk = match[0].trim();
+    if (chunk) blocks.push(chunk);
+  }
+  return blocks.join("\n\n");
+}
+
+/**
  * 从兼容旧版的前导 Markdown blockquote (`> ...`) 文本中拆出结构化引文与正文，
  * 仅在首行明确以 `>` 开头且包含非空引文时触发，避免误伤正文中出现的比较符。
  */
