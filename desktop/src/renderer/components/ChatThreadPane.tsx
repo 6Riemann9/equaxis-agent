@@ -1,11 +1,10 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { AlertCircle, ArrowDown, Lock, Pin, X } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { useIsSessionAborting } from "../lib/abort-state";
 import { formatApprovalSystemNoticeText } from "../lib/approval-display";
 import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
-import { appendQuoteAttachment } from "../lib/composer-attachments";
 import { wrapPromptInstruction } from "@shared/prompt-instruction";
 import {
   buildMessageIndexToDisplayIndex,
@@ -16,8 +15,6 @@ import {
 import { translate, useT } from "../lib/i18n";
 import {
   canPauseAutoFollowOnUpwardWheel,
-  computeDistanceFromBottom,
-  computeNextAutoFollowState,
   isNearBottom
 } from "../lib/scroll-follow";
 import { useDayPeriod } from "../lib/useDayPeriod";
@@ -48,10 +45,9 @@ import {
   SharedToolCard
 } from "./chat/ChatMessageShared";
 import { ChatSelectionPopover } from "./chat/ChatSelectionPopover";
-import {
-  computeAnchoredScrollTop,
-  LoadOlderMessagesBanner
-} from "./chat/LoadOlderMessagesBanner";
+import { LoadOlderMessagesBanner } from "./chat/LoadOlderMessagesBanner";
+import { useChatPlanActions } from "./chat/useChatPlanActions";
+import { useChatScrollFollow } from "./chat/useChatScrollFollow";
 import {
   isSwarmToolName,
   SwarmMessageActionBanner,
@@ -689,145 +685,30 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     }
   });
 
-  useEffect(() => clearProgrammaticScrollTimer, [clearProgrammaticScrollTimer]);
-
   useEffect(() => {
-    outerStickRef.current = true;
-    outerProgrammaticRef.current = false;
-    clearProgrammaticScrollTimer();
-    pendingAnchorRef.current = null;
     setEditingMessageId(null);
-    setStickToBottom(true);
-    setScrollBottomTick((n) => n + 1);
   }, [targetSessionId]);
 
-  useLayoutEffect(() => {
-    const pending = pendingAnchorRef.current;
-    const el = scrollParentRef.current;
-    if (!pending || !el) return;
-
-    const firstChanged = displayItems[0]?.id !== pending.firstMsgId;
-    const heightIncreased = el.scrollHeight > pending.scrollHeight;
-    if (!firstChanged && !heightIncreased) return;
-
-    let nextScrollTop = computeAnchoredScrollTop(
-      pending.scrollHeight,
-      el.scrollHeight,
-      pending.scrollTop
-    );
-
-    if (
-      firstChanged &&
-      pending.firstMsgId &&
-      (displayItems.length <= (pending.prevLength ?? 0) || !heightIncreased)
-    ) {
-      const anchorIndex = displayItems.findIndex((m) => m.id === pending.firstMsgId);
-      if (anchorIndex > 0) {
-        const anchorEntry = virtualizer.getOffsetForIndex(anchorIndex, "start");
-        const firstEntry = virtualizer.getOffsetForIndex(0, "start");
-        if (anchorEntry && firstEntry) {
-          const prependedDelta = Math.max(0, anchorEntry[0] - firstEntry[0]);
-          nextScrollTop = Math.max(nextScrollTop, pending.scrollTop + prependedDelta);
-        }
-      }
-    }
-
-    if (Math.abs(nextScrollTop - el.scrollTop) > 0.5) {
-      markProgrammaticScroll();
-      el.scrollTop = nextScrollTop;
-    }
-    outerLastScrollTopRef.current = el.scrollTop;
-    pendingAnchorRef.current = null;
-  }, [displayItems, virtualizer, markProgrammaticScroll]);
-
-  useEffect(() => {
-    if (!outerStickRef.current || displayItems.length === 0) return;
-    const raf = window.requestAnimationFrame(() => {
-      const el = scrollParentRef.current;
-      if (!el || !outerStickRef.current) return;
-      const vItems = virtualizer.getVirtualItems();
-      const lastRendered = vItems.some((item) => item.index === displayItems.length - 1);
-      if (lastRendered) {
-        const dist = computeDistanceFromBottom(el);
-        if (dist > 2) {
-          const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
-          if (Math.abs(targetTop - el.scrollTop) > 0.5) {
-            markProgrammaticScroll();
-            el.scrollTop = targetTop;
-            outerLastScrollTopRef.current = el.scrollTop;
-          }
-        }
-      } else {
-        markProgrammaticScroll();
-        virtualizer.scrollToIndex(displayItems.length - 1, { align: "end" });
-      }
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [displayItems, scrollBottomTick, virtualizer, markProgrammaticScroll]);
-
-  // 内容折叠回缩到可视底部阈值内时自动恢复吸底状态，隐藏多余的「回到底部」悬浮按钮
-  useEffect(() => {
-    if (outerStickRef.current || windowMeta?.hasMoreAfter) return;
-    const raf = window.requestAnimationFrame(() => {
-      const el = scrollParentRef.current;
-      if (!el || outerStickRef.current) return;
-      if (isNearBottom(el, 48)) {
-        outerStickRef.current = true;
-        setStickToBottom(true);
-      }
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [totalVirtualSize, displayItems.length, windowMeta?.hasMoreAfter]);
-
-  const handleLoadOlder = useCallback(async () => {
-    if (!targetSessionId || !hasMoreBefore || loadingOlder) return;
-    const el = scrollParentRef.current;
-    if (el) {
-      pendingAnchorRef.current = {
-        scrollHeight: el.scrollHeight,
-        scrollTop: el.scrollTop,
-        firstMsgId: displayItems[0]?.id,
-        prevLength: displayItems.length
-      };
-    }
-    outerStickRef.current = false;
-    setStickToBottom(false);
-    const res = await loadOlderMessages(targetSessionId);
-    if (res.loaded === 0 && pendingAnchorRef.current) {
-      pendingAnchorRef.current = null;
-    }
-  }, [targetSessionId, hasMoreBefore, loadingOlder, displayItems, loadOlderMessages]);
-
-  const handleScroll = () => {
-    const el = scrollParentRef.current;
-    if (!el) return;
-    const wasProgrammatic = outerProgrammaticRef.current;
-    const nextFollow = computeNextAutoFollowState({
-      scrollHeight: el.scrollHeight,
-      scrollTop: el.scrollTop,
-      clientHeight: el.clientHeight,
-      currentFollow: outerStickRef.current,
-      prevScrollTop: outerLastScrollTopRef.current,
-      thresholdPx: 48,
-      isProgrammatic: wasProgrammatic
-    });
-    outerProgrammaticRef.current = false;
-    clearProgrammaticScrollTimer();
-    outerLastScrollTopRef.current = el.scrollTop;
-    if (nextFollow !== outerStickRef.current) {
-      outerStickRef.current = nextFollow;
-      setStickToBottom(nextFollow);
-    }
-    if (
-      !wasProgrammatic &&
-      el.scrollTop <= 32 &&
-      !outerStickRef.current &&
-      hasMoreBefore &&
-      !loadingOlder
-    ) {
-      void handleLoadOlder();
-    }
-  };
+  const { handleLoadOlder, handleScroll } = useChatScrollFollow({
+    targetSessionId,
+    displayItems,
+    totalVirtualSize,
+    hasMoreBefore,
+    loadingOlder,
+    hasMoreAfter: Boolean(windowMeta?.hasMoreAfter),
+    scrollParentRef,
+    virtualizer,
+    loadOlderMessages,
+    outerStickRef,
+    outerProgrammaticRef,
+    outerLastScrollTopRef,
+    pendingAnchorRef,
+    scrollBottomTick,
+    setStickToBottom,
+    setScrollBottomTick,
+    clearProgrammaticScrollTimer,
+    markProgrammaticScroll
+  });
 
   const handleOuterWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (e.deltaY < 0) {
@@ -884,74 +765,19 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     virtualizer
   ]);
 
-  const handleExecuteAuto = useCallback(async () => {
-    const st = useDesktopStore.getState();
-    await st.setPermissionMode("auto");
-    await st.sendPrompt(
-      st.locale === "zh"
-        ? "请按照以上确认的计划，在 Auto 模式下开始执行。"
-        : "Proceed with executing the confirmed plan under Auto mode.",
-      undefined,
-      draftTargetArg ? { targetSessionId: draftTargetArg } : undefined
-    );
-  }, [draftTargetArg]);
-
-  const handleExecuteStep = useCallback(async () => {
-    const st = useDesktopStore.getState();
-    await st.setPermissionMode("default");
-    await st.sendPrompt(
-      st.locale === "zh"
-        ? "请按照以上计划开始执行，关键变更前逐步请求确认。"
-        : "Proceed step-by-step under Default approval mode.",
-      undefined,
-      draftTargetArg ? { targetSessionId: draftTargetArg } : undefined
-    );
-  }, [draftTargetArg]);
-
-  const handleExecuteSwarm = useCallback(async () => {
-    const st = useDesktopStore.getState();
-    st.setTopMode("code");
-    st.openPane("swarm");
-    await st.setPermissionMode("acceptEdits");
-    await st.sendPrompt(
-      st.locale === "zh"
-        ? "请将以上已确认的计划拆分为互不冲突的任务，使用 Equaxis Swarm（`swarm` / `post_message` / `swarm_wait`）拉起多智能体并行协同执行；代码写者 Worker 请强制使用 `workspace: \"worktree\"` 隔离并在完成后通知审阅与合并。"
-        : "Execute the confirmed plan concurrently using Equaxis Swarm (`swarm` / `post_message` / `swarm_wait`): decompose into non-overlapping tasks, isolate code writers with `workspace: \"worktree\"`, and notify when ready for diff review and merge.",
-      undefined,
-      draftTargetArg ? { targetSessionId: draftTargetArg } : undefined
-    );
-  }, [draftTargetArg]);
-
-  const handleQuoteSelection = useCallback(
-    (selectedText: string) => {
-      if (!selectedText.trim()) return;
-      setComposerAttachments((prev) => appendQuoteAttachment(prev, selectedText), draftTargetArg);
-      window.requestAnimationFrame(() => {
-        composerTextareaRef.current?.focus();
-      });
-    },
-    [setComposerAttachments, draftTargetArg]
-  );
-
-  const handlePlanFromSelection = useCallback(
-    async (selectedText: string) => {
-      await setPermissionMode("plan");
-      if (selectedText.trim()) {
-        setComposerAttachments((prev) => appendQuoteAttachment(prev, selectedText), draftTargetArg);
-        window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
-      }
-    },
-    [setPermissionMode, setComposerAttachments, draftTargetArg]
-  );
-
-  const handleRefinePlan = useCallback(() => {
-    const st = useDesktopStore.getState();
-    st.setComposerDraft(
-      st.locale === "zh" ? "关于以上计划的修改意见：\n" : "Plan refinement feedback:\n",
-      draftTargetArg
-    );
-    composerTextareaRef.current?.focus();
-  }, [draftTargetArg]);
+  const {
+    handleExecuteAuto,
+    handleExecuteStep,
+    handleExecuteSwarm,
+    handleQuoteSelection,
+    handlePlanFromSelection,
+    handleRefinePlan
+  } = useChatPlanActions({
+    draftTargetArg,
+    composerTextareaRef,
+    setPermissionMode,
+    setComposerAttachments
+  });
 
   const splitTitle = targetSession
     ? sessionMeta[targetSession.id]?.customName ||
