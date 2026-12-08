@@ -530,29 +530,25 @@ export function createBackendTurnWatchdog({
     idleTimeoutMs,
     onTtftStall: async () => {
       const lastPrompt = getLastPromptParams();
-      const canRetry = !hasRetried() && Boolean(lastPrompt) && startOpts.autoRetryOnTtftStall !== false;
+      const isSubTurn = Boolean(hasTurnTools());
+      // 工具完成后的子回合（isSubTurn）绝不向持久 JSONL 注入伪造 `"Continue from..."` 用户消息污染上下文
+      const canRetry =
+        !isSubTurn &&
+        !hasRetried() &&
+        Boolean(lastPrompt) &&
+        startOpts.autoRetryOnTtftStall !== false;
       await sendRpc({ type: "abort" }, 3000).catch(() => null);
       if (canRetry) {
         markRetried();
-        const isSubTurn = Boolean(hasTurnTools());
         onForceIdle({ clearTools: false, emitStatus: false });
         emit({
           sessionId,
           type: "system_notice",
           level: "warn",
-          message: isSubTurn
-            ? `[stream_stalled] 上游模型在工具完成后 ${ttftTimeoutMs}ms 内未返回首字，正在中止并自动续跑`
-            : `[stream_stalled] 首字输出超时 (${ttftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
+          message: `[stream_stalled] 首字输出超时 (${ttftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
         });
         try {
-          const retryPayload = isSubTurn
-            ? {
-                message:
-                  "Continue from the completed tool results above without repeating already-executed tool calls.",
-                __stallRetry: true
-              }
-            : { ...lastPrompt, __stallRetry: true };
-          await retryPrompt(retryPayload);
+          await retryPrompt({ ...lastPrompt, __stallRetry: true });
           return;
         } catch (retryErr) {
           emit({
@@ -562,7 +558,13 @@ export function createBackendTurnWatchdog({
           });
         }
       } else {
-        emit({ sessionId, type: "error", message: `stream_stalled: 0-token TTFT timeout (${ttftTimeoutMs}ms)` });
+        emit({
+          sessionId,
+          type: "error",
+          message: isSubTurn
+            ? `stream_stalled: 0-token TTFT timeout after tool calls (${ttftTimeoutMs}ms)`
+            : `stream_stalled: 0-token TTFT timeout (${ttftTimeoutMs}ms)`
+        });
       }
       onForceIdle({ clearTools: true, emitStatus: true });
     },

@@ -79,6 +79,7 @@ export function createDefaultPiRpcSessionBackend({
   let lastAssistantMessageId = null;
   let currentModelLabel;
   let thinkingLevel;
+  let pendingThinkingEvent = null;
   let abortRequested = false;
   let stallWatchdog = null;
   let lastPromptParams = null;
@@ -468,6 +469,16 @@ export function createDefaultPiRpcSessionBackend({
       return;
     }
 
+    if (type === "thinking_level_changed") {
+      const nextLevel = typeof raw.level === "string" ? raw.level.trim() : "";
+      if (nextLevel) {
+        thinkingLevel = nextLevel;
+        pendingThinkingEvent = nextLevel;
+        emit({ sessionId, type: "thinking_level_changed", level: nextLevel });
+      }
+      return;
+    }
+
     if (type === "message_start") {
       const msg = raw.message;
       if (msg?.role === "assistant") {
@@ -692,6 +703,7 @@ export function createDefaultPiRpcSessionBackend({
       lastAssistantMessageId = null;
       currentModelLabel = undefined;
       thinkingLevel = startOpts.thinkingLevel;
+      pendingThinkingEvent = null;
       abortRequested = false;
       lastPromptParams = null;
       stallRetryCount = 0;
@@ -818,6 +830,9 @@ export function createDefaultPiRpcSessionBackend({
         emit,
         sessionId
       });
+      if (!startOpts.thinkingLevel && typeof readyState?.thinkingLevel === "string" && readyState.thinkingLevel.trim()) {
+        thinkingLevel = readyState.thinkingLevel.trim();
+      }
     },
     async stop() {
       stopping = true;
@@ -909,9 +924,18 @@ export function createDefaultPiRpcSessionBackend({
       return resp.data;
     },
     async setThinkingLevel(level) {
+      pendingThinkingEvent = null;
       const resp = await sendRpc({ type: "set_thinking_level", level });
       if (!resp.success) throw new Error(resp.error || "set_thinking_level failed");
-      thinkingLevel = level;
+      if (api.isAlive()) {
+        const st = await sendRpc({ type: "get_state" }, 2000).catch(() => null);
+        if (st?.success && typeof st.data?.thinkingLevel === "string" && st.data.thinkingLevel.trim()) {
+          thinkingLevel = st.data.thinkingLevel.trim();
+          return thinkingLevel;
+        }
+      }
+      thinkingLevel = pendingThinkingEvent || level;
+      return thinkingLevel;
     },
     async compact(customInstructions) {
       const resp = await sendRpc({

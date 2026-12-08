@@ -27,6 +27,7 @@ export interface PiRpcStreamState {
   currentMessageId: string | null;
   lastAssistantMessageId: string | null;
   currentModelLabel?: string;
+  thinkingLevel?: string;
   agentStartCounter: number;
   settledCounter: number;
   turnInProgress?: boolean;
@@ -116,6 +117,15 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
 
   if (type === "turn_end") {
     streamState.turnInProgress = false;
+    return;
+  }
+
+  if (type === "thinking_level_changed") {
+    const level = typeof raw.level === "string" ? raw.level.trim() : "";
+    if (level) {
+      streamState.thinkingLevel = level;
+      ctx.emit({ sessionId, type: "thinking_level_changed", level });
+    }
     return;
   }
 

@@ -651,8 +651,15 @@ export class HubDaemonClient {
     };
   }
 
-  async setSessionThinkingLevel(sessionId: string, level: string): Promise<void> {
-    await this.requestAuthenticated("POST", "/sessions/thinking", { sessionId, level });
+  async setSessionThinkingLevel(sessionId: string, level: string): Promise<string | undefined> {
+    const res = await this.requestAuthenticated<{ ok?: boolean; thinkingLevel?: string }>(
+      "POST",
+      "/sessions/thinking",
+      { sessionId, level }
+    );
+    return typeof res?.thinkingLevel === "string" && res.thinkingLevel.trim()
+      ? res.thinkingLevel.trim()
+      : undefined;
   }
 
   async compactSession(sessionId: string, customInstructions?: string): Promise<unknown> {
@@ -732,6 +739,7 @@ const STREAM_EVENT_TYPES = new Set([
   "message_end",
   "error",
   "agent_end",
+  "thinking_level_changed",
   "system_notice",
   "approval_requested",
   "approval_resolved"
@@ -1003,6 +1011,8 @@ export class HubDaemonBackend implements AgentBackend {
               id: label.slice(slashIdx + 1)
             };
           }
+        } else if (ev.type === "thinking_level_changed" && typeof ev.level === "string" && ev.level.trim()) {
+          this.thinkingLevel = ev.level.trim();
         } else if (ev.type === "approval_requested" && ev.approval?.id) {
           this.pendingApprovals.set(ev.approval.id, ev.approval);
         } else if (ev.type === "approval_resolved" && ev.id) {
@@ -1226,13 +1236,14 @@ export class HubDaemonBackend implements AgentBackend {
     }
   }
 
-  async setThinkingLevel(level: string): Promise<void> {
+  async setThinkingLevel(level: string): Promise<string> {
     if (!this.sessionId || !this.isAlive()) {
       throw new HubDaemonClientError("Hub daemon backend is not active", "ENOTALIVE");
     }
     try {
-      await this.client.setSessionThinkingLevel(this.sessionId, level);
-      this.thinkingLevel = level;
+      const actual = await this.client.setSessionThinkingLevel(this.sessionId, level);
+      this.thinkingLevel = actual || level;
+      return this.thinkingLevel;
     } catch (err) {
       if (!this.isLegacyRouteMissing(err)) {
         throw err;
@@ -1252,12 +1263,13 @@ export class HubDaemonBackend implements AgentBackend {
       if (ensured.session?.thinkingLevel) {
         this.thinkingLevel = ensured.session.thinkingLevel;
       }
-      if (this.thinkingLevel !== level) {
+      if (!this.thinkingLevel) {
         throw new HubDaemonClientError(
           `Hub daemon failed to switch thinking level to ${level}`,
           "ETHINKINGSYNCFAILED"
         );
       }
+      return this.thinkingLevel;
     }
   }
 

@@ -67,7 +67,7 @@ export interface AgentBackend {
   abort(): Promise<void>;
   compact?(customInstructions?: string): Promise<unknown>;
   setModel?(provider: string, modelId: string): Promise<{ provider: string; id: string } | void>;
-  setThinkingLevel?(level: string): Promise<void>;
+  setThinkingLevel?(level: string): Promise<string | void>;
   setMode?(mode: PermissionMode): Promise<boolean | void>;
   isPermissionModeSynced?(): boolean;
   getState(): Promise<AgentBackendState>;

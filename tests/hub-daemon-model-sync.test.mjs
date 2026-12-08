@@ -402,3 +402,88 @@ rl.on("line", (line) => {
   assert.match(notices[0].message, /magpie\/auto\/glm-5\.3-flash/);
   assert.match(notices[1].message, /xhigh/);
 });
+
+test("Hub Daemon setMode 失败时不误改 permissionMode，且 thinking_level_changed / get_state 同步钳制档位", async (t) => {
+  const dir = makeTempDir(t, "equaxis-hub-mode-think-");
+  const { createManagedSessionRegistry } = await import("../src/hub-daemon/managed-sessions.mjs");
+  const { createManagedEventBuffer } = await import("../src/hub-daemon/event-buffer.mjs");
+
+  let mockPermissionOk = false;
+  let activeThinking = "low";
+  const listeners = new Set();
+
+  const registry = createManagedSessionRegistry({
+    sessionBackendFactory: async () => ({
+      kind: "pi",
+      async start(opts) {
+        activeThinking = opts.thinkingLevel === "off" ? "low" : opts.thinkingLevel || "low";
+      },
+      async stop() {},
+      isAlive: () => true,
+      onEvent(fn) {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      onExit: () => () => {},
+      async setMode() {
+        return mockPermissionOk;
+      },
+      async setThinkingLevel(level) {
+        activeThinking = level === "off" ? "low" : level;
+        for (const fn of listeners) fn({ type: "thinking_level_changed", level: activeThinking });
+        return activeThinking;
+      },
+      async getState() {
+        return { isRunning: false, thinkingLevel: activeThinking };
+      }
+    }),
+    eventBuffer: createManagedEventBuffer(),
+    runtimeState: { detachedSessions: [] },
+    storage: { appendLog() {} },
+    token: "secret-tok",
+    isSandboxed: () => false
+  });
+  t.after(() => registry.stopAllManagedSessions());
+
+  const ensureRes = await registry.ensureManagedSession({
+    sessionId: "sess-mode-fail",
+    cwd: dir,
+    permissionMode: "default",
+    thinkingLevel: "off"
+  });
+  assert.equal(ensureRes.session.permissionMode, "default");
+
+  // 1) setMode 返回 false 时绝不将 entry.permissionMode 误更新为 acceptEdits
+  const modeFailRes = await registry.setManagedSessionMode({
+    sessionId: "sess-mode-fail",
+    mode: "acceptEdits"
+  });
+  assert.equal(modeFailRes.ok, false);
+  assert.equal(modeFailRes.mode, "default");
+  assert.equal(modeFailRes.session.permissionMode, "default");
+
+  // 2) re-ensure 带不同 permissionMode 但 setMode 失败时同样保持原 permissionMode
+  const reuseFailRes = await registry.ensureManagedSession({
+    sessionId: "sess-mode-fail",
+    cwd: dir,
+    permissionMode: "acceptEdits"
+  });
+  assert.equal(reuseFailRes.session.permissionMode, "default");
+
+  // 3) setThinkingLevel 被服务端钳制时应回传真实钳制值 low
+  const thinkRes = await registry.setManagedSessionThinkingLevel({
+    sessionId: "sess-mode-fail",
+    level: "off"
+  });
+  assert.equal(thinkRes.thinkingLevel, "low");
+  assert.equal(thinkRes.session.thinkingLevel, "low");
+
+  // 4) setMode 成功时正常切换
+  mockPermissionOk = true;
+  const modeOkRes = await registry.setManagedSessionMode({
+    sessionId: "sess-mode-fail",
+    mode: "acceptEdits"
+  });
+  assert.equal(modeOkRes.ok, true);
+  assert.equal(modeOkRes.mode, "acceptEdits");
+});
