@@ -77,6 +77,7 @@ export const HighlightedText: React.FC<{
           <mark
             key={idx}
             data-testid="chat-find-highlight"
+            data-find-active={active ? "true" : undefined}
             className={
               active
                 ? "rounded-sm bg-[var(--accent-primary)]/35 px-0.5 text-[var(--text-primary)] ring-1 ring-[var(--accent-primary)]"
@@ -403,13 +404,21 @@ export const SharedToolCard: React.FC<{
   const openMcpAppInPreview = useDesktopStore((s) => s.openMcpAppInPreview);
   const t = useT(locale);
   const [expanded, setExpanded] = useState(tool.status === "error" || verbosity === "verbose");
+  const userToggledRef = useRef(false);
   const mountTimeRef = useRef<number>(Date.now());
   const [now, setNow] = useState<number>(() => Date.now());
 
   useEffect(() => {
+    userToggledRef.current = false;
     if (verbosity === "verbose") setExpanded(true);
     else if (tool.status !== "error") setExpanded(false);
-  }, [verbosity, tool.status]);
+  }, [verbosity]);
+
+  useEffect(() => {
+    if (tool.status === "error") {
+      setExpanded(true);
+    }
+  }, [tool.status]);
 
   useEffect(() => {
     const q = highlightQuery.trim().toLowerCase();
@@ -465,7 +474,10 @@ export const SharedToolCard: React.FC<{
       <div className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11.5px] transition-colors hover:bg-[var(--bg-hover)]/80">
         <button
           type="button"
-          onClick={() => setExpanded((v) => !v)}
+          onClick={() => {
+            userToggledRef.current = true;
+            setExpanded((v) => !v);
+          }}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
           <NerdChevronIcon

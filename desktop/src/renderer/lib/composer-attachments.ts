@@ -295,6 +295,46 @@ export function createQuoteAttachment(rawText: string): ComposerQuoteAttachment 
   };
 }
 
+export function countRealAttachments(existing: readonly ComposerAttachment[]): number {
+  return existing.filter((item) => item.kind !== "command" && item.kind !== "mention").length;
+}
+
+export function appendFolderAttachments(
+  existing: ComposerAttachment[],
+  rawPaths: readonly string[],
+  locale: "zh" | "en" = "zh",
+  resolveName: (rawPath: string) => string = (raw) => raw.split(/[/\\]/).filter(Boolean).pop() || raw
+): { next: ComposerAttachment[]; added: ComposerAttachment[]; errors: string[] } {
+  const t = createTranslator(locale);
+  const next = [...existing];
+  const added: ComposerAttachment[] = [];
+  const errors: string[] = [];
+  let currentCount = countRealAttachments(next);
+
+  for (const rawPath of rawPaths) {
+    const trimmed = rawPath.trim();
+    if (!trimmed) continue;
+    if (next.some((a) => a.kind === "folder" && a.path.toLowerCase() === trimmed.toLowerCase())) {
+      continue;
+    }
+    if (currentCount >= MAX_COMPOSER_ATTACHMENTS) {
+      errors.push(t("ccs.att.tooMany", { max: MAX_COMPOSER_ATTACHMENTS }));
+      break;
+    }
+    const folderAtt: ComposerFolderAttachment = {
+      id: makeAttachmentId(),
+      kind: "folder",
+      name: resolveName(trimmed),
+      path: trimmed
+    };
+    next.push(folderAtt);
+    added.push(folderAtt);
+    currentCount += 1;
+  }
+
+  return { next, added, errors };
+}
+
 export function appendQuoteAttachment(
   existing: ComposerAttachment[],
   rawText: string
@@ -304,7 +344,7 @@ export function appendQuoteAttachment(
   if (existing.some((item) => item.kind === "quote" && item.content === quote.content)) {
     return existing;
   }
-  if (existing.length >= MAX_COMPOSER_ATTACHMENTS) {
+  if (countRealAttachments(existing) >= MAX_COMPOSER_ATTACHMENTS) {
     return existing;
   }
   return [...existing, quote];
@@ -651,7 +691,7 @@ export async function readBrowserFilesToAttachments(
   const errors: string[] = [];
   const t = createTranslator(locale);
 
-  let currentCount = existing.filter((item) => item.kind !== "command" && item.kind !== "mention").length;
+  let currentCount = countRealAttachments(existing);
   let totalBytes = existing.reduce((sum, item) => sum + getAttachmentSizeBytes(item), 0);
   const existingRefPaths = new Set<string>();
   for (const item of existing) {
@@ -774,4 +814,58 @@ export async function readBrowserFilesToAttachments(
   }
 
   return { added, errors };
+}
+
+/** 统一解析拖入的 DataTransfer（自动区分目录与普通文件并应用数量上限） */
+export async function ingestDroppedDataTransfer(
+  dataTransfer: DataTransfer | null | undefined,
+  existing: ComposerAttachment[],
+  locale: "zh" | "en" = "zh",
+  options?: {
+    resolveFilePath?: (file: File) => string | null | undefined;
+    resolveFolderName?: (rawPath: string) => string;
+  }
+): Promise<{ added: ComposerAttachment[]; errors: string[] }> {
+  const t = createTranslator(locale);
+  const folderPaths: string[] = [];
+  const regularFiles: File[] = [];
+  const earlyErrors: string[] = [];
+
+  const fileItems = Array.from(dataTransfer?.items ?? []).filter((item) => item.kind === "file");
+  if (fileItems.length > 0) {
+    for (const item of fileItems) {
+      const entry = (
+        item as DataTransferItem & { webkitGetAsEntry?: () => { isDirectory?: boolean } | null }
+      ).webkitGetAsEntry?.();
+      const file = item.getAsFile();
+      if (entry?.isDirectory) {
+        const localPath = file ? getLocalFilePath(file, options?.resolveFilePath) : null;
+        if (localPath) {
+          folderPaths.push(localPath);
+        } else {
+          earlyErrors.push(t("ccs.att.folderDropUnsupported", { name: file?.name || "folder" }));
+        }
+        continue;
+      }
+      if (file) {
+        regularFiles.push(file);
+      }
+    }
+  } else {
+    regularFiles.push(...Array.from(dataTransfer?.files ?? []));
+  }
+
+  const folderRes =
+    folderPaths.length > 0
+      ? appendFolderAttachments(existing, folderPaths, locale, options?.resolveFolderName)
+      : { next: existing, added: [] as ComposerAttachment[], errors: [] as string[] };
+  const fileRes =
+    regularFiles.length > 0
+      ? await readBrowserFilesToAttachments(regularFiles, folderRes.next, locale, options)
+      : { added: [] as ComposerAttachment[], errors: [] as string[] };
+
+  return {
+    added: [...folderRes.added, ...fileRes.added],
+    errors: [...earlyErrors, ...folderRes.errors, ...fileRes.errors]
+  };
 }

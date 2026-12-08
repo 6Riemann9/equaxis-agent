@@ -379,10 +379,10 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       await permBtn.click();
       await expect(permMenu).toBeVisible({ timeout: 10_000 });
       await permMenu.getByRole("button", { name: /Plan mode/i }).click();
-      await expect(window.getByRole("button", { name: "Exit Plan" })).toBeVisible({
+      await expect(window.getByRole("button", { name: /退出规划|Exit Plan/ })).toBeVisible({
         timeout: 10_000
       });
-      await window.getByRole("button", { name: "Exit Plan" }).click();
+      await window.getByRole("button", { name: /退出规划|Exit Plan/ }).click();
       await expect(permBtn).toContainText(/询问权限|Ask permissions/);
 
       await window

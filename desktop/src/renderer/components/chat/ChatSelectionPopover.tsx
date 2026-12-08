@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { clampFloatingPosition } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 
 export interface SelectionPopoverPosition {
   text: string;
@@ -82,7 +84,7 @@ export const ChatSelectionPopover: React.FC<ChatSelectionPopoverProps> = ({
     };
     const handleScroll = () => setPopover(null);
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing) return;
+      if (isImeComposingKeyEvent(e)) return;
       if (e.key === "Escape") {
         setPopover(null);
         return;
@@ -101,12 +103,12 @@ export const ChatSelectionPopover: React.FC<ChatSelectionPopoverProps> = ({
       else onSideAsk(current.text);
     };
 
-    container.addEventListener("mouseup", handleMouseUp);
+    document.addEventListener("mouseup", handleMouseUp);
     container.addEventListener("scroll", handleScroll, { passive: true });
     document.addEventListener("selectionchange", handleSelectionChange);
     window.addEventListener("keydown", handleKeyDown, true);
     return () => {
-      container.removeEventListener("mouseup", handleMouseUp);
+      document.removeEventListener("mouseup", handleMouseUp);
       container.removeEventListener("scroll", handleScroll);
       document.removeEventListener("selectionchange", handleSelectionChange);
       window.removeEventListener("keydown", handleKeyDown, true);
@@ -141,7 +143,9 @@ export const ChatSelectionPopover: React.FC<ChatSelectionPopoverProps> = ({
         className="inline-flex items-center gap-1.5 px-3 py-1 transition-colors hover:bg-[var(--bg-hover)]"
       >
         <span className="font-medium">{t("ccs.chat.quoteAction")}</span>
-        <kbd className="font-mono text-[10.5px] text-[var(--text-muted)]">Ctrl+L</kbd>
+        <kbd className="font-mono text-[10.5px] text-[var(--text-muted)]">
+          {formatShortcutForDisplay("Mod+L")}
+        </kbd>
       </button>
       <span className="h-4 w-px bg-[var(--border-subtle)]" />
       <button
@@ -156,7 +160,9 @@ export const ChatSelectionPopover: React.FC<ChatSelectionPopoverProps> = ({
         className="inline-flex items-center gap-1.5 px-3 py-1 transition-colors hover:bg-[var(--bg-hover)]"
       >
         <span className="font-medium">{t("ccs.chat.sideAskAction")}</span>
-        <kbd className="font-mono text-[10.5px] text-[var(--text-muted)]">Ctrl+E</kbd>
+        <kbd className="font-mono text-[10.5px] text-[var(--text-muted)]">
+          {formatShortcutForDisplay("Mod+E")}
+        </kbd>
       </button>
     </div>
   );

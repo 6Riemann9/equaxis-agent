@@ -5,7 +5,14 @@ import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcut
 import type { WorkspaceTrustStatus } from "@shared/protocol";
 import { getDesktopClient } from "./lib/client";
 import { normalizeProjectPathKey } from "./lib/layout-presets";
-import { filterSessionsByMode, orderQuickSwitchSessions, readSessionSortBy } from "./lib/session-order";
+import {
+  filterSessionsByMode,
+  orderQuickSwitchSessions,
+  readManualSessionOrder,
+  readSessionSortBy
+} from "./lib/session-order";
+import { isSwarmWorkerSession } from "./lib/swarm-sessions";
+import { hasVisibleBlockingOverlay } from "./lib/useFocusTrap";
 import { TopNavBar } from "./components/TopNavBar";
 import { useWindowBootstrap } from "./hooks/useWindowBootstrap";
 import { useDesktopStore } from "./store/useDesktopStore";
@@ -68,6 +75,9 @@ export const App: React.FC = () => {
   const [draggingSidebar, setDraggingSidebar] = useState(false);
   const [trustPromptStatus, setTrustPromptStatus] = useState<WorkspaceTrustStatus | null>(null);
   const [trustSubmitting, setTrustSubmitting] = useState(false);
+  const [trustError, setTrustError] = useState<string | null>(null);
+  const trustPromptOpenRef = useRef(false);
+  trustPromptOpenRef.current = Boolean(trustPromptStatus);
   const dismissedUntrustedCwdsRef = useRef<Set<string>>(new Set());
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" && Number.isFinite(window.innerWidth) && window.innerWidth > 0
@@ -164,6 +174,7 @@ export const App: React.FC = () => {
       .workspaceTrustStatus({ cwd: cleanCwd })
       .then((res) => {
         if (cancelled) return;
+        setTrustError(null);
         if (res && res.hasExecutableConfig && !res.trusted && !dismissedUntrustedCwdsRef.current.has(res.cwd)) {
           setTrustPromptStatus(res);
         } else {
@@ -228,6 +239,32 @@ export const App: React.FC = () => {
       const state = useDesktopStore.getState();
       const shortcuts = state.settings.shortcuts;
 
+      if (trustPromptOpenRef.current) return;
+
+      if (state.commandPaletteOpen) {
+        if (matchesShortcutEvent(shortcuts.commandPalette, e)) {
+          e.preventDefault();
+          state.setCommandPaletteOpen(false);
+        }
+        return;
+      }
+
+      if (state.shortcutCheatsheetOpen) {
+        if (matchesShortcutEvent(shortcuts.openShortcutCheatsheet, e)) {
+          e.preventDefault();
+          state.setShortcutCheatsheetOpen(false);
+        }
+        return;
+      }
+
+      if (
+        !state.settingsOpen &&
+        typeof document !== "undefined" &&
+        hasVisibleBlockingOverlay(document, '[role="dialog"]')
+      ) {
+        return;
+      }
+
       if (matchesShortcutEvent(shortcuts.openSettings, e)) {
         e.preventDefault();
         state.setSettingsOpen(!state.settingsOpen);
@@ -238,22 +275,19 @@ export const App: React.FC = () => {
 
       if (matchesShortcutEvent(shortcuts.openShortcutCheatsheet, e)) {
         e.preventDefault();
-        if (state.commandPaletteOpen) {
-          state.setCommandPaletteOpen(false);
-        }
-        state.setShortcutCheatsheetOpen(!state.shortcutCheatsheetOpen);
+        state.setShortcutCheatsheetOpen(true);
         return;
       }
 
-      if (state.shortcutCheatsheetOpen) return;
-
       const slotIdx = matchSessionSlotShortcut(e);
       if (slotIdx !== null) {
-        const modeSessions = filterSessionsByMode(state.sessions, state.sessionMeta, state.topMode);
+        const modeSessions = filterSessionsByMode(state.sessions, state.sessionMeta, state.topMode)
+          .filter((session) => !isSwarmWorkerSession(session));
         const ordered = orderQuickSwitchSessions(
           modeSessions,
           state.sessionMeta,
-          readSessionSortBy()
+          readSessionSortBy(),
+          readManualSessionOrder()
         );
         const targetSession = ordered[slotIdx];
         if (targetSession) {
@@ -303,7 +337,12 @@ export const App: React.FC = () => {
 
       if (matchesShortcutEvent(shortcuts.toggleSideChat, e)) {
         e.preventDefault();
-        if (state.sidebarView !== "sessions" || state.topMode !== "code") {
+        if (state.topMode === "chat") {
+          if (state.sidebarView !== "sessions") {
+            state.setSidebarView("sessions");
+          }
+          state.setSideChatDrawerOpen(!state.sideChatDrawerOpen);
+        } else if (state.sidebarView !== "sessions" || state.topMode !== "code") {
           state.setSidebarView("sessions");
           state.setTopMode("code");
           state.openPane("sidechat");
@@ -504,18 +543,24 @@ export const App: React.FC = () => {
             locale={locale}
             status={trustPromptStatus}
             submitting={trustSubmitting}
+            errorMessage={trustError}
             onKeepRestricted={() => {
               dismissedUntrustedCwdsRef.current.add(trustPromptStatus.cwd);
+              setTrustError(null);
               setTrustPromptStatus(null);
             }}
             onTrust={() => {
               if (trustSubmitting) return;
               setTrustSubmitting(true);
+              setTrustError(null);
               void getDesktopClient()
                 .workspaceTrustSet({ cwd: trustPromptStatus.cwd, trusted: true })
                 .then(() => {
                   dismissedUntrustedCwdsRef.current.delete(trustPromptStatus.cwd);
                   setTrustPromptStatus(null);
+                })
+                .catch((err) => {
+                  setTrustError(err instanceof Error ? err.message : String(err));
                 })
                 .finally(() => setTrustSubmitting(false));
             }}

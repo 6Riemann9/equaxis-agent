@@ -122,7 +122,7 @@ export function resolveDictationStrategy(
 /**
  * 选择当前环境支持的最佳音频录制 MIME 类型。
  */
-export function pickSupportedRecordingMimeType(): string {
+export function pickSupportedRecordingMimeType(): string | undefined {
   const candidates = [
     "audio/webm;codecs=opus",
     "audio/webm",
@@ -131,7 +131,7 @@ export function pickSupportedRecordingMimeType(): string {
     "audio/mp4"
   ];
   if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
-    return "audio/webm";
+    return undefined;
   }
   for (const mime of candidates) {
     try {
@@ -142,7 +142,7 @@ export function pickSupportedRecordingMimeType(): string {
       // ignore
     }
   }
-  return "audio/webm";
+  return undefined;
 }
 
 /**
@@ -178,7 +178,7 @@ export function appendDictationTranscript(existingDraft: string, transcript: str
   const lastChar = current.slice(-1);
   const firstChar = cleanTranscript[0] ?? "";
   const isBothAsciiWord = /[A-Za-z0-9.,!?;:)]/.test(lastChar) && /[A-Za-z0-9]/.test(firstChar);
-  return isBothAsciiWord ? `${current} ${cleanTranscript}` : `${current} ${cleanTranscript}`;
+  return isBothAsciiWord ? `${current} ${cleanTranscript}` : `${current}${cleanTranscript}`;
 }
 
 /** 表示在 STT 下拉选项中选择“手动自定义输入”的哨兵值。 */

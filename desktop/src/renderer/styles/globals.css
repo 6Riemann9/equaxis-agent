@@ -739,6 +739,12 @@ kbd,
   margin: 0.9em 0;
 }
 
+.equaxis-markdown img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+
 .equaxis-shiki pre.shiki {
   margin: 0 !important;
   padding: 12px 14px !important;

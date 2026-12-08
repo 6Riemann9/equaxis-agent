@@ -28,6 +28,7 @@ export interface UseVoiceDictationOptions extends Partial<{ isZh: boolean }> {
   containerRef: React.RefObject<HTMLDivElement | null>;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
   locale?: Locale;
+  sessionId?: string;
 }
 
 /** 管理语音听写（Web Speech API 与 MediaRecorder 回退）状态与全局快捷键监听 */
@@ -35,33 +36,51 @@ export function useVoiceDictation({
   containerRef,
   textareaRef,
   locale,
-  isZh
+  isZh,
+  sessionId
 }: UseVoiceDictationOptions) {
   const t = useT(resolveVoiceUiLocale(locale, isZh));
   const settings = useDesktopStore((s) => s.settings);
-  const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
   const [voiceState, setVoiceState] = useState<VoiceDictationState>("idle");
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const toggleVoiceRef = useRef<() => Promise<void>>(async () => undefined);
   const voiceSettings = useMemo(() => normalizeVoiceSettings(settings.voice), [settings.voice]);
 
+  const appendTranscriptToDraft = (rawText: string, boundSessionId?: string) => {
+    const st = useDesktopStore.getState();
+    const effectiveId = boundSessionId ?? st.activeSessionId;
+    const isExt = Boolean(boundSessionId && boundSessionId !== st.activeSessionId);
+    const targetArg = isExt && effectiveId ? effectiveId : undefined;
+    const curDraft =
+      isExt && effectiveId ? st.composerDraftsBySession?.[effectiveId] ?? "" : st.composerDraft;
+    st.setComposerDraft(appendDictationTranscript(curDraft, rawText), targetArg);
+  };
+
   const stopMediaResources = () => {
+    const rec = mediaRecorderRef.current;
+    if (rec) {
+      rec.ondataavailable = null;
+      rec.onerror = null;
+      rec.onstop = null;
+      mediaRecorderRef.current = null;
+    }
     if (mediaStreamRef.current) {
       for (const track of mediaStreamRef.current.getTracks()) {
         try {
           track.stop();
         } catch {
-          // ignore
+          // catch-ok: 媒体轨道可能已被释放，尽力停止并继续清理剩余轨道
         }
       }
       mediaStreamRef.current = null;
     }
-    mediaRecorderRef.current = null;
   };
 
   const stopVoiceDictation = () => {
@@ -69,7 +88,7 @@ export function useVoiceDictation({
       try {
         recognitionRef.current.stop();
       } catch {
-        // ignore
+        // catch-ok: 语音识别未启动或已结束时 stop() 可能抛异常，随后清空引用
       }
       recognitionRef.current = null;
     }
@@ -84,18 +103,32 @@ export function useVoiceDictation({
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      try {
-        recognitionRef.current?.abort?.();
-      } catch {
-        // ignore
-      }
-      recognitionRef.current = null;
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      mountedRef.current = false;
+      const rec = recognitionRef.current;
+      if (rec) {
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
         try {
-          mediaRecorderRef.current.stop();
+          rec.abort?.();
         } catch {
-          // ignore
+          // catch-ok: 组件卸载时识别实例可能已结束，尽力中止即可
+        }
+        recognitionRef.current = null;
+      }
+      const mediaRec = mediaRecorderRef.current;
+      if (mediaRec) {
+        mediaRec.ondataavailable = null;
+        mediaRec.onerror = null;
+        mediaRec.onstop = null;
+        if (mediaRec.state !== "inactive") {
+          try {
+            mediaRec.stop();
+          } catch {
+            // catch-ok: 组件卸载时录音器可能已竞态停用，后续会统一释放媒体资源
+          }
         }
       }
       stopMediaResources();
@@ -124,6 +157,8 @@ export function useVoiceDictation({
       return;
     }
 
+    const boundSessionId = sessionId;
+
     if (strategy === "browser-speech") {
       const Ctor = getSpeechRecognitionCtor();
       if (!Ctor) {
@@ -135,6 +170,7 @@ export function useVoiceDictation({
       recognition.continuous = true;
       recognition.interimResults = false;
       recognition.onresult = (event) => {
+        if (!mountedRef.current) return;
         const parts: string[] = [];
         for (let i = event.resultIndex; i < event.results.length; i += 1) {
           const item = event.results[i];
@@ -144,21 +180,22 @@ export function useVoiceDictation({
         }
         const chunk = parts.join(" ").trim();
         if (chunk) {
-          const curDraft = useDesktopStore.getState().composerDraft;
-          setComposerDraft(appendDictationTranscript(curDraft, chunk));
+          appendTranscriptToDraft(chunk, boundSessionId);
         }
       };
       recognition.onerror = (ev) => {
+        recognitionRef.current = null;
+        if (!mountedRef.current) return;
         setVoiceError(
           ev?.error
             ? t("ccs.voice.recognitionError", { error: ev.error })
             : t("ccs.voice.recognitionInterrupted")
         );
-        recognitionRef.current = null;
         setVoiceState("idle");
       };
       recognition.onend = () => {
         recognitionRef.current = null;
+        if (!mountedRef.current) return;
         setVoiceState("idle");
       };
       try {
@@ -176,8 +213,18 @@ export function useVoiceDictation({
     // MediaRecorder 回退路径 -> 调用桌面端安全 STT RPC
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mountedRef.current) {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {
+            // catch-ok: 组件已卸载，尽力停止刚获取的音频轨道并继续清理剩余轨道
+          }
+        }
+        return;
+      }
       const mimeType = pickSupportedRecordingMimeType();
-      const recorder = new MediaRecorder(stream, { mimeType });
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       mediaStreamRef.current = stream;
       mediaRecorderRef.current = recorder;
       audioChunksRef.current = [];
@@ -189,14 +236,16 @@ export function useVoiceDictation({
       };
       recorder.onerror = () => {
         stopMediaResources();
+        if (!mountedRef.current) return;
         setVoiceState("idle");
         setVoiceError(t("ccs.voice.recordingError"));
       };
       recorder.onstop = () => {
         const chunks = audioChunksRef.current.slice();
         audioChunksRef.current = [];
-        const finalMime = recorder.mimeType || mimeType;
+        const finalMime = recorder.mimeType || mimeType || "audio/webm";
         stopMediaResources();
+        if (!mountedRef.current) return;
 
         if (chunks.length === 0) {
           setVoiceState("idle");
@@ -212,19 +261,24 @@ export function useVoiceDictation({
               mimeType: finalMime,
               language: voiceSettings.language
             });
-            if (res.ok && res.text.trim()) {
-              const curDraft = useDesktopStore.getState().composerDraft;
-              setComposerDraft(appendDictationTranscript(curDraft, res.text));
+            if (!mountedRef.current) return;
+            if (!res.ok) {
+              setVoiceError(res.error?.trim() || t("ccs.voice.transcribeFailed"));
+            } else if (res.text.trim()) {
+              appendTranscriptToDraft(res.text, boundSessionId);
               window.requestAnimationFrame(() => textareaRef.current?.focus());
-            } else if (!res.text.trim()) {
+            } else {
               setVoiceError(t("ccs.voice.noSpeechDetected"));
             }
           })
           .catch((err) => {
+            if (!mountedRef.current) return;
             setVoiceError(err instanceof Error ? err.message : String(err));
           })
           .finally(() => {
-            setVoiceState("idle");
+            if (mountedRef.current) {
+              setVoiceState("idle");
+            }
           });
       };
 
@@ -232,19 +286,33 @@ export function useVoiceDictation({
       recorder.start();
     } catch (err) {
       stopMediaResources();
+      if (!mountedRef.current) return;
       setVoiceState("idle");
       setVoiceError(err instanceof Error ? err.message : String(err));
     }
   };
 
+  toggleVoiceRef.current = handleToggleVoiceDictation;
+
   useEffect(() => {
     const onShortcutToggle = () => {
       if (!containerRef.current || containerRef.current.offsetParent === null) return;
-      void handleToggleVoiceDictation();
+      const activeEl = document.activeElement;
+      const hasFocus = Boolean(activeEl && containerRef.current.contains(activeEl));
+      if (!hasFocus) {
+        if (activeEl instanceof Element && activeEl.closest("[data-composer-root='true']")) {
+          return;
+        }
+        const curActiveId = useDesktopStore.getState().activeSessionId;
+        if (sessionId && curActiveId && sessionId !== curActiveId) {
+          return;
+        }
+      }
+      void toggleVoiceRef.current();
     };
     window.addEventListener("equaxis:toggle-voice-dictation", onShortcutToggle);
     return () => window.removeEventListener("equaxis:toggle-voice-dictation", onShortcutToggle);
-  });
+  }, [containerRef, sessionId]);
 
   return {
     voiceEnabled: voiceSettings.enabled,

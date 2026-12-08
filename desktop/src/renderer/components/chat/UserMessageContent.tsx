@@ -166,7 +166,7 @@ export const UserMessageContent: React.FC<UserMessageContentProps> = ({
         </div>
       )}
       {(commands.length > 0 || remainder) && (
-        <div className="whitespace-pre-wrap">
+        <div className="whitespace-pre-wrap break-words">
           {commands.length > 0 && (
             <span
               className={
@@ -176,7 +176,9 @@ export const UserMessageContent: React.FC<UserMessageContentProps> = ({
               }
             >
               {commands.map((cmd, idx) => (
-                <SlashCommandPill key={`${cmd}-${idx}`} name={cmd} variant="message" />
+                <SlashCommandPill key={`${cmd}-${idx}`} name={cmd} variant="message">
+                  <HighlightedText text={cmd} query={highlightQuery} active={isActiveFindMatch} />
+                </SlashCommandPill>
               ))}
             </span>
           )}

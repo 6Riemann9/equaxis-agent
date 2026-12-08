@@ -1,6 +1,7 @@
 import { useCallback, type RefObject } from "react";
 import type { PermissionMode } from "@shared/protocol";
 import { appendQuoteAttachment, type ComposerAttachment } from "../../lib/composer-attachments";
+import { translate } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 
 export interface UseChatPlanActionsOptions {
@@ -79,10 +80,7 @@ export function useChatPlanActions(options: UseChatPlanActionsOptions) {
 
   const handleRefinePlan = useCallback(() => {
     const st = useDesktopStore.getState();
-    st.setComposerDraft(
-      st.locale === "zh" ? "关于以上计划的修改意见：\n" : "Plan refinement feedback:\n",
-      draftTargetArg
-    );
+    st.setComposerDraft(translate(st.locale, "ccs.chat.planRefinePrefix"), draftTargetArg);
     composerTextareaRef.current?.focus();
   }, [draftTargetArg, composerTextareaRef]);
 

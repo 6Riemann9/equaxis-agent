@@ -38,13 +38,39 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
 }) => {
   const t = useT(locale);
   const [scale, setScale] = useState(1);
+  const [baseSize, setBaseSize] = useState<{ width: number; height: number } | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const backdropBtnRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
 
+  const measureBaseSize = useCallback(() => {
+    const viewport = viewportRef.current;
+    const img = imgRef.current;
+    if (!viewport || !img || !img.naturalWidth || !img.naturalHeight) return;
+    const maxW = Math.max(120, viewport.clientWidth - 48);
+    const maxH = Math.max(120, viewport.clientHeight - 48);
+    const fit = Math.min(maxW / img.naturalWidth, maxH / img.naturalHeight, 1);
+    setBaseSize({
+      width: Math.max(1, Math.round(img.naturalWidth * fit)),
+      height: Math.max(1, Math.round(img.naturalHeight * fit))
+    });
+  }, []);
+
   useEffect(() => {
-    if (open) setScale(1);
-  }, [open, src]);
+    if (open) {
+      setScale(1);
+      setBaseSize(null);
+      window.requestAnimationFrame(measureBaseSize);
+    }
+  }, [open, src, measureBaseSize]);
+
+  useEffect(() => {
+    if (!open || typeof window === "undefined") return;
+    window.addEventListener("resize", measureBaseSize);
+    return () => window.removeEventListener("resize", measureBaseSize);
+  }, [open, measureBaseSize]);
 
   useFocusTrap(dialogRef, {
     active: open,
@@ -80,9 +106,34 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [open, zoomIn, zoomOut, resetZoom]);
 
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!open || !viewport) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        if (e.deltaY < 0) zoomIn();
+        else if (e.deltaY > 0) zoomOut();
+      }
+    };
+    viewport.addEventListener("wheel", onWheel, { passive: false });
+    return () => viewport.removeEventListener("wheel", onWheel);
+  }, [open, zoomIn, zoomOut]);
+
   if (!open || !isSafeLightboxImageSrc(src)) return null;
 
   const label = alt?.trim() || t("chatTools.lightboxTitle");
+  const zoomedImgStyle: React.CSSProperties | undefined =
+    scale === 1
+      ? undefined
+      : baseSize
+        ? {
+            width: `${Math.round(baseSize.width * scale)}px`,
+            height: `${Math.round(baseSize.height * scale)}px`,
+            maxWidth: "none",
+            maxHeight: "none"
+          }
+        : { transform: `scale(${scale})`, transformOrigin: "center center" };
 
   const modalNode = (
     <div
@@ -94,7 +145,14 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
       tabIndex={-1}
       className="eq-modal-enter fixed inset-0 z-50 flex flex-col bg-black/80 p-4 backdrop-blur-sm"
     >
-      <div className="relative z-10 mx-auto flex w-full max-w-5xl items-center justify-between gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-3 py-2 text-[var(--text-primary)] shadow-lg">
+      <button
+        type="button"
+        aria-label={t("chatTools.lightboxClose")}
+        tabIndex={-1}
+        onClick={onClose}
+        className="fixed inset-0 z-0 cursor-default"
+      />
+      <div className="relative z-20 mx-auto flex w-full max-w-5xl items-center justify-between gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-3 py-2 text-[var(--text-primary)] shadow-lg">
         <div className="min-w-0 flex-1">
           <div className="truncate text-[12.5px] font-semibold">{label}</div>
           {caption && (
@@ -157,30 +215,26 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
       </div>
 
       <div
-        ref={backdropBtnRef}
-        onWheel={(e) => {
-          if (e.ctrlKey || e.metaKey) {
-            e.preventDefault();
-            if (e.deltaY < 0) zoomIn();
-            else if (e.deltaY > 0) zoomOut();
-          }
+        ref={viewportRef}
+        onClick={(e) => {
+          if (e.target === e.currentTarget || e.target === wrapperRef.current) onClose();
         }}
-        className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto p-6"
+        className="relative z-10 flex min-h-0 flex-1 overflow-auto p-6"
       >
-        <button
-          type="button"
-          aria-label={t("chatTools.lightboxClose")}
-          tabIndex={-1}
-          onClick={onClose}
-          className="absolute inset-0 h-full w-full cursor-default"
-        />
-        <img
-          src={src.trim()}
-          alt={label}
-          data-testid="lightbox-image"
-          style={{ transform: `scale(${scale})`, transformOrigin: "center center" }}
-          className="relative z-10 max-h-full max-w-full rounded-lg border border-white/15 object-contain shadow-2xl transition-transform duration-150"
-        />
+        <div
+          ref={wrapperRef}
+          className="relative m-auto flex shrink-0 items-center justify-center"
+        >
+          <img
+            ref={imgRef}
+            src={src.trim()}
+            alt={label}
+            data-testid="lightbox-image"
+            onLoad={measureBaseSize}
+            style={zoomedImgStyle}
+            className="rounded-lg border border-white/15 object-contain shadow-2xl transition-all duration-150 max-h-full max-w-full"
+          />
+        </div>
       </div>
     </div>
   );

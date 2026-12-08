@@ -2,6 +2,80 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Check, HelpCircle, Send, X } from "lucide-react";
 import type { ApprovalDecision, ApprovalItem } from "@shared/protocol";
 import { type Locale, useT } from "../../lib/i18n";
+import { hasVisibleBlockingOverlay, type OverlayDocumentLike } from "../../lib/useFocusTrap";
+import { isImeComposingKeyEvent, type ImeKeyEventLike } from "../../lib/useImeSafeEnter";
+
+export const ASK_USER_BLOCKING_OVERLAY_SELECTOR =
+  '[role="dialog"], [role="menu"], [role="listbox"], [data-testid="chat-find-bar"]';
+
+export interface AskUserKeyDownTargetLike {
+  tagName?: string;
+  isContentEditable?: boolean;
+}
+
+export interface AskUserKeyEventLike extends ImeKeyEventLike {
+  key: string;
+  defaultPrevented?: boolean;
+  target?: AskUserKeyDownTargetLike | EventTarget | null;
+  preventDefault: () => void;
+  stopPropagation: () => void;
+}
+
+export interface HandleAskUserKeyDownOptions {
+  event: AskUserKeyEventLike;
+  method: string;
+  parsedOptions: ReadonlyArray<{ rawValue: string }>;
+  submitAnswer: (decision: ApprovalDecision, selectedOption?: string) => void | Promise<void>;
+  cardElement?: { contains?: (target: Node | null) => boolean } | null;
+  doc?: OverlayDocumentLike | null;
+}
+
+/**
+ * 处理 `AskUserPromptCard` 全局快捷键（`Esc` 拒绝与数字键 `1..N` 快速选定），仅在真实可见阻塞浮层存在时让出。
+ */
+export function handleAskUserPromptKeyDown({
+  event,
+  method,
+  parsedOptions,
+  submitAnswer,
+  cardElement,
+  doc = typeof document !== "undefined" ? document : null
+}: HandleAskUserKeyDownOptions): boolean {
+  if (event.defaultPrevented || isImeComposingKeyEvent(event)) return false;
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false;
+  if (hasVisibleBlockingOverlay(doc, ASK_USER_BLOCKING_OVERLAY_SELECTOR)) {
+    return false;
+  }
+
+  const target = (event.target ?? null) as (AskUserKeyDownTargetLike & Node) | null;
+  const tagName = typeof target?.tagName === "string" ? target.tagName.toUpperCase() : "";
+  const isEditableTarget = Boolean(
+    target?.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(tagName)
+  );
+
+  if (event.key === "Escape") {
+    if (isEditableTarget && !(cardElement?.contains && target && cardElement.contains(target))) {
+      return false;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    void submitAnswer("deny");
+    return true;
+  }
+
+  if (method !== "select" || parsedOptions.length === 0) return false;
+  if (isEditableTarget) return false;
+
+  const num = Number(event.key);
+  if (Number.isInteger(num) && num >= 1 && num <= parsedOptions.length) {
+    event.preventDefault();
+    event.stopPropagation();
+    void submitAnswer("approve", parsedOptions[num - 1].rawValue);
+    return true;
+  }
+
+  return false;
+}
 
 export interface AskUserPromptCardProps {
   item: ApprovalItem;
@@ -53,6 +127,7 @@ export const AskUserPromptCard: React.FC<AskUserPromptCardProps> = ({
   );
   const questionTitle = item.reason?.trim() || item.summary;
   const submittingRef = useRef(false);
+  const cardRef = useRef<HTMLDivElement>(null);
 
   const submitAnswer = useCallback(
     async (decision: ApprovalDecision, responseValue?: string) => {
@@ -71,25 +146,13 @@ export const AskUserPromptCard: React.FC<AskUserPromptCardProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        void submitAnswer("deny");
-        return;
-      }
-      if (method !== "select" || parsedOptions.length === 0) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target?.isContentEditable ||
-        (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
-      ) {
-        return;
-      }
-      const num = Number(e.key);
-      if (Number.isInteger(num) && num >= 1 && num <= parsedOptions.length) {
-        e.preventDefault();
-        void submitAnswer("approve", parsedOptions[num - 1].rawValue);
-      }
+      handleAskUserPromptKeyDown({
+        event: e,
+        method,
+        parsedOptions,
+        submitAnswer,
+        cardElement: cardRef.current
+      });
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -97,6 +160,7 @@ export const AskUserPromptCard: React.FC<AskUserPromptCardProps> = ({
 
   return (
     <div
+      ref={cardRef}
       data-testid="ask-user-prompt-card"
       className={`mx-auto w-full ${widthClass} rounded-xl border border-[var(--accent-primary)]/40 bg-[var(--bg-surface)] px-4 py-3 text-[12.5px] shadow-sm`}
     >
@@ -205,7 +269,7 @@ export const AskUserPromptCard: React.FC<AskUserPromptCardProps> = ({
             aria-label={t("ccs.chat.askUserCustomLabel")}
             onChange={(e) => setCustomInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (isImeComposingKeyEvent(e)) return;
               if (e.key === "Enter" && customInput.trim() && !submitting) {
                 e.preventDefault();
                 void submitAnswer("approve", customInput.trim());

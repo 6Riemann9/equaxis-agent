@@ -212,7 +212,13 @@ export const ChatSplitWorkspace: React.FC = () => {
             locale={locale}
             resetKey={`${paneId}:${sid ?? activeSessionId ?? ""}`}
           >
-            <ChatThreadPane sessionId={sid} isWorkspaceTile composerMode="chat" />
+            <ChatThreadPane
+              sessionId={sid}
+              isWorkspaceTile
+              composerMode="chat"
+              findScopeId={`chat-split:${paneId}`}
+              isPrimaryFindPane={paneId === "chat"}
+            />
           </PaneErrorBoundary>
         </div>
       </div>

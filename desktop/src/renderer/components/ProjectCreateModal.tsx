@@ -166,7 +166,9 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
     }
     setMode(initialMode);
     setFolderName("");
-    setParentDir(deriveDefaultParentDir(cwd));
+    const liveCwd =
+      typeof useDesktopStore.getState === "function" ? useDesktopStore.getState().cwd : cwd;
+    setParentDir(deriveDefaultParentDir(liveCwd));
     setManualOpenPath("");
     setProjectFilter("");
     setError(null);
@@ -177,7 +179,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
         Promise.resolve(maybeRefresh()).catch(() => undefined);
       }
     }
-  }, [open, initialMode, cwd]);
+  }, [open, initialMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useFocusTrap(dialogRef, {
     active: open,
@@ -624,6 +626,11 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                   <input
                     value={manualOpenPath}
                     onChange={(e) => setManualOpenPath(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (isImeComposingKeyEvent(e) && e.key === "Enter") {
+                        e.preventDefault();
+                      }
+                    }}
                     placeholder={t("vm.projectModal.manualPathPlaceholder")}
                     className="h-8.5 min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
                   />

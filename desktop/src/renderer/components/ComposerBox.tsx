@@ -5,8 +5,10 @@ import { useIsSessionAborting } from "../lib/abort-state";
 import { getDesktopClient } from "../lib/client";
 import {
   appendCommandAttachment,
+  appendFolderAttachments,
   appendMentionAttachment,
   estimateSessionContextUsage,
+  ingestDroppedDataTransfer,
   isSupportedImageMime,
   readBrowserFilesToAttachments,
   removeLastInlineTokenAttachment,
@@ -25,7 +27,7 @@ import { ComposerEnvBar, type ComposerEnvMenuKind, ComposerEnvPopovers } from ".
 import { ComposerFileSearchMenu } from "./composer/ComposerFileSearchMenu";
 import { ComposerModelButton, ComposerModelMenu } from "./composer/ComposerModelControls";
 import { ComposerPermissionButton, ComposerPermissionMenu } from "./composer/ComposerPermissionMenu";
-import { ComposerPlusMenu } from "./composer/ComposerPlusMenu";
+import { ComposerPlusButton, ComposerPlusMenu } from "./composer/ComposerPlusMenu";
 import { ComposerQueueDock } from "./composer/ComposerQueueDock";
 import {
   ComposerSlashMenu, filterSlashCommands, getBuiltinSlashCommands,
@@ -169,26 +171,45 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const submittingRef = useRef(false);
   const isAborting = useIsSessionAborting(effectiveSessionId);
 
-  const voice = useVoiceDictation({ containerRef, textareaRef, locale });
+  const voice = useVoiceDictation({ containerRef, textareaRef, locale, sessionId: targetDraftSessionArg });
 
   // @ Rust 模糊文件检索弹层与 / 斜杠命令弹层状态
-  const [atState, setAtState] = useState<{ open: boolean; start: number; end: number; query: string; matches: FileSearchMatch[]; elapsedMs: number; totalScanned: number; selectedIdx: number }>({
-    open: false, start: 0, end: 0, query: "", matches: [], elapsedMs: 0, totalScanned: 0, selectedIdx: 0
+  const [atState, setAtState] = useState<{ open: boolean; loading: boolean; start: number; end: number; query: string; matches: FileSearchMatch[]; elapsedMs: number; totalScanned: number; selectedIdx: number }>({
+    open: false, loading: false, start: 0, end: 0, query: "", matches: [], elapsedMs: 0, totalScanned: 0, selectedIdx: 0
   });
   const [slashState, setSlashState] = useState<{ open: boolean; start: number; end: number; query: string; selectedIdx: number }>({
     open: false, start: 0, end: 0, query: "", selectedIdx: 0
   });
 
-  // 点击外部区域时收起当前打开的弹层
+  const closeAllMenus = () => {
+    setOpenMenu(null);
+    setAtState((prev) => (prev.open || prev.loading ? { ...prev, open: false, loading: false } : prev));
+    setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
+  };
+
+  // 点击外部区域时收起当前打开的弹层（含 @ 与 / 菜单）
   useEffect(() => {
     const onPointerDown = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpenMenu(null);
-      }
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) closeAllMenus();
     };
     window.addEventListener("mousedown", onPointerDown);
     return () => window.removeEventListener("mousedown", onPointerDown);
   }, []);
+
+  // 底部与 [+] 弹层打开时按 Escape 收起并把焦点还回输入框
+  useEffect(() => {
+    if (!openMenu) return;
+    const onEscape = (e: KeyboardEvent) => {
+      if (settingsOpen || commandPaletteOpen || e.defaultPrevented || isImeComposingKeyEvent(e)) return;
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      setOpenMenu(null);
+      window.requestAnimationFrame(() => textareaRef.current?.focus());
+    };
+    document.addEventListener("keydown", onEscape);
+    return () => document.removeEventListener("keydown", onEscape);
+  }, [openMenu, settingsOpen, commandPaletteOpen, textareaRef]);
 
   // 全局 Ctrl+U / Cmd+U 文件与图片选择快捷键
   useEffect(() => {
@@ -253,7 +274,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
   // @ 检索词变更时防抖调用 Rust fs.search
   useEffect(() => {
-    if (!atState.open || !effectiveCwd) return;
+    if (!atState.open || !effectiveCwd) {
+      setAtState((prev) => (prev.loading ? { ...prev, loading: false } : prev));
+      return;
+    }
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void getDesktopClient()
@@ -261,14 +285,13 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         .then((res) => {
           if (cancelled) return;
           setAtState((prev) => ({
-            ...prev,
-            matches: res.matches,
-            elapsedMs: res.elapsedMs,
-            totalScanned: res.totalScanned,
-            selectedIdx: 0
+            ...prev, loading: false, matches: res.matches, elapsedMs: res.elapsedMs,
+            totalScanned: res.totalScanned, selectedIdx: 0
           }));
         })
-        .catch(() => undefined);
+        .catch(() => {
+          if (!cancelled) setAtState((prev) => ({ ...prev, loading: false }));
+        });
     }, 35);
     return () => {
       cancelled = true;
@@ -282,13 +305,14 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     if (atMatch) {
       const query = atMatch[2] ?? "";
       const start = cursor - query.length - 1;
-      setAtState((prev) => ({
-        ...prev,
-        open: true,
-        start,
-        end: cursor,
-        query
-      }));
+      setAtState((prev) => {
+        const sameQuery = prev.open && prev.query === query;
+        return {
+          ...prev, open: true, start, end: cursor, query,
+          loading: Boolean(effectiveCwd) && (!sameQuery || prev.loading),
+          matches: sameQuery ? prev.matches : []
+        };
+      });
       setSlashState((prev) => ({ ...prev, open: false }));
       return;
     }
@@ -298,32 +322,34 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       const query = slashMatch[2] ?? "";
       const start = cursor - query.length - 1;
       setSlashState({ open: true, start, end: cursor, query, selectedIdx: 0 });
-      setAtState((prev) => ({ ...prev, open: false }));
+      setAtState((prev) => (prev.open || prev.loading ? { ...prev, open: false, loading: false } : prev));
       return;
     }
 
-    setAtState((prev) => (prev.open ? { ...prev, open: false } : prev));
+    setAtState((prev) => (prev.open || prev.loading ? { ...prev, open: false, loading: false } : prev));
     setSlashState((prev) => (prev.open ? { ...prev, open: false } : prev));
   };
 
-  const applyAtMatch = (relPath: string) => {
-    const before = composerDraft.slice(0, atState.start).replace(/[ \t]+$/, "");
-    const after = composerDraft.slice(atState.end).replace(/^[ \t]+/, "");
-    const nextDraft = before && after ? `${before} ${after}` : `${before}${after}`;
-    updateAttachments((prev) => appendMentionAttachment(prev, relPath));
-    updateDraft(nextDraft);
-    setAtState((prev) => ({ ...prev, open: false }));
+  const spliceTriggerRange = (
+    start: number,
+    end: number,
+    updater: (prev: ComposerAttachment[]) => ComposerAttachment[]
+  ) => {
+    const before = composerDraft.slice(0, start).replace(/[ \t]+$/, "");
+    const after = composerDraft.slice(end).replace(/^[ \t]+/, "");
+    updateAttachments(updater);
+    updateDraft(before && after ? `${before} ${after}` : `${before}${after}`);
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
+  const applyAtMatch = (relPath: string) => {
+    setAtState((prev) => ({ ...prev, open: false, loading: false }));
+    spliceTriggerRange(atState.start, atState.end, (prev) => appendMentionAttachment(prev, relPath));
+  };
+
   const applySlashCommand = (cmdName: string) => {
-    const before = composerDraft.slice(0, slashState.start).replace(/[ \t]+$/, "");
-    const after = composerDraft.slice(slashState.end).replace(/^[ \t]+/, "");
-    const nextDraft = before && after ? `${before} ${after}` : `${before}${after}`;
-    updateAttachments((prev) => appendCommandAttachment(prev, cmdName));
-    updateDraft(nextDraft);
     setSlashState({ open: false, start: 0, end: 0, query: "", selectedIdx: 0 });
-    window.requestAnimationFrame(() => textareaRef.current?.focus());
+    spliceTriggerRange(slashState.start, slashState.end, (prev) => appendCommandAttachment(prev, cmdName));
   };
 
   const triggerInsertSlash = () => {
@@ -341,39 +367,34 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     });
   };
 
-  const ingestFiles = async (fileList: File[]) => {
-    if (fileList.length === 0) return;
-    const client = getDesktopClient();
-    const res = await readBrowserFilesToAttachments(fileList, attachments, locale, {
-      resolveFilePath: (file) => client.getPathForFile?.(file) ?? null
-    });
+  const readLiveAttachments = () => {
+    const st = useDesktopStore.getState();
+    return targetDraftSessionArg ? st.composerAttachmentsBySession?.[targetDraftSessionArg] ?? EMPTY_ATTACHMENTS : st.composerAttachments;
+  };
+
+  const applyAttachmentResult = (res: { added: ComposerAttachment[]; errors: string[] }) => {
     if (res.added.length > 0) {
-      updateAttachments((prev) => [...prev, ...res.added]);
+      updateAttachments((prev) => {
+        const ids = new Set(prev.map((a) => a.id));
+        return [...prev, ...res.added.filter((a) => !ids.has(a.id))];
+      });
     }
     setAttachmentErrors(res.errors.length > 0 ? res.errors : []);
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
+  const ingestFiles = async (fileList: File[]) => {
+    if (fileList.length === 0) return;
+    const client = getDesktopClient();
+    applyAttachmentResult(await readBrowserFilesToAttachments(fileList, readLiveAttachments(), locale, {
+      resolveFilePath: (file) => client.getPathForFile?.(file) ?? null
+    }));
+  };
+
   const addFolderByPath = (rawPath: string) => {
-    const trimmed = rawPath.trim();
-    if (!trimmed) return;
-    updateAttachments((prev) => {
-      if (prev.some((a) => a.kind === "folder" && a.path.toLowerCase() === trimmed.toLowerCase())) {
-        return prev;
-      }
-      return [
-        ...prev,
-        {
-          id: `att-dir-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          kind: "folder",
-          name: extractFolderDisplayName(trimmed),
-          path: trimmed
-        }
-      ];
-    });
+    const res = appendFolderAttachments(readLiveAttachments(), [rawPath], locale, extractFolderDisplayName);
     setOpenMenu(null);
-    setAttachmentErrors([]);
-    window.requestAnimationFrame(() => textareaRef.current?.focus());
+    applyAttachmentResult(res);
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -450,8 +471,20 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     selectedIdx: number,
     setSelectedIdx: (updater: (prevIdx: number) => number) => void,
     onSelect: (item: T) => void,
-    onClose: () => void
+    onClose: () => void,
+    blockEmptyEnter = false
   ): boolean => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+      return true;
+    }
+    if ((e.key === "Enter" || e.key === "Tab") && items.length === 0) {
+      if (!blockEmptyEnter) return false;
+      e.preventDefault();
+      return true;
+    }
     if (items.length === 0) return false;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
@@ -463,11 +496,6 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       e.preventDefault();
       const chosen = items[selectedIdx];
       if (chosen) onSelect(chosen);
-      return true;
-    }
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
       return true;
     }
     return false;
@@ -484,7 +512,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         atState.selectedIdx,
         (fn) => setAtState((prev) => ({ ...prev, selectedIdx: fn(prev.selectedIdx) })),
         (item) => applyAtMatch(item.relPath),
-        () => setAtState((prev) => ({ ...prev, open: false }))
+        () => setAtState((prev) => ({ ...prev, open: false, loading: false })),
+        atState.loading
       )
     ) {
       return;
@@ -542,12 +571,21 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const activeEnvMenu: ComposerEnvMenuKind | null =
     openMenu === "env" || openMenu === "dir" || openMenu === "branch" ? openMenu : null;
 
+  const handleDropFiles = (e: React.DragEvent<HTMLDivElement>) => {
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
+    const hasFiles = (e.dataTransfer?.files?.length ?? 0) > 0 || Array.from(e.dataTransfer?.items ?? []).some((i) => i.kind === "file");
+    if (!hasFiles) return;
+    e.preventDefault();
+    const client = getDesktopClient();
+    void ingestDroppedDataTransfer(e.dataTransfer, readLiveAttachments(), locale, {
+      resolveFilePath: (f) => client.getPathForFile?.(f) ?? null,
+      resolveFolderName: extractFolderDisplayName
+    }).then(applyAttachmentResult);
+  };
+
   return (
-    <div
-      ref={containerRef}
-      data-testid="composer-root"
-      className={`@container relative mx-auto w-full ${widthClass} ${className}`}
-    >
+    <div ref={containerRef} data-testid="composer-root" data-composer-root="true" className={`@container relative mx-auto w-full ${widthClass} ${className}`}>
       <input
         ref={fileInputRef}
         type="file"
@@ -588,39 +626,15 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
       {/* 弹层锚点包裹层，确保所有向上弹层位于输入卡片上方且不遮挡输入 */}
       <div className="relative">
-        <ComposerFileSearchMenu open={atState.open} query={atState.query} matches={atState.matches} elapsedMs={atState.elapsedMs} selectedIdx={atState.selectedIdx} locale={locale} onSelectMatch={applyAtMatch} />
+        <ComposerFileSearchMenu open={atState.open} query={atState.query} matches={atState.matches} elapsedMs={atState.elapsedMs} selectedIdx={atState.selectedIdx} locale={locale} loading={atState.loading} onSelectMatch={applyAtMatch} />
         <ComposerSlashMenu open={slashState.open} commands={filteredCommands} selectedIdx={slashState.selectedIdx} locale={locale} query={slashState.query} totalCount={allCommands.length} onSelectCommand={applySlashCommand} />
 
         <div
           data-testid="composer-card"
-          onDragEnter={(e) => {
-            if (e.dataTransfer?.types?.includes("Files")) {
-              e.preventDefault();
-              dragDepthRef.current += 1;
-              setIsDraggingFiles(true);
-            }
-          }}
-          onDragOver={(e) => {
-            if (e.dataTransfer?.types?.includes("Files")) {
-              e.preventDefault();
-              e.dataTransfer.dropEffect = "copy";
-            }
-          }}
-          onDragLeave={() => {
-            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-            if (dragDepthRef.current === 0) {
-              setIsDraggingFiles(false);
-            }
-          }}
-          onDrop={(e) => {
-            dragDepthRef.current = 0;
-            setIsDraggingFiles(false);
-            const dropped = Array.from(e.dataTransfer?.files ?? []);
-            if (dropped.length > 0) {
-              e.preventDefault();
-              void ingestFiles(dropped);
-            }
-          }}
+          onDragEnter={(e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); dragDepthRef.current += 1; setIsDraggingFiles(true); } }}
+          onDragOver={(e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
+          onDragLeave={() => { dragDepthRef.current = Math.max(0, dragDepthRef.current - 1); if (dragDepthRef.current === 0) setIsDraggingFiles(false); }}
+          onDrop={handleDropFiles}
           className={`relative mx-auto w-full min-w-0 overflow-hidden ${widthClass} rounded-2xl border bg-[var(--bg-input)] transition-colors ${
             isDraggingFiles
               ? "border-dashed border-[var(--accent-primary)] bg-[var(--accent-soft)]"
@@ -637,13 +651,9 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           />
 
           <div className="flex items-end gap-1.5 px-2 py-1.5">
-            <ComposerPlusMenu
+            <ComposerPlusButton
               isOpen={openMenu === "plus"}
               onToggle={() => setOpenMenu(openMenu === "plus" ? null : "plus")}
-              onClose={() => setOpenMenu(null)}
-              onPickFiles={() => fileInputRef.current?.click()}
-              onAddFolderPath={addFolderByPath}
-              onTriggerSlash={triggerInsertSlash}
             />
 
             <div
@@ -750,10 +760,17 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           </div>
         </div>
 
+        <ComposerPlusMenu
+          isOpen={openMenu === "plus"}
+          onClose={() => setOpenMenu(null)}
+          onPickFiles={() => fileInputRef.current?.click()}
+          onAddFolderPath={addFolderByPath}
+          onTriggerSlash={triggerInsertSlash}
+        />
         <ComposerEnvPopovers showEnvBar={showEnvBar} activeMenu={activeEnvMenu} onClose={() => setOpenMenu(null)} />
         <ComposerModelMenu open={openMenu === "model"} onClose={() => setOpenMenu(null)} />
         <ComposerPermissionMenu open={openMenu === "perm"} onClose={() => setOpenMenu(null)} />
-        <ComposerContextPopover open={openMenu === "context"} mode={mode} contextUsage={contextUsage} hasMessages={activeMessages.length > 0} isRunning={isRunning} onClose={() => setOpenMenu(null)} />
+        <ComposerContextPopover open={openMenu === "context"} sessionId={targetDraftSessionArg} mode={mode} contextUsage={contextUsage} hasMessages={activeMessages.length > 0} isRunning={isRunning} onClose={() => setOpenMenu(null)} />
       </div>
 
       <ComposerVoiceErrorBanner voiceError={voice.voiceError} locale={locale} onOpenSettings={voice.openVoiceSettings} onDismiss={voice.clearVoiceError} />

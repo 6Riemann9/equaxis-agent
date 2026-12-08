@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { useContext, useMemo } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { splitTextByFindQuery } from "../lib/chat-find";
@@ -9,6 +9,21 @@ import { ChatFileLinkPill } from "./ChatFileLinkPill";
 import { CodeBlock } from "./CodeBlock";
 
 export const MARKDOWN_REMARK_PLUGINS = [remarkGfm];
+
+const MarkdownFindContext = React.createContext<{ query: string; isActiveMatch: boolean }>({
+  query: "",
+  isActiveMatch: false
+});
+
+function extractNodeText(node: React.ReactNode): string {
+  if (node === null || node === undefined || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractNodeText).join("");
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractNodeText(node.props?.children);
+  }
+  return "";
+}
 
 function renderHighlightedChildren(
   children: React.ReactNode,
@@ -24,6 +39,7 @@ function renderHighlightedChildren(
         <mark
           key={idx}
           data-testid="chat-find-highlight"
+          data-find-active={isActiveMatch ? "true" : undefined}
           className={
             isActiveMatch
               ? "rounded-sm bg-[var(--accent-primary)]/35 px-0.5 text-[var(--text-primary)] ring-1 ring-[var(--accent-primary)]"
@@ -55,27 +71,37 @@ const MarkdownCode: React.FC<CodeElementProps> = ({
   ...rest
 }) => {
   const cwd = useDesktopStore((s) => s.cwd);
-  const raw = String(children ?? "").replace(/\n$/, "");
+  const { query, isActiveMatch } = useContext(MarkdownFindContext);
+  const raw = extractNodeText(children).replace(/\n$/, "");
   const match = /language-([^\s]+)/.exec(className || "");
   const isBlock = Boolean(match) || raw.includes("\n");
   if (!isBlock) {
+    const highlighted = renderHighlightedChildren(children, query, isActiveMatch);
     const fileTarget = resolveChatFileTarget(raw, cwd);
     if (fileTarget) {
-      return <ChatFileLinkPill target={fileTarget} label={children} />;
+      return <ChatFileLinkPill target={fileTarget} label={highlighted} />;
     }
     return (
       <code
         {...rest}
         className="rounded-[5px] bg-[var(--bg-elevated)]/80 px-1.5 py-[1px] font-mono text-[0.88em] text-[var(--accent-primary)]"
       >
-        {children}
+        {highlighted}
       </code>
     );
   }
-  return <CodeBlock code={raw} language={match?.[1] || "text"} className="my-3" />;
+  return (
+    <CodeBlock
+      code={raw}
+      language={match?.[1] || "text"}
+      className="my-3"
+      highlightQuery={query}
+      isActiveFindMatch={isActiveMatch}
+    />
+  );
 };
 
-const MarkdownLink: React.FC<AnchorElementProps> = ({
+export const ChatMarkdownLink: React.FC<AnchorElementProps> = ({
   href = "",
   children,
   node: _node,
@@ -84,6 +110,7 @@ const MarkdownLink: React.FC<AnchorElementProps> = ({
   const cwd = useDesktopStore((s) => s.cwd);
   const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
+  const { query, isActiveMatch } = useContext(MarkdownFindContext);
   const fileTarget = resolveChatFileTarget(href, cwd);
 
   return (
@@ -98,75 +125,63 @@ const MarkdownLink: React.FC<AnchorElementProps> = ({
           } else {
             void openFileEditor(fileTarget.relPath);
           }
-        } else if (/^https?:\/\//i.test(href)) {
+          return;
+        }
+        if (/^https?:\/\//i.test(href)) {
           e.preventDefault();
           void getDesktopClient().openExternal?.(href);
+          return;
+        }
+        if (!href.startsWith("#")) {
+          e.preventDefault();
         }
       }}
     >
-      {children}
+      {renderHighlightedChildren(children, query, isActiveMatch)}
     </a>
   );
 };
 
 const MarkdownPre: NonNullable<Components["pre"]> = ({ children }) => <>{children}</>;
 
+export const ChatMarkdownTable: NonNullable<Components["table"]> = ({ node: _node, ...rest }) => (
+  <div className="my-2 w-full overflow-x-auto">
+    <table {...rest} />
+  </div>
+);
+
+function createHighlightedTag<K extends keyof React.JSX.IntrinsicElements>(Tag: K) {
+  const Wrapped: React.FC<Record<string, unknown> & { children?: React.ReactNode }> = ({
+    children,
+    node: _node,
+    ...rest
+  }) => {
+    const { query, isActiveMatch } = useContext(MarkdownFindContext);
+    return React.createElement(Tag, rest, renderHighlightedChildren(children, query, isActiveMatch));
+  };
+  return Wrapped;
+}
+
 export const CHAT_MARKDOWN_COMPONENTS: Components = {
   code: MarkdownCode as Components["code"],
-  a: MarkdownLink as Components["a"],
-  pre: MarkdownPre
+  a: ChatMarkdownLink as Components["a"],
+  pre: MarkdownPre,
+  table: ChatMarkdownTable,
+  p: createHighlightedTag("p") as Components["p"],
+  li: createHighlightedTag("li") as Components["li"],
+  h1: createHighlightedTag("h1") as Components["h1"],
+  h2: createHighlightedTag("h2") as Components["h2"],
+  h3: createHighlightedTag("h3") as Components["h3"],
+  h4: createHighlightedTag("h4") as Components["h4"],
+  h5: createHighlightedTag("h5") as Components["h5"],
+  h6: createHighlightedTag("h6") as Components["h6"],
+  blockquote: createHighlightedTag("blockquote") as Components["blockquote"],
+  strong: createHighlightedTag("strong") as Components["strong"],
+  em: createHighlightedTag("em") as Components["em"],
+  del: createHighlightedTag("del") as Components["del"],
+  td: createHighlightedTag("td") as Components["td"],
+  th: createHighlightedTag("th") as Components["th"]
 };
-
-function buildHighlightedMarkdownComponents(query: string, isActiveMatch: boolean): Components {
-  const wrapTag = <K extends keyof React.JSX.IntrinsicElements>(Tag: K) => {
-    const Wrapped: React.FC<Record<string, unknown> & { children?: React.ReactNode }> = ({
-      children,
-      node: _node,
-      ...rest
-    }) => React.createElement(Tag, rest, renderHighlightedChildren(children, query, isActiveMatch));
-    return Wrapped;
-  };
-  return {
-    ...CHAT_MARKDOWN_COMPONENTS,
-    p: wrapTag("p") as Components["p"],
-    li: wrapTag("li") as Components["li"],
-    h1: wrapTag("h1") as Components["h1"],
-    h2: wrapTag("h2") as Components["h2"],
-    h3: wrapTag("h3") as Components["h3"],
-    h4: wrapTag("h4") as Components["h4"],
-    h5: wrapTag("h5") as Components["h5"],
-    h6: wrapTag("h6") as Components["h6"],
-    blockquote: wrapTag("blockquote") as Components["blockquote"],
-    strong: wrapTag("strong") as Components["strong"],
-    em: wrapTag("em") as Components["em"],
-    del: wrapTag("del") as Components["del"],
-    td: wrapTag("td") as Components["td"],
-    th: wrapTag("th") as Components["th"],
-    code: (({ className, children, node: _node, ...rest }: CodeElementProps) => {
-      const raw = String(children ?? "").replace(/\n$/, "");
-      const match = /language-([^\s]+)/.exec(className || "");
-      if (Boolean(match) || raw.includes("\n")) {
-        return (
-          <CodeBlock
-            code={raw}
-            language={match?.[1] || "text"}
-            className="my-3"
-            highlightQuery={query}
-            isActiveFindMatch={isActiveMatch}
-          />
-        );
-      }
-      return (
-        <MarkdownCode className={className} {...rest}>
-          {renderHighlightedChildren(children, query, isActiveMatch)}
-        </MarkdownCode>
-      );
-    }) as Components["code"],
-    a: (({ children, node: _node, ...rest }: AnchorElementProps) => (
-      <MarkdownLink {...rest}>{renderHighlightedChildren(children, query, isActiveMatch)}</MarkdownLink>
-    )) as Components["a"]
-  };
-}
 
 export interface ChatMarkdownContentProps {
   text: string;
@@ -174,23 +189,22 @@ export interface ChatMarkdownContentProps {
   isActiveFindMatch?: boolean;
 }
 
-/** 对话消息共享 Markdown 渲染器（模块级固定组件映射，防止虚拟列表滚动重渲时重建代码块与子树） */
+/** 对话消息共享 Markdown 渲染器（通过 Context 传递搜索高亮，模块级组件映射恒定以防止 CodeBlock 闪烁重建） */
 export const ChatMarkdownContent: React.FC<ChatMarkdownContentProps> = React.memo(
   ({ text, highlightQuery = "", isActiveFindMatch = false }) => {
     const cleanQuery = highlightQuery.trim();
-    const components = useMemo(
-      () =>
-        cleanQuery
-          ? buildHighlightedMarkdownComponents(cleanQuery, isActiveFindMatch)
-          : CHAT_MARKDOWN_COMPONENTS,
+    const contextValue = useMemo(
+      () => ({ query: cleanQuery, isActiveMatch: isActiveFindMatch }),
       [cleanQuery, isActiveFindMatch]
     );
     return (
-      <div className="equaxis-markdown">
-        <Markdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} components={components}>
-          {text}
-        </Markdown>
-      </div>
+      <MarkdownFindContext.Provider value={contextValue}>
+        <div className="equaxis-markdown">
+          <Markdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} components={CHAT_MARKDOWN_COMPONENTS}>
+            {text}
+          </Markdown>
+        </div>
+      </MarkdownFindContext.Provider>
     );
   }
 );

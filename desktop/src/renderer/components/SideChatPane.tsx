@@ -3,7 +3,9 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ArrowUp, Eraser, Quote, Sparkles, StickyNote, X } from "lucide-react";
 import { translate, useT } from "../lib/i18n";
+import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
+import { ChatMarkdownLink, ChatMarkdownTable } from "./ChatMarkdownContent";
 import { CodeBlock } from "./CodeBlock";
 
 const SIDE_CHAT_REMARK_PLUGINS = [remarkGfm];
@@ -34,7 +36,9 @@ const SideChatPre: NonNullable<Components["pre"]> = ({ children }) => <>{childre
 
 const SIDE_CHAT_MARKDOWN_COMPONENTS: Components = {
   code: SideChatCode,
-  pre: SideChatPre
+  pre: SideChatPre,
+  a: ChatMarkdownLink as Components["a"],
+  table: ChatMarkdownTable
 };
 
 export const SideChatPane: React.FC = () => {
@@ -119,8 +123,9 @@ export const SideChatPane: React.FC = () => {
                 <button
                   key={chip}
                   type="button"
+                  disabled={sideChatLoading}
                   onClick={() => void askSideChat(chip)}
-                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-left text-[11.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)]/45 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-left text-[11.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)]/45 hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-50"
                 >
                   {chip}
                 </button>
@@ -149,7 +154,7 @@ export const SideChatPane: React.FC = () => {
                       </div>
                     </div>
                   )}
-                  <div className="whitespace-pre-wrap">{msg.text}</div>
+                  <div className="whitespace-pre-wrap break-words">{msg.text}</div>
                 </div>
               </div>
             ) : (
@@ -213,7 +218,7 @@ export const SideChatPane: React.FC = () => {
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (isImeComposingKeyEvent(e)) return;
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 void handleSubmit();

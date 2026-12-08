@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Check, Copy, GitFork, Pencil, Pin, RotateCcw, Send, X } from "lucide-react";
 import { formatCompactMessageDate, formatRelativeMessageTime } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 
 function useCopyWithFeedback(text: string): { copied: boolean; triggerCopy: () => void } {
   const [copied, setCopied] = useState(false);
@@ -169,9 +170,10 @@ export const UserMessageInlineEditor: React.FC<UserMessageInlineEditorProps> = (
         value={draft}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing) return;
+          if (isImeComposingKeyEvent(e)) return;
           if (e.key === "Escape") {
             e.preventDefault();
+            e.stopPropagation();
             onCancel();
           } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && canSend) {
             e.preventDefault();

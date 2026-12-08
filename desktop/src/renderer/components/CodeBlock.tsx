@@ -150,6 +150,7 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
                       <mark
                         key={idx}
                         data-testid="chat-find-highlight"
+                        data-find-active={isActiveFindMatch ? "true" : undefined}
                         className="rounded-sm bg-[var(--accent-primary)]/35 px-0.5 text-[var(--text-primary)]"
                       >
                         {seg.text}

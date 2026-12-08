@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Check,
   Cloud,
@@ -44,16 +44,41 @@ export const ComposerEnvPopovers: React.FC<{
   const [wtBranch, setWtBranch] = useState("");
   const [wtIncludeSync, setWtIncludeSync] = useState(true);
   const [creatingWt, setCreatingWt] = useState(false);
-  const [wtResultNote, setWtResultNote] = useState<string | null>(null);
+  const [wtResultNote, setWtResultNote] = useState<{ text: string; isError: boolean } | null>(null);
+  const wtCloseTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setPathDraft(cwd);
   }, [cwd]);
 
+  useEffect(() => {
+    if (activeMenu !== "branch") {
+      if (wtCloseTimerRef.current !== null) {
+        window.clearTimeout(wtCloseTimerRef.current);
+        wtCloseTimerRef.current = null;
+      }
+      setWtResultNote(null);
+    }
+  }, [activeMenu]);
+
+  useEffect(
+    () => () => {
+      if (wtCloseTimerRef.current !== null) {
+        window.clearTimeout(wtCloseTimerRef.current);
+        wtCloseTimerRef.current = null;
+      }
+    },
+    []
+  );
+
   const handleCreateWorktree = async (e: React.FormEvent) => {
     e.preventDefault();
     const branch = wtBranch.trim();
     if (!branch || !cwd || creatingWt) return;
+    if (wtCloseTimerRef.current !== null) {
+      window.clearTimeout(wtCloseTimerRef.current);
+      wtCloseTimerRef.current = null;
+    }
     setCreatingWt(true);
     setWtResultNote(null);
     try {
@@ -63,17 +88,32 @@ export const ComposerEnvPopovers: React.FC<{
         includeSync: wtIncludeSync
       });
       setWtBranch("");
-      if (res.copiedIncludes.length > 0) {
-        setWtResultNote(t("ccs.composer.syncedIncludes", { items: res.copiedIncludes.join(", ") }));
+      const hasSyncedIncludes = res.copiedIncludes.length > 0;
+      if (hasSyncedIncludes) {
+        setWtResultNote({
+          text: t("ccs.composer.syncedIncludes", { items: res.copiedIncludes.join(", ") }),
+          isError: false
+        });
       }
       if (res.path) {
         await switchWorkspace(res.path);
       } else {
         await refreshGit(cwd);
       }
-      onClose();
+      if (hasSyncedIncludes) {
+        // 同步 .worktreeinclude 后保留短暂提示框供用户确认，再自动收起
+        wtCloseTimerRef.current = window.setTimeout(() => {
+          wtCloseTimerRef.current = null;
+          onClose();
+        }, 2200);
+      } else {
+        onClose();
+      }
     } catch (err) {
-      setWtResultNote(err instanceof Error ? err.message : String(err));
+      setWtResultNote({
+        text: err instanceof Error ? err.message : String(err),
+        isError: true
+      });
     } finally {
       setCreatingWt(false);
     }
@@ -85,7 +125,7 @@ export const ComposerEnvPopovers: React.FC<{
     <>
       {activeMenu === "env" && (
         <div
-          className="absolute bottom-full left-0 z-50 mb-2 w-72 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2 text-[var(--text-primary)]"
+          className="absolute bottom-full left-0 z-50 mb-2 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2 text-[var(--text-primary)]"
           style={{ boxShadow: "var(--shadow-popover)" }}
         >
           <div className="mb-1 px-2 py-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
@@ -211,7 +251,7 @@ export const ComposerEnvPopovers: React.FC<{
 
       {activeMenu === "dir" && (
         <div
-          className="absolute bottom-full left-0 z-50 mb-2 w-[360px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[var(--text-primary)]"
+          className="absolute bottom-full left-0 z-50 mb-2 w-[360px] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[var(--text-primary)]"
           style={{ boxShadow: "var(--shadow-popover)" }}
         >
           <div className="mb-2 flex items-center justify-between">
@@ -288,7 +328,7 @@ export const ComposerEnvPopovers: React.FC<{
 
       {activeMenu === "branch" && (
         <div
-          className="absolute bottom-full left-0 z-50 mb-2 w-[380px] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[var(--text-primary)]"
+          className="absolute bottom-full left-0 z-50 mb-2 w-[380px] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[var(--text-primary)]"
           style={{ boxShadow: "var(--shadow-popover)" }}
         >
           <form
@@ -324,7 +364,14 @@ export const ComposerEnvPopovers: React.FC<{
               <span>{t("ccs.composer.syncIncludesLabel")}</span>
             </label>
             {wtResultNote && (
-              <div className="mt-1.5 text-[10.5px] text-[var(--accent-primary)]">{wtResultNote}</div>
+              <div
+                role={wtResultNote.isError ? "alert" : undefined}
+                className={`mt-1.5 text-[10.5px] ${
+                  wtResultNote.isError ? "text-[var(--status-danger)]" : "text-[var(--accent-primary)]"
+                }`}
+              >
+                {wtResultNote.text}
+              </div>
             )}
           </form>
 

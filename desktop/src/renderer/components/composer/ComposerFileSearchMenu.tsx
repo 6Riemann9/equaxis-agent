@@ -10,6 +10,7 @@ export interface ComposerFileSearchMenuProps {
   elapsedMs: number;
   selectedIdx: number;
   locale: Locale;
+  loading?: boolean;
   onSelectMatch: (relPath: string) => void;
 }
 
@@ -21,6 +22,7 @@ export const ComposerFileSearchMenu: React.FC<ComposerFileSearchMenuProps> = ({
   elapsedMs,
   selectedIdx,
   locale,
+  loading = false,
   onSelectMatch
 }) => {
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -35,6 +37,7 @@ export const ComposerFileSearchMenu: React.FC<ComposerFileSearchMenuProps> = ({
 
   return (
     <div
+      role="listbox"
       className="absolute bottom-full left-0 z-50 mb-2 w-full max-w-xl overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)]"
       style={{ boxShadow: "var(--shadow-popover)" }}
     >
@@ -48,7 +51,7 @@ export const ComposerFileSearchMenu: React.FC<ComposerFileSearchMenuProps> = ({
       <div className="max-h-56 overflow-y-auto p-1">
         {matches.length === 0 ? (
           <div className="px-3 py-2.5 text-[11.5px] text-[var(--text-muted)]">
-            {translate(locale, "noMatches")}
+            {loading ? translate(locale, "ccs.composer.loading") : translate(locale, "noMatches")}
           </div>
         ) : (
           matches.map((m, idx) => (

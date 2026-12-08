@@ -1,16 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { AlertCircle, ArrowDown, Lock, Pin, X } from "lucide-react";
-import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
-import { useIsSessionAborting } from "../lib/abort-state";
-import { formatApprovalSystemNoticeText } from "../lib/approval-display";
-import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
+import { ArrowDown, Lock, Pin, X } from "lucide-react";
 import { wrapPromptInstruction } from "@shared/prompt-instruction";
+import { useIsSessionAborting } from "../lib/abort-state";
+import { findMatchesInMessages } from "../lib/chat-find";
 import {
   buildMessageIndexToDisplayIndex,
   extractCompletedAskUserItems,
-  groupMessagesIntoTurnItems,
-  type AssistantTurnGroup
+  groupMessagesIntoTurnItems
 } from "../lib/chat-turn-groups";
 import { translate, useT } from "../lib/i18n";
 import {
@@ -25,22 +22,20 @@ import { AgentActivityBar } from "./AgentActivityBar";
 import { ChatApprovalsBar } from "./ChatApprovalsBar";
 import { ChatMarkdownContent } from "./ChatMarkdownContent";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
-import { getCleanUserMessageText, UserMessageContent } from "./chat/UserMessageContent";
 import { EquaxisMark } from "./EquaxisMark";
-import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
+import { NerdChevronIcon } from "./NerdIcons";
 import { PlanConfirmationCard } from "./PlanConfirmationCard";
 import { AskUserSummaryCard } from "./chat/AskUserSummaryCard";
-import { AssistantTurnWorkFold } from "./chat/AssistantTurnWorkFold";
 import { ChatContextMenu, useChatContextMenu } from "./chat/ChatContextMenu";
 import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
+import { AssistantMessageActionBar } from "./chat/ChatMessageActionBar";
 import {
-  AssistantMessageActionBar,
-  UserMessageActionBar,
-  UserMessageInlineEditor
-} from "./chat/ChatMessageActionBar";
+  AssistantTurnMessageRow,
+  SystemAndUserMessageRow,
+  type ChatMessageRowProps
+} from "./chat/ChatMessageRow";
 import {
   CopyMessageButton,
-  HighlightedText,
   SharedThinkingFold,
   SharedToolCard
 } from "./chat/ChatMessageShared";
@@ -54,7 +49,6 @@ import {
   SwarmWorkerSessionBanner
 } from "./swarm/SwarmLaunchCard";
 import { TodoProgressDock } from "./TodoProgressDock";
-import { UserAvatar } from "./UserAvatar";
 
 let lastVisitedMainSessionId: string | null = null;
 
@@ -63,35 +57,11 @@ export interface ChatThreadPaneProps {
   isSplitCompare?: boolean;
   isWorkspaceTile?: boolean;
   composerMode?: "code" | "chat";
+  findScopeId?: string;
+  isPrimaryFindPane?: boolean;
   onCloseSplit?: () => void;
 }
-export const MessageRow: React.FC<{
-  message: ChatMessage;
-  turnGroup?: AssistantTurnGroup;
-  verbosity: VerbosityMode;
-  widthClass: string;
-  defaultView: DefaultTranscriptView;
-  userAvatar: string;
-  highlightQuery?: string;
-  isActiveFindMatch?: boolean;
-  activeHitMessageId?: string | null;
-  activeFindSection?: ChatFindSection | null;
-  onExecuteAuto: () => void;
-  onExecuteStep: () => void;
-  onExecuteSwarm: () => void;
-  onRefinePlan: () => void;
-  isPinned?: boolean;
-  isSessionRunning?: boolean;
-  isReadOnly?: boolean;
-  isEditing?: boolean;
-  submittingEdit?: boolean;
-  onStartEdit?: () => void;
-  onCancelEdit?: () => void;
-  onSubmitEdit?: (nextText: string) => void;
-  onRetry?: () => void;
-  onFork?: (targetMessageId: string) => void;
-  onTogglePin?: (targetMessageId: string) => void;
-}> = React.memo(({
+export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
   message,
   turnGroup,
   verbosity,
@@ -122,225 +92,63 @@ export const MessageRow: React.FC<{
   const t = useT(locale);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
 
-  if (message.role === "system") {
+  if (message.role === "system" || message.role === "user") {
     return (
-      <div
-        data-find-active={isActiveFindMatch ? "true" : undefined}
-        className={`mx-auto w-full ${widthClass} py-2 ${isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/45" : ""}`}
-      >
-        <div className="flex items-start gap-2.5 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
-          <div className="whitespace-pre-wrap leading-relaxed">
-            <HighlightedText
-              text={formatApprovalSystemNoticeText(message.text, locale)}
-              query={highlightQuery}
-              active={isActiveFindMatch}
-            />
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  if (message.role === "user") {
-    const cleanCopyText = getCleanUserMessageText(message.text);
-    return (
-      <div
-        data-find-active={isActiveFindMatch ? "true" : undefined}
-        data-chat-message-root="true"
-        className={`group/user mx-auto flex w-full ${widthClass} flex-col items-end py-1`}
-      >
-        <div className="flex w-full items-end justify-end gap-2.5">
-          {isEditing && onCancelEdit && onSubmitEdit ? (
-            <UserMessageInlineEditor
-              initialText={cleanCopyText}
-              locale={locale}
-              submitting={submittingEdit}
-              onCancel={onCancelEdit}
-              onSubmit={onSubmitEdit}
-            />
-          ) : (
-            <div
-              className={`max-w-[85%] rounded-2xl bg-[var(--bg-surface)]/92 px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)] ${
-                isActiveFindMatch ? "ring-1 ring-[var(--accent-primary)]/60" : ""
-              }`}
-              style={{ fontFamily: "var(--font-response)" }}
-            >
-              <UserMessageContent
-                text={message.text}
-                attachments={message.attachments}
-                locale={locale}
-                highlightQuery={highlightQuery}
-                isActiveFindMatch={isActiveFindMatch}
-                attachmentsSlot={<MessageAttachmentsList attachments={message.attachments} />}
-              />
-              {message.reviewComments && message.reviewComments.length > 0 && (
-                <div className="mt-2 flex flex-wrap gap-1.5 pt-1.5">
-                  {message.reviewComments.map((rc) => (
-                    <span
-                      key={rc.id}
-                      className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--accent-primary)]"
-                    >
-                      <NerdFileIcon fileName={rc.filePath} className="h-3 w-3" />
-                      {rc.filePath}:{rc.line}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-          {userAvatar && <UserAvatar avatar={userAvatar} sizeClass="h-7 w-7" />}
-        </div>
-        {!isEditing && (
-          <div className={userAvatar ? "pr-9" : undefined}>
-            <UserMessageActionBar
-              timestamp={message.timestamp}
-              copyText={cleanCopyText}
-              locale={locale}
-              disabledActions={isReadOnly || isSessionRunning}
-              onFork={onFork ? () => onFork(message.entryId ?? message.id) : undefined}
-              onRetry={onRetry}
-              onEdit={onStartEdit}
-            />
-          </div>
-        )}
-        <span className="hidden" aria-hidden="true" data-message-copy-value={cleanCopyText} />
-      </div>
+      <SystemAndUserMessageRow
+        message={message}
+        widthClass={widthClass}
+        userAvatar={userAvatar}
+        highlightQuery={highlightQuery}
+        isActiveFindMatch={isActiveFindMatch}
+        isSessionRunning={isSessionRunning}
+        isReadOnly={isReadOnly}
+        isEditing={isEditing}
+        submittingEdit={submittingEdit}
+        attachmentsSlot={<MessageAttachmentsList attachments={message.attachments} />}
+        onStartEdit={onStartEdit}
+        onCancelEdit={onCancelEdit}
+        onSubmitEdit={onSubmitEdit}
+        onRetry={onRetry}
+        onFork={onFork}
+      />
     );
   }
 
   if (turnGroup) {
-    const headerMsg = turnGroup.lastMessage;
-    const displayModelLabel =
-      headerMsg.modelLabel || turnGroup.messages.find((m) => Boolean(m.modelLabel))?.modelLabel;
-    const copyText =
-      turnGroup.finalMessage?.text ?? (!turnGroup.hasProcess ? headerMsg.text : "");
-    const allTools = turnGroup.messages.flatMap((m) => m.tools ?? []);
-    const askUserItems = extractCompletedAskUserItems(turnGroup.messages);
-    const hasRunningTool = allTools.some((t) => t.status === "running");
-    const hasFinalText = Boolean(turnGroup.finalMessage?.text?.trim());
-    const turnAborted = !turnGroup.isActive && Boolean(headerMsg.aborted);
-
     return (
-      <div
-        data-find-active={isActiveFindMatch ? "true" : undefined}
-        data-chat-message-root="true"
-        className={`group mx-auto w-full ${widthClass} py-3.5 ${
-          isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/40" : ""
-        }`}
-      >
-        <div className="mb-2.5 flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
-          <div className="flex items-center gap-2">
-            <EquaxisMark className="h-4.5 w-4.5 shrink-0" thinking={turnGroup.isActive} />
-            <span className="font-semibold text-[var(--text-primary)]">Equaxis</span>
-            {displayModelLabel && (
-              <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-                · {displayModelLabel}
-              </span>
-            )}
-            {isPinned && (
-              <span className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
-                <Pin className="h-2.5 w-2.5" />
-                {t("ccs.chat.pinnedBadge")}
-              </span>
-            )}
-            {turnAborted && (
-              <span
-                data-testid="assistant-aborted-badge"
-                className="rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]"
-              >
-                {translate(locale, "messageAborted")}
-              </span>
-            )}
-            {turnGroup.isActive && (
-              <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--status-ok)]">
-                <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-                {hasRunningTool
-                  ? locale === "zh"
-                    ? "执行工具中"
-                    : "Running tool"
-                  : hasFinalText
-                    ? locale === "zh"
-                      ? "生成中"
-                      : "Generating"
-                    : locale === "zh"
-                      ? "生成中"
-                      : "Generating"}
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2">
-            <CopyMessageButton text={copyText} isZh={locale === "zh"} />
-            <span className="tabular-nums font-mono text-[10px]">
-              {new Date(headerMsg.timestamp).toLocaleTimeString([], {
-                hour: "2-digit",
-                minute: "2-digit",
-                second: "2-digit"
-              })}
-            </span>
-          </div>
-        </div>
-
-        <AssistantTurnWorkFold
-          group={turnGroup}
-          locale={locale}
-          verbosity={verbosity}
-          defaultView={defaultView}
-          highlightQuery={highlightQuery}
-          activeHitMessageId={activeHitMessageId}
-          activeFindSection={activeFindSection}
-        />
-
-        <AskUserSummaryCard items={askUserItems} locale={locale} />
-
-        {turnGroup.finalMessage?.text && (
-          <ChatMarkdownContent
-            text={turnGroup.finalMessage.text}
-            highlightQuery={highlightQuery}
-            isActiveFindMatch={
-              isActiveFindMatch &&
-              activeFindSection === "text" &&
-              (!activeHitMessageId || activeHitMessageId === turnGroup.finalMessage.id)
-            }
-          />
-        )}
-
-        {allTools.some((t) => isSwarmToolName(t.name)) && (
-          <SwarmMessageActionBanner tools={allTools} isZh={locale === "zh"} />
-        )}
-
-        {headerMsg.planPending && !turnGroup.isActive && (
-          <PlanConfirmationCard
-            locale={locale}
-            onExecuteAuto={onExecuteAuto}
-            onExecuteStep={onExecuteStep}
-            onExecuteSwarm={onExecuteSwarm}
-            onRefinePlan={onRefinePlan}
-          />
-        )}
-
-        {!turnGroup.isActive && (onFork || onTogglePin || copyText.trim().length > 0) && (
-          <AssistantMessageActionBar
-            timestamp={headerMsg.timestamp}
-            copyText={copyText}
-            locale={locale}
-            pinned={isPinned}
-            disabledActions={isReadOnly || isSessionRunning}
-            onFork={onFork ? () => onFork(headerMsg.entryId ?? headerMsg.id) : undefined}
-            onTogglePin={onTogglePin ? () => onTogglePin(turnGroup.id) : undefined}
-          />
-        )}
-        <span className="hidden" aria-hidden="true" data-message-copy-value={copyText} />
-      </div>
+      <AssistantTurnMessageRow
+        turnGroup={turnGroup}
+        verbosity={verbosity}
+        widthClass={widthClass}
+        defaultView={defaultView}
+        highlightQuery={highlightQuery}
+        isActiveFindMatch={isActiveFindMatch}
+        activeHitMessageId={activeHitMessageId}
+        activeFindSection={activeFindSection}
+        isPinned={isPinned}
+        isSessionRunning={isSessionRunning}
+        isReadOnly={isReadOnly}
+        onExecuteAuto={onExecuteAuto}
+        onExecuteStep={onExecuteStep}
+        onExecuteSwarm={onExecuteSwarm}
+        onRefinePlan={onRefinePlan}
+        onFork={onFork}
+        onTogglePin={onTogglePin}
+      />
     );
   }
 
   const hasThinking = Boolean(message.thinking);
   const toolCount = message.tools?.length ?? 0;
   const askUserItems = extractCompletedAskUserItems([message]);
-  const hasErrorTool = Boolean(message.tools?.some((t) => t.status === "error"));
+  const hasErrorTool = Boolean(message.tools?.some((tool) => tool.status === "error"));
   const collapseDetails = verbosity === "summary" && !summaryExpanded && !hasErrorTool;
+  const collapsedParts = [
+    hasThinking ? t("ccs.chat.summaryCollapsedThinking") : "",
+    toolCount > 0 ? t("ccs.chat.summaryCollapsedTools", { count: toolCount }) : ""
+  ]
+    .filter(Boolean)
+    .join(t("ccs.chat.summaryCollapsedJoin"));
 
   return (
     <div
@@ -377,27 +185,19 @@ export const MessageRow: React.FC<{
           {message.streaming && (
             <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--status-ok)]">
               <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-              {message.tools?.some((t) => t.status === "running")
-                ? locale === "zh"
-                  ? "执行工具中"
-                  : "Running tool"
+              {message.tools?.some((tool) => tool.status === "running")
+                ? t("ccs.chat.runningTool")
                 : message.text.trim().length > 0
-                  ? locale === "zh"
-                    ? "生成中"
-                    : "Generating"
-                  : (message.thinking ?? "").trim().length > 0 && (message.tools?.length ?? 0) === 0
-                    ? locale === "zh"
-                      ? "思考中"
-                      : "Thinking"
-                    : locale === "zh"
-                      ? "生成中"
-                      : "Generating"}
+                  ? t("ccs.chat.generatingLabel")
+                  : (message.thinking ?? "").trim().length > 0 && toolCount === 0
+                    ? t("ccs.chat.thinkingLabel")
+                    : t("ccs.chat.generatingLabel")}
             </span>
           )}
         </div>
 
         <div className="flex items-center gap-2">
-          <CopyMessageButton text={message.text} isZh={locale === "zh"} />
+          <CopyMessageButton text={message.text} locale={locale} />
           <span className="tabular-nums font-mono text-[10px]">
             {new Date(message.timestamp).toLocaleTimeString([], {
               hour: "2-digit",
@@ -425,15 +225,7 @@ export const MessageRow: React.FC<{
             className="mb-2.5 inline-flex items-center gap-2 rounded-lg bg-[var(--bg-surface)]/80 px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <NerdChevronIcon direction="right" className="h-3 w-3 text-[var(--accent-primary)]" />
-            <span>
-              {locale === "zh"
-                ? `精简视图：已折叠 ${hasThinking ? "推理过程" : ""}${
-                    hasThinking && toolCount > 0 ? " 与 " : ""
-                  }${toolCount > 0 ? `${toolCount} 个工具调用` : ""}`
-                : `Summary: collapsed ${hasThinking ? "thinking" : ""}${
-                    hasThinking && toolCount > 0 ? " & " : ""
-                  }${toolCount > 0 ? `${toolCount} tool calls` : ""}`}
-            </span>
+            <span>{t("ccs.chat.summaryCollapsedPrefix", { parts: collapsedParts })}</span>
           </button>
           {toolCount === 0 && message.text && (
             <ChatMarkdownContent
@@ -452,7 +244,7 @@ export const MessageRow: React.FC<{
               className="mb-2 inline-flex items-center gap-1 text-[10.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             >
               <NerdChevronIcon direction="down" className="h-3 w-3" />
-              {locale === "zh" ? "收起过程详情" : "Collapse details"}
+              {t("ccs.chat.summaryCollapseDetails")}
             </button>
           )}
 
@@ -493,8 +285,8 @@ export const MessageRow: React.FC<{
         </>
       )}
 
-      {message.tools?.some((t) => isSwarmToolName(t.name)) && (
-        <SwarmMessageActionBanner tools={message.tools} isZh={locale === "zh"} />
+      {message.tools?.some((tool) => isSwarmToolName(tool.name)) && (
+        <SwarmMessageActionBanner tools={message.tools} locale={locale} />
       )}
 
       <AskUserSummaryCard items={askUserItems} locale={locale} />
@@ -531,6 +323,8 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   isSplitCompare = false,
   isWorkspaceTile = false,
   composerMode = "code",
+  findScopeId,
+  isPrimaryFindPane,
   onCloseSplit
 }) => {
   const locale = useDesktopStore((s) => s.locale);
@@ -612,6 +406,8 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [submittingEdit, setSubmittingEdit] = useState(false);
+  const submittingEditRef = useRef(false);
+  const generatedScopeId = useId();
   const contextMenu = useChatContextMenu(scrollParentRef);
   const pinnedMessageSet = useMemo(
     () => new Set(targetSessionId ? sessionMeta[targetSessionId]?.pinnedMessageIds ?? [] : []),
@@ -670,9 +466,18 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   });
   const totalVirtualSize = virtualizer.getTotalSize();
 
+  const resolvedScopeId =
+    findScopeId ??
+    (isSplitCompare
+      ? `code-split:${targetSessionId ?? generatedScopeId}`
+      : isWorkspaceTile
+        ? `tile:${targetSessionId ?? generatedScopeId}`
+        : "code-primary");
+  const resolvedIsPrimaryPane = isPrimaryFindPane ?? (!isSplitCompare && !isWorkspaceTile);
+
   const find = useChatFindController({
-    scopeId: isSplitCompare ? "code-split" : "code-primary",
-    isPrimaryPane: !isSplitCompare,
+    scopeId: resolvedScopeId,
+    isPrimaryPane: resolvedIsPrimaryPane,
     sessionId: targetSessionId,
     messages,
     paneRootRef,
@@ -779,14 +584,58 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     setComposerAttachments
   });
 
+  const handleStartEdit = useCallback((msgId?: string) => {
+    if (msgId) setEditingMessageId(msgId);
+  }, []);
+
+  const handleCancelEdit = useCallback(() => {
+    setEditingMessageId(null);
+  }, []);
+
+  const handleSubmitEdit = useCallback(
+    (nextText: string, msgId?: string) => {
+      if (!targetSessionId || !msgId || submittingEditRef.current) return;
+      submittingEditRef.current = true;
+      setSubmittingEdit(true);
+      void rewindAndResendMessage(targetSessionId, msgId, nextText).finally(() => {
+        submittingEditRef.current = false;
+        setSubmittingEdit(false);
+        setEditingMessageId(null);
+      });
+    },
+    [targetSessionId, rewindAndResendMessage]
+  );
+
+  const handleRetryMessage = useCallback(
+    (msgId?: string, text?: string) => {
+      if (!targetSessionId || !msgId || !text?.trim()) return;
+      void rewindAndResendMessage(targetSessionId, msgId, text);
+    },
+    [targetSessionId, rewindAndResendMessage]
+  );
+
+  const handleForkMessage = useCallback(
+    (targetMsgId: string) => {
+      if (!targetSessionId) return;
+      void forkSessionAtMessage(targetSessionId, targetMsgId);
+    },
+    [targetSessionId, forkSessionAtMessage]
+  );
+
+  const handleTogglePinMessage = useCallback(
+    (targetMsgId: string) => {
+      if (!targetSessionId) return;
+      void togglePinMessage(targetSessionId, targetMsgId);
+    },
+    [targetSessionId, togglePinMessage]
+  );
+
   const splitTitle = targetSession
     ? sessionMeta[targetSession.id]?.customName ||
       targetSession.name ||
       targetSession.firstMessage ||
       targetSession.id.slice(0, 8)
-    : locale === "zh"
-      ? "对照会话"
-      : "Compare session";
+    : t("ccs.chat.compareSession");
 
   return (
     <section
@@ -796,13 +645,12 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       onPointerDownCapture={find.markScopeActive}
       className="relative flex min-h-0 flex-1 flex-col bg-[var(--bg-canvas)]"
     >
-      <ChatFindBar {...find.barProps} />
       {/* Split Compare Header Bar */}
       {isSplitCompare && !isWorkspaceTile && (
         <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3">
           <div className="flex min-w-0 items-center gap-2 text-[11.5px]">
             <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 font-medium text-[10px] text-[var(--accent-primary)]">
-              {locale === "zh" ? "对比会话" : "Compare"}
+              {t("ccs.chat.compareTag")}
             </span>
             <span className="truncate font-medium text-[var(--text-primary)]">{splitTitle}</span>
             {targetSession?.branch && (
@@ -814,8 +662,8 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
           <button
             type="button"
             onClick={() => (onCloseSplit ? onCloseSplit() : setSplitSessionId(null))}
-            aria-label={locale === "zh" ? "关闭分屏对比" : "Close comparison"}
-            title={locale === "zh" ? "关闭分屏对比" : "Close comparison"}
+            aria-label={t("ccs.chat.closeCompare")}
+            title={t("ccs.chat.closeCompare")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-3.5 w-3.5" />
@@ -835,7 +683,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
 
       {/* Plan Mode Sticky Amber Guardrail Banner */}
       {!isSplitCompare && permissionMode === "plan" && (
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-4 py-2 text-[12px]">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-4 py-2 text-[12px]">
           <div className="flex items-center gap-2 text-[var(--status-warn)]">
             <Lock className="h-3.5 w-3.5 shrink-0" />
             <span className="font-semibold">{translate(locale, "planBannerTitle")}</span>
@@ -848,20 +696,22 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
             onClick={() => void setPermissionMode("default")}
             className="shrink-0 rounded-md border border-[var(--status-warn)]/40 bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]"
           >
-            Exit Plan
+            {t("ccs.chat.exitPlan")}
           </button>
         </div>
       )}
 
-      {/* Message Stream or Clean Centered Empty State */}
-      <div
-        ref={scrollParentRef}
-        onScroll={handleScroll}
-        onWheel={handleOuterWheel}
-        onPointerDown={handleOuterPointerDown}
-        onContextMenu={messages.length === 0 ? undefined : contextMenu.handleContextMenu}
-        className="relative min-h-0 flex-1 overflow-y-auto px-4 [overflow-anchor:none]"
-      >
+      {/* 滚区与页内搜栏、回到底部悬浮胶囊统一封装在独立 flex-1 容器内，物理隔绝与底部 Dock 的重叠 */}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <ChatFindBar {...find.barProps} />
+        <div
+          ref={scrollParentRef}
+          onScroll={handleScroll}
+          onWheel={handleOuterWheel}
+          onPointerDown={handleOuterPointerDown}
+          onContextMenu={messages.length === 0 ? undefined : contextMenu.handleContextMenu}
+          className="relative min-h-0 flex-1 overflow-y-auto px-4 [overflow-anchor:none]"
+        >
         {messages.length === 0 ? (
             <div className={`mx-auto flex min-h-full ${widthClass} flex-col items-center justify-center py-8`}>
               <div data-testid="welcome-brand-logo" className="mb-3.5 flex items-center justify-center text-[var(--text-primary)]">
@@ -948,30 +798,12 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                       isReadOnly={false}
                       isEditing={editingMessageId === rowMsg.id}
                       submittingEdit={submittingEdit}
-                      onStartEdit={() => setEditingMessageId(rowMsg.id)}
-                      onCancelEdit={() => setEditingMessageId(null)}
-                      onSubmitEdit={(nextText) => {
-                        if (!targetSessionId || submittingEdit) return;
-                        setSubmittingEdit(true);
-                        void rewindAndResendMessage(targetSessionId, rowMsg.id, nextText).finally(
-                          () => {
-                            setSubmittingEdit(false);
-                            setEditingMessageId(null);
-                          }
-                        );
-                      }}
-                      onRetry={() => {
-                        if (!targetSessionId || !rowMsg.text.trim()) return;
-                        void rewindAndResendMessage(targetSessionId, rowMsg.id, rowMsg.text);
-                      }}
-                      onFork={(targetMsgId) => {
-                        if (!targetSessionId) return;
-                        void forkSessionAtMessage(targetSessionId, targetMsgId);
-                      }}
-                      onTogglePin={(targetMsgId) => {
-                        if (!targetSessionId) return;
-                        void togglePinMessage(targetSessionId, targetMsgId);
-                      }}
+                      onStartEdit={handleStartEdit}
+                      onCancelEdit={handleCancelEdit}
+                      onSubmitEdit={handleSubmitEdit}
+                      onRetry={handleRetryMessage}
+                      onFork={handleForkMessage}
+                      onTogglePin={handleTogglePinMessage}
                     />
                   </div>
                 );
@@ -979,21 +811,11 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
             </div>
           </>
         )}
-      </div>
+        </div>
 
-      {/* Jump to Bottom Floating Pill */}
-      {!stickToBottom && messages.length > 0 && (() => {
-        const hasApprovalsBanner = paneApprovals.length > 0 || paneApprovalRules.length > 0;
-        const hasRunningBar = Boolean(targetSession?.isRunning);
-        const bottomClass = hasApprovalsBanner && hasRunningBar
-          ? "bottom-64"
-          : hasApprovalsBanner
-            ? "bottom-56"
-            : hasRunningBar
-              ? "bottom-48"
-              : "bottom-36";
-        return (
-          <div className={`pointer-events-none absolute left-1/2 z-20 -translate-x-1/2 ${bottomClass}`}>
+        {/* Jump to Bottom Floating Pill */}
+        {!stickToBottom && messages.length > 0 && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center">
             <button
               type="button"
               onClick={() => void handleJumpToBottom()}
@@ -1004,8 +826,8 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
               {translate(locale, "jumpBottom")}
             </button>
           </div>
-        );
-      })()}
+        )}
+      </div>
 
       {/* Live Agent Activity Bar */}
       {(Boolean(targetSession?.isRunning) || isTargetAborting) && (
@@ -1059,6 +881,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       <ChatContextMenu
         state={contextMenu.menuState}
         locale={locale}
+        isRunning={Boolean(targetSession?.isRunning)}
         onClose={contextMenu.closeMenu}
         actions={{
           onCopy: (text) => {

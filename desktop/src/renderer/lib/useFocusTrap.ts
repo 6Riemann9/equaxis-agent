@@ -84,19 +84,33 @@ function isTopmostTrapToken(token: symbol): boolean {
   return activeTrapStack.length === 0 || activeTrapStack[activeTrapStack.length - 1] === token;
 }
 
-/**
- * 判断单个元素（真实 DOM 或测试轻量模拟对象）是否当前可参与键盘聚焦。
- */
-export function isElementFocusable(element: unknown): element is FocusableElementLike {
-  if (!element || typeof element !== "object") return false;
-  const el = element as FocusableElementLike;
-  if (el.disabled === true || el.hidden === true) return false;
-  if (el.hasAttribute?.("disabled") || el.hasAttribute?.("hidden")) return false;
-  if (el.getAttribute?.("aria-hidden") === "true") return false;
-  if (el.getAttribute?.("tabindex") === "-1") return false;
-  if (typeof el.tabIndex === "number" && el.tabIndex < 0) return false;
-  if (el.closest?.("[hidden], [inert], [aria-hidden='true']")) return false;
+interface OverlayElementLike extends FocusableElementLike {
+  inert?: boolean;
+  style?: {
+    display?: string;
+    visibility?: string;
+    opacity?: string;
+  };
+  getBoundingClientRect?: () => { width: number; height: number };
+}
 
+export interface OverlayDocumentLike {
+  querySelectorAll?: (selectors: string) => Iterable<unknown> | ArrayLike<unknown>;
+}
+
+function isHiddenOrInertElement(el: OverlayElementLike, includeClosedState: boolean): boolean {
+  if (el.hidden === true || el.inert === true) return true;
+  if (el.hasAttribute?.("hidden") && el.getAttribute?.("hidden") !== "false") return true;
+  if (el.hasAttribute?.("inert") && el.getAttribute?.("inert") !== "false") return true;
+  if (el.getAttribute?.("aria-hidden") === "true") return true;
+  if (includeClosedState && el.getAttribute?.("data-state") === "closed") return true;
+  const closestSelector = includeClosedState
+    ? "[hidden], [inert], [aria-hidden='true'], [data-state='closed']"
+    : "[hidden], [inert], [aria-hidden='true']";
+  return Boolean(el.closest?.(closestSelector));
+}
+
+function getElementComputedStyle(el: FocusableElementLike): CSSStyleDeclaration | null {
   const win =
     el.ownerDocument?.defaultView ??
     (typeof window !== "undefined" ? window : undefined);
@@ -106,7 +120,33 @@ export function isElementFocusable(element: unknown): element is FocusableElemen
     typeof Element !== "undefined" &&
     el instanceof Element
   ) {
-    const style = win.getComputedStyle(el);
+    return win.getComputedStyle(el);
+  }
+  return null;
+}
+
+/**
+ * 判断单个阻塞浮层元素是否真实可见且可交互（过滤 `inert`/`aria-hidden`/`hidden`/`data-state="closed"`、不可见或零尺寸元素）。
+ */
+export function isBlockingOverlayVisible(element: unknown): boolean {
+  if (!element || typeof element !== "object") return false;
+  const el = element as OverlayElementLike;
+  if (isHiddenOrInertElement(el, true)) return false;
+
+  const inlineStyle = el.style;
+  if (inlineStyle && typeof inlineStyle === "object") {
+    if (
+      inlineStyle.display === "none" ||
+      inlineStyle.visibility === "hidden" ||
+      inlineStyle.visibility === "collapse" ||
+      inlineStyle.opacity === "0"
+    ) {
+      return false;
+    }
+  }
+
+  const style = getElementComputedStyle(el);
+  if (style) {
     if (
       style.display === "none" ||
       style.visibility === "hidden" ||
@@ -114,6 +154,56 @@ export function isElementFocusable(element: unknown): element is FocusableElemen
     ) {
       return false;
     }
+    // 允许 .eq-modal-enter 首帧从 opacity: 0 渐显，仅拦截静态/不可交互的零透明面板
+    if (
+      style.opacity === "0" &&
+      (style.pointerEvents === "none" || !style.animationName || style.animationName === "none")
+    ) {
+      return false;
+    }
+  }
+
+  if (style?.display !== "contents" && typeof el.getBoundingClientRect === "function") {
+    const rect = el.getBoundingClientRect();
+    if (rect && (rect.width <= 0 || rect.height <= 0)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * 判断文档中是否存在当前真正可见的阻塞浮层，避免常驻隐藏 DOM（如收起的 `WorkspaceRightMenu`）误屏蔽全局快捷键。
+ */
+export function hasVisibleBlockingOverlay(
+  doc: OverlayDocumentLike | null | undefined,
+  selectors: string
+): boolean {
+  if (!doc || typeof doc.querySelectorAll !== "function") return false;
+  const matches = Array.from(doc.querySelectorAll(selectors) ?? []);
+  return matches.some((el) => isBlockingOverlayVisible(el));
+}
+
+/**
+ * 判断单个元素（真实 DOM 或测试轻量模拟对象）是否当前可参与键盘聚焦。
+ */
+export function isElementFocusable(element: unknown): element is FocusableElementLike {
+  if (!element || typeof element !== "object") return false;
+  const el = element as FocusableElementLike;
+  if (el.disabled === true || isHiddenOrInertElement(el, false)) return false;
+  if (el.hasAttribute?.("disabled")) return false;
+  if (el.getAttribute?.("tabindex") === "-1") return false;
+  if (typeof el.tabIndex === "number" && el.tabIndex < 0) return false;
+
+  const style = getElementComputedStyle(el);
+  if (
+    style &&
+    (style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.visibility === "collapse")
+  ) {
+    return false;
   }
 
   return true;
