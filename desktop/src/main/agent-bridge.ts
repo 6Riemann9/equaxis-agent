@@ -503,6 +503,7 @@ export class AgentBridge {
     const detail = await sessionsReadOperation(
       {
         loadPiModule: () => this.loadPiModule(),
+        piAgentHomeDir: this.piAgentHomeDir,
         nativeClient: this.nativeClient,
         runtimes: this.runtimes,
         inMemorySessions: this.inMemorySessions,
@@ -520,6 +521,7 @@ export class AgentBridge {
   private getSessionRewindForkContext(): SessionRewindForkContext {
     return {
       loadPiModule: () => this.loadPiModule(),
+      piAgentHomeDir: this.piAgentHomeDir,
       inMemorySessions: this.inMemorySessions,
       authorizedSessionPaths: this.authorizedSessionPaths,
       sessionFiles: this.sessionFiles,

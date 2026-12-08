@@ -545,3 +545,72 @@ test("readConnectorPolicies and writeConnectorPolicies validate decisions and pe
     /Invalid connector policy key/i
   );
 });
+
+test("askSideChat mounts provider.ts, discovers isolated magpie.json, and clamps thinking level", async (t) => {
+  const { askSideChat } = await loadMainModule("desktop-extras");
+  const { NativeClient } = await loadMainModule("native-client");
+  const { EquaxisServices } = await loadMainModule("equaxis-services");
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sidechat-magpie-"));
+  const e2eHome = path.join(tempDir, "home");
+  const ws = path.join(tempDir, "ws");
+  fs.mkdirSync(path.join(e2eHome, ".equaxis"), { recursive: true });
+  fs.mkdirSync(path.join(e2eHome, ".pi", "agent"), { recursive: true });
+  fs.mkdirSync(ws, { recursive: true });
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(e2eHome, ".equaxis", "magpie.json"),
+    JSON.stringify({
+      defaultProvider: "magpie",
+      defaultModel: "auto/glm-strict",
+      baseUrl: "http://127.0.0.1:4555/v1",
+      apiKey: "sk-sidechat-magpie",
+      api: "openai-completions",
+      models: [
+        {
+          id: "auto/glm-strict",
+          name: "GLM Strict",
+          reasoning: true,
+          thinkingLevelMap: { off: null, minimal: null, low: "low", high: "high" }
+        }
+      ]
+    }),
+    "utf8"
+  );
+
+  let capturedOptions = null;
+  const nativeClient = new NativeClient({ desktopRoot, repoRoot });
+  t.after(async () => {
+    await nativeClient.dispose();
+  });
+  const result = await askSideChat(
+    { cwd: ws, question: "Explain this diff", mainContextSummary: "Main diff context" },
+    {
+      repoRoot,
+      piAgentHomeDir: e2eHome,
+      nativeClient,
+      services: new EquaxisServices({ repoRoot }),
+      cliRunner: async (_cliPath, opts) => {
+        capturedOptions = opts;
+        return "Side answer ok";
+      }
+    }
+  );
+
+  assert.equal(result.degraded, false);
+  assert.equal(result.reply, "Side answer ok");
+  assert.ok(capturedOptions);
+  assert.ok(capturedOptions.args.includes("-e"));
+  assert.ok(capturedOptions.args.some((a) => String(a).endsWith("provider.ts")));
+  assert.ok(capturedOptions.args.includes("--no-approve"));
+  const provIdx = capturedOptions.args.indexOf("--provider");
+  const modIdx = capturedOptions.args.indexOf("--model");
+  const thinkIdx = capturedOptions.args.indexOf("--thinking");
+  assert.equal(capturedOptions.args[provIdx + 1], "magpie");
+  assert.equal(capturedOptions.args[modIdx + 1], "auto/glm-strict");
+  assert.equal(capturedOptions.args[thinkIdx + 1], "low");
+  assert.equal(capturedOptions.envOverrides.EQUAXIS_HOME, e2eHome);
+  assert.equal(capturedOptions.envOverrides.PI_CODING_AGENT_DIR, path.join(e2eHome, ".pi", "agent"));
+  assert.ok(capturedOptions.timeoutMs >= 30_000);
+});

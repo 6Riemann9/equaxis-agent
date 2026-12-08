@@ -26,6 +26,7 @@ export interface WorkspaceOpsContext {
   schedulesFile: string;
   scheduleRunsFile: string;
   connectorPoliciesFile: string;
+  piAgentHomeDir?: string;
   nativeClient: NativeClient;
   services: EquaxisServices;
   agentBridge: AgentBridge;
@@ -157,6 +158,7 @@ export async function sideChatAskOperation(
     { ...params, cwd },
     {
       repoRoot: ctx.repoRoot,
+      piAgentHomeDir: ctx.piAgentHomeDir,
       nativeClient: ctx.nativeClient,
       services: ctx.services,
       cliRunner: ctx.sideChatCliRunner

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ModelDescriptor, SlashCommandItem } from "../../shared/protocol.js";
+import { isSameFsPath } from "../../shared/path-utils.js";
 import { resolveSupportedThinkingLevels } from "../../shared/thinking-levels.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import {
@@ -11,16 +12,20 @@ import {
 } from "../model-config-service.js";
 import { readEquaxisMagpieConfig } from "../project-model-guard.js";
 import { importRepoModule } from "../paths.js";
+import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "../settings/shared.js";
 import { listDesktopSkills } from "../settings/skills.js";
 import type { ManagedSessionRuntime } from "./types.js";
 
 /** 读取 `~/.pi/agent/models.json` 与 `~/.equaxis/magpie.json` 中每个自定义服务商配置的 `baseUrl`（用于判定是否为本地服务商）。 */
-export function readUserProviderBaseUrls(homeDir: string = os.homedir()): Map<string, string> {
+export function readUserProviderBaseUrls(
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env
+): Map<string, string> {
   const result = new Map<string, string>();
   try {
-    const file = path.join(path.resolve(homeDir), ".pi", "agent", "models.json");
+    const file = path.join(resolvePiAgentDir(homeDir, env), "models.json");
     if (fs.existsSync(file)) {
-      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as {
         providers?: Record<string, { baseUrl?: unknown }>;
       };
       const providers = raw?.providers && typeof raw.providers === "object" ? raw.providers : {};
@@ -33,7 +38,10 @@ export function readUserProviderBaseUrls(homeDir: string = os.homedir()): Map<st
   } catch {
     // catch-ok: 读取 models.json baseUrl 失败时不阻断模型列表展示
   }
-  const magpie = readEquaxisMagpieConfig(homeDir);
+  const magpie = readEquaxisMagpieConfig(
+    homeDir?.trim() ? resolveEquaxisUserHomeDir(homeDir, env) : undefined,
+    env
+  );
   if (magpie?.baseUrl) {
     result.set(magpie.providerId, magpie.baseUrl);
   }
@@ -49,7 +57,7 @@ export async function modelsListOperation(
   opts?: { cwd?: string }
 ): Promise<ModelDescriptor[]> {
   const merged = new Map<string, ModelDescriptor>();
-  const homeDir = ctx.piAgentHomeDir ?? os.homedir();
+  const homeDir = resolveEquaxisUserHomeDir(ctx.piAgentHomeDir);
   const addModel = (m: ModelDescriptor) => {
     const key = `${m.provider}::${m.id}`;
     const prev = merged.get(key);
@@ -212,7 +220,7 @@ export async function commandsListOperation(
   // 若该 cwd 有活跃后端会话，优先收集真实扩展/模板/技能命令
   const resolvedCwd = path.resolve(params.cwd);
   for (const runtime of ctx.runtimes.values()) {
-    if (path.resolve(runtime.cwd) !== resolvedCwd || !runtime.backend.getCommands) continue;
+    if (!isSameFsPath(runtime.cwd, resolvedCwd) || !runtime.backend.getCommands) continue;
     try {
       const cmds = await runtime.backend.getCommands();
       for (const cmd of cmds) {

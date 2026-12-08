@@ -4,17 +4,40 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { WorkspaceTrustStatus } from "../shared/protocol.js";
+import { renameSyncWithRetry } from "./extras/shared.js";
 
 const TRUST_SCHEMA_VERSION = 1;
 const BUILTIN_EXTENSION_NAMES = new Set([
+  "ast-tools.ts",
+  "browser.ts",
+  "code-graph.ts",
+  "code-intelligence.ts",
   "companion.ts",
+  "context-hygiene.ts",
+  "contracts.json",
+  "dashboard-command.ts",
+  "desktop.ts",
+  "doc-wiki.ts",
+  "equaxis-event-router.mjs",
   "equaxis-tui.ts",
+  "goal-state.ts",
+  "harness-panel.ts",
+  "intent-gate.ts",
+  "memory.ts",
+  "prefix-stability.ts",
+  "protocol-tools.ts",
+  "provider.ts",
+  "refine.ts",
   "reliability-harness.ts",
   "sandbox.ts",
   "settings-panel.ts",
   "skills.ts",
-  "contracts.json",
-  "equaxis-event-router.mjs"
+  "subagent-engine.ts",
+  "swarm.ts",
+  "task-todos.ts",
+  "tool-catalog.ts",
+  "tool-scheduler.ts",
+  "web-crawler.ts"
 ]);
 
 interface TrustRecord {
@@ -143,7 +166,7 @@ function writeTrustStore(trustFile: string, entries: Record<string, TrustRecord>
   const payload = `${JSON.stringify({ schemaVersion: TRUST_SCHEMA_VERSION, entries }, null, 2)}\n`;
   try {
     fs.writeFileSync(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmpPath, resolved);
+    renameSyncWithRetry(tmpPath, resolved);
     if (process.platform !== "win32") {
       try {
         fs.chmodSync(resolved, 0o600);

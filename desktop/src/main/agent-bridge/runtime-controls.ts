@@ -176,6 +176,7 @@ export async function agentSetThinkingLevelOperation(
 ): Promise<void> {
   const prevLevel = ctx.sessionThinkingLevels.get(params.sessionId);
   const runtime = ctx.runtimes.get(params.sessionId);
+  let actualLevel = params.level;
   if (runtime) {
     runtime.lastActiveAtMs = ctx.nowMs();
     if (!runtime.backend.setThinkingLevel) {
@@ -186,8 +187,13 @@ export async function agentSetThinkingLevelOperation(
       }
     } else {
       try {
-        await runtime.backend.setThinkingLevel(params.level);
-        runtime.thinkingLevel = params.level;
+        const prevRuntimeThinking = runtime.thinkingLevel;
+        const applied = await runtime.backend.setThinkingLevel(params.level);
+        actualLevel =
+          (typeof applied === "string" && applied.trim()) ||
+          (runtime.thinkingLevel !== prevRuntimeThinking ? runtime.thinkingLevel : undefined) ||
+          params.level;
+        runtime.thinkingLevel = actualLevel;
       } catch (err) {
         if (prevLevel !== undefined) {
           ctx.sessionThinkingLevels.set(params.sessionId, prevLevel);
@@ -198,5 +204,5 @@ export async function agentSetThinkingLevelOperation(
       }
     }
   }
-  ctx.sessionThinkingLevels.set(params.sessionId, params.level);
+  ctx.sessionThinkingLevels.set(params.sessionId, actualLevel);
 }

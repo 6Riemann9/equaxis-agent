@@ -28,6 +28,7 @@ export type AgentStreamEvent =
       cursor?: number;
     }
   | { sessionId: string; type: "message_end"; messageId: string; planPending?: boolean; expectingTools?: boolean; aborted?: boolean; cursor?: number }
+  | { sessionId: string; type: "thinking_level_changed"; level: string; cursor?: number }
   | { sessionId: string; type: "error"; message: string; cursor?: number }
   | { sessionId: string; type: "agent_end"; cursor?: number }
   | { sessionId: string; type: "system_notice"; level: "info" | "warn" | "error"; message: string; cursor?: number }

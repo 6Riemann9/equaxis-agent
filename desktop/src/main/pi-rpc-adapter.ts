@@ -126,6 +126,7 @@ export class PiRpcAdapter implements AgentBackend {
   private permissionModeSynced = false;
   private stopping = false;
   private thinkingLevel?: string;
+  private pendingThinkingLevelUpdate: string | null = null;
   private abortPromise: Promise<void> | null = null;
   private abortEpoch = 0;
   private readonly streamState: PiRpcStreamState = {
@@ -311,31 +312,25 @@ export class PiRpcAdapter implements AgentBackend {
     if (!rpc || this.stopping) return;
     await rpc.abort().catch(() => {});
 
+    const isSubTurn = this.turnHadTools;
+    // 工具完成后的子回合超时绝不向持久 JSONL 注入伪造 `"Continue from..."` 用户消息污染上下文
     if (
       waitingTtft &&
+      !isSubTurn &&
       this.stallRetryCount < 2 &&
       this.lastPromptParams &&
       this.autoRetryOnTtftStallDefault
     ) {
       this.stallRetryCount += 1;
-      const isSubTurn = this.turnHadTools;
       this.streamState.isRunning = false;
       this.emit({
         sessionId: this.sessionId,
         type: "system_notice",
         level: "warn",
-        message: isSubTurn
-          ? `[stream_stalled] 上游模型在工具完成后 ${this.activeTtftTimeoutMs}ms 内未返回首字，正在中止并自动续跑`
-          : `[stream_stalled] 首字输出超时 (${this.activeTtftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
+        message: `[stream_stalled] 首字输出超时 (${this.activeTtftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
       });
       try {
-        const retryPayload = isSubTurn
-          ? {
-              message:
-                "Continue from the completed tool results above without repeating already-executed tool calls."
-            }
-          : this.lastPromptParams;
-        await this.dispatchPromptInternal(retryPayload, true);
+        await this.dispatchPromptInternal(this.lastPromptParams, true);
         return;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -343,7 +338,9 @@ export class PiRpcAdapter implements AgentBackend {
       }
     } else {
       const reason = waitingTtft
-        ? `stream_stalled: 0-token TTFT timeout (${this.activeTtftTimeoutMs}ms)`
+        ? isSubTurn
+          ? `stream_stalled: 0-token TTFT timeout after tool calls (${this.activeTtftTimeoutMs}ms)`
+          : `stream_stalled: 0-token TTFT timeout (${this.activeTtftTimeoutMs}ms)`
         : `stream_stalled: stream idle timeout (${this.activeStreamIdleTimeoutMs}ms)`;
       this.emit({ sessionId: this.sessionId, type: "error", message: reason });
     }
@@ -360,6 +357,12 @@ export class PiRpcAdapter implements AgentBackend {
       this.stallWatchdog.startTurn();
     } else if (evType === "turn_start") {
       this.stallWatchdog.beginSubTurn();
+    } else if (evType === "thinking_level_changed") {
+      const changed = typeof raw?.level === "string" ? raw.level.trim() : "";
+      if (changed) {
+        this.thinkingLevel = changed;
+        this.pendingThinkingLevelUpdate = changed;
+      }
     } else if (evType === "message_update") {
       const delta = raw?.assistantMessageEvent?.delta;
       const aeType = raw?.assistantMessageEvent?.type;
@@ -560,6 +563,7 @@ export class PiRpcAdapter implements AgentBackend {
       if (readyState?.thinkingLevel === options.thinkingLevel) {
         this.thinkingLevel = options.thinkingLevel;
       } else {
+        this.pendingThinkingLevelUpdate = null;
         await this.applyStartupSetting(
           "thinking level",
           options.thinkingLevel,
@@ -568,10 +572,16 @@ export class PiRpcAdapter implements AgentBackend {
             await rpc.setThinkingLevel(options.thinkingLevel!);
           },
           () => {
-            this.thinkingLevel = options.thinkingLevel;
+            this.thinkingLevel = this.pendingThinkingLevelUpdate || options.thinkingLevel;
           }
         );
+        const postState = await rpc.getState().catch(() => null);
+        if (typeof postState?.thinkingLevel === "string" && postState.thinkingLevel.trim()) {
+          this.thinkingLevel = postState.thinkingLevel.trim();
+        }
       }
+    } else if (typeof readyState?.thinkingLevel === "string" && readyState.thinkingLevel.trim()) {
+      this.thinkingLevel = readyState.thinkingLevel.trim();
     }
   }
 
@@ -856,12 +866,19 @@ export class PiRpcAdapter implements AgentBackend {
     return result;
   }
 
-  async setThinkingLevel(level: string): Promise<void> {
+  async setThinkingLevel(level: string): Promise<string> {
     if (!this.rpc) {
       throw new Error("Pi RPC backend is not started");
     }
+    this.pendingThinkingLevelUpdate = null;
     await this.rpc.setThinkingLevel(level);
-    this.thinkingLevel = level;
+    const st = await this.rpc.getState().catch(() => null);
+    const actualLevel =
+      (typeof st?.thinkingLevel === "string" && st.thinkingLevel.trim()) ||
+      this.pendingThinkingLevelUpdate ||
+      level;
+    this.thinkingLevel = actualLevel;
+    return actualLevel;
   }
 
   isPermissionModeSynced(): boolean {
@@ -908,6 +925,9 @@ export class PiRpcAdapter implements AgentBackend {
     const st = await this.rpc.getState();
     if (st?.sessionFile) {
       this.sessionFile = st.sessionFile;
+    }
+    if (typeof st?.thinkingLevel === "string" && st.thinkingLevel.trim()) {
+      this.thinkingLevel = st.thinkingLevel.trim();
     }
     return {
       isRunning: Boolean(st?.isStreaming ?? this.streamState.isRunning),

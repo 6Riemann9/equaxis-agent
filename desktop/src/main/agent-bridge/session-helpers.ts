@@ -16,6 +16,7 @@ import {
   isPlaceholderSessionName,
   stripEquaxisControlBlocks
 } from "../../shared/session-naming.js";
+import { isSameFsPath, normalizeFsPath } from "../../shared/path-utils.js";
 import type { AgentBackendKind } from "../agent-backend.js";
 import type { HubDaemonClient } from "../hub-daemon-client.js";
 import { readDefaultMainModel } from "../model-config-service.js";
@@ -27,6 +28,7 @@ import {
 } from "../permission-modes.js";
 import type { ProjectRuntimeOverrides } from "../projects-service.js";
 import type { EquaxisServices } from "../equaxis-services.js";
+import { resolvePiAgentDir } from "../settings/shared.js";
 import { buildMissingWorkspaceError, isExistingDirectory } from "../pi-rpc-transport.js";
 import { validateExecutionEnv, validateSshHost } from "./config-signature.js";
 import { mapSessionMessagesToChat } from "./message-mapper.js";
@@ -47,7 +49,9 @@ export function sanitizeBranchSegment(raw: string): string {
 }
 
 export function isSameOrInsidePath(rootDir: string, candidatePath: string): boolean {
-  const rel = path.relative(rootDir, candidatePath);
+  const normRoot = normalizeFsPath(rootDir);
+  const normCandidate = normalizeFsPath(candidatePath);
+  const rel = path.relative(normRoot, normCandidate);
   if (rel === "") return true;
   if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
   return true;
@@ -61,10 +65,8 @@ export function resolveExistingOrNearestReal(targetPath: string): string {
   }
 }
 
-export function getPiSessionsRootDir(): string {
-  const agentDir =
-    process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent");
-  return resolveExistingOrNearestReal(path.join(agentDir, "sessions"));
+export function getPiSessionsRootDir(piAgentHomeDir?: string): string {
+  return resolveExistingOrNearestReal(path.join(resolvePiAgentDir(piAgentHomeDir), "sessions"));
 }
 
 async function readNativeGitStatusSafe(nativeClient: NativeClient, cwd: string) {
@@ -238,6 +240,7 @@ async function listHubRunningIdsSafe(params: {
 export async function sessionsListOperation(
   ctx: {
     loadPiModule: () => Promise<PiCodingAgentWithSessions>;
+    piAgentHomeDir?: string;
     nativeClient: NativeClient;
     runtimes: Map<string, ManagedSessionRuntime>;
     inMemorySessions: Map<string, InMemorySessionRecord>;
@@ -320,7 +323,7 @@ export async function sessionsListOperation(
   }
 
   for (const mem of ctx.inMemorySessions.values()) {
-    if (targetCwd && path.resolve(mem.cwd) !== targetCwd) continue;
+    if (targetCwd && !isSameFsPath(mem.cwd, targetCwd)) continue;
     if (byId.has(mem.id)) {
       const existing = byId.get(mem.id)!;
       if (mem.branch && !existing.branch) existing.branch = mem.branch;
@@ -368,6 +371,7 @@ export async function sessionsListOperation(
 export async function sessionsReadOperation(
   ctx: {
     loadPiModule: () => Promise<PiCodingAgentWithSessions>;
+    piAgentHomeDir?: string;
     nativeClient: NativeClient;
     runtimes: Map<string, ManagedSessionRuntime>;
     inMemorySessions: Map<string, InMemorySessionRecord>;
@@ -389,15 +393,18 @@ export async function sessionsReadOperation(
   const { SessionManager } = await ctx.loadPiModule();
   const resolvedPath = path.resolve(params.sessionPath);
 
-  const inMem = [...ctx.inMemorySessions.values()].find(
-    (s) => path.resolve(s.path) === resolvedPath
+  const inMem = [...ctx.inMemorySessions.values()].find((s) =>
+    isSameFsPath(s.path, resolvedPath)
   );
 
-  const piSessionsRoot = getPiSessionsRootDir();
+  const piSessionsRoot = getPiSessionsRootDir(ctx.piAgentHomeDir);
   const realTarget = resolveExistingOrNearestReal(resolvedPath);
   const isUnderPiRoot = isSameOrInsidePath(piSessionsRoot, realTarget);
   const isAuthorizedPath =
-    Boolean(inMem) || ctx.authorizedSessionPaths.has(resolvedPath) || isUnderPiRoot;
+    Boolean(inMem) ||
+    ctx.authorizedSessionPaths.has(resolvedPath) ||
+    [...ctx.authorizedSessionPaths].some((p) => isSameFsPath(p, resolvedPath)) ||
+    isUnderPiRoot;
 
   if (!isAuthorizedPath || path.extname(resolvedPath).toLowerCase() !== ".jsonl") {
     throw new Error(`Refusing to read session outside authorized Pi storage: ${params.sessionPath}`);

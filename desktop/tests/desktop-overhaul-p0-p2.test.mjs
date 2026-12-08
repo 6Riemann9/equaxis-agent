@@ -276,6 +276,19 @@ test("computeRuntimeConfigSignature: 全局 auth.json / models.json 与工作区
     fs.writeFileSync(path.join(cwd, ".pi", "auth.json"), '{"anthropic":{"apiKey":"ak-1"}}', "utf8");
     const sig3 = configSig.computeRuntimeConfigSignature(baseParams);
     assert.notEqual(sig3, sig2, "工作区 .pi/auth.json 变更应触发运行时签名变化");
+
+    // 统一 piAgentHomeDir 为 <home> 语义：监听 <home>/.pi/agent/{auth,models}.json 与 <home>/.equaxis/magpie.json
+    const stdAgentDir = path.join(piAgentHomeDir, ".pi", "agent");
+    const stdEquaxisDir = path.join(piAgentHomeDir, ".equaxis");
+    fs.mkdirSync(stdAgentDir, { recursive: true });
+    fs.mkdirSync(stdEquaxisDir, { recursive: true });
+    fs.writeFileSync(path.join(stdAgentDir, "models.json"), '{"providers":{"magpie":{"baseUrl":"http://127.0.0.1:1"}}}', "utf8");
+    const sig4 = configSig.computeRuntimeConfigSignature(baseParams);
+    assert.notEqual(sig4, sig3, "<home>/.pi/agent/models.json 变更应触发运行时签名变化");
+
+    fs.writeFileSync(path.join(stdEquaxisDir, "magpie.json"), '{"baseUrl":"http://127.0.0.1:2","apiKey":"k"}', "utf8");
+    const sig5 = configSig.computeRuntimeConfigSignature(baseParams);
+    assert.notEqual(sig5, sig4, "<home>/.equaxis/magpie.json 变更应触发运行时签名变化");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

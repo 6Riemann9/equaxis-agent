@@ -3,9 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { DesktopSettings, ExecutionEnv } from "../../shared/protocol.js";
+import { isSameFsPath } from "../../shared/path-utils.js";
 import { readConnectorPolicies } from "../desktop-extras.js";
 import { readDesktopSettings } from "../desktop-settings.js";
 import { readProjectRuntimeOverrides } from "../projects-service.js";
+import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "../settings/shared.js";
 import type { ProxyRuntimeConfig, RuntimeConfigSnapshot } from "./types.js";
 
 const VALID_EXECUTION_ENVS = new Set<ExecutionEnv>(["local", "cloud", "ssh"]);
@@ -185,7 +187,8 @@ function appendSkillsDirToHash(
  */
 function resolveGlobalEquaxisConfigFile(
   settingsFile: string | undefined,
-  explicitPath?: string
+  explicitPath?: string,
+  piAgentHomeDir?: string
 ): string {
   if (explicitPath !== undefined) return explicitPath;
   if (settingsFile && settingsFile.trim()) {
@@ -195,7 +198,7 @@ function resolveGlobalEquaxisConfigFile(
       return path.join(parentDir, "config.json");
     }
   }
-  return path.join(os.homedir(), ".equaxis", "config.json");
+  return path.join(resolveEquaxisUserHomeDir(piAgentHomeDir), ".equaxis", "config.json");
 }
 
 /**
@@ -204,6 +207,7 @@ function resolveGlobalEquaxisConfigFile(
  */
 export function computeRuntimeConfigSignature(params: {
   cwd: string;
+  settingsFile?: string;
   mcpServersFile?: string;
   hooksGlobalFile?: string;
   userSkillsDir?: string;
@@ -211,15 +215,31 @@ export function computeRuntimeConfigSignature(params: {
   globalEquaxisConfigFile?: string;
 }): string {
   const resolvedCwd = params.cwd ? path.resolve(params.cwd) : "";
-  const resolvedAgentDir =
-    (params.piAgentHomeDir && params.piAgentHomeDir.trim()) ||
-    (typeof process.env.PI_CODING_AGENT_DIR === "string" ? process.env.PI_CODING_AGENT_DIR.trim() : "") ||
-    path.join(os.homedir(), ".pi", "agent");
+  const resolvedAgentDir = resolvePiAgentDir(params.piAgentHomeDir);
   const hash = crypto.createHash("sha256");
-  const globalEquaxisPath = resolveGlobalEquaxisConfigFile(undefined, params.globalEquaxisConfigFile);
+  const globalEquaxisPath = resolveGlobalEquaxisConfigFile(
+    params.settingsFile,
+    params.globalEquaxisConfigFile,
+    params.piAgentHomeDir
+  );
 
   appendConfigFileToHash(hash, "user_pi_auth", path.join(resolvedAgentDir, "auth.json"));
   appendConfigFileToHash(hash, "user_pi_models", path.join(resolvedAgentDir, "models.json"));
+  const directPiHome = params.piAgentHomeDir?.trim() ? path.resolve(params.piAgentHomeDir.trim()) : "";
+  if (directPiHome && !isSameFsPath(directPiHome, resolvedAgentDir)) {
+    // 兼容直接传入 agent 目录平铺 auth.json/models.json 的单测夹具
+    appendConfigFileToHash(hash, "direct_pi_auth", path.join(directPiHome, "auth.json"));
+    appendConfigFileToHash(hash, "direct_pi_models", path.join(directPiHome, "models.json"));
+  }
+  const envAgentDir =
+    typeof process.env.PI_CODING_AGENT_DIR === "string"
+      ? process.env.PI_CODING_AGENT_DIR.trim()
+      : "";
+  if (envAgentDir && !isSameFsPath(envAgentDir, resolvedAgentDir)) {
+    const resolvedEnvAgentDir = path.resolve(envAgentDir);
+    appendConfigFileToHash(hash, "env_pi_auth", path.join(resolvedEnvAgentDir, "auth.json"));
+    appendConfigFileToHash(hash, "env_pi_models", path.join(resolvedEnvAgentDir, "models.json"));
+  }
   appendConfigFileToHash(
     hash,
     "user_equaxis_magpie",
@@ -280,13 +300,15 @@ export function buildRuntimeSnapshotForCwd(params: {
   const browserSnapshot = buildBrowserConfigSnapshot(desktopSettings, proxySnapshot.config);
   const runtimeConfigSignature = computeRuntimeConfigSignature({
     cwd: params.cwd,
+    settingsFile: params.settingsFile,
     mcpServersFile: params.mcpServersFile,
     hooksGlobalFile: params.hooksGlobalFile,
     userSkillsDir: params.userSkillsDir,
     piAgentHomeDir: params.piAgentHomeDir,
     globalEquaxisConfigFile: resolveGlobalEquaxisConfigFile(
       params.settingsFile,
-      params.globalEquaxisConfigFile
+      params.globalEquaxisConfigFile,
+      params.piAgentHomeDir
     )
   });
   return {

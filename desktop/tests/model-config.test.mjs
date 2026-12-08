@@ -20,6 +20,7 @@ const {
 const { updateProjectConfig } = await loadMainModule("projects-service");
 const { DesktopRuntime } = await loadMainModule("desktop-runtime");
 const { buildDecryptedVaultEnv, vaultEnvVarNameForProvider } = await loadMainModule("credential-vault");
+const { resolvePiEphemeralCliConfig } = await loadMainModule("project-model-guard");
 
 function makeFixtureDirs(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-model-cfg-"));
@@ -768,4 +769,122 @@ test("M13-7: safeStorageImpl 启用时 API Key 密文落盘、兼容 Pi ReadOnly
   const upgradedText = fs.readFileSync(authJsonPath, "utf8");
   assert.equal(upgradedText.includes(legacyKey), false);
   assert.equal(JSON.parse(upgradedText)["legacy-gw"].storage, "equaxis-safe-storage");
+});
+
+test("Magpie 同步与离线本地探活: upsert/delete 同步 magpie.json 防回弹且 test/offline 识别 magpie 与已存本地端点", async (t) => {
+  const { root, homeDir, cwd, settingsFile } = makeFixtureDirs(t);
+  fs.mkdirSync(path.join(homeDir, ".equaxis"), { recursive: true });
+  const magpieFile = path.join(homeDir, ".equaxis", "magpie.json");
+  fs.writeFileSync(
+    magpieFile,
+    JSON.stringify({
+      defaultProvider: "magpie",
+      defaultModel: "auto/m1",
+      baseUrl: "http://127.0.0.1:41234/v1",
+      apiKey: "sk-magpie-initial",
+      api: "openai-completions",
+      models: [{ id: "auto/m1", name: "M1", reasoning: true, thinkingLevelMap: { off: null, minimal: null, low: "low", high: "high" } }]
+    }),
+    "utf8"
+  );
+
+  // 1) testModelProviderConnection 未传 baseUrl/apiKey 时可从 magpie.json 补齐凭据与端点
+  let testedUrl = "";
+  let testedAuth = "";
+  const testRes = await testModelProviderConnection(
+    { providerId: "magpie" },
+    {
+      homeDir,
+      env: {},
+      repoRoot,
+      settingsFile,
+      fetchImpl: async (url, init) => {
+        testedUrl = String(url);
+        testedAuth = String(init?.headers?.Authorization ?? "");
+        return new Response(JSON.stringify({ data: [{ id: "auto/m1" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+    }
+  );
+  assert.equal(testRes.ok, true);
+  assert.equal(testedUrl, "http://127.0.0.1:41234/v1/models");
+  assert.equal(testedAuth, "Bearer sk-magpie-initial");
+
+  // 2) upsertModelProvider 编辑 magpie 时同步更新 magpie.json，刷新后不回弹
+  const afterUpsert = await upsertModelProvider(
+    cwd,
+    {
+      id: "magpie",
+      baseUrl: "http://127.0.0.1:49999/v1",
+      apiKey: "sk-magpie-updated",
+      models: [{ id: "auto/m2", name: "M2" }]
+    },
+    { homeDir, env: {}, repoRoot, settingsFile, safeStorageImpl: null }
+  );
+  const magpieAfterUpsert = JSON.parse(fs.readFileSync(magpieFile, "utf8"));
+  assert.equal(magpieAfterUpsert.baseUrl, "http://127.0.0.1:49999/v1");
+  assert.equal(magpieAfterUpsert.apiKey, "sk-magpie-updated");
+  assert.equal(magpieAfterUpsert.models[0].id, "auto/m2");
+  assert.equal(afterUpsert.providers.find((p) => p.id === "magpie")?.baseUrl, "http://127.0.0.1:49999/v1");
+
+  // 3) offline 模式下通过 DesktopRuntime.modelsProviderTest 仅传 providerId 测试本地环回地址不误拦
+  fs.writeFileSync(settingsFile, JSON.stringify({ system: { networkProfile: "offline" } }), "utf8");
+  const rt = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: cwd,
+    settingsFile,
+    uiStateFile: path.join(root, "ui.json"),
+    schedulesFile: path.join(root, "sched.json"),
+    scheduleRunsFile: path.join(root, "runs.json"),
+    connectorPoliciesFile: path.join(root, "conn.json"),
+    hooksGlobalFile: path.join(root, "hooks.json"),
+    mcpServersFile: path.join(root, "mcp.json"),
+    projectsFile: path.join(root, "proj.json"),
+    scratchSessionsDir: path.join(root, "scratch"),
+    teleportStateDir: path.join(root, "teleport"),
+    userSkillsDir: path.join(root, "skills"),
+    piAgentHomeDir: homeDir
+  });
+  t.after(() => rt.dispose());
+  const offlineProbe = await rt.invokeRpc("modelsProviderTest", { providerId: "magpie" });
+  assert.equal(/ERR_OFFLINE_PROFILE/.test(offlineProbe.message), false, "已配置 127.0.0.1 的本地提供商在 offline 下应放行探测");
+
+  // 4) resolvePiEphemeralCliConfig 根据模型 thinkingLevelMap 钳制 thinking 档位并挂载 provider.ts
+  const cliCfg = await resolvePiEphemeralCliConfig({
+    repoRoot,
+    piAgentHomeDir: homeDir,
+    provider: "magpie",
+    model: "auto/m2"
+  });
+  assert.ok(cliCfg.providerExtensionArgs.includes("-e"));
+  assert.equal(cliCfg.thinkingLevel, "off");
+
+  // 写入不支持 off 的自定义模型验证自动向上钳制到 low
+  fs.writeFileSync(
+    magpieFile,
+    JSON.stringify({
+      defaultProvider: "magpie",
+      defaultModel: "auto/strict-think",
+      baseUrl: "http://127.0.0.1:49999/v1",
+      apiKey: "sk-magpie-updated",
+      api: "openai-completions",
+      models: [{ id: "auto/strict-think", name: "Strict", reasoning: true, thinkingLevelMap: { off: null, minimal: null, low: "low", high: "high" } }]
+    }),
+    "utf8"
+  );
+  const clampedCliCfg = await resolvePiEphemeralCliConfig({
+    repoRoot,
+    piAgentHomeDir: homeDir,
+    provider: "magpie",
+    model: "auto/strict-think"
+  });
+  assert.equal(clampedCliCfg.thinkingLevel, "low");
+
+  // 5) deleteModelProvider 删除 magpie 后 magpie.json 被清空且不会在下一次快照复活
+  const afterDel = await deleteModelProvider(cwd, "magpie", { homeDir, env: {}, repoRoot, settingsFile, safeStorageImpl: null });
+  const magpieAfterDel = JSON.parse(fs.readFileSync(magpieFile, "utf8"));
+  assert.deepEqual(magpieAfterDel, {});
+  assert.equal(afterDel.providers.find((p) => p.id === "magpie")?.configured ?? false, false);
 });

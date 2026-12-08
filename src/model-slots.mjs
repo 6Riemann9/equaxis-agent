@@ -220,19 +220,58 @@ function sameFsPath(a, b) {
   return process.platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
 }
 
+function resolveEffectiveHome(homeDir, env = process.env) {
+  if (typeof homeDir === "string" && homeDir.trim()) {
+    const resolved = path.resolve(homeDir.trim());
+    if (
+      path.basename(resolved).toLowerCase() === "agent" &&
+      path.basename(path.dirname(resolved)).toLowerCase() === ".pi"
+    ) {
+      return path.dirname(path.dirname(resolved));
+    }
+    return resolved;
+  }
+  const envHome =
+    (typeof env?.EQUAXIS_HOME === "string" && env.EQUAXIS_HOME.trim()) ||
+    (typeof env?.EQUAXIS_E2E_HOME === "string" && env.EQUAXIS_E2E_HOME.trim()) ||
+    "";
+  return envHome ? path.resolve(envHome) : os.homedir();
+}
+
+function resolveEffectiveAgentDir(homeDir, env = process.env) {
+  if (typeof homeDir === "string" && homeDir.trim()) {
+    return path.join(resolveEffectiveHome(homeDir, env), ".pi", "agent");
+  }
+  const customAgentDir = typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  if (customAgentDir) {
+    return path.resolve(customAgentDir);
+  }
+  return path.join(resolveEffectiveHome(undefined, env), ".pi", "agent");
+}
+
 /**
  * 解析 Equaxis 独立 Magpie 配置文件路径（默认 `<homeDir>/.equaxis/magpie.json`）。
  * 若 `PI_CODING_AGENT_DIR` 指向非默认的隔离目录且未显式设置 `EQUAXIS_MAGPIE_CONFIG`，返回 `null` 以防单测或隔离运行态串读宿主配置。
  */
-export function resolveEquaxisMagpieConfigPath(homeDir = os.homedir(), env = process.env) {
+export function resolveEquaxisMagpieConfigPath(homeDir, env = process.env) {
   const override = typeof env?.EQUAXIS_MAGPIE_CONFIG === "string" ? env.EQUAXIS_MAGPIE_CONFIG.trim() : "";
   if (override) {
     return path.resolve(override);
   }
-  const resolvedHome = path.resolve(homeDir || os.homedir());
+  const resolvedHome = resolveEffectiveHome(homeDir, env);
   const defaultAgentDir = path.join(resolvedHome, ".pi", "agent");
   const customAgentDir = typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
   if (customAgentDir && !sameFsPath(customAgentDir, defaultAgentDir)) {
+    if (typeof homeDir !== "string" || !homeDir.trim()) {
+      const resolvedCustom = path.resolve(customAgentDir);
+      if (
+        path.basename(resolvedCustom).toLowerCase() === "agent" &&
+        path.basename(path.dirname(resolvedCustom)).toLowerCase() === ".pi"
+      ) {
+        const siblingMagpie = path.join(path.dirname(path.dirname(resolvedCustom)), ".equaxis", "magpie.json");
+        if (fs.existsSync(siblingMagpie)) return siblingMagpie;
+      }
+    }
     return null;
   }
   return path.join(resolvedHome, ".equaxis", "magpie.json");
@@ -241,7 +280,7 @@ export function resolveEquaxisMagpieConfigPath(homeDir = os.homedir(), env = pro
 /**
  * 读取并校验激活态的 `~/.equaxis/magpie.json`（仅当同时包含非空 `baseUrl` 与 `apiKey` 时返回解析结果）。
  */
-export function readEquaxisMagpieConfig(homeDir = os.homedir(), env = process.env) {
+export function readEquaxisMagpieConfig(homeDir, env = process.env) {
   const filePath = resolveEquaxisMagpieConfigPath(homeDir, env);
   if (!filePath) return null;
   const parsed = readPiSettingsSafe(filePath);
@@ -279,11 +318,11 @@ export function readEquaxisMagpieConfig(homeDir = os.homedir(), env = process.en
  * from ~/.pi/agent/models.json, models-store.json, and active ~/.equaxis/magpie.json.
  * `homeDir` defaults to os.homedir(); tests pass a fixture dir.
  */
-export function loadUserCatalog(homeDir = os.homedir(), env = process.env) {
-  const resolvedHome = path.resolve(homeDir || os.homedir());
-  const agentDir = path.join(resolvedHome, ".pi", "agent");
+export function loadUserCatalog(homeDir, env = process.env) {
+  const resolvedHome = resolveEffectiveHome(homeDir, env);
+  const agentDir = resolveEffectiveAgentDir(homeDir, env);
   const catalog = loadUserCatalogFromAgentDir(agentDir);
-  const magpie = readEquaxisMagpieConfig(resolvedHome, env);
+  const magpie = readEquaxisMagpieConfig(homeDir ?? resolvedHome, env);
   if (magpie && magpie.hasModelsArray) {
     const modelsMap = new Map();
     for (const model of providerModels(magpie.raw)) {
@@ -295,7 +334,7 @@ export function loadUserCatalog(homeDir = os.homedir(), env = process.env) {
 }
 
 /** The full catalog: bundled pi-ai providers overlaid by the user's own. */
-export function loadModelCatalog(homeDir = os.homedir(), env = process.env) {
+export function loadModelCatalog(homeDir, env = process.env) {
   const catalog = loadBuiltinCatalog();
   for (const [provider, models] of loadUserCatalog(homeDir, env)) {
     catalog.set(provider, models);
@@ -309,13 +348,14 @@ export function loadModelCatalog(homeDir = os.homedir(), env = process.env) {
  * variables (e.g. DEEPSEEK_API_KEY) are not visible offline - a negative
  * result means "no local key found", never "cannot work".
  */
-export function hasCredentials(provider, homeDir = os.homedir(), env = process.env) {
+export function hasCredentials(provider, homeDir, env = process.env) {
   const magpie = readEquaxisMagpieConfig(homeDir, env);
   if (magpie && provider === magpie.providerId) {
     return { ok: true, source: "equaxis/magpie.json" };
   }
+  const agentDir = resolveEffectiveAgentDir(homeDir, env);
   try {
-    const auth = JSON.parse(fs.readFileSync(path.join(homeDir, ".pi", "agent", "auth.json"), "utf8"));
+    const auth = JSON.parse(fs.readFileSync(path.join(agentDir, "auth.json"), "utf8"));
     if (auth && typeof auth === "object" && provider in auth) {
       return { ok: true, source: "auth.json" };
     }
@@ -323,7 +363,7 @@ export function hasCredentials(provider, homeDir = os.homedir(), env = process.e
     // no auth file
   }
   try {
-    const models = JSON.parse(fs.readFileSync(path.join(homeDir, ".pi", "agent", "models.json"), "utf8"));
+    const models = JSON.parse(fs.readFileSync(path.join(agentDir, "models.json"), "utf8"));
     const entry = models?.providers?.[provider];
     if (entry && typeof entry.apiKey === "string" && entry.apiKey) {
       return { ok: true, source: "models.json" };

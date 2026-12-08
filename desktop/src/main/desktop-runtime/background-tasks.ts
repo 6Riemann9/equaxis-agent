@@ -13,6 +13,7 @@ import type {
   SessionMetaOverride
 } from "../../shared/protocol.js";
 import type { AgentBridge } from "../agent-bridge.js";
+import { isSameFsPath } from "../../shared/path-utils.js";
 import { listSessionMeta } from "../desktop-extras.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import type { WorkspaceAuthManager } from "./workspace-auth.js";
@@ -166,7 +167,7 @@ export async function backgroundTasksSnapshotOperation(
     const { cwd: targetCwd, items } = settled.value;
     const hasCompanionDir = fs.existsSync(path.join(targetCwd, ".pi", "companion"));
     const matchingSessions = sessions.filter(
-      (s) => s.cwd && path.resolve(s.cwd) === path.resolve(targetCwd)
+      (s) => s.cwd && isSameFsPath(s.cwd, targetCwd)
     );
     const soleSession = matchingSessions.length === 1 ? matchingSessions[0] : undefined;
 

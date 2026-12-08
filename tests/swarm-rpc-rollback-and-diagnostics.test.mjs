@@ -424,7 +424,7 @@ test("BUG-024+: onIdleStall 先于 abort 发射 error(stream_stalled) 且不重�
   );
 });
 
-test("工具完成后新子回合 (turn_start) 0-token 假死按 ttftTimeoutMs 快速触发中止并自动续跑", async (t) => {
+test("工具完成后新子回合 (turn_start) 0-token 假死按 ttftTimeoutMs 快速触发中止且不注入伪造 Continue 用户消息", async (t) => {
   const promptMessages = [];
   let abortCount = 0;
   let activeChild = null;
@@ -448,24 +448,13 @@ test("工具完成后新子回合 (turn_start) 0-token 假死按 ttftTimeoutMs �
           promptMessages.push(cmd.message);
           ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } })}\n`);
           ch.stdout.write(`${JSON.stringify({ type: "agent_start" })}\n`);
-          if (promptMessages.length === 1) {
-            // 子回合 1 正常产流并执行工具，随后 turn_start 开启子回合 2 但 0-token 假死
-            ch.stdout.write(`${JSON.stringify({ type: "turn_start" })}\n`);
-            ch.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
-            ch.stdout.write(`${JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "checking" } })}\n`);
-            ch.stdout.write(`${JSON.stringify({ type: "tool_execution_start", toolCallId: "tc-sub-1", toolName: "bash", args: { command: "git diff --stat" } })}\n`);
-            ch.stdout.write(`${JSON.stringify({ type: "tool_execution_end", toolCallId: "tc-sub-1", isError: false, result: { content: [{ type: "text", text: "1 file changed" }] } })}\n`);
-            ch.stdout.write(`${JSON.stringify({ type: "turn_end" })}\n`);
-            ch.stdout.write(`${JSON.stringify({ type: "turn_start" })}\n`);
-          } else {
-            // 自动续跑回合成功返回最终文本并收尾
-            ch.stdout.write(`${JSON.stringify({ type: "turn_start" })}\n`);
-            ch.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
-            ch.stdout.write(`${JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "continued ok" } })}\n`);
-            ch.stdout.write(`${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop" } })}\n`);
-            ch.stdout.write(`${JSON.stringify({ type: "agent_end" })}\n`);
-            ch.stdout.write(`${JSON.stringify({ type: "agent_settled" })}\n`);
-          }
+          ch.stdout.write(`${JSON.stringify({ type: "turn_start" })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "checking" } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "tool_execution_start", toolCallId: "tc-sub-1", toolName: "bash", args: { command: "git diff --stat" } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "tool_execution_end", toolCallId: "tc-sub-1", isError: false, result: { content: [{ type: "text", text: "1 file changed" }] } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "turn_end" })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "turn_start" })}\n`);
           return;
         }
         ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} })}\n`);
@@ -489,15 +478,13 @@ test("工具完成后新子回合 (turn_start) 0-token 假死按 ttftTimeoutMs �
   await backend.prompt({ message: "run diff check" });
 
   const deadline = Date.now() + 2500;
-  while (Date.now() < deadline && !events.some((e) => e.type === "text_delta" && e.delta === "continued ok")) {
+  while (Date.now() < deadline && !events.some((e) => e.type === "error" && /stream_stalled/.test(e.message))) {
     await new Promise((r) => setTimeout(r, 15));
   }
   const elapsed = Date.now() - startedAt;
 
   assert.equal(abortCount, 1);
-  assert.equal(promptMessages.length, 2);
-  assert.match(promptMessages[1], /Continue from the completed tool results above/);
-  assert.equal(elapsed < 450, true, `应在 ttftTimeoutMs 内完成自动续跑，而非干等 streamIdleTimeoutMs (elapsed=${elapsed}ms)`);
-  assert.ok(events.some((e) => e.type === "system_notice" && e.level === "warn" && /stream_stalled/.test(e.message)));
-  assert.equal(events.some((e) => e.type === "error"), false);
+  assert.equal(promptMessages.length, 1, "工具后子回合假死绝不可发送伪造 Continue prompt 污染 JSONL");
+  assert.equal(elapsed < 450, true, `应在 ttftTimeoutMs 内中止，而非干等 streamIdleTimeoutMs (elapsed=${elapsed}ms)`);
+  assert.ok(events.some((e) => e.type === "error" && /stream_stalled: 0-token TTFT timeout after tool calls/.test(e.message)));
 });

@@ -372,6 +372,10 @@ async function createRuntimeInternal(
       }
     } else if (ev.type === "message_start" && ev.modelLabel) {
       runtime.currentModelLabel = ev.modelLabel;
+    } else if (ev.type === "thinking_level_changed" && typeof ev.level === "string" && ev.level.trim()) {
+      const actualLevel = ev.level.trim();
+      runtime.thinkingLevel = actualLevel;
+      ctx.sessionThinkingLevels.set(params.sessionId, actualLevel);
     }
     ctx.emit(ev);
     if (
@@ -427,6 +431,14 @@ async function createRuntimeInternal(
       sshHost: params.executionEnv === "ssh" ? params.sshHost : undefined,
       env: backendEnv
     });
+    if (backend.isAlive()) {
+      const st = await backend.getState().catch(() => null);
+      if (typeof st?.thinkingLevel === "string" && st.thinkingLevel.trim()) {
+        const clamped = st.thinkingLevel.trim();
+        runtime.thinkingLevel = clamped;
+        ctx.sessionThinkingLevels.set(params.sessionId, clamped);
+      }
+    }
   } catch (err) {
     runtime.unsubscribeEvents();
     runtime.unsubscribeExit();

@@ -51,6 +51,7 @@ export async function loadMainModule(name) {
         "notifications-service.ts",
         "browser-manager.ts",
         "model-config-service.ts",
+        "project-model-guard.ts",
         "projects-service.ts",
         "agent-bridge.ts",
         "desktop-runtime.ts",

@@ -116,6 +116,7 @@ export interface MultiModelCompareTarget {
   provider: string;
   model: string;
   label?: string;
+  thinkingLevels?: readonly string[];
 }
 
 export interface MultiModelCompareInput {

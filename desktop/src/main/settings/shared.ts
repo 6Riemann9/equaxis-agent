@@ -1,10 +1,55 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isSameFsPath, normalizeFsPath } from "../../shared/path-utils.js";
+
+/**
+ * 解析用户隔离主目录根路径（显式传入 > `EQUAXIS_HOME` > `EQUAXIS_E2E_HOME` > `os.homedir()`）。
+ * 若历史调用误传了 `<home>/.pi/agent`，会自动归一化回 `<home>` 根避免双层 `.pi/agent` 嵌套。
+ */
+export function resolveEquaxisUserHomeDir(
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const raw = typeof homeDir === "string" ? homeDir.trim() : "";
+  if (raw) {
+    const resolved = path.resolve(raw);
+    if (
+      path.basename(resolved).toLowerCase() === "agent" &&
+      path.basename(path.dirname(resolved)).toLowerCase() === ".pi"
+    ) {
+      return path.dirname(path.dirname(resolved));
+    }
+    return resolved;
+  }
+  const envHome =
+    (typeof env.EQUAXIS_HOME === "string" && env.EQUAXIS_HOME.trim()) ||
+    (typeof env.EQUAXIS_E2E_HOME === "string" && env.EQUAXIS_E2E_HOME.trim()) ||
+    "";
+  return envHome ? path.resolve(envHome) : os.homedir();
+}
+
+/**
+ * 解析 Pi Agent 配置目录（`<home>/.pi/agent`；未显式传入 `homeDir` 时优先尊崇 `PI_CODING_AGENT_DIR`）。
+ */
+export function resolvePiAgentDir(
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  if (typeof homeDir === "string" && homeDir.trim()) {
+    return path.join(resolveEquaxisUserHomeDir(homeDir, env), ".pi", "agent");
+  }
+  const customAgentDir =
+    typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  if (customAgentDir) {
+    return path.resolve(customAgentDir);
+  }
+  return path.join(resolveEquaxisUserHomeDir(undefined, env), ".pi", "agent");
+}
 
 /** 返回 Equaxis 桌面端与 CLI 共享的默认用户主目录（`~/.equaxis`）。 */
 export function defaultEquaxisHomeDir(): string {
-  return path.join(os.homedir(), ".equaxis");
+  return path.join(resolveEquaxisUserHomeDir(), ".equaxis");
 }
 
 /** 返回桌面端主设置文件的默认路径（`~/.equaxis/desktop-settings.json`）。 */
@@ -13,8 +58,8 @@ export function defaultSettingsPath(): string {
 }
 
 /** 返回全局 Hooks 配置文件默认路径（`~/.equaxis/hooks.json`）。 */
-export function defaultHooksConfigPath(homeDir: string = os.homedir()): string {
-  return path.join(path.resolve(homeDir), ".equaxis", "hooks.json");
+export function defaultHooksConfigPath(homeDir?: string): string {
+  return path.join(resolveEquaxisUserHomeDir(homeDir), ".equaxis", "hooks.json");
 }
 
 /** 返回全局 MCP 服务器配置文件默认路径（`~/.equaxis/mcp-servers.json`）。 */
@@ -128,9 +173,9 @@ export function stripProxyCredentials(rawUrl: string): string {
   }
 }
 
-/** 判断 `targetPath` 是否等于或在 `rootDir` 目录内部。 */
+/** 判断 `targetPath` 是否等于或在 `rootDir` 目录内部（Windows 下忽略盘符及目录大小写）。 */
 export function isSameOrInsidePath(rootDir: string, targetPath: string): boolean {
-  const rel = path.relative(rootDir, targetPath);
+  const rel = path.relative(normalizeFsPath(rootDir), normalizeFsPath(targetPath));
   if (rel === "") return true;
   if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
   return true;
@@ -156,7 +201,5 @@ export function resolveRealPathBestEffort(targetPath: string): string {
 
 /** 跨平台比较两个路径是否指向同一位置（Windows 忽略大小写）。 */
 export function sameNormalizedPath(a: string, b: string): boolean {
-  const pa = path.resolve(a);
-  const pb = path.resolve(b);
-  return process.platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+  return isSameFsPath(a, b);
 }

@@ -1,5 +1,6 @@
 import path from "node:path";
 import { isLocalModelProvider, resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
+import { isSameFsPath } from "../../shared/path-utils.js";
 import type {
   AgentStreamEvent,
   ApprovalItem,
@@ -313,8 +314,14 @@ export async function agentSendOperation(
       });
     } else {
       try {
-        await runtime.backend.setThinkingLevel(params.thinkingLevel);
-        runtime.thinkingLevel = params.thinkingLevel;
+        const prevRuntimeThinking = runtime.thinkingLevel;
+        const applied = await runtime.backend.setThinkingLevel(params.thinkingLevel);
+        const actual =
+          (typeof applied === "string" && applied.trim()) ||
+          (runtime.thinkingLevel !== prevRuntimeThinking ? runtime.thinkingLevel : undefined) ||
+          params.thinkingLevel;
+        runtime.thinkingLevel = actual;
+        ctx.sessionThinkingLevels.set(params.sessionId, actual);
       } catch (err) {
         if (prevSessionThinking !== undefined) {
           ctx.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
@@ -411,7 +418,7 @@ export function getPendingApprovalsOperation(
   const seen = new Set<string>();
   const items: ApprovalItem[] = [];
   for (const runtime of runtimes.values()) {
-    if (resolvedFilter && path.resolve(runtime.cwd) !== resolvedFilter) continue;
+    if (resolvedFilter && !isSameFsPath(runtime.cwd, resolvedFilter)) continue;
     for (const item of runtime.backend.getPendingApprovals?.() ?? []) {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
@@ -434,7 +441,7 @@ export function listSessionApprovalRulesOperation(
   const rules: SessionApprovalRuleItem[] = [];
   const seen = new Set<string>();
   for (const runtime of targets) {
-    if (resolvedFilter && path.resolve(runtime.cwd) !== resolvedFilter) continue;
+    if (resolvedFilter && !isSameFsPath(runtime.cwd, resolvedFilter)) continue;
     for (const rule of runtime.backend.listSessionApprovalRules?.() ?? []) {
       const key = `${runtime.sessionId}:${rule.id}`;
       if (seen.has(key)) continue;
@@ -470,7 +477,7 @@ export async function revokeSessionApprovalRuleOperation(
 
   let removed = 0;
   for (const runtime of targets) {
-    if (resolvedFilter && path.resolve(runtime.cwd) !== resolvedFilter) continue;
+    if (resolvedFilter && !isSameFsPath(runtime.cwd, resolvedFilter)) continue;
     if (typeof runtime.backend.revokeSessionApprovalRule === "function") {
       removed += Number(await runtime.backend.revokeSessionApprovalRule(targetKey)) || 0;
     }

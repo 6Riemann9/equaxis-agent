@@ -15,19 +15,20 @@ import type {
   MultiModelCompareResult,
   MultiModelCompareTarget
 } from "../shared/protocol.js";
-import { buildDecryptedVaultEnv } from "./credential-vault.js";
+import { stripAnsiEscapes } from "../shared/session-naming.js";
 import { killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
+import { resolvePiEphemeralCliConfig } from "./project-model-guard.js";
 
 const DEFAULT_COMPARE_TIMEOUT_MS = 45_000;
 const MIN_COMPARE_TIMEOUT_MS = 500;
 const MAX_COMPARE_TIMEOUT_MS = 180_000;
 const DEFAULT_BENCH_TIMEOUT_MS = 60_000;
 
-export interface ModelCompareRunnerRequest { cwd: string; target: MultiModelCompareTarget; prompt: string; systemPrompt?: string; timeoutMs: number; repoRoot: string; onChunk?: (text: string) => void; }
+export interface ModelCompareRunnerRequest { cwd: string; target: MultiModelCompareTarget; prompt: string; systemPrompt?: string; timeoutMs: number; repoRoot: string; piAgentHomeDir?: string; onChunk?: (text: string) => void; }
 export interface ModelCompareRunnerOutput { ok?: boolean; output: string; ttftMs?: number | null; totalMs?: number; outputTokens?: number; estimatedUsd?: number; error?: string; }
 export type ModelCompareRunner = (req: ModelCompareRunnerRequest) => Promise<ModelCompareRunnerOutput>;
 export type EvalBenchLiveRunner = (opts: { repoRoot: string; cwd?: string; timeoutMs: number }) => Promise<EvalBenchLiveReport>;
-export interface ModelEvalServiceOptions { repoRoot?: string; modelRunner?: ModelCompareRunner; runLiveImpl?: EvalBenchLiveRunner; timeoutMs?: number; }
+export interface ModelEvalServiceOptions { repoRoot?: string; piAgentHomeDir?: string; modelRunner?: ModelCompareRunner; runLiveImpl?: EvalBenchLiveRunner; timeoutMs?: number; }
 
 export function estimateTokensFromText(text: string): number {
   const trimmed = text.trim();
@@ -74,9 +75,12 @@ function findFirstDiffSnippet(leftText: string, rightText: string): string | nul
 }
 
 function computePairDiff(
-  left: Pick<ModelCompareEntryResult, "targetKey" | "output">,
-  right: Pick<ModelCompareEntryResult, "targetKey" | "output">
+  left: Pick<ModelCompareEntryResult, "targetKey" | "output" | "ok">,
+  right: Pick<ModelCompareEntryResult, "targetKey" | "output" | "ok">
 ): ModelComparePairDiff {
+  if (!left.ok || !right.ok) {
+    return { leftKey: left.targetKey, rightKey: right.targetKey, wordOverlapPct: 0, lineOverlapPct: 0, identical: false, firstDiffSnippet: null };
+  }
   const [normA, normB] = [left.output.replace(/\r\n/g, "\n").trim(), right.output.replace(/\r\n/g, "\n").trim()];
   const identical = normA === normB;
   const wordRe = /[a-z0-9_]+|[\u4e00-\u9fff]/g;
@@ -95,7 +99,7 @@ export function computeStructuredOutputDiff(entries: ModelCompareEntryResult[]):
   diffSummary: MultiModelCompareDiffSummary;
   diffMatrix: ModelComparePairDiff[];
 } {
-  const baseline = entries.find((e) => e.ok) ?? entries[0] ?? null;
+  const baseline = entries.find((e) => e.ok) ?? null;
   const diffMatrix: ModelComparePairDiff[] = [];
   for (let i = 0; i < entries.length; i += 1) {
     for (let j = i + 1; j < entries.length; j += 1) {
@@ -103,7 +107,7 @@ export function computeStructuredOutputDiff(entries: ModelCompareEntryResult[]):
     }
   }
   if (!baseline) {
-    return { diffSummary: { baselineKey: null, allIdentical: true, avgWordOverlapPct: 100, avgLineOverlapPct: 100, firstDiffSnippet: null, pairs: diffMatrix }, diffMatrix };
+    return { diffSummary: { baselineKey: null, allIdentical: false, avgWordOverlapPct: 0, avgLineOverlapPct: 0, firstDiffSnippet: null, pairs: diffMatrix }, diffMatrix };
   }
   for (const entry of entries) {
     const pair = entry.targetKey === baseline.targetKey
@@ -111,13 +115,14 @@ export function computeStructuredOutputDiff(entries: ModelCompareEntryResult[]):
       : computePairDiff(baseline, entry);
     entry.diffFromBaseline = { baselineKey: baseline.targetKey, ...pair };
   }
-  const compared = entries.filter((e) => baseline && e.targetKey !== baseline.targetKey);
+  const compared = entries.filter((e) => e.ok && e.targetKey !== baseline.targetKey);
+  const allSucceeded = entries.length > 0 && entries.every((e) => e.ok);
   const avg = (pick: (e: ModelCompareEntryResult) => number) =>
-    compared.length > 0 ? Number((compared.reduce((s, e) => s + pick(e), 0) / compared.length).toFixed(1)) : 100;
+    compared.length > 0 ? Number((compared.reduce((s, e) => s + pick(e), 0) / compared.length).toFixed(1)) : 0;
   return {
     diffSummary: {
-      baselineKey: baseline?.targetKey ?? null,
-      allIdentical: compared.every((e) => Boolean(e.diffFromBaseline?.identical)),
+      baselineKey: baseline.targetKey,
+      allIdentical: allSucceeded && compared.length > 0 && compared.every((e) => Boolean(e.diffFromBaseline?.identical)),
       avgWordOverlapPct: avg((e) => e.diffFromBaseline?.wordOverlapPct ?? 0),
       avgLineOverlapPct: avg((e) => e.diffFromBaseline?.lineOverlapPct ?? 0),
       firstDiffSnippet: compared.map((e) => e.diffFromBaseline?.firstDiffSnippet ?? null).find(Boolean) ?? null,
@@ -136,9 +141,12 @@ async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Promise<Mo
   const piEntry = path.join(req.repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
   if (!fs.existsSync(piEntry)) throw new Error(`Pi CLI entry not found: ${piEntry}`);
 
+  const cliCfg = await resolvePiEphemeralCliConfig({
+    repoRoot: req.repoRoot, piAgentHomeDir: req.piAgentHomeDir, provider: req.target.provider, model: req.target.model, thinkingLevels: req.target.thinkingLevels
+  });
   const args = [
-    piEntry, "--no-session", "--no-extensions", "--no-mcp", "--no-tools", "--no-skills",
-    "--no-prompt-templates", "--no-themes", "--no-context-files", "--thinking", "off",
+    piEntry, "--no-session", "--no-extensions", ...cliCfg.providerExtensionArgs, "--no-mcp", "--no-tools", "--no-skills",
+    "--no-prompt-templates", "--no-themes", "--no-context-files", "--no-approve", "--thinking", cliCfg.thinkingLevel,
     "--mode", "json", "--provider", req.target.provider, "--model", req.target.model
   ];
   if (req.systemPrompt?.trim()) args.push("--system-prompt", req.systemPrompt.trim());
@@ -148,7 +156,7 @@ async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Promise<Mo
   return await new Promise<ModelCompareRunnerOutput>((resolve) => {
     const child = spawn(process.execPath, args, {
       cwd: req.cwd,
-      env: { ...process.env, ...buildDecryptedVaultEnv(), NO_COLOR: "1", ELECTRON_RUN_AS_NODE: "1" },
+      env: { ...process.env, ...cliCfg.envOverrides },
       windowsHide: true,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"]
@@ -198,7 +206,7 @@ async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Promise<Mo
     };
 
     const fail = (error: string) =>
-      resolve({ ok: false, output: "", ttftMs, totalMs: Math.max(1, Math.round(performance.now() - startedAt)), error });
+      resolve({ ok: false, output: "", ttftMs, totalMs: Math.max(1, Math.round(performance.now() - startedAt)), error: stripAnsiEscapes(error) });
     const timer = setTimeout(() => {
       killTimedOutChild(child);
       if (settled) return;
@@ -224,10 +232,11 @@ async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Promise<Mo
       if (lineBuf.trim()) handleJsonLine(lineBuf);
       const output = (deltaText || finalText || plainText).trim();
       const ok = code === 0 && !assistantErr;
+      const cleanErr = stripAnsiEscapes(assistantErr || stderr.trim() || `Exited with code ${code}`);
       resolve({
         ok, output, ttftMs, totalMs: Math.max(1, Math.round(performance.now() - startedAt)),
         outputTokens: usageOutputTokens, estimatedUsd: usageCostUsd,
-        ...(ok ? {} : { error: assistantErr || stderr.trim() || `Exited with code ${code}` })
+        ...(ok ? {} : { error: cleanErr })
       });
     });
   });
@@ -252,7 +261,10 @@ export async function runMultiModelCompare(
     const key = `${provider}/${model}`;
     if (!seenKeys.has(key)) {
       seenKeys.add(key);
-      validTargets.push({ provider, model, ...(item.label ? { label: item.label } : {}) });
+      validTargets.push({
+        provider, model, ...(item.label ? { label: item.label } : {}),
+        ...(Array.isArray(item.thinkingLevels) ? { thinkingLevels: item.thinkingLevels } : {})
+      });
     }
   }
   if (validTargets.length < 2) throw new Error("At least 2 distinct models are required for comparison");
@@ -272,6 +284,7 @@ export async function runMultiModelCompare(
       let measuredTtft: number | null = null;
       const res = await runner({
         cwd, target, prompt, systemPrompt: input.systemPrompt, timeoutMs, repoRoot,
+        ...(options.piAgentHomeDir ? { piAgentHomeDir: options.piAgentHomeDir } : {}),
         onChunk: () => { if (measuredTtft === null) measuredTtft = Math.max(1, Math.round(performance.now() - startMs)); }
       });
       const totalMs = Math.max(1, Math.round(res.totalMs ?? performance.now() - startMs));
@@ -281,7 +294,7 @@ export async function runMultiModelCompare(
       const outputTokens = typeof res.outputTokens === "number" && res.outputTokens >= 0 ? Math.round(res.outputTokens) : ok ? estimateTokensFromText(output) : 0;
       const tokensPerSec = totalMs > 0 && outputTokens > 0 ? Number(((outputTokens / totalMs) * 1000).toFixed(2)) : 0;
       const estimatedUsd = typeof res.estimatedUsd === "number" && res.estimatedUsd >= 0 ? Number(res.estimatedUsd.toFixed(6)) : ok ? estimateModelCostUsd(target.model, prompt, outputTokens) : 0;
-      return { provider: target.provider, model: target.model, targetKey, ok, ttftMs, totalMs, outputTokens, tokensPerSec, estimatedUsd, output, ...(res.error ? { error: res.error } : {}) };
+      return { provider: target.provider, model: target.model, targetKey, ok, ttftMs, totalMs, outputTokens, tokensPerSec, estimatedUsd, output, ...(res.error ? { error: stripAnsiEscapes(res.error) } : {}) };
     })
   );
 
@@ -291,7 +304,7 @@ export async function runMultiModelCompare(
     return {
       provider: t.provider, model: t.model, targetKey: `${t.provider}/${t.model}`, ok: false, ttftMs: null,
       totalMs: Math.max(1, Math.round(performance.now() - batchStart)), outputTokens: 0, tokensPerSec: 0, estimatedUsd: 0, output: "",
-      error: outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)
+      error: stripAnsiEscapes(outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason))
     };
   });
   const { diffSummary, diffMatrix } = computeStructuredOutputDiff(results);

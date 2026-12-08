@@ -2,6 +2,7 @@ import path from "node:path";
 import { isLocalModelProvider, resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
 import type * as P from "../../shared/protocol.js";
 import type { AgentBridge } from "../agent-bridge.js";
+import { readUserProviderBaseUrls } from "../agent-bridge/catalog-helpers.js";
 import type { BrowserManager } from "../browser-manager.js";
 import {
   clearStorageTarget,
@@ -162,7 +163,10 @@ export async function usageSummaryOperation(
   params: { cwd: string; days?: 7 | 30 | 90 }
 ): Promise<P.UsageSummaryData> {
   const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
-  return await getUsageSummary(cwd, params?.days, ctx.services, { repoRoot: ctx.repoRoot });
+  return await getUsageSummary(cwd, params?.days, ctx.services, {
+    repoRoot: ctx.repoRoot,
+    piAgentHomeDir: ctx.piAgentHomeDir
+  });
 }
 
 export async function storageStatsOperation(
@@ -291,14 +295,17 @@ export async function modelsProviderTestOperation(
   params: P.ModelConnectionTestInput
 ): Promise<P.ModelConnectionTestResult> {
   const networkProfile = readDesktopSettings(ctx.settingsFile).system.networkProfile ?? "online";
+  const resolvedBaseUrl =
+    params.baseUrl?.trim() ||
+    (params.providerId ? readUserProviderBaseUrls(ctx.piAgentHomeDir).get(params.providerId) : undefined);
   if (
     !resolveNetworkProfilePolicy(networkProfile).allowCloudModels &&
-    !isLocalModelProvider({ provider: params.providerId, baseUrl: params.baseUrl })
+    !isLocalModelProvider({ provider: params.providerId, baseUrl: resolvedBaseUrl })
   ) {
     return {
       ok: false,
       latencyMs: 0,
-      endpoint: params.baseUrl ?? params.providerId ?? "remote",
+      endpoint: resolvedBaseUrl ?? params.providerId ?? "remote",
       discoveredModels: [],
       message: "[ERR_OFFLINE_PROFILE] Remote model provider connection test blocked while system.networkProfile is 'offline'"
     };

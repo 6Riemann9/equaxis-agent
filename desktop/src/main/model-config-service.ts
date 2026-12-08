@@ -17,7 +17,13 @@ import { resolveSupportedThinkingLevels } from "../shared/thinking-levels.js";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
-import { readDefaultMainModel, readEquaxisMagpieConfig, resolveUserSettingsFilePath } from "./project-model-guard.js";
+import {
+  readDefaultMainModel,
+  readEquaxisMagpieConfig,
+  resolveEquaxisMagpieConfigPath,
+  resolveUserSettingsFilePath
+} from "./project-model-guard.js";
+import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "./settings/shared.js";
 import {
   decodeAuthEntryApiKey,
   encodeEncryptedApiKeyEntry,
@@ -193,10 +199,10 @@ function hasExplicitMainSettings(settings: Record<string, unknown> | null | unde
 }
 
 function resolvePaths(cwd: string | undefined, options: ModelConfigServiceOptions = {}) {
-  const homeDir = path.resolve(options.homeDir ?? os.homedir());
-  const agentDir = path.join(homeDir, ".pi", "agent");
-  const resolvedCwd = cwd ? path.resolve(cwd) : "";
   const env = options.env ?? process.env;
+  const homeDir = resolveEquaxisUserHomeDir(options.homeDir, env);
+  const agentDir = resolvePiAgentDir(options.homeDir, env);
+  const resolvedCwd = cwd ? path.resolve(cwd) : "";
   return {
     homeDir,
     agentDir,
@@ -607,8 +613,12 @@ function buildUserModelDescriptor(
 /**
  * 读取 `~/.pi/agent/models.json` 与 `~/.equaxis/magpie.json` 中已定义的服务商模型列表，供 `AgentBridge.modelsList` 实时合并使用。
  */
-export function readUserDefinedModels(homeDir: string = os.homedir()): ModelDescriptor[] {
-  const modelsDoc = readUserModelsDoc(path.join(path.resolve(homeDir), ".pi", "agent", "models.json"));
+export function readUserDefinedModels(
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env
+): ModelDescriptor[] {
+  const resolvedHome = resolveEquaxisUserHomeDir(homeDir, env);
+  const modelsDoc = readUserModelsDoc(path.join(resolvePiAgentDir(homeDir, env), "models.json"));
   let descriptors: ModelDescriptor[] = [];
   for (const [provider, entry] of Object.entries(modelsDoc.providers)) {
     const providerApi = typeof entry?.api === "string" && entry.api.trim() ? entry.api.trim() : undefined;
@@ -618,7 +628,7 @@ export function readUserDefinedModels(homeDir: string = os.homedir()): ModelDesc
       if (desc) descriptors.push(desc);
     }
   }
-  const magpieConfig = readEquaxisMagpieConfig(homeDir);
+  const magpieConfig = readEquaxisMagpieConfig(homeDir ? resolvedHome : undefined, env);
   if (magpieConfig && magpieConfig.models.length > 0) {
     const magpieDescriptors: ModelDescriptor[] = [];
     for (const item of magpieConfig.models) {
@@ -638,11 +648,12 @@ export function readUserDefinedModels(homeDir: string = os.homedir()): ModelDesc
  *（含自定义 `models.json`、`auth.json` 有效凭据以及内置服务商对应的 API Key 环境变量）。
  */
 export function readConfiguredProviderIds(
-  homeDir: string = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env,
   safeStorageImpl: SafeStorageLike | null = resolveDefaultSafeStorage()
 ): Set<string> {
-  const agentDir = path.join(path.resolve(homeDir), ".pi", "agent");
+  const resolvedHome = resolveEquaxisUserHomeDir(homeDir, env);
+  const agentDir = resolvePiAgentDir(homeDir, env);
   const modelsDoc = readUserModelsDoc(path.join(agentDir, "models.json"));
   const authDoc = readAuthDoc(path.join(agentDir, "auth.json"));
   const configured = new Set<string>();
@@ -653,7 +664,7 @@ export function readConfiguredProviderIds(
     }
   }
 
-  const magpieConfig = readEquaxisMagpieConfig(homeDir, env);
+  const magpieConfig = readEquaxisMagpieConfig(homeDir ? resolvedHome : undefined, env);
   if (magpieConfig && PROVIDER_ID_RE.test(magpieConfig.providerId)) {
     configured.add(magpieConfig.providerId);
   }
@@ -704,12 +715,21 @@ export async function getModelsConfigSnapshot(
   const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
   const magpieConfig = readEquaxisMagpieConfig(paths.homeDir, paths.env);
   if (magpieConfig && PROVIDER_ID_RE.test(magpieConfig.providerId)) {
+    const existingMagpie = modelsDoc.providers[magpieConfig.providerId];
     modelsDoc.providers[magpieConfig.providerId] = {
       name: "Magpie",
-      baseUrl: magpieConfig.baseUrl,
+      ...existingMagpie,
+      baseUrl:
+        (existingMagpie && typeof existingMagpie.baseUrl === "string" && existingMagpie.baseUrl.trim()) ||
+        magpieConfig.baseUrl,
       apiKey: magpieConfig.apiKey,
-      api: magpieConfig.api,
-      models: magpieConfig.models
+      api:
+        (existingMagpie && typeof existingMagpie.api === "string" && existingMagpie.api.trim()) ||
+        magpieConfig.api,
+      models:
+        Array.isArray(existingMagpie?.models) && existingMagpie.models.length > 0
+          ? existingMagpie.models
+          : magpieConfig.models
     };
   }
   const authDoc = readAuthDoc(paths.authJsonPath);
@@ -978,6 +998,38 @@ export async function upsertModelProvider(
     writeAuthDocAtomic(paths.authJsonPath, authDoc);
   }
 
+  // 若存在激活的 ~/.equaxis/magpie.json 且编辑目标正是该服务商，则同步回写避免双源文件分裂回弹
+  const magpiePath = resolveEquaxisMagpieConfigPath(paths.homeDir, paths.env);
+  if (magpiePath && fs.existsSync(magpiePath)) {
+    const magpieRaw = readJsonObjectSafe(magpiePath);
+    const magpieProviderId =
+      typeof magpieRaw?.defaultProvider === "string" && magpieRaw.defaultProvider.trim()
+        ? magpieRaw.defaultProvider.trim()
+        : "magpie";
+    if (magpieRaw && id === magpieProviderId) {
+      const nextMagpie: Record<string, unknown> = { ...magpieRaw };
+      if (input.api !== undefined) {
+        const cleanApi = input.api.trim();
+        if (cleanApi) nextMagpie.api = cleanApi;
+        else delete nextMagpie.api;
+      }
+      if (input.baseUrl !== undefined) {
+        const cleanUrl = sanitizeBaseUrl(input.baseUrl);
+        if (cleanUrl) nextMagpie.baseUrl = cleanUrl;
+        else delete nextMagpie.baseUrl;
+      }
+      if (input.models !== undefined) {
+        nextMagpie.models = Array.isArray(nextEntry.models) ? nextEntry.models : [];
+      }
+      if (input.clearApiKey) {
+        delete nextMagpie.apiKey;
+      } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
+        nextMagpie.apiKey = input.apiKey.trim();
+      }
+      atomicWriteJsonFile(magpiePath, nextMagpie);
+    }
+  }
+
   return await getModelsConfigSnapshot(cwd, options);
 }
 
@@ -1002,6 +1054,18 @@ export async function deleteModelProvider(
   if (id in authDoc) {
     delete authDoc[id];
     writeAuthDocAtomic(paths.authJsonPath, authDoc);
+  }
+
+  const magpiePath = resolveEquaxisMagpieConfigPath(paths.homeDir, paths.env);
+  if (magpiePath && fs.existsSync(magpiePath)) {
+    const magpieRaw = readJsonObjectSafe(magpiePath);
+    const magpieProviderId =
+      typeof magpieRaw?.defaultProvider === "string" && magpieRaw.defaultProvider.trim()
+        ? magpieRaw.defaultProvider.trim()
+        : "magpie";
+    if (magpieRaw && id === magpieProviderId) {
+      atomicWriteJsonFile(magpiePath, {});
+    }
   }
 
   return await getModelsConfigSnapshot(cwd, options);
@@ -1062,17 +1126,28 @@ export async function testModelProviderConnection(
   const builtinMeta = providerId ? BUILTIN_PROVIDER_MAP.get(providerId) : undefined;
   const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
   const authDoc = readAuthDoc(paths.authJsonPath);
+  const magpieConfig = readEquaxisMagpieConfig(paths.homeDir, paths.env);
+  const magpieEntry =
+    magpieConfig && providerId === magpieConfig.providerId
+      ? {
+          baseUrl: magpieConfig.baseUrl,
+          apiKey: magpieConfig.apiKey,
+          api: magpieConfig.api
+        }
+      : undefined;
   const existingEntry = providerId ? modelsDoc.providers[providerId] : undefined;
 
   const api =
     (typeof input.api === "string" && input.api.trim()) ||
     (existingEntry && typeof existingEntry.api === "string" && existingEntry.api.trim()) ||
+    magpieEntry?.api ||
     builtinMeta?.api ||
     "openai-completions";
 
   const candidateBaseUrl =
     (typeof input.baseUrl === "string" && input.baseUrl.trim()) ||
     (existingEntry && typeof existingEntry.baseUrl === "string" && existingEntry.baseUrl.trim()) ||
+    magpieEntry?.baseUrl ||
     builtinMeta?.defaultBaseUrl ||
     "";
 
@@ -1087,9 +1162,10 @@ export async function testModelProviderConnection(
     : { rawKey: null };
 
   const rawKey =
-    typeof input.apiKey === "string" && input.apiKey.trim()
-      ? input.apiKey.trim()
-      : storedCred.rawKey;
+    (typeof input.apiKey === "string" && input.apiKey.trim()) ||
+    storedCred.rawKey ||
+    magpieEntry?.apiKey ||
+    null;
 
   const customHeaders = {
     ...readHeadersSafe(existingEntry),

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -222,4 +223,67 @@ test("Equaxis model resolution isolates ~/.equaxis/magpie.json, respects priorit
   assert.equal(resolvedFallback?.provider, "deepseek");
   assert.equal(resolvedFallback?.model, "deepseek-chat");
   assert.equal(resolvedFallback?.scope, "user");
+
+  // 5. EQUAXIS_HOME / EQUAXIS_E2E_HOME 与仅传入 sibling .pi/agent 时的隔离识别
+  const e2eHome = makeTempDir("equaxis-e2e-home-");
+  t.after(() => fs.rmSync(e2eHome, { recursive: true, force: true }));
+  writeJson(path.join(e2eHome, ".equaxis", "magpie.json"), {
+    defaultProvider: "magpie",
+    defaultModel: "auto/e2e-model",
+    baseUrl: "http://127.0.0.1:4321/v1",
+    apiKey: "e2e-key",
+    api: "openai-completions",
+    models: [{ id: "auto/e2e-model", name: "E2E Model" }]
+  });
+  assert.equal(
+    resolveEquaxisMagpieConfigPath(undefined, { EQUAXIS_HOME: e2eHome }),
+    path.join(e2eHome, ".equaxis", "magpie.json")
+  );
+  assert.equal(
+    resolveEquaxisMagpieConfigPath(undefined, {
+      EQUAXIS_E2E_HOME: e2eHome,
+      PI_CODING_AGENT_DIR: path.join(e2eHome, ".pi", "agent")
+    }),
+    path.join(e2eHome, ".equaxis", "magpie.json")
+  );
+  assert.equal(
+    resolveEquaxisMagpieConfigPath(undefined, {
+      PI_CODING_AGENT_DIR: path.join(e2eHome, ".pi", "agent")
+    }),
+    path.join(e2eHome, ".equaxis", "magpie.json")
+  );
+
+  // provider.ts 在 EQUAXIS_E2E_HOME + PI_CODING_AGENT_DIR 下通过真实 Pi CLI (-e provider.ts) 注册 magpie 模型
+  const piCli = path.resolve("node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+  const providerExt = path.resolve(".pi/extensions/provider.ts");
+  const listOut = execFileSync(
+    process.execPath,
+    [
+      piCli,
+      "--no-session",
+      "--no-extensions",
+      "-e",
+      providerExt,
+      "--no-mcp",
+      "--no-tools",
+      "--no-skills",
+      "--no-prompt-templates",
+      "--no-themes",
+      "--no-context-files",
+      "--no-approve",
+      "--list-models",
+      "magpie"
+    ],
+    {
+      encoding: "utf8",
+      windowsHide: true,
+      env: {
+        ...process.env,
+        EQUAXIS_E2E_HOME: e2eHome,
+        PI_CODING_AGENT_DIR: path.join(e2eHome, ".pi", "agent"),
+        PI_SKIP_VERSION_CHECK: "1"
+      }
+    }
+  );
+  assert.match(listOut, /auto\/e2e-model/);
 });

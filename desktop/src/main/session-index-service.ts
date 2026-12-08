@@ -9,6 +9,7 @@ import {
   type NodeSqliteModule,
   type SessionIndexSyncResult
 } from "./session-index.js";
+import { resolvePiAgentDir } from "./settings/shared.js";
 
 export interface SessionIndexServiceOptions {
   dbPath?: string;
@@ -31,10 +32,7 @@ interface PendingWorkerCall {
 }
 
 function resolveDefaultSessionsDir(piAgentHomeDir?: string): string {
-  const agentDir = piAgentHomeDir?.trim()
-    ? path.join(path.resolve(piAgentHomeDir.trim()), ".pi", "agent")
-    : path.join(os.homedir(), ".pi", "agent");
-  return path.join(agentDir, "sessions");
+  return path.join(resolvePiAgentDir(piAgentHomeDir), "sessions");
 }
 
 /**

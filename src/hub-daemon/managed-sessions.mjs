@@ -128,6 +128,8 @@ export function createManagedSessionRegistry({
           modelId: label.slice(slashIdx + 1)
         };
       }
+    } else if (ev.type === "thinking_level_changed" && typeof ev.level === "string" && ev.level.trim()) {
+      entry.thinkingLevel = ev.level.trim();
     } else if (ev.type === "error" && ev.message) {
       entry.error = String(ev.message);
     } else if (ev.type === "approval_requested" && ev.approval) {
@@ -324,8 +326,10 @@ export function createManagedSessionRegistry({
       if (canReuse) {
         existing.detached = false;
         if (rawParams.permissionMode && permissionMode !== existing.permissionMode) {
-          await existing.backend.setMode?.(permissionMode);
-          existing.permissionMode = permissionMode;
+          const modeResult = await existing.backend.setMode?.(permissionMode);
+          if (modeResult !== false) {
+            existing.permissionMode = permissionMode;
+          }
         }
         if (rawParams.model?.provider && rawParams.model?.modelId) {
           const nextProvider = String(rawParams.model.provider).trim();
@@ -361,8 +365,12 @@ export function createManagedSessionRegistry({
                 { statusCode: 501 }
               );
             }
-            await existing.backend.setThinkingLevel(nextThinkingLevel);
-            existing.thinkingLevel = nextThinkingLevel;
+            const prevThinkingLevel = existing.thinkingLevel;
+            const appliedLevel = await existing.backend.setThinkingLevel(nextThinkingLevel);
+            existing.thinkingLevel =
+              (typeof appliedLevel === "string" && appliedLevel.trim()) ||
+              (existing.thinkingLevel !== prevThinkingLevel ? existing.thinkingLevel : undefined) ||
+              nextThinkingLevel;
           }
         }
         return {
@@ -610,7 +618,16 @@ export function createManagedSessionRegistry({
     const { sessionId, entry } = requireManagedEntry(rawParams.sessionId, rawParams);
     const mode = normalizePermissionMode(rawParams.mode ?? rawParams.permissionMode, "", isSandboxed);
     if (!mode) throw createHubError("mode is required", "EINVAL", { statusCode: 400 });
-    await entry.backend.setMode?.(mode);
+    const modeResult = await entry.backend.setMode?.(mode);
+    if (modeResult === false) {
+      return {
+        ok: false,
+        sessionId,
+        mode: entry.permissionMode,
+        error: "Failed to switch permission mode on backend",
+        session: summarizeManagedSession(entry)
+      };
+    }
     entry.permissionMode = mode;
     return { ok: true, sessionId, mode, session: summarizeManagedSession(entry) };
   };
@@ -654,12 +671,17 @@ export function createManagedSessionRegistry({
         { statusCode: 501 }
       );
     }
-    await entry.backend.setThinkingLevel(level);
-    entry.thinkingLevel = level;
+    const prevThinkingLevel = entry.thinkingLevel;
+    const applied = await entry.backend.setThinkingLevel(level);
+    const actualLevel =
+      (typeof applied === "string" && applied.trim()) ||
+      (entry.thinkingLevel !== prevThinkingLevel ? entry.thinkingLevel : undefined) ||
+      level;
+    entry.thinkingLevel = actualLevel;
     return {
       ok: true,
       sessionId,
-      thinkingLevel: level,
+      thinkingLevel: actualLevel,
       session: summarizeManagedSession(entry)
     };
   };

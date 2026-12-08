@@ -249,10 +249,11 @@ test("ManagedPiRpcClient.start 对不存在的 cwd 精准提示 Workspace direct
   );
 });
 
-test("PiRpcAdapter 工具完成后新子回合 (turn_start) 0-token 假死快速按 ttftTimeoutMs 自动续跑", async (t) => {
+test("PiRpcAdapter 工具完成后新子回合 (turn_start) 0-token 假死按 ttftTimeoutMs 中止且绝不注入伪造 Continue 用户消息", async (t) => {
   let emitFn = null;
   const promptCalls = [];
   let abortCalls = 0;
+  let activeThinking = "low";
   const proc = { pid: 9992, exitCode: null, signalCode: null, stdin: { writable: true, destroyed: false, write() {} } };
 
   const adapter = new PiRpcAdapter({
@@ -269,25 +270,23 @@ test("PiRpcAdapter 工具完成后新子回合 (turn_start) 0-token 假死快速
         getStderr() { return ""; }
         async start() {}
         async stop() {}
-        async getState() { return {}; }
+        async getState() { return { thinkingLevel: activeThinking }; }
+        async setThinkingLevel(reqLevel) {
+          // 模拟服务端将不支持的 off 自动钳制为 low 并广播 thinking_level_changed
+          activeThinking = reqLevel === "off" ? "low" : reqLevel;
+          emitFn?.({ type: "thinking_level_changed", level: activeThinking });
+        }
         async prompt(msg) {
           promptCalls.push(msg);
           queueMicrotask(() => {
             emitFn?.({ type: "agent_start" });
             emitFn?.({ type: "turn_start" });
             emitFn?.({ type: "message_start", message: { role: "assistant" } });
-            if (promptCalls.length === 1) {
-              emitFn?.({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "running tool" } });
-              emitFn?.({ type: "tool_execution_start", toolCallId: "tc-adapter-sub", toolName: "bash", args: { command: "git status" } });
-              emitFn?.({ type: "tool_execution_end", toolCallId: "tc-adapter-sub", isError: false, result: { content: [{ type: "text", text: "clean" }] } });
-              emitFn?.({ type: "turn_end" });
-              emitFn?.({ type: "turn_start" });
-            } else {
-              emitFn?.({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "resumed ok" } });
-              emitFn?.({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
-              emitFn?.({ type: "agent_end" });
-              emitFn?.({ type: "agent_settled" });
-            }
+            emitFn?.({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "running tool" } });
+            emitFn?.({ type: "tool_execution_start", toolCallId: "tc-adapter-sub", toolName: "bash", args: { command: "git status" } });
+            emitFn?.({ type: "tool_execution_end", toolCallId: "tc-adapter-sub", isError: false, result: { content: [{ type: "text", text: "clean" }] } });
+            emitFn?.({ type: "turn_end" });
+            emitFn?.({ type: "turn_start" });
           });
           return "started";
         }
@@ -303,21 +302,30 @@ test("PiRpcAdapter 工具完成后新子回合 (turn_start) 0-token 假死快速
   const events = [];
   adapter.onEvent((e) => events.push(e));
   t.after(() => adapter.stop());
-  await adapter.start({ sessionId: "subturn-ttft-adapter", cwd: process.cwd() });
+  await adapter.start({ sessionId: "subturn-ttft-adapter", cwd: process.cwd(), thinkingLevel: "off" });
+
+  // 验证启动钳制后同步回真实 thinkingLevel
+  const initState = await adapter.getState();
+  assert.equal(initState.thinkingLevel, "low");
+
+  // 验证 setThinkingLevel 遇服务端钳制时返回并持久化真实钳制后档位
+  const actualLevel = await adapter.setThinkingLevel("off");
+  assert.equal(actualLevel, "low");
+  assert.equal((await adapter.getState()).thinkingLevel, "low");
 
   const t0 = Date.now();
   await adapter.prompt({ message: "run checks" });
 
   const deadline = Date.now() + 2500;
-  while (Date.now() < deadline && !events.some((e) => e.type === "text_delta" && e.delta === "resumed ok")) {
+  while (Date.now() < deadline && !events.some((e) => e.type === "error" && /stream_stalled/.test(e.message))) {
     await new Promise((r) => setTimeout(r, 15));
   }
   const elapsed = Date.now() - t0;
 
   assert.equal(abortCalls, 1);
-  assert.equal(promptCalls.length, 2);
-  assert.match(promptCalls[1], /Continue from the completed tool results above/);
-  assert.equal(elapsed < 450, true, `PiRpcAdapter 应在 ttftTimeoutMs 内自动续跑 (elapsed=${elapsed}ms)`);
-  assert.ok(events.some((e) => e.type === "system_notice" && e.level === "warn" && /stream_stalled/.test(e.message)));
-  assert.equal(events.some((e) => e.type === "error"), false);
+  assert.equal(promptCalls.length, 1, "子回合假死绝不可再次调用 prompt 注入伪造用户消息");
+  assert.equal(elapsed < 450, true, `PiRpcAdapter 应在 ttftTimeoutMs 内中止 (elapsed=${elapsed}ms)`);
+  assert.ok(events.some((e) => e.type === "error" && /stream_stalled: 0-token TTFT timeout after tool calls/.test(e.message)));
+  assert.equal(events.at(-1)?.type, "status");
+  assert.equal(events.at(-1)?.isRunning, false);
 });
