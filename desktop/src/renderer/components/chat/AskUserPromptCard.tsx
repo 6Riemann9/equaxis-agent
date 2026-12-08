@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Check, HelpCircle, Send, X } from "lucide-react";
 import type { ApprovalDecision, ApprovalItem } from "@shared/protocol";
 import { type Locale, useT } from "../../lib/i18n";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 
 export interface AskUserPromptCardProps {
   item: ApprovalItem;
@@ -53,6 +54,7 @@ export const AskUserPromptCard: React.FC<AskUserPromptCardProps> = ({
   );
   const questionTitle = item.reason?.trim() || item.summary;
   const submittingRef = useRef(false);
+  const cardRef = useRef<HTMLDivElement>(null);
 
   const submitAnswer = useCallback(
     async (decision: ApprovalDecision, responseValue?: string) => {
@@ -71,23 +73,34 @@ export const AskUserPromptCard: React.FC<AskUserPromptCardProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isImeComposingKeyEvent(e)) return;
       if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector('[role="dialog"], [role="menu"], [role="listbox"], [data-testid="chat-find-bar"]')
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const isEditableTarget = Boolean(
+        target?.isContentEditable ||
+        (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      );
       if (e.key === "Escape") {
+        if (isEditableTarget && !(cardRef.current && target && cardRef.current.contains(target))) {
+          return;
+        }
         e.preventDefault();
+        e.stopPropagation();
         void submitAnswer("deny");
         return;
       }
       if (method !== "select" || parsedOptions.length === 0) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target?.isContentEditable ||
-        (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
-      ) {
-        return;
-      }
+      if (isEditableTarget) return;
       const num = Number(e.key);
       if (Number.isInteger(num) && num >= 1 && num <= parsedOptions.length) {
         e.preventDefault();
+        e.stopPropagation();
         void submitAnswer("approve", parsedOptions[num - 1].rawValue);
       }
     };
@@ -97,6 +110,7 @@ export const AskUserPromptCard: React.FC<AskUserPromptCardProps> = ({
 
   return (
     <div
+      ref={cardRef}
       data-testid="ask-user-prompt-card"
       className={`mx-auto w-full ${widthClass} rounded-xl border border-[var(--accent-primary)]/40 bg-[var(--bg-surface)] px-4 py-3 text-[12.5px] shadow-sm`}
     >
@@ -205,7 +219,7 @@ export const AskUserPromptCard: React.FC<AskUserPromptCardProps> = ({
             aria-label={t("ccs.chat.askUserCustomLabel")}
             onChange={(e) => setCustomInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (isImeComposingKeyEvent(e)) return;
               if (e.key === "Enter" && customInput.trim() && !submitting) {
                 e.preventDefault();
                 void submitAnswer("approve", customInput.trim());

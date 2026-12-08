@@ -6,6 +6,7 @@ import {
   truncateSelectionPreview
 } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 
 export interface ChatContextMenuState {
   open: boolean;
@@ -124,6 +125,7 @@ export function useChatContextMenu(containerRef: React.RefObject<HTMLElement | n
 export interface ChatContextMenuProps {
   state: ChatContextMenuState;
   locale: Locale;
+  isRunning?: boolean;
   onClose: () => void;
   actions: ChatContextMenuActions;
 }
@@ -134,6 +136,7 @@ export interface ChatContextMenuProps {
 export const ChatContextMenu: React.FC<ChatContextMenuProps> = ({
   state,
   locale,
+  isRunning = false,
   onClose,
   actions
 }) => {
@@ -148,7 +151,12 @@ export const ChatContextMenu: React.FC<ChatContextMenuProps> = ({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (isImeComposingKeyEvent(e)) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
     const onBlur = () => onClose();
     document.addEventListener("mousedown", onMouseDown);
@@ -242,6 +250,7 @@ export const ChatContextMenu: React.FC<ChatContextMenuProps> = ({
       <button
         type="button"
         role="menuitem"
+        disabled={isRunning}
         onClick={() => {
           actions.onCompact();
           onClose();
@@ -258,6 +267,7 @@ export const ChatContextMenu: React.FC<ChatContextMenuProps> = ({
       <button
         type="button"
         role="menuitem"
+        disabled={isRunning}
         onClick={() => {
           actions.onLearn();
           onClose();
@@ -274,6 +284,7 @@ export const ChatContextMenu: React.FC<ChatContextMenuProps> = ({
       <button
         type="button"
         role="menuitem"
+        disabled={isRunning}
         onClick={() => {
           actions.onGrillMe();
           onClose();

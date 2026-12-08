@@ -1140,6 +1140,7 @@ export const ChatModeView: React.FC = () => {
       <ChatContextMenu
         state={contextMenu.menuState}
         locale={locale}
+        isRunning={Boolean(activeSession?.isRunning)}
         onClose={contextMenu.closeMenu}
         actions={{
           onCopy: (text) => {

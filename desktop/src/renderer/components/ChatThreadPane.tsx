@@ -881,6 +881,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       <ChatContextMenu
         state={contextMenu.menuState}
         locale={locale}
+        isRunning={Boolean(targetSession?.isRunning)}
         onClose={contextMenu.closeMenu}
         actions={{
           onCopy: (text) => {

@@ -101,7 +101,7 @@ const MarkdownCode: React.FC<CodeElementProps> = ({
   );
 };
 
-const MarkdownLink: React.FC<AnchorElementProps> = ({
+export const ChatMarkdownLink: React.FC<AnchorElementProps> = ({
   href = "",
   children,
   node: _node,
@@ -144,7 +144,7 @@ const MarkdownLink: React.FC<AnchorElementProps> = ({
 
 const MarkdownPre: NonNullable<Components["pre"]> = ({ children }) => <>{children}</>;
 
-const MarkdownTable: NonNullable<Components["table"]> = ({ node: _node, ...rest }) => (
+export const ChatMarkdownTable: NonNullable<Components["table"]> = ({ node: _node, ...rest }) => (
   <div className="my-2 w-full overflow-x-auto">
     <table {...rest} />
   </div>
@@ -164,9 +164,9 @@ function createHighlightedTag<K extends keyof React.JSX.IntrinsicElements>(Tag: 
 
 export const CHAT_MARKDOWN_COMPONENTS: Components = {
   code: MarkdownCode as Components["code"],
-  a: MarkdownLink as Components["a"],
+  a: ChatMarkdownLink as Components["a"],
   pre: MarkdownPre,
-  table: MarkdownTable,
+  table: ChatMarkdownTable,
   p: createHighlightedTag("p") as Components["p"],
   li: createHighlightedTag("li") as Components["li"],
   h1: createHighlightedTag("h1") as Components["h1"],
