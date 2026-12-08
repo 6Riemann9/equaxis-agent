@@ -87,6 +87,9 @@ export const ContextMiniContent: React.FC<{
                 setCompacting(true);
                 try {
                   await compactSession();
+                } catch (err) {
+                  console.warn("[ContextMiniContent] compactSession failed:", err);
+                  useDesktopStore.getState().reportGlobalError?.(err instanceof Error ? err.message : String(err));
                 } finally {
                   setCompacting(false);
                 }

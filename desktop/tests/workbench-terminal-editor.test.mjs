@@ -52,7 +52,10 @@ async function loadModules() {
             'export { createWorkspaceSlice } from "./src/renderer/store/slices/workspace-slice.ts";',
             'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
             'export { FilesEditorPane } from "./src/renderer/components/FilesEditorPane.tsx";',
-            'export { MiniPaneRail } from "./src/renderer/components/MiniPaneRail.tsx";'
+            'export { MiniPaneRail } from "./src/renderer/components/MiniPaneRail.tsx";',
+            'export { NetworkProfileBadgeView } from "./src/renderer/components/NetworkProfileBadge.tsx";',
+            'export { PaneErrorBoundary } from "./src/renderer/components/ui/PaneErrorBoundary.tsx";',
+            'export { CoworkModeView } from "./src/renderer/components/CoworkModeView.tsx";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -277,4 +280,38 @@ test("FilesEditorPane 在读取失败时不渲染空白 textarea，且 TerminalP
     "utf8"
   );
   assert.match(termSrc, /tab\.restartEpoch \?\? 0/);
+});
+
+test("PR-5 主题对比度、Cowork Doctor 失败态与 TopNavBar PR 竞态保护验证", async () => {
+  const { NetworkProfileBadgeView, PaneErrorBoundary, CoworkModeView, useDesktopStore } = await loadModules();
+
+  const lowBadgeHtml = renderToStaticMarkup(
+    React.createElement(NetworkProfileBadgeView, { profile: "low-bandwidth", locale: "zh" })
+  );
+  assert.match(lowBadgeHtml, /var\(--status-warn\)/);
+  assert.doesNotMatch(lowBadgeHtml, /amber-500/);
+
+  const boundary = new PaneErrorBoundary({ paneId: "files", paneTitle: "Files", locale: "zh", children: null });
+  boundary.state = { hasError: true, errorMessage: "render oops", copied: false, retryNonce: 0 };
+  const errHtml = renderToStaticMarkup(boundary.render());
+  assert.match(errHtml, /var\(--status-danger\)/);
+  assert.doesNotMatch(errHtml, /--accent-danger/);
+
+  // Cowork Doctor 非全过时不得展示绿色 PASS
+  useDesktopStore.setState({
+    cwd: "D:\\proj\\cowork",
+    locale: "zh",
+    harnessSnapshot: {
+      ok: false,
+      profile: "full",
+      doctor: { ok: false, checks: [{ id: "c1", ok: false }, { id: "c2", ok: true }] },
+      eval: { successRate: 0.5 }
+    }
+  });
+  const coworkHtml = renderToStaticMarkup(React.createElement(CoworkModeView));
+  assert.match(coworkHtml, /data-testid="cowork-doctor-status"[^>]*text-\[var\(--status-warn\)\][^>]*>1\/2 FAIL</);
+
+  const topNavSrc = fs.readFileSync(path.join(desktopRoot, "src", "renderer", "components", "TopNavBar.tsx"), "utf8");
+  assert.match(topNavSrc, /prEpochRef\.current !== epoch \|\| useDesktopStore\.getState\(\)\.cwd !== targetCwd/);
+  assert.match(topNavSrc, /data-testid="pr-lifecycle-panel"[\s\S]*?max-h-\[calc\(100vh-80px\)\][\s\S]*?overflow-y-auto/);
 });

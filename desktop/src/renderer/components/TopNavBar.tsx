@@ -184,6 +184,9 @@ export const TopNavBar: React.FC = () => {
 
   // 工作区或分支变更时刷新 PR 状态，并重置受控 Auto-Merge 开关为关闭
   useEffect(() => {
+    prEpochRef.current += 1;
+    setAutofixLoading(false);
+    setAutoMergeLoading(false);
     setAutofixResult(null);
     setDraftInserted(false);
     setAutoMergeEnabled(false);
@@ -275,23 +278,27 @@ export const TopNavBar: React.FC = () => {
   const showPrBadge = Boolean(prStatus && prStatus.hasPr && prStatus.number !== null);
 
   const handleTriggerAutofix = async () => {
-    if (!cwd || !prStatus?.number || autofixLoading || typeof api.prAutofix !== "function") {
+    const targetCwd = cwd;
+    const epoch = prEpochRef.current;
+    if (!targetCwd || !prStatus?.number || autofixLoading || typeof api.prAutofix !== "function") {
       return;
     }
     setAutofixLoading(true);
     setDraftInserted(false);
     try {
       const result = await api.prAutofix({
-        cwd,
+        cwd: targetCwd,
         prNumber: prStatus.number,
         branch: prStatus.headRefName || undefined
       });
+      if (prEpochRef.current !== epoch || useDesktopStore.getState().cwd !== targetCwd) return;
       setAutofixResult(result);
       if (result.ok && !result.blocked && result.prompt) {
         setComposerDraft(result.prompt);
         setDraftInserted(true);
       }
     } catch (err) {
+      if (prEpochRef.current !== epoch || useDesktopStore.getState().cwd !== targetCwd) return;
       setAutofixResult({
         ok: false,
         blocked: true,
@@ -319,7 +326,9 @@ export const TopNavBar: React.FC = () => {
         generatedAt: new Date().toISOString()
       });
     } finally {
-      setAutofixLoading(false);
+      if (prEpochRef.current === epoch && useDesktopStore.getState().cwd === targetCwd) {
+        setAutofixLoading(false);
+      }
     }
   };
 
@@ -330,8 +339,10 @@ export const TopNavBar: React.FC = () => {
   };
 
   const handleExecuteAutoMerge = async () => {
+    const targetCwd = cwd;
+    const epoch = prEpochRef.current;
     if (
-      !cwd ||
+      !targetCwd ||
       !prStatus?.number ||
       !autoMergeEnabled ||
       autoMergeLoading ||
@@ -342,18 +353,20 @@ export const TopNavBar: React.FC = () => {
     setAutoMergeLoading(true);
     try {
       const result = await api.prAutoMerge({
-        cwd,
+        cwd: targetCwd,
         prNumber: prStatus.number,
         branch: prStatus.headRefName || undefined,
         userAutoMergeEnabled: autoMergeEnabled,
         equaxisGatePassed
       });
+      if (prEpochRef.current !== epoch || useDesktopStore.getState().cwd !== targetCwd) return;
       setAutoMergeResult(result);
       if (result.merged) {
         setAutoMergeEnabled(false);
-        await refreshPrStatus(cwd);
+        await refreshPrStatus(targetCwd);
       }
     } catch (err) {
+      if (prEpochRef.current !== epoch || useDesktopStore.getState().cwd !== targetCwd) return;
       setAutoMergeResult({
         ok: false,
         merged: false,
@@ -373,7 +386,9 @@ export const TopNavBar: React.FC = () => {
         pr: prStatus
       });
     } finally {
-      setAutoMergeLoading(false);
+      if (prEpochRef.current === epoch && useDesktopStore.getState().cwd === targetCwd) {
+        setAutoMergeLoading(false);
+      }
     }
   };
 
@@ -675,7 +690,7 @@ export const TopNavBar: React.FC = () => {
             {panelOpen && (
               <div
                 data-testid="pr-lifecycle-panel"
-                className="eq-modal-enter absolute right-0 top-[34px] z-50 w-[364px] max-w-[calc(100vw-24px)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[12px] text-[var(--text-primary)]"
+                className="eq-modal-enter absolute right-0 top-[34px] z-50 max-h-[calc(100vh-80px)] w-[364px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[12px] text-[var(--text-primary)]"
                 style={{ boxShadow: "var(--shadow-popover)" }}
               >
                 {/* PR Header */}
@@ -918,8 +933,10 @@ export const TopNavBar: React.FC = () => {
                       }`}
                     >
                       <span
-                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[var(--text-primary)] transition-transform ${
-                          autoMergeEnabled ? "translate-x-4" : "translate-x-0.5"
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full shadow-sm transition-transform ${
+                          autoMergeEnabled
+                            ? "translate-x-4 bg-white"
+                            : "translate-x-0.5 bg-[var(--text-primary)]"
                         }`}
                       />
                     </button>

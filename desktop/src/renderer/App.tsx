@@ -582,7 +582,10 @@ export const App: React.FC = () => {
                   setTrustPromptStatus(null);
                 })
                 .catch((err) => {
-                  setTrustError(err instanceof Error ? err.message : String(err));
+                  const message = err instanceof Error ? err.message : String(err);
+                  console.warn("[App] workspaceTrustSet failed:", err);
+                  setTrustError(message);
+                  useDesktopStore.getState().reportGlobalError?.(message);
                 })
                 .finally(() => setTrustSubmitting(false));
             }}
