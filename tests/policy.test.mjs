@@ -109,7 +109,9 @@ test("classifyBash only returns LOW for known read-only commands", () => {
   assert.equal(classifyBash("git branch -D main").risk, RISK.MEDIUM, "mutating git branch is audited");
   assert.equal(classifyBash("frobnicate --x").risk, RISK.MEDIUM);
   assert.equal(classifyBash("ls && rm -rf /").risk, RISK.HIGH, "chained commands are inspected in full");
-  assert.equal(classifyBash("ls; cat x").risk, RISK.MEDIUM, "chained commands are not auto-allowlisted");
+  assert.equal(classifyBash("ls && cat x").risk, RISK.MEDIUM, "&& chained commands are not auto-allowlisted");
+  assert.equal(classifyBash("ls; cat x").risk, RISK.LOW, "pure read-only semicolon sequences are allowlisted");
+  assert.equal(classifyBash("ls; frobnicate --x").risk, RISK.MEDIUM, "semicolon chain with unknown command is audited");
 });
 
 test("classifyBash honours the allowlist switch and extra commands", () => {
