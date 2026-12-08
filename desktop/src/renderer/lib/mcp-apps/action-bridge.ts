@@ -104,7 +104,10 @@ export function isAllowedBridgeOrigin(
     return { allowed: false, normalizedOrigin: normalized, reason: "Missing or malformed message origin" };
   }
   if (normalized === "null") {
-    return policy?.allowOpaqueOrigin === true
+    const explicitNullOriginAllowed =
+      policy?.allowOpaqueOrigin === true ||
+      resolveAllowedOrigins(policy).some((pattern) => pattern.trim() === "null");
+    return explicitNullOriginAllowed
       ? { allowed: true, normalizedOrigin: "null" }
       : { allowed: false, normalizedOrigin: "null", reason: "Opaque origin 'null' blocked by bridge policy" };
   }
@@ -214,6 +217,7 @@ export function createMcpAppActionBridge(policy: McpAppActionBridgePolicy = {}) 
     });
     if (result.code !== "CROSS_ORIGIN_BLOCKED") {
       const envelope = buildMcpAppActionResponseEnvelope(nonce ?? "", result);
+      // 沙箱 iframe 在 opaque "null" origin 下仅允许通过 "*" targetOrigin 接收回包（外层通道由 source + nonce 绑定）
       const targetOrigin = result.origin === "null" ? "*" : result.origin;
       policy.postResponse?.(envelope, targetOrigin);
       targetWindow?.postMessage(envelope, targetOrigin);

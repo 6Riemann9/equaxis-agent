@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Check, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { isSameCommandOrSummary } from "@shared/approval-notice";
 import type {
@@ -55,9 +55,39 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
   onRevokeSessionRule
 }) => {
   const t = useT(locale);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [pendingIds, setPendingIds] = useState<Record<string, boolean>>({});
+  const inFlightIdsRef = useRef<Set<string>>(new Set());
+
+  const hasTimedApprovals = approvals.some((a) => (a.timeoutMs ?? 0) > 0);
+  useEffect(() => {
+    if (!hasTimedApprovals) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasTimedApprovals]);
+
   if (approvals.length === 0 && sessionApprovalRules.length === 0) {
     return null;
   }
+
+  const handleResolveClick = async (id: string, decision: ApprovalDecision) => {
+    if (inFlightIdsRef.current.has(id)) return;
+    inFlightIdsRef.current.add(id);
+    setPendingIds((prev) => ({ ...prev, [id]: true }));
+    try {
+      await onResolveApproval(id, decision);
+    } finally {
+      inFlightIdsRef.current.delete(id);
+      setPendingIds((prev) => {
+        if (!prev[id]) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  };
 
   const askUserItems = approvals.filter(
     (item) => item.interactionKind === "ask_user" || item.toolName === "ask_user"
@@ -88,7 +118,19 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
       {securityApprovals.map((item) => {
         const riskBadge = formatApprovalRiskBadge(item.risk, t);
         const canRememberSession =
-          !item.isEscalation && String(item.risk).toLowerCase() !== "blocked";
+          item.rememberForSession !== false &&
+          !item.isEscalation &&
+          String(item.risk).toLowerCase() !== "blocked";
+        const isExpanded = Boolean(expandedIds[item.id]);
+        const isPendingAction = Boolean(pendingIds[item.id]);
+        const createdMs = item.createdAt ? Date.parse(item.createdAt) : NaN;
+        const remainingSec =
+          item.timeoutMs && item.timeoutMs > 0
+            ? Number.isFinite(createdMs)
+              ? Math.max(0, Math.ceil((createdMs + item.timeoutMs - nowMs) / 1000))
+              : Math.max(1, Math.round(item.timeoutMs / 1000))
+            : null;
+
         return (
           <div
             key={item.id}
@@ -102,31 +144,36 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
                     {item.toolName}
                   </span>
                   <span
-                    className={`rounded border px-1.5 py-0.2 font-mono text-[10px] font-semibold uppercase ${riskBadge.cls}`}
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${riskBadge.cls}`}
                   >
                     {riskBadge.label}
                   </span>
                   {item.isEscalation && (
-                    <span className="rounded border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--status-danger)]">
+                    <span className="rounded border border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--status-danger)]">
                       {t("ccs.approvals.escalation")}
                     </span>
                   )}
                   {item.ruleId && (
-                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--text-muted)]">
+                    <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                       {item.ruleId}
                     </span>
                   )}
                   {item.timeoutMs !== undefined && (
-                    <span className="font-mono text-[10px] text-[var(--text-muted)]">
-                      {item.timeoutMs === 0
-                        ? t("ccs.approvals.noTimeout")
-                        : `${Math.max(1, Math.round(item.timeoutMs / 1000))}s`}
+                    <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
+                      {item.timeoutMs === 0 ? t("ccs.approvals.noTimeout") : `${remainingSec ?? 0}s`}
                     </span>
                   )}
                 </div>
-                <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-secondary)]">
+                <button
+                  type="button"
+                  onClick={() => setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                  title={isExpanded ? t("ccs.approvals.collapseSummary") : t("ccs.approvals.expandSummary")}
+                  className={`mt-0.5 block w-full text-left font-mono text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] ${
+                    isExpanded ? "whitespace-pre-wrap break-all" : "truncate"
+                  }`}
+                >
                   {item.summary}
-                </div>
+                </button>
                 {(() => {
                   const localizedReason = item.reason ? localizeApprovalReason(item.reason, locale) : "";
                   if (!localizedReason || isSameCommandOrSummary(localizedReason, item.summary)) return null;
@@ -143,8 +190,9 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => void onResolveApproval(item.id, "approve")}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-ok)]/45 bg-[var(--status-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/18"
+                disabled={isPendingAction}
+                onClick={() => void handleResolveClick(item.id, "approve")}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-ok)]/45 bg-[var(--status-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/18 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Check className="h-3 w-3" />
                 {t("ccs.approvals.approve")}
@@ -152,8 +200,9 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
               {canRememberSession && (
                 <button
                   type="button"
-                  onClick={() => void onResolveApproval(item.id, "approve_session")}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18"
+                  disabled={isPendingAction}
+                  onClick={() => void handleResolveClick(item.id, "approve_session")}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/18 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <ShieldCheck className="h-3 w-3" />
                   {t("ccs.approvals.allowSession")}
@@ -161,8 +210,9 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
               )}
               <button
                 type="button"
-                onClick={() => void onResolveApproval(item.id, "deny")}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/15"
+                disabled={isPendingAction}
+                onClick={() => void handleResolveClick(item.id, "deny")}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/15 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <X className="h-3 w-3" />
                 {t("ccs.approvals.deny")}

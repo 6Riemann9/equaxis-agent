@@ -326,6 +326,46 @@ test("buildSandboxedMcpAppDocument 防御注释诱饵与前置 <script>，且支
   );
 });
 
+test("[P0-06] buildSandboxedMcpAppDocument 拦截 HTML 实体编码与 HTML5 rawtext 畸形闭合绕过", async () => {
+  const mod = await loadMcpAppsModule();
+
+  const bypassPayloads = [
+    '<meta http-equiv="&#114;efresh" content="0;url=https://evil.example">',
+    '<meta http-equiv="&#x72;efresh" content="0;url=https://evil.example">',
+    '<meta http-equiv="&#114efresh" content="0;url=https://evil.example">',
+    '<meta http-equiv="&#x09;refresh" content="0;url=https://evil.example">',
+    '<meta/http-equiv="refresh"/content="0;url=https://evil.example">',
+    '<meta http-equiv="x-safe" http-equiv="&#114;efresh" content="0;url=https://evil.example">',
+    '<script></script/x><meta http-equiv="refresh" content="0;url=https://evil.example"><!--</script>',
+    '<script></script foo="bar"><meta http-equiv="Content-Security-Policy" content="default-src *"><!--</script>',
+    '<style></style/x><meta http-equiv="refresh" content="0;url=https://evil.example"><!--</style>'
+  ];
+
+  for (const payload of bypassPayloads) {
+    const doc = mod.buildSandboxedMcpAppDocument({
+      uri: "ui://demo/bypass-check",
+      mimeType: "text/html+mcp",
+      html: `<html><head><title>Safe</title>${payload}</head><body>ok</body></html>`
+    });
+    assert.equal(doc.includes("evil.example"), false, `payload must be stripped: ${payload}`);
+    assert.equal(
+      doc.includes("default-src *"),
+      false,
+      `forged CSP must be stripped: ${payload}`
+    );
+    assert.ok(doc.includes("<title>Safe</title>"));
+    assert.ok(doc.includes("<body>ok</body>"));
+  }
+
+  // 脚本内部的常规字符串不应误删（直到合法结束标签）
+  const safeScriptDoc = mod.buildSandboxedMcpAppDocument({
+    uri: "ui://demo/safe-script",
+    mimeType: "text/html",
+    html: '<head><script>var s = "<meta http-equiv=\\"refresh\\">";</script></head><body>ok</body>'
+  });
+  assert.ok(safeScriptDoc.includes('var s = "<meta http-equiv=\\"refresh\\">";'));
+});
+
 test("parseMcpAppBridgeMessage 严格校验 nonce、消息白名单、resize 高度夹紧与异常载荷拒绝", async () => {
   const mod = await loadMcpAppsModule();
   const nonce = "nonce-secure-999";

@@ -45,13 +45,63 @@ function findTagCloseIndex(html: string, startIndex: number): number {
   return -1;
 }
 
-/** 提取 HTML 开始标签上的属性键值映射（小写键） */
-function parseTagAttributes(tagSource: string): Map<string, string> {
-  const attrs = new Map<string, string>();
-  const spaceIdx = tagSource.search(/\s/);
-  if (spaceIdx === -1) return attrs;
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  tab: "\t",
+  newline: "\n",
+  colon: ":",
+  semi: ";",
+  equals: "=",
+  hyphen: "-",
+  dash: "-",
+  lowbar: "_",
+  period: ".",
+  comma: ","
+};
 
-  let cursor = spaceIdx;
+function decodeHtmlNumericCodePoint(rawCode: number): string {
+  if (!Number.isFinite(rawCode) || rawCode <= 0 || rawCode > 0x10ffff) {
+    return "\uFFFD";
+  }
+  if (rawCode >= 0xd800 && rawCode <= 0xdfff) {
+    return "\uFFFD";
+  }
+  return String.fromCodePoint(rawCode);
+}
+
+/** 解码属性中的数字（十进制/十六进制，含省略分号写法）与常见命名实体，防止 &#114;efresh 绕过 */
+function decodeHtmlEntities(raw: string): string {
+  if (!raw.includes("&")) return raw;
+  return raw.replace(
+    /&#[xX]([0-9a-fA-F]+);?|&#([0-9]+);?|&([a-zA-Z]+);?/g,
+    (match, hexPart?: string, decPart?: string, namedPart?: string) => {
+      if (hexPart !== undefined) {
+        return decodeHtmlNumericCodePoint(Number.parseInt(hexPart, 16));
+      }
+      if (decPart !== undefined) {
+        return decodeHtmlNumericCodePoint(Number.parseInt(decPart, 10));
+      }
+      if (namedPart !== undefined) {
+        const mapped = NAMED_HTML_ENTITIES[namedPart.toLowerCase()];
+        if (mapped !== undefined) return mapped;
+      }
+      return match;
+    }
+  );
+}
+
+/** 提取 HTML 开始标签上的所有属性条目（小写键，保留重复属性并解码实体） */
+function parseTagAttributes(tagSource: string): Array<{ name: string; value: string }> {
+  const attrs: Array<{ name: string; value: string }> = [];
+  const headEndIdx = tagSource.search(/[\s/>]/);
+  if (headEndIdx === -1) return attrs;
+
+  let cursor = headEndIdx;
   const end = tagSource.endsWith("/>") ? tagSource.length - 2 : tagSource.length - 1;
 
   while (cursor < end) {
@@ -85,7 +135,7 @@ function parseTagAttributes(tagSource: string): Map<string, string> {
       }
     }
 
-    attrs.set(rawName, value);
+    attrs.push({ name: rawName, value: decodeHtmlEntities(value) });
   }
 
   return attrs;
@@ -119,7 +169,7 @@ function stripDangerousHeadTags(html: string): string {
       continue;
     }
 
-    // 保留 <script> 与 <style> 原文区块，不改写脚本或样式文本
+    // 保留 <script> 与 <style> 原文区块，按 HTML5 规则匹配 </script[^>]*> 与 </style[^>]*>（含 </script/x>、</script foo>）
     const rawBlockMatch = /^<(script|style)(?=[\s/>])/i.exec(html.slice(lt));
     if (rawBlockMatch) {
       const openEnd = findTagCloseIndex(html, lt + 1);
@@ -128,7 +178,7 @@ function stripDangerousHeadTags(html: string): string {
         break;
       }
       const tagName = rawBlockMatch[1].toLowerCase();
-      const closeRe = new RegExp(`</${tagName}\\s*>`, "i");
+      const closeRe = new RegExp(`</${tagName}(?:>|(?:[\\t\\n\\f\\r /][^>]*>))`, "i");
       const rest = html.slice(openEnd + 1);
       const closeMatch = closeRe.exec(rest);
       if (!closeMatch) {
@@ -156,8 +206,12 @@ function stripDangerousHeadTags(html: string): string {
         continue;
       }
       const attrs = parseTagAttributes(tagSource);
-      const httpEquiv = attrs.get("http-equiv")?.trim().toLowerCase() ?? "";
-      if (STRIPPED_META_HTTP_EQUIV.has(httpEquiv)) {
+      const hasForbiddenHttpEquiv = attrs.some((attr) => {
+        if (attr.name !== "http-equiv") return false;
+        const normalized = attr.value.replace(/[\u0000-\u001f\u007f]+/g, "").trim().toLowerCase();
+        return STRIPPED_META_HTTP_EQUIV.has(normalized);
+      });
+      if (hasForbiddenHttpEquiv) {
         i = tagClose + 1;
         continue;
       }
