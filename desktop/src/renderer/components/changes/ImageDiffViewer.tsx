@@ -60,6 +60,7 @@ export const ImageDiffViewer: React.FC<ImageDiffViewerProps> = ({
   const [localLightbox, setLocalLightbox] = useState<{ src: string; alt: string; caption?: string } | null>(null);
 
   useEffect(() => {
+    setMeasuredDims({ before: undefined, after: undefined });
     if (initialDiff !== undefined) {
       setDiff(initialDiff);
       setLoading(false);
@@ -80,6 +81,16 @@ export const ImageDiffViewer: React.FC<ImageDiffViewerProps> = ({
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, [cwd, file.path, file.oldPath, initialDiff]);
+
+  const measureImageDims = (sideKey: "before" | "after", img: HTMLImageElement | null) => {
+    if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) return;
+    const width = img.naturalWidth;
+    const height = img.naturalHeight;
+    setMeasuredDims((prev) => {
+      if (prev[sideKey]?.width === width && prev[sideKey]?.height === height) return prev;
+      return { ...prev, [sideKey]: { width, height } };
+    });
+  };
 
   const inspectImage = (src: string, caption: string) => {
     const payload = { src, alt: file.path, caption };
@@ -126,11 +137,8 @@ export const ImageDiffViewer: React.FC<ImageDiffViewerProps> = ({
               <img
                 src={side.dataUri}
                 alt={`${file.path} (${title})`}
-                ref={(img) => {
-                  if (img?.complete && img.naturalWidth > 0 && !measuredDims[sideKey]) {
-                    setMeasuredDims((prev) => ({ ...prev, [sideKey]: { width: img.naturalWidth, height: img.naturalHeight } }));
-                  }
-                }}
+                ref={(img) => measureImageDims(sideKey, img)}
+                onLoad={(e) => measureImageDims(sideKey, e.currentTarget)}
                 className="max-h-[280px] max-w-full rounded object-contain"
               />
               <span className="pointer-events-none absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100">

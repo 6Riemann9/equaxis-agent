@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Check,
   CheckCircle2,
@@ -46,7 +47,9 @@ import { CheckpointTimelineBar } from "./CheckpointTimelineBar";
 import { ImageLightbox } from "./ImageLightbox";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
 
-export const ChangesPane: React.FC = () => {
+export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
+  initialLayoutMode = "unified"
+}) => {
   const locale = useDesktopStore((s) => s.locale);
   const cwd = useDesktopStore((s) => s.cwd);
   const gitStatus = useDesktopStore((s) => s.gitStatus);
@@ -62,7 +65,7 @@ export const ChangesPane: React.FC = () => {
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
 
   const t = useT(locale);
-  const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>("unified");
+  const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>(initialLayoutMode);
   const [showFiles, setShowFiles] = useState(true);
   const [fileListPos, setFileListPos] = useState<FileListPosition>("auto");
   const [wordWrap, setWordWrap] = useState(false);
@@ -70,6 +73,7 @@ export const ChangesPane: React.FC = () => {
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>(() =>
     collectInitialCollapsedFiles(gitDiff?.files ?? [])
   );
@@ -87,6 +91,8 @@ export const ChangesPane: React.FC = () => {
 
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const menuPopoverRef = useRef<HTMLDivElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const fileSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const seenDiffPathsRef = useRef<Set<string>>(
@@ -111,7 +117,8 @@ export const ChangesPane: React.FC = () => {
   useEffect(() => {
     if (!menuOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node | null;
+      if (!menuRef.current?.contains(target) && !menuPopoverRef.current?.contains(target)) {
         setMenuOpen(false);
       }
     };
@@ -120,11 +127,22 @@ export const ChangesPane: React.FC = () => {
         setMenuOpen(false);
       }
     };
+    const onResize = () => {
+      if (moreBtnRef.current) {
+        const rect = moreBtnRef.current.getBoundingClientRect();
+        setMenuPos({
+          top: Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 280)),
+          left: Math.max(8, Math.min(rect.right - 240, window.innerWidth - 248))
+        });
+      }
+    };
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
     };
   }, [menuOpen]);
 
@@ -133,6 +151,7 @@ export const ChangesPane: React.FC = () => {
   useEffect(() => {
     setConfirmDiscardHunkKey(null);
     const currentPaths = new Set(rawFiles.map((file) => file.path));
+    setSelectedFilePath((prev) => (prev && currentPaths.has(prev) ? prev : null));
     const newlyCollapsed: string[] = [];
     for (const file of rawFiles) {
       if (!seenDiffPathsRef.current.has(file.path) && shouldAutoCollapseDiffFile(file)) {
@@ -233,6 +252,17 @@ export const ChangesPane: React.FC = () => {
     await handleRefresh();
     if (useDesktopStore.getState().previewFile?.relPath) {
       await refreshPreviewFileAfterRestore();
+    }
+  };
+
+  const handleConfirmDiscardFile = async (filePath: string) => {
+    setConfirmDiscardPath(null);
+    setHunkDiscardError(null);
+    try {
+      await discardGitFile(filePath);
+      setSelectedFilePath((prev) => (prev === filePath ? null : prev));
+    } catch (err) {
+      setHunkDiscardError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -363,10 +393,7 @@ export const ChangesPane: React.FC = () => {
                   <div className="flex items-center gap-0.5">
                     <button
                       type="button"
-                      onClick={() => {
-                        setConfirmDiscardPath(null);
-                        void discardGitFile(file.path);
-                      }}
+                      onClick={() => void handleConfirmDiscardFile(file.path)}
                       className="rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)]/20"
                     >
                       {t("diffDiscard")}
@@ -479,9 +506,23 @@ export const ChangesPane: React.FC = () => {
           </button>
 
           <button
+            ref={moreBtnRef}
             type="button"
             data-testid="changes-more-menu-btn"
-            onClick={() => setMenuOpen((v) => !v)}
+            onClick={(e) => {
+              if (menuOpen) {
+                setMenuOpen(false);
+              } else {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const winW = typeof window !== "undefined" ? window.innerWidth : 1280;
+                const winH = typeof window !== "undefined" ? window.innerHeight : 800;
+                setMenuPos({
+                  top: Math.max(8, Math.min(rect.bottom + 6, winH - 280)),
+                  left: Math.max(8, Math.min(rect.right - 240, winW - 248))
+                });
+                setMenuOpen(true);
+              }
+            }}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             aria-label={t("a11y.moreDiffOptions")}
@@ -495,12 +536,22 @@ export const ChangesPane: React.FC = () => {
             <MoreHorizontal className="h-3.5 w-3.5" />
           </button>
 
-          {menuOpen && (
+          {menuOpen && (() => {
+            const menuNode = (
             <div
+              ref={menuPopoverRef}
               role="menu"
               aria-label={t("ccs.changes.optionsAria")}
-              className="absolute right-0 top-full z-50 mt-1.5 w-60 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
-              style={{ boxShadow: "var(--shadow-popover)" }}
+              className={
+                menuPos && typeof document !== "undefined"
+                  ? "fixed z-[60] max-h-[calc(100vh-24px)] w-60 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
+                  : "absolute right-0 top-full z-[60] mt-1.5 max-h-[calc(100vh-80px)] w-60 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
+              }
+              style={
+                menuPos && typeof document !== "undefined"
+                  ? { top: menuPos.top, left: menuPos.left, boxShadow: "var(--shadow-popover)" }
+                  : { boxShadow: "var(--shadow-popover)" }
+              }
             >
               <button
                 type="button"
@@ -636,7 +687,9 @@ export const ChangesPane: React.FC = () => {
                 />
               </button>
             </div>
-          )}
+            );
+            return typeof document !== "undefined" ? createPortal(menuNode, document.body) : menuNode;
+          })()}
         </div>
       </div>
 
@@ -861,7 +914,8 @@ export const ChangesPane: React.FC = () => {
                           </div>
 
                           {layoutMode === "unified" ? (
-                            <div>
+                            <div className={!wordWrap ? "overflow-x-auto" : ""}>
+                              <div className={!wordWrap ? "w-max min-w-full" : ""}>
                               {hunk.lines.map((line, lIdx) => {
                                 const side: "old" | "new" = line.type === "del" ? "old" : "new";
                                 const targetLine = side === "old" ? line.oldLine : line.newLine;
@@ -911,16 +965,19 @@ export const ChangesPane: React.FC = () => {
                                         className={`m-0 min-w-0 flex-1 pr-3 text-[var(--text-primary)] ${
                                           wordWrap
                                             ? "whitespace-pre-wrap break-words"
-                                            : "overflow-x-auto whitespace-pre"
+                                            : "whitespace-pre"
                                         }`}
                                       >
                                         {line.content}
                                       </pre>
                                     </div>
-                                    {renderCommentBoxes(file.path, side, targetLine)}
+                                    <div className="sticky left-0 max-w-full">
+                                      {renderCommentBoxes(file.path, side, targetLine)}
+                                    </div>
                                   </React.Fragment>
                                 );
                               })}
+                              </div>
                             </div>
                           ) : (
                             <div>
@@ -959,7 +1016,7 @@ export const ChangesPane: React.FC = () => {
                                         className={`m-0 min-w-0 flex-1 pr-2 text-[var(--text-primary)] ${
                                           wordWrap
                                             ? "whitespace-pre-wrap break-words"
-                                            : "overflow-x-auto whitespace-pre"
+                                            : "overflow-x-auto whitespace-pre [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                                         }`}
                                       >
                                         {row.left?.content ?? ""}
@@ -998,7 +1055,7 @@ export const ChangesPane: React.FC = () => {
                                         className={`m-0 min-w-0 flex-1 pr-2 text-[var(--text-primary)] ${
                                           wordWrap
                                             ? "whitespace-pre-wrap break-words"
-                                            : "overflow-x-auto whitespace-pre"
+                                            : "overflow-x-auto whitespace-pre [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                                         }`}
                                       >
                                         {row.right?.content ?? ""}
@@ -1008,7 +1065,6 @@ export const ChangesPane: React.FC = () => {
                                   {row.left &&
                                     renderCommentBoxes(file.path, "old", row.left.oldLine)}
                                   {row.right &&
-                                    row.right.type !== "context" &&
                                     renderCommentBoxes(file.path, "new", row.right.newLine)}
                                 </React.Fragment>
                               ))}
