@@ -21,6 +21,9 @@ export type {
   SshWorkspaceTunnelStatus
 } from "./ssh-workspace.js";
 
+/** Cowork 协同工作台总开关：当前暂行停用，保留底层兼容以便后续按需重新开启。 */
+export const COWORK_ENABLED = false;
+
 export type TopNavMode = "chat" | "code";
 
 export type SidebarView = "sessions" | "cowork" | "scheduled" | "customize";

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Command, FileCode2, History, MessageSquare, Search, Zap } from "lucide-react";
-import type { FileSearchMatch, SessionSearchHit } from "@shared/protocol";
+import { COWORK_ENABLED, type FileSearchMatch, type SessionSearchHit } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
@@ -146,11 +146,15 @@ export const CommandPalette: React.FC = () => {
         label: translate(locale, "cmdModeCode"),
         run: () => setTopMode("code")
       },
-      {
-        id: "mode-cowork",
-        label: translate(locale, "cmdModeCowork"),
-        run: () => setSidebarView("cowork")
-      },
+      ...(COWORK_ENABLED
+        ? [
+            {
+              id: "mode-cowork",
+              label: translate(locale, "cmdModeCowork"),
+              run: () => setSidebarView("cowork")
+            }
+          ]
+        : []),
       {
         id: "mode-chat",
         label: translate(locale, "cmdModeChat"),

@@ -3,6 +3,7 @@ import type {
   ApprovalItem,
   CompanionOverviewData,
   CompanionTaskSummary,
+  CompanionWorkerStatus,
   ConnectorPolicyMap,
   HarnessSnapshotData,
   HookRuleRecord,
@@ -38,6 +39,8 @@ export const GOVERNANCE_RPC_METHODS = [
   "scheduledRunHistory",
   "companionOverview",
   "companionSubmitTask",
+  "companionWorkerStart",
+  "companionWorkerStop",
   "connectorPoliciesGet",
   "connectorPoliciesSet",
   "hooksGet",
@@ -128,6 +131,14 @@ export interface GovernanceRpcSchema {
       priority?: number;
     };
     result: { ok: boolean; task: CompanionTaskSummary; overview: CompanionOverviewData };
+  };
+  companionWorkerStart: {
+    params: { cwd: string };
+    result: { ok: boolean; worker: CompanionWorkerStatus; overview: CompanionOverviewData };
+  };
+  companionWorkerStop: {
+    params: { cwd: string };
+    result: { ok: boolean; worker: CompanionWorkerStatus; overview: CompanionOverviewData };
   };
   connectorPoliciesGet: {
     params: void;

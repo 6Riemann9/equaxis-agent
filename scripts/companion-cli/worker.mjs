@@ -38,6 +38,30 @@ function readWebhookCredential(store) {
   return fs.readFileSync(file, "utf8").trim();
 }
 
+/** 原子写入 Companion Worker 运行状态锁文件，供桌面端与外部 CLI 协同检测。 */
+function writeWorkerPidFile(workerFile, info) {
+  try {
+    fs.mkdirSync(path.dirname(workerFile), { recursive: true });
+    const tmpFile = `${workerFile}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmpFile, `${JSON.stringify(info, null, 2)}\n`, "utf8");
+    fs.renameSync(tmpFile, workerFile);
+  } catch {
+    // catch-ok: worker.json 状态写入失败不应阻断 Worker 核心队列执行
+  }
+}
+
+/** 仅当状态文件仍属于当前 PID 时清理，避免误删接管新进程的状态文件。 */
+function removeWorkerPidFile(workerFile, pid) {
+  try {
+    if (!fs.existsSync(workerFile)) return;
+    const parsed = JSON.parse(fs.readFileSync(workerFile, "utf8"));
+    if (Number(parsed?.pid) !== Number(pid)) return;
+    fs.rmSync(workerFile, { force: true });
+  } catch {
+    // catch-ok: 退出清理状态文件失败时忽略残留由下次探活自动回收
+  }
+}
+
 export async function runWorkerOrServeCommand({ command, flags, projectRoot, runtimeRoot, store, fail }) {
   const isServe = command === "serve";
   const piEntry = defaultPiEntry(runtimeRoot);
@@ -126,6 +150,24 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
       const allowedHosts = Array.isArray(sandboxCfg.network?.allowedHosts)
         ? sandboxCfg.network.allowedHosts
         : [];
+      const piAgentDir =
+        String(process.env.PI_CODING_AGENT_DIR ?? "").trim() || path.join(os.homedir(), ".pi", "agent");
+      const extraEnvAllowlist = [
+        "ELECTRON_RUN_AS_NODE",
+        "PI_CODING_AGENT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        ...(homePath ? ["HOME"] : [])
+      ];
+      const executorEnv = {
+        ...(homePath ? { HOME: homePath } : {}),
+        ...(homeModel !== "isolated" ? { PI_CODING_AGENT_DIR: piAgentDir } : {}),
+        ...(process.env.ELECTRON_RUN_AS_NODE === "1" ? { ELECTRON_RUN_AS_NODE: "1" } : {})
+      };
       executor = createPiJsonExecutor({
         piEntry,
         projectRoot,
@@ -136,12 +178,12 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
         isolation: {
           enabled: true,
           scrubEnv: true,
-          extraEnvAllowlist: homePath ? ["HOME"] : [],
+          extraEnvAllowlist,
           protectedPaths,
           network: networkPolicy,
           allowedHosts
         },
-        ...(homePath ? { env: { HOME: homePath } } : {}),
+        ...(Object.keys(executorEnv).length > 0 ? { env: executorEnv } : {}),
         ...(sandboxed
           ? {
               spawnImpl: createBackendSpawnWrapper({
@@ -204,30 +246,60 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
     console.error(`companion: webhook listening on http://${webhook.host}:${webhook.port}${isLoopback ? "" : ` (dashboard: http://<lan-ip>:${webhook.port}/)`} (credential: ${path.relative(projectRoot, store.webhookCredentialFile())})`);
   }
 
-  process.on("SIGINT", () => {
-    console.error("\ncompanion: worker stopping…");
-    process.exit(0);
+  const workerFile = path.join(store.rootDir, "worker.json");
+  const pollMs = Number(flags.poll ?? 2000);
+  writeWorkerPidFile(workerFile, {
+    pid: process.pid,
+    cwd: projectRoot,
+    startedAt: new Date().toISOString(),
+    pollMs,
+    sandbox: backendId,
+    managedBy: String(process.env.EQUAXIS_COMPANION_MANAGED_BY ?? "").trim() || "cli"
   });
-  const summary = await runCompanionWorker({
-    store,
-    concurrency: Number(flags.concurrency ?? 2),
-    contextEnricher: flags["no-context"] === true ? null : createDefaultContextEnricher({ projectRoot }),
-    onTaskStart: ({ task }) => currentTaskByTeammate.set(task.teammateId, task.id),
-    onTaskEnd: ({ task }) => {
-      if (currentTaskByTeammate.get(task.teammateId) === task.id) currentTaskByTeammate.delete(task.teammateId);
-    },
-    executor: async (task, ctx) => {
-      const wrapper = await executorFor(ctx.teammate, ctx.workspacePath)({ id: task.id, prompt: ctx.prompt, attempt: task.attempts });
-      const stream = wrapper?.output ?? "";
-      store.recordUsage(task.id, parsePiUsage(stream));
-      return parsePiJsonReply(stream);
-    },
-    notify,
-    once: !isServe && flags.once === true,
-    pollMs: Number(flags.poll ?? 2000),
-    logger: (...args) => console.error(...args),
-    projectRoot
-  });
-  if (webhook) await webhook.close();
+
+  const stopController = new AbortController();
+  const onStopSignal = () => {
+    if (!stopController.signal.aborted) {
+      console.error("\ncompanion: worker stopping…");
+      stopController.abort();
+    }
+  };
+  const onProcessExit = () => {
+    removeWorkerPidFile(workerFile, process.pid);
+  };
+  process.on("SIGINT", onStopSignal);
+  process.on("SIGTERM", onStopSignal);
+  process.once("exit", onProcessExit);
+
+  let summary;
+  try {
+    summary = await runCompanionWorker({
+      store,
+      concurrency: Number(flags.concurrency ?? 2),
+      contextEnricher: flags["no-context"] === true ? null : createDefaultContextEnricher({ projectRoot }),
+      onTaskStart: ({ task }) => currentTaskByTeammate.set(task.teammateId, task.id),
+      onTaskEnd: ({ task }) => {
+        if (currentTaskByTeammate.get(task.teammateId) === task.id) currentTaskByTeammate.delete(task.teammateId);
+      },
+      executor: async (task, ctx) => {
+        const wrapper = await executorFor(ctx.teammate, ctx.workspacePath)({ id: task.id, prompt: ctx.prompt, attempt: task.attempts });
+        const stream = wrapper?.output ?? "";
+        store.recordUsage(task.id, parsePiUsage(stream));
+        return parsePiJsonReply(stream);
+      },
+      notify,
+      once: !isServe && flags.once === true,
+      pollMs,
+      signal: stopController.signal,
+      logger: (...args) => console.error(...args),
+      projectRoot
+    });
+  } finally {
+    process.off("SIGINT", onStopSignal);
+    process.off("SIGTERM", onStopSignal);
+    process.off("exit", onProcessExit);
+    if (webhook) await webhook.close().catch(() => {});
+    removeWorkerPidFile(workerFile, process.pid);
+  }
   console.log(`companion: worker stopped (${summary.stoppedBy}): ${summary.completed} done, ${summary.failed} failed, ${summary.delegated} delegated`);
 }

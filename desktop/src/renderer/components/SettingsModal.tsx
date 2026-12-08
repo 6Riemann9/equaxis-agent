@@ -16,6 +16,7 @@ import {
   Settings,
   X
 } from "lucide-react";
+import { COWORK_ENABLED } from "@shared/protocol";
 import { translate, useT, type I18nKey } from "../lib/i18n";
 import { normalizeProjectPathKey } from "../lib/layout-presets";
 import { useFocusTrap } from "../lib/useFocusTrap";
@@ -186,9 +187,13 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "code-bypass", tab: "code", titleKey: "sx.settings.search.codeBypass", keywords: "bypass sandbox permissions 跳过" },
   { id: "code-parallel", tab: "code", titleKey: "sx.settings.search.codeParallel", keywords: "parallel battery awake 并行 电池 休眠" },
   { id: "code-sessions", tab: "code", titleKey: "sx.settings.search.codeSessions", keywords: "archive worktree output style concise technical 归档 输出风格" },
-  { id: "cowork-dir", tab: "cowork", titleKey: "sx.settings.search.coworkDir", keywords: "artifacts directory folder 目录 产物" },
-  { id: "cowork-trust", tab: "cowork", titleKey: "sx.settings.search.coworkTrust", keywords: "trusted folders whitelist 信任 文件夹" },
-  { id: "cowork-instr", tab: "cowork", titleKey: "sx.settings.search.coworkInstr", keywords: "cowork instructions 协同指令" },
+  ...(COWORK_ENABLED
+    ? [
+        { id: "cowork-dir", tab: "cowork" as const, titleKey: "sx.settings.search.coworkDir" as const, keywords: "artifacts directory folder 目录 产物" },
+        { id: "cowork-trust", tab: "cowork" as const, titleKey: "sx.settings.search.coworkTrust" as const, keywords: "trusted folders whitelist 信任 文件夹" },
+        { id: "cowork-instr", tab: "cowork" as const, titleKey: "sx.settings.search.coworkInstr" as const, keywords: "cowork instructions 协同指令" }
+      ]
+    : []),
   { id: "export", tab: "import-export", titleKey: "sx.settings.search.export", keywords: "export backup json 导出 备份" },
   { id: "import", tab: "import-export", titleKey: "sx.settings.search.import", keywords: "import restore json 导入 恢复" },
   { id: "ssh-env", tab: "ssh", titleKey: "sx.settings.search.sshEnv", keywords: "ssh host local cloud remote 远程 主机" },
@@ -267,9 +272,10 @@ export const SettingsModal: React.FC = () => {
   const [quickAddError, setQuickAddError] = useState<string | null>(null);
   const [addingProject, setAddingProject] = useState(false);
 
-  const activeTab: SettingsTabId = VALID_TAB_IDS.has(rawActiveTab as SettingsTabId)
-    ? (rawActiveTab as SettingsTabId)
-    : "general";
+  const activeTab: SettingsTabId =
+    VALID_TAB_IDS.has(rawActiveTab as SettingsTabId) && (COWORK_ENABLED || rawActiveTab !== "cowork")
+      ? (rawActiveTab as SettingsTabId)
+      : "general";
 
   useEffect(() => {
     if (!open) return;
@@ -298,7 +304,9 @@ export const SettingsModal: React.FC = () => {
       groupKey: "sx.settings.groupWorkbench",
       items: [
         { id: "code", labelKey: "settingsTabCode", icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5" /> },
-        { id: "cowork", labelKey: "settingsTabCowork", icon: <NerdCoworkMeshIcon className="h-3.5 w-3.5" /> },
+        ...(COWORK_ENABLED
+          ? [{ id: "cowork" as const, labelKey: "settingsTabCowork" as const, icon: <NerdCoworkMeshIcon className="h-3.5 w-3.5" /> }]
+          : []),
         { id: "privacy", labelKey: "settingsTabPrivacy", icon: <NerdSandboxShieldIcon className="h-3.5 w-3.5" /> },
         { id: "usage", labelKey: "settingsTabUsage", icon: <Gauge className="h-3.5 w-3.5" /> },
         { id: "ssh", labelKey: "settingsTabSsh", icon: <Server className="h-3.5 w-3.5" /> },
@@ -398,7 +406,7 @@ export const SettingsModal: React.FC = () => {
       case "code":
         return <CodeTab />;
       case "cowork":
-        return <CoworkTab />;
+        return COWORK_ENABLED ? <CoworkTab /> : <GeneralTab />;
       case "import-export":
         return <ImportExportTab />;
       case "ssh":

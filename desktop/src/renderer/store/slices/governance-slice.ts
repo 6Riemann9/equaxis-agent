@@ -570,6 +570,24 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     return res.task;
   },
 
+  startCompanionWorker: async () => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const res = await getDesktopClient().companionWorkerStart({ cwd });
+    if (get().cwd === cwd) {
+      set({ companionOverview: res.overview });
+    }
+  },
+
+  stopCompanionWorker: async () => {
+    const cwd = get().cwd;
+    if (!cwd) return;
+    const res = await getDesktopClient().companionWorkerStop({ cwd });
+    if (get().cwd === cwd) {
+      set({ companionOverview: res.overview });
+    }
+  },
+
   searchMemory: async (query) => {
     const cwd = get().cwd;
     if (!cwd) return;

@@ -746,9 +746,9 @@ test("8. 全套对话新 UI 组件 SSR 渲染及无障碍/交互标识完备", a
     })
   );
   assert.ok(selectionHtml.includes("引用"));
-  assert.ok(selectionHtml.includes("Ctrl+L"));
+  assert.ok(selectionHtml.includes(process.platform === "darwin" ? "⌘+L" : "Ctrl+L"));
   assert.ok(selectionHtml.includes("旁路提问"));
-  assert.ok(selectionHtml.includes("Ctrl+E"));
+  assert.ok(selectionHtml.includes(process.platform === "darwin" ? "⌘+E" : "Ctrl+E"));
 
   const menuHtml = renderToStaticMarkup(
     React.createElement(m.ChatContextMenu, {

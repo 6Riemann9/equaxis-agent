@@ -179,27 +179,47 @@ function extractBasename(rawPath: string): string {
 const INTERNAL_WORKTREE_PATH_RE =
   /(?:^|\/)(?:\.pi\/runtime\/worktrees|\.worktrees|\.equaxis\/worktrees)(?:\/|$)/;
 
+const INTERNAL_COMPANION_WORKSPACE_RE =
+  /(?:^|\/)\.pi\/companion\/workspaces(?:\/|$)/;
+
+function normalizeSlashPathLower(rawPath: string): string {
+  if (typeof rawPath !== "string") return "";
+  return rawPath.trim().replace(/\\/g, "/").toLowerCase();
+}
+
 /**
  * 判断路径是否位于内部 Worktree 隔离目录（用于过滤误注册的伪项目）。
  */
 export function isInternalWorktreePath(rawPath: string): boolean {
-  if (typeof rawPath !== "string") return false;
-  const norm = rawPath.trim().replace(/\\/g, "/").toLowerCase();
-  if (!norm) return false;
-  return INTERNAL_WORKTREE_PATH_RE.test(norm);
+  const norm = normalizeSlashPathLower(rawPath);
+  return Boolean(norm && INTERNAL_WORKTREE_PATH_RE.test(norm));
 }
 
 /**
- * 判断相对子路径是否属于项目内部隔离 Worktree 目录。
+ * 判断路径是否位于项目内部 Companion 队友工作区（不得独立成顶层侧栏项目）。
  */
-function isWorktreeSubPath(parentNormKey: string, targetNormPath: string): boolean {
+export function isInternalCompanionWorkspacePath(rawPath: string): boolean {
+  const norm = normalizeSlashPathLower(rawPath);
+  return Boolean(norm && INTERNAL_COMPANION_WORKSPACE_RE.test(norm));
+}
+
+function getRelativeProjectSubPath(parentNormKey: string, targetNormPath: string): string {
   const prefix = parentNormKey.endsWith("/") ? parentNormKey : `${parentNormKey}/`;
-  if (!targetNormPath.startsWith(prefix)) return false;
-  const rel = targetNormPath.slice(parentNormKey.length);
+  if (!targetNormPath.startsWith(prefix)) return "";
+  return targetNormPath.slice(parentNormKey.length);
+}
+
+/**
+ * 判断相对子路径是否属于项目内部隔离目录（Worktree 或 Companion 队友工作区）。
+ */
+function isInternalProjectSubPath(parentNormKey: string, targetNormPath: string): boolean {
+  const rel = getRelativeProjectSubPath(parentNormKey, targetNormPath);
+  if (!rel) return false;
   return (
     rel.startsWith("/.worktrees/") ||
     rel.startsWith("/.equaxis/worktrees/") ||
-    rel.startsWith("/.pi/runtime/worktrees/")
+    rel.startsWith("/.pi/runtime/worktrees/") ||
+    rel.startsWith("/.pi/companion/workspaces/")
   );
 }
 
@@ -251,7 +271,7 @@ function stripWorktreeRawSuffix(rawPath: string): string {
   return rawPath
     .trim()
     .replace(
-      /(?:[/\\])(?:\.pi[/\\]runtime[/\\]worktrees|\.worktrees|\.equaxis[/\\]worktrees)(?:[/\\].*)?$/i,
+      /(?:[/\\])(?:\.pi[/\\](?:runtime[/\\]worktrees|companion[/\\]workspaces)|\.worktrees|\.equaxis[/\\]worktrees)(?:[/\\].*)?$/i,
       ""
     );
 }
@@ -599,7 +619,9 @@ export function buildSidebarProjectGroups(
   for (const project of registeredProjects) {
     if (!project || !project.exists) continue;
     const normPath = normalizeProjectPathKey(project.path);
-    if (!normPath || isInternalWorktreePath(normPath)) continue;
+    if (!normPath || isInternalWorktreePath(normPath) || isInternalCompanionWorkspacePath(normPath)) {
+      continue;
+    }
 
     const existing = groupByNormPath.get(normPath);
     if (existing) {
@@ -632,18 +654,21 @@ export function buildSidebarProjectGroups(
     });
   }
 
-  // 2. 若当前活跃目录未在注册表中且不属于已注册项目的隔离 Worktree，自动补入一组
+  // 2. 若当前活跃目录未在注册表中且不属于已注册项目的内部隔离目录，自动补入一组
   if (activeNormKey && !groupByNormPath.has(activeNormKey)) {
     const sortedKeysDesc = Array.from(groupByNormPath.keys()).sort(
       (a, b) => b.length - a.length
     );
     const parentWorktreeKey = findLongestPrefixProjectKey(activeNormKey, sortedKeysDesc);
-    if (parentWorktreeKey && isWorktreeSubPath(parentWorktreeKey, activeNormKey)) {
+    if (parentWorktreeKey && isInternalProjectSubPath(parentWorktreeKey, activeNormKey)) {
       const parentGroup = groupByNormPath.get(parentWorktreeKey);
       if (parentGroup) {
         parentGroup.isActiveProject = true;
       }
-    } else {
+    } else if (
+      !isInternalWorktreePath(activeNormKey) &&
+      !isInternalCompanionWorkspacePath(activeNormKey)
+    ) {
       groupByNormPath.set(activeNormKey, {
         key: activeNormKey,
         kind: "project",

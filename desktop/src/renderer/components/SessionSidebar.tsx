@@ -4,7 +4,7 @@ import {
   FolderPlus, Keyboard, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings, SlidersHorizontal,
   SplitSquareHorizontal, X
 } from "lucide-react";
-import type { DesktopSessionInfo, GitWorktreeInfo } from "@shared/protocol";
+import { COWORK_ENABLED, type DesktopSessionInfo, type GitWorktreeInfo } from "@shared/protocol";
 import { resolveSessionDisplayTitle } from "@shared/session-naming";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { isAskUserApprovalItem } from "../lib/approval-display";
@@ -518,7 +518,9 @@ export const SessionSidebar: React.FC = () => {
 
         <div className="space-y-0.5 pt-1">
           {[
-            { id: "cowork" as const, labelKey: "navCowork" as const, icon: NerdCoworkMeshIcon, count: securityApprovals.length, warn: true },
+            ...(COWORK_ENABLED
+              ? [{ id: "cowork" as const, labelKey: "navCowork" as const, icon: NerdCoworkMeshIcon, count: securityApprovals.length, warn: true }]
+              : []),
             { id: "scheduled" as const, labelKey: "navScheduled" as const, icon: Clock, count: enabledSchedulesCount, warn: false },
             { id: "customize" as const, labelKey: "navCustomize" as const, icon: SlidersHorizontal, count: 0, warn: false }
           ].map(({ id, labelKey, icon: Icon, count, warn }) => {

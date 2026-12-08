@@ -81,7 +81,20 @@ export function createBackendSpawnWrapper({
     containerImage: image,
     homeDir: homeDir ?? undefined,
     ssh: backend === "ssh" && ssh?.host ? ssh : undefined,
-    envPolicy: envPolicy ?? { scrub: true, allowlist: ["HOME"] }
+    envPolicy: envPolicy ?? {
+      scrub: true,
+      allowlist: [
+        "HOME",
+        "ELECTRON_RUN_AS_NODE",
+        "PI_CODING_AGENT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy"
+      ]
+    }
   });
   return function wrappedSpawn(command, args, opts = {}) {
     const baseEnv = opts.env ?? process.env;

@@ -30,11 +30,17 @@ import { runWorkerOrServeCommand } from "./companion-cli/worker.mjs";
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function findProjectRoot(start) {
-  let current = path.resolve(start);
+  const explicitRoot = String(process.env.EQUAXIS_COMPANION_PROJECT_ROOT ?? "").trim();
+  if (explicitRoot) return path.resolve(explicitRoot);
+  const startResolved = path.resolve(start);
+  if (fs.existsSync(path.join(startResolved, ".pi", "companion"))) {
+    return startResolved;
+  }
+  let current = startResolved;
   while (true) {
     if (fs.existsSync(path.join(current, ".pi", "equaxis.json"))) return current;
     const parent = path.dirname(current);
-    if (parent === current) return path.resolve(start);
+    if (parent === current) return startResolved;
     current = parent;
   }
 }

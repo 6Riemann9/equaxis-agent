@@ -1,10 +1,11 @@
-import type {
-  BackgroundApprovalItem,
-  BackgroundSessionTaskItem,
-  BackgroundTasksSnapshot,
-  DesktopAppAction,
-  DesktopSettings,
-  DesktopSettingsPatch
+import {
+  COWORK_ENABLED,
+  type BackgroundApprovalItem,
+  type BackgroundSessionTaskItem,
+  type BackgroundTasksSnapshot,
+  type DesktopAppAction,
+  type DesktopSettings,
+  type DesktopSettingsPatch
 } from "../shared/protocol.js";
 
 export type TrayLocale = DesktopSettings["appearance"]["locale"];
@@ -365,7 +366,7 @@ export function buildTrayMenuTemplate(
       submenu: [
         { label: msg.routeChat, click: () => switchRoute("chat") },
         { label: msg.routeCode, click: () => switchRoute("code") },
-        { label: msg.routeCowork, click: () => switchRoute("cowork") },
+        ...(COWORK_ENABLED ? [{ label: msg.routeCowork, click: () => switchRoute("cowork") }] : []),
         { label: msg.routeScheduled, click: () => switchRoute("scheduled") },
         { label: msg.routeCustomize, click: () => switchRoute("customize") }
       ]

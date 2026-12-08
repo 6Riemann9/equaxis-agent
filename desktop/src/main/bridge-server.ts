@@ -4,6 +4,7 @@ import type { Duplex } from "node:stream";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
+import { COWORK_ENABLED } from "../shared/protocol.js";
 import { handleBridgeApiRequest } from "./bridge-server/api-routes.js";
 import {
   DEFAULT_PORT,
@@ -57,7 +58,13 @@ export async function startDesktopBridgeServer(
       desktopRoot,
       repoRoot: options.repoRoot,
       defaultCwd: options.defaultCwd,
-      pickDirectoryImpl: options.pickDirectoryImpl
+      pickDirectoryImpl: options.pickDirectoryImpl,
+      ...(options.autoStartCompanionWorker !== undefined
+        ? { autoStartCompanionWorker: options.autoStartCompanionWorker }
+        : {}),
+      ...(options.companionWorkerOptions
+        ? { companionWorkerOptions: options.companionWorkerOptions }
+        : {})
     });
   const ownsRuntime = options.ownsRuntime ?? !options.runtime;
   const rendererDistDir =
@@ -378,7 +385,7 @@ if (isExecutedAsEntry()) {
       ? process.argv[cwdArgIdx + 1]
       : undefined;
 
-  startDesktopBridgeServer({ port, defaultCwd })
+  startDesktopBridgeServer({ port, defaultCwd, autoStartCompanionWorker: COWORK_ENABLED })
     .then((handle) => {
       process.stdout.write(`Equaxis Desktop Bridge listening on ${handle.url}\n`);
       const shutdown = () => {

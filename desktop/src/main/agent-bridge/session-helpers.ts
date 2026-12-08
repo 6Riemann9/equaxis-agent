@@ -500,6 +500,24 @@ export async function sessionsReadOperation(
   };
 }
 
+/**
+ * 将 `git.worktree.create` 的底层异常转换为可读错误并保持 Fail-Closed 抛出。
+ */
+function formatIsolatedWorktreeError(err: unknown, targetCwd: string): Error {
+  const message = err instanceof Error ? err.message : String(err);
+  if (/not a git repository/i.test(message)) {
+    return new Error(
+      `Cannot create isolated Git worktree: "${targetCwd}" is not a Git repository (initialize Git with an initial commit, or create a standard session).`
+    );
+  }
+  if (/invalid reference:\s*HEAD|not a valid object name|unborn|does not have any commits/i.test(message)) {
+    return new Error(
+      `Cannot create isolated Git worktree: Git repository "${targetCwd}" has no commits yet (create an initial commit first, or create a standard session).`
+    );
+  }
+  return err instanceof Error ? err : new Error(message);
+}
+
 export async function sessionsCreateOperation(
   ctx: {
     repoRoot: string;
@@ -551,11 +569,16 @@ export async function sessionsCreateOperation(
       params.branchName?.trim() ||
       `equaxis/wt-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}`;
     const safeBranch = sanitizeBranchSegment(rawBranch) || `equaxis/wt-${Date.now()}`;
-    const wtResult = await ctx.nativeClient.gitWorktreeCreate({
-      cwd: targetCwd,
-      branch: safeBranch,
-      includeSync: true
-    });
+    let wtResult: Awaited<ReturnType<NativeClient["gitWorktreeCreate"]>>;
+    try {
+      wtResult = await ctx.nativeClient.gitWorktreeCreate({
+        cwd: targetCwd,
+        branch: safeBranch,
+        includeSync: true
+      });
+    } catch (err) {
+      throw formatIsolatedWorktreeError(err, targetCwd);
+    }
     if (!wtResult.ok) {
       throw new Error(`Failed to create isolated worktree for branch "${safeBranch}"`);
     }

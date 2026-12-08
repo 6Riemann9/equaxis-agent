@@ -6,6 +6,7 @@ import {
 } from "../shared/rpc/registry.js";
 import { AgentBridge } from "./agent-bridge.js";
 import { BrowserManager } from "./browser-manager.js";
+import { CompanionWorkerManager } from "./companion-worker-manager.js";
 import * as backgroundOps from "./desktop-runtime/background-tasks.js";
 import * as checkpointOps from "./desktop-runtime/checkpoint-ops.js";
 import * as marketplaceOps from "./desktop-runtime/marketplace-ops.js";
@@ -60,8 +61,10 @@ export class DesktopRuntime implements DesktopRpcApi {
   readonly prService: PrService;
   readonly teleportService: TeleportService;
   readonly sshWorkspaceManager: SshWorkspaceManager;
+  readonly companionWorkerManager: CompanionWorkerManager;
 
   private readonly paths: ResolvedRuntimePaths;
+  private readonly autoStartCompanionWorker: boolean;
   private readonly workspaceAuth: WorkspaceAuthManager;
   private readonly updateController: DesktopUpdateController;
   private readonly notificationDispatcher = new AgentNotificationDispatcher();
@@ -115,6 +118,8 @@ export class DesktopRuntime implements DesktopRpcApi {
 
     this.nativeClient = new NativeClient({ desktopRoot: this.desktopRoot, repoRoot: this.repoRoot });
     this.services = new EquaxisServices({ repoRoot: this.repoRoot });
+    this.autoStartCompanionWorker = Boolean(options.autoStartCompanionWorker);
+    this.companionWorkerManager = new CompanionWorkerManager({ repoRoot: this.repoRoot, ...(options.piAgentHomeDir ? { piAgentHomeDir: options.piAgentHomeDir } : {}), ...(options.companionWorkerOptions ?? {}) });
     this.sessionIndexService = new SessionIndexService({
       dbPath: this.paths.sessionIndexDbPath,
       piAgentHomeDir: options.piAgentHomeDir,
@@ -555,13 +560,17 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await workspaceOps.scheduledRunHistoryOperation(this.contexts.getWorkspaceOpsContext(), params);
   }
 
-  async companionOverview(params: { cwd: string }): Promise<P.CompanionOverviewData> {
-    return await this.services.companionOverview(this.assertAuthorizedWorkspace(params.cwd));
-  }
+  companionOverview = (params: { cwd: string }): Promise<P.CompanionOverviewData> =>
+    this.companionWorkerManager.buildOverview(this.services, this.assertAuthorizedWorkspace(params.cwd));
 
-  async companionSubmitTask(params: { cwd: string; teammate: string; instruction: string; priority?: number }): Promise<{ ok: boolean; task: P.CompanionTaskSummary; overview: P.CompanionOverviewData }> {
-    return await this.services.companionSubmitTask(this.assertAuthorizedWorkspace(params.cwd), params);
-  }
+  companionSubmitTask = (params: { cwd: string; teammate: string; instruction: string; priority?: number }): Promise<{ ok: boolean; task: P.CompanionTaskSummary; overview: P.CompanionOverviewData }> =>
+    this.companionWorkerManager.submitTaskAndAutoStart(this.services, this.assertAuthorizedWorkspace(params.cwd), params, this.autoStartCompanionWorker);
+
+  companionWorkerStart = (params: { cwd: string }): Promise<{ ok: boolean; worker: P.CompanionWorkerStatus; overview: P.CompanionOverviewData }> =>
+    this.companionWorkerManager.startAndOverview(this.services, this.assertAuthorizedWorkspace(params.cwd));
+
+  companionWorkerStop = (params: { cwd: string }): Promise<{ ok: boolean; worker: P.CompanionWorkerStatus; overview: P.CompanionOverviewData }> =>
+    this.companionWorkerManager.stopAndOverview(this.services, this.assertAuthorizedWorkspace(params.cwd));
 
   async connectorPoliciesGet(): Promise<P.ConnectorPolicyMap> {
     return workspaceOps.connectorPoliciesGetOperation(this.contexts.getWorkspaceOpsContext());
@@ -833,6 +842,7 @@ export class DesktopRuntime implements DesktopRpcApi {
     const detachOnly = settingsOps.readCurrentSettings(this.paths.settingsFile).system.detachOnQuit !== false;
     await Promise.allSettled([
       swarmOps.disposeSwarmClients(this.swarmClientPool),
+      this.companionWorkerManager.dispose(),
       this.agentBridge.dispose({ detachOnly }),
       this.previewManager.dispose(),
       this.browserManager.dispose(),

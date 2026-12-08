@@ -80,6 +80,8 @@ export function createDesktopRpcHandlers(
     scheduledRunHistory: (params) => runtime.scheduledRunHistory(params),
     companionOverview: (params) => runtime.companionOverview(params),
     companionSubmitTask: (params) => runtime.companionSubmitTask(params),
+    companionWorkerStart: (params) => runtime.companionWorkerStart(params),
+    companionWorkerStop: (params) => runtime.companionWorkerStop(params),
     connectorPoliciesGet: () => runtime.connectorPoliciesGet(),
     connectorPoliciesSet: (params) => runtime.connectorPoliciesSet(params),
     hooksGet: (params) => runtime.hooksGet(params),
