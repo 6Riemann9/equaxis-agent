@@ -92,6 +92,7 @@ export interface GitDiffResult {
   added: number;
   removed: number;
   elapsedMs: number;
+  truncated?: boolean;
 }
 
 export interface GitImageDiffSide {

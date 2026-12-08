@@ -241,6 +241,25 @@ pub fn is_within_root(canon_root: &Path, canon_target: &Path) -> bool {
     }
 }
 
+/// Extract the relative path of `canon_target` inside `canon_root` (ignoring Windows drive case and verbatim prefixes).
+pub fn relative_path_within_root(canon_root: &Path, canon_target: &Path) -> Option<PathBuf> {
+    let root = strip_windows_verbatim(canon_root);
+    let target = strip_windows_verbatim(canon_target);
+
+    if !is_within_root(&root, &target) {
+        return None;
+    }
+
+    let root_count = root.components().count();
+    let mut rel = PathBuf::new();
+    for comp in target.components().skip(root_count) {
+        if let Component::Normal(seg) = comp {
+            rel.push(seg);
+        }
+    }
+    Some(rel)
+}
+
 /// Resolve an existing relative path inside `root`, rejecting traversal and symlink escapes.
 pub fn resolve_sandboxed_existing_path(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let canon_root = canonical_path(root)?;
@@ -328,6 +347,157 @@ pub fn resolve_sandboxed_path_allow_missing(
             }
         }
     }
+}
+
+/// Check whether metadata represents a symlink or Windows reparse point (including NTFS junctions).
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove a file, symlink, Windows directory symlink/junction, or directory
+/// without dereferencing a leaf symlink or reparse point.
+/// Returns `Ok(true)` if an entry was removed, `Ok(false)` if missing or skipped.
+pub fn remove_unfollowed_entry(target: &Path, allow_nonempty_dir: bool) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Failed to inspect '{}': {}", target.display(), e)),
+    };
+
+    if is_symlink_or_reparse(&meta) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                fs::remove_dir(target).map_err(|e| {
+                    format!("Failed to remove symlink/junction '{}': {}", target.display(), e)
+                })?;
+                return Ok(true);
+            }
+        }
+        fs::remove_file(target)
+            .map_err(|e| format!("Failed to remove symlink '{}': {}", target.display(), e))?;
+        return Ok(true);
+    }
+
+    if meta.is_dir() {
+        if !allow_nonempty_dir {
+            return Ok(false);
+        }
+        fs::remove_dir_all(target)
+            .map_err(|e| format!("Failed to remove directory '{}': {}", target.display(), e))?;
+        return Ok(true);
+    }
+
+    fs::remove_file(target)
+        .map_err(|e| format!("Failed to remove file '{}': {}", target.display(), e))?;
+    Ok(true)
+}
+
+/// Resolve a relative path inside `root` without dereferencing the leaf path itself,
+/// while rejecting traversal and any intermediate symlink/reparse point components.
+pub fn resolve_sandboxed_leaf_no_follow(
+    root: &Path,
+    rel_path: &str,
+) -> Result<PathBuf, String> {
+    let canon_root = canonical_path(root)?;
+    if !canon_root.is_dir() {
+        return Err(format!(
+            "Workspace root is not a directory: {}",
+            canon_root.display()
+        ));
+    }
+    let clean_rel = validate_non_empty_rel_path(rel_path)?;
+    let mut cursor = canon_root.clone();
+
+    if let Some(parent_rel) = clean_rel.parent() {
+        for comp in parent_rel.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(format!("Invalid relative path component in '{}'", rel_path));
+            };
+            cursor.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cursor) {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!(
+                        "Sandbox violation: parent component of '{}' is a symlink or reparse point",
+                        rel_path
+                    ));
+                }
+            }
+        }
+    }
+
+    let leaf_name = clean_rel
+        .file_name()
+        .ok_or_else(|| format!("Invalid relative file path '{}'", rel_path))?;
+    cursor.push(leaf_name);
+
+    if !is_within_root(&canon_root, &cursor) {
+        return Err(format!(
+            "Sandbox violation: '{}' resolves outside workspace root",
+            rel_path
+        ));
+    }
+
+    Ok(cursor)
+}
+
+/// Read from a pipe/stream up to `max_bytes`, returning `(bytes, truncated)`.
+pub fn read_pipe_bounded_flagged<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() <= max_bytes {
+                    let room = (max_bytes + 1).saturating_sub(out.len());
+                    let take = n.min(room);
+                    out.extend_from_slice(&chunk[..take]);
+                }
+                if out.len() > max_bytes {
+                    truncated = true;
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if truncated {
+        out.truncate(max_bytes);
+    }
+    (out, truncated)
+}
+
+/// Strip a monorepo workspace relative prefix from a normalized forward-slash path.
+pub fn strip_workspace_prefix<'a>(rel_slash: &'a str, ws_prefix: &str) -> Option<&'a str> {
+    let prefix = format!("{}/", ws_prefix);
+    #[cfg(windows)]
+    let matched = rel_slash.len() > prefix.len()
+        && rel_slash
+            .get(..prefix.len())
+            .map(|p| p.eq_ignore_ascii_case(&prefix))
+            .unwrap_or(false);
+    #[cfg(not(windows))]
+    let matched = rel_slash.starts_with(&prefix);
+    matched.then(|| &rel_slash[prefix.len()..])
 }
 
 /// Alias matching sandboxed path resolution allowing non-existent targets inside `root`.
@@ -724,5 +894,58 @@ mod tests {
         assert!(skipped.contains(&"C:\\bad\\path".to_string()));
         assert!(skipped.contains(&".env.local".to_string()));
         assert!(skipped.contains(&"missing.txt".to_string()));
+    }
+
+    #[test]
+    fn leaf_no_follow_and_remove_preserves_symlink_and_junction_targets() {
+        let root_guard = TempDirGuard::new("equaxis-leaf-nofol");
+        let protected = root_guard.path.join("protected_src");
+        fs::create_dir_all(&protected).unwrap();
+        let important = protected.join("important.ts");
+        fs::write(&important, "export const x = 42;\n").unwrap();
+
+        #[cfg(windows)]
+        {
+            let junc = root_guard.path.join("tmp_junc");
+            let out = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junc)
+                .arg(&protected)
+                .output()
+                .expect("spawn mklink");
+            if out.status.success() {
+                let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_junc").unwrap();
+                assert_eq!(leaf.file_name().and_then(|n| n.to_str()), Some("tmp_junc"));
+                assert!(remove_unfollowed_entry(&leaf, true).unwrap());
+                assert!(fs::symlink_metadata(&junc).is_err(), "junction must be removed");
+                assert!(important.is_file(), "target file inside protected_src must survive");
+            }
+        }
+
+        let dir_link = root_guard.path.join("tmp_dir_link");
+        #[cfg(unix)]
+        let dir_linked = std::os::unix::fs::symlink(&protected, &dir_link).is_ok();
+        #[cfg(windows)]
+        let dir_linked = std::os::windows::fs::symlink_dir(&protected, &dir_link).is_ok();
+        if dir_linked {
+            let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_dir_link").unwrap();
+            assert_eq!(leaf.file_name().and_then(|n| n.to_str()), Some("tmp_dir_link"));
+            assert!(remove_unfollowed_entry(&leaf, true).unwrap());
+            assert!(fs::symlink_metadata(&dir_link).is_err());
+            assert!(important.is_file());
+        }
+
+        let file_link = root_guard.path.join("tmp_file_link");
+        #[cfg(unix)]
+        let file_linked = std::os::unix::fs::symlink(&important, &file_link).is_ok();
+        #[cfg(windows)]
+        let file_linked = std::os::windows::fs::symlink_file(&important, &file_link).is_ok();
+        if file_linked {
+            let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_file_link").unwrap();
+            assert_eq!(leaf.file_name().and_then(|n| n.to_str()), Some("tmp_file_link"));
+            assert!(remove_unfollowed_entry(&leaf, false).unwrap());
+            assert!(fs::symlink_metadata(&file_link).is_err());
+            assert!(important.is_file());
+        }
     }
 }

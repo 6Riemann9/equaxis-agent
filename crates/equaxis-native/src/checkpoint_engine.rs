@@ -1,9 +1,9 @@
-use crate::path_guard;
+use crate::path_guard::{self, read_pipe_bounded_flagged, relative_path_within_root};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -336,25 +336,6 @@ fn current_utc_millis_and_iso() -> (u128, String) {
     (ms, format_utc_millis(ms))
 }
 
-/// 剥离 Windows 盘符大小写差异，在 `canon_root` 内提取相对路径
-fn relative_path_within_root(canon_root: &Path, canon_target: &Path) -> Option<PathBuf> {
-    let root = path_guard::strip_windows_verbatim(canon_root);
-    let target = path_guard::strip_windows_verbatim(canon_target);
-
-    if !path_guard::is_within_root(&root, &target) {
-        return None;
-    }
-
-    let root_count = root.components().count();
-    let mut rel = PathBuf::new();
-    for comp in target.components().skip(root_count) {
-        if let Component::Normal(seg) = comp {
-            rel.push(seg);
-        }
-    }
-    Some(rel)
-}
-
 fn is_windows_abs_prefix(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.starts_with('/') || trimmed.starts_with('\\') {
@@ -487,34 +468,6 @@ pub(crate) fn resolve_shadow_dir(
     }
 
     Ok(clean_resolved)
-}
-
-fn read_pipe_bounded_flagged<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let mut truncated = false;
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len() <= max_bytes {
-                    let room = (max_bytes + 1).saturating_sub(out.len());
-                    let take = n.min(room);
-                    out.extend_from_slice(&chunk[..take]);
-                }
-                if out.len() > max_bytes {
-                    truncated = true;
-                    break;
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    if truncated {
-        out.truncate(max_bytes);
-    }
-    (out, truncated)
 }
 
 fn prepare_shadow_git_command(
@@ -870,7 +823,7 @@ fn collect_workspace_candidates(
         if meta.is_dir() {
             continue;
         }
-        if meta.file_type().is_symlink() {
+        if path_guard::is_symlink_or_reparse(&meta) {
             // 仅允许解析到工作区内部的安全符号链接，防止外逃或悬空链接污染快照
             if path_guard::resolve_sandboxed_existing_path(canon_cwd, &norm_rel).is_err() {
                 continue;
@@ -1569,7 +1522,7 @@ fn prune_empty_ancestors(canon_cwd: &Path, start_dir: &Path, shadow_rel: Option<
         let Ok(meta) = fs::symlink_metadata(&cursor) else {
             break;
         };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
+        if !meta.is_dir() || path_guard::is_symlink_or_reparse(&meta) {
             break;
         }
         let is_empty = fs::read_dir(&cursor)
@@ -1651,8 +1604,8 @@ pub fn checkpoint_restore(
         if is_protected_rel_path(&norm_rel, shadow_rel.as_deref()) {
             continue;
         }
-        // 预先校验沙箱路径边界，防止恶意条目逃逸工作区
-        let _ = path_guard::resolve_sandboxed_path_allow_missing(&canon_cwd, &norm_rel)?;
+        // 预先校验沙箱路径边界，但不解引用叶节点符号链接
+        let _ = path_guard::resolve_sandboxed_leaf_no_follow(&canon_cwd, &norm_rel)?;
 
         if entry.status == "added" {
             to_delete.push(norm_rel);
@@ -1667,22 +1620,19 @@ pub fn checkpoint_restore(
     to_delete.dedup();
 
     if !dry_run {
-        // 1. 先安全删除目标快照之后新增的未忽略文件，并逐级回收空目录（规避文件/目录同名替换冲突）
+        // 1. 先安全删除目标快照之后新增的未忽略文件/叶链接，并逐级回收空目录（绝不跟随 symlink/junction）
         let mut parent_dirs_to_prune: HashSet<PathBuf> = HashSet::new();
         for rel_slash in &to_delete {
             let safe_target =
-                path_guard::resolve_sandboxed_path_allow_missing(&canon_cwd, rel_slash)?;
-            if let Ok(meta) = fs::symlink_metadata(&safe_target) {
-                if !meta.is_dir() || meta.file_type().is_symlink() {
-                    fs::remove_file(&safe_target).map_err(|e| {
-                        format!(
-                            "Failed to remove post-checkpoint file '{}': {}",
-                            rel_slash, e
-                        )
-                    })?;
-                    if let Some(parent) = safe_target.parent() {
-                        parent_dirs_to_prune.insert(parent.to_path_buf());
-                    }
+                path_guard::resolve_sandboxed_leaf_no_follow(&canon_cwd, rel_slash)?;
+            if path_guard::remove_unfollowed_entry(&safe_target, false).map_err(|e| {
+                format!(
+                    "Failed to remove post-checkpoint file '{}': {}",
+                    rel_slash, e
+                )
+            })? {
+                if let Some(parent) = safe_target.parent() {
+                    parent_dirs_to_prune.insert(parent.to_path_buf());
                 }
             }
         }
@@ -1696,12 +1646,14 @@ pub fn checkpoint_restore(
 
         // 2. 从目标快照树读取受影响的 M/D/T 文件并原子检出覆盖工作区
         if !to_restore.is_empty() {
-            // 若待恢复路径原本存在残余空目录（例如先前被目录替代），先清理空目录
+            // 若待恢复路径原本存在残余空目录或叶符号链接/junction，先仅清理该叶条目自身
             for rel_slash in &to_restore {
                 let safe_target =
-                    path_guard::resolve_sandboxed_path_allow_missing(&canon_cwd, rel_slash)?;
+                    path_guard::resolve_sandboxed_leaf_no_follow(&canon_cwd, rel_slash)?;
                 if let Ok(meta) = fs::symlink_metadata(&safe_target) {
-                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                    if path_guard::is_symlink_or_reparse(&meta) {
+                        let _ = path_guard::remove_unfollowed_entry(&safe_target, false);
+                    } else if meta.is_dir() {
                         let is_empty = fs::read_dir(&safe_target)
                             .map(|mut it| it.next().is_none())
                             .unwrap_or(false);
@@ -2293,5 +2245,44 @@ mod tests {
             fs::read_to_string(ws.path.join("dir_morph/inner.txt")).unwrap(),
             "was-dir\n"
         );
+    }
+
+    #[test]
+    fn restore_removes_post_checkpoint_symlink_without_deleting_target() {
+        let ws = TempDirGuard::new("equaxis-chk-symlink-restore");
+        let protected = ws.path.join("protected");
+        fs::create_dir_all(&protected).unwrap();
+        let target_file = protected.join("important.txt");
+        fs::write(&target_file, "keep-me\n").unwrap();
+
+        let cwd_str = ws.path.to_string_lossy().into_owned();
+        let s1 = checkpoint_snapshot(CheckpointSnapshotParams {
+            cwd: cwd_str.clone(),
+            shadow_dir: None,
+            label: Some("before-symlink".to_string()),
+            max_file_bytes: None,
+        })
+        .expect("s1");
+
+        let link_file = ws.path.join("post_link.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target_file, &link_file).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target_file, &link_file).is_ok();
+
+        if linked {
+            let res = checkpoint_restore(CheckpointRestoreParams {
+                cwd: cwd_str,
+                shadow_dir: None,
+                id: Some(s1.id),
+                commit: None,
+                dry_run: Some(false),
+                max_file_bytes: None,
+            })
+            .expect("restore with post-checkpoint symlink");
+            assert!(res.deleted_files.contains(&"post_link.txt".to_string()));
+            assert!(fs::symlink_metadata(&link_file).is_err());
+            assert_eq!(fs::read_to_string(&target_file).unwrap(), "keep-me\n");
+        }
     }
 }
