@@ -795,3 +795,50 @@ test("会话拖拽自由移动支持手动排序、移到最上方、置顶、�
     globalThis.window = origWindow;
   }
 });
+
+test("SessionSidebar 正式挂载 SidebarSwarmBucket，且仅有 Swarm Worker 会话的分组不渲染 0 计数或空新建提示", async () => {
+  const { useDesktopStore, SessionSidebar } = await loadCompiledModules();
+
+  const projPath = "D:\\test\\swarm-only-repo";
+  const registeredProjects = [
+    makeProject({
+      id: "proj-swarm",
+      name: "swarm-only-repo",
+      path: projPath,
+      lastOpenedAt: 5000,
+      sessionCount: 1
+    })
+  ];
+  const sessions = [
+    makeSession({
+      id: "swarm-default-worker-alpha",
+      cwd: projPath,
+      name: 'You are "worker-alpha" in Equaxis Swarm "default" (parent: @coordinator, depth: 1).',
+      firstMessage: 'You are "worker-alpha" in Equaxis Swarm "default" (parent: @coordinator, depth: 1).',
+      isRunning: true
+    })
+  ];
+
+  useDesktopStore.setState({
+    locale: "zh",
+    cwd: projPath,
+    topMode: "code",
+    sidebarView: "sessions",
+    sessionGroupBy: "project",
+    sessionFilter: "active",
+    registeredProjects,
+    sessions,
+    activeSessionId: "swarm-default-worker-alpha",
+    splitSessionId: null,
+    sessionMeta: {},
+    scheduledTasks: [],
+    approvals: [],
+    backgroundTasks: null
+  });
+
+  const html = renderToStaticMarkup(React.createElement(SessionSidebar));
+  assert.ok(html.includes('data-testid="sidebar-swarm-bucket-proj-swarm"'), "应正式渲染 SidebarSwarmBucket");
+  assert.ok(html.includes("@worker-alpha"), "activeSessionId 命中时应展开显示 @worker-alpha");
+  assert.equal(html.includes('data-testid="project-empty-new-btn-proj-swarm"'), false, "仅有 Swarm 子会话时不应误渲染空项目新建引导");
+  assert.equal(html.includes(">0</span>"), false, "仅有 Swarm 子会话时项目组头部不应渲染 0 计数空壳");
+});

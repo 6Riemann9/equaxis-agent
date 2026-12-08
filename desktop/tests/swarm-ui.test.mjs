@@ -880,16 +880,16 @@ test("PixelBeeAvatar 差异化视觉、SwarmHiveGraph 蜂巢视图、SwarmLaunch
   assert.equal(wtReturnTarget?.id, "workspace-main-sess");
 });
 
-test("SwarmHiveGraph 独立 Worker 自动分簇且单簇不重叠，SwarmRosterList 防重叠与 SessionSidebar 去除侧栏 Swarm 桶", async () => {
+test("SwarmHiveGraph 独立 Worker 自动分簇且单簇不重叠，SwarmRosterList 防重叠与 SessionSidebar 挂载侧栏 Swarm 桶", async () => {
   const { uiMod } = await loadCompiledModules();
   const { SwarmOverviewPane, SwarmHiveGraph, SwarmRosterList } = uiMod;
 
-  // 1. SessionSidebar 不再渲染 SidebarSwarmBucket，彻底避免蜜蜂子对话进入左侧栏
+  // 1. SessionSidebar 正式挂载 SidebarSwarmBucket 收纳 Swarm Worker 子对话
   const sidebarSrc = fs.readFileSync(
     path.join(desktopRoot, "src", "renderer", "components", "SessionSidebar.tsx"),
     "utf8"
   );
-  assert.equal(sidebarSrc.includes("SidebarSwarmBucket"), false, "SessionSidebar 不应再挂载 SidebarSwarmBucket");
+  assert.equal(sidebarSrc.includes("SidebarSwarmBucket"), true, "SessionSidebar 应挂载 SidebarSwarmBucket 收纳 Swarm 子会话");
 
   // 2. <= 3 个独立命名 Worker（math-worker / greeter-worker）各自成簇，不再挤进同一「其他」六边形
   const twoWorkersSwarm = makeSampleSwarm({

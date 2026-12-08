@@ -26,6 +26,7 @@ import { exportSessionHtmlAndDownload } from "./sidebar/SessionExportItem";
 import { clampPopoverPosition, SessionRowActionMenu, SessionTeleportPopover, SessionViewMenu } from "./sidebar/SessionRowMenus";
 import { SidebarBackgroundTasksPanel } from "./sidebar/SidebarBackgroundTasksPanel";
 import { SidebarGroupLeadingIcon, SidebarPinnedSection } from "./sidebar/SidebarPinnedSection";
+import { SidebarSwarmBucket } from "./sidebar/SidebarSwarmBucket";
 import { useSessionDrag } from "./sidebar/useSessionDrag";
 
 type ActiveMenuState =
@@ -328,6 +329,7 @@ export const SessionSidebar: React.FC = () => {
       await runAction(() => useDesktopStore.getState().updateProject(path, { name: trimmed }));
       return;
     }
+    if (!trimmed || trimmed === initial) return;
     await runAction(() => useDesktopStore.getState().renameSession(key, trimmed));
   };
 
@@ -549,7 +551,15 @@ export const SessionSidebar: React.FC = () => {
         <div className="border-b border-[var(--border-subtle)] px-2.5 py-1.5">
           <div className="relative flex items-center">
             <Search className="pointer-events-none absolute left-2 h-3 w-3 text-[var(--text-muted)]" />
-            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("filterSessionsPlaceholder")} autoFocus className="h-7 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-6 pl-6.5 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]" />
+            <input
+              value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("filterSessionsPlaceholder")} autoFocus
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault(); e.stopPropagation(); setQuery(""); setShowSearch(false);
+                }
+              }}
+              className="h-7 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-6 pl-6.5 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+            />
             <button type="button" onClick={() => { setQuery(""); setShowSearch(false); }} aria-label={t("sx.sidebar.closeSearchAria")} className="absolute right-1.5 rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"><X className="h-3 w-3" /></button>
           </div>
         </div>
@@ -607,35 +617,28 @@ export const SessionSidebar: React.FC = () => {
                 const isAllMode = group.kind === "all";
                 const isProject = group.kind === "project";
                 const isUnassigned = group.kind === "unassigned";
-                const isCollapsed = !isAllMode && Boolean(collapsedGroups[group.key]);
+                const swarmCount = group.swarmItems?.length ?? 0;
+                const headerCount = group.totalCount > 0 || swarmCount === 0 ? group.totalCount : swarmCount;
+                const isCollapsed = !isAllMode && !query.trim() && Boolean(collapsedGroups[group.key]);
                 const isEditingProj = isProject && inlineEdit?.kind === "project" && inlineEdit.key === group.key;
                 const isProjMenuOpen = activeMenu?.kind === "project" && activeMenu.group.key === group.key;
                 const isLongExpanded = Boolean(expandedLongGroups[group.key]);
                 const collapseGroupTotal = isProject ? projectGroupCount : projectGroups.length;
-                const { visibleItems, hiddenCount } = resolveGroupVisibleItems(
-                  group, isLongExpanded, Boolean(query.trim()), collapseGroupTotal, activeSessionId
-                );
+                const { visibleItems, hiddenCount } = resolveGroupVisibleItems(group, isLongExpanded, Boolean(query.trim()), collapseGroupTotal, activeSessionId);
                 const showExpandToggle = !query.trim() && (hiddenCount > 0 || (isLongExpanded && collapseGroupTotal > 1 && group.items.length > SIDEBAR_DEFAULT_VISIBLE_SESSIONS));
                 const isProjectDropActive = Boolean(sessionDrag?.active && sessionDrag.target?.kind === "project" && sessionDrag.target.projectKey === group.key);
-
                 return (
                   <div
-                    key={group.key}
-                    data-testid={isProject ? `project-group-${group.key}` : `session-group-${group.key}`}
-                    data-session-drop-project-group={isProject ? group.path : undefined}
-                    data-session-drop-project-key={group.key}
-                    data-session-drop-project-label={group.label}
-                    data-session-drop-first-id={group.items[0]?.id}
+                    key={group.key} data-testid={isProject ? `project-group-${group.key}` : `session-group-${group.key}`}
+                    data-session-drop-project-group={isProject ? group.path : undefined} data-session-drop-project-key={group.key}
+                    data-session-drop-project-label={group.label} data-session-drop-first-id={group.items[0]?.id}
                     className="space-y-0.5"
                   >
                     {!isAllMode && (
                       <div
-                        data-testid={`project-header-${group.key}`}
-                        data-session-drop-project-header={isProject ? "true" : undefined}
-                        data-session-drop-project={isProject ? group.path : undefined}
-                        data-session-drop-project-key={group.key}
-                        data-session-drop-project-label={group.label}
-                        data-session-drop-first-id={group.items[0]?.id}
+                        data-testid={`project-header-${group.key}`} data-session-drop-project-header={isProject ? "true" : undefined}
+                        data-session-drop-project={isProject ? group.path : undefined} data-session-drop-project-key={group.key}
+                        data-session-drop-project-label={group.label} data-session-drop-first-id={group.items[0]?.id}
                         onContextMenu={(e) => {
                           if (!isProject) return;
                           e.preventDefault();
@@ -671,7 +674,7 @@ export const SessionSidebar: React.FC = () => {
                                 {group.runningCount}
                               </span>
                             )}
-                            <span className="tabular-nums shrink-0 rounded-full bg-[var(--bg-canvas)]/75 px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">{group.totalCount}</span>
+                            <span className="tabular-nums shrink-0 rounded-full bg-[var(--bg-canvas)]/75 px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">{headerCount}</span>
                             {isProject ? (
                               <div className={`flex items-center gap-0.5 transition-opacity ${group.isActiveProject || isProjMenuOpen ? "opacity-100" : "opacity-60 group-hover/proj:opacity-100"}`}>
                                 <button type="button" data-testid={`project-new-session-btn-${group.key}`} disabled={creating} aria-label={t("a11y.newSessionInProject")} title={t("a11y.newSessionInProject")} onClick={(e) => { e.stopPropagation(); void handleNewSession(group.path); }} className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] disabled:opacity-45"><Plus className="h-3 w-3" /></button>
@@ -687,30 +690,32 @@ export const SessionSidebar: React.FC = () => {
 
                     {(!isCollapsed || isAllMode) && (
                       <>
-                        {group.items.length === 0 ? (
+                        {group.items.length === 0 && swarmCount === 0 ? (
                           isProject ? (
                             <button type="button" data-testid={`project-empty-new-btn-${group.key}`} disabled={creating} onClick={() => void handleNewSession(group.path)} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-3 text-left text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:opacity-50">
                               <Plus className="h-3 w-3 shrink-0" />
                               <span>{t("sx.sidebar.emptyProjectNew")}</span>
                             </button>
-                          ) : (group.swarmItems?.length ?? 0) === 0 ? (
+                          ) : (
                             <div className="relative z-10 px-2.5 py-4 text-center text-[11.5px] text-[var(--text-muted)]">
                               {sessions.length === 0 ? t("noSessions") : t("noSessionsFiltered")}
                             </div>
-                          ) : null
+                          )
                         ) : (
                           <>
-                            {visibleItems.map((s, idx) =>
-                              renderSessionRow(s, {
-                                isFirstInSection: idx === 0,
-                                projectPath: isProject ? group.path : undefined
-                              })
-                            )}
+                            {visibleItems.map((s, idx) => renderSessionRow(s, { isFirstInSection: idx === 0, projectPath: isProject ? group.path : undefined }))}
                             {showExpandToggle && (
                               <button type="button" data-testid={`project-expand-btn-${group.key}`} onClick={() => setExpandedLongGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-2.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
                                 <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${isLongExpanded ? "rotate-180" : ""}`} />
                                 <span>{hiddenCount > 0 ? t("sx.sidebar.expandMoreSessions", { count: hiddenCount }) : t("sx.sidebar.collapseExtraSessions")}</span>
                               </button>
+                            )}
+                            {swarmCount > 0 && (
+                              <SidebarSwarmBucket
+                                groupKey={group.key} swarmItems={group.swarmItems!} activeSessionId={activeSessionId}
+                                isZh={t.locale === "zh"} autoExpand={Boolean(query.trim())}
+                                onSelectSession={(s) => void useDesktopStore.getState().selectSession(s).catch(reportActionError)}
+                              />
                             )}
                           </>
                         )}

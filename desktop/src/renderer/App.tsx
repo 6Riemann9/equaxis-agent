@@ -368,20 +368,33 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // 侧栏拖拽调宽
+  // 侧栏拖拽调宽（支持 pointercancel / blur / Escape 安全退出）
   useEffect(() => {
     if (!draggingSidebar) return;
 
-    const onMouseMove = (e: MouseEvent) => {
+    const onMove = (e: MouseEvent | PointerEvent) => {
       setSidebarWidth(e.clientX);
     };
-    const onMouseUp = () => setDraggingSidebar(false);
+    const stopDragging = () => setDraggingSidebar(false);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setDraggingSidebar(false);
+    };
 
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("pointerup", stopDragging);
+    window.addEventListener("mouseup", stopDragging);
+    window.addEventListener("pointercancel", stopDragging);
+    window.addEventListener("blur", stopDragging);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("pointerup", stopDragging);
+      window.removeEventListener("mouseup", stopDragging);
+      window.removeEventListener("pointercancel", stopDragging);
+      window.removeEventListener("blur", stopDragging);
+      window.removeEventListener("keydown", onKeyDown);
     };
   }, [draggingSidebar, setSidebarWidth]);
 
@@ -500,6 +513,15 @@ export const App: React.FC = () => {
           role="separator"
           aria-orientation="vertical"
           aria-hidden={!sidebarOpen}
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // 忽略不支持 pointer capture 的环境
+            }
+            setDraggingSidebar(true);
+          }}
           onMouseDown={() => setDraggingSidebar(true)}
           className={`shrink-0 bg-transparent ${
             draggingSidebar

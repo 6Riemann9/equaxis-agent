@@ -76,12 +76,12 @@ export const SidebarSwarmBucket: React.FC<SidebarSwarmBucketProps> = ({
 
         <span className="flex shrink-0 items-center gap-1 font-mono text-[10px]">
           {runningCount > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.2 text-emerald-500">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--status-ok-soft)] px-1.5 py-0.5 text-[var(--status-ok)]">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--status-ok)]" />
               {runningCount}
             </span>
           )}
-          <span className="rounded-full bg-[var(--bg-surface)] px-1.5 py-0.2 text-[var(--text-muted)]">
+          <span className="rounded-full bg-[var(--bg-surface)] px-1.5 py-0.5 text-[var(--text-muted)]">
             {swarmItems.length}
           </span>
         </span>
@@ -119,10 +119,10 @@ export const SidebarSwarmBucket: React.FC<SidebarSwarmBucketProps> = ({
                 </span>
                 <span className="flex shrink-0 items-center gap-1">
                   {item.isRunning && (
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--status-ok)]" />
                   )}
                   {parsed?.swarmId && (
-                    <span className="rounded bg-[var(--bg-elevated)] px-1 py-0.2 font-mono text-[9.5px] text-[var(--text-muted)]">
+                    <span className="rounded bg-[var(--bg-elevated)] px-1 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
                       {parsed.swarmId}
                     </span>
                   )}
