@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type {
   ModelApiProtocol,
@@ -29,6 +28,7 @@ import {
   encodeEncryptedApiKeyEntry,
   resolveDefaultSafeStorage,
   tightenWindowsAclBestEffort,
+  vaultEnvVarNameForProvider,
   type SafeStorageLike
 } from "./credential-vault.js";
 
@@ -372,6 +372,46 @@ function validateProviderId(rawId: unknown): string {
     );
   }
   return id;
+}
+
+function isLinkLocalOrMetadataHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/\.$/, "");
+  const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  if (!bare) return true;
+  if (bare === "0.0.0.0" || bare === "::" || bare === "metadata.google.internal") return true;
+
+  // 解码点分或 WHATWG hex IPv4-mapped IPv6（::ffff:a9fe:a9fe）为 4 字节做链路本地与未指定网段校验
+  let v4Source = bare;
+  if (v4Source.startsWith("::ffff:")) {
+    v4Source = v4Source.slice(7);
+  }
+  const hexV4 = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(v4Source);
+  let octets: number[] | null = null;
+  if (hexV4) {
+    const hi = Number.parseInt(hexV4[1], 16);
+    const lo = Number.parseInt(hexV4[2], 16);
+    octets = [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  } else {
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4Source);
+    if (ipv4) octets = ipv4.slice(1, 5).map(Number);
+  }
+  if (octets && octets.every((n) => n >= 0 && n <= 255)) {
+    const [a, b] = octets;
+    if (a === 0 || (a === 169 && b === 254)) return true;
+    return false;
+  }
+  if (/^fe[89ab][0-9a-f]/i.test(bare)) return true;
+  return false;
+}
+
+function assertSafeProbeBaseUrl(cleanUrl: string): void {
+  const parsed = new URL(cleanUrl);
+  if (parsed.username || parsed.password) {
+    throw new Error("Base URL cannot embed credentials");
+  }
+  if (isLinkLocalOrMetadataHost(parsed.hostname)) {
+    throw new Error(`Blocked unsafe link-local or cloud metadata Base URL host: ${parsed.hostname}`);
+  }
 }
 
 function sanitizeBaseUrl(rawUrl: unknown): string {
@@ -1024,9 +1064,18 @@ export async function upsertModelProvider(
       if (input.clearApiKey) {
         delete nextMagpie.apiKey;
       } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
-        nextMagpie.apiKey = input.apiKey.trim();
+        // 启用 Vault 加密时禁止把明文 API Key 回写进 magpie.json，仅写占位引用并依赖 auth.json 密文解密
+        nextMagpie.apiKey = paths.safeStorageImpl?.isEncryptionAvailable()
+          ? `\${${vaultEnvVarNameForProvider(id)}}`
+          : input.apiKey.trim();
       }
       atomicWriteJsonFile(magpiePath, nextMagpie);
+      try {
+        if (process.platform !== "win32") fs.chmodSync(magpiePath, 0o600);
+        else tightenWindowsAclBestEffort(magpiePath);
+      } catch {
+        // catch-ok: 测试隔离或受限文件系统下尽力收紧 magpie.json 权限
+      }
     }
   }
 
@@ -1155,17 +1204,43 @@ export async function testModelProviderConnection(
   if (!cleanBaseUrl) {
     throw new Error("Base URL is required before testing connection");
   }
+  assertSafeProbeBaseUrl(cleanBaseUrl);
+
+  const savedBaseUrlRaw =
+    (existingEntry && typeof existingEntry.baseUrl === "string" && existingEntry.baseUrl.trim()) ||
+    magpieEntry?.baseUrl ||
+    builtinMeta?.defaultBaseUrl ||
+    "";
+  let cleanSavedBaseUrl = "";
+  try {
+    cleanSavedBaseUrl = savedBaseUrlRaw ? sanitizeBaseUrl(savedBaseUrlRaw) : "";
+  } catch {
+    // catch-ok: 已存基准地址异常时视作无基准地址，禁止跨源复用密钥
+    cleanSavedBaseUrl = "";
+  }
+  const inputExplicitBaseUrl = typeof input.baseUrl === "string" && input.baseUrl.trim() ? cleanBaseUrl : "";
+  const isSameSavedOrigin =
+    !inputExplicitBaseUrl ||
+    (Boolean(cleanSavedBaseUrl) && new URL(inputExplicitBaseUrl).origin === new URL(cleanSavedBaseUrl).origin);
 
   const endpoint = buildProbeEndpoint(cleanBaseUrl, api);
   const storedCred = providerId
     ? resolveProviderCredential(providerId, authDoc, existingEntry, paths.env, paths.safeStorageImpl)
     : { rawKey: null };
+  const magpiePlainKey =
+    magpieEntry?.apiKey && !/^\$\{[^}]+\}$/.test(magpieEntry.apiKey.trim())
+      ? magpieEntry.apiKey.trim()
+      : null;
+  const savedStoredKey = storedCred.rawKey || magpiePlainKey || null;
+  const inputExplicitKey = typeof input.apiKey === "string" && input.apiKey.trim() ? input.apiKey.trim() : "";
 
-  const rawKey =
-    (typeof input.apiKey === "string" && input.apiKey.trim()) ||
-    storedCred.rawKey ||
-    magpieEntry?.apiKey ||
-    null;
+  if (!inputExplicitKey && savedStoredKey && !isSameSavedOrigin) {
+    throw new Error(
+      "Refusing to reuse stored API key across different Base URL origin; enter the API key explicitly or save the new Base URL first"
+    );
+  }
+
+  const rawKey = inputExplicitKey || (isSameSavedOrigin ? savedStoredKey : null) || null;
 
   const customHeaders = {
     ...readHeadersSafe(existingEntry),
@@ -1200,9 +1275,20 @@ export async function testModelProviderConnection(
     const res = await paths.fetchImpl(endpoint, {
       method: "GET",
       headers: reqHeaders,
+      redirect: "manual",
       signal: controller.signal
     });
     const latencyMs = Math.max(1, Date.now() - startedAt);
+    if (res.status >= 300 && res.status < 400) {
+      return {
+        ok: false,
+        latencyMs,
+        statusCode: res.status,
+        endpoint,
+        message: "HTTP redirect blocked during connection test for API key safety",
+        discoveredModels: []
+      };
+    }
     const bodyText = await res.text().catch(() => "");
     let parsed: unknown = null;
     try {

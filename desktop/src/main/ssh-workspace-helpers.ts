@@ -152,7 +152,17 @@ export function createDefaultSshTransport(options: {
         windowsHide: true,
         shell: false
       });
-      await Promise.resolve();
+      let spawnErr: Error | null = null;
+      child.on("error", (err) => {
+        spawnErr = err instanceof Error ? err : new Error(String(err));
+      });
+      // 持续排空 stdout/stderr，防止长期运行的 ssh -N 隧道写满管道后阻塞或引发未捕获 error 崩溃
+      child.stdout?.resume();
+      child.stderr?.resume();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (spawnErr) {
+        throw spawnErr;
+      }
       return child;
     },
 
@@ -238,51 +248,61 @@ export async function openWorkspaceTunnels(options: {
     ports: options.ports
   });
   const activeTunnels = new Map<string, ActiveTunnelEntry>();
-  for (const spec of recommended) {
-    const built = buildSshTunnelArgs(
-      {
+  try {
+    for (const spec of recommended) {
+      const built = buildSshTunnelArgs(
+        {
+          host: options.host,
+          user: options.user,
+          port: options.port,
+          channel: spec.channel,
+          localHost: STRICT_TUNNEL_LOCAL_HOST,
+          localPort: spec.localPort,
+          remoteHost: STRICT_TUNNEL_REMOTE_HOST,
+          remotePort: spec.remotePort,
+          connectTimeoutSec: options.connectTimeoutSec
+        },
+        { defaultConnectTimeoutSec: options.defaultConnectTimeoutSec }
+      );
+      const handle = await options.transport.openTunnelProcess({
+        channel: spec.channel,
         host: options.host,
         user: options.user,
         port: options.port,
-        channel: spec.channel,
-        localHost: STRICT_TUNNEL_LOCAL_HOST,
-        localPort: spec.localPort,
-        remoteHost: STRICT_TUNNEL_REMOTE_HOST,
-        remotePort: spec.remotePort,
-        connectTimeoutSec: options.connectTimeoutSec
-      },
-      { defaultConnectTimeoutSec: options.defaultConnectTimeoutSec }
-    );
-    const handle = await options.transport.openTunnelProcess({
-      channel: spec.channel,
-      host: options.host,
-      user: options.user,
-      port: options.port,
-      localHost: built.localHost,
-      localPort: built.localPort,
-      remoteHost: built.remoteHost,
-      remotePort: built.remotePort,
-      connectTimeoutSec: options.connectTimeoutSec,
-      args: built.args
-    });
-    const id = `${spec.channel}-${built.localPort}`;
-    activeTunnels.set(id, {
-      handle,
-      status: {
-        id,
-        channel: spec.channel,
-        label: spec.label,
         localHost: built.localHost,
         localPort: built.localPort,
         remoteHost: built.remoteHost,
         remotePort: built.remotePort,
-        status: isTunnelHandleAlive(handle) ? "active" : "error",
-        healthy: false,
-        latencyMs: null
-      }
-    });
+        connectTimeoutSec: options.connectTimeoutSec,
+        args: built.args
+      });
+      const id = `${spec.channel}-${built.localPort}`;
+      activeTunnels.set(id, {
+        handle,
+        status: {
+          id,
+          channel: spec.channel,
+          label: spec.label,
+          localHost: built.localHost,
+          localPort: built.localPort,
+          remoteHost: built.remoteHost,
+          remotePort: built.remotePort,
+          status: isTunnelHandleAlive(handle) ? "active" : "error",
+          healthy: false,
+          latencyMs: null
+        }
+      });
+    }
+    return activeTunnels;
+  } catch (err) {
+    try {
+      await closeAllTunnelHandles([...activeTunnels.values()], options.transport);
+    } catch {
+      // catch-ok: 启动期多隧道部分失败回滚清理异常不得掩蔽原始建链错误
+    }
+    activeTunnels.clear();
+    throw err;
   }
-  return activeTunnels;
 }
 
 /** 并发探测所有活跃 loopback 隧道的健康状态与延迟。 */

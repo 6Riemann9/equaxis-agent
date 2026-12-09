@@ -75,8 +75,8 @@ export const HooksJsonDrawer: React.FC<{
       }
     >
       <div className="space-y-3 p-4">
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-          <div className="space-y-1.5">
+        <div className="grid grid-cols-1 gap-3 @[680px]:grid-cols-2">
+          <div className="min-w-0 space-y-1.5">
             <div className="text-[11px] font-medium text-[var(--text-secondary)]">
               {t("hooks.exportedPreview")}
             </div>
@@ -84,7 +84,7 @@ export const HooksJsonDrawer: React.FC<{
               {exportedJson}
             </pre>
           </div>
-          <div className="space-y-1.5">
+          <div className="min-w-0 space-y-1.5">
             <div className="flex items-center justify-between text-[11px] font-medium text-[var(--text-secondary)]">
               <span>{t("hooks.pasteImportLabel")}</span>
               <button

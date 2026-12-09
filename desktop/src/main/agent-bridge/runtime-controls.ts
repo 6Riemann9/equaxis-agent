@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { PermissionMode } from "../../shared/protocol.js";
+import { isVaultEncryptedProvider } from "../credential-vault.js";
 import { readDesktopSettings } from "../desktop-settings.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import type { HubDaemonClient } from "../hub-daemon-client.js";
+import { resolvePiAgentDir } from "../settings/shared.js";
 import type { ManagedSessionRuntime } from "./types.js";
 
 const VALID_PERMISSION_MODES = new Set<PermissionMode>([
@@ -61,10 +63,11 @@ export function resolveDefaultPermissionModeOperation(
   return finalMode;
 }
 
-/** 中止正在运行中的本地或 Hub 托管会话 */
+/** 中止正在运行中或尚在启动途中的本地/Hub 托管会话 */
 export async function agentAbortOperation(
   ctx: {
     runtimes: Map<string, ManagedSessionRuntime>;
+    startingRuntimes?: Map<string, Promise<ManagedSessionRuntime>>;
     nowMs: () => number;
     resolveManagedHubConfig: () => { enabled: boolean; detachOnQuit: boolean };
     hasHubClient: () => boolean;
@@ -72,7 +75,13 @@ export async function agentAbortOperation(
   },
   params: { sessionId: string }
 ): Promise<void> {
-  const runtime = ctx.runtimes.get(params.sessionId);
+  let runtime = ctx.runtimes.get(params.sessionId);
+  if (!runtime && ctx.startingRuntimes?.has(params.sessionId)) {
+    const startingPromise = ctx.startingRuntimes.get(params.sessionId);
+    if (startingPromise) {
+      runtime = await startingPromise.catch(() => undefined);
+    }
+  }
   if (runtime) {
     if (runtime.abortPromise) {
       return await runtime.abortPromise;
@@ -131,6 +140,7 @@ export async function agentSetModelOperation(
   ctx: {
     runtimes: Map<string, ManagedSessionRuntime>;
     sessionModels: Map<string, { provider: string; modelId: string }>;
+    piAgentHomeDir?: string;
     nowMs: () => number;
   },
   params: { sessionId: string; provider: string; modelId: string }
@@ -139,6 +149,22 @@ export async function agentSetModelOperation(
   const runtime = ctx.runtimes.get(params.sessionId);
   if (runtime) {
     runtime.lastActiveAtMs = ctx.nowMs();
+    const missingVaultProvider =
+      Boolean(runtime.injectedVaultProviders) &&
+      !runtime.injectedVaultProviders!.has(params.provider) &&
+      isVaultEncryptedProvider(
+        params.provider,
+        path.join(resolvePiAgentDir(ctx.piAgentHomeDir), "auth.json")
+      );
+    if (missingVaultProvider) {
+      // 目标 provider 使用 Vault 加密存储且未注入当前子进程 env：仅记录目标模型并标记重建，避免打旧进程报缺 Key 错后回滚
+      runtime.pendingRestart = true;
+      ctx.sessionModels.set(params.sessionId, {
+        provider: params.provider,
+        modelId: params.modelId
+      });
+      return;
+    }
     if (!runtime.backend.setModel) {
       if (runtime.backend.isAlive()) {
         throw new Error(

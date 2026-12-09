@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { _electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
+import { assertUiInvariants } from "./ui-invariants";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..", "..");
@@ -246,6 +247,7 @@ test.describe("Equaxis Desktop M6 工作台交互与治理回归 E2E", () => {
       await expect(window.getByText(/导入成功|Import completed/i)).toBeVisible({ timeout: 10_000 });
       await expect(window.locator("html")).toHaveAttribute("data-brand", "atelier");
 
+      await assertUiInvariants(window, "workbench-m6-import-export");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -310,6 +312,7 @@ test.describe("Equaxis Desktop M6 工作台交互与治理回归 E2E", () => {
       await barRadio.click();
       await expect(barRadio).toHaveAttribute("aria-checked", "true");
 
+      await assertUiInvariants(window, "workbench-m6-settings-radio");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -388,6 +391,7 @@ test.describe("Equaxis Desktop M6 工作台交互与治理回归 E2E", () => {
       await window.keyboard.press("Escape");
       await expect(palette).toBeHidden({ timeout: 10_000 });
 
+      await assertUiInvariants(window, "workbench-m6-command-palette");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -459,6 +463,7 @@ test.describe("Equaxis Desktop M6 工作台交互与治理回归 E2E", () => {
         timeout: 10_000
       });
 
+      await assertUiInvariants(window, "workbench-m6-json-export");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -497,6 +502,7 @@ test.describe("Equaxis Desktop M6 工作台交互与治理回归 E2E", () => {
         timeout: 10_000
       });
 
+      await assertUiInvariants(window, "workbench-m6-theme-locale");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();

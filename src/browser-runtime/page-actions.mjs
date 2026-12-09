@@ -76,34 +76,56 @@ export function waitForDevToolsWebSocketUrl(child, timeoutMs) {
   return new Promise((resolve, reject) => {
     let stderrBuf = "";
     let settled = false;
-    const timer = setTimeout(() => {
+    let timer = null;
+
+    const removeListenerSafe = (emitter, event, fn) => {
+      if (!emitter) return;
+      if (typeof emitter.off === "function") emitter.off(event, fn);
+      else if (typeof emitter.removeListener === "function") emitter.removeListener(event, fn);
+    };
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      removeListenerSafe(child?.stderr, "data", onData);
+      removeListenerSafe(child?.stdout, "data", onData);
+      removeListenerSafe(child, "error", onError);
+      removeListenerSafe(child, "exit", onExit);
+      removeListenerSafe(child, "close", onClose);
+    };
+
+    const finish = (err, wsUrl) => {
       if (settled) return;
       settled = true;
-      reject(new Error(`Timed out waiting for Chromium DevTools endpoint (${timeoutMs}ms)`));
-    }, timeoutMs);
+      cleanup();
+      if (err) reject(err);
+      else resolve(wsUrl);
+    };
 
     const onData = (chunk) => {
       stderrBuf += String(chunk ?? "");
       const match = /DevTools listening on (ws:\/\/[^\s\r\n]+)/i.exec(stderrBuf);
-      if (match && !settled) {
-        settled = true;
-        clearTimeout(timer);
-        resolve(match[1].trim());
+      if (match) {
+        finish(null, match[1].trim());
       }
     };
+    const onError = (err) => finish(err);
+    const onExit = (code) =>
+      finish(new Error(`Browser process exited early (code ${code}): ${stderrBuf.slice(-400)}`));
+    const onClose = (code) =>
+      finish(new Error(`Browser process closed early (code ${code}): ${stderrBuf.slice(-400)}`));
+
+    timer = setTimeout(() => {
+      finish(new Error(`Timed out waiting for Chromium DevTools endpoint (${timeoutMs}ms)`));
+    }, timeoutMs);
+    timer.unref?.();
 
     child.stderr?.on("data", onData);
-    child.once("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.once("exit", (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(new Error(`Browser process exited early (code ${code}): ${stderrBuf.slice(-400)}`));
-    });
+    child.stdout?.on("data", onData);
+    child.once("error", onError);
+    child.once("exit", onExit);
+    child.once("close", onClose);
   });
 }

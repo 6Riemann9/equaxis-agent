@@ -755,7 +755,16 @@ const agentDir = resolveCliPiAgentDir(process.env);
 let externalUiResult = { resolved: [], unresolved: [] };
 if (!isStructuredLaunch && profileSelection !== null) {
   const { resolveExternalUiExtensions } = await import("../src/tui/equaxis-tui-plugins.mjs");
-  externalUiResult = resolveExternalUiExtensions({ unifiedConfig, env: process.env, cwd: process.cwd(), agentDir });
+  const { isWorkspaceTrusted } = await import("../src/workspace-trust.mjs");
+  const cwdTrusted =
+    sameFsPath(projectRoot, packageRoot) || isWorkspaceTrusted(process.cwd()).trusted;
+  externalUiResult = resolveExternalUiExtensions({
+    unifiedConfig,
+    env: process.env,
+    cwd: process.cwd(),
+    agentDir,
+    allowProjectExtensions: cwdTrusted
+  });
 }
 if (externalUiResult.unresolved.length > 0 && !isStructuredLaunch) {
   process.stderr.write(`[equaxis-tui] 未找到外部 UI 扩展：${externalUiResult.unresolved.join(", ")}\n`);

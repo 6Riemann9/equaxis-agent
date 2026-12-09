@@ -445,8 +445,8 @@ export const VoiceSettingsSection: React.FC = () => {
           <SettingRow
             title={t("voiceTab.cloudPresetTitle")}
             description={
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="truncate font-mono text-[11px] text-[var(--text-muted)]">
+              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+                <span className="min-w-0 max-w-full truncate font-mono text-[11px] text-[var(--text-muted)]">
                   {voiceEndpointDraft || "https://api.openai.com/v1/audio/transcriptions"}
                 </span>
                 {cloudPresetId !== VOICE_CUSTOM_OPTION && (
@@ -465,7 +465,7 @@ export const VoiceSettingsSection: React.FC = () => {
                 value={cloudPresetId}
                 options={cloudPresetOptions}
                 onChange={handleCloudPresetSelectChange}
-                className="min-w-[230px]"
+                className="w-full min-w-0 max-w-full sm:w-[230px]"
                 ariaLabel={t("voiceTab.cloudPresetTitle")}
                 dataTestId="voice-cloud-preset-select"
               />
@@ -501,7 +501,7 @@ export const VoiceSettingsSection: React.FC = () => {
             value={languageSelectResolved.selectValue}
             options={languageOptions}
             onChange={handleLanguageSelectChange}
-            className="min-w-[230px]"
+            className="w-full min-w-0 max-w-full sm:w-[230px]"
             searchable
             ariaLabel={t("voiceTab.languageTitle")}
             dataTestId="voice-language-select"
@@ -538,7 +538,7 @@ export const VoiceSettingsSection: React.FC = () => {
                 value={modelSelectResolved.selectValue}
                 options={modelOptions}
                 onChange={handleModelSelectChange}
-                className="min-w-[230px]"
+                className="w-full min-w-0 max-w-full sm:w-[230px]"
                 mono
                 ariaLabel={t("voiceTab.sttModelTitle")}
                 dataTestId="voice-model-select"
@@ -573,7 +573,7 @@ export const VoiceSettingsSection: React.FC = () => {
                 value={localBinarySelectResolved.selectValue}
                 options={localBinaryOptions}
                 onChange={handleLocalBinarySelectChange}
-                className="min-w-[230px]"
+                className="w-full min-w-0 max-w-full sm:w-[230px]"
                 mono
                 ariaLabel={t("voiceTab.localBinaryTitle")}
                 dataTestId="voice-local-binary-select"
@@ -608,7 +608,7 @@ export const VoiceSettingsSection: React.FC = () => {
                 value={apiKeyEnvSelectResolved.selectValue}
                 options={apiKeyEnvOptions}
                 onChange={handleApiKeyEnvSelectChange}
-                className="min-w-[230px]"
+                className="w-full min-w-0 max-w-full sm:w-[230px]"
                 mono
                 ariaLabel={t("voiceTab.apiKeyEnvTitle")}
                 dataTestId="voice-apikey-envvar-select"

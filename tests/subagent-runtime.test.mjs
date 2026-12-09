@@ -631,10 +631,13 @@ test("方案 A: sandbox.defaultTier=os-sandbox 且未显式覆写 tier 时，sub
   const path = await import("node:path");
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sub-plan-a-"));
   const prevCwd = process.cwd();
+  const prevHome = process.env.EQUAXIS_HOME;
   const prevMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
   t.after(async () => {
     process.chdir(prevCwd);
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
     if (prevMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
     else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevMode;
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
@@ -643,6 +646,11 @@ test("方案 A: sandbox.defaultTier=os-sandbox 且未显式覆写 tier 时，sub
     await resetTelemetryHubs();
     fs.rmSync(ws, { recursive: true, force: true });
   });
+
+  const testHome = path.join(ws, ".equaxis-home");
+  process.env.EQUAXIS_HOME = testHome;
+  const { trustWorkspace } = await import("../src/workspace-trust.mjs");
+  trustWorkspace(ws, { homeDir: testHome, source: "test" });
 
   const captureScript = path.join(ws, "capture-args.mjs");
   fs.writeFileSync(

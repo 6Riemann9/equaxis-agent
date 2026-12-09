@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { _electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
+import { assertUiInvariants } from "./ui-invariants";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..", "..");
@@ -207,6 +208,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
         timeout: 15_000
       });
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 15_000 });
+      await assertUiInvariants(window, "m5-stream-reconnect");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -238,6 +240,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
         timeout: 15_000
       });
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 15_000 });
+      await assertUiInvariants(window, "m5-crash-recover");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -274,6 +277,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
         timeout: 15_000
       });
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 15_000 });
+      await assertUiInvariants(window, "m5-abort-fail-recover");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -319,6 +323,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       await expect(window.locator("main")).toContainText("ALPHA:开始", { timeout: 15_000 });
       await expect(window.locator("main")).toContainText("ALPHA:完成", { timeout: 15_000 });
       await expect(window.locator("main")).not.toContainText("BETA:完成");
+      await assertUiInvariants(window, "m5-session-isolation");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -395,6 +400,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       await expect(approvalsBar).toBeHidden({ timeout: 15_000 });
       await expect(window.locator("main")).toContainText("[mode:default]", { timeout: 15_000 });
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 15_000 });
+      await assertUiInvariants(window, "m5-approval-resume");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -454,6 +460,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
         timeout: 15_000
       });
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 15_000 });
+      await assertUiInvariants(window, "m5-restart-restore");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -483,6 +490,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       await window.getByTestId("composer-send-btn").click();
       await expect(window.getByTestId("composer-stop-btn")).toBeVisible({ timeout: 15_000 });
       expect(isPidAlive(mockPid)).toBe(true);
+      await assertUiInvariants(window, "m5-before-quit");
       expect(pageErrors).toEqual([]);
 
       const closePromise = electronApp.waitForEvent("close", { timeout: 15_000 });

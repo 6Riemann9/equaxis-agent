@@ -17,7 +17,7 @@ export function getCleanUserMessageText(text: string): string {
 }
 
 const FILE_MENTION_IN_TEXT_RE =
-  /(^|[\s(（【\[])@((?:[A-Za-z0-9_.\-/\\]*\.[A-Za-z0-9_-]+)|(?:[A-Za-z0-9_.-]+[\/\\][A-Za-z0-9_.\-/\\]*))(?=$|[\s,，。.;；:：)）】\]])/g;
+  /(^|[\s(（【[])@((?:[A-Za-z0-9_.\-/\\]*\.[A-Za-z0-9_-]+)|(?:[A-Za-z0-9_.-]+[/\\][A-Za-z0-9_.\-/\\]*))(?=$|[\s,，。.;；:：)）】\]])/g;
 
 function renderTextWithFileMentions(
   text: string,

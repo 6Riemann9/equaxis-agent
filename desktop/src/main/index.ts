@@ -103,14 +103,51 @@ const DESKTOP_CSP = [
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
   `frame-src ${MCP_SANDBOX_SCHEME}: http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*`,
-  "connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*",
+  // 允许渲染层直接请求同源与本地 loopback TTS / HTTPS 远端端点，阻止非本机明文 HTTP 与未授权协议
+  "connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* https:",
   "object-src 'none'",
-  "base-uri 'self'"
+  "base-uri 'self'",
+  "form-action 'none'",
+  "frame-ancestors 'none'"
 ].join("; ");
+
+function resolveCanonicalNearestPath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    let probe = resolved;
+    const tail: string[] = [];
+    while (true) {
+      const parent = path.dirname(probe);
+      tail.unshift(path.basename(probe));
+      if (parent === probe) break;
+      probe = parent;
+      try {
+        return path.resolve(fs.realpathSync.native(probe), ...tail);
+      } catch {
+        // catch-ok: 尚未创建的祖先目录继续向上回溯直至命中最近存在的真实父目录
+      }
+    }
+    return resolved;
+  }
+}
+
+function isPathWithinRoot(rootDir: string, targetPath: string): boolean {
+  const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+  const normTarget = process.platform === "win32" ? targetPath.toLowerCase() : targetPath;
+  const rel = path.relative(normRoot, normTarget);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
 
 function registerEquaxisProtocol(rendererDistDir: string): void {
   protocol.handle(APP_SCHEME, (request) => {
-    const reqUrl = new URL(request.url);
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(request.url);
+    } catch {
+      return new Response("Bad Request", { status: 400 });
+    }
     let rel: string;
     try {
       rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, "");
@@ -118,11 +155,10 @@ function registerEquaxisProtocol(rendererDistDir: string): void {
       return new Response("Bad Request", { status: 400 });
     }
     const rootDir = path.resolve(rendererDistDir);
+    const realRootDir = resolveCanonicalNearestPath(rootDir);
     const candidate = path.resolve(rootDir, rel || "index.html");
-    const normCandidate = process.platform === "win32" ? candidate.toLowerCase() : candidate;
-    const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
-    const inside = normCandidate === normRoot || normCandidate.startsWith(normRoot + path.sep);
-    if (!inside) {
+    const realCandidate = resolveCanonicalNearestPath(candidate);
+    if (!isPathWithinRoot(rootDir, candidate) || !isPathWithinRoot(realRootDir, realCandidate)) {
       return new Response("Forbidden", { status: 403 });
     }
 
@@ -136,6 +172,10 @@ function registerEquaxisProtocol(rendererDistDir: string): void {
     }
 
     const targetFile = candidateExists ? candidate : path.join(rootDir, "index.html");
+    const realTargetFile = resolveCanonicalNearestPath(targetFile);
+    if (!isPathWithinRoot(realRootDir, realTargetFile)) {
+      return new Response("Forbidden", { status: 403 });
+    }
     if (!fs.existsSync(targetFile)) {
       return new Response(
         "<!doctype html><html><body style='background:#0A0C10;color:#E6EDF3;font-family:sans-serif;padding:24px'><h2>Equaxis Desktop</h2><p>Renderer bundle missing. Run <code>npm --prefix desktop run build:renderer</code>.</p></body></html>",
@@ -211,6 +251,7 @@ export function registerIpcHandlers(runtime: DesktopRuntime, windowProvider: Ipc
   handleTrusted("equaxis:openExternal", async (_event, rawUrl: string) => {
     const parsed = new URL(String(rawUrl));
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error(`Blocked non-HTTP external URL: ${parsed.protocol}`);
+    if (parsed.username || parsed.password) throw new Error("Blocked external URL with embedded credentials");
     await shell.openExternal(parsed.toString());
   });
   handleTrusted("equaxis:openPath", async (_event, rawTargetPath: string) => {
@@ -220,12 +261,15 @@ export function registerIpcHandlers(runtime: DesktopRuntime, windowProvider: Ipc
     const settings = await runtime.settingsGet();
     const allowedRoots = [defaultEquaxisHomeDir(), runtime.defaultCwd, settings.cowork.artifactsDir, ...runtime.getAuthorizedWorkspaceRoots()]
       .filter(Boolean).map((r) => path.resolve(r));
-    if (!allowedRoots.some((root) => { const rel = path.relative(root, target); return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel)); })) {
+    const realTarget = resolveCanonicalNearestPath(target);
+    const realRoots = allowedRoots.map((r) => resolveCanonicalNearestPath(r));
+    // 先校验 canonical 边界再检测文件存在性，避免越界路径信息探测及 symlink/macOS /var 误拦截
+    if (!realRoots.some((realRoot) => isPathWithinRoot(realRoot, realTarget))) {
       throw new Error(`Refusing to open path outside authorized Equaxis directories: ${raw}`);
     }
-    if (!fs.existsSync(target)) throw new Error(`Target path does not exist: ${raw}`);
-    if (fs.statSync(target).isFile()) shell.showItemInFolder(target);
-    else { const openErr = await shell.openPath(target); if (openErr) throw new Error(openErr); }
+    if (!fs.existsSync(realTarget)) throw new Error(`Target path does not exist: ${raw}`);
+    if (fs.statSync(realTarget).isFile()) shell.showItemInFolder(realTarget);
+    else { const openErr = await shell.openPath(realTarget); if (openErr) throw new Error(openErr); }
   });
   handleTrusted("equaxis:systemFlashAttention", (event) => {
     const win = resolveSenderWindow(event);

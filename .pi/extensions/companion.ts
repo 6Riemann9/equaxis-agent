@@ -167,7 +167,7 @@ function credDetails(patch: Partial<{ ok: boolean; credentialId: string | null; 
   return { ok: false, credentialId: null, expiresAt: null, credentials: 0, expiring: 0, ...patch };
 }
 
-function approvalDetails(patch: Partial<{ ok: boolean; requestId: string | null; pending: number }>) {
+function approvalDetails(patch: Partial<{ ok: boolean; requestId: string | null; pending: number; blocked: boolean; cancelled: boolean; reason: string }>) {
   return { ok: false, requestId: null, pending: 0, ...patch };
 }
 
@@ -542,6 +542,23 @@ export default function companionExtension(pi: ExtensionAPI): void {
       const action = String(params.action ?? "list").toLowerCase();
       if (action === "approve" || action === "deny") {
         if (!params.requestId) return { content: [{ type: "text", text: `${action} requires requestId.` }], details: approvalDetails({ ok: false }) };
+        // 人类交互审批强校验：严禁无头子代理或自动上下文通过工具调用静默篡改审批决策队列
+        if (!ctx?.hasUI || typeof ctx?.ui?.confirm !== "function") {
+          return {
+            content: [{ type: "text", text: `Refused to ${action} ${params.requestId}: interactive human UI confirmation is required.` }],
+            details: approvalDetails({ ok: false, blocked: true, reason: "human_confirmation_required", requestId: String(params.requestId) })
+          };
+        }
+        const humanConfirmed = await ctx.ui.confirm(
+          `Companion approval: ${action}`,
+          `Confirm human decision "${action}" for request ${String(params.requestId)}?`
+        );
+        if (!humanConfirmed) {
+          return {
+            content: [{ type: "text", text: `Cancelled ${action} for ${params.requestId}.` }],
+            details: approvalDetails({ ok: false, cancelled: true, requestId: String(params.requestId) })
+          };
+        }
         writeApprovalDecision(root, traceDir, String(params.requestId), action === "approve" ? "approve" : "deny");
         return { content: [{ type: "text", text: `${action}d ${params.requestId}.` }], details: approvalDetails({ ok: true, requestId: String(params.requestId) }) };
       }

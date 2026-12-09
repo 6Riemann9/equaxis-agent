@@ -313,7 +313,9 @@ test("main/index.ts registerIpcHandlers 注册通道与 DESKTOP_RPC_METHODS 1:1 
     defaultCwd: repoRoot
   };
 
-  mainModule.registerIpcHandlers(fakeRuntime, () => null);
+  const trustedFrame = { url: "equaxis://app/index.html" };
+  let activeMainWindow = { isDestroyed: () => false, webContents: { mainFrame: trustedFrame } };
+  mainModule.registerIpcHandlers(fakeRuntime, () => activeMainWindow);
 
   const expectedChannels = new Set([
     ...DESKTOP_RPC_METHODS.map((m) => `equaxis:${m}`),
@@ -322,8 +324,7 @@ test("main/index.ts registerIpcHandlers 注册通道与 DESKTOP_RPC_METHODS 1:1 
   assert.deepEqual([...registeredHandlers.keys()].sort(), [...expectedChannels].sort());
 
   // 逐个验证可信主源 senderFrame 调用所有注册通道均可正确路由回 runtime.invokeRpc
-  const trustedFrame = { url: "equaxis://app/index.html" };
-  const trustedEvent = { senderFrame: trustedFrame };
+  const trustedEvent = { sender: activeMainWindow.webContents, senderFrame: trustedFrame };
   for (const method of DESKTOP_RPC_METHODS) {
     const handler = registeredHandlers.get(`equaxis:${method}`);
     assert.equal(typeof handler, "function");
@@ -344,6 +345,13 @@ test("main/index.ts registerIpcHandlers 注册通道与 DESKTOP_RPC_METHODS 1:1 
   ]) {
     await assert.rejects(() => fsWriteHandler(badEvent, { path: "evil.txt", content: "x" }), /Untrusted IPC sender blocked/);
   }
+
+  // 无活跃托管窗口时 Fail-Closed 拦截
+  activeMainWindow = null;
+  await assert.rejects(
+    () => fsWriteHandler(trustedEvent, { path: "evil.txt", content: "x" }),
+    /Untrusted IPC sender blocked: no active managed window/
+  );
 });
 
 test("preload/index.ts CJS 打包产物与 DESKTOP_RPC_METHODS 一致且兼容 Electron contextBridge", async (t) => {

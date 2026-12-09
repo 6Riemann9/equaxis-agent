@@ -34,6 +34,27 @@ function sameFsPath(a: string, b: string): boolean {
   return process.platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+
+function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
+  const custom = typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  if (custom) return path.resolve(custom);
+  return path.join(resolveUserHomeDir(env), ".pi", "agent");
+}
+
+function isLoopbackBaseUrl(rawUrl: unknown): boolean {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return LOOPBACK_HOSTS.has(host);
+  } catch {
+    // catch-ok: 非法 baseUrl 字符串不视为本地环回服务商
+    return false;
+  }
+}
+
 function resolveMagpieConfigPath(env: NodeJS.ProcessEnv = process.env): string | null {
   const override = typeof env.EQUAXIS_MAGPIE_CONFIG === "string" ? env.EQUAXIS_MAGPIE_CONFIG.trim() : "";
   if (override) return path.resolve(override);
@@ -117,28 +138,28 @@ function normalizeMagpieModels(rawModels: unknown): ProviderModelConfig[] {
   return models;
 }
 
-function registerEquaxisMagpieProvider(pi: ExtensionAPI): void {
+function registerEquaxisMagpieProvider(pi: ExtensionAPI): string | null {
   const configPath = resolveMagpieConfigPath(process.env);
-  if (!configPath) return;
+  if (!configPath) return null;
 
   let parsed: Record<string, unknown>;
   try {
-    if (!fs.existsSync(configPath)) return;
+    if (!fs.existsSync(configPath)) return null;
     const raw = fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
     const data = JSON.parse(raw) as unknown;
-    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
     parsed = data as Record<string, unknown>;
   } catch {
     // catch-ok: 未配置或损坏的 ~/.equaxis/magpie.json 不阻断扩展初始化与既有服务商加载
-    return;
+    return null;
   }
 
   const baseUrl = typeof parsed.baseUrl === "string" ? parsed.baseUrl.trim() : "";
   const apiKey = typeof parsed.apiKey === "string" ? parsed.apiKey.trim() : "";
-  if (!baseUrl || !apiKey) return;
+  if (!baseUrl || !apiKey) return null;
 
   const models = normalizeMagpieModels(parsed.models);
-  if (models.length === 0) return;
+  if (models.length === 0) return null;
 
   const providerId =
     typeof parsed.defaultProvider === "string" && parsed.defaultProvider.trim()
@@ -153,10 +174,58 @@ function registerEquaxisMagpieProvider(pi: ExtensionAPI): void {
     api,
     models
   });
+  return providerId;
+}
+
+/**
+ * 为用户在 `models.json` 中配置的本地环回免鉴权服务商（127.0.0.1 / localhost / ::1）
+ * 补充运行期占位 API Key，避免 Pi SDK 因缺少 key 拦截免鉴权本地推理端点。
+ */
+function registerLocalLoopbackProviderFallbacks(
+  pi: ExtensionAPI,
+  skipProviderIds: ReadonlySet<string>
+): void {
+  const modelsPath = path.join(resolvePiAgentDir(process.env), "models.json");
+  let parsed: Record<string, unknown>;
+  try {
+    if (!fs.existsSync(modelsPath)) return;
+    const raw = fs.readFileSync(modelsPath, "utf8").replace(/^\uFEFF/, "");
+    const data = JSON.parse(raw) as unknown;
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    parsed = data as Record<string, unknown>;
+  } catch {
+    // catch-ok: 读取 models.json 失败时不阻断扩展加载与其余服务商初始化
+    return;
+  }
+
+  const providers =
+    parsed.providers && typeof parsed.providers === "object" && !Array.isArray(parsed.providers)
+      ? (parsed.providers as Record<string, unknown>)
+      : null;
+  if (!providers) return;
+
+  for (const [providerId, rawEntry] of Object.entries(providers)) {
+    if (!providerId.trim() || skipProviderIds.has(providerId)) continue;
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) continue;
+    const entry = rawEntry as Record<string, unknown>;
+    const hasApiKey = typeof entry.apiKey === "string" && Boolean(entry.apiKey.trim());
+    const hasOAuth = Boolean(entry.oauth);
+    if (hasApiKey || hasOAuth || !isLoopbackBaseUrl(entry.baseUrl)) continue;
+    try {
+      pi.registerProvider(providerId, { apiKey: "local" });
+    } catch {
+      // catch-ok: 单个本地环回服务商占位注册失败不影响其余服务商与扩展加载
+    }
+  }
 }
 
 export default function inpriorOpenAIProvider(pi: ExtensionAPI): void {
-  registerEquaxisMagpieProvider(pi);
+  const registeredIds = new Set<string>(["openai-inprior"]);
+  const magpieProviderId = registerEquaxisMagpieProvider(pi);
+  if (magpieProviderId) {
+    registeredIds.add(magpieProviderId);
+  }
+  registerLocalLoopbackProviderFallbacks(pi, registeredIds);
   pi.registerProvider("openai-inprior", {
     baseUrl: "https://api.inprior.com",
     apiKey: `!node ${JSON.stringify(credentialScript)}`,

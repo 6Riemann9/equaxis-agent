@@ -136,6 +136,7 @@ export async function resolveManagedApprovalInRegistry({
   storage,
   token,
   handleSessionEvent,
+  assertWriteLock,
   rawParams = {}
 }) {
   const approvalId = sanitizeIdentifier(rawParams.approvalId ?? rawParams.id);
@@ -158,13 +159,29 @@ export async function resolveManagedApprovalInRegistry({
   const responseValue =
     typeof rawParams.responseValue === "string" ? rawParams.responseValue : undefined;
   const targetSessionId = sanitizeIdentifier(rawParams.sessionId);
+  if (targetSessionId) {
+    assertWriteLock?.(targetSessionId, rawParams);
+  }
   const candidates = targetSessionId
     ? [managedSessions.get(targetSessionId)].filter(Boolean)
     : [...managedSessions.values()];
 
+  let blockedLockErr = null;
   for (const entry of candidates) {
     syncSessionPendingApprovals(entry, storage, token);
     const hadPending = entry.pendingApprovals.has(approvalId);
+    if (!targetSessionId) {
+      if (hadPending) {
+        assertWriteLock?.(entry.sessionId, rawParams);
+      } else if (typeof assertWriteLock === "function") {
+        try {
+          assertWriteLock(entry.sessionId, rawParams);
+        } catch (err) {
+          blockedLockErr = blockedLockErr ?? err;
+          continue;
+        }
+      }
+    }
     let handled = false;
     if (typeof entry.backend?.resolveApprovalDialog === "function") {
       handled = Boolean(
@@ -200,6 +217,10 @@ export async function resolveManagedApprovalInRegistry({
         decision
       };
     }
+  }
+
+  if (blockedLockErr) {
+    throw blockedLockErr;
   }
 
   throw createHubError(`Pending approval not found: ${approvalId}`, "ENOTFOUND", {

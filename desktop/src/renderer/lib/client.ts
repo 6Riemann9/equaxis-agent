@@ -16,6 +16,15 @@ declare global {
   }
 }
 
+function encodeBase64UrlUtf8(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
 function readBridgeToken(): string {
   if (typeof window !== "undefined" && typeof window.__EQUAXIS_BRIDGE_TOKEN__ === "string") {
     const winToken = window.__EQUAXIS_BRIDGE_TOKEN__.trim();
@@ -190,11 +199,13 @@ class WebSocketEventBus {
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const token = readBridgeToken();
-    const tokenQuery = token ? `?token=${encodeURIComponent(token)}` : "";
-    const wsUrl = `${proto}//${window.location.host}/ws${tokenQuery}`;
+    const wsUrl = `${proto}//${window.location.host}/ws`;
+    const protocols = token
+      ? ["equaxis.v1", `equaxis.auth.${encodeBase64UrlUtf8(token)}`]
+      : undefined;
 
     try {
-      const socket = new WebSocket(wsUrl);
+      const socket = protocols ? new WebSocket(wsUrl, protocols) : new WebSocket(wsUrl);
       this.ws = socket;
 
       socket.onopen = () => {
@@ -544,7 +555,28 @@ export function createHttpBridgeClient(): EquaxisDesktopApi {
       return typeof legacyPath === "string" && legacyPath.trim() ? legacyPath.trim() : null;
     },
     systemFlashAttention: async () => {},
-    registerMcpSandboxDoc: undefined
+    registerMcpSandboxDoc: async (html: string) => {
+      const token = readBridgeToken();
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json"
+      };
+      if (token) {
+        headers["X-Equaxis-Token"] = token;
+      }
+      const res = await fetch("/api/mcp-sandbox-doc", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ html })
+      });
+      if (!res.ok) {
+        throw new RpcHttpError(`HTTP POST /api/mcp-sandbox-doc failed (${res.status})`, res.status);
+      }
+      const data = (await res.json()) as { ok: boolean; url?: string; error?: string };
+      if (!data.ok || !data.url) {
+        throw new Error(data.error || "Failed to register MCP sandbox document");
+      }
+      return data.url;
+    }
   };
 }
 

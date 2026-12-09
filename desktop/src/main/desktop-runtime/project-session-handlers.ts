@@ -140,13 +140,17 @@ export async function projectsRemoveOperation(
 ): Promise<RegisteredProjectItem[]> {
   const { removedPaths } = removeProjectsFromRegistry(params ?? {}, ctx.projectsFile);
   if (removedPaths.length > 0) {
-    const removedKeys = new Set(
-      removedPaths.map((p) => normalizePathForCompare(path.resolve(p)))
-    );
-    const recent = ctx.workspaceAuth.recentWorkspaces;
-    for (let i = recent.length - 1; i >= 0; i -= 1) {
-      if (removedKeys.has(normalizePathForCompare(recent[i]))) {
-        recent.splice(i, 1);
+    if (typeof ctx.workspaceAuth.revokeProjectAuthorizations === "function") {
+      ctx.workspaceAuth.revokeProjectAuthorizations(removedPaths);
+    } else {
+      const removedKeys = new Set(
+        removedPaths.map((p) => normalizePathForCompare(path.resolve(p)))
+      );
+      const recent = ctx.workspaceAuth.recentWorkspaces;
+      for (let i = recent.length - 1; i >= 0; i -= 1) {
+        if (removedKeys.has(normalizePathForCompare(recent[i]))) {
+          recent.splice(i, 1);
+        }
       }
     }
   }

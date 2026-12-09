@@ -210,23 +210,104 @@ export function sanitizeBrowserConfig(raw = {}, base = DEFAULT_BROWSER_CONFIG) {
   };
 }
 
+function normalizePathKey(targetPath) {
+  const resolved = path.resolve(String(targetPath ?? ""));
+  const root = path.parse(resolved).root;
+  const trimmed = resolved.length > root.length ? resolved.replace(/[\\/]+$/, "") : resolved;
+  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
+function resolveCanonicalOrAbs(targetPath) {
+  const resolved = path.resolve(String(targetPath ?? ""));
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    // catch-ok: 目标目录尚不存在时向上回溯最近存在祖先的真实路径，防 symlink 穿透
+    let probe = resolved;
+    const suffix = [];
+    while (true) {
+      const parent = path.dirname(probe);
+      suffix.unshift(path.basename(probe));
+      if (parent === probe) break;
+      probe = parent;
+      try {
+        const realParent = fs.realpathSync.native(probe);
+        return path.resolve(realParent, ...suffix);
+      } catch {
+        // catch-ok: 继续回溯上层祖先直至找到已存在目录
+      }
+    }
+    return resolved;
+  }
+}
+
+function isInsideStrictRoot(parentDir, childDir) {
+  const rel = path.relative(normalizePathKey(parentDir), normalizePathKey(childDir));
+  return Boolean(rel) && rel !== "." && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 /**
- * 清理托管浏览器的用户数据目录（拒绝根目录与主目录，保护宿主机文件系统）。
+ * 清理托管浏览器的用户数据目录（跨平台大小写折叠与 realpath 校验，拒绝根目录、主目录、symlink 及受管范围外目录）。
  */
 export async function clearManagedBrowserProfile(profileDir, options = {}) {
-  const target = path.resolve(String(profileDir ?? "").trim());
-  const homeDir = path.resolve(os.homedir());
-  const rootDir = path.parse(target).root;
-  if (!target || target === rootDir || target === homeDir) {
+  const raw = String(profileDir ?? "").trim();
+  if (!raw || raw.includes("\0")) {
     throw new Error(`Refusing to clear unsafe browser profile path: ${profileDir}`);
   }
-  if (options.allowedParentDir) {
-    const parent = path.resolve(options.allowedParentDir);
-    const rel = path.relative(parent, target);
-    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-      throw new Error(`Browser profile path must be inside ${parent}: ${target}`);
+  const target = path.resolve(raw);
+  const canonicalTarget = resolveCanonicalOrAbs(target);
+  const targetKey = normalizePathKey(target);
+  const canonicalKey = normalizePathKey(canonicalTarget);
+
+  const homeDir = path.resolve(os.homedir());
+  const canonicalHome = resolveCanonicalOrAbs(homeDir);
+  const rootDir = path.parse(target).root;
+  const canonicalRoot = path.parse(canonicalTarget).root;
+
+  if (
+    targetKey === normalizePathKey(rootDir) ||
+    canonicalKey === normalizePathKey(canonicalRoot) ||
+    targetKey === normalizePathKey(homeDir) ||
+    canonicalKey === normalizePathKey(canonicalHome) ||
+    path.dirname(canonicalTarget) === canonicalTarget
+  ) {
+    throw new Error(`Refusing to clear unsafe browser profile path: ${profileDir}`);
+  }
+
+  try {
+    if (fs.lstatSync(target).isSymbolicLink()) {
+      throw new Error(`Refusing to clear symbolic link or junction browser profile path: ${profileDir}`);
+    }
+  } catch (err) {
+    if (err && typeof err === "object" && err.code === "ENOENT") {
+      // catch-ok: 目标目录尚不存在时无需检测符号链接
+    } else {
+      throw err;
     }
   }
+
+  const allowedExactDirs = Array.isArray(options.allowedDirs)
+    ? options.allowedDirs.filter(Boolean).map((d) => normalizePathKey(resolveCanonicalOrAbs(d)))
+    : [];
+  const allowedParentsRaw = [
+    ...(options.allowedParentDir ? [options.allowedParentDir] : []),
+    ...(Array.isArray(options.allowedParentDirs) ? options.allowedParentDirs : [])
+  ].filter(Boolean);
+  const matchesExactAllowed = allowedExactDirs.includes(canonicalKey);
+  if (!matchesExactAllowed) {
+    if (allowedParentsRaw.length > 0) {
+      const parentCanonicals = allowedParentsRaw.map((p) => resolveCanonicalOrAbs(p));
+      const insideAnyParent = parentCanonicals.some((parentCanonical) =>
+        isInsideStrictRoot(parentCanonical, canonicalTarget)
+      );
+      if (!insideAnyParent) {
+        throw new Error(`Browser profile path must be inside ${parentCanonicals[0]}: ${target}`);
+      }
+    } else if (allowedExactDirs.length > 0) {
+      throw new Error(`Browser profile path is outside managed Equaxis profile directories: ${target}`);
+    }
+  }
+
   if (fs.existsSync(target)) {
     fs.rmSync(target, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 });
   }

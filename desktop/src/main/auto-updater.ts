@@ -274,9 +274,9 @@ export class EquaxisAutoUpdater {
     this.status = "downloading";
     this.lastError = null;
     try {
-      let finalBytes: Buffer;
-      let sha256Hex: string;
-      let sha512Base64: string;
+      let finalBytes: Buffer | null = null;
+      let sha256Hex = "";
+      let sha512Base64 = "";
       let differentialUsed = false;
       let reusedBytes = 0;
       let downloadedBytes = 0;
@@ -292,32 +292,51 @@ export class EquaxisAutoUpdater {
         Boolean(checkResult.blockmapUrl);
 
       if (canAttemptDelta && options.baseFilePath && checkResult.blockmapUrl) {
-        const blockmapRes = await fetchTrustedResource(checkResult.blockmapUrl, {
-          ...trustedOrigin,
-          maxBytes: MAX_BLOCKMAP_COMPRESSED_BYTES,
-          fetchImpl: this.fetchImpl,
-          resolveHostImpl: this.resolveHostImpl
-        });
-        const blockmap = parseBlockmap(blockmapRes.bytes);
-        const baseBytes = fs.readFileSync(options.baseFilePath);
-        const delta = await applyDifferentialUpdate({
-          baseBytes,
-          blockmapEntry: blockmap.files[0],
-          artifactUrl: checkResult.artifactUrl,
-          expectedSha256Hex: checkResult.expectedSha256Hex,
-          expectedSha512Base64: checkResult.expectedSha512Base64,
-          expectedSize: checkResult.artifact.size,
-          trustedOrigin,
-          fetchImpl: this.fetchImpl,
-          resolveHostImpl: this.resolveHostImpl
-        });
-        finalBytes = delta.bytes;
-        sha256Hex = delta.sha256Hex;
-        sha512Base64 = delta.sha512Base64;
-        differentialUsed = true;
-        reusedBytes = delta.plan.reusedBytes;
-        downloadedBytes = delta.plan.downloadBytes;
-      } else {
+        try {
+          const blockmapRes = await fetchTrustedResource(checkResult.blockmapUrl, {
+            ...trustedOrigin,
+            maxBytes: MAX_BLOCKMAP_COMPRESSED_BYTES,
+            fetchImpl: this.fetchImpl,
+            resolveHostImpl: this.resolveHostImpl
+          });
+          const blockmap = parseBlockmap(blockmapRes.bytes);
+          const baseBytes = fs.readFileSync(options.baseFilePath);
+          const delta = await applyDifferentialUpdate({
+            baseBytes,
+            blockmapEntry: blockmap.files[0],
+            artifactUrl: checkResult.artifactUrl,
+            expectedSha256Hex: checkResult.expectedSha256Hex,
+            expectedSha512Base64: checkResult.expectedSha512Base64,
+            expectedSize: checkResult.artifact.size,
+            trustedOrigin,
+            fetchImpl: this.fetchImpl,
+            resolveHostImpl: this.resolveHostImpl
+          });
+          finalBytes = delta.bytes;
+          sha256Hex = delta.sha256Hex;
+          sha512Base64 = delta.sha512Base64;
+          differentialUsed = true;
+          reusedBytes = delta.plan.reusedBytes;
+          downloadedBytes = delta.plan.downloadBytes;
+        } catch (deltaErr) {
+          if (
+            deltaErr instanceof AutoUpdaterError &&
+            (deltaErr.code === "ERR_UNTRUSTED_ORIGIN" ||
+              deltaErr.code === "ERR_SIGNATURE_MISMATCH" ||
+              deltaErr.code === "ERR_DELTA_BLOCK_MISMATCH" ||
+              deltaErr.code === "ERR_CHECKSUM_MISMATCH")
+          ) {
+            throw deltaErr;
+          }
+          console.warn(
+            `[auto-updater] 增量更新失败，自动回落全量下载: ${
+              deltaErr instanceof Error ? deltaErr.message : String(deltaErr)
+            }`
+          );
+        }
+      }
+
+      if (finalBytes === null) {
         const fullRes = await fetchTrustedResource(checkResult.artifactUrl, {
           ...trustedOrigin,
           fetchImpl: this.fetchImpl,

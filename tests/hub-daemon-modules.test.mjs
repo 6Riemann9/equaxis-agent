@@ -39,7 +39,8 @@ import {
   pickSelectOptionForDecision,
   sendPromptRpcWithAutoSteer,
   summarizeToolArgs,
-  syncPermissionModeViaRpc
+  syncPermissionModeViaRpc,
+  validateSafePiRpcSpawnArgs
 } from "../src/hub-daemon/rpc-helpers.mjs";
 import {
   DEFAULT_HUB_HOST,
@@ -97,6 +98,18 @@ function makeFilesLayout(stateDir) {
     tokenFile: path.join(stateDir, "hub.token"),
     logFile: path.join(stateDir, "hub.log")
   };
+}
+
+async function waitForCondition(predicate, timeoutMs = 2000, intervalMs = 10) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const val = predicate();
+    if (val) return val;
+    if (Date.now() >= deadline) {
+      throw new Error(`waitForCondition timed out after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
 }
 
 function createFakeChildProcess(onRpcCommand, pid = 999998) {
@@ -238,7 +251,12 @@ test("security-utils 环回校验、头部防御、PID、脱敏与原子写读",
   assert.equal(isLoopbackHost("0.0.0.0"), false);
   assert.equal(isLoopbackHostHeader("127.0.0.1:30143"), true);
   assert.equal(isLoopbackHostHeader("evil.com"), false);
-  assert.equal(isLoopbackOriginAllowed("http://localhost:5173", "same-origin"), true);
+  assert.equal(isLoopbackOriginAllowed("http://localhost:5173", "same-origin"), false);
+  assert.equal(
+    isLoopbackOriginAllowed("http://localhost:5173", "same-origin", { allowDevOrigin: true }),
+    true
+  );
+  assert.equal(isLoopbackOriginAllowed("", "same-site"), false);
   assert.equal(isLoopbackOriginAllowed("https://evil.com", "same-origin"), false);
   assert.equal(isLoopbackOriginAllowed("", "cross-site"), false);
   assert.equal(isLoopbackOriginAllowed("null", "same-origin"), false);
@@ -259,6 +277,21 @@ test("security-utils 环回校验、头部防御、PID、脱敏与原子写读",
   assert.equal(
     validateNonLoopbackRequestHeaders({ host: "10.0.0.5:30143", origin: "null" }).ok,
     false
+  );
+  assert.equal(
+    validateNonLoopbackRequestHeaders({ host: "10.0.0.5:30143", origin: "https://evil.example" }).ok,
+    false
+  );
+  assert.equal(
+    validateNonLoopbackRequestHeaders({ host: "10.0.0.5:30143", origin: "http://10.0.0.5:30143" }).ok,
+    true
+  );
+  assert.equal(
+    validateNonLoopbackRequestHeaders(
+      { host: "10.0.0.5:30143", origin: "https://console.example.com" },
+      { allowedOrigins: ["https://console.example.com"] }
+    ).ok,
+    true
   );
 
   if (process.platform === "win32") {
@@ -655,7 +688,7 @@ test("pi-rpc-backend 模拟子进程事件流、RPC 往返、扩展通知与审�
 
   const pr = await backend.prompt({ message: "hi" });
   assert.equal(pr.disposition, "started");
-  await new Promise((r) => setTimeout(r, 40));
+  await waitForCondition(() => events.some((e) => e.type === "agent_end"));
   assert.equal(events.some((e) => e.type === "message_start"), true);
   assert.equal(events.some((e) => e.type === "text_delta" && e.delta === "ans"), true);
   assert.equal(events.some((e) => e.type === "thinking_delta" && e.delta === "ponder"), true);
@@ -692,7 +725,7 @@ test("pi-rpc-backend 模拟子进程事件流、RPC 往返、扩展通知与审�
       options: ["Allow once", "Allow for session", "Deny"]
     })}\n`
   );
-  await new Promise((r) => setTimeout(r, 30));
+  await waitForCondition(() => backend.getPendingApprovals().length === 1);
   assert.equal(backend.getPendingApprovals().length, 1);
   assert.equal(backend.resolveApprovalDialog("ap-dlg-1", "approve"), true);
   assert.equal(backend.getPendingApprovals().length, 0);
@@ -706,7 +739,7 @@ test("pi-rpc-backend 模拟子进程事件流、RPC 往返、扩展通知与审�
       message: "Write file"
     })}\n`
   );
-  await new Promise((r) => setTimeout(r, 30));
+  await waitForCondition(() => backend.getPendingApprovals().length === 1);
   assert.equal(backend.resolveApprovalDialog("dlg-2", "deny"), true);
 
   const compactRes = await backend.compact("keep concise");
@@ -1100,7 +1133,7 @@ test("control-plane 与 daemon-lifecycle 真实本地 HTTP 控制面与生命周
       } else {
         fs.appendFileSync(files.logFile, "fatal startup err\n", "utf8");
       }
-      setTimeout(() => ch.emit("exit", 1, null), 10);
+      queueMicrotask(() => ch.emit("exit", 1, null));
       return ch;
     },
     storage,
@@ -1225,7 +1258,9 @@ test("hub pi-rpc-backend 在 auto/plan 模式下放行 ask_user 选项卡片、�
         options: ["{name} 单花括号 (Recommended)\n与 i18n 一致", "{{name}} 双花括号\nMustache 风格"]
       })}\n`
     );
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForCondition(() =>
+      events.some((ev) => ev.type === "approval_requested" && ev.approval?.id === `ask-req-${mode}`)
+    );
 
     // auto 和 plan 模式下绝不能自动选第 1 项或拦截 cancelled
     const autoUiResponses = stdinCommands.filter((c) => c.type === "extension_ui_response");
@@ -1287,7 +1322,9 @@ test("hub pi-rpc-backend 在 auto/plan 模式下放行 ask_user 选项卡片、�
         options: [".claude/skills/", ".agents/skills/"]
       })}\n`
     );
-    await new Promise((r) => setTimeout(r, 20));
+    await waitForCondition(() =>
+      backend.getPendingApprovals().some((a) => a.id === `ask-custom-${mode}`)
+    );
     assert.equal(
       backend.resolveApprovalDialog(`ask-custom-${mode}`, "approve", "放到 src/templates/"),
       true
@@ -1339,7 +1376,9 @@ test("hub pi-rpc-backend 在 auto/plan 模式下放行 ask_user 选项卡片、�
         isError: false
       })}\n`
     );
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForCondition(() =>
+      events.some((e) => e.type === "tool_end" && e.toolId === `tc-edit-${mode}`)
+    );
 
     const askStart = events.find((e) => e.type === "tool_start" && e.tool?.id === `tc-ask-${mode}`);
     const askEnd = events.find((e) => e.type === "tool_end" && e.toolId === `tc-ask-${mode}`);
@@ -1440,7 +1479,11 @@ test("[P0-02] allowAutoApprove blocks high/blocked risks in auto mode and un-san
     })}\n`
   );
 
-  await new Promise((r) => setTimeout(r, 30));
+  await waitForCondition(
+    () =>
+      events.filter((e) => e.type === "approval_requested").length >= 2 &&
+      stdinCommands.some((c) => c.type === "extension_ui_response" && c.id === "dlg-med-1")
+  );
 
   const autoResponses = stdinCommands.filter((c) => c.type === "extension_ui_response");
   assert.deepEqual(
@@ -1565,8 +1608,20 @@ test("[P0-07] Hub Daemon isolates staged approvals from ask_user dialogs and pur
       statusText: encodeStructuredApprovalStatus(resolvedEv)
     })}\n`
   );
+  // 通过同流后续 notify 探针确保未消费 staged approval 的 setStatus 已被同步处理完毕
+  activeChild.stdout.write(
+    `${JSON.stringify({
+      type: "extension_ui_request",
+      id: "n-sync-res-1",
+      method: "notify",
+      notifyType: "info",
+      message: "__staged_cleared_sync__"
+    })}\n`
+  );
 
-  await new Promise((r) => setTimeout(r, 40));
+  await waitForCondition(() =>
+    events.some((e) => e.type === "system_notice" && e.message === "__staged_cleared_sync__")
+  );
 
   const autoCancelled = stdinCommands.filter((c) => c.type === "extension_ui_response");
   assert.equal(autoCancelled.length, 0, "plan mode must never cancel ask_user even when approvals are staged");
@@ -1588,7 +1643,9 @@ test("[P0-07] Hub Daemon isolates staged approvals from ask_user dialogs and pur
       message: "Continue?"
     })}\n`
   );
-  await new Promise((r) => setTimeout(r, 30));
+  await waitForCondition(() =>
+    events.some((e) => e.type === "approval_requested" && e.approval?.id === "req-after-resolve")
+  );
 
   const blockedNotices = events.filter(
     (e) => e.type === "system_notice" && e.message.includes("Blocked interactive approval")
@@ -1602,4 +1659,96 @@ test("[P0-07] Hub Daemon isolates staged approvals from ask_user dialogs and pur
   assert.equal(afterResolveItem?.summary, "Continue?");
 
   await backend.stop();
+});
+
+test("Stage 1 回归: validateSafePiRpcSpawnArgs 放行 --tools -bash 减法语法且 revokeManagedApprovalRule 精确匹配 id 与 cwd", async (t) => {
+  assert.deepEqual(validateSafePiRpcSpawnArgs(["--tools", "-bash"]), ["--tools", "-bash"]);
+  assert.deepEqual(validateSafePiRpcSpawnArgs(["--tools=-bash,+grep"]), ["--tools", "-bash,+grep"]);
+  assert.throws(() => validateSafePiRpcSpawnArgs(["--tools", "--extension"]), /Invalid value/);
+  assert.throws(() => validateSafePiRpcSpawnArgs(["--model", "-bad"]), /Invalid value/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-hub-revoke-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const cwdA = path.join(tmpDir, "proj-a");
+  const cwdB = path.join(tmpDir, "proj-b");
+  fs.mkdirSync(cwdA, { recursive: true });
+  fs.mkdirSync(cwdB, { recursive: true });
+
+  const makeRuleBackend = (rules) => ({
+    kind: "pi_rpc",
+    isAlive: () => true,
+    isRunning: () => false,
+    start: async () => {},
+    stop: async () => {},
+    onEvent: () => () => {},
+    onExit: () => () => {},
+    getPendingApprovals: () => [],
+    listSessionApprovalRules: () => rules.map((r) => ({ ...r })),
+    revokeSessionApprovalRule: async (target) => {
+      if (!target || target === "*") {
+        const removed = rules.length;
+        rules.length = 0;
+        return removed;
+      }
+      let removed = 0;
+      for (let i = rules.length - 1; i >= 0; i -= 1) {
+        if (rules[i].id === target || rules[i].signature === target) {
+          rules.splice(i, 1);
+          removed += 1;
+        }
+      }
+      return removed;
+    }
+  });
+
+  const rulesA = [
+    { id: "sar_1_a", signature: "bash:npm test", summary: "npm test", toolName: "bash" },
+    { id: "sar_2_a", signature: "edit:src/*", summary: "edit src", toolName: "edit" }
+  ];
+  const rulesB = [
+    { id: "sar_1_b", signature: "bash:cargo test", summary: "cargo test", toolName: "bash" }
+  ];
+
+  const storage = createHubStorage({
+    stateDir: tmpDir,
+    files: makeFilesLayout(tmpDir),
+    platform: process.platform,
+    effectiveHost: "127.0.0.1",
+    parsedPort: 0,
+    maxLogBytes: 4096,
+    maxLogFiles: 1
+  });
+  const token = storage.ensureToken();
+  const eventBuffer = createManagedEventBuffer(64, () => token);
+  const registry = createManagedSessionRegistry({
+    platform: process.platform,
+    isSandboxed: () => true,
+    storage,
+    token,
+    eventBuffer,
+    runtimeState: { activeClients: [], detachedSessions: [] },
+    sessionBackendFactory: (opts) => (opts.sessionId === "s-a" ? makeRuleBackend(rulesA) : makeRuleBackend(rulesB))
+  });
+
+  await registry.ensureManagedSession({ sessionId: "s-a", cwd: cwdA, cliPath: "fake.mjs" });
+  await registry.ensureManagedSession({ sessionId: "s-b", cwd: cwdB, cliPath: "fake.mjs" });
+
+  // 1) 通过 id 精确吊销单条规则，不得清空同会话另一条或跨会话规则
+  const rSingle = await registry.revokeManagedApprovalRule({ sessionId: "s-a", id: "sar_1_a" });
+  assert.equal(rSingle.removed, 1);
+  assert.deepEqual(rulesA.map((r) => r.id), ["sar_2_a"]);
+  assert.deepEqual(rulesB.map((r) => r.id), ["sar_1_b"]);
+
+  // 2) 不传 sessionId 但传 cwd 与 id，仅吊销匹配 cwd 的会话规则
+  const rByCwd = await registry.revokeManagedApprovalRule({ cwd: cwdA, id: "sar_2_a" });
+  assert.equal(rByCwd.removed, 1);
+  assert.equal(rulesA.length, 0);
+  assert.equal(rulesB.length, 1, "其他 cwd 会话规则不得误清空");
+
+  // 3) 显式传入空白规则 ID 必须报错 400 EINVAL，绝不可退化为全量清空
+  await assert.rejects(
+    () => registry.revokeManagedApprovalRule({ sessionId: "s-b", id: "   " }),
+    (err) => err?.code === "EINVAL"
+  );
+  assert.equal(rulesB.length, 1);
 });

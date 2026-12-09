@@ -233,3 +233,49 @@ test("arch-deps gate catches undeclared subpaths, peripheral relative bypasses, 
     false
   );
 });
+
+test("path-safety blocks case-insensitive verbatim UNC, control chars, and dotdot intermediate symlinks", (t) => {
+  assert.throws(
+    () => assertSafePathSegments("\\\\?\\unc\\server\\share\\file.txt", { rejectUnc: true }),
+    /UNC path rejected/
+  );
+  assert.throws(
+    () => assertSafePathSegments("\\\\?\\C:relative.txt"),
+    /drive-relative path rejected/
+  );
+  assert.throws(
+    () => assertSafePathSegments("sub/bad\tname.txt"),
+    /control character rejected/
+  );
+
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-proto-dotdot-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const ws = path.join(base, "ws");
+  const outside = path.join(base, "outside");
+  const realSub = path.join(ws, "sub");
+  fs.mkdirSync(realSub, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(ws, "app.txt"), "ok\n", "utf8");
+
+  const escapeLink = path.join(ws, "escape-link");
+  fs.symlinkSync(outside, escapeLink, process.platform === "win32" ? "junction" : "dir");
+
+  // 即使词法上 escape-link/.. 可抵消为 ws/app.txt，也必须在到达 .. 前核验出界 symlink 并拦截
+  assert.throws(
+    () => assertPathInsideBase("escape-link/../app.txt", ws),
+    /Symlink escapes sandbox root/
+  );
+  assert.throws(
+    () => resolveSafeRealPath("escape-link/../app.txt", ws),
+    /Symlink escapes sandbox root/
+  );
+
+  // 普通真实目录里的 sub/../app.txt 与指向内部的合法 symlink 均正常放行
+  const okNormal = assertPathInsideBase("sub/../app.txt", ws);
+  assert.equal(okNormal.relPath, "app.txt");
+
+  const internalLink = path.join(ws, "internal-link");
+  fs.symlinkSync(realSub, internalLink, process.platform === "win32" ? "junction" : "dir");
+  const okInternal = assertPathInsideBase("internal-link/../app.txt", ws);
+  assert.equal(okInternal.relPath, "app.txt");
+});

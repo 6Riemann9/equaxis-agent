@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -83,7 +84,13 @@ export function parseStructuredStatusApproval(statusText) {
       isEscalation: canonical.isEscalation,
       toolName: canonical.toolName,
       summary: canonical.summary,
-      risk: canonical.risk
+      risk: canonical.risk,
+      ...(canonical.sessionSignature ? { sessionSignature: canonical.sessionSignature } : {}),
+      ...(canonical.ruleId ? { ruleId: canonical.ruleId } : {}),
+      ...(canonical.allowHint ? { allowHint: canonical.allowHint } : {}),
+      ...(canonical.rememberForSession !== undefined
+        ? { rememberForSession: canonical.rememberForSession }
+        : {})
     };
   }
   const jsonPart = trimmed.startsWith("equaxis.event:v1:")
@@ -109,7 +116,17 @@ export function parseStructuredStatusApproval(statusText) {
       risk:
         rawRisk === "high" || rawRisk === "medium" || rawRisk === "low" || rawRisk === "blocked"
           ? rawRisk
-          : undefined
+          : undefined,
+      ...(typeof parsed.sessionSignature === "string" && parsed.sessionSignature
+        ? { sessionSignature: parsed.sessionSignature }
+        : {}),
+      ...(typeof parsed.ruleId === "string" && parsed.ruleId ? { ruleId: parsed.ruleId } : {}),
+      ...(typeof parsed.allowHint === "string" && parsed.allowHint
+        ? { allowHint: parsed.allowHint }
+        : {}),
+      ...(typeof parsed.rememberForSession === "boolean"
+        ? { rememberForSession: parsed.rememberForSession }
+        : {})
     };
   } catch {
     return null;
@@ -369,12 +386,45 @@ export function resolveTimeoutSetting(explicitValue, envVarName, fallbackMs) {
 export function buildPiRpcChildEnv(startOpts = {}, permissionMode = "default") {
   const executionEnv = startOpts.executionEnv ?? "local";
   const childEnv = {
-    ...process.env,
-    ...(startOpts.env && typeof startOpts.env === "object" ? startOpts.env : {}),
-    ELECTRON_RUN_AS_NODE: "1",
-    EQUAXIS_DESKTOP_PERMISSION_MODE: permissionMode,
-    EQUAXIS_DESKTOP_EXECUTION_ENV: executionEnv
+    ...process.env
   };
+  if (Array.isArray(startOpts.unsetEnv)) {
+    const unsetUpper = new Set(
+      startOpts.unsetEnv
+        .map((k) => (typeof k === "string" ? k.trim().toUpperCase() : ""))
+        .filter(Boolean)
+    );
+    if (unsetUpper.size > 0) {
+      for (const existingKey of Object.keys(childEnv)) {
+        if (unsetUpper.has(existingKey.toUpperCase())) {
+          delete childEnv[existingKey];
+        }
+      }
+    }
+  }
+  if (executionEnv !== "ssh") {
+    for (const existingKey of Object.keys(childEnv)) {
+      if (existingKey.toUpperCase() === "EQUAXIS_DESKTOP_SSH_HOST") {
+        delete childEnv[existingKey];
+      }
+    }
+  }
+  if (startOpts.env && typeof startOpts.env === "object") {
+    for (const [k, v] of Object.entries(startOpts.env)) {
+      if (typeof v === "string") {
+        childEnv[k] = v;
+      } else if (v === undefined) {
+        for (const existingKey of Object.keys(childEnv)) {
+          if (existingKey.toUpperCase() === k.toUpperCase()) {
+            delete childEnv[existingKey];
+          }
+        }
+      }
+    }
+  }
+  childEnv.ELECTRON_RUN_AS_NODE = "1";
+  childEnv.EQUAXIS_DESKTOP_PERMISSION_MODE = permissionMode;
+  childEnv.EQUAXIS_DESKTOP_EXECUTION_ENV = executionEnv;
   if (executionEnv === "ssh" && startOpts.sshHost) {
     childEnv.EQUAXIS_DESKTOP_SSH_HOST = startOpts.sshHost;
   }
@@ -388,7 +438,8 @@ export async function waitForPiRpcReady({
   sendRpc,
   getEarlyExitError,
   getStderr = () => "",
-  timeoutMs = 15_000
+  timeoutMs = 15_000,
+  activeToken = ""
 } = {}) {
   const early = getEarlyExitError?.();
   if (early) throw early;
@@ -400,10 +451,10 @@ export async function waitForPiRpcReady({
     const earlyAfter = getEarlyExitError?.();
     if (earlyAfter) throw earlyAfter;
     const rawMsg = err instanceof Error ? err.message : String(err);
-    const stderrSummary = sanitizeDiagnosticSummary(getStderr(), { maxLength: 240 });
+    const stderrSummary = sanitizeDiagnosticSummary(getStderr(), { maxLength: 240, activeToken });
     const suffix = stderrSummary ? ` (stderr: ${stderrSummary})` : "";
     throw createHubError(
-      `Pi RPC readiness handshake failed after ${timeoutMs}ms: ${sanitizeDiagnosticSummary(rawMsg, { maxLength: 200 })}${suffix}`,
+      `Pi RPC readiness handshake failed after ${timeoutMs}ms: ${sanitizeDiagnosticSummary(rawMsg, { maxLength: 200, activeToken })}${suffix}`,
       /timed?\s*out/i.test(rawMsg) ? "ETIMEOUT" : "ERPCREADY",
       { statusCode: /timed?\s*out/i.test(rawMsg) ? 504 : 500 }
     );
@@ -414,7 +465,7 @@ export async function waitForPiRpcReady({
 
   if (!resp || resp.success === false) {
     throw createHubError(
-      `Pi RPC get_state readiness probe failed: ${sanitizeDiagnosticSummary(resp?.error || "unknown error")}`,
+      `Pi RPC get_state readiness probe failed: ${sanitizeDiagnosticSummary(resp?.error || "unknown error", { activeToken })}`,
       "ESWARMSPAWN",
       { statusCode: 500 }
     );
@@ -433,7 +484,8 @@ export async function syncInitialModelAndThinking({
   onMatchedModel = () => {},
   onMatchedThinking = () => {},
   emit,
-  sessionId
+  sessionId,
+  activeToken = ""
 }) {
   if (startOpts.model?.provider && startOpts.model?.modelId) {
     const targetProvider = String(startOpts.model.provider);
@@ -448,7 +500,7 @@ export async function syncInitialModelAndThinking({
         await setModel(targetProvider, targetModelId);
       } catch (err) {
         const rawReason = err instanceof Error ? err.message : String(err);
-        const reason = sanitizeDiagnosticSummary(rawReason) || rawReason;
+        const reason = sanitizeDiagnosticSummary(rawReason, { activeToken }) || rawReason;
         console.warn("[hub-daemon] initial setModel skipped:", reason);
         emit({
           sessionId,
@@ -469,7 +521,7 @@ export async function syncInitialModelAndThinking({
         await setThinkingLevel(targetThinking);
       } catch (err) {
         const rawReason = err instanceof Error ? err.message : String(err);
-        const reason = sanitizeDiagnosticSummary(rawReason) || rawReason;
+        const reason = sanitizeDiagnosticSummary(rawReason, { activeToken }) || rawReason;
         console.warn("[hub-daemon] initial setThinkingLevel skipped:", reason);
         emit({
           sessionId,
@@ -558,6 +610,70 @@ export function createStreamStallWatchdog({
   };
 }
 
+const ALLOWED_VALUE_SPAWN_FLAGS = new Set(["--provider", "--model", "--thinking", "--tools"]);
+
+/**
+ * 校验并规范化外部传入的子进程 `args` 参数列表，严禁注入 `--profile` / `--extension` / `-e` / `--no-extensions` 等提权或旁路参数。
+ */
+export function validateSafePiRpcSpawnArgs(rawArgs) {
+  if (rawArgs === undefined || rawArgs === null) return [];
+  if (!Array.isArray(rawArgs)) {
+    throw createHubError("Invalid spawn args: must be an array", "EINVAL", { statusCode: 400 });
+  }
+  const safe = [];
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    if (typeof rawArgs[i] !== "string") {
+      throw createHubError("Invalid spawn args: every argument must be a string", "EINVAL", {
+        statusCode: 400
+      });
+    }
+    const token = rawArgs[i].trim();
+    if (!token || /[\u0000-\u001f\u007f]/.test(token) || token.length > 256) {
+      throw createHubError("Invalid spawn args: control characters or oversized argument rejected", "EINVAL", {
+        statusCode: 400
+      });
+    }
+    if (token === "--no-banner") {
+      safe.push(token);
+      continue;
+    }
+    const eqIdx = token.indexOf("=");
+    const flagName = eqIdx !== -1 ? token.slice(0, eqIdx) : token;
+    if (!ALLOWED_VALUE_SPAWN_FLAGS.has(flagName)) {
+      throw createHubError(`Disallowed spawn argument "${flagName}"`, "EINVAL", { statusCode: 400 });
+    }
+    let flagVal;
+    if (eqIdx !== -1) {
+      flagVal = token.slice(eqIdx + 1);
+    } else {
+      i += 1;
+      if (i >= rawArgs.length || typeof rawArgs[i] !== "string") {
+        throw createHubError(`Missing value for spawn argument "${flagName}"`, "EINVAL", {
+          statusCode: 400
+        });
+      }
+      flagVal = rawArgs[i].trim();
+    }
+    if (!flagVal || flagVal.length > 256 || /[\u0000-\u001f\u007f]/.test(flagVal)) {
+      throw createHubError(`Invalid value for spawn argument "${flagName}"`, "EINVAL", {
+        statusCode: 400
+      });
+    }
+    if (flagName === "--tools") {
+      // Pi CLI 支持 --tools -bash 增量减法语法，允许单 '-' 工具条目但拒绝双 '-' 标志注入
+      if (!/^[+-]?[A-Za-z0-9_]+(?:,[+-]?[A-Za-z0-9_]+)*$/.test(flagVal)) {
+        throw createHubError("Invalid value for --tools argument", "EINVAL", { statusCode: 400 });
+      }
+    } else if (flagVal.startsWith("-")) {
+      throw createHubError(`Invalid value for spawn argument "${flagName}"`, "EINVAL", {
+        statusCode: 400
+      });
+    }
+    safe.push(flagName, flagVal);
+  }
+  return safe;
+}
+
 /**
  * 构建 Hub Pi RPC 子进程 CLI 启动参数。
  */
@@ -570,7 +686,7 @@ export function buildPiRpcSpawnArgs({ cliPath, sessionId, startOpts = {} }) {
     args.push("--session-id", sessionId);
   }
   if (Array.isArray(startOpts.args) && startOpts.args.length > 0) {
-    args.push(...startOpts.args.map(String));
+    args.push(...validateSafePiRpcSpawnArgs(startOpts.args));
   }
   ensureDefaultSearchToolsFlag(args);
   if (startOpts.model?.provider && startOpts.model?.modelId && !args.includes("--provider")) {
@@ -726,6 +842,9 @@ export function listPendingApprovalsSnapshot(pendingApprovalDialogs) {
     ...(Array.isArray(d.options) ? { options: d.options } : {}),
     ...(d.placeholder ? { placeholder: d.placeholder } : {}),
     ...(d.reason ? { reason: d.reason } : {}),
+    ...(d.signature ? { signature: d.signature } : {}),
+    ...(d.ruleId ? { ruleId: d.ruleId } : {}),
+    ...(d.allowHint ? { allowHint: d.allowHint } : {}),
     ...(d.timeoutMs !== undefined ? { timeoutMs: d.timeoutMs } : {}),
     isEscalation: Boolean(d.isEscalation),
     ...(d.rememberForSession !== undefined ? { rememberForSession: d.rememberForSession } : {})
@@ -804,6 +923,164 @@ export function extractAskUserSkeleton(args) {
     options,
     answer: null
   };
+}
+
+export function deriveFallbackSessionSignature(toolName, summary) {
+  const cleanTool = String(toolName ?? "tool").trim().toLowerCase() || "tool";
+  const cleanSummary = String(summary ?? "").trim();
+  if (!cleanSummary) return cleanTool;
+  if (cleanTool === "bash" || cleanTool === "exec" || cleanTool === "shell") {
+    const firstCmd = cleanSummary.split(/\r?\n|&&|\|\||;/)[0]?.trim() ?? "";
+    const tokens = firstCmd.split(/\s+/).filter(Boolean);
+    let idx = 0;
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx])) idx += 1;
+    const head = (tokens[idx] ?? cleanTool).replace(/^["']|["']$/g, "");
+    const base = path.basename(head).toLowerCase() || head.toLowerCase();
+    const sub =
+      tokens[idx + 1] && !tokens[idx + 1].startsWith("-")
+        ? ` ${tokens[idx + 1].toLowerCase()}`
+        : "";
+    return `${cleanTool}:${base}${sub}`;
+  }
+  const normalizedTarget = cleanSummary.replace(/\\/g, "/").slice(0, 120);
+  return `${cleanTool}:${normalizedTarget}`;
+}
+
+export function recordSessionApprovalRule(rules, toolName, signature, sessionId) {
+  const cleanSig = String(signature ?? "").trim();
+  if (!cleanSig) return null;
+  const existing = rules.find((r) => r.signature === cleanSig);
+  if (existing) return existing;
+  const rule = {
+    id: `sar_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`,
+    signature: cleanSig,
+    toolName: String(toolName ?? "tool").trim() || "tool",
+    createdAt: new Date().toISOString(),
+    matchCount: 0,
+    ...(sessionId ? { sessionId } : {})
+  };
+  rules.push(rule);
+  return rule;
+}
+
+export function findMatchingSessionApprovalRule(rules, signature) {
+  const cleanSig = String(signature ?? "").trim();
+  if (!cleanSig) return undefined;
+  return rules.find((rule) => rule.signature === cleanSig);
+}
+
+function enqueueApprovalRuleSyncCommand(pendingCommands, command) {
+  const clean = String(command ?? "").trim();
+  if (!clean) return;
+  if (clean === "/approval-rules clear") {
+    pendingCommands.length = 0;
+    pendingCommands.push(clean);
+    return;
+  }
+  if (!pendingCommands.includes("/approval-rules clear") && !pendingCommands.includes(clean)) {
+    pendingCommands.push(clean);
+  }
+}
+
+export async function flushPendingApprovalRuleSyncs({
+  pendingCommands,
+  sendRpc,
+  isAlive,
+  isRunning,
+  activeToken = ""
+}) {
+  if (!Array.isArray(pendingCommands) || pendingCommands.length === 0 || !isAlive) {
+    return 0;
+  }
+  let hasCmd = false;
+  try {
+    const cmdsResp = await sendRpc({ type: "get_commands" }, 3000);
+    const rawCommands = Array.isArray(cmdsResp?.data?.commands)
+      ? cmdsResp.data.commands
+      : Array.isArray(cmdsResp?.data)
+        ? cmdsResp.data
+        : [];
+    hasCmd = rawCommands.some((cmd) => String(cmd?.name ?? "").replace(/^\//, "") === "approval-rules");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(
+      `[hub-daemon] failed to query commands for approval-rules sync: ${sanitizeDiagnosticSummary(msg, { maxLength: 240, activeToken })}`
+    );
+    return 0;
+  }
+  if (!hasCmd) return 0;
+
+  let flushed = 0;
+  while (pendingCommands.length > 0) {
+    const cmd = pendingCommands.shift();
+    try {
+      const resp = await sendRpc({ type: "prompt", message: cmd }, 5000);
+      if (resp && resp.success === false) {
+        throw new Error(resp.error || "approval-rules sync command failed");
+      }
+      flushed += 1;
+    } catch (err) {
+      pendingCommands.unshift(cmd);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const alreadyBusy = isAlreadyProcessingError(rawMsg);
+      if (!alreadyBusy || !isRunning) {
+        console.warn(
+          `[hub-daemon] failed to sync approval-rules revoke via RPC: ${sanitizeDiagnosticSummary(rawMsg, { maxLength: 240, activeToken })}`
+        );
+      }
+      break;
+    }
+  }
+  return flushed;
+}
+
+export async function revokeSessionApprovalRulesWithSync({
+  rules,
+  idOrSignature,
+  sendRpc,
+  isAlive,
+  isRunning,
+  pendingCommands,
+  activeToken = ""
+}) {
+  const target = typeof idOrSignature === "string" ? idOrSignature.trim() : "";
+  const queue = pendingCommands ?? [];
+  let removed = 0;
+
+  if (!target || target === "*") {
+    removed = rules.length;
+    rules.length = 0;
+    enqueueApprovalRuleSyncCommand(queue, "/approval-rules clear");
+  } else {
+    const matchedSignatures = [];
+    for (let i = rules.length - 1; i >= 0; i -= 1) {
+      const rule = rules[i];
+      if (rule.id === target || rule.signature === target) {
+        const sig = String(rule.signature ?? "").trim();
+        if (sig && !matchedSignatures.includes(sig)) {
+          matchedSignatures.push(sig);
+        }
+        rules.splice(i, 1);
+        removed += 1;
+      }
+    }
+    if (matchedSignatures.length > 0) {
+      for (const sig of matchedSignatures) {
+        enqueueApprovalRuleSyncCommand(queue, `/approval-rules revoke ${sig}`);
+      }
+    } else if (!target.startsWith("sar_")) {
+      enqueueApprovalRuleSyncCommand(queue, `/approval-rules revoke ${target}`);
+    }
+  }
+
+  await flushPendingApprovalRuleSyncs({
+    pendingCommands: queue,
+    sendRpc,
+    isAlive,
+    isRunning,
+    activeToken
+  });
+  return removed;
 }
 
 /**

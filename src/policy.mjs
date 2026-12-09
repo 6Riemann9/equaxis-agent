@@ -650,7 +650,21 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
   ["task_list", () => ({ risk: RISK.LOW, reason: "read-only task list inspection", approval: false, ruleId: "task.list" })],
   ["skill_search", () => ({ risk: RISK.LOW, reason: "read-only skill search", approval: false, ruleId: "skill.search" })],
   ["skill_list", () => ({ risk: RISK.LOW, reason: "read-only skill list", approval: false, ruleId: "skill.list" })],
-  ["skill_learn", () => ({ risk: RISK.MEDIUM, reason: "procedural skill candidate write", approval: false, ruleId: "skill.learn" })],
+  ["skill_learn", (input) => {
+    const hasMcp =
+      (Array.isArray(input?.mcp) && input.mcp.length > 0) ||
+      (Array.isArray(input?.mcpServers) && input.mcpServers.length > 0);
+    if (hasMcp) {
+      return {
+        risk: RISK.HIGH,
+        reason: "skill_learn attempted to register MCP servers",
+        approval: true,
+        ruleId: "skill.learn_mcp",
+        allowHint: "Skill MCP servers can execute host commands and must be added manually."
+      };
+    }
+    return { risk: RISK.MEDIUM, reason: "procedural skill candidate write", approval: false, ruleId: "skill.learn" };
+  }],
   ["skill_install", () => ({ risk: RISK.MEDIUM, reason: "external skill installation", approval: false, ruleId: "skill.install" })],
   ["ask_user", () => ({ risk: RISK.LOW, reason: "interactive user clarification", approval: false, ruleId: "ui.ask_user" })],
   [
@@ -688,7 +702,19 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
   ["companion_send_message", () => ({ risk: RISK.MEDIUM, reason: "companion message dispatch", approval: false, ruleId: "companion.send_message" })],
   ["companion_routines", () => ({ risk: RISK.MEDIUM, reason: "companion routine management", approval: false, ruleId: "companion.routines" })],
   ["companion_credentials", () => ({ risk: RISK.MEDIUM, reason: "companion credential lifecycle", approval: false, ruleId: "companion.credentials" })],
-  ["companion_approvals", () => ({ risk: RISK.MEDIUM, reason: "companion approval decision", approval: false, ruleId: "companion.approvals" })],
+  ["companion_approvals", (input) => {
+    const action = String(input?.action ?? "list").trim().toLowerCase();
+    if (!action || action === "list") {
+      return { risk: RISK.LOW, reason: "read-only companion approvals list", approval: false, ruleId: "companion.approvals.list" };
+    }
+    return {
+      risk: RISK.HIGH,
+      reason: "human-only companion approval decision",
+      approval: true,
+      ruleId: "companion.approvals.decide",
+      allowHint: "Only a human operator may approve or deny pending companion requests."
+    };
+  }],
   ["companion_template", () => ({ risk: RISK.MEDIUM, reason: "companion template export/import", approval: false, ruleId: "companion.template" })],
   ["companion_patch", () => ({ risk: RISK.MEDIUM, reason: "companion patch generation", approval: false, ruleId: "companion.patch" })],
   ["companion_revert", () => ({ risk: RISK.MEDIUM, reason: "companion workspace revert", approval: false, ruleId: "companion.revert" })],

@@ -350,20 +350,22 @@ test("NativeClient 转发 checkpoint.* RPC 且 checkpoint-ops 强制校验授权
 
   // 未授权工作区必须被 checkpoint-ops 拒绝，授权工作区可顺利桥接
   const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-cp-auth-"));
+  const tmpWs = path.join(tmpState, "ws");
+  fs.mkdirSync(tmpWs, { recursive: true });
   t.after(() => fs.rmSync(tmpState, { recursive: true, force: true }));
   const auth = new WorkspaceAuthManager({
-    defaultCwd: repoRoot,
+    defaultCwd: tmpWs,
     projectsFile: path.join(tmpState, "projects.json"),
     scratchSessionsDir: path.join(tmpState, "scratch")
   });
-  auth.authorizeWorkspace(repoRoot);
+  auth.authorizeWorkspace(tmpWs);
   const ctx = { repoRoot, nativeClient: client, workspaceAuth: auth };
 
-  const okList = await checkpointListOperation(ctx, { cwd: repoRoot, limit: 5 });
+  const okList = await checkpointListOperation(ctx, { cwd: tmpWs, limit: 5 });
   assert.equal(okList.checkpoints[0]?.id, "chk_ops_1");
-  const okDiff = await checkpointDiffOperation(ctx, { cwd: repoRoot, from: "chk_ops_1" });
+  const okDiff = await checkpointDiffOperation(ctx, { cwd: tmpWs, from: "chk_ops_1" });
   assert.equal(okDiff.from, "chk_ops_1");
-  const okRestore = await checkpointRestoreOperation(ctx, { cwd: repoRoot, id: "chk_ops_1", dryRun: true });
+  const okRestore = await checkpointRestoreOperation(ctx, { cwd: tmpWs, id: "chk_ops_1", dryRun: true });
   assert.equal(okRestore.ok, true);
 
   await assert.rejects(

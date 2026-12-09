@@ -463,7 +463,7 @@ export class DesktopRuntime implements DesktopRpcApi {
 
   async sessionApprovalRulesList(params: { sessionId?: string; cwd?: string }): Promise<P.SessionApprovalRuleItem[]> {
     const cwd = params.cwd?.trim() ? this.assertAuthorizedWorkspace(params.cwd) : undefined;
-    return this.agentBridge.listSessionApprovalRules(params.sessionId, cwd);
+    return await this.agentBridge.listSessionApprovalRulesAsync(params.sessionId, cwd);
   }
 
   async sessionApprovalRulesRevoke(params: { sessionId?: string; cwd?: string; id?: string; signature?: string }): Promise<{ ok: boolean; removed: number; rules: P.SessionApprovalRuleItem[] }> {

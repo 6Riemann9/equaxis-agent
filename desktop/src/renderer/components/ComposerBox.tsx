@@ -35,7 +35,7 @@ import {
 } from "./composer/ComposerSlashMenu";
 import { executeComposerSubmit, resolveComposerLiveSubmit, type ComposerSubmitDeps } from "./composer/composer-submit";
 import { ComposerInlineTokens, matchQuickInlineToken } from "./composer/SlashCommandPill";
-import { ComposerVoiceButton, ComposerVoiceErrorBanner, useVoiceDictation } from "./composer/ComposerVoiceControls";
+import { ComposerTtsButton, ComposerVoiceButton, ComposerVoiceErrorBanner, useVoiceDictation } from "./composer/ComposerVoiceControls";
 
 export { MessageAttachmentsList };
 export { executeComposerSubmit, type ComposerSubmitDeps };
@@ -699,6 +699,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 }`}
               />
             </div>
+
+            <ComposerTtsButton locale={locale} />
 
             {voice.voiceEnabled && (
               <ComposerVoiceButton

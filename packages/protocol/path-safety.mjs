@@ -14,7 +14,7 @@ const DEFAULT_MAX_SYMLINK_DEPTH = 40;
 
 function stripWinExtendedPrefix(p) {
   const str = String(p ?? "");
-  if (str.startsWith("\\\\?\\UNC\\") || str.startsWith("\\\\?\\unc\\")) {
+  if (str.slice(0, 8).toLowerCase() === "\\\\?\\unc\\") {
     return `\\\\${str.slice(8)}`;
   }
   if (str.startsWith("\\\\?\\")) {
@@ -60,6 +60,9 @@ export function assertSafePathSegments(rawPath, options = {}) {
   if (rawPath.includes("\0")) {
     throw new Error("Path validation failed: NUL byte rejected");
   }
+  if (/[\t\r\n]/.test(rawPath)) {
+    throw new Error("Path validation failed: control character rejected");
+  }
 
   const allowEmpty = options.allowEmpty === true;
   const allowAbsolute = options.allowAbsolute !== false;
@@ -67,23 +70,25 @@ export function assertSafePathSegments(rawPath, options = {}) {
   const rejectUnc = options.rejectUnc ?? !allowAbsolute;
   const rejectTraversal = options.rejectTraversal === true;
 
-  if (!allowEmpty && !rawPath.trim()) {
+  const strippedPath = stripWinExtendedPrefix(rawPath);
+
+  if (!allowEmpty && !strippedPath.trim()) {
     throw new Error("Path validation failed: empty target");
   }
-  if (WINDOWS_BARE_DRIVE_RE.test(rawPath)) {
+  if (WINDOWS_BARE_DRIVE_RE.test(strippedPath)) {
     throw new Error(`Path validation failed: drive-relative path rejected (${rawPath})`);
   }
-  if (rejectUnc && UNC_PREFIX_RE.test(rawPath)) {
+  if (rejectUnc && UNC_PREFIX_RE.test(strippedPath)) {
     throw new Error(`Path validation failed: UNC path rejected (${rawPath})`);
   }
-  if (!allowDrivePrefix && WINDOWS_DRIVE_PREFIX_RE.test(rawPath)) {
+  if (!allowDrivePrefix && WINDOWS_DRIVE_PREFIX_RE.test(strippedPath)) {
     throw new Error(`Path validation failed: drive path rejected (${rawPath})`);
   }
-  if (!allowAbsolute && (rawPath.startsWith("/") || rawPath.startsWith("\\"))) {
+  if (!allowAbsolute && (strippedPath.startsWith("/") || strippedPath.startsWith("\\"))) {
     throw new Error(`Path escapes sandbox root (absolute path rejected): ${rawPath}`);
   }
 
-  let body = rawPath;
+  let body = strippedPath;
   if (UNC_PREFIX_RE.test(body)) {
     body = body.slice(2);
   } else if (WINDOWS_DRIVE_PREFIX_RE.test(body)) {
@@ -201,6 +206,105 @@ function resolveInsideRealRoot(candidateAbs, realRoot, rawForError, state) {
   return cursor;
 }
 
+function validateDotDotIntermediateSegments(rawTarget, resolvedRoot, realRoot, maxDepth) {
+  const stripped = stripWinExtendedPrefix(rawTarget);
+  const normSlashed = normalizeSlashes(stripped);
+  if (!normSlashed.split("/").includes("..")) {
+    return;
+  }
+
+  const isAbs =
+    PORTABLE_ABSOLUTE_RE.test(stripped) || stripped.startsWith("/") || stripped.startsWith("\\");
+  const state = { depth: 0, maxDepth };
+
+  let cursor = realRoot;
+  let inSandbox = !isAbs;
+  let rawSegs;
+
+  if (!isAbs) {
+    rawSegs = normSlashed.split("/");
+  } else if (UNC_PREFIX_RE.test(stripped)) {
+    const uncParts = normalizeSlashes(stripped.slice(2)).split("/").filter(Boolean);
+    if (uncParts.length < 2) {
+      throw new Error(`Path escapes sandbox root: ${rawTarget}`);
+    }
+    cursor = `\\\\${uncParts[0]}\\${uncParts[1]}`;
+    rawSegs = uncParts.slice(2);
+    inSandbox = normalizeForPlatform(cursor) === normalizeForPlatform(resolvedRoot) || normalizeForPlatform(cursor) === normalizeForPlatform(realRoot);
+    if (inSandbox) cursor = realRoot;
+  } else if (WINDOWS_DRIVE_PREFIX_RE.test(stripped)) {
+    cursor = `${stripped.slice(0, 2).toUpperCase()}${path.sep}`;
+    rawSegs = normalizeSlashes(stripped.slice(2).replace(/^[\\/]+/, "")).split("/");
+    inSandbox = normalizeForPlatform(cursor) === normalizeForPlatform(resolvedRoot) || normalizeForPlatform(cursor) === normalizeForPlatform(realRoot);
+    if (inSandbox) cursor = realRoot;
+  } else {
+    cursor = path.parse(resolvedRoot).root;
+    rawSegs = normalizeSlashes(stripped.replace(/^[\\/]+/, "")).split("/");
+    inSandbox = normalizeForPlatform(cursor) === normalizeForPlatform(resolvedRoot) || normalizeForPlatform(cursor) === normalizeForPlatform(realRoot);
+    if (inSandbox) cursor = realRoot;
+  }
+
+  for (const seg of rawSegs) {
+    if (!seg || seg === ".") continue;
+
+    if (!inSandbox) {
+      if (seg === "..") {
+        cursor = path.dirname(cursor);
+      } else {
+        const nextPath = path.join(cursor, seg);
+        const st = lstatOrMissing(nextPath);
+        if (st?.isSymbolicLink()) {
+          try {
+            cursor = stripWinExtendedPrefix(fs.realpathSync.native(nextPath));
+          } catch {
+            cursor = nextPath;
+          }
+        } else {
+          cursor = nextPath;
+        }
+      }
+      const normCursor = normalizeForPlatform(cursor);
+      if (
+        normCursor === normalizeForPlatform(resolvedRoot) ||
+        normCursor === normalizeForPlatform(realRoot)
+      ) {
+        cursor = realRoot;
+        inSandbox = true;
+      } else if (isSameOrInside(realRoot, cursor)) {
+        inSandbox = true;
+      }
+      continue;
+    }
+
+    if (seg === "..") {
+      const parentDir = path.dirname(cursor);
+      if (!isSameOrInside(realRoot, parentDir)) {
+        throw new Error(`Path escapes sandbox root: ${rawTarget}`);
+      }
+      cursor = parentDir;
+      continue;
+    }
+
+    const nextPath = path.join(cursor, seg);
+    const st = lstatOrMissing(nextPath);
+    if (!st) {
+      cursor = nextPath;
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      state.depth += 1;
+      if (state.depth > state.maxDepth) {
+        throw new Error(`Symlink resolution exceeded maximum depth: ${rawTarget}`);
+      }
+      const rawLink = stripWinExtendedPrefix(fs.readlinkSync(nextPath));
+      const linkedAbs = path.resolve(path.dirname(nextPath), rawLink);
+      cursor = resolveInsideRealRoot(linkedAbs, realRoot, rawTarget, state);
+    } else {
+      cursor = nextPath;
+    }
+  }
+}
+
 /**
  * 自 rootAbs 起逐段向下执行 fs.lstatSync 与递归 fs.readlinkSync 解析真实路径（fail-closed）。
  * 即使目标或中间段为悬空符号链接，只要指向 rootAbs 之外即立即拦截抛错。
@@ -221,6 +325,11 @@ export function resolveSafeRealPath(targetAbs, rootAbs, options = {}) {
   const resolvedRoot = path.resolve(stripWinExtendedPrefix(rootAbs));
   const resolvedTarget = path.resolve(resolvedRoot, stripWinExtendedPrefix(targetAbs));
   const { realRoot, rootExists } = resolveRootRealState(resolvedRoot);
+
+  // 含 `..` 的原始路径必须先逐级核验已存在中间段不得经 symlink 出界，阻断 lexical fold 先消解 `..`
+  if (rootExists) {
+    validateDotDotIntermediateSegments(targetAbs, resolvedRoot, realRoot, maxDepth);
+  }
 
   let candidateInsideRealRoot;
   if (isSameOrInside(resolvedRoot, resolvedTarget)) {
@@ -267,6 +376,16 @@ export function assertPathInsideBase(targetPath, rootDir, options = {}) {
 
   if (!isSameOrInside(resolvedRoot, resolvedTarget)) {
     throw new Error(`Path escapes sandbox root: ${targetPath}`);
+  }
+
+  // 在传给 resolveSafeRealPath(resolvedTarget, ...)（已词法折叠 `..`）之前，先按原始 targetPath 逐段核验 `..` 前置 symlink
+  const { realRoot, rootExists } = resolveRootRealState(resolvedRoot);
+  if (rootExists) {
+    const maxDepth =
+      Number.isInteger(options.maxSymlinkDepth) && options.maxSymlinkDepth > 0
+        ? options.maxSymlinkDepth
+        : DEFAULT_MAX_SYMLINK_DEPTH;
+    validateDotDotIntermediateSegments(targetPath, resolvedRoot, realRoot, maxDepth);
   }
 
   const realPath = resolveSafeRealPath(resolvedTarget, resolvedRoot, options);

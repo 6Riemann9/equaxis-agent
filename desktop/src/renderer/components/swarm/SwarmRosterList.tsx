@@ -107,7 +107,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
 
   if (workers.length === 0) {
     return (
-      <div data-testid="swarm-roster-list" className="space-y-2">
+      <div data-testid="swarm-roster-list" className="min-w-0 space-y-2">
         {coordinatorBanner}
         <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/45 p-6 text-center text-[12px] text-[var(--text-muted)]">
           <PixelBeeAvatar name="scout-1" state="waiting" size={32} framed className="mb-2" />
@@ -118,7 +118,7 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
   }
 
   return (
-    <div data-testid="swarm-roster-list" className="space-y-2">
+    <div data-testid="swarm-roster-list" className="min-w-0 space-y-2">
       {coordinatorBanner}
       {workers.map((worker) => {
         const meta = WORKER_STATE_META[worker.state] ?? WORKER_STATE_META.waiting;

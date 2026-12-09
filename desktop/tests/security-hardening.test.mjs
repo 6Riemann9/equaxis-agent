@@ -3,12 +3,22 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { build as esbuild } from "esbuild";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
 
 const {
   getDesktopWorkspaceTrustStatus
 } = await loadMainModule("workspace-trust-service");
-const { buildDecryptedVaultEnv, VAULT_STORAGE_TAG } = await loadMainModule("credential-vault");
+const {
+  buildDecryptedVaultEnv,
+  encodeEncryptedApiKeyEntry,
+  decodeAuthEntryApiKey,
+  vaultEnvVarNameForProvider,
+  tightenWindowsAclBestEffort,
+  VAULT_STORAGE_TAG
+} = await loadMainModule("credential-vault");
 
 const {
   assertTrustedIpcSender,
@@ -18,6 +28,27 @@ const {
   isTrustedAppOrigin,
   resolveMainWindowEntryUrl
 } = await loadMainModule("security-hardening");
+const { isLoopbackOriginAllowed, serveStaticRenderer } = await loadMainModule("bridge-server");
+
+const cacheBase = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(cacheBase, { recursive: true });
+const wsAuthBundleDir = fs.mkdtempSync(path.join(cacheBase, `equaxis-wsauth-${process.pid}-`));
+const wsAuthOut = path.join(wsAuthBundleDir, "workspace-auth.mjs");
+await esbuild({
+  entryPoints: [path.join(desktopRoot, "src", "main", "desktop-runtime", "workspace-auth.ts")],
+  outfile: wsAuthOut,
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node22",
+  alias: getProtocolEsbuildAlias(repoRoot),
+  external: ["electron", "ws", "@earendil-works/*", "fsevents"],
+  logLevel: "silent"
+});
+const { WorkspaceAuthManager } = await import(pathToFileURL(wsAuthOut).href);
+test.after(() => {
+  fs.rmSync(wsAuthBundleDir, { recursive: true, force: true });
+});
 
 test("M13-2: 打包态忽略恶意 DEV_URL，开发态仅放行 loopback 开发地址", () => {
   // 打包态即使注入恶意或本地 DEV_URL 也强制只加载 equaxis://app/index.html
@@ -228,4 +259,233 @@ test("PR-2 P2-41/42: workspaceTrust 豁免全量 28+ 内置扩展且 credentialV
     decryptString: (b) => b.toString("utf8")
   });
   assert.equal(envMap.EQUAXIS_VAULT_KEY_OPENAI, "sk-bom-secret");
+});
+
+test("security-hardening blocks subframe permissions, empty windows IPC, webview/nav hijack, credentialed URLs, unbuilt bridge token leak, vault bypass & workspaceAuth root/symlink escapes", async (t) => {
+  // 1. permission handlers 拒绝 isMainFrame === false 子框架提权
+  let reqFn = null;
+  let chkFn = null;
+  installSessionPermissionHandlers(
+    {
+      setPermissionRequestHandler: (fn) => {
+        reqFn = fn;
+      },
+      setPermissionCheckHandler: (fn) => {
+        chkFn = fn;
+      }
+    },
+    { isPackaged: true, appScheme: "equaxis", isVoiceMediaAllowed: () => true }
+  );
+  assert.equal(chkFn({}, "notifications", "equaxis://app/index.html", { isMainFrame: false }), false);
+  let subGranted = true;
+  reqFn({}, "notifications", (v) => {
+    subGranted = v;
+  }, { securityOrigin: "equaxis://app/index.html", isMainFrame: false });
+  assert.equal(subGranted, false);
+
+  // 2. assertTrustedIpcSender 在无活跃窗口时 Fail-Closed 抛错
+  assert.throws(
+    () =>
+      assertTrustedIpcSender(
+        { senderFrame: { url: "equaxis://app/index.html" } },
+        { isPackaged: true, appScheme: "equaxis", getMainWindow: () => null }
+      ),
+    /no active managed window/
+  );
+
+  // 3. will-attach-webview 与 will-frame-navigate 拦截恶意子帧但保留预览 loopback/equaxis-sandbox
+  const appHooks = new Map();
+  const wcHooks = new Map();
+  installWebContentsNavigationGuards(
+    { on: (ev, fn) => appHooks.set(ev, fn) },
+    { isPackaged: true, appScheme: "equaxis" }
+  );
+  appHooks.get("web-contents-created")({}, { getType: () => "window", on: (ev, fn) => wcHooks.set(ev, fn) });
+  let webviewBlocked = false;
+  wcHooks.get("will-attach-webview")({ preventDefault: () => { webviewBlocked = true; } });
+  assert.equal(webviewBlocked, true);
+
+  let extFrameBlocked = false;
+  wcHooks.get("will-frame-navigate")({
+    url: "https://evil.example/phish",
+    isMainFrame: false,
+    preventDefault: () => { extFrameBlocked = true; }
+  });
+  assert.equal(extFrameBlocked, true);
+
+  let previewFrameBlocked = false;
+  wcHooks.get("will-frame-navigate")({
+    url: "http://127.0.0.1:4173/preview",
+    isMainFrame: false,
+    preventDefault: () => { previewFrameBlocked = true; }
+  });
+  assert.equal(previewFrameBlocked, false);
+
+  // 4. window.open 拒绝内嵌 user:pass@ 凭证并安全吞掉 openExternal 异步 reject
+  const openWin = createRateLimitedWindowOpenHandler({
+    openExternal: async () => {
+      throw new Error("boom");
+    },
+    isAllowedOrigin: (u) => isTrustedAppOrigin(u, { isPackaged: true, appScheme: "equaxis" })
+  });
+  assert.deepEqual(
+    openWin({ url: "https://user:pass@example.com/", referrer: { url: "equaxis://app/index.html" } }),
+    { action: "deny" }
+  );
+  openWin({ url: "https://safe.example.com/", referrer: { url: "equaxis://app/index.html" } });
+
+  // 5. bridge http-security 严格限定 equaxis://app、大小写不敏感 cross-site 与无 dist 降级页零 token
+  assert.equal(isLoopbackOriginAllowed("equaxis://app"), true);
+  assert.equal(isLoopbackOriginAllowed("equaxis://evil"), false);
+  assert.equal(isLoopbackOriginAllowed("http://127.0.0.1:30142", "Cross-Site"), false);
+
+  let servedStatus = 0;
+  let servedHeaders = {};
+  let servedBody = "";
+  const mockRes = {
+    writeHead(status, headers) {
+      servedStatus = status;
+      servedHeaders = headers;
+    },
+    end(body) {
+      servedBody = String(body ?? "");
+    }
+  };
+  const missingDistDir = path.join(os.tmpdir(), `equaxis-nonexistent-dist-${process.pid}-${Date.now()}`);
+  serveStaticRenderer(missingDistDir, "/", "super-secret-bridge-token", mockRes);
+  assert.equal(servedStatus, 200);
+  assert.equal(servedBody.includes("super-secret-bridge-token"), false);
+  assert.ok(String(servedHeaders["Content-Security-Policy"] ?? "").includes("default-src 'none'"));
+
+  // 6. credential-vault 禁止加密不可用写入，且 VAULT_STORAGE_TAG 锁死密文严禁穿透明文 key
+  assert.throws(
+    () =>
+      encodeEncryptedApiKeyEntry("openai", "sk-plain", {
+        isEncryptionAvailable: () => false,
+        encryptString: (s) => Buffer.from(s),
+        decryptString: (b) => b.toString()
+      }),
+    /unavailable/i
+  );
+  const lockedNoKey = decodeAuthEntryApiKey(
+    {
+      type: "api_key",
+      key: "sk-should-never-leak",
+      storage: VAULT_STORAGE_TAG,
+      encryptedKey: ""
+    },
+    { isEncryptionAvailable: () => true, encryptString: (s) => Buffer.from(s), decryptString: (b) => b.toString() }
+  );
+  assert.deepEqual(lockedNoKey, { kind: "api_key", key: null, encryptedLocked: true });
+
+  // 7. WorkspaceAuthManager 拦截根目录、NUL 字节与已存在 symlink 祖先下的未创建文件逃逸
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ws-auth-"));
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+  const wsDir = path.join(tmpBase, "ws");
+  const outDir = path.join(tmpBase, "outside");
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(outDir, { recursive: true });
+  const auth = new WorkspaceAuthManager({
+    defaultCwd: wsDir,
+    projectsFile: path.join(tmpBase, "projects.json"),
+    scratchSessionsDir: path.join(tmpBase, "scratch")
+  });
+  const fsRoot = path.parse(tmpBase).root;
+  assert.equal(auth.authorizeDirectoryOnly(fsRoot), null);
+  assert.equal(auth.authorizeWorkspace(fsRoot), null);
+  assert.equal(auth.authorizeWorkspace(`${wsDir}\0evil`), null);
+  auth.authorizeWorkspace(wsDir);
+
+  fs.symlinkSync(outDir, path.join(wsDir, "out-link"), process.platform === "win32" ? "junction" : "dir");
+  // 未创建子文件也必须解析出 symlink 祖先并拒绝越界放行
+  assert.equal(auth.isAuthorizedPath(path.join(wsDir, "out-link", "brand-new.txt")), false);
+  assert.throws(() => auth.assertAuthorizedWorkspace(path.join(wsDir, "out-link", "sub")), /Unauthorized workspace/);
+
+  // 8. Stage 3: provider 环境变量名防碰撞 + 按白名单裁剪解密 + Windows SID/SYSTEM ACL
+  assert.notEqual(
+    vaultEnvVarNameForProvider("foo-bar"),
+    vaultEnvVarNameForProvider("foo_bar"),
+    "不同原始 provider 不可产生相同 Vault 环境变量名"
+  );
+  const vaultFile = path.join(tmpBase, "vault-scoped.json");
+  const mockVault = {
+    isEncryptionAvailable: () => true,
+    encryptString: (s) => Buffer.from(s, "utf8"),
+    decryptString: (b) => b.toString("utf8")
+  };
+  fs.writeFileSync(
+    vaultFile,
+    JSON.stringify({
+      openai: {
+        type: "api_key",
+        key: "${EQUAXIS_VAULT_KEY_OPENAI}",
+        storage: VAULT_STORAGE_TAG,
+        encryptedKey: Buffer.from("sk-openai-only", "utf8").toString("base64")
+      },
+      anthropic: encodeEncryptedApiKeyEntry("anthropic", "sk-ant-only", mockVault)
+    }),
+    "utf8"
+  );
+  const scopedEnv = buildDecryptedVaultEnv(vaultFile, mockVault, { allowedProviders: ["openai"] });
+  assert.equal(scopedEnv.EQUAXIS_VAULT_KEY_OPENAI, "sk-openai-only");
+  assert.equal(scopedEnv[vaultEnvVarNameForProvider("anthropic")], undefined);
+
+  const aclCalls = [];
+  const aclRes = tightenWindowsAclBestEffort("C:\\temp\\auth.json", {
+    platform: "win32",
+    spawnSyncImpl: (cmd, args) => {
+      aclCalls.push({ cmd, args });
+      if (cmd === "whoami") {
+        return { status: 0, stdout: '"DEV\\tester","S-1-5-21-100-200-300-1001"\r\n' };
+      }
+      return { status: 0, stdout: "" };
+    }
+  });
+  assert.equal(aclRes.ok, true);
+  const icaclsCall = aclCalls.find((c) => c.cmd === "icacls");
+  assert.ok(icaclsCall);
+  assert.ok(icaclsCall.args.includes("*S-1-5-21-100-200-300-1001:(F)"));
+  assert.ok(icaclsCall.args.includes("*S-1-5-18:(F)"));
+
+  // 9. Stage 3: WorkspaceAuth 移除受信任 cowork 目录、删除项目撤销授权与 recentWorkspaces 大小写去重
+  const projExtra = path.join(tmpBase, "proj-extra");
+  const coworkExtra = path.join(tmpBase, "cowork-extra");
+  fs.mkdirSync(projExtra, { recursive: true });
+  fs.mkdirSync(coworkExtra, { recursive: true });
+  auth.authorizeWorkspace(projExtra);
+  assert.equal(auth.isAuthorizedPath(projExtra), true);
+  auth.revokeProjectAuthorizations([projExtra]);
+  assert.equal(auth.isAuthorizedPath(projExtra), false);
+
+  // 经 switchWorkspace 切换过的普通项目及附属内部 worktree 在切换到其他项目并移除后，授权也必须可被完整吊销
+  const projSwitched = path.join(tmpBase, "proj-switched");
+  const projOther = path.join(tmpBase, "proj-other");
+  const switchedWt = path.join(projSwitched, ".pi", "runtime", "worktrees", "wt-1");
+  fs.mkdirSync(switchedWt, { recursive: true });
+  fs.mkdirSync(projOther, { recursive: true });
+  auth.switchWorkspace({ cwd: projSwitched });
+  auth.authorizeWorkspace(switchedWt);
+  assert.equal(auth.isAuthorizedPath(projSwitched), true);
+  assert.equal(auth.isAuthorizedPath(switchedWt), true);
+  auth.switchWorkspace({ cwd: projOther });
+  auth.revokeProjectAuthorizations([projSwitched]);
+  assert.equal(auth.isAuthorizedPath(projSwitched), false);
+  assert.equal(auth.isAuthorizedPath(switchedWt), false);
+  assert.equal(auth.isAuthorizedPath(projOther), true);
+
+  auth.authorizeCoworkFoldersFromSettings({
+    cowork: { artifactsDir: "", trustedFolders: [coworkExtra] }
+  });
+  assert.equal(auth.isAuthorizedPath(coworkExtra), true);
+  auth.authorizeCoworkFoldersFromSettings({
+    cowork: { artifactsDir: "", trustedFolders: [] }
+  });
+  assert.equal(auth.isAuthorizedPath(coworkExtra), false);
+
+  if (process.platform === "win32") {
+    auth.recordWorkspace(wsDir);
+    const upperCountBefore = auth.recentWorkspaces.length;
+    auth.recordWorkspace(wsDir.toUpperCase());
+    assert.equal(auth.recentWorkspaces.length, upperCountBefore);
+  }
 });

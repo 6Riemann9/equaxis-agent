@@ -22,6 +22,55 @@ function isValidMcpDeclaration(entry) {
   return false;
 }
 
+/**
+ * 解析 YAML 折叠/字面量块标量（`>` / `>-` / `|` / `|-`），返回拼接后文本与结束行索引。
+ */
+function readYamlBlockScalar(lines, startIndex, style) {
+  const blockLines = [];
+  let cursor = startIndex + 1;
+  while (cursor < lines.length) {
+    const nextLine = lines[cursor];
+    if (nextLine.trim() === "" || /^[ \t]+/.test(nextLine)) {
+      blockLines.push(nextLine);
+      cursor += 1;
+    } else {
+      break;
+    }
+  }
+
+  let minIndent = Infinity;
+  for (const bLine of blockLines) {
+    if (bLine.trim() === "") continue;
+    const indentMatch = /^[ \t]+/.exec(bLine);
+    const indentLen = indentMatch ? indentMatch[0].length : 0;
+    if (indentLen < minIndent) minIndent = indentLen;
+  }
+
+  const dedented = Number.isFinite(minIndent)
+    ? blockLines.map((bLine) => (bLine.trim() === "" ? "" : bLine.slice(minIndent)))
+    : [];
+
+  if (style === "|") {
+    return { value: dedented.join("\n").trim(), endIndex: cursor - 1 };
+  }
+
+  const paragraphs = [];
+  let current = [];
+  for (const dLine of dedented) {
+    const trimmed = dLine.trim();
+    if (!trimmed) {
+      if (current.length > 0) {
+        paragraphs.push(current.join(" "));
+        current = [];
+      }
+    } else {
+      current.push(trimmed);
+    }
+  }
+  if (current.length > 0) paragraphs.push(current.join(" "));
+  return { value: paragraphs.join("\n").trim(), endIndex: cursor - 1 };
+}
+
 /** Parse frontmatter (---\n...\n---) + body from a SKILL.md file. */
 export function parseSkillFile(content, filePath = "") {
   const text = String(content ?? "");
@@ -41,11 +90,20 @@ export function parseSkillFile(content, filePath = "") {
   const rawFrontmatter = match[1];
   const body = (match[2] ?? "").trim();
   const meta = {};
-  for (const line of rawFrontmatter.split(/\r?\n/)) {
+  const lines = rawFrontmatter.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^[ \t]/.test(line)) continue;
     const sep = line.indexOf(":");
     if (sep === -1) continue;
     const key = line.slice(0, sep).trim().toLowerCase();
-    const value = line.slice(sep + 1).trim();
+    let value = line.slice(sep + 1).trim();
+    const scalarMatch = /^([>|])[+-]?$/.exec(value);
+    if (scalarMatch) {
+      const parsedBlock = readYamlBlockScalar(lines, i, scalarMatch[1]);
+      value = parsedBlock.value;
+      i = parsedBlock.endIndex;
+    }
     if (key === "triggers" || key === "evidence" || key === "related") {
       meta[key] = value.replace(/^\[|\]$/g, "").split(",").map((s) => s.trim()).filter(Boolean);
     } else if (key === "retired") {

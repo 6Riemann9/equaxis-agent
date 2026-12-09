@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -6,7 +7,7 @@ import path from "node:path";
 import { resolvePiAgentDir } from "./settings/shared.js";
 
 export const VAULT_STORAGE_TAG = "equaxis-safe-storage";
-const VAULT_ENV_PLACEHOLDER_RE = /^\$\{EQUAXIS_VAULT_KEY_[A-Z0-9_]+\}$/;
+const VAULT_ENV_PLACEHOLDER_RE = /^\$\{(EQUAXIS_VAULT_KEY_[A-Z0-9_]+)\}$/;
 
 export interface SafeStorageLike {
   isEncryptionAvailable(): boolean;
@@ -53,15 +54,45 @@ export function resolveDefaultSafeStorage(): SafeStorageLike | null {
 }
 
 /**
- * 为指定 Provider 生成确定性的运行时凭据环境变量名，供 pi-coding-agent 在子进程内存中展开。
+ * 为指定 Provider 生成确定性、防归一化碰撞的运行时凭据环境变量名，供 pi-coding-agent 在子进程内存中展开。
  */
 export function vaultEnvVarNameForProvider(providerId: string): string {
-  const normalized = String(providerId ?? "")
-    .trim()
+  const raw = String(providerId ?? "").trim();
+  const normalized = raw
     .toUpperCase()
     .replace(/[^A-Z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "");
-  return `EQUAXIS_VAULT_KEY_${normalized || "PROVIDER"}`;
+  // 追加基于原始 providerId 的 8 位哈希，防止 foo-bar 与 foo_bar 等归一化冲突
+  const shortHash = crypto
+    .createHash("sha256")
+    .update(raw || "provider", "utf8")
+    .digest("hex")
+    .slice(0, 8)
+    .toUpperCase();
+  return `EQUAXIS_VAULT_KEY_${normalized || "PROVIDER"}_${shortHash}`;
+}
+
+/**
+ * 判断指定 provider 在 auth.json 中是否保存为 Vault 加密条目（无需解密即可检测）。
+ */
+export function isVaultEncryptedProvider(providerId: string, authJsonPath?: string): boolean {
+  const cleanId = String(providerId ?? "").trim();
+  if (!cleanId) return false;
+  const resolvedPath = authJsonPath ?? path.join(resolvePiAgentDir(), "auth.json");
+  if (!resolvedPath || !fs.existsSync(resolvedPath)) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(resolvedPath, "utf8").replace(/^\uFEFF/, "")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const entry = (parsed as Record<string, unknown>)[cleanId];
+    return Boolean(
+      entry &&
+        typeof entry === "object" &&
+        !Array.isArray(entry) &&
+        (entry as Record<string, unknown>).storage === VAULT_STORAGE_TAG
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -73,6 +104,9 @@ export function encodeEncryptedApiKeyEntry(
   plainKey: string,
   safeStorage: SafeStorageLike
 ): EncryptedAuthEntry {
+  if (!safeStorage || typeof safeStorage.isEncryptionAvailable !== "function" || !safeStorage.isEncryptionAvailable()) {
+    throw new Error("SafeStorage encryption is unavailable");
+  }
   const trimmed = String(plainKey ?? "").trim();
   if (!trimmed) {
     throw new Error("Cannot encrypt empty API key");
@@ -107,15 +141,16 @@ export function decodeAuthEntryApiKey(
   }
 
   const rec = entry as Record<string, unknown>;
-  if (rec.storage === VAULT_STORAGE_TAG && typeof rec.encryptedKey === "string" && rec.encryptedKey.trim()) {
-    if (safeStorage && safeStorage.isEncryptionAvailable()) {
+  if (rec.storage === VAULT_STORAGE_TAG) {
+    const cipherB64 = typeof rec.encryptedKey === "string" ? rec.encryptedKey.trim() : "";
+    if (cipherB64 && safeStorage && safeStorage.isEncryptionAvailable()) {
       try {
-        const plain = safeStorage.decryptString(Buffer.from(rec.encryptedKey.trim(), "base64")).trim();
+        const plain = safeStorage.decryptString(Buffer.from(cipherB64, "base64")).trim();
         if (plain) {
           return { kind: "api_key", key: plain };
         }
       } catch {
-        // catch-ok: 跨设备复制的密文无法解密时阻断并标记锁定状态，避免主进程崩溃。
+        // catch-ok: 跨设备复制或损坏密文无法解密时阻断并标记锁定状态，严禁穿透回退明文字段。
       }
     }
     return { kind: "api_key", key: null, encryptedLocked: true };
@@ -138,11 +173,12 @@ export function decodeAuthEntryApiKey(
 }
 
 /**
- * 在内存中解密 `auth.json` 所有已加密的 Vault 凭据并生成子进程环境变量字典（绝不落盘）。
+ * 在内存中解密 `auth.json` 中的 Vault 凭据并生成子进程环境变量字典（支持按 provider 白名单裁剪，绝不落盘）。
  */
 export function buildDecryptedVaultEnv(
   authJsonPath?: string,
-  safeStorage?: SafeStorageLike | null
+  safeStorage?: SafeStorageLike | null,
+  options?: { allowedProviders?: Iterable<string> }
 ): Record<string, string> {
   const vault = safeStorage !== undefined ? safeStorage : resolveDefaultSafeStorage();
   if (!vault || !vault.isEncryptionAvailable()) {
@@ -166,21 +202,40 @@ export function buildDecryptedVaultEnv(
     return {};
   }
 
+  let allowSet: Set<string> | null = null;
+  if (options?.allowedProviders !== undefined) {
+    allowSet = new Set<string>();
+    for (const item of options.allowedProviders) {
+      const clean = String(item ?? "").trim();
+      if (clean) {
+        allowSet.add(clean);
+        allowSet.add(clean.toLowerCase());
+      }
+    }
+  }
+
   const envMap: Record<string, string> = {};
   for (const [providerId, entry] of Object.entries(parsed)) {
+    if (allowSet && !allowSet.has(providerId) && !allowSet.has(providerId.toLowerCase())) {
+      continue;
+    }
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const rec = entry as Record<string, unknown>;
     if (rec.storage !== VAULT_STORAGE_TAG) continue;
     const decoded = decodeAuthEntryApiKey(rec, vault);
     if (decoded.kind === "api_key" && decoded.key) {
-      envMap[vaultEnvVarNameForProvider(providerId)] = decoded.key;
+      const declaredKey = typeof rec.key === "string" ? rec.key.trim() : "";
+      const placeholderMatch = VAULT_ENV_PLACEHOLDER_RE.exec(declaredKey);
+      // 优先采用条目已声明的合法环境变量占位符，兼容升级前的既有 auth.json
+      const envVarName = placeholderMatch ? placeholderMatch[1] : vaultEnvVarNameForProvider(providerId);
+      envMap[envVarName] = decoded.key;
     }
   }
   return envMap;
 }
 
 /**
- * Windows 下使用 `icacls` 移除继承并重置为仅当前用户完全控制权限；非 Windows 平台安全跳过。
+ * Windows 下使用 `icacls` 移除继承并重置为仅当前用户与 SYSTEM 完全控制权限（优先使用 SID）；非 Windows 平台安全跳过。
  */
 export function tightenWindowsAclBestEffort(
   targetPath: string,
@@ -188,32 +243,56 @@ export function tightenWindowsAclBestEffort(
     platform?: NodeJS.Platform;
     spawnSyncImpl?: typeof spawnSync;
     username?: string;
+    userSid?: string;
   } = {}
 ): { ok: boolean; skipped?: boolean } {
   const platform = options.platform ?? process.platform;
   if (platform !== "win32" || !targetPath) {
     return { ok: false, skipped: true };
   }
-  let user = (options.username ?? "").trim();
-  if (!user) {
+  const execFn = options.spawnSyncImpl ?? spawnSync;
+
+  let resolvedSid = typeof options.userSid === "string" ? options.userSid.trim() : "";
+  const explicitUser = typeof options.username === "string" ? options.username.trim() : "";
+  if (!resolvedSid && !explicitUser) {
     try {
-      user = os.userInfo().username.trim();
+      const whoamiRes = execFn("whoami", ["/user", "/fo", "csv", "/nh"], {
+        encoding: "utf8",
+        windowsHide: true,
+        shell: false
+      });
+      if (whoamiRes?.status === 0 && typeof whoamiRes.stdout === "string") {
+        const sidMatch = whoamiRes.stdout.match(/S-1-\d+(?:-\d+)+/);
+        if (sidMatch) resolvedSid = sidMatch[0];
+      }
+    } catch {
+      // catch-ok: whoami 不可用时继续尝试 os.userInfo().username 回退
+    }
+  }
+
+  let principal = resolvedSid ? `*${resolvedSid}` : explicitUser;
+  if (!principal) {
+    try {
+      principal = os.userInfo().username.trim();
     } catch {
       // catch-ok: 无系统用户信息上下文（如精简容器）时安全跳过 ACL 调整。
       return { ok: false, skipped: true };
     }
   }
-  if (!user) {
+  if (!principal) {
     return { ok: false, skipped: true };
   }
 
-  const execFn = options.spawnSyncImpl ?? spawnSync;
   try {
-    const res = execFn("icacls", [targetPath, "/inheritance:r", "/grant:r", `${user}:(F)`], {
-      encoding: "utf8",
-      windowsHide: true,
-      shell: false
-    });
+    const res = execFn(
+      "icacls",
+      [targetPath, "/inheritance:r", "/grant:r", `${principal}:(F)`, "*S-1-5-18:(F)"],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        shell: false
+      }
+    );
     return { ok: res.status === 0 };
   } catch {
     // catch-ok: 非 NTFS 挂载卷或权限受限环境忽略 icacls 失败。

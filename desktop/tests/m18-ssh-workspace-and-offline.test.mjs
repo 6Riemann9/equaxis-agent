@@ -58,14 +58,26 @@ async function loadM18Modules() {
       };
 
       const mainOut = path.join(cacheDir, "ssh-manager.mjs");
+      const helpersOut = path.join(cacheDir, "ssh-helpers.mjs");
       const netOut = path.join(cacheDir, "shared-net.mjs");
       const trayOut = path.join(cacheDir, "tray-controller.mjs");
       const uiOut = path.join(cacheDir, "ui-bundle.mjs");
 
-      const [r1, r2, r3, r4] = await Promise.all([
+      const [r1, r2, r3, r4, r5] = await Promise.all([
         build({
           entryPoints: [path.join(desktopRoot, "src", "main", "ssh-workspace-manager.ts")],
           outfile: mainOut,
+          bundle: true,
+          platform: "node",
+          format: "esm",
+          target: "node22",
+          alias: getProtocolEsbuildAlias(repoRoot),
+          external: ["electron"],
+          logLevel: "silent"
+        }),
+        build({
+          entryPoints: [path.join(desktopRoot, "src", "main", "ssh-workspace-helpers.ts")],
+          outfile: helpersOut,
           bundle: true,
           platform: "node",
           format: "esm",
@@ -127,17 +139,18 @@ async function loadM18Modules() {
         })
       ]);
 
-      for (const res of [r1, r2, r3, r4]) {
+      for (const res of [r1, r2, r3, r4, r5]) {
         assert.equal(res.errors.length, 0, "esbuild 应零错误编译");
       }
 
-      const [sshMod, netMod, trayMod, uiMod] = await Promise.all([
+      const [sshMod, sshHelpersMod, netMod, trayMod, uiMod] = await Promise.all([
         import(pathToFileURL(mainOut).href),
+        import(pathToFileURL(helpersOut).href),
         import(pathToFileURL(netOut).href),
         import(pathToFileURL(trayOut).href),
         import(pathToFileURL(uiOut).href)
       ]);
-      return { sshMod, netMod, trayMod, uiMod };
+      return { sshMod, sshHelpersMod, netMod, trayMod, uiMod };
     })();
   }
   return await compiledBundlePromise;
@@ -784,4 +797,104 @@ test("M18-4 / M18-5 UI 渲染验证：NetworkProfileBadge、Composer 离线模�
   assert.deepEqual(parseSshPortInput("0"), { ok: false });
   assert.deepEqual(parseSshPortInput("65536"), { ok: false });
   assert.deepEqual(parseSshPortInput("22abc"), { ok: false });
+});
+
+test("B-P1-7: openWorkspaceTunnels 失败回滚前序隧道、启动探测轮询就绪且 autoReconnect 续连恢复", async (t) => {
+  const { sshMod, sshHelpersMod } = await loadM18Modules();
+  const { SshWorkspaceManager } = sshMod;
+  const { openWorkspaceTunnels } = sshHelpersMod;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ssh-bp17-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const sshConfig = path.join(root, "ssh_config");
+  fs.writeFileSync(sshConfig, "Host gpu-node\n  HostName 10.10.0.5\n", "utf8");
+
+  // 1) openWorkspaceTunnels 第 2 条隧道失败时，立即回滚关闭第 1 条已打开的隧道
+  const openedHandles = [];
+  const closedOnRollback = [];
+  let openCalls = 0;
+  await assert.rejects(
+    () =>
+      openWorkspaceTunnels({
+        transport: {
+          async execSsh() {
+            return { stdout: "", stderr: "", exitCode: 0 };
+          },
+          async openTunnelProcess(params) {
+            openCalls += 1;
+            if (openCalls === 2) {
+              throw new Error("second tunnel bind failed");
+            }
+            const handle = { channel: params.channel, killed: false, kill() { this.killed = true; } };
+            openedHandles.push(handle);
+            return handle;
+          },
+          async probeLoopbackPort() {
+            return { ok: true, latencyMs: 1 };
+          },
+          async closeTunnelProcess(handle) {
+            closedOnRollback.push(handle);
+          }
+        },
+        host: "gpu-node",
+        connectTimeoutSec: 5,
+        defaultConnectTimeoutSec: 5
+      }),
+    /second tunnel bind failed/
+  );
+  assert.equal(openedHandles.length, 1);
+  assert.equal(closedOnRollback.length, 1, "第 2 条隧道开启失败必须回收前面已开启的隧道");
+  assert.equal(closedOnRollback[0], openedHandles[0]);
+
+  // 2) 启动期前 2 次 probeLoopbackPort 未就绪，第 3 次返回 ok: true -> 成功建链
+  let connectProbeCalls = 0;
+  const delayedMock = createFakeSshTransport();
+  const delayedTransport = {
+    ...delayedMock.transport,
+    async probeLoopbackPort() {
+      connectProbeCalls += 1;
+      if (connectProbeCalls <= 4) {
+        return { ok: false, latencyMs: null, detail: "tunnel_starting" };
+      }
+      return { ok: true, latencyMs: 3, detail: "tcp_connected" };
+    }
+  };
+  const readyMgr = new SshWorkspaceManager({
+    sshConfigFile: sshConfig,
+    transport: delayedTransport,
+    tunnelReadyMaxAttempts: 5,
+    tunnelReadyIntervalMs: 5
+  });
+  const readySnap = await readyMgr.connect({ host: "gpu-node", autoReconnect: false });
+  assert.equal(readySnap.state, "connected");
+  assert.equal(readySnap.tunnelHealthy, true);
+  assert.ok(connectProbeCalls >= 5, "应在启动阶段轮询直至隧道就绪");
+  await readyMgr.dispose();
+
+  // 3) autoReconnect: true 时首次 reconnect() 失败应自动调度后续续连直至恢复 connected
+  const autoMock = createFakeSshTransport({ execFailCount: 2 });
+  const autoMgr = new SshWorkspaceManager({
+    sshConfigFile: sshConfig,
+    transport: autoMock.transport,
+    maxReconnectAttempts: 3,
+    baseReconnectDelayMs: 10,
+    maxReconnectDelayMs: 20,
+    tunnelReadyMaxAttempts: 2,
+    tunnelReadyIntervalMs: 5
+  });
+  const errInit = await autoMgr.connect({ host: "gpu-node", autoReconnect: true });
+  assert.equal(errInit.state, "error");
+
+  const firstAttempt = await autoMgr.reconnect({ immediate: true });
+  assert.equal(firstAttempt.state, "error");
+  assert.equal(firstAttempt.reconnectAttempts, 1);
+  assert.ok(firstAttempt.nextReconnectDelayMs !== null, "autoReconnect=true 时必须自动预约下一次重连");
+
+  for (let i = 0; i < 20; i += 1) {
+    if (autoMgr.getStatusSnapshot().state === "connected") break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const recovered = autoMgr.getStatusSnapshot();
+  assert.equal(recovered.state, "connected");
+  assert.equal(recovered.reconnectAttempts, 0);
+  await autoMgr.dispose();
 });

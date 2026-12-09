@@ -71,6 +71,16 @@ function createFakeSessionBackendFactory() {
     let model = context.model ?? { provider: "deepseek", modelId: "deepseek-chat" };
     let thinkingLevel = context.thinkingLevel ?? "medium";
     let promptSeq = 0;
+    const approvalRules = [
+      {
+        id: "rule-m18-1",
+        sessionId: context.sessionId,
+        toolName: "bash",
+        signature: "bash:echo ok",
+        summary: "echo ok",
+        createdAt: new Date().toISOString()
+      }
+    ];
 
     const emit = (ev) => {
       for (const cb of [...listeners]) cb({ sessionId: context.sessionId, ...ev });
@@ -118,6 +128,23 @@ function createFakeSessionBackendFactory() {
       },
       getPendingApprovals() {
         return [];
+      },
+      listSessionApprovalRules() {
+        return [...approvalRules];
+      },
+      revokeSessionApprovalRule(idOrSignature) {
+        if (!idOrSignature) {
+          const count = approvalRules.length;
+          approvalRules.length = 0;
+          return count;
+        }
+        const before = approvalRules.length;
+        for (let i = approvalRules.length - 1; i >= 0; i -= 1) {
+          if (approvalRules[i].id === idOrSignature || approvalRules[i].signature === idOrSignature) {
+            approvalRules.splice(i, 1);
+          }
+        }
+        return before - approvalRules.length;
       },
       getState() {
         return { sessionId: context.sessionId, permissionMode: mode, model, thinkingLevel, isRunning: false };
@@ -261,15 +288,17 @@ test("M18-3 multi-subscriber auth gates, 1 writer + 2 spectators streaming, 409 
     assert.equal(res.json.events.some((e) => e.type === "text_delta" && e.delta === "echo:hello from writer"), true);
   }
 
-  // 4. 所有 7 条写路由严格拦截非持有者（409 WRITE_LOCK_HELD），涵盖 Header 与 Body clientId 两种形式
+  // 4. 所有写路由严格拦截非持有者（409 WRITE_LOCK_HELD），涵盖 Header 与 Body clientId 两种形式
   const blockedRoutes = [
+    ["/sessions/ensure", { sessionId: sid, cwd: workDir }],
     ["/sessions/prompt", { sessionId: sid, message: "hijack" }],
     ["/sessions/abort", { sessionId: sid }],
     ["/sessions/mode", { sessionId: sid, mode: "plan" }],
     ["/sessions/model", { sessionId: sid, provider: "openai", modelId: "gpt-4o" }],
     ["/sessions/thinking", { sessionId: sid, level: "high" }],
     ["/sessions/compact", { sessionId: sid }],
-    ["/sessions/stop", { sessionId: sid }]
+    ["/sessions/stop", { sessionId: sid }],
+    ["/approvals/rules/revoke", { sessionId: sid, id: "rule-m18-1" }]
   ];
   for (const [routePath, payload] of blockedRoutes) {
     const viaHeader = await rawHttpRequest({
@@ -296,15 +325,27 @@ test("M18-3 multi-subscriber auth gates, 1 writer + 2 spectators streaming, 409 
     assert.equal(viaBody.json.lockEpoch, 1);
   }
 
-  // 未附带 clientId 的单端兼容请求仍正常放行
-  const legacyMode = await rawHttpRequest({
+  // 活跃写锁存在期间，不附带 clientId 的匿名请求严禁走 legacyBypass，必须被 409 WRITE_LOCK_HELD 拒绝
+  const anonBlockedMode = await rawHttpRequest({
     port: started.port,
     method: "POST",
     reqPath: "/sessions/mode",
     headers: baseHeaders(),
     body: JSON.stringify({ sessionId: sid, mode: "acceptEdits" })
   });
-  assert.equal(legacyMode.status, 200);
+  assert.equal(anonBlockedMode.status, 409);
+  assert.equal(anonBlockedMode.json.code, "WRITE_LOCK_HELD");
+
+  // 持锁期间既未传 fromClientId 也未传 expectedLockEpoch（且非 force）时拒绝强行 handover 抢锁
+  const illegalBlindHandover = await rawHttpRequest({
+    port: started.port,
+    method: "POST",
+    reqPath: "/sessions/lock/handover",
+    headers: baseHeaders("cli-1"),
+    body: JSON.stringify({ sessionId: sid, toClientId: "cli-1", toClientType: "cli" })
+  });
+  assert.equal(illegalBlindHandover.status, 409);
+  assert.equal(illegalBlindHandover.json.code, "WRITE_LOCK_HELD");
 
   // 非持锁观战端直接 claim / release 亦被 409 拦截
   const illegalClaim = await rawHttpRequest({
@@ -326,6 +367,53 @@ test("M18-3 multi-subscriber auth gates, 1 writer + 2 spectators streaming, 409 
   });
   assert.equal(illegalRelease.status, 409);
   assert.equal(illegalRelease.json.code, "WRITE_LOCK_HELD");
+
+  // 外部调用禁止通过 force: true 强行抢锁/释放锁（返回 403 EFORBIDDEN）
+  const forceReleaseDenied = await rawHttpRequest({
+    port: started.port,
+    method: "POST",
+    reqPath: "/sessions/lock/release",
+    headers: baseHeaders("cli-1"),
+    body: JSON.stringify({ sessionId: sid, clientId: "cli-1", force: true })
+  });
+  assert.equal(forceReleaseDenied.status, 403);
+  assert.equal(forceReleaseDenied.json.code, "EFORBIDDEN");
+
+  const forceHandoverDenied = await rawHttpRequest({
+    port: started.port,
+    method: "POST",
+    reqPath: "/sessions/lock/handover",
+    headers: baseHeaders("cli-1"),
+    body: JSON.stringify({
+      sessionId: sid,
+      fromClientId: "desk-1",
+      toClientId: "cli-1",
+      toClientType: "cli",
+      force: true
+    })
+  });
+  assert.equal(forceHandoverDenied.status, 403);
+  assert.equal(forceHandoverDenied.json.code, "EFORBIDDEN");
+
+  // 持有 writer 锁期间可通过 GET /approvals/rules 与 POST /approvals/rules/revoke 查询并吊销审批规则
+  const rulesBefore = await rawHttpRequest({
+    port: started.port,
+    reqPath: `/approvals/rules?sessionId=${sid}`,
+    headers: { Host: `127.0.0.1:${started.port}`, "X-Equaxis-Token": token }
+  });
+  assert.equal(rulesBefore.status, 200);
+  assert.equal(rulesBefore.json.rules.length, 1);
+
+  const revokeRuleRes = await rawHttpRequest({
+    port: started.port,
+    method: "POST",
+    reqPath: "/approvals/rules/revoke",
+    headers: baseHeaders("desk-1"),
+    body: JSON.stringify({ sessionId: sid, id: "rule-m18-1" })
+  });
+  assert.equal(revokeRuleRes.status, 200);
+  assert.equal(revokeRuleRes.json.removed, 1);
+  assert.equal(revokeRuleRes.json.rules.length, 0);
 
   // 5. 并发 handover 抢占仲裁：仅 1 路凭 expectedLockEpoch=1 成功升任 writer，其余返回 409 LOCK_EPOCH_CONFLICT
   const [raceA, raceB] = await Promise.all([
@@ -386,6 +474,16 @@ test("M18-3 multi-subscriber auth gates, 1 writer + 2 spectators streaming, 409 
   assert.equal(relRes.status, 200);
   assert.equal(relRes.json.released, true);
   assert.equal(relRes.json.seq, 3);
+
+  // 写锁释放处于无锁状态时，未附带 clientId 的单端兼容请求仍可正常放行
+  const legacyUnlockedMode = await rawHttpRequest({
+    port: started.port,
+    method: "POST",
+    reqPath: "/sessions/mode",
+    headers: baseHeaders(),
+    body: JSON.stringify({ sessionId: sid, mode: "acceptEdits" })
+  });
+  assert.equal(legacyUnlockedMode.status, 200);
 
   const reClaim = await rawHttpRequest({
     port: started.port,

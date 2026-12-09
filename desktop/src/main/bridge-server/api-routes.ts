@@ -1,12 +1,20 @@
-import type http from "node:http";
+import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import path from "node:path";
 import type { DesktopRuntime } from "../desktop-runtime.js";
+import {
+  MCP_SANDBOX_HOST,
+  MCP_SANDBOX_SCHEME,
+  type McpSandboxStore
+} from "../mcp-sandbox-protocol.js";
 import {
   extractRequestToken,
   readJsonBody,
   sendJson,
   timingSafeTokenEqual
 } from "./http-security.js";
+
+const BRIDGE_MCP_SANDBOX_DOC_GET_RE = /^\/api\/mcp-sandbox-doc\/([0-9a-f-]{36})\.html$/i;
 
 export interface BridgeApiRequestContext {
   req: IncomingMessage;
@@ -19,6 +27,7 @@ export interface BridgeApiRequestContext {
   server: http.Server;
   requestedPort: number;
   authToken: string;
+  mcpSandboxStore?: McpSandboxStore;
 }
 
 export async function handleBridgeApiRequest(ctx: BridgeApiRequestContext): Promise<boolean> {
@@ -32,8 +41,25 @@ export async function handleBridgeApiRequest(ctx: BridgeApiRequestContext): Prom
     runtime,
     server,
     requestedPort,
-    authToken
+    authToken,
+    mcpSandboxStore
   } = ctx;
+
+  // Web Bridge 隔离 MCP App 沙箱文档读取：由 128-bit UUID 作为一次性能力令牌供 <iframe sandbox="allow-scripts" src> 独立承载响应头 CSP
+  const sandboxDocMatch =
+    req.method === "GET" ? BRIDGE_MCP_SANDBOX_DOC_GET_RE.exec(pathname) : null;
+  if (sandboxDocMatch) {
+    if (!mcpSandboxStore) {
+      sendJson(res, 404, { ok: false, error: "Not found" });
+      return true;
+    }
+    const resolved = mcpSandboxStore.resolve(
+      `${MCP_SANDBOX_SCHEME}://${MCP_SANDBOX_HOST}/${sandboxDocMatch[1]}.html`
+    );
+    res.writeHead(resolved.status, resolved.headers);
+    res.end(resolved.body);
+    return true;
+  }
 
   if (req.method === "GET" && pathname === "/api/health") {
     const engineHealth = await runtime.nativeClient.health();
@@ -176,7 +202,7 @@ export async function handleBridgeApiRequest(ctx: BridgeApiRequestContext): Prom
         sendJson(res, 400, { ok: false, error: "Query parameter 'limit' must be a positive integer" });
         return true;
       }
-      limit = parsedLimit;
+      limit = Math.min(parsedLimit, 1000);
     }
     sendJson(res, 200, await runtime.agentEventsDelta({ since, sessionId, limit }));
     return true;
@@ -214,6 +240,43 @@ export async function handleBridgeApiRequest(ctx: BridgeApiRequestContext): Prom
 
   if (req.method === "GET" && pathname === "/api/connectors/policies") {
     sendJson(res, 200, await runtime.connectorPoliciesGet());
+    return true;
+  }
+
+  if (req.method === "POST" && pathname === "/api/mcp-sandbox-doc") {
+    if (!mcpSandboxStore) {
+      sendJson(res, 404, { ok: false, error: "Not found" });
+      return true;
+    }
+    const contentType = String(req.headers["content-type"] ?? "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    if (contentType !== "application/json") {
+      sendJson(res, 415, {
+        ok: false,
+        error: "Unsupported Media Type: Content-Type must be application/json"
+      });
+      return true;
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = await readJsonBody(req);
+    } catch {
+      sendJson(res, 400, { ok: false, error: "Invalid JSON request body" });
+      return true;
+    }
+    const html = typeof body.html === "string" ? body.html : "";
+    try {
+      const schemeUrl = mcpSandboxStore.register(html);
+      const docName = path.posix.basename(new URL(schemeUrl).pathname);
+      sendJson(res, 200, { ok: true, url: `/api/mcp-sandbox-doc/${docName}` });
+    } catch (err) {
+      sendJson(res, 400, {
+        ok: false,
+        error: err instanceof Error ? err.message : "Invalid MCP sandbox document"
+      });
+    }
     return true;
   }
 

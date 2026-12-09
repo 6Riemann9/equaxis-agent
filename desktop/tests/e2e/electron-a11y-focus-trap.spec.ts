@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { _electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
+import { assertUiInvariants } from "./ui-invariants";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..", "..");
@@ -188,6 +189,7 @@ test.describe("Equaxis Desktop 无障碍焦点陷阱与 Esc 焦点归还 E2E", (
       await expect(cheatsheetModal).toHaveAttribute("role", "dialog");
       await expect(cheatsheetModal).toHaveAttribute("aria-modal", "true");
       await expect(window.getByTestId("cheatsheet-search-input")).toBeFocused({ timeout: 10_000 });
+      await assertUiInvariants(window, "a11y-cheatsheet-open");
 
       // Shift+Tab 从搜索框回绕到弹窗最后一个可聚焦元素
       await window.keyboard.press("Shift+Tab");
@@ -224,6 +226,7 @@ test.describe("Equaxis Desktop 无障碍焦点陷阱与 Esc 焦点归还 E2E", (
       await expect(window.getByTestId("project-create-modal")).toBeHidden({ timeout: 10_000 });
       await expect(newProjectBtn).toBeFocused({ timeout: 10_000 });
 
+      await assertUiInvariants(window, "a11y-modals-restored");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();

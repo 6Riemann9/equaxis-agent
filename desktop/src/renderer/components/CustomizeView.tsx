@@ -304,7 +304,10 @@ export const CustomizeView: React.FC = () => {
   };
 
   // Doctor 检查统计
-  const doctorChecks = harnessSnapshot?.doctor?.checks ?? [];
+  const doctorChecks = useMemo(
+    () => harnessSnapshot?.doctor?.checks ?? [],
+    [harnessSnapshot]
+  );
   const doctorPassCount = useMemo(
     () => doctorChecks.filter((c) => c.ok).length,
     [doctorChecks]

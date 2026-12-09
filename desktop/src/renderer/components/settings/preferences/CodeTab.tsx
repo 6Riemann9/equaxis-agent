@@ -52,8 +52,8 @@ export const CodeTab: React.FC = () => {
         title={t("prefs.code.appearance")}
         description={t("prefs.code.appearanceDesc")}
       >
-        <div className="grid grid-cols-1 gap-3.5 p-4 sm:grid-cols-2">
-          <div className="space-y-2">
+        <div className="grid grid-cols-1 gap-3.5 p-4 @[580px]:grid-cols-2">
+          <div className="min-w-0 space-y-2">
             <SelectControl<CodeThemeLight>
               className="w-full"
               value={settings.code.lightCodeTheme}
@@ -67,7 +67,7 @@ export const CodeTab: React.FC = () => {
               fontFamily={codeFontInput}
             />
           </div>
-          <div className="space-y-2">
+          <div className="min-w-0 space-y-2">
             <SelectControl<CodeThemeDark>
               className="w-full"
               value={settings.code.darkCodeTheme}
@@ -100,7 +100,7 @@ export const CodeTab: React.FC = () => {
                 }
               }}
               placeholder={t("prefs.code.codeFontPlaceholder")}
-              className="h-8 w-44 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
+              className="h-8 w-44 max-w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
             />
           }
         />

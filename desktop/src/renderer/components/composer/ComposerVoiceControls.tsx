@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, Mic, MicOff, X } from "lucide-react";
+import { Loader2, Mic, MicOff, Square, Volume2, VolumeX, X } from "lucide-react";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../../lib/client";
 import { useT, type Locale } from "../../lib/i18n";
+import { desktopTtsPlayer, useTtsPlayerSnapshot } from "../../lib/tts-player";
+import { normalizeTtsSettings } from "../../lib/tts-text-splitter";
 import {
   appendDictationTranscript,
   arrayBufferToBase64,
@@ -375,6 +377,69 @@ export const ComposerVoiceButton: React.FC<{
         </>
       ) : (
         <Mic className="h-3.5 w-3.5" />
+      )}
+    </button>
+  );
+};
+
+/** 输入框右侧语音播报快捷开关（播报中一键停止，空闲时一键切换自动朗读） */
+export const ComposerTtsButton: React.FC<
+  {
+    locale?: Locale;
+  } & Partial<{ isZh: boolean }>
+> = ({ locale, isZh }) => {
+  const t = useT(resolveVoiceUiLocale(locale, isZh));
+  const rawTts = useDesktopStore((s) => s.settings.tts);
+  const updateSettings = useDesktopStore((s) => s.updateSettings);
+  const ttsSnap = useTtsPlayerSnapshot();
+  const tts = useMemo(() => normalizeTtsSettings(rawTts), [rawTts]);
+
+  if (!tts.enabled) return null;
+
+  const isActive = ttsSnap.status !== "idle";
+  const label = isActive
+    ? t("ccs.tts.stopPlayback")
+    : tts.autoRead
+      ? t("ccs.tts.autoReadOn")
+      : t("ccs.tts.autoReadOff");
+
+  const handleClick = () => {
+    if (isActive) {
+      desktopTtsPlayer.stop(true);
+      return;
+    }
+    const nextAutoRead = !tts.autoRead;
+    if (!nextAutoRead) {
+      desktopTtsPlayer.stop(true);
+    }
+    void updateSettings({ tts: { autoRead: nextAutoRead } });
+  };
+
+  return (
+    <button
+      type="button"
+      data-testid="composer-tts-btn"
+      onClick={handleClick}
+      aria-pressed={isActive || tts.autoRead}
+      aria-label={label}
+      title={label}
+      className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors ${
+        isActive
+          ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/45"
+          : tts.autoRead
+            ? "text-[var(--accent-primary)] hover:bg-[var(--accent-soft)]"
+            : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+      }`}
+    >
+      {isActive ? (
+        <>
+          <Square className="h-3 w-3 fill-current" />
+          <span className="absolute top-1 right-1 h-1.5 w-1.5 animate-ping rounded-full bg-[var(--accent-primary)]" />
+        </>
+      ) : tts.autoRead ? (
+        <Volume2 className="h-3.5 w-3.5" />
+      ) : (
+        <VolumeX className="h-3.5 w-3.5" />
       )}
     </button>
   );

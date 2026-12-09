@@ -58,12 +58,18 @@ test("(a) equaxis ext init my-tool 生成骨架并通过真实 tsc --noEmit 零�
   assert.equal(fs.existsSync(contractFile), true);
   assert.equal(fs.existsSync(testFile), true);
 
-  // 真实 tsc --noEmit（strict 模式，独立于主仓 node_modules）验证 0 类型错误
-  const tscRes = spawnSync(process.execPath, [tscBin, "--noEmit", "--strict", tsFile], {
-    cwd: extDir,
-    encoding: "utf8",
-    windowsHide: true
-  });
+  // 真实 tsc --noEmit（strict 模式，隔离宿主全局残缺 @types/node，验证 0 类型错误）
+  const emptyTypeRootsDir = path.join(sandbox, ".empty-types");
+  fs.mkdirSync(emptyTypeRootsDir, { recursive: true });
+  const tscRes = spawnSync(
+    process.execPath,
+    [tscBin, "--noEmit", "--strict", "--skipLibCheck", "--typeRoots", emptyTypeRootsDir, tsFile],
+    {
+      cwd: extDir,
+      encoding: "utf8",
+      windowsHide: true
+    }
+  );
   assert.equal(tscRes.status, 0, `tsc --noEmit failed:\n${tscRes.stdout}\n${tscRes.stderr}`);
 
   // 生成的骨架单元测试也可在隔离目录直接运行通过

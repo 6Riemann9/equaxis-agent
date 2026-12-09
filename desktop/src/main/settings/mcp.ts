@@ -149,7 +149,7 @@ export function saveMcpServers(
   params: { servers?: McpServerEntry[]; rawJson?: string },
   userMcpFile: string = defaultMcpServersPath()
 ): McpConfigData {
-  let listToSave: McpServerEntry[] = [];
+  const listToSave: McpServerEntry[] = [];
 
   if (typeof params?.rawJson === "string" && params.rawJson.trim()) {
     let parsed: unknown;

@@ -27,7 +27,7 @@ const DEFAULT_SAFE_ENV_KEYS = new Set([
 ]);
 
 const SECRET_KEY_RE =
-  /(?:api[-_]?key|secret|token|password|passwd|credential|private[-_]?key|aws_|anthropic|openai|deepseek|gemini)/i;
+  /(?:api[-_]?key|secret|token|password|passwd|credential|private[-_]?key|equaxis_vault_key_|aws_|anthropic|openai|deepseek|gemini)/i;
 
 function resolvePosix(target) {
   const normalized = String(target).replaceAll("\\", "/");
@@ -156,7 +156,7 @@ const LINUX_NETNS_UDS_BRIDGE_SCRIPT = [
   "srv.once('error',(e)=>{process.stderr.write((e&&e.message||String(e))+'\\n');process.exit(126);});",
   "srv.listen(0,'127.0.0.1',()=>{",
   "  const port=srv.address().port,url='http://127.0.0.1:'+port;",
-  "  const env={...process.env,HTTP_PROXY:url,HTTPS_PROXY:url,ALL_PROXY:url,http_proxy:url,https_proxy:url,all_proxy:url,NO_PROXY:'localhost,127.0.0.1,::1',no_proxy:'localhost,127.0.0.1,::1',EQUAXIS_SANDBOX_PROXY:'1'};",
+  "  const noProxy=process.env.EQUAXIS_SANDBOX_ALLOW_LOOPBACK==='1'?'localhost,127.0.0.1,::1':'';const env={...process.env,HTTP_PROXY:url,HTTPS_PROXY:url,ALL_PROXY:url,http_proxy:url,https_proxy:url,all_proxy:url,NO_PROXY:noProxy,no_proxy:noProxy,EQUAXIS_SANDBOX_PROXY:'1'};",
   "  const ch=spawn(cmd,args,{stdio:'inherit',env});",
   "  const fwd=(s)=>{try{if(ch.pid)ch.kill(s);}catch{}};",
   "  process.on('SIGTERM',()=>fwd('SIGTERM'));process.on('SIGINT',()=>fwd('SIGINT'));",
@@ -505,9 +505,17 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
 
   const env = buildSanitizedEnv(options.baseEnv ?? process.env, spec.envPolicy);
   if (!useKernelProxyBridge && validProxyPort && isNetFilterPolicy) {
-    Object.assign(env, buildProxyEnv(`http://127.0.0.1:${validProxyPort}`));
+    Object.assign(
+      env,
+      buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
+        allowLoopback: spec.network === "loopback"
+      })
+    );
   } else if (useKernelProxyBridge && guestSocketPath) {
     env.EQUAXIS_SANDBOX_UDS_BRIDGE = guestSocketPath;
+    if (spec.network === "loopback") {
+      env.EQUAXIS_SANDBOX_ALLOW_LOOPBACK = "1";
+    }
   }
 
   const execTail =
@@ -604,7 +612,12 @@ export function buildMacosSeatbeltInvocation(spec, command, args = [], options =
   const profile = buildMacosSeatbeltProfile(spec, { ...options, proxyPort: validProxyPort });
   const env = buildSanitizedEnv(options.baseEnv ?? process.env, spec.envPolicy);
   if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
-    Object.assign(env, buildProxyEnv(`http://127.0.0.1:${validProxyPort}`));
+    Object.assign(
+      env,
+      buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
+        allowLoopback: spec.network === "loopback"
+      })
+    );
   }
   return {
     command: options.sandboxExecPath ?? "/usr/bin/sandbox-exec",
@@ -637,7 +650,12 @@ export function buildWindowsRestrictedInvocation(spec, command, args = [], optio
   env.EQUAXIS_SANDBOX_NETWORK = spec.network;
   env.EQUAXIS_SANDBOX_WRITABLE_PATHS = (spec.writablePaths ?? []).join(";");
   if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
-    Object.assign(env, buildProxyEnv(`http://127.0.0.1:${validProxyPort}`));
+    Object.assign(
+      env,
+      buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
+        allowLoopback: spec.network === "loopback"
+      })
+    );
   }
   const backend =
     effectiveEngine === "windows-appcontainer" || windowsNetworkIsolated
@@ -703,7 +721,10 @@ export function buildContainerInvocation(spec, command, args = [], options = {})
     if (allowHostGateway) {
       runArgs.push("--add-host=host.docker.internal:host-gateway");
     }
-    const proxyEnv = buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, { containerHost: true });
+    const proxyEnv = buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
+      containerHost: true,
+      allowLoopback: spec.network === "loopback"
+    });
     Object.assign(env, proxyEnv);
   }
 

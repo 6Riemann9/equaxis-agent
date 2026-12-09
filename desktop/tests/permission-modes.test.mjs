@@ -29,23 +29,41 @@ const BASE_CONFIG = {
   }
 };
 
-test("detectSandboxEnvironment only enables inside isolated container/bwrap/microvm", () => {
+test("detectSandboxEnvironment rejects spoofable bare env vars and enables only inside verified sandbox/container", () => {
   assert.equal(detectSandboxEnvironment({}, { platform: "win32", fileExists: () => false }), false);
+  // 单独设置裸环境变量不能伪造沙箱身份，防止宿主误解锁 bypass 模式
   assert.equal(
     detectSandboxEnvironment({ EQUAXIS_SANDBOXED: "1" }, { platform: "win32", fileExists: () => false }),
-    true
+    false
   );
   assert.equal(
     detectSandboxEnvironment(
       { EQUAXIS_SANDBOX_BACKEND: "bwrap" },
       { platform: "linux", fileExists: () => false }
     ),
+    false
+  );
+  assert.equal(
+    detectSandboxEnvironment(
+      { KUBERNETES_SERVICE_HOST: "10.0.0.1", FIRECRACKER_VM: "1" },
+      { platform: "linux", fileExists: () => false }
+    ),
+    false
+  );
+  assert.equal(
+    detectSandboxEnvironment(
+      { KUBERNETES_SERVICE_HOST: "10.0.0.1" },
+      {
+        platform: "linux",
+        fileExists: (p) => p === "/var/run/secrets/kubernetes.io/serviceaccount/token"
+      }
+    ),
     true
   );
   assert.equal(
     detectSandboxEnvironment(
       { EQUAXIS_SANDBOXED: "0", EQUAXIS_SANDBOX_BACKEND: "bwrap" },
-      { platform: "linux", fileExists: () => true }
+      { platform: "linux", fileExists: () => true, isKernelIsolated: true }
     ),
     false
   );
@@ -53,6 +71,13 @@ test("detectSandboxEnvironment only enables inside isolated container/bwrap/micr
     detectSandboxEnvironment(
       {},
       { platform: "linux", fileExists: (p) => p === "/.dockerenv" }
+    ),
+    true
+  );
+  assert.equal(
+    detectSandboxEnvironment(
+      { EQUAXIS_SANDBOX_BACKEND: "bwrap" },
+      { platform: "linux", fileExists: () => false, isKernelIsolated: () => true }
     ),
     true
   );
@@ -322,6 +347,13 @@ test("permission-modes matches shared #protocol/permission isolated backends and
 
   assert.equal(
     detectSandboxEnvironment({ EQUAXIS_SANDBOX_BACKEND: "seatbelt" }, { platform: "darwin", fileExists: () => false }),
+    false
+  );
+  assert.equal(
+    detectSandboxEnvironment(
+      { EQUAXIS_SANDBOX_BACKEND: "seatbelt" },
+      { platform: "darwin", fileExists: () => false, isKernelIsolated: () => true }
+    ),
     true
   );
   assert.equal(
@@ -329,19 +361,26 @@ test("permission-modes matches shared #protocol/permission isolated backends and
       { EQUAXIS_SANDBOX_BACKEND: "windows-restricted-token" },
       { platform: "win32", fileExists: () => false }
     ),
+    false
+  );
+  assert.equal(
+    detectSandboxEnvironment(
+      { EQUAXIS_SANDBOX_BACKEND: "windows-restricted-token" },
+      { platform: "win32", fileExists: () => false, isKernelIsolated: true }
+    ),
     true
   );
   assert.equal(
     detectSandboxEnvironment(
       { EQUAXIS_SANDBOX_BACKEND: "ssh", EQUAXIS_SANDBOXED: "1" },
-      { platform: "linux", fileExists: () => false }
+      { platform: "linux", fileExists: () => false, isKernelIsolated: true }
     ),
     false
   );
   assert.equal(
     detectSandboxEnvironment(
       { EQUAXIS_SANDBOX_BACKEND: "host", EQUAXIS_SANDBOXED: "1" },
-      { platform: "linux", fileExists: () => false }
+      { platform: "linux", fileExists: () => false, isKernelIsolated: true }
     ),
     false
   );
@@ -396,4 +435,47 @@ test("A11: permission-modes.ts delegates evaluation to #protocol/permission with
   });
   assert.equal(delegatedAutoHigh.decision, directAutoHigh.decision);
   assert.equal(delegatedAutoHigh.decision, "ask");
+});
+
+test("multi_edit triggers external edit approval whenever any files/edits entry leaves workspace", async () => {
+  const outsidePath = path.resolve(repoRoot, "..", "outside-secret.txt");
+  const insideFilesOnly = await evaluateToolPermission({
+    mode: "acceptEdits",
+    toolName: "multi_edit",
+    input: { files: [{ path: "src/a.ts" }, { path: "src/b.ts" }] },
+    reliabilityConfig: BASE_CONFIG,
+    cwd: repoRoot,
+    sandboxed: false,
+    repoRoot
+  });
+  assert.equal(insideFilesOnly.allowed, true);
+  assert.equal(insideFilesOnly.decision, "allow");
+
+  const mixedFiles = await evaluateToolPermission({
+    mode: "acceptEdits",
+    toolName: "multi_edit",
+    input: {
+      files: [{ path: "src/a.ts" }, { path: outsidePath }]
+    },
+    reliabilityConfig: BASE_CONFIG,
+    cwd: repoRoot,
+    sandboxed: false,
+    repoRoot
+  });
+  assert.equal(mixedFiles.allowed, false);
+  assert.equal(mixedFiles.decision, "ask");
+
+  const mixedEdits = await evaluateToolPermission({
+    mode: "acceptEdits",
+    toolName: "multi_edit",
+    input: {
+      edits: [{ path: "src/a.ts" }, { file_path: outsidePath }]
+    },
+    reliabilityConfig: BASE_CONFIG,
+    cwd: repoRoot,
+    sandboxed: false,
+    repoRoot
+  });
+  assert.equal(mixedEdits.allowed, false);
+  assert.equal(mixedEdits.decision, "ask");
 });

@@ -63,6 +63,8 @@ export function createHubDaemonManager(options = {}) {
       : String(options.host).trim();
   const allowNonLoopback = options.allowNonLoopback === true;
   const containerBridge = options.containerBridge === true;
+  const allowedOrigins = options.allowedOrigins;
+  const allowDevOrigin = options.allowDevOrigin === true;
 
   let effectiveHost = rawHost;
   if (containerBridge) {
@@ -177,6 +179,8 @@ export function createHubDaemonManager(options = {}) {
         effectiveHost,
         allowNonLoopback,
         containerBridge,
+        allowedOrigins,
+        allowDevOrigin,
         parsedPort,
         version,
         maxEventBufferSize,
@@ -383,6 +387,35 @@ export function createHubDaemonManager(options = {}) {
     });
   }
 
+  async function listApprovalRules(filter = {}) {
+    if (ownedServer) {
+      const rules = ownedServer.listManagedApprovalRules(filter);
+      return { ok: true, rules, count: rules.length };
+    }
+    const qs = new URLSearchParams();
+    if (filter?.sessionId) qs.set("sessionId", String(filter.sessionId));
+    if (filter?.cwd) qs.set("cwd", String(filter.cwd));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return await lifecycle.requestControl("GET", `/approvals/rules${suffix}`);
+  }
+
+  async function revokeApprovalRule({ sessionId, cwd, idOrSignature, clientId } = {}) {
+    if (ownedServer) {
+      return await ownedServer.revokeManagedApprovalRule({
+        sessionId,
+        cwd,
+        idOrSignature,
+        clientId
+      });
+    }
+    return await lifecycle.requestControl("POST", "/approvals/rules/revoke", {
+      ...(sessionId ? { sessionId } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(idOrSignature ? { idOrSignature } : {}),
+      ...(clientId ? { clientId } : {})
+    });
+  }
+
   async function callSwarmRoute(method, pathname, params = {}, timeoutMs = 20_000) {
     if (ownedServer?.swarm) {
       return await ownedServer.swarm(pathname, params);
@@ -432,6 +465,8 @@ export function createHubDaemonManager(options = {}) {
     getEvents,
     listApprovals,
     resolveApproval,
+    listApprovalRules,
+    revokeApprovalRule,
     listSwarms: (projectRoot) => callSwarmRoute("GET", "/swarms", { projectRoot }),
     getSwarmOverview: (params) => callSwarmRoute("GET", "/swarms/overview", params),
     swarmModels: (projectRoot) => callSwarmRoute("GET", "/swarms/models", { projectRoot }),

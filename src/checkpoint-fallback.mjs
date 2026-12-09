@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ShadowCheckpointError } from "#sandbox/shadow-checkpoint";
-import { assertPathInside, listCheckpoints, restoreCheckpoint } from "#sandbox/workspace-guard";
+import { assertPathInside, assertSafeCheckpointId, listCheckpoints, restoreCheckpoint } from "#sandbox/workspace-guard";
 
 export const DEFAULT_TRACE_DIR = ".pi/runtime";
 export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
@@ -73,8 +73,9 @@ export function diffBuffersSimple(relPath, beforeBuf, afterBuf) {
 
 /** 计算 workspace-guard 降级快照目录与 meta.json 路径。 */
 export function getFallbackMetaPath(cwd, id, traceDir = DEFAULT_TRACE_DIR) {
+  const safeId = assertSafeCheckpointId(id);
   const { absPath: baseDir } = assertPathInside(path.join(traceDir, "checkpoints"), cwd);
-  const chkDir = path.join(baseDir, String(id));
+  const { absPath: chkDir } = assertPathInside(safeId, baseDir);
   return { chkDir, metaPath: path.join(chkDir, "meta.json") };
 }
 
@@ -130,10 +131,15 @@ export function diffFallbackCheckpoint({ cwd, traceDir, fromId, toId, maxDiffByt
   let unifiedDiff = "";
   let truncated = false;
   for (const entry of fromSnap.meta.files ?? []) {
-    const beforeBuf = entry.existed && entry.backupRel ? readBufferSafe(path.join(fromSnap.chkDir, entry.backupRel)) : null;
+    const beforeBuf =
+      entry.existed && entry.backupRel
+        ? readBufferSafe(assertPathInside(entry.backupRel, fromSnap.chkDir).absPath)
+        : null;
     const toEntry = toByPath.get(entry.relPath);
     const afterBuf = toSnap
-      ? (toEntry?.existed && toEntry?.backupRel ? readBufferSafe(path.join(toSnap.chkDir, toEntry.backupRel)) : null)
+      ? (toEntry?.existed && toEntry?.backupRel
+          ? readBufferSafe(assertPathInside(toEntry.backupRel, toSnap.chkDir).absPath)
+          : null)
       : readBufferSafe(assertPathInside(entry.relPath, cwd).absPath);
     const diffed = diffBuffersSimple(entry.relPath, beforeBuf, afterBuf);
     if (!diffed) continue;
@@ -173,11 +179,19 @@ export function restoreFallbackCheckpoint({ cwd, traceDir, targetId, dryRun, sta
     for (const entry of meta.files ?? []) {
       const { absPath, relPath } = assertPathInside(entry.relPath, cwd);
       if (entry.existed && entry.backupRel) {
-        const backupBuf = readBufferSafe(path.join(chkDir, entry.backupRel));
+        const backupBuf = readBufferSafe(assertPathInside(entry.backupRel, chkDir).absPath);
         const liveBuf = readBufferSafe(absPath);
         if (!liveBuf || (backupBuf && !backupBuf.equals(liveBuf))) restoredFiles.push(relPath);
-      } else if (!entry.existed && fs.existsSync(absPath)) {
-        deletedFiles.push(relPath);
+      } else if (!entry.existed) {
+        let targetStat = null;
+        try {
+          targetStat = fs.lstatSync(absPath);
+        } catch (err) {
+          if (err?.code !== "ENOENT") throw err;
+        }
+        if (targetStat) {
+          deletedFiles.push(relPath);
+        }
       }
     }
   } else {

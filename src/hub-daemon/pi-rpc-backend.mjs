@@ -11,10 +11,13 @@ import {
   buildPiRpcSpawnArgs,
   countDiffLines,
   createBackendTurnWatchdog,
+  deriveFallbackSessionSignature,
   extractAskUserSkeleton,
   extractAskUserToolData,
   extractToolFilePath,
   extractWriteAddedLines,
+  findMatchingSessionApprovalRule,
+  flushPendingApprovalRuleSyncs,
   formatToolOutput,
   isApprovalDialogRequest,
   isAskUserDialogRequest,
@@ -22,8 +25,10 @@ import {
   parseApprovalMetaFallback,
   parseEquaxisStatusPayload,
   pickSelectOptionForDecision,
+  recordSessionApprovalRule,
   resolveApprovalDialogEntry,
   resolveTimeoutSetting,
+  revokeSessionApprovalRulesWithSync,
   sendPromptRpcWithAutoSteer,
   summarizeToolArgs,
   syncInitialModelAndThinking,
@@ -56,13 +61,16 @@ export function createDefaultPiRpcSessionBackend({
   platform = process.platform,
   spawnImpl = spawn,
   isSandboxed = () => false,
-  onChildPid = () => {}
+  onChildPid = () => {},
+  activeToken = ""
 } = {}) {
   const eventListeners = new Set();
   const exitListeners = new Set();
   const pendingRequests = new Map();
   const pendingApprovalDialogs = new Map();
   const stagedStructuredApprovals = [];
+  const sessionApprovalRules = [];
+  const pendingApprovalRuleSyncCommands = [];
   const activeTools = new Map();
   const toolMessageByCallId = new Map();
 
@@ -213,6 +221,18 @@ export function createDefaultPiRpcSessionBackend({
           if (dialog?.timer) clearTimeout(dialog.timer);
           pendingApprovalDialogs.delete(pendingKey);
           syncWatchdogHold();
+          if (
+            resolved.outcome === "approved" &&
+            resolved.rememberForSession &&
+            dialog?.signature
+          ) {
+            recordSessionApprovalRule(
+              sessionApprovalRules,
+              dialog.toolName,
+              dialog.signature,
+              sessionId
+            );
+          }
           const decision =
             resolved.outcome === "approved"
               ? resolved.rememberForSession
@@ -384,7 +404,11 @@ export function createDefaultPiRpcSessionBackend({
         isEscalation: staged?.isEscalation ?? fallback.isEscalation,
         toolName: staged?.toolName ?? fallback.toolName,
         summary: staged?.summary ?? fallback.summary,
-        risk: staged?.risk ?? fallback.risk ?? "high"
+        risk: staged?.risk ?? fallback.risk ?? "high",
+        sessionSignature: staged?.sessionSignature,
+        ruleId: staged?.ruleId,
+        allowHint: staged?.allowHint,
+        rememberForSession: staged?.rememberForSession
       };
 
       if (permissionMode === "plan" || permissionMode === "dontAsk") {
@@ -415,6 +439,24 @@ export function createDefaultPiRpcSessionBackend({
           sendExtensionUiResponse(reqId, { value: "" });
         }
         return;
+      }
+
+      const signature =
+        meta.sessionSignature || deriveFallbackSessionSignature(meta.toolName, meta.summary);
+      if (!meta.isEscalation && meta.risk !== "blocked" && signature) {
+        const matchedRule = findMatchingSessionApprovalRule(sessionApprovalRules, signature);
+        if (matchedRule) {
+          matchedRule.matchCount = (matchedRule.matchCount ?? 0) + 1;
+          if (method === "confirm") {
+            sendExtensionUiResponse(reqId, { confirmed: true });
+          } else if (method === "select") {
+            const opts = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
+            sendExtensionUiResponse(reqId, pickSelectOptionForDecision(opts, "approve"));
+          } else {
+            sendExtensionUiResponse(reqId, { value: "" });
+          }
+          return;
+        }
       }
 
       const options = Array.isArray(raw.options) ? raw.options.map(String) : undefined;
@@ -452,6 +494,12 @@ export function createDefaultPiRpcSessionBackend({
         createdAt,
         isEscalation: meta.isEscalation,
         isApproval: true,
+        ...(signature ? { signature } : {}),
+        ...(meta.ruleId ? { ruleId: meta.ruleId } : {}),
+        ...(meta.allowHint ? { allowHint: meta.allowHint } : {}),
+        ...(meta.rememberForSession !== undefined
+          ? { rememberForSession: meta.rememberForSession }
+          : {}),
         timeoutMs,
         timer
       });
@@ -470,6 +518,12 @@ export function createDefaultPiRpcSessionBackend({
           interactionKind: "approval",
           dialogMethod: method,
           ...(options ? { options } : {}),
+          ...(signature ? { signature } : {}),
+          ...(meta.ruleId ? { ruleId: meta.ruleId } : {}),
+          ...(meta.allowHint ? { allowHint: meta.allowHint } : {}),
+          ...(meta.rememberForSession !== undefined
+            ? { rememberForSession: meta.rememberForSession }
+            : {}),
           isEscalation: meta.isEscalation,
           timeoutMs
         }
@@ -691,6 +745,15 @@ export function createDefaultPiRpcSessionBackend({
       toolMessageByCallId.clear();
       stagedStructuredApprovals.length = 0;
       emit({ sessionId, type: "status", isRunning: false });
+      if (pendingApprovalRuleSyncCommands.length > 0 && api.isAlive()) {
+        void flushPendingApprovalRuleSyncs({
+          pendingCommands: pendingApprovalRuleSyncCommands,
+          sendRpc,
+          isAlive: api.isAlive(),
+          isRunning: false,
+          activeToken
+        });
+      }
     }
   };
 
@@ -786,6 +849,8 @@ export function createDefaultPiRpcSessionBackend({
       activeTools.clear();
       toolMessageByCallId.clear();
       stagedStructuredApprovals.length = 0;
+      sessionApprovalRules.length = 0;
+      pendingApprovalRuleSyncCommands.length = 0;
 
       const resolvedCwd = path.resolve(String(startOpts.cwd || process.cwd()));
       const args = buildPiRpcSpawnArgs({ cliPath, sessionId, startOpts });
@@ -836,7 +901,7 @@ export function createDefaultPiRpcSessionBackend({
       spawned.once("exit", (code, signal) => {
         if (child !== spawned) return;
         stallWatchdog?.endTurn();
-        const stderrNote = sanitizeDiagnosticSummary(stderrBuffer, { maxLength: 240 });
+        const stderrNote = sanitizeDiagnosticSummary(stderrBuffer, { maxLength: 240, activeToken });
         earlyExitError = new Error(
           `Pi RPC process exited (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrNote ? `: ${stderrNote}` : ""}`
         );
@@ -858,7 +923,8 @@ export function createDefaultPiRpcSessionBackend({
           sendRpc,
           getEarlyExitError: () => earlyExitError,
           getStderr: () => stderrBuffer,
-          timeoutMs: readyTimeoutMs || 15_000
+          timeoutMs: readyTimeoutMs || 15_000,
+          activeToken
         });
       } catch (err) {
         await api.stop().catch(() => null);
@@ -877,7 +943,8 @@ export function createDefaultPiRpcSessionBackend({
           thinkingLevel = level;
         },
         emit,
-        sessionId
+        sessionId,
+        activeToken
       });
       if (!startOpts.thinkingLevel && typeof readyState?.thinkingLevel === "string" && readyState.thinkingLevel.trim()) {
         thinkingLevel = readyState.thinkingLevel.trim();
@@ -894,6 +961,8 @@ export function createDefaultPiRpcSessionBackend({
       clearPendingApprovals();
       activeTools.clear();
       toolMessageByCallId.clear();
+      sessionApprovalRules.length = 0;
+      pendingApprovalRuleSyncCommands.length = 0;
       isRunning = false;
 
       destroyStreamSafe(target?.stdin);
@@ -920,6 +989,15 @@ export function createDefaultPiRpcSessionBackend({
       if (!permissionModeSynced && permissionMode && !isRunning && !msgText.trimStart().startsWith("/")) {
         await api.setMode(permissionMode).catch((err) => {
           console.warn("[hub-daemon] deferred setMode sync warning:", err instanceof Error ? err.message : String(err));
+        });
+      }
+      if (pendingApprovalRuleSyncCommands.length > 0 && !isRunning && !msgText.trimStart().startsWith("/")) {
+        await flushPendingApprovalRuleSyncs({
+          pendingCommands: pendingApprovalRuleSyncCommands,
+          sendRpc,
+          isAlive: api.isAlive(),
+          isRunning: false,
+          activeToken
         });
       }
       const { resp, streamingBehavior } = await sendPromptRpcWithAutoSteer(sendRpc, params, isRunning);
@@ -1016,6 +1094,27 @@ export function createDefaultPiRpcSessionBackend({
       };
     },
     resolveApprovalDialog(approvalId, decision, responseValue) {
+      let targetDialog = pendingApprovalDialogs.get(approvalId);
+      if (!targetDialog) {
+        for (const candidate of pendingApprovalDialogs.values()) {
+          if (candidate.id === approvalId) {
+            targetDialog = candidate;
+            break;
+          }
+        }
+      }
+      if (
+        targetDialog &&
+        decision === "approve_session" &&
+        targetDialog.isApproval !== false &&
+        !targetDialog.isEscalation &&
+        targetDialog.risk !== "blocked"
+      ) {
+        const sig =
+          targetDialog.signature ||
+          deriveFallbackSessionSignature(targetDialog.toolName, targetDialog.summary);
+        recordSessionApprovalRule(sessionApprovalRules, targetDialog.toolName, sig, sessionId);
+      }
       return resolveApprovalDialogEntry({
         pendingApprovalDialogs,
         approvalId,
@@ -1029,6 +1128,20 @@ export function createDefaultPiRpcSessionBackend({
     },
     getPendingApprovals() {
       return listPendingApprovalsSnapshot(pendingApprovalDialogs);
+    },
+    listSessionApprovalRules() {
+      return sessionApprovalRules.map((rule) => ({ ...rule }));
+    },
+    async revokeSessionApprovalRule(idOrSignature) {
+      return await revokeSessionApprovalRulesWithSync({
+        rules: sessionApprovalRules,
+        idOrSignature,
+        sendRpc,
+        isAlive: api.isAlive(),
+        isRunning,
+        pendingCommands: pendingApprovalRuleSyncCommands,
+        activeToken
+      });
     }
   };
 

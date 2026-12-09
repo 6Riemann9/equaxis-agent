@@ -80,7 +80,7 @@ async function startRuntimeProcs() {
     [path.join(desktopRoot, "dist", "main", "bridge-server.mjs"), "--port", String(port)],
     {
       cwd: desktopRoot,
-      env: process.env,
+      env: { ...process.env, EQUAXIS_ALLOW_DEV_ORIGIN: "1" },
       stdio: "inherit",
       windowsHide: true,
       detached: process.platform !== "win32"

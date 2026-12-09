@@ -16,6 +16,7 @@ import {
   validateCdpEndpoint,
   validateDomainRule
 } from "../src/browser-runtime.mjs";
+import { waitForDevToolsWebSocketUrl } from "../src/browser-runtime/page-actions.mjs";
 import { getLazyService } from "../src/lazy-lifecycle.mjs";
 import { evaluateConnectorPolicy } from "../src/harness/loop-guard.mjs";
 import { classifyToolCall, RISK, validateToolInput } from "../src/policy.mjs";
@@ -420,4 +421,134 @@ test(".pi/extensions/browser.ts stays idle on registration, integrates policy & 
     connector: "browser",
     policy: "ask"
   });
+});
+
+test("B-P1-4: clearManagedBrowserProfile 拒绝根目录/主目录/符号链接/越界目录，并安全清理受管子目录", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-bprof-guard-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const managedParent = path.join(root, "managed-profiles");
+  const outsideTarget = path.join(root, "outside-user-data");
+  const insideValid = path.join(managedParent, "default-profile");
+  const symlinkProfile = path.join(managedParent, "symlink-profile");
+
+  fs.mkdirSync(managedParent, { recursive: true });
+  fs.mkdirSync(outsideTarget, { recursive: true });
+  fs.mkdirSync(insideValid, { recursive: true });
+  fs.writeFileSync(path.join(outsideTarget, "important.txt"), "keep-me", "utf8");
+  fs.writeFileSync(path.join(insideValid, "Cookies"), "stale", "utf8");
+  fs.symlinkSync(outsideTarget, symlinkProfile, process.platform === "win32" ? "junction" : "dir");
+
+  await assert.rejects(
+    () => clearManagedBrowserProfile(path.parse(root).root),
+    /Refusing to clear unsafe/
+  );
+  await assert.rejects(
+    () => clearManagedBrowserProfile(os.homedir()),
+    /Refusing to clear unsafe/
+  );
+  await assert.rejects(
+    () => clearManagedBrowserProfile(outsideTarget, { allowedParentDir: managedParent }),
+    /must be inside/
+  );
+  await assert.rejects(
+    () => clearManagedBrowserProfile(symlinkProfile, { allowedParentDir: managedParent }),
+    /symbolic link|junction/i
+  );
+  assert.equal(fs.readFileSync(path.join(outsideTarget, "important.txt"), "utf8"), "keep-me");
+
+  const cleared = await clearManagedBrowserProfile(insideValid, { allowedParentDir: managedParent });
+  assert.equal(cleared.cleared, true);
+  assert.equal(fs.existsSync(path.join(insideValid, "Cookies")), false);
+  assert.equal(fs.existsSync(insideValid), true);
+});
+
+test("B-P2-3: networkById 有界 FIFO 上限与 stop() 清理，且 waitForDevToolsWebSocketUrl 退出即注销监听器", async (t) => {
+  // 1) BrowserController networkById FIFO 上限（<= 500）且 stop() 清空
+  const wsSockets = [];
+  class BoundCheckWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.listeners = new Map();
+      wsSockets.push(this);
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.emit("open", {});
+      });
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    emit(type, payload) {
+      for (const fn of this.listeners.get(type) ?? []) fn(payload);
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      queueMicrotask(() => {
+        this.emit("message", { data: JSON.stringify({ id: msg.id, result: {} }) });
+      });
+    }
+    close() {
+      this.readyState = 3;
+      this.emit("close", {});
+    }
+  }
+
+  const ctrl = new BrowserController({
+    browserConfig: { mode: "cdp", cdpEndpoint: "http://127.0.0.1:19444", allowedDomains: ["example.com"] },
+    WebSocketImpl: BoundCheckWebSocket,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return [{ id: "t-bound", type: "page", url: "https://example.com", webSocketDebuggerUrl: "ws://127.0.0.1:19444/devtools/page/t-bound" }];
+      }
+    })
+  });
+  await ctrl.openOrPickTarget("http://127.0.0.1:19444");
+  const ws = wsSockets.at(-1);
+  for (let i = 0; i < 560; i += 1) {
+    ws.emit("message", {
+      data: JSON.stringify({
+        method: "Network.requestWillBeSent",
+        params: { requestId: `req-${i}`, request: { url: `https://example.com/${i}`, method: "GET" }, type: "XHR" }
+      })
+    });
+  }
+  assert.equal(ctrl.networkById.size, 500, "networkById 必须严格封顶 500 条防止长跑 OOM");
+  assert.equal(ctrl.networkById.has("req-0"), false);
+  assert.equal(ctrl.networkById.has("req-559"), true);
+  await ctrl.stop();
+  assert.equal(ctrl.networkById.size, 0, "stop() 后必须清空 networkById");
+
+  // 2) waitForDevToolsWebSocketUrl 无论成功或失败退出都卸载 stderr/stdout/child 监听器
+  const makeFakeChild = () => {
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdout = new EventEmitter();
+    return child;
+  };
+  const countAll = (c) =>
+    c.stderr.listenerCount("data") +
+    c.stdout.listenerCount("data") +
+    c.listenerCount("error") +
+    c.listenerCount("exit") +
+    c.listenerCount("close");
+
+  const okChild = makeFakeChild();
+  const okPromise = waitForDevToolsWebSocketUrl(okChild, 2000);
+  assert.ok(countAll(okChild) >= 5);
+  okChild.stderr.emit("data", "DevTools listening on ws://127.0.0.1:9222/devtools/browser/abc\n");
+  const wsUrl = await okPromise;
+  assert.equal(wsUrl, "ws://127.0.0.1:9222/devtools/browser/abc");
+  assert.equal(countAll(okChild), 0, "解析成功后必须立即清理全部监听器");
+
+  const errChild = makeFakeChild();
+  const errPromise = waitForDevToolsWebSocketUrl(errChild, 2000);
+  errChild.emit("error", new Error("spawn EACCES"));
+  await assert.rejects(() => errPromise, /spawn EACCES/);
+  assert.equal(countAll(errChild), 0, "error 失败退出后必须立即清理全部监听器");
 });

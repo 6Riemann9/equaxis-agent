@@ -15,6 +15,9 @@ import {
 export const DEFAULT_HUB_HOST = "127.0.0.1";
 /** 默认 Hub 控制面端口（与桌面端 Bridge 默认端口 30142 错开）。 */
 export const DEFAULT_HUB_PORT = 30143;
+/** 桌面端 Bridge Server 默认端口与 Vite 开发端口。 */
+export const DESKTOP_BRIDGE_DEFAULT_PORT = 30142;
+export const VITE_DEV_PORT = 5173;
 /** 默认单日志文件字节上限（1 MiB）。 */
 export const DEFAULT_MAX_LOG_BYTES = 1024 * 1024;
 /** 默认轮转归档文件保留数量。 */
@@ -159,21 +162,74 @@ export function isLoopbackHostHeader(hostHeader) {
   }
 }
 
+function getEffectiveUrlPort(parsed) {
+  if (parsed.port) return Number(parsed.port);
+  return parsed.protocol === "https:" || parsed.protocol === "wss:" ? 443 : 80;
+}
+
+function buildHubAllowedPortSet(ports, allowDevOrigin = false) {
+  const set = new Set([DEFAULT_HUB_PORT, DESKTOP_BRIDGE_DEFAULT_PORT]);
+  if (allowDevOrigin) {
+    set.add(VITE_DEV_PORT);
+  }
+  if (ports) {
+    for (const p of ports) {
+      if (Number.isInteger(p) && p > 0 && p <= 65535) {
+        set.add(p);
+      }
+    }
+  }
+  return set;
+}
+
+function normalizeOriginKey(rawOrigin) {
+  const trimmed = String(rawOrigin ?? "").trim();
+  if (!trimmed || trimmed.toLowerCase() === "null") return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "equaxis:") {
+      return parsed.hostname.toLowerCase() === "app" ? "equaxis://app" : null;
+    }
+    if (!["http:", "https:", "ws:", "wss:"].includes(parsed.protocol)) {
+      return null;
+    }
+    const host = normalizeHostname(parsed.hostname);
+    if (!host) return null;
+    const port = getEffectiveUrlPort(parsed);
+    const schemeGroup = parsed.protocol === "https:" || parsed.protocol === "wss:" ? "https" : "http";
+    return `${schemeGroup}://${host}:${port}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * 校验 Origin 与 Sec-Fetch-Site 头，阻断跨站请求与 null Origin CSRF。
+ * 校验 Origin 与 Sec-Fetch-Site 头，阻断跨站请求、非受信任本地端口及 null Origin CSRF。
  */
-export function isLoopbackOriginAllowed(originHeader, secFetchSiteHeader) {
-  if (secFetchSiteHeader === "cross-site") return false;
-  if (!originHeader || String(originHeader).trim() === "") return true;
+export function isLoopbackOriginAllowed(originHeader, secFetchSiteHeader, options = {}) {
+  const fetchSiteLower = String(secFetchSiteHeader ?? "").trim().toLowerCase();
+  if (fetchSiteLower === "cross-site") return false;
+  if (!originHeader || String(originHeader).trim() === "") {
+    return fetchSiteLower !== "same-site";
+  }
   const trimmed = String(originHeader).trim();
   if (trimmed.toLowerCase() === "null") return false;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === "equaxis:") return true;
+    if (parsed.protocol === "equaxis:") {
+      return parsed.hostname.toLowerCase() === "app";
+    }
     if (!["http:", "https:", "ws:", "wss:"].includes(parsed.protocol)) {
       return false;
     }
-    return LOOPBACK_HOSTS.has(normalizeHostname(parsed.hostname));
+    if (!LOOPBACK_HOSTS.has(normalizeHostname(parsed.hostname))) {
+      return false;
+    }
+    const allowedPorts = buildHubAllowedPortSet(
+      options?.allowedPorts,
+      options?.allowDevOrigin === true
+    );
+    return allowedPorts.has(getEffectiveUrlPort(parsed));
   } catch {
     return false;
   }
@@ -182,7 +238,7 @@ export function isLoopbackOriginAllowed(originHeader, secFetchSiteHeader) {
 /**
  * 综合校验 loopback 请求头的 Host / Origin 合法性。
  */
-export function validateLoopbackRequestHeaders(headers = {}) {
+export function validateLoopbackRequestHeaders(headers = {}, options = {}) {
   const host = typeof headers.host === "string" ? headers.host : undefined;
   if (!isLoopbackHostHeader(host)) {
     return { ok: false, reason: `Forbidden Host header: ${host ?? "<missing>"}` };
@@ -190,28 +246,29 @@ export function validateLoopbackRequestHeaders(headers = {}) {
   const origin = typeof headers.origin === "string" ? headers.origin : undefined;
   const fetchSite =
     typeof headers["sec-fetch-site"] === "string" ? headers["sec-fetch-site"] : undefined;
-  if (!isLoopbackOriginAllowed(origin, fetchSite)) {
+  if (!isLoopbackOriginAllowed(origin, fetchSite, options)) {
     return { ok: false, reason: `Forbidden Origin header: ${origin ?? "<cross-site>"}` };
   }
   return { ok: true };
 }
 
 /**
- * 在显式启用 `--allow-non-loopback` 或容器桥接时，放行合法非回环 Host 并仍校验 Host 语法与跨站 CSRF 头部。
+ * 在显式启用 `--allow-non-loopback` 或容器桥接时，放行合法非回环 Host 并按同源与白名单校验 Origin 与跨站 CSRF 头部。
  */
-export function validateNonLoopbackRequestHeaders(headers = {}) {
+export function validateNonLoopbackRequestHeaders(headers = {}, options = {}) {
   const host = typeof headers.host === "string" ? headers.host.trim() : "";
   if (!host || /[\s/@\\]/.test(host)) {
     return { ok: false, reason: `Invalid Host header: ${headers.host ?? "<missing>"}` };
   }
+  let parsedHost;
   try {
-    const parsed = new URL(`http://${host}`);
+    parsedHost = new URL(`http://${host}`);
     if (
-      parsed.username ||
-      parsed.password ||
-      parsed.pathname !== "/" ||
-      parsed.search ||
-      parsed.hash
+      parsedHost.username ||
+      parsedHost.password ||
+      parsedHost.pathname !== "/" ||
+      parsedHost.search ||
+      parsedHost.hash
     ) {
       return { ok: false, reason: `Invalid Host header: ${host}` };
     }
@@ -219,15 +276,59 @@ export function validateNonLoopbackRequestHeaders(headers = {}) {
     return { ok: false, reason: `Invalid Host header: ${host}` };
   }
   const fetchSite =
-    typeof headers["sec-fetch-site"] === "string" ? headers["sec-fetch-site"] : undefined;
+    typeof headers["sec-fetch-site"] === "string"
+      ? headers["sec-fetch-site"].trim().toLowerCase()
+      : "";
   if (fetchSite === "cross-site") {
     return { ok: false, reason: "Forbidden cross-site Origin header" };
   }
   const origin = typeof headers.origin === "string" ? headers.origin.trim() : "";
+  if (!origin) {
+    if (fetchSite === "same-site") {
+      return { ok: false, reason: "Forbidden same-site request without Origin header" };
+    }
+    return { ok: true };
+  }
   if (origin.toLowerCase() === "null") {
     return { ok: false, reason: "Forbidden null Origin header" };
   }
-  return { ok: true };
+
+  const normalizedOrigin = normalizeOriginKey(origin);
+  if (!normalizedOrigin) {
+    return { ok: false, reason: `Forbidden Origin header: ${origin}` };
+  }
+  if (normalizedOrigin === "equaxis://app") {
+    return { ok: true };
+  }
+
+  let parsedOrigin;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    return { ok: false, reason: `Forbidden Origin header: ${origin}` };
+  }
+  const originHost = normalizeHostname(parsedOrigin.hostname);
+  const originPort = getEffectiveUrlPort(parsedOrigin);
+  const requestHostname = normalizeHostname(parsedHost.hostname);
+  const requestPort = parsedHost.port
+    ? Number(parsedHost.port)
+    : parsedOrigin.protocol === "https:" || parsedOrigin.protocol === "wss:"
+      ? 443
+      : 80;
+  if (originHost === requestHostname && originPort === requestPort) {
+    return { ok: true };
+  }
+
+  if (options?.allowedOrigins) {
+    for (const allowed of options.allowedOrigins) {
+      const normalizedAllowed = normalizeOriginKey(allowed);
+      if (normalizedAllowed && normalizedAllowed === normalizedOrigin) {
+        return { ok: true };
+      }
+    }
+  }
+
+  return { ok: false, reason: `Forbidden Origin header: ${origin}` };
 }
 
 /**

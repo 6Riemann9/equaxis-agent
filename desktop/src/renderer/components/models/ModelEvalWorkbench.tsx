@@ -141,7 +141,7 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
   const activeSummary = benchSnapshot?.liveReport?.summary ?? benchSnapshot?.summary;
 
   return (
-    <div data-testid="model-eval-workbench" className="space-y-6">
+    <div data-testid="model-eval-workbench" className="@container space-y-6">
       {/* A. 多模型同题并发横向对比 */}
       <section className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 p-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
@@ -273,12 +273,12 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
               ) : null}
             </div>
 
-            <div data-testid="compare-results-grid" className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+            <div data-testid="compare-results-grid" className="grid grid-cols-1 gap-2.5 @[640px]:grid-cols-2">
               {compareResult.results.map((entry) => (
                 <article
                   key={entry.targetKey}
                   data-testid={`compare-result-card-${entry.provider}-${entry.model}`}
-                  className="flex flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 p-3"
+                  className="flex min-w-0 flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 p-3"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate font-mono text-[12px] font-semibold text-[var(--text-primary)]">
@@ -315,11 +315,11 @@ export const ModelEvalWorkbench: React.FC<ModelEvalWorkbenchProps> = ({
                   </div>
 
                   {entry.error ? (
-                    <p className="mt-2 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] p-2 font-mono text-[11px] text-[var(--status-danger)]">
+                    <p className="mt-2 break-words rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] p-2 font-mono text-[11px] text-[var(--status-danger)]">
                       {stripAnsiEscapes(entry.error)}
                     </p>
                   ) : (
-                    <pre className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                    <pre className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] leading-relaxed text-[var(--text-secondary)]">
                       {entry.output}
                     </pre>
                   )}

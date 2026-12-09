@@ -169,14 +169,14 @@ export const ProjectExternalRootsSection: React.FC<ProjectExternalRootsSectionPr
               "输入绝对目录路径后点击添加，例如 D:\\shared-repo",
               "Enter an absolute folder path, e.g. /Users/dev/shared-repo"
             )}
-            className="h-8 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
+            className="h-8 min-w-0 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
           />
           <button
             type="button"
             data-testid="project-external-root-add-btn"
             disabled={!rootInput.trim()}
             onClick={handleManualAdd}
-            className="inline-flex h-8 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45"
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>{selectByLocale(locale, "添加路径", "Add Path")}</span>

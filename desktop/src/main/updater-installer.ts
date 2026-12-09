@@ -95,7 +95,6 @@ export function verifyStagedUpdateFile(
   platform: NodeJS.Platform = process.platform
 ): { realFilePath: string; realDownloadDir: string } {
   const rawPath = String(record?.filePath ?? "").trim();
-  // eslint-disable-next-line no-control-regex
   if (!rawPath || /[\u0000-\u001f\u007f]/.test(rawPath) || rawPath.split(/[\\/]/).includes("..")) {
     throw new AutoUpdaterError("ERR_INVALID_MANIFEST", "待安装更新路径非法");
   }
@@ -152,6 +151,7 @@ export function buildInstallCommandPlan(params: {
   currentPid?: number;
   tempDir?: string;
   requireMacCodesignVerify?: boolean;
+  expectedMacTeamIds?: string[];
 }): UpdateInstallPlan {
   const platform = params.platform ?? process.platform;
   const pid = params.currentPid ?? process.pid;
@@ -170,6 +170,17 @@ export function buildInstallCommandPlan(params: {
   if (platform === "darwin") {
     const waitPidLoop = `while kill -0 ${Number(pid)} 2>/dev/null; do sleep 0.3; done`;
     if (filePath.toLowerCase().endsWith(".zip")) {
+      const cleanedMacTeamIds = (params.expectedMacTeamIds ?? [])
+        .map((id) => id.trim())
+        .filter(Boolean);
+      for (const teamId of cleanedMacTeamIds) {
+        if (!/^[A-Za-z0-9]{1,32}$/.test(teamId)) {
+          throw new AutoUpdaterError(
+            "ERR_SIGNATURE_MISMATCH",
+            `非法的 macOS TeamIdentifier 配置: ${teamId}`
+          );
+        }
+      }
       const targetApp = resolveMacAppBundleTarget(params.currentAppPath);
       const extractDir = path.join(tempDir, `equaxis-mac-unpack-${pid}-${Date.now()}`);
       const scriptPath = writePrivateScript(tempDir, "equaxis-mac-install", [
@@ -184,6 +195,12 @@ export function buildInstallCommandPlan(params: {
         'SRC_APP=$(find "$EXTRACT_DIR" -maxdepth 2 -name "*.app" -print -quit)',
         'if [ -z "$SRC_APP" ]; then echo "No .app found in update archive" >&2; exit 1; fi',
         ...(params.requireMacCodesignVerify ? ['codesign --verify --deep --strict "$SRC_APP"'] : []),
+        ...(cleanedMacTeamIds.length > 0
+          ? [
+              'TEAM_ID=$(codesign -dv --verbose=4 "$SRC_APP" 2>&1 | sed -n \'s/^[[:space:]]*TeamIdentifier=//p\' | head -n 1)',
+              `case "$TEAM_ID" in ${cleanedMacTeamIds.join("|")}) ;; *) echo "macOS TeamIdentifier mismatch: $TEAM_ID" >&2; exit 1 ;; esac`
+            ]
+          : []),
         'BACKUP_APP="${TARGET_APP}.backup-old"',
         'rm -rf "$BACKUP_APP"',
         'if [ -d "$TARGET_APP" ]; then mv "$TARGET_APP" "$BACKUP_APP"; fi',
@@ -276,7 +293,8 @@ export function executeStagedUpdateInstall(params: {
     currentAppPath: deps.currentAppPath ?? (platform === "linux" ? process.env.APPIMAGE : process.execPath),
     currentPid: deps.currentPid ?? process.pid,
     tempDir: deps.tempDir ?? params.downloadDir,
-    requireMacCodesignVerify
+    requireMacCodesignVerify,
+    expectedMacTeamIds: deps.signaturePolicy?.expectedMacTeamIds
   });
 
   const spawnFn: UpdateSpawnFn =

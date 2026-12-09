@@ -28,6 +28,10 @@ async function loadModules() {
           contents: [
             'export * from "./src/main/agent-bridge/runtime-coordinator.ts";',
             'export * from "./src/main/agent-bridge/prompt-runner.ts";',
+            'export { sessionsCreateOperation } from "./src/main/agent-bridge/session-helpers.ts";',
+            'export { agentSetModelOperation } from "./src/main/agent-bridge/runtime-controls.ts";',
+            'export { collectAllowedVaultProviders } from "./src/main/project-model-guard.ts";',
+            'export { encodeEncryptedApiKeyEntry, VAULT_STORAGE_TAG, vaultEnvVarNameForProvider } from "./src/main/credential-vault.ts";',
             'export { EquaxisServices } from "./src/main/equaxis-services.ts";',
             'export { updateDesktopSettings } from "./src/main/desktop-settings.ts";'
           ].join("\n"),
@@ -203,6 +207,8 @@ test("runtime-coordinator 环境构建、启动复用、LRU/TTL 回收、挂起�
   const detachedHubCalls = [];
   let hubDetach = false;
 
+  const safeSessionFile = path.join(tmpDir, ".pi", "agent", "sessions", "s-1.jsonl");
+  fs.mkdirSync(path.dirname(safeSessionFile), { recursive: true });
   const ctx = {
     runtimes: new Map(),
     startingRuntimes: new Map(),
@@ -215,12 +221,13 @@ test("runtime-coordinator 环境构建、启动复用、LRU/TTL 回收、挂起�
     emit: (ev) => emitted.push(ev),
     createBackendForSession: async (kind) => {
       const b = createFakeBackend(kind, {
-        sessionFileFromState: path.join(tmpDir, "s-1.jsonl")
+        sessionFileFromState: safeSessionFile
       });
       createdBackends.push(b);
       return b;
     },
     repoRoot: tmpDir,
+    piAgentHomeDir: tmpDir,
     isSandboxed: () => false,
     resolveManagedHubConfig: () => ({ enabled: hubDetach, detachOnQuit: hubDetach }),
     getHubClientIfCreated: () => ({ detach: async (ids) => detachedHubCalls.push(ids) }),
@@ -257,7 +264,8 @@ test("runtime-coordinator 环境构建、启动复用、LRU/TTL 回收、挂起�
   createdBackends[0].emit({ sessionId: "s-1", type: "status", isRunning: false });
   assert.equal(rtA.isRunning, false);
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(ctx.sessionFiles.get("s-1"), path.join(tmpDir, "s-1.jsonl"));
+  assert.equal(ctx.sessionFiles.get("s-1"), safeSessionFile);
+  assert.equal(ctx.authorizedSessionPaths.has(path.resolve(safeSessionFile)), true);
 
   // 运行时签名变化应重建并停止旧后端
   const rtRebuilt = await mods.ensureRuntimeOperation(
@@ -515,4 +523,350 @@ test("prompt-runner 权限模式校验、消息发送、auto-steer、热切模�
   assert.equal(rev.rules.length, 0);
 
   await mods.disposeRuntimesOperation(coordinatorCtx, { detachOnly: false });
+});
+
+test("sessionsCreateOperation blocks bypass when allowBypassInSandbox=false and runtime-coordinator stops orphan/failed/stale backends cleanly", async (t) => {
+  const mods = await loadModules();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-rc-sec-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const settingsFile = path.join(tmpDir, "settings.json");
+  mods.updateDesktopSettings({ code: { allowBypassInSandbox: false } }, settingsFile);
+
+  const realServices = new mods.EquaxisServices({
+    repoRoot,
+    defaultCwd: tmpDir,
+    nativeClient: { isAvailable: () => false }
+  });
+  const services = {
+    loadConfigSafe: (cwd) => realServices.loadConfigSafe(cwd),
+    isSandboxed: () => true
+  };
+
+  // 1. 即使在 sandbox 内，只要 allowBypassInSandbox = false，sessionsCreateOperation 必须拒绝 bypass
+  await assert.rejects(
+    () =>
+      mods.sessionsCreateOperation(
+        {
+          repoRoot,
+          settingsFile,
+          nativeClient: { isAvailable: () => false },
+          services,
+          loadPiModule: async () => ({
+            SessionManager: {
+              create: () => {
+                throw new Error("should not reach session creation");
+              }
+            }
+          }),
+          inMemorySessions: new Map(),
+          authorizedSessionPaths: new Set(),
+          sessionModes: new Map(),
+          sessionModels: new Map(),
+          sessionExecutionEnvs: new Map(),
+          sessionSshHosts: new Map(),
+          sessionBackendKinds: new Map()
+        },
+        { cwd: tmpDir, permissionMode: "bypass" }
+      ),
+    /allowBypassInSandbox/
+  );
+
+  // 2. 启动失败时必须调用 backend.stop() 清理子进程，不残留孤儿；启动中途被停机丢弃并停止；并发 stopSessionRuntimeOperation 去重
+  const emitted = [];
+  const created = [];
+  let resolveSlowStart = null;
+  let mode = "fail_start";
+  const ctx = {
+    runtimes: new Map(),
+    startingRuntimes: new Map(),
+    stoppingRuntimes: new Map(),
+    inMemorySessions: new Map(),
+    authorizedSessionPaths: new Set(),
+    sessionModels: new Map(),
+    sessionThinkingLevels: new Map(),
+    sessionFiles: new Map(),
+    piAgentHomeDir: path.join(tmpDir, "pi-home"),
+    emit: (ev) => emitted.push(ev),
+    createBackendForSession: async (kind) => {
+      const b = createFakeBackend(kind);
+      if (mode === "fail_start") {
+        b.start = async () => {
+          b.calls.push({ op: "start" });
+          throw new Error("spawn failed");
+        };
+      } else if (mode === "slow_abort") {
+        b.start = async () => {
+          b.calls.push({ op: "start" });
+          await new Promise((resolve) => {
+            resolveSlowStart = resolve;
+          });
+        };
+      }
+      created.push(b);
+      return b;
+    },
+    repoRoot: tmpDir,
+    isSandboxed: () => false,
+    resolveManagedHubConfig: () => ({ enabled: false, detachOnQuit: false }),
+    getHubClientIfCreated: () => undefined,
+    hasHubClient: () => false,
+    getOrCreateHubClient: () => {
+      throw new Error("no hub client");
+    },
+    nowMs: () => 1_000_000,
+    isSessionProtected: () => false,
+    maxActiveRuntimes: 4,
+    idleTtlMs: 0
+  };
+
+  await assert.rejects(
+    () => mods.ensureRuntimeOperation(ctx, createBaseEnsureParams(tmpDir, { sessionId: "s-fail" })),
+    /spawn failed/
+  );
+  assert.equal(created[0].calls.some((c) => c.op === "stop"), true, "start failure must stop orphan backend");
+
+  // 3. 启动未完成时并发调用 stopSessionRuntimeOperation，不挂入 ctx.runtimes 且停机只清理一次
+  mode = "slow_abort";
+  const slowStartPromise = mods
+    .ensureRuntimeOperation(ctx, createBaseEnsureParams(tmpDir, { sessionId: "s-race" }))
+    .catch((err) => err);
+  await new Promise((r) => setTimeout(r, 10));
+  const stopPromiseA = mods.stopSessionRuntimeOperation(ctx, "s-race");
+  const stopPromiseB = mods.stopSessionRuntimeOperation(ctx, "s-race");
+  resolveSlowStart?.();
+  const [raceErr] = await Promise.all([slowStartPromise, stopPromiseA, stopPromiseB]);
+  assert.ok(raceErr instanceof Error);
+  assert.equal(ctx.runtimes.has("s-race"), false);
+  const stopCalls = created[1].calls.filter((c) => c.op === "stop").length;
+  assert.equal(stopCalls, 1, "stale startup abort should stop backend cleanly once");
+
+  // 4. 正常启动并停机后，陈旧后端再 emit 事件将被彻底忽略，不再透传给上层 UI
+  mode = "normal";
+  await mods.ensureRuntimeOperation(ctx, createBaseEnsureParams(tmpDir, { sessionId: "s-stale-ev" }));
+  const normalBackend = created[2];
+  await Promise.all([
+    mods.stopSessionRuntimeOperation(ctx, "s-stale-ev"),
+    mods.stopSessionRuntimeOperation(ctx, "s-stale-ev")
+  ]);
+  assert.equal(normalBackend.calls.filter((c) => c.op === "stop").length, 1, "concurrent stopSessionRuntimeOperation must deduplicate");
+  const countBefore = emitted.length;
+  normalBackend.emit({ sessionId: "s-stale-ev", type: "text_delta", delta: "ghost" });
+  assert.equal(emitted.length, countBefore, "events after stop must be ignored");
+});
+
+test("Stage 3 runtime hardening: st.sessionFile bounds, preparingPrompts eviction guard, running config defer, offline zero-side-effect, composite approvals", async (t) => {
+  const mods = await loadModules();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-rc-stage3-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const outsideFile = path.join(tmpDir, "outside-escape.jsonl");
+  const emitted = [];
+  const created = [];
+  const ctx = {
+    runtimes: new Map(),
+    startingRuntimes: new Map(),
+    stoppingRuntimes: new Map(),
+    inMemorySessions: new Map(),
+    authorizedSessionPaths: new Set(),
+    sessionModels: new Map(),
+    sessionThinkingLevels: new Map(),
+    sessionFiles: new Map(),
+    emit: (ev) => emitted.push(ev),
+    createBackendForSession: async (kind, factoryCtx) => {
+      const idx = created.length;
+      const b = createFakeBackend(kind, {
+        sessionFileFromState: idx === 0 ? outsideFile : undefined,
+        initialApprovals: [
+          {
+            id: "shared-ap-1",
+            toolName: "bash",
+            summary: `cmd-${factoryCtx.sessionId}`,
+            risk: "high",
+            createdAt: new Date().toISOString(),
+            status: "pending"
+          }
+        ]
+      });
+      created.push(b);
+      return b;
+    },
+    repoRoot: tmpDir,
+    piAgentHomeDir: tmpDir,
+    isSandboxed: () => true,
+    resolveManagedHubConfig: () => ({ enabled: false, detachOnQuit: false }),
+    getHubClientIfCreated: () => undefined,
+    hasHubClient: () => false,
+    getOrCreateHubClient: () => {
+      throw new Error("unused");
+    },
+    nowMs: () => 1_000_000,
+    isSessionProtected: () => false,
+    maxActiveRuntimes: 4,
+    idleTtlMs: 1_000
+  };
+
+  // 1. 越界 st.sessionFile 绝不放行进 sessionFiles / authorizedSessionPaths
+  const rtOutside = await mods.ensureRuntimeOperation(
+    ctx,
+    createBaseEnsureParams(tmpDir, { sessionId: "s-bad-file" })
+  );
+  created[0].emit({ sessionId: "s-bad-file", type: "status", isRunning: false });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ctx.sessionFiles.has("s-bad-file"), false);
+  assert.equal(ctx.authorizedSessionPaths.has(path.resolve(outsideFile)), false);
+
+  // 2. preparingPrompts > 0 时阻断空闲回收与配置变更中途强杀，改为标记 pendingRestart
+  rtOutside.preparingPrompts = 1;
+  rtOutside.lastActiveAtMs = 0;
+  const evictedDuringPrepare = await mods.evictIdleRuntimesOperation(ctx, { reason: "ttl" });
+  assert.deepEqual(evictedDuringPrepare, []);
+
+  const deferred = await mods.ensureRuntimeOperation(
+    ctx,
+    createBaseEnsureParams(tmpDir, {
+      sessionId: "s-bad-file",
+      runtimeConfigSignature: "rc-changed-while-preparing"
+    })
+  );
+  assert.equal(deferred, rtOutside);
+  assert.equal(rtOutside.pendingRestart, true);
+  assert.equal(emitted.some((e) => e.type === "system_notice" && /will restart after/.test(e.message)), true);
+  rtOutside.preparingPrompts = 0;
+
+  // 3. 多会话共享相同 approval id 时采用 sessionId::id 复合键，不得互吞
+  await mods.ensureRuntimeOperation(ctx, createBaseEnsureParams(tmpDir, { sessionId: "s-peer-ap" }));
+  const allPending = mods.getPendingApprovalsOperation(ctx.runtimes, tmpDir);
+  assert.equal(allPending.length, 2);
+  assert.deepEqual(
+    allPending.map((a) => a.sessionId).sort(),
+    ["s-bad-file", "s-peer-ap"]
+  );
+
+  // 4. offline 模式前置拦截云端模型且保持零副作用（不写入 sessionModes / sessionModels）
+  const settingsFile = path.join(tmpDir, "settings.json");
+  mods.updateDesktopSettings({ system: { networkProfile: "offline" } }, settingsFile);
+  const sessionModes = new Map();
+  const sessionModels = new Map();
+  const sessionThinkingLevels = new Map();
+  const sessionExecutionEnvs = new Map();
+  const sessionSshHosts = new Map();
+  const sessionBackendKinds = new Map();
+  await assert.rejects(
+    () =>
+      mods.agentSendOperation(
+        {
+          nativeClient: { isAvailable: () => false },
+          runtimes: ctx.runtimes,
+          sessionModels,
+          sessionThinkingLevels,
+          sessionExecutionEnvs,
+          sessionSshHosts,
+          sessionBackendKinds,
+          connectorPoliciesFile: path.join(tmpDir, "policies.json"),
+          settingsFile,
+          mcpServersFile: path.join(tmpDir, "mcp.json"),
+          hooksGlobalFile: path.join(tmpDir, "hooks.json"),
+          userSkillsDir: path.join(tmpDir, "skills"),
+          piAgentHomeDir: tmpDir,
+          getSessionBackendKind: () => "pi_rpc",
+          setPermissionMode: async (p) => {
+            sessionModes.set(p.sessionId, p.mode);
+            return { ok: true, mode: p.mode };
+          },
+          emit: () => {},
+          getRuntimeCoordinatorContext: () => ctx
+        },
+        {
+          sessionId: "s-offline-clean",
+          cwd: tmpDir,
+          message: "hello",
+          permissionMode: "auto",
+          model: { provider: "openai", modelId: "gpt-5" }
+        }
+      ),
+    /ERR_OFFLINE_PROFILE/
+  );
+  assert.equal(sessionModes.has("s-offline-clean"), false);
+  assert.equal(sessionModels.has("s-offline-clean"), false);
+  assert.equal(sessionExecutionEnvs.has("s-offline-clean"), false);
+
+  await mods.disposeRuntimesOperation(ctx, { detachOnly: false });
+});
+
+test("Stage 1 回归: 跨 Vault provider 热切跳过旧进程 setModel 防回滚，空配置不清空 Vault 凭据，且纳入 fallbackProvider", async (t) => {
+  const mods = await loadModules();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-vault-hot-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const piAgentDir = path.join(tmpDir, ".pi", "agent");
+  fs.mkdirSync(piAgentDir, { recursive: true });
+  const authPath = path.join(piAgentDir, "auth.json");
+  fs.writeFileSync(
+    authPath,
+    JSON.stringify({
+      openai: {
+        type: "api_key",
+        key: `\${${mods.vaultEnvVarNameForProvider("openai")}}`,
+        storage: mods.VAULT_STORAGE_TAG,
+        encryptedKey: Buffer.from("sk-openai-mock").toString("base64")
+      },
+      anthropic: {
+        type: "api_key",
+        key: `\${${mods.vaultEnvVarNameForProvider("anthropic")}}`,
+        storage: mods.VAULT_STORAGE_TAG,
+        encryptedKey: Buffer.from("sk-ant-mock").toString("base64")
+      }
+    }),
+    "utf8"
+  );
+
+  // 1) 未显式锁定任何模型/槽位时返回 undefined，不可返回空数组把全部 Vault Key 清空
+  assert.equal(mods.collectAllowedVaultProviders({ cwd: tmpDir, piAgentHomeDir: tmpDir }), undefined);
+  assert.deepEqual(
+    mods.collectAllowedVaultProviders({
+      cwd: tmpDir,
+      piAgentHomeDir: tmpDir,
+      requestedProvider: "openai",
+      fallbackProvider: "anthropic"
+    })?.sort(),
+    ["anthropic", "openai"]
+  );
+
+  // 2) agentSetModelOperation 切向未注入当前子进程的 Vault 加密 provider 时不得调用旧进程 setModel 导致抛错回滚
+  let oldProcessSetModelCalls = 0;
+  const runtimes = new Map();
+  const sessionModels = new Map([["s-vault", { provider: "openai", modelId: "gpt-5" }]]);
+  runtimes.set("s-vault", {
+    sessionId: "s-vault",
+    cwd: tmpDir,
+    backendKind: "pi_rpc",
+    backend: {
+      kind: "pi_rpc",
+      isAlive: () => true,
+      setModel: async () => {
+        oldProcessSetModelCalls += 1;
+        throw new Error("No API key for anthropic");
+      }
+    },
+    isRunning: false,
+    pendingRestart: false,
+    inFlightPrompts: 0,
+    preparingPrompts: 0,
+    injectedVaultProviders: new Set(["openai"]),
+    lastActiveAtMs: 0
+  });
+
+  await mods.agentSetModelOperation(
+    {
+      runtimes,
+      sessionModels,
+      piAgentHomeDir: tmpDir,
+      nowMs: () => 1234
+    },
+    { sessionId: "s-vault", provider: "anthropic", modelId: "claude-sonnet" }
+  );
+  assert.equal(oldProcessSetModelCalls, 0);
+  assert.equal(runtimes.get("s-vault").pendingRestart, true);
+  assert.deepEqual(sessionModels.get("s-vault"), { provider: "anthropic", modelId: "claude-sonnet" });
 });

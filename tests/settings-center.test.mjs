@@ -8,6 +8,7 @@ import { CURSOR_MARKER } from "@earendil-works/pi-tui";
 import { CONFIG_SECTIONS, getAtPath, resolveSectionKeyPath, setAtPath } from "../src/config-sections.mjs";
 import { loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
 import { getLazyServiceByName } from "../src/lazy-lifecycle.mjs";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
 import { visibleTuiWidth } from "../src/tui/equaxis-tui-view.mjs";
 import {
   createSettingsCenter,
@@ -25,10 +26,17 @@ function makeSandbox(t) {
   const cwd = path.join(root, "workspace");
   const agentDir = path.join(root, "agent");
   const globalConfigPath = path.join(root, "equaxis-global", "config.json");
+  const prevEqxHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(root, "equaxis-home");
   fs.mkdirSync(cwd, { recursive: true });
   fs.mkdirSync(agentDir, { recursive: true });
   fs.mkdirSync(path.dirname(globalConfigPath), { recursive: true });
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  trustWorkspace(cwd);
+  t.after(() => {
+    if (prevEqxHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqxHome;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 40 });
+  });
   return { root, cwd, agentDir, globalConfigPath };
 }
 

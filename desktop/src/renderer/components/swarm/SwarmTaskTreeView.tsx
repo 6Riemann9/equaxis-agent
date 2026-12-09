@@ -265,8 +265,9 @@ export const SwarmTaskTreeView: React.FC<SwarmTaskTreeViewProps> = ({
       {mode === "tree" ? (
         <div className="space-y-1.5">{renderTreeBranch(tree.root)}</div>
       ) : (
-        <div className="space-y-2">
-          <div className="grid grid-cols-[minmax(160px,1.2fr)_minmax(140px,1.8fr)_auto] items-center gap-2 border-b border-[var(--border-subtle)] pb-1 text-[10px] font-medium text-[var(--text-muted)]">
+        <div className="overflow-x-auto pb-1">
+          <div className="min-w-[440px] space-y-2">
+            <div className="grid grid-cols-[minmax(120px,1.2fr)_minmax(100px,1.6fr)_auto] items-center gap-2 border-b border-[var(--border-subtle)] pb-1 text-[10px] font-medium text-[var(--text-muted)]">
             <span>{t("evalBench.modeTree")}</span>
             <span>
               {t("evalBench.timelineStart")} → {t("evalBench.timelineDuration")}
@@ -287,7 +288,7 @@ export const SwarmTaskTreeView: React.FC<SwarmTaskTreeViewProps> = ({
               <div
                 key={node.id}
                 data-testid={`swarm-timeline-row-${node.id}`}
-                className="grid grid-cols-[minmax(160px,1.2fr)_minmax(140px,1.8fr)_auto] items-center gap-2 rounded-lg border border-[var(--border-subtle)]/75 bg-[var(--bg-canvas)]/75 px-2.5 py-1.5 text-[11px]"
+                className="grid grid-cols-[minmax(120px,1.2fr)_minmax(100px,1.6fr)_auto] items-center gap-2 rounded-lg border border-[var(--border-subtle)]/75 bg-[var(--bg-canvas)]/75 px-2.5 py-1.5 text-[11px]"
               >
                 <div className="flex min-w-0 items-center gap-1.5" style={{ paddingLeft: `${Math.min(node.depth, 3) * 10}px` }}>
                   <StatusIcon status={node.status} />
@@ -322,6 +323,7 @@ export const SwarmTaskTreeView: React.FC<SwarmTaskTreeViewProps> = ({
               </div>
             );
           })}
+          </div>
         </div>
       )}
 

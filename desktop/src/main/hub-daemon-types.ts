@@ -3,7 +3,8 @@ import type {
   AgentStreamEvent,
   ApprovalItem,
   ExecutionEnv,
-  PermissionMode
+  PermissionMode,
+  SessionApprovalRuleItem
 } from "../shared/protocol.js";
 
 /** 默认 Hub 控制面端口（与桌面 Bridge 默认端口 30142 错开）。 */
@@ -322,6 +323,7 @@ export interface HubSessionSummary {
   lastCursor: number;
   pendingApprovals: HubSessionApprovalItem[];
   pendingApprovalCount: number;
+  sessionApprovalRules?: SessionApprovalRuleItem[];
   detached: boolean;
   permissionMode?: PermissionMode;
   executionEnv?: ExecutionEnv;
@@ -343,6 +345,7 @@ export interface HubEnsureSessionParams {
   executionEnv?: ExecutionEnv;
   sshHost?: string;
   env?: Record<string, string | undefined>;
+  unsetEnv?: string[];
   args?: string[];
 }
 

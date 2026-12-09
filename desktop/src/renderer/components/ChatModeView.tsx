@@ -20,6 +20,8 @@ import {
   type AssistantTurnGroup
 } from "../lib/chat-turn-groups";
 import { normalizeLocale, translate, type Locale, useT } from "../lib/i18n";
+import { sanitizeUserFacingError } from "../lib/sanitize-notice";
+import { hasVisibleBlockingOverlay } from "../lib/useFocusTrap";
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import {
   canPauseAutoFollowOnUpwardWheel,
@@ -473,6 +475,7 @@ export const ChatModeView: React.FC = () => {
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [submittingEdit, setSubmittingEdit] = useState(false);
   const submittingEditRef = useRef(false);
+  const editOpSeqRef = useRef(0);
   const paneRootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contextMenu = useChatContextMenu(scrollRef);
@@ -569,6 +572,9 @@ export const ChatModeView: React.FC = () => {
   useEffect(() => clearProgrammaticScrollTimer, [clearProgrammaticScrollTimer]);
 
   useEffect(() => {
+    editOpSeqRef.current += 1;
+    submittingEditRef.current = false;
+    setSubmittingEdit(false);
     outerStickRef.current = true;
     outerProgrammaticRef.current = false;
     clearProgrammaticScrollTimer();
@@ -576,7 +582,7 @@ export const ChatModeView: React.FC = () => {
     setEditingMessageId(null);
     setShowScrollBottom(false);
     setScrollBottomTick((n) => n + 1);
-  }, [activeSessionId]);
+  }, [activeSessionId, clearProgrammaticScrollTimer]);
 
   useEffect(() => {
     if (!sideChatDrawerOpen) return;
@@ -584,6 +590,14 @@ export const ChatModeView: React.FC = () => {
       if (e.key !== "Escape" || e.defaultPrevented || isImeComposingKeyEvent(e)) return;
       const st = useDesktopStore.getState();
       if (st.settingsOpen || st.commandPaletteOpen || st.shortcutCheatsheetOpen) return;
+      if (
+        hasVisibleBlockingOverlay(
+          document,
+          '[role="dialog"], [role="alertdialog"], [data-equaxis-select-portal="true"], [role="listbox"]'
+        )
+      ) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       setSideChatDrawerOpen(false);
@@ -593,13 +607,21 @@ export const ChatModeView: React.FC = () => {
   }, [sideChatDrawerOpen, setSideChatDrawerOpen]);
 
   const handlePlanAuto = useCallback(async () => {
-    await setPermissionMode("acceptEdits");
-    await sendPrompt(t("ccs.chat.planAutoPrompt"), []);
+    try {
+      await setPermissionMode("acceptEdits");
+      await sendPrompt(t("ccs.chat.planAutoPrompt"), []);
+    } catch (err) {
+      useDesktopStore.setState({ permissionNotice: sanitizeUserFacingError(err) });
+    }
   }, [setPermissionMode, sendPrompt, t]);
 
   const handlePlanStep = useCallback(async () => {
-    await setPermissionMode("default");
-    await sendPrompt(t("ccs.chat.planStepPrompt"), []);
+    try {
+      await setPermissionMode("default");
+      await sendPrompt(t("ccs.chat.planStepPrompt"), []);
+    } catch (err) {
+      useDesktopStore.setState({ permissionNotice: sanitizeUserFacingError(err) });
+    }
   }, [setPermissionMode, sendPrompt, t]);
 
   const handleRefinePlan = useCallback(() => {
@@ -618,12 +640,15 @@ export const ChatModeView: React.FC = () => {
   const handleSubmitEdit = useCallback(
     (nextText: string, msgId?: string) => {
       if (!activeSessionId || !msgId || submittingEditRef.current) return;
+      const opSeq = ++editOpSeqRef.current;
       submittingEditRef.current = true;
       setSubmittingEdit(true);
       void rewindAndResendMessage(activeSessionId, msgId, nextText).finally(() => {
-        submittingEditRef.current = false;
-        setSubmittingEdit(false);
-        setEditingMessageId(null);
+        if (editOpSeqRef.current === opSeq) {
+          submittingEditRef.current = false;
+          setSubmittingEdit(false);
+          setEditingMessageId(null);
+        }
       });
     },
     [activeSessionId, rewindAndResendMessage]
@@ -640,6 +665,7 @@ export const ChatModeView: React.FC = () => {
           targetMsg?.images?.length
       );
       if (!hasPayload) return;
+      const opSeq = ++editOpSeqRef.current;
       submittingEditRef.current = true;
       setSubmittingEdit(true);
       void rewindAndResendMessage(
@@ -647,8 +673,10 @@ export const ChatModeView: React.FC = () => {
         msgId,
         text ?? targetMsg?.text ?? ""
       ).finally(() => {
-        submittingEditRef.current = false;
-        setSubmittingEdit(false);
+        if (editOpSeqRef.current === opSeq) {
+          submittingEditRef.current = false;
+          setSubmittingEdit(false);
+        }
       });
     },
     [activeSessionId, messages, rewindAndResendMessage]
@@ -657,11 +685,14 @@ export const ChatModeView: React.FC = () => {
   const handleForkMessage = useCallback(
     (targetMsgId: string) => {
       if (!activeSessionId || submittingEditRef.current) return;
+      const opSeq = ++editOpSeqRef.current;
       submittingEditRef.current = true;
       setSubmittingEdit(true);
       void forkSessionAtMessage(activeSessionId, targetMsgId).finally(() => {
-        submittingEditRef.current = false;
-        setSubmittingEdit(false);
+        if (editOpSeqRef.current === opSeq) {
+          submittingEditRef.current = false;
+          setSubmittingEdit(false);
+        }
       });
     },
     [activeSessionId, forkSessionAtMessage]
@@ -702,7 +733,12 @@ export const ChatModeView: React.FC = () => {
 
     const firstChanged = displayItems[0]?.id !== pending.firstMsgId;
     const heightIncreased = el.scrollHeight > pending.scrollHeight;
-    if (!firstChanged && !heightIncreased) return;
+    if (!firstChanged && !heightIncreased) {
+      if (!loadingOlder) {
+        pendingAnchorRef.current = null;
+      }
+      return;
+    }
 
     let nextScrollTop = computeAnchoredScrollTop(
       pending.scrollHeight,
@@ -732,7 +768,7 @@ export const ChatModeView: React.FC = () => {
     }
     outerLastScrollTopRef.current = el.scrollTop;
     pendingAnchorRef.current = null;
-  }, [displayItems, virtualizer, markProgrammaticScroll]);
+  }, [displayItems, virtualizer, markProgrammaticScroll, loadingOlder]);
 
   // 跟随流式输出滚动到底部
   useEffect(() => {
@@ -963,18 +999,20 @@ export const ChatModeView: React.FC = () => {
     const emptyPrimaryNode = (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
         {planBannerNode}
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-10">
-          <div className={`flex w-full ${widthClass} flex-col items-center`}>
-            <div data-testid="welcome-brand-logo" className="mb-3.5 flex items-center justify-center text-[var(--text-primary)]">
-              <EquaxisMark className="h-10 w-10" />
+        <div className="min-h-0 flex-1 overflow-y-auto px-6">
+          <div className="flex min-h-full w-full flex-col items-center justify-center py-10">
+            <div className={`flex w-full ${widthClass} flex-col items-center`}>
+              <div data-testid="welcome-brand-logo" className="mb-3.5 flex items-center justify-center text-[var(--text-primary)]">
+                <EquaxisMark className="h-10 w-10" />
+              </div>
+
+              <h1 className="font-display-equaxis mb-7 text-center text-[32px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[36px]">
+                {welcomeTitle}
+              </h1>
+
+              <TodoProgressDock sessionId={activeSessionId} widthClass="w-full" className="mb-2" />
+              {composerNode}
             </div>
-
-            <h1 className="font-display-equaxis mb-7 text-center text-[32px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[36px]">
-              {welcomeTitle}
-            </h1>
-
-            <TodoProgressDock sessionId={activeSessionId} widthClass="w-full" className="mb-2" />
-            {composerNode}
           </div>
         </div>
       </div>

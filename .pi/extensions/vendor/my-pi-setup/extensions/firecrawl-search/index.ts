@@ -225,7 +225,7 @@ async function runFirecrawl<T>(
     signal ? { signal } : undefined,
   );
   if (Exit.isSuccess(exit)) return exit.value;
-  if (Cause.hasInterruptsOnly(exit.cause)) {
+  if (Cause.isInterruptedOnly(exit.cause)) {
     throw new Error("Firecrawl request cancelled");
   }
   throw operationError(operation, Cause.squash(exit.cause));

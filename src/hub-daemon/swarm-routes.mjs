@@ -36,9 +36,9 @@ function buildSwarmDiagnostic(err, summary) {
   };
 }
 
-function classifySwarmError(err) {
+function classifySwarmError(err, activeToken = "") {
   if (!err || typeof err !== "object") {
-    const summary = sanitizeDiagnosticSummary(err) || "Swarm operation failed";
+    const summary = sanitizeDiagnosticSummary(err, { activeToken }) || "Swarm operation failed";
     return createHubError(summary, "ESWARMSPAWN", {
       statusCode: 500,
       publicMessage: summary,
@@ -46,7 +46,7 @@ function classifySwarmError(err) {
     });
   }
   const rawMsg = err instanceof Error ? err.message : String(err);
-  const summary = sanitizeDiagnosticSummary(rawMsg) || "Swarm operation failed";
+  const summary = sanitizeDiagnosticSummary(rawMsg, { activeToken }) || "Swarm operation failed";
   const diagnostic = buildSwarmDiagnostic(err, summary);
   if (Number.isInteger(err.statusCode)) {
     if (!err.publicMessage) err.publicMessage = summary;
@@ -109,7 +109,7 @@ function parseOptionalSeqs(raw) {
  * 创建 Hub Daemon 的 Equaxis Swarm 路由处理器：
  * 按规范化的 `projectRoot` 惰性管理 SwarmManager，并将 Swarm 状态与发言事件转发至 Hub eventBuffer。
  */
-export function createSwarmRoutes({ sessions, eventBuffer, stateDir = "" } = {}) {
+export function createSwarmRoutes({ sessions, eventBuffer, stateDir = "", token = "" } = {}) {
   const managers = new Map();
 
   function managerKey(rawRoot) {
@@ -209,7 +209,7 @@ export function createSwarmRoutes({ sessions, eventBuffer, stateDir = "" } = {})
           throw createHubError(`Unknown swarm route: ${pathname}`, "ENOTFOUND", { statusCode: 404 });
       }
     } catch (err) {
-      throw classifySwarmError(err);
+      throw classifySwarmError(err, token);
     }
   }
 

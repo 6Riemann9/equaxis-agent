@@ -101,20 +101,20 @@ export const SshRemoteTab: React.FC = () => {
               return (
                 <div
                   key={host.alias}
-                  className={`flex items-center justify-between rounded-xl px-3.5 py-2.5 transition-all ${
+                  className={`flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 transition-all ${
                     active
                       ? "bg-[var(--bg-active)] ring-1.5 ring-[var(--accent-primary)]"
                       : "bg-[var(--bg-surface)]/80 ring-1 ring-[var(--border-subtle)]/75"
                   }`}
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <Server className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                      <span className="font-mono text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      <span className="truncate font-mono text-[12.5px] font-semibold text-[var(--text-primary)]">
                         {host.alias}
                       </span>
                     </div>
-                    <div className="mt-0.5 pl-5 font-mono text-[11px] text-[var(--text-muted)]">
+                    <div className="mt-0.5 truncate pl-5 font-mono text-[11px] text-[var(--text-muted)]">
                       {endpoint}
                     </div>
                   </div>
@@ -126,7 +126,7 @@ export const SshRemoteTab: React.FC = () => {
                       setSelectedSshHost(host.alias);
                       setSettingsOpen(false);
                     }}
-                    className={`rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                    className={`shrink-0 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
                       active
                         ? "bg-[var(--accent-primary)] text-[var(--accent-ink)]"
                         : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"

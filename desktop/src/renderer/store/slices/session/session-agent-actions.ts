@@ -9,7 +9,10 @@ import { setSessionAbortingState } from "../../../lib/abort-state";
 import { shouldAutoPreviewWrittenHtml } from "../../../lib/chat-file-links";
 import { getDesktopClient } from "../../../lib/client";
 import { translate } from "../../../lib/i18n";
+import { sanitizeUserFacingError } from "../../../lib/sanitize-notice";
 import { playNotificationSound } from "../../../lib/sound";
+import { desktopTtsPlayer } from "../../../lib/tts-player";
+import { normalizeTtsSettings } from "../../../lib/tts-text-splitter";
 import {
   addStreamingId,
   commitSessionCacheUpdate,
@@ -192,7 +195,11 @@ export function createSessionAgentActions(deps: {
           get().activeSessionId === targetSessionId && get().cwd === targetCwd;
         if (!check.ok) {
           if (stillSameTarget) {
-            set({ permissionNotice: check.reason || translate(locale, "sandboxOnlyBypass") });
+            set({
+              permissionNotice: check.reason
+                ? sanitizeUserFacingError(check.reason)
+                : translate(locale, "sandboxOnlyBypass")
+            });
           }
           return;
         }
@@ -208,7 +215,7 @@ export function createSessionAgentActions(deps: {
         }));
       } catch (err) {
         if (get().activeSessionId === targetSessionId && get().cwd === targetCwd) {
-          set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+          set({ permissionNotice: sanitizeUserFacingError(err) });
         }
       }
     },
@@ -324,7 +331,7 @@ export function createSessionAgentActions(deps: {
             sessionId = created.id;
             sessionPath = created.path;
           } catch (err) {
-            set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+            set({ permissionNotice: sanitizeUserFacingError(err) });
             return false;
           }
         }
@@ -361,7 +368,11 @@ export function createSessionAgentActions(deps: {
             ? "followUp"
             : undefined
           : opts?.streamingBehavior ?? (wasRunning ? "steer" : undefined);
-        const cwd = activeSessionRecord?.cwd || get().activeSessionCwd || get().cwd;
+        const cwd =
+          activeSessionRecord?.cwd ||
+          (opts?.targetSessionId && opts.targetSessionId !== get().activeSessionId
+            ? get().cwd
+            : get().activeSessionCwd || get().cwd);
         const permissionMode = opts?.targetSessionId
           ? activeSessionRecord?.permissionMode ?? get().permissionMode
           : get().permissionMode;
@@ -385,6 +396,9 @@ export function createSessionAgentActions(deps: {
           timestamp: Date.now()
         };
 
+        if (sessionId === get().activeSessionId) {
+          desktopTtsPlayer.stop(true);
+        }
         lastEventAtBySession.set(sessionId, Date.now());
         set((state) => {
           const nextSessions = state.sessions.map((s) =>
@@ -421,10 +435,11 @@ export function createSessionAgentActions(deps: {
         watchdog.syncStreamingWatchdog();
 
         const rollbackWithNotice = (reasonText: string, prefix: "sys" | "err") => {
+          const safeReason = sanitizeUserFacingError(reasonText);
           const noticeMsg: ChatMessage = {
             id: makeLocalId(prefix),
             role: "system",
-            text: reasonText,
+            text: safeReason,
             timestamp: Date.now()
           };
           if (!wasRunning) lastEventAtBySession.delete(sessionId!);
@@ -468,7 +483,7 @@ export function createSessionAgentActions(deps: {
               ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {}),
               streamingSessionIds: nextStreamingIds,
               sessions: nextSessions,
-              permissionNotice: reasonText,
+              permissionNotice: safeReason,
               ...(!overrideComments && commentsToSend.length > 0
                 ? { reviewComments: mergeReviewComments(commentsToSend, state.reviewComments) }
                 : {})
@@ -480,6 +495,8 @@ export function createSessionAgentActions(deps: {
         const sendAttemptToken = ++nextSendAttemptSeq;
         try {
           const { activeModel, thinkingLevel, executionEnv, selectedSshHost, sessionMeta } = get();
+          // 后台队列出队发往非当前激活会话时，严禁将前台 activeModel / thinkingLevel 串用到后台会话
+          const isForegroundSession = !sessionId || sessionId === get().activeSessionId;
           const meta = sessionId ? sessionMeta[sessionId] : undefined;
           const effectiveEnv = meta?.env ?? executionEnv;
           const effectiveSshHost =
@@ -497,10 +514,10 @@ export function createSessionAgentActions(deps: {
             reviewComments: commentsToSend.length > 0 ? commentsToSend : undefined,
             ...(promptImages ? { images: promptImages } : {}),
             ...(streamingBehavior ? { streamingBehavior } : {}),
-            ...(activeModel
+            ...(isForegroundSession && activeModel
               ? { model: { provider: activeModel.provider, modelId: activeModel.id } }
               : {}),
-            ...(thinkingLevel ? { thinkingLevel } : {}),
+            ...(isForegroundSession && thinkingLevel ? { thinkingLevel } : {}),
             executionEnv: effectiveEnv,
             ...(effectiveSshHost ? { sshHost: effectiveSshHost } : {})
           });
@@ -565,12 +582,26 @@ export function createSessionAgentActions(deps: {
             result.disposition === "aborted" ||
             (abortEpochBySession.get(sessionId!) ?? 0) !== abortEpochBeforeWindow
           ) {
+            lastEventAtBySession.delete(sessionId!);
+            desktopTtsPlayer.clearStreamBuffers(sessionId!);
+            const dropOptimisticUserMsg = result.disposition === "aborted";
             set((state) => {
               const nextSessions = state.sessions.map((s) =>
-                s.id === sessionId ? { ...s, isRunning: false } : s
+                s.id === sessionId
+                  ? {
+                      ...s,
+                      isRunning: false,
+                      ...(dropOptimisticUserMsg
+                        ? { messageCount: Math.max(0, s.messageCount - 1) }
+                        : {})
+                    }
+                  : s
               );
               const nextStreamingIds = removeStreamingId(state.streamingSessionIds, sessionId!);
-              const settledMessages = settleMessagesOnAbort(state.messagesBySession[sessionId!] ?? []);
+              const baseMessages = dropOptimisticUserMsg
+                ? (state.messagesBySession[sessionId!] ?? []).filter((m) => m.id !== userMessage.id)
+                : state.messagesBySession[sessionId!] ?? [];
+              const settledMessages = settleMessagesOnAbort(baseMessages);
               const cache = commitSessionCacheUpdate({
                 state,
                 sessionId: sessionId!,
@@ -591,6 +622,20 @@ export function createSessionAgentActions(deps: {
             });
             watchdog.syncStreamingWatchdog();
             return false;
+          }
+          if (result.disposition === "handled" && !wasRunning) {
+            // 同步命令已在返回前结束且 status(false) 可能被在途守卫拦截时，立即复位运行态避免 UI 挂死
+            if (awaitingBackendStartForSend.get(sessionId!) === sendAttemptToken) {
+              awaitingBackendStartForSend.delete(sessionId!);
+            }
+            lastEventAtBySession.delete(sessionId!);
+            set((state) => ({
+              sessions: state.sessions.map((s) =>
+                s.id === sessionId ? { ...s, isRunning: false } : s
+              ),
+              streamingSessionIds: removeStreamingId(state.streamingSessionIds, sessionId!)
+            }));
+            watchdog.syncStreamingWatchdog();
           }
           return true;
         } catch (err) {
@@ -663,13 +708,17 @@ export function createSessionAgentActions(deps: {
       manuallyAbortedSessions.add(sessionId);
       setSessionAbortingState(sessionId, true);
       settleUiStopped();
+      desktopTtsPlayer.clearStreamBuffers(sessionId);
+      if (sessionId === get().activeSessionId) {
+        desktopTtsPlayer.stop(true);
+      }
 
       let task: Promise<void> | null = null;
       task = (async () => {
         try {
           await getDesktopClient().agentAbort({ sessionId });
         } catch (err) {
-          set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+          set({ permissionNotice: sanitizeUserFacingError(err) });
         } finally {
           if (task && inFlightAborts.get(sessionId) === task) {
             inFlightAborts.delete(sessionId);
@@ -699,7 +748,7 @@ export function createSessionAgentActions(deps: {
         await getDesktopClient().agentCompact({ sessionId });
         return true;
       } catch (err) {
-        set({ permissionNotice: err instanceof Error ? err.message : String(err) });
+        set({ permissionNotice: sanitizeUserFacingError(err) });
         return false;
       }
     }) as unknown as SessionSlice["compactSession"],
@@ -713,7 +762,7 @@ export function createSessionAgentActions(deps: {
           await getDesktopClient().agentSetModel({ sessionId: targetSessionId, provider, modelId });
         } catch (err) {
           if (get().activeSessionId !== targetSessionId) return;
-          const reason = err instanceof Error ? err.message : String(err);
+          const reason = sanitizeUserFacingError(err);
           const fallbackLabel = prevModel ? `${prevModel.provider}/${prevModel.id}` : "previous model";
           set({
             activeModel: prevModel,
@@ -732,7 +781,7 @@ export function createSessionAgentActions(deps: {
           await getDesktopClient().agentSetThinkingLevel({ sessionId: targetSessionId, level });
         } catch (err) {
           if (get().activeSessionId !== targetSessionId) return;
-          const reason = err instanceof Error ? err.message : String(err);
+          const reason = sanitizeUserFacingError(err);
           set({
             thinkingLevel: prevThinkingLevel,
             permissionNotice: `Failed to set thinking level to ${level}: ${reason} (reverted to ${prevThinkingLevel})`
@@ -751,8 +800,17 @@ export function createSessionAgentActions(deps: {
         event.type === "thinking_delta" ||
         event.type === "tool_update"
       ) {
-        if (isAbortedWindow) return;
+        if (isAbortedWindow) {
+          desktopTtsPlayer.clearStreamBuffers(event.sessionId);
+          return;
+        }
         streamBuffer.enqueueDeltaEvent(event);
+        if (event.type === "text_delta" && event.sessionId === get().activeSessionId) {
+          const tts = normalizeTtsSettings(get().settings.tts);
+          if (tts.enabled && tts.autoRead) {
+            desktopTtsPlayer.handleStreamDelta(event.sessionId, event.messageId, event.delta, tts);
+          }
+        }
         return;
       }
 
@@ -845,6 +903,17 @@ export function createSessionAgentActions(deps: {
       watchdog.syncStreamingWatchdog();
 
       if (
+        !isAbortedWindow &&
+        (event.type === "agent_end" || (event.type === "status" && !event.isRunning))
+      ) {
+        if (sessionId === get().activeSessionId) {
+          desktopTtsPlayer.flushStream(sessionId, normalizeTtsSettings(get().settings.tts));
+        }
+      } else if (event.type === "error" || isAbortedWindow) {
+        desktopTtsPlayer.clearStreamBuffers(sessionId);
+      }
+
+      if (
         ((event.type === "status" && !event.isRunning && wasRunningBefore) || event.type === "agent_end") &&
         !manuallyAbortedSessions.has(sessionId) &&
         (get().queuedPromptsBySession[sessionId]?.length ?? 0) > 0
@@ -854,7 +923,7 @@ export function createSessionAgentActions(deps: {
         });
       }
 
-      if (!(isAbortedWindow && event.type === "error")) {
+      if (!isAbortedWindow) {
         notifyEventIfNeeded(event);
       }
 
@@ -938,10 +1007,13 @@ export function createSessionAgentActions(deps: {
         if (refreshGitDebounce !== null) {
           clearTimeout(refreshGitDebounce);
         }
+        const scheduledCwd = get().cwd;
         refreshGitDebounce = setTimeout(() => {
           const shouldRefreshAll = pendingAgentEndRefresh;
           pendingAgentEndRefresh = false;
           refreshGitDebounce = null;
+          // 若防抖等待期间工作区已切换，放弃执行旧工作区的 Git/文件/治理刷新
+          if (get().cwd !== scheduledCwd) return;
           void get().refreshGit();
           if (shouldRefreshAll) {
             void get().refreshFileTree();

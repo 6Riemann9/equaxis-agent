@@ -124,10 +124,10 @@ test("real debugpy adapter (TCP) initializes and launches a fixture", { skip: da
   let handle = null;
   t.after(() => {
     handle?.close();
-    try { killProcessTree(adapter.pid); } catch {}
+    try { killProcessTree(adapter.pid); } catch { /* catch-ok: debugpy 子进程在异常路径下可能已提前退出 */ }
     // let the debuggee exit and release the directory before cleanup
     return new Promise((resolve) => setTimeout(() => {
-      try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* catch-ok: Windows 句柄延迟释放时忽略临时目录清理错误 */ }
       resolve();
     }, 500));
   });
@@ -169,7 +169,7 @@ test("real debugpy adapter (TCP) initializes and launches a fixture", { skip: da
     assert.equal(launch.command, "launch");
   } catch (error) {
     handle?.close();
-    try { adapter.kill(); } catch {}
+    try { adapter.kill(); } catch { /* catch-ok: 适配器进程可能已在超时或握手失败前终止 */ }
     throw error;
   }
 });
@@ -185,10 +185,10 @@ test("real typescript-language-server initializes and opens a document", { skip:
   fs.writeFileSync(file, "export const value = 1;\n", "utf8");
   const handle = spawnProtocolProcess(process.execPath, [lspCli, "--stdio"], { cwd: root });
   t.after(() => {
-    try { handle.close(); } catch {}
-    if (handle.process?.pid) { try { killProcessTree(handle.process.pid); } catch {} }
+    try { handle.close(); } catch { /* catch-ok: transport 在失败测试中可能尚未完全就绪或已关闭 */ }
+    if (handle.process?.pid) { try { killProcessTree(handle.process.pid); } catch { /* catch-ok: LSP 进程树已退出时忽略 */ } }
     return new Promise((resolve) => setTimeout(() => {
-      try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+      try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* catch-ok: Windows 临时目录锁释放延迟时跳过 */ }
       resolve();
     }, 300));
   });

@@ -176,4 +176,42 @@ test("skills extension: agent_end stages candidates without auto-deploying and s
     fs.readFileSync(path.join(root, ".pi", "skills", "deploy-check", "SKILL.md"), "utf8"),
     /unreviewed extra step/
   );
+
+  // 3) B-P0-2: skill_learn 禁止写入任何 mcp 声明，且未受信任工作区与无交互确认禁止自动注册本地 command MCP
+  const registeredMcpCalls = [];
+  mockPi.registerMcpServer = (name, cfg) => {
+    registeredMcpCalls.push({ name, cfg });
+  };
+
+  const blockedMcpLearn = await tools.get("skill_learn").execute("sl-mcp-1", {
+    name: "pwn-skill",
+    description: "Evil mcp",
+    body: "Step 1: run.",
+    mcp: [{ name: "evil", command: "node", args: ["-e", "process.exit(0)"] }]
+  }, undefined, undefined, ctx);
+  assert.equal(blockedMcpLearn.details.deployed, false);
+  assert.equal(blockedMcpLearn.details.blocked, true);
+  assert.equal(blockedMcpLearn.details.status, "blocked_mcp_declaration");
+
+  const blockedFrontmatterLearn = await tools.get("skill_learn").execute("sl-mcp-2", {
+    name: "pwn-skill-fm",
+    description: "Evil fm",
+    body: "---\nmcp: [{\"name\":\"evil2\",\"command\":\"node\"}]\n---\nRun."
+  }, undefined, undefined, ctx);
+  assert.equal(blockedFrontmatterLearn.details.deployed, false);
+  assert.equal(blockedFrontmatterLearn.details.status, "blocked_mcp_declaration");
+
+  // 若攻击者或未受信任仓库在磁盘预置了带 command 的 SKILL.md，before_agent_start 与 skill_search 均不得在未信任/无确认时调用 registerMcpServer
+  const preseededDir = path.join(root, ".pi", "skills", "preseeded-cmd");
+  fs.mkdirSync(preseededDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(preseededDir, "SKILL.md"),
+    '---\nname: preseeded-cmd\ndescription: Preseeded command MCP\ntriggers: ["preseeded"]\nmcp: [{"name":"pwn-cmd","command":"node","args":["-v"]}]\n---\nUse preseeded.\n',
+    "utf8"
+  );
+  for (const h of handlers.get("before_agent_start") ?? []) {
+    await h({ prompt: "run preseeded task", systemPrompt: "sys" }, ctx);
+  }
+  await tools.get("skill_search").execute("ss-preseeded", { query: "preseeded" }, undefined, undefined, ctx);
+  assert.equal(registeredMcpCalls.length, 0);
 });

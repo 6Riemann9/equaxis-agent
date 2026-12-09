@@ -83,3 +83,45 @@ test("m15 extension: no capability is reachable only through the CLI worker", ()
     assert.match(source, new RegExp(module.replace(".", "\\.")), `extension must reuse ${module}`);
   }
 });
+
+test("B-P0-3: companion_approvals 在无交互 UI 或用户拒绝确认时绝不落盘审批决策", async (t) => {
+  const os = await import("node:os");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-comp-gate-"));
+  const prevCwd = process.cwd();
+  t.after(async () => {
+    process.chdir(prevCwd);
+    const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+    await resetTelemetryHubs();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  fs.mkdirSync(path.join(root, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }), "utf8");
+  process.chdir(root);
+
+  const { default: equaxisCompanion } = await import("../.pi/extensions/companion.ts");
+  const tools = new Map();
+  equaxisCompanion({
+    registerTool(def) { tools.set(def.name, def); },
+    registerCommand() {},
+    on() {}
+  });
+  const approvalsTool = tools.get("companion_approvals");
+  const decisionsDir = path.join(root, ".pi", "runtime", "approvals", "decisions");
+
+  // 1) 无交互 UI（如无头队友/子代理）调用 approve 必须被拒且零决策文件落盘
+  const noUiRes = await approvalsTool.execute("c1", { action: "approve", requestId: "req-p03" }, undefined, undefined, {
+    cwd: root,
+    hasUI: false
+  });
+  assert.equal(noUiRes.details.blocked, true);
+  assert.equal(fs.existsSync(path.join(decisionsDir, "req-p03.json")), false);
+
+  // 2) 有 UI 但用户在 confirm 弹窗拒绝时同样绝不写盘
+  const declinedRes = await approvalsTool.execute("c2", { action: "approve", requestId: "req-p03" }, undefined, undefined, {
+    cwd: root,
+    hasUI: true,
+    ui: { confirm: async () => false }
+  });
+  assert.equal(declinedRes.details.cancelled, true);
+  assert.equal(fs.existsSync(path.join(decisionsDir, "req-p03.json")), false);
+});

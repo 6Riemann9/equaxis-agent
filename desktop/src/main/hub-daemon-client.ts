@@ -9,7 +9,8 @@ import type {
   AgentStreamEvent,
   ApprovalDecision,
   ApprovalItem,
-  PermissionMode
+  PermissionMode,
+  SessionApprovalRuleItem
 } from "../shared/protocol.js";
 import type {
   AgentBackend,
@@ -585,10 +586,28 @@ export class HubDaemonClient {
   }
 
   async ensureSession(params: HubEnsureSessionParams): Promise<HubEnsureSessionResult> {
+    const cleanEnv: Record<string, string> = {};
+    const unsetSet = new Set<string>(
+      Array.isArray(params.unsetEnv) ? params.unsetEnv.map((k) => String(k).trim()).filter(Boolean) : []
+    );
+    if (params.env && typeof params.env === "object") {
+      for (const [k, v] of Object.entries(params.env)) {
+        if (v === undefined) {
+          unsetSet.add(k);
+        } else {
+          cleanEnv[k] = String(v);
+        }
+      }
+    }
+    const payload: HubEnsureSessionParams = {
+      ...params,
+      ...(params.env !== undefined ? { env: cleanEnv } : {}),
+      ...(unsetSet.size > 0 ? { unsetEnv: [...unsetSet] } : {})
+    };
     return await this.requestAuthenticated<HubEnsureSessionResult>(
       "POST",
       "/sessions/ensure",
-      params,
+      payload,
       Math.max(this.requestTimeoutMs, 10_000)
     );
   }
@@ -712,6 +731,40 @@ export class HubDaemonClient {
   }): Promise<{ ok: boolean; resolved?: boolean; sessionId?: string }> {
     return await this.requestAuthenticated("POST", "/approvals/resolve", params);
   }
+
+  async listApprovalRules(filter?: {
+    sessionId?: string;
+    cwd?: string;
+  }): Promise<SessionApprovalRuleItem[]> {
+    const qs = new URLSearchParams();
+    if (filter?.sessionId) qs.set("sessionId", filter.sessionId);
+    if (filter?.cwd) qs.set("cwd", filter.cwd);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const res = await this.requestAuthenticated<{
+      ok: boolean;
+      rules: SessionApprovalRuleItem[];
+    }>("GET", `/approvals/rules${suffix}`);
+    return Array.isArray(res.rules) ? res.rules : [];
+  }
+
+  async revokeApprovalRule(params: {
+    sessionId?: string;
+    cwd?: string;
+    id?: string;
+    signature?: string;
+    idOrSignature?: string;
+  }): Promise<{ ok: boolean; removed: number; rules: SessionApprovalRuleItem[] }> {
+    const res = await this.requestAuthenticated<{
+      ok: boolean;
+      removed?: number;
+      rules?: SessionApprovalRuleItem[];
+    }>("POST", "/approvals/rules/revoke", params);
+    return {
+      ok: true,
+      removed: Number(res.removed ?? 0),
+      rules: Array.isArray(res.rules) ? res.rules : []
+    };
+  }
 }
 
 export interface HubDaemonBackendOptions {
@@ -779,6 +832,7 @@ export class HubDaemonBackend implements AgentBackend {
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private activePollPromise: Promise<void> | null = null;
   private readonly pendingApprovals = new Map<string, ApprovalItem>();
+  private readonly sessionApprovalRules = new Map<string, SessionApprovalRuleItem>();
   private readonly eventListeners = new Set<(event: AgentStreamEvent) => void>();
   private readonly exitListeners = new Set<(info: AgentBackendExitEvent) => void>();
 
@@ -936,6 +990,15 @@ export class HubDaemonBackend implements AgentBackend {
       }
     }
 
+    if (Array.isArray(summary.sessionApprovalRules)) {
+      this.sessionApprovalRules.clear();
+      for (const rule of summary.sessionApprovalRules) {
+        if (rule?.id) {
+          this.sessionApprovalRules.set(rule.id, rule);
+        }
+      }
+    }
+
     if (prevRunning !== this.isRunning) {
       this.emit({
         sessionId: this.sessionId,
@@ -1087,6 +1150,7 @@ export class HubDaemonBackend implements AgentBackend {
     if (ensured.session?.thinkingLevel) {
       this.thinkingLevel = ensured.session.thinkingLevel;
     }
+    this.applySessionSnapshot(ensured.session);
 
     this.pollBackoff.reset();
     if (ensured.reused || this.lastCursor > 0) {
@@ -1335,5 +1399,25 @@ export class HubDaemonBackend implements AgentBackend {
 
   getPendingApprovals(): ApprovalItem[] {
     return [...this.pendingApprovals.values()];
+  }
+
+  listSessionApprovalRules(): SessionApprovalRuleItem[] {
+    return [...this.sessionApprovalRules.values()];
+  }
+
+  async revokeSessionApprovalRule(idOrSignature?: string): Promise<number> {
+    if (!this.sessionId) return 0;
+    const target = typeof idOrSignature === "string" ? idOrSignature.trim() : "";
+    const res = await this.client.revokeApprovalRule({
+      sessionId: this.sessionId,
+      ...(target
+        ? { idOrSignature: target, ...(target.includes(":") ? { signature: target } : { id: target }) }
+        : {})
+    });
+    this.sessionApprovalRules.clear();
+    for (const rule of res.rules) {
+      if (rule?.id) this.sessionApprovalRules.set(rule.id, rule);
+    }
+    return res.removed;
   }
 }

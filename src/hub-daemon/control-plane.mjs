@@ -17,10 +17,13 @@ import { createSessionSubscriberLockManager, resolveRequestClientId } from "./su
 import { ALL_SWARM_ROUTES, SWARM_GET_ROUTES, SWARM_POST_ROUTES, createSwarmRoutes } from "./swarm-routes.mjs";
 import { DEFAULT_MAX_SYNC_BUNDLE_BYTES, readHubSyncBundle, writeHubSyncBundle } from "../sync-vault.mjs";
 import {
+  DEFAULT_HUB_PORT,
   MAX_CONTROL_BODY_BYTES,
   MAX_PROMPT_BODY_BYTES,
   atomicWriteText,
   createHubError,
+  detectContainerEnvironment,
+  isLoopbackHost,
   nowIso,
   readPidFile,
   runWithFsRetry,
@@ -30,6 +33,8 @@ import {
   validateLoopbackRequestHeaders,
   validateNonLoopbackRequestHeaders
 } from "./security-utils.mjs";
+
+const MAX_EVENTS_QUERY_LIMIT = 1000;
 
 const KNOWN_ROUTES = new Set([
   "/status",
@@ -56,6 +61,8 @@ const KNOWN_ROUTES = new Set([
   "/events",
   "/approvals",
   "/approvals/resolve",
+  "/approvals/rules",
+  "/approvals/rules/revoke",
   ...ALL_SWARM_ROUTES
 ]);
 
@@ -68,6 +75,8 @@ export async function startHubControlPlane(
     effectiveHost,
     allowNonLoopback = false,
     containerBridge = false,
+    allowedOrigins,
+    allowDevOrigin = false,
     parsedPort,
     version,
     maxEventBufferSize,
@@ -90,6 +99,21 @@ export async function startHubControlPlane(
       { pid: process.pid }
     );
   }
+  if (containerBridge) {
+    if (!detectContainerEnvironment({ platform }) && !allowNonLoopback) {
+      throw createHubError(
+        "containerBridge is only permitted inside a verified container environment unless allowNonLoopback is true",
+        "EFORBIDDENHOST"
+      );
+    }
+  } else if (!isLoopbackHost(effectiveHost) && !allowNonLoopback) {
+    throw createHubError(
+      `Refusing non-loopback hub control plane host "${effectiveHost}" without allowNonLoopback`,
+      "EFORBIDDENHOST"
+    );
+  }
+  const effectiveAllowDevOrigin =
+    allowDevOrigin === true || process.env.EQUAXIS_ALLOW_DEV_ORIGIN === "1";
 
   const daemonLockToken = crypto.randomUUID();
   if (launchToken) {
@@ -149,7 +173,8 @@ export async function startHubControlPlane(
   swarmRoutes = createSwarmRoutes({
     sessions,
     eventBuffer,
-    stateDir: path.dirname(files.pidFile)
+    stateDir: path.dirname(files.pidFile),
+    token
   });
 
   const persistState = () => {
@@ -388,8 +413,11 @@ export async function startHubControlPlane(
     try {
       const headerCheck =
         allowNonLoopback || containerBridge
-          ? validateNonLoopbackRequestHeaders(req.headers)
-          : validateLoopbackRequestHeaders(req.headers);
+          ? validateNonLoopbackRequestHeaders(req.headers, { allowedOrigins })
+          : validateLoopbackRequestHeaders(req.headers, {
+              allowedPorts: [boundPort, DEFAULT_HUB_PORT, 30142],
+              allowDevOrigin: effectiveAllowDevOrigin
+            });
       if (!headerCheck.ok) {
         sendJsonResponse(res, 403, { ok: false, error: headerCheck.reason });
         return;
@@ -496,7 +524,10 @@ export async function startHubControlPlane(
             });
             return;
           }
-          limit = Number.parseInt(rawLimit, 10);
+          const parsedLimit = Number(rawLimit);
+          limit = Number.isSafeInteger(parsedLimit)
+            ? Math.min(parsedLimit, MAX_EVENTS_QUERY_LIMIT)
+            : MAX_EVENTS_QUERY_LIMIT;
         }
         const sessionId = sanitizeIdentifier(parsedUrl.searchParams.get("sessionId") ?? "");
         sendJsonResponse(res, 200, eventBuffer.query({ sessionId, since, limit }));
@@ -515,6 +546,23 @@ export async function startHubControlPlane(
           ok: true,
           approvals,
           count: approvals.length,
+          latestCursor: eventBuffer.getLatestCursor()
+        });
+        return;
+      }
+
+      if (pathname === "/approvals/rules") {
+        if (method !== "GET") {
+          sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+          return;
+        }
+        const sessionId = sanitizeIdentifier(parsedUrl.searchParams.get("sessionId") ?? "");
+        const cwd = parsedUrl.searchParams.get("cwd") ?? "";
+        const rules = sessions.listManagedApprovalRules({ sessionId, cwd });
+        sendJsonResponse(res, 200, {
+          ok: true,
+          rules,
+          count: rules.length,
           latestCursor: eventBuffer.getLatestCursor()
         });
         return;
@@ -582,7 +630,11 @@ export async function startHubControlPlane(
 
       if (pathname === "/detach") {
         const clientId = body.clientId ?? body.id;
-        const detachedList = body.sessions ?? [];
+        const detachedList = Array.isArray(body.sessionIds)
+          ? body.sessionIds
+          : Array.isArray(body.sessions)
+            ? body.sessions
+            : [];
         if (!sanitizeIdentifier(clientId)) {
           sendJsonResponse(res, 400, { ok: false, error: "clientId is required" });
           return;
@@ -591,12 +643,15 @@ export async function startHubControlPlane(
         return;
       }
 
-      if (pathname === "/sessions/ensure") {
-        sendJsonResponse(res, 200, await sessions.ensureManagedSession(body));
-        return;
-      }
-
       if (pathname === "/sessions/lock/handover") {
+        if (body.force === true) {
+          sendJsonResponse(res, 403, {
+            ok: false,
+            code: "EFORBIDDEN",
+            error: "External requests cannot force write-lock handover"
+          });
+          return;
+        }
         const headerId = typeof req.headers["x-equaxis-client-id"] === "string"
           ? sanitizeIdentifier(req.headers["x-equaxis-client-id"])
           : "";
@@ -608,7 +663,17 @@ export async function startHubControlPlane(
         return;
       }
 
+      if (pathname === "/sessions/lock/release" && body.force === true) {
+        sendJsonResponse(res, 403, {
+          ok: false,
+          code: "EFORBIDDEN",
+          error: "External requests cannot force write-lock release"
+        });
+        return;
+      }
+
       const SESSION_POST_HANDLERS = {
+        "/sessions/ensure": (b) => sessions.ensureManagedSession(b),
         "/sessions/subscribe": (b) => subscriberLock.subscribe(b),
         "/sessions/unsubscribe": (b) => subscriberLock.unsubscribe(b),
         "/sessions/lock/claim": (b) => subscriberLock.claimWriteLock(b),
@@ -619,7 +684,8 @@ export async function startHubControlPlane(
         "/sessions/model": (b) => sessions.setManagedSessionModel(b),
         "/sessions/thinking": (b) => sessions.setManagedSessionThinkingLevel(b),
         "/sessions/compact": (b) => sessions.compactManagedSession(b),
-        "/sessions/stop": (b) => sessions.stopManagedSession(b)
+        "/sessions/stop": (b) => sessions.stopManagedSession(b),
+        "/approvals/rules/revoke": (b) => sessions.revokeManagedApprovalRule(b)
       };
 
       if (Object.hasOwn(SESSION_POST_HANDLERS, pathname)) {
@@ -630,7 +696,9 @@ export async function startHubControlPlane(
       }
 
       if (pathname === "/approvals/resolve") {
-        sendJsonResponse(res, 200, await sessions.resolveManagedApproval(body));
+        const reqClientId = resolveRequestClientId(req.headers, body);
+        const withClientId = reqClientId ? { ...body, clientId: reqClientId } : body;
+        sendJsonResponse(res, 200, await sessions.resolveManagedApproval(withClientId));
         return;
       }
 
@@ -670,7 +738,7 @@ export async function startHubControlPlane(
       sendJsonResponse(res, code, {
         ok: false,
         ...(errCode ? { code: errCode } : {}),
-        error: safeHubHttpErrorMessage(code, errCode, error),
+        error: safeHubHttpErrorMessage(code, errCode, error, token),
         ...(error?.diagnostic && typeof error.diagnostic === "object"
           ? { diagnostic: scrubValueSecrets(error.diagnostic, token) }
           : {}),
@@ -763,6 +831,8 @@ export async function startHubControlPlane(
     getEventsSince: (opts) => eventBuffer.query(opts),
     listManagedApprovals: sessions.listManagedApprovals,
     resolveManagedApproval: sessions.resolveManagedApproval,
+    listManagedApprovalRules: sessions.listManagedApprovalRules,
+    revokeManagedApprovalRule: sessions.revokeManagedApprovalRule,
     listSessionSubscribers: subscriberLock.listSubscribers,
     subscribeSession: subscriberLock.subscribe,
     unsubscribeSession: subscriberLock.unsubscribe,

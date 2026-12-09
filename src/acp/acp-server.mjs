@@ -264,7 +264,7 @@ function createDefaultPiRunner(options = {}) {
     const stdin = rpc?.process?.stdin;
     if (!stdin || !stdin.writable || stdin.destroyed) return;
     try {
-      stdin.write(JSON.stringify({ type: "extension_ui_response", id, ...payload }) + "\n");
+      stdin.write(JSON.stringify({ type: "extension_ui_response", id: reqId, ...payload }) + "\n");
     } catch (error) {
       logDiag(
         `[equaxis-acp] extension_ui_response write failed (${reqId}): ${error instanceof Error ? error.message : String(error)}`

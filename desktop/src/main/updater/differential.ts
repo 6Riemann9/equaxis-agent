@@ -198,7 +198,7 @@ export async function applyDifferentialUpdate(options: {
 }> {
   const baseBuf = Buffer.isBuffer(options.baseBytes) ? options.baseBytes : Buffer.from(options.baseBytes);
   const plan = planDifferentialBlocks(baseBuf, options.blockmapEntry);
-  const output = Buffer.allocUnsafe(options.blockmapEntry.offset + plan.totalBytes);
+  const output = Buffer.alloc(options.blockmapEntry.offset + plan.totalBytes);
   if (options.blockmapEntry.offset > 0 && baseBuf.byteLength >= options.blockmapEntry.offset) {
     baseBuf.copy(output, 0, 0, options.blockmapEntry.offset);
   }
@@ -232,21 +232,32 @@ export async function applyDifferentialUpdate(options: {
     }
   }
 
-  // 仅拉取缺失差异字节区间并逐块核验 blockmap 校验和
+  // 仅拉取缺失差异字节区间并逐块核验 blockmap 校验和（若源端忽略 Range 返回 200 整包则复用缓存切片）
+  let cachedFullArtifact: Buffer | null = null;
+  const fullMaxBytes = Math.max(0, options.expectedSize ?? options.blockmapEntry.offset + plan.totalBytes);
   for (const range of plan.downloadRanges) {
     const expectedRangeLen = range.end - range.start + 1;
-    const res = await fetchTrustedResource(options.artifactUrl, {
-      ...(options.trustedOrigin ?? {}),
-      headers: { Range: `bytes=${range.start}-${range.end}` },
-      maxBytes: expectedRangeLen,
-      fetchImpl: options.fetchImpl,
-      resolveHostImpl: options.resolveHostImpl
-    });
-
-    const chunkBuf =
-      res.status === 200 && res.bytes.byteLength >= range.end + 1
-        ? res.bytes.subarray(range.start, range.end + 1)
-        : res.bytes;
+    let chunkBuf: Buffer;
+    if (cachedFullArtifact && cachedFullArtifact.byteLength >= range.end + 1) {
+      chunkBuf = cachedFullArtifact.subarray(range.start, range.end + 1);
+    } else {
+      const res = await fetchTrustedResource(options.artifactUrl, {
+        ...(options.trustedOrigin ?? {}),
+        headers: { Range: `bytes=${range.start}-${range.end}` },
+        maxBytes: Math.max(expectedRangeLen, fullMaxBytes),
+        fetchImpl: options.fetchImpl,
+        resolveHostImpl: options.resolveHostImpl
+      });
+      if (res.status === 200) {
+        cachedFullArtifact = res.bytes;
+        chunkBuf =
+          res.bytes.byteLength >= range.end + 1
+            ? res.bytes.subarray(range.start, range.end + 1)
+            : res.bytes;
+      } else {
+        chunkBuf = res.bytes;
+      }
+    }
 
     if (chunkBuf.byteLength !== expectedRangeLen) {
       throw new AutoUpdaterError(

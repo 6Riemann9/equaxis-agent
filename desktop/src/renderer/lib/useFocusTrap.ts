@@ -86,6 +86,7 @@ function isTopmostTrapToken(token: symbol): boolean {
 
 interface OverlayElementLike extends FocusableElementLike {
   inert?: boolean;
+  matches?: (selector: string) => boolean;
   style?: {
     display?: string;
     visibility?: string;
@@ -178,11 +179,14 @@ export function isBlockingOverlayVisible(element: unknown): boolean {
  */
 export function hasVisibleBlockingOverlay(
   doc: OverlayDocumentLike | null | undefined,
-  selectors: string
+  selectors: string,
+  predicate?: (el: OverlayElementLike) => boolean
 ): boolean {
   if (!doc || typeof doc.querySelectorAll !== "function") return false;
   const matches = Array.from(doc.querySelectorAll(selectors) ?? []);
-  return matches.some((el) => isBlockingOverlayVisible(el));
+  return matches.some(
+    (el) => isBlockingOverlayVisible(el) && (!predicate || predicate(el as OverlayElementLike))
+  );
 }
 
 /**
@@ -280,7 +284,10 @@ export function handleFocusTrapKeyDown<T extends FocusableElementLike = HTMLElem
   if (isImeComposingKeyEvent(event)) return false;
 
   const targetEl = event.target as FocusableElementLike | null | undefined;
-  if (targetEl?.closest?.('[data-shortcut-recorder="true"]')) {
+  if (
+    targetEl?.closest?.('[data-shortcut-recorder="true"]') ||
+    targetEl?.closest?.('[data-equaxis-select-portal="true"]')
+  ) {
     return false;
   }
 
@@ -291,6 +298,32 @@ export function handleFocusTrapKeyDown<T extends FocusableElementLike = HTMLElem
   }
 
   if (event.key === "Escape") {
+    const doc =
+      targetEl?.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+    const matchesOverlayAttr = (
+      el: OverlayElementLike,
+      selector: string,
+      attrName: string,
+      attrVal: string
+    ): boolean => {
+      if (typeof el.matches === "function") return el.matches(selector);
+      return el.getAttribute?.(attrName) === attrVal;
+    };
+    // 仅检测全文档 Portal 下拉（EquaxisSelect）及当前弹窗内部的 listbox，避免背景输入框 / 或 @ 补全菜单引起 Esc 死锁
+    const portalBlocking = Boolean(
+      doc &&
+        hasVisibleBlockingOverlay(doc, '[data-equaxis-select-portal="true"]', (el) =>
+          matchesOverlayAttr(el, '[data-equaxis-select-portal="true"]', "data-equaxis-select-portal", "true")
+        )
+    );
+    const localListboxBlocking = hasVisibleBlockingOverlay(
+      container as unknown as OverlayDocumentLike,
+      '[role="listbox"]',
+      (el) => matchesOverlayAttr(el, '[role="listbox"]', "role", "listbox")
+    );
+    if (portalBlocking || localListboxBlocking) {
+      return false;
+    }
     if (!onEscape) return false;
     event.preventDefault?.();
     event.stopPropagation?.();

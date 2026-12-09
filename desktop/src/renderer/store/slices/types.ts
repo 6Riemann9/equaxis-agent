@@ -12,7 +12,6 @@ import type {
   ChatMessageAttachment,
   CompanionOverviewData,
   CompanionTaskSummary,
-  DesktopAppearanceSettings,
   DesktopLayoutPresetsSettings,
   DesktopSessionInfo,
   DesktopSettings,

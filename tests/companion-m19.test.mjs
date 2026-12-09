@@ -279,3 +279,52 @@ test("m19 pwa: the files panel offers a patch link and a revert button", async (
   assert.match(js, /revert-task/);
   assert.match(js, /\/revert\//);
 });
+
+test("B-P2-4: findLaterTouches 与 revertTask 严格排除更早完成任务与跨工作区同名文件", () => {
+  const root = tmpRoot();
+  const ws1 = path.join(root, "ws-one");
+  const ws2 = path.join(root, "ws-two");
+
+  // t0 在 ws1 中更早修改了 shared.md
+  write(ws1, "shared.md", "v0\n");
+  captureBaseline(root, "t0", ws1);
+  write(ws1, "shared.md", "v1-by-t0\n");
+  captureResult(root, "t0", ws1);
+
+  // t1 在 ws1 中较晚修改了 shared.md（目标待回滚任务）
+  captureBaseline(root, "t1", ws1);
+  write(ws1, "shared.md", "v2-by-t1\n");
+  captureResult(root, "t1", ws1);
+
+  // t2 在不同工作区 ws2 中较晚修改了同名 shared.md
+  write(ws2, "shared.md", "other-ws-0\n");
+  captureBaseline(root, "t2", ws2);
+  write(ws2, "shared.md", "other-ws-1\n");
+  captureResult(root, "t2", ws2);
+
+  // t2 即使排在更后，因跨工作区不应与 t1 冲突；t0 同工作区但更早完成，也不应阻断 t1 回滚
+  const tasksNoConflict = [
+    { id: "t0", status: "done", finishedAt: "2026-12-09T09:00:00.000Z" },
+    { id: "t1", status: "done", finishedAt: "2026-12-09T10:00:00.000Z" },
+    { id: "t2", status: "done", finishedAt: "2026-12-09T11:00:00.000Z" }
+  ];
+  assert.deepEqual(
+    findLaterTouches(root, "t1", ["shared.md"], { tasks: tasksNoConflict }),
+    []
+  );
+  const revertOk = revertTask({ rootDir: root, taskId: "t1", workspace: ws1, tasks: tasksNoConflict });
+  assert.equal(revertOk.ok, true);
+  assert.equal(readOrNull(ws1, "shared.md"), "v1-by-t0\n");
+
+  // 若 t3 在同一工作区 ws1 且更晚完成，则必须准确报出冲突
+  captureBaseline(root, "t3", ws1);
+  write(ws1, "shared.md", "v3-by-t3\n");
+  captureResult(root, "t3", ws1);
+  const touchesWithLater = findLaterTouches(root, "t1", ["shared.md"], {
+    tasks: [
+      ...tasksNoConflict,
+      { id: "t3", status: "done", finishedAt: "2026-12-09T12:00:00.000Z" }
+    ]
+  });
+  assert.deepEqual(touchesWithLater.map((e) => e.taskId), ["t3"]);
+});

@@ -368,6 +368,20 @@ export class ManagedPiRpcClient {
       ...this.options.env,
       ELECTRON_RUN_AS_NODE: "1"
     };
+    // 对明确置为 undefined 的键做大小写不敏感移除（消除 Windows 大小写差异导致的代理残留）
+    if (this.options.env) {
+      const unsetLower = new Set<string>();
+      for (const [k, v] of Object.entries(this.options.env)) {
+        if (v === undefined) unsetLower.add(k.toLowerCase());
+      }
+      if (unsetLower.size > 0) {
+        for (const existingKey of Object.keys(childEnv)) {
+          if (unsetLower.has(existingKey.toLowerCase())) {
+            delete childEnv[existingKey];
+          }
+        }
+      }
+    }
 
     const child = this.spawnImpl(process.execPath, spawnArgs, {
       cwd: resolvedCwd,

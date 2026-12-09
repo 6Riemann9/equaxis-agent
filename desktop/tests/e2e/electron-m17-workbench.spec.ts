@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { _electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
+import { assertUiInvariants } from "./ui-invariants";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..", "..");
@@ -242,7 +243,10 @@ test.describe("Equaxis Desktop M17a 多窗口、对话检索与脱敏导出 E2E"
       });
 
       const windowList = await window.evaluate(async () => {
-        return (await window.equaxis?.windowList?.()) ?? [];
+        const api = (globalThis as unknown as {
+          equaxis?: { windowList?: () => Promise<unknown[]> };
+        }).equaxis;
+        return (await api?.windowList?.()) ?? [];
       });
       expect(windowList.length).toBe(2);
 
@@ -250,6 +254,7 @@ test.describe("Equaxis Desktop M17a 多窗口、对话检索与脱敏导出 E2E"
       await secondaryWin!.close();
       await expect.poll(() => electronApp.windows().length, { timeout: 10_000 }).toBe(1);
       await expect(window.getByTestId("composer-textarea")).toBeVisible();
+      await assertUiInvariants(window, "m17-split-popout");
       expect(secondaryErrors).toEqual([]);
       expect(pageErrors).toEqual([]);
     } finally {
@@ -286,6 +291,7 @@ test.describe("Equaxis Desktop M17a 多窗口、对话检索与脱敏导出 E2E"
 
       await findInput.press("Escape");
       await expect(window.getByTestId("chat-find-bar")).toBeHidden({ timeout: 5_000 });
+      await assertUiInvariants(window, "m17-find-bar");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -332,7 +338,16 @@ test.describe("Equaxis Desktop M17a 多窗口、对话检索与脱敏导出 E2E"
 
       // 校验 sessionsExport(html) 返回完整离线 HTML 且敏感凭据 0 泄漏
       const exportResult = await window.evaluate(async (sid) => {
-        return await window.equaxis!.sessionsExport({ sessionId: sid, format: "html" });
+        const api = (globalThis as unknown as {
+          equaxis: {
+            sessionsExport: (input: { sessionId: string; format: "html" }) => Promise<{
+              format: string;
+              fileName: string;
+              content: string;
+            }>;
+          };
+        }).equaxis;
+        return await api.sessionsExport({ sessionId: sid, format: "html" });
       }, sessionId);
       expect(exportResult.format).toBe("html");
       expect(exportResult.fileName).toMatch(/\.html$/i);
@@ -342,6 +357,7 @@ test.describe("Equaxis Desktop M17a 多窗口、对话检索与脱敏导出 E2E"
       expect(exportResult.content).not.toContain(secretApiKey);
       expect(exportResult.content).not.toContain("tok-m17-secret-bearer-value");
 
+      await assertUiInvariants(window, "m17-html-export");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();

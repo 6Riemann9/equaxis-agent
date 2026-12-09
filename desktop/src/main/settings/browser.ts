@@ -140,7 +140,10 @@ export function sanitizeBrowserSettings(
       const resolved = path.resolve(trimmedProfileDir);
       const rootDir = path.parse(resolved).root;
       const homeDir = path.resolve(os.homedir());
-      const sameAsRoot = resolved === rootDir;
+      const sameAsRoot =
+        process.platform === "win32"
+          ? resolved.toLowerCase() === rootDir.toLowerCase()
+          : resolved === rootDir;
       const sameAsHome =
         process.platform === "win32"
           ? resolved.toLowerCase() === homeDir.toLowerCase()

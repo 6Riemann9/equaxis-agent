@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { ModelDescriptor } from "../shared/protocol.js";
 import {
@@ -262,6 +261,45 @@ export async function assertResolvableProjectProvider(params: {
 }
 
 /**
+ * 收集工作区当前会话、默认模型、回退服务商及模型槽位配置的 provider 白名单，供 Vault 最小权限凭据注入使用。
+ * 若未显式配置任何锁定范围则返回 `undefined`，避免空数组触发全量跳过导致无默认配置时零 API Key 可用。
+ */
+export function collectAllowedVaultProviders(params: {
+  cwd?: string;
+  piAgentHomeDir?: string;
+  sessionProvider?: string;
+  requestedProvider?: string;
+  fallbackProvider?: string;
+}): string[] | undefined {
+  const set = new Set<string>();
+  const add = (val: unknown) => {
+    const clean = typeof val === "string" ? val.trim() : "";
+    if (clean) set.add(clean);
+  };
+  add(params.requestedProvider);
+  add(params.sessionProvider);
+  add(params.fallbackProvider);
+  add(readDefaultMainModel(params.cwd, params.piAgentHomeDir)?.provider);
+  const homeDir = resolveEquaxisUserHomeDir(params.piAgentHomeDir);
+  const configCandidates = [
+    path.join(homeDir, ".equaxis", "config.json"),
+    ...(params.cwd?.trim() ? [path.join(path.resolve(params.cwd), ".pi", "equaxis.json")] : [])
+  ];
+  for (const cfgPath of configCandidates) {
+    const parsed = readJsonObjectSafe(cfgPath);
+    if (!parsed.exists || parsed.error) continue;
+    const d = parsed.data;
+    add(d?.memory?.dream?.provider);
+    add(d?.advisor?.provider);
+    add(d?.plan?.planner?.provider);
+    add(d?.swarm?.worker?.provider);
+  }
+  const magpie = readEquaxisMagpieConfig(params.piAgentHomeDir);
+  if (magpie?.providerId) add(magpie.providerId);
+  return set.size > 0 ? [...set] : undefined;
+}
+
+/**
  * 解析一次性/瞬时 Pi CLI 子进程所需扩展参数（保留 `.pi/extensions/provider.ts`）、
  * 按模型能力钳制后的 `--thinking` 档位以及隔离路径/Vault 解密环境变量。
  */
@@ -305,7 +343,11 @@ export async function resolvePiEphemeralCliConfig(params: {
 
   const thinkingLevel = clampThinkingLevelForModel(modelCap, params.preferredThinking ?? "off");
   const envOverrides: Record<string, string> = {
-    ...buildDecryptedVaultEnv(path.join(agentDir, "auth.json")),
+    ...buildDecryptedVaultEnv(
+      path.join(agentDir, "auth.json"),
+      undefined,
+      params.provider ? { allowedProviders: [params.provider] } : undefined
+    ),
     NO_COLOR: "1",
     FORCE_COLOR: "0",
     ELECTRON_RUN_AS_NODE: "1",

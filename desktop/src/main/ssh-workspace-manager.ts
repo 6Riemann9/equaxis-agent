@@ -51,6 +51,8 @@ export interface SshWorkspaceManagerOptions {
   connectTimeoutSec?: number;
   execTimeoutMs?: number;
   healthTimeoutMs?: number;
+  tunnelReadyMaxAttempts?: number;
+  tunnelReadyIntervalMs?: number;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
@@ -69,6 +71,8 @@ export class SshWorkspaceManager {
   private readonly defaultConnectTimeoutSec: number;
   private readonly execTimeoutMs: number;
   private readonly healthTimeoutMs: number;
+  private readonly tunnelReadyMaxAttempts: number;
+  private readonly tunnelReadyIntervalMs: number;
   private readonly nowMs: () => number;
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
 
@@ -110,6 +114,8 @@ export class SshWorkspaceManager {
     this.defaultConnectTimeoutSec = options.connectTimeoutSec ?? 15;
     this.execTimeoutMs = options.execTimeoutMs ?? 20_000;
     this.healthTimeoutMs = options.healthTimeoutMs ?? 1500;
+    this.tunnelReadyMaxAttempts = Math.max(1, options.tunnelReadyMaxAttempts ?? 5);
+    this.tunnelReadyIntervalMs = Math.max(0, options.tunnelReadyIntervalMs ?? 120);
     this.nowMs = options.now ?? (() => Date.now());
     this.sleepFn = options.sleep ?? abortableSleep;
     this.updatedAt = this.nowIso();
@@ -251,7 +257,27 @@ export class SshWorkspaceManager {
         return this.getStatusSnapshot();
       }
 
-      await this.probeAllActiveTunnels();
+      for (let probeIdx = 0; probeIdx < this.tunnelReadyMaxAttempts; probeIdx += 1) {
+        await this.probeAllActiveTunnels();
+        if (this.operationEpoch !== epoch) {
+          await this.closeAllTunnels();
+          return this.getStatusSnapshot();
+        }
+        if (this.tunnelHealthy) {
+          break;
+        }
+        const hasAliveTunnel = [...this.activeTunnels.values()].some(
+          (entry) => entry.status.status !== "closed"
+        );
+        if (!hasAliveTunnel || probeIdx + 1 >= this.tunnelReadyMaxAttempts) {
+          break;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, this.tunnelReadyIntervalMs));
+        if (this.operationEpoch !== epoch) {
+          await this.closeAllTunnels();
+          return this.getStatusSnapshot();
+        }
+      }
       if (!this.tunnelHealthy) {
         throw new Error("SSH loopback tunnel health check failed during startup");
       }
@@ -393,8 +419,16 @@ export class SshWorkspaceManager {
 
     await this.closeAllTunnels();
     const result = await this.executeConnectPipeline(baseParams, epoch);
-    if (result.state === "error" && this.reconnectAttempts < this.maxReconnectAttempts) {
-      this.nextReconnectDelayMs = this.computeBackoffDelayMs(this.reconnectAttempts + 1);
+    if (
+      result.state === "error" &&
+      this.reconnectAttempts < this.maxReconnectAttempts &&
+      this.operationEpoch === epoch
+    ) {
+      if (this.autoReconnect) {
+        this.scheduleAutoReconnect();
+      } else {
+        this.nextReconnectDelayMs = this.computeBackoffDelayMs(this.reconnectAttempts + 1);
+      }
       return this.getStatusSnapshot();
     }
     return result;

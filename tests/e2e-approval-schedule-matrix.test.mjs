@@ -28,6 +28,7 @@ import {
   policyRuleVersion
 } from "../src/policy.mjs";
 import { scheduleTools } from "../src/tool-scheduler.mjs";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
 import { buildWakePlan, runScheduledWake, scheduledTaskCommand } from "../src/wake-scheduler.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -335,6 +336,7 @@ test("6 档权限策略端到端联动（reliability-harness + 策略规则 + �
   );
 
   process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
+  trustWorkspace(ws);
   process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "default";
   delete process.env.EQUAXIS_SANDBOXED;
   delete process.env.EQUAXIS_SANDBOX_BACKEND;

@@ -134,6 +134,9 @@ export function installSessionPermissionHandlers(
 
   if (typeof targetSession.setPermissionCheckHandler === "function") {
     targetSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+      if ((details as { isMainFrame?: boolean } | undefined)?.isMainFrame === false) {
+        return false;
+      }
       const origin =
         requestingOrigin ||
         details?.securityOrigin ||
@@ -146,6 +149,10 @@ export function installSessionPermissionHandlers(
 
   if (typeof targetSession.setPermissionRequestHandler === "function") {
     targetSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      if ((details as { isMainFrame?: boolean } | undefined)?.isMainFrame === false) {
+        callback(false);
+        return;
+      }
       const origin =
         details?.securityOrigin ||
         details?.requestingUrl ||
@@ -178,6 +185,9 @@ export function createRateLimitedWindowOpenHandler(
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return { action: "deny" };
     }
+    if (parsed.username || parsed.password) {
+      return { action: "deny" };
+    }
     const referrerUrl = typeof details?.referrer?.url === "string" ? details.referrer.url.trim() : "";
     if (options.isAllowedOrigin && (!referrerUrl || !options.isAllowedOrigin(referrerUrl))) {
       return { action: "deny" };
@@ -192,7 +202,12 @@ export function createRateLimitedWindowOpenHandler(
       return { action: "deny" };
     }
     recentTimestamps.push(currentMs);
-    void options.openExternal(parsed.toString());
+    void Promise.resolve(options.openExternal(parsed.toString())).catch((err) => {
+      console.warn(
+        "[Equaxis Security] window.open openExternal failed:",
+        err instanceof Error ? err.message : String(err)
+      );
+    });
     return { action: "deny" };
   };
 }
@@ -219,8 +234,57 @@ export function installWebContentsNavigationGuards(
         navEvent?.preventDefault?.();
       }
     };
+    const isAllowedSubframeUrl = (targetUrl: string): boolean => {
+      if (isTrustedAppOrigin(targetUrl, options)) return true;
+      if (targetUrl === "about:blank" || targetUrl === "about:srcdoc") return true;
+      let parsed: URL;
+      try {
+        parsed = new URL(String(targetUrl ?? ""));
+      } catch {
+        return false;
+      }
+      if (parsed.protocol === "equaxis-sandbox:") return true;
+      if (parsed.protocol === "blob:") {
+        return Boolean(parsed.origin && parsed.origin !== "null" && isTrustedAppOrigin(parsed.origin, options));
+      }
+      if (
+        (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+        !parsed.username &&
+        !parsed.password &&
+        LOOPBACK_HOSTS.has(parsed.hostname.replace(/^\[(.*)\]$/, "$1").toLowerCase())
+      ) {
+        return true;
+      }
+      return false;
+    };
+    const guardFrameNav = (
+      firstArg: { url?: string; isMainFrame?: boolean; preventDefault?: () => void } | undefined,
+      secondUrl?: string,
+      _isInPlace?: boolean,
+      fourthIsMainFrame?: boolean
+    ) => {
+      const targetUrl =
+        typeof firstArg?.url === "string"
+          ? firstArg.url
+          : typeof secondUrl === "string"
+            ? secondUrl
+            : "";
+      const isMainFrame =
+        typeof firstArg?.isMainFrame === "boolean"
+          ? firstArg.isMainFrame
+          : typeof fourthIsMainFrame === "boolean"
+            ? fourthIsMainFrame
+            : true;
+      if (isMainFrame ? !isTrustedAppOrigin(targetUrl, options) : !isAllowedSubframeUrl(targetUrl)) {
+        firstArg?.preventDefault?.();
+      }
+    };
     contents.on("will-navigate", guardNav);
     contents.on("will-redirect", guardNav);
+    contents.on("will-frame-navigate", guardFrameNav);
+    contents.on("will-attach-webview", (attachEvent: { preventDefault?: () => void }) => {
+      attachEvent?.preventDefault?.();
+    });
   });
 }
 
@@ -255,7 +319,7 @@ export function assertTrustedIpcSender(
   addCandidate(options.getMainWindow?.());
 
   if (candidateWindows.length === 0) {
-    return;
+    throw new Error("Untrusted IPC sender blocked: no active managed window");
   }
 
   if (event?.sender) {

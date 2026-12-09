@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { _electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
+import { assertUiInvariants } from "./ui-invariants";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..", "..");
@@ -398,6 +399,7 @@ test.describe("Equaxis Desktop 检查点二次确认弹窗与代码+对话同步
         )
         .toBe(true);
 
+      await assertUiInvariants(window, "checkpoint-restore-both");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -497,6 +499,7 @@ test.describe("Equaxis Desktop 检查点二次确认弹窗与代码+对话同步
 
       await expect(window.locator("main")).toContainText("后续轮次：仅回滚代码应保留本条消息");
       await expect(window.locator("main")).toContainText("后续轮次助手回复也应完整保留");
+      await assertUiInvariants(window, "checkpoint-restore-code-only");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();

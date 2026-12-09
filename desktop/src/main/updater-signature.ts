@@ -1,6 +1,44 @@
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { AutoUpdaterError } from "./auto-updater.js";
+
+function findFirstMacAppBundle(rootDir: string, maxDepth = 2): string | null {
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(rootDir);
+  } catch (err) {
+    throw new AutoUpdaterError(
+      "ERR_SIGNATURE_MISMATCH",
+      `macOS 验签临时目录不可访问: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  const walk = (dir: string, depth: number): string | null => {
+    if (depth > maxDepth) return null;
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      const fullPath = path.join(dir, entry.name);
+      const realEntry = fs.realpathSync(fullPath);
+      const rel = path.relative(realRoot, realEntry);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+        continue;
+      }
+      if (entry.name.toLowerCase().endsWith(".app")) {
+        return realEntry;
+      }
+      const nested = walk(fullPath, depth + 1);
+      if (nested) return nested;
+    }
+    return null;
+  };
+
+  return walk(realRoot, 1);
+}
 
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
 const MINISIGN_ALG_PURE = 0x6445; // "Ed" little-endian ('E'=0x45, 'd'=0x64)
@@ -324,48 +362,79 @@ export function verifyInstallerCodeSignature(params: {
   }
 
   if (platform === "darwin") {
-    const verifyRes = execFn("codesign", ["--verify", "--deep", "--strict", "--verbose=2", targetPath]);
-    if (verifyRes.status !== 0) {
-      throw new AutoUpdaterError(
-        "ERR_SIGNATURE_MISMATCH",
-        `macOS codesign 完整性验证失败: ${(verifyRes.stderr || verifyRes.stdout).trim()}`
-      );
-    }
+    let codesignTarget = targetPath;
+    let extractDir: string | null = null;
+    try {
+      if (targetPath.toLowerCase().endsWith(".zip")) {
+        extractDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-mac-sig-"));
+        const unzipRes = execFn("ditto", ["-x", "-k", targetPath, extractDir]);
+        if (unzipRes.status !== 0) {
+          throw new AutoUpdaterError(
+            "ERR_SIGNATURE_MISMATCH",
+            `macOS 更新压缩包解压验签失败: ${(unzipRes.stderr || unzipRes.stdout).trim()}`
+          );
+        }
+        const foundApp = findFirstMacAppBundle(extractDir, 2);
+        if (!foundApp) {
+          throw new AutoUpdaterError(
+            "ERR_SIGNATURE_MISMATCH",
+            "macOS 更新压缩包中未找到可验签的 .app 应用包"
+          );
+        }
+        codesignTarget = foundApp;
+      }
 
-    const detailRes = execFn("codesign", ["-dv", "--verbose=4", targetPath]);
-    if (detailRes.status !== 0) {
-      throw new AutoUpdaterError(
-        "ERR_SIGNATURE_MISMATCH",
-        `macOS codesign 元数据读取失败: ${(detailRes.stderr || detailRes.stdout).trim()}`
-      );
-    }
-
-    const combined = `${detailRes.stderr}\n${detailRes.stdout}`;
-    const teamMatch = combined.match(/^\s*TeamIdentifier=([^\r\n]+)/m);
-    const authorityMatch = combined.match(/^\s*Authority=([^\r\n]+)/m);
-    const teamId = teamMatch?.[1]?.trim() ?? "";
-    const signer = authorityMatch?.[1]?.trim() ?? "";
-
-    if (policy?.expectedMacTeamIds?.length) {
-      const allowedTeams = new Set(policy.expectedMacTeamIds.map((t) => t.trim()).filter(Boolean));
-      if (!teamId || !allowedTeams.has(teamId)) {
+      const verifyRes = execFn("codesign", ["--verify", "--deep", "--strict", "--verbose=2", codesignTarget]);
+      if (verifyRes.status !== 0) {
         throw new AutoUpdaterError(
           "ERR_SIGNATURE_MISMATCH",
-          `macOS 签名 TeamIdentifier 不匹配期望发布者: ${teamId || "<missing>"}`
+          `macOS codesign 完整性验证失败: ${(verifyRes.stderr || verifyRes.stdout).trim()}`
         );
       }
-    } else if (!teamId || teamId === "not set") {
-      throw new AutoUpdaterError(
-        "ERR_SIGNATURE_MISMATCH",
-        `macOS 安装包缺少正式 Developer TeamIdentifier (TeamIdentifier=${teamId || "empty"})`
-      );
-    }
 
-    return {
-      verified: true,
-      signer: signer || undefined,
-      teamId
-    };
+      const detailRes = execFn("codesign", ["-dv", "--verbose=4", codesignTarget]);
+      if (detailRes.status !== 0) {
+        throw new AutoUpdaterError(
+          "ERR_SIGNATURE_MISMATCH",
+          `macOS codesign 元数据读取失败: ${(detailRes.stderr || detailRes.stdout).trim()}`
+        );
+      }
+
+      const combined = `${detailRes.stderr}\n${detailRes.stdout}`;
+      const teamMatch = combined.match(/^\s*TeamIdentifier=([^\r\n]+)/m);
+      const authorityMatch = combined.match(/^\s*Authority=([^\r\n]+)/m);
+      const teamId = teamMatch?.[1]?.trim() ?? "";
+      const signer = authorityMatch?.[1]?.trim() ?? "";
+
+      if (policy?.expectedMacTeamIds?.length) {
+        const allowedTeams = new Set(policy.expectedMacTeamIds.map((t) => t.trim()).filter(Boolean));
+        if (!teamId || !allowedTeams.has(teamId)) {
+          throw new AutoUpdaterError(
+            "ERR_SIGNATURE_MISMATCH",
+            `macOS 签名 TeamIdentifier 不匹配期望发布者: ${teamId || "<missing>"}`
+          );
+        }
+      } else if (!teamId || teamId === "not set") {
+        throw new AutoUpdaterError(
+          "ERR_SIGNATURE_MISMATCH",
+          `macOS 安装包缺少正式 Developer TeamIdentifier (TeamIdentifier=${teamId || "empty"})`
+        );
+      }
+
+      return {
+        verified: true,
+        signer: signer || undefined,
+        teamId
+      };
+    } finally {
+      if (extractDir) {
+        try {
+          fs.rmSync(extractDir, { recursive: true, force: true });
+        } catch {
+          // catch-ok: macOS .zip 验签临时解压目录清理属于 best-effort，退出后不阻塞主流程
+        }
+      }
+    }
   }
 
   throw new AutoUpdaterError(

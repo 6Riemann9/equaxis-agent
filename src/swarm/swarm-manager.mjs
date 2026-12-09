@@ -41,6 +41,8 @@ export function createSwarmManager({
   const contexts = new Map();
   const sessionToMember = new Map();
   const workerTurnState = new Map();
+  const wakingMembers = new Set();
+  const pendingWakeupRecheck = new Set();
 
   function ensureWorkerTurnState(sessionId) {
     let state = workerTurnState.get(sessionId);
@@ -204,31 +206,79 @@ export function createSwarmManager({
     if (ctx.store.getRoster().costBrakeTriggered) {
       throw new Error(`Swarm "${ctx.swarmId}" cost brake active; cannot wake @${member.name}`);
     }
-    const managed = syncMemberMetadata(ctx, member);
-    const needEnsure = !managed || ["stopped", "exited", "error"].includes(managed.status) || member.state === "stopped";
-    if (needEnsure) {
-      await ensureWorkerSession(ctx, member);
-    } else if (managed.isRunning) {
-      // 回合尾部极短重叠窗：暂存至 pendingMentions，待 status:isRunning=false 时立即投递
-      const fresh = ctx.store.getMember(member.name);
+    const wakeKey = `${ctx.swarmId}:${member.name}`;
+    const queueIntoMember = (targetName, incoming) => {
+      const fresh = ctx.store.getMember(targetName);
+      if (!fresh) return;
       const seen = new Set((fresh.pendingMentions ?? []).map((m) => m.seq));
-      for (const m of messages) {
-        if (!seen.has(m.seq)) fresh.pendingMentions.push(m);
+      for (const m of incoming) {
+        if (!seen.has(m.seq)) {
+          fresh.pendingMentions.push(m);
+          seen.add(m.seq);
+        }
+      }
+      if (fresh.pendingMentions.length > 50) {
+        fresh.pendingMentions = fresh.pendingMentions.slice(-50);
       }
       ctx.store.saveRoster();
+    };
+
+    if (wakingMembers.has(wakeKey)) {
+      queueIntoMember(member.name, messages);
+      pendingWakeupRecheck.add(wakeKey);
       return { queued: true };
     }
-    const updated = ctx.store.setMemberState(member.name, "working", {
-      waitSince: null,
-      stoppedReason: null,
-      lastReadSeq: Math.max(member.lastReadSeq ?? 0, headSeq),
-      pendingMentions: []
-    });
-    sessionToMember.set(updated.sessionId, { swarmId: ctx.swarmId, name: updated.name });
-    beginWorkerTurn(updated);
-    emitUpdate(ctx);
-    await sessions.promptManagedSession({ sessionId: updated.sessionId, message: formatWakeupDigest(ctx.swarmId, updated, messages, headSeq) });
-    return { woke: true };
+
+    wakingMembers.add(wakeKey);
+    try {
+      const managed = syncMemberMetadata(ctx, member);
+      const needEnsure = !managed || ["stopped", "exited", "error"].includes(managed.status) || member.state === "stopped";
+      if (needEnsure) {
+        await ensureWorkerSession(ctx, member);
+      } else if (managed.isRunning) {
+        // 回合尾部极短重叠窗：暂存至 pendingMentions，待 status:isRunning=false 时立即投递
+        queueIntoMember(member.name, messages);
+        return { queued: true };
+      }
+
+      const freshAfterEnsure = ctx.store.getMember(member.name) ?? member;
+      const mergedMap = new Map();
+      for (const m of freshAfterEnsure.pendingMentions ?? []) mergedMap.set(m.seq, m);
+      for (const m of messages) mergedMap.set(m.seq, m);
+      const mergedMessages = [...mergedMap.values()].sort((a, b) => a.seq - b.seq);
+      const effectiveHead = Math.max(headSeq ?? 0, ctx.board.getHeadSeq(), freshAfterEnsure.lastReadSeq ?? 0);
+      pendingWakeupRecheck.delete(wakeKey);
+
+      const updated = ctx.store.setMemberState(member.name, "working", {
+        waitSince: null,
+        stoppedReason: null,
+        lastReadSeq: effectiveHead,
+        pendingMentions: []
+      });
+      sessionToMember.set(updated.sessionId, { swarmId: ctx.swarmId, name: updated.name });
+      beginWorkerTurn(updated);
+      emitUpdate(ctx);
+      await sessions.promptManagedSession({
+        sessionId: updated.sessionId,
+        message: formatWakeupDigest(ctx.swarmId, updated, mergedMessages, effectiveHead)
+      });
+      return { woke: true };
+    } finally {
+      wakingMembers.delete(wakeKey);
+      if (pendingWakeupRecheck.delete(wakeKey)) {
+        const latest = ctx.store.getMember(member.name);
+        if (
+          latest &&
+          latest.state !== "killed" &&
+          (latest.pendingMentions?.length ?? 0) > 0 &&
+          (latest.state === "waiting" || latest.state === "stopped")
+        ) {
+          void deliverWakeupToWorker(ctx, latest, [...latest.pendingMentions], ctx.board.getHeadSeq()).catch((err) => {
+            console.warn("[swarm] deferred recheck wakeup failed:", err instanceof Error ? err.message : String(err));
+          });
+        }
+      }
+    }
   }
 
   async function rollbackSpawnArtifacts(ctx, {
@@ -489,11 +539,19 @@ export function createSwarmManager({
           queuedAgents.push(member.name);
         }
       } else if (member.state === "waiting" || member.state === "stopped") {
-        const bySeq = new Map((member.pendingMentions ?? []).map((m) => [m.seq, m]));
-        bySeq.set(entry.seq, { seq: entry.seq, agent: entry.agent, kind: entry.kind, text: entry.text, ts: entry.ts });
-        const res = await deliverWakeupToWorker(ctx, member, [...bySeq.values()].sort((a, b) => a.seq - b.seq), ctx.board.getHeadSeq());
-        if (res.woke) wokeAgents.push(member.name);
-        else if (res.queued) queuedAgents.push(member.name);
+        try {
+          const bySeq = new Map((member.pendingMentions ?? []).map((m) => [m.seq, m]));
+          bySeq.set(entry.seq, { seq: entry.seq, agent: entry.agent, kind: entry.kind, text: entry.text, ts: entry.ts });
+          const res = await deliverWakeupToWorker(ctx, member, [...bySeq.values()].sort((a, b) => a.seq - b.seq), ctx.board.getHeadSeq());
+          if (res.woke) wokeAgents.push(member.name);
+          else if (res.queued) queuedAgents.push(member.name);
+        } catch (err) {
+          // 单个成员唤醒异常不得中断同条消息中其他目标成员的广播唤醒
+          console.warn(
+            `[swarm] wakeup delivery failed for @${member.name}:`,
+            err instanceof Error ? err.message : String(err)
+          );
+        }
       }
     }
     if (wokeAgents.length > 0) emitUpdate(ctx);

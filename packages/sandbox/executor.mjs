@@ -149,7 +149,12 @@ function buildAbortedSandboxResult(spec, effectiveTier = spec.tier, extra = {}) 
 function buildHostFallbackEnv(baseEnv, spec, proxyPort) {
   const env = buildSanitizedEnv(baseEnv, spec.envPolicy);
   if (proxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
-    Object.assign(env, buildProxyEnv(`http://127.0.0.1:${proxyPort}`));
+    Object.assign(
+      env,
+      buildProxyEnv(`http://127.0.0.1:${proxyPort}`, {
+        allowLoopback: spec.network === "loopback"
+      })
+    );
   }
   return env;
 }

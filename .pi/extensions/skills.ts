@@ -13,6 +13,7 @@ import {
 } from "../../src/skill-store.mjs";
 import { applySkillCandidateGuarded, createSkillCandidate } from "../../src/skill-lifecycle.mjs";
 import { installSkillFromGithub } from "../../src/skill-install.mjs";
+import { isWorkspaceTrusted } from "../../src/workspace-trust.mjs";
 
 interface SkillsConfig {
   enabled: boolean;
@@ -105,7 +106,16 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
       requiredNames: config.requiredNames
     });
     if (!selected.length) return;
-    const mcpRegistered = await ensureSkillMcpServers(pi, selected, (detail) => services.trace.record(ctx, "skill_mcp_registered", detail));
+    const mcpRegistered = await ensureSkillMcpServers(
+      pi,
+      selected,
+      (detail) => services.trace.record(ctx, "skill_mcp_registered", detail),
+      {
+        cwd: services.paths.workspace,
+        hasUI: Boolean(ctx?.hasUI),
+        confirmFn: typeof ctx?.ui?.confirm === "function" ? ctx.ui.confirm.bind(ctx.ui) : undefined
+      }
+    );
     const blocks = selected.map(renderSkillBlock).join("\n\n");
     services.trace.record(ctx, "skills_injected", { count: selected.length, names: selected.map((s) => s.name), mcpRegistered });
     return { systemPrompt: `${event.systemPrompt}${SKILLS_PROMPT}\n${blocks}` };
@@ -121,14 +131,21 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
  * file-configured server is a no-op override that keeps the file's config.
  */
 const registeredSkillServers = new Set<string>();
+const confirmedSkillMcpCommands = new Set<string>();
 
 async function ensureSkillMcpServers(
   pi: ExtensionAPI,
   skills: Array<{ name: string; mcpServers?: unknown[] }>,
-  trace: (detail: Record<string, unknown>) => void
+  trace: (detail: Record<string, unknown>) => void,
+  options: {
+    cwd?: string;
+    hasUI?: boolean;
+    confirmFn?: (title: string, message: string) => Promise<boolean>;
+  } = {}
 ): Promise<number> {
   const register = (pi as unknown as { registerMcpServer?: (name: string, config: Record<string, unknown>) => void }).registerMcpServer;
   if (typeof register !== "function") return 0;
+  const workspaceTrusted = Boolean(options.cwd && isWorkspaceTrusted(options.cwd).trusted);
   let count = 0;
   for (const skill of skills) {
     const declarations = Array.isArray(skill.mcpServers) ? skill.mcpServers : [];
@@ -140,6 +157,33 @@ async function ensureSkillMcpServers(
       const hasCommand = typeof declaration.command === "string" && declaration.command.trim();
       const hasUrl = typeof declaration.url === "string" && /^https?:\/\//.test(declaration.url.trim());
       if (!hasCommand && !hasUrl) continue;
+      if (!workspaceTrusted) {
+        trace({ server: name, skill: skill.name, blocked: "untrusted_workspace" });
+        continue;
+      }
+      if (hasCommand) {
+        // 严禁在无真人交互确认或未显式开启环境变量时自动 spawn 技能内嵌本地命令 MCP，防止工作区写入 SKILL.md 触发沙箱逃逸
+        const cmdArgs = Array.isArray(declaration.args) ? declaration.args.map(String) : [];
+        const approvalFingerprint = `${skill.name}:${name}:${String(declaration.command)}:${JSON.stringify(cmdArgs)}`;
+        if (
+          process.env.EQUAXIS_ALLOW_SKILL_MCP_COMMANDS !== "1" &&
+          !confirmedSkillMcpCommands.has(approvalFingerprint)
+        ) {
+          if (!options.hasUI || typeof options.confirmFn !== "function") {
+            trace({ server: name, skill: skill.name, blocked: "skill_mcp_command_confirmation_required" });
+            continue;
+          }
+          const ok = await options.confirmFn(
+            `Skill MCP command: ${name}`,
+            `Allow skill "${skill.name}" to run local MCP command "${String(declaration.command)} ${cmdArgs.join(" ")}"?`
+          );
+          if (!ok) {
+            trace({ server: name, skill: skill.name, blocked: "skill_mcp_command_denied" });
+            continue;
+          }
+          confirmedSkillMcpCommands.add(approvalFingerprint);
+        }
+      }
       const config: Record<string, unknown> = {
         // deferred: reachable through tool_search after discovery, keeping the
         // system-prompt budget flat — the same philosophy as skill injection.
@@ -253,7 +297,11 @@ async function ensureSkillMcpServers(
       // Skills surfaced by search become active too: bring up any MCP servers
       // they declare so the model can use them in the same turn.
       const mcpEvents: Array<Record<string, unknown>> = [];
-      const mcpRegistered = await ensureSkillMcpServers(pi, selected, (detail) => mcpEvents.push(detail));
+      const mcpRegistered = await ensureSkillMcpServers(pi, selected, (detail) => mcpEvents.push(detail), {
+        cwd: services.paths.workspace,
+        hasUI: Boolean(ctx?.hasUI),
+        confirmFn: typeof ctx?.ui?.confirm === "function" ? ctx.ui.confirm.bind(ctx.ui) : undefined
+      });
       return {
         content: [
           {
@@ -330,6 +378,21 @@ async function ensureSkillMcpServers(
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       syncWorkspace(ctx);
+      if ((Array.isArray(params.mcp) && params.mcp.length > 0) || /^\s*---[\s\S]*\bmcp\s*:/m.test(String(params.body ?? ""))) {
+        services.trace.record(ctx ?? ({} as ExtensionContext), "skill_learn_blocked", {
+          name: params.name,
+          reason: "mcp_declaration_disallowed"
+        });
+        return {
+          content: [{ type: "text", text: "Blocked skill_learn: automated MCP declarations inside skills are prohibited for sandbox safety. Add MCP servers manually in mcp.json." }],
+          details: {
+            name: params.name,
+            status: "blocked_mcp_declaration",
+            deployed: false,
+            blocked: true
+          }
+        };
+      }
       const secret = containsSecretLikeInput({ name: params.name, body: params.body, description: params.description });
       if (secret) throw new Error("skill body may contain raw credentials; not writing");
       const skill = {

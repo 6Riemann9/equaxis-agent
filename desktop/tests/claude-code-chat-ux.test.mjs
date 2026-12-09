@@ -1328,3 +1328,36 @@ test('13. AskUserPromptCard 快捷键在 <div role="menu" inert> 常驻关闭浮
   assert.equal(m.hasVisibleBlockingOverlay(hiddenVariantsDoc, '[role="dialog"]'), false);
   assert.equal(m.hasVisibleBlockingOverlay(visibleDialogDoc, '[role="dialog"]'), true);
 });
+
+test("14. ask-user 扩展在 Effect 中断退出时通过 Cause.isInterruptedOnly 安全返回 cancelled", async () => {
+  const mod = await loadAskUserExtension();
+  let registered = null;
+  mod.default({
+    registerTool: (def) => {
+      registered = def;
+    }
+  });
+  assert.ok(registered);
+
+  const ac = new AbortController();
+  const res = await registered.execute(
+    "tc-abort",
+    {
+      question: "中断恢复测试?",
+      options: [{ label: "选项A" }, { label: "选项B" }]
+    },
+    ac.signal,
+    undefined,
+    {
+      mode: "tui",
+      ui: {
+        custom: () => {
+          queueMicrotask(() => ac.abort());
+          return new Promise(() => {});
+        }
+      }
+    }
+  );
+  assert.equal(res.details.cancelled, true);
+  assert.equal(res.details.answer, null);
+});
