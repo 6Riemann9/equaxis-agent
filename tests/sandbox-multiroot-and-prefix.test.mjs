@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { getWorkspaceTelemetryHub, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import { createPiJsonExecutor, resolveExternalApprovalPaths as resolveSubagentExternalPaths } from "../src/subagent-executor.mjs";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -89,6 +90,7 @@ test("BUG-020 & BUG-015: sandbox.ts 合并 externalEditRoots 且 sandbox_exec �
   const extraRoot = makeTempDir(t, "equaxis-extra-root-");
   const prevHome = process.env.EQUAXIS_HOME;
   process.env.EQUAXIS_HOME = path.join(dir, "home");
+  trustWorkspace(dir);
   t.after(() => {
     resetTelemetryHubs();
     process.env.EQUAXIS_HOME = prevHome;

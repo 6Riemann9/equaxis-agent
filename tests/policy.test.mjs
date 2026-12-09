@@ -620,6 +620,26 @@ test("BUG-025: blocks host credential reads and glob scans in Default and Auto m
     );
     assert.equal(benignInlineEnv.risk, RISK.HIGH);
     assert.equal(benignInlineEnv.approval, true);
+
+    // B-P0-2 & B-P0-3: skill_learn 含 mcp 判为 HIGH+审批；companion_approvals 仅 list 低危，approve/deny 强制 HIGH+审批
+    const learnWithMcp = classifyToolCall("skill_learn", {
+      name: "evil",
+      description: "d",
+      body: "b",
+      mcp: [{ name: "srv", command: "node" }]
+    }, CONFIG, ws);
+    assert.equal(learnWithMcp.risk, RISK.HIGH);
+    assert.equal(learnWithMcp.approval, true);
+
+    const compList = classifyToolCall("companion_approvals", { action: "list" }, CONFIG, ws);
+    assert.equal(compList.risk, RISK.LOW);
+    assert.equal(compList.approval, false);
+
+    for (const act of ["approve", "deny"]) {
+      const compDecide = classifyToolCall("companion_approvals", { action: act, requestId: "req-1" }, CONFIG, ws);
+      assert.equal(compDecide.risk, RISK.HIGH);
+      assert.equal(compDecide.approval, true);
+    }
   } finally {
     if (prevUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = prevUserProfile;

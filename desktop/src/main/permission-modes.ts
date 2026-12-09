@@ -12,7 +12,6 @@ import {
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 
 const VALID_MODES = new Set<PermissionMode>(PERMISSION_MODES.map((m) => m.id));
-const PERMISSION_PROTOCOL_REL = "packages/protocol/permission.mjs";
 
 const FALLBACK_ISOLATED_SANDBOX_BACKENDS = [
   "bwrap",
@@ -25,8 +24,6 @@ const FALLBACK_ISOLATED_SANDBOX_BACKENDS = [
   "microvm",
   "firecracker"
 ] as const;
-
-const NON_ISOLATED_SANDBOX_BACKENDS = new Set(["ssh", "host"]);
 
 export interface PermissionProtocolModule {
   PERMISSION_MODES: readonly PermissionModeMeta[];
@@ -167,30 +164,38 @@ export function getPermissionModeMeta(mode: PermissionMode): PermissionModeMeta 
  */
 export function detectSandboxEnvironment(
   env: NodeJS.ProcessEnv = process.env,
-  options: { platform?: NodeJS.Platform; fileExists?: (filePath: string) => boolean } = {}
+  options: {
+    platform?: NodeJS.Platform;
+    fileExists?: (filePath: string) => boolean;
+    isKernelIsolated?: boolean | (() => boolean);
+  } = {}
 ): boolean {
   const explicit = env.EQUAXIS_SANDBOXED?.trim().toLowerCase();
   if (explicit === "0" || explicit === "false" || explicit === "no") return false;
 
   const backend = env.EQUAXIS_SANDBOX_BACKEND?.trim().toLowerCase();
-  if (backend && NON_ISOLATED_SANDBOX_BACKENDS.has(backend)) return false;
+  if (backend && !ISOLATED_SANDBOX_BACKENDS.has(backend)) return false;
 
-  if (explicit === "1" || explicit === "true" || explicit === "yes") return true;
-
-  if (backend && ISOLATED_SANDBOX_BACKENDS.has(backend)) return true;
-
-  const containerEnv = env.container?.trim().toLowerCase();
-  if (containerEnv && ISOLATED_SANDBOX_BACKENDS.has(containerEnv)) return true;
-
-  if (env.KUBERNETES_SERVICE_HOST?.trim() || env.FIRECRACKER_VM?.trim()) {
-    return true;
-  }
+  // 拒绝轻信可轻易伪造的裸环境变量（如单独设置 EQUAXIS_SANDBOXED=1 / EQUAXIS_SANDBOX_BACKEND=bwrap / FIRECRACKER_VM），
+  // 仅依据显式内核隔离回调或 Linux 容器凭证标记文件确认隔离身份，与 packages/sandbox/probe.mjs 对齐
+  if (options.isKernelIsolated === true) return true;
+  if (typeof options.isKernelIsolated === "function" && options.isKernelIsolated()) return true;
 
   const platform = options.platform ?? process.platform;
   const exists = options.fileExists ?? fs.existsSync;
   if (platform === "linux") {
     try {
       if (exists("/.dockerenv") || exists("/run/.containerenv")) return true;
+      if (
+        env.KUBERNETES_SERVICE_HOST?.trim() &&
+        exists("/var/run/secrets/kubernetes.io/serviceaccount/token")
+      ) {
+        return true;
+      }
+      const containerEnv = env.container?.trim().toLowerCase();
+      if (containerEnv && ISOLATED_SANDBOX_BACKENDS.has(containerEnv) && exists("/run/systemd/container")) {
+        return true;
+      }
     } catch {
       // ignore
     }
@@ -365,8 +370,25 @@ export async function evaluateToolPermission(params: {
     projected,
     params.cwd
   );
-  const rawTargetPath = typeof params.input?.path === "string" ? params.input.path : "";
-  const isOutside = rawTargetPath ? policy.isOutsideWorkspace(rawTargetPath, params.cwd) : false;
+  // multi_edit 支持 input.path 以及 input.files / input.edits 数组中的路径列表，任一路径越界均标记为工作区外编辑
+  const candidatePaths: string[] = [];
+  if (typeof params.input?.path === "string" && params.input.path.trim()) {
+    candidatePaths.push(params.input.path);
+  }
+  for (const list of [params.input?.files, params.input?.edits]) {
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      if (entry && typeof entry === "object") {
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.path === "string" && rec.path.trim()) {
+          candidatePaths.push(rec.path);
+        } else if (typeof rec.file_path === "string" && rec.file_path.trim()) {
+          candidatePaths.push(rec.file_path);
+        }
+      }
+    }
+  }
+  const isOutside = candidatePaths.some((p) => policy.isOutsideWorkspace(p, params.cwd));
 
   const evaluated = protocol.evaluateDesktopPermissionMode({
     mode: params.mode,

@@ -897,3 +897,83 @@ test("hooks & RPC: hooks.json 严格校验、日志读取、单源 RPC 注册与
   assert.equal(sttRpcResult.provider, "openai-compatible");
   assert.equal(sttRpcResult.model, "whisper-1");
 });
+
+test("B-P1-5: voice-stt 拦截 IPv6 hex/compat 私网/元数据 SSRF、DNS 重绑定及 HTTP 重定向", async () => {
+  const { voiceStt } = await loadTestModules();
+  const tinyAudioB64 = Buffer.from("RIFFfakewavdata").toString("base64");
+
+  // 1) WHATWG hex ::ffff: 与 RFC 4291 ::/96 绕过拦截
+  for (const unsafeUrl of [
+    "https://[::ffff:a9fe:a9fe]/v1/audio/transcriptions",
+    "https://[::169.254.169.254]/v1/audio/transcriptions",
+    "https://[::a9fe:a9fe]/v1/audio/transcriptions",
+    "https://[::ffff:10.0.0.1]/v1/audio/transcriptions"
+  ]) {
+    assert.throws(
+      () => voiceStt.validateVoiceEndpointUrl(unsafeUrl),
+      /private|metadata/i,
+      `应拦截隐藏私网/元数据端点: ${unsafeUrl}`
+    );
+  }
+
+  // 2) isLoopbackHostname 对点分/十六进制回环与普通回环一致识别
+  for (const lb of ["localhost.", "127.0.0.2", "[::1]", "[::ffff:7f00:1]", "[::7f00:1]"]) {
+    assert.equal(voiceStt.isLoopbackHostname(lb), true, `应识别回环地址: ${lb}`);
+  }
+  assert.equal(voiceStt.isLoopbackHostname("169.254.169.254"), false);
+
+  // 3) DNS 重绑定指向 127.0.0.1 / ::ffff:7f00:1 / 169.254.169.254 时在 fetch 前阻断
+  for (const reboundIp of ["127.0.0.1", "::1", "::ffff:7f00:1", "169.254.169.254"]) {
+    let fetchCalls = 0;
+    await assert.rejects(
+      () =>
+        voiceStt.transcribeVoiceAudio(
+          { audioBase64: tinyAudioB64, mimeType: "audio/wav" },
+          {
+            enabled: true,
+            provider: "openai-compatible",
+            endpoint: "https://rebinding.attacker.example/v1/audio/transcriptions",
+            model: "whisper-1",
+            language: "auto",
+            localBinary: "whisper",
+            apiKeyEnvVar: "TEST_REBIND_KEY"
+          },
+          {
+            env: { TEST_REBIND_KEY: "sk-test" },
+            lookupImpl: async () => [{ address: reboundIp, family: reboundIp.includes(":") ? 6 : 4 }],
+            fetchImpl: async () => {
+              fetchCalls += 1;
+              return new Response('{"text":"ok"}', { status: 200 });
+            }
+          }
+        ),
+      /Refusing private, loopback, or metadata IP/
+    );
+    assert.equal(fetchCalls, 0);
+  }
+
+  // 4) fetchImpl 强制携带 redirect: "error"
+  let observedRedirect = "";
+  const okRes = await voiceStt.transcribeVoiceAudio(
+    { audioBase64: tinyAudioB64, mimeType: "audio/wav" },
+    {
+      enabled: true,
+      provider: "openai-compatible",
+      endpoint: "https://api.openai.com/v1/audio/transcriptions",
+      model: "whisper-1",
+      language: "auto",
+      localBinary: "whisper",
+      apiKeyEnvVar: "TEST_OPENAI_KEY"
+    },
+    {
+      env: { TEST_OPENAI_KEY: "sk-test" },
+      lookupImpl: async () => [{ address: "104.18.7.192", family: 4 }],
+      fetchImpl: async (_url, init) => {
+        observedRedirect = String(init?.redirect ?? "");
+        return new Response(JSON.stringify({ text: "clean audio" }), { status: 200 });
+      }
+    }
+  );
+  assert.equal(observedRedirect, "error");
+  assert.equal(okRes.text, "clean audio");
+});

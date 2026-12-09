@@ -12,11 +12,14 @@ import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { ISOLATED_SANDBOX_BACKENDS } from "#protocol/permission";
 import { createSandboxSpec, validateSandboxSpec } from "#protocol/sandbox-spec";
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
+import { canonicalIpv6Key, isTunFakeIp } from "#sandbox/ip-policy";
 import {
+  assertSafeCheckpointId,
   CheckpointStore,
   SandboxPolicyError,
   StaleEditGuard,
   assertPathInside,
+  restoreCheckpoint,
   buildContainerInvocation,
   buildLinuxBwrapInvocation,
   buildMacosSeatbeltInvocation,
@@ -1704,3 +1707,112 @@ test(
     assert.ok(acceptedCount >= 1);
   }
 );
+
+test("workspace-guard checkpoints block ID/backupRel traversal, remove dangling symlinks cleanly, and StaleEditGuard covers case/multi-edit/apply_patch", (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-wg-sec-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-wg-out-"));
+  t.after(() => {
+    fs.rmSync(base, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  });
+  const root = path.join(base, "ws");
+  fs.mkdirSync(root, { recursive: true });
+
+  const secretFile = path.join(outside, "secret.txt");
+  fs.writeFileSync(secretFile, "top-secret", "utf8");
+  const insideFile = path.join(root, "Sub", "App.txt");
+  fs.mkdirSync(path.dirname(insideFile), { recursive: true });
+  fs.writeFileSync(insideFile, "v1\n", "utf8");
+
+  // 1. assertPathInside 返回 realPath
+  const checked = assertPathInside("Sub/App.txt", root);
+  assert.ok(checked.realPath);
+
+  // 2. assertSafeCheckpointId 与 createCheckpoint/restoreCheckpoint 拦截路径穿越 ID
+  assert.equal(assertSafeCheckpointId("chk_1-a.2"), "chk_1-a.2");
+  for (const badId of ["../evil", "a/b", "a\\b", "cp.", "..", "", "CON"]) {
+    assert.throws(() => assertSafeCheckpointId(badId), /Invalid checkpoint ID/);
+  }
+  assert.throws(
+    () => createCheckpoint({ projectRoot: root, id: "../escape", files: [insideFile] }),
+    /Invalid checkpoint ID/
+  );
+  assert.throws(() => restoreCheckpoint({ projectRoot: root, id: "../escape" }), /Invalid checkpoint ID/);
+
+  // 3. tampered meta.json: backupRel 穿越读取与 meta.id 穿越删除均被拦截/过滤
+  const validCp = createCheckpoint({
+    projectRoot: root,
+    id: "cp-good",
+    files: [insideFile, path.join(root, "new-dangling-link")]
+  });
+  assert.equal(validCp.id, "cp-good");
+  const metaPath = path.join(root, ".pi", "runtime", "checkpoints", "cp-good", "meta.json");
+  const metaJson = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+
+  // 3a. 若在 !existed 处新建指向工作区内的悬空符号链接，restoreCheckpoint 使用 lstatSync 精准删除之
+  const danglingInside = path.join(root, "new-dangling-link");
+  fs.symlinkSync(
+    path.join(root, "never-created-dir"),
+    danglingInside,
+    process.platform === "win32" ? "junction" : "dir"
+  );
+  fs.writeFileSync(insideFile, "mutated", "utf8");
+  const okRestore = restoreCheckpoint({ projectRoot: root, id: "cp-good" });
+  assert.equal(okRestore.restored.some((r) => r.relPath === "new-dangling-link" && r.action === "deleted"), true);
+  assert.throws(() => fs.lstatSync(danglingInside));
+
+  // 3b. 篡改 backupRel 试图读取 outside secret.txt
+  const evilBackupMeta = {
+    ...metaJson,
+    files: [{ relPath: "Sub/App.txt", existed: true, backupRel: "../../../../../../outside/secret.txt" }]
+  };
+  fs.writeFileSync(metaPath, JSON.stringify(evilBackupMeta, null, 2));
+  assert.throws(() => restoreCheckpoint({ projectRoot: root, id: "cp-good" }), /escapes sandbox root/);
+
+  // 3c. 篡改 meta.id 为外部路径时 listCheckpoints/pruneCheckpoints 跳过且绝不误删外部目录
+  const outsideMarker = path.join(base, "keep-me");
+  fs.mkdirSync(outsideMarker, { recursive: true });
+  fs.writeFileSync(metaPath, JSON.stringify({ ...metaJson, id: "../../../../keep-me" }, null, 2));
+  assert.equal(listCheckpoints({ projectRoot: root }).length, 0);
+  pruneCheckpoints({ projectRoot: root, keep: 0 });
+  assert.equal(fs.existsSync(outsideMarker), true);
+
+  // 4. StaleEditGuard 覆盖 Windows 大小写、edit_file/write_file/multi_edit/apply_patch 与目录替换防护
+  const guard = new StaleEditGuard();
+  guard.recordRead("Sub/App.txt", root);
+  fs.writeFileSync(insideFile, "v2\n", "utf8");
+  if (process.platform === "win32") {
+    assert.equal(guard.validateBeforeEdit("edit", { path: "sub/app.txt" }, { cwd: root })?.code, "STALE_EDIT");
+  }
+  assert.equal(guard.validateBeforeEdit("edit_file", { path: "Sub/App.txt" }, { cwd: root })?.code, "STALE_EDIT");
+  assert.equal(guard.validateBeforeEdit("write_file", { path: "Sub/App.txt" }, { cwd: root })?.code, "STALE_EDIT");
+  assert.equal(
+    guard.validateBeforeEdit("multi_edit", { files: [{ path: "other.txt" }, { path: "Sub/App.txt" }] }, { cwd: root })
+      ?.code,
+    "STALE_EDIT"
+  );
+  assert.equal(
+    guard.validateBeforeEdit(
+      "apply_patch",
+      { patch: "*** Begin Patch\n*** Update File: Sub/App.txt\n@@\n-v1\n+v3\n*** End Patch" },
+      { cwd: root }
+    )?.code,
+    "STALE_EDIT"
+  );
+
+  // 5. bracketed IPv6 literal、废弃 RFC 4291 ::/96 与 %zoneId 统一拦截
+  assert.equal(isLoopbackIp("[::1]"), true);
+  assert.equal(isPrivateOrReservedIp("[::1]"), true);
+  assert.equal(isPrivateOrReservedIp("[::ffff:127.0.0.1]"), true);
+  assert.equal(isPrivateOrReservedIp("[fe80::1]"), true);
+  assert.equal(canonicalIpv6Key("[2001:db8::1]"), "2001:0db8:0000:0000:0000:0000:0000:0001");
+  assert.equal(isPrivateOrReservedIp("::93.184.216.34"), true);
+  assert.equal(isPrivateOrReservedIp("::198.18.0.1", { allowTunFakeIp: true }), true);
+  assert.equal(isTunFakeIp("::198.18.0.1"), false);
+  assert.equal(isLoopbackIp("127.0.0.1%eth0"), false);
+  assert.equal(isLoopbackIp("::1%lo0"), true);
+  assert.equal(isLoopbackIp("[::1%lo0]"), true);
+  assert.equal(isLoopbackIp("::1%"), false);
+  assert.equal(isLoopbackIp("::1%a%b"), false);
+  assert.equal(isPrivateOrReservedIp("2606:4700:4700::1111%eth0"), true);
+});

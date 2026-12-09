@@ -419,8 +419,8 @@ export const BrowserTab: React.FC = () => {
                   })}
             </div>
             <div className="flex flex-wrap gap-3 font-mono text-[11px] opacity-90">
-              {testResult.executablePath && <span>exec:{testResult.executablePath}</span>}
-              {testResult.cdpEndpoint && <span>cdp:{testResult.cdpEndpoint}</span>}
+              {testResult.executablePath && <span className="break-all">exec:{testResult.executablePath}</span>}
+              {testResult.cdpEndpoint && <span className="break-all">cdp:{testResult.cdpEndpoint}</span>}
               {typeof testResult.latencyMs === "number" && (
                 <span>latency:{testResult.latencyMs}ms</span>
               )}
@@ -614,7 +614,7 @@ export const BrowserTab: React.FC = () => {
                   type="text"
                   value={profileDirDraft}
                   onChange={(e) => setProfileDirDraft(e.target.value)}
-                  className="h-8 w-full min-w-[260px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                  className="h-8 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                 />
                 {profileMessage && (
                   <div className="text-[11px] text-[var(--status-ok)]">
@@ -650,10 +650,14 @@ export const BrowserTab: React.FC = () => {
         >
           <div className="space-y-3 px-4 py-3.5">
             <div className="space-y-1.5">
-              <label className="text-[12px] font-medium text-[var(--text-primary)]">
+              <label
+                htmlFor="browser-cdp-endpoint-input"
+                className="text-[12px] font-medium text-[var(--text-primary)]"
+              >
                 CDP Endpoint URL
               </label>
               <input
+                id="browser-cdp-endpoint-input"
                 type="url"
                 data-testid="browser-cdp-input"
                 value={cdpEndpointDraft}
@@ -737,8 +741,8 @@ export const BrowserTab: React.FC = () => {
           }
         />
 
-        <div className="grid gap-3 px-4 py-3.5 sm:grid-cols-2">
-          <div className="space-y-1.5">
+        <div className="grid gap-3 px-4 py-3.5 @[560px]:grid-cols-2">
+          <div className="min-w-0 space-y-1.5">
             <label className="text-[12px] font-medium text-[var(--text-primary)]">
               {t("browserTab.allowedDomainsLabel")}
             </label>
@@ -752,7 +756,7 @@ export const BrowserTab: React.FC = () => {
             />
           </div>
 
-          <div className="space-y-1.5">
+          <div className="min-w-0 space-y-1.5">
             <label className="text-[12px] font-medium text-[var(--text-primary)]">
               {t("browserTab.blockedDomainsLabel")}
             </label>

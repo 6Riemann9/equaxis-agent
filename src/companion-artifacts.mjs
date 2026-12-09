@@ -512,14 +512,46 @@ export function buildTaskPatch({ rootDir, taskId, workspace }) {
   };
 }
 
+function normalizeWorkspaceKey(workspaceDir) {
+  if (!workspaceDir) return null;
+  const resolved = path.resolve(String(workspaceDir));
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function parseTaskTimestampMs(task, manifest) {
+  for (const raw of [task?.finishedAt, manifest?.capturedAt, task?.createdAt]) {
+    if (!raw) continue;
+    const ms = Date.parse(String(raw));
+    if (Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+
 /** Which later tasks also touched these paths (so a revert cannot clobber them). */
 export function findLaterTouches(rootDir, taskId, paths, { tasks = [] } = {}) {
   const wanted = new Set(paths);
+  const targetManifest = readManifest(rootDir, taskId);
+  const targetWsKey = normalizeWorkspaceKey(targetManifest?.workspace);
+  const targetIdx = tasks.findIndex((t) => t.id === taskId);
+  const targetTask = targetIdx >= 0 ? tasks[targetIdx] : null;
+  const targetTs = parseTaskTimestampMs(targetTask, targetManifest);
   const touches = [];
-  for (const task of tasks) {
+  for (let idx = 0; idx < tasks.length; idx += 1) {
+    const task = tasks[idx];
     if (task.id === taskId) continue;
     const manifest = readManifest(rootDir, task.id);
     if (!manifest) continue;
+    const candWsKey = normalizeWorkspaceKey(manifest.workspace);
+    if (targetWsKey && candWsKey && candWsKey !== targetWsKey) {
+      continue;
+    }
+    const candTs = parseTaskTimestampMs(task, manifest);
+    if (targetTs !== null && candTs !== null) {
+      if (candTs < targetTs) continue;
+      if (candTs === targetTs && targetIdx >= 0 && idx < targetIdx) continue;
+    } else if (targetIdx >= 0 && idx < targetIdx) {
+      continue;
+    }
     const changed = [...(manifest.added ?? []), ...(manifest.modified ?? []), ...(manifest.deleted ?? [])]
       .map((entry) => entry.path)
       .filter((relPath) => wanted.has(relPath));

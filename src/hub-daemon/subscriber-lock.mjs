@@ -215,27 +215,37 @@ export function createSessionSubscriberLockManager({
     return buildResult(st, { claimed: true, renewed, clientId, clientType, role: "writer", subscriber });
   }
 
-  function releaseWriteLock(params = {}) {
-    const sessionId = requireSafeId(params.sessionId, "sessionId");
-    const force = params.force === true;
-    const clientId = force ? sanitizeIdentifier(params.clientId) : requireSafeId(params.clientId, "clientId");
-    const st = getState(sessionId);
-    expireIfNeeded(st);
-    checkEpoch(st, normalizeExpectedEpoch(params.expectedLockEpoch ?? params.expectedEpoch));
-    if (!st.lock) return buildResult(st, { released: false, alreadyUnlocked: true, previousHolder: null });
-    if (!force && st.lock.clientId !== clientId) {
-      throw lockHeldError(st, `Cannot release write lock for session "${sessionId}": held by "${st.lock.clientId}"`);
-    }
+  function clearWriteLockInternal(st, rawReason = "session_stopped") {
+    if (!st?.lock) return buildResult(st, { released: false, alreadyUnlocked: true, previousHolder: null });
     const prev = snapHolder(st.lock, st.lockEpoch);
     st.lock = null;
     st.seq += 1;
     syncRoles(st);
-    const reason = params.reason ? scrubValueSecrets(sanitizeIdentifier(params.reason), token) : undefined;
+    const reason = rawReason ? scrubValueSecrets(sanitizeIdentifier(rawReason), token) : undefined;
     emitLockEvent(st, {
-      action: "release", fromClientId: prev.clientId, fromClientType: prev.clientType,
-      toClientId: null, toClientType: null, holder: null, previousHolder: prev, ...(reason ? { reason } : {})
+      action: "release",
+      fromClientId: prev.clientId,
+      fromClientType: prev.clientType,
+      toClientId: null,
+      toClientType: null,
+      holder: null,
+      previousHolder: prev,
+      ...(reason ? { reason } : {})
     });
     return buildResult(st, { released: true, previousHolder: prev });
+  }
+
+  function releaseWriteLock(params = {}) {
+    const sessionId = requireSafeId(params.sessionId, "sessionId");
+    const clientId = requireSafeId(params.clientId, "clientId");
+    const st = getState(sessionId);
+    expireIfNeeded(st);
+    checkEpoch(st, normalizeExpectedEpoch(params.expectedLockEpoch ?? params.expectedEpoch));
+    if (!st.lock) return buildResult(st, { released: false, alreadyUnlocked: true, previousHolder: null });
+    if (st.lock.clientId !== clientId) {
+      throw lockHeldError(st, `Cannot release write lock for session "${sessionId}": held by "${st.lock.clientId}"`);
+    }
+    return clearWriteLockInternal(st, params.reason);
   }
 
   function handoverWriteLock(params = {}) {
@@ -243,10 +253,21 @@ export function createSessionSubscriberLockManager({
     const toClientId = requireSafeId(params.toClientId ?? params.targetClientId ?? params.nextClientId ?? params.clientId, "toClientId");
     const st = getState(sessionId);
     expireIfNeeded(st);
-    checkEpoch(st, normalizeExpectedEpoch(params.expectedLockEpoch ?? params.expectedEpoch));
+    const expectedEpoch = normalizeExpectedEpoch(params.expectedLockEpoch ?? params.expectedEpoch);
+    checkEpoch(st, expectedEpoch);
     const fromClientId = params.fromClientId !== undefined ? sanitizeIdentifier(params.fromClientId) : "";
-    if (fromClientId && st.lock && st.lock.clientId !== fromClientId) {
-      throw lockHeldError(st, `Write lock for session "${sessionId}" is held by "${st.lock.clientId}", not "${fromClientId}"`);
+    if (st.lock && st.lock.clientId !== toClientId) {
+      if (fromClientId && st.lock.clientId !== fromClientId) {
+        throw lockHeldError(st, `Write lock for session "${sessionId}" is held by "${st.lock.clientId}", not "${fromClientId}"`);
+      }
+      const hasMatchingFrom = Boolean(fromClientId && st.lock.clientId === fromClientId);
+      const hasMatchingEpoch = expectedEpoch !== undefined && expectedEpoch === st.lockEpoch;
+      if (!hasMatchingFrom && !hasMatchingEpoch) {
+        throw lockHeldError(
+          st,
+          `Handover requires matching fromClientId or expectedLockEpoch while write lock for session "${sessionId}" is held by "${st.lock.clientId}"`
+        );
+      }
     }
     const toClientType = normalizeEnum(params.toClientType ?? params.clientType, CLIENT_TYPE_SET, VALID_SUBSCRIBER_CLIENT_TYPES, "clientType", st.subscribers.get(toClientId)?.clientType ?? "cli");
     const label = params.label !== undefined ? sanitizeIdentifier(params.label) : undefined;
@@ -323,12 +344,22 @@ export function createSessionSubscriberLockManager({
   function assertWriteAllowed(rawSessionId, rawClientId, opts = {}) {
     const sessionId = sanitizeIdentifier(rawSessionId);
     const clientId = sanitizeIdentifier(rawClientId);
-    if (!clientId) return { allowed: true, legacyBypass: true };
     if (!sessionId) return { allowed: true };
     const st = sessions.get(sessionId);
-    if (!st) return { allowed: true, unlocked: true, lockEpoch: 0 };
+    if (!st) {
+      return clientId
+        ? { allowed: true, unlocked: true, lockEpoch: 0 }
+        : { allowed: true, legacyBypass: true, unlocked: true, lockEpoch: 0 };
+    }
     expireIfNeeded(st);
     checkEpoch(st, normalizeExpectedEpoch(opts?.expectedLockEpoch ?? opts?.lockEpoch));
+    if (!clientId) {
+      // 存在活跃写锁时严禁匿名 clientId 走 legacyBypass 绕过写锁拦截
+      if (st.lock) {
+        throw lockHeldError(st, `Write lock for session "${sessionId}" is held by "${st.lock.clientId}" (lockEpoch=${st.lockEpoch})`);
+      }
+      return { allowed: true, legacyBypass: true, unlocked: true, lockEpoch: st.lockEpoch };
+    }
     if (!st.lock) return { allowed: true, unlocked: true, lockEpoch: st.lockEpoch };
     if (st.lock.clientId === clientId) {
       const sub = st.subscribers.get(clientId);
@@ -342,7 +373,7 @@ export function createSessionSubscriberLockManager({
     const sessionId = sanitizeIdentifier(rawSessionId);
     const st = sessionId ? sessions.get(sessionId) : null;
     if (!st?.lock) return false;
-    releaseWriteLock({ sessionId, force: true, reason: "session_stopped" });
+    clearWriteLockInternal(st, "session_stopped");
     return true;
   }
 

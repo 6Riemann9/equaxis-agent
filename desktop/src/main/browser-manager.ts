@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import type {
   BrowserConnectionTestResult,
   BrowserNavigateResult,
@@ -9,6 +11,7 @@ import type {
 } from "../shared/protocol.js";
 import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import { importRepoModule } from "./paths.js";
+import { defaultBrowserProfileDir, defaultEquaxisHomeDir } from "./settings/shared.js";
 
 interface BrowserControllerInstance {
   configure(browserConfig: Partial<DesktopBrowserSettings>, proxyConfig?: { mode: string; proxyUrl: string; noProxy: string }): void;
@@ -24,7 +27,10 @@ interface BrowserControllerInstance {
 
 interface BrowserRuntimeModule {
   BrowserController: new (options?: Record<string, unknown>) => BrowserControllerInstance;
-  clearManagedBrowserProfile(profileDir: string): Promise<{ cleared: boolean; profileDir: string }>;
+  clearManagedBrowserProfile(
+    profileDir: string,
+    options?: { allowedParentDir?: string; allowedParentDirs?: string[]; allowedDirs?: string[] }
+  ): Promise<{ cleared: boolean; profileDir: string }>;
 }
 
 function buildProxyConfig(settings: DesktopSettings): {
@@ -160,7 +166,47 @@ export class BrowserManager {
       await this.controller.stop();
     }
     const mod = await this.loadModule();
-    return await mod.clearManagedBrowserProfile(settings.browser.profileDir);
+    const normKey = (p: string): string => {
+      const resolved = path.resolve(p);
+      return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    };
+    const settingsDir = path.resolve(path.dirname(path.resolve(this.settingsFile)));
+    const homeDir = path.resolve(os.homedir());
+    const tmpRoot = path.resolve(os.tmpdir());
+    const rootOfSettings = path.parse(settingsDir).root;
+    const isIsolatedSettingsDir =
+      normKey(settingsDir) !== normKey(rootOfSettings) &&
+      normKey(settingsDir) !== normKey(homeDir) &&
+      normKey(settingsDir) !== normKey(tmpRoot);
+
+    const allowedDirs = [defaultBrowserProfileDir()];
+    const rawTarget = String(settings.browser.profileDir ?? "").trim();
+    if (rawTarget && isIsolatedSettingsDir) {
+      const resolvedTarget = path.resolve(rawTarget);
+      const rel = path.relative(normKey(settingsDir), normKey(resolvedTarget));
+      if (
+        rel &&
+        rel !== "." &&
+        rel !== ".." &&
+        !rel.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(rel) &&
+        path.basename(resolvedTarget).toLowerCase().startsWith("browser-prof")
+      ) {
+        allowedDirs.push(resolvedTarget);
+      }
+    }
+
+    const allowedParentDirs = [
+      ...new Set([
+        path.join(defaultEquaxisHomeDir(), "browser-profiles"),
+        path.join(settingsDir, "browser-profiles")
+      ])
+    ];
+
+    return await mod.clearManagedBrowserProfile(settings.browser.profileDir, {
+      allowedDirs,
+      allowedParentDirs
+    });
   }
 
   async dispose(): Promise<void> {

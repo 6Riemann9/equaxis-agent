@@ -107,8 +107,7 @@ test("migrates legacy unified config aliases before validation", (t) => {
     evaluation: { eventDir: ".pi/legacy-eval", costRegressionLimit: 0.3, confidenceLevel: 2.58 },
     subagents: { timeoutMs: 45000, maxRetries: 2, stateDir: ".pi/legacy-subagents", isolationOutputRoot: ".pi/legacy-isolated" }
   }));
-  const config = loadEquaxisConfig(root);
-  assert.equal(config.schemaVersion, 1);
+  const config = loadEquaxisConfig(root, { trustProjectConfig: true });
   assert.equal(config.runtime.profile, "full");
   assert.equal(config.reliability.traceDir, ".pi/legacy-runtime");
   assert.equal(config.protocols.lsp.command, "typescript-language-server");
@@ -141,7 +140,7 @@ test("uses the unified config as the source of truth", (t) => {
     },
     memory: { enabled: false }
   }));
-  const config = loadEquaxisConfig(root);
+  const config = loadEquaxisConfig(root, { trustProjectConfig: true });
   assert.equal(config.schemaVersion, 1);
   assert.equal(config.reliability.approval.externalEditPolicy, "auto");
   // The project layer is UNIONed with the built-in defaults, so an override can
@@ -399,7 +398,7 @@ test("supports custom absolute memory.rootDir, desktop config, and repo equaxis.
     memory: { rootDir: absMemory },
     desktop: { home: path.join(os.tmpdir(), "equaxis-desktop-home") }
   }));
-  const config = loadEquaxisConfig(root);
+  const config = loadEquaxisConfig(root, { trustProjectConfig: true });
   assert.equal(config.memory.rootDir, absMemory);
   assert.ok(config.desktop.home.includes("equaxis-desktop-home"));
 

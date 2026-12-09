@@ -13,7 +13,6 @@ import { killProcessTreeSafe, resolveRepoRoot } from "./paths.js";
 const MAX_LOG_ENTRIES = 300;
 const SAFE_SCRIPT_NAME_RE = /^[A-Za-z0-9:._-]+$/;
 const PREFERRED_SCRIPT_ORDER = ["dev", "dev:web", "start", "preview", "serve"];
-// eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*[A-Za-z]/g;
 const LISTEN_URL_RE =
   /(https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):\d+(?:\/[^\s"'<>)]*)?)/i;

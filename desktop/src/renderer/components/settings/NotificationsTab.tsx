@@ -286,7 +286,7 @@ export const NotificationsTab: React.FC = () => {
           title={t("sx.notif.presetTitle")}
           description={t("sx.notif.presetDesc")}
           control={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
               <SegmentedControl<NotificationSoundPreset>
                 value={notif.soundPreset}
                 disabled={masterDisabled || !notif.soundEnabled}
@@ -487,7 +487,10 @@ export const NotificationsTab: React.FC = () => {
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <label className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)]">
+              <label
+                htmlFor="notif-webhook-url"
+                className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)]"
+              >
                 <Webhook className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
                 <span>Webhook URL</span>
               </label>
@@ -501,6 +504,7 @@ export const NotificationsTab: React.FC = () => {
               </button>
             </div>
             <input
+              id="notif-webhook-url"
               type="url"
               value={webhookUrl}
               onChange={(e) => setWebhookUrl(e.target.value)}
@@ -511,7 +515,10 @@ export const NotificationsTab: React.FC = () => {
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <label className="text-[12.5px] font-medium text-[var(--text-primary)]">
+              <label
+                htmlFor="notif-ntfy-url"
+                className="text-[12.5px] font-medium text-[var(--text-primary)]"
+              >
                 ntfy Topic URL
               </label>
               <button
@@ -524,6 +531,7 @@ export const NotificationsTab: React.FC = () => {
               </button>
             </div>
             <input
+              id="notif-ntfy-url"
               type="url"
               value={ntfyUrl}
               onChange={(e) => setNtfyUrl(e.target.value)}
@@ -532,13 +540,17 @@ export const NotificationsTab: React.FC = () => {
             />
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <label className="text-[12.5px] font-medium text-[var(--text-primary)]">
+          <div className="grid gap-3 @[540px]:grid-cols-2">
+            <div className="min-w-0 space-y-1.5">
+              <label
+                htmlFor="notif-telegram-bot-token"
+                className="text-[12.5px] font-medium text-[var(--text-primary)]"
+              >
                 Telegram Bot Token
               </label>
               <div className="relative">
                 <input
+                  id="notif-telegram-bot-token"
                   type={showTelegramToken ? "text" : "password"}
                   value={telegramBotToken}
                   onChange={(e) => setTelegramBotToken(e.target.value)}
@@ -562,9 +574,12 @@ export const NotificationsTab: React.FC = () => {
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <div className="flex items-center justify-between">
-                <label className="text-[12.5px] font-medium text-[var(--text-primary)]">
+                <label
+                  htmlFor="notif-telegram-chat-id"
+                  className="text-[12.5px] font-medium text-[var(--text-primary)]"
+                >
                   Telegram Chat ID
                 </label>
                 <button
@@ -582,6 +597,7 @@ export const NotificationsTab: React.FC = () => {
                 </button>
               </div>
               <input
+                id="notif-telegram-chat-id"
                 type="text"
                 value={telegramChatId}
                 onChange={(e) => setTelegramChatId(e.target.value)}

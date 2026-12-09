@@ -373,12 +373,24 @@ export function createSandboxSession(options = {}) {
     return proxy;
   }
 
-  async function getContainerSession(spec, probe) {
+  async function getContainerSession(spec, probe, sessionOpts = {}) {
     if (spec.tier !== "container" || spec.container?.reuseSession === false) {
       return null;
     }
     const tierInfo = probe.byTier?.container;
     if (!tierInfo?.available) return null;
+
+    const effectiveProxyPort =
+      sessionOpts && typeof sessionOpts.isolatedProxyPort === "number"
+        ? sessionOpts.isolatedProxyPort
+        : proxy?.port ?? null;
+    if (
+      (spec.network === "allowlist" || spec.network === "loopback") &&
+      options.enableNetworkProxy !== false &&
+      !(typeof effectiveProxyPort === "number" && effectiveProxyPort > 0)
+    ) {
+      throw new Error("Container sandbox with restricted network requires a valid filter proxy port");
+    }
 
     const image = spec.container?.image || spec.containerImage || "node:22-alpine";
     const key = [
@@ -393,7 +405,7 @@ export function createSandboxSession(options = {}) {
       (spec.container?.extraHosts ?? []).join(","),
       String(spec.container?.memoryMb ?? ""),
       String(spec.container?.pidsLimit ?? ""),
-      String(options.isolatedProxyPort ?? proxy?.port ?? "")
+      String(effectiveProxyPort ?? "")
     ].join("|");
 
     let session = containerSessions.get(key);
@@ -401,7 +413,7 @@ export function createSandboxSession(options = {}) {
       session = containerFactory({
         spec,
         engine: tierInfo.engine || "docker",
-        proxyPort: options.isolatedProxyPort ?? proxy?.port ?? null,
+        proxyPort: effectiveProxyPort,
         spawnImpl: options.spawnImpl,
         execFileImpl: options.execFileImpl,
         platform

@@ -31,7 +31,6 @@ import {
   type GlobalSessionEntry,
   type PermissionMode,
   type ProjectConfigData,
-  type ProjectEnvEntry,
   type ReliabilityMode,
   type RuntimeProfileId,
   type WorktreeLocationMode
@@ -397,12 +396,12 @@ export const ProjectDetailTab: React.FC = () => {
               value={manualPathInput}
               onChange={(e) => setManualPathInput(e.target.value)}
               placeholder={t("projects.manualPathPlaceholder")}
-              className="h-8 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
             <button
               type="submit"
               disabled={addingProject || !manualPathInput.trim()}
-              className="rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] disabled:opacity-50"
+              className="shrink-0 rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] disabled:opacity-50"
             >
               {t("projects.addBtn")}
             </button>
@@ -524,8 +523,8 @@ export const ProjectDetailTab: React.FC = () => {
 
       {manualPathOpen && (
         <form data-testid="project-manual-add-form" onSubmit={handleAddManualPath} className="flex gap-2">
-          <input value={manualPathInput} onChange={(e) => setManualPathInput(e.target.value)} placeholder={t("projects.manualPathPlaceholder")} className="h-8 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]" />
-          <button type="submit" disabled={addingProject || !manualPathInput.trim()} className="rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] disabled:opacity-50">{t("projects.addBtn")}</button>
+          <input value={manualPathInput} onChange={(e) => setManualPathInput(e.target.value)} placeholder={t("projects.manualPathPlaceholder")} className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]" />
+          <button type="submit" disabled={addingProject || !manualPathInput.trim()} className="shrink-0 rounded-lg bg-[var(--accent-primary)] px-3 text-[12px] font-medium text-[var(--accent-ink)] disabled:opacity-50">{t("projects.addBtn")}</button>
         </form>
       )}
 
@@ -606,7 +605,7 @@ export const ProjectDetailTab: React.FC = () => {
                   value={draft.modelKey}
                   options={modelOptions}
                   onChange={(val) => setDraft({ ...draft, modelKey: val })}
-                  className="min-w-[220px]"
+                  className="w-full min-w-0 max-w-full sm:w-[220px]"
                 />
               }
             />
@@ -629,7 +628,7 @@ export const ProjectDetailTab: React.FC = () => {
                       defaultPermissionMode: val === "bypass" && !sandboxed ? draft.defaultPermissionMode : val
                     })
                   }
-                  className="min-w-[220px]"
+                  className="w-full min-w-0 max-w-full sm:w-[220px]"
                 />
               }
             />
@@ -740,7 +739,7 @@ export const ProjectDetailTab: React.FC = () => {
             ) : (
               <div className="space-y-2 p-3">
                 {draft.env.map((item, idx) => (
-                  <div key={idx} className="flex items-center gap-2">
+                  <div key={idx} className="grid grid-cols-1 gap-2 @[520px]:grid-cols-[minmax(0,168px)_minmax(0,1fr)_auto] @[520px]:items-center">
                     <input
                       value={item.key}
                       onChange={(e) => {
@@ -749,7 +748,7 @@ export const ProjectDetailTab: React.FC = () => {
                         setDraft({ ...draft, env: next });
                       }}
                       placeholder="KEY_NAME"
-                      className="h-8 w-44 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                      className="h-8 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                     />
                     <input
                       value={item.value}
@@ -759,7 +758,7 @@ export const ProjectDetailTab: React.FC = () => {
                         setDraft({ ...draft, env: next });
                       }}
                       placeholder="value"
-                      className="h-8 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                      className="h-8 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                     />
                     <button
                       type="button"
@@ -770,7 +769,7 @@ export const ProjectDetailTab: React.FC = () => {
                         })
                       }
                       aria-label={t("projects.removeEnvVar")}
-                      className="flex h-8 w-8 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)]"
+                      className="flex h-8 w-8 shrink-0 items-center justify-center justify-self-end rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-danger)]"
                     >
                       <X className="h-3.5 w-3.5" />
                     </button>
@@ -1083,8 +1082,8 @@ export const SessionsGovernanceTab: React.FC = () => {
           </div>
         }
       >
-        <div className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="relative flex-1">
+        <div className="flex flex-col gap-3 px-4 py-3 @[620px]:flex-row @[620px]:items-center @[620px]:justify-between">
+          <div className="relative min-w-0 flex-1">
             <Search className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
             <input
               value={query}
@@ -1264,7 +1263,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                       </div>
                     )}
                     <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-[var(--text-muted)]">
-                      <span className="max-w-[340px] truncate">{entry.cwd || "(none)"}</span>
+                      <span className="max-w-full truncate sm:max-w-[340px]">{entry.cwd || "(none)"}</span>
                       <span>·</span>
                       <span>
                         {entry.messageCount} {t("sessionsGov.msgsSuffix")}
@@ -1279,7 +1278,7 @@ export const SessionsGovernanceTab: React.FC = () => {
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pl-6">
                   {/* Reassign project selector */}
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
                     {availableTargetProjects.length > 0 && (
                       <>
                         <FolderInput className="h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -1304,7 +1303,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                             isSameWorkspacePath(targetValue, entry.cwd)
                           }
                           onClick={() => void handleReassign(entry)}
-                          className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-40"
+                          className="h-7 shrink-0 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-40"
                         >
                           {t("sessionsGov.reassignBtn")}
                         </button>

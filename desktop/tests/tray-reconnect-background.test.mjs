@@ -641,8 +641,11 @@ test("bridge-server /api/events/delta、/api/background-tasks、WS resume 补发
   // 2. 连接 WS1 并触发一轮真实 Agent 对话，验证广播帧附带单调递增 cursor
   const ws1Frames = [];
   const ws1 = new WebSocket(
-    `ws://127.0.0.1:${handle.port}/ws?token=${encodeURIComponent(handle.authToken)}`,
-    { origin: `http://127.0.0.1:${handle.port}` }
+    `ws://127.0.0.1:${handle.port}/ws`,
+    {
+      origin: `http://127.0.0.1:${handle.port}`,
+      headers: { "X-Equaxis-Token": handle.authToken }
+    }
   );
   await new Promise((resolve, reject) => {
     ws1.once("open", resolve);
@@ -695,8 +698,11 @@ test("bridge-server /api/events/delta、/api/background-tasks、WS resume 补发
   // 4. 新建 WS2 发送 { type: "resume", since: resumeCursor }，应立即增量补发漏收事件且无 cursor_gap
   const ws2Frames = [];
   const ws2 = new WebSocket(
-    `ws://127.0.0.1:${handle.port}/ws?token=${encodeURIComponent(handle.authToken)}`,
-    { origin: `http://127.0.0.1:${handle.port}` }
+    `ws://127.0.0.1:${handle.port}/ws`,
+    {
+      origin: `http://127.0.0.1:${handle.port}`,
+      headers: { "X-Equaxis-Token": handle.authToken }
+    }
   );
   await new Promise((resolve, reject) => {
     ws2.once("open", resolve);
@@ -739,8 +745,11 @@ test("bridge-server /api/events/delta、/api/background-tasks、WS resume 补发
 
   const ws3Frames = [];
   const ws3 = new WebSocket(
-    `ws://127.0.0.1:${handle.port}/ws?token=${encodeURIComponent(handle.authToken)}`,
-    { origin: `http://127.0.0.1:${handle.port}` }
+    `ws://127.0.0.1:${handle.port}/ws`,
+    {
+      origin: `http://127.0.0.1:${handle.port}`,
+      headers: { "X-Equaxis-Token": handle.authToken }
+    }
   );
   await new Promise((resolve, reject) => {
     ws3.once("open", resolve);
@@ -771,8 +780,9 @@ test("renderer WebSocketEventBus 游标追踪、重连 resume 去重、仅 curso
     static OPEN = 1;
     static CLOSING = 2;
     static CLOSED = 3;
-    constructor(url) {
+    constructor(url, protocols) {
       this.url = url;
+      this.protocols = protocols;
       this.readyState = MockWebSocket.CONNECTING;
       this.sent = [];
       sockets.push(this);
@@ -875,6 +885,13 @@ test("renderer WebSocketEventBus 游标追踪、重连 resume 去重、仅 curso
   t.after(() => unsub());
 
   assert.equal(sockets.length, 1);
+  assert.equal(sockets[0].url.includes("?token="), false, "WebSocket URL 不得再拼接明文 token");
+  assert.ok(
+    Array.isArray(sockets[0].protocols) &&
+      sockets[0].protocols.includes("equaxis.v1") &&
+      sockets[0].protocols.some((p) => p.startsWith("equaxis.auth.")),
+    "WebSocket 必须经 Sec-WebSocket-Protocol 子协议传递令牌"
+  );
   sockets[0].emitOpen();
   assert.equal(sockets[0].sent.length, 0, "首次连接不应发送 resume");
   assert.equal(dispatchedEvents.length, 0);

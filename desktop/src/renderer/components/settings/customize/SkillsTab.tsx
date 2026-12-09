@@ -249,7 +249,7 @@ export const SkillsTab: React.FC = () => {
         <form
           noValidate
           onSubmit={(e) => void handleSaveSkill(e)}
-          className="space-y-3 rounded-xl border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)] p-4"
+          className="@container space-y-3 rounded-xl border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)] p-4"
         >
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-[var(--text-primary)]">
@@ -268,41 +268,43 @@ export const SkillsTab: React.FC = () => {
             </button>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 @[680px]:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] @[680px]:items-center">
             <input
               value={formName}
               onChange={(e) => setFormName(e.target.value)}
               placeholder="slug-name (e.g. api-audit)"
-              className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              className="h-8 w-full min-w-0 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
             <input
               value={formCategory}
               onChange={(e) => setFormCategory(e.target.value)}
               placeholder={t("sx.skills.categoryPlaceholder")}
-              className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              className="h-8 w-full min-w-0 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
-            <SegmentedControl<"user" | "project">
-              value={formScope}
-              onChange={setFormScope}
-              options={[
-                { value: "user", label: "~/.equaxis/skills" },
-                { value: "project", label: ".pi/skills" }
-              ]}
-            />
+            <div className="min-w-0 max-w-full justify-self-start">
+              <SegmentedControl<"user" | "project">
+                value={formScope}
+                onChange={setFormScope}
+                options={[
+                  { value: "user", label: "~/.equaxis/skills" },
+                  { value: "project", label: ".pi/skills" }
+                ]}
+              />
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-2">
             <input
               value={formDesc}
               onChange={(e) => setFormDesc(e.target.value)}
               placeholder={t("sx.skills.descPlaceholder")}
-              className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              className="h-8 w-full min-w-0 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
             <input
               value={formTriggers}
               onChange={(e) => setFormTriggers(e.target.value)}
               placeholder={t("sx.skills.triggersPlaceholder")}
-              className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+              className="h-8 w-full min-w-0 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
             />
           </div>
 
@@ -440,13 +442,13 @@ export const SkillsTab: React.FC = () => {
         <div className="text-[12px] font-medium text-[var(--text-secondary)]">
           {t("sx.skills.workspaceHeading")} ({filteredCommands.length})
         </div>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-2 @[540px]:grid-cols-2">
           {filteredCommands.map((cmd) => (
             <button
               key={`${cmd.source}-${cmd.name}`}
               type="button"
               onClick={() => handleUseInChat(`/${cmd.name} `)}
-              className="flex items-start justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-left transition-colors hover:border-[var(--accent-primary)]/55"
+              className="flex min-w-0 items-start justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-left transition-colors hover:border-[var(--accent-primary)]/55"
             >
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2">

@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { ModelDescriptor, SlashCommandItem } from "../../shared/protocol.js";
 import { isSameFsPath } from "../../shared/path-utils.js";

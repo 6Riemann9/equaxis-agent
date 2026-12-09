@@ -18,6 +18,7 @@ import {
 } from "../src/cli-subcommands.mjs";
 import { runProductizationCommand } from "../src/productization.mjs";
 import { loadBuiltinCatalog } from "../src/model-slots.mjs";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
 import { runSetup } from "../scripts/setup.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -450,6 +451,13 @@ test("I6: update 在非 git 仓库执行 npm update，并在 git pull 失败时�
 
 test("I10: scripts/setup.mjs 补装缺失的 desktop 依赖、已齐全时跳过、且失败时仍打印完整 Doctor 报告", (t) => {
   const root = makeProductWorkspace(t, { withDesktop: true });
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(root, ".test-equaxis-home");
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+  });
+  trustWorkspace(root);
   const calls = [];
   const lines = [];
 

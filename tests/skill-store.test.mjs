@@ -247,3 +247,61 @@ test("serialize/parse round-trips category, dontUse and related", () => {
   assert.deepEqual(parsed.related, ["bigquery-ai-ml"]);
 });
 
+test("parseSkillFile decodes YAML folded (>-) and literal (|) block scalars correctly", () => {
+  const md = [
+    "---",
+    "name: test-catalog",
+    "description: >-",
+    "  Systematic software testing, test auditing,",
+    "  and mutation testing.",
+    "",
+    "  Trigger when reviewing test quality.",
+    "notes: |",
+    "  first line",
+    "    indented second line",
+    "triggers: >-",
+    "  vitest, coverage,",
+    "  mutation",
+    "retired: false",
+    "---",
+    "# Body",
+    "Run verification checks."
+  ].join("\n");
+  const parsed = parseSkillFile(md, ".pi/skills/test-catalog/SKILL.md");
+  assert.equal(parsed.name, "test-catalog");
+  assert.equal(
+    parsed.description,
+    "Systematic software testing, test auditing, and mutation testing.\nTrigger when reviewing test quality."
+  );
+  assert.deepEqual(parsed.triggers, ["vitest", "coverage", "mutation"]);
+  assert.equal(parsed.retired, false);
+  assert.equal(parsed.body, "# Body\nRun verification checks.");
+});
+
+test("selectRelevantSkills matches skills whose keywords live inside description: >- block scalar", () => {
+  const skills = [
+    parseSkillFile(
+      [
+        "---",
+        "name: test-catalog",
+        "description: >-",
+        "  Systematic software testing, test auditing (FG01-FG07),",
+        "  and mutation testing engine for Node and TypeScript repositories.",
+        "---",
+        "# Test Catalog",
+        "Always run doctor and blind audit."
+      ].join("\n"),
+      ".pi/skills/test-catalog/SKILL.md"
+    ),
+    parseSkillFile(
+      "---\nname: unrelated-helper\ndescription: format css files\n---\n# Helper\nFormat CSS.",
+      ".pi/skills/unrelated-helper/SKILL.md"
+    )
+  ];
+  const { selected } = selectRelevantSkills(skills, "run mutation testing and test auditing", {
+    maxTokens: 3000
+  });
+  assert.equal(selected[0]?.name, "test-catalog");
+  assert.ok(selected[0]?.score > 0);
+});
+

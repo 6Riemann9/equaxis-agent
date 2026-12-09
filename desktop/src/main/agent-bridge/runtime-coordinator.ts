@@ -1,4 +1,4 @@
-import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { isSameFsPath } from "../../shared/path-utils.js";
 import type {
@@ -10,6 +10,7 @@ import type {
 import type { AgentBackend, AgentBackendFactoryContext } from "../agent-backend.js";
 import type { HubDaemonClient } from "../hub-daemon-client.js";
 import { buildDecryptedVaultEnv } from "../credential-vault.js";
+import { resolvePiAgentDir } from "../settings/shared.js";
 import type {
   InMemorySessionRecord,
   ManagedSessionRuntime,
@@ -36,6 +37,8 @@ export interface EnsureRuntimeParams {
   networkProfile?: NetworkProfile;
   model?: { provider: string; modelId: string };
   thinkingLevel?: string;
+  piAgentHomeDir?: string;
+  allowedVaultProviders?: Iterable<string>;
 }
 
 export interface RuntimeCoordinatorContext {
@@ -53,6 +56,7 @@ export interface RuntimeCoordinatorContext {
     context: AgentBackendFactoryContext
   ) => Promise<AgentBackend>;
   repoRoot: string;
+  piAgentHomeDir?: string;
   isSandboxed: () => boolean;
   cliPathOverride?: string;
   resolveManagedHubConfig: () => { enabled: boolean; detachOnQuit: boolean };
@@ -67,9 +71,19 @@ export interface RuntimeCoordinatorContext {
 }
 
 export function buildBackendEnv(params: EnsureRuntimeParams): Record<string, string | undefined> {
+  const authJsonPath = params.piAgentHomeDir
+    ? path.join(resolvePiAgentDir(params.piAgentHomeDir), "auth.json")
+    : undefined;
+  const rawAllowedProviders = params.allowedVaultProviders ? [...params.allowedVaultProviders] : undefined;
+  const allowedProviders =
+    rawAllowedProviders && rawAllowedProviders.length > 0 ? rawAllowedProviders : undefined;
   const backendEnv: Record<string, string | undefined> = {
     ...process.env,
-    ...buildDecryptedVaultEnv(),
+    ...buildDecryptedVaultEnv(
+      authJsonPath,
+      undefined,
+      allowedProviders !== undefined ? { allowedProviders } : undefined
+    ),
     ...params.projectEnv,
     EQUAXIS_DESKTOP_PERMISSION_MODE: params.permissionMode,
     EQUAXIS_DESKTOP_EXECUTION_ENV: params.executionEnv,
@@ -107,6 +121,8 @@ export function buildBackendEnv(params: EnsureRuntimeParams): Record<string, str
   return backendEnv;
 }
 
+const runtimesWithOpenRunningStatus = new WeakSet<ManagedSessionRuntime>();
+
 export async function stopRuntimeEntry(
   ctx: RuntimeCoordinatorContext,
   runtime: ManagedSessionRuntime,
@@ -115,7 +131,8 @@ export async function stopRuntimeEntry(
   if (runtime.sessionFile) {
     ctx.sessionFiles.set(runtime.sessionId, runtime.sessionFile);
   }
-  const wasRunning = runtime.isRunning;
+  const shouldEmitIdleStatus = runtime.isRunning || runtimesWithOpenRunningStatus.has(runtime);
+  runtimesWithOpenRunningStatus.delete(runtime);
   const pendingBeforeStop = runtime.backend.getPendingApprovals?.() ?? [];
   runtime.unsubscribeEvents();
   runtime.unsubscribeExit();
@@ -141,7 +158,7 @@ export async function stopRuntimeEntry(
         "Runtime stopped"
       );
     }
-    if (wasRunning) {
+    if (shouldEmitIdleStatus) {
       ctx.emit({ sessionId: runtime.sessionId, type: "status", isRunning: false });
     }
   }
@@ -152,13 +169,64 @@ export interface EvictIdleRuntimesOptions {
   reason?: "ttl" | "capacity" | "manual";
 }
 
+function resolveCanonicalSessionCheckPath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    let probe = resolved;
+    const missing: string[] = [];
+    while (true) {
+      const parent = path.dirname(probe);
+      missing.unshift(path.basename(probe));
+      if (parent === probe) break;
+      probe = parent;
+      try {
+        return path.resolve(fs.realpathSync.native(probe), ...missing);
+      } catch {
+        // catch-ok: 继续向上回溯已存在的真实父目录
+      }
+    }
+    return resolved;
+  }
+}
+
+function isSafeSessionFilePath(
+  candidate: string,
+  ctx: RuntimeCoordinatorContext,
+  runtime: ManagedSessionRuntime
+): boolean {
+  if (typeof candidate !== "string" || candidate.includes("\0")) return false;
+  const trimmed = candidate.trim();
+  if (!trimmed || !trimmed.toLowerCase().endsWith(".jsonl")) return false;
+  const canonicalCandidate = resolveCanonicalSessionCheckPath(trimmed);
+
+  const knownPaths = [
+    runtime.sessionFile,
+    ctx.inMemorySessions.get(runtime.sessionId)?.path
+  ].filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+  for (const known of knownPaths) {
+    if (isSameFsPath(canonicalCandidate, resolveCanonicalSessionCheckPath(known))) {
+      return true;
+    }
+  }
+
+  const sessionsRoot = resolveCanonicalSessionCheckPath(
+    path.join(resolvePiAgentDir(ctx.piAgentHomeDir), "sessions")
+  );
+  const normRoot = process.platform === "win32" ? sessionsRoot.toLowerCase() : sessionsRoot;
+  const normCand = process.platform === "win32" ? canonicalCandidate.toLowerCase() : canonicalCandidate;
+  const rel = path.relative(normRoot, normCand);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 function isRuntimeEvictionProtected(
   ctx: RuntimeCoordinatorContext,
   runtime: ManagedSessionRuntime,
   excludeSet: Set<string>
 ): boolean {
   if (excludeSet.has(runtime.sessionId)) return true;
-  if (runtime.isRunning || runtime.inFlightPrompts > 0) return true;
+  if (runtime.isRunning || runtime.inFlightPrompts > 0 || runtime.preparingPrompts > 0) return true;
   if ((runtime.backend.getPendingApprovals?.() ?? []).length > 0) return true;
   if (ctx.isSessionProtected(runtime.sessionId)) return true;
   return false;
@@ -250,7 +318,7 @@ export function schedulePendingRestartTeardown(
   ctx: RuntimeCoordinatorContext,
   runtime: ManagedSessionRuntime
 ): void {
-  if (runtime.inFlightPrompts > 0 || runtime.isRunning) return;
+  if (runtime.inFlightPrompts > 0 || runtime.preparingPrompts > 0 || runtime.isRunning) return;
   if (ctx.runtimes.get(runtime.sessionId) !== runtime) return;
   ctx.runtimes.delete(runtime.sessionId);
   const prevStop = ctx.stoppingRuntimes.get(runtime.sessionId);
@@ -270,7 +338,8 @@ export function schedulePendingRestartTeardown(
 
 async function createRuntimeInternal(
   ctx: RuntimeCoordinatorContext,
-  params: EnsureRuntimeParams
+  params: EnsureRuntimeParams,
+  isStaleStart?: () => boolean
 ): Promise<ManagedSessionRuntime> {
   const pendingStop = ctx.stoppingRuntimes.get(params.sessionId);
   if (pendingStop) {
@@ -301,12 +370,21 @@ async function createRuntimeInternal(
     ctx.sessionFiles.set(params.sessionId, resolvedSessionFile);
   }
 
-  const backendEnv = buildBackendEnv(params);
+  const backendEnv = buildBackendEnv(
+    params.piAgentHomeDir
+      ? params
+      : ctx.piAgentHomeDir
+        ? { ...params, piAgentHomeDir: ctx.piAgentHomeDir }
+        : params
+  );
   const targetModel = params.model ?? ctx.sessionModels.get(params.sessionId);
   const targetThinking = params.thinkingLevel ?? ctx.sessionThinkingLevels.get(params.sessionId);
 
   const nowMs = ctx.nowMs();
   const nowIsoStr = new Date(nowMs).toISOString();
+  const normalizedInjectedVault = params.allowedVaultProviders
+    ? [...params.allowedVaultProviders].map((p) => String(p ?? "").trim()).filter(Boolean)
+    : [];
   const runtime: ManagedSessionRuntime = {
     sessionId: params.sessionId,
     cwd: resolvedCwd,
@@ -331,6 +409,12 @@ async function createRuntimeInternal(
     runtimeConfigSignature: params.runtimeConfigSignature,
     pendingRestart: false,
     inFlightPrompts: 0,
+    preparingPrompts: 0,
+    ...(normalizedInjectedVault.length > 0
+      ? {
+          injectedVaultProviders: new Set(normalizedInjectedVault)
+        }
+      : {}),
     currentModelLabel:
       targetModel?.provider && targetModel?.modelId
         ? `${targetModel.provider}/${targetModel.modelId}`
@@ -347,10 +431,24 @@ async function createRuntimeInternal(
     runtime.isRunning = false;
   };
 
+  let startupCompleted = false;
   runtime.unsubscribeEvents = backend.onEvent((ev) => {
+    if (
+      ctx.stoppingRuntimes.has(params.sessionId) ||
+      (startupCompleted
+        ? ctx.runtimes.get(params.sessionId) !== runtime
+        : Boolean(isStaleStart?.()))
+    ) {
+      return;
+    }
     runtime.lastActiveAtMs = ctx.nowMs();
     if (ev.type === "status") {
       const nextRunning = Boolean(ev.isRunning);
+      if (nextRunning) {
+        runtimesWithOpenRunningStatus.add(runtime);
+      } else {
+        runtimesWithOpenRunningStatus.delete(runtime);
+      }
       if (nextRunning && !runtime.isRunning) {
         runtime.runStartedAtMs = ctx.nowMs();
       } else if (!nextRunning && runtime.isRunning) {
@@ -363,6 +461,13 @@ async function createRuntimeInternal(
           .then((st) => {
             if (ctx.runtimes.get(params.sessionId) !== runtime) return;
             if (st?.sessionFile) {
+              if (!isSafeSessionFilePath(st.sessionFile, ctx, runtime)) {
+                console.warn(
+                  `[agent-bridge] rejected out-of-bounds backend sessionFile for ${params.sessionId}:`,
+                  st.sessionFile
+                );
+                return;
+              }
               runtime.sessionFile = st.sessionFile;
               ctx.sessionFiles.set(params.sessionId, st.sessionFile);
               ctx.authorizedSessionPaths.add(path.resolve(st.sessionFile));
@@ -423,7 +528,9 @@ async function createRuntimeInternal(
           "Agent process exited"
         );
       }
-      if (runtime.isRunning) {
+      const shouldEmitExitIdle = runtime.isRunning || runtimesWithOpenRunningStatus.has(runtime);
+      runtimesWithOpenRunningStatus.delete(runtime);
+      if (shouldEmitExitIdle) {
         runtime.isRunning = false;
         ctx.emit({ sessionId: params.sessionId, type: "status", isRunning: false });
       }
@@ -452,9 +559,18 @@ async function createRuntimeInternal(
   } catch (err) {
     runtime.unsubscribeEvents();
     runtime.unsubscribeExit();
+    await backend.stop().catch(() => undefined);
     throw err;
   }
 
+  if (isStaleStart?.()) {
+    runtime.unsubscribeEvents();
+    runtime.unsubscribeExit();
+    await backend.stop().catch(() => undefined);
+    throw new Error(`Runtime start aborted or superseded for session: ${params.sessionId}`);
+  }
+
+  startupCompleted = true;
   ctx.runtimes.set(params.sessionId, runtime);
   await evictIdleRuntimesOperation(ctx, { excludeSessionIds: [params.sessionId], reason: "capacity" });
   return runtime;
@@ -464,6 +580,7 @@ export async function ensureRuntimeOperation(
   ctx: RuntimeCoordinatorContext,
   params: EnsureRuntimeParams
 ): Promise<ManagedSessionRuntime> {
+  // 安全与策略边界配置变化时必须立即热重启，不能在忙碌期延后复用旧运行时
   const matchesImmediateConfig = (rt: ManagedSessionRuntime) =>
     rt.backend.isAlive() &&
     isSameFsPath(rt.cwd, params.cwd) &&
@@ -482,6 +599,9 @@ export async function ensureRuntimeOperation(
     rt.projectEnvSignature === params.projectEnvSignature &&
     rt.runtimeConfigSignature === params.runtimeConfigSignature;
 
+  const isBusy = (rt: ManagedSessionRuntime) =>
+    rt.isRunning || rt.inFlightPrompts > 0 || rt.preparingPrompts > 0;
+
   while (ctx.startingRuntimes.has(params.sessionId)) {
     const inFlight = await ctx.startingRuntimes.get(params.sessionId)!;
     if (matchesConfig(inFlight)) {
@@ -489,7 +609,7 @@ export async function ensureRuntimeOperation(
       inFlight.lastActiveAtMs = ctx.nowMs();
       return inFlight;
     }
-    if (matchesImmediateConfig(inFlight) && inFlight.isRunning) {
+    if (matchesImmediateConfig(inFlight) && isBusy(inFlight)) {
       if (!inFlight.pendingRestart) {
         inFlight.pendingRestart = true;
         ctx.emit({
@@ -510,7 +630,7 @@ export async function ensureRuntimeOperation(
     existing.lastActiveAtMs = ctx.nowMs();
     return existing;
   }
-  if (existing && matchesImmediateConfig(existing) && existing.isRunning) {
+  if (existing && matchesImmediateConfig(existing) && isBusy(existing)) {
     if (!existing.pendingRestart) {
       existing.pendingRestart = true;
       ctx.emit({
@@ -524,7 +644,13 @@ export async function ensureRuntimeOperation(
     return existing;
   }
 
-  const startPromise = createRuntimeInternal(ctx, params);
+  const startHandle: { promise?: Promise<ManagedSessionRuntime> } = {};
+  const startPromise = createRuntimeInternal(
+    ctx,
+    params,
+    () => ctx.startingRuntimes.get(params.sessionId) !== startHandle.promise
+  );
+  startHandle.promise = startPromise;
   ctx.startingRuntimes.set(params.sessionId, startPromise);
   try {
     return await startPromise;
@@ -551,7 +677,10 @@ export async function stopSessionRuntimeOperation(
       ctx.startingRuntimes.delete(sessionId);
       try {
         const rt = await starting;
-        await stopRuntimeEntry(ctx, rt);
+        if (ctx.runtimes.get(sessionId) === rt) {
+          ctx.runtimes.delete(sessionId);
+        }
+        await stopRuntimeEntry(ctx, rt, true);
       } catch (err) {
         console.warn(
           "[agent-bridge] startup cleanup failed during stopSessionRuntime:",

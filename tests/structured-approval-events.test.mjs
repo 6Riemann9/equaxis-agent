@@ -28,6 +28,7 @@ import { resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import { resolveDefaultBashShell } from "#sandbox/session";
 import { requestToolApproval } from "../src/harness/approval-flow.mjs";
 import { initialHarnessState } from "../src/harness/session-state.mjs";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -358,6 +359,7 @@ test(".pi/extensions/sandbox.ts 在 handleEscalation 调用 confirm 前发出 sa
   const prevHome = process.env.EQUAXIS_HOME;
   const prevExecEnv = process.env.EQUAXIS_DESKTOP_EXECUTION_ENV;
   process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
+  trustWorkspace(ws);
   delete process.env.EQUAXIS_DESKTOP_EXECUTION_ENV;
 
   fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
@@ -386,7 +388,11 @@ test(".pi/extensions/sandbox.ts 在 handleEscalation 调用 confirm 前发出 sa
     else process.env.EQUAXIS_HOME = prevHome;
     if (prevExecEnv === undefined) delete process.env.EQUAXIS_DESKTOP_EXECUTION_ENV;
     else process.env.EQUAXIS_DESKTOP_EXECUTION_ENV = prevExecEnv;
-    fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    try {
+      fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    } catch {
+      // catch-ok: Windows 子进程退出后临时目录句柄偶发短暂占用，最佳努力清理
+    }
   });
 
   process.chdir(ws);

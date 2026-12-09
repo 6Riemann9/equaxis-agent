@@ -2,6 +2,8 @@ import { spawn as nodeSpawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+const MAX_NETWORK_BY_ID = 500;
 import {
   CdpSession,
   MAX_BUFFER_ITEMS,
@@ -233,7 +235,17 @@ export class BrowserController {
         errorText: null,
         timestamp: Date.now()
       };
-      if (reqId) this.networkById.set(reqId, rec);
+      if (reqId) {
+        if (this.networkById.has(reqId)) {
+          this.networkById.delete(reqId);
+        } else if (this.networkById.size >= MAX_NETWORK_BY_ID) {
+          const oldestKey = this.networkById.keys().next().value;
+          if (oldestKey !== undefined) {
+            this.networkById.delete(oldestKey);
+          }
+        }
+        this.networkById.set(reqId, rec);
+      }
       pushBounded(this.networkRequests, rec);
     });
 
@@ -398,6 +410,7 @@ export class BrowserController {
     this.childProcess = null;
     this.ownedByController = false;
     this.needsRestartOnConfigChange = false;
+    this.networkById.clear();
 
     if (this.tempProfileDir) {
       try {

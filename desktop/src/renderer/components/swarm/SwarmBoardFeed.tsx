@@ -102,7 +102,7 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
   return (
     <section
       data-testid="swarm-board-feed"
-      className="flex min-h-[260px] flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75"
+      className="flex min-h-[260px] min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75"
     >
       {/* 顶部栏：Head Seq 指示 + 成员过滤 */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/55 px-3 py-2">
@@ -117,7 +117,7 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
           </span>
         </div>
 
-        <div className="flex items-center gap-1 overflow-x-auto">
+        <div className="flex min-w-0 max-w-full items-center gap-1 overflow-x-auto">
           <Filter className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
           <button
             type="button"
@@ -231,7 +231,7 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
             onChange={(e) => onChangeDraft(e.target.value)}
             onKeyDown={imeEnter.onKeyDown}
             placeholder={t("ccs.swarm.boardPlaceholder")}
-            className="max-h-24 min-h-[34px] flex-1 resize-none bg-transparent text-[12px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+            className="max-h-24 min-h-[34px] min-w-0 flex-1 resize-none bg-transparent text-[12px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
           />
           <button
             type="button"

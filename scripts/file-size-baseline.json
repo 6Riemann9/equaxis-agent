@@ -1,8 +1,5 @@
 {
   "version": 1,
   "maxLines": 1500,
-  "files": {
-    "crates/equaxis-native/src/checkpoint_engine.rs": 1758,
-    "crates/equaxis-native/src/git_engine.rs": 1615
-  }
+  "files": {}
 }

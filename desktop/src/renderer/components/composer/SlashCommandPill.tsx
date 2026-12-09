@@ -22,7 +22,7 @@ import { NerdFileIcon } from "../NerdIcons";
 
 const QUICK_COMMAND_TOKEN_RE = /^\/([a-zA-Z][a-zA-Z0-9_.:-]*)[ ]$/;
 const QUICK_MENTION_TOKEN_RE =
-  /^@((?:[A-Za-z0-9_.\-/\\]*\.[A-Za-z0-9_-]+)|(?:[A-Za-z0-9_.-]+[\/\\][A-Za-z0-9_.\-/\\]*))[ ]$/;
+  /^@((?:[A-Za-z0-9_.\-/\\]*\.[A-Za-z0-9_-]+)|(?:[A-Za-z0-9_.-]+[/\\][A-Za-z0-9_.\-/\\]*))[ ]$/;
 
 /**
  * 识别用户在空输入行首直接手敲完整命令+空格或文件路径+空格的快捷转胶囊触发。

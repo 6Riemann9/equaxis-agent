@@ -19,6 +19,7 @@ import {
 import { COWORK_ENABLED } from "@shared/protocol";
 import { translate, useT, type I18nKey } from "../lib/i18n";
 import { normalizeProjectPathKey } from "../lib/layout-presets";
+import { sanitizeUserFacingError } from "../lib/sanitize-notice";
 import { useFocusTrap } from "../lib/useFocusTrap";
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
@@ -166,6 +167,8 @@ const SETTINGS_SEARCH_INDEX: readonly SearchIndexEntry[] = [
   { id: "sys-proxy", tab: "system", titleKey: "sx.settings.search.sysProxy", keywords: "proxy http https socks bypass network 代理 网络 直连 端口" },
   { id: "sys-storage", tab: "system", titleKey: "sx.settings.search.sysStorage", keywords: "storage disk clear logs cache 存储 磁盘 清理 缓存 日志" },
   { id: "sys-voice", tab: "system", titleKey: "sx.settings.search.sysVoice", keywords: "voice stt whisper microphone dictation speech audio 语音 听写 麦克风 转写" },
+  { id: "sys-tts", tab: "system", titleKey: "sx.settings.search.sysTts", keywords: "tts speech read aloud voice synthesis audio 朗读 语音合成 播报 自动朗读" },
+  { id: "sys-network", tab: "system", titleKey: "sx.settings.search.sysNetwork", keywords: "offline airgap network profile mode cloud local 离线 断网 网络模式" },
   { id: "theme", tab: "appearance", titleKey: "sx.settings.search.theme", keywords: "dark light system obsidian twilight celadon atelier 主题 外观 暗色 浅色 暮墨" },
   { id: "accent", tab: "appearance", titleKey: "sx.settings.search.accent", keywords: "accent color teal cobalt emerald amber 强调色 配色 外观" },
   { id: "fonts", tab: "appearance", titleKey: "sx.settings.search.fonts", keywords: "font serif sans mono size motion reduced 字体 大小 动画 外观" },
@@ -266,11 +269,19 @@ export const SettingsModal: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const t = useT(locale);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const rightPanelRef = useRef<HTMLDivElement>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [quickAddPath, setQuickAddPath] = useState("");
   const [quickAddError, setQuickAddError] = useState<string | null>(null);
   const [addingProject, setAddingProject] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const activeTab: SettingsTabId =
     VALID_TAB_IDS.has(rawActiveTab as SettingsTabId) && (COWORK_ENABLED || rawActiveTab !== "cowork")
@@ -287,38 +298,41 @@ export const SettingsModal: React.FC = () => {
     onEscape: () => setOpen(false)
   });
 
-  const navGroups: Array<{ groupKey: I18nKey; items: NavItem[] }> = [
-    {
-      groupKey: "sx.settings.groupGlobal",
-      items: [
-        { id: "general", labelKey: "settingsTabGeneral", icon: <Settings className="h-3.5 w-3.5" /> },
-        { id: "system", labelKey: "settingsTabSystem", icon: <Monitor className="h-3.5 w-3.5" /> },
-        { id: "appearance", labelKey: "settingsTabAppearance", icon: <Palette className="h-3.5 w-3.5" /> },
-        { id: "shortcuts", labelKey: "settingsTabShortcuts", icon: <Keyboard className="h-3.5 w-3.5" /> },
-        { id: "notifications", labelKey: "settingsTabNotifications", icon: <Bell className="h-3.5 w-3.5" /> },
-        { id: "models", labelKey: "settingsTabModels", icon: <NerdModelChipIcon className="h-3.5 w-3.5" /> },
-        { id: "browser", labelKey: "settingsTabBrowser", icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5" /> }
-      ]
-    },
-    {
-      groupKey: "sx.settings.groupWorkbench",
-      items: [
-        { id: "code", labelKey: "settingsTabCode", icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5" /> },
-        ...(COWORK_ENABLED
-          ? [{ id: "cowork" as const, labelKey: "settingsTabCowork" as const, icon: <NerdCoworkMeshIcon className="h-3.5 w-3.5" /> }]
-          : []),
-        { id: "privacy", labelKey: "settingsTabPrivacy", icon: <NerdSandboxShieldIcon className="h-3.5 w-3.5" /> },
-        { id: "usage", labelKey: "settingsTabUsage", icon: <Gauge className="h-3.5 w-3.5" /> },
-        { id: "ssh", labelKey: "settingsTabSsh", icon: <Server className="h-3.5 w-3.5" /> },
-        { id: "developer", labelKey: "settingsTabDeveloper", icon: <NerdTerminalIcon className="h-3.5 w-3.5" /> },
-        { id: "hooks", labelKey: "settingsTabHooks", icon: <NerdHooksBoltIcon className="h-3.5 w-3.5" /> },
-        { id: "skills", labelKey: "settingsTabSkills", icon: <NerdSkillBookIcon className="h-3.5 w-3.5" /> },
-        { id: "connectors", labelKey: "settingsTabConnectors", icon: <NerdMcpPlugIcon className="h-3.5 w-3.5" /> },
-        { id: "plugins", labelKey: "settingsTabPlugins", icon: <Puzzle className="h-3.5 w-3.5" /> },
-        { id: "import-export", labelKey: "settingsTabImportExport", icon: <ArrowDownToLine className="h-3.5 w-3.5" /> }
-      ]
-    }
-  ];
+  const navGroups = useMemo<Array<{ groupKey: I18nKey; items: NavItem[] }>>(
+    () => [
+      {
+        groupKey: "sx.settings.groupGlobal",
+        items: [
+          { id: "general", labelKey: "settingsTabGeneral", icon: <Settings className="h-3.5 w-3.5" /> },
+          { id: "system", labelKey: "settingsTabSystem", icon: <Monitor className="h-3.5 w-3.5" /> },
+          { id: "appearance", labelKey: "settingsTabAppearance", icon: <Palette className="h-3.5 w-3.5" /> },
+          { id: "shortcuts", labelKey: "settingsTabShortcuts", icon: <Keyboard className="h-3.5 w-3.5" /> },
+          { id: "notifications", labelKey: "settingsTabNotifications", icon: <Bell className="h-3.5 w-3.5" /> },
+          { id: "models", labelKey: "settingsTabModels", icon: <NerdModelChipIcon className="h-3.5 w-3.5" /> },
+          { id: "browser", labelKey: "settingsTabBrowser", icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5" /> }
+        ]
+      },
+      {
+        groupKey: "sx.settings.groupWorkbench",
+        items: [
+          { id: "code", labelKey: "settingsTabCode", icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5" /> },
+          ...(COWORK_ENABLED
+            ? [{ id: "cowork" as const, labelKey: "settingsTabCowork" as const, icon: <NerdCoworkMeshIcon className="h-3.5 w-3.5" /> }]
+            : []),
+          { id: "privacy", labelKey: "settingsTabPrivacy", icon: <NerdSandboxShieldIcon className="h-3.5 w-3.5" /> },
+          { id: "usage", labelKey: "settingsTabUsage", icon: <Gauge className="h-3.5 w-3.5" /> },
+          { id: "ssh", labelKey: "settingsTabSsh", icon: <Server className="h-3.5 w-3.5" /> },
+          { id: "developer", labelKey: "settingsTabDeveloper", icon: <NerdTerminalIcon className="h-3.5 w-3.5" /> },
+          { id: "hooks", labelKey: "settingsTabHooks", icon: <NerdHooksBoltIcon className="h-3.5 w-3.5" /> },
+          { id: "skills", labelKey: "settingsTabSkills", icon: <NerdSkillBookIcon className="h-3.5 w-3.5" /> },
+          { id: "connectors", labelKey: "settingsTabConnectors", icon: <NerdMcpPlugIcon className="h-3.5 w-3.5" /> },
+          { id: "plugins", labelKey: "settingsTabPlugins", icon: <Puzzle className="h-3.5 w-3.5" /> },
+          { id: "import-export", labelKey: "settingsTabImportExport", icon: <ArrowDownToLine className="h-3.5 w-3.5" /> }
+        ]
+      }
+    ],
+    []
+  );
 
   const searchMatches = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -343,6 +357,10 @@ export const SettingsModal: React.FC = () => {
   const selectedProjectKey = settingsSelectedProject
     ? normalizeProjectPathKey(settingsSelectedProject)
     : "";
+
+  useEffect(() => {
+    rightPanelRef.current?.scrollTo({ top: 0 });
+  }, [activeTab, selectedProjectKey]);
   const selectedProjectItem = useMemo(
     () =>
       registeredProjects.find((p) => normalizeProjectPathKey(p.path) === selectedProjectKey) ??
@@ -361,7 +379,7 @@ export const SettingsModal: React.FC = () => {
     map.set("projects", t("settingsTabProjects"));
     map.set("unassigned", t("settingsTabUnassigned"));
     return map;
-  }, [t]);
+  }, [navGroups, t]);
 
   const activeTabSubtitle = t(TAB_SUBTITLE_KEYS[activeTab] ?? "sx.settings.sub.general");
 
@@ -440,7 +458,7 @@ export const SettingsModal: React.FC = () => {
         role="dialog"
         aria-modal="true"
         aria-label={translate(locale, "settingsTitle")}
-        className="eq-modal-enter flex h-[710px] max-h-[89vh] w-full max-w-[1000px] flex-col overflow-hidden rounded-2xl bg-[var(--bg-canvas)] ring-1 ring-[var(--border-strong)]/80"
+        className="eq-modal-enter flex h-[740px] max-h-[90vh] w-full max-w-[1120px] flex-col overflow-hidden rounded-2xl bg-[var(--bg-canvas)] ring-1 ring-[var(--border-strong)]/80"
         style={{ boxShadow: "var(--shadow-popover)" }}
       >
         {/* Header */}
@@ -467,7 +485,7 @@ export const SettingsModal: React.FC = () => {
 
         {/* Body: Left Search + 3-Group Nav, Right Panel */}
         <div className="flex min-h-0 flex-1 overflow-hidden">
-          <aside className="flex w-58 shrink-0 flex-col border-r border-[var(--border-subtle)]/70 bg-[var(--bg-sidebar)]">
+          <aside className="flex w-48 shrink-0 flex-col border-r border-[var(--border-subtle)]/70 bg-[var(--bg-sidebar)] md:w-56">
             {/* Search Box */}
             <div className="p-3 pb-1.5">
               <div className="relative">
@@ -577,15 +595,17 @@ export const SettingsModal: React.FC = () => {
                         setAddingProject(true);
                         try {
                           const picked = await addProject();
+                          if (!mountedRef.current) return;
                           if (picked) {
                             setSettingsSelectedProject(picked.path);
                             setSettingsActiveTab("projects");
                             setQuickAddOpen(false);
                           }
                         } catch (err) {
-                          setQuickAddError(err instanceof Error ? err.message : String(err));
+                          if (!mountedRef.current) return;
+                          setQuickAddError(sanitizeUserFacingError(err));
                         } finally {
-                          setAddingProject(false);
+                          if (mountedRef.current) setAddingProject(false);
                         }
                       }}
                       className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)] disabled:opacity-45"
@@ -605,6 +625,7 @@ export const SettingsModal: React.FC = () => {
                           const created = await addProject(val, undefined, {
                             createIfMissing: true
                           });
+                          if (!mountedRef.current) return;
                           if (created) {
                             setSettingsSelectedProject(created.path);
                             setSettingsActiveTab("projects");
@@ -612,9 +633,10 @@ export const SettingsModal: React.FC = () => {
                           setQuickAddPath("");
                           setQuickAddOpen(false);
                         } catch (err) {
-                          setQuickAddError(err instanceof Error ? err.message : String(err));
+                          if (!mountedRef.current) return;
+                          setQuickAddError(sanitizeUserFacingError(err));
                         } finally {
-                          setAddingProject(false);
+                          if (mountedRef.current) setAddingProject(false);
                         }
                       }}
                       className="space-y-1"
@@ -750,7 +772,7 @@ export const SettingsModal: React.FC = () => {
           </aside>
 
           {/* Right Panel */}
-          <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--bg-canvas)]">
+          <div ref={rightPanelRef} className="@container min-h-0 min-w-0 flex-1 overflow-y-auto bg-[var(--bg-canvas)]">
             {/* 吸顶毛玻璃页眉：滚动长设置页时始终保持上下文清晰 */}
             <div className="sticky top-0 z-20 border-b border-[var(--border-subtle)]/65 bg-[var(--bg-canvas)]/90 px-6 pt-4.5 pb-3.5 backdrop-blur-md">
               <div className="flex items-center gap-3">

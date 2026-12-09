@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { DesktopSettings, ExecutionEnv } from "../../shared/protocol.js";
 import { isSameFsPath } from "../../shared/path-utils.js";
@@ -11,7 +10,7 @@ import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "../settings/shared
 import type { ProxyRuntimeConfig, RuntimeConfigSnapshot } from "./types.js";
 
 const VALID_EXECUTION_ENVS = new Set<ExecutionEnv>(["local", "cloud", "ssh"]);
-const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._@:\-\[\]]+$/;
+const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._@:\-[\]]+$/;
 
 export function validateExecutionEnv(raw: unknown): ExecutionEnv {
   if (raw === undefined || raw === null || raw === "") return "local";

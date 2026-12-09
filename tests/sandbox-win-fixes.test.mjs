@@ -585,7 +585,7 @@ test(
     t.after(() => session.dispose());
     const ops = session.createPiBashOperations({ resolveSpec: () => spec });
     const streamChunks = [];
-    const psErr = await ops.exec("echo a && echo b", ws, {
+    const psErr = await ops.exec("echo a; if (", ws, {
       onData: (buf) => streamChunks.push(buf.toString("utf8"))
     });
     assert.notEqual(psErr.exitCode, 0);

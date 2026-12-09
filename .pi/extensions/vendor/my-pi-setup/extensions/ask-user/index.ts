@@ -378,7 +378,7 @@ export default function askUser(pi: ExtensionAPI) {
       );
 
       if (Exit.isFailure(uiExit)) {
-        if (Cause.hasInterruptsOnly(uiExit.cause)) {
+        if (Cause.isInterruptedOnly(uiExit.cause)) {
           return reply(buildAskUserResultMessage({ kind: "cancelled" }));
         }
         const [first] = Cause.prettyErrors(uiExit.cause);

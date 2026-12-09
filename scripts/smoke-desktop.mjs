@@ -669,7 +669,11 @@ export async function main(argv = process.argv.slice(2)) {
 
       if (typeof globalThis.WebSocket === "function" && authToken) {
         const wsConnected = await new Promise((resolve) => {
-          const ws = new globalThis.WebSocket(`ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(authToken)}`);
+          const wsProtocols = [
+            "equaxis.v1",
+            `equaxis.auth.${Buffer.from(authToken, "utf8").toString("base64url")}`
+          ];
+          const ws = new globalThis.WebSocket(`ws://127.0.0.1:${port}/ws`, wsProtocols);
           const timer = setTimeout(() => {
             try {
               ws.close();
@@ -688,7 +692,7 @@ export async function main(argv = process.argv.slice(2)) {
             resolve(false);
           });
         });
-        check("WebSocket /ws?token=... connects cleanly", wsConnected);
+        check("WebSocket /ws (Sec-WebSocket-Protocol) connects cleanly", wsConnected);
       }
 
       const gitStatus = await request(`${base}/api/git/status?cwd=${encodeURIComponent(cwd)}`, {

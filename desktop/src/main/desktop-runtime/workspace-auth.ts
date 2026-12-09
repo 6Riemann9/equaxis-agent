@@ -17,6 +17,9 @@ export class WorkspaceAuthManager {
   readonly recentWorkspaces: string[] = [];
   readonly authorizedWorkspaces = new Set<string>();
   readonly registeredWorkspaceRoots = new Set<string>();
+  private readonly coreAuthorizedRoots = new Set<string>();
+  private readonly projectAuthorizedRoots = new Set<string>();
+  private readonly coworkAuthorizedRoots = new Set<string>();
   private readonly projectsFile: string;
   private readonly scratchSessionsDir: string;
   private activeWorkspaceCwd: string;
@@ -29,6 +32,13 @@ export class WorkspaceAuthManager {
     this.activeWorkspaceCwd = params.defaultCwd;
     this.projectsFile = params.projectsFile;
     this.scratchSessionsDir = params.scratchSessionsDir;
+  }
+
+  private rebuildAuthorizedWorkspaces(): void {
+    this.authorizedWorkspaces.clear();
+    for (const r of this.coreAuthorizedRoots) this.authorizedWorkspaces.add(r);
+    for (const r of this.projectAuthorizedRoots) this.authorizedWorkspaces.add(r);
+    for (const r of this.coworkAuthorizedRoots) this.authorizedWorkspaces.add(r);
   }
 
   getActiveWorkspaceCwd(): string {
@@ -44,14 +54,38 @@ export class WorkspaceAuthManager {
     try {
       return fs.realpathSync.native(resolved);
     } catch {
+      // 目标路径尚未创建时，逐级向上追溯最近存在的祖先目录做 realpath 解析，阻断经已存在 symlink 祖先的逃逸
+      let probe = resolved;
+      const missingSegments: string[] = [];
+      while (true) {
+        const parent = path.dirname(probe);
+        missingSegments.unshift(path.basename(probe));
+        if (parent === probe) break;
+        probe = parent;
+        try {
+          const realAncestor = fs.realpathSync.native(probe);
+          return path.resolve(realAncestor, ...missingSegments);
+        } catch {
+          // catch-ok: 尚未创建的祖先目录继续向上回溯直至命中最近存在的真实父目录
+        }
+      }
       return resolved;
     }
   }
 
+  private normalizeForCompare(targetPath: string): string {
+    const resolved = path.resolve(targetPath);
+    const root = path.parse(resolved).root;
+    const trimmed = resolved.length > root.length ? resolved.replace(/[\\/]+$/, "") : resolved;
+    return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+  }
+
   private isInsideAuthorizedRoot(authRoot: string, target: string): boolean {
-    const rel = path.relative(authRoot, target);
+    const normRoot = this.normalizeForCompare(authRoot);
+    const normTarget = this.normalizeForCompare(target);
+    const rel = path.relative(normRoot, normTarget);
     if (rel === "") return true;
-    return !rel.startsWith("..") && !path.isAbsolute(rel);
+    return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
   }
 
   isScratchWorkspace(cwd: string | undefined): boolean {
@@ -60,11 +94,21 @@ export class WorkspaceAuthManager {
   }
 
   authorizeDirectoryOnly(cwd: string | undefined): string | null {
-    if (!cwd) return null;
-    const resolved = path.resolve(cwd);
+    if (!cwd || typeof cwd !== "string" || cwd.includes("\0")) return null;
+    const trimmed = cwd.trim();
+    if (!trimmed) return null;
+    const resolved = path.resolve(trimmed);
     const canonical = this.resolveCanonicalOrAbs(resolved);
-    this.authorizedWorkspaces.add(resolved);
-    this.authorizedWorkspaces.add(canonical);
+    if (
+      isRootFilesystemPath(resolved) ||
+      isRootFilesystemPath(canonical) ||
+      path.dirname(canonical) === canonical
+    ) {
+      return null;
+    }
+    this.coreAuthorizedRoots.add(resolved);
+    this.coreAuthorizedRoots.add(canonical);
+    this.rebuildAuthorizedWorkspaces();
     return resolved;
   }
 
@@ -76,32 +120,94 @@ export class WorkspaceAuthManager {
       }
       const resolved = path.resolve(project.path);
       const canonical = this.resolveCanonicalOrAbs(resolved);
-      this.authorizedWorkspaces.add(resolved);
-      this.authorizedWorkspaces.add(canonical);
+      this.projectAuthorizedRoots.add(resolved);
+      this.projectAuthorizedRoots.add(canonical);
       this.registeredWorkspaceRoots.add(resolved);
-      if (this.recentWorkspaces.length < 8 && !this.recentWorkspaces.includes(resolved)) {
+      const resolvedKey = normalizePathForCompare(resolved);
+      if (
+        this.recentWorkspaces.length < 8 &&
+        !this.recentWorkspaces.some((item) => normalizePathForCompare(item) === resolvedKey)
+      ) {
         this.recentWorkspaces.push(resolved);
       }
     }
+    this.rebuildAuthorizedWorkspaces();
   }
 
   authorizeWorkspace(cwd: string | undefined): string | null {
-    if (!cwd) return null;
-    if (this.isScratchWorkspace(cwd) || isInternalWorktreePath(cwd)) {
-      return this.authorizeDirectoryOnly(cwd);
+    if (!cwd || typeof cwd !== "string" || cwd.includes("\0")) return null;
+    const trimmed = cwd.trim();
+    if (!trimmed) return null;
+    if (this.isScratchWorkspace(trimmed)) {
+      return this.authorizeDirectoryOnly(trimmed);
     }
-    const resolved = path.resolve(cwd);
+    const isInternalWt = isInternalWorktreePath(trimmed);
+    const resolved = path.resolve(trimmed);
     const canonical = this.resolveCanonicalOrAbs(resolved);
-    this.authorizedWorkspaces.add(resolved);
-    this.authorizedWorkspaces.add(canonical);
-    if (isExistingDirectory(resolved) && !isRootFilesystemPath(resolved)) {
+    if (
+      isRootFilesystemPath(resolved) ||
+      isRootFilesystemPath(canonical) ||
+      path.dirname(canonical) === canonical
+    ) {
+      return null;
+    }
+    this.projectAuthorizedRoots.add(resolved);
+    this.projectAuthorizedRoots.add(canonical);
+    this.rebuildAuthorizedWorkspaces();
+    if (!isInternalWt && isExistingDirectory(resolved)) {
       this.registeredWorkspaceRoots.add(resolved);
     }
-    this.recordWorkspace(resolved);
+    if (!isInternalWt) {
+      this.recordWorkspace(resolved);
+    }
     return resolved;
   }
 
-  private authorizeNonRootDirectoryIfExists(rawDir: string | undefined): void {
+  revokeProjectAuthorizations(removedPaths: Iterable<string>): void {
+    const removedResolvedList: string[] = [];
+    const removedKeys = new Set<string>();
+    for (const raw of removedPaths) {
+      const clean = typeof raw === "string" ? raw.trim() : "";
+      if (!clean) continue;
+      const resolved = path.resolve(clean);
+      const canonical = this.resolveCanonicalOrAbs(resolved);
+      removedResolvedList.push(resolved, canonical);
+      removedKeys.add(normalizePathForCompare(resolved));
+      removedKeys.add(normalizePathForCompare(canonical));
+    }
+    if (removedKeys.size === 0) return;
+
+    const activeResolved = this.activeWorkspaceCwd ? path.resolve(this.activeWorkspaceCwd) : "";
+    const activeKey = activeResolved ? normalizePathForCompare(activeResolved) : "";
+    const activeCanonicalKey = activeResolved
+      ? normalizePathForCompare(this.resolveCanonicalOrAbs(activeResolved))
+      : "";
+
+    for (const entry of [...this.projectAuthorizedRoots]) {
+      const key = normalizePathForCompare(entry);
+      const isDirectMatch = removedKeys.has(key);
+      // 同步吊销隶属于被移除项目目录内部的隔离 worktree 授权，但保留当前仍在使用中的工作区
+      const isNestedWorktree =
+        isInternalWorktreePath(entry) &&
+        removedResolvedList.some((removedRoot) => this.isInsideAuthorizedRoot(removedRoot, entry));
+      if ((isDirectMatch || isNestedWorktree) && key !== activeKey && key !== activeCanonicalKey) {
+        this.projectAuthorizedRoots.delete(entry);
+      }
+    }
+    for (const entry of [...this.registeredWorkspaceRoots]) {
+      if (removedKeys.has(normalizePathForCompare(entry))) {
+        this.registeredWorkspaceRoots.delete(entry);
+      }
+    }
+    for (let i = this.recentWorkspaces.length - 1; i >= 0; i -= 1) {
+      if (removedKeys.has(normalizePathForCompare(this.recentWorkspaces[i]))) {
+        this.recentWorkspaces.splice(i, 1);
+      }
+    }
+    this.rebuildAuthorizedWorkspaces();
+  }
+
+  private authorizeCoworkDirectoryIfExists(rawDir: string | undefined): void {
     const trimmed = typeof rawDir === "string" ? rawDir.trim() : "";
     if (!trimmed || trimmed.includes("\0")) return;
     const resolved = path.resolve(trimmed);
@@ -109,8 +215,8 @@ export class WorkspaceAuthManager {
     if (path.dirname(canonical) === canonical) return;
     try {
       if (!fs.existsSync(canonical) || !fs.statSync(canonical).isDirectory()) return;
-      this.authorizedWorkspaces.add(resolved);
-      this.authorizedWorkspaces.add(canonical);
+      this.coworkAuthorizedRoots.add(resolved);
+      this.coworkAuthorizedRoots.add(canonical);
     } catch (err) {
       console.warn(
         "[desktop-runtime] skipping unreadable cowork directory:",
@@ -120,28 +226,42 @@ export class WorkspaceAuthManager {
   }
 
   authorizeCoworkFoldersFromSettings(settings: DesktopSettings): void {
-    this.authorizeNonRootDirectoryIfExists(settings.cowork.artifactsDir);
+    // 每次设置更新重建 cowork 授权集合，确保用户移除的 trustedFolders 立即丧失授权
+    this.coworkAuthorizedRoots.clear();
+    this.authorizeCoworkDirectoryIfExists(settings.cowork.artifactsDir);
     for (const folder of settings.cowork.trustedFolders) {
-      this.authorizeNonRootDirectoryIfExists(folder);
+      this.authorizeCoworkDirectoryIfExists(folder);
     }
+    this.rebuildAuthorizedWorkspaces();
   }
 
   getAuthorizedWorkspaceRoots(): string[] {
     return [...this.authorizedWorkspaces];
   }
 
-  isAuthorizedPath(candidatePath: string): boolean {
-    const resolved = path.resolve(candidatePath);
+  private matchAuthorizedCanonical(candidatePath: string): { resolved: string; canonical: string } | null {
+    const raw = typeof candidatePath === "string" ? candidatePath.trim() : "";
+    if (!raw || raw.includes("\0")) return null;
+    const resolved = path.resolve(raw);
     const canonical = this.resolveCanonicalOrAbs(resolved);
+    if (isRootFilesystemPath(canonical) || path.dirname(canonical) === canonical) {
+      return null;
+    }
     for (const root of this.authorizedWorkspaces) {
-      if (
-        this.isInsideAuthorizedRoot(root, resolved) ||
-        this.isInsideAuthorizedRoot(root, canonical)
-      ) {
-        return true;
+      const rootCanonical = this.resolveCanonicalOrAbs(root);
+      if (isRootFilesystemPath(rootCanonical) || path.dirname(rootCanonical) === rootCanonical) {
+        continue;
+      }
+      // 仅基于 canonical 边界校验，杜绝字面路径 || canonical 导致工作区内 symlink 指向外部被放行
+      if (this.isInsideAuthorizedRoot(rootCanonical, canonical)) {
+        return { resolved, canonical };
       }
     }
-    return false;
+    return null;
+  }
+
+  isAuthorizedPath(candidatePath: string): boolean {
+    return this.matchAuthorizedCanonical(candidatePath) !== null;
   }
 
   assertAuthorizedWorkspace(cwd: string | undefined, label: string = "cwd"): string {
@@ -149,15 +269,12 @@ export class WorkspaceAuthManager {
     if (!raw) {
       throw new Error(`Missing workspace ${label}`);
     }
-    const resolved = path.resolve(raw);
-    const canonical = this.resolveCanonicalOrAbs(resolved);
-    for (const root of this.authorizedWorkspaces) {
-      if (
-        this.isInsideAuthorizedRoot(root, resolved) ||
-        this.isInsideAuthorizedRoot(root, canonical)
-      ) {
-        return resolved;
-      }
+    if (raw.includes("\0")) {
+      throw new Error(`Invalid workspace ${label}: NUL byte rejected`);
+    }
+    const matched = this.matchAuthorizedCanonical(raw);
+    if (matched) {
+      return matched.resolved;
     }
     throw new Error(
       `Unauthorized workspace ${label}: ${raw} (must belong to defaultCwd or an explicitly switched workspace)`
@@ -193,8 +310,12 @@ export class WorkspaceAuthManager {
     ) {
       return;
     }
-    const idx = this.recentWorkspaces.indexOf(resolved);
-    if (idx !== -1) this.recentWorkspaces.splice(idx, 1);
+    const targetKey = normalizePathForCompare(resolved);
+    for (let i = this.recentWorkspaces.length - 1; i >= 0; i -= 1) {
+      if (normalizePathForCompare(this.recentWorkspaces[i]) === targetKey) {
+        this.recentWorkspaces.splice(i, 1);
+      }
+    }
     this.recentWorkspaces.unshift(resolved);
     if (this.recentWorkspaces.length > 8) {
       this.recentWorkspaces.length = 8;

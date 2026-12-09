@@ -50,6 +50,7 @@ import {
   validateUrlWithProtocols
 } from "./shared.js";
 import { createDefaultVoiceSettings, sanitizeVoiceSettings } from "./voice.js";
+import { createDefaultTtsSettings, sanitizeTtsSettings } from "./tts.js";
 
 const VALID_THEMES = new Set<ThemePreference>(["system", "light", "dark"]);
 const VALID_BRAND_THEMES = new Set<BrandThemeId>(["obsidian", "celadon", "atelier"]);
@@ -218,6 +219,7 @@ export function createDefaultDesktopSettings(): DesktopSettings {
     shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS },
     browser: createDefaultBrowserSettings(),
     voice: createDefaultVoiceSettings(),
+    tts: createDefaultTtsSettings(),
     layoutPresets: createDefaultLayoutPresetsSettings()
   };
 }
@@ -495,6 +497,7 @@ function sanitizeSettingsWithBase(
     shortcuts: { ...base.shortcuts },
     browser: sanitizeBrowserSettings(raw?.browser, base.browser, strict),
     voice: sanitizeVoiceSettings(raw?.voice, base.voice, strict),
+    tts: sanitizeTtsSettings(raw?.tts, base.tts, strict),
     layoutPresets: sanitizeLayoutPresetsSettings(raw?.layoutPresets, base.layoutPresets, strict)
   };
   if (!raw) return out;

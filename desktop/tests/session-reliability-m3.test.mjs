@@ -667,8 +667,11 @@ test("D6: bridge-server emits agent.cursor_gap after WS backpressure drops frame
 
   const receivedFrames = [];
   const clientWs = new WebSocket(
-    `ws://127.0.0.1:${handle.port}/ws?token=${encodeURIComponent(handle.authToken)}`,
-    { origin: `http://127.0.0.1:${handle.port}` }
+    `ws://127.0.0.1:${handle.port}/ws`,
+    {
+      origin: `http://127.0.0.1:${handle.port}`,
+      headers: { "X-Equaxis-Token": handle.authToken }
+    }
   );
   await new Promise((resolve, reject) => {
     clientWs.once("open", resolve);

@@ -6,6 +6,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
 import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
+import { trustWorkspace } from "../../src/workspace-trust.mjs";
 
 const { AgentBridge, mapSessionMessagesToChat, sanitizePromptImages } = await loadMainModule("agent-bridge");
 const { writeConnectorPolicies } = await loadMainModule("desktop-extras");
@@ -314,9 +315,16 @@ test("EquaxisServices.harnessSnapshot aggregates persisted telemetry without cre
 });
 
 test("AgentBridge blocks unauthorized session paths and aligns commandsList & harness extensions with runtime profiles", async (t) => {
-  withIsolatedHome(t, "equaxis-ab-security-home-");
+  const { homeDir } = withIsolatedHome(t, "equaxis-ab-security-home-");
+  const prevEqxHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = homeDir;
+  t.after(() => {
+    if (prevEqxHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqxHome;
+  });
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ab-security-"));
   t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  trustWorkspace(tempDir);
 
   const outsideJsonl = path.join(tempDir, "stray-secret.jsonl");
   fs.writeFileSync(outsideJsonl, JSON.stringify({ type: "session", id: "stray", cwd: tempDir }) + "\n", "utf8");

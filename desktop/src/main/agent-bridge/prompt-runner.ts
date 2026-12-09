@@ -11,11 +11,14 @@ import type {
   SessionApprovalRuleItem
 } from "../../shared/protocol.js";
 import type { AgentBackendKind } from "../agent-backend.js";
+import { isVaultEncryptedProvider } from "../credential-vault.js";
 import { readDesktopSettings } from "../desktop-settings.js";
 import type { EquaxisServices } from "../equaxis-services.js";
-import { readDefaultMainModel } from "../model-config-service.js";
+import type { HubDaemonClient } from "../hub-daemon-client.js";
 import type { NativeClient } from "../native-client.js";
 import { validatePermissionModeChange } from "../permission-modes.js";
+import { collectAllowedVaultProviders, readDefaultMainModel } from "../project-model-guard.js";
+import { resolvePiAgentDir } from "../settings/shared.js";
 import { readUserProviderBaseUrls } from "./catalog-helpers.js";
 import {
   buildRuntimeSnapshotForCwd,
@@ -92,9 +95,14 @@ export async function setPermissionModeOperation(
         runtime.permissionModeSynced = synced;
         if (synced) {
           runtime.permissionMode = result.mode;
+        } else if (runtime.isRunning || runtime.inFlightPrompts > 0 || runtime.preparingPrompts > 0) {
+          runtime.pendingRestart = true;
         }
       } else {
         runtime.permissionModeSynced = false;
+        if (runtime.isRunning || runtime.inFlightPrompts > 0 || runtime.preparingPrompts > 0) {
+          runtime.pendingRestart = true;
+        }
       }
     }
   }
@@ -150,34 +158,7 @@ export async function agentSendOperation(
       ? validateSshHost(params.sshHost)
       : ctx.sessionSshHosts.get(params.sessionId);
 
-  const modeCheck = await ctx.setPermissionMode({
-    sessionId: params.sessionId,
-    cwd: params.cwd,
-    mode: params.permissionMode
-  });
-  if (!modeCheck.ok) {
-    throw new Error(modeCheck.reason ?? `Permission mode "${params.permissionMode}" is denied`);
-  }
-
-  if (params.backendKind) {
-    ctx.sessionBackendKinds.set(params.sessionId, params.backendKind);
-  }
-  const backendKind = params.backendKind ?? ctx.getSessionBackendKind(params.sessionId);
-
-  ctx.sessionExecutionEnvs.set(params.sessionId, executionEnv);
-  if (sshHost !== undefined || params.sshHost !== undefined) {
-    ctx.sessionSshHosts.set(params.sessionId, sshHost);
-  }
-
   const prevSessionModel = ctx.sessionModels.get(params.sessionId);
-  const prevSessionThinking = ctx.sessionThinkingLevels.get(params.sessionId);
-  if (params.model?.provider && params.model?.modelId) {
-    ctx.sessionModels.set(params.sessionId, params.model);
-  }
-  if (params.thinkingLevel) {
-    ctx.sessionThinkingLevels.set(params.sessionId, params.thinkingLevel);
-  }
-
   const {
     policySnapshot,
     projectOverrides,
@@ -203,16 +184,47 @@ export async function agentSendOperation(
     if (targetProvider) {
       const baseUrl = readUserProviderBaseUrls(ctx.piAgentHomeDir).get(targetProvider);
       if (!isLocalModelProvider({ provider: targetProvider, baseUrl })) {
-        if (prevSessionModel) ctx.sessionModels.set(params.sessionId, prevSessionModel);
-        else ctx.sessionModels.delete(params.sessionId);
-        if (prevSessionThinking) ctx.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
-        else ctx.sessionThinkingLevels.delete(params.sessionId);
         throw new Error(
           `[ERR_OFFLINE_PROFILE] Remote model provider "${targetProvider}" is blocked while system.networkProfile is 'offline'`
         );
       }
     }
   }
+
+  const modeCheck = await ctx.setPermissionMode({
+    sessionId: params.sessionId,
+    cwd: params.cwd,
+    mode: params.permissionMode
+  });
+  if (!modeCheck.ok) {
+    throw new Error(modeCheck.reason ?? `Permission mode "${params.permissionMode}" is denied`);
+  }
+
+  if (params.backendKind) {
+    ctx.sessionBackendKinds.set(params.sessionId, params.backendKind);
+  }
+  const backendKind = params.backendKind ?? ctx.getSessionBackendKind(params.sessionId);
+
+  ctx.sessionExecutionEnvs.set(params.sessionId, executionEnv);
+  if (sshHost !== undefined || params.sshHost !== undefined) {
+    ctx.sessionSshHosts.set(params.sessionId, sshHost);
+  }
+
+  const prevSessionThinking = ctx.sessionThinkingLevels.get(params.sessionId);
+  if (params.model?.provider && params.model?.modelId) {
+    ctx.sessionModels.set(params.sessionId, params.model);
+  }
+  if (params.thinkingLevel) {
+    ctx.sessionThinkingLevels.set(params.sessionId, params.thinkingLevel);
+  }
+
+  const allowedVaultProviders = collectAllowedVaultProviders({
+    cwd: params.cwd,
+    piAgentHomeDir: ctx.piAgentHomeDir,
+    sessionProvider: prevSessionModel?.provider,
+    requestedProvider: params.model?.provider,
+    fallbackProvider: desktopSettings.code.fallbackProvider
+  });
   const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
   let waitedForAbort = false;
   const prevRuntime = ctx.runtimes.get(params.sessionId) ?? null;
@@ -242,7 +254,8 @@ export async function agentSendOperation(
     runtimeConfigSignature,
     networkProfile: desktopSettings.system.networkProfile,
     model: params.model,
-    thinkingLevel: params.thinkingLevel
+    thinkingLevel: params.thinkingLevel,
+    allowedVaultProviders
   };
   let runtime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
   if (runtime.abortPromise) {
@@ -250,15 +263,52 @@ export async function agentSendOperation(
     await runtime.abortPromise.catch(() => {
       // catch-ok: 等待并发触发的 abort 收尾后再继续发送
     });
-  }
-  if (!runtime.backend.isAlive()) {
+    const latestRuntime = ctx.runtimes.get(params.sessionId);
+    if (latestRuntime && latestRuntime !== runtime && latestRuntime.backend.isAlive()) {
+      runtime = latestRuntime;
+    } else if (!runtime.backend.isAlive() || ctx.runtimes.get(params.sessionId) !== runtime) {
+      runtime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
+    }
+  } else if (!runtime.backend.isAlive()) {
     runtime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
   }
-  const reusedRuntime = prevRuntime !== null && runtime === prevRuntime;
 
-  if (reusedRuntime && params.model?.provider && params.model?.modelId) {
+  let reusedRuntime = prevRuntime !== null && runtime === prevRuntime;
+  let skipLiveSetModel = false;
+  if (
+    params.model?.provider &&
+    runtime.injectedVaultProviders &&
+    !runtime.injectedVaultProviders.has(params.model.provider)
+  ) {
+    const authJsonPath = path.join(resolvePiAgentDir(ctx.piAgentHomeDir), "auth.json");
+    if (isVaultEncryptedProvider(params.model.provider, authJsonPath)) {
+      if (!runtime.isRunning && runtime.inFlightPrompts === 0 && runtime.preparingPrompts === 0) {
+        runtime.pendingRestart = true;
+        runtime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
+        reusedRuntime = false;
+      } else {
+        skipLiveSetModel = true;
+        if (!runtime.pendingRestart) {
+          runtime.pendingRestart = true;
+          ctx.emit({
+            sessionId: params.sessionId,
+            type: "system_notice",
+            level: "info",
+            message: `Switched to vault-encrypted provider "${params.model.provider}" while turn is running; runtime will restart with updated credentials after the turn completes.`
+          });
+        }
+      }
+    }
+  }
+
+  if (!skipLiveSetModel && params.model?.provider && params.model?.modelId) {
     const targetLabel = `${params.model.provider}/${params.model.modelId}`;
-    if (runtime.currentModelLabel !== targetLabel) {
+    const needModelSync =
+      (reusedRuntime && runtime.currentModelLabel !== targetLabel) ||
+      (prevRuntime === null &&
+        runtime.currentModelLabel !== undefined &&
+        runtime.currentModelLabel !== targetLabel);
+    if (needModelSync) {
       if (!runtime.backend.setModel) {
         if (prevSessionModel) {
           ctx.sessionModels.set(params.sessionId, prevSessionModel);
@@ -295,9 +345,11 @@ export async function agentSendOperation(
     }
   }
   if (
-    reusedRuntime &&
     params.thinkingLevel &&
-    runtime.thinkingLevel !== params.thinkingLevel
+    ((reusedRuntime && runtime.thinkingLevel !== params.thinkingLevel) ||
+      (prevRuntime === null &&
+        runtime.thinkingLevel !== undefined &&
+        runtime.thinkingLevel !== params.thinkingLevel))
   ) {
     if (!runtime.backend.setThinkingLevel) {
       if (prevSessionThinking !== undefined) {
@@ -340,27 +392,33 @@ export async function agentSendOperation(
     }
   }
 
-  const outgoing = await composeAgentPromptMessage({
-    nativeClient: ctx.nativeClient,
-    cwd: params.cwd,
-    message: params.message,
-    permissionMode: modeCheck.mode,
-    reviewComments: params.reviewComments,
-    desktopSettings,
-    projectOverrides,
-    backendKind: runtime.backend.kind ?? backendKind
-  });
-
-  let streamingBehavior = waitedForAbort
-    ? params.streamingBehavior === "followUp"
-      ? "followUp"
-      : undefined
-    : params.streamingBehavior ?? (runtime.isRunning || runtime.inFlightPrompts > 0 ? "steer" : undefined);
-  const rpcImages = sanitizePromptImages(params.images);
+  // 在 composeAgentPromptMessage 异步拼装上下文前持有准备期租约，防止空闲扫表或并发配置变更在发包前误杀 runtime
+  runtime.preparingPrompts += 1;
+  runtime.lastActiveAtMs = coordinatorCtx.nowMs();
+  let preparingTarget: ManagedSessionRuntime | null = runtime;
   let activeRuntime = runtime;
-  activeRuntime.lastActiveAtMs = coordinatorCtx.nowMs();
-  activeRuntime.inFlightPrompts += 1;
+  let inFlightIncremented = false;
   try {
+    const outgoing = await composeAgentPromptMessage({
+      nativeClient: ctx.nativeClient,
+      cwd: params.cwd,
+      message: params.message,
+      permissionMode: modeCheck.mode,
+      reviewComments: params.reviewComments,
+      desktopSettings,
+      projectOverrides,
+      backendKind: runtime.backend.kind ?? backendKind
+    });
+
+    let streamingBehavior = waitedForAbort
+      ? params.streamingBehavior === "followUp"
+        ? "followUp"
+        : undefined
+      : params.streamingBehavior ?? (runtime.isRunning || runtime.inFlightPrompts > 0 ? "steer" : undefined);
+    const rpcImages = sanitizePromptImages(params.images);
+    activeRuntime.lastActiveAtMs = coordinatorCtx.nowMs();
+    activeRuntime.inFlightPrompts += 1;
+    inFlightIncremented = true;
     let result: { disposition?: string };
     try {
       result = await activeRuntime.backend.prompt({
@@ -372,18 +430,36 @@ export async function agentSendOperation(
       const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
       if (!streamingBehavior && /already processing|specify streamingBehavior/i.test(msg)) {
         streamingBehavior = "steer";
+        const prevRunning = activeRuntime.isRunning;
         activeRuntime.isRunning = true;
-        result = await activeRuntime.backend.prompt({
-          message: outgoing,
-          images: rpcImages.length > 0 ? rpcImages : undefined,
-          streamingBehavior
-        });
+        try {
+          result = await activeRuntime.backend.prompt({
+            message: outgoing,
+            images: rpcImages.length > 0 ? rpcImages : undefined,
+            streamingBehavior
+          });
+        } catch (retryErr) {
+          if (activeRuntime.inFlightPrompts <= 1) {
+            activeRuntime.isRunning = prevRunning;
+          }
+          throw retryErr;
+        }
       } else if (!activeRuntime.backend.isAlive()) {
         // 若插队打断超时回收了卡死子进程，透明重建运行态并重发一次
-        activeRuntime.inFlightPrompts = Math.max(0, activeRuntime.inFlightPrompts - 1);
+        if (inFlightIncremented) {
+          activeRuntime.inFlightPrompts = Math.max(0, activeRuntime.inFlightPrompts - 1);
+          inFlightIncremented = false;
+        }
+        if (preparingTarget) {
+          preparingTarget.preparingPrompts = Math.max(0, preparingTarget.preparingPrompts - 1);
+          preparingTarget = null;
+        }
         activeRuntime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
+        activeRuntime.preparingPrompts += 1;
+        preparingTarget = activeRuntime;
         activeRuntime.lastActiveAtMs = coordinatorCtx.nowMs();
         activeRuntime.inFlightPrompts += 1;
+        inFlightIncremented = true;
         streamingBehavior = undefined;
         result = await activeRuntime.backend.prompt({
           message: outgoing,
@@ -399,11 +475,17 @@ export async function agentSendOperation(
     };
   } finally {
     activeRuntime.lastActiveAtMs = coordinatorCtx.nowMs();
-    activeRuntime.inFlightPrompts = Math.max(0, activeRuntime.inFlightPrompts - 1);
+    if (preparingTarget) {
+      preparingTarget.preparingPrompts = Math.max(0, preparingTarget.preparingPrompts - 1);
+    }
+    if (inFlightIncremented) {
+      activeRuntime.inFlightPrompts = Math.max(0, activeRuntime.inFlightPrompts - 1);
+    }
     if (
       activeRuntime.pendingRestart &&
       !activeRuntime.isRunning &&
-      activeRuntime.inFlightPrompts === 0
+      activeRuntime.inFlightPrompts === 0 &&
+      activeRuntime.preparingPrompts === 0
     ) {
       schedulePendingRestartTeardown(coordinatorCtx, activeRuntime);
     }
@@ -420,8 +502,9 @@ export function getPendingApprovalsOperation(
   for (const runtime of runtimes.values()) {
     if (resolvedFilter && !isSameFsPath(runtime.cwd, resolvedFilter)) continue;
     for (const item of runtime.backend.getPendingApprovals?.() ?? []) {
-      if (seen.has(item.id)) continue;
-      seen.add(item.id);
+      const compositeKey = `${runtime.sessionId}::${item.id}`;
+      if (seen.has(compositeKey)) continue;
+      seen.add(compositeKey);
       items.push(item.sessionId ? item : { ...item, sessionId: runtime.sessionId });
     }
   }
@@ -452,6 +535,39 @@ export function listSessionApprovalRulesOperation(
   return rules;
 }
 
+export async function listSessionApprovalRulesAsyncOperation(
+  ctx: {
+    runtimes: Map<string, ManagedSessionRuntime>;
+    resolveManagedHubConfig: () => { enabled: boolean; detachOnQuit: boolean };
+    hasHubClient: () => boolean;
+    getOrCreateHubClient: () => HubDaemonClient;
+  },
+  sessionId?: string,
+  cwd?: string
+): Promise<SessionApprovalRuleItem[]> {
+  const rules = listSessionApprovalRulesOperation(ctx.runtimes, sessionId, cwd);
+  const seen = new Set(rules.map((r) => `${r.sessionId ?? ""}::${r.id}`));
+  const hubCfg = ctx.resolveManagedHubConfig();
+  if (hubCfg.enabled || ctx.hasHubClient()) {
+    try {
+      const client = ctx.getOrCreateHubClient();
+      if (ctx.hasHubClient() || (await client.isRunning())) {
+        const remoteRules = await client.listApprovalRules({ sessionId, cwd });
+        for (const r of remoteRules) {
+          const key = `${r.sessionId ?? ""}::${r.id}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            rules.push(r);
+          }
+        }
+      }
+    } catch {
+      // catch-ok: Hub 未运行时仅返回本地活跃 runtime 的规则列表
+    }
+  }
+  return rules;
+}
+
 export async function revokeSessionApprovalRuleOperation(
   runtimes: Map<string, ManagedSessionRuntime>,
   params: {
@@ -459,6 +575,11 @@ export async function revokeSessionApprovalRuleOperation(
     cwd?: string;
     id?: string;
     signature?: string;
+  },
+  hubCtx?: {
+    resolveManagedHubConfig: () => { enabled: boolean; detachOnQuit: boolean };
+    hasHubClient: () => boolean;
+    getOrCreateHubClient: () => HubDaemonClient;
   }
 ): Promise<{ ok: boolean; removed: number; rules: SessionApprovalRuleItem[] }> {
   const cleanSessionId =
@@ -476,15 +597,47 @@ export async function revokeSessionApprovalRuleOperation(
     : [...runtimes.values()];
 
   let removed = 0;
+  let revokedViaHubBackend = false;
   for (const runtime of targets) {
     if (resolvedFilter && !isSameFsPath(runtime.cwd, resolvedFilter)) continue;
     if (typeof runtime.backend.revokeSessionApprovalRule === "function") {
-      removed += Number(await runtime.backend.revokeSessionApprovalRule(targetKey)) || 0;
+      const count = Number(await runtime.backend.revokeSessionApprovalRule(targetKey)) || 0;
+      removed += count;
+      if (runtime.backendKind === "hub") revokedViaHubBackend = true;
     }
   }
+
+  if (hubCtx && !revokedViaHubBackend) {
+    const hubCfg = hubCtx.resolveManagedHubConfig();
+    if (hubCfg.enabled || hubCtx.hasHubClient()) {
+      try {
+        const client = hubCtx.getOrCreateHubClient();
+        if (hubCtx.hasHubClient() || (await client.isRunning())) {
+          const remote = await client.revokeApprovalRule({
+            ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+            ...(resolvedFilter ? { cwd: resolvedFilter } : {}),
+            ...(params.id ? { id: params.id } : {}),
+            ...(params.signature ? { signature: params.signature } : {}),
+            ...(targetKey ? { idOrSignature: targetKey } : {})
+          });
+          removed += Number(remote.removed ?? 0);
+        }
+      } catch {
+        // catch-ok: 远端 Hub 未运行或会话未匹配时忽略
+      }
+    }
+  }
+
+  const remainingRules = hubCtx
+    ? await listSessionApprovalRulesAsyncOperation(
+        { runtimes, ...hubCtx },
+        cleanSessionId || undefined,
+        params.cwd
+      )
+    : listSessionApprovalRulesOperation(runtimes, cleanSessionId || undefined, params.cwd);
   return {
     ok: true,
     removed,
-    rules: listSessionApprovalRulesOperation(runtimes, cleanSessionId || undefined, params.cwd)
+    rules: remainingRules
   };
 }

@@ -9,7 +9,6 @@ import type {
 import { isSameFsPath } from "../../shared/path-utils.js";
 import {
   extractProjectionMessagesWithEntryId,
-  mapSessionMessagesToChat,
   type SessionProjectionWithEntries
 } from "./message-mapper.js";
 import {

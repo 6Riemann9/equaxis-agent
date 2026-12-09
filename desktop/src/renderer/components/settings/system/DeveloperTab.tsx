@@ -276,12 +276,12 @@ export const DeveloperTab: React.FC = () => {
             onSubmit={(e) => void handleAddServer(e)}
             className="space-y-3 rounded-xl border border-[var(--accent-primary)]/40 bg-[var(--bg-elevated)] p-4"
           >
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 @[560px]:grid-cols-2">
               <input
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 placeholder={t("dev.serverNamePlaceholder")}
-                className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                className="h-8 w-full min-w-0 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
               />
               <SegmentedControl<"stdio" | "http">
                 value={newTransport}
@@ -294,18 +294,18 @@ export const DeveloperTab: React.FC = () => {
             </div>
 
             {newTransport === "stdio" ? (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 @[560px]:grid-cols-2">
                 <input
                   value={newCommand}
                   onChange={(e) => setNewCommand(e.target.value)}
                   placeholder="Command (e.g. npx)"
-                  className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                  className="h-8 w-full min-w-0 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                 />
                 <input
                   value={newArgs}
                   onChange={(e) => setNewArgs(e.target.value)}
                   placeholder="Args (space separated)"
-                  className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                  className="h-8 w-full min-w-0 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
                 />
               </div>
             ) : (
@@ -432,7 +432,7 @@ export const DeveloperTab: React.FC = () => {
                       : `${srv.command ?? ""} ${(srv.args ?? []).join(" ")}`.trim()}
                   </div>
                 </div>
-                <span className="font-mono text-[11px] text-[var(--text-muted)]">read-only</span>
+                <span className="shrink-0 font-mono text-[11px] text-[var(--text-muted)]">read-only</span>
               </div>
             ))}
           </div>
@@ -440,8 +440,8 @@ export const DeveloperTab: React.FC = () => {
 
         {editingJsonOpen && (
           <div className="space-y-2.5 rounded-xl border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)] p-3.5">
-            <div className="flex items-center justify-between text-[12px]">
-              <span className="font-mono text-[var(--text-secondary)]">
+            <div className="flex items-center justify-between gap-2 text-[12px]">
+              <span className="min-w-0 truncate font-mono text-[var(--text-secondary)]">
                 {mcpData?.userConfigPath ?? "~/.equaxis/mcp-servers.json"}
               </span>
               <button
@@ -449,7 +449,7 @@ export const DeveloperTab: React.FC = () => {
                 title={t("dev.closeJsonEditor")}
                 aria-label={t("dev.closeJsonEditor")}
                 onClick={() => setEditingJsonOpen(false)}
-                className="text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                className="shrink-0 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
               >
                 <X className="h-4 w-4" />
               </button>

@@ -115,6 +115,8 @@ export interface ManagedSessionRuntime {
   pendingRestart?: boolean;
   abortPromise?: Promise<void> | null;
   inFlightPrompts: number;
+  preparingPrompts: number;
+  injectedVaultProviders?: Set<string>;
   currentModelLabel?: string;
   thinkingLevel?: string;
   /** 最近一次活跃（构建、事件回流、发送消息或读取会话）时间戳 */

@@ -82,7 +82,10 @@ export function createContainerSession({
       if (allowHostGateway) {
         args.push("--add-host=host.docker.internal:host-gateway");
       }
-      const proxyEnv = buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, { containerHost: true });
+      const proxyEnv = buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
+        containerHost: true,
+        allowLoopback: spec.network === "loopback"
+      });
       for (const [k, v] of Object.entries(proxyEnv)) {
         args.push("-e", `${k}=${v}`);
       }
@@ -145,7 +148,13 @@ export function createContainerSession({
       Object.assign(cleanEnv, env);
     }
     if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
-      Object.assign(cleanEnv, buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, { containerHost: true }));
+      Object.assign(
+        cleanEnv,
+        buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
+          containerHost: true,
+          allowLoopback: spec.network === "loopback"
+        })
+      );
     }
 
     const execRunId = `eqx_${Date.now().toString(36)}_${Math.random().toString(16).slice(2, 8)}`;

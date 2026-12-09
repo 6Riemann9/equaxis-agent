@@ -15,12 +15,12 @@ export const SettingSection: React.FC<{
 }> = ({ title, description, action, children }) => (
   <section className="space-y-2.5">
     <div className="flex flex-wrap items-end justify-between gap-2 px-0.5">
-      <div>
+      <div className="min-w-0 flex-1">
         <h3 className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
           {title}
         </h3>
         {description && (
-          <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+          <p className="mt-0.5 break-words text-[12px] leading-relaxed text-[var(--text-secondary)]">
             {description}
           </p>
         )}
@@ -49,15 +49,15 @@ export const SettingRow: React.FC<{
     <div className="flex min-w-0 flex-1 items-start gap-2.5">
       {icon && <span className="mt-0.5 shrink-0 text-[var(--text-secondary)]">{icon}</span>}
       <div className="min-w-0 flex-1">
-        <div className="text-[13px] font-medium text-[var(--text-primary)]">{title}</div>
+        <div className="break-words text-[13px] font-medium text-[var(--text-primary)]">{title}</div>
         {description && (
-          <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+          <div className="mt-0.5 break-words text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
             {description}
           </div>
         )}
       </div>
     </div>
-    <div className="flex shrink-0 items-center gap-2 self-end sm:self-center">{control}</div>
+    <div className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center justify-end gap-2 self-end sm:max-w-[68%] sm:self-center">{control}</div>
   </div>
 );
 
@@ -122,7 +122,7 @@ export function SegmentedControl<T extends string>({
   return (
     <div
       ref={containerRef}
-      className="relative inline-flex rounded-lg bg-[var(--bg-input)]/95 p-[3px] ring-1 ring-inset ring-[var(--border-subtle)]/75"
+      className="relative inline-flex max-w-full overflow-x-auto rounded-lg bg-[var(--bg-input)]/95 p-[3px] ring-1 ring-inset ring-[var(--border-subtle)]/75"
     >
       <div
         ref={pillRef}
@@ -139,7 +139,7 @@ export function SegmentedControl<T extends string>({
             disabled={disabled}
             title={opt.title}
             onClick={() => onChange(opt.value)}
-            className={`relative z-10 inline-flex items-center justify-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors active:scale-[0.97] disabled:opacity-50 ${
+            className={`relative z-10 inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors active:scale-[0.97] disabled:opacity-50 ${
               active
                 ? "font-semibold text-[var(--text-primary)]"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"

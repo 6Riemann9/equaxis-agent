@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import { loadMainModule, repoRoot } from "./load-main.mjs";
+import { trustWorkspace } from "../../src/workspace-trust.mjs";
 
 async function loadDesktopTsModule(t, relPath) {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-desktop-mod-"));
@@ -66,9 +67,16 @@ test("desktop extensions scope & config-signature & UI 去档位化", async (t) 
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
   const wsDir = path.join(tmpDir, "workspace");
+  const prevEqxHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(tmpDir, "home");
+  t.after(() => {
+    if (prevEqxHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqxHome;
+  });
   const globalCfg = path.join(tmpDir, ".equaxis", "config.json");
   const projectCfg = path.join(wsDir, ".pi", "equaxis.json");
   fs.mkdirSync(path.dirname(projectCfg), { recursive: true });
+  trustWorkspace(wsDir);
   fs.writeFileSync(
     projectCfg,
     JSON.stringify({

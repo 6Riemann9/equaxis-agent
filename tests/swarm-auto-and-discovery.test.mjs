@@ -363,3 +363,24 @@ test("B1: createSwarmClient 自动发现同项目 .hub-cli-* Hub 且 roster/boar
   assert.equal(readerRoster.listWorkers().length, 1, "readerRoster 必须热重载磁盘新增 worker");
   assert.equal(readerBoard.readBoard().messages.length, 1, "readerBoard 必须热重载磁盘新增消息");
 });
+
+test("B-P1-9: createBoardStore.collectUnread 跨越超限噪声消息仍能捕获新 @mention", (t) => {
+  const project = makeTempDir(t, "equaxis-board-unread-starve-");
+  const board = createBoardStore({ projectRoot: project, swarmId: "noise-test" });
+
+  // 先发送 240 条（超过 MAX_BOARD_LIMIT = 200）仅面向其他成员的噪声消息
+  for (let i = 0; i < 240; i += 1) {
+    board.appendMessage({ agent: "coordinator", kind: "chat", text: `@other-worker noise #${i}` });
+  }
+  const targetMsg = board.appendMessage({
+    agent: "coordinator",
+    kind: "chat",
+    text: "@scout-target wake up after 240 noise posts"
+  });
+
+  const unread = board.collectUnread({ agent: "scout-target", since: 0, mentionsOnly: true });
+  assert.equal(unread.head, targetMsg.seq);
+  assert.equal(unread.matched.length, 1);
+  assert.equal(unread.matched[0].seq, targetMsg.seq);
+  assert.match(unread.matched[0].text, /wake up after 240 noise posts/);
+});

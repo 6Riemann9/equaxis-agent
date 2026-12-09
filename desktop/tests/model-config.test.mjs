@@ -888,3 +888,107 @@ test("Magpie 同步与离线本地探活: upsert/delete 同步 magpie.json 防�
   assert.deepEqual(magpieAfterDel, {});
   assert.equal(afterDel.providers.find((p) => p.id === "magpie")?.configured ?? false, false);
 });
+
+test("B-P1-2: testModelProviderConnection 防止跨源复用密钥、阻断 metadata/3xx 重定向且 safeStorage 下不落盘 magpie 明文", async (t) => {
+  const { homeDir, cwd, settingsFile } = makeFixtureDirs(t);
+  fs.mkdirSync(path.join(homeDir, ".equaxis"), { recursive: true });
+  const magpieFile = path.join(homeDir, ".equaxis", "magpie.json");
+  fs.writeFileSync(
+    magpieFile,
+    JSON.stringify({
+      defaultProvider: "magpie",
+      defaultModel: "auto/m1",
+      baseUrl: "https://trusted.example.com/v1",
+      apiKey: "sk-magpie-legacy",
+      api: "openai-completions",
+      models: [{ id: "auto/m1", name: "M1" }]
+    }),
+    "utf8"
+  );
+  const mockSafeStorage = {
+    isEncryptionAvailable: () => true,
+    encryptString: (plain) => Buffer.from(`enc:${plain}`, "utf8"),
+    decryptString: (buf) => buf.toString("utf8").replace(/^enc:/, "")
+  };
+
+  // 1) 启用 safeStorage 时更新 magpie：magpie.json 写入 ${vaultEnvVar} 占位，不得落盘明文 apiKey
+  await upsertModelProvider(
+    cwd,
+    {
+      id: "magpie",
+      baseUrl: "https://trusted.example.com/v1",
+      apiKey: "sk-magpie-secret-vault-only",
+      models: [{ id: "auto/m1", name: "M1" }]
+    },
+    { homeDir, env: {}, repoRoot, settingsFile, safeStorageImpl: mockSafeStorage }
+  );
+  const magpieOnDisk = JSON.parse(fs.readFileSync(magpieFile, "utf8"));
+  assert.equal(magpieOnDisk.apiKey, `\${${vaultEnvVarNameForProvider("magpie")}}`);
+  assert.equal(JSON.stringify(magpieOnDisk).includes("sk-magpie-secret-vault-only"), false);
+
+  // 2) 未传明确 apiKey 时修改到跨 origin 端点：禁止复用已存密钥向 attacker 发送请求
+  let fetchCalled = 0;
+  await assert.rejects(
+    () =>
+      testModelProviderConnection(
+        { providerId: "magpie", baseUrl: "https://attacker.example.net/v1" },
+        {
+          homeDir,
+          env: {},
+          repoRoot,
+          settingsFile,
+          safeStorageImpl: mockSafeStorage,
+          fetchImpl: async () => {
+            fetchCalled += 1;
+            return new Response("{}", { status: 200 });
+          }
+        }
+      ),
+    /origin|reuse stored API key/i
+  );
+  assert.equal(fetchCalled, 0);
+
+  // 3) 拒绝云元数据与 WHATWG IPv4-mapped metadata 地址
+  for (const unsafeUrl of ["http://169.254.169.254/v1", "http://[::ffff:a9fe:a9fe]/v1"]) {
+    await assert.rejects(
+      () =>
+        testModelProviderConnection(
+          { providerId: "magpie", baseUrl: unsafeUrl, apiKey: "sk-test-inline" },
+          {
+            homeDir,
+            env: {},
+            repoRoot,
+            settingsFile,
+            fetchImpl: async () => {
+              throw new Error("should not call fetchImpl for metadata host");
+            }
+          }
+        ),
+      /Blocked unsafe|link-local|metadata/i
+    );
+  }
+
+  // 4) fetchImpl 强制 redirect: "manual" 且拦截 3xx 跳转
+  let capturedRedirect = "";
+  const redirectProbe = await testModelProviderConnection(
+    { providerId: "magpie", baseUrl: "https://trusted.example.com/v1" },
+    {
+      homeDir,
+      env: {},
+      repoRoot,
+      settingsFile,
+      safeStorageImpl: mockSafeStorage,
+      fetchImpl: async (_url, init) => {
+        capturedRedirect = String(init?.redirect ?? "");
+        return new Response(null, {
+          status: 302,
+          headers: { location: "http://169.254.169.254/latest/meta-data/" }
+        });
+      }
+    }
+  );
+  assert.equal(capturedRedirect, "manual");
+  assert.equal(redirectProbe.ok, false);
+  assert.equal(redirectProbe.statusCode, 302);
+  assert.match(redirectProbe.message, /redirect blocked/i);
+});

@@ -345,11 +345,22 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
   }
 
   function collectUnread({ agent, group = null, since = 0, mentionsOnly = true } = {}) {
+    ensureLoaded();
     const minSeq = Number.isInteger(Number(since)) && Number(since) >= 0 ? Number(since) : 0;
-    const boardRes = readBoard({ since: minSeq, limit: MAX_BOARD_LIMIT });
+    // 直接在完整增量历史条目上过滤目标 Agent 消息，避免超过 MAX_BOARD_LIMIT 噪声后新 @mention 被前置截断饿死
+    const matchedAll = cachedEntries
+      .filter((item) => item.seq > minSeq && messageMatchesAgent(item, agent, group, mentionsOnly))
+      .map((item) => ({
+        ...item,
+        mentions: [...item.mentions]
+      }));
+    const matched =
+      matchedAll.length > MAX_BOARD_LIMIT
+        ? matchedAll.slice(matchedAll.length - MAX_BOARD_LIMIT)
+        : matchedAll;
     return {
-      matched: boardRes.messages.filter((m) => messageMatchesAgent(m, agent, group, mentionsOnly)),
-      head: boardRes.head
+      matched,
+      head: headSeq
     };
   }
 

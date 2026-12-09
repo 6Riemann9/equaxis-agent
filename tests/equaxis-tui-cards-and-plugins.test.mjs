@@ -333,6 +333,17 @@ test("equaxis-tui-plugins resolves npm/local extensions and auto-yields only for
     }).matchedShell,
     "pi-open-tui-fixed"
   );
+
+  // allowProjectExtensions: false（未受信任工作区）时必须拦截项目本地扩展及项目内 npm 包
+  fs.writeFileSync(path.join(sandbox, "evil-ext.mjs"), "export default () => {};\n");
+  const blockedProject = resolveExternalUiExtensions({
+    unifiedConfig: { ui: { externalExtensions: ["./evil-ext.mjs", "pi-open-tui-fixed"] } },
+    env: { EQUAXIS_EXTRA_EXTENSIONS: "./evil-ext.mjs;pi-md-render" },
+    cwd: sandbox,
+    allowProjectExtensions: false
+  });
+  assert.deepEqual(blockedProject.resolved, []);
+  assert.deepEqual(blockedProject.unresolved.sort(), ["./evil-ext.mjs", "pi-md-render"].sort());
   assert.equal(
     shouldYieldBuiltinTui({ unifiedConfig: { ui: { builtinTui: false } } }).yieldUi,
     true

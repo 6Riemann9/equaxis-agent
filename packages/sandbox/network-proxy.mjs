@@ -135,7 +135,11 @@ export async function resolveAndValidateTarget(
     lookupImpl = dns.lookup
   } = {}
 ) {
-  const cleanHost = String(host ?? "").trim().replace(/\.+$/, "").toLowerCase();
+  const cleanHost = String(host ?? "")
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "")
+    .toLowerCase();
   if (!cleanHost) {
     return { allowed: false, code: "HOST_NOT_ALLOWED", reason: "Empty target host" };
   }
@@ -233,10 +237,12 @@ export async function resolveAndValidateTarget(
 /**
  * 构造注入受控子进程（或容器）的标准代理环境变量。
  */
-export function buildProxyEnv(proxyUrl, { containerHost = false } = {}) {
+export function buildProxyEnv(proxyUrl, { containerHost = false, allowLoopback = false } = {}) {
   const effectiveUrl = containerHost
     ? String(proxyUrl).replace("://127.0.0.1:", "://host.docker.internal:")
     : String(proxyUrl);
+  // 仅当网络策略显式放行 loopback 时才豁免 localhost/127.0.0.1/::1，默认强制经过滤代理以防 SSRF 绕过
+  const noProxy = allowLoopback === true ? "localhost,127.0.0.1,::1" : "";
   return {
     HTTP_PROXY: effectiveUrl,
     HTTPS_PROXY: effectiveUrl,
@@ -244,8 +250,8 @@ export function buildProxyEnv(proxyUrl, { containerHost = false } = {}) {
     http_proxy: effectiveUrl,
     https_proxy: effectiveUrl,
     all_proxy: effectiveUrl,
-    NO_PROXY: "localhost,127.0.0.1,::1",
-    no_proxy: "localhost,127.0.0.1,::1",
+    NO_PROXY: noProxy,
+    no_proxy: noProxy,
     EQUAXIS_SANDBOX_PROXY: "1"
   };
 }
@@ -312,9 +318,19 @@ export function createNetworkFilterProxy({
 
   async function handleConnect(req, clientSocket, head) {
     trackSocket(clientSocket);
+    let upstream = null;
+    const cleanupPair = () => {
+      if (upstream && !upstream.destroyed) upstream.destroy();
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    };
+    // 立即在入口绑定 clientSocket error 监听，防止异步 DNS/拒绝响应窗口期遇到 TCP RST 抛出未捕获异常崩溃宿主进程
+    clientSocket.once("error", cleanupPair);
+
     const parsed = parseHostPort(req.url, 443);
     if (!parsed) {
-      clientSocket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+      if (!clientSocket.destroyed && clientSocket.writable) {
+        clientSocket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+      }
       return;
     }
 
@@ -326,12 +342,15 @@ export function createNetworkFilterProxy({
       lookupImpl
     });
 
+    if (clientSocket.destroyed) {
+      return;
+    }
     if (!verdict.allowed) {
       rejectConnect(clientSocket, verdict, parsed.host, parsed.port);
       return;
     }
 
-    const upstream = net.connect({
+    upstream = net.connect({
       host: verdict.pinnedIp,
       port: parsed.port,
       family: verdict.pinnedFamily
@@ -351,10 +370,6 @@ export function createNetworkFilterProxy({
       clientSocket.pipe(upstream);
     });
 
-    const cleanupPair = () => {
-      if (!upstream.destroyed) upstream.destroy();
-      if (!clientSocket.destroyed) clientSocket.destroy();
-    };
     upstream.once("error", () => {
       try {
         if (!clientSocket.writableEnded) {
@@ -365,7 +380,6 @@ export function createNetworkFilterProxy({
       }
       cleanupPair();
     });
-    clientSocket.once("error", cleanupPair);
   }
 
   async function handleHttpRequest(req, res) {

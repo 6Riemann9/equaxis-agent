@@ -88,10 +88,13 @@ export async function approvalsResolveOperation(
     params.decision,
     params.responseValue
   );
-  const rememberedRule =
+  const allRules =
     params.decision === "approve_session"
-      ? ctx.agentBridge.listSessionApprovalRules(params.sessionId, cwd).at(-1)
-      : undefined;
+      ? typeof ctx.agentBridge.listSessionApprovalRulesAsync === "function"
+        ? await ctx.agentBridge.listSessionApprovalRulesAsync(params.sessionId, cwd)
+        : ctx.agentBridge.listSessionApprovalRules(params.sessionId, cwd)
+      : [];
+  const rememberedRule = allRules.at(-1);
   return { ok: res.ok, ...(rememberedRule ? { rememberedRule } : {}) };
 }
 

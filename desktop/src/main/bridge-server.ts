@@ -8,8 +8,7 @@ import { COWORK_ENABLED } from "../shared/protocol.js";
 import { handleBridgeApiRequest } from "./bridge-server/api-routes.js";
 import {
   DEFAULT_PORT,
-  VITE_DEV_PORT,
-  extractRequestToken,
+  extractWsUpgradeToken,
   isLoopbackHostHeader,
   isLoopbackOriginAllowed,
   sendJson,
@@ -17,10 +16,14 @@ import {
   timingSafeTokenEqual,
   validateLoopbackRequestHeaders
 } from "./bridge-server/http-security.js";
+import {
+  createMcpSandboxStore,
+  MCP_SANDBOX_MAX_DOCS
+} from "./mcp-sandbox-protocol.js";
 import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
 import { resolveDesktopRoot } from "./paths.js";
 
-export { isLoopbackHostHeader, isLoopbackOriginAllowed, validateLoopbackRequestHeaders };
+export { isLoopbackHostHeader, isLoopbackOriginAllowed, serveStaticRenderer, validateLoopbackRequestHeaders };
 
 const MAX_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
 const HARD_CLOSE_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
@@ -32,6 +35,8 @@ export interface DesktopBridgeServerOptions extends DesktopRuntimeOptions {
   ownsRuntime?: boolean;
   rendererDistDir?: string;
   authToken?: string;
+  allowDevOrigin?: boolean;
+  allowQueryToken?: boolean;
 }
 
 export interface DesktopBridgeServerHandle {
@@ -80,14 +85,24 @@ export async function startDesktopBridgeServer(
     process.env.EQUAXIS_DESKTOP_TOKEN?.trim() ||
     crypto.randomBytes(24).toString("hex");
 
-  const wss = new WebSocketServer({ noServer: true });
+  const allowDevOrigin =
+    options.allowDevOrigin ??
+    (process.env.EQUAXIS_ALLOW_DEV_ORIGIN === "1" || Boolean(process.env.EQUAXIS_DEV_URL));
+  const allowQueryToken = options.allowQueryToken ?? false;
+
+  const wss = new WebSocketServer({
+    noServer: true,
+    // 客户端在 Sec-WebSocket-Protocol 中携带 equaxis.auth.<b64url> 时仅回显 equaxis.v1，绝不回显令牌
+    handleProtocols: (protocols) => (protocols.has("equaxis.v1") ? "equaxis.v1" : false)
+  });
+  const mcpSandboxStore = createMcpSandboxStore(MCP_SANDBOX_MAX_DOCS);
   const clients = new Set<WebSocket>();
   const gapSockets = new Map<WebSocket, { droppedLastCursor?: number }>();
 
   const getAllowedOriginPorts = (): number[] => {
     const addr = server.address();
     const activePort = addr && typeof addr === "object" ? addr.port : requestedPort;
-    return [activePort, DEFAULT_PORT, VITE_DEV_PORT];
+    return [activePort, DEFAULT_PORT];
   };
 
   const sendRawFrameToSocket = (
@@ -244,14 +259,21 @@ export async function startDesktopBridgeServer(
 
   const server = http.createServer(async (req, res) => {
     const security = validateLoopbackRequestHeaders(req.headers, {
-      allowedPorts: getAllowedOriginPorts()
+      allowedPorts: getAllowedOriginPorts(),
+      allowDevOrigin
     });
     if (!security.ok) {
       sendJson(res, 403, { ok: false, error: security.reason });
       return;
     }
 
-    const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+    } catch {
+      sendJson(res, 400, { ok: false, error: "Bad request URL" });
+      return;
+    }
     const pathname = reqUrl.pathname;
     const cwdParam = reqUrl.searchParams.get("cwd") || runtime.defaultCwd;
     const rootParam = reqUrl.searchParams.get("root") || cwdParam;
@@ -267,12 +289,15 @@ export async function startDesktopBridgeServer(
         runtime,
         server,
         requestedPort,
-        authToken
+        authToken,
+        mcpSandboxStore
       });
       if (handledApi) return;
 
       if (req.method === "GET" || req.method === "HEAD") {
-        serveStaticRenderer(rendererDistDir, pathname, authToken, res);
+        const addr = server.address();
+        const activePort = addr && typeof addr === "object" ? addr.port : requestedPort;
+        serveStaticRenderer(rendererDistDir, pathname, authToken, res, { port: activePort });
         return;
       }
 
@@ -288,7 +313,8 @@ export async function startDesktopBridgeServer(
 
   server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const security = validateLoopbackRequestHeaders(req.headers, {
-      allowedPorts: getAllowedOriginPorts()
+      allowedPorts: getAllowedOriginPorts(),
+      allowDevOrigin
     });
     if (!security.ok) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
@@ -296,14 +322,24 @@ export async function startDesktopBridgeServer(
       return;
     }
 
-    const reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+    let reqUrl: URL;
+    try {
+      reqUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "127.0.0.1"}`);
+    } catch {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
     if (reqUrl.pathname !== "/ws") {
       socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
 
-    const suppliedToken = extractRequestToken(req, reqUrl.searchParams.get("token"));
+    const suppliedToken = extractWsUpgradeToken(req, {
+      queryToken: reqUrl.searchParams.get("token"),
+      allowQueryToken
+    });
     if (!timingSafeTokenEqual(suppliedToken, authToken)) {
       socket.write("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
       socket.destroy();
@@ -384,8 +420,17 @@ if (isExecutedAsEntry()) {
     cwdArgIdx !== -1 && process.argv[cwdArgIdx + 1]
       ? process.argv[cwdArgIdx + 1]
       : undefined;
+  const allowDevOrigin =
+    process.argv.includes("--allow-dev-origin") ||
+    process.env.EQUAXIS_ALLOW_DEV_ORIGIN === "1" ||
+    Boolean(process.env.EQUAXIS_DEV_URL);
 
-  startDesktopBridgeServer({ port, defaultCwd, autoStartCompanionWorker: COWORK_ENABLED })
+  startDesktopBridgeServer({
+    port,
+    defaultCwd,
+    allowDevOrigin,
+    autoStartCompanionWorker: COWORK_ENABLED
+  })
     .then((handle) => {
       process.stdout.write(`Equaxis Desktop Bridge listening on ${handle.url}\n`);
       const shutdown = () => {

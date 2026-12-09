@@ -159,7 +159,11 @@ function normalizeSlashPathLower(targetPath: string): string {
  * 判断路径是否位于内部 Worktree 隔离目录（不得注册为侧边栏顶层项目）。
  */
 export function isInternalWorktreePath(targetPath: string): boolean {
-  const normalized = normalizeSlashPathLower(targetPath);
+  const raw = typeof targetPath === "string" ? targetPath.trim() : "";
+  if (!raw || raw.includes("\0")) return false;
+  // 先消解 `..` 等相对路径穿越，防止以 worktree 目录前缀伪装外部或普通项目路径
+  const resolved = path.resolve(raw);
+  const normalized = normalizeSlashPathLower(resolved);
   return Boolean(normalized && INTERNAL_WORKTREE_PATH_RE.test(normalized));
 }
 

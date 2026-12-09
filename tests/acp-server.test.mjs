@@ -670,3 +670,75 @@ rl.on("line", (line) => {
     true
   );
 });
+
+test("B-P1-1: extension_ui_request 必须回写带 id=reqId 的 extension_ui_response，不抛 ReferenceError 死锁", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-acp-ui-req-"));
+  const mockUiReqPiPath = path.join(tempDir, "mock-pi-ui-req.mjs");
+  const uiReplyLogPath = path.join(tempDir, "ui-reply.jsonl");
+  fs.writeFileSync(
+    mockUiReqPiPath,
+    `
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+const replyLog = path.join(process.cwd(), "ui-reply.jsonl");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === "prompt") {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      type: "extension_ui_request",
+      id: "ui-req-confirm-1",
+      method: "confirm",
+      title: "Approve?",
+      message: "Confirm tool"
+    }) + "\\n");
+  } else if (msg.type === "extension_ui_response") {
+    fs.appendFileSync(replyLog, JSON.stringify(msg) + "\\n", "utf8");
+    process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+  } else {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: msg.type, success: true, data: {} }) + "\\n");
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+  const uiServer = createAcpServer({
+    cliPath: mockUiReqPiPath,
+    onNotification: () => {}
+  });
+  t.after(async () => {
+    await uiServer.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  await uiServer.handleMessage({ jsonrpc: "2.0", id: 10, method: "initialize", params: { protocolVersion: 1 } });
+  const uiSess = await uiServer.handleMessage({ jsonrpc: "2.0", id: 11, method: "session/new", params: { cwd: tempDir } });
+  await uiServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 12,
+    method: "session/set_mode",
+    params: { sessionId: uiSess.result.sessionId, modeId: "auto" }
+  });
+  const uiPromptRes = await uiServer.handleMessage({
+    jsonrpc: "2.0",
+    id: 13,
+    method: "session/prompt",
+    params: { sessionId: uiSess.result.sessionId, prompt: [{ type: "text", text: "trigger ui" }] }
+  });
+  assert.deepEqual(uiPromptRes, { jsonrpc: "2.0", id: 13, result: { stopReason: "end_turn" } });
+  const recordedUiReplies = fs
+    .readFileSync(uiReplyLogPath, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(recordedUiReplies[0], {
+    type: "extension_ui_response",
+    id: "ui-req-confirm-1",
+    confirmed: true
+  });
+});

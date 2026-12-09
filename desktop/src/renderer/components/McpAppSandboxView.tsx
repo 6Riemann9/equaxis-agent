@@ -125,14 +125,18 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
 
   const validation = useMemo(
     () => validateMcpAppResource(resource),
-    [resource.uri, resource.mimeType, resource.html]
+    [resource]
   );
 
   // 每次资源内容、主题或重载计数变化时生成全新随机 nonce，确保旧 iframe 无法继续通信
-  const nonce = useMemo(
-    () => createBridgeNonce(),
-    [resource.uri, resource.mimeType, resource.html, reloadEpoch, theme]
-  );
+  const nonce = useMemo(() => {
+    void resource.uri;
+    void resource.mimeType;
+    void resource.html;
+    void reloadEpoch;
+    void theme;
+    return createBridgeNonce();
+  }, [resource.uri, resource.mimeType, resource.html, reloadEpoch, theme]);
 
   const sandboxedHtml = useMemo(() => {
     if (!validation.valid) return "";
@@ -247,7 +251,12 @@ export const McpAppSandboxView: React.FC<McpAppSandboxViewProps> = ({
     void registerSandboxDoc(sandboxedHtml)
       .then((url) => {
         if (!cancelled) {
-          const validUrl = typeof url === "string" && url.startsWith("equaxis-sandbox://") ? url : null;
+          const validUrl =
+            typeof url === "string" &&
+            (url.startsWith("equaxis-sandbox://") ||
+              /^\/api\/mcp-sandbox-doc\/[0-9a-f-]{36}\.html$/i.test(url))
+              ? url
+              : null;
           if (validUrl) {
             setSandboxUrl(validUrl);
             setSandboxProtocolFailed(false);

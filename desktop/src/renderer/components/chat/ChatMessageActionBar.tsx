@@ -1,8 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
-import { Check, Copy, GitFork, Pencil, Pin, RotateCcw, Send, X } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Check, Copy, GitFork, Pencil, Pin, RotateCcw, Send, Square, Volume2, X } from "lucide-react";
 import { formatCompactMessageDate, formatRelativeMessageTime } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
+import { desktopTtsPlayer, useTtsPlayerSnapshot } from "../../lib/tts-player";
+import { normalizeTtsSettings } from "../../lib/tts-text-splitter";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
+import { useDesktopStore } from "../../store/useDesktopStore";
 
 function useCopyWithFeedback(text: string): { copied: boolean; triggerCopy: () => void } {
   const [copied, setCopied] = useState(false);
@@ -230,6 +233,11 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
 }) => {
   const t = useT(locale);
   const { copied, triggerCopy } = useCopyWithFeedback(copyText);
+  const rawTts = useDesktopStore((s) => s.settings.tts);
+  const ttsSettings = useMemo(() => normalizeTtsSettings(rawTts), [rawTts]);
+  const ttsSnap = useTtsPlayerSnapshot();
+  const speechId = `msg:${timestamp}:${copyText.slice(0, 32)}`;
+  const isSpeakingThis = ttsSnap.status !== "idle" && ttsSnap.activeSpeechId === speechId;
   const relTime = formatRelativeMessageTime(timestamp, t);
   const fullTime = timestamp > 0 ? new Date(timestamp).toLocaleString() : "";
 
@@ -256,6 +264,32 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
             <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
           ) : (
             <Copy className="h-3.5 w-3.5" />
+          )}
+        </button>
+      )}
+      {ttsSettings.enabled && copyText.trim().length > 0 && (
+        <button
+          type="button"
+          data-testid="assistant-msg-speak-btn"
+          aria-pressed={isSpeakingThis}
+          onClick={() => {
+            if (isSpeakingThis) {
+              desktopTtsPlayer.stop(true);
+            } else {
+              desktopTtsPlayer.speakText(copyText, ttsSettings, {
+                speechId,
+                interrupt: true
+              });
+            }
+          }}
+          aria-label={isSpeakingThis ? t("ccs.chat.stopSpeaking") : t("ccs.chat.speakResponse")}
+          title={isSpeakingThis ? t("ccs.chat.stopSpeaking") : t("ccs.chat.speakResponse")}
+          className={`${btnCls} ${isSpeakingThis ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]" : ""}`}
+        >
+          {isSpeakingThis ? (
+            <Square className="h-3 w-3 fill-current" />
+          ) : (
+            <Volume2 className="h-3.5 w-3.5" />
           )}
         </button>
       )}

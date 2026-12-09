@@ -100,15 +100,25 @@ const HUB_HTTP_ERROR_MESSAGES = {
   ESWARMSPAWN: "Swarm worker spawn failed",
   ESWARMWORKTREE: "Swarm worktree operation failed",
   ERPCEXIT: "Swarm worker RPC process exited unexpectedly",
-  ETIMEOUT: "Swarm operation timed out"
+  ETIMEOUT: "Swarm operation timed out",
+  EAUTHREQUIRED: "Model provider authentication required",
+  EBUSY: "Managed session is busy processing another turn",
+  EUPSTREAMUNREACHABLE: "Model provider endpoint is unreachable",
+  EPROMPTFAILED: "Managed session prompt failed",
+  EMODELFAILED: "Failed to switch managed session model",
+  ETHINKINGFAILED: "Failed to update managed session thinking level",
+  ECOMPACTFAILED: "Failed to compact managed session"
 };
 
 /**
  * 按状态码、已知错误码与经过脱敏裁剪的可控诊断信息映射安全 HTTP 错误文案；
- * 非可控内部异常栈始终收敛为静态消息，`/swarms/*` 等显式 vetted 的 `publicMessage` 会保留摘要上下文。
+ * 非可控内部异常栈始终收敛为静态消息，`/swarms/*` 与托管会话操作等显式 vetted 的 `publicMessage` 会保留摘要上下文。
  */
-export function safeHubHttpErrorMessage(statusCode, errCode, error = null) {
-  const publicMsg = typeof error?.publicMessage === "string" ? sanitizeDiagnosticSummary(error.publicMessage) : "";
+export function safeHubHttpErrorMessage(statusCode, errCode, error = null, activeToken = "") {
+  const publicMsg =
+    typeof error?.publicMessage === "string"
+      ? sanitizeDiagnosticSummary(error.publicMessage, { maxLength: 400, activeToken })
+      : "";
   if (publicMsg) {
     return publicMsg;
   }

@@ -55,8 +55,11 @@ export function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
   }
 }
 
-function buildAllowedPortSet(ports?: Iterable<number>): Set<number> {
-  const set = new Set<number>([DEFAULT_PORT, VITE_DEV_PORT]);
+function buildAllowedPortSet(ports?: Iterable<number>, allowDevOrigin = false): Set<number> {
+  const set = new Set<number>([DEFAULT_PORT]);
+  if (allowDevOrigin) {
+    set.add(VITE_DEV_PORT);
+  }
   if (ports) {
     for (const p of ports) {
       if (Number.isInteger(p) && p > 0 && p <= 65535) {
@@ -72,21 +75,11 @@ function getEffectivePort(parsed: URL): number {
   return parsed.protocol === "https:" || parsed.protocol === "wss:" ? 443 : 80;
 }
 
-/**
- * 强校验 Origin 与 Sec-Fetch-Site 头，阻断跨站请求与非受信任端口本地网页 CSRF。
- */
-export function isLoopbackOriginAllowed(
-  originHeader: string | undefined,
-  secFetchSiteHeader?: string | undefined,
-  options?: { allowedPorts?: Iterable<number> }
-): boolean {
-  if (secFetchSiteHeader === "cross-site") return false;
-  if (!originHeader || originHeader.trim() === "") return true;
-  if (originHeader.trim().toLowerCase() === "null") return false;
-
+function isOriginUrlValid(originStr: string, allowedPorts: Set<number>): boolean {
+  if (originStr.trim().toLowerCase() === "null") return false;
   try {
-    const parsed = new URL(originHeader.trim());
-    if (parsed.protocol === "equaxis:") return true;
+    const parsed = new URL(originStr.trim());
+    if (parsed.protocol === "equaxis:") return parsed.hostname.toLowerCase() === "app";
     if (
       parsed.protocol !== "http:" &&
       parsed.protocol !== "https:" &&
@@ -98,16 +91,49 @@ export function isLoopbackOriginAllowed(
     if (!LOOPBACK_HOSTS.has(normalizeHostname(parsed.hostname))) {
       return false;
     }
-    const allowedPorts = buildAllowedPortSet(options?.allowedPorts);
     return allowedPorts.has(getEffectivePort(parsed));
   } catch {
     return false;
   }
 }
 
+/**
+ * 强校验 Origin 与 Sec-Fetch-Site 头，阻断跨站请求与非受信任端口本地网页 CSRF。
+ */
+export function isLoopbackOriginAllowed(
+  originHeader: string | undefined,
+  secFetchSiteHeader?: string | undefined,
+  options?: {
+    allowedPorts?: Iterable<number>;
+    allowDevOrigin?: boolean;
+    refererHeader?: string | undefined;
+  }
+): boolean {
+  const fetchSite = String(secFetchSiteHeader ?? "").trim().toLowerCase();
+  if (fetchSite === "cross-site") return false;
+  const allowedPorts = buildAllowedPortSet(options?.allowedPorts, options?.allowDevOrigin ?? false);
+
+  if (!originHeader || originHeader.trim() === "") {
+    // 浏览器向跨端口同站服务发无 Origin 请求时会带 Sec-Fetch-Site: same-site，需一律阻断
+    if (fetchSite === "same-site") return false;
+    const referer = options?.refererHeader?.trim();
+    if (referer) {
+      try {
+        const refererUrl = new URL(referer);
+        return isOriginUrlValid(`${refererUrl.protocol}//${refererUrl.host}`, allowedPorts);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  return isOriginUrlValid(originHeader, allowedPorts);
+}
+
 export function validateLoopbackRequestHeaders(
   headers: IncomingMessage["headers"],
-  options?: { allowedPorts?: Iterable<number> }
+  options?: { allowedPorts?: Iterable<number>; allowDevOrigin?: boolean }
 ): {
   ok: boolean;
   reason?: string;
@@ -119,18 +145,64 @@ export function validateLoopbackRequestHeaders(
   const origin = typeof headers.origin === "string" ? headers.origin : undefined;
   const fetchSite =
     typeof headers["sec-fetch-site"] === "string" ? headers["sec-fetch-site"] : undefined;
-  if (!isLoopbackOriginAllowed(origin, fetchSite, options)) {
+  const referer = typeof headers.referer === "string" ? headers.referer : undefined;
+  if (!isLoopbackOriginAllowed(origin, fetchSite, { ...options, refererHeader: referer })) {
     return { ok: false, reason: `Forbidden Origin header: ${origin ?? "<cross-site>"}` };
   }
   return { ok: true };
 }
 
 export function timingSafeTokenEqual(candidate: string | undefined, expected: string): boolean {
-  if (!candidate) return false;
-  const a = Buffer.from(candidate.trim(), "utf8");
-  const b = Buffer.from(expected, "utf8");
-  if (a.length !== b.length || a.length === 0) return false;
-  return crypto.timingSafeEqual(a, b);
+  if (typeof candidate !== "string" || typeof expected !== "string") return false;
+  const trimmedCandidate = candidate.trim();
+  const trimmedExpected = expected.trim();
+  if (!trimmedCandidate || !trimmedExpected) return false;
+  // 先对双方做定长 SHA-256 摘要，消除按长度提前返回造成的时间侧信道
+  const digestA = crypto.createHash("sha256").update(trimmedCandidate, "utf8").digest();
+  const digestB = crypto.createHash("sha256").update(trimmedExpected, "utf8").digest();
+  return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function decodeBase64UrlUtf8(encoded: string): string | undefined {
+  const clean = encoded.trim();
+  if (!clean || !/^[A-Za-z0-9_-]+$/.test(clean)) return undefined;
+  const padLen = (4 - (clean.length % 4)) % 4;
+  const b64 = clean.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
+  try {
+    const decoded = Buffer.from(b64, "base64").toString("utf8").trim();
+    return decoded || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractWsUpgradeToken(
+  req: IncomingMessage,
+  options?: { queryToken?: string | null; allowQueryToken?: boolean }
+): string | undefined {
+  const headerToken = extractRequestToken(req);
+  if (headerToken) return headerToken;
+
+  const protoHeader = req.headers["sec-websocket-protocol"];
+  const protoValues = Array.isArray(protoHeader)
+    ? protoHeader
+    : typeof protoHeader === "string"
+      ? [protoHeader]
+      : [];
+  for (const rawEntry of protoValues) {
+    for (const part of rawEntry.split(",")) {
+      const protocol = part.trim();
+      if (protocol.startsWith("equaxis.auth.")) {
+        const decoded = decodeBase64UrlUtf8(protocol.slice("equaxis.auth.".length));
+        if (decoded) return decoded;
+      }
+    }
+  }
+
+  if (options?.allowQueryToken === true && typeof options.queryToken === "string" && options.queryToken.trim()) {
+    return options.queryToken.trim();
+  }
+  return undefined;
 }
 
 export function extractRequestToken(req: IncomingMessage, queryToken?: string | null): string | undefined {
@@ -199,21 +271,52 @@ export async function readJsonBody(req: IncomingMessage): Promise<Record<string,
   return parsed as Record<string, unknown>;
 }
 
+function resolveRealPathWithFallback(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    let probe = resolved;
+    const tail: string[] = [];
+    while (true) {
+      const parent = path.dirname(probe);
+      tail.unshift(path.basename(probe));
+      if (parent === probe) break;
+      probe = parent;
+      try {
+        return path.resolve(fs.realpathSync.native(probe), ...tail);
+      } catch {
+        // catch-ok: 尚未创建的祖先目录继续向上回溯直至命中最近存在的父目录
+      }
+    }
+    return resolved;
+  }
+}
+
+function isInsideDirectory(rootDir: string, candidatePath: string): boolean {
+  const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+  const normCandidate = process.platform === "win32" ? candidatePath.toLowerCase() : candidatePath;
+  const rel = path.relative(normRoot, normCandidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
 export function serveStaticRenderer(
   rendererDistDir: string,
   pathname: string,
   authToken: string,
-  res: ServerResponse
+  res: ServerResponse,
+  options?: { port?: number }
 ): void {
   if (!fs.existsSync(rendererDistDir)) {
-    const fallbackHtml = injectBridgeTokenMeta(
-      "<!doctype html><html><head></head><body style='background:#0A0C10;color:#E6EDF3;font-family:sans-serif;padding:24px'><h2>Equaxis Desktop Bridge</h2><p>Renderer bundle not built yet. Run <code>npm --prefix desktop run build:renderer</code>.</p></body></html>",
-      authToken
-    );
+    // 未构建前端产物时的静态降级提示页严禁注入 bridge authToken，并附带严格隔离响应头
+    const fallbackHtml =
+      "<!doctype html><html><head></head><body style='background:#0A0C10;color:#E6EDF3;font-family:sans-serif;padding:24px'><h2>Equaxis Desktop Bridge</h2><p>Renderer bundle not built yet. Run <code>npm --prefix desktop run build:renderer</code>.</p></body></html>";
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff"
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY"
     });
     res.end(fallbackHtml);
     return;
@@ -227,14 +330,12 @@ export function serveStaticRenderer(
     res.end("Bad Request");
     return;
   }
-  const candidate = path.resolve(rendererDistDir, normalizedRel || "index.html");
   const rootPrefix = path.resolve(rendererDistDir);
-  const normCandidate = process.platform === "win32" ? candidate.toLowerCase() : candidate;
-  const normRootPrefix = process.platform === "win32" ? rootPrefix.toLowerCase() : rootPrefix;
-  const insideRoot =
-    normCandidate === normRootPrefix || normCandidate.startsWith(normRootPrefix + path.sep);
+  const realRootPrefix = resolveRealPathWithFallback(rootPrefix);
+  const candidate = path.resolve(rootPrefix, normalizedRel || "index.html");
+  const realCandidate = resolveRealPathWithFallback(candidate);
 
-  if (!insideRoot) {
+  if (!isInsideDirectory(rootPrefix, candidate) || !isInsideDirectory(realRootPrefix, realCandidate)) {
     res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Forbidden");
     return;
@@ -253,6 +354,12 @@ export function serveStaticRenderer(
     }
 
     const fallbackIndex = path.join(rootPrefix, "index.html");
+    const realFallbackIndex = resolveRealPathWithFallback(fallbackIndex);
+    if (!isInsideDirectory(realRootPrefix, realFallbackIndex)) {
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Forbidden");
+      return;
+    }
     if (!fs.existsSync(fallbackIndex)) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Renderer index.html not found");
@@ -261,14 +368,41 @@ export function serveStaticRenderer(
     fileToServe = fallbackIndex;
   }
 
-  const ext = path.extname(fileToServe).toLowerCase();
+  const realFileToServe = resolveRealPathWithFallback(fileToServe);
+  if (!isInsideDirectory(realRootPrefix, realFileToServe)) {
+    res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Forbidden");
+    return;
+  }
+
+  const ext = path.extname(realFileToServe).toLowerCase();
   const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
   if (ext === ".html") {
-    const rawHtml = fs.readFileSync(fileToServe, "utf8");
+    const rawHtml = fs.readFileSync(realFileToServe, "utf8");
     const injected = injectBridgeTokenMeta(rawHtml, authToken);
+    const activePort = options?.port;
+    const localHttpConnect = "http://127.0.0.1:* http://localhost:* http://[::1]:* https:";
+    const connectSrc =
+      typeof activePort === "number" && Number.isInteger(activePort) && activePort > 0
+        ? `'self' ${localHttpConnect} ws://127.0.0.1:${activePort} ws://localhost:${activePort} ws://[::1]:${activePort} wss://127.0.0.1:${activePort} wss://localhost:${activePort}`
+        : `'self' ${localHttpConnect} ws://127.0.0.1:* ws://localhost:* ws://[::1]:*`;
+    const bridgeCsp = [
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "font-src 'self' data:",
+      "frame-src 'self' http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*",
+      `connect-src ${connectSrc}`,
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'none'",
+      "frame-ancestors 'none'"
+    ].join("; ");
     res.writeHead(200, {
       "Content-Type": contentType,
       "Cache-Control": "no-store",
+      "Content-Security-Policy": bridgeCsp,
       "X-Content-Type-Options": "nosniff",
       "X-Frame-Options": "DENY"
     });
@@ -280,5 +414,5 @@ export function serveStaticRenderer(
     "Content-Type": contentType,
     "X-Content-Type-Options": "nosniff"
   });
-  fs.createReadStream(fileToServe).pipe(res);
+  fs.createReadStream(realFileToServe).pipe(res);
 }

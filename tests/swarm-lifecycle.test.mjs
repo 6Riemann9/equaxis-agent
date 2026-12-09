@@ -891,3 +891,64 @@ test("SwarmManager 对 Worker 流假死自动续跑一次，二次失败或静�
   assert.deepEqual(activeHistory[0], ["read", "bash", "swarm", "post_message", "read_board", "swarm_wait"]);
   for (const fn of handlers.get("session_shutdown") ?? []) await fn();
 });
+
+test("B-P2-1: 并发唤醒互斥合流防重入且单成员唤醒抛错不中断同批广播", async (t) => {
+  const dir = makeTempDir(t, "equaxis-swarm-bp21-");
+  const sessions = createFakeSessionsRegistry();
+  let delayEnsureMs = 0;
+  let ensureFailForSession = null;
+  const origEnsure = sessions.ensureManagedSession;
+  sessions.ensureManagedSession = async (params) => {
+    if (delayEnsureMs > 0) {
+      await new Promise((r) => setTimeout(r, delayEnsureMs));
+    }
+    if (ensureFailForSession && params.sessionId === ensureFailForSession) {
+      throw new Error(`simulated ensure failure for ${params.sessionId}`);
+    }
+    return await origEnsure(params);
+  };
+
+  const mgr = createSwarmManager({
+    projectRoot: dir,
+    sessions,
+    modelCatalogLoader: createFakeCatalogLoader()
+  });
+  sessions.bindManager(mgr);
+
+  await mgr.add({ swarmId: "bp21", name: "w-a", brief: "task a" });
+  await mgr.add({ swarmId: "bp21", name: "w-b", brief: "task b" });
+  sessions.crashExit("swarm-bp21-w-a", 1);
+  sessions.crashExit("swarm-bp21-w-b", 1);
+
+  // 1) 单成员唤醒失败（w-a ensure 抛错）时，广播仍继续唤醒 w-b 且 postMessage 不中断
+  ensureFailForSession = "swarm-bp21-w-a";
+  const promptsBeforeBroadcast = sessions.promptCalls.length;
+  const bcRes = await mgr.postMessage({
+    swarmId: "bp21",
+    agent: "coordinator",
+    text: "@w-a @w-b broadcast step 1"
+  });
+  assert.equal(bcRes.ok, true);
+  assert.equal(bcRes.wokeAgents.includes("w-a"), false);
+  assert.equal(bcRes.wokeAgents.includes("w-b"), true);
+  const newPrompts = sessions.promptCalls.slice(promptsBeforeBroadcast);
+  assert.equal(newPrompts.filter((c) => c.sessionId === "swarm-bp21-w-b").length, 1);
+
+  // 2) 并发唤醒同一 stopped 成员 w-a：ensure 异步窗口内第二次仅排队合流，确保仅 spawn/prompt 1 次且不丢第二条消息
+  ensureFailForSession = null;
+  delayEnsureMs = 30;
+  const promptsBeforeConcurrent = sessions.promptCalls.length;
+  const ensuresBeforeConcurrent = sessions.ensureCalls.filter((c) => c.sessionId === "swarm-bp21-w-a").length;
+  const [p1, p2] = await Promise.all([
+    mgr.postMessage({ swarmId: "bp21", agent: "coordinator", text: "@w-a first wake" }),
+    mgr.postMessage({ swarmId: "bp21", agent: "coordinator", text: "@w-a second wake" })
+  ]);
+  assert.equal(p1.ok, true);
+  assert.equal(p2.ok, true);
+  const ensuresForA = sessions.ensureCalls.filter((c) => c.sessionId === "swarm-bp21-w-a").length - ensuresBeforeConcurrent;
+  const promptsForA = sessions.promptCalls.slice(promptsBeforeConcurrent).filter((c) => c.sessionId === "swarm-bp21-w-a");
+  assert.equal(ensuresForA, 1, "并发唤醒同一成员只允许触发 1 次 ensureManagedSession");
+  assert.equal(promptsForA.length, 1, "并发唤醒合流只允许发送 1 次 prompt");
+  assert.match(promptsForA[0].message, /first wake/);
+  assert.match(promptsForA[0].message, /second wake/);
+});

@@ -475,7 +475,6 @@ export const CoworkModeView: React.FC = () => {
                 <div className="space-y-3">
                   {securityApprovals.map((item) => {
                     const busy = resolvingId === item.id;
-                    const isNonGitRepo = gitStatus?.isRepo === false;
 
   return (
                       <div

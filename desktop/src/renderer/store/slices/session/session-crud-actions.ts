@@ -293,6 +293,7 @@ export function createSessionCrudActions(deps: {
         activeSessionId: detail.session.id,
         activeSessionPath: detail.session.path,
         activeSessionCwd: detail.session.cwd || state.cwd,
+        permissionNotice: null,
         sidebarView: "sessions",
         topMode: resolvedMode,
         lastActiveSessionByMode: {
@@ -626,6 +627,7 @@ export function createSessionCrudActions(deps: {
           activeSessionId: session.id,
           activeSessionPath: session.path,
           activeSessionCwd: session.cwd || state.cwd,
+          permissionNotice: null,
           splitSessionId: nextSplit,
           approvals: shouldSwitchWorkspace
             ? []
@@ -1386,7 +1388,7 @@ export function createSessionCrudActions(deps: {
     togglePinMessage: async (sessionId, messageId) => {
       const cleanMsgId = messageId.trim();
       if (!sessionId || !cleanMsgId) return;
-      const existing = get().sessionMeta[sessionId]?.pinnedMessageIds ?? [];
+      const existing = Array.from(new Set(get().sessionMeta[sessionId]?.pinnedMessageIds ?? []));
       const nextPinned = existing.includes(cleanMsgId)
         ? existing.filter((id) => id !== cleanMsgId)
         : [...existing, cleanMsgId];

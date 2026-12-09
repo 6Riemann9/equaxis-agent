@@ -17,6 +17,7 @@ import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SegmentedControl, SettingRow, SettingSection, ToggleSwitch } from "../SettingsPrimitives";
 import { SystemUpdateSection } from "../SystemUpdateSection";
 import { VoiceSettingsSection } from "../VoiceSettingsSection";
+import { VoiceTtsSettingsSection } from "../VoiceTtsSettingsSection";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -691,6 +692,7 @@ export const SystemTab: React.FC = () => {
       </SettingSection>
 
       <VoiceSettingsSection />
+      <VoiceTtsSettingsSection />
     </div>
   );
 };

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { _electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
+import { assertUiInvariants } from "./ui-invariants";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..", "..");
@@ -217,6 +218,7 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       await expect(window.locator("main")).toContainText(promptText);
       await expect(window.locator("main")).toContainText(`Mock 助手已收到：${promptText}`);
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 15_000 });
+      await assertUiInvariants(window, "6paths-send-prompt");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -256,6 +258,7 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       await expect(approvalsBar).toBeHidden({ timeout: 15_000 });
       await expect(window.locator("main")).toContainText("[APPROVAL_APPROVED]");
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 15_000 });
+      await assertUiInvariants(window, "6paths-approval");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -313,6 +316,7 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       await expect(
         window.locator('[data-testid="composer-root"] button:has-text("main")').first()
       ).toBeVisible({ timeout: 15_000 });
+      await assertUiInvariants(window, "6paths-model-switch");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -351,6 +355,7 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       await expect(window.getByTestId("teleport-seq-badge")).toContainText("seq #1");
       await expect(window.getByTestId("teleport-notice")).toContainText(/已释放|released/i);
       await expect(window.getByTestId("teleport-release-btn")).toBeDisabled();
+      await assertUiInvariants(window, "6paths-teleport-release");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -420,6 +425,7 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       await window.locator('button:has-text("执行日志"), button:has-text("Logs")').first().click();
       await expect(window.getByRole("dialog")).toContainText("E2E Tool Audit Hook");
       await expect(window.getByRole("dialog")).toContainText("PreToolUse");
+      await assertUiInvariants(window, "6paths-hooks-dialog");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -456,6 +462,7 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       const voiceErrBanner = window.getByTestId("composer-voice-error");
       await expect(voiceErrBanner).toBeVisible({ timeout: 10_000 });
       await expect(voiceErrBanner).toContainText(/语音|Whisper|STT|Web Speech/i);
+      await assertUiInvariants(window, "6paths-voice-fallback");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();

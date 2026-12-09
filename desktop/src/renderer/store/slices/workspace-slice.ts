@@ -6,7 +6,7 @@ import { resolveEffectiveDefaultPermissionMode } from "../../lib/permission-defa
 import { resolveSessionMode } from "../../lib/session-order";
 import { isInternalCompanionWorkspacePath } from "../../lib/sidebar-projects";
 import { isSwarmWorkerSession } from "../../lib/swarm-sessions";
-import { normalizeMcpAppResource, type McpAppResourceInput } from "../../lib/mcp-apps";
+import { normalizeMcpAppResource } from "../../lib/mcp-apps";
 import {
   collectOpenSessionIds,
   collectPanes,
@@ -124,6 +124,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     // 切换不同项目时立即清空旧项目瞬态缓存与活跃会话指针（同时无损恢复目标工作区暂存脏草稿）
     set({
       cwd: trimmed,
+      permissionNotice: null,
       ...(isProjectChanged
         ? {
             ...emptyWorkspaceScopedCaches(),

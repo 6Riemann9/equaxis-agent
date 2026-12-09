@@ -71,6 +71,7 @@ const updaterMod = await compileAutoUpdater();
 const {
   AutoUpdaterError,
   EquaxisAutoUpdater,
+  applyDifferentialUpdate,
   assertNoDowngrade,
   assertPublicDnsResolution,
   compareSemVer,
@@ -1477,4 +1478,207 @@ test("M13-6: verifyInstallerCodeSignature 校验证书身份且 executeStagedUpd
   );
   assert.equal(spawnCalls, 0);
   assert.equal(quitCalls, 0);
+});
+
+test("B-P1-6: macOS .zip 通过 ditto 解压内部 .app 验签并校验 TeamIdentifier（含安装脚本防窜改）", async (t) => {
+  const { verifyInstallerCodeSignature, buildInstallCommandPlan } = await compileUpdaterSecurityModules();
+  const workDir = makeTempDir(t, "equaxis-mac-zip-sig-");
+  const zipPath = path.join(workDir, "Equaxis-Desktop-1.5.0-mac-universal.zip");
+  fs.writeFileSync(zipPath, Buffer.from("PK\x03\x04mock-zip"), "utf8");
+
+  // 1) .zip 正常解压出 .app 并核验 codesign + TeamIdentifier
+  const observedCmds = [];
+  let createdExtractDir = "";
+  const zipOk = verifyInstallerCodeSignature({
+    filePath: zipPath,
+    platform: "darwin",
+    policy: {
+      requireCodeSignature: true,
+      expectedMacTeamIds: ["TEAM998877"],
+      execFileImpl: (cmd, args) => {
+        observedCmds.push({ cmd, args: [...args] });
+        if (cmd === "ditto") {
+          createdExtractDir = args[3];
+          fs.mkdirSync(path.join(createdExtractDir, "Equaxis.app", "Contents"), { recursive: true });
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "codesign" && args[0] === "--verify") {
+          assert.ok(args[4].endsWith("Equaxis.app"), "codesign 必须针对解压后的 .app 目录而非 .zip 本身");
+          return { status: 0, stdout: "", stderr: "valid on disk" };
+        }
+        return {
+          status: 0,
+          stdout: "",
+          stderr: "Authority=Developer ID Application: Equaxis (TEAM998877)\nTeamIdentifier=TEAM998877\n"
+        };
+      }
+    }
+  });
+  assert.equal(zipOk.verified, true);
+  assert.equal(zipOk.teamId, "TEAM998877");
+  assert.equal(observedCmds[0].cmd, "ditto");
+  assert.equal(fs.existsSync(createdExtractDir), false, "临时解压目录应在 finally 中删除");
+
+  // 2) .zip 内无 .app 时抛出 ERR_SIGNATURE_MISMATCH 且清理临时目录
+  let emptyExtractDir = "";
+  assert.throws(
+    () =>
+      verifyInstallerCodeSignature({
+        filePath: zipPath,
+        platform: "darwin",
+        policy: {
+          requireCodeSignature: true,
+          execFileImpl: (cmd, args) => {
+            if (cmd === "ditto") {
+              emptyExtractDir = args[3];
+              return { status: 0, stdout: "", stderr: "" };
+            }
+            return { status: 0, stdout: "", stderr: "" };
+          }
+        }
+      }),
+    (err) => err?.code === "ERR_SIGNATURE_MISMATCH"
+  );
+  assert.equal(fs.existsSync(emptyExtractDir), false);
+
+  // 3) buildInstallCommandPlan 携带 expectedMacTeamIds 时生成 TeamIdentifier shell 校验
+  const plan = buildInstallCommandPlan({
+    filePath: zipPath,
+    platform: "darwin",
+    currentAppPath: "/Applications/Equaxis.app/Contents/MacOS/Equaxis",
+    tempDir: workDir,
+    requireMacCodesignVerify: true,
+    expectedMacTeamIds: ["TEAM998877", "TEAM222222"]
+  });
+  const scriptContent = fs.readFileSync(plan.scriptPath, "utf8");
+  assert.match(scriptContent, /codesign --verify --deep --strict "\$SRC_APP"/);
+  assert.match(scriptContent, /TeamIdentifier=/);
+  assert.match(scriptContent, /case "\$TEAM_ID" in TEAM998877\|TEAM222222\)/);
+
+  // 4) 非法 expectedMacTeamIds（含 shell 元字符）拒绝生成安装脚本
+  assert.throws(
+    () =>
+      buildInstallCommandPlan({
+        filePath: zipPath,
+        platform: "darwin",
+        currentAppPath: "/Applications/Equaxis.app/Contents/MacOS/Equaxis",
+        tempDir: workDir,
+        expectedMacTeamIds: ["TEAM;rm -rf /"]
+      }),
+    (err) => err?.code === "ERR_SIGNATURE_MISMATCH"
+  );
+});
+
+test("B-P2-2: 差分 200 OK 整包单次缓存复用且非安全差分失败自动降级全量校验", async (t) => {
+  const workDir = makeTempDir(t, "equaxis-bp22-delta-");
+  const blkSize = 2048;
+  const b0New = Buffer.alloc(blkSize, 0x11);
+  const b1Shared = Buffer.alloc(blkSize, 0x22);
+  const b2New = Buffer.alloc(blkSize, 0x33);
+  const b0Old = Buffer.alloc(blkSize, 0x99);
+  const b2Old = Buffer.alloc(blkSize, 0x88);
+  const oldBytes = Buffer.concat([b0Old, b1Shared, b2Old]);
+  const newBytes = Buffer.concat([b0New, b1Shared, b2New]);
+
+  const blockmapJson = {
+    version: "2",
+    files: [
+      {
+        name: "Equaxis-Desktop-1.5.0-win-x64-setup.exe",
+        offset: 0,
+        sizes: [blkSize, blkSize, blkSize],
+        checksums: [
+          computeBlockChecksum(b0New),
+          computeBlockChecksum(b1Shared),
+          computeBlockChecksum(b2New)
+        ]
+      }
+    ]
+  };
+  const gzippedBlockmap = zlib.gzipSync(Buffer.from(JSON.stringify(blockmapJson), "utf8"));
+  const parsedBlockmap = parseBlockmap(gzippedBlockmap);
+  const newSha512 = crypto.createHash("sha512").update(newBytes).digest("base64");
+  const newSha256 = crypto.createHash("sha256").update(newBytes).digest("hex");
+
+  // 1) 服务端忽略 Range 返回 200 整包时：多段缺失 Range 只发 1 次 fetch 并正确组装整包
+  let artifactFetchCount = 0;
+  const deltaRes = await applyDifferentialUpdate({
+    baseBytes: oldBytes,
+    blockmapEntry: parsedBlockmap.files[0],
+    artifactUrl: "https://github.com/6Riemann9/equaxis-agent/releases/download/v1.5.0/Equaxis-Desktop-1.5.0-win-x64-setup.exe",
+    expectedSha256Hex: newSha256,
+    expectedSha512Base64: newSha512,
+    expectedSize: newBytes.byteLength,
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: async () => {
+      artifactFetchCount += 1;
+      return createMockResponse({ status: 200, body: newBytes });
+    }
+  });
+  assert.equal(artifactFetchCount, 1, "200 OK 整包应在多个缺失 Range 间缓存复用，避免重复整包下载");
+  assert.equal(Buffer.compare(deltaRes.bytes, newBytes), 0);
+
+  // 2) blockmap 拉取失败（404）时自动降级走全量下载并通过完整摘要校验
+  const baseFilePath = path.join(workDir, "Equaxis-Desktop-1.0.0-win-x64-setup.exe");
+  fs.writeFileSync(baseFilePath, oldBytes);
+  const latestYml = buildUpdateYaml({
+    version: "1.5.0",
+    files: [
+      {
+        url: "Equaxis-Desktop-1.5.0-win-x64-setup.exe",
+        sha512: newSha512,
+        size: newBytes.byteLength,
+        blockMapSize: gzippedBlockmap.byteLength
+      }
+    ]
+  });
+  const sumsText = `${newSha256}  Equaxis-Desktop-1.5.0-win-x64-setup.exe\n`;
+  let fullDownloads = 0;
+  const updater = new EquaxisAutoUpdater({
+    currentVersion: "1.0.0",
+    channel: "stable",
+    platform: "win32",
+    arch: "x64",
+    downloadDir: path.join(workDir, "downloads"),
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/latest.yml")) return createMockResponse({ status: 200, body: latestYml });
+      if (url.endsWith("/SHA256SUMS.txt")) return createMockResponse({ status: 200, body: sumsText });
+      if (url.endsWith(".blockmap")) return createMockResponse({ status: 404, body: "missing" });
+      if (url.endsWith("/Equaxis-Desktop-1.5.0-win-x64-setup.exe")) {
+        assert.equal(init?.headers?.Range, undefined, "降级全量下载不应带 Range 头");
+        fullDownloads += 1;
+        return createMockResponse({ status: 200, body: newBytes });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }
+  });
+  const checkRes = await updater.checkForUpdates();
+  assert.equal(checkRes.updateAvailable, true);
+  const staged = await updater.downloadAndVerifyUpdate(checkRes, { baseFilePath });
+  assert.equal(staged.differentialUsed, false);
+  assert.equal(fullDownloads, 1);
+  assert.equal(Buffer.compare(fs.readFileSync(staged.filePath), newBytes), 0);
+
+  // 3) 若 blockmap URL 来自非可信源触发 ERR_UNTRUSTED_ORIGIN，绝不允许降级绕过
+  const untrustedUpdater = new EquaxisAutoUpdater({
+    currentVersion: "1.0.0",
+    channel: "stable",
+    platform: "win32",
+    arch: "x64",
+    downloadDir: path.join(workDir, "dl-untrusted"),
+    resolveHostImpl: publicDnsResolver,
+    fetchImpl: async () => createMockResponse({ status: 200, body: newBytes })
+  });
+  await assert.rejects(
+    () =>
+      untrustedUpdater.downloadAndVerifyUpdate(
+        {
+          ...checkRes,
+          blockmapUrl: "https://evil.example.net/payload.blockmap"
+        },
+        { baseFilePath }
+      ),
+    (err) => err?.code === "ERR_UNTRUSTED_ORIGIN"
+  );
 });

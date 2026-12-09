@@ -10,6 +10,59 @@ import {
 
 const SKILL_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+/**
+ * 解析 YAML 折叠/字面量块标量（`>` / `>-` / `|` / `|-`），返回拼接后文本与结束行索引。
+ */
+function readYamlBlockScalar(
+  lines: string[],
+  startIndex: number,
+  style: string
+): { value: string; endIndex: number } {
+  const blockLines: string[] = [];
+  let cursor = startIndex + 1;
+  while (cursor < lines.length) {
+    const nextLine = lines[cursor];
+    if (nextLine.trim() === "" || /^[ \t]+/.test(nextLine)) {
+      blockLines.push(nextLine);
+      cursor += 1;
+    } else {
+      break;
+    }
+  }
+
+  let minIndent = Infinity;
+  for (const bLine of blockLines) {
+    if (bLine.trim() === "") continue;
+    const indentMatch = /^[ \t]+/.exec(bLine);
+    const indentLen = indentMatch ? indentMatch[0].length : 0;
+    if (indentLen < minIndent) minIndent = indentLen;
+  }
+
+  const dedented = Number.isFinite(minIndent)
+    ? blockLines.map((bLine) => (bLine.trim() === "" ? "" : bLine.slice(minIndent)))
+    : [];
+
+  if (style === "|") {
+    return { value: dedented.join("\n").trim(), endIndex: cursor - 1 };
+  }
+
+  const paragraphs: string[] = [];
+  let current: string[] = [];
+  for (const dLine of dedented) {
+    const trimmed = dLine.trim();
+    if (!trimmed) {
+      if (current.length > 0) {
+        paragraphs.push(current.join(" "));
+        current = [];
+      }
+    } else {
+      current.push(trimmed);
+    }
+  }
+  if (current.length > 0) paragraphs.push(current.join(" "));
+  return { value: paragraphs.join("\n").trim(), endIndex: cursor - 1 };
+}
+
 function parseSkillMarkdownLocal(
   content: string,
   filePath: string,
@@ -39,11 +92,20 @@ function parseSkillMarkdownLocal(
   }
 
   const meta: Record<string, unknown> = {};
-  for (const line of match[1].split(/\r?\n/)) {
+  const lines = match[1].split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^[ \t]/.test(line)) continue;
     const sep = line.indexOf(":");
     if (sep === -1) continue;
     const key = line.slice(0, sep).trim().toLowerCase();
-    const val = line.slice(sep + 1).trim();
+    let val = line.slice(sep + 1).trim();
+    const scalarMatch = /^([>|])[+-]?$/.exec(val);
+    if (scalarMatch) {
+      const parsedBlock = readYamlBlockScalar(lines, i, scalarMatch[1]);
+      val = parsedBlock.value;
+      i = parsedBlock.endIndex;
+    }
     if (key === "triggers") {
       meta[key] = val
         .replace(/^\[|\]$/g, "")

@@ -123,6 +123,14 @@ export const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
     timeoutMs: 15000,
     viewportWidth: 1280,
     viewportHeight: 800
+  },
+  tts: {
+    enabled: true,
+    autoRead: true,
+    endpoint: "http://127.0.0.1:8880",
+    voice: "小e",
+    useIcl: true,
+    temperature: 0.95
   }
 };
 
@@ -170,6 +178,9 @@ function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch):
     },
     ...(patch.voice !== undefined || base.voice !== undefined
       ? { voice: { ...(base.voice ?? {}), ...(patch.voice ?? {}) } as DesktopSettings["voice"] }
+      : {}),
+    ...(patch.tts !== undefined || base.tts !== undefined
+      ? { tts: { ...(base.tts ?? {}), ...(patch.tts ?? {}) } as DesktopSettings["tts"] }
       : {}),
     ...(patch.layoutPresets !== undefined || base.layoutPresets !== undefined
       ? {

@@ -56,7 +56,8 @@ function isTunFakeIpv4Bytes(bytes) {
 function extractEmbeddedIpv4BytesFromIpv6(groups) {
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
   const prefixZeros5 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
-  if (prefixZeros5 && (g5 === 0xffff || g5 === 0)) {
+  // IPv4-mapped ::ffff:0:0/96（仅合法过渡前缀，不含已废弃 RFC 4291 ::/96）
+  if (prefixZeros5 && g5 === 0xffff) {
     return [(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff];
   }
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
@@ -97,12 +98,10 @@ function isEmbeddedIpv4Blocked(hiGroup, loGroup, opts) {
 function isPrivateOrReservedIpv6Groups(groups, opts) {
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
   const prefixZeros5 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
-  // :: and ::1 (含全展开形式 0:0:0:0:0:0:0:1)
-  if (prefixZeros5 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) return true;
+  // ::/96 已由 RFC 4291 废弃且 IANA 0000::/8 全段为非公网路由保留地址，无条件拦截
+  if (prefixZeros5 && g5 === 0) return true;
   // IPv4-mapped ::ffff:0:0/96（点分十进制及十六进制/全展开形式）
   if (prefixZeros5 && g5 === 0xffff) return isEmbeddedIpv4Blocked(g6, g7, opts);
-  // IPv4-compatible ::/96（如 ::127.0.0.1 / ::169.254.169.254）
-  if (prefixZeros5 && g5 === 0) return isEmbeddedIpv4Blocked(g6, g7, opts);
   // IPv4-translated ::ffff:0:0:0/96（如 ::ffff:0:127.0.0.1）
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
     return isEmbeddedIpv4Blocked(g6, g7, opts);
@@ -125,11 +124,34 @@ function isPrivateOrReservedIpv6Groups(groups, opts) {
   return false;
 }
 
+function normalizeIpLiteral(ip) {
+  const trimmed = String(ip ?? "").trim().toLowerCase();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * 统一解析并校验 RFC 4007 IPv6 zoneId（仅允许单个非空有效接口标识符，禁止 IPv4 携带 `%`）。
+ * 返回剥离 zoneId 后的纯 IPv6 字符串；非法格式返回 `null`。
+ */
+function stripValidIpv6Zone(raw) {
+  if (!raw || !raw.includes(":")) return null;
+  const firstPct = raw.indexOf("%");
+  if (firstPct === -1) return raw;
+  if (raw.indexOf("%", firstPct + 1) !== -1) return null;
+  const addrPart = raw.slice(0, firstPct);
+  const zonePart = raw.slice(firstPct + 1);
+  if (!addrPart || !zonePart || !/^[a-z0-9._-]+$/i.test(zonePart)) return null;
+  return addrPart;
+}
+
 /**
  * 判断 IP 是否属于本地代理 TUN Fake-IP / RFC 2544 虚拟段（198.18.0.0/15 及 4in6 映射形式）。
  */
 export function isTunFakeIp(ip) {
-  const raw = String(ip ?? "").trim().toLowerCase();
+  const raw = normalizeIpLiteral(ip);
   if (!raw || raw.includes("%")) return false;
   const v4 = parseIpv4Bytes(raw);
   if (v4) return isTunFakeIpv4Bytes(v4);
@@ -143,11 +165,13 @@ export function isTunFakeIp(ip) {
  * 判断 IP 是否属于回环地址（127.0.0.0/8、::1 及全展开/4in6 回环形式）。
  */
 export function isLoopbackIp(ip) {
-  const clean = String(ip ?? "").trim().toLowerCase().split("%")[0];
+  const clean = normalizeIpLiteral(ip);
   if (!clean) return false;
   const v4 = parseIpv4Bytes(clean);
   if (v4) return v4[0] === 127;
-  const groups = parseIpv6Groups(clean);
+  const ipv6Core = stripValidIpv6Zone(clean);
+  if (!ipv6Core) return false;
+  const groups = parseIpv6Groups(ipv6Core);
   if (!groups) return false;
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
   const prefixZeros5 = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0;
@@ -173,7 +197,7 @@ export function isLoopbackHost(host) {
  * @param {{ allowTunFakeIp?: boolean }} [options]
  */
 export function isPrivateOrReservedIp(ip, options = {}) {
-  const raw = String(ip ?? "").trim().toLowerCase();
+  const raw = normalizeIpLiteral(ip);
   if (!raw || raw.includes("%")) return true;
   const allowTunFakeIp = Boolean(options?.allowTunFakeIp);
 
@@ -187,6 +211,7 @@ export function isPrivateOrReservedIp(ip, options = {}) {
 }
 
 export function canonicalIpv6Key(host) {
-  const groups = parseIpv6Groups(host);
+  const clean = normalizeIpLiteral(host);
+  const groups = parseIpv6Groups(clean);
   return groups ? groups.map((g) => g.toString(16).padStart(4, "0")).join(":") : null;
 }

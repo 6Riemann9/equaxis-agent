@@ -245,6 +245,22 @@ rl.on("line", (line) => {
   assert.equal(cleared.cleared, true);
   assert.equal(fs.existsSync(path.join(profileDir, "State")), false);
 
+  // 非受管子目录（即使通过 settingsUpdate 配置且在同隔离目录内）也拒绝清理
+  const sensitiveDocsDir = path.join(tempDir, "sensitive-docs");
+  fs.mkdirSync(sensitiveDocsDir, { recursive: true });
+  fs.writeFileSync(path.join(sensitiveDocsDir, "notes.txt"), "keep", "utf8");
+  await runtime.invokeRpc("settingsUpdate", {
+    patch: { browser: { profileDir: sensitiveDocsDir } }
+  });
+  await assert.rejects(
+    () => runtime.invokeRpc("browserClearProfile", {}),
+    /must be inside|outside managed/i
+  );
+  assert.equal(fs.readFileSync(path.join(sensitiveDocsDir, "notes.txt"), "utf8"), "keep");
+  await runtime.invokeRpc("settingsUpdate", {
+    patch: { browser: { profileDir } }
+  });
+
   // AgentBridge injects EQUAXIS_DESKTOP_BROWSER_CONFIG and restarts process when browser config changes
   const sess = await runtime.sessionsCreate({ cwd: tempDir, permissionMode: "default" });
   await runtime.agentSend({

@@ -45,7 +45,7 @@ export const HookRuleForm: React.FC<{
     <form
       noValidate
       onSubmit={onSubmit}
-      className="space-y-3.5 rounded-xl border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)] p-4"
+      className="@container space-y-3.5 rounded-xl border border-[var(--accent-primary)]/45 bg-[var(--bg-elevated)] p-4"
     >
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
@@ -66,8 +66,8 @@ export const HookRuleForm: React.FC<{
         </button>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <label className="space-y-1">
+      <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-2 @[760px]:grid-cols-3">
+        <label className="min-w-0 space-y-1">
           <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
             {t("hooks.fieldName")}
           </span>
@@ -82,7 +82,7 @@ export const HookRuleForm: React.FC<{
           )}
         </label>
 
-        <label className="space-y-1">
+        <label className="min-w-0 space-y-1">
           <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
             {t("hooks.fieldId")}
           </span>
@@ -98,7 +98,7 @@ export const HookRuleForm: React.FC<{
           )}
         </label>
 
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1">
           <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
             {t("hooks.fieldEvent")}
           </span>
@@ -122,8 +122,8 @@ export const HookRuleForm: React.FC<{
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <label className="space-y-1">
+      <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-2 @[760px]:grid-cols-3">
+        <label className="min-w-0 space-y-1">
           <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
             {t("hooks.fieldMatcher")}
           </span>
@@ -150,7 +150,7 @@ export const HookRuleForm: React.FC<{
           )}
         </label>
 
-        <label className="space-y-1">
+        <label className="min-w-0 space-y-1">
           <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
             {t("hooks.fieldCommand")}
           </span>
@@ -165,7 +165,7 @@ export const HookRuleForm: React.FC<{
           )}
         </label>
 
-        <label className="space-y-1">
+        <label className="min-w-0 space-y-1">
           <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
             {t("hooks.fieldArgs")}
           </span>
@@ -181,12 +181,12 @@ export const HookRuleForm: React.FC<{
         </label>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <label className="space-y-1">
+      <div className="grid grid-cols-1 gap-3 @[540px]:grid-cols-2 @[760px]:grid-cols-3">
+        <label className="min-w-0 space-y-1">
           <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
             {t("hooks.fieldTimeout", { min: MIN_HOOK_TIMEOUT_MS, max: MAX_HOOK_TIMEOUT_MS })}
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <input
               type="number"
               step={100}
@@ -208,7 +208,7 @@ export const HookRuleForm: React.FC<{
           )}
         </label>
 
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1">
           <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
             {t("hooks.fieldOnFailure")}
           </span>
@@ -227,7 +227,7 @@ export const HookRuleForm: React.FC<{
           )}
         </div>
 
-        <div className="flex items-end justify-between gap-2 pb-1">
+        <div className="flex min-w-0 items-end justify-between gap-2 pb-1">
           <div className="space-y-0.5">
             <span className="block text-[11px] font-medium text-[var(--text-secondary)]">
               {t("hooks.fieldEnableRule")}

@@ -16,7 +16,9 @@ import {
 } from "#protocol/sandbox-spec";
 import {
   buildLinuxBwrapInvocation,
+  buildProxyEnv,
   buildWindowsRestrictedInvocation,
+  createNetworkFilterProxy,
   createSandboxSession,
   execInWindowsNativeSandbox,
   executeInSandbox,
@@ -809,3 +811,134 @@ test(
     assert.deepEqual(afterDirs, []);
   }
 );
+
+test("buildProxyEnv defaults NO_PROXY to empty and only exempts loopback when allowLoopback=true", () => {
+  const strictEnv = buildProxyEnv("http://127.0.0.1:9001");
+  assert.equal(strictEnv.NO_PROXY, "");
+  assert.equal(strictEnv.no_proxy, "");
+
+  const loopEnv = buildProxyEnv("http://127.0.0.1:9001", { allowLoopback: true });
+  assert.equal(loopEnv.NO_PROXY, "localhost,127.0.0.1,::1");
+  assert.equal(loopEnv.no_proxy, "localhost,127.0.0.1,::1");
+
+  const allowSpec = createSandboxSpec({
+    cwd: os.tmpdir(),
+    projectRoot: os.tmpdir(),
+    tier: "os-sandbox",
+    network: "allowlist",
+    allowedHosts: ["api.github.com"]
+  });
+  const winAllow = buildWindowsRestrictedInvocation(allowSpec, "node", ["-v"], { proxyPort: 8899 });
+  assert.equal(winAllow.env.NO_PROXY, "");
+
+  const loopSpec = createSandboxSpec({
+    cwd: os.tmpdir(),
+    projectRoot: os.tmpdir(),
+    tier: "os-sandbox",
+    network: "loopback"
+  });
+  const winLoop = buildWindowsRestrictedInvocation(loopSpec, "node", ["-v"], { proxyPort: 8899 });
+  assert.equal(winLoop.env.NO_PROXY, "localhost,127.0.0.1,::1");
+});
+
+test("B-P1-3 & B-P1-8: 容器 isolatedProxyPort 独立透传隔离且 CONNECT 提前断连不崩宿主", async (t) => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ctr-iso-"));
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+
+  const capturedProxyPorts = [];
+  const fakeContainerProbe = {
+    platform: "linux",
+    currentlySandboxed: false,
+    tiers: [{ tier: "container", label: "container", engine: "docker", available: true, kernelIsolated: true, detail: "ok" }],
+    byTier: {
+      host: { tier: "host", engine: "host", available: false, kernelIsolated: false },
+      "os-sandbox": { tier: "os-sandbox", engine: null, available: false, kernelIsolated: false },
+      container: { tier: "container", engine: "docker", available: true, kernelIsolated: true }
+    }
+  };
+
+  const session = createSandboxSession({
+    platform: "linux",
+    probeImpl: async () => fakeContainerProbe,
+    containerFactory: (cfg) => {
+      capturedProxyPorts.push(cfg.proxyPort);
+      return {
+        async exec(cmd, args) {
+          return {
+            ok: true,
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            aborted: false,
+            durationMs: 1,
+            stdout: `${cmd}:${args.join(" ")}:${cfg.proxyPort}`,
+            stderr: "",
+            requestedTier: cfg.spec.tier,
+            effectiveTier: "container",
+            fallbackUsed: false,
+            kernelIsolated: true,
+            networkEnforcedByKernel: false,
+            networkIsolationMode: "proxy-env",
+            engine: "docker",
+            tierRank: 2,
+            proxyDenials: [],
+            blockedBySandbox: false,
+            escalation: null
+          };
+        },
+        async dispose() {}
+      };
+    }
+  });
+  t.after(() => session.dispose());
+
+  const [r1, r2] = await Promise.all([
+    session.exec(
+      createSandboxSpec({ cwd: ws, projectRoot: ws, tier: "container", network: "allowlist", allowedHosts: ["a.example.com"] }),
+      { command: "echo", args: ["a"], isolatedProxy: true }
+    ),
+    session.exec(
+      createSandboxSpec({ cwd: ws, projectRoot: ws, tier: "container", network: "allowlist", allowedHosts: ["b.example.com"] }),
+      { command: "echo", args: ["b"], isolatedProxy: true }
+    )
+  ]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(capturedProxyPorts.length, 2);
+  assert.ok(capturedProxyPorts[0] > 0 && capturedProxyPorts[1] > 0);
+  assert.notEqual(capturedProxyPorts[0], capturedProxyPorts[1], "并发隔离请求应分派独立过滤代理端口");
+
+  // B-P1-8: CONNECT 等待异步 DNS 窗口期客户端立即 resetAndDestroy 不得引发未捕获 socket error
+  let resolvedCount = 0;
+  const proxy = createNetworkFilterProxy({
+    policy: "allowlist",
+    allowedHosts: ["slow.example.test"],
+    lookupImpl: async () =>
+      await new Promise((resolve) => {
+        setTimeout(() => {
+          resolvedCount += 1;
+          resolve([{ address: "93.184.216.34", family: 4 }]);
+        }, 35);
+      })
+  });
+  await proxy.start();
+  t.after(() => proxy.close());
+
+  await new Promise((resolve) => {
+    const client = net.connect({ host: "127.0.0.1", port: proxy.port }, () => {
+      client.write("CONNECT slow.example.test:443 HTTP/1.1\r\nHost: slow.example.test:443\r\n\r\n");
+      setTimeout(() => {
+        client.resetAndDestroy();
+        resolve();
+      }, 8);
+    });
+    client.on("error", () => {
+      // catch-ok: 测试端主动 RST 后忽略本地客户端关闭事件
+      resolve();
+    });
+  });
+
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(resolvedCount, 1);
+  assert.equal(proxy.running, true);
+});

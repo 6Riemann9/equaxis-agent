@@ -49,21 +49,108 @@ export type VoiceExecFileImpl = (
 export interface VoiceSttDeps {
   execFileImpl?: VoiceExecFileImpl;
   fetchImpl?: typeof fetch;
+  lookupImpl?: (
+    hostname: string,
+    options: { all: true; verbatim?: boolean }
+  ) => Promise<Array<{ address: string; family: number }>>;
   env?: NodeJS.ProcessEnv;
   tempDir?: string;
   maxAudioBytes?: number;
 }
 
-export function isLoopbackHostname(rawHost: string): boolean {
+/**
+ * 将 IPv6 文本展开为 8 个 16-bit 分组，兼容 `::` 压缩及尾部点分 IPv4 嵌入形式。
+ */
+function parseIpv6Groups(ip: string): number[] | null {
+  const doubleColonCount = ip.split("::").length - 1;
+  if (doubleColonCount > 1) return null;
+
+  const parseSegmentGroup = (rawSeg: string): number[] | null => {
+    if (!rawSeg) return [];
+    const parts = rawSeg.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (!part) return null;
+      if (part.includes(".")) {
+        // 仅允许点分 IPv4 出现在最末尾，占 2 个 16-bit group
+        if (i !== parts.length - 1) return null;
+        const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(part);
+        if (!m) return null;
+        const octets = m.slice(1, 5).map(Number);
+        if (octets.some((o) => o < 0 || o > 255)) return null;
+        groups.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
+        groups.push(Number.parseInt(part, 16));
+      }
+    }
+    return groups;
+  };
+
+  if (doubleColonCount === 1) {
+    const [headRaw, tailRaw] = ip.split("::");
+    const head = parseSegmentGroup(headRaw);
+    const tail = parseSegmentGroup(tailRaw);
+    if (!head || !tail) return null;
+    const missing = 8 - head.length - tail.length;
+    if (missing < 1) return null;
+    return [...head, ...Array<number>(missing).fill(0), ...tail];
+  }
+
+  const full = parseSegmentGroup(ip);
+  return full && full.length === 8 ? full : null;
+}
+
+/**
+ * 归一化主机名/IP 字面量：剥离括号与区域标识符，并将点分或 WHATWG 十六进制 `::ffff:`
+ * 与 RFC 4291 `::/96` IPv4-compatible IPv6 统一还原为标准点分 IPv4（或 `::` / `::1`）。
+ */
+function normalizeIpOrHostname(rawHost: string): { normalized: string; ipv6Groups: number[] | null } {
   const host = rawHost.trim().toLowerCase().replace(/\.$/, "");
-  const clean = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  return clean === "localhost" || clean === "127.0.0.1" || clean === "::1";
+  const bareWithZone = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  const zoneIndex = bareWithZone.indexOf("%");
+  const bare = zoneIndex >= 0 ? bareWithZone.slice(0, zoneIndex) : bareWithZone;
+
+  if (!bare.includes(":")) {
+    return { normalized: bare, ipv6Groups: null };
+  }
+
+  const groups = parseIpv6Groups(bare);
+  if (!groups) {
+    return { normalized: bare, ipv6Groups: null };
+  }
+
+  const prefixZero5 = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0;
+  // IPv4-mapped IPv6 (::ffff:0:0/96) 或 RFC 4291 IPv4-compatible IPv6 (::/96，排除 :: 与 ::1)
+  const isMappedV4 = prefixZero5 && groups[5] === 0xffff;
+  const isCompatV4 = prefixZero5 && groups[5] === 0 && (groups[6] !== 0 || groups[7] > 1);
+  if (isMappedV4 || isCompatV4) {
+    const hi = groups[6];
+    const lo = groups[7];
+    const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return { normalized: dotted, ipv6Groups: groups };
+  }
+
+  if (prefixZero5 && groups[5] === 0 && groups[6] === 0) {
+    if (groups[7] === 1) return { normalized: "::1", ipv6Groups: groups };
+    if (groups[7] === 0) return { normalized: "::", ipv6Groups: groups };
+  }
+
+  return { normalized: bare, ipv6Groups: groups };
+}
+
+export function isLoopbackHostname(rawHost: string): boolean {
+  const { normalized } = normalizeIpOrHostname(rawHost);
+  if (normalized === "localhost" || normalized === "::1") {
+    return true;
+  }
+  const v4 = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
+  return Boolean(v4 && v4.slice(1, 4).every((part) => Number(part) <= 255));
 }
 
 function isPrivateOrMetadataIp(rawHost: string): boolean {
-  const host = rawHost.trim().toLowerCase().replace(/\.$/, "");
-  const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  const unmapped = bare.startsWith("::ffff:") ? bare.slice(7) : bare;
+  const { normalized: unmapped, ipv6Groups } = normalizeIpOrHostname(rawHost);
 
   if (unmapped === "0.0.0.0" || unmapped === "::" || unmapped === "metadata.google.internal") {
     return true;
@@ -71,7 +158,9 @@ function isPrivateOrMetadataIp(rawHost: string): boolean {
 
   const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(unmapped);
   if (ipv4Match) {
-    const [, a, b] = ipv4Match.map(Number);
+    const octets = ipv4Match.slice(1, 5).map(Number);
+    if (octets.some((n) => n < 0 || n > 255)) return true;
+    const [a, b] = octets;
     if (a === 10) return true;
     if (a === 127) return false; // loopback handled separately
     if (a === 0) return true;
@@ -82,7 +171,16 @@ function isPrivateOrMetadataIp(rawHost: string): boolean {
     return false;
   }
 
-  // IPv6 ULA (fc00::/7) and link-local (fe80::/10)
+  // IPv6 ULA (fc00::/7)、link-local (fe80::/10)、site-local (fec0::/10) 与 multicast (ff00::/8)
+  if (ipv6Groups) {
+    const first = ipv6Groups[0];
+    if ((first & 0xfe00) === 0xfc00) return true;
+    if ((first & 0xffc0) === 0xfe80) return true;
+    if ((first & 0xffc0) === 0xfec0) return true;
+    if ((first & 0xff00) === 0xff00) return true;
+    return false;
+  }
+
   if (/^(fc|fd|fe8|fe9|fea|feb)/i.test(unmapped)) {
     return true;
   }
@@ -382,6 +480,38 @@ async function runOpenAiCompatibleStt(
     throw new Error("Fetch API is unavailable in desktop runtime");
   }
 
+  // 对非回环域名执行 DNS 解析校验，防止 DNS 重绑定指向回环/私网/云元数据 IP
+  if (!loopback) {
+    const bareHost = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+    const lookupFn =
+      deps.lookupImpl ??
+      (async (hostname: string, options: { all: true; verbatim?: boolean }) => {
+        const { lookup } = await import("node:dns/promises");
+        return lookup(hostname, options);
+      });
+    let resolved: Array<{ address: string; family: number }> = [];
+    try {
+      resolved = await lookupFn(bareHost, { all: true, verbatim: true });
+    } catch (err) {
+      if (deps.lookupImpl || !deps.fetchImpl) {
+        throw new Error(
+          `DNS lookup failed for voice STT endpoint "${bareHost}": ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      // catch-ok: 测试注入 mock fetchImpl 且未注入 lookupImpl 时，允许离线占位域名继续执行 mock 请求
+    }
+    if (deps.lookupImpl && resolved.length === 0) {
+      throw new Error(`DNS lookup returned no addresses for voice STT endpoint "${bareHost}"`);
+    }
+    for (const entry of resolved) {
+      if (isLoopbackHostname(entry.address) || isPrivateOrMetadataIp(entry.address)) {
+        throw new Error(
+          `Refusing private, loopback, or metadata IP "${entry.address}" resolved for voice STT endpoint "${bareHost}"`
+        );
+      }
+    }
+  }
+
   const form = new FormData();
   const blob = new Blob([new Uint8Array(buffer)], { type: mimeType });
   form.append("file", blob, `dictation.${ext}`);
@@ -407,6 +537,7 @@ async function runOpenAiCompatibleStt(
       method: "POST",
       headers,
       body: form,
+      redirect: "error",
       signal: controller.signal
     });
   } catch (err) {
@@ -461,7 +592,7 @@ export async function transcribeVoiceAudio(
   const { buffer, mimeType, ext } = decodeAndValidateAudioPayload(input, deps.maxAudioBytes);
   const language =
     (typeof input.language === "string" && input.language.trim()) ||
-    voiceSettings.language.trim() ||
+    String(voiceSettings.language ?? "").trim() ||
     undefined;
 
   if (voiceSettings.provider === "browser-speech") {

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { _electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
+import { assertUiInvariants } from "./ui-invariants";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..", "..");
@@ -319,6 +320,7 @@ test.describe("Equaxis Desktop MCP App 沙箱、Swarm 与自动更新 E2E", () =
       await window.getByTestId("mcp-app-reload-btn").click();
       await expect(window.getByTestId("mcp-app-sandbox-iframe")).toBeVisible({ timeout: 10_000 });
 
+      await assertUiInvariants(window, "swarm-mcp-sandbox");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -376,6 +378,7 @@ test.describe("Equaxis Desktop MCP App 沙箱、Swarm 与自动更新 E2E", () =
         timeout: 10_000
       });
 
+      await assertUiInvariants(window, "swarm-overview-board");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();
@@ -408,6 +411,7 @@ test.describe("Equaxis Desktop MCP App 沙箱、Swarm 与自动更新 E2E", () =
       );
       await expect(checkBtn).toBeEnabled({ timeout: 10_000 });
 
+      await assertUiInvariants(window, "swarm-updater-settings");
       expect(pageErrors).toEqual([]);
     } finally {
       await ctx.cleanup();

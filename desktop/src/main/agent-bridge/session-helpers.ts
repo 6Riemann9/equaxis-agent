@@ -26,6 +26,7 @@ import {
   formatInlineReviewCommentsForPrompt,
   validatePermissionModeChange
 } from "../permission-modes.js";
+import { readDesktopSettings } from "../desktop-settings.js";
 import type { ProjectRuntimeOverrides } from "../projects-service.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import { resolvePiAgentDir } from "../settings/shared.js";
@@ -522,6 +523,7 @@ export async function sessionsCreateOperation(
   ctx: {
     repoRoot: string;
     piAgentHomeDir?: string;
+    settingsFile?: string;
     nativeClient: NativeClient;
     services: EquaxisServices;
     loadPiModule: () => Promise<PiCodingAgentWithSessions>;
@@ -561,6 +563,14 @@ export async function sessionsCreateOperation(
   });
   if (!modeCheck.ok) {
     throw new Error(modeCheck.reason ?? `Permission mode "${requestedMode}" is not allowed`);
+  }
+  if (requestedMode === "bypass") {
+    const settings = readDesktopSettings(ctx.settingsFile);
+    if (!settings.code.allowBypassInSandbox) {
+      throw new Error(
+        "Bypass permissions mode is disabled in Code Settings (allowBypassInSandbox = false)."
+      );
+    }
   }
 
   let branch: string | undefined;

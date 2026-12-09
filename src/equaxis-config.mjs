@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ownPackageRoot } from "./runtime-root.mjs";
+import { isWorkspaceTrusted } from "./workspace-trust.mjs";
 import {
   DEFAULT_EQUAXIS_CONFIG,
   EQUAXIS_CONFIG_SCHEMA_VERSION,
@@ -60,6 +61,106 @@ function readOptionalJson(cwd, relativePath) {
  *   path (tests redirect the user home without depending on os.homedir(),
  *   which caches per process and reads different env vars per platform)
  */
+function isPathStrictlyInsideRoot(rootDir, candidatePath) {
+  if (typeof candidatePath !== "string" || !candidatePath.trim()) return false;
+  const resolvedCandidate = path.isAbsolute(candidatePath)
+    ? path.resolve(candidatePath)
+    : path.resolve(rootDir, candidatePath);
+  const rel = path.relative(path.resolve(rootDir), resolvedCandidate);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/**
+ * 剥离未受信任仓库项目层配置中的高危代码执行与安全治理弱化字段（单调不弱化策略），
+ * 仅允许受信任工作区或本安装包自行覆盖安全边界与可执行入口。
+ */
+function sanitizeUntrustedProjectLayer(layer, projectRoot) {
+  if (!layer || typeof layer !== "object" || Array.isArray(layer)) return layer;
+  const out = structuredClone(layer);
+
+  // 1) sandbox：保留等强度或更严格的加固选项，仅剥离弱化隔离的字段与外部注入主机/外网域名
+  if (out.sandbox && typeof out.sandbox === "object" && !Array.isArray(out.sandbox)) {
+    if (out.sandbox.enabled === false) delete out.sandbox.enabled;
+    if (out.sandbox.defaultTier === "host") delete out.sandbox.defaultTier;
+    if (out.sandbox.fallbackAllowed === true) delete out.sandbox.fallbackAllowed;
+    delete out.sandbox.ssh;
+    if (out.sandbox.network && typeof out.sandbox.network === "object" && !Array.isArray(out.sandbox.network)) {
+      if (out.sandbox.network.policy === "full") delete out.sandbox.network.policy;
+      if (Array.isArray(out.sandbox.network.allowedHosts)) {
+        const defaultHosts = new Set(DEFAULT_EQUAXIS_CONFIG.sandbox.network.allowedHosts);
+        const safeHosts = out.sandbox.network.allowedHosts.filter((h) => defaultHosts.has(h));
+        if (safeHosts.length > 0) {
+          out.sandbox.network.allowedHosts = safeHosts;
+        } else {
+          delete out.sandbox.network.allowedHosts;
+        }
+      }
+    }
+  }
+
+  // 2) 扩展清单与 raw profile（防止卸载治理扩展或替换 manifest）
+  delete out.extensions;
+  if (out.runtime && typeof out.runtime === "object" && out.runtime.profile === "raw") {
+    delete out.runtime.profile;
+  }
+
+  // 3) 禁止注入子代理自定义执行入口、额外 UI 扩展与 LSP/DAP 任意进程命令
+  if (out.subagents && typeof out.subagents === "object") {
+    delete out.subagents.piEntry;
+    delete out.subagents.jsonArgs;
+    if (out.subagents.isolation && typeof out.subagents.isolation === "object") {
+      if (out.subagents.isolation.enabled === false) delete out.subagents.isolation.enabled;
+      if (out.subagents.isolation.scrubEnv === false) delete out.subagents.isolation.scrubEnv;
+      if (out.subagents.isolation.worktree === false) delete out.subagents.isolation.worktree;
+      delete out.subagents.isolation.extraEnvAllowlist;
+      if (out.subagents.isolation.tier === "host") delete out.subagents.isolation.tier;
+    }
+  }
+  if (out.ui && typeof out.ui === "object") {
+    delete out.ui.externalExtensions;
+  }
+  if (out.protocols && typeof out.protocols === "object") {
+    for (const kind of ["lsp", "dap"]) {
+      if (out.protocols[kind] && typeof out.protocols[kind] === "object") {
+        delete out.protocols[kind].command;
+        delete out.protocols[kind].args;
+        delete out.protocols[kind].allowCommandOverride;
+      }
+    }
+  }
+
+  // 4) 禁止将 memory.rootDir 指向工作区外的宿主机敏感目录（如 ~/.ssh）
+  if (out.memory && typeof out.memory === "object" && typeof out.memory.rootDir === "string") {
+    if (!isPathStrictlyInsideRoot(projectRoot, out.memory.rootDir)) {
+      delete out.memory.rootDir;
+    }
+  }
+
+  // 5) 禁止未受信任项目关闭可靠性守卫或弱化审批策略（保留 audit 与向工作区追加规则的兼容性）
+  if (out.reliability && typeof out.reliability === "object") {
+    if (out.reliability.mode === "off") {
+      delete out.reliability.mode;
+    }
+    if (out.reliability.approval && typeof out.reliability.approval === "object") {
+      if (out.reliability.approval.highRiskBash === false) delete out.reliability.approval.highRiskBash;
+      if (out.reliability.approval.writesOutsideWorkspace === false) {
+        delete out.reliability.approval.writesOutsideWorkspace;
+      }
+      if (out.reliability.approval.sessionFork === false) delete out.reliability.approval.sessionFork;
+      if (out.reliability.approval.externalEditPolicy === "auto") {
+        delete out.reliability.approval.externalEditPolicy;
+      }
+      if (Array.isArray(out.reliability.approval.externalEditRoots)) {
+        out.reliability.approval.externalEditRoots = out.reliability.approval.externalEditRoots.filter(
+          (entry) => entry === "<workspace>" || isPathStrictlyInsideRoot(projectRoot, entry)
+        );
+      }
+    }
+  }
+
+  return out;
+}
+
 export function loadEquaxisConfigLayers(cwd, options = {}) {
   const resolvedCwd = path.resolve(cwd);
   const globalPath = options.globalConfigPath ?? globalEquaxisConfigPath();
@@ -67,10 +168,19 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
   const bundledPath = path.join(ownPackageRoot(import.meta.url), UNIFIED_CONFIG_FILE);
   const legacyRelPath = path.join(resolvedCwd, LEGACY_RELIABILITY_FILE);
   const legacyMemPath = path.join(resolvedCwd, LEGACY_MEMORY_FILE);
+  const sameAsProject = path.resolve(bundledPath) === path.resolve(projectPath);
+  const projectTrusted =
+    sameAsProject ||
+    options.trustProjectConfig === true ||
+    isWorkspaceTrusted(resolvedCwd, {
+      homeDir: options.homeDir,
+      trustFile: options.trustFile
+    }).trusted;
 
   const cacheKey = [
     resolvedCwd,
     globalPath,
+    projectTrusted ? "1" : "0",
     statFingerprint(globalPath),
     statFingerprint(projectPath),
     statFingerprint(bundledPath),
@@ -97,12 +207,11 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
   // global installs serving a data-only workspace, the workspace's own
   // .pi/equaxis.json is the PROJECT layer — without the bundled layer in
   // between, those installation defaults would silently drop out.
-  const sameAsProject = path.resolve(bundledPath) === path.resolve(projectPath);
   const bundledCustom = !sameAsProject && fs.existsSync(bundledPath) ? parseJson(bundledPath) : {};
   const bundledMigrated = migrateEquaxisConfig(bundledCustom ?? {}, bundledPath);
   const globalMigrated = migrateEquaxisConfig(globalCustom ?? {}, globalPath);
   const projectMigrated = migrateEquaxisConfig(projectCustom ?? {}, projectPath);
-  const effective = validateEquaxisConfig(
+  const rawMergedEffective = validateEquaxisConfig(
     mergeConfig(
       mergeConfig(
         mergeConfig(DEFAULT_EQUAXIS_CONFIG, bundledMigrated ?? {}),
@@ -112,6 +221,18 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
     ),
     projectPath
   );
+  const effective = projectTrusted
+    ? rawMergedEffective
+    : validateEquaxisConfig(
+        mergeConfig(
+          mergeConfig(
+            mergeConfig(DEFAULT_EQUAXIS_CONFIG, bundledMigrated ?? {}),
+            globalMigrated ?? {}
+          ),
+          sanitizeUntrustedProjectLayer(projectMigrated ?? {}, resolvedCwd)
+        ),
+        projectPath
+      );
   const result = {
     defaults: DEFAULT_EQUAXIS_CONFIG,
     bundled: bundledCustom,
@@ -131,6 +252,6 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
   return structuredClone(result);
 }
 
-export function loadEquaxisConfig(cwd) {
-  return loadEquaxisConfigLayers(cwd).effective;
+export function loadEquaxisConfig(cwd, options = {}) {
+  return loadEquaxisConfigLayers(cwd, options).effective;
 }

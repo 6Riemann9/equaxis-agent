@@ -10,8 +10,8 @@ pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let raw = path.to_string_lossy();
-        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{}", rest));
+        if raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
+            return PathBuf::from(format!(r"\\{}", &raw[8..]));
         }
         if let Some(rest) = raw.strip_prefix(r"\\?\") {
             return PathBuf::from(rest);
@@ -139,10 +139,7 @@ pub fn validate_rel_path(rel: &str) -> Result<PathBuf, String> {
 
     let trimmed = rel.trim();
     if trimmed.is_empty() {
-        return Ok(PathBuf::new());
-    }
-    if trimmed == "." && rel == "." {
-        return Ok(PathBuf::new());
+        return Err(format!("Whitespace-only relative path is not allowed: '{}'", rel));
     }
 
     if trimmed.starts_with('/') || trimmed.starts_with('\\') {
@@ -192,19 +189,25 @@ pub fn validate_non_empty_rel_path(rel: &str) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
-/// Validate a single safe directory name (no separators, no traversal, no leading dash).
+/// Validate a single safe directory name (no separators, no traversal, no leading dash, no trailing dots/spaces, no Windows reserved device names).
 pub fn validate_single_dir_name(name: &str) -> Result<String, String> {
+    if name.ends_with(' ') || name.ends_with('.') {
+        return Err(format!("Invalid directory name (trailing dot or space): '{}'", name));
+    }
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err("Directory name must not be empty".to_string());
     }
-    if trimmed.contains('\0')
+    if trimmed.chars().any(|c| c.is_control())
+        || trimmed.contains('\0')
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains(':')
         || trimmed == "."
         || trimmed == ".."
         || trimmed.starts_with('-')
+        || trimmed.ends_with('.')
+        || is_windows_reserved_device_name(trimmed)
     {
         return Err(format!("Invalid directory name: '{}'", name));
     }
@@ -426,11 +429,22 @@ pub fn resolve_sandboxed_leaf_no_follow(root: &Path, rel_path: &str) -> Result<P
                 return Err(format!("Invalid relative path component in '{}'", rel_path));
             };
             cursor.push(seg);
-            if let Ok(meta) = fs::symlink_metadata(&cursor) {
-                if is_symlink_or_reparse(&meta) {
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(format!(
+                            "Sandbox violation: parent component of '{}' is a symlink or reparse point",
+                            rel_path
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => {
                     return Err(format!(
-                        "Sandbox violation: parent component of '{}' is a symlink or reparse point",
-                        rel_path
+                        "Failed to inspect parent component '{}' of '{}': {}",
+                        cursor.display(),
+                        rel_path,
+                        e
                     ));
                 }
             }
@@ -765,8 +779,30 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    fn create_ntfs_junction(link: &Path, target: &Path) {
+        let out = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("spawn cmd.exe mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[test]
     fn rejects_nul_bytes_and_parent_traversal() {
+        assert!(validate_rel_path(" ").is_err());
+        assert!(validate_rel_path("   ").is_err());
+        assert!(validate_rel_path("\t").is_err());
+        let root_guard = TempDirGuard::new("equaxis-pg-ws");
+        assert!(resolve_sandboxed_existing_path(&root_guard.path, "   ").is_err());
+
         assert!(validate_rel_path("a\0b").is_err());
         assert!(validate_rel_path("..").is_err());
         assert!(validate_rel_path("../secret").is_err());
@@ -804,11 +840,25 @@ mod tests {
                 strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\dir")),
                 PathBuf::from(r"\\server\share\dir")
             );
+            assert_eq!(
+                strip_windows_verbatim(Path::new(r"\\?\unc\server\share\dir")),
+                PathBuf::from(r"\\server\share\dir")
+            );
         }
         assert_eq!(
             strip_windows_verbatim(Path::new("relative/path")),
             PathBuf::from("relative/path")
         );
+    }
+
+    #[test]
+    fn validate_single_dir_name_rejects_reserved_trailing_and_control() {
+        assert_eq!(validate_single_dir_name("valid-dir_1").unwrap(), "valid-dir_1");
+        assert!(validate_single_dir_name("CON").is_err());
+        assert!(validate_single_dir_name("nul.txt").is_err());
+        assert!(validate_single_dir_name("foo.").is_err());
+        assert!(validate_single_dir_name("foo ").is_err());
+        assert!(validate_single_dir_name("a\tb").is_err());
     }
 
     #[test]
@@ -833,20 +883,48 @@ mod tests {
         // Attempt direct traversal
         assert!(resolve_sandboxed_existing_path(&root_guard.path, "../outside").is_err());
 
-        // Symlink escape test
+        // Symlink / NTFS Junction escape test
         let outside_secret = outside_guard.path.join("secret.txt");
         fs::write(&outside_secret, "top-secret").unwrap();
-        let link_path = root_guard.path.join("escape_link.txt");
 
-        #[cfg(unix)]
-        let symlink_created = std::os::unix::fs::symlink(&outside_secret, &link_path).is_ok();
         #[cfg(windows)]
-        let symlink_created =
-            std::os::windows::fs::symlink_file(&outside_secret, &link_path).is_ok();
+        {
+            let escape_junc = root_guard.path.join("escape_junc");
+            create_ntfs_junction(&escape_junc, &outside_guard.path);
+            assert!(
+                resolve_sandboxed_existing_path(&root_guard.path, "escape_junc/secret.txt").is_err(),
+                "NTFS junction escaping root must be rejected for existing path"
+            );
+            assert!(
+                resolve_sandboxed_path_allow_missing(&root_guard.path, "escape_junc/new_file.txt")
+                    .is_err(),
+                "NTFS junction escaping root must be rejected for allow_missing path"
+            );
+            assert!(
+                resolve_sandboxed_leaf_no_follow(&root_guard.path, "escape_junc/new_file.txt")
+                    .is_err(),
+                "NTFS junction escaping root must be rejected for leaf_no_follow path"
+            );
+        }
 
-        if symlink_created {
+        let link_path = root_guard.path.join("escape_link.txt");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_secret, &link_path)
+                .expect("create unix symlink");
             let res = resolve_sandboxed_existing_path(&root_guard.path, "escape_link.txt");
             assert!(res.is_err(), "symlink escaping root must be rejected");
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_file(&outside_secret, &link_path) {
+                Ok(()) => {
+                    let res = resolve_sandboxed_existing_path(&root_guard.path, "escape_link.txt");
+                    assert!(res.is_err(), "symlink escaping root must be rejected");
+                }
+                Err(e) if e.raw_os_error() == Some(1314) => {}
+                Err(e) => panic!("unexpected error creating windows symlink_file: {}", e),
+            }
         }
     }
 
@@ -905,33 +983,28 @@ mod tests {
         #[cfg(windows)]
         {
             let junc = root_guard.path.join("tmp_junc");
-            let out = std::process::Command::new("cmd.exe")
-                .args(["/C", "mklink", "/J"])
-                .arg(&junc)
-                .arg(&protected)
-                .output()
-                .expect("spawn mklink");
-            if out.status.success() {
-                let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_junc").unwrap();
-                assert_eq!(leaf.file_name().and_then(|n| n.to_str()), Some("tmp_junc"));
-                assert!(remove_unfollowed_entry(&leaf, true).unwrap());
-                assert!(
-                    fs::symlink_metadata(&junc).is_err(),
-                    "junction must be removed"
-                );
-                assert!(
-                    important.is_file(),
-                    "target file inside protected_src must survive"
-                );
-            }
+            create_ntfs_junction(&junc, &protected);
+            assert!(
+                resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_junc/important.ts").is_err(),
+                "intermediate NTFS junction component must be rejected by leaf_no_follow"
+            );
+            let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_junc").unwrap();
+            assert_eq!(leaf.file_name().and_then(|n| n.to_str()), Some("tmp_junc"));
+            assert!(remove_unfollowed_entry(&leaf, true).unwrap());
+            assert!(
+                fs::symlink_metadata(&junc).is_err(),
+                "junction must be removed"
+            );
+            assert!(
+                important.is_file(),
+                "target file inside protected_src must survive"
+            );
         }
 
         let dir_link = root_guard.path.join("tmp_dir_link");
         #[cfg(unix)]
-        let dir_linked = std::os::unix::fs::symlink(&protected, &dir_link).is_ok();
-        #[cfg(windows)]
-        let dir_linked = std::os::windows::fs::symlink_dir(&protected, &dir_link).is_ok();
-        if dir_linked {
+        {
+            std::os::unix::fs::symlink(&protected, &dir_link).expect("create dir symlink");
             let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_dir_link").unwrap();
             assert_eq!(
                 leaf.file_name().and_then(|n| n.to_str()),
@@ -941,13 +1014,29 @@ mod tests {
             assert!(fs::symlink_metadata(&dir_link).is_err());
             assert!(important.is_file());
         }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_dir(&protected, &dir_link) {
+                Ok(()) => {
+                    let leaf =
+                        resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_dir_link").unwrap();
+                    assert_eq!(
+                        leaf.file_name().and_then(|n| n.to_str()),
+                        Some("tmp_dir_link")
+                    );
+                    assert!(remove_unfollowed_entry(&leaf, true).unwrap());
+                    assert!(fs::symlink_metadata(&dir_link).is_err());
+                    assert!(important.is_file());
+                }
+                Err(e) if e.raw_os_error() == Some(1314) => {}
+                Err(e) => panic!("unexpected error creating symlink_dir: {}", e),
+            }
+        }
 
         let file_link = root_guard.path.join("tmp_file_link");
         #[cfg(unix)]
-        let file_linked = std::os::unix::fs::symlink(&important, &file_link).is_ok();
-        #[cfg(windows)]
-        let file_linked = std::os::windows::fs::symlink_file(&important, &file_link).is_ok();
-        if file_linked {
+        {
+            std::os::unix::fs::symlink(&important, &file_link).expect("create file symlink");
             let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_file_link").unwrap();
             assert_eq!(
                 leaf.file_name().and_then(|n| n.to_str()),
@@ -956,6 +1045,24 @@ mod tests {
             assert!(remove_unfollowed_entry(&leaf, false).unwrap());
             assert!(fs::symlink_metadata(&file_link).is_err());
             assert!(important.is_file());
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_file(&important, &file_link) {
+                Ok(()) => {
+                    let leaf =
+                        resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_file_link").unwrap();
+                    assert_eq!(
+                        leaf.file_name().and_then(|n| n.to_str()),
+                        Some("tmp_file_link")
+                    );
+                    assert!(remove_unfollowed_entry(&leaf, false).unwrap());
+                    assert!(fs::symlink_metadata(&file_link).is_err());
+                    assert!(important.is_file());
+                }
+                Err(e) if e.raw_os_error() == Some(1314) => {}
+                Err(e) => panic!("unexpected error creating symlink_file: {}", e),
+            }
         }
     }
 }

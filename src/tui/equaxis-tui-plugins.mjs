@@ -139,7 +139,8 @@ function findPackageDirs(pkgName, searchRoots) {
 
 /**
  * 解析并去重所有配置的第三方 UI 扩展（支持文件路径与 npm 包名）。
- * @param {{ unifiedConfig?: any, env?: Record<string, string | undefined>, cwd?: string, agentDir?: string, homeDir?: string }} [options]
+ * 当 `allowProjectExtensions === false`（未受信任工作区）时，忽略项目配置文件注入与项目目录内本地路径/node_modules 解析。
+ * @param {{ unifiedConfig?: any, env?: Record<string, string | undefined>, cwd?: string, agentDir?: string, homeDir?: string, allowProjectExtensions?: boolean }} [options]
  * @returns {{ requested: string[], resolved: string[], unresolved: string[] }}
  */
 export function resolveExternalUiExtensions({
@@ -147,11 +148,13 @@ export function resolveExternalUiExtensions({
   env = process.env,
   cwd = process.cwd(),
   agentDir = "",
-  homeDir = os.homedir()
+  homeDir = os.homedir(),
+  allowProjectExtensions = true
 } = {}) {
-  const fromConfig = Array.isArray(unifiedConfig?.ui?.externalExtensions)
-    ? unifiedConfig.ui.externalExtensions.map((x) => String(x ?? "").trim()).filter(Boolean)
-    : [];
+  const fromConfig =
+    allowProjectExtensions && Array.isArray(unifiedConfig?.ui?.externalExtensions)
+      ? unifiedConfig.ui.externalExtensions.map((x) => String(x ?? "").trim()).filter(Boolean)
+      : [];
   const fromEnv = parseEnvExtensionList(env?.EQUAXIS_EXTRA_EXTENSIONS);
   const requested = [...new Set([...fromConfig, ...fromEnv])];
 
@@ -160,12 +163,13 @@ export function resolveExternalUiExtensions({
   }
 
   const resolvedCwd = path.resolve(cwd || process.cwd());
-  const searchRoots = [
-    resolvedCwd,
-    path.join(resolvedCwd, ".pi"),
+  const globalAgentRoots = [
     agentDir ? path.resolve(agentDir) : "",
     path.join(homeDir || os.homedir(), ".pi", "agent")
   ].filter(Boolean);
+  const searchRoots = allowProjectExtensions
+    ? [resolvedCwd, path.join(resolvedCwd, ".pi"), ...globalAgentRoots]
+    : [...globalAgentRoots];
 
   const resolved = [];
   const seenResolved = new Set();
@@ -180,6 +184,11 @@ export function resolveExternalUiExtensions({
 
   for (const spec of requested) {
     if (isExplicitPathSpecifier(spec)) {
+      if (!allowProjectExtensions) {
+        // 未受信任工作区禁止按工作区相对或本地绝对路径直接加载任意代码扩展
+        unresolved.push(spec);
+        continue;
+      }
       const target = path.resolve(resolvedCwd, spec);
       if (fs.existsSync(target)) {
         try {

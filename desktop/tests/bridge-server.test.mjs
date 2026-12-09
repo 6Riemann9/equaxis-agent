@@ -56,10 +56,14 @@ test("loopback Host and Origin header validators block DNS rebinding & cross-sit
   assert.equal(isLoopbackHostHeader("user@127.0.0.1:30142"), false);
 
   assert.equal(isLoopbackOriginAllowed(undefined), true);
-  assert.equal(isLoopbackOriginAllowed("http://127.0.0.1:5173"), true);
+  assert.equal(isLoopbackOriginAllowed("http://127.0.0.1:5173"), false);
+  assert.equal(isLoopbackOriginAllowed("http://127.0.0.1:5173", undefined, { allowDevOrigin: true }), true);
   assert.equal(isLoopbackOriginAllowed("http://localhost:30142"), true);
   assert.equal(isLoopbackOriginAllowed("http://[::1]:30142"), true);
   assert.equal(isLoopbackOriginAllowed("equaxis://app"), true);
+  assert.equal(isLoopbackOriginAllowed("", "same-site"), false);
+  assert.equal(isLoopbackOriginAllowed(undefined, "same-origin", { refererHeader: "http://127.0.0.1:9999/evil" }), false);
+  assert.equal(isLoopbackOriginAllowed(undefined, "same-origin", { refererHeader: "equaxis://app/index.html" }), true);
   assert.equal(isLoopbackOriginAllowed("http://127.0.0.1:9999"), false);
   assert.equal(isLoopbackOriginAllowed("null"), false);
   assert.equal(isLoopbackOriginAllowed("https://attacker.example"), false);
@@ -67,6 +71,13 @@ test("loopback Host and Origin header validators block DNS rebinding & cross-sit
 
   assert.equal(
     validateLoopbackRequestHeaders({ host: "127.0.0.1:30142", origin: "http://localhost:5173" }).ok,
+    false
+  );
+  assert.equal(
+    validateLoopbackRequestHeaders(
+      { host: "127.0.0.1:30142", origin: "http://localhost:5173" },
+      { allowDevOrigin: true }
+    ).ok,
     true
   );
   assert.equal(
@@ -111,6 +122,14 @@ test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin,
   assert.equal(homeRes.status, 200);
   const homeHtml = await homeRes.text();
   assert.match(homeHtml, new RegExp(`name="equaxis-bridge-token" content="${handle.authToken}"`));
+  const homeCsp = homeRes.headers.get("content-security-policy") ?? "";
+  assert.match(homeCsp, /script-src 'self'/);
+  assert.match(homeCsp, /frame-ancestors 'none'/);
+  assert.match(homeCsp, /form-action 'none'/);
+  assert.ok(
+    homeCsp.includes(`ws://127.0.0.1:${handle.port}`) || homeCsp.includes("default-src 'none'"),
+    "Bridge 首页响应必须附带严格 CSP"
+  );
 
   const unauthBootRes = await fetch(`${handle.url}/api/bootstrap`);
   assert.equal(unauthBootRes.status, 401);
@@ -217,11 +236,14 @@ test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin,
   assert.equal(typeof harnessJson.policyRuleVersion, "string");
   assert.ok(Array.isArray(harnessJson.doctor.checks));
 
-  // 5. WebSocket /ws 拒绝恶意 Origin 与无 Token 连接，接受受信任 loopback+Token 并广播事件
+  // 5. WebSocket /ws 拒绝恶意 Origin、无 Token 与默认禁用的 ?token=，接受子协议认证并仅回显 equaxis.v1
   await new Promise((resolve) => {
     const evilWs = new WebSocket(
-      `ws://127.0.0.1:${handle.port}/ws?token=${encodeURIComponent(handle.authToken)}`,
-      { origin: "https://evil.example" }
+      `ws://127.0.0.1:${handle.port}/ws`,
+      {
+        origin: "https://evil.example",
+        headers: { "X-Equaxis-Token": handle.authToken }
+      }
     );
     evilWs.on("unexpected-response", (_req, res) => {
       assert.equal(res.statusCode, 403);
@@ -229,6 +251,19 @@ test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin,
       resolve();
     });
     evilWs.on("error", () => resolve());
+  });
+
+  await new Promise((resolve) => {
+    const queryTokenWs = new WebSocket(
+      `ws://127.0.0.1:${handle.port}/ws?token=${encodeURIComponent(handle.authToken)}`,
+      { origin: `http://127.0.0.1:${handle.port}` }
+    );
+    queryTokenWs.on("unexpected-response", (_req, res) => {
+      assert.equal(res.statusCode, 401);
+      queryTokenWs.close();
+      resolve();
+    });
+    queryTokenWs.on("error", () => resolve());
   });
 
   await new Promise((resolve) => {
@@ -243,9 +278,11 @@ test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin,
     unauthWs.on("error", () => resolve());
   });
 
+  const authSubprotocol = `equaxis.auth.${Buffer.from(handle.authToken, "utf8").toString("base64url")}`;
   const wsReceived = await new Promise((resolve, reject) => {
     const ws = new WebSocket(
-      `ws://127.0.0.1:${handle.port}/ws?token=${encodeURIComponent(handle.authToken)}`,
+      `ws://127.0.0.1:${handle.port}/ws`,
+      ["equaxis.v1", authSubprotocol],
       {
         origin: `http://127.0.0.1:${handle.port}`
       }
@@ -255,6 +292,7 @@ test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin,
       reject(new Error("Timed out waiting for WS preview.event"));
     }, 5000);
     ws.on("open", async () => {
+      assert.equal(ws.protocol, "equaxis.v1", "服务端绝不能在 Sec-WebSocket-Protocol 回显 auth token");
       // 触发 preview.event 广播
       await fetch(`${handle.url}/api/rpc`, {
         method: "POST",
@@ -585,4 +623,42 @@ rl.on("line", (line) => {
   t.after(() => badHandle.close());
   const badUrlRes = await fetch(`${badHandle.url}/%E0%A4%A`);
   assert.equal(badUrlRes.status, 400);
+
+  // 7. Stage 1 回归: bridgeCsp 放行本地 loopback TTS / HTTPS connect-src，且 Web Bridge 提供独立 MCP App 沙箱文档路由
+  const htmlPageRes = await fetch(`${badHandle.url}/`);
+  assert.equal(htmlPageRes.status, 200);
+  const bridgeCspHeader = String(htmlPageRes.headers.get("content-security-policy") ?? "");
+  assert.match(bridgeCspHeader, /connect-src[^;]*http:\/\/127\.0\.0\.1:\*/);
+  assert.match(bridgeCspHeader, /connect-src[^;]*https:/);
+
+  const unauthDocPost = await fetch(`${badHandle.url}/api/mcp-sandbox-doc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ html: "<!doctype html><html><body>hi</body></html>" })
+  });
+  assert.equal(unauthDocPost.status, 401);
+
+  const docPostRes = await fetch(`${badHandle.url}/api/mcp-sandbox-doc`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Equaxis-Token": badHandle.authToken
+    },
+    body: JSON.stringify({ html: "<!doctype html><html><body><script>window.__ok=1</script></body></html>" })
+  });
+  assert.equal(docPostRes.status, 200);
+  const docPostJson = await docPostRes.json();
+  assert.equal(docPostJson.ok, true);
+  assert.match(docPostJson.url, /^\/api\/mcp-sandbox-doc\/[0-9a-f-]{36}\.html$/i);
+
+  const docGetRes = await fetch(`${badHandle.url}${docPostJson.url}`);
+  assert.equal(docGetRes.status, 200);
+  const docCsp = String(docGetRes.headers.get("content-security-policy") ?? "");
+  assert.match(docCsp, /sandbox allow-scripts/);
+  assert.match(docCsp, /script-src 'unsafe-inline'/);
+  assert.equal(docGetRes.headers.get("x-frame-options"), null);
+  assert.match(await docGetRes.text(), /window\.__ok=1/);
+
+  const missingDocRes = await fetch(`${badHandle.url}/api/mcp-sandbox-doc/00000000-0000-0000-0000-000000000000.html`);
+  assert.equal(missingDocRes.status, 404);
 });

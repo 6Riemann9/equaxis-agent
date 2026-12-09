@@ -4,6 +4,7 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
 
 import {
   assertUrlAllowed,
@@ -490,6 +491,7 @@ test("reliability-harness enforces EQUAXIS_DESKTOP_PERMISSION_MODE, delays Stale
     "utf8"
   );
   process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
+  trustWorkspace(ws);
   process.chdir(ws);
 
   let harness;
@@ -763,6 +765,7 @@ test("evaluateConnectorPolicy and evaluateToolResultContractFromEvent enforce co
     "utf8"
   );
   process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
+  trustWorkspace(ws);
   process.chdir(ws);
 
   let harness;

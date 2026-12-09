@@ -1,12 +1,14 @@
 import path from "node:path";
 import { killProcessTree } from "#sandbox/process-tree";
 import { createDefaultPiRpcSessionBackend } from "./pi-rpc-backend.mjs";
+import { validateSafePiRpcSpawnArgs } from "./rpc-helpers.mjs";
 import {
   createHubError,
   isPidAlive,
   normalizeFsPathForCompare,
   nowIso,
   pauseAsyncMs,
+  sanitizeDiagnosticSummary,
   sanitizeIdentifier,
   scrubValueSecrets
 } from "./security-utils.mjs";
@@ -20,6 +22,124 @@ import {
   resolveManagedApprovalInRegistry,
   syncSessionPendingApprovals
 } from "./session-approvals.mjs";
+
+const DANGEROUS_SPAWN_ENV_KEYS = new Set([
+  "PATH", "PATHEXT", "NODE_OPTIONS", "LD_PRELOAD", "LD_LIBRARY_PATH", "ELECTRON_RUN_AS_NODE",
+  "COMSPEC", "SHELL", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PI_CODING_AGENT_DIR",
+  "TEMP", "TMP", "TMPDIR", "EQUAXIS_SANDBOXED", "EQUAXIS_SANDBOX_BACKEND",
+  "EQUAXIS_HUB_TOKEN", "EQUAXIS_BRIDGE_TOKEN", "IFS",
+  "PYTHONSTARTUP", "PYTHONPATH", "RUBYOPT", "PERL5OPT"
+]);
+const DANGEROUS_SPAWN_ENV_PREFIXES = ["DYLD_", "LD_", "BASH_FUNC_"];
+
+/**
+ * 过滤 Hub 拉起子进程时由外部参数注入的危险环境变量（防 DLL/LD_PRELOAD/NODE_OPTIONS/沙箱伪造等提权）。
+ */
+export function sanitizeSpawnEnv(rawEnv) {
+  if (!rawEnv || typeof rawEnv !== "object" || Array.isArray(rawEnv)) return undefined;
+  const out = {};
+  for (const [key, val] of Object.entries(rawEnv)) {
+    if (typeof key !== "string" || !key || key.includes("\0") || key.includes("=")) continue;
+    if (typeof val !== "string" && val !== undefined) continue;
+    if (typeof val === "string" && val.includes("\0")) continue;
+    const upperKey = key.toUpperCase();
+    if (DANGEROUS_SPAWN_ENV_KEYS.has(upperKey)) continue;
+    if (DANGEROUS_SPAWN_ENV_PREFIXES.some((prefix) => upperKey.startsWith(prefix))) continue;
+    out[key] = val;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+const CRITICAL_UNSET_ENV_KEYS = new Set([
+  ...DANGEROUS_SPAWN_ENV_KEYS,
+  "SYSTEMROOT",
+  "WINDIR",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "USERDOMAIN",
+  "EQUAXIS_DESKTOP_PERMISSION_MODE",
+  "EQUAXIS_DESKTOP_EXECUTION_ENV"
+]);
+
+/**
+ * 过滤外部传入的环境变量删除键列表（仅用于代理清除等安全场景，禁止删除 PATH/系统/沙箱关键键）。
+ */
+export function sanitizeUnsetEnvKeys(rawKeys) {
+  if (!Array.isArray(rawKeys)) return undefined;
+  const out = [];
+  const seen = new Set();
+  for (const key of rawKeys) {
+    if (typeof key !== "string") continue;
+    const trimmed = key.trim();
+    if (!trimmed || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) continue;
+    const upper = trimmed.toUpperCase();
+    if (CRITICAL_UNSET_ENV_KEYS.has(upper)) continue;
+    if (DANGEROUS_SPAWN_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))) continue;
+    if (seen.has(upper)) continue;
+    seen.add(upper);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * 校验并返回白名单化的子进程 `args`，非法参数直接抛 400 EINVAL。
+ */
+export function sanitizeSpawnArgs(rawArgs) {
+  if (rawArgs === undefined || rawArgs === null) return undefined;
+  const safe = validateSafePiRpcSpawnArgs(rawArgs);
+  return safe.length > 0 ? safe : undefined;
+}
+
+/**
+ * 将托管会话后端抛出的原始错误收敛为带安全状态码与脱敏摘要的可观测 Hub 错误。
+ */
+function wrapManagedSessionBackendError(error, defaultCode, defaultMessage, activeToken = "") {
+  if (
+    error &&
+    typeof error === "object" &&
+    ((typeof error.publicMessage === "string" && error.publicMessage.trim()) ||
+      Number.isInteger(error.statusCode))
+  ) {
+    return error;
+  }
+  const rawMsg = error instanceof Error ? error.message : String(error ?? "");
+  const summary = sanitizeDiagnosticSummary(rawMsg, { maxLength: 400, activeToken });
+  const finalMsg = summary || defaultMessage;
+
+  let mappedCode = defaultCode;
+  let statusCode = 500;
+  if (
+    /No API key found for|No model selected|Authentication failed|Invalid API key|\b401\b|Unauthorized/i.test(
+      rawMsg
+    )
+  ) {
+    mappedCode = "EAUTHREQUIRED";
+    statusCode = 400;
+  } else if (/already processing|specify streamingBehavior/i.test(rawMsg)) {
+    mappedCode = "EBUSY";
+    statusCode = 409;
+  } else if (/timed?\s*out/i.test(rawMsg)) {
+    mappedCode = "ETIMEOUT";
+    statusCode = 504;
+  } else if (/ECONNREFUSED|ENOTFOUND|ECONNRESET|fetch failed|connect ECONN/i.test(rawMsg)) {
+    mappedCode = "EUPSTREAMUNREACHABLE";
+    statusCode = 502;
+  }
+
+  return createHubError(finalMsg, mappedCode, {
+    statusCode,
+    publicMessage: finalMsg
+  });
+}
+
+async function invokeBackendCall(fn, defaultCode, defaultMessage, activeToken = "") {
+  try {
+    return await fn();
+  } catch (error) {
+    throw wrapManagedSessionBackendError(error, defaultCode, defaultMessage, activeToken);
+  }
+}
 
 /**
  * 创建 Hub 托管会话注册表与全生命周期调度器。
@@ -46,6 +166,16 @@ export function createManagedSessionRegistry({
     });
   };
 
+  const listEntryApprovalRules = (entry) => {
+    if (typeof entry?.backend?.listSessionApprovalRules !== "function") return [];
+    try {
+      const list = entry.backend.listSessionApprovalRules();
+      return Array.isArray(list) ? list.map((rule) => scrubValueSecrets(rule, token)) : [];
+    } catch {
+      return [];
+    }
+  };
+
   const summarizeManagedSession = (entry) => {
     syncSessionPendingApprovals(entry, storage, token);
     const pendingApprovals = [...entry.pendingApprovals.values()].map((item) => ({
@@ -53,6 +183,7 @@ export function createManagedSessionRegistry({
       sessionId: entry.sessionId,
       cwd: entry.cwd
     }));
+    const sessionApprovalRules = listEntryApprovalRules(entry);
     const livePid = entry.pid ?? extractBackendPid(entry.backend);
     if (livePid && isPidAlive(livePid)) {
       entry.pid = livePid;
@@ -85,6 +216,7 @@ export function createManagedSessionRegistry({
       lastCursor: entry.lastCursor,
       pendingApprovals,
       pendingApprovalCount: pendingApprovals.length,
+      sessionApprovalRules,
       detached: Boolean(entry.detached),
       permissionMode: entry.permissionMode,
       executionEnv: entry.executionEnv,
@@ -290,10 +422,14 @@ export function createManagedSessionRegistry({
     if (!sessionId) {
       throw createHubError("sessionId is required", "EINVAL", { statusCode: 400 });
     }
+    const sanitizedArgs = sanitizeSpawnArgs(rawParams.args);
+    const sanitizedUnsetEnv = sanitizeUnsetEnvKeys(rawParams.unsetEnv);
+    assertWriteLock(sessionId, rawParams);
 
     while (startingSessions.has(sessionId)) {
       await startingSessions.get(sessionId).catch(() => null);
     }
+    assertWriteLock(sessionId, rawParams);
 
     const runEnsure = async () => {
       const existing = managedSessions.get(sessionId);
@@ -449,6 +585,7 @@ export function createManagedSessionRegistry({
             platform,
             spawnImpl,
             isSandboxed,
+            activeToken: token,
             onChildPid: (pid) => {
               entry.pid = pid;
               trackedChildPids.add(pid);
@@ -469,8 +606,9 @@ export function createManagedSessionRegistry({
           thinkingLevel,
           executionEnv,
           sshHost: effectiveSshHost,
-          env: rawParams.env && typeof rawParams.env === "object" ? rawParams.env : undefined,
-          args: Array.isArray(rawParams.args) ? rawParams.args : undefined
+          env: sanitizeSpawnEnv(rawParams.env),
+          ...(sanitizedUnsetEnv ? { unsetEnv: sanitizedUnsetEnv } : {}),
+          ...(sanitizedArgs ? { args: sanitizedArgs } : {})
         });
       } catch (err) {
         entry.unsubscribeEvent?.();
@@ -569,13 +707,19 @@ export function createManagedSessionRegistry({
     }
     const streamingBehavior =
       rawParams.streamingBehavior || (entry.isRunning ? "steer" : undefined);
-    const promptResult = await entry.backend.prompt({
-      message: rawParams.message,
-      ...(Array.isArray(rawParams.images) && rawParams.images.length > 0
-        ? { images: rawParams.images }
-        : {}),
-      ...(streamingBehavior ? { streamingBehavior } : {})
-    });
+    const promptResult = await invokeBackendCall(
+      () =>
+        entry.backend.prompt({
+          message: rawParams.message,
+          ...(Array.isArray(rawParams.images) && rawParams.images.length > 0
+            ? { images: rawParams.images }
+            : {}),
+          ...(streamingBehavior ? { streamingBehavior } : {})
+        }),
+      "EPROMPTFAILED",
+      "Managed session prompt failed",
+      token
+    );
     const disposition =
       typeof promptResult === "string"
         ? promptResult
@@ -644,7 +788,12 @@ export function createManagedSessionRegistry({
         statusCode: 501
       });
     }
-    const data = await entry.backend.setModel(provider, modelId);
+    const data = await invokeBackendCall(
+      () => entry.backend.setModel(provider, modelId),
+      "EMODELFAILED",
+      "Failed to switch managed session model",
+      token
+    );
     entry.model = { provider, modelId };
     entry.modelLabel = `${provider}/${modelId}`;
     return {
@@ -672,7 +821,12 @@ export function createManagedSessionRegistry({
       );
     }
     const prevThinkingLevel = entry.thinkingLevel;
-    const applied = await entry.backend.setThinkingLevel(level);
+    const applied = await invokeBackendCall(
+      () => entry.backend.setThinkingLevel(level),
+      "ETHINKINGFAILED",
+      "Failed to update managed session thinking level",
+      token
+    );
     const actualLevel =
       (typeof applied === "string" && applied.trim()) ||
       (entry.thinkingLevel !== prevThinkingLevel ? entry.thinkingLevel : undefined) ||
@@ -697,7 +851,12 @@ export function createManagedSessionRegistry({
       typeof rawParams.customInstructions === "string" && rawParams.customInstructions.trim()
         ? rawParams.customInstructions.trim()
         : undefined;
-    const data = await entry.backend.compact(customInstructions);
+    const data = await invokeBackendCall(
+      () => entry.backend.compact(customInstructions),
+      "ECOMPACTFAILED",
+      "Failed to compact managed session",
+      token
+    );
     return {
       ok: true,
       sessionId,
@@ -745,8 +904,97 @@ export function createManagedSessionRegistry({
       storage,
       token,
       handleSessionEvent,
+      assertWriteLock,
       rawParams
     });
+
+  const listManagedApprovalRules = ({ sessionId = "", cwd = "" } = {}) => {
+    const cleanSessionId = sanitizeIdentifier(sessionId);
+    const resolvedCwdKey = cwd ? normalizeFsPathForCompare(cwd, platform) : "";
+    const rules = [];
+    for (const entry of managedSessions.values()) {
+      if (cleanSessionId && entry.sessionId !== cleanSessionId) continue;
+      if (resolvedCwdKey && normalizeFsPathForCompare(entry.cwd, platform) !== resolvedCwdKey) {
+        continue;
+      }
+      rules.push(...listEntryApprovalRules(entry));
+    }
+    return rules;
+  };
+
+  const revokeManagedApprovalRule = async (rawParams = {}) => {
+    const targetSessionId = sanitizeIdentifier(rawParams.sessionId);
+    const filterCwdKey =
+      !targetSessionId && typeof rawParams.cwd === "string" && rawParams.cwd.trim()
+        ? normalizeFsPathForCompare(rawParams.cwd, platform)
+        : "";
+    // 兼容 Desktop/UI/CLI 传入的 id、idOrSignature、ruleId、signature 四种规则标识字段
+    const hasExplicitRuleKey =
+      rawParams.idOrSignature !== undefined ||
+      rawParams.ruleId !== undefined ||
+      rawParams.id !== undefined ||
+      rawParams.signature !== undefined;
+    const rawRuleKey =
+      rawParams.idOrSignature ?? rawParams.ruleId ?? rawParams.id ?? rawParams.signature;
+    const idOrSignature = typeof rawRuleKey === "string" ? rawRuleKey.trim() : undefined;
+    if (hasExplicitRuleKey && !idOrSignature) {
+      throw createHubError("Invalid rule identifier for /approvals/rules/revoke", "EINVAL", {
+        statusCode: 400
+      });
+    }
+    if (targetSessionId) {
+      assertWriteLock(targetSessionId, rawParams);
+    }
+    const candidates = targetSessionId
+      ? [managedSessions.get(targetSessionId)].filter(Boolean)
+      : [...managedSessions.values()].filter(
+          (entry) => !filterCwdKey || normalizeFsPathForCompare(entry.cwd, platform) === filterCwdKey
+        );
+    if (candidates.length === 0) {
+      return { ok: true, removed: 0, rules: [] };
+    }
+
+    let removed = 0;
+    const unsupported = [];
+    let blockedLockErr = null;
+    for (const entry of candidates) {
+      if (!targetSessionId) {
+        try {
+          assertWriteLock(entry.sessionId, rawParams);
+        } catch (err) {
+          blockedLockErr = blockedLockErr ?? err;
+          continue;
+        }
+      }
+      if (typeof entry.backend?.revokeSessionApprovalRule !== "function") {
+        unsupported.push(entry.sessionId);
+        continue;
+      }
+      const count = await entry.backend.revokeSessionApprovalRule(idOrSignature);
+      if (typeof count === "number" && Number.isFinite(count) && count > 0) {
+        removed += count;
+      }
+    }
+    if (blockedLockErr && removed === 0 && unsupported.length === 0) {
+      throw blockedLockErr;
+    }
+    if (unsupported.length > 0 && targetSessionId) {
+      throw createHubError(
+        `Managed session backend does not support revoking approval rules (${unsupported.join(", ")})`,
+        "ENOTSUP",
+        { statusCode: 501 }
+      );
+    }
+    const rules = listManagedApprovalRules({
+      sessionId: targetSessionId,
+      cwd: typeof rawParams.cwd === "string" ? rawParams.cwd : ""
+    });
+    return {
+      ok: unsupported.length === 0,
+      removed,
+      rules
+    };
+  };
 
   const markDetachedForClients = (explicitlyDetachedIds, noActiveClients) => {
     for (const entry of managedSessions.values()) {
@@ -777,6 +1025,8 @@ export function createManagedSessionRegistry({
     stopManagedSession,
     listManagedApprovals,
     resolveManagedApproval,
+    listManagedApprovalRules,
+    revokeManagedApprovalRule,
     markDetachedForClients,
     clearDetachedForAttach,
     getManagedSessionCount: () => managedSessions.size

@@ -44,6 +44,7 @@ import {
 import {
   agentSendOperation,
   getPendingApprovalsOperation,
+  listSessionApprovalRulesAsyncOperation,
   listSessionApprovalRulesOperation,
   revokeSessionApprovalRuleOperation,
   setPermissionModeOperation
@@ -293,6 +294,7 @@ export class AgentBridge {
       emit: (event) => this.emit(event),
       createBackendForSession: (kind, ctx) => this.createBackendForSession(kind, ctx),
       repoRoot: this.repoRoot,
+      piAgentHomeDir: this.piAgentHomeDir,
       isSandboxed: () => this.services.isSandboxed(),
       cliPathOverride: this.cliPathOverride,
       resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
@@ -469,7 +471,7 @@ export class AgentBridge {
         runtimes: this.runtimes,
         inMemorySessions: this.inMemorySessions,
         sessionModes: this.sessionModes,
-        getSessionPermissionMode: (id) => this.getSessionPermissionMode(id)
+        getSessionPermissionMode: (id) => this.getSessionPermissionMode(id, params.cwd)
       },
       params
     );
@@ -560,6 +562,7 @@ export class AgentBridge {
       {
         repoRoot: this.repoRoot,
         piAgentHomeDir: this.piAgentHomeDir,
+        settingsFile: this.settingsFile,
         nativeClient: this.nativeClient,
         services: this.services,
         loadPiModule: () => this.loadPiModule(),
@@ -586,13 +589,33 @@ export class AgentBridge {
     return listSessionApprovalRulesOperation(this.runtimes, sessionId, cwd);
   }
 
+  async listSessionApprovalRulesAsync(
+    sessionId?: string,
+    cwd?: string
+  ): Promise<SessionApprovalRuleItem[]> {
+    return await listSessionApprovalRulesAsyncOperation(
+      {
+        runtimes: this.runtimes,
+        resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
+        hasHubClient: () => Boolean(this.hubClientInstance),
+        getOrCreateHubClient: () => this.getOrCreateHubClient()
+      },
+      sessionId,
+      cwd
+    );
+  }
+
   async revokeSessionApprovalRule(params: {
     sessionId?: string;
     cwd?: string;
     id?: string;
     signature?: string;
   }): Promise<{ ok: boolean; removed: number; rules: SessionApprovalRuleItem[] }> {
-    return await revokeSessionApprovalRuleOperation(this.runtimes, params);
+    return await revokeSessionApprovalRuleOperation(this.runtimes, params, {
+      resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
+      hasHubClient: () => Boolean(this.hubClientInstance),
+      getOrCreateHubClient: () => this.getOrCreateHubClient()
+    });
   }
 
   async agentSend(params: {
@@ -696,6 +719,7 @@ export class AgentBridge {
     await agentAbortOperation(
       {
         runtimes: this.runtimes,
+        startingRuntimes: this.startingRuntimes,
         nowMs: () => this.nowImpl(),
         resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
         hasHubClient: () => Boolean(this.hubClientInstance),
@@ -718,6 +742,7 @@ export class AgentBridge {
       {
         runtimes: this.runtimes,
         sessionModels: this.sessionModels,
+        piAgentHomeDir: this.piAgentHomeDir,
         nowMs: () => this.nowImpl()
       },
       params
@@ -760,7 +785,7 @@ export class AgentBridge {
   invalidateIdleRuntimes(): void {
     const coordinatorCtx = this.getRuntimeCoordinatorContext();
     for (const runtime of [...this.runtimes.values()]) {
-      if (runtime.isRunning || runtime.inFlightPrompts > 0) {
+      if (runtime.isRunning || runtime.inFlightPrompts > 0 || runtime.preparingPrompts > 0) {
         runtime.pendingRestart = true;
       } else {
         schedulePendingRestartTeardown(coordinatorCtx, runtime);

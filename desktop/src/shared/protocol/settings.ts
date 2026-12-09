@@ -283,6 +283,15 @@ export interface DesktopVoiceSettings {
   apiKeyEnvVar: string;
 }
 
+export interface DesktopTtsSettings {
+  enabled: boolean;
+  autoRead: boolean;
+  endpoint: string;
+  voice: string;
+  useIcl: boolean;
+  temperature: number;
+}
+
 export interface VoiceTranscribeInput {
   audioBase64: string;
   mimeType: string;
@@ -350,6 +359,7 @@ export interface DesktopSettings {
   shortcuts: DesktopShortcutBindings;
   browser: DesktopBrowserSettings;
   voice?: DesktopVoiceSettings;
+  tts?: DesktopTtsSettings;
   layoutPresets?: DesktopLayoutPresetsSettings;
 }
 
@@ -367,6 +377,7 @@ export interface DesktopSettingsPatch {
   shortcuts?: Partial<DesktopShortcutBindings>;
   browser?: Partial<DesktopBrowserSettings>;
   voice?: Partial<DesktopVoiceSettings>;
+  tts?: Partial<DesktopTtsSettings>;
   layoutPresets?: Partial<DesktopLayoutPresetsSettings>;
 }
 

@@ -11,12 +11,6 @@ import { registerLocaleHook, type Locale } from "../lib/i18n";
 import { resolveEffectiveProjectDefault } from "../lib/model-identity";
 import { resolveEffectiveDefaultPermissionMode } from "../lib/permission-defaults";
 import { mergeServerAndLocalSessionMeta } from "../lib/session-order";
-import {
-  pruneSessionCaches,
-  touchSessionAccess,
-  trimSessionMessages,
-  trimSessionToolCards
-} from "./session-retention";
 import { createGovernanceSlice, DEFAULT_CLIENT_SETTINGS } from "./slices/governance-slice";
 import {
   applySettingsToDom,

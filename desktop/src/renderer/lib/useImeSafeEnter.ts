@@ -63,8 +63,8 @@ export interface ImeSafeEnterHandlers<TKeyEvent extends ImeKeyEventLike = ImeKey
  */
 export function isImeComposingKeyEvent(event: ImeKeyEventLike | null | undefined): boolean {
   if (!event) return false;
-  if (Boolean(event.isComposing)) return true;
-  if (Boolean(event.nativeEvent?.isComposing)) return true;
+  if (event.isComposing) return true;
+  if (event.nativeEvent?.isComposing) return true;
   if (event.keyCode === 229 || event.nativeEvent?.keyCode === 229) return true;
   if (event.key === "Process" || event.nativeEvent?.key === "Process") return true;
   return false;
