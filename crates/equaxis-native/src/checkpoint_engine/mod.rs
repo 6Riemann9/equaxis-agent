@@ -15,9 +15,8 @@ pub(crate) use shadow_git::{resolve_shadow_dir, sha256_hex};
 use crate::path_guard;
 use shadow_git::{
     collect_workspace_candidates, count_diff_tree_files, current_head_commit,
-    current_utc_millis_and_iso, elapsed_ms_rounded, ensure_shadow_repo,
-    is_shadow_repo_initialized, run_shadow_checked, shadow_repo_lock,
-    stage_candidates_to_temp_index,
+    current_utc_millis_and_iso, elapsed_ms_rounded, ensure_shadow_repo, is_shadow_repo_initialized,
+    run_shadow_checked, shadow_repo_lock, stage_candidates_to_temp_index,
 };
 use std::path::Path;
 use std::time::Instant;

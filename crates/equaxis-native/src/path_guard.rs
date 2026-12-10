@@ -10,7 +10,10 @@ pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let raw = path.to_string_lossy();
-        if raw.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\")) {
+        if raw
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\"))
+        {
             return PathBuf::from(format!(r"\\{}", &raw[8..]));
         }
         if let Some(rest) = raw.strip_prefix(r"\\?\") {
@@ -139,7 +142,10 @@ pub fn validate_rel_path(rel: &str) -> Result<PathBuf, String> {
 
     let trimmed = rel.trim();
     if trimmed.is_empty() {
-        return Err(format!("Whitespace-only relative path is not allowed: '{}'", rel));
+        return Err(format!(
+            "Whitespace-only relative path is not allowed: '{}'",
+            rel
+        ));
     }
 
     if trimmed.starts_with('/') || trimmed.starts_with('\\') {
@@ -192,7 +198,10 @@ pub fn validate_non_empty_rel_path(rel: &str) -> Result<PathBuf, String> {
 /// Validate a single safe directory name (no separators, no traversal, no leading dash, no trailing dots/spaces, no Windows reserved device names).
 pub fn validate_single_dir_name(name: &str) -> Result<String, String> {
     if name.ends_with(' ') || name.ends_with('.') {
-        return Err(format!("Invalid directory name (trailing dot or space): '{}'", name));
+        return Err(format!(
+            "Invalid directory name (trailing dot or space): '{}'",
+            name
+        ));
     }
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -853,7 +862,10 @@ mod tests {
 
     #[test]
     fn validate_single_dir_name_rejects_reserved_trailing_and_control() {
-        assert_eq!(validate_single_dir_name("valid-dir_1").unwrap(), "valid-dir_1");
+        assert_eq!(
+            validate_single_dir_name("valid-dir_1").unwrap(),
+            "valid-dir_1"
+        );
         assert!(validate_single_dir_name("CON").is_err());
         assert!(validate_single_dir_name("nul.txt").is_err());
         assert!(validate_single_dir_name("foo.").is_err());
@@ -892,7 +904,8 @@ mod tests {
             let escape_junc = root_guard.path.join("escape_junc");
             create_ntfs_junction(&escape_junc, &outside_guard.path);
             assert!(
-                resolve_sandboxed_existing_path(&root_guard.path, "escape_junc/secret.txt").is_err(),
+                resolve_sandboxed_existing_path(&root_guard.path, "escape_junc/secret.txt")
+                    .is_err(),
                 "NTFS junction escaping root must be rejected for existing path"
             );
             assert!(
@@ -910,8 +923,7 @@ mod tests {
         let link_path = root_guard.path.join("escape_link.txt");
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&outside_secret, &link_path)
-                .expect("create unix symlink");
+            std::os::unix::fs::symlink(&outside_secret, &link_path).expect("create unix symlink");
             let res = resolve_sandboxed_existing_path(&root_guard.path, "escape_link.txt");
             assert!(res.is_err(), "symlink escaping root must be rejected");
         }
@@ -985,7 +997,8 @@ mod tests {
             let junc = root_guard.path.join("tmp_junc");
             create_ntfs_junction(&junc, &protected);
             assert!(
-                resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_junc/important.ts").is_err(),
+                resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_junc/important.ts")
+                    .is_err(),
                 "intermediate NTFS junction component must be rejected by leaf_no_follow"
             );
             let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_junc").unwrap();
@@ -1050,8 +1063,8 @@ mod tests {
         {
             match std::os::windows::fs::symlink_file(&important, &file_link) {
                 Ok(()) => {
-                    let leaf =
-                        resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_file_link").unwrap();
+                    let leaf = resolve_sandboxed_leaf_no_follow(&root_guard.path, "tmp_file_link")
+                        .unwrap();
                     assert_eq!(
                         leaf.file_name().and_then(|n| n.to_str()),
                         Some("tmp_file_link")

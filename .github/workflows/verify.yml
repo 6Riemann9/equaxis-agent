@@ -234,15 +234,11 @@ jobs:
 
       - name: Rust formatting & clippy lint gates
         if: steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'
-        run: |
-          cargo fmt --manifest-path crates/equaxis-native/Cargo.toml -- --check
-          cargo clippy --manifest-path crates/equaxis-native/Cargo.toml --all-targets -- -D warnings
+        run: cargo fmt --manifest-path crates/equaxis-native/Cargo.toml -- --check && cargo clippy --manifest-path crates/equaxis-native/Cargo.toml --all-targets -- -D warnings
 
       - name: Shared Rust native core tests & release build
         if: steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'
-        run: |
-          cargo test --manifest-path crates/equaxis-native/Cargo.toml
-          cargo build --release --manifest-path crates/equaxis-native/Cargo.toml
+        run: cargo test --manifest-path crates/equaxis-native/Cargo.toml && cargo build --release --manifest-path crates/equaxis-native/Cargo.toml
 
       - name: Save compiled native binary
         if: steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'
