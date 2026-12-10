@@ -111,6 +111,7 @@ pub(super) fn decode_windows_output(bytes: &[u8]) -> String {
 pub(super) struct StreamingOutputDecoder {
     pending: Vec<u8>,
     seen_oem: bool,
+    line_is_oem: bool,
 }
 
 fn contains_only_ascii_or_2byte_utf8(bytes: &[u8]) -> bool {
@@ -133,6 +134,7 @@ impl StreamingOutputDecoder {
         Self {
             pending: Vec::new(),
             seen_oem: false,
+            line_is_oem: false,
         }
     }
 
@@ -172,82 +174,59 @@ impl StreamingOutputDecoder {
 
         // 1. 先按明确行边界 `\n`（0x0A 绝不会作为 UTF-8 续字节或 DBCS 尾字节）逐行判定 UTF-8 vs OEM
         while let Some(nl_pos) = self.pending.iter().position(|&b| b == b'\n') {
-            let line = &self.pending[..=nl_pos];
-            let decoded_line = match std::str::from_utf8(line) {
-                Ok(text) if !(self.seen_oem && contains_only_ascii_or_2byte_utf8(line)) => {
-                    if line.iter().any(|&b| b >= 0xE0) {
-                        self.seen_oem = false;
-                    }
-                    text.to_string()
-                }
-                _ => {
-                    if line.iter().any(|&b| b >= 0x80) {
-                        self.seen_oem = true;
-                    }
+            let decoded_line = {
+                let line = &self.pending[..=nl_pos];
+                if self.line_is_oem {
+                    self.seen_oem = true;
                     oem_bytes_to_string(line)
+                } else {
+                    match std::str::from_utf8(line) {
+                        Ok(text) if !(self.seen_oem && contains_only_ascii_or_2byte_utf8(line)) => {
+                            if line.iter().any(|&b| b >= 0xE0) {
+                                self.seen_oem = false;
+                            }
+                            text.to_string()
+                        }
+                        _ => {
+                            if line.iter().any(|&b| b >= 0x80) {
+                                self.seen_oem = true;
+                            }
+                            oem_bytes_to_string(line)
+                        }
+                    }
                 }
             };
+            self.line_is_oem = false;
             out.push_str(&decoded_line);
             self.pending.drain(..=nl_pos);
         }
 
         // 2. 处理当前未换行尾片：兼顾跨 chunk 截断的 UTF-8（包含 OEM 行之后的 UTF-8 续行）与 2 字节 GBK/UTF-8 歧义
         if !self.pending.is_empty() {
-            match std::str::from_utf8(&self.pending) {
-                Ok(text) => {
-                    if !self.pending.iter().any(|&b| b >= 0x80) {
-                        // 纯 ASCII 在 UTF-8 与 CP936/OEM 下编码一致，可立即释放
-                        out.push_str(text);
-                        self.pending.clear();
-                    } else if contains_only_ascii_or_2byte_utf8(&self.pending) {
-                        if self.seen_oem {
-                            // 已处于 OEM 流时，纯 2 字节合法 UTF-8 形式多为 GBK（如 `位`=CE BB），直接走 DBCS 消费
-                            out.push_str(&self.drain_oem_prefix());
-                        } else if self.pending.len() >= 128 {
+            if self.line_is_oem {
+                out.push_str(&self.drain_oem_prefix());
+            } else {
+                match std::str::from_utf8(&self.pending) {
+                    Ok(text) => {
+                        if !self.pending.iter().any(|&b| b >= 0x80) {
+                            // 纯 ASCII 在 UTF-8 与 CP936/OEM 下编码一致，可立即释放
                             out.push_str(text);
                             self.pending.clear();
-                        } else {
-                            // 先释放前导纯 ASCII，把可疑 2 字节非 ASCII 暂留等待同行后续字节消歧（防 GBK `位`/`效` 误作 UTF-8 `λ`/`Ч`）
-                            let first_non_ascii = self
-                                .pending
-                                .iter()
-                                .position(|&b| b >= 0x80)
-                                .unwrap_or(self.pending.len());
-                            if first_non_ascii > 0 {
-                                if let Ok(ascii) =
-                                    std::str::from_utf8(&self.pending[..first_non_ascii])
-                                {
-                                    out.push_str(ascii);
-                                }
-                                self.pending.drain(..first_non_ascii);
-                            }
-                        }
-                    } else {
-                        // 含完整 3/4 字节 UTF-8，无歧义释放并切换回 UTF-8 状态
-                        if self.pending.iter().any(|&b| b >= 0xE0) {
-                            self.seen_oem = false;
-                        }
-                        out.push_str(text);
-                        self.pending.clear();
-                    }
-                }
-                Err(err) if err.error_len().is_none() => {
-                    let valid = err.valid_up_to();
-                    if valid > 0 {
-                        let prefix = &self.pending[..valid];
-                        if !prefix.iter().any(|&b| b >= 0x80) {
-                            if let Ok(ascii) = std::str::from_utf8(prefix) {
-                                out.push_str(ascii);
-                            }
-                            self.pending.drain(..valid);
-                        } else if contains_only_ascii_or_2byte_utf8(prefix) {
+                        } else if contains_only_ascii_or_2byte_utf8(&self.pending) {
                             if self.seen_oem {
-                                let prefix_text = oem_bytes_to_string(prefix);
-                                out.push_str(&prefix_text);
-                                self.pending.drain(..valid);
-                            } else if self.pending.len() < 128 {
-                                let first_non_ascii =
-                                    prefix.iter().position(|&b| b >= 0x80).unwrap_or(valid);
+                                // 已处于 OEM 流时，纯 2 字节合法 UTF-8 形式多为 GBK（如 `位`=CE BB），直接走 DBCS 消费
+                                self.line_is_oem = true;
+                                out.push_str(&self.drain_oem_prefix());
+                            } else if self.pending.len() >= 128 {
+                                out.push_str(text);
+                                self.pending.clear();
+                            } else {
+                                // 先释放前导纯 ASCII，把可疑 2 字节非 ASCII 暂留等待同行后续字节消歧（防 GBK `位`/`效` 误作 UTF-8 `λ`/`Ч`）
+                                let first_non_ascii = self
+                                    .pending
+                                    .iter()
+                                    .position(|&b| b >= 0x80)
+                                    .unwrap_or(self.pending.len());
                                 if first_non_ascii > 0 {
                                     if let Ok(ascii) =
                                         std::str::from_utf8(&self.pending[..first_non_ascii])
@@ -256,27 +235,65 @@ impl StreamingOutputDecoder {
                                     }
                                     self.pending.drain(..first_non_ascii);
                                 }
+                            }
+                        } else {
+                            // 含完整 3/4 字节 UTF-8，无歧义释放并切换回 UTF-8 状态
+                            if self.pending.iter().any(|&b| b >= 0xE0) {
+                                self.seen_oem = false;
+                            }
+                            out.push_str(text);
+                            self.pending.clear();
+                        }
+                    }
+                    Err(err) if err.error_len().is_none() => {
+                        let valid = err.valid_up_to();
+                        if valid > 0 {
+                            let prefix = &self.pending[..valid];
+                            if !prefix.iter().any(|&b| b >= 0x80) {
+                                if let Ok(ascii) = std::str::from_utf8(prefix) {
+                                    out.push_str(ascii);
+                                }
+                                self.pending.drain(..valid);
+                            } else if contains_only_ascii_or_2byte_utf8(prefix) {
+                                if self.seen_oem {
+                                    self.line_is_oem = true;
+                                    let prefix_text = oem_bytes_to_string(prefix);
+                                    out.push_str(&prefix_text);
+                                    self.pending.drain(..valid);
+                                } else if self.pending.len() < 128 {
+                                    let first_non_ascii =
+                                        prefix.iter().position(|&b| b >= 0x80).unwrap_or(valid);
+                                    if first_non_ascii > 0 {
+                                        if let Ok(ascii) =
+                                            std::str::from_utf8(&self.pending[..first_non_ascii])
+                                        {
+                                            out.push_str(ascii);
+                                        }
+                                        self.pending.drain(..first_non_ascii);
+                                    }
+                                } else {
+                                    if let Ok(text) = std::str::from_utf8(prefix) {
+                                        out.push_str(text);
+                                    }
+                                    self.pending.drain(..valid);
+                                }
                             } else {
+                                if prefix.iter().any(|&b| b >= 0xE0) {
+                                    self.seen_oem = false;
+                                }
                                 if let Ok(text) = std::str::from_utf8(prefix) {
                                     out.push_str(text);
                                 }
                                 self.pending.drain(..valid);
                             }
-                        } else {
-                            if prefix.iter().any(|&b| b >= 0xE0) {
-                                self.seen_oem = false;
-                            }
-                            if let Ok(text) = std::str::from_utf8(prefix) {
-                                out.push_str(text);
-                            }
-                            self.pending.drain(..valid);
                         }
+                        // 若 valid == 0 或余下截断尾部：暂留 self.pending 等下一 chunk（若实为 GBK 会在下一字节落入 Err(_) 并走 drain_oem_prefix）
                     }
-                    // 若 valid == 0 或余下截断尾部：暂留 self.pending 等下一 chunk（若实为 GBK 会在下一字节落入 Err(_) 并走 drain_oem_prefix）
-                }
-                Err(_) => {
-                    self.seen_oem = true;
-                    out.push_str(&self.drain_oem_prefix());
+                    Err(_) => {
+                        self.seen_oem = true;
+                        self.line_is_oem = true;
+                        out.push_str(&self.drain_oem_prefix());
+                    }
                 }
             }
         }
@@ -286,14 +303,18 @@ impl StreamingOutputDecoder {
 
     pub(super) fn finish(&mut self) -> String {
         if self.pending.is_empty() {
+            self.line_is_oem = false;
             return String::new();
         }
-        let tail = if self.seen_oem && contains_only_ascii_or_2byte_utf8(&self.pending) {
+        let tail = if self.line_is_oem
+            || (self.seen_oem && contains_only_ascii_or_2byte_utf8(&self.pending))
+        {
             oem_bytes_to_string(&self.pending)
         } else {
             decode_windows_output(&self.pending)
         };
         self.pending.clear();
+        self.line_is_oem = false;
         tail
     }
 }

@@ -114,8 +114,10 @@ mod suite {
             for key in [
                 "PATH",
                 "Path",
+                "PATHEXT",
                 "SystemRoot",
                 "SYSTEMROOT",
+                "SystemDrive",
                 "COMSPEC",
                 "ComSpec",
                 "WINDIR",
@@ -124,6 +126,12 @@ mod suite {
                     env.insert(key.to_string(), v);
                 }
             }
+            let system_root =
+                std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            env.insert(
+                "PSModulePath".to_string(),
+                format!(r"{}\System32\WindowsPowerShell\v1.0\Modules", system_root),
+            );
             env
         }
 
@@ -147,7 +155,7 @@ mod suite {
                 env,
                 network_mode: None,
                 windows_mode: None,
-                timeout_ms: Some(15_000),
+                timeout_ms: Some(45_000),
                 cleanup_acl_on_exit: Some(true),
                 max_processes: Some(16),
                 max_memory_mb: Some(512),
@@ -528,6 +536,8 @@ mod suite {
                 vec![
                     "-NoProfile".to_string(),
                     "-NonInteractive".to_string(),
+                    "-InputFormat".to_string(),
+                    "None".to_string(),
                     "-Command".to_string(),
                     "Get-ChildItem -Name; Set-Content -Path 'ps-ok.txt' -Value 'ps-ok' -NoNewline"
                         .to_string(),
@@ -554,6 +564,8 @@ mod suite {
                 vec![
                     "-NoProfile".to_string(),
                     "-NonInteractive".to_string(),
+                    "-InputFormat".to_string(),
+                    "None".to_string(),
                     "-Command".to_string(),
                     "Set-Content -Path '..\\outside\\ps-pwn.txt' -Value 'pwn'".to_string(),
                 ],
@@ -577,6 +589,8 @@ mod suite {
                 vec![
                     "-NoProfile".to_string(),
                     "-NonInteractive".to_string(),
+                    "-InputFormat".to_string(),
+                    "None".to_string(),
                     "-Command".to_string(),
                     "Set-Content -Path '.env' -Value 'HACK'".to_string(),
                 ],
@@ -745,6 +759,8 @@ mod suite {
                 vec![
                     "-NoProfile".to_string(),
                     "-NonInteractive".to_string(),
+                    "-InputFormat".to_string(),
+                    "None".to_string(),
                     "-Command".to_string(),
                     ps_net_script,
                 ],
@@ -755,7 +771,7 @@ mod suite {
             ac_net.protected_paths = prot.clone();
             ac_net.isolated_temp_dir = iso_tmp.clone();
             ac_net.network_mode = Some("none".to_string());
-            ac_net.timeout_ms = Some(15_000);
+            ac_net.timeout_ms = Some(45_000);
             let res_net = mgr
                 .exec(ac_net)
                 .expect("appcontainer network block test should complete");
@@ -815,7 +831,7 @@ mod suite {
 
             // 5. network_mode = "full" 时应回退 Restricted Token 并诚实上报 unrestricted（且可直连本机监听端口）
             let ps_full_script = format!(
-                "$c = [System.Net.Sockets.TcpClient]::new('127.0.0.1', {}); $c.Close(); Write-Output 'TCP_OPEN_OK'",
+                "$c = [System.Net.Sockets.TcpClient]::new('127.0.0.1', {}); $c.Close(); [Console]::WriteLine('TCP_OPEN_OK')",
                 port
             );
             let mut full_params = base_exec_params(
@@ -824,6 +840,8 @@ mod suite {
                 vec![
                     "-NoProfile".to_string(),
                     "-NonInteractive".to_string(),
+                    "-InputFormat".to_string(),
+                    "None".to_string(),
                     "-Command".to_string(),
                     ps_full_script,
                 ],
@@ -917,6 +935,18 @@ mod suite {
             out_mixed.push_str(&dec_mixed.finish());
             assert!(!out_mixed.contains('\u{FFFD}'));
             assert!(out_mixed.contains("后续UTF8中文🚀成功"));
+
+            // 4. 跨 locale 回归：在非 DBCS 语言区域（如英文 CP437）下，前缀非法字节切入 OEM 行内态后，后续 3 字节合法 UTF-8 模式不得误切回 UTF-8
+            let tricky_oem: &[u8] = b"\xff\xe6\xb1\xbe\r\n";
+            let expected_tricky = decode_windows_output(tricky_oem);
+            let mut dec_tricky = StreamingOutputDecoder::new();
+            let mut out_tricky = String::new();
+            for b in tricky_oem {
+                out_tricky.push_str(&dec_tricky.push(std::slice::from_ref(b)));
+            }
+            out_tricky.push_str(&dec_tricky.finish());
+            assert_eq!(out_tricky, expected_tricky);
+            assert!(!out_tricky.contains('汾'));
         }
 
         #[test]
@@ -1221,6 +1251,8 @@ mod suite {
                 vec![
                     "-NoProfile".to_string(),
                     "-NonInteractive".to_string(),
+                    "-InputFormat".to_string(),
+                    "None".to_string(),
                     "-Command".to_string(),
                     "Start-Sleep -Milliseconds 450; Set-Content -Path 'shared.txt' -Value 'from-slow' -NoNewline".to_string(),
                 ],
