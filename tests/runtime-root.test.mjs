@@ -202,3 +202,40 @@ test("B-P0-1: 未受信任仓库无法劫持 resolveRuntimeRoot 或经 equaxis.j
   assert.equal(trustedLayers.effective.sandbox.enabled, false);
   assert.equal(trustedLayers.effective.reliability.mode, "off");
 });
+
+test("sandbox.network.policy: 受信任工作区未显式指定时默认 full，显式配置优先且未受信任工作区锁定 allowlist", (t) => {
+  const fakeHome = makeTempDir();
+  const ws = makeTempDir();
+  t.after(() => {
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(ws, { recursive: true, force: true });
+  });
+
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(path.join(ws, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1, sandbox: { network: { policy: "full" } } }));
+  const trustFile = path.join(fakeHome, ".equaxis", "trust.json");
+  const globalConfigPath = path.join(fakeHome, ".equaxis", "config.json");
+
+  // 1. 未受信任工作区即使写了 network.policy="full" 也必须 fail-closed 回落 allowlist
+  const untrusted = loadEquaxisConfigLayers(ws, { globalConfigPath, trustFile });
+  assert.equal(untrusted.projectTrusted, false);
+  assert.equal(untrusted.effective.sandbox.network.policy, "allowlist");
+
+  // 2. 受信任工作区且未显式指定 network.policy 时自动放开为 full
+  fs.writeFileSync(path.join(ws, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }));
+  const trustedDefault = loadEquaxisConfigLayers(ws, { globalConfigPath, trustFile, trustProjectConfig: true });
+  assert.equal(trustedDefault.projectTrusted, true);
+  assert.equal(trustedDefault.effective.sandbox.network.policy, "full");
+
+  // 3. 受信任工作区显式指定 allowlist / none 时严格尊重
+  fs.writeFileSync(path.join(ws, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1, sandbox: { network: { policy: "allowlist" } } }));
+  assert.equal(
+    loadEquaxisConfigLayers(ws, { globalConfigPath, trustFile, trustProjectConfig: true }).effective.sandbox.network.policy,
+    "allowlist"
+  );
+  fs.writeFileSync(path.join(ws, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1, sandbox: { network: { policy: "none" } } }));
+  assert.equal(
+    loadEquaxisConfigLayers(ws, { globalConfigPath, trustFile, trustProjectConfig: true }).effective.sandbox.network.policy,
+    "none"
+  );
+});

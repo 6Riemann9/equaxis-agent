@@ -334,8 +334,12 @@ export function createSandboxSession(options = {}) {
     return [...new Set([...sessionAllowedHosts, ...(specHosts ?? [])])];
   }
 
+  function needsProxyForNetwork(network) {
+    return network === "allowlist" || network === "loopback" || network === "full";
+  }
+
   async function ensureProxyForSpec(spec, allowTunFakeIp = false) {
-    if (spec.network !== "allowlist" && spec.network !== "loopback") {
+    if (!needsProxyForNetwork(spec.network)) {
       return null;
     }
     if (spec.tier === "ssh") {
@@ -344,13 +348,14 @@ export function createSandboxSession(options = {}) {
     if (options.enableNetworkProxy === false) {
       return null;
     }
+    const allowLoopback = spec.network === "loopback" || spec.network === "full";
     if (!proxy) {
       if (!proxyStartPromise) {
         proxyStartPromise = (async () => {
           const p = createNetworkFilterProxy({
             policy: spec.network,
             allowedHosts: mergedAllowedHosts(spec.allowedHosts),
-            allowLoopback: spec.network === "loopback",
+            allowLoopback,
             allowTunFakeIp,
             lookupImpl: options.lookupImpl
           });
@@ -366,7 +371,7 @@ export function createSandboxSession(options = {}) {
       proxy.updatePolicy({
         policy: spec.network,
         allowedHosts: mergedAllowedHosts(spec.allowedHosts),
-        allowLoopback: spec.network === "loopback",
+        allowLoopback,
         allowTunFakeIp
       });
     }
@@ -445,7 +450,7 @@ export function createSandboxSession(options = {}) {
       const needsIsolatedProxy =
         Boolean(execOpts.isolatedProxy) ||
         (inFlightExecs > 1 &&
-          (effectiveSpec.network === "allowlist" || effectiveSpec.network === "loopback") &&
+          needsProxyForNetwork(effectiveSpec.network) &&
           effectiveSpec.tier !== "ssh" &&
           options.enableNetworkProxy !== false);
 
@@ -454,14 +459,14 @@ export function createSandboxSession(options = {}) {
       let oneShotProxy = null;
       if (needsIsolatedProxy) {
         if (
-          (effectiveSpec.network === "allowlist" || effectiveSpec.network === "loopback") &&
+          needsProxyForNetwork(effectiveSpec.network) &&
           effectiveSpec.tier !== "ssh" &&
           options.enableNetworkProxy !== false
         ) {
           oneShotProxy = createNetworkFilterProxy({
             policy: effectiveSpec.network,
             allowedHosts: mergedAllowedHosts(effectiveSpec.allowedHosts),
-            allowLoopback: effectiveSpec.network === "loopback",
+            allowLoopback: effectiveSpec.network === "loopback" || effectiveSpec.network === "full",
             allowTunFakeIp,
             lookupImpl: options.lookupImpl
           });

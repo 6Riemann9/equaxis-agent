@@ -211,6 +211,11 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
   const bundledMigrated = migrateEquaxisConfig(bundledCustom ?? {}, bundledPath);
   const globalMigrated = migrateEquaxisConfig(globalCustom ?? {}, globalPath);
   const projectMigrated = migrateEquaxisConfig(projectCustom ?? {}, projectPath);
+  const hasExplicitNetworkPolicy = Boolean(
+    bundledMigrated?.sandbox?.network?.policy ||
+      globalMigrated?.sandbox?.network?.policy ||
+      projectMigrated?.sandbox?.network?.policy
+  );
   const rawMergedEffective = validateEquaxisConfig(
     mergeConfig(
       mergeConfig(
@@ -221,7 +226,7 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
     ),
     projectPath
   );
-  const effective = projectTrusted
+  const mergedEffective = projectTrusted
     ? rawMergedEffective
     : validateEquaxisConfig(
         mergeConfig(
@@ -233,12 +238,28 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
         ),
         projectPath
       );
+  // 受信任工作区在未显式指定 sandbox.network.policy 时默认放开公网（代理仍保底拦截私网/元数据 SSRF）；
+  // 未受信任工作区保持 DEFAULT_EQUAXIS_CONFIG 的 allowlist Fail-Closed 基线。
+  const effective =
+    projectTrusted && !hasExplicitNetworkPolicy && mergedEffective.sandbox?.network
+      ? {
+          ...mergedEffective,
+          sandbox: {
+            ...mergedEffective.sandbox,
+            network: {
+              ...mergedEffective.sandbox.network,
+              policy: "full"
+            }
+          }
+        }
+      : mergedEffective;
   const result = {
     defaults: DEFAULT_EQUAXIS_CONFIG,
     bundled: bundledCustom,
     global: globalCustom,
     project: projectCustom,
     effective,
+    projectTrusted,
     bundledPath,
     globalPath,
     projectPath

@@ -504,11 +504,11 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
       : null;
 
   const env = buildSanitizedEnv(options.baseEnv ?? process.env, spec.envPolicy);
-  if (!useKernelProxyBridge && validProxyPort && isNetFilterPolicy) {
+  if (!useKernelProxyBridge && validProxyPort && (isNetFilterPolicy || spec.network === "full")) {
     Object.assign(
       env,
       buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
-        allowLoopback: spec.network === "loopback"
+        allowLoopback: spec.network === "loopback" || spec.network === "full"
       })
     );
   } else if (useKernelProxyBridge && guestSocketPath) {
@@ -611,11 +611,11 @@ export function buildMacosSeatbeltInvocation(spec, command, args = [], options =
       : null;
   const profile = buildMacosSeatbeltProfile(spec, { ...options, proxyPort: validProxyPort });
   const env = buildSanitizedEnv(options.baseEnv ?? process.env, spec.envPolicy);
-  if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
+  if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback" || spec.network === "full")) {
     Object.assign(
       env,
       buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
-        allowLoopback: spec.network === "loopback"
+        allowLoopback: spec.network === "loopback" || spec.network === "full"
       })
     );
   }
@@ -649,11 +649,11 @@ export function buildWindowsRestrictedInvocation(spec, command, args = [], optio
   env.EQUAXIS_SANDBOX_TIER = effectiveEngine;
   env.EQUAXIS_SANDBOX_NETWORK = spec.network;
   env.EQUAXIS_SANDBOX_WRITABLE_PATHS = (spec.writablePaths ?? []).join(";");
-  if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
+  if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback" || spec.network === "full")) {
     Object.assign(
       env,
       buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
-        allowLoopback: spec.network === "loopback"
+        allowLoopback: spec.network === "loopback" || spec.network === "full"
       })
     );
   }
@@ -716,14 +716,14 @@ export function buildContainerInvocation(spec, command, args = [], options = {})
   const env = buildSanitizedEnv(options.baseEnv ?? process.env, spec.envPolicy);
   if (spec.network === "none") {
     runArgs.push("--network=none");
-  } else if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
+  } else if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback" || spec.network === "full")) {
     // 仅当存在有效代理端口且未禁用 allowHostGateway 时才向容器暴露宿主机网关
     if (allowHostGateway) {
       runArgs.push("--add-host=host.docker.internal:host-gateway");
     }
     const proxyEnv = buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
       containerHost: true,
-      allowLoopback: spec.network === "loopback"
+      allowLoopback: spec.network === "loopback" || spec.network === "full"
     });
     Object.assign(env, proxyEnv);
   }

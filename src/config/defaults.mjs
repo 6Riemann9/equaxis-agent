@@ -216,12 +216,17 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
       allowTunFakeIp: "dns",
       allowedHosts: [
         "registry.npmjs.org",
+        "registry.yarnpkg.com",
         "pypi.org",
         "files.pythonhosted.org",
         "github.com",
         "api.github.com",
+        "codeload.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
         "crates.io",
-        "static.crates.io"
+        "static.crates.io",
+        "index.crates.io"
       ]
     },
     escalation: {

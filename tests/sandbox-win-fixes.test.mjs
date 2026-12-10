@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
-import { loadEquaxisConfig } from "../src/equaxis-config.mjs";
+import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfig } from "../src/equaxis-config.mjs";
 import { createManagedStreamDecoder } from "../packages/sandbox/spawn-managed.mjs";
 import {
   buildWindowsSandboxBashToolMetadata,
@@ -698,4 +699,72 @@ test("sandbox.network.allowTunFakeIp 默认 dns 策略、单标签主机拦截�
     "utf8"
   );
   assert.throws(() => loadEquaxisConfig(ws), /allowTunFakeIp/);
+});
+
+test("sandbox.network.policy=full 注入 SSRF 过滤代理、放行公网/回环且阻断私网/云元数据", async (t) => {
+  // 1. 默认 allowedHosts 补齐常用代码/包源下载域且不违反 M13-8 裸内容域基线
+  for (const host of ["codeload.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "index.crates.io", "registry.yarnpkg.com"]) {
+    assert.ok(DEFAULT_EQUAXIS_CONFIG.sandbox.network.allowedHosts.includes(host), `expected ${host} in defaults`);
+  }
+  assert.equal(DEFAULT_EQUAXIS_CONFIG.sandbox.network.allowedHosts.includes("raw.githubusercontent.com"), false);
+
+  // 2. policy=full 的代理放行任意公网域与 loopback，但依然拦截 169.254.169.254 / 10.0.0.1 等私网 SSRF
+  const publicOk = await resolveAndValidateTarget("example.org", 443, {
+    policy: "full",
+    lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }]
+  });
+  assert.equal(publicOk.allowed, true);
+  const loopOk = await resolveAndValidateTarget("127.0.0.1", 8080, { policy: "full" });
+  assert.equal(loopOk.allowed, true);
+  const metaBlocked = await resolveAndValidateTarget("169.254.169.254", 80, { policy: "full" });
+  assert.equal(metaBlocked.allowed, false);
+  assert.equal(metaBlocked.code, "PRIVATE_IP_BLOCKED");
+  const rfc1918Blocked = await resolveAndValidateTarget("10.0.0.5", 443, { policy: "full" });
+  assert.equal(rfc1918Blocked.allowed, false);
+  assert.equal(rfc1918Blocked.code, "PRIVATE_IP_BLOCKED");
+
+  // 3. executeInSandbox 与 createSandboxSession 在 network=full 下自动挂载 SSRF 代理并置 NO_PROXY=localhost,127.0.0.1,::1
+  const ws = makeTempDir(t, "equaxis-full-ssrf-");
+  const fullSpec = createSandboxSpec({ cwd: ws, projectRoot: ws, tier: "host", network: "full", timeoutMs: 10_000 });
+  const execRes = await executeInSandbox(fullSpec, {
+    command: process.execPath,
+    args: [
+      "-e",
+      [
+        "const http = require('node:http');",
+        "if (!process.env.HTTP_PROXY) process.exit(11);",
+        "if (process.env.NO_PROXY !== 'localhost,127.0.0.1,::1') process.exit(12);",
+        "const u = new URL(process.env.HTTP_PROXY);",
+        "const req = http.request({ host: u.hostname, port: u.port, method: 'GET', path: 'http://169.254.169.254/latest/meta-data' }, (res) => {",
+        "  process.exit(res.statusCode === 403 ? 9 : 13);",
+        "});",
+        "req.on('error', () => process.exit(14));",
+        "req.end();"
+      ].join(" ")
+    ]
+  });
+  assert.equal(execRes.exitCode, 9, `stdout=${execRes.stdout} stderr=${execRes.stderr}`);
+  assert.equal(execRes.blockedBySandbox, true);
+  assert.equal(execRes.escalation?.escalatable, false);
+  assert.ok(execRes.proxyDenials.some((d) => d.code === "PRIVATE_IP_BLOCKED"));
+
+  const session = createSandboxSession({ cwd: ws, projectRoot: ws, repoRoot });
+  t.after(() => session.dispose());
+  const sessRes = await session.exec(fullSpec, {
+    command: process.execPath,
+    args: [
+      "-e",
+      [
+        "const http = require('node:http');",
+        "const u = new URL(process.env.HTTP_PROXY);",
+        "const req = http.request({ host: u.hostname, port: u.port, method: 'GET', path: 'http://10.0.0.1/admin' }, (res) => {",
+        "  process.exit(res.statusCode === 403 ? 0 : 2);",
+        "});",
+        "req.on('error', () => process.exit(3));",
+        "req.end();"
+      ].join(" ")
+    ]
+  });
+  assert.equal(sessRes.ok, true, `stderr=${sessRes.stderr}`);
+  assert.equal(http.METHODS.includes("CONNECT"), true);
 });

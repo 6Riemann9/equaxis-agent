@@ -292,10 +292,15 @@ export const CONFIG_SECTIONS = [
         "开启时若容器或内核沙箱不可用则回退可用层级；关闭则严格 Fail-Closed 拒绝执行。",
         ["fallbackAllowed", "sandbox", "降级", "fail-closed"]),
       field("sandbox.network.policy", "沙箱出站网络策略", "enum",
-        "通过内置 HTTP/CONNECT 代理控制沙箱内进程可访问的外网范围。",
+        "通过内置 HTTP/CONNECT 代理控制沙箱内进程可访问的外网范围；任何模式下均强制拦截私网/元数据 SSRF。",
         ["network", "policy", "proxy", "网络策略", "域名"], {
           options: ["none", "loopback", "allowlist", "full"],
-          optionLabels: { none: "完全断网", loopback: "仅允许本机回环", allowlist: "仅白名单域名（推荐）", full: "允许全部外网" }
+          optionLabels: {
+            none: "完全断网",
+            loopback: "仅允许本机回环",
+            allowlist: "仅白名单域名（未受信任工作区默认）",
+            full: "允许公网（SSRF 保底防护，受信任默认）"
+          }
         }),
       field("sandbox.network.allowedHosts", "沙箱网络白名单域名", "array",
         "配置沙箱网络代理放行的包源与代码托管域名。",

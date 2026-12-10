@@ -164,7 +164,7 @@ export async function resolveAndValidateTarget(
     };
   }
 
-  const loopbackExplicit = policy === "loopback" || allowLoopback === true;
+  const loopbackExplicit = policy === "loopback" || policy === "full" || allowLoopback === true;
 
   if (policy === "loopback") {
     if (!isLoopbackHost(cleanHost) && !matchAllowedHost(cleanHost, port, allowedHosts)) {
