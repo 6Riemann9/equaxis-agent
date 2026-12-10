@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { createToolCatalog, defaultToolCatalog } from "../src/tool-catalog.mjs";
 
 test("retrieves a small ranked candidate set instead of exposing the whole catalog", () => {
@@ -59,4 +61,105 @@ test("custom catalogs respect the common list", () => {
   const preview = catalog.contextPreview();
   assert.deepEqual(preview.common.map((t) => t.name), ["read"]);
   assert.deepEqual(preview.tail, ["exotic"]);
+});
+
+test("tool_search 收紧低分长尾误激活并跳过被连接器策略 block 的工具", async () => {
+  const extUrl = pathToFileURL(path.resolve(".pi/extensions/tool-catalog.ts")).href;
+  const { default: toolCatalogExt } = await import(`${extUrl}?v=tight-activate`);
+
+  let registeredTool = null;
+  let activeTools = ["read", "bash", "tool_search", "memory", "task_list"];
+  const setActiveCalls = [];
+  const allTools = [
+    { name: "read", exposure: "core" },
+    { name: "bash", exposure: "core", description: "Run shell commands." },
+    { name: "tool_search", exposure: "core" },
+    { name: "memory", exposure: "core", description: "Memory files" },
+    { name: "task_list", exposure: "core", description: "Query session task graph" },
+    {
+      name: "settings_panel",
+      exposure: "deferred",
+      description: "只读检视 Equaxis 设置与 connector network proxy allowlist 配置"
+    },
+    {
+      name: "lsp_probe",
+      exposure: "deferred",
+      description: "Run an LSP probe with network policy language config"
+    },
+    {
+      name: "workflow",
+      exposure: "deferred",
+      description: "Run multi-agent workflow"
+    },
+    {
+      name: "skill_search",
+      exposure: "deferred",
+      description: "Search procedural skills (SKILL.md) matching a task or trigger keywords."
+    },
+    {
+      name: "web_search",
+      exposure: "deferred",
+      description: "Search the web"
+    },
+    {
+      name: "web_crawl",
+      exposure: "deferred",
+      description: "Fetch web URLs"
+    }
+  ];
+
+  const mockPi = {
+    getAllTools: () => allTools,
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (next) => {
+      activeTools = [...next];
+      setActiveCalls.push([...next]);
+    },
+    registerTool: (def) => {
+      registeredTool = def;
+    },
+    on: () => {}
+  };
+
+  toolCatalogExt(mockPi);
+  assert.ok(registeredTool);
+
+  // 1) 高分命中 settings_panel 时不得连带激活低分噪声 lsp_probe / workflow
+  const resSettings = await registeredTool.execute("tc-1", {
+    query: "settings panel change setting connector policy network allowlist",
+    limit: 5
+  });
+  assert.deepEqual(resSettings.details.activated, ["settings_panel"]);
+  assert.equal(activeTools.includes("lsp_probe"), false);
+  assert.equal(activeTools.includes("workflow"), false);
+
+  // 2) activate=false 仅返回候选，不改写活跃工具集合
+  const prevCalls = setActiveCalls.length;
+  const dryRes = await registeredTool.execute("tc-dry", {
+    query: "web search github",
+    limit: 5,
+    activate: false
+  });
+  assert.ok(dryRes.details.candidates.some((c) => c.name === "web_search"));
+  assert.deepEqual(dryRes.details.activated, []);
+  assert.equal(setActiveCalls.length, prevCalls);
+
+  // 3) connector block 时绝不激活 web_search/web_crawl，也绝不顺带激活低分 skill_search
+  const prevPolicies = process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES;
+  process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES = JSON.stringify({ "web-crawler": "block" });
+  try {
+    const blockedRes = await registeredTool.execute("tc-blocked", {
+      query: "web search github trending new projects",
+      limit: 5
+    });
+    assert.deepEqual(blockedRes.details.activated, []);
+    assert.equal(setActiveCalls.length, prevCalls);
+    assert.ok(Array.isArray(blockedRes.details.blocked));
+    assert.ok(blockedRes.details.blocked.some((b) => b.name === "web_search" && b.connector === "web-crawler"));
+    assert.ok(blockedRes.details.blocked.some((b) => b.name === "web_crawl" && b.connector === "web-crawler"));
+    assert.equal(activeTools.includes("skill_search"), false);
+  } finally {
+    if (prevPolicies === undefined) delete process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES;
+    else process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES = prevPolicies;
+  }
 });
