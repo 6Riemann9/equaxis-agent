@@ -402,6 +402,21 @@ test("BUG-018: stripEquaxisControlTags & updateMissionFromPrompt strip <equaxis_
 
   const plainUserRequest = "User request: keep explicit user prefix when no control tags present";
   assert.equal(stripEquaxisControlTags(plainUserRequest), plainUserRequest);
+
+  // 短续行词（retry / 继续 / 好的）不得覆盖已有的任务目标
+  for (const shortCmd of ["retry", "Retry!", "继续", "好的", "ok"]) {
+    updateMissionFromPrompt(state, shortCmd);
+    assert.equal(
+      state.mission.objective,
+      "请排查 src/policy.mjs 的凭据目录放行漏洞并修复",
+      `expected "${shortCmd}" not to overwrite existing objective`
+    );
+    assert.equal(state.mission.status, "active");
+  }
+
+  // 新的实质性需求仍正常更新任务目标
+  updateMissionFromPrompt(state, "再帮我顺便优化一下 trace 分析性能");
+  assert.equal(state.mission.objective, "再帮我顺便优化一下 trace 分析性能");
 });
 
 test("reliability-harness.ts stays within <= 350 lines architecture gate", () => {

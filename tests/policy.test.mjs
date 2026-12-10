@@ -242,14 +242,36 @@ test("containsSecretLikeInput detects sensitive keys, assignments and known toke
   assert.equal(containsSecretLikeInput({ note: openaiToken }), true);
   assert.equal(containsSecretLikeInput({ note: awsKeyId }), true);
   assert.equal(containsSecretLikeInput(["a", { [AUTH_KEY]: SECRET_VALUE }]), true);
+  assert.equal(containsSecretLikeInput({ note: `${SENSITIVE_KEY}="my_secret_value_123"` }), true);
 });
 
-test("containsSecretLikeInput leaves benign content alone", () => {
+test("containsSecretLikeInput leaves benign content and code expressions alone", () => {
   assert.equal(containsSecretLikeInput({ note: "hello world" }), false);
   assert.equal(containsSecretLikeInput({ [AUTH_KEY]: "short" }), false, "short values under a sensitive key are not credentials");
   assert.equal(containsSecretLikeInput({}), false);
   assert.equal(containsSecretLikeInput(null), false);
   assert.equal(containsSecretLikeInput("plain string"), false);
+
+  // 普通代码赋值、三元表达式、环境变量引用、类型定义、文档说明及用量键名不应触发 KV_SECRET_RULE 误报
+  const benignSnippets = [
+    'const token = String(argv[index] ?? "");',
+    "const short = raw ? token : token.slice(0, 8);",
+    "记录避坑：变量名形如 `token = ...` 时曾经触发拦截",
+    "const apiKey = process.env.API_KEY;",
+    "interface AuthCfg { token: string; secret: boolean; tags: string[]; }",
+    "if (token === null || token == undefined) return;",
+    "const token = rawToken || '';",
+    "input_tokens: 12000, maxTokens = 4000"
+  ];
+  for (const snippet of benignSnippets) {
+    assert.equal(containsSecretLikeInput({ content: snippet }), false, `expected benign snippet not to block: ${snippet}`);
+    const writeCls = classifyToolCall("write", { path: "scripts/trace-report.mjs", content: snippet }, CONFIG, "/tmp/ws");
+    assert.notEqual(writeCls.risk, RISK.BLOCKED);
+    assert.notEqual(writeCls.redactInput, true);
+    const memCls = classifyToolCall("memory", { command: "create", path: "notes/tip.md", file_text: snippet }, CONFIG, "/tmp/ws");
+    assert.notEqual(memCls.risk, RISK.BLOCKED);
+    assert.notEqual(memCls.redactInput, true);
+  }
 });
 
 // ---------------------------------------------------------------------------
