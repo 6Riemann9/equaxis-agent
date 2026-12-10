@@ -925,3 +925,75 @@ test("memory context deduplicates unchanged MEMORY.md index, strips control bloc
   assert.deepEqual(r5.message.details.relevantPaths, ["notes/sbx.md"]);
   for (const h of memExt2.handlers.get("session_shutdown") ?? []) await h({}, ctx2);
 });
+
+test("memory retriever rejects single-char CJK noise on chitchat and unrelated cross-topic ASCII queries while preserving relevant hits", async (t) => {
+  const root = tempDir(t, "equaxis-mem-precision-");
+  const memRoot = path.join(root, "memory");
+  fs.mkdirSync(path.join(memRoot, "notes"), { recursive: true });
+  fs.writeFileSync(path.join(memRoot, "MEMORY.md"), "# Equaxis Memory Index\n", "utf8");
+
+  const samples = [
+    {
+      path: "notes/user-preference-rust.md",
+      name: "user-preference-rust",
+      type: "user",
+      desc: "用户偏好使用 Rust 实现新代码/工具",
+      body: "用户明确偏好使用 Rust 编写独立 CLI、脚本与高性能工具。"
+    },
+    {
+      path: "notes/powershell-utf8-pitfall.md",
+      name: "powershell-utf8-pitfall",
+      type: "feedback",
+      desc: "本机 PowerShell 5.1 中文乱码踩坑",
+      body: "Windows PowerShell 5.1 中文乱码需改用 read 工具或 -Encoding UTF8 解决，且无 && 与 /dev/null。"
+    },
+    {
+      path: "notes/unit-test-rule.md",
+      name: "unit-test-rule",
+      type: "project",
+      desc: "项目规范 — 所有工具函数必须具备单元测试",
+      body: "本项目所有工具函数（utility functions）必须配备完整的 node:test 单元测试用例。"
+    },
+    {
+      path: "notes/swarm-git-blocked.md",
+      name: "swarm-git-blocked",
+      type: "project",
+      desc: "swarm worker 对共享 .git 只读，git commit 必然失败",
+      body: "swarm worker 沙箱对共享 .git 只读，不能执行 git commit，需协调方 autoCommit 收尾，也不应误判报错。"
+    },
+    {
+      path: "notes/qa-ui-criteria.md",
+      name: "qa-ui-criteria",
+      type: "project",
+      desc: "手动 QA 验收口径",
+      body: "构造快照时恰好改 1-2 个干净文件并比对哈希。"
+    }
+  ];
+
+  for (const item of samples) {
+    fs.writeFileSync(
+      path.join(memRoot, item.path),
+      `---\nname: ${item.name}\ndescription: ${item.desc}\ntype: ${item.type}\n---\n${item.body}\n`,
+      "utf8"
+    );
+  }
+
+  // 1) 闲聊句不得通过单字 "好" 命中 "偏好"/"恰好"，或单字 "错" 命中 "报错"
+  assert.deepEqual(await findRelevantMemories(memRoot, "下午好呀"), []);
+  assert.deepEqual(await findRelevantMemories(memRoot, "今天天气不错"), []);
+
+  // 2) 包含英文专有名词（github）且笔记仅命中单一泛化中文词（"项目"）时不得误召回
+  const githubCrossTopic = await findRelevantMemories(memRoot, "你能帮我看看github的一些新项目吗");
+  assert.deepEqual(githubCrossTopic, []);
+
+  // 3) 强相关查询应精确召回目标笔记，并由相对分差门控剔除低分尾噪
+  const rustHits = await findRelevantMemories(memRoot, "帮我用 rust 写个工具");
+  assert.ok(rustHits.length >= 1 && rustHits.length <= 2);
+  assert.equal(rustHits[0].path, "notes/user-preference-rust.md");
+
+  const psHits = await findRelevantMemories(memRoot, "PowerShell 中文乱码怎么解决");
+  assert.deepEqual(psHits.map((h) => h.path), ["notes/powershell-utf8-pitfall.md"]);
+
+  const swarmHits = await findRelevantMemories(memRoot, "swarm worker 不能 git commit 怎么办");
+  assert.deepEqual(swarmHits.map((h) => h.path), ["notes/swarm-git-blocked.md"]);
+});

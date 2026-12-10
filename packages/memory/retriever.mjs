@@ -18,6 +18,9 @@ const CHINESE_STOPWORDS = new Set([
   "向", "到", "为", "而", "也", "都", "就", "还", "很", "更", "最", "个", "种",
   "这", "那", "我", "你", "他", "她", "它", "们", "有", "无", "不", "没", "已",
   "会", "能", "要", "可", "以", "上", "下", "中", "内", "外", "及", "于", "着",
+  "吗", "呢", "吧", "啊", "呀", "哦", "嗯", "哈", "嘛", "啦", "帮", "请",
+  "一下", "一些", "什么", "怎么", "如何", "为什么", "帮我", "看看",
+  "您好", "你好", "早安", "午安", "晚安", "谢谢", "好的", "不能", "不要",
   "以及", "可以", "进行", "使用", "通过", "关于", "如果", "因为", "所以", "但是"
 ]);
 
@@ -152,11 +155,7 @@ function toSearchItem(file, score) {
   };
 }
 
-/**
- * 基于全量轻量语料索引（BM25 + 停用词 + IDF + 字段长度归一化）的本地记忆检索（纯只读）。
- * 支持通过 `files` 注入单次扫描快照避免重复读盘，默认检索全量笔记突破 mtime 200 篇盲截。
- */
-export function searchMemories(
+function searchMemoriesScored(
   memoryRoot,
   query,
   {
@@ -168,10 +167,16 @@ export function searchMemories(
   } = {}
 ) {
   const cap = Math.max(1, Math.min(50, Number(limit) || 5));
+  const emptyResult = {
+    entries: [],
+    totalDocs: 0,
+    strongQueryTokens: [],
+    queryAsciiTokens: []
+  };
   const snapshot = Array.isArray(files)
     ? files
     : scanMemoryFiles(memoryRoot, { maxFiles: maxFiles ?? Infinity, includeWiki: true, now });
-  if (!snapshot.length) return [];
+  if (!snapshot.length) return emptyResult;
 
   const typeFilter = Array.isArray(types) && types.length
     ? new Set(types.map((t) => String(t).trim().toLowerCase()))
@@ -180,24 +185,40 @@ export function searchMemories(
   const filtered = typeFilter
     ? snapshot.filter((file) => typeFilter.has(file.type) || typeFilter.has(file.area))
     : snapshot;
-  if (!filtered.length) return [];
+  if (!filtered.length) return emptyResult;
 
   const trimmedQuery = String(query ?? "").trim();
   if (!trimmedQuery) {
-    return filtered.slice(0, cap).map((file) => toSearchItem(file, 1));
+    return {
+      entries: filtered.slice(0, cap).map((file) => ({
+        item: toSearchItem(file, 1),
+        lexicalScore: 1,
+        matchedStrongCount: 0,
+        matchedAsciiCount: 0
+      })),
+      totalDocs: filtered.length,
+      strongQueryTokens: [],
+      queryAsciiTokens: []
+    };
   }
 
   const queryTokens = tokenizeText(trimmedQuery);
-  if (!queryTokens.length) return [];
+  if (!queryTokens.length) return emptyResult;
   const uniqueQueryTokens = [...new Set(queryTokens)];
-  const hasCjkBigram = uniqueQueryTokens.some((token) => CJK_CHAR_RE.test(token) && token.length === 2);
+  // 若查询存在强词元（英文/数字词元或中文>=2字二元组），仅使用强词元打分，杜绝中文单字泛匹配（如 "好" 误命中 "偏好"）
+  const strongQueryTokens = uniqueQueryTokens.filter(
+    (token) => !CJK_CHAR_RE.test(token) || token.length >= 2
+  );
+  const scoringTokens = strongQueryTokens.length > 0 ? strongQueryTokens : uniqueQueryTokens;
+  const hasCjkBigram = scoringTokens.some((token) => CJK_CHAR_RE.test(token) && token.length === 2);
+  const queryAsciiTokens = scoringTokens.filter((token) => !CJK_CHAR_RE.test(token));
 
   const corpus = prepareCorpus(filtered);
   const ranked = [];
 
   for (const doc of corpus.docs) {
     const titleScore = scoreFieldBm25(
-      uniqueQueryTokens,
+      scoringTokens,
       hasCjkBigram,
       doc.title,
       corpus.avgTitleLen,
@@ -206,7 +227,7 @@ export function searchMemories(
       corpus.totalDocs
     );
     const metaScore = scoreFieldBm25(
-      uniqueQueryTokens,
+      scoringTokens,
       hasCjkBigram,
       doc.meta,
       corpus.avgMetaLen,
@@ -215,7 +236,7 @@ export function searchMemories(
       corpus.totalDocs
     );
     const bodyScore = scoreFieldBm25(
-      uniqueQueryTokens,
+      scoringTokens,
       hasCjkBigram,
       doc.body,
       corpus.avgBodyLen,
@@ -227,13 +248,58 @@ export function searchMemories(
     const lexicalScore = titleScore + metaScore + bodyScore;
     if (lexicalScore <= 0) continue;
 
+    let matchedStrongCount = 0;
+    let matchedAsciiCount = 0;
+    for (const token of scoringTokens) {
+      if (
+        (doc.title.map.get(token) ?? 0) > 0 ||
+        (doc.meta.map.get(token) ?? 0) > 0 ||
+        (doc.body.map.get(token) ?? 0) > 0
+      ) {
+        matchedStrongCount += 1;
+        if (!CJK_CHAR_RE.test(token)) matchedAsciiCount += 1;
+      }
+    }
+
     // 轻微时效加权：同分下优先近期记忆
     const recencyBoost = 0.05 / (1 + doc.file.age.days * 0.05);
-    ranked.push(toSearchItem(doc.file, lexicalScore + recencyBoost));
+    ranked.push({
+      item: toSearchItem(doc.file, lexicalScore + recencyBoost),
+      lexicalScore,
+      matchedStrongCount,
+      matchedAsciiCount
+    });
   }
 
-  ranked.sort((left, right) => right.score - left.score || left.path.localeCompare(right.path));
-  return ranked.slice(0, cap);
+  ranked.sort((left, right) => right.item.score - left.item.score || left.item.path.localeCompare(right.item.path));
+  return {
+    entries: ranked.slice(0, cap),
+    totalDocs: corpus.totalDocs,
+    strongQueryTokens: scoringTokens,
+    queryAsciiTokens
+  };
+}
+
+/**
+ * 基于全量轻量语料索引（BM25 + 停用词 + IDF + 字段长度归一化）的本地记忆检索（纯只读）。
+ * 支持通过 `files` 注入单次扫描快照避免重复读盘，默认检索全量笔记突破 mtime 200 篇盲截。
+ */
+export function searchMemories(memoryRoot, query, options = {}) {
+  return searchMemoriesScored(memoryRoot, query, options).entries.map((entry) => entry.item);
+}
+
+function passesAutoInjectGate(
+  entry,
+  { topLexicalScore, totalDocs, strongQueryTokens, queryAsciiTokens }
+) {
+  // 小语料（totalDocs < 3）BM25 IDF 偏低，仅在语料>=3 篇时启用绝对词法分下限
+  const minAbsoluteScore = totalDocs >= 3 ? (strongQueryTokens.length <= 1 ? 1.0 : 1.5) : 0;
+  if (entry.lexicalScore < minAbsoluteScore) return false;
+  if (topLexicalScore > 0 && entry.lexicalScore < topLexicalScore * 0.35) return false;
+  if (queryAsciiTokens.length > 0 && entry.matchedAsciiCount === 0 && entry.matchedStrongCount < 2) {
+    return false;
+  }
+  return true;
 }
 
 function normalizeCandidatePath(rawPath) {
@@ -247,7 +313,7 @@ function normalizeCandidatePath(rawPath) {
 /**
  * Just-in-Time 按需记忆筛选（对齐 Claude Code `findRelevantMemories`）：
  * 先基于全量笔记执行 BM25 词法 Top-K 预筛，再将候选轻量 manifest（绝不泄露正文）送入可选 sideQuery；
- * 严格白名单过滤并封顶 5 篇，sideQuery 未配置或异常时无缝复用预筛词法结果。
+ * 严格白名单过滤并封顶 5 篇，sideQuery 未配置或异常时经高精度门控裁剪后复用词法结果。
  */
 export async function findRelevantMemories(
   memoryRoot,
@@ -279,19 +345,30 @@ export async function findRelevantMemories(
   const topKLimit = Math.max(cap, Number(prefilterLimit) || DEFAULT_SIDE_QUERY_CANDIDATE_CAP);
 
   // 先做一次基于同一内存快照的词法 Top-K 排序，既突破 200 篇盲截，又避免把海量清单塞进 sideQuery
-  const lexicalHits = searchMemories(memoryRoot, query, {
+  const scored = searchMemoriesScored(memoryRoot, query, {
     limit: topKLimit,
     files: candidates,
     now
   });
+  const topLexicalScore = scored.entries.length > 0 ? scored.entries[0].lexicalScore : 0;
+  const gatedHits = scored.entries
+    .filter((entry) =>
+      passesAutoInjectGate(entry, {
+        topLexicalScore,
+        totalDocs: scored.totalDocs,
+        strongQueryTokens: scored.strongQueryTokens,
+        queryAsciiTokens: scored.queryAsciiTokens
+      })
+    )
+    .map((entry) => entry.item);
 
   if (typeof sideQuery === "function") {
     let orderedCandidates = candidates;
     if (candidates.length > topKLimit) {
       const pickedSet = new Set();
       const topFiles = [];
-      for (const hit of lexicalHits) {
-        const matched = byRelPath.get(hit.path);
+      for (const entry of scored.entries) {
+        const matched = byRelPath.get(entry.item.path);
         if (matched && !pickedSet.has(matched.relPath)) {
           pickedSet.add(matched.relPath);
           topFiles.push(matched);
@@ -340,5 +417,5 @@ export async function findRelevantMemories(
     }
   }
 
-  return lexicalHits.slice(0, cap);
+  return gatedHits.slice(0, cap);
 }
