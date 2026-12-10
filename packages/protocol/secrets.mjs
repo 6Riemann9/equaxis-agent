@@ -188,10 +188,13 @@ function isBenignKvSecretMatch(keyName, sep, quote, val, text, matchIndex, match
     return true;
   }
 
-  // 同行紧随其后的运算符或调用后缀：`const token = rawToken || ""` / `rawToken ?? fallback`
+  // 同行紧随其后的运算符或调用后缀：`const token = rawToken || ""` / `rawToken ?? fallback`（不误匹配空格后的 `[REDACTED]` 或 `-flag`）
   const lineEndIdx = str.indexOf("\n", idx + len);
   const afterOnLine = str.slice(idx + len, lineEndIdx === -1 ? str.length : lineEndIdx);
-  if (/^\s*(?:\?\?|\|\||&&|===|!==|==|!=|\+|-|\?|\.|\[|\()/.test(afterOnLine)) {
+  if (
+    /^(?:\.|\[|\()/.test(afterOnLine) ||
+    /^\s*(?:\?\?|\|\||&&|===|!==|==|!=|\+|\?)(?:\s|$)/.test(afterOnLine)
+  ) {
     return true;
   }
 

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PLAN_READ_ONLY_TOOLS, evaluateDesktopPermissionMode } from "#protocol/permission";
+import { PLAN_READ_ONLY_TOOLS, evaluateDesktopPermissionMode, redactSecretText } from "#protocol";
 import {
   RISK,
   TOOL_CLASSIFIER_REGISTRY,
@@ -243,6 +243,12 @@ test("containsSecretLikeInput detects sensitive keys, assignments and known toke
   assert.equal(containsSecretLikeInput({ note: awsKeyId }), true);
   assert.equal(containsSecretLikeInput(["a", { [AUTH_KEY]: SECRET_VALUE }]), true);
   assert.equal(containsSecretLikeInput({ note: `${SENSITIVE_KEY}="my_secret_value_123"` }), true);
+
+  const redactedMixed = redactSecretText(
+    `ssh failed: ${AUTH_KEY}=my-secret-pass ${"sk-ant-"}secret1234567890`
+  );
+  assert.equal(redactedMixed.includes("my-secret-pass"), false);
+  assert.equal(redactedMixed.includes("secret1234567890"), false);
 });
 
 test("containsSecretLikeInput leaves benign content and code expressions alone", () => {
