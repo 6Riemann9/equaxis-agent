@@ -40,6 +40,10 @@ export function resolveSessionTargetPermissionMode(params: {
   if (explicitMode) {
     return explicitMode;
   }
+  // 防止跨重启时旧会话残留的 Zen 全放行模式在未设为默认的情况下静默继承生效
+  if (params.sessionPermissionMode === "zen" && params.effectiveDefault !== "zen") {
+    return params.effectiveDefault;
+  }
   if (params.sessionPermissionMode && params.sessionPermissionMode !== "default") {
     return params.sessionPermissionMode;
   }

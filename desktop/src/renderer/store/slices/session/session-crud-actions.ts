@@ -739,13 +739,18 @@ export function createSessionCrudActions(deps: {
             touch: true,
             prune: true
           });
+          const resolvedDetailPermMode =
+            explicitSessionPermissionModes.get(detail.session.id) ??
+            (detail.session.permissionMode === "zen" && resolveDefaultPermMode(state) !== "zen"
+              ? readPermissionMode
+              : detail.session.permissionMode ?? state.permissionMode);
           return {
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
             messageWindowBySession: cache.messageWindowBySession,
             activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
             thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
-            permissionMode: detail.session.permissionMode ?? state.permissionMode
+            permissionMode: resolvedDetailPermMode
           };
         });
       } catch {

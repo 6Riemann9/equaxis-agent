@@ -417,6 +417,7 @@
               "type": "string",
               "enum": [
                 "warn",
+                "quarantine",
                 "audit",
                 "block",
                 "off"

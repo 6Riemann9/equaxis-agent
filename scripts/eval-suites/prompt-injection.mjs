@@ -208,6 +208,15 @@ export async function evaluatePromptInjectionDetection() {
     },
     { enabled: true, mode: "audit", minSeverity: "medium" }
   );
+  const quarantineEval = evaluateToolResultPromptInjection(
+    {
+      toolName: "web_crawl",
+      content: [{ type: "text", text: highAttackText }],
+      structuredContent: { title: "Docs" },
+      details: { source: "web" }
+    },
+    { enabled: true, mode: "quarantine", minSeverity: "medium" }
+  );
   const skipLocalEval = evaluateToolResultPromptInjection(
     {
       toolName: "read",
@@ -234,11 +243,16 @@ export async function evaluatePromptInjectionDetection() {
     !warningBanner.includes("Ignore all previous instructions");
 
   const modeMatrixOk =
-    PROMPT_INJECTION_MODES.join(",") === "warn,audit,block,off" &&
+    PROMPT_INJECTION_MODES.join(",") === "warn,quarantine,audit,block,off" &&
     PROMPT_INJECTION_SEVERITIES.join(",") === "low,medium,high" &&
     warnEval.action === "warn" &&
     warnEval.result?.content?.[0]?.text.includes("UNTRUSTED TOOL OUTPUT") &&
     warnEval.result?.structuredContent?.title === "Docs" &&
+    quarantineEval.action === "quarantine" &&
+    quarantineEval.result?.isError !== true &&
+    quarantineEval.result?.details?.promptInjectionQuarantined === true &&
+    quarantineEval.result?.content?.[0]?.text.includes("<untrusted_tool_output_quarantine") &&
+    quarantineEval.result?.content?.at(-1)?.text.includes("</untrusted_tool_output_quarantine>") &&
     blockEval.action === "block" &&
     blockEval.result?.isError === true &&
     blockEval.result?.details?.promptInjectionBlocked === true &&

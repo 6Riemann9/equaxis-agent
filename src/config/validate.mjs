@@ -456,8 +456,8 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     if (piCfg.enabled !== undefined) {
       assertBoolean(piCfg.enabled, configPath, "reliability.promptInjection.enabled");
     }
-    if (piCfg.mode !== undefined && !["warn", "audit", "block", "off"].includes(piCfg.mode)) {
-      throw configError(configPath, "reliability.promptInjection.mode", "must be warn, audit, block, or off");
+    if (piCfg.mode !== undefined && !["warn", "quarantine", "audit", "block", "off"].includes(piCfg.mode)) {
+      throw configError(configPath, "reliability.promptInjection.mode", "must be warn, quarantine, audit, block, or off");
     }
     if (piCfg.minSeverity !== undefined && !["low", "medium", "high"].includes(piCfg.minSeverity)) {
       throw configError(configPath, "reliability.promptInjection.minSeverity", "must be low, medium, or high");

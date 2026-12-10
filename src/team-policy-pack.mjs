@@ -7,7 +7,7 @@ export const TEAM_POLICY_PACK_SCHEMA_VERSION = 1;
 const STRICTNESS_RANKS = {
   "reliability.mode": { off: 0, audit: 1, enforce: 2 },
   "reliability.approval.externalEditPolicy": { auto: 0, prompt: 1, deny: 2 },
-  "reliability.promptInjection.mode": { off: 0, audit: 1, warn: 2, block: 3 },
+  "reliability.promptInjection.mode": { off: 0, audit: 1, warn: 2, quarantine: 3, block: 4 },
   "reliability.promptInjection.minSeverity": { high: 0, medium: 1, low: 2 },
   "sandbox.defaultTier": { host: 0, worktree: 1, "os-sandbox": 2, container: 3 },
   "sandbox.network.policy": { full: 0, allowlist: 1, loopback: 2, none: 3 },

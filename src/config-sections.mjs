@@ -236,10 +236,16 @@ export const CONFIG_SECTIONS = [
         "开启后对外部网页与文件内容返回进行提示词注入风险扫描。",
         ["promptInjection", "security", "注入检测", "提示注入"]),
       field("reliability.promptInjection.mode", "注入检测响应模式", "enum",
-        "选择 warn 标记警告、audit 静默记账、block 直接拦截或 off 关闭。",
-        ["promptInjection", "mode", "block", "注入模式"], {
-          options: ["warn", "audit", "block", "off"],
-          optionLabels: { warn: "警告标记（提示风险）", audit: "仅写入审计日志", block: "直接拦截高风险内容", off: "关闭处置" }
+        "选择 warn 标记警告、quarantine 隔离包裹、audit 静默记账、block 直接拦截或 off 关闭。",
+        ["promptInjection", "mode", "quarantine", "block", "注入模式"], {
+          options: ["warn", "quarantine", "audit", "block", "off"],
+          optionLabels: {
+            warn: "警告标记（提示风险）",
+            quarantine: "隔离包裹（保留内容并强加被动数据边界，不阻断）",
+            audit: "仅写入审计日志",
+            block: "直接拦截高风险内容",
+            off: "关闭处置"
+          }
         }),
       field("reliability.promptInjection.minSeverity", "注入最低告警级别", "enum",
         "调节注入检测触发的最低严重度门槛，避免低风险文本过多误报。",

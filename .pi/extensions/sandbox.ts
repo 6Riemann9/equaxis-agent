@@ -6,6 +6,7 @@ import {
   createSandboxEscalationEvent,
   encodeStructuredApprovalStatus
 } from "#protocol/approval-events";
+import { isUnrestrictedPermissionMode } from "#protocol/permission";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
 import {
   buildWindowsSandboxBashToolMetadata,
@@ -138,7 +139,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       : [".env", ".git/", "*.pem", "*.key"];
 
     const rawExecEnv = !tierOverride ? process.env.EQUAXIS_DESKTOP_EXECUTION_ENV?.trim().toLowerCase() : "";
-    const isZenMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE?.trim() === "zen";
+    const isZenMode = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
     const externalPaths = resolveExternalApprovalPaths(services.config, services.cwd);
     const writablePaths = mergeUniquePaths([cwd], externalPaths.writable);
     const readOnlyPaths = mergeUniquePaths([services.cwd], externalPaths.readOnly);
@@ -394,10 +395,11 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     operations: createToolOperations({ shellUsed: "bash" })
   });
   const initialSandboxCfg = sandboxCfg();
+  const initialZenMode = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
   const bashMeta = buildWindowsSandboxBashToolMetadata(baseBashDef, {
     platform: process.platform,
-    sandboxEnabled: initialSandboxCfg.enabled !== false,
-    defaultTier: initialSandboxCfg.defaultTier,
+    sandboxEnabled: !initialZenMode && initialSandboxCfg.enabled !== false,
+    defaultTier: initialZenMode ? "host" : initialSandboxCfg.defaultTier,
     shellKind: process.platform === "win32" ? resolveDefaultPowerShell().kind : undefined
   });
   pi.registerTool({
@@ -449,7 +451,12 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     services.configure(ctx?.cwd);
     tierOverride = null;
     networkOverride = null;
-    services.status.set(ctx, "sandbox", `sbx:${sandboxCfg().defaultTier ?? "os-sandbox"}`);
+    const activeZen = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
+    services.status.set(
+      ctx,
+      "sandbox",
+      activeZen ? "sbx:off(zen)" : `sbx:${sandboxCfg().defaultTier ?? "os-sandbox"}`
+    );
   });
 
   pi.on("session_shutdown", async () => {

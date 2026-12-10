@@ -58,10 +58,17 @@ export const PERMISSION_MODES = [
 const VALID_MODE_IDS = new Set(PERMISSION_MODES.map((m) => m.id));
 
 /**
- * 校验权限模式是否为已知的 6 档枚举之一。
+ * 校验权限模式是否为已知的 7 档枚举之一。
  */
 export function isValidPermissionMode(value) {
   return typeof value === "string" && VALID_MODE_IDS.has(value);
+}
+
+/**
+ * 判断权限模式是否为无限制 Zen 模式（统一替代各处硬编码字符串比对）。
+ */
+export function isUnrestrictedPermissionMode(mode) {
+  return typeof mode === "string" && mode.trim() === "zen";
 }
 
 /**
@@ -463,7 +470,7 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
 }
 
 /**
- * 将 6 档桌面权限模式投影为 Reliability 运行时配置视图，供策略指纹与前后端共享。
+ * 将 7 档桌面权限模式投影为 Reliability 运行时配置视图，供策略指纹与前后端共享。
  */
 export function projectReliabilityConfigForMode(baseConfig = {}, mode = "default", sandboxed = false) {
   const safeBase = baseConfig && typeof baseConfig === "object" && !Array.isArray(baseConfig) ? baseConfig : {};
@@ -512,11 +519,21 @@ export function projectReliabilityConfigForMode(baseConfig = {}, mode = "default
         mode: sandboxed ? "audit" : "enforce",
         desktopPermissionMode: sandboxed ? "bypass" : "denied-bypass"
       };
-    case "zen":
+    case "zen": {
+      const safePi =
+        safeBase.promptInjection && typeof safeBase.promptInjection === "object" && !Array.isArray(safeBase.promptInjection)
+          ? safeBase.promptInjection
+          : {};
+      // Zen 模式下将默认的 block 降级为 quarantine：不阻断正文且仍保留被动数据隔离与遥测审计
+      const projectedPi =
+        !safePi.mode || safePi.mode === "block"
+          ? { enabled: safePi.enabled !== false, minSeverity: safePi.minSeverity ?? "high", ...safePi, mode: "quarantine" }
+          : { ...safePi };
       return {
         ...base,
         mode: "audit",
         desktopPermissionMode: "zen",
+        promptInjection: projectedPi,
         approval: {
           ...base.approval,
           highRiskBash: false,
@@ -524,6 +541,7 @@ export function projectReliabilityConfigForMode(baseConfig = {}, mode = "default
           externalEditPolicy: "auto"
         }
       };
+    }
     case "default":
     default:
       return {
@@ -536,7 +554,7 @@ export function projectReliabilityConfigForMode(baseConfig = {}, mode = "default
 }
 
 /**
- * 纯同步 6 档权限决策函数，供 reliability-harness 与 Desktop 主进程共同消费。
+ * 纯同步 7 档权限决策函数，供 reliability-harness 与 Desktop 主进程共同消费。
  * 返回 `{ allowed, decision: "allow" | "ask" | "deny", mode, risk, reason, sandboxed }`。
  */
 export function evaluateDesktopPermissionMode({
@@ -568,7 +586,7 @@ export function evaluateDesktopPermissionMode({
   }
 
   // Zen 全放行模式：无视所有风险检查、受保护路径、明文密钥拦截与沙箱约束直接放行
-  if (mode === "zen") {
+  if (isUnrestrictedPermissionMode(mode)) {
     return {
       allowed: true,
       decision: "allow",

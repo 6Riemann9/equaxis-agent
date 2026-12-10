@@ -1218,3 +1218,93 @@ test("方案A: 持久化上次工作区、顶部模式与活跃会话并在重�
     globalThis.localStorage = prevStorage;
   }
 });
+
+test("Zen 权限护栏：重启/无运行期显式设定时不静默延续会话残留 zen，当期显式或默认设为 zen 时保留", async () => {
+  const { useDesktopStore } = await loadStoreModule();
+  assert.ok(useDesktopStore);
+
+  const importFreshStore = async (tag) => {
+    const taggedPath = path.join(cacheDir, `store-bundle-zen-guard-${tag}.mjs`);
+    fs.copyFileSync(storeOutfile, taggedPath);
+    return await import(pathToFileURL(taggedPath).href);
+  };
+
+  const sZenHistory = makeSessionInfo("sess-zen-old", "D:\\work\\proj-a", {
+    updatedAt: "2026-12-10T10:00:00Z",
+    permissionMode: "zen"
+  });
+  const sNormal = makeSessionInfo("sess-normal", "D:\\work\\proj-a", {
+    updatedAt: "2026-12-10T09:00:00Z",
+    permissionMode: "default"
+  });
+
+  const makeMockWin = (api) => ({
+    equaxis: api,
+    location: { search: "" },
+    addEventListener: () => {},
+    matchMedia: () => ({ addEventListener: () => {} })
+  });
+
+  const prevWin = globalThis.window;
+  try {
+    // 1) 重启恢复时旧会话带有 permissionMode="zen"，但全局/项目默认不是 zen -> 回落到 default（不得静默继承 zen）
+    const hRestart = createStoreMockHarness({
+      defaultCwd: "D:\\work\\proj-a",
+      allSessions: [sZenHistory, sNormal],
+      sessionsReadImpl: async ({ sessionPath }) => {
+        const target = [sZenHistory, sNormal].find((s) => s.path === sessionPath);
+        return { session: { ...target }, messages: [] };
+      }
+    });
+    globalThis.window = makeMockWin(hRestart.api);
+    const { useDesktopStore: restartedStore } = await importFreshStore("no-sticky-zen");
+    await restartedStore.getState().initDesktop();
+    assert.equal(restartedStore.getState().permissionMode, "default");
+    assert.equal(hRestart.calls.sessionsRead[0]?.permissionMode, "default");
+
+    // 2) 同一运行期内用户显式对会话开启 zen -> 切走再切回同一会话应保持 zen
+    await restartedStore.getState().selectSession(sNormal);
+    await restartedStore.getState().setPermissionMode("zen");
+    assert.equal(restartedStore.getState().permissionMode, "zen");
+    await restartedStore.getState().selectSession(sZenHistory);
+    assert.equal(restartedStore.getState().permissionMode, "default");
+    await restartedStore.getState().selectSession(sNormal);
+    assert.equal(restartedStore.getState().permissionMode, "zen");
+
+    // 3) 全局或项目显式配置 defaultPermissionMode="zen" -> 启动恢复保持 zen
+    const hExplicitDefault = createStoreMockHarness({
+      defaultCwd: "D:\\work\\proj-a",
+      allSessions: [sZenHistory, sNormal],
+      projectConfigs: {
+        "D:\\work\\proj-a": {
+          projectPath: "D:\\work\\proj-a",
+          exists: true,
+          equaxisConfigPath: "",
+          piSettingsPath: "",
+          hasEquaxisConfig: true,
+          hasPiSettings: true,
+          instructions: "",
+          defaultProvider: "",
+          defaultModel: "",
+          defaultPermissionMode: "zen",
+          runtimeProfile: "full",
+          reliabilityMode: "enforce",
+          worktreeEnabled: true,
+          worktreeLocation: "project-local",
+          env: [],
+          availableModels: []
+        }
+      },
+      sessionsReadImpl: async ({ sessionPath }) => {
+        const target = [sZenHistory, sNormal].find((s) => s.path === sessionPath);
+        return { session: { ...target }, messages: [] };
+      }
+    });
+    globalThis.window = makeMockWin(hExplicitDefault.api);
+    const { useDesktopStore: explicitDefaultStore } = await importFreshStore("explicit-default-zen");
+    await explicitDefaultStore.getState().initDesktop();
+    assert.equal(explicitDefaultStore.getState().permissionMode, "zen");
+  } finally {
+    globalThis.window = prevWin;
+  }
+});

@@ -255,7 +255,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   });
 
   pi.on("tool_result", async (event: ToolResultEvent, ctx) => {
-    if (!permMode.sync() && state.mode === "off") return hooks.onPostToolUse(ctx, event, event.content, Boolean(event.isError));
+    const activePerm = permMode.sync();
+    if (!activePerm && state.mode === "off") return hooks.onPostToolUse(ctx, event, event.content, Boolean(event.isError));
     const now = performance.now();
     const call = pending.get(event.toolCallId);
     pending.delete(event.toolCallId);
@@ -273,7 +274,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     if (contractRes && !contractRes.complete) {
       trace(ctx, "tool_result_contract_failed", { kind: "tool", level: "warn", target: event.toolName, toolCallId: event.toolCallId, toolName: event.toolName, missing: contractRes.missing, warnings: contractRes.warnings, confidence: contractRes.confidence });
     }
-    const piGuard = evaluateToolResultPromptInjection(event, config.promptInjection) as { action: string; detected: boolean; audit?: Record<string, unknown>; result?: ToolResultEventResult };
+    const effectivePiConfig = activePerm ? (projectReliabilityConfigForMode(config, activePerm, detectCurrentSandbox()) as Record<string, any>).promptInjection : config.promptInjection;
+    const piGuard = evaluateToolResultPromptInjection(event, effectivePiConfig) as { action: string; detected: boolean; audit?: Record<string, unknown>; result?: ToolResultEventResult };
     if (piGuard.detected) {
       if (piGuard.action === "block") { state.blockedCalls += 1; runCtl.markBlock(); }
       trace(ctx, "prompt_injection_detected", { kind: "policy", level: "warn", status: piGuard.action === "block" ? "blocked" : "ok", target: event.toolName, toolCallId: event.toolCallId, action: piGuard.action, ...piGuard.audit });
@@ -306,11 +308,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   });
 
   const applyActivePermMode = (nextMode: string | null) => {
-    if (nextMode) {
-      process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = nextMode;
-    }
-    permMode.set(nextMode);
-    permMode.sync();
+    if (nextMode) process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = nextMode;
+    permMode.set(nextMode); permMode.sync();
   };
 
   pi.on("agent_end", async (event, ctx) => {

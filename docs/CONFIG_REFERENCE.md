@@ -123,7 +123,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `reliability.commandAllowlist.extraCommands` | array<string> | `[]` | Required · 添加项目常用只读或测试命令名，合并到内置只读命令白名单中。 |
 | `reliability.checkpoints.enabled` | boolean | `true` | Required · 开启后在变更文件前创建 Shadow Git 检查点，支持随时回滚代码状态。 |
 | `reliability.promptInjection.enabled` | boolean | `true` | 开启后对外部网页与文件内容返回进行提示词注入风险扫描。 |
-| `reliability.promptInjection.mode` | enum: `"warn"` \| `"audit"` \| `"block"` \| `"off"` | `"block"` | 选择 warn 标记警告、audit 静默记账、block 直接拦截或 off 关闭。 |
+| `reliability.promptInjection.mode` | enum: `"warn"` \| `"quarantine"` \| `"audit"` \| `"block"` \| `"off"` | `"block"` | 选择 warn 标记警告、quarantine 隔离包裹、audit 静默记账、block 直接拦截或 off 关闭。 |
 | `reliability.promptInjection.minSeverity` | enum: `"low"` \| `"medium"` \| `"high"` | `"high"` | 调节注入检测触发的最低严重度门槛，避免低风险文本过多误报。 |
 
 ### `memory`
