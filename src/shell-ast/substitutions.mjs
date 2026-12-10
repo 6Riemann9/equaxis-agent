@@ -211,11 +211,17 @@ export function parsePowerShellHereStringNode(parser) {
 
 export function parseDollarParenNode(parser) {
   const start = parser.pos;
-  // 若 `$((expr).Prop...)` 实为 PowerShell 括号表达式链式成员访问，自动切换至 PowerShell 方言
+  // 若 `$((expr)...)` 实为 PowerShell 括号表达式成员访问或运算符表达式，自动切换至 PowerShell 方言
   if (parser.peek(2) === "(" && parser.dialect !== "powershell") {
     const innerParen = extractBalancedParen(parser.input, parser.pos + 3);
     const tailAfterParen = innerParen.closed ? parser.input.slice(innerParen.endPos) : "";
-    if (innerParen.closed && /^[ \t]*\.[A-Za-z_]/.test(tailAfterParen)) {
+    if (
+      innerParen.closed &&
+      (/^[ \t]*(?:\.[A-Za-z_]|-(?:join|split|c?replace|i?replace|c?match|i?match|notmatch|eq|ne|gt|lt|ge|le|in|notin|contains|notcontains|and|or|xor|band|bor|f)\b)/i.test(
+        tailAfterParen
+      ) ||
+        /\$_|\b[A-Za-z]+-[A-Za-z]+\b/.test(innerParen.content))
+    ) {
       parser.dialect = "powershell";
     }
   }
