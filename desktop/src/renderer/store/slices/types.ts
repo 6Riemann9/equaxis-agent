@@ -291,7 +291,10 @@ export interface WorkspaceSlice {
 
   switchWorkspace: (nextCwd: string) => Promise<void>;
   pickWorkspaceDirectory: () => Promise<void>;
-  refreshWorkspace: (targetCwd?: string) => Promise<void>;
+  refreshWorkspace: (
+    targetCwd?: string,
+    options?: { restoreSavedSession?: boolean; preferredSessionId?: string | null }
+  ) => Promise<void>;
   refreshGit: (targetCwd?: string) => Promise<void>;
   refreshFileTree: (targetCwd?: string) => Promise<void>;
   openFilePreview: (relPath: string) => Promise<void>;

@@ -31,6 +31,7 @@ import { isSwarmWorkerSession, resolveSwarmCwd } from "../../../lib/swarm-sessio
 import { isInternalCompanionWorkspacePath } from "../../../lib/sidebar-projects";
 import { parseCompositeSlashCommands } from "../../../lib/slash-commands";
 import { removeSessionAccess, touchSessionAccess } from "../../session-retention";
+import { persistLastSessionState } from "../last-session-state";
 import { persistPaneLayout } from "../layout-slice";
 import { commitSessionCacheUpdate, removeStreamingId } from "../session-cache-helpers";
 import {
@@ -314,6 +315,13 @@ export function createSessionCrudActions(deps: {
         thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
         ...(extra ? extra(state) : {})
       };
+    });
+    const resolvedMode = sessionMode ?? get().topMode;
+    persistLastSessionState({
+      cwd: resolvedMode === "code" ? detail.session.cwd || get().cwd : get().cwd,
+      topMode: resolvedMode,
+      activeSessionId: detail.session.id,
+      lastActiveSessionByMode: { [resolvedMode]: detail.session.id }
     });
   };
 
@@ -651,6 +659,15 @@ export function createSessionCrudActions(deps: {
           messageWindowBySession: cache.messageWindowBySession
         };
       });
+      persistLastSessionState({
+        cwd:
+          targetMode === "code" && shouldSwitchWorkspace && session.cwd
+            ? session.cwd
+            : get().cwd,
+        topMode: targetMode,
+        activeSessionId: session.id,
+        lastActiveSessionByMode: { [targetMode]: session.id }
+      });
 
       if (shouldSwitchWorkspace && session.cwd) {
         const targetCwd = session.cwd;
@@ -904,6 +921,9 @@ export function createSessionCrudActions(deps: {
     archiveSession: async (sessionId, archived) => {
       const current = Boolean(get().sessionMeta[sessionId]?.archived);
       const nextArchived = typeof archived === "boolean" ? archived : !current;
+      const wasActive = get().activeSessionId === sessionId;
+      const archivedMode = resolveSessionMode(sessionId, get().sessionMeta);
+      const wasLastInMode = get().lastActiveSessionByMode[archivedMode] === sessionId;
       await patchSessionMetaOptimistic(
         sessionId,
         { archived: nextArchived },
@@ -938,6 +958,12 @@ export function createSessionCrudActions(deps: {
           };
         }
       );
+      if (nextArchived && (wasActive || wasLastInMode)) {
+        persistLastSessionState({
+          ...(wasActive ? { activeSessionId: null } : {}),
+          ...(wasLastInMode ? { lastActiveSessionByMode: { [archivedMode]: null } } : {})
+        });
+      }
     },
 
     renameSession: async (sessionId, customName) => {
@@ -1135,6 +1161,11 @@ export function createSessionCrudActions(deps: {
       });
       watchdog.syncStreamingWatchdog();
       void get().refreshProjects();
+      const postDelete = get();
+      persistLastSessionState({
+        activeSessionId: postDelete.activeSessionId,
+        lastActiveSessionByMode: postDelete.lastActiveSessionByMode
+      });
     },
 
     createUnassignedSession: async () => {
