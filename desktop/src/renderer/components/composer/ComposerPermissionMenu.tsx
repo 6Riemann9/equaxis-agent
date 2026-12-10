@@ -1,5 +1,5 @@
 import React from "react";
-import { Check, Lock, Shield, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
+import { Check, Flame, Lock, Shield, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
 import { PERMISSION_MODES, type PermissionMode } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { createTranslator, type Locale, selectByLocale, useT } from "../../lib/i18n";
@@ -21,6 +21,8 @@ export function getPermissionLabel(mode: PermissionMode, locale: Locale): string
       return "Don't ask";
     case "bypass":
       return "Bypass";
+    case "zen":
+      return t("ccs.composer.permZen");
   }
 }
 
@@ -41,6 +43,8 @@ export function ModeIcon({
       return <Sparkles className={`${className} text-[var(--accent-primary)]`} />;
     case "bypass":
       return <ShieldAlert className={`${className} text-[var(--status-danger)]`} />;
+    case "zen":
+      return <Flame className={`${className} text-[var(--status-danger)]`} />;
     default:
       return <Shield className={`${className} text-[var(--text-secondary)]`} />;
   }
@@ -50,7 +54,8 @@ export function ModeIcon({
 export const ComposerPermissionMenu: React.FC<{
   open: boolean;
   onClose: () => void;
-}> = ({ open, onClose }) => {
+  onRequestZen?: () => void;
+}> = ({ open, onClose, onRequestZen }) => {
   const locale = useDesktopStore((s) => s.locale);
   const bootstrap = useDesktopStore((s) => s.bootstrap);
   const permissionMode = useDesktopStore((s) => s.permissionMode);
@@ -99,6 +104,11 @@ export const ComposerPermissionMenu: React.FC<{
               type="button"
               disabled={bypassBlocked}
               onClick={async () => {
+                if (meta.id === "zen" && permissionMode !== "zen" && onRequestZen) {
+                  onClose();
+                  onRequestZen();
+                  return;
+                }
                 await setPermissionMode(meta.id);
                 onClose();
               }}
@@ -127,6 +137,11 @@ export const ComposerPermissionMenu: React.FC<{
                     {meta.requiresSandbox && (
                       <span className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-danger)]">
                         {t("ccs.composer.sandboxOnlyBadge")}
+                      </span>
+                    )}
+                    {meta.unrestricted && (
+                      <span className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-danger)]">
+                        {t("ccs.composer.unrestrictedBadge")}
                       </span>
                     )}
                     {selected && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
@@ -166,11 +181,14 @@ export const ComposerPermissionButton: React.FC<{
       className={`inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-[12px] font-medium transition-colors ${
         permissionMode === "plan"
           ? "text-[var(--status-warn)] hover:bg-[var(--status-warn-soft)]"
-          : permissionMode === "bypass"
-            ? "text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)]"
-            : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+          : permissionMode === "zen"
+            ? "bg-[var(--status-danger-soft)] text-[var(--status-danger)] ring-1 ring-[var(--status-danger)]/40 hover:opacity-90"
+            : permissionMode === "bypass"
+              ? "text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)]"
+              : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
       }`}
     >
+      {permissionMode === "zen" && <Flame className="h-3 w-3 shrink-0" />}
       <span>{getPermissionLabel(permissionMode, locale)}</span>
     </button>
   );

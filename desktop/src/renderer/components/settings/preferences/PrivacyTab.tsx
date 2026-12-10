@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Check, Lock, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Check, Flame, Lock, Shield, ShieldAlert, ShieldCheck } from "lucide-react";
+import { ZenModeConfirmModal } from "../../ZenModeConfirmModal";
 import {
   PERMISSION_MODES,
   type PermissionMode,
@@ -18,6 +19,8 @@ function PermissionIcon({ mode }: { mode: PermissionMode }) {
       return <ShieldCheck className="h-4 w-4 text-[var(--status-ok)]" />;
     case "bypass":
       return <ShieldAlert className="h-4 w-4 text-[var(--status-danger)]" />;
+    case "zen":
+      return <Flame className="h-4 w-4 text-[var(--status-danger)]" />;
     default:
       return <Shield className="h-4 w-4 text-[var(--accent-primary)]" />;
   }
@@ -41,6 +44,22 @@ export const PrivacyTab: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [permError, setPermError] = useState<string | null>(null);
   const [updatingPerm, setUpdatingPerm] = useState(false);
+  const [zenConfirmOpen, setZenConfirmOpen] = useState(false);
+
+  const applyPermissionModeChange = async (nextMode: PermissionMode) => {
+    setPermError(null);
+    setUpdatingPerm(true);
+    try {
+      await updateSettings({ code: { defaultPermissionMode: nextMode } }, { throwOnError: true });
+      if (!projectDefaultPermissionMode) {
+        await setPermissionMode(nextMode, { markExplicit: false });
+      }
+    } catch (err) {
+      setPermError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdatingPerm(false);
+    }
+  };
 
   useEffect(() => {
     if (!cwd) return;
@@ -184,23 +203,11 @@ export const PrivacyTab: React.FC = () => {
                 type="button"
                 disabled={bypassBlocked || updatingPerm}
                 onClick={() => {
-                  void (async () => {
-                    setPermError(null);
-                    setUpdatingPerm(true);
-                    try {
-                      await updateSettings(
-                        { code: { defaultPermissionMode: meta.id } },
-                        { throwOnError: true }
-                      );
-                      if (!projectDefaultPermissionMode) {
-                        await setPermissionMode(meta.id, { markExplicit: false });
-                      }
-                    } catch (err) {
-                      setPermError(err instanceof Error ? err.message : String(err));
-                    } finally {
-                      setUpdatingPerm(false);
-                    }
-                  })();
+                  if (meta.id === "zen" && (settings.code.defaultPermissionMode ?? permissionMode) !== "zen") {
+                    setZenConfirmOpen(true);
+                    return;
+                  }
+                  void applyPermissionModeChange(meta.id);
                 }}
                 className={`flex w-full items-start gap-3 rounded-xl p-3.5 text-left transition-all ${
                   bypassBlocked
@@ -234,6 +241,11 @@ export const PrivacyTab: React.FC = () => {
                           SANDBOX ONLY
                         </span>
                       )}
+                      {meta.unrestricted && (
+                        <span className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">
+                          NO LIMITS
+                        </span>
+                      )}
                       {selected && <Check className="h-4 w-4 text-[var(--accent-primary)]" />}
                     </div>
                   </div>
@@ -250,6 +262,16 @@ export const PrivacyTab: React.FC = () => {
           })}
         </div>
       </section>
+
+      <ZenModeConfirmModal
+        open={zenConfirmOpen}
+        locale={locale}
+        onCancel={() => setZenConfirmOpen(false)}
+        onConfirm={() => {
+          setZenConfirmOpen(false);
+          void applyPermissionModeChange("zen");
+        }}
+      />
     </div>
   );
 };

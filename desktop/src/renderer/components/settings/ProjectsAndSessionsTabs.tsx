@@ -60,6 +60,7 @@ import {
 } from "./project-config-helpers";
 import { ProjectExternalRootsSection } from "./ProjectExternalRootsSection";
 import { ProjectSandboxNetworkSection } from "./ProjectSandboxNetworkSection";
+import { ZenModeConfirmModal } from "../ZenModeConfirmModal";
 
 function formatShortTime(iso: string, t: TranslatorFn): string {
   if (!iso) return "";
@@ -153,6 +154,7 @@ export const ProjectDetailTab: React.FC = () => {
   const [manualPathInput, setManualPathInput] = useState("");
   const [addingProject, setAddingProject] = useState(false);
   const [debugOptionsOpen, setDebugOptionsOpen] = useState(false);
+  const [pendingZenConfirm, setPendingZenConfirm] = useState(false);
   const loadConfigSeqRef = useRef(0);
 
   const loadConfig = useCallback(async (projectPath: string) => {
@@ -623,17 +625,32 @@ export const ProjectDetailTab: React.FC = () => {
                   : t("projects.defaultPermDesc")
               }
               control={
-                <SelectControl
-                  value={draft.defaultPermissionMode}
-                  options={permissionOptions}
-                  onChange={(val) =>
-                    setDraft({
-                      ...draft,
-                      defaultPermissionMode: val === "bypass" && !sandboxed ? draft.defaultPermissionMode : val
-                    })
-                  }
-                  className="w-full min-w-0 max-w-full sm:w-[220px]"
-                />
+                <>
+                  <SelectControl
+                    value={draft.defaultPermissionMode}
+                    options={permissionOptions}
+                    onChange={(val) => {
+                      if (val === "zen" && draft.defaultPermissionMode !== "zen") {
+                        setPendingZenConfirm(true);
+                        return;
+                      }
+                      setDraft({
+                        ...draft,
+                        defaultPermissionMode: val === "bypass" && !sandboxed ? draft.defaultPermissionMode : val
+                      });
+                    }}
+                    className="w-full min-w-0 max-w-full sm:w-[220px]"
+                  />
+                  <ZenModeConfirmModal
+                    open={pendingZenConfirm}
+                    locale={t.locale}
+                    onCancel={() => setPendingZenConfirm(false)}
+                    onConfirm={() => {
+                      setPendingZenConfirm(false);
+                      setDraft((prev) => (prev ? { ...prev, defaultPermissionMode: "zen" } : prev));
+                    }}
+                  />
+                </>
               }
             />
           </SettingSection>

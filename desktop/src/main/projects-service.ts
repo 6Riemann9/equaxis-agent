@@ -85,7 +85,7 @@ const MAX_PROJECT_ENV_VARS = 64;
 const MAX_ENV_VALUE_LENGTH = 16_384;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
-const VALID_PERMISSION_MODES = new Set<PermissionMode>(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"]);
+const VALID_PERMISSION_MODES = new Set<PermissionMode>(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass", "zen"]);
 const VALID_RUNTIME_PROFILES = new Set<RuntimeProfileId>(["raw", "minimal", "full"]);
 const VALID_RELIABILITY_MODES = new Set<ReliabilityMode>(["enforce", "audit", "off"]);
 const VALID_EXTERNAL_EDIT_POLICIES = new Set<ExternalEditPolicy>(["prompt", "auto", "deny"]);

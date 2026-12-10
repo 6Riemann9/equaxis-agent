@@ -78,6 +78,10 @@ test("readDesktopSettings and updateDesktopSettings validate fields and persist 
   assert.equal(afterBad.appearance.accentColor, "cobalt");
   assert.equal(afterBad.code.midTurnSendMode, "steer");
   assert.equal(afterBad.code.defaultPermissionMode, "auto");
+
+  // zen 模式合法持久化和回读
+  const withZen = updateDesktopSettings({ code: { defaultPermissionMode: "zen" } }, settingsFile);
+  assert.equal(withZen.code.defaultPermissionMode, "zen");
 });
 
 test("getPrivacyOverview strips credentials from endpoint URL and never exposes API keys", async (t) => {

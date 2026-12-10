@@ -94,6 +94,8 @@ async function loadModules() {
               'export { CommandPalette } from "./src/renderer/components/CommandPalette.tsx";',
               'export { ShortcutCheatsheetModal } from "./src/renderer/components/ShortcutCheatsheetModal.tsx";',
               'export { ProjectCreateModal } from "./src/renderer/components/ProjectCreateModal.tsx";',
+              'export { ZenModeConfirmModal } from "./src/renderer/components/ZenModeConfirmModal.tsx";',
+              'export { ComposerZenBanner } from "./src/renderer/components/composer/ComposerZenBanner.tsx";',
               'export { WorktreeExitModal } from "./src/renderer/components/WorktreeExitModal.tsx";',
               'export { MiniPaneRail } from "./src/renderer/components/MiniPaneRail.tsx";',
               'export { CodeWorkspace } from "./src/renderer/components/CodeWorkspace.tsx";'
@@ -411,4 +413,37 @@ test("已接入 useFocusTrap 的弹窗组件在 SSR 渲染无报错且具备 rol
     "utf8"
   );
   assert.ok(checkpointSrc.includes("createPortal("), "CheckpointRestoreDialog must portal to document.body");
+
+  const { ZenModeConfirmModal, ComposerZenBanner } = uiMod;
+  const zenModalHtml = renderToStaticMarkup(
+    React.createElement(ZenModeConfirmModal, {
+      open: true,
+      locale: "zh",
+      onConfirm: () => {},
+      onCancel: () => {}
+    })
+  );
+  assert.match(zenModalHtml, /data-testid="zen-mode-confirm-modal"/);
+  assert.match(zenModalHtml, /role="dialog"/);
+  assert.match(zenModalHtml, /aria-modal="true"/);
+  assert.match(zenModalHtml, /data-testid="zen-mode-confirm-accept"/);
+  assert.match(zenModalHtml, /无视所有风险/);
+
+  const zenBannerHtml = renderToStaticMarkup(
+    React.createElement(ComposerZenBanner, {
+      locale: "zh",
+      onExit: () => {}
+    })
+  );
+  assert.match(zenBannerHtml, /data-testid="composer-zen-banner"/);
+  assert.match(zenBannerHtml, /role="status"/);
+  assert.match(zenBannerHtml, /data-testid="composer-zen-exit-btn"/);
+  assert.match(zenBannerHtml, /退出 Zen/);
+
+  const zenModalSrc = fs.readFileSync(
+    path.join(desktopRoot, "src/renderer/components/ZenModeConfirmModal.tsx"),
+    "utf8"
+  );
+  assert.ok(zenModalSrc.includes("useFocusTrap"));
+  assert.ok(zenModalSrc.includes("createPortal("));
 });

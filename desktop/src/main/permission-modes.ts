@@ -236,6 +236,19 @@ export function projectReliabilityConfigForMode(
       desktopPermissionMode: sandboxed ? "bypass" : "denied-bypass"
     };
   }
+  if (mode === "zen") {
+    return {
+      ...base,
+      mode: "audit",
+      desktopPermissionMode: "zen",
+      approval: {
+        ...base.approval,
+        highRiskBash: false,
+        writesOutsideWorkspace: false,
+        externalEditPolicy: "auto"
+      }
+    };
+  }
   return {
     ...base,
     mode: "enforce",

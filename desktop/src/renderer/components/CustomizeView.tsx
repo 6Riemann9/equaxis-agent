@@ -49,6 +49,9 @@ function defaultDecisionForConnector(
     if (id === "rust-native" || id === "web-crawler" || id === "memory-mcp") return "allow";
     return "block";
   }
+  if (permissionMode === "zen") {
+    return "allow";
+  }
   if (permissionMode === "dontAsk") {
     return id === "companion" ? "block" : "allow";
   }

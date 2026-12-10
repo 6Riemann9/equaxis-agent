@@ -14,7 +14,8 @@ const VALID_PERMISSION_MODES = new Set<PermissionMode>([
   "plan",
   "auto",
   "dontAsk",
-  "bypass"
+  "bypass",
+  "zen"
 ]);
 
 /** 解析工作区与桌面配置的默认权限模式 */

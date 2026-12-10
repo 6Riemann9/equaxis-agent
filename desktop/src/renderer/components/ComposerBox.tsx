@@ -27,6 +27,8 @@ import { ComposerEnvBar, type ComposerEnvMenuKind, ComposerEnvPopovers } from ".
 import { ComposerFileSearchMenu } from "./composer/ComposerFileSearchMenu";
 import { ComposerModelButton, ComposerModelMenu } from "./composer/ComposerModelControls";
 import { ComposerPermissionButton, ComposerPermissionMenu } from "./composer/ComposerPermissionMenu";
+import { ComposerZenBanner } from "./composer/ComposerZenBanner";
+import { ZenModeConfirmModal } from "./ZenModeConfirmModal";
 import { ComposerPlusButton, ComposerPlusMenu } from "./composer/ComposerPlusMenu";
 import { ComposerQueueDock } from "./composer/ComposerQueueDock";
 import {
@@ -88,6 +90,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const cwd = useDesktopStore((s) => s.cwd);
   const sessions = useDesktopStore((s) => s.sessions);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
+  const storePermissionMode = useDesktopStore((s) => s.permissionMode);
   const messagesBySession = useDesktopStore((s) => s.messagesBySession);
   const queuedPromptsBySession = useDesktopStore((s) => s.queuedPromptsBySession);
   const models = useDesktopStore((s) => s.models);
@@ -162,8 +165,13 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     [effectiveSessionId, queuedPromptsBySession]
   );
   const isRunning = Boolean(activeSession?.isRunning);
+  const activePermissionMode = isExternalSession
+    ? (activeSession?.permissionMode ?? storePermissionMode)
+    : storePermissionMode;
+  const isZenActive = activePermissionMode === "zen";
 
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
+  const [zenConfirmOpen, setZenConfirmOpen] = useState(false);
   const [attachmentErrors, setAttachmentErrors] = useState<string[]>([]);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -630,7 +638,9 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           className={`relative mx-auto w-full min-w-0 overflow-hidden ${widthClass} rounded-2xl border bg-[var(--bg-input)] transition-colors ${
             isDraggingFiles
               ? "border-dashed border-[var(--accent-primary)] bg-[var(--accent-soft)]"
-              : "border-[var(--border-strong)] focus-within:border-[var(--border-focus)]"
+              : isZenActive
+                ? "border-[var(--status-danger)]/55 ring-1 ring-[var(--status-danger)]/20 focus-within:border-[var(--status-danger)]"
+                : "border-[var(--border-strong)] focus-within:border-[var(--border-focus)]"
           }`}
         >
           <ComposerAttachmentStrip
@@ -763,7 +773,14 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         />
         <ComposerEnvPopovers showEnvBar={showEnvBar} activeMenu={activeEnvMenu} onClose={() => setOpenMenu(null)} />
         <ComposerModelMenu open={openMenu === "model"} onClose={() => setOpenMenu(null)} />
-        <ComposerPermissionMenu open={openMenu === "perm"} onClose={() => setOpenMenu(null)} />
+        <ComposerPermissionMenu
+          open={openMenu === "perm"}
+          onClose={() => setOpenMenu(null)}
+          onRequestZen={() => {
+            setOpenMenu(null);
+            setZenConfirmOpen(true);
+          }}
+        />
         <ComposerContextPopover open={openMenu === "context"} sessionId={targetDraftSessionArg} mode={mode} contextUsage={contextUsage} hasMessages={activeMessages.length > 0} isRunning={isRunning} onClose={() => setOpenMenu(null)} />
       </div>
 
@@ -787,6 +804,23 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           <ComposerContextRingButton contextUsage={contextUsage} locale={locale} onToggle={() => setOpenMenu(openMenu === "context" ? null : "context")} />
         </div>
       </div>
+
+      {isZenActive && (
+        <ComposerZenBanner
+          locale={locale}
+          onExit={() => void setPermissionMode("default")}
+        />
+      )}
+
+      <ZenModeConfirmModal
+        open={zenConfirmOpen}
+        locale={locale}
+        onCancel={() => setZenConfirmOpen(false)}
+        onConfirm={() => {
+          setZenConfirmOpen(false);
+          void setPermissionMode("zen");
+        }}
+      />
     </div>
   );
 };

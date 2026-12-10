@@ -222,10 +222,14 @@ export function createSessionAgentActions(deps: {
 
     cyclePermissionMode: async () => {
       const { permissionMode, bootstrap } = get();
+      if (permissionMode === "zen") {
+        await get().setPermissionMode("default");
+        return;
+      }
       const sandboxed = Boolean(bootstrap?.sandboxed);
-      const available = PERMISSION_MODES.filter((m) => !m.requiresSandbox || sandboxed).map(
-        (m) => m.id
-      );
+      const available = PERMISSION_MODES.filter(
+        (m) => (!m.requiresSandbox || sandboxed) && !m.unrestricted
+      ).map((m) => m.id);
       const idx = available.indexOf(permissionMode);
       const next = available[(idx + 1) % available.length] ?? "default";
       await get().setPermissionMode(next);

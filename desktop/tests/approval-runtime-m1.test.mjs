@@ -1046,3 +1046,66 @@ rl.on("line", (line) => {
   assert.equal(fs.existsSync(offlineDecisionFile), true);
   assert.equal(JSON.parse(fs.readFileSync(offlineDecisionFile, "utf8")).decision, "deny");
 });
+
+test("zen 模式：宿主机 (!sandboxed) 可合法切换并自动放行高风险、blocked 与提权审批请求", async (t) => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-m1-zen-"));
+  t.after(async () => removeDirWithRetry(ws));
+
+  // 1) 通过 EquaxisServices + validatePermissionMode (bridge RPC) 验证宿主机允许切换 zen
+  const services = new EquaxisServices({ repoRoot, sandboxed: false });
+  const permBridge = new AgentBridge({ services });
+  t.after(() => permBridge.dispose?.());
+  const modeCheck = await permBridge.setPermissionMode({ sessionId: "s-zen-check", cwd: ws, mode: "zen" });
+  assert.equal(modeCheck.ok, true);
+  assert.equal(modeCheck.mode, "zen");
+
+  // 2) PiRpcAdapter 在 zen + sandboxed=false 下自动放行 high / blocked / isEscalation 弹窗
+  const writes = [];
+  const rpc = createFakeRpc(writes);
+  const adapter = new PiRpcAdapter({
+    repoRoot,
+    sandboxed: false,
+    loadPiModule: async () => ({ RpcClient: function () { return rpc; } })
+  });
+  t.after(() => adapter.stop());
+
+  const events = [];
+  adapter.onEvent((ev) => events.push(ev));
+  await adapter.start({ sessionId: "s-zen-rpc", cwd: ws, permissionMode: "zen" });
+
+  for (const [id, risk, isEsc] of [
+    ["apr-zen-high", "high", false],
+    ["apr-zen-blocked", "blocked", false],
+    ["apr-zen-esc", "high", true]
+  ]) {
+    const ev = createApprovalRequestEvent({
+      approvalId: id,
+      toolCallId: id,
+      toolName: "bash",
+      risk,
+      reason: "zen test",
+      summary: id,
+      isEscalation: isEsc
+    });
+    rpc.emitFake({
+      type: "extension_ui_request",
+      id: `st-${id}`,
+      method: "setStatus",
+      statusKey: EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+      statusText: encodeStructuredApprovalStatus(ev)
+    });
+    rpc.emitFake({
+      type: "extension_ui_request",
+      id: `req-${id}`,
+      method: "confirm",
+      title: `[approval:${id}] Action`,
+      message: id
+    });
+  }
+
+  await new Promise((r) => setTimeout(r, 60));
+  const responses = writes.filter((m) => m.type === "extension_ui_response");
+  assert.equal(responses.length, 3);
+  assert.equal(responses.every((r) => r.confirmed === true), true);
+  assert.equal(events.filter((e) => e.type === "approval_request").length, 0);
+});
