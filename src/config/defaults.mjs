@@ -213,6 +213,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     fallbackAllowed: false,
     network: {
       policy: "allowlist",
+      allowTunFakeIp: "dns",
       allowedHosts: [
         "registry.npmjs.org",
         "pypi.org",

@@ -8,7 +8,7 @@ import {
   validateSandboxSpec
 } from "#protocol/sandbox-spec";
 import { analyzeEscalationFromResult, classifySandboxDenial, isProtectedTarget } from "./denial-classifier.mjs";
-import { buildProxyEnv, createNetworkFilterProxy } from "./network-proxy.mjs";
+import { buildProxyEnv, createNetworkFilterProxy, normalizeTunFakeIpMode } from "./network-proxy.mjs";
 import {
   buildContainerInvocation,
   buildLinuxBwrapInvocation,
@@ -445,12 +445,8 @@ export async function executeInSandbox(
   ) {
     const resolvedFakeIpOption =
       allowTunFakeIp !== undefined
-        ? allowTunFakeIp
-        : baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP === "1"
-          ? true
-          : baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP === "dns"
-            ? "dns"
-            : false;
+        ? normalizeTunFakeIpMode(allowTunFakeIp)
+        : normalizeTunFakeIpMode(baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP);
     ownedProxy = createNetworkFilterProxy({
       policy: spec.network,
       allowedHosts: spec.allowedHosts,

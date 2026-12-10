@@ -12,6 +12,7 @@ import {
   createSandboxSession,
   generateWindowsSandboxUserSetupScript,
   listSshHosts,
+  normalizeTunFakeIpMode,
   resolveDefaultPowerShell
 } from "#sandbox";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
@@ -48,6 +49,7 @@ interface SandboxConfigShape {
   network?: {
     policy?: string;
     allowedHosts?: string[];
+    allowTunFakeIp?: "dns" | "off" | "all" | boolean;
   };
   escalation?: {
     mode?: "prompt" | "deny";
@@ -103,6 +105,14 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     return out;
   }
 
+  function resolveConfiguredFakeIpMode(): "dns" | boolean {
+    const rawEnv = process.env.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP;
+    if (typeof rawEnv === "string" && rawEnv.trim() !== "") {
+      return normalizeTunFakeIpMode(rawEnv);
+    }
+    return normalizeTunFakeIpMode(sandboxCfg().network?.allowTunFakeIp ?? "dns");
+  }
+
   function ensureSession(cwd?: string) {
     if (cwd) services.configure(cwd);
     if (!session) {
@@ -112,6 +122,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
         projectRoot: services.cwd,
         repoRoot: REPO_ROOT,
         allowedHosts: cfg.network?.allowedHosts ?? [],
+        allowTunFakeIp: resolveConfiguredFakeIpMode(),
         elevatedUser: cfg.windows?.elevatedUser ?? "equaxis-sandbox"
       });
     }
@@ -343,9 +354,11 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     return {
       exec: async (command, execCwd, opts) => {
         const sbx = ensureSession(execCwd);
+        const allowTunFakeIp = resolveConfiguredFakeIpMode();
         const ops = sbx.createPiBashOperations({
           resolveSpec: (targetCwd: string) => resolveSpec(targetCwd),
           ...(meta.shellUsed === "powershell" ? { resolveShell: () => resolveDefaultPowerShell() } : {}),
+          allowTunFakeIp,
           onEscalation: handleEscalation,
           onExecutionEvent: (ev: {
             spec: { tier: string; network: string };

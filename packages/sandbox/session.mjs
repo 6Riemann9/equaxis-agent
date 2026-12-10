@@ -4,6 +4,7 @@ import { createContainerSession } from "./container-session.mjs";
 import { classifySandboxDenial, executeInSandbox } from "./executor.mjs";
 import {
   createNetworkFilterProxy,
+  normalizeTunFakeIpMode,
   parseHostPort,
   startUnixSocketProxyBridge
 } from "./network-proxy.mjs";
@@ -321,13 +322,11 @@ export function createSandboxSession(options = {}) {
   }
 
   function resolveFakeIpPolicyFlag(execOpts) {
-    if (execOpts?.allowTunFakeIp !== undefined) return execOpts.allowTunFakeIp;
-    if (options.allowTunFakeIp !== undefined) return options.allowTunFakeIp;
+    if (execOpts?.allowTunFakeIp !== undefined) return normalizeTunFakeIpMode(execOpts.allowTunFakeIp);
+    if (options.allowTunFakeIp !== undefined) return normalizeTunFakeIpMode(options.allowTunFakeIp);
     const rawEnv = execOpts?.baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP ??
       options.baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP;
-    if (rawEnv === "1" || rawEnv === "true") return true;
-    if (rawEnv === "dns") return "dns";
-    return false;
+    return normalizeTunFakeIpMode(rawEnv);
   }
 
   function mergedAllowedHosts(specHosts = []) {
@@ -793,6 +792,7 @@ export function createSandboxSession(options = {}) {
           onData,
           signal,
           baseEnv: mergedEnv,
+          ...(opsOptions.allowTunFakeIp !== undefined ? { allowTunFakeIp: opsOptions.allowTunFakeIp } : {}),
           onEscalation
         });
 

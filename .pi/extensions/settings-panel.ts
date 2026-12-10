@@ -53,6 +53,10 @@ interface LazySettingsDeps {
   CONFIG_SECTIONS: ConfigSectionLike[];
   getAtPath: (obj: Record<string, unknown>, dotPath: string) => unknown;
   resolveSectionKeyPath: (section: ConfigSectionLike, meta: ConfigKeyMetaLike) => string;
+  matchSettingsSections: (
+    sections: ConfigSectionLike[],
+    query: string
+  ) => Array<{ section: ConfigSectionLike; keys: ConfigKeyMetaLike[] }>;
   loadSettingsCenterState: (cwd: string) => {
     equaxisLayers: ConfigLayersLike;
     piSettingsLayers: PiSettingsLayersLike;
@@ -130,14 +134,6 @@ function parseSettingsArgs(rawArgs: string): ParsedArgs {
   return parsed;
 }
 
-function matchEntryQuery(section: ConfigSectionLike, meta: ConfigKeyMetaLike, query: string): boolean {
-  if (!query) return true;
-  const q = query.toLowerCase();
-  const kws = Array.isArray(meta.keywords) ? meta.keywords.join(" ") : String(meta.keywords ?? "");
-  const haystack = `${section.titleZh ?? section.label} ${meta.key} ${meta.labelZh ?? ""} ${meta.label ?? ""} ${meta.descriptionZh ?? ""} ${meta.description ?? ""} ${kws}`.toLowerCase();
-  return haystack.includes(q);
-}
-
 function buildSettingsSnapshot(
   deps: LazySettingsDeps,
   equaxisLayers: ConfigLayersLike,
@@ -150,26 +146,29 @@ function buildSettingsSnapshot(
     ? deps.CONFIG_SECTIONS.filter((s) => s.id === sectionId)
     : deps.CONFIG_SECTIONS;
 
-  return targetSections
-    .map((section) => {
-      const entries = section.keys
-        .filter((meta) => matchEntryQuery(section, meta, query))
-        .map((meta) => {
-          const file = meta.file ?? section.file ?? "equaxis";
-          const dotPath = deps.resolveSectionKeyPath(section, meta);
-          const root = file === "settings" ? piSettingsLayers.effective : equaxisLayers.effective;
-          return {
-            key: meta.key,
-            dotPath,
-            labelZh: meta.labelZh ?? meta.label ?? meta.key,
-            descriptionZh: meta.descriptionZh ?? meta.description ?? "",
-            file,
-            type: meta.type ?? "string",
-            hotReload: meta.hotReload !== false,
-            value: deps.getAtPath(root, dotPath),
-            source: deps.sourceOf(equaxisLayers, dotPath, file, piSettingsLayers)
-          };
-        });
+  const matchedGroups = query
+    ? deps.matchSettingsSections(targetSections, query)
+    : targetSections.map((section) => ({ section, keys: section.keys }));
+
+  return matchedGroups
+    .filter(({ keys }) => !query || keys.length > 0)
+    .map(({ section, keys }) => {
+      const entries = keys.map((meta) => {
+        const file = meta.file ?? section.file ?? "equaxis";
+        const dotPath = deps.resolveSectionKeyPath(section, meta);
+        const root = file === "settings" ? piSettingsLayers.effective : equaxisLayers.effective;
+        return {
+          key: meta.key,
+          dotPath,
+          labelZh: meta.labelZh ?? meta.label ?? meta.key,
+          descriptionZh: meta.descriptionZh ?? meta.description ?? "",
+          file,
+          type: meta.type ?? "string",
+          hotReload: meta.hotReload !== false,
+          value: deps.getAtPath(root, dotPath),
+          source: deps.sourceOf(equaxisLayers, dotPath, file, piSettingsLayers)
+        };
+      });
       return {
         id: section.id,
         label: section.label,
@@ -180,8 +179,7 @@ function buildSettingsSnapshot(
         file: section.file ?? "equaxis",
         entries
       };
-    })
-    .filter((section) => !query || section.entries.length > 0);
+    });
 }
 
 export default function settingsPanelExtension(pi: ExtensionAPI) {
@@ -198,6 +196,7 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
         CONFIG_SECTIONS: sectionsMod.CONFIG_SECTIONS as ConfigSectionLike[],
         getAtPath: sectionsMod.getAtPath as LazySettingsDeps["getAtPath"],
         resolveSectionKeyPath: sectionsMod.resolveSectionKeyPath as LazySettingsDeps["resolveSectionKeyPath"],
+        matchSettingsSections: sectionsMod.matchSettingsSections as LazySettingsDeps["matchSettingsSections"],
         loadSettingsCenterState: centerMod.loadSettingsCenterState as LazySettingsDeps["loadSettingsCenterState"],
         sourceOf: centerMod.sourceOf as LazySettingsDeps["sourceOf"],
         formatSettingsText: centerMod.formatSettingsText as LazySettingsDeps["formatSettingsText"],
@@ -390,9 +389,17 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
 
       const sections = buildSettingsSnapshot(deps, equaxisLayers, piSettingsLayers, params.section, params.search);
       services.trace.record(ctx, "settings_panel_tool", { action: "view", sectionCount: sections.length });
+      const payload =
+        sections.length > 0
+          ? { sections }
+          : {
+              sections,
+              availableSections: deps.CONFIG_SECTIONS.map((s) => s.id),
+              hint: "未命中匹配项；可省略 search 或改用单一关键词（如 'sandbox'、'network'、'tun'），或传 action='list-sections' 浏览全部 7 大分组。"
+            };
       return {
-        content: [{ type: "text", text: JSON.stringify({ sections }, null, 2) }],
-        details: { action: "view", sections }
+        content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+        details: { action: "view", ...payload }
       };
     }
   });

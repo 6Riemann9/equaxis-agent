@@ -7,7 +7,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Input, fuzzyFilter, matchesKey } from "@earendil-works/pi-tui";
-import { CONFIG_SECTIONS, getAtPath, resolveSectionKeyPath, setAtPath } from "../config-sections.mjs";
+import {
+  CONFIG_SECTIONS,
+  buildSettingsSearchHaystack,
+  getAtPath,
+  matchSettingsSections,
+  resolveSectionKeyPath,
+  setAtPath
+} from "../config-sections.mjs";
 import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfigLayers, mergeConfig, migrateEquaxisConfig, validateEquaxisConfig } from "../equaxis-config.mjs";
 import { resolveCliPiAgentDir } from "../cli-subcommands.mjs";
 import { defaultThemeAdapter, truncateAnsiWidth, visibleTuiWidth, wrapAnsiWidth } from "./equaxis-tui-view.mjs";
@@ -109,7 +116,7 @@ export function persistSettingValue({ cwd, scope = "project", section, meta, val
   }
 }
 
-const searchHaystack = (s, m) => `${m.labelZh ?? m.label ?? ""} ${m.key} ${Array.isArray(m.keywords) ? m.keywords.join(" ") : String(m.keywords ?? "")} ${m.descriptionZh ?? m.description ?? ""} ${s.titleZh ?? s.label}`;
+const searchHaystack = buildSettingsSearchHaystack;
 
 /** 生成纯文本摘要（非 TUI 回退输出或调试复用）。 */
 export function formatSettingsText(equaxisLayers, piSettingsLayers, sectionId, search) {
@@ -122,7 +129,12 @@ export function formatSettingsText(equaxisLayers, piSettingsLayers, sectionId, s
     return `${withSection ? `[${s.titleZh ?? s.label}] ` : "  "}${m.labelZh ?? m.key}: ${JSON.stringify(val)} (${sourceOf(equaxisLayers, dp, file, piSettingsLayers)})`;
   };
   if (query) {
-    const hits = sections.flatMap((s) => fuzzyFilter(s.keys, query, (k) => searchHaystack(s, k)).map((m) => fmt(s, m, true)));
+    let hits = sections.flatMap((s) => fuzzyFilter(s.keys, query, (k) => searchHaystack(s, k)).map((m) => fmt(s, m, true)));
+    if (hits.length === 0) {
+      hits = matchSettingsSections(sections, query).flatMap(({ section, keys }) =>
+        keys.map((m) => fmt(section, m, true))
+      );
+    }
     return hits.length ? hits.join("\n") : `未找到匹配 "${query}" 的配置项`;
   }
   return sections.map((s) => `${s.icon} ${s.titleZh ?? s.label}\n${s.keys.map((m) => fmt(s, m, false)).join("\n")}`).join("\n\n");

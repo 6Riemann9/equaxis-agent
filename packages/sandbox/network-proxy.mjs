@@ -17,6 +17,18 @@ export { isLoopbackHost, isLoopbackIp, isPrivateOrReservedIp, isTunFakeIp };
 const DEFAULT_MAX_DENIALS = 50;
 
 /**
+ * 规范化 TUN Fake-IP (198.18.0.0/15) 放行策略，统一兼容 boolean / "dns" / "off" / "all" / "1" / "0"。
+ */
+export function normalizeTunFakeIpMode(raw) {
+  if (raw === true) return true;
+  if (raw === false || raw === undefined || raw === null || raw === "") return false;
+  const s = String(raw).trim().toLowerCase();
+  if (s === "dns") return "dns";
+  if (s === "all" || s === "1" || s === "true") return true;
+  return false;
+}
+
+/**
  * 解析并规范化主机名与端口，剔除尾点、方括号与大小写差异。
  */
 export function parseHostPort(rawTarget, defaultPort = 443) {
@@ -194,8 +206,9 @@ export async function resolveAndValidateTarget(
     return { allowed: false, code: "DNS_FAILED", reason: `No DNS records for ${cleanHost}` };
   }
 
+  const normalizedFakeIpMode = normalizeTunFakeIpMode(allowTunFakeIp);
   const allowFakeIpResolution =
-    allowTunFakeIp === true || (allowTunFakeIp === "dns" && ipVer === 0);
+    normalizedFakeIpMode === true || (normalizedFakeIpMode === "dns" && ipVer === 0 && cleanHost.includes("."));
 
   for (const rec of records) {
     const addr = String(rec?.address ?? "").trim();
@@ -270,7 +283,7 @@ export function createNetworkFilterProxy({
   let currentPolicy = String(policy || "allowlist");
   let currentAllowedHosts = [...new Set(allowedHosts.map((h) => String(h).trim()).filter(Boolean))];
   let currentAllowLoopback = Boolean(allowLoopback);
-  let currentAllowTunFakeIp = allowTunFakeIp === "dns" ? "dns" : Boolean(allowTunFakeIp);
+  let currentAllowTunFakeIp = normalizeTunFakeIpMode(allowTunFakeIp);
   const denials = [];
   let nextDenialId = 0;
   const activeSockets = new Set();
@@ -511,8 +524,8 @@ export function createNetworkFilterProxy({
       if (typeof nextLoop === "boolean") {
         currentAllowLoopback = nextLoop;
       }
-      if (nextTunFakeIp === "dns" || typeof nextTunFakeIp === "boolean") {
-        currentAllowTunFakeIp = nextTunFakeIp;
+      if (nextTunFakeIp !== undefined) {
+        currentAllowTunFakeIp = normalizeTunFakeIpMode(nextTunFakeIp);
       }
     },
 
@@ -588,8 +601,7 @@ export async function startUnixSocketProxyBridge(options = {}) {
       allowedHosts: options.allowedHosts,
       policy: options.policy ?? "allowlist",
       allowLoopback: Boolean(options.allowLoopback),
-      allowTunFakeIp:
-        options.allowTunFakeIp === "dns" ? "dns" : Boolean(options.allowTunFakeIp),
+      allowTunFakeIp: normalizeTunFakeIpMode(options.allowTunFakeIp),
       maxDenialHistory: options.maxDenialHistory ?? DEFAULT_MAX_DENIALS,
       lookupImpl: options.lookupImpl ?? dns.lookup
     });

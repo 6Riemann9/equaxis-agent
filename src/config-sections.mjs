@@ -300,6 +300,16 @@ export const CONFIG_SECTIONS = [
       field("sandbox.network.allowedHosts", "沙箱网络白名单域名", "array",
         "配置沙箱网络代理放行的包源与代码托管域名。",
         ["allowedHosts", "network", "whitelist", "网络白名单"]),
+      field("sandbox.network.allowTunFakeIp", "沙箱 TUN Fake-IP 放行策略", "enum",
+        "控制在本地代理开启 TUN Fake-IP (198.18.0.0/15) 时的沙箱网络代理放行策略。",
+        ["tun", "fake-ip", "proxy", "network", "sandbox", "allowTunFakeIp", "代理", "网络"], {
+          options: ["dns", "off", "all"],
+          optionLabels: {
+            dns: "仅放行经 DNS 解析的域名（推荐）",
+            off: "严格拦截全部 Fake-IP 节点",
+            all: "放行所有 Fake-IP（含字面 IP）"
+          }
+        }),
       field("sandbox.escalation.mode", "沙箱提权/越界处置", "enum",
         "选择在沙箱拒绝访问时提示人工授权放行，或严格拒绝。",
         ["escalation", "sandbox", "deny", "越界策略"], {
@@ -746,4 +756,96 @@ export function setAtPath(object, dotPath, value, { pruneEmptyParents = true } =
   }
   current[parts[parts.length - 1]] = value;
   return result;
+}
+
+/** 构造设置中心条目检索干草堆文本（覆盖分组 ID/标题、点分路径、中英文标签/说明与关键词）。 */
+export function buildSettingsSearchHaystack(section, meta) {
+  const kws = Array.isArray(meta?.keywords) ? meta.keywords.join(" ") : String(meta?.keywords ?? "");
+  const dotPath = resolveSectionKeyPath(section, meta);
+  return [
+    section?.id ?? "",
+    section?.titleZh ?? section?.label ?? "",
+    meta?.key ?? "",
+    dotPath,
+    meta?.labelZh ?? "",
+    meta?.label ?? "",
+    meta?.descriptionZh ?? "",
+    meta?.description ?? "",
+    kws
+  ]
+    .join(" ")
+    .toLowerCase();
+}
+
+/**
+ * 跨分组匹配设置条目：
+ * - 多词查询优先返回短语或全部词元均命中（AND）的结果；
+ * - 若全局 AND 为空且查询包含多个词元，自动回退到任一词元命中（OR）并按命中词元数降序排序。
+ */
+export function matchSettingsSections(sections, query) {
+  const list = Array.isArray(sections) ? sections : [];
+  const trimmed = String(query ?? "").trim().toLowerCase();
+  const tokens = trimmed ? [...new Set(trimmed.split(/\s+/).filter(Boolean))] : [];
+  if (!trimmed || tokens.length === 0) {
+    return list.map((section) => ({ section, keys: section.keys ?? [] }));
+  }
+
+  const exactBuckets = [];
+  const partialBuckets = [];
+
+  for (let sIdx = 0; sIdx < list.length; sIdx += 1) {
+    const section = list[sIdx];
+    const exact = [];
+    const partial = [];
+    const keys = Array.isArray(section?.keys) ? section.keys : [];
+    for (let kIdx = 0; kIdx < keys.length; kIdx += 1) {
+      const meta = keys[kIdx];
+      const haystack = buildSettingsSearchHaystack(section, meta);
+      if (haystack.includes(trimmed)) {
+        exact.push({ meta, score: tokens.length + 1, idx: kIdx });
+        continue;
+      }
+      let matchedCount = 0;
+      for (const token of tokens) {
+        if (haystack.includes(token)) matchedCount += 1;
+      }
+      if (matchedCount === tokens.length) {
+        exact.push({ meta, score: matchedCount, idx: kIdx });
+      } else if (matchedCount > 0) {
+        partial.push({ meta, score: matchedCount, idx: kIdx });
+      }
+    }
+    if (exact.length > 0) {
+      exact.sort((a, b) => b.score - a.score || a.idx - b.idx);
+      exactBuckets.push({
+        section,
+        keys: exact.map((item) => item.meta),
+        maxScore: exact[0].score,
+        sIdx
+      });
+    } else if (partial.length > 0) {
+      partial.sort((a, b) => b.score - a.score || a.idx - b.idx);
+      partialBuckets.push({
+        section,
+        keys: partial.map((item) => item.meta),
+        maxScore: partial[0].score,
+        sIdx
+      });
+    }
+  }
+
+  if (exactBuckets.length > 0) {
+    exactBuckets.sort((a, b) => b.maxScore - a.maxScore || a.sIdx - b.sIdx);
+    return exactBuckets.map(({ section, keys }) => ({ section, keys }));
+  }
+  if (tokens.length > 1 && partialBuckets.length > 0) {
+    partialBuckets.sort((a, b) => b.maxScore - a.maxScore || a.sIdx - b.sIdx);
+    return partialBuckets.map(({ section, keys }) => ({ section, keys }));
+  }
+  return [];
+}
+
+/** 匹配单个设置分组下的条目（与 `matchSettingsSections` 共用同一评分逻辑）。 */
+export function matchSettingsEntries(section, query) {
+  return matchSettingsSections([section], query)[0]?.keys ?? [];
 }

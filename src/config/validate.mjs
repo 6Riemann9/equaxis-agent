@@ -325,6 +325,17 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     throw configError(configPath, "sandbox.network.policy", "must be none, loopback, allowlist, or full");
   }
   assertNonEmptyStringArray(config.sandbox.network.allowedHosts, configPath, "sandbox.network.allowedHosts");
+  if (
+    config.sandbox.network.allowTunFakeIp !== undefined &&
+    typeof config.sandbox.network.allowTunFakeIp !== "boolean" &&
+    !["dns", "off", "all"].includes(config.sandbox.network.allowTunFakeIp)
+  ) {
+    throw configError(
+      configPath,
+      "sandbox.network.allowTunFakeIp",
+      "must be 'dns', 'off', 'all', or a boolean"
+    );
+  }
 
   assertRecord(config.sandbox.escalation, configPath, "sandbox.escalation");
   if (!["prompt", "deny"].includes(config.sandbox.escalation.mode)) {

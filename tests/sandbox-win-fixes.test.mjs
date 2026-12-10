@@ -6,6 +6,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
+import { loadEquaxisConfig } from "../src/equaxis-config.mjs";
 import { createManagedStreamDecoder } from "../packages/sandbox/spawn-managed.mjs";
 import {
   buildWindowsSandboxBashToolMetadata,
@@ -17,6 +18,7 @@ import {
   executeInSandbox,
   isPrivateOrReservedIp,
   isTunFakeIp,
+  normalizeTunFakeIpMode,
   resolveAndValidateTarget,
   resolveNativeAccelerator,
   shouldEmitWindowsPowerShellHint
@@ -647,4 +649,53 @@ test("buildWindowsSandboxBashToolMetadata 为 Windows os-sandbox 前置注入 Po
     assert.equal(unchanged.promptSnippet, baseDef.promptSnippet);
     assert.deepEqual(unchanged.promptGuidelines, baseDef.promptGuidelines);
   }
+});
+
+test("sandbox.network.allowTunFakeIp 默认 dns 策略、单标签主机拦截与配置校验", async (t) => {
+  assert.equal(normalizeTunFakeIpMode("dns"), "dns");
+  assert.equal(normalizeTunFakeIpMode("all"), true);
+  assert.equal(normalizeTunFakeIpMode("1"), true);
+  assert.equal(normalizeTunFakeIpMode("off"), false);
+  assert.equal(normalizeTunFakeIpMode("0"), false);
+  assert.equal(normalizeTunFakeIpMode(undefined), false);
+
+  // allowTunFakeIp="dns" 允许 FQDN 域名 Fake-IP，但严格拒绝无点号单标签主机（如 intranet）
+  const fakeIpLookup = async () => [{ address: "198.18.0.80", family: 4 }];
+  const singleLabelBlocked = await resolveAndValidateTarget("intranet", 443, {
+    policy: "allowlist",
+    allowedHosts: ["intranet"],
+    allowTunFakeIp: "dns",
+    lookupImpl: fakeIpLookup
+  });
+  assert.equal(singleLabelBlocked.allowed, false);
+  assert.equal(singleLabelBlocked.code, "TUN_FAKE_IP_BLOCKED");
+
+  const fqdnAllowed = await resolveAndValidateTarget("api.github.com", 443, {
+    policy: "allowlist",
+    allowedHosts: ["api.github.com"],
+    allowTunFakeIp: "dns",
+    lookupImpl: fakeIpLookup
+  });
+  assert.equal(fqdnAllowed.allowed, true);
+  assert.equal(fqdnAllowed.pinnedIp, "198.18.0.80");
+
+  // Equaxis 配置默认放行 dns Fake-IP，且对非法取值抛错
+  const ws = makeTempDir(t, "equaxis-tun-cfg-");
+  const defaults = loadEquaxisConfig(ws);
+  assert.equal(defaults.sandbox.network.allowTunFakeIp, "dns");
+
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, sandbox: { network: { allowTunFakeIp: "off" } } }),
+    "utf8"
+  );
+  assert.equal(loadEquaxisConfig(ws).sandbox.network.allowTunFakeIp, "off");
+
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, sandbox: { network: { allowTunFakeIp: "invalid-mode" } } }),
+    "utf8"
+  );
+  assert.throws(() => loadEquaxisConfig(ws), /allowTunFakeIp/);
 });

@@ -464,3 +464,45 @@ test("settings-panel.ts 保持薄入口懒加载、无禁词、并注册 /config
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
   }
 });
+
+test("settings_panel 支持多词 OR 回退、AND 精度保护，且空命中返回 availableSections 引导", async (t) => {
+  const { cwd, agentDir } = makeSandbox(t);
+  const srcPath = path.join(repoRoot, ".pi", "extensions", "settings-panel.ts");
+  const extMod = await import(`${pathToFileURL(srcPath).href}?v=multiword`);
+  const tools = new Map();
+  const mockPi = {
+    registerCommand: () => {},
+    registerShortcut: () => {},
+    registerTool: (def) => tools.set(def.name, def),
+    on: () => {},
+    events: { emit: () => {} }
+  };
+  extMod.default(mockPi);
+  const settingsTool = tools.get("settings_panel");
+  assert.ok(settingsTool);
+
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    // 1. 多词回退：connector + network + tun + proxy（Trace 中曾返回 sections:[] 的真实查询）
+    const orRes = await settingsTool.execute("sp-1", { action: "view", search: "connector network tun proxy" }, undefined, undefined, { cwd });
+    assert.ok(Array.isArray(orRes.details.sections) && orRes.details.sections.length > 0);
+    const govSec = orRes.details.sections.find((s) => s.id === "governance");
+    assert.ok(govSec);
+    assert.ok(govSec.entries.some((e) => e.dotPath === "sandbox.network.allowTunFakeIp"));
+
+    // 2. AND 精度保护："sandbox tun" 必须仅命中同时包含两词的条目，不被只含 "sandbox" 的项稀释
+    const andRes = await settingsTool.execute("sp-2", { action: "view", search: "sandbox tun" }, undefined, undefined, { cwd });
+    const allAndDotPaths = andRes.details.sections.flatMap((s) => s.entries.map((e) => e.dotPath));
+    assert.deepEqual(allAndDotPaths, ["sandbox.network.allowTunFakeIp"]);
+
+    // 3. 完全未命中时不再只返回空 sections，而应附带 availableSections 与 hint
+    const missRes = await settingsTool.execute("sp-3", { action: "view", search: "zzzxxyyynotfound" }, undefined, undefined, { cwd });
+    assert.deepEqual(missRes.details.sections, []);
+    assert.ok(Array.isArray(missRes.details.availableSections) && missRes.details.availableSections.length === 7);
+    assert.match(String(missRes.details.hint), /list-sections/);
+  } finally {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  }
+});
