@@ -164,11 +164,56 @@ function resolveRootRealState(resolvedRoot) {
   };
 }
 
+function mapAliasIntoRealRoot(candidateAbs, resolvedRoot, realRoot) {
+  if (isSameOrInside(realRoot, candidateAbs)) {
+    return candidateAbs;
+  }
+  if (resolvedRoot && isSameOrInside(resolvedRoot, candidateAbs)) {
+    const rel = path.relative(resolvedRoot, candidateAbs);
+    return rel ? path.join(realRoot, rel) : realRoot;
+  }
+
+  const normalizedCandidate = path.resolve(stripWinExtendedPrefix(candidateAbs));
+  const parsed = path.parse(normalizedCandidate);
+  const rootPrefix = parsed.root || path.sep;
+  const segs = normalizedCandidate.slice(rootPrefix.length).split(path.sep).filter(Boolean);
+  const normRealRoot = normalizeForPlatform(realRoot);
+
+  let cursor = rootPrefix;
+  for (let idx = 0; idx < segs.length; idx += 1) {
+    const nextPath = path.join(cursor, segs[idx]);
+    const st = lstatOrMissing(nextPath);
+    if (!st) break;
+
+    let canonicalNext;
+    try {
+      canonicalNext = stripWinExtendedPrefix(fs.realpathSync.native(nextPath));
+    } catch {
+      break;
+    }
+
+    if (normalizeForPlatform(canonicalNext) === normRealRoot) {
+      // 仅当该节点本身非符号链接/junction 时才视为同一真实根目录（阻断 sibling-alias -> realRoot 绕过）
+      if (st.isSymbolicLink()) break;
+      const tail = segs.slice(idx + 1);
+      return tail.length > 0 ? path.join(realRoot, ...tail) : realRoot;
+    }
+
+    if (!isSameOrInside(canonicalNext, realRoot)) {
+      break;
+    }
+    cursor = nextPath;
+  }
+
+  return candidateAbs;
+}
+
 function resolveInsideRealRoot(candidateAbs, realRoot, rawForError, state) {
-  if (!isSameOrInside(realRoot, candidateAbs)) {
+  const mappedCandidate = mapAliasIntoRealRoot(candidateAbs, state?.resolvedRoot, realRoot);
+  if (!isSameOrInside(realRoot, mappedCandidate)) {
     throw new Error(`Symlink escapes sandbox root: ${rawForError}`);
   }
-  const rel = path.relative(realRoot, candidateAbs);
+  const rel = path.relative(realRoot, mappedCandidate);
   if (!rel) return realRoot;
 
   const segments = rel.split(path.sep).filter(Boolean);
@@ -194,10 +239,11 @@ function resolveInsideRealRoot(candidateAbs, realRoot, rawForError, state) {
       // 即使目标不存在（悬空符号链接 / junction），readlinkSync 仍会返回真实目标并递归验边界
       const rawTarget = stripWinExtendedPrefix(fs.readlinkSync(nextPath));
       const linkedAbs = path.resolve(path.dirname(nextPath), rawTarget);
-      if (!isSameOrInside(realRoot, linkedAbs)) {
+      const mappedLinked = mapAliasIntoRealRoot(linkedAbs, state?.resolvedRoot, realRoot);
+      if (!isSameOrInside(realRoot, mappedLinked)) {
         throw new Error(`Symlink escapes sandbox root: ${rawForError}`);
       }
-      cursor = resolveInsideRealRoot(linkedAbs, realRoot, rawForError, state);
+      cursor = resolveInsideRealRoot(mappedLinked, realRoot, rawForError, state);
     } else {
       cursor = nextPath;
     }
@@ -215,7 +261,7 @@ function validateDotDotIntermediateSegments(rawTarget, resolvedRoot, realRoot, m
 
   const isAbs =
     PORTABLE_ABSOLUTE_RE.test(stripped) || stripped.startsWith("/") || stripped.startsWith("\\");
-  const state = { depth: 0, maxDepth };
+  const state = { depth: 0, maxDepth, resolvedRoot };
 
   let cursor = realRoot;
   let inSandbox = !isAbs;
@@ -253,7 +299,7 @@ function validateDotDotIntermediateSegments(rawTarget, resolvedRoot, realRoot, m
       } else {
         const nextPath = path.join(cursor, seg);
         const st = lstatOrMissing(nextPath);
-        if (st?.isSymbolicLink()) {
+        if (st) {
           try {
             cursor = stripWinExtendedPrefix(fs.realpathSync.native(nextPath));
           } catch {
@@ -331,13 +377,8 @@ export function resolveSafeRealPath(targetAbs, rootAbs, options = {}) {
     validateDotDotIntermediateSegments(targetAbs, resolvedRoot, realRoot, maxDepth);
   }
 
-  let candidateInsideRealRoot;
-  if (isSameOrInside(resolvedRoot, resolvedTarget)) {
-    const rel = path.relative(resolvedRoot, resolvedTarget);
-    candidateInsideRealRoot = rel ? path.join(realRoot, rel) : realRoot;
-  } else if (isSameOrInside(realRoot, resolvedTarget)) {
-    candidateInsideRealRoot = resolvedTarget;
-  } else {
+  const candidateInsideRealRoot = mapAliasIntoRealRoot(resolvedTarget, resolvedRoot, realRoot);
+  if (!isSameOrInside(realRoot, candidateInsideRealRoot)) {
     throw new Error(`Path escapes sandbox root: ${targetAbs}`);
   }
 
@@ -347,7 +388,8 @@ export function resolveSafeRealPath(targetAbs, rootAbs, options = {}) {
 
   return resolveInsideRealRoot(candidateInsideRealRoot, realRoot, targetAbs, {
     depth: 0,
-    maxDepth
+    maxDepth,
+    resolvedRoot
   });
 }
 
@@ -374,12 +416,14 @@ export function assertPathInsideBase(targetPath, rootDir, options = {}) {
     ? path.resolve(stripWinExtendedPrefix(targetPath))
     : path.resolve(resolvedRoot, stripWinExtendedPrefix(targetPath));
 
-  if (!isSameOrInside(resolvedRoot, resolvedTarget)) {
+  const { realRoot, rootExists } = resolveRootRealState(resolvedRoot);
+  const mappedTarget = mapAliasIntoRealRoot(resolvedTarget, resolvedRoot, realRoot);
+
+  if (!isSameOrInside(resolvedRoot, resolvedTarget) && !isSameOrInside(realRoot, mappedTarget)) {
     throw new Error(`Path escapes sandbox root: ${targetPath}`);
   }
 
   // 在传给 resolveSafeRealPath(resolvedTarget, ...)（已词法折叠 `..`）之前，先按原始 targetPath 逐段核验 `..` 前置 symlink
-  const { realRoot, rootExists } = resolveRootRealState(resolvedRoot);
   if (rootExists) {
     const maxDepth =
       Number.isInteger(options.maxSymlinkDepth) && options.maxSymlinkDepth > 0
@@ -389,7 +433,9 @@ export function assertPathInsideBase(targetPath, rootDir, options = {}) {
   }
 
   const realPath = resolveSafeRealPath(resolvedTarget, resolvedRoot, options);
-  const rel = normalizeSlashes(path.relative(resolvedRoot, resolvedTarget));
+  const rel = isSameOrInside(resolvedRoot, resolvedTarget)
+    ? normalizeSlashes(path.relative(resolvedRoot, resolvedTarget))
+    : normalizeSlashes(path.relative(realRoot, mappedTarget));
 
   return {
     root: resolvedRoot,

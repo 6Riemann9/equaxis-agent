@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -278,4 +279,70 @@ test("path-safety blocks case-insensitive verbatim UNC, control chars, and dotdo
   fs.symlinkSync(realSub, internalLink, process.platform === "win32" ? "junction" : "dir");
   const okInternal = assertPathInsideBase("internal-link/../app.txt", ws);
   assert.equal(okInternal.relPath, "app.txt");
+});
+
+test("path-safety maps alias/short-path roots consistently without allowing external bounce or sibling alias escapes", (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-proto-alias-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  const realWs = path.join(base, "real-ws");
+  const realSub = path.join(realWs, "sub");
+  const aliasWs = path.join(base, "alias-ws");
+  const outside = path.join(base, "outside");
+  const outsideBounce = path.join(outside, "bounce");
+  fs.mkdirSync(realSub, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(realWs, "app.txt"), "ok\n", "utf8");
+
+  fs.symlinkSync(realWs, aliasWs, linkType);
+  fs.symlinkSync(realSub, outsideBounce, linkType);
+  fs.symlinkSync(path.join(aliasWs, "sub"), path.join(realWs, "internal-link"), linkType);
+  fs.symlinkSync(path.join(aliasWs, "never-created-dir"), path.join(realWs, "dangling-link"), linkType);
+  fs.symlinkSync(path.join(aliasWs, "sub"), path.join(realWs, "evil-alias"), linkType);
+  fs.symlinkSync(outsideBounce, path.join(realWs, "evil-bounce"), linkType);
+
+  // 以 aliasWs 为沙箱根（模拟 Windows 8.3 短路径或 macOS /var -> /private/var）时，内部与悬空链接均正常放行
+  const okDotDot = assertPathInsideBase("internal-link/../app.txt", aliasWs);
+  assert.equal(okDotDot.relPath, "app.txt");
+  const okDangling = assertPathInsideBase("dangling-link", aliasWs);
+  assert.equal(okDangling.relPath, "dangling-link");
+
+  // 以 realWs 为沙箱根时，任何穿过外部 sibling alias 或 outside 反弹的链接都必须被拦截
+  assert.throws(() => assertPathInsideBase("evil-alias", realWs), /Symlink escapes sandbox root/);
+  assert.throws(() => assertPathInsideBase("evil-bounce", realWs), /Symlink escapes sandbox root/);
+  assert.throws(() => resolveSafeRealPath("evil-alias", realWs), /Symlink escapes sandbox root/);
+  assert.throws(() => resolveSafeRealPath("evil-bounce", realWs), /Symlink escapes sandbox root/);
+
+  // 若当前 Windows 卷开启了 8.3 短路径生成，直接复现 CI runneradmin/RUNNER~1 短路径 root 场景
+  if (process.platform === "win32") {
+    const longWs = path.join(base, "LongRunnerDirectoryName", "ws");
+    const longSub = path.join(longWs, "sub");
+    fs.mkdirSync(longSub, { recursive: true });
+    fs.writeFileSync(path.join(longWs, "app.txt"), "ok\n", "utf8");
+    let shortWs = "";
+    try {
+      shortWs = execFileSync("cmd.exe", ["/d", "/s", "/c", `for %I in ("${longWs}") do @echo %~sI`], {
+        windowsVerbatimArguments: true,
+        windowsHide: true,
+        encoding: "utf8"
+      }).trim();
+    } catch {
+      shortWs = "";
+    }
+    if (shortWs && shortWs.includes("~") && fs.existsSync(shortWs)) {
+      fs.symlinkSync(path.join(shortWs, "sub"), path.join(longWs, "short-internal"), "junction");
+      fs.symlinkSync(path.join(shortWs, "never-created"), path.join(longWs, "short-dangling"), "junction");
+      assert.equal(assertPathInsideBase("short-internal/../app.txt", shortWs).relPath, "app.txt");
+      assert.equal(assertPathInsideBase("short-dangling", shortWs).relPath, "short-dangling");
+      assert.equal(
+        assertPathInsideBase(path.join(longWs, "sub", "..", "app.txt"), shortWs).relPath,
+        "app.txt"
+      );
+      assert.equal(
+        assertPathInsideBase(path.join(shortWs, "sub", "..", "app.txt"), longWs).relPath,
+        "app.txt"
+      );
+    }
+  }
 });
