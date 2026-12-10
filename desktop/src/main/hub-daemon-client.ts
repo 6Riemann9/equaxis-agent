@@ -37,6 +37,21 @@ export type {
 
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
+/** `/sessions/ensure` 默认 HTTP 超时（ms），须高于 Hub 服务端 45s Pi RPC 就绪超时避免客户端先断连。 */
+export const DEFAULT_ENSURE_SESSION_TIMEOUT_MS = 60_000;
+
+/**
+ * 计算客户端调用 `POST /sessions/ensure` 的超时预算（ms），兼容 `EQUAXIS_PI_RPC_READY_TIMEOUT_MS`。
+ */
+export function resolveEnsureSessionTimeoutMs(
+  baseTimeoutMs: number,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const rawReadyMs = Number(env?.EQUAXIS_PI_RPC_READY_TIMEOUT_MS);
+  const envFloorMs =
+    Number.isFinite(rawReadyMs) && rawReadyMs > 0 ? Math.floor(rawReadyMs) + 15_000 : 0;
+  return Math.max(baseTimeoutMs, DEFAULT_ENSURE_SESSION_TIMEOUT_MS, envFloorMs);
+}
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const MAX_VALID_PID = 2_147_483_647;
 
@@ -608,7 +623,7 @@ export class HubDaemonClient {
       "POST",
       "/sessions/ensure",
       payload,
-      Math.max(this.requestTimeoutMs, 10_000)
+      resolveEnsureSessionTimeoutMs(this.requestTimeoutMs)
     );
   }
 

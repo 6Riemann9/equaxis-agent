@@ -3,7 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createHubDaemonManager } from "../src/hub-daemon.mjs";
+import {
+  DEFAULT_ENSURE_SESSION_TIMEOUT_MS,
+  DEFAULT_PI_RPC_READY_TIMEOUT_MS,
+  createHubDaemonManager,
+  resolveEnsureSessionTimeoutMs
+} from "../src/hub-daemon.mjs";
+import { waitForPiRpcReady } from "../src/hub-daemon/rpc-helpers.mjs";
 
 function makeTempDir(t, prefix = "equaxis-hub-local-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -259,4 +265,48 @@ test(".pi/extensions/provider.ts 仅为无 apiKey 的本地环回服务商提供
     if (prevMagpieConfig === undefined) delete process.env.EQUAXIS_MAGPIE_CONFIG;
     else process.env.EQUAXIS_MAGPIE_CONFIG = prevMagpieConfig;
   }
+});
+
+test("Hub Pi RPC 就绪超时对齐 45s+/60s+ 且 /sessions/ensure 504 保留就绪握手诊断而非 Swarm 文案", async (t) => {
+  assert.ok(DEFAULT_PI_RPC_READY_TIMEOUT_MS >= 45_000);
+  assert.ok(DEFAULT_ENSURE_SESSION_TIMEOUT_MS > DEFAULT_PI_RPC_READY_TIMEOUT_MS);
+  assert.ok(resolveEnsureSessionTimeoutMs({ EQUAXIS_PI_RPC_READY_TIMEOUT_MS: "50000" }) >= 65_000);
+
+  const dir = makeTempDir(t, "equaxis-hub-ready-504-");
+  const stateDir = path.join(dir, "hub-state");
+  const daemon = createHubDaemonManager({
+    stateDir,
+    port: 0,
+    sessionBackendFactory: () => ({
+      async start() {
+        await waitForPiRpcReady({
+          sendRpc: async () => {
+            throw new Error("Timeout waiting for Pi RPC response to get_state");
+          },
+          getStderr: () => "",
+          timeoutMs: 150
+        });
+      },
+      async stop() {},
+      isAlive: () => false,
+      onEvent: () => () => {},
+      onExit: () => () => {}
+    })
+  });
+
+  const started = await daemon.startDetached({ inProcess: true });
+  t.after(async () => {
+    await daemon.stop().catch(() => null);
+  });
+
+  const token = daemon.readToken();
+  const res = await postHubJson(started.port, token, "/sessions/ensure", {
+    sessionId: "sess-ready-504",
+    cwd: dir
+  });
+  assert.equal(res.status, 504);
+  assert.equal(res.json.ok, false);
+  assert.equal(res.json.code, "ETIMEOUT");
+  assert.match(res.json.error, /Pi RPC readiness handshake failed after 150ms/);
+  assert.doesNotMatch(res.json.error, /Swarm operation timed out/i);
 });

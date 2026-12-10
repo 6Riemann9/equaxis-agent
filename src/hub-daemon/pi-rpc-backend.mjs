@@ -7,6 +7,7 @@ import {
   sanitizeDiagnosticSummary
 } from "./security-utils.mjs";
 import {
+  DEFAULT_PI_RPC_READY_TIMEOUT_MS,
   buildPiRpcChildEnv,
   buildPiRpcSpawnArgs,
   countDiffLines,
@@ -820,7 +821,11 @@ export function createDefaultPiRpcSessionBackend({
       lastPromptParams = null;
       stallRetryCount = 0;
       turnHadTools = false;
-      const readyTimeoutMs = resolveTimeoutSetting(startOpts.readyTimeoutMs, "EQUAXIS_PI_RPC_READY_TIMEOUT_MS", 15_000);
+      const readyTimeoutMs = resolveTimeoutSetting(
+        startOpts.readyTimeoutMs,
+        "EQUAXIS_PI_RPC_READY_TIMEOUT_MS",
+        DEFAULT_PI_RPC_READY_TIMEOUT_MS
+      );
       stallWatchdog?.endTurn();
       stallWatchdog = createBackendTurnWatchdog({
         sessionId,
@@ -923,7 +928,7 @@ export function createDefaultPiRpcSessionBackend({
           sendRpc,
           getEarlyExitError: () => earlyExitError,
           getStderr: () => stderrBuffer,
-          timeoutMs: readyTimeoutMs || 15_000,
+          timeoutMs: readyTimeoutMs || DEFAULT_PI_RPC_READY_TIMEOUT_MS,
           activeToken
         });
       } catch (err) {

@@ -657,3 +657,51 @@ test("HubDaemonClient aligns DEFAULT_HUB_PORT=30143, respects env isolation, fal
     }
   );
 });
+
+test("HubDaemonClient /sessions/ensure 保持 60s+ 超时预算且不被短 requestTimeoutMs 提前掐断", async (t) => {
+  assert.ok(hubClientMod.DEFAULT_ENSURE_SESSION_TIMEOUT_MS >= 60_000);
+  assert.ok(
+    hubClientMod.resolveEnsureSessionTimeoutMs(5000, {
+      EQUAXIS_PI_RPC_READY_TIMEOUT_MS: "50000"
+    }) >= 65_000
+  );
+
+  const dir = createTempDir(t, "equaxis-hub-ensure-budget-");
+  const stateDir = path.join(dir, "hub-state");
+  const workDir = path.join(dir, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const daemon = createHubDaemonManager({
+    stateDir,
+    port: 0,
+    sessionBackendFactory: () => ({
+      async start() {
+        await new Promise((resolve) => setTimeout(resolve, 650));
+      },
+      async stop() {},
+      isAlive: () => true,
+      onEvent: () => () => {},
+      onExit: () => () => {}
+    })
+  });
+  const started = await daemon.startDetached({ inProcess: true });
+  t.after(async () => {
+    await daemon.stop().catch(() => null);
+  });
+
+  const client = new HubDaemonClient({
+    repoRoot,
+    stateDir,
+    port: started.port,
+    token: daemon.readToken(),
+    requestTimeoutMs: 400
+  });
+  const ensured = await client.ensureSession({
+    sessionId: "sess-slow-cold-boot",
+    cwd: workDir,
+    permissionMode: "default"
+  });
+  assert.equal(ensured.ok, true);
+  assert.equal(ensured.created, true);
+  assert.equal(ensured.session?.sessionId, "sess-slow-cold-boot");
+});
