@@ -1000,3 +1000,242 @@ test("memory retriever rejects single-char CJK noise on chitchat and unrelated c
   const swarmHits = await findRelevantMemories(memRoot, "swarm worker 不能 git commit 怎么办");
   assert.deepEqual(swarmHits.map((h) => h.path), ["notes/swarm-git-blocked.md"]);
 });
+
+test("memory mechanism fixes: hard-wrapped paragraph summary, frontmatter normalization on create, rename/delete backlinks, and Dream broken-link repair", async (t) => {
+  const root = tempDir(t, "equaxis-mem-fixes-");
+  const memRoot = path.join(root, "mem");
+  let fakeNow = Date.UTC(2026, 11, 10, 12, 0, 0);
+
+  // 1) 无 frontmatter 且含中文硬换行/英文硬换行的笔记，应合并完整首段而非在换行逗号处截断
+  fs.mkdirSync(path.join(memRoot, "notes"), { recursive: true });
+  fs.writeFileSync(
+    path.join(memRoot, "notes", "hard-wrapped-cjk.md"),
+    [
+      "# 并行 swarm worker 的测试文件划分",
+      "",
+      "## 问题",
+      "",
+      "`tests/math.test.mjs` 同时包含 math 和 greeter 的测试。两个 worker 各自修改实现文件时，",
+      "若都往这个共享测试文件追加断言，合并必然冲突。",
+      "",
+      "第二段不应被拼入首段。"
+    ].join("\n"),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(memRoot, "notes", "hard-wrapped-ascii.md"),
+    [
+      "# Build Policy",
+      "",
+      "`npm test` runs cleanly",
+      "across all packages."
+    ].join("\n"),
+    "utf8"
+  );
+
+  const scannedInitial = scanMemoryFiles(memRoot, { now: fakeNow });
+  const cjkNote = scannedInitial.find((f) => f.relPath === "notes/hard-wrapped-cjk.md");
+  const asciiNote = scannedInitial.find((f) => f.relPath === "notes/hard-wrapped-ascii.md");
+  assert.equal(cjkNote.hasFrontmatter, false);
+  assert.equal(
+    cjkNote.description,
+    "`tests/math.test.mjs` 同时包含 math 和 greeter 的测试。两个 worker 各自修改实现文件时，若都往这个共享测试文件追加断言，合并必然冲突。"
+  );
+  assert.equal(asciiNote.description, "`npm test` runs cleanly across all packages.");
+
+  const idxPreview = buildMemoryIndexContent({ files: scannedInitial });
+  assert.match(idxPreview, /修改实现文件时，若都往这个共享测试文件追加断言，合并必然冲突。/);
+
+  // 2) memory create 对缺失 frontmatter 的 notes/*.md 自动补齐最小 YAML frontmatter（不改动 MEMORY.md 与已有头部笔记）
+  const plainCreate = executeMemoryCommand(
+    memRoot,
+    {
+      command: "create",
+      path: "notes/plain-created.md",
+      file_text: "# Plain Heading\n\n第一行在逗号处换行，\n第二行接续完成整句。"
+    },
+    { now: () => fakeNow }
+  );
+  assert.equal(plainCreate.ok, true);
+  assert.equal(plainCreate.frontmatterNormalized, true);
+
+  const fmCreate = executeMemoryCommand(
+    memRoot,
+    {
+      command: "create",
+      path: "notes/with-fm.md",
+      file_text: "---\nname: Existing FM\ndescription: Explicit\ntype: feedback\n---\nBody line."
+    },
+    { now: () => fakeNow }
+  );
+  assert.equal(fmCreate.ok, true);
+  assert.equal(fmCreate.frontmatterNormalized, false);
+
+  const idxCreate = executeMemoryCommand(
+    memRoot,
+    {
+      command: "create",
+      path: "MEMORY.md",
+      file_text: "# Custom Index\n"
+    },
+    { now: () => fakeNow }
+  );
+  assert.equal(idxCreate.ok, true);
+  assert.equal(idxCreate.frontmatterNormalized, false);
+
+  const scannedAfterCreate = scanMemoryFiles(memRoot, { now: fakeNow });
+  const normalizedNote = scannedAfterCreate.find((f) => f.relPath === "notes/plain-created.md");
+  assert.equal(normalizedNote.hasFrontmatter, true);
+  assert.equal(normalizedNote.name, "Plain Heading");
+  assert.equal(normalizedNote.description, "第一行在逗号处换行，第二行接续完成整句。");
+  assert.equal(normalizedNote.type, "project");
+  assert.equal(normalizedNote.updatedAt, "2026-12-10");
+
+  // 3) rename 自动维护反向链接（跳过代码块）与 delete 返回 affectedBacklinks 警告
+  executeMemoryCommand(
+    memRoot,
+    {
+      command: "create",
+      path: "notes/target-note.md",
+      file_text: "---\nname: Target Note\ndescription: Link target\ntype: project\n---\nTarget body."
+    },
+    { now: () => fakeNow }
+  );
+  executeMemoryCommand(
+    memRoot,
+    {
+      command: "create",
+      path: "notes/source-ref.md",
+      file_text: [
+        "---",
+        "name: Source Ref",
+        "description: References target note",
+        "type: project",
+        "---",
+        "See [[target-note]], [[target-note|Custom Label]], and [Guide](target-note.md#sec).",
+        "```md",
+        "[[target-note]] inside code block stays intact",
+        "```"
+      ].join("\n")
+    },
+    { now: () => fakeNow }
+  );
+
+  const renameRes = executeMemoryCommand(
+    memRoot,
+    {
+      command: "rename",
+      old_path: "notes/target-note.md",
+      new_path: "notes/target-renamed.md"
+    },
+    { now: () => fakeNow }
+  );
+  assert.equal(renameRes.ok, true);
+  assert.deepEqual(renameRes.updatedBacklinks, ["notes/source-ref.md"]);
+
+  const sourceAfterRename = fs.readFileSync(path.join(memRoot, "notes", "source-ref.md"), "utf8");
+  assert.match(sourceAfterRename, /\[\[target-renamed\]\]/);
+  assert.match(sourceAfterRename, /\[\[target-renamed\|Custom Label\]\]/);
+  assert.match(sourceAfterRename, /\[Guide\]\(target-renamed\.md#sec\)/);
+  assert.match(sourceAfterRename, /```md\r?\n\[\[target-note\]\] inside code block stays intact\r?\n```/);
+  assert.equal(buildWikiGraph(memRoot).brokenLinks.length, 0);
+
+  const deleteRes = executeMemoryCommand(
+    memRoot,
+    {
+      command: "delete",
+      path: "notes/target-renamed.md"
+    },
+    { now: () => fakeNow }
+  );
+  assert.equal(deleteRes.ok, true);
+  assert.deepEqual(deleteRes.affectedBacklinks, ["notes/source-ref.md"]);
+  assert.match(deleteRes.output, /notes\/source-ref\.md/);
+
+  // 4) Dream 对模型暴露 backlinks / bodyPreview / hasFrontmatter / brokenLinkDetails，并确定性修复本次删除/去重产生的断链
+  const dreamRoot = path.join(root, "dream-links");
+  executeMemoryCommand(dreamRoot, {
+    command: "create",
+    path: "notes/old-backend.md",
+    file_text: "---\nname: Old Backend\ndescription: PowerShell 5.1 notes\ntype: feedback\n---\nStale PowerShell details inside body."
+  });
+  executeMemoryCommand(dreamRoot, {
+    command: "create",
+    path: "notes/qa-manual.md",
+    file_text: [
+      "---",
+      "name: QA Manual",
+      "description: QA steps and links",
+      "type: project",
+      "---",
+      "Inline ref [[old-backend|Old Shell]] and unrelated [[FutureConcept]].",
+      "",
+      "- [[old-backend]]"
+    ].join("\n")
+  });
+  executeMemoryCommand(dreamRoot, {
+    command: "create",
+    path: "notes/dup-old.md",
+    file_text: "---\nname: Shared Rule\ndescription: Duplicate rule\ntype: feedback\n---\nAlways use cargo test --offline."
+  });
+  executeMemoryCommand(dreamRoot, {
+    command: "create",
+    path: "notes/dup-new.md",
+    file_text: "---\nname: Shared Rule\ndescription: Duplicate rule\ntype: feedback\n---\nAlways use cargo test --offline."
+  });
+  const olderDate = new Date(fakeNow - 4 * 86_400_000);
+  const newerDate = new Date(fakeNow - 1000);
+  fs.utimesSync(path.join(dreamRoot, "notes", "dup-old.md"), olderDate, olderDate);
+  fs.utimesSync(path.join(dreamRoot, "notes", "dup-new.md"), newerDate, newerDate);
+  executeMemoryCommand(dreamRoot, {
+    command: "create",
+    path: "notes/consumer.md",
+    file_text: "---\nname: Consumer\ndescription: Links dup note\ntype: project\n---\nRef by file [[dup-old]] and by title [[Shared Rule]]."
+  });
+
+  let seenOrient = null;
+  let seenFiles = null;
+  const dreamResult = await runDreamCycle(dreamRoot, {
+    force: true,
+    now: () => fakeNow,
+    consolidateModel: async ({ orient, files, executeCommand }) => {
+      seenOrient = orient;
+      seenFiles = files;
+      executeCommand({ command: "delete", path: "notes/old-backend.md" });
+      return { actions: 1 };
+    }
+  });
+
+  assert.equal(dreamResult.ok, true);
+  assert.equal(dreamResult.ran, true);
+  assert.ok(seenOrient.brokenLinkDetails.some((b) => b.target === "FutureConcept"));
+  const oldBackendMeta = seenFiles.find((f) => f.path === "notes/old-backend.md");
+  assert.deepEqual(oldBackendMeta.backlinks, ["notes/qa-manual.md"]);
+  assert.equal(oldBackendMeta.hasFrontmatter, true);
+  assert.match(oldBackendMeta.bodyPreview, /Stale PowerShell details/);
+
+  const qaAfterDream = fs.readFileSync(path.join(dreamRoot, "notes", "qa-manual.md"), "utf8");
+  assert.equal(qaAfterDream.includes("[[old-backend"), false);
+  assert.match(qaAfterDream, /Inline ref Old Shell and unrelated \[\[FutureConcept\]\]\./);
+
+  const consumerAfterDream = fs.readFileSync(path.join(dreamRoot, "notes", "consumer.md"), "utf8");
+  assert.match(consumerAfterDream, /\[\[dup-new\]\]/);
+  assert.match(consumerAfterDream, /\[\[Shared Rule\]\]/);
+  assert.equal(consumerAfterDream.includes("[[dup-old]]"), false);
+
+  assert.ok(
+    dreamResult.phases.consolidate.repairedBrokenLinks.some(
+      (item) => item.sourcePath === "notes/qa-manual.md" && item.target === "notes/old-backend.md" && item.action === "removed"
+    )
+  );
+  assert.ok(
+    dreamResult.phases.consolidate.repairedBrokenLinks.some(
+      (item) =>
+        item.sourcePath === "notes/consumer.md" &&
+        item.target === "notes/dup-old.md" &&
+        item.action === "rewritten" &&
+        item.replacement === "notes/dup-new.md"
+    )
+  );
+  assert.equal(dreamResult.stats.brokenLinks, 1);
+});

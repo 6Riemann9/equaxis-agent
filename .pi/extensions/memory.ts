@@ -266,7 +266,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       try {
         const res = await ctx.modelRegistry.complete(model, {
           systemPrompt:
-            "Consolidate durable facts and cross-linked notes using memory_20250818 commands (create/str_replace/insert/delete/rename). Reply strictly with a JSON array of command objects.",
+            "Consolidate durable facts and cross-linked notes using memory_20250818 commands (create/str_replace/insert/delete/rename). Always preserve valid YAML frontmatter (name, description, type, updatedAt). Inspect files[].backlinks, files[].bodyPreview, files[].hasFrontmatter, and orient.brokenLinkDetails: whenever deleting, renaming, or superseding an outdated note, update any referencing notes via str_replace as well. Reply strictly with a JSON array of command objects.",
           messages: [
             {
               role: "user",

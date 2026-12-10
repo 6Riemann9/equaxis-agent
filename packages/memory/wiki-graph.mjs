@@ -22,8 +22,22 @@ function unresolvedIdFor(target) {
   return `unresolved:${slug || "unknown"}`;
 }
 
+function stripFencedCodeBlocks(body) {
+  let inFence = false;
+  const kept = [];
+  for (const line of String(body ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence) kept.push(line);
+  }
+  return kept.join("\n");
+}
+
 function extractRawLinks(file) {
-  const body = String(file.body ?? "");
+  const body = stripFencedCodeBlocks(file.body);
   const refs = [];
 
   for (const match of body.matchAll(WIKILINK_RE)) {
@@ -251,5 +265,250 @@ export function queryWikiEntity(memoryRoot, entityName, { now = Date.now() } = {
     incoming,
     outgoing,
     neighbors
+  };
+}
+
+/**
+ * 收集笔记在知识图谱中的所有可命中目标键（完整路径、去扩展路径、文件名词干与标题）。
+ */
+export function collectFileTargetKeys(relPath, name = "") {
+  const keys = new Set();
+  const cleanRel = String(relPath ?? "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\/memories\//i, "")
+    .replace(/^\.\//, "");
+  if (cleanRel) {
+    const lowerRel = cleanRel.toLowerCase();
+    const noExt = lowerRel.replace(/\.md$/i, "");
+    const stem = path.posix.basename(noExt);
+    keys.add(lowerRel);
+    if (noExt) keys.add(noExt);
+    if (stem) keys.add(stem);
+  }
+  const cleanName = String(name ?? "").trim().toLowerCase();
+  if (cleanName) keys.add(cleanName);
+  return keys;
+}
+
+function matchesTargetKey(rawTarget, keySet, sourceRelPath = null) {
+  const cleaned = String(rawTarget ?? "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\/memories\//i, "")
+    .replace(/^\.\//, "");
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+  const noExt = lower.replace(/\.md$/i, "");
+
+  if (cleaned.includes("/")) {
+    if (keySet.has(lower) || keySet.has(noExt)) return true;
+    if (sourceRelPath) {
+      const sourceDir = path.posix.dirname(sourceRelPath);
+      if (sourceDir && sourceDir !== ".") {
+        const joined = path.posix.normalize(path.posix.join(sourceDir, cleaned)).toLowerCase();
+        const joinedNoExt = joined.replace(/\.md$/i, "");
+        if (keySet.has(joined) || keySet.has(joinedNoExt)) return true;
+      }
+    }
+    return false;
+  }
+
+  if (keySet.has(lower) || keySet.has(noExt)) return true;
+  if (sourceRelPath) {
+    const sourceDir = path.posix.dirname(sourceRelPath);
+    if (sourceDir && sourceDir !== ".") {
+      const joined = path.posix.normalize(path.posix.join(sourceDir, cleaned)).toLowerCase();
+      const joinedNoExt = joined.replace(/\.md$/i, "");
+      if (keySet.has(joined) || keySet.has(joinedNoExt)) return true;
+    }
+  }
+  return false;
+}
+
+function formatUpdatedHref(oldHrefNoHash, newTargetStem, newRelPath, sourceRelPath) {
+  if (newRelPath && sourceRelPath) {
+    const sourceDir = path.posix.dirname(sourceRelPath);
+    const rel = path.posix.relative(sourceDir === "." ? "" : sourceDir, newRelPath);
+    return rel || path.posix.basename(newRelPath);
+  }
+  const dirPart = path.posix.dirname(oldHrefNoHash.replace(/\\/g, "/"));
+  if (dirPart && dirPart !== ".") return `${dirPart}/${newTargetStem}.md`;
+  return `${newTargetStem}.md`;
+}
+
+/**
+ * 扫描并改写/清理笔记正文、frontmatter `links:` 中的 `[[wikilink]]` 与相对 Markdown 链接（跳过代码块）。
+ */
+export function rewriteWikiLinksInContent(
+  rawContent,
+  oldTargetKeys,
+  newTargetStem = null,
+  { newRelPath = null, sourceRelPath = null } = {}
+) {
+  const text = String(rawContent ?? "");
+  const keySet = oldTargetKeys instanceof Set ? oldTargetKeys : new Set(oldTargetKeys ?? []);
+  if (!text || keySet.size === 0) {
+    return { content: text, changed: false, count: 0 };
+  }
+
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const trailingNewline = /\r?\n$/.test(text);
+  const lines = text.split(/\r?\n/);
+  if (trailingNewline && lines[lines.length - 1] === "") lines.pop();
+
+  const replacementStem = typeof newTargetStem === "string" && newTargetStem.trim()
+    ? newTargetStem.trim().replace(/\.md$/i, "")
+    : null;
+  const replacementPathNoExt = typeof newRelPath === "string" && newRelPath.trim()
+    ? newRelPath.trim().replace(/\\/g, "/").replace(/\.md$/i, "")
+    : null;
+
+  let fmCloseLine = -1;
+  if (lines[0]?.trim() === "---") {
+    const maxScan = Math.min(lines.length - 1, MEMORY_LIMITS.FRONTMATTER_MAX_LINES - 1);
+    for (let i = 1; i <= maxScan; i += 1) {
+      if (lines[i].trim() === "---") {
+        fmCloseLine = i;
+        break;
+      }
+    }
+  }
+
+  let count = 0;
+  let inLinksArray = false;
+  let inFence = false;
+  const outLines = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+
+    // 1. YAML frontmatter links 维护
+    if (fmCloseLine > 0 && i >= 1 && i < fmCloseLine) {
+      const listMatch = line.match(/^(\s*-\s+)(.+)$/);
+      if (inLinksArray && listMatch) {
+        const rawItem = listMatch[2].trim();
+        const quotedMatch = rawItem.match(/^(["'])(.*)\1$/);
+        const unwrapped = (quotedMatch ? quotedMatch[2] : rawItem).trim();
+        if (matchesTargetKey(unwrapped, keySet, sourceRelPath)) {
+          count += 1;
+          if (!replacementStem) continue;
+          const nextVal = unwrapped.includes("/") && replacementPathNoExt ? replacementPathNoExt : replacementStem;
+          outLines.push(`${listMatch[1]}${quotedMatch ? `${quotedMatch[1]}${nextVal}${quotedMatch[1]}` : nextVal}`);
+          continue;
+        }
+      } else {
+        const inlineMatch = line.match(/^links\s*:\s*\[(.*)\]\s*$/);
+        if (inlineMatch) {
+          inLinksArray = false;
+          const items = inlineMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
+          const nextItems = [];
+          let lineChanged = false;
+          for (const item of items) {
+            const qm = item.match(/^(["'])(.*)\1$/);
+            const val = (qm ? qm[2] : item).trim();
+            if (matchesTargetKey(val, keySet, sourceRelPath)) {
+              count += 1;
+              lineChanged = true;
+              if (replacementStem) {
+                const nextVal = val.includes("/") && replacementPathNoExt ? replacementPathNoExt : replacementStem;
+                nextItems.push(qm ? `${qm[1]}${nextVal}${qm[1]}` : nextVal);
+              }
+            } else {
+              nextItems.push(item);
+            }
+          }
+          outLines.push(lineChanged ? `links: [${nextItems.join(", ")}]` : line);
+          continue;
+        }
+        inLinksArray = /^links\s*:\s*$/.test(line.trim());
+      }
+      outLines.push(line);
+      continue;
+    }
+
+    // 2. 跳过 Markdown 围栏代码块
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      inFence = !inFence;
+      outLines.push(line);
+      continue;
+    }
+    if (inFence) {
+      outLines.push(line);
+      continue;
+    }
+
+    // 3. 删除模式下若整行仅为孤立链接列表项，直接移除该行
+    if (!replacementStem) {
+      const bulletWiki = line.match(/^\s*[-*+]\s+\[\[([^\]]+)\]\]\s*$/);
+      if (bulletWiki) {
+        const targetOnly = bulletWiki[1].split("|")[0].split("#")[0].trim();
+        if (matchesTargetKey(targetOnly, keySet, sourceRelPath)) {
+          count += 1;
+          continue;
+        }
+      }
+      const bulletMd = line.match(/^\s*[-*+]\s+\[([^\]]+)\]\(([^)\s]+)\)\s*$/);
+      if (bulletMd) {
+        const hrefNoHash = bulletMd[2].split("#")[0].trim();
+        if (hrefNoHash && !hrefNoHash.startsWith("#") && !/^[a-z][a-z0-9+.-]*:/i.test(hrefNoHash)) {
+          if (matchesTargetKey(hrefNoHash, keySet, sourceRelPath)) {
+            count += 1;
+            continue;
+          }
+        }
+      }
+    }
+
+    // 4. 改写或解包正文 [[wikilink]] 与相对 Markdown 链接
+    let updatedLine = line.replace(WIKILINK_RE, (full, inner) => {
+      const pipeIdx = inner.indexOf("|");
+      const beforePipe = pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner;
+      const pipeSuffix = pipeIdx >= 0 ? inner.slice(pipeIdx) : "";
+      const hashIdx = beforePipe.indexOf("#");
+      const rawTarget = (hashIdx >= 0 ? beforePipe.slice(0, hashIdx) : beforePipe).trim();
+      const hashSuffix = hashIdx >= 0 ? beforePipe.slice(hashIdx) : "";
+      if (!rawTarget || !matchesTargetKey(rawTarget, keySet, sourceRelPath)) {
+        return full;
+      }
+      count += 1;
+      if (replacementStem) {
+        const nextTarget =
+          rawTarget.replace(/\\/g, "/").includes("/") && replacementPathNoExt
+            ? replacementPathNoExt
+            : replacementStem;
+        return `[[${nextTarget}${hashSuffix}${pipeSuffix}]]`;
+      }
+      return pipeIdx >= 0 ? inner.slice(pipeIdx + 1).trim() || rawTarget : rawTarget;
+    });
+
+    updatedLine = updatedLine.replace(MD_LINK_RE, (full, label, href) => {
+      const cleanHref = href.trim();
+      if (!cleanHref || cleanHref.startsWith("#") || /^[a-z][a-z0-9+.-]*:/i.test(cleanHref)) {
+        return full;
+      }
+      const hashIdx = cleanHref.indexOf("#");
+      const hrefNoHash = (hashIdx >= 0 ? cleanHref.slice(0, hashIdx) : cleanHref).trim();
+      const hashSuffix = hashIdx >= 0 ? cleanHref.slice(hashIdx) : "";
+      if (!hrefNoHash || !matchesTargetKey(hrefNoHash, keySet, sourceRelPath)) {
+        return full;
+      }
+      count += 1;
+      if (replacementStem) {
+        const nextHref = formatUpdatedHref(hrefNoHash, replacementStem, newRelPath, sourceRelPath);
+        return `[${label}](${nextHref}${hashSuffix})`;
+      }
+      return label;
+    });
+
+    outLines.push(updatedLine);
+  }
+
+  const nextContent = `${outLines.join(eol)}${trailingNewline || outLines.length > 0 ? eol : ""}`;
+  return {
+    content: count > 0 ? nextContent : text,
+    changed: count > 0 && nextContent !== text,
+    count
   };
 }
