@@ -78,6 +78,7 @@ export {
  * @property {(cwd: string, env?: NodeJS.ProcessEnv) => any | Promise<any>} resolveSpec
  * @property {(ctx: { spec: any; cwd: string }) => { shell: string; args: string[]; kind: string }} [resolveShell]
  * @property {(escalation: any) => Promise<{ approved?: boolean; rememberForSession?: boolean }>} [onEscalation]
+ * @property {boolean | "dns" | "off" | "all"} [allowTunFakeIp]
  * @property {(ev: { spec: any; command: string; cwd: string; result: SandboxExecutionOutcome }) => void} [onExecutionEvent]
  */
 

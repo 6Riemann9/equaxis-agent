@@ -297,6 +297,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `sandbox.fallbackAllowed` | boolean | `false` | 开启时若容器或内核沙箱不可用则回退可用层级；关闭则严格 Fail-Closed 拒绝执行。 |
 | `sandbox.network.policy` | enum: `"none"` \| `"loopback"` \| `"allowlist"` \| `"full"` | `"allowlist"` | 通过内置 HTTP/CONNECT 代理控制沙箱内进程可访问的外网范围。 |
 | `sandbox.network.allowedHosts` | array<string> | `["registry.npmjs.org","pypi.org","files.pythonhosted.org","gi...` | 配置沙箱网络代理放行的包源与代码托管域名。 |
+| `sandbox.network.allowTunFakeIp` | string | `"dns"` | 控制在本地代理开启 TUN Fake-IP (198.18.0.0/15) 时的沙箱网络代理放行策略。 |
 | `sandbox.escalation.mode` | enum: `"prompt"` \| `"deny"` | `"prompt"` | 选择在沙箱拒绝访问时提示人工授权放行，或严格拒绝。 |
 | `sandbox.escalation.rememberApprovedHosts` | boolean | `true` | 在同会话后续调用中记住人工审批放行过的主机名。 |
 | `sandbox.windows.engine` | enum: `"auto"` \| `"restricted-token"` \| `"elevated-user"` \| `"fallback"` | `"auto"` | Restart/reload required · 仅在 Windows 宿主上生效，决定进程令牌与作业对象隔离方案。 |

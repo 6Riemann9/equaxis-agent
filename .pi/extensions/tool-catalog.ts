@@ -157,7 +157,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     query: string,
     namespaceFilter: string | undefined,
     excludeNames: Set<string>
-  ): Array<{ name: string; namespace: string; summary: string; score: number; kind: string }> {
+  ): CandidateEntry[] {
     const getAllTools = (pi as unknown as {
       getAllTools?: () => Array<{ name: string; namespace?: unknown; description?: string; exposure?: string }>;
     }).getAllTools;
