@@ -8,6 +8,7 @@ import {
   normalizeCommandBasename
 } from "./constants.mjs";
 import { ShellAstLexer } from "./lexer.mjs";
+import { extractBalancedBracket, scanEmbeddedSubstitutions } from "./substitutions.mjs";
 
 /**
  * Shell AST 递归下降语法解析器：构建 Program / List / Pipeline / Command / Redirect AST。
@@ -215,7 +216,45 @@ export class ShellAstParser extends ShellAstLexer {
     } else {
       this.pos += 1;
     }
-    return { type: "Subshell", body };
+
+    // PowerShell 括号表达式后的链式成员/方法/索引访问：`(Get-Date).AddDays(-30).ToString('yyyy-MM-dd')`
+    const postfixSubstitutions = [];
+    while (this.pos < this.len) {
+      if (this.input[this.pos] === "." && /^[A-Za-z_][A-Za-z0-9_]*/.test(this.input.slice(this.pos + 1))) {
+        this.dialect = "powershell";
+        const memberMatch = /^\.[A-Za-z_][A-Za-z0-9_]*/.exec(this.input.slice(this.pos));
+        this.pos += memberMatch[0].length;
+        if (this.input[this.pos] === "(") {
+          const inner = this.extractBalancedParen(this.input, this.pos + 1);
+          if (!inner.closed) {
+            this.addError("UNCLOSED_PAREN", 'Unclosed "(" in member call', this.pos);
+            this.pos = this.len;
+            break;
+          }
+          postfixSubstitutions.push(...scanEmbeddedSubstitutions(this, inner.content, { respectSingleQuotes: true }));
+          this.pos = inner.endPos;
+        }
+        continue;
+      }
+      if (this.dialect === "powershell" && this.input[this.pos] === "[") {
+        const inner = extractBalancedBracket(this.input, this.pos + 1);
+        if (!inner.closed) {
+          this.addError("UNCLOSED_BRACKET", 'Unclosed "[" in index expression', this.pos);
+          this.pos = this.len;
+          break;
+        }
+        postfixSubstitutions.push(...scanEmbeddedSubstitutions(this, inner.content, { respectSingleQuotes: true }));
+        this.pos = inner.endPos;
+        continue;
+      }
+      break;
+    }
+
+    return {
+      type: "Subshell",
+      body,
+      ...(postfixSubstitutions.length > 0 ? { postfixSubstitutions } : {})
+    };
   }
 
   parseBraceBlock() {

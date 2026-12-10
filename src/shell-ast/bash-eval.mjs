@@ -111,6 +111,10 @@ export function analyzeShellAst(command, options = {}) {
       } else if (part.type === "PowerShellScriptBlock" || part.type === "Subshell") {
         analysis.hasScriptBlock = true;
         if (part.body) visitNode(part.body, { ...ctx, depth: ctx.depth + 1 });
+        for (const sub of part.postfixSubstitutions ?? []) {
+          analysis.hasCommandSubstitution = true;
+          if (sub?.body) visitNode(sub.body, { ...ctx, depth: ctx.depth + 1, inSubstitution: true });
+        }
       } else if (part.type === "HereDoc" && Array.isArray(part.substitutions)) {
         for (const sub of part.substitutions) {
           analysis.hasCommandSubstitution = true;
@@ -336,6 +340,10 @@ export function analyzeShellAst(command, options = {}) {
         else if (node.type === "CommandSubstitution") analysis.hasCommandSubstitution = true;
         else analysis.hasScriptBlock = true;
         if (node.body) visitNode(node.body, { ...ctx, depth: ctx.depth + 1 });
+        for (const sub of node.postfixSubstitutions ?? []) {
+          analysis.hasCommandSubstitution = true;
+          if (sub?.body) visitNode(sub.body, { ...ctx, depth: ctx.depth + 1, inSubstitution: true });
+        }
         break;
       case "PowerShellCall": {
         const targetIsWord = node.target?.type === "Word";
