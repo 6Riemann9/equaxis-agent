@@ -419,6 +419,46 @@ test("reliability-harness /mode hot-switches modes, guards writes/prompts, and h
   assert.equal(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE, "default");
 });
 
+test("resolvePermissionModeTransition enforces organization-level allowedPermissionModes, disableZen, and disableBypass locks", () => {
+  const blockedZen = resolvePermissionModeTransition({
+    currentMode: "zen",
+    targetMode: "zen",
+    sandboxed: false,
+    disableZen: true
+  });
+  assert.equal(blockedZen.ok, false);
+  assert.equal(blockedZen.mode, "default");
+  assert.match(blockedZen.reason ?? "", /disableZen=true/);
+
+  const blockedBypassInSandbox = resolvePermissionModeTransition({
+    currentMode: "default",
+    targetMode: "bypass",
+    sandboxed: true,
+    disableBypass: true
+  });
+  assert.equal(blockedBypassInSandbox.ok, false);
+  assert.equal(blockedBypassInSandbox.mode, "default");
+  assert.match(blockedBypassInSandbox.reason ?? "", /disableBypass=true/);
+
+  const allowlistedPlan = resolvePermissionModeTransition({
+    currentMode: "default",
+    targetMode: "plan",
+    sandboxed: false,
+    baseConfig: { permissionModeConstraints: { allowedPermissionModes: ["plan", "default"], disableZen: true } }
+  });
+  assert.equal(allowlistedPlan.ok, true);
+  assert.equal(allowlistedPlan.mode, "plan");
+
+  const blockedAuto = resolvePermissionModeTransition({
+    currentMode: "plan",
+    targetMode: "auto",
+    sandboxed: false,
+    baseConfig: { permissionModeConstraints: { allowedPermissionModes: ["plan", "default"], disableZen: true } }
+  });
+  assert.equal(blockedAuto.ok, false);
+  assert.equal(blockedAuto.mode, "plan");
+});
+
 test("BUG-018: stripEquaxisControlTags & updateMissionFromPrompt strip <equaxis_plan_mode> template before recording objective", () => {
   const wrappedPrompt = [
     "<equaxis_plan_mode>",

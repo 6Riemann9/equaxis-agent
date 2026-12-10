@@ -1,6 +1,7 @@
 import {
   PERMISSION_MODES,
   getPermissionModeMeta,
+  isPermissionModeAllowed,
   isValidPermissionMode,
   projectReliabilityConfigForMode
 } from "#protocol/permission";
@@ -29,7 +30,7 @@ export const PLAN_MODE_SYSTEM_CONSTRAINT = [
 ].join("\n");
 
 /**
- * 从环境变量读取并校验桌面/CLI 注入的 6 档权限模式。
+ * 从环境变量读取并校验桌面/CLI 注入的 7 档权限模式。
  * @param {Record<string, string | undefined>} [env]
  * @returns {string | null}
  */
@@ -100,7 +101,7 @@ export function resolveEffectiveShellSandboxed({
 }
 
 /**
- * 将用户输入参数规范化为已知的 6 档模式 ID（保留未知值交由 transition fail-closed 拦截）。
+ * 将用户输入参数规范化为已知的 7 档模式 ID（保留未知值交由 transition fail-closed 拦截）。
  * @param {unknown} rawArg
  * @returns {string}
  */
@@ -114,26 +115,65 @@ export function normalizePermissionModeInput(rawArg) {
 }
 
 /**
- * 校验 6 档权限模式切换合法性，并在非隔离沙箱环境下硬性拦截 bypass。
- * @param {{ currentMode?: string | null; targetMode?: unknown; sandboxed?: boolean; baseConfig?: Record<string, unknown> }} [params]
+ * 校验 7 档权限模式切换合法性，在非隔离沙箱环境下硬性拦截 bypass，并执行组织级权限模式封禁（allowedPermissionModes / disableZen / disableBypass）。
+ * @param {{ currentMode?: string | null; targetMode?: unknown; sandboxed?: boolean; baseConfig?: Record<string, unknown>; allowedPermissionModes?: readonly string[]; disableZen?: boolean; disableBypass?: boolean }} [params]
  */
 export function resolvePermissionModeTransition({
   currentMode = "default",
   targetMode,
   sandboxed = false,
-  baseConfig = {}
+  baseConfig = {},
+  allowedPermissionModes,
+  disableZen = false,
+  disableBypass = false
 } = {}) {
   const isSandboxed = Boolean(sandboxed);
+  const embeddedConstraints =
+    baseConfig && typeof baseConfig === "object" && baseConfig.permissionModeConstraints && typeof baseConfig.permissionModeConstraints === "object"
+      ? baseConfig.permissionModeConstraints
+      : {};
+  const constraints = {
+    ...(Array.isArray(allowedPermissionModes)
+      ? { allowedPermissionModes }
+      : Array.isArray(embeddedConstraints.allowedPermissionModes)
+        ? { allowedPermissionModes: embeddedConstraints.allowedPermissionModes }
+        : {}),
+    disableZen: disableZen === true || embeddedConstraints.disableZen === true,
+    disableBypass: disableBypass === true || embeddedConstraints.disableBypass === true
+  };
+  const fallbackSafeMode =
+    ["default", "plan", "dontAsk", "acceptEdits", "auto", "bypass"].find(
+      (candidate) =>
+        !(candidate === "bypass" && !isSandboxed) &&
+        isPermissionModeAllowed(candidate, constraints).allowed
+    ) ?? "default";
   const safeCurrent =
-    isValidPermissionMode(currentMode) && !(currentMode === "bypass" && !isSandboxed)
+    isValidPermissionMode(currentMode) &&
+    !(currentMode === "bypass" && !isSandboxed) &&
+    isPermissionModeAllowed(currentMode, constraints).allowed
       ? currentMode
-      : "default";
+      : fallbackSafeMode;
   const rawTarget = typeof targetMode === "string" ? targetMode.trim() : "";
 
   if (!isValidPermissionMode(rawTarget)) {
     const meta = getPermissionModeMeta(safeCurrent);
     const projected = projectReliabilityConfigForMode(baseConfig, safeCurrent, isSandboxed);
     const reason = `Unsupported permission mode "${String(targetMode ?? "")}". Valid modes: ${VALID_MODES_TEXT}.`;
+    return {
+      ok: false,
+      mode: safeCurrent,
+      meta,
+      projected,
+      summary: `${reason} Keeping "${safeCurrent}" (${meta.label}).`,
+      reason
+    };
+  }
+
+  const policyCheck = isPermissionModeAllowed(rawTarget, constraints);
+  if (!policyCheck.allowed) {
+    const meta = getPermissionModeMeta(safeCurrent);
+    const projected = projectReliabilityConfigForMode(baseConfig, safeCurrent, isSandboxed);
+    const reason = policyCheck.reason;
     return {
       ok: false,
       mode: safeCurrent,
@@ -176,7 +216,7 @@ export function resolvePermissionModeTransition({
 }
 
 /**
- * 格式化当前权限模式状态及全部 6 档权限选项文本（供无 UI 环境或 /mode 状态展示使用）。
+ * 格式化当前权限模式状态及全部 7 档权限选项文本（供无 UI 环境或 /mode 状态展示使用）。
  * @param {string | null | undefined} currentMode
  * @param {boolean} [sandboxed]
  * @returns {string}
@@ -443,7 +483,7 @@ export function registerApprovalRulesCommand(pi, deps) {
 }
 
 /**
- * 注册 /mode 斜杠命令：无参且有交互 UI 时弹出 6 档菜单，无 UI 时打印格式化状态；带参时校验切换。
+ * 注册 /mode 斜杠命令：无参且有交互 UI 时弹出 7 档菜单，无 UI 时打印格式化状态；带参时校验切换。
  * @param {any} pi
  * @param {any} deps
  */
@@ -520,7 +560,15 @@ export function registerPermissionModeCommand(pi, deps) {
       }
 
       const targetMode = normalizePermissionModeInput(rawArg);
-      if (targetMode === "zen" && currentMode !== "zen" && canUseInteractiveSelect(ctx, { allowRpc: false })) {
+      const currentConfig = getConfig?.();
+      const orgConstraints =
+        currentConfig && typeof currentConfig === "object" ? currentConfig.permissionModeConstraints : undefined;
+      if (
+        targetMode === "zen" &&
+        currentMode !== "zen" &&
+        isPermissionModeAllowed("zen", orgConstraints).allowed &&
+        canUseInteractiveSelect(ctx, { allowRpc: false })
+      ) {
         const confirmed = await ctx.ui.confirm?.(
           "⚠ 确认开启 Zen 模式（无视所有风险）",
           "Zen 模式将无视所有风险并放开全部权限：跳过审批、受保护路径（.env/.git）、明文密钥拦截、连接器限制与 OS 沙箱隔离。确定继续？"
@@ -535,7 +583,7 @@ export function registerPermissionModeCommand(pi, deps) {
         currentMode,
         targetMode,
         sandboxed,
-        baseConfig: getConfig?.(),
+        baseConfig: currentConfig,
         setActiveMode,
         trace,
         updateStatus,

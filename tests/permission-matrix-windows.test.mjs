@@ -647,3 +647,96 @@ test("Zen 模式：在宿主机/无沙箱下也无视所有风险（含高危命
     "deny"
   );
 });
+
+test("Plan Mode 严格只读 Shell 白名单（fail-closed）与组织级权限模式封禁（优先级高于 Zen）", () => {
+  // 1) 未列入只读白名单的未知命令、解释器 inline 代码及非白名单写/网络工具在 Plan Mode 一律 fail-closed 拦截
+  const blockedPlanShells = [
+    ["node -e \"console.log(1+1)\"", "auto"],
+    ["python3 -c \"print(1)\"", "auto"],
+    ["ruby -e \"puts 1\"", "auto"],
+    ["awk 'BEGIN{system(\"id\")}'", "auto"],
+    ["sed -i 's/a/b/' file.txt", "auto"],
+    ["sed -n '1,5p' file.txt", "auto"],
+    ["curl https://example.com", "auto"],
+    ["wget https://example.com", "auto"],
+    ["xargs rm", "auto"],
+    ["tar -xf archive.tar", "auto"],
+    ["patch -p1 < fix.patch", "auto"],
+    ["sqlite3 app.db \"select 1\"", "auto"],
+    ["./custom-script.sh", "auto"],
+    ["unknown_custom_bin --check", "auto"],
+    ["fd . -x rm", "auto"],
+    ["fd . --exec=rm", "auto"],
+    ["command rm -rf /", "auto"],
+    ["command -p ls", "auto"],
+    ["env FOO=bar id", "auto"],
+    ["echo leak -OutFile out.txt", "powershell"],
+    ["ConvertTo-Json @{ a = (Remove-Item x) }", "powershell"],
+    ["ConvertTo-Json @{ a = Remove-Item x }", "powershell"]
+  ];
+  for (const [cmd, dialect] of blockedPlanShells) {
+    assert.equal(hasMutatingShellSyntaxForPlan(cmd, { dialect }), true, `Plan allowlist must fail-closed block: ${cmd}`);
+  }
+
+  // 2) 白名单与参数级只读命令放行
+  const allowedPlanShells = [
+    ["ls -la", "auto"],
+    ["cat README.md", "auto"],
+    ['grep -rn "rm -rf" src', "auto"],
+    ['rg -- "sed -i" src', "auto"],
+    ['find src -name "*.mjs"', "auto"],
+    ["fd -e mjs src", "auto"],
+    ["sort -u README.md", "auto"],
+    ["git status", "auto"],
+    ["git log -n 5", "auto"],
+    ["node -v", "auto"],
+    ["python3 --version", "auto"],
+    ["env", "auto"],
+    ["command -v node", "auto"],
+    ["command -V git rg", "auto"],
+    ["ConvertTo-Json @{ a = 1; b = 'ok' }", "powershell"]
+  ];
+  for (const [cmd, dialect] of allowedPlanShells) {
+    assert.equal(hasMutatingShellSyntaxForPlan(cmd, { dialect }), false, `Plan allowlist should allow: ${cmd}`);
+  }
+
+  // 3) 组织级权限模式封禁位于 Zen early-return 之前
+  const benignReadCls = classifyToolCall("read", { path: "README.md" }, CONFIG, "C:\\ws");
+  const zenDisabled = evaluateDesktopPermissionMode({
+    mode: "zen",
+    toolName: "read",
+    input: { path: "README.md" },
+    classification: benignReadCls,
+    sandboxed: false,
+    disableZen: true
+  });
+  assert.equal(zenDisabled.allowed, false);
+  assert.equal(zenDisabled.decision, "deny");
+  assert.equal(zenDisabled.risk, RISK.BLOCKED);
+  assert.match(zenDisabled.reason, /disableZen=true/);
+
+  const bypassDisabled = evaluateDesktopPermissionMode({
+    mode: "bypass",
+    toolName: "read",
+    input: { path: "README.md" },
+    classification: benignReadCls,
+    sandboxed: true,
+    disableBypass: true
+  });
+  assert.equal(bypassDisabled.allowed, false);
+  assert.equal(bypassDisabled.decision, "deny");
+  assert.equal(bypassDisabled.risk, RISK.BLOCKED);
+  assert.match(bypassDisabled.reason, /disableBypass=true/);
+
+  const allowlistBlocked = evaluateDesktopPermissionMode({
+    mode: "auto",
+    toolName: "read",
+    input: { path: "README.md" },
+    classification: benignReadCls,
+    sandboxed: false,
+    allowedPermissionModes: ["plan", "default"]
+  });
+  assert.equal(allowlistBlocked.allowed, false);
+  assert.equal(allowlistBlocked.decision, "deny");
+  assert.equal(allowlistBlocked.risk, RISK.BLOCKED);
+});

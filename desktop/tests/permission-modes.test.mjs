@@ -479,3 +479,64 @@ test("multi_edit triggers external edit approval whenever any files/edits entry 
   assert.equal(mixedEdits.allowed, false);
   assert.equal(mixedEdits.decision, "ask");
 });
+
+test("organization policy locks (disableZen, disableBypass, allowedPermissionModes) block disallowed transitions and tool evaluations", async () => {
+  const deniedZenTransition = await validatePermissionModeChange({
+    requestedMode: "zen",
+    currentMode: "zen",
+    reliabilityConfig: BASE_CONFIG,
+    sandboxed: false,
+    disableZen: true,
+    repoRoot
+  });
+  assert.equal(deniedZenTransition.ok, false);
+  assert.equal(deniedZenTransition.mode, "default");
+  assert.match(deniedZenTransition.reason ?? "", /disableZen=true/);
+
+  const deniedBypassTransition = await validatePermissionModeChange({
+    requestedMode: "bypass",
+    currentMode: "default",
+    reliabilityConfig: BASE_CONFIG,
+    sandboxed: true,
+    disableBypass: true,
+    repoRoot
+  });
+  assert.equal(deniedBypassTransition.ok, false);
+  assert.equal(deniedBypassTransition.mode, "default");
+  assert.match(deniedBypassTransition.reason ?? "", /disableBypass=true/);
+
+  const deniedZenEval = await evaluateToolPermission({
+    mode: "zen",
+    toolName: "bash",
+    input: { command: "rm -rf /" },
+    reliabilityConfig: {
+      ...BASE_CONFIG,
+      permissionModeConstraints: {
+        allowedPermissionModes: ["plan", "default"],
+        disableZen: true,
+        disableBypass: true
+      }
+    },
+    cwd: repoRoot,
+    sandboxed: false,
+    repoRoot
+  });
+  assert.equal(deniedZenEval.allowed, false);
+  assert.equal(deniedZenEval.decision, "deny");
+  assert.equal(deniedZenEval.risk, "blocked");
+  assert.match(deniedZenEval.reason, /disableZen=true/);
+
+  const deniedAutoEval = await evaluateToolPermission({
+    mode: "auto",
+    toolName: "read",
+    input: { path: "README.md" },
+    reliabilityConfig: BASE_CONFIG,
+    allowedPermissionModes: ["plan", "default"],
+    cwd: repoRoot,
+    sandboxed: false,
+    repoRoot
+  });
+  assert.equal(deniedAutoEval.allowed, false);
+  assert.equal(deniedAutoEval.decision, "deny");
+  assert.equal(deniedAutoEval.risk, "blocked");
+});
