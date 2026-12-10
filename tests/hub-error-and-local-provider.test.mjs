@@ -309,4 +309,13 @@ test("Hub Pi RPC 就绪超时对齐 45s+/60s+ 且 /sessions/ensure 504 保留就
   assert.equal(res.json.code, "ETIMEOUT");
   assert.match(res.json.error, /Pi RPC readiness handshake failed after 150ms/);
   assert.doesNotMatch(res.json.error, /Swarm operation timed out/i);
+
+  const badModeRes = await postHubJson(started.port, token, "/sessions/ensure", {
+    sessionId: "sess-bad-mode",
+    cwd: dir,
+    permissionMode: "nonexistentMode"
+  });
+  assert.equal(badModeRes.status, 400);
+  assert.equal(badModeRes.json.code, "EINVAL");
+  assert.match(badModeRes.json.error, /Invalid permissionMode "nonexistentMode"/);
 });

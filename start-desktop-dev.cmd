@@ -12,7 +12,8 @@ echo ========================================================
 echo.
 
 set "EQUAXIS_DESKTOP_DIR=%~dp0desktop"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$root = $env:EQUAXIS_DESKTOP_DIR; if ($root) { $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -match 'dist[\\/]main[\\/](index|bridge-server)\.mjs|scripts[\\/]dev\.mjs|vite[\\/]bin[\\/]vite\.js' }; if ($procs) { Write-Host '[dev] 正在清理本仓库残留的旧桌面端开发进程...'; $procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 300 } }"
+node "%~dp0scripts\hub-daemon.mjs" stop >nul 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$root = $env:EQUAXIS_DESKTOP_DIR; $repo = Split-Path -Parent $root; if ($root) { $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and (($_.CommandLine.IndexOf($root, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -match 'dist[\\/]main[\\/](index|bridge-server)\.mjs|scripts[\\/]dev\.mjs|vite[\\/]bin[\\/]vite\.js') -or ($repo -and $_.CommandLine.IndexOf($repo, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -match 'scripts[\\/]hub-daemon\.mjs')) }; if ($procs) { Write-Host '[dev] 正在清理本仓库残留的旧桌面端开发进程...'; $procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 300 } }"
 
 call npm --prefix desktop run dev
 set "EXIT_CODE=%ERRORLEVEL%"

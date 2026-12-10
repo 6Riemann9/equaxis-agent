@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -704,4 +705,97 @@ test("HubDaemonClient /sessions/ensure 保持 60s+ 超时预算且不被短 requ
   assert.equal(ensured.ok, true);
   assert.equal(ensured.created, true);
   assert.equal(ensured.session?.sessionId, "sess-slow-cold-boot");
+});
+
+test("HubDaemonClient 自动识别陈旧不兼容 Hub（空闲热重启升级，忙碌时不强杀）", async (t) => {
+  const stateDir = createTempDir(t, "equaxis-hub-stale-compat-");
+  const token = "stale-hub-token-0123456789";
+  let runningSessionCount = 1;
+  let stopCalls = 0;
+
+  const staleServer = http.createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/healthz") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          status: "running",
+          runningSessionCount,
+          supportedPermissionModes: ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"]
+        })
+      );
+      return;
+    }
+    if (req.method === "GET" && req.url === "/status") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          running: true,
+          pid: process.pid,
+          host: "127.0.0.1",
+          port: stalePort,
+          supportedPermissionModes: ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"]
+        })
+      );
+      return;
+    }
+    if (req.method === "POST" && req.url === "/stop") {
+      if (req.headers["x-equaxis-token"] !== token) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Unauthorized" }));
+        return;
+      }
+      stopCalls += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      staleServer.close();
+      staleServer.closeAllConnections?.();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => staleServer.listen(0, "127.0.0.1", resolve));
+  const staleAddr = staleServer.address();
+  const stalePort = typeof staleAddr === "object" && staleAddr ? staleAddr.port : 0;
+  t.after(() => {
+    try {
+      staleServer.close();
+      staleServer.closeAllConnections?.();
+    } catch {
+      // ignore cleanup error
+    }
+  });
+
+  fs.writeFileSync(
+    path.join(stateDir, "hub.state.json"),
+    JSON.stringify({ pid: process.pid, host: "127.0.0.1", port: stalePort, status: "running" }),
+    "utf8"
+  );
+  fs.writeFileSync(path.join(stateDir, "hub.token"), token, "utf8");
+
+  const client = new HubDaemonClient({
+    repoRoot,
+    stateDir,
+    port: 0,
+    autoStart: true
+  });
+  t.after(async () => {
+    await client.stopDaemon().catch(() => {});
+  });
+
+  // 1) 有运行中会话时不得强停陈旧 Hub
+  const busyStatus = await client.status();
+  assert.equal(busyStatus.port, stalePort);
+  assert.equal(stopCalls, 0);
+
+  // 2) 运行中会话清零后自动停掉陈旧 Hub 并拉起新版（包含 zen 模式能力）
+  runningSessionCount = 0;
+  const upgradedStatus = await client.status();
+  assert.equal(stopCalls, 1);
+  assert.equal(upgradedStatus.running, true);
+  assert.notEqual(upgradedStatus.port, stalePort);
+  assert.equal(upgradedStatus.supportedPermissionModes?.includes("zen"), true);
 });
