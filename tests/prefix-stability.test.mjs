@@ -174,3 +174,99 @@ test("prefix-stability extension includes active tool loadout digest and leaves 
   assert.equal(stateFiles.some((name) => name.includes(".tmp-")), false);
   for (const h of prefixExt.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, ctx);
 });
+
+test("Issue #211: all defaultActive: false tools omit promptSnippet & promptGuidelines so tool_search keeps systemPrompt 100% byte-stable", async (t) => {
+  const {
+    SessionManager,
+    SettingsManager,
+    createAgentSessionFromServices,
+    createAgentSessionServices
+  } = await import("@earendil-works/pi-coding-agent");
+  const { loadEquaxisConfigLayers } = await import("../src/equaxis-config.mjs");
+  const { checkExtensionContracts, extensionPaths } = await import("../src/extension-compat.mjs");
+  const { profileExtensionSelection } = await import("../src/runtime-profiles.mjs");
+  const { buildEquaxisSystemPrompt } = await import("../src/harness/system-prompt.mjs");
+
+  const cfg = loadEquaxisConfigLayers(repoRoot).effective;
+  const contracts = checkExtensionContracts({
+    projectRoot: repoRoot,
+    manifestPath: path.resolve(repoRoot, cfg.extensions.manifest)
+  });
+  const sel = profileExtensionSelection("full", cfg.extensions);
+  const extPaths = extensionPaths(repoRoot, contracts.manifest, sel);
+
+  const agentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-prefix-deferred-"));
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(agentSandbox, "equaxis-home");
+  t.after(async () => {
+    await resetTelemetryHubs();
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    fs.rmSync(agentSandbox, { recursive: true, force: true });
+  });
+
+  // 1) 静态扩展注册校验：全仓库所有 .pi/extensions/*.ts 中的 defaultActive: false 工具不得声明 promptSnippet / promptGuidelines
+  const loaded = await discoverAndLoadExtensions(
+    extPaths,
+    repoRoot,
+    path.join(repoRoot, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  const offenders = [];
+  let deferredCount = 0;
+  for (const ext of loaded.extensions) {
+    for (const [toolName, tool] of ext.tools.entries()) {
+      const def = tool.definition;
+      if (def.defaultActive === false) {
+        deferredCount += 1;
+        if (def.promptSnippet !== undefined || (Array.isArray(def.promptGuidelines) && def.promptGuidelines.length > 0)) {
+          offenders.push(`${path.basename(ext.path)}:${toolName}`);
+        }
+      }
+    }
+  }
+  assert.ok(deferredCount >= 20, `expected >= 20 deferred tools, got ${deferredCount}`);
+  assert.deepEqual(offenders, [], `deferred tools must omit promptSnippet/promptGuidelines: ${offenders.join(", ")}`);
+
+  // 2) 真实会话端到端校验：通过 tool_search 激活 companion_* / browser_action / code_graph_query 前后，systemPrompt 逐字节完全一致
+  const sm = SettingsManager.inMemory({ quietStartup: true }, { projectTrusted: false });
+  const services = await createAgentSessionServices({
+    cwd: repoRoot,
+    agentDir: agentSandbox,
+    settingsManager: sm,
+    modelRuntimeSignal: AbortSignal.timeout(5000),
+    resourceLoaderOptions: {
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      additionalExtensionPaths: extPaths
+    }
+  });
+  const { session } = await createAgentSessionFromServices({
+    services,
+    sessionManager: SessionManager.inMemory(repoRoot)
+  });
+  try {
+    await session.bindExtensions({ mode: "rpc" });
+    const promptBefore = buildEquaxisSystemPrompt(session.systemPrompt, { includeControls: true });
+
+    const loadedExts = services.resourceLoader.getExtensions().extensions;
+    const catalogExt = loadedExts.find((ext) => path.basename(ext.path) === "tool-catalog.ts");
+    const toolSearch = catalogExt?.tools.get("tool_search")?.definition;
+    assert.ok(toolSearch);
+
+    const r1 = await toolSearch.execute("prefix-c", { query: "companion teammate", limit: 5 });
+    const r2 = await toolSearch.execute("prefix-b", { query: "browser_action", limit: 5 });
+    const r3 = await toolSearch.execute("prefix-g", { query: "code_graph_query", limit: 5 });
+    assert.ok([...r1.details.activated, ...r2.details.activated, ...r3.details.activated].length >= 3);
+
+    const promptAfter = buildEquaxisSystemPrompt(session.systemPrompt, { includeControls: true });
+    const stats = stablePrefixStats(promptBefore, promptAfter);
+    assert.equal(stats.stableRatio, 1, "activating deferred tools must not alter systemPrompt bytes");
+    assert.equal(promptAfter, promptBefore);
+  } finally {
+    await session.dispose();
+    await services.modelRuntime.dispose?.();
+  }
+});

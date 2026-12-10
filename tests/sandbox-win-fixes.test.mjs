@@ -609,13 +609,14 @@ test("buildWindowsSandboxBashToolMetadata 为 Windows os-sandbox 前置注入 Po
     shellKind: "powershell"
   });
   assert.match(String(winPs5.description), /Windows PowerShell 5\.1/);
-  assert.match(String(winPs5.description), /&&/);
-  assert.match(String(winPs5.description), /\/dev\/null/);
-  assert.match(String(winPs5.promptSnippet), /Windows PowerShell 5\.1/);
+  assert.match(String(winPs5.description), /do not use '&&', '\|\|', or '\/dev\/null'/);
+  assert.doesNotMatch(String(winPs5.description), /MSYS2 Git Bash cannot start/);
+  assert.equal(winPs5.promptSnippet, "Execute shell commands (Windows PowerShell 5.1)");
   assert.ok(
     Array.isArray(winPs5.promptGuidelines) &&
       winPs5.promptGuidelines.length === 2 &&
-      /Windows PowerShell 5\.1/.test(winPs5.promptGuidelines[1])
+      /Windows PowerShell 5\.1/.test(winPs5.promptGuidelines[1]) &&
+      /do not use '&&'/.test(winPs5.promptGuidelines[1])
   );
 
   const winPwsh = buildWindowsSandboxBashToolMetadata(baseDef, {
@@ -625,7 +626,16 @@ test("buildWindowsSandboxBashToolMetadata 为 Windows os-sandbox 前置注入 Po
     shellKind: "pwsh"
   });
   assert.match(String(winPwsh.description), /PowerShell 7 \(pwsh\)/);
-  assert.match(String(winPwsh.promptSnippet), /PowerShell 7/);
+  assert.match(String(winPwsh.description), /'&&' and '\|\|' are supported/);
+  assert.doesNotMatch(String(winPwsh.description), /do not use/i);
+  assert.doesNotMatch(String(winPwsh.description), /MSYS2 Git Bash cannot start/);
+  assert.equal(winPwsh.promptSnippet, "Execute shell commands (PowerShell 7)");
+  assert.ok(
+    Array.isArray(winPwsh.promptGuidelines) &&
+      winPwsh.promptGuidelines.length === 2 &&
+      /'&&' and '\|\|' are supported/.test(winPwsh.promptGuidelines[1]) &&
+      !/do not use/i.test(winPwsh.promptGuidelines[1])
+  );
 
   for (const unchangedOpts of [
     { platform: "linux", sandboxEnabled: true, defaultTier: "os-sandbox" },

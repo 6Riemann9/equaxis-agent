@@ -40,12 +40,7 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
     name: "web_search",
     label: "Web Search",
     defaultActive: false,
-    description: "Search public web content via zero-config multi-engine cascade (API keys if present -> DuckDuckGo -> Bing -> Wikipedia), with optional top-page Markdown extraction.",
-    promptSnippet: "Search the web by keyword and optionally fetch top page excerpts",
-    promptGuidelines: [
-      "Use web_search when looking up unfamiliar libraries, design specs, current documentation, or exact URLs.",
-      "Set fetchTop=1..3 when you want search snippets plus extracted page Markdown in one step, or follow up with web_crawl on specific URLs."
-    ],
+    description: "Search public web content for unfamiliar libraries, specs, or current documentation via zero-config multi-engine cascade (DuckDuckGo -> Bing -> Wikipedia, plus configured API keys). Set fetchTop=1..3 for Markdown excerpts or follow up with web_crawl.",
     parameters: WEB_SEARCH_PARAMS,
     async execute(_toolCallId, params, signal, onUpdate) {
       onUpdate?.({ content: [{ type: "text", text: `Searching web: ${params.query}` }], details: undefined });
@@ -69,12 +64,7 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
     name: "web_crawl",
     label: "Web Crawl",
     defaultActive: false,
-    description: "Fetch one or up to 5 public HTTP/HTTPS webpages in parallel, extract clean Markdown or text, and optionally follow same-origin links (supports HTTP proxy and TUN Fake-IP with strict SSRF protection).",
-    promptSnippet: "Fetch webpages and return structured Markdown, title, and optional links",
-    promptGuidelines: [
-      "Use web_crawl to inspect, summarize, or extract structured Markdown from one or multiple public webpage URLs.",
-      "Do not use web_crawl for localhost, private-network, credential-bearing, or non-HTTP URLs; use browser_action if a page requires JS rendering."
-    ],
+    description: "Fetch one or up to 5 public HTTP/HTTPS webpages in parallel, extract clean Markdown or text, and optionally follow same-origin links (strict SSRF protection; do not use for localhost/private-network/non-HTTP URLs—use browser_action for JS-rendered pages).",
     parameters: WEB_CRAWL_PARAMS,
     async execute(_toolCallId, params, signal, onUpdate) {
       const targetLabel = params.url ?? params.urls?.join(", ") ?? "";

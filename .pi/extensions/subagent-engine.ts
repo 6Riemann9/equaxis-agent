@@ -363,14 +363,8 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     name: "subagent_schedule",
     label: "Subagent Schedule",
     defaultActive: false,
-    description: "Declaratively schedule a DAG of subagents; independent nodes run in parallel, dependent nodes wait on their dependencies.",
-    promptSnippet: "Schedule a graph of subagents with dependencies",
-    promptGuidelines: [
-      "Use subagent_schedule when multiple subagents should run, some in parallel and some depending on others.",
-      "Each node has a name, prompt, and optional dependsOn referencing sibling names. Children run in isolated Equaxis JSON subprocesses.",
-      "Dependent nodes wait until their dependency nodes complete; independent nodes run concurrently (bounded by maxConcurrent).",
-      "Results are delivered automatically when the parent agent is idle. Use subagent_check to peek at progress, or subagent_wait to block until done."
-    ],
+    description:
+      "Declaratively schedule a DAG of subagents running in isolated Equaxis JSON subprocesses (each node takes name, prompt, and optional dependsOn). Dependent nodes wait for dependencies while independent nodes run concurrently up to maxConcurrent; results auto-deliver when parent is idle (use subagent_check to peek or subagent_wait to block).",
     parameters: Type.Object({
       nodes: Type.Array(Type.Object({
         name: Type.String({ description: "Stable node name referenced by dependsOn" }),
@@ -402,7 +396,6 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     label: "Spawn Subagent",
     defaultActive: false,
     description: "Spawn a single subagent in an isolated Equaxis JSON subprocess, optionally depending on other subagent ids.",
-    promptSnippet: "Spawn one subagent",
     parameters: Type.Object({
       id: Type.Optional(Type.String({ description: "Optional explicit subagent id" })),
       label: Type.Optional(Type.String({ description: "Human-readable label" })),
@@ -454,7 +447,6 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     label: "Wait for Subagents",
     defaultActive: false,
     description: "Wait for one or more subagents to settle and return their final statuses and results. Consumes buffered auto-delivery so results are not delivered twice.",
-    promptSnippet: "Wait for subagents to finish",
     parameters: Type.Object({
       ids: Type.Array(Type.String({ minLength: 1 }), { description: "Subagent ids to wait for" })
     }),
@@ -489,7 +481,6 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     label: "Cancel Subagents",
     defaultActive: false,
     description: "Cancel one or more queued, blocked, or running subagents.",
-    promptSnippet: "Cancel subagents",
     parameters: Type.Object({
       ids: Type.Array(Type.String({ minLength: 1 }), { description: "Subagent ids to cancel" }),
       reason: Type.Optional(Type.String({ description: "Optional cancel reason" }))
@@ -508,7 +499,6 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     label: "Send Subagent Message",
     defaultActive: false,
     description: "Deliver a message to another subagent's inbox (peer messaging).",
-    promptSnippet: "Message a subagent",
     parameters: Type.Object({
       to: Type.String({ minLength: 1, description: "Subagent id to message" }),
       message: Type.String({ minLength: 1, description: "Message body" })
@@ -527,7 +517,6 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     label: "Read Subagent Messages",
     defaultActive: false,
     description: "Read and drain messages queued for a subagent.",
-    promptSnippet: "Read a subagent's inbox",
     parameters: Type.Object({
       id: Type.String({ minLength: 1, description: "Subagent id whose inbox to read" })
     }),
@@ -545,7 +534,6 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     label: "Check Subagent",
     defaultActive: false,
     description: "Non-blocking check on a subagent's current status, attempts, and recent error. Use this to peek at progress without blocking on subagent_wait.",
-    promptSnippet: "Check subagent progress",
     parameters: Type.Object({
       id: Type.String({ minLength: 1, description: "Subagent id to check" })
     }),

@@ -410,8 +410,9 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     const basePsDef = createPowerShellToolDefinition(process.cwd(), {
       operations: createToolOperations({ shellUsed: "powershell" }) as PowerShellOperations
     });
+    const { promptSnippet: _psSnippet, promptGuidelines: _psGuidelines, ...psToolBase } = basePsDef;
     pi.registerTool({
-      ...basePsDef,
+      ...psToolBase,
       defaultActive: false,
       async execute(toolCallId, params, signal, onUpdate, ctx) {
         latestCtx = ctx;

@@ -119,12 +119,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
     label: "Wiki Search",
     defaultActive: false,
     description:
-      "Keyword-search the document index (markdown pages split at headings, [[wikilinks]] extracted): title matches outrank body matches. Rebuilds from the configured doc directories when the index is missing.",
-    promptSnippet: "Search project documentation",
-    promptGuidelines: [
-      "Use wiki_search before re-reading a doc file — page titles and snippets usually answer the question.",
-      "Use wiki_graph with a page title seed to follow [[wikilink]] relationships."
-    ],
+      "Keyword-search the document index before re-reading doc files (markdown pages split at headings with [[wikilinks]] extracted; title matches outrank body matches). Use wiki_graph with a page title seed to follow [[wikilink]] relationships.",
     parameters: Type.Object({
       query: Type.String({ minLength: 1, description: "Search query" }),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, default: 5 }))

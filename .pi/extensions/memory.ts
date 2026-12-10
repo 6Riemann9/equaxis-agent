@@ -298,11 +298,10 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     name: "memory",
     label: "Project Memory",
     description:
-      "Read and maintain persistent project memory files under MEMORY.md, notes/, and wiki/. Use notes for durable user preferences, workflow feedback, project architecture/decisions, and external references across sessions.",
+      "Read and maintain persistent project memory files under MEMORY.md, notes/, and wiki/. Keep notes focused with brief YAML frontmatter (name, description, type: user|feedback|project|reference) for durable user preferences, workflow feedback, project architecture/decisions, and external references across sessions, and maintain concise links in MEMORY.md.",
     promptSnippet: "Inspect or update persistent project memory files (MEMORY.md, notes/, wiki/)",
     promptGuidelines: [
-      "Treat memory as a hint about past sessions — verify cited files, symbols, and behavior against the live codebase.",
-      "Keep notes focused with brief YAML frontmatter (name, description, type: user|feedback|project|reference) and maintain concise links in MEMORY.md."
+      "Treat memory as a hint about past sessions — verify cited files, symbols, and behavior against live code."
     ],
     parameters: MEMORY_TOOL_PARAMETERS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {

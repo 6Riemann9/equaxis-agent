@@ -17,16 +17,10 @@ import { Firecrawl, type CrawlJob, type CrawlOptions } from "firecrawl";
 import { Type } from "typebox";
 import {
   CRAWL_PARAMETER_DESCRIPTIONS,
-  CRAWL_PROMPT_GUIDELINES,
-  CRAWL_PROMPT_SNIPPET,
   CRAWL_TOOL_DESCRIPTION,
   SCRAPE_PARAMETER_DESCRIPTIONS,
-  SCRAPE_PROMPT_GUIDELINES,
-  SCRAPE_PROMPT_SNIPPET,
   SCRAPE_TOOL_DESCRIPTION,
   SEARCH_PARAMETER_DESCRIPTIONS,
-  SEARCH_PROMPT_GUIDELINES,
-  SEARCH_PROMPT_SNIPPET,
   SEARCH_TOOL_DESCRIPTION,
 } from "./prompt.ts";
 
@@ -236,9 +230,7 @@ export default function firecrawlTools(pi: ExtensionAPI) {
     name: "search",
     label: "Search Web",
     defaultActive: false,
-    description: SEARCH_TOOL_DESCRIPTION,
-    promptSnippet: SEARCH_PROMPT_SNIPPET,
-    promptGuidelines: SEARCH_PROMPT_GUIDELINES,
+    description: `${SEARCH_TOOL_DESCRIPTION} Follow with scrape for one full page or crawl for multiple related pages.`,
     parameters: Type.Object({
       query: Type.String({
         description: SEARCH_PARAMETER_DESCRIPTIONS.query,
@@ -282,9 +274,7 @@ export default function firecrawlTools(pi: ExtensionAPI) {
     name: "crawl",
     label: "Crawl Website",
     defaultActive: false,
-    description: CRAWL_TOOL_DESCRIPTION,
-    promptSnippet: CRAWL_PROMPT_SNIPPET,
-    promptGuidelines: CRAWL_PROMPT_GUIDELINES,
+    description: `${CRAWL_TOOL_DESCRIPTION} Prefer scrape when only one known URL is needed; keep limits small to save credits.`,
     parameters: Type.Object({
       url: Type.String({ description: CRAWL_PARAMETER_DESCRIPTIONS.url }),
       limit: Type.Optional(
@@ -364,9 +354,7 @@ export default function firecrawlTools(pi: ExtensionAPI) {
     name: "scrape",
     label: "Scrape Page",
     defaultActive: false,
-    description: SCRAPE_TOOL_DESCRIPTION,
-    promptSnippet: SCRAPE_PROMPT_SNIPPET,
-    promptGuidelines: SCRAPE_PROMPT_GUIDELINES,
+    description: `${SCRAPE_TOOL_DESCRIPTION} Prefer scrape over bash/raw HTTP for single public URLs; use crawl for multiple pages.`,
     parameters: Type.Object({
       url: Type.String({ description: SCRAPE_PARAMETER_DESCRIPTIONS.url }),
       onlyMainContent: Type.Optional(

@@ -43,7 +43,6 @@ export default function astToolsExtension(pi: ExtensionAPI): void {
     label: "AST Inspect",
     defaultActive: false,
     description: "Inspect a TypeScript or JavaScript symbol, definition, and rename capability at a source position.",
-    promptSnippet: "Inspect a JavaScript or TypeScript symbol at a file position",
     parameters: Type.Object({ ...PositionFields, scope: ScopeField }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const init = await astService.tryEnsure();
@@ -63,12 +62,8 @@ export default function astToolsExtension(pi: ExtensionAPI): void {
     name: "ast_rename",
     label: "AST Rename",
     defaultActive: false,
-    description: "Preview or safely apply a TypeScript or JavaScript symbol rename. Applying requires fresh hash evidence from preview.",
-    promptSnippet: "Preview or apply a hash-checked AST symbol rename",
-    promptGuidelines: [
-      "Call ast_rename with apply=false first and use its expectedHash or expectedHashes for a later apply=true call.",
-      "The target must be a JavaScript or TypeScript file in the workspace. The default scope is file; pass scope=workspace only when cross-file references should be renamed."
-    ],
+    description:
+      "Preview or safely apply a TypeScript or JavaScript symbol rename (workspace JS/TS files). Call with apply=false first to obtain expectedHash/expectedHashes for apply=true; default scope is file (pass scope=workspace for cross-file renames).",
     parameters: Type.Object({
       ...PositionFields,
       newName: Type.String({ minLength: 1, description: "New JavaScript identifier" }),

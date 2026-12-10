@@ -130,12 +130,8 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
     name: "goal_status",
     label: "Goal Status",
     defaultActive: false,
-    description: "Show the durable active goal: objective, open gates, todo counts, quota spent, evidence count, completion state.",
-    promptSnippet: "Check the active goal",
-    promptGuidelines: [
-      "Use goal_status at the start of a long task to resume the durable objective instead of re-deriving it.",
-      "Open gates block completion; record evidence with /equaxis-goal evidence before satisfying them."
-    ],
+    description:
+      "Show and resume the durable active goal at the start of a long task: objective, open gates (blocked until satisfied; record evidence with /equaxis-goal evidence), todo counts, quota spent, evidence count, and completion state.",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params): Promise<AgentToolResult<{ enabled: boolean; status: GoalStatus | null }>> {
       if (!config.enabled) {

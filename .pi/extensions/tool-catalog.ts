@@ -198,11 +198,10 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     name: "tool_search",
     label: "Tool Search",
     description:
-      "Search and auto-activate deferred Equaxis & MCP tools on demand (including web_search, web_crawl, browser_action, swarm, subagent_*, companion_*, wiki_*, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, and MCP tools).",
+      "Search and auto-activate deferred Equaxis & MCP tools on demand (including web_search, web_crawl, browser_action, swarm, subagent_*, wiki_*, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, and MCP tools).",
     promptSnippet: "Find and activate deferred Equaxis/MCP tools by task or capability",
     promptGuidelines: [
-      "Specialty tools (web_search, web_crawl, browser_action, swarm, subagent_*, companion_*, wiki_*, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, MCP tools) start deferred to keep context slim; call tool_search to activate them before use.",
-      "Prefer the highest-scoring candidate, then call the newly activated tool on the next turn."
+      "Deferred specialty tools (web_search, web_crawl, browser_action, swarm, subagent_*, wiki_*, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, MCP) start hidden; call tool_search to activate them before use."
     ],
     parameters: ToolSearchSchema,
     async execute(_toolCallId, params) {

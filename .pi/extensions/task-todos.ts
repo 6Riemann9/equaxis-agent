@@ -279,12 +279,10 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     name: "todo_write",
     label: "Todo Write",
     description:
-      "Create or merge a concise 3-12 item task checklist (with optional blockedBy DAG). Skip for 1-2 step Q&A or trivial edits; invoke in parallel with business tools when tracking multi-step work.",
+      "Create or merge a concise 3-12 item task checklist (with optional owner and blockedBy dependency IDs). Skip for 1-2 step Q&A or trivial edits; invoke in parallel with business tools when tracking multi-step work.",
     promptSnippet: "Create or merge structured task checklist",
     promptGuidelines: [
-      "Skip todo_write for trivial 1-2 step questions or single edits.",
-      "For complex multi-step work, create 3-12 concise milestone items and call todo_write/task_update in parallel with other tools.",
-      "Keep at most one in_progress task per owner; provide blockedBy IDs for sequential dependencies."
+      "Skip todo_write for trivial 1-2 step work; for complex multi-step work, maintain 3-12 concise milestones (at most one in_progress per owner) in parallel with other tools."
     ],
     executionMode: "sequential",
     annotations: { readOnlyHint: false, idempotentHint: true },

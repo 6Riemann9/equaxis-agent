@@ -280,12 +280,7 @@ async function ensureSkillMcpServers(
     name: "skill_search",
     label: "Skill Search",
     defaultActive: false,
-    description: "Search procedural skills (SKILL.md) relevant to a task and return their rendered content.",
-    promptSnippet: "Find skills matching a task",
-    promptGuidelines: [
-      "Use skill_search when a task matches a known procedure or a skill name/trigger.",
-      "Inspect the returned skill body before following any steps inside it."
-    ],
+    description: "Search procedural skills (SKILL.md) matching a task or skill name/trigger and inspect their returned body before following steps inside.",
     parameters: Type.Object({
       query: Type.String({ minLength: 1, description: "Task or capability to search for" }),
       maxTokens: Type.Optional(Type.Integer({ minimum: 100, maximum: 100000, default: 3000 }))

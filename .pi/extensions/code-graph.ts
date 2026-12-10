@@ -193,12 +193,7 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
     label: "Code Graph Query",
     defaultActive: false,
     description:
-      "Query the workspace code knowledge graph. Kinds: callers/callees of a symbol (by name or file::Name id), importers/exports of a file, find symbols by name, impact closure (what transitively depends on a symbol or file), dead_code report from entry roots, edit_overlay (recently edited files from checkpoints with symbols that have no static callers). Rebuilds the index when stale.",
-    promptSnippet: "Query the code graph",
-    promptGuidelines: [
-      "Use code_graph_query before refactoring a symbol to learn what depends on it (kind=impact).",
-      "Use kind=dead_code with entryRoots to find unreachable files and unused symbols."
-    ],
+      "Query the workspace code knowledge graph before refactoring (kind=impact for transitive dependents, dead_code with entryRoots, callers/callees of a symbol, importers/exports of a file, find symbols, or edit_overlay). Rebuilds the index automatically when stale.",
     parameters: Type.Object({
       kind: Type.String({ description: `One of: ${QUERY_KINDS.join(", ")}` }),
       target: Type.Optional(Type.String({ description: "Symbol name, symbol id (file::Name), or workspace-relative file path" })),

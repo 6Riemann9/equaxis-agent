@@ -12,7 +12,8 @@ import {
   buildEquaxisSystemPrompt,
   compactColdStartSkillsSection,
   resolvePromptToolNames,
-  stripPiBranding
+  stripPiBranding,
+  truncateAtWordBoundary
 } from "../src/harness/system-prompt.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -63,6 +64,10 @@ test("buildEquaxisSystemPrompt strips upstream Pi branding and keeps KV prefix b
 
   // Include Equaxis self-introduction guidance & controls
   assert.ok(first.includes("introduce yourself naturally and concisely as Equaxis"));
+  assert.ok(first.includes("<equaxis_controls>"));
+  assert.ok(first.includes("respond in the user's language"));
+  assert.ok(first.includes("never claim a test, build, or command passed unless you actually executed it"));
+  assert.ok(first.includes("never fabricate or guess file paths, symbols"));
   assert.ok(first.endsWith(EQUAXIS_IDENTITY_AND_CONTROLS));
 });
 
@@ -72,7 +77,7 @@ test("buildEquaxisSystemPrompt with includeControls=false strips Pi branding wit
 
   assert.ok(sanitizedOnly.startsWith("You are Equaxis, an expert coding assistant."));
   assert.doesNotMatch(sanitizedOnly, /\bpi\b/i);
-  assert.ok(!sanitizedOnly.includes("## Equaxis Identity & Operating Controls"));
+  assert.ok(!sanitizedOnly.includes("<equaxis_controls>"));
 
   const customPrompt = "You are a specialized verifier.\n\n\nFollow project checks strictly.\n";
   assert.equal(stripPiBranding(customPrompt), customPrompt);
@@ -139,7 +144,7 @@ test("reliability-harness before_agent_start rewrites upstream Pi system prompt 
   assert.ok(activeRes.systemPrompt.startsWith("You are Equaxis, an expert coding assistant."));
   assert.doesNotMatch(activeRes.systemPrompt, /\bpi\b/i);
   assert.ok(!activeRes.systemPrompt.includes("Reliability Harness"));
-  assert.ok(activeRes.systemPrompt.includes("## Equaxis Identity & Operating Controls"));
+  assert.ok(activeRes.systemPrompt.includes("<equaxis_controls>"));
 
   // Switch harness mode to off: still strips upstream Pi branding, omits controls block,
   // and returns undefined when custom systemPrompt already contains no Pi branding.
@@ -151,7 +156,7 @@ test("reliability-harness before_agent_start rewrites upstream Pi system prompt 
   assert.ok(offRes?.systemPrompt);
   assert.ok(offRes.systemPrompt.startsWith("You are Equaxis, an expert coding assistant."));
   assert.doesNotMatch(offRes.systemPrompt, /\bpi\b/i);
-  assert.ok(!offRes.systemPrompt.includes("## Equaxis Identity & Operating Controls"));
+  assert.ok(!offRes.systemPrompt.includes("<equaxis_controls>"));
 
   const cleanCustomRes = await beforeStart(
     { type: "before_agent_start", messageType: "user", prompt: "hi", systemPrompt: "You are a custom assistant." },
@@ -235,4 +240,44 @@ test("BUG-016: compactColdStartSkillsSection caps cold-start global skills while
 
   const fullPrompt = compactColdStartSkillsSection(upstream, { globalSkillsPolicy: "full" });
   assert.equal(fullPrompt, upstream);
+});
+
+test("Issue #211: tool_search rules deduplicate inside <equaxis_controls> and skills truncate at word boundaries", () => {
+  assert.equal(
+    truncateAtWordBoundary("Review the changes since Standards specification debugging workflow", 36),
+    "Review the changes since..."
+  );
+  assert.equal(truncateAtWordBoundary("Short text", 36), "Short text");
+
+  const dupCatalogPrompt = `${buildFixtureUpstreamPrompt().replace(
+    "- bash: Execute commands",
+    "- bash: Execute commands\n- tool_search: Find deferred tools"
+  )}\n<rules>\n- Deferred specialty tools (web_search, browser_action) start hidden; call tool_search to activate them before use.\n</rules>`;
+  const out = buildEquaxisSystemPrompt(dupCatalogPrompt, { includeControls: true });
+  assert.equal(out.includes(EQUAXIS_TOOL_CONTROL_LINES.tool_search), false);
+  assert.equal(out.includes("</equaxis_controls>"), true);
+
+  const skillSample = [
+    "<skills>",
+    "<available_skills>",
+    ...Array.from({ length: 10 }, (_, idx) =>
+      [
+        "  <skill>",
+        `    <name>skill-${idx}</name>`,
+        "    <description>Review the changes since Standards debugging workflow across modules</description>",
+        `    <location>C:/Users/demo/.agents/skills/skill-${idx}/SKILL.md</location>`,
+        "  </skill>"
+      ].join("\n")
+    ),
+    "</available_skills>",
+    "</skills>"
+  ].join("\n");
+  const compacted = compactColdStartSkillsSection(skillSample, {
+    cwd: "/workspace/other",
+    maxGlobalSkills: 2,
+    maxGlobalSkillsChars: 2000,
+    maxGlobalSkillDescChars: 36
+  });
+  assert.doesNotMatch(compacted, /\bStand\.\.\./);
+  assert.match(compacted, /<description>Review the changes since\.\.\.<\/description>/);
 });
