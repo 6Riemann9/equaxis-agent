@@ -95,8 +95,14 @@ test("7 大中文分组元数据完备且 compaction.* 归属已修正为 equaxi
   assert.ok(models.keys.some((k) => k.key === "plan.planner.model" && (k.file ?? models.file) === "equaxis"));
 
   const gov = CONFIG_SECTIONS.find((s) => s.id === "governance");
+  assert.ok(gov.keys.some((k) => k.key === "desktop.defaultPermissionMode"));
   assert.ok(gov.keys.some((k) => k.key === "reliability.approval.externalEditRoots"));
+  assert.ok(gov.keys.some((k) => k.key === "reliability.limits.maxRepairAttemptsPerError"));
+  assert.ok(gov.keys.some((k) => k.key === "reliability.limits.maxRepeatedCalls"));
+  assert.ok(gov.keys.some((k) => k.key === "reliability.toolRouting.maxCandidates"));
   assert.ok(gov.keys.some((k) => k.key === "sandbox.fallbackAllowed"));
+  const app = CONFIG_SECTIONS.find((s) => s.id === "appearance");
+  assert.equal(app.keys.some((k) => k.key === "desktop.defaultPermissionMode"), false);
 
   const mem = CONFIG_SECTIONS.find((s) => s.id === "memory");
   assert.ok(mem.keys.some((k) => k.key === "memory.sideQuery.enabled"));
@@ -104,6 +110,8 @@ test("7 大中文分组元数据完备且 compaction.* 归属已修正为 equaxi
   assert.ok(mem.keys.some((k) => k.key === "wiki.enabled"));
 
   const mon = CONFIG_SECTIONS.find((s) => s.id === "monitoring");
+  assert.ok(mon.keys.some((k) => k.key === "compaction.contextHygiene.spillByteLimit"));
+  assert.ok(mon.keys.some((k) => k.key === "compaction.contextHygiene.spillLineLimit"));
   const compactionKeys = mon.keys.filter((k) => k.key.startsWith("compaction."));
   assert.ok(compactionKeys.length >= 3);
   for (const ck of compactionKeys) {

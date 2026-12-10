@@ -420,4 +420,30 @@ test("supports custom absolute memory.rootDir, desktop config, and repo equaxis.
   }
   assert.equal("desktop" in repoSchema.properties, true);
   assert.deepEqual(repoSchema.properties.memory.properties.backend.enum, ["file", "unconfigured"]);
+
+  // compaction.contextHygiene 局部覆写深度合并与合法性校验
+  const customRoot = workspace(t);
+  fs.writeFileSync(path.join(customRoot, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    compaction: { enabled: true, strategy: "snapcompact", contextHygiene: { spillByteLimit: 16384 } }
+  }));
+  const mergedHygiene = loadEquaxisConfig(customRoot);
+  assert.deepEqual(mergedHygiene.compaction.contextHygiene, {
+    spillByteLimit: 16384,
+    spillLineLimit: 300,
+    headLines: 60,
+    tailLines: 40
+  });
+
+  fs.writeFileSync(path.join(customRoot, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    compaction: { enabled: true, strategy: "snapcompact", contextHygiene: { spillByteLimit: 100 } }
+  }));
+  assert.throws(() => loadEquaxisConfig(customRoot), /compaction\.contextHygiene\.spillByteLimit/);
+
+  fs.writeFileSync(path.join(customRoot, ".pi", "equaxis.json"), JSON.stringify({
+    schemaVersion: 1,
+    compaction: { enabled: true, strategy: "snapcompact", contextHygiene: { extraFlag: true } }
+  }));
+  assert.throws(() => loadEquaxisConfig(customRoot), /unknown key/);
 });

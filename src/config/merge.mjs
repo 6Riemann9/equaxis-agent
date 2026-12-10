@@ -156,6 +156,7 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
     ["memory", "governance"], ["memory", "dream"], ["memory", "segmentation"],
     ["goalState", "defaultQuota"], ["goalState", "autoWake"],
     ["subagents", "budgets"], ["subagents", "persistence"], ["subagents", "isolation"], ["subagents", "evidence"],
+    ["compaction", "contextHygiene"],
     ["observability", "otlp"],
     ["sandbox", "network"], ["sandbox", "escalation"], ["sandbox", "windows"], ["sandbox", "container"], ["sandbox", "ssh"]
   ];
@@ -277,7 +278,14 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
       evidence: { ...base.subagents.evidence, ...(normalizedCustom.subagents?.evidence ?? {}) }
     },
     intentGate: { ...base.intentGate, ...(normalizedCustom.intentGate ?? {}) },
-    compaction: { ...base.compaction, ...(normalizedCustom.compaction ?? {}) },
+    compaction: {
+      ...base.compaction,
+      ...(normalizedCustom.compaction ?? {}),
+      contextHygiene: {
+        ...(base.compaction?.contextHygiene ?? { spillByteLimit: 32768, spillLineLimit: 300, headLines: 60, tailLines: 40 }),
+        ...(normalizedCustom.compaction?.contextHygiene ?? {})
+      }
+    },
     sandbox: {
       ...base.sandbox,
       ...(normalizedCustom.sandbox ?? {}),

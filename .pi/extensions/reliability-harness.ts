@@ -106,7 +106,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
       return branded !== rawSystemPrompt ? { systemPrompt: branded } : undefined;
     }
     const planMessage = buildPlanModeMessage(activePerm, promptText);
-    return { systemPrompt: buildEquaxisSystemPrompt(rawSystemPrompt, { includeControls: true }), ...(planMessage ? { message: planMessage } : {}) };
+    return { systemPrompt: buildEquaxisSystemPrompt(rawSystemPrompt, { includeControls: true, cwd: services.paths.workspace, maxContextTokens: services.config.skills?.maxContextTokens }), ...(planMessage ? { message: planMessage } : {}) };
   });
 
   pi.on("model_select", async (event) => {

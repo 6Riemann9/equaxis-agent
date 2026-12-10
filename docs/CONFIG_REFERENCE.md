@@ -43,8 +43,8 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 |---|---|---|---|
 | `desktop.home` | string | `""` | Restart/reload required · 为 Equaxis Desktop 指定独立的本地数据根目录覆盖路径；留空时使用默认 ~/.equaxis。 |
 | `desktop.instructions` | string | `""` | — |
-| `desktop.defaultPermissionMode` | string | `""` | 同步配置桌面端新建线程时采用的默认权限模式。 |
-| `desktop.worktreeLocation` | string | `"project-local"` | 决定 Desktop 与隔离工作流创建 Git Worktree 时的默认父目录策略。 |
+| `desktop.defaultPermissionMode` | enum: `""` \| `"default"` \| `"acceptEdits"` \| `"plan"` \| `"auto"` \| `"dontAsk"` \| `"bypass"` \| `"zen"` | `""` | 同步配置桌面端新建线程时采用的默认权限模式。 |
+| `desktop.worktreeLocation` | enum: `"project-local"` \| `"global-root"` | `"project-local"` | 决定 Desktop 与隔离工作流创建 Git Worktree 时的默认父目录策略。 |
 | `desktop.env` | object | `{}` | — |
 
 ### `providers`
@@ -112,10 +112,10 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `reliability.approval.timeoutMs` | integer | `120000` | 审批对话框等待响应的超时时间（0 至 86,400,000 ms），0 表示不限时。 |
 | `reliability.limits.maxToolCallsPerTurn` | integer (min 1, max 1000) | `30` | Required · 限制单轮对话最多执行的工具次数 (1..1000)，防止死循环。 |
 | `reliability.limits.maxHighRiskCallsPerTurn` | integer (min 0, max 100) | `3` | Required · 单轮高危工具次数超过阈值后将强制转为审批或拦截 (0..100)。 |
-| `reliability.limits.maxRepairAttemptsPerError` | integer (min 0, max 10) | `2` | Required |
-| `reliability.limits.maxRepeatedCalls` | integer (min 1, max 50) | `3` | Required |
+| `reliability.limits.maxRepairAttemptsPerError` | integer (min 0, max 10) | `2` | Required · 连续遇到同一错误签名时的最多修复尝试次数 (0..10)，超限触发保护中断。 |
+| `reliability.limits.maxRepeatedCalls` | integer (min 1, max 50) | `3` | Required · 同一工具与参数签名连续重复调用的上限 (1..50)，防止模型死循环。 |
 | `reliability.toolRouting.enabled` | boolean | `true` | Required · 启用工具候选安全与能力匹配度排序路由策略。 |
-| `reliability.toolRouting.maxCandidates` | integer (min 1, max 50) | `5` | Required |
+| `reliability.toolRouting.maxCandidates` | integer (min 1, max 50) | `5` | Required · tool_search 在未显式传入 limit 时的默认最大返回候选数量 (1..50)。 |
 | `reliability.costBrake.enabled` | boolean | `true` | Required · 单会话累计花费达到预算上限时自动刹车，防止异常循环烧费。 |
 | `reliability.costBrake.maxSessionCostUsd` | number (min 0.01) | `2` | Required · 会话估算开销超过该美元限额（>= 0.01）后停止继续调度工具。 |
 | `reliability.costBrake.warnAtFraction` | number (min 0.1, max 1) | `0.8` | Required · 花费达到单会话预算该比例（如 0.8 即 80%）时提前发出成本提醒。 |
@@ -254,6 +254,10 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `compaction.keepRecentTokens` | integer (min 0) | `20000` | 压缩时完整保留近期交互消息的 Token 预算。 |
 | `compaction.midTurnEnabled` | boolean | `true` | 防止单轮连续大量读文件或终端输出导致中途直接溢窗。 |
 | `compaction.autoContinue` | boolean | `true` | 压缩完成后配合 Todos 任务图无缝自动继续执行。 |
+| `compaction.contextHygiene.spillByteLimit` | integer (min 4096, max 524288) | `32768` | 非结构化工具输出超过该字节数 (4096..524288) 后转储为磁盘日志并用头尾预览替换（检查类工具放宽 2x）。 |
+| `compaction.contextHygiene.spillLineLimit` | integer (min 50, max 5000) | `300` | 非结构化工具输出超过该行数 (50..5000) 后触发头尾预览与磁盘转储（检查类工具放宽 3x）。 |
+| `compaction.contextHygiene.headLines` | integer (min 10, max 500) | `60` | — |
+| `compaction.contextHygiene.tailLines` | integer (min 10, max 500) | `40` | — |
 
 ### `protocols`
 

@@ -280,4 +280,28 @@ test("Issue #211: tool_search rules deduplicate inside <equaxis_controls> and sk
   });
   assert.doesNotMatch(compacted, /\bStand\.\.\./);
   assert.match(compacted, /<description>Review the changes since\.\.\.<\/description>/);
+  // omitted_global_skills 必须完整保留被省略 Skill 名称列表并按字典序稳定排列
+  const omittedLine = compacted.match(/<omitted_global_skills[^>]*>([\s\S]*?)<\/omitted_global_skills>/)?.[1] ?? "";
+  for (let idx = 2; idx < 10; idx += 1) {
+    assert.equal(omittedLine.includes(`skill-${idx}`), true, `omitted index should include skill-${idx}`);
+  }
+  assert.equal(omittedLine.includes("skill-0"), false);
+
+  // maxContextTokens 联动冷启动全局 Skill 预算，且相同输入下字节级完全稳定
+  const smallBudget = compactColdStartSkillsSection(skillSample, {
+    cwd: "/workspace/other",
+    maxContextTokens: 1200
+  });
+  const smallBudgetAgain = compactColdStartSkillsSection(skillSample, {
+    cwd: "/workspace/other",
+    maxContextTokens: 1200
+  });
+  assert.equal(smallBudget, smallBudgetAgain);
+  assert.equal((smallBudget.match(/<skill>/g) ?? []).length, 4);
+
+  const largeBudget = compactColdStartSkillsSection(skillSample, {
+    cwd: "/workspace/other",
+    maxContextTokens: 4200
+  });
+  assert.equal((largeBudget.match(/<skill>/g) ?? []).length, 10);
 });

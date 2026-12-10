@@ -26,3 +26,14 @@ test("builds compact skill manifests instead of loading full skill bodies", () =
   assert.ok(manifest[0].estimatedTokens < estimateTokens("x".repeat(500)));
 });
 
+test("estimateTokens preserves ASCII ceil(len/4) and weights CJK characters", () => {
+  assert.equal(estimateTokens(""), 0);
+  assert.equal(estimateTokens("abcdefgh"), 2);
+  assert.equal(estimateTokens("hello world!"), 3);
+  // 10 个中文汉字按 ~1.5 tokens/字计，应显著高于旧 len/4=3
+  const zhOnly = "中文Token预算测试";
+  assert.ok(estimateTokens(zhOnly) > Math.ceil(zhOnly.length / 4));
+  assert.equal(estimateTokens("中"), 2);
+  assert.equal(estimateTokens("你好世界"), 6);
+});
+

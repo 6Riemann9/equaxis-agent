@@ -88,21 +88,6 @@ export const CONFIG_SECTIONS = [
         ["worktree", "git", "location", "工作树", "隔离目录"], {
           options: ["project-local", "global-root"],
           optionLabels: { "project-local": "项目内 .equaxis/worktrees", "global-root": "全局用户根目录集中托管" }
-        }),
-      field("desktop.defaultPermissionMode", "桌面端默认权限档位", "enum",
-        "同步配置桌面端新建线程时采用的默认权限模式。",
-        ["permission", "mode", "desktop", "权限", "档位"], {
-          options: ["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass", "zen"],
-          optionLabels: {
-            "": "跟随工作区或会话默认",
-            default: "标准确认（高危操作需人工确认）",
-            acceptEdits: "自动放行编辑（仅保留高危命令确认）",
-            plan: "只读规划模式（Plan Mode）",
-            auto: "智能自动治理",
-            dontAsk: "非高危静默放行",
-            bypass: "跳过沙箱内审批（慎用）",
-            zen: "Zen 全放行（无视所有风险与限制，高危）"
-          }
         })
     ]
   },
@@ -196,6 +181,21 @@ export const CONFIG_SECTIONS = [
     order: 3,
     file: "equaxis",
     keys: [
+      field("desktop.defaultPermissionMode", "桌面端默认权限档位", "enum",
+        "同步配置桌面端新建线程时采用的默认权限模式。",
+        ["permission", "mode", "desktop", "governance", "权限", "档位"], {
+          options: ["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass", "zen"],
+          optionLabels: {
+            "": "跟随工作区或会话默认",
+            default: "标准确认（高危操作需人工确认）",
+            acceptEdits: "自动放行编辑（仅保留高危命令确认）",
+            plan: "只读规划模式（Plan Mode）",
+            auto: "智能自动治理",
+            dontAsk: "非高危静默放行",
+            bypass: "跳过沙箱内审批（慎用）",
+            zen: "Zen 全放行（无视所有风险与限制，高危）"
+          }
+        }),
       field("reliability.mode", "可靠性策略模式", "enum",
         "enforce 严格执行路径保护与高危审批；audit 仅记录轨迹不拦截；off 关闭护栏。",
         ["reliability", "mode", "enforce", "audit", "策略", "安全模式"], {
@@ -271,9 +271,18 @@ export const CONFIG_SECTIONS = [
       field("reliability.limits.maxHighRiskCallsPerTurn", "单轮最大高危调用数", "number",
         "单轮高危工具次数超过阈值后将强制转为审批或拦截 (0..100)。",
         ["limits", "highRisk", "高危上限"], { min: 0, max: 100, step: 1 }),
+      field("reliability.limits.maxRepairAttemptsPerError", "同类错误最大自修复次数", "number",
+        "连续遇到同一错误签名时的最多修复尝试次数 (0..10)，超限触发保护中断。",
+        ["limits", "repair", "retry", "自修复", "错误重试"], { min: 0, max: 10, step: 1 }),
+      field("reliability.limits.maxRepeatedCalls", "连续重复调用拦截阈值", "number",
+        "同一工具与参数签名连续重复调用的上限 (1..50)，防止模型死循环。",
+        ["limits", "repeated", "loop", "重复调用", "死循环"], { min: 1, max: 50, step: 1 }),
       field("reliability.toolRouting.enabled", "智能工具路由排序", "boolean",
         "启用工具候选安全与能力匹配度排序路由策略。",
         ["toolRouting", "routing", "工具路由"]),
+      field("reliability.toolRouting.maxCandidates", "工具检索默认返回候选数", "number",
+        "tool_search 在未显式传入 limit 时的默认最大返回候选数量 (1..50)。",
+        ["toolRouting", "maxCandidates", "tool_search", "工具候选"], { min: 1, max: 50, step: 1 }),
       field("reliability.commandAllowlist.enabled", "启用只读命令白名单", "boolean",
         "开启后 ls、cat、git status 等纯只读命令视为低风险直接放行。",
         ["allowlist", "bash", "命令白名单"]),
@@ -613,6 +622,12 @@ export const CONFIG_SECTIONS = [
       field("compaction.autoContinue", "压缩后自动续行任务", "boolean",
         "压缩完成后配合 Todos 任务图无缝自动继续执行。",
         ["autoContinue", "compaction", "自动继续"], { file: "equaxis" }),
+      field("compaction.contextHygiene.spillByteLimit", "工具输出溢写字节阈值", "number",
+        "非结构化工具输出超过该字节数 (4096..524288) 后转储为磁盘日志并用头尾预览替换（检查类工具放宽 2x）。",
+        ["contextHygiene", "spillByteLimit", "compaction", "溢写字节", "转储"], { file: "equaxis", min: 4096, max: 524288, step: 4096 }),
+      field("compaction.contextHygiene.spillLineLimit", "工具输出溢写行数阈值", "number",
+        "非结构化工具输出超过该行数 (50..5000) 后触发头尾预览与磁盘转储（检查类工具放宽 3x）。",
+        ["contextHygiene", "spillLineLimit", "compaction", "溢写行数", "转储"], { file: "equaxis", min: 50, max: 5000, step: 50 }),
       field("observability.enabled", "启用统一可观测总线", "boolean",
         "开启结构化运行事件采集、脱敏与指标聚合（驱动 /dashboard 与 OTel）。",
         ["observability", "telemetry", "可观测", "遥测"], { hotReload: false }),

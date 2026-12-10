@@ -435,6 +435,37 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     if (!["snapcompact", "context-full", "handoff", "shake", "off"].includes(config.compaction.strategy)) {
       throw configError(configPath, "compaction.strategy", "must be snapcompact, context-full, handoff, shake, or off");
     }
+    if (config.compaction.contextHygiene !== undefined) {
+      const chCfg = config.compaction.contextHygiene;
+      assertRecord(chCfg, configPath, "compaction.contextHygiene");
+      for (const key of Object.keys(chCfg)) {
+        if (!["spillByteLimit", "spillLineLimit", "headLines", "tailLines"].includes(key)) {
+          throw configError(
+            configPath,
+            `compaction.contextHygiene.${key}`,
+            "unknown key (known: headLines, spillByteLimit, spillLineLimit, tailLines)"
+          );
+        }
+      }
+      if (chCfg.spillByteLimit !== undefined) {
+        assertInteger(chCfg.spillByteLimit, configPath, "compaction.contextHygiene.spillByteLimit", 4096, 524288);
+      }
+      if (chCfg.spillLineLimit !== undefined) {
+        assertInteger(chCfg.spillLineLimit, configPath, "compaction.contextHygiene.spillLineLimit", 50, 5000);
+      }
+      if (chCfg.headLines !== undefined) {
+        assertInteger(chCfg.headLines, configPath, "compaction.contextHygiene.headLines", 10, 500);
+      }
+      if (chCfg.tailLines !== undefined) {
+        assertInteger(chCfg.tailLines, configPath, "compaction.contextHygiene.tailLines", 10, 500);
+      }
+      if (!Object.isFrozen(chCfg)) {
+        if (chCfg.spillByteLimit === undefined) chCfg.spillByteLimit = 32768;
+        if (chCfg.spillLineLimit === undefined) chCfg.spillLineLimit = 300;
+        if (chCfg.headLines === undefined) chCfg.headLines = 60;
+        if (chCfg.tailLines === undefined) chCfg.tailLines = 40;
+      }
+    }
   }
 
   if (config.intentGate !== undefined) {

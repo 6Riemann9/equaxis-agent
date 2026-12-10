@@ -480,6 +480,30 @@ test("context-hygiene: 超大 tool_result 自动转储与头尾预览，session_
   });
   assert.ok(byteSpill.content[0].text.length < widePayload.length);
   assert.ok(fs.existsSync(path.join(cwd, ".pi", "runtime", "tool-outputs", "call_bytes.log")));
+  assert.match(byteSpill.content[0].text, /read\(\{[\s\S]*offset:\s*1[\s\S]*limit:\s*200/);
+
+  // 4.1) read 工具溢写额外提示针对原文件传 offset/limit；settings_panel / web_crawl 享受 2x 字节与 3x 行数宽限
+  const readSpill = await pi.emit("tool_result", {
+    type: "tool_result",
+    toolCallId: "call_read_big",
+    toolName: "read",
+    content: [{ type: "text", text: fullLogText }],
+    isError: false
+  });
+  assert.match(readSpill.content[0].text, /read\(\{[\s\S]*offset:\s*61[\s\S]*limit:\s*200/);
+  assert.match(readSpill.content[0].text, /对原文件传入 offset 与 limit/);
+
+  const midInspectPayload = Array.from({ length: SPILL_LINE_LIMIT + 150 }, (_, i) => `ROW_${i + 1}`).join("\n");
+  for (const inspectTool of ["settings_panel", "web_crawl", "web_search"]) {
+    const res = await pi.emit("tool_result", {
+      type: "tool_result",
+      toolCallId: `inspect_${inspectTool}`,
+      toolName: inspectTool,
+      content: [{ type: "text", text: midInspectPayload }],
+      isError: false
+    });
+    assert.equal(res.details?.contextHygieneSpilled, undefined, `${inspectTool} 在 900 行/64KB 内不应溢写`);
+  }
 
   // 5) session_before_compact 自动裁剪 6 轮前巨型工具输出，保留近 6 轮输出完整，且不改写源消息引用
   const giantOld = Array.from({ length: 400 }, (_, i) => `OLD_ROW_${i}`).join("\n");
@@ -529,4 +553,40 @@ test("context-hygiene: 超大 tool_result 自动转储与头尾预览，session_
 
   // 直接调用辅助函数检查无匹配时不报错
   assert.deepEqual(pruneOldCompactionOutputs(undefined), { prunedCount: 0 });
+});
+
+test("context-hygiene 读取工作区 compaction.contextHygiene 自定义阈值", async (t) => {
+  const customCwd = makeTempWorkspace("hygiene-cfg-");
+  t.after(() => fs.rmSync(customCwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  fs.mkdirSync(path.join(customCwd, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(customCwd, ".pi", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      compaction: {
+        enabled: true,
+        strategy: "snapcompact",
+        contextHygiene: {
+          spillByteLimit: 8192,
+          spillLineLimit: 120,
+          headLines: 20,
+          tailLines: 15
+        }
+      }
+    }),
+    "utf8"
+  );
+
+  const customPi = createMockPi(customCwd);
+  contextHygieneExtension(customPi);
+  const customLines = Array.from({ length: 140 }, (_, i) => `CUSTOM_LINE_${i + 1}`).join("\n");
+  const res = await customPi.emit("tool_result", {
+    type: "tool_result",
+    toolCallId: "custom_cfg_call",
+    toolName: "bash",
+    content: [{ type: "text", text: customLines }],
+    isError: false
+  });
+  assert.equal(res.details?.contextHygieneSpilled, true);
+  assert.match(res.content[0].text, /read\(\{[\s\S]*offset:\s*21[\s\S]*limit:\s*200/);
 });

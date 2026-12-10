@@ -4,11 +4,15 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 
-export const SPILL_BYTE_LIMIT = 16 * 1024;
+export const SPILL_BYTE_LIMIT = 32 * 1024;
 export const SPILL_LINE_LIMIT = 300;
 export const HEAD_LINES = 60;
 export const TAIL_LINES = 40;
 export const COMPACT_KEEP_RECENT_TURNS = 6;
+
+const INSPECTION_TOOLS = new Set(["settings_panel", "web_crawl", "web_search"]);
+const INSPECTION_BYTE_MULTIPLIER = 2;
+const INSPECTION_LINE_MULTIPLIER = 3;
 
 const MAX_PREVIEW_LINE_CHARS = 512;
 const COMPACT_PRUNED_HEAD_LINES = 20;
@@ -54,7 +58,8 @@ function buildSpilledPreview(
   absPath: string,
   relPath: string,
   headCount: number,
-  tailCount: number
+  tailCount: number,
+  toolName?: string
 ): { preview: string; totalBytes: number; totalLines: number } {
   const totalBytes = Buffer.byteLength(text, "utf8");
   const lines = text.split(/\r?\n/);
@@ -76,9 +81,15 @@ function buildSpilledPreview(
     omittedLines = Math.max(0, totalLines - splitHead - splitTail);
   }
 
+  const nextOffset = omittedLines > 0 ? headLines.length + 1 : 1;
+  const readContinuationHint =
+    `[提示：如需查阅省略的中间内容，请使用 read({ path: "${absPath}", offset: ${nextOffset}, limit: 200 }) 分段读取。]` +
+    (toolName === "read"
+      ? " 若目标为工作区源码文件，建议直接对原文件传入 offset 与 limit 参数分段读取。"
+      : "");
   const notice =
     `${HYGIENE_MARKER} 工具输出超限（共 ${totalLines} 行 / ${totalBytes} 字节，已省略中间 ${omittedLines} 行），完整原文已转储至:\n` +
-    `完整路径: ${absPath}\n相对路径: ${relPath}`;
+    `完整路径: ${absPath}\n相对路径: ${relPath}\n${readContinuationHint}`;
 
   const sections = [headLines.join("\n"), notice];
   if (tailLines.length > 0) {
@@ -209,6 +220,32 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
     return next ?? services.cwd;
   }
 
+  function resolveHygieneLimits(cwd: string, toolName?: string) {
+    if (cwd && path.resolve(cwd) !== services.cwd) {
+      services.configure(cwd);
+    }
+    const ch = (services.config as { compaction?: { contextHygiene?: Record<string, unknown> } })?.compaction?.contextHygiene;
+    const baseByteLimit =
+      typeof ch?.spillByteLimit === "number" && Number.isInteger(ch.spillByteLimit)
+        ? ch.spillByteLimit
+        : SPILL_BYTE_LIMIT;
+    const baseLineLimit =
+      typeof ch?.spillLineLimit === "number" && Number.isInteger(ch.spillLineLimit)
+        ? ch.spillLineLimit
+        : SPILL_LINE_LIMIT;
+    const headLines =
+      typeof ch?.headLines === "number" && Number.isInteger(ch.headLines) ? ch.headLines : HEAD_LINES;
+    const tailLines =
+      typeof ch?.tailLines === "number" && Number.isInteger(ch.tailLines) ? ch.tailLines : TAIL_LINES;
+    const isInspectionTool = typeof toolName === "string" && INSPECTION_TOOLS.has(toolName);
+    return {
+      effectiveByteLimit: isInspectionTool ? baseByteLimit * INSPECTION_BYTE_MULTIPLIER : baseByteLimit,
+      effectiveLineLimit: isInspectionTool ? baseLineLimit * INSPECTION_LINE_MULTIPLIER : baseLineLimit,
+      headLines,
+      tailLines
+    };
+  }
+
   pi.on("tool_result", async (event, ctx) => {
     if (event.structuredContent !== undefined) return;
     if ((event.details as any)?.contextHygieneSpilled) return;
@@ -217,11 +254,15 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
     if (!extracted) return;
     if (extracted.text.includes(`${HYGIENE_MARKER} 工具输出超限`)) return;
 
+    const cwd = resolveCwd(ctx);
+    const { effectiveByteLimit, effectiveLineLimit, headLines, tailLines } = resolveHygieneLimits(
+      cwd,
+      event.toolName
+    );
     const totalBytes = Buffer.byteLength(extracted.text, "utf8");
     const lines = extracted.text.split(/\r?\n/);
-    if (totalBytes <= SPILL_BYTE_LIMIT && lines.length <= SPILL_LINE_LIMIT) return;
+    if (totalBytes <= effectiveByteLimit && lines.length <= effectiveLineLimit) return;
 
-    const cwd = resolveCwd(ctx);
     const safeId = sanitizeToolCallId(event.toolCallId);
     const outDir = path.join(cwd, ".pi", "runtime", "tool-outputs");
     fs.mkdirSync(outDir, { recursive: true });
@@ -229,7 +270,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
     const relPath = `.pi/runtime/tool-outputs/${safeId}.log`;
     fs.writeFileSync(absPath, extracted.text, "utf8");
 
-    const { preview } = buildSpilledPreview(extracted.text, absPath, relPath, HEAD_LINES, TAIL_LINES);
+    const { preview } = buildSpilledPreview(extracted.text, absPath, relPath, headLines, tailLines, event.toolName);
     if (context) {
       services.trace.record(context, "tool_output_spilled", {
         toolName: event.toolName,

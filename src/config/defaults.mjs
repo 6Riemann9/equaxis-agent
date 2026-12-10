@@ -133,7 +133,13 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     reserveTokens: 16384,
     keepRecentTokens: 20000,
     midTurnEnabled: true,
-    autoContinue: true
+    autoContinue: true,
+    contextHygiene: {
+      spillByteLimit: 32768,
+      spillLineLimit: 300,
+      headLines: 60,
+      tailLines: 40
+    }
   },
   skills: {
     enabled: true,

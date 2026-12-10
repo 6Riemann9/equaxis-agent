@@ -1,6 +1,17 @@
+const CJK_CHAR_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF\u3000-\u303F\uFF00-\uFFEF]/g;
+
+/**
+ * 估算文本或对象的 Token 数量：纯 ASCII 保持 ceil(len / 4) 兼容，CJK 字符按 ~1.5 tokens/字加权。
+ */
 export function estimateTokens(value) {
   const text = typeof value === "string" ? value : JSON.stringify(value ?? "");
-  return Math.ceil(text.length / 4);
+  if (text.length === 0) return 0;
+  const cjkMatches = text.match(CJK_CHAR_RE);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  if (cjkCount === 0) {
+    return Math.ceil(text.length / 4);
+  }
+  return Math.ceil((text.length - cjkCount) / 4 + cjkCount * 1.5);
 }
 
 function relevance(item) {

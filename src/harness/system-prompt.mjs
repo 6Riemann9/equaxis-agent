@@ -169,6 +169,7 @@ function resolveGlobalSkillsPolicy(options = {}) {
  *   maxGlobalSkills?: number;
  *   maxGlobalSkillsChars?: number;
  *   maxGlobalSkillDescChars?: number;
+ *   maxContextTokens?: number;
  * }} [options]
  * @returns {string}
  */
@@ -183,12 +184,18 @@ export function compactColdStartSkillsSection(promptText, options = {}) {
 
   const normalizedCwd = extractCwdFromPrompt(promptText, options.cwd);
   const contextTokens = extractContextRelevanceTokens(promptText, normalizedCwd);
+  const rawTokenBudget = Number(options.maxContextTokens);
+  const hasTokenBudget = Number.isFinite(rawTokenBudget) && rawTokenBudget > 0;
   const maxGlobalSkills = Number.isFinite(options.maxGlobalSkills)
     ? Math.max(0, Number(options.maxGlobalSkills))
-    : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkills;
+    : hasTokenBudget
+      ? Math.min(20, Math.max(4, Math.round(rawTokenBudget / 350)))
+      : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkills;
   const maxGlobalSkillsChars = Number.isFinite(options.maxGlobalSkillsChars)
     ? Math.max(0, Number(options.maxGlobalSkillsChars))
-    : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkillsChars;
+    : hasTokenBudget
+      ? Math.min(6000, Math.max(800, Math.round(rawTokenBudget * 0.75)))
+      : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkillsChars;
   const maxDescChars = Number.isFinite(options.maxGlobalSkillDescChars)
     ? Math.max(20, Number(options.maxGlobalSkillDescChars))
     : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkillDescChars;
@@ -213,9 +220,16 @@ export function compactColdStartSkillsSection(promptText, options = {}) {
     }
 
     const keptGlobalBlocks = [];
+    const omittedNames = [];
     let omittedCount = 0;
     if (policy === "off" || maxGlobalSkills === 0 || maxGlobalSkillsChars === 0) {
       omittedCount = globalEntries.length;
+      if (policy !== "off") {
+        for (const item of globalEntries) {
+          const cleanName = unescapeXmlText(item.name);
+          if (cleanName) omittedNames.push(cleanName);
+        }
+      }
     } else {
       const totalRawGlobalChars = globalEntries.reduce((sum, item) => sum + item.rawBlock.length + 1, 0);
       if (globalEntries.length <= maxGlobalSkills && totalRawGlobalChars <= maxGlobalSkillsChars) {
@@ -232,13 +246,18 @@ export function compactColdStartSkillsSection(promptText, options = {}) {
           });
         let usedChars = 0;
         for (const { item } of ranked) {
-          if (keptGlobalBlocks.length >= maxGlobalSkills) {
+          const pushOmitted = () => {
             omittedCount += 1;
+            const cleanName = unescapeXmlText(item.name);
+            if (cleanName) omittedNames.push(cleanName);
+          };
+          if (keptGlobalBlocks.length >= maxGlobalSkills) {
+            pushOmitted();
             continue;
           }
           const block = renderCompactedSkillBlock(item, maxDescChars);
           if (usedChars + block.length + 1 > maxGlobalSkillsChars) {
-            omittedCount += 1;
+            pushOmitted();
             continue;
           }
           keptGlobalBlocks.push(block);
@@ -256,9 +275,16 @@ export function compactColdStartSkillsSection(promptText, options = {}) {
       ...keptGlobalBlocks
     ];
     if (omittedCount > 0) {
-      innerBlocks.push(
-        `  <omitted_global_skills count="${omittedCount}" policy="${policy}">Global skills outside workspace omitted for cold-start context budget; inspect skill files only if directly relevant.</omitted_global_skills>`
-      );
+      if (policy === "off" || omittedNames.length === 0) {
+        innerBlocks.push(
+          `  <omitted_global_skills count="${omittedCount}" policy="${policy}">Global skills outside workspace omitted for cold-start context budget; inspect skill files only if directly relevant.</omitted_global_skills>`
+        );
+      } else {
+        const sortedNames = [...omittedNames].sort((a, b) => a.localeCompare(b));
+        innerBlocks.push(
+          `  <omitted_global_skills count="${omittedCount}" policy="${policy}">Additional global skills (descriptions omitted for cold-start budget; use skill_search when relevant): ${escapeXmlText(sortedNames.join(", "))}</omitted_global_skills>`
+        );
+      }
     }
     const replacement = `<available_skills>\n${innerBlocks.join("\n")}\n</available_skills>`;
     return {
@@ -338,6 +364,21 @@ export function stripPiBranding(basePrompt) {
 
 /**
  * 构建带 Equaxis 身份声明、按真实可用工具条件裁剪的指令及冷启动 Skill 预算的系统提示词。
+ *
+ * @param {string} basePrompt
+ * @param {{
+ *   includeControls?: boolean;
+ *   cwd?: string;
+ *   activeTools?: Iterable<string>;
+ *   deferredTools?: Iterable<string>;
+ *   availableTools?: Iterable<string>;
+ *   globalSkillsPolicy?: "budget" | "off" | "full";
+ *   maxGlobalSkills?: number;
+ *   maxGlobalSkillsChars?: number;
+ *   maxGlobalSkillDescChars?: number;
+ *   maxContextTokens?: number;
+ * }} [options]
+ * @returns {string}
  */
 export function buildEquaxisSystemPrompt(
   basePrompt,
@@ -350,7 +391,8 @@ export function buildEquaxisSystemPrompt(
     globalSkillsPolicy,
     maxGlobalSkills,
     maxGlobalSkillsChars,
-    maxGlobalSkillDescChars
+    maxGlobalSkillDescChars,
+    maxContextTokens
   } = {}
 ) {
   const raw = typeof basePrompt === "string" ? basePrompt : "";
@@ -360,7 +402,8 @@ export function buildEquaxisSystemPrompt(
     globalSkillsPolicy,
     maxGlobalSkills,
     maxGlobalSkillsChars,
-    maxGlobalSkillDescChars
+    maxGlobalSkillDescChars,
+    maxContextTokens
   });
   if (!includeControls) {
     return compacted;
