@@ -107,7 +107,7 @@ export function defaultDecisionForConnector(
     return "block";
   }
   if (permissionMode === "dontAsk") {
-    return id === "web-crawler" || id === "companion" ? "block" : "allow";
+    return id === "companion" ? "block" : "allow";
   }
   if (id === "web-crawler" || id === "browser" || id === "dap-adapter") return "ask";
   return "allow";

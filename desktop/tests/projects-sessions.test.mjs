@@ -160,6 +160,9 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
       defaultPermissionMode: "acceptEdits",
       runtimeProfile: "full",
       reliabilityMode: "audit",
+      sandboxNetworkPolicy: "allowlist",
+      sandboxNetworkAllowedHosts: ["github.com", "api.github.com"],
+      sandboxNetworkAllowTunFakeIp: "off",
       worktreeEnabled: false,
       worktreeLocation: "global-root",
       env: [
@@ -175,6 +178,9 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
   assert.equal(updated.defaultPermissionMode, "acceptEdits");
   assert.equal(updated.runtimeProfile, "full");
   assert.equal(updated.reliabilityMode, "audit");
+  assert.equal(updated.sandboxNetworkPolicy, "allowlist");
+  assert.deepEqual(updated.sandboxNetworkAllowedHosts, ["github.com", "api.github.com"]);
+  assert.equal(updated.sandboxNetworkAllowTunFakeIp, "off");
   assert.equal(updated.worktreeEnabled, false);
   assert.equal(updated.worktreeLocation, "global-root");
   assert.deepEqual(updated.env, [
@@ -196,7 +202,7 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
     );
   }
 
-  // 拒绝非法 schema 值
+  // 拒绝非法 schema 值与非法沙箱主机名
   await assert.rejects(
     () =>
       rt.projectConfigUpdate({
@@ -204,6 +210,14 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
         patch: { reliabilityMode: "invalid-mode" }
       }),
     /Invalid reliabilityMode/i
+  );
+  await assert.rejects(
+    () =>
+      rt.projectConfigUpdate({
+        projectPath: fx.projectA,
+        patch: { sandboxNetworkAllowedHosts: ["https://bad url"] }
+      }),
+    /Invalid sandbox allowed host/i
   );
 
   // 手动在磁盘注入危险 env 时，readProjectRuntimeOverrides 也必须二次过滤

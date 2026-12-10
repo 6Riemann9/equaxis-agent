@@ -208,7 +208,10 @@ export const ConnectorsTab: React.FC = () => {
         id: "web-crawler",
         name: "SSRF-Guarded Web Crawler",
         status: "configured",
-        tools: ["web_crawl", "web_fetch"]
+        subtitle: t.locale === "zh"
+          ? "只读公网搜索与抓取（内建 SSRF 拦截；Shell 出网由「项目设置 → 沙箱出站网络」管理）"
+          : "SSRF-guarded public web search & crawl (Shell egress is configured under Project Settings)",
+        tools: ["web_search", "web_crawl", "web_fetch"]
       },
       {
         id: "companion",

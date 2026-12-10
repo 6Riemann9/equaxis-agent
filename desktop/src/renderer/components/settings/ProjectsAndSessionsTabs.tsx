@@ -59,6 +59,7 @@ import {
   type ProjectDraft
 } from "./project-config-helpers";
 import { ProjectExternalRootsSection } from "./ProjectExternalRootsSection";
+import { ProjectSandboxNetworkSection } from "./ProjectSandboxNetworkSection";
 
 function formatShortTime(iso: string, t: TranslatorFn): string {
   if (!iso) return "";
@@ -257,6 +258,9 @@ export const ProjectDetailTab: React.FC = () => {
           reliabilityMode: draft.reliabilityMode,
           externalEditPolicy: draft.externalEditPolicy,
           externalEditRoots: draft.externalEditRoots,
+          sandboxNetworkPolicy: draft.sandboxNetworkPolicy,
+          sandboxNetworkAllowedHosts: draft.sandboxNetworkAllowedHosts,
+          sandboxNetworkAllowTunFakeIp: draft.sandboxNetworkAllowTunFakeIp,
           worktreeEnabled: draft.worktreeEnabled,
           worktreeLocation: draft.worktreeLocation,
           env: draft.env
@@ -713,6 +717,23 @@ export const ProjectDetailTab: React.FC = () => {
             externalEditRoots={draft.externalEditRoots}
             onChangePolicy={(externalEditPolicy) => setDraft({ ...draft, externalEditPolicy })}
             onChangeRoots={(externalEditRoots) => setDraft({ ...draft, externalEditRoots })}
+          />
+
+          <ProjectSandboxNetworkSection
+            locale={t.locale}
+            workspaceTrusted={Boolean(config?.workspaceTrusted)}
+            networkPolicy={draft.sandboxNetworkPolicy}
+            allowedHosts={draft.sandboxNetworkAllowedHosts}
+            allowTunFakeIp={draft.sandboxNetworkAllowTunFakeIp}
+            onChangeNetworkPolicy={(sandboxNetworkPolicy) =>
+              setDraft({ ...draft, sandboxNetworkPolicy })
+            }
+            onChangeAllowedHosts={(sandboxNetworkAllowedHosts) =>
+              setDraft({ ...draft, sandboxNetworkAllowedHosts })
+            }
+            onChangeAllowTunFakeIp={(sandboxNetworkAllowTunFakeIp) =>
+              setDraft({ ...draft, sandboxNetworkAllowTunFakeIp })
+            }
           />
 
           <SettingSection
