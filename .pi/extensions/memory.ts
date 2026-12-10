@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { createFileMemoryPort, createNullMemoryPort } from "#memory";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
-import { beforeAgentStartText, isBeforeAgentStartUserRun } from "../../src/pi-event-utils.mjs";
+import { beforeAgentStartText, isBeforeAgentStartUserRun, stripEquaxisControlBlocks } from "../../src/pi-event-utils.mjs";
 
 const MemoryCommandSchema = Type.Union([
   Type.Literal("view"),
@@ -90,7 +90,7 @@ function extractTurnSummary(messages: unknown[], fallbackPrompt: string) {
     if (!item || typeof item !== "object") continue;
     const msg = item as { role?: unknown; content?: unknown };
     if (msg.role === "user") {
-      const text = extractTextContent(msg.content);
+      const text = stripEquaxisControlBlocks(extractTextContent(msg.content));
       if (text) userPrompt = text;
     } else if (msg.role === "assistant") {
       const text = extractTextContent(msg.content);
@@ -141,6 +141,47 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
   let inFlightDream: Promise<unknown> | null = null;
   let latestCtx: ExtensionContext | null = null;
   const loadedMemoryPaths = new Set<string>();
+  let injectedIndexHash = "";
+
+  function hydrateMemoryStateFromBranch(ctx?: Pick<ExtensionContext, "sessionManager"> | null): void {
+    loadedMemoryPaths.clear();
+    injectedIndexHash = "";
+    const entries = ctx?.sessionManager?.getBranch?.();
+    if (!Array.isArray(entries) || entries.length === 0) return;
+
+    let startIndex = 0;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if ((entries[i] as { type?: unknown })?.type === "compaction") {
+        startIndex = i + 1;
+        break;
+      }
+    }
+
+    for (let i = startIndex; i < entries.length; i += 1) {
+      const entry = entries[i] as {
+        type?: unknown;
+        customType?: unknown;
+        content?: unknown;
+        details?: { relevantPaths?: unknown; indexHash?: unknown; indexIncluded?: unknown };
+      };
+      if (entry?.type !== "custom_message" || entry?.customType !== "equaxis-memory") continue;
+
+      const relPaths = entry.details?.relevantPaths;
+      if (Array.isArray(relPaths)) {
+        for (const rel of relPaths) {
+          if (typeof rel === "string" && rel.trim()) {
+            loadedMemoryPaths.add(rel.trim());
+          }
+        }
+      }
+
+      if (typeof entry.details?.indexHash === "string" && entry.details.indexHash.trim()) {
+        injectedIndexHash = entry.details.indexHash.trim();
+      } else if (!injectedIndexHash && extractTextContent(entry.content).includes("## MEMORY.md")) {
+        injectedIndexHash = "__legacy_injected__";
+      }
+    }
+  }
 
   function memoryConfig(): MemoryExtensionConfig {
     return (services.config?.memory ?? {}) as MemoryExtensionConfig;
@@ -340,7 +381,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, ctx) => {
     latestCtx = ctx;
-    loadedMemoryPaths.clear();
+    hydrateMemoryStateFromBranch(ctx);
     memoryPort = buildPort(ctx.cwd);
     const status = memoryPort.status() as {
       backend?: string;
@@ -359,9 +400,15 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     updateStatus(ctx);
   });
 
+  pi.on("session_tree", async (_event, ctx) => {
+    latestCtx = ctx;
+    hydrateMemoryStateFromBranch(ctx);
+  });
+
   pi.on("session_compact", async () => {
-    // 压缩上下文后重置已加载笔记清单，确保后续相关提示可再次按需注入
+    // 压缩上下文后重置已加载笔记清单与索引指纹，确保后续按需重新注入
     loadedMemoryPaths.clear();
+    injectedIndexHash = "";
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
@@ -375,7 +422,8 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
 
     lastRunWasUser = true;
     const promptText = beforeAgentStartText(event);
-    activePrompt = promptText;
+    const cleanPrompt = stripEquaxisControlBlocks(promptText);
+    activePrompt = cleanPrompt;
     if (cfg.enabled === false || cfg.autoRecall === false || cfg.backend === "unconfigured") return;
 
     if (ctx?.cwd && ctx.cwd !== services.cwd) {
@@ -383,12 +431,15 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     }
 
     const injected = (await memoryPort.loadInjectedContext({
-      prompt: promptText,
+      prompt: cleanPrompt,
       maxRelevant: cfg.recallLimit ?? 5,
       maxChars: cfg.maxContextChars ?? 8000,
-      alreadyLoaded: [...loadedMemoryPaths]
+      alreadyLoaded: [...loadedMemoryPaths],
+      previousIndexHash: injectedIndexHash
     })) as {
       empty: boolean;
+      indexHash?: string;
+      indexIncluded?: boolean;
       text: string;
       chars: number;
       truncated: boolean;
@@ -399,11 +450,15 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     for (const item of injected.relevant ?? []) {
       if (item?.path) loadedMemoryPaths.add(item.path);
     }
+    if (injected.indexIncluded && injected.indexHash) {
+      injectedIndexHash = injected.indexHash;
+    }
 
     services.trace.record(ctx, "memory_context_injected", {
       chars: injected.chars,
       relevantCount: injected.relevant.length,
-      truncated: injected.truncated
+      truncated: injected.truncated,
+      indexIncluded: Boolean(injected.indexIncluded)
     });
 
     // 通过独立上下文消息返回动态记忆而非改写 systemPrompt，保护服务端 KV Prefix Cache 稳定命中
@@ -415,7 +470,9 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
         details: {
           relevantPaths: injected.relevant.map((item) => item.path),
           truncated: injected.truncated,
-          chars: injected.chars
+          chars: injected.chars,
+          indexHash: injected.indexHash ?? "",
+          indexIncluded: Boolean(injected.indexIncluded)
         }
       }
     };
@@ -498,6 +555,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       });
     }
     loadedMemoryPaths.clear();
+    injectedIndexHash = "";
     await memoryPort.dispose();
     await services.dispose();
   });

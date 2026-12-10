@@ -119,6 +119,8 @@ export interface ManagedSessionRuntime {
   injectedVaultProviders?: Set<string>;
   currentModelLabel?: string;
   thinkingLevel?: string;
+  /** 当前运行态已知最近一次已注入的 `<equaxis_user_preferences>` 块，未变化时免重复拼入 */
+  lastInjectedPreferencesBlock?: string;
   /** 最近一次活跃（构建、事件回流、发送消息或读取会话）时间戳 */
   lastActiveAtMs: number;
 }

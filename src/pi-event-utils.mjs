@@ -36,3 +36,39 @@ export function isBeforeAgentStartUserRun(event) {
   if (!event || typeof event !== "object") return false;
   return event.messageType === "user" || (event.messageType == null && typeof event.prompt === "string");
 }
+
+const EQUAXIS_PAIRED_CONTROL_BLOCK_RE =
+  /<(equaxis_[a-z0-9_]+)\b[^>]*>[\s\S]*?<\/\1>[ \t]*(?:\r?\n)*/gi;
+
+/**
+ * 循环剥离成对的 `<equaxis_*>` 内部控制块及前导 `User request:`，返回干净的用户正文。
+ */
+export function stripEquaxisControlBlocks(text) {
+  if (typeof text !== "string" || !text) return "";
+  if (!/<equaxis_[a-z0-9_]+\b/i.test(text)) return text.trim();
+
+  let current = text;
+  let strippedBlock = false;
+  while (true) {
+    EQUAXIS_PAIRED_CONTROL_BLOCK_RE.lastIndex = 0;
+    const next = current.replace(EQUAXIS_PAIRED_CONTROL_BLOCK_RE, () => {
+      strippedBlock = true;
+      return "";
+    });
+    if (next === current) break;
+    current = next;
+  }
+
+  if (strippedBlock) {
+    current = current.replace(/^\s*User request:[ \t]*(?:\r?\n)*/i, "");
+  }
+
+  return current.trim();
+}
+
+/**
+ * 提取剥离内部 `<equaxis_*>` 控制块后的纯用户输入文本，防止偏好等包装标签污染检索或意图匹配。
+ */
+export function beforeAgentStartUserText(event) {
+  return stripEquaxisControlBlocks(beforeAgentStartText(event));
+}

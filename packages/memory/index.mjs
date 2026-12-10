@@ -182,6 +182,8 @@ export function createNullMemoryPort({ rootDir = "" } = {}) {
       return {
         empty: true,
         index: { exists: false, content: "", rawLines: 0, rawBytes: 0, truncated: false, truncatedBy: null, warning: "" },
+        indexHash: "",
+        indexIncluded: false,
         relevant: [],
         text: "",
         truncated: false,
@@ -454,10 +456,16 @@ export function createFileMemoryPort(options = {}) {
       maxRelevant = MEMORY_LIMITS.MAX_RELEVANT_FILES,
       maxChars = 8000,
       alreadyLoaded = [],
+      includeIndex = true,
+      previousIndexHash = "",
       sideQuery: turnSideQuery = sideQuery
     } = {}) {
       const nowMs = getNowMs();
       const index = readMemoryIndex(memoryRoot, { maxLines, maxBytes });
+      const indexContent = index.exists ? index.content.trim() : "";
+      const indexHash = indexContent
+        ? crypto.createHash("sha256").update(indexContent, "utf8").digest("hex").slice(0, 16)
+        : "";
       // 单次扫描全量记忆快照并传入 findRelevantMemories，消除重复扫盘和 200 篇盲截
       const files = scanMemoryFiles(memoryRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs });
 
@@ -465,12 +473,22 @@ export function createFileMemoryPort(options = {}) {
         return {
           empty: true,
           index,
+          indexHash,
+          indexIncluded: false,
           relevant: [],
           text: "",
           truncated: false,
           chars: 0
         };
       }
+
+      const shouldIncludeIndex =
+        Boolean(indexContent) &&
+        includeIndex !== false &&
+        !(
+          previousIndexHash &&
+          (previousIndexHash === indexHash || previousIndexHash === "__legacy_injected__")
+        );
 
       const relevant = String(prompt ?? "").trim() && files.length > 0
         ? await findRelevantMemories(memoryRoot, prompt, {
@@ -482,11 +500,12 @@ export function createFileMemoryPort(options = {}) {
           })
         : [];
 
-      const hasIndex = Boolean(index.exists && index.content.trim());
-      if (!hasIndex && relevant.length === 0) {
+      if (!shouldIncludeIndex && relevant.length === 0) {
         return {
           empty: true,
           index,
+          indexHash,
+          indexIncluded: false,
           relevant: [],
           text: "",
           truncated: false,
@@ -494,22 +513,24 @@ export function createFileMemoryPort(options = {}) {
         };
       }
 
-      const parts = [
-        "<equaxis_memory>",
-        `Persistent project memory lives at ${memoryRoot} (tool path prefix: /memories).`,
-        `Note types: ${MEMORY_TYPES.join(" | ")}. Use the \`memory\` tool (view, create, str_replace, insert, delete, rename) to maintain concise notes and cross-linked wiki pages.`,
-        "Memory is a hint, not live truth — verify past claims against current files, symbols, and git state before relying on them."
-      ];
-
-      if (index.exists && index.content.trim()) {
-        parts.push("", "## MEMORY.md", index.content.trim());
+      const parts = ["<equaxis_memory>"];
+      if (shouldIncludeIndex) {
+        parts.push(
+          `Persistent project memory lives at ${memoryRoot} (tool path prefix: /memories).`,
+          `Note types: ${MEMORY_TYPES.join(" | ")}. Use the \`memory\` tool (view, create, str_replace, insert, delete, rename) to maintain concise notes and cross-linked wiki pages.`,
+          "Memory is a hint, not live truth — verify past claims against current files, symbols, and git state before relying on them.",
+          "",
+          "## MEMORY.md",
+          indexContent
+        );
         if (index.truncated) {
           parts.push("", index.warning);
         }
-      }
-
-      if (relevant.length > 0) {
-        parts.push("", "## Relevant Notes", ...relevant.map(formatRelevantNote));
+        if (relevant.length > 0) {
+          parts.push("", "## Relevant Notes", ...relevant.map(formatRelevantNote));
+        }
+      } else {
+        parts.push("## Relevant Notes", ...relevant.map(formatRelevantNote));
       }
 
       parts.push("</equaxis_memory>");
@@ -526,9 +547,11 @@ export function createFileMemoryPort(options = {}) {
       return {
         empty: false,
         index,
+        indexHash,
+        indexIncluded: shouldIncludeIndex,
         relevant,
         text,
-        truncated: index.truncated || truncatedByBudget,
+        truncated: (shouldIncludeIndex && index.truncated) || truncatedByBudget,
         chars: text.length
       };
     },

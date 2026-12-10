@@ -133,6 +133,7 @@ export async function agentCompactOperation(
     throw new Error(`Agent backend "${runtime.backendKind}" does not support compaction`);
   }
   await runtime.backend.compact(params.customInstructions);
+  runtime.lastInjectedPreferencesBlock = undefined;
 }
 
 /** 会话级模型热切换（不支持热切时保持与原有提示一致的失败隔离） */

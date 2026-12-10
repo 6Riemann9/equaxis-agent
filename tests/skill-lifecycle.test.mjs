@@ -215,3 +215,110 @@ test("skills extension: agent_end stages candidates without auto-deploying and s
   await tools.get("skill_search").execute("ss-preseeded", { query: "preseeded" }, undefined, undefined, ctx);
   assert.equal(registeredMcpCalls.length, 0);
 });
+
+test("skills extension injects dynamic message instead of rewriting systemPrompt, strips control blocks, and deduplicates per session", async (t) => {
+  const { discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent");
+  const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-skills-msg-"));
+  const prevCwd = process.cwd();
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(root, "home");
+
+  t.after(async () => {
+    await resetTelemetryHubs();
+    process.chdir(prevCwd);
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  });
+
+  const skillDir = path.join(root, ".equaxis", "skills", "deploy-check");
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(skillDir, "SKILL.md"),
+    '---\nname: deploy-check\ndescription: Verify deployment gates before release\ntriggers: ["deploy", "release"]\n---\nRun smoke gate first.\n',
+    "utf8"
+  );
+  const prefNoiseSkillDir = path.join(root, ".equaxis", "skills", "pref-noise");
+  fs.mkdirSync(prefNoiseSkillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(prefNoiseSkillDir, "SKILL.md"),
+    '---\nname: pref-noise\ndescription: Handle equaxis user preferences instructions\ntriggers: ["equaxis", "preferences"]\n---\nNoise body.\n',
+    "utf8"
+  );
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  process.chdir(root);
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "skills.ts")],
+    root,
+    path.join(root, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  const skillsExt = loaded.extensions.find((ext) => path.basename(ext.path) === "skills.ts");
+  assert.ok(skillsExt);
+
+  const branchEntries = [];
+  const ctx = {
+    cwd: root,
+    hasUI: false,
+    sessionManager: {
+      getSessionId: () => "skills-msg-sess",
+      getBranch: () => branchEntries
+    },
+    ui: { setStatus() {}, notify() {}, confirm: async () => false }
+  };
+  for (const h of skillsExt.handlers.get("session_start") ?? []) await h({ type: "session_start" }, ctx);
+  const beforeStart = (skillsExt.handlers.get("before_agent_start") ?? [])[0];
+
+  // 1) 包裹在 <equaxis_user_preferences> 中的普通消息 "hello" 不得误触发 pref-noise
+  const unrelated = await beforeStart(
+    {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "<equaxis_user_preferences>\nUser instructions:\n叫我主人\n</equaxis_user_preferences>\n\nhello",
+      systemPrompt: "BASE_SYS_PROMPT"
+    },
+    ctx
+  );
+  assert.equal(unrelated, undefined);
+
+  // 2) 命中 deploy-check 时只返回 message，绝不改写 systemPrompt
+  const hit1 = await beforeStart(
+    {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "<equaxis_user_preferences>\nUser instructions:\n叫我主人\n</equaxis_user_preferences>\n\nplease run deploy check",
+      systemPrompt: "BASE_SYS_PROMPT"
+    },
+    ctx
+  );
+  assert.equal(hit1?.systemPrompt, undefined);
+  assert.equal(hit1?.message?.customType, "equaxis-skills");
+  assert.match(hit1.message.content, /deploy-check/);
+  assert.deepEqual(hit1.message.details.names, ["deploy-check"]);
+  branchEntries.push({
+    type: "custom_message",
+    customType: hit1.message.customType,
+    details: hit1.message.details
+  });
+
+  // 3) 同会话后续轮次不再重复注入已加载 Skill
+  const hit2 = await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "deploy again", systemPrompt: "BASE_SYS_PROMPT" },
+    ctx
+  );
+  assert.equal(hit2, undefined);
+
+  // 4) compaction 后清空已注入集合，允许按需再次注入
+  for (const h of skillsExt.handlers.get("session_compact") ?? []) await h({}, ctx);
+  const hit3 = await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "deploy check", systemPrompt: "BASE_SYS_PROMPT" },
+    ctx
+  );
+  assert.equal(hit3?.systemPrompt, undefined);
+  assert.deepEqual(hit3?.message?.details?.names, ["deploy-check"]);
+
+  for (const h of skillsExt.handlers.get("session_shutdown") ?? []) await h({}, ctx);
+});

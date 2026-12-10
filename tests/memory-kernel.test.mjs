@@ -724,3 +724,204 @@ test("memory regression: searchMemories and findRelevantMemories surpass 200-fil
   assert.ok(sideManifest.some((item) => item.path === "notes/legacy-needle.md"));
   assert.equal(relevant[0].path, "notes/legacy-needle.md");
 });
+
+test("memory context deduplicates unchanged MEMORY.md index, strips control blocks from search, and hydrates loaded notes across restarts", async (t) => {
+  const { discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent");
+  const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-mem-dedup-"));
+  const prevCwd = process.cwd();
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(root, "home");
+
+  t.after(async () => {
+    await resetTelemetryHubs();
+    process.chdir(prevCwd);
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  });
+
+  const memRoot = path.join(root, "mem");
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "MEMORY.md",
+    file_text: "# Index\n- [Preferences Rule](notes/prefs-noise.md)\n"
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/prefs-noise.md",
+    file_text: "---\nname: Preferences Noise\ndescription: user instructions equaxis preferences\ntype: project\n---\nDetailed equaxis user preferences instructions checklist."
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/sandbox-guide.md",
+    file_text: "---\nname: Sandbox Guide\ndescription: Window isolation details\ntype: project\n---\nUnique marker: zephyr_sandbox_isolator"
+  });
+
+  // 1) loadInjectedContext 单测：首轮包含 MEMORY.md；同 hash 无新笔记返回 empty=true；有新笔记仅返回增量块
+  const port = createFileMemoryPort({ rootDir: memRoot });
+  const firstCtx = await port.loadInjectedContext({ prompt: "hello" });
+  assert.equal(firstCtx.empty, false);
+  assert.equal(firstCtx.indexIncluded, true);
+  assert.ok(firstCtx.indexHash);
+  assert.match(firstCtx.text, /## MEMORY\.md/);
+
+  const secondEmpty = await port.loadInjectedContext({
+    prompt: "列五条吧",
+    alreadyLoaded: [],
+    previousIndexHash: firstCtx.indexHash
+  });
+  assert.equal(secondEmpty.empty, true);
+  assert.equal(secondEmpty.indexIncluded, false);
+  assert.equal(secondEmpty.text, "");
+
+  const thirdIncremental = await port.loadInjectedContext({
+    prompt: "zephyr_sandbox_isolator",
+    alreadyLoaded: [],
+    previousIndexHash: firstCtx.indexHash
+  });
+  assert.equal(thirdIncremental.empty, false);
+  assert.equal(thirdIncremental.indexIncluded, false);
+  assert.equal(thirdIncremental.text.includes("## MEMORY.md"), false);
+  assert.match(thirdIncremental.text, /## Relevant Notes/);
+  assert.match(thirdIncremental.text, /zephyr_sandbox_isolator/);
+
+  // 索引更新后重新注入 MEMORY.md
+  executeMemoryCommand(memRoot, {
+    command: "insert",
+    path: "MEMORY.md",
+    insert_line: 2,
+    insert_text: "- [Sandbox Guide](notes/sandbox-guide.md)"
+  });
+  const fourthUpdatedIndex = await port.loadInjectedContext({
+    prompt: "hello",
+    previousIndexHash: firstCtx.indexHash
+  });
+  assert.equal(fourthUpdatedIndex.empty, false);
+  assert.equal(fourthUpdatedIndex.indexIncluded, true);
+  assert.notEqual(fourthUpdatedIndex.indexHash, firstCtx.indexHash);
+  assert.match(fourthUpdatedIndex.text, /Sandbox Guide/);
+
+  // 2) memory.ts 扩展端到端校验：剥离 <equaxis_user_preferences> 防误召回、轮次去重、重启恢复分支状态
+  const ws = path.join(root, "ws");
+  const wsMemRoot = path.join(ws, ".equaxis", "memory");
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({
+      memory: { enabled: true, backend: "file", storage: "workspace", rootDir: ".equaxis/memory", autoRecall: true }
+    }),
+    "utf8"
+  );
+  executeMemoryCommand(wsMemRoot, {
+    command: "create",
+    path: "MEMORY.md",
+    file_text: "# Index\n- [Prefs](notes/prefs.md)\n- [Sandbox](notes/sbx.md)\n"
+  });
+  executeMemoryCommand(wsMemRoot, {
+    command: "create",
+    path: "notes/prefs.md",
+    file_text: "---\nname: Equaxis User Prefs\ndescription: equaxis user preferences instructions\ntype: project\n---\nContains equaxis user preferences instructions."
+  });
+  executeMemoryCommand(wsMemRoot, {
+    command: "create",
+    path: "notes/sbx.md",
+    file_text: "---\nname: Sandbox Rule\ndescription: Restricted token guide\ntype: project\n---\nToken isolation alpha_sbx_marker."
+  });
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  process.chdir(ws);
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "memory.ts")],
+    ws,
+    path.join(ws, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  const memExt = loaded.extensions.find((ext) => path.basename(ext.path) === "memory.ts");
+  assert.ok(memExt);
+
+  const branchEntries = [];
+  const makeCtx = () => ({
+    cwd: ws,
+    hasUI: false,
+    sessionManager: {
+      getSessionId: () => "mem-dedup-sess",
+      getBranch: () => branchEntries
+    },
+    ui: { setStatus() {}, notify() {} }
+  });
+  const ctx = makeCtx();
+  for (const h of memExt.handlers.get("session_start") ?? []) await h({ type: "session_start" }, ctx);
+
+  const beforeStart = (memExt.handlers.get("before_agent_start") ?? [])[0];
+  const r1 = await beforeStart(
+    {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "<equaxis_user_preferences>\nUser instructions:\n叫我主人。\n</equaxis_user_preferences>\n\nhello",
+      systemPrompt: "sys"
+    },
+    ctx
+  );
+  assert.ok(r1?.message?.content);
+  assert.equal(r1.message.details.indexIncluded, true);
+  assert.deepEqual(r1.message.details.relevantPaths, [], "stripped 'hello' must not match notes via <equaxis_user_preferences> keywords");
+  branchEntries.push({
+    type: "custom_message",
+    customType: r1.message.customType,
+    content: r1.message.content,
+    details: r1.message.details
+  });
+
+  // 同会话后续无关轮次不再重复注入 MEMORY.md
+  const r2 = await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "列五条吧", systemPrompt: "sys" },
+    ctx
+  );
+  assert.equal(r2, undefined);
+
+  // 命中新笔记时仅返回 ## Relevant Notes 增量
+  const r3 = await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "alpha_sbx_marker", systemPrompt: "sys" },
+    ctx
+  );
+  assert.ok(r3?.message?.content);
+  assert.equal(r3.message.details.indexIncluded, false);
+  assert.equal(r3.message.content.includes("## MEMORY.md"), false);
+  assert.deepEqual(r3.message.details.relevantPaths, ["notes/sbx.md"]);
+  branchEntries.push({
+    type: "custom_message",
+    customType: r3.message.customType,
+    content: r3.message.content,
+    details: r3.message.details
+  });
+  for (const h of memExt.handlers.get("session_shutdown") ?? []) await h({}, ctx);
+
+  // 新建扩展实例恢复同一会话分支：不重注 MEMORY.md 也不重注 notes/sbx.md
+  const reloaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "memory.ts")],
+    ws,
+    path.join(ws, ".pi", "agent")
+  );
+  const memExt2 = reloaded.extensions.find((ext) => path.basename(ext.path) === "memory.ts");
+  const ctx2 = makeCtx();
+  for (const h of memExt2.handlers.get("session_start") ?? []) await h({ type: "session_start" }, ctx2);
+  const beforeStart2 = (memExt2.handlers.get("before_agent_start") ?? [])[0];
+  const r4 = await beforeStart2(
+    { type: "before_agent_start", messageType: "user", prompt: "alpha_sbx_marker", systemPrompt: "sys" },
+    ctx2
+  );
+  assert.equal(r4, undefined, "resumed session must hydrate already-loaded paths and index hash");
+
+  // compaction 后清空状态并允许重新注入
+  for (const h of memExt2.handlers.get("session_compact") ?? []) await h({}, ctx2);
+  const r5 = await beforeStart2(
+    { type: "before_agent_start", messageType: "user", prompt: "alpha_sbx_marker", systemPrompt: "sys" },
+    ctx2
+  );
+  assert.ok(r5?.message?.content);
+  assert.equal(r5.message.details.indexIncluded, true);
+  assert.deepEqual(r5.message.details.relevantPaths, ["notes/sbx.md"]);
+  for (const h of memExt2.handlers.get("session_shutdown") ?? []) await h({}, ctx2);
+});
