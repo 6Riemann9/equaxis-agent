@@ -1,9 +1,10 @@
-import React from "react";
+import React, { useState } from "react";
 import { Check, Flame, Lock, Shield, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
 import { PERMISSION_MODES, type PermissionMode } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { createTranslator, type Locale, selectByLocale, useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { ZenModeConfirmModal } from "../ZenModeConfirmModal";
 
 /** 获取权限模式展示标签 */
 export function getPermissionLabel(mode: PermissionMode, locale: Locale): string {
@@ -63,12 +64,15 @@ export const ComposerPermissionMenu: React.FC<{
   const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
   const t = useT(locale);
   const sandboxed = Boolean(bootstrap?.sandboxed);
+  const [zenConfirmOpen, setZenConfirmOpen] = useState(false);
 
-  if (!open) return null;
+  if (!open && !zenConfirmOpen) return null;
 
   return (
-    <div
-      data-testid="composer-perm-menu"
+    <>
+      {open && (
+        <div
+          data-testid="composer-perm-menu"
       className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
       style={{ boxShadow: "var(--shadow-popover)" }}
     >
@@ -104,9 +108,13 @@ export const ComposerPermissionMenu: React.FC<{
               type="button"
               disabled={bypassBlocked}
               onClick={async () => {
-                if (meta.id === "zen" && permissionMode !== "zen" && onRequestZen) {
+                if (meta.id === "zen" && permissionMode !== "zen") {
                   onClose();
-                  onRequestZen();
+                  if (onRequestZen) {
+                    onRequestZen();
+                  } else {
+                    setZenConfirmOpen(true);
+                  }
                   return;
                 }
                 await setPermissionMode(meta.id);
@@ -157,7 +165,18 @@ export const ComposerPermissionMenu: React.FC<{
           );
         })}
       </div>
-    </div>
+        </div>
+      )}
+      <ZenModeConfirmModal
+        open={zenConfirmOpen}
+        locale={locale}
+        onCancel={() => setZenConfirmOpen(false)}
+        onConfirm={() => {
+          setZenConfirmOpen(false);
+          void setPermissionMode("zen");
+        }}
+      />
+    </>
   );
 };
 

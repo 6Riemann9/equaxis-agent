@@ -1,6 +1,26 @@
 import React from "react";
-import { Flame } from "lucide-react";
+import { Flame, X } from "lucide-react";
 import { createTranslator, type Locale } from "../../lib/i18n";
+
+export const ComposerAlertBanner: React.FC<{
+  message: string;
+  onDismiss: () => void;
+  testId?: string;
+  dismissLabel: string;
+  className?: string;
+  iconSize?: string;
+}> = ({ message, onDismiss, testId, dismissLabel, className = "mb-2 rounded-xl px-3 py-1.5 text-[11.5px]", iconSize = "h-3.5 w-3.5" }) => (
+  <div
+    data-testid={testId}
+    role="alert"
+    className={`flex items-center justify-between gap-2 border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)] ${className}`}
+  >
+    <span className="truncate">{message}</span>
+    <button type="button" onClick={onDismiss} aria-label={dismissLabel} className="rounded p-0.5 opacity-80 hover:opacity-100">
+      <X className={iconSize} />
+    </button>
+  </div>
+);
 
 export interface ComposerZenBannerProps {
   locale: Locale;

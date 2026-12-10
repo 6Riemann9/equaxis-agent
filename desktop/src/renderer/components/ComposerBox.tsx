@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { CornerDownLeft, ListPlus, Square, X } from "lucide-react";
+import { CornerDownLeft, ListPlus, Square } from "lucide-react";
 import type { FileSearchMatch, MidTurnSendMode } from "@shared/protocol";
 import { useIsSessionAborting } from "../lib/abort-state";
 import { getDesktopClient } from "../lib/client";
@@ -27,8 +27,7 @@ import { ComposerEnvBar, type ComposerEnvMenuKind, ComposerEnvPopovers } from ".
 import { ComposerFileSearchMenu } from "./composer/ComposerFileSearchMenu";
 import { ComposerModelButton, ComposerModelMenu } from "./composer/ComposerModelControls";
 import { ComposerPermissionButton, ComposerPermissionMenu } from "./composer/ComposerPermissionMenu";
-import { ComposerZenBanner } from "./composer/ComposerZenBanner";
-import { ZenModeConfirmModal } from "./ZenModeConfirmModal";
+import { ComposerAlertBanner, ComposerZenBanner } from "./composer/ComposerZenBanner";
 import { ComposerPlusButton, ComposerPlusMenu } from "./composer/ComposerPlusMenu";
 import { ComposerQueueDock } from "./composer/ComposerQueueDock";
 import {
@@ -55,26 +54,6 @@ export interface ComposerBoxProps {
 }
 
 type PopoverKind = "plus" | "perm" | "model" | "context" | ComposerEnvMenuKind | null;
-
-const ComposerAlertBanner: React.FC<{
-  message: string;
-  onDismiss: () => void;
-  testId?: string;
-  dismissLabel: string;
-  className?: string;
-  iconSize?: string;
-}> = ({ message, onDismiss, testId, dismissLabel, className = "mb-2 rounded-xl px-3 py-1.5 text-[11.5px]", iconSize = "h-3.5 w-3.5" }) => (
-  <div
-    data-testid={testId}
-    role="alert"
-    className={`flex items-center justify-between gap-2 border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)] ${className}`}
-  >
-    <span className="truncate">{message}</span>
-    <button type="button" onClick={onDismiss} aria-label={dismissLabel} className="rounded p-0.5 opacity-80 hover:opacity-100">
-      <X className={iconSize} />
-    </button>
-  </div>
-);
 
 /** 桌面端底部指令与附件组合输入框（协调子组件与交互状态） */
 export const ComposerBox: React.FC<ComposerBoxProps> = ({
@@ -171,7 +150,6 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const isZenActive = activePermissionMode === "zen";
 
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
-  const [zenConfirmOpen, setZenConfirmOpen] = useState(false);
   const [attachmentErrors, setAttachmentErrors] = useState<string[]>([]);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -776,10 +754,6 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         <ComposerPermissionMenu
           open={openMenu === "perm"}
           onClose={() => setOpenMenu(null)}
-          onRequestZen={() => {
-            setOpenMenu(null);
-            setZenConfirmOpen(true);
-          }}
         />
         <ComposerContextPopover open={openMenu === "context"} sessionId={targetDraftSessionArg} mode={mode} contextUsage={contextUsage} hasMessages={activeMessages.length > 0} isRunning={isRunning} onClose={() => setOpenMenu(null)} />
       </div>
@@ -811,16 +785,6 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           onExit={() => void setPermissionMode("default")}
         />
       )}
-
-      <ZenModeConfirmModal
-        open={zenConfirmOpen}
-        locale={locale}
-        onCancel={() => setZenConfirmOpen(false)}
-        onConfirm={() => {
-          setZenConfirmOpen(false);
-          void setPermissionMode("zen");
-        }}
-      />
     </div>
   );
 };
