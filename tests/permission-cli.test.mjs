@@ -92,7 +92,16 @@ test("formatPermissionModeStatus, buildPlanConfirmationOptions, and selection pa
   );
 
   const selectOptions = buildModeSelectOptions("auto", false);
-  assert.equal(selectOptions.length, 6);
+  assert.equal(selectOptions.length, 7);
+  assert.match(selectOptions.find((o) => o.mode === "zen")?.label ?? "", /\[高危无限制\]/);
+  assert.equal(
+    resolvePermissionModeTransition({ currentMode: "default", targetMode: "zen", sandboxed: false }).ok,
+    true
+  );
+  assert.match(
+    resolvePermissionModeTransition({ currentMode: "default", targetMode: "zen", sandboxed: false }).summary,
+    /风险提示/
+  );
   assert.match(selectOptions.find((o) => o.mode === "auto")?.label ?? "", /\[current\]/);
   assert.match(selectOptions.find((o) => o.mode === "bypass")?.label ?? "", /\[sandbox required\]/);
 
@@ -313,9 +322,9 @@ test("reliability-harness /mode hot-switches modes, guards writes/prompts, and h
   await agentEnd({ type: "agent_end", messages: [] }, tuiCtx);
   assert.equal(selectCalls.length, 2);
 
-  // 6) 无参 + 交互 UI /mode 弹出 6 档菜单并热更新至 dontAsk（随后直拒高风险 bash）
+  // 6) 无参 + 交互 UI /mode 弹出 7 档菜单并热更新至 dontAsk（随后直拒高风险 bash）
   nextSelectValue = (_title, options) => {
-    assert.equal(options.length, 6);
+    assert.equal(options.length, 7);
     return options.find((opt) => opt.startsWith("dontAsk "));
   };
   await modeCommand.handler("", tuiCtx);
@@ -374,6 +383,40 @@ test("reliability-harness /mode hot-switches modes, guards writes/prompts, and h
         e.data?.kind === undefined
     )
   );
+
+  // 8) /mode zen：在非 RPC TUI 下需 confirm 风险确认，取消则保持原模式；确认（或 headless/RPC）后切入 zen 并热同步环境变量
+  const headlessCtx = makeCtx({ hasUI: false, mode: "print" });
+  const confirmCalls = [];
+  let confirmResult = false;
+  const confirmCtx = {
+    ...tuiCtx,
+    ui: {
+      ...tuiCtx.ui,
+      confirm: async (title, message) => {
+        confirmCalls.push({ title, message });
+        return confirmResult;
+      }
+    }
+  };
+  await modeCommand.handler("zen", confirmCtx);
+  assert.equal(confirmCalls.length, 1);
+  assert.match(statuses.get("equaxis") ?? "", /\(acceptEdits\)/);
+
+  confirmResult = true;
+  await modeCommand.handler("zen", confirmCtx);
+  assert.equal(confirmCalls.length, 2);
+  assert.equal(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE, "zen");
+  assert.match(statuses.get("equaxis") ?? "", /\(zen\)/);
+  assert.equal(
+    await toolCall({ toolCallId: "tc-cli-zen-env", toolName: "write", input: { path: ".env", content: `${"API" + "_TOKEN"}=${"supersecret123"}` } }, tuiCtx),
+    undefined
+  );
+  assert.equal(
+    await toolCall({ toolCallId: "tc-cli-zen-bash", toolName: "bash", input: { command: "rm -rf /" } }, tuiCtx),
+    undefined
+  );
+  await modeCommand.handler("default", headlessCtx);
+  assert.equal(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE, "default");
 });
 
 test("BUG-018: stripEquaxisControlTags & updateMissionFromPrompt strip <equaxis_plan_mode> template before recording objective", () => {

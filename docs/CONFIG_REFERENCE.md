@@ -43,7 +43,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 |---|---|---|---|
 | `desktop.home` | string | `""` | Restart/reload required · 为 Equaxis Desktop 指定独立的本地数据根目录覆盖路径；留空时使用默认 ~/.equaxis。 |
 | `desktop.instructions` | string | `""` | — |
-| `desktop.defaultPermissionMode` | string | `""` | 同步配置桌面端新建线程时采用的默认六档权限模式。 |
+| `desktop.defaultPermissionMode` | string | `""` | 同步配置桌面端新建线程时采用的默认权限模式。 |
 | `desktop.worktreeLocation` | string | `"project-local"` | 决定 Desktop 与隔离工作流创建 Git Worktree 时的默认父目录策略。 |
 | `desktop.env` | object | `{}` | — |
 

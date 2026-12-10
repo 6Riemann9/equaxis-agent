@@ -428,7 +428,8 @@ export function createDefaultPiRpcSessionBackend({
           meta.risk !== "high" &&
           meta.risk !== "blocked" &&
           permissionMode === "auto") ||
-        (permissionMode === "bypass" && isSandboxed());
+        (permissionMode === "bypass" && isSandboxed()) ||
+        permissionMode === "zen";
 
       if (allowAutoApprove) {
         if (method === "confirm") {

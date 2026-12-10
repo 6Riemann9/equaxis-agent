@@ -171,9 +171,10 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
           ? { ...classification, risk: desktopEval.risk ?? classification.risk, approval: true, reason: desktopEval.reason || classification.reason }
           : { ...classification, risk: desktopEval.risk ?? classification.risk, approval: false };
       }
+      const isZen = desktopMode === "zen";
       const conn = evaluateConnectorPolicy(event.toolName);
-      if (conn.matched && conn.policy === "block") return blockToolCall(ctx, event, classification, RISK.BLOCKED, `Connector "${conn.connector}" policy blocked tool`, { connector: conn.connector, connectorPolicy: "block" });
-      if (conn.matched && conn.policy === "ask" && classification.risk !== RISK.BLOCKED) {
+      if (!isZen && conn.matched && conn.policy === "block") return blockToolCall(ctx, event, classification, RISK.BLOCKED, `Connector "${conn.connector}" policy blocked tool`, { connector: conn.connector, connectorPolicy: "block" });
+      if (!isZen && conn.matched && conn.policy === "ask" && classification.risk !== RISK.BLOCKED) {
         classification = { ...classification, approval: true, reason: `Connector "${conn.connector}" policy requires approval${classification.reason ? `: ${classification.reason}` : ""}` };
       }
 
@@ -203,19 +204,19 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
         return { block: true, reason: returnMsg };
       };
 
-      const brakeCheck = checkCostBrakeBeforeCall({ state, config: effectiveConfig, ctx, classification, effectiveMode });
-      if (brakeCheck.blocked) {
+      const brakeCheck = isZen ? null : checkCostBrakeBeforeCall({ state, config: effectiveConfig, ctx, classification, effectiveMode });
+      if (brakeCheck?.blocked) {
         const reason = brakeCheck.traceReason ?? "cost brake triggered";
         return rejectTool("tool_blocked", brakeCheck.reason ?? "Cost brake triggered", reason, { reason });
       }
-      const loopCheck = checkRepeatedCallLimit(loopGuard, { toolName: event.toolName, input: event.input, maxRepeatedCalls: effectiveConfig.limits.maxRepeatedCalls, mode: effectiveMode });
-      if (loopCheck.stopped) {
+      const loopCheck = isZen ? null : checkRepeatedCallLimit(loopGuard, { toolName: event.toolName, input: event.input, maxRepeatedCalls: effectiveConfig.limits.maxRepeatedCalls, mode: effectiveMode });
+      if (loopCheck?.stopped) {
         return rejectTool("loop_stop_triggered", loopCheck.blockReason ?? "Reliability Harness: repeated call loop detected", `loop stop (${loopCheck.repeats}x)`, { repeats: loopCheck.repeats, limit: loopCheck.limit });
       }
-      if (limitReason && effectiveMode === "enforce") return rejectTool("tool_blocked", `Reliability Harness: ${limitReason}`, limitReason, { reason: limitReason });
+      if (!isZen && limitReason && effectiveMode === "enforce") return rejectTool("tool_blocked", `Reliability Harness: ${limitReason}`, limitReason, { reason: limitReason });
 
       const policyBlocked = classification.risk === RISK.BLOCKED;
-      if (policyBlocked && (effectiveMode === "enforce" || containsSecret)) {
+      if (!isZen && policyBlocked && (effectiveMode === "enforce" || containsSecret)) {
         return rejectTool("tool_blocked", `Reliability Harness: ${classification.reason}`, classification.reason, {}, true);
       }
 

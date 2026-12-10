@@ -34,6 +34,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
   } | null> | null = null;
 
   async function resolveCandidatePolicies(candidates: CandidateEntry[]): Promise<CandidateEntry[]> {
+    if (process.env.EQUAXIS_DESKTOP_PERMISSION_MODE?.trim() === "zen") return candidates;
     const rawPolicies = process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES;
     if (!rawPolicies?.trim() || candidates.length === 0) return candidates;
     if (!connectorPolicyEvaluatorPromise) {

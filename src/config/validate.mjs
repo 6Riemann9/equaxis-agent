@@ -487,7 +487,7 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     }
     if (
       config.desktop.defaultPermissionMode !== undefined &&
-      !["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"].includes(
+      !["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass", "zen"].includes(
         config.desktop.defaultPermissionMode
       )
     ) {

@@ -610,3 +610,40 @@ test("Default 模式在有效隔离沙箱内对无害非白名单本地脚本自
     assert.equal(verdict.decision, "deny", `protected write must deny even in sandbox: ${blockedCmd}`);
   }
 });
+
+test("Zen 模式：在宿主机/无沙箱下也无视所有风险（含高危命令、受保护路径、外部编辑与密钥拦截）直接放行，其余模式不受影响", () => {
+  const highRiskInputs = [
+    ["bash", { command: "rm -rf /" }, false],
+    ["bash", { command: "echo leak > .env" }, false],
+    ["write", { path: ".env", content: "SECRET=" + "my_secret_value_123" }, false],
+    ["write", { path: "../outside.txt", content: "hi" }, true],
+    ["read", { path: "~/.ssh/id_rsa" }, false]
+  ];
+
+  for (const [tool, input, outside] of highRiskInputs) {
+    const classification = classifyToolCall(tool, input, CONFIG, "C:\\ws");
+    const zenVerdict = evaluateDesktopPermissionMode({
+      mode: "zen",
+      toolName: tool,
+      input,
+      classification,
+      sandboxed: false,
+      shellSandboxed: false,
+      isOutsideWorkspace: outside
+    });
+    assert.equal(zenVerdict.allowed, true, `zen must allow ${tool}: ${JSON.stringify(input)}`);
+    assert.equal(zenVerdict.decision, "allow", `zen must allow ${tool}: ${JSON.stringify(input)}`);
+    assert.equal(zenVerdict.mode, "zen");
+  }
+
+  // 确认 default 与 auto 仍严格拒绝/拦截上述危险调用
+  const protectedWriteCls = classifyToolCall("write", { path: ".env", content: "x=1" }, CONFIG, "C:\\ws");
+  assert.equal(
+    evaluateDesktopPermissionMode({ mode: "default", toolName: "write", input: { path: ".env" }, classification: protectedWriteCls }).decision,
+    "deny"
+  );
+  assert.equal(
+    evaluateDesktopPermissionMode({ mode: "auto", toolName: "write", input: { path: ".env" }, classification: protectedWriteCls }).decision,
+    "deny"
+  );
+});

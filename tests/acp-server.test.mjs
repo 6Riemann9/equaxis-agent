@@ -159,11 +159,11 @@ test("createAcpServer validates session/new cwd, isolates sessions, and enforces
   assert.equal(sessB.result.modes.currentModeId, "plan");
   assert.deepEqual(
     sessA.result.modes.availableModes.map((m) => m.id),
-    ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"]
+    ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass", "zen"]
   );
 
-  // 校验全部 6 档权限模式切换且会话间相互隔离
-  for (const mode of ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"]) {
+  // 校验全部 7 档权限模式切换且会话间相互隔离
+  for (const mode of ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass", "zen"]) {
     const modeRes = await server.handleMessage({
       jsonrpc: "2.0",
       id: `mode-${mode}`,

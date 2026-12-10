@@ -45,6 +45,7 @@ export function readDesktopPermissionMode(env = process.env) {
  * @param {{ readEnvMode?: () => string | null }} [options]
  */
 export function createPermissionModeController({ readEnvMode = readDesktopPermissionMode } = {}) {
+  const usesProcessEnv = readEnvMode === readDesktopPermissionMode;
   let activeMode = readEnvMode();
   let lastEnvMode = activeMode;
   return {
@@ -59,6 +60,11 @@ export function createPermissionModeController({ readEnvMode = readDesktopPermis
     get: () => activeMode,
     set: (nextMode) => {
       activeMode = nextMode;
+      if (usesProcessEnv) {
+        if (nextMode) process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = nextMode;
+        else delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+        lastEnvMode = readEnvMode();
+      }
     }
   };
 }
@@ -156,12 +162,16 @@ export function resolvePermissionModeTransition({
   const meta = getPermissionModeMeta(rawTarget);
   const projected = projectReliabilityConfigForMode(baseConfig, rawTarget, isSandboxed);
   const envLabel = isSandboxed ? "isolated sandbox" : "host";
+  const summary =
+    rawTarget === "zen"
+      ? `⚠ 风险提示：已开启 ${meta.id} (${meta.label} / ${meta.labelZh}) [${envLabel}]，已无视所有风险检查、受保护路径、明文密钥拦截、连接器限制与沙箱约束，请谨慎确认每条操作`
+      : `Permission mode set to ${meta.id} (${meta.label} / ${meta.labelZh}) [${envLabel}]: ${meta.description}`;
   return {
     ok: true,
     mode: rawTarget,
     meta,
     projected,
-    summary: `Permission mode set to ${meta.id} (${meta.label} / ${meta.labelZh}) [${envLabel}]: ${meta.description}`
+    summary
   };
 }
 
@@ -226,7 +236,8 @@ const MODE_ZH_DESCRIPTIONS = Object.freeze({
   plan: "强制只读探索，拦截一切写入与变更命令，输出执行计划待确认",
   auto: "受确定性安全策略与成本熔断保护的低摩擦自治执行",
   dontAsk: "严格无头拒批：仅放行只读与低风险白名单操作，需审批项自动拒绝",
-  bypass: "仅限隔离沙箱内跳过常规审批拦截（仍拦截明文密钥泄露）"
+  bypass: "仅限隔离沙箱内跳过常规审批拦截（仍拦截明文密钥泄露）",
+  zen: "高危无限制：无视所有风险放开全部权限（跳过审批、受保护路径、密钥拦截与沙箱约束）"
 });
 
 /**
@@ -252,6 +263,8 @@ export function buildModeSelectOptions(currentMode = "default", sandboxed = fals
       tagParts.push(`[${policyNote}]`, "[sandbox required]");
     } else if (item.requiresSandbox) {
       tagParts.push("[隔离沙箱可用]");
+    } else if (item.unrestricted) {
+      tagParts.push("[高危无限制]");
     }
     const suffix = tagParts.length > 0 ? ` ${tagParts.join(" ")}` : "";
     const descZh = isBypassBlocked
@@ -354,7 +367,7 @@ function applyModeTransition({
     source
   });
   updateStatus?.(ctx);
-  ctx?.ui?.notify?.(transition.summary, "info");
+  ctx?.ui?.notify?.(transition.summary, transition.mode === "zen" ? "warning" : "info");
   return transition;
 }
 
@@ -479,6 +492,16 @@ export function registerPermissionModeCommand(pi, deps) {
           }
           if (!selected) return;
           const targetMode = parsePermissionModeSelection(selected) ?? selected;
+          if (targetMode === "zen" && currentMode !== "zen" && canUseInteractiveSelect(ctx, { allowRpc: false })) {
+            const confirmed = await ctx.ui.confirm?.(
+              "⚠ 确认开启 Zen 模式（无视所有风险）",
+              "Zen 模式将无视所有风险并放开全部权限：跳过审批、受保护路径（.env/.git）、明文密钥拦截、连接器限制与 OS 沙箱隔离。确定继续？"
+            );
+            if (!confirmed) {
+              ctx?.ui?.notify?.("已取消切换 Zen 模式", "info");
+              return;
+            }
+          }
           applyModeTransition({
             ctx,
             currentMode,
@@ -497,6 +520,16 @@ export function registerPermissionModeCommand(pi, deps) {
       }
 
       const targetMode = normalizePermissionModeInput(rawArg);
+      if (targetMode === "zen" && currentMode !== "zen" && canUseInteractiveSelect(ctx, { allowRpc: false })) {
+        const confirmed = await ctx.ui.confirm?.(
+          "⚠ 确认开启 Zen 模式（无视所有风险）",
+          "Zen 模式将无视所有风险并放开全部权限：跳过审批、受保护路径（.env/.git）、明文密钥拦截、连接器限制与 OS 沙箱隔离。确定继续？"
+        );
+        if (!confirmed) {
+          ctx?.ui?.notify?.("已取消切换 Zen 模式", "info");
+          return;
+        }
+      }
       applyModeTransition({
         ctx,
         currentMode,

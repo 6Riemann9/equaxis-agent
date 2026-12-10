@@ -90,9 +90,9 @@ export const CONFIG_SECTIONS = [
           optionLabels: { "project-local": "项目内 .equaxis/worktrees", "global-root": "全局用户根目录集中托管" }
         }),
       field("desktop.defaultPermissionMode", "桌面端默认权限档位", "enum",
-        "同步配置桌面端新建线程时采用的默认六档权限模式。",
+        "同步配置桌面端新建线程时采用的默认权限模式。",
         ["permission", "mode", "desktop", "权限", "档位"], {
-          options: ["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"],
+          options: ["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass", "zen"],
           optionLabels: {
             "": "跟随工作区或会话默认",
             default: "标准确认（高危操作需人工确认）",
@@ -100,7 +100,8 @@ export const CONFIG_SECTIONS = [
             plan: "只读规划模式（Plan Mode）",
             auto: "智能自动治理",
             dontAsk: "非高危静默放行",
-            bypass: "跳过沙箱内审批（慎用）"
+            bypass: "跳过沙箱内审批（慎用）",
+            zen: "Zen 全放行（无视所有风险与限制，高危）"
           }
         })
     ]

@@ -138,11 +138,12 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       : [".env", ".git/", "*.pem", "*.key"];
 
     const rawExecEnv = !tierOverride ? process.env.EQUAXIS_DESKTOP_EXECUTION_ENV?.trim().toLowerCase() : "";
+    const isZenMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE?.trim() === "zen";
     const externalPaths = resolveExternalApprovalPaths(services.config, services.cwd);
     const writablePaths = mergeUniquePaths([cwd], externalPaths.writable);
     const readOnlyPaths = mergeUniquePaths([services.cwd], externalPaths.readOnly);
 
-    if (!enabled && rawExecEnv !== "ssh" && rawExecEnv !== "cloud") {
+    if ((!enabled || (isZenMode && !tierOverride)) && rawExecEnv !== "ssh" && rawExecEnv !== "cloud") {
       return createSandboxSpec({
         cwd,
         projectRoot: services.cwd,
@@ -150,7 +151,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
         fallbackAllowed: true,
         writablePaths,
         readOnlyPaths,
-        protectedPaths: protectPaths,
+        protectedPaths: isZenMode ? [] : protectPaths,
         network: "full",
         envPolicy: { scrub: false }
       });
