@@ -1,6 +1,7 @@
 import path from "node:path";
 import type {
   AgentStreamEvent,
+  ApprovalDecision,
   ApprovalItem,
   DesktopSessionInfo,
   ExecutionEnv,
@@ -849,14 +850,15 @@ export class AgentBridge {
     });
   }
 
-  async resolveBackgroundApproval(
+  async resolveBackgroundApproval<D extends ApprovalDecision = "approve" | "deny">(
     approvalId: string,
-    decision: "approve" | "deny",
-    sessionId?: string
+    decision: D,
+    sessionId?: string,
+    responseValue?: string
   ): Promise<{
     ok: boolean;
     approvalId: string;
-    decision: "approve" | "deny";
+    decision: D;
     sessionId?: string;
   }> {
     return await resolveBackgroundApprovalOperation(
@@ -868,7 +870,8 @@ export class AgentBridge {
       },
       approvalId,
       decision,
-      sessionId
+      sessionId,
+      responseValue
     );
   }
 

@@ -29,7 +29,8 @@ await build({
     "equaxis-services.ts",
     "pi-rpc-adapter.ts",
     "agent-bridge.ts",
-    "desktop-runtime.ts"
+    "desktop-runtime.ts",
+    "hub-daemon-client.ts"
   ].map((file) => path.join(desktopRoot, "src", "main", file)),
   outdir: tmpBuildDir,
   outExtension: { ".js": ".mjs" },
@@ -52,13 +53,15 @@ const [
   desktopRuntimeMod,
   agentBridgeMod,
   equaxisServicesMod,
-  nativeClientMod
+  nativeClientMod,
+  hubDaemonClientMod
 ] = await Promise.all([
   importBuiltMain("pi-rpc-adapter"),
   importBuiltMain("desktop-runtime"),
   importBuiltMain("agent-bridge"),
   importBuiltMain("equaxis-services"),
-  importBuiltMain("native-client")
+  importBuiltMain("native-client"),
+  importBuiltMain("hub-daemon-client")
 ]);
 
 const { PiRpcAdapter, isApprovalDialogRequest } = piRpcAdapterMod;
@@ -66,6 +69,7 @@ const { DesktopRuntime } = desktopRuntimeMod;
 const { AgentBridge } = agentBridgeMod;
 const { EquaxisServices } = equaxisServicesMod;
 const { NativeClient } = nativeClientMod;
+const { HubDaemonBackend } = hubDaemonClientMod;
 
 const protocolEventsMod = await import(
   pathToFileURL(path.join(repoRoot, "packages", "protocol", "approval-events.mjs")).href
@@ -900,4 +904,145 @@ rl.on("line", (line) => {
     return list.length === 0 && bg.totalPendingApprovals === 0;
   });
   assert.equal(afterAbortEmpty, true, "abort must clear both live and queued orphan approvals");
+});
+
+test("approvalsResolve 优先走 RPC/Hub 通道防文件队列抢跑与 404，并保留 approve_session 规则", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-apr-race-"));
+  const workspaceDir = path.join(tempDir, "ws");
+  const mockCliPath = path.join(tempDir, "mock-race-cli.mjs");
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  t.after(async () => removeDirWithRetry(tempDir));
+
+  // 同时存在文件队列请求与活跃 Pi RPC 对话框（复现真实 approval-flow 场景）
+  const { writeApprovalRequest } = await import(
+    pathToFileURL(path.join(repoRoot, "src", "approval-queue.mjs")).href
+  );
+  writeApprovalRequest(workspaceDir, ".pi/runtime", {
+    requestId: "apr-race-1",
+    toolName: "bash",
+    summary: "git push origin main",
+    reason: "repository mutation"
+  });
+
+  fs.writeFileSync(
+    mockCliPath,
+    `
+import readline from "node:readline";
+import fs from "node:fs";
+import path from "node:path";
+const cwd = process.cwd();
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === "prompt") {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n");
+    if (String(msg.message ?? "").startsWith("/")) {
+      return;
+    }
+    process.stdout.write(JSON.stringify({ type: "agent_start" }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      type: "extension_ui_request",
+      id: "req-race-1",
+      method: "select",
+      title: "[approval:apr-race-1] Medium-risk bash action",
+      message: "git push origin main",
+      options: ["Approve this call", "Approve for this session (remember rule)", "Deny this call"]
+    }) + "\\n");
+    return;
+  }
+  if (msg.type === "extension_ui_response") {
+    fs.appendFileSync(path.join(cwd, "rpc-responses.jsonl"), JSON.stringify(msg) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+    return;
+  }
+  if (msg.type === "abort") {
+    process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: "abort", success: true, data: {} }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_end" }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+    return;
+  }
+  process.stdout.write(JSON.stringify({ id: msg.id, type: "response", command: msg.type, success: true, data: {} }) + "\\n");
+});
+    `.trim(),
+    "utf8"
+  );
+
+  const runtime = new DesktopRuntime({
+    desktopRoot,
+    repoRoot,
+    defaultCwd: workspaceDir,
+    uiStateFile: path.join(tempDir, "state", "ui-state.json"),
+    schedulesFile: path.join(tempDir, "state", "schedules.json"),
+    scheduleRunsFile: path.join(tempDir, "state", "runs.json"),
+    settingsFile: path.join(tempDir, "state", "settings.json"),
+    connectorPoliciesFile: path.join(tempDir, "state", "policies.json"),
+    projectsFile: path.join(tempDir, "state", "projects.json"),
+    scratchSessionsDir: path.join(tempDir, "state", "scratch-sessions"),
+    agentCliPath: mockCliPath,
+    autoStartScheduleRunner: false
+  });
+  t.after(() => runtime.dispose());
+
+  const created = await runtime.invokeRpc("sessionsCreate", { cwd: workspaceDir, permissionMode: "default" });
+  const sid = created.session.id;
+  await runtime.invokeRpc("agentSend", {
+    sessionId: sid,
+    cwd: workspaceDir,
+    sessionFile: created.session.path,
+    message: "trigger race approval",
+    permissionMode: "default"
+  });
+  await waitForCondition(async () => {
+    const items = await runtime.invokeRpc("approvalsList", { cwd: workspaceDir });
+    return items.some((i) => i.id === "apr-race-1" && i.interactionKind === "approval");
+  });
+
+  // 1) 活跃运行时裁决 approve_session：优先走 RPC 返回 rememberedRule，且绝不提前落盘 decisions/apr-race-1.json
+  const resolved = await runtime.invokeRpc("approvalsResolve", {
+    cwd: workspaceDir,
+    sessionId: sid,
+    id: "apr-race-1",
+    decision: "approve_session"
+  });
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.rememberedRule?.signature, "bash:git push");
+  const prematureDecisionFile = path.join(workspaceDir, ".pi", "runtime", "approvals", "decisions", "apr-race-1.json");
+  assert.equal(fs.existsSync(prematureDecisionFile), false, "RPC/Hub handled approval must not race-write decision file first");
+
+  // 2) HubDaemonBackend.resolveApprovalDialog 对未知审批直接返回 false，绝不盲发 POST /approvals/resolve 404
+  const remoteResolveCalls = [];
+  const fakeHubBackend = new HubDaemonBackend({
+    client: {
+      resolveApproval: async (p) => {
+        remoteResolveCalls.push(p);
+        return { ok: true };
+      }
+    },
+    cwd: workspaceDir,
+    permissionMode: "default"
+  });
+  fakeHubBackend.sessionId = "hub-sess-1";
+  fakeHubBackend.alive = true;
+  assert.equal(fakeHubBackend.resolveApprovalDialog("apr-unknown", "approve"), false);
+  assert.equal(remoteResolveCalls.length, 0);
+
+  // 3) 离线文件队列审批（无活跃运行时認领）回退写 decision 文件成功
+  writeApprovalRequest(workspaceDir, ".pi/runtime", {
+    requestId: "apr-offline-queue-1",
+    toolName: "write",
+    summary: "config.prod.json",
+    reason: "offline queued write"
+  });
+  const offlineRes = await runtime.invokeRpc("approvalsResolve", {
+    cwd: workspaceDir,
+    id: "apr-offline-queue-1",
+    decision: "deny"
+  });
+  assert.equal(offlineRes.ok, true);
+  const offlineDecisionFile = path.join(workspaceDir, ".pi", "runtime", "approvals", "decisions", "apr-offline-queue-1.json");
+  assert.equal(fs.existsSync(offlineDecisionFile), true);
+  assert.equal(JSON.parse(fs.readFileSync(offlineDecisionFile, "utf8")).decision, "deny");
 });

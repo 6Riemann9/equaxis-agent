@@ -1405,7 +1405,7 @@ export class HubDaemonBackend implements AgentBackend {
     responseValue?: string
   ): boolean {
     const known = this.pendingApprovals.has(approvalId);
-    if (!known && !this.alive) return false;
+    if (!known) return false;
     this.pendingApprovals.delete(approvalId);
     this.wakePoll();
     void this.resolveApprovalRemote(approvalId, decision, responseValue).catch(() => {});
