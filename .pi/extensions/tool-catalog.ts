@@ -212,21 +212,36 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     const rawQuery = String(options.query ?? "").trim();
     if (!rawQuery) return [];
 
+    const queryTokenSet = new Set(tokenizeSearchQuery(rawQuery));
+
     // topScore 必须基于全量候选计算，防止高分工具被 connector block 后由低分噪声递补激活
     const topScore = Math.max(...candidates.map((c) => c.score ?? 0));
     if (topScore <= 0) return [];
+
+    const minActivationScore =
+      topScore >= 4 ? Math.max(3, Math.ceil(topScore * 0.5)) : topScore;
+
+    // 跨 >=3 个命名空间且 >=8 个 token 的宽泛工具盘点默认仅返回目录清单，避免整轮触发激活改写 tools[] 打穿 KV Cache
+    if (options.activate === undefined && queryTokenSet.size >= 8) {
+      const qualifiedNamespaces = new Set(
+        candidates
+          .filter((c) => (c.score ?? 0) >= minActivationScore)
+          .map((c) => c.namespace)
+          .filter(Boolean)
+      );
+      if (qualifiedNamespaces.size >= 3) {
+        return [];
+      }
+    }
 
     const eligible = candidates.filter((c) => !c.blocked && c.policy !== "block");
     if (!eligible.length) return [];
 
     const lowerQuery = rawQuery.toLowerCase();
-    const queryTokenSet = new Set(tokenizeSearchQuery(rawQuery));
     const isExplicitlyNamed = (name: string) => {
       const lowerName = name.toLowerCase();
       return queryTokenSet.has(lowerName) || lowerQuery.includes(lowerName);
     };
-    const minActivationScore =
-      topScore >= 4 ? Math.max(3, Math.ceil(topScore * 0.5)) : topScore;
 
     const maxAutoActivate = Math.min(Math.max(1, Number(options.limit ?? 5)), 3);
     const selected: CandidateEntry[] = [];
@@ -278,7 +293,9 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     namespace: Type.Optional(Type.String({ description: "Optional namespace filter" })),
     limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, default: 5 })),
     maxTokens: Type.Optional(Type.Integer({ minimum: 50, maximum: 4000, default: 1200 })),
-    activate: Type.Optional(Type.Boolean({ default: true, description: "Auto-activate matches" }))
+    activate: Type.Optional(
+      Type.Boolean({ default: true, description: "Auto-activate matches; set false when just listing tools" })
+    )
   });
 
   pi.registerTool<typeof ToolSearchSchema, Record<string, unknown>>({

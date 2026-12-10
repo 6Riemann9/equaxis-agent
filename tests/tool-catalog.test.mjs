@@ -162,4 +162,23 @@ test("tool_search 收紧低分长尾误激活并跳过被连接器策略 block �
     if (prevPolicies === undefined) delete process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES;
     else process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES = prevPolicies;
   }
+
+  // 4) 跨 >=3 个命名空间且 >=8 个 token 的宽泛盘点查询默认不自动激活（保护 KV Cache），显式 activate=true 时激活
+  const callsBeforeBroad = setActiveCalls.length;
+  const broadQuery = "web search crawl workflow skill lsp settings panel list";
+  const broadDefaultRes = await registeredTool.execute("tc-broad-default", {
+    query: broadQuery,
+    limit: 5
+  });
+  assert.ok(broadDefaultRes.details.candidates.length >= 3);
+  assert.deepEqual(broadDefaultRes.details.activated, []);
+  assert.equal(setActiveCalls.length, callsBeforeBroad);
+
+  const broadExplicitRes = await registeredTool.execute("tc-broad-explicit", {
+    query: broadQuery,
+    limit: 5,
+    activate: true
+  });
+  assert.ok(broadExplicitRes.details.activated.length >= 1);
+  assert.equal(setActiveCalls.length, callsBeforeBroad + 1);
 });

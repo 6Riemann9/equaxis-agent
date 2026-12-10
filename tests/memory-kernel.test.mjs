@@ -986,6 +986,9 @@ test("memory retriever rejects single-char CJK noise on chitchat and unrelated c
   const githubCrossTopic = await findRelevantMemories(memRoot, "你能帮我看看github的一些新项目吗");
   assert.deepEqual(githubCrossTopic, []);
 
+  // 2b) 宽泛工具盘点问句不得通过“工具/现在/使用”等中文泛词误召回 PowerShell 或开发规范笔记
+  assert.deepEqual(await findRelevantMemories(memRoot, "你现在有什么工具可以使用"), []);
+
   // 3) 强相关查询应精确召回目标笔记，并由相对分差门控剔除低分尾噪
   const rustHits = await findRelevantMemories(memRoot, "帮我用 rust 写个工具");
   assert.ok(rustHits.length >= 1 && rustHits.length <= 2);
