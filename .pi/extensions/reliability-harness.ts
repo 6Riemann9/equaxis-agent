@@ -12,7 +12,7 @@ import { createToolInvocation } from "../../src/tool-contract.mjs";
 import { createHarnessRunController, recordL1GateDecision, requestSessionForkApproval, requestToolApproval } from "../../src/harness/approval-flow.mjs";
 import { applyCostBrakeAtTurnEnd, checkCostBrakeBeforeCall, checkTurnToolLimits, commitHighRiskToolCall, sessionUsageSummary } from "../../src/harness/budget-guard.mjs";
 import { checkRepeatedCallLimit, createLoopGuardState, evaluateConnectorPolicy, evaluateToolResultContractFromEvent, formatValidationFailureTrace, recordFileRead, resetLoopGuardTurn, validateAndTrackRepair, validateStaleEditAfterPolicy } from "../../src/harness/loop-guard.mjs";
-import { buildPlanModeMessage, createPermissionModeController, handlePlanModeAgentEnd, registerPermissionModeCommand } from "../../src/harness/permission-cli.mjs";
+import { buildPlanModeMessage, createPermissionModeController, handlePlanModeAgentEnd, registerPermissionModeCommand, resolveEffectiveShellSandboxed } from "../../src/harness/permission-cli.mjs";
 import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, compactToolInput, currentModelFromContext, initialHarnessState, isHarnessMode, persistedHarnessState, registerHarnessCommands, restoreHarnessState, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
 import { buildEquaxisSystemPrompt, stripPiBranding } from "../../src/harness/system-prompt.mjs";
 import { createHarnessHooksRunner } from "../../src/harness/hooks-bridge.mjs";
@@ -150,7 +150,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
         return undefined;
       };
 
-      let classification: { risk: string; reason: string; approval: boolean; redactInput?: boolean };
+      let classification: { risk: string; reason: string; approval: boolean; redactInput?: boolean; ruleId?: string; hasWriteTarget?: boolean };
       let rawTargetPath = "";
       try {
         const inputRecord = (event.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>;
@@ -164,7 +164,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
 
       if (desktopMode) {
         const outside = rawTargetPath ? isOutsideWorkspace(rawTargetPath, ctx.cwd) : false;
-        const desktopEval = evaluateDesktopPermission({ mode: desktopMode, toolName: event.toolName, input: event.input, classification, sandboxed, isOutsideWorkspace: outside });
+        const shellSandboxed = resolveEffectiveShellSandboxed({ cwd: ctx.cwd || services.paths.workspace, desktopMode, processSandboxed: sandboxed });
+        const desktopEval = evaluateDesktopPermission({ mode: desktopMode, toolName: event.toolName, input: event.input, classification, sandboxed, shellSandboxed, isOutsideWorkspace: outside });
         if (desktopEval.decision === "deny") return blockToolCall(ctx, event, classification, desktopEval.risk ?? RISK.BLOCKED, desktopEval.reason, { desktopPermissionMode: desktopMode });
         classification = desktopEval.decision === "ask"
           ? { ...classification, risk: desktopEval.risk ?? classification.risk, approval: true, reason: desktopEval.reason || classification.reason }

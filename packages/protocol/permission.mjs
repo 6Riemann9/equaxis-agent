@@ -523,6 +523,7 @@ export function evaluateDesktopPermissionMode({
   input = {},
   classification = { risk: RISK.MEDIUM, reason: "unclassified tool call", approval: false },
   sandboxed = false,
+  shellSandboxed = false,
   isOutsideWorkspace = false
 } = {}) {
   const isSandboxed = Boolean(sandboxed);
@@ -666,6 +667,24 @@ export function evaluateDesktopPermissionMode({
         risk: safeClass.risk ?? RISK.MEDIUM,
         reason: `Approval required in Default mode: ${safeClass.reason}`,
         sandboxed: isSandboxed
+      };
+    }
+    if (
+      isShellTool &&
+      Boolean(shellSandboxed) &&
+      safeClass.risk === RISK.MEDIUM &&
+      safeClass.ruleId === "shell.unallowlisted" &&
+      !safeClass.hasWriteTarget &&
+      !isOutsideWorkspace
+    ) {
+      return {
+        allowed: true,
+        decision: "allow",
+        mode,
+        risk: RISK.MEDIUM,
+        reason: "Sandboxed local shell command auto-approved in Default mode (no high-risk or mutating rule matched)",
+        sandboxed: isSandboxed,
+        shellSandboxed: true
       };
     }
     if (isShellTool && safeClass.risk !== RISK.LOW) {

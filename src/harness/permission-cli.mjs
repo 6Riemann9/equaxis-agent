@@ -9,6 +9,7 @@ import {
   listSessionApprovalRules,
   revokeSessionApprovalRule
 } from "./approval-flow.mjs";
+import { loadEquaxisConfigLayers } from "../equaxis-config.mjs";
 
 const VALID_MODES_TEXT = PERMISSION_MODES.map((m) => m.id).join(", ");
 const PLAN_EXIT_MODES = new Set(["acceptEdits", "default", "auto"]);
@@ -60,6 +61,36 @@ export function createPermissionModeController({ readEnvMode = readDesktopPermis
       activeMode = nextMode;
     }
   };
+}
+
+/**
+ * 判定当前工作区在 Desktop Default 模式下是否处于受信任且真正生效的隔离沙箱内。
+ * 仅在受信任项目且非 host/ssh 回退时开启沙箱内无害非白名单脚本降噪放行（fail-closed）。
+ * @param {{ cwd?: string; desktopMode?: string | null; processSandboxed?: boolean; env?: Record<string, string | undefined> }} [params]
+ * @returns {boolean}
+ */
+export function resolveEffectiveShellSandboxed({
+  cwd,
+  desktopMode,
+  processSandboxed = false,
+  env = process.env
+} = {}) {
+  if (desktopMode !== "default" || !cwd) return false;
+  try {
+    const layers = loadEquaxisConfigLayers(cwd);
+    if (layers?.projectTrusted !== true) return false;
+    const rawExecEnv = String(env?.EQUAXIS_DESKTOP_EXECUTION_ENV ?? "").trim().toLowerCase();
+    if (rawExecEnv === "ssh" || rawExecEnv === "host") return false;
+    if (rawExecEnv === "cloud" || Boolean(processSandboxed)) return true;
+    const sbCfg = layers?.effective?.sandbox ?? {};
+    const enabled = sbCfg.enabled !== false;
+    const fallbackAllowed = sbCfg.fallbackAllowed === true;
+    const effectiveTier = String(sbCfg.defaultTier ?? "os-sandbox").trim().toLowerCase();
+    return enabled && !fallbackAllowed && (effectiveTier === "os-sandbox" || effectiveTier === "container");
+  } catch {
+    // catch-ok: 配置层读取失败时保守关闭沙箱自动放行（fail-closed）
+    return false;
+  }
 }
 
 /**

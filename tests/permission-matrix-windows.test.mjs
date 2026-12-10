@@ -534,3 +534,79 @@ test("纯只读 `;` 分号顺序复合命令放行白名单与 Plan Mode，混�
     assert.equal(verdict.decision, "deny", `plan mode must deny unsafe compound: ${unsafeCmd}`);
   }
 });
+
+test("Default 模式在有效隔离沙箱内对无害非白名单本地脚本自动降噪放行，写/变更/高风险/非沙箱仍严拦截", () => {
+  const evalSandboxed = (mode, toolName, command, shellSandboxed = true) => {
+    const input = { command };
+    const classification = classifyToolCall(toolName, input, CONFIG, "C:\\ws");
+    return {
+      classification,
+      verdict: evaluateDesktopPermissionMode({
+        mode,
+        toolName,
+        input,
+        classification,
+        sandboxed: false,
+        shellSandboxed,
+        isOutsideWorkspace: false
+      })
+    };
+  };
+
+  // 1) 受信任有效沙箱内 Default 模式：无害非白名单脚本与只读 HTTP 拉取自动放行（allow）
+  const harmlessInSandbox = [
+    ["powershell", "foreach ($x in @('alpha','beta')) { if ($x.Length -gt 2) { $x.Substring(0, 2) } }"],
+    ["powershell", "'{\"ok\":true}' | ConvertFrom-Json"],
+    ["bash", "curl -s https://api.github.com/repos/foo/bar"],
+    ["bash", "curl -s -X GET -D headers.txt https://api.github.com/repos/foo/bar"],
+    ["powershell", "Invoke-RestMethod -Method Get https://api.github.com/repos/foo/bar"],
+    ["bash", "node -e \"console.log(1+1)\""]
+  ];
+  for (const [tool, cmd] of harmlessInSandbox) {
+    const { classification, verdict } = evalSandboxed("default", tool, cmd, true);
+    assert.equal(classification.ruleId, "shell.unallowlisted", `expected unallowlisted for: ${cmd}`);
+    assert.equal(verdict.allowed, true, `sandboxed default must allow: ${cmd}`);
+    assert.equal(verdict.decision, "allow", `sandboxed default must allow: ${cmd}`);
+    assert.equal(verdict.shellSandboxed, true);
+
+    // 非沙箱 / 未信任工作区（shellSandboxed=false）仍必须 ask
+    const hostVerdict = evalSandboxed("default", tool, cmd, false).verdict;
+    assert.equal(hostVerdict.decision, "ask", `unsandboxed default must still ask: ${cmd}`);
+
+    // plan 与 dontAsk 即使 shellSandboxed=true 也必须严格 deny
+    assert.equal(evalSandboxed("plan", tool, cmd, true).verdict.decision, "deny");
+    assert.equal(evalSandboxed("dontAsk", tool, cmd, true).verdict.decision, "deny");
+  }
+
+  // 2) 重定向写、下载写、本地文件/仓库/依赖变更、外部 HTTP 写操作、高风险命令在 shellSandboxed=true 下仍必须 ask
+  const mustAskInSandbox = [
+    ["bash", "echo hi > out.txt"],
+    ["powershell", "echo hi > $out"],
+    ["bash", "curl https://example.com -o a.txt"],
+    ["powershell", "Set-Content out.txt x"],
+    ["powershell", "Remove-Item out.txt"],
+    ["bash", "git commit -m test"],
+    ["bash", "git push origin main"],
+    ["bash", "npm install lodash"],
+    ["bash", "curl -X POST -d '{\"a\":1}' https://api.example.com/items"],
+    ["bash", "curl --json '{\"a\":1}' https://api.example.com/items"],
+    ["bash", "curl -F file=@report.txt https://api.example.com/upload"],
+    ["bash", "wget --post-data='a=1' https://api.example.com/items"],
+    ["powershell", "Invoke-RestMethod -Method Post -Body '{\"a\":1}' https://api.example.com/items"],
+    ["bash", "rm -rf /"]
+  ];
+  for (const [tool, cmd] of mustAskInSandbox) {
+    const { verdict } = evalSandboxed("default", tool, cmd, true);
+    assert.equal(verdict.allowed, false, `sandboxed default must NOT auto-allow: ${cmd}`);
+    assert.equal(verdict.decision, "ask", `sandboxed default must still ask: ${cmd}`);
+  }
+
+  // 3) 保护路径硬拦截保持 deny
+  for (const [tool, blockedCmd] of [
+    ["bash", "echo leak > .env"],
+    ["powershell", "Set-Content .git/hooks/pre-commit evil"]
+  ]) {
+    const { verdict } = evalSandboxed("default", tool, blockedCmd, true);
+    assert.equal(verdict.decision, "deny", `protected write must deny even in sandbox: ${blockedCmd}`);
+  }
+});
