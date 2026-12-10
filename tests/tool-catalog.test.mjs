@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createToolCatalog, defaultToolCatalog } from "../src/tool-catalog.mjs";
@@ -181,4 +183,71 @@ test("tool_search 收紧低分长尾误激活并跳过被连接器策略 block �
   });
   assert.ok(broadExplicitRes.details.activated.length >= 1);
   assert.equal(setActiveCalls.length, callsBeforeBroad + 1);
+});
+
+test("firecrawl-search 缺失 FIRECRAWL_API_KEY 时跳过注册；tool_search 尊重 toolRouting.maxCandidates", async (t) => {
+  const fcUrl = pathToFileURL(
+    path.resolve(".pi/extensions/vendor/my-pi-setup/extensions/firecrawl-search/index.ts")
+  ).href;
+  const { default: firecrawlTools, hasFirecrawlApiKey } = await import(`${fcUrl}?v=fc-gate`);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-fc-gate-"));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const missingEnvFile = path.join(tmpRoot, "missing.env");
+
+  assert.equal(hasFirecrawlApiKey({ env: {}, envFilePath: missingEnvFile }), false);
+  const noKeyTools = [];
+  firecrawlTools(
+    { registerTool: (def) => noKeyTools.push(def.name) },
+    { env: {}, envFilePath: missingEnvFile }
+  );
+  assert.deepEqual(noKeyTools, []);
+
+  assert.equal(hasFirecrawlApiKey({ env: { FIRECRAWL_API_KEY: "fc-demo-key" }, envFilePath: missingEnvFile }), true);
+  const withKeyTools = [];
+  firecrawlTools(
+    { registerTool: (def) => withKeyTools.push({ name: def.name, defaultActive: def.defaultActive }) },
+    { env: { FIRECRAWL_API_KEY: "fc-demo-key" }, envFilePath: missingEnvFile }
+  );
+  assert.deepEqual(withKeyTools, [
+    { name: "search", defaultActive: false },
+    { name: "crawl", defaultActive: false },
+    { name: "scrape", defaultActive: false }
+  ]);
+
+  // tool_search 在省略 limit 时读取工作区 reliability.toolRouting.maxCandidates
+  const ws = path.join(tmpRoot, "ws");
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, reliability: { toolRouting: { enabled: true, maxCandidates: 2 } } }),
+    "utf8"
+  );
+  const extUrl = pathToFileURL(path.resolve(".pi/extensions/tool-catalog.ts")).href;
+  const { default: toolCatalogExt } = await import(`${extUrl}?v=max-candidates`);
+  let toolSearchDef = null;
+  const handlers = new Map();
+  const extTools = Array.from({ length: 6 }, (_, idx) => ({
+    name: `swarm_extra_${idx}`,
+    exposure: "deferred",
+    description: "swarm board helper tool"
+  }));
+  const mockPi = {
+    getAllTools: () => extTools,
+    getActiveTools: () => [],
+    setActiveTools: () => {},
+    registerTool: (def) => {
+      toolSearchDef = def;
+    },
+    on: (ev, fn) => {
+      if (!handlers.has(ev)) handlers.set(ev, []);
+      handlers.get(ev).push(fn);
+    }
+  };
+  toolCatalogExt(mockPi);
+  for (const h of handlers.get("session_start") ?? []) {
+    await h({ reason: "startup" }, { cwd: ws });
+  }
+  const capped = await toolSearchDef.execute("tc-cap", { query: "swarm" }, undefined, undefined, { cwd: ws });
+  assert.equal(capped.details.candidates.length, 2);
 });

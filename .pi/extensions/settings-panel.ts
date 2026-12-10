@@ -351,7 +351,7 @@ export default function settingsPanelExtension(pi: ExtensionAPI) {
     name: "settings_panel",
     label: "设置中心",
     description: "只读检视 Equaxis 7 大分组及 Pi settings.json 的生效配置与 4 层来源。",
-    defaultActive: false,
+    defaultActive: true,
     parameters: Type.Object({
       action: Type.Optional(Type.Union([Type.Literal("list-sections"), Type.Literal("view")])),
       section: Type.Optional(Type.String({ description: "分组 ID（appearance/models/governance/memory/tasks/extensions/monitoring）" })),

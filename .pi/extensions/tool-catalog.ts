@@ -1,9 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { isUnrestrictedPermissionMode } from "#protocol/permission";
 import { createLazyService } from "../../src/lazy-lifecycle.mjs";
 
 interface ToolCatalogExtensionOptions {
   loadCatalog?: () => Promise<typeof import("../../src/tool-catalog.mjs")["defaultToolCatalog"]>;
+  maxCandidates?: number;
 }
 
 interface CandidateEntry {
@@ -34,7 +36,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
   } | null> | null = null;
 
   async function resolveCandidatePolicies(candidates: CandidateEntry[]): Promise<CandidateEntry[]> {
-    if (process.env.EQUAXIS_DESKTOP_PERMISSION_MODE?.trim() === "zen") return candidates;
+    if (isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE)) return candidates;
     const rawPolicies = process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES;
     if (!rawPolicies?.trim() || candidates.length === 0) return candidates;
     if (!connectorPolicyEvaluatorPromise) {
@@ -299,19 +301,45 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     )
   });
 
+  let lastSessionCwd: string | undefined;
+
+  pi.on("session_start", async (_event, ctx) => {
+    lastSessionCwd = ctx?.cwd;
+  });
+
+  async function resolveDefaultSearchLimit(ctx?: { cwd?: string }): Promise<number> {
+    const explicit = Number(options.maxCandidates);
+    if (Number.isFinite(explicit) && explicit >= 1) {
+      return Math.min(10, Math.max(1, Math.trunc(explicit)));
+    }
+    const targetCwd = ctx?.cwd ?? lastSessionCwd;
+    if (!targetCwd) return 5;
+    try {
+      const { loadEquaxisConfig } = await import("../../src/equaxis-config.mjs");
+      const cfg = loadEquaxisConfig(targetCwd);
+      const configured = Number(cfg?.reliability?.toolRouting?.maxCandidates ?? 5);
+      if (Number.isFinite(configured) && configured >= 1) {
+        return Math.min(10, Math.max(1, Math.trunc(configured)));
+      }
+    } catch {
+      // catch-ok: 工作区无配置或测试 mock 受限时安全回退默认 5 个候选
+    }
+    return 5;
+  }
+
   pi.registerTool<typeof ToolSearchSchema, Record<string, unknown>>({
     name: "tool_search",
     label: "Tool Search",
     description:
-      "Search and auto-activate deferred Equaxis & MCP tools (web_search, web_crawl, browser_action, swarm, subagent_*, wiki_*, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, MCP).",
+      "Search and auto-activate deferred Equaxis & MCP tools (browser_action, swarm, subagent_*, wiki_*, lsp_query, skill_*, ast_*, code_graph_*, MCP).",
     promptSnippet: "Find and activate deferred Equaxis/MCP tools by task or capability",
     promptGuidelines: [
-      "Deferred specialty tools (web_search, web_crawl, browser_action, swarm, subagent_*, wiki_*, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, MCP) start hidden; call tool_search to activate them before use."
+      "Deferred specialty tools (browser_action, swarm, subagent_*, wiki_*, lsp_query, skill_*, ast_*, code_graph_*, MCP) start hidden; call tool_search to activate them before use."
     ],
     parameters: ToolSearchSchema,
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const mcpResults = liveMcpCandidates(params.query, params.namespace);
-      const limit = params.limit ?? 5;
+      const limit = params.limit ?? (await resolveDefaultSearchLimit(ctx as { cwd?: string } | undefined));
       const init = await catalogService.tryEnsure();
       if (!init.ok) {
         const fallbackExt = liveExtensionCandidates(params.query, params.namespace, new Set(mcpResults.map((item) => item.name)));

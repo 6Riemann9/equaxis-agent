@@ -7,25 +7,25 @@ interface WebCrawlerExtensionOptions {
 }
 
 const WEB_SEARCH_PARAMS = Type.Object({
-  query: Type.String({ minLength: 1, description: "Search keywords or question" }),
-  maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, default: 5, description: "Maximum results to return" })),
-  domains: Type.Optional(Type.Array(Type.String(), { maxItems: 8, description: "Optional allowlisted domains (e.g. ['developer.apple.com'])" })),
-  freshness: Type.Optional(Type.Union([Type.Literal("day"), Type.Literal("week"), Type.Literal("month"), Type.Literal("year")], { description: "Optional recency filter" })),
-  fetchTop: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, default: 0, description: "Automatically fetch Markdown excerpts for top N results" })),
+  query: Type.String({ minLength: 1, description: "Search query" }),
+  maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, default: 5, description: "Max results" })),
+  domains: Type.Optional(Type.Array(Type.String(), { maxItems: 8, description: "Domain allowlist" })),
+  freshness: Type.Optional(Type.Union([Type.Literal("day"), Type.Literal("week"), Type.Literal("month"), Type.Literal("year")], { description: "Recency filter" })),
+  fetchTop: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, default: 0, description: "Fetch Markdown for top N results" })),
   provider: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("tavily"), Type.Literal("brave"), Type.Literal("serper"), Type.Literal("exa"), Type.Literal("duckduckgo"), Type.Literal("bing"), Type.Literal("wikipedia")], { default: "auto" })),
-  timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 30000, default: 12000, description: "Per-engine timeout in milliseconds" }))
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 30000, default: 12000, description: "Timeout (ms)" }))
 });
 
 const WEB_CRAWL_PARAMS = Type.Object({
-  url: Type.Optional(Type.String({ description: "Single HTTP or HTTPS URL to fetch" })),
-  urls: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 5, description: "Batch HTTP/HTTPS URLs to fetch in parallel (up to 5)" })),
-  format: Type.Optional(Type.Union([Type.Literal("markdown"), Type.Literal("text")], { default: "markdown", description: "Output body format" })),
-  maxPages: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, default: 1, description: "Maximum pages to fetch" })),
-  maxDepth: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, default: 0, description: "Link-following depth" })),
-  sameOrigin: Type.Optional(Type.Boolean({ default: true, description: "Only follow links on the start URL origin" })),
-  includeLinks: Type.Optional(Type.Boolean({ default: false, description: "Include extracted links in the result" })),
-  maxCharsPerPage: Type.Optional(Type.Integer({ minimum: 500, maximum: 30000, default: 10000, description: "Maximum extracted text characters per page" })),
-  timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 30000, default: 12000, description: "Per-page timeout in milliseconds" }))
+  url: Type.Optional(Type.String({ description: "Single HTTP(S) URL" })),
+  urls: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 5, description: "Batch HTTP(S) URLs (up to 5)" })),
+  format: Type.Optional(Type.Union([Type.Literal("markdown"), Type.Literal("text")], { default: "markdown", description: "Output format" })),
+  maxPages: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, default: 1, description: "Max pages" })),
+  maxDepth: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, default: 0, description: "Link depth" })),
+  sameOrigin: Type.Optional(Type.Boolean({ default: true, description: "Stay on start origin" })),
+  includeLinks: Type.Optional(Type.Boolean({ default: false, description: "Include extracted links" })),
+  maxCharsPerPage: Type.Optional(Type.Integer({ minimum: 500, maximum: 30000, default: 10000, description: "Max chars per page" })),
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 30000, default: 12000, description: "Timeout (ms)" }))
 });
 
 export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawlerExtensionOptions = {}): void {
@@ -39,8 +39,8 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
   pi.registerTool({
     name: "web_search",
     label: "Web Search",
-    defaultActive: false,
-    description: "Search public web content for unfamiliar libraries, specs, or current documentation via zero-config multi-engine cascade (DuckDuckGo -> Bing -> Wikipedia, plus configured API keys). Set fetchTop=1..3 for Markdown excerpts or follow up with web_crawl.",
+    defaultActive: true,
+    description: "Search public web content via zero-config multi-engine cascade (DuckDuckGo/Bing/Wikipedia + configured APIs). Use fetchTop=1..3 or web_crawl for page bodies.",
     parameters: WEB_SEARCH_PARAMS,
     async execute(_toolCallId, params, signal, onUpdate) {
       onUpdate?.({ content: [{ type: "text", text: `Searching web: ${params.query}` }], details: undefined });
@@ -63,8 +63,8 @@ export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawle
   pi.registerTool({
     name: "web_crawl",
     label: "Web Crawl",
-    defaultActive: false,
-    description: "Fetch one or up to 5 public HTTP/HTTPS webpages in parallel, extract clean Markdown or text, and optionally follow same-origin links (strict SSRF protection; do not use for localhost/private-network/non-HTTP URLs—use browser_action for JS-rendered pages).",
+    defaultActive: true,
+    description: "Fetch 1..5 public HTTP(S) pages as clean Markdown/text with SSRF checks (use browser_action for localhost/JS-rendered pages).",
     parameters: WEB_CRAWL_PARAMS,
     async execute(_toolCallId, params, signal, onUpdate) {
       const targetLabel = params.url ?? params.urls?.join(", ") ?? "";

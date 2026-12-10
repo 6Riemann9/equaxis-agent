@@ -430,7 +430,7 @@ test("settings-panel.ts 保持薄入口懒加载、无禁词、并注册 /config
   assert.ok(commands.has("config"));
   assert.ok(commands.has("equaxis-settings"));
   assert.ok(shortcuts.has("f2"));
-  assert.equal(tools.get("settings_panel")?.defaultActive, false);
+  assert.equal(tools.get("settings_panel")?.defaultActive, true);
   assert.equal(getLazyServiceByName("settings-panel", mockPi)?.snapshot().status, "idle");
 
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR;

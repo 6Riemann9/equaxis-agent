@@ -24,10 +24,16 @@ import {
   SEARCH_TOOL_DESCRIPTION,
 } from "./prompt.ts";
 
-function readEnvValue(name: string) {
-  if (process.env[name]) return process.env[name];
+export interface FirecrawlToolsOptions {
+  env?: Record<string, string | undefined>;
+  envFilePath?: string;
+}
 
-  const envPath = join(homedir(), ".pi", "agent", ".env");
+function readEnvValue(name: string, options: FirecrawlToolsOptions = {}) {
+  const envMap = options.env ?? process.env;
+  if (envMap[name]) return envMap[name];
+
+  const envPath = options.envFilePath ?? join(homedir(), ".pi", "agent", ".env");
   let envText = "";
 
   try {
@@ -57,6 +63,10 @@ function readEnvValue(name: string) {
   }
 
   return undefined;
+}
+
+export function hasFirecrawlApiKey(options: FirecrawlToolsOptions = {}): boolean {
+  return Boolean(readEnvValue("FIRECRAWL_API_KEY", options)?.trim());
 }
 
 class MissingApiKeyError extends Data.TaggedError("MissingApiKeyError")<{
@@ -225,7 +235,11 @@ async function runFirecrawl<T>(
   throw operationError(operation, Cause.squash(exit.cause));
 }
 
-export default function firecrawlTools(pi: ExtensionAPI) {
+export default function firecrawlTools(pi: ExtensionAPI, options: FirecrawlToolsOptions = {}) {
+  if (!hasFirecrawlApiKey(options)) {
+    return;
+  }
+
   pi.registerTool({
     name: "search",
     label: "Search Web",
