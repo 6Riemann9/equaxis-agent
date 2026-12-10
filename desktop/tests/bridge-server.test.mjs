@@ -90,20 +90,29 @@ test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin,
   withIsolatedHome(t, "equaxis-bs-home-");
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-bs-state-"));
   t.after(() => fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const rendererDistDir = path.join(stateDir, "renderer-dist");
+  fs.mkdirSync(rendererDistDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(rendererDistDir, "index.html"),
+    '<!doctype html><html><head><title>Equaxis</title></head><body><div id="root"></div></body></html>',
+    "utf8"
+  );
+  const runtime = new DesktopRuntime({
+    desktopRoot,
+    repoRoot,
+    defaultCwd: repoRoot,
+    uiStateFile: path.join(stateDir, "ui-state.json"),
+    // 隔离 settingsFile 与 projectsFile，避免测试读取宿主机 ~/.equaxis 配置
+    settingsFile: path.join(stateDir, "desktop-settings.json"),
+    projectsFile: path.join(stateDir, "projects.json"),
+    scratchSessionsDir: path.join(stateDir, "scratch-sessions"),
+    autoStartScheduleRunner: false
+  });
   const handle = await startDesktopBridgeServer({
     port: 0,
-    runtime: new DesktopRuntime({
-      desktopRoot,
-      repoRoot,
-      defaultCwd: repoRoot,
-      uiStateFile: path.join(stateDir, "ui-state.json"),
-      // 隔离 settingsFile 与 projectsFile，避免测试读取宿主机 ~/.equaxis 配置
-      settingsFile: path.join(stateDir, "desktop-settings.json"),
-      projectsFile: path.join(stateDir, "projects.json"),
-      scratchSessionsDir: path.join(stateDir, "scratch-sessions"),
-      autoStartScheduleRunner: false
-    }),
-    ownsRuntime: true
+    runtime,
+    ownsRuntime: true,
+    rendererDistDir
   });
   t.after(async () => {
     await handle.close();
@@ -127,9 +136,32 @@ test("bridge-server serves loopback HTTP/RPC/WS and enforces token, Host/Origin,
   assert.match(homeCsp, /frame-ancestors 'none'/);
   assert.match(homeCsp, /form-action 'none'/);
   assert.ok(
-    homeCsp.includes(`ws://127.0.0.1:${handle.port}`) || homeCsp.includes("default-src 'none'"),
-    "Bridge 首页响应必须附带严格 CSP"
+    homeCsp.includes(`ws://127.0.0.1:${handle.port}`),
+    "已构建前端的 Bridge 首页响应必须附带严格 CSP"
   );
+
+  // 未构建前端产物时的静态降级提示页严禁注入 bridge authToken，并附带严格隔离响应头
+  const unbuiltHandle = await startDesktopBridgeServer({
+    port: 0,
+    runtime,
+    ownsRuntime: false,
+    rendererDistDir: path.join(stateDir, "missing-renderer-dist")
+  });
+  try {
+    const unbuiltRes = await fetch(`${unbuiltHandle.url}/`);
+    assert.equal(unbuiltRes.status, 200);
+    const unbuiltHtml = await unbuiltRes.text();
+    assert.match(unbuiltHtml, /Renderer bundle not built yet/);
+    assert.equal(unbuiltHtml.includes("equaxis-bridge-token"), false);
+    assert.equal(unbuiltHtml.includes(unbuiltHandle.authToken), false);
+    assert.equal(
+      unbuiltRes.headers.get("content-security-policy"),
+      "default-src 'none'; style-src 'unsafe-inline'"
+    );
+    assert.equal(unbuiltRes.headers.get("x-frame-options"), "DENY");
+  } finally {
+    await unbuiltHandle.close();
+  }
 
   const unauthBootRes = await fetch(`${handle.url}/api/bootstrap`);
   assert.equal(unauthBootRes.status, 401);
