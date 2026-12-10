@@ -112,6 +112,8 @@ test("7 大中文分组元数据完备且 compaction.* 归属已修正为 equaxi
   const mon = CONFIG_SECTIONS.find((s) => s.id === "monitoring");
   assert.ok(mon.keys.some((k) => k.key === "compaction.contextHygiene.spillByteLimit"));
   assert.ok(mon.keys.some((k) => k.key === "compaction.contextHygiene.spillLineLimit"));
+  assert.ok(mon.keys.some((k) => k.key === "compaction.contextHygiene.headLines"));
+  assert.ok(mon.keys.some((k) => k.key === "compaction.contextHygiene.tailLines"));
   const compactionKeys = mon.keys.filter((k) => k.key.startsWith("compaction."));
   assert.ok(compactionKeys.length >= 3);
   for (const ck of compactionKeys) {

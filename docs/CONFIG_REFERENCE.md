@@ -256,8 +256,8 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `compaction.autoContinue` | boolean | `true` | 压缩完成后配合 Todos 任务图无缝自动继续执行。 |
 | `compaction.contextHygiene.spillByteLimit` | integer (min 4096, max 524288) | `32768` | 非结构化工具输出超过该字节数 (4096..524288) 后转储为磁盘日志并用头尾预览替换（检查类工具放宽 2x）。 |
 | `compaction.contextHygiene.spillLineLimit` | integer (min 50, max 5000) | `300` | 非结构化工具输出超过该行数 (50..5000) 后触发头尾预览与磁盘转储（检查类工具放宽 3x）。 |
-| `compaction.contextHygiene.headLines` | integer (min 10, max 500) | `60` | — |
-| `compaction.contextHygiene.tailLines` | integer (min 10, max 500) | `40` | — |
+| `compaction.contextHygiene.headLines` | integer (min 10, max 500) | `60` | 工具输出触发溢写转储时，上下文内联预览保留的开头行数 (10..500，默认 60)。 |
+| `compaction.contextHygiene.tailLines` | integer (min 10, max 500) | `40` | 工具输出触发溢写转储时，上下文内联预览保留的末尾行数 (10..500，默认 40)。 |
 
 ### `protocols`
 
