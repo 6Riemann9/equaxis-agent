@@ -19,8 +19,9 @@ export const SwarmOverviewHeader: React.FC<{
   onRefresh: () => void;
 }> = ({ activeSwarm, swarmList, viewTab, locale, swarmLoading, onSelectSwarm, onChangeTab, onRefresh }) => {
   const t = useT(locale);
-  const workingCount = activeSwarm.workers.filter((w) => w.state === "working").length;
-  const totalCount = activeSwarm.workers.length;
+  const visibleWorkers = activeSwarm.workers.filter((w) => w.state !== "killed");
+  const workingCount = visibleWorkers.filter((w) => w.state === "working").length;
+  const totalCount = visibleWorkers.length;
   const boardCount = activeSwarm.board?.length ?? 0;
   const computedCost =
     activeSwarm.totalCostUsd ?? activeSwarm.workers.reduce((acc, w) => acc + (w.totalCostUsd ?? 0), 0);
@@ -34,9 +35,9 @@ export const SwarmOverviewHeader: React.FC<{
 
   return (
     <header className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-3 pt-2">
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-          <PixelBeeAvatar name="coordinator" state={workingCount > 0 ? "active" : "waiting"} size={20} />
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pb-1.5">
+        <div className="flex min-w-[160px] flex-1 items-center gap-2">
+          <PixelBeeAvatar name="coordinator" state={workingCount > 0 ? "active" : "waiting"} size={20} className="shrink-0" />
           {swarmList.length > 1 ? (
             <EquaxisSelect
               size="sm"
@@ -44,32 +45,32 @@ export const SwarmOverviewHeader: React.FC<{
               value={activeSwarm.swarmId}
               options={swarmList.map((item) => ({ value: item.swarmId, label: item.title || item.swarmId }))}
               onChange={onSelectSwarm}
-              className="max-w-[220px]"
+              className="min-w-[110px] max-w-[220px] flex-1"
             />
           ) : (
-            <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+            <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-[var(--text-primary)]">
               {activeSwarm.title || activeSwarm.plan?.title || activeSwarm.swarmId}
             </span>
           )}
-          <span className="rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)]">
-            {t("ccs.swarm.workingCount", { working: workingCount, total: totalCount })}
-          </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          <span className="hidden items-center gap-1 text-[10.5px] font-medium text-[var(--status-ok)] sm:inline-flex">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)]">
+            {t("ccs.swarm.workingCount", { working: workingCount, total: totalCount })}
+          </span>
+          <span className="hidden shrink-0 whitespace-nowrap items-center gap-1 text-[10.5px] font-medium text-[var(--status-ok)] @md:inline-flex">
             <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
             {t("ccs.swarm.live")}
           </span>
           <span
             data-testid="swarm-cost-badge"
-            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+            className={`inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums ${
               activeSwarm.costBrakeTriggered
                 ? "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
                 : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
             }`}
           >
-            <DollarSign className="h-3 w-3" />
+            <DollarSign className="h-3 w-3 shrink-0" />
             <span>
               {computedCost.toFixed(4)}
               {typeof activeSwarm.budgetUsd === "number" ? ` / ${activeSwarm.budgetUsd.toFixed(2)}` : ""}
@@ -82,14 +83,14 @@ export const SwarmOverviewHeader: React.FC<{
             onClick={onRefresh}
             aria-label={t("a11y.refreshSwarmOverview")}
             title={t("a11y.refreshSwarmOverview")}
-            className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
           >
             {swarmLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
           </button>
         </div>
       </div>
 
-      <nav data-testid="swarm-view-tabs" className="flex items-center gap-4 overflow-x-auto text-[11.5px]">
+      <nav data-testid="swarm-view-tabs" className="flex items-center gap-3 overflow-x-auto text-[11.5px]">
         {tabs.map((tab) => {
           const active = viewTab === tab.id;
           return (

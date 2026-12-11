@@ -448,6 +448,7 @@ export function createRosterStore({
     }));
     return {
       swarmId: safeSwarmId,
+      ...(roster.coordinatorSessionId ? { sessionId: roster.coordinatorSessionId } : {}),
       title: roster.title,
       status: roster.status,
       cwd: roster.cwd,

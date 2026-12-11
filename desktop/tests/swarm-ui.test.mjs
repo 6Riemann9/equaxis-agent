@@ -72,6 +72,7 @@ async function loadCompiledModules() {
           stdin: {
             contents: [
               'export { SwarmOverviewPane } from "./src/renderer/components/SwarmOverviewPane.tsx";',
+              'export { SwarmOverviewHeader } from "./src/renderer/components/swarm/SwarmPlanSection.tsx";',
               'export { SwarmRosterList } from "./src/renderer/components/swarm/SwarmRosterList.tsx";',
               'export { SwarmBoardFeed } from "./src/renderer/components/swarm/SwarmBoardFeed.tsx";',
               'export { SwarmWorktreeDrawer } from "./src/renderer/components/swarm/SwarmWorktreeDrawer.tsx";',
@@ -79,7 +80,8 @@ async function loadCompiledModules() {
               'export { SwarmHiveGraph } from "./src/renderer/components/swarm/SwarmHiveGraph.tsx";',
               'export { SwarmMessageActionBanner, SwarmWorkerSessionBanner, isSwarmToolName } from "./src/renderer/components/swarm/SwarmLaunchCard.tsx";',
               'export { SidebarSwarmBucket } from "./src/renderer/components/sidebar/SidebarSwarmBucket.tsx";',
-              'export { parseSwarmWorkerSession, findSessionForSwarmWorker, findReturnMainSession } from "./src/renderer/lib/swarm-sessions.ts";',
+              'export { SwarmMiniContent } from "./src/renderer/components/mini-rail/SwarmMiniContent.tsx";',
+              'export { parseSwarmWorkerSession, findSessionForSwarmWorker, findReturnMainSession, resolveSessionActiveSwarm, filterSwarmsForSession } from "./src/renderer/lib/swarm-sessions.ts";',
               'export { buildSidebarProjectGroups } from "./src/renderer/lib/sidebar-projects.ts";',
               'export { computeDropTarget, getZoneLabel } from "./src/renderer/lib/pane-drop-target.ts";',
               'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
@@ -506,7 +508,7 @@ test("SwarmOverviewPane SSR 验证空态、多 Worker 活跃态、消息板与 W
     "swarm-kill-worker-parser",
     "swarm-worker-card-ui-builder",
     "swarm-worker-card-verifier",
-    "swarm-worker-card-legacy-helper",
+    "swarm-killed-history-toggle",
     "swarm-board-feed",
     "swarm-board-head-seq",
     "swarm-board-msg-1",
@@ -519,10 +521,15 @@ test("SwarmOverviewPane SSR 验证空态、多 Worker 活跃态、消息板与 W
   ]) {
     assert.ok(activeHtml.includes(`data-testid="${testId}"`), `缺少 data-testid="${testId}"`);
   }
+  assert.equal(
+    activeHtml.includes('data-testid="swarm-worker-card-legacy-helper"'),
+    false,
+    "默认应隐藏已终止(killed)历史 Worker 卡片"
+  );
   assert.match(activeHtml, /等待唤醒/);
   assert.match(activeHtml, /执行中/);
   assert.match(activeHtml, /已休眠/);
-  assert.match(activeHtml, /已终止/);
+  assert.match(activeHtml, /查看已结束历史 \(1\)/);
   assert.match(activeHtml, /swarm\/parser-feat/);
 
   // 3. Worktree 有冲突态：列出冲突文件并禁用安全合入按钮
@@ -880,16 +887,16 @@ test("PixelBeeAvatar 差异化视觉、SwarmHiveGraph 蜂巢视图、SwarmLaunch
   assert.equal(wtReturnTarget?.id, "workspace-main-sess");
 });
 
-test("SwarmHiveGraph 独立 Worker 自动分簇且单簇不重叠，SwarmRosterList 防重叠与 SessionSidebar 挂载侧栏 Swarm 桶", async () => {
+test("SwarmHiveGraph 独立 Worker 自动分簇且单簇不重叠，SwarmRosterList 防重叠与 SessionSidebar 不再挂载侧栏 Swarm 桶", async () => {
   const { uiMod } = await loadCompiledModules();
   const { SwarmOverviewPane, SwarmHiveGraph, SwarmRosterList } = uiMod;
 
-  // 1. SessionSidebar 正式挂载 SidebarSwarmBucket 收纳 Swarm Worker 子对话
+  // 1. SessionSidebar 不再挂载 SidebarSwarmBucket 收纳 Swarm Worker 子对话
   const sidebarSrc = fs.readFileSync(
     path.join(desktopRoot, "src", "renderer", "components", "SessionSidebar.tsx"),
     "utf8"
   );
-  assert.equal(sidebarSrc.includes("SidebarSwarmBucket"), true, "SessionSidebar 应挂载 SidebarSwarmBucket 收纳 Swarm 子会话");
+  assert.equal(sidebarSrc.includes("SidebarSwarmBucket"), false, "SessionSidebar 不应再挂载 SidebarSwarmBucket 收纳 Swarm 子会话");
 
   // 2. <= 3 个独立命名 Worker（math-worker / greeter-worker）各自成簇，不再挤进同一「其他」六边形
   const twoWorkersSwarm = makeSampleSwarm({
@@ -979,11 +986,13 @@ test("PR-5 Swarm UX 修复：Worktree 失败态不绿显、Tabs 横向滚动、+
   assert.match(errDrawerHtml, /git merge-tree failed/);
   assert.doesNotMatch(errDrawerHtml, /data-testid="swarm-worktree-conflict-banner"/);
 
-  // 2) SwarmViewTabs 带 overflow-x-auto；SwarmHiveGraph 超 6 组展示 +N 且 zh 本地化 Completed；swarm-error-banner 带关闭按钮
+  // 2) SwarmViewTabs 带 overflow-x-auto；SwarmHiveGraph 超 6 组展示 +N 且默认过滤 killed 历史成员；swarm-error-banner 带关闭按钮
   const manyWorkers = Array.from({ length: 8 }, (_, idx) => [
-    { name: `group${idx + 1}-1`, state: idx === 0 ? "killed" : "working" },
+    { name: `group${idx + 1}-1`, state: idx === 0 ? "stopped" : "working" },
     { name: `group${idx + 1}-2`, state: "waiting" }
-  ]).flat();
+  ])
+    .flat()
+    .concat([{ name: "dead-legacy", state: "killed" }]);
   const bigSwarm = makeSampleSwarm({
     swarmId: "swarm-big",
     plan: undefined,
@@ -992,6 +1001,53 @@ test("PR-5 Swarm UX 修复：Worktree 失败态不绿显、Tabs 横向滚动、+
   const hiveBigHtml = renderToStaticMarkup(React.createElement(SwarmHiveGraph, { overview: bigSwarm, locale: "zh" }));
   assert.match(hiveBigHtml, /data-testid="swarm-hive-overflow-badge"[^>]*>\+2</);
   assert.match(hiveBigHtml, /已完成 1\/16/);
+  assert.equal(hiveBigHtml.includes("dead-legacy"), false, "SwarmHiveGraph 默认应过滤已终止(killed)历史成员");
+
+  // 2b) SwarmMessageActionBanner 与 SwarmMiniContent 默认过滤 killed 成员并在全为 killed 时回退空态
+  const { SwarmMessageActionBanner, SwarmMiniContent } = uiMod;
+  const sampleWithKilled = makeSampleSwarm();
+  useDesktopStore.setState({
+    locale: "zh",
+    swarmsById: { [sampleWithKilled.swarmId]: sampleWithKilled },
+    activeSwarmId: sampleWithKilled.swarmId,
+    activeSessionId: null
+  });
+  const bannerFilteredHtml = renderToStaticMarkup(
+    React.createElement(SwarmMessageActionBanner, {
+      locale: "zh",
+      tools: [
+        {
+          id: "t-swarm-filter",
+          name: "swarm",
+          status: "done",
+          argsSummary: '{"action":"status","swarmId":"swarm-wave2-demo"}'
+        }
+      ]
+    })
+  );
+  assert.equal(bannerFilteredHtml.includes("legacy-helper"), false, "SwarmMessageActionBanner 不应渲染 killed 头像");
+  assert.match(bannerFilteredHtml, />2\/3</);
+
+  const miniFilteredHtml = renderToStaticMarkup(
+    React.createElement(SwarmMiniContent, { locale: "zh", onRestore: () => {} })
+  );
+  assert.ok(miniFilteredHtml.includes("@parser"));
+  assert.equal(miniFilteredHtml.includes("legacy-helper"), false, "SwarmMiniContent 不应展示 killed 成员");
+
+  const onlyKilledSwarm = makeSampleSwarm({
+    swarmId: "swarm-only-killed",
+    workers: [{ name: "legacy-helper", state: "killed" }]
+  });
+  useDesktopStore.setState({
+    swarmsById: { [onlyKilledSwarm.swarmId]: onlyKilledSwarm },
+    activeSwarmId: onlyKilledSwarm.swarmId,
+    activeSessionId: null
+  });
+  const miniEmptyHtml = renderToStaticMarkup(
+    React.createElement(SwarmMiniContent, { locale: "zh", onRestore: () => {} })
+  );
+  assert.match(miniEmptyHtml, /暂无活跃 Swarm 编排/);
+  assert.equal(miniEmptyHtml.includes("legacy-helper"), false);
 
   useDesktopStore.setState({
     cwd: "/ws-a",
@@ -1046,6 +1102,131 @@ test("PR-5 Swarm UX 修复：Worktree 失败态不绿显、Tabs 横向滚动、+
     assert.equal(afterWs.activeSwarmId, null);
     assert.equal(afterWs.selectedWorkerDiff, null);
     assert.equal(afterWs.swarmError, null);
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
+test("Swarm 顶栏窄屏防压扁样式、新对话按会话隔离 Swarm 与 loadSwarmsList 不跨会话抢占 activeSwarmId", async () => {
+  const { uiMod } = await loadCompiledModules();
+  const {
+    SwarmOverviewHeader,
+    SwarmOverviewPane,
+    SwarmMiniContent,
+    resolveSessionActiveSwarm,
+    filterSwarmsForSession,
+    useDesktopStore
+  } = uiMod;
+
+  // 1) SwarmOverviewHeader 多 Swarm 窄屏防压扁样式：标题组 min-w-[160px]、下拉 min-w-[110px] + overflow-hidden、活跃数胶囊 whitespace-nowrap shrink-0
+  const stoppedSwarmA = makeSampleSwarm({
+    swarmId: "s-old-a",
+    sessionId: "sess-old",
+    title: "Swarm A",
+    workers: [
+      { name: "w1", state: "stopped" },
+      { name: "w2", state: "stopped" },
+      { name: "w3", state: "stopped" }
+    ]
+  });
+  const stoppedSwarmB = makeSampleSwarm({
+    swarmId: "s-old-b",
+    sessionId: "sess-old",
+    title: "Swarm B",
+    workers: [{ name: "w4", state: "stopped" }]
+  });
+  const narrowHeaderHtml = renderToStaticMarkup(
+    React.createElement(SwarmOverviewHeader, {
+      activeSwarm: stoppedSwarmA,
+      swarmList: [stoppedSwarmA, stoppedSwarmB],
+      viewTab: "overview",
+      locale: "zh",
+      swarmLoading: false,
+      onSelectSwarm: () => {},
+      onChangeTab: () => {},
+      onRefresh: () => {}
+    })
+  );
+  assert.match(narrowHeaderHtml, /flex min-w-\[160px\] flex-1 items-center gap-2/);
+  assert.match(narrowHeaderHtml, /min-w-\[110px\] max-w-\[220px\] flex-1/);
+  assert.match(narrowHeaderHtml, /overflow-hidden/);
+  assert.match(narrowHeaderHtml, /shrink-0 whitespace-nowrap[^>]*>0\/3 活跃/);
+
+  // 2) 新建对话按会话严格隔离：存在旧会话含 3 个 stopped 小蜜蜂的 Swarm 时，新会话应视为空态，切回旧会话则恢复
+  const swarmsById = {
+    [stoppedSwarmA.swarmId]: stoppedSwarmA,
+    [stoppedSwarmB.swarmId]: stoppedSwarmB
+  };
+  assert.equal(
+    resolveSessionActiveSwarm({
+      swarmsById,
+      activeSwarmId: null,
+      activeSessionId: "sess-brand-new",
+      sessions: []
+    }),
+    null,
+    "新对话没有所属 Swarm 时不得跨会话回退显示其他会话的 Swarm"
+  );
+  assert.deepEqual(
+    filterSwarmsForSession({
+      swarmsById,
+      activeSessionId: "sess-brand-new",
+      sessions: []
+    }),
+    []
+  );
+  const resolvedOld = resolveSessionActiveSwarm({
+    swarmsById,
+    activeSwarmId: null,
+    activeSessionId: "sess-old",
+    sessions: []
+  });
+  assert.equal(resolvedOld?.swarmId, "s-old-a");
+
+  useDesktopStore.setState({
+    cwd: repoRoot,
+    locale: "zh",
+    models: [],
+    sessions: [
+      { id: "sess-brand-new", path: "/tmp/new.jsonl", cwd: repoRoot, createdAt: "", updatedAt: "" },
+      { id: "sess-old", path: "/tmp/old.jsonl", cwd: repoRoot, createdAt: "", updatedAt: "" }
+    ],
+    activeSessionId: "sess-brand-new",
+    swarmsById,
+    activeSwarmId: null
+  });
+  const newSessionPaneHtml = renderToStaticMarkup(React.createElement(SwarmOverviewPane, { locale: "zh" }));
+  assert.match(newSessionPaneHtml, /data-testid="swarm-empty-state"/);
+  const newSessionMiniHtml = renderToStaticMarkup(
+    React.createElement(SwarmMiniContent, { locale: "zh", onRestore: () => {} })
+  );
+  assert.match(newSessionMiniHtml, /暂无活跃 Swarm 编排/);
+
+  useDesktopStore.setState({ activeSessionId: "sess-old", activeSwarmId: null });
+  const oldSessionPaneHtml = renderToStaticMarkup(React.createElement(SwarmOverviewPane, { locale: "zh" }));
+  assert.doesNotMatch(oldSessionPaneHtml, /data-testid="swarm-empty-state"/);
+  assert.match(oldSessionPaneHtml, /0\/3 活跃/);
+
+  // 3) loadSwarmsList 拉取其他会话历史 Swarm 时不污染当前新会话的 activeSwarmId
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    equaxis: {
+      isElectron: false,
+      platform: "win32",
+      swarmList: async () => ({ ok: true, swarms: [stoppedSwarmA, stoppedSwarmB] })
+    }
+  };
+  try {
+    useDesktopStore.setState({
+      cwd: repoRoot,
+      activeSessionId: "sess-brand-new",
+      swarmsById: {},
+      activeSwarmId: null
+    });
+    await useDesktopStore.getState().loadSwarmsList(repoRoot);
+    const st = useDesktopStore.getState();
+    assert.equal(st.activeSwarmId, null, "loadSwarmsList 不应为新对话强行选中其他会话的 Swarm");
+    assert.equal(Object.keys(st.swarmsById).length, 2);
   } finally {
     globalThis.window = prevWin;
   }

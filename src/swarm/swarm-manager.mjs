@@ -116,6 +116,18 @@ export function createSwarmManager({
     return ctx.store.buildOverview({ headSeq: boardRes.head, recentBoard: boardRes.messages });
   }
 
+  const compactOverviewForTool = (overview) => {
+    if (!overview || typeof overview !== "object") return overview;
+    const board = Array.isArray(overview.recentBoard) ? overview.recentBoard : [];
+    const recentBoard = board.slice(-10).map((msg) => {
+      if (!msg || typeof msg !== "object" || typeof msg.text !== "string" || msg.text.length <= 400) {
+        return msg;
+      }
+      return { ...msg, text: `${msg.text.slice(0, 400)}…` };
+    });
+    return { ...overview, recentBoard };
+  };
+
   function emitUpdate(ctx) {
     const overview = getOverview(ctx.swarmId);
     onEvent({ kind: "swarm.update", swarmId: ctx.swarmId, overview, workspaceEvent: ctx.store.toWorkspaceUpdateEvent() });
@@ -387,10 +399,13 @@ export function createSwarmManager({
       sessionToMember.set(sessionId, { swarmId: ctx.swarmId, name: spec.name });
 
       phase = "append_brief";
+      const escapedName = spec.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const hasLeadingMention = new RegExp(`^@${escapedName}(?:\\s|$)`, "i").test(spec.brief);
+      const briefText = hasLeadingMention ? spec.brief : `@${spec.name} ${spec.brief}`;
       const briefEntry = ctx.board.appendMessage({
         agent: callerAgent,
         kind: "brief",
-        text: `@${spec.name} ${spec.brief}`,
+        text: briefText,
         mentions: [spec.name]
       });
       briefSeq = briefEntry.seq;
@@ -502,7 +517,7 @@ export function createSwarmManager({
         added.push(res.member);
         rollbackRecords.push(res.rollbackRecord);
       }
-      return { ok: true, swarmId: ctx.swarmId, added, overview: emitUpdate(ctx) };
+      return { ok: true, swarmId: ctx.swarmId, added, overview: compactOverviewForTool(emitUpdate(ctx)) };
     } catch (err) {
       for (const rec of rollbackRecords.reverse()) {
         await rollbackSpawnArtifacts(ctx, rec);
@@ -637,7 +652,7 @@ export function createSwarmManager({
         message: `[Model Switched] Your model has been switched in-place to ${modelSpec.modelLabel}${note} while keeping full conversation history. Resume any unfinished work now.`
       });
     }
-    return { ok: true, swarmId: ctx.swarmId, name: targetName, model: modelSpec, overview: emitUpdate(ctx) };
+    return { ok: true, swarmId: ctx.swarmId, name: targetName, model: modelSpec, overview: compactOverviewForTool(emitUpdate(ctx)) };
   }
 
   async function killWorker({ swarmId = "default", callerAgent = "coordinator", name, force = false } = {}) {
@@ -659,7 +674,7 @@ export function createSwarmManager({
       await cleanupSwarmWorktree({ projectRoot: resolvedRoot, worktreeId: member.worktreeId, branch: member.worktreeBranch, deleteBranch: Boolean(force || member.worktreeMerged), execImpl: gitImpl });
     }
     ctx.store.setMemberState(targetName, "killed", { killedAt: new Date().toISOString(), waitSince: null, pendingMentions: [] });
-    return { ok: true, killed: true, name: targetName, swarmId: ctx.swarmId, overview: emitUpdate(ctx) };
+    return { ok: true, killed: true, name: targetName, swarmId: ctx.swarmId, overview: compactOverviewForTool(emitUpdate(ctx)) };
   }
 
   return {
@@ -673,7 +688,7 @@ export function createSwarmManager({
     setTitle: async ({ swarmId = "default", callerAgent = "coordinator", title, plan } = {}) => {
       if (callerAgent !== "coordinator") throw new Error("Only coordinator may update swarm title or plan");
       const ctx = getContext(swarmId);
-      return { ok: true, swarmId: ctx.swarmId, ...ctx.store.updateTitleAndPlan({ title, plan }), overview: emitUpdate(ctx) };
+      return { ok: true, swarmId: ctx.swarmId, ...ctx.store.updateTitleAndPlan({ title, plan }), overview: compactOverviewForTool(emitUpdate(ctx)) };
     },
     worktreeDiff: async ({ swarmId = "default", name } = {}) => {
       const ctx = getContext(swarmId);
@@ -797,23 +812,52 @@ export function createSwarmManager({
       }
     },
     handleSessionExit(sessionId, info = {}) {
-      const ref = sessionToMember.get(sessionId);
       workerTurnState.delete(sessionId);
-      if (!ref) return;
-      const ctx = getContext(ref.swarmId);
-      const member = ctx.store.getMember(ref.name);
-      if (!member || member.state === "killed") return;
-      const wasWorking = member.state === "working";
-      const reason = info?.code !== undefined && info?.code !== null ? `exit code ${info.code}` : "exited";
-      ctx.store.setMemberState(member.name, "stopped", { stoppedReason: reason, waitSince: null });
-      emitUpdate(ctx);
-      if (wasWorking) {
-        const parent = member.parent || "coordinator";
-        postSystemParentNotice(
-          ctx,
-          member,
-          `@${parent} [worker-exited] @${member.name} process exited unexpectedly (${reason}).`
-        );
+      const ref = sessionToMember.get(sessionId);
+      if (ref) {
+        const ctx = getContext(ref.swarmId);
+        const member = ctx.store.getMember(ref.name);
+        if (member && member.state !== "killed" && !(member.state === "stopped" && info?.reason === "stopped")) {
+          const wasWorking = member.state === "working";
+          const reason =
+            info?.reason === "stopped"
+              ? "stopped"
+              : info?.code !== undefined && info?.code !== null
+                ? `exit code ${info.code}`
+                : "exited";
+          ctx.store.setMemberState(member.name, "stopped", { stoppedReason: reason, waitSince: null });
+          emitUpdate(ctx);
+          if (wasWorking && info?.reason !== "stopped") {
+            const parent = member.parent || "coordinator";
+            postSystemParentNotice(
+              ctx,
+              member,
+              `@${parent} [worker-exited] @${member.name} process exited unexpectedly (${reason}).`
+            );
+          }
+        }
+      }
+
+      // 若退出的会话是某 Swarm 的协调方，取消等待并回收仍在运行的 Worker 进程
+      for (const ctx of contexts.values()) {
+        const roster = ctx.store.getRoster();
+        if (roster.coordinatorSessionId !== sessionId) continue;
+        ctx.board.cancelAllWaiters();
+        for (const w of ctx.store.listWorkers({ includeKilled: false })) {
+          ctx.store.setMemberState(w.name, "stopped", {
+            stoppedReason: "coordinator_exited",
+            waitSince: null
+          });
+          if (w.sessionId) {
+            void sessions.stopManagedSession({ sessionId: w.sessionId }).catch(() => {});
+          }
+        }
+        if (roster.status !== "stopped") {
+          roster.status = "stopped";
+          roster.updatedAt = new Date().toISOString();
+          ctx.store.saveRoster();
+        }
+        emitUpdate(ctx);
       }
     },
     async dispose() {

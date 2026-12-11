@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 
 /** 允许注册的 Windows AppUserModelId 字符白名单，防止注册表路径与命令参数注入 */
 export const AUMID_RE = /^[A-Za-z0-9._-]{1,128}$/;
@@ -81,6 +83,54 @@ export function resolveWindowsRelaunchCommand(params: {
 }
 
 /**
+ * 清理 Windows 开始菜单残留的同 AUMID 默认 `Electron.lnk`（指向 `electron.exe` 且未绑定 `icon.ico`），
+ * 防止任务栏优先使用 `.lnk` 内的默认原子图标覆盖应用自身的品牌图标。
+ */
+export function cleanupStaleElectronAumidShortcut(params: {
+  appUserModelId: string;
+  startMenuProgramsDir?: string;
+  fsImpl?: Pick<typeof fs, "existsSync" | "readFileSync" | "unlinkSync">;
+}): boolean {
+  const appUserModelId = typeof params?.appUserModelId === "string" ? params.appUserModelId.trim() : "";
+  if (!appUserModelId || !AUMID_RE.test(appUserModelId)) {
+    return false;
+  }
+  const dir =
+    typeof params.startMenuProgramsDir === "string" && params.startMenuProgramsDir.trim()
+      ? params.startMenuProgramsDir.trim()
+      : process.env.APPDATA
+        ? path.join(process.env.APPDATA, "Microsoft", "Windows", "Start Menu", "Programs")
+        : "";
+  if (!dir) {
+    return false;
+  }
+  const fsOps = params.fsImpl ?? fs;
+  const targetPath = path.join(dir, "Electron.lnk");
+  try {
+    if (!fsOps.existsSync(targetPath)) {
+      return false;
+    }
+    const buf = fsOps.readFileSync(targetPath);
+    if (!Buffer.isBuffer(buf) || buf.length < 4) {
+      return false;
+    }
+    const evenText = buf.toString("utf16le");
+    const oddText = buf.length > 1 ? buf.subarray(1).toString("utf16le") : "";
+    const combinedLower = `${evenText}\n${oddText}`.toLowerCase();
+    const hasElectronExe = combinedLower.includes("electron.exe");
+    const hasMatchingAumid = combinedLower.includes(appUserModelId.toLowerCase());
+    const hasCustomIco = combinedLower.includes("icon.ico");
+    if (hasElectronExe && hasMatchingAumid && !hasCustomIco) {
+      fsOps.unlinkSync(targetPath);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 在 Windows 当前用户注册表下幂等注册 AUMID 的显示名称与图标，
  * 让系统通知弹窗及操作中心正常显示应用名称与品牌图标（无需管理员权限）。
  */
@@ -89,6 +139,7 @@ export async function registerWindowsAppUserModelMetadata(params: {
   displayName: string;
   iconPath?: string | null;
   execFileImpl?: RegExecFileFn;
+  startMenuProgramsDir?: string;
 }): Promise<boolean> {
   if (!params.execFileImpl && process.platform !== "win32") {
     return false;
@@ -99,6 +150,13 @@ export async function registerWindowsAppUserModelMetadata(params: {
     commands = buildWindowsAumidRegistryCommands(params);
   } catch {
     return false;
+  }
+
+  if (!params.execFileImpl || params.startMenuProgramsDir) {
+    cleanupStaleElectronAumidShortcut({
+      appUserModelId: params.appUserModelId,
+      ...(params.startMenuProgramsDir ? { startMenuProgramsDir: params.startMenuProgramsDir } : {})
+    });
   }
 
   const runner = params.execFileImpl ?? defaultRegExecFile;

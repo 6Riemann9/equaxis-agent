@@ -1,5 +1,6 @@
 import React from "react";
 import { useT, type Locale } from "../../lib/i18n";
+import { resolveSessionActiveSwarm } from "../../lib/swarm-sessions";
 import { useDesktopStore } from "../../store/useDesktopStore";
 
 /**
@@ -12,17 +13,25 @@ export const SwarmMiniContent: React.FC<{
   const t = useT(locale);
   const swarmsById = useDesktopStore((s) => s.swarmsById);
   const activeSwarmId = useDesktopStore((s) => s.activeSwarmId);
-  const swarm = (activeSwarmId ? swarmsById[activeSwarmId] : null) ?? Object.values(swarmsById)[0] ?? null;
+  const activeSessionId = useDesktopStore((s) => s.activeSessionId);
+  const sessions = useDesktopStore((s) => s.sessions);
+  const swarm = resolveSessionActiveSwarm({
+    swarmsById,
+    activeSwarmId,
+    activeSessionId,
+    sessions
+  });
+  const activeWorkers = swarm ? swarm.workers.filter((w) => w.state !== "killed") : [];
 
   return (
     <div className="flex min-h-0 flex-1 flex-col justify-between p-2.5 text-[11px]">
       <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
-        {!swarm ? (
+        {activeWorkers.length === 0 ? (
           <div className="py-4 text-center text-[var(--text-muted)]">
             {t("ccs.mini.noSwarm")}
           </div>
         ) : (
-          swarm.workers.slice(0, 6).map((w) => (
+          activeWorkers.slice(0, 6).map((w) => (
             <div
               key={w.name}
               className="flex items-center justify-between rounded-md bg-[var(--bg-surface)]/80 px-2 py-1"

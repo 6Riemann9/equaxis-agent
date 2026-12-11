@@ -797,7 +797,7 @@ test("会话拖拽自由移动支持手动排序、移到最上方、置顶、�
   }
 });
 
-test("SessionSidebar 正式挂载 SidebarSwarmBucket，且仅有 Swarm Worker 会话的分组不渲染 0 计数或空新建提示", async () => {
+test("SessionSidebar 不再挂载 SidebarSwarmBucket，且仅有 Swarm Worker 会话的分组按空项目展示 0 计数与新建引导", async () => {
   const { useDesktopStore, SessionSidebar } = await loadCompiledModules();
 
   const projPath = "D:\\test\\swarm-only-repo";
@@ -838,10 +838,10 @@ test("SessionSidebar 正式挂载 SidebarSwarmBucket，且仅有 Swarm Worker �
   });
 
   const html = renderToStaticMarkup(React.createElement(SessionSidebar));
-  assert.ok(html.includes('data-testid="sidebar-swarm-bucket-proj-swarm"'), "应正式渲染 SidebarSwarmBucket");
-  assert.ok(html.includes("@worker-alpha"), "activeSessionId 命中时应展开显示 @worker-alpha");
-  assert.equal(html.includes('data-testid="project-empty-new-btn-proj-swarm"'), false, "仅有 Swarm 子会话时不应误渲染空项目新建引导");
-  assert.equal(html.includes(">0</span>"), false, "仅有 Swarm 子会话时项目组头部不应渲染 0 计数空壳");
+  assert.equal(html.includes('data-testid="sidebar-swarm-bucket-proj-swarm"'), false, "侧边栏不应再渲染 SidebarSwarmBucket");
+  assert.equal(html.includes("@worker-alpha"), false, "侧边栏不应再暴露 @worker-alpha");
+  assert.ok(html.includes('data-testid="project-empty-new-btn-proj-swarm"'), "仅有隐藏 Swarm 子会话时项目组应显示空项目新建引导");
+  assert.ok(html.includes(">0</span>"), "仅有隐藏 Swarm 子会话时项目组头部应显示 0 对话计数");
 });
 
 test("分屏关闭主 chat 晋升剩余会话、删除/归档同步清理最大化态、resetPaneLayout 必恢复 chat 且 WorkspaceRightMenu 含 Chat 入口", async () => {
