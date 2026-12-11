@@ -267,6 +267,7 @@ function extractAbsPathsFromSnippet(text: string, isWindowsHint = false): string
   const cleanCandidate = (raw: string | undefined) => {
     if (!raw) return;
     let body = raw.trim();
+    if (/^[A-Za-z]:\/\//i.test(body)) return;
     if (/^file:\/\//i.test(body)) {
       body = body.replace(/^file:\/\//i, "");
       if (/^localhost\//i.test(body)) body = body.slice("localhost".length);
@@ -299,8 +300,8 @@ function extractAbsPathsFromSnippet(text: string, isWindowsHint = false): string
   for (const m of text.matchAll(/file:\/\/\/[^\s"'`<>()[\]{}]+/gi)) {
     cleanCandidate(m[0]);
   }
-  for (const m of text.matchAll(/[A-Za-z]:[/\\][^\s"'`<>|*?()[\]{},;]+/g)) {
-    cleanCandidate(m[0]);
+  for (const m of text.matchAll(/(?:^|[\s"'`(=\[{,])([A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>|*?()[\]{},;]+)/g)) {
+    cleanCandidate(m[1]);
   }
   if (isWindowsHint || /[A-Za-z]:[/\\]/.test(text)) {
     for (const m of text.matchAll(/(?:^|[\s"'`(=\[:])\/([a-zA-Z])\/([^\s"'`<>|*?()[\]{},;&|\\]+)/g)) {
@@ -313,39 +314,47 @@ function extractAbsPathsFromSnippet(text: string, isWindowsHint = false): string
   return out;
 }
 
-/** 从对话消息工具调用参数/输出、附件与正文链接中收集会话触达的绝对文件路径（用于关联跨工作区相对简写） */
+/** 从对话消息工具调用参数/输出、附件与正文链接中收集会话触达的绝对文件路径（权威工具路径置后以优先生效） */
 export function collectSessionToolFilePaths(
   messages: readonly ChatMessage[] | undefined | null,
   cwd?: string
 ): string[] {
   if (!Array.isArray(messages) || messages.length === 0) return [];
   const isWin = Boolean(cwd && /^[A-Za-z]:[/\\]/.test(cwd));
-  const seen = new Set<string>();
-  const addAll = (paths: readonly string[]) => {
+  const primarySeen = new Set<string>();
+  const secondarySeen = new Set<string>();
+  const addTo = (target: Set<string>, paths: readonly string[]) => {
     for (const p of paths) {
-      if (p) seen.add(p);
+      if (p) target.add(p);
     }
   };
   for (const msg of messages) {
     if (Array.isArray(msg.tools)) {
       for (const tool of msg.tools) {
-        if (typeof tool.filePath === "string") addAll(extractAbsPathsFromSnippet(tool.filePath, isWin));
-        if (typeof tool.argsSummary === "string") addAll(extractAbsPathsFromSnippet(tool.argsSummary, isWin));
-        if (typeof tool.output === "string") addAll(extractAbsPathsFromSnippet(tool.output, isWin));
+        if (typeof tool.filePath === "string") addTo(primarySeen, extractAbsPathsFromSnippet(tool.filePath, isWin));
+        if (typeof tool.argsSummary === "string") addTo(primarySeen, extractAbsPathsFromSnippet(tool.argsSummary, isWin));
+        if (typeof tool.output === "string") addTo(secondarySeen, extractAbsPathsFromSnippet(tool.output, isWin));
       }
     }
     if (Array.isArray(msg.attachments)) {
       for (const att of msg.attachments) {
         if (att.path && /^(?:[A-Za-z]:[/\\]|\/)/.test(att.path)) {
-          addAll(extractAbsPathsFromSnippet(att.path, isWin));
+          addTo(primarySeen, extractAbsPathsFromSnippet(att.path, isWin));
         }
       }
     }
     if (typeof msg.text === "string") {
-      addAll(extractAbsPathsFromSnippet(msg.text, isWin));
+      addTo(secondarySeen, extractAbsPathsFromSnippet(msg.text, isWin));
     }
   }
-  return [...seen];
+  const out: string[] = [];
+  for (const p of secondarySeen) {
+    if (!primarySeen.has(p)) out.push(p);
+  }
+  for (const p of primarySeen) {
+    out.push(p);
+  }
+  return out;
 }
 
 function isPathInsideCwdNormalized(slashAbs: string, normCwd: string): boolean {

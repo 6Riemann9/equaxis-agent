@@ -507,15 +507,41 @@ export const FilesEditorPane: React.FC = () => {
     void getDesktopClient().openPath?.(target, { mode: "open" })?.catch(() => undefined);
   };
 
-  const handleAuthorizeAndRetry = async () => {
+  const handleOneClickAuthorizeAndOpen = async () => {
+    if (!currentRelPath || !activeEditorAbsPath) return;
+    const res = await getDesktopClient()
+      .fsAuthorizeReadOnly?.({ targetPath: activeEditorAbsPath })
+      .catch(() => null);
+    if (res?.ok) {
+      await openFileEditor(currentRelPath, { absPath: res.authorizedPath || activeEditorAbsPath });
+      return;
+    }
+    useDesktopStore.setState({ permissionNotice: t("ccs.files.authorizeFailedNotice") });
+  };
+
+  const handlePickFolderAndOpen = async () => {
     if (!currentRelPath) return;
     const picked = await getDesktopClient().pickDirectory?.().catch(() => null);
-    if (picked) {
-      await openFileEditor(
-        currentRelPath,
-        activeEditorAbsPath ? { absPath: activeEditorAbsPath } : undefined
-      );
+    if (!picked) return;
+    const pickedSlash = picked.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    const absSlash = (activeEditorAbsPath || "").trim().replace(/\\/g, "/");
+    const isWinPicked = /^[A-Za-z]:\//.test(pickedSlash);
+    const absInsidePicked = Boolean(
+      absSlash &&
+        (isWinPicked
+          ? absSlash.toLowerCase().startsWith(`${pickedSlash.toLowerCase()}/`)
+          : absSlash.startsWith(`${pickedSlash}/`))
+    );
+    if (absInsidePicked && activeEditorAbsPath) {
+      await openFileEditor(currentRelPath, { absPath: activeEditorAbsPath });
+      return;
     }
+    const cleanRel = currentRelPath.replace(/^[\\/]+/, "");
+    const isAbsRel = /^[A-Za-z]:[/\\]/.test(currentRelPath) || currentRelPath.startsWith("/");
+    const effectiveRel = isAbsRel ? cleanRel.split(/[/\\]/).filter(Boolean).pop() || cleanRel : cleanRel;
+    await openFileEditor(effectiveRel, {
+      absPath: joinWorkspaceAbsPath(picked, effectiveRel)
+    });
   };
 
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -961,15 +987,28 @@ export const FilesEditorPane: React.FC = () => {
                   <span>{t("ccs.files.retry")}</span>
                 </button>
                 {editorLoadErrorKind === "unauthorized" && (
-                  <button
-                    type="button"
-                    data-testid="files-authorize-folder-btn"
-                    onClick={() => void handleAuthorizeAndRetry()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    <span>{t("ccs.files.authorizeFolderBtn")}</span>
-                  </button>
+                  <>
+                    {activeEditorAbsPath && (
+                      <button
+                        type="button"
+                        data-testid="files-authorize-folder-btn"
+                        onClick={() => void handleOneClickAuthorizeAndOpen()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>{t("ccs.files.authorizeFolderBtn")}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="files-pick-folder-btn"
+                      onClick={() => void handlePickFolderAndOpen()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>{t("ccs.files.pickFolderBtn")}</span>
+                    </button>
+                  </>
                 )}
               </div>
             </div>

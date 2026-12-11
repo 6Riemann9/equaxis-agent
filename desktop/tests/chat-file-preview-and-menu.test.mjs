@@ -27,7 +27,7 @@ async function loadMainModules() {
         stdin: {
           contents: [
             'export { WorkspaceAuthManager } from "./src/main/desktop-runtime/workspace-auth.ts";',
-            'export { extractAbsFilePathsFromText, registerReadOnlyPathsFromMessages, registerReadOnlyPathsFromSessionRange, registerReadOnlyPathsFromEvent, readWorkspaceOrExternalFile } from "./src/main/desktop-runtime/fs-read-ops.ts";'
+            'export { extractAbsFilePathsFromText, registerReadOnlyPathsFromMessages, registerReadOnlyPathsFromSessionRange, registerReadOnlyPathsFromEvent, authorizeReadOnlyTarget, readWorkspaceOrExternalFile } from "./src/main/desktop-runtime/fs-read-ops.ts";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -132,6 +132,7 @@ test("主进程 fs-read-ops: 支持工作区富媒体读取、跨工作区工具
     extractAbsFilePathsFromText,
     registerReadOnlyPathsFromMessages,
     registerReadOnlyPathsFromSessionRange,
+    authorizeReadOnlyTarget,
     readWorkspaceOrExternalFile
   } = await loadMainModules();
 
@@ -353,6 +354,45 @@ test("主进程 fs-read-ops: 支持工作区富媒体读取、跨工作区工具
   });
   assert.equal(pagedRead.readOnlyExternal, true);
   assert.match(pagedRead.content, /Paged Session Doc/);
+
+  // 5. URL 尾部禁止误判为 Windows 盘符路径（例如 https://en.wikipedia.org/wiki/Damping -> s:/...）
+  assert.deepEqual(
+    extractAbsFilePathsFromText(
+      "See https://en.wikipedia.org/wiki/Damping and http://localhost:8080/test",
+      "win32"
+    ),
+    []
+  );
+
+  // 6. 一键只读授权：无需手动选择目录即可将合法外部文件加入只读白名单，同时拦截敏感或不存在路径
+  const oneClickDir = path.join(tmpBase, "one-click-ext");
+  fs.mkdirSync(oneClickDir, { recursive: true });
+  const oneClickFile = path.join(oneClickDir, "guide.md");
+  fs.writeFileSync(oneClickFile, "# One Click Authorized\n", "utf8");
+  const authOneClick = new WorkspaceAuthManager({
+    defaultCwd: wsMain,
+    projectsFile: path.join(tmpBase, "projects-oneclick.json"),
+    scratchSessionsDir: path.join(tmpBase, "scratch-oneclick")
+  });
+  authOneClick.authorizeWorkspace(wsMain);
+  assert.deepEqual(authorizeReadOnlyTarget(authOneClick, secretEnv), {
+    ok: false,
+    authorizedPath: null
+  });
+  assert.deepEqual(
+    authorizeReadOnlyTarget(authOneClick, path.join(oneClickDir, "missing.md")),
+    { ok: false, authorizedPath: null }
+  );
+  const authRes = authorizeReadOnlyTarget(authOneClick, oneClickFile);
+  assert.equal(authRes.ok, true);
+  assert.ok(authRes.authorizedPath);
+  const afterOneClick = await readWorkspaceOrExternalFile(authOneClick, mockNativeClient, {
+    root: wsMain,
+    relPath: "guide.md",
+    absPath: authRes.authorizedPath
+  });
+  assert.equal(afterOneClick.readOnlyExternal, true);
+  assert.match(afterOneClick.content, /One Click Authorized/);
 });
 
 test("ChatFileContextMenu SSR: 工作区 HTML 与跨工作区文件呈现差异化菜单项", async () => {
@@ -697,7 +737,8 @@ test("FilesEditorPane & Store: Markdown 默认进预览、外部只读横幅与�
 
     const errPaneHtml = renderToStaticMarkup(React.createElement(FilesEditorPane));
     assert.match(errPaneHtml, /data-testid="files-authorize-folder-btn"/);
-    assert.match(errPaneHtml, /授权所在目录并打开/);
+    assert.match(errPaneHtml, /一键授权并打开/);
+    assert.match(errPaneHtml, /data-testid="files-pick-folder-btn"/);
   } finally {
     globalThis.window = prevWindow;
   }

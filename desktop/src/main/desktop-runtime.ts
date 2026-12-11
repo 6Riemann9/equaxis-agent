@@ -244,6 +244,10 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await fsReadOps.readWorkspaceOrExternalFile(this.workspaceAuth, this.nativeClient, params);
   }
 
+  async fsAuthorizeReadOnly(params: { targetPath: string }): Promise<{ ok: boolean; authorizedPath: string | null }> {
+    return fsReadOps.authorizeReadOnlyTarget(this.workspaceAuth, params?.targetPath ?? "");
+  }
+
   async fsWrite(params: { root: string; relPath: string; content: string }): Promise<P.FileWriteResult> {
     return await this.nativeClient.fsWrite({ ...params, root: this.assertAuthorizedWorkspace(params.root, "root") });
   }
