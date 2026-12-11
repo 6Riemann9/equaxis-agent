@@ -102,6 +102,7 @@ test("A1: /mode auto 同步环境变量并让 swarm add Worker 继承 auto 权�
   const prevHome = process.env.EQUAXIS_HOME;
   const prevDesktopMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
   const prevHubDir = process.env.EQUAXIS_HUB_STATE_DIR;
+  const prevSwarmId = process.env.EQUAXIS_SWARM_ID;
 
   fs.mkdirSync(path.join(workspace, ".pi"), { recursive: true });
   fs.writeFileSync(
@@ -121,6 +122,7 @@ test("A1: /mode auto 同步环境变量并让 swarm add Worker 继承 auto 权�
   process.env.EQUAXIS_HOME = path.join(workspace, ".equaxis-home");
   process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "default";
   process.env.EQUAXIS_HUB_STATE_DIR = stateDir;
+  delete process.env.EQUAXIS_SWARM_ID;
   process.chdir(workspace);
 
   let loadedRuntime = null;
@@ -145,6 +147,8 @@ test("A1: /mode auto 同步环境变量并让 swarm add Worker 继承 auto 权�
     else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevDesktopMode;
     if (prevHubDir === undefined) delete process.env.EQUAXIS_HUB_STATE_DIR;
     else process.env.EQUAXIS_HUB_STATE_DIR = prevHubDir;
+    if (prevSwarmId === undefined) delete process.env.EQUAXIS_SWARM_ID;
+    else process.env.EQUAXIS_SWARM_ID = prevSwarmId;
   });
 
   const loaded = await discoverAndLoadExtensions(
@@ -217,21 +221,22 @@ test("A1: /mode auto 同步环境变量并让 swarm add Worker 继承 auto 权�
     );
   }
 
-  const rosterPath = path.join(workspace, ".pi", "runtime", "swarms", "default", "roster.json");
-  const roster = JSON.parse(fs.readFileSync(rosterPath, "utf8"));
-  assert.equal(roster.members.coordinator.permissionMode, "auto");
-  assert.equal(roster.members["worker-1"].permissionMode, "auto");
-  assert.equal(roster.members["worker-2"].permissionMode, "auto");
-
-  // 3) 检查广播的 swarm.update 事件包含 cwd 和 worker.sessionId
+  // 3) 检查广播的 swarm.update 事件包含 cwd、隔离 swarmId 和 worker.sessionId
   const swarmEvents = statusUpdates
     .map((item) => decodeWorkspaceEvent(item.key, item.val))
     .filter((ev) => ev?.kind === "swarm.update");
   assert.ok(swarmEvents.length >= 1, "应广播 swarm.update 事件");
   const latestUpdate = swarmEvents[swarmEvents.length - 1];
+  assert.match(latestUpdate.swarmId ?? "", /^s-/, "默认协调方 swarmId 必须按会话隔离为 s-<id>");
   assert.equal(path.resolve(latestUpdate.cwd ?? ""), path.resolve(workspace), "swarm.update 必须携带 cwd");
   assert.equal(latestUpdate.workers.length, 2);
   assert.ok(latestUpdate.workers[0].sessionId, "swarm.update worker 必须携带 sessionId");
+
+  const rosterPath = path.join(workspace, ".pi", "runtime", "swarms", latestUpdate.swarmId, "roster.json");
+  const roster = JSON.parse(fs.readFileSync(rosterPath, "utf8"));
+  assert.equal(roster.members.coordinator.permissionMode, "auto");
+  assert.equal(roster.members["worker-1"].permissionMode, "auto");
+  assert.equal(roster.members["worker-2"].permissionMode, "auto");
 });
 
 test("A2: ctx.hasUI 下 requestToolApproval 并发监听文件审批队列并在写入 decision 后立刻解除阻塞", async (t) => {

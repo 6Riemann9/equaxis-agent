@@ -332,7 +332,10 @@ export function createManagedSessionRegistry({
       });
       entry.lastCursor = statusRec.cursor;
     }
-    onSessionExit?.(entry.sessionId, info);
+    if (!entry.exitNotified) {
+      entry.exitNotified = true;
+      onSessionExit?.(entry.sessionId, info);
+    }
   };
 
   const stopManagedSessionEntry = async (entry, { forget = true } = {}) => {
@@ -391,6 +394,10 @@ export function createManagedSessionRegistry({
       runtimeState.detachedSessions = runtimeState.detachedSessions.filter(
         (item) => item?.sessionId !== entry.sessionId
       );
+    }
+    if (!entry.exitNotified) {
+      entry.exitNotified = true;
+      onSessionExit?.(entry.sessionId, { reason: "stopped" });
     }
     return true;
   };
@@ -569,6 +576,7 @@ export function createManagedSessionRegistry({
         isRunning: false,
         detached: false,
         stopping: false,
+        exitNotified: false,
         lastCursor: startCursor,
         pid: null,
         error: null,
