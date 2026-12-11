@@ -1,10 +1,18 @@
-import type { PreviewServerState } from "@shared/protocol";
+import type { ChatMessage, FileTreeNode, PreviewServerState } from "@shared/protocol";
 
 export interface ChatFileTarget {
   relPath: string;
   displayText: string;
   isHtml: boolean;
   line?: number;
+  absPath?: string;
+  isExternal?: boolean;
+}
+
+export interface ResolveChatFileOptions {
+  allowExternalAbs?: boolean;
+  workspaceRelPaths?: readonly string[];
+  sessionToolPaths?: readonly string[];
 }
 
 const REL_PATH_WITH_SLASH_EXTS = new Set([
@@ -56,7 +64,38 @@ const REL_PATH_WITH_SLASH_EXTS = new Set([
   "cfg",
   "env",
   "lock",
-  "csv"
+  "csv",
+  "tsv",
+  "pdf",
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "ico",
+  "avif",
+  "mp3",
+  "wav",
+  "ogg",
+  "m4a",
+  "flac",
+  "aac",
+  "mp4",
+  "webm",
+  "mov",
+  "inl",
+  "cc",
+  "cxx",
+  "hh",
+  "hxx",
+  "cmake",
+  "kt",
+  "swift",
+  "dart",
+  "zig",
+  "lua",
+  "tex"
 ]);
 
 const BARE_FILENAME_EXTS = new Set([
@@ -103,6 +142,25 @@ const BARE_FILENAME_EXTS = new Set([
   "astro",
   "txt",
   "csv",
+  "tsv",
+  "pdf",
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "ico",
+  "avif",
+  "mp3",
+  "wav",
+  "ogg",
+  "m4a",
+  "flac",
+  "aac",
+  "mp4",
+  "webm",
+  "mov",
   "lock"
 ]);
 
@@ -136,11 +194,181 @@ export function isHtmlFilePath(filePath: string): boolean {
   return /\.html?$/i.test(clean);
 }
 
+function toPlatformAbsPath(slashAbsPath: string, hintPath: string): string {
+  if (/^[A-Za-z]:\//.test(slashAbsPath) || hintPath.includes("\\")) {
+    return slashAbsPath.replace(/\//g, "\\");
+  }
+  return slashAbsPath;
+}
+
+/** 拼接工作区绝对路径与相对路径（自适应 Windows/POSIX 分隔符） */
+export function joinWorkspaceAbsPath(cwd: string, relPath: string): string {
+  const cleanRel = relPath.replace(/^[\\/]+/, "");
+  const cleanCwd = String(cwd ?? "").trim().replace(/[\\/]+$/, "");
+  if (!cleanCwd) return cleanRel;
+  if (/^[A-Za-z]:/.test(cleanCwd) || cleanCwd.includes("\\")) {
+    return `${cleanCwd.replace(/\//g, "\\")}\\${cleanRel.replace(/\//g, "\\")}`;
+  }
+  return `${cleanCwd}/${cleanRel.replace(/\\/g, "/")}`;
+}
+
+function isUnsafeExternalAbs(slashAbsPath: string): boolean {
+  const lower = slashAbsPath.toLowerCase();
+  if (
+    lower.startsWith("c:/windows/") ||
+    lower === "c:/windows" ||
+    lower.startsWith("/etc/") ||
+    lower.startsWith("/proc/") ||
+    lower.startsWith("/sys/") ||
+    lower.startsWith("/dev/")
+  ) {
+    return true;
+  }
+  const segs = lower.split("/").filter(Boolean);
+  if (segs.some((s) => s === ".ssh" || s === ".gnupg" || s === ".aws" || s === ".kube" || s === ".docker")) {
+    return true;
+  }
+  const base = segs[segs.length - 1] ?? "";
+  return (
+    base === ".env" ||
+    base.startsWith(".env.") ||
+    base.endsWith(".pem") ||
+    base.endsWith(".key") ||
+    base.endsWith(".p12") ||
+    base.endsWith(".pfx") ||
+    base.startsWith("id_rsa") ||
+    base.startsWith("id_ed25519") ||
+    base === "auth.json" ||
+    base === "hub.token" ||
+    base === "credentials.json"
+  );
+}
+
+/** 展平工作区文件树中的所有文件相对路径 */
+export function flattenFileTreeRelPaths(nodes: readonly FileTreeNode[] | undefined | null): string[] {
+  if (!Array.isArray(nodes) || nodes.length === 0) return [];
+  const out: string[] = [];
+  const walk = (list: readonly FileTreeNode[]) => {
+    for (const node of list) {
+      if (node.kind === "file" && node.relPath) {
+        out.push(node.relPath.replace(/\\/g, "/"));
+      } else if (node.children && node.children.length > 0) {
+        walk(node.children);
+      }
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
+function extractAbsPathsFromSnippet(text: string): string[] {
+  if (!text || text.length > 150_000) return [];
+  const out: string[] = [];
+  const cleanCandidate = (raw: string | undefined) => {
+    if (!raw) return;
+    let body = raw.trim();
+    if (/^file:\/\//i.test(body)) {
+      body = body.replace(/^file:\/\//i, "");
+      if (/^localhost\//i.test(body)) body = body.slice("localhost".length);
+      try {
+        body = decodeURIComponent(body);
+      } catch {
+        return;
+      }
+      if (/^\/[A-Za-z]:[/\\]/.test(body)) body = body.slice(1);
+    }
+    body = body.replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/:(\d+)(?::\d+)?$/, "");
+    body = body.replace(/[.,;:'")\]}>]+$/, "").replace(/\\/g, "/").replace(/\/{2,}/g, "/");
+    if (!body || /[\r\n\0]/.test(body)) return;
+    if (/^(?:[A-Za-z]:\/|\/)/.test(body) && !isUnsafeExternalAbs(body)) {
+      out.push(body);
+    }
+  };
+
+  for (const m of text.matchAll(/"(?:path|file_path|filePath|absPath|target_file)"\s*:\s*"((?:\\.|[^"\\\r\n])+)"/g)) {
+    try {
+      cleanCandidate(JSON.parse(`"${m[1]}"`) as string);
+    } catch {
+      cleanCandidate(m[1].replace(/\\\\/g, "/"));
+    }
+  }
+  for (const m of text.matchAll(/file:\/\/\/[^\s"'`<>()[\]{}]+/gi)) {
+    cleanCandidate(m[0]);
+  }
+  for (const m of text.matchAll(/[A-Za-z]:[/\\][^\s"'`<>|*?()[\]{},;]+/g)) {
+    cleanCandidate(m[0]);
+  }
+  for (const m of text.matchAll(/(?:^|[\s"'`(=\[:])(\/(?:Users|home|tmp|var|opt|srv|mnt|Volumes|workspace|app|root)\/[^\s"'`<>|*?()[\]{},;]+)/g)) {
+    cleanCandidate(m[1]);
+  }
+  return out;
+}
+
+/** 从对话消息工具调用参数/输出与附件中收集会话触达的绝对文件路径（用于关联跨工作区相对简写） */
+export function collectSessionToolFilePaths(messages: readonly ChatMessage[] | undefined | null): string[] {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
+  const seen = new Set<string>();
+  const addAll = (paths: readonly string[]) => {
+    for (const p of paths) {
+      if (p) seen.add(p);
+    }
+  };
+  for (const msg of messages) {
+    if (Array.isArray(msg.tools)) {
+      for (const tool of msg.tools) {
+        if (typeof tool.argsSummary === "string") addAll(extractAbsPathsFromSnippet(tool.argsSummary));
+        if (typeof tool.output === "string") addAll(extractAbsPathsFromSnippet(tool.output));
+      }
+    }
+    if (Array.isArray(msg.attachments)) {
+      for (const att of msg.attachments) {
+        if (att.path && /^(?:[A-Za-z]:[/\\]|\/)/.test(att.path)) {
+          addAll(extractAbsPathsFromSnippet(att.path));
+        }
+      }
+    }
+  }
+  return [...seen];
+}
+
+function matchWorkspaceRelPath(relPath: string, workspaceRelPaths: readonly string[]): string | null {
+  if (workspaceRelPaths.length === 0) return null;
+  const targetLower = relPath.toLowerCase();
+  for (const candidate of workspaceRelPaths) {
+    if (candidate.toLowerCase() === targetLower) return candidate;
+  }
+  const suffix = `/${targetLower}`;
+  const suffixHits: string[] = [];
+  for (const candidate of workspaceRelPaths) {
+    if (candidate.toLowerCase().endsWith(suffix)) suffixHits.push(candidate);
+  }
+  return suffixHits.length === 1 ? suffixHits[0] : null;
+}
+
+function matchSessionToolAbsPath(relPath: string, sessionToolPaths: readonly string[]): string | null {
+  if (sessionToolPaths.length === 0) return null;
+  const targetLower = relPath.replace(/\\/g, "/").toLowerCase();
+  const suffix = `/${targetLower}`;
+  let matched: string | null = null;
+  for (const raw of sessionToolPaths) {
+    const slash = raw.replace(/\\/g, "/");
+    const lower = slash.toLowerCase();
+    if (lower === targetLower || lower.endsWith(suffix)) {
+      matched = slash;
+    }
+  }
+  return matched;
+}
+
 /**
- * 将聊天消息或工具摘要中的内联代码/链接解析为当前工作区内的安全相对文件路径。
- * 严格排除 URL、命令片段、版本号、十六进制错误码及工作区外路径。
+ * 将聊天消息或工具摘要中的内联代码/链接解析为文件链接目标。
+ * 保持 2 参数调用时的工作区严格隔离行为；传入 options 时支持关联跨工作区绝对路径与工具触达路径。
  */
-export function resolveChatFileTarget(rawText: string, cwd: string): ChatFileTarget | null {
+export function resolveChatFileTarget(
+  rawText: string,
+  cwd: string,
+  options?: ResolveChatFileOptions
+): ChatFileTarget | null {
   const original = String(rawText ?? "").trim();
   if (!original || /[\r\n\0]/.test(original)) return null;
 
@@ -192,30 +420,51 @@ export function resolveChatFileTarget(rawText: string, cwd: string): ChatFileTar
     .trim()
     .replace(/\\/g, "/")
     .replace(/\/+$/, "");
-  if (!normCwd) return null;
+  if (!normCwd && !options?.allowExternalAbs) return null;
 
+  const withMeta = Boolean(options);
   const isWinAbs = /^[A-Za-z]:\//.test(cleanText);
   const isPosixAbs = cleanText.startsWith("/");
   if (isWinAbs || isPosixAbs) {
     const caseInsensitive = isWinAbs || /^[A-Za-z]:\//.test(normCwd);
     const cmpText = caseInsensitive ? cleanText.toLowerCase() : cleanText;
-    const cmpPrefix = `${caseInsensitive ? normCwd.toLowerCase() : normCwd}/`;
-    if (!cmpText.startsWith(cmpPrefix)) {
+    const cmpPrefix = normCwd ? `${caseInsensitive ? normCwd.toLowerCase() : normCwd}/` : "";
+    const inWorkspace = Boolean(cmpPrefix && cmpText.startsWith(cmpPrefix));
+    if (inWorkspace) {
+      const relPath = cleanText.slice(normCwd.length + 1).replace(/^\/+/, "");
+      if (!relPath) return null;
+      const segs = relPath.split("/");
+      if (segs.some((seg) => !seg || seg === "." || seg === "..")) return null;
+      const base = segs[segs.length - 1];
+      if (!base || base.endsWith(".")) return null;
+      return {
+        relPath,
+        displayText: original,
+        isHtml: isHtmlFilePath(relPath),
+        ...(typeof line === "number" && Number.isFinite(line) ? { line } : {}),
+        ...(withMeta ? { absPath: toPlatformAbsPath(cleanText, text), isExternal: false } : {})
+      };
+    }
+
+    if (!options?.allowExternalAbs || isUnsafeExternalAbs(cleanText)) {
       return null;
     }
-    const relPath = cleanText.slice(normCwd.length + 1).replace(/^\/+/, "");
-    if (!relPath) return null;
-    const segs = relPath.split("/");
-    if (segs.some((seg) => !seg || seg === "." || seg === "..")) {
-      return null;
-    }
+    const segs = cleanText.split("/").filter(Boolean);
+    if (segs.some((seg) => seg === "." || seg === "..")) return null;
     const base = segs[segs.length - 1];
     if (!base || base.endsWith(".")) return null;
+    const dotIdx = base.lastIndexOf(".");
+    if (dotIdx <= 0 || dotIdx === base.length - 1) return null;
+    const ext = base.slice(dotIdx + 1).toLowerCase();
+    if (!REL_PATH_WITH_SLASH_EXTS.has(ext)) return null;
+    const displayRel = segs.length >= 2 ? segs.slice(-2).join("/") : base;
     return {
-      relPath,
+      relPath: displayRel,
       displayText: original,
-      isHtml: isHtmlFilePath(relPath),
-      ...(typeof line === "number" && Number.isFinite(line) ? { line } : {})
+      isHtml: isHtmlFilePath(base),
+      ...(typeof line === "number" && Number.isFinite(line) ? { line } : {}),
+      absPath: toPlatformAbsPath(cleanText, text),
+      isExternal: true
     };
   }
 
@@ -246,11 +495,45 @@ export function resolveChatFileTarget(rawText: string, cwd: string): ChatFileTar
     return null;
   }
 
+  if (withMeta && options?.workspaceRelPaths) {
+    const wsHit = matchWorkspaceRelPath(relPath, options.workspaceRelPaths);
+    if (wsHit) {
+      return {
+        relPath: wsHit,
+        displayText: original,
+        isHtml: isHtmlFilePath(wsHit),
+        ...(typeof line === "number" && Number.isFinite(line) ? { line } : {}),
+        absPath: joinWorkspaceAbsPath(normCwd, wsHit),
+        isExternal: false
+      };
+    }
+  }
+
+  if (withMeta && options?.sessionToolPaths) {
+    const toolAbs = matchSessionToolAbsPath(relPath, options.sessionToolPaths);
+    if (toolAbs) {
+      const caseInsensitive = /^[A-Za-z]:\//.test(toolAbs) || /^[A-Za-z]:\//.test(normCwd);
+      const cmpTool = caseInsensitive ? toolAbs.toLowerCase() : toolAbs;
+      const cmpPrefix = normCwd ? `${caseInsensitive ? normCwd.toLowerCase() : normCwd}/` : "";
+      const inside = Boolean(cmpPrefix && cmpTool.startsWith(cmpPrefix));
+      const resolvedRel = inside ? toolAbs.slice(normCwd.length + 1).replace(/^\/+/, "") : relPath;
+      return {
+        relPath: resolvedRel,
+        displayText: original,
+        isHtml: isHtmlFilePath(resolvedRel),
+        ...(typeof line === "number" && Number.isFinite(line) ? { line } : {}),
+        absPath: toPlatformAbsPath(toolAbs, cwd || toolAbs),
+        isExternal: !inside
+      };
+    }
+  }
+
   return {
     relPath,
     displayText: original,
     isHtml: isHtmlFilePath(relPath),
-    ...(typeof line === "number" && Number.isFinite(line) ? { line } : {})
+    ...(typeof line === "number" && Number.isFinite(line) ? { line } : {}),
+    ...(withMeta ? { absPath: joinWorkspaceAbsPath(normCwd, relPath), isExternal: false } : {})
   };
 }
 

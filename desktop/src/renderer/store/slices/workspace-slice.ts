@@ -408,9 +408,10 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     await get().openFileEditor(relPath);
   },
 
-  openFileEditor: async (relPath) => {
+  openFileEditor: async (relPath, opts) => {
     const cwd = get().cwd;
-    if (!cwd || !relPath) return;
+    const explicitAbs = opts?.absPath?.trim() || "";
+    if ((!cwd && !explicitAbs) || !relPath) return;
     const wEpoch = storeEpochs.workspace;
     const openEpoch = ++storeEpochs.fileOpen;
     const api = getDesktopClient();
@@ -431,7 +432,12 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     });
 
     try {
-      const previewFile = await api.fsRead({ root: cwd, relPath, maxBytes: 512 * 1024 });
+      const previewFile = await api.fsRead({
+        root: cwd || "",
+        relPath,
+        ...(explicitAbs ? { absPath: explicitAbs } : {}),
+        maxBytes: 512 * 1024
+      });
       if (
         storeEpochs.fileOpen !== openEpoch ||
         storeEpochs.workspace !== wEpoch ||

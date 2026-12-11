@@ -10,6 +10,7 @@ import {
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { useIsSessionAborting } from "../lib/abort-state";
 import { formatApprovalSystemNoticeText } from "../lib/approval-display";
+import { collectSessionToolFilePaths } from "../lib/chat-file-links";
 import { findMatchesInMessages, type ChatFindSection } from "../lib/chat-find";
 import { appendQuoteAttachment } from "../lib/composer-attachments";
 import { wrapPromptInstruction } from "@shared/prompt-instruction";
@@ -35,7 +36,7 @@ import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopSto
 import { AgentActivityBar } from "./AgentActivityBar";
 import { collectPanes } from "../lib/split-layout";
 import { filterApprovalsForSession } from "../store/slices/session-helpers";
-import { ChatMarkdownContent } from "./ChatMarkdownContent";
+import { ChatFileResolveContext, ChatMarkdownContent } from "./ChatMarkdownContent";
 import { ChatThreadPane } from "./ChatThreadPane";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { getCleanUserMessageText, UserMessageContent } from "./chat/UserMessageContent";
@@ -47,6 +48,7 @@ import { UserAvatar } from "./UserAvatar";
 import { AskUserSummaryCard } from "./chat/AskUserSummaryCard";
 import { AssistantTurnWorkFold } from "./chat/AssistantTurnWorkFold";
 import { ChatContextMenu, useChatContextMenu } from "./chat/ChatContextMenu";
+import { buildDefaultChatFileMenuActions } from "./chat/ChatFileContextMenu";
 import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
 import {
   AssistantMessageActionBar,
@@ -528,6 +530,16 @@ export const ChatModeView: React.FC = () => {
   const messages = useMemo(
     () => (activeSessionId ? messagesBySession[activeSessionId] ?? [] : []),
     [activeSessionId, messagesBySession]
+  );
+  const sessionToolPaths = useMemo(() => collectSessionToolFilePaths(messages), [messages]);
+  const chatFileMenuActions = useMemo(
+    () =>
+      buildDefaultChatFileMenuActions((text) => {
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(text).catch(() => undefined);
+        }
+      }),
+    []
   );
   const displayItems = useMemo(
     () => groupMessagesIntoTurnItems(messages, { isSessionRunning: Boolean(activeSession?.isRunning) }),
@@ -1082,6 +1094,7 @@ export const ChatModeView: React.FC = () => {
           widthClass={widthClass}
           onLoadOlder={() => void handleLoadOlder()}
         />
+        <ChatFileResolveContext.Provider value={sessionToolPaths}>
         <div
           style={{
             height: `${totalVirtualSize}px`,
@@ -1147,6 +1160,7 @@ export const ChatModeView: React.FC = () => {
             );
           })}
         </div>
+        </ChatFileResolveContext.Provider>
             </div>
 
             {showScrollBottom && (
@@ -1202,6 +1216,7 @@ export const ChatModeView: React.FC = () => {
         locale={locale}
         isRunning={Boolean(activeSession?.isRunning)}
         onClose={contextMenu.closeMenu}
+        fileActions={chatFileMenuActions}
         actions={{
           onCopy: (text) => {
             if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {

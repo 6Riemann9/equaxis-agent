@@ -2,13 +2,15 @@ import React, { useContext, useMemo } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { splitTextByFindQuery } from "../lib/chat-find";
-import { resolveChatFileTarget } from "../lib/chat-file-links";
+import { flattenFileTreeRelPaths, resolveChatFileTarget } from "../lib/chat-file-links";
 import { getDesktopClient } from "../lib/client";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { ChatFileLinkPill } from "./ChatFileLinkPill";
 import { CodeBlock } from "./CodeBlock";
 
 export const MARKDOWN_REMARK_PLUGINS = [remarkGfm];
+
+export const ChatFileResolveContext = React.createContext<readonly string[]>([]);
 
 const MarkdownFindContext = React.createContext<{ query: string; isActiveMatch: boolean }>({
   query: "",
@@ -71,13 +73,20 @@ const MarkdownCode: React.FC<CodeElementProps> = ({
   ...rest
 }) => {
   const cwd = useDesktopStore((s) => s.cwd);
+  const fileTree = useDesktopStore((s) => s.fileTree);
+  const sessionToolPaths = useContext(ChatFileResolveContext);
+  const workspaceRelPaths = useMemo(() => flattenFileTreeRelPaths(fileTree), [fileTree]);
   const { query, isActiveMatch } = useContext(MarkdownFindContext);
   const raw = extractNodeText(children).replace(/\n$/, "");
   const match = /language-([^\s]+)/.exec(className || "");
   const isBlock = Boolean(match) || raw.includes("\n");
   if (!isBlock) {
     const highlighted = renderHighlightedChildren(children, query, isActiveMatch);
-    const fileTarget = resolveChatFileTarget(raw, cwd);
+    const fileTarget = resolveChatFileTarget(raw, cwd, {
+      allowExternalAbs: true,
+      workspaceRelPaths,
+      sessionToolPaths
+    });
     if (fileTarget) {
       return <ChatFileLinkPill target={fileTarget} label={highlighted} />;
     }
@@ -108,22 +117,40 @@ export const ChatMarkdownLink: React.FC<AnchorElementProps> = ({
   ...rest
 }) => {
   const cwd = useDesktopStore((s) => s.cwd);
+  const fileTree = useDesktopStore((s) => s.fileTree);
+  const sessionToolPaths = useContext(ChatFileResolveContext);
+  const workspaceRelPaths = useMemo(() => flattenFileTreeRelPaths(fileTree), [fileTree]);
   const openPreviewTarget = useDesktopStore((s) => s.openPreviewTarget);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
   const { query, isActiveMatch } = useContext(MarkdownFindContext);
-  const fileTarget = resolveChatFileTarget(href, cwd);
+  const fileTarget = resolveChatFileTarget(href, cwd, {
+    allowExternalAbs: true,
+    workspaceRelPaths,
+    sessionToolPaths
+  });
 
   return (
     <a
       {...rest}
       href={href}
+      {...(fileTarget
+        ? {
+            "data-chat-file-target": "true",
+            "data-chat-file-rel": fileTarget.relPath,
+            "data-chat-file-abs": fileTarget.absPath || "",
+            "data-chat-file-external": fileTarget.isExternal ? "true" : "false",
+            "data-chat-file-html": fileTarget.isHtml ? "true" : "false",
+            "data-chat-file-display": fileTarget.displayText,
+            ...(typeof fileTarget.line === "number" ? { "data-chat-file-line": String(fileTarget.line) } : {})
+          }
+        : {})}
       onClick={(e) => {
         if (fileTarget) {
           e.preventDefault();
-          if (fileTarget.isHtml) {
+          if (fileTarget.isHtml && !fileTarget.isExternal) {
             void openPreviewTarget(fileTarget.relPath).catch(() => undefined);
           } else {
-            void openFileEditor(fileTarget.relPath);
+            void openFileEditor(fileTarget.relPath, { absPath: fileTarget.absPath, line: fileTarget.line });
           }
           return;
         }
@@ -187,17 +214,18 @@ export interface ChatMarkdownContentProps {
   text: string;
   highlightQuery?: string;
   isActiveFindMatch?: boolean;
+  sessionToolPaths?: readonly string[];
 }
 
 /** 对话消息共享 Markdown 渲染器（通过 Context 传递搜索高亮，模块级组件映射恒定以防止 CodeBlock 闪烁重建） */
 export const ChatMarkdownContent: React.FC<ChatMarkdownContentProps> = React.memo(
-  ({ text, highlightQuery = "", isActiveFindMatch = false }) => {
+  ({ text, highlightQuery = "", isActiveFindMatch = false, sessionToolPaths }) => {
     const cleanQuery = highlightQuery.trim();
     const contextValue = useMemo(
       () => ({ query: cleanQuery, isActiveMatch: isActiveFindMatch }),
       [cleanQuery, isActiveFindMatch]
     );
-    return (
+    const mdTree = (
       <MarkdownFindContext.Provider value={contextValue}>
         <div className="equaxis-markdown">
           <Markdown remarkPlugins={MARKDOWN_REMARK_PLUGINS} components={CHAT_MARKDOWN_COMPONENTS}>
@@ -205,6 +233,11 @@ export const ChatMarkdownContent: React.FC<ChatMarkdownContentProps> = React.mem
           </Markdown>
         </div>
       </MarkdownFindContext.Provider>
+    );
+    return sessionToolPaths ? (
+      <ChatFileResolveContext.Provider value={sessionToolPaths}>{mdTree}</ChatFileResolveContext.Provider>
+    ) : (
+      mdTree
     );
   }
 );
