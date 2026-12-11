@@ -374,7 +374,9 @@ export const FileRichPreview: React.FC<FileRichPreviewProps> = ({
         className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 bg-[var(--bg-canvas)] p-6"
       >
         <div className="font-mono text-[12px] font-medium text-[var(--text-primary)]">{fileName}</div>
-        <audio controls src={previewFile.dataUrl} className="w-full max-w-md" />
+        <audio controls src={previewFile.dataUrl} className="w-full max-w-md">
+          <track kind="captions" />
+        </audio>
       </div>
     );
   }
@@ -392,7 +394,9 @@ export const FileRichPreview: React.FC<FileRichPreviewProps> = ({
           controls
           src={previewFile.dataUrl}
           className="max-h-full max-w-full rounded-lg border border-[var(--border-subtle)] bg-black shadow-sm"
-        />
+        >
+          <track kind="captions" />
+        </video>
       </div>
     );
   }

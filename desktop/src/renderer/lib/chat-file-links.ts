@@ -300,15 +300,15 @@ function extractAbsPathsFromSnippet(text: string, isWindowsHint = false): string
   for (const m of text.matchAll(/file:\/\/\/[^\s"'`<>()[\]{}]+/gi)) {
     cleanCandidate(m[0]);
   }
-  for (const m of text.matchAll(/(?:^|[\s"'`(=\[{,])([A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>|*?()[\]{},;]+)/g)) {
+  for (const m of text.matchAll(/(?:^|[\s"'`(=[{,])([A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>|*?()[\]{},;]+)/g)) {
     cleanCandidate(m[1]);
   }
   if (isWindowsHint || /[A-Za-z]:[/\\]/.test(text)) {
-    for (const m of text.matchAll(/(?:^|[\s"'`(=\[:])\/([a-zA-Z])\/([^\s"'`<>|*?()[\]{},;&|\\]+)/g)) {
+    for (const m of text.matchAll(/(?:^|[\s"'`(=[:])\/([a-zA-Z])\/([^\s"'`<>|*?()[\]{},;&|\\]+)/g)) {
       cleanCandidate(`${m[1].toUpperCase()}:/${m[2]}`);
     }
   }
-  for (const m of text.matchAll(/(?:^|[\s"'`(=\[:])(\/(?:Users|home|tmp|var|opt|srv|mnt|Volumes|workspace|app|root)\/[^\s"'`<>|*?()[\]{},;]+)/g)) {
+  for (const m of text.matchAll(/(?:^|[\s"'`(=[:])(\/(?:Users|home|tmp|var|opt|srv|mnt|Volumes|workspace|app|root)\/[^\s"'`<>|*?()[\]{},;]+)/g)) {
     cleanCandidate(m[1]);
   }
   return out;

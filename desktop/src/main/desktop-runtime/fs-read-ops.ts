@@ -220,15 +220,15 @@ export function extractAbsFilePathsFromText(
   for (const m of src.matchAll(/file:\/\/\/[^\s"'`<>()[\]{}]+/gi)) {
     add(m[0]);
   }
-  for (const m of src.matchAll(/(?:^|[\s"'`(=\[{,])([A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>|*?()[\]{},;]+)/g)) {
+  for (const m of src.matchAll(/(?:^|[\s"'`(=[{,])([A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>|*?()[\]{},;]+)/g)) {
     add(m[1]);
   }
   if (platform === "win32") {
-    for (const m of src.matchAll(/(?:^|[\s"'`(=\[:])\/([a-zA-Z])\/([^\s"'`<>|*?()[\]{},;&|\\]+)/g)) {
+    for (const m of src.matchAll(/(?:^|[\s"'`(=[:])\/([a-zA-Z])\/([^\s"'`<>|*?()[\]{},;&|\\]+)/g)) {
       add(`${m[1].toUpperCase()}:/${m[2]}`);
     }
   }
-  for (const m of src.matchAll(/(?:^|[\s"'`(=\[:])(\/(?:Users|home|tmp|var|opt|srv|mnt|Volumes|workspace|app|root|etc|usr|private)\/[^\s"'`<>|*?()[\]{},;]+)/g)) {
+  for (const m of src.matchAll(/(?:^|[\s"'`(=[:])(\/(?:Users|home|tmp|var|opt|srv|mnt|Volumes|workspace|app|root|etc|usr|private)\/[^\s"'`<>|*?()[\]{},;]+)/g)) {
     add(m[1]);
   }
   return [...seen];
