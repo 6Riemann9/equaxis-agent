@@ -16,6 +16,22 @@ const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 const PDF_MAX_BYTES = 20 * 1024 * 1024;
 const AV_MAX_BYTES = 25 * 1024 * 1024;
 const DEFAULT_TEXT_MAX_BYTES = 512 * 1024;
+const SESSION_RANGE_SCAN_MAX_BYTES = 8 * 1024 * 1024;
+const FALLBACK_BFS_MAX_DEPTH = 3;
+const FALLBACK_BFS_MAX_DIRS_PER_ROOT = 80;
+const FALLBACK_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "build",
+  "dist",
+  "target",
+  ".fetchcontent-cache",
+  "extern",
+  "vendor",
+  ".pi",
+  ".equaxis"
+]);
+const scannedSessionMtime = new WeakMap<WorkspaceAuthManager, Map<string, number>>();
 
 const MEDIA_FORMATS: Record<string, MediaSpec> = {
   png: { kind: "image", mime: "image/png", maxBytes: IMAGE_MAX_BYTES },
@@ -170,14 +186,19 @@ function cleanExtractedPath(raw: string): string | null {
     if (/^\/[A-Za-z]:[/\\]/.test(body)) body = body.slice(1);
     text = body;
   }
-  text = text.replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/:(\d+)(?::\d+)?$/, "");
+  text = text
+    .replace(/#L\d+(?:-L?\d+)?$/i, "")
+    .replace(/:(\d+)(?::\d+)?(?:-L?\d+(?::\d+)?)?$/i, "");
   text = text.replace(/[.,;:'")\]}>]+$/, "").replace(/\/{2,}/g, "/").trim();
   if (!text || !isAbsolutePathLike(text)) return null;
   return text;
 }
 
-/** 从工具参数/输出或消息文本中提取候选磁盘绝对文件路径 */
-export function extractAbsFilePathsFromText(text: string): string[] {
+/** 从工具参数/输出或消息文本中提取候选磁盘绝对文件路径（支持 Windows MSYS2 `/c/...`） */
+export function extractAbsFilePathsFromText(
+  text: string,
+  platform: NodeJS.Platform = process.platform
+): string[] {
   const src = String(text ?? "");
   if (!src || src.length > 250_000) return [];
   const seen = new Set<string>();
@@ -201,6 +222,11 @@ export function extractAbsFilePathsFromText(text: string): string[] {
   for (const m of src.matchAll(/[A-Za-z]:[/\\][^\s"'`<>|*?()[\]{},;]+/g)) {
     add(m[0]);
   }
+  if (platform === "win32") {
+    for (const m of src.matchAll(/(?:^|[\s"'`(=\[:])\/([a-zA-Z])\/([^\s"'`<>|*?()[\]{},;&|\\]+)/g)) {
+      add(`${m[1].toUpperCase()}:/${m[2]}`);
+    }
+  }
   for (const m of src.matchAll(/(?:^|[\s"'`(=\[:])(\/(?:Users|home|tmp|var|opt|srv|mnt|Volumes|workspace|app|root|etc|usr|private)\/[^\s"'`<>|*?()[\]{},;]+)/g)) {
     add(m[1]);
   }
@@ -223,6 +249,7 @@ export function registerReadOnlyPathsFromMessages(
   for (const msg of messages) {
     if (Array.isArray(msg.tools)) {
       for (const tool of msg.tools) {
+        registerCandidateTextPaths(workspaceAuth, tool.filePath);
         registerCandidateTextPaths(workspaceAuth, tool.argsSummary);
         registerCandidateTextPaths(workspaceAuth, tool.output);
       }
@@ -240,6 +267,38 @@ export function registerReadOnlyPathsFromMessages(
   }
 }
 
+/** 从分段加载的历史会话及其持久化 JSONL 中的早期工具调用补充注册只读外部预览白名单 */
+export function registerReadOnlyPathsFromSessionRange(
+  workspaceAuth: WorkspaceAuthManager,
+  page: P.SessionReadRangeResult | null | undefined
+): void {
+  if (!page) return;
+  registerReadOnlyPathsFromMessages(workspaceAuth, page.messages);
+  if (!page.hasMoreBefore || !page.sessionPath) return;
+
+  try {
+    const st = fs.statSync(page.sessionPath);
+    if (!st.isFile() || st.size > SESSION_RANGE_SCAN_MAX_BYTES) return;
+    let cache = scannedSessionMtime.get(workspaceAuth);
+    if (!cache) {
+      cache = new Map<string, number>();
+      scannedSessionMtime.set(workspaceAuth, cache);
+    }
+    const cacheKey = normalizeCmp(page.sessionPath);
+    if (cache.get(cacheKey) === st.mtimeMs) return;
+    cache.set(cacheKey, st.mtimeMs);
+
+    const raw = fs.readFileSync(page.sessionPath, "utf8");
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      if (!line || !line.includes('"toolCall"')) continue;
+      registerCandidateTextPaths(workspaceAuth, line);
+    }
+  } catch {
+    // catch-ok: 历史 JSONL 回溯扫描失败不影响会话分页展示
+  }
+}
+
 /** 从实时流式事件提取工具调用触达的外部文件路径并加入只读预览白名单 */
 export function registerReadOnlyPathsFromEvent(
   workspaceAuth: WorkspaceAuthManager,
@@ -247,6 +306,7 @@ export function registerReadOnlyPathsFromEvent(
 ): void {
   if (!event) return;
   if (event.type === "tool_start") {
+    registerCandidateTextPaths(workspaceAuth, event.tool?.filePath);
     registerCandidateTextPaths(workspaceAuth, event.tool?.argsSummary);
     registerCandidateTextPaths(workspaceAuth, event.tool?.output);
     return;
@@ -254,6 +314,142 @@ export function registerReadOnlyPathsFromEvent(
   if (event.type === "tool_update" || event.type === "tool_end") {
     registerCandidateTextPaths(workspaceAuth, event.output);
   }
+}
+
+function trySafeFileInsideDir(
+  workspaceAuth: WorkspaceAuthManager,
+  dir: string,
+  relPath: string
+): { canonical: string; resolvedRoot: string } | null {
+  const canonDir = workspaceAuth.resolveCanonicalOrAbs(path.resolve(dir));
+  const candidateCanon = workspaceAuth.resolveCanonicalOrAbs(path.resolve(dir, relPath));
+  if (!isPathWithinCanonical(canonDir, candidateCanon)) return null;
+  if (workspaceAuth.isSensitivePath(candidateCanon)) return null;
+  try {
+    const st = fs.statSync(candidateCanon);
+    if (st.isFile()) {
+      return { canonical: candidateCanon, resolvedRoot: path.resolve(dir) };
+    }
+  } catch {
+    // catch-ok: 候选回退路径不存在时继续探测下一目录
+  }
+  return null;
+}
+
+function tryResolveFallbackFile(
+  workspaceAuth: WorkspaceAuthManager,
+  relPath: string,
+  activeRootCanon: string
+): { canonical: string; resolvedRoot: string } | null {
+  const cleanRel = String(relPath ?? "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "");
+  if (!cleanRel || cleanRel.includes("\0") || isAbsolutePathLike(cleanRel)) return null;
+  const segs = cleanRel.split("/");
+  if (segs.some((seg) => !seg || seg === "." || seg === "..")) return null;
+
+  const dedupSeen = new Set<string>();
+  const candidateRoots: string[] = [];
+  const pushRoot = (dir: string | undefined) => {
+    const trimmed = typeof dir === "string" ? dir.trim() : "";
+    if (!trimmed) return;
+    const key = normalizeCmp(trimmed);
+    if (dedupSeen.has(key)) return;
+    dedupSeen.add(key);
+    candidateRoots.push(trimmed);
+  };
+
+  pushRoot(activeRootCanon);
+  for (const dir of [...workspaceAuth.getReadOnlyPreviewDirs()].reverse()) {
+    pushRoot(dir);
+  }
+  for (const dir of workspaceAuth.getAuthorizedWorkspaceRoots()) {
+    pushRoot(dir);
+  }
+
+  for (const dir of candidateRoots) {
+    const hit = trySafeFileInsideDir(workspaceAuth, dir, cleanRel);
+    if (hit) return hit;
+  }
+
+  // 对无目录前缀或省略顶层子目录的相对简写，在只读白名单目录与当前工作区内做有界浅层 BFS
+  const bfsSeen = new Set<string>();
+  const bfsRoots: string[] = [];
+  for (const dir of [...workspaceAuth.getReadOnlyPreviewDirs()].reverse()) {
+    const key = normalizeCmp(dir);
+    if (!bfsSeen.has(key)) {
+      bfsSeen.add(key);
+      bfsRoots.push(dir);
+    }
+  }
+  if (activeRootCanon) {
+    const key = normalizeCmp(activeRootCanon);
+    if (!bfsSeen.has(key)) {
+      bfsSeen.add(key);
+      bfsRoots.push(activeRootCanon);
+    }
+  }
+
+  for (const baseDir of bfsRoots) {
+    const queue: Array<{ dir: string; depth: number }> = [{ dir: baseDir, depth: 0 }];
+    let visited = 0;
+    while (queue.length > 0 && visited < FALLBACK_BFS_MAX_DIRS_PER_ROOT) {
+      const current = queue.shift()!;
+      visited += 1;
+      if (current.depth > 0) {
+        const hit = trySafeFileInsideDir(workspaceAuth, current.dir, cleanRel);
+        if (hit) {
+          return { canonical: hit.canonical, resolvedRoot: path.resolve(baseDir) };
+        }
+      }
+      if (current.depth >= FALLBACK_BFS_MAX_DEPTH) continue;
+      try {
+        const entries = fs.readdirSync(current.dir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const lowerName = entry.name.toLowerCase();
+          if (FALLBACK_SKIP_DIRS.has(lowerName) || lowerName.startsWith(".")) continue;
+          const childDir = path.join(current.dir, entry.name);
+          const childCanon = workspaceAuth.resolveCanonicalOrAbs(childDir);
+          if (!isPathWithinCanonical(workspaceAuth.resolveCanonicalOrAbs(baseDir), childCanon)) continue;
+          if (workspaceAuth.isSensitivePath(childCanon)) continue;
+          queue.push({ dir: childDir, depth: current.depth + 1 });
+        }
+      } catch {
+        // catch-ok: 无权限或不可枚举子目录跳过
+      }
+    }
+  }
+
+  return null;
+}
+
+async function readCanonicalFile(
+  workspaceAuth: WorkspaceAuthManager,
+  nativeClient: NativeClient,
+  canonical: string,
+  outRelPath: string,
+  resolvedRoot: string,
+  readOnlyExternal: boolean,
+  maxBytes?: number
+): Promise<P.FileReadResult> {
+  const mediaSpec = resolveMediaSpec(canonical);
+  if (mediaSpec) {
+    return readMediaFile(canonical, outRelPath, resolvedRoot, readOnlyExternal, mediaSpec);
+  }
+  const matchedAuthRoot = workspaceAuth.findMatchingAuthorizedRoot(canonical);
+  if (matchedAuthRoot) {
+    const matchedAuthCanon = workspaceAuth.resolveCanonicalOrAbs(matchedAuthRoot);
+    const relToAuth = path.relative(matchedAuthCanon, canonical).replace(/\\/g, "/");
+    const res = await nativeClient.fsRead({
+      root: path.resolve(matchedAuthRoot),
+      relPath: relToAuth,
+      maxBytes
+    });
+    return { ...res, relPath: outRelPath, resolvedRoot, absPath: canonical, readOnlyExternal };
+  }
+  return readExternalTextFile(canonical, outRelPath, resolvedRoot, maxBytes ?? DEFAULT_TEXT_MAX_BYTES);
 }
 
 /** 统一读取工作区内或已获准跨工作区的文本/富媒体文件 */
@@ -268,59 +464,66 @@ export async function readWorkspaceOrExternalFile(
 
   if (explicitAbs) {
     if (explicitAbs.includes("\0")) throw new Error("EXTERNAL_PATH_UNAUTHORIZED: NUL byte rejected");
-    const canonical = workspaceAuth.resolveCanonicalOrAbs(path.resolve(explicitAbs));
+    let canonical = workspaceAuth.resolveCanonicalOrAbs(path.resolve(explicitAbs));
     const matchedAuthRoot = workspaceAuth.findMatchingAuthorizedRoot(canonical);
     const allowed = Boolean(matchedAuthRoot) || workspaceAuth.isReadOnlyPreviewPath(canonical);
     if (!allowed) {
       throw new Error(`EXTERNAL_PATH_UNAUTHORIZED: ${explicitAbs}`);
     }
-    let st: fs.Stats;
-    try {
-      st = fs.statSync(canonical);
-    } catch {
-      // catch-ok: 目标文件不存在时转为语义化 FILE_NOT_FOUND 报错
-      throw new Error(`FILE_NOT_FOUND: ${explicitAbs}`);
-    }
-    if (!st.isFile()) {
-      throw new Error(`FILE_NOT_FOUND: ${explicitAbs}`);
-    }
 
     const activeRootRaw = String(params.root ?? "").trim();
     const activeRootCanon = activeRootRaw ? workspaceAuth.resolveCanonicalOrAbs(path.resolve(activeRootRaw)) : "";
+    let fallbackRoot: string | null = null;
+    let fileExists = false;
+    try {
+      fileExists = fs.statSync(canonical).isFile();
+    } catch {
+      // catch-ok: 目标文件不存在时尝试跨工作区只读目录回退
+    }
+
+    if (!fileExists && relTrimmed && !isAbsolutePathLike(relTrimmed)) {
+      const hit = tryResolveFallbackFile(workspaceAuth, relTrimmed, activeRootCanon);
+      if (hit) {
+        canonical = hit.canonical;
+        fallbackRoot = hit.resolvedRoot;
+        fileExists = true;
+      }
+    }
+    if (!fileExists) {
+      throw new Error(`FILE_NOT_FOUND: ${explicitAbs}`);
+    }
+
+    const effectiveAuthRoot = fallbackRoot
+      ? workspaceAuth.findMatchingAuthorizedRoot(canonical)
+      : matchedAuthRoot;
     const insideActive = Boolean(activeRootCanon && isPathWithinCanonical(activeRootCanon, canonical));
     const readOnlyExternal = !insideActive;
-    const matchedAuthCanon = matchedAuthRoot ? workspaceAuth.resolveCanonicalOrAbs(matchedAuthRoot) : "";
-    const outRelPath = insideActive
-      ? path.relative(activeRootCanon, canonical).replace(/\\/g, "/")
-      : relTrimmed && !isAbsolutePathLike(relTrimmed)
-        ? relTrimmed.replace(/\\/g, "/")
-        : matchedAuthCanon
-          ? path.relative(matchedAuthCanon, canonical).replace(/\\/g, "/")
-          : path.basename(canonical);
+    const matchedAuthCanon = effectiveAuthRoot ? workspaceAuth.resolveCanonicalOrAbs(effectiveAuthRoot) : "";
     const resolvedRoot = insideActive
       ? path.resolve(activeRootRaw)
-      : matchedAuthRoot
-        ? path.resolve(matchedAuthRoot)
-        : path.dirname(canonical);
+      : fallbackRoot
+        ? path.resolve(fallbackRoot)
+        : effectiveAuthRoot
+          ? path.resolve(effectiveAuthRoot)
+          : path.dirname(canonical);
+    const outRelPath = insideActive
+      ? path.relative(activeRootCanon, canonical).replace(/\\/g, "/")
+      : fallbackRoot && !isAbsolutePathLike(relTrimmed)
+        ? path.relative(workspaceAuth.resolveCanonicalOrAbs(fallbackRoot), canonical).replace(/\\/g, "/")
+        : relTrimmed && !isAbsolutePathLike(relTrimmed)
+          ? relTrimmed.replace(/\\/g, "/")
+          : matchedAuthCanon
+            ? path.relative(matchedAuthCanon, canonical).replace(/\\/g, "/")
+            : path.basename(canonical);
 
-    const mediaSpec = resolveMediaSpec(canonical);
-    if (mediaSpec) {
-      return readMediaFile(canonical, outRelPath, resolvedRoot, readOnlyExternal, mediaSpec);
-    }
-    if (matchedAuthRoot) {
-      const relToAuth = path.relative(matchedAuthCanon, canonical).replace(/\\/g, "/");
-      const res = await nativeClient.fsRead({
-        root: path.resolve(matchedAuthRoot),
-        relPath: relToAuth,
-        maxBytes: params.maxBytes
-      });
-      return { ...res, relPath: outRelPath, resolvedRoot, absPath: canonical, readOnlyExternal };
-    }
-    return readExternalTextFile(
+    return readCanonicalFile(
+      workspaceAuth,
+      nativeClient,
       canonical,
       outRelPath,
       resolvedRoot,
-      params.maxBytes ?? DEFAULT_TEXT_MAX_BYTES
+      readOnlyExternal,
+      params.maxBytes
     );
   }
 
@@ -333,22 +536,42 @@ export async function readWorkspaceOrExternalFile(
   if (!isPathWithinCanonical(canonicalRoot, canonicalTarget)) {
     throw new Error(`EXTERNAL_PATH_UNAUTHORIZED: ${relTrimmed}`);
   }
-  let targetStat: fs.Stats;
+
+  let fileExists = false;
   try {
-    targetStat = fs.statSync(canonicalTarget);
+    fileExists = fs.statSync(canonicalTarget).isFile();
   } catch {
-    // catch-ok: 目标文件不存在时转为语义化 FILE_NOT_FOUND 报错
-    throw new Error(`FILE_NOT_FOUND: ${relTrimmed}`);
+    // catch-ok: 当前工作区缺失时继续尝试会话外部白名单目录回退
   }
-  if (!targetStat.isFile()) {
-    throw new Error(`FILE_NOT_FOUND: ${relTrimmed}`);
+
+  if (!fileExists) {
+    const hit = tryResolveFallbackFile(workspaceAuth, relTrimmed, canonicalRoot);
+    if (!hit) {
+      throw new Error(`FILE_NOT_FOUND: ${relTrimmed}`);
+    }
+    const insideActive = isPathWithinCanonical(canonicalRoot, hit.canonical);
+    const outRel = path
+      .relative(workspaceAuth.resolveCanonicalOrAbs(hit.resolvedRoot), hit.canonical)
+      .replace(/\\/g, "/");
+    return readCanonicalFile(
+      workspaceAuth,
+      nativeClient,
+      hit.canonical,
+      outRel || relTrimmed.replace(/\\/g, "/"),
+      hit.resolvedRoot,
+      !insideActive,
+      params.maxBytes
+    );
   }
 
   const normalizedRel = path.relative(canonicalRoot, canonicalTarget).replace(/\\/g, "/");
-  const mediaSpec = resolveMediaSpec(canonicalTarget);
-  if (mediaSpec) {
-    return readMediaFile(canonicalTarget, normalizedRel, authRoot, false, mediaSpec);
-  }
-  const res = await nativeClient.fsRead({ root: authRoot, relPath: relTrimmed, maxBytes: params.maxBytes });
-  return { ...res, resolvedRoot: authRoot, absPath: canonicalTarget, readOnlyExternal: false };
+  return readCanonicalFile(
+    workspaceAuth,
+    nativeClient,
+    canonicalTarget,
+    normalizedRel,
+    authRoot,
+    false,
+    params.maxBytes
+  );
 }

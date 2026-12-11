@@ -277,6 +277,8 @@ export interface WorkspaceSlice {
 
   activeEditorPath: string | null;
   activeEditorAbsPath: string | null;
+  activeEditorTargetLine: number | null;
+  activeEditorJumpEpoch: number;
   editorDrafts: Record<string, string>;
   editorDirty: Record<string, boolean>;
   editorSaving: boolean;

@@ -27,7 +27,7 @@ async function loadMainModules() {
         stdin: {
           contents: [
             'export { WorkspaceAuthManager } from "./src/main/desktop-runtime/workspace-auth.ts";',
-            'export { extractAbsFilePathsFromText, registerReadOnlyPathsFromMessages, registerReadOnlyPathsFromEvent, readWorkspaceOrExternalFile } from "./src/main/desktop-runtime/fs-read-ops.ts";'
+            'export { extractAbsFilePathsFromText, registerReadOnlyPathsFromMessages, registerReadOnlyPathsFromSessionRange, registerReadOnlyPathsFromEvent, readWorkspaceOrExternalFile } from "./src/main/desktop-runtime/fs-read-ops.ts";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -129,7 +129,9 @@ after(() => {
 test("主进程 fs-read-ops: 支持工作区富媒体读取、跨工作区工具路径只读访问与敏感/越界拒绝", async (t) => {
   const {
     WorkspaceAuthManager,
+    extractAbsFilePathsFromText,
     registerReadOnlyPathsFromMessages,
+    registerReadOnlyPathsFromSessionRange,
     readWorkspaceOrExternalFile
   } = await loadMainModules();
 
@@ -138,9 +140,12 @@ test("主进程 fs-read-ops: 支持工作区富媒体读取、跨工作区工具
 
   const wsMain = path.join(tmpBase, "workspace-main");
   const repoOther = path.join(tmpBase, "repos", "box3d");
+  const repoPaged = path.join(tmpBase, "repos", "paged-lib");
   const outUnregistered = path.join(tmpBase, "unregistered");
   fs.mkdirSync(path.join(wsMain, "assets"), { recursive: true });
   fs.mkdirSync(path.join(repoOther, "src"), { recursive: true });
+  fs.mkdirSync(path.join(repoOther, "docs"), { recursive: true });
+  fs.mkdirSync(path.join(repoPaged, "docs"), { recursive: true });
   fs.mkdirSync(outUnregistered, { recursive: true });
 
   // 写入测试文件：PNG、PDF、跨工作区头文件 + 同目录兄弟文件、敏感 .env、未登记文件
@@ -263,15 +268,91 @@ test("主进程 fs-read-ops: 支持工作区富媒体读取、跨工作区工具
     /EXTERNAL_PATH_UNAUTHORIZED/
   );
 
-  // 4. 缺失文件返回 FILE_NOT_FOUND
+  // 4. 跨工作区相对路径与浅层 BFS 回退、MSYS2 `/c/...` 提取、分段会话 JSONL 扫描与真实缺失拦截
+  const simDocPath = path.join(repoOther, "docs", "simulation.md");
+  const knownLimPath = path.join(repoOther, "docs", "known_limitations.md");
+  fs.writeFileSync(simDocPath, "# Simulation Pipeline\n", "utf8");
+  fs.writeFileSync(knownLimPath, "# Known Limitations\n", "utf8");
+  fs.writeFileSync(path.join(repoPaged, "docs", "paged.md"), "# Paged Session Doc\n", "utf8");
+
+  // 即使前端暂误传 workspace-main 下不存在的 absPath，仍应沿已登记跨仓根目录回退只读打开 docs/simulation.md
+  const fallbackSim = await readWorkspaceOrExternalFile(auth, mockNativeClient, {
+    root: wsMain,
+    relPath: "docs/simulation.md",
+    absPath: path.join(wsMain, "docs", "simulation.md")
+  });
+  assert.equal(fallbackSim.readOnlyExternal, true);
+  assert.match(fallbackSim.content, /Simulation Pipeline/);
+
+  // 裸文件名 known_limitations.md 应通过浅层有界 BFS 命中 repos/box3d/docs/known_limitations.md
+  const bfsDoc = await readWorkspaceOrExternalFile(auth, mockNativeClient, {
+    root: wsMain,
+    relPath: "known_limitations.md"
+  });
+  assert.equal(bfsDoc.readOnlyExternal, true);
+  assert.match(bfsDoc.content, /Known Limitations/);
+
+  // 真正全范围都不存在的文件仍报 FILE_NOT_FOUND
   await assert.rejects(
     () =>
       readWorkspaceOrExternalFile(auth, mockNativeClient, {
         root: wsMain,
-        relPath: "src/solver.h"
+        relPath: "src/does-not-exist-anywhere.h"
       }),
     /FILE_NOT_FOUND/
   );
+
+  // MSYS2 `/c/...` 路径提取
+  const extractedMsys = extractAbsFilePathsFromText(
+    "cd /c/Users/EDY/repos/box3d && wc -l docs/*.md",
+    "win32"
+  );
+  assert.ok(extractedMsys.includes("C:/Users/EDY/repos/box3d"));
+
+  // sessionsReadRange：从历史 JSONL 的早期 toolCall 与当前分页消息补充注册只读白名单
+  const pagedSessionFile = path.join(tmpBase, "paged-session.jsonl");
+  const pagedTargetAbs = path.join(repoPaged, "docs", "paged.md");
+  fs.writeFileSync(
+    pagedSessionFile,
+    `${JSON.stringify({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "c1",
+            name: "read",
+            arguments: { path: pagedTargetAbs }
+          }
+        ]
+      }
+    })}\n`,
+    "utf8"
+  );
+  const authPaged = new WorkspaceAuthManager({
+    defaultCwd: wsMain,
+    projectsFile: path.join(tmpBase, "projects-paged.json"),
+    scratchSessionsDir: path.join(tmpBase, "scratch-paged")
+  });
+  authPaged.authorizeWorkspace(wsMain);
+  registerReadOnlyPathsFromSessionRange(authPaged, {
+    sessionId: "s-paged",
+    sessionPath: pagedSessionFile,
+    messages: [],
+    offset: 1,
+    limit: 50,
+    totalMessages: 2,
+    hasMoreBefore: true,
+    hasMoreAfter: false
+  });
+  const pagedRead = await readWorkspaceOrExternalFile(authPaged, mockNativeClient, {
+    root: wsMain,
+    relPath: "docs/paged.md",
+    absPath: pagedTargetAbs
+  });
+  assert.equal(pagedRead.readOnlyExternal, true);
+  assert.match(pagedRead.content, /Paged Session Doc/);
 });
 
 test("ChatFileContextMenu SSR: 工作区 HTML 与跨工作区文件呈现差异化菜单项", async () => {

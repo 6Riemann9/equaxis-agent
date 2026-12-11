@@ -331,6 +331,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   onCloseSplit
 }) => {
   const locale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
   const sessions = useDesktopStore((s) => s.sessions);
   const sessionMeta = useDesktopStore((s) => s.sessionMeta);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
@@ -395,7 +396,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
     () => (targetSessionId ? messagesBySession[targetSessionId] ?? [] : []),
     [targetSessionId, messagesBySession]
   );
-  const sessionToolPaths = useMemo(() => collectSessionToolFilePaths(messages), [messages]);
+  const sessionToolPaths = useMemo(() => collectSessionToolFilePaths(messages, cwd), [messages, cwd]);
   const chatFileMenuActions = useMemo(
     () =>
       buildDefaultChatFileMenuActions((text) => {

@@ -430,6 +430,7 @@ export const ChatMessageItem: React.FC<{
 
 export const ChatModeView: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
   const sessions = useDesktopStore((s) => s.sessions);
   const sessionMeta = useDesktopStore((s) => s.sessionMeta);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
@@ -531,7 +532,7 @@ export const ChatModeView: React.FC = () => {
     () => (activeSessionId ? messagesBySession[activeSessionId] ?? [] : []),
     [activeSessionId, messagesBySession]
   );
-  const sessionToolPaths = useMemo(() => collectSessionToolFilePaths(messages), [messages]);
+  const sessionToolPaths = useMemo(() => collectSessionToolFilePaths(messages, cwd), [messages, cwd]);
   const chatFileMenuActions = useMemo(
     () =>
       buildDefaultChatFileMenuActions((text) => {

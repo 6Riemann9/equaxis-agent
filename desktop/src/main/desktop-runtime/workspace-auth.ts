@@ -331,19 +331,70 @@ export class WorkspaceAuthManager {
       const st = fs.statSync(canonical);
       if (st.isFile()) {
         this.readOnlyPreviewFiles.add(this.normalizeForCompare(canonical));
-        let probe = path.dirname(canonical);
-        if (this.isSafeReadOnlyPreviewDir(probe)) {
-          this.readOnlyPreviewDirs.add(probe);
+        const fileDir = path.dirname(canonical);
+        if (this.isSafeReadOnlyPreviewDir(fileDir)) {
+          this.readOnlyPreviewDirs.add(fileDir);
         }
-        for (let depth = 0; depth < 3; depth += 1) {
+        const projectMarkers = [
+          ".git",
+          "CMakeLists.txt",
+          "package.json",
+          "Cargo.toml",
+          "pyproject.toml",
+          "go.mod"
+        ];
+        let foundProjectRoot = false;
+        let probe = fileDir;
+        for (let depth = 0; depth < 4; depth += 1) {
           if (!this.isSafeReadOnlyPreviewDir(probe)) break;
-          if (fs.existsSync(path.join(probe, ".git"))) {
+          if (projectMarkers.some((marker) => fs.existsSync(path.join(probe, marker)))) {
             this.readOnlyPreviewDirs.add(probe);
+            foundProjectRoot = true;
             break;
           }
           const parent = path.dirname(probe);
           if (parent === probe) break;
           probe = parent;
+        }
+        if (!foundProjectRoot) {
+          const knownSubdirs = new Set([
+            "src",
+            "include",
+            "docs",
+            "test",
+            "tests",
+            "lib",
+            "scripts",
+            "samples",
+            "benchmark",
+            "packages",
+            "shared",
+            "desktop",
+            "assets"
+          ]);
+          const genericContainers = new Set([
+            "users",
+            "home",
+            "tmp",
+            "temp",
+            "desktop",
+            "documents",
+            "downloads",
+            "scratch",
+            "repos",
+            "projects",
+            "workspaces"
+          ]);
+          const dirBase = path.basename(fileDir).toLowerCase();
+          const parentDir = path.dirname(fileDir);
+          const parentBase = path.basename(parentDir).toLowerCase();
+          if (
+            knownSubdirs.has(dirBase) &&
+            !genericContainers.has(parentBase) &&
+            this.isSafeReadOnlyPreviewDir(parentDir)
+          ) {
+            this.readOnlyPreviewDirs.add(parentDir);
+          }
         }
         return canonical;
       }
@@ -369,6 +420,19 @@ export class WorkspaceAuthManager {
       if (this.isInsideAuthorizedRoot(dir, canonical)) return true;
     }
     return false;
+  }
+
+  /** 返回当前会话只读外部预览白名单目录（按登记顺序） */
+  getReadOnlyPreviewDirs(): string[] {
+    return [...this.readOnlyPreviewDirs];
+  }
+
+  /** 判断目标路径是否命中系统敏感目录或凭据文件 */
+  isSensitivePath(candidatePath: string): boolean {
+    const raw = typeof candidatePath === "string" ? candidatePath.trim() : "";
+    if (!raw || raw.includes("\0")) return true;
+    const canonical = this.resolveCanonicalOrAbs(path.resolve(raw));
+    return this.isSensitiveExternalPath(canonical);
   }
 
   /** 查找覆盖目标路径的最具体已授权工作区根目录（未命中返回 null） */

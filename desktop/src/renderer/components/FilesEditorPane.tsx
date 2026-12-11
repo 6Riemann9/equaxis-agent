@@ -205,6 +205,8 @@ export const FilesEditorPane: React.FC = () => {
   const treeLoading = useDesktopStore((s) => s.treeLoading);
   const activeEditorPath = useDesktopStore((s) => s.activeEditorPath);
   const activeEditorAbsPath = useDesktopStore((s) => s.activeEditorAbsPath);
+  const activeEditorTargetLine = useDesktopStore((s) => s.activeEditorTargetLine);
+  const activeEditorJumpEpoch = useDesktopStore((s) => s.activeEditorJumpEpoch);
   const previewFile = useDesktopStore((s) => s.previewFile);
   const previewFileLoading = useDesktopStore((s) => s.previewFileLoading);
   const editorDrafts = useDesktopStore((s) => s.editorDrafts);
@@ -335,16 +337,28 @@ export const FilesEditorPane: React.FC = () => {
   }, [currentLang, hasRichMedia, isBinary, theme, selectedCodeTheme]);
 
   useEffect(() => {
+    if (previewFileLoading) return;
+    let targetTop = 0;
+    if (
+      typeof activeEditorTargetLine === "number" &&
+      activeEditorTargetLine > 1 &&
+      editorRef.current &&
+      typeof window !== "undefined"
+    ) {
+      const lhRaw = Number.parseFloat(window.getComputedStyle(editorRef.current).lineHeight || "");
+      const lh = Number.isFinite(lhRaw) && lhRaw > 0 ? lhRaw : 20;
+      targetTop = Math.max(0, (activeEditorTargetLine - 4) * lh);
+    }
     if (editorRef.current) {
-      editorRef.current.scrollTop = 0;
+      editorRef.current.scrollTop = targetTop;
       editorRef.current.scrollLeft = 0;
     }
-    if (gutterRef.current) gutterRef.current.scrollTop = 0;
+    if (gutterRef.current) gutterRef.current.scrollTop = targetTop;
     if (highlightRef.current) {
-      highlightRef.current.scrollTop = 0;
+      highlightRef.current.scrollTop = targetTop;
       highlightRef.current.scrollLeft = 0;
     }
-  }, [currentRelPath]);
+  }, [currentRelPath, previewFileLoading, activeEditorTargetLine, activeEditorJumpEpoch]);
 
   const highlightedHtml = useMemo(() => {
     void highlighterEpoch;
