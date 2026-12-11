@@ -703,10 +703,11 @@ test("sandbox.network.allowTunFakeIp 默认 dns 策略、单标签主机拦截�
 
 test("sandbox.network.policy=full 注入 SSRF 过滤代理、放行公网/回环且阻断私网/云元数据", async (t) => {
   // 1. 默认 allowedHosts 补齐常用代码/包源下载域且不违反 M13-8 裸内容域基线
+  const defaultAllowedHosts = new Set(DEFAULT_EQUAXIS_CONFIG.sandbox.network.allowedHosts);
   for (const host of ["codeload.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "index.crates.io", "registry.yarnpkg.com"]) {
-    assert.ok(DEFAULT_EQUAXIS_CONFIG.sandbox.network.allowedHosts.includes(host), `expected ${host} in defaults`);
+    assert.ok(defaultAllowedHosts.has(host), `expected ${host} in defaults`);
   }
-  assert.equal(DEFAULT_EQUAXIS_CONFIG.sandbox.network.allowedHosts.includes("raw.githubusercontent.com"), false);
+  assert.equal(defaultAllowedHosts.has("raw.githubusercontent.com"), false);
 
   // 2. policy=full 的代理放行任意公网域与 loopback，但依然拦截 169.254.169.254 / 10.0.0.1 等私网 SSRF
   const publicOk = await resolveAndValidateTarget("example.org", 443, {
