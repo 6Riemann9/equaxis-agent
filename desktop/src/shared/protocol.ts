@@ -84,6 +84,8 @@ export interface EquaxisDesktopApi extends DesktopRpcApi {
   onDeepLink?(listener: (link: DeepLinkActionPayload) => void): () => void;
 
   windowAction?(action: "minimize" | "maximize" | "close"): Promise<void>;
+  getZoomFactor?(): number;
+  setZoomFactor?(factor: number): number;
   windowOpenSession?(params: WindowOpenSessionInput): Promise<WindowOpenSessionResult>;
   windowSetScope?(params: WindowSetScopeInput): Promise<ManagedWindowSummary | null>;
   windowList?(): Promise<ManagedWindowSummary[]>;

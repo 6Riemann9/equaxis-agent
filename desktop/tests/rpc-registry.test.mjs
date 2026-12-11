@@ -52,6 +52,8 @@ const NON_RPC_API_MEMBERS = [
   "windowSetScope",
   "windowList",
   "windowAction",
+  "getZoomFactor",
+  "setZoomFactor",
   "openExternal",
   "openPath",
   "getPathForFile",
@@ -361,6 +363,7 @@ test("preload/index.ts CJS 打包产物与 DESKTOP_RPC_METHODS 一致且兼容 E
   let exposedKey = null;
   let exposedApi = null;
 
+  let mockZoomFactor = 1;
   globalThis.__EQUAXIS_TEST_PRELOAD_ELECTRON__ = {
     contextBridge: {
       exposeInMainWorld(key, api) {
@@ -379,6 +382,14 @@ test("preload/index.ts CJS 打包产物与 DESKTOP_RPC_METHODS 一致且兼容 E
       },
       removeListener(channel, listener) {
         listenerMap.get(channel)?.delete(listener);
+      }
+    },
+    webFrame: {
+      getZoomFactor() {
+        return mockZoomFactor;
+      },
+      setZoomFactor(factor) {
+        mockZoomFactor = factor;
       }
     },
     webUtils: {
@@ -434,6 +445,11 @@ test("preload/index.ts CJS 打包产物与 DESKTOP_RPC_METHODS 一致且兼容 E
 
   assert.equal(exposedApi.getPathForFile({ mockPath: "  /tmp/demo.txt  " }), "/tmp/demo.txt");
   assert.equal(exposedApi.getPathForFile({ mockPath: "   " }), null);
+
+  assert.equal(exposedApi.getZoomFactor(), 1);
+  assert.equal(exposedApi.setZoomFactor(1.25), 1.25);
+  assert.equal(exposedApi.setZoomFactor(9), 2);
+  assert.equal(exposedApi.setZoomFactor(0.1), 0.6);
 });
 
 test("renderer/lib/client.ts HTTP Bridge 与 DESKTOP_RPC_METHODS 一致且保留 Electron 优先分支", async (t) => {
@@ -505,6 +521,8 @@ test("renderer/lib/client.ts HTTP Bridge 与 DESKTOP_RPC_METHODS 一致且保留
 
   const OPTIONAL_ELECTRON_ONLY_MEMBERS = new Set([
     "windowAction",
+    "getZoomFactor",
+    "setZoomFactor",
     "onDeepLink",
     "windowOpenSession",
     "windowSetScope",

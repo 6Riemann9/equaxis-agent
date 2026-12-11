@@ -565,6 +565,42 @@ export function buildShortcutCatalog(
           keywords: "quick entry global system tray 唤起 全局",
           customizable: true,
           settingsTab: "shortcuts"
+        },
+        {
+          id: "zoom-in",
+          group: "workbench",
+          comboDisplay: (formatShortcutForDisplay("Mod+=", platformOverride) || "Ctrl+=").replace(/=$/, "+"),
+          rawCombo: "Mod+=",
+          labelZh: "放大界面",
+          labelEn: "Zoom In",
+          descZh: "按预设刻度放大桌面端界面（也可使用 Ctrl+滚轮）",
+          descEn: "Zoom in desktop UI (also supports Ctrl/Cmd+Wheel)",
+          keywords: "zoom in scale font larger 放大 缩放",
+          customizable: false
+        },
+        {
+          id: "zoom-out",
+          group: "workbench",
+          comboDisplay: formatShortcutForDisplay("Mod+-", platformOverride) || "Ctrl+-",
+          rawCombo: "Mod+-",
+          labelZh: "缩小界面",
+          labelEn: "Zoom Out",
+          descZh: "按预设刻度缩小桌面端界面（也可使用 Ctrl+滚轮）",
+          descEn: "Zoom out desktop UI (also supports Ctrl/Cmd+Wheel)",
+          keywords: "zoom out scale smaller 缩小 缩放",
+          customizable: false
+        },
+        {
+          id: "zoom-reset",
+          group: "workbench",
+          comboDisplay: formatShortcutForDisplay("Mod+0", platformOverride) || "Ctrl+0",
+          rawCombo: "Mod+0",
+          labelZh: "重置为实际大小 (100%)",
+          labelEn: "Reset Zoom (Actual Size)",
+          descZh: "恢复桌面端默认 100% 缩放比例",
+          descEn: "Reset desktop UI zoom back to 100%",
+          keywords: "zoom reset actual size 100% 实际大小 重置 缩放",
+          customizable: false
         }
       ]
     },
