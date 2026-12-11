@@ -110,11 +110,13 @@ test("protocol: SandboxSpec, EscalationRequest, MemoryPort, Telemetry and Permis
   assert.equal(hc.status, true);
   assert.equal(hc.ok, true);
 
-  assert.equal(PERMISSION_MODES.length, 6);
+  assert.equal(PERMISSION_MODES.length, 7);
   assert.equal(isValidPermissionMode("plan"), true);
   assert.equal(isValidPermissionMode("bypass"), true);
+  assert.equal(isValidPermissionMode("zen"), true);
   assert.equal(isValidPermissionMode("nonexistent"), false);
   assert.equal(getPermissionModeMeta("bypass").requiresSandbox, true);
+  assert.equal(getPermissionModeMeta("zen").unrestricted, true);
 });
 
 test("arch-deps gate passes on real repo and catches forbidden parallel/relative imports and cycles", (t) => {

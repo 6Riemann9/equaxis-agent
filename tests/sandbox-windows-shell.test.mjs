@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
 import {
   adaptCommandForWindowsPowerShell,
@@ -352,4 +353,66 @@ test("analyzeEscalationFromResult 在 network=allowlist 下识别代理/网络�
     assert.equal(blockedPrivate?.escalatable, false, `must fail-closed for ${privateTarget}`);
     assert.equal(blockedPrivate?.suggestedSpec, null);
   }
+});
+
+test("sandbox.ts 在 Zen / host 模式下不注入 Windows PowerShell 5.1 提示并标注 sbx:off(zen)", async (t) => {
+  const root = createTempTree(t, "equaxis-sandbox-zen-meta-");
+  fs.mkdirSync(path.join(root, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, ".pi", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      sandbox: { enabled: true, defaultTier: "os-sandbox" }
+    }),
+    "utf8"
+  );
+
+  const prevDesktopMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(root, ".equaxis-home");
+  process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "zen";
+  t.after(() => {
+    if (prevDesktopMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+    else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevDesktopMode;
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+  });
+
+  const modUrl = pathToFileURL(path.resolve(".pi/extensions/sandbox.ts")).href;
+  const { default: equaxisSandbox } = await import(`${modUrl}?v=zen-meta-check`);
+
+  const tools = new Map();
+  const handlers = new Map();
+  const statuses = new Map();
+  const mockPi = {
+    registerTool: (def) => tools.set(def.name, def),
+    registerCommand: () => {},
+    on: (ev, fn) => {
+      if (!handlers.has(ev)) handlers.set(ev, []);
+      handlers.get(ev).push(fn);
+    }
+  };
+  equaxisSandbox(mockPi);
+
+  const bashDef = tools.get("bash");
+  assert.ok(bashDef, "sandbox.ts must register bash tool");
+  const joinedMeta = [
+    bashDef.description ?? "",
+    bashDef.promptSnippet ?? "",
+    ...(Array.isArray(bashDef.promptGuidelines) ? bashDef.promptGuidelines : [])
+  ].join("\n");
+  assert.equal(/Windows PowerShell 5\.1/i.test(joinedMeta), false, "Zen 模式下的 bash 元数据不应误导为 Windows PowerShell 5.1");
+
+  const ctx = {
+    cwd: root,
+    hasUI: true,
+    ui: {
+      setStatus: (key, val) => statuses.set(key, val),
+      notify: () => {}
+    }
+  };
+  for (const fn of handlers.get("session_start") ?? []) {
+    await fn({ reason: "startup" }, ctx);
+  }
+  assert.equal(statuses.get("sandbox"), "sbx:off(zen)");
 });

@@ -38,7 +38,8 @@ export const VALID_PERMISSION_MODES = new Set([
   "plan",
   "auto",
   "dontAsk",
-  "bypass"
+  "bypass",
+  "zen"
 ]);
 export const VALID_EXECUTION_ENVS = new Set(["local", "cloud", "ssh"]);
 export const SAFE_SSH_HOST_RE = /^[A-Za-z0-9._@:\-\[\]]+$/;

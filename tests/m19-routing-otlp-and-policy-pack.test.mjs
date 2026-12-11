@@ -403,6 +403,119 @@ test("M19-7 Team Policy Pack Ed25519 sign/verify, fail-closed tamper rejection, 
   assertZeroLeak(auditSnap, "enterprise-audit-snapshot");
 });
 
+test("M19-7 Team Policy Pack enforces signed allowedPermissionModes, disableZen, and disableBypass lockouts monotonically", () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ed25519");
+  const trustedSigners = { "sec-key-lockout": publicKey };
+
+  const makePack = (extra = {}) => ({
+    schemaVersion: 1,
+    packId: "corp-mode-lockout",
+    teamName: "platform-security",
+    revision: 1,
+    issuedAt: "2026-12-10T10:00:00.000Z",
+    signerKeyId: "sec-key-lockout",
+    policyBaseline: {
+      reliability: { mode: "enforce" }
+    },
+    hooksAllowlist: [],
+    trustedWorkspaceKeyFingerprints: [],
+    ...extra
+  });
+
+  // 1) 签名校验及篡改 fail-closed 拦截
+  const lockedPack = signTeamPolicyPack(
+    makePack({
+      disableZen: true,
+      disableBypass: true,
+      allowedPermissionModes: ["plan", "default", "acceptEdits"]
+    }),
+    { privateKey }
+  );
+  assert.equal(verifyTeamPolicyPack(lockedPack, { trustedSigners }).ok, true);
+
+  const tamperedDisableZen = { ...lockedPack, disableZen: false };
+  assert.equal(verifyTeamPolicyPack(tamperedDisableZen, { trustedSigners }).ok, false);
+
+  const tamperedAllowlist = { ...lockedPack, allowedPermissionModes: ["plan", "default", "acceptEdits", "zen"] };
+  assert.equal(verifyTeamPolicyPack(tamperedAllowlist, { trustedSigners }).ok, false);
+
+  // 2) 结构校验拦截无效/矛盾权限模式约束（signTeamPolicyPack 与 verifyTeamPolicyPack 均拒绝）
+  for (const invalidExtra of [
+    { allowedPermissionModes: [] },
+    { allowedPermissionModes: ["bogus"] },
+    { disableZen: "yes" },
+    { disableBypass: 1 },
+    { allowedPermissionModes: ["zen"], disableZen: true }
+  ]) {
+    assert.throws(() => signTeamPolicyPack(makePack(invalidExtra), { privateKey }), JSON.stringify(invalidExtra));
+    assert.equal(verifyTeamPolicyPack({ ...lockedPack, ...invalidExtra }, { trustedSigners }).ok, false, JSON.stringify(invalidExtra));
+  }
+
+  // 3) 本地 desktop.defaultPermissionMode: "zen" 在 disableZen: true 时被收紧为 "default"
+  const zenDisabledMerge = loadAndMergeTeamPolicyPack({
+    pack: lockedPack,
+    trustedSigners,
+    localConfig: { schemaVersion: 1, desktop: { defaultPermissionMode: "zen" } }
+  });
+  assert.equal(zenDisabledMerge.effectiveConfig.desktop.defaultPermissionMode, "default");
+  assert.ok(
+    zenDisabledMerge.mergeReport.tightenedFields.some(
+      (item) =>
+        item.path === "desktop.defaultPermissionMode" &&
+        item.from === "zen" &&
+        item.to === "default" &&
+        item.source === "permission_mode_lockout"
+    )
+  );
+  assert.deepEqual(zenDisabledMerge.permissionModeConstraints, {
+    allowedPermissionModes: ["default", "acceptEdits", "plan"],
+    disableZen: true,
+    disableBypass: true
+  });
+  assert.deepEqual(zenDisabledMerge.mergeReport.allowedPermissionModes, ["default", "acceptEdits", "plan"]);
+  assert.equal(zenDisabledMerge.mergeReport.disableZen, true);
+  assert.equal(zenDisabledMerge.mergeReport.disableBypass, true);
+
+  const auditSnap = exportEnterpriseAuditSnapshot({ pack: lockedPack, mergeReport: zenDisabledMerge.mergeReport });
+  assert.deepEqual(auditSnap.policyPack.allowedPermissionModes, ["plan", "default", "acceptEdits"]);
+  assert.equal(auditSnap.policyPack.disableZen, true);
+  assert.equal(auditSnap.policyPack.disableBypass, true);
+
+  // 4) 本地未设置 defaultPermissionMode ("") 且团队仅允许 ["plan", "dontAsk"] 时，收紧为 "plan"
+  const planOnlyPack = signTeamPolicyPack(
+    makePack({ allowedPermissionModes: ["plan", "dontAsk"], disableZen: true, disableBypass: true }),
+    { privateKey }
+  );
+  const planOnlyMerge = loadAndMergeTeamPolicyPack({
+    pack: planOnlyPack,
+    trustedSigners,
+    localConfig: { schemaVersion: 1, desktop: { defaultPermissionMode: "" } }
+  });
+  assert.equal(planOnlyMerge.effectiveConfig.desktop.defaultPermissionMode, "plan");
+
+  // 5) 本地更严格 "plan" 面对团队较宽松基线 "acceptEdits" 时保持本地并记录 ignoredLooseningAttempts
+  const looserBaselinePack = signTeamPolicyPack(
+    makePack({
+      policyBaseline: {
+        reliability: { mode: "enforce" },
+        desktop: { defaultPermissionMode: "acceptEdits" }
+      }
+    }),
+    { privateKey }
+  );
+  const preserveStricter = loadAndMergeTeamPolicyPack({
+    pack: looserBaselinePack,
+    trustedSigners,
+    localConfig: { schemaVersion: 1, desktop: { defaultPermissionMode: "plan" } }
+  });
+  assert.equal(preserveStricter.effectiveConfig.desktop.defaultPermissionMode, "plan");
+  assert.ok(
+    preserveStricter.mergeReport.ignoredLooseningAttempts.some(
+      (item) => item.path === "desktop.defaultPermissionMode" && item.attempted === "acceptEdits" && item.kept === "plan"
+    )
+  );
+});
+
 test("M19-6 Adaptive Router recommends by (modelSlot, language, taskKind), supports suggest/auto, compares distributions, and audits policy hotspots", () => {
   const events = [
     // worker + typescript + bugfix: claude-sonnet-4-5 outperforms gpt-4o (higher success, fewer retries, lower cost)

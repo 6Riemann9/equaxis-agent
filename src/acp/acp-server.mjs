@@ -308,11 +308,11 @@ function createDefaultPiRunner(options = {}) {
             const reqId = String(raw.id ?? "");
             const method = String(raw.method ?? "");
             if (method === "confirm") {
-              const allowAuto = mode === "auto" || mode === "bypass";
+              const allowAuto = mode === "auto" || mode === "bypass" || mode === "zen";
               respondExtensionUi(rpc, reqId, allowAuto ? { confirmed: true } : { cancelled: true });
             } else if (method === "select") {
               const opts = Array.isArray(raw.options) ? raw.options.map(String) : [];
-              const allowAuto = mode === "auto" || mode === "bypass";
+              const allowAuto = mode === "auto" || mode === "bypass" || mode === "zen";
               if (allowAuto && opts.length > 0) {
                 const chosen = opts.find((o) => /^(approve|allow|yes|once)/i.test(o.trim())) ?? opts[0];
                 respondExtensionUi(rpc, reqId, { value: chosen });
@@ -642,7 +642,7 @@ export function createAcpServer(options = {}) {
     if (!isValidPermissionMode(initialMode)) {
       throw new JsonRpcError(
         JSON_RPC_ERRORS.INVALID_PARAMS,
-        `Invalid permission mode "${String(initialMode)}": expected default | acceptEdits | plan | auto | dontAsk | bypass`
+        `Invalid permission mode "${String(initialMode)}": expected default | acceptEdits | plan | auto | dontAsk | bypass | zen`
       );
     }
 
@@ -678,7 +678,7 @@ export function createAcpServer(options = {}) {
     if (!isValidPermissionMode(modeId)) {
       throw new JsonRpcError(
         JSON_RPC_ERRORS.INVALID_PARAMS,
-        `Invalid permission mode "${String(modeId)}": expected default | acceptEdits | plan | auto | dontAsk | bypass`
+        `Invalid permission mode "${String(modeId)}": expected default | acceptEdits | plan | auto | dontAsk | bypass | zen`
       );
     }
 

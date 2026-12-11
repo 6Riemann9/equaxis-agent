@@ -194,7 +194,7 @@ export default function codeIntelligenceExtension(
       "Atomically apply multiple exact search-and-replace edits across one or more workspace files. Checks uniqueness, rejects overlapping spans, guards stale reads, and rolls back all writes on failure.",
     promptSnippet: "Apply multiple atomic search-and-replace edits across one or more files",
     promptGuidelines: [
-      "Prefer multi_edit over repeated single edits when applying multiple disjoint changes to a file or coordinated cross-file changes.",
+      "Use multi_edit for coordinated atomic changes across multiple files; use edit for single-file edits (including multiple disjoint edits in one call).",
       "Every oldText must match uniquely; include enough context lines when an identifier repeats."
     ],
     parameters: Type.Object({
@@ -252,7 +252,6 @@ export default function codeIntelligenceExtension(
     defaultActive: false,
     description:
       "Query a lazy workspace+language persistent LSP session (TS/JS, Rust, Python) for definition, references, hover, symbols, or diagnostics.",
-    promptSnippet: "Query persistent LSP for definition, references, hover, symbols, or diagnostics",
     annotations: { readOnlyHint: true },
     parameters: Type.Object({
       action: Type.Union([

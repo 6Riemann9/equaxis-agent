@@ -56,7 +56,7 @@ function scoreTool(tool, queryTokens) {
 
 const COMMON_TOOL_NAMES = new Set([
   "read", "write", "edit", "multi_edit", "bash", "grep", "find", "ls", "glob",
-  "memory", "todo_write", "task_update", "task_list"
+  "memory", "todo_write", "task_update", "task_list", "web_search", "web_crawl"
 ]);
 
 /**

@@ -35,13 +35,44 @@ function firstHeadingOrStem(body, relPath) {
   return stem || "note";
 }
 
+function joinWrappedParagraphLines(prev, next) {
+  if (!prev) return next;
+  const prevTail = prev[prev.length - 1];
+  const nextHead = next[0];
+  const needsSpace =
+    /[A-Za-z0-9`*_)\]}.,:;!?]/.test(prevTail) && /[A-Za-z0-9`*_(\[{]/.test(nextHead);
+  return needsSpace ? `${prev} ${next}` : `${prev}${next}`;
+}
+
 function firstSummaryLine(body) {
+  let inFence = false;
+  let summary = "";
+  let started = false;
+
   for (const line of String(body ?? "").split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("```") || trimmed === "---") continue;
-    return trimmed.slice(0, 160);
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      if (started) break;
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (!trimmed) {
+      if (started) break;
+      continue;
+    }
+    if (trimmed.startsWith("#") || /^-{3,}$/.test(trimmed)) {
+      if (started) break;
+      continue;
+    }
+    if (started && /^(?:[-*+]\s|\d+\.\s|>\s|\|)/.test(trimmed)) {
+      break;
+    }
+    summary = joinWrappedParagraphLines(summary, trimmed);
+    started = true;
+    if (summary.length >= 160) break;
   }
-  return "";
+  return summary.slice(0, 160).trim();
 }
 
 /**
@@ -323,6 +354,7 @@ export function scanMemoryFiles(
       relPath,
       absPath,
       area: areaOfRelPath(relPath),
+      hasFrontmatter: parsed.hasFrontmatter,
       name: parsed.name,
       description: parsed.description,
       type: parsed.type,

@@ -25,11 +25,21 @@ const FALLBACK_ISOLATED_SANDBOX_BACKENDS = [
   "firecracker"
 ] as const;
 
+export interface PermissionModeOrgConstraints {
+  allowedPermissionModes?: readonly PermissionMode[];
+  disableZen?: boolean;
+  disableBypass?: boolean;
+}
+
 export interface PermissionProtocolModule {
   PERMISSION_MODES: readonly PermissionModeMeta[];
   ISOLATED_SANDBOX_BACKENDS: readonly string[];
   RISK: { LOW: string; MEDIUM: string; HIGH: string; BLOCKED: string };
   isValidPermissionMode: (value: unknown) => value is PermissionMode;
+  isPermissionModeAllowed?: (
+    mode: PermissionMode | string,
+    constraints?: PermissionModeOrgConstraints
+  ) => { allowed: boolean; reason?: string };
   getPermissionModeMeta: (mode: PermissionMode) => PermissionModeMeta;
   projectReliabilityConfigForMode: (
     baseConfig?: Record<string, unknown>,
@@ -43,6 +53,9 @@ export interface PermissionProtocolModule {
     classification?: { risk?: string; reason?: string; approval?: boolean; redactInput?: boolean };
     sandboxed?: boolean;
     isOutsideWorkspace?: boolean;
+    allowedPermissionModes?: readonly PermissionMode[];
+    disableZen?: boolean;
+    disableBypass?: boolean;
   }) => {
     allowed: boolean;
     decision: "allow" | "ask" | "deny";
@@ -209,7 +222,7 @@ export async function loadPolicyModule(repoRoot: string = resolveRepoRoot()): Pr
 }
 
 /**
- * 将 6 档权限模式映射为 Equaxis Reliability 配置视图，委派至 `packages/protocol/permission.mjs`。
+ * 将 7 档权限模式映射为 Equaxis Reliability 配置视图，委派至 `packages/protocol/permission.mjs`。
  */
 export function projectReliabilityConfigForMode(
   baseReliabilityConfig: Record<string, unknown> = {},
@@ -236,6 +249,19 @@ export function projectReliabilityConfigForMode(
       desktopPermissionMode: sandboxed ? "bypass" : "denied-bypass"
     };
   }
+  if (mode === "zen") {
+    return {
+      ...base,
+      mode: "audit",
+      desktopPermissionMode: "zen",
+      approval: {
+        ...base.approval,
+        highRiskBash: false,
+        writesOutsideWorkspace: false,
+        externalEditPolicy: "auto"
+      }
+    };
+  }
   return {
     ...base,
     mode: "enforce",
@@ -251,8 +277,55 @@ export function projectReliabilityConfigForMode(
   };
 }
 
+function resolvePermissionOrgConstraints(
+  explicit: PermissionModeOrgConstraints,
+  reliabilityConfig?: Record<string, unknown>
+): PermissionModeOrgConstraints {
+  const embedded =
+    reliabilityConfig &&
+    typeof reliabilityConfig === "object" &&
+    !Array.isArray(reliabilityConfig) &&
+    reliabilityConfig.permissionModeConstraints &&
+    typeof reliabilityConfig.permissionModeConstraints === "object" &&
+    !Array.isArray(reliabilityConfig.permissionModeConstraints)
+      ? (reliabilityConfig.permissionModeConstraints as PermissionModeOrgConstraints)
+      : {};
+  return {
+    ...(Array.isArray(explicit.allowedPermissionModes)
+      ? { allowedPermissionModes: explicit.allowedPermissionModes }
+      : Array.isArray(embedded.allowedPermissionModes)
+        ? { allowedPermissionModes: embedded.allowedPermissionModes }
+        : {}),
+    disableZen: explicit.disableZen === true || embedded.disableZen === true,
+    disableBypass: explicit.disableBypass === true || embedded.disableBypass === true
+  };
+}
+
+function checkModeAllowedByOrgPolicy(
+  protocol: PermissionProtocolModule,
+  mode: PermissionMode | string,
+  constraints: PermissionModeOrgConstraints
+): { allowed: boolean; reason?: string } {
+  if (typeof protocol.isPermissionModeAllowed === "function") {
+    return protocol.isPermissionModeAllowed(mode, constraints);
+  }
+  if (constraints.disableZen === true && mode === "zen") {
+    return { allowed: false, reason: 'Permission mode "zen" is disabled by organization policy (disableZen=true)' };
+  }
+  if (constraints.disableBypass === true && mode === "bypass") {
+    return { allowed: false, reason: 'Permission mode "bypass" is disabled by organization policy (disableBypass=true)' };
+  }
+  if (
+    Array.isArray(constraints.allowedPermissionModes) &&
+    !constraints.allowedPermissionModes.includes(mode as PermissionMode)
+  ) {
+    return { allowed: false, reason: `Permission mode "${String(mode)}" is blocked by organization policy` };
+  }
+  return { allowed: true };
+}
+
 /**
- * 校验权限模式切换：非隔离沙箱（!sandboxed）强制禁止切换 bypass。
+ * 校验权限模式切换：非隔离沙箱（!sandboxed）强制禁止切换 bypass，并执行组织级模式封禁。
  */
 export async function validatePermissionModeChange(params: {
   requestedMode: PermissionMode;
@@ -260,14 +333,33 @@ export async function validatePermissionModeChange(params: {
   reliabilityConfig?: Record<string, unknown>;
   sandboxed?: boolean;
   repoRoot?: string;
+  allowedPermissionModes?: readonly PermissionMode[];
+  disableZen?: boolean;
+  disableBypass?: boolean;
 }): Promise<PermissionCheckResult> {
   const [policy, protocol] = await Promise.all([
     loadPolicyModule(params.repoRoot),
     loadPermissionProtocolModule(params.repoRoot)
   ]);
   const sandboxed = params.sandboxed ?? detectSandboxEnvironment();
+  const constraints = resolvePermissionOrgConstraints(
+    {
+      allowedPermissionModes: params.allowedPermissionModes,
+      disableZen: params.disableZen,
+      disableBypass: params.disableBypass
+    },
+    params.reliabilityConfig
+  );
   const safeFallback: PermissionMode =
-    params.currentMode && params.currentMode !== "bypass" ? params.currentMode : "default";
+    params.currentMode &&
+    params.currentMode !== "bypass" &&
+    checkModeAllowedByOrgPolicy(protocol, params.currentMode, constraints).allowed
+      ? params.currentMode
+      : ((["default", "plan", "dontAsk", "acceptEdits", "auto", "bypass"] as PermissionMode[]).find(
+          (candidate) =>
+            !(candidate === "bypass" && !sandboxed) &&
+            checkModeAllowedByOrgPolicy(protocol, candidate, constraints).allowed
+        ) ?? "default");
 
   if (!protocol.isValidPermissionMode(params.requestedMode)) {
     const projected = protocol.projectReliabilityConfigForMode(
@@ -279,6 +371,22 @@ export async function validatePermissionModeChange(params: {
       ok: false,
       mode: safeFallback,
       reason: `Unsupported permission mode: ${String(params.requestedMode)}`,
+      policyRuleVersion: policy.policyRuleVersion(projected),
+      sandboxed
+    };
+  }
+
+  const orgPolicyCheck = checkModeAllowedByOrgPolicy(protocol, params.requestedMode, constraints);
+  if (!orgPolicyCheck.allowed) {
+    const projected = protocol.projectReliabilityConfigForMode(
+      params.reliabilityConfig,
+      safeFallback,
+      sandboxed
+    );
+    return {
+      ok: false,
+      mode: safeFallback,
+      reason: orgPolicyCheck.reason ?? "Permission mode blocked by organization policy",
       policyRuleVersion: policy.policyRuleVersion(projected),
       sandboxed
     };
@@ -314,7 +422,7 @@ export async function validatePermissionModeChange(params: {
 }
 
 /**
- * 基于 `src/policy.mjs` 分类结果与 `packages/protocol/permission.mjs` 单一事实源进行 6 档权限策略判定。
+ * 基于 `src/policy.mjs` 分类结果与 `packages/protocol/permission.mjs` 单一事实源进行 7 档权限策略判定。
  */
 export async function evaluateToolPermission(params: {
   mode: PermissionMode;
@@ -324,12 +432,23 @@ export async function evaluateToolPermission(params: {
   cwd: string;
   sandboxed?: boolean;
   repoRoot?: string;
+  allowedPermissionModes?: readonly PermissionMode[];
+  disableZen?: boolean;
+  disableBypass?: boolean;
 }): Promise<ToolPermissionEvaluation> {
   const [policy, protocol] = await Promise.all([
     loadPolicyModule(params.repoRoot),
     loadPermissionProtocolModule(params.repoRoot)
   ]);
   const sandboxed = params.sandboxed ?? detectSandboxEnvironment();
+  const constraints = resolvePermissionOrgConstraints(
+    {
+      allowedPermissionModes: params.allowedPermissionModes,
+      disableZen: params.disableZen,
+      disableBypass: params.disableBypass
+    },
+    params.reliabilityConfig
+  );
   const safeMode = protocol.isValidPermissionMode(params.mode) ? params.mode : "default";
   const projected = protocol.projectReliabilityConfigForMode(
     params.reliabilityConfig,
@@ -338,12 +457,16 @@ export async function evaluateToolPermission(params: {
   );
   const ruleVersion = policy.policyRuleVersion(projected);
 
-  if (!protocol.isValidPermissionMode(params.mode) || (params.mode === "bypass" && !sandboxed)) {
+  const orgPolicyAllowed = checkModeAllowedByOrgPolicy(protocol, params.mode, constraints).allowed;
+  if (!protocol.isValidPermissionMode(params.mode) || !orgPolicyAllowed || (params.mode === "bypass" && !sandboxed)) {
     const earlyDenied = protocol.evaluateDesktopPermissionMode({
       mode: params.mode,
       toolName: params.toolName,
       input: params.input,
-      sandboxed
+      sandboxed,
+      allowedPermissionModes: constraints.allowedPermissionModes,
+      disableZen: constraints.disableZen,
+      disableBypass: constraints.disableBypass
     });
     return {
       ...earlyDenied,
@@ -396,7 +519,10 @@ export async function evaluateToolPermission(params: {
     input: params.input,
     classification,
     sandboxed,
-    isOutsideWorkspace: isOutside
+    isOutsideWorkspace: isOutside,
+    allowedPermissionModes: constraints.allowedPermissionModes,
+    disableZen: constraints.disableZen,
+    disableBypass: constraints.disableBypass
   });
 
   return {

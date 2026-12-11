@@ -2,7 +2,7 @@
  * Shell AST 命令替换、进程替换、HereDoc 与 PowerShell Here-String/子表达式扫描辅助。
  */
 
-export function extractBalancedParen(str, startIdx) {
+function extractBalancedDelimiters(str, startIdx, openCh, closeCh) {
   let i = startIdx;
   let depth = 1;
   let quote = null;
@@ -22,9 +22,9 @@ export function extractBalancedParen(str, startIdx) {
     } else if (ch === "\\" && i + 1 < str.length) {
       i += 2;
       continue;
-    } else if (ch === "(") {
+    } else if (ch === openCh) {
       depth += 1;
-    } else if (ch === ")") {
+    } else if (ch === closeCh) {
       depth -= 1;
       if (depth === 0) {
         return { closed: true, content: str.slice(startIdx, i), endPos: i + 1 };
@@ -33,6 +33,14 @@ export function extractBalancedParen(str, startIdx) {
     i += 1;
   }
   return { closed: false, content: str.slice(startIdx), endPos: str.length };
+}
+
+export function extractBalancedParen(str, startIdx) {
+  return extractBalancedDelimiters(str, startIdx, "(", ")");
+}
+
+export function extractBalancedBracket(str, startIdx) {
+  return extractBalancedDelimiters(str, startIdx, "[", "]");
 }
 
 export function findClosingBacktick(str, startIdx) {
@@ -48,18 +56,29 @@ export function findClosingBacktick(str, startIdx) {
   return -1;
 }
 
-/** 对非引用 HereDoc 或内嵌文本扫描可执行 `$(...)` 与反引号命令替换。 */
-export function scanEmbeddedSubstitutions(parser, text) {
+/** 对非引用 HereDoc 或内嵌表达式文本扫描可执行 `$(...)` 与反引号命令替换。 */
+export function scanEmbeddedSubstitutions(parser, text, options = {}) {
   const subs = [];
+  const isPs = parser.dialect === "powershell";
+  const respectSingleQuotes = Boolean(options.respectSingleQuotes);
   let i = 0;
   while (i < text.length) {
     const ch = text[i];
-    if (ch === "\\" && i + 1 < text.length) {
+    if (respectSingleQuotes && ch === "'") {
+      const closeSq = text.indexOf("'", i + 1);
+      i = closeSq === -1 ? text.length : closeSq + 1;
+      continue;
+    }
+    if (!isPs && ch === "\\" && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (isPs && ch === "`" && i + 1 < text.length) {
       i += 2;
       continue;
     }
     if (ch === "$" && text[i + 1] === "(") {
-      if (text[i + 2] === "(") {
+      if (!isPs && text[i + 2] === "(") {
         i += 3;
         continue;
       }
@@ -77,10 +96,10 @@ export function scanEmbeddedSubstitutions(parser, text) {
         i = inner.endPos;
         continue;
       }
-      parser.addError("UNCLOSED_COMMAND_SUBSTITUTION", "Unclosed $(...) in heredoc", i);
+      parser.addError("UNCLOSED_COMMAND_SUBSTITUTION", "Unclosed $(...) in expression", i);
       break;
     }
-    if (ch === "`") {
+    if (!isPs && ch === "`") {
       const end = findClosingBacktick(text, i + 1);
       if (end !== -1) {
         const innerCode = text.slice(i + 1, end).replace(/\\([\\`$])/g, "$1");
@@ -96,7 +115,7 @@ export function scanEmbeddedSubstitutions(parser, text) {
         i = end + 1;
         continue;
       }
-      parser.addError("UNCLOSED_BACKTICK", "Unclosed backtick in heredoc", i);
+      parser.addError("UNCLOSED_BACKTICK", "Unclosed backtick in expression", i);
       break;
     }
     i += 1;
@@ -192,6 +211,20 @@ export function parsePowerShellHereStringNode(parser) {
 
 export function parseDollarParenNode(parser) {
   const start = parser.pos;
+  // 若 `$((expr)...)` 实为 PowerShell 括号表达式成员访问或运算符表达式，自动切换至 PowerShell 方言
+  if (parser.peek(2) === "(" && parser.dialect !== "powershell") {
+    const innerParen = extractBalancedParen(parser.input, parser.pos + 3);
+    const tailAfterParen = innerParen.closed ? parser.input.slice(innerParen.endPos) : "";
+    if (
+      innerParen.closed &&
+      (/^[ \t]*(?:\.[A-Za-z_]|-(?:join|split|c?replace|i?replace|c?match|i?match|notmatch|eq|ne|gt|lt|ge|le|in|notin|contains|notcontains|and|or|xor|band|bor|f)\b)/i.test(
+        tailAfterParen
+      ) ||
+        /\$_|\b[A-Za-z]+-[A-Za-z]+\b/.test(innerParen.content))
+    ) {
+      parser.dialect = "powershell";
+    }
+  }
   // `$(( ... ))` 算术展开（若内嵌 `$(...)` 仍检查替换）
   if (parser.peek(2) === "(" && parser.dialect !== "powershell") {
     let i = parser.pos + 3;

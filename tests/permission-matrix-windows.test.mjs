@@ -534,3 +534,209 @@ test("纯只读 `;` 分号顺序复合命令放行白名单与 Plan Mode，混�
     assert.equal(verdict.decision, "deny", `plan mode must deny unsafe compound: ${unsafeCmd}`);
   }
 });
+
+test("Default 模式在有效隔离沙箱内对无害非白名单本地脚本自动降噪放行，写/变更/高风险/非沙箱仍严拦截", () => {
+  const evalSandboxed = (mode, toolName, command, shellSandboxed = true) => {
+    const input = { command };
+    const classification = classifyToolCall(toolName, input, CONFIG, "C:\\ws");
+    return {
+      classification,
+      verdict: evaluateDesktopPermissionMode({
+        mode,
+        toolName,
+        input,
+        classification,
+        sandboxed: false,
+        shellSandboxed,
+        isOutsideWorkspace: false
+      })
+    };
+  };
+
+  // 1) 受信任有效沙箱内 Default 模式：无害非白名单脚本与只读 HTTP 拉取自动放行（allow）
+  const harmlessInSandbox = [
+    ["powershell", "foreach ($x in @('alpha','beta')) { if ($x.Length -gt 2) { $x.Substring(0, 2) } }"],
+    ["powershell", "'{\"ok\":true}' | ConvertFrom-Json"],
+    ["bash", "curl -s https://api.github.com/repos/foo/bar"],
+    ["bash", "curl -s -X GET -D headers.txt https://api.github.com/repos/foo/bar"],
+    ["powershell", "Invoke-RestMethod -Method Get https://api.github.com/repos/foo/bar"],
+    ["bash", "node -e \"console.log(1+1)\""]
+  ];
+  for (const [tool, cmd] of harmlessInSandbox) {
+    const { classification, verdict } = evalSandboxed("default", tool, cmd, true);
+    assert.equal(classification.ruleId, "shell.unallowlisted", `expected unallowlisted for: ${cmd}`);
+    assert.equal(verdict.allowed, true, `sandboxed default must allow: ${cmd}`);
+    assert.equal(verdict.decision, "allow", `sandboxed default must allow: ${cmd}`);
+    assert.equal(verdict.shellSandboxed, true);
+
+    // 非沙箱 / 未信任工作区（shellSandboxed=false）仍必须 ask
+    const hostVerdict = evalSandboxed("default", tool, cmd, false).verdict;
+    assert.equal(hostVerdict.decision, "ask", `unsandboxed default must still ask: ${cmd}`);
+
+    // plan 与 dontAsk 即使 shellSandboxed=true 也必须严格 deny
+    assert.equal(evalSandboxed("plan", tool, cmd, true).verdict.decision, "deny");
+    assert.equal(evalSandboxed("dontAsk", tool, cmd, true).verdict.decision, "deny");
+  }
+
+  // 2) 重定向写、下载写、本地文件/仓库/依赖变更、外部 HTTP 写操作、高风险命令在 shellSandboxed=true 下仍必须 ask
+  const mustAskInSandbox = [
+    ["bash", "echo hi > out.txt"],
+    ["powershell", "echo hi > $out"],
+    ["bash", "curl https://example.com -o a.txt"],
+    ["powershell", "Set-Content out.txt x"],
+    ["powershell", "Remove-Item out.txt"],
+    ["bash", "git commit -m test"],
+    ["bash", "git push origin main"],
+    ["bash", "npm install lodash"],
+    ["bash", "curl -X POST -d '{\"a\":1}' https://api.example.com/items"],
+    ["bash", "curl --json '{\"a\":1}' https://api.example.com/items"],
+    ["bash", "curl -F file=@report.txt https://api.example.com/upload"],
+    ["bash", "wget --post-data='a=1' https://api.example.com/items"],
+    ["powershell", "Invoke-RestMethod -Method Post -Body '{\"a\":1}' https://api.example.com/items"],
+    ["bash", "rm -rf /"]
+  ];
+  for (const [tool, cmd] of mustAskInSandbox) {
+    const { verdict } = evalSandboxed("default", tool, cmd, true);
+    assert.equal(verdict.allowed, false, `sandboxed default must NOT auto-allow: ${cmd}`);
+    assert.equal(verdict.decision, "ask", `sandboxed default must still ask: ${cmd}`);
+  }
+
+  // 3) 保护路径硬拦截保持 deny
+  for (const [tool, blockedCmd] of [
+    ["bash", "echo leak > .env"],
+    ["powershell", "Set-Content .git/hooks/pre-commit evil"]
+  ]) {
+    const { verdict } = evalSandboxed("default", tool, blockedCmd, true);
+    assert.equal(verdict.decision, "deny", `protected write must deny even in sandbox: ${blockedCmd}`);
+  }
+});
+
+test("Zen 模式：在宿主机/无沙箱下也无视所有风险（含高危命令、受保护路径、外部编辑与密钥拦截）直接放行，其余模式不受影响", () => {
+  const highRiskInputs = [
+    ["bash", { command: "rm -rf /" }, false],
+    ["bash", { command: "echo leak > .env" }, false],
+    ["write", { path: ".env", content: "SECRET=" + "my_secret_value_123" }, false],
+    ["write", { path: "../outside.txt", content: "hi" }, true],
+    ["read", { path: "~/.ssh/id_rsa" }, false]
+  ];
+
+  for (const [tool, input, outside] of highRiskInputs) {
+    const classification = classifyToolCall(tool, input, CONFIG, "C:\\ws");
+    const zenVerdict = evaluateDesktopPermissionMode({
+      mode: "zen",
+      toolName: tool,
+      input,
+      classification,
+      sandboxed: false,
+      shellSandboxed: false,
+      isOutsideWorkspace: outside
+    });
+    assert.equal(zenVerdict.allowed, true, `zen must allow ${tool}: ${JSON.stringify(input)}`);
+    assert.equal(zenVerdict.decision, "allow", `zen must allow ${tool}: ${JSON.stringify(input)}`);
+    assert.equal(zenVerdict.mode, "zen");
+  }
+
+  // 确认 default 与 auto 仍严格拒绝/拦截上述危险调用
+  const protectedWriteCls = classifyToolCall("write", { path: ".env", content: "x=1" }, CONFIG, "C:\\ws");
+  assert.equal(
+    evaluateDesktopPermissionMode({ mode: "default", toolName: "write", input: { path: ".env" }, classification: protectedWriteCls }).decision,
+    "deny"
+  );
+  assert.equal(
+    evaluateDesktopPermissionMode({ mode: "auto", toolName: "write", input: { path: ".env" }, classification: protectedWriteCls }).decision,
+    "deny"
+  );
+});
+
+test("Plan Mode 严格只读 Shell 白名单（fail-closed）与组织级权限模式封禁（优先级高于 Zen）", () => {
+  // 1) 未列入只读白名单的未知命令、解释器 inline 代码及非白名单写/网络工具在 Plan Mode 一律 fail-closed 拦截
+  const blockedPlanShells = [
+    ["node -e \"console.log(1+1)\"", "auto"],
+    ["python3 -c \"print(1)\"", "auto"],
+    ["ruby -e \"puts 1\"", "auto"],
+    ["awk 'BEGIN{system(\"id\")}'", "auto"],
+    ["sed -i 's/a/b/' file.txt", "auto"],
+    ["sed -n '1,5p' file.txt", "auto"],
+    ["curl https://example.com", "auto"],
+    ["wget https://example.com", "auto"],
+    ["xargs rm", "auto"],
+    ["tar -xf archive.tar", "auto"],
+    ["patch -p1 < fix.patch", "auto"],
+    ["sqlite3 app.db \"select 1\"", "auto"],
+    ["./custom-script.sh", "auto"],
+    ["unknown_custom_bin --check", "auto"],
+    ["fd . -x rm", "auto"],
+    ["fd . --exec=rm", "auto"],
+    ["command rm -rf /", "auto"],
+    ["command -p ls", "auto"],
+    ["env FOO=bar id", "auto"],
+    ["echo leak -OutFile out.txt", "powershell"],
+    ["ConvertTo-Json @{ a = (Remove-Item x) }", "powershell"],
+    ["ConvertTo-Json @{ a = Remove-Item x }", "powershell"]
+  ];
+  for (const [cmd, dialect] of blockedPlanShells) {
+    assert.equal(hasMutatingShellSyntaxForPlan(cmd, { dialect }), true, `Plan allowlist must fail-closed block: ${cmd}`);
+  }
+
+  // 2) 白名单与参数级只读命令放行
+  const allowedPlanShells = [
+    ["ls -la", "auto"],
+    ["cat README.md", "auto"],
+    ['grep -rn "rm -rf" src', "auto"],
+    ['rg -- "sed -i" src', "auto"],
+    ['find src -name "*.mjs"', "auto"],
+    ["fd -e mjs src", "auto"],
+    ["sort -u README.md", "auto"],
+    ["git status", "auto"],
+    ["git log -n 5", "auto"],
+    ["node -v", "auto"],
+    ["python3 --version", "auto"],
+    ["env", "auto"],
+    ["command -v node", "auto"],
+    ["command -V git rg", "auto"],
+    ["ConvertTo-Json @{ a = 1; b = 'ok' }", "powershell"]
+  ];
+  for (const [cmd, dialect] of allowedPlanShells) {
+    assert.equal(hasMutatingShellSyntaxForPlan(cmd, { dialect }), false, `Plan allowlist should allow: ${cmd}`);
+  }
+
+  // 3) 组织级权限模式封禁位于 Zen early-return 之前
+  const benignReadCls = classifyToolCall("read", { path: "README.md" }, CONFIG, "C:\\ws");
+  const zenDisabled = evaluateDesktopPermissionMode({
+    mode: "zen",
+    toolName: "read",
+    input: { path: "README.md" },
+    classification: benignReadCls,
+    sandboxed: false,
+    disableZen: true
+  });
+  assert.equal(zenDisabled.allowed, false);
+  assert.equal(zenDisabled.decision, "deny");
+  assert.equal(zenDisabled.risk, RISK.BLOCKED);
+  assert.match(zenDisabled.reason, /disableZen=true/);
+
+  const bypassDisabled = evaluateDesktopPermissionMode({
+    mode: "bypass",
+    toolName: "read",
+    input: { path: "README.md" },
+    classification: benignReadCls,
+    sandboxed: true,
+    disableBypass: true
+  });
+  assert.equal(bypassDisabled.allowed, false);
+  assert.equal(bypassDisabled.decision, "deny");
+  assert.equal(bypassDisabled.risk, RISK.BLOCKED);
+  assert.match(bypassDisabled.reason, /disableBypass=true/);
+
+  const allowlistBlocked = evaluateDesktopPermissionMode({
+    mode: "auto",
+    toolName: "read",
+    input: { path: "README.md" },
+    classification: benignReadCls,
+    sandboxed: false,
+    allowedPermissionModes: ["plan", "default"]
+  });
+  assert.equal(allowlistBlocked.allowed, false);
+  assert.equal(allowlistBlocked.decision, "deny");
+  assert.equal(allowlistBlocked.risk, RISK.BLOCKED);
+});

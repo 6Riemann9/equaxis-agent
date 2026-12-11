@@ -216,12 +216,7 @@ export default function companionExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "companion_create_teammate",
     label: "Create Teammate", defaultActive: false,
-    description: "Create or update a persistent AI teammate with its own persona, workspace and optional model. Teammates outlive this session.",
-    promptSnippet: "Create an AI teammate",
-    promptGuidelines: [
-      "Use companion_create_teammate to define a named teammate with a clear persona; the name is kebab-case.",
-      "Teammates execute tasks through the companion worker, not inside this session."
-    ],
+    description: "Create or update a persistent named AI teammate (kebab-case) with its own persona, workspace and optional model. Teammates execute asynchronously through the companion worker and outlive this session.",
     parameters: Type.Object({
       name: Type.String({ minLength: 1, description: "Kebab-case teammate name" }),
       persona: Type.Optional(Type.String({ description: "Who this teammate is and how it should work" })),
@@ -246,7 +241,6 @@ export default function companionExtension(pi: ExtensionAPI): void {
     name: "companion_list_teammates",
     label: "List Teammates", defaultActive: false,
     description: "List the persistent AI teammates with their task stats.",
-    promptSnippet: "List AI teammates",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx): ToolReturn {
       const store = openStore(resolveCwd(ctx));
@@ -266,7 +260,6 @@ export default function companionExtension(pi: ExtensionAPI): void {
     name: "companion_submit_task",
     label: "Submit Teammate Task", defaultActive: false,
     description: "Queue a task for a teammate. The companion worker picks it up FIFO and runs it in the teammate's workspace; the result lands in the notification feed.",
-    promptSnippet: "Queue a task for a teammate",
     parameters: Type.Object({
       teammate: Type.String({ minLength: 1, description: "Teammate name" }),
       instruction: Type.String({ minLength: 1, description: "What the teammate should do (one task)" })
@@ -290,7 +283,6 @@ export default function companionExtension(pi: ExtensionAPI): void {
     name: "companion_send_message",
     label: "Send Teammate Message", defaultActive: false,
     description: "Leave a message in a teammate's inbox. The teammate reads unread messages at the start of their next task.",
-    promptSnippet: "Message a teammate",
     parameters: Type.Object({
       teammate: Type.String({ minLength: 1, description: "Teammate name" }),
       text: Type.String({ minLength: 1, description: "Message body" })
@@ -313,7 +305,6 @@ export default function companionExtension(pi: ExtensionAPI): void {
     name: "companion_task_status",
     label: "Companion Task Status", defaultActive: false,
     description: "Show the companion task queue: pending, running, and recent finished tasks with results.",
-    promptSnippet: "Check teammate task status",
     parameters: Type.Object({
       teammate: Type.Optional(Type.String({ description: "Filter by teammate name" }))
     }),
@@ -351,9 +342,7 @@ export default function companionExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "companion_logs",
     label: "Teammate Task Log", defaultActive: false,
-    description: "Tail the stream log of a companion task (works while it is running). Shows the JSON-mode events the teammate produced.",
-    promptSnippet: "Read a companion task log",
-    promptGuidelines: ["Use companion_logs when a queued task looks stuck or failed; the log holds the subprocess stream, not just the final reply."],
+    description: "Tail the live JSON-mode subprocess stream log of a companion task (useful when a queued task looks stuck or failed).",
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Task id or unambiguous prefix" }),
       lines: Type.Optional(Type.Number({ description: "How many trailing lines (default 80)" }))
@@ -375,9 +364,7 @@ export default function companionExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "companion_artifacts",
     label: "Task Artifacts", defaultActive: false,
-    description: "List the files a companion task changed in its workspace, and optionally show the diff of one of them.",
-    promptSnippet: "Inspect what a task changed",
-    promptGuidelines: ["Use companion_artifacts to see the deliverable of a task instead of trusting its summary."],
+    description: "List the actual files a companion task changed in its workspace (verify deliverables rather than trusting summaries) and optionally show per-file diff.",
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Task id or prefix" }),
       path: Type.Optional(Type.String({ description: "Show the diff for this changed file" }))
@@ -416,7 +403,6 @@ export default function companionExtension(pi: ExtensionAPI): void {
     name: "companion_routines",
     label: "Teammate Routines", defaultActive: false,
     description: "Manage scheduled teammate tasks: action=list, add (teammate + every + instruction), remove (routine id).",
-    promptSnippet: "Schedule a recurring teammate task",
     parameters: Type.Object({
       action: Type.String({ description: "list | add | remove" }),
       teammate: Type.Optional(Type.String({ description: "Teammate name (for add)" })),
@@ -459,9 +445,7 @@ export default function companionExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "companion_credentials",
     label: "Teammate Credentials", defaultActive: false,
-    description: "Manage scoped teammate credentials: action=list, issue (teammate, optional ttl/label), rotate (id, optional ttl), revoke (id).",
-    promptSnippet: "Issue or rotate a scoped teammate credential",
-    promptGuidelines: ["A scoped credential may only queue tasks for its own teammate; the value is shown once."],
+    description: "Manage scoped teammate credentials (may only queue tasks for its own teammate; secret shown once): action=list, issue (teammate, optional ttl/label), rotate (id, optional ttl), revoke (id).",
     parameters: Type.Object({
       action: Type.String({ description: "list | issue | rotate | revoke" }),
       teammate: Type.Optional(Type.String({ description: "Teammate name (for issue)" })),
@@ -521,12 +505,7 @@ export default function companionExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "companion_approvals",
     label: "Teammate Approvals", defaultActive: false,
-    description: "Inspect or decide the high-risk actions a headless teammate is waiting on: action=list | approve | deny.",
-    promptSnippet: "Approve or deny a teammate's high-risk action",
-    promptGuidelines: [
-      "A headless teammate cannot confirm high-risk tool calls; they park here until a human decides or the window expires.",
-      "Read the reason and summary before approving — this is the human gate, not a formality."
-    ],
+    description: "Inspect or decide high-risk actions a headless teammate is waiting on (parked until human decides or expires; review reason and summary carefully): action=list | approve | deny.",
     parameters: Type.Object({
       action: Type.String({ description: "list | approve | deny" }),
       requestId: Type.Optional(Type.String({ description: "Approval request id (approve/deny)" }))
@@ -575,7 +554,6 @@ export default function companionExtension(pi: ExtensionAPI): void {
     name: "companion_backends",
     label: "Companion Backends", defaultActive: false,
     description: "Show which execution backends this host supports (directory/bwrap/container/ssh) and what auto would pick.",
-    promptSnippet: "Check companion sandbox backends",
     parameters: Type.Object({}),
     async execute(): ToolReturn {
       const backends = await listBackends();
@@ -590,7 +568,6 @@ export default function companionExtension(pi: ExtensionAPI): void {
     name: "companion_template",
     label: "Teammate Templates", defaultActive: false,
     description: "Export or import portable teammate templates: action=export (names) | import (json, optional rename).",
-    promptSnippet: "Export or import a teammate template",
     parameters: Type.Object({
       action: Type.String({ description: "export | import" }),
       names: Type.Optional(Type.Array(Type.String(), { description: "Teammate names to export (default: all)" })),
@@ -627,7 +604,6 @@ export default function companionExtension(pi: ExtensionAPI): void {
     name: "companion_patch",
     label: "Task Patch", defaultActive: false,
     description: "Build a unified git-apply-able patch of the changes a companion task made in its workspace.",
-    promptSnippet: "Generate a patch from a teammate task",
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Task id or unambiguous prefix" })
     }),
@@ -671,7 +647,6 @@ export default function companionExtension(pi: ExtensionAPI): void {
     name: "companion_revert",
     label: "Revert Task Changes", defaultActive: false,
     description: "Undo a companion task's workspace edits (restores modified/deleted files and removes added files). Refuses when a later task touched the same paths unless force=true.",
-    promptSnippet: "Revert a teammate task's workspace changes",
     parameters: Type.Object({
       taskId: Type.String({ minLength: 1, description: "Task id or unambiguous prefix" }),
       force: Type.Optional(Type.Boolean({ description: "Force revert even when later tasks touched the same files" }))
@@ -729,7 +704,6 @@ export default function companionExtension(pi: ExtensionAPI): void {
     name: "companion_topology",
     label: "Collaboration Topology", defaultActive: false,
     description: "Inspect the persistent teammate collaboration topology (nodes, hire/delegation/message edges, and budget totals).",
-    promptSnippet: "Inspect teammate collaboration topology",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx): ToolReturn {
       const store = openStore(resolveCwd(ctx));

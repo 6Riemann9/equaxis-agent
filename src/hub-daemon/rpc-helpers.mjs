@@ -431,6 +431,9 @@ export function buildPiRpcChildEnv(startOpts = {}, permissionMode = "default") {
   return childEnv;
 }
 
+/** Hub Pi RPC 就绪握手默认超时（ms），与桌面端直连 PiRpcTransport 保持一致以覆盖 Windows 扩展加载尾延迟。 */
+export const DEFAULT_PI_RPC_READY_TIMEOUT_MS = 45_000;
+
 /**
  * 通过 `get_state` 探测完成 Pi RPC 冷启动真实就绪握手，替代固定 `100ms` 盲等并捕获早期退出/超时诊断信息。
  */
@@ -438,7 +441,7 @@ export async function waitForPiRpcReady({
   sendRpc,
   getEarlyExitError,
   getStderr = () => "",
-  timeoutMs = 15_000,
+  timeoutMs = DEFAULT_PI_RPC_READY_TIMEOUT_MS,
   activeToken = ""
 } = {}) {
   const early = getEarlyExitError?.();
@@ -453,10 +456,14 @@ export async function waitForPiRpcReady({
     const rawMsg = err instanceof Error ? err.message : String(err);
     const stderrSummary = sanitizeDiagnosticSummary(getStderr(), { maxLength: 240, activeToken });
     const suffix = stderrSummary ? ` (stderr: ${stderrSummary})` : "";
+    const readyErrorMsg = `Pi RPC readiness handshake failed after ${timeoutMs}ms: ${sanitizeDiagnosticSummary(rawMsg, { maxLength: 200, activeToken })}${suffix}`;
     throw createHubError(
-      `Pi RPC readiness handshake failed after ${timeoutMs}ms: ${sanitizeDiagnosticSummary(rawMsg, { maxLength: 200, activeToken })}${suffix}`,
+      readyErrorMsg,
       /timed?\s*out/i.test(rawMsg) ? "ETIMEOUT" : "ERPCREADY",
-      { statusCode: /timed?\s*out/i.test(rawMsg) ? 504 : 500 }
+      {
+        statusCode: /timed?\s*out/i.test(rawMsg) ? 504 : 500,
+        publicMessage: readyErrorMsg
+      }
     );
   }
 

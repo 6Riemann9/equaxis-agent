@@ -159,28 +159,16 @@ export async function buildCodeReviewPrompt(
     .join("\n\n");
 }
 
-export async function composeAgentPromptMessage(params: {
-  nativeClient: NativeClient;
-  cwd: string;
-  message: string;
-  permissionMode: PermissionMode;
-  reviewComments?: InlineReviewComment[];
+const USER_PREFERENCES_BLOCK_RE =
+  /<equaxis_user_preferences>\r?\n[\s\S]*?\r?\n<\/equaxis_user_preferences>/gi;
+
+/**
+ * 基于当前桌面设置与项目覆盖规则构建 `<equaxis_user_preferences>` 块；全部为默认值时返回空串。
+ */
+export function buildUserPreferencesBlock(params: {
   desktopSettings: DesktopSettings;
   projectOverrides: ProjectRuntimeOverrides;
-  backendKind?: string;
-}): Promise<string> {
-  const trimmed = params.message.trim();
-  let outgoing = params.message;
-  if (trimmed === "/code-review" || trimmed.startsWith("/code-review ")) {
-    const rest = trimmed.slice("/code-review".length).trim();
-    outgoing = await buildCodeReviewPrompt(params.nativeClient, params.cwd, rest);
-  }
-
-  const reviewBlock = formatInlineReviewCommentsForPrompt(params.reviewComments);
-  if (reviewBlock) {
-    outgoing = `${outgoing}\n\n${reviewBlock}`;
-  }
-
+}): string {
   const prefParts: string[] = [];
   if (params.desktopSettings.profile.globalInstructions.trim()) {
     prefParts.push(`User instructions:\n${params.desktopSettings.profile.globalInstructions.trim()}`);
@@ -204,8 +192,90 @@ export async function composeAgentPromptMessage(params: {
   if (!params.desktopSettings.code.summaryAndNextSteps) {
     prefParts.push("Do not append a trailing summary or suggested next steps section.");
   }
-  if (prefParts.length > 0) {
-    outgoing = `<equaxis_user_preferences>\n${prefParts.join("\n\n")}\n</equaxis_user_preferences>\n\n${outgoing}`;
+  if (prefParts.length === 0) return "";
+  return `<equaxis_user_preferences>\n${prefParts.join("\n\n")}\n</equaxis_user_preferences>`;
+}
+
+/**
+ * 从持久化会话 JSONL 最近一次压缩点（compaction）之后的分支末尾恢复最后注入的用户偏好块。
+ * 未找到有效偏好块返回 `""`；文件缺失或不可读返回 `null`。
+ */
+export function extractLatestInjectedPreferencesBlock(sessionFile?: string): string | null {
+  const trimmed = typeof sessionFile === "string" ? sessionFile.trim() : "";
+  if (!trimmed || !fs.existsSync(trimmed)) return null;
+  try {
+    const raw = fs.readFileSync(trimmed, "utf8");
+    const lines = raw.split(/\r?\n/).filter(Boolean);
+    const parsedEntries: Array<Record<string, any>> = [];
+    let startIdx = 0;
+    for (const line of lines) {
+      try {
+        const entry = JSON.parse(line) as Record<string, any>;
+        parsedEntries.push(entry);
+        if (entry?.type === "compaction") {
+          startIdx = parsedEntries.length;
+        }
+      } catch {
+        // catch-ok: 忽略末尾尚未落盘完整的半行 JSONL 记录
+      }
+    }
+
+    for (let i = parsedEntries.length - 1; i >= startIdx; i -= 1) {
+      const entry = parsedEntries[i];
+      if (entry?.type !== "message" || entry?.message?.role !== "user") continue;
+      const rawContent = entry.message.content;
+      const text =
+        typeof rawContent === "string"
+          ? rawContent
+          : Array.isArray(rawContent)
+            ? rawContent
+                .filter((b: any) => b?.type === "text" && typeof b?.text === "string")
+                .map((b: any) => b.text)
+                .join("\n")
+            : "";
+      if (!text) continue;
+      USER_PREFERENCES_BLOCK_RE.lastIndex = 0;
+      const matches = text.match(USER_PREFERENCES_BLOCK_RE);
+      if (matches && matches.length > 0) {
+        return matches[matches.length - 1].replace(/\r\n/g, "\n");
+      }
+    }
+    return "";
+  } catch {
+    // catch-ok: 读取历史会话偏好快照失败时不阻断正常发包，回退为首轮注入
+    return null;
+  }
+}
+
+export async function composeAgentPromptMessage(params: {
+  nativeClient: NativeClient;
+  cwd: string;
+  message: string;
+  permissionMode: PermissionMode;
+  reviewComments?: InlineReviewComment[];
+  desktopSettings: DesktopSettings;
+  projectOverrides: ProjectRuntimeOverrides;
+  backendKind?: string;
+  lastInjectedPreferencesBlock?: string;
+}): Promise<string> {
+  const trimmed = params.message.trim();
+  let outgoing = params.message;
+  if (trimmed === "/code-review" || trimmed.startsWith("/code-review ")) {
+    const rest = trimmed.slice("/code-review".length).trim();
+    outgoing = await buildCodeReviewPrompt(params.nativeClient, params.cwd, rest);
+  }
+
+  const reviewBlock = formatInlineReviewCommentsForPrompt(params.reviewComments);
+  if (reviewBlock) {
+    outgoing = `${outgoing}\n\n${reviewBlock}`;
+  }
+
+  const prefBlock = buildUserPreferencesBlock({
+    desktopSettings: params.desktopSettings,
+    projectOverrides: params.projectOverrides
+  });
+  if (prefBlock && prefBlock !== params.lastInjectedPreferencesBlock) {
+    outgoing = `${prefBlock}\n\n${outgoing}`;
   }
 
   if (params.permissionMode === "plan" && params.backendKind !== "pi" && params.backendKind !== "hub") {

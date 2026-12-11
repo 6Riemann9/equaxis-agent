@@ -139,13 +139,7 @@ export default function browserExtension(
     label: "Browser Control",
     defaultActive: false,
     description:
-      "Operate the Equaxis managed Chromium or local Chrome/Edge CDP browser: navigate pages, inspect DOM text & interactive elements, click/fill/press/scroll, capture PNG screenshots, and inspect console/network diagnostics.",
-    promptSnippet:
-      "Interactive browser control (navigate, snapshot, click, fill, screenshot, console/network, inspect_preview)",
-    promptGuidelines: [
-      "Use browser_action for interactive or JavaScript-rendered web pages, UI verification, screenshots, or console/network inspection.",
-      "Prefer snapshot, console, or inspect_preview over evaluate whenever standard actions suffice."
-    ],
+      "Operate the Equaxis managed Chromium or local Chrome/Edge CDP browser for interactive or JS-rendered pages: navigate pages, inspect DOM text & interactive elements, click/fill/press/scroll, capture PNG screenshots, and inspect console/network diagnostics (prefer snapshot, console, or inspect_preview over evaluate when standard actions suffice).",
     parameters: BROWSER_ACTION_PARAMS,
     async execute(_toolCallId, params, _signal, onUpdate) {
       onUpdate?.({

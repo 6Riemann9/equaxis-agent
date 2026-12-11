@@ -94,7 +94,8 @@ const VALID_PERMISSION_MODES = new Set<PermissionMode>([
   "plan",
   "auto",
   "dontAsk",
-  "bypass"
+  "bypass",
+  "zen"
 ]);
 const VALID_CLOSE_BEHAVIORS = new Set<WindowCloseBehavior>(["tray", "quit"]);
 const VALID_PROXY_MODES = new Set<ProxyMode>(["system", "direct", "custom"]);

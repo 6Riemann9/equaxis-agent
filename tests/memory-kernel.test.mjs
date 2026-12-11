@@ -724,3 +724,518 @@ test("memory regression: searchMemories and findRelevantMemories surpass 200-fil
   assert.ok(sideManifest.some((item) => item.path === "notes/legacy-needle.md"));
   assert.equal(relevant[0].path, "notes/legacy-needle.md");
 });
+
+test("memory context deduplicates unchanged MEMORY.md index, strips control blocks from search, and hydrates loaded notes across restarts", async (t) => {
+  const { discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent");
+  const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-mem-dedup-"));
+  const prevCwd = process.cwd();
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(root, "home");
+
+  t.after(async () => {
+    await resetTelemetryHubs();
+    process.chdir(prevCwd);
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  });
+
+  const memRoot = path.join(root, "mem");
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "MEMORY.md",
+    file_text: "# Index\n- [Preferences Rule](notes/prefs-noise.md)\n"
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/prefs-noise.md",
+    file_text: "---\nname: Preferences Noise\ndescription: user instructions equaxis preferences\ntype: project\n---\nDetailed equaxis user preferences instructions checklist."
+  });
+  executeMemoryCommand(memRoot, {
+    command: "create",
+    path: "notes/sandbox-guide.md",
+    file_text: "---\nname: Sandbox Guide\ndescription: Window isolation details\ntype: project\n---\nUnique marker: zephyr_sandbox_isolator"
+  });
+
+  // 1) loadInjectedContext 单测：首轮包含 MEMORY.md；同 hash 无新笔记返回 empty=true；有新笔记仅返回增量块
+  const port = createFileMemoryPort({ rootDir: memRoot });
+  const firstCtx = await port.loadInjectedContext({ prompt: "hello" });
+  assert.equal(firstCtx.empty, false);
+  assert.equal(firstCtx.indexIncluded, true);
+  assert.ok(firstCtx.indexHash);
+  assert.match(firstCtx.text, /## MEMORY\.md/);
+
+  const secondEmpty = await port.loadInjectedContext({
+    prompt: "列五条吧",
+    alreadyLoaded: [],
+    previousIndexHash: firstCtx.indexHash
+  });
+  assert.equal(secondEmpty.empty, true);
+  assert.equal(secondEmpty.indexIncluded, false);
+  assert.equal(secondEmpty.text, "");
+
+  const thirdIncremental = await port.loadInjectedContext({
+    prompt: "zephyr_sandbox_isolator",
+    alreadyLoaded: [],
+    previousIndexHash: firstCtx.indexHash
+  });
+  assert.equal(thirdIncremental.empty, false);
+  assert.equal(thirdIncremental.indexIncluded, false);
+  assert.equal(thirdIncremental.text.includes("## MEMORY.md"), false);
+  assert.match(thirdIncremental.text, /## Relevant Notes/);
+  assert.match(thirdIncremental.text, /zephyr_sandbox_isolator/);
+
+  // 索引更新后重新注入 MEMORY.md
+  executeMemoryCommand(memRoot, {
+    command: "insert",
+    path: "MEMORY.md",
+    insert_line: 2,
+    insert_text: "- [Sandbox Guide](notes/sandbox-guide.md)"
+  });
+  const fourthUpdatedIndex = await port.loadInjectedContext({
+    prompt: "hello",
+    previousIndexHash: firstCtx.indexHash
+  });
+  assert.equal(fourthUpdatedIndex.empty, false);
+  assert.equal(fourthUpdatedIndex.indexIncluded, true);
+  assert.notEqual(fourthUpdatedIndex.indexHash, firstCtx.indexHash);
+  assert.match(fourthUpdatedIndex.text, /Sandbox Guide/);
+
+  // 2) memory.ts 扩展端到端校验：剥离 <equaxis_user_preferences> 防误召回、轮次去重、重启恢复分支状态
+  const ws = path.join(root, "ws");
+  const wsMemRoot = path.join(ws, ".equaxis", "memory");
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({
+      memory: { enabled: true, backend: "file", storage: "workspace", rootDir: ".equaxis/memory", autoRecall: true }
+    }),
+    "utf8"
+  );
+  executeMemoryCommand(wsMemRoot, {
+    command: "create",
+    path: "MEMORY.md",
+    file_text: "# Index\n- [Prefs](notes/prefs.md)\n- [Sandbox](notes/sbx.md)\n"
+  });
+  executeMemoryCommand(wsMemRoot, {
+    command: "create",
+    path: "notes/prefs.md",
+    file_text: "---\nname: Equaxis User Prefs\ndescription: equaxis user preferences instructions\ntype: project\n---\nContains equaxis user preferences instructions."
+  });
+  executeMemoryCommand(wsMemRoot, {
+    command: "create",
+    path: "notes/sbx.md",
+    file_text: "---\nname: Sandbox Rule\ndescription: Restricted token guide\ntype: project\n---\nToken isolation alpha_sbx_marker."
+  });
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  process.chdir(ws);
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "memory.ts")],
+    ws,
+    path.join(ws, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  const memExt = loaded.extensions.find((ext) => path.basename(ext.path) === "memory.ts");
+  assert.ok(memExt);
+
+  const branchEntries = [];
+  const makeCtx = () => ({
+    cwd: ws,
+    hasUI: false,
+    sessionManager: {
+      getSessionId: () => "mem-dedup-sess",
+      getBranch: () => branchEntries
+    },
+    ui: { setStatus() {}, notify() {} }
+  });
+  const ctx = makeCtx();
+  for (const h of memExt.handlers.get("session_start") ?? []) await h({ type: "session_start" }, ctx);
+
+  const beforeStart = (memExt.handlers.get("before_agent_start") ?? [])[0];
+  const r1 = await beforeStart(
+    {
+      type: "before_agent_start",
+      messageType: "user",
+      prompt: "<equaxis_user_preferences>\nUser instructions:\n叫我主人。\n</equaxis_user_preferences>\n\nhello",
+      systemPrompt: "sys"
+    },
+    ctx
+  );
+  assert.ok(r1?.message?.content);
+  assert.equal(r1.message.details.indexIncluded, true);
+  assert.deepEqual(r1.message.details.relevantPaths, [], "stripped 'hello' must not match notes via <equaxis_user_preferences> keywords");
+  branchEntries.push({
+    type: "custom_message",
+    customType: r1.message.customType,
+    content: r1.message.content,
+    details: r1.message.details
+  });
+
+  // 同会话后续无关轮次不再重复注入 MEMORY.md
+  const r2 = await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "列五条吧", systemPrompt: "sys" },
+    ctx
+  );
+  assert.equal(r2, undefined);
+
+  // 命中新笔记时仅返回 ## Relevant Notes 增量
+  const r3 = await beforeStart(
+    { type: "before_agent_start", messageType: "user", prompt: "alpha_sbx_marker", systemPrompt: "sys" },
+    ctx
+  );
+  assert.ok(r3?.message?.content);
+  assert.equal(r3.message.details.indexIncluded, false);
+  assert.equal(r3.message.content.includes("## MEMORY.md"), false);
+  assert.deepEqual(r3.message.details.relevantPaths, ["notes/sbx.md"]);
+  branchEntries.push({
+    type: "custom_message",
+    customType: r3.message.customType,
+    content: r3.message.content,
+    details: r3.message.details
+  });
+  for (const h of memExt.handlers.get("session_shutdown") ?? []) await h({}, ctx);
+
+  // 新建扩展实例恢复同一会话分支：不重注 MEMORY.md 也不重注 notes/sbx.md
+  const reloaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "memory.ts")],
+    ws,
+    path.join(ws, ".pi", "agent")
+  );
+  const memExt2 = reloaded.extensions.find((ext) => path.basename(ext.path) === "memory.ts");
+  const ctx2 = makeCtx();
+  for (const h of memExt2.handlers.get("session_start") ?? []) await h({ type: "session_start" }, ctx2);
+  const beforeStart2 = (memExt2.handlers.get("before_agent_start") ?? [])[0];
+  const r4 = await beforeStart2(
+    { type: "before_agent_start", messageType: "user", prompt: "alpha_sbx_marker", systemPrompt: "sys" },
+    ctx2
+  );
+  assert.equal(r4, undefined, "resumed session must hydrate already-loaded paths and index hash");
+
+  // compaction 后清空状态并允许重新注入
+  for (const h of memExt2.handlers.get("session_compact") ?? []) await h({}, ctx2);
+  const r5 = await beforeStart2(
+    { type: "before_agent_start", messageType: "user", prompt: "alpha_sbx_marker", systemPrompt: "sys" },
+    ctx2
+  );
+  assert.ok(r5?.message?.content);
+  assert.equal(r5.message.details.indexIncluded, true);
+  assert.deepEqual(r5.message.details.relevantPaths, ["notes/sbx.md"]);
+  for (const h of memExt2.handlers.get("session_shutdown") ?? []) await h({}, ctx2);
+});
+
+test("memory retriever rejects single-char CJK noise on chitchat and unrelated cross-topic ASCII queries while preserving relevant hits", async (t) => {
+  const root = tempDir(t, "equaxis-mem-precision-");
+  const memRoot = path.join(root, "memory");
+  fs.mkdirSync(path.join(memRoot, "notes"), { recursive: true });
+  fs.writeFileSync(path.join(memRoot, "MEMORY.md"), "# Equaxis Memory Index\n", "utf8");
+
+  const samples = [
+    {
+      path: "notes/user-preference-rust.md",
+      name: "user-preference-rust",
+      type: "user",
+      desc: "用户偏好使用 Rust 实现新代码/工具",
+      body: "用户明确偏好使用 Rust 编写独立 CLI、脚本与高性能工具。"
+    },
+    {
+      path: "notes/powershell-utf8-pitfall.md",
+      name: "powershell-utf8-pitfall",
+      type: "feedback",
+      desc: "本机 PowerShell 5.1 中文乱码踩坑",
+      body: "Windows PowerShell 5.1 中文乱码需改用 read 工具或 -Encoding UTF8 解决，且无 && 与 /dev/null。"
+    },
+    {
+      path: "notes/unit-test-rule.md",
+      name: "unit-test-rule",
+      type: "project",
+      desc: "项目规范 — 所有工具函数必须具备单元测试",
+      body: "本项目所有工具函数（utility functions）必须配备完整的 node:test 单元测试用例。"
+    },
+    {
+      path: "notes/swarm-git-blocked.md",
+      name: "swarm-git-blocked",
+      type: "project",
+      desc: "swarm worker 对共享 .git 只读，git commit 必然失败",
+      body: "swarm worker 沙箱对共享 .git 只读，不能执行 git commit，需协调方 autoCommit 收尾，也不应误判报错。"
+    },
+    {
+      path: "notes/qa-ui-criteria.md",
+      name: "qa-ui-criteria",
+      type: "project",
+      desc: "手动 QA 验收口径",
+      body: "构造快照时恰好改 1-2 个干净文件并比对哈希。"
+    }
+  ];
+
+  for (const item of samples) {
+    fs.writeFileSync(
+      path.join(memRoot, item.path),
+      `---\nname: ${item.name}\ndescription: ${item.desc}\ntype: ${item.type}\n---\n${item.body}\n`,
+      "utf8"
+    );
+  }
+
+  // 1) 闲聊句不得通过单字 "好" 命中 "偏好"/"恰好"，或单字 "错" 命中 "报错"
+  assert.deepEqual(await findRelevantMemories(memRoot, "下午好呀"), []);
+  assert.deepEqual(await findRelevantMemories(memRoot, "今天天气不错"), []);
+
+  // 2) 包含英文专有名词（github）且笔记仅命中单一泛化中文词（"项目"）时不得误召回
+  const githubCrossTopic = await findRelevantMemories(memRoot, "你能帮我看看github的一些新项目吗");
+  assert.deepEqual(githubCrossTopic, []);
+
+  // 2b) 宽泛工具盘点问句不得通过“工具/现在/使用”等中文泛词误召回 PowerShell 或开发规范笔记
+  assert.deepEqual(await findRelevantMemories(memRoot, "你现在有什么工具可以使用"), []);
+
+  // 3) 强相关查询应精确召回目标笔记，并由相对分差门控剔除低分尾噪
+  const rustHits = await findRelevantMemories(memRoot, "帮我用 rust 写个工具");
+  assert.ok(rustHits.length >= 1 && rustHits.length <= 2);
+  assert.equal(rustHits[0].path, "notes/user-preference-rust.md");
+
+  const psHits = await findRelevantMemories(memRoot, "PowerShell 中文乱码怎么解决");
+  assert.deepEqual(psHits.map((h) => h.path), ["notes/powershell-utf8-pitfall.md"]);
+
+  const swarmHits = await findRelevantMemories(memRoot, "swarm worker 不能 git commit 怎么办");
+  assert.deepEqual(swarmHits.map((h) => h.path), ["notes/swarm-git-blocked.md"]);
+});
+
+test("memory mechanism fixes: hard-wrapped paragraph summary, frontmatter normalization on create, rename/delete backlinks, and Dream broken-link repair", async (t) => {
+  const root = tempDir(t, "equaxis-mem-fixes-");
+  const memRoot = path.join(root, "mem");
+  let fakeNow = Date.UTC(2026, 11, 10, 12, 0, 0);
+
+  // 1) 无 frontmatter 且含中文硬换行/英文硬换行的笔记，应合并完整首段而非在换行逗号处截断
+  fs.mkdirSync(path.join(memRoot, "notes"), { recursive: true });
+  fs.writeFileSync(
+    path.join(memRoot, "notes", "hard-wrapped-cjk.md"),
+    [
+      "# 并行 swarm worker 的测试文件划分",
+      "",
+      "## 问题",
+      "",
+      "`tests/math.test.mjs` 同时包含 math 和 greeter 的测试。两个 worker 各自修改实现文件时，",
+      "若都往这个共享测试文件追加断言，合并必然冲突。",
+      "",
+      "第二段不应被拼入首段。"
+    ].join("\n"),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(memRoot, "notes", "hard-wrapped-ascii.md"),
+    [
+      "# Build Policy",
+      "",
+      "`npm test` runs cleanly",
+      "across all packages."
+    ].join("\n"),
+    "utf8"
+  );
+
+  const scannedInitial = scanMemoryFiles(memRoot, { now: fakeNow });
+  const cjkNote = scannedInitial.find((f) => f.relPath === "notes/hard-wrapped-cjk.md");
+  const asciiNote = scannedInitial.find((f) => f.relPath === "notes/hard-wrapped-ascii.md");
+  assert.equal(cjkNote.hasFrontmatter, false);
+  assert.equal(
+    cjkNote.description,
+    "`tests/math.test.mjs` 同时包含 math 和 greeter 的测试。两个 worker 各自修改实现文件时，若都往这个共享测试文件追加断言，合并必然冲突。"
+  );
+  assert.equal(asciiNote.description, "`npm test` runs cleanly across all packages.");
+
+  const idxPreview = buildMemoryIndexContent({ files: scannedInitial });
+  assert.match(idxPreview, /修改实现文件时，若都往这个共享测试文件追加断言，合并必然冲突。/);
+
+  // 2) memory create 对缺失 frontmatter 的 notes/*.md 自动补齐最小 YAML frontmatter（不改动 MEMORY.md 与已有头部笔记）
+  const plainCreate = executeMemoryCommand(
+    memRoot,
+    {
+      command: "create",
+      path: "notes/plain-created.md",
+      file_text: "# Plain Heading\n\n第一行在逗号处换行，\n第二行接续完成整句。"
+    },
+    { now: () => fakeNow }
+  );
+  assert.equal(plainCreate.ok, true);
+  assert.equal(plainCreate.frontmatterNormalized, true);
+
+  const fmCreate = executeMemoryCommand(
+    memRoot,
+    {
+      command: "create",
+      path: "notes/with-fm.md",
+      file_text: "---\nname: Existing FM\ndescription: Explicit\ntype: feedback\n---\nBody line."
+    },
+    { now: () => fakeNow }
+  );
+  assert.equal(fmCreate.ok, true);
+  assert.equal(fmCreate.frontmatterNormalized, false);
+
+  const idxCreate = executeMemoryCommand(
+    memRoot,
+    {
+      command: "create",
+      path: "MEMORY.md",
+      file_text: "# Custom Index\n"
+    },
+    { now: () => fakeNow }
+  );
+  assert.equal(idxCreate.ok, true);
+  assert.equal(idxCreate.frontmatterNormalized, false);
+
+  const scannedAfterCreate = scanMemoryFiles(memRoot, { now: fakeNow });
+  const normalizedNote = scannedAfterCreate.find((f) => f.relPath === "notes/plain-created.md");
+  assert.equal(normalizedNote.hasFrontmatter, true);
+  assert.equal(normalizedNote.name, "Plain Heading");
+  assert.equal(normalizedNote.description, "第一行在逗号处换行，第二行接续完成整句。");
+  assert.equal(normalizedNote.type, "project");
+  assert.equal(normalizedNote.updatedAt, "2026-12-10");
+
+  // 3) rename 自动维护反向链接（跳过代码块）与 delete 返回 affectedBacklinks 警告
+  executeMemoryCommand(
+    memRoot,
+    {
+      command: "create",
+      path: "notes/target-note.md",
+      file_text: "---\nname: Target Note\ndescription: Link target\ntype: project\n---\nTarget body."
+    },
+    { now: () => fakeNow }
+  );
+  executeMemoryCommand(
+    memRoot,
+    {
+      command: "create",
+      path: "notes/source-ref.md",
+      file_text: [
+        "---",
+        "name: Source Ref",
+        "description: References target note",
+        "type: project",
+        "---",
+        "See [[target-note]], [[target-note|Custom Label]], and [Guide](target-note.md#sec).",
+        "```md",
+        "[[target-note]] inside code block stays intact",
+        "```"
+      ].join("\n")
+    },
+    { now: () => fakeNow }
+  );
+
+  const renameRes = executeMemoryCommand(
+    memRoot,
+    {
+      command: "rename",
+      old_path: "notes/target-note.md",
+      new_path: "notes/target-renamed.md"
+    },
+    { now: () => fakeNow }
+  );
+  assert.equal(renameRes.ok, true);
+  assert.deepEqual(renameRes.updatedBacklinks, ["notes/source-ref.md"]);
+
+  const sourceAfterRename = fs.readFileSync(path.join(memRoot, "notes", "source-ref.md"), "utf8");
+  assert.match(sourceAfterRename, /\[\[target-renamed\]\]/);
+  assert.match(sourceAfterRename, /\[\[target-renamed\|Custom Label\]\]/);
+  assert.match(sourceAfterRename, /\[Guide\]\(target-renamed\.md#sec\)/);
+  assert.match(sourceAfterRename, /```md\r?\n\[\[target-note\]\] inside code block stays intact\r?\n```/);
+  assert.equal(buildWikiGraph(memRoot).brokenLinks.length, 0);
+
+  const deleteRes = executeMemoryCommand(
+    memRoot,
+    {
+      command: "delete",
+      path: "notes/target-renamed.md"
+    },
+    { now: () => fakeNow }
+  );
+  assert.equal(deleteRes.ok, true);
+  assert.deepEqual(deleteRes.affectedBacklinks, ["notes/source-ref.md"]);
+  assert.match(deleteRes.output, /notes\/source-ref\.md/);
+
+  // 4) Dream 对模型暴露 backlinks / bodyPreview / hasFrontmatter / brokenLinkDetails，并确定性修复本次删除/去重产生的断链
+  const dreamRoot = path.join(root, "dream-links");
+  executeMemoryCommand(dreamRoot, {
+    command: "create",
+    path: "notes/old-backend.md",
+    file_text: "---\nname: Old Backend\ndescription: PowerShell 5.1 notes\ntype: feedback\n---\nStale PowerShell details inside body."
+  });
+  executeMemoryCommand(dreamRoot, {
+    command: "create",
+    path: "notes/qa-manual.md",
+    file_text: [
+      "---",
+      "name: QA Manual",
+      "description: QA steps and links",
+      "type: project",
+      "---",
+      "Inline ref [[old-backend|Old Shell]] and unrelated [[FutureConcept]].",
+      "",
+      "- [[old-backend]]"
+    ].join("\n")
+  });
+  executeMemoryCommand(dreamRoot, {
+    command: "create",
+    path: "notes/dup-old.md",
+    file_text: "---\nname: Shared Rule\ndescription: Duplicate rule\ntype: feedback\n---\nAlways use cargo test --offline."
+  });
+  executeMemoryCommand(dreamRoot, {
+    command: "create",
+    path: "notes/dup-new.md",
+    file_text: "---\nname: Shared Rule\ndescription: Duplicate rule\ntype: feedback\n---\nAlways use cargo test --offline."
+  });
+  const olderDate = new Date(fakeNow - 4 * 86_400_000);
+  const newerDate = new Date(fakeNow - 1000);
+  fs.utimesSync(path.join(dreamRoot, "notes", "dup-old.md"), olderDate, olderDate);
+  fs.utimesSync(path.join(dreamRoot, "notes", "dup-new.md"), newerDate, newerDate);
+  executeMemoryCommand(dreamRoot, {
+    command: "create",
+    path: "notes/consumer.md",
+    file_text: "---\nname: Consumer\ndescription: Links dup note\ntype: project\n---\nRef by file [[dup-old]] and by title [[Shared Rule]]."
+  });
+
+  let seenOrient = null;
+  let seenFiles = null;
+  const dreamResult = await runDreamCycle(dreamRoot, {
+    force: true,
+    now: () => fakeNow,
+    consolidateModel: async ({ orient, files, executeCommand }) => {
+      seenOrient = orient;
+      seenFiles = files;
+      executeCommand({ command: "delete", path: "notes/old-backend.md" });
+      return { actions: 1 };
+    }
+  });
+
+  assert.equal(dreamResult.ok, true);
+  assert.equal(dreamResult.ran, true);
+  assert.ok(seenOrient.brokenLinkDetails.some((b) => b.target === "FutureConcept"));
+  const oldBackendMeta = seenFiles.find((f) => f.path === "notes/old-backend.md");
+  assert.deepEqual(oldBackendMeta.backlinks, ["notes/qa-manual.md"]);
+  assert.equal(oldBackendMeta.hasFrontmatter, true);
+  assert.match(oldBackendMeta.bodyPreview, /Stale PowerShell details/);
+
+  const qaAfterDream = fs.readFileSync(path.join(dreamRoot, "notes", "qa-manual.md"), "utf8");
+  assert.equal(qaAfterDream.includes("[[old-backend"), false);
+  assert.match(qaAfterDream, /Inline ref Old Shell and unrelated \[\[FutureConcept\]\]\./);
+
+  const consumerAfterDream = fs.readFileSync(path.join(dreamRoot, "notes", "consumer.md"), "utf8");
+  assert.match(consumerAfterDream, /\[\[dup-new\]\]/);
+  assert.match(consumerAfterDream, /\[\[Shared Rule\]\]/);
+  assert.equal(consumerAfterDream.includes("[[dup-old]]"), false);
+
+  assert.ok(
+    dreamResult.phases.consolidate.repairedBrokenLinks.some(
+      (item) => item.sourcePath === "notes/qa-manual.md" && item.target === "notes/old-backend.md" && item.action === "removed"
+    )
+  );
+  assert.ok(
+    dreamResult.phases.consolidate.repairedBrokenLinks.some(
+      (item) =>
+        item.sourcePath === "notes/consumer.md" &&
+        item.target === "notes/dup-old.md" &&
+        item.action === "rewritten" &&
+        item.replacement === "notes/dup-new.md"
+    )
+  );
+  assert.equal(dreamResult.stats.brokenLinks, 1);
+});

@@ -252,6 +252,102 @@ function isHighRiskCommandAst(cmd, dialect = "auto") {
   return null;
 }
 
+const MUTATING_HTTP_METHODS = new Set(["post", "put", "patch", "delete"]);
+
+function isExternalHttpMutation(cmd) {
+  const name = cmd.name;
+  if (!NETWORK_FETCH_COMMANDS.has(name)) return false;
+  const args = cmd.args ?? [];
+  if (name === "curl") {
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = String(args[i] ?? "");
+      if (!arg) continue;
+      if (
+        arg === "-d" ||
+        arg === "--data" ||
+        arg === "--data-raw" ||
+        arg === "--data-binary" ||
+        arg === "--data-urlencode" ||
+        arg === "--data-ascii" ||
+        arg === "--json" ||
+        arg === "-F" ||
+        arg === "--form" ||
+        arg === "--form-string" ||
+        arg === "-T" ||
+        arg === "--upload-file" ||
+        arg.startsWith("--data=") ||
+        arg.startsWith("--data-raw=") ||
+        arg.startsWith("--data-binary=") ||
+        arg.startsWith("--data-urlencode=") ||
+        arg.startsWith("--data-ascii=") ||
+        arg.startsWith("--json=") ||
+        arg.startsWith("--form=") ||
+        arg.startsWith("--form-string=") ||
+        arg.startsWith("--upload-file=") ||
+        (arg.startsWith("-d") && arg.length > 2) ||
+        (arg.startsWith("-F") && arg.length > 2) ||
+        (arg.startsWith("-T") && arg.length > 2)
+      ) {
+        return true;
+      }
+      if ((arg === "-X" || arg === "--request") && i + 1 < args.length) {
+        if (MUTATING_HTTP_METHODS.has(String(args[i + 1] ?? "").trim().toLowerCase())) return true;
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith("-X") && arg.length > 2) {
+        if (MUTATING_HTTP_METHODS.has(arg.slice(2).trim().toLowerCase())) return true;
+      } else if (arg.startsWith("--request=")) {
+        if (MUTATING_HTTP_METHODS.has(arg.slice("--request=".length).trim().toLowerCase())) return true;
+      }
+    }
+    return false;
+  }
+  if (name === "wget") {
+    for (let i = 0; i < args.length; i += 1) {
+      const low = String(args[i] ?? "").toLowerCase();
+      if (
+        low === "--post-data" ||
+        low === "--post-file" ||
+        low === "--body-data" ||
+        low === "--body-file" ||
+        low.startsWith("--post-data=") ||
+        low.startsWith("--post-file=") ||
+        low.startsWith("--body-data=") ||
+        low.startsWith("--body-file=")
+      ) {
+        return true;
+      }
+      if (low === "--method" && i + 1 < args.length) {
+        if (MUTATING_HTTP_METHODS.has(String(args[i + 1] ?? "").trim().toLowerCase())) return true;
+        i += 1;
+        continue;
+      }
+      if (low.startsWith("--method=")) {
+        if (MUTATING_HTTP_METHODS.has(low.slice("--method=".length).trim())) return true;
+      }
+    }
+    return false;
+  }
+  // PowerShell: Invoke-WebRequest / iwr / Invoke-RestMethod / irm
+  for (let i = 0; i < args.length; i += 1) {
+    const low = String(args[i] ?? "").toLowerCase();
+    if (/^[-/](?:body|infile)(?:$|:|=)/.test(low)) {
+      return true;
+    }
+    if (/^[-/]method$/.test(low) && i + 1 < args.length) {
+      if (MUTATING_HTTP_METHODS.has(String(args[i + 1] ?? "").trim().toLowerCase())) return true;
+      i += 1;
+      continue;
+    }
+    const m = /^[-/]method[:=](.+)$/.exec(low);
+    if (m && MUTATING_HTTP_METHODS.has(m[1].trim())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isMediumRiskCommandAst(cmd) {
   const name = cmd.name;
   const args = cmd.args;
@@ -287,6 +383,9 @@ function isMediumRiskCommandAst(cmd) {
   }
   if (DELETE_FILE_COMMANDS.has(name)) {
     return { risk: RISK.MEDIUM, reason: "file deletion", ruleId: "shell.file_deletion" };
+  }
+  if (isExternalHttpMutation(cmd)) {
+    return { risk: RISK.MEDIUM, reason: "external HTTP mutation", ruleId: "shell.external_http_mutation" };
   }
   return null;
 }
@@ -386,6 +485,11 @@ export function classifyBash(command, options = {}) {
   return {
     risk: RISK.MEDIUM,
     reason: "command not in the safe allowlist",
-    ruleId: "shell.unallowlisted"
+    ruleId: "shell.unallowlisted",
+    hasWriteTarget: Boolean(
+      analysis.hasOutputRedirect ||
+      analysis.writeTargets.length > 0 ||
+      analysis.hasDynamicWriteTarget
+    )
   };
 }

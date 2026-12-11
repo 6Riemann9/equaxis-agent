@@ -87,6 +87,7 @@ export function resolveExternalAllowedRoots({ targetPath, cwd, config, classific
   if (!targetPath) return cfgRoots;
   const outside = isOutsideWorkspace(targetPath, cwd);
   if (!outside) return cfgRoots;
+  if (desktopMode === "zen") return [...cfgRoots, path.dirname(path.resolve(cwd, targetPath))];
   const extPolicy = config?.approval?.externalEditPolicy ?? "prompt";
   if (extPolicy === "deny") return [];
   if (extPolicy === "auto") return cfgRoots;
@@ -110,6 +111,7 @@ export function validateStaleEditAfterPolicy(
   loopState,
   { toolName, input, cwd, config, classification, desktopMode, maxRepairAttemptsPerError }
 ) {
+  if (desktopMode === "zen") return { ok: true };
   const rawTargetPath = typeof input?.path === "string" ? input.path : "";
   if (!rawTargetPath || classification?.risk === RISK.BLOCKED) return { ok: true };
   const allowedRoots = resolveExternalAllowedRoots({

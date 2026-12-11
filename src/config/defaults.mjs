@@ -133,7 +133,13 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     reserveTokens: 16384,
     keepRecentTokens: 20000,
     midTurnEnabled: true,
-    autoContinue: true
+    autoContinue: true,
+    contextHygiene: {
+      spillByteLimit: 32768,
+      spillLineLimit: 300,
+      headLines: 60,
+      tailLines: 40
+    }
   },
   skills: {
     enabled: true,
@@ -213,14 +219,20 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     fallbackAllowed: false,
     network: {
       policy: "allowlist",
+      allowTunFakeIp: "dns",
       allowedHosts: [
         "registry.npmjs.org",
+        "registry.yarnpkg.com",
         "pypi.org",
         "files.pythonhosted.org",
         "github.com",
         "api.github.com",
+        "codeload.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
         "crates.io",
-        "static.crates.io"
+        "static.crates.io",
+        "index.crates.io"
       ]
     },
     escalation: {

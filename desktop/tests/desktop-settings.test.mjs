@@ -78,6 +78,10 @@ test("readDesktopSettings and updateDesktopSettings validate fields and persist 
   assert.equal(afterBad.appearance.accentColor, "cobalt");
   assert.equal(afterBad.code.midTurnSendMode, "steer");
   assert.equal(afterBad.code.defaultPermissionMode, "auto");
+
+  // zen 模式合法持久化和回读
+  const withZen = updateDesktopSettings({ code: { defaultPermissionMode: "zen" } }, settingsFile);
+  assert.equal(withZen.code.defaultPermissionMode, "zen");
 });
 
 test("getPrivacyOverview strips credentials from endpoint URL and never exposes API keys", async (t) => {
@@ -417,7 +421,9 @@ test("DesktopRuntime routes settings RPCs, rejects root trustedFolders, and Agen
   const mockCliPath = path.join(tempDir, "mock-cli.mjs");
   const promptLogPath = path.join(tempDir, "prompts.jsonl");
   const trustedSub = path.join(tempDir, "trusted-proj");
+  const piAgentHomeDir = path.join(tempDir, "pi-home");
   fs.mkdirSync(trustedSub, { recursive: true });
+  fs.mkdirSync(piAgentHomeDir, { recursive: true });
 
   fs.writeFileSync(
     mockCliPath,
@@ -454,6 +460,7 @@ rl.on("line", (line) => {
     mcpServersFile: mcpFile,
     userSkillsDir: skillsDir,
     agentCliPath: mockCliPath,
+    piAgentHomeDir,
     autoStartScheduleRunner: false,
     onSettingsChanged: () => {
       callbackHits += 1;
@@ -503,17 +510,83 @@ rl.on("line", (line) => {
     permissionMode: "default"
   });
 
+  // 偏好未变化时，同一会话下一轮不再重复拼入 <equaxis_user_preferences>
+  await runtime.agentSend({
+    sessionId: created.session.id,
+    cwd: tempDir,
+    sessionFile: created.session.path,
+    message: "repeat same settings",
+    permissionMode: "default"
+  });
+
+  // 修改偏好后，仅当轮重新注入更新后的偏好
+  await runtime.invokeRpc("settingsUpdate", {
+    patch: {
+      profile: { globalInstructions: "Prefer thorough tests" }
+    }
+  });
+  await runtime.agentSend({
+    sessionId: created.session.id,
+    cwd: tempDir,
+    sessionFile: created.session.path,
+    message: "changed settings",
+    permissionMode: "default"
+  });
+
   const recorded = fs
     .readFileSync(promptLogPath, "utf8")
     .trim()
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line));
-  assert.equal(recorded.length, 2);
+  assert.equal(recorded.length, 4);
   assert.equal(recorded[0].message, "raw prompt");
   assert.match(recorded[1].message, /<equaxis_user_preferences>/);
   assert.match(recorded[1].message, /Prefer brief diffs/);
   assert.match(recorded[1].message, /Preferred output style \(concise\)/);
+  assert.equal(recorded[2].message, "repeat same settings");
+  assert.match(recorded[3].message, /<equaxis_user_preferences>/);
+  assert.match(recorded[3].message, /Prefer thorough tests/);
+
+  // 模拟恢复已有 JSONL 会话：同一偏好在已持久化历史出现后，新运行态也不再重复拼入
+  fs.mkdirSync(path.dirname(created.session.path), { recursive: true });
+  fs.writeFileSync(
+    created.session.path,
+    `${JSON.stringify({ type: "session", version: 3, id: created.session.id, timestamp: new Date().toISOString(), cwd: tempDir })}\n` +
+      `${JSON.stringify({ type: "message", id: "m-pref", parentId: null, timestamp: new Date().toISOString(), message: { role: "user", content: [{ type: "text", text: recorded[3].message }] } })}\n`,
+    "utf8"
+  );
+  const resumedRuntime = new DesktopRuntime({
+    desktopRoot: path.resolve(repoRoot, "desktop"),
+    repoRoot,
+    defaultCwd: tempDir,
+    connectorPoliciesFile: policiesFile,
+    settingsFile,
+    mcpServersFile: mcpFile,
+    userSkillsDir: skillsDir,
+    agentCliPath: mockCliPath,
+    piAgentHomeDir,
+    autoStartScheduleRunner: false
+  });
+  try {
+    await resumedRuntime.agentSend({
+      sessionId: created.session.id,
+      cwd: tempDir,
+      sessionFile: created.session.path,
+      message: "resumed turn",
+      permissionMode: "default"
+    });
+    const afterResume = fs
+      .readFileSync(promptLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert.equal(afterResume.length, 5);
+    assert.equal(afterResume[4].message, "resumed turn");
+  } finally {
+    await resumedRuntime.dispose();
+  }
 
   const priv = await runtime.invokeRpc("privacyOverview", { cwd: tempDir });
   assert.ok(typeof priv.defaultProvider === "string" && priv.defaultProvider.length > 0);

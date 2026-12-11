@@ -43,8 +43,8 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 |---|---|---|---|
 | `desktop.home` | string | `""` | Restart/reload required · 为 Equaxis Desktop 指定独立的本地数据根目录覆盖路径；留空时使用默认 ~/.equaxis。 |
 | `desktop.instructions` | string | `""` | — |
-| `desktop.defaultPermissionMode` | string | `""` | 同步配置桌面端新建线程时采用的默认六档权限模式。 |
-| `desktop.worktreeLocation` | string | `"project-local"` | 决定 Desktop 与隔离工作流创建 Git Worktree 时的默认父目录策略。 |
+| `desktop.defaultPermissionMode` | enum: `""` \| `"default"` \| `"acceptEdits"` \| `"plan"` \| `"auto"` \| `"dontAsk"` \| `"bypass"` \| `"zen"` | `""` | 同步配置桌面端新建线程时采用的默认权限模式。 |
+| `desktop.worktreeLocation` | enum: `"project-local"` \| `"global-root"` | `"project-local"` | 决定 Desktop 与隔离工作流创建 Git Worktree 时的默认父目录策略。 |
 | `desktop.env` | object | `{}` | — |
 
 ### `providers`
@@ -112,10 +112,10 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `reliability.approval.timeoutMs` | integer | `120000` | 审批对话框等待响应的超时时间（0 至 86,400,000 ms），0 表示不限时。 |
 | `reliability.limits.maxToolCallsPerTurn` | integer (min 1, max 1000) | `30` | Required · 限制单轮对话最多执行的工具次数 (1..1000)，防止死循环。 |
 | `reliability.limits.maxHighRiskCallsPerTurn` | integer (min 0, max 100) | `3` | Required · 单轮高危工具次数超过阈值后将强制转为审批或拦截 (0..100)。 |
-| `reliability.limits.maxRepairAttemptsPerError` | integer (min 0, max 10) | `2` | Required |
-| `reliability.limits.maxRepeatedCalls` | integer (min 1, max 50) | `3` | Required |
+| `reliability.limits.maxRepairAttemptsPerError` | integer (min 0, max 10) | `2` | Required · 连续遇到同一错误签名时的最多修复尝试次数 (0..10)，超限触发保护中断。 |
+| `reliability.limits.maxRepeatedCalls` | integer (min 1, max 50) | `3` | Required · 同一工具与参数签名连续重复调用的上限 (1..50)，防止模型死循环。 |
 | `reliability.toolRouting.enabled` | boolean | `true` | Required · 启用工具候选安全与能力匹配度排序路由策略。 |
-| `reliability.toolRouting.maxCandidates` | integer (min 1, max 50) | `5` | Required |
+| `reliability.toolRouting.maxCandidates` | integer (min 1, max 50) | `5` | Required · tool_search 在未显式传入 limit 时的默认最大返回候选数量 (1..50)。 |
 | `reliability.costBrake.enabled` | boolean | `true` | Required · 单会话累计花费达到预算上限时自动刹车，防止异常循环烧费。 |
 | `reliability.costBrake.maxSessionCostUsd` | number (min 0.01) | `2` | Required · 会话估算开销超过该美元限额（>= 0.01）后停止继续调度工具。 |
 | `reliability.costBrake.warnAtFraction` | number (min 0.1, max 1) | `0.8` | Required · 花费达到单会话预算该比例（如 0.8 即 80%）时提前发出成本提醒。 |
@@ -123,7 +123,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `reliability.commandAllowlist.extraCommands` | array<string> | `[]` | Required · 添加项目常用只读或测试命令名，合并到内置只读命令白名单中。 |
 | `reliability.checkpoints.enabled` | boolean | `true` | Required · 开启后在变更文件前创建 Shadow Git 检查点，支持随时回滚代码状态。 |
 | `reliability.promptInjection.enabled` | boolean | `true` | 开启后对外部网页与文件内容返回进行提示词注入风险扫描。 |
-| `reliability.promptInjection.mode` | enum: `"warn"` \| `"audit"` \| `"block"` \| `"off"` | `"block"` | 选择 warn 标记警告、audit 静默记账、block 直接拦截或 off 关闭。 |
+| `reliability.promptInjection.mode` | enum: `"warn"` \| `"quarantine"` \| `"audit"` \| `"block"` \| `"off"` | `"block"` | 选择 warn 标记警告、quarantine 隔离包裹、audit 静默记账、block 直接拦截或 off 关闭。 |
 | `reliability.promptInjection.minSeverity` | enum: `"low"` \| `"medium"` \| `"high"` | `"high"` | 调节注入检测触发的最低严重度门槛，避免低风险文本过多误报。 |
 
 ### `memory`
@@ -254,6 +254,10 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `compaction.keepRecentTokens` | integer (min 0) | `20000` | 压缩时完整保留近期交互消息的 Token 预算。 |
 | `compaction.midTurnEnabled` | boolean | `true` | 防止单轮连续大量读文件或终端输出导致中途直接溢窗。 |
 | `compaction.autoContinue` | boolean | `true` | 压缩完成后配合 Todos 任务图无缝自动继续执行。 |
+| `compaction.contextHygiene.spillByteLimit` | integer (min 4096, max 524288) | `32768` | 非结构化工具输出超过该字节数 (4096..524288) 后转储为磁盘日志并用头尾预览替换（检查类工具放宽 2x）。 |
+| `compaction.contextHygiene.spillLineLimit` | integer (min 50, max 5000) | `300` | 非结构化工具输出超过该行数 (50..5000) 后触发头尾预览与磁盘转储（检查类工具放宽 3x）。 |
+| `compaction.contextHygiene.headLines` | integer (min 10, max 500) | `60` | 工具输出触发溢写转储时，上下文内联预览保留的开头行数 (10..500，默认 60)。 |
+| `compaction.contextHygiene.tailLines` | integer (min 10, max 500) | `40` | 工具输出触发溢写转储时，上下文内联预览保留的末尾行数 (10..500，默认 40)。 |
 
 ### `protocols`
 
@@ -295,8 +299,9 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `sandbox.enabled` | boolean | `true` | Restart/reload required · 开启后通过操作系统/Worktree/容器/SSH 沙箱运行 bash 与 powershell 工具。 |
 | `sandbox.defaultTier` | enum: `"host"` \| `"worktree"` \| `"os-sandbox"` \| `"container"` \| `"ssh"` | `"os-sandbox"` | 指定命令执行的默认隔离级别；系统不支持时受 fallbackAllowed 约束。 |
 | `sandbox.fallbackAllowed` | boolean | `false` | 开启时若容器或内核沙箱不可用则回退可用层级；关闭则严格 Fail-Closed 拒绝执行。 |
-| `sandbox.network.policy` | enum: `"none"` \| `"loopback"` \| `"allowlist"` \| `"full"` | `"allowlist"` | 通过内置 HTTP/CONNECT 代理控制沙箱内进程可访问的外网范围。 |
-| `sandbox.network.allowedHosts` | array<string> | `["registry.npmjs.org","pypi.org","files.pythonhosted.org","gi...` | 配置沙箱网络代理放行的包源与代码托管域名。 |
+| `sandbox.network.policy` | enum: `"none"` \| `"loopback"` \| `"allowlist"` \| `"full"` | `"allowlist"` | 通过内置 HTTP/CONNECT 代理控制沙箱内进程可访问的外网范围；任何模式下均强制拦截私网/元数据 SSRF。 |
+| `sandbox.network.allowedHosts` | array<string> | `["registry.npmjs.org","registry.yarnpkg.com","pypi.org","file...` | 配置沙箱网络代理放行的包源与代码托管域名。 |
+| `sandbox.network.allowTunFakeIp` | string | `"dns"` | 控制在本地代理开启 TUN Fake-IP (198.18.0.0/15) 时的沙箱网络代理放行策略。 |
 | `sandbox.escalation.mode` | enum: `"prompt"` \| `"deny"` | `"prompt"` | 选择在沙箱拒绝访问时提示人工授权放行，或严格拒绝。 |
 | `sandbox.escalation.rememberApprovedHosts` | boolean | `true` | 在同会话后续调用中记住人工审批放行过的主机名。 |
 | `sandbox.windows.engine` | enum: `"auto"` \| `"restricted-token"` \| `"elevated-user"` \| `"fallback"` | `"auto"` | Restart/reload required · 仅在 Windows 宿主上生效，决定进程令牌与作业对象隔离方案。 |

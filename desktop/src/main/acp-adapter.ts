@@ -35,7 +35,8 @@ const VALID_MODES = new Set<PermissionMode>([
   "plan",
   "auto",
   "dontAsk",
-  "bypass"
+  "bypass",
+  "zen"
 ]);
 
 interface PendingJsonRpc {
@@ -897,6 +898,7 @@ export class AcpAdapter implements AgentBackend {
 
       if (
         this.permissionMode === "auto" ||
+        this.permissionMode === "zen" ||
         (this.permissionMode === "bypass" && this.isSandboxedFn())
       ) {
         const allowOpt =

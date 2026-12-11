@@ -425,6 +425,7 @@ export function handleExtensionUiDialogRequest(
   // A3: auto 模式下高风险 (risk === "high" / "blocked") 与提权请求 (isEscalation) 绝不自动批准，
   // 仅允许 auto 放行非提权的低/中风险请求，或真正隔离沙箱内的 bypass 模式放行。
   const allowAutoApprove =
+    mode === "zen" ||
     (mode === "bypass" && host.isSandboxed()) ||
     (mode === "auto" && !isEscalation && risk !== "high" && risk !== "blocked");
 

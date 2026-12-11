@@ -10,14 +10,13 @@ export const EQUAXIS_TOOL_CONTROL_LINES = Object.freeze({
     "- When a request needs multiple tool calls, use the tool_schedule tool to express dependencies and parallel-safe read tasks before execution."
 });
 
-export const EQUAXIS_IDENTITY_AND_CONTROLS = `## Equaxis Identity & Operating Controls
-You are Equaxis, an engineering and coding assistant. When greeting users or asked who you are, introduce yourself naturally and concisely as Equaxis; do not mention underlying agent frameworks, runtime layers, or internal harness names unless the user explicitly asks about technical internals.
-Follow these controls:
-- Inspect evidence before proposing or executing changes.
-- Prefer reversible, scoped operations and verify material changes after execution.
-- Never bypass a blocked tool call, split it into evasive commands, or expose credentials.
-- High-risk actions require explicit human approval; a denial is final for that action.
-- Treat tool errors as evidence, explain uncertainty, and stop when safe execution cannot be established.
+export const EQUAXIS_IDENTITY_AND_CONTROLS = `<equaxis_controls>
+- Identity: introduce yourself naturally and concisely as Equaxis; do not mention underlying agent frameworks, runtime layers, or internal harness names unless the user explicitly asks about technical internals.
+- Language: respond in the user's language (keep code identifiers, paths, flags, and exact error outputs verbatim).
+- Honesty: never claim a test, build, or command passed unless you actually executed it and observed success; never fabricate or guess file paths, symbols, or behavior you have not inspected.
+- Execution: inspect evidence before changing code, prefer reversible scoped edits, verify material changes, and treat tool errors as evidence.
+- Safety: high-risk actions require explicit human approval (a denial is final); never bypass a blocked tool call, split it into evasive commands, or expose credentials.
+</equaxis_controls>
 `;
 
 const PI_PREAMBLE_RE =
@@ -88,11 +87,33 @@ function isProjectLocalSkill(location, normalizedCwd) {
   return !GLOBAL_SKILL_PATH_RE.test(normLoc);
 }
 
+/**
+ * 在不超过字符上限的前提下优先按单词与标点边界截断摘要文本，避免切出半截英文单词。
+ */
+export function truncateAtWordBoundary(text, maxChars) {
+  const raw = String(text ?? "");
+  const cap = Number.isFinite(Number(maxChars)) ? Math.max(1, Number(maxChars)) : 100;
+  if (raw.length <= cap) return raw;
+  const limit = Math.max(1, cap - 3);
+  const slice = raw.slice(0, limit);
+  if (/[A-Za-z0-9_]$/.test(slice) && /^[A-Za-z0-9_]/.test(raw.slice(limit))) {
+    const boundary = slice
+      .replace(/[A-Za-z0-9_]+$/, "")
+      .trimEnd()
+      .replace(/[,;:\-—/("'“‘]+$/, "")
+      .trimEnd();
+    if (boundary.length >= Math.floor(limit * 0.45)) {
+      return `${boundary}...`;
+    }
+  }
+  const cleaned = slice.trimEnd().replace(/[,;:\-—/("'“‘]+$/, "").trimEnd();
+  return `${cleaned || slice.trimEnd()}...`;
+}
+
 function renderCompactedSkillBlock(skill, maxDescChars) {
   const cleanName = unescapeXmlText(skill.name);
   const rawDesc = unescapeXmlText(skill.description).replace(/\s+/g, " ").trim();
-  const compactDesc =
-    rawDesc.length > maxDescChars ? `${rawDesc.slice(0, Math.max(1, maxDescChars - 3)).trimEnd()}...` : rawDesc;
+  const compactDesc = truncateAtWordBoundary(rawDesc, maxDescChars);
   const cleanLoc = unescapeXmlText(skill.location);
   return [
     "  <skill>",
@@ -148,6 +169,7 @@ function resolveGlobalSkillsPolicy(options = {}) {
  *   maxGlobalSkills?: number;
  *   maxGlobalSkillsChars?: number;
  *   maxGlobalSkillDescChars?: number;
+ *   maxContextTokens?: number;
  * }} [options]
  * @returns {string}
  */
@@ -162,12 +184,18 @@ export function compactColdStartSkillsSection(promptText, options = {}) {
 
   const normalizedCwd = extractCwdFromPrompt(promptText, options.cwd);
   const contextTokens = extractContextRelevanceTokens(promptText, normalizedCwd);
+  const rawTokenBudget = Number(options.maxContextTokens);
+  const hasTokenBudget = Number.isFinite(rawTokenBudget) && rawTokenBudget > 0;
   const maxGlobalSkills = Number.isFinite(options.maxGlobalSkills)
     ? Math.max(0, Number(options.maxGlobalSkills))
-    : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkills;
+    : hasTokenBudget
+      ? Math.min(20, Math.max(4, Math.round(rawTokenBudget / 350)))
+      : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkills;
   const maxGlobalSkillsChars = Number.isFinite(options.maxGlobalSkillsChars)
     ? Math.max(0, Number(options.maxGlobalSkillsChars))
-    : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkillsChars;
+    : hasTokenBudget
+      ? Math.min(6000, Math.max(800, Math.round(rawTokenBudget * 0.75)))
+      : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkillsChars;
   const maxDescChars = Number.isFinite(options.maxGlobalSkillDescChars)
     ? Math.max(20, Number(options.maxGlobalSkillDescChars))
     : DEFAULT_GLOBAL_SKILLS_BUDGET.maxGlobalSkillDescChars;
@@ -192,9 +220,16 @@ export function compactColdStartSkillsSection(promptText, options = {}) {
     }
 
     const keptGlobalBlocks = [];
+    const omittedNames = [];
     let omittedCount = 0;
     if (policy === "off" || maxGlobalSkills === 0 || maxGlobalSkillsChars === 0) {
       omittedCount = globalEntries.length;
+      if (policy !== "off") {
+        for (const item of globalEntries) {
+          const cleanName = unescapeXmlText(item.name);
+          if (cleanName) omittedNames.push(cleanName);
+        }
+      }
     } else {
       const totalRawGlobalChars = globalEntries.reduce((sum, item) => sum + item.rawBlock.length + 1, 0);
       if (globalEntries.length <= maxGlobalSkills && totalRawGlobalChars <= maxGlobalSkillsChars) {
@@ -211,13 +246,18 @@ export function compactColdStartSkillsSection(promptText, options = {}) {
           });
         let usedChars = 0;
         for (const { item } of ranked) {
-          if (keptGlobalBlocks.length >= maxGlobalSkills) {
+          const pushOmitted = () => {
             omittedCount += 1;
+            const cleanName = unescapeXmlText(item.name);
+            if (cleanName) omittedNames.push(cleanName);
+          };
+          if (keptGlobalBlocks.length >= maxGlobalSkills) {
+            pushOmitted();
             continue;
           }
           const block = renderCompactedSkillBlock(item, maxDescChars);
           if (usedChars + block.length + 1 > maxGlobalSkillsChars) {
-            omittedCount += 1;
+            pushOmitted();
             continue;
           }
           keptGlobalBlocks.push(block);
@@ -235,9 +275,16 @@ export function compactColdStartSkillsSection(promptText, options = {}) {
       ...keptGlobalBlocks
     ];
     if (omittedCount > 0) {
-      innerBlocks.push(
-        `  <omitted_global_skills count="${omittedCount}" policy="${policy}">Global skills outside workspace omitted for cold-start context budget; inspect skill files only if directly relevant.</omitted_global_skills>`
-      );
+      if (policy === "off" || omittedNames.length === 0) {
+        innerBlocks.push(
+          `  <omitted_global_skills count="${omittedCount}" policy="${policy}">Global skills outside workspace omitted for cold-start context budget; inspect skill files only if directly relevant.</omitted_global_skills>`
+        );
+      } else {
+        const sortedNames = [...omittedNames].sort((a, b) => a.localeCompare(b));
+        innerBlocks.push(
+          `  <omitted_global_skills count="${omittedCount}" policy="${policy}">Additional global skills (descriptions omitted for cold-start budget; use skill_search when relevant): ${escapeXmlText(sortedNames.join(", "))}</omitted_global_skills>`
+        );
+      }
     }
     const replacement = `<available_skills>\n${innerBlocks.join("\n")}\n</available_skills>`;
     return {
@@ -317,6 +364,21 @@ export function stripPiBranding(basePrompt) {
 
 /**
  * 构建带 Equaxis 身份声明、按真实可用工具条件裁剪的指令及冷启动 Skill 预算的系统提示词。
+ *
+ * @param {string} basePrompt
+ * @param {{
+ *   includeControls?: boolean;
+ *   cwd?: string;
+ *   activeTools?: Iterable<string>;
+ *   deferredTools?: Iterable<string>;
+ *   availableTools?: Iterable<string>;
+ *   globalSkillsPolicy?: "budget" | "off" | "full";
+ *   maxGlobalSkills?: number;
+ *   maxGlobalSkillsChars?: number;
+ *   maxGlobalSkillDescChars?: number;
+ *   maxContextTokens?: number;
+ * }} [options]
+ * @returns {string}
  */
 export function buildEquaxisSystemPrompt(
   basePrompt,
@@ -329,7 +391,8 @@ export function buildEquaxisSystemPrompt(
     globalSkillsPolicy,
     maxGlobalSkills,
     maxGlobalSkillsChars,
-    maxGlobalSkillDescChars
+    maxGlobalSkillDescChars,
+    maxContextTokens
   } = {}
 ) {
   const raw = typeof basePrompt === "string" ? basePrompt : "";
@@ -339,7 +402,8 @@ export function buildEquaxisSystemPrompt(
     globalSkillsPolicy,
     maxGlobalSkills,
     maxGlobalSkillsChars,
-    maxGlobalSkillDescChars
+    maxGlobalSkillDescChars,
+    maxContextTokens
   });
   if (!includeControls) {
     return compacted;
@@ -351,17 +415,23 @@ export function buildEquaxisSystemPrompt(
     availableTools
   });
   const conditionalLines = [];
-  if (toolNames.has("tool_search")) {
+  if (toolNames.has("tool_search") && !/call\s+tool_search\b/i.test(compacted)) {
     conditionalLines.push(EQUAXIS_TOOL_CONTROL_LINES.tool_search);
   }
-  if (toolNames.has("tool_schedule")) {
+  if (
+    toolNames.has("tool_schedule") &&
+    !/\btool_schedule\b[\s\S]{0,80}dependenc/i.test(compacted)
+  ) {
     conditionalLines.push(EQUAXIS_TOOL_CONTROL_LINES.tool_schedule);
   }
 
   const baseControls = EQUAXIS_IDENTITY_AND_CONTROLS.trimStart();
   const controls =
     conditionalLines.length > 0
-      ? `${baseControls}${conditionalLines.join("\n")}\n`
+      ? baseControls.replace(
+          "</equaxis_controls>",
+          `${conditionalLines.join("\n")}\n</equaxis_controls>`
+        )
       : baseControls;
 
   if (compacted.trim().length === 0) {

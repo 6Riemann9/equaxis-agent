@@ -8,7 +8,7 @@ import {
   validateSandboxSpec
 } from "#protocol/sandbox-spec";
 import { analyzeEscalationFromResult, classifySandboxDenial, isProtectedTarget } from "./denial-classifier.mjs";
-import { buildProxyEnv, createNetworkFilterProxy } from "./network-proxy.mjs";
+import { buildProxyEnv, createNetworkFilterProxy, normalizeTunFakeIpMode } from "./network-proxy.mjs";
 import {
   buildContainerInvocation,
   buildLinuxBwrapInvocation,
@@ -148,11 +148,11 @@ function buildAbortedSandboxResult(spec, effectiveTier = spec.tier, extra = {}) 
 
 function buildHostFallbackEnv(baseEnv, spec, proxyPort) {
   const env = buildSanitizedEnv(baseEnv, spec.envPolicy);
-  if (proxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
+  if (proxyPort && (spec.network === "allowlist" || spec.network === "loopback" || spec.network === "full")) {
     Object.assign(
       env,
       buildProxyEnv(`http://127.0.0.1:${proxyPort}`, {
-        allowLoopback: spec.network === "loopback"
+        allowLoopback: spec.network === "loopback" || spec.network === "full"
       })
     );
   }
@@ -434,26 +434,23 @@ export async function executeInSandbox(
     return buildAbortedSandboxResult(spec);
   }
 
-  // 按需创建临时本地代理（当外部未传入会话代理且处于 allowlist 隔离策略时）
+  // 按需创建临时本地代理（allowlist / loopback / full 下统一保底拦截私网/元数据 SSRF）
   let ownedProxy = null;
   let activeProxy = proxy;
   if (
     !activeProxy &&
     enableNetworkProxy &&
-    spec.network === "allowlist" &&
+    (spec.network === "allowlist" || spec.network === "loopback" || spec.network === "full") &&
     spec.tier !== "ssh"
   ) {
     const resolvedFakeIpOption =
       allowTunFakeIp !== undefined
-        ? allowTunFakeIp
-        : baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP === "1"
-          ? true
-          : baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP === "dns"
-            ? "dns"
-            : false;
+        ? normalizeTunFakeIpMode(allowTunFakeIp)
+        : normalizeTunFakeIpMode(baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP);
     ownedProxy = createNetworkFilterProxy({
       policy: spec.network,
       allowedHosts: spec.allowedHosts,
+      allowLoopback: spec.network === "loopback" || spec.network === "full",
       allowTunFakeIp: resolvedFakeIpOption
     });
     await ownedProxy.start();

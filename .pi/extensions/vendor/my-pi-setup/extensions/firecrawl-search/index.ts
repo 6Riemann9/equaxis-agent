@@ -17,23 +17,23 @@ import { Firecrawl, type CrawlJob, type CrawlOptions } from "firecrawl";
 import { Type } from "typebox";
 import {
   CRAWL_PARAMETER_DESCRIPTIONS,
-  CRAWL_PROMPT_GUIDELINES,
-  CRAWL_PROMPT_SNIPPET,
   CRAWL_TOOL_DESCRIPTION,
   SCRAPE_PARAMETER_DESCRIPTIONS,
-  SCRAPE_PROMPT_GUIDELINES,
-  SCRAPE_PROMPT_SNIPPET,
   SCRAPE_TOOL_DESCRIPTION,
   SEARCH_PARAMETER_DESCRIPTIONS,
-  SEARCH_PROMPT_GUIDELINES,
-  SEARCH_PROMPT_SNIPPET,
   SEARCH_TOOL_DESCRIPTION,
 } from "./prompt.ts";
 
-function readEnvValue(name: string) {
-  if (process.env[name]) return process.env[name];
+export interface FirecrawlToolsOptions {
+  env?: Record<string, string | undefined>;
+  envFilePath?: string;
+}
 
-  const envPath = join(homedir(), ".pi", "agent", ".env");
+function readEnvValue(name: string, options: FirecrawlToolsOptions = {}) {
+  const envMap = options.env ?? process.env;
+  if (envMap[name]) return envMap[name];
+
+  const envPath = options.envFilePath ?? join(homedir(), ".pi", "agent", ".env");
   let envText = "";
 
   try {
@@ -63,6 +63,10 @@ function readEnvValue(name: string) {
   }
 
   return undefined;
+}
+
+export function hasFirecrawlApiKey(options: FirecrawlToolsOptions = {}): boolean {
+  return Boolean(readEnvValue("FIRECRAWL_API_KEY", options)?.trim());
 }
 
 class MissingApiKeyError extends Data.TaggedError("MissingApiKeyError")<{
@@ -231,14 +235,16 @@ async function runFirecrawl<T>(
   throw operationError(operation, Cause.squash(exit.cause));
 }
 
-export default function firecrawlTools(pi: ExtensionAPI) {
+export default function firecrawlTools(pi: ExtensionAPI, options: FirecrawlToolsOptions = {}) {
+  if (!hasFirecrawlApiKey(options)) {
+    return;
+  }
+
   pi.registerTool({
     name: "search",
     label: "Search Web",
     defaultActive: false,
-    description: SEARCH_TOOL_DESCRIPTION,
-    promptSnippet: SEARCH_PROMPT_SNIPPET,
-    promptGuidelines: SEARCH_PROMPT_GUIDELINES,
+    description: `${SEARCH_TOOL_DESCRIPTION} Follow with scrape for one full page or crawl for multiple related pages.`,
     parameters: Type.Object({
       query: Type.String({
         description: SEARCH_PARAMETER_DESCRIPTIONS.query,
@@ -282,9 +288,7 @@ export default function firecrawlTools(pi: ExtensionAPI) {
     name: "crawl",
     label: "Crawl Website",
     defaultActive: false,
-    description: CRAWL_TOOL_DESCRIPTION,
-    promptSnippet: CRAWL_PROMPT_SNIPPET,
-    promptGuidelines: CRAWL_PROMPT_GUIDELINES,
+    description: `${CRAWL_TOOL_DESCRIPTION} Prefer scrape when only one known URL is needed; keep limits small to save credits.`,
     parameters: Type.Object({
       url: Type.String({ description: CRAWL_PARAMETER_DESCRIPTIONS.url }),
       limit: Type.Optional(
@@ -364,9 +368,7 @@ export default function firecrawlTools(pi: ExtensionAPI) {
     name: "scrape",
     label: "Scrape Page",
     defaultActive: false,
-    description: SCRAPE_TOOL_DESCRIPTION,
-    promptSnippet: SCRAPE_PROMPT_SNIPPET,
-    promptGuidelines: SCRAPE_PROMPT_GUIDELINES,
+    description: `${SCRAPE_TOOL_DESCRIPTION} Prefer scrape over bash/raw HTTP for single public URLs; use crawl for multiple pages.`,
     parameters: Type.Object({
       url: Type.String({ description: SCRAPE_PARAMETER_DESCRIPTIONS.url }),
       onlyMainContent: Type.Optional(

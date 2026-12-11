@@ -280,7 +280,7 @@ function createStoreMockHarness(initial = {}) {
       allSessions = allSessions.filter((s) => !sessionIds.includes(s.id));
       return { ok: true, deletedIds: sessionIds, errors: [] };
     },
-    sessionMetaList: async () => ({}),
+    sessionMetaList: async () => initial.sessionMeta ?? {},
     sessionMetaUpdate: async ({ sessionId, patch }) => ({ [sessionId]: patch }),
     switchWorkspace: async ({ cwd }) => {
       calls.switchWorkspace.push(cwd);
@@ -1073,6 +1073,237 @@ test("g) 默认权限模式：启动/切换工作区/切换历史会话/项目�
     assert.equal(store2.getState().permissionMode, "default", "切到未配置默认权限的 proj-b 时应回落全局 default");
     await store2.getState().switchWorkspace("D:\\work\\proj-a");
     assert.equal(store2.getState().permissionMode, "auto", "切回 proj-a 并自动选中历史会话时应恢复 auto");
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
+test("方案A: 持久化上次工作区、顶部模式与活跃会话并在重启 initDesktop 时精准恢复与安全降级", async () => {
+  const { useDesktopStore: storeMod, normalizeClientPath } = await loadStoreModule();
+  assert.ok(storeMod);
+  assert.equal(typeof normalizeClientPath, "function");
+
+  const importFreshStore = async (tag) => {
+    const taggedPath = path.join(cacheDir, `store-bundle-last-${tag}.mjs`);
+    fs.copyFileSync(storeOutfile, taggedPath);
+    return await import(pathToFileURL(taggedPath).href);
+  };
+
+  const storageMap = new Map();
+  const mockLocalStorage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => {
+      storageMap.set(k, String(v));
+    },
+    removeItem: (k) => {
+      storageMap.delete(k);
+    },
+    clear: () => {
+      storageMap.clear();
+    }
+  };
+
+  const sA1 = makeSessionInfo("sess-a-1", "D:\\work\\proj-a", { updatedAt: "2026-12-08T10:00:00Z" });
+  const sB1 = makeSessionInfo("sess-b-1", "D:\\work\\proj-b", { updatedAt: "2026-12-09T12:00:00Z" });
+  const sB2 = makeSessionInfo("sess-b-2", "D:\\work\\proj-b", { updatedAt: "2026-12-07T08:00:00Z" });
+  const sChat1 = makeSessionInfo("sess-chat-1", "C:\\Users\\demo\\.equaxis\\scratch-sessions", {
+    updatedAt: "2026-12-09T13:00:00Z"
+  });
+
+  const registeredProjects = [
+    { id: "pa", name: "proj-a", path: "D:\\work\\proj-a", exists: true, pinned: false, addedAt: 1, lastOpenedAt: 10 },
+    { id: "pb", name: "proj-b", path: "D:\\work\\proj-b", exists: true, pinned: false, addedAt: 2, lastOpenedAt: 20 },
+    { id: "pg", name: "proj-gone", path: "D:\\work\\proj-gone", exists: false, pinned: false, addedAt: 3, lastOpenedAt: 30 }
+  ];
+
+  const prevWin = globalThis.window;
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = mockLocalStorage;
+
+  try {
+    // 1. 首次启动在 proj-a，切换至 proj-b 并选中 sB2
+    const h1 = createStoreMockHarness({
+      defaultCwd: "D:\\work\\proj-a",
+      allSessions: [sA1, sB1, sB2, sChat1],
+      registeredProjects,
+      recentWorkspaces: ["D:\\work\\proj-b", "D:\\work\\proj-a"],
+      sessionMeta: { [sChat1.id]: { mode: "chat" } }
+    });
+    globalThis.window = {
+      equaxis: h1.api,
+      location: { search: "" },
+      addEventListener: () => {},
+      matchMedia: () => ({ addEventListener: () => {} })
+    };
+    const { useDesktopStore: store1 } = await importFreshStore("save");
+    await store1.getState().initDesktop();
+    await store1.getState().switchWorkspace("D:\\work\\proj-b");
+    await store1.getState().selectSession(sB2);
+    assert.equal(store1.getState().cwd, "D:\\work\\proj-b");
+    assert.equal(store1.getState().activeSessionId, sB2.id);
+
+    // 2. 带 ?project= 的 scoped 子窗口不应覆盖主窗口持久化，也不应用主窗口记忆
+    const { useDesktopStore: scopedStore } = await importFreshStore("scoped");
+    globalThis.window = {
+      equaxis: h1.api,
+      location: { search: "?project=D%3A%5Cwork%5Cproj-a" },
+      addEventListener: () => {},
+      matchMedia: () => ({ addEventListener: () => {} })
+    };
+    await scopedStore.getState().initDesktop();
+    assert.equal(scopedStore.getState().cwd, "D:\\work\\proj-a");
+    assert.equal(scopedStore.getState().activeSessionId, sA1.id);
+
+    // 3. 普通主窗口重启（即使 backend bootstrap.defaultCwd 返回 proj-a）自动恢复至 proj-b + sB2
+    const h2 = createStoreMockHarness({
+      defaultCwd: "D:\\work\\proj-a",
+      allSessions: [sA1, sB1, sB2, sChat1],
+      registeredProjects,
+      recentWorkspaces: ["D:\\work\\proj-a", "D:\\work\\proj-b"],
+      sessionMeta: { [sChat1.id]: { mode: "chat" } }
+    });
+    globalThis.window = {
+      equaxis: h2.api,
+      location: { search: "" },
+      addEventListener: () => {},
+      matchMedia: () => ({ addEventListener: () => {} })
+    };
+    const { useDesktopStore: store2 } = await importFreshStore("resume-code");
+    await store2.getState().initDesktop();
+    assert.equal(store2.getState().cwd, "D:\\work\\proj-b");
+    assert.equal(store2.getState().topMode, "code");
+    assert.equal(store2.getState().activeSessionId, sB2.id);
+    assert.ok(h2.calls.switchWorkspace.includes("D:\\work\\proj-b"));
+
+    // 4. 切换至 chat 模式并激活 sChat1，重启后恢复 topMode="chat"、cwd 与 sChat1
+    store2.getState().setTopMode("chat");
+    await store2.getState().selectSession(sChat1, { keepWorkspace: true });
+    assert.equal(store2.getState().topMode, "chat");
+    assert.equal(store2.getState().activeSessionId, sChat1.id);
+
+    const { useDesktopStore: store3 } = await importFreshStore("resume-chat");
+    await store3.getState().initDesktop();
+    assert.equal(store3.getState().topMode, "chat");
+    assert.equal(store3.getState().cwd, "D:\\work\\proj-b");
+    assert.equal(store3.getState().activeSessionId, sChat1.id);
+
+    // 5. 若记忆的目录已失效(proj-gone)且记忆会话被移除，安全降级回 defaultCwd 与该目录现存首条会话
+    storageMap.set(
+      "equaxis.desktop.lastSessionState.v1",
+      JSON.stringify({
+        cwd: "D:\\work\\proj-gone",
+        topMode: "code",
+        activeSessionId: "deleted-id",
+        lastActiveSessionByMode: { chat: null, code: "deleted-id" }
+      })
+    );
+    const hFallback = createStoreMockHarness({
+      defaultCwd: "D:\\work\\proj-a",
+      allSessions: [sA1, sB1],
+      registeredProjects,
+      recentWorkspaces: ["D:\\work\\proj-a", "D:\\work\\proj-b"]
+    });
+    globalThis.window = {
+      equaxis: hFallback.api,
+      location: { search: "" },
+      addEventListener: () => {},
+      matchMedia: () => ({ addEventListener: () => {} })
+    };
+    const { useDesktopStore: store4 } = await importFreshStore("fallback");
+    await store4.getState().initDesktop();
+    assert.equal(store4.getState().cwd, "D:\\work\\proj-a");
+    assert.equal(store4.getState().activeSessionId, sA1.id);
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test("Zen 权限护栏：重启/无运行期显式设定时不静默延续会话残留 zen，当期显式或默认设为 zen 时保留", async () => {
+  const { useDesktopStore } = await loadStoreModule();
+  assert.ok(useDesktopStore);
+
+  const importFreshStore = async (tag) => {
+    const taggedPath = path.join(cacheDir, `store-bundle-zen-guard-${tag}.mjs`);
+    fs.copyFileSync(storeOutfile, taggedPath);
+    return await import(pathToFileURL(taggedPath).href);
+  };
+
+  const sZenHistory = makeSessionInfo("sess-zen-old", "D:\\work\\proj-a", {
+    updatedAt: "2026-12-10T10:00:00Z",
+    permissionMode: "zen"
+  });
+  const sNormal = makeSessionInfo("sess-normal", "D:\\work\\proj-a", {
+    updatedAt: "2026-12-10T09:00:00Z",
+    permissionMode: "default"
+  });
+
+  const makeMockWin = (api) => ({
+    equaxis: api,
+    location: { search: "" },
+    addEventListener: () => {},
+    matchMedia: () => ({ addEventListener: () => {} })
+  });
+
+  const prevWin = globalThis.window;
+  try {
+    // 1) 重启恢复时旧会话带有 permissionMode="zen"，但全局/项目默认不是 zen -> 回落到 default（不得静默继承 zen）
+    const hRestart = createStoreMockHarness({
+      defaultCwd: "D:\\work\\proj-a",
+      allSessions: [sZenHistory, sNormal],
+      sessionsReadImpl: async ({ sessionPath }) => {
+        const target = [sZenHistory, sNormal].find((s) => s.path === sessionPath);
+        return { session: { ...target }, messages: [] };
+      }
+    });
+    globalThis.window = makeMockWin(hRestart.api);
+    const { useDesktopStore: restartedStore } = await importFreshStore("no-sticky-zen");
+    await restartedStore.getState().initDesktop();
+    assert.equal(restartedStore.getState().permissionMode, "default");
+    assert.equal(hRestart.calls.sessionsRead[0]?.permissionMode, "default");
+
+    // 2) 同一运行期内用户显式对会话开启 zen -> 切走再切回同一会话应保持 zen
+    await restartedStore.getState().selectSession(sNormal);
+    await restartedStore.getState().setPermissionMode("zen");
+    assert.equal(restartedStore.getState().permissionMode, "zen");
+    await restartedStore.getState().selectSession(sZenHistory);
+    assert.equal(restartedStore.getState().permissionMode, "default");
+    await restartedStore.getState().selectSession(sNormal);
+    assert.equal(restartedStore.getState().permissionMode, "zen");
+
+    // 3) 全局或项目显式配置 defaultPermissionMode="zen" -> 启动恢复保持 zen
+    const hExplicitDefault = createStoreMockHarness({
+      defaultCwd: "D:\\work\\proj-a",
+      allSessions: [sZenHistory, sNormal],
+      projectConfigs: {
+        "D:\\work\\proj-a": {
+          projectPath: "D:\\work\\proj-a",
+          exists: true,
+          equaxisConfigPath: "",
+          piSettingsPath: "",
+          hasEquaxisConfig: true,
+          hasPiSettings: true,
+          instructions: "",
+          defaultProvider: "",
+          defaultModel: "",
+          defaultPermissionMode: "zen",
+          runtimeProfile: "full",
+          reliabilityMode: "enforce",
+          worktreeEnabled: true,
+          worktreeLocation: "project-local",
+          env: [],
+          availableModels: []
+        }
+      },
+      sessionsReadImpl: async ({ sessionPath }) => {
+        const target = [sZenHistory, sNormal].find((s) => s.path === sessionPath);
+        return { session: { ...target }, messages: [] };
+      }
+    });
+    globalThis.window = makeMockWin(hExplicitDefault.api);
+    const { useDesktopStore: explicitDefaultStore } = await importFreshStore("explicit-default-zen");
+    await explicitDefaultStore.getState().initDesktop();
+    assert.equal(explicitDefaultStore.getState().permissionMode, "zen");
   } finally {
     globalThis.window = prevWin;
   }

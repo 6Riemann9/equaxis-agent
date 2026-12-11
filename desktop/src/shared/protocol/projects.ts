@@ -24,6 +24,8 @@ export interface RegisteredProjectItem {
 }
 
 export type ExternalEditPolicy = "prompt" | "auto" | "deny";
+export type SandboxNetworkPolicy = "full" | "allowlist" | "loopback" | "none";
+export type SandboxTunFakeIpPolicy = "dns" | "off" | "all";
 
 export interface ProjectEnvEntry {
   key: string;
@@ -48,6 +50,10 @@ export interface ProjectConfigData {
   reliabilityMode: ReliabilityMode;
   externalEditPolicy?: ExternalEditPolicy;
   externalEditRoots?: string[];
+  sandboxNetworkPolicy?: SandboxNetworkPolicy;
+  sandboxNetworkAllowedHosts?: string[];
+  sandboxNetworkAllowTunFakeIp?: SandboxTunFakeIpPolicy;
+  workspaceTrusted?: boolean;
   worktreeEnabled: boolean;
   worktreeLocation: WorktreeLocationMode;
   env: ProjectEnvEntry[];
@@ -64,6 +70,9 @@ export interface ProjectConfigPatch {
   reliabilityMode?: ReliabilityMode;
   externalEditPolicy?: ExternalEditPolicy;
   externalEditRoots?: string[];
+  sandboxNetworkPolicy?: SandboxNetworkPolicy;
+  sandboxNetworkAllowedHosts?: string[];
+  sandboxNetworkAllowTunFakeIp?: SandboxTunFakeIpPolicy;
   worktreeEnabled?: boolean;
   worktreeLocation?: WorktreeLocationMode;
   env?: ProjectEnvEntry[];

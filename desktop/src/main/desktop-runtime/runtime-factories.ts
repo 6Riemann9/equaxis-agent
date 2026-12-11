@@ -24,7 +24,14 @@ import type { NativeClient } from "../native-client.js";
 import type { NotificationDispatchDeps } from "../notifications-service.js";
 import { resolveDesktopRoot, resolveRepoRoot } from "../paths.js";
 import { PrService } from "../pr-service.js";
-import { defaultProjectsFilePath, defaultScratchSessionsDir } from "../projects-service.js";
+import {
+  defaultProjectsFilePath,
+  defaultScratchSessionsDir,
+  isExistingDirectory,
+  isInternalWorktreePath,
+  isRootFilesystemPath,
+  readProjectRegistry
+} from "../projects-service.js";
 import { defaultScheduleRunsPath } from "../schedule-history.js";
 import {
   captureGitWorktreePatch,
@@ -59,15 +66,39 @@ export interface ResolvedRuntimePaths {
   teleportStateDir?: string;
 }
 
+function resolveLastOpenedProjectCwd(projectsFile: string): string | null {
+  try {
+    const saved = readProjectRegistry(projectsFile);
+    let bestPath: string | null = null;
+    let bestTs = -1;
+    for (const item of saved) {
+      const raw = typeof item?.path === "string" ? item.path.trim() : "";
+      if (
+        !raw ||
+        isRootFilesystemPath(raw) ||
+        isInternalWorktreePath(raw) ||
+        !isExistingDirectory(raw)
+      ) {
+        continue;
+      }
+      const ts =
+        typeof item.lastOpenedAt === "number" && Number.isFinite(item.lastOpenedAt)
+          ? item.lastOpenedAt
+          : 0;
+      if (bestPath === null || ts > bestTs) {
+        bestPath = path.resolve(raw);
+        bestTs = ts;
+      }
+    }
+    return bestPath;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveRuntimePaths(options: DesktopRuntimeOptions): ResolvedRuntimePaths {
   const desktopRoot = options.desktopRoot ?? resolveDesktopRoot();
   const repoRoot = options.repoRoot ?? resolveRepoRoot();
-  const defaultCwd = path.resolve(
-    options.defaultCwd ??
-      process.env.EQUAXIS_DESKTOP_CWD?.trim() ??
-      process.env.EQUAXIS_PROJECT_ROOT?.trim() ??
-      repoRoot
-  );
   const customStateAnchor =
     options.uiStateFile ??
     options.settingsFile ??
@@ -77,6 +108,18 @@ export function resolveRuntimePaths(options: DesktopRuntimeOptions): ResolvedRun
     options.mcpServersFile ??
     options.scheduleRunsFile;
   const customStateRoot = customStateAnchor ? path.dirname(path.resolve(customStateAnchor)) : null;
+  const projectsFile =
+    options.projectsFile ??
+    (customStateRoot
+      ? path.join(customStateRoot, "desktop-projects.json")
+      : defaultProjectsFilePath());
+  const explicitDefaultCwd =
+    options.defaultCwd ??
+    process.env.EQUAXIS_DESKTOP_CWD?.trim() ??
+    process.env.EQUAXIS_PROJECT_ROOT?.trim();
+  const defaultCwd = path.resolve(
+    explicitDefaultCwd || resolveLastOpenedProjectCwd(projectsFile) || repoRoot
+  );
 
   return {
     desktopRoot,
@@ -97,11 +140,7 @@ export function resolveRuntimePaths(options: DesktopRuntimeOptions): ResolvedRun
       (customStateRoot
         ? path.join(customStateRoot, "desktop-schedule-runs.json")
         : defaultScheduleRunsPath()),
-    projectsFile:
-      options.projectsFile ??
-      (customStateRoot
-        ? path.join(customStateRoot, "desktop-projects.json")
-        : defaultProjectsFilePath()),
+    projectsFile,
     scratchSessionsDir: path.resolve(
       options.scratchSessionsDir ??
         (customStateRoot

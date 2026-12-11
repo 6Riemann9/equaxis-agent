@@ -28,7 +28,10 @@ export function normalizePermissionMode(rawMode, fallback, isSandboxed) {
   if (rawMode === undefined || rawMode === null || rawMode === "") return fallback;
   const mode = String(rawMode).trim();
   if (!VALID_PERMISSION_MODES.has(mode)) {
-    throw createHubError(`Invalid permissionMode "${mode}"`, "EINVAL", { statusCode: 400 });
+    throw createHubError(`Invalid permissionMode "${mode}"`, "EINVAL", {
+      statusCode: 400,
+      publicMessage: `Invalid permissionMode "${mode}"`
+    });
   }
   if (mode === "bypass" && !isSandboxed()) {
     throw createHubError(

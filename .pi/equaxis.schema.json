@@ -15,7 +15,20 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "home": { "type": "string" }
+        "home": { "type": "string" },
+        "instructions": { "type": "string" },
+        "defaultPermissionMode": {
+          "type": "string",
+          "enum": ["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass", "zen"]
+        },
+        "worktreeLocation": {
+          "type": "string",
+          "enum": ["project-local", "global-root"]
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
       }
     },
     "providers": {
@@ -417,6 +430,7 @@
               "type": "string",
               "enum": [
                 "warn",
+                "quarantine",
                 "audit",
                 "block",
                 "off"
@@ -958,7 +972,17 @@
         "reserveTokens": { "type": "integer", "minimum": 0 },
         "keepRecentTokens": { "type": "integer", "minimum": 0 },
         "midTurnEnabled": { "type": "boolean" },
-        "autoContinue": { "type": "boolean" }
+        "autoContinue": { "type": "boolean" },
+        "contextHygiene": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "spillByteLimit": { "type": "integer", "minimum": 4096, "maximum": 524288 },
+            "spillLineLimit": { "type": "integer", "minimum": 50, "maximum": 5000 },
+            "headLines": { "type": "integer", "minimum": 10, "maximum": 500 },
+            "tailLines": { "type": "integer", "minimum": 10, "maximum": 500 }
+          }
+        }
       }
     },
     "protocols": {

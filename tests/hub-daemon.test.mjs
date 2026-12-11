@@ -332,6 +332,8 @@ test("token enforces 0o600 permissions, never leaks to logs/state, and rejects i
   assert.equal(healthRes.json.ok, true);
   assert.equal(healthRes.json.status, "running");
   assert.equal(healthRes.json.detachedSessionCount, 1);
+  assert.ok(Array.isArray(healthRes.json.supportedPermissionModes));
+  assert.equal(healthRes.json.supportedPermissionModes.includes("zen"), true);
   assert.equal("detachedSessions" in healthRes.json, false);
   assert.equal("activeClients" in healthRes.json, false);
   assert.equal(healthRes.text.includes(token), false);

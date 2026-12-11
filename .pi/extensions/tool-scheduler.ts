@@ -28,12 +28,8 @@ export default function toolSchedulerExtension(pi: ExtensionAPI, options: ToolSc
     name: "tool_schedule",
     label: "Tool Schedule",
     defaultActive: false,
-    description: "Build a safe execution schedule for multiple tool tasks with dependencies and concurrency limits.",
-    promptSnippet: "Plan dependent and parallel tool calls before executing a multi-step workflow",
-    promptGuidelines: [
-      "Use tool_schedule when a request requires two or more tool calls.",
-      "Read-only independent tasks may run in parallel; writes and high-risk tasks are scheduled alone."
-    ],
+    description:
+      "Build a safe execution schedule when a request needs two or more tool calls with dependencies and concurrency limits (read-only independent tasks run in parallel; writes and high-risk tasks run sequentially).",
     parameters: Type.Object({
       tasks: Type.Array(TASK, { minItems: 1, maxItems: 50 }),
       maxConcurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: 8, default: 4 }))

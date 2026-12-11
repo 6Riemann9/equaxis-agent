@@ -558,7 +558,7 @@ test("6 档权限策略端到端联动（reliability-harness + 策略规则 + �
   assert.ok(telemetryEvents.some((ev) => ev.event === "tool_blocked"));
 
   // 验证 protocol 枚举完整性
-  assert.equal(PERMISSION_MODES.length, 6);
+  assert.equal(PERMISSION_MODES.length, 7);
   assert.equal(
     evaluateDesktopPermissionMode({
       mode: "auto",

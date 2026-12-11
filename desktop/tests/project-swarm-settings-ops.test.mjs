@@ -83,6 +83,8 @@ async function loadModules() {
             contents: [
               'export * from "./src/renderer/store/slices/governance-slice.ts";',
               'export * from "./src/renderer/components/changes/ChangesDiffHelpers.ts";',
+              'export { defaultDecisionForConnector } from "./src/renderer/components/settings/customize/connector-policy-helpers.ts";',
+              'export { configToDraft } from "./src/renderer/components/settings/project-config-helpers.ts";',
               'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";'
             ].join("\n"),
             resolveDir: desktopRoot,
@@ -728,4 +730,34 @@ test("governance-slice 与 ChangesDiffHelpers 渲染层状态同步、审批规�
   });
   assert.equal(execRes.ok, true);
   assert.equal(ui.useDesktopStore.getState().messagesBySession["s-1"].length, 1);
+
+  // web-crawler 在 dontAsk 下不再硬编码拦截，plan 与 dontAsk 均允许只读 SSRF 防护联网
+  assert.equal(ui.defaultDecisionForConnector("web-crawler", "dontAsk"), "allow");
+  assert.equal(ui.defaultDecisionForConnector("companion", "dontAsk"), "block");
+  assert.equal(ui.defaultDecisionForConnector("web-crawler", "plan"), "allow");
+  const mappedDraft = ui.configToDraft({
+    projectPath: "/repo-a",
+    exists: true,
+    equaxisConfigPath: "/repo-a/.pi/equaxis.json",
+    piSettingsPath: "/repo-a/.pi/settings.json",
+    hasEquaxisConfig: true,
+    hasPiSettings: false,
+    instructions: "",
+    defaultProvider: "",
+    defaultModel: "",
+    defaultPermissionMode: "",
+    runtimeProfile: "full",
+    reliabilityMode: "enforce",
+    sandboxNetworkPolicy: "full",
+    sandboxNetworkAllowedHosts: ["github.com"],
+    sandboxNetworkAllowTunFakeIp: "dns",
+    workspaceTrusted: true,
+    worktreeEnabled: true,
+    worktreeLocation: "project-local",
+    env: [],
+    availableModels: []
+  });
+  assert.equal(mappedDraft.sandboxNetworkPolicy, "full");
+  assert.deepEqual(mappedDraft.sandboxNetworkAllowedHosts, ["github.com"]);
+  assert.equal(mappedDraft.sandboxNetworkAllowTunFakeIp, "dns");
 });

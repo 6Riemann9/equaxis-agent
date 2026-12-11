@@ -20,6 +20,7 @@ import {
   DEFAULT_HUB_PORT,
   MAX_CONTROL_BODY_BYTES,
   MAX_PROMPT_BODY_BYTES,
+  VALID_PERMISSION_MODES,
   atomicWriteText,
   createHubError,
   detectContainerEnvironment,
@@ -199,7 +200,8 @@ export async function startHubControlPlane(
       detachedSessionCount: runtimeState.detachedSessions.length,
       managedSessionCount: list.length,
       runningSessionCount: list.filter((s) => s.isRunning).length,
-      pendingApprovalCount: list.reduce((sum, s) => sum + s.pendingApprovalCount, 0)
+      pendingApprovalCount: list.reduce((sum, s) => sum + s.pendingApprovalCount, 0),
+      supportedPermissionModes: [...VALID_PERMISSION_MODES]
     };
   };
 
@@ -217,7 +219,8 @@ export async function startHubControlPlane(
     detachedSessions: runtimeState.detachedSessions,
     managedSessions: sessions.listManagedSessions(),
     latestCursor: eventBuffer.getLatestCursor(),
-    version: runtimeState.version
+    version: runtimeState.version,
+    supportedPermissionModes: [...VALID_PERMISSION_MODES]
   });
 
   const applyAttach = (rawClientInfo = {}) => {

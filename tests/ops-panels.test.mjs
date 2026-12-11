@@ -530,15 +530,17 @@ test("task-todos.ts /tasks opens centered Chinese progress overlay in TUI and pr
 
 test("permission-cli.mjs /mode interactive selector displays Simplified Chinese options and bypass policy reason", async () => {
   const hostChoices = buildModeSelectOptions("auto", false, { allowBypassInSandbox: false });
-  assert.equal(hostChoices.length, 6);
+  assert.equal(hostChoices.length, 7);
   const autoOpt = hostChoices.find((c) => c.mode === "auto");
   const bypassOpt = hostChoices.find((c) => c.mode === "bypass");
+  const zenOpt = hostChoices.find((c) => c.mode === "zen");
   assert.match(autoOpt.label, /受控自治/);
   assert.match(autoOpt.label, /\[current\]/);
   assert.match(bypassOpt.label, /沙箱跳过/);
   assert.match(bypassOpt.label, /\[sandbox required\]/);
   assert.match(bypassOpt.label, /非隔离沙箱/);
   assert.match(bypassOpt.label, /allowBypassInSandbox/);
+  assert.match(zenOpt?.label ?? "", /\[高危无限制\]/);
 
   for (const opt of hostChoices) {
     assert.equal(parsePermissionModeSelection(opt.label), opt.mode);
@@ -579,7 +581,7 @@ test("permission-cli.mjs /mode interactive selector displays Simplified Chinese 
   });
   assert.equal(selectCalls.length, 1);
   assert.match(selectCalls[0].title, /选择 Equaxis 权限模式/);
-  assert.equal(selectCalls[0].options.length, 6);
+  assert.equal(selectCalls[0].options.length, 7);
   assert.equal(activeMode, "plan");
 });
 

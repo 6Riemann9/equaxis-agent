@@ -232,10 +232,18 @@ export function stripEquaxisControlTags(promptText) {
   return cleaned.trim();
 }
 
+const TRIVIAL_CONTINUATION_PROMPT_RE =
+  /^(?:retry|continue|go\s+on|proceed|resume|ok|okay|yes|yep|sure|done|next|继续|重试|再试(?:一下|一次)?|好的|好|可以|嗯|行|开始(?:吧)?|继续吧|没问题|是的|对)[!！。.~～?？]*$/i;
+
 export function updateMissionFromPrompt(state, promptText) {
   if (containsSecretLikeInput({ content: promptText })) return;
   const objective = stripEquaxisControlTags(promptText).slice(0, 160);
-  if (objective && objective !== state.mission.objective) {
+  if (!objective) return;
+  if (state.mission?.objective && TRIVIAL_CONTINUATION_PROMPT_RE.test(objective)) {
+    state.mission.status = "active";
+    return;
+  }
+  if (objective !== state.mission.objective) {
     state.mission.objective = objective;
     state.mission.startedAt = new Date().toISOString();
     state.mission.status = "active";

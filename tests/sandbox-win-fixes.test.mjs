@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
+import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfig } from "../src/equaxis-config.mjs";
 import { createManagedStreamDecoder } from "../packages/sandbox/spawn-managed.mjs";
 import {
   buildWindowsSandboxBashToolMetadata,
@@ -17,6 +19,7 @@ import {
   executeInSandbox,
   isPrivateOrReservedIp,
   isTunFakeIp,
+  normalizeTunFakeIpMode,
   resolveAndValidateTarget,
   resolveNativeAccelerator,
   shouldEmitWindowsPowerShellHint
@@ -609,13 +612,14 @@ test("buildWindowsSandboxBashToolMetadata 为 Windows os-sandbox 前置注入 Po
     shellKind: "powershell"
   });
   assert.match(String(winPs5.description), /Windows PowerShell 5\.1/);
-  assert.match(String(winPs5.description), /&&/);
-  assert.match(String(winPs5.description), /\/dev\/null/);
-  assert.match(String(winPs5.promptSnippet), /Windows PowerShell 5\.1/);
+  assert.match(String(winPs5.description), /do not use '&&', '\|\|', or '\/dev\/null'/);
+  assert.doesNotMatch(String(winPs5.description), /MSYS2 Git Bash cannot start/);
+  assert.equal(winPs5.promptSnippet, "Execute shell commands (Windows PowerShell 5.1)");
   assert.ok(
     Array.isArray(winPs5.promptGuidelines) &&
       winPs5.promptGuidelines.length === 2 &&
-      /Windows PowerShell 5\.1/.test(winPs5.promptGuidelines[1])
+      /Windows PowerShell 5\.1/.test(winPs5.promptGuidelines[1]) &&
+      /do not use '&&'/.test(winPs5.promptGuidelines[1])
   );
 
   const winPwsh = buildWindowsSandboxBashToolMetadata(baseDef, {
@@ -625,7 +629,16 @@ test("buildWindowsSandboxBashToolMetadata 为 Windows os-sandbox 前置注入 Po
     shellKind: "pwsh"
   });
   assert.match(String(winPwsh.description), /PowerShell 7 \(pwsh\)/);
-  assert.match(String(winPwsh.promptSnippet), /PowerShell 7/);
+  assert.match(String(winPwsh.description), /'&&' and '\|\|' are supported/);
+  assert.doesNotMatch(String(winPwsh.description), /do not use/i);
+  assert.doesNotMatch(String(winPwsh.description), /MSYS2 Git Bash cannot start/);
+  assert.equal(winPwsh.promptSnippet, "Execute shell commands (PowerShell 7)");
+  assert.ok(
+    Array.isArray(winPwsh.promptGuidelines) &&
+      winPwsh.promptGuidelines.length === 2 &&
+      /'&&' and '\|\|' are supported/.test(winPwsh.promptGuidelines[1]) &&
+      !/do not use/i.test(winPwsh.promptGuidelines[1])
+  );
 
   for (const unchangedOpts of [
     { platform: "linux", sandboxEnabled: true, defaultTier: "os-sandbox" },
@@ -637,4 +650,122 @@ test("buildWindowsSandboxBashToolMetadata 为 Windows os-sandbox 前置注入 Po
     assert.equal(unchanged.promptSnippet, baseDef.promptSnippet);
     assert.deepEqual(unchanged.promptGuidelines, baseDef.promptGuidelines);
   }
+});
+
+test("sandbox.network.allowTunFakeIp 默认 dns 策略、单标签主机拦截与配置校验", async (t) => {
+  assert.equal(normalizeTunFakeIpMode("dns"), "dns");
+  assert.equal(normalizeTunFakeIpMode("all"), true);
+  assert.equal(normalizeTunFakeIpMode("1"), true);
+  assert.equal(normalizeTunFakeIpMode("off"), false);
+  assert.equal(normalizeTunFakeIpMode("0"), false);
+  assert.equal(normalizeTunFakeIpMode(undefined), false);
+
+  // allowTunFakeIp="dns" 允许 FQDN 域名 Fake-IP，但严格拒绝无点号单标签主机（如 intranet）
+  const fakeIpLookup = async () => [{ address: "198.18.0.80", family: 4 }];
+  const singleLabelBlocked = await resolveAndValidateTarget("intranet", 443, {
+    policy: "allowlist",
+    allowedHosts: ["intranet"],
+    allowTunFakeIp: "dns",
+    lookupImpl: fakeIpLookup
+  });
+  assert.equal(singleLabelBlocked.allowed, false);
+  assert.equal(singleLabelBlocked.code, "TUN_FAKE_IP_BLOCKED");
+
+  const fqdnAllowed = await resolveAndValidateTarget("api.github.com", 443, {
+    policy: "allowlist",
+    allowedHosts: ["api.github.com"],
+    allowTunFakeIp: "dns",
+    lookupImpl: fakeIpLookup
+  });
+  assert.equal(fqdnAllowed.allowed, true);
+  assert.equal(fqdnAllowed.pinnedIp, "198.18.0.80");
+
+  // Equaxis 配置默认放行 dns Fake-IP，且对非法取值抛错
+  const ws = makeTempDir(t, "equaxis-tun-cfg-");
+  const defaults = loadEquaxisConfig(ws);
+  assert.equal(defaults.sandbox.network.allowTunFakeIp, "dns");
+
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, sandbox: { network: { allowTunFakeIp: "off" } } }),
+    "utf8"
+  );
+  assert.equal(loadEquaxisConfig(ws).sandbox.network.allowTunFakeIp, "off");
+
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, sandbox: { network: { allowTunFakeIp: "invalid-mode" } } }),
+    "utf8"
+  );
+  assert.throws(() => loadEquaxisConfig(ws), /allowTunFakeIp/);
+});
+
+test("sandbox.network.policy=full 注入 SSRF 过滤代理、放行公网/回环且阻断私网/云元数据", async (t) => {
+  // 1. 默认 allowedHosts 补齐常用代码/包源下载域且不违反 M13-8 裸内容域基线
+  const defaultAllowedHosts = new Set(DEFAULT_EQUAXIS_CONFIG.sandbox.network.allowedHosts);
+  for (const host of ["codeload.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "index.crates.io", "registry.yarnpkg.com"]) {
+    assert.ok(defaultAllowedHosts.has(host), `expected ${host} in defaults`);
+  }
+  assert.equal(defaultAllowedHosts.has("raw.githubusercontent.com"), false);
+
+  // 2. policy=full 的代理放行任意公网域与 loopback，但依然拦截 169.254.169.254 / 10.0.0.1 等私网 SSRF
+  const publicOk = await resolveAndValidateTarget("example.org", 443, {
+    policy: "full",
+    lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }]
+  });
+  assert.equal(publicOk.allowed, true);
+  const loopOk = await resolveAndValidateTarget("127.0.0.1", 8080, { policy: "full" });
+  assert.equal(loopOk.allowed, true);
+  const metaBlocked = await resolveAndValidateTarget("169.254.169.254", 80, { policy: "full" });
+  assert.equal(metaBlocked.allowed, false);
+  assert.equal(metaBlocked.code, "PRIVATE_IP_BLOCKED");
+  const rfc1918Blocked = await resolveAndValidateTarget("10.0.0.5", 443, { policy: "full" });
+  assert.equal(rfc1918Blocked.allowed, false);
+  assert.equal(rfc1918Blocked.code, "PRIVATE_IP_BLOCKED");
+
+  // 3. executeInSandbox 与 createSandboxSession 在 network=full 下自动挂载 SSRF 代理并置 NO_PROXY=localhost,127.0.0.1,::1
+  const ws = makeTempDir(t, "equaxis-full-ssrf-");
+  const fullSpec = createSandboxSpec({ cwd: ws, projectRoot: ws, tier: "host", network: "full", timeoutMs: 10_000 });
+  const execRes = await executeInSandbox(fullSpec, {
+    command: process.execPath,
+    args: [
+      "-e",
+      [
+        "const http = require('node:http');",
+        "if (!process.env.HTTP_PROXY) process.exit(11);",
+        "if (process.env.NO_PROXY !== 'localhost,127.0.0.1,::1') process.exit(12);",
+        "const u = new URL(process.env.HTTP_PROXY);",
+        "const req = http.request({ host: u.hostname, port: u.port, method: 'GET', path: 'http://169.254.169.254/latest/meta-data' }, (res) => {",
+        "  process.exit(res.statusCode === 403 ? 9 : 13);",
+        "});",
+        "req.on('error', () => process.exit(14));",
+        "req.end();"
+      ].join(" ")
+    ]
+  });
+  assert.equal(execRes.exitCode, 9, `stdout=${execRes.stdout} stderr=${execRes.stderr}`);
+  assert.equal(execRes.blockedBySandbox, true);
+  assert.equal(execRes.escalation?.escalatable, false);
+  assert.ok(execRes.proxyDenials.some((d) => d.code === "PRIVATE_IP_BLOCKED"));
+
+  const session = createSandboxSession({ cwd: ws, projectRoot: ws, repoRoot });
+  t.after(() => session.dispose());
+  const sessRes = await session.exec(fullSpec, {
+    command: process.execPath,
+    args: [
+      "-e",
+      [
+        "const http = require('node:http');",
+        "const u = new URL(process.env.HTTP_PROXY);",
+        "const req = http.request({ host: u.hostname, port: u.port, method: 'GET', path: 'http://10.0.0.1/admin' }, (res) => {",
+        "  process.exit(res.statusCode === 403 ? 0 : 2);",
+        "});",
+        "req.on('error', () => process.exit(3));",
+        "req.end();"
+      ].join(" ")
+    ]
+  });
+  assert.equal(sessRes.ok, true, `stderr=${sessRes.stderr}`);
+  assert.equal(http.METHODS.includes("CONNECT"), true);
 });

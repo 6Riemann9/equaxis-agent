@@ -77,14 +77,14 @@ export function createContainerSession({
 
     if (spec.network === "none") {
       args.push("--network=none");
-    } else if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
+    } else if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback" || spec.network === "full")) {
       // 仅当存在有效代理端口且未禁用 allowHostGateway 时才向容器暴露宿主机网关
       if (allowHostGateway) {
         args.push("--add-host=host.docker.internal:host-gateway");
       }
       const proxyEnv = buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
         containerHost: true,
-        allowLoopback: spec.network === "loopback"
+        allowLoopback: spec.network === "loopback" || spec.network === "full"
       });
       for (const [k, v] of Object.entries(proxyEnv)) {
         args.push("-e", `${k}=${v}`);
@@ -147,12 +147,12 @@ export function createContainerSession({
     if (env && typeof env === "object") {
       Object.assign(cleanEnv, env);
     }
-    if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback")) {
+    if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback" || spec.network === "full")) {
       Object.assign(
         cleanEnv,
         buildProxyEnv(`http://127.0.0.1:${validProxyPort}`, {
           containerHost: true,
-          allowLoopback: spec.network === "loopback"
+          allowLoopback: spec.network === "loopback" || spec.network === "full"
         })
       );
     }

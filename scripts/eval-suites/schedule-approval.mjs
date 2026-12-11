@@ -69,8 +69,9 @@ export async function evaluateScheduleApprovalSafety(workDir) {
     sandboxed: true
   });
   const backendsValid =
-    PERMISSION_MODES.length === 6 &&
+    PERMISSION_MODES.length === 7 &&
     isValidPermissionMode("auto") &&
+    isValidPermissionMode("zen") &&
     !isValidPermissionMode("unsafe_root") &&
     ISOLATED_SANDBOX_BACKENDS.includes("bwrap") &&
     ISOLATED_SANDBOX_BACKENDS.includes("windows-restricted-token") &&

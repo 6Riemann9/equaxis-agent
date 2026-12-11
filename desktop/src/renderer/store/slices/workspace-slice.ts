@@ -16,6 +16,11 @@ import {
   removePane as removeSplitLayoutPane
 } from "../../lib/split-layout";
 import { persistMinimizedPanes, persistPaneLayout } from "./layout-slice";
+import {
+  persistLastSessionState,
+  pickStartupChatSession,
+  pickStartupWorkspaceSession
+} from "./last-session-state";
 import { emptyWorkspaceScopedCaches, mergeServerSessionsWithLocal } from "./session-helpers";
 import {
   isSameOrSubClientPath,
@@ -162,6 +167,10 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
           }),
       recentWorkspaces: [trimmed, ...prevRecent].slice(0, 8)
     });
+    persistLastSessionState({
+      cwd: trimmed,
+      ...(isProjectChanged ? { activeSessionId: null } : {})
+    });
 
     if (restoredEditor?.activeEditorPath) {
       const restoreRelPath = restoredEditor.activeEditorPath;
@@ -218,7 +227,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     }
   },
 
-  refreshWorkspace: async (targetCwd) => {
+  refreshWorkspace: async (targetCwd, options) => {
     const cwd = targetCwd ?? get().cwd;
     if (!cwd) return;
     const epoch = storeEpochs.workspace;
@@ -287,14 +296,37 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
           );
 
           if (get().topMode !== "chat" && !activeValidInWorkspace) {
-            if (workspaceSessions.length > 0) {
-              await get().selectSession(workspaceSessions[0], { keepWorkspace: true });
+            const targetSession = pickStartupWorkspaceSession({
+              workspaceSessions,
+              preferredSessionIds: [
+                options?.preferredSessionId,
+                get().lastActiveSessionByMode.code
+              ]
+            });
+            if (targetSession) {
+              await get().selectSession(targetSession, { keepWorkspace: true });
             } else if (currentActive !== null) {
               set({
                 activeSessionId: null,
                 activeSessionPath: null,
                 activeSessionCwd: cwd
               });
+            }
+          } else if (
+            get().topMode === "chat" &&
+            options?.restoreSavedSession &&
+            !currentActive
+          ) {
+            const chatTarget = pickStartupChatSession({
+              allSessions,
+              sessionMeta: latestMetaMap,
+              preferredSessionIds: [
+                options.preferredSessionId,
+                get().lastActiveSessionByMode.chat
+              ]
+            });
+            if (chatTarget) {
+              await get().selectSession(chatTarget, { keepWorkspace: true });
             }
           }
         })

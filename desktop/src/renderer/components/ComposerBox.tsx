@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { CornerDownLeft, ListPlus, Square, X } from "lucide-react";
+import { CornerDownLeft, ListPlus, Square } from "lucide-react";
 import type { FileSearchMatch, MidTurnSendMode } from "@shared/protocol";
 import { useIsSessionAborting } from "../lib/abort-state";
 import { getDesktopClient } from "../lib/client";
@@ -27,6 +27,7 @@ import { ComposerEnvBar, type ComposerEnvMenuKind, ComposerEnvPopovers } from ".
 import { ComposerFileSearchMenu } from "./composer/ComposerFileSearchMenu";
 import { ComposerModelButton, ComposerModelMenu } from "./composer/ComposerModelControls";
 import { ComposerPermissionButton, ComposerPermissionMenu } from "./composer/ComposerPermissionMenu";
+import { ComposerAlertBanner, ComposerZenBanner } from "./composer/ComposerZenBanner";
 import { ComposerPlusButton, ComposerPlusMenu } from "./composer/ComposerPlusMenu";
 import { ComposerQueueDock } from "./composer/ComposerQueueDock";
 import {
@@ -54,26 +55,6 @@ export interface ComposerBoxProps {
 
 type PopoverKind = "plus" | "perm" | "model" | "context" | ComposerEnvMenuKind | null;
 
-const ComposerAlertBanner: React.FC<{
-  message: string;
-  onDismiss: () => void;
-  testId?: string;
-  dismissLabel: string;
-  className?: string;
-  iconSize?: string;
-}> = ({ message, onDismiss, testId, dismissLabel, className = "mb-2 rounded-xl px-3 py-1.5 text-[11.5px]", iconSize = "h-3.5 w-3.5" }) => (
-  <div
-    data-testid={testId}
-    role="alert"
-    className={`flex items-center justify-between gap-2 border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger)] ${className}`}
-  >
-    <span className="truncate">{message}</span>
-    <button type="button" onClick={onDismiss} aria-label={dismissLabel} className="rounded p-0.5 opacity-80 hover:opacity-100">
-      <X className={iconSize} />
-    </button>
-  </div>
-);
-
 /** 桌面端底部指令与附件组合输入框（协调子组件与交互状态） */
 export const ComposerBox: React.FC<ComposerBoxProps> = ({
   sessionId: sessionIdProp,
@@ -88,6 +69,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const cwd = useDesktopStore((s) => s.cwd);
   const sessions = useDesktopStore((s) => s.sessions);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
+  const storePermissionMode = useDesktopStore((s) => s.permissionMode);
   const messagesBySession = useDesktopStore((s) => s.messagesBySession);
   const queuedPromptsBySession = useDesktopStore((s) => s.queuedPromptsBySession);
   const models = useDesktopStore((s) => s.models);
@@ -162,6 +144,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     [effectiveSessionId, queuedPromptsBySession]
   );
   const isRunning = Boolean(activeSession?.isRunning);
+  const activePermissionMode = isExternalSession
+    ? (activeSession?.permissionMode ?? storePermissionMode)
+    : storePermissionMode;
+  const isZenActive = activePermissionMode === "zen";
 
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
   const [attachmentErrors, setAttachmentErrors] = useState<string[]>([]);
@@ -630,7 +616,9 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           className={`relative mx-auto w-full min-w-0 overflow-hidden ${widthClass} rounded-2xl border bg-[var(--bg-input)] transition-colors ${
             isDraggingFiles
               ? "border-dashed border-[var(--accent-primary)] bg-[var(--accent-soft)]"
-              : "border-[var(--border-strong)] focus-within:border-[var(--border-focus)]"
+              : isZenActive
+                ? "border-[var(--status-danger)]/55 ring-1 ring-[var(--status-danger)]/20 focus-within:border-[var(--status-danger)]"
+                : "border-[var(--border-strong)] focus-within:border-[var(--border-focus)]"
           }`}
         >
           <ComposerAttachmentStrip
@@ -763,7 +751,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         />
         <ComposerEnvPopovers showEnvBar={showEnvBar} activeMenu={activeEnvMenu} onClose={() => setOpenMenu(null)} />
         <ComposerModelMenu open={openMenu === "model"} onClose={() => setOpenMenu(null)} />
-        <ComposerPermissionMenu open={openMenu === "perm"} onClose={() => setOpenMenu(null)} />
+        <ComposerPermissionMenu
+          open={openMenu === "perm"}
+          onClose={() => setOpenMenu(null)}
+        />
         <ComposerContextPopover open={openMenu === "context"} sessionId={targetDraftSessionArg} mode={mode} contextUsage={contextUsage} hasMessages={activeMessages.length > 0} isRunning={isRunning} onClose={() => setOpenMenu(null)} />
       </div>
 
@@ -787,6 +778,13 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           <ComposerContextRingButton contextUsage={contextUsage} locale={locale} onToggle={() => setOpenMenu(openMenu === "context" ? null : "context")} />
         </div>
       </div>
+
+      {isZenActive && (
+        <ComposerZenBanner
+          locale={locale}
+          onExit={() => void setPermissionMode("default")}
+        />
+      )}
     </div>
   );
 };

@@ -82,12 +82,30 @@ export async function approvalsResolveOperation(
   }
 ): Promise<{ ok: boolean; rememberedRule?: SessionApprovalRuleItem }> {
   const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
-  const res = await ctx.services.approvalsResolve(
-    cwd,
-    params.id,
-    params.decision,
-    params.responseValue
-  );
+  // 优先走实时 RPC/Hub 通道裁决，防止先写文件队列导致 waitForWebApproval 抢跑竞态（吞掉 approve_session 与触发 Hub 404）
+  let bridgeHandled = false;
+  if (typeof ctx.agentBridge.resolveBackgroundApproval === "function") {
+    try {
+      const bridgeRes = await ctx.agentBridge.resolveBackgroundApproval(
+        params.id,
+        params.decision,
+        params.sessionId,
+        params.responseValue
+      );
+      bridgeHandled = Boolean(bridgeRes?.ok);
+    } catch {
+      bridgeHandled = false;
+    }
+  }
+  const res = bridgeHandled
+    ? (ctx.services.clearHarnessCache?.(cwd), { ok: true })
+    : await ctx.services.approvalsResolve(
+        cwd,
+        params.id,
+        params.decision,
+        params.responseValue,
+        { emitCallback: false }
+      );
   const allRules =
     params.decision === "approve_session"
       ? typeof ctx.agentBridge.listSessionApprovalRulesAsync === "function"
@@ -270,7 +288,9 @@ export async function backgroundApprovalResolveOperation(
     try {
       const queued = await ctx.services.approvalsList(targetCwd);
       if (queued.some((item) => item.id === approvalId)) {
-        const res = await ctx.services.approvalsResolve(targetCwd, approvalId, decision);
+        const res = await ctx.services.approvalsResolve(targetCwd, approvalId, decision, undefined, {
+          emitCallback: false
+        });
         if (res.ok) {
           queueResolved = true;
         }

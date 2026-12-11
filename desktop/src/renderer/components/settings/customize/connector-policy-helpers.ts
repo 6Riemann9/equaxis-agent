@@ -106,8 +106,11 @@ export function defaultDecisionForConnector(
     if (id === "rust-native" || id === "web-crawler" || id === "memory-mcp") return "allow";
     return "block";
   }
+  if (permissionMode === "zen") {
+    return "allow";
+  }
   if (permissionMode === "dontAsk") {
-    return id === "web-crawler" || id === "companion" ? "block" : "allow";
+    return id === "companion" ? "block" : "allow";
   }
   if (id === "web-crawler" || id === "browser" || id === "dap-adapter") return "ask";
   return "allow";

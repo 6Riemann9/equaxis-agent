@@ -95,8 +95,14 @@ test("7 大中文分组元数据完备且 compaction.* 归属已修正为 equaxi
   assert.ok(models.keys.some((k) => k.key === "plan.planner.model" && (k.file ?? models.file) === "equaxis"));
 
   const gov = CONFIG_SECTIONS.find((s) => s.id === "governance");
+  assert.ok(gov.keys.some((k) => k.key === "desktop.defaultPermissionMode"));
   assert.ok(gov.keys.some((k) => k.key === "reliability.approval.externalEditRoots"));
+  assert.ok(gov.keys.some((k) => k.key === "reliability.limits.maxRepairAttemptsPerError"));
+  assert.ok(gov.keys.some((k) => k.key === "reliability.limits.maxRepeatedCalls"));
+  assert.ok(gov.keys.some((k) => k.key === "reliability.toolRouting.maxCandidates"));
   assert.ok(gov.keys.some((k) => k.key === "sandbox.fallbackAllowed"));
+  const app = CONFIG_SECTIONS.find((s) => s.id === "appearance");
+  assert.equal(app.keys.some((k) => k.key === "desktop.defaultPermissionMode"), false);
 
   const mem = CONFIG_SECTIONS.find((s) => s.id === "memory");
   assert.ok(mem.keys.some((k) => k.key === "memory.sideQuery.enabled"));
@@ -104,6 +110,10 @@ test("7 大中文分组元数据完备且 compaction.* 归属已修正为 equaxi
   assert.ok(mem.keys.some((k) => k.key === "wiki.enabled"));
 
   const mon = CONFIG_SECTIONS.find((s) => s.id === "monitoring");
+  assert.ok(mon.keys.some((k) => k.key === "compaction.contextHygiene.spillByteLimit"));
+  assert.ok(mon.keys.some((k) => k.key === "compaction.contextHygiene.spillLineLimit"));
+  assert.ok(mon.keys.some((k) => k.key === "compaction.contextHygiene.headLines"));
+  assert.ok(mon.keys.some((k) => k.key === "compaction.contextHygiene.tailLines"));
   const compactionKeys = mon.keys.filter((k) => k.key.startsWith("compaction."));
   assert.ok(compactionKeys.length >= 3);
   for (const ck of compactionKeys) {
@@ -422,7 +432,7 @@ test("settings-panel.ts 保持薄入口懒加载、无禁词、并注册 /config
   assert.ok(commands.has("config"));
   assert.ok(commands.has("equaxis-settings"));
   assert.ok(shortcuts.has("f2"));
-  assert.equal(tools.get("settings_panel")?.defaultActive, false);
+  assert.equal(tools.get("settings_panel")?.defaultActive, true);
   assert.equal(getLazyServiceByName("settings-panel", mockPi)?.snapshot().status, "idle");
 
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -459,6 +469,48 @@ test("settings-panel.ts 保持薄入口懒加载、无禁词、并注册 /config
     assert.equal(overlayOptionsSeen?.overlay, true);
     assert.deepEqual(overlayOptionsSeen?.overlayOptions, { anchor: "center", width: "90%", minWidth: 68, maxHeight: "88%" });
     assert.ok(rendered.length > 8);
+  } finally {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  }
+});
+
+test("settings_panel 支持多词 OR 回退、AND 精度保护，且空命中返回 availableSections 引导", async (t) => {
+  const { cwd, agentDir } = makeSandbox(t);
+  const srcPath = path.join(repoRoot, ".pi", "extensions", "settings-panel.ts");
+  const extMod = await import(`${pathToFileURL(srcPath).href}?v=multiword`);
+  const tools = new Map();
+  const mockPi = {
+    registerCommand: () => {},
+    registerShortcut: () => {},
+    registerTool: (def) => tools.set(def.name, def),
+    on: () => {},
+    events: { emit: () => {} }
+  };
+  extMod.default(mockPi);
+  const settingsTool = tools.get("settings_panel");
+  assert.ok(settingsTool);
+
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    // 1. 多词回退：connector + network + tun + proxy（Trace 中曾返回 sections:[] 的真实查询）
+    const orRes = await settingsTool.execute("sp-1", { action: "view", search: "connector network tun proxy" }, undefined, undefined, { cwd });
+    assert.ok(Array.isArray(orRes.details.sections) && orRes.details.sections.length > 0);
+    const govSec = orRes.details.sections.find((s) => s.id === "governance");
+    assert.ok(govSec);
+    assert.ok(govSec.entries.some((e) => e.dotPath === "sandbox.network.allowTunFakeIp"));
+
+    // 2. AND 精度保护："sandbox tun" 必须仅命中同时包含两词的条目，不被只含 "sandbox" 的项稀释
+    const andRes = await settingsTool.execute("sp-2", { action: "view", search: "sandbox tun" }, undefined, undefined, { cwd });
+    const allAndDotPaths = andRes.details.sections.flatMap((s) => s.entries.map((e) => e.dotPath));
+    assert.deepEqual(allAndDotPaths, ["sandbox.network.allowTunFakeIp"]);
+
+    // 3. 完全未命中时不再只返回空 sections，而应附带 availableSections 与 hint
+    const missRes = await settingsTool.execute("sp-3", { action: "view", search: "zzzxxyyynotfound" }, undefined, undefined, { cwd });
+    assert.deepEqual(missRes.details.sections, []);
+    assert.ok(Array.isArray(missRes.details.availableSections) && missRes.details.availableSections.length === 7);
+    assert.match(String(missRes.details.hint), /list-sections/);
   } finally {
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

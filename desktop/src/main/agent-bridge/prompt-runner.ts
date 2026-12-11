@@ -31,7 +31,11 @@ import {
   schedulePendingRestartTeardown,
   type RuntimeCoordinatorContext
 } from "./runtime-coordinator.js";
-import { composeAgentPromptMessage } from "./session-helpers.js";
+import {
+  buildUserPreferencesBlock,
+  composeAgentPromptMessage,
+  extractLatestInjectedPreferencesBlock
+} from "./session-helpers.js";
 import type { InMemorySessionRecord, ManagedSessionRuntime } from "./types.js";
 
 export async function setPermissionModeOperation(
@@ -399,6 +403,16 @@ export async function agentSendOperation(
   let activeRuntime = runtime;
   let inFlightIncremented = false;
   try {
+    if (runtime.lastInjectedPreferencesBlock === undefined) {
+      const hydratedPref = extractLatestInjectedPreferencesBlock(
+        params.sessionFile ?? runtime.sessionFile
+      );
+      runtime.lastInjectedPreferencesBlock = hydratedPref ?? "";
+    }
+    const nextPrefBlock = buildUserPreferencesBlock({
+      desktopSettings,
+      projectOverrides
+    });
     const outgoing = await composeAgentPromptMessage({
       nativeClient: ctx.nativeClient,
       cwd: params.cwd,
@@ -407,7 +421,8 @@ export async function agentSendOperation(
       reviewComments: params.reviewComments,
       desktopSettings,
       projectOverrides,
-      backendKind: runtime.backend.kind ?? backendKind
+      backendKind: runtime.backend.kind ?? backendKind,
+      lastInjectedPreferencesBlock: runtime.lastInjectedPreferencesBlock
     });
 
     let streamingBehavior = waitedForAbort
@@ -469,6 +484,7 @@ export async function agentSendOperation(
         throw firstErr;
       }
     }
+    activeRuntime.lastInjectedPreferencesBlock = nextPrefBlock;
     return {
       accepted: true,
       disposition: result.disposition ?? "started"

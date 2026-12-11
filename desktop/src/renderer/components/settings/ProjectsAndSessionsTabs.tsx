@@ -27,9 +27,7 @@ import {
   X
 } from "lucide-react";
 import {
-  PERMISSION_MODES,
   type GlobalSessionEntry,
-  type PermissionMode,
   type ProjectConfigData,
   type ReliabilityMode,
   type RuntimeProfileId,
@@ -58,7 +56,9 @@ import {
   pruneSelectedIdsByVisible,
   type ProjectDraft
 } from "./project-config-helpers";
+import { ProjectDefaultPermissionRow } from "./ProjectDefaultPermissionRow";
 import { ProjectExternalRootsSection } from "./ProjectExternalRootsSection";
+import { ProjectSandboxNetworkSection } from "./ProjectSandboxNetworkSection";
 
 function formatShortTime(iso: string, t: TranslatorFn): string {
   if (!iso) return "";
@@ -257,6 +257,9 @@ export const ProjectDetailTab: React.FC = () => {
           reliabilityMode: draft.reliabilityMode,
           externalEditPolicy: draft.externalEditPolicy,
           externalEditRoots: draft.externalEditRoots,
+          sandboxNetworkPolicy: draft.sandboxNetworkPolicy,
+          sandboxNetworkAllowedHosts: draft.sandboxNetworkAllowedHosts,
+          sandboxNetworkAllowTunFakeIp: draft.sandboxNetworkAllowTunFakeIp,
           worktreeEnabled: draft.worktreeEnabled,
           worktreeLocation: draft.worktreeLocation,
           env: draft.env
@@ -341,22 +344,6 @@ export const ProjectDetailTab: React.FC = () => {
     () => buildProjectModelOptions(config, draft?.modelKey, t.locale === "zh"),
     [config, draft?.modelKey, t.locale]
   );
-
-  const permissionOptions = useMemo(() => {
-    const opts: Array<{ value: PermissionMode | ""; label: string; disabled?: boolean }> = [
-      { value: "", label: t("projects.permNoOverride") }
-    ];
-    for (const meta of PERMISSION_MODES) {
-      const label = selectByLocale(t.locale, meta.labelZh, meta.label);
-      const disabled = Boolean(meta.requiresSandbox && !sandboxed);
-      opts.push({
-        value: meta.id,
-        label: disabled ? `${label} (${t("projects.sandboxOnlyTag")})` : label,
-        disabled
-      });
-    }
-    return opts;
-  }, [t, sandboxed]);
 
   if (!selectedProject) {
     return (
@@ -610,26 +597,12 @@ export const ProjectDetailTab: React.FC = () => {
               }
             />
 
-            <SettingRow
-              icon={<Shield className="h-4 w-4 text-[var(--accent-primary)]" />}
-              title={t("projects.defaultPermMode")}
-              description={
-                !sandboxed
-                  ? `${t("projects.defaultPermDesc")} · ${t("sandboxOnlyBypass")}`
-                  : t("projects.defaultPermDesc")
-              }
-              control={
-                <SelectControl
-                  value={draft.defaultPermissionMode}
-                  options={permissionOptions}
-                  onChange={(val) =>
-                    setDraft({
-                      ...draft,
-                      defaultPermissionMode: val === "bypass" && !sandboxed ? draft.defaultPermissionMode : val
-                    })
-                  }
-                  className="w-full min-w-0 max-w-full sm:w-[220px]"
-                />
+            <ProjectDefaultPermissionRow
+              locale={t.locale}
+              value={draft.defaultPermissionMode}
+              sandboxed={sandboxed}
+              onChange={(nextMode) =>
+                setDraft((prev) => (prev ? { ...prev, defaultPermissionMode: nextMode } : prev))
               }
             />
           </SettingSection>
@@ -713,6 +686,23 @@ export const ProjectDetailTab: React.FC = () => {
             externalEditRoots={draft.externalEditRoots}
             onChangePolicy={(externalEditPolicy) => setDraft({ ...draft, externalEditPolicy })}
             onChangeRoots={(externalEditRoots) => setDraft({ ...draft, externalEditRoots })}
+          />
+
+          <ProjectSandboxNetworkSection
+            locale={t.locale}
+            workspaceTrusted={Boolean(config?.workspaceTrusted)}
+            networkPolicy={draft.sandboxNetworkPolicy}
+            allowedHosts={draft.sandboxNetworkAllowedHosts}
+            allowTunFakeIp={draft.sandboxNetworkAllowTunFakeIp}
+            onChangeNetworkPolicy={(sandboxNetworkPolicy) =>
+              setDraft({ ...draft, sandboxNetworkPolicy })
+            }
+            onChangeAllowedHosts={(sandboxNetworkAllowedHosts) =>
+              setDraft({ ...draft, sandboxNetworkAllowedHosts })
+            }
+            onChangeAllowTunFakeIp={(sandboxNetworkAllowTunFakeIp) =>
+              setDraft({ ...draft, sandboxNetworkAllowTunFakeIp })
+            }
           />
 
           <SettingSection

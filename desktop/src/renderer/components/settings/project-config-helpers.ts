@@ -5,6 +5,8 @@ import type {
   PermissionMode,
   ReliabilityMode,
   RuntimeProfileId,
+  SandboxNetworkPolicy,
+  SandboxTunFakeIpPolicy,
   WorktreeLocationMode
 } from "@shared/protocol";
 import { createTranslator, type Locale } from "../../lib/i18n";
@@ -22,6 +24,9 @@ export interface ProjectDraft {
   reliabilityMode: ReliabilityMode;
   externalEditPolicy: ExternalEditPolicy;
   externalEditRoots: string[];
+  sandboxNetworkPolicy: SandboxNetworkPolicy;
+  sandboxNetworkAllowedHosts: string[];
+  sandboxNetworkAllowTunFakeIp: SandboxTunFakeIpPolicy;
   worktreeEnabled: boolean;
   worktreeLocation: WorktreeLocationMode;
   env: ProjectEnvEntry[];
@@ -59,6 +64,19 @@ export function configToDraft(cfg: ProjectConfigData): ProjectDraft {
   const externalEditRoots = Array.isArray(cfg.externalEditRoots)
     ? cfg.externalEditRoots.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
     : [];
+  const rawNetPolicy = cfg.sandboxNetworkPolicy;
+  const sandboxNetworkPolicy: SandboxNetworkPolicy =
+    rawNetPolicy === "full" || rawNetPolicy === "allowlist" || rawNetPolicy === "loopback" || rawNetPolicy === "none"
+      ? rawNetPolicy
+      : cfg.workspaceTrusted
+        ? "full"
+        : "allowlist";
+  const sandboxNetworkAllowedHosts = Array.isArray(cfg.sandboxNetworkAllowedHosts)
+    ? cfg.sandboxNetworkAllowedHosts.filter((h): h is string => typeof h === "string" && h.trim().length > 0)
+    : [];
+  const rawFakeIp = cfg.sandboxNetworkAllowTunFakeIp;
+  const sandboxNetworkAllowTunFakeIp: SandboxTunFakeIpPolicy =
+    rawFakeIp === "off" || rawFakeIp === "all" ? rawFakeIp : "dns";
   return {
     instructions: cfg.instructions,
     modelKey: encodeModelKey(cfg.defaultProvider, cfg.defaultModel),
@@ -67,6 +85,9 @@ export function configToDraft(cfg: ProjectConfigData): ProjectDraft {
     reliabilityMode: cfg.reliabilityMode,
     externalEditPolicy,
     externalEditRoots,
+    sandboxNetworkPolicy,
+    sandboxNetworkAllowedHosts,
+    sandboxNetworkAllowTunFakeIp,
     worktreeEnabled: cfg.worktreeEnabled,
     worktreeLocation: cfg.worktreeLocation,
     env: cfg.env.map((item) => ({ ...item }))

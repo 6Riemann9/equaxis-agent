@@ -618,11 +618,20 @@ export class EquaxisServices {
     return dismissed;
   }
 
+  clearHarnessCache(cwd?: string): void {
+    if (!cwd || !cwd.trim()) {
+      this.harnessCache.clear();
+      return;
+    }
+    this.harnessCache.delete(path.resolve(cwd));
+  }
+
   async approvalsResolve(
     cwd: string,
     id: string,
     decision: ApprovalDecision,
-    responseValue?: string
+    responseValue?: string,
+    options?: { emitCallback?: boolean }
   ): Promise<{ ok: boolean }> {
     const resolvedCwd = path.resolve(cwd);
     const config = await this.loadConfigSafe(resolvedCwd);
@@ -631,7 +640,9 @@ export class EquaxisServices {
     const queueDecision: "approve" | "deny" = decision === "approve_session" ? "approve" : decision;
     mod.writeApprovalDecision(resolvedCwd, traceDir, id, queueDecision, responseValue ? { note: responseValue } : null);
     this.harnessCache.delete(resolvedCwd);
-    this.onApprovalResolvedCallback?.({ cwd: resolvedCwd, id, decision, responseValue });
+    if (options?.emitCallback !== false) {
+      this.onApprovalResolvedCallback?.({ cwd: resolvedCwd, id, decision, responseValue });
+    }
     return { ok: true };
   }
 

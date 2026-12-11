@@ -12,7 +12,8 @@ import {
   parseDollarParenNode,
   parseParenExprNode,
   parsePowerShellHereStringNode,
-  parseProcessSubstitutionNode
+  parseProcessSubstitutionNode,
+  scanEmbeddedSubstitutions
 } from "./substitutions.mjs";
 
 /**
@@ -191,7 +192,11 @@ export class ShellAstLexer {
       }
       if (ch === "(") {
         const rawSoFar = this.input.slice(wordStart, this.pos);
-        if (rawSoFar.includes("::") || /^[A-Za-z_][A-Za-z0-9_]*=$/.test(rawSoFar)) {
+        const isPsMemberCall =
+          (this.dialect === "powershell" || rawSoFar.startsWith("$")) &&
+          /\.[A-Za-z_][A-Za-z0-9_]*$/.test(rawSoFar);
+        if (rawSoFar.includes("::") || /^[A-Za-z_][A-Za-z0-9_]*=$/.test(rawSoFar) || isPsMemberCall) {
+          if (isPsMemberCall) this.dialect = "powershell";
           const inner = this.extractBalancedParen(this.input, this.pos + 1);
           if (!inner.closed) {
             this.addError("UNCLOSED_PAREN", 'Unclosed "(" in expression', this.pos);
@@ -200,6 +205,13 @@ export class ShellAstLexer {
           }
           const span = this.input.slice(this.pos, inner.endPos);
           parts.push({ type: "Literal", value: span });
+          if (isPsMemberCall || rawSoFar.includes("::")) {
+            const embeddedSubs = scanEmbeddedSubstitutions(this, inner.content, { respectSingleQuotes: true });
+            for (const sub of embeddedSubs) {
+              parts.push(sub);
+              hasCommandSubstitution = true;
+            }
+          }
           text += span;
           windowsText += span;
           this.pos = inner.endPos;

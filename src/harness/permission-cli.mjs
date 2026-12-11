@@ -1,6 +1,7 @@
 import {
   PERMISSION_MODES,
   getPermissionModeMeta,
+  isPermissionModeAllowed,
   isValidPermissionMode,
   projectReliabilityConfigForMode
 } from "#protocol/permission";
@@ -9,6 +10,7 @@ import {
   listSessionApprovalRules,
   revokeSessionApprovalRule
 } from "./approval-flow.mjs";
+import { loadEquaxisConfigLayers } from "../equaxis-config.mjs";
 
 const VALID_MODES_TEXT = PERMISSION_MODES.map((m) => m.id).join(", ");
 const PLAN_EXIT_MODES = new Set(["acceptEdits", "default", "auto"]);
@@ -28,7 +30,7 @@ export const PLAN_MODE_SYSTEM_CONSTRAINT = [
 ].join("\n");
 
 /**
- * 从环境变量读取并校验桌面/CLI 注入的 6 档权限模式。
+ * 从环境变量读取并校验桌面/CLI 注入的 7 档权限模式。
  * @param {Record<string, string | undefined>} [env]
  * @returns {string | null}
  */
@@ -44,6 +46,7 @@ export function readDesktopPermissionMode(env = process.env) {
  * @param {{ readEnvMode?: () => string | null }} [options]
  */
 export function createPermissionModeController({ readEnvMode = readDesktopPermissionMode } = {}) {
+  const usesProcessEnv = readEnvMode === readDesktopPermissionMode;
   let activeMode = readEnvMode();
   let lastEnvMode = activeMode;
   return {
@@ -58,12 +61,47 @@ export function createPermissionModeController({ readEnvMode = readDesktopPermis
     get: () => activeMode,
     set: (nextMode) => {
       activeMode = nextMode;
+      if (usesProcessEnv) {
+        if (nextMode) process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = nextMode;
+        else delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+        lastEnvMode = readEnvMode();
+      }
     }
   };
 }
 
 /**
- * 将用户输入参数规范化为已知的 6 档模式 ID（保留未知值交由 transition fail-closed 拦截）。
+ * 判定当前工作区在 Desktop Default 模式下是否处于受信任且真正生效的隔离沙箱内。
+ * 仅在受信任项目且非 host/ssh 回退时开启沙箱内无害非白名单脚本降噪放行（fail-closed）。
+ * @param {{ cwd?: string; desktopMode?: string | null; processSandboxed?: boolean; env?: Record<string, string | undefined> }} [params]
+ * @returns {boolean}
+ */
+export function resolveEffectiveShellSandboxed({
+  cwd,
+  desktopMode,
+  processSandboxed = false,
+  env = process.env
+} = {}) {
+  if (desktopMode !== "default" || !cwd) return false;
+  try {
+    const layers = loadEquaxisConfigLayers(cwd);
+    if (layers?.projectTrusted !== true) return false;
+    const rawExecEnv = String(env?.EQUAXIS_DESKTOP_EXECUTION_ENV ?? "").trim().toLowerCase();
+    if (rawExecEnv === "ssh" || rawExecEnv === "host") return false;
+    if (rawExecEnv === "cloud" || Boolean(processSandboxed)) return true;
+    const sbCfg = layers?.effective?.sandbox ?? {};
+    const enabled = sbCfg.enabled !== false;
+    const fallbackAllowed = sbCfg.fallbackAllowed === true;
+    const effectiveTier = String(sbCfg.defaultTier ?? "os-sandbox").trim().toLowerCase();
+    return enabled && !fallbackAllowed && (effectiveTier === "os-sandbox" || effectiveTier === "container");
+  } catch {
+    // catch-ok: 配置层读取失败时保守关闭沙箱自动放行（fail-closed）
+    return false;
+  }
+}
+
+/**
+ * 将用户输入参数规范化为已知的 7 档模式 ID（保留未知值交由 transition fail-closed 拦截）。
  * @param {unknown} rawArg
  * @returns {string}
  */
@@ -77,26 +115,65 @@ export function normalizePermissionModeInput(rawArg) {
 }
 
 /**
- * 校验 6 档权限模式切换合法性，并在非隔离沙箱环境下硬性拦截 bypass。
- * @param {{ currentMode?: string | null; targetMode?: unknown; sandboxed?: boolean; baseConfig?: Record<string, unknown> }} [params]
+ * 校验 7 档权限模式切换合法性，在非隔离沙箱环境下硬性拦截 bypass，并执行组织级权限模式封禁（allowedPermissionModes / disableZen / disableBypass）。
+ * @param {{ currentMode?: string | null; targetMode?: unknown; sandboxed?: boolean; baseConfig?: Record<string, unknown>; allowedPermissionModes?: readonly string[]; disableZen?: boolean; disableBypass?: boolean }} [params]
  */
 export function resolvePermissionModeTransition({
   currentMode = "default",
   targetMode,
   sandboxed = false,
-  baseConfig = {}
+  baseConfig = {},
+  allowedPermissionModes,
+  disableZen = false,
+  disableBypass = false
 } = {}) {
   const isSandboxed = Boolean(sandboxed);
+  const embeddedConstraints =
+    baseConfig && typeof baseConfig === "object" && baseConfig.permissionModeConstraints && typeof baseConfig.permissionModeConstraints === "object"
+      ? baseConfig.permissionModeConstraints
+      : {};
+  const constraints = {
+    ...(Array.isArray(allowedPermissionModes)
+      ? { allowedPermissionModes }
+      : Array.isArray(embeddedConstraints.allowedPermissionModes)
+        ? { allowedPermissionModes: embeddedConstraints.allowedPermissionModes }
+        : {}),
+    disableZen: disableZen === true || embeddedConstraints.disableZen === true,
+    disableBypass: disableBypass === true || embeddedConstraints.disableBypass === true
+  };
+  const fallbackSafeMode =
+    ["default", "plan", "dontAsk", "acceptEdits", "auto", "bypass"].find(
+      (candidate) =>
+        !(candidate === "bypass" && !isSandboxed) &&
+        isPermissionModeAllowed(candidate, constraints).allowed
+    ) ?? "default";
   const safeCurrent =
-    isValidPermissionMode(currentMode) && !(currentMode === "bypass" && !isSandboxed)
+    isValidPermissionMode(currentMode) &&
+    !(currentMode === "bypass" && !isSandboxed) &&
+    isPermissionModeAllowed(currentMode, constraints).allowed
       ? currentMode
-      : "default";
+      : fallbackSafeMode;
   const rawTarget = typeof targetMode === "string" ? targetMode.trim() : "";
 
   if (!isValidPermissionMode(rawTarget)) {
     const meta = getPermissionModeMeta(safeCurrent);
     const projected = projectReliabilityConfigForMode(baseConfig, safeCurrent, isSandboxed);
     const reason = `Unsupported permission mode "${String(targetMode ?? "")}". Valid modes: ${VALID_MODES_TEXT}.`;
+    return {
+      ok: false,
+      mode: safeCurrent,
+      meta,
+      projected,
+      summary: `${reason} Keeping "${safeCurrent}" (${meta.label}).`,
+      reason
+    };
+  }
+
+  const policyCheck = isPermissionModeAllowed(rawTarget, constraints);
+  if (!policyCheck.allowed) {
+    const meta = getPermissionModeMeta(safeCurrent);
+    const projected = projectReliabilityConfigForMode(baseConfig, safeCurrent, isSandboxed);
+    const reason = policyCheck.reason;
     return {
       ok: false,
       mode: safeCurrent,
@@ -125,17 +202,21 @@ export function resolvePermissionModeTransition({
   const meta = getPermissionModeMeta(rawTarget);
   const projected = projectReliabilityConfigForMode(baseConfig, rawTarget, isSandboxed);
   const envLabel = isSandboxed ? "isolated sandbox" : "host";
+  const summary =
+    rawTarget === "zen"
+      ? `⚠ 风险提示：已开启 ${meta.id} (${meta.label} / ${meta.labelZh}) [${envLabel}]，已无视所有风险检查、受保护路径、明文密钥拦截、连接器限制与沙箱约束，请谨慎确认每条操作`
+      : `Permission mode set to ${meta.id} (${meta.label} / ${meta.labelZh}) [${envLabel}]: ${meta.description}`;
   return {
     ok: true,
     mode: rawTarget,
     meta,
     projected,
-    summary: `Permission mode set to ${meta.id} (${meta.label} / ${meta.labelZh}) [${envLabel}]: ${meta.description}`
+    summary
   };
 }
 
 /**
- * 格式化当前权限模式状态及全部 6 档权限选项文本（供无 UI 环境或 /mode 状态展示使用）。
+ * 格式化当前权限模式状态及全部 7 档权限选项文本（供无 UI 环境或 /mode 状态展示使用）。
  * @param {string | null | undefined} currentMode
  * @param {boolean} [sandboxed]
  * @returns {string}
@@ -195,7 +276,8 @@ const MODE_ZH_DESCRIPTIONS = Object.freeze({
   plan: "强制只读探索，拦截一切写入与变更命令，输出执行计划待确认",
   auto: "受确定性安全策略与成本熔断保护的低摩擦自治执行",
   dontAsk: "严格无头拒批：仅放行只读与低风险白名单操作，需审批项自动拒绝",
-  bypass: "仅限隔离沙箱内跳过常规审批拦截（仍拦截明文密钥泄露）"
+  bypass: "仅限隔离沙箱内跳过常规审批拦截（仍拦截明文密钥泄露）",
+  zen: "高危无限制：无视所有风险放开全部权限（跳过审批、受保护路径、密钥拦截与沙箱约束）"
 });
 
 /**
@@ -221,6 +303,8 @@ export function buildModeSelectOptions(currentMode = "default", sandboxed = fals
       tagParts.push(`[${policyNote}]`, "[sandbox required]");
     } else if (item.requiresSandbox) {
       tagParts.push("[隔离沙箱可用]");
+    } else if (item.unrestricted) {
+      tagParts.push("[高危无限制]");
     }
     const suffix = tagParts.length > 0 ? ` ${tagParts.join(" ")}` : "";
     const descZh = isBypassBlocked
@@ -323,7 +407,7 @@ function applyModeTransition({
     source
   });
   updateStatus?.(ctx);
-  ctx?.ui?.notify?.(transition.summary, "info");
+  ctx?.ui?.notify?.(transition.summary, transition.mode === "zen" ? "warning" : "info");
   return transition;
 }
 
@@ -399,7 +483,7 @@ export function registerApprovalRulesCommand(pi, deps) {
 }
 
 /**
- * 注册 /mode 斜杠命令：无参且有交互 UI 时弹出 6 档菜单，无 UI 时打印格式化状态；带参时校验切换。
+ * 注册 /mode 斜杠命令：无参且有交互 UI 时弹出 7 档菜单，无 UI 时打印格式化状态；带参时校验切换。
  * @param {any} pi
  * @param {any} deps
  */
@@ -448,6 +532,16 @@ export function registerPermissionModeCommand(pi, deps) {
           }
           if (!selected) return;
           const targetMode = parsePermissionModeSelection(selected) ?? selected;
+          if (targetMode === "zen" && currentMode !== "zen" && canUseInteractiveSelect(ctx, { allowRpc: false })) {
+            const confirmed = await ctx.ui.confirm?.(
+              "⚠ 确认开启 Zen 模式（无视所有风险）",
+              "Zen 模式将无视所有风险并放开全部权限：跳过审批、受保护路径（.env/.git）、明文密钥拦截、连接器限制与 OS 沙箱隔离。确定继续？"
+            );
+            if (!confirmed) {
+              ctx?.ui?.notify?.("已取消切换 Zen 模式", "info");
+              return;
+            }
+          }
           applyModeTransition({
             ctx,
             currentMode,
@@ -466,12 +560,30 @@ export function registerPermissionModeCommand(pi, deps) {
       }
 
       const targetMode = normalizePermissionModeInput(rawArg);
+      const currentConfig = getConfig?.();
+      const orgConstraints =
+        currentConfig && typeof currentConfig === "object" ? currentConfig.permissionModeConstraints : undefined;
+      if (
+        targetMode === "zen" &&
+        currentMode !== "zen" &&
+        isPermissionModeAllowed("zen", orgConstraints).allowed &&
+        canUseInteractiveSelect(ctx, { allowRpc: false })
+      ) {
+        const confirmed = await ctx.ui.confirm?.(
+          "⚠ 确认开启 Zen 模式（无视所有风险）",
+          "Zen 模式将无视所有风险并放开全部权限：跳过审批、受保护路径（.env/.git）、明文密钥拦截、连接器限制与 OS 沙箱隔离。确定继续？"
+        );
+        if (!confirmed) {
+          ctx?.ui?.notify?.("已取消切换 Zen 模式", "info");
+          return;
+        }
+      }
       applyModeTransition({
         ctx,
         currentMode,
         targetMode,
         sandboxed,
-        baseConfig: getConfig?.(),
+        baseConfig: currentConfig,
         setActiveMode,
         trace,
         updateStatus,

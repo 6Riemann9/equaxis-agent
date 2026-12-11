@@ -5,7 +5,7 @@ import { DREAM_DEFAULTS, MEMORY_LIMITS } from "#protocol/memory-port";
 import { readMemoryIndex, scanMemoryFiles } from "./scanner.mjs";
 import { atomicWriteFile, ensureMemoryLayout, executeMemoryCommand } from "./store.mjs";
 import { listTranscriptSessions, readRecentTranscripts } from "./transcripts.mjs";
-import { buildWikiGraph } from "./wiki-graph.mjs";
+import { buildWikiGraph, collectFileTargetKeys, rewriteWikiLinksInContent } from "./wiki-graph.mjs";
 
 const DREAM_STATE_FILE = ".dream-state.json";
 const DREAM_LOCK_FILE = ".dream.lock";
@@ -352,6 +352,7 @@ export function buildMemoryIndexContent({
 
 function deterministicConsolidation(memoryRoot, files, { nowMs }) {
   const dedupedPaths = [];
+  const dedupReplacements = new Map();
   const relativeDateWarnings = [];
 
   // 1. 去重：规范化标题与正文哈希完全一致的旧笔记保留最新一份
@@ -369,13 +370,17 @@ function deterministicConsolidation(memoryRoot, files, { nowMs }) {
   for (const group of groups.values()) {
     if (group.length <= 1) continue;
     group.sort((a, b) => b.mtimeMs - a.mtimeMs || a.relPath.localeCompare(b.relPath));
+    const keeper = group[0];
     for (const staleDup of group.slice(1)) {
       const delRes = executeMemoryCommand(
         memoryRoot,
         { command: "delete", path: staleDup.relPath },
         { now: () => nowMs }
       );
-      if (delRes.ok) dedupedPaths.push(staleDup.relPath);
+      if (delRes.ok) {
+        dedupedPaths.push(staleDup.relPath);
+        dedupReplacements.set(staleDup.relPath, { relPath: keeper.relPath, name: keeper.name });
+      }
     }
   }
 
@@ -393,7 +398,55 @@ function deterministicConsolidation(memoryRoot, files, { nowMs }) {
     }
   }
 
-  return { dedupedPaths, relativeDateWarnings };
+  return { dedupedPaths, dedupReplacements, relativeDateWarnings };
+}
+
+function repairBrokenLinksFromRemovedFiles(survivingFiles, removedFiles, dedupReplacements) {
+  const repairedBrokenLinks = [];
+  if (!removedFiles.length || !survivingFiles.length) return repairedBrokenLinks;
+
+  const survivingTargetKeys = new Set();
+  for (const file of survivingFiles) {
+    for (const key of collectFileTargetKeys(file.relPath, file.name)) {
+      survivingTargetKeys.add(key);
+    }
+  }
+
+  const repairPlans = [];
+  for (const removed of removedFiles) {
+    const rawKeys = collectFileTargetKeys(removed.relPath, removed.name);
+    const targetKeys = new Set([...rawKeys].filter((key) => !survivingTargetKeys.has(key)));
+    if (targetKeys.size === 0) continue;
+    const keeper = dedupReplacements.get(removed.relPath) ?? null;
+    const replacementStem = keeper ? path.posix.basename(keeper.relPath, ".md") : null;
+    repairPlans.push({ removed, targetKeys, keeper, replacementStem });
+  }
+
+  if (!repairPlans.length) return repairedBrokenLinks;
+
+  for (const file of survivingFiles) {
+    let current = file.raw;
+    for (const plan of repairPlans) {
+      const res = rewriteWikiLinksInContent(current, plan.targetKeys, plan.replacementStem, {
+        newRelPath: plan.keeper?.relPath ?? null,
+        sourceRelPath: file.relPath
+      });
+      if (!res.changed) continue;
+      if (Buffer.byteLength(res.content, "utf8") > MEMORY_LIMITS.MAX_FILE_BYTES) continue;
+      current = res.content;
+      repairedBrokenLinks.push({
+        sourcePath: file.relPath,
+        target: plan.removed.relPath,
+        action: plan.replacementStem ? "rewritten" : "removed",
+        ...(plan.keeper ? { replacement: plan.keeper.relPath } : {})
+      });
+    }
+    if (current !== file.raw) {
+      atomicWriteFile(file.absPath, current);
+    }
+  }
+
+  return repairedBrokenLinks;
 }
 
 /**
@@ -463,8 +516,17 @@ export async function runDreamCycle(
       indexBytes: existingIndex.rawBytes,
       indexTruncated: existingIndex.truncated,
       existingFiles: initialFiles.length,
-      brokenLinks: initialGraph.brokenLinks.length
+      brokenLinks: initialGraph.brokenLinks.length,
+      brokenLinkDetails: initialGraph.brokenLinks.slice(0, 50)
     };
+    const backlinksByPath = new Map();
+    for (const edge of initialGraph.edges) {
+      if (!edge.target || edge.target.startsWith("unresolved:")) continue;
+      const list = backlinksByPath.get(edge.target) ?? [];
+      if (!list.includes(edge.source)) list.push(edge.source);
+      backlinksByPath.set(edge.target, list);
+    }
+    for (const list of backlinksByPath.values()) list.sort();
 
     // Phase 2: Gather（读取自上次 Dream 以来新增会话样本）
     const transcripts = readRecentTranscripts(resolvedRoot, {
@@ -477,7 +539,7 @@ export async function runDreamCycle(
       turnsSampled: transcripts.reduce((sum, item) => sum + item.turnCount, 0)
     };
 
-    // Phase 3: Consolidate（可选轻量模型整合 + 确定性去重与时间锚点检测）
+    // Phase 3: Consolidate（可选轻量模型整合 + 确定性去重、反向断链修复与时间锚点检测）
     let modelApplied = false;
     let modelActions = 0;
     if (typeof consolidateModel === "function") {
@@ -489,7 +551,10 @@ export async function runDreamCycle(
           name: f.name,
           type: f.type,
           area: f.area,
+          hasFrontmatter: f.hasFrontmatter,
           description: f.description,
+          backlinks: backlinksByPath.get(f.relPath) ?? [],
+          bodyPreview: String(f.body ?? "").replace(/\s+/g, " ").trim().slice(0, 240),
           age: f.age
         })),
         transcripts,
@@ -506,26 +571,37 @@ export async function runDreamCycle(
       ? scanMemoryFiles(resolvedRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs })
       : initialFiles;
     const detResult = deterministicConsolidation(resolvedRoot, postModelFiles, { nowMs });
+
+    // Phase 4: Prune & Index（确定性断链清理、按分组重建 MEMORY.md 严格 <= 200 行 / 25 KB 并提交状态）
+    const dedupedSet = new Set(detResult.dedupedPaths);
+    let finalFiles = dedupedSet.size > 0
+      ? postModelFiles.filter((file) => !dedupedSet.has(file.relPath))
+      : postModelFiles;
+    const survivingPaths = new Set(finalFiles.map((file) => file.relPath));
+    const removedFiles = initialFiles.filter((file) => !survivingPaths.has(file.relPath));
+    const repairedBrokenLinks = repairBrokenLinksFromRemovedFiles(
+      finalFiles,
+      removedFiles,
+      detResult.dedupReplacements
+    );
+    if (repairedBrokenLinks.length > 0) {
+      finalFiles = scanMemoryFiles(resolvedRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs });
+    }
     const consolidate = {
       modelApplied,
       modelActions,
       dedupedCount: detResult.dedupedPaths.length,
       dedupedPaths: detResult.dedupedPaths,
+      repairedBrokenLinks,
       relativeDateWarnings: detResult.relativeDateWarnings
     };
-
-    // Phase 4: Prune & Index（按分组重建 MEMORY.md 严格 <= 200 行 / 25 KB，并提交状态）
-    const dedupedSet = new Set(detResult.dedupedPaths);
-    const finalFiles = dedupedSet.size > 0
-      ? postModelFiles.filter((file) => !dedupedSet.has(file.relPath))
-      : postModelFiles;
     const nextIndexContent = buildMemoryIndexContent({
       existingIndexRaw: existingIndex.content,
       files: finalFiles
     });
     atomicWriteFile(path.join(resolvedRoot, "MEMORY.md"), nextIndexContent);
     const rebuiltIndex = readMemoryIndex(resolvedRoot);
-    const finalGraph = (modelApplied || dedupedSet.size > 0)
+    const finalGraph = (modelApplied || dedupedSet.size > 0 || repairedBrokenLinks.length > 0)
       ? buildWikiGraph(resolvedRoot, { limit: 500, maxFiles: Infinity, now: nowMs })
       : initialGraph;
 

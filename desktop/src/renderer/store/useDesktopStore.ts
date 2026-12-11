@@ -4,7 +4,8 @@ import type {
   PermissionMode,
   RegisteredProjectItem,
   SessionMetaOverride,
-  SshHostEntry
+  SshHostEntry,
+  TopNavMode
 } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { registerLocaleHook, type Locale } from "../lib/i18n";
@@ -41,6 +42,12 @@ import type {
   TodosSlice,
   UpdateSessionTaskInput
 } from "./slices/types";
+import { normalizeClientPath } from "./slices/types";
+import {
+  hasScopedWindowLaunchParams,
+  readLastSessionState,
+  resolveStartupWorkspaceCwd
+} from "./slices/last-session-state";
 import { createWorkspaceSlice } from "./slices/workspace-slice";
 
 export type {
@@ -192,7 +199,26 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
           throw new Error("Bootstrap payload is empty or invalid");
         }
 
-        const initialCwd = bootstrap.defaultCwd || "";
+        const savedLastState = readLastSessionState();
+        const hasExplicitWindowTarget = hasScopedWindowLaunchParams(
+          typeof window !== "undefined" ? window.location?.search : ""
+        );
+        const rawDefaultCwd = bootstrap.defaultCwd || "";
+        const initialCwd = resolveStartupWorkspaceCwd({
+          savedCwd: savedLastState?.cwd,
+          defaultCwd: rawDefaultCwd,
+          recentWorkspaces: bootstrap.recentWorkspaces,
+          registeredProjects,
+          hasExplicitLaunchTarget: hasExplicitWindowTarget
+        });
+        if (
+          initialCwd &&
+          normalizeClientPath(initialCwd) !== normalizeClientPath(rawDefaultCwd) &&
+          typeof api.switchWorkspace === "function"
+        ) {
+          await api.switchWorkspace({ cwd: initialCwd }).catch(() => undefined);
+        }
+
         const effectiveSettings = serverSettings ?? get().settings;
         const projCfg = initialCwd
           ? await api.projectConfigGet({ projectPath: initialCwd }).catch(() => null)
@@ -243,15 +269,48 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
             mediaQuery.removeEventListener?.("change", onSystemThemeChange);
         }
 
+        const initialTopMode: TopNavMode =
+          !hasExplicitWindowTarget && savedLastState?.topMode
+            ? savedLastState.topMode
+            : get().topMode;
+        const initialCwdKey = normalizeClientPath(initialCwd);
+        const baseRecent = bootstrap.recentWorkspaces ?? (initialCwd ? [initialCwd] : []);
+        const restoredRecent =
+          initialCwd && initialCwdKey !== normalizeClientPath(rawDefaultCwd)
+            ? [
+                initialCwd,
+                ...baseRecent.filter((p) => normalizeClientPath(p) !== initialCwdKey)
+              ].slice(0, 8)
+            : baseRecent;
+        const restoredLastActive =
+          !hasExplicitWindowTarget && savedLastState?.lastActiveSessionByMode
+            ? {
+                chat: savedLastState.lastActiveSessionByMode.chat ?? null,
+                code: savedLastState.lastActiveSessionByMode.code ?? null
+              }
+            : get().lastActiveSessionByMode;
+        const preferredSettingsProject =
+          registeredProjects.find((p) => normalizeClientPath(p.path) === initialCwdKey)?.path ??
+          registeredProjects[0]?.path ??
+          (initialCwd || null);
+
         set({
           bootstrapping: false,
           bootstrapError: null,
           bootstrap,
           cwd: initialCwd,
           activeSessionCwd: initialCwd,
-          recentWorkspaces: bootstrap.recentWorkspaces ?? (initialCwd ? [initialCwd] : []),
+          topMode: initialTopMode,
+          ...(initialTopMode !== get().topMode
+            ? {
+                navHistory: [{ topMode: initialTopMode, sidebarView: "sessions" as const }],
+                navHistoryIndex: 0
+              }
+            : {}),
+          lastActiveSessionByMode: restoredLastActive,
+          recentWorkspaces: restoredRecent,
           registeredProjects,
-          settingsSelectedProject: registeredProjects[0]?.path ?? (initialCwd || null),
+          settingsSelectedProject: preferredSettingsProject,
           models,
           projectDefaultModel,
           projectDefaultPermissionMode,
@@ -273,7 +332,12 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         }
 
         if (initialCwd) {
-          await get().refreshWorkspace(initialCwd);
+          await get().refreshWorkspace(initialCwd, {
+            restoreSavedSession: !hasExplicitWindowTarget,
+            preferredSessionId: !hasExplicitWindowTarget
+              ? savedLastState?.activeSessionId ?? null
+              : null
+          });
         }
 
         const resolvedSettings = serverSettings ?? get().settings;

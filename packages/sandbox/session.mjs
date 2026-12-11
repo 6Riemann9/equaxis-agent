@@ -4,6 +4,7 @@ import { createContainerSession } from "./container-session.mjs";
 import { classifySandboxDenial, executeInSandbox } from "./executor.mjs";
 import {
   createNetworkFilterProxy,
+  normalizeTunFakeIpMode,
   parseHostPort,
   startUnixSocketProxyBridge
 } from "./network-proxy.mjs";
@@ -77,6 +78,7 @@ export {
  * @property {(cwd: string, env?: NodeJS.ProcessEnv) => any | Promise<any>} resolveSpec
  * @property {(ctx: { spec: any; cwd: string }) => { shell: string; args: string[]; kind: string }} [resolveShell]
  * @property {(escalation: any) => Promise<{ approved?: boolean; rememberForSession?: boolean }>} [onEscalation]
+ * @property {boolean | "dns" | "off" | "all"} [allowTunFakeIp]
  * @property {(ev: { spec: any; command: string; cwd: string; result: SandboxExecutionOutcome }) => void} [onExecutionEvent]
  */
 
@@ -321,21 +323,23 @@ export function createSandboxSession(options = {}) {
   }
 
   function resolveFakeIpPolicyFlag(execOpts) {
-    if (execOpts?.allowTunFakeIp !== undefined) return execOpts.allowTunFakeIp;
-    if (options.allowTunFakeIp !== undefined) return options.allowTunFakeIp;
+    if (execOpts?.allowTunFakeIp !== undefined) return normalizeTunFakeIpMode(execOpts.allowTunFakeIp);
+    if (options.allowTunFakeIp !== undefined) return normalizeTunFakeIpMode(options.allowTunFakeIp);
     const rawEnv = execOpts?.baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP ??
       options.baseEnv?.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP;
-    if (rawEnv === "1" || rawEnv === "true") return true;
-    if (rawEnv === "dns") return "dns";
-    return false;
+    return normalizeTunFakeIpMode(rawEnv);
   }
 
   function mergedAllowedHosts(specHosts = []) {
     return [...new Set([...sessionAllowedHosts, ...(specHosts ?? [])])];
   }
 
+  function needsProxyForNetwork(network) {
+    return network === "allowlist" || network === "loopback" || network === "full";
+  }
+
   async function ensureProxyForSpec(spec, allowTunFakeIp = false) {
-    if (spec.network !== "allowlist" && spec.network !== "loopback") {
+    if (!needsProxyForNetwork(spec.network)) {
       return null;
     }
     if (spec.tier === "ssh") {
@@ -344,13 +348,14 @@ export function createSandboxSession(options = {}) {
     if (options.enableNetworkProxy === false) {
       return null;
     }
+    const allowLoopback = spec.network === "loopback" || spec.network === "full";
     if (!proxy) {
       if (!proxyStartPromise) {
         proxyStartPromise = (async () => {
           const p = createNetworkFilterProxy({
             policy: spec.network,
             allowedHosts: mergedAllowedHosts(spec.allowedHosts),
-            allowLoopback: spec.network === "loopback",
+            allowLoopback,
             allowTunFakeIp,
             lookupImpl: options.lookupImpl
           });
@@ -366,7 +371,7 @@ export function createSandboxSession(options = {}) {
       proxy.updatePolicy({
         policy: spec.network,
         allowedHosts: mergedAllowedHosts(spec.allowedHosts),
-        allowLoopback: spec.network === "loopback",
+        allowLoopback,
         allowTunFakeIp
       });
     }
@@ -445,7 +450,7 @@ export function createSandboxSession(options = {}) {
       const needsIsolatedProxy =
         Boolean(execOpts.isolatedProxy) ||
         (inFlightExecs > 1 &&
-          (effectiveSpec.network === "allowlist" || effectiveSpec.network === "loopback") &&
+          needsProxyForNetwork(effectiveSpec.network) &&
           effectiveSpec.tier !== "ssh" &&
           options.enableNetworkProxy !== false);
 
@@ -454,14 +459,14 @@ export function createSandboxSession(options = {}) {
       let oneShotProxy = null;
       if (needsIsolatedProxy) {
         if (
-          (effectiveSpec.network === "allowlist" || effectiveSpec.network === "loopback") &&
+          needsProxyForNetwork(effectiveSpec.network) &&
           effectiveSpec.tier !== "ssh" &&
           options.enableNetworkProxy !== false
         ) {
           oneShotProxy = createNetworkFilterProxy({
             policy: effectiveSpec.network,
             allowedHosts: mergedAllowedHosts(effectiveSpec.allowedHosts),
-            allowLoopback: effectiveSpec.network === "loopback",
+            allowLoopback: effectiveSpec.network === "loopback" || effectiveSpec.network === "full",
             allowTunFakeIp,
             lookupImpl: options.lookupImpl
           });
@@ -793,6 +798,7 @@ export function createSandboxSession(options = {}) {
           onData,
           signal,
           baseEnv: mergedEnv,
+          ...(opsOptions.allowTunFakeIp !== undefined ? { allowTunFakeIp: opsOptions.allowTunFakeIp } : {}),
           onEscalation
         });
 

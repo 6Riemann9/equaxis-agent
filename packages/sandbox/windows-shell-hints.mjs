@@ -209,8 +209,10 @@ export function describeWindowsSandboxShell({
   if (platform !== "win32" || !routedToPowerShell) {
     return null;
   }
-  const shellLabel = shellKind === "pwsh" ? "PowerShell 7 (pwsh)" : "Windows PowerShell 5.1";
-  return `Windows os-sandbox executes commands via ${shellLabel} (MSYS2 Git Bash cannot start under Restricted Token); do not use bash '&&', '||', or '/dev/null'—use ';', '$LASTEXITCODE', and '$null'.`;
+  if (shellKind === "pwsh") {
+    return "Windows os-sandbox uses PowerShell 7 (pwsh); '&&' and '||' are supported, use '$null' instead of '/dev/null'.";
+  }
+  return "Windows os-sandbox uses Windows PowerShell 5.1; do not use '&&', '||', or '/dev/null'—use ';', '$LASTEXITCODE', and '$null'.";
 }
 
 /**
@@ -261,7 +263,7 @@ export function buildWindowsSandboxBashToolMetadata(
 
   return {
     description: baseDescription ? `${baseDescription}\n${guidanceSuffix}` : guidanceSuffix,
-    promptSnippet: `Execute shell commands (${shellBadge} under Windows os-sandbox; do not use bash '&&', '||', or '/dev/null')`,
+    promptSnippet: `Execute shell commands (${shellBadge})`,
     promptGuidelines: [...(fallbackGuidelines ?? []), winHint]
   };
 }

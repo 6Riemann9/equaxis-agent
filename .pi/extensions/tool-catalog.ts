@@ -1,9 +1,22 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { isUnrestrictedPermissionMode } from "#protocol/permission";
 import { createLazyService } from "../../src/lazy-lifecycle.mjs";
 
 interface ToolCatalogExtensionOptions {
   loadCatalog?: () => Promise<typeof import("../../src/tool-catalog.mjs")["defaultToolCatalog"]>;
+  maxCandidates?: number;
+}
+
+interface CandidateEntry {
+  name: string;
+  namespace: string;
+  summary: string;
+  score: number;
+  kind?: string;
+  connector?: string;
+  policy?: string;
+  blocked?: boolean;
 }
 
 export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCatalogExtensionOptions = {}): void {
@@ -14,12 +27,53 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     load: options.loadCatalog ?? (async () => (await import("../../src/tool-catalog.mjs")).defaultToolCatalog)
   });
 
+  // 仅当运行时存在桌面连接器策略环境变量时才按需加载 loop-guard，保持启动阶段零重依赖
+  let connectorPolicyEvaluatorPromise: Promise<{
+    evaluateConnectorPolicy?: (
+      toolName: string,
+      rawPoliciesJson?: string
+    ) => { matched: boolean; connector?: string; policy?: string };
+  } | null> | null = null;
+
+  async function resolveCandidatePolicies(candidates: CandidateEntry[]): Promise<CandidateEntry[]> {
+    if (isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE)) return candidates;
+    const rawPolicies = process.env.EQUAXIS_DESKTOP_CONNECTOR_POLICIES;
+    if (!rawPolicies?.trim() || candidates.length === 0) return candidates;
+    if (!connectorPolicyEvaluatorPromise) {
+      connectorPolicyEvaluatorPromise = import("../../src/harness/loop-guard.mjs").catch(() => null);
+    }
+    const mod = await connectorPolicyEvaluatorPromise;
+    const evaluate = mod?.evaluateConnectorPolicy;
+    if (typeof evaluate !== "function") return candidates;
+
+    return candidates.map((candidate) => {
+      let verdict = evaluate(candidate.name, rawPolicies);
+      if ((!verdict?.matched || !verdict.policy) && candidate.connector) {
+        verdict = evaluate(`${candidate.connector}:${candidate.name}`, rawPolicies);
+      }
+      if (!verdict?.matched || !verdict.policy) return candidate;
+      return {
+        ...candidate,
+        ...(verdict.connector && !candidate.connector ? { connector: verdict.connector } : {}),
+        policy: verdict.policy,
+        ...(verdict.policy === "block" ? { blocked: true } : {})
+      };
+    });
+  }
+
+  function tokenizeSearchQuery(query: string): string[] {
+    return String(query ?? "")
+      .toLowerCase()
+      .split(/[^\p{L}\p{N}_.-]+/u)
+      .filter((token) => token.length > 1);
+  }
+
   /** Live MCP tools (mcp__server__tool) from the kernel's registry. Pi < 1.x
    * has no dynamic MCP registration; the guard keeps the dual-kernel build
    * working. Deferred/codemode MCP tools are invisible to the static catalog
    * — without this merge, tool_search can never discover them, which defeats
    * the deferred exposure model (skill-embedded MCP included). */
-  function liveMcpCandidates(query: string, namespaceFilter?: string): Array<{ name: string; namespace: string; summary: string; score: number; kind: string }> {
+  function liveMcpCandidates(query: string, namespaceFilter?: string): CandidateEntry[] {
     const getAllTools = (pi as unknown as { getAllTools?: () => Array<{ name: string; namespace?: string; description?: string; exposure?: string }> }).getAllTools;
     if (typeof getAllTools !== "function") return [];
     let tools: Array<{ name: string; namespace?: string; description?: string; exposure?: string }>;
@@ -29,7 +83,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
       // catch-ok: 运行期暂未暴露 MCP 工具列表时安全回退空列表。
       return [];
     }
-    const queryTokens = String(query ?? "").toLowerCase().split(/[^a-z0-9_.-]+/).filter((token) => token.length > 1);
+    const queryTokens = tokenizeSearchQuery(query);
     const candidates: Array<{ name: string; namespace: string; summary: string; score: number; kind: string }> = [];
     for (const tool of tools) {
       if (!tool?.name?.startsWith("mcp__")) continue;
@@ -106,7 +160,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
     query: string,
     namespaceFilter: string | undefined,
     excludeNames: Set<string>
-  ): Array<{ name: string; namespace: string; summary: string; score: number; kind: string }> {
+  ): CandidateEntry[] {
     const getAllTools = (pi as unknown as {
       getAllTools?: () => Array<{ name: string; namespace?: unknown; description?: string; exposure?: string }>;
     }).getAllTools;
@@ -119,8 +173,8 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
       return [];
     }
     const activeSet = getActiveToolSet(pi);
-    const queryTokens = String(query ?? "").toLowerCase().split(/[^a-z0-9_.-]+/).filter((token) => token.length > 1);
-    const candidates: Array<{ name: string; namespace: string; summary: string; score: number; kind: string }> = [];
+    const queryTokens = tokenizeSearchQuery(query);
+    const candidates: CandidateEntry[] = [];
     for (const tool of tools) {
       if (!tool?.name || tool.name === "tool_search" || tool.name.startsWith("mcp__")) continue;
       if (tool.exposure === "hidden") continue;
@@ -148,11 +202,61 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
   }
 
   /**
-   * 按需增量激活匹配的工具（覆盖 MCP 与 defaultActive: false 的延迟扩展工具）：
-   * 仅对存在于 getAllTools()、非 hidden 且尚未激活的工具调用 setActiveTools。
+   * 按需增量激活高置信匹配工具（覆盖 MCP 与 defaultActive: false 的延迟扩展工具）：
+   * - 跳过被连接器策略 `"block"` 拦截的工具，防止无意义修改 `tools[]` 破坏 KV Cache；
+   * - 按相对最高分与显式点名收敛激活数（高分存在时不误激活低分长尾噪声工具）。
    */
-  function activateMatchedTools(api: ExtensionAPI, candidates: Array<{ name: string; kind: string }>): string[] {
-    if (!candidates.length) return [];
+  function activateMatchedTools(
+    api: ExtensionAPI,
+    candidates: CandidateEntry[],
+    options: { query?: string; limit?: number; activate?: boolean } = {}
+  ): string[] {
+    if (options.activate === false || !candidates.length) return [];
+    const rawQuery = String(options.query ?? "").trim();
+    if (!rawQuery) return [];
+
+    const queryTokenSet = new Set(tokenizeSearchQuery(rawQuery));
+
+    // topScore 必须基于全量候选计算，防止高分工具被 connector block 后由低分噪声递补激活
+    const topScore = Math.max(...candidates.map((c) => c.score ?? 0));
+    if (topScore <= 0) return [];
+
+    const minActivationScore =
+      topScore >= 4 ? Math.max(3, Math.ceil(topScore * 0.5)) : topScore;
+
+    // 跨 >=3 个命名空间且 >=8 个 token 的宽泛工具盘点默认仅返回目录清单，避免整轮触发激活改写 tools[] 打穿 KV Cache
+    if (options.activate === undefined && queryTokenSet.size >= 8) {
+      const qualifiedNamespaces = new Set(
+        candidates
+          .filter((c) => (c.score ?? 0) >= minActivationScore)
+          .map((c) => c.namespace)
+          .filter(Boolean)
+      );
+      if (qualifiedNamespaces.size >= 3) {
+        return [];
+      }
+    }
+
+    const eligible = candidates.filter((c) => !c.blocked && c.policy !== "block");
+    if (!eligible.length) return [];
+
+    const lowerQuery = rawQuery.toLowerCase();
+    const isExplicitlyNamed = (name: string) => {
+      const lowerName = name.toLowerCase();
+      return queryTokenSet.has(lowerName) || lowerQuery.includes(lowerName);
+    };
+
+    const maxAutoActivate = Math.min(Math.max(1, Number(options.limit ?? 5)), 3);
+    const selected: CandidateEntry[] = [];
+    for (const candidate of eligible) {
+      const explicit = isExplicitlyNamed(candidate.name);
+      if ((candidate.score ?? 0) < minActivationScore && !explicit) continue;
+      if (selected.length < maxAutoActivate || explicit) {
+        selected.push(candidate);
+      }
+    }
+    if (!selected.length) return [];
+
     const controller = api as unknown as {
       getAllTools?: () => Array<{ name: string; exposure?: string }>;
       getActiveTools?: () => string[];
@@ -167,7 +271,7 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
         allTools.filter((tool) => tool?.name && tool.exposure !== "hidden").map((tool) => tool.name)
       );
       const additions: string[] = [];
-      for (const candidate of candidates) {
+      for (const candidate of selected) {
         if (!candidate?.name || activeSet.has(candidate.name)) continue;
         // 兼容未提供 getAllTools 的轻量运行期 mock：此时仍对 mcp/deferred 候选放行。
         const canActivate =
@@ -189,54 +293,82 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
 
   const ToolSearchSchema = Type.Object({
     query: Type.String({ minLength: 1, description: "Task or capability to search for" }),
-    namespace: Type.Optional(Type.String({ description: "Optional namespace such as workspace, memory, web, or execution" })),
+    namespace: Type.Optional(Type.String({ description: "Optional namespace filter" })),
     limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, default: 5 })),
-    maxTokens: Type.Optional(Type.Integer({ minimum: 50, maximum: 4000, default: 1200 }))
+    maxTokens: Type.Optional(Type.Integer({ minimum: 50, maximum: 4000, default: 1200 })),
+    activate: Type.Optional(
+      Type.Boolean({ default: true, description: "Auto-activate matches; set false when just listing tools" })
+    )
   });
+
+  let lastSessionCwd: string | undefined;
+
+  pi.on("session_start", async (_event, ctx) => {
+    lastSessionCwd = ctx?.cwd;
+  });
+
+  async function resolveDefaultSearchLimit(ctx?: { cwd?: string }): Promise<number> {
+    const explicit = Number(options.maxCandidates);
+    if (Number.isFinite(explicit) && explicit >= 1) {
+      return Math.min(10, Math.max(1, Math.trunc(explicit)));
+    }
+    const targetCwd = ctx?.cwd ?? lastSessionCwd;
+    if (!targetCwd) return 5;
+    try {
+      const { loadEquaxisConfig } = await import("../../src/equaxis-config.mjs");
+      const cfg = loadEquaxisConfig(targetCwd);
+      const configured = Number(cfg?.reliability?.toolRouting?.maxCandidates ?? 5);
+      if (Number.isFinite(configured) && configured >= 1) {
+        return Math.min(10, Math.max(1, Math.trunc(configured)));
+      }
+    } catch {
+      // catch-ok: 工作区无配置或测试 mock 受限时安全回退默认 5 个候选
+    }
+    return 5;
+  }
 
   pi.registerTool<typeof ToolSearchSchema, Record<string, unknown>>({
     name: "tool_search",
     label: "Tool Search",
     description:
-      "Search and auto-activate deferred Equaxis & MCP tools on demand (including web_search, web_crawl, browser_action, swarm, subagent_*, companion_*, wiki_*, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, and MCP tools).",
+      "Search and auto-activate deferred Equaxis & MCP tools (browser_action, swarm, subagent_*, wiki_*, lsp_query, skill_*, ast_*, code_graph_*, MCP).",
     promptSnippet: "Find and activate deferred Equaxis/MCP tools by task or capability",
     promptGuidelines: [
-      "Specialty tools (web_search, web_crawl, browser_action, swarm, subagent_*, companion_*, wiki_*, lsp_query, skill_*, settings_panel, ast_*, code_graph_*, MCP tools) start deferred to keep context slim; call tool_search to activate them before use.",
-      "Prefer the highest-scoring candidate, then call the newly activated tool on the next turn."
+      "Deferred specialty tools (browser_action, swarm, subagent_*, wiki_*, lsp_query, skill_*, ast_*, code_graph_*, MCP) start hidden; call tool_search to activate them before use."
     ],
     parameters: ToolSearchSchema,
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const mcpResults = liveMcpCandidates(params.query, params.namespace);
-      const limit = params.limit ?? 5;
+      const limit = params.limit ?? (await resolveDefaultSearchLimit(ctx as { cwd?: string } | undefined));
       const init = await catalogService.tryEnsure();
       if (!init.ok) {
         const fallbackExt = liveExtensionCandidates(params.query, params.namespace, new Set(mcpResults.map((item) => item.name)));
-        const merged = [...mcpResults, ...fallbackExt].slice(0, limit);
-        const activated = activateMatchedTools(pi, merged);
+        const merged = await resolveCandidatePolicies([...mcpResults, ...fallbackExt].slice(0, limit));
+        const activated = activateMatchedTools(pi, merged, {
+          query: params.query,
+          limit,
+          activate: params.activate
+        });
+        const blocked = merged
+          .filter((item) => item.blocked)
+          .map((item) => ({ name: item.name, connector: item.connector ?? null, policy: "block" }));
+        const payload = {
+          query: params.query,
+          candidates: merged,
+          activated,
+          ...(blocked.length > 0 ? { blocked } : {}),
+          degraded: true,
+          service: catalogService.name,
+          status: init.status,
+          reason: init.reason
+        };
         return {
-          content: [{
-            type: "text",
-            text: JSON.stringify({
-              query: params.query,
-              candidates: merged,
-              activated,
-              degraded: true,
-              service: catalogService.name,
-              status: init.status,
-              reason: init.reason
-            }, null, 2)
-          }],
+          content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
           details: {
-            query: params.query,
-            candidates: merged,
-            activated,
+            ...payload,
             catalogSize: 0,
             mcpCandidates: mcpResults.length,
-            extensionCandidates: fallbackExt.length,
-            degraded: true,
-            service: catalogService.name,
-            status: init.status,
-            reason: init.reason
+            extensionCandidates: fallbackExt.length
           }
         };
       }
@@ -261,14 +393,25 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
         (a: { name: string; score?: number }, b: { name: string; score?: number }) =>
           (b.score ?? 0) - (a.score ?? 0) || a.name.localeCompare(b.name)
       );
-      const merged = [...mcpResults, ...rankedTools].slice(0, limit);
-      const activated = activateMatchedTools(pi, merged);
+      const merged = await resolveCandidatePolicies([...mcpResults, ...rankedTools].slice(0, limit));
+      const activated = activateMatchedTools(pi, merged, {
+        query: params.query,
+        limit,
+        activate: params.activate
+      });
+      const blocked = merged
+        .filter((item) => item.blocked)
+        .map((item) => ({ name: item.name, connector: item.connector ?? null, policy: "block" }));
+      const payload = {
+        query: params.query,
+        candidates: merged,
+        activated,
+        ...(blocked.length > 0 ? { blocked } : {})
+      };
       return {
-        content: [{ type: "text", text: JSON.stringify({ query: params.query, candidates: merged, activated }, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
         details: {
-          query: params.query,
-          candidates: merged,
-          activated,
+          ...payload,
           catalogSize: defaultToolCatalog.size,
           mcpCandidates: mcpResults.length,
           extensionCandidates: extResults.length

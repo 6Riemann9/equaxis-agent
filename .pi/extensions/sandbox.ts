@@ -6,12 +6,14 @@ import {
   createSandboxEscalationEvent,
   encodeStructuredApprovalStatus
 } from "#protocol/approval-events";
+import { isUnrestrictedPermissionMode } from "#protocol/permission";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
 import {
   buildWindowsSandboxBashToolMetadata,
   createSandboxSession,
   generateWindowsSandboxUserSetupScript,
   listSshHosts,
+  normalizeTunFakeIpMode,
   resolveDefaultPowerShell
 } from "#sandbox";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
@@ -48,6 +50,7 @@ interface SandboxConfigShape {
   network?: {
     policy?: string;
     allowedHosts?: string[];
+    allowTunFakeIp?: "dns" | "off" | "all" | boolean;
   };
   escalation?: {
     mode?: "prompt" | "deny";
@@ -103,6 +106,14 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     return out;
   }
 
+  function resolveConfiguredFakeIpMode(): "dns" | boolean {
+    const rawEnv = process.env.EQUAXIS_SANDBOX_ALLOW_TUN_FAKE_IP;
+    if (typeof rawEnv === "string" && rawEnv.trim() !== "") {
+      return normalizeTunFakeIpMode(rawEnv);
+    }
+    return normalizeTunFakeIpMode(sandboxCfg().network?.allowTunFakeIp ?? "dns");
+  }
+
   function ensureSession(cwd?: string) {
     if (cwd) services.configure(cwd);
     if (!session) {
@@ -112,6 +123,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
         projectRoot: services.cwd,
         repoRoot: REPO_ROOT,
         allowedHosts: cfg.network?.allowedHosts ?? [],
+        allowTunFakeIp: resolveConfiguredFakeIpMode(),
         elevatedUser: cfg.windows?.elevatedUser ?? "equaxis-sandbox"
       });
     }
@@ -127,11 +139,12 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       : [".env", ".git/", "*.pem", "*.key"];
 
     const rawExecEnv = !tierOverride ? process.env.EQUAXIS_DESKTOP_EXECUTION_ENV?.trim().toLowerCase() : "";
+    const isZenMode = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
     const externalPaths = resolveExternalApprovalPaths(services.config, services.cwd);
     const writablePaths = mergeUniquePaths([cwd], externalPaths.writable);
     const readOnlyPaths = mergeUniquePaths([services.cwd], externalPaths.readOnly);
 
-    if (!enabled && rawExecEnv !== "ssh" && rawExecEnv !== "cloud") {
+    if ((!enabled || (isZenMode && !tierOverride)) && rawExecEnv !== "ssh" && rawExecEnv !== "cloud") {
       return createSandboxSpec({
         cwd,
         projectRoot: services.cwd,
@@ -139,7 +152,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
         fallbackAllowed: true,
         writablePaths,
         readOnlyPaths,
-        protectedPaths: protectPaths,
+        protectedPaths: isZenMode ? [] : protectPaths,
         network: "full",
         envPolicy: { scrub: false }
       });
@@ -343,9 +356,11 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     return {
       exec: async (command, execCwd, opts) => {
         const sbx = ensureSession(execCwd);
+        const allowTunFakeIp = resolveConfiguredFakeIpMode();
         const ops = sbx.createPiBashOperations({
           resolveSpec: (targetCwd: string) => resolveSpec(targetCwd),
           ...(meta.shellUsed === "powershell" ? { resolveShell: () => resolveDefaultPowerShell() } : {}),
+          allowTunFakeIp,
           onEscalation: handleEscalation,
           onExecutionEvent: (ev: {
             spec: { tier: string; network: string };
@@ -380,10 +395,11 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     operations: createToolOperations({ shellUsed: "bash" })
   });
   const initialSandboxCfg = sandboxCfg();
+  const initialZenMode = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
   const bashMeta = buildWindowsSandboxBashToolMetadata(baseBashDef, {
     platform: process.platform,
-    sandboxEnabled: initialSandboxCfg.enabled !== false,
-    defaultTier: initialSandboxCfg.defaultTier,
+    sandboxEnabled: !initialZenMode && initialSandboxCfg.enabled !== false,
+    defaultTier: initialZenMode ? "host" : initialSandboxCfg.defaultTier,
     shellKind: process.platform === "win32" ? resolveDefaultPowerShell().kind : undefined
   });
   pi.registerTool({
@@ -410,8 +426,9 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     const basePsDef = createPowerShellToolDefinition(process.cwd(), {
       operations: createToolOperations({ shellUsed: "powershell" }) as PowerShellOperations
     });
+    const { promptSnippet: _psSnippet, promptGuidelines: _psGuidelines, ...psToolBase } = basePsDef;
     pi.registerTool({
-      ...basePsDef,
+      ...psToolBase,
       defaultActive: false,
       async execute(toolCallId, params, signal, onUpdate, ctx) {
         latestCtx = ctx;
@@ -434,7 +451,12 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     services.configure(ctx?.cwd);
     tierOverride = null;
     networkOverride = null;
-    services.status.set(ctx, "sandbox", `sbx:${sandboxCfg().defaultTier ?? "os-sandbox"}`);
+    const activeZen = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
+    services.status.set(
+      ctx,
+      "sandbox",
+      activeZen ? "sbx:off(zen)" : `sbx:${sandboxCfg().defaultTier ?? "os-sandbox"}`
+    );
   });
 
   pi.on("session_shutdown", async () => {

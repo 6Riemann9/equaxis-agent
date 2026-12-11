@@ -14,6 +14,10 @@ import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import { defaultEquaxisHomeDir, resolvePiAgentDir } from "./settings/shared.js";
 import { formatSessionExportDocument } from "./session-export-html.js";
 import {
+  applySandboxNetworkPatch,
+  resolveProjectSandboxNetworkConfig
+} from "./projects-sandbox-network.js";
+import {
   assertResolvableProjectProvider,
   readDefaultMainModel,
   readJsonObjectSafe
@@ -69,6 +73,7 @@ interface EquaxisConfigModule {
     global: Record<string, any>;
     project: Record<string, any>;
     effective: Record<string, any>;
+    projectTrusted?: boolean;
   };
   mergeConfig: (base: Record<string, any>, override: Record<string, any>) => Record<string, any>;
   migrateEquaxisConfig: (raw: Record<string, any>) => Record<string, any>;
@@ -80,7 +85,7 @@ const MAX_PROJECT_ENV_VARS = 64;
 const MAX_ENV_VALUE_LENGTH = 16_384;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
-const VALID_PERMISSION_MODES = new Set<PermissionMode>(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"]);
+const VALID_PERMISSION_MODES = new Set<PermissionMode>(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypass", "zen"]);
 const VALID_RUNTIME_PROFILES = new Set<RuntimeProfileId>(["raw", "minimal", "full"]);
 const VALID_RELIABILITY_MODES = new Set<ReliabilityMode>(["enforce", "audit", "off"]);
 const VALID_EXTERNAL_EDIT_POLICIES = new Set<ExternalEditPolicy>(["prompt", "auto", "deny"]);
@@ -609,12 +614,15 @@ export async function getProjectConfig(params: {
       : {};
 
   let effective: Record<string, any> | null = null;
+  let projectTrusted = false;
   let validationError = files.equaxisFile.error ?? files.piSettingsFile.error;
 
   if (files.exists && !validationError) {
     try {
       const mod = await importRepoModule<EquaxisConfigModule>("src/equaxis-config.mjs", repoRoot);
-      effective = mod.loadEquaxisConfigLayers(files.resolved).effective;
+      const layers = mod.loadEquaxisConfigLayers(files.resolved);
+      effective = layers.effective;
+      projectTrusted = Boolean(layers.projectTrusted);
     } catch (err) {
       validationError = err instanceof Error ? err.message : String(err);
     }
@@ -684,6 +692,12 @@ export async function getProjectConfig(params: {
       ? "global"
       : "none";
 
+  const sandboxNet = resolveProjectSandboxNetworkConfig({
+    rawEquaxis,
+    effective,
+    projectTrusted
+  });
+
   return {
     projectPath: files.resolved,
     exists: files.exists,
@@ -702,6 +716,7 @@ export async function getProjectConfig(params: {
     reliabilityMode,
     externalEditPolicy,
     externalEditRoots,
+    ...sandboxNet,
     worktreeEnabled,
     worktreeLocation,
     env,
@@ -849,6 +864,10 @@ export async function updateProjectConfig(params: {
     isolationObj.worktree = Boolean(patch.worktreeEnabled);
     subagentsObj.isolation = isolationObj;
     candidate.subagents = subagentsObj;
+  }
+
+  if (applySandboxNetworkPatch(candidate, patch)) {
+    equaxisTouched = true;
   }
 
   const hasPiModelPatch = patch.defaultProvider !== undefined || patch.defaultModel !== undefined;

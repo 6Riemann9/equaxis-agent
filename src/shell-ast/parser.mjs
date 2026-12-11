@@ -8,6 +8,11 @@ import {
   normalizeCommandBasename
 } from "./constants.mjs";
 import { ShellAstLexer } from "./lexer.mjs";
+import { extractBalancedBracket, scanEmbeddedSubstitutions } from "./substitutions.mjs";
+
+const PS_CONTROL_PAREN_KEYWORDS = new Set(["if", "elseif", "while", "switch", "foreach"]);
+const PS_POSTFIX_BINARY_OP_RE =
+  /^[ \t]+(?:-(?:join|split|c?replace|i?replace|c?match|i?match|notmatch|eq|ne|gt|lt|ge|le|in|notin|contains|notcontains|and|or|xor|band|bor|f)\b|[+\-*/%])/i;
 
 /**
  * Shell AST 递归下降语法解析器：构建 Program / List / Pipeline / Command / Redirect AST。
@@ -190,7 +195,7 @@ export class ShellAstParser extends ShellAstLexer {
     if (ch === ")" || ch === "}") return null;
 
     if (ch === "(") {
-      return this.parseSubshell();
+      return this.parseSubshell(stopTokens);
     }
     if (ch === "{" && (isWordBoundaryTerminator(this.peek(1)) || this.dialect === "powershell")) {
       return this.parseBraceBlock();
@@ -205,7 +210,7 @@ export class ShellAstParser extends ShellAstLexer {
     return this.parseSimpleCommand(stopTokens);
   }
 
-  parseSubshell() {
+  parseSubshell(stopTokens = new Set()) {
     const start = this.pos;
     this.pos += 1;
     const body = this.parseList(new Set([")"]));
@@ -215,7 +220,62 @@ export class ShellAstParser extends ShellAstLexer {
     } else {
       this.pos += 1;
     }
-    return { type: "Subshell", body };
+
+    // PowerShell 括号表达式后的链式成员/方法/索引访问：`(Get-Date).AddDays(-30).ToString('yyyy-MM-dd')`
+    const postfixSubstitutions = [];
+    while (this.pos < this.len) {
+      if (this.input[this.pos] === "." && /^[A-Za-z_][A-Za-z0-9_]*/.test(this.input.slice(this.pos + 1))) {
+        this.dialect = "powershell";
+        const memberMatch = /^\.[A-Za-z_][A-Za-z0-9_]*/.exec(this.input.slice(this.pos));
+        this.pos += memberMatch[0].length;
+        if (this.input[this.pos] === "(") {
+          const inner = this.extractBalancedParen(this.input, this.pos + 1);
+          if (!inner.closed) {
+            this.addError("UNCLOSED_PAREN", 'Unclosed "(" in member call', this.pos);
+            this.pos = this.len;
+            break;
+          }
+          postfixSubstitutions.push(...scanEmbeddedSubstitutions(this, inner.content, { respectSingleQuotes: true }));
+          this.pos = inner.endPos;
+        }
+        continue;
+      }
+      if (this.dialect === "powershell" && this.input[this.pos] === "[") {
+        const inner = extractBalancedBracket(this.input, this.pos + 1);
+        if (!inner.closed) {
+          this.addError("UNCLOSED_BRACKET", 'Unclosed "[" in index expression', this.pos);
+          this.pos = this.len;
+          break;
+        }
+        postfixSubstitutions.push(...scanEmbeddedSubstitutions(this, inner.content, { respectSingleQuotes: true }));
+        this.pos = inner.endPos;
+        continue;
+      }
+      break;
+    }
+
+    // PowerShell 括号表达式后的二元运算后缀（如 `($_.Context.PostContext) -join "`n"`）或复合重定向
+    const postfixArgs = [];
+    const postfixRedirects = [];
+    const hasPsBinaryOp = PS_POSTFIX_BINARY_OP_RE.test(this.input.slice(this.pos));
+    if (hasPsBinaryOp) this.dialect = "powershell";
+    if (this.dialect === "powershell" || hasPsBinaryOp) {
+      this.readCommandTail(postfixArgs, postfixRedirects, stopTokens);
+    } else {
+      while (this.pos < this.len) {
+        this.skipHorizontalSpaceAndComments(false);
+        if (this.isCommandTerminator(stopTokens) || !this.startsRedirect()) break;
+        postfixRedirects.push(this.parseRedirect(stopTokens));
+      }
+    }
+
+    return {
+      type: "Subshell",
+      body,
+      ...(postfixSubstitutions.length > 0 ? { postfixSubstitutions } : {}),
+      ...(postfixArgs.length > 0 ? { postfixArgs } : {}),
+      ...(postfixRedirects.length > 0 ? { postfixRedirects } : {})
+    };
   }
 
   parseBraceBlock() {
@@ -279,7 +339,12 @@ export class ShellAstParser extends ShellAstLexer {
       }
 
       if (name && this.input[this.pos] === "(") {
-        if (this.dialect === "powershell" || this.looksLikePowerShellSubExprFollows()) {
+        const lowerCmdName = normalizeCommandBasename(name.normalizedText);
+        if (
+          this.dialect === "powershell" ||
+          PS_CONTROL_PAREN_KEYWORDS.has(lowerCmdName) ||
+          this.looksLikePowerShellSubExprFollows()
+        ) {
           this.dialect = "powershell";
           const sub = this.parseParenExpr("()");
           args.push(this.wrapNodeAsWord(sub));
@@ -318,7 +383,13 @@ export class ShellAstParser extends ShellAstLexer {
           this.dialect = "powershell";
           this.pos += 1;
           this.skipHorizontalSpaceAndComments(false);
-          const val = this.isCommandTerminator(stopTokens) ? null : this.parseWord(stopTokens);
+          let val = null;
+          if (!this.isCommandTerminator(stopTokens)) {
+            val =
+              this.input[this.pos] === "("
+                ? this.wrapNodeAsWord(this.parseSubshell(stopTokens))
+                : this.parseWord(stopTokens);
+          }
           assignments.push({
             type: "Assignment",
             name: word.raw.slice(1),
@@ -329,6 +400,23 @@ export class ShellAstParser extends ShellAstLexer {
           continue;
         }
         this.pos = savePos;
+      }
+
+      if (!name && !word.quoted && /^\$[A-Za-z_][A-Za-z0-9_:]*\+?=/.test(word.raw)) {
+        this.dialect = "powershell";
+        const eqIdx = word.raw.indexOf("=");
+        const isAppend = word.raw[eqIdx - 1] === "+";
+        const varName = isAppend ? word.raw.slice(1, eqIdx - 1) : word.raw.slice(1, eqIdx);
+        const eqTextIdx = word.text.indexOf("=");
+        const valText = eqTextIdx === -1 ? "" : word.text.slice(eqTextIdx + 1);
+        assignments.push({
+          type: "Assignment",
+          name: varName,
+          operator: isAppend ? "+=" : "=",
+          value: { ...word, text: valText, normalizedText: valText },
+          shellStyle: "powershell"
+        });
+        continue;
       }
 
       if (!name && !word.quoted && /^[A-Za-z_][A-Za-z0-9_]*\+?=.*/.test(word.raw)) {
@@ -404,7 +492,15 @@ export class ShellAstParser extends ShellAstLexer {
 
   looksLikePowerShellSubExprFollows() {
     const inner = this.extractBalancedParen(this.input, this.pos + 1);
-    return inner.closed && /^\s*(?:irm|iwr|iex|invoke-|get-|set-|add-|out-|start-|new-|copy-|move-|remove-|gcm|curl|wget|\$)/i.test(inner.content);
+    if (!inner.closed) return false;
+    if (
+      /^\s*(?:!|-not\b)?\s*(?:irm|iwr|iex|invoke-|get-|set-|add-|out-|start-|new-|copy-|move-|remove-|test-|select-|where-|foreach-|measure-|convert(?:from|to)-|gcm|curl|wget|\$|[a-z]+-[a-z]+)/i.test(
+        inner.content
+      )
+    ) {
+      return true;
+    }
+    return /^[ \t]*\{/.test(this.input.slice(inner.endPos));
   }
 
   wrapNodeAsWord(node) {

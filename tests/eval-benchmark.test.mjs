@@ -57,7 +57,7 @@ test("runEvalBenchmark executes all 8 suites cleanly without workspace pollution
   const schedSuite = defaultReport.suites.find((s) => s.name === "schedule-approval-safety");
   assert.equal(typeof schedSuite?.metrics?.ruleVersion, "string");
   assert.equal(schedSuite?.metrics?.ruleVersion?.length, 16);
-  assert.equal(schedSuite?.metrics?.modesVerified, 6);
+  assert.equal(schedSuite?.metrics?.modesVerified, 7);
 
   // 验证指定 --cwd 时运行目录清理彻底且不创建真实 .pi 目录
   const scopedReport = await runEvalBenchmark({ cwd: isolatedCwd });

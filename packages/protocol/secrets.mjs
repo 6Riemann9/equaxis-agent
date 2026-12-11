@@ -104,12 +104,111 @@ export const HIGH_CONFIDENCE_SECRET_RULES = Object.freeze([
   })
 ]);
 
+const BENIGN_KV_CODE_IDENTIFIERS = new Set([
+  "null", "undefined", "true", "false", "none", "nil", "void", "never", "unknown",
+  "string", "number", "boolean", "bigint", "symbol", "object", "function", "readonly",
+  "typeof", "await", "async", "return", "throw", "new", "this", "super",
+  "args", "argv", "input", "value", "result", "data", "item", "entry",
+  "empty", "default", "optional", "required"
+]);
+
+/**
+ * 过滤 KV_SECRET_RULE 对常见代码赋值、三元表达式、类型标注与文档占位符的误报，
+ * 仅保留高概率明文密钥字面量或未知静态串的拦截与脱敏。
+ */
+function isBenignKvSecretMatch(keyName, sep, quote, val, text, matchIndex, matchLength) {
+  const safeVal = String(val ?? "");
+  if (!safeVal || safeVal.includes("[REDACTED")) return true;
+  const safeKey = String(keyName ?? "");
+  if (NON_SECRET_TOKEN_COUNT_KEY_RE.test(safeKey)) return true;
+
+  const safeSep = String(sep ?? "");
+  const trimmedSep = safeSep.trim();
+  const safeQuote = String(quote ?? "");
+  const str = String(text ?? "");
+  const idx = Number.isFinite(matchIndex) ? matchIndex : 0;
+  const len = Number.isFinite(matchLength) ? matchLength : 0;
+
+  // 1) 比较或箭头运算符：`token === null`、`token == ...`、`token => ...`
+  const prevChar = idx > 0 ? str[idx - 1] : "";
+  if (
+    trimmedSep.endsWith("=") &&
+    (safeVal.startsWith("=") ||
+      safeVal.startsWith(">") ||
+      prevChar === "!" ||
+      prevChar === "<" ||
+      prevChar === ">" ||
+      prevChar === "=")
+  ) {
+    return true;
+  }
+
+  // 2) 无引号三元表达式右侧：`flag ? token : token.slice(0, 8)`
+  if (!safeQuote && trimmedSep === ":") {
+    const lineStart = str.lastIndexOf("\n", idx - 1) + 1;
+    const beforeOnLine = str.slice(lineStart, idx);
+    const qIdx = beforeOnLine.lastIndexOf("?");
+    if (qIdx !== -1) {
+      const between = beforeOnLine.slice(qIdx + 1);
+      if (!between.includes("{") && !between.includes(";")) {
+        return true;
+      }
+    }
+  }
+
+  // 3) 带引号的值若为常见纯代码/文档占位形态也放行（否则按真实凭据字面量拦截）
+  if (safeQuote) return false;
+
+  // 文档占位符、环境变量引用、反引号包裹代码、纯星号/x 掩码、纯数字字面量
+  if (
+    /^\.{2,}`?$/.test(safeVal) ||
+    /^<[^>]+>$/.test(safeVal) ||
+    /^\$\{?[A-Za-z_][A-Za-z0-9_:.]*\}?$/.test(safeVal) ||
+    /^%[A-Za-z_][A-Za-z0-9_]*%$/i.test(safeVal) ||
+    /^\*{3,}$|^x{4,}$/i.test(safeVal) ||
+    safeVal.includes("`") ||
+    /^-?\d+(?:\.\d+)?$/.test(safeVal)
+  ) {
+    return true;
+  }
+
+  // 函数调用、下标访问、成员链、TS 泛型或数组类型
+  if (
+    /^[A-Za-z_$][A-Za-z0-9_$.]*[\(\[]/.test(safeVal) ||
+    /^[A-Za-z_$][A-Za-z0-9_$]*(?:\?\.)?\.[A-Za-z_$][A-Za-z0-9_$.]*$/.test(safeVal) ||
+    /^[A-Z][A-Za-z0-9_]*</.test(safeVal) ||
+    safeVal.endsWith("[]")
+  ) {
+    return true;
+  }
+
+  // 关键字与基础类型名（兼容 `(token: string)` 末尾括号）
+  const baseIdent = safeVal.replace(/\)+$/, "").toLowerCase();
+  if (BENIGN_KV_CODE_IDENTIFIERS.has(safeVal.toLowerCase()) || BENIGN_KV_CODE_IDENTIFIERS.has(baseIdent)) {
+    return true;
+  }
+
+  // 同行紧随其后的运算符或调用后缀：`const token = rawToken || ""` / `rawToken ?? fallback`（不误匹配空格后的 `[REDACTED]` 或 `-flag`）
+  const lineEndIdx = str.indexOf("\n", idx + len);
+  const afterOnLine = str.slice(idx + len, lineEndIdx === -1 ? str.length : lineEndIdx);
+  if (
+    /^(?:\.|\[|\()/.test(afterOnLine) ||
+    /^\s*(?:\?\?|\|\||&&|===|!==|==|!=|\+|\?)(?:\s|$)/.test(afterOnLine)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export const KV_SECRET_RULE = Object.freeze({
   rule: "key_value_secret",
   pattern:
     /\b([A-Za-z0-9_]*(?:api[-_]?key|secret|token|password|passwd|private[-_]?key))(['"]?\s*[:=]\s*)(['"]?)([^\s'",;}]{4,})\3/gi,
-  replace(_match, mode, keyName, sep, quote, val) {
-    if (String(val).includes("[REDACTED")) return null;
+  replace(_match, mode, keyName, sep, quote, val, offset, fullText) {
+    if (isBenignKvSecretMatch(keyName, sep, quote, val, fullText, offset, _match.length)) {
+      return null;
+    }
     const replacement = mode === "preview" ? previewSecret(val, "key_value_secret") : "[REDACTED]";
     return `${keyName}${sep}${quote}${replacement}${quote}`;
   }
@@ -126,7 +225,10 @@ function matchRuleWithoutGlobalState(text, item) {
     if (item.rule === "bearer" && String(match[2] ?? "").includes("[REDACTED")) {
       continue;
     }
-    if (item.rule === "key_value_secret" && String(match[4] ?? "").includes("[REDACTED")) {
+    if (
+      item.rule === "key_value_secret" &&
+      isBenignKvSecretMatch(match[1], match[2], match[3], match[4], text, match.index, match[0].length)
+    ) {
       continue;
     }
     return true;
@@ -211,8 +313,11 @@ export function redactSecretText(text, { mode = "full", structuralKey = false } 
   for (const item of rules) {
     const re = new RegExp(item.pattern.source, item.pattern.flags);
     out = out.replace(re, (match, ...args) => {
-      const captures = typeof args[args.length - 1] === "string" ? args.slice(0, -2) : args.slice(0, -3);
-      const replaced = item.replace(match, normalizedMode, ...captures);
+      const metaLen = typeof args[args.length - 1] === "string" ? 2 : 3;
+      const captures = args.slice(0, -metaLen);
+      const offset = args[args.length - metaLen];
+      const fullText = args[args.length - metaLen + 1];
+      const replaced = item.replace(match, normalizedMode, ...captures, offset, fullText);
       return replaced === null || replaced === undefined ? match : replaced;
     });
   }

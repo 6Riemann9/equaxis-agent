@@ -45,6 +45,7 @@ import {
   toggleParentSplitDirection,
   validateAndNormalizeLayout
 } from "../../lib/split-layout";
+import { persistLastSessionState } from "./last-session-state";
 import type {
   DesktopSliceCreator,
   DesktopStoreState,
@@ -383,6 +384,12 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
         .selectSession(targetToLoad, nextMode === "chat" ? { keepWorkspace: true } : undefined)
         .catch(() => undefined);
     }
+    const postModeState = get();
+    persistLastSessionState({
+      topMode: postModeState.topMode,
+      activeSessionId: postModeState.activeSessionId,
+      lastActiveSessionByMode: postModeState.lastActiveSessionByMode
+    });
   };
 
   return {

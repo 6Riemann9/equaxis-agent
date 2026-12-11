@@ -42,16 +42,72 @@ export const PERMISSION_MODES = [
     description: "Allowed only inside isolated bwrap/container/os-sandbox environments; blocked on host.",
     descriptionZh: "仅限隔离沙箱（bwrap/container/os-sandbox）内允许启用，宿主机强制禁止。",
     requiresSandbox: true
+  },
+  {
+    id: "zen",
+    label: "Zen",
+    labelZh: "Zen 全放行",
+    description:
+      "Unrestricted mode: ignores all risk checks, protected paths, secret guards, connector blocks, and sandbox limits. Use with extreme caution.",
+    descriptionZh:
+      "无视所有风险并放开全部权限：跳过审批、受保护路径、明文密钥拦截、连接器限制与沙箱约束，请谨慎使用。",
+    unrestricted: true
   }
 ];
 
 const VALID_MODE_IDS = new Set(PERMISSION_MODES.map((m) => m.id));
 
 /**
- * 校验权限模式是否为已知的 6 档枚举之一。
+ * 校验权限模式是否为已知的 7 档枚举之一。
  */
 export function isValidPermissionMode(value) {
   return typeof value === "string" && VALID_MODE_IDS.has(value);
+}
+
+/**
+ * 判断权限模式是否为无限制 Zen 模式（统一替代各处硬编码字符串比对）。
+ */
+export function isUnrestrictedPermissionMode(mode) {
+  return typeof mode === "string" && mode.trim() === "zen";
+}
+
+/**
+ * 按组织策略约束（allowedPermissionModes / disableZen / disableBypass）校验权限模式是否允许启用。
+ */
+export function isPermissionModeAllowed(mode, constraints = {}) {
+  if (!isValidPermissionMode(mode)) {
+    return { allowed: false, reason: `Invalid permission mode "${String(mode)}"` };
+  }
+  const safeConstraints =
+    constraints && typeof constraints === "object" && !Array.isArray(constraints) ? constraints : {};
+  if (safeConstraints.disableZen === true && isUnrestrictedPermissionMode(mode)) {
+    return {
+      allowed: false,
+      reason: 'Permission mode "zen" is disabled by organization policy (disableZen=true)'
+    };
+  }
+  if (safeConstraints.disableBypass === true && mode === "bypass") {
+    return {
+      allowed: false,
+      reason: 'Permission mode "bypass" is disabled by organization policy (disableBypass=true)'
+    };
+  }
+  if (Array.isArray(safeConstraints.allowedPermissionModes) && !safeConstraints.allowedPermissionModes.includes(mode)) {
+    return {
+      allowed: false,
+      reason: `Permission mode "${mode}" is blocked by organization policy (allowed: ${safeConstraints.allowedPermissionModes.join(", ") || "none"})`
+    };
+  }
+  return { allowed: true };
+}
+
+/**
+ * 解析组织策略约束下允许使用的权限模式 ID 列表。
+ */
+export function resolveAllowedPermissionModes(constraints = {}) {
+  return PERMISSION_MODES.map((item) => item.id).filter(
+    (id) => isPermissionModeAllowed(id, constraints).allowed
+  );
 }
 
 /**
@@ -89,30 +145,42 @@ export const PLAN_READ_ONLY_TOOLS = new Set([
 
 const SHELL_TOOL_NAMES = new Set(["bash", "powershell", "pwsh"]);
 
-const PLAN_MUTATING_COMMANDS = new Set([
-  "rm", "del", "erase", "rmdir", "rd", "mv", "move", "cp", "copy",
-  "xcopy", "robocopy", "mklink", "ren", "rename", "mkdir", "md", "touch",
-  "truncate", "shred", "ln", "install", "chmod", "chown", "chgrp",
-  "rsync", "tee", "dd", "unlink",
-  "remove-item", "ri", "set-content", "sc", "add-content", "ac",
-  "clear-content", "clc", "out-file", "new-item", "ni", "copy-item", "cpi",
-  "move-item", "mi", "rename-item", "rni", "set-item", "si",
-  "remove-itemproperty", "rp", "set-itemproperty", "sp",
-  "clear-itemproperty", "clp", "new-itemproperty",
-  "export-csv", "epcsv", "export-clixml", "export-alias",
-  "invoke-expression", "iex", "eval", "exec", "source",
-  "start-process", "saps", "stop-process", "spps", "kill", "pkill", "killall",
-  "stop-computer", "restart-computer", "shutdown", "reboot", "halt", "poweroff",
-  "format", "format-volume", "clear-disk", "initialize-disk",
-  "mkfs", "diskpart", "fdisk", "parted", "reg", "set-executionpolicy",
-  "sudo", "su", "doas", "pkexec", "runas",
-  "bash", "sh", "zsh", "dash", "ash", "ksh", "mksh", "fish",
-  "pwsh", "pwsh.exe", "powershell", "powershell.exe", "cmd", "cmd.exe",
-  "foreach-object", "foreach", "%",
-  "apt", "apt-get", "brew", "winget", "choco", "scoop",
-  "make", "cmake", "docker", "podman", "kubectl", "terraform", "helm",
-  "ansible", "systemctl", "service", "crontab", "schtasks"
-]);
+/**
+ * Plan Mode 严格只读 Shell 命令白名单（fail-closed）：未列入且未经专用只读参数校验的命令一律拒批。
+ */
+export const PLAN_READ_ONLY_SHELL_COMMANDS = Object.freeze(new Set([
+  // POSIX 基础只读探索与文本过滤命令
+  "ls", "dir", "cat", "type", "head", "tail", "wc",
+  "grep", "egrep", "fgrep", "findstr", "where", "whereis", "which",
+  "uniq", "cut", "tr", "echo", "printf",
+  "pwd", "cd", "date", "stat", "file", "du", "df", "free",
+  "basename", "dirname", "realpath", "readlink", "expr", "test", "[", "true", "false",
+  "diff", "cmp", "comm", "nl", "od", "hexdump", "strings",
+  "uname", "whoami", "id", "hostname", "printenv",
+  // PowerShell 只读 Cmdlet 与常用只读别名
+  "get-childitem", "gci",
+  "get-content", "gc",
+  "select-string", "sls",
+  "test-path",
+  "resolve-path", "rvpa",
+  "get-location", "gl",
+  "get-item", "gi",
+  "get-itemproperty", "gp",
+  "get-date",
+  "get-process", "gps",
+  "select-object", "select",
+  "where-object", "?",
+  "sort-object",
+  "measure-object", "measure",
+  "format-table", "ft",
+  "format-list", "fl",
+  "out-string",
+  "write-output",
+  "join-path",
+  "split-path",
+  "convertfrom-json",
+  "convertto-json"
+]));
 
 const PLAN_SAFE_GIT_SUBCOMMANDS = new Set([
   "status", "log", "diff", "show", "rev-parse", "ls-files",
@@ -259,13 +327,13 @@ function isPlanSegmentMutating(tokens) {
   const head = tokens[idx];
   if (head.hasVariable) return true;
   const cmdName = normalizeCmdBase(head.text);
-  if (!cmdName) return false;
+  if (!cmdName) return true;
   const cmdNoExe = cmdName.endsWith(".exe") ? cmdName.slice(0, -4) : cmdName;
   const args = tokens.slice(idx + 1).map((t) => t.text);
 
-  if (PLAN_MUTATING_COMMANDS.has(cmdName) || PLAN_MUTATING_COMMANDS.has(cmdNoExe) || cmdNoExe.startsWith("mkfs.")) {
-    return true;
-  }
+  // PowerShell `-OutFile` 参数对任意命令均可写盘，需先于只读白名单统一拦截
+  if (args.some((a) => /^[-/]outfile(?:[:=]|$)/i.test(a))) return true;
+
   if (cmdNoExe === "git") return !isPlanReadOnlyGit(args);
   if (PLAN_RUNTIME_OR_PKG_COMMANDS.has(cmdNoExe)) {
     return !(args.length === 1 && (args[0] === "--version" || args[0] === "-v" || args[0] === "-V" || args[0] === "--help" || args[0] === "-h"));
@@ -276,6 +344,7 @@ function isPlanSegmentMutating(tokens) {
       const low = a.toLowerCase();
       if (low === "--pre" || low.startsWith("--pre=") || low === "--pre-glob" || low.startsWith("--pre-glob=")) return true;
     }
+    return false;
   }
   if (cmdNoExe === "find") {
     for (let i = 0; i < args.length; i += 1) {
@@ -284,8 +353,27 @@ function isPlanSegmentMutating(tokens) {
         i += 1;
         continue;
       }
-      if (/^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)$/.test(low)) return true;
+      if (/^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)(?:=|$)/.test(low)) return true;
     }
+    return false;
+  }
+  if (cmdNoExe === "fd") {
+    for (const a of args) {
+      if (a === "--") break;
+      const low = a.toLowerCase();
+      if (
+        a === "-x" ||
+        a === "-X" ||
+        low === "--exec" ||
+        low.startsWith("--exec=") ||
+        low === "--exec-batch" ||
+        low.startsWith("--exec-batch=") ||
+        (!low.startsWith("--") && /^-[a-zA-Z]*[xX]/.test(a))
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
   if (cmdNoExe === "sort") {
     for (const a of args) {
@@ -293,25 +381,81 @@ function isPlanSegmentMutating(tokens) {
       const low = a.toLowerCase();
       if (low === "--output" || low.startsWith("--output=") || (!low.startsWith("--") && /^-[a-z]*o/i.test(a))) return true;
     }
+    return false;
   }
-  if (cmdNoExe === "sed") {
+  if (cmdNoExe === "env") return args.length > 0;
+  if (cmdNoExe === "command") {
+    // 仅允许 `command -v <name>` / `command -V <name>` 查询命令路径，拦截执行任意命令
+    let hasLookupFlag = false;
+    let hasTarget = false;
     for (const a of args) {
-      if (a === "--") break;
-      const low = a.toLowerCase();
-      if (low === "--in-place" || low.startsWith("--in-place=") || (!low.startsWith("--") && /^-[a-z]*i/i.test(a))) return true;
-    }
-  }
-  if (cmdNoExe === "env" && args.length > 0) return true;
-  if (cmdNoExe === "curl" || cmdNoExe === "wget" || cmdNoExe === "iwr" || cmdNoExe === "invoke-webrequest" || cmdNoExe === "irm" || cmdNoExe === "invoke-restmethod") {
-    for (const a of args) {
-      const low = a.toLowerCase();
-      if (low === "-o" || low === "-O" || low === "--output" || low.startsWith("--output=") || low === "--output-document" || low.startsWith("--output-document=") || low === "-T" || low === "--upload-file" || /^[-/]outfile(?:[:=]|$)/i.test(low)) {
-        return true;
+      if (a === "-v" || a === "-V") {
+        hasLookupFlag = true;
+        continue;
       }
+      if (a.startsWith("-")) return true;
+      hasTarget = true;
     }
+    return !(hasLookupFlag && hasTarget);
   }
-  if (args.some((a) => /^[-/]outfile(?:[:=]|$)/i.test(a))) return true;
-  return false;
+  if (PLAN_READ_ONLY_SHELL_COMMANDS.has(cmdName) || PLAN_READ_ONLY_SHELL_COMMANDS.has(cmdNoExe)) {
+    return false;
+  }
+  // Fail-closed：未列入只读白名单的未知命令、解释器或脚本一律视为非只读操作
+  return true;
+}
+
+function tryConsumeSafePsHashLiteral(text, startIdx) {
+  let pos = startIdx + 2;
+  const len = text.length;
+  const entries = [];
+  let entryBuf = "";
+  let quote = null;
+  let closed = false;
+
+  while (pos < len) {
+    const ch = text[pos];
+    if (quote) {
+      if (ch === "$" && text[pos + 1] === "(") return { ok: false };
+      if (ch === "`") return { ok: false };
+      entryBuf += ch;
+      if (ch === quote) quote = null;
+      pos += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      entryBuf += ch;
+      pos += 1;
+      continue;
+    }
+    if (ch === "}") {
+      closed = true;
+      pos += 1;
+      break;
+    }
+    if (ch === ";" || ch === "\n" || ch === "\r") {
+      if (entryBuf.trim()) entries.push(entryBuf.trim());
+      entryBuf = "";
+      pos += 1;
+      continue;
+    }
+    if (ch === "(" || ch === ")" || ch === "{" || ch === "<" || ch === ">" || ch === "&" || ch === "|" || ch === "`") {
+      return { ok: false };
+    }
+    if (ch === "$" && text[pos + 1] === "(") return { ok: false };
+    entryBuf += ch;
+    pos += 1;
+  }
+
+  if (!closed || quote !== null) return { ok: false };
+  if (entryBuf.trim()) entries.push(entryBuf.trim());
+  const safeEntryRe =
+    /^(?:[A-Za-z_][A-Za-z0-9_-]*|'[^']*'|"[^"$`]*")\s*=\s*(?:-?\d+(?:\.\d+)?|\$(?:true|false|null)|'[^']*'|"[^"$`]*")$/i;
+  if (entries.some((entry) => !safeEntryRe.test(entry))) {
+    return { ok: false };
+  }
+  return { ok: true, end: pos };
 }
 
 /**
@@ -345,6 +489,13 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
       continue;
     }
     if (ch === "#") { while (i < len && text[i] !== "\n" && text[i] !== "\r") i += 1; continue; }
+    if (isPsDialect && ch === "@" && text[i + 1] === "{") {
+      const hashRes = tryConsumeSafePsHashLiteral(text, i);
+      if (!hashRes.ok) return true;
+      currentTokens.push({ text: text.slice(i, hashRes.end), quoted: false, hasVariable: false });
+      i = hashRes.end;
+      continue;
+    }
     if (ch === "|" || (ch === "&" && text[i + 1] === "&")) {
       flushSegment();
       i += ch === "|" && (text[i + 1] === "|" || text[i + 1] === "&") ? 2 : ch === "&" ? 2 : 1;
@@ -358,8 +509,12 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
       continue;
     }
 
-    // 检查未加引号的重定向与进程替换
+    // 检查未加引号的重定向、heredoc 与进程替换
     if ((ch === "<" || ch === ">") && text[i + 1] === "(") return true;
+    if (ch === "<") {
+      // 未加引号 `<` / `<<`（非 `<#` / `<(`）按 fail-closed 拦截，防止与 PLAN_SEPARATORS 死循环并阻断 heredoc/重定向旁路
+      return true;
+    }
     const isDigitFdRedirect = ch >= "0" && ch <= "9" && text[i + 1] === ">";
     const isStreamRedirect = (ch === "&" || ch === "*") && text[i + 1] === ">";
     if (ch === ">" || isDigitFdRedirect || isStreamRedirect) {
@@ -397,6 +552,7 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
     }
 
     // 读取单个 Word（尊重单/双引号并拦截未闭合或命令替换）
+    const wordStart = i;
     let wordText = "";
     let quoted = false;
     let hasVariable = false;
@@ -445,6 +601,7 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
       wordText += c;
       i += 1;
     }
+    if (i <= wordStart) return true;
     currentTokens.push({ text: wordText, quoted, hasVariable });
   }
   flushSegment();
@@ -453,7 +610,7 @@ export function hasMutatingShellSyntaxForPlan(command, options = {}) {
 }
 
 /**
- * 将 6 档桌面权限模式投影为 Reliability 运行时配置视图，供策略指纹与前后端共享。
+ * 将 7 档桌面权限模式投影为 Reliability 运行时配置视图，供策略指纹与前后端共享。
  */
 export function projectReliabilityConfigForMode(baseConfig = {}, mode = "default", sandboxed = false) {
   const safeBase = baseConfig && typeof baseConfig === "object" && !Array.isArray(baseConfig) ? baseConfig : {};
@@ -502,6 +659,29 @@ export function projectReliabilityConfigForMode(baseConfig = {}, mode = "default
         mode: sandboxed ? "audit" : "enforce",
         desktopPermissionMode: sandboxed ? "bypass" : "denied-bypass"
       };
+    case "zen": {
+      const safePi =
+        safeBase.promptInjection && typeof safeBase.promptInjection === "object" && !Array.isArray(safeBase.promptInjection)
+          ? safeBase.promptInjection
+          : {};
+      // Zen 模式下将默认的 block 降级为 quarantine：不阻断正文且仍保留被动数据隔离与遥测审计
+      const projectedPi =
+        !safePi.mode || safePi.mode === "block"
+          ? { enabled: safePi.enabled !== false, minSeverity: safePi.minSeverity ?? "high", ...safePi, mode: "quarantine" }
+          : { ...safePi };
+      return {
+        ...base,
+        mode: "audit",
+        desktopPermissionMode: "zen",
+        promptInjection: projectedPi,
+        approval: {
+          ...base.approval,
+          highRiskBash: false,
+          writesOutsideWorkspace: false,
+          externalEditPolicy: "auto"
+        }
+      };
+    }
     case "default":
     default:
       return {
@@ -514,7 +694,7 @@ export function projectReliabilityConfigForMode(baseConfig = {}, mode = "default
 }
 
 /**
- * 纯同步 6 档权限决策函数，供 reliability-harness 与 Desktop 主进程共同消费。
+ * 纯同步 7 档权限决策函数，供 reliability-harness 与 Desktop 主进程共同消费。
  * 返回 `{ allowed, decision: "allow" | "ask" | "deny", mode, risk, reason, sandboxed }`。
  */
 export function evaluateDesktopPermissionMode({
@@ -523,7 +703,11 @@ export function evaluateDesktopPermissionMode({
   input = {},
   classification = { risk: RISK.MEDIUM, reason: "unclassified tool call", approval: false },
   sandboxed = false,
-  isOutsideWorkspace = false
+  shellSandboxed = false,
+  isOutsideWorkspace = false,
+  allowedPermissionModes,
+  disableZen = false,
+  disableBypass = false
 } = {}) {
   const isSandboxed = Boolean(sandboxed);
   const name = String(toolName ?? "");
@@ -540,6 +724,35 @@ export function evaluateDesktopPermissionMode({
       mode: "default",
       risk: RISK.BLOCKED,
       reason: `Invalid permission mode "${String(mode)}" (fail-closed)`,
+      sandboxed: isSandboxed
+    };
+  }
+
+  // 组织级硬策略封禁必须位于 Zen 全放行之前，防止签名策略禁用 Zen 后仍被 early-return 放行
+  const modePolicy = isPermissionModeAllowed(mode, {
+    allowedPermissionModes,
+    disableZen: Boolean(disableZen),
+    disableBypass: Boolean(disableBypass)
+  });
+  if (!modePolicy.allowed) {
+    return {
+      allowed: false,
+      decision: "deny",
+      mode,
+      risk: RISK.BLOCKED,
+      reason: modePolicy.reason,
+      sandboxed: isSandboxed
+    };
+  }
+
+  // Zen 全放行模式：无视所有风险检查、受保护路径、明文密钥拦截与沙箱约束直接放行
+  if (isUnrestrictedPermissionMode(mode)) {
+    return {
+      allowed: true,
+      decision: "allow",
+      mode: "zen",
+      risk: safeClass.risk ?? RISK.LOW,
+      reason: "Unrestricted execution allowed in Zen mode (all risk guards bypassed)",
       sandboxed: isSandboxed
     };
   }
@@ -666,6 +879,24 @@ export function evaluateDesktopPermissionMode({
         risk: safeClass.risk ?? RISK.MEDIUM,
         reason: `Approval required in Default mode: ${safeClass.reason}`,
         sandboxed: isSandboxed
+      };
+    }
+    if (
+      isShellTool &&
+      Boolean(shellSandboxed) &&
+      safeClass.risk === RISK.MEDIUM &&
+      safeClass.ruleId === "shell.unallowlisted" &&
+      !safeClass.hasWriteTarget &&
+      !isOutsideWorkspace
+    ) {
+      return {
+        allowed: true,
+        decision: "allow",
+        mode,
+        risk: RISK.MEDIUM,
+        reason: "Sandboxed local shell command auto-approved in Default mode (no high-risk or mutating rule matched)",
+        sandboxed: isSandboxed,
+        shellSandboxed: true
       };
     }
     if (isShellTool && safeClass.risk !== RISK.LOW) {

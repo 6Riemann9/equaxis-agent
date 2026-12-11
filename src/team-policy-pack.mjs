@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { isPermissionModeAllowed, isValidPermissionMode, resolveAllowedPermissionModes } from "#protocol/permission";
 import { stripSourceBodyAndRedact } from "#observability";
 import { DEFAULT_EQUAXIS_CONFIG, mergeConfig, migrateEquaxisConfig, validateEquaxisConfig } from "./equaxis-config.mjs";
 
@@ -7,12 +8,13 @@ export const TEAM_POLICY_PACK_SCHEMA_VERSION = 1;
 const STRICTNESS_RANKS = {
   "reliability.mode": { off: 0, audit: 1, enforce: 2 },
   "reliability.approval.externalEditPolicy": { auto: 0, prompt: 1, deny: 2 },
-  "reliability.promptInjection.mode": { off: 0, audit: 1, warn: 2, block: 3 },
+  "reliability.promptInjection.mode": { off: 0, audit: 1, warn: 2, quarantine: 3, block: 4 },
   "reliability.promptInjection.minSeverity": { high: 0, medium: 1, low: 2 },
   "sandbox.defaultTier": { host: 0, worktree: 1, "os-sandbox": 2, container: 3 },
   "sandbox.network.policy": { full: 0, allowlist: 1, loopback: 2, none: 3 },
   "sandbox.escalation.mode": { prompt: 0, deny: 1 },
-  "observability.redactionMode": { disabled: 0, preview: 1, full: 2 }
+  "observability.redactionMode": { disabled: 0, preview: 1, full: 2 },
+  "desktop.defaultPermissionMode": { zen: 0, bypass: 1, auto: 2, acceptEdits: 3, "": 4, default: 4, dontAsk: 5, plan: 6 }
 };
 
 const TRUE_STRICTER_PATHS = [
@@ -92,6 +94,39 @@ function validatePackStructure(pack, { requireSignature = true } = {}) {
     pack.trustedWorkspaceKeyFingerprints.some((fp) => typeof fp !== "string" || !fp.trim())
   ) {
     return { ok: false, reason: "invalid_fingerprints", error: "trustedWorkspaceKeyFingerprints must be an array of non-empty strings" };
+  }
+  if (pack.allowedPermissionModes !== undefined) {
+    if (
+      !Array.isArray(pack.allowedPermissionModes) ||
+      pack.allowedPermissionModes.length === 0 ||
+      pack.allowedPermissionModes.some((modeId) => !isValidPermissionMode(modeId))
+    ) {
+      return {
+        ok: false,
+        reason: "invalid_allowed_permission_modes",
+        error: "allowedPermissionModes must be a non-empty array of valid PermissionMode IDs"
+      };
+    }
+  }
+  if (pack.disableZen !== undefined && typeof pack.disableZen !== "boolean") {
+    return { ok: false, reason: "invalid_disable_zen", error: "disableZen must be a boolean" };
+  }
+  if (pack.disableBypass !== undefined && typeof pack.disableBypass !== "boolean") {
+    return { ok: false, reason: "invalid_disable_bypass", error: "disableBypass must be a boolean" };
+  }
+  if (pack.allowedPermissionModes !== undefined || pack.disableZen === true || pack.disableBypass === true) {
+    const resolved = resolveAllowedPermissionModes({
+      ...(Array.isArray(pack.allowedPermissionModes) ? { allowedPermissionModes: pack.allowedPermissionModes } : {}),
+      disableZen: pack.disableZen === true,
+      disableBypass: pack.disableBypass === true
+    });
+    if (resolved.length === 0) {
+      return {
+        ok: false,
+        reason: "invalid_allowed_permission_modes",
+        error: "Permission mode constraints leave zero allowed PermissionModes"
+      };
+    }
   }
   if (requireSignature && (typeof pack.signature !== "string" || !pack.signature.trim())) {
     return { ok: false, reason: "missing_signature", error: "signature is required" };
@@ -227,7 +262,7 @@ function applyMonotonicBaseline(localMerged, teamBaseline) {
   for (const [dotPath, ranks] of Object.entries(STRICTNESS_RANKS)) {
     const localVal = getPath(localMerged, dotPath);
     const teamVal = getPath(teamBaseline, dotPath);
-    if (teamVal === undefined || !Object.hasOwn(ranks, teamVal)) continue;
+    if (teamVal === undefined || teamVal === "" || !Object.hasOwn(ranks, teamVal)) continue;
     const localRank = ranks[localVal] ?? -1;
     const teamRank = ranks[teamVal];
     if (teamRank > localRank) {
@@ -340,6 +375,32 @@ export function loadAndMergeTeamPolicyPack({ pack, trustedSigners, localConfig =
 
   const localMerged = mergeConfig(DEFAULT_EQUAXIS_CONFIG, migrateEquaxisConfig(rawLocal, "localConfig") ?? {}, "localConfig");
   const { effective, tightenedFields, ignoredLooseningAttempts } = applyMonotonicBaseline(localMerged, pack.policyBaseline);
+
+  const permissionModeConstraints = {
+    ...(Array.isArray(pack.allowedPermissionModes)
+      ? { allowedPermissionModes: Object.freeze([...new Set(pack.allowedPermissionModes)]) }
+      : {}),
+    disableZen: pack.disableZen === true,
+    disableBypass: pack.disableBypass === true
+  };
+  const allowedPermissionModes = Object.freeze(resolveAllowedPermissionModes(permissionModeConstraints));
+  const rawEffectiveDefault = effective.desktop?.defaultPermissionMode ?? "";
+  const effectiveDefaultOrImplicit = rawEffectiveDefault || "default";
+  if (!isPermissionModeAllowed(effectiveDefaultOrImplicit, permissionModeConstraints).allowed) {
+    const fallbackOrder = ["default", "plan", "dontAsk", "acceptEdits", "auto", "bypass"];
+    const fallbackMode =
+      fallbackOrder.find((candidate) => allowedPermissionModes.includes(candidate)) ??
+      allowedPermissionModes[0] ??
+      "plan";
+    setPath(effective, "desktop.defaultPermissionMode", fallbackMode);
+    tightenedFields.push({
+      path: "desktop.defaultPermissionMode",
+      from: rawEffectiveDefault,
+      to: fallbackMode,
+      source: "permission_mode_lockout"
+    });
+  }
+
   validateEquaxisConfig(effective, "team-policy-pack");
 
   const lockedHooksAllowlist = Object.freeze(structuredClone(pack.hooksAllowlist));
@@ -375,6 +436,11 @@ export function loadAndMergeTeamPolicyPack({ pack, trustedSigners, localConfig =
     effectiveConfig: effective,
     hooksAllowlist: [...lockedHooksAllowlist],
     trustedWorkspaceKeyFingerprints: [...lockedWorkspaceKeyFingerprints],
+    permissionModeConstraints: {
+      allowedPermissionModes: [...allowedPermissionModes],
+      disableZen: permissionModeConstraints.disableZen,
+      disableBypass: permissionModeConstraints.disableBypass
+    },
     mergeReport: {
       packId: pack.packId,
       teamName: pack.teamName,
@@ -384,7 +450,10 @@ export function loadAndMergeTeamPolicyPack({ pack, trustedSigners, localConfig =
       tightenedFields,
       ignoredLooseningAttempts,
       lockedHooksAllowlist: [...lockedHooksAllowlist],
-      lockedWorkspaceKeyFingerprints: [...lockedWorkspaceKeyFingerprints]
+      lockedWorkspaceKeyFingerprints: [...lockedWorkspaceKeyFingerprints],
+      allowedPermissionModes: [...allowedPermissionModes],
+      disableZen: permissionModeConstraints.disableZen,
+      disableBypass: permissionModeConstraints.disableBypass
     }
   };
 }
@@ -406,7 +475,10 @@ export function exportEnterpriseAuditSnapshot({ pack = null, mergeReport = null,
           signerKeyId: pack.signerKeyId ?? null,
           signaturePresent: Boolean(pack.signature),
           hooksAllowlist: Array.isArray(pack.hooksAllowlist) ? pack.hooksAllowlist : [],
-          trustedWorkspaceKeyFingerprints: Array.isArray(pack.trustedWorkspaceKeyFingerprints) ? pack.trustedWorkspaceKeyFingerprints : []
+          trustedWorkspaceKeyFingerprints: Array.isArray(pack.trustedWorkspaceKeyFingerprints) ? pack.trustedWorkspaceKeyFingerprints : [],
+          allowedPermissionModes: Array.isArray(pack.allowedPermissionModes) ? pack.allowedPermissionModes : null,
+          disableZen: pack.disableZen === true,
+          disableBypass: pack.disableBypass === true
         }
       : null,
     mergeReport: mergeReport ?? null,

@@ -2,6 +2,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { startHubControlPlane } from "./hub-daemon/control-plane.mjs";
 import { createDaemonLifecycleOps } from "./hub-daemon/daemon-lifecycle.mjs";
+import { DEFAULT_PI_RPC_READY_TIMEOUT_MS } from "./hub-daemon/rpc-helpers.mjs";
 import {
   DEFAULT_CLI_ENTRY,
   DEFAULT_HUB_HOST,
@@ -23,12 +24,26 @@ import {
 } from "./hub-daemon/security-utils.mjs";
 import { createHubStorage } from "./hub-daemon/state-storage.mjs";
 
+/** `/sessions/ensure` 默认 HTTP 超时（ms），须高于服务端 45s 就绪握手超时并留出模型同步余量。 */
+export const DEFAULT_ENSURE_SESSION_TIMEOUT_MS = 60_000;
+
+/**
+ * 计算 `/sessions/ensure` 控制面请求超时（ms），若设置 `EQUAXIS_PI_RPC_READY_TIMEOUT_MS` 则自动追加 15s 缓冲。
+ */
+export function resolveEnsureSessionTimeoutMs(env = process.env) {
+  const rawReadyMs = Number(env?.EQUAXIS_PI_RPC_READY_TIMEOUT_MS);
+  const envFloorMs =
+    Number.isFinite(rawReadyMs) && rawReadyMs > 0 ? Math.floor(rawReadyMs) + 15_000 : 0;
+  return Math.max(DEFAULT_ENSURE_SESSION_TIMEOUT_MS, envFloorMs);
+}
+
 export {
   DEFAULT_HUB_HOST,
   DEFAULT_HUB_PORT,
   DEFAULT_MAX_EVENT_BUFFER_SIZE,
   DEFAULT_MAX_LOG_BYTES,
   DEFAULT_MAX_LOG_FILES,
+  DEFAULT_PI_RPC_READY_TIMEOUT_MS,
   HUB_DAEMON_VERSION,
   detectContainerEnvironment,
   isLoopbackHost,
@@ -249,7 +264,12 @@ export function createHubDaemonManager(options = {}) {
 
   async function ensureSession(params = {}) {
     if (ownedServer) return await ownedServer.ensureManagedSession(params);
-    return await lifecycle.requestControl("POST", "/sessions/ensure", params, 10_000);
+    return await lifecycle.requestControl(
+      "POST",
+      "/sessions/ensure",
+      params,
+      resolveEnsureSessionTimeoutMs()
+    );
   }
 
   async function listSessions(filter = {}) {

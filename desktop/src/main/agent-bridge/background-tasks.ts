@@ -187,6 +187,7 @@ export async function resolveBackgroundApprovalOperation<
     ? [ctx.runtimes.get(sessionId)].filter((r): r is ManagedSessionRuntime => Boolean(r))
     : [...ctx.runtimes.values()];
 
+  let attemptedRemoteSession = false;
   for (const runtime of targetRuntimes) {
     const backend = runtime.backend as AgentBackend & {
       resolveApprovalRemote?: (
@@ -195,7 +196,16 @@ export async function resolveBackgroundApprovalOperation<
         rv?: string
       ) => Promise<boolean>;
     };
+    const knownLocally =
+      typeof backend.getPendingApprovals === "function"
+        ? backend.getPendingApprovals().some((item) => item.id === cleanId)
+        : false;
     if (typeof backend.resolveApprovalRemote === "function") {
+      // 未指定单会话或已知不在当前后端挂起列表时，跳过逐会话 HTTP 探测，交由下方单次 Hub 请求统一检索
+      if (!knownLocally && (!sessionId || targetRuntimes.length > 1)) {
+        continue;
+      }
+      attemptedRemoteSession = true;
       const ok = await backend.resolveApprovalRemote(cleanId, decision, responseValue).catch(() => false);
       if (ok) {
         return { ok: true, approvalId: cleanId, decision, sessionId: runtime.sessionId };
@@ -206,7 +216,10 @@ export async function resolveBackgroundApprovalOperation<
   }
 
   const hubConfig = ctx.resolveManagedHubConfig();
-  if (hubConfig.enabled || ctx.hasHubClient()) {
+  if (
+    (hubConfig.enabled || ctx.hasHubClient()) &&
+    !(sessionId && attemptedRemoteSession)
+  ) {
     try {
       const client = ctx.getOrCreateHubClient();
       if (ctx.hasHubClient() || (await client.isRunning())) {

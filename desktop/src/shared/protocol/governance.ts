@@ -8,7 +8,8 @@ export type PermissionMode =
   | "plan"
   | "auto"
   | "dontAsk"
-  | "bypass";
+  | "bypass"
+  | "zen";
 
 export interface PermissionModeMeta {
   id: PermissionMode;
@@ -18,6 +19,7 @@ export interface PermissionModeMeta {
   descriptionZh: string;
   readOnly?: boolean;
   requiresSandbox?: boolean;
+  unrestricted?: boolean;
 }
 
 export const PERMISSION_MODES: readonly PermissionModeMeta[] = [
@@ -64,6 +66,16 @@ export const PERMISSION_MODES: readonly PermissionModeMeta[] = [
     description: "Allowed only inside isolated bwrap/container/os-sandbox environments; blocked on host.",
     descriptionZh: "仅限隔离沙箱（bwrap/container/os-sandbox）内允许启用，宿主机强制禁止。",
     requiresSandbox: true
+  },
+  {
+    id: "zen",
+    label: "Zen",
+    labelZh: "Zen 全放行",
+    description:
+      "Unrestricted mode: ignores all risk checks, protected paths, secret guards, connector blocks, and sandbox limits. Use with extreme caution.",
+    descriptionZh:
+      "无视所有风险并放开全部权限：跳过审批、受保护路径、明文密钥拦截、连接器限制与沙箱约束，请谨慎使用。",
+    unrestricted: true
   }
 ] as const;
 

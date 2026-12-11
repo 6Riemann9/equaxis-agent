@@ -160,6 +160,9 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
       defaultPermissionMode: "acceptEdits",
       runtimeProfile: "full",
       reliabilityMode: "audit",
+      sandboxNetworkPolicy: "allowlist",
+      sandboxNetworkAllowedHosts: ["github.com", "api.github.com"],
+      sandboxNetworkAllowTunFakeIp: "off",
       worktreeEnabled: false,
       worktreeLocation: "global-root",
       env: [
@@ -175,6 +178,9 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
   assert.equal(updated.defaultPermissionMode, "acceptEdits");
   assert.equal(updated.runtimeProfile, "full");
   assert.equal(updated.reliabilityMode, "audit");
+  assert.equal(updated.sandboxNetworkPolicy, "allowlist");
+  assert.deepEqual(updated.sandboxNetworkAllowedHosts, ["github.com", "api.github.com"]);
+  assert.equal(updated.sandboxNetworkAllowTunFakeIp, "off");
   assert.equal(updated.worktreeEnabled, false);
   assert.equal(updated.worktreeLocation, "global-root");
   assert.deepEqual(updated.env, [
@@ -196,7 +202,7 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
     );
   }
 
-  // 拒绝非法 schema 值
+  // 拒绝非法 schema 值与非法沙箱主机名
   await assert.rejects(
     () =>
       rt.projectConfigUpdate({
@@ -204,6 +210,14 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
         patch: { reliabilityMode: "invalid-mode" }
       }),
     /Invalid reliabilityMode/i
+  );
+  await assert.rejects(
+    () =>
+      rt.projectConfigUpdate({
+        projectPath: fx.projectA,
+        patch: { sandboxNetworkAllowedHosts: ["https://bad url"] }
+      }),
+    /Invalid sandbox allowed host/i
   );
 
   // 手动在磁盘注入危险 env 时，readProjectRuntimeOverrides 也必须二次过滤
@@ -688,4 +702,53 @@ test("project-config-helpers 在搜筛变化后严格修剪/过滤隐藏的已�
 
   assert.equal(helpers.isSameWorkspacePath("C:\\Work\\Repo/", "c:/work/repo"), true);
   assert.equal(helpers.isSameWorkspacePath("C:\\Work\\RepoA", "C:\\Work\\RepoB"), false);
+});
+
+test("DesktopRuntime 未显式传入 defaultCwd 时自动优先回落到 desktop-projects.json 最近打开的有效项目", async (t) => {
+  const fx = makeWorkspaceFixtures(t);
+  const prevDesktopCwd = process.env.EQUAXIS_DESKTOP_CWD;
+  const prevProjectRoot = process.env.EQUAXIS_PROJECT_ROOT;
+  delete process.env.EQUAXIS_DESKTOP_CWD;
+  delete process.env.EQUAXIS_PROJECT_ROOT;
+  t.after(() => {
+    if (prevDesktopCwd === undefined) delete process.env.EQUAXIS_DESKTOP_CWD;
+    else process.env.EQUAXIS_DESKTOP_CWD = prevDesktopCwd;
+    if (prevProjectRoot === undefined) delete process.env.EQUAXIS_PROJECT_ROOT;
+    else process.env.EQUAXIS_PROJECT_ROOT = prevProjectRoot;
+  });
+
+  const missingDir = path.join(fx.root, "missing-dir-does-not-exist");
+  const wtDir = path.join(fx.projectA, ".pi", "runtime", "worktrees", "worker-1");
+  fs.mkdirSync(wtDir, { recursive: true });
+
+  fs.writeFileSync(
+    fx.projectsFile,
+    JSON.stringify(
+      {
+        version: 1,
+        projects: [
+          { id: "gone", name: "Gone", path: missingDir, pinned: false, addedAt: 1, lastOpenedAt: 900 },
+          { id: "wt", name: "WT", path: wtDir, pinned: false, addedAt: 1, lastOpenedAt: 800 },
+          { id: "proj-b", name: "Beta", path: fx.projectB, pinned: false, addedAt: 1, lastOpenedAt: 500 },
+          { id: "proj-a", name: "Alpha", path: fx.projectA, pinned: false, addedAt: 1, lastOpenedAt: 200 }
+        ]
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+
+  const rtAuto = fx.createRuntime({ defaultCwd: undefined });
+  assert.equal(path.resolve(rtAuto.defaultCwd), path.resolve(fx.projectB));
+  await rtAuto.dispose();
+
+  const rtExplicit = fx.createRuntime({ defaultCwd: fx.projectA });
+  assert.equal(path.resolve(rtExplicit.defaultCwd), path.resolve(fx.projectA));
+  await rtExplicit.dispose();
+
+  fs.writeFileSync(fx.projectsFile, JSON.stringify({ version: 1, projects: [] }), "utf8");
+  const rtEmpty = fx.createRuntime({ defaultCwd: undefined });
+  assert.equal(path.resolve(rtEmpty.defaultCwd), path.resolve(repoRoot));
+  await rtEmpty.dispose();
 });

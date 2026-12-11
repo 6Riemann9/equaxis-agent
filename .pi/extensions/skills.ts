@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { containsSecretLikeInput } from "../../src/policy.mjs";
-import { beforeAgentStartText } from "../../src/pi-event-utils.mjs";
+import { beforeAgentStartText, stripEquaxisControlBlocks } from "../../src/pi-event-utils.mjs";
 import {
   deriveSkillFromRun,
   loadSkillsFromDirectory,
@@ -66,6 +66,37 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
   let skillsDir = path.join(services.paths.workspace, config.rootDir);
   const turnSteps: Array<{ id: string; toolName: string; status: string; errorCode?: string }> = [];
   const runGoal = { current: "" };
+  const injectedSkillNames = new Set<string>();
+
+  function hydrateInjectedSkillsFromBranch(ctx?: Pick<ExtensionContext, "sessionManager"> | null): void {
+    injectedSkillNames.clear();
+    const entries = ctx?.sessionManager?.getBranch?.();
+    if (!Array.isArray(entries) || entries.length === 0) return;
+
+    let startIndex = 0;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if ((entries[i] as { type?: unknown })?.type === "compaction") {
+        startIndex = i + 1;
+        break;
+      }
+    }
+
+    for (let i = startIndex; i < entries.length; i += 1) {
+      const entry = entries[i] as {
+        type?: unknown;
+        customType?: unknown;
+        details?: { names?: unknown };
+      };
+      if (entry?.type !== "custom_message" || entry?.customType !== "equaxis-skills") continue;
+      if (Array.isArray(entry.details?.names)) {
+        for (const name of entry.details.names) {
+          if (typeof name === "string" && name.trim()) {
+            injectedSkillNames.add(name.trim());
+          }
+        }
+      }
+    }
+  }
 
   function syncWorkspace(ctx?: Pick<ExtensionContext, "cwd">): void {
     if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
@@ -91,12 +122,21 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     config = services.configure(ctx.cwd).skills as SkillsConfig;
     skillsDir = path.join(services.paths.workspace, config.rootDir);
+    hydrateInjectedSkillsFromBranch(ctx);
     updateStatus(ctx, loadSkills().length);
+  });
+
+  pi.on("session_tree", async (_event, ctx) => {
+    hydrateInjectedSkillsFromBranch(ctx);
+  });
+
+  pi.on("session_compact", async () => {
+    injectedSkillNames.clear();
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
     syncWorkspace(ctx);
-    const promptText = beforeAgentStartText(event);
+    const promptText = stripEquaxisControlBlocks(beforeAgentStartText(event));
     runGoal.current = promptText.slice(0, 120);
     if (!config.enabled || !config.autoInject) return;
     const skills = loadSkills();
@@ -116,9 +156,23 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
         confirmFn: typeof ctx?.ui?.confirm === "function" ? ctx.ui.confirm.bind(ctx.ui) : undefined
       }
     );
-    const blocks = selected.map(renderSkillBlock).join("\n\n");
-    services.trace.record(ctx, "skills_injected", { count: selected.length, names: selected.map((s) => s.name), mcpRegistered });
-    return { systemPrompt: `${event.systemPrompt}${SKILLS_PROMPT}\n${blocks}` };
+    const fresh = selected.filter((skill) => !injectedSkillNames.has(skill.name));
+    if (!fresh.length) return;
+    for (const skill of fresh) {
+      injectedSkillNames.add(skill.name);
+    }
+    const freshNames = fresh.map((s) => s.name);
+    const blocks = fresh.map(renderSkillBlock).join("\n\n");
+    services.trace.record(ctx, "skills_injected", { count: fresh.length, names: freshNames, mcpRegistered });
+    // 通过独立上下文消息返回动态技能片段而非改写 systemPrompt，保护服务端 KV Prefix Cache 稳定命中
+    return {
+      message: {
+        customType: "equaxis-skills",
+        content: `${SKILLS_PROMPT.trim()}\n${blocks}`,
+        display: false,
+        details: { names: freshNames, mcpRegistered }
+      }
+    };
   });
 
   /**
@@ -280,12 +334,7 @@ async function ensureSkillMcpServers(
     name: "skill_search",
     label: "Skill Search",
     defaultActive: false,
-    description: "Search procedural skills (SKILL.md) relevant to a task and return their rendered content.",
-    promptSnippet: "Find skills matching a task",
-    promptGuidelines: [
-      "Use skill_search when a task matches a known procedure or a skill name/trigger.",
-      "Inspect the returned skill body before following any steps inside it."
-    ],
+    description: "Search procedural skills (SKILL.md) matching a task or skill name/trigger and inspect their returned body before following steps inside.",
     parameters: Type.Object({
       query: Type.String({ minLength: 1, description: "Task or capability to search for" }),
       maxTokens: Type.Optional(Type.Integer({ minimum: 100, maximum: 100000, default: 3000 }))

@@ -49,8 +49,11 @@ function defaultDecisionForConnector(
     if (id === "rust-native" || id === "web-crawler" || id === "memory-mcp") return "allow";
     return "block";
   }
+  if (permissionMode === "zen") {
+    return "allow";
+  }
   if (permissionMode === "dontAsk") {
-    return id === "web-crawler" || id === "companion" ? "block" : "allow";
+    return id === "companion" ? "block" : "allow";
   }
   if (id === "web-crawler" || id === "dap-adapter") return "ask";
   return "allow";
@@ -239,7 +242,7 @@ export const CustomizeView: React.FC = () => {
         category: "Network / Fetch",
         status: "configured",
         detail: t("sx.customize.crawlerGuard"),
-        tools: ["web_crawl", "web_fetch"]
+        tools: ["web_search", "web_crawl", "web_fetch"]
       },
       {
         id: "companion",

@@ -5,12 +5,13 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import type {
-  AgentStreamEvent,
-  ApprovalDecision,
-  ApprovalItem,
-  PermissionMode,
-  SessionApprovalRuleItem
+import {
+  PERMISSION_MODES,
+  type AgentStreamEvent,
+  type ApprovalDecision,
+  type ApprovalItem,
+  type PermissionMode,
+  type SessionApprovalRuleItem
 } from "../shared/protocol.js";
 import type {
   AgentBackend,
@@ -37,6 +38,21 @@ export type {
 
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
+/** `/sessions/ensure` 默认 HTTP 超时（ms），须高于 Hub 服务端 45s Pi RPC 就绪超时避免客户端先断连。 */
+export const DEFAULT_ENSURE_SESSION_TIMEOUT_MS = 60_000;
+
+/**
+ * 计算客户端调用 `POST /sessions/ensure` 的超时预算（ms），兼容 `EQUAXIS_PI_RPC_READY_TIMEOUT_MS`。
+ */
+export function resolveEnsureSessionTimeoutMs(
+  baseTimeoutMs: number,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const rawReadyMs = Number(env?.EQUAXIS_PI_RPC_READY_TIMEOUT_MS);
+  const envFloorMs =
+    Number.isFinite(rawReadyMs) && rawReadyMs > 0 ? Math.floor(rawReadyMs) + 15_000 : 0;
+  return Math.max(baseTimeoutMs, DEFAULT_ENSURE_SESSION_TIMEOUT_MS, envFloorMs);
+}
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 const MAX_VALID_PID = 2_147_483_647;
 
@@ -361,19 +377,41 @@ export class HubDaemonClient {
     });
   }
 
-  private async verifyEndpointReachable(endpoint: HubConnectionEndpoint): Promise<boolean> {
+  private async inspectEndpointHealth(endpoint: HubConnectionEndpoint): Promise<{
+    reachable: boolean;
+    compatible: boolean;
+    runningSessionCount: number;
+  }> {
     try {
-      const res = await this.httpRequestJson<{ ok?: boolean }>({
+      const res = await this.httpRequestJson<{
+        ok?: boolean;
+        runningSessionCount?: number;
+        supportedPermissionModes?: unknown;
+      }>({
         host: endpoint.host,
         port: endpoint.port,
         method: "GET",
         reqPath: "/healthz",
         timeoutMs: 1500
       });
-      return res.status === 200 && Boolean(res.json?.ok);
+      const reachable = res.status === 200 && Boolean(res.json?.ok);
+      const supported = Array.isArray(res.json?.supportedPermissionModes)
+        ? new Set(res.json.supportedPermissionModes.map((m) => String(m)))
+        : null;
+      const compatible = Boolean(supported && PERMISSION_MODES.every((m) => supported.has(m.id)));
+      const running = Number(res.json?.runningSessionCount);
+      return {
+        reachable,
+        compatible,
+        runningSessionCount: Number.isFinite(running) && running > 0 ? running : 0
+      };
     } catch {
-      return false;
+      return { reachable: false, compatible: false, runningSessionCount: 0 };
     }
+  }
+
+  private async verifyEndpointReachable(endpoint: HubConnectionEndpoint): Promise<boolean> {
+    return (await this.inspectEndpointHealth(endpoint)).reachable;
   }
 
   private readSanitizedHubLogTail(maxLines: number = 20): string {
@@ -489,8 +527,29 @@ export class HubDaemonClient {
       if (this.explicitPort && this.explicitToken) {
         return existing;
       }
-      if (await this.verifyEndpointReachable(existing)) {
-        return existing;
+      const health = await this.inspectEndpointHealth(existing);
+      if (health.reachable) {
+        if (health.compatible || !this.autoStart || health.runningSessionCount > 0) {
+          return existing;
+        }
+        await this.httpRequestJson({
+          host: existing.host,
+          port: existing.port,
+          method: "POST",
+          reqPath: "/stop",
+          token: existing.token,
+          body: {},
+          timeoutMs: 2000
+        }).catch(() => {});
+        const stopDeadline = Date.now() + 1500;
+        let stillReachable = await this.verifyEndpointReachable(existing);
+        while (stillReachable && Date.now() < stopDeadline) {
+          await new Promise((r) => setTimeout(r, 50));
+          stillReachable = await this.verifyEndpointReachable(existing);
+        }
+        if (stillReachable) {
+          return existing;
+        }
       }
     }
 
@@ -608,7 +667,7 @@ export class HubDaemonClient {
       "POST",
       "/sessions/ensure",
       payload,
-      Math.max(this.requestTimeoutMs, 10_000)
+      resolveEnsureSessionTimeoutMs(this.requestTimeoutMs)
     );
   }
 
@@ -1390,7 +1449,7 @@ export class HubDaemonBackend implements AgentBackend {
     responseValue?: string
   ): boolean {
     const known = this.pendingApprovals.has(approvalId);
-    if (!known && !this.alive) return false;
+    if (!known) return false;
     this.pendingApprovals.delete(approvalId);
     this.wakePoll();
     void this.resolveApprovalRemote(approvalId, decision, responseValue).catch(() => {});

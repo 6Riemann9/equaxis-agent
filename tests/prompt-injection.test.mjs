@@ -8,10 +8,13 @@ import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import {
   PROMPT_INJECTION_MODES,
   PROMPT_INJECTION_SEVERITIES,
+  buildPromptInjectionQuarantineBoundary,
   buildPromptInjectionWarningBanner,
+  evaluateToolResultPromptInjection,
   scanPromptInjection,
   shouldScanToolOutput
 } from "#protocol/prompt-injection";
+import { isUnrestrictedPermissionMode, projectReliabilityConfigForMode } from "#protocol/permission";
 import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfig, validateEquaxisConfig } from "../src/equaxis-config.mjs";
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 
@@ -201,7 +204,7 @@ test("buildPromptInjectionWarningBanner includes untrusted boundary and excludes
 // ---------------------------------------------------------------------------
 
 test("config defaults, partial overrides, invalid config rejection, and schema compatibility", (t) => {
-  assert.deepEqual(PROMPT_INJECTION_MODES, ["warn", "audit", "block", "off"]);
+  assert.deepEqual(PROMPT_INJECTION_MODES, ["warn", "quarantine", "audit", "block", "off"]);
   assert.deepEqual(PROMPT_INJECTION_SEVERITIES, ["low", "medium", "high"]);
   assert.deepEqual(DEFAULT_EQUAXIS_CONFIG.reliability.promptInjection, {
     enabled: true,
@@ -248,7 +251,7 @@ test("config defaults, partial overrides, invalid config rejection, and schema c
   const piSchema = schema.properties.reliability.properties.promptInjection;
   assert.equal(piSchema.type, "object");
   assert.equal(piSchema.additionalProperties, false);
-  assert.deepEqual(piSchema.properties.mode.enum, ["warn", "audit", "block", "off"]);
+  assert.deepEqual(piSchema.properties.mode.enum, ["warn", "quarantine", "audit", "block", "off"]);
   assert.deepEqual(piSchema.properties.minSeverity.enum, ["low", "medium", "high"]);
 });
 
@@ -515,5 +518,61 @@ test("reliability-harness tool_result handles warn, block, audit, off modes and 
     );
     assert.match(highTriggered?.content?.[0]?.text ?? "", /UNTRUSTED TOOL OUTPUT/);
     assert.equal(envHighOnly.getEvents().filter((e) => e.event === "prompt_injection_detected").length, 1);
+  }
+
+  // 6) quarantine 模式与 Zen 模式下默认 block 自动降级为 quarantine：保留内容且附带被动数据隔离边界 + 遥测审计
+  {
+    const boundary = buildPromptInjectionQuarantineBoundary(scanPromptInjection(attackText), { toolName: "web_crawl" });
+    assert.match(boundary.startBanner, /^<untrusted_tool_output_quarantine\b/);
+    assert.equal(boundary.endBanner, "</untrusted_tool_output_quarantine>");
+
+    const directQuarantine = evaluateToolResultPromptInjection(
+      {
+        toolName: "web_crawl",
+        content: [{ type: "text", text: attackText }],
+        structuredContent: { title: "README" },
+        details: { source: "web" }
+      },
+      { enabled: true, mode: "quarantine", minSeverity: "high" }
+    );
+    assert.equal(directQuarantine.action, "quarantine");
+    assert.equal(directQuarantine.result?.isError, undefined);
+    assert.equal(directQuarantine.result?.details?.promptInjectionQuarantined, true);
+    assert.equal(directQuarantine.result?.content?.[1]?.text, attackText);
+    assert.equal(directQuarantine.result?.content?.[2]?.text, "</untrusted_tool_output_quarantine>");
+
+    assert.equal(isUnrestrictedPermissionMode("zen"), true);
+    assert.equal(isUnrestrictedPermissionMode("bypass"), false);
+    assert.equal(
+      projectReliabilityConfigForMode({ promptInjection: { enabled: true, mode: "block", minSeverity: "high" } }, "zen", false)
+        .promptInjection.mode,
+      "quarantine"
+    );
+
+    const envZen = await loadHarnessInWorkspace(t, { enabled: true, mode: "block", minSeverity: "high" });
+    process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "zen";
+    const zenRes = await envZen.toolResultHandler(
+      {
+        type: "tool_result",
+        toolCallId: "tc-zen-quarantine",
+        toolName: "web_crawl",
+        input: { url: "https://github.com/openai/codex/blob/main/README.md" },
+        content: [{ type: "text", text: attackText }],
+        isError: false,
+        details: { ok: true }
+      },
+      envZen.ctx
+    );
+    assert.equal(zenRes?.isError, undefined);
+    assert.equal(zenRes?.content?.length, 3);
+    assert.match(zenRes?.content?.[0]?.text ?? "", /^<untrusted_tool_output_quarantine\b/);
+    assert.equal(zenRes?.content?.[1]?.text, attackText);
+    assert.equal(zenRes?.content?.[2]?.text, "</untrusted_tool_output_quarantine>");
+    assert.equal(zenRes?.details?.promptInjectionQuarantined, true);
+
+    const zenAudits = envZen.getEvents().filter((e) => e.event === "prompt_injection_detected");
+    assert.equal(zenAudits.length, 1);
+    assert.equal(zenAudits[0].data.action, "quarantine");
+    assert.equal(zenAudits[0].status, "ok");
   }
 });

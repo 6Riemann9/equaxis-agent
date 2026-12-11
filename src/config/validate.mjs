@@ -325,6 +325,17 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     throw configError(configPath, "sandbox.network.policy", "must be none, loopback, allowlist, or full");
   }
   assertNonEmptyStringArray(config.sandbox.network.allowedHosts, configPath, "sandbox.network.allowedHosts");
+  if (
+    config.sandbox.network.allowTunFakeIp !== undefined &&
+    typeof config.sandbox.network.allowTunFakeIp !== "boolean" &&
+    !["dns", "off", "all"].includes(config.sandbox.network.allowTunFakeIp)
+  ) {
+    throw configError(
+      configPath,
+      "sandbox.network.allowTunFakeIp",
+      "must be 'dns', 'off', 'all', or a boolean"
+    );
+  }
 
   assertRecord(config.sandbox.escalation, configPath, "sandbox.escalation");
   if (!["prompt", "deny"].includes(config.sandbox.escalation.mode)) {
@@ -424,6 +435,37 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     if (!["snapcompact", "context-full", "handoff", "shake", "off"].includes(config.compaction.strategy)) {
       throw configError(configPath, "compaction.strategy", "must be snapcompact, context-full, handoff, shake, or off");
     }
+    if (config.compaction.contextHygiene !== undefined) {
+      const chCfg = config.compaction.contextHygiene;
+      assertRecord(chCfg, configPath, "compaction.contextHygiene");
+      for (const key of Object.keys(chCfg)) {
+        if (!["spillByteLimit", "spillLineLimit", "headLines", "tailLines"].includes(key)) {
+          throw configError(
+            configPath,
+            `compaction.contextHygiene.${key}`,
+            "unknown key (known: headLines, spillByteLimit, spillLineLimit, tailLines)"
+          );
+        }
+      }
+      if (chCfg.spillByteLimit !== undefined) {
+        assertInteger(chCfg.spillByteLimit, configPath, "compaction.contextHygiene.spillByteLimit", 4096, 524288);
+      }
+      if (chCfg.spillLineLimit !== undefined) {
+        assertInteger(chCfg.spillLineLimit, configPath, "compaction.contextHygiene.spillLineLimit", 50, 5000);
+      }
+      if (chCfg.headLines !== undefined) {
+        assertInteger(chCfg.headLines, configPath, "compaction.contextHygiene.headLines", 10, 500);
+      }
+      if (chCfg.tailLines !== undefined) {
+        assertInteger(chCfg.tailLines, configPath, "compaction.contextHygiene.tailLines", 10, 500);
+      }
+      if (!Object.isFrozen(chCfg)) {
+        if (chCfg.spillByteLimit === undefined) chCfg.spillByteLimit = 32768;
+        if (chCfg.spillLineLimit === undefined) chCfg.spillLineLimit = 300;
+        if (chCfg.headLines === undefined) chCfg.headLines = 60;
+        if (chCfg.tailLines === undefined) chCfg.tailLines = 40;
+      }
+    }
   }
 
   if (config.intentGate !== undefined) {
@@ -445,8 +487,8 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     if (piCfg.enabled !== undefined) {
       assertBoolean(piCfg.enabled, configPath, "reliability.promptInjection.enabled");
     }
-    if (piCfg.mode !== undefined && !["warn", "audit", "block", "off"].includes(piCfg.mode)) {
-      throw configError(configPath, "reliability.promptInjection.mode", "must be warn, audit, block, or off");
+    if (piCfg.mode !== undefined && !["warn", "quarantine", "audit", "block", "off"].includes(piCfg.mode)) {
+      throw configError(configPath, "reliability.promptInjection.mode", "must be warn, quarantine, audit, block, or off");
     }
     if (piCfg.minSeverity !== undefined && !["low", "medium", "high"].includes(piCfg.minSeverity)) {
       throw configError(configPath, "reliability.promptInjection.minSeverity", "must be low, medium, or high");
@@ -476,7 +518,7 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     }
     if (
       config.desktop.defaultPermissionMode !== undefined &&
-      !["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"].includes(
+      !["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass", "zen"].includes(
         config.desktop.defaultPermissionMode
       )
     ) {

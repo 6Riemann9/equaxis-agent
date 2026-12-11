@@ -88,20 +88,6 @@ export const CONFIG_SECTIONS = [
         ["worktree", "git", "location", "工作树", "隔离目录"], {
           options: ["project-local", "global-root"],
           optionLabels: { "project-local": "项目内 .equaxis/worktrees", "global-root": "全局用户根目录集中托管" }
-        }),
-      field("desktop.defaultPermissionMode", "桌面端默认权限档位", "enum",
-        "同步配置桌面端新建线程时采用的默认六档权限模式。",
-        ["permission", "mode", "desktop", "权限", "档位"], {
-          options: ["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass"],
-          optionLabels: {
-            "": "跟随工作区或会话默认",
-            default: "标准确认（高危操作需人工确认）",
-            acceptEdits: "自动放行编辑（仅保留高危命令确认）",
-            plan: "只读规划模式（Plan Mode）",
-            auto: "智能自动治理",
-            dontAsk: "非高危静默放行",
-            bypass: "跳过沙箱内审批（慎用）"
-          }
         })
     ]
   },
@@ -195,6 +181,21 @@ export const CONFIG_SECTIONS = [
     order: 3,
     file: "equaxis",
     keys: [
+      field("desktop.defaultPermissionMode", "桌面端默认权限档位", "enum",
+        "同步配置桌面端新建线程时采用的默认权限模式。",
+        ["permission", "mode", "desktop", "governance", "权限", "档位"], {
+          options: ["", "default", "acceptEdits", "plan", "auto", "dontAsk", "bypass", "zen"],
+          optionLabels: {
+            "": "跟随工作区或会话默认",
+            default: "标准确认（高危操作需人工确认）",
+            acceptEdits: "自动放行编辑（仅保留高危命令确认）",
+            plan: "只读规划模式（Plan Mode）",
+            auto: "智能自动治理",
+            dontAsk: "非高危静默放行",
+            bypass: "跳过沙箱内审批（慎用）",
+            zen: "Zen 全放行（无视所有风险与限制，高危）"
+          }
+        }),
       field("reliability.mode", "可靠性策略模式", "enum",
         "enforce 严格执行路径保护与高危审批；audit 仅记录轨迹不拦截；off 关闭护栏。",
         ["reliability", "mode", "enforce", "audit", "策略", "安全模式"], {
@@ -235,10 +236,16 @@ export const CONFIG_SECTIONS = [
         "开启后对外部网页与文件内容返回进行提示词注入风险扫描。",
         ["promptInjection", "security", "注入检测", "提示注入"]),
       field("reliability.promptInjection.mode", "注入检测响应模式", "enum",
-        "选择 warn 标记警告、audit 静默记账、block 直接拦截或 off 关闭。",
-        ["promptInjection", "mode", "block", "注入模式"], {
-          options: ["warn", "audit", "block", "off"],
-          optionLabels: { warn: "警告标记（提示风险）", audit: "仅写入审计日志", block: "直接拦截高风险内容", off: "关闭处置" }
+        "选择 warn 标记警告、quarantine 隔离包裹、audit 静默记账、block 直接拦截或 off 关闭。",
+        ["promptInjection", "mode", "quarantine", "block", "注入模式"], {
+          options: ["warn", "quarantine", "audit", "block", "off"],
+          optionLabels: {
+            warn: "警告标记（提示风险）",
+            quarantine: "隔离包裹（保留内容并强加被动数据边界，不阻断）",
+            audit: "仅写入审计日志",
+            block: "直接拦截高风险内容",
+            off: "关闭处置"
+          }
         }),
       field("reliability.promptInjection.minSeverity", "注入最低告警级别", "enum",
         "调节注入检测触发的最低严重度门槛，避免低风险文本过多误报。",
@@ -264,9 +271,18 @@ export const CONFIG_SECTIONS = [
       field("reliability.limits.maxHighRiskCallsPerTurn", "单轮最大高危调用数", "number",
         "单轮高危工具次数超过阈值后将强制转为审批或拦截 (0..100)。",
         ["limits", "highRisk", "高危上限"], { min: 0, max: 100, step: 1 }),
+      field("reliability.limits.maxRepairAttemptsPerError", "同类错误最大自修复次数", "number",
+        "连续遇到同一错误签名时的最多修复尝试次数 (0..10)，超限触发保护中断。",
+        ["limits", "repair", "retry", "自修复", "错误重试"], { min: 0, max: 10, step: 1 }),
+      field("reliability.limits.maxRepeatedCalls", "连续重复调用拦截阈值", "number",
+        "同一工具与参数签名连续重复调用的上限 (1..50)，防止模型死循环。",
+        ["limits", "repeated", "loop", "重复调用", "死循环"], { min: 1, max: 50, step: 1 }),
       field("reliability.toolRouting.enabled", "智能工具路由排序", "boolean",
         "启用工具候选安全与能力匹配度排序路由策略。",
         ["toolRouting", "routing", "工具路由"]),
+      field("reliability.toolRouting.maxCandidates", "工具检索默认返回候选数", "number",
+        "tool_search 在未显式传入 limit 时的默认最大返回候选数量 (1..50)。",
+        ["toolRouting", "maxCandidates", "tool_search", "工具候选"], { min: 1, max: 50, step: 1 }),
       field("reliability.commandAllowlist.enabled", "启用只读命令白名单", "boolean",
         "开启后 ls、cat、git status 等纯只读命令视为低风险直接放行。",
         ["allowlist", "bash", "命令白名单"]),
@@ -292,14 +308,29 @@ export const CONFIG_SECTIONS = [
         "开启时若容器或内核沙箱不可用则回退可用层级；关闭则严格 Fail-Closed 拒绝执行。",
         ["fallbackAllowed", "sandbox", "降级", "fail-closed"]),
       field("sandbox.network.policy", "沙箱出站网络策略", "enum",
-        "通过内置 HTTP/CONNECT 代理控制沙箱内进程可访问的外网范围。",
+        "通过内置 HTTP/CONNECT 代理控制沙箱内进程可访问的外网范围；任何模式下均强制拦截私网/元数据 SSRF。",
         ["network", "policy", "proxy", "网络策略", "域名"], {
           options: ["none", "loopback", "allowlist", "full"],
-          optionLabels: { none: "完全断网", loopback: "仅允许本机回环", allowlist: "仅白名单域名（推荐）", full: "允许全部外网" }
+          optionLabels: {
+            none: "完全断网",
+            loopback: "仅允许本机回环",
+            allowlist: "仅白名单域名（未受信任工作区默认）",
+            full: "允许公网（SSRF 保底防护，受信任默认）"
+          }
         }),
       field("sandbox.network.allowedHosts", "沙箱网络白名单域名", "array",
         "配置沙箱网络代理放行的包源与代码托管域名。",
         ["allowedHosts", "network", "whitelist", "网络白名单"]),
+      field("sandbox.network.allowTunFakeIp", "沙箱 TUN Fake-IP 放行策略", "enum",
+        "控制在本地代理开启 TUN Fake-IP (198.18.0.0/15) 时的沙箱网络代理放行策略。",
+        ["tun", "fake-ip", "proxy", "network", "sandbox", "allowTunFakeIp", "代理", "网络"], {
+          options: ["dns", "off", "all"],
+          optionLabels: {
+            dns: "仅放行经 DNS 解析的域名（推荐）",
+            off: "严格拦截全部 Fake-IP 节点",
+            all: "放行所有 Fake-IP（含字面 IP）"
+          }
+        }),
       field("sandbox.escalation.mode", "沙箱提权/越界处置", "enum",
         "选择在沙箱拒绝访问时提示人工授权放行，或严格拒绝。",
         ["escalation", "sandbox", "deny", "越界策略"], {
@@ -591,6 +622,18 @@ export const CONFIG_SECTIONS = [
       field("compaction.autoContinue", "压缩后自动续行任务", "boolean",
         "压缩完成后配合 Todos 任务图无缝自动继续执行。",
         ["autoContinue", "compaction", "自动继续"], { file: "equaxis" }),
+      field("compaction.contextHygiene.spillByteLimit", "工具输出溢写字节阈值", "number",
+        "非结构化工具输出超过该字节数 (4096..524288) 后转储为磁盘日志并用头尾预览替换（检查类工具放宽 2x）。",
+        ["contextHygiene", "spillByteLimit", "compaction", "溢写字节", "转储"], { file: "equaxis", min: 4096, max: 524288, step: 4096 }),
+      field("compaction.contextHygiene.spillLineLimit", "工具输出溢写行数阈值", "number",
+        "非结构化工具输出超过该行数 (50..5000) 后触发头尾预览与磁盘转储（检查类工具放宽 3x）。",
+        ["contextHygiene", "spillLineLimit", "compaction", "溢写行数", "转储"], { file: "equaxis", min: 50, max: 5000, step: 50 }),
+      field("compaction.contextHygiene.headLines", "工具输出溢写头部保留行数", "number",
+        "工具输出触发溢写转储时，上下文内联预览保留的开头行数 (10..500，默认 60)。",
+        ["contextHygiene", "headLines", "compaction", "头部行数", "预览"], { file: "equaxis", min: 10, max: 500, step: 10 }),
+      field("compaction.contextHygiene.tailLines", "工具输出溢写尾部保留行数", "number",
+        "工具输出触发溢写转储时，上下文内联预览保留的末尾行数 (10..500，默认 40)。",
+        ["contextHygiene", "tailLines", "compaction", "尾部行数", "预览"], { file: "equaxis", min: 10, max: 500, step: 10 }),
       field("observability.enabled", "启用统一可观测总线", "boolean",
         "开启结构化运行事件采集、脱敏与指标聚合（驱动 /dashboard 与 OTel）。",
         ["observability", "telemetry", "可观测", "遥测"], { hotReload: false }),
@@ -746,4 +789,96 @@ export function setAtPath(object, dotPath, value, { pruneEmptyParents = true } =
   }
   current[parts[parts.length - 1]] = value;
   return result;
+}
+
+/** 构造设置中心条目检索干草堆文本（覆盖分组 ID/标题、点分路径、中英文标签/说明与关键词）。 */
+export function buildSettingsSearchHaystack(section, meta) {
+  const kws = Array.isArray(meta?.keywords) ? meta.keywords.join(" ") : String(meta?.keywords ?? "");
+  const dotPath = resolveSectionKeyPath(section, meta);
+  return [
+    section?.id ?? "",
+    section?.titleZh ?? section?.label ?? "",
+    meta?.key ?? "",
+    dotPath,
+    meta?.labelZh ?? "",
+    meta?.label ?? "",
+    meta?.descriptionZh ?? "",
+    meta?.description ?? "",
+    kws
+  ]
+    .join(" ")
+    .toLowerCase();
+}
+
+/**
+ * 跨分组匹配设置条目：
+ * - 多词查询优先返回短语或全部词元均命中（AND）的结果；
+ * - 若全局 AND 为空且查询包含多个词元，自动回退到任一词元命中（OR）并按命中词元数降序排序。
+ */
+export function matchSettingsSections(sections, query) {
+  const list = Array.isArray(sections) ? sections : [];
+  const trimmed = String(query ?? "").trim().toLowerCase();
+  const tokens = trimmed ? [...new Set(trimmed.split(/\s+/).filter(Boolean))] : [];
+  if (!trimmed || tokens.length === 0) {
+    return list.map((section) => ({ section, keys: section.keys ?? [] }));
+  }
+
+  const exactBuckets = [];
+  const partialBuckets = [];
+
+  for (let sIdx = 0; sIdx < list.length; sIdx += 1) {
+    const section = list[sIdx];
+    const exact = [];
+    const partial = [];
+    const keys = Array.isArray(section?.keys) ? section.keys : [];
+    for (let kIdx = 0; kIdx < keys.length; kIdx += 1) {
+      const meta = keys[kIdx];
+      const haystack = buildSettingsSearchHaystack(section, meta);
+      if (haystack.includes(trimmed)) {
+        exact.push({ meta, score: tokens.length + 1, idx: kIdx });
+        continue;
+      }
+      let matchedCount = 0;
+      for (const token of tokens) {
+        if (haystack.includes(token)) matchedCount += 1;
+      }
+      if (matchedCount === tokens.length) {
+        exact.push({ meta, score: matchedCount, idx: kIdx });
+      } else if (matchedCount > 0) {
+        partial.push({ meta, score: matchedCount, idx: kIdx });
+      }
+    }
+    if (exact.length > 0) {
+      exact.sort((a, b) => b.score - a.score || a.idx - b.idx);
+      exactBuckets.push({
+        section,
+        keys: exact.map((item) => item.meta),
+        maxScore: exact[0].score,
+        sIdx
+      });
+    } else if (partial.length > 0) {
+      partial.sort((a, b) => b.score - a.score || a.idx - b.idx);
+      partialBuckets.push({
+        section,
+        keys: partial.map((item) => item.meta),
+        maxScore: partial[0].score,
+        sIdx
+      });
+    }
+  }
+
+  if (exactBuckets.length > 0) {
+    exactBuckets.sort((a, b) => b.maxScore - a.maxScore || a.sIdx - b.sIdx);
+    return exactBuckets.map(({ section, keys }) => ({ section, keys }));
+  }
+  if (tokens.length > 1 && partialBuckets.length > 0) {
+    partialBuckets.sort((a, b) => b.maxScore - a.maxScore || a.sIdx - b.sIdx);
+    return partialBuckets.map(({ section, keys }) => ({ section, keys }));
+  }
+  return [];
+}
+
+/** 匹配单个设置分组下的条目（与 `matchSettingsSections` 共用同一评分逻辑）。 */
+export function matchSettingsEntries(section, query) {
+  return matchSettingsSections([section], query)[0]?.keys ?? [];
 }

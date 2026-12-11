@@ -5,7 +5,12 @@ import { MEMORY_LIMITS, validateMemoryCommandInput } from "#protocol/memory-port
 import { isSameOrInside } from "#protocol/path-safety";
 import { assertMemoryPathInside } from "./paths.mjs";
 import { containsSecretText } from "./secrets.mjs";
-import { describeMemoryAge } from "./scanner.mjs";
+import { describeMemoryAge, parseFrontmatter } from "./scanner.mjs";
+import {
+  buildWikiGraph,
+  collectFileTargetKeys,
+  rewriteWikiLinksInContent
+} from "./wiki-graph.mjs";
 
 const RESERVED_AREA_DIRS = new Set(["notes", "wiki", "transcripts"]);
 
@@ -49,6 +54,12 @@ export function atomicWriteFile(absPath, content) {
       }
     }
   }
+}
+
+function resolveNowMs(nowOpt) {
+  if (typeof nowOpt === "function") return Number(nowOpt());
+  if (nowOpt !== undefined) return Number(nowOpt);
+  return Date.now();
 }
 
 function fail(code, error, details = {}) {
@@ -302,16 +313,44 @@ export function executeMemoryCommand(
       }
     }
 
+    let effectiveText = input.file_text;
+    let effectiveBytes = byteCheck.bytes;
+    let frontmatterNormalized = false;
+    if (/^(?:notes|wiki)\/.+\.md$/i.test(target.relPath)) {
+      const parsed = parseFrontmatter(input.file_text, target.relPath);
+      if (!parsed.hasFrontmatter) {
+        const nowIso = new Date(resolveNowMs(now)).toISOString().slice(0, 10);
+        const trimmedBody = String(input.file_text ?? "").replace(/^\r?\n+/, "");
+        const candidateText = [
+          "---",
+          `name: ${JSON.stringify(parsed.name)}`,
+          `description: ${JSON.stringify(parsed.description)}`,
+          "type: project",
+          `updatedAt: ${nowIso}`,
+          "---",
+          "",
+          trimmedBody
+        ].join("\n");
+        const candidateCheck = checkMemoryFileByteLimit(candidateText, maxFileBytes);
+        if (candidateCheck.ok) {
+          effectiveText = candidateText;
+          effectiveBytes = candidateCheck.bytes;
+          frontmatterNormalized = true;
+        }
+      }
+    }
+
     ensureMemoryLayout(resolvedRoot);
     // 重新解析确保内存根真实路径稳定，再执行写入
     const checked = assertMemoryPathInside(resolvedRoot, target.relPath);
-    atomicWriteFile(checked.realPath, input.file_text);
+    atomicWriteFile(checked.realPath, effectiveText);
     return {
       ok: true,
       command: "create",
       path: `/memories/${target.relPath}`,
       relPath: target.relPath,
-      bytes: byteCheck.bytes,
+      bytes: effectiveBytes,
+      frontmatterNormalized,
       output: `Created /memories/${target.relPath}.`
     };
   }
@@ -434,13 +473,26 @@ export function executeMemoryCommand(
     if (!fs.existsSync(target.realPath)) {
       return fail("ENOENT", `Path /memories/${target.relPath} does not exist.`);
     }
+    const isMarkdownNote = /^(?:notes|wiki)\/.+\.md$/i.test(target.relPath) && fs.statSync(target.realPath).isFile();
+    let affectedBacklinks = [];
+    if (isMarkdownNote) {
+      const graph = buildWikiGraph(resolvedRoot, { limit: 1000, maxFiles: Infinity, now: resolveNowMs(now) });
+      affectedBacklinks = [
+        ...new Set(graph.edges.filter((edge) => edge.target === target.relPath).map((edge) => edge.source))
+      ].sort();
+    }
     fs.rmSync(target.realPath, { recursive: true, force: false });
+    const backlinkWarning =
+      affectedBacklinks.length > 0
+        ? ` Warning: remaining references found in: ${affectedBacklinks.join(", ")}.`
+        : "";
     return {
       ok: true,
       command: "delete",
       path: `/memories/${target.relPath}`,
       relPath: target.relPath,
-      output: `Deleted /memories/${target.relPath}.`
+      affectedBacklinks,
+      output: `Deleted /memories/${target.relPath}.${backlinkWarning}`
     };
   }
 
@@ -486,15 +538,55 @@ export function executeMemoryCommand(
       }
     }
 
+    const isMarkdownMove =
+      srcStat.isFile() &&
+      /^(?:notes|wiki)\/.+\.md$/i.test(source.relPath) &&
+      /^(?:notes|wiki)\/.+\.md$/i.test(destination.relPath);
+    let oldKeys = null;
+    let incomingSources = [];
+    if (isMarkdownMove) {
+      const oldRaw = fs.readFileSync(source.realPath, "utf8");
+      const parsedOld = parseFrontmatter(oldRaw, source.relPath);
+      oldKeys = collectFileTargetKeys(source.relPath, parsedOld.name);
+      const graph = buildWikiGraph(resolvedRoot, { limit: 1000, maxFiles: Infinity, now: resolveNowMs(now) });
+      incomingSources = [
+        ...new Set(
+          graph.edges
+            .filter((edge) => edge.target === source.relPath && edge.source !== source.relPath)
+            .map((edge) => edge.source)
+        )
+      ].sort();
+    }
+
     ensureMemoryLayout(resolvedRoot);
     const checkedDest = assertMemoryPathInside(resolvedRoot, destination.relPath);
     fs.mkdirSync(path.dirname(checkedDest.realPath), { recursive: true });
     fs.renameSync(source.realPath, checkedDest.realPath);
+
+    const updatedBacklinks = [];
+    if (isMarkdownMove && oldKeys && incomingSources.length > 0) {
+      const newStem = path.posix.basename(destination.relPath, ".md");
+      for (const srcRel of incomingSources) {
+        const srcChecked = assertMemoryPathInside(resolvedRoot, srcRel);
+        if (!fs.existsSync(srcChecked.realPath)) continue;
+        const srcRaw = fs.readFileSync(srcChecked.realPath, "utf8");
+        const rewritten = rewriteWikiLinksInContent(srcRaw, oldKeys, newStem, {
+          newRelPath: destination.relPath,
+          sourceRelPath: srcRel
+        });
+        if (rewritten.changed && checkMemoryFileByteLimit(rewritten.content, maxFileBytes).ok) {
+          atomicWriteFile(srcChecked.realPath, rewritten.content);
+          updatedBacklinks.push(srcRel);
+        }
+      }
+    }
+
     return {
       ok: true,
       command: "rename",
       oldPath: `/memories/${source.relPath}`,
       newPath: `/memories/${destination.relPath}`,
+      updatedBacklinks,
       output: `Renamed /memories/${source.relPath} to /memories/${destination.relPath}.`
     };
   }
