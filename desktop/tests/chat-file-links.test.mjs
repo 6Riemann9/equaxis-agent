@@ -277,4 +277,56 @@ test("resolveChatFileTarget with options supports cross-workspace absolute paths
     absPath: `${cwd}\\docs\\spec.pdf`,
     isExternal: false
   });
+
+  // 行号范围（如 src/contact_solver.c:395-460）正确剥离范围并提取起始行号
+  assert.deepEqual(resolveChatFileTarget("src/contact_solver.c:395-460", "/home/u/ws"), {
+    relPath: "src/contact_solver.c",
+    displayText: "src/contact_solver.c:395-460",
+    isHtml: false,
+    line: 395
+  });
+  assert.deepEqual(resolveChatFileTarget("src/solver.c:29-30", "/home/u/ws"), {
+    relPath: "src/solver.c",
+    displayText: "src/solver.c:29-30",
+    isHtml: false,
+    line: 29
+  });
+
+  // MSYS2 / Git Bash `/c/...` 路径收集 + 跨工作区根目录推断（即使未直接点名 docs/simulation.md）
+  const msysRepoPaths = collectSessionToolFilePaths(
+    [
+      {
+        id: "m-msys",
+        role: "assistant",
+        text: "Inspected box3d repo",
+        timestamp: 2000,
+        tools: [
+          {
+            id: "t-bash",
+            name: "bash",
+            status: "done",
+            argsSummary: "cd /c/Users/EDY/.gemini/antigravity/scratch/equaxis-manual-qa/repos/box3d && wc -l docs/*.md"
+          }
+        ]
+      }
+    ],
+    cwd
+  );
+  assert.ok(
+    msysRepoPaths.some((p) => p.toLowerCase().endsWith("repos/box3d")),
+    `应从 bash /c/... 命令中提取 box3d 根目录，实际: ${JSON.stringify(msysRepoPaths)}`
+  );
+
+  const inferredDoc = resolveChatFileTarget("docs/simulation.md", cwd, {
+    allowExternalAbs: true,
+    workspaceRelPaths: wsRelPaths,
+    sessionToolPaths: msysRepoPaths
+  });
+  assert.deepEqual(inferredDoc, {
+    relPath: "docs/simulation.md",
+    displayText: "docs/simulation.md",
+    isHtml: false,
+    absPath: "C:\\Users\\EDY\\.gemini\\antigravity\\scratch\\equaxis-manual-qa\\repos\\box3d\\docs\\simulation.md",
+    isExternal: true
+  });
 });

@@ -67,6 +67,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
 
   activeEditorPath: null,
   activeEditorAbsPath: null,
+  activeEditorTargetLine: null,
+  activeEditorJumpEpoch: 0,
   editorDrafts: {},
   editorDirty: {},
   editorSaving: false,
@@ -414,6 +416,10 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   openFileEditor: async (relPath, opts) => {
     const cwd = get().cwd;
     const explicitAbs = opts?.absPath?.trim() || "";
+    const targetLine =
+      typeof opts?.line === "number" && Number.isFinite(opts.line) && opts.line > 0
+        ? Math.floor(opts.line)
+        : null;
     if ((!cwd && !explicitAbs) || !relPath) return;
     const wEpoch = storeEpochs.workspace;
     const openEpoch = ++storeEpochs.fileOpen;
@@ -430,6 +436,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       previewFileLoading: true,
       activeEditorPath: relPath,
       activeEditorAbsPath: explicitAbs || null,
+      activeEditorTargetLine: targetLine,
+      activeEditorJumpEpoch: (get().activeEditorJumpEpoch || 0) + 1,
       editorLoadError: null,
       editorLoadErrorKind: null,
       rightPanelOpen: true,

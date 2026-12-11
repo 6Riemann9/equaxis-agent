@@ -336,7 +336,9 @@ export class DesktopRuntime implements DesktopRpcApi {
 
   /** 按索引或回溯游标分段读取会话历史消息 */
   async sessionsReadRange(params: P.SessionReadRangeParams): Promise<P.SessionReadRangeResult> {
-    return await this.agentBridge.sessionsReadRange(params);
+    const result = await this.agentBridge.sessionsReadRange(params);
+    fsReadOps.registerReadOnlyPathsFromSessionRange(this.workspaceAuth, result);
+    return result;
   }
 
   /** 持久化回滚指定会话历史并同步会话索引与工作区授权 */
@@ -351,6 +353,7 @@ export class DesktopRuntime implements DesktopRpcApi {
     if (result.detail?.session?.cwd) {
       this.workspaceAuth.authorizeWorkspace(result.detail.session.cwd);
     }
+    fsReadOps.registerReadOnlyPathsFromMessages(this.workspaceAuth, result.detail?.messages);
     return result;
   }
 

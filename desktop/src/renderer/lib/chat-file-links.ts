@@ -261,7 +261,7 @@ export function flattenFileTreeRelPaths(nodes: readonly FileTreeNode[] | undefin
   return out;
 }
 
-function extractAbsPathsFromSnippet(text: string): string[] {
+function extractAbsPathsFromSnippet(text: string, isWindowsHint = false): string[] {
   if (!text || text.length > 150_000) return [];
   const out: string[] = [];
   const cleanCandidate = (raw: string | undefined) => {
@@ -273,11 +273,14 @@ function extractAbsPathsFromSnippet(text: string): string[] {
       try {
         body = decodeURIComponent(body);
       } catch {
+        // catch-ok: 非法百分号编码忽略
         return;
       }
       if (/^\/[A-Za-z]:[/\\]/.test(body)) body = body.slice(1);
     }
-    body = body.replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/:(\d+)(?::\d+)?$/, "");
+    body = body
+      .replace(/#L\d+(?:-L?\d+)?$/i, "")
+      .replace(/:(\d+)(?::\d+)?(?:-L?\d+(?::\d+)?)?$/i, "");
     body = body.replace(/[.,;:'")\]}>]+$/, "").replace(/\\/g, "/").replace(/\/{2,}/g, "/");
     if (!body || /[\r\n\0]/.test(body)) return;
     if (/^(?:[A-Za-z]:\/|\/)/.test(body) && !isUnsafeExternalAbs(body)) {
@@ -289,6 +292,7 @@ function extractAbsPathsFromSnippet(text: string): string[] {
     try {
       cleanCandidate(JSON.parse(`"${m[1]}"`) as string);
     } catch {
+      // catch-ok: 非标准 JSON 字符串转义回退按双反斜杠归一化
       cleanCandidate(m[1].replace(/\\\\/g, "/"));
     }
   }
@@ -298,15 +302,24 @@ function extractAbsPathsFromSnippet(text: string): string[] {
   for (const m of text.matchAll(/[A-Za-z]:[/\\][^\s"'`<>|*?()[\]{},;]+/g)) {
     cleanCandidate(m[0]);
   }
+  if (isWindowsHint || /[A-Za-z]:[/\\]/.test(text)) {
+    for (const m of text.matchAll(/(?:^|[\s"'`(=\[:])\/([a-zA-Z])\/([^\s"'`<>|*?()[\]{},;&|\\]+)/g)) {
+      cleanCandidate(`${m[1].toUpperCase()}:/${m[2]}`);
+    }
+  }
   for (const m of text.matchAll(/(?:^|[\s"'`(=\[:])(\/(?:Users|home|tmp|var|opt|srv|mnt|Volumes|workspace|app|root)\/[^\s"'`<>|*?()[\]{},;]+)/g)) {
     cleanCandidate(m[1]);
   }
   return out;
 }
 
-/** 从对话消息工具调用参数/输出与附件中收集会话触达的绝对文件路径（用于关联跨工作区相对简写） */
-export function collectSessionToolFilePaths(messages: readonly ChatMessage[] | undefined | null): string[] {
+/** 从对话消息工具调用参数/输出、附件与正文链接中收集会话触达的绝对文件路径（用于关联跨工作区相对简写） */
+export function collectSessionToolFilePaths(
+  messages: readonly ChatMessage[] | undefined | null,
+  cwd?: string
+): string[] {
   if (!Array.isArray(messages) || messages.length === 0) return [];
+  const isWin = Boolean(cwd && /^[A-Za-z]:[/\\]/.test(cwd));
   const seen = new Set<string>();
   const addAll = (paths: readonly string[]) => {
     for (const p of paths) {
@@ -316,19 +329,65 @@ export function collectSessionToolFilePaths(messages: readonly ChatMessage[] | u
   for (const msg of messages) {
     if (Array.isArray(msg.tools)) {
       for (const tool of msg.tools) {
-        if (typeof tool.argsSummary === "string") addAll(extractAbsPathsFromSnippet(tool.argsSummary));
-        if (typeof tool.output === "string") addAll(extractAbsPathsFromSnippet(tool.output));
+        if (typeof tool.filePath === "string") addAll(extractAbsPathsFromSnippet(tool.filePath, isWin));
+        if (typeof tool.argsSummary === "string") addAll(extractAbsPathsFromSnippet(tool.argsSummary, isWin));
+        if (typeof tool.output === "string") addAll(extractAbsPathsFromSnippet(tool.output, isWin));
       }
     }
     if (Array.isArray(msg.attachments)) {
       for (const att of msg.attachments) {
         if (att.path && /^(?:[A-Za-z]:[/\\]|\/)/.test(att.path)) {
-          addAll(extractAbsPathsFromSnippet(att.path));
+          addAll(extractAbsPathsFromSnippet(att.path, isWin));
         }
       }
     }
+    if (typeof msg.text === "string") {
+      addAll(extractAbsPathsFromSnippet(msg.text, isWin));
+    }
   }
   return [...seen];
+}
+
+function isPathInsideCwdNormalized(slashAbs: string, normCwd: string): boolean {
+  if (!normCwd) return false;
+  const caseInsensitive = /^[A-Za-z]:\//.test(slashAbs) || /^[A-Za-z]:\//.test(normCwd);
+  const cmpTarget = caseInsensitive ? slashAbs.toLowerCase() : slashAbs;
+  const cmpCwd = caseInsensitive ? normCwd.toLowerCase() : normCwd;
+  return cmpTarget === cmpCwd || cmpTarget.startsWith(`${cmpCwd}/`);
+}
+
+function inferExternalSessionRoots(sessionToolPaths: readonly string[], normCwd: string): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const pushRoot = (candidate: string | undefined) => {
+    const clean = String(candidate ?? "").trim().replace(/\/+$/, "");
+    if (!clean) return;
+    if (clean.split("/").filter(Boolean).length < 2) return;
+    if (isUnsafeExternalAbs(clean) || isPathInsideCwdNormalized(clean, normCwd)) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    roots.push(clean);
+  };
+
+  for (let i = sessionToolPaths.length - 1; i >= 0; i -= 1) {
+    const slash = String(sessionToolPaths[i] ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!slash || isUnsafeExternalAbs(slash) || isPathInsideCwdNormalized(slash, normCwd)) continue;
+    const segs = slash.split("/").filter(Boolean);
+    const base = segs[segs.length - 1] ?? "";
+    const dotIdx = base.lastIndexOf(".");
+    const ext = dotIdx > 0 && dotIdx < base.length - 1 ? base.slice(dotIdx + 1).toLowerCase() : "";
+    if (!ext || !REL_PATH_WITH_SLASH_EXTS.has(ext)) {
+      pushRoot(slash);
+    }
+    const markerMatch = /^(.*?)\/(?:src|include|docs|test|tests|lib|scripts|samples|benchmark|packages|shared|desktop|assets)(?:\/|$)/i.exec(
+      slash
+    );
+    if (markerMatch && markerMatch[1]) {
+      pushRoot(markerMatch[1]);
+    }
+  }
+  return roots;
 }
 
 function matchWorkspaceRelPath(relPath: string, workspaceRelPaths: readonly string[]): string | null {
@@ -404,7 +463,7 @@ export function resolveChatFileTarget(
     line = Number(hashMatch[1]);
     text = text.slice(0, hashMatch.index);
   } else {
-    const colonMatch = /:(\d+)(?::\d+)?$/.exec(text);
+    const colonMatch = /:(\d+)(?::\d+)?(?:-L?\d+(?::\d+)?)?$/i.exec(text);
     if (colonMatch && colonMatch.index > 1) {
       line = Number(colonMatch[1]);
       text = text.slice(0, colonMatch.index);
@@ -524,6 +583,35 @@ export function resolveChatFileTarget(
         ...(typeof line === "number" && Number.isFinite(line) ? { line } : {}),
         absPath: toPlatformAbsPath(toolAbs, cwd || toolAbs),
         isExternal: !inside
+      };
+    }
+  }
+
+  if (
+    withMeta &&
+    options?.workspaceRelPaths &&
+    options.workspaceRelPaths.length > 0 &&
+    options?.sessionToolPaths &&
+    options.sessionToolPaths.length > 0
+  ) {
+    const extRoots = inferExternalSessionRoots(options.sessionToolPaths, normCwd);
+    if (extRoots.length > 0) {
+      if (relPath.includes("/")) {
+        return {
+          relPath,
+          displayText: original,
+          isHtml: isHtmlFilePath(relPath),
+          ...(typeof line === "number" && Number.isFinite(line) ? { line } : {}),
+          absPath: toPlatformAbsPath(`${extRoots[0]}/${relPath}`, cwd || extRoots[0]),
+          isExternal: true
+        };
+      }
+      return {
+        relPath,
+        displayText: original,
+        isHtml: isHtmlFilePath(relPath),
+        ...(typeof line === "number" && Number.isFinite(line) ? { line } : {}),
+        isExternal: true
       };
     }
   }
