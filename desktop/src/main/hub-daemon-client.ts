@@ -840,22 +840,14 @@ export interface HubDaemonBackendOptions {
   }) => void;
 }
 
-const STREAM_EVENT_TYPES = new Set([
-  "status",
-  "message_start",
-  "text_delta",
-  "thinking_delta",
-  "tool_start",
-  "tool_update",
-  "tool_end",
-  "message_end",
-  "error",
-  "agent_end",
-  "thinking_level_changed",
-  "system_notice",
-  "approval_requested",
-  "approval_resolved"
-]);
+const STREAM_EVENT_TYPE_MAP: Record<AgentStreamEvent["type"], true> = {
+  status: true, message_start: true, text_delta: true, thinking_delta: true,
+  tool_start: true, tool_update: true, tool_end: true, message_end: true,
+  error: true, agent_end: true, thinking_level_changed: true, system_notice: true,
+  approval_requested: true, approval_resolved: true,
+  todo_updated: true, swarm_updated: true, swarm_board_message: true
+};
+const STREAM_EVENT_TYPES = new Set<string>(Object.keys(STREAM_EVENT_TYPE_MAP));
 
 /**
  * 基于 Hub Daemon 的常驻托管 `AgentBackend` 实现（`kind = "hub"`）。
