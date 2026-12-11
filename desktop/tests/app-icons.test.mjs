@@ -16,6 +16,7 @@ import {
   runReleaseSigningVerification,
   verifyDesktopBuildConfig
 } from "../scripts/verify-release-signing.mjs";
+import { ensureBrandedWindowsDevElectron } from "../scripts/windows-dev-brand.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
@@ -375,4 +376,88 @@ test("buildWindowsAumidRegistryCommands 与 registerWindowsAppUserModelMetadata 
     "命中同 AUMID + electron.exe 且无自定义 icon.ico 的脏 Electron.lnk 应被清除"
   );
   assert.equal(fs.existsSync(staleShortcut), false);
+});
+
+test("ensureBrandedWindowsDevElectron 按指纹缓存品牌化开发二进制并安全处理异常回退", async (t) => {
+  const tmpDesktop = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-dev-brand-"));
+  t.after(() => fs.rmSync(tmpDesktop, { recursive: true, force: true }));
+
+  const distDir = path.join(tmpDesktop, "node_modules", "electron", "dist");
+  const buildDirTmp = path.join(tmpDesktop, "build");
+  fs.mkdirSync(distDir, { recursive: true });
+  fs.mkdirSync(buildDirTmp, { recursive: true });
+  fs.writeFileSync(path.join(tmpDesktop, "package.json"), JSON.stringify({ version: "1.5.0" }), "utf8");
+  const fakeElectronExe = path.join(distDir, "electron.exe");
+  const fakeIcon = path.join(buildDirTmp, "icon.ico");
+  fs.writeFileSync(fakeElectronExe, "electron-binary-v1", "utf8");
+  fs.writeFileSync(fakeIcon, "ico-bytes-v1", "utf8");
+
+  // 1. 非 win32 平台直接返回 null 且不执行复制/打补丁
+  let patchCount = 0;
+  const darwinRes = await ensureBrandedWindowsDevElectron({
+    desktopRoot: tmpDesktop,
+    platform: "darwin",
+    patchImpl: async () => {
+      patchCount += 1;
+    }
+  });
+  assert.equal(darwinRes, null);
+  assert.equal(patchCount, 0);
+
+  // 2. win32 首次运行复制生成 equaxis-desktop.exe 并执行 patchImpl，二次调用命中缓存跳过
+  const expectedBranded = path.join(distDir, "equaxis-desktop.exe");
+  const firstRes = await ensureBrandedWindowsDevElectron({
+    desktopRoot: tmpDesktop,
+    platform: "win32",
+    patchImpl: async ({ exePath, productName, exeName, version }) => {
+      patchCount += 1;
+      assert.equal(productName, "Equaxis Desktop");
+      assert.equal(exeName, "equaxis-desktop.exe");
+      assert.equal(version, "1.5.0");
+      fs.appendFileSync(exePath, "+branded", "utf8");
+    }
+  });
+  assert.equal(firstRes, expectedBranded);
+  assert.equal(patchCount, 1);
+  assert.equal(fs.readFileSync(expectedBranded, "utf8"), "electron-binary-v1+branded");
+  assert.equal(fs.existsSync(fakeElectronExe), true);
+  assert.equal(fs.readFileSync(fakeElectronExe, "utf8"), "electron-binary-v1");
+
+  const secondRes = await ensureBrandedWindowsDevElectron({
+    desktopRoot: tmpDesktop,
+    platform: "win32",
+    patchImpl: async () => {
+      patchCount += 1;
+    }
+  });
+  assert.equal(secondRes, expectedBranded);
+  assert.equal(patchCount, 1, "命中品牌指纹缓存后不应重复打补丁");
+
+  // 3. icon 内容/尺寸变更触发重建；若 patchImpl 抛错则清理临时文件并安全回退
+  fs.writeFileSync(fakeIcon, "ico-bytes-v2-changed", "utf8");
+  const thirdRes = await ensureBrandedWindowsDevElectron({
+    desktopRoot: tmpDesktop,
+    platform: "win32",
+    patchImpl: async ({ exePath }) => {
+      patchCount += 1;
+      fs.appendFileSync(exePath, "+branded-v2", "utf8");
+    }
+  });
+  assert.equal(thirdRes, expectedBranded);
+  assert.equal(patchCount, 2);
+  assert.equal(fs.readFileSync(expectedBranded, "utf8"), "electron-binary-v1+branded-v2");
+
+  // 4. 初次即失败（尚无旧 brandedExe）时清理 tmp 文件并安全返回 null
+  fs.unlinkSync(expectedBranded);
+  fs.unlinkSync(path.join(distDir, ".equaxis-dev-brand-stamp.json"));
+  const failRes = await ensureBrandedWindowsDevElectron({
+    desktopRoot: tmpDesktop,
+    platform: "win32",
+    patchImpl: async () => {
+      throw new Error("mock patch failure");
+    }
+  });
+  assert.equal(failRes, null);
+  const leftoverTmp = fs.readdirSync(distDir).filter((n) => n.includes(".tmp-"));
+  assert.deepEqual(leftoverTmp, []);
 });

@@ -26,6 +26,7 @@ const {
   installSessionPermissionHandlers,
   installWebContentsNavigationGuards,
   isTrustedAppOrigin,
+  resolveIsTrulyPackaged,
   resolveMainWindowEntryUrl
 } = await loadMainModule("security-hardening");
 const { isLoopbackOriginAllowed, serveStaticRenderer } = await loadMainModule("bridge-server");
@@ -488,4 +489,53 @@ test("security-hardening blocks subframe permissions, empty windows IPC, webview
     auth.recordWorkspace(wsDir.toUpperCase());
     assert.equal(auth.recentWorkspaces.length, upperCountBefore);
   }
+});
+
+test("resolveIsTrulyPackaged 精确区分开发品牌化副本与真实生产打包应用且 Fail-Closed", () => {
+  assert.equal(resolveIsTrulyPackaged({ appIsPackaged: false }), false);
+
+  // 开发模式下位于 node_modules/electron/dist/ 的品牌化副本不得误判为已打包
+  assert.equal(
+    resolveIsTrulyPackaged({
+      appIsPackaged: true,
+      execPath: "C:\\Users\\EDY\\equaxis-agent\\desktop\\node_modules\\electron\\dist\\equaxis-desktop.exe",
+      resourcesPath: "C:\\Program Files\\Fake\\resources"
+    }),
+    false
+  );
+
+  // 资源目录仅含 default_app.asar 且无 app.asar / app/package.json 视为未打包开发态
+  assert.equal(
+    resolveIsTrulyPackaged({
+      appIsPackaged: true,
+      execPath: "D:\\custom-dev\\equaxis-desktop.exe",
+      resourcesPath: "D:\\custom-dev\\resources",
+      fsExistsSync: (p) => p.endsWith("default_app.asar")
+    }),
+    false
+  );
+
+  // 真实生产打包态（含 app.asar、无开发目录特征）返回 true
+  assert.equal(
+    resolveIsTrulyPackaged({
+      appIsPackaged: true,
+      execPath: "C:\\Program Files\\Equaxis Desktop\\Equaxis Desktop.exe",
+      resourcesPath: "C:\\Program Files\\Equaxis Desktop\\resources",
+      fsExistsSync: (p) => p.endsWith("app.asar")
+    }),
+    true
+  );
+
+  // 探测异常 Fail-Closed 返回 true，严防安全降级
+  assert.equal(
+    resolveIsTrulyPackaged({
+      appIsPackaged: true,
+      execPath: "C:\\Program Files\\Equaxis Desktop\\Equaxis Desktop.exe",
+      resourcesPath: "C:\\Program Files\\Equaxis Desktop\\resources",
+      fsExistsSync: () => {
+        throw new Error("disk error");
+      }
+    }),
+    true
+  );
 });

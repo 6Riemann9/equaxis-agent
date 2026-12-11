@@ -29,6 +29,7 @@ import {
   installSessionPermissionHandlers,
   installWebContentsNavigationGuards,
   isTrustedAppOrigin,
+  resolveIsTrulyPackaged,
   resolveMainWindowEntryUrl
 } from "./security-hardening.js";
 import { registerWindowsAppUserModelMetadata, resolveWindowsRelaunchCommand } from "./windows-aumid.js";
@@ -210,7 +211,7 @@ function registerEquaxisProtocol(rendererDistDir: string): void {
 export type IpcWindowProvider = WindowManager | (() => BrowserWindow | null);
 
 export function registerIpcHandlers(runtime: DesktopRuntime, windowProvider: IpcWindowProvider): void {
-  const isPackaged = Boolean((app as { isPackaged?: boolean } | undefined)?.isPackaged);
+  const isPackaged = isTrulyPackagedApp();
   const windowManager = typeof windowProvider === "function" ? null : windowProvider;
   const getMainWindow = typeof windowProvider === "function" ? windowProvider : () => windowProvider.getPrimaryWindow();
   const getManagedWindows = windowManager ? () => windowManager.getManagedWindows() : undefined;
@@ -298,8 +299,16 @@ interface E2eIsolationConfig {
  * 仅在未打包的开发/测试态读取可选 E2E 隔离环境变量，覆盖运行时目录与 CLI 入口；
  * 打包态或未配置任何 E2E 变量时保持 100% 原生产行为。
  */
+function isTrulyPackagedApp(): boolean {
+  return resolveIsTrulyPackaged({
+    appIsPackaged: Boolean((app as { isPackaged?: boolean } | undefined)?.isPackaged),
+    execPath: process.execPath,
+    resourcesPath: (process as { resourcesPath?: string }).resourcesPath
+  });
+}
+
 function resolveE2eIsolationConfig(): E2eIsolationConfig {
-  if (app.isPackaged) {
+  if (isTrulyPackagedApp()) {
     return { disableTray: false, runtimeOptions: {} };
   }
 
@@ -685,14 +694,15 @@ export async function bootstrapElectronApp(): Promise<void> {
   markStartupStage("processStart");
   const e2eConfig = resolveE2eIsolationConfig();
   const isE2e = Boolean(e2eConfig.userDataDir);
-  const winAppUserModelId = app.isPackaged ? "dev.equaxis.desktop" : "dev.equaxis.desktop.live";
+  const isPackaged = isTrulyPackagedApp();
+  const winAppUserModelId = isPackaged ? "dev.equaxis.desktop" : "dev.equaxis.desktop.live";
   if (process.platform === "win32") app.setAppUserModelId(winAppUserModelId);
   if (!isE2e && !app.requestSingleInstanceLock()) { app.quit(); return; }
   if (e2eConfig.userDataDir) app.setPath("userData", e2eConfig.userDataDir);
 
   if (!isE2e && typeof app.setAsDefaultProtocolClient === "function") {
     try {
-      if (process.platform === "win32" && !app.isPackaged && process.argv.length >= 2) {
+      if (process.platform === "win32" && !isPackaged && process.argv.length >= 2) {
         app.setAsDefaultProtocolClient(APP_SCHEME, process.execPath, [path.resolve(process.argv[1])]);
       } else {
         app.setAsDefaultProtocolClient(APP_SCHEME);
@@ -758,13 +768,13 @@ export async function bootstrapElectronApp(): Promise<void> {
       };
     },
     createBrowserWindow: (opts) => new BrowserWindow(opts),
-    getEntryTarget: () => ({ entryUrl: resolveMainWindowEntryUrl({ isPackaged: Boolean(app?.isPackaged), env: process.env, appScheme: APP_SCHEME }) }),
+    getEntryTarget: () => ({ entryUrl: resolveMainWindowEntryUrl({ isPackaged, env: process.env, appScheme: APP_SCHEME }) }),
     configureWebContents: (win) => {
       win.webContents.setWindowOpenHandler(
         createRateLimitedWindowOpenHandler({
           maxPerMinute: 10,
           openExternal: (url) => shell.openExternal(url),
-          isAllowedOrigin: (url) => isTrustedAppOrigin(url, { isPackaged: Boolean(app?.isPackaged), env: process.env, appScheme: APP_SCHEME })
+          isAllowedOrigin: (url) => isTrustedAppOrigin(url, { isPackaged, env: process.env, appScheme: APP_SCHEME })
         })
       );
       registerWebContentsContextMenu(win, {
@@ -776,7 +786,7 @@ export async function bootstrapElectronApp(): Promise<void> {
       if (process.platform === "win32" && !isE2e) {
         win.setAppDetails?.(buildWindowsAppDetailsOptions({
           appId: winAppUserModelId, icoFilePath, execPath: process.execPath,
-          envCommand: process.env.EQUAXIS_RELAUNCH_COMMAND, isPackaged: app.isPackaged, mainEntryPath: path.resolve(currentDir, "index.mjs")
+          envCommand: process.env.EQUAXIS_RELAUNCH_COMMAND, isPackaged, mainEntryPath: path.resolve(currentDir, "index.mjs")
         }));
       }
     },
@@ -908,7 +918,7 @@ export async function bootstrapElectronApp(): Promise<void> {
     if (!electronReady) return;
 
     try {
-      if (app.isPackaged) {
+      if (isPackaged) {
         app.setLoginItemSettings(buildLoginItemSettings(Boolean(settings.system.runOnStartup)));
       }
     } catch (err) {
@@ -1043,12 +1053,12 @@ export async function bootstrapElectronApp(): Promise<void> {
   registerEquaxisProtocol(rendererDistDir);
   registerMcpSandboxProtocol(protocol);
   installSessionPermissionHandlers(session?.defaultSession, {
-    isPackaged: Boolean(app?.isPackaged),
+    isPackaged,
     env: process.env,
     appScheme: APP_SCHEME,
     isVoiceMediaAllowed: () => Boolean(currentSettings.voice?.enabled)
   });
-  installWebContentsNavigationGuards(app, { isPackaged: Boolean(app?.isPackaged), env: process.env, appScheme: APP_SCHEME });
+  installWebContentsNavigationGuards(app, { isPackaged, env: process.env, appScheme: APP_SCHEME });
 
   const activeRuntime = new DesktopRuntime({
     ...e2eConfig.runtimeOptions,

@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+
 const DEFAULT_APP_SCHEME = "equaxis";
 const DEFAULT_APP_HOST = "app";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -7,6 +10,50 @@ export interface TrustedOriginOptions {
   isPackaged?: boolean;
   env?: NodeJS.ProcessEnv;
   appScheme?: string;
+}
+
+export interface ResolveIsTrulyPackagedOptions {
+  appIsPackaged?: boolean;
+  execPath?: string;
+  resourcesPath?: string;
+  fsExistsSync?: (targetPath: string) => boolean;
+}
+
+/**
+ * 判定当前进程是否为真实生产打包态（Fail-Closed，不受任何环境变量影响）：
+ * Windows 开发模式在 `node_modules/electron/dist/` 下运行品牌化副本 `equaxis-desktop.exe` 时，
+ * Electron 仅因可执行文件名非 `electron.exe` 会将 `app.isPackaged` 误判为 true。
+ * 仅当二进制位于开发目录 `node_modules/electron/dist/`，或资源目录仅含 `default_app.asar`
+ * 且不存在 `app.asar` / `app/package.json` 时，才判定为未打包开发态。
+ */
+export function resolveIsTrulyPackaged(options: ResolveIsTrulyPackagedOptions = {}): boolean {
+  if (!options.appIsPackaged) return false;
+  const execPath = typeof options.execPath === "string" ? options.execPath : "";
+  const normalizedExec = execPath.replace(/\\/g, "/").toLowerCase();
+  if (normalizedExec.includes("/node_modules/electron/dist/")) {
+    return false;
+  }
+  const resourcesPath =
+    typeof options.resourcesPath === "string" && options.resourcesPath.trim()
+      ? options.resourcesPath.trim()
+      : execPath
+        ? path.join(path.dirname(execPath), "resources")
+        : "";
+  if (resourcesPath) {
+    const exists = options.fsExistsSync ?? fs.existsSync;
+    try {
+      const hasDefaultApp = exists(path.join(resourcesPath, "default_app.asar"));
+      const hasPackagedApp =
+        exists(path.join(resourcesPath, "app.asar")) ||
+        exists(path.join(resourcesPath, "app", "package.json"));
+      if (hasDefaultApp && !hasPackagedApp) {
+        return false;
+      }
+    } catch {
+      // catch-ok: 资源探测异常时按 Fail-Closed 视为生产打包态
+    }
+  }
+  return true;
 }
 
 export interface WindowOpenRateLimitOptions {
