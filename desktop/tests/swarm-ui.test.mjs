@@ -72,6 +72,7 @@ async function loadCompiledModules() {
           stdin: {
             contents: [
               'export { SwarmOverviewPane } from "./src/renderer/components/SwarmOverviewPane.tsx";',
+              'export { SwarmOverviewHeader } from "./src/renderer/components/swarm/SwarmPlanSection.tsx";',
               'export { SwarmRosterList } from "./src/renderer/components/swarm/SwarmRosterList.tsx";',
               'export { SwarmBoardFeed } from "./src/renderer/components/swarm/SwarmBoardFeed.tsx";',
               'export { SwarmWorktreeDrawer } from "./src/renderer/components/swarm/SwarmWorktreeDrawer.tsx";',
@@ -80,7 +81,7 @@ async function loadCompiledModules() {
               'export { SwarmMessageActionBanner, SwarmWorkerSessionBanner, isSwarmToolName } from "./src/renderer/components/swarm/SwarmLaunchCard.tsx";',
               'export { SidebarSwarmBucket } from "./src/renderer/components/sidebar/SidebarSwarmBucket.tsx";',
               'export { SwarmMiniContent } from "./src/renderer/components/mini-rail/SwarmMiniContent.tsx";',
-              'export { parseSwarmWorkerSession, findSessionForSwarmWorker, findReturnMainSession } from "./src/renderer/lib/swarm-sessions.ts";',
+              'export { parseSwarmWorkerSession, findSessionForSwarmWorker, findReturnMainSession, resolveSessionActiveSwarm, filterSwarmsForSession } from "./src/renderer/lib/swarm-sessions.ts";',
               'export { buildSidebarProjectGroups } from "./src/renderer/lib/sidebar-projects.ts";',
               'export { computeDropTarget, getZoneLabel } from "./src/renderer/lib/pane-drop-target.ts";',
               'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
@@ -1101,6 +1102,131 @@ test("PR-5 Swarm UX 修复：Worktree 失败态不绿显、Tabs 横向滚动、+
     assert.equal(afterWs.activeSwarmId, null);
     assert.equal(afterWs.selectedWorkerDiff, null);
     assert.equal(afterWs.swarmError, null);
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
+test("Swarm 顶栏窄屏防压扁样式、新对话按会话隔离 Swarm 与 loadSwarmsList 不跨会话抢占 activeSwarmId", async () => {
+  const { uiMod } = await loadCompiledModules();
+  const {
+    SwarmOverviewHeader,
+    SwarmOverviewPane,
+    SwarmMiniContent,
+    resolveSessionActiveSwarm,
+    filterSwarmsForSession,
+    useDesktopStore
+  } = uiMod;
+
+  // 1) SwarmOverviewHeader 多 Swarm 窄屏防压扁样式：标题组 min-w-[160px]、下拉 min-w-[110px] + overflow-hidden、活跃数胶囊 whitespace-nowrap shrink-0
+  const stoppedSwarmA = makeSampleSwarm({
+    swarmId: "s-old-a",
+    sessionId: "sess-old",
+    title: "Swarm A",
+    workers: [
+      { name: "w1", state: "stopped" },
+      { name: "w2", state: "stopped" },
+      { name: "w3", state: "stopped" }
+    ]
+  });
+  const stoppedSwarmB = makeSampleSwarm({
+    swarmId: "s-old-b",
+    sessionId: "sess-old",
+    title: "Swarm B",
+    workers: [{ name: "w4", state: "stopped" }]
+  });
+  const narrowHeaderHtml = renderToStaticMarkup(
+    React.createElement(SwarmOverviewHeader, {
+      activeSwarm: stoppedSwarmA,
+      swarmList: [stoppedSwarmA, stoppedSwarmB],
+      viewTab: "overview",
+      locale: "zh",
+      swarmLoading: false,
+      onSelectSwarm: () => {},
+      onChangeTab: () => {},
+      onRefresh: () => {}
+    })
+  );
+  assert.match(narrowHeaderHtml, /flex min-w-\[160px\] flex-1 items-center gap-2/);
+  assert.match(narrowHeaderHtml, /min-w-\[110px\] max-w-\[220px\] flex-1/);
+  assert.match(narrowHeaderHtml, /overflow-hidden/);
+  assert.match(narrowHeaderHtml, /shrink-0 whitespace-nowrap[^>]*>0\/3 活跃/);
+
+  // 2) 新建对话按会话严格隔离：存在旧会话含 3 个 stopped 小蜜蜂的 Swarm 时，新会话应视为空态，切回旧会话则恢复
+  const swarmsById = {
+    [stoppedSwarmA.swarmId]: stoppedSwarmA,
+    [stoppedSwarmB.swarmId]: stoppedSwarmB
+  };
+  assert.equal(
+    resolveSessionActiveSwarm({
+      swarmsById,
+      activeSwarmId: null,
+      activeSessionId: "sess-brand-new",
+      sessions: []
+    }),
+    null,
+    "新对话没有所属 Swarm 时不得跨会话回退显示其他会话的 Swarm"
+  );
+  assert.deepEqual(
+    filterSwarmsForSession({
+      swarmsById,
+      activeSessionId: "sess-brand-new",
+      sessions: []
+    }),
+    []
+  );
+  const resolvedOld = resolveSessionActiveSwarm({
+    swarmsById,
+    activeSwarmId: null,
+    activeSessionId: "sess-old",
+    sessions: []
+  });
+  assert.equal(resolvedOld?.swarmId, "s-old-a");
+
+  useDesktopStore.setState({
+    cwd: repoRoot,
+    locale: "zh",
+    models: [],
+    sessions: [
+      { id: "sess-brand-new", path: "/tmp/new.jsonl", cwd: repoRoot, createdAt: "", updatedAt: "" },
+      { id: "sess-old", path: "/tmp/old.jsonl", cwd: repoRoot, createdAt: "", updatedAt: "" }
+    ],
+    activeSessionId: "sess-brand-new",
+    swarmsById,
+    activeSwarmId: null
+  });
+  const newSessionPaneHtml = renderToStaticMarkup(React.createElement(SwarmOverviewPane, { locale: "zh" }));
+  assert.match(newSessionPaneHtml, /data-testid="swarm-empty-state"/);
+  const newSessionMiniHtml = renderToStaticMarkup(
+    React.createElement(SwarmMiniContent, { locale: "zh", onRestore: () => {} })
+  );
+  assert.match(newSessionMiniHtml, /暂无活跃 Swarm 编排/);
+
+  useDesktopStore.setState({ activeSessionId: "sess-old", activeSwarmId: null });
+  const oldSessionPaneHtml = renderToStaticMarkup(React.createElement(SwarmOverviewPane, { locale: "zh" }));
+  assert.doesNotMatch(oldSessionPaneHtml, /data-testid="swarm-empty-state"/);
+  assert.match(oldSessionPaneHtml, /0\/3 活跃/);
+
+  // 3) loadSwarmsList 拉取其他会话历史 Swarm 时不污染当前新会话的 activeSwarmId
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    equaxis: {
+      isElectron: false,
+      platform: "win32",
+      swarmList: async () => ({ ok: true, swarms: [stoppedSwarmA, stoppedSwarmB] })
+    }
+  };
+  try {
+    useDesktopStore.setState({
+      cwd: repoRoot,
+      activeSessionId: "sess-brand-new",
+      swarmsById: {},
+      activeSwarmId: null
+    });
+    await useDesktopStore.getState().loadSwarmsList(repoRoot);
+    const st = useDesktopStore.getState();
+    assert.equal(st.activeSwarmId, null, "loadSwarmsList 不应为新对话强行选中其他会话的 Swarm");
+    assert.equal(Object.keys(st.swarmsById).length, 2);
   } finally {
     globalThis.window = prevWin;
   }

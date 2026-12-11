@@ -33,6 +33,7 @@ import {
 import { useFocusTrap } from "../lib/useFocusTrap";
 import { isAskUserApprovalItem } from "../lib/approval-display";
 import { useT } from "../lib/i18n";
+import { resolveSessionActiveSwarm } from "../lib/swarm-sessions";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
 import { ChatThreadPane } from "./ChatThreadPane";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
@@ -955,11 +956,17 @@ export const CodeWorkspace: React.FC = () => {
   const draggingMeta = paneDrag?.active
     ? getPaneMeta(paneDrag.sourcePane, locale, sessions, sessionMeta, activeSessionId)
     : null;
-  const activeSwarmObj =
-    (activeSwarmId ? swarmsById[activeSwarmId] : null) ?? Object.values(swarmsById)[0] ?? null;
-  const swarmTotalCount = activeSwarmObj?.workers.length ?? 0;
-  const swarmWorkingCount =
-    activeSwarmObj?.workers.filter((w) => w.state === "working").length ?? 0;
+  const activeSwarmObj = resolveSessionActiveSwarm({
+    swarmsById,
+    activeSwarmId,
+    activeSessionId,
+    sessions
+  });
+  const visibleSwarmWorkers = activeSwarmObj
+    ? activeSwarmObj.workers.filter((w) => w.state !== "killed")
+    : [];
+  const swarmTotalCount = visibleSwarmWorkers.length;
+  const swarmWorkingCount = visibleSwarmWorkers.filter((w) => w.state === "working").length;
   const securityApprovals = approvals.filter((item) => !isAskUserApprovalItem(item));
 
   const validMaximizedPane = useMemo(() => {

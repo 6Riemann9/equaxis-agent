@@ -424,3 +424,42 @@ test("reduceAgentEvent 覆盖 todo_updated、swarm_updated 与 swarm_board_messa
     [2, 3]
   );
 });
+
+test("reduceAgentEvent 在新建对话下收到后台其他会话的 Swarm 事件不抢占 activeSwarmId", () => {
+  let state = createBaseState({
+    activeSessionId: "s-new",
+    swarmsById: {},
+    activeSwarmId: null
+  });
+
+  state = applyPatch(state, {
+    sessionId: "s-other",
+    type: "swarm_updated",
+    overview: {
+      swarmId: "s-other-swarm",
+      title: "Other Session Swarm",
+      workers: [{ name: "worker-x", state: "stopped" }],
+      board: [],
+      headSeq: 1,
+      updatedAt: "2026-12-11T00:00:01.000Z"
+    }
+  });
+  assert.equal(state.activeSwarmId, null, "后台其他会话 swarm_updated 不应抢占新会话的 activeSwarmId");
+  assert.equal(state.swarmsById["s-other-swarm"]?.sessionId, "s-other");
+
+  state = applyPatch(state, {
+    sessionId: "s-other",
+    type: "swarm_board_message",
+    swarmId: "s-other-swarm",
+    message: {
+      seq: 2,
+      swarmId: "s-other-swarm",
+      agent: "worker-x",
+      text: "done",
+      time: "00:00:02",
+      createdAt: "2026-12-11T00:00:02.000Z"
+    }
+  });
+  assert.equal(state.activeSwarmId, null, "后台其他会话 swarm_board_message 不应抢占新会话的 activeSwarmId");
+  assert.equal(state.swarmsById["s-other-swarm"]?.board.length, 1);
+});

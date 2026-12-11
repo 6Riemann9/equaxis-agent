@@ -9,7 +9,7 @@ import type {
 } from "@shared/protocol";
 import { useT, type Locale } from "../lib/i18n";
 import { getDesktopClient } from "../lib/client";
-import { findSessionForSwarmWorker, resolveSwarmCwd } from "../lib/swarm-sessions";
+import { filterSwarmsForSession, findSessionForSwarmWorker, resolveSessionActiveSwarm, resolveSwarmCwd } from "../lib/swarm-sessions";
 import type { TaskGraphInput } from "../lib/task-tree-model";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { SwarmBoardFeed } from "./swarm/SwarmBoardFeed";
@@ -83,22 +83,13 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
   const [merging, setMerging] = useState(false);
   const [mergeResult, setMergeResult] = useState<SwarmWorktreeMergeResult | null>(null);
 
-  const swarmList = useMemo(
-    () =>
-      Object.values(swarmsById).sort((a, b) =>
-        (b.updatedAt || "").localeCompare(a.updatedAt || "")
-      ),
-    [swarmsById]
+  const activeSwarm = overviewProp !== undefined
+    ? overviewProp
+    : resolveSessionActiveSwarm({ swarmsById, activeSwarmId, activeSessionId, sessions });
+  const sessionSwarmList = useMemo(
+    () => filterSwarmsForSession({ swarmsById, activeSessionId, sessions, activeSwarm }),
+    [swarmsById, activeSessionId, sessions, activeSwarm]
   );
-
-  const activeSwarm =
-    overviewProp !== undefined
-      ? overviewProp
-      : (activeSwarmId ? swarmsById[activeSwarmId] : null) ??
-        (activeSessionId ? swarmList.find((s) => s.sessionId === activeSessionId) ?? null : null) ??
-        swarmList.find((s) => s.workers.some((w) => w.state !== "killed")) ??
-        swarmList[0] ??
-        null;
   const listSwarmCwd = resolveSwarmCwd({ cwd, activeSessionCwd, activeSessionId, sessions, swarmsById, activeSwarmId });
   const actionSwarmCwd = activeSwarm?.cwd || listSwarmCwd;
 
@@ -287,7 +278,7 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
   return (
     <div data-testid="swarm-overview-pane" className="@container flex h-full min-h-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       <SwarmOverviewHeader
-        activeSwarm={activeSwarm} swarmList={swarmList} viewTab={viewTab} locale={locale} swarmLoading={swarmLoading}
+        activeSwarm={activeSwarm} swarmList={sessionSwarmList} viewTab={viewTab} locale={locale} swarmLoading={swarmLoading}
         onSelectSwarm={setActiveSwarmId} onChangeTab={setViewTab} onRefresh={() => void handleRefresh()}
       />
 

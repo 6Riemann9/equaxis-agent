@@ -447,7 +447,7 @@ export function EquaxisSelect<T extends string>({
           }
         }}
         onKeyDown={handleKeyDown}
-        className={`inline-flex min-w-0 max-w-full items-center justify-between gap-2 border bg-[var(--bg-input)] text-left font-medium text-[var(--text-primary)] outline-none transition-all disabled:cursor-not-allowed disabled:opacity-45 ${sizeClass} ${
+        className={`inline-flex min-w-0 max-w-full items-center justify-between gap-2 overflow-hidden border bg-[var(--bg-input)] text-left font-medium text-[var(--text-primary)] outline-none transition-all disabled:cursor-not-allowed disabled:opacity-45 ${sizeClass} ${
           open
             ? "border-[var(--accent-primary)] ring-2 ring-[var(--accent-soft)]"
             : "border-[var(--border-strong)]/85 hover:border-[var(--accent-primary)]/60 hover:bg-[var(--bg-surface)] focus-visible:border-[var(--accent-primary)] focus-visible:ring-2 focus-visible:ring-[var(--accent-soft)]"

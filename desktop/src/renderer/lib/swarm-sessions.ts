@@ -1,4 +1,4 @@
-import type { DesktopSessionInfo, SwarmWorkerCard } from "@shared/protocol";
+import type { DesktopSessionInfo, SwarmOverviewSnapshot, SwarmWorkerCard } from "@shared/protocol";
 import { normalizeProjectPathKey } from "./sidebar-projects";
 
 export interface ResolveSwarmCwdState {
@@ -152,4 +152,93 @@ export function findReturnMainSession(
     if (sameProject) return sameProject;
   }
   return sorted[0] ?? null;
+}
+
+/** 按与后端 extension 一致的规则推导会话默认 Swarm ID（`s-<12位sessionId>`） */
+export function buildSessionDefaultSwarmId(sessionId?: string | null): string | null {
+  const raw = (sessionId ?? "").trim();
+  if (!raw) return null;
+  const cleaned = raw.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return cleaned ? `s-${cleaned.slice(0, 12)}` : null;
+}
+
+/** 判断指定 Swarm 是否归属于目标会话（协调者会话、派生 Worker 子会话或会话专属默认 swarmId） */
+export function doesSwarmBelongToSession(
+  swarm: SwarmOverviewSnapshot | null | undefined,
+  sessionId: string,
+  workerMeta?: ParsedSwarmWorkerSession | null
+): boolean {
+  if (!swarm || !sessionId) return false;
+  if (workerMeta && swarm.swarmId === workerMeta.swarmId) return true;
+  if (swarm.sessionId && swarm.sessionId === sessionId) return true;
+  if (swarm.workers.some((w) => w.sessionId === sessionId)) return true;
+  if (!swarm.sessionId && swarm.swarmId === buildSessionDefaultSwarmId(sessionId)) return true;
+  return false;
+}
+
+/** 按当前活跃会话严格解析应展示的 Swarm；当前会话无 Swarm 时返回 null，不跨会话回退 */
+export function resolveSessionActiveSwarm(params: {
+  swarmsById: Record<string, SwarmOverviewSnapshot | undefined>;
+  activeSwarmId?: string | null;
+  activeSessionId?: string | null;
+  sessions?: readonly DesktopSessionInfo[];
+}): SwarmOverviewSnapshot | null {
+  const { swarmsById, activeSwarmId, activeSessionId, sessions } = params;
+  const allSwarms = Object.values(swarmsById)
+    .filter((s): s is SwarmOverviewSnapshot => Boolean(s))
+    .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+  if (allSwarms.length === 0) return null;
+
+  if (!activeSessionId) {
+    return (
+      (activeSwarmId ? swarmsById[activeSwarmId] ?? null : null) ??
+      allSwarms.find((s) => s.workers.some((w) => w.state !== "killed")) ??
+      allSwarms[0] ??
+      null
+    );
+  }
+
+  const activeSessionObj = sessions?.find((s) => s.id === activeSessionId);
+  const workerMeta = parseSwarmWorkerSession(activeSessionObj);
+  const sessionSwarms = allSwarms.filter((s) =>
+    doesSwarmBelongToSession(s, activeSessionId, workerMeta)
+  );
+
+  const selected = activeSwarmId ? swarmsById[activeSwarmId] ?? null : null;
+  if (
+    selected &&
+    (doesSwarmBelongToSession(selected, activeSessionId, workerMeta) || !selected.sessionId)
+  ) {
+    return selected;
+  }
+
+  return (
+    sessionSwarms.find((s) => s.workers.some((w) => w.state !== "killed")) ??
+    sessionSwarms[0] ??
+    null
+  );
+}
+
+/** 筛选当前会话可切换的 Swarm 列表（无会话上下文时返回全量，切换会话时仅展示本会话 Swarm） */
+export function filterSwarmsForSession(params: {
+  swarmsById: Record<string, SwarmOverviewSnapshot | undefined>;
+  activeSessionId?: string | null;
+  sessions?: readonly DesktopSessionInfo[];
+  activeSwarm?: SwarmOverviewSnapshot | null;
+}): SwarmOverviewSnapshot[] {
+  const { swarmsById, activeSessionId, sessions, activeSwarm } = params;
+  const allSwarms = Object.values(swarmsById)
+    .filter((s): s is SwarmOverviewSnapshot => Boolean(s))
+    .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+  if (!activeSessionId) return allSwarms;
+
+  const activeSessionObj = sessions?.find((s) => s.id === activeSessionId);
+  const workerMeta = parseSwarmWorkerSession(activeSessionObj);
+  const list = allSwarms.filter((s) =>
+    doesSwarmBelongToSession(s, activeSessionId, workerMeta)
+  );
+  if (activeSwarm && !list.some((s) => s.swarmId === activeSwarm.swarmId)) {
+    list.unshift(activeSwarm);
+  }
+  return list;
 }
