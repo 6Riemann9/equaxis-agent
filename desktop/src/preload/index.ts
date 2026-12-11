@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from "electron";
+import { contextBridge, ipcRenderer, webFrame, webUtils, type IpcRendererEvent } from "electron";
 import type {
   AgentStreamEvent,
   DeepLinkActionPayload,
@@ -55,6 +55,13 @@ const api: EquaxisDesktopApi = {
   windowList: () => ipcRenderer.invoke("equaxis:windowList"),
 
   windowAction: (action) => ipcRenderer.invoke("equaxis:windowAction", action),
+  getZoomFactor: () => webFrame.getZoomFactor(),
+  setZoomFactor: (factor) => {
+    const numeric = typeof factor === "number" && Number.isFinite(factor) ? factor : 1;
+    const clamped = Math.min(2, Math.max(0.6, Math.round(numeric * 100) / 100));
+    webFrame.setZoomFactor(clamped);
+    return webFrame.getZoomFactor();
+  },
   openExternal: (url) => ipcRenderer.invoke("equaxis:openExternal", url),
   openPath: (targetPath, options) => ipcRenderer.invoke("equaxis:openPath", targetPath, options),
   getPathForFile: (file: File) => {

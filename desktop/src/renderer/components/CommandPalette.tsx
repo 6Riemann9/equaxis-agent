@@ -6,6 +6,7 @@ import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import { useFocusTrap } from "../lib/useFocusTrap";
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
+import { resetAppZoom, zoomInApp, zoomOutApp } from "../lib/window-zoom";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 interface PaletteCommand {
@@ -211,6 +212,30 @@ export const CommandPalette: React.FC = () => {
         id: "switch-locale",
         label: translate(locale, "cmdSwitchLocale"),
         run: () => toggleLocale()
+      },
+      {
+        id: "zoom-in",
+        label: translate(locale, "brandMenu.zoomIn"),
+        shortcut: formatShortcutForDisplay("Mod+=")?.replace(/=$/, "+") || "Ctrl++",
+        run: () => {
+          zoomInApp();
+        }
+      },
+      {
+        id: "zoom-out",
+        label: translate(locale, "brandMenu.zoomOut"),
+        shortcut: formatShortcutForDisplay("Mod+-") || "Ctrl+-",
+        run: () => {
+          zoomOutApp();
+        }
+      },
+      {
+        id: "zoom-reset",
+        label: translate(locale, "brandMenu.zoomReset"),
+        shortcut: formatShortcutForDisplay("Mod+0") || "Ctrl+0",
+        run: () => {
+          resetAppZoom();
+        }
       }
     ],
     [

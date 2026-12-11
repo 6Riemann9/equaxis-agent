@@ -33,7 +33,11 @@ test("desktop/package.json 与 playwright.config.ts 正确配置 Electron E2E �
 
 test("desktop/src/main/index.ts 仅在未打包态提供 E2E 隔离环境变量覆盖", () => {
   const mainIndex = readUtf8("desktop/src/main/index.ts");
-  assert.match(mainIndex, /app\.isPackaged/);
+  assert.match(mainIndex, /resolveIsTrulyPackaged\s*\(\s*\{[\s\S]*?appIsPackaged:/);
+  assert.match(
+    mainIndex,
+    /function\s+resolveE2eIsolationConfig[\s\S]*?if\s*\(\s*isTrulyPackagedApp\(\)\s*\)/
+  );
   for (const envName of [
     "EQUAXIS_E2E_CWD",
     "EQUAXIS_E2E_HOME",

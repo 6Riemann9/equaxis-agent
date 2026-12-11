@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildDesktopMain, watchDesktopMain } from "./build.mjs";
+import { ensureBrandedWindowsDevElectron } from "./windows-dev-brand.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
@@ -107,17 +108,23 @@ async function startRuntimeProcs() {
     return;
   }
 
+  const brandedWinExe = await ensureBrandedWindowsDevElectron({ desktopRoot });
   const electronCli = path.join(desktopRoot, "node_modules", "electron", "cli.js");
-  const electronChild = spawn(
-    process.execPath,
-    [electronCli, path.join(desktopRoot, "dist", "main", "index.mjs")],
-    {
-      cwd: desktopRoot,
-      env: { ...process.env, EQUAXIS_DEV_URL: viteUrl },
-      stdio: "inherit",
-      detached: process.platform !== "win32"
-    }
-  );
+  const mainEntry = path.join(desktopRoot, "dist", "main", "index.mjs");
+  const electronChild = brandedWinExe
+    ? spawn(brandedWinExe, [mainEntry], {
+        cwd: desktopRoot,
+        env: { ...process.env, EQUAXIS_DEV_URL: viteUrl },
+        stdio: "inherit",
+        windowsHide: false,
+        detached: process.platform !== "win32"
+      })
+    : spawn(process.execPath, [electronCli, mainEntry], {
+        cwd: desktopRoot,
+        env: { ...process.env, EQUAXIS_DEV_URL: viteUrl },
+        stdio: "inherit",
+        detached: process.platform !== "win32"
+      });
   electronProc = electronChild;
   electronChild.once("exit", (code) => {
     if (electronProc === electronChild) electronProc = null;

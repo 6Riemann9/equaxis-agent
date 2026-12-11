@@ -8,12 +8,23 @@ import {
   LayoutGrid,
   Plus,
   RefreshCw,
-  Settings
+  RotateCcw,
+  Settings,
+  ZoomIn,
+  ZoomOut
 } from "lucide-react";
 import { COWORK_ENABLED, type BrandThemeId } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { selectByLocale, useT } from "../lib/i18n";
+import {
+  formatZoomPercent,
+  getCurrentAppZoomFactor,
+  resetAppZoom,
+  ZOOM_CHANGED_EVENT,
+  zoomInApp,
+  zoomOutApp
+} from "../lib/window-zoom";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
 
@@ -69,9 +80,18 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
   const checkUpdates = useDesktopStore((s) => s.checkUpdates);
 
   const [open, setOpen] = useState(defaultOpen);
+  const [zoomFactor, setZoomFactor] = useState<number>(() => getCurrentAppZoomFactor());
   const containerRef = useRef<HTMLDivElement>(null);
   const t = useT(locale);
   const api = getDesktopClient();
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncZoom = () => setZoomFactor(getCurrentAppZoomFactor());
+    if (open) syncZoom();
+    window.addEventListener(ZOOM_CHANGED_EVENT, syncZoom);
+    return () => window.removeEventListener(ZOOM_CHANGED_EVENT, syncZoom);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -296,6 +316,68 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
           >
             <LayoutGrid className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
             <span>{t("brandMenu.resetLayout")}</span>
+          </button>
+
+          <div className="my-1 h-px bg-[var(--border-subtle)]" />
+
+          {/* 4.5 界面缩放 */}
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="brand-menu-zoom-reset"
+            disabled={Math.round(zoomFactor * 100) === 100}
+            onClick={() => {
+              setZoomFactor(resetAppZoom());
+              setOpen(false);
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+          >
+            <span className="flex items-center gap-2">
+              <RotateCcw className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              <span>{t("brandMenu.zoomReset")}</span>
+              <span className="rounded bg-[var(--bg-chrome)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                {formatZoomPercent(zoomFactor)}
+              </span>
+            </span>
+            <kbd className="font-mono text-[10px] text-[var(--text-muted)]">
+              {formatShortcutForDisplay("Mod+0") || "Ctrl+0"}
+            </kbd>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="brand-menu-zoom-in"
+            onClick={() => {
+              setZoomFactor(zoomInApp());
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <span className="flex items-center gap-2">
+              <ZoomIn className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              <span>{t("brandMenu.zoomIn")}</span>
+            </span>
+            <kbd className="font-mono text-[10px] text-[var(--text-muted)]">
+              {(formatShortcutForDisplay("Mod+=") || "Ctrl+=").replace(/=$/, "+")}
+            </kbd>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="brand-menu-zoom-out"
+            onClick={() => {
+              setZoomFactor(zoomOutApp());
+            }}
+            className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+          >
+            <span className="flex items-center gap-2">
+              <ZoomOut className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              <span>{t("brandMenu.zoomOut")}</span>
+            </span>
+            <kbd className="font-mono text-[10px] text-[var(--text-muted)]">
+              {formatShortcutForDisplay("Mod+-") || "Ctrl+-"}
+            </kbd>
           </button>
 
           {cwd && api.isElectron && typeof api.openPath === "function" && (

@@ -13,6 +13,7 @@ import {
 } from "./lib/session-order";
 import { isSwarmWorkerSession } from "./lib/swarm-sessions";
 import { hasVisibleBlockingOverlay } from "./lib/useFocusTrap";
+import { resetAppZoom, restoreSavedAppZoom, zoomInApp, zoomOutApp } from "./lib/window-zoom";
 import { TopNavBar } from "./components/TopNavBar";
 import { useWindowBootstrap } from "./hooks/useWindowBootstrap";
 import { useDesktopStore } from "./store/useDesktopStore";
@@ -108,6 +109,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     void initDesktop();
   }, [initDesktop]);
+
+  useEffect(() => {
+    restoreSavedAppZoom();
+  }, []);
 
   // 首帧渲染就绪后在浏览器空闲期轻量预取 SettingsModal 外壳 chunk，降低首次打开设置的冷启动延迟
   useEffect(() => {
@@ -235,6 +240,24 @@ export const App: React.FC = () => {
         (targetEl && ["INPUT", "TEXTAREA", "SELECT"].includes(targetEl.tagName))
       );
       if (isEditable && !e.metaKey && !e.ctrlKey && !e.altKey) return;
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") {
+          e.preventDefault();
+          zoomInApp();
+          return;
+        }
+        if (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract") {
+          e.preventDefault();
+          zoomOutApp();
+          return;
+        }
+        if (!e.shiftKey && (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0")) {
+          e.preventDefault();
+          resetAppZoom();
+          return;
+        }
+      }
 
       const state = useDesktopStore.getState();
       const shortcuts = state.settings.shortcuts;
@@ -366,6 +389,26 @@ export const App: React.FC = () => {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // 全局 Ctrl/Cmd + 滚轮缩放（图片预览器与灯箱内保留各自独立画布缩放）
+  useEffect(() => {
+    let lastWheelAt = 0;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.deltaY === 0) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest?.('[data-testid="file-image-preview"], [data-testid="image-lightbox"]')) {
+        return;
+      }
+      e.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelAt < 80) return;
+      lastWheelAt = now;
+      if (e.deltaY < 0) zoomInApp();
+      else zoomOutApp();
+    };
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => window.removeEventListener("wheel", onWheel);
   }, []);
 
   // 侧栏拖拽调宽（支持 pointercancel / blur / Escape 安全退出）
