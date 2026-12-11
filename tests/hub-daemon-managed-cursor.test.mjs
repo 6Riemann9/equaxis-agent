@@ -169,10 +169,10 @@ function createFakeSessionBackendFactory(tracker = { creates: 0, stops: 0, insta
       getPendingApprovals() {
         return [...pendingApprovals.values()];
       },
-      resolveApprovalDialog(approvalId, decision) {
+      resolveApprovalDialog(approvalId, decision, responseValue) {
         if (!pendingApprovals.has(approvalId)) return false;
         pendingApprovals.delete(approvalId);
-        record.approvalsResolved.push({ approvalId, decision });
+        record.approvalsResolved.push({ approvalId, decision, responseValue });
         emit({ type: "approval_resolved", id: approvalId, decision });
         emit({ type: "agent_end" });
         emit({ type: "status", isRunning: false });
@@ -744,5 +744,95 @@ test("sendPromptRpcWithAutoSteer 在运行中自动补充 steer 重试，且 req
         signal: ac.signal
       }),
     (err) => err?.name === "AbortError"
+  );
+});
+
+test("stopSession emits approval_resolved, session restart advances startCursor past prior events, and resolveApproval forwards responseValue", async (t) => {
+  const root = makeTempDir(t, "equaxis-hub-zombie-ask-");
+  const stateDir = path.join(root, "hub-state");
+  const workDir = path.join(root, "ws");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const tracker = { creates: 0, stops: 0, instances: [] };
+  const manager = createHubDaemonManager({
+    stateDir,
+    port: 0,
+    sessionBackendFactory: createFakeSessionBackendFactory(tracker)
+  });
+  t.after(async () => {
+    await manager.stop().catch(() => {});
+  });
+  await manager.startDetached({ inProcess: true });
+
+  // 1) stopSession 必须为残留 pendingApprovals 写入 approval_resolved 封口
+  await manager.ensureSession({
+    sessionId: "sess-zombie-ask",
+    cwd: workDir,
+    permissionMode: "default"
+  });
+  await manager.promptSession({
+    sessionId: "sess-zombie-ask",
+    message: "Ask question [needs-approval]"
+  });
+  await manager.stopSession("sess-zombie-ask");
+
+  const stoppedPage = await manager.getEvents({ sessionId: "sess-zombie-ask", since: 0 });
+  assert.ok(
+    stoppedPage.events.some(
+      (e) =>
+        e.type === "approval_resolved" &&
+        e.id === "appr-sess-zombie-ask-1" &&
+        e.decision === "deny" &&
+        e.outcome === "cancelled"
+    ),
+    "stopSession must push approval_resolved for unresolved pending approvals"
+  );
+
+  // 2) 同 sessionId 变更环境触发停旧建新时 ensureSession 返回 startCursor，且 since=startCursor 不回放上一轮僵尸审批
+  const workDir2 = path.join(root, "ws2");
+  fs.mkdirSync(workDir2, { recursive: true });
+  await manager.ensureSession({
+    sessionId: "sess-mode-switch",
+    cwd: workDir,
+    permissionMode: "default"
+  });
+  await manager.promptSession({
+    sessionId: "sess-mode-switch",
+    message: "Wait [needs-approval]"
+  });
+
+  const restarted = await manager.ensureSession({
+    sessionId: "sess-mode-switch",
+    cwd: workDir2,
+    permissionMode: "zen"
+  });
+  assert.equal(restarted.created, true);
+  assert.equal(typeof restarted.startCursor, "number");
+  assert.ok(restarted.startCursor > 0);
+
+  const afterRestartEvents = await manager.getEvents({
+    sessionId: "sess-mode-switch",
+    since: restarted.startCursor
+  });
+  assert.equal(
+    afterRestartEvents.events.some((e) => e.type === "approval_requested"),
+    false,
+    "restarted session must not replay stopped run's approval_requested past startCursor"
+  );
+
+  // 3) HubDaemonManager.resolveApproval 完整透传 responseValue
+  await manager.promptSession({
+    sessionId: "sess-mode-switch",
+    message: "Answer [needs-approval]"
+  });
+  await manager.resolveApproval({
+    approvalId: "appr-sess-mode-switch-1",
+    decision: "approve",
+    sessionId: "sess-mode-switch",
+    responseValue: "custom-user-answer"
+  });
+  assert.equal(
+    tracker.instances.at(-1).approvalsResolved[0]?.responseValue,
+    "custom-user-answer"
   );
 });
