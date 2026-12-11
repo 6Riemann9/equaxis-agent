@@ -14,6 +14,8 @@ import {
   createHubDaemonManager,
   isPidAlive
 } from "../../src/hub-daemon.mjs";
+import { encodeWorkspaceEvent } from "../../packages/protocol/workspace-events.mjs";
+import { parseEquaxisStatusPayload } from "../../src/hub-daemon/rpc-helpers.mjs";
 import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -937,5 +939,115 @@ test("HubDaemonBackend does not resurrect stopped ask_user across restart and cl
   assert.ok(
     events4.some((e) => e.type === "approval_resolved" && e.id === "ask-snap-404" && e.outcome === "cancelled"),
     "applySessionSnapshot must emit approval_resolved when stale pending approval disappears on Hub"
+  );
+});
+
+test("HubDaemonBackend forwards todo_updated, swarm_updated, and swarm_board_message while filtering unknown events", async (t) => {
+  const dir = createTempDir(t, "equaxis-hub-workspace-events-");
+  const stateDir = path.join(dir, "hub-state");
+  const workDir = path.join(dir, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const sessionId = "sess-workspace-stream";
+  const nowIso = "2026-12-11T01:45:00.000Z";
+  const graph = {
+    schemaVersion: 1,
+    sessionId,
+    objective: "验证任务与 Swarm 实时流转发",
+    focus: "补齐 STREAM_EVENT_TYPES 白名单",
+    items: [
+      { id: "t1", title: "修复 Hub 事件白名单", status: "in_progress", blockedBy: [], updatedAt: nowIso },
+      { id: "t2", title: "补充回归测试", status: "pending", blockedBy: ["t1"], updatedAt: nowIso }
+    ],
+    revision: 2,
+    updatedAt: nowIso
+  };
+  const encodedTodo = encodeWorkspaceEvent({ kind: "todo.snapshot", graph });
+  const parsedStatus = parseEquaxisStatusPayload("equaxis.event", encodedTodo);
+  assert.deepEqual(parsedStatus, { kind: "todo_updated", graph });
+
+  const overview = {
+    swarmId: "swarm-1",
+    title: "回归验证",
+    status: "running",
+    workers: [{ name: "worker-1", state: "working", taskSummary: "检查事件流" }],
+    headSeq: 1,
+    updatedAt: nowIso
+  };
+  const boardMessage = {
+    seq: 1,
+    swarmId: "swarm-1",
+    agent: "worker-1",
+    text: "事件已就绪",
+    createdAt: nowIso
+  };
+
+  let emitEvent = null;
+  const daemon = createHubDaemonManager({
+    stateDir,
+    port: 0,
+    sessionBackendFactory: (ctx) => {
+      const listeners = new Set();
+      let alive = false;
+      emitEvent = (ev) => {
+        for (const cb of [...listeners]) cb({ sessionId: ctx.sessionId, ...ev });
+      };
+      return {
+        async start() { alive = true; },
+        async stop() { alive = false; },
+        isAlive: () => alive,
+        onEvent: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },
+        onExit: () => () => {},
+        async prompt() { return { disposition: "started" }; },
+        getPendingApprovals: () => [],
+        resolveApprovalDialog: () => false
+      };
+    }
+  });
+  const started = await daemon.startDetached({ inProcess: true });
+  t.after(async () => {
+    await daemon.stop().catch(() => null);
+  });
+
+  const client = new HubDaemonClient({
+    repoRoot,
+    stateDir,
+    port: started.port,
+    token: daemon.readToken()
+  });
+  const backend = new HubDaemonBackend({ client, pollIntervalMs: 60_000 });
+  const received = [];
+  backend.onEvent((ev) => received.push(ev));
+  t.after(async () => {
+    await backend.stop({ terminateRemote: false }).catch(() => {});
+  });
+
+  await backend.start({ sessionId, cwd: workDir, permissionMode: "default" });
+  emitEvent({ type: "todo_updated", graph: parsedStatus.graph });
+  emitEvent({ type: "swarm_updated", overview });
+  emitEvent({ type: "swarm_board_message", swarmId: "swarm-1", message: boardMessage });
+  emitEvent({ type: "unknown_internal_event", payload: 1 });
+
+  await backend.pollOnce();
+
+  const todoEv = received.find((e) => e.type === "todo_updated");
+  assert.ok(todoEv, "todo_updated must be forwarded by HubDaemonBackend");
+  assert.equal(todoEv.graph.revision, 2);
+  assert.equal(todoEv.graph.items.length, 2);
+
+  const swarmEv = received.find((e) => e.type === "swarm_updated");
+  assert.ok(swarmEv, "swarm_updated must be forwarded by HubDaemonBackend");
+  assert.equal(swarmEv.overview.swarmId, "swarm-1");
+  assert.deepEqual(swarmEv.overview.workers, overview.workers);
+
+  const boardEv = received.find((e) => e.type === "swarm_board_message");
+  assert.ok(boardEv, "swarm_board_message must be forwarded by HubDaemonBackend");
+  assert.equal(boardEv.swarmId, "swarm-1");
+  assert.equal(boardEv.message.text, "事件已就绪");
+
+  assert.equal(
+    received.some((e) => e.type === "unknown_internal_event"),
+    false,
+    "unknown events outside STREAM_EVENT_TYPES must still be filtered out"
   );
 });
