@@ -27,7 +27,7 @@ import {
   removePane as removeSplitLayoutPane,
   swapSessionLeafWithPrimary
 } from "../../../lib/split-layout";
-import { isSwarmWorkerSession, resolveSwarmCwd } from "../../../lib/swarm-sessions";
+import { isSwarmWorkerSession, parseSwarmWorkerSession, resolveSwarmCwd } from "../../../lib/swarm-sessions";
 import { isInternalCompanionWorkspacePath } from "../../../lib/sidebar-projects";
 import { parseCompositeSlashCommands } from "../../../lib/slash-commands";
 import { removeSessionAccess, touchSessionAccess } from "../../session-retention";
@@ -294,6 +294,8 @@ export function createSessionCrudActions(deps: {
         activeSessionId: detail.session.id,
         activeSessionPath: detail.session.path,
         activeSessionCwd: detail.session.cwd || state.cwd,
+        activeSwarmId: null,
+        selectedWorkerDiff: null,
         permissionNotice: null,
         sidebarView: "sessions",
         topMode: resolvedMode,
@@ -581,6 +583,7 @@ export function createSessionCrudActions(deps: {
       let expectedWorkspaceEpoch = wEpoch;
       let appliedWorkspacePermissionMode = false;
 
+      const workerMeta = parseSwarmWorkerSession(session);
       set((state) => {
         const meta = state.sessionMeta[session.id];
         const incomingLeaf = makeSessionPaneId(session.id);
@@ -635,6 +638,8 @@ export function createSessionCrudActions(deps: {
           activeSessionId: session.id,
           activeSessionPath: session.path,
           activeSessionCwd: session.cwd || state.cwd,
+          activeSwarmId: workerMeta ? workerMeta.swarmId : null,
+          selectedWorkerDiff: null,
           permissionNotice: null,
           splitSessionId: nextSplit,
           approvals: shouldSwitchWorkspace
@@ -1142,6 +1147,7 @@ export function createSessionCrudActions(deps: {
           activeSessionId: isRemovingActive ? null : state.activeSessionId,
           activeSessionPath: isRemovingActive ? null : state.activeSessionPath,
           activeSessionCwd: isRemovingActive ? state.cwd : state.activeSessionCwd,
+          ...(isRemovingActive ? { activeSwarmId: null, selectedWorkerDiff: null } : {}),
           lastActiveSessionByMode: {
             chat: state.lastActiveSessionByMode.chat === sessionId ? null : state.lastActiveSessionByMode.chat,
             code: state.lastActiveSessionByMode.code === sessionId ? null : state.lastActiveSessionByMode.code

@@ -180,6 +180,7 @@ test("buildWindowsAumidRegistryCommands 与 registerWindowsAppUserModelMetadata 
 
   const {
     buildWindowsAumidRegistryCommands,
+    cleanupStaleElectronAumidShortcut,
     registerWindowsAppUserModelMetadata,
     resolveWindowsRelaunchCommand
   } = await import(pathToFileURL(path.join(outDir, "windows-aumid.mjs")).href);
@@ -313,4 +314,65 @@ test("buildWindowsAumidRegistryCommands 与 registerWindowsAppUserModelMetadata 
     }),
     '"D:\\equaxis\\EquaxisDesktop.exe" "D:\\equaxis\\dist\\main\\index.mjs"'
   );
+
+  // 7. 验证 cleanupStaleElectronAumidShortcut 仅删除带同 AUMID + electron.exe 且无 icon.ico 的脏 Electron.lnk
+  const menuCustomDir = path.join(outDir, "menu-custom");
+  fs.mkdirSync(menuCustomDir, { recursive: true });
+  const customShortcut = path.join(menuCustomDir, "Electron.lnk");
+  fs.writeFileSync(
+    customShortcut,
+    Buffer.concat([
+      Buffer.from("C:\\tools\\electron.exe\0", "utf16le"),
+      Buffer.from([0x01]),
+      Buffer.from("dev.equaxis.desktop.live\0desktop\\build\\icon.ico\0", "utf16le")
+    ])
+  );
+  assert.equal(
+    cleanupStaleElectronAumidShortcut({
+      appUserModelId: "dev.equaxis.desktop.live",
+      startMenuProgramsDir: menuCustomDir
+    }),
+    false,
+    "含自定义 icon.ico 的快捷方式不得被误删"
+  );
+  assert.equal(fs.existsSync(customShortcut), true);
+
+  const menuOtherAumidDir = path.join(outDir, "menu-other-aumid");
+  fs.mkdirSync(menuOtherAumidDir, { recursive: true });
+  const otherShortcut = path.join(menuOtherAumidDir, "Electron.lnk");
+  fs.writeFileSync(
+    otherShortcut,
+    Buffer.from("C:\\tools\\electron.exe\0com.other.app\0", "utf16le")
+  );
+  assert.equal(
+    cleanupStaleElectronAumidShortcut({
+      appUserModelId: "dev.equaxis.desktop.live",
+      startMenuProgramsDir: menuOtherAumidDir
+    }),
+    false,
+    "不同 AUMID 的 Electron.lnk 不得被误删"
+  );
+  assert.equal(fs.existsSync(otherShortcut), true);
+
+  // 偶字节与奇字节偏移混合编码的脏 Electron.lnk 均应被清除
+  const menuStaleDir = path.join(outDir, "menu-stale");
+  fs.mkdirSync(menuStaleDir, { recursive: true });
+  const staleShortcut = path.join(menuStaleDir, "Electron.lnk");
+  fs.writeFileSync(
+    staleShortcut,
+    Buffer.concat([
+      Buffer.from("C:\\equaxis-agent\\desktop\\node_modules\\electron\\dist\\electron.exe\0", "utf16le"),
+      Buffer.from([0x5a]),
+      Buffer.from("dev.equaxis.desktop.live\0", "utf16le")
+    ])
+  );
+  assert.equal(
+    cleanupStaleElectronAumidShortcut({
+      appUserModelId: "dev.equaxis.desktop.live",
+      startMenuProgramsDir: menuStaleDir
+    }),
+    true,
+    "命中同 AUMID + electron.exe 且无自定义 icon.ico 的脏 Electron.lnk 应被清除"
+  );
+  assert.equal(fs.existsSync(staleShortcut), false);
 });

@@ -153,6 +153,8 @@ export const zhWorkspace = {
   "swarmRoster.dirtyBlockedKill": "Worktree 含未合入变更，已拦截直接 Kill",
   "swarmRoster.inspect": "先审 Diff",
   "swarmRoster.forceKill": "强制终止",
+  "swarmRoster.showKilledHistory": "查看已结束历史 ({count})",
+  "swarmRoster.hideKilledHistory": "收起已结束历史 ({count})",
 
   // CheckpointRestoreDialog
   "checkpoint.expandMore": "+{count} 项（展开全部）",

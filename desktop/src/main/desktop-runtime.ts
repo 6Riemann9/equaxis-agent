@@ -9,17 +9,12 @@ import { BrowserManager } from "./browser-manager.js";
 import { CompanionWorkerManager } from "./companion-worker-manager.js";
 import * as backgroundOps from "./desktop-runtime/background-tasks.js";
 import * as checkpointOps from "./desktop-runtime/checkpoint-ops.js";
+import * as fsReadOps from "./desktop-runtime/fs-read-ops.js";
 import * as marketplaceOps from "./desktop-runtime/marketplace-ops.js";
 import { AgentNotificationDispatcher } from "./desktop-runtime/notification-helpers.js";
 import * as projectOps from "./desktop-runtime/project-session-handlers.js";
 import { createDesktopRpcHandlers } from "./desktop-runtime/rpc-handlers.js";
-import {
-  createDesktopContextBuilders,
-  createRuntimePrService,
-  createRuntimeScheduleRunner,
-  resolveRuntimePaths,
-  type ResolvedRuntimePaths
-} from "./desktop-runtime/runtime-factories.js";
+import { createDesktopContextBuilders, createRuntimePrService, createRuntimeScheduleRunner, resolveRuntimePaths, type ResolvedRuntimePaths } from "./desktop-runtime/runtime-factories.js";
 import * as settingsOps from "./desktop-runtime/settings-ops.js";
 import * as swarmOps from "./desktop-runtime/swarm-ops.js";
 import * as tasksOps from "./desktop-runtime/tasks-ops.js";
@@ -148,22 +143,12 @@ export class DesktopRuntime implements DesktopRpcApi {
       }
     });
     this.agentEventUnsubscribe = this.agentBridge.onAgentEvent((event) => {
-      void this.notificationDispatcher.handleEvent(event, (input) =>
-        this.notificationsDispatch(input)
-      );
+      fsReadOps.registerReadOnlyPathsFromEvent(this.workspaceAuth, event);
+      void this.notificationDispatcher.handleEvent(event, (input) => this.notificationsDispatch(input));
     });
     this.previewManager = new PreviewManager({ repoRoot: this.repoRoot });
-    this.browserManager = new BrowserManager({
-      repoRoot: this.repoRoot,
-      settingsFile: this.paths.settingsFile,
-      controllerOptions: options.browserControllerOptions
-    });
-    this.prService = createRuntimePrService({
-      options,
-      nativeClient: this.nativeClient,
-      services: this.services,
-      workspaceAuth: this.workspaceAuth
-    });
+    this.browserManager = new BrowserManager({ repoRoot: this.repoRoot, settingsFile: this.paths.settingsFile, controllerOptions: options.browserControllerOptions });
+    this.prService = createRuntimePrService({ options, nativeClient: this.nativeClient, services: this.services, workspaceAuth: this.workspaceAuth });
 
     this.workspaceAuth.restoreSavedProjectsOnStartup();
     this.workspaceAuth.authorizeWorkspace(this.defaultCwd);
@@ -245,16 +230,22 @@ export class DesktopRuntime implements DesktopRpcApi {
     return selected;
   }
 
-  async fsTree(params: { root: string; relPath?: string; depth?: number }): Promise<P.FileTreeNode[]> {
-    return await this.nativeClient.fsTree({ ...params, root: this.assertAuthorizedWorkspace(params.root, "root") });
+  async fsTree(params: { root: string; relPath?: string; depth?: number; includeAll?: boolean }): Promise<P.FileTreeNode[]> {
+    return await fsReadOps.readWorkspaceOrExternalTree(this.workspaceAuth, this.nativeClient, params);
   }
 
   async fsSearch(params: { root: string; query: string; limit?: number }): Promise<P.FileSearchResult> {
     return await this.nativeClient.fsSearch({ ...params, root: this.assertAuthorizedWorkspace(params.root, "root") });
   }
 
-  async fsRead(params: { root: string; relPath: string; maxBytes?: number }): Promise<P.FileReadResult> {
-    return await this.nativeClient.fsRead({ ...params, root: this.assertAuthorizedWorkspace(params.root, "root") });
+  isAuthorizedReadPath(targetPath: string): boolean { return this.workspaceAuth.isReadOnlyPreviewPath(targetPath); }
+
+  async fsRead(params: { root: string; relPath: string; absPath?: string; maxBytes?: number }): Promise<P.FileReadResult> {
+    return await fsReadOps.readWorkspaceOrExternalFile(this.workspaceAuth, this.nativeClient, params);
+  }
+
+  async fsAuthorizeReadOnly(params: { targetPath: string }): Promise<{ ok: boolean; authorizedPath: string | null }> {
+    return fsReadOps.authorizeReadOnlyTarget(this.workspaceAuth, params?.targetPath ?? "");
   }
 
   async fsWrite(params: { root: string; relPath: string; content: string }): Promise<P.FileWriteResult> {
@@ -329,7 +320,9 @@ export class DesktopRuntime implements DesktopRpcApi {
   }
 
   async setPermissionMode(params: { sessionId: string; cwd: string; mode: P.PermissionMode }): Promise<P.PermissionCheckResult> {
-    return await this.agentBridge.setPermissionMode({ ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) });
+    const res = await this.agentBridge.setPermissionMode({ ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) });
+    this.workspaceAuth.setSessionZenMode(params.sessionId, params.mode === "zen");
+    return res;
   }
 
   /** 拉取工作区或全项目会话列表（全量模式跳过 git 分支探测以避免阻塞） */
@@ -343,12 +336,15 @@ export class DesktopRuntime implements DesktopRpcApi {
   async sessionsRead(params: { sessionPath: string; permissionMode?: P.PermissionMode }): Promise<P.SessionDetailPayload> {
     const detail = await this.agentBridge.sessionsRead(params);
     if (detail?.session?.cwd) this.workspaceAuth.authorizeWorkspace(detail.session.cwd);
+    fsReadOps.registerReadOnlyPathsFromMessages(this.workspaceAuth, detail?.messages);
     return detail;
   }
 
   /** 按索引或回溯游标分段读取会话历史消息 */
   async sessionsReadRange(params: P.SessionReadRangeParams): Promise<P.SessionReadRangeResult> {
-    return await this.agentBridge.sessionsReadRange(params);
+    const result = await this.agentBridge.sessionsReadRange(params);
+    fsReadOps.registerReadOnlyPathsFromSessionRange(this.workspaceAuth, result);
+    return result;
   }
 
   /** 持久化回滚指定会话历史并同步会话索引与工作区授权 */
@@ -363,6 +359,7 @@ export class DesktopRuntime implements DesktopRpcApi {
     if (result.detail?.session?.cwd) {
       this.workspaceAuth.authorizeWorkspace(result.detail.session.cwd);
     }
+    fsReadOps.registerReadOnlyPathsFromMessages(this.workspaceAuth, result.detail?.messages);
     return result;
   }
 
@@ -390,6 +387,7 @@ export class DesktopRuntime implements DesktopRpcApi {
 
   async agentSend(params: { sessionId: string; cwd: string; sessionFile?: string; message: string; permissionMode: P.PermissionMode; reviewComments?: P.InlineReviewComment[]; images?: P.PromptImageAttachment[]; streamingBehavior?: "steer" | "followUp"; model?: { provider: string; modelId: string }; thinkingLevel?: string; executionEnv?: P.ExecutionEnv; sshHost?: string }): Promise<{ accepted: boolean; disposition?: string }> {
     const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    this.workspaceAuth.setSessionZenMode(params.sessionId, params.permissionMode === "zen");
     const lock = await this.teleportService.getStatusSafe(params.sessionId);
     if (lock?.locked && lock.holder && lock.holder !== "desktop") {
       throw new Error(

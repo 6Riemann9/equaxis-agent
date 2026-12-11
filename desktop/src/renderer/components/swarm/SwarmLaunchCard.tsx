@@ -2,7 +2,12 @@ import React from "react";
 import { ArrowLeft, LayoutGrid } from "lucide-react";
 import type { DesktopSessionInfo, ToolExecutionCard } from "@shared/protocol";
 import { useT, type Locale } from "../../lib/i18n";
-import { resolveSwarmCwd, type ParsedSwarmWorkerSession } from "../../lib/swarm-sessions";
+import {
+  doesSwarmBelongToSession,
+  resolveSessionActiveSwarm,
+  resolveSwarmCwd,
+  type ParsedSwarmWorkerSession
+} from "../../lib/swarm-sessions";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
@@ -77,10 +82,27 @@ export const SwarmMessageActionBanner: React.FC<{
 } & Partial<{ isZh: boolean }>> = ({ tools, isZh, locale }) => {
   const t = useT(resolveLaunchLocale(locale, isZh));
   const swarmsById = useDesktopStore((s) => s.swarmsById);
+  const activeSwarmId = useDesktopStore((s) => s.activeSwarmId);
+  const activeSessionId = useDesktopStore((s) => s.activeSessionId);
+  const sessions = useDesktopStore((s) => s.sessions);
   const swarmId = extractSwarmIdFromTools(tools);
-  const overview = swarmsById[swarmId] ?? Object.values(swarmsById)[0] ?? null;
-  const workers = overview?.workers ?? [];
-  const activeCount = workers.filter((w) => w.state === "working" || w.state === "waiting").length;
+  const directMatch = swarmsById[swarmId] ?? null;
+  const directBelongs = Boolean(
+    directMatch &&
+      (!activeSessionId ||
+        doesSwarmBelongToSession(directMatch, activeSessionId) ||
+        (!directMatch.sessionId && swarmId !== "default"))
+  );
+  const overview =
+    (directBelongs ? directMatch : null) ??
+    resolveSessionActiveSwarm({
+      swarmsById,
+      activeSwarmId,
+      activeSessionId,
+      sessions
+    });
+  const liveWorkers = (overview?.workers ?? []).filter((w) => w.state !== "killed");
+  const activeCount = liveWorkers.filter((w) => w.state === "working" || w.state === "waiting").length;
 
   return (
     <div
@@ -90,7 +112,7 @@ export const SwarmMessageActionBanner: React.FC<{
       <div className="flex min-w-0 items-center gap-2.5">
         <div className="flex shrink-0 items-center -space-x-1.5">
           <PixelBeeAvatar name="coordinator" state="active" size={22} />
-          {workers.slice(0, 4).map((w) => (
+          {liveWorkers.slice(0, 4).map((w) => (
             <PixelBeeAvatar key={w.name} name={w.name} state={w.state} size={20} />
           ))}
         </div>
@@ -99,9 +121,9 @@ export const SwarmMessageActionBanner: React.FC<{
             <span className="truncate">
               {overview?.title || t("ccs.swarm.cardTitle")}
             </span>
-            {workers.length > 0 && (
+            {liveWorkers.length > 0 && (
               <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--accent-primary)]">
-                {activeCount}/{workers.length}
+                {activeCount}/{liveWorkers.length}
               </span>
             )}
           </div>

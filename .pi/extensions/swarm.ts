@@ -77,8 +77,25 @@ function textResult<T>(payload: unknown, details: T): AgentToolResult<T> {
  */
 export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
   const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "swarm", pi });
-  const envSwarmId = process.env.EQUAXIS_SWARM_ID?.trim() || "default";
   const envAgent = process.env.EQUAXIS_SWARM_AGENT?.trim() || "coordinator";
+
+  function resolveSwarmId(
+    explicitSwarmId: string | undefined,
+    ctx?: Pick<ExtensionContext, "sessionManager">
+  ): string {
+    const explicit = typeof explicitSwarmId === "string" ? explicitSwarmId.trim() : "";
+    if (explicit) return explicit;
+    const fromEnv = process.env.EQUAXIS_SWARM_ID?.trim();
+    if (fromEnv) return fromEnv;
+    if (envAgent === "coordinator") {
+      const sid = ctx?.sessionManager?.getSessionId?.();
+      if (typeof sid === "string" && sid.trim()) {
+        const cleaned = sid.trim().toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
+        if (cleaned) return `s-${cleaned.slice(0, 12)}`;
+      }
+    }
+    return "default";
+  }
 
   let client: ReturnType<typeof createSwarmClient> | null = null;
   let clientRoot = "";
@@ -191,7 +208,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const swarmClient = ensureClient(ctx);
-      const swarmId = params.swarmId?.trim() || envSwarmId;
+      const swarmId = resolveSwarmId(params.swarmId, ctx);
       let result: Record<string, unknown>;
 
       switch (params.action) {
@@ -315,7 +332,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const swarmClient = ensureClient(ctx);
-      const swarmId = params.swarmId?.trim() || envSwarmId;
+      const swarmId = resolveSwarmId(params.swarmId, ctx);
       const res = await swarmClient.post({ swarmId, agent: envAgent, text: params.text });
       broadcastBoardMessage(ctx, swarmId, res.message);
       if (Array.isArray(res.wokeAgents) && res.wokeAgents.length > 0) {
@@ -340,7 +357,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const swarmClient = ensureClient(ctx);
-      const swarmId = params.swarmId?.trim() || envSwarmId;
+      const swarmId = resolveSwarmId(params.swarmId, ctx);
       const res = await swarmClient.readBoard({ swarmId, since: params.since, seqs: params.seqs, limit: params.limit });
       return textResult(res, res);
     }
@@ -360,7 +377,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     }),
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const swarmClient = ensureClient(ctx);
-      const swarmId = params.swarmId?.trim() || envSwarmId;
+      const swarmId = resolveSwarmId(params.swarmId, ctx);
       let res: unknown;
       try {
         res = await swarmClient.wait(
@@ -393,12 +410,13 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     services.configure(ctx?.cwd);
     const workerAgent = process.env.EQUAXIS_SWARM_AGENT?.trim();
     if (!workerAgent) return;
+    const activeSwarmId = resolveSwarmId(undefined, ctx);
     // 仅在 Swarm Worker 子进程预激活公告板协作工具，保持主会话 KV 前缀稳定
     activateSwarmBoardTools();
-    services.status.set(ctx, "swarm-worker", `swarm:${envSwarmId}/${workerAgent}`);
+    services.status.set(ctx, "swarm-worker", `swarm:${activeSwarmId}/${workerAgent}`);
     services.trace.record(ctx, "swarm_worker_session_start", {
       kind: "lifecycle",
-      swarmId: envSwarmId,
+      swarmId: activeSwarmId,
       agentName: workerAgent,
       parent: process.env.EQUAXIS_SWARM_PARENT?.trim() || "coordinator",
       depth: Number(process.env.EQUAXIS_SWARM_DEPTH || 1),
@@ -416,7 +434,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     if (!Number.isFinite(costTotal) || costTotal <= 0) return;
     if (!client?.ready && !process.env.EQUAXIS_HUB_STATE_DIR) return;
     try {
-      await ensureClient(ctx).recordUsage({ swarmId: envSwarmId, agent: envAgent, costUsd: costTotal });
+      await ensureClient(ctx).recordUsage({ swarmId: resolveSwarmId(undefined, ctx), agent: envAgent, costUsd: costTotal });
     } catch {
       // catch-ok: Swarm 成本上报失败不得中断 Pi 正常回合结算
     }
@@ -426,6 +444,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
     description: "Inspect Equaxis Swarm overview/workers or update swarm title: [status] | title <name>",
     handler: async (args, ctx) => {
       const swarmClient = ensureClient(ctx);
+      const cmdSwarmId = resolveSwarmId(undefined, ctx);
       const trimmed = args.trim();
       if (trimmed.toLowerCase().startsWith("title ")) {
         const nextTitle = trimmed.slice(6).trim();
@@ -433,7 +452,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
           ctx.ui.notify("Usage: /swarm title <new title>", "warning");
           return;
         }
-        const res = await swarmClient.setTitle({ swarmId: envSwarmId, title: nextTitle });
+        const res = await swarmClient.setTitle({ swarmId: cmdSwarmId, title: nextTitle });
         broadcastOverview(ctx, (res as { overview?: SwarmOverviewView }).overview);
         ctx.ui.notify(`Swarm title updated to: ${nextTitle}`, "info");
         return;
@@ -444,8 +463,8 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
         const { SwarmOverlayPanel } = await import("../../src/tui/swarm-panel.mjs");
         const fetchSnapshot = async () => {
           const [ovRes, boardRes] = await Promise.all([
-            swarmClient.overview(envSwarmId),
-            swarmClient.readBoard({ swarmId: envSwarmId, limit: 50 }).catch(() => ({ messages: [] }))
+            swarmClient.overview(cmdSwarmId),
+            swarmClient.readBoard({ swarmId: cmdSwarmId, limit: 50 }).catch(() => ({ messages: [] }))
           ]);
           const overview = (ovRes as { overview?: SwarmOverviewView & { recentBoard?: unknown[] } }).overview;
           broadcastOverview(ctx, overview);
@@ -460,28 +479,28 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             new SwarmOverlayPanel({
               overview: initial.overview,
               board: initial.board,
-              swarmId: envSwarmId,
+              swarmId: cmdSwarmId,
               theme,
               done,
               requestRender: () => tui.requestRender(),
               onRefresh: fetchSnapshot,
               onSendMessage: async (text: string) => {
-                const postRes = await swarmClient.post({ swarmId: envSwarmId, agent: envAgent, text });
-                broadcastBoardMessage(ctx, envSwarmId, postRes.message);
+                const postRes = await swarmClient.post({ swarmId: cmdSwarmId, agent: envAgent, text });
+                broadcastBoardMessage(ctx, cmdSwarmId, postRes.message);
                 const snap = await fetchSnapshot();
                 return { ...snap, wokeAgents: postRes.wokeAgents };
               },
               onWakeWorker: async (workerName: string) => {
                 const postRes = await swarmClient.post({
-                  swarmId: envSwarmId,
+                  swarmId: cmdSwarmId,
                   agent: envAgent,
                   text: `@${workerName} 请恢复当前协同任务并汇报进展`
                 });
-                broadcastBoardMessage(ctx, envSwarmId, postRes.message);
+                broadcastBoardMessage(ctx, cmdSwarmId, postRes.message);
                 return await fetchSnapshot();
               },
               onKillWorker: async (workerName: string, force: boolean) => {
-                await swarmClient.kill({ swarmId: envSwarmId, callerAgent: envAgent, name: workerName, force });
+                await swarmClient.kill({ swarmId: cmdSwarmId, callerAgent: envAgent, name: workerName, force });
                 return await fetchSnapshot();
               }
             }),
@@ -490,14 +509,14 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
         return;
       }
 
-      const ov = await swarmClient.overview(envSwarmId);
+      const ov = await swarmClient.overview(cmdSwarmId);
       const overview = (ov as { overview?: SwarmOverviewView & { headSeq?: number; totalCostUsd?: number } }).overview;
       broadcastOverview(ctx, overview);
       const workers = overview?.workers ?? [];
       const activeCount = workers.filter((w) => w.state === "working" || w.state === "waiting").length;
       const summary = overview
         ? `Swarm "${overview.title || overview.swarmId}": ${activeCount}/${workers.length} active, headSeq #${overview.headSeq ?? 0}`
-        : `Swarm "${envSwarmId}" ready.`;
+        : `Swarm "${cmdSwarmId}" ready.`;
       ctx.ui.notify(
         trimmed && trimmed.toLowerCase() !== "status"
           ? `${summary} — Send "/swarm ${trimmed}" in chat to dispatch worker bees.`

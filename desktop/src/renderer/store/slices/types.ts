@@ -276,10 +276,14 @@ export interface WorkspaceSlice {
   previewFileLoading: boolean;
 
   activeEditorPath: string | null;
+  activeEditorAbsPath: string | null;
+  activeEditorTargetLine: number | null;
+  activeEditorJumpEpoch: number;
   editorDrafts: Record<string, string>;
   editorDirty: Record<string, boolean>;
   editorSaving: boolean;
   editorLoadError: string | null;
+  editorLoadErrorKind: "not_found" | "unauthorized" | "generic" | null;
 
   previewState: PreviewServerState | null;
   /** 从会话流展开到 Preview 窗格的 MCP App（ui://）沙箱资源 */
@@ -298,7 +302,7 @@ export interface WorkspaceSlice {
   refreshGit: (targetCwd?: string) => Promise<void>;
   refreshFileTree: (targetCwd?: string) => Promise<void>;
   openFilePreview: (relPath: string) => Promise<void>;
-  openFileEditor: (relPath: string) => Promise<void>;
+  openFileEditor: (relPath: string, opts?: { absPath?: string; line?: number }) => Promise<void>;
   setEditorDraft: (relPath: string, content: string) => void;
   saveFileEditor: (relPath: string) => Promise<boolean>;
   discardGitFile: (filePath: string) => Promise<void>;
@@ -572,7 +576,7 @@ export interface SwarmSlice {
   setActiveSwarmId: (swarmId: string | null) => void;
   clearSelectedWorkerDiff: () => void;
   clearSwarmError: () => void;
-  applySwarmUpdate: (overview: SwarmOverviewSnapshot) => void;
+  applySwarmUpdate: (overview: SwarmOverviewSnapshot, opts?: { autoSelect?: boolean }) => void;
   appendSwarmBoardMessage: (swarmId: string, message: SwarmBoardMessage) => void;
   loadSwarmsList: (cwdOverride?: string) => Promise<SwarmOverviewSnapshot[]>;
   loadSwarmOverview: (swarmId: string, cwdOverride?: string) => Promise<SwarmOverviewSnapshot | null>;

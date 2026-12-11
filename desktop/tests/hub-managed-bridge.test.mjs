@@ -14,6 +14,8 @@ import {
   createHubDaemonManager,
   isPidAlive
 } from "../../src/hub-daemon.mjs";
+import { encodeWorkspaceEvent } from "../../packages/protocol/workspace-events.mjs";
+import { parseEquaxisStatusPayload } from "../../src/hub-daemon/rpc-helpers.mjs";
 import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -798,4 +800,254 @@ test("HubDaemonClient 自动识别陈旧不兼容 Hub（空闲热重启升级，
   assert.equal(upgradedStatus.running, true);
   assert.notEqual(upgradedStatus.port, stalePort);
   assert.equal(upgradedStatus.supportedPermissionModes?.includes("zen"), true);
+});
+
+test("HubDaemonBackend does not resurrect stopped ask_user across restart and clears stale 404 / vanished snapshot approvals", async (t) => {
+  const dir = createTempDir(t, "equaxis-hub-ask-zombie-");
+  const stateDir = path.join(dir, "hub-state");
+  const workDir = path.join(dir, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const backends = new Map();
+  const daemon = createHubDaemonManager({
+    stateDir,
+    port: 0,
+    sessionBackendFactory: (ctx) => {
+      const listeners = new Set();
+      const pendingApprovals = new Map();
+      let alive = false;
+      const emit = (ev) => {
+        for (const cb of [...listeners]) cb({ sessionId: ctx.sessionId, ...ev });
+      };
+      const api = {
+        async start() { alive = true; },
+        async stop() { alive = false; },
+        isAlive: () => alive,
+        onEvent: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },
+        onExit: () => () => {},
+        async prompt() {
+          const aid = `ask-${ctx.sessionId}-1`;
+          const approval = {
+            id: aid,
+            toolName: "ask_user",
+            summary: "Pick an option?",
+            risk: "low",
+            createdAt: new Date().toISOString(),
+            status: "pending",
+            interactionKind: "ask_user",
+            dialogMethod: "select",
+            options: ["Option A", "Option B"]
+          };
+          pendingApprovals.set(aid, approval);
+          emit({ type: "status", isRunning: true });
+          emit({ type: "approval_requested", approval });
+          return { disposition: "started" };
+        },
+        getPendingApprovals: () => [...pendingApprovals.values()],
+        resolveApprovalDialog: (approvalId, decision) => {
+          if (!pendingApprovals.has(approvalId)) return false;
+          pendingApprovals.delete(approvalId);
+          emit({ type: "approval_resolved", id: approvalId, decision });
+          return true;
+        },
+        emitAskUser(id) {
+          const approval = {
+            id,
+            toolName: "ask_user",
+            summary: "Question?",
+            risk: "low",
+            createdAt: new Date().toISOString(),
+            status: "pending",
+            interactionKind: "ask_user",
+            dialogMethod: "select",
+            options: ["Yes", "No"]
+          };
+          pendingApprovals.set(id, approval);
+          emit({ type: "approval_requested", approval });
+        }
+      };
+      backends.set(`${ctx.sessionId}:${ctx.permissionMode}`, api);
+      return api;
+    }
+  });
+  const started = await daemon.startDetached({ inProcess: true });
+  t.after(async () => {
+    await daemon.stop().catch(() => null);
+  });
+
+  const client = new HubDaemonClient({
+    repoRoot,
+    stateDir,
+    port: started.port,
+    token: daemon.readToken()
+  });
+
+  // (a) 停掉带挂起 ask_user 的旧会话后重启同 sessionId：新 backend 不得复活僵尸 ask_user
+  const backend1 = new HubDaemonBackend({ client, pollIntervalMs: 60_000 });
+  t.after(async () => { await backend1.stop({ terminateRemote: false }).catch(() => {}); });
+  await backend1.start({ sessionId: "sess-ask-restart", cwd: workDir, permissionMode: "default" });
+  await backend1.prompt({ message: "ask something" });
+  await backend1.pollOnce();
+  assert.equal(backend1.getPendingApprovals().length, 1);
+
+  await daemon.stopSession("sess-ask-restart");
+  await backend1.stop({ terminateRemote: false }).catch(() => {});
+
+  const backend2 = new HubDaemonBackend({ client, pollIntervalMs: 60_000 });
+  const events2 = [];
+  backend2.onEvent((ev) => events2.push(ev));
+  t.after(async () => { await backend2.stop({ terminateRemote: false }).catch(() => {}); });
+  await backend2.start({ sessionId: "sess-ask-restart", cwd: workDir, permissionMode: "zen" });
+  await backend2.pollOnce();
+  assert.equal(backend2.getPendingApprovals().length, 0);
+  assert.equal(events2.some((e) => e.type === "approval_requested"), false);
+
+  // (b) Hub 返回 404 时，resolveApprovalRemote 必须同步清理本地僵尸并广播 approval_resolved
+  const backend3 = new HubDaemonBackend({ client, pollIntervalMs: 60_000 });
+  const events3 = [];
+  backend3.onEvent((ev) => events3.push(ev));
+  t.after(async () => { await backend3.stop({ terminateRemote: false }).catch(() => {}); });
+  await backend3.start({ sessionId: "sess-stale-404", cwd: workDir, permissionMode: "default" });
+  backends.get("sess-stale-404:default").emitAskUser("ask-stale-404");
+  await backend3.pollOnce();
+  assert.equal(backend3.getPendingApprovals().length, 1);
+
+  await daemon.stopSession("sess-stale-404");
+  const resolved404 = await backend3.resolveApprovalRemote("ask-stale-404", "deny");
+  assert.equal(resolved404, false);
+  assert.equal(backend3.getPendingApprovals().length, 0);
+  assert.ok(
+    events3.some((e) => e.type === "approval_resolved" && e.id === "ask-stale-404" && e.outcome === "cancelled"),
+    "404 on resolveApprovalRemote must clear stale pending approval and emit approval_resolved"
+  );
+
+  // (c) applySessionSnapshot（经 getState）发现 Hub 侧待审批已消失时，应同步触发 approval_resolved
+  const workDir2 = path.join(dir, "work2");
+  fs.mkdirSync(workDir2, { recursive: true });
+  const backend4 = new HubDaemonBackend({ client, pollIntervalMs: 60_000 });
+  const events4 = [];
+  backend4.onEvent((ev) => events4.push(ev));
+  t.after(async () => { await backend4.stop({ terminateRemote: false }).catch(() => {}); });
+  await backend4.start({ sessionId: "sess-snap-404", cwd: workDir, permissionMode: "default" });
+  backends.get("sess-snap-404:default").emitAskUser("ask-snap-404");
+  await backend4.pollOnce();
+  assert.equal(backend4.getPendingApprovals().length, 1);
+
+  await daemon.ensureSession({ sessionId: "sess-snap-404", cwd: workDir2, permissionMode: "zen" });
+  await backend4.getState();
+  assert.equal(backend4.getPendingApprovals().length, 0);
+  assert.ok(
+    events4.some((e) => e.type === "approval_resolved" && e.id === "ask-snap-404" && e.outcome === "cancelled"),
+    "applySessionSnapshot must emit approval_resolved when stale pending approval disappears on Hub"
+  );
+});
+
+test("HubDaemonBackend forwards todo_updated, swarm_updated, and swarm_board_message while filtering unknown events", async (t) => {
+  const dir = createTempDir(t, "equaxis-hub-workspace-events-");
+  const stateDir = path.join(dir, "hub-state");
+  const workDir = path.join(dir, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const sessionId = "sess-workspace-stream";
+  const nowIso = "2026-12-11T01:45:00.000Z";
+  const graph = {
+    schemaVersion: 1,
+    sessionId,
+    objective: "验证任务与 Swarm 实时流转发",
+    focus: "补齐 STREAM_EVENT_TYPES 白名单",
+    items: [
+      { id: "t1", title: "修复 Hub 事件白名单", status: "in_progress", blockedBy: [], updatedAt: nowIso },
+      { id: "t2", title: "补充回归测试", status: "pending", blockedBy: ["t1"], updatedAt: nowIso }
+    ],
+    revision: 2,
+    updatedAt: nowIso
+  };
+  const encodedTodo = encodeWorkspaceEvent({ kind: "todo.snapshot", graph });
+  const parsedStatus = parseEquaxisStatusPayload("equaxis.event", encodedTodo);
+  assert.deepEqual(parsedStatus, { kind: "todo_updated", graph });
+
+  const overview = {
+    swarmId: "swarm-1",
+    title: "回归验证",
+    status: "running",
+    workers: [{ name: "worker-1", state: "working", taskSummary: "检查事件流" }],
+    headSeq: 1,
+    updatedAt: nowIso
+  };
+  const boardMessage = {
+    seq: 1,
+    swarmId: "swarm-1",
+    agent: "worker-1",
+    text: "事件已就绪",
+    createdAt: nowIso
+  };
+
+  let emitEvent = null;
+  const daemon = createHubDaemonManager({
+    stateDir,
+    port: 0,
+    sessionBackendFactory: (ctx) => {
+      const listeners = new Set();
+      let alive = false;
+      emitEvent = (ev) => {
+        for (const cb of [...listeners]) cb({ sessionId: ctx.sessionId, ...ev });
+      };
+      return {
+        async start() { alive = true; },
+        async stop() { alive = false; },
+        isAlive: () => alive,
+        onEvent: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },
+        onExit: () => () => {},
+        async prompt() { return { disposition: "started" }; },
+        getPendingApprovals: () => [],
+        resolveApprovalDialog: () => false
+      };
+    }
+  });
+  const started = await daemon.startDetached({ inProcess: true });
+  t.after(async () => {
+    await daemon.stop().catch(() => null);
+  });
+
+  const client = new HubDaemonClient({
+    repoRoot,
+    stateDir,
+    port: started.port,
+    token: daemon.readToken()
+  });
+  const backend = new HubDaemonBackend({ client, pollIntervalMs: 60_000 });
+  const received = [];
+  backend.onEvent((ev) => received.push(ev));
+  t.after(async () => {
+    await backend.stop({ terminateRemote: false }).catch(() => {});
+  });
+
+  await backend.start({ sessionId, cwd: workDir, permissionMode: "default" });
+  emitEvent({ type: "todo_updated", graph: parsedStatus.graph });
+  emitEvent({ type: "swarm_updated", overview });
+  emitEvent({ type: "swarm_board_message", swarmId: "swarm-1", message: boardMessage });
+  emitEvent({ type: "unknown_internal_event", payload: 1 });
+
+  await backend.pollOnce();
+
+  const todoEv = received.find((e) => e.type === "todo_updated");
+  assert.ok(todoEv, "todo_updated must be forwarded by HubDaemonBackend");
+  assert.equal(todoEv.graph.revision, 2);
+  assert.equal(todoEv.graph.items.length, 2);
+
+  const swarmEv = received.find((e) => e.type === "swarm_updated");
+  assert.ok(swarmEv, "swarm_updated must be forwarded by HubDaemonBackend");
+  assert.equal(swarmEv.overview.swarmId, "swarm-1");
+  assert.deepEqual(swarmEv.overview.workers, overview.workers);
+
+  const boardEv = received.find((e) => e.type === "swarm_board_message");
+  assert.ok(boardEv, "swarm_board_message must be forwarded by HubDaemonBackend");
+  assert.equal(boardEv.swarmId, "swarm-1");
+  assert.equal(boardEv.message.text, "事件已就绪");
+
+  assert.equal(
+    received.some((e) => e.type === "unknown_internal_event"),
+    false,
+    "unknown events outside STREAM_EVENT_TYPES must still be filtered out"
+  );
 });

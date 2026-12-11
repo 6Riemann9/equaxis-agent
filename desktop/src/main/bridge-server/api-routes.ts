@@ -121,15 +121,27 @@ export async function handleBridgeApiRequest(ctx: BridgeApiRequestContext): Prom
     const relPath = reqUrl.searchParams.get("relPath") || undefined;
     const depthRaw = reqUrl.searchParams.get("depth");
     const depth = depthRaw ? Number(depthRaw) : undefined;
-    sendJson(res, 200, await runtime.fsTree({ root: rootParam, relPath, depth }));
+    const includeAllParam = reqUrl.searchParams.get("includeAll");
+    const includeAll = includeAllParam === "true" || includeAllParam === "1";
+    sendJson(
+      res,
+      200,
+      await runtime.fsTree({
+        root: rootParam,
+        relPath,
+        depth,
+        ...(includeAll ? { includeAll: true } : {})
+      })
+    );
     return true;
   }
 
   if (req.method === "GET" && pathname === "/api/fs/read") {
     const relPath = reqUrl.searchParams.get("relPath") ?? "";
+    const absPath = reqUrl.searchParams.get("absPath") || undefined;
     const maxBytesRaw = reqUrl.searchParams.get("maxBytes");
     const maxBytes = maxBytesRaw ? Number(maxBytesRaw) : undefined;
-    sendJson(res, 200, await runtime.fsRead({ root: rootParam, relPath, maxBytes }));
+    sendJson(res, 200, await runtime.fsRead({ root: rootParam, relPath, ...(absPath ? { absPath } : {}), maxBytes }));
     return true;
   }
 

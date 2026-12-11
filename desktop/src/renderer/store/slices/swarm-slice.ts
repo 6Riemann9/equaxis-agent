@@ -1,7 +1,7 @@
 import type { EquaxisDesktopApi, SwarmBoardMessage, SwarmOverviewSnapshot } from "@shared/protocol";
 import type { SwarmRpcSchema } from "@shared/rpc/domains/swarm";
 import { getDesktopClient } from "../../lib/client";
-import { resolveSwarmCwd } from "../../lib/swarm-sessions";
+import { buildSessionDefaultSwarmId, resolveSwarmCwd } from "../../lib/swarm-sessions";
 import { storeEpochs, type DesktopSliceCreator, type SwarmSlice } from "./types";
 
 /** 局部扩展桌面 API 类型：在 `registry.ts` 统一注册前保持独立分支 `typecheck` 通过 */
@@ -54,28 +54,29 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
     clearSelectedWorkerDiff: () => set({ selectedWorkerDiff: null }),
     clearSwarmError: () => set({ swarmError: null }),
 
-    applySwarmUpdate: (overview) => {
+    applySwarmUpdate: (overview, opts) => {
       const swarmId = typeof overview?.swarmId === "string" ? overview.swarmId.trim() : "";
       if (!swarmId) return;
       set((state) => {
         const prev = state.swarmsById[swarmId];
         const mergedBoard = mergeBoardMessages(prev?.board, overview.board);
         const lastSeq = mergedBoard.length > 0 ? mergedBoard[mergedBoard.length - 1].seq : 0;
+        const resolvedSessionId = overview.sessionId ?? prev?.sessionId;
+        const belongsToActive = !state.activeSessionId || (resolvedSessionId ? resolvedSessionId === state.activeSessionId : swarmId === buildSessionDefaultSwarmId(state.activeSessionId));
+        const shouldAutoSelect = opts?.autoSelect === true ? true : opts?.autoSelect === false ? Boolean(state.activeSessionId && belongsToActive) : belongsToActive;
         return {
           swarmsById: {
             ...state.swarmsById,
             [swarmId]: {
-              ...prev,
-              ...overview,
-              swarmId,
+              ...prev, ...overview, swarmId,
+              ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
               plan: overview.plan ?? prev?.plan ?? null,
               workers: Array.isArray(overview.workers) ? overview.workers : prev?.workers ?? [],
-              board: mergedBoard,
-              headSeq: Math.max(prev?.headSeq ?? 0, overview.headSeq ?? 0, lastSeq),
+              board: mergedBoard, headSeq: Math.max(prev?.headSeq ?? 0, overview.headSeq ?? 0, lastSeq),
               updatedAt: overview.updatedAt || new Date().toISOString()
             }
           },
-          activeSwarmId: state.activeSwarmId ?? swarmId
+          activeSwarmId: state.activeSwarmId ?? (shouldAutoSelect ? swarmId : null)
         };
       });
     },
@@ -109,7 +110,7 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
         const res = await api.swarmList!({ cwd: cwdOverride ?? resolveSwarmCwd(get()) });
         if (storeEpochs.workspace !== wsEpoch) return Object.values(get().swarmsById);
         if (res?.ok && Array.isArray(res.swarms)) {
-          for (const item of res.swarms) get().applySwarmUpdate(item);
+          for (const item of res.swarms) get().applySwarmUpdate(item, { autoSelect: false });
           return res.swarms;
         }
         if (res?.error) set({ swarmError: res.error });
@@ -127,7 +128,7 @@ export const createSwarmSlice: DesktopSliceCreator<SwarmSlice> = (set, get) => {
         const res = await api.swarmOverview!({ swarmId: cleanId, cwd: cwdOverride ?? resolveSwarmCwd(get(), cleanId) });
         if (storeEpochs.workspace !== wsEpoch) return get().swarmsById[cleanId] ?? null;
         if (res?.ok && res.overview) {
-          get().applySwarmUpdate(res.overview);
+          get().applySwarmUpdate(res.overview, { autoSelect: true });
           return get().swarmsById[cleanId] ?? res.overview;
         }
         if (res?.error) set({ swarmError: res.error });

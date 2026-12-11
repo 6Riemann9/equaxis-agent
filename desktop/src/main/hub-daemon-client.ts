@@ -840,22 +840,14 @@ export interface HubDaemonBackendOptions {
   }) => void;
 }
 
-const STREAM_EVENT_TYPES = new Set([
-  "status",
-  "message_start",
-  "text_delta",
-  "thinking_delta",
-  "tool_start",
-  "tool_update",
-  "tool_end",
-  "message_end",
-  "error",
-  "agent_end",
-  "thinking_level_changed",
-  "system_notice",
-  "approval_requested",
-  "approval_resolved"
-]);
+const STREAM_EVENT_TYPE_MAP: Record<AgentStreamEvent["type"], true> = {
+  status: true, message_start: true, text_delta: true, thinking_delta: true,
+  tool_start: true, tool_update: true, tool_end: true, message_end: true,
+  error: true, agent_end: true, thinking_level_changed: true, system_notice: true,
+  approval_requested: true, approval_resolved: true,
+  todo_updated: true, swarm_updated: true, swarm_board_message: true
+};
+const STREAM_EVENT_TYPES = new Set<string>(Object.keys(STREAM_EVENT_TYPE_MAP));
 
 /**
  * 基于 Hub Daemon 的常驻托管 `AgentBackend` 实现（`kind = "hub"`）。
@@ -1046,6 +1038,7 @@ export class HubDaemonBackend implements AgentBackend {
     for (const existingId of [...this.pendingApprovals.keys()]) {
       if (!nextIds.has(existingId)) {
         this.pendingApprovals.delete(existingId);
+        this.emit({ sessionId: this.sessionId, type: "approval_resolved", id: existingId, decision: "deny", outcome: "cancelled", reason: "Approval no longer pending on Hub daemon" });
       }
     }
 
@@ -1210,6 +1203,10 @@ export class HubDaemonBackend implements AgentBackend {
       this.thinkingLevel = ensured.session.thinkingLevel;
     }
     this.applySessionSnapshot(ensured.session);
+    if (!ensured.reused && this.lastCursor === 0) {
+      const initCursor = ensured.startCursor ?? ensured.latestCursor;
+      if (typeof initCursor === "number" && initCursor > 0) this.lastCursor = initCursor;
+    }
 
     this.pollBackoff.reset();
     if (ensured.reused || this.lastCursor > 0) {
@@ -1424,6 +1421,7 @@ export class HubDaemonBackend implements AgentBackend {
     responseValue?: string
   ): Promise<boolean> {
     if (!this.sessionId) return false;
+    const hadLocal = this.pendingApprovals.has(approvalId);
     try {
       await this.client.resolveApproval({
         approvalId,
@@ -1437,6 +1435,11 @@ export class HubDaemonBackend implements AgentBackend {
       return true;
     } catch (err) {
       if ((err as { status?: number })?.status === 404) {
+        if (hadLocal) {
+          this.pendingApprovals.delete(approvalId);
+          this.emit({ sessionId: this.sessionId, type: "approval_resolved", id: approvalId, decision, outcome: "cancelled", reason: "Approval no longer pending on Hub daemon" });
+        }
+        void this.syncSnapshotFallback().catch(() => {});
         return false;
       }
       throw err;

@@ -31,6 +31,12 @@ export interface FileReadResult {
   lines: number;
   truncated: boolean;
   binary?: boolean;
+  mediaKind?: "image" | "pdf" | "audio" | "video";
+  mimeType?: string;
+  dataUrl?: string;
+  resolvedRoot?: string;
+  absPath?: string;
+  readOnlyExternal?: boolean;
 }
 
 export interface FileWriteResult {

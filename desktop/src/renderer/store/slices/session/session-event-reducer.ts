@@ -215,22 +215,28 @@ export function reduceAgentEvent(
     const prev = state.swarmsById?.[swarmId];
     const mergedBoard = mergeSwarmBoardMessages(prev?.board, overview.board);
     const lastSeq = mergedBoard.length > 0 ? mergedBoard[mergedBoard.length - 1].seq : 0;
+    const resolvedSessionId = overview.sessionId ?? prev?.sessionId ?? event.sessionId;
     const nextOverview: SwarmOverviewSnapshot = {
       ...prev,
       ...overview,
       swarmId,
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
       plan: overview.plan ?? prev?.plan ?? null,
       workers: Array.isArray(overview.workers) ? overview.workers : prev?.workers ?? [],
       board: mergedBoard,
       headSeq: Math.max(prev?.headSeq ?? 0, overview.headSeq ?? 0, lastSeq),
       updatedAt: overview.updatedAt || new Date().toISOString()
     };
+    const belongsToActive =
+      !state.activeSessionId ||
+      event.sessionId === state.activeSessionId ||
+      nextOverview.sessionId === state.activeSessionId;
     return {
       swarmsById: {
         ...(state.swarmsById ?? {}),
         [swarmId]: nextOverview
       },
-      activeSwarmId: state.activeSwarmId ?? swarmId
+      activeSwarmId: state.activeSwarmId ?? (belongsToActive ? swarmId : null)
     };
   }
 
@@ -247,17 +253,23 @@ export function reduceAgentEvent(
       headSeq: 0,
       updatedAt: nowIso
     };
+    const resolvedSessionId = prev.sessionId ?? event.sessionId;
+    const belongsToActive =
+      !state.activeSessionId ||
+      event.sessionId === state.activeSessionId ||
+      resolvedSessionId === state.activeSessionId;
     return {
       swarmsById: {
         ...(state.swarmsById ?? {}),
         [swarmId]: {
           ...prev,
+          ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
           board: mergeSwarmBoardMessages(prev.board, [{ ...event.message, swarmId }]),
           headSeq: Math.max(prev.headSeq ?? 0, event.message.seq),
           updatedAt: event.message.createdAt || nowIso
         }
       },
-      activeSwarmId: state.activeSwarmId ?? swarmId
+      activeSwarmId: state.activeSwarmId ?? (belongsToActive ? swarmId : null)
     };
   }
 

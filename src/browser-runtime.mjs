@@ -410,7 +410,13 @@ export class BrowserController {
     this.childProcess = null;
     this.ownedByController = false;
     this.needsRestartOnConfigChange = false;
+    this.consoleLogs.length = 0;
+    this.networkRequests.length = 0;
     this.networkById.clear();
+    this.tabs = [];
+    this.activeTargetId = null;
+    this.activeUrl = "";
+    this.activeTitle = "";
 
     if (this.tempProfileDir) {
       try {
@@ -509,11 +515,20 @@ export class BrowserController {
     const info = res?.result?.value;
     if (!info?.found) throw new Error(`Element not found for selector: ${cleanSel}`);
     if (!info.domClicked && typeof info.x === "number" && typeof info.y === "number") {
+      await session.send("Page.bringToFront").catch(() => undefined);
+      await session.send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: info.x,
+        y: info.y,
+        button: "none",
+        buttons: 0
+      });
       await session.send("Input.dispatchMouseEvent", {
         type: "mousePressed",
         x: info.x,
         y: info.y,
         button: "left",
+        buttons: 1,
         clickCount: 1
       });
       await session.send("Input.dispatchMouseEvent", {
@@ -521,6 +536,7 @@ export class BrowserController {
         x: info.x,
         y: info.y,
         button: "left",
+        buttons: 0,
         clickCount: 1
       });
     }

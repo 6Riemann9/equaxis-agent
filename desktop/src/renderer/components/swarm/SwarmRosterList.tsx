@@ -1,6 +1,8 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   GitBranch,
   GitCompareArrows,
@@ -79,7 +81,10 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
   hasWorkerSession
 }) => {
   const t = useT(locale);
-  const activeCount = workers.filter((w) => w.state === "working" || w.state === "waiting").length;
+  const [showKilledHistory, setShowKilledHistory] = useState(false);
+  const visibleWorkers = workers.filter((w) => w.state !== "killed");
+  const killedWorkers = workers.filter((w) => w.state === "killed");
+  const activeCount = visibleWorkers.filter((w) => w.state === "working" || w.state === "waiting").length;
 
   const coordinatorBanner = (
     <div
@@ -97,30 +102,15 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
           </span>
         </div>
         <p className="truncate text-[11px] text-[var(--text-muted)]">
-          {workers.length === 0
+          {visibleWorkers.length === 0
             ? t("swarmRoster.emptySummary")
-            : t("swarmRoster.summary", { total: workers.length, active: activeCount })}
+            : t("swarmRoster.summary", { total: visibleWorkers.length, active: activeCount })}
         </p>
       </div>
     </div>
   );
 
-  if (workers.length === 0) {
-    return (
-      <div data-testid="swarm-roster-list" className="min-w-0 space-y-2">
-        {coordinatorBanner}
-        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/45 p-6 text-center text-[12px] text-[var(--text-muted)]">
-          <PixelBeeAvatar name="scout-1" state="waiting" size={32} framed className="mb-2" />
-          <span>{t("swarmRoster.noWorkers")}</span>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div data-testid="swarm-roster-list" className="min-w-0 space-y-2">
-      {coordinatorBanner}
-      {workers.map((worker) => {
+  const renderWorkerCard = (worker: SwarmWorkerCard) => {
         const meta = WORKER_STATE_META[worker.state] ?? WORKER_STATE_META.waiting;
         const isKilled = worker.state === "killed";
         const isBusySwitch = switchingWorker === worker.name;
@@ -375,7 +365,42 @@ export const SwarmRosterList: React.FC<SwarmRosterListProps> = ({
             )}
           </article>
         );
-      })}
+  };
+
+  return (
+    <div data-testid="swarm-roster-list" className="min-w-0 space-y-2">
+      {coordinatorBanner}
+      {visibleWorkers.length === 0 ? (
+        <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/45 p-6 text-center text-[12px] text-[var(--text-muted)]">
+          <PixelBeeAvatar name="scout-1" state="waiting" size={32} framed className="mb-2" />
+          <span>{t("swarmRoster.noWorkers")}</span>
+        </div>
+      ) : (
+        visibleWorkers.map(renderWorkerCard)
+      )}
+      {killedWorkers.length > 0 && (
+        <div className="space-y-2 pt-1">
+          <button
+            type="button"
+            data-testid="swarm-killed-history-toggle"
+            aria-expanded={showKilledHistory}
+            onClick={() => setShowKilledHistory((v) => !v)}
+            className="inline-flex w-full items-center gap-1.5 rounded-lg border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface)]/40 px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-secondary)]"
+          >
+            {showKilledHistory ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span>
+              {t(showKilledHistory ? "swarmRoster.hideKilledHistory" : "swarmRoster.showKilledHistory", {
+                count: killedWorkers.length
+              })}
+            </span>
+          </button>
+          {showKilledHistory && killedWorkers.map(renderWorkerCard)}
+        </div>
+      )}
     </div>
   );
 };

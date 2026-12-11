@@ -68,7 +68,18 @@ async function loadModules() {
         target: "es2022",
         tsconfig: path.join(desktopRoot, "tsconfig.json"),
         plugins: [zustandWrapperPlugin],
-        external: ["react", "react/*", "react-dom", "react-dom/*", "lucide-react", "zustand", "zustand/*"],
+        external: [
+          "react",
+          "react/*",
+          "react-dom",
+          "react-dom/*",
+          "lucide-react",
+          "zustand",
+          "zustand/*",
+          "react-markdown",
+          "remark-gfm",
+          "shiki"
+        ],
         logLevel: "silent"
       });
       assert.equal(result.errors.length, 0);

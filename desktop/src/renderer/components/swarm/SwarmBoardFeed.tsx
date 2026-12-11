@@ -66,7 +66,9 @@ export const SwarmBoardFeed: React.FC<SwarmBoardFeedProps> = ({
 
   const memberNames = useMemo(() => {
     const seen = new Set<string>(["coordinator"]);
-    for (const w of workers) seen.add(w.name);
+    for (const w of workers) {
+      if (w.state !== "killed") seen.add(w.name);
+    }
     for (const m of messages) seen.add(m.agent);
     return [...seen];
   }, [workers, messages]);

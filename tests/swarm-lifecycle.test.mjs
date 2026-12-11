@@ -542,8 +542,8 @@ test("Hub HTTP /swarms/*、SwarmClient CLI 惰性自托管与 .pi/extensions/swa
   };
   await commands.get("swarm").handler("status", fakeCtx);
   assert.ok(notifyCalls.some((n) => n.msg.includes("Swarm")), "/swarm handler must emit status summary");
-  await tools.get("swarm").execute("tc1", { action: "status" }, undefined, undefined, fakeCtx);
-  await tools.get("post_message").execute("tc2", { text: "@builder update" }, undefined, undefined, fakeCtx);
+  await tools.get("swarm").execute("tc1", { action: "status", swarmId: "default" }, undefined, undefined, fakeCtx);
+  await tools.get("post_message").execute("tc2", { swarmId: "default", text: "@builder update" }, undefined, undefined, fakeCtx);
   const decoded = statusCalls.map((s) => decodeWorkspaceEvent(s.v));
   assert.ok(decoded.some((e) => e?.kind === "swarm.update"));
   assert.ok(decoded.some((e) => e?.kind === "swarm.board_message"));
@@ -951,4 +951,74 @@ test("B-P2-1: 并发唤醒互斥合流防重入且单成员唤醒抛错不中断
   assert.equal(promptsForA.length, 1, "并发唤醒合流只允许发送 1 次 prompt");
   assert.match(promptsForA[0].message, /first wake/);
   assert.match(promptsForA[0].message, /second wake/);
+});
+
+test("SwarmManager 去重 @name brief、截断工具返回 recentBoard 并在协调方退出时自动回收 worker 与挂起 wait", async (t) => {
+  const dir = makeTempDir(t, "equaxis-swarm-reclaim-");
+  const sessions = createFakeSessionsRegistry();
+  const mgr = createSwarmManager({
+    projectRoot: dir,
+    sessions,
+    modelCatalogLoader: createFakeCatalogLoader()
+  });
+  sessions.bindManager(mgr);
+
+  // 1) brief 已带 @name 前缀时不再重复拼接 @nodup @nodup
+  const nodupRes = await mgr.add({
+    swarmId: "coord-exit",
+    callerSessionId: "coord-main-1",
+    name: "nodup",
+    brief: "@nodup implement feature",
+    title: "Reclaim Test"
+  });
+  assert.equal(nodupRes.overview.sessionId, "coord-main-1");
+  const firstBrief = nodupRes.overview.recentBoard.find((m) => m.agent === "coordinator");
+  assert.ok(firstBrief, "应记录首条 brief 消息");
+  assert.equal(firstBrief.text.startsWith("@nodup implement"), true);
+  assert.equal(firstBrief.text.includes("@nodup @nodup"), false);
+
+  // 2) 超过 10 条 / 超 400 字消息后，add()/setTitle()/killWorker() 返回值中 recentBoard 有界裁剪，getOverview() 保留完整公告
+  const longText = `详情：${"x".repeat(520)}`;
+  for (let i = 0; i < 12; i += 1) {
+    await mgr.postMessage({ swarmId: "coord-exit", agent: "coordinator", text: `${longText}-${i}` });
+  }
+  const secondAdd = await mgr.add({
+    swarmId: "coord-exit",
+    callerSessionId: "coord-main-1",
+    name: "w-live",
+    brief: "run work"
+  });
+  assert.ok(secondAdd.overview.recentBoard.length <= 10, "工具返回的 recentBoard 应最多 10 条");
+  assert.ok(
+    secondAdd.overview.recentBoard.every((m) => m.text.length <= 401),
+    "工具返回的每条公告正文应裁剪到 <= 401 字符"
+  );
+  assert.ok(mgr.getOverview("coord-exit").recentBoard.length > 10, "getOverview 供 UI 查看仍返回完整历史公告");
+
+  // 3) 协调方退出时自动取消阻塞中的 swarm_wait 并停止未终止的 worker
+  const headSeq = mgr.readBoard({ swarmId: "coord-exit", since: 0 }).head;
+  const blockedWait = mgr.swarmWait({
+    swarmId: "coord-exit",
+    agent: "w-live",
+    since: headSeq,
+    block: true,
+    timeoutMs: 10_000
+  });
+  await new Promise((r) => setTimeout(r, 15));
+
+  mgr.handleSessionExit("coord-main-1", { reason: "stopped" });
+  const waitRes = await blockedWait;
+  assert.equal(waitRes.woke, false, "协调方退出后挂起 swarm_wait 必须立刻解除阻塞");
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(sessions.stopCalls.includes("swarm-coord-exit-nodup"), true);
+  assert.equal(sessions.stopCalls.includes("swarm-coord-exit-w-live"), true);
+
+  const afterExit = mgr.getOverview("coord-exit");
+  assert.equal(afterExit.status, "stopped");
+  assert.equal(afterExit.workers.find((w) => w.name === "nodup")?.state, "stopped");
+  assert.equal(afterExit.workers.find((w) => w.name === "nodup")?.stoppedReason, "coordinator_exited");
+  assert.equal(afterExit.workers.find((w) => w.name === "w-live")?.stoppedReason, "coordinator_exited");
+
+  await mgr.dispose();
 });

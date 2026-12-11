@@ -56,7 +56,7 @@ const api: EquaxisDesktopApi = {
 
   windowAction: (action) => ipcRenderer.invoke("equaxis:windowAction", action),
   openExternal: (url) => ipcRenderer.invoke("equaxis:openExternal", url),
-  openPath: (targetPath) => ipcRenderer.invoke("equaxis:openPath", targetPath),
+  openPath: (targetPath, options) => ipcRenderer.invoke("equaxis:openPath", targetPath, options),
   getPathForFile: (file: File) => {
     try {
       const resolved = webUtils.getPathForFile(file);
