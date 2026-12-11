@@ -265,6 +265,14 @@ test.describe("Equaxis Desktop M6 工作台交互与治理回归 E2E", () => {
       await expect(window.getByTestId("files-more-menu-btn")).toBeVisible({ timeout: 10_000 });
 
       await window.getByRole("button", { name: "README.md", exact: true }).first().click();
+      await expect(window.getByTestId("file-markdown-preview")).toContainText(
+        "Equaxis E2E Workspace",
+        { timeout: 10_000 }
+      );
+      await window
+        .getByTestId("files-preview-mode-toggle")
+        .getByRole("button", { name: /源码|Source/i })
+        .click();
       const editorTextarea = window.locator("textarea.equaxis-editor-code");
       await expect(editorTextarea).toBeVisible({ timeout: 10_000 });
       await expect(editorTextarea).toHaveValue(/# Equaxis E2E Workspace/, { timeout: 10_000 });
@@ -368,8 +376,8 @@ test.describe("Equaxis Desktop M6 工作台交互与治理回归 E2E", () => {
       await paletteInput.fill("README");
       await palette.locator("button", { hasText: "README.md" }).first().click();
       await expect(palette).toBeHidden({ timeout: 10_000 });
-      await expect(window.locator("textarea.equaxis-editor-code")).toHaveValue(
-        /# Equaxis E2E Workspace/,
+      await expect(window.getByTestId("file-markdown-preview")).toContainText(
+        "Equaxis E2E Workspace",
         { timeout: 10_000 }
       );
 
