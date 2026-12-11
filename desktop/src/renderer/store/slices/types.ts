@@ -298,7 +298,7 @@ export interface WorkspaceSlice {
   refreshGit: (targetCwd?: string) => Promise<void>;
   refreshFileTree: (targetCwd?: string) => Promise<void>;
   openFilePreview: (relPath: string) => Promise<void>;
-  openFileEditor: (relPath: string) => Promise<void>;
+  openFileEditor: (relPath: string, opts?: { absPath?: string; line?: number }) => Promise<void>;
   setEditorDraft: (relPath: string, content: string) => void;
   saveFileEditor: (relPath: string) => Promise<boolean>;
   discardGitFile: (filePath: string) => Promise<void>;

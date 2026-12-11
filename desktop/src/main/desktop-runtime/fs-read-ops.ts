@@ -171,7 +171,7 @@ function cleanExtractedPath(raw: string): string | null {
     text = body;
   }
   text = text.replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/:(\d+)(?::\d+)?$/, "");
-  text = text.replace(/[.,;:'")\]}>]+$/, "").trim();
+  text = text.replace(/[.,;:'")\]}>]+$/, "").replace(/\/{2,}/g, "/").trim();
   if (!text || !isAbsolutePathLike(text)) return null;
   return text;
 }
@@ -187,8 +187,13 @@ export function extractAbsFilePathsFromText(text: string): string[] {
     if (cleaned) seen.add(cleaned);
   };
 
-  for (const m of src.matchAll(/"(?:path|file_path|filePath|absPath|target_file)"\s*:\s*"([^"\r\n]+)"/g)) {
-    add(m[1]);
+  for (const m of src.matchAll(/"(?:path|file_path|filePath|absPath|target_file)"\s*:\s*"((?:\\.|[^"\\\r\n])+)"/g)) {
+    try {
+      add(JSON.parse(`"${m[1]}"`) as string);
+    } catch {
+      // catch-ok: 非标准 JSON 字符串转义回退按双反斜杠归一化
+      add(m[1].replace(/\\\\/g, "/"));
+    }
   }
   for (const m of src.matchAll(/file:\/\/\/[^\s"'`<>()[\]{}]+/gi)) {
     add(m[0]);

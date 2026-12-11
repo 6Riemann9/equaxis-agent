@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadRendererLibModule } from "./load-main.mjs";
 
-const { isHtmlFilePath, resolveChatFileTarget, shouldAutoPreviewWrittenHtml } =
-  await loadRendererLibModule("chat-file-links");
+const {
+  isHtmlFilePath,
+  resolveChatFileTarget,
+  shouldAutoPreviewWrittenHtml,
+  flattenFileTreeRelPaths,
+  collectSessionToolFilePaths
+} = await loadRendererLibModule("chat-file-links");
 
 test("resolveChatFileTarget parses workspace absolute, file://, and relative paths cleanly", () => {
   const winCwd = "C:\\Users\\EDY\\.gemini\\antigravity\\scratch\\equaxis-agent";
@@ -192,4 +197,84 @@ test("shouldAutoPreviewWrittenHtml triggers only for safe active workspace HTML 
     }),
     null
   );
+});
+
+test("resolveChatFileTarget with options supports cross-workspace absolute paths, sessionToolPaths, and media exts", () => {
+  const cwd = "C:\\Users\\EDY\\.gemini\\antigravity\\scratch\\equaxis-manual-qa\\workspace-main";
+  const box3dSolverAbs = "C:\\Users\\EDY\\.gemini\\antigravity\\scratch\\equaxis-manual-qa\\repos\\box3d\\src\\solver.h";
+
+  const toolPaths = collectSessionToolFilePaths([
+    {
+      id: "m-1",
+      role: "assistant",
+      text: "Check `src/solver.h` and `assets/diagram.png`",
+      timestamp: 1000,
+      tools: [
+        {
+          id: "t-1",
+          name: "read",
+          status: "done",
+          argsSummary: JSON.stringify({ path: box3dSolverAbs })
+        }
+      ]
+    }
+  ]);
+  assert.ok(toolPaths.some((p) => p.toLowerCase().endsWith("repos/box3d/src/solver.h")));
+
+  const wsRelPaths = flattenFileTreeRelPaths([
+    { name: "src", relPath: "src", kind: "dir", children: [{ name: "math.mjs", relPath: "src/math.mjs", kind: "file" }] },
+    { name: "docs", relPath: "docs", kind: "dir", children: [{ name: "spec.pdf", relPath: "docs/spec.pdf", kind: "file" }] }
+  ]);
+
+  // 相对路径 src/solver.h 不在 workspace-main，命中本会话 tools 里的跨仓真实路径
+  const crossRel = resolveChatFileTarget("src/solver.h", cwd, {
+    allowExternalAbs: true,
+    workspaceRelPaths: wsRelPaths,
+    sessionToolPaths: toolPaths
+  });
+  assert.deepEqual(crossRel, {
+    relPath: "src/solver.h",
+    displayText: "src/solver.h",
+    isHtml: false,
+    absPath: box3dSolverAbs,
+    isExternal: true
+  });
+
+  // 跨工作区绝对路径与富媒体 PDF/图片也支持解析，且过滤系统敏感路径
+  const extAbs = resolveChatFileTarget("C:/Users/EDY/other-repo/report.pdf#L2", cwd, {
+    allowExternalAbs: true,
+    workspaceRelPaths: wsRelPaths,
+    sessionToolPaths: toolPaths
+  });
+  assert.deepEqual(extAbs, {
+    relPath: "other-repo/report.pdf",
+    displayText: "C:/Users/EDY/other-repo/report.pdf#L2",
+    isHtml: false,
+    line: 2,
+    absPath: "C:\\Users\\EDY\\other-repo\\report.pdf",
+    isExternal: true
+  });
+
+  assert.equal(
+    resolveChatFileTarget("C:/Windows/System32/drivers/etc/hosts", cwd, { allowExternalAbs: true }),
+    null
+  );
+  assert.equal(
+    resolveChatFileTarget("C:/Users/EDY/other/.env", cwd, { allowExternalAbs: true }),
+    null
+  );
+
+  // 工作区自身文件优先匹配工作区内部而非外部
+  const insidePdf = resolveChatFileTarget("spec.pdf", cwd, {
+    allowExternalAbs: true,
+    workspaceRelPaths: wsRelPaths,
+    sessionToolPaths: toolPaths
+  });
+  assert.deepEqual(insidePdf, {
+    relPath: "docs/spec.pdf",
+    displayText: "spec.pdf",
+    isHtml: false,
+    absPath: `${cwd}\\docs\\spec.pdf`,
+    isExternal: false
+  });
 });
