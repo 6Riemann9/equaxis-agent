@@ -2,6 +2,7 @@ import type { GitWorktreeInfo, PermissionMode } from "@shared/protocol";
 import { sanitizeRunnableCommand } from "../../lib/chat-interactions";
 import { encodeUtf8ToBase64, getDesktopClient } from "../../lib/client";
 import { resolveEffectiveProjectDefault } from "../../lib/model-identity";
+import { sanitizeUserFacingError } from "../../lib/sanitize-notice";
 import { resolveEffectiveDefaultPermissionMode } from "../../lib/permission-defaults";
 import { resolveSessionMode } from "../../lib/session-order";
 import { isInternalCompanionWorkspacePath } from "../../lib/sidebar-projects";
@@ -65,10 +66,12 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   previewFileLoading: false,
 
   activeEditorPath: null,
+  activeEditorAbsPath: null,
   editorDrafts: {},
   editorDirty: {},
   editorSaving: false,
   editorLoadError: null,
+  editorLoadErrorKind: null,
 
   previewState: null,
   activePreviewMcpApp: null,
@@ -426,7 +429,9 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     set({
       previewFileLoading: true,
       activeEditorPath: relPath,
+      activeEditorAbsPath: explicitAbs || null,
       editorLoadError: null,
+      editorLoadErrorKind: null,
       rightPanelOpen: true,
       rightTab: "file"
     });
@@ -451,7 +456,9 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
           previewFile,
           previewFileLoading: false,
           editorLoadError: null,
+          editorLoadErrorKind: null,
           activeEditorPath: previewFile.relPath,
+          activeEditorAbsPath: previewFile.absPath || explicitAbs || null,
           editorDrafts: keepDirty
             ? state.editorDrafts
             : {
@@ -462,10 +469,22 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       });
     } catch (err) {
       if (storeEpochs.fileOpen === openEpoch && storeEpochs.workspace === wEpoch) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const errorKind: "not_found" | "unauthorized" | "generic" =
+          /EXTERNAL_PATH_UNAUTHORIZED|outside authorized|path escapes/i.test(rawMsg)
+            ? "unauthorized"
+            : /FILE_NOT_FOUND|ENOENT|os error 2|no such file|not found/i.test(rawMsg)
+              ? "not_found"
+              : "generic";
+        const sanitized = sanitizeUserFacingError(rawMsg, rawMsg);
+        const displayError =
+          sanitized.replace(/^(?:EXTERNAL_PATH_UNAUTHORIZED|FILE_NOT_FOUND):\s*/i, "").trim() ||
+          sanitized;
         set({
           previewFileLoading: false,
           previewFile: null,
-          editorLoadError: err instanceof Error ? err.message : String(err)
+          editorLoadError: displayError,
+          editorLoadErrorKind: errorKind
         });
       }
     }
@@ -486,6 +505,10 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
 
   saveFileEditor: async (relPath) => {
     const cwd = get().cwd;
+    const preview = get().previewFile;
+    if (preview && preview.relPath === relPath && preview.readOnlyExternal) {
+      return false;
+    }
     const content = get().editorDrafts[relPath];
     if (!cwd || !relPath || typeof content !== "string") return false;
     const wEpoch = storeEpochs.workspace;
