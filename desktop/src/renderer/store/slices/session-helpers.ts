@@ -19,9 +19,11 @@ export function emptyWorkspaceScopedCaches(): Partial<DesktopStoreState> {
   return {
     previewFile: null,
     activeEditorPath: null,
+    activeEditorAbsPath: null,
     editorDrafts: {},
     editorDirty: {},
     editorLoadError: null,
+    editorLoadErrorKind: null,
     previewState: null,
     activePreviewMcpApp: null,
     gitDiff: null,

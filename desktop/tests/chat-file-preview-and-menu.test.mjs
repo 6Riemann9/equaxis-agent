@@ -1,0 +1,623 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test, { after } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { build as esbuild } from "esbuild";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(desktopRoot, "..");
+const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(cacheBaseDir, { recursive: true });
+const cacheDir = fs.mkdtempSync(
+  path.join(cacheBaseDir, `equaxis-chat-preview-menu-${process.pid}-`)
+);
+
+let mainModsPromise = null;
+async function loadMainModules() {
+  if (!mainModsPromise) {
+    mainModsPromise = (async () => {
+      const mainOut = path.join(cacheDir, "main-bundle.mjs");
+      const res = await esbuild({
+        stdin: {
+          contents: [
+            'export { WorkspaceAuthManager } from "./src/main/desktop-runtime/workspace-auth.ts";',
+            'export { extractAbsFilePathsFromText, registerReadOnlyPathsFromMessages, registerReadOnlyPathsFromEvent, readWorkspaceOrExternalFile } from "./src/main/desktop-runtime/fs-read-ops.ts";'
+          ].join("\n"),
+          resolveDir: desktopRoot,
+          loader: "ts"
+        },
+        outfile: mainOut,
+        bundle: true,
+        platform: "node",
+        format: "esm",
+        target: "node22",
+        alias: getProtocolEsbuildAlias(repoRoot),
+        external: ["electron", "ws", "@earendil-works/*", "fsevents"],
+        logLevel: "silent"
+      });
+      assert.equal(res.errors.length, 0);
+      return await import(pathToFileURL(mainOut).href);
+    })();
+  }
+  return await mainModsPromise;
+}
+
+let uiModsPromise = null;
+async function loadUiModules() {
+  if (!uiModsPromise) {
+    uiModsPromise = (async () => {
+      const zustandWrapperPlugin = {
+        name: "zustand-ssr-live-state",
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^zustand$/ }, (args) =>
+            args.namespace === "zustand-wrapper"
+              ? { path: "zustand", external: true }
+              : { path: "zustand", namespace: "zustand-wrapper" }
+          );
+          buildApi.onLoad({ filter: /.*/, namespace: "zustand-wrapper" }, () => ({
+            contents: `
+              import { create as realCreate } from "zustand";
+              export * from "zustand";
+              export const create = (fn) => typeof fn !== "function"
+                ? (inner) => create(inner)
+                : realCreate((set, get, api) => {
+                    api.getInitialState = () => api.getState();
+                    return fn(set, get, api);
+                  });
+            `,
+            loader: "js"
+          }));
+        }
+      };
+
+      const uiOut = path.join(cacheDir, "ui-bundle.mjs");
+      const res = await esbuild({
+        stdin: {
+          contents: [
+            'export { ChatFileContextMenu } from "./src/renderer/components/chat/ChatFileContextMenu.tsx";',
+            'export { FileRichPreview, detectDualModePreviewKind, parseCsvPreviewRows, encodeSvgToDataUrl } from "./src/renderer/components/files/FileRichPreview.tsx";',
+            'export { FilesEditorPane } from "./src/renderer/components/FilesEditorPane.tsx";',
+            'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";'
+          ].join("\n"),
+          resolveDir: desktopRoot,
+          loader: "ts"
+        },
+        outfile: uiOut,
+        bundle: true,
+        splitting: false,
+        platform: "browser",
+        format: "esm",
+        target: "es2022",
+        tsconfig: path.join(desktopRoot, "tsconfig.json"),
+        alias: getProtocolEsbuildAlias(repoRoot),
+        plugins: [zustandWrapperPlugin],
+        external: [
+          "react",
+          "react/*",
+          "react-dom",
+          "react-dom/*",
+          "lucide-react",
+          "zustand",
+          "zustand/*",
+          "react-markdown",
+          "remark-gfm",
+          "shiki"
+        ],
+        logLevel: "silent"
+      });
+      assert.equal(res.errors.length, 0);
+      return await import(pathToFileURL(uiOut).href);
+    })();
+  }
+  return await uiModsPromise;
+}
+
+after(() => {
+  try {
+    fs.rmSync(cacheDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  } catch {
+    // 忽略临时清理错误
+  }
+});
+
+test("主进程 fs-read-ops: 支持工作区富媒体读取、跨工作区工具路径只读访问与敏感/越界拒绝", async (t) => {
+  const {
+    WorkspaceAuthManager,
+    registerReadOnlyPathsFromMessages,
+    readWorkspaceOrExternalFile
+  } = await loadMainModules();
+
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-fs-read-ops-"));
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+  const wsMain = path.join(tmpBase, "workspace-main");
+  const repoOther = path.join(tmpBase, "repos", "box3d");
+  const outUnregistered = path.join(tmpBase, "unregistered");
+  fs.mkdirSync(path.join(wsMain, "assets"), { recursive: true });
+  fs.mkdirSync(path.join(repoOther, "src"), { recursive: true });
+  fs.mkdirSync(outUnregistered, { recursive: true });
+
+  // 写入测试文件：PNG、PDF、跨工作区头文件 + 同目录兄弟文件、敏感 .env、未登记文件
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    "base64"
+  );
+  const pngPath = path.join(wsMain, "assets", "pixel.png");
+  fs.writeFileSync(pngPath, pngBytes);
+
+  const pdfBytes = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n", "utf8");
+  const pdfPath = path.join(wsMain, "assets", "spec.pdf");
+  fs.writeFileSync(pdfPath, pdfBytes);
+
+  const solverPath = path.join(repoOther, "src", "solver.h");
+  const mathPath = path.join(repoOther, "src", "math.h");
+  fs.writeFileSync(solverPath, "#pragma once\nint solve3d();\n", "utf8");
+  fs.writeFileSync(mathPath, "#pragma once\nfloat fast_dot();\n", "utf8");
+
+  const secretEnv = path.join(repoOther, "src", ".env");
+  fs.writeFileSync(secretEnv, "SECRET_TOKEN=topsecret\n", "utf8");
+
+  const unregisteredTxt = path.join(outUnregistered, "notes.txt");
+  fs.writeFileSync(unregisteredTxt, "should not be readable\n", "utf8");
+
+  const auth = new WorkspaceAuthManager({
+    defaultCwd: wsMain,
+    projectsFile: path.join(tmpBase, "projects.json"),
+    scratchSessionsDir: path.join(tmpBase, "scratch")
+  });
+  auth.authorizeWorkspace(wsMain);
+
+  const mockNativeClient = {
+    async fsRead({ root, relPath }) {
+      const target = path.resolve(root, relPath);
+      const buf = fs.readFileSync(target);
+      return {
+        path: target,
+        relPath,
+        content: buf.toString("utf8"),
+        binary: false,
+        truncated: false,
+        byteLength: buf.length
+      };
+    }
+  };
+
+  // 1. 工作区 PNG / PDF 富媒体读取
+  const pngRes = await readWorkspaceOrExternalFile(auth, mockNativeClient, {
+    root: wsMain,
+    relPath: "assets/pixel.png"
+  });
+  assert.equal(pngRes.mediaKind, "image");
+  assert.equal(pngRes.mimeType, "image/png");
+  assert.ok(pngRes.dataUrl?.startsWith("data:image/png;base64,"));
+  assert.equal(pngRes.readOnlyExternal, false);
+
+  const pdfRes = await readWorkspaceOrExternalFile(auth, mockNativeClient, {
+    root: wsMain,
+    relPath: "assets/spec.pdf"
+  });
+  assert.equal(pdfRes.mediaKind, "pdf");
+  assert.equal(pdfRes.mimeType, "application/pdf");
+  assert.ok(pdfRes.dataUrl?.startsWith("data:application/pdf;base64,"));
+  assert.equal(pdfRes.readOnlyExternal, false);
+
+  // 2. 通过会话工具记录注册跨工作区路径（含 JSON 转义反斜杠）后可只读读取目标及同目录兄弟文件
+  registerReadOnlyPathsFromMessages(auth, [
+    {
+      id: "m-1",
+      role: "assistant",
+      text: "Checked solver header.",
+      tools: [
+        {
+          id: "t-1",
+          name: "read_file",
+          status: "done",
+          argsSummary: JSON.stringify({ path: solverPath })
+        }
+      ]
+    }
+  ]);
+
+  const extSolver = await readWorkspaceOrExternalFile(auth, mockNativeClient, {
+    root: wsMain,
+    relPath: "src/solver.h",
+    absPath: solverPath
+  });
+  assert.equal(extSolver.readOnlyExternal, true);
+  assert.match(extSolver.content, /solve3d/);
+  assert.equal(extSolver.relPath, "src/solver.h");
+
+  const extSibling = await readWorkspaceOrExternalFile(auth, mockNativeClient, {
+    root: wsMain,
+    relPath: "src/math.h",
+    absPath: mathPath
+  });
+  assert.equal(extSibling.readOnlyExternal, true);
+  assert.match(extSibling.content, /fast_dot/);
+
+  // 3. 敏感文件与未授权外部路径必须被拦截
+  assert.equal(auth.authorizeReadOnlyPreviewPath(secretEnv), null);
+  await assert.rejects(
+    () =>
+      readWorkspaceOrExternalFile(auth, mockNativeClient, {
+        root: wsMain,
+        relPath: ".env",
+        absPath: secretEnv
+      }),
+    /EXTERNAL_PATH_UNAUTHORIZED/
+  );
+
+  await assert.rejects(
+    () =>
+      readWorkspaceOrExternalFile(auth, mockNativeClient, {
+        root: wsMain,
+        relPath: "notes.txt",
+        absPath: unregisteredTxt
+      }),
+    /EXTERNAL_PATH_UNAUTHORIZED/
+  );
+
+  // 4. 缺失文件返回 FILE_NOT_FOUND
+  await assert.rejects(
+    () =>
+      readWorkspaceOrExternalFile(auth, mockNativeClient, {
+        root: wsMain,
+        relPath: "src/solver.h"
+      }),
+    /FILE_NOT_FOUND/
+  );
+});
+
+test("ChatFileContextMenu SSR: 工作区 HTML 与跨工作区文件呈现差异化菜单项", async () => {
+  const { ChatFileContextMenu } = await loadUiModules();
+  const noopActions = {
+    onPreviewInPane() {},
+    onOpenAppPreview() {},
+    onRevealInFolder() {},
+    onOpenSystemDefault() {},
+    onInsertMention() {},
+    onCopyPath() {}
+  };
+
+  const wsHtml = renderToStaticMarkup(
+    React.createElement(ChatFileContextMenu, {
+      target: {
+        relPath: "preview/demo.html",
+        absPath: "C:/repo/preview/demo.html",
+        displayText: "preview/demo.html",
+        isHtml: true,
+        isExternal: false
+      },
+      left: 100,
+      top: 120,
+      locale: "zh",
+      isElectron: true,
+      onClose() {},
+      actions: noopActions
+    })
+  );
+  assert.match(wsHtml, /data-testid="chat-file-context-menu"/);
+  assert.match(wsHtml, /在右侧检视台预览/);
+  assert.match(wsHtml, /在应用预览面板打开/);
+  assert.match(wsHtml, /在文件夹中显示/);
+  assert.match(wsHtml, /使用系统默认程序打开/);
+  assert.match(wsHtml, /作为 @引用 填入输入框/);
+  assert.match(wsHtml, /复制绝对路径/);
+  assert.match(wsHtml, /复制相对路径/);
+
+  const extHtml = renderToStaticMarkup(
+    React.createElement(ChatFileContextMenu, {
+      target: {
+        relPath: "preview/ext.html",
+        absPath: "C:/other/preview/ext.html",
+        displayText: "C:/other/preview/ext.html",
+        isHtml: true,
+        isExternal: true
+      },
+      left: 100,
+      top: 120,
+      locale: "zh",
+      isElectron: true,
+      onClose() {},
+      actions: noopActions
+    })
+  );
+  assert.match(extHtml, /在右侧检视台预览/);
+  assert.doesNotMatch(extHtml, /在应用预览面板打开/);
+  assert.match(extHtml, /C:\/other\/preview\/ext\.html/);
+});
+
+test("FileRichPreview: 双模式识别、CSV/SVG 工具函数与 Image/SVG/PDF/Markdown/CSV/Audio/Video SSR 渲染", async () => {
+  const {
+    FileRichPreview,
+    detectDualModePreviewKind,
+    parseCsvPreviewRows,
+    encodeSvgToDataUrl
+  } = await loadUiModules();
+
+  assert.equal(detectDualModePreviewKind("docs/README.md"), "markdown");
+  assert.equal(detectDualModePreviewKind("GUIDE.MARKDOWN"), "markdown");
+  assert.equal(detectDualModePreviewKind("assets/badge.svg"), "svg");
+  assert.equal(detectDualModePreviewKind("data/report.csv"), "csv");
+  assert.equal(detectDualModePreviewKind("data/report.tsv"), "tsv");
+  assert.equal(detectDualModePreviewKind("src/index.ts"), null);
+
+  const svgUrl = encodeSvgToDataUrl('<svg xmlns="http://www.w3.org/2000/svg"><text>测试</text></svg>');
+  assert.ok(svgUrl.startsWith("data:image/svg+xml;base64,"));
+
+  const csvParsed = parseCsvPreviewRows(
+    'name,note,score\r\n"Alice, A.","He said ""hi""",10\r\nBob,ok,20\r\nCara,ok,30\r\n',
+    { maxRows: 2 }
+  );
+  assert.deepEqual(csvParsed.headers, ["name", "note", "score"]);
+  assert.equal(csvParsed.rows.length, 2);
+  assert.equal(csvParsed.totalRows, 3);
+  assert.equal(csvParsed.truncated, true);
+  assert.equal(csvParsed.rows[0][0], "Alice, A.");
+  assert.equal(csvParsed.rows[0][1], 'He said "hi"');
+
+  // 1) 图片
+  const imgHtml = renderToStaticMarkup(
+    React.createElement(FileRichPreview, {
+      previewFile: {
+        path: "/ws/pixel.png",
+        relPath: "assets/pixel.png",
+        content: "",
+        binary: true,
+        truncated: false,
+        byteLength: 68,
+        mediaKind: "image",
+        mimeType: "image/png",
+        dataUrl: "data:image/png;base64,AAAA"
+      },
+      relPath: "assets/pixel.png",
+      dualModeKind: null
+    })
+  );
+  assert.match(imgHtml, /data-testid="file-image-preview"/);
+  assert.match(imgHtml, /src="data:image\/png;base64,AAAA"/);
+
+  // 2) SVG（通过 <img data:image/svg+xml;base64,...> 安全渲染）
+  const svgHtml = renderToStaticMarkup(
+    React.createElement(FileRichPreview, {
+      previewFile: {
+        path: "/ws/badge.svg",
+        relPath: "assets/badge.svg",
+        content: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+        binary: false,
+        truncated: false,
+        byteLength: 42
+      },
+      relPath: "assets/badge.svg",
+      draftContent: '<svg xmlns="http://www.w3.org/2000/svg"><circle r="5"/></svg>',
+      dualModeKind: "svg"
+    })
+  );
+  assert.match(svgHtml, /data-preview-kind="svg"/);
+  assert.match(svgHtml, /src="data:image\/svg\+xml;base64,/);
+
+  // 3) PDF 正常（SSR 占位）与超限降级
+  const pdfNormalHtml = renderToStaticMarkup(
+    React.createElement(FileRichPreview, {
+      previewFile: {
+        path: "/ws/spec.pdf",
+        relPath: "spec.pdf",
+        content: "",
+        binary: true,
+        truncated: false,
+        byteLength: 100,
+        mediaKind: "pdf",
+        mimeType: "application/pdf",
+        dataUrl: "data:application/pdf;base64,JVBERi0="
+      },
+      relPath: "spec.pdf",
+      dualModeKind: null
+    })
+  );
+  assert.match(pdfNormalHtml, /data-testid="file-pdf-preview-frame"/);
+  assert.match(pdfNormalHtml, /正在加载 PDF 预览/);
+
+  const pdfTooLargeHtml = renderToStaticMarkup(
+    React.createElement(FileRichPreview, {
+      previewFile: {
+        path: "/ws/huge.pdf",
+        relPath: "huge.pdf",
+        content: "",
+        binary: true,
+        truncated: true,
+        byteLength: 25 * 1024 * 1024,
+        mediaKind: "pdf",
+        mimeType: "application/pdf"
+      },
+      relPath: "huge.pdf",
+      dualModeKind: null,
+      onOpenSystemDefault() {}
+    })
+  );
+  assert.match(pdfTooLargeHtml, /data-testid="file-pdf-too-large"/);
+  assert.match(pdfTooLargeHtml, /文件体积过大/);
+  assert.match(pdfTooLargeHtml, /使用系统默认程序打开/);
+
+  // 4) Markdown
+  const mdHtml = renderToStaticMarkup(
+    React.createElement(FileRichPreview, {
+      previewFile: {
+        path: "/ws/README.md",
+        relPath: "README.md",
+        content: "# Equaxis Preview\n\n**bold** `code`",
+        binary: false,
+        truncated: false,
+        byteLength: 35
+      },
+      relPath: "README.md",
+      draftContent: "# Equaxis Preview\n\n**bold** `code`",
+      dualModeKind: "markdown"
+    })
+  );
+  assert.match(mdHtml, /data-testid="file-markdown-preview"/);
+  assert.match(mdHtml, /<h1[^>]*>Equaxis Preview<\/h1>/);
+  assert.match(mdHtml, /<strong>bold<\/strong>/);
+
+  // 5) CSV（含 >200 行截断提示）
+  const manyRows = ["colA,colB", ...Array.from({ length: 205 }, (_, i) => `k${i},v${i}`)].join("\n");
+  const csvHtml = renderToStaticMarkup(
+    React.createElement(FileRichPreview, {
+      previewFile: {
+        path: "/ws/metrics.csv",
+        relPath: "metrics.csv",
+        content: manyRows,
+        binary: false,
+        truncated: false,
+        byteLength: manyRows.length
+      },
+      relPath: "metrics.csv",
+      draftContent: manyRows,
+      dualModeKind: "csv"
+    })
+  );
+  assert.match(csvHtml, /data-testid="file-csv-preview"/);
+  assert.match(csvHtml, /仅预览前 200 行（共 205 行）/);
+  assert.match(csvHtml, /<th[^>]*>colA<\/th>/);
+
+  // 6) Audio / Video
+  const audioHtml = renderToStaticMarkup(
+    React.createElement(FileRichPreview, {
+      previewFile: {
+        path: "/ws/clip.mp3",
+        relPath: "clip.mp3",
+        content: "",
+        binary: true,
+        truncated: false,
+        byteLength: 10,
+        mediaKind: "audio",
+        mimeType: "audio/mpeg",
+        dataUrl: "data:audio/mpeg;base64,AA=="
+      },
+      relPath: "clip.mp3",
+      dualModeKind: null
+    })
+  );
+  assert.match(audioHtml, /data-testid="file-audio-preview"/);
+  assert.match(audioHtml, /<audio[^>]+controls/);
+
+  const videoHtml = renderToStaticMarkup(
+    React.createElement(FileRichPreview, {
+      previewFile: {
+        path: "/ws/demo.mp4",
+        relPath: "demo.mp4",
+        content: "",
+        binary: true,
+        truncated: false,
+        byteLength: 10,
+        mediaKind: "video",
+        mimeType: "video/mp4",
+        dataUrl: "data:video/mp4;base64,AA=="
+      },
+      relPath: "demo.mp4",
+      dualModeKind: null
+    })
+  );
+  assert.match(videoHtml, /data-testid="file-video-preview"/);
+  assert.match(videoHtml, /<video[^>]+controls/);
+});
+
+test("FilesEditorPane & Store: Markdown 默认进预览、外部只读横幅与写保护、未授权错误展示目录授权按钮", async () => {
+  const { FilesEditorPane, useDesktopStore } = await loadUiModules();
+  const prevWindow = globalThis.window;
+  let fsWriteCalls = 0;
+
+  globalThis.window = {
+    equaxis: {
+      isElectron: true,
+      async fsRead(params) {
+        if (params.absPath === "C:/other/solver.h") {
+          return {
+            path: "C:/other/solver.h",
+            relPath: "src/solver.h",
+            absPath: "C:/other/solver.h",
+            resolvedRoot: "C:/other",
+            readOnlyExternal: true,
+            content: "int solver();\n",
+            binary: false,
+            truncated: false,
+            byteLength: 14
+          };
+        }
+        if (params.relPath === "README.md") {
+          return {
+            path: "C:/ws/README.md",
+            relPath: "README.md",
+            absPath: "C:/ws/README.md",
+            resolvedRoot: "C:/ws",
+            readOnlyExternal: false,
+            content: "# Title\n\nBody",
+            binary: false,
+            truncated: false,
+            byteLength: 15
+          };
+        }
+        throw new Error("Error invoking remote method 'equaxis:fsRead': Error: EXTERNAL_PATH_UNAUTHORIZED: /etc/passwd");
+      },
+      async fsWrite() {
+        fsWriteCalls += 1;
+        return true;
+      }
+    }
+  };
+
+  try {
+    useDesktopStore.setState({
+      cwd: "C:/ws",
+      locale: "zh",
+      sidebarView: "sessions",
+      topMode: "code",
+      editorDirty: {},
+      editorDrafts: {},
+      editorLoadError: null,
+      editorLoadErrorKind: null,
+      activeEditorPath: null,
+      activeEditorAbsPath: null,
+      previewFile: null
+    });
+
+    // 1. 打开 README.md：默认预览模式 + 切换按钮
+    await useDesktopStore.getState().openFileEditor("README.md");
+    const mdPaneHtml = renderToStaticMarkup(React.createElement(FilesEditorPane));
+    assert.match(mdPaneHtml, /data-testid="files-preview-mode-toggle"/);
+    assert.match(mdPaneHtml, /data-testid="file-markdown-preview"/);
+    assert.doesNotMatch(mdPaneHtml, /data-testid="files-external-readonly-banner"/);
+
+    // 2. 打开跨工作区只读文件：显示只读横幅 + 保存被 store 拦截
+    await useDesktopStore.getState().openFileEditor("src/solver.h", { absPath: "C:/other/solver.h" });
+    const extPaneHtml = renderToStaticMarkup(React.createElement(FilesEditorPane));
+    assert.match(extPaneHtml, /data-testid="files-external-readonly-banner"/);
+    assert.match(extPaneHtml, /跨工作区文件（只读）/);
+    assert.match(extPaneHtml, /C:\/other\/solver\.h/);
+    assert.match(extPaneHtml, /在文件夹中显示/);
+    assert.match(extPaneHtml, /使用系统默认程序打开/);
+
+    useDesktopStore.getState().setEditorDraft("src/solver.h", "mutated");
+    const saved = await useDesktopStore.getState().saveFileEditor("src/solver.h");
+    assert.equal(saved, false);
+    assert.equal(fsWriteCalls, 0);
+
+    // 3. 打开未授权路径：清洗 IPC 错误包装，分类为 unauthorized，渲染授权按钮
+    await useDesktopStore.getState().openFileEditor("/etc/passwd", { absPath: "/etc/passwd" });
+    const state = useDesktopStore.getState();
+    assert.equal(state.editorLoadErrorKind, "unauthorized");
+    assert.doesNotMatch(state.editorLoadError ?? "", /Error invoking remote method/);
+    assert.doesNotMatch(state.editorLoadError ?? "", /EXTERNAL_PATH_UNAUTHORIZED/);
+
+    const errPaneHtml = renderToStaticMarkup(React.createElement(FilesEditorPane));
+    assert.match(errPaneHtml, /data-testid="files-authorize-folder-btn"/);
+    assert.match(errPaneHtml, /授权所在目录并打开/);
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});

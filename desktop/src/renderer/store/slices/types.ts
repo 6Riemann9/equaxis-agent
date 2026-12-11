@@ -276,10 +276,12 @@ export interface WorkspaceSlice {
   previewFileLoading: boolean;
 
   activeEditorPath: string | null;
+  activeEditorAbsPath: string | null;
   editorDrafts: Record<string, string>;
   editorDirty: Record<string, boolean>;
   editorSaving: boolean;
   editorLoadError: string | null;
+  editorLoadErrorKind: "not_found" | "unauthorized" | "generic" | null;
 
   previewState: PreviewServerState | null;
   /** 从会话流展开到 Preview 窗格的 MCP App（ui://）沙箱资源 */
