@@ -338,6 +338,7 @@ export function createManagedSessionRegistry({
   const stopManagedSessionEntry = async (entry, { forget = true } = {}) => {
     if (!entry) return false;
     entry.stopping = true;
+    syncSessionPendingApprovals(entry, storage, token);
     entry.unsubscribeEvent?.();
     entry.unsubscribeExit?.();
     const candidatePid = entry.pid ?? extractBackendPid(entry.backend);
@@ -372,7 +373,18 @@ export function createManagedSessionRegistry({
     entry.pid = null;
     entry.isRunning = false;
     entry.status = "stopped";
-    entry.pendingApprovals.clear();
+    for (const [aid] of entry.pendingApprovals.entries()) {
+      entry.pendingApprovals.delete(aid);
+      const resRec = eventBuffer.push({
+        sessionId: entry.sessionId,
+        type: "approval_resolved",
+        id: aid,
+        decision: "deny",
+        outcome: "cancelled",
+        reason: "Managed session stopped"
+      });
+      entry.lastCursor = resRec.cursor;
+    }
 
     if (forget) {
       managedSessions.delete(entry.sessionId);
@@ -538,6 +550,7 @@ export function createManagedSessionRegistry({
           ? rawParams.thinkingLevel.trim()
           : undefined;
 
+      const startCursor = eventBuffer.getLatestCursor();
       const entry = {
         sessionId,
         cwd: requestedCwd,
@@ -556,7 +569,7 @@ export function createManagedSessionRegistry({
         isRunning: false,
         detached: false,
         stopping: false,
-        lastCursor: 0,
+        lastCursor: startCursor,
         pid: null,
         error: null,
         pendingApprovals: new Map(),
@@ -649,6 +662,7 @@ export function createManagedSessionRegistry({
         reused: false,
         created: true,
         session: summarizeManagedSession(entry),
+        startCursor,
         latestCursor: eventBuffer.getLatestCursor()
       };
     };

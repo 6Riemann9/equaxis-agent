@@ -396,14 +396,20 @@ export function createHubDaemonManager(options = {}) {
     return await lifecycle.requestControl("GET", `/approvals${suffix}`);
   }
 
-  async function resolveApproval({ approvalId, decision, sessionId } = {}) {
+  async function resolveApproval({ approvalId, decision, sessionId, responseValue } = {}) {
     if (ownedServer) {
-      return await ownedServer.resolveManagedApproval({ approvalId, decision, sessionId });
+      return await ownedServer.resolveManagedApproval({
+        approvalId,
+        decision,
+        sessionId,
+        ...(responseValue !== undefined ? { responseValue } : {})
+      });
     }
     return await lifecycle.requestControl("POST", "/approvals/resolve", {
       approvalId,
       decision,
-      ...(sessionId ? { sessionId } : {})
+      ...(sessionId ? { sessionId } : {}),
+      ...(responseValue !== undefined ? { responseValue } : {})
     });
   }
 

@@ -354,6 +354,7 @@ export interface HubEnsureSessionResult {
   reused: boolean;
   created: boolean;
   session: HubSessionSummary;
+  startCursor?: number;
   latestCursor: number;
 }
 

@@ -799,3 +799,143 @@ test("HubDaemonClient 自动识别陈旧不兼容 Hub（空闲热重启升级，
   assert.notEqual(upgradedStatus.port, stalePort);
   assert.equal(upgradedStatus.supportedPermissionModes?.includes("zen"), true);
 });
+
+test("HubDaemonBackend does not resurrect stopped ask_user across restart and clears stale 404 / vanished snapshot approvals", async (t) => {
+  const dir = createTempDir(t, "equaxis-hub-ask-zombie-");
+  const stateDir = path.join(dir, "hub-state");
+  const workDir = path.join(dir, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const backends = new Map();
+  const daemon = createHubDaemonManager({
+    stateDir,
+    port: 0,
+    sessionBackendFactory: (ctx) => {
+      const listeners = new Set();
+      const pendingApprovals = new Map();
+      let alive = false;
+      const emit = (ev) => {
+        for (const cb of [...listeners]) cb({ sessionId: ctx.sessionId, ...ev });
+      };
+      const api = {
+        async start() { alive = true; },
+        async stop() { alive = false; },
+        isAlive: () => alive,
+        onEvent: (cb) => { listeners.add(cb); return () => listeners.delete(cb); },
+        onExit: () => () => {},
+        async prompt() {
+          const aid = `ask-${ctx.sessionId}-1`;
+          const approval = {
+            id: aid,
+            toolName: "ask_user",
+            summary: "Pick an option?",
+            risk: "low",
+            createdAt: new Date().toISOString(),
+            status: "pending",
+            interactionKind: "ask_user",
+            dialogMethod: "select",
+            options: ["Option A", "Option B"]
+          };
+          pendingApprovals.set(aid, approval);
+          emit({ type: "status", isRunning: true });
+          emit({ type: "approval_requested", approval });
+          return { disposition: "started" };
+        },
+        getPendingApprovals: () => [...pendingApprovals.values()],
+        resolveApprovalDialog: (approvalId, decision) => {
+          if (!pendingApprovals.has(approvalId)) return false;
+          pendingApprovals.delete(approvalId);
+          emit({ type: "approval_resolved", id: approvalId, decision });
+          return true;
+        },
+        emitAskUser(id) {
+          const approval = {
+            id,
+            toolName: "ask_user",
+            summary: "Question?",
+            risk: "low",
+            createdAt: new Date().toISOString(),
+            status: "pending",
+            interactionKind: "ask_user",
+            dialogMethod: "select",
+            options: ["Yes", "No"]
+          };
+          pendingApprovals.set(id, approval);
+          emit({ type: "approval_requested", approval });
+        }
+      };
+      backends.set(`${ctx.sessionId}:${ctx.permissionMode}`, api);
+      return api;
+    }
+  });
+  const started = await daemon.startDetached({ inProcess: true });
+  t.after(async () => {
+    await daemon.stop().catch(() => null);
+  });
+
+  const client = new HubDaemonClient({
+    repoRoot,
+    stateDir,
+    port: started.port,
+    token: daemon.readToken()
+  });
+
+  // (a) 停掉带挂起 ask_user 的旧会话后重启同 sessionId：新 backend 不得复活僵尸 ask_user
+  const backend1 = new HubDaemonBackend({ client, pollIntervalMs: 60_000 });
+  t.after(async () => { await backend1.stop({ terminateRemote: false }).catch(() => {}); });
+  await backend1.start({ sessionId: "sess-ask-restart", cwd: workDir, permissionMode: "default" });
+  await backend1.prompt({ message: "ask something" });
+  await backend1.pollOnce();
+  assert.equal(backend1.getPendingApprovals().length, 1);
+
+  await daemon.stopSession("sess-ask-restart");
+  await backend1.stop({ terminateRemote: false }).catch(() => {});
+
+  const backend2 = new HubDaemonBackend({ client, pollIntervalMs: 60_000 });
+  const events2 = [];
+  backend2.onEvent((ev) => events2.push(ev));
+  t.after(async () => { await backend2.stop({ terminateRemote: false }).catch(() => {}); });
+  await backend2.start({ sessionId: "sess-ask-restart", cwd: workDir, permissionMode: "zen" });
+  await backend2.pollOnce();
+  assert.equal(backend2.getPendingApprovals().length, 0);
+  assert.equal(events2.some((e) => e.type === "approval_requested"), false);
+
+  // (b) Hub 返回 404 时，resolveApprovalRemote 必须同步清理本地僵尸并广播 approval_resolved
+  const backend3 = new HubDaemonBackend({ client, pollIntervalMs: 60_000 });
+  const events3 = [];
+  backend3.onEvent((ev) => events3.push(ev));
+  t.after(async () => { await backend3.stop({ terminateRemote: false }).catch(() => {}); });
+  await backend3.start({ sessionId: "sess-stale-404", cwd: workDir, permissionMode: "default" });
+  backends.get("sess-stale-404:default").emitAskUser("ask-stale-404");
+  await backend3.pollOnce();
+  assert.equal(backend3.getPendingApprovals().length, 1);
+
+  await daemon.stopSession("sess-stale-404");
+  const resolved404 = await backend3.resolveApprovalRemote("ask-stale-404", "deny");
+  assert.equal(resolved404, false);
+  assert.equal(backend3.getPendingApprovals().length, 0);
+  assert.ok(
+    events3.some((e) => e.type === "approval_resolved" && e.id === "ask-stale-404" && e.outcome === "cancelled"),
+    "404 on resolveApprovalRemote must clear stale pending approval and emit approval_resolved"
+  );
+
+  // (c) applySessionSnapshot（经 getState）发现 Hub 侧待审批已消失时，应同步触发 approval_resolved
+  const workDir2 = path.join(dir, "work2");
+  fs.mkdirSync(workDir2, { recursive: true });
+  const backend4 = new HubDaemonBackend({ client, pollIntervalMs: 60_000 });
+  const events4 = [];
+  backend4.onEvent((ev) => events4.push(ev));
+  t.after(async () => { await backend4.stop({ terminateRemote: false }).catch(() => {}); });
+  await backend4.start({ sessionId: "sess-snap-404", cwd: workDir, permissionMode: "default" });
+  backends.get("sess-snap-404:default").emitAskUser("ask-snap-404");
+  await backend4.pollOnce();
+  assert.equal(backend4.getPendingApprovals().length, 1);
+
+  await daemon.ensureSession({ sessionId: "sess-snap-404", cwd: workDir2, permissionMode: "zen" });
+  await backend4.getState();
+  assert.equal(backend4.getPendingApprovals().length, 0);
+  assert.ok(
+    events4.some((e) => e.type === "approval_resolved" && e.id === "ask-snap-404" && e.outcome === "cancelled"),
+    "applySessionSnapshot must emit approval_resolved when stale pending approval disappears on Hub"
+  );
+});
