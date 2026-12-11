@@ -572,7 +572,7 @@ export interface SwarmSlice {
   setActiveSwarmId: (swarmId: string | null) => void;
   clearSelectedWorkerDiff: () => void;
   clearSwarmError: () => void;
-  applySwarmUpdate: (overview: SwarmOverviewSnapshot) => void;
+  applySwarmUpdate: (overview: SwarmOverviewSnapshot, opts?: { autoSelect?: boolean }) => void;
   appendSwarmBoardMessage: (swarmId: string, message: SwarmBoardMessage) => void;
   loadSwarmsList: (cwdOverride?: string) => Promise<SwarmOverviewSnapshot[]>;
   loadSwarmOverview: (swarmId: string, cwdOverride?: string) => Promise<SwarmOverviewSnapshot | null>;

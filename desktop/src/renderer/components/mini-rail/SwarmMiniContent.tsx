@@ -1,5 +1,6 @@
 import React from "react";
 import { useT, type Locale } from "../../lib/i18n";
+import { resolveSessionActiveSwarm } from "../../lib/swarm-sessions";
 import { useDesktopStore } from "../../store/useDesktopStore";
 
 /**
@@ -13,15 +14,13 @@ export const SwarmMiniContent: React.FC<{
   const swarmsById = useDesktopStore((s) => s.swarmsById);
   const activeSwarmId = useDesktopStore((s) => s.activeSwarmId);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
-  const swarmList = Object.values(swarmsById).sort((a, b) =>
-    (b.updatedAt || "").localeCompare(a.updatedAt || "")
-  );
-  const swarm =
-    (activeSwarmId ? swarmsById[activeSwarmId] : null) ??
-    (activeSessionId ? swarmList.find((s) => s.sessionId === activeSessionId) ?? null : null) ??
-    swarmList.find((s) => s.workers.some((w) => w.state !== "killed")) ??
-    swarmList[0] ??
-    null;
+  const sessions = useDesktopStore((s) => s.sessions);
+  const swarm = resolveSessionActiveSwarm({
+    swarmsById,
+    activeSwarmId,
+    activeSessionId,
+    sessions
+  });
   const activeWorkers = swarm ? swarm.workers.filter((w) => w.state !== "killed") : [];
 
   return (

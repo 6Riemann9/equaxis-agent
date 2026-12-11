@@ -2,7 +2,12 @@ import React from "react";
 import { ArrowLeft, LayoutGrid } from "lucide-react";
 import type { DesktopSessionInfo, ToolExecutionCard } from "@shared/protocol";
 import { useT, type Locale } from "../../lib/i18n";
-import { resolveSwarmCwd, type ParsedSwarmWorkerSession } from "../../lib/swarm-sessions";
+import {
+  doesSwarmBelongToSession,
+  resolveSessionActiveSwarm,
+  resolveSwarmCwd,
+  type ParsedSwarmWorkerSession
+} from "../../lib/swarm-sessions";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { PixelBeeAvatar } from "./PixelBeeAvatar";
 
@@ -79,17 +84,23 @@ export const SwarmMessageActionBanner: React.FC<{
   const swarmsById = useDesktopStore((s) => s.swarmsById);
   const activeSwarmId = useDesktopStore((s) => s.activeSwarmId);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
+  const sessions = useDesktopStore((s) => s.sessions);
   const swarmId = extractSwarmIdFromTools(tools);
-  const swarmList = Object.values(swarmsById).sort((a, b) =>
-    (b.updatedAt || "").localeCompare(a.updatedAt || "")
+  const directMatch = swarmsById[swarmId] ?? null;
+  const directBelongs = Boolean(
+    directMatch &&
+      (!activeSessionId ||
+        doesSwarmBelongToSession(directMatch, activeSessionId) ||
+        (!directMatch.sessionId && swarmId !== "default"))
   );
   const overview =
-    swarmsById[swarmId] ??
-    (activeSessionId ? swarmList.find((s) => s.sessionId === activeSessionId) ?? null : null) ??
-    (activeSwarmId ? swarmsById[activeSwarmId] : null) ??
-    swarmList.find((s) => s.workers.some((w) => w.state !== "killed")) ??
-    swarmList[0] ??
-    null;
+    (directBelongs ? directMatch : null) ??
+    resolveSessionActiveSwarm({
+      swarmsById,
+      activeSwarmId,
+      activeSessionId,
+      sessions
+    });
   const liveWorkers = (overview?.workers ?? []).filter((w) => w.state !== "killed");
   const activeCount = liveWorkers.filter((w) => w.state === "working" || w.state === "waiting").length;
 
