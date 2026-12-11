@@ -23,6 +23,7 @@ export class WorkspaceAuthManager {
   private readonly coworkAuthorizedRoots = new Set<string>();
   private readonly readOnlyPreviewFiles = new Set<string>();
   private readonly readOnlyPreviewDirs = new Set<string>();
+  private readonly zenSessionIds = new Set<string>();
   private readonly projectsFile: string;
   private readonly scratchSessionsDir: string;
   private activeWorkspaceCwd: string;
@@ -433,6 +434,19 @@ export class WorkspaceAuthManager {
     if (!raw || raw.includes("\0")) return true;
     const canonical = this.resolveCanonicalOrAbs(path.resolve(raw));
     return this.isSensitiveExternalPath(canonical);
+  }
+
+  /** 更新指定会话是否处于 Zen 无限制只读预览状态 */
+  setSessionZenMode(sessionId: string, enabled: boolean): void {
+    const id = String(sessionId ?? "").trim();
+    if (!id) return;
+    if (enabled) this.zenSessionIds.add(id);
+    else this.zenSessionIds.delete(id);
+  }
+
+  /** 判断当前是否有激活中的 Zen 会话 */
+  isZenActive(): boolean {
+    return this.zenSessionIds.size > 0;
   }
 
   /** 查找覆盖目标路径的最具体已授权工作区根目录（未命中返回 null） */

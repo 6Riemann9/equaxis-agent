@@ -17,7 +17,7 @@ export const FS_RPC_METHODS = [
 /** 文件系统领域 RPC 参数与返回类型契约 */
 export interface FsRpcSchema {
   fsTree: {
-    params: { root: string; relPath?: string; depth?: number };
+    params: { root: string; relPath?: string; depth?: number; includeAll?: boolean };
     result: FileTreeNode[];
   };
   fsSearch: {

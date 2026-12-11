@@ -334,7 +334,7 @@ function trySafeFileInsideDir(
   const canonDir = workspaceAuth.resolveCanonicalOrAbs(path.resolve(dir));
   const candidateCanon = workspaceAuth.resolveCanonicalOrAbs(path.resolve(dir, relPath));
   if (!isPathWithinCanonical(canonDir, candidateCanon)) return null;
-  if (workspaceAuth.isSensitivePath(candidateCanon)) return null;
+  if (!workspaceAuth.isZenActive() && workspaceAuth.isSensitivePath(candidateCanon)) return null;
   try {
     const st = fs.statSync(candidateCanon);
     if (st.isFile()) {
@@ -476,7 +476,10 @@ export async function readWorkspaceOrExternalFile(
     if (explicitAbs.includes("\0")) throw new Error("EXTERNAL_PATH_UNAUTHORIZED: NUL byte rejected");
     let canonical = workspaceAuth.resolveCanonicalOrAbs(path.resolve(explicitAbs));
     const matchedAuthRoot = workspaceAuth.findMatchingAuthorizedRoot(canonical);
-    const allowed = Boolean(matchedAuthRoot) || workspaceAuth.isReadOnlyPreviewPath(canonical);
+    const allowed =
+      workspaceAuth.isZenActive() ||
+      Boolean(matchedAuthRoot) ||
+      workspaceAuth.isReadOnlyPreviewPath(canonical);
     if (!allowed) {
       throw new Error(`EXTERNAL_PATH_UNAUTHORIZED: ${explicitAbs}`);
     }
@@ -584,4 +587,142 @@ export async function readWorkspaceOrExternalFile(
     false,
     params.maxBytes
   );
+}
+
+const TREE_HEAVY_LAZY_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "target",
+  ".fetchcontent-cache",
+  "build",
+  "dist",
+  "__pycache__",
+  ".venv",
+  "venv"
+]);
+const TREE_MAX_ENTRIES_PER_DIR = 400;
+const TREE_MAX_TOTAL_NODES = 1500;
+
+function isTreeEntryDirectory(fullPath: string, entry: fs.Dirent): boolean {
+  if (entry.isDirectory()) return true;
+  if (!entry.isSymbolicLink()) return false;
+  try {
+    return fs.statSync(fullPath).isDirectory();
+  } catch {
+    // catch-ok: 损坏符号链接按非目录处理
+    return false;
+  }
+}
+
+/**
+ * 读取工作区或跨工作区文件树：
+ * - 普通模式下默认复用 Rust 原生树（尊重 `.gitignore` 并过滤重型目录）；
+ * - 开启 `includeAll`、浏览只读外部目录或启用 Zen 模式时，全量枚举目录（含隐藏文件与被忽略目录，重型目录懒加载展开）。
+ */
+export async function readWorkspaceOrExternalTree(
+  workspaceAuth: WorkspaceAuthManager,
+  nativeClient: NativeClient,
+  params: { root: string; relPath?: string; depth?: number; includeAll?: boolean }
+): Promise<P.FileTreeNode[]> {
+  const rootRaw = String(params.root ?? "").trim();
+  if (!rootRaw || rootRaw.includes("\0")) {
+    throw new Error("Missing or invalid workspace root");
+  }
+  const relArgRaw = typeof params.relPath === "string" ? params.relPath.trim() : "";
+  if (relArgRaw.includes("\0")) {
+    throw new Error("Invalid tree relPath: NUL byte rejected");
+  }
+
+  const isZen = workspaceAuth.isZenActive();
+  const isAuthWs = workspaceAuth.isAuthorizedPath(rootRaw);
+  const isReadOnlyDir = workspaceAuth.isReadOnlyPreviewPath(rootRaw);
+  if (!isZen && !isAuthWs && !isReadOnlyDir) {
+    workspaceAuth.assertAuthorizedWorkspace(rootRaw, "root");
+  }
+
+  if (!params.includeAll && isAuthWs) {
+    const authRoot = workspaceAuth.assertAuthorizedWorkspace(rootRaw, "root");
+    return await nativeClient.fsTree({
+      root: authRoot,
+      relPath: relArgRaw || undefined,
+      depth: params.depth
+    });
+  }
+
+  const rootResolved = path.resolve(rootRaw);
+  const rootCanon = workspaceAuth.resolveCanonicalOrAbs(rootResolved);
+  const cleanRel = relArgRaw.replace(/\\/g, "/").replace(/^\/+/, "");
+  const baseDir = cleanRel ? path.resolve(rootResolved, cleanRel) : rootResolved;
+  const baseCanon = workspaceAuth.resolveCanonicalOrAbs(baseDir);
+  if (cleanRel && !isPathWithinCanonical(rootCanon, baseCanon)) {
+    throw new Error(`EXTERNAL_PATH_UNAUTHORIZED: ${relArgRaw}`);
+  }
+  let baseStat: fs.Stats;
+  try {
+    baseStat = fs.statSync(baseCanon);
+  } catch {
+    // catch-ok: 目标目录不存在时给出明确错误
+    throw new Error(`FILE_NOT_FOUND: ${baseDir}`);
+  }
+  if (!baseStat.isDirectory()) {
+    throw new Error(`FILE_NOT_FOUND: ${baseDir}`);
+  }
+
+  const maxDepth = Math.max(1, Math.min(Number(params.depth) || 3, 6));
+  const visitedCanons = new Set<string>();
+  let totalNodes = 0;
+
+  const walkDir = (dirPath: string, prefixRel: string, depth: number): P.FileTreeNode[] => {
+    if (totalNodes >= TREE_MAX_TOTAL_NODES) return [];
+    const canon = workspaceAuth.resolveCanonicalOrAbs(dirPath);
+    const canonKey = process.platform === "win32" ? canon.toLowerCase() : canon;
+    if (visitedCanons.has(canonKey)) return [];
+    visitedCanons.add(canonKey);
+
+    let dirents: fs.Dirent[];
+    try {
+      dirents = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      // catch-ok: 无权访问的系统目录或隐藏系统卷静默跳过
+      return [];
+    }
+
+    const mapped: Array<{ entry: fs.Dirent; isDir: boolean; fullPath: string }> = [];
+    for (const entry of dirents) {
+      const fullPath = path.join(dirPath, entry.name);
+      const isDir = isTreeEntryDirectory(fullPath, entry);
+      mapped.push({ entry, isDir, fullPath });
+    }
+    mapped.sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      return a.entry.name.localeCompare(b.entry.name, undefined, { sensitivity: "base" });
+    });
+
+    const nodes: P.FileTreeNode[] = [];
+    const limit = Math.min(mapped.length, TREE_MAX_ENTRIES_PER_DIR);
+    for (let i = 0; i < limit; i += 1) {
+      if (totalNodes >= TREE_MAX_TOTAL_NODES) break;
+      const { entry, isDir, fullPath } = mapped[i];
+      const nodeRel = prefixRel ? `${prefixRel}/${entry.name}` : entry.name;
+      totalNodes += 1;
+
+      if (!isDir) {
+        nodes.push({ name: entry.name, relPath: nodeRel, kind: "file" });
+        continue;
+      }
+
+      const lower = entry.name.toLowerCase();
+      const isHeavyLazy = TREE_HEAVY_LAZY_DIRS.has(lower);
+      const shouldDescend = depth + 1 < maxDepth && !isHeavyLazy && totalNodes < TREE_MAX_TOTAL_NODES;
+      nodes.push({
+        name: entry.name,
+        relPath: nodeRel,
+        kind: "dir",
+        ...(shouldDescend ? { children: walkDir(fullPath, nodeRel, depth + 1) } : {})
+      });
+    }
+    return nodes;
+  };
+
+  return walkDir(baseDir, cleanRel, 0);
 }
