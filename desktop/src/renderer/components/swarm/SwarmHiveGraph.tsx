@@ -33,7 +33,12 @@ function buildHexPolygonPoints(cx: number, cy: number, r: number): string {
   return pts.join(" ");
 }
 
-function deriveClusterKey(worker: SwarmWorkerCard, overview: SwarmOverviewSnapshot, t: TranslatorFn): string {
+function deriveClusterKey(
+  worker: SwarmWorkerCard,
+  overview: SwarmOverviewSnapshot,
+  visibleWorkerCount: number,
+  t: TranslatorFn
+): string {
   const planThread = overview.plan?.threads?.find(
     (th) => th.owner && th.owner.toLowerCase() === worker.name.toLowerCase()
   );
@@ -41,7 +46,7 @@ function deriveClusterKey(worker: SwarmWorkerCard, overview: SwarmOverviewSnapsh
 
   const stripped = worker.name.replace(/-\d+$/, "");
   if (stripped && stripped !== worker.name) return stripped;
-  return overview.workers.length <= 3 ? worker.name : t("ccs.swarm.otherCluster");
+  return visibleWorkerCount <= 3 ? worker.name : t("ccs.swarm.otherCluster");
 }
 
 function formatDurationLabel(board: readonly SwarmBoardMessage[], createdAt?: string): string {
@@ -71,6 +76,10 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
 }) => {
   const t = useT(locale);
   const [mode, setMode] = useState<GraphMode>("hive");
+  const visibleWorkers = useMemo(
+    () => overview.workers.filter((w) => w.state !== "killed"),
+    [overview.workers]
+  );
   const sortedMessages = useMemo(
     () => [...(overview.board ?? [])].sort((a, b) => a.seq - b.seq),
     [overview.board]
@@ -115,8 +124,8 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
   // 构建蜂巢分组
   const { clusters, coordPos, overflowClusters } = useMemo(() => {
     const grouped = new Map<string, SwarmWorkerCard[]>();
-    for (const w of overview.workers) {
-      const key = deriveClusterKey(w, overview, t);
+    for (const w of visibleWorkers) {
+      const key = deriveClusterKey(w, overview, visibleWorkers.length, t);
       const bucket = grouped.get(key) ?? [];
       bucket.push(w);
       grouped.set(key, bucket);
@@ -127,7 +136,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
       const otherTitle = t("ccs.swarm.otherCluster");
       const mergedOther = grouped.get(otherTitle) ?? [];
       for (const [k, list] of [...grouped.entries()]) {
-        if (k !== otherTitle && list.length === 1 && overview.workers.length >= 4) {
+        if (k !== otherTitle && list.length === 1 && visibleWorkers.length >= 4) {
           mergedOther.push(list[0]);
           grouped.delete(k);
         }
@@ -174,11 +183,11 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
     });
 
     return { clusters: built, coordPos: coord, overflowClusters: overflowCount };
-  }, [overview, t]);
+  }, [overview, t, visibleWorkers]);
 
   // 提及图节点坐标映射
   const mentionNodes = useMemo(() => {
-    const workers = overview.workers;
+    const workers = visibleWorkers;
     const nodePos = new Map<string, { x: number; y: number }>();
     nodePos.set("coordinator", { x: 320, y: 200 });
     workers.forEach((w, idx) => {
@@ -189,7 +198,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
       });
     });
     return nodePos;
-  }, [overview.workers]);
+  }, [visibleWorkers]);
 
   // 当前活跃消息通讯边
   const activeEdges = useMemo(() => {
@@ -197,7 +206,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
     const sender = activeMsg.agent.toLowerCase();
     const targets = activeMsg.mentions && activeMsg.mentions.length > 0 ? activeMsg.mentions : [];
     const resolvedTargets = targets.includes("all")
-      ? overview.workers.map((w) => w.name.toLowerCase())
+      ? visibleWorkers.map((w) => w.name.toLowerCase())
       : targets.map((tgt) => tgt.toLowerCase());
 
     const resolveCoordInHive = (agentName: string): { x: number; y: number } | null => {
@@ -221,10 +230,10 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
       }
     }
     return lines;
-  }, [activeMsg, clusters, coordPos, mentionNodes, mode, overview.workers]);
+  }, [activeMsg, clusters, coordPos, mentionNodes, mode, visibleWorkers]);
 
-  const totalDoneWorkers = overview.workers.filter(
-    (w) => w.state === "killed" || w.state === "stopped"
+  const totalDoneWorkers = visibleWorkers.filter(
+    (w) => w.state === "stopped"
   ).length;
   const durationLabel = formatDurationLabel(sortedMessages, overview.createdAt);
 
@@ -413,7 +422,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
             </>
           ) : (
             <>
-              {overview.workers.map((w) => {
+              {visibleWorkers.map((w) => {
                 const pt = mentionNodes.get(w.name.toLowerCase());
                 if (!pt) return null;
                 return (
@@ -465,7 +474,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                   Coordinator
                 </span>
                 <span className="font-mono text-[9.5px] leading-tight text-[var(--text-muted)]">
-                  {t("ccs.swarm.workersDone", { done: totalDoneWorkers, total: overview.workers.length })}
+                  {t("ccs.swarm.workersDone", { done: totalDoneWorkers, total: visibleWorkers.length })}
                 </span>
               </div>
 
@@ -541,7 +550,7 @@ export const SwarmHiveGraph: React.FC<SwarmHiveGraphProps> = ({
                 </span>
               </div>
 
-              {overview.workers.map((w) => {
+              {visibleWorkers.map((w) => {
                 const pt = mentionNodes.get(w.name.toLowerCase());
                 if (!pt) return null;
                 return (

@@ -19,8 +19,9 @@ export const SwarmOverviewHeader: React.FC<{
   onRefresh: () => void;
 }> = ({ activeSwarm, swarmList, viewTab, locale, swarmLoading, onSelectSwarm, onChangeTab, onRefresh }) => {
   const t = useT(locale);
-  const workingCount = activeSwarm.workers.filter((w) => w.state === "working").length;
-  const totalCount = activeSwarm.workers.length;
+  const visibleWorkers = activeSwarm.workers.filter((w) => w.state !== "killed");
+  const workingCount = visibleWorkers.filter((w) => w.state === "working").length;
+  const totalCount = visibleWorkers.length;
   const boardCount = activeSwarm.board?.length ?? 0;
   const computedCost =
     activeSwarm.totalCostUsd ?? activeSwarm.workers.reduce((acc, w) => acc + (w.totalCostUsd ?? 0), 0);

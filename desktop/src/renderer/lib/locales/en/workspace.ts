@@ -155,6 +155,8 @@ export const enWorkspace = {
   "swarmRoster.dirtyBlockedKill": "Dirty worktree blocked kill",
   "swarmRoster.inspect": "Inspect",
   "swarmRoster.forceKill": "Force Kill",
+  "swarmRoster.showKilledHistory": "Show terminated history ({count})",
+  "swarmRoster.hideKilledHistory": "Hide terminated history ({count})",
 
   // CheckpointRestoreDialog
   "checkpoint.expandMore": "+{count} more (show all)",
