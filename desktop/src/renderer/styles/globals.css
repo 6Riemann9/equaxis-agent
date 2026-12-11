@@ -44,9 +44,11 @@ html[data-brand="obsidian"] {
   --border-focus: rgba(125, 207, 182, 0.56);
   --specular-top: inset 0 1px 0 0 rgba(255, 250, 240, 0.075);
 
-  --text-primary: #ECE9E2;
-  --text-secondary: #B1B8C7;
-  --text-muted: #949CB0;
+  --text-primary: #F4F2EC;
+  --text-prose: #DEDCD5;
+  --text-strong: #FFFFFF;
+  --text-secondary: #CBD2DF;
+  --text-muted: #A3ACC0;
 
   --accent-primary: #7DCFB6;
   --accent-hover: #96DBC6;
@@ -98,7 +100,7 @@ html[data-brand="obsidian"] {
   --font-ui: "Recursive Variable", "LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-response: "Recursive Variable", "LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-code: "Maple Mono", "Maple Mono NF CN", "LXGW WenKai Screen", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --font-transcript-size: 14.5px;
+  --font-transcript-size: 15px;
   --font-code-size: 13px;
 }
 
@@ -123,6 +125,8 @@ html.light[data-brand="celadon"] {
   --specular-top: inset 0 1px 0 0 rgba(255, 255, 255, 0.92);
 
   --text-primary: #16222E;
+  --text-prose: #1E2D3B;
+  --text-strong: #0B1520;
   --text-secondary: #4C6073;
   --text-muted: #526577;
 
@@ -185,6 +189,8 @@ html.light[data-brand="atelier"] {
   --specular-top: inset 0 1px 0 0 rgba(255, 255, 255, 0.85);
 
   --text-primary: #1B1916;
+  --text-prose: #26221E;
+  --text-strong: #0F0D0B;
   --text-secondary: #5E574D;
   --text-muted: #675F55;
 
@@ -298,6 +304,7 @@ html.light[data-accent="amber"] {
     font-family: var(--font-ui);
     font-feature-settings: "kern" 1, "liga" 1;
     font-variation-settings: "CASL" 0.22, "CRSV" 0.25;
+    font-synthesis-weight: none;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     transition: background-color 220ms ease, color 180ms ease;
@@ -661,7 +668,7 @@ kbd,
   line-height: 1.78;
   letter-spacing: 0.01em;
   font-variation-settings: "CASL" 0.36, "CRSV" 0.5;
-  color: var(--text-primary);
+  color: var(--text-prose, var(--text-primary));
   word-break: break-word;
 }
 
@@ -684,12 +691,19 @@ kbd,
   margin: 1.15em 0 0.5em;
   font-weight: 600;
   letter-spacing: -0.012em;
-  color: var(--text-primary);
+  color: var(--text-strong, var(--text-primary));
 }
 
-.equaxis-markdown h1 { font-size: 1.25em; }
-.equaxis-markdown h2 { font-size: 1.12em; }
-.equaxis-markdown h3 { font-size: 1.02em; }
+.equaxis-markdown strong,
+.equaxis-markdown b {
+  font-weight: 600;
+  letter-spacing: 0.015em;
+  color: var(--text-strong, var(--text-primary));
+}
+
+.equaxis-markdown h1 { font-size: 1.3em; }
+.equaxis-markdown h2 { font-size: 1.15em; }
+.equaxis-markdown h3 { font-size: 1.04em; }
 
 .equaxis-markdown ul,
 .equaxis-markdown ol {
@@ -727,7 +741,7 @@ kbd,
   width: 100%;
   border-collapse: collapse;
   margin: 0.7em 0;
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 .equaxis-markdown th,
@@ -740,6 +754,7 @@ kbd,
 .equaxis-markdown th {
   background: var(--bg-chrome);
   font-weight: 600;
+  color: var(--text-strong, var(--text-primary));
 }
 
 .equaxis-markdown hr {

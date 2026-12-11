@@ -422,7 +422,7 @@ export const SessionSidebar: React.FC = () => {
           if (!isEditing) selectThis(e.ctrlKey || e.metaKey);
         }}
         onKeyDown={(e) => { if (!isEditing && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); selectThis(e.ctrlKey || e.metaKey); } }}
-        className={`group relative z-10 flex h-8 touch-none cursor-pointer items-center justify-between gap-1.5 rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${isExiting ? "pointer-events-none opacity-55" : isBeingDragged ? "opacity-35" : ""} ${rowStateClass}`}
+        className={`group relative z-10 flex h-8 touch-none cursor-pointer items-center justify-between gap-1.5 rounded-md px-2.5 text-[13.5px] transition-all active:scale-[0.985] ${isExiting ? "pointer-events-none opacity-55" : isBeingDragged ? "opacity-35" : ""} ${rowStateClass}`}
       >
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {session.isRunning && <span title={t("sessionRunning")} className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--accent-primary)]" />}
@@ -436,7 +436,7 @@ export const SessionSidebar: React.FC = () => {
             {isExiting && <span className="mr-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">{t("sx.sidebar.deleting")}</span>}
             {isSplit && <SplitSquareHorizontal className="h-3 w-3 text-[var(--status-warn)]" />}
             {ageLabel && !hasRowMenuOpen && (
-              <span title={session.updatedAt} className="tabular-nums shrink-0 px-0.5 text-[10.5px] text-[var(--text-muted)] group-hover:hidden group-focus-within:hidden">
+              <span title={session.updatedAt} className="tabular-nums shrink-0 px-0.5 text-[11px] text-[var(--text-muted)] group-hover:hidden group-focus-within:hidden">
                 {ageLabel}
               </span>
             )}
@@ -499,7 +499,7 @@ export const SessionSidebar: React.FC = () => {
       {/* 顶部主操作区：新建会话、新建/打开项目及功能导航 */}
       <div className="space-y-1 border-b border-[var(--border-subtle)] p-2.5">
         <div className="flex items-center gap-1.5">
-          <button type="button" data-testid="sidebar-new-session-btn" onClick={() => void handleNewSession()} disabled={creating} className="flex h-8 min-w-0 flex-1 items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[12.5px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] active:scale-[0.985] disabled:opacity-60">
+          <button type="button" data-testid="sidebar-new-session-btn" onClick={() => void handleNewSession()} disabled={creating} className="flex h-8 min-w-0 flex-1 items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2.5 text-[13px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] active:scale-[0.985] disabled:opacity-60">
             <span className="flex items-center gap-2 truncate">
               <span className="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)]"><Plus className="h-3 w-3 stroke-[2.25]" /></span>
               <span className="truncate">{t("newSession")}</span>
@@ -525,7 +525,7 @@ export const SessionSidebar: React.FC = () => {
           ].map(({ id, labelKey, icon: Icon, count, warn }) => {
             const active = sidebarView === id;
             return (
-              <button key={id} type="button" onClick={() => useDesktopStore.getState().setSidebarView(active ? "sessions" : id)} className={`flex h-8 w-full items-center justify-between rounded-md px-2.5 text-[12.5px] transition-all active:scale-[0.985] ${active ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}>
+              <button key={id} type="button" onClick={() => useDesktopStore.getState().setSidebarView(active ? "sessions" : id)} className={`flex h-8 w-full items-center justify-between rounded-md px-2.5 text-[13px] transition-all active:scale-[0.985] ${active ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}>
                 <span className="flex items-center gap-2">
                   <Icon className={`h-3.5 w-3.5 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`} />
                   <span>{t(labelKey)}</span>
@@ -570,11 +570,11 @@ export const SessionSidebar: React.FC = () => {
       {/* 「项目与会话」统一标题栏 */}
       <div data-testid="sidebar-projects-header" aria-label={t("sx.sidebar.projectsHeaderAria")} className="flex items-center justify-between gap-1 border-b border-[var(--border-subtle)]/70 px-2.5 py-1.5">
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-[11px] font-semibold tracking-wide text-[var(--text-muted)]">
+          <span className="truncate text-[12px] font-semibold tracking-wide text-[var(--text-muted)]">
             {resolveSidebarHeaderLabel({ isChatMode, sessionGroupBy: effectiveGroupBy, recentTotalCount, projectGroupCount, groupCount: projectGroups.length, t })}
           </span>
           {effectiveGroupBy !== "recent" && collapsibleGroupKeys.length > 0 && (
-            <button type="button" data-testid="sidebar-collapse-all-btn" onClick={handleToggleCollapseAll} title={allCollapsed ? t("sx.sidebar.expandAllTitle") : t("sx.sidebar.collapseAllTitle")} className="flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[10.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+            <button type="button" data-testid="sidebar-collapse-all-btn" onClick={handleToggleCollapseAll} title={allCollapsed ? t("sx.sidebar.expandAllTitle") : t("sx.sidebar.collapseAllTitle")} className="flex h-5 shrink-0 items-center gap-0.5 rounded px-1 text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
               {allCollapsed ? <ChevronsUpDown className="h-3 w-3" /> : <ChevronsDownUp className="h-3 w-3" />}
               <span>{allCollapsed ? t("sx.sidebar.expandAllBtn") : t("sx.sidebar.collapseAllBtn")}</span>
             </button>
@@ -646,7 +646,7 @@ export const SessionSidebar: React.FC = () => {
                           e.preventDefault();
                           setActiveMenu({ kind: "project", group, ...clampPopoverPosition(toPointRect(e.clientX, e.clientY), 212, 260, false) });
                         }}
-                        className={`group/proj relative z-10 flex h-7 items-center justify-between gap-1 rounded-md px-1.5 text-[12px] transition-colors ${isProjectDropActive ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/50" : group.isActiveProject ? "bg-[var(--bg-hover)]/65 text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/50 hover:text-[var(--text-primary)]"}`}
+                        className={`group/proj relative z-10 flex h-7 items-center justify-between gap-1 rounded-md px-1.5 text-[13px] transition-colors ${isProjectDropActive ? "bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/50" : group.isActiveProject ? "bg-[var(--bg-hover)]/65 text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/50 hover:text-[var(--text-primary)]"}`}
                       >
                         <div className="flex min-w-0 flex-1 items-center gap-1">
                           <button type="button" onClick={() => toggleGroupCollapsed(group.key)} aria-label={isCollapsed ? t("sx.sidebar.expandGroupAria") : t("sx.sidebar.collapseGroupAria")} className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]">
