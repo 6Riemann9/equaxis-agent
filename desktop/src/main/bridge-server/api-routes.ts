@@ -127,9 +127,10 @@ export async function handleBridgeApiRequest(ctx: BridgeApiRequestContext): Prom
 
   if (req.method === "GET" && pathname === "/api/fs/read") {
     const relPath = reqUrl.searchParams.get("relPath") ?? "";
+    const absPath = reqUrl.searchParams.get("absPath") || undefined;
     const maxBytesRaw = reqUrl.searchParams.get("maxBytes");
     const maxBytes = maxBytesRaw ? Number(maxBytesRaw) : undefined;
-    sendJson(res, 200, await runtime.fsRead({ root: rootParam, relPath, maxBytes }));
+    sendJson(res, 200, await runtime.fsRead({ root: rootParam, relPath, ...(absPath ? { absPath } : {}), maxBytes }));
     return true;
   }
 

@@ -24,7 +24,7 @@ export interface FsRpcSchema {
     result: FileSearchResult;
   };
   fsRead: {
-    params: { root: string; relPath: string; maxBytes?: number };
+    params: { root: string; relPath: string; absPath?: string; maxBytes?: number };
     result: FileReadResult;
   };
   fsWrite: {

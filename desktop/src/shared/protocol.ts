@@ -88,7 +88,7 @@ export interface EquaxisDesktopApi extends DesktopRpcApi {
   windowSetScope?(params: WindowSetScopeInput): Promise<ManagedWindowSummary | null>;
   windowList?(): Promise<ManagedWindowSummary[]>;
   openExternal?(url: string): Promise<void>;
-  openPath?(targetPath: string): Promise<void>;
+  openPath?(targetPath: string, options?: { mode?: "reveal" | "open" }): Promise<void>;
   getPathForFile?(file: File): string | null;
   systemFlashAttention?(): Promise<void>;
   registerMcpSandboxDoc?(html: string): Promise<string>;

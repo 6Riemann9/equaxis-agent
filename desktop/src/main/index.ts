@@ -102,7 +102,8 @@ const DESKTOP_CSP = [
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self' data:",
-  `frame-src ${MCP_SANDBOX_SCHEME}: http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*`,
+  `frame-src ${MCP_SANDBOX_SCHEME}: blob: http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*`,
+  "media-src 'self' data: blob:",
   // 允许渲染层直接请求同源与本地 loopback TTS / HTTPS 远端端点，阻止非本机明文 HTTP 与未授权协议
   "connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* https:",
   "object-src 'none'",
@@ -254,7 +255,7 @@ export function registerIpcHandlers(runtime: DesktopRuntime, windowProvider: Ipc
     if (parsed.username || parsed.password) throw new Error("Blocked external URL with embedded credentials");
     await shell.openExternal(parsed.toString());
   });
-  handleTrusted("equaxis:openPath", async (_event, rawTargetPath: string) => {
+  handleTrusted("equaxis:openPath", async (_event, rawTargetPath: string, options?: { mode?: "reveal" | "open" }) => {
     const raw = typeof rawTargetPath === "string" ? rawTargetPath.trim() : "";
     if (!raw || raw.includes("\0")) throw new Error("Target path is required");
     const target = path.resolve(raw);
@@ -264,12 +265,21 @@ export function registerIpcHandlers(runtime: DesktopRuntime, windowProvider: Ipc
     const realTarget = resolveCanonicalNearestPath(target);
     const realRoots = allowedRoots.map((r) => resolveCanonicalNearestPath(r));
     // 先校验 canonical 边界再检测文件存在性，避免越界路径信息探测及 symlink/macOS /var 误拦截
-    if (!realRoots.some((realRoot) => isPathWithinRoot(realRoot, realTarget))) {
+    if (!realRoots.some((realRoot) => isPathWithinRoot(realRoot, realTarget)) && !runtime.isAuthorizedReadPath(realTarget)) {
       throw new Error(`Refusing to open path outside authorized Equaxis directories: ${raw}`);
     }
     if (!fs.existsSync(realTarget)) throw new Error(`Target path does not exist: ${raw}`);
-    if (fs.statSync(realTarget).isFile()) shell.showItemInFolder(realTarget);
-    else { const openErr = await shell.openPath(realTarget); if (openErr) throw new Error(openErr); }
+    if (fs.statSync(realTarget).isFile()) {
+      if (options?.mode === "open") {
+        const openErr = await shell.openPath(realTarget);
+        if (openErr) throw new Error(openErr);
+      } else {
+        shell.showItemInFolder(realTarget);
+      }
+    } else {
+      const openErr = await shell.openPath(realTarget);
+      if (openErr) throw new Error(openErr);
+    }
   });
   handleTrusted("equaxis:systemFlashAttention", (event) => {
     const win = resolveSenderWindow(event);
