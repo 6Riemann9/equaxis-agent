@@ -174,6 +174,7 @@ function cleanExtractedPath(raw: string): string | null {
   let text = String(raw ?? "").trim();
   if (!text || /[\r\n\0]/.test(text)) return null;
   if (/^(?:https?:\/\/|wss?:\/\/|mailto:|data:|javascript:|about:)/i.test(text)) return null;
+  if (/^[A-Za-z]:\/\//i.test(text)) return null;
   if (/^file:\/\//i.test(text)) {
     let body = text.replace(/^file:\/\//i, "");
     if (/^localhost\//i.test(body)) body = body.slice("localhost".length);
@@ -219,8 +220,8 @@ export function extractAbsFilePathsFromText(
   for (const m of src.matchAll(/file:\/\/\/[^\s"'`<>()[\]{}]+/gi)) {
     add(m[0]);
   }
-  for (const m of src.matchAll(/[A-Za-z]:[/\\][^\s"'`<>|*?()[\]{},;]+/g)) {
-    add(m[0]);
+  for (const m of src.matchAll(/(?:^|[\s"'`(=\[{,])([A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>|*?()[\]{},;]+)/g)) {
+    add(m[1]);
   }
   if (platform === "win32") {
     for (const m of src.matchAll(/(?:^|[\s"'`(=\[:])\/([a-zA-Z])\/([^\s"'`<>|*?()[\]{},;&|\\]+)/g)) {
@@ -238,6 +239,15 @@ function registerCandidateTextPaths(workspaceAuth: WorkspaceAuthManager, text: s
   for (const candidate of extractAbsFilePathsFromText(text)) {
     workspaceAuth.authorizeReadOnlyPreviewPath(candidate);
   }
+}
+
+/** 将用户点击的一键授权外部文件路径加入当前会话只读预览白名单（严禁绕过敏感路径校验或升级为写权限） */
+export function authorizeReadOnlyTarget(
+  workspaceAuth: WorkspaceAuthManager,
+  targetPath: string
+): { ok: boolean; authorizedPath: string | null } {
+  const authorizedPath = workspaceAuth.authorizeReadOnlyPreviewPath(targetPath);
+  return { ok: Boolean(authorizedPath), authorizedPath };
 }
 
 /** 从历史会话消息的工具调用、附件与正文链接中提取并注册只读外部预览白名单 */

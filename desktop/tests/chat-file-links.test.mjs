@@ -329,4 +329,45 @@ test("resolveChatFileTarget with options supports cross-workspace absolute paths
     absPath: "C:\\Users\\EDY\\.gemini\\antigravity\\scratch\\equaxis-manual-qa\\repos\\box3d\\docs\\simulation.md",
     isExternal: true
   });
+
+  // tool.output 中的 URL（如 https://en.wikipedia.org/wiki/Damping）不得误匹配为 s:/en.wikipedia.org/...
+  // 且权威 tool.argsSummary 路径优先于 tool.output / 正文里的偶然绝对路径
+  const mixedPaths = collectSessionToolFilePaths(
+    [
+      {
+        id: "m-url",
+        role: "assistant",
+        text: "See https://en.wikipedia.org/wiki/Damping",
+        timestamp: 3000,
+        tools: [
+          {
+            id: "t-read-solver",
+            name: "read",
+            status: "done",
+            argsSummary: box3dSolverAbs,
+            output:
+              "// Reference: https://en.wikipedia.org/wiki/Damping and http://localhost:3000/api\n// Author note: D:\\author-machine\\src\\old.h"
+          }
+        ]
+      }
+    ],
+    cwd
+  );
+  assert.equal(
+    mixedPaths.some((p) => /wikipedia\.org|localhost:3000|^s:/i.test(p)),
+    false,
+    `URL 不得被误判为 Windows 盘符路径，实际: ${JSON.stringify(mixedPaths)}`
+  );
+  const resolvedWithUrlNoise = resolveChatFileTarget("docs/simulation.md", cwd, {
+    allowExternalAbs: true,
+    workspaceRelPaths: wsRelPaths,
+    sessionToolPaths: mixedPaths
+  });
+  assert.deepEqual(resolvedWithUrlNoise, {
+    relPath: "docs/simulation.md",
+    displayText: "docs/simulation.md",
+    isHtml: false,
+    absPath: "C:\\Users\\EDY\\.gemini\\antigravity\\scratch\\equaxis-manual-qa\\repos\\box3d\\docs\\simulation.md",
+    isExternal: true
+  });
 });
