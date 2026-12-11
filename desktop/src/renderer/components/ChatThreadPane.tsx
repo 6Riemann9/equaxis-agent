@@ -3,6 +3,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, Lock, Pin, X } from "lucide-react";
 import { wrapPromptInstruction } from "@shared/prompt-instruction";
 import { useIsSessionAborting } from "../lib/abort-state";
+import { collectSessionToolFilePaths } from "../lib/chat-file-links";
 import { findMatchesInMessages } from "../lib/chat-find";
 import {
   buildMessageIndexToDisplayIndex,
@@ -20,13 +21,14 @@ import { findReturnMainSession, isSwarmWorkerSession, parseSwarmWorkerSession } 
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { AgentActivityBar } from "./AgentActivityBar";
 import { ChatApprovalsBar } from "./ChatApprovalsBar";
-import { ChatMarkdownContent } from "./ChatMarkdownContent";
+import { ChatFileResolveContext, ChatMarkdownContent } from "./ChatMarkdownContent";
 import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { EquaxisMark } from "./EquaxisMark";
 import { NerdChevronIcon } from "./NerdIcons";
 import { PlanConfirmationCard } from "./PlanConfirmationCard";
 import { AskUserSummaryCard } from "./chat/AskUserSummaryCard";
 import { ChatContextMenu, useChatContextMenu } from "./chat/ChatContextMenu";
+import { buildDefaultChatFileMenuActions } from "./chat/ChatFileContextMenu";
 import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
 import { AssistantMessageActionBar } from "./chat/ChatMessageActionBar";
 import {
@@ -329,6 +331,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   onCloseSplit
 }) => {
   const locale = useDesktopStore((s) => s.locale);
+  const cwd = useDesktopStore((s) => s.cwd);
   const sessions = useDesktopStore((s) => s.sessions);
   const sessionMeta = useDesktopStore((s) => s.sessionMeta);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
@@ -392,6 +395,16 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const messages = useMemo(
     () => (targetSessionId ? messagesBySession[targetSessionId] ?? [] : []),
     [targetSessionId, messagesBySession]
+  );
+  const sessionToolPaths = useMemo(() => collectSessionToolFilePaths(messages, cwd), [messages, cwd]);
+  const chatFileMenuActions = useMemo(
+    () =>
+      buildDefaultChatFileMenuActions((text) => {
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(text).catch(() => undefined);
+        }
+      }),
+    []
   );
   const displayItems = useMemo(
     () => groupMessagesIntoTurnItems(messages, { isSessionRunning: Boolean(targetSession?.isRunning) }),
@@ -767,6 +780,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
               widthClass={widthClass}
               onLoadOlder={() => void handleLoadOlder()}
             />
+            <ChatFileResolveContext.Provider value={sessionToolPaths}>
             <div
               style={{
                 height: `${totalVirtualSize}px`,
@@ -832,6 +846,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                 );
               })}
             </div>
+            </ChatFileResolveContext.Provider>
           </>
         )}
         </div>
@@ -906,6 +921,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
         locale={locale}
         isRunning={Boolean(targetSession?.isRunning)}
         onClose={contextMenu.closeMenu}
+        fileActions={chatFileMenuActions}
         actions={{
           onCopy: (text) => {
             if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {

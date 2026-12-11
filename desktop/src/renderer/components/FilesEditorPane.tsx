@@ -5,17 +5,33 @@ import {
   AtSign,
   Check,
   ChevronsDownUp,
+  Code2,
+  ExternalLink,
+  Eye,
+  FolderOpen,
   ListTree,
   MoreHorizontal,
+  Quote,
   RefreshCw,
-  Save,
-  Search
+  Save
 } from "lucide-react";
 import type { FileTreeNode } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
-import { isHtmlFilePath } from "../lib/chat-file-links";
-import { appendMentionAttachment } from "../lib/composer-attachments";
+import { isHtmlFilePath, joinWorkspaceAbsPath } from "../lib/chat-file-links";
+import { getDesktopClient } from "../lib/client";
+import { appendMentionAttachment, appendQuoteAttachment } from "../lib/composer-attachments";
 import { useT } from "../lib/i18n";
+import {
+  buildEditorSelectionQuote,
+  buildRichPreviewSelectionQuote,
+  EditorContextMenu,
+  type EditorSelectionQuote,
+  EditorSelectionPopover,
+  getParentDirectoryPath,
+  mergeTreeChildren
+} from "./files/EditorSelectionActions";
+import { FilesTreeSidebar } from "./files/FilesTreeSidebar";
+import { detectDualModePreviewKind, FileRichPreview } from "./files/FileRichPreview";
 import {
   ensureHighlighterReady,
   highlightCodeToHtmlSync,
@@ -76,133 +92,27 @@ function writeFilesEditorPrefs(prefs: FilesEditorPrefs): void {
   }
 }
 
-function filterTreeNodes(nodes: FileTreeNode[], query: string): FileTreeNode[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return nodes;
-  const result: FileTreeNode[] = [];
-  for (const node of nodes) {
-    if (node.kind === "file") {
-      if (node.name.toLowerCase().includes(q) || node.relPath.toLowerCase().includes(q)) {
-        result.push(node);
-      }
-    } else {
-      const children = node.children ? filterTreeNodes(node.children, q) : [];
-      if (children.length > 0 || node.name.toLowerCase().includes(q)) {
-        result.push({ ...node, children });
-      }
-    }
-  }
-  return result;
-}
-
-const TreeItem: React.FC<{
-  node: FileTreeNode;
-  depth: number;
-  selectedPath: string | null;
-  editorDirty: Record<string, boolean>;
-  forceExpand: boolean;
-  collapseEpoch: number;
-  onSelectFile: (relPath: string) => void;
-}> = ({
-  node,
-  depth,
-  selectedPath,
-  editorDirty,
-  forceExpand,
-  collapseEpoch,
-  onSelectFile
-}) => {
-  const [open, setOpen] = useState(depth < 1);
-  const prevEpochRef = useRef(collapseEpoch);
-
-  useEffect(() => {
-    if (collapseEpoch !== prevEpochRef.current) {
-      prevEpochRef.current = collapseEpoch;
-      setOpen(false);
-    }
-  }, [collapseEpoch]);
-
-  const isDir = node.kind === "dir";
-  const isSelected = !isDir && selectedPath === node.relPath;
-  const isDirty = !isDir && Boolean(editorDirty[node.relPath]);
-  const isOpen = forceExpand || open;
-
-  return (
-    <div>
-      <button
-        type="button"
-        onClick={() => {
-          if (isDir) {
-            setOpen((v) => !v);
-          } else {
-            onSelectFile(node.relPath);
-          }
-        }}
-        style={{ paddingLeft: `${8 + depth * 12}px` }}
-        className={`flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[11.5px] transition-colors ${
-          isSelected
-            ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        }`}
-      >
-        {isDir ? (
-          <>
-            <NerdChevronIcon
-              direction={isOpen ? "down" : "right"}
-              className="h-3 w-3 text-[var(--text-muted)]"
-            />
-            <NerdFolderIcon open={isOpen} name={node.name} className="h-3.5 w-3.5" />
-          </>
-        ) : (
-          <>
-            <span className="w-3 shrink-0" />
-            <NerdFileIcon fileName={node.name} className="h-3.5 w-3.5" />
-          </>
-        )}
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{node.name}</span>
-        {isDirty && (
-          <span
-            title="Unsaved changes"
-            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-primary)]"
-          />
-        )}
-      </button>
-
-      {isDir && isOpen && node.children && node.children.length > 0 && (
-        <div>
-          {node.children.map((child) => (
-            <TreeItem
-              key={child.relPath}
-              node={child}
-              depth={depth + 1}
-              selectedPath={selectedPath}
-              editorDirty={editorDirty}
-              forceExpand={forceExpand}
-              collapseEpoch={collapseEpoch}
-              onSelectFile={onSelectFile}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  );
-};
-
 export const FilesEditorPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const theme = useDesktopStore((s) => s.theme);
   const darkCodeTheme = useDesktopStore((s) => s.settings.code.darkCodeTheme);
   const lightCodeTheme = useDesktopStore((s) => s.settings.code.lightCodeTheme);
   const shortcuts = useDesktopStore((s) => s.settings?.shortcuts);
+  const cwd = useDesktopStore((s) => s.cwd);
+  const permissionMode = useDesktopStore((s) => s.permissionMode);
   const fileTree = useDesktopStore((s) => s.fileTree);
   const treeLoading = useDesktopStore((s) => s.treeLoading);
   const activeEditorPath = useDesktopStore((s) => s.activeEditorPath);
+  const activeEditorAbsPath = useDesktopStore((s) => s.activeEditorAbsPath);
+  const activeEditorTargetLine = useDesktopStore((s) => s.activeEditorTargetLine);
+  const activeEditorJumpEpoch = useDesktopStore((s) => s.activeEditorJumpEpoch);
   const previewFile = useDesktopStore((s) => s.previewFile);
   const previewFileLoading = useDesktopStore((s) => s.previewFileLoading);
   const editorDrafts = useDesktopStore((s) => s.editorDrafts);
   const editorDirty = useDesktopStore((s) => s.editorDirty);
   const editorSaving = useDesktopStore((s) => s.editorSaving);
   const editorLoadError = useDesktopStore((s) => s.editorLoadError);
+  const editorLoadErrorKind = useDesktopStore((s) => s.editorLoadErrorKind);
 
   const refreshFileTree = useDesktopStore((s) => s.refreshFileTree);
   const openFileEditor = useDesktopStore((s) => s.openFileEditor);
@@ -210,6 +120,7 @@ export const FilesEditorPane: React.FC = () => {
   const setEditorDraft = useDesktopStore((s) => s.setEditorDraft);
   const saveFileEditor = useDesktopStore((s) => s.saveFileEditor);
   const setComposerAttachments = useDesktopStore((s) => s.setComposerAttachments);
+  const openSideChatWithQuote = useDesktopStore((s) => s.openSideChatWithQuote);
   const setCommandPaletteOpen = useDesktopStore((s) => s.setCommandPaletteOpen);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
@@ -227,6 +138,14 @@ export const FilesEditorPane: React.FC = () => {
   const [justSaved, setJustSaved] = useState(false);
   const [highlighterEpoch, setHighlighterEpoch] = useState(0);
   const [wrappedLineHeights, setWrappedLineHeights] = useState<number[] | null>(null);
+  const [viewModeByPath, setViewModeByPath] = useState<Record<string, "preview" | "source">>({});
+  const [browseRoot, setBrowseRoot] = useState<string | null>(null);
+  const [showAllOverride, setShowAllOverride] = useState<boolean | null>(null);
+  const [customTree, setCustomTree] = useState<FileTreeNode[] | null>(null);
+  const [customTreeLoading, setCustomTreeLoading] = useState(false);
+  const [editorSelection, setEditorSelection] = useState<EditorSelectionQuote | null>(null);
+  const [selectionPopoverPos, setSelectionPopoverPos] = useState<{ left: number; top: number } | null>(null);
+  const [editorCtxMenu, setEditorCtxMenu] = useState<{ left: number; top: number } | null>(null);
 
   const menuRef = useRef<HTMLDivElement>(null);
   const menuPopoverRef = useRef<HTMLDivElement>(null);
@@ -251,10 +170,50 @@ export const FilesEditorPane: React.FC = () => {
     }
   }, []);
 
-  const filteredTree = useMemo(
-    () => filterTreeNodes(fileTree, treeFilter),
-    [fileTree, treeFilter]
-  );
+  const isZenMode = permissionMode === "zen";
+  const effectiveShowAll = showAllOverride ?? isZenMode;
+  const activeTreeRoot = browseRoot || cwd;
+  const usingCustomTree = Boolean(browseRoot || effectiveShowAll);
+  const displayedTreeNodes = usingCustomTree ? (customTree ?? fileTree) : fileTree;
+  const parentTreeDir = useMemo(() => getParentDirectoryPath(activeTreeRoot), [activeTreeRoot]);
+
+  useEffect(() => {
+    setBrowseRoot(null);
+    setCustomTree(null);
+  }, [cwd]);
+
+  useEffect(() => {
+    if (!usingCustomTree || !activeTreeRoot) {
+      setCustomTree(null);
+      setCustomTreeLoading(false);
+      return;
+    }
+    const api = getDesktopClient();
+    if (typeof api.fsTree !== "function") return;
+    let cancelled = false;
+    setCustomTreeLoading(true);
+    void api
+      .fsTree({
+        root: activeTreeRoot,
+        depth: 3,
+        includeAll: effectiveShowAll
+      })
+      .then((nodes) => {
+        if (!cancelled) {
+          setCustomTree(nodes);
+          setCustomTreeLoading(false);
+        }
+      })
+      .catch(() => {
+        // catch-ok: 全量或跨目录文件树枚举失败时恢复加载状态
+        if (!cancelled) {
+          setCustomTreeLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [usingCustomTree, activeTreeRoot, effectiveShowAll]);
 
   const currentRelPath = activeEditorPath;
   const hasMemoryDraft = Boolean(currentRelPath && typeof editorDrafts[currentRelPath] === "string");
@@ -275,6 +234,28 @@ export const FilesEditorPane: React.FC = () => {
   const isTruncated = Boolean(
     previewFile && previewFile.relPath === currentRelPath && previewFile.truncated
   );
+  const isReadOnlyExternal = Boolean(
+    previewFile && previewFile.relPath === currentRelPath && previewFile.readOnlyExternal
+  );
+  const hasRichMedia = Boolean(
+    previewFile && previewFile.relPath === currentRelPath && previewFile.mediaKind
+  );
+  const dualModeKind = useMemo(
+    () => (hasRichMedia || isBinary ? null : detectDualModePreviewKind(currentRelPath)),
+    [hasRichMedia, isBinary, currentRelPath]
+  );
+  const viewMode: "preview" | "source" =
+    currentRelPath && viewModeByPath[currentRelPath]
+      ? viewModeByPath[currentRelPath]
+      : dualModeKind
+        ? "preview"
+        : "source";
+  const isReadOnlyFile = isBinary || isTruncated || isReadOnlyExternal || hasRichMedia;
+  const currentAbsPath =
+    (previewFile?.relPath === currentRelPath ? previewFile?.absPath : null) ||
+    activeEditorAbsPath ||
+    (cwd && currentRelPath ? joinWorkspaceAbsPath(cwd, currentRelPath) : null);
+  const mentionTarget = isReadOnlyExternal && currentAbsPath ? currentAbsPath : currentRelPath;
   const lineCount = useMemo(
     () => (currentDraft ? currentDraft.split("\n").length : 1),
     [currentDraft]
@@ -287,9 +268,10 @@ export const FilesEditorPane: React.FC = () => {
   const selectedCodeTheme = theme === "dark" ? darkCodeTheme : lightCodeTheme;
   const currentLang = currentRelPath ? inferLanguageFromPath(currentRelPath) : undefined;
   const isCurrentHtml = Boolean(currentRelPath && isHtmlFilePath(currentRelPath));
+  const canPreviewHtml = Boolean(isCurrentHtml && !isReadOnlyExternal);
 
   useEffect(() => {
-    if (!currentLang || isBinary) return;
+    if (!currentLang || isBinary || hasRichMedia) return;
     let cancelled = false;
     void ensureHighlighterReady(currentLang, theme, selectedCodeTheme).then((ready) => {
       if (!cancelled && ready) {
@@ -299,19 +281,31 @@ export const FilesEditorPane: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [currentLang, isBinary, theme, selectedCodeTheme]);
+  }, [currentLang, hasRichMedia, isBinary, theme, selectedCodeTheme]);
 
   useEffect(() => {
+    if (previewFileLoading) return;
+    let targetTop = 0;
+    if (
+      typeof activeEditorTargetLine === "number" &&
+      activeEditorTargetLine > 1 &&
+      editorRef.current &&
+      typeof window !== "undefined"
+    ) {
+      const lhRaw = Number.parseFloat(window.getComputedStyle(editorRef.current).lineHeight || "");
+      const lh = Number.isFinite(lhRaw) && lhRaw > 0 ? lhRaw : 20;
+      targetTop = Math.max(0, (activeEditorTargetLine - 4) * lh);
+    }
     if (editorRef.current) {
-      editorRef.current.scrollTop = 0;
+      editorRef.current.scrollTop = targetTop;
       editorRef.current.scrollLeft = 0;
     }
-    if (gutterRef.current) gutterRef.current.scrollTop = 0;
+    if (gutterRef.current) gutterRef.current.scrollTop = targetTop;
     if (highlightRef.current) {
-      highlightRef.current.scrollTop = 0;
+      highlightRef.current.scrollTop = targetTop;
       highlightRef.current.scrollLeft = 0;
     }
-  }, [currentRelPath]);
+  }, [currentRelPath, previewFileLoading, activeEditorTargetLine, activeEditorJumpEpoch]);
 
   const highlightedHtml = useMemo(() => {
     void highlighterEpoch;
@@ -411,7 +405,7 @@ export const FilesEditorPane: React.FC = () => {
 
   // 自动保存防抖（开启 Auto save 时生效）
   useEffect(() => {
-    if (!autoSave || !currentRelPath || !isDirty || isBinary || isTruncated || editorSaving) {
+    if (!autoSave || !currentRelPath || !isDirty || isReadOnlyFile || editorSaving) {
       return;
     }
     const timer = window.setTimeout(() => {
@@ -426,10 +420,10 @@ export const FilesEditorPane: React.FC = () => {
       });
     }, 800);
     return () => window.clearTimeout(timer);
-  }, [autoSave, currentDraft, currentRelPath, editorSaving, isBinary, isDirty, isTruncated, saveFileEditor]);
+  }, [autoSave, currentDraft, currentRelPath, editorSaving, isDirty, isReadOnlyFile, saveFileEditor]);
 
   const handleSave = async () => {
-    if (!currentRelPath || isBinary || isTruncated || editorSaving) return;
+    if (!currentRelPath || isReadOnlyFile || editorSaving) return;
     const ok = await saveFileEditor(currentRelPath);
     if (ok) {
       setJustSaved(true);
@@ -441,21 +435,211 @@ export const FilesEditorPane: React.FC = () => {
   };
 
   const handlePreviewHtml = async () => {
-    if (!currentRelPath || !isCurrentHtml) return;
-    if (isDirty && !isBinary && !isTruncated && !editorSaving) {
+    if (!currentRelPath || !canPreviewHtml) return;
+    if (isDirty && !isReadOnlyFile && !editorSaving) {
       await saveFileEditor(currentRelPath);
     }
     await openPreviewTarget(currentRelPath).catch(() => undefined);
   };
 
-  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-      e.preventDefault();
-      void handleSave();
+  const handleRevealInFolder = () => {
+    const target = currentAbsPath || currentRelPath;
+    if (!target) return;
+    void getDesktopClient().openPath?.(target, { mode: "reveal" })?.catch(() => undefined);
+  };
+
+  const handleOpenSystemDefault = () => {
+    const target = currentAbsPath || currentRelPath;
+    if (!target) return;
+    void getDesktopClient().openPath?.(target, { mode: "open" })?.catch(() => undefined);
+  };
+
+  const handleOneClickAuthorizeAndOpen = async () => {
+    if (!currentRelPath || !activeEditorAbsPath) return;
+    const res = await getDesktopClient()
+      .fsAuthorizeReadOnly?.({ targetPath: activeEditorAbsPath })
+      .catch(() => null);
+    if (res?.ok) {
+      await openFileEditor(currentRelPath, { absPath: res.authorizedPath || activeEditorAbsPath });
       return;
     }
+    useDesktopStore.setState({ permissionNotice: t("ccs.files.authorizeFailedNotice") });
+  };
 
-    if (e.key === "Tab" && currentRelPath && !isBinary && !isTruncated) {
+  const handlePickFolderAndOpen = async () => {
+    if (!currentRelPath) return;
+    const picked = await getDesktopClient().pickDirectory?.().catch(() => null);
+    if (!picked) return;
+    const pickedSlash = picked.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+    const absSlash = (activeEditorAbsPath || "").trim().replace(/\\/g, "/");
+    const isWinPicked = /^[A-Za-z]:\//.test(pickedSlash);
+    const absInsidePicked = Boolean(
+      absSlash &&
+        (isWinPicked
+          ? absSlash.toLowerCase().startsWith(`${pickedSlash.toLowerCase()}/`)
+          : absSlash.startsWith(`${pickedSlash}/`))
+    );
+    if (absInsidePicked && activeEditorAbsPath) {
+      await openFileEditor(currentRelPath, { absPath: activeEditorAbsPath });
+      return;
+    }
+    const cleanRel = currentRelPath.replace(/^[\\/]+/, "");
+    const isAbsRel = /^[A-Za-z]:[/\\]/.test(currentRelPath) || currentRelPath.startsWith("/");
+    const effectiveRel = isAbsRel ? cleanRel.split(/[/\\]/).filter(Boolean).pop() || cleanRel : cleanRel;
+    await openFileEditor(effectiveRel, {
+      absPath: joinWorkspaceAbsPath(picked, effectiveRel)
+    });
+  };
+
+  useEffect(() => {
+    setEditorSelection(null);
+    setSelectionPopoverPos(null);
+    setEditorCtxMenu(null);
+  }, [currentRelPath]);
+
+  const copyToClipboard = (text: string) => {
+    if (!text) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).catch(() => undefined);
+    }
+  };
+
+  const quoteSelectionToChat = (sel: EditorSelectionQuote) => {
+    setComposerAttachments((prev) => appendQuoteAttachment(prev, sel.quoteText));
+    setSelectionPopoverPos(null);
+  };
+
+  const sideAskSelection = (sel: EditorSelectionQuote) => {
+    openSideChatWithQuote?.(sel.quoteText);
+    setSelectionPopoverPos(null);
+  };
+
+  const syncTextareaSelection = (clientX?: number, clientY?: number) => {
+    const el = editorRef.current;
+    if (!el || !currentRelPath) return;
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? 0;
+    if (start === end) {
+      setEditorSelection(null);
+      setSelectionPopoverPos(null);
+      return;
+    }
+    const next = buildEditorSelectionQuote({
+      fullText: currentDraft,
+      selectionStart: start,
+      selectionEnd: end,
+      filePath: mentionTarget || currentRelPath,
+      lang: currentLang
+    });
+    if (!next) {
+      setEditorSelection(null);
+      setSelectionPopoverPos(null);
+      return;
+    }
+    setEditorSelection(next);
+    if (typeof clientX === "number" && typeof clientY === "number") {
+      setSelectionPopoverPos({ left: clientX - 80, top: clientY + 14 });
+    } else {
+      const rect = el.getBoundingClientRect();
+      setSelectionPopoverPos({ left: rect.left + 24, top: rect.top + 12 });
+    }
+  };
+
+  const syncDomPreviewSelection = (clientX?: number, clientY?: number) => {
+    if (typeof window === "undefined" || !currentRelPath) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) {
+      setEditorSelection(null);
+      setSelectionPopoverPos(null);
+      return;
+    }
+    const next = buildRichPreviewSelectionQuote(sel.toString(), mentionTarget || currentRelPath);
+    if (!next) {
+      setEditorSelection(null);
+      setSelectionPopoverPos(null);
+      return;
+    }
+    setEditorSelection(next);
+    if (typeof clientX === "number" && typeof clientY === "number") {
+      setSelectionPopoverPos({ left: clientX - 80, top: clientY + 14 });
+    }
+  };
+
+  const handleExpandTreeDir = (relPath: string) => {
+    if (!activeTreeRoot) return;
+    const api = getDesktopClient();
+    if (typeof api.fsTree !== "function") return;
+    void api
+      .fsTree({
+        root: activeTreeRoot,
+        relPath,
+        depth: 2,
+        includeAll: effectiveShowAll
+      })
+      .then((children) => {
+        setCustomTree((prev) => mergeTreeChildren(prev ?? displayedTreeNodes, relPath, children));
+      })
+      .catch(() => {
+        // catch-ok: 懒展开子目录失败时保持原有树节点不变
+      });
+  };
+
+  const handleSelectTreeFile = (relPath: string) => {
+    if (browseRoot) {
+      void openFileEditor(relPath, { absPath: joinWorkspaceAbsPath(browseRoot, relPath) });
+    } else {
+      void openFileEditor(relPath);
+    }
+  };
+
+  const treeRootBaseName = useMemo(() => {
+    const clean = String(activeTreeRoot ?? "").trim().replace(/[\\/]+$/, "");
+    if (!clean) return "";
+    const parts = clean.split(/[/\\]+/).filter(Boolean);
+    return parts[parts.length - 1] || clean;
+  }, [activeTreeRoot]);
+
+  const externalTreeTargetRoot = useMemo(() => {
+    if (!isReadOnlyExternal || !previewFile?.resolvedRoot) return null;
+    const resolvedNorm = previewFile.resolvedRoot.replace(/[\\/]+$/, "").toLowerCase();
+    const activeNorm = String(activeTreeRoot ?? "").replace(/[\\/]+$/, "").toLowerCase();
+    return resolvedNorm && resolvedNorm !== activeNorm ? previewFile.resolvedRoot : null;
+  }, [isReadOnlyExternal, previewFile?.resolvedRoot, activeTreeRoot]);
+
+  const externalTreeBaseName = useMemo(() => {
+    if (!externalTreeTargetRoot) return "";
+    const clean = externalTreeTargetRoot.replace(/[\\/]+$/, "");
+    const parts = clean.split(/[/\\]+/).filter(Boolean);
+    return parts[parts.length - 1] || clean;
+  }, [externalTreeTargetRoot]);
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+      const lowerKey = e.key.toLowerCase();
+      if (lowerKey === "s") {
+        e.preventDefault();
+        void handleSave();
+        return;
+      }
+      if ((lowerKey === "l" || lowerKey === "e") && currentRelPath) {
+        const target = e.currentTarget;
+        const liveSel = buildEditorSelectionQuote({
+          fullText: currentDraft,
+          selectionStart: target.selectionStart ?? 0,
+          selectionEnd: target.selectionEnd ?? 0,
+          filePath: mentionTarget || currentRelPath,
+          lang: currentLang
+        });
+        if (liveSel) {
+          e.preventDefault();
+          if (lowerKey === "l") quoteSelectionToChat(liveSel);
+          else sideAskSelection(liveSel);
+          return;
+        }
+      }
+    }
+
+    if (e.key === "Tab" && currentRelPath && !isReadOnlyFile) {
       e.preventDefault();
       const target = e.currentTarget;
       const start = target.selectionStart;
@@ -477,61 +661,52 @@ export const FilesEditorPane: React.FC = () => {
   };
 
   const treeNode = showFileTree ? (
-    <div
-      className={`flex w-44 shrink-0 flex-col bg-[var(--bg-sidebar)] ${
-        fileTreePos === "right"
-          ? "border-l border-[var(--border-subtle)]"
-          : "border-r border-[var(--border-subtle)]"
-      }`}
-    >
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-2.5 py-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-          {t("filesTitle")}
-        </span>
-        <button
-          type="button"
-          onClick={() => void refreshFileTree()}
-          aria-label={t("refreshTree")}
-          title={t("refreshTree")}
-          className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          <RefreshCw className={`h-3 w-3 ${treeLoading ? "animate-spin" : ""}`} />
-        </button>
-      </div>
-
-      <div className="border-b border-[var(--border-subtle)] px-2 py-1.5">
-        <div className="flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1">
-          <Search className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-          <input
-            value={treeFilter}
-            onChange={(e) => setTreeFilter(e.target.value)}
-            placeholder={t("ccs.files.filterPlaceholder")}
-            className="min-w-0 flex-1 bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
-          />
-        </div>
-      </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
-        {filteredTree.length === 0 ? (
-          <div className="px-2 py-4 text-center text-[11px] text-[var(--text-muted)]">
-            {t("emptyTree")}
-          </div>
-        ) : (
-          filteredTree.map((node) => (
-            <TreeItem
-              key={node.relPath}
-              node={node}
-              depth={0}
-              selectedPath={currentRelPath}
-              editorDirty={editorDirty}
-              forceExpand={Boolean(treeFilter.trim())}
-              collapseEpoch={collapseEpoch}
-              onSelectFile={(relPath) => void openFileEditor(relPath)}
-            />
-          ))
-        )}
-      </div>
-    </div>
+    <FilesTreeSidebar
+      locale={locale}
+      nodes={displayedTreeNodes}
+      treeFilter={treeFilter}
+      onTreeFilterChange={setTreeFilter}
+      fileTreePos={fileTreePos}
+      selectedPath={currentRelPath}
+      editorDirty={editorDirty}
+      collapseEpoch={collapseEpoch}
+      isLoading={treeLoading || customTreeLoading}
+      isZenMode={isZenMode}
+      effectiveShowAll={effectiveShowAll}
+      activeTreeRoot={activeTreeRoot}
+      treeRootBaseName={treeRootBaseName}
+      parentTreeDir={parentTreeDir}
+      browseRoot={browseRoot}
+      externalTreeTargetRoot={externalTreeTargetRoot}
+      externalTreeBaseName={externalTreeBaseName}
+      onGoUp={() => {
+        if (parentTreeDir) setBrowseRoot(parentTreeDir);
+      }}
+      onToggleShowAll={() => setShowAllOverride(!effectiveShowAll)}
+      onRefresh={() => {
+        if (usingCustomTree && activeTreeRoot) {
+          setCustomTreeLoading(true);
+          void getDesktopClient()
+            .fsTree?.({ root: activeTreeRoot, depth: 3, includeAll: effectiveShowAll })
+            .then((nodes) => {
+              setCustomTree(nodes);
+              setCustomTreeLoading(false);
+            })
+            .catch(() => {
+              // catch-ok: 刷新目录失败时清除加载中状态
+              setCustomTreeLoading(false);
+            });
+        } else {
+          void refreshFileTree();
+        }
+      }}
+      onLocateExternal={() => {
+        if (externalTreeTargetRoot) setBrowseRoot(externalTreeTargetRoot);
+      }}
+      onResetWorkspace={() => setBrowseRoot(null)}
+      onSelectFile={handleSelectTreeFile}
+      onExpandDir={handleExpandTreeDir}
+    />
   ) : null;
 
   return (
@@ -568,14 +743,70 @@ export const FilesEditorPane: React.FC = () => {
             <>
               <button
                 type="button"
-                onClick={() => setComposerAttachments((prev) => appendMentionAttachment(prev, currentRelPath))}
+                onClick={() => {
+                  if (mentionTarget) {
+                    setComposerAttachments((prev) => appendMentionAttachment(prev, mentionTarget));
+                  }
+                }}
                 className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50"
               >
                 <AtSign className="h-3 w-3 text-[var(--accent-primary)]" />
                 <span>{t("fileInsertRef")}</span>
               </button>
 
-              {isCurrentHtml && (
+              {editorSelection && (
+                <button
+                  type="button"
+                  data-testid="files-toolbar-quote-selection-btn"
+                  onClick={() => quoteSelectionToChat(editorSelection)}
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/50 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20"
+                >
+                  <Quote className="h-3 w-3" />
+                  <span>
+                    {editorSelection.lineRangeLabel
+                      ? t("ccs.files.quoteSelectionLines", { range: editorSelection.lineRangeLabel })
+                      : t("ccs.files.quoteSelection")}
+                  </span>
+                </button>
+              )}
+
+              {dualModeKind && !hasLoadFailure && (
+                <div
+                  data-testid="files-preview-mode-toggle"
+                  className="inline-flex h-6 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-muted)] p-0.5 text-[10.5px]"
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setViewModeByPath((prev) => ({ ...prev, [currentRelPath]: "preview" }))
+                    }
+                    className={`inline-flex h-5 items-center gap-1 rounded px-1.5 font-medium transition-colors ${
+                      viewMode === "preview"
+                        ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-xs"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <Eye className="h-3 w-3" />
+                    <span>{t("ccs.files.modePreview")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setViewModeByPath((prev) => ({ ...prev, [currentRelPath]: "source" }))
+                    }
+                    className={`inline-flex h-5 items-center gap-1 rounded px-1.5 font-medium transition-colors ${
+                      viewMode === "source"
+                        ? "bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-xs"
+                        : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <Code2 className="h-3 w-3" />
+                    <span>{t("ccs.files.modeSource")}</span>
+                  </button>
+                </div>
+              )}
+
+              {canPreviewHtml && (
                 <button
                   type="button"
                   data-testid="files-preview-html-btn"
@@ -591,7 +822,7 @@ export const FilesEditorPane: React.FC = () => {
               <button
                 type="button"
                 onClick={() => void handleSave()}
-                disabled={!isDirty || editorSaving || isBinary || isTruncated || hasLoadFailure}
+                disabled={!isDirty || editorSaving || isReadOnlyFile || hasLoadFailure}
                 title={formatShortcutForDisplay("Mod+S")}
                 className="inline-flex h-6 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[10.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
               >
@@ -822,38 +1053,147 @@ export const FilesEditorPane: React.FC = () => {
               {t("common.loading")}
             </div>
           ) : hasLoadFailure ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-6 text-center">
-              <div className="rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-4 py-3 text-[12px] text-[var(--status-danger)]">
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+              <div className="max-w-md rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-4 py-3 text-[12px] text-[var(--status-danger)]">
                 <div className="font-medium">{t("ccs.files.loadFailed")}</div>
                 {editorLoadError && <div className="mt-1 font-mono text-[11px]">{editorLoadError}</div>}
+                {editorLoadErrorKind === "unauthorized" ? (
+                  <div className="mt-1.5 text-[11px] text-[var(--text-secondary)]">
+                    {t("ccs.files.errorUnauthorizedHint")}
+                  </div>
+                ) : editorLoadErrorKind === "not_found" ? (
+                  <div className="mt-1.5 text-[11px] text-[var(--text-secondary)]">
+                    {t("ccs.files.errorNotFoundHint")}
+                  </div>
+                ) : null}
               </div>
-              <button
-                type="button"
-                onClick={() => void openFileEditor(currentRelPath)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>{t("ccs.files.retry")}</span>
-              </button>
-            </div>
-          ) : isBinary ? (
-            <div className="p-4">
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-[12px] text-[var(--text-muted)]">
-                {t("fileBinary")}
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openFileEditor(
+                      currentRelPath,
+                      activeEditorAbsPath ? { absPath: activeEditorAbsPath } : undefined
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>{t("ccs.files.retry")}</span>
+                </button>
+                {editorLoadErrorKind === "unauthorized" && (
+                  <>
+                    {activeEditorAbsPath && (
+                      <button
+                        type="button"
+                        data-testid="files-authorize-folder-btn"
+                        onClick={() => void handleOneClickAuthorizeAndOpen()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>{t("ccs.files.authorizeFolderBtn")}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="files-pick-folder-btn"
+                      onClick={() => void handlePickFolderAndOpen()}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>{t("ccs.files.pickFolderBtn")}</span>
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-              {isTruncated && (
-                <div className="flex items-center gap-2 border-b border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-3 py-1.5 text-[11px] text-[var(--status-warn)]">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                  <span>
-                    {t("fileTruncated")} — {t("ccs.files.truncatedReadOnly")}
-                  </span>
+              {isReadOnlyExternal && (
+                <div
+                  data-testid="files-external-readonly-banner"
+                  className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-muted)] px-3 py-1.5 text-[11px]"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="shrink-0 rounded border border-[var(--accent-primary)]/40 bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                      {t("ccs.files.externalReadOnlyBanner")}
+                    </span>
+                    {currentAbsPath && (
+                      <span
+                        className="truncate font-mono text-[10.5px] text-[var(--text-muted)]"
+                        title={currentAbsPath}
+                      >
+                        {currentAbsPath}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleRevealInFolder}
+                      className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                      <span>{t("ccs.files.revealInFolder")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleOpenSystemDefault}
+                      className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>{t("ccs.files.openSystemDefault")}</span>
+                    </button>
+                  </div>
                 </div>
               )}
 
-              <div className="flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-input)]">
+              {hasRichMedia || (dualModeKind && viewMode === "preview") ? (
+                <div
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden"
+                  onMouseUp={(e) => syncDomPreviewSelection(e.clientX, e.clientY)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    syncDomPreviewSelection(e.clientX, e.clientY);
+                    setSelectionPopoverPos(null);
+                    setEditorCtxMenu({ left: e.clientX, top: e.clientY });
+                  }}
+                >
+                  <FileRichPreview
+                    previewFile={previewFile}
+                    relPath={currentRelPath}
+                    draftContent={currentDraft}
+                    dualModeKind={dualModeKind}
+                    onOpenSystemDefault={handleOpenSystemDefault}
+                  />
+                </div>
+              ) : isBinary ? (
+                <div className="flex flex-col items-start gap-3 p-4">
+                  <div className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-[12px] text-[var(--text-muted)]">
+                    {t("fileBinary")}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleOpenSystemDefault}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>{t("ccs.files.openSystemDefault")}</span>
+                  </button>
+                </div>
+              ) : (
+                <>
+                  {isTruncated && (
+                    <div className="flex items-center gap-2 border-b border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)] px-3 py-1.5 text-[11px] text-[var(--status-warn)]">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        {t("fileTruncated")} — {t("ccs.files.truncatedReadOnly")}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-input)]">
                 {/* Line Numbers Gutter */}
                 <div
                   ref={gutterRef}
@@ -893,11 +1233,11 @@ export const FilesEditorPane: React.FC = () => {
                   <textarea
                     ref={editorRef}
                     value={currentDraft}
-                    readOnly={isTruncated}
+                    readOnly={isTruncated || isReadOnlyExternal}
                     spellCheck={false}
                     wrap={wordWrap ? "soft" : "off"}
                     onChange={(e) => {
-                      if (!isTruncated) {
+                      if (!isTruncated && !isReadOnlyExternal) {
                         setEditorDraft(currentRelPath, e.target.value);
                       }
                     }}
@@ -912,6 +1252,21 @@ export const FilesEditorPane: React.FC = () => {
                       }
                     }}
                     onKeyDown={handleEditorKeyDown}
+                    onMouseUp={(e) => syncTextareaSelection(e.clientX, e.clientY)}
+                    onKeyUp={() => syncTextareaSelection()}
+                    onSelect={() => {
+                      if (editorRef.current && editorRef.current.selectionStart === editorRef.current.selectionEnd) {
+                        setEditorSelection(null);
+                        setSelectionPopoverPos(null);
+                      }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      syncTextareaSelection(e.clientX, e.clientY);
+                      setSelectionPopoverPos(null);
+                      setEditorCtxMenu({ left: e.clientX, top: e.clientY });
+                    }}
                     style={{ tabSize }}
                     className={`equaxis-editor-code relative z-10 h-full w-full resize-none bg-transparent px-3.5 py-3 outline-none ${
                       highlightedHtml ? "equaxis-editor-textarea-hl" : "text-[var(--text-primary)]"
@@ -923,10 +1278,60 @@ export const FilesEditorPane: React.FC = () => {
                   />
                 </div>
               </div>
+                </>
+              )}
             </div>
           )}
         </div>
       </div>
+
+      {editorSelection && selectionPopoverPos && !editorCtxMenu && (
+        <EditorSelectionPopover
+          selection={editorSelection}
+          left={selectionPopoverPos.left}
+          top={selectionPopoverPos.top}
+          locale={locale}
+          onQuote={() => quoteSelectionToChat(editorSelection)}
+          onSideAsk={() => sideAskSelection(editorSelection)}
+          onCopy={() => {
+            copyToClipboard(editorSelection.text);
+            setSelectionPopoverPos(null);
+          }}
+        />
+      )}
+
+      {editorCtxMenu && currentRelPath && (
+        <EditorContextMenu
+          left={editorCtxMenu.left}
+          top={editorCtxMenu.top}
+          locale={locale}
+          relPath={currentRelPath}
+          absPath={currentAbsPath}
+          selection={editorSelection}
+          isElectron={Boolean(getDesktopClient().isElectron)}
+          onClose={() => setEditorCtxMenu(null)}
+          onQuoteSelection={
+            editorSelection ? () => quoteSelectionToChat(editorSelection) : undefined
+          }
+          onSideAskSelection={
+            editorSelection ? () => sideAskSelection(editorSelection) : undefined
+          }
+          onCopySelection={
+            editorSelection ? () => copyToClipboard(editorSelection.text) : undefined
+          }
+          onCopyLocation={
+            editorSelection ? () => copyToClipboard(editorSelection.locationLabel) : undefined
+          }
+          onInsertFileMention={() => {
+            if (mentionTarget) {
+              setComposerAttachments((prev) => appendMentionAttachment(prev, mentionTarget));
+            }
+          }}
+          onCopyFilePath={() => copyToClipboard(currentAbsPath || currentRelPath)}
+          onRevealInFolder={currentAbsPath ? handleRevealInFolder : undefined}
+          onOpenSystemDefault={currentAbsPath ? handleOpenSystemDefault : undefined}
+        />
+      )}
     </div>
   );
 };

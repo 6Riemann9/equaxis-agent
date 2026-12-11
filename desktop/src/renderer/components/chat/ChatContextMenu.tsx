@@ -7,6 +7,13 @@ import {
 } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
+import {
+  ChatFileContextMenu,
+  type ChatContextMenuFileTarget,
+  type ChatFileContextMenuActions
+} from "./ChatFileContextMenu";
+
+export type { ChatContextMenuFileTarget, ChatFileContextMenuActions };
 
 export interface ChatContextMenuState {
   open: boolean;
@@ -14,6 +21,7 @@ export interface ChatContextMenuState {
   top: number;
   selectedText: string;
   fallbackCopyText: string;
+  fileTarget?: ChatContextMenuFileTarget | null;
 }
 
 export interface ChatContextMenuActions {
@@ -30,7 +38,8 @@ const CLOSED_MENU: ChatContextMenuState = {
   left: 0,
   top: 0,
   selectedText: "",
-  fallbackCopyText: ""
+  fallbackCopyText: "",
+  fileTarget: null
 };
 
 const EDITABLE_BYPASS_SELECTOR =
@@ -84,6 +93,38 @@ export function useChatContextMenu(containerRef: React.RefObject<HTMLElement | n
       }
       e.preventDefault();
 
+      const targetEl = e.target as HTMLElement | null;
+      const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
+      const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
+
+      const fileEl = targetEl?.closest?.("[data-chat-file-target]") as HTMLElement | null;
+      if (fileEl && typeof fileEl.getAttribute === "function") {
+        const relPath = fileEl.getAttribute("data-chat-file-rel") ?? "";
+        const absPath = fileEl.getAttribute("data-chat-file-abs") ?? "";
+        const isExternal = fileEl.getAttribute("data-chat-file-external") === "true";
+        const isHtml = fileEl.getAttribute("data-chat-file-html") === "true";
+        const displayText = fileEl.getAttribute("data-chat-file-display") ?? relPath;
+        const lineRaw = fileEl.getAttribute("data-chat-file-line");
+        const lineNum = lineRaw ? Number(lineRaw) : undefined;
+        const line = typeof lineNum === "number" && Number.isFinite(lineNum) ? lineNum : undefined;
+        if (relPath || absPath) {
+          const pos = clampFloatingPosition(
+            { x: e.clientX, y: e.clientY },
+            { width: 272, height: 290 },
+            { width: viewportWidth, height: viewportHeight }
+          );
+          setMenuState({
+            open: true,
+            left: pos.left,
+            top: pos.top,
+            selectedText: "",
+            fallbackCopyText: absPath || relPath,
+            fileTarget: { relPath, absPath, displayText, isHtml, isExternal, line }
+          });
+          return;
+        }
+      }
+
       let selectedText = "";
       if (typeof window !== "undefined" && containerRef.current) {
         const sel = window.getSelection();
@@ -95,13 +136,10 @@ export function useChatContextMenu(containerRef: React.RefObject<HTMLElement | n
         }
       }
 
-      const targetEl = e.target as HTMLElement | null;
       const msgHolder = targetEl?.closest?.("[data-chat-message-root]") as HTMLElement | null;
       const copyTarget = msgHolder?.querySelector?.("[data-message-copy-value]") as HTMLElement | null;
       const fallbackCopyText = copyTarget?.getAttribute("data-message-copy-value") ?? "";
 
-      const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
-      const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
       const pos = clampFloatingPosition(
         { x: e.clientX, y: e.clientY },
         { width: 256, height: selectedText ? 290 : 250 },
@@ -113,7 +151,8 @@ export function useChatContextMenu(containerRef: React.RefObject<HTMLElement | n
         left: pos.left,
         top: pos.top,
         selectedText,
-        fallbackCopyText
+        fallbackCopyText,
+        fileTarget: null
       });
     },
     [containerRef]
@@ -128,17 +167,19 @@ export interface ChatContextMenuProps {
   isRunning?: boolean;
   onClose: () => void;
   actions: ChatContextMenuActions;
+  fileActions?: ChatFileContextMenuActions;
 }
 
 /**
- * 对话区右键上下文菜单（支持复制、`/btw`、`/plan`、`/compact`、`/learn`、`/grill-me`）。
+ * 对话区右键上下文菜单（支持文本菜单及内联文件链接专属右键菜单）。
  */
 export const ChatContextMenu: React.FC<ChatContextMenuProps> = ({
   state,
   locale,
   isRunning = false,
   onClose,
-  actions
+  actions,
+  fileActions
 }) => {
   const t = useT(locale);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -170,6 +211,23 @@ export const ChatContextMenu: React.FC<ChatContextMenuProps> = ({
   }, [state.open, onClose]);
 
   if (!state.open) return null;
+
+  if (state.fileTarget && fileActions) {
+    const fileMenuNode = (
+      <ChatFileContextMenu
+        target={state.fileTarget}
+        left={state.left}
+        top={state.top}
+        locale={locale}
+        menuRef={menuRef}
+        onClose={onClose}
+        actions={fileActions}
+      />
+    );
+    return typeof document !== "undefined" && document.body
+      ? createPortal(fileMenuNode, document.body)
+      : fileMenuNode;
+  }
 
   const copyPayload = state.selectedText || state.fallbackCopyText;
   const previewText = truncateSelectionPreview(state.selectedText);

@@ -15,6 +15,7 @@ export function createDesktopRpcHandlers(
     fsSearch: (params) => runtime.fsSearch(params),
     fsRead: (params) => runtime.fsRead(params),
     fsWrite: (params) => runtime.fsWrite(params),
+    fsAuthorizeReadOnly: (params) => runtime.fsAuthorizeReadOnly(params),
     gitStatus: (params) => runtime.gitStatus(params),
     gitDiff: (params) => runtime.gitDiff(params),
     gitImageDiff: (params) => runtime.gitImageDiff(params),

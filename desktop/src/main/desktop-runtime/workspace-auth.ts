@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { DesktopSettings } from "../../shared/protocol.js";
 import {
@@ -20,6 +21,9 @@ export class WorkspaceAuthManager {
   private readonly coreAuthorizedRoots = new Set<string>();
   private readonly projectAuthorizedRoots = new Set<string>();
   private readonly coworkAuthorizedRoots = new Set<string>();
+  private readonly readOnlyPreviewFiles = new Set<string>();
+  private readonly readOnlyPreviewDirs = new Set<string>();
+  private readonly zenSessionIds = new Set<string>();
   private readonly projectsFile: string;
   private readonly scratchSessionsDir: string;
   private activeWorkspaceCwd: string;
@@ -258,6 +262,212 @@ export class WorkspaceAuthManager {
       }
     }
     return null;
+  }
+
+  private isSensitiveExternalPath(canonicalPath: string): boolean {
+    const norm = this.normalizeForCompare(canonicalPath);
+    if (isRootFilesystemPath(canonicalPath) || path.dirname(canonicalPath) === canonicalPath) {
+      return true;
+    }
+    const homeNorm = this.normalizeForCompare(this.resolveCanonicalOrAbs(os.homedir()));
+    const homeParentNorm = this.normalizeForCompare(path.dirname(this.resolveCanonicalOrAbs(os.homedir())));
+    if (norm === homeNorm || norm === homeParentNorm) {
+      return true;
+    }
+    const systemRoots =
+      process.platform === "win32"
+        ? ["c:\\windows", "c:\\program files", "c:\\program files (x86)"]
+        : ["/etc", "/proc", "/sys", "/dev"];
+    for (const sysRoot of systemRoots) {
+      if (norm === sysRoot || norm.startsWith(`${sysRoot}${path.sep}`)) {
+        return true;
+      }
+    }
+    const segments = norm.split(/[/\\]+/).filter(Boolean);
+    const sensitiveDirs = new Set([".ssh", ".gnupg", ".aws", ".kube", ".docker"]);
+    if (segments.some((seg) => sensitiveDirs.has(seg))) {
+      return true;
+    }
+    const base = path.basename(norm).toLowerCase();
+    if (
+      base === ".env" ||
+      base.startsWith(".env.") ||
+      base.endsWith(".pem") ||
+      base.endsWith(".key") ||
+      base.endsWith(".p12") ||
+      base.endsWith(".pfx") ||
+      base.startsWith("id_rsa") ||
+      base.startsWith("id_ed25519") ||
+      base === "auth.json" ||
+      base === "hub.token" ||
+      base === "credentials.json"
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private isSafeReadOnlyPreviewDir(dirCanonical: string): boolean {
+    if (isRootFilesystemPath(dirCanonical) || path.dirname(dirCanonical) === dirCanonical) {
+      return false;
+    }
+    if (this.isSensitiveExternalPath(dirCanonical)) {
+      return false;
+    }
+    const norm = this.normalizeForCompare(dirCanonical);
+    const homeNorm = this.normalizeForCompare(this.resolveCanonicalOrAbs(os.homedir()));
+    const homeParentNorm = this.normalizeForCompare(path.dirname(this.resolveCanonicalOrAbs(os.homedir())));
+    return norm !== homeNorm && norm !== homeParentNorm;
+  }
+
+  /** 注册当前会话工具调用真实访问过的非敏感外部文件/目录，仅用于只读预览 */
+  authorizeReadOnlyPreviewPath(candidatePath: string | undefined): string | null {
+    const raw = typeof candidatePath === "string" ? candidatePath.trim() : "";
+    if (!raw || raw.includes("\0")) return null;
+    const resolved = path.resolve(raw);
+    const canonical = this.resolveCanonicalOrAbs(resolved);
+    if (this.isSensitiveExternalPath(canonical)) return null;
+    try {
+      if (!fs.existsSync(canonical)) return null;
+      const st = fs.statSync(canonical);
+      if (st.isFile()) {
+        this.readOnlyPreviewFiles.add(this.normalizeForCompare(canonical));
+        const fileDir = path.dirname(canonical);
+        if (this.isSafeReadOnlyPreviewDir(fileDir)) {
+          this.readOnlyPreviewDirs.add(fileDir);
+        }
+        const projectMarkers = [
+          ".git",
+          "CMakeLists.txt",
+          "package.json",
+          "Cargo.toml",
+          "pyproject.toml",
+          "go.mod"
+        ];
+        let foundProjectRoot = false;
+        let probe = fileDir;
+        for (let depth = 0; depth < 4; depth += 1) {
+          if (!this.isSafeReadOnlyPreviewDir(probe)) break;
+          if (projectMarkers.some((marker) => fs.existsSync(path.join(probe, marker)))) {
+            this.readOnlyPreviewDirs.add(probe);
+            foundProjectRoot = true;
+            break;
+          }
+          const parent = path.dirname(probe);
+          if (parent === probe) break;
+          probe = parent;
+        }
+        if (!foundProjectRoot) {
+          const knownSubdirs = new Set([
+            "src",
+            "include",
+            "docs",
+            "test",
+            "tests",
+            "lib",
+            "scripts",
+            "samples",
+            "benchmark",
+            "packages",
+            "shared",
+            "desktop",
+            "assets"
+          ]);
+          const genericContainers = new Set([
+            "users",
+            "home",
+            "tmp",
+            "temp",
+            "desktop",
+            "documents",
+            "downloads",
+            "scratch",
+            "repos",
+            "projects",
+            "workspaces"
+          ]);
+          const dirBase = path.basename(fileDir).toLowerCase();
+          const parentDir = path.dirname(fileDir);
+          const parentBase = path.basename(parentDir).toLowerCase();
+          if (
+            knownSubdirs.has(dirBase) &&
+            !genericContainers.has(parentBase) &&
+            this.isSafeReadOnlyPreviewDir(parentDir)
+          ) {
+            this.readOnlyPreviewDirs.add(parentDir);
+          }
+        }
+        return canonical;
+      }
+      if (st.isDirectory() && this.isSafeReadOnlyPreviewDir(canonical)) {
+        this.readOnlyPreviewDirs.add(canonical);
+        return canonical;
+      }
+    } catch {
+      // catch-ok: 无法读取的外部路径忽略注册，保持只读白名单安全收敛
+    }
+    return null;
+  }
+
+  /** 判定路径是否在只读外部预览白名单或已授权工作区内 */
+  isReadOnlyPreviewPath(candidatePath: string): boolean {
+    if (this.isAuthorizedPath(candidatePath)) return true;
+    const raw = typeof candidatePath === "string" ? candidatePath.trim() : "";
+    if (!raw || raw.includes("\0")) return false;
+    const canonical = this.resolveCanonicalOrAbs(path.resolve(raw));
+    if (this.isSensitiveExternalPath(canonical)) return false;
+    if (this.readOnlyPreviewFiles.has(this.normalizeForCompare(canonical))) return true;
+    for (const dir of this.readOnlyPreviewDirs) {
+      if (this.isInsideAuthorizedRoot(dir, canonical)) return true;
+    }
+    return false;
+  }
+
+  /** 返回当前会话只读外部预览白名单目录（按登记顺序） */
+  getReadOnlyPreviewDirs(): string[] {
+    return [...this.readOnlyPreviewDirs];
+  }
+
+  /** 判断目标路径是否命中系统敏感目录或凭据文件 */
+  isSensitivePath(candidatePath: string): boolean {
+    const raw = typeof candidatePath === "string" ? candidatePath.trim() : "";
+    if (!raw || raw.includes("\0")) return true;
+    const canonical = this.resolveCanonicalOrAbs(path.resolve(raw));
+    return this.isSensitiveExternalPath(canonical);
+  }
+
+  /** 更新指定会话是否处于 Zen 无限制只读预览状态 */
+  setSessionZenMode(sessionId: string, enabled: boolean): void {
+    const id = String(sessionId ?? "").trim();
+    if (!id) return;
+    if (enabled) this.zenSessionIds.add(id);
+    else this.zenSessionIds.delete(id);
+  }
+
+  /** 判断当前是否有激活中的 Zen 会话 */
+  isZenActive(): boolean {
+    return this.zenSessionIds.size > 0;
+  }
+
+  /** 查找覆盖目标路径的最具体已授权工作区根目录（未命中返回 null） */
+  findMatchingAuthorizedRoot(candidatePath: string): string | null {
+    const raw = typeof candidatePath === "string" ? candidatePath.trim() : "";
+    if (!raw || raw.includes("\0")) return null;
+    const canonical = this.resolveCanonicalOrAbs(path.resolve(raw));
+    if (isRootFilesystemPath(canonical) || path.dirname(canonical) === canonical) return null;
+    let bestRoot: string | null = null;
+    let bestLen = -1;
+    for (const root of this.authorizedWorkspaces) {
+      const rootCanonical = this.resolveCanonicalOrAbs(root);
+      if (isRootFilesystemPath(rootCanonical) || path.dirname(rootCanonical) === rootCanonical) {
+        continue;
+      }
+      if (this.isInsideAuthorizedRoot(rootCanonical, canonical) && rootCanonical.length > bestLen) {
+        bestRoot = path.resolve(root);
+        bestLen = rootCanonical.length;
+      }
+    }
+    return bestRoot;
   }
 
   isAuthorizedPath(candidatePath: string): boolean {
