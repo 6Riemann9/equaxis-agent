@@ -324,7 +324,27 @@ test("BrowserController runs managed & CDP lifecycles, enforces redirect policy,
   assert.equal(snap.text, "Interactive Content");
   assert.equal(snap.interactive[0].id, "submit-btn");
 
+  const beforeClickIdx = env.events.length;
   await controller.click("#submit-btn");
+  const clickSeq = env.events.slice(beforeClickIdx);
+  const bringFrontIdx = clickSeq.findIndex((e) => e.method === "Page.bringToFront");
+  const mouseEvents = clickSeq
+    .map((e, idx) => ({ idx, ...e }))
+    .filter((e) => e.method === "Input.dispatchMouseEvent");
+  assert.ok(bringFrontIdx >= 0, "click() 应先调用 Page.bringToFront 唤醒窗口焦点");
+  assert.deepEqual(
+    mouseEvents.map((e) => ({
+      type: e.params?.type,
+      button: e.params?.button,
+      buttons: e.params?.buttons
+    })),
+    [
+      { type: "mouseMoved", button: "none", buttons: 0 },
+      { type: "mousePressed", button: "left", buttons: 1 },
+      { type: "mouseReleased", button: "left", buttons: 0 }
+    ]
+  );
+  assert.ok(bringFrontIdx < mouseEvents[0].idx, "Page.bringToFront 必须早于鼠标派发");
   await controller.fill("#name", "Equaxis");
   await controller.press("Enter");
   await controller.scroll({ deltaY: 200 });
@@ -344,6 +364,8 @@ test("BrowserController runs managed & CDP lifecycles, enforces redirect policy,
   await controller.stop();
   assert.equal(killed, true);
   assert.equal(fs.existsSync(createdTempProfile), false);
+  assert.equal(controller.getConsoleLogs().length, 0);
+  assert.equal(controller.getNetworkRequests().length, 0);
 
   // Guard clearManagedBrowserProfile against home/root deletion
   await assert.rejects(() => clearManagedBrowserProfile(os.homedir()), /unsafe/i);
