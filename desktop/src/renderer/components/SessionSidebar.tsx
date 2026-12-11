@@ -26,7 +26,6 @@ import { exportSessionHtmlAndDownload } from "./sidebar/SessionExportItem";
 import { clampPopoverPosition, SessionRowActionMenu, SessionTeleportPopover, SessionViewMenu } from "./sidebar/SessionRowMenus";
 import { SidebarBackgroundTasksPanel } from "./sidebar/SidebarBackgroundTasksPanel";
 import { SidebarGroupLeadingIcon, SidebarPinnedSection } from "./sidebar/SidebarPinnedSection";
-import { SidebarSwarmBucket } from "./sidebar/SidebarSwarmBucket";
 import { useSessionDrag } from "./sidebar/useSessionDrag";
 
 type ActiveMenuState =
@@ -620,8 +619,8 @@ export const SessionSidebar: React.FC = () => {
                 const isAllMode = group.kind === "all";
                 const isProject = group.kind === "project";
                 const isUnassigned = group.kind === "unassigned";
-                const swarmCount = group.swarmItems?.length ?? 0;
-                const headerCount = group.totalCount > 0 || swarmCount === 0 ? group.totalCount : swarmCount;
+                if (!isProject && !isAllMode && group.items.length === 0) return null;
+                const headerCount = group.totalCount;
                 const isCollapsed = !isAllMode && !query.trim() && Boolean(collapsedGroups[group.key]);
                 const isEditingProj = isProject && inlineEdit?.kind === "project" && inlineEdit.key === group.key;
                 const isProjMenuOpen = activeMenu?.kind === "project" && activeMenu.group.key === group.key;
@@ -693,7 +692,7 @@ export const SessionSidebar: React.FC = () => {
 
                     {(!isCollapsed || isAllMode) && (
                       <>
-                        {group.items.length === 0 && swarmCount === 0 ? (
+                        {group.items.length === 0 ? (
                           isProject ? (
                             <button type="button" data-testid={`project-empty-new-btn-${group.key}`} disabled={creating} onClick={() => void handleNewSession(group.path)} className="relative z-10 flex h-7 w-full items-center gap-1.5 rounded-md px-3 text-left text-[11.5px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)] disabled:opacity-50">
                               <Plus className="h-3 w-3 shrink-0" />
@@ -712,13 +711,6 @@ export const SessionSidebar: React.FC = () => {
                                 <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${isLongExpanded ? "rotate-180" : ""}`} />
                                 <span>{hiddenCount > 0 ? t("sx.sidebar.expandMoreSessions", { count: hiddenCount }) : t("sx.sidebar.collapseExtraSessions")}</span>
                               </button>
-                            )}
-                            {swarmCount > 0 && (
-                              <SidebarSwarmBucket
-                                groupKey={group.key} swarmItems={group.swarmItems!} activeSessionId={activeSessionId}
-                                isZh={t.locale === "zh"} autoExpand={Boolean(query.trim())}
-                                onSelectSession={(s) => void useDesktopStore.getState().selectSession(s).catch(reportActionError)}
-                              />
                             )}
                           </>
                         )}

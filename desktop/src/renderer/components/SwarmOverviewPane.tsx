@@ -94,7 +94,11 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
   const activeSwarm =
     overviewProp !== undefined
       ? overviewProp
-      : (activeSwarmId ? swarmsById[activeSwarmId] : null) ?? swarmList[0] ?? null;
+      : (activeSwarmId ? swarmsById[activeSwarmId] : null) ??
+        (activeSessionId ? swarmList.find((s) => s.sessionId === activeSessionId) ?? null : null) ??
+        swarmList.find((s) => s.workers.some((w) => w.state !== "killed")) ??
+        swarmList[0] ??
+        null;
   const listSwarmCwd = resolveSwarmCwd({ cwd, activeSessionCwd, activeSessionId, sessions, swarmsById, activeSwarmId });
   const actionSwarmCwd = activeSwarm?.cwd || listSwarmCwd;
 

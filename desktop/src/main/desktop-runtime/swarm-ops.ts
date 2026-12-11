@@ -111,6 +111,11 @@ function normalizeOverview(raw: unknown, fallbackCwd: string): P.SwarmOverviewSn
   return {
     swarmId: String(src.swarmId ?? "default"),
     cwd: typeof src.cwd === "string" ? src.cwd : fallbackCwd,
+    ...(typeof src.sessionId === "string" && src.sessionId.trim()
+      ? { sessionId: src.sessionId.trim() }
+      : typeof src.coordinatorSessionId === "string" && src.coordinatorSessionId.trim()
+        ? { sessionId: src.coordinatorSessionId.trim() }
+        : {}),
     ...(typeof src.title === "string" ? { title: src.title } : {}),
     ...(typeof src.status === "string" ? { status: src.status } : {}),
     ...(src.plan && typeof src.plan === "object" ? { plan: src.plan as P.SwarmPlanDoc } : {}),

@@ -79,6 +79,7 @@ async function loadCompiledModules() {
               'export { SwarmHiveGraph } from "./src/renderer/components/swarm/SwarmHiveGraph.tsx";',
               'export { SwarmMessageActionBanner, SwarmWorkerSessionBanner, isSwarmToolName } from "./src/renderer/components/swarm/SwarmLaunchCard.tsx";',
               'export { SidebarSwarmBucket } from "./src/renderer/components/sidebar/SidebarSwarmBucket.tsx";',
+              'export { SwarmMiniContent } from "./src/renderer/components/mini-rail/SwarmMiniContent.tsx";',
               'export { parseSwarmWorkerSession, findSessionForSwarmWorker, findReturnMainSession } from "./src/renderer/lib/swarm-sessions.ts";',
               'export { buildSidebarProjectGroups } from "./src/renderer/lib/sidebar-projects.ts";',
               'export { computeDropTarget, getZoneLabel } from "./src/renderer/lib/pane-drop-target.ts";',
@@ -506,7 +507,7 @@ test("SwarmOverviewPane SSR 验证空态、多 Worker 活跃态、消息板与 W
     "swarm-kill-worker-parser",
     "swarm-worker-card-ui-builder",
     "swarm-worker-card-verifier",
-    "swarm-worker-card-legacy-helper",
+    "swarm-killed-history-toggle",
     "swarm-board-feed",
     "swarm-board-head-seq",
     "swarm-board-msg-1",
@@ -519,10 +520,15 @@ test("SwarmOverviewPane SSR 验证空态、多 Worker 活跃态、消息板与 W
   ]) {
     assert.ok(activeHtml.includes(`data-testid="${testId}"`), `缺少 data-testid="${testId}"`);
   }
+  assert.equal(
+    activeHtml.includes('data-testid="swarm-worker-card-legacy-helper"'),
+    false,
+    "默认应隐藏已终止(killed)历史 Worker 卡片"
+  );
   assert.match(activeHtml, /等待唤醒/);
   assert.match(activeHtml, /执行中/);
   assert.match(activeHtml, /已休眠/);
-  assert.match(activeHtml, /已终止/);
+  assert.match(activeHtml, /查看已结束历史 \(1\)/);
   assert.match(activeHtml, /swarm\/parser-feat/);
 
   // 3. Worktree 有冲突态：列出冲突文件并禁用安全合入按钮
@@ -880,16 +886,16 @@ test("PixelBeeAvatar 差异化视觉、SwarmHiveGraph 蜂巢视图、SwarmLaunch
   assert.equal(wtReturnTarget?.id, "workspace-main-sess");
 });
 
-test("SwarmHiveGraph 独立 Worker 自动分簇且单簇不重叠，SwarmRosterList 防重叠与 SessionSidebar 挂载侧栏 Swarm 桶", async () => {
+test("SwarmHiveGraph 独立 Worker 自动分簇且单簇不重叠，SwarmRosterList 防重叠与 SessionSidebar 不再挂载侧栏 Swarm 桶", async () => {
   const { uiMod } = await loadCompiledModules();
   const { SwarmOverviewPane, SwarmHiveGraph, SwarmRosterList } = uiMod;
 
-  // 1. SessionSidebar 正式挂载 SidebarSwarmBucket 收纳 Swarm Worker 子对话
+  // 1. SessionSidebar 不再挂载 SidebarSwarmBucket 收纳 Swarm Worker 子对话
   const sidebarSrc = fs.readFileSync(
     path.join(desktopRoot, "src", "renderer", "components", "SessionSidebar.tsx"),
     "utf8"
   );
-  assert.equal(sidebarSrc.includes("SidebarSwarmBucket"), true, "SessionSidebar 应挂载 SidebarSwarmBucket 收纳 Swarm 子会话");
+  assert.equal(sidebarSrc.includes("SidebarSwarmBucket"), false, "SessionSidebar 不应再挂载 SidebarSwarmBucket 收纳 Swarm 子会话");
 
   // 2. <= 3 个独立命名 Worker（math-worker / greeter-worker）各自成簇，不再挤进同一「其他」六边形
   const twoWorkersSwarm = makeSampleSwarm({
@@ -979,11 +985,13 @@ test("PR-5 Swarm UX 修复：Worktree 失败态不绿显、Tabs 横向滚动、+
   assert.match(errDrawerHtml, /git merge-tree failed/);
   assert.doesNotMatch(errDrawerHtml, /data-testid="swarm-worktree-conflict-banner"/);
 
-  // 2) SwarmViewTabs 带 overflow-x-auto；SwarmHiveGraph 超 6 组展示 +N 且 zh 本地化 Completed；swarm-error-banner 带关闭按钮
+  // 2) SwarmViewTabs 带 overflow-x-auto；SwarmHiveGraph 超 6 组展示 +N 且默认过滤 killed 历史成员；swarm-error-banner 带关闭按钮
   const manyWorkers = Array.from({ length: 8 }, (_, idx) => [
-    { name: `group${idx + 1}-1`, state: idx === 0 ? "killed" : "working" },
+    { name: `group${idx + 1}-1`, state: idx === 0 ? "stopped" : "working" },
     { name: `group${idx + 1}-2`, state: "waiting" }
-  ]).flat();
+  ])
+    .flat()
+    .concat([{ name: "dead-legacy", state: "killed" }]);
   const bigSwarm = makeSampleSwarm({
     swarmId: "swarm-big",
     plan: undefined,
@@ -992,6 +1000,53 @@ test("PR-5 Swarm UX 修复：Worktree 失败态不绿显、Tabs 横向滚动、+
   const hiveBigHtml = renderToStaticMarkup(React.createElement(SwarmHiveGraph, { overview: bigSwarm, locale: "zh" }));
   assert.match(hiveBigHtml, /data-testid="swarm-hive-overflow-badge"[^>]*>\+2</);
   assert.match(hiveBigHtml, /已完成 1\/16/);
+  assert.equal(hiveBigHtml.includes("dead-legacy"), false, "SwarmHiveGraph 默认应过滤已终止(killed)历史成员");
+
+  // 2b) SwarmMessageActionBanner 与 SwarmMiniContent 默认过滤 killed 成员并在全为 killed 时回退空态
+  const { SwarmMessageActionBanner, SwarmMiniContent } = uiMod;
+  const sampleWithKilled = makeSampleSwarm();
+  useDesktopStore.setState({
+    locale: "zh",
+    swarmsById: { [sampleWithKilled.swarmId]: sampleWithKilled },
+    activeSwarmId: sampleWithKilled.swarmId,
+    activeSessionId: null
+  });
+  const bannerFilteredHtml = renderToStaticMarkup(
+    React.createElement(SwarmMessageActionBanner, {
+      locale: "zh",
+      tools: [
+        {
+          id: "t-swarm-filter",
+          name: "swarm",
+          status: "done",
+          argsSummary: '{"action":"status","swarmId":"swarm-wave2-demo"}'
+        }
+      ]
+    })
+  );
+  assert.equal(bannerFilteredHtml.includes("legacy-helper"), false, "SwarmMessageActionBanner 不应渲染 killed 头像");
+  assert.match(bannerFilteredHtml, />2\/3</);
+
+  const miniFilteredHtml = renderToStaticMarkup(
+    React.createElement(SwarmMiniContent, { locale: "zh", onRestore: () => {} })
+  );
+  assert.ok(miniFilteredHtml.includes("@parser"));
+  assert.equal(miniFilteredHtml.includes("legacy-helper"), false, "SwarmMiniContent 不应展示 killed 成员");
+
+  const onlyKilledSwarm = makeSampleSwarm({
+    swarmId: "swarm-only-killed",
+    workers: [{ name: "legacy-helper", state: "killed" }]
+  });
+  useDesktopStore.setState({
+    swarmsById: { [onlyKilledSwarm.swarmId]: onlyKilledSwarm },
+    activeSwarmId: onlyKilledSwarm.swarmId,
+    activeSessionId: null
+  });
+  const miniEmptyHtml = renderToStaticMarkup(
+    React.createElement(SwarmMiniContent, { locale: "zh", onRestore: () => {} })
+  );
+  assert.match(miniEmptyHtml, /暂无活跃 Swarm 编排/);
+  assert.equal(miniEmptyHtml.includes("legacy-helper"), false);
 
   useDesktopStore.setState({
     cwd: "/ws-a",
