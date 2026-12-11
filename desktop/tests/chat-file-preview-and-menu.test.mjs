@@ -27,7 +27,7 @@ async function loadMainModules() {
         stdin: {
           contents: [
             'export { WorkspaceAuthManager } from "./src/main/desktop-runtime/workspace-auth.ts";',
-            'export { extractAbsFilePathsFromText, registerReadOnlyPathsFromMessages, registerReadOnlyPathsFromSessionRange, registerReadOnlyPathsFromEvent, authorizeReadOnlyTarget, readWorkspaceOrExternalFile } from "./src/main/desktop-runtime/fs-read-ops.ts";'
+            'export { extractAbsFilePathsFromText, registerReadOnlyPathsFromMessages, registerReadOnlyPathsFromSessionRange, registerReadOnlyPathsFromEvent, authorizeReadOnlyTarget, readWorkspaceOrExternalFile, readWorkspaceOrExternalTree } from "./src/main/desktop-runtime/fs-read-ops.ts";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -82,6 +82,7 @@ async function loadUiModules() {
           contents: [
             'export { ChatFileContextMenu } from "./src/renderer/components/chat/ChatFileContextMenu.tsx";',
             'export { FileRichPreview, detectDualModePreviewKind, parseCsvPreviewRows, encodeSvgToDataUrl } from "./src/renderer/components/files/FileRichPreview.tsx";',
+            'export { buildEditorSelectionQuote, EditorSelectionPopover, EditorContextMenu, getParentDirectoryPath, mergeTreeChildren } from "./src/renderer/components/files/EditorSelectionActions.tsx";',
             'export { FilesEditorPane } from "./src/renderer/components/FilesEditorPane.tsx";',
             'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";'
           ].join("\n"),
@@ -133,7 +134,8 @@ test("主进程 fs-read-ops: 支持工作区富媒体读取、跨工作区工具
     registerReadOnlyPathsFromMessages,
     registerReadOnlyPathsFromSessionRange,
     authorizeReadOnlyTarget,
-    readWorkspaceOrExternalFile
+    readWorkspaceOrExternalFile,
+    readWorkspaceOrExternalTree
   } = await loadMainModules();
 
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-fs-read-ops-"));
@@ -191,6 +193,9 @@ test("主进程 fs-read-ops: 支持工作区富媒体读取、跨工作区工具
         truncated: false,
         byteLength: buf.length
       };
+    },
+    async fsTree() {
+      return [{ name: "rust-default.txt", relPath: "rust-default.txt", kind: "file" }];
     }
   };
 
@@ -393,6 +398,88 @@ test("主进程 fs-read-ops: 支持工作区富媒体读取、跨工作区工具
   });
   assert.equal(afterOneClick.readOnlyExternal, true);
   assert.match(afterOneClick.content, /One Click Authorized/);
+
+  // 7. fsTree 全量显示、跨工作区只读树以及 Zen 模式无限制浏览/读取，关闭 Zen 后立即收紧
+  fs.mkdirSync(path.join(wsMain, ".git"), { recursive: true });
+  fs.writeFileSync(path.join(wsMain, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+  fs.writeFileSync(path.join(wsMain, ".env"), "LOCAL_KEY=1\n", "utf8");
+  fs.mkdirSync(path.join(wsMain, "build"), { recursive: true });
+  fs.writeFileSync(path.join(wsMain, "build", "out.bin"), "bin", "utf8");
+  fs.mkdirSync(path.join(wsMain, "logs"), { recursive: true });
+  fs.writeFileSync(path.join(wsMain, "logs", "debug.log"), "ok", "utf8");
+
+  const defaultTree = await readWorkspaceOrExternalTree(auth, mockNativeClient, { root: wsMain });
+  assert.equal(defaultTree[0]?.name, "rust-default.txt");
+
+  const allTree = await readWorkspaceOrExternalTree(auth, mockNativeClient, {
+    root: wsMain,
+    includeAll: true
+  });
+  const gitNode = allTree.find((n) => n.name === ".git");
+  const buildNode = allTree.find((n) => n.name === "build");
+  const logsNode = allTree.find((n) => n.name === "logs");
+  const envNode = allTree.find((n) => n.name === ".env");
+  assert.ok(gitNode && gitNode.children === undefined, ".git 应展示但默认保持懒展开");
+  assert.ok(buildNode && buildNode.children === undefined, "重型目录 build/ 应展示但默认保持懒展开");
+  assert.ok(logsNode && logsNode.children?.some((c) => c.name === "debug.log"));
+  assert.ok(envNode && envNode.kind === "file");
+
+  const lazyBuildChildren = await readWorkspaceOrExternalTree(auth, mockNativeClient, {
+    root: wsMain,
+    relPath: "build",
+    includeAll: true
+  });
+  assert.ok(lazyBuildChildren.some((c) => c.name === "out.bin"));
+
+  const lazyGitChildren = await readWorkspaceOrExternalTree(auth, mockNativeClient, {
+    root: wsMain,
+    relPath: ".git",
+    includeAll: true
+  });
+  assert.ok(lazyGitChildren.some((c) => c.name === "HEAD"));
+
+  // 非 Zen 下允许只读外部目录树，但拒绝未授权外部目录
+  const extRepoTree = await readWorkspaceOrExternalTree(auth, mockNativeClient, { root: repoOther });
+  assert.ok(extRepoTree.some((n) => n.name === "src"));
+  await assert.rejects(
+    () => readWorkspaceOrExternalTree(auth, mockNativeClient, { root: outUnregistered }),
+    /Unauthorized workspace/
+  );
+
+  // 开启 Zen 后允许浏览父目录及未授权目录、并直接预览敏感文件与外部文件；关闭 Zen 后立刻恢复严格校验
+  auth.setSessionZenMode("s-zen", true);
+  const zenParentTree = await readWorkspaceOrExternalTree(auth, mockNativeClient, {
+    root: tmpBase,
+    includeAll: true
+  });
+  assert.ok(zenParentTree.some((n) => n.name === "unregistered"));
+  const zenUnregRead = await readWorkspaceOrExternalFile(auth, mockNativeClient, {
+    root: wsMain,
+    relPath: "notes.txt",
+    absPath: unregisteredTxt
+  });
+  assert.match(zenUnregRead.content, /should not be readable/);
+  const zenSecretRead = await readWorkspaceOrExternalFile(auth, mockNativeClient, {
+    root: wsMain,
+    relPath: ".env",
+    absPath: secretEnv
+  });
+  assert.match(zenSecretRead.content, /SECRET_TOKEN/);
+
+  auth.setSessionZenMode("s-zen", false);
+  await assert.rejects(
+    () => readWorkspaceOrExternalTree(auth, mockNativeClient, { root: outUnregistered }),
+    /Unauthorized workspace/
+  );
+  await assert.rejects(
+    () =>
+      readWorkspaceOrExternalFile(auth, mockNativeClient, {
+        root: wsMain,
+        relPath: ".env",
+        absPath: secretEnv
+      }),
+    /EXTERNAL_PATH_UNAUTHORIZED/
+  );
 });
 
 test("ChatFileContextMenu SSR: 工作区 HTML 与跨工作区文件呈现差异化菜单项", async () => {
@@ -739,7 +826,106 @@ test("FilesEditorPane & Store: Markdown 默认进预览、外部只读横幅与�
     assert.match(errPaneHtml, /data-testid="files-authorize-folder-btn"/);
     assert.match(errPaneHtml, /一键授权并打开/);
     assert.match(errPaneHtml, /data-testid="files-pick-folder-btn"/);
+
+    // 4. Zen 模式下展示「上一级目录」「显示全部文件」及「定位到 other」按钮
+    await useDesktopStore.getState().openFileEditor("src/solver.h", { absPath: "C:/other/solver.h" });
+    useDesktopStore.setState({ permissionMode: "zen" });
+    const zenPaneHtml = renderToStaticMarkup(React.createElement(FilesEditorPane));
+    assert.match(zenPaneHtml, /data-testid="files-tree-up-btn"/);
+    assert.match(zenPaneHtml, /data-testid="files-tree-show-all-btn"/);
+    assert.match(zenPaneHtml, /data-testid="files-tree-locate-external-btn"/);
+    assert.match(zenPaneHtml, /定位到 other/);
   } finally {
     globalThis.window = prevWindow;
   }
+});
+
+test("EditorSelectionActions & 树路径工具: 精确行号引用、选区悬浮条/右键菜单 SSR 与目录导航工具", async () => {
+  const {
+    buildEditorSelectionQuote,
+    EditorSelectionPopover,
+    EditorContextMenu,
+    getParentDirectoryPath,
+    mergeTreeChildren
+  } = await loadUiModules();
+
+  const lines = Array.from({ length: 75 }, (_, idx) => `LINE_${idx + 1} content`);
+  const fullText = lines.join("\n");
+  const startOffset = lines.slice(0, 58).join("\n").length + 1; // 行 59 开头
+  const endOffsetWithTrailingNl = lines.slice(0, 69).join("\n").length + 1; // 拖选至第 69 行末尾换行
+
+  const quote = buildEditorSelectionQuote({
+    fullText,
+    selectionStart: startOffset,
+    selectionEnd: endOffsetWithTrailingNl,
+    filePath: "C:/repo/src/solver.h",
+    lang: "cpp"
+  });
+  assert.ok(quote);
+  assert.equal(quote.startLine, 59);
+  assert.equal(quote.endLine, 69);
+  assert.equal(quote.lineRangeLabel, "59-69");
+  assert.equal(quote.locationLabel, "C:/repo/src/solver.h:59-69");
+  assert.match(quote.quoteText, /^C:\/repo\/src\/solver\.h:59-69\n```cpp\nLINE_59/);
+  assert.match(quote.quoteText, /LINE_69 content\n```$/);
+
+  assert.equal(getParentDirectoryPath("C:\\repo\\src"), "C:\\repo");
+  assert.equal(getParentDirectoryPath("C:\\repo"), "C:\\");
+  assert.equal(getParentDirectoryPath("C:\\"), null);
+  assert.equal(getParentDirectoryPath("/a/b"), "/a");
+  assert.equal(getParentDirectoryPath("/"), null);
+
+  const merged = mergeTreeChildren(
+    [{ name: ".git", relPath: ".git", kind: "dir" }],
+    ".git",
+    [{ name: "HEAD", relPath: ".git/HEAD", kind: "file" }]
+  );
+  assert.equal(merged[0].children?.[0]?.relPath, ".git/HEAD");
+
+  const popHtml = renderToStaticMarkup(
+    React.createElement(EditorSelectionPopover, {
+      selection: quote,
+      left: 200,
+      top: 260,
+      locale: "zh",
+      onQuote() {},
+      onSideAsk() {},
+      onCopy() {}
+    })
+  );
+  assert.match(popHtml, /data-testid="files-selection-popover"/);
+  assert.match(popHtml, /引用 L59-69/);
+  assert.match(popHtml, /旁路提问/);
+  assert.match(popHtml, /复制选中内容/);
+
+  const ctxHtml = renderToStaticMarkup(
+    React.createElement(EditorContextMenu, {
+      left: 180,
+      top: 220,
+      locale: "zh",
+      relPath: "src/solver.h",
+      absPath: "C:/repo/src/solver.h",
+      selection: quote,
+      isElectron: true,
+      onClose() {},
+      onQuoteSelection() {},
+      onSideAskSelection() {},
+      onCopySelection() {},
+      onCopyLocation() {},
+      onInsertFileMention() {},
+      onCopyFilePath() {},
+      onRevealInFolder() {},
+      onOpenSystemDefault() {}
+    })
+  );
+  assert.match(ctxHtml, /data-testid="files-editor-context-menu"/);
+  assert.match(ctxHtml, /solver\.h:59-69/);
+  assert.match(ctxHtml, /引用 L59-69/);
+  assert.match(ctxHtml, /旁路提问/);
+  assert.match(ctxHtml, /复制选中内容/);
+  assert.match(ctxHtml, /复制路径与行号/);
+  assert.match(ctxHtml, /作为 @引用 填入输入框/);
+  assert.match(ctxHtml, /复制文件路径/);
+  assert.match(ctxHtml, /在文件夹中显示/);
+  assert.match(ctxHtml, /使用系统默认程序打开/);
 });

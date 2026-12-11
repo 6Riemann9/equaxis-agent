@@ -230,8 +230,8 @@ export class DesktopRuntime implements DesktopRpcApi {
     return selected;
   }
 
-  async fsTree(params: { root: string; relPath?: string; depth?: number }): Promise<P.FileTreeNode[]> {
-    return await this.nativeClient.fsTree({ ...params, root: this.assertAuthorizedWorkspace(params.root, "root") });
+  async fsTree(params: { root: string; relPath?: string; depth?: number; includeAll?: boolean }): Promise<P.FileTreeNode[]> {
+    return await fsReadOps.readWorkspaceOrExternalTree(this.workspaceAuth, this.nativeClient, params);
   }
 
   async fsSearch(params: { root: string; query: string; limit?: number }): Promise<P.FileSearchResult> {
@@ -320,7 +320,9 @@ export class DesktopRuntime implements DesktopRpcApi {
   }
 
   async setPermissionMode(params: { sessionId: string; cwd: string; mode: P.PermissionMode }): Promise<P.PermissionCheckResult> {
-    return await this.agentBridge.setPermissionMode({ ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) });
+    const res = await this.agentBridge.setPermissionMode({ ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) });
+    this.workspaceAuth.setSessionZenMode(params.sessionId, params.mode === "zen");
+    return res;
   }
 
   /** 拉取工作区或全项目会话列表（全量模式跳过 git 分支探测以避免阻塞） */
@@ -385,6 +387,7 @@ export class DesktopRuntime implements DesktopRpcApi {
 
   async agentSend(params: { sessionId: string; cwd: string; sessionFile?: string; message: string; permissionMode: P.PermissionMode; reviewComments?: P.InlineReviewComment[]; images?: P.PromptImageAttachment[]; streamingBehavior?: "steer" | "followUp"; model?: { provider: string; modelId: string }; thinkingLevel?: string; executionEnv?: P.ExecutionEnv; sshHost?: string }): Promise<{ accepted: boolean; disposition?: string }> {
     const cwd = this.assertAuthorizedWorkspace(params.cwd);
+    this.workspaceAuth.setSessionZenMode(params.sessionId, params.permissionMode === "zen");
     const lock = await this.teleportService.getStatusSafe(params.sessionId);
     if (lock?.locked && lock.holder && lock.holder !== "desktop") {
       throw new Error(

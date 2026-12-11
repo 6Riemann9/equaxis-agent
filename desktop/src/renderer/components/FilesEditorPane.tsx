@@ -11,16 +11,26 @@ import {
   FolderOpen,
   ListTree,
   MoreHorizontal,
+  Quote,
   RefreshCw,
-  Save,
-  Search
+  Save
 } from "lucide-react";
 import type { FileTreeNode } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { isHtmlFilePath, joinWorkspaceAbsPath } from "../lib/chat-file-links";
 import { getDesktopClient } from "../lib/client";
-import { appendMentionAttachment } from "../lib/composer-attachments";
+import { appendMentionAttachment, appendQuoteAttachment } from "../lib/composer-attachments";
 import { useT } from "../lib/i18n";
+import {
+  buildEditorSelectionQuote,
+  buildRichPreviewSelectionQuote,
+  EditorContextMenu,
+  type EditorSelectionQuote,
+  EditorSelectionPopover,
+  getParentDirectoryPath,
+  mergeTreeChildren
+} from "./files/EditorSelectionActions";
+import { FilesTreeSidebar } from "./files/FilesTreeSidebar";
 import { detectDualModePreviewKind, FileRichPreview } from "./files/FileRichPreview";
 import {
   ensureHighlighterReady,
@@ -82,118 +92,6 @@ function writeFilesEditorPrefs(prefs: FilesEditorPrefs): void {
   }
 }
 
-function filterTreeNodes(nodes: FileTreeNode[], query: string): FileTreeNode[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return nodes;
-  const result: FileTreeNode[] = [];
-  for (const node of nodes) {
-    if (node.kind === "file") {
-      if (node.name.toLowerCase().includes(q) || node.relPath.toLowerCase().includes(q)) {
-        result.push(node);
-      }
-    } else {
-      const children = node.children ? filterTreeNodes(node.children, q) : [];
-      if (children.length > 0 || node.name.toLowerCase().includes(q)) {
-        result.push({ ...node, children });
-      }
-    }
-  }
-  return result;
-}
-
-const TreeItem: React.FC<{
-  node: FileTreeNode;
-  depth: number;
-  selectedPath: string | null;
-  editorDirty: Record<string, boolean>;
-  forceExpand: boolean;
-  collapseEpoch: number;
-  onSelectFile: (relPath: string) => void;
-}> = ({
-  node,
-  depth,
-  selectedPath,
-  editorDirty,
-  forceExpand,
-  collapseEpoch,
-  onSelectFile
-}) => {
-  const [open, setOpen] = useState(depth < 1);
-  const prevEpochRef = useRef(collapseEpoch);
-
-  useEffect(() => {
-    if (collapseEpoch !== prevEpochRef.current) {
-      prevEpochRef.current = collapseEpoch;
-      setOpen(false);
-    }
-  }, [collapseEpoch]);
-
-  const isDir = node.kind === "dir";
-  const isSelected = !isDir && selectedPath === node.relPath;
-  const isDirty = !isDir && Boolean(editorDirty[node.relPath]);
-  const isOpen = forceExpand || open;
-
-  return (
-    <div>
-      <button
-        type="button"
-        onClick={() => {
-          if (isDir) {
-            setOpen((v) => !v);
-          } else {
-            onSelectFile(node.relPath);
-          }
-        }}
-        style={{ paddingLeft: `${8 + depth * 12}px` }}
-        className={`flex w-full items-center gap-1.5 rounded-md py-1 pr-2 text-left text-[11.5px] transition-colors ${
-          isSelected
-            ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        }`}
-      >
-        {isDir ? (
-          <>
-            <NerdChevronIcon
-              direction={isOpen ? "down" : "right"}
-              className="h-3 w-3 text-[var(--text-muted)]"
-            />
-            <NerdFolderIcon open={isOpen} name={node.name} className="h-3.5 w-3.5" />
-          </>
-        ) : (
-          <>
-            <span className="w-3 shrink-0" />
-            <NerdFileIcon fileName={node.name} className="h-3.5 w-3.5" />
-          </>
-        )}
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{node.name}</span>
-        {isDirty && (
-          <span
-            title="Unsaved changes"
-            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-primary)]"
-          />
-        )}
-      </button>
-
-      {isDir && isOpen && node.children && node.children.length > 0 && (
-        <div>
-          {node.children.map((child) => (
-            <TreeItem
-              key={child.relPath}
-              node={child}
-              depth={depth + 1}
-              selectedPath={selectedPath}
-              editorDirty={editorDirty}
-              forceExpand={forceExpand}
-              collapseEpoch={collapseEpoch}
-              onSelectFile={onSelectFile}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  );
-};
-
 export const FilesEditorPane: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const theme = useDesktopStore((s) => s.theme);
@@ -201,6 +99,7 @@ export const FilesEditorPane: React.FC = () => {
   const lightCodeTheme = useDesktopStore((s) => s.settings.code.lightCodeTheme);
   const shortcuts = useDesktopStore((s) => s.settings?.shortcuts);
   const cwd = useDesktopStore((s) => s.cwd);
+  const permissionMode = useDesktopStore((s) => s.permissionMode);
   const fileTree = useDesktopStore((s) => s.fileTree);
   const treeLoading = useDesktopStore((s) => s.treeLoading);
   const activeEditorPath = useDesktopStore((s) => s.activeEditorPath);
@@ -221,6 +120,7 @@ export const FilesEditorPane: React.FC = () => {
   const setEditorDraft = useDesktopStore((s) => s.setEditorDraft);
   const saveFileEditor = useDesktopStore((s) => s.saveFileEditor);
   const setComposerAttachments = useDesktopStore((s) => s.setComposerAttachments);
+  const openSideChatWithQuote = useDesktopStore((s) => s.openSideChatWithQuote);
   const setCommandPaletteOpen = useDesktopStore((s) => s.setCommandPaletteOpen);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
@@ -239,6 +139,13 @@ export const FilesEditorPane: React.FC = () => {
   const [highlighterEpoch, setHighlighterEpoch] = useState(0);
   const [wrappedLineHeights, setWrappedLineHeights] = useState<number[] | null>(null);
   const [viewModeByPath, setViewModeByPath] = useState<Record<string, "preview" | "source">>({});
+  const [browseRoot, setBrowseRoot] = useState<string | null>(null);
+  const [showAllOverride, setShowAllOverride] = useState<boolean | null>(null);
+  const [customTree, setCustomTree] = useState<FileTreeNode[] | null>(null);
+  const [customTreeLoading, setCustomTreeLoading] = useState(false);
+  const [editorSelection, setEditorSelection] = useState<EditorSelectionQuote | null>(null);
+  const [selectionPopoverPos, setSelectionPopoverPos] = useState<{ left: number; top: number } | null>(null);
+  const [editorCtxMenu, setEditorCtxMenu] = useState<{ left: number; top: number } | null>(null);
 
   const menuRef = useRef<HTMLDivElement>(null);
   const menuPopoverRef = useRef<HTMLDivElement>(null);
@@ -263,10 +170,50 @@ export const FilesEditorPane: React.FC = () => {
     }
   }, []);
 
-  const filteredTree = useMemo(
-    () => filterTreeNodes(fileTree, treeFilter),
-    [fileTree, treeFilter]
-  );
+  const isZenMode = permissionMode === "zen";
+  const effectiveShowAll = showAllOverride ?? isZenMode;
+  const activeTreeRoot = browseRoot || cwd;
+  const usingCustomTree = Boolean(browseRoot || effectiveShowAll);
+  const displayedTreeNodes = usingCustomTree ? (customTree ?? fileTree) : fileTree;
+  const parentTreeDir = useMemo(() => getParentDirectoryPath(activeTreeRoot), [activeTreeRoot]);
+
+  useEffect(() => {
+    setBrowseRoot(null);
+    setCustomTree(null);
+  }, [cwd]);
+
+  useEffect(() => {
+    if (!usingCustomTree || !activeTreeRoot) {
+      setCustomTree(null);
+      setCustomTreeLoading(false);
+      return;
+    }
+    const api = getDesktopClient();
+    if (typeof api.fsTree !== "function") return;
+    let cancelled = false;
+    setCustomTreeLoading(true);
+    void api
+      .fsTree({
+        root: activeTreeRoot,
+        depth: 3,
+        includeAll: effectiveShowAll
+      })
+      .then((nodes) => {
+        if (!cancelled) {
+          setCustomTree(nodes);
+          setCustomTreeLoading(false);
+        }
+      })
+      .catch(() => {
+        // catch-ok: 全量或跨目录文件树枚举失败时恢复加载状态
+        if (!cancelled) {
+          setCustomTreeLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [usingCustomTree, activeTreeRoot, effectiveShowAll]);
 
   const currentRelPath = activeEditorPath;
   const hasMemoryDraft = Boolean(currentRelPath && typeof editorDrafts[currentRelPath] === "string");
@@ -544,11 +491,152 @@ export const FilesEditorPane: React.FC = () => {
     });
   };
 
-  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
-      e.preventDefault();
-      void handleSave();
+  useEffect(() => {
+    setEditorSelection(null);
+    setSelectionPopoverPos(null);
+    setEditorCtxMenu(null);
+  }, [currentRelPath]);
+
+  const copyToClipboard = (text: string) => {
+    if (!text) return;
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).catch(() => undefined);
+    }
+  };
+
+  const quoteSelectionToChat = (sel: EditorSelectionQuote) => {
+    setComposerAttachments((prev) => appendQuoteAttachment(prev, sel.quoteText));
+    setSelectionPopoverPos(null);
+  };
+
+  const sideAskSelection = (sel: EditorSelectionQuote) => {
+    openSideChatWithQuote?.(sel.quoteText);
+    setSelectionPopoverPos(null);
+  };
+
+  const syncTextareaSelection = (clientX?: number, clientY?: number) => {
+    const el = editorRef.current;
+    if (!el || !currentRelPath) return;
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? 0;
+    if (start === end) {
+      setEditorSelection(null);
+      setSelectionPopoverPos(null);
       return;
+    }
+    const next = buildEditorSelectionQuote({
+      fullText: currentDraft,
+      selectionStart: start,
+      selectionEnd: end,
+      filePath: mentionTarget || currentRelPath,
+      lang: currentLang
+    });
+    if (!next) {
+      setEditorSelection(null);
+      setSelectionPopoverPos(null);
+      return;
+    }
+    setEditorSelection(next);
+    if (typeof clientX === "number" && typeof clientY === "number") {
+      setSelectionPopoverPos({ left: clientX - 80, top: clientY + 14 });
+    } else {
+      const rect = el.getBoundingClientRect();
+      setSelectionPopoverPos({ left: rect.left + 24, top: rect.top + 12 });
+    }
+  };
+
+  const syncDomPreviewSelection = (clientX?: number, clientY?: number) => {
+    if (typeof window === "undefined" || !currentRelPath) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) {
+      setEditorSelection(null);
+      setSelectionPopoverPos(null);
+      return;
+    }
+    const next = buildRichPreviewSelectionQuote(sel.toString(), mentionTarget || currentRelPath);
+    if (!next) {
+      setEditorSelection(null);
+      setSelectionPopoverPos(null);
+      return;
+    }
+    setEditorSelection(next);
+    if (typeof clientX === "number" && typeof clientY === "number") {
+      setSelectionPopoverPos({ left: clientX - 80, top: clientY + 14 });
+    }
+  };
+
+  const handleExpandTreeDir = (relPath: string) => {
+    if (!activeTreeRoot) return;
+    const api = getDesktopClient();
+    if (typeof api.fsTree !== "function") return;
+    void api
+      .fsTree({
+        root: activeTreeRoot,
+        relPath,
+        depth: 2,
+        includeAll: effectiveShowAll
+      })
+      .then((children) => {
+        setCustomTree((prev) => mergeTreeChildren(prev ?? displayedTreeNodes, relPath, children));
+      })
+      .catch(() => {
+        // catch-ok: 懒展开子目录失败时保持原有树节点不变
+      });
+  };
+
+  const handleSelectTreeFile = (relPath: string) => {
+    if (browseRoot) {
+      void openFileEditor(relPath, { absPath: joinWorkspaceAbsPath(browseRoot, relPath) });
+    } else {
+      void openFileEditor(relPath);
+    }
+  };
+
+  const treeRootBaseName = useMemo(() => {
+    const clean = String(activeTreeRoot ?? "").trim().replace(/[\\/]+$/, "");
+    if (!clean) return "";
+    const parts = clean.split(/[/\\]+/).filter(Boolean);
+    return parts[parts.length - 1] || clean;
+  }, [activeTreeRoot]);
+
+  const externalTreeTargetRoot = useMemo(() => {
+    if (!isReadOnlyExternal || !previewFile?.resolvedRoot) return null;
+    const resolvedNorm = previewFile.resolvedRoot.replace(/[\\/]+$/, "").toLowerCase();
+    const activeNorm = String(activeTreeRoot ?? "").replace(/[\\/]+$/, "").toLowerCase();
+    return resolvedNorm && resolvedNorm !== activeNorm ? previewFile.resolvedRoot : null;
+  }, [isReadOnlyExternal, previewFile?.resolvedRoot, activeTreeRoot]);
+
+  const externalTreeBaseName = useMemo(() => {
+    if (!externalTreeTargetRoot) return "";
+    const clean = externalTreeTargetRoot.replace(/[\\/]+$/, "");
+    const parts = clean.split(/[/\\]+/).filter(Boolean);
+    return parts[parts.length - 1] || clean;
+  }, [externalTreeTargetRoot]);
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+      const lowerKey = e.key.toLowerCase();
+      if (lowerKey === "s") {
+        e.preventDefault();
+        void handleSave();
+        return;
+      }
+      if ((lowerKey === "l" || lowerKey === "e") && currentRelPath) {
+        const target = e.currentTarget;
+        const liveSel = buildEditorSelectionQuote({
+          fullText: currentDraft,
+          selectionStart: target.selectionStart ?? 0,
+          selectionEnd: target.selectionEnd ?? 0,
+          filePath: mentionTarget || currentRelPath,
+          lang: currentLang
+        });
+        if (liveSel) {
+          e.preventDefault();
+          if (lowerKey === "l") quoteSelectionToChat(liveSel);
+          else sideAskSelection(liveSel);
+          return;
+        }
+      }
     }
 
     if (e.key === "Tab" && currentRelPath && !isReadOnlyFile) {
@@ -573,61 +661,52 @@ export const FilesEditorPane: React.FC = () => {
   };
 
   const treeNode = showFileTree ? (
-    <div
-      className={`flex w-44 shrink-0 flex-col bg-[var(--bg-sidebar)] ${
-        fileTreePos === "right"
-          ? "border-l border-[var(--border-subtle)]"
-          : "border-r border-[var(--border-subtle)]"
-      }`}
-    >
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-2.5 py-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-          {t("filesTitle")}
-        </span>
-        <button
-          type="button"
-          onClick={() => void refreshFileTree()}
-          aria-label={t("refreshTree")}
-          title={t("refreshTree")}
-          className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-        >
-          <RefreshCw className={`h-3 w-3 ${treeLoading ? "animate-spin" : ""}`} />
-        </button>
-      </div>
-
-      <div className="border-b border-[var(--border-subtle)] px-2 py-1.5">
-        <div className="flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1">
-          <Search className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-          <input
-            value={treeFilter}
-            onChange={(e) => setTreeFilter(e.target.value)}
-            placeholder={t("ccs.files.filterPlaceholder")}
-            className="min-w-0 flex-1 bg-transparent text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
-          />
-        </div>
-      </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
-        {filteredTree.length === 0 ? (
-          <div className="px-2 py-4 text-center text-[11px] text-[var(--text-muted)]">
-            {t("emptyTree")}
-          </div>
-        ) : (
-          filteredTree.map((node) => (
-            <TreeItem
-              key={node.relPath}
-              node={node}
-              depth={0}
-              selectedPath={currentRelPath}
-              editorDirty={editorDirty}
-              forceExpand={Boolean(treeFilter.trim())}
-              collapseEpoch={collapseEpoch}
-              onSelectFile={(relPath) => void openFileEditor(relPath)}
-            />
-          ))
-        )}
-      </div>
-    </div>
+    <FilesTreeSidebar
+      locale={locale}
+      nodes={displayedTreeNodes}
+      treeFilter={treeFilter}
+      onTreeFilterChange={setTreeFilter}
+      fileTreePos={fileTreePos}
+      selectedPath={currentRelPath}
+      editorDirty={editorDirty}
+      collapseEpoch={collapseEpoch}
+      isLoading={treeLoading || customTreeLoading}
+      isZenMode={isZenMode}
+      effectiveShowAll={effectiveShowAll}
+      activeTreeRoot={activeTreeRoot}
+      treeRootBaseName={treeRootBaseName}
+      parentTreeDir={parentTreeDir}
+      browseRoot={browseRoot}
+      externalTreeTargetRoot={externalTreeTargetRoot}
+      externalTreeBaseName={externalTreeBaseName}
+      onGoUp={() => {
+        if (parentTreeDir) setBrowseRoot(parentTreeDir);
+      }}
+      onToggleShowAll={() => setShowAllOverride(!effectiveShowAll)}
+      onRefresh={() => {
+        if (usingCustomTree && activeTreeRoot) {
+          setCustomTreeLoading(true);
+          void getDesktopClient()
+            .fsTree?.({ root: activeTreeRoot, depth: 3, includeAll: effectiveShowAll })
+            .then((nodes) => {
+              setCustomTree(nodes);
+              setCustomTreeLoading(false);
+            })
+            .catch(() => {
+              // catch-ok: 刷新目录失败时清除加载中状态
+              setCustomTreeLoading(false);
+            });
+        } else {
+          void refreshFileTree();
+        }
+      }}
+      onLocateExternal={() => {
+        if (externalTreeTargetRoot) setBrowseRoot(externalTreeTargetRoot);
+      }}
+      onResetWorkspace={() => setBrowseRoot(null)}
+      onSelectFile={handleSelectTreeFile}
+      onExpandDir={handleExpandTreeDir}
+    />
   ) : null;
 
   return (
@@ -674,6 +753,22 @@ export const FilesEditorPane: React.FC = () => {
                 <AtSign className="h-3 w-3 text-[var(--accent-primary)]" />
                 <span>{t("fileInsertRef")}</span>
               </button>
+
+              {editorSelection && (
+                <button
+                  type="button"
+                  data-testid="files-toolbar-quote-selection-btn"
+                  onClick={() => quoteSelectionToChat(editorSelection)}
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/50 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20"
+                >
+                  <Quote className="h-3 w-3" />
+                  <span>
+                    {editorSelection.lineRangeLabel
+                      ? t("ccs.files.quoteSelectionLines", { range: editorSelection.lineRangeLabel })
+                      : t("ccs.files.quoteSelection")}
+                  </span>
+                </button>
+              )}
 
               {dualModeKind && !hasLoadFailure && (
                 <div
@@ -1054,13 +1149,25 @@ export const FilesEditorPane: React.FC = () => {
               )}
 
               {hasRichMedia || (dualModeKind && viewMode === "preview") ? (
-                <FileRichPreview
-                  previewFile={previewFile}
-                  relPath={currentRelPath}
-                  draftContent={currentDraft}
-                  dualModeKind={dualModeKind}
-                  onOpenSystemDefault={handleOpenSystemDefault}
-                />
+                <div
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden"
+                  onMouseUp={(e) => syncDomPreviewSelection(e.clientX, e.clientY)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    syncDomPreviewSelection(e.clientX, e.clientY);
+                    setSelectionPopoverPos(null);
+                    setEditorCtxMenu({ left: e.clientX, top: e.clientY });
+                  }}
+                >
+                  <FileRichPreview
+                    previewFile={previewFile}
+                    relPath={currentRelPath}
+                    draftContent={currentDraft}
+                    dualModeKind={dualModeKind}
+                    onOpenSystemDefault={handleOpenSystemDefault}
+                  />
+                </div>
               ) : isBinary ? (
                 <div className="flex flex-col items-start gap-3 p-4">
                   <div className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-[12px] text-[var(--text-muted)]">
@@ -1145,6 +1252,21 @@ export const FilesEditorPane: React.FC = () => {
                       }
                     }}
                     onKeyDown={handleEditorKeyDown}
+                    onMouseUp={(e) => syncTextareaSelection(e.clientX, e.clientY)}
+                    onKeyUp={() => syncTextareaSelection()}
+                    onSelect={() => {
+                      if (editorRef.current && editorRef.current.selectionStart === editorRef.current.selectionEnd) {
+                        setEditorSelection(null);
+                        setSelectionPopoverPos(null);
+                      }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      syncTextareaSelection(e.clientX, e.clientY);
+                      setSelectionPopoverPos(null);
+                      setEditorCtxMenu({ left: e.clientX, top: e.clientY });
+                    }}
                     style={{ tabSize }}
                     className={`equaxis-editor-code relative z-10 h-full w-full resize-none bg-transparent px-3.5 py-3 outline-none ${
                       highlightedHtml ? "equaxis-editor-textarea-hl" : "text-[var(--text-primary)]"
@@ -1162,6 +1284,54 @@ export const FilesEditorPane: React.FC = () => {
           )}
         </div>
       </div>
+
+      {editorSelection && selectionPopoverPos && !editorCtxMenu && (
+        <EditorSelectionPopover
+          selection={editorSelection}
+          left={selectionPopoverPos.left}
+          top={selectionPopoverPos.top}
+          locale={locale}
+          onQuote={() => quoteSelectionToChat(editorSelection)}
+          onSideAsk={() => sideAskSelection(editorSelection)}
+          onCopy={() => {
+            copyToClipboard(editorSelection.text);
+            setSelectionPopoverPos(null);
+          }}
+        />
+      )}
+
+      {editorCtxMenu && currentRelPath && (
+        <EditorContextMenu
+          left={editorCtxMenu.left}
+          top={editorCtxMenu.top}
+          locale={locale}
+          relPath={currentRelPath}
+          absPath={currentAbsPath}
+          selection={editorSelection}
+          isElectron={Boolean(getDesktopClient().isElectron)}
+          onClose={() => setEditorCtxMenu(null)}
+          onQuoteSelection={
+            editorSelection ? () => quoteSelectionToChat(editorSelection) : undefined
+          }
+          onSideAskSelection={
+            editorSelection ? () => sideAskSelection(editorSelection) : undefined
+          }
+          onCopySelection={
+            editorSelection ? () => copyToClipboard(editorSelection.text) : undefined
+          }
+          onCopyLocation={
+            editorSelection ? () => copyToClipboard(editorSelection.locationLabel) : undefined
+          }
+          onInsertFileMention={() => {
+            if (mentionTarget) {
+              setComposerAttachments((prev) => appendMentionAttachment(prev, mentionTarget));
+            }
+          }}
+          onCopyFilePath={() => copyToClipboard(currentAbsPath || currentRelPath)}
+          onRevealInFolder={currentAbsPath ? handleRevealInFolder : undefined}
+          onOpenSystemDefault={currentAbsPath ? handleOpenSystemDefault : undefined}
+        />
+      )}
     </div>
   );
 };

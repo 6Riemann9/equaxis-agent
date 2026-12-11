@@ -194,6 +194,18 @@ export const zhCcsChat = {
   "ccs.files.zoomFit": "适应",
   "ccs.files.pdfLoading": "正在加载 PDF 预览…",
   "ccs.files.csvTruncatedHint": "仅预览前 {shown} 行（共 {total} 行）",
+  "ccs.files.quoteSelection": "引用选中内容",
+  "ccs.files.quoteSelectionLines": "引用 L{range}",
+  "ccs.files.sideAskSelection": "旁路提问",
+  "ccs.files.copySelection": "复制选中内容",
+  "ccs.files.copyPathWithLines": "复制路径与行号",
+  "ccs.files.copyFilePath": "复制文件路径",
+  "ccs.files.treeParentDir": "上一级目录",
+  "ccs.files.treeShowAll": "显示全部文件（含隐藏与忽略项）",
+  "ccs.files.treeShowAllShort": "全部",
+  "ccs.files.treeLocateExternal": "定位到 {name}",
+  "ccs.files.treeBackWorkspace": "返回工作区",
+  "ccs.files.treeZenFullTip": "Zen 模式：可浏览任意目录与全部文件",
 
   // MiniPaneRail & mini-rail/*
   "ccs.mini.sideChatIntro": "独立瞬时便签，不污染主会话：",

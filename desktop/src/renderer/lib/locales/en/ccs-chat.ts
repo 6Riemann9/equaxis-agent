@@ -196,6 +196,18 @@ export const enCcsChat = {
   "ccs.files.zoomFit": "Fit",
   "ccs.files.pdfLoading": "Loading PDF preview…",
   "ccs.files.csvTruncatedHint": "Showing first {shown} of {total} rows",
+  "ccs.files.quoteSelection": "Quote Selection",
+  "ccs.files.quoteSelectionLines": "Quote L{range}",
+  "ccs.files.sideAskSelection": "Side Ask",
+  "ccs.files.copySelection": "Copy Selection",
+  "ccs.files.copyPathWithLines": "Copy Path & Lines",
+  "ccs.files.copyFilePath": "Copy File Path",
+  "ccs.files.treeParentDir": "Parent Folder",
+  "ccs.files.treeShowAll": "Show All Files (incl. hidden & ignored)",
+  "ccs.files.treeShowAllShort": "All",
+  "ccs.files.treeLocateExternal": "Browse {name}",
+  "ccs.files.treeBackWorkspace": "Workspace",
+  "ccs.files.treeZenFullTip": "Zen Mode: browse any folder & all files",
 
   // MiniPaneRail & mini-rail/*
   "ccs.mini.sideChatIntro": "Isolated scratchpad (ephemeral):",
