@@ -32,7 +32,8 @@
   <a href="#architecture-panorama">架构全景</a> ·
   <a href="#quick-start">极速上手</a> ·
   <a href="#capability-deep-dive">深度能力</a> ·
-  <a href="#documentation-map">文档导航</a>
+  <a href="#documentation-map">文档导航</a> ·
+  <a href="ROADMAP.md#zh-cn">路线图</a>
 </p>
 
 </div>
