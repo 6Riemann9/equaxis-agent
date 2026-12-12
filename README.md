@@ -32,7 +32,8 @@
   <a href="#architecture-panorama">Architecture</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#capability-deep-dive">Deep Dive</a> ·
-  <a href="#documentation-map">Docs</a>
+  <a href="#documentation-map">Docs</a> ·
+  <a href="ROADMAP.md">Roadmap</a>
 </p>
 
 </div>
