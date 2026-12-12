@@ -184,11 +184,19 @@ export function readDesktopHooksConfig(
   const resolvedCwd = path.resolve(cwd);
   const globalConfigPath = path.resolve(options.globalHooksFile ?? defaultHooksConfigPath());
   const projectConfigPath = path.resolve(
-    options.projectHooksFile ?? path.join(resolvedCwd, ".pi", "hooks.json")
+    options.projectHooksFile ?? hooksProtocol.projectHooksConfigPath(resolvedCwd)
   );
-  const logPath = path.resolve(
-    options.logFile ?? path.join(resolvedCwd, ".pi", "runtime", "hooks-log.jsonl")
+  const primaryLogPath = path.resolve(
+    options.logFile ?? hooksProtocol.defaultHooksLogPath(resolvedCwd)
   );
+  const legacyLogPath = path.join(resolvedCwd, ".pi", "runtime", "hooks-log.jsonl");
+  const logPath = options.logFile
+    ? primaryLogPath
+    : fs.existsSync(primaryLogPath)
+      ? primaryLogPath
+      : fs.existsSync(legacyLogPath)
+        ? legacyLogPath
+        : primaryLogPath;
 
   const globalRes = readHooksFileSafe(globalConfigPath, "global");
   const projectRes = sameNormalizedPath(globalConfigPath, projectConfigPath)
@@ -225,11 +233,14 @@ export function saveDesktopHooksConfig(
   const resolvedCwd = path.resolve(cwd);
   const scope: HookRuleScope = options.scope === "project" ? "project" : "global";
   const globalConfigPath = path.resolve(options.globalHooksFile ?? defaultHooksConfigPath());
+  const projectReadPath = path.resolve(
+    options.projectHooksFile ?? hooksProtocol.projectHooksConfigPath(resolvedCwd)
+  );
   const projectConfigPath = path.resolve(
-    options.projectHooksFile ?? path.join(resolvedCwd, ".pi", "hooks.json")
+    options.projectHooksFile ?? hooksProtocol.projectHooksWritePath(resolvedCwd)
   );
   const logPath = path.resolve(
-    options.logFile ?? path.join(resolvedCwd, ".pi", "runtime", "hooks-log.jsonl")
+    options.logFile ?? hooksProtocol.defaultHooksLogPath(resolvedCwd)
   );
   const targetPath = scope === "project" ? projectConfigPath : globalConfigPath;
 
@@ -250,7 +261,7 @@ export function saveDesktopHooksConfig(
 
   return readDesktopHooksConfig(resolvedCwd, {
     globalHooksFile: globalConfigPath,
-    projectHooksFile: projectConfigPath,
+    projectHooksFile: options.projectHooksFile ?? (scope === "project" ? projectConfigPath : projectReadPath),
     logFile: logPath
   });
 }

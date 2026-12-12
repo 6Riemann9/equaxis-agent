@@ -582,7 +582,7 @@ test("BUG-020: projects-service 读写校验 externalEditPolicy/externalEditRoot
     /absolute path/i
   );
 
-  // 4. 合法写入与去重并持久化到 .pi/equaxis.json
+  // 4. 合法写入与去重并持久化到 .equaxis/equaxis.json
   const savedCfg = await updateProjectConfig({
     projectPath: projDir,
     patch: {
@@ -595,7 +595,7 @@ test("BUG-020: projects-service 读写校验 externalEditPolicy/externalEditRoot
   assert.equal(savedCfg.externalEditPolicy, "auto");
   assert.deepEqual(savedCfg.externalEditRoots, [extraRootA, extraRootB]);
 
-  const diskEquaxis = JSON.parse(fs.readFileSync(path.join(projDir, ".pi", "equaxis.json"), "utf8"));
+  const diskEquaxis = JSON.parse(fs.readFileSync(path.join(projDir, ".equaxis", "equaxis.json"), "utf8"));
   assert.equal(diskEquaxis.reliability?.approval?.externalEditPolicy, "auto");
   assert.deepEqual(diskEquaxis.reliability?.approval?.externalEditRoots, [extraRootA, extraRootB]);
 

@@ -19,7 +19,7 @@
     "test:e2e": "playwright test --config=playwright.config.ts",
     "dev": "node scripts/dev.mjs",
     "dev:web": "node dist/main/bridge-server.mjs",
-    "start": "electron dist/main/index.mjs",
+    "start": "node scripts/start.mjs",
     "stage:package": "node scripts/stage-package.mjs",
     "verify:signing": "node scripts/verify-release-signing.mjs",
     "dist:dir": "npm run build && node scripts/stage-package.mjs && electron-builder --dir --publish never",

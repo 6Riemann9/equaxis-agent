@@ -11,7 +11,13 @@ import type {
 import { deriveSessionTitleFromMessage, isPlaceholderSessionName, stripEquaxisControlBlocks } from "../shared/session-naming.js";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
-import { defaultEquaxisHomeDir, resolvePiAgentDir } from "./settings/shared.js";
+import {
+  defaultEquaxisHomeDir,
+  resolveDesktopProjectConfigReadPath,
+  resolveDesktopProjectConfigWritePath,
+  resolvePiAgentDir
+} from "./settings/shared.js";
+import { isInsideAuthorizedSessionsRoot } from "./agent-bridge/session-helpers.js";
 import { formatSessionExportDocument } from "./session-export-html.js";
 import {
   applySandboxNetworkPatch,
@@ -150,10 +156,10 @@ export function normalizePathForCompare(targetPath: string): string {
 }
 
 const INTERNAL_WORKTREE_PATH_RE =
-  /(?:^|\/)(?:\.pi\/runtime\/worktrees|\.worktrees|\.equaxis\/worktrees)(?:\/|$)/;
+  /(?:^|\/)(?:\.pi\/runtime\/worktrees|\.equaxis\/runtime\/worktrees|\.equaxis\/projects\/[^/]+\/runtime\/worktrees|\.worktrees|\.equaxis\/worktrees)(?:\/|$)/;
 
 const INTERNAL_COMPANION_WORKSPACE_PATH_RE =
-  /(?:^|\/)\.pi\/companion\/workspaces(?:\/|$)/;
+  /(?:^|\/)(?:\.pi\/companion\/workspaces|\.equaxis\/companion\/workspaces|\.equaxis\/projects\/[^/]+\/companion\/workspaces)(?:\/|$)/;
 
 function normalizeSlashPathLower(targetPath: string): string {
   if (typeof targetPath !== "string") return "";
@@ -560,9 +566,13 @@ export function enrichRegisteredProjects(
   return sortProjects(records).map((rec) => {
     const exists = isExistingDirectory(rec.path);
     const hasEquaxisConfig =
-      exists && fs.existsSync(path.join(rec.path, ".pi", "equaxis.json"));
+      exists &&
+      (fs.existsSync(path.join(rec.path, ".equaxis", "equaxis.json")) ||
+        fs.existsSync(path.join(rec.path, ".pi", "equaxis.json")));
     const hasPiSettings =
-      exists && fs.existsSync(path.join(rec.path, ".pi", "settings.json"));
+      exists &&
+      (fs.existsSync(path.join(rec.path, ".equaxis", "settings.json")) ||
+        fs.existsSync(path.join(rec.path, ".pi", "settings.json")));
     const sessionCount = countByPath.get(normalizePathForCompare(rec.path)) ?? 0;
 
     return {
@@ -580,20 +590,26 @@ function readRawProjectConfigData(projectPath: string): {
   exists: boolean;
   equaxisConfigPath: string;
   piSettingsPath: string;
+  equaxisReadRel: string;
+  piSettingsReadRel: string;
   equaxisFile: { exists: boolean; data: Record<string, any>; error?: string };
   piSettingsFile: { exists: boolean; data: Record<string, any>; error?: string };
 } {
   const resolved = path.resolve(projectPath);
   const exists = isExistingDirectory(resolved);
-  const equaxisConfigPath = path.join(resolved, ".pi", "equaxis.json");
-  const piSettingsPath = path.join(resolved, ".pi", "settings.json");
+  const equaxisReadPath = resolveDesktopProjectConfigReadPath(resolved, "equaxis.json");
+  const piSettingsReadPath = resolveDesktopProjectConfigReadPath(resolved, "settings.json");
+  const equaxisConfigPath = resolveDesktopProjectConfigWritePath(resolved, "equaxis.json");
+  const piSettingsPath = resolveDesktopProjectConfigWritePath(resolved, "settings.json");
   return {
     resolved,
     exists,
     equaxisConfigPath,
     piSettingsPath,
-    equaxisFile: readJsonObjectSafe(equaxisConfigPath),
-    piSettingsFile: readJsonObjectSafe(piSettingsPath)
+    equaxisReadRel: path.relative(resolved, equaxisReadPath).replace(/\\/g, "/"),
+    piSettingsReadRel: path.relative(resolved, piSettingsReadPath).replace(/\\/g, "/"),
+    equaxisFile: readJsonObjectSafe(equaxisReadPath),
+    piSettingsFile: readJsonObjectSafe(piSettingsReadPath)
   };
 }
 
@@ -749,7 +765,7 @@ export async function updateProjectConfig(params: {
     throw new Error(`Invalid or missing project directory: ${files.resolved}`);
   }
   if (files.equaxisFile.error) {
-    throw new Error(`Cannot patch invalid .pi/equaxis.json: ${files.equaxisFile.error}`);
+    throw new Error(`Cannot patch invalid ${files.equaxisReadRel}: ${files.equaxisFile.error}`);
   }
 
   const { patch } = params;
@@ -874,7 +890,7 @@ export async function updateProjectConfig(params: {
   let nextPiSettings: Record<string, any> | null = null;
   if (hasPiModelPatch) {
     if (files.piSettingsFile.error) {
-      throw new Error(`Cannot patch invalid .pi/settings.json: ${files.piSettingsFile.error}`);
+      throw new Error(`Cannot patch invalid ${files.piSettingsReadRel}: ${files.piSettingsFile.error}`);
     }
     nextPiSettings = structuredClone(files.piSettingsFile.data);
     const nextProvider = patch.defaultProvider !== undefined
@@ -928,7 +944,7 @@ export function readProjectRuntimeOverrides(cwd: string): ProjectRuntimeOverride
   if (!cwd) {
     return { instructions: "", env: {}, envSignature: "" };
   }
-  const equaxisPath = path.join(path.resolve(cwd), ".pi", "equaxis.json");
+  const equaxisPath = resolveDesktopProjectConfigReadPath(cwd, "equaxis.json");
   const parsed = readJsonObjectSafe(equaxisPath);
   if (!parsed.exists || parsed.error) {
     return { instructions: "", env: {}, envSignature: "" };
@@ -970,9 +986,8 @@ export function assertValidSessionFilePath(
     throw new Error("Refusing to operate on symbolic link session file");
   }
   const realPath = fs.realpathSync.native(trimmed);
-  const sessionsRoot = getPiSessionsRootDir(piAgentHomeDir);
-  if (!isSameOrInsidePathNormalized(sessionsRoot, realPath)) {
-    throw new Error("Session file lies outside Pi sessions directory");
+  if (!isInsideAuthorizedSessionsRoot(realPath, piAgentHomeDir)) {
+    throw new Error("Session file lies outside Equaxis sessions directory");
   }
   if (path.extname(realPath).toLowerCase() !== ".jsonl") {
     throw new Error("Refusing non-.jsonl session file operation");
@@ -993,7 +1008,7 @@ export function assertValidSessionFilePath(
     throw new Error("Session file header is not valid JSON");
   }
   if (!header || typeof header !== "object" || header.type !== "session") {
-    throw new Error("Target file is not a valid Pi session JSONL file");
+    throw new Error("Target file is not a valid Equaxis session JSONL file");
   }
 
   return { realPath, header, restText };

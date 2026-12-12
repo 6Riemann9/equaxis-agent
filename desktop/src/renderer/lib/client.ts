@@ -555,6 +555,10 @@ export function createHttpBridgeClient(): EquaxisDesktopApi {
       return typeof legacyPath === "string" && legacyPath.trim() ? legacyPath.trim() : null;
     },
     systemFlashAttention: async () => {},
+    systemReload: async () => {
+      if (typeof window !== "undefined") window.location.reload();
+      return { action: "reloaded" };
+    },
     registerMcpSandboxDoc: async (html: string) => {
       const token = readBridgeToken();
       const headers: Record<string, string> = {

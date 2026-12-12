@@ -56,7 +56,7 @@ Swarm 由协调者（Coordinator）与若干专职 Worker 组成，所有状态�
 
 - **拓扑防环校验**：写入或更新 `blockedBy` 时，任务存储引擎自动执行有向无环图（DAG）环路检测，拒绝产生相互死锁的循环依赖（如 `A -> B -> A`）。
 - **单一 `in_progress` 约束**：同一 `owner` 在任一时刻只允许保持 **1** 个 `in_progress` 任务，强迫多步执行保持线性聚焦，完成后再认领下一条。
-- **会话级持久化落盘**：任务状态持久化保存至 `.pi/runtime/tasks/<sessionId>.json`，重启或断线重连后任务图不会丢失。
+- **会话级持久化落盘**：任务状态统一持久化保存至用户隔离运行态目录 `~/.equaxis/projects/<slug>-<hash12>/runtime/tasks/<sessionId>.json`（不向外部工作区写入瞬态目录），重启或断线重连后任务图不会丢失。
 - **压缩后末尾背诵（`<equaxis_active_tasks>`）与 `goal-state` 联动**：
   - 当对话发生 `compact` 或恢复会话时，系统自动在上下文尾部重新注入紧凑的 `<equaxis_active_tasks>` 摘要块，保证模型在长程后期依然紧盯剩余任务；
   - 若启用了 `goal-state` 扩展，任务列表状态与高阶目标状态机双向同步。

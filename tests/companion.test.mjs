@@ -115,7 +115,7 @@ test("companion store: teammateDirectory enforces workspace containment via path
   const store = seededStore(root);
   const teammate = store.getTeammate("scout");
   const dir = store.teammateDirectory(teammate, "/proj");
-  assert.equal(dir, path.join("/proj", ".pi", "companion", "workspaces", "scout"));
+  assert.equal(dir, path.join(store.rootDir, "workspaces", "scout"));
 
   // 禁止任意绝对路径、.. 越权、NTFS ADS 与保留设备名
   assert.throws(() => store.teammateDirectory({ ...teammate, workspace: "/abs" }, "/proj"), /escapes/i);
@@ -124,8 +124,8 @@ test("companion store: teammateDirectory enforces workspace containment via path
   assert.throws(() => store.teammateDirectory({ ...teammate, workspace: "CON.txt" }, root), /reserved device/i);
   assert.throws(() => store.createTeammate({ name: "bad-ws", workspace: "/etc" }), /absolute path|escapes/i);
 
-  // 允许位于受控 .pi/companion/workspaces 目录内的显式绝对路径
-  const controlledAbs = path.join(root, ".pi", "companion", "workspaces", "scout");
+  // 允许位于受控 companion/workspaces 目录内的显式绝对路径
+  const controlledAbs = path.join(store.rootDir, "workspaces", "scout");
   assert.equal(store.teammateDirectory({ ...teammate, workspace: controlledAbs }, root), path.resolve(controlledAbs));
 });
 
@@ -164,8 +164,9 @@ test("companion extension: uses ctx.cwd instead of startup process.cwd()", async
     { cwd: activeDir }
   );
 
-  assert.equal(CompanionStore.open(path.join(startupDir, ".pi", "companion")).getTeammate("ctx-scout"), null);
-  assert.equal(CompanionStore.open(path.join(activeDir, ".pi", "companion")).getTeammate("ctx-scout")?.name, "ctx-scout");
+  const { resolveProjectCompanionDir } = await import("#protocol/equaxis-paths");
+  assert.equal(CompanionStore.open(resolveProjectCompanionDir(startupDir)).getTeammate("ctx-scout"), null);
+  assert.equal(CompanionStore.open(resolveProjectCompanionDir(activeDir)).getTeammate("ctx-scout")?.name, "ctx-scout");
 });
 
 test("companion store: feed round-trips and tolerates corruption", () => {

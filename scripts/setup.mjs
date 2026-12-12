@@ -147,7 +147,7 @@ export function runSetup(options = {}) {
     configOk = false;
     configDetail = error instanceof Error ? error.message : String(error);
   }
-  step("Unified config (.pi/equaxis.json)", configOk, configDetail);
+  step("Unified config (.equaxis/equaxis.json)", configOk, configDetail);
 
   const doctor = runDoctor({ projectRoot, cwd: projectRoot, env, spawnSyncImpl, nodeVersion });
   const failing = (doctor.checks ?? []).filter((check) => !(check.ok ?? check.status));
@@ -175,7 +175,7 @@ export function runSetup(options = {}) {
     for (const item of steps) stdout(`${item.ok ? "✓" : "✗"} ${item.name} — ${item.detail}`);
     stdout(formatDoctorReport(doctor));
     stdout("\nNext steps:");
-    stdout("  1. Add a provider key: run /login, ~/.pi/agent/auth.json, .pi/auth.json, or OPENAI_API_KEY / DEEPSEEK_API_KEY (see docs/PROVIDER.md)");
+    stdout("  1. Add a provider key: run /login, ~/.equaxis/agent/auth.json, or OPENAI_API_KEY / DEEPSEEK_API_KEY (see docs/PROVIDER.md)");
     stdout("  2. Launch CLI agent:  npm run equaxis -- --approve");
     stdout("  3. Launch Desktop:    npm run desktop  (run `npm run desktop:build` first if unbuilt)");
   }

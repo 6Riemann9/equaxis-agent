@@ -354,7 +354,7 @@ test("M14-6: sessionsReadRange 端到端对 650 条消息无断层向上分页�
   fs.writeFileSync(unauthorizedFile, `${JSON.stringify({ type: "session", version: 3, id: "x", cwd: workspace })}\n`, "utf8");
   await assert.rejects(
     () => runtime.invokeRpc("sessionsReadRange", { sessionPath: unauthorizedFile, offset: 0, limit: 10 }),
-    /Refusing to access session outside authorized Pi storage/
+    /Refusing to access session outside authorized Equaxis storage/
   );
   await assert.rejects(
     () => runtime.invokeRpc("sessionsReadRange", { sessionPath: path.join(root, "bad.txt"), offset: 0, limit: 10 }),
@@ -370,7 +370,7 @@ test("M14-6: sessionsReadRange 端到端对 650 条消息无断层向上分页�
   }
   await assert.rejects(
     () => runtime.invokeRpc("sessionsReadRange", { sessionPath: symlinkPath, offset: 0, limit: 10 }),
-    /Refusing to access symlinked session outside authorized Pi storage/
+    /Refusing to access symlinked session outside authorized Equaxis storage/
   );
 });
 

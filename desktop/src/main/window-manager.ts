@@ -307,10 +307,33 @@ export class WindowManager {
     const entryTarget = this.options.getEntryTarget();
     const hasLaunchQuery = Boolean(opts.sessionId || opts.projectRoot || opts.compact);
     if (hasLaunchQuery || entryTarget.entryUrl) {
+      const scopeParams = {
+        sessionId: opts.sessionId,
+        projectRoot: opts.projectRoot,
+        compact: opts.compact
+      };
       const targetUrl = hasLaunchQuery
-        ? buildWindowEntryUrl(entryTarget, { sessionId: opts.sessionId, projectRoot: opts.projectRoot, compact: opts.compact })
+        ? buildWindowEntryUrl(entryTarget, scopeParams)
         : entryTarget.entryUrl!;
-      await win.loadURL(targetUrl);
+      try {
+        await win.loadURL(targetUrl);
+      } catch (err) {
+        const fallbackBase = entryTarget.fallbackEntryUrl?.trim();
+        const fallbackUrl = fallbackBase
+          ? hasLaunchQuery
+            ? buildWindowEntryUrl({ entryUrl: fallbackBase }, scopeParams)
+            : fallbackBase
+          : "";
+        if (fallbackUrl && fallbackUrl !== targetUrl && !win.isDestroyed?.()) {
+          console.warn(
+            `[Equaxis WindowManager] Failed to load URL (${targetUrl}); falling back to ${fallbackUrl}:`,
+            err instanceof Error ? err.message : String(err)
+          );
+          await win.loadURL(fallbackUrl);
+        } else {
+          throw err;
+        }
+      }
     } else if (entryTarget.htmlFilePath) {
       await win.loadFile(entryTarget.htmlFilePath);
     }

@@ -22,6 +22,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import {
+  assertPathInsideProjectOrRuntime,
+  listProjectRuntimeCandidateDirs,
+  resolveProjectRuntimeDir
+} from "#protocol/equaxis-paths";
+import { assertSafePathSegments } from "#protocol/path-safety";
 
 export const GOAL_STATE_SCHEMA_VERSION = 1;
 export const GATE_KINDS = Object.freeze(["user_gate", "quality_gate"]);
@@ -45,17 +51,22 @@ function parseTime(value) {
 }
 
 function assertWorkspacePath(projectRoot, targetPath, label) {
-  const relativePath = path.relative(path.resolve(projectRoot), path.resolve(targetPath));
-  if (relativePath.startsWith("..") || path.isAbsolute(relativePath)) {
-    throw new Error(`${label} must stay inside the project root: ${relativePath}`);
+  try {
+    assertPathInsideProjectOrRuntime(targetPath, projectRoot, { baseDirForRelative: projectRoot });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`${label} must stay inside the project or isolated runtime root: ${detail}`);
   }
 }
 
-export function goalStatePath(projectRoot, rootDir) {
-  // path.resolve resets on absolute segments on every platform, so an
-  // absolute rootDir lands outside the project and the workspace guard
-  // rejects it (path.join would embed it on POSIX).
-  return path.resolve(projectRoot, rootDir, "goal-state.json");
+export function goalStatePath(projectRoot, rootDir = ".equaxis/runtime/goals") {
+  const root = path.resolve(projectRoot);
+  if (typeof rootDir === "string" && rootDir.trim()) {
+    assertSafePathSegments(rootDir, { allowEmpty: false, allowAbsolute: true });
+  }
+  const targetDir = resolveProjectRuntimeDir(root, { rawDir: rootDir, defaultSubdir: "goals" });
+  assertWorkspacePath(root, targetDir, "goalState.rootDir");
+  return path.join(targetDir, "goal-state.json");
 }
 
 export function loadGoalState(filePath) {
@@ -250,11 +261,21 @@ export function completeGoalInGoal(goal, { summary = "", now = () => new Date().
  *
  * @param {{ projectRoot: string; rootDir?: string; now?: () => string }} options
  */
-export function createGoalStore({ projectRoot, rootDir = ".pi/runtime/goals", now = () => new Date().toISOString() } = {}) {
+export function createGoalStore({ projectRoot, rootDir = ".equaxis/runtime/goals", now = () => new Date().toISOString() } = {}) {
   const root = path.resolve(projectRoot);
   const file = goalStatePath(root, rootDir);
   assertWorkspacePath(root, file, "goalState.rootDir");
-  let state = loadGoalState(file) ?? { schemaVersion: GOAL_STATE_SCHEMA_VERSION, activeGoalId: null, goals: {} };
+  let loaded = loadGoalState(file);
+  if (!loaded) {
+    for (const candidateDir of listProjectRuntimeCandidateDirs(root, { rawDir: rootDir, defaultSubdir: "goals" })) {
+      const legacyFile = path.join(candidateDir, "goal-state.json");
+      if (legacyFile !== file) {
+        loaded = loadGoalState(legacyFile);
+        if (loaded) break;
+      }
+    }
+  }
+  let state = loaded ?? { schemaVersion: GOAL_STATE_SCHEMA_VERSION, activeGoalId: null, goals: {} };
 
   const save = () => {
     saveGoalState(file, state);

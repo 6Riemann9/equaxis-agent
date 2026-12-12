@@ -243,14 +243,14 @@ export class CompanionStore {
   teammateDirectory(teammate, projectRoot) {
     const raw = String(teammate?.workspace ?? teammate?.name ?? "").trim();
     if (!raw) throw new Error("teammate workspace is required");
-    const workspacesRoot = path.join(projectRoot, ".pi", "companion", "workspaces");
+    const workspacesRoot = path.join(this.rootDir, "workspaces");
     if (path.isAbsolute(raw)) {
       const checked = assertPathInsideBase(raw, workspacesRoot, {
         allowAbsolute: true,
         rejectTraversal: true,
         rejectUnc: true
       });
-      return /^[A-Za-z]:/.test(projectRoot) || !projectRoot.startsWith("/") ? checked.absPath : raw;
+      return /^[A-Za-z]:/.test(this.rootDir) || !this.rootDir.startsWith("/") ? checked.absPath : raw;
     }
     const segs = assertSafePathSegments(raw, {
       allowAbsolute: false,
@@ -266,8 +266,8 @@ export class CompanionStore {
     return segs.length ? path.join(workspacesRoot, ...segs) : workspacesRoot;
   }
 
-  teammateHome(teammate, projectRoot) {
-    return path.join(projectRoot, ".pi", "companion", "home", teammate.name);
+  teammateHome(teammate, _projectRoot) {
+    return path.join(this.rootDir, "home", teammate.name);
   }
 
   webhookCredentialFile() {

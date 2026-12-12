@@ -1,7 +1,7 @@
 use super::resolve_checkpoint_target;
 use super::shadow_git::{
     collect_workspace_candidates, elapsed_ms_rounded, ensure_shadow_repo, execute_git,
-    prepare_shadow_git_command, resolve_shadow_dir, run_shadow_checked, shadow_repo_lock,
+    prepare_shadow_git_command, resolve_shadow_dir_for_read, run_shadow_checked, shadow_repo_lock,
     stage_candidates_to_temp_index,
 };
 use super::types::{
@@ -174,7 +174,7 @@ fn truncate_utf8_lossy(bytes: &[u8], was_truncated: bool) -> String {
 pub fn checkpoint_diff(params: CheckpointDiffParams) -> Result<CheckpointDiffResult, String> {
     let start = Instant::now();
     let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
-    let shadow_dir = resolve_shadow_dir(&canon_cwd, params.shadow_dir.as_deref())?;
+    let shadow_dir = resolve_shadow_dir_for_read(&canon_cwd, params.shadow_dir.as_deref())?;
 
     let from_raw = params
         .from

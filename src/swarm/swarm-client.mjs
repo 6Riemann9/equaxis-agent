@@ -3,6 +3,7 @@ import path from "node:path";
 import { createHubDaemonManager } from "../hub-daemon.mjs";
 import { requestJson } from "../hub-daemon/http-utils.mjs";
 import { createLazyService } from "../lazy-lifecycle.mjs";
+import { listProjectRuntimeCandidateDirs, resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { createBoardStore, listSwarmIds, resolveSwarmDir } from "./board-store.mjs";
 import { createRosterStore } from "./roster-store.mjs";
 
@@ -111,32 +112,33 @@ async function probeHubStateDir(stateDir) {
   return null;
 }
 
-/** 扫描当前项目 `.pi/runtime/swarms/.hub-cli-*` 目录，发现并复用同项目下已启动且存活的 CLI Hub */
+/** 扫描当前项目专属用户隔离 swarms 目录下的 `.hub-cli-*`（并兼容旧工作区路径），复用存活 CLI Hub */
 async function discoverProjectLocalHub(resolvedRoot) {
-  const swarmsRoot = path.join(resolvedRoot, ".pi", "runtime", "swarms");
-  if (!fs.existsSync(swarmsRoot)) return null;
-  let entries = [];
-  try {
-    entries = fs.readdirSync(swarmsRoot, { withFileTypes: true });
-  } catch {
-    // catch-ok: 无法读取 swarms 目录时退回无外部 Hub
-    return null;
-  }
   const candidates = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !entry.name.startsWith(".hub-cli-")) continue;
-    const candidateDir = path.join(swarmsRoot, entry.name);
-    for (const fileName of ["hub.state.json", "state.json"]) {
-      const stateFile = path.join(candidateDir, fileName);
-      if (!fs.existsSync(stateFile)) continue;
-      try {
-        const stat = fs.statSync(stateFile);
-        const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-        if (parsed?.pid !== undefined && !isPidAlive(Number(parsed.pid))) continue;
-        candidates.push({ dir: candidateDir, mtimeMs: stat.mtimeMs });
-        break;
-      } catch {
-        // catch-ok: 忽略损坏或写入瞬态的 Hub 状态文件
+  for (const swarmsRoot of listProjectRuntimeCandidateDirs(resolvedRoot, { defaultSubdir: "swarms" })) {
+    if (!fs.existsSync(swarmsRoot)) continue;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(swarmsRoot, { withFileTypes: true });
+    } catch {
+      // catch-ok: 无法读取 swarms 目录时退回无外部 Hub
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith(".hub-cli-")) continue;
+      const candidateDir = path.join(swarmsRoot, entry.name);
+      for (const fileName of ["hub.state.json", "state.json"]) {
+        const stateFile = path.join(candidateDir, fileName);
+        if (!fs.existsSync(stateFile)) continue;
+        try {
+          const stat = fs.statSync(stateFile);
+          const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+          if (parsed?.pid !== undefined && !isPidAlive(Number(parsed.pid))) continue;
+          candidates.push({ dir: candidateDir, mtimeMs: stat.mtimeMs });
+          break;
+        } catch {
+          // catch-ok: 忽略损坏或写入瞬态的 Hub 状态文件
+        }
       }
     }
   }
@@ -206,7 +208,10 @@ export function createSwarmClient({
       // 纯 CLI 独立拉起时使用隔离状态目录，防止与未就绪全局锁冲突；并通过环境变量透传给子 Worker
       const localStateDir = explicitStateDir
         ? path.resolve(explicitStateDir)
-        : path.join(resolvedRoot, ".pi", "runtime", "swarms", `.hub-cli-${process.pid}`);
+        : path.join(
+            resolveProjectRuntimeDir(resolvedRoot, { defaultSubdir: "swarms" }),
+            `.hub-cli-${process.pid}`
+          );
       if (!explicitStateDir) {
         ownedTempStateDir = localStateDir;
       }

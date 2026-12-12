@@ -1,8 +1,10 @@
 import path from "node:path";
+import { ensureGitInfoExcludeRules } from "#protocol/equaxis-paths";
 import { killProcessTree } from "#sandbox/process-tree";
 import { createDefaultPiRpcSessionBackend } from "./pi-rpc-backend.mjs";
 import { validateSafePiRpcSpawnArgs } from "./rpc-helpers.mjs";
 import {
+  REPO_ROOT,
   createHubError,
   isPidAlive,
   normalizeFsPathForCompare,
@@ -116,12 +118,21 @@ function wrapManagedSessionBackendError(error, defaultCode, defaultMessage, acti
   ) {
     mappedCode = "EAUTHREQUIRED";
     statusCode = 400;
+  } else if (
+    defaultCode === "EBACKENDSTART" &&
+    /Unknown provider|Unknown model|Model not found/i.test(rawMsg)
+  ) {
+    mappedCode = "EMODELFAILED";
+    statusCode = 400;
   } else if (/already processing|specify streamingBehavior/i.test(rawMsg)) {
     mappedCode = "EBUSY";
     statusCode = 409;
   } else if (/timed?\s*out/i.test(rawMsg)) {
     mappedCode = "ETIMEOUT";
     statusCode = 504;
+  } else if (/(?:Pi|Equaxis|Agent)?\s*RPC process exited|code=\d+/i.test(rawMsg)) {
+    mappedCode = "ERPCEXIT";
+    statusCode = 500;
   } else if (/ECONNREFUSED|ENOTFOUND|ECONNRESET|fetch failed|connect ECONN/i.test(rawMsg)) {
     mappedCode = "EUPSTREAMUNREACHABLE";
     statusCode = 502;
@@ -557,6 +568,7 @@ export function createManagedSessionRegistry({
           ? rawParams.thinkingLevel.trim()
           : undefined;
 
+      ensureGitInfoExcludeRules(requestedCwd, { ownPackageRoot: REPO_ROOT });
       const startCursor = eventBuffer.getLatestCursor();
       const entry = {
         sessionId,
@@ -643,7 +655,12 @@ export function createManagedSessionRegistry({
           }).catch(() => false);
         }
         if (failedPid) trackedChildPids.delete(failedPid);
-        throw err;
+        throw wrapManagedSessionBackendError(
+          err,
+          "EBACKENDSTART",
+          "Failed to start managed session backend",
+          token
+        );
       }
 
       const pid = entry.pid ?? extractBackendPid(backend);

@@ -238,7 +238,17 @@ test("真实 Pi InteractiveMode + equaxis-tui.ts 全流程与 mode.updateTermina
   const themeFiles = listThemeJsonFiles(path.join(repoRoot, ".pi", "themes"));
 
   const agentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-title-tui-"));
-  t.after(() => fs.rmSync(agentSandbox, { recursive: true, force: true }));
+  const prevPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevPiOffline = process.env.PI_OFFLINE;
+  process.env.PI_CODING_AGENT_DIR = agentSandbox;
+  process.env.PI_OFFLINE = "1";
+  t.after(() => {
+    if (prevPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevPiAgentDir;
+    if (prevPiOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = prevPiOffline;
+    fs.rmSync(agentSandbox, { recursive: true, force: true });
+  });
 
   class TitleSpyTerminal {
     constructor() {

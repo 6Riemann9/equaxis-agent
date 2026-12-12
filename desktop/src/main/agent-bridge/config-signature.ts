@@ -224,6 +224,11 @@ export function computeRuntimeConfigSignature(params: {
 
   appendConfigFileToHash(hash, "user_pi_auth", path.join(resolvedAgentDir, "auth.json"));
   appendConfigFileToHash(hash, "user_pi_models", path.join(resolvedAgentDir, "models.json"));
+  const legacyPiAgentDir = path.join(resolveEquaxisUserHomeDir(params.piAgentHomeDir), ".pi", "agent");
+  if (!isSameFsPath(legacyPiAgentDir, resolvedAgentDir)) {
+    appendConfigFileToHash(hash, "legacy_pi_auth", path.join(legacyPiAgentDir, "auth.json"));
+    appendConfigFileToHash(hash, "legacy_pi_models", path.join(legacyPiAgentDir, "models.json"));
+  }
   const directPiHome = params.piAgentHomeDir?.trim() ? path.resolve(params.piAgentHomeDir.trim()) : "";
   if (directPiHome && !isSameFsPath(directPiHome, resolvedAgentDir)) {
     // 兼容直接传入 agent 目录平铺 auth.json/models.json 的单测夹具
@@ -246,6 +251,11 @@ export function computeRuntimeConfigSignature(params: {
   );
   appendConfigFileToHash(
     hash,
+    "project_equaxis_auth",
+    resolvedCwd ? path.join(resolvedCwd, ".equaxis", "auth.json") : undefined
+  );
+  appendConfigFileToHash(
+    hash,
     "project_pi_auth",
     resolvedCwd ? path.join(resolvedCwd, ".pi", "auth.json") : undefined
   );
@@ -257,10 +267,20 @@ export function computeRuntimeConfigSignature(params: {
   );
   appendConfigFileToHash(
     hash,
+    "project_mcp_equaxis",
+    resolvedCwd ? path.join(resolvedCwd, ".equaxis", "mcp.json") : undefined
+  );
+  appendConfigFileToHash(
+    hash,
     "project_mcp_pi",
     resolvedCwd ? path.join(resolvedCwd, ".pi", "mcp.json") : undefined
   );
   appendConfigFileToHash(hash, "global_equaxis", globalEquaxisPath);
+  appendConfigFileToHash(
+    hash,
+    "project_equaxis_modern",
+    resolvedCwd ? path.join(resolvedCwd, ".equaxis", "equaxis.json") : undefined
+  );
   appendConfigFileToHash(
     hash,
     "project_equaxis",
@@ -269,10 +289,20 @@ export function computeRuntimeConfigSignature(params: {
   appendConfigFileToHash(hash, "global_hooks", params.hooksGlobalFile);
   appendConfigFileToHash(
     hash,
+    "project_hooks_modern",
+    resolvedCwd ? path.join(resolvedCwd, ".equaxis", "hooks.json") : undefined
+  );
+  appendConfigFileToHash(
+    hash,
     "project_hooks",
     resolvedCwd ? path.join(resolvedCwd, ".pi", "hooks.json") : undefined
   );
   appendSkillsDirToHash(hash, "user_skills", params.userSkillsDir);
+  appendSkillsDirToHash(
+    hash,
+    "project_skills_modern",
+    resolvedCwd ? path.join(resolvedCwd, ".equaxis", "skills") : undefined
+  );
   appendSkillsDirToHash(
     hash,
     "project_skills",

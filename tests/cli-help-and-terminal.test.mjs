@@ -51,14 +51,19 @@ test("cli-help and cli-formatters produce grouped clean output", () => {
   const helpText = renderCliHelp(null, { version: "0.1.0", profile: "full", caps });
   assert.match(helpText, /Core & Health/);
   assert.match(helpText, /Models & Config/);
-  assert.match(helpText, /--pi-help/);
+  assert.equal(helpText.includes("--pi-help"), false);
+  assert.equal(helpText.includes("Equaxis/Pi"), false);
 
   const subHelp = renderCliHelp("model", { caps });
   assert.match(subHelp, /equaxis model/);
 
   const verText = renderCliVersion({ version: "0.1.0", piVersion: "1.3.0", nodeVersion: "22.22.0", caps });
   assert.match(verText, /equaxis v0\.1\.0/);
-  assert.match(verText, /pi v1\.3\.0/);
+  assert.equal(verText.includes("pi v1.3.0"), false);
+
+  const verJson = JSON.parse(renderCliVersion({ version: "0.1.0", runtimeVersion: "1.8.0", nodeVersion: "22.22.0", json: true, caps }));
+  assert.equal(verJson.runtimeVersion, "1.8.0");
+  assert.equal(Object.hasOwn(verJson, "piVersion"), false);
 
   const prettyDoc = formatPrettyDoctorReport(
     {

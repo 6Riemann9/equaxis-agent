@@ -116,7 +116,7 @@ function computeGitFingerprint(cwd: string): string | null {
 function inspectExecutableRisks(cwd: string): { hasExecutableConfig: boolean; riskItems: string[] } {
   const { canonicalPath } = normalizeTrustPath(cwd);
   const riskItems: string[] = [];
-  for (const rel of [".pi/hooks.json", ".pi/mcp.json", ".mcp.json"]) {
+  for (const rel of [".equaxis/hooks.json", ".equaxis/mcp.json", ".pi/hooks.json", ".pi/mcp.json", ".mcp.json"]) {
     const abs = path.join(canonicalPath, rel);
     try {
       if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
@@ -126,20 +126,22 @@ function inspectExecutableRisks(cwd: string): { hasExecutableConfig: boolean; ri
       // catch-ok: 单文件探测失败跳过，不影响其余风险检查。
     }
   }
-  const extDir = path.join(canonicalPath, ".pi", "extensions");
-  try {
-    if (fs.existsSync(extDir) && fs.statSync(extDir).isDirectory()) {
-      for (const entry of fs.readdirSync(extDir, { withFileTypes: true })) {
-        if (entry.name.startsWith(".") || entry.name === "vendor" || BUILTIN_EXTENSION_NAMES.has(entry.name)) {
-          continue;
-        }
-        if (entry.isDirectory() || /\.(?:ts|tsx|js|mjs|cjs)$/i.test(entry.name)) {
-          riskItems.push(`.pi/extensions/${entry.name}`);
+  for (const dirName of [".equaxis", ".pi"]) {
+    const extDir = path.join(canonicalPath, dirName, "extensions");
+    try {
+      if (fs.existsSync(extDir) && fs.statSync(extDir).isDirectory()) {
+        for (const entry of fs.readdirSync(extDir, { withFileTypes: true })) {
+          if (entry.name.startsWith(".") || entry.name === "vendor" || BUILTIN_EXTENSION_NAMES.has(entry.name)) {
+            continue;
+          }
+          if (entry.isDirectory() || /\.(?:ts|tsx|js|mjs|cjs)$/i.test(entry.name)) {
+            riskItems.push(`${dirName}/extensions/${entry.name}`);
+          }
         }
       }
+    } catch {
+      // catch-ok: 读取扩展目录失败安全跳过。
     }
-  } catch {
-    // catch-ok: 读取扩展目录失败安全跳过。
   }
   return { hasExecutableConfig: riskItems.length > 0, riskItems };
 }

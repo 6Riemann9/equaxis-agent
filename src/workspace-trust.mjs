@@ -376,6 +376,8 @@ export function inspectWorkspaceExecutableRisks(cwd) {
   const riskItems = [];
 
   const candidateFiles = [
+    ".equaxis/hooks.json",
+    ".equaxis/mcp.json",
     ".pi/hooks.json",
     ".pi/mcp.json",
     ".mcp.json"
@@ -391,20 +393,22 @@ export function inspectWorkspaceExecutableRisks(cwd) {
     }
   }
 
-  const extDir = path.join(canonicalPath, ".pi", "extensions");
-  try {
-    if (fs.existsSync(extDir) && fs.statSync(extDir).isDirectory()) {
-      for (const entry of fs.readdirSync(extDir, { withFileTypes: true })) {
-        if (entry.name.startsWith(".")) continue;
-        if (entry.name === "vendor") continue;
-        if (BUILTIN_EXTENSION_NAMES.has(entry.name)) continue;
-        if (entry.isDirectory() || /\.(?:ts|tsx|js|mjs|cjs)$/i.test(entry.name)) {
-          riskItems.push(`.pi/extensions/${entry.name}`);
+  for (const configDirName of [".equaxis", ".pi"]) {
+    const extDir = path.join(canonicalPath, configDirName, "extensions");
+    try {
+      if (fs.existsSync(extDir) && fs.statSync(extDir).isDirectory()) {
+        for (const entry of fs.readdirSync(extDir, { withFileTypes: true })) {
+          if (entry.name.startsWith(".")) continue;
+          if (entry.name === "vendor") continue;
+          if (BUILTIN_EXTENSION_NAMES.has(entry.name)) continue;
+          if (entry.isDirectory() || /\.(?:ts|tsx|js|mjs|cjs)$/i.test(entry.name)) {
+            riskItems.push(`${configDirName}/extensions/${entry.name}`);
+          }
         }
       }
+    } catch {
+      // catch-ok: extensions 目录读取异常时安全忽略。
     }
-  } catch {
-    // catch-ok: .pi/extensions 读取异常时安全忽略。
   }
 
   return {

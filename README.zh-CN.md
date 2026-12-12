@@ -82,7 +82,7 @@ Equaxis 解决的不是“再写一个对话套壳”，而是把具备完整工
 | `#memory` | `packages/memory/*` | **仅单向依赖 `#protocol/*`**。纯 Node.js ESM 四层 Markdown 文件记忆栈（`store`、`retriever`、`dreamer`、`wiki-graph`、`transcripts`、`scanner`、`secrets`、`paths`）。 |
 | `#observability` | `packages/observability/*` | **仅单向依赖 `#protocol/*`**。`TelemetryHub` 事件/Span 总线、自动轮转 JSONL 存储、`redactWithStats` 分级脱敏、GenAI OTLP/HTTP 导出器、`DoctorRegistry` 与诊断包生成器。 |
 
-#### 3 档运行 Profile（`src/runtime-profiles.mjs` · `.pi/equaxis.json`）
+#### 3 档运行 Profile（`src/runtime-profiles.mjs` · `.equaxis/equaxis.json`）
 
 可通过 `--profile <name>` 或环境变量 `EQUAXIS_PROFILE=<name>` 按需切换：
 
@@ -107,7 +107,7 @@ Equaxis 解决的不是“再写一个对话套壳”，而是把具备完整工
 # 全局安装
 npm install -g equaxis-agent
 
-# 配置模型凭据（或在 TUI 内执行 /login，与桌面端共享 ~/.pi/agent/auth.json）
+# 配置模型凭据（或在 TUI 内执行 /login，与桌面端共享 ~/.equaxis/agent/auth.json）
 $env:OPENAI_API_KEY = "<your-key>"      # DeepSeek / Anthropic / Google / models.json 参见 docs/PROVIDER.md
 
 # 启动受治理的交互运行时
@@ -115,7 +115,7 @@ equaxis --approve   # 仅对本次运行生效
 ```
 
 > [!TIP]
-> **跨端凭据目录对齐（v1.5.0）**：CLI 与 Equaxis Desktop 统一遵循 `PI_CODING_AGENT_DIR`（未设置时默认 `~/.pi/agent/`），共享 `auth.json`、`models.json` 与 `settings.json`，并支持项目级 `.pi/auth.json` 覆盖。
+> **跨端凭据目录对齐（v1.5.0）**：CLI 与 Equaxis Desktop 统一遵循 `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR`（未设置时默认 `~/.equaxis/agent/`，首次启动自动无损迁移历史 `~/.pi/agent/`），共享 `auth.json`、`models.json` 与 `settings.json`，并支持项目级 `.equaxis/auth.json`（兼容 `.pi/auth.json`）覆盖。
 
 ### 2. 从源码构建、桌面端与自托管 Hub
 
@@ -187,7 +187,7 @@ docker compose -f deploy/docker-compose.yml up -d --build   # 或通过非 root 
 <summary><strong>2. Multi-Agent Swarm、Companion (M0–M20+) 与隔离子代理</strong></summary>
 
 - **Equaxis 原生 Swarm（`.pi/extensions/swarm.ts` + `src/swarm/`）**：基于协同公告板（`swarm`、`post_message`、`read_board`、`swarm_wait`）支持单 Worker 启动、同构并发池（`n = 1..8`）、分片子任务（`tasks`）、历史上下文分叉（`fork`）、原地热切模型（`swarmSwitchModel`）、Worktree 隔离与冲突预检合并（`merge` / `rebase` / `squash`）及成本熔断；桌面端内置蜂巢拓扑与 Diff 抽屉（`SwarmOverviewPane`、`SwarmHiveGraph`、`SwarmWorktreeDrawer`）。
-- **Companion 持久队友（`scripts/companion.mjs` · `docs/COMPANION.md`）**：拥有独立工作区（`.pi/companion/workspaces/<name>/`）与私有 `HOME`，支持 `DELEGATE`（含 CJK 二元组自动路由与 `MAX_DELEGATION_DEPTH = 3` 防环）、`MESSAGE`、`HIRE`（`MAX_TEAMMATES = 8`）、`patch`/`revert` 冲突保护（`409`）、移动端审批桥接、SSE 实时事件流与零构建 PWA。
+- **Companion 持久队友（`scripts/companion.mjs` · `docs/COMPANION.md`）**：拥有独立工作区（`~/.equaxis/projects/<slug>-<hash>/companion/workspaces/<name>/`）与私有 `HOME`，支持 `DELEGATE`（含 CJK 二元组自动路由与 `MAX_DELEGATION_DEPTH = 3` 防环）、`MESSAGE`、`HIRE`（`MAX_TEAMMATES = 8`）、`patch`/`revert` 冲突保护（`409`）、移动端审批桥接、SSE 实时事件流与零构建 PWA。
 - **DAG 子代理引擎（`.pi/extensions/subagent-engine.ts`）**：按模型并发分桶的隔离进程 DAG 调度，内置环境变量擦除、交付证据校验与 no-replay 重试。
 
 </details>

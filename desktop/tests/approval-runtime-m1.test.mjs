@@ -1009,7 +1009,15 @@ rl.on("line", (line) => {
   });
   assert.equal(resolved.ok, true);
   assert.equal(resolved.rememberedRule?.signature, "bash:git push");
-  const prematureDecisionFile = path.join(workspaceDir, ".pi", "runtime", "approvals", "decisions", "apr-race-1.json");
+  const { resolveProjectRuntimeDir } = await import(
+    pathToFileURL(path.join(repoRoot, "packages", "protocol", "equaxis-paths.mjs")).href
+  );
+  const prematureDecisionFile = path.join(
+    resolveProjectRuntimeDir(workspaceDir),
+    "approvals",
+    "decisions",
+    "apr-race-1.json"
+  );
   assert.equal(fs.existsSync(prematureDecisionFile), false, "RPC/Hub handled approval must not race-write decision file first");
 
   // 2) HubDaemonBackend.resolveApprovalDialog 对未知审批直接返回 false，绝不盲发 POST /approvals/resolve 404
@@ -1042,7 +1050,12 @@ rl.on("line", (line) => {
     decision: "deny"
   });
   assert.equal(offlineRes.ok, true);
-  const offlineDecisionFile = path.join(workspaceDir, ".pi", "runtime", "approvals", "decisions", "apr-offline-queue-1.json");
+  const offlineDecisionFile = path.join(
+    resolveProjectRuntimeDir(workspaceDir),
+    "approvals",
+    "decisions",
+    "apr-offline-queue-1.json"
+  );
   assert.equal(fs.existsSync(offlineDecisionFile), true);
   assert.equal(JSON.parse(fs.readFileSync(offlineDecisionFile, "utf8")).decision, "deny");
 });

@@ -80,6 +80,7 @@ export function readMcpConfig(
 ): McpConfigData {
   const resolvedCwd = path.resolve(cwd);
   const projectCandidates = [
+    path.join(resolvedCwd, ".equaxis", "mcp.json"),
     path.join(resolvedCwd, ".pi", "mcp.json"),
     path.join(resolvedCwd, ".mcp.json")
   ];

@@ -137,9 +137,15 @@ try {
  * per provider/model gives a live spend picture for diagnostics.
  */
 function collectSessionCosts() {
+  const defaultSessionsRoot = (() => {
+    const primary = path.join(os.homedir(), ".equaxis", "agent", "sessions");
+    if (fs.existsSync(primary)) return primary;
+    const legacy = path.join(os.homedir(), ".pi", "agent", "sessions");
+    return fs.existsSync(legacy) ? legacy : primary;
+  })();
   const sessionsRoot =
     process.env.PI_CODING_AGENT_SESSION_DIR ??
-    path.join(os.homedir(), ".pi", "agent", "sessions");
+    defaultSessionsRoot;
   const encoded = `--${projectRoot.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
   const sessionDir = path.join(sessionsRoot, encoded);
   if (!fs.existsSync(sessionDir)) return null;
@@ -206,9 +212,15 @@ function collectSessionCosts() {
  * most recent session file as `equaxis-reliability-state` entries.
  */
 function findLatestReliabilityState() {
+  const defaultSessionsRoot = (() => {
+    const primary = path.join(os.homedir(), ".equaxis", "agent", "sessions");
+    if (fs.existsSync(primary)) return primary;
+    const legacy = path.join(os.homedir(), ".pi", "agent", "sessions");
+    return fs.existsSync(legacy) ? legacy : primary;
+  })();
   const sessionsRoot =
     process.env.PI_CODING_AGENT_SESSION_DIR ??
-    path.join(os.homedir(), ".pi", "agent", "sessions");
+    defaultSessionsRoot;
   if (!fs.existsSync(sessionsRoot)) return null;
   let newest = null;
   for (const dirName of fs.readdirSync(sessionsRoot)) {

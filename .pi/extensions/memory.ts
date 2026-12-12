@@ -350,7 +350,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       const cfg = memoryConfig();
       if (cfg.enabled === false || cfg.backend === "unconfigured") {
         return {
-          content: [{ type: "text", text: "Equaxis memory is disabled or unconfigured in .pi/equaxis.json." }],
+          content: [{ type: "text", text: "Equaxis memory is disabled or unconfigured in .equaxis/equaxis.json." }],
           details: { ok: false, disabled: true }
         };
       }

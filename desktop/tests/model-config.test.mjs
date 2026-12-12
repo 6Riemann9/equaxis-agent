@@ -27,7 +27,7 @@ function makeFixtureDirs(t) {
   const homeDir = path.join(root, "home");
   const cwd = path.join(root, "project");
   const settingsFile = path.join(homeDir, ".equaxis", "desktop-settings.json");
-  fs.mkdirSync(path.join(homeDir, ".pi", "agent"), { recursive: true });
+  fs.mkdirSync(path.join(homeDir, ".equaxis", "agent"), { recursive: true });
   fs.mkdirSync(cwd, { recursive: true });
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   return { root, homeDir, cwd, settingsFile };
@@ -46,8 +46,8 @@ test("maskApiKey hides plaintext key while preserving identifiable ends", () => 
 
 test("upsertModelProvider persists Pi-valid models.json & auth.json without leaking plaintext keys", async (t) => {
   const { homeDir, cwd, settingsFile } = makeFixtureDirs(t);
-  const modelsJsonPath = path.join(homeDir, ".pi", "agent", "models.json");
-  const authJsonPath = path.join(homeDir, ".pi", "agent", "auth.json");
+  const modelsJsonPath = path.join(homeDir, ".equaxis", "agent", "models.json");
+  const authJsonPath = path.join(homeDir, ".equaxis", "agent", "auth.json");
 
   // 预置一个无关服务商与自定义 compat/cost 字段，验证写入时严格保留
   fs.writeFileSync(
@@ -233,15 +233,15 @@ test("updateModelSlot 默认将 main 写入用户级 settings.json（保持项�
     opts
   );
 
-  // 默认更新 main：写入 <homeDir>/.pi/agent/settings.json，快照立即生效，项目目录保持干净
+  // 默认更新 main：写入 <homeDir>/.equaxis/agent/settings.json，快照立即生效，项目目录保持干净
   const s1 = await updateModelSlot(cwd, { slotId: "main", provider: "acme-ai", model: "acme-pro" }, opts);
   const mainSlot = s1.slots.find((s) => s.slot === "main");
   assert.equal(mainSlot.configured, true);
   assert.equal(mainSlot.resolved, "acme-ai/acme-pro");
 
-  const projectSettingsPath = path.join(cwd, ".pi", "settings.json");
+  const projectSettingsPath = path.join(cwd, ".equaxis", "settings.json");
   assert.equal(fs.existsSync(projectSettingsPath), false);
-  const userSettingsPath = path.join(homeDir, ".pi", "agent", "settings.json");
+  const userSettingsPath = path.join(homeDir, ".equaxis", "agent", "settings.json");
   const userPiSettings = JSON.parse(fs.readFileSync(userSettingsPath, "utf8"));
   assert.equal(userPiSettings.defaultProvider, "acme-ai");
   assert.equal(userPiSettings.defaultModel, "acme-pro");
@@ -253,7 +253,7 @@ test("updateModelSlot 默认将 main 写入用户级 settings.json（保持项�
   );
   assert.equal(s2.slots.find((s) => s.slot === "dream")?.resolved, "acme-ai/acme-fast");
 
-  const equaxisJson = JSON.parse(fs.readFileSync(path.join(cwd, ".pi", "equaxis.json"), "utf8"));
+  const equaxisJson = JSON.parse(fs.readFileSync(path.join(cwd, ".equaxis", "equaxis.json"), "utf8"));
   assert.equal(equaxisJson.memory.dream.provider, "acme-ai");
   assert.equal(equaxisJson.memory.dream.model, "acme-fast");
 
@@ -423,10 +423,10 @@ test("DesktopRuntime routes modelsConfigGet, modelsProviderUpsert, modelsSlotUpd
 
 test("readConfiguredProviderIds 与 readDefaultMainModel 正确识别已配置服务商、PI_CODING_AGENT_DIR 及项目/用户默认模型优先级", (t) => {
   const { root, homeDir, cwd } = makeFixtureDirs(t);
-  const modelsJsonPath = path.join(homeDir, ".pi", "agent", "models.json");
-  const authJsonPath = path.join(homeDir, ".pi", "agent", "auth.json");
-  const globalSettingsPath = path.join(homeDir, ".pi", "agent", "settings.json");
-  const projectSettingsPath = path.join(cwd, ".pi", "settings.json");
+  const modelsJsonPath = path.join(homeDir, ".equaxis", "agent", "models.json");
+  const authJsonPath = path.join(homeDir, ".equaxis", "agent", "auth.json");
+  const globalSettingsPath = path.join(homeDir, ".equaxis", "agent", "settings.json");
+  const projectSettingsPath = path.join(cwd, ".equaxis", "settings.json");
   const customAgentDir = path.join(root, "custom-agent-dir");
 
   fs.writeFileSync(
@@ -499,9 +499,9 @@ test("readConfiguredProviderIds 与 readDefaultMainModel 正确识别已配置�
   });
 });
 
-test("updateProjectConfig 拒绝写入不可解析的私有服务商到项目 .pi/settings.json", async (t) => {
+test("updateProjectConfig 拒绝写入不可解析的私有服务商到项目 .equaxis/settings.json", async (t) => {
   const { cwd } = makeFixtureDirs(t);
-  const projectSettingsPath = path.join(cwd, ".pi", "settings.json");
+  const projectSettingsPath = path.join(cwd, ".equaxis", "settings.json");
 
   await assert.rejects(
     () =>
@@ -580,9 +580,10 @@ test("DesktopRuntime.modelsList 优先保留自定义/默认模型且 sessionsCr
     model: "auto/deepseek-v4.1-flash"
   });
 
-  // 验证桌面端「设为默认」后写用户级 settings.json 而不污染工作区 .pi/settings.json
+  // 验证桌面端「设为默认」后写用户级 settings.json 而不污染工作区 .pi/.equaxis settings.json
+  assert.equal(fs.existsSync(path.join(cwd, ".equaxis", "settings.json")), false);
   assert.equal(fs.existsSync(path.join(cwd, ".pi", "settings.json")), false);
-  assert.equal(fs.existsSync(path.join(homeDir, ".pi", "agent", "settings.json")), true);
+  assert.equal(fs.existsSync(path.join(homeDir, ".equaxis", "agent", "settings.json")), true);
 
   const models = await runtime.invokeRpc("modelsList");
   assert.ok(models.length > 0);
@@ -607,7 +608,7 @@ test("DesktopRuntime.modelsList 优先保留自定义/默认模型且 sessionsCr
 test("readUserDefinedModels 从 models.json 正确解析 thinkingLevelMap 与 api 并生成 thinkingLevels", (t) => {
   const { homeDir } = makeFixtureDirs(t);
   fs.writeFileSync(
-    path.join(homeDir, ".pi", "agent", "models.json"),
+    path.join(homeDir, ".equaxis", "agent", "models.json"),
     JSON.stringify({
       providers: {
         magpie: {
@@ -670,7 +671,7 @@ test("readUserDefinedModels 从 models.json 正确解析 thinkingLevelMap 与 ap
 
 test("M13-7: safeStorageImpl 启用时 API Key 密文落盘、兼容 Pi ReadOnlyAuthStorage 并支持历史明文平滑升级", async (t) => {
   const { homeDir, cwd, settingsFile } = makeFixtureDirs(t);
-  const authJsonPath = path.join(homeDir, ".pi", "agent", "auth.json");
+  const authJsonPath = path.join(homeDir, ".equaxis", "agent", "auth.json");
   const secretKey = ["sk", "vault", "secret", "9988xyz7766"].join("-");
 
   // 构造模拟 safeStorage：XOR 混淆，保证磁盘明文不可见且可逆加解密

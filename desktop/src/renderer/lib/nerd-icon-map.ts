@@ -140,7 +140,7 @@ export function resolveFolderIconTone(folderName: string): string {
   if (lower === "crates" || lower === "rust" || lower === "native") {
     return "text-orange-600 dark:text-orange-400";
   }
-  if (lower === ".github" || lower === ".pi" || lower === "scripts") {
+  if (lower === ".github" || lower === ".equaxis" || lower === ".pi" || lower === "scripts") {
     return "text-sky-600 dark:text-sky-400";
   }
   if (lower === "docs" || lower === "assets") {

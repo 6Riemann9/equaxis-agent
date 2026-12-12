@@ -10,7 +10,7 @@ const SOURCE_META = Object.freeze({
   project: { label: "项目", tone: "accent" },
   global: { label: "全局", tone: "mdLink" },
   bundled: { label: "内置", tone: "muted" },
-  settings: { label: "Pi", tone: "warning" },
+  settings: { label: "设置", tone: "warning" },
   default: { label: "默认", tone: "dim" }
 });
 

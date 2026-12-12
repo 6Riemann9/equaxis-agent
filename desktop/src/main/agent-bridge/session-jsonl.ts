@@ -12,8 +12,9 @@ import {
   type SessionProjectionWithEntries
 } from "./message-mapper.js";
 import {
-  getPiSessionsRootDir,
-  isSameOrInsidePath,
+  isInsideAuthorizedSessionsRoot,
+  listAllSessionsSafe,
+  listSessionsForCwdSafe,
   resolveExistingOrNearestReal
 } from "./session-helpers.js";
 import type {
@@ -413,7 +414,6 @@ function assertAuthorizedSessionPath(
     throw new Error(`Refusing to access non-jsonl session file: ${resolvedPath}`);
   }
 
-  const piSessionsRoot = getPiSessionsRootDir(piAgentHomeDir);
   let lstat: fs.Stats | null = null;
   try {
     lstat = fs.lstatSync(resolvedPath);
@@ -428,16 +428,16 @@ function assertAuthorizedSessionPath(
       realTarget = fs.realpathSync.native(resolvedPath);
     } catch {
       throw new Error(
-        `Refusing to access dangling symlink session outside authorized Pi storage: ${resolvedPath}`
+        `Refusing to access dangling symlink session outside authorized storage: ${resolvedPath}`
       );
     }
     const symlinkAuthorized =
-      isSameOrInsidePath(piSessionsRoot, realTarget) ||
+      isInsideAuthorizedSessionsRoot(realTarget, piAgentHomeDir) ||
       authorizedSessionPaths.has(realTarget) ||
       [...authorizedSessionPaths].some((p) => isSameFsPath(p, realTarget));
     if (!symlinkAuthorized || path.extname(realTarget).toLowerCase() !== ".jsonl") {
       throw new Error(
-        `Refusing to access symlinked session outside authorized Pi storage: ${resolvedPath}`
+        `Refusing to access symlinked session outside authorized storage: ${resolvedPath}`
       );
     }
     const realStat = fs.statSync(realTarget);
@@ -454,7 +454,7 @@ function assertAuthorizedSessionPath(
   const realTarget = lstat
     ? resolveExistingOrNearestReal(resolvedPath)
     : resolveNearestRealWithRemainder(resolvedPath);
-  const isUnderPiRoot = isSameOrInsidePath(piSessionsRoot, realTarget);
+  const isUnderPiRoot = isInsideAuthorizedSessionsRoot(realTarget, piAgentHomeDir);
   const isAuthorizedPath =
     Boolean(inMem) ||
     authorizedSessionPaths.has(resolvedPath) ||
@@ -462,7 +462,7 @@ function assertAuthorizedSessionPath(
     isUnderPiRoot;
 
   if (!isAuthorizedPath) {
-    throw new Error(`Refusing to access session outside authorized Pi storage: ${resolvedPath}`);
+    throw new Error(`Refusing to access session outside authorized Equaxis storage: ${resolvedPath}`);
   }
 
   return { exists: Boolean(lstat) };
@@ -509,14 +509,18 @@ export async function resolveAuthorizedSessionTarget(
     } else {
       const { SessionManager } = await ctx.loadPiModule();
       if (rawCwd) {
-        const scoped = await SessionManager.list(path.resolve(rawCwd));
+        const scoped = await listSessionsForCwdSafe(
+          SessionManager,
+          path.resolve(rawCwd),
+          ctx.piAgentHomeDir
+        );
         const foundScoped = scoped.find((item) => item.id === rawSessionId);
         if (foundScoped?.path) {
           candidatePath = foundScoped.path;
         }
       }
       if (!candidatePath) {
-        const all = await SessionManager.listAll();
+        const all = await listAllSessionsSafe(SessionManager, ctx.piAgentHomeDir);
         const foundAll = all.find((item) => item.id === rawSessionId);
         if (foundAll?.path) {
           candidatePath = foundAll.path;

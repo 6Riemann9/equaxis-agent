@@ -67,7 +67,9 @@ function collectKnownHomeDirs() {
     const norm = raw.trim().replace(/^\\\\\?\\/, "").replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
     if (norm && !homes.includes(norm)) homes.push(norm);
   }
-  const rawAgentDir = typeof process.env.PI_CODING_AGENT_DIR === "string" ? process.env.PI_CODING_AGENT_DIR.trim() : "";
+  const rawAgentDir =
+    (typeof process.env.EQUAXIS_AGENT_DIR === "string" && process.env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof process.env.PI_CODING_AGENT_DIR === "string" ? process.env.PI_CODING_AGENT_DIR.trim() : "");
   const agentDir = rawAgentDir
     ? rawAgentDir.replace(/^\\\\\?\\/, "").replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase()
     : "";
@@ -108,11 +110,11 @@ function stripShellPathObfuscation(raw) {
 function normalizeSymbolicHome(rawSlash, homes, agentDir) {
   let s = rawSlash.trim().replace(/^\\\\\?\\/, "").replaceAll("\\", "/").replace(/\/+/g, "/");
   s = s
-    .replace(/^(?:\$\{env:pi_coding_agent_dir\}|\$env:pi_coding_agent_dir|\$\{pi_coding_agent_dir\}|\$pi_coding_agent_dir|%pi_coding_agent_dir%)(?=$|\/)/i, "<home>/.pi/agent")
+    .replace(/^(?:\$\{env:(?:equaxis_agent_dir|pi_coding_agent_dir)\}|\$env:(?:equaxis_agent_dir|pi_coding_agent_dir)|\$\{(?:equaxis_agent_dir|pi_coding_agent_dir)\}|\$(?:equaxis_agent_dir|pi_coding_agent_dir)|%(?:equaxis_agent_dir|pi_coding_agent_dir)%)(?=$|\/)/i, "<home>/.equaxis/agent")
     .replace(/^(?:~|\$\{env:(?:userprofile|home)\}|\$env:(?:userprofile|home)|\$\{(?:userprofile|home|homepath)\}|\$(?:userprofile|home|homepath)|%(?:userprofile|home|homepath)%|%homedrive%%homepath%|\$env:homedrive\$env:homepath)(?=$|\/)/i, "<home>");
   const lower = s.toLowerCase();
   if (agentDir && (lower === agentDir || lower.startsWith(`${agentDir}/`))) {
-    return `<home>/.pi/agent${lower.slice(agentDir.length)}`;
+    return `<home>/.equaxis/agent${lower.slice(agentDir.length)}`;
   }
   for (const h of homes) {
     if (lower === h || lower.startsWith(`${h}/`)) {
@@ -130,28 +132,30 @@ function matchNormalizedCredentialCandidate(norm) {
   if (/(?:^|\/)\.ssh(?:\/|$)/.test(canon)) return "~/.ssh";
   if (/(?:^|\/)\.aws(?:\/|$)/.test(canon)) return "~/.aws";
   if (/(?:^|\/)\.gnupg(?:\/|$)/.test(canon)) return "~/.gnupg";
-  if (/(?:^|\/)\.pi\/auth\.json$/.test(canon)) return ".pi/auth.json";
-  if (/(?:^|\/)\.pi\/agent\/(?:auth\.json|oauth[^/]*|credentials[^/]*|models\.json)$/.test(canon)) {
-    return "~/.pi/agent/auth.json";
+  if (/(?:^|\/)(?:\.equaxis|\.pi)\/auth\.json$/.test(canon)) return ".equaxis/auth.json";
+  if (/(?:^|\/)(?:\.equaxis|\.pi)\/agent\/(?:auth\.json|oauth[^/]*|credentials[^/]*|models\.json)$/.test(canon)) {
+    return "~/.equaxis/agent/auth.json";
   }
-  if (/(?:^|\/)\.pi\/agent(?:$|\/\*|\/\*\*|\/[^/]*\*)/.test(canon)) {
-    return "~/.pi/agent/**";
+  if (/(?:^|\/)(?:\.equaxis|\.pi)\/agent(?:$|\/\*|\/\*\*|\/[^/]*\*)/.test(canon)) {
+    return "~/.equaxis/agent/**";
   }
 
   if (canon === "<home>" || canon.startsWith("<home>/")) {
     const rel = canon === "<home>" ? "" : canon.slice("<home>/".length);
     if (!rel) return null;
     if (rel === ".pi" || /^\.pi\/(?:\*|\*\*)/.test(rel)) return "~/.pi/**";
-    if (rel === ".pi/agent" || rel.startsWith(".pi/agent/")) {
-      const sub = rel === ".pi/agent" ? "" : rel.slice(".pi/agent/".length);
+    if (rel === ".equaxis" || /^\.equaxis\/(?:\*|\*\*)/.test(rel)) return "~/.equaxis/**";
+    if (rel === ".pi/agent" || rel.startsWith(".pi/agent/") || rel === ".equaxis/agent" || rel.startsWith(".equaxis/agent/")) {
+      const prefix = rel === ".equaxis/agent" || rel.startsWith(".equaxis/agent/") ? ".equaxis/agent" : ".pi/agent";
+      const sub = rel === prefix ? "" : rel.slice(`${prefix}/`.length);
       const isExplicitSkill =
         (sub === "skills" || sub.startsWith("skills/")) &&
         !sub.includes("*") &&
         !sub.includes("?") &&
         !/(?:^|\/)(?:auth|oauth|credential|secret|token)/.test(sub);
-      return isExplicitSkill ? null : "~/.pi/agent/**";
+      return isExplicitSkill ? null : "~/.equaxis/agent/**";
     }
-    if (/^\.(?:\*|(?:p|s|a|g|k)[^/]*\*)(?:\/|$)/.test(rel) || /^\.p[^/]*\*\/(?:\*|agent\b)/.test(rel)) {
+    if (/^\.(?:\*|(?:e|p|s|a|g|k)[^/]*\*)(?:\/|$)/.test(rel) || /^\.(?:e|p)[^/]*\*\/(?:\*|agent\b)/.test(rel)) {
       return "~/.credentials-glob";
     }
     if (rel === ".kube" || rel.startsWith(".kube/")) return "~/.kube";
@@ -355,7 +359,7 @@ function extractShellCommandPathCandidates(cmd) {
 }
 
 const INLINE_CREDENTIAL_TEXT_RE =
-  /(?:^|[\s"'`(/\\])(?:~|[.$%]?(?:env:)?(?:userprofile|home|pi_coding_agent_dir)|[a-z]:)?[/\\]*(?:\.pi[/\\]+agent(?:[/\\]+(?:auth\.json|oauth|credentials|models\.json|\*\*?)|$)|\.pi[/\\]+auth\.json|\.ssh(?:[/\\]|$)|\.aws(?:[/\\]|$)|\.gnupg(?:[/\\]|$)|\.kube(?:[/\\]|$)|\.docker[/\\]+config\.json|\.git-credentials|\.netrc|\.npmrc|\.pypirc|\.equaxis[/\\]+hub)/i;
+  /(?:^|[\s"'`(/\\])(?:~|[.$%]?(?:env:)?(?:userprofile|home|equaxis_agent_dir|pi_coding_agent_dir)|[a-z]:)?[/\\]*(?:\.(?:equaxis|pi)[/\\]+agent(?:[/\\]+(?:auth\.json|oauth|credentials|models\.json|\*\*?)|$)|\.(?:equaxis|pi)[/\\]+auth\.json|\.ssh(?:[/\\]|$)|\.aws(?:[/\\]|$)|\.gnupg(?:[/\\]|$)|\.kube(?:[/\\]|$)|\.docker[/\\]+config\.json|\.git-credentials|\.netrc|\.npmrc|\.pypirc|\.equaxis[/\\]+hub)/i;
 
 function inspectHostCredentialShellCall(command, { dialect = "auto", analysis, cwd } = {}) {
   const ast = analysis ?? analyzeShellAst(command, { dialect });
@@ -403,7 +407,7 @@ function credentialBlockVerdict(hit) {
     reason: `host credential path access blocked: ${hit.pattern}`,
     approval: false,
     ruleId: "policy.credential_path_blocked",
-    allowHint: "Never read, scan, or modify host credential directories (~/.pi/agent/auth.json, ~/.ssh, ~/.aws, ~/.gnupg)."
+    allowHint: "Never read, scan, or modify host credential directories (~/.equaxis/agent/auth.json, ~/.ssh, ~/.aws, ~/.gnupg)."
   };
 }
 

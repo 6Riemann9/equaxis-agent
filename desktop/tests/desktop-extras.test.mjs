@@ -611,6 +611,6 @@ test("askSideChat mounts provider.ts, discovers isolated magpie.json, and clamps
   assert.equal(capturedOptions.args[modIdx + 1], "auto/glm-strict");
   assert.equal(capturedOptions.args[thinkIdx + 1], "low");
   assert.equal(capturedOptions.envOverrides.EQUAXIS_HOME, e2eHome);
-  assert.equal(capturedOptions.envOverrides.PI_CODING_AGENT_DIR, path.join(e2eHome, ".pi", "agent"));
+  assert.equal(capturedOptions.envOverrides.PI_CODING_AGENT_DIR, path.join(e2eHome, ".equaxis", "agent"));
   assert.ok(capturedOptions.timeoutMs >= 30_000);
 });

@@ -20,9 +20,18 @@ function hashText(text) {
 }
 
 function skillPath(projectRoot, skillsDir, name) {
-  const dir = path.resolve(projectRoot, skillsDir ?? ".pi/skills", safeName(name));
-  assertInside(projectRoot, dir, "skill path");
-  return path.join(dir, "SKILL.md");
+  const safe = safeName(name);
+  const relDir = skillsDir ?? ".equaxis/skills";
+  const primary = path.resolve(projectRoot, relDir, safe);
+  assertInside(projectRoot, primary, "skill path");
+  const primaryFile = path.join(primary, "SKILL.md");
+  if (!skillsDir && !fs.existsSync(primaryFile)) {
+    const legacy = path.resolve(projectRoot, ".pi/skills", safe);
+    assertInside(projectRoot, legacy, "skill path");
+    const legacyFile = path.join(legacy, "SKILL.md");
+    if (fs.existsSync(legacyFile)) return legacyFile;
+  }
+  return primaryFile;
 }
 
 function storeFor(options) {

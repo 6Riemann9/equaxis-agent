@@ -30,8 +30,10 @@ const ENV_PROVIDER_KEYS = [
 
 function piAuthRoots(env = process.env) {
   const roots = [];
+  if (env.EQUAXIS_AGENT_DIR?.trim()) roots.push(env.EQUAXIS_AGENT_DIR.trim());
   if (env.PI_CODING_AGENT_DIR?.trim()) roots.push(env.PI_CODING_AGENT_DIR.trim());
   const home = resolveCliHomeDir(env);
+  roots.push(path.join(home, ".equaxis", "agent"));
   roots.push(path.join(home, ".pi", "agent"));
   const seen = new Set();
   return roots.filter((root) => {
@@ -399,6 +401,7 @@ export function createEquaxisDoctorRegistry(options = {}) {
       const safeCwd = path.resolve(cwd || process.cwd());
       const roots = Array.from(new Set([safeCwd, path.resolve(projectRoot || safeCwd)]));
       const candidates = [
+        path.join(".equaxis", "auth.json"),
         path.join(".pi", "auth.json"),
         path.join(".equaxis", "credentials", "openai.key")
       ];
@@ -421,7 +424,7 @@ export function createEquaxisDoctorRegistry(options = {}) {
       if (leaked.length > 0) {
         return {
           ok: false,
-          detail: `HIGH RISK: plaintext credential file in workspace (${leaked.join(", ")}); move to ~/.pi/agent/auth.json and rotate keys`
+          detail: `HIGH RISK: plaintext credential file in workspace (${leaked.join(", ")}); move to ~/.equaxis/agent/auth.json and rotate keys`
         };
       }
       return {

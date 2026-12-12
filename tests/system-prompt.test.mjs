@@ -45,6 +45,10 @@ test("buildEquaxisSystemPrompt strips upstream Pi branding and keeps KV prefix b
     stripPiBranding("You are an expert coding assistant operating inside pi, a coding agent harness."),
     "You are Equaxis, an expert coding assistant."
   );
+  assert.equal(
+    stripPiBranding("- You can inspect PI_* environment variables for current model and session details."),
+    "- You can inspect EQUAXIS_* environment variables for current model and session details."
+  );
 
   const first = buildEquaxisSystemPrompt(upstreamPrompt, { includeControls: true });
   const second = buildEquaxisSystemPrompt(upstreamPrompt, { includeControls: true });

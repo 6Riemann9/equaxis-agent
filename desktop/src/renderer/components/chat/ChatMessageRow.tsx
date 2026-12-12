@@ -302,7 +302,7 @@ export const AssistantTurnMessageRow: React.FC<{
           isActiveFindMatch={
             isActiveFindMatch &&
             activeFindSection === "text" &&
-            (!activeHitMessageId || activeHitMessageId === turnGroup.finalMessage.id)
+            (!activeHitMessageId || turnGroup.finalMessageIds.includes(activeHitMessageId))
           }
         />
       )}

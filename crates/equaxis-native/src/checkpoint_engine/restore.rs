@@ -2,7 +2,7 @@ use super::diff::parse_name_status_z;
 use super::resolve_checkpoint_target;
 use super::shadow_git::{
     collect_workspace_candidates, elapsed_ms_rounded, ensure_shadow_repo, is_protected_rel_path,
-    resolve_shadow_dir, run_shadow_checked, shadow_repo_lock, stage_candidates_to_temp_index,
+    resolve_shadow_dir_for_read, run_shadow_checked, shadow_repo_lock, stage_candidates_to_temp_index,
 };
 use super::types::{
     CheckpointRestoreParams, CheckpointRestoreResult, TempIndexGuard, DEFAULT_MAX_FILE_BYTES,
@@ -53,7 +53,7 @@ pub fn checkpoint_restore(
 ) -> Result<CheckpointRestoreResult, String> {
     let start = Instant::now();
     let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
-    let shadow_dir = resolve_shadow_dir(&canon_cwd, params.shadow_dir.as_deref())?;
+    let shadow_dir = resolve_shadow_dir_for_read(&canon_cwd, params.shadow_dir.as_deref())?;
     let target_raw = params
         .id
         .or(params.commit)

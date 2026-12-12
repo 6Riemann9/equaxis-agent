@@ -1,11 +1,10 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { StorageBucketItem, StorageStatsData } from "../../shared/protocol.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import { importRepoModule } from "../paths.js";
 import { readDesktopSettings } from "./settings.js";
-import { defaultEquaxisHomeDir } from "./shared.js";
+import { defaultEquaxisHomeDir, resolveDesktopProjectRuntimeDir, resolveReadableSessionsDir } from "./shared.js";
 
 function measureDirectoryStats(
   targetDir: string,
@@ -66,7 +65,7 @@ async function resolveTelemetryDirectory(
   config: Record<string, any> | null,
   repoRoot: string
 ): Promise<string> {
-  const fallback = path.join(resolvedCwd, ".pi", "runtime", "telemetry");
+  const fallback = resolveDesktopProjectRuntimeDir(resolvedCwd, "telemetry");
   try {
     const obsMod = await importRepoModule<{
       resolveTelemetryRoot: (opts: {
@@ -75,14 +74,24 @@ async function resolveTelemetryDirectory(
         rootDir?: string;
         env?: NodeJS.ProcessEnv;
       }) => string;
+      listTelemetryCandidateDirs?: (opts: {
+        cwd?: string;
+        storage?: string;
+        rootDir?: string;
+        env?: NodeJS.ProcessEnv;
+      }) => string[];
     }>("packages/observability/index.mjs", repoRoot);
-    return obsMod.resolveTelemetryRoot({
+    const opts = {
       cwd: resolvedCwd,
       storage: config?.observability?.storage,
       rootDir: config?.observability?.rootDir,
       env: process.env
-    });
+    };
+    const candidates = obsMod.listTelemetryCandidateDirs?.(opts) ?? [obsMod.resolveTelemetryRoot(opts)];
+    const withFiles = candidates.find((dir) => measureDirectoryStats(dir).files > 0);
+    return withFiles ?? candidates[0];
   } catch {
+    // catch-ok: observability 模块不可用时退回本地隔离 telemetry 目录
     return fallback;
   }
 }
@@ -100,8 +109,7 @@ export async function getStorageStats(
 ): Promise<StorageStatsData> {
   const resolvedCwd = path.resolve(cwd);
   const equaxisHome = options.equaxisHomeDir ?? defaultEquaxisHomeDir();
-  const piSessionsDir =
-    options.piSessionsDir ?? path.join(os.homedir(), ".pi", "agent", "sessions");
+  const piSessionsDir = options.piSessionsDir ?? resolveReadableSessionsDir();
   const userSkillsDir = options.userSkillsDir ?? path.join(equaxisHome, "skills");
   const settings = readDesktopSettings(
     options.settingsFile ?? path.join(equaxisHome, "desktop-settings.json")
@@ -113,7 +121,12 @@ export async function getStorageStats(
     services.getRepoRoot()
   );
 
-  const runtimeCacheDir = path.join(resolvedCwd, ".pi", "runtime", "cache");
+  const primaryCacheDir = resolveDesktopProjectRuntimeDir(resolvedCwd, "cache");
+  const legacyCacheDir = path.join(resolvedCwd, ".pi", "runtime", "cache");
+  const runtimeCacheDir =
+    measureDirectoryStats(primaryCacheDir).files > 0 || !fs.existsSync(legacyCacheDir)
+      ? primaryCacheDir
+      : legacyCacheDir;
   const coworkArtifactsDir = settings.cowork.artifactsDir || path.join(equaxisHome, "cowork");
 
   const homeStat = measureDirectoryStats(equaxisHome, { maxDepth: 2 });
@@ -226,6 +239,10 @@ export async function clearStorageTarget(
     }
   } else if (target === "cache") {
     const cacheDirs = [
+      resolveDesktopProjectRuntimeDir(resolvedCwd, "cache"),
+      resolveDesktopProjectRuntimeDir(resolvedCwd, "tmp"),
+      path.join(resolvedCwd, ".equaxis", "runtime", "cache"),
+      path.join(resolvedCwd, ".equaxis", "runtime", "tmp"),
       path.join(resolvedCwd, ".pi", "runtime", "cache"),
       path.join(resolvedCwd, ".pi", "runtime", "tmp")
     ];

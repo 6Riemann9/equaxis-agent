@@ -45,18 +45,24 @@ export function readJsonObjectSafe(
 }
 
 /**
- * 解析全局用户级 `~/.pi/agent/settings.json` 路径（优先读取 `PI_CODING_AGENT_DIR`）。
+ * 解析全局用户级 `~/.equaxis/agent/settings.json` 路径（优先读取 `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR`）。
  */
 export function resolveUserSettingsFilePath(
   homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
   const customAgentDir =
-    typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
+    "";
   if (customAgentDir) {
     return path.join(path.resolve(customAgentDir), "settings.json");
   }
-  return path.join(resolveEquaxisUserHomeDir(homeDir, env), ".pi", "agent", "settings.json");
+  const resolvedHome = resolveEquaxisUserHomeDir(homeDir, env);
+  const primary = path.join(resolvedHome, ".equaxis", "agent", "settings.json");
+  if (fs.existsSync(primary)) return primary;
+  const legacy = path.join(resolvedHome, ".pi", "agent", "settings.json");
+  return fs.existsSync(legacy) ? legacy : primary;
 }
 
 function sameFsPath(a: string, b: string): boolean {
@@ -89,15 +95,23 @@ export function resolveEquaxisMagpieConfigPath(
     return path.resolve(override);
   }
   const resolvedHome = resolveEquaxisUserHomeDir(homeDir, env);
-  const defaultAgentDir = path.join(resolvedHome, ".pi", "agent");
+  const defaultAgentDir = path.join(resolvedHome, ".equaxis", "agent");
+  const legacyAgentDir = path.join(resolvedHome, ".pi", "agent");
   const customAgentDir =
-    typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
-  if (customAgentDir && !sameFsPath(customAgentDir, defaultAgentDir)) {
+    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
+    "";
+  if (
+    customAgentDir &&
+    !sameFsPath(customAgentDir, defaultAgentDir) &&
+    !sameFsPath(customAgentDir, legacyAgentDir)
+  ) {
     if (typeof homeDir !== "string" || !homeDir.trim()) {
       const resolvedCustom = path.resolve(customAgentDir);
+      const customParent = path.basename(path.dirname(resolvedCustom)).toLowerCase();
       if (
         path.basename(resolvedCustom).toLowerCase() === "agent" &&
-        path.basename(path.dirname(resolvedCustom)).toLowerCase() === ".pi"
+        (customParent === ".pi" || customParent === ".equaxis")
       ) {
         const siblingMagpie = path.join(
           path.dirname(path.dirname(resolvedCustom)),
@@ -151,7 +165,7 @@ export function readEquaxisMagpieConfig(
 }
 
 /**
- * 读取生效中的默认主模型：优先项目 `.pi/settings.json`，其次激活态 `~/.equaxis/magpie.json`，最后回退全局用户配置。
+ * 读取生效中的默认主模型：优先项目 `.equaxis/settings.json` / `.pi/settings.json`，其次激活态 `~/.equaxis/magpie.json`，最后回退全局用户配置。
  */
 export function readDefaultMainModel(
   cwd?: string,
@@ -159,14 +173,17 @@ export function readDefaultMainModel(
   env: NodeJS.ProcessEnv = process.env
 ): { provider: string; id: string } | null {
   if (cwd && cwd.trim()) {
-    const parsed = readJsonObjectSafe(path.join(path.resolve(cwd), ".pi", "settings.json"));
-    if (parsed.exists && !parsed.error) {
-      const settings = parsed.data;
-      const provider =
-        typeof settings.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
-      const id = typeof settings.defaultModel === "string" ? settings.defaultModel.trim() : "";
-      if (provider && id) {
-        return { provider, id };
+    const resolvedCwd = path.resolve(cwd);
+    for (const dirName of [".equaxis", ".pi"]) {
+      const parsed = readJsonObjectSafe(path.join(resolvedCwd, dirName, "settings.json"));
+      if (parsed.exists && !parsed.error) {
+        const settings = parsed.data;
+        const provider =
+          typeof settings.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
+        const id = typeof settings.defaultModel === "string" ? settings.defaultModel.trim() : "";
+        if (provider && id) {
+          return { provider, id };
+        }
       }
     }
   }
@@ -255,7 +272,7 @@ export async function assertResolvableProjectProvider(params: {
   if (inCatalog) return;
   if (availableList.length > 0 || hasCatalog) {
     throw new Error(
-      `Unknown or unresolvable provider "${params.provider}" cannot be written to project .pi/settings.json; configure this provider in ~/.pi/agent/models.json or select an available model`
+      `Unknown or unresolvable provider "${params.provider}" cannot be written to project settings.json; configure this provider in ~/.equaxis/agent/models.json or select an available model`
     );
   }
 }
@@ -283,7 +300,12 @@ export function collectAllowedVaultProviders(params: {
   const homeDir = resolveEquaxisUserHomeDir(params.piAgentHomeDir);
   const configCandidates = [
     path.join(homeDir, ".equaxis", "config.json"),
-    ...(params.cwd?.trim() ? [path.join(path.resolve(params.cwd), ".pi", "equaxis.json")] : [])
+    ...(params.cwd?.trim()
+      ? [
+          path.join(path.resolve(params.cwd), ".equaxis", "equaxis.json"),
+          path.join(path.resolve(params.cwd), ".pi", "equaxis.json")
+        ]
+      : [])
   ];
   for (const cfgPath of configCandidates) {
     const parsed = readJsonObjectSafe(cfgPath);

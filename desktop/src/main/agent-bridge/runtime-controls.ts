@@ -5,7 +5,10 @@ import { isVaultEncryptedProvider } from "../credential-vault.js";
 import { readDesktopSettings } from "../desktop-settings.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import type { HubDaemonClient } from "../hub-daemon-client.js";
-import { resolvePiAgentDir } from "../settings/shared.js";
+import {
+  resolveDesktopProjectConfigReadPath,
+  resolveReadableAgentFile
+} from "../settings/shared.js";
 import type { ManagedSessionRuntime } from "./types.js";
 
 const VALID_PERMISSION_MODES = new Set<PermissionMode>([
@@ -40,7 +43,7 @@ export function resolveDefaultPermissionModeOperation(
 
   let resolved: PermissionMode | undefined;
   if (cacheKey) {
-    const cfgPath = path.join(cacheKey, ".pi", "equaxis.json");
+    const cfgPath = resolveDesktopProjectConfigReadPath(cacheKey, "equaxis.json");
     if (fs.existsSync(cfgPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as {
@@ -50,7 +53,7 @@ export function resolveDefaultPermissionModeOperation(
         if (isAllowed(projMode)) resolved = projMode;
       } catch (err) {
         console.warn(
-          "[agent-bridge] invalid .pi/equaxis.json permission config:",
+          "[agent-bridge] invalid project equaxis.json permission config:",
           err instanceof Error ? err.message : String(err)
         );
       }
@@ -156,7 +159,7 @@ export async function agentSetModelOperation(
       !runtime.injectedVaultProviders!.has(params.provider) &&
       isVaultEncryptedProvider(
         params.provider,
-        path.join(resolvePiAgentDir(ctx.piAgentHomeDir), "auth.json")
+        resolveReadableAgentFile("auth.json", ctx.piAgentHomeDir)
       );
     if (missingVaultProvider) {
       // 目标 provider 使用 Vault 加密存储且未注入当前子进程 env：仅记录目标模型并标记重建，避免打旧进程报缺 Key 错后回滚

@@ -45,12 +45,14 @@ test("writes the migrated current schema when requested", (t) => {
   const report = runConfigMigration({ projectRoot: root, dryRun: false });
   assert.equal(report.ok, true);
   assert.equal(report.written, true);
-  const written = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(path.resolve(report.path), path.resolve(path.join(root, ".equaxis", "equaxis.json")));
+  const written = JSON.parse(fs.readFileSync(report.path, "utf8"));
   assert.equal(written.schemaVersion, 1);
   assert.equal(written.runtime.profile, "full");
   assert.equal(written.evaluation.rootDir, ".pi/legacy-eval");
   assert.equal(written.evaluation.eventDir, undefined);
   assert.equal(written.subagents.persistence.rootDir, ".pi/legacy-subagents");
+  assert.ok(fs.existsSync(file), "legacy config remains non-destructively readable");
 });
 
 test("strips obsolete Python memory fields and migrates memory.backend=native to file", (t) => {
@@ -76,7 +78,7 @@ test("strips obsolete Python memory fields and migrates memory.backend=native to
   assert.ok(report.notices.length >= 2);
   assert.match(formatConfigMigrationReport(report), /Removed legacy fields:/);
 
-  const written = JSON.parse(fs.readFileSync(file, "utf8"));
+  const written = JSON.parse(fs.readFileSync(report.path, "utf8"));
   assert.equal(written.memory.backend, "file");
   assert.equal(written.memory.pythonCommand, undefined);
   assert.equal(written.memory.defaultWing, undefined);
@@ -100,6 +102,6 @@ test("strips obsolete reliability.eval fields cleanly during config migration", 
   assert.equal(report.written, true);
   assert.ok(report.deprecatedRemoved.includes("reliability.eval"));
 
-  const written = JSON.parse(fs.readFileSync(file, "utf8"));
+  const written = JSON.parse(fs.readFileSync(report.path, "utf8"));
   assert.equal(written.reliability.eval, undefined);
 });

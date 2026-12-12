@@ -16,6 +16,7 @@ export interface AssistantTurnGroup {
   messages: readonly ChatMessage[];
   processSteps: readonly ChatMessage[];
   finalMessage: ChatMessage | null;
+  finalMessageIds: readonly string[];
   lastMessage: ChatMessage;
   memberMessageIds: readonly string[];
   isActive: boolean;
@@ -24,6 +25,37 @@ export interface AssistantTurnGroup {
   elapsedMs: number;
   stepCount: number;
   toolCount: number;
+}
+
+const BOOKKEEPING_TOOL_NAMES = new Set([
+  "memory",
+  "todo_write",
+  "task_update",
+  "task_list",
+  "wiki_write",
+  "wiki_update"
+]);
+
+/** 判断助手消息是否仅包含记忆/任务清单等后台记账类工具调用 */
+export function isBookkeepingOnlyMessage(msg: ChatMessage): boolean {
+  if (!Array.isArray(msg.tools) || msg.tools.length === 0) return false;
+  return msg.tools.every((tool) =>
+    BOOKKEEPING_TOOL_NAMES.has(String(tool?.name ?? "").trim().toLowerCase())
+  );
+}
+
+/** 识别明显属于正式正文回答（而非简短过渡旁白）的助手文本 */
+export function isSubstantiveAnswerText(text?: string | null): boolean {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!trimmed) return false;
+  if (/\r?\n\s*\r?\n/.test(trimmed)) return true;
+  if (/^#{1,6}\s+\S/m.test(trimmed)) return true;
+  if (/^\s*(?:[-*+•]|\d+[.)])\s+\S/m.test(trimmed)) return true;
+  if (/```/.test(trimmed)) return true;
+  if (/^\s*\|?[\s:-]+\|[\s|:-]*$/m.test(trimmed)) return true;
+  const nonEmptyLines = trimmed.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (nonEmptyLines.length >= 3) return true;
+  return trimmed.length >= 120;
 }
 
 export type ChatDisplayItem =
@@ -39,6 +71,57 @@ export type ChatDisplayItem =
       group: AssistantTurnGroup;
       sourceIndices: readonly number[];
     };
+
+export const COMPACT_THINKING_INLINE_LIMIT = 96;
+
+/**
+ * 提取思考正文的首条可读摘要，避免展开工作流时只看到千篇一律的“思考过程”。
+ */
+export function extractThinkingPreview(thinking?: string | null, maxChars = 76): string {
+  const raw = typeof thinking === "string" ? thinking.trim() : "";
+  if (!raw) return "";
+
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^\s*(?:#{1,6}\s+|>\s+|[-*+•]\s+|\d+[.)]\s+)/, "")
+        .replace(/[*_`~]/g, "")
+        .trim()
+    )
+    .filter(Boolean);
+
+  const normalized = lines.join(" ").replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  if (normalized.length <= maxChars) return normalized;
+
+  const sliced = normalized.slice(0, maxChars);
+  const minStopIdx = Math.max(8, Math.floor(maxChars * 0.4));
+  // 优先在句子末尾标点（避免截断 index.ts 等文件名中的点号）处收尾
+  let bestPunctEnd = -1;
+  for (const m of sliced.matchAll(/(?:[。！？；!?]|\.(?=\s|$))/g)) {
+    const idx = m.index ?? -1;
+    if (idx >= minStopIdx) {
+      bestPunctEnd = idx + 1;
+    }
+  }
+  if (bestPunctEnd > 0) {
+    return `${sliced.slice(0, bestPunctEnd).trimEnd()}…`;
+  }
+  const spaceIdx = sliced.lastIndexOf(" ");
+  if (spaceIdx >= Math.floor(maxChars * 0.55)) {
+    return `${sliced.slice(0, spaceIdx).trimEnd()}…`;
+  }
+  return `${sliced.trimEnd()}…`;
+}
+
+/** 判定思考文本在多步时间线中是否足够简短，适合免折叠直接内联展示 */
+export function isShortCompactThinking(thinking?: string | null): boolean {
+  const raw = typeof thinking === "string" ? thinking.trim() : "";
+  if (!raw || raw.length > COMPACT_THINKING_INLINE_LIMIT) return false;
+  const nonEmptyLines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  return nonEmptyLines.length <= 2;
+}
 
 /** 将回合累计耗时格式化为“已运行 X 秒 / 分钟”标签 */
 export function formatWorkedDurationLabel(elapsedMs: number, t: TranslatorFn): string {
@@ -120,17 +203,79 @@ export function groupMessagesIntoTurnItems(
       continue;
     }
 
-    let processSteps: ChatMessage[];
-    let finalMessage: ChatMessage | null;
+    const promotedSet = new Set<number>();
     if (hasStandaloneFinal) {
-      const preceding = run.slice(0, -1);
-      processSteps = lastHasThinking
-        ? [...preceding, { ...last, id: `${last.id}__thinking`, text: "", tools: undefined }]
-        : preceding;
+      promotedSet.add(run.length - 1);
+    }
+
+    // 规则 1：从尾部向前扫描连续无工具或纯记账工具消息，将伴随/前面的正式回答正文提升出折叠盒
+    let scanIdx = hasStandaloneFinal ? run.length - 2 : run.length - 1;
+    while (scanIdx >= 0) {
+      const candidate = run[scanIdx];
+      if (!candidate) break;
+      const hasTools = Boolean(candidate.tools && candidate.tools.length > 0);
+      if (!hasTools || isBookkeepingOnlyMessage(candidate)) {
+        if (candidate.text && candidate.text.trim().length > 0) {
+          promotedSet.add(scanIdx);
+        }
+        scanIdx -= 1;
+        continue;
+      }
+      break;
+    }
+
+    // 规则 2：若末尾仅一句简短收尾而紧邻前一步带实质长正文，或末条含非记账工具但自身是实质正文，一并提升避免整段回答被吞
+    if (hasStandaloneFinal && !isSubstantiveAnswerText(last.text) && promotedSet.size > 0) {
+      const minPromoted = Math.min(...promotedSet);
+      const prevIdx = minPromoted - 1;
+      if (prevIdx >= 0 && isSubstantiveAnswerText(run[prevIdx]?.text)) {
+        promotedSet.add(prevIdx);
+      }
+    }
+    if (promotedSet.size === 0 && lastHasText && isSubstantiveAnswerText(last.text)) {
+      promotedSet.add(run.length - 1);
+    }
+
+    const promotedIndices = [...promotedSet].sort((a, b) => a - b);
+
+    const processSteps: ChatMessage[] = [];
+    for (let idx = 0; idx < run.length; idx += 1) {
+      const stepMsg = run[idx];
+      if (!stepMsg) continue;
+      if (!promotedSet.has(idx)) {
+        processSteps.push(stepMsg);
+        continue;
+      }
+      const msgHasTools = Boolean(stepMsg.tools && stepMsg.tools.length > 0);
+      const msgHasThinking = Boolean(stepMsg.thinking && stepMsg.thinking.trim().length > 0);
+      if (msgHasTools || msgHasThinking) {
+        processSteps.push({
+          ...stepMsg,
+          id: msgHasTools ? `${stepMsg.id}__process` : `${stepMsg.id}__thinking`,
+          text: ""
+        });
+      }
+    }
+
+    let finalMessage: ChatMessage | null = null;
+    let finalMessageIds: string[] = [];
+    if (promotedIndices.length === 1 && promotedIndices[0] === run.length - 1 && hasStandaloneFinal) {
       finalMessage = last;
-    } else {
-      processSteps = [...run];
-      finalMessage = null;
+      finalMessageIds = [last.id];
+    } else if (promotedIndices.length > 0) {
+      const mergedText = promotedIndices
+        .map((idx) => (run[idx]?.text ?? "").trim())
+        .filter((part) => part.length > 0)
+        .join("\n\n");
+      if (mergedText) {
+        finalMessage = {
+          ...last,
+          text: mergedText,
+          tools: undefined,
+          thinking: undefined
+        };
+        finalMessageIds = promotedIndices.map((idx) => run[idx].id);
+      }
     }
 
     let toolDurationSumMs = 0;
@@ -158,6 +303,7 @@ export function groupMessagesIntoTurnItems(
         messages: run,
         processSteps,
         finalMessage,
+        finalMessageIds,
         lastMessage: last,
         memberMessageIds: run.map((m) => m.id),
         isActive,

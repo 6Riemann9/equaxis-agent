@@ -22,7 +22,12 @@ import {
   resolveEquaxisMagpieConfigPath,
   resolveUserSettingsFilePath
 } from "./project-model-guard.js";
-import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "./settings/shared.js";
+import {
+  resolveDesktopProjectConfigReadPath,
+  resolveEquaxisUserHomeDir,
+  resolvePiAgentDir,
+  resolveReadableAgentFile
+} from "./settings/shared.js";
 import {
   decodeAuthEntryApiKey,
   encodeEncryptedApiKeyEntry,
@@ -209,8 +214,8 @@ function resolvePaths(cwd: string | undefined, options: ModelConfigServiceOption
     modelsJsonPath: path.join(agentDir, "models.json"),
     authJsonPath: path.join(agentDir, "auth.json"),
     userSettingsPath: resolveUserSettingsFilePath(homeDir, env),
-    projectSettingsPath: resolvedCwd ? path.join(resolvedCwd, ".pi", "settings.json") : "",
-    projectConfigPath: resolvedCwd ? path.join(resolvedCwd, ".pi", "equaxis.json") : "",
+    projectSettingsPath: resolvedCwd ? resolveDesktopProjectConfigReadPath(resolvedCwd, "settings.json") : "",
+    projectConfigPath: resolvedCwd ? resolveDesktopProjectConfigReadPath(resolvedCwd, "equaxis.json") : "",
     globalEquaxisConfigPath: path.join(homeDir, ".equaxis", "config.json"),
     settingsFile: options.settingsFile ?? defaultSettingsPath(),
     repoRoot: options.repoRoot ?? resolveRepoRoot(),
@@ -651,14 +656,14 @@ function buildUserModelDescriptor(
 }
 
 /**
- * 读取 `~/.pi/agent/models.json` 与 `~/.equaxis/magpie.json` 中已定义的服务商模型列表，供 `AgentBridge.modelsList` 实时合并使用。
+ * 读取 `~/.equaxis/agent/models.json` 与 `~/.equaxis/magpie.json` 中已定义的服务商模型列表，供 `AgentBridge.modelsList` 实时合并使用。
  */
 export function readUserDefinedModels(
   homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): ModelDescriptor[] {
   const resolvedHome = resolveEquaxisUserHomeDir(homeDir, env);
-  const modelsDoc = readUserModelsDoc(path.join(resolvePiAgentDir(homeDir, env), "models.json"));
+  const modelsDoc = readUserModelsDoc(resolveReadableAgentFile("models.json", homeDir, env));
   let descriptors: ModelDescriptor[] = [];
   for (const [provider, entry] of Object.entries(modelsDoc.providers)) {
     const providerApi = typeof entry?.api === "string" && entry.api.trim() ? entry.api.trim() : undefined;
@@ -684,7 +689,7 @@ export function readUserDefinedModels(
 }
 
 /**
- * 读取当前环境与 `~/.pi/agent/`、`~/.equaxis/magpie.json` 中已完成配置的服务商 ID 集合
+ * 读取当前环境与 `~/.equaxis/agent/`、`~/.equaxis/magpie.json` 中已完成配置的服务商 ID 集合
  *（含自定义 `models.json`、`auth.json` 有效凭据以及内置服务商对应的 API Key 环境变量）。
  */
 export function readConfiguredProviderIds(
@@ -693,9 +698,8 @@ export function readConfiguredProviderIds(
   safeStorageImpl: SafeStorageLike | null = resolveDefaultSafeStorage()
 ): Set<string> {
   const resolvedHome = resolveEquaxisUserHomeDir(homeDir, env);
-  const agentDir = resolvePiAgentDir(homeDir, env);
-  const modelsDoc = readUserModelsDoc(path.join(agentDir, "models.json"));
-  const authDoc = readAuthDoc(path.join(agentDir, "auth.json"));
+  const modelsDoc = readUserModelsDoc(resolveReadableAgentFile("models.json", homeDir, env));
+  const authDoc = readAuthDoc(resolveReadableAgentFile("auth.json", homeDir, env));
   const configured = new Set<string>();
 
   for (const id of Object.keys(modelsDoc.providers)) {

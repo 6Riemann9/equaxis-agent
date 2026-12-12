@@ -8,6 +8,7 @@ import type { DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { findMatchesInMessages, type ChatFindSection } from "../../lib/chat-find";
 import {
   formatWorkedDurationLabel,
+  isShortCompactThinking,
   summarizeTurnWorkStats,
   type AssistantTurnGroup
 } from "../../lib/chat-turn-groups";
@@ -46,11 +47,15 @@ export const AssistantTurnWorkFold: React.FC<{
     defaultView === "verbose";
 
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const [bulkThinking, setBulkThinking] = useState<{ expanded: boolean; version: number } | null>(
+    null
+  );
   const wasActiveRef = useRef(group.isActive);
 
   useEffect(() => {
     if (wasActiveRef.current && !group.isActive && group.finalMessage) {
       setUserOpen(null);
+      setBulkThinking(null);
     }
     wasActiveRef.current = group.isActive;
   }, [group.isActive, group.finalMessage]);
@@ -59,6 +64,12 @@ export const AssistantTurnWorkFold: React.FC<{
 
   const expanded =
     group.hasPendingApproval || hasProcessFindHit || (userOpen !== null ? userOpen : defaultOpen);
+  const collapsibleThinkingCount = group.processSteps.filter(
+    (step) => Boolean(step.thinking) && !isShortCompactThinking(step.thinking)
+  ).length;
+  const defaultThinkingOpen =
+    verbosity === "verbose" || defaultView === "thinking" || defaultView === "verbose";
+  const areAllThinkingExpanded = bulkThinking ? bulkThinking.expanded : defaultThinkingOpen;
   const workStats = summarizeTurnWorkStats(group);
   const joiner = t("chatTools.workJoiner");
   const actionParts: string[] = [];
@@ -96,68 +107,90 @@ export const AssistantTurnWorkFold: React.FC<{
 
   return (
     <div data-testid="assistant-work-fold" className="mb-2">
-      <button
-        type="button"
-        data-testid="assistant-work-fold-toggle"
-        aria-expanded={expanded}
-        aria-label={t("chatTools.toggleWorkLog")}
-        title={summaryTooltip}
-        onClick={() => setUserOpen(!expanded)}
-        className={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2 py-1 text-left text-[12px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-secondary)] focus-visible:border-[var(--accent-primary)]/70 ${
-          expanded ? "border-[var(--border-subtle)] bg-[var(--bg-surface)]/45" : "border-transparent"
-        }`}
-      >
-        {group.isActive && (
-          <span className="animate-equaxis-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-ok)]" />
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          data-testid="assistant-work-fold-toggle"
+          aria-expanded={expanded}
+          aria-label={t("chatTools.toggleWorkLog")}
+          title={summaryTooltip}
+          onClick={() => setUserOpen(!expanded)}
+          className={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2 py-1 text-left text-[12px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-secondary)] focus-visible:border-[var(--accent-primary)]/70 ${
+            expanded ? "border-[var(--border-subtle)] bg-[var(--bg-surface)]/45" : "border-transparent"
+          }`}
+        >
+          {group.isActive && (
+            <span className="animate-equaxis-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-ok)]" />
+          )}
+          {group.isActive ? (
+            <span>{t("chatTools.workingInProgress")}</span>
+          ) : (
+            <>
+              {actionSummaryText && <span>{actionSummaryText}</span>}
+              {hasDiffStats && (
+                <span
+                  className="inline-flex items-center gap-1.5 font-mono text-[11.5px]"
+                  aria-label={t("chatTools.workCountAria", {
+                    added: workStats.diffAdded,
+                    removed: workStats.diffRemoved
+                  })}
+                >
+                  {workStats.diffAdded > 0 && (
+                    <span className="text-[var(--status-ok)]">+{workStats.diffAdded}</span>
+                  )}
+                  {workStats.diffRemoved > 0 && (
+                    <span className="text-[var(--status-danger)]">-{workStats.diffRemoved}</span>
+                  )}
+                </span>
+              )}
+              {(actionSummaryText || hasDiffStats) && (
+                <span aria-hidden="true" className="opacity-50">
+                  ·
+                </span>
+              )}
+              <span>{durationLabel}</span>
+            </>
+          )}
+          <NerdChevronIcon
+            direction={expanded ? "down" : "right"}
+            className="h-3 w-3 shrink-0 transition-transform duration-150"
+          />
+        </button>
+
+        {expanded && collapsibleThinkingCount >= 2 && (
+          <button
+            type="button"
+            data-testid="work-fold-toggle-all-thinking"
+            onClick={() =>
+              setBulkThinking((prev) => ({
+                expanded: !areAllThinkingExpanded,
+                version: (prev?.version ?? 0) + 1
+              }))
+            }
+            className="rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)]/75 hover:text-[var(--text-primary)]"
+          >
+            {areAllThinkingExpanded
+              ? t("chatTools.collapseAllThinking")
+              : t("chatTools.expandAllThinking", { count: collapsibleThinkingCount })}
+          </button>
         )}
-        {group.isActive ? (
-          <span>{t("chatTools.workingInProgress")}</span>
-        ) : (
-          <>
-            {actionSummaryText && <span>{actionSummaryText}</span>}
-            {hasDiffStats && (
-              <span
-                className="inline-flex items-center gap-1.5 font-mono text-[11.5px]"
-                aria-label={t("chatTools.workCountAria", {
-                  added: workStats.diffAdded,
-                  removed: workStats.diffRemoved
-                })}
-              >
-                {workStats.diffAdded > 0 && (
-                  <span className="text-[var(--status-ok)]">+{workStats.diffAdded}</span>
-                )}
-                {workStats.diffRemoved > 0 && (
-                  <span className="text-[var(--status-danger)]">-{workStats.diffRemoved}</span>
-                )}
-              </span>
-            )}
-            {(actionSummaryText || hasDiffStats) && (
-              <span aria-hidden="true" className="opacity-50">
-                ·
-              </span>
-            )}
-            <span>{durationLabel}</span>
-          </>
-        )}
-        <NerdChevronIcon
-          direction={expanded ? "down" : "right"}
-          className="h-3 w-3 shrink-0 transition-transform duration-150"
-        />
-      </button>
+      </div>
 
       {expanded && (
         <div
           data-testid="assistant-work-fold-body"
-          className="mt-1.5 mb-2.5 ml-1 space-y-2.5 border-l-2 border-[var(--border-subtle)]/80 pl-3.5 py-0.5"
+          className="mt-1.5 mb-2.5 ml-1 space-y-1.5 border-l-2 border-[var(--border-subtle)]/80 pl-3.5 py-0.5"
         >
           {group.processSteps.map((step) => {
             const stepHasTools = Boolean(step.tools && step.tools.length > 0);
             const isStepActive = Boolean(
               activeHitMessageId &&
-                (step.id === activeHitMessageId || step.id === `${activeHitMessageId}__thinking`)
+                (step.id === activeHitMessageId ||
+                  step.id === `${activeHitMessageId}__thinking` ||
+                  step.id === `${activeHitMessageId}__process`)
             );
             return (
-              <div key={step.id} className="space-y-1.5">
+              <div key={step.id} className="space-y-0.5">
                 {step.thinking && (
                   <SharedThinkingFold
                     thinking={step.thinking}
@@ -169,10 +202,12 @@ export const AssistantTurnWorkFold: React.FC<{
                     titleText={t("ccs.chat.thinkingProcess")}
                     followText={t("ccs.chat.thinkingFollow")}
                     charsText={t("ccs.chat.thinkingChars", { count: step.thinking.length })}
+                    compact
+                    bulkExpanded={bulkThinking}
                   />
                 )}
                 {step.text && (
-                  <div className={`${stepHasTools ? "mb-1.5" : ""} text-[var(--text-secondary)]`}>
+                  <div className={`${stepHasTools ? "mb-1" : ""} text-[var(--text-secondary)]`}>
                     <ChatMarkdownContent
                       text={step.text}
                       highlightQuery={highlightQuery}

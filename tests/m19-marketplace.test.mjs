@@ -212,18 +212,19 @@ test("M19-1: 沙箱试跑、合法包原子安装、版本锁历史栈及一键�
   const projectRoot = makeTempDir("equaxis-m19-install-");
   fs.writeFileSync(path.join(projectRoot, ".equaxis-registry.json"), JSON.stringify(registry, null, 2), "utf8");
 
-  // 1. 试跑不污染 .pi
+  // 1. 试跑不污染 .equaxis 或 .pi
   const dry = dryRunMarketplacePackage({ pkg: pkgV1, registry });
   assert.equal(dry.ok, true);
   assert.deepEqual(dry.filesWritten, ["SKILL.md", "check.mjs"]);
+  assert.equal(fs.existsSync(path.join(projectRoot, ".equaxis")), false);
   assert.equal(fs.existsSync(path.join(projectRoot, ".pi")), false);
 
-  // 2. 安装 v1.0.0
+  // 2. 安装 v1.0.0 至 .equaxis/marketplace
   const inst1 = installMarketplacePackage({ projectRoot, pkg: pkgV1, registry });
   assert.equal(inst1.ok, true);
   assert.equal(inst1.version, "1.0.0");
   assert.equal(
-    fs.readFileSync(path.join(projectRoot, ".pi", "marketplace", "packages", "lint-helper", "1.0.0", "SKILL.md"), "utf8"),
+    fs.readFileSync(path.join(projectRoot, ".equaxis", "marketplace", "packages", "lint-helper", "1.0.0", "SKILL.md"), "utf8"),
     "# Lint Helper v1\n"
   );
 

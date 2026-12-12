@@ -143,14 +143,14 @@ export function createPreflightProbes() {
         c.extensionContracts = report;
         const warnings = report.warnings?.length ?? 0;
         const detail = report.ok
-          ? `Pi ${report.piVersion ?? "unknown"}; ${report.contracts.length} contracts${warnings ? `; ${warnings} warnings` : ""}`
+          ? `Runtime ${report.piVersion ?? "unknown"}; ${report.contracts.length} contracts${warnings ? `; ${warnings} warnings` : ""}`
           : report.errors.map((e) => e.message).join("; ");
         return { ok: report.ok, detail };
       }
     },
     {
       id: "pi-dependency",
-      name: "Pi dependency",
+      name: "Core runtime dependency",
       category: "runtime",
       checkFn(c) {
         const piEntry =

@@ -100,7 +100,8 @@ export class DesktopRuntime implements DesktopRpcApi {
     this.workspaceAuth = new WorkspaceAuthManager({
       defaultCwd: this.defaultCwd,
       projectsFile: this.paths.projectsFile,
-      scratchSessionsDir: this.paths.scratchSessionsDir
+      scratchSessionsDir: this.paths.scratchSessionsDir,
+      repoRoot: this.repoRoot
     });
     this.updateController = new DesktopUpdateController({
       appVersion,

@@ -1,5 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
+import {
+  assertPathInsideProjectOrRuntime,
+  listProjectRuntimeCandidateDirs,
+  resolveProjectRuntimeDir
+} from "#protocol/equaxis-paths";
 
 function safeTaskFile(id) {
   return `${String(id).replace(/[^A-Za-z0-9_.-]/g, "_")}.json`;
@@ -38,7 +43,23 @@ function publicStatus(task) {
 export class SubagentStateStore {
   constructor(options = {}) {
     this.projectRoot = path.resolve(options.projectRoot ?? process.cwd());
-    this.rootDir = ensureWorkspacePath(this.projectRoot, options.rootDir ?? ".pi/runtime/subagents");
+    this.requestedRootDir = options.rootDir ?? ".equaxis/runtime/subagents";
+    const resolved = resolveProjectRuntimeDir(this.projectRoot, {
+      rawDir: this.requestedRootDir,
+      defaultSubdir: "subagents"
+    });
+    const normRel = String(this.requestedRootDir).trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    const isDefault =
+      !normRel ||
+      normRel === ".equaxis/runtime" ||
+      normRel === ".pi/runtime" ||
+      normRel === ".equaxis/runtime/subagents" ||
+      normRel === ".pi/runtime/subagents" ||
+      normRel === "subagents";
+    if (!isDefault && !path.isAbsolute(String(this.requestedRootDir))) {
+      ensureWorkspacePath(this.projectRoot, this.requestedRootDir);
+    }
+    this.rootDir = assertPathInsideProjectOrRuntime(resolved, this.projectRoot).absPath;
     this.snapshotDir = path.join(this.rootDir, "snapshots");
     this.eventFile = path.join(this.rootDir, "events.jsonl");
   }
@@ -56,15 +77,26 @@ export class SubagentStateStore {
   }
 
   loadSnapshots() {
-    if (!fs.existsSync(this.snapshotDir)) return [];
     const snapshots = [];
-    for (const name of fs.readdirSync(this.snapshotDir)) {
-      if (!name.endsWith(".json")) continue;
-      try {
-        const value = JSON.parse(fs.readFileSync(path.join(this.snapshotDir, name), "utf8"));
-        if (value?.id && typeof value.id === "string") snapshots.push(value);
-      } catch {
-        // Ignore corrupt historical snapshots; runtime execution should not fail because recovery data is stale.
+    const seenIds = new Set();
+    const candidateDirs = listProjectRuntimeCandidateDirs(this.projectRoot, {
+      rawDir: this.requestedRootDir,
+      defaultSubdir: "subagents"
+    });
+    for (const rootDir of candidateDirs) {
+      const snapDir = path.join(rootDir, "snapshots");
+      if (!fs.existsSync(snapDir)) continue;
+      for (const name of fs.readdirSync(snapDir)) {
+        if (!name.endsWith(".json")) continue;
+        try {
+          const value = JSON.parse(fs.readFileSync(path.join(snapDir, name), "utf8"));
+          if (value?.id && typeof value.id === "string" && !seenIds.has(value.id)) {
+            seenIds.add(value.id);
+            snapshots.push(value);
+          }
+        } catch {
+          // catch-ok: Ignore corrupt historical snapshots; runtime execution should not fail because recovery data is stale.
+        }
       }
     }
     return snapshots;

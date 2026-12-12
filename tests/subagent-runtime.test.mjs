@@ -615,7 +615,9 @@ test("subagent-engine extension: rebuilds workspace on session_start, forwards r
     nodes: [{ name: "audit", prompt: "inspect", role: "expert" }]
   });
   assert.equal(scheduled.details.scheduled, 1);
-  assert.ok(fs.existsSync(path.join(ws2, ".pi", "runtime", "subagents", "events.jsonl")), "stateStore must follow session_start ctx.cwd");
+  const { resolveProjectRuntimeDir } = await import("#protocol/equaxis-paths");
+  assert.ok(fs.existsSync(path.join(resolveProjectRuntimeDir(ws2, { defaultSubdir: "subagents" }), "events.jsonl")), "stateStore must follow session_start ctx.cwd");
+  assert.equal(fs.existsSync(path.join(ws2, ".pi", "runtime")), false, "ws2/.pi/runtime 不得新建");
 
   // 触发 session_shutdown，验证其真正等待在途子代理收敛而非空数组立刻返回
   for (const h of handlers.get("session_shutdown") ?? []) {

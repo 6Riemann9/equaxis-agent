@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import {
   approvalDecisionPath,
   approvalRequestPath,
@@ -64,7 +65,7 @@ test("listL1Decisions tolerates corrupt lines and empty trail", (t) => {
 test("approvalRoot, paths and write/read/list/cleanup handle full L2 queue lifecycle and boundaries", (t) => {
   const root = workspace(t);
   const base = approvalRoot(root);
-  assert.equal(base, path.join(root, ".pi/runtime", "approvals"));
+  assert.equal(base, path.join(resolveProjectRuntimeDir(root), "approvals"));
   assert.deepEqual(listPendingApprovals(root), []);
   assert.deepEqual(listApprovalHistory(root), []);
   assert.equal(cleanupApprovals(root), 0);

@@ -4,6 +4,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { isSameOrInside, assertSafePathSegments, resolveSafeRealPath } from "#protocol/path-safety";
+import { ensureGitInfoExcludeRules, migrateLegacyPiAgentDirIfNeeded, resolveEquaxisAgentDir } from "#protocol/equaxis-paths";
 import { PERMISSION_MODES, isValidPermissionMode } from "#protocol/permission";
 import { killProcessTree } from "#sandbox/process-tree";
 
@@ -241,11 +242,16 @@ function createDefaultPiRunner(options = {}) {
       args.push("--profile", runtimeProfile);
     }
 
+    const agentDir = String(process.env.PI_CODING_AGENT_DIR ?? "").trim() || resolveEquaxisAgentDir(undefined, process.env);
+    if (!String(process.env.PI_CODING_AGENT_DIR ?? "").trim()) {
+      migrateLegacyPiAgentDirIfNeeded({ env: process.env });
+    }
     const rpc = new RpcClient({
       ...(cliPath ? { cliPath } : {}),
       cwd: session.cwd,
       env: {
         ...process.env,
+        PI_CODING_AGENT_DIR: agentDir,
         EQUAXIS_DESKTOP_PERMISSION_MODE: session.mode,
         EQUAXIS_ACP_SESSION_ID: session.id
       },
@@ -509,6 +515,7 @@ export function createAcpServer(options = {}) {
       ? options.onDiagnostic
       : (msg) => process.stderr.write(`${msg}\n`);
   const onNotification = typeof options.onNotification === "function" ? options.onNotification : () => {};
+  const ownPackageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   const runner = normalizeRunner(options.runner, {
     ...options,
     onDiagnostic: logDiag
@@ -645,6 +652,7 @@ export function createAcpServer(options = {}) {
         `Invalid permission mode "${String(initialMode)}": expected default | acceptEdits | plan | auto | dontAsk | bypass | zen`
       );
     }
+    ensureGitInfoExcludeRules(realCwd, { ownPackageRoot });
 
     const sessionId = `acp_${crypto.randomUUID()}`;
     const session = {

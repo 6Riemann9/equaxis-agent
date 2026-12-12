@@ -332,7 +332,7 @@ function expandTildeDir(rawPath, homeDir) {
 }
 
 /**
- * 解析 Pi Agent 目录（与 Desktop 对齐：优先 `PI_CODING_AGENT_DIR`，未设定时回落 `<home>/.pi/agent`）。
+ * 解析 Equaxis Agent 配置目录（与 Desktop 对齐：优先 `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR`，未设定时回落 `<home>/.equaxis/agent`）。
  *
  * @param {NodeJS.ProcessEnv | Record<string, string | undefined>} [env]
  * @param {string} [platform]
@@ -340,11 +340,14 @@ function expandTildeDir(rawPath, homeDir) {
  */
 export function resolveCliPiAgentDir(env = process.env, platform = process.platform) {
   const homeDir = resolveCliHomeDir(env, platform);
-  const explicit = typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  const explicit =
+    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
+    "";
   if (explicit) {
     return path.resolve(expandTildeDir(explicit, homeDir));
   }
-  return path.join(homeDir, ".pi", "agent");
+  return path.join(homeDir, ".equaxis", "agent");
 }
 
 function readJsonSafe(filePath) {
@@ -378,10 +381,19 @@ function isNonEmptyModelEntry(entry) {
 
 function collectAgentDirs({ homeDir, agentDir, cwd, projectRoot }) {
   const rawDirs = [];
-  if (cwd) rawDirs.push(path.join(path.resolve(cwd), ".pi"));
-  if (projectRoot) rawDirs.push(path.join(path.resolve(projectRoot), ".pi"));
+  if (cwd) {
+    rawDirs.push(path.join(path.resolve(cwd), ".equaxis"));
+    rawDirs.push(path.join(path.resolve(cwd), ".pi"));
+  }
+  if (projectRoot) {
+    rawDirs.push(path.join(path.resolve(projectRoot), ".equaxis"));
+    rawDirs.push(path.join(path.resolve(projectRoot), ".pi"));
+  }
   if (agentDir) rawDirs.push(path.resolve(agentDir));
-  if (homeDir) rawDirs.push(path.join(path.resolve(homeDir), ".pi", "agent"));
+  if (homeDir) {
+    rawDirs.push(path.join(path.resolve(homeDir), ".equaxis", "agent"));
+    rawDirs.push(path.join(path.resolve(homeDir), ".pi", "agent"));
+  }
 
   const seen = new Set();
   const deduped = [];
@@ -435,8 +447,9 @@ export function loadCliModelCatalog({
   const resolvedHome = homeDir ? path.resolve(homeDir) : resolveCliHomeDir(env);
   const resolvedAgentDir = agentDir ? path.resolve(agentDir) : resolveCliPiAgentDir(env);
   const catalog = loadModelCatalog(resolvedHome);
-  const defaultAgentDir = path.join(resolvedHome, ".pi", "agent");
-  if (resolvedAgentDir === defaultAgentDir) {
+  const defaultAgentDir = path.join(resolvedHome, ".equaxis", "agent");
+  const legacyAgentDir = path.join(resolvedHome, ".pi", "agent");
+  if (resolvedAgentDir === defaultAgentDir || resolvedAgentDir === legacyAgentDir) {
     return catalog;
   }
 
@@ -521,7 +534,9 @@ export function checkProviderCredentials(provider, options = {}) {
   }
 
   // 若调用方注入自定义 hasCredentialsImpl（或默认目录存在额外格式条目），遵循其结果
-  const defaultHomeAuth = readJsonSafe(path.join(homeDir, ".pi", "agent", "auth.json"));
+  const defaultHomeAuth =
+    readJsonSafe(path.join(homeDir, ".equaxis", "agent", "auth.json")) ??
+    readJsonSafe(path.join(homeDir, ".pi", "agent", "auth.json"));
   const hasExplicitEmptyHomeAuth = Boolean(
     defaultHomeAuth &&
       Object.hasOwn(defaultHomeAuth, cleanProvider) &&

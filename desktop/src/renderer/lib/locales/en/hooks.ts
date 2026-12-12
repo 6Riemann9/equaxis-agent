@@ -25,7 +25,7 @@ export const enHooks = {
   "hooks.projectRulesBadge": "+{count} project rule(s)",
   "hooks.saving": "Saving...",
   "hooks.reload": "Reload",
-  "hooks.jsonDrawerTitle": "Hooks JSON Import / Export (.pi/hooks.json)",
+  "hooks.jsonDrawerTitle": "Hooks JSON Import / Export (.equaxis/hooks.json)",
   "hooks.jsonDrawerDesc": "Validates schema, lifecycle events, non-empty commands, and clamps timeoutMs to 500..60000ms.",
   "hooks.copyJson": "Copy JSON",
   "hooks.downloadJson": "Download",

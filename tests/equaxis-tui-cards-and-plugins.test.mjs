@@ -521,7 +521,17 @@ test("InteractiveMode startup and exit render a single Equaxis frame without the
   assert.equal(themeFiles.length, 6);
 
   const agentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-tui-integration-"));
-  t.after(() => fs.rmSync(agentSandbox, { recursive: true, force: true }));
+  const prevPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevPiOffline = process.env.PI_OFFLINE;
+  process.env.PI_CODING_AGENT_DIR = agentSandbox;
+  process.env.PI_OFFLINE = "1";
+  t.after(() => {
+    if (prevPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevPiAgentDir;
+    if (prevPiOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = prevPiOffline;
+    fs.rmSync(agentSandbox, { recursive: true, force: true });
+  });
 
   // 1. 验证 projectTrusted: true 与 false 下均可无冲突加载全部 6 套内置主题
   for (const projectTrusted of [true, false]) {
@@ -679,7 +689,7 @@ test("slash autocomplete ranks clean core commands first without dropping legacy
   fs.writeFileSync(path.join(sandbox, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1, runtime: { profile: "full" }, memory: { recallLimit: 7 } }, null, 2));
   assert.equal(persistEquaxisUiPatch(sandbox, { style: "minimal" }).ok, true);
   assert.equal(persistEquaxisUiPatch(sandbox, { toolCards: false }).ok, true);
-  const savedJson = JSON.parse(fs.readFileSync(path.join(sandbox, ".pi", "equaxis.json"), "utf8"));
+  const savedJson = JSON.parse(fs.readFileSync(path.join(sandbox, ".equaxis", "equaxis.json"), "utf8"));
   assert.equal(savedJson.runtime.profile, "full");
   assert.equal(savedJson.memory.recallLimit, 7);
   assert.equal(savedJson.ui.style, "minimal");
@@ -800,7 +810,7 @@ test("slash autocomplete ranks clean core commands first without dropping legacy
   }, { events: { emit: (ch, data) => { updatedEvent = { ch, data }; } } }, { getStyle: () => "minimal", getToolCards: () => false, externalCount: 0 });
   assert.equal(tuiChoice, "open-theme");
   assert.equal(updatedEvent?.ch, "equaxis:config-updated");
-  const afterToggle = JSON.parse(fs.readFileSync(path.join(sandbox, ".pi", "equaxis.json"), "utf8"));
+  const afterToggle = JSON.parse(fs.readFileSync(path.join(sandbox, ".equaxis", "equaxis.json"), "utf8"));
   assert.equal(afterToggle.ui.style, "rounded");
   assert.equal(afterToggle.ui.toolCards, true);
 });

@@ -345,7 +345,7 @@ test("AgentBridge blocks unauthorized session paths and aligns commandsList & ha
 
   await assert.rejects(
     () => bridge.sessionsRead({ sessionPath: outsideJsonl }),
-    /Refusing to read session outside authorized Pi storage/i
+    /Refusing to read session outside authorized Equaxis storage/i
   );
 
   // 验证 runtime profile（raw / minimal / full + extra enabled）过滤一致

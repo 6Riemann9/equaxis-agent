@@ -214,25 +214,213 @@ fn resolve_existing_or_missing_abs_inside(
     }
 }
 
-/// 解析并校验影子仓库目录：默认 `<cwd>/.pi/runtime/shadow-checkpoints/<hash>.git`；
-/// 自定义 `shadowDir` 必须经 `path_guard` 校验位于工作区内且不得与 `.git` 重叠。
-pub(crate) fn resolve_shadow_dir(
+fn resolve_equaxis_home_dir() -> PathBuf {
+    for var in ["EQUAXIS_HOME", "EQUAXIS_E2E_HOME"] {
+        if let Some(raw) = std::env::var_os(var) {
+            let s = raw.to_string_lossy().trim().to_string();
+            if !s.is_empty() {
+                return PathBuf::from(s).join(".equaxis");
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(raw) = std::env::var_os("HOME") {
+            let s = raw.to_string_lossy().trim().to_string();
+            if !s.is_empty() && !s.starts_with('/') {
+                return PathBuf::from(s).join(".equaxis");
+            }
+        }
+        if let Some(raw) = std::env::var_os("USERPROFILE") {
+            let s = raw.to_string_lossy().trim().to_string();
+            if !s.is_empty() {
+                return PathBuf::from(s).join(".equaxis");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(raw) = std::env::var_os("HOME") {
+            let s = raw.to_string_lossy().trim().to_string();
+            if !s.is_empty() {
+                return PathBuf::from(s).join(".equaxis");
+            }
+        }
+    }
+    std::env::temp_dir().join(".equaxis")
+}
+
+fn resolve_project_canonical_root(canon_cwd: &Path) -> PathBuf {
+    let mut cursor = canon_cwd.to_path_buf();
+    let mut candidate = canon_cwd.to_path_buf();
+    loop {
+        if let Some(name) = cursor.file_name().and_then(|s| s.to_str()) {
+            if name.eq_ignore_ascii_case("node_modules") {
+                break;
+            }
+        }
+        let dot_git = cursor.join(".git");
+        if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+            let mut git_dir: Option<PathBuf> = None;
+            if meta.is_dir() || meta.file_type().is_symlink() {
+                let target = if meta.file_type().is_symlink() {
+                    fs::canonicalize(&dot_git).unwrap_or_else(|_| dot_git.clone())
+                } else {
+                    dot_git
+                };
+                if target.join("HEAD").exists() {
+                    git_dir = Some(target);
+                }
+            } else if meta.is_file() {
+                if let Ok(raw) = fs::read_to_string(&dot_git) {
+                    for line in raw.lines() {
+                        let trimmed = line.trim();
+                        if let Some(rest) = trimmed
+                            .strip_prefix("gitdir:")
+                            .or_else(|| trimmed.strip_prefix("GITDIR:"))
+                        {
+                            let val = rest.trim();
+                            if !val.is_empty() {
+                                let resolved = cursor.join(val);
+                                if resolved.join("HEAD").exists() {
+                                    git_dir = Some(resolved);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(gdir) = git_dir {
+                let mut common_dir = gdir.clone();
+                let common_file = gdir.join("commondir");
+                if let Ok(rel) = fs::read_to_string(&common_file) {
+                    let t = rel.trim();
+                    if !t.is_empty() {
+                        common_dir = gdir.join(t);
+                    }
+                }
+                let is_dot_git = common_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case(".git"))
+                    .unwrap_or(false);
+                candidate = if is_dot_git {
+                    common_dir.parent().unwrap_or(&common_dir).to_path_buf()
+                } else {
+                    common_dir
+                };
+                break;
+            }
+        }
+        match cursor.parent() {
+            Some(p) if p != cursor => cursor = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    if let Ok(canon) = path_guard::canonical_path(&candidate) {
+        return path_guard::strip_windows_verbatim(&canon);
+    }
+    path_guard::strip_windows_verbatim(&candidate)
+}
+
+fn project_slug_for_root(canonical_root: &Path) -> String {
+    let mut normalized = canonical_root.to_string_lossy().replace('\\', "/");
+    if normalized.len() > 1 {
+        normalized = normalized.trim_end_matches('/').to_string();
+    }
+    #[cfg(windows)]
+    {
+        normalized = normalized.to_ascii_lowercase();
+    }
+    let raw_base = normalized.rsplit('/').next().unwrap_or("");
+    let cleaned_base = if raw_base.len() == 2
+        && raw_base.as_bytes()[0].is_ascii_alphabetic()
+        && raw_base.as_bytes()[1] == b':'
+    {
+        "drive"
+    } else {
+        raw_base
+    };
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in cleaned_base.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '-' {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    let clipped: String = trimmed.chars().take(32).collect();
+    let final_slug = if clipped.is_empty() {
+        "workspace".to_string()
+    } else {
+        clipped
+    };
+    let hash = sha256_hex(normalized.as_bytes());
+    format!("{}-{}", final_slug, &hash[..12])
+}
+
+pub(crate) fn resolve_equaxis_project_data_dir(canon_cwd: &Path) -> PathBuf {
+    let canonical = resolve_project_canonical_root(canon_cwd);
+    let slug = project_slug_for_root(&canonical);
+    resolve_equaxis_home_dir().join("projects").join(slug)
+}
+
+fn is_lexical_within(root: &Path, candidate: &Path) -> bool {
+    let clean_root = path_guard::strip_windows_verbatim(root);
+    let clean_cand = path_guard::strip_windows_verbatim(candidate);
+    let norm_root = clean_root.to_string_lossy().replace('\\', "/");
+    let norm_cand = clean_cand.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let (r, c) = (norm_root.to_ascii_lowercase(), norm_cand.to_ascii_lowercase());
+    #[cfg(not(windows))]
+    let (r, c) = (norm_root, norm_cand);
+    let r = r.trim_end_matches('/');
+    c == r || c.starts_with(&format!("{}/", r))
+}
+
+fn default_shadow_digest16(canon_cwd: &Path) -> String {
+    let raw = canon_cwd.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let hash_input = raw.to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let hash_input = raw;
+    let digest = sha256_hex(hash_input.as_bytes());
+    digest[..16].to_string()
+}
+
+/// 解析并校验影子仓库目录：默认写入用户隔离 `~/.equaxis/projects/<slug>-<hash12>/runtime/shadow-checkpoints/<hash16>.git`；
+/// 只读查询允许兼容旧工作区 `.pi/runtime/shadow-checkpoints/<hash16>.git`；
+/// 自定义 `shadowDir` 校验位于工作区或该项目隔离目录内且不得与 `.git` 重叠。
+pub(crate) fn resolve_shadow_dir_internal(
     canon_cwd: &Path,
     custom_shadow_dir: Option<&str>,
+    prefer_legacy_for_read: bool,
 ) -> Result<PathBuf, String> {
+    let project_data_dir = resolve_equaxis_project_data_dir(canon_cwd);
     let resolved = match custom_shadow_dir {
         None => {
-            let raw = canon_cwd.to_string_lossy().replace('\\', "/");
-            #[cfg(windows)]
-            let hash_input = raw.to_ascii_lowercase();
-            #[cfg(not(windows))]
-            let hash_input = raw;
-            let digest = sha256_hex(hash_input.as_bytes());
-            canon_cwd
-                .join(".pi")
+            let file_name = format!("{}.git", default_shadow_digest16(canon_cwd));
+            let isolated = project_data_dir
                 .join("runtime")
                 .join("shadow-checkpoints")
-                .join(format!("{}.git", &digest[..16]))
+                .join(&file_name);
+            if prefer_legacy_for_read && !isolated.exists() {
+                let legacy = canon_cwd
+                    .join(".pi")
+                    .join("runtime")
+                    .join("shadow-checkpoints")
+                    .join(&file_name);
+                if legacy.exists() {
+                    return Ok(path_guard::strip_windows_verbatim(&legacy));
+                }
+            }
+            return Ok(path_guard::strip_windows_verbatim(&isolated));
         }
         Some(raw) => {
             if raw.contains('\0') || raw.trim().is_empty() {
@@ -245,19 +433,28 @@ pub(crate) fn resolve_shadow_dir(
                 ));
             }
             if is_windows_abs_prefix(raw) {
-                let candidate = resolve_existing_or_missing_abs_inside(canon_cwd, raw)?;
-                let rel = relative_path_within_root(canon_cwd, &candidate).ok_or_else(|| {
-                    format!(
-                        "Sandbox violation: shadowDir '{}' resolves outside workspace root",
-                        raw
-                    )
-                })?;
-                let rel_slash = path_guard::normalize_rel_slashes(&rel);
-                if rel_slash.is_empty() {
-                    return Err("shadowDir must not be the workspace root itself".to_string());
+                let candidate_raw = PathBuf::from(raw);
+                if is_lexical_within(&project_data_dir, &candidate_raw) {
+                    if let Ok(canon_data) = path_guard::canonical_path(&project_data_dir) {
+                        resolve_existing_or_missing_abs_inside(&canon_data, raw)?
+                    } else {
+                        path_guard::strip_windows_verbatim(&candidate_raw)
+                    }
+                } else {
+                    let candidate = resolve_existing_or_missing_abs_inside(canon_cwd, raw)?;
+                    let rel = relative_path_within_root(canon_cwd, &candidate).ok_or_else(|| {
+                        format!(
+                            "Sandbox violation: shadowDir '{}' resolves outside workspace root",
+                            raw
+                        )
+                    })?;
+                    let rel_slash = path_guard::normalize_rel_slashes(&rel);
+                    if rel_slash.is_empty() {
+                        return Err("shadowDir must not be the workspace root itself".to_string());
+                    }
+                    path_guard::validate_non_empty_rel_path(&rel_slash)?;
+                    candidate
                 }
-                path_guard::validate_non_empty_rel_path(&rel_slash)?;
-                candidate
             } else {
                 path_guard::resolve_sandboxed_path_allow_missing(canon_cwd, raw)?
             }
@@ -265,6 +462,16 @@ pub(crate) fn resolve_shadow_dir(
     };
 
     let clean_resolved = path_guard::strip_windows_verbatim(&resolved);
+    if is_lexical_within(&project_data_dir, &clean_resolved) {
+        if clean_resolved
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+        {
+            return Err("shadowDir must not overlap workspace .git directory".to_string());
+        }
+        return Ok(clean_resolved);
+    }
+
     let rel = relative_path_within_root(canon_cwd, &clean_resolved).ok_or_else(|| {
         "Sandbox violation: shadowDir must stay inside workspace root".to_string()
     })?;
@@ -280,6 +487,20 @@ pub(crate) fn resolve_shadow_dir(
     }
 
     Ok(clean_resolved)
+}
+
+pub(crate) fn resolve_shadow_dir(
+    canon_cwd: &Path,
+    custom_shadow_dir: Option<&str>,
+) -> Result<PathBuf, String> {
+    resolve_shadow_dir_internal(canon_cwd, custom_shadow_dir, false)
+}
+
+pub(crate) fn resolve_shadow_dir_for_read(
+    canon_cwd: &Path,
+    custom_shadow_dir: Option<&str>,
+) -> Result<PathBuf, String> {
+    resolve_shadow_dir_internal(canon_cwd, custom_shadow_dir, true)
 }
 
 pub(super) fn prepare_shadow_git_command(
@@ -547,7 +768,7 @@ pub(super) fn is_protected_rel_path(rel_slash: &str, shadow_rel: Option<&str>) -
     }
     let mut segs = rel_slash.split('/');
     let first = segs.next().unwrap_or("");
-    if eq_segment_platform(first, ".pi") {
+    if eq_segment_platform(first, ".pi") || eq_segment_platform(first, ".equaxis") {
         if let Some(second) = segs.next() {
             if eq_segment_platform(second, "runtime") {
                 return true;

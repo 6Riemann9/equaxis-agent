@@ -20,9 +20,9 @@ function defaultPiEntry(runtimeRoot) {
 function readTraceDir(root) {
   try {
     const layers = loadEquaxisConfigLayers(root);
-    return layers.effective?.reliability?.traceDir ?? ".pi/runtime";
+    return layers.effective?.reliability?.traceDir ?? ".equaxis/runtime";
   } catch {
-    return ".pi/runtime";
+    return ".equaxis/runtime";
   }
 }
 
@@ -118,9 +118,8 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
     let executor = executors.get(teammate.id);
     if (!executor) {
       const homePath = homeModel === "isolated" ? store.teammateHome(teammate, projectRoot) : null;
-      // Pi creates <HOME>/.pi/agent/sessions/<slug> with a non-recursive
-      // mkdir, so the parent chain must exist before the first run.
-      if (homePath) fs.mkdirSync(path.join(homePath, ".pi", "agent", "sessions"), { recursive: true });
+      // Create <HOME>/.equaxis/agent/sessions before the first isolated run.
+      if (homePath) fs.mkdirSync(path.join(homePath, ".equaxis", "agent", "sessions"), { recursive: true });
       const modelArgs = teammateModelArgs(teammate.model).args;
       const sessionArgs = contextMode === "per-teammate"
         ? ["--session-id", store.ensureTeammateSession(teammate.name)]
@@ -140,6 +139,7 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
       try {
         effectiveConfig = loadEquaxisConfigLayers(projectRoot).effective ?? {};
       } catch {
+        // catch-ok: 读取配置异常时安全回退为空对象
         effectiveConfig = {};
       }
       const sandboxCfg = effectiveConfig.sandbox ?? {};
@@ -151,7 +151,8 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
         ? sandboxCfg.network.allowedHosts
         : [];
       const piAgentDir =
-        String(process.env.PI_CODING_AGENT_DIR ?? "").trim() || path.join(os.homedir(), ".pi", "agent");
+        String(process.env.EQUAXIS_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR ?? "").trim() ||
+        path.join(os.homedir(), ".equaxis", "agent");
       const extraEnvAllowlist = [
         "ELECTRON_RUN_AS_NODE",
         "PI_CODING_AGENT_DIR",
@@ -164,7 +165,7 @@ export async function runWorkerOrServeCommand({ command, flags, projectRoot, run
         ...(homePath ? ["HOME"] : [])
       ];
       const executorEnv = {
-        ...(homePath ? { HOME: homePath } : {}),
+        ...(homePath ? { HOME: homePath, PI_CODING_AGENT_DIR: path.join(homePath, ".equaxis", "agent") } : {}),
         ...(homeModel !== "isolated" ? { PI_CODING_AGENT_DIR: piAgentDir } : {}),
         ...(process.env.ELECTRON_RUN_AS_NODE === "1" ? { ELECTRON_RUN_AS_NODE: "1" } : {})
       };

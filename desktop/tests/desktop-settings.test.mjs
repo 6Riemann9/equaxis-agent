@@ -482,6 +482,10 @@ rl.on("line", (line) => {
   );
 
   const created = await runtime.sessionsCreate({ cwd: tempDir, permissionMode: "default" });
+  assert.ok(
+    path.resolve(created.session.path).startsWith(path.resolve(path.join(piAgentHomeDir, ".equaxis", "agent", "sessions"))),
+    `新建会话必须落在隔离 piAgentHomeDir/.equaxis/agent/sessions 内，不得回落宿主 ~/.pi: ${created.session.path}`
+  );
   // 默认未配置自定义偏好时不注入额外内容
   await runtime.agentSend({
     sessionId: created.session.id,

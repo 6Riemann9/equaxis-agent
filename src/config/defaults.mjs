@@ -1,7 +1,8 @@
 import os from "node:os";
 import path from "node:path";
 
-export const UNIFIED_CONFIG_FILE = ".pi/equaxis.json";
+export const UNIFIED_CONFIG_FILE = ".equaxis/equaxis.json";
+export const LEGACY_UNIFIED_CONFIG_FILE = ".pi/equaxis.json";
 export const LEGACY_RELIABILITY_FILE = ".pi/reliability.json";
 export const LEGACY_MEMORY_FILE = ".pi/memory.json";
 
@@ -50,10 +51,10 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
   },
   reliability: {
     mode: "enforce",
-    traceDir: ".pi/runtime",
+    traceDir: ".equaxis/runtime",
     checkpoints: { enabled: true },
     trace: { maxFileBytes: 5 * 1024 * 1024, maxFiles: 3 },
-    protectPaths: [".env", ".git/", "node_modules/", "*.pem", "*.key", ".pi/runtime/approvals/"],
+    protectPaths: [".env", ".git/", "node_modules/", "*.pem", "*.key", ".equaxis/runtime/approvals/", ".pi/runtime/approvals/"],
     approval: {
       highRiskBash: true,
       writesOutsideWorkspace: true,
@@ -103,7 +104,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     maxStoredMessageChars: 24000,
     governance: {
       enabled: true,
-      auditPath: ".pi/runtime/memory-governance/memories.jsonl",
+      auditPath: ".equaxis/runtime/memory-governance/memories.jsonl",
       retentionDays: { hot: 3650, warm: 365, cold: 180 }
     },
     dream: {
@@ -143,31 +144,31 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
   },
   skills: {
     enabled: true,
-    rootDir: ".pi/skills",
+    rootDir: ".equaxis/skills",
     autoInject: true,
     maxContextTokens: 3000,
     requiredNames: []
   },
   codeGraph: {
     enabled: true,
-    rootDir: ".pi/runtime/code-graph",
+    rootDir: ".equaxis/runtime/code-graph",
     includeDirs: ["src"],
     maxFiles: 2000,
     rebuildIfStaleMs: 6 * 3600 * 1000
   },
   goalState: {
     enabled: true,
-    rootDir: ".pi/runtime/goals",
+    rootDir: ".equaxis/runtime/goals",
     defaultQuota: { tokenBudget: 200000, windowHours: 24 },
     autoWake: { enabled: false, intervalMinutes: 30, provider: "", model: "" }
   },
   refine: {
     enabled: true,
-    rootDir: ".pi/runtime/refine"
+    rootDir: ".equaxis/runtime/refine"
   },
   wiki: {
     enabled: true,
-    rootDir: ".pi/runtime/wiki",
+    rootDir: ".equaxis/runtime/wiki",
     includeDirs: ["docs"],
     extensions: [".md", ".markdown", ".mdx"],
     maxFiles: 2000
@@ -182,7 +183,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
   },
   evaluation: {
     enabled: true,
-    rootDir: ".pi/runtime/eval-loop",
+    rootDir: ".equaxis/runtime/eval-loop",
     minSamples: 5,
     minSuccessRateDelta: 0.02,
     maxLatencyRegression: 0.1,
@@ -200,12 +201,12 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     },
     persistence: {
       enabled: true,
-      rootDir: ".pi/runtime/subagents"
+      rootDir: ".equaxis/runtime/subagents"
     },
     isolation: {
       enabled: true,
       scrubEnv: true,
-      outputRoot: ".pi/runtime/isolated",
+      outputRoot: ".equaxis/runtime/isolated",
       extraEnvAllowlist: [],
       worktree: false
     },
@@ -262,7 +263,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
   observability: {
     enabled: true,
     storage: "project-global",
-    rootDir: ".pi/runtime/telemetry",
+    rootDir: ".equaxis/runtime/telemetry",
     persist: true,
     redactionMode: "full",
     maxBufferEvents: 500,

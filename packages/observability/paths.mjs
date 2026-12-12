@@ -4,15 +4,21 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
-const DEFAULT_WORKSPACE_PLACEHOLDER = ".pi/runtime/telemetry";
+const DEFAULT_WORKSPACE_PLACEHOLDERS = new Set([".equaxis/runtime/telemetry", ".pi/runtime/telemetry"]);
+const DEFAULT_WORKSPACE_FALLBACK = ".equaxis/runtime/telemetry";
 
 function isPortableAbsolute(target) {
   return path.isAbsolute(target) || /^([A-Za-z]:[\\/]|[\\/]{2})/.test(target);
 }
 
+function isContainedBelowNodeModules(cwd, ancestorRoot) {
+  if (!/(?:^|[\\/])node_modules(?:[\\/]|$)/i.test(String(cwd ?? ""))) return false;
+  return !/(?:^|[\\/])node_modules(?:[\\/]|$)/i.test(String(ancestorRoot ?? ""));
+}
+
 /**
  * 解析当前工作区的 Git 公共根目录，确保同一仓库下的所有 worktree 共享同一遥测视图。
- * 纯只读操作；非 Git 目录或命令失败时回退为解析后的 cwd。
+ * 纯只读操作；非 Git 目录、位于 `node_modules` 沙箱子目录内或命令失败时回退为解析后的 cwd。
  */
 export function resolveGitCommonRoot(cwd, { execFileSyncImpl = execFileSync } = {}) {
   const resolvedCwd = path.resolve(String(cwd || process.cwd()));
@@ -31,14 +37,16 @@ export function resolveGitCommonRoot(cwd, { execFileSyncImpl = execFileSync } = 
         path.basename(commonDir).toLowerCase() === ".git"
           ? path.dirname(commonDir)
           : commonDir;
-      if (fs.existsSync(baseRoot)) {
-        try {
-          return fs.realpathSync.native(baseRoot);
-        } catch {
-          return baseRoot;
+      if (!isContainedBelowNodeModules(resolvedCwd, baseRoot)) {
+        if (fs.existsSync(baseRoot)) {
+          try {
+            return fs.realpathSync.native(baseRoot);
+          } catch {
+            return baseRoot;
+          }
         }
+        return baseRoot;
       }
-      return baseRoot;
     }
   } catch {
     // 非 Git 仓或未安装 git 时静默回退到 cwd
@@ -103,10 +111,10 @@ export function resolveTelemetryRoot({
     .replace(/\/+$/, "");
 
   if (storage === "workspace") {
-    return path.resolve(resolvedCwd, rawRoot || DEFAULT_WORKSPACE_PLACEHOLDER);
+    return path.resolve(resolvedCwd, rawRoot || DEFAULT_WORKSPACE_FALLBACK);
   }
 
-  if (rawRoot && normalizedRel !== DEFAULT_WORKSPACE_PLACEHOLDER) {
+  if (rawRoot && !DEFAULT_WORKSPACE_PLACEHOLDERS.has(normalizedRel)) {
     return path.resolve(resolvedCwd, rawRoot);
   }
 
@@ -117,4 +125,41 @@ export function resolveTelemetryRoot({
   const commonRoot = resolveGitCommonRoot(resolvedCwd, { execFileSyncImpl });
   const slug = projectSlugForRoot(commonRoot);
   return path.join(resolvedHome, ".equaxis", "projects", slug, "telemetry");
+}
+
+/**
+ * 列出只读探测遥测数据时应依次检查的候选目录（优先主目录，兼容 `.equaxis/runtime/telemetry` 与历史 `.pi/runtime/telemetry`）。
+ */
+export function listTelemetryCandidateDirs({
+  cwd = process.cwd(),
+  storage = "project-global",
+  rootDir = "",
+  homeDir,
+  env = process.env,
+  execFileSyncImpl
+} = {}) {
+  const primary = resolveTelemetryRoot({ cwd, storage, rootDir, homeDir, env, execFileSyncImpl });
+  const rawRoot = String(rootDir ?? "").trim();
+  const normalizedRel = rawRoot
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+$/, "");
+
+  const candidates = [primary];
+  if (!rawRoot || DEFAULT_WORKSPACE_PLACEHOLDERS.has(normalizedRel)) {
+    const resolvedCwd = path.resolve(String(cwd || process.cwd()));
+    const wsEquaxis = path.join(resolvedCwd, ".equaxis", "runtime", "telemetry");
+    const wsLegacyPi = path.join(resolvedCwd, ".pi", "runtime", "telemetry");
+    const seen = new Set(
+      candidates.map((p) => (process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p)))
+    );
+    for (const alt of [wsEquaxis, wsLegacyPi]) {
+      const key = process.platform === "win32" ? path.resolve(alt).toLowerCase() : path.resolve(alt);
+      if (!seen.has(key)) {
+        seen.add(key);
+        candidates.push(alt);
+      }
+    }
+  }
+  return candidates;
 }

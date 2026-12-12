@@ -41,7 +41,7 @@ export function startCompanionWebhook({
   extraHosts = [],
   servePwa = true,
   projectRoot = process.cwd(),
-  traceDir = ".pi/runtime",
+  traceDir = ".equaxis/runtime",
   maxSseClients = DEFAULT_MAX_SSE_CLIENTS,
   sseHeartbeatMs = DEFAULT_SSE_HEARTBEAT_MS,
   ssePollMs = DEFAULT_SSE_POLL_MS,

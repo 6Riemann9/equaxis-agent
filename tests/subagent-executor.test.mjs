@@ -61,8 +61,10 @@ test("rejects when the pi json subprocess exits nonzero and spills output", asyn
   child.stdout.emit("data", Buffer.from("partial stdout"));
   child.emit("close", 1);
   await assert.rejects(promise, /exited 1: boom \(full output:/);
-  const artifact = path.join(root, ".pi", "runtime", "subagents", "artifacts", "a-attempt1.out");
+  const { resolveProjectRuntimeDir } = await import("#protocol/equaxis-paths");
+  const artifact = path.join(resolveProjectRuntimeDir(root, { defaultSubdir: "subagents" }), "artifacts", "a-attempt1.out");
   assert.equal(fs.existsSync(artifact), true);
+  assert.equal(fs.existsSync(path.join(root, ".pi")), false);
   assert.match(fs.readFileSync(artifact, "utf8"), /partial stdout/);
   assert.match(fs.readFileSync(artifact, "utf8"), /boom/);
 });
@@ -91,8 +93,13 @@ test("isolates subagent cwd, env, and output directory by default", async (t) =>
   assert.equal(calls[0].options.env.OPENAI_API_KEY, undefined);
   assert.equal(calls[0].options.env.SAFE_FLAG, undefined);
   assert.equal(calls[0].options.env.EQUAXIS_ISOLATED_RUN, "1");
-  assert.equal(calls[0].options.env.EQUAXIS_ISOLATION_OUTPUT_DIR, path.join(root, ".pi", "runtime", "isolated", "subagent", "a"));
+  const { resolveProjectRuntimeDir } = await import("#protocol/equaxis-paths");
+  assert.equal(
+    calls[0].options.env.EQUAXIS_ISOLATION_OUTPUT_DIR,
+    path.join(resolveProjectRuntimeDir(root, { defaultSubdir: "isolated" }), "subagent", "a")
+  );
   assert.equal(fs.existsSync(calls[0].options.env.EQUAXIS_ISOLATION_OUTPUT_DIR), true);
+  assert.equal(fs.existsSync(path.join(root, ".pi")), false);
   calls[0].child.emit("close", 0);
   await promise;
 });

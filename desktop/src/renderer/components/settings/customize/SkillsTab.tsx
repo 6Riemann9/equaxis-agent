@@ -287,7 +287,7 @@ export const SkillsTab: React.FC = () => {
                 onChange={setFormScope}
                 options={[
                   { value: "user", label: "~/.equaxis/skills" },
-                  { value: "project", label: ".pi/skills" }
+                  { value: "project", label: ".equaxis/skills" }
                 ]}
               />
             </div>
@@ -366,7 +366,7 @@ export const SkillsTab: React.FC = () => {
                         {item.name}
                       </span>
                       <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                        {item.scope === "user" ? "~/.equaxis/skills" : ".pi/skills"}
+                        {item.scope === "user" ? "~/.equaxis/skills" : ".equaxis/skills"}
                       </span>
                       {item.category && (
                         <span className="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--accent-primary)]">

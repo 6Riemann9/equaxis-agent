@@ -29,7 +29,11 @@ import {
 import { readDesktopSettings } from "../desktop-settings.js";
 import type { ProjectRuntimeOverrides } from "../projects-service.js";
 import type { EquaxisServices } from "../equaxis-services.js";
-import { resolvePiAgentDir } from "../settings/shared.js";
+import {
+  ensureDesktopGitInfoExcludeRules,
+  resolveEquaxisUserHomeDir,
+  resolvePiAgentDir
+} from "../settings/shared.js";
 import { buildMissingWorkspaceError, isExistingDirectory } from "../pi-rpc-transport.js";
 import { validateExecutionEnv, validateSshHost } from "./config-signature.js";
 import {
@@ -72,6 +76,118 @@ export function resolveExistingOrNearestReal(targetPath: string): string {
 
 export function getPiSessionsRootDir(piAgentHomeDir?: string): string {
   return resolveExistingOrNearestReal(path.join(resolvePiAgentDir(piAgentHomeDir), "sessions"));
+}
+
+export function encodeSessionDirName(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  return `--${resolved.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
+
+export function getEncodedSessionDirForCwd(cwd: string, piAgentHomeDir?: string): string {
+  return path.join(getPiSessionsRootDir(piAgentHomeDir), encodeSessionDirName(cwd));
+}
+
+function deduplicateAndSortSessions(items: PiSessionInfoRaw[]): PiSessionInfoRaw[] {
+  const seen = new Map<string, PiSessionInfoRaw>();
+  for (const item of items) {
+    const key = item.id || path.resolve(item.path);
+    if (!seen.has(key)) {
+      seen.set(key, item);
+    }
+  }
+  return [...seen.values()].sort((a, b) => {
+    const ta = a.modified instanceof Date ? a.modified.getTime() : Date.parse(String(a.modified ?? "")) || 0;
+    const tb = b.modified instanceof Date ? b.modified.getTime() : Date.parse(String(b.modified ?? "")) || 0;
+    return tb - ta;
+  });
+}
+
+/** 按指定 Agent 主目录安全枚举单工作区持久化会话，绝不静默回落到宿主 `~/.pi/agent/sessions`。 */
+export async function listSessionsForCwdSafe(
+  SessionManager: PiCodingAgentWithSessions["SessionManager"],
+  cwd: string,
+  piAgentHomeDir?: string
+): Promise<PiSessionInfoRaw[]> {
+  const resolvedCwd = path.resolve(cwd);
+  if (typeof SessionManager.list === "function" && SessionManager.list.length < 2) {
+    return await SessionManager.list(resolvedCwd);
+  }
+  const encoded = encodeSessionDirName(resolvedCwd);
+  const roots = listAuthorizedPiSessionsRootDirs(piAgentHomeDir);
+  const collected: PiSessionInfoRaw[] = [];
+  for (const rootDir of roots) {
+    const candidateDir = path.join(rootDir, encoded);
+    if (!fs.existsSync(candidateDir)) continue;
+    const batch = await SessionManager.list(resolvedCwd, candidateDir);
+    collected.push(...batch);
+  }
+  return deduplicateAndSortSessions(collected);
+}
+
+/** 按指定 Agent 主目录安全枚举全部工作区持久化会话（显式按子目录调用，彻底避免回落宿主 `~/.pi/agent/sessions`）。 */
+export async function listAllSessionsSafe(
+  SessionManager: PiCodingAgentWithSessions["SessionManager"],
+  piAgentHomeDir?: string
+): Promise<PiSessionInfoRaw[]> {
+  if (typeof SessionManager.listAll === "function" && SessionManager.listAll.length === 0) {
+    return await SessionManager.listAll();
+  }
+  const roots = listAuthorizedPiSessionsRootDirs(piAgentHomeDir);
+  const subDirs: string[] = [];
+  const seenSubDirs = new Set<string>();
+  for (const rootDir of roots) {
+    if (!fs.existsSync(rootDir)) continue;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(rootDir, { withFileTypes: true });
+    } catch {
+      // catch-ok: 不可读会话根目录时跳过当前根目录
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const fullDir = path.join(rootDir, entry.name);
+      const normKey = normalizeFsPath(fullDir);
+      if (seenSubDirs.has(normKey)) continue;
+      seenSubDirs.add(normKey);
+      subDirs.push(fullDir);
+    }
+  }
+  if (subDirs.length === 0) return [];
+  const collected: PiSessionInfoRaw[] = [];
+  for (const dir of subDirs) {
+    try {
+      const batch = await SessionManager.listAll(dir);
+      collected.push(...batch);
+    } catch {
+      // catch-ok: 单个项目会话子目录损坏或不可读时不中断全量扫描
+    }
+  }
+  return deduplicateAndSortSessions(collected);
+}
+
+/** 返回授权访问的会话目录根列表（含新 `~/.equaxis/agent/sessions` 与未覆盖环境变量时的遗留 `~/.pi/agent/sessions`）。 */
+export function listAuthorizedPiSessionsRootDirs(piAgentHomeDir?: string): string[] {
+  const primary = getPiSessionsRootDir(piAgentHomeDir);
+  const roots = [primary];
+  const explicitOverride =
+    !piAgentHomeDir?.trim() &&
+    Boolean(process.env.EQUAXIS_AGENT_DIR?.trim() || process.env.PI_CODING_AGENT_DIR?.trim());
+  if (!explicitOverride) {
+    const legacy = resolveExistingOrNearestReal(
+      path.join(resolveEquaxisUserHomeDir(piAgentHomeDir), ".pi", "agent", "sessions")
+    );
+    if (!roots.some((r) => isSameFsPath(r, legacy))) {
+      roots.push(legacy);
+    }
+  }
+  return roots;
+}
+
+export function isInsideAuthorizedSessionsRoot(targetPath: string, piAgentHomeDir?: string): boolean {
+  return listAuthorizedPiSessionsRootDirs(piAgentHomeDir).some((root) =>
+    isSameOrInsidePath(root, targetPath)
+  );
 }
 
 async function readNativeGitStatusSafe(nativeClient: NativeClient, cwd: string) {
@@ -339,8 +455,8 @@ export async function sessionsListOperation(
   let persisted: PiSessionInfoRaw[] = [];
   try {
     persisted = targetCwd
-      ? await SessionManager.list(targetCwd)
-      : await SessionManager.listAll();
+      ? await listSessionsForCwdSafe(SessionManager, targetCwd, ctx.piAgentHomeDir)
+      : await listAllSessionsSafe(SessionManager, ctx.piAgentHomeDir);
   } catch (err) {
     console.warn(
       "[agent-bridge] SessionManager.list failed:",
@@ -472,9 +588,8 @@ export async function sessionsReadOperation(
     isSameFsPath(s.path, resolvedPath)
   );
 
-  const piSessionsRoot = getPiSessionsRootDir(ctx.piAgentHomeDir);
   const realTarget = resolveExistingOrNearestReal(resolvedPath);
-  const isUnderPiRoot = isSameOrInsidePath(piSessionsRoot, realTarget);
+  const isUnderPiRoot = isInsideAuthorizedSessionsRoot(realTarget, ctx.piAgentHomeDir);
   const isAuthorizedPath =
     Boolean(inMem) ||
     ctx.authorizedSessionPaths.has(resolvedPath) ||
@@ -482,7 +597,7 @@ export async function sessionsReadOperation(
     isUnderPiRoot;
 
   if (!isAuthorizedPath || path.extname(resolvedPath).toLowerCase() !== ".jsonl") {
-    throw new Error(`Refusing to read session outside authorized Pi storage: ${params.sessionPath}`);
+    throw new Error(`Refusing to read session outside authorized Equaxis storage: ${params.sessionPath}`);
   }
 
   if (!fs.existsSync(resolvedPath) && inMem) {
@@ -667,9 +782,11 @@ export async function sessionsCreateOperation(
   } else {
     branch = await resolveBranchSafe(ctx.nativeClient, targetCwd);
   }
+  ensureDesktopGitInfoExcludeRules(targetCwd, { ownPackageRoot: ctx.repoRoot });
 
   const { SessionManager } = await ctx.loadPiModule();
-  const sm = SessionManager.create(targetCwd);
+  const targetSessionDir = getEncodedSessionDirForCwd(targetCwd, ctx.piAgentHomeDir);
+  const sm = SessionManager.create(targetCwd, targetSessionDir);
   const id = sm.getSessionId();
   const sessionPath =
     sm.getSessionFile() ?? path.join(os.tmpdir(), `equaxis-session-${id}.jsonl`);

@@ -172,7 +172,7 @@ export const HookRuleForm: React.FC<{
           <input
             value={draft.argsText ?? ""}
             onChange={(e) => onChangeDraft((prev) => ({ ...prev, argsText: e.target.value }))}
-            placeholder=".pi/hooks/check.mjs --strict"
+            placeholder=".equaxis/hooks/check.mjs --strict"
             className="h-8 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
           />
           {fieldErrors.argsText && (

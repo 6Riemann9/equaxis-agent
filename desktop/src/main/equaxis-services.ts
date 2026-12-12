@@ -19,6 +19,10 @@ import type {
 } from "../shared/protocol.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import { detectSandboxEnvironment } from "./permission-modes.js";
+import {
+  listDesktopProjectCompanionCandidateDirs,
+  resolveDesktopProjectCompanionDir
+} from "./settings/shared.js";
 
 interface EquaxisConfigModule {
   loadEquaxisConfig: (cwd: string) => Record<string, any>;
@@ -70,6 +74,7 @@ interface MemoryPortModule {
 
 interface ApprovalQueueModule {
   approvalRoot: (projectRoot: string, traceDir?: string) => string;
+  approvalCandidateRoots?: (projectRoot: string, traceDir?: string) => string[];
   approvalRequestPath: (root: string, requestId: string) => string;
   approvalDecisionPath: (root: string, requestId: string) => string;
   listPendingApprovals: (
@@ -138,6 +143,12 @@ const EMPTY_COMPANION_BUDGET: CompanionBudgetSummary = {
 };
 
 interface ObservabilityModule {
+  listTelemetryCandidateDirs?: (opts: {
+    cwd?: string;
+    storage?: string;
+    rootDir?: string;
+    env?: NodeJS.ProcessEnv;
+  }) => string[];
   openProjectTelemetryReadOnly: (opts: {
     cwd?: string;
     storage?: string;
@@ -286,9 +297,12 @@ export class EquaxisServices {
     const piPkg = readJsonSafe(
       path.join(this.repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "package.json")
     );
+    const fallbackDepVer = String(
+      rootPkg?.dependencies?.["@earendil-works/pi-coding-agent"] ?? ""
+    ).replace(/^[^0-9]*/, "");
     return {
       equaxisVersion: String(rootPkg?.version ?? "0.4.10"),
-      piVersion: String(piPkg?.version ?? "1.3.0")
+      piVersion: String(piPkg?.version ?? (fallbackDepVer || "unknown"))
     };
   }
 
@@ -299,7 +313,7 @@ export class EquaxisServices {
     } catch {
       return {
         runtime: { profile: "full" },
-        reliability: { mode: "enforce", traceDir: ".pi/runtime" },
+        reliability: { mode: "enforce", traceDir: ".equaxis/runtime" },
         memory: { storage: "project-global", rootDir: ".equaxis/memory" }
       };
     }
@@ -325,7 +339,7 @@ export class EquaxisServices {
     }
 
     const config = await this.loadConfigSafe(resolvedCwd);
-    const traceDir = String(config?.reliability?.traceDir ?? ".pi/runtime");
+    const traceDir = String(config?.reliability?.traceDir ?? ".equaxis/runtime");
 
     const [doctorMod, policyMod, approvalsMod, obsMod, profilesMod, compatMod] = await Promise.all([
       importRepoModule<DoctorModule>("src/runtime-doctor.mjs", this.repoRoot),
@@ -402,12 +416,19 @@ export class EquaxisServices {
       timestamp: new Date().toISOString()
     };
 
-    const approvalsDir = path.resolve(resolvedCwd, traceDir, "approvals");
+    const telemetryCandidateDirs = obsMod.listTelemetryCandidateDirs?.({
+      cwd: resolvedCwd,
+      storage: obsCfg.storage,
+      rootDir: obsCfg.rootDir,
+      env: process.env
+    }) ?? [telemetrySnap.dir];
+    const approvalCandidateDirs = approvalsMod.approvalCandidateRoots?.(resolvedCwd, traceDir) ?? [
+      approvalsMod.approvalRoot(resolvedCwd, traceDir)
+    ];
     const trackedFiles = [
-      telemetrySnap.filePath,
-      approvalsDir,
-      path.join(approvalsDir, "requests"),
-      path.join(approvalsDir, "decisions"),
+      ...telemetryCandidateDirs.map((dir) => path.join(dir, "events.jsonl")),
+      ...approvalCandidateDirs.flatMap((dir) => [dir, path.join(dir, "requests"), path.join(dir, "decisions")]),
+      path.join(resolvedCwd, ".equaxis", "equaxis.json"),
       path.join(resolvedCwd, ".pi", "equaxis.json"),
       path.join(resolvedCwd, ".equaxis.json"),
       path.join(resolvedCwd, ".equaxis", "config.json"),
@@ -569,7 +590,7 @@ export class EquaxisServices {
   async approvalsList(cwd: string): Promise<ApprovalItem[]> {
     const resolvedCwd = path.resolve(cwd);
     const config = await this.loadConfigSafe(resolvedCwd);
-    const traceDir = String(config?.reliability?.traceDir ?? ".pi/runtime");
+    const traceDir = String(config?.reliability?.traceDir ?? ".equaxis/runtime");
     const mod = await importRepoModule<ApprovalQueueModule>("src/approval-queue.mjs", this.repoRoot);
     const pending = mod.listPendingApprovals(resolvedCwd, traceDir);
     return pending.map((item) => {
@@ -599,15 +620,16 @@ export class EquaxisServices {
     if (!cwd || !cwd.trim() || uniqueIds.length === 0) return 0;
     const resolvedCwd = path.resolve(cwd);
     const config = await this.loadConfigSafe(resolvedCwd);
-    const traceDir = String(config?.reliability?.traceDir ?? ".pi/runtime");
+    const traceDir = String(config?.reliability?.traceDir ?? ".equaxis/runtime");
     const mod = await importRepoModule<ApprovalQueueModule>("src/approval-queue.mjs", this.repoRoot);
     const root = mod.approvalRoot(resolvedCwd, traceDir);
+    const roots = mod.approvalCandidateRoots?.(resolvedCwd, traceDir) ?? [root];
     let dismissed = 0;
     const noteMeta = reason?.trim() ? { note: reason.trim() } : null;
     for (const id of uniqueIds) {
-      const reqPath = mod.approvalRequestPath(root, id);
-      const decPath = mod.approvalDecisionPath(root, id);
-      if (fs.existsSync(reqPath) && !fs.existsSync(decPath)) {
+      const hasRequest = roots.some((cand) => fs.existsSync(mod.approvalRequestPath(cand, id)));
+      const hasDecision = roots.some((cand) => fs.existsSync(mod.approvalDecisionPath(cand, id)));
+      if (hasRequest && !hasDecision) {
         mod.writeApprovalDecision(resolvedCwd, traceDir, id, "deny", noteMeta);
         dismissed += 1;
       }
@@ -635,7 +657,7 @@ export class EquaxisServices {
   ): Promise<{ ok: boolean }> {
     const resolvedCwd = path.resolve(cwd);
     const config = await this.loadConfigSafe(resolvedCwd);
-    const traceDir = String(config?.reliability?.traceDir ?? ".pi/runtime");
+    const traceDir = String(config?.reliability?.traceDir ?? ".equaxis/runtime");
     const mod = await importRepoModule<ApprovalQueueModule>("src/approval-queue.mjs", this.repoRoot);
     const queueDecision: "approve" | "deny" = decision === "approve_session" ? "approve" : decision;
     mod.writeApprovalDecision(resolvedCwd, traceDir, id, queueDecision, responseValue ? { note: responseValue } : null);
@@ -647,11 +669,13 @@ export class EquaxisServices {
   }
 
   /**
-   * 读取工作区 `.pi/companion` 状态概览；若目录尚不存在则绝不写盘，直接返回空态。
+   * 读取项目 Companion 状态概览（优先用户隔离目录，兼容历史工作区目录）；若尚未初始化则绝不写盘，直接返回空态。
    */
   async companionOverview(cwd: string): Promise<CompanionOverviewData> {
     const resolvedCwd = path.resolve(cwd);
-    const companionDir = path.join(resolvedCwd, ".pi", "companion");
+    const companionDir =
+      listDesktopProjectCompanionCandidateDirs(resolvedCwd).find((dir) => fs.existsSync(dir)) ??
+      resolveDesktopProjectCompanionDir(resolvedCwd);
     if (!fs.existsSync(companionDir)) {
       return {
         available: false,
@@ -707,9 +731,11 @@ export class EquaxisServices {
     if (!teammate) throw new Error("必须指定目标 Companion 队友名称");
     if (!instruction) throw new Error("任务指令不能为空");
 
-    const companionDir = path.join(resolvedCwd, ".pi", "companion");
-    if (!fs.existsSync(companionDir)) {
-      throw new Error("当前工作区尚未初始化 .pi/companion，请先创建队友后再提交任务");
+    const companionDir = listDesktopProjectCompanionCandidateDirs(resolvedCwd).find((dir) =>
+      fs.existsSync(dir)
+    );
+    if (!companionDir) {
+      throw new Error("当前项目尚未初始化 Companion 队友目录，请先创建队友后再提交任务");
     }
 
     const { CompanionStore } = await importRepoModule<CompanionStoreModule>(

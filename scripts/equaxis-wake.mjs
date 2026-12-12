@@ -26,7 +26,7 @@ const scheduled = args.includes("--scheduled");
 
 const config = loadEquaxisConfig(projectRoot);
 const goalStateConfig = config.goalState ?? {};
-const store = createGoalStore({ projectRoot, rootDir: goalStateConfig.rootDir ?? ".pi/runtime/goals" });
+const store = createGoalStore({ projectRoot, rootDir: goalStateConfig.rootDir ?? ".equaxis/runtime/goals" });
 const goal = store.activeGoal();
 
 if (scheduled) {

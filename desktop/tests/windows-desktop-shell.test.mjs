@@ -20,6 +20,11 @@ const tmpBuildDir = path.join(
   `equaxis-win-shell-test-${process.pid}`
 );
 fs.mkdirSync(tmpBuildDir, { recursive: true });
+const tmpAssetsDir = path.join(tmpBuildDir, "assets");
+fs.mkdirSync(tmpAssetsDir, { recursive: true });
+for (const iconFile of ["icon.ico", "icon-256.png"]) {
+  fs.copyFileSync(path.join(desktopRoot, "build", iconFile), path.join(tmpAssetsDir, iconFile));
+}
 
 process.on("exit", () => {
   try {
@@ -100,6 +105,8 @@ await build({
   entryPoints: {
     "window-bounds": path.join(desktopRoot, "src", "main", "window-bounds.ts"),
     "app-icons": path.join(desktopRoot, "src", "main", "app-icons.ts"),
+    "window-shell-helpers": path.join(desktopRoot, "src", "main", "window-shell-helpers.ts"),
+    "window-manager": path.join(desktopRoot, "src", "main", "window-manager.ts"),
     "main-index": path.join(desktopRoot, "src", "main", "index.ts")
   },
   outdir: tmpBuildDir,
@@ -149,9 +156,11 @@ globalThis[ELECTRON_GLOBAL_KEY] = {
 const prevSkipAutoboot = process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT;
 process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT = "1";
 
-const [windowBoundsMod, appIconsMod, mainIndexMod] = await Promise.all([
+const [windowBoundsMod, appIconsMod, shellHelpersMod, windowManagerMod, mainIndexMod] = await Promise.all([
   import(pathToFileURL(path.join(tmpBuildDir, "window-bounds.mjs")).href),
   import(pathToFileURL(path.join(tmpBuildDir, "app-icons.mjs")).href),
+  import(pathToFileURL(path.join(tmpBuildDir, "window-shell-helpers.mjs")).href),
+  import(pathToFileURL(path.join(tmpBuildDir, "window-manager.mjs")).href),
   import(pathToFileURL(path.join(tmpBuildDir, "main-index.mjs")).href)
 ]);
 
@@ -182,6 +191,16 @@ const {
   shouldStartWindowHidden,
   trackAndShowNotification
 } = mainIndexMod;
+
+const {
+  buildAppRelaunchOptions,
+  computeMainArtifactsSignature,
+  decideSystemReloadAction,
+  DEV_SUPERVISOR_RESTART_EXIT_CODE,
+  resolveRelaunchStrategy
+} = shellHelpersMod;
+
+const { WindowManager } = windowManagerMod;
 
 function createTempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -638,6 +657,10 @@ test("W8: 自启 --hidden 判定、通知强引用防 GC、installer.nsh 与 nsi
   );
   assert.match(
     nshContent,
+    /DeleteRegKey\s+HKCU\s+"Software\\Classes\\AppUserModelId\\dev\.equaxis\.desktop\.dev"/
+  );
+  assert.match(
+    nshContent,
     /DeleteRegKey\s+HKCU\s+"Software\\Classes\\AppUserModelId\\dev\.equaxis\.desktop\.live"/
   );
 
@@ -701,6 +724,7 @@ test("集成校验: bootstrapElectronApp 完整覆盖托盘退出清理、--hidd
         this.showCount = 0;
         this.maximizeCount = 0;
         this.hideCount = 0;
+        this.setIconCount = 0;
         this.appDetails = null;
         this.bounds = {
           x: opts.x ?? 0,
@@ -764,7 +788,9 @@ test("集成校验: bootstrapElectronApp 完整覆盖托盘退出清理、--hidd
         this.maximized = false;
         this.emit("unmaximize");
       }
-      setIcon() {}
+      setIcon() {
+        this.setIconCount += 1;
+      }
       setBackgroundColor() {}
       setTitleBarOverlay() {}
       setAppDetails(details) {
@@ -856,8 +882,11 @@ test("集成校验: bootstrapElectronApp 完整覆盖托盘退出清理、--hidd
   const tray1 = h1.trays[0];
   assert.ok(win1.opts.height <= 672 && win1.opts.minHeight <= 672);
   assert.equal(win1.showCount, 0, "--hidden 自启且托盘可用时初始不得 show()");
+  const setIconBeforeReady = win1.setIconCount;
+  assert.equal(setIconBeforeReady, 1, "创建窗口时应同步设置窗口图标");
   win1.emit("ready-to-show");
   assert.equal(win1.showCount, 0);
+  assert.equal(win1.setIconCount, 2, "ready-to-show 时应二次同步窗口图标防止标题栏重绘丢图标");
 
   // 点击托盘显示窗口并恢复最大化
   tray1.emit("click");
@@ -911,4 +940,151 @@ test("集成校验: bootstrapElectronApp 完整覆盖托盘退出清理、--hidd
   assert.equal(closeOnShutdownEvent.defaultPrevented, false);
   win2.destroyed = true;
   win2.emit("closed");
+});
+
+test("W9: 主进程产物指纹、智能刷新决策与 App 重启参数构建", (t) => {
+  const tempRoot = createTempDir(t, "equaxis-reload-sig-");
+  const missingSig = computeMainArtifactsSignature(tempRoot);
+  assert.ok(missingSig.includes(":missing"), "缺失产物文件时应安全返回 missing 标记而非抛错");
+
+  fs.mkdirSync(path.join(tempRoot, "dist", "main"), { recursive: true });
+  fs.mkdirSync(path.join(tempRoot, "dist", "preload"), { recursive: true });
+  fs.writeFileSync(path.join(tempRoot, "dist", "main", "index.mjs"), "console.log('v1');", "utf8");
+  fs.writeFileSync(path.join(tempRoot, "dist", "preload", "index.cjs"), "module.exports = {};", "utf8");
+  fs.writeFileSync(path.join(tempRoot, "dist", "main", "session-index-worker.mjs"), "// worker", "utf8");
+
+  const sig1 = computeMainArtifactsSignature(tempRoot);
+  assert.equal(sig1.includes(":missing"), false);
+
+  fs.writeFileSync(
+    path.join(tempRoot, "dist", "main", "index.mjs"),
+    "console.log('v2-updated-build');",
+    "utf8"
+  );
+  const sig2 = computeMainArtifactsSignature(tempRoot);
+  assert.notEqual(sig1, sig2, "主进程产物变化后指纹必须改变");
+
+  assert.equal(
+    decideSystemReloadAction({
+      mode: "smart",
+      isPackaged: false,
+      bootSignature: sig1,
+      currentSignature: sig1
+    }),
+    "reload"
+  );
+  assert.equal(
+    decideSystemReloadAction({
+      mode: "smart",
+      isPackaged: false,
+      bootSignature: sig1,
+      currentSignature: sig2
+    }),
+    "relaunch"
+  );
+  assert.equal(
+    decideSystemReloadAction({
+      mode: "smart",
+      isPackaged: true,
+      bootSignature: sig1,
+      currentSignature: sig2
+    }),
+    "reload"
+  );
+  assert.equal(
+    decideSystemReloadAction({
+      mode: "renderer",
+      isPackaged: false,
+      bootSignature: sig1,
+      currentSignature: sig2
+    }),
+    "reload"
+  );
+  assert.equal(
+    decideSystemReloadAction({
+      mode: "relaunch",
+      isPackaged: true,
+      bootSignature: sig1,
+      currentSignature: sig1
+    }),
+    "relaunch"
+  );
+
+  assert.deepEqual(
+    buildAppRelaunchOptions({
+      execPath: "C:\\Equaxis\\equaxis-desktop.exe",
+      argv: ["C:\\Equaxis\\equaxis-desktop.exe", "D:\\repo\\desktop\\dist\\main\\index.mjs", "--hidden", "--foo"]
+    }),
+    {
+      execPath: "C:\\Equaxis\\equaxis-desktop.exe",
+      args: ["D:\\repo\\desktop\\dist\\main\\index.mjs", "--foo"]
+    }
+  );
+});
+
+test("W10: 开发守护重启策略、失效 Dev URL 自动降级 equaxis:// 兜底与 dev.mjs 协作协议", async (t) => {
+  assert.equal(DEV_SUPERVISOR_RESTART_EXIT_CODE, 75);
+  assert.equal(resolveRelaunchStrategy({ EQUAXIS_DEV_SUPERVISOR: "1" }), "supervisor-exit");
+  assert.equal(resolveRelaunchStrategy({}), "self-relaunch");
+
+  const devScript = fs.readFileSync(path.join(desktopRoot, "scripts", "dev.mjs"), "utf8");
+  assert.ok(devScript.includes('EQUAXIS_DEV_SUPERVISOR: "1"'));
+  assert.ok(devScript.includes("DEV_SUPERVISOR_RESTART_EXIT_CODE = 75"));
+  assert.ok(devScript.includes("restartRuntimeProcs"));
+
+  const tempUd = createTempDir(t, "equaxis-wm-fallback-");
+  const loadedUrls = [];
+  let showCount = 0;
+
+  class FallbackFakeWin extends EventEmitter {
+    constructor() {
+      super();
+      this.destroyed = false;
+      this.webContents = {
+        isDestroyed: () => this.destroyed,
+        setWindowOpenHandler() {},
+        on() {}
+      };
+    }
+    isDestroyed() { return this.destroyed; }
+    isMinimized() { return false; }
+    isVisible() { return showCount > 0; }
+    isFocused() { return false; }
+    getBounds() { return { x: 0, y: 0, width: 1280, height: 800 }; }
+    isMaximized() { return false; }
+    show() { showCount += 1; }
+    focus() {}
+    moveTop() {}
+    setAlwaysOnTop() {}
+    async loadURL(url) {
+      loadedUrls.push(url);
+      if (url.startsWith("http://127.0.0.1:5173")) {
+        throw new Error("ERR_CONNECTION_REFUSED (-102) loading 'http://127.0.0.1:5173/'");
+      }
+    }
+  }
+
+  const wm = new WindowManager({
+    getUserDataDir: () => tempUd,
+    isE2e: true,
+    getScreenApi: () => null,
+    shouldCloseToTray: () => false,
+    buildWindowOptions: (bounds) => ({ ...bounds, show: false }),
+    createBrowserWindow: () => new FallbackFakeWin(),
+    getEntryTarget: () => ({
+      entryUrl: "http://127.0.0.1:5173/",
+      fallbackEntryUrl: "equaxis://app/index.html"
+    })
+  });
+
+  await wm.createPrimaryWindow({ startHidden: false });
+  assert.deepEqual(loadedUrls, [
+    "http://127.0.0.1:5173/",
+    "equaxis://app/index.html"
+  ]);
+  assert.ok(showCount >= 1, "降级加载 equaxis:// 成功后应正常显示主窗口");
+
+  await wm.openSessionWindow({ sessionId: "sess-fb-1" });
+  assert.equal(loadedUrls[2], "http://127.0.0.1:5173/?session=sess-fb-1");
+  assert.equal(loadedUrls[3], "equaxis://app/index.html?session=sess-fb-1");
 });

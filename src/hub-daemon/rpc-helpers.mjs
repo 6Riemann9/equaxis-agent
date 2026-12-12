@@ -5,6 +5,7 @@ import {
   EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
   parseStructuredApprovalStatus
 } from "#protocol/approval-events";
+import { migrateLegacyPiAgentDirIfNeeded, resolveEquaxisAgentDir } from "#protocol/equaxis-paths";
 import { decodeWorkspaceEvent } from "#protocol/workspace-events";
 import { REPO_ROOT, createHubError, sanitizeDiagnosticSummary } from "./security-utils.mjs";
 
@@ -425,6 +426,10 @@ export function buildPiRpcChildEnv(startOpts = {}, permissionMode = "default") {
   childEnv.ELECTRON_RUN_AS_NODE = "1";
   childEnv.EQUAXIS_DESKTOP_PERMISSION_MODE = permissionMode;
   childEnv.EQUAXIS_DESKTOP_EXECUTION_ENV = executionEnv;
+  if (!String(childEnv.PI_CODING_AGENT_DIR ?? "").trim()) {
+    migrateLegacyPiAgentDirIfNeeded({ env: childEnv });
+    childEnv.PI_CODING_AGENT_DIR = resolveEquaxisAgentDir(undefined, childEnv);
+  }
   if (executionEnv === "ssh" && startOpts.sshHost) {
     childEnv.EQUAXIS_DESKTOP_SSH_HOST = startOpts.sshHost;
   }

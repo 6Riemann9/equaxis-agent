@@ -173,11 +173,19 @@ export async function listDesktopSkills(
   if (!trimmedCwd) {
     return [...userItems].sort((a, b) => a.name.localeCompare(b.name));
   }
-  const projectSkillsDir = path.join(path.resolve(trimmedCwd), ".pi", "skills");
-  const projectItems =
-    resolveRealPathBestEffort(projectSkillsDir) !== resolveRealPathBestEffort(userSkillsDir)
-      ? loadSkillsFromDirectoryLocal(projectSkillsDir, "project")
-      : [];
+  const equaxisSkillsDir = path.join(path.resolve(trimmedCwd), ".equaxis", "skills");
+  const legacySkillsDir = path.join(path.resolve(trimmedCwd), ".pi", "skills");
+  const seenNames = new Set(userItems.map((i) => i.name));
+  const projectItems: SkillItem[] = [];
+  for (const dir of [equaxisSkillsDir, legacySkillsDir]) {
+    if (resolveRealPathBestEffort(dir) === resolveRealPathBestEffort(userSkillsDir)) continue;
+    for (const item of loadSkillsFromDirectoryLocal(dir, "project")) {
+      if (!seenNames.has(item.name)) {
+        seenNames.add(item.name);
+        projectItems.push(item);
+      }
+    }
+  }
 
   return [...userItems, ...projectItems].sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -207,7 +215,7 @@ export async function upsertDesktopSkill(
   }
   const baseDir =
     scope === "project"
-      ? path.join(path.resolve(trimmedCwd), ".pi", "skills")
+      ? path.join(path.resolve(trimmedCwd), ".equaxis", "skills")
       : path.resolve(userSkillsDir);
   fs.mkdirSync(baseDir, { recursive: true });
 
@@ -267,6 +275,7 @@ export async function deleteDesktopSkill(
   const trimmedCwd = String(cwd ?? "").trim();
   const allowedRoots = [resolveRealPathBestEffort(userSkillsDir)];
   if (trimmedCwd) {
+    allowedRoots.push(resolveRealPathBestEffort(path.join(path.resolve(trimmedCwd), ".equaxis", "skills")));
     allowedRoots.push(resolveRealPathBestEffort(path.join(path.resolve(trimmedCwd), ".pi", "skills")));
   }
   const realTarget = resolveRealPathBestEffort(abs);

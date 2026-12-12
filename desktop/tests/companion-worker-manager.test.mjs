@@ -176,8 +176,8 @@ test("CompanionWorkerManager 支持幂等拉起、参数隔离注入、外部 CL
     }
   });
 
-  // 1. 未初始化 .pi/companion 时报错拦截
-  await assert.rejects(mgr.ensureStarted(uninitDir), /尚未初始化 \.pi\/companion/);
+  // 1. 未初始化 companion 时报错拦截
+  await assert.rejects(mgr.ensureStarted(uninitDir), /尚未初始化 Companion 队友目录/);
 
   // 2. 初始化 .pi/companion 后并发调用 ensureStarted 仅拉起一次
   const companionDir = path.join(workspaceDir, ".pi", "companion");

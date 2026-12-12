@@ -360,9 +360,10 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       await expect(window.locator("main")).toContainText("[mode:auto]", { timeout: 15_000 });
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 15_000 });
 
-      // 2) 同一会话中途切到 Don't ask：高危审批被直接拦截不弹窗
+      // 2) 同一会话中途切到 Don't ask：先展开高级折叠区，再选择并校验高危审批被直接拦截不弹窗
       await permBtn.click();
       await expect(permMenu).toBeVisible({ timeout: 10_000 });
+      await permMenu.getByTestId("composer-perm-advanced-toggle").click();
       await permMenu.getByRole("button", { name: /Don't ask/i }).click();
       await expect(permBtn).toContainText("Don't ask");
 

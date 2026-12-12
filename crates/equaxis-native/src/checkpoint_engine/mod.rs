@@ -10,7 +10,7 @@ pub use restore::checkpoint_restore;
 pub use types::*;
 
 #[allow(unused_imports)]
-pub(crate) use shadow_git::{resolve_shadow_dir, sha256_hex};
+pub(crate) use shadow_git::{resolve_shadow_dir, resolve_shadow_dir_for_read, sha256_hex};
 
 use crate::path_guard;
 use shadow_git::{
@@ -306,7 +306,7 @@ pub fn checkpoint_snapshot(
 pub fn checkpoint_list(params: CheckpointListParams) -> Result<CheckpointListResult, String> {
     let start = Instant::now();
     let canon_cwd = path_guard::validate_root_dir(&params.cwd)?;
-    let shadow_dir = resolve_shadow_dir(&canon_cwd, params.shadow_dir.as_deref())?;
+    let shadow_dir = resolve_shadow_dir_for_read(&canon_cwd, params.shadow_dir.as_deref())?;
     let limit = params.limit.unwrap_or(DEFAULT_LIST_LIMIT);
     if limit == 0 {
         return Err("Invalid params: limit must be > 0".to_string());

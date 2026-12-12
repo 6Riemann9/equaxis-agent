@@ -283,12 +283,8 @@ function resolveGoalPacketFile(cwd, getConfig) {
       rootDir = "";
     }
   }
-  rootDir = rootDir || ".pi/runtime/goals";
+  rootDir = rootDir || ".equaxis/runtime/goals";
   const filePath = goalStatePath(workspace, rootDir);
-  const relative = path.relative(workspace, filePath);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
-    throw new Error(`goalState.rootDir must stay inside workspace: ${relative}`);
-  }
   return { filePath, quotaConfig: cfg?.goalState?.defaultQuota };
 }
 
@@ -386,7 +382,9 @@ export function registerHarnessCommands(pi, deps) {
       try {
         const layers = loadEquaxisConfigLayers(cwd);
         let piSettings = {};
-        const piSettingsPath = path.join(cwd, ".pi", "settings.json");
+        const eqSettingsPath = path.join(cwd, ".equaxis", "settings.json");
+        const legacySettingsPath = path.join(cwd, ".pi", "settings.json");
+        const piSettingsPath = fs.existsSync(eqSettingsPath) ? eqSettingsPath : legacySettingsPath;
         try {
           piSettings = JSON.parse(fs.readFileSync(piSettingsPath, "utf8"));
         } catch (err) {

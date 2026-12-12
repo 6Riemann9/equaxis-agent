@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveEquaxisHomeDir } from "#protocol/equaxis-paths";
 import {
   NON_SECRET_TOKEN_COUNT_KEY_RE,
   SENSITIVE_KEY_RE,
@@ -86,7 +87,7 @@ export function resolveDefaultHubStateDir(homeDir) {
       return path.resolve(envStateDir);
     }
   }
-  return path.join(path.resolve(String(homeDir || os.homedir())), ".equaxis", "hub");
+  return path.join(resolveEquaxisHomeDir(homeDir), "hub");
 }
 
 export function nowIso() {

@@ -42,6 +42,8 @@ export const zhVmModals = {
   "vm.topNav.mergedPr": "已通过四重门禁并合并 PR #{number}",
   "vm.topNav.autoMergeBlocked": "受控 Auto-Merge 已拦截：",
   "vm.topNav.dismissNotice": "关闭提示",
+  "vm.topNav.reloadAppAria": "刷新界面（Shift+点击重启应用）",
+  "vm.topNav.reloadAppTitle": "刷新界面（检测到主进程新构建时自动重启；Shift+点击强制重启应用）",
 
   // ProjectCreateModal
   "vm.projectModal.errEmpty": "项目文件夹名称不能为空",

@@ -18,7 +18,7 @@ npm run equaxis -- [args]         # Run from a source checkout
 
 | Flag | Description |
 |---|---|
-| `--profile <name>` | Select runtime profile (`raw` \| `minimal` \| `standard` \| `full`); overrides `EQUAXIS_PROFILE` and `.pi/equaxis.json` |
+| `--profile <name>` | Select runtime profile (`raw` \| `minimal` \| `standard` \| `full`); overrides `EQUAXIS_PROFILE` and `.equaxis/equaxis.json` |
 | `-p, --prompt <text>` | Pass an explicit prompt without subcommand ambiguity (also `--prompt=<text>`) |
 | `--mode <mode>` | Execution mode: `interactive` \| `json` \| `rpc` \| `print` |
 | `--acp` | Start Equaxis as an Agent Client Protocol (ACP) stdio server |
@@ -26,8 +26,7 @@ npm run equaxis -- [args]         # Run from a source checkout
 | `--diagnostics` | Export redacted telemetry and doctor diagnostic bundle |
 | `--json` | Emit machine-readable JSON without ANSI banners |
 | `--no-banner` | Suppress the startup geometric banner |
-| `--pi-help` | Forward `--help` directly to the underlying Pi CLI |
-| `-v, --version` | Print Equaxis, Pi kernel, and Node.js versions |
+| `-v, --version` | Print Equaxis and Node.js versions |
 | `-h, --help` | Show CLI overview or `equaxis <command> --help` |
 
 Exit codes: `0` success, `1` runtime/command failure, `2` invalid CLI usage or Levenshtein `<= 2` subcommand typo guard (`did you mean ...?`).
@@ -51,7 +50,7 @@ Registered subcommands (14): `doctor`, `status`, `setup`, `model`, `teleport`, `
 | Subcommand | Usage | Summary | Examples |
 |---|---|---|---|
 | `model` | `equaxis model <list\|catalog\|set\|main\|unset> [...args] [--json]` | Inspect model catalog, credentials and configure main/dream/advisor slots | `equaxis model list`<br />`equaxis model catalog openai`<br />`equaxis model main deepseek deepseek-chat`<br />`equaxis model set dream deepseek deepseek-reasoner` |
-| `config` | `equaxis config <view\|migrate> [--write] [--json]` | Inspect layered config (.equaxis / .pi/equaxis.json) or run migrations | `equaxis config view`<br />`equaxis config migrate --write` |
+| `config` | `equaxis config <view\|migrate> [--write] [--json]` | Inspect layered config (~/.equaxis / .equaxis/equaxis.json) or run migrations | `equaxis config view`<br />`equaxis config migrate --write` |
 
 ### Runtime & Hub
 
@@ -66,7 +65,7 @@ Registered subcommands (14): `doctor`, `status`, `setup`, `model`, `teleport`, `
 
 | Subcommand | Usage | Summary | Examples |
 |---|---|---|---|
-| `ext` | `equaxis ext <init\|validate\|pack> [target] [--dir <dir>] [--out-dir <dir>] [--json]` | Scaffold, validate and pack Equaxis/Pi extensions (ext init \| validate \| pack) | `equaxis ext init my-tool`<br />`equaxis ext validate ./my-tool`<br />`equaxis ext pack ./my-tool --out-dir ./dist` |
+| `ext` | `equaxis ext <init\|validate\|pack> [target] [--dir <dir>] [--out-dir <dir>] [--json]` | Scaffold, validate and pack Equaxis extensions (ext init \| validate \| pack) | `equaxis ext init my-tool`<br />`equaxis ext validate ./my-tool`<br />`equaxis ext pack ./my-tool --out-dir ./dist` |
 
 ### Session & Diagnostics
 

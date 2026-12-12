@@ -146,7 +146,7 @@ test("resolveTelemetryRoot shares directory across git worktrees and stays stric
 
   // storage: "workspace"
   const wsRoot = resolveTelemetryRoot({ cwd: mainRepo, storage: "workspace" });
-  assert.equal(wsRoot, path.join(path.resolve(mainRepo), ".pi", "runtime", "telemetry"));
+  assert.equal(wsRoot, path.join(path.resolve(mainRepo), ".equaxis", "runtime", "telemetry"));
 
   // EQUAXIS_HOME override + read-only zero directory creation
   const roSnap = openProjectTelemetryReadOnly({

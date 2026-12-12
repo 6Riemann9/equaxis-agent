@@ -3,10 +3,16 @@ import path from "node:path";
 import { ownPackageRoot } from "./runtime-root.mjs";
 import { isWorkspaceTrusted } from "./workspace-trust.mjs";
 import {
+  listProjectConfigCandidatePaths,
+  resolveProjectConfigReadPath,
+  resolveProjectConfigWritePath
+} from "#protocol/equaxis-paths";
+import {
   DEFAULT_EQUAXIS_CONFIG,
   EQUAXIS_CONFIG_SCHEMA_VERSION,
   LEGACY_MEMORY_FILE,
   LEGACY_RELIABILITY_FILE,
+  LEGACY_UNIFIED_CONFIG_FILE,
   UNIFIED_CONFIG_FILE,
   globalEquaxisConfigPath,
   unifiedConfigPath
@@ -163,12 +169,18 @@ function sanitizeUntrustedProjectLayer(layer, projectRoot) {
 
 export function loadEquaxisConfigLayers(cwd, options = {}) {
   const resolvedCwd = path.resolve(cwd);
+  const pkgRoot = ownPackageRoot(import.meta.url);
   const globalPath = options.globalConfigPath ?? globalEquaxisConfigPath();
-  const projectPath = path.join(resolvedCwd, UNIFIED_CONFIG_FILE);
-  const bundledPath = path.join(ownPackageRoot(import.meta.url), UNIFIED_CONFIG_FILE);
+  const bundledPath = resolveProjectConfigReadPath(pkgRoot, "equaxis.json");
+  const projectCandidates = listProjectConfigCandidatePaths(resolvedCwd, "equaxis.json");
+  const projectReadPath = resolveProjectConfigReadPath(resolvedCwd, "equaxis.json");
+  const samePackageRoot = path.resolve(pkgRoot) === path.resolve(resolvedCwd);
+  const projectPath = samePackageRoot
+    ? bundledPath
+    : resolveProjectConfigWritePath(resolvedCwd, "equaxis.json");
   const legacyRelPath = path.join(resolvedCwd, LEGACY_RELIABILITY_FILE);
   const legacyMemPath = path.join(resolvedCwd, LEGACY_MEMORY_FILE);
-  const sameAsProject = path.resolve(bundledPath) === path.resolve(projectPath);
+  const sameAsProject = samePackageRoot || path.resolve(bundledPath) === path.resolve(projectReadPath);
   const projectTrusted =
     sameAsProject ||
     options.trustProjectConfig === true ||
@@ -182,7 +194,7 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
     globalPath,
     projectTrusted ? "1" : "0",
     statFingerprint(globalPath),
-    statFingerprint(projectPath),
+    ...projectCandidates.map((p) => statFingerprint(p)),
     statFingerprint(bundledPath),
     statFingerprint(legacyRelPath),
     statFingerprint(legacyMemPath)
@@ -196,8 +208,8 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
   }
 
   const globalCustom = fs.existsSync(globalPath) ? parseJson(globalPath) : {};
-  const projectCustom = fs.existsSync(projectPath)
-    ? parseJson(projectPath)
+  const projectCustom = fs.existsSync(projectReadPath)
+    ? parseJson(projectReadPath)
     : {
         reliability: readOptionalJson(resolvedCwd, LEGACY_RELIABILITY_FILE),
         memory: readOptionalJson(resolvedCwd, LEGACY_MEMORY_FILE)
@@ -205,12 +217,12 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
   // The bundled package config (.pi/equaxis.json inside the installed
   // package) carries installation defaults such as runtime.profile=full. For
   // global installs serving a data-only workspace, the workspace's own
-  // .pi/equaxis.json is the PROJECT layer — without the bundled layer in
+  // equaxis.json is the PROJECT layer — without the bundled layer in
   // between, those installation defaults would silently drop out.
   const bundledCustom = !sameAsProject && fs.existsSync(bundledPath) ? parseJson(bundledPath) : {};
   const bundledMigrated = migrateEquaxisConfig(bundledCustom ?? {}, bundledPath);
   const globalMigrated = migrateEquaxisConfig(globalCustom ?? {}, globalPath);
-  const projectMigrated = migrateEquaxisConfig(projectCustom ?? {}, projectPath);
+  const projectMigrated = migrateEquaxisConfig(projectCustom ?? {}, projectReadPath);
   const hasExplicitNetworkPolicy = Boolean(
     bundledMigrated?.sandbox?.network?.policy ||
       globalMigrated?.sandbox?.network?.policy ||
@@ -224,7 +236,7 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
       ),
       projectMigrated ?? {}
     ),
-    projectPath
+    projectReadPath
   );
   const mergedEffective = projectTrusted
     ? rawMergedEffective
@@ -236,7 +248,7 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
           ),
           sanitizeUntrustedProjectLayer(projectMigrated ?? {}, resolvedCwd)
         ),
-        projectPath
+        projectReadPath
       );
   // 受信任工作区在未显式指定 sandbox.network.policy 时默认放开公网（代理仍保底拦截私网/元数据 SSRF）；
   // 未受信任工作区保持 DEFAULT_EQUAXIS_CONFIG 的 allowlist Fail-Closed 基线。
@@ -262,7 +274,8 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
     projectTrusted,
     bundledPath,
     globalPath,
-    projectPath
+    projectPath,
+    projectReadPath
   };
   CONFIG_LAYERS_CACHE.set(cacheKey, result);
   while (CONFIG_LAYERS_CACHE.size > MAX_CONFIG_CACHE_ENTRIES) {

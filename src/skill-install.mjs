@@ -221,7 +221,7 @@ export function buildInstallSkill({ raw, ref }) {
  * fetch → normalize → candidate → delete-only review gate → deploy.
  * Returns the applied artifact plus the fetched URL.
  */
-export async function installSkillFromGithub({ projectRoot, skillsDir = ".pi/skills", ref, branch = "main", fetchImpl = fetch, timeoutMs = TIMEOUT_DEFAULT_MS }) {
+export async function installSkillFromGithub({ projectRoot, skillsDir = ".equaxis/skills", ref, branch = "main", fetchImpl = fetch, timeoutMs = TIMEOUT_DEFAULT_MS }) {
   if (!projectRoot || String(projectRoot).includes("\0") || !skillsDir || String(skillsDir).includes("\0")) {
     throw new Error("projectRoot and skillsDir must be valid paths");
   }

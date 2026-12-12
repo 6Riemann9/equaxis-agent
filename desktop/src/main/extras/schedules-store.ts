@@ -6,6 +6,10 @@ import type { ScheduledTaskItem } from "../../shared/protocol.js";
 import { validateScheduleExpression } from "../../shared/schedule-validation.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import { atomicWriteJsonFile, readJsonObjectSafe } from "./shared.js";
+import {
+  listDesktopProjectCompanionCandidateDirs,
+  resolveDesktopProjectRuntimeDir
+} from "../settings/shared.js";
 
 const scheduleWriteLocks = new Map<string, Promise<unknown>>();
 
@@ -329,10 +333,10 @@ async function discoverEquaxisWorkspaceSchedules(
   const seenIds = new Set<string>();
   const config = await services.loadConfigSafe(resolvedCwd);
 
-  // 1. Companion 例程（兼容 .pi/runtime/companion/ 与 .pi/companion/）
+  // 1. Companion 例程（优先用户隔离目录，兼容历史工作区 .equaxis/companion 与 .pi/companion）
   const routineFiles = [
-    path.join(resolvedCwd, ".pi", "runtime", "companion", "routines.json"),
-    path.join(resolvedCwd, ".pi", "companion", "routines.json")
+    ...listDesktopProjectCompanionCandidateDirs(resolvedCwd).map((dir) => path.join(dir, "routines.json")),
+    path.join(resolvedCwd, ".pi", "runtime", "companion", "routines.json")
   ];
   for (const routineFile of routineFiles) {
     try {
@@ -363,10 +367,12 @@ async function discoverEquaxisWorkspaceSchedules(
     if (task) discovered.push(task);
   }
 
-  // 3. GoalState 长期目标自动唤醒（.pi/runtime/goals/goal-state.json）
+  // 3. GoalState 长期目标自动唤醒（用户隔离 goals 目录，兼容历史工作区 .pi/runtime/goals）
   try {
-    const goalRoot = String(config?.goalState?.rootDir ?? ".pi/runtime/goals");
-    const goalStateFile = path.resolve(resolvedCwd, goalRoot, "goal-state.json");
+    const goalRoot = String(config?.goalState?.rootDir ?? ".equaxis/runtime/goals");
+    const primaryGoalFile = path.join(resolveDesktopProjectRuntimeDir(resolvedCwd, "goals", goalRoot), "goal-state.json");
+    const legacyGoalFile = path.resolve(resolvedCwd, ".pi", "runtime", "goals", "goal-state.json");
+    const goalStateFile = fs.existsSync(primaryGoalFile) ? primaryGoalFile : legacyGoalFile;
     const autoWake = (config?.goalState?.autoWake ?? {}) as Record<string, unknown>;
     const intervalRaw = Number(autoWake.intervalMinutes);
     const intervalMinutes = Number.isFinite(intervalRaw) && intervalRaw > 0 ? Math.floor(intervalRaw) : 30;

@@ -30,6 +30,7 @@ pub(super) const BASE_EXCLUDE_PATTERNS: &[&str] = &[
     ".git/",
     ".git",
     ".pi/runtime/",
+    ".equaxis/runtime/",
     "node_modules/",
     "target/",
     "dist/",

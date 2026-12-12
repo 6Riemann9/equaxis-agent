@@ -163,12 +163,14 @@ export function resolveExternalUiExtensions({
   }
 
   const resolvedCwd = path.resolve(cwd || process.cwd());
+  const resolvedHome = homeDir || os.homedir();
   const globalAgentRoots = [
     agentDir ? path.resolve(agentDir) : "",
-    path.join(homeDir || os.homedir(), ".pi", "agent")
+    path.join(resolvedHome, ".equaxis", "agent"),
+    path.join(resolvedHome, ".pi", "agent")
   ].filter(Boolean);
   const searchRoots = allowProjectExtensions
-    ? [resolvedCwd, path.join(resolvedCwd, ".pi"), ...globalAgentRoots]
+    ? [resolvedCwd, path.join(resolvedCwd, ".equaxis"), path.join(resolvedCwd, ".pi"), ...globalAgentRoots]
     : [...globalAgentRoots];
 
   const resolved = [];

@@ -273,7 +273,7 @@ export const SystemTab: React.FC = () => {
           title={t("sys.appVersion")}
           description={
             <span className="font-mono text-[11px] text-[var(--text-muted)]">
-              Pi {bootstrap?.piVersion ?? "—"} · Rust Native{" "}
+              Runtime {bootstrap?.piVersion ?? "—"} · Rust Native{" "}
               {engineOk
                 ? `${bootstrap?.engineHealth?.version ?? "ready"} (${bootstrap?.engineHealth?.latencyMs?.toFixed(1) ?? "<1"}ms)`
                 : t("engineUnavailable")}

@@ -26,6 +26,11 @@ import { teammateModelArgs } from "../src/model-slots.mjs";
 import { resolveRuntimeRoot } from "../src/runtime-root.mjs";
 import { listBackends, resolveBackend } from "./companion-cli/backends.mjs";
 import { runWorkerOrServeCommand } from "./companion-cli/worker.mjs";
+import {
+  findEquaxisProjectRoot,
+  listProjectCompanionCandidateDirs,
+  resolveProjectCompanionDir
+} from "#protocol/equaxis-paths";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -33,21 +38,25 @@ function findProjectRoot(start) {
   const explicitRoot = String(process.env.EQUAXIS_COMPANION_PROJECT_ROOT ?? "").trim();
   if (explicitRoot) return path.resolve(explicitRoot);
   const startResolved = path.resolve(start);
-  if (fs.existsSync(path.join(startResolved, ".pi", "companion"))) {
+  if (
+    fs.existsSync(path.join(startResolved, ".equaxis", "companion")) ||
+    fs.existsSync(path.join(startResolved, ".pi", "companion"))
+  ) {
     return startResolved;
   }
-  let current = startResolved;
-  while (true) {
-    if (fs.existsSync(path.join(current, ".pi", "equaxis.json"))) return current;
-    const parent = path.dirname(current);
-    if (parent === current) return startResolved;
-    current = parent;
-  }
+  return findEquaxisProjectRoot(startResolved, { fallbackRoot: startResolved });
 }
 
 const projectRoot = findProjectRoot(process.cwd());
 const runtimeRoot = resolveRuntimeRoot(projectRoot, packageRoot);
-const storeRoot = path.join(projectRoot, ".pi", "companion");
+const storeRoot = (() => {
+  const primary = resolveProjectCompanionDir(projectRoot);
+  if (fs.existsSync(primary)) return primary;
+  for (const cand of listProjectCompanionCandidateDirs(projectRoot)) {
+    if (fs.existsSync(path.join(cand, "teammates.json"))) return cand;
+  }
+  return primary;
+})();
 
 function fail(message) {
   console.error(`companion: ${message}`);

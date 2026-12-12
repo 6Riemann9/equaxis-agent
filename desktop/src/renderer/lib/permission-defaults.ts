@@ -1,4 +1,97 @@
-import type { PermissionMode } from "@shared/protocol";
+import type { PermissionMode, PermissionModeMeta } from "@shared/protocol";
+
+export const PRIMARY_PERMISSION_MODE_IDS: readonly PermissionMode[] = [
+  "default",
+  "plan",
+  "auto",
+  "zen"
+] as const;
+
+export const ADVANCED_PERMISSION_MODE_IDS: readonly PermissionMode[] = [
+  "acceptEdits",
+  "dontAsk",
+  "bypass"
+] as const;
+
+export const CYCLE_PERMISSION_MODE_IDS: readonly PermissionMode[] = [
+  "default",
+  "plan",
+  "auto"
+] as const;
+
+export interface PartitionDesktopPermissionModesParams {
+  modes: readonly PermissionModeMeta[];
+  sandboxed: boolean;
+  currentMode?: PermissionMode | "" | null;
+}
+
+export interface PartitionDesktopPermissionModesResult {
+  primary: PermissionModeMeta[];
+  advanced: PermissionModeMeta[];
+  isCurrentAdvanced: boolean;
+}
+
+/**
+ * 将权限模式列表拆分为桌面端一级主菜单（4 档常用）与高级/自动化折叠区，
+ * 宿主机（!sandboxed）默认隐藏不可用的 bypass 选项，仅在当前态意外为 bypass 时保底展示。
+ */
+export function partitionDesktopPermissionModes(
+  params: PartitionDesktopPermissionModesParams
+): PartitionDesktopPermissionModesResult {
+  const { modes, sandboxed, currentMode } = params;
+  const byId = new Map<PermissionMode, PermissionModeMeta>();
+  for (const meta of modes) {
+    byId.set(meta.id, meta);
+  }
+
+  const assigned = new Set<PermissionMode>();
+  const primary: PermissionModeMeta[] = [];
+  for (const id of PRIMARY_PERMISSION_MODE_IDS) {
+    const meta = byId.get(id);
+    if (meta) {
+      primary.push(meta);
+      assigned.add(id);
+    }
+  }
+
+  const shouldIncludeAdvanced = (meta: PermissionModeMeta): boolean => {
+    if (meta.requiresSandbox && !sandboxed && currentMode !== meta.id) {
+      return false;
+    }
+    return true;
+  };
+
+  const advanced: PermissionModeMeta[] = [];
+  for (const id of ADVANCED_PERMISSION_MODE_IDS) {
+    const meta = byId.get(id);
+    if (meta) {
+      assigned.add(id);
+      if (shouldIncludeAdvanced(meta)) {
+        advanced.push(meta);
+      }
+    }
+  }
+
+  // 保底接纳未显式归组的扩展模式，避免协议扩容时界面静默丢项
+  for (const meta of modes) {
+    if (!assigned.has(meta.id) && shouldIncludeAdvanced(meta)) {
+      advanced.push(meta);
+    }
+  }
+
+  const isCurrentAdvanced = Boolean(currentMode && advanced.some((m) => m.id === currentMode));
+  return { primary, advanced, isCurrentAdvanced };
+}
+
+/**
+ * 解析 Shift+Tab 快捷键的下一个权限模式：仅在安全高频 3 档（default → plan → auto）间循环，
+ * 若当前处于 zen 或任意高级模式，按一次直接复位回 default。
+ */
+export function resolveNextCyclePermissionMode(currentMode: PermissionMode): PermissionMode {
+  const idx = CYCLE_PERMISSION_MODE_IDS.indexOf(currentMode);
+  if (idx === -1) return "default";
+  return CYCLE_PERMISSION_MODE_IDS[(idx + 1) % CYCLE_PERMISSION_MODE_IDS.length] ?? "default";
+}
 
 export interface ResolveDefaultPermissionModeParams {
   projectDefaultPermissionMode: PermissionMode | null | undefined;

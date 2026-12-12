@@ -16,7 +16,9 @@ const CHALLENGE_PATTERNS =
 function readEnvOrDotEnv(name, options = {}) {
   const env = options.env ?? process.env;
   if (env?.[name]) return String(env[name]).trim();
-  const envPath = options.envFilePath ?? path.join(os.homedir(), ".pi", "agent", ".env");
+  const equaxisEnvPath = path.join(os.homedir(), ".equaxis", "agent", ".env");
+  const legacyEnvPath = path.join(os.homedir(), ".pi", "agent", ".env");
+  const envPath = options.envFilePath ?? (fs.existsSync(equaxisEnvPath) ? equaxisEnvPath : legacyEnvPath);
   let raw = "";
   try {
     raw = fs.readFileSync(envPath, "utf8");

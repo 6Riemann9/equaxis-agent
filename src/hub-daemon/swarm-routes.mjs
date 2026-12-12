@@ -72,7 +72,7 @@ function classifySwarmError(err, activeToken = "") {
   if (/worktree|\bgit\b/i.test(rawMsg) || err.swarmPhase === "create_worktree") {
     return createHubError(summary, "ESWARMWORKTREE", { statusCode: 500, publicMessage: summary, diagnostic });
   }
-  if (/Pi RPC process exited|code=\d+/i.test(rawMsg)) {
+  if (/(?:Pi|Equaxis|Agent)?\s*RPC process exited|code=\d+/i.test(rawMsg)) {
     return createHubError(summary, "ERPCEXIT", { statusCode: 500, publicMessage: summary, diagnostic });
   }
   return createHubError(summary, typeof err.code === "string" ? err.code : "ESWARMSPAWN", {

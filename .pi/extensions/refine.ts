@@ -34,7 +34,7 @@ export default function equaxisRefine(pi: ExtensionAPI): void {
       "Refinement ledger: list [kind] | record <kind> <target> <text> | rollback <id>. Kinds: note, prompt, file.",
     handler: async (args, ctx) => {
       if (!config.enabled) {
-        ctx.ui.notify("Refine ledger is disabled (.pi/equaxis.json refine.enabled)", "info");
+        ctx.ui.notify("Refine ledger is disabled (.equaxis/equaxis.json refine.enabled)", "info");
         return;
       }
       const [subcommand, ...rest] = args.trim().split(/\s+/);

@@ -211,7 +211,7 @@ test("I4: resolveCliPiAgentDir 与 detectCliProviderCredentials 统一处理 aut
   const baseEnv = cleanProviderEnv({ HOME: home, USERPROFILE: home });
   assert.equal(
     path.resolve(resolveCliPiAgentDir(baseEnv)),
-    path.resolve(path.join(home, ".pi", "agent"))
+    path.resolve(path.join(home, ".equaxis", "agent"))
   );
   assert.equal(
     path.resolve(resolveCliPiAgentDir({ ...baseEnv, PI_CODING_AGENT_DIR: customAgentDir })),
@@ -329,7 +329,7 @@ test("I4: scripts/equaxis.mjs 启动 RPC 时对已登录 auth.json 用户不输�
   const setRes = JSON.parse(setOut);
   assert.equal(
     path.resolve(setRes.file),
-    path.resolve(path.join(home, ".pi", "agent", "settings.json"))
+    path.resolve(path.join(home, ".equaxis", "agent", "settings.json"))
   );
 
   // 启动 real RPC 子进程（不传 --offline），验证已登录用户不会看到 "no provider key found"
@@ -542,10 +542,10 @@ test("I4/I10: README、docs/PROVIDER.md 与 CHANGELOG.md 语义准确且无冗�
   assert.equal(readmeZh.includes("# 仅首次"), false);
   assert.match(readmeZh, /--approve\s+# 仅对本次运行生效/);
 
-  assert.match(providerDoc, /~\/\.pi\/agent\/settings\.json/);
-  assert.match(providerDoc, /PI_CODING_AGENT_DIR/);
-  assert.match(providerDoc, /~\/\.pi\/agent\/auth\.json/);
-  assert.match(providerDoc, /\.pi\/auth\.json/);
+  assert.match(providerDoc, /~\/\.equaxis\/agent\/settings\.json/);
+  assert.match(providerDoc, /EQUAXIS_AGENT_DIR/);
+  assert.match(providerDoc, /~\/\.equaxis\/agent\/auth\.json/);
+  assert.match(providerDoc, /\.equaxis\/auth\.json/);
 
   assert.match(changelog, /^## \[1\.5\.0\]/m);
   assert.match(changelog, /^## \[1\.0\.0\]/m);

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,7 +6,7 @@ import { isSameFsPath, normalizeFsPath } from "../../shared/path-utils.js";
 
 /**
  * 解析用户隔离主目录根路径（显式传入 > `EQUAXIS_HOME` > `EQUAXIS_E2E_HOME` > `os.homedir()`）。
- * 若历史调用误传了 `<home>/.pi/agent`，会自动归一化回 `<home>` 根避免双层 `.pi/agent` 嵌套。
+ * 若历史调用误传了 `<home>/.pi/agent` 或 `<home>/.equaxis/agent`，会自动归一化回 `<home>` 根避免双层嵌套。
  */
 export function resolveEquaxisUserHomeDir(
   homeDir?: string,
@@ -14,9 +15,10 @@ export function resolveEquaxisUserHomeDir(
   const raw = typeof homeDir === "string" ? homeDir.trim() : "";
   if (raw) {
     const resolved = path.resolve(raw);
+    const parentBase = path.basename(path.dirname(resolved)).toLowerCase();
     if (
       path.basename(resolved).toLowerCase() === "agent" &&
-      path.basename(path.dirname(resolved)).toLowerCase() === ".pi"
+      (parentBase === ".pi" || parentBase === ".equaxis")
     ) {
       return path.dirname(path.dirname(resolved));
     }
@@ -30,26 +32,205 @@ export function resolveEquaxisUserHomeDir(
 }
 
 /**
- * 解析 Pi Agent 配置目录（`<home>/.pi/agent`；未显式传入 `homeDir` 时优先尊崇 `PI_CODING_AGENT_DIR`）。
+ * 解析 Equaxis Agent 配置目录（`<home>/.equaxis/agent`；未显式传入 `homeDir` 时优先尊崇 `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR`）。
  */
 export function resolvePiAgentDir(
   homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
   if (typeof homeDir === "string" && homeDir.trim()) {
-    return path.join(resolveEquaxisUserHomeDir(homeDir, env), ".pi", "agent");
+    return path.join(resolveEquaxisUserHomeDir(homeDir, env), ".equaxis", "agent");
   }
   const customAgentDir =
-    typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+    (typeof env.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof env.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
+    "";
   if (customAgentDir) {
     return path.resolve(customAgentDir);
   }
-  return path.join(resolveEquaxisUserHomeDir(undefined, env), ".pi", "agent");
+  return path.join(resolveEquaxisUserHomeDir(undefined, env), ".equaxis", "agent");
+}
+
+export const resolveEquaxisAgentDir = resolvePiAgentDir;
+
+/**
+ * 读取定位全局 Agent 文件（优先 `~/.equaxis/agent/<file>`，若不存在且未切向隔离路径则兼容回退读取 `~/.pi/agent/<file>`）。
+ */
+export function resolveReadableAgentFile(
+  fileName: string,
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const resolvedAgentDir = resolvePiAgentDir(homeDir, env);
+  const primary = path.join(resolvedAgentDir, fileName);
+  if (fs.existsSync(primary)) return primary;
+
+  const baseHome = resolveEquaxisUserHomeDir(homeDir, env);
+  const defaultDir = path.join(baseHome, ".equaxis", "agent");
+  if (isSameFsPath(resolvedAgentDir, defaultDir)) {
+    const legacy = path.join(baseHome, ".pi", "agent", fileName);
+    if (fs.existsSync(legacy)) return legacy;
+  }
+  return primary;
+}
+
+/**
+ * 解析全局会话目录（优先 `<agentDir>/sessions`，当迁移尚未发生时兼容读取 `<home>/.pi/agent/sessions`）。
+ */
+export function resolveReadableSessionsDir(
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const resolvedAgentDir = resolvePiAgentDir(homeDir, env);
+  const primary = path.join(resolvedAgentDir, "sessions");
+  if (fs.existsSync(primary)) return primary;
+
+  const baseHome = resolveEquaxisUserHomeDir(homeDir, env);
+  const defaultDir = path.join(baseHome, ".equaxis", "agent");
+  if (isSameFsPath(resolvedAgentDir, defaultDir)) {
+    const legacy = path.join(baseHome, ".pi", "agent", "sessions");
+    if (fs.existsSync(legacy)) return legacy;
+  }
+  return primary;
 }
 
 /** 返回 Equaxis 桌面端与 CLI 共享的默认用户主目录（`~/.equaxis`）。 */
 export function defaultEquaxisHomeDir(): string {
   return path.join(resolveEquaxisUserHomeDir(), ".equaxis");
+}
+
+interface DesktopGitDirectories {
+  repoRoot: string;
+  gitDir: string;
+  commonDir: string;
+}
+
+function resolveDesktopGitDirectoriesPure(startPath: string): DesktopGitDirectories | null {
+  let cursor = path.resolve(startPath || process.cwd());
+  while (true) {
+    if (path.basename(cursor).toLowerCase() === "node_modules") {
+      return null;
+    }
+    const dotGit = path.join(cursor, ".git");
+    try {
+      const st = fs.lstatSync(dotGit);
+      let gitDir = "";
+      if (st.isDirectory() || st.isSymbolicLink()) {
+        const target = st.isSymbolicLink() ? fs.realpathSync.native(dotGit) : dotGit;
+        if (fs.existsSync(path.join(target, "HEAD"))) gitDir = target;
+      } else if (st.isFile()) {
+        const raw = fs.readFileSync(dotGit, "utf8");
+        const m = raw.match(/^\s*gitdir:\s*(.+?)\s*$/im);
+        if (m?.[1]) {
+          const candidate = path.resolve(cursor, m[1]);
+          if (fs.existsSync(path.join(candidate, "HEAD"))) gitDir = candidate;
+        }
+      }
+      if (gitDir) {
+        let commonDir = gitDir;
+        const commonFile = path.join(gitDir, "commondir");
+        if (fs.existsSync(commonFile)) {
+          const rel = fs.readFileSync(commonFile, "utf8").trim();
+          if (rel) commonDir = path.resolve(gitDir, rel);
+        }
+        return { repoRoot: cursor, gitDir, commonDir };
+      }
+    } catch {
+      // catch-ok: 无 .git 探测权限或不存在时向上回退
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  return null;
+}
+
+function resolveGitCommonRootPure(startPath: string): string {
+  const dirs = resolveDesktopGitDirectoriesPure(startPath);
+  const resolvedCommon = dirs
+    ? path.basename(dirs.commonDir).toLowerCase() === ".git"
+      ? path.dirname(dirs.commonDir)
+      : dirs.commonDir
+    : path.resolve(startPath || process.cwd());
+  try {
+    return fs.realpathSync.native(resolvedCommon);
+  } catch {
+    // catch-ok: realpath 解析失败时回退词法路径
+    return resolvedCommon;
+  }
+}
+
+export function resolveDesktopProjectDataDir(
+  projectRoot: string,
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const canonical = resolveGitCommonRootPure(projectRoot);
+  let normalized = path.resolve(canonical).replace(/\\/g, "/");
+  if (normalized.length > 1) normalized = normalized.replace(/\/+$/, "");
+  if (process.platform === "win32") normalized = normalized.toLowerCase();
+  const rawBase = path.posix.basename(normalized);
+  const cleanedBase = /^[A-Za-z]:$/.test(rawBase) ? "drive" : rawBase;
+  const slug =
+    cleanedBase.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) ||
+    "workspace";
+  const hash = crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+  return path.join(resolveEquaxisUserHomeDir(homeDir, env), ".equaxis", "projects", `${slug}-${hash}`);
+}
+
+/** 解析桌面端项目运行态目录（优先 `~/.equaxis/projects/<slug>-<hash12>/runtime[/<subdir>]`）。 */
+export function resolveDesktopProjectRuntimeDir(
+  projectRoot: string,
+  subdir = "",
+  rawOverride?: string
+): string {
+  const raw = String(rawOverride ?? "").trim();
+  const cleanSub = String(subdir ?? "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (raw && (path.isAbsolute(raw) || /^([A-Za-z]:[\\/]|[\\/]{2})/.test(raw))) {
+    return path.resolve(raw);
+  }
+  const normRel = raw.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+  const isDefault =
+    !normRel ||
+    normRel === ".pi/runtime" ||
+    normRel === ".equaxis/runtime" ||
+    (cleanSub && (normRel === `.pi/runtime/${cleanSub}` || normRel === `.equaxis/runtime/${cleanSub}` || normRel === cleanSub));
+  if (!isDefault) {
+    return path.resolve(projectRoot, raw);
+  }
+  const base = path.join(resolveDesktopProjectDataDir(projectRoot), "runtime");
+  return cleanSub ? path.join(base, ...cleanSub.split("/").filter(Boolean)) : base;
+}
+
+export function listDesktopProjectCompanionCandidateDirs(projectRoot: string): string[] {
+  const resolved = path.resolve(projectRoot);
+  return [
+    path.join(resolveDesktopProjectDataDir(resolved), "companion"),
+    path.join(resolved, ".equaxis", "companion"),
+    path.join(resolved, ".pi", "companion")
+  ];
+}
+
+export function resolveDesktopProjectCompanionDir(projectRoot: string): string {
+  return path.join(resolveDesktopProjectDataDir(projectRoot), "companion");
+}
+
+export function listDesktopProjectConfigCandidatePaths(projectRoot: string, relFile: string): string[] {
+  const resolved = path.resolve(projectRoot);
+  const clean = String(relFile ?? "").replace(/^[\\/]+/, "");
+  return [path.join(resolved, ".equaxis", clean), path.join(resolved, ".pi", clean)];
+}
+
+export function resolveDesktopProjectConfigReadPath(projectRoot: string, relFile: string): string {
+  const cands = listDesktopProjectConfigCandidatePaths(projectRoot, relFile);
+  for (const cand of cands) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return cands[0];
+}
+
+export function resolveDesktopProjectConfigWritePath(projectRoot: string, relFile: string): string {
+  return path.join(path.resolve(projectRoot), ".equaxis", String(relFile ?? "").replace(/^[\\/]+/, ""));
 }
 
 /** 返回桌面端主设置文件的默认路径（`~/.equaxis/desktop-settings.json`）。 */
@@ -202,4 +383,140 @@ export function resolveRealPathBestEffort(targetPath: string): string {
 /** 跨平台比较两个路径是否指向同一位置（Windows 忽略大小写）。 */
 export function sameNormalizedPath(a: string, b: string): boolean {
   return isSameFsPath(a, b);
+}
+
+const MANAGED_GIT_EXCLUDE_START = "# >>> equaxis-managed >>>";
+const MANAGED_GIT_EXCLUDE_END = "# <<< equaxis-managed <<<";
+export const DEFAULT_DESKTOP_GIT_EXCLUDE_RULES = [
+  ".pi/runtime/",
+  ".pi/companion/",
+  ".pi/auth.json",
+  ".pi/sessions/",
+  ".pi/tmp/",
+  ".equaxis/runtime/",
+  ".equaxis/companion/",
+  ".equaxis/auth.json",
+  ".equaxis/sessions/",
+  ".equaxis/tmp/"
+] as const;
+
+export interface EnsureDesktopGitExcludeResult {
+  updated: boolean;
+  reason: string;
+  excludePath?: string;
+  error?: string;
+}
+
+/**
+ * 同步幂等地将 Equaxis 本地忽略规则写入 `<gitCommonDir>/info/exclude`（绝不修改项目 `.gitignore`）。
+ * 自动兼容普通 `.git/` 目录与 Worktree（`gitdir:` + `commondir`），跳过 `ownPackageRoot`、内部数据桶及非 Git 目录。
+ */
+export function ensureDesktopGitInfoExcludeRules(
+  projectRoot: string,
+  options: {
+    ownPackageRoot?: string;
+    rules?: readonly string[];
+    enabled?: boolean;
+    homeDir?: string;
+    env?: NodeJS.ProcessEnv;
+  } = {}
+): EnsureDesktopGitExcludeResult {
+  const {
+    ownPackageRoot = "",
+    rules = DEFAULT_DESKTOP_GIT_EXCLUDE_RULES,
+    enabled = true,
+    homeDir,
+    env = process.env
+  } = options;
+
+  if (!enabled || typeof projectRoot !== "string" || !projectRoot.trim()) {
+    return { updated: false, reason: "disabled" };
+  }
+  const resolvedProject = path.resolve(projectRoot);
+  if (
+    isSameFsPath(resolvedProject, path.parse(resolvedProject).root) ||
+    path.dirname(resolvedProject) === resolvedProject ||
+    !fs.existsSync(resolvedProject)
+  ) {
+    return { updated: false, reason: "invalid-root" };
+  }
+
+  const equaxisHome = path.join(resolveEquaxisUserHomeDir(homeDir, env), ".equaxis");
+  if (
+    isSameOrInsidePath(path.join(equaxisHome, "projects"), resolvedProject) ||
+    isSameOrInsidePath(path.join(equaxisHome, "scratch-sessions"), resolvedProject)
+  ) {
+    return { updated: false, reason: "internal-equaxis-storage" };
+  }
+
+  if (ownPackageRoot && isSameFsPath(resolvedProject, ownPackageRoot)) {
+    return { updated: false, reason: "own-package-root" };
+  }
+
+  const gitDirs = resolveDesktopGitDirectoriesPure(resolvedProject);
+  if (!gitDirs) {
+    return { updated: false, reason: "not-git-repo" };
+  }
+
+  if (ownPackageRoot && isSameFsPath(gitDirs.repoRoot, ownPackageRoot)) {
+    return { updated: false, reason: "own-package-repo" };
+  }
+
+  const commonParent =
+    path.basename(gitDirs.commonDir).toLowerCase() === ".git"
+      ? path.dirname(gitDirs.commonDir)
+      : gitDirs.commonDir;
+  if (ownPackageRoot && isSameFsPath(commonParent, ownPackageRoot)) {
+    return { updated: false, reason: "own-package-common-repo" };
+  }
+
+  const excludePath = path.join(gitDirs.commonDir, "info", "exclude");
+  const normalizedRules = Array.from(new Set(rules.map((r) => String(r).trim()).filter(Boolean)));
+  const block = [MANAGED_GIT_EXCLUDE_START, ...normalizedRules, MANAGED_GIT_EXCLUDE_END].join("\n");
+
+  try {
+    const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf8") : "";
+    const existingEol = existing.includes("\r\n") ? "\r\n" : "\n";
+    const blockWithEol = block.replace(/\n/g, existingEol);
+    const blockRe = new RegExp(
+      `${MANAGED_GIT_EXCLUDE_START.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[\\s\\S]*?${MANAGED_GIT_EXCLUDE_END.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`
+    );
+
+    let nextContent: string;
+    if (blockRe.test(existing)) {
+      const match = existing.match(blockRe)?.[0] ?? "";
+      if (match === blockWithEol) {
+        return { updated: false, reason: "already-up-to-date", excludePath };
+      }
+      nextContent = existing.replace(blockRe, blockWithEol);
+    } else if (!existing.trim()) {
+      nextContent = `${blockWithEol}${existingEol}`;
+    } else {
+      const trimmedEnd = existing.replace(/[\r\n]+$/, "");
+      nextContent = `${trimmedEnd}${existingEol}${existingEol}${blockWithEol}${existingEol}`;
+    }
+
+    fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+    const tmpPath = `${excludePath}.tmp-${process.pid}-${crypto.randomUUID()}`;
+    try {
+      fs.writeFileSync(tmpPath, nextContent, "utf8");
+      fs.renameSync(tmpPath, excludePath);
+    } catch {
+      // catch-ok: rename 失败（如 Windows 文件被占）时清理临时文件并回退直写
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // catch-ok: 忽略临时文件清理失败
+      }
+      fs.writeFileSync(excludePath, nextContent, "utf8");
+    }
+    return { updated: true, reason: "written", excludePath };
+  } catch (err) {
+    return {
+      updated: false,
+      reason: "io-error",
+      excludePath,
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
 }

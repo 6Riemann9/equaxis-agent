@@ -135,13 +135,15 @@ async function loadBrandMenuModules() {
   return await compiledPromise;
 }
 
-test("TopNavBar 已接入 BrandAppMenu 且总行数不超过基线 1096", () => {
+test("TopNavBar 已接入 BrandAppMenu 与 AppReloadButton 且总行数不超过基线 1096", () => {
   const topNavSrc = fs.readFileSync(
     path.join(desktopRoot, "src", "renderer", "components", "TopNavBar.tsx"),
     "utf8"
   );
   assert.match(topNavSrc, /import\s*\{\s*BrandAppMenu\s*\}\s*from\s*"\.\/BrandAppMenu"/);
   assert.ok(topNavSrc.includes("<BrandAppMenu />"));
+  assert.match(topNavSrc, /import\s*\{\s*AppReloadButton\s*\}\s*from\s*"\.\/AppReloadButton"/);
+  assert.ok(topNavSrc.includes("<AppReloadButton />"));
   const lines = topNavSrc.split("\n").length;
   assert.ok(lines <= 1096, `TopNavBar.tsx 行数 (${lines}) 不得超过基线 1096`);
 });

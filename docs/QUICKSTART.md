@@ -30,9 +30,9 @@ npm run setup
 
 Equaxis 复用并扩展 Pi 的凭据发现机制，所有认证配置优先级顺序如下（详见 [PROVIDER.md](PROVIDER.md) 与 [CONFIG_REFERENCE.md](CONFIG_REFERENCE.md)）：
 
-1. 环境变量（如 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY` 等）或自定义 `PI_CODING_AGENT_DIR`；
-2. 用户级 `~/.pi/agent/auth.json` 与 `~/.equaxis/equaxis.json`；
-3. 项目级 `.pi/equaxis.json` 与仓库模型槽位设置。
+1. 环境变量（如 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GEMINI_API_KEY` 等）或自定义 `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR`；
+2. 用户级 `~/.equaxis/agent/auth.json`（自动兼容迁移历史 `~/.pi/agent/auth.json`）与 `~/.equaxis/config.json`；
+3. 项目级 `.equaxis/equaxis.json`（向下兼容 `.pi/equaxis.json`）与模型槽位设置。
 
 ### 首次登录与切换模型
 
@@ -66,7 +66,7 @@ EQUAXIS_PROFILE=raw equaxis
 | `/tasks` | 打开统一任务图面板，查看 `blockedBy` 依赖、进度与负责人 |
 | `/sandbox` | 实时查看当前沙箱 tier 与平台内核隔离探针状态 |
 | `/export` | 将当前会话脱敏导出为 HTML / Markdown / JSON |
-| `/settings` | 打开 `.pi/equaxis.json` 可视化设置面板 |
+| `/settings` | 打开 `.equaxis/equaxis.json` 可视化设置面板 |
 
 > 注意：`! <命令>` 与 `!! <命令>` 是操作者在交互终端亲自执行的本地 Shell 指令，不经过智能体策略审批链（详见 [POLICY.md](POLICY.md)）。
 

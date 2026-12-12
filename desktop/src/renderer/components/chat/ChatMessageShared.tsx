@@ -16,6 +16,7 @@ import {
   Play,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   X
 } from "lucide-react";
 import type {
@@ -31,11 +32,11 @@ import { formatElapsedCompact } from "../../lib/agent-activity";
 import { localizeApprovalReason } from "../../lib/approval-display";
 import { resolveChatFileTarget } from "../../lib/chat-file-links";
 import { splitTextByFindQuery, type ChatFindSection } from "../../lib/chat-find";
+import { extractThinkingPreview, isShortCompactThinking } from "../../lib/chat-turn-groups";
 import { type Locale, type TranslatorFn, useT } from "../../lib/i18n";
 import { extractMcpAppResourcesFromToolOutput, type McpAppResourceInput } from "../../lib/mcp-apps";
 import { computeNextAutoFollowState } from "../../lib/scroll-follow";
 import { useDesktopStore } from "../../store/useDesktopStore";
-import { EquaxisMark } from "../EquaxisMark";
 import { ImageLightbox } from "../ImageLightbox";
 import {
   NerdChevronIcon,
@@ -126,7 +127,7 @@ export const SharedAttachmentImageButton: React.FC<{
   );
 };
 
-/** 共享可折叠推理思考区（支持流式自动跟随与 Ctrl+F 命中高亮/自动展开） */
+/** 共享可折叠推理思考区（支持多步紧凑摘要、流式自动跟随与 Ctrl+F 命中高亮/自动展开） */
 export const SharedThinkingFold: React.FC<{
   thinking: string;
   streaming?: boolean;
@@ -137,6 +138,8 @@ export const SharedThinkingFold: React.FC<{
   titleText?: string;
   followText?: string;
   charsText?: string;
+  compact?: boolean;
+  bulkExpanded?: { expanded: boolean; version: number } | null;
 }> = ({
   thinking,
   streaming,
@@ -146,7 +149,9 @@ export const SharedThinkingFold: React.FC<{
   isActiveFindHit = false,
   titleText,
   followText,
-  charsText
+  charsText,
+  compact = false,
+  bulkExpanded = null
 }) => {
   const locale = useDesktopStore((s) => s.locale);
   const t = useT(locale);
@@ -158,6 +163,7 @@ export const SharedThinkingFold: React.FC<{
   const stickRef = useRef(true);
   const programmaticRef = useRef(false);
   const lastScrollTopRef = useRef(0);
+  const lastBulkVersionRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (verbosity === "verbose" || defaultView === "thinking" || defaultView === "verbose") {
@@ -166,6 +172,12 @@ export const SharedThinkingFold: React.FC<{
       setOpen(false);
     }
   }, [verbosity, defaultView, streaming]);
+
+  useEffect(() => {
+    if (!bulkExpanded || bulkExpanded.version === lastBulkVersionRef.current) return;
+    lastBulkVersionRef.current = bulkExpanded.version;
+    setOpen(bulkExpanded.expanded);
+  }, [bulkExpanded]);
 
   useEffect(() => {
     if (isActiveFindHit && highlightQuery.trim()) setOpen(true);
@@ -232,24 +244,111 @@ export const SharedThinkingFold: React.FC<{
     }
   };
 
-  return (
-    <div className="mb-3">
-      <div className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]/75">
-        <button type="button" onClick={() => setOpen((v) => !v)} className="flex min-w-0 flex-1 items-center gap-2 text-left font-medium">
-          <EquaxisMark className="h-4 w-4 shrink-0" thinking={Boolean(streaming)} />
-          <span className={`truncate ${streaming ? "text-[var(--text-primary)]" : ""}`}>{titleText ?? t("thinkingLabel")}</span>
-        </button>
-        <div className="flex shrink-0 items-center gap-2">
-          {open && streaming && !autoFollow && (
-            <button type="button" data-testid="thinking-follow-btn" onClick={handleResumeFollow} className="rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/20">
-              {followText ?? t("chatTools.thinkingFollow")}
-            </button>
-          )}
-          <button type="button" onClick={() => setOpen((v) => !v)} className="inline-flex items-center gap-1 tabular-nums font-mono text-[10.5px] text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]">
-            <span>{charsText ?? t("chatTools.thinkingChars", { count: thinking.length })}</span>
-            <NerdChevronIcon direction="down" className={`h-3.5 w-3.5 transition-transform duration-150 ${open ? "rotate-180" : ""}`} />
-          </button>
+  // 多步过程中简短的一句话思考免折叠直接内联展示，彻底消除无意义的二次点击
+  if (compact && !streaming && isShortCompactThinking(thinking)) {
+    return (
+      <div
+        data-testid="thinking-compact-inline"
+        className="flex items-start gap-2 rounded-md px-2 py-0.5 text-[11.5px] leading-[1.55] text-[var(--text-muted)]"
+      >
+        <span
+          aria-hidden="true"
+          className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--text-muted)]/45"
+        />
+        <div
+          className="min-w-0 flex-1 whitespace-pre-wrap"
+          style={{ fontFamily: "var(--font-response)" }}
+        >
+          <HighlightedText text={thinking.trim()} query={highlightQuery} active={isActiveFindHit} />
         </div>
+      </div>
+    );
+  }
+
+  const previewText = extractThinkingPreview(thinking, compact ? 84 : 64);
+  const resolvedTitle = titleText ?? t("thinkingLabel");
+  const resolvedChars = charsText ?? t("chatTools.thinkingChars", { count: thinking.length });
+
+  return (
+    <div className={compact ? "py-0.5" : "mb-2.5"}>
+      <div
+        className={`flex w-full items-center justify-between gap-2 rounded-lg transition-colors hover:bg-[var(--bg-hover)]/75 ${
+          compact
+            ? "px-2 py-0.5 text-[11.5px] text-[var(--text-muted)]"
+            : "px-2 py-1 text-[12px] text-[var(--text-secondary)]"
+        }`}
+      >
+        <button
+          type="button"
+          data-testid="thinking-fold-toggle"
+          aria-expanded={open}
+          aria-label={t("chatTools.thinkingAriaLabel")}
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+        >
+          <span className="flex min-w-0 flex-1 items-center gap-2">
+            {compact ? (
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  streaming
+                    ? "animate-equaxis-pulse bg-[var(--accent-primary)]"
+                    : "bg-[var(--text-muted)]/55"
+                }`}
+              />
+            ) : (
+              <Sparkles
+                aria-hidden="true"
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  streaming
+                    ? "animate-equaxis-pulse text-[var(--accent-primary)]"
+                    : "text-[var(--text-muted)]"
+                }`}
+              />
+            )}
+            {compact ? (
+              <span
+                className={`min-w-0 truncate ${
+                  streaming
+                    ? "font-medium text-[var(--text-primary)]"
+                    : open
+                      ? "font-medium text-[var(--text-secondary)]"
+                      : "text-[var(--text-muted)]"
+                }`}
+              >
+                {open || !previewText ? resolvedTitle : previewText}
+              </span>
+            ) : (
+              <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                <span className={`shrink-0 font-medium ${streaming ? "text-[var(--text-primary)]" : ""}`}>
+                  {resolvedTitle}
+                </span>
+                {!open && previewText && (
+                  <span className="min-w-0 truncate font-normal text-[var(--text-muted)]">
+                    · {previewText}
+                  </span>
+                )}
+              </span>
+            )}
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-1 tabular-nums font-mono text-[10.5px] text-[var(--text-muted)]">
+            <span>{resolvedChars}</span>
+            <NerdChevronIcon
+              direction={open ? "down" : "right"}
+              className="h-3 w-3 shrink-0 transition-transform duration-150"
+            />
+          </span>
+        </button>
+        {open && streaming && !autoFollow && (
+          <button
+            type="button"
+            data-testid="thinking-follow-btn"
+            onClick={handleResumeFollow}
+            className="shrink-0 rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/20"
+          >
+            {followText ?? t("chatTools.thinkingFollow")}
+          </button>
+        )}
       </div>
       {open && (
         <div
@@ -257,7 +356,11 @@ export const SharedThinkingFold: React.FC<{
           onWheel={handleBodyWheel}
           onPointerDown={() => { programmaticRef.current = false; }}
           onScroll={handleBodyScroll}
-          className={`mt-1 ml-2 max-h-60 overflow-y-auto overscroll-contain border-l-2 pl-3.5 py-1 text-[12.5px] leading-[1.72] whitespace-pre-wrap text-[var(--text-secondary)] [overflow-anchor:none] ${streaming ? "border-[var(--accent-primary)]/45" : "border-[var(--border-subtle)]/85"}`}
+          className={`mt-1 ml-2 overflow-y-auto overscroll-contain border-l whitespace-pre-wrap text-[var(--text-secondary)] [overflow-anchor:none] ${
+            compact
+              ? "max-h-56 pl-3 py-0.5 text-[11.5px] leading-[1.62]"
+              : "max-h-60 border-l-2 pl-3.5 py-1 text-[12.5px] leading-[1.72]"
+          } ${streaming ? "border-[var(--accent-primary)]/45" : "border-[var(--border-subtle)]/85"}`}
           style={{ fontFamily: "var(--font-response)" }}
         >
           <HighlightedText text={thinking} query={highlightQuery} active={isActiveFindHit} />

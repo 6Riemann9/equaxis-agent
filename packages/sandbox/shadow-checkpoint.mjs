@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { assertPathInsideBase, assertSafePathSegments, isSameOrInside } from "#protocol/path-safety";
+import { resolveEquaxisProjectDataDir } from "#protocol/equaxis-paths";
 import { resolveNativeAccelerator } from "./native-accelerator.mjs";
 import { killProcessTree } from "./process-tree.mjs";
 
@@ -137,13 +138,19 @@ function validateShadowDir(shadowDir, resolvedCwd) {
     }
   } else {
     const resolvedTarget = path.resolve(raw);
-    if (!isSameOrInside(resolvedCwd, resolvedTarget)) {
+    const projectDataDir = resolveEquaxisProjectDataDir(resolvedCwd);
+    const matchedRoot = isSameOrInside(resolvedCwd, resolvedTarget)
+      ? resolvedCwd
+      : isSameOrInside(projectDataDir, resolvedTarget)
+        ? projectDataDir
+        : null;
+    if (!matchedRoot) {
       throw new ShadowCheckpointError(
         "INVALID_PARAMS",
         `Invalid "shadowDir": path escapes workspace root (${raw})`
       );
     }
-    relPath = path.relative(resolvedCwd, resolvedTarget).replaceAll("\\", "/");
+    relPath = path.relative(matchedRoot, resolvedTarget).replaceAll("\\", "/");
   }
 
   if (!relPath || relPath === ".") {

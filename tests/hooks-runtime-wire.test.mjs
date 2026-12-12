@@ -999,7 +999,7 @@ test("real --mode rpc --profile minimal subprocess maintains zero non-JSON stdou
   assert.ok(noHooksRes.stdoutLines.length > 0);
   const parsedNoHooks = noHooksRes.stdoutLines.map((line) => JSON.parse(line));
   assert.ok(parsedNoHooks.some((msg) => msg.type === "response" && msg.id === "rpc-state-1" && msg.success === true));
-  assert.equal(fs.existsSync(defaultHooksLogPath(noHooksEnv.workspace)), false);
+  assert.equal(fs.existsSync(defaultHooksLogPath(noHooksEnv.workspace, { homeDir: noHooksEnv.homeDir })), false);
 
   // 场景 B：挂载会输出非 JSON 杂散文本的 SessionStart / SessionShutdown Hooks，验证 RPC 协议流零污染且落盘
   const withHooksEnv = setupIsolatedWorkspace(t, "equaxis-rpc-hooks-");
@@ -1061,7 +1061,7 @@ test("real --mode rpc --profile minimal subprocess maintains zero non-JSON stdou
     assert.doesNotThrow(() => JSON.parse(line), `non-JSON stdout line in --mode rpc: ${line}`);
   }
 
-  const rpcLogs = readJsonlFile(defaultHooksLogPath(withHooksEnv.workspace));
+  const rpcLogs = readJsonlFile(defaultHooksLogPath(withHooksEnv.workspace, { homeDir: withHooksEnv.homeDir }));
   assert.deepEqual(
     rpcLogs.map((entry) => entry.event),
     ["SessionStart", "SessionShutdown"]

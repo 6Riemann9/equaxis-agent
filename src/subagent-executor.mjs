@@ -9,6 +9,7 @@ import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
 import { diffWorktree, inspectWorktreeDirty, prepareWorktreeSandbox, removeWorktree } from "#sandbox/worktree";
 import { loadEquaxisConfig } from "./equaxis-config.mjs";
 import { loadModelCatalog, teammateModelArgs } from "./model-slots.mjs";
+import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 
 export function resolveExternalApprovalPaths({ projectRoot, config }) {
   const approval = config?.reliability?.approval;
@@ -56,8 +57,11 @@ function resolveSubagentTraceContext(baseEnv, optionsTrace, taskTrace) {
 
 function prepareSubagentIsolation({ projectRoot, cwd, baseEnv, id, isolation = {}, traceContext = {} }) {
   const safeId = String(id ?? "subagent").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64) || "subagent";
-  const outputRoot = isolation.outputRoot ?? path.join(".pi", "runtime", "isolated");
-  const outputDir = path.resolve(projectRoot, outputRoot, "subagent", safeId);
+  const outputRoot = resolveProjectRuntimeDir(projectRoot, {
+    rawDir: isolation.outputRoot,
+    defaultSubdir: "isolated"
+  });
+  const outputDir = path.resolve(outputRoot, "subagent", safeId);
   fs.mkdirSync(outputDir, { recursive: true });
   const resolvedExtra = typeof isolation.extraEnv === "function" ? isolation.extraEnv() : isolation.extraEnv;
   const env = buildSanitizedEnv(
@@ -103,7 +107,9 @@ export function createPiJsonExecutor(options = {}) {
   // Failed subagent output is spilled to this directory (DSH-style): the
   // error message carries the tail plus the artifact path so diagnosis does
   // not require keeping unbounded output in memory.
-  const artifactDir = options.artifactDir ?? path.join(projectRoot, ".pi", "runtime", "subagents", "artifacts");
+  const artifactDir = options.artifactDir ?? resolveProjectRuntimeDir(projectRoot, {
+    defaultSubdir: "subagents/artifacts"
+  });
   // Live output hook: the companion worker streams the JSON-mode stream to a
   // per-task log file so a running task is observable instead of a black box.
   const onOutput = typeof options.onOutput === "function" ? options.onOutput : null;

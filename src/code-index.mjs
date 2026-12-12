@@ -23,6 +23,7 @@ import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { listCheckpoints } from "#sandbox/workspace-guard";
+import { listProjectRuntimeCandidateDirs, resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 
 export const CODE_INDEX_SCHEMA_VERSION = 1;
 
@@ -517,8 +518,21 @@ export function loadCodeIndex(filePath) {
   return record;
 }
 
-export function codeIndexPath(projectRoot, rootDir) {
-  return path.join(path.resolve(projectRoot), rootDir, "index.json");
+export function codeIndexPath(projectRoot, rootDir = ".equaxis/runtime/code-graph") {
+  const targetDir = resolveProjectRuntimeDir(projectRoot, {
+    rawDir: rootDir,
+    defaultSubdir: "code-graph"
+  });
+  const primary = path.join(targetDir, "index.json");
+  if (fs.existsSync(primary)) return primary;
+  for (const candDir of listProjectRuntimeCandidateDirs(projectRoot, {
+    rawDir: rootDir,
+    defaultSubdir: "code-graph"
+  })) {
+    const candidate = path.join(candDir, "index.json");
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return primary;
 }
 
 /** Whether a persisted index is still fresh enough to reuse. */
@@ -574,7 +588,7 @@ export function overlayTraceEdits(index, edits = []) {
  * targets of every mutating tool call, so they are a deterministic,
  * trace-schema-free record of "what the agent has been touching".
  */
-export function collectEditedFilesFromCheckpoints(projectRoot, { traceDir = ".pi/runtime", limit = 20 } = {}) {
+export function collectEditedFilesFromCheckpoints(projectRoot, { traceDir = ".equaxis/runtime", limit = 20 } = {}) {
   const checkpoints = listCheckpoints({ projectRoot: path.resolve(projectRoot), traceDir, limit });
   const edits = [];
   const seen = new Set();

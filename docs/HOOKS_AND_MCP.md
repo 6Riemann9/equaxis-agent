@@ -24,7 +24,7 @@ Equaxis 提供确定性的 **五阶段生命周期 Hooks 引擎** 与零重型�
 
 ### 2. 配置文件路径与规则结构
 
-Equaxis 会同时合并 **用户全局配置**（`~/.equaxis/hooks.json`，`scope: "global"`）与 **项目级配置**（`.pi/hooks.json`，`scope: "project"`）：
+Equaxis 会同时合并 **用户全局配置**（`~/.equaxis/hooks.json`，`scope: "global"`）与 **项目级配置**（`.equaxis/hooks.json`，向下兼容 `.pi/hooks.json`，`scope: "project"`）：
 
 - 顶层白名单键（`HOOK_ALLOWED_ROOT_KEYS`）：`version`、`schemaVersion`（`1`）、`hooks`（最多 `MAX_HOOK_RULES = 200` 条规则）。
 - 单条规则白名单键（`HOOK_ALLOWED_RULE_KEYS`）：
@@ -56,8 +56,8 @@ Equaxis 会同时合并 **用户全局配置**（`~/.equaxis/hooks.json`，`scop
 | `matcher` | `"*"` / 精确工具名 / `"prefix*"` | 按事件上下文（如工具名称）匹配触发，默认全量匹配 `"*"` |
 | `onFailure` | `"block"` / `"warn"` / `"ignore"` | 决定 Hook 返回非零退出码或超时时是否阻断主链路（`"block"` 仅在支持阻断的前置钩子中生效） |
 | `timeoutMs` | `500` – `60000` ms（默认 `5000`） | 由引擎强行钳位至安全区间，防止脚本永久挂死会话 |
-| 子进程环境净化 | 仅传入最小安全环境变量集 | 自动剥离宿主机高敏凭据（API Key / Token），防止第三方项目 `.pi/hooks.json` 窃取本地密钥 |
-| 输出与审计日志 | 单次输出上限 `16 KiB`，日志保留 `200` 条 | 执行记录持久化至 `.pi/runtime/hooks-log.jsonl`，记录 `ok` / `blocked` / `warn` / `error` / `timeout` 状态 |
+| 子进程环境净化 | 仅传入最小安全环境变量集 | 自动剥离宿主机高敏凭据（API Key / Token），防止第三方项目 `.equaxis/hooks.json` 窃取本地密钥 |
+| 输出与审计日志 | 单次输出上限 `16 KiB`，日志保留 `200` 条 | 执行记录持久化至 `~/.equaxis/projects/<slug>-<hash>/runtime/hooks-log.jsonl`，记录 `ok` / `blocked` / `warn` / `error` / `timeout` 状态 |
 
 ---
 
@@ -98,7 +98,7 @@ npm run mcp:eval
 
 ### 2. 四级优先级与三态裁决
 
-在 `.pi/equaxis.json` 的策略配置中，按 **从高到低 4 级优先级** 命中第一条规则即裁决：
+在 `.equaxis/equaxis.json`（兼容旧版 `.pi/equaxis.json`）的策略配置中，按 **从高到低 4 级优先级** 命中第一条规则即裁决：
 
 1. **`tool` 级精确规则**（精确命中 `<server>` + `<tool>`）
 2. **`server` 级服务规则**（命中整台 MCP 服务 `<server>`）

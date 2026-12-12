@@ -4,7 +4,7 @@
   "private": false,
   "license": "MIT",
   "type": "module",
-  "description": "Equaxis: a governed, observable and reliable agent runtime powered by Pi.",
+  "description": "Equaxis: a governed, observable and reliable agent runtime.",
   "imports": {
     "#protocol": "./packages/protocol/index.mjs",
     "#protocol/*": "./packages/protocol/*.mjs",
@@ -17,8 +17,6 @@
   },
   "keywords": [
     "equaxis",
-    "pi",
-    "pi-package",
     "agent",
     "reliability",
     "extension"

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
+import { listProjectRuntimeCandidateDirs, resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 
 export const SPILL_BYTE_LIMIT = 32 * 1024;
 export const SPILL_LINE_LIMIT = 300;
@@ -180,9 +181,18 @@ export function pruneOldCompactionOutputs(
       if (totalBytes <= SPILL_BYTE_LIMIT && lines.length <= SPILL_LINE_LIMIT) continue;
 
       const safeId = sanitizeToolCallId(msg.toolCallId);
-      const relLogPath = `.pi/runtime/tool-outputs/${safeId}.log`;
-      const absLogPath = options.cwd ? path.join(path.resolve(options.cwd), relLogPath) : relLogPath;
-      const existingNote = fs.existsSync(absLogPath) ? `\n历史转储文件: ${absLogPath}` : "";
+      let existingAbs = "";
+      if (options.cwd) {
+        const cwdResolved = path.resolve(options.cwd);
+        for (const dir of listProjectRuntimeCandidateDirs(cwdResolved, { defaultSubdir: "tool-outputs" })) {
+          const cand = path.join(dir, `${safeId}.log`);
+          if (fs.existsSync(cand)) {
+            existingAbs = cand;
+            break;
+          }
+        }
+      }
+      const existingNote = existingAbs ? `\n历史转储文件: ${existingAbs}` : "";
       const head = clipLongLines(lines.slice(0, COMPACT_PRUNED_HEAD_LINES)).join("\n");
       const tail =
         lines.length > COMPACT_PRUNED_HEAD_LINES + COMPACT_PRUNED_TAIL_LINES
@@ -264,10 +274,12 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
     if (totalBytes <= effectiveByteLimit && lines.length <= effectiveLineLimit) return;
 
     const safeId = sanitizeToolCallId(event.toolCallId);
-    const outDir = path.join(cwd, ".pi", "runtime", "tool-outputs");
+    const outDir = resolveProjectRuntimeDir(cwd, { defaultSubdir: "tool-outputs" });
     fs.mkdirSync(outDir, { recursive: true });
     const absPath = path.join(outDir, `${safeId}.log`);
-    const relPath = `.pi/runtime/tool-outputs/${safeId}.log`;
+    const relPath = path.relative(path.resolve(cwd), absPath).startsWith("..")
+      ? absPath.replaceAll("\\", "/")
+      : `.equaxis/runtime/tool-outputs/${safeId}.log`;
     fs.writeFileSync(absPath, extracted.text, "utf8");
 
     const { preview } = buildSpilledPreview(extracted.text, absPath, relPath, headLines, tailLines, event.toolName);

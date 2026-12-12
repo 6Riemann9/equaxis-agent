@@ -189,6 +189,7 @@ declare module "#protocol/hooks-schema" {
   export const SAFE_HOOK_RULE_ID_RE: RegExp;
 
   export function projectHooksConfigPath(cwd?: string): string;
+  export function projectHooksWritePath(cwd?: string): string;
   export function globalHooksConfigPath(homeDir?: string): string;
   export function defaultHooksLogPath(cwd?: string): string;
 

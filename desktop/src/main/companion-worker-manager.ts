@@ -6,7 +6,11 @@ import type {
   CompanionTaskSummary,
   CompanionWorkerStatus
 } from "../shared/protocol.js";
-import { resolvePiAgentDir } from "./settings/shared.js";
+import {
+  listDesktopProjectCompanionCandidateDirs,
+  resolveDesktopProjectCompanionDir,
+  resolvePiAgentDir
+} from "./settings/shared.js";
 
 const DEFAULT_POLL_MS = 2000;
 const MAX_LOG_LINES = 20;
@@ -156,7 +160,10 @@ export class CompanionWorkerManager {
   }
 
   private getWorkerPidFilePath(cwd: string): string {
-    return path.join(path.resolve(cwd), ".pi", "companion", "worker.json");
+    const candidates = listDesktopProjectCompanionCandidateDirs(cwd).map((dir) =>
+      path.join(dir, "worker.json")
+    );
+    return candidates.find((p) => fs.existsSync(p)) ?? path.join(resolveDesktopProjectCompanionDir(cwd), "worker.json");
   }
 
   /** 查询指定工作区 Companion Worker 的当前实时状态。 */
@@ -216,9 +223,11 @@ export class CompanionWorkerManager {
     const resolvedCwd = path.resolve(cwd);
     const key = normalizeWorkspaceKey(resolvedCwd);
 
-    const companionDir = path.join(resolvedCwd, ".pi", "companion");
-    if (!fs.existsSync(companionDir)) {
-      throw new Error("当前工作区尚未初始化 .pi/companion，请先通过 /companion 创建队友后再启动 Worker");
+    const companionDir = listDesktopProjectCompanionCandidateDirs(resolvedCwd).find((dir) =>
+      fs.existsSync(dir)
+    );
+    if (!companionDir) {
+      throw new Error("当前项目尚未初始化 Companion 队友目录，请先通过 /companion 创建队友后再启动 Worker");
     }
 
     const current = this.getStatus(resolvedCwd);

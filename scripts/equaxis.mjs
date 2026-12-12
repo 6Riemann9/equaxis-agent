@@ -26,6 +26,7 @@ import { detectTerminalCapabilities, renderCallout, renderErrorBox } from "../sr
 import { resolveRuntimeRoot } from "../src/runtime-root.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const { ensureGitInfoExcludeRules, findEquaxisProjectRoot, migrateLegacyPiAgentDirIfNeeded } = await import("#protocol/equaxis-paths");
 const KNOWN_SUBCOMMAND_SET = new Set(KNOWN_SUBCOMMANDS);
 const FLAGS_WITH_VALUE = new Set(["-p", "--prompt", "--mode", "--provider", "--model", "--thinking"]);
 
@@ -40,18 +41,7 @@ function sameFsPath(a, b) {
 }
 
 function findProjectRoot(start) {
-  const startResolved = path.resolve(start);
-  const homeDir = path.resolve(resolveCliHomeDir(process.env));
-  let current = startResolved;
-  while (true) {
-    // 仅当 cwd 本身就是家目录时才将 ~/.pi/equaxis.json 视为项目根，防止 ~/Desktop 或 ~/AppData/Local/Temp 穿透误命中家目录。
-    if (!sameFsPath(current, homeDir) || sameFsPath(startResolved, homeDir)) {
-      if (fs.existsSync(path.join(current, ".pi", "equaxis.json"))) return current;
-    }
-    const parent = path.dirname(current);
-    if (parent === current) return packageRoot;
-    current = parent;
-  }
+  return findEquaxisProjectRoot(start, { fallbackRoot: packageRoot, env: process.env });
 }
 
 function isInsideDirectory(child, parent) {
@@ -85,6 +75,7 @@ const cliArgs = process.argv.slice(2);
 if (!String(process.env.PI_CODING_AGENT_DIR ?? "").trim()) {
   process.env.PI_CODING_AGENT_DIR = resolveCliPiAgentDir(process.env);
 }
+migrateLegacyPiAgentDirIfNeeded({ env: process.env });
 
 function parseProfileCliOption(args) {
   let cliProfile;
@@ -209,7 +200,7 @@ if (metaCommand?.kind === "version") {
   process.stdout.write(
     renderCliVersion({
       version: readPackageVersion(),
-      piVersion: readInstalledPiVersion(computeRuntimeRoot()),
+      runtimeVersion: readInstalledPiVersion(computeRuntimeRoot()),
       nodeVersion: process.versions.node,
       json: metaCommand.json,
       caps
@@ -338,7 +329,9 @@ async function handleModelCommand(args) {
   const modelRoot = resolveModelScopeRoot();
   const configLayers = loadEquaxisConfigLayers(modelRoot);
   let piSettings = {};
-  const piSettingsPath = path.join(modelRoot, ".pi", "settings.json");
+  const eqSettingsPath = path.join(modelRoot, ".equaxis", "settings.json");
+  const legacySettingsPath = path.join(modelRoot, ".pi", "settings.json");
+  const piSettingsPath = fs.existsSync(eqSettingsPath) ? eqSettingsPath : legacySettingsPath;
   try {
     piSettings = JSON.parse(fs.readFileSync(piSettingsPath, "utf8"));
   } catch (err) {
@@ -786,6 +779,10 @@ if (!isStructuredLaunch) {
 }
 
 const resolvedPiEntry = process.env.EQUAXIS_PI_ENTRY?.trim() || piEntry;
+if (!cliArgsWithoutProfile.includes("--pi-help") && !cliArgsWithoutProfile.includes("--list-models")) {
+  ensureGitInfoExcludeRules(process.cwd(), { ownPackageRoot: packageRoot });
+  ensureGitInfoExcludeRules(projectRoot, { ownPackageRoot: packageRoot });
+}
 const { spawnSync } = await import("node:child_process");
 // --no-extensions 禁用 Pi 自动扫描 .pi/extensions/*.ts，仅加载清单筛选后的显式扩展。
 const result = spawnSync(process.execPath, [...titlePreloadArgs, resolvedPiEntry, "--no-extensions", ...extensionArgs, ...externalUiArgs, ...themeArgs, ...defaultToolArgs, ...modelArgs, ...forwardedCliArgs], { cwd: process.cwd(), env: process.env, stdio: "inherit", windowsHide: true });

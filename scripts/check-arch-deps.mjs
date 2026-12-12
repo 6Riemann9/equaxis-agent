@@ -23,6 +23,7 @@ export const DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST = new Set([
   "packages/protocol/workspace-events.mjs",
   "packages/protocol/pr-core.mjs",
   "packages/protocol/ssh-core.mjs",
+  "packages/protocol/equaxis-paths.mjs",
   "packages/memory/index.mjs",
   "packages/observability/index.mjs",
   "packages/sandbox/index.mjs",

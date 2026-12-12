@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { Input, fuzzyFilter, matchesKey } from "@earendil-works/pi-tui";
 import { getAtPath, setAtPath } from "../config-sections.mjs";
+import { resolveProjectConfigReadPath, resolveProjectConfigWritePath, resolveEquaxisAgentDir } from "#protocol/equaxis-paths";
 import { loadEquaxisConfigLayers, mergeConfig, migrateEquaxisConfig, DEFAULT_EQUAXIS_CONFIG, validateEquaxisConfig } from "../equaxis-config.mjs";
 import { applyModelSlot, loadBuiltinCatalog, resolveDefaultMainModel } from "../model-slots.mjs";
 import { defaultThemeAdapter, truncateAnsiWidth } from "./equaxis-tui-view.mjs";
@@ -84,15 +85,19 @@ function atomicWriteJson(filePath, data, mode) {
 export function resolveModelsCenterPaths(options = {}) {
   const env = options.env ?? process.env;
   const homeDir = path.resolve(options.homeDir || os.homedir());
-  const envAgent = typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
-  const agentDir = path.resolve(options.agentDir || envAgent || path.join(homeDir, ".pi", "agent"));
+  const agentDir = options.agentDir
+    ? path.resolve(options.agentDir)
+    : resolveEquaxisAgentDir(options.homeDir ? homeDir : undefined, env);
   const cwd = path.resolve(options.cwd || process.cwd());
   const globalConfigPath = path.resolve(options.globalConfigPath || path.join(homeDir, ".equaxis", "config.json"));
   return {
     env, homeDir, agentDir, cwd, globalConfigPath,
     authJsonPath: path.join(agentDir, "auth.json"), modelsJsonPath: path.join(agentDir, "models.json"),
     modelsStorePath: path.join(agentDir, "models-store.json"), userSettingsPath: path.join(agentDir, "settings.json"),
-    projectSettingsPath: path.join(cwd, ".pi", "settings.json"), projectConfigPath: path.join(cwd, ".pi", "equaxis.json")
+    userSettingsPath: path.join(agentDir, "settings.json"),
+    projectSettingsPath: resolveProjectConfigReadPath(cwd, "settings.json"),
+    projectSettingsWritePath: resolveProjectConfigWritePath(cwd, "settings.json"),
+    projectConfigPath: resolveProjectConfigReadPath(cwd, "equaxis.json")
   };
 }
 
@@ -208,8 +213,10 @@ export async function bindModelSlot(options = {}) {
 export function setDefaultThinkingLevel(options = {}) {
   const { level, scope = "user", pi } = options;
   if (!THINKING_LEVELS.includes(level)) throw new Error(`非法思考强度 "${level}"，仅支持: ${THINKING_LEVELS.join(", ")}`);
-  const paths = resolveModelsCenterPaths(options), targetPath = scope === "project" ? paths.projectSettingsPath : paths.userSettingsPath;
-  atomicWriteJson(targetPath, setAtPath(readJsonSafe(targetPath) ?? {}, "defaultThinkingLevel", level));
+  const paths = resolveModelsCenterPaths(options);
+  const readTarget = scope === "project" ? paths.projectSettingsPath : paths.userSettingsPath;
+  const targetPath = scope === "project" ? paths.projectSettingsWritePath : paths.userSettingsPath;
+  atomicWriteJson(targetPath, setAtPath(readJsonSafe(readTarget) ?? {}, "defaultThinkingLevel", level));
   if (typeof pi?.setThinkingLevel === "function") {
     try { pi.setThinkingLevel(level); } catch { /* catch-ok: 未绑定模型时忽略运行时思考深度同步错误。 */ }
   }
@@ -451,7 +458,7 @@ export function createModelsCenterComponent({ ctx, pi, tui, theme, done, options
         ];
         const rightLines = [];
         if (isThinkingRow()) {
-          rightLines.push(t.bold(t.fg("accent", "默认思考强度 (defaultThinkingLevel)")), t.fg("muted", "即时同步 pi.setThinkingLevel 与 settings.json"), "");
+          rightLines.push(t.bold(t.fg("accent", "默认思考强度 (defaultThinkingLevel)")), t.fg("muted", "即时同步当前会话与 settings.json"), "");
           THINKING_LEVELS.forEach((lv, i) => rightLines.push(renderActiveAnchorRow({ text: THINKING_LABELS[lv], rightText: lv === state.thinkingLevel ? t.fg("success", "● 当前") : "", selected: focusPane === "right" && i === modelCursor, width: paneRightW, theme: t })));
         } else {
           const slot = state.slots[slotCursor], models = filteredModels();

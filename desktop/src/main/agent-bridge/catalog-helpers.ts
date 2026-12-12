@@ -11,18 +11,18 @@ import {
 } from "../model-config-service.js";
 import { readEquaxisMagpieConfig } from "../project-model-guard.js";
 import { importRepoModule } from "../paths.js";
-import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "../settings/shared.js";
+import { resolveEquaxisUserHomeDir, resolveReadableAgentFile } from "../settings/shared.js";
 import { listDesktopSkills } from "../settings/skills.js";
 import type { ManagedSessionRuntime } from "./types.js";
 
-/** 读取 `~/.pi/agent/models.json` 与 `~/.equaxis/magpie.json` 中每个自定义服务商配置的 `baseUrl`（用于判定是否为本地服务商）。 */
+/** 读取 `~/.equaxis/agent/models.json` 与 `~/.equaxis/magpie.json` 中每个自定义服务商配置的 `baseUrl`（用于判定是否为本地服务商）。 */
 export function readUserProviderBaseUrls(
   homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): Map<string, string> {
   const result = new Map<string, string>();
   try {
-    const file = path.join(resolvePiAgentDir(homeDir, env), "models.json");
+    const file = resolveReadableAgentFile("models.json", homeDir, env);
     if (fs.existsSync(file)) {
       const raw = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as {
         providers?: Record<string, { baseUrl?: unknown }>;

@@ -14,13 +14,27 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import {
+  listProjectRuntimeCandidateDirs,
+  resolveProjectRuntimeDir
+} from "#protocol/equaxis-paths";
 
 function safeId(value) {
   return String(value).replace(/[^A-Za-z0-9_.-]/g, "_");
 }
 
-export function approvalRoot(projectRoot, traceDir = ".pi/runtime") {
-  return path.join(projectRoot, traceDir, "approvals");
+export function approvalRoot(projectRoot, traceDir = ".equaxis/runtime") {
+  return resolveProjectRuntimeDir(projectRoot, {
+    rawDir: traceDir,
+    defaultSubdir: "approvals"
+  });
+}
+
+export function approvalCandidateRoots(projectRoot, traceDir = ".equaxis/runtime") {
+  return listProjectRuntimeCandidateDirs(projectRoot, {
+    rawDir: traceDir,
+    defaultSubdir: "approvals"
+  });
 }
 
 export function approvalRequestPath(root, requestId) {
@@ -84,54 +98,75 @@ export function writeApprovalDecision(projectRoot, traceDir, requestId, decision
 }
 
 /** Pending requests = requests without a decision file. */
-export function listPendingApprovals(projectRoot, traceDir = ".pi/runtime", maxAgeMs = 10 * 60 * 1000) {
-  const root = approvalRoot(projectRoot, traceDir);
+export function listPendingApprovals(projectRoot, traceDir = ".equaxis/runtime", maxAgeMs = 10 * 60 * 1000) {
   const pending = [];
-  for (const request of listJson(path.join(root, "requests"))) {
-    if (!request?.requestId) continue;
-    if (fs.existsSync(approvalDecisionPath(root, request.requestId))) continue;
-    const ageMs = Date.now() - new Date(request.requestedAt ?? 0).getTime();
-    if (!Number.isFinite(ageMs) || ageMs > maxAgeMs) continue;
-    pending.push({ ...request, ageMs });
+  const seen = new Set();
+  const roots = approvalCandidateRoots(projectRoot, traceDir);
+  for (const root of roots) {
+    for (const request of listJson(path.join(root, "requests"))) {
+      if (!request?.requestId || seen.has(request.requestId)) continue;
+      if (roots.some((cand) => fs.existsSync(approvalDecisionPath(cand, request.requestId)))) {
+        seen.add(request.requestId);
+        continue;
+      }
+      const ageMs = Date.now() - new Date(request.requestedAt ?? 0).getTime();
+      if (!Number.isFinite(ageMs) || ageMs > maxAgeMs) continue;
+      seen.add(request.requestId);
+      pending.push({ ...request, ageMs });
+    }
   }
   return pending.sort((left, right) => left.requestedAt.localeCompare(right.requestedAt));
 }
 
 /** All decisions, newest first (history for the web panel). */
-export function listApprovalHistory(projectRoot, traceDir = ".pi/runtime", limit = 50) {
-  const root = approvalRoot(projectRoot, traceDir);
-  return listJson(path.join(root, "decisions"))
-    .filter((entry) => entry?.requestId && (entry.decision === "approve" || entry.decision === "deny"))
+export function listApprovalHistory(projectRoot, traceDir = ".equaxis/runtime", limit = 50) {
+  const merged = [];
+  const seen = new Set();
+  for (const root of approvalCandidateRoots(projectRoot, traceDir)) {
+    for (const entry of listJson(path.join(root, "decisions"))) {
+      if (!entry?.requestId || (entry.decision !== "approve" && entry.decision !== "deny")) continue;
+      if (seen.has(entry.requestId)) continue;
+      seen.add(entry.requestId);
+      merged.push(entry);
+    }
+  }
+  return merged
     .sort((left, right) => String(right.decidedAt ?? "").localeCompare(String(left.decidedAt ?? "")))
     .slice(0, limit);
 }
 
 export function readApprovalDecision(projectRoot, traceDir, requestId) {
-  return readJson(approvalDecisionPath(approvalRoot(projectRoot, traceDir), requestId));
+  for (const root of approvalCandidateRoots(projectRoot, traceDir)) {
+    const decision = readJson(approvalDecisionPath(root, requestId));
+    if (decision) return decision;
+  }
+  return null;
 }
 
 /** Remove stale request files (decided or expired). Call at session start. */
-export function cleanupApprovals(projectRoot, traceDir = ".pi/runtime", maxAgeMs = 10 * 60 * 1000) {
-  const root = approvalRoot(projectRoot, traceDir);
-  const requestsDir = path.join(root, "requests");
-  if (!fs.existsSync(requestsDir)) return 0;
+export function cleanupApprovals(projectRoot, traceDir = ".equaxis/runtime", maxAgeMs = 10 * 60 * 1000) {
   let removed = 0;
-  for (const name of fs.readdirSync(requestsDir)) {
-    if (!name.endsWith(".json")) continue;
-    const requestId = name.slice(0, -5);
-    const filePath = path.join(requestsDir, name);
-    const decided = fs.existsSync(approvalDecisionPath(root, requestId));
-    const request = readJson(filePath);
-    const ageMs = request?.requestedAt ? Date.now() - new Date(request.requestedAt).getTime() : Infinity;
-    if (decided || !Number.isFinite(ageMs) || ageMs > maxAgeMs) {
-      try {
-        fs.unlinkSync(filePath);
-        removed += 1;
-      } catch (err) {
-        if (err?.code !== "ENOENT") {
-          console.warn(
-            `[approval-queue] failed to remove stale approval file ${name}: ${err instanceof Error ? err.message : String(err)}`
-          );
+  const roots = approvalCandidateRoots(projectRoot, traceDir);
+  for (const root of roots) {
+    const requestsDir = path.join(root, "requests");
+    if (!fs.existsSync(requestsDir)) continue;
+    for (const name of fs.readdirSync(requestsDir)) {
+      if (!name.endsWith(".json")) continue;
+      const requestId = name.slice(0, -5);
+      const filePath = path.join(requestsDir, name);
+      const decided = roots.some((cand) => fs.existsSync(approvalDecisionPath(cand, requestId)));
+      const request = readJson(filePath);
+      const ageMs = request?.requestedAt ? Date.now() - new Date(request.requestedAt).getTime() : Infinity;
+      if (decided || !Number.isFinite(ageMs) || ageMs > maxAgeMs) {
+        try {
+          fs.unlinkSync(filePath);
+          removed += 1;
+        } catch (err) {
+          if (err?.code !== "ENOENT") {
+            console.warn(
+              `[approval-queue] failed to remove stale approval file ${name}: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
         }
       }
     }
@@ -166,20 +201,22 @@ export function recordL1Decision(projectRoot, traceDir, entry) {
 }
 
 /** Read L1 audit trail, newest first. */
-export function listL1Decisions(projectRoot, traceDir = ".pi/runtime", limit = 50) {
-  const root = approvalRoot(projectRoot, traceDir);
-  const filePath = path.join(root, "l1-decisions.jsonl");
-  if (!fs.existsSync(filePath)) return [];
-  const lines = fs.readFileSync(filePath, "utf8").split("\n").filter(Boolean);
-  return lines
-    .map((line) => {
+export function listL1Decisions(projectRoot, traceDir = ".equaxis/runtime", limit = 50) {
+  const entries = [];
+  for (const root of approvalCandidateRoots(projectRoot, traceDir)) {
+    const filePath = path.join(root, "l1-decisions.jsonl");
+    if (!fs.existsSync(filePath)) continue;
+    const lines = fs.readFileSync(filePath, "utf8").split("\n").filter(Boolean);
+    for (const line of lines) {
       try {
-        return JSON.parse(line);
+        const parsed = JSON.parse(line);
+        if (parsed) entries.push(parsed);
       } catch {
-        return null;
+        // catch-ok: 跳过受损 L1 审计行
       }
-    })
-    .filter(Boolean)
-    .reverse()
+    }
+  }
+  return entries
+    .sort((a, b) => String(b?.decidedAt ?? "").localeCompare(String(a?.decidedAt ?? "")))
     .slice(0, limit);
 }

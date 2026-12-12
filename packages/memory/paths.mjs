@@ -5,15 +5,21 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { assertSafePathSegments, isSameOrInside, resolveSafeRealPath } from "#protocol/path-safety";
 
-const DEFAULT_WORKSPACE_PLACEHOLDER = ".equaxis/memory";
+const DEFAULT_WORKSPACE_PLACEHOLDERS = new Set([".equaxis/memory", ".pi/memory"]);
+const DEFAULT_WORKSPACE_FALLBACK = ".equaxis/memory";
 
 function isPortableAbsolute(target) {
   return path.isAbsolute(target) || /^([A-Za-z]:[\\/]|[\\/]{2})/.test(target);
 }
 
+function isContainedBelowNodeModules(cwd, ancestorRoot) {
+  if (!/(?:^|[\\/])node_modules(?:[\\/]|$)/i.test(String(cwd ?? ""))) return false;
+  return !/(?:^|[\\/])node_modules(?:[\\/]|$)/i.test(String(ancestorRoot ?? ""));
+}
+
 /**
  * 解析当前工作区的 Git 公共根目录，确保同一仓库下的所有 worktree 共享同一份项目记忆。
- * 非 Git 目录或命令失败时回退为解析后的 cwd。
+ * 非 Git 目录、位于 `node_modules` 沙箱子目录内或命令失败时回退为解析后的 cwd。
  */
 export function resolveGitCommonRoot(cwd, { execFileSyncImpl = execFileSync } = {}) {
   const resolvedCwd = path.resolve(String(cwd || process.cwd()));
@@ -32,14 +38,16 @@ export function resolveGitCommonRoot(cwd, { execFileSyncImpl = execFileSync } = 
         path.basename(commonDir).toLowerCase() === ".git"
           ? path.dirname(commonDir)
           : commonDir;
-      if (fs.existsSync(baseRoot)) {
-        try {
-          return fs.realpathSync.native(baseRoot);
-        } catch {
-          return baseRoot;
+      if (!isContainedBelowNodeModules(resolvedCwd, baseRoot)) {
+        if (fs.existsSync(baseRoot)) {
+          try {
+            return fs.realpathSync.native(baseRoot);
+          } catch {
+            return baseRoot;
+          }
         }
+        return baseRoot;
       }
-      return baseRoot;
     }
   } catch {
     // 非 Git 仓或未安装 git 时静默回退到 cwd
@@ -104,10 +112,10 @@ export function resolveMemoryRoot({
     .replace(/\/+$/, "");
 
   if (storage === "workspace") {
-    return path.resolve(resolvedCwd, rawRoot || DEFAULT_WORKSPACE_PLACEHOLDER);
+    return path.resolve(resolvedCwd, rawRoot || DEFAULT_WORKSPACE_FALLBACK);
   }
 
-  if (rawRoot && normalizedRel !== DEFAULT_WORKSPACE_PLACEHOLDER) {
+  if (rawRoot && !DEFAULT_WORKSPACE_PLACEHOLDERS.has(normalizedRel)) {
     return path.resolve(resolvedCwd, rawRoot);
   }
 

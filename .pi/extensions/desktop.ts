@@ -316,11 +316,14 @@ async function launchWebWorkbench(
 }
 
 async function buildStatusReport(url: string, root: string, layout: DesktopLayout | null): Promise<string> {
+  const equaxisStateDir = path.join(root, ".equaxis");
+  const legacyStateDir = path.join(root, ".pi");
+  const projectStateDir = existsSync(equaxisStateDir) ? equaxisStateDir : legacyStateDir;
   const lines = [
     `Equaxis Desktop URL: ${url}`,
     `Equaxis project: ${root}`,
-    `Pi agent state: ${path.join(root, ".pi")}`,
-    `Pi sessions: ${historicalSessionDir()}`
+    `Equaxis config state: ${projectStateDir}`,
+    `Equaxis sessions: ${historicalSessionDir()}`
   ];
   if (!layout) {
     lines.push("desktop dir: missing (desktop/package.json not found)");
@@ -380,7 +383,10 @@ async function isPortOccupied(hostname: string, port: number): Promise<boolean> 
 }
 
 function historicalSessionDir(): string {
-  return path.join(homedir(), ".pi", "agent", "sessions");
+  const primary = path.join(homedir(), ".equaxis", "agent", "sessions");
+  if (existsSync(primary)) return primary;
+  const legacy = path.join(homedir(), ".pi", "agent", "sessions");
+  return existsSync(legacy) ? legacy : primary;
 }
 
 function openBrowser(url: string): void {

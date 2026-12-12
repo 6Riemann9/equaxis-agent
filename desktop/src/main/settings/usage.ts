@@ -7,7 +7,7 @@ import type {
 } from "../../shared/protocol.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import { importRepoModule } from "../paths.js";
-import { resolvePiAgentDir } from "./shared.js";
+import { resolveReadableSessionsDir } from "./shared.js";
 
 function emptyUsageBreakdown(): UsageModeBreakdown {
   return {
@@ -290,9 +290,9 @@ export async function getUsageSummary(
     // catch-ok: 遥测模块不可用或读取失败时退回会话日志扫描
   }
 
-  // 补充扫描 Pi 本地会话 JSONL（忽略已在遥测中聚合的 sessionId，避免双倍计算）
+  // 补充扫描本地会话 JSONL（忽略已在遥测中聚合的 sessionId，避免双倍计算）
   const piSessionsDir =
-    options.piSessionsDir ?? path.join(resolvePiAgentDir(options.piAgentHomeDir), "sessions");
+    options.piSessionsDir ?? resolveReadableSessionsDir(options.piAgentHomeDir);
   const sessionFiles = collectJsonlFilesBounded(piSessionsDir, 120);
   let sessionLogsUsed = false;
 
@@ -345,11 +345,11 @@ export async function getUsageSummary(
     byMode.chat.totalTokens + byMode.cowork.totalTokens + byMode.code.totalTokens;
 
   const sourceLabel = telemetryUsed && sessionLogsUsed
-    ? "Equaxis Telemetry + Local Pi Sessions"
+    ? "Equaxis Telemetry + Local Sessions"
     : telemetryUsed
       ? "Equaxis Local Telemetry"
       : sessionLogsUsed
-        ? "Local Pi Sessions"
+        ? "Local Sessions"
         : "No recorded usage yet";
 
   return {

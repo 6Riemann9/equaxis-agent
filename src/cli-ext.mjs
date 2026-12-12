@@ -344,7 +344,7 @@ export async function validateExtension(targetPath = ".", options = {}) {
   const matrixVersions = [...new Set([...MATRIX_TARGETS, ...(installedPiVersion ? [installedPiVersion] : []), ...(Array.isArray(contract?.compatiblePi?.tested) ? contract.compatiblePi.tested : [])])].filter((v) => SEMVER_RE.test(String(v)));
   const rangeOk = typeof contract?.piRange === "string" && isValidVersionRange(contract.piRange);
   const compatibilityMatrix = { installedPiVersion, piRange: contract?.piRange ?? null, compatibleWithInstalledPi: Boolean(installedPiVersion && rangeOk && satisfiesVersion(installedPiVersion, contract.piRange)), targets: matrixVersions.map((version) => ({ version, compatible: Boolean(rangeOk && satisfiesVersion(version, contract.piRange)) })) };
-  if (installedPiVersion && rangeOk && !compatibilityMatrix.compatibleWithInstalledPi) errors.push(issue("PI_VERSION_INCOMPATIBLE", "error", `Extension piRange "${contract.piRange}" does not satisfy installed Pi ${installedPiVersion}.`));
+  if (installedPiVersion && rangeOk && !compatibilityMatrix.compatibleWithInstalledPi) errors.push(issue("PI_VERSION_INCOMPATIBLE", "error", `Extension piRange "${contract.piRange}" does not satisfy installed Runtime ${installedPiVersion}.`));
 
   let scan = { filesChecked: 0, entryLines: 0, oversizedFiles: [], syntaxErrors: [], commands: [], shortcuts: [], hooks: [], primitives: { shell: [], network: [], fs: [] } };
   if (entryPath) {
@@ -367,7 +367,7 @@ export async function validateExtension(targetPath = ".", options = {}) {
     else { if (seenAstCmds.has(item.name)) errors.push(issue("DUPLICATE_COMMAND", "error", `Duplicate registerCommand("${item.name}") in extension source.`)); seenAstCmds.add(item.name); allCommands.add(item.name); }
   }
   for (const cmd of allCommands) {
-    if (reg.builtinCommands.has(cmd)) errors.push(issue("COMMAND_CONFLICT_PI", "error", `Command "${cmd}" conflicts with Pi built-in slash command.`));
+    if (reg.builtinCommands.has(cmd)) errors.push(issue("COMMAND_CONFLICT_PI", "error", `Command "${cmd}" conflicts with built-in slash command.`));
     else if (reg.equaxisReserved.has(cmd)) errors.push(issue("COMMAND_CONFLICT_EQUAXIS", "error", `Command "${cmd}" conflicts with Equaxis reserved CLI command.`));
     else if (reg.hostCommands.has(cmd)) errors.push(issue("COMMAND_CONFLICT_HOST", "error", `Command "${cmd}" conflicts with host extension "${reg.hostCommands.get(cmd)}" in contracts.json.`));
   }
@@ -377,7 +377,7 @@ export async function validateExtension(targetPath = ".", options = {}) {
     else allShortcuts.add(item.name.toLowerCase());
   }
   for (const sc of allShortcuts) {
-    if (reg.reservedShortcuts.has(sc)) errors.push(issue("SHORTCUT_CONFLICT_PI", "error", `Shortcut "${sc}" conflicts with Pi reserved keybinding (${reg.reservedShortcuts.get(sc)}).`));
+    if (reg.reservedShortcuts.has(sc)) errors.push(issue("SHORTCUT_CONFLICT_PI", "error", `Shortcut "${sc}" conflicts with reserved keybinding (${reg.reservedShortcuts.get(sc)}).`));
     else if (reg.hostShortcuts.has(sc)) errors.push(issue("SHORTCUT_CONFLICT_HOST", "error", `Shortcut "${sc}" conflicts with host extension "${reg.hostShortcuts.get(sc)}".`));
   }
   return { ok: errors.length === 0, id: contract?.id ?? null, version: contract?.version ?? null, entry: contract?.entry ?? null, baseDir, contractPath, entryPath, lineCount: scan.entryLines, filesChecked: scan.filesChecked, piRange: contract?.piRange ?? null, installedPiVersion, compatibilityMatrix, commands: [...allCommands].sort(), shortcuts: [...allShortcuts].sort(), permissions: contract?.permissions ?? null, detectedPrimitives: scan.primitives, contract, errors, warnings };
@@ -448,7 +448,7 @@ function parseExtOptions(argv) {
 function formatHumanReport(action, res, caps) {
   if (action === "init") return ["", renderSectionHeader(`Extension Initialized: ${res.id}`, { caps }), ...res.files.map((f) => `  + ${f}`), ""].join("\n");
   if (action === "validate") {
-    const lines = ["", renderSectionHeader(`Extension Validate: ${res.id ?? "unknown"}`, { caps, subtitle: `${res.lineCount} lines` }), `  Status  ${renderStatusPill(res.ok ? "pass" : "fail", res.ok ? "VALID" : "INVALID", caps)}`, `  Pi      ${res.installedPiVersion ?? "unknown"} (range: ${res.piRange ?? "*"})`];
+    const lines = ["", renderSectionHeader(`Extension Validate: ${res.id ?? "unknown"}`, { caps, subtitle: `${res.lineCount} lines` }), `  Status   ${renderStatusPill(res.ok ? "pass" : "fail", res.ok ? "VALID" : "INVALID", caps)}`, `  Runtime  ${res.installedPiVersion ?? "unknown"} (range: ${res.piRange ?? "*"})`];
     for (const w of res.warnings ?? []) lines.push(`  WARN  ${w.message}`);
     for (const e of res.errors ?? []) lines.push(`  FAIL  ${e.message}`);
     return `${lines.join("\n")}\n`;

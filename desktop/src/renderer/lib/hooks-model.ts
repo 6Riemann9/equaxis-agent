@@ -173,7 +173,7 @@ export const HOOK_STARTER_PRESETS: ReadonlyArray<{
       enabled: true,
       matcher: "bash",
       command: "node",
-      args: [".pi/hooks/bash-guard.mjs"],
+      args: [".equaxis/hooks/bash-guard.mjs"],
       timeoutMs: 3000,
       onFailure: "block",
       description: "Validate shell tool invocations before execution"
@@ -189,7 +189,7 @@ export const HOOK_STARTER_PRESETS: ReadonlyArray<{
       enabled: true,
       matcher: "write",
       command: "node",
-      args: [".pi/hooks/post-write-check.mjs"],
+      args: [".equaxis/hooks/post-write-check.mjs"],
       timeoutMs: 5000,
       onFailure: "warn",
       description: "Run lightweight verification after workspace file writes"
@@ -205,7 +205,7 @@ export const HOOK_STARTER_PRESETS: ReadonlyArray<{
       enabled: true,
       matcher: "*",
       command: "node",
-      args: [".pi/hooks/session-preflight.mjs"],
+      args: [".equaxis/hooks/session-preflight.mjs"],
       timeoutMs: 2000,
       onFailure: "warn",
       description: "Verify workspace toolchain readiness at session start"

@@ -637,8 +637,8 @@ test("m20 pwa: split modules, valid JS, balanced braces, defined CSS vars, WCAG 
 
 test("m20 cli & extension: companion CLI topology/budget and extension tools execute cleanly", async (t) => {
   const root = tmpRoot();
-  fs.mkdirSync(path.join(root, ".pi"), { recursive: true });
-  fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }), "utf8");
+  fs.mkdirSync(path.join(root, ".equaxis"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".equaxis", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }), "utf8");
 
   const cliPath = path.join(repoRoot, "scripts", "companion.mjs");
   const runCli = (args) => execFileSync(process.execPath, [cliPath, ...args], { cwd: root, encoding: "utf8" });
@@ -666,7 +666,9 @@ test("m20 cli & extension: companion CLI topology/budget and extension tools exe
   const ext = loaded.extensions.find((entry) => path.basename(entry.path) === "companion.ts");
   assert.ok(ext, "companion.ts must load");
 
-  const store = CompanionStore.open(path.join(root, ".pi", "companion"));
+  const { resolveProjectCompanionDir } = await import("#protocol/equaxis-paths");
+  const store = CompanionStore.open(resolveProjectCompanionDir(root));
+  assert.equal(fs.existsSync(path.join(root, ".pi")), false, "companion CLI 不得在工作区新建 .pi 目录");
   const task = store.enqueue("lead", "change file");
   const ws = store.teammateDirectory(store.getTeammate("lead"), root);
   write(ws, "note.md", "v1\n");

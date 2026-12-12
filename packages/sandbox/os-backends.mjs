@@ -453,14 +453,19 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
     bwrapArgs.push("--bind", homeDirAbs, homeDirAbs);
     const hostHome = options.hostHome ?? process.env.HOME;
     if (hostHome) {
-      const agentDir = joinPosix(homeDirAbs, ".pi", "agent");
+      const agentDir = joinPosix(homeDirAbs, ".equaxis", "agent");
+      const legacyAgentDir = joinPosix(homeDirAbs, ".pi", "agent");
       // 默认剥离明文凭证 auth.json；仅当调用方显式启用 spec.shareAuth / options.seedAuth 时才只读投影
       const seedFiles =
         spec.shareAuth === true || options.seedAuth === true
           ? ["auth.json", "models.json", "settings.json"]
           : ["models.json", "settings.json"];
       for (const file of seedFiles) {
-        bwrapArgs.push("--ro-bind-try", joinPosix(resolvePosix(hostHome), ".pi", "agent", file), joinPosix(agentDir, file));
+        const hostEquaxis = joinPosix(resolvePosix(hostHome), ".equaxis", "agent", file);
+        const hostLegacyPi = joinPosix(resolvePosix(hostHome), ".pi", "agent", file);
+        bwrapArgs.push("--ro-bind-try", hostLegacyPi, joinPosix(agentDir, file));
+        bwrapArgs.push("--ro-bind-try", hostEquaxis, joinPosix(agentDir, file));
+        bwrapArgs.push("--ro-bind-try", hostLegacyPi, joinPosix(legacyAgentDir, file));
       }
     }
   }

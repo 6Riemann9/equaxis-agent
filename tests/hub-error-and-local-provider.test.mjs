@@ -319,3 +319,55 @@ test("Hub Pi RPC 就绪超时对齐 45s+/60s+ 且 /sessions/ensure 504 保留就
   assert.equal(badModeRes.json.code, "EINVAL");
   assert.match(badModeRes.json.error, /Invalid permissionMode "nonexistentMode"/);
 });
+
+test("/sessions/ensure 后端冷启动因未知模型或未知错误失败时透传脱敏诊断信息（非 Internal server error）", async (t) => {
+  const dir = makeTempDir(t, "equaxis-hub-ensure-err-");
+  const stateDir = path.join(dir, "hub-state");
+  let nextStartError = null;
+
+  const daemon = createHubDaemonManager({
+    stateDir,
+    port: 0,
+    sessionBackendFactory: () => ({
+      async start() {
+        if (nextStartError) throw nextStartError;
+      },
+      async stop() {},
+      isAlive: () => false,
+      onEvent: () => () => {},
+      onExit: () => () => {}
+    })
+  });
+
+  const started = await daemon.startDetached({ inProcess: true });
+  t.after(async () => {
+    await daemon.stop().catch(() => null);
+  });
+
+  const token = daemon.readToken();
+  nextStartError = new Error(
+    `Pi RPC process exited (code=1, signal=null): Error: Unknown provider "custom-openai" hub=${token}`
+  );
+  const unknownProviderRes = await postHubJson(started.port, token, "/sessions/ensure", {
+    sessionId: "sess-unknown-provider",
+    cwd: dir
+  });
+  assert.equal(unknownProviderRes.status, 400);
+  assert.equal(unknownProviderRes.json.ok, false);
+  assert.equal(unknownProviderRes.json.code, "EMODELFAILED");
+  assert.match(unknownProviderRes.json.error, /Unknown provider "custom-openai"/);
+  assert.equal(unknownProviderRes.json.error.includes(token), false, "不得泄漏 Hub token");
+  assert.notEqual(unknownProviderRes.json.error, "Internal server error");
+
+  nextStartError = new Error(`Unexpected native bootstrap failure token=${token}`);
+  const genericStartRes = await postHubJson(started.port, token, "/sessions/ensure", {
+    sessionId: "sess-generic-start-err",
+    cwd: dir
+  });
+  assert.equal(genericStartRes.status, 500);
+  assert.equal(genericStartRes.json.ok, false);
+  assert.equal(genericStartRes.json.code, "EBACKENDSTART");
+  assert.match(genericStartRes.json.error, /Unexpected native bootstrap failure/);
+  assert.equal(genericStartRes.json.error.includes(token), false);
+  assert.notEqual(genericStartRes.json.error, "Internal server error");
+});

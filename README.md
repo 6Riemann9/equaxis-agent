@@ -82,7 +82,7 @@ Enforced by the TypeScript AST dependency gate in `scripts/check-arch-deps.mjs`:
 | `#memory` | `packages/memory/*` | Depends **only on `#protocol/*`**. Pure Node.js ESM 4-layer Markdown stack (`store`, `retriever`, `dreamer`, `wiki-graph`, `transcripts`, `scanner`, `secrets`, `paths`). |
 | `#observability` | `packages/observability/*` | Depends **only on `#protocol/*`**. `TelemetryHub` event/span bus, rotating JSONL store, `redactWithStats`, GenAI OTLP/HTTP exporter, `DoctorRegistry`, and diagnostic bundle builder. |
 
-#### 3 Runtime Profiles (`src/runtime-profiles.mjs` · `.pi/equaxis.json`)
+#### 3 Runtime Profiles (`src/runtime-profiles.mjs` · `.equaxis/equaxis.json`)
 
 Override per launch with `--profile <name>` or `EQUAXIS_PROFILE=<name>`:
 
@@ -107,7 +107,7 @@ Requires **Node.js >= 22.19.0** (`package.json#engines`).
 # Install globally from npm
 npm install -g equaxis-agent
 
-# Configure a provider credential (or run `/login` inside TUI — shared via ~/.pi/agent/auth.json)
+# Configure a provider credential (or run `/login` inside TUI — shared via ~/.equaxis/agent/auth.json)
 $env:OPENAI_API_KEY = "<your-key>"      # See docs/PROVIDER.md for DeepSeek, Anthropic, Google, models.json
 
 # Launch governed interactive runtime
@@ -115,7 +115,7 @@ equaxis --approve   # approve high-risk actions for this run
 ```
 
 > [!TIP]
-> **Credential & Agent Directory Alignment (v1.5.0)**: CLI and Equaxis Desktop share the same agent home — `$PI_CODING_AGENT_DIR` when set, otherwise `~/.pi/agent/` (`auth.json`, `models.json`, `settings.json`), with optional per-project overrides in `.pi/auth.json`.
+> **Credential & Agent Directory Alignment (v1.5.0)**: CLI and Equaxis Desktop share the same agent home — `$EQUAXIS_AGENT_DIR` / `$PI_CODING_AGENT_DIR` when set, otherwise `~/.equaxis/agent/` (`auth.json`, `models.json`, `settings.json`, auto-migrating legacy `~/.pi/agent/`), with optional per-project overrides in `.equaxis/auth.json` (legacy `.pi/auth.json` fallback).
 
 ### 2. From Source + Desktop Workbench + Self-Hosted Hub
 
@@ -187,7 +187,7 @@ docker compose -f deploy/docker-compose.yml up -d --build   # Or run via hardene
 <summary><strong>2. Multi-Agent Swarm, Companion (M0–M20+) &amp; Isolated Subagents</strong></summary>
 
 - **Equaxis Swarm (`.pi/extensions/swarm.ts` + `src/swarm/`)**: Coordinator-driven message board (`swarm`, `post_message`, `read_board`, `swarm_wait`) supporting single workers, homogeneous `n`-copy pools (`1..8`), sliced `tasks`, conversation history `fork` (`coordinator` or member), in-place hot model switching (`swarmSwitchModel`), isolated `git worktree` execution with conflict-prechecked `diff`/`merge` (`merge` / `rebase` / `squash`), and USD budget brakes. Desktop renders a live hive topology (`SwarmOverviewPane`, `SwarmHiveGraph`, `SwarmWorktreeDrawer`).
-- **Companion (`scripts/companion.mjs` · `docs/COMPANION.md`)**: Long-lived AI teammates with isolated workspaces (`.pi/companion/workspaces/<name>/`) and private `HOME`, `DELEGATE` (including CJK bigram auto-routing & depth cap 3), `MESSAGE`, `HIRE` (`MAX_TEAMMATES = 8`), `patch`/`revert` conflict guards (`409`), mobile approval bridge, SSE event streams, and zero-build PWA.
+- **Companion (`scripts/companion.mjs` · `docs/COMPANION.md`)**: Long-lived AI teammates with isolated workspaces (`~/.equaxis/projects/<slug>-<hash>/companion/workspaces/<name>/`) and private `HOME`, `DELEGATE` (including CJK bigram auto-routing & depth cap 3), `MESSAGE`, `HIRE` (`MAX_TEAMMATES = 8`), `patch`/`revert` conflict guards (`409`), mobile approval bridge, SSE event streams, and zero-build PWA.
 - **DAG Subagents (`.pi/extensions/subagent-engine.ts`)**: Isolated child-process scheduling with per-model concurrency buckets, environment scrubbing, evidence validation, and no-replay retries.
 
 </details>

@@ -11,3 +11,4 @@ export * from "./approval-events.mjs";
 export * from "./workspace-events.mjs";
 export * from "./pr-core.mjs";
 export * from "./ssh-core.mjs";
+export * from "./equaxis-paths.mjs";

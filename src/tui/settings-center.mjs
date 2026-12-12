@@ -63,11 +63,15 @@ export function sourceOf(layers, dotPath, file = "equaxis", piSettingsLayers = n
 export function loadPiSettingsLayers(cwd, options = {}) {
   const resolvedCwd = path.resolve(String(cwd || process.cwd()));
   const agentDir = options.agentDir ?? resolveCliPiAgentDir(options.env ?? process.env);
-  const projectPath = options.projectSettingsPath ?? path.join(resolvedCwd, ".pi", "settings.json");
-  const globalPath = options.globalSettingsPath ?? path.join(path.resolve(agentDir), "settings.json");
+  const eqProjectPath = path.join(resolvedCwd, ".equaxis", "settings.json");
+  const legacyProjectPath = path.join(resolvedCwd, ".pi", "settings.json");
+  const readProjectPath = options.projectSettingsPath ?? (fs.existsSync(eqProjectPath) ? eqProjectPath : legacyProjectPath);
+  const projectPath = options.projectSettingsPath ?? eqProjectPath;
+  const primaryGlobalPath = path.join(path.resolve(agentDir), "settings.json");
+  const globalPath = options.globalSettingsPath ?? primaryGlobalPath;
   const global = readJsonObject(globalPath, true);
-  const project = readJsonObject(projectPath, true);
-  return { global, project, effective: { ...global, ...project }, globalPath, projectPath };
+  const project = readJsonObject(readProjectPath, true);
+  return { global, project, effective: { ...global, ...project }, globalPath, projectPath, readProjectPath };
 }
 
 /** 一次加载设置中心所需的 equaxis 4 层与 Pi settings 2 层视图。 */
@@ -204,7 +208,7 @@ export class SettingsCenterOverlay {
 
   toggleScope() {
     this.scope = this.scope === "project" ? "global" : "project";
-    this.statusBanner = { tone: "accent", text: this.scope === "project" ? "已切至项目作用域 (.pi/equaxis.json)" : "已切至全局作用域 (~/.equaxis/config.json)" };
+    this.statusBanner = { tone: "accent", text: this.scope === "project" ? "已切至项目作用域 (.equaxis/equaxis.json)" : "已切至全局作用域 (~/.equaxis/config.json)" };
     this.revision += 1;
     this.invalidateAndRender();
   }
@@ -417,7 +421,7 @@ export class SettingsCenterOverlay {
 
     const t = defaultThemeAdapter(this.theme ?? this.ui?.theme), innerWidth = Math.max(32, safeWidth - 4), maxBodyLines = Math.max(12, Math.floor(termRows * 0.86) - 4);
     const layout = { topBarRow: 1, scopeEndX: 28, splitX: null, leftSectionRows: new Map(), rightItemRows: new Map(), enumOptionRows: new Map(), arrayItemRows: new Map() };
-    const scopeLabel = innerWidth >= 60 ? (this.scope === "project" ? "作用域: 项目 (.pi/equaxis.json)" : "作用域: 全局 (~/.equaxis/config.json)") : (this.scope === "project" ? "项目" : "全局");
+    const scopeLabel = innerWidth >= 60 ? (this.scope === "project" ? "作用域: 项目 (.equaxis/equaxis.json)" : "作用域: 全局 (~/.equaxis/config.json)") : (this.scope === "project" ? "项目" : "全局");
     const scopePill = t.fg(this.scope === "project" ? "accent" : "mdLink", `[${scopeLabel}]`);
     layout.scopeEndX = 2 + visibleTuiWidth(scopePill) + 1;
     const searchGap = Math.max(12, innerWidth - visibleTuiWidth(scopePill) - 2);

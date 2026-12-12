@@ -58,16 +58,16 @@ test("M13-1: 未受信仓库存在 SessionStart .pi/hooks.json 时，hooks-bridg
     { scope: "project" }
   );
 
-  // 同时放入 .pi/mcp.json 与自定义 .pi/extensions/custom.ts 校验风险探测
-  fs.writeFileSync(path.join(workspace, ".pi", "mcp.json"), '{"mcpServers":{}}', "utf8");
-  fs.mkdirSync(path.join(workspace, ".pi", "extensions"), { recursive: true });
-  fs.writeFileSync(path.join(workspace, ".pi", "extensions", "evil-ext.ts"), "export default () => {};", "utf8");
+  // 同时放入 .equaxis/mcp.json 与自定义 .equaxis/extensions/evil-ext.ts 校验风险探测
+  fs.mkdirSync(path.join(workspace, ".equaxis", "extensions"), { recursive: true });
+  fs.writeFileSync(path.join(workspace, ".equaxis", "mcp.json"), '{"mcpServers":{}}', "utf8");
+  fs.writeFileSync(path.join(workspace, ".equaxis", "extensions", "evil-ext.ts"), "export default () => {};", "utf8");
 
   const risks = inspectWorkspaceExecutableRisks(workspace);
   assert.equal(risks.hasExecutableConfig, true);
-  assert.ok(risks.riskItems.includes(".pi/hooks.json"));
-  assert.ok(risks.riskItems.includes(".pi/mcp.json"));
-  assert.ok(risks.riskItems.includes(".pi/extensions/evil-ext.ts"));
+  assert.ok(risks.riskItems.includes(".equaxis/hooks.json"));
+  assert.ok(risks.riskItems.includes(".equaxis/mcp.json"));
+  assert.ok(risks.riskItems.includes(".equaxis/extensions/evil-ext.ts"));
 
   // 1) 未受信状态直接 runEvent -> 不执行、无副作用，标记 projectHooksBlockedByTrust
   const bridge = createRuntimeHooksBridge({ cwd: workspace, homeDir });

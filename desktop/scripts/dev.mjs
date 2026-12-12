@@ -8,6 +8,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
 const port = Number(process.env.EQUAXIS_DESKTOP_PORT || 30142);
 const viteUrl = "http://127.0.0.1:5173";
+const DEV_SUPERVISOR_RESTART_EXIT_CODE = 75;
 const webOnly = process.argv.includes("--web");
 const noWatch = process.argv.includes("--no-watch");
 
@@ -73,7 +74,7 @@ async function waitForHttp(url, timeoutMs = 30_000, shouldAbort = () => false) {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
-async function startRuntimeProcs() {
+async function startRuntimeProcs({ isInitialLaunch = false } = {}) {
   if (shuttingDown) return;
 
   const bridge = spawn(
@@ -108,20 +109,23 @@ async function startRuntimeProcs() {
     return;
   }
 
-  const brandedWinExe = await ensureBrandedWindowsDevElectron({ desktopRoot });
+  const brandedWinExe = await ensureBrandedWindowsDevElectron({
+    desktopRoot,
+    refreshShellCache: isInitialLaunch
+  });
   const electronCli = path.join(desktopRoot, "node_modules", "electron", "cli.js");
   const mainEntry = path.join(desktopRoot, "dist", "main", "index.mjs");
   const electronChild = brandedWinExe
     ? spawn(brandedWinExe, [mainEntry], {
         cwd: desktopRoot,
-        env: { ...process.env, EQUAXIS_DEV_URL: viteUrl },
+        env: { ...process.env, EQUAXIS_DEV_URL: viteUrl, EQUAXIS_DEV_SUPERVISOR: "1" },
         stdio: "inherit",
         windowsHide: false,
         detached: process.platform !== "win32"
       })
     : spawn(process.execPath, [electronCli, mainEntry], {
         cwd: desktopRoot,
-        env: { ...process.env, EQUAXIS_DEV_URL: viteUrl },
+        env: { ...process.env, EQUAXIS_DEV_URL: viteUrl, EQUAXIS_DEV_SUPERVISOR: "1" },
         stdio: "inherit",
         detached: process.platform !== "win32"
       });
@@ -129,6 +133,11 @@ async function startRuntimeProcs() {
   electronChild.once("exit", (code) => {
     if (electronProc === electronChild) electronProc = null;
     if (!shuttingDown && !restartingMain) {
+      if (code === DEV_SUPERVISOR_RESTART_EXIT_CODE) {
+        console.log("[dev] 收到桌面端主动重启请求，保留 Vite 并重启主进程...");
+        void restartRuntimeProcs();
+        return;
+      }
       void shutdown(code ?? 0);
     }
   });
@@ -150,7 +159,7 @@ async function restartRuntimeProcs() {
     await Promise.allSettled([killChildTree(prevElectron), killChildTree(prevBridge)]);
     await new Promise((r) => setTimeout(r, 200));
     if (!shuttingDown) {
-      await startRuntimeProcs();
+      await startRuntimeProcs({ isInitialLaunch: false });
     }
   } catch (err) {
     console.error("[dev] 热重启失败，保留监听等待下次修改：", err);
@@ -187,7 +196,7 @@ async function main() {
   });
 
   await waitForHttp(viteUrl, 30_000, () => shuttingDown || !viteProc);
-  await startRuntimeProcs();
+  await startRuntimeProcs({ isInitialLaunch: true });
   if (!noWatch) {
     console.log("[dev] 热更新已就绪：渲染层修改即时 HMR，主进程/Preload 修改自动重启。");
   }

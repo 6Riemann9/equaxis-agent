@@ -13,7 +13,9 @@ import {
   type BackgroundTasksSnapshot,
   type BrandThemeId,
   type DesktopAppAction,
-  type DesktopSettings
+  type DesktopSettings,
+  type SystemReloadMode,
+  type SystemReloadResult
 } from "../shared/protocol.js";
 import { DESKTOP_RPC_METHODS } from "../shared/rpc/registry.js";
 import { createAppIcon, createTrayIcon, resolveAppIconFilePath, resolveNotificationIconPath } from "./app-icons.js";
@@ -32,14 +34,25 @@ import {
   resolveIsTrulyPackaged,
   resolveMainWindowEntryUrl
 } from "./security-hardening.js";
-import { registerWindowsAppUserModelMetadata, resolveWindowsRelaunchCommand } from "./windows-aumid.js";
+import {
+  registerWindowsAppUserModelMetadata,
+  resolveWindowsAppUserModelId,
+  resolveWindowsRelaunchCommand
+} from "./windows-aumid.js";
 import { DesktopRuntime, type DesktopRuntimeOptions } from "./desktop-runtime.js";
-import { defaultEquaxisHomeDir, readDesktopSettings } from "./desktop-settings.js";
-import { resolveDesktopRoot } from "./paths.js";
+import { defaultEquaxisHomeDir, readDesktopSettings, resolvePiAgentDir } from "./desktop-settings.js";
+import { importRepoModule, resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
 import { defaultStartupTracer, installStartupWarningFilter, markStartupStage } from "./startup-trace.js";
 import { createDesktopTrayMenuHandlers, createTrayRefreshController, refreshTrayPresentation } from "./tray-controller.js";
 import { deepLinkToAppAction, deepLinkToEventPayload, extractDeepLinkFromArgv, parseEquaxisDeepLink } from "./deep-link.js";
-import { runWithTimeout } from "./window-shell-helpers.js";
+import {
+  buildAppRelaunchOptions,
+  computeMainArtifactsSignature,
+  decideSystemReloadAction,
+  DEV_SUPERVISOR_RESTART_EXIT_CODE,
+  resolveRelaunchStrategy,
+  runWithTimeout
+} from "./window-shell-helpers.js";
 import type { ScreenLike } from "./window-bounds.js";
 import {
   extractAgentEventScope,
@@ -200,6 +213,7 @@ function registerEquaxisProtocol(rendererDistDir: string): void {
     };
     if (ext === ".html") {
       headers["Content-Security-Policy"] = DESKTOP_CSP;
+      headers["Cache-Control"] = "no-store";
     }
     return new Response(fs.readFileSync(targetFile), {
       status: 200,
@@ -210,7 +224,15 @@ function registerEquaxisProtocol(rendererDistDir: string): void {
 
 export type IpcWindowProvider = WindowManager | (() => BrowserWindow | null);
 
-export function registerIpcHandlers(runtime: DesktopRuntime, windowProvider: IpcWindowProvider): void {
+export interface RegisterIpcHandlersOptions {
+  onReload?: (params?: { mode?: SystemReloadMode }) => Promise<SystemReloadResult>;
+}
+
+export function registerIpcHandlers(
+  runtime: DesktopRuntime,
+  windowProvider: IpcWindowProvider,
+  options?: RegisterIpcHandlersOptions
+): void {
   const isPackaged = isTrulyPackagedApp();
   const windowManager = typeof windowProvider === "function" ? null : windowProvider;
   const getMainWindow = typeof windowProvider === "function" ? windowProvider : () => windowProvider.getPrimaryWindow();
@@ -286,6 +308,21 @@ export function registerIpcHandlers(runtime: DesktopRuntime, windowProvider: Ipc
     const win = resolveSenderWindow(event);
     if (win && !win.isDestroyed?.() && !win.isFocused?.()) win.flashFrame?.(true);
   });
+  handleTrusted("equaxis:systemReload", async (event, params?: { mode?: SystemReloadMode }) => {
+    const rawMode = params?.mode;
+    const mode: SystemReloadMode =
+      rawMode === "renderer" || rawMode === "relaunch" || rawMode === "smart" ? rawMode : "smart";
+    if (options?.onReload) {
+      return await options.onReload({ mode });
+    }
+    const targetWindows = windowManager
+      ? windowManager.getManagedWindows()
+      : [resolveSenderWindow(event)].filter((w): w is BrowserWindow => Boolean(w));
+    for (const win of targetWindows) {
+      if (!win.isDestroyed?.()) win.webContents?.reloadIgnoringCache?.();
+    }
+    return { action: "reloaded" } as SystemReloadResult;
+  });
   handleTrusted("equaxis:registerMcpSandboxDoc", (_event, html: string) => registerMcpSandboxDoc(html));
 }
 
@@ -331,7 +368,7 @@ function resolveE2eIsolationConfig(): E2eIsolationConfig {
   if (rawHome) {
     const e2eHomeDir = path.resolve(rawHome);
     const equaxisDir = path.join(e2eHomeDir, ".equaxis");
-    const piAgentDir = path.join(e2eHomeDir, ".pi", "agent");
+    const piAgentDir = path.join(equaxisDir, "agent");
     userDataDir = path.join(e2eHomeDir, "electron-user-data");
     fs.mkdirSync(equaxisDir, { recursive: true });
     fs.mkdirSync(piAgentDir, { recursive: true });
@@ -693,9 +730,23 @@ export async function bootstrapElectronApp(): Promise<void> {
   installStartupWarningFilter({ tracer: defaultStartupTracer });
   markStartupStage("processStart");
   const e2eConfig = resolveE2eIsolationConfig();
+  if (!process.env.PI_CODING_AGENT_DIR?.trim()) {
+    process.env.PI_CODING_AGENT_DIR = resolvePiAgentDir(e2eConfig.runtimeOptions.piAgentHomeDir);
+  }
+  try {
+    const pathsMod = await importRepoModule<{
+      migrateLegacyPiAgentDirIfNeeded?: (opts?: { homeDir?: string; env?: NodeJS.ProcessEnv }) => unknown;
+    }>("packages/protocol/equaxis-paths.mjs", e2eConfig.runtimeOptions.repoRoot ?? resolveRepoRoot());
+    pathsMod.migrateLegacyPiAgentDirIfNeeded?.({
+      homeDir: e2eConfig.runtimeOptions.piAgentHomeDir,
+      env: process.env
+    });
+  } catch (err) {
+    console.warn(`[Equaxis Main] agentDir migration skipped: ${sanitizeProcessErrorText(err, 220)}`);
+  }
   const isE2e = Boolean(e2eConfig.userDataDir);
   const isPackaged = isTrulyPackagedApp();
-  const winAppUserModelId = isPackaged ? "dev.equaxis.desktop" : "dev.equaxis.desktop.live";
+  const winAppUserModelId = resolveWindowsAppUserModelId({ isPackaged, execPath: process.execPath });
   if (process.platform === "win32") app.setAppUserModelId(winAppUserModelId);
   if (!isE2e && !app.requestSingleInstanceLock()) { app.quit(); return; }
   if (e2eConfig.userDataDir) app.setPath("userData", e2eConfig.userDataDir);
@@ -713,6 +764,7 @@ export async function bootstrapElectronApp(): Promise<void> {
   }
 
   const desktopRoot = resolveDesktopRoot(import.meta.url);
+  const bootMainSignature = isPackaged ? "" : computeMainArtifactsSignature(desktopRoot);
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const preloadPath = path.resolve(currentDir, "../preload/index.cjs");
   const rendererDistDir = path.join(desktopRoot, "dist", "renderer");
@@ -735,10 +787,58 @@ export async function bootstrapElectronApp(): Promise<void> {
   let unsubPtyExit = () => {};
   let unsubAgent = () => {};
   let unsubPreview = () => {};
-  const quitLifecycle = createQuitLifecycleState({ onQuitApp: () => app.quit(), onExitApp: (code) => app.exit(code), cleanup: () => cleanup() });
+  let pendingRelaunchOptions: { execPath: string; args: string[] } | null = null;
+  let pendingExitCodeOverride: number | null = null;
+  const quitLifecycle = createQuitLifecycleState({
+    onQuitApp: () => app.quit(),
+    onExitApp: (code) => {
+      const finalCode = pendingExitCodeOverride ?? code;
+      const shouldSupervisorExit = pendingExitCodeOverride === DEV_SUPERVISOR_RESTART_EXIT_CODE;
+      pendingExitCodeOverride = null;
+      if (shouldSupervisorExit) {
+        pendingRelaunchOptions = null;
+        try {
+          app.releaseSingleInstanceLock?.();
+        } catch (err) {
+          console.warn(
+            `[Equaxis Main] releaseSingleInstanceLock failed: ${sanitizeProcessErrorText(err, 220)}`
+          );
+        }
+      } else if (pendingRelaunchOptions) {
+        const relaunchOpts = pendingRelaunchOptions;
+        pendingRelaunchOptions = null;
+        try {
+          // 自重启前清除开发服务器环境变量，防止失效的 dev server 地址透传给新进程导致连接拒绝黑屏
+          delete process.env.EQUAXIS_DEV_URL;
+          delete process.env.VITE_DEV_SERVER_URL;
+          app.releaseSingleInstanceLock?.();
+          app.relaunch?.(relaunchOpts);
+        } catch (err) {
+          console.warn(`[Equaxis Main] app.relaunch failed: ${sanitizeProcessErrorText(err, 220)}`);
+        }
+      }
+      app.exit(finalCode);
+    },
+    cleanup: () => cleanup()
+  });
 
   const icoFilePath = resolveAppIconFilePath(currentDir);
   const appIcon = createAppIcon(currentDir);
+  /** 在窗口创建与 ready-to-show 阶段同步窗口图标及 Windows 任务栏身份，防止自定义标题栏首帧重绘丢图标 */
+  const syncWindowsWindowIdentity = (win: BrowserWindow): void => {
+    if (win.isDestroyed?.()) return;
+    if (!appIcon.isEmpty()) win.setIcon?.(appIcon);
+    if (process.platform === "win32" && !isE2e) {
+      win.setAppDetails?.(buildWindowsAppDetailsOptions({
+        appId: winAppUserModelId,
+        icoFilePath,
+        execPath: process.execPath,
+        envCommand: process.env.EQUAXIS_RELAUNCH_COMMAND,
+        isPackaged,
+        mainEntryPath: path.resolve(currentDir, "index.mjs")
+      }));
+    }
+  };
   const getUserDataDir = (): string | null => {
     try {
       return app.getPath("userData");
@@ -768,7 +868,10 @@ export async function bootstrapElectronApp(): Promise<void> {
       };
     },
     createBrowserWindow: (opts) => new BrowserWindow(opts),
-    getEntryTarget: () => ({ entryUrl: resolveMainWindowEntryUrl({ isPackaged, env: process.env, appScheme: APP_SCHEME }) }),
+    getEntryTarget: () => ({
+      entryUrl: resolveMainWindowEntryUrl({ isPackaged, env: process.env, appScheme: APP_SCHEME }),
+      fallbackEntryUrl: `${APP_SCHEME}://app/index.html`
+    }),
     configureWebContents: (win) => {
       win.webContents.setWindowOpenHandler(
         createRateLimitedWindowOpenHandler({
@@ -782,13 +885,10 @@ export async function bootstrapElectronApp(): Promise<void> {
           Menu.buildFromTemplate(template as unknown as Electron.MenuItemConstructorOptions[]),
         getLocale: () => currentSettings.appearance.locale
       });
-      if (!appIcon.isEmpty()) win.setIcon?.(appIcon);
-      if (process.platform === "win32" && !isE2e) {
-        win.setAppDetails?.(buildWindowsAppDetailsOptions({
-          appId: winAppUserModelId, icoFilePath, execPath: process.execPath,
-          envCommand: process.env.EQUAXIS_RELAUNCH_COMMAND, isPackaged, mainEntryPath: path.resolve(currentDir, "index.mjs")
-        }));
-      }
+      syncWindowsWindowIdentity(win);
+      win.once?.("ready-to-show", () => {
+        syncWindowsWindowIdentity(win);
+      });
     },
     buildContextMenu: (template) =>
       Menu.buildFromTemplate(template as unknown as Electron.MenuItemConstructorOptions[]),
@@ -1122,7 +1222,46 @@ export async function bootstrapElectronApp(): Promise<void> {
     windowManager.emitToRenderer("equaxis:event:preview.event", ev, extractPreviewEventScope(ev))
   );
 
-  registerIpcHandlers(activeRuntime, windowManager);
+  registerIpcHandlers(activeRuntime, windowManager, {
+    onReload: async (params) => {
+      const currentSignature = isPackaged ? "" : computeMainArtifactsSignature(desktopRoot);
+      const action = decideSystemReloadAction({
+        mode: params?.mode,
+        isPackaged,
+        bootSignature: bootMainSignature,
+        currentSignature
+      });
+      if (action === "relaunch") {
+        const strategy = resolveRelaunchStrategy(process.env);
+        if (strategy === "supervisor-exit") {
+          pendingExitCodeOverride = DEV_SUPERVISOR_RESTART_EXIT_CODE;
+          pendingRelaunchOptions = null;
+        } else {
+          pendingExitCodeOverride = null;
+          pendingRelaunchOptions = buildAppRelaunchOptions({
+            execPath: process.execPath,
+            argv: process.argv
+          });
+        }
+        const timer = setTimeout(() => {
+          quitLifecycle.onTrayQuit();
+        }, 40);
+        timer.unref?.();
+        return { action: "relaunching" };
+      }
+      try {
+        await session?.defaultSession?.clearCache?.();
+      } catch {
+        // catch-ok: 清理缓存非关键路径，后续仍执行 reloadIgnoringCache 强制重新加载资源
+      }
+      for (const win of windowManager.getManagedWindows()) {
+        if (!win.isDestroyed?.()) {
+          win.webContents?.reloadIgnoringCache?.();
+        }
+      }
+      return { action: "reloaded" };
+    }
+  });
   applySystemSettings(await activeRuntime.settingsGet());
   markStartupStage("runtimeInit");
 

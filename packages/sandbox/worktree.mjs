@@ -2,7 +2,11 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { assertPathInside } from "./workspace-guard.mjs";
+import { ensureGitInfoExcludeRules, resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
+
+const OWN_PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 const MAX_DIFF_PATCH_CHARS = 256 * 1024;
 
@@ -65,12 +69,10 @@ export function validateGitBranchName(rawBranch) {
 }
 
 export function worktreePath(projectRoot, id) {
+  const safeId = String(id).replace(/[^A-Za-z0-9_.-]/g, "_");
   return path.join(
-    path.resolve(projectRoot),
-    ".pi",
-    "runtime",
-    "worktrees",
-    String(id).replace(/[^A-Za-z0-9_.-]/g, "_")
+    resolveProjectRuntimeDir(projectRoot, { defaultSubdir: "worktrees" }),
+    safeId
   );
 }
 
@@ -212,6 +214,7 @@ export async function createWorktree(projectRoot, id, options = {}) {
   if (options.includeSync) {
     syncWorktreeIncludes(projectRoot, target);
   }
+  ensureGitInfoExcludeRules(target, { ownPackageRoot: options.ownPackageRoot ?? OWN_PACKAGE_ROOT });
   return target;
 }
 

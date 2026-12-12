@@ -16,6 +16,7 @@ export interface WindowScopeTarget {
 
 export interface WindowEntryTarget {
   entryUrl?: string;
+  fallbackEntryUrl?: string;
   htmlFilePath?: string;
 }
 

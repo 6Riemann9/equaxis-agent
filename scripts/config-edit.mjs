@@ -38,7 +38,9 @@ function writeLayerFile(filePath, layer) {
 
 function view(cwd) {
   const layers = loadEquaxisConfigLayers(cwd);
-  const settingsPath = path.join(cwd, ".pi", "settings.json");
+  const eqSettings = path.join(cwd, ".equaxis", "settings.json");
+  const legacySettings = path.join(cwd, ".pi", "settings.json");
+  const settingsPath = fs.existsSync(eqSettings) ? eqSettings : legacySettings;
   let piSettings = {};
   try {
     piSettings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));

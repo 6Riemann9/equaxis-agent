@@ -214,9 +214,9 @@ export function validateExtensionManifest(manifest, options = {}) {
   const piVersion = options.piVersion;
   if (piVersion !== undefined) {
     if (!parseVersion(piVersion)) {
-      errors.push(issue("error", `invalid installed Pi version: ${String(piVersion)}`));
+      errors.push(issue("error", `invalid installed Runtime version: ${String(piVersion)}`));
     } else if (!satisfiesVersion(piVersion, normalized.piRange ?? "*")) {
-      errors.push(issue("error", `installed Pi ${piVersion} does not satisfy ${normalized.piRange}`));
+      errors.push(issue("error", `installed Runtime ${piVersion} does not satisfy ${normalized.piRange}`));
     }
     for (const contract of contracts) {
       if (contract.piRange && !satisfiesVersion(piVersion, contract.piRange)) {
@@ -268,7 +268,7 @@ export function checkExtensionContracts(options = {}) {
   const report = validateExtensionManifest(manifest, { projectRoot, piVersion });
   if (!piVersion) {
     report.ok = false;
-    report.errors.push(issue("error", "installed Pi version could not be read; run npm install"));
+    report.errors.push(issue("error", "installed Runtime version could not be read; run npm install"));
   }
   return report;
 }
@@ -495,7 +495,7 @@ export function inspectLoadedExtensions(loaded, manifestReport) {
 }
 
 export function formatExtensionContractReport(report, options = {}) {
-  const lines = [`Pi: ${report.piVersion ?? "not installed"}`];
+  const lines = [`Runtime: ${report.piVersion ?? "not installed"}`];
   for (const item of report.errors ?? []) lines.push(`FAIL  ${item.message}`);
   for (const item of report.warnings ?? []) lines.push(`WARN  ${item.message}`);
   if (options.showNotes) {

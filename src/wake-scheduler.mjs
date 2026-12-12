@@ -126,7 +126,7 @@ export async function runScheduledWake({ projectRoot, config = {}, goal, spawnIm
   const provider = String(autoWake.provider ?? "").trim();
   const model = String(autoWake.model ?? "").trim();
   if (!provider || !model) {
-    const error = "autoWake is enabled but goalState.autoWake.provider/model is not set — configure them in .pi/equaxis.json";
+    const error = "autoWake is enabled but goalState.autoWake.provider/model is not set — configure them in .equaxis/equaxis.json";
     log(`wake skipped: ${error}`);
     return { ...plan, started: false, args: null, error };
   }

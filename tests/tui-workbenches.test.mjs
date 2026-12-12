@@ -218,7 +218,7 @@ test("models-center：服务商 0o600 凭据原子写、全链路 Key 脱敏与�
 test("customize-center：Plugins fatal 锁定、Skills 扫描与防符号链接越界、连接器同构及 Hooks 开关", async (t) => {
   const sb = createSandbox(t);
 
-  // 1) Plugins: fatal 核心扩展禁止禁用，非 fatal 支持持久化到 .pi/equaxis.json 与全局
+  // 1) Plugins: fatal 核心扩展禁止禁用，非 fatal 支持持久化到 .equaxis/equaxis.json 与全局
   const pluginSnap = loadPluginsState(sb);
   const providerExt = pluginSnap.plugins.find((p) => p.id === "provider");
   const reliabilityExt = pluginSnap.plugins.find((p) => p.id === "reliability");
@@ -228,7 +228,7 @@ test("customize-center：Plugins fatal 锁定、Skills 扫描与防符号链接�
 
   const toggled = togglePluginState({ ...sb, pluginId: "browser", enabled: false, scope: "project" });
   assert.equal(toggled.enabled, false);
-  const projCfg = JSON.parse(fs.readFileSync(path.join(sb.cwd, ".pi", "equaxis.json"), "utf8"));
+  const projCfg = JSON.parse(fs.readFileSync(path.join(sb.cwd, ".equaxis", "equaxis.json"), "utf8"));
   assert.ok(projCfg.extensions.disabled.includes("browser"));
   const compPlugins = createCustomizeCenterComponent({ ctx: { cwd: sb.cwd, ui: {} }, pi: {}, tui: { requestRender() {} }, done() {}, options: sb });
   assert.match(compPlugins.render(92).join("\n"), /\[核心锁定\]/);

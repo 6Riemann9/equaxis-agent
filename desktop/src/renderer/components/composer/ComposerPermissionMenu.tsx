@@ -1,8 +1,19 @@
 import React, { useState } from "react";
-import { Check, Flame, Lock, Shield, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
-import { PERMISSION_MODES, type PermissionMode } from "@shared/protocol";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Flame,
+  Lock,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles
+} from "lucide-react";
+import { PERMISSION_MODES, type PermissionMode, type PermissionModeMeta } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { createTranslator, type Locale, selectByLocale, useT } from "../../lib/i18n";
+import { partitionDesktopPermissionModes } from "../../lib/permission-defaults";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ZenModeConfirmModal } from "../ZenModeConfirmModal";
 
@@ -65,106 +76,153 @@ export const ComposerPermissionMenu: React.FC<{
   const t = useT(locale);
   const sandboxed = Boolean(bootstrap?.sandboxed);
   const [zenConfirmOpen, setZenConfirmOpen] = useState(false);
+  const [advancedOverride, setAdvancedOverride] = useState<boolean | null>(null);
 
   if (!open && !zenConfirmOpen) return null;
+
+  const { primary, advanced, isCurrentAdvanced } = partitionDesktopPermissionModes({
+    modes: PERMISSION_MODES,
+    sandboxed,
+    currentMode: permissionMode
+  });
+  const advancedOpen = advancedOverride ?? isCurrentAdvanced;
+
+  const closeMenu = () => {
+    setAdvancedOverride(null);
+    onClose();
+  };
+
+  /** 渲染单个权限模式选项按钮 */
+  const renderModeOption = (meta: PermissionModeMeta) => {
+    const selected = meta.id === permissionMode;
+    const bypassBlocked = Boolean(meta.requiresSandbox && !sandboxed);
+    return (
+      <button
+        key={meta.id}
+        type="button"
+        disabled={bypassBlocked}
+        onClick={async () => {
+          if (meta.id === "zen" && permissionMode !== "zen") {
+            closeMenu();
+            if (onRequestZen) {
+              onRequestZen();
+            } else {
+              setZenConfirmOpen(true);
+            }
+            return;
+          }
+          await setPermissionMode(meta.id);
+          closeMenu();
+        }}
+        className={`flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+          bypassBlocked
+            ? "cursor-not-allowed border-transparent opacity-45"
+            : selected
+              ? "border-[var(--accent-primary)]/45 bg-[var(--bg-active)]"
+              : "border-transparent hover:bg-[var(--bg-hover)]"
+        }`}
+      >
+        <div className="mt-0.5 shrink-0">
+          <ModeIcon mode={meta.id} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+              {getPermissionLabel(meta.id, locale)}
+            </span>
+            <div className="flex items-center gap-1">
+              {meta.readOnly && (
+                <span className="rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-warn)]">
+                  {t("ccs.composer.readOnlyBadge")}
+                </span>
+              )}
+              {meta.id === "dontAsk" && (
+                <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-secondary)]">
+                  {t("ccs.composer.headlessDenyBadge")}
+                </span>
+              )}
+              {meta.requiresSandbox && (
+                <span className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-danger)]">
+                  {t("ccs.composer.sandboxOnlyBadge")}
+                </span>
+              )}
+              {meta.unrestricted && (
+                <span className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-danger)]">
+                  {t("ccs.composer.unrestrictedBadge")}
+                </span>
+              )}
+              {selected && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+            </div>
+          </div>
+          <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
+            {bypassBlocked
+              ? t("sandboxOnlyBypass")
+              : selectByLocale(locale, meta.descriptionZh, meta.description)}
+          </p>
+        </div>
+      </button>
+    );
+  };
 
   return (
     <>
       {open && (
         <div
           data-testid="composer-perm-menu"
-      className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
-      style={{ boxShadow: "var(--shadow-popover)" }}
-    >
-      <div className="mb-1.5 flex items-center justify-between px-2 py-1">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-          {t("permissionMode")}
-        </span>
-        <div className="flex items-center gap-1.5">
-          {formatShortcutForDisplay(settings.shortcuts.cyclePermissionMode) && (
-            <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
-              {formatShortcutForDisplay(settings.shortcuts.cyclePermissionMode)}
-            </kbd>
-          )}
-          <span
-            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-              sandboxed
-                ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-                : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
-            }`}
-          >
-            {sandboxed ? t("sandboxedBadge") : t("hostBadge")}
-          </span>
-        </div>
-      </div>
+          className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
+          style={{ boxShadow: "var(--shadow-popover)" }}
+        >
+          <div className="mb-1.5 flex items-center justify-between px-2 py-1">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              {t("permissionMode")}
+            </span>
+            <div className="flex items-center gap-1.5">
+              {formatShortcutForDisplay(settings.shortcuts.cyclePermissionMode) && (
+                <kbd className="rounded border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
+                  {formatShortcutForDisplay(settings.shortcuts.cyclePermissionMode)}
+                </kbd>
+              )}
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                  sandboxed
+                    ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                    : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+                }`}
+              >
+                {sandboxed ? t("sandboxedBadge") : t("hostBadge")}
+              </span>
+            </div>
+          </div>
 
-      <div className="space-y-1">
-        {PERMISSION_MODES.map((meta) => {
-          const selected = meta.id === permissionMode;
-          const bypassBlocked = Boolean(meta.requiresSandbox && !sandboxed);
-          return (
-            <button
-              key={meta.id}
-              type="button"
-              disabled={bypassBlocked}
-              onClick={async () => {
-                if (meta.id === "zen" && permissionMode !== "zen") {
-                  onClose();
-                  if (onRequestZen) {
-                    onRequestZen();
-                  } else {
-                    setZenConfirmOpen(true);
-                  }
-                  return;
-                }
-                await setPermissionMode(meta.id);
-                onClose();
-              }}
-              className={`flex w-full items-start gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                bypassBlocked
-                  ? "cursor-not-allowed border-transparent opacity-45"
-                  : selected
-                    ? "border-[var(--accent-primary)]/45 bg-[var(--bg-active)]"
-                    : "border-transparent hover:bg-[var(--bg-hover)]"
-              }`}
-            >
-              <div className="mt-0.5 shrink-0">
-                <ModeIcon mode={meta.id} />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[12px] font-semibold text-[var(--text-primary)]">
-                    {getPermissionLabel(meta.id, locale)}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {meta.readOnly && (
-                      <span className="rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-warn)]">
-                        {t("ccs.composer.readOnlyBadge")}
-                      </span>
-                    )}
-                    {meta.requiresSandbox && (
-                      <span className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-danger)]">
-                        {t("ccs.composer.sandboxOnlyBadge")}
-                      </span>
-                    )}
-                    {meta.unrestricted && (
-                      <span className="rounded bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--status-danger)]">
-                        {t("ccs.composer.unrestrictedBadge")}
-                      </span>
-                    )}
-                    {selected && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
-                  </div>
+          <div className="space-y-1">
+            {primary.map(renderModeOption)}
+          </div>
+
+          {advanced.length > 0 && (
+            <div className="mt-1.5 border-t border-[var(--border-subtle)] pt-1.5">
+              <button
+                type="button"
+                data-testid="composer-perm-advanced-toggle"
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOverride(!advancedOpen)}
+                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <span className="flex items-center gap-1.5">
+                  {advancedOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>{t("ccs.composer.advancedPermToggle", { count: advanced.length })}</span>
+                </span>
+              </button>
+              {advancedOpen && (
+                <div data-testid="composer-perm-advanced-list" className="mt-1 space-y-1">
+                  {advanced.map(renderModeOption)}
                 </div>
-                <p className="mt-0.5 text-[11px] leading-snug text-[var(--text-secondary)]">
-                  {bypassBlocked
-                    ? t("sandboxOnlyBypass")
-                    : selectByLocale(locale, meta.descriptionZh, meta.description)}
-                </p>
-              </div>
-            </button>
-          );
-        })}
-      </div>
+              )}
+            </div>
+          )}
         </div>
       )}
       <ZenModeConfirmModal

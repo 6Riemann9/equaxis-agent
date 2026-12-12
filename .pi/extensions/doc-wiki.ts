@@ -127,7 +127,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<WikiDetails>> {
       syncWorkspace(ctx);
       if (!config.enabled) {
-        return { content: [{ type: "text", text: "Wiki index is disabled (.pi/equaxis.json wiki.enabled)." }], details: { enabled: false, stats: null, builtAt: null, indexFile: null } };
+        return { content: [{ type: "text", text: "Wiki index is disabled (.equaxis/equaxis.json wiki.enabled)." }], details: { enabled: false, stats: null, builtAt: null, indexFile: null } };
       }
       const mod = await docWikiService.ensure();
       let index = loadIndex(mod);
@@ -165,7 +165,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<WikiDetails>> {
       syncWorkspace(ctx);
       if (!config.enabled) {
-        return { content: [{ type: "text", text: "Wiki index is disabled (.pi/equaxis.json wiki.enabled)." }], details: { enabled: false, stats: null, builtAt: null, indexFile: null } };
+        return { content: [{ type: "text", text: "Wiki index is disabled (.equaxis/equaxis.json wiki.enabled)." }], details: { enabled: false, stats: null, builtAt: null, indexFile: null } };
       }
       const mod = await docWikiService.ensure();
       let index = loadIndex(mod);
@@ -199,7 +199,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<WikiDetails>> {
       syncWorkspace(ctx);
       if (!config.enabled) {
-        return { content: [{ type: "text", text: "Wiki index is disabled (.pi/equaxis.json wiki.enabled)." }], details: { enabled: false, stats: null, builtAt: null, indexFile: null } };
+        return { content: [{ type: "text", text: "Wiki index is disabled (.equaxis/equaxis.json wiki.enabled)." }], details: { enabled: false, stats: null, builtAt: null, indexFile: null } };
       }
       const mod = await docWikiService.ensure();
       const index = params.paths?.length ? buildFromPaths(mod, params.paths) : ingestWorkspace(mod);
@@ -216,7 +216,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       syncWorkspace(ctx);
       if (!config.enabled) {
-        ctx.ui.notify("Wiki index is disabled (.pi/equaxis.json wiki.enabled)", "info");
+        ctx.ui.notify("Wiki index is disabled (.equaxis/equaxis.json wiki.enabled)", "info");
         return;
       }
       const mod = await docWikiService.ensure();

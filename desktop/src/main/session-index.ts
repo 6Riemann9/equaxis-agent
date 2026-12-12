@@ -5,7 +5,7 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import { atomicWriteJsonFile } from "./desktop-extras.js";
-import { defaultEquaxisHomeDir, resolvePiAgentDir } from "./settings/shared.js";
+import { defaultEquaxisHomeDir, resolveReadableSessionsDir } from "./settings/shared.js";
 import {
   DEFAULT_MAX_SEARCH_TEXT_LENGTH,
   SESSION_INDEX_SCHEMA_VERSION,
@@ -167,8 +167,7 @@ function resolveRealOrAbs(targetPath: string): string {
 }
 
 function resolvePiSessionsRoot(piAgentHomeDir?: string): string {
-  const agentDir = resolvePiAgentDir(piAgentHomeDir);
-  return resolveRealOrAbs(path.join(agentDir, "sessions"));
+  return resolveRealOrAbs(resolveReadableSessionsDir(piAgentHomeDir));
 }
 
 /**

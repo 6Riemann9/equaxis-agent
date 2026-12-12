@@ -3,8 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
-import path from "node:path";
-import { resolvePiAgentDir } from "./settings/shared.js";
+import { resolveReadableAgentFile } from "./settings/shared.js";
 
 export const VAULT_STORAGE_TAG = "equaxis-safe-storage";
 const VAULT_ENV_PLACEHOLDER_RE = /^\$\{(EQUAXIS_VAULT_KEY_[A-Z0-9_]+)\}$/;
@@ -78,7 +77,7 @@ export function vaultEnvVarNameForProvider(providerId: string): string {
 export function isVaultEncryptedProvider(providerId: string, authJsonPath?: string): boolean {
   const cleanId = String(providerId ?? "").trim();
   if (!cleanId) return false;
-  const resolvedPath = authJsonPath ?? path.join(resolvePiAgentDir(), "auth.json");
+  const resolvedPath = authJsonPath ?? resolveReadableAgentFile("auth.json");
   if (!resolvedPath || !fs.existsSync(resolvedPath)) return false;
   try {
     const parsed = JSON.parse(fs.readFileSync(resolvedPath, "utf8").replace(/^\uFEFF/, "")) as unknown;
@@ -185,7 +184,7 @@ export function buildDecryptedVaultEnv(
     return {};
   }
   const resolvedPath =
-    authJsonPath ?? path.join(resolvePiAgentDir(), "auth.json");
+    authJsonPath ?? resolveReadableAgentFile("auth.json");
   if (!resolvedPath || !fs.existsSync(resolvedPath)) {
     return {};
   }

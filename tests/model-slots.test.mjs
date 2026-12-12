@@ -178,9 +178,10 @@ test("applyModelSlot: set + unset round-trip writes the project layer and valida
   const layers = loadEquaxisConfigLayers(root);
 
   // Setting the correct pair replaces the previous one.
+  const projectConfigPath = path.join(root, ".equaxis", "equaxis.json");
   const set = applyModelSlot({ slotId: "dream", provider: "magpie", model: "deepworks/DeepSeek-V4-Flash", cwd: root, layers, homeDir: home });
-  assert.equal(path.resolve(set.file), path.join(root, ".pi", "equaxis.json"));
-  const after = JSON.parse(fs.readFileSync(path.join(root, ".pi", "equaxis.json"), "utf8"));
+  assert.equal(path.resolve(set.file), projectConfigPath);
+  const after = JSON.parse(fs.readFileSync(projectConfigPath, "utf8"));
   assert.equal(after.memory.dream.provider, "magpie");
   assert.equal(after.memory.dream.model, "deepworks/DeepSeek-V4-Flash");
 
@@ -189,12 +190,12 @@ test("applyModelSlot: set + unset round-trip writes the project layer and valida
     () => applyModelSlot({ slotId: "dream", provider: "magpie", model: "nope", cwd: root, layers, homeDir: home }),
     /no model "nope"/
   );
-  const unchanged = JSON.parse(fs.readFileSync(path.join(root, ".pi", "equaxis.json"), "utf8"));
+  const unchanged = JSON.parse(fs.readFileSync(projectConfigPath, "utf8"));
   assert.equal(unchanged.memory.dream.model, "deepworks/DeepSeek-V4-Flash");
 
   // Unset clears both keys (falls back to the session model at use time).
   applyModelSlot({ slotId: "dream", clear: true, cwd: root, layers, homeDir: home });
-  const cleared = JSON.parse(fs.readFileSync(path.join(root, ".pi", "equaxis.json"), "utf8"));
+  const cleared = JSON.parse(fs.readFileSync(projectConfigPath, "utf8"));
   assert.equal(cleared.memory.dream.provider, undefined);
   assert.equal(cleared.memory.dream.model, undefined);
 
@@ -212,7 +213,7 @@ test("applyModelSlot: set + unset round-trip writes the project layer and valida
       layers: freshLayers,
       homeDir: home
     });
-    const saved = JSON.parse(fs.readFileSync(path.join(root, ".pi", "equaxis.json"), "utf8"));
+    const saved = JSON.parse(fs.readFileSync(projectConfigPath, "utf8"));
     assert.equal(saved[section][sub].provider, "magpie");
     assert.equal(saved[section][sub].model, "deepworks/Kimi-K3");
 
@@ -223,7 +224,7 @@ test("applyModelSlot: set + unset round-trip writes the project layer and valida
     assert.equal(slotRow?.resolved, "magpie/deepworks/Kimi-K3");
 
     applyModelSlot({ slotId, clear: true, cwd: root, layers: loaded, homeDir: home });
-    const afterClear = JSON.parse(fs.readFileSync(path.join(root, ".pi", "equaxis.json"), "utf8"));
+    const afterClear = JSON.parse(fs.readFileSync(projectConfigPath, "utf8"));
     assert.equal(afterClear[section][sub].provider, undefined);
     assert.equal(afterClear[section][sub].model, undefined);
   }
@@ -238,8 +239,9 @@ test("applyModelSlot: main 默认写入用户级 settings.json（不污染项目
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  // 预置仅含 defaultThinkingLevel 的项目 .pi/settings.json，验证默认 user 作用域绝不改写它
-  const projectSettingsPath = path.join(root, ".pi", "settings.json");
+  // 预置仅含 defaultThinkingLevel 的项目 .equaxis/settings.json，验证默认 user 作用域绝不改写它
+  const projectSettingsPath = path.join(root, ".equaxis", "settings.json");
+  fs.mkdirSync(path.dirname(projectSettingsPath), { recursive: true });
   fs.writeFileSync(projectSettingsPath, JSON.stringify({ defaultThinkingLevel: "off" }, null, 2), "utf8");
 
   const userRes = applyModelSlot({
@@ -252,7 +254,7 @@ test("applyModelSlot: main 默认写入用户级 settings.json（不污染项目
     env: {}
   });
   assert.equal(userRes.scope, "user");
-  const userSettingsPath = path.join(home, ".pi", "agent", "settings.json");
+  const userSettingsPath = path.join(home, ".equaxis", "agent", "settings.json");
   assert.equal(path.resolve(userRes.file), path.resolve(userSettingsPath));
   const userSettings = JSON.parse(fs.readFileSync(userSettingsPath, "utf8"));
   assert.equal(userSettings.defaultProvider, "magpie");
@@ -331,10 +333,10 @@ test("resolveUserPiSettingsPath 与 resolveDefaultMainModel 按项目→用户�
     fs.rmSync(path.dirname(customAgentDir), { recursive: true, force: true });
   });
 
-  // 1. resolveUserPiSettingsPath 优先 PI_CODING_AGENT_DIR，否则回落 homeDir/.pi/agent/settings.json
+  // 1. resolveUserPiSettingsPath 优先 PI_CODING_AGENT_DIR，否则回落 homeDir/.equaxis/agent/settings.json
   assert.equal(
     path.resolve(resolveUserPiSettingsPath(home, {})),
-    path.resolve(path.join(home, ".pi", "agent", "settings.json"))
+    path.resolve(path.join(home, ".equaxis", "agent", "settings.json"))
   );
   assert.equal(
     path.resolve(resolveUserPiSettingsPath(home, { PI_CODING_AGENT_DIR: `  ${customAgentDir}  ` })),
@@ -342,12 +344,23 @@ test("resolveUserPiSettingsPath 与 resolveDefaultMainModel 按项目→用户�
   );
 
   // 2. 项目与用户都未设置主模型（即便项目存在 defaultThinkingLevel 且外部工作区之外有 runtimeRoot）应返回 null
-  const projectSettingsPath = path.join(root, ".pi", "settings.json");
+  const projectSettingsPath = path.join(root, ".equaxis", "settings.json");
+  fs.mkdirSync(path.dirname(projectSettingsPath), { recursive: true });
   fs.writeFileSync(projectSettingsPath, JSON.stringify({ defaultThinkingLevel: "off" }), "utf8");
   assert.equal(resolveDefaultMainModel({ cwd: root, homeDir: home, env: {} }), null);
 
-  // 3. 仅用户级配置时命中 user 作用域
-  const userSettingsPath = path.join(home, ".pi", "agent", "settings.json");
+  // 2.5 验证仅有遗留 .pi/agent/settings.json 时兼容读取；写入 .equaxis/agent/settings.json 后以新目录优先
+  const legacyUserSettingsPath = path.join(home, ".pi", "agent", "settings.json");
+  fs.writeFileSync(
+    legacyUserSettingsPath,
+    JSON.stringify({ defaultProvider: "magpie", defaultModel: "deepworks/Kimi-K3", defaultThinkingLevel: "low" }),
+    "utf8"
+  );
+  assert.equal(resolveDefaultMainModel({ cwd: root, homeDir: home, env: {} })?.model, "deepworks/Kimi-K3");
+
+  // 3. 用户级 ~/.equaxis/agent/settings.json 优先于遗留 ~/.pi/agent/settings.json
+  const userSettingsPath = path.join(home, ".equaxis", "agent", "settings.json");
+  fs.mkdirSync(path.dirname(userSettingsPath), { recursive: true });
   fs.writeFileSync(
     userSettingsPath,
     JSON.stringify({ defaultProvider: "magpie", defaultModel: "deepworks/DeepSeek-V4-Flash", defaultThinkingLevel: "medium" }),

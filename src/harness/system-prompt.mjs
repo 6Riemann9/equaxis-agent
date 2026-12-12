@@ -22,6 +22,7 @@ export const EQUAXIS_IDENTITY_AND_CONTROLS = `<equaxis_controls>
 const PI_PREAMBLE_RE =
   /You are (?:an expert |a )?coding assistant (?:operating|running) inside pi,\s*a coding agent harness\./i;
 const PI_DOCS_BLOCK_RE = /\n?<docs>\s*Pi documentation \([\s\S]*?<\/docs>\n?/g;
+const PI_ENV_HINT_RE = /\bPI_\*(?=\s+environment variables)/g;
 
 const DEFAULT_GLOBAL_SKILLS_BUDGET = Object.freeze({
   maxGlobalSkills: 8,
@@ -30,7 +31,7 @@ const DEFAULT_GLOBAL_SKILLS_BUDGET = Object.freeze({
 });
 
 const GLOBAL_SKILL_PATH_RE =
-  /(?:^|\/)(?:\.agents|\.pi\/agent|\.claude|\.codex|\.gemini)\/skills\//i;
+  /(?:^|\/)(?:\.agents|\.equaxis(?:\/agent)?|\.pi\/agent|\.claude|\.codex|\.gemini)\/skills\//i;
 
 function unescapeXmlText(text) {
   return String(text ?? "")
@@ -351,10 +352,9 @@ export function stripPiBranding(basePrompt) {
   if (typeof basePrompt !== "string" || basePrompt.length === 0) {
     return "";
   }
-  const preambleReplaced = basePrompt.replace(
-    PI_PREAMBLE_RE,
-    "You are Equaxis, an expert coding assistant."
-  );
+  const preambleReplaced = basePrompt
+    .replace(PI_PREAMBLE_RE, "You are Equaxis, an expert coding assistant.")
+    .replace(PI_ENV_HINT_RE, "EQUAXIS_*");
   const withoutPiDocs = preambleReplaced.replace(PI_DOCS_BLOCK_RE, "\n");
   if (withoutPiDocs !== preambleReplaced) {
     return withoutPiDocs.replace(/\n{3,}/g, "\n\n").trim();

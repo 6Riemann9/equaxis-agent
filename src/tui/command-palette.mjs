@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Input, fuzzyFilter, matchesKey } from "@earendil-works/pi-tui";
 import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfigLayers, mergeConfig, migrateEquaxisConfig, validateEquaxisConfig } from "../equaxis-config.mjs";
+import { resolveProjectConfigReadPath, resolveProjectConfigWritePath } from "#protocol/equaxis-paths";
 import { defaultThemeAdapter, truncateAnsiWidth, visibleTuiWidth } from "./equaxis-tui-view.mjs";
 import { SLASH_ZH_DESC_MAP } from "./footer-hygiene.mjs";
 import { fitOverlayWidth, renderActiveAnchorRow, renderEmptyState, renderOverlayBox, renderTogglePill } from "./overlay-frame.mjs";
@@ -296,14 +297,16 @@ export async function executePaletteSelection(opts = {}) {
   return true;
 }
 
-/** 将 ui 配置增量持久化写入项目 `.pi/equaxis.json`（完整保留其他配置段）。 */
+/** 将 ui 配置增量持久化写入项目 `.equaxis/equaxis.json`（完整保留已有配置并兼容 `.pi/equaxis.json`）。 */
 export function persistEquaxisUiPatch(cwd, patch = {}) {
   const resolvedCwd = path.resolve(String(cwd || process.cwd()));
-  const projectPath = path.join(resolvedCwd, ".pi", "equaxis.json");
+  const readPath = resolveProjectConfigReadPath(resolvedCwd, "equaxis.json");
+  const projectPath = resolveProjectConfigWritePath(resolvedCwd, "equaxis.json");
   try {
     let rawProject = {};
-    if (fs.existsSync(projectPath)) {
-      const parsed = JSON.parse(fs.readFileSync(projectPath, "utf8"));
+    const sourceFile = fs.existsSync(projectPath) ? projectPath : fs.existsSync(readPath) ? readPath : "";
+    if (sourceFile) {
+      const parsed = JSON.parse(fs.readFileSync(sourceFile, "utf8"));
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) rawProject = parsed;
     }
     const nextProject = {
@@ -340,7 +343,7 @@ export function renderTuiQuickOverlayLines({ style = "rounded", toolCards = true
   ];
   const body = rows.map((row, idx) => renderActiveAnchorRow({ ...row, selected: idx === selectedIndex, width: innerWidth, theme: t }));
   body.push(t.fg("borderMuted", "─".repeat(innerWidth)));
-  body.push(fitOverlayWidth(t.fg("dim", `  外部插件：${externalCount} 个 · 修改自动写入 .pi/equaxis.json`), innerWidth));
+  body.push(fitOverlayWidth(t.fg("dim", `  外部插件：${externalCount} 个 · 修改自动写入 .equaxis/equaxis.json`), innerWidth));
   if (message) body.push(fitOverlayWidth(t.fg("success", `  ${message}`), innerWidth));
   return renderOverlayBox({
     width: safeWidth,
@@ -367,11 +370,11 @@ export async function openTuiQuickOverlay(ctx, pi, state) {
   const applyPatch = (patch, changedKey) => {
     const res = persistEquaxisUiPatch(ctx.cwd, patch);
     if (!res.ok) {
-      ctx.ui.notify(`保存 .pi/equaxis.json 失败: ${res.error}`, "error");
+      ctx.ui.notify(`保存 .equaxis/equaxis.json 失败: ${res.error}`, "error");
       return `保存失败: ${res.error}`;
     }
     pi?.events?.emit?.("equaxis:config-updated", { scope: "project", key: changedKey, value: patch[changedKey.split(".")[1]], config: res.config });
-    return "已即时生效并写入 .pi/equaxis.json";
+    return "已即时生效并写入 .equaxis/equaxis.json";
   };
 
   return ctx.ui.custom(

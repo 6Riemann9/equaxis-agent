@@ -93,7 +93,7 @@ equaxis-agent/
 
 ### 3.1 Runtime Profiles 三档运行模式
 
-通过 `EQUAXIS_PROFILE` 环境变量、`.pi/equaxis.json` 中的 `profile` 字段或 `--profile` 参数，[runtime-profiles.mjs](../src/runtime-profiles.mjs) 中的 `RUNTIME_PROFILES` 与 `profileExtensionSelection` 决定本次会话激活的扩展子集：
+通过 `EQUAXIS_PROFILE` 环境变量、`.equaxis/equaxis.json`（兼容 `.pi/equaxis.json`）中的 `profile` 字段或 `--profile` 参数，[runtime-profiles.mjs](../src/runtime-profiles.mjs) 中的 `RUNTIME_PROFILES` 与 `profileExtensionSelection` 决定本次会话激活的扩展子集：
 
 | Profile | 定位 | 扩展装载策略（以 `.pi/extensions/contracts.json` 35 项契约为准） |
 | --- | --- | --- |
@@ -103,7 +103,7 @@ equaxis-agent/
 
 ### 3.2 分层配置与 Schema 校验
 
-运行配置由 [defaults.mjs](../src/config/defaults.mjs) 提供基础默认树 `DEFAULT_EQUAXIS_CONFIG`，并通过项目级 [.pi/equaxis.json](../.pi/equaxis.json) 与 JSON Schema [.pi/equaxis.schema.json](../.pi/equaxis.schema.json) 合并校验（支持全局目录、`EQUAXIS_CONFIG` 环境变量覆盖、项目配置及 CLI/环境变量即时覆写）。所有关键子系统共用 `contracts.json` 声明的 4 类基础运行时服务：`config`、`diagnostics`、`trace`、`status`。
+运行配置由 [defaults.mjs](../src/config/defaults.mjs) 提供基础默认树 `DEFAULT_EQUAXIS_CONFIG`，并通过项目级 `.equaxis/equaxis.json`（本仓自举配置见 [.pi/equaxis.json](../.pi/equaxis.json)，外部项目兼容回退 `.pi/equaxis.json`）与 JSON Schema [.pi/equaxis.schema.json](../.pi/equaxis.schema.json) 合并校验（支持全局目录、`EQUAXIS_CONFIG` 环境变量覆盖、项目配置及 CLI/环境变量即时覆写）。所有关键子系统共用 `contracts.json` 声明的 4 类基础运行时服务：`config`、`diagnostics`、`trace`、`status`。
 
 ### 3.3 单一权威 `tool-contract` 执行管道
 

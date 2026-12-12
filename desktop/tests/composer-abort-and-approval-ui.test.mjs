@@ -66,12 +66,13 @@ async function loadRendererBundle() {
             'export { deriveAgentActivity } from "./src/renderer/lib/agent-activity.ts";',
             'export { formatApprovalSystemNoticeText, localizeApprovalReason } from "./src/renderer/lib/approval-display.ts";',
             'export { parseApprovalNoticeText } from "./src/shared/approval-notice.ts";',
-            'export { SharedToolCard, InlineApprovalsBar } from "./src/renderer/components/chat/ChatMessageShared.tsx";',
+            'export { SharedThinkingFold, SharedToolCard, InlineApprovalsBar } from "./src/renderer/components/chat/ChatMessageShared.tsx";',
+            'export { AssistantTurnWorkFold } from "./src/renderer/components/chat/AssistantTurnWorkFold.tsx";',
             'export { ChatApprovalsBar } from "./src/renderer/components/ChatApprovalsBar.tsx";',
             'export { AgentActivityBar } from "./src/renderer/components/AgentActivityBar.tsx";',
             'export { ChatModeView, ChatMessageItem } from "./src/renderer/components/ChatModeView.tsx";',
             'export { MessageRow } from "./src/renderer/components/ChatThreadPane.tsx";',
-            'export { groupMessagesIntoTurnItems, buildMessageIndexToDisplayIndex } from "./src/renderer/lib/chat-turn-groups.ts";'
+            'export { groupMessagesIntoTurnItems, buildMessageIndexToDisplayIndex, isBookkeepingOnlyMessage, isSubstantiveAnswerText, extractThinkingPreview, isShortCompactThinking } from "./src/renderer/lib/chat-turn-groups.ts";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -1149,4 +1150,294 @@ test("[P0-07] ChatApprovalsBar 与 InlineApprovalsBar 对齐 rememberForSession/
   );
   assert.ok(chatApprovalsSrc.includes("inFlightIdsRef"), "ChatApprovalsBar 必须包含防连击并发锁");
   assert.ok(chatApprovalsSrc.includes("disabled={isPendingAction}"), "提交审批期间必须禁用决策按钮");
+});
+
+test("AssistantTurnWorkFold 回归：尾随 memory/记账工具与长正文+短收尾不再吞掉主体回答且不重复渲染", async () => {
+  const {
+    useDesktopStore,
+    groupMessagesIntoTurnItems,
+    isBookkeepingOnlyMessage,
+    isSubstantiveAnswerText,
+    ChatMessageItem,
+    MessageRow
+  } = await loadRendererBundle();
+
+  assert.equal(
+    isBookkeepingOnlyMessage({
+      id: "bk-1",
+      role: "assistant",
+      text: "body",
+      tools: [{ id: "t-bk", name: "memory", status: "done" }],
+      timestamp: 1
+    }),
+    true
+  );
+  assert.equal(
+    isBookkeepingOnlyMessage({
+      id: "bk-2",
+      role: "assistant",
+      text: "body",
+      tools: [
+        { id: "t-bk1", name: "memory", status: "done" },
+        { id: "t-web", name: "web_search", status: "done" }
+      ],
+      timestamp: 1
+    }),
+    false
+  );
+  assert.equal(isSubstantiveAnswerText("I'll read src/math.mjs first."), false);
+  assert.equal(isSubstantiveAnswerText("主人来给小e判卷吧，这题答对了吗？"), false);
+  assert.equal(
+    isSubstantiveAnswerText("结论如下：\n\n- 要点一：原因分析\n- 要点二：修复方案"),
+    true
+  );
+
+  // 场景 1：复现截图场景 web_search -> web_search -> (长正文 + memory) -> 短收尾
+  const u1 = { id: "u-mem-1", role: "user", text: "解释这个梗", timestamp: 1_000 };
+  const s1 = {
+    id: "step-search-1",
+    role: "assistant",
+    thinking: "先搜一轮背景",
+    text: "TRANSIENT_TRANSITION_1: 先查证一下再接。",
+    tools: [{ id: "tw-1", name: "web_search", argsSummary: "query 1", status: "done", durationMs: 3000 }],
+    timestamp: 2_000
+  };
+  const s2 = {
+    id: "step-search-2",
+    role: "assistant",
+    thinking: "换关键词再搜一轮",
+    text: "TRANSIENT_TRANSITION_2: 再精确搜一下。",
+    tools: [{ id: "tw-2", name: "web_search", argsSummary: "query 2", status: "done", durationMs: 2100 }],
+    timestamp: 6_000
+  };
+  const mainBody = [
+    "SUBSTANTIVE_ANSWER_HEAD: 诚实作答如下：",
+    "",
+    "- 条目一：核心词源解释",
+    "- 条目二：常见使用场景",
+    "",
+    "配套还有相关衍生语录说明。"
+  ].join("\n");
+  const s3 = {
+    id: "step-answer-memory",
+    role: "assistant",
+    thinking: "整理结论并记录偏好",
+    text: mainBody,
+    tools: [{ id: "tm-1", name: "memory", argsSummary: "MEMORY.md", status: "done", durationMs: 3 }],
+    timestamp: 30_000
+  };
+  const tailClosing = "FINAL_CLOSING_LINE: 请判卷吧，这题答对了吗？";
+  const s4 = {
+    id: "step-closing",
+    role: "assistant",
+    text: tailClosing,
+    timestamp: 33_000
+  };
+
+  const turnItems = groupMessagesIntoTurnItems([u1, s1, s2, s3, s4]);
+  assert.equal(turnItems.length, 2);
+  assert.equal(turnItems[1].kind, "assistant_turn");
+  const group = turnItems[1].group;
+
+  assert.deepEqual(group.finalMessageIds, ["step-answer-memory", "step-closing"]);
+  assert.ok(group.finalMessage?.text.includes("SUBSTANTIVE_ANSWER_HEAD"));
+  assert.ok(group.finalMessage?.text.includes("条目一：核心词源解释"));
+  assert.ok(group.finalMessage?.text.includes("FINAL_CLOSING_LINE"));
+  assert.equal(group.finalMessage?.text.includes("TRANSIENT_TRANSITION_1"), false);
+  assert.equal(group.finalMessage?.text.includes("TRANSIENT_TRANSITION_2"), false);
+
+  assert.equal(group.processSteps.length, 3);
+  assert.equal(group.processSteps[0].id, "step-search-1");
+  assert.equal(group.processSteps[1].id, "step-search-2");
+  assert.equal(group.processSteps[2].id, "step-answer-memory__process");
+  assert.equal(group.processSteps[2].text, "", "已提升的正文不得在过程面板内重复保留");
+  assert.equal(group.processSteps[2].thinking, "整理结论并记录偏好");
+  assert.equal(group.processSteps[2].tools?.[0]?.name, "memory");
+
+  const prevLocale = useDesktopStore.getState().locale;
+  useDesktopStore.setState({ locale: "zh" });
+  try {
+    const noop = () => {};
+    const rowHtml = renderToStaticMarkup(
+      React.createElement(MessageRow, {
+        message: group.lastMessage,
+        turnGroup: group,
+        verbosity: "normal",
+        widthClass: "max-w-3xl",
+        defaultView: "normal",
+        userAvatar: "",
+        onExecuteAuto: noop,
+        onExecuteStep: noop,
+        onExecuteSwarm: noop,
+        onRefinePlan: noop
+      })
+    );
+    const chatHtml = renderToStaticMarkup(
+      React.createElement(ChatMessageItem, {
+        message: group.lastMessage,
+        turnGroup: group,
+        locale: "zh",
+        widthClass: "max-w-3xl",
+        defaultView: "normal",
+        verbosity: "normal",
+        userAvatar: "",
+        highlightQuery: "核心词源",
+        activeHitMessageId: "step-answer-memory",
+        activeFindSection: "text",
+        onExecuteAuto: noop,
+        onExecuteStep: noop,
+        onRefinePlan: noop
+      })
+    );
+    for (const html of [rowHtml, chatHtml]) {
+      assert.ok(html.includes('data-testid="assistant-work-fold-toggle"'));
+      assert.equal(html.includes('data-testid="assistant-work-fold-body"'), false, "默认折叠过程面板");
+      assert.ok(html.includes("SUBSTANTIVE_ANSWER_HEAD"));
+      assert.ok(html.includes("FINAL_CLOSING_LINE"));
+      assert.equal(html.includes("TRANSIENT_TRANSITION_1"), false);
+      assert.equal(html.includes("TRANSIENT_TRANSITION_2"), false);
+      const copyAttr = html.match(/data-message-copy-value="([^"]*)"/)?.[1] ?? "";
+      if (copyAttr) {
+        assert.ok(copyAttr.includes("SUBSTANTIVE_ANSWER_HEAD"));
+        assert.ok(copyAttr.includes("FINAL_CLOSING_LINE"));
+      }
+    }
+    assert.ok(chatHtml.includes("chat-find-highlight"), "搜索命中被提升的中间主体回答应在外层高亮");
+  } finally {
+    useDesktopStore.setState({ locale: prevLocale });
+  }
+
+  // 场景 2：兜底防吞长正文 — 非记账工具后附长篇列表主体回答 + 最后一句短收尾
+  const bashMainItems = groupMessagesIntoTurnItems([
+    u1,
+    {
+      id: "bash-main-1",
+      role: "assistant",
+      text: "LONG_REPORT_HEAD:\n\n1. 第一项检查完成\n2. 第二项检查完成\n3. 全部通过。",
+      tools: [{ id: "tb-1", name: "bash", argsSummary: "npm test", status: "done", durationMs: 500 }],
+      timestamp: 4_000
+    },
+    { id: "bash-tail-2", role: "assistant", text: "已完成。", timestamp: 5_000 }
+  ]);
+  assert.equal(bashMainItems[1].kind, "assistant_turn");
+  assert.deepEqual(bashMainItems[1].group.finalMessageIds, ["bash-main-1", "bash-tail-2"]);
+  assert.ok(bashMainItems[1].group.finalMessage?.text.includes("LONG_REPORT_HEAD"));
+  assert.ok(bashMainItems[1].group.finalMessage?.text.includes("已完成。"));
+  assert.equal(bashMainItems[1].group.processSteps.length, 1);
+  assert.equal(bashMainItems[1].group.processSteps[0].text, "");
+  assert.equal(bashMainItems[1].group.processSteps[0].tools?.[0]?.name, "bash");
+
+  // 场景 3：回合直接以「正文 + memory」收尾（没有额外纯文本最后一条）
+  const memEndItems = groupMessagesIntoTurnItems([
+    u1,
+    s1,
+    {
+      id: "mem-end-2",
+      role: "assistant",
+      text: "DIRECT_MEMORY_ANSWER: 核心结论已汇总如下。",
+      tools: [{ id: "tm-end", name: "memory", argsSummary: "MEMORY.md", status: "done", durationMs: 2 }],
+      timestamp: 8_000
+    }
+  ]);
+  assert.equal(memEndItems[1].kind, "assistant_turn");
+  assert.deepEqual(memEndItems[1].group.finalMessageIds, ["mem-end-2"]);
+  assert.equal(memEndItems[1].group.finalMessage?.text, "DIRECT_MEMORY_ANSWER: 核心结论已汇总如下。");
+  assert.equal(memEndItems[1].group.finalMessage?.tools, undefined);
+  assert.equal(memEndItems[1].group.processSteps.length, 2);
+  assert.equal(memEndItems[1].group.processSteps[1].id, "mem-end-2__process");
+  assert.equal(memEndItems[1].group.processSteps[1].text, "");
+  assert.equal(memEndItems[1].group.processSteps[1].tools?.[0]?.name, "memory");
+});
+
+test("SharedThinkingFold 与 AssistantTurnWorkFold：紧凑摘要预览、短思考免折叠、统一右/下箭头与一键展开思考", async () => {
+  const {
+    useDesktopStore,
+    SharedThinkingFold,
+    AssistantTurnWorkFold,
+    groupMessagesIntoTurnItems,
+    extractThinkingPreview,
+    isShortCompactThinking
+  } = await loadRendererBundle();
+
+  assert.equal(
+    extractThinkingPreview("**第一步**：\n- 先检查 index.ts 的入口配置。然后再对比依赖版本。", 30),
+    "第一步： 先检查 index.ts 的入口配置。…"
+  );
+  assert.equal(isShortCompactThinking("先查一下 desktop/src 里的 PI_ 变量。"), true);
+  assert.equal(isShortCompactThinking("第 1 行\n第 2 行\n第 3 行"), false);
+
+  const prevLocale = useDesktopStore.getState().locale;
+  useDesktopStore.setState({ locale: "zh" });
+  try {
+    // 1. 独立模式下，折叠态箭头朝右（-rotate-90）且展示摘要预览，不再渲染冗余品牌大图标
+    const standaloneCollapsed = renderToStaticMarkup(
+      React.createElement(SharedThinkingFold, {
+        thinking: "先核对 Electron 主进程与 preload 的 IPC 通道定义。\n随后确认是否缺少兼容分支。",
+        verbosity: "normal",
+        defaultView: "normal",
+        titleText: "思考过程"
+      })
+    );
+    const standaloneBtn =
+      standaloneCollapsed.match(/data-testid="thinking-fold-toggle"[\s\S]*?<\/button>/)?.[0] ?? "";
+    assert.ok(standaloneBtn.includes("-rotate-90"), "思考折叠态箭头应与其他面板一致朝右");
+    assert.equal(/(?:^|[\s"])rotate-90(?:[\s"]|$)/.test(standaloneBtn), false);
+    assert.ok(standaloneCollapsed.includes("先核对 Electron 主进程与 preload 的 IPC 通道定义。"));
+    assert.equal(standaloneCollapsed.includes("<svg class=\"h-4 w-4 shrink-0"), false);
+
+    // 2. 多步时间线展开后：短思考直接内联展示，长思考展示具体摘要且提供「展开全部思考 (2)」一键开关
+    const longStep1 = `${"先检查 desktop/src/main/index.ts 中 resolvePiAgentDir 的环境变量读取顺序。".repeat(3)} 收尾。`;
+    const longStep2 = `${"再核对 package.json 依赖与构建产物的版本号差异。".repeat(3)} 收尾。`;
+    const turnItems = groupMessagesIntoTurnItems([
+      { id: "u-think", role: "user", text: "分析构建链路", timestamp: 1_000 },
+      {
+        id: "a-think-1",
+        role: "assistant",
+        thinking: "先快速列一下目录确认源码位置。",
+        tools: [{ id: "t-a", name: "bash", argsSummary: "ls desktop/src", status: "done", durationMs: 50 }],
+        timestamp: 2_000
+      },
+      {
+        id: "a-think-2",
+        role: "assistant",
+        thinking: longStep1,
+        tools: [{ id: "t-b", name: "bash", argsSummary: "grep -n PI_ desktop/src", status: "done", durationMs: 50 }],
+        timestamp: 3_000
+      },
+      {
+        id: "a-think-3",
+        role: "assistant",
+        thinking: longStep2,
+        tools: [
+          {
+            id: "t-c",
+            name: "bash",
+            argsSummary: "node -v",
+            status: "running",
+            approval: { risk: "medium", reason: "Inspect runtime", status: "pending" }
+          }
+        ],
+        timestamp: 4_000
+      }
+    ]);
+
+    const group = turnItems[1].group;
+    const workHtml = renderToStaticMarkup(
+      React.createElement(AssistantTurnWorkFold, {
+        group,
+        locale: "zh",
+        verbosity: "normal",
+        defaultView: "normal"
+      })
+    );
+    assert.ok(workHtml.includes('data-testid="thinking-compact-inline"'), "短思考在过程中应免折叠直出");
+    assert.ok(workHtml.includes("先快速列一下目录确认源码位置。"));
+    assert.ok(workHtml.includes('data-testid="work-fold-toggle-all-thinking"'), "多条长思考时应出现一键展开开关");
+    assert.ok(workHtml.includes("展开全部思考 (2)"));
+    assert.ok(workHtml.includes("先检查 desktop/src/main/index.ts 中 resolvePiAgentDir"));
+    assert.ok(workHtml.includes("再核对 package.json 依赖与构建产物的版本号差异"));
+    assert.equal(workHtml.includes(">思考过程<"), false, "紧凑过程折叠条不应出现空洞的「思考过程」标题");
+  } finally {
+    useDesktopStore.setState({ locale: prevLocale });
+  }
 });

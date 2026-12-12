@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { loadEquaxisConfig, unifiedConfigPath } from "./equaxis-config.mjs";
+import { resolveProjectConfigReadPath } from "#protocol/equaxis-paths";
 
 const DEPRECATED_PYTHON_MEMORY_FIELDS = ["pythonCommand", "defaultWing", "defaultRoom", "requestTimeoutMs"];
 
@@ -45,8 +46,9 @@ function collectDeprecatedNotices(raw) {
 
 export function runConfigMigration(options = {}) {
   const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
+  const readPath = resolveProjectConfigReadPath(projectRoot, "equaxis.json");
   const configPath = unifiedConfigPath(projectRoot);
-  const before = readJsonIfPresent(configPath);
+  const before = readJsonIfPresent(readPath);
   const { deprecatedRemoved, notices } = collectDeprecatedNotices(before);
   const config = loadEquaxisConfig(projectRoot);
   const beforeText = before ? stableJson(before) : "";

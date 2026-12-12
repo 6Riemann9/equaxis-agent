@@ -8,13 +8,13 @@ Equaxis 的所有工具调用、Shell 命令、文件系统写入、外部连接
 
 ## 1. 分层配置与策略版本（`policyRuleVersion`）
 
-治理配置由内置默认树 [src/config/defaults.mjs](../src/config/defaults.mjs)（`DEFAULT_EQUAXIS_CONFIG.reliability`）与项目配置 [.pi/equaxis.json](../.pi/equaxis.json)（校验清单 [.pi/equaxis.schema.json](../.pi/equaxis.schema.json)）合并加载：
+治理配置由内置默认树 [src/config/defaults.mjs](../src/config/defaults.mjs)（`DEFAULT_EQUAXIS_CONFIG.reliability`）与项目配置 `.equaxis/equaxis.json`（本仓自举模板见 [.pi/equaxis.json](../.pi/equaxis.json)，校验清单 [.pi/equaxis.schema.json](../.pi/equaxis.schema.json)，外部项目兼容回退 `.pi/equaxis.json`）合并加载：
 
-| 配置项 | `DEFAULT_EQUAXIS_CONFIG.reliability` 基线 | 项目 `.pi/equaxis.json` 默认覆写 | 语义说明 |
+| 配置项 | `DEFAULT_EQUAXIS_CONFIG.reliability` 基线 | 项目配置默认覆写 | 语义说明 |
 | --- | --- | --- | --- |
 | `mode` | `"enforce"` | `"enforce"` | 支持 `enforce`（强制拦截与审批）/ `audit`（仅记录不阻断）/ `off`（关闭） |
-| `traceDir` | `".pi/runtime"` | `".pi/runtime"` | 工具轨迹、预算状态与审批队列目录 |
-| `protectPaths` | `[".env", ".git/", "node_modules/", "*.pem", "*.key", ".pi/runtime/approvals/"]` | 继承/扩展 | 受保护敏感路径清单（`matchesProtectedPath` 对 `.env.example`、`.env.sample`、`.env.template` 显式豁免） |
+| `traceDir` | `".equaxis/runtime"` | `".equaxis/runtime"` | 工具轨迹、预算状态与审批队列目录（默认重定向至 `~/.equaxis/projects/<slug>-<hash>/runtime`，不污染外部工作区） |
+| `protectPaths` | `[".env", ".git/", "node_modules/", "*.pem", "*.key", ".equaxis/runtime/approvals/", ".pi/runtime/approvals/"]` | 继承/扩展 | 受保护敏感路径清单（`matchesProtectedPath` 对 `.env.example`、`.env.sample`、`.env.template` 显式豁免） |
 | `approval` | `{ highRiskBash: true, writesOutsideWorkspace: true }` | 继承 | 触发人工审批门禁的核心高危类别 |
 | `externalEditPolicy` | `"prompt"` | `"auto"`（配合 `externalEditRoots: ["<workspace>"]`） | 工作区外编辑策略（支持 `prompt` / `auto` / `deny`） |
 | `timeoutMs` | `120_000` | 继承 | 单次审批与受管执行默认超时上限 |
@@ -38,7 +38,7 @@ Equaxis 的所有工具调用、Shell 命令、文件系统写入、外部连接
 - **`low`**：工作区内的纯只读检索、文件查看、状态查询或安全只读命令，在非阻断模式下自动执行。
 - **`medium`**：工作区内部常规文件修改、非破坏性测试运行或受限构建命令，依当前权限模式决定自动放行或确认。
 - **`high`**：高风险 Shell 指令（`classifyBash` 识别到的网络外联、全局安装、系统配置改写、删除大范围文件等）、向工作区之外写入（`isOutsideWorkspace`）或需沙箱升级的操作，在 `enforce` 模式下要求人工审批（HITL）或强制约束在强隔离后端中。
-- **`blocked`**：明确危害宿主机安全或绕过保护边界的指令（如直接读写或外泄 `.env` / 私钥 / `.pi/runtime/approvals/` 等命中 `matchesProtectedPath` 的受保护路径、格式化磁盘、强制提权破坏命令），**无条件拒绝且禁止进入提权/审批队列**。
+- **`blocked`**：明确危害宿主机安全或绕过保护边界的指令（如直接读写或外泄 `.env` / 私钥 / `~/.equaxis/agent/**` / `.equaxis/runtime/approvals/` 等命中 `matchesProtectedPath` 的受保护路径、格式化磁盘、强制提权破坏命令），**无条件拒绝且禁止进入提权/审批队列**。
 
 ### 2.2 六档运行权限模式
 
@@ -77,7 +77,7 @@ Equaxis 不依赖脆弱的单层正则匹配命令字符串，而是通过 [src/
 
 - **交互式多端审批通道**：
   - **CLI / TUI 2.0**：通过 `ctx.ui.select` 弹出高危确认，提供“本次允许（一次性放行）”“加入会话允许规则”或“拒绝并附原因”等选项；
-  - **桌面端 / 异步通道**：当启用 `webQueue` 时，审批请求持久化写入 `.pi/runtime/approvals/` 队列目录（默认等待 `timeoutMs: 60000`），由 `@equaxis/desktop` 前端弹出结构化卡片供用户确认。
+  - **桌面端 / 异步通道**：当启用 `webQueue` 时，审批请求持久化写入用户隔离运行态目录 `~/.equaxis/projects/<slug>-<hash>/runtime/approvals/` 队列目录（默认等待 `timeoutMs: 60000`），由 `@equaxis/desktop` 前端弹出结构化卡片供用户确认。
 - **规则查询与持久化管理**：会话内提供 `/mode`、`/equaxis-mode` 与 `/approval-rules` 命令，支持在运行期切换权限模式、查看当前已授信命令指纹以及清理/持久化会话审批放行规则；当配置 `batchPerTurn: true` 时，多个并发高危动作会被打包合并，减少交互打断。
 - **反绕过（`denyRephrase`）**：当用户拒绝某项高危操作时，`denyRephrase: true` 会将等价意图标记在当前回合状态中，阻止智能体通过微调参数或换个说法反复试探审批弹窗。
 - **关于 `--approve` 参数的说明**：Equaxis 主启动器（[scripts/equaxis.mjs](../scripts/equaxis.mjs)）并不把 `--approve` 作为会话自动放行开关；`--approve` / `--no-approve` 是上游 Pi `1.8.0` 包管理 CLI（`install` / `remove` / `update` / `list` / `config`）中用于显式信任项目本地扩展包的标志。Equaxis 运行期的人工审批统一由上述 Harness 队列、`ctx.ui.select` 与 `/approval-rules` 控制。
@@ -110,10 +110,10 @@ Equaxis 不依赖脆弱的单层正则匹配命令字符串，而是通过 [src/
 
 | 运行模式 | 策略评估 | 高风险阻断与审批 | 迹线留存 |
 | --- | --- | --- | --- |
-| `enforce`（默认） | 启用 | 严格强制拦截与 HITL 审批 | 记录到 `.pi/runtime` |
+| `enforce`（默认） | 启用 | 严格强制拦截与 HITL 审批 | 记录到 `~/.equaxis/projects/<slug>-<hash>/runtime` |
 | `audit` | 启用 | 仅标记告警，不阻断实际执行 | 完整留存命中轨迹 |
 | `off` | 停用 | 不做策略拦截（保留底层沙箱基础边界） | 最小化状态记录 |
 
 **真实安全边界说明**：当操作者在交互式终端内亲自输入 `! <命令>` 或 `!! <命令>` 直接调用本地 Shell 时，该操作属于用户本人在本地终端的主动执行，而非智能体模型发起的工具调用，因此不经过 Equaxis 策略与审批闭环。
 
-如需查阅全量 CLI 控制指令与 `.pi/equaxis.json` 策略配置键值，请参阅 [CLI_REFERENCE.md](CLI_REFERENCE.md) 与 [CONFIG_REFERENCE.md](CONFIG_REFERENCE.md)。
+如需查阅全量 CLI 控制指令与 `.equaxis/equaxis.json` 策略配置键值，请参阅 [CLI_REFERENCE.md](CLI_REFERENCE.md) 与 [CONFIG_REFERENCE.md](CONFIG_REFERENCE.md)。

@@ -67,6 +67,12 @@ export type {
   SessionSearchResult
 } from "./protocol/session-ops.js";
 
+export type SystemReloadMode = "smart" | "renderer" | "relaunch";
+
+export interface SystemReloadResult {
+  action: "reloaded" | "relaunching";
+}
+
 /**
  * 桌面端统一 API 契约（Electron Preload 与 HTTP/WS Bridge 共用）。
  * RPC 方法签名由 `DesktopRpcApi` 从单源注册表自动派生，
@@ -93,5 +99,6 @@ export interface EquaxisDesktopApi extends DesktopRpcApi {
   openPath?(targetPath: string, options?: { mode?: "reveal" | "open" }): Promise<void>;
   getPathForFile?(file: File): string | null;
   systemFlashAttention?(): Promise<void>;
+  systemReload?(params?: { mode?: SystemReloadMode }): Promise<SystemReloadResult>;
   registerMcpSandboxDoc?(html: string): Promise<string>;
 }

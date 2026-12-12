@@ -26,7 +26,7 @@ export function createDefaultContextEnricher({
   projectRoot = process.cwd(),
   memoryRoot = null,
   memoryPort = null,
-  codeGraphRoot = ".pi/runtime/code-graph",
+  codeGraphRoot = ".equaxis/runtime/code-graph",
   maxChars = MAX_ENRICHED_CONTEXT_CHARS
 } = {}) {
   const cap = Math.max(0, Math.min(MAX_ENRICHED_CONTEXT_CHARS, Number(maxChars) || MAX_ENRICHED_CONTEXT_CHARS));

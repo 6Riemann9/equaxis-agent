@@ -133,4 +133,4 @@ node --test tests/windows-regression-matrix.test.mjs tests/ci-workflows.test.mjs
 - [ ] 在 **未安装全局 Node（`where node` 找不到）** 的机器上：Agent 对话、内置运行时、Hooks 与扩展均正常运行，无额外黑色控制台窗口闪现。
 - [ ] 开启「开机自启（静默托盘启动）」并验证 `--hidden` 启动时主窗口保持隐藏且不抢占焦点，点击托盘图标可恢复最大化/正常窗口位置。
 - [ ] 从托盘菜单执行「退出 Equaxis Desktop」后，在任务管理器 / `Get-Process` 中确认 `EquaxisDesktop.exe`、`equaxis-native.exe` 与关联子进程全部退出无残留。
-- [ ] 通过「设置 -> 应用 -> 卸载」执行 NSIS 卸载：安装目录清除干净，且注册表 `HKCU\Software\Classes\AppUserModelId\dev.equaxis.desktop` 与 `dev.equaxis.desktop.live` 已被卸载脚本清理。
+- [ ] 通过「设置 -> 应用 -> 卸载」执行 NSIS 卸载：安装目录清除干净，且注册表 `HKCU\Software\Classes\AppUserModelId\dev.equaxis.desktop`、`dev.equaxis.desktop.dev` 与 `dev.equaxis.desktop.live` 已被卸载脚本清理。

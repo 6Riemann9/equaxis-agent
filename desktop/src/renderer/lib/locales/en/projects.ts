@@ -42,7 +42,7 @@ export const enProjects = {
   "projects.loadingConfig": "Loading project config...",
   "projects.missingDirNotice": "This project directory no longer exists on disk. Reassign or delete its orphaned sessions in Unassigned → Sessions list, or clean up missing entries using the banner above.",
   "projects.instructionsSection": "Instructions & Defaults",
-  "projects.instructionsSectionDesc": "Stored in .pi/equaxis.json and .pi/settings.json.",
+  "projects.instructionsSectionDesc": "Stored in .equaxis/equaxis.json and .equaxis/settings.json.",
   "projects.systemInstructions": "Project System Instructions",
   "projects.instructionsPlaceholder": "e.g., Always write tests alongside code edits...",
   "projects.defaultModel": "Project Default Model",

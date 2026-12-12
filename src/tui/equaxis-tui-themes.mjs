@@ -70,17 +70,17 @@ export const PI_SYSTEM_THEMES = Object.freeze([
   {
     id: "dark",
     alias: "dark",
-    label: "Pi Dark（Pi 默认暗色）",
+    label: "Classic Dark（经典暗色）",
     appearance: "dark",
-    description: "Pi 原生默认暗色方案",
+    description: "经典原生默认暗色方案",
     swatches: []
   },
   {
     id: "light",
     alias: "light",
-    label: "Pi Light（Pi 默认浅色）",
+    label: "Classic Light（经典浅色）",
     appearance: "light",
-    description: "Pi 原生默认浅色方案",
+    description: "经典原生默认浅色方案",
     swatches: []
   }
 ]);

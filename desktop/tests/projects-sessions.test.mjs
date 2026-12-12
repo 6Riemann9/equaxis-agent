@@ -22,7 +22,7 @@ function makeWorkspaceFixtures(t) {
   const tmpBase = fs.realpathSync.native(os.tmpdir());
   const root = fs.mkdtempSync(path.join(tmpBase, "equaxis-proj-sess-"));
   const homeDir = path.join(root, "home");
-  const agentDir = path.join(homeDir, ".pi", "agent");
+  const agentDir = path.join(homeDir, ".equaxis", "agent");
   const projectA = path.join(root, "project-alpha");
   const projectB = path.join(root, "project-beta");
   const orphanProject = path.join(root, "project-orphan-gone");
@@ -221,7 +221,7 @@ test("per-project config validates equaxis schema, blocks dangerous env vars, an
   );
 
   // 手动在磁盘注入危险 env 时，readProjectRuntimeOverrides 也必须二次过滤
-  const equaxisFile = path.join(fx.projectA, ".pi", "equaxis.json");
+  const equaxisFile = path.join(fx.projectA, ".equaxis", "equaxis.json");
   const diskJson = JSON.parse(fs.readFileSync(equaxisFile, "utf8"));
   diskJson.desktop.env.PATH = "/tmp/hijack";
   diskJson.desktop.env.NODE_OPTIONS = "--require=/tmp/bad.js";
@@ -387,7 +387,7 @@ test("unassigned sessions, orphan aggregation, JSONL reassign, export, delete, a
     `${JSON.stringify({ type: "session", version: 3, id: "fake", cwd: fx.projectA })}\n`,
     "utf8"
   );
-  assert.throws(() => deleteSessionFileSafe(outsideJsonl, fx.homeDir), /outside Pi sessions/i);
+  assert.throws(() => deleteSessionFileSafe(outsideJsonl, fx.homeDir), /outside Equaxis sessions/i);
 
   const nonSessionJsonl = path.join(getPiEncodedSessionDir(fx.projectA, fx.homeDir), "not-a-session.jsonl");
   fs.mkdirSync(path.dirname(nonSessionJsonl), { recursive: true });
@@ -399,7 +399,7 @@ test("unassigned sessions, orphan aggregation, JSONL reassign, export, delete, a
         targetCwd: fx.projectB,
         piAgentHomeDir: fx.homeDir
       }),
-    /not a valid Pi session/i
+    /not a valid Equaxis session/i
   );
 
   const symlinkPath = path.join(getPiEncodedSessionDir(fx.projectA, fx.homeDir), "sym-link.jsonl");

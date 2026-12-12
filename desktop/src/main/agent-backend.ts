@@ -167,6 +167,6 @@ export function isCredentialErrorText(message: string): boolean {
 export function formatCredentialHint(rawError: string): string {
   return [
     rawError,
-    "未检测到可用的模型凭证（API Key）或默认模型。请在 ~/.pi/agent/auth.json、~/.pi/agent/models.json 中配置模型提供商，或设置环境变量（如 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY），也可在终端运行 `equaxis` 后执行 `/login` 完成登录。"
+    "未检测到可用的模型凭证（API Key）或默认模型。请在 ~/.equaxis/agent/auth.json、~/.equaxis/agent/models.json 中配置模型提供商，或设置环境变量（如 DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY），也可在终端运行 `equaxis` 后执行 `/login` 完成登录。"
   ].join("\n\n");
 }

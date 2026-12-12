@@ -1,10 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import {
+  assertPathInsideProjectOrRuntime,
+  listProjectRuntimeCandidateDirs,
+  resolveProjectRuntimeDir
+} from "#protocol/equaxis-paths";
+import { assertSafePathSegments } from "#protocol/path-safety";
 
 function assertInside(root, target, label) {
-  const relative = path.relative(root, target);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error(`${label} must stay inside the workspace: ${relative}`);
+  try {
+    assertPathInsideProjectOrRuntime(target, root, { baseDirForRelative: root });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`${label} must stay inside the workspace: ${detail}`);
+  }
 }
 
 function stableStringify(value) {
@@ -26,7 +36,14 @@ function safeName(value) {
 export class VersionStore {
   constructor(options = {}) {
     this.projectRoot = path.resolve(options.projectRoot ?? process.cwd());
-    this.rootDir = path.resolve(this.projectRoot, options.rootDir ?? ".pi/runtime/versions");
+    this.requestedRootDir = options.rootDir ?? ".equaxis/runtime/versions";
+    if (typeof this.requestedRootDir === "string" && this.requestedRootDir.trim()) {
+      assertSafePathSegments(this.requestedRootDir, { allowEmpty: false, allowAbsolute: true });
+    }
+    this.rootDir = resolveProjectRuntimeDir(this.projectRoot, {
+      rawDir: this.requestedRootDir,
+      defaultSubdir: "versions"
+    });
     assertInside(this.projectRoot, this.rootDir, "version store path");
   }
 
@@ -35,9 +52,20 @@ export class VersionStore {
   }
 
   read(kind, id) {
-    const filePath = this.pathFor(kind, id);
-    if (!fs.existsSync(filePath)) throw new Error(`version artifact not found: ${kind}/${id}`);
-    return { ...JSON.parse(fs.readFileSync(filePath, "utf8")), path: filePath };
+    const primary = this.pathFor(kind, id);
+    if (fs.existsSync(primary)) {
+      return { ...JSON.parse(fs.readFileSync(primary, "utf8")), path: primary };
+    }
+    for (const candidateRoot of listProjectRuntimeCandidateDirs(this.projectRoot, {
+      rawDir: this.requestedRootDir,
+      defaultSubdir: "versions"
+    })) {
+      const legacy = path.join(candidateRoot, safeName(kind), `${safeName(id)}.json`);
+      if (fs.existsSync(legacy)) {
+        return { ...JSON.parse(fs.readFileSync(legacy, "utf8")), path: legacy };
+      }
+    }
+    throw new Error(`version artifact not found: ${kind}/${id}`);
   }
 
   writeArtifact(artifact) {

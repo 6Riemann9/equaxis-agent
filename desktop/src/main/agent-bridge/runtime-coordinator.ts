@@ -10,7 +10,7 @@ import type {
 import type { AgentBackend, AgentBackendFactoryContext } from "../agent-backend.js";
 import type { HubDaemonClient } from "../hub-daemon-client.js";
 import { buildDecryptedVaultEnv } from "../credential-vault.js";
-import { resolvePiAgentDir } from "../settings/shared.js";
+import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "../settings/shared.js";
 import type {
   InMemorySessionRecord,
   ManagedSessionRuntime,
@@ -71,14 +71,16 @@ export interface RuntimeCoordinatorContext {
 }
 
 export function buildBackendEnv(params: EnsureRuntimeParams): Record<string, string | undefined> {
-  const authJsonPath = params.piAgentHomeDir
-    ? path.join(resolvePiAgentDir(params.piAgentHomeDir), "auth.json")
-    : undefined;
+  const resolvedAgentDir = resolvePiAgentDir(params.piAgentHomeDir);
+  const authJsonPath = path.join(resolvedAgentDir, "auth.json");
   const rawAllowedProviders = params.allowedVaultProviders ? [...params.allowedVaultProviders] : undefined;
   const allowedProviders =
     rawAllowedProviders && rawAllowedProviders.length > 0 ? rawAllowedProviders : undefined;
   const backendEnv: Record<string, string | undefined> = {
     ...process.env,
+    ...(params.piAgentHomeDir?.trim() || !process.env.PI_CODING_AGENT_DIR?.trim()
+      ? { PI_CODING_AGENT_DIR: resolvedAgentDir }
+      : {}),
     ...buildDecryptedVaultEnv(
       authJsonPath,
       undefined,
@@ -211,13 +213,22 @@ function isSafeSessionFilePath(
     }
   }
 
-  const sessionsRoot = resolveCanonicalSessionCheckPath(
-    path.join(resolvePiAgentDir(ctx.piAgentHomeDir), "sessions")
+  const authorizedSessionRoots = [
+    resolveCanonicalSessionCheckPath(path.join(resolvePiAgentDir(ctx.piAgentHomeDir), "sessions"))
+  ];
+  const baseHome = resolveEquaxisUserHomeDir(ctx.piAgentHomeDir);
+  const legacySessionsRoot = resolveCanonicalSessionCheckPath(
+    path.join(baseHome, ".pi", "agent", "sessions")
   );
-  const normRoot = process.platform === "win32" ? sessionsRoot.toLowerCase() : sessionsRoot;
+  if (!authorizedSessionRoots.some((r) => isSameFsPath(r, legacySessionsRoot))) {
+    authorizedSessionRoots.push(legacySessionsRoot);
+  }
   const normCand = process.platform === "win32" ? canonicalCandidate.toLowerCase() : canonicalCandidate;
-  const rel = path.relative(normRoot, normCand);
-  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  return authorizedSessionRoots.some((rootDir) => {
+    const normRoot = process.platform === "win32" ? rootDir.toLowerCase() : rootDir;
+    const rel = path.relative(normRoot, normCand);
+    return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  });
 }
 
 function isRuntimeEvictionProtected(

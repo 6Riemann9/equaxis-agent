@@ -430,9 +430,15 @@ export class NativeClient {
       this.suppressedMalformedStdoutCount = 0;
       this.activeBinaryPath = binaryPath;
 
+      const nativeEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete nativeEnv.PI_CODING_AGENT;
+      delete nativeEnv.PI_CODING_AGENT_DIR;
+      delete nativeEnv.PI_CODING_AGENT_SESSION_DIR;
+      delete nativeEnv.PI_SESSION_FILE;
+      delete nativeEnv.PI_SESSION_ID;
       const child = this.spawnImpl(binaryPath, [], {
         cwd: this.desktopRoot,
-        env: process.env,
+        env: nativeEnv,
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"]
       });

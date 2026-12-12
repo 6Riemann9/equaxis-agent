@@ -44,6 +44,8 @@ export const enVmModals = {
   "vm.topNav.mergedPr": "Merged PR #{number} cleanly",
   "vm.topNav.autoMergeBlocked": "Auto-Merge blocked:",
   "vm.topNav.dismissNotice": "Dismiss notice",
+  "vm.topNav.reloadAppAria": "Reload window (Shift+Click to relaunch app)",
+  "vm.topNav.reloadAppTitle": "Reload window (auto-relaunches when main build updates; Shift+Click to force relaunch)",
 
   // ProjectCreateModal
   "vm.projectModal.errEmpty": "Project folder name cannot be empty",

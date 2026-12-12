@@ -8,14 +8,14 @@ notification feed. The session you chat in (CLI, TUI, or Equaxis Desktop) is a
 isolated Pi subprocess.
 
 ```
-you ──task/message/routine──▶ CompanionStore (.pi/companion/)
+you ──task/message/routine──▶ CompanionStore (~/.equaxis/projects/<slug>-<hash>/companion/)
                                    │ FIFO queue + inboxes + routines
                                    ▼
                      companion worker / serve (headless)
-                                   │ one Pi JSON subprocess per task
+                                   │ one isolated JSON subprocess per task
                                    ▼
-        .pi/companion/workspaces/<name>/   (teammate's files, writable)
-        .pi/companion/home/<name>/         (teammate's HOME, writable)
+        <companionRoot>/workspaces/<name>/ (teammate's files, writable)
+        <companionRoot>/home/<name>/       (teammate's HOME, writable)
                                    │
                                    ▼
         feed.jsonl + Telegram + ntfy + webhook + desktop notify  (best-effort)
@@ -132,9 +132,9 @@ when `bwrap` is chosen):
 |---|---|
 | `/usr`, `/lib*`, `/bin`, `/sbin`, ssl/hosts/resolv | read-only |
 | project root | read-only |
-| `.pi/companion/workspaces/<name>` | **writable** (the teammate's files) |
-| `.pi/companion/home/<name>` | **writable** (private HOME, `--home isolated`) |
-| `~/.pi/agent/{auth,models,settings}.json` | read-only seed into the private HOME |
+| `<companionRoot>/workspaces/<name>` | **writable** (the teammate's files) |
+| `<companionRoot>/home/<name>` | **writable** (private HOME, `--home isolated`) |
+| `~/.equaxis/agent/{auth,models,settings}.json` | read-only seed into the private HOME (falls back to `~/.pi/agent/`) |
 | `/tmp` | private tmpfs |
 
 - On **macOS**, `buildMacosSeatbeltInvocation` enforces the equivalent read-only
@@ -146,8 +146,7 @@ when `bwrap` is chosen):
 - `--home isolated` (default when sandboxed): the real HOME is **invisible**;
   the teammate gets a fresh HOME seeded with only the three credential/config
   files, re-bound read-only. Sessions and settings are per-teammate.
-- `--home shared`: real HOME read-only except `~/.pi` (Pi's own lock files
-  and session storage — required for provider auth to load at all).
+- `--home shared`: real HOME read-only except `~/.equaxis/agent` (and legacy `~/.pi` if present, for lock files and session storage — required for provider auth to load at all).
 - Bind order matters and is unit-tested: project root ro → private HOME rw →
   workspace rw (later binds shadow earlier ones).
 
@@ -213,7 +212,7 @@ subprocess in that teammate's workspace. What the runtime guarantees:
 | **Parallelism** | `--concurrency N` (default 2). Each task gets its own slot; a teammate never runs two tasks at once, because its workspace and HOME are shared state. `--once` still means exactly one task, and `--maxTasks` caps a batch — both are counted over *claimed* work, so a wide pool cannot overshoot. |
 | **Continuity** | `--context per-teammate` (default) passes a stable `--session-id`, so a task resumes the teammate's own conversation — ask it to remember a codeword and the next task still knows it. The session lives in the teammate's private HOME, so teammates never share a thread. `--context per-task` gives every task a cold start; `companion reset <name>` forgets the conversation on demand. Context grows with use: Pi's compaction settings apply, and `per-task` is the escape hatch. |
 | **Model** | A teammate's `model` is passed to the subprocess as `--provider/--model`; it is validated against the catalog at creation time and again before a run. A bare ambiguous id is refused instead of guessed. |
-| **Live logs** | Every task writes its JSON-mode stream to `.pi/companion/logs/<task-id>.log` as it arrives: `companion logs <id>` locally, or the "log" button in the dashboard / `GET /log/<id>?lines=n`. |
+| **Live logs** | Every task writes its JSON-mode stream to `<companionRoot>/logs/<task-id>.log` as it arrives: `companion logs <id>` locally, or the "log" button in the dashboard / `GET /log/<id>?lines=n`. |
 | **Cancel** | Cancelling a *pending* task finalizes immediately. Cancelling a *running* one records `cancelling`; the worker aborts the process tree and then finalizes `cancelled` with `cancelled while running`. The route never claims a subprocess is dead while it is alive. |
 | **Cost** | Provider-reported usage (`turn_end.message.usage`) is summed per task — turns, tokens, cache reads/writes and `cost.total` — recorded even when the task is cancelled or fails, and rolled into `@teammate` totals shown in `companion status` and the dashboard. |
 
@@ -226,7 +225,7 @@ covered by tests).
 
 ```bash
 npm run companion -- serve --port 7890
-CRED=$(cat .pi/companion/webhook-token)   # 0600, issued on first start
+CRED=$(cat ~/.equaxis/projects/<slug>-<hash>/companion/webhook-token)   # 0600, issued on first start
 
 curl -X POST http://127.0.0.1:7890/task/researcher \
   -H "authorization: Bearer $CRED" \
@@ -395,7 +394,7 @@ download link.
 How it works and what it refuses:
 
 - the worker snapshots the workspace before the run and copies small text
-  files (`<= 64 KB`) into `.pi/companion/artifacts/<taskId>/before/`, then
+  files (`<= 64 KB`) into `<companionRoot>/artifacts/<taskId>/before/`, then
   writes `manifest.json` afterwards — so diffs are real, not reconstructed;
 - `.git`, `node_modules`, `dist`, `build`, `__pycache__`, `.venv` are ignored;
   snapshots cap at 2000 files and lists at 200 entries (`truncated: true`);
@@ -435,7 +434,7 @@ companion revert <task-id> [--force]         # undo it in the teammate's workspa
 
 A headless teammate cannot ask a human anything, so the Reliability Harness
 parks every high-risk tool call in a file-backed queue and polls it for a
-bounded window (`.pi/runtime/approvals/`, `approval.webQueue.timeoutMs`,
+bounded window (`~/.equaxis/projects/<slug>-<hash>/runtime/approvals/`, `approval.webQueue.timeoutMs`,
 default 60s). `companion serve` is the other end of that conversation:
 
 ```bash
@@ -463,7 +462,7 @@ buttons; the section is hidden when there is nothing to decide.
 ## Notifications
 
 Every task completion, failure, hire or budget-exceeded event appends to
-`.pi/companion/feed.jsonl` (always), then tries, in order, whichever is
+`<companionRoot>/feed.jsonl` (always), then tries, in order, whichever is
 configured: Telegram (`COMPANION_TELEGRAM_TOKEN` + `COMPANION_TELEGRAM_CHAT_ID`),
 ntfy (`COMPANION_NTFY_URL`), generic JSON webhook (`COMPANION_WEBHOOK_URL`), and
 desktop notification (Linux `notify-send`, macOS `osascript`, Windows PowerShell
@@ -511,10 +510,10 @@ systemctl --user enable --now equaxis-companion.service
 journalctl --user -u equaxis-companion.service -f
 ```
 
-## State layout (all gitignored)
+## State layout (isolated under `~/.equaxis/projects/<slug>-<hash>/companion/`, never pollutes workspace)
 
 ```
-.pi/companion/
+~/.equaxis/projects/<slug>-<hash>/companion/
   teammates.json   profiles: persona, workspace, model, stats
   queue.json       FIFO task queue (pending/running/done/failed/cancelled)
   messages.json    inbox messages (drain-on-read)

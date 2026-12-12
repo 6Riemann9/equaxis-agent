@@ -213,11 +213,18 @@ function getRelativeProjectSubPath(parentNormKey: string, targetNormPath: string
  * 判断相对子路径是否属于项目内部隔离目录（Worktree 或 Companion 队友工作区）。
  */
 function isInternalProjectSubPath(parentNormKey: string, targetNormPath: string): boolean {
+  if (
+    /\/\.equaxis\/projects\/[^/]+\/(?:runtime\/worktrees|companion\/workspaces)(?:\/|$)/i.test(targetNormPath)
+  ) {
+    return true;
+  }
   const rel = getRelativeProjectSubPath(parentNormKey, targetNormPath);
   if (!rel) return false;
   return (
     rel.startsWith("/.worktrees/") ||
     rel.startsWith("/.equaxis/worktrees/") ||
+    rel.startsWith("/.equaxis/runtime/worktrees/") ||
+    rel.startsWith("/.equaxis/companion/workspaces/") ||
     rel.startsWith("/.pi/runtime/worktrees/") ||
     rel.startsWith("/.pi/companion/workspaces/")
   );

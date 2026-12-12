@@ -10,6 +10,7 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { ISOLATED_SANDBOX_BACKENDS } from "#protocol/permission";
+import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { createSandboxSpec, validateSandboxSpec } from "#protocol/sandbox-spec";
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import { canonicalIpv6Key, isTunFakeIp } from "#sandbox/ip-policy";
@@ -708,7 +709,7 @@ test("listCheckpoints and pruneCheckpoints preserve deterministic newest-first o
 
   const sharedCreatedAt = "2026-12-03T12:00:00.000Z";
   for (const [id, seq] of [["cp-z", first.createdSeq], ["cp-a", second.createdSeq]]) {
-    const metaPath = path.join(root, ".pi", "runtime", "checkpoints", id, "meta.json");
+    const metaPath = path.join(resolveProjectRuntimeDir(root, { defaultSubdir: "checkpoints" }), id, "meta.json");
     const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
     meta.createdAt = sharedCreatedAt;
     meta.createdSeq = seq;
@@ -1746,7 +1747,7 @@ test("workspace-guard checkpoints block ID/backupRel traversal, remove dangling 
     files: [insideFile, path.join(root, "new-dangling-link")]
   });
   assert.equal(validCp.id, "cp-good");
-  const metaPath = path.join(root, ".pi", "runtime", "checkpoints", "cp-good", "meta.json");
+  const metaPath = path.join(resolveProjectRuntimeDir(root, { defaultSubdir: "checkpoints" }), "cp-good", "meta.json");
   const metaJson = JSON.parse(fs.readFileSync(metaPath, "utf8"));
 
   // 3a. 若在 !existed 处新建指向工作区内的悬空符号链接，restoreCheckpoint 使用 lstatSync 精准删除之

@@ -135,7 +135,7 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
     parameters: Type.Object({}),
     async execute(_toolCallId, _params): Promise<AgentToolResult<{ enabled: boolean; status: GoalStatus | null }>> {
       if (!config.enabled) {
-        return { content: [{ type: "text", text: "Goal state is disabled (.pi/equaxis.json goalState.enabled)." }], details: { enabled: false, status: null } };
+        return { content: [{ type: "text", text: "Goal state is disabled (.equaxis/equaxis.json goalState.enabled)." }], details: { enabled: false, status: null } };
       }
       const status = ensureStore().status();
       const active = status.active;
@@ -154,7 +154,7 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
       "Durable goal state: status | activate <id> <objective> | update <objective> | gate <name> <satisfy|block|open> [detail] | todo <text> | claim <todoId> | done <todoId> | evidence <kind> <detail> | spend <tokens> | should-run | wake | schedule | handoff <to> [note] | complete [summary]",
     handler: async (args, ctx) => {
       if (!config.enabled) {
-        ctx.ui.notify("Goal state is disabled (.pi/equaxis.json goalState.enabled)", "info");
+        ctx.ui.notify("Goal state is disabled (.equaxis/equaxis.json goalState.enabled)", "info");
         return;
       }
       const current = ensureStore();

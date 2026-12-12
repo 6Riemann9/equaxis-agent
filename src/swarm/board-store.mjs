@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { assertPathInside } from "#sandbox/workspace-guard";
+import { assertPathInsideProjectOrRuntime, listProjectRuntimeCandidateDirs, resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { loadEquaxisConfig } from "../equaxis-config.mjs";
 
 const SWARM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -84,18 +84,24 @@ export function sanitizeSwarmId(rawId = "default") {
 }
 
 /**
- * 列出工作区 `.pi/runtime/swarms` 下已落盘的全部 Swarm ID。
+ * 列出项目已落盘的全部 Swarm ID（新隔离目录优先，兼容工作区遗留目录）。
  */
 export function listSwarmIds(projectRoot = process.cwd()) {
-  const swarmsRoot = path.join(path.resolve(projectRoot), ".pi", "runtime", "swarms");
-  if (!fs.existsSync(swarmsRoot)) return [];
   const ids = [];
-  for (const entry of fs.readdirSync(swarmsRoot, { withFileTypes: true })) {
-    if (entry.isDirectory() && !entry.name.startsWith(".")) {
-      try {
-        ids.push(sanitizeSwarmId(entry.name));
-      } catch {
-        // catch-ok: 忽略非法的 Swarm 目录名
+  const seen = new Set();
+  for (const swarmsRoot of listProjectRuntimeCandidateDirs(projectRoot, { defaultSubdir: "swarms" })) {
+    if (!fs.existsSync(swarmsRoot)) continue;
+    for (const entry of fs.readdirSync(swarmsRoot, { withFileTypes: true })) {
+      if (entry.isDirectory() && !entry.name.startsWith(".")) {
+        try {
+          const safe = sanitizeSwarmId(entry.name);
+          if (!seen.has(safe)) {
+            seen.add(safe);
+            ids.push(safe);
+          }
+        } catch {
+          // catch-ok: 忽略非法的 Swarm 目录名
+        }
       }
     }
   }
@@ -103,12 +109,23 @@ export function listSwarmIds(projectRoot = process.cwd()) {
 }
 
 /**
- * 解析指定 Swarm 的持久化运行目录（`.pi/runtime/swarms/<swarmId>`）。
+ * 解析指定 Swarm 的持久化运行目录（默认为 `~/.equaxis/projects/<slug>-<hash12>/runtime/swarms/<swarmId>`）。
  */
 export function resolveSwarmDir(projectRoot, swarmId = "default") {
   const root = path.resolve(projectRoot ?? process.cwd());
   const safeId = sanitizeSwarmId(swarmId);
-  return assertPathInside(path.join(".pi", "runtime", "swarms", safeId), root).absPath;
+  const primarySwarmsRoot = resolveProjectRuntimeDir(root, { defaultSubdir: "swarms" });
+  const primary = path.join(primarySwarmsRoot, safeId);
+  if (fs.existsSync(primary)) {
+    return assertPathInsideProjectOrRuntime(primary, root, { baseDirForRelative: primarySwarmsRoot }).absPath;
+  }
+  for (const candRoot of listProjectRuntimeCandidateDirs(root, { defaultSubdir: "swarms" })) {
+    const legacy = path.join(candRoot, safeId);
+    if (fs.existsSync(legacy)) {
+      return assertPathInsideProjectOrRuntime(legacy, root, { baseDirForRelative: candRoot }).absPath;
+    }
+  }
+  return assertPathInsideProjectOrRuntime(primary, root, { baseDirForRelative: primarySwarmsRoot }).absPath;
 }
 
 /**

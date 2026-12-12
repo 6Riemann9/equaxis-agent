@@ -1,3 +1,5 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -5,6 +7,105 @@ import path from "node:path";
  * Hooks 五大生命周期 Schema、字段白名单、matcher 匹配语义与日志规范化单一事实源。
  * 零内部依赖（仅使用 node:* 内建模块），同时服务 CLI Hooks 引擎与 Desktop 设置中心。
  */
+
+const WINDOWS_EXTENDED_PREFIX_RE = /^\\\\\?\\/;
+
+function resolveHooksUserHomeDir(homeDir, env = process.env, platform = process.platform) {
+  const raw = typeof homeDir === "string" ? homeDir.trim() : "";
+  if (raw) {
+    const resolved = path.resolve(raw);
+    const base = path.basename(resolved).toLowerCase();
+    const parent = path.basename(path.dirname(resolved)).toLowerCase();
+    if (base === "agent" && (parent === ".pi" || parent === ".equaxis")) {
+      return path.dirname(path.dirname(resolved));
+    }
+    return resolved;
+  }
+  const eqHome =
+    (typeof env?.EQUAXIS_HOME === "string" && env.EQUAXIS_HOME.trim()) ||
+    (typeof env?.EQUAXIS_E2E_HOME === "string" && env.EQUAXIS_E2E_HOME.trim()) ||
+    "";
+  if (eqHome) return path.resolve(eqHome);
+  const home = typeof env?.HOME === "string" ? env.HOME.trim() : "";
+  const userProfile = typeof env?.USERPROFILE === "string" ? env.USERPROFILE.trim() : "";
+  if (platform === "win32") {
+    if (home && !home.startsWith("/")) return path.resolve(home);
+    if (userProfile) return path.resolve(userProfile);
+    return os.homedir();
+  }
+  if (home) return path.resolve(home);
+  if (userProfile) return path.resolve(userProfile);
+  return os.homedir();
+}
+
+function resolveHooksGitCommonRoot(startPath) {
+  let cursor = path.resolve(String(startPath || process.cwd()));
+  while (true) {
+    if (path.basename(cursor).toLowerCase() === "node_modules") break;
+    const dotGit = path.join(cursor, ".git");
+    try {
+      const st = fs.lstatSync(dotGit);
+      let gitDir = "";
+      if (st.isDirectory() || st.isSymbolicLink()) {
+        const target = st.isSymbolicLink() ? fs.realpathSync.native(dotGit) : dotGit;
+        if (fs.existsSync(path.join(target, "HEAD"))) gitDir = target;
+      } else if (st.isFile()) {
+        const raw = fs.readFileSync(dotGit, "utf8");
+        const m = raw.match(/^\s*gitdir:\s*(.+?)\s*$/im);
+        if (m?.[1]) {
+          const cand = path.resolve(cursor, m[1]);
+          if (fs.existsSync(path.join(cand, "HEAD"))) gitDir = cand;
+        }
+      }
+      if (gitDir) {
+        let commonDir = gitDir;
+        const commonFile = path.join(gitDir, "commondir");
+        if (fs.existsSync(commonFile)) {
+          const rel = fs.readFileSync(commonFile, "utf8").trim();
+          if (rel) commonDir = path.resolve(gitDir, rel);
+        }
+        const root =
+          path.basename(commonDir).toLowerCase() === ".git" ? path.dirname(commonDir) : commonDir;
+        try {
+          return fs.realpathSync.native(root).replace(WINDOWS_EXTENDED_PREFIX_RE, "");
+        } catch {
+          // catch-ok: realpath 解析失败时回退词法路径
+          return root;
+        }
+      }
+    } catch {
+      // catch-ok: 无权访问或无 .git 时继续向父目录探测
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  const fallback = path.resolve(String(startPath || process.cwd()));
+  try {
+    return fs.realpathSync.native(fallback).replace(WINDOWS_EXTENDED_PREFIX_RE, "");
+  } catch {
+    // catch-ok: 目标目录尚不存在时返回词法绝对路径
+    return fallback;
+  }
+}
+
+function resolveHooksProjectRuntimeDirPure(cwd, options = {}) {
+  const canonical = resolveHooksGitCommonRoot(cwd);
+  let normalized = path.resolve(canonical).replace(/\\/g, "/");
+  if (normalized.length > 1) normalized = normalized.replace(/\/+$/, "");
+  if (process.platform === "win32") normalized = normalized.toLowerCase();
+  const rawBase = path.posix.basename(normalized);
+  const cleanedBase = /^[A-Za-z]:$/.test(rawBase) ? "drive" : rawBase;
+  const slug =
+    cleanedBase
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32) || "workspace";
+  const hash = crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+  const baseHome = resolveHooksUserHomeDir(options.homeDir, options.env ?? process.env);
+  return path.join(baseHome, ".equaxis", "projects", `${slug}-${hash}`, "runtime");
+}
 
 /** Hooks 五大生命周期事件列表 */
 export const HOOK_LIFECYCLE_EVENTS = Object.freeze([
@@ -31,7 +132,7 @@ export const DEFAULT_HOOK_TIMEOUT_MS = 5_000;
 export const MAX_HOOK_RULES = 200;
 export const DEFAULT_HOOK_MAX_LOG_ENTRIES = 200;
 export const DEFAULT_HOOK_MAX_OUTPUT_BYTES = 16 * 1024;
-export const DEFAULT_HOOKS_LOG_REL_PATH = path.join(".pi", "runtime", "hooks-log.jsonl");
+export const DEFAULT_HOOKS_LOG_REL_PATH = path.join(".equaxis", "runtime", "hooks-log.jsonl");
 
 export const HOOK_ALLOWED_ROOT_KEYS = Object.freeze(["version", "schemaVersion", "hooks"]);
 export const HOOK_ALLOWED_RULE_KEYS = Object.freeze([
@@ -61,11 +162,24 @@ function isPlainObject(value) {
 }
 
 /**
- * 解析项目级 Hooks 配置文件路径（`.pi/hooks.json`）。
+ * 解析项目级 Hooks 配置文件读路径（优先 `.equaxis/hooks.json`，兼容已有 `.pi/hooks.json`）。
  * @param {string} [cwd]
  */
 export function projectHooksConfigPath(cwd = process.cwd()) {
-  return path.join(path.resolve(String(cwd || process.cwd())), ".pi", "hooks.json");
+  const resolved = path.resolve(String(cwd || process.cwd()));
+  const primary = path.join(resolved, ".equaxis", "hooks.json");
+  if (fs.existsSync(primary)) return primary;
+  const legacy = path.join(resolved, ".pi", "hooks.json");
+  if (fs.existsSync(legacy)) return legacy;
+  return primary;
+}
+
+/**
+ * 解析项目级 Hooks 配置文件写路径（固定写入 `.equaxis/hooks.json`）。
+ * @param {string} [cwd]
+ */
+export function projectHooksWritePath(cwd = process.cwd()) {
+  return path.join(path.resolve(String(cwd || process.cwd())), ".equaxis", "hooks.json");
 }
 
 /**
@@ -77,11 +191,12 @@ export function globalHooksConfigPath(homeDir = os.homedir()) {
 }
 
 /**
- * 解析 Hooks 默认 JSONL 运行日志路径（`.pi/runtime/hooks-log.jsonl`）。
+ * 解析 Hooks 默认 JSONL 运行日志路径（隔离至 `~/.equaxis/projects/<slug>-<hash12>/runtime/hooks-log.jsonl`）。
  * @param {string} [cwd]
+ * @param {{ homeDir?: string; env?: NodeJS.ProcessEnv }} [options]
  */
-export function defaultHooksLogPath(cwd = process.cwd()) {
-  return path.join(path.resolve(String(cwd || process.cwd())), DEFAULT_HOOKS_LOG_REL_PATH);
+export function defaultHooksLogPath(cwd = process.cwd(), options = {}) {
+  return path.join(resolveHooksProjectRuntimeDirPure(cwd, options), "hooks-log.jsonl");
 }
 
 /**

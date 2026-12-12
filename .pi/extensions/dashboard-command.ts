@@ -205,7 +205,10 @@ export default function dashboardCommandExtension(pi: ExtensionAPI) {
     }).status();
 
     let skillsCount = 0;
-    const skillsDir = path.resolve(cwd, String(cfg?.skills?.rootDir ?? ".pi/skills"));
+    const rawSkillsDir = String(cfg?.skills?.rootDir ?? ".equaxis/skills");
+    const primarySkillsDir = path.resolve(cwd, rawSkillsDir);
+    const legacySkillsDir = path.resolve(cwd, ".pi/skills");
+    const skillsDir = fs.existsSync(primarySkillsDir) ? primarySkillsDir : legacySkillsDir;
     if (cfg?.skills?.enabled !== false && fs.existsSync(skillsDir)) {
       try {
         skillsCount = loadSkillsFromDirectory(skillsDir).length;

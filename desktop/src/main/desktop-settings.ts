@@ -10,7 +10,10 @@ export {
   defaultHooksConfigPath,
   defaultMcpServersPath,
   defaultSettingsPath,
-  defaultUserSkillsDir
+  defaultUserSkillsDir,
+  resolveEquaxisAgentDir,
+  resolvePiAgentDir,
+  resolveReadableAgentFile
 } from "./settings/shared.js";
 
 export {

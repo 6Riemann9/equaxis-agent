@@ -181,6 +181,22 @@ export function appendDictationTranscript(existingDraft: string, transcript: str
   return isBothAsciiWord ? `${current} ${cleanTranscript}` : `${current}${cleanTranscript}`;
 }
 
+/**
+ * 清洗桌面端语音 RPC 返回的异常文本，剥离 Electron IPC 远程调用前缀并保持简洁可读。
+ */
+export function formatVoiceErrorMessage(raw: unknown): string {
+  let msg = raw instanceof Error ? raw.message : String(raw ?? "");
+  msg = msg.trim();
+  // 循环剥离多层 IPC/Error 包装前缀
+  for (let i = 0; i < 4; i += 1) {
+    const strippedIpc = msg.replace(/^Error invoking remote method '[^']+':\s*/i, "");
+    const strippedErr = strippedIpc.replace(/^Error:\s*/i, "").trim();
+    if (strippedErr === msg) break;
+    msg = strippedErr;
+  }
+  return msg;
+}
+
 /** 表示在 STT 下拉选项中选择“手动自定义输入”的哨兵值。 */
 export const VOICE_CUSTOM_OPTION = "__custom__";
 
@@ -347,28 +363,28 @@ export const LOCAL_WHISPER_MODEL_PRESETS: readonly VoicePresetOption[] = [
   }
 ];
 
-/** 本地 Whisper CLI 可执行命令预设。 */
+/** 本地 Whisper 引擎/命令预设。 */
 export const LOCAL_WHISPER_BINARY_PRESETS: readonly VoicePresetOption[] = [
   {
     value: "whisper",
-    labelZh: "whisper（OpenAI Whisper Python CLI）",
-    labelEn: "whisper (OpenAI Whisper CLI)",
-    descriptionZh: "pip / pipx 安装的默认命令",
-    descriptionEn: "Default command from pip / pipx openai-whisper"
-  },
-  {
-    value: "whisper-cli",
-    labelZh: "whisper-cli（whisper.cpp CLI）",
-    labelEn: "whisper-cli (whisper.cpp)",
-    descriptionZh: "C++ 原生轻量发行版常用命令",
-    descriptionEn: "Native whisper.cpp CLI binary"
+    labelZh: "whisper（自动探测：CLI 或本机 faster-whisper）",
+    labelEn: "whisper (Auto: CLI or Python faster-whisper)",
+    descriptionZh: "优先调用 whisper CLI；未安装时自动使用本机 Python faster-whisper 引擎",
+    descriptionEn: "Tries whisper CLI first, then falls back cleanly to Python faster-whisper"
   },
   {
     value: "faster-whisper",
-    labelZh: "faster-whisper（Faster-Whisper CLI）",
-    labelEn: "faster-whisper (Faster-Whisper CLI)",
-    descriptionZh: "CTranslate2 加速推理版本",
-    descriptionEn: "CTranslate2-accelerated Whisper CLI"
+    labelZh: "faster-whisper（直连 Python 加速引擎）",
+    labelEn: "faster-whisper (Python CTranslate2)",
+    descriptionZh: "直接调用本机 Python faster-whisper，无需独立 CLI 或系统 ffmpeg",
+    descriptionEn: "Runs Python faster-whisper directly without a standalone CLI or ffmpeg"
+  },
+  {
+    value: "whisper-cli",
+    labelZh: "whisper-cli（whisper.cpp 原生 CLI）",
+    labelEn: "whisper-cli (whisper.cpp CLI)",
+    descriptionZh: "C++ 原生轻量发行版命令行（需配合 ggml 模型路径；缺失时可回退）",
+    descriptionEn: "Native whisper.cpp CLI binary (falls back to Python if unavailable)"
   }
 ];
 

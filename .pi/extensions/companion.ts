@@ -10,6 +10,11 @@ import { listPendingApprovals, writeApprovalDecision } from "../../src/approval-
 import { artifactDiff, buildTaskPatch, readManifest, revertTask } from "../../src/companion-artifacts.mjs";
 import { loadEquaxisConfigLayers } from "../../src/equaxis-config.mjs";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
+import {
+  findEquaxisProjectRoot,
+  listProjectCompanionCandidateDirs,
+  resolveProjectCompanionDir
+} from "#protocol/equaxis-paths";
 
 const BACKEND_TIERS = [
   { id: "directory", tier: "host" },
@@ -41,17 +46,19 @@ async function listBackends() {
  */
 
 function findProjectRoot(start: string): string {
-  let current = path.resolve(start);
-  while (true) {
-    if (fs.existsSync(path.join(current, ".pi", "equaxis.json"))) return current;
-    const parent = path.dirname(current);
-    if (parent === current) return path.resolve(start);
-    current = parent;
-  }
+  return findEquaxisProjectRoot(start, { fallbackRoot: start });
 }
 
 function openStore(cwd: string): CompanionStore {
-  return CompanionStore.open(path.join(findProjectRoot(cwd), ".pi", "companion"));
+  const projectRoot = findProjectRoot(cwd);
+  const primary = resolveProjectCompanionDir(projectRoot);
+  if (fs.existsSync(primary)) return CompanionStore.open(primary);
+  for (const cand of listProjectCompanionCandidateDirs(projectRoot)) {
+    if (fs.existsSync(path.join(cand, "teammates.json"))) {
+      return CompanionStore.open(cand);
+    }
+  }
+  return CompanionStore.open(primary);
 }
 
 interface TeammateRecord {
@@ -512,7 +519,7 @@ export default function companionExtension(pi: ExtensionAPI): void {
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): ToolReturn {
       const root = findProjectRoot(resolveCwd(ctx));
-      let traceDir = ".pi/runtime";
+      let traceDir = ".equaxis/runtime";
       try {
         traceDir = loadEquaxisConfigLayers(root).effective?.reliability?.traceDir ?? traceDir;
       } catch {
@@ -857,7 +864,7 @@ export default function companionExtension(pi: ExtensionAPI): void {
           }
           case "approvals": {
             const root = findProjectRoot(cwd);
-            let traceDir = ".pi/runtime";
+            let traceDir = ".equaxis/runtime";
             try {
               traceDir = loadEquaxisConfigLayers(root).effective?.reliability?.traceDir ?? traceDir;
             } catch {

@@ -157,10 +157,16 @@ test("B2: swarmListOperation/swarmOverviewOperation 只读不创建 .hub-cli-* �
   fs.mkdirSync(scratchDir, { recursive: true });
 
   const prevHubEnv = process.env.EQUAXIS_HUB_STATE_DIR;
+  const prevEqHome = process.env.EQUAXIS_HOME;
+  const isolatedHome = path.join(baseDir, "eq-home");
+  fs.mkdirSync(isolatedHome, { recursive: true });
+  process.env.EQUAXIS_HOME = isolatedHome;
   delete process.env.EQUAXIS_HUB_STATE_DIR;
   t.after(() => {
     if (prevHubEnv === undefined) delete process.env.EQUAXIS_HUB_STATE_DIR;
     else process.env.EQUAXIS_HUB_STATE_DIR = prevHubEnv;
+    if (prevEqHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqHome;
   });
 
   const workspaceAuth = new main.WorkspaceAuthManager({

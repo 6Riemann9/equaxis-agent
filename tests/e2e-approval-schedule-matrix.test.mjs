@@ -152,7 +152,8 @@ test("并发审批竞态解决、队列状态清理与 L1 审计溯源 E2E", asy
     summary: "old request",
     reason: "stale"
   });
-  const expiredReqFile = path.join(projectRoot, traceDir, "approvals", "requests", "tc-expired.json");
+  const { resolveProjectRuntimeDir } = await import("#protocol/equaxis-paths");
+  const expiredReqFile = path.join(resolveProjectRuntimeDir(projectRoot, { rawDir: traceDir }), "approvals", "requests", "tc-expired.json");
   const expiredJson = JSON.parse(fs.readFileSync(expiredReqFile, "utf8"));
   expiredJson.requestedAt = new Date(Date.now() - 60_000).toISOString();
   fs.writeFileSync(expiredReqFile, JSON.stringify(expiredJson, null, 2), "utf8");

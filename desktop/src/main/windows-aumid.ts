@@ -5,6 +5,34 @@ import path from "node:path";
 /** 允许注册的 Windows AppUserModelId 字符白名单，防止注册表路径与命令参数注入 */
 export const AUMID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
+/** 生产打包态固定使用的 Windows AUMID */
+export const PACKAGED_WINDOWS_AUMID = "dev.equaxis.desktop";
+/** 品牌化开发二进制（如 equaxis-desktop.exe）使用的隔离开发态 AUMID */
+export const BRANDED_DEV_WINDOWS_AUMID = "dev.equaxis.desktop.dev";
+/** 回退使用裸 electron.exe 时保留的隔离 AUMID，防止反向污染品牌化开发态图标缓存 */
+export const FALLBACK_DEV_WINDOWS_AUMID = "dev.equaxis.desktop.live";
+
+/**
+ * 解析当前桌面端实例应使用的 Windows AppUserModelId：
+ * - 生产打包态固定返回 `dev.equaxis.desktop`；
+ * - 未打包且可执行文件名非裸 `electron(.exe)`（即已品牌化副本 `equaxis-desktop.exe`）时
+ *   返回全新隔离的 `dev.equaxis.desktop.dev`，与被历史裸 `electron.exe` 污染的缓存彻底解耦；
+ * - 若退回裸 `electron.exe` 运行，仅使用 `dev.equaxis.desktop.live`，防止再次污染开发态主 AUMID。
+ */
+export function resolveWindowsAppUserModelId(params: {
+  isPackaged: boolean;
+  execPath?: string;
+}): string {
+  if (params.isPackaged) {
+    return PACKAGED_WINDOWS_AUMID;
+  }
+  const baseName = typeof params.execPath === "string" ? path.win32.basename(params.execPath.trim()).toLowerCase() : "";
+  if (baseName && baseName !== "electron.exe" && baseName !== "electron") {
+    return BRANDED_DEV_WINDOWS_AUMID;
+  }
+  return FALLBACK_DEV_WINDOWS_AUMID;
+}
+
 export type RegExecFileFn = (
   file: string,
   args: string[],

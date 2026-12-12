@@ -631,9 +631,12 @@ export function createHarnessHooksRunner(options) {
           const argv = process.argv.slice(2);
           const isRpcMode = options.isRpcMode ?? argv.some((a, i) => a === "--mode=rpc" || (a === "--mode" && argv[i + 1] === "rpc"));
           if (!isRpcMode && ctx?.hasUI && typeof ctx?.ui?.confirm === "function") {
+            const hookConfigHint = fs.existsSync(path.join(hookCwd, ".equaxis", "hooks.json"))
+              ? ".equaxis/hooks.json"
+              : ".pi/hooks.json";
             const approved = await ctx.ui.confirm(
               "Equaxis 工作区信任确认",
-              `工作区 ${hookCwd} 包含项目级 .pi/hooks.json，首次启用前需确认信任；拒绝将继续跳过项目钩子。是否信任此工作区？`
+              `工作区 ${hookCwd} 包含项目级 ${hookConfigHint}，首次启用前需确认信任；拒绝将继续跳过项目钩子。是否信任此工作区？`
             );
             if (approved) {
               trustWorkspace(hookCwd, {

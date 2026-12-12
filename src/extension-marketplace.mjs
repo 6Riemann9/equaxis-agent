@@ -358,7 +358,14 @@ export async function loadMarketplaceRegistry({ projectRoot, registryPath, regis
 }
 
 function marketplaceLockPath(projectRoot) {
-  return path.join(path.resolve(projectRoot), ".pi", "marketplace", "installed.lock.json");
+  const primary = path.join(path.resolve(projectRoot), ".equaxis", "marketplace", "installed.lock.json");
+  if (fs.existsSync(primary)) return primary;
+  const legacy = path.join(path.resolve(projectRoot), ".pi", "marketplace", "installed.lock.json");
+  return fs.existsSync(legacy) ? legacy : primary;
+}
+
+function marketplaceLockWritePath(projectRoot) {
+  return path.join(path.resolve(projectRoot), ".equaxis", "marketplace", "installed.lock.json");
 }
 
 export function readMarketplaceLock(projectRoot) {
@@ -372,7 +379,7 @@ export function readMarketplaceLock(projectRoot) {
 }
 
 function writeMarketplaceLockAtomic(projectRoot, lockData) {
-  const lockFile = marketplaceLockPath(projectRoot);
+  const lockFile = marketplaceLockWritePath(projectRoot);
   fs.mkdirSync(path.dirname(lockFile), { recursive: true });
   const tmpFile = `${lockFile}.tmp-${process.pid}-${Date.now()}`;
   fs.writeFileSync(tmpFile, `${JSON.stringify(lockData, null, 2)}\n`, "utf8");
@@ -460,7 +467,7 @@ export function installMarketplacePackage({ projectRoot, pkg, registry, trustedK
     return { ok: false, code: dryRun.code, reason: dryRun.reason, packageId: pkg?.id, version: pkg?.version, verification: dryRun.verification, auditReport: dryRun.auditReport };
   }
   const resolvedRoot = path.resolve(projectRoot);
-  const pkgBaseDir = path.join(resolvedRoot, ".pi", "marketplace", "packages", pkg.id);
+  const pkgBaseDir = path.join(resolvedRoot, ".equaxis", "marketplace", "packages", pkg.id);
   const targetDir = path.join(pkgBaseDir, pkg.version);
   const stagingDir = path.join(pkgBaseDir, `.stage-${pkg.version}-${process.pid}-${Date.now()}`);
   fs.mkdirSync(pkgBaseDir, { recursive: true });

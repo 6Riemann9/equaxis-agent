@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { StaleEditGuard } from "#sandbox/workspace-guard";
 import { applyMultiEdit, MultiEditError } from "../src/code-edit-atomic.mjs";
 import { createMemoryLspTransport } from "../src/lsp-client.mjs";
@@ -461,8 +462,10 @@ test("context-hygiene: 超大 tool_result 自动转储与头尾预览，session_
 
   assert.equal(spilledEvent.isError, true, "转储必须保留原有 isError 状态");
   const replaced = spilledEvent.content[0].text;
-  const logFile = path.join(cwd, ".pi", "runtime", "tool-outputs", "call_big_lines.log");
+  const toolOutputsDir = resolveProjectRuntimeDir(cwd, { defaultSubdir: "tool-outputs" });
+  const logFile = path.join(toolOutputsDir, "call_big_lines.log");
   assert.equal(fs.existsSync(logFile), true);
+  assert.equal(fs.existsSync(path.join(cwd, ".pi")), false, "外部工作区不应产生 .pi 运行时目录");
   assert.equal(fs.readFileSync(logFile, "utf8"), fullLogText);
   assert.ok(replaced.includes("LINE_1_PAYLOAD") && replaced.includes(`LINE_${HEAD_LINES}_PAYLOAD`), "应包含头 60 行");
   assert.ok(!replaced.includes(`LINE_${HEAD_LINES + 5}_PAYLOAD`), "中间行应已省略");
@@ -479,7 +482,7 @@ test("context-hygiene: 超大 tool_result 自动转储与头尾预览，session_
     isError: false
   });
   assert.ok(byteSpill.content[0].text.length < widePayload.length);
-  assert.ok(fs.existsSync(path.join(cwd, ".pi", "runtime", "tool-outputs", "call_bytes.log")));
+  assert.ok(fs.existsSync(path.join(toolOutputsDir, "call_bytes.log")));
   assert.match(byteSpill.content[0].text, /read\(\{[\s\S]*offset:\s*1[\s\S]*limit:\s*200/);
 
   // 4.1) read 工具溢写额外提示针对原文件传 offset/limit；settings_panel / web_crawl 享受 2x 字节与 3x 行数宽限

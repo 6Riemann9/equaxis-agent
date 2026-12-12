@@ -13,10 +13,10 @@ import {
 
 const DOCTOR_REMEDIATIONS = Object.freeze({
   "pi-dependency": "Run `equaxis setup` or `npm ci` in the Equaxis runtime root",
-  "runtime-files": "Ensure `packages/*` and `.pi/extensions/contracts.json` exist in runtimeRoot",
-  "unified-config": "Run `equaxis config migrate --write` or check `.pi/equaxis.json` syntax",
+  "runtime-files": "Ensure `packages/*` and runtime extensions manifest exist in runtimeRoot",
+  "unified-config": "Run `equaxis config migrate --write` or check `.equaxis/equaxis.json` syntax",
   "extension-contracts": "Run `npm run check` to identify broken extension manifests",
-  "provider-credentials": "Run `/login` inside Equaxis or set DEEPSEEK_API_KEY / OPENAI_API_KEY / ~/.pi/agent/auth.json"
+  "provider-credentials": "Run `/login` inside Equaxis or set DEEPSEEK_API_KEY / OPENAI_API_KEY / ~/.equaxis/agent/auth.json"
 });
 
 /**

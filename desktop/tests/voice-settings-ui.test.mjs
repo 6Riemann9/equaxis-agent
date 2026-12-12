@@ -51,7 +51,7 @@ async function loadCompiledModules() {
           contents: [
             'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
             'export { VoiceSettingsSection } from "./src/renderer/components/settings/VoiceSettingsSection.tsx";',
-            'export { normalizeVoiceSettings, resolveDictationStrategy } from "./src/renderer/lib/voice-dictation.ts";'
+            'export { formatVoiceErrorMessage, normalizeVoiceSettings, resolveDictationStrategy } from "./src/renderer/lib/voice-dictation.ts";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -264,4 +264,19 @@ test("voice-dictation normalizeVoiceSettings 与 resolveDictationStrategy 覆盖
     ),
     "unsupported"
   );
+});
+
+test("formatVoiceErrorMessage 正确剥离 Electron IPC 包装前缀", async () => {
+  const { formatVoiceErrorMessage } = await loadCompiledModules();
+
+  assert.equal(
+    formatVoiceErrorMessage(
+      new Error(
+        "Error invoking remote method 'equaxis:settingsVoiceTranscribe': Error: Local Whisper failed: model download error"
+      )
+    ),
+    "Local Whisper failed: model download error"
+  );
+  assert.equal(formatVoiceErrorMessage("  Error: plain message  "), "plain message");
+  assert.equal(formatVoiceErrorMessage(""), "");
 });

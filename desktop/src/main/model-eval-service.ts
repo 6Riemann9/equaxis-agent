@@ -139,7 +139,7 @@ function killTimedOutChild(child: ChildProcess): void {
 
 async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Promise<ModelCompareRunnerOutput> {
   const piEntry = path.join(req.repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
-  if (!fs.existsSync(piEntry)) throw new Error(`Pi CLI entry not found: ${piEntry}`);
+  if (!fs.existsSync(piEntry)) throw new Error(`Agent CLI entry not found: ${piEntry}`);
 
   const cliCfg = await resolvePiEphemeralCliConfig({
     repoRoot: req.repoRoot, piAgentHomeDir: req.piAgentHomeDir, provider: req.target.provider, model: req.target.model, thinkingLevels: req.target.thinkingLevels

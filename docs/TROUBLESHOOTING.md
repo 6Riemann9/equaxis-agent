@@ -31,9 +31,9 @@
 - **现象**：切换模型报错或 `equaxis doctor` 显示 Provider 未就绪。
 - **排查点**：
   1. 运行 `equaxis model list` 查看 `main` 与各功能槽位当前解析到的模型及凭据来源；
-  2. 核对优先级链：环境变量（`OPENAI_API_KEY` 等）-> `$PI_CODING_AGENT_DIR/auth.json`（默认 `~/.pi/agent/auth.json`）-> 项目级 `.pi/auth.json`；
+  2. 核对优先级链：环境变量（`OPENAI_API_KEY` 等）-> `$EQUAXIS_AGENT_DIR/auth.json` / `$PI_CODING_AGENT_DIR/auth.json`（默认 `~/.equaxis/agent/auth.json`，兼容迁移 `~/.pi/agent/auth.json`）-> 项目级 `.equaxis/auth.json` / `.pi/auth.json`；
   3. 若在 **Equaxis Desktop** 保存过密钥，检查 `auth.json` 中是否写入了 `storage: "equaxis-safe-storage"` 与 `${EQUAXIS_VAULT_KEY_<PROVIDER>}` 占位符——桌面主进程会在内存中将其展开注入子进程；直接在纯外部终端运行 CLI 时请确保通过 `/login` 或环境变量提供明文可用凭据；
-  4. 确认自定义网关声明已正确放置在 `~/.pi/agent/models.json` 或 `.pi/models.json`（见 [PROVIDER.md](PROVIDER.md)）。
+  4. 确认自定义网关声明已正确放置在 `~/.equaxis/agent/models.json` 或 `.equaxis/models.json`（见 [PROVIDER.md](PROVIDER.md)）。
 
 ### 2. Windows 平台特有问题（PowerShell / AppContainer / Spawn / Junction）
 
@@ -56,8 +56,8 @@
 ### 4. `StaleEditGuard`、循环刹车与费用熔断阻断执行
 
 - **`StaleEditGuard` 拒绝写入**：智能体读取文件后，底层文件被你或外部 IDE/格式化工具修改过。让智能体重新 `read` 该文件获取最新快照后再试，不会造成静默覆盖丢代码。
-- **`costBrake` 会话预算触发熔断**：单次会话达到 `.pi/equaxis.json` 中的 `reliability.costBrake.maxSessionCostUsd`（默认 `2.0` USD，仓库基线 `20` USD）。可开启新会话继续，或在明确确认成本后调整项目 `.pi/equaxis.json` 预算上限。
-- **命中 `loop-guard` / `limits` 限制**：触发单回合 30 次工具调用、3 次高风险上限或连续 3 次同指纹重复调用拦截。建议拆小任务、查看 `.pi/runtime` 轨迹或使用 `todo_write` 理清阻塞步骤。
+- **`costBrake` 会话预算触发熔断**：单次会话达到 `.equaxis/equaxis.json`（或兼容旧配置 `.pi/equaxis.json`）中的 `reliability.costBrake.maxSessionCostUsd`（默认 `2.0` USD，仓库基线 `20` USD）。可开启新会话继续，或在明确确认成本后调整项目配置预算上限。
+- **命中 `loop-guard` / `limits` 限制**：触发单回合 30 次工具调用、3 次高风险上限或连续 3 次同指纹重复调用拦截。建议拆小任务、查看 `~/.equaxis/projects/<project>/runtime` 轨迹或使用 `todo_write` 理清阻塞步骤。
 
 ### 5. `extension-trust` 审计告警与扩展降级
 

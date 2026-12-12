@@ -37,9 +37,11 @@ function sameFsPath(a: string, b: string): boolean {
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
 function resolvePiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
-  const custom = typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  const custom =
+    (typeof env.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "");
   if (custom) return path.resolve(custom);
-  return path.join(resolveUserHomeDir(env), ".pi", "agent");
+  return path.join(resolveUserHomeDir(env), ".equaxis", "agent");
 }
 
 function isLoopbackBaseUrl(rawUrl: unknown): boolean {
@@ -59,13 +61,17 @@ function resolveMagpieConfigPath(env: NodeJS.ProcessEnv = process.env): string |
   const override = typeof env.EQUAXIS_MAGPIE_CONFIG === "string" ? env.EQUAXIS_MAGPIE_CONFIG.trim() : "";
   if (override) return path.resolve(override);
   const homeDir = resolveUserHomeDir(env);
-  const defaultAgentDir = path.join(homeDir, ".pi", "agent");
-  const customAgentDir = typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
-  if (customAgentDir && !sameFsPath(customAgentDir, defaultAgentDir)) {
+  const defaultAgentDir = path.join(homeDir, ".equaxis", "agent");
+  const legacyAgentDir = path.join(homeDir, ".pi", "agent");
+  const customAgentDir =
+    (typeof env.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof env.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "");
+  if (customAgentDir && !sameFsPath(customAgentDir, defaultAgentDir) && !sameFsPath(customAgentDir, legacyAgentDir)) {
     const resolvedAgent = path.resolve(customAgentDir);
+    const parentBase = path.basename(path.dirname(resolvedAgent)).toLowerCase();
     if (
       path.basename(resolvedAgent).toLowerCase() === "agent" &&
-      path.basename(path.dirname(resolvedAgent)).toLowerCase() === ".pi"
+      (parentBase === ".pi" || parentBase === ".equaxis")
     ) {
       const siblingMagpie = path.join(path.dirname(path.dirname(resolvedAgent)), ".equaxis", "magpie.json");
       if (fs.existsSync(siblingMagpie)) {

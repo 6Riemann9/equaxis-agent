@@ -2,7 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { resolveMemoryRoot } from "#memory";
 import { resolveTelemetryRoot } from "#observability";
-import { isSameOrInside } from "#protocol/path-safety";
+import { assertPathInsideBase, isSameOrInside } from "#protocol/path-safety";
+import {
+  listProjectRuntimeCandidateDirs,
+  resolveProjectRuntimeDir
+} from "#protocol/equaxis-paths";
 import { parseResourceUri } from "./resource-uri.mjs";
 
 function asList(value) {
@@ -27,23 +31,22 @@ function mapLookup(resources, normalized) {
 }
 
 const RUNTIME_ARTIFACTS = new Map([
-  ["release/manifest", ".pi/runtime/release-manifest.json"],
-  ["eval/events", ".pi/runtime/eval-loop/events.jsonl"],
-  ["subagents/events", ".pi/runtime/subagents/events.jsonl"]
+  ["release/manifest", "release-manifest.json"],
+  ["eval/events", "eval-loop/events.jsonl"],
+  ["subagents/events", "subagents/events.jsonl"]
 ]);
 
 const LEGACY_RUNTIME_FALLBACKS = new Map([
-  ["protocols/traces", ".pi/runtime/protocols/traces.jsonl"],
-  ["memory/governance", ".pi/runtime/memory-governance/memories.jsonl"]
+  ["protocols/traces", "protocols/traces.jsonl"],
+  ["memory/governance", "memory-governance/memories.jsonl"]
 ]);
 
 function workspacePath(root, target, label) {
-  const base = path.resolve(root);
-  const absolute = path.resolve(base, target);
-  if (!isSameOrInside(base, absolute)) {
+  try {
+    return assertPathInsideBase(path.resolve(root, target), root).absPath;
+  } catch {
     throw new Error(`${label} must stay inside artifact root: ${target}`);
   }
-  return absolute;
 }
 
 export class ResourceProviderRegistry {
@@ -129,27 +132,55 @@ function resolveManagedArtifactPath(key, projectRoot, artifactRoot, options) {
   if (key === "protocols/traces") {
     const modern = resolveTelemetryEvents();
     if (fs.existsSync(modern)) return modern;
-    const legacy = workspacePath(projectRoot, LEGACY_RUNTIME_FALLBACKS.get(key), "runtime artifact");
-    return fs.existsSync(legacy) ? legacy : modern;
+    const rel = LEGACY_RUNTIME_FALLBACKS.get(key);
+    for (const dir of listProjectRuntimeCandidateDirs(projectRoot)) {
+      const candidate = workspacePath(dir, rel, "runtime artifact", projectRoot);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return modern;
   }
 
   if (key === "memory/governance") {
     const modern = resolveMemoryIndex();
     if (fs.existsSync(modern)) return modern;
-    const legacy = workspacePath(projectRoot, LEGACY_RUNTIME_FALLBACKS.get(key), "runtime artifact");
-    return fs.existsSync(legacy) ? legacy : modern;
+    const rel = LEGACY_RUNTIME_FALLBACKS.get(key);
+    for (const dir of listProjectRuntimeCandidateDirs(projectRoot)) {
+      const candidate = workspacePath(dir, rel, "runtime artifact", projectRoot);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return modern;
   }
 
   const mapped = RUNTIME_ARTIFACTS.get(key);
   if (mapped) {
-    return workspacePath(projectRoot, mapped, "runtime artifact");
+    const candidates = listProjectRuntimeCandidateDirs(projectRoot);
+    for (const dir of candidates) {
+      const candidate = workspacePath(dir, mapped, "runtime artifact", projectRoot);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+    return workspacePath(candidates[0], mapped, "runtime artifact", projectRoot);
   }
-  return workspacePath(artifactRoot, key.split("/").join(path.sep), "artifact resource");
+  const relSegments = key.split("/").filter(Boolean);
+  const relPath = relSegments.join(path.sep);
+  const artifactCandidates = listProjectRuntimeCandidateDirs(projectRoot, {
+    rawDir: options.artifactRoot,
+    defaultSubdir: "artifacts"
+  });
+  let firstResolved = null;
+  for (const dir of artifactCandidates) {
+    const candidate = workspacePath(dir, relPath, "artifact resource", projectRoot);
+    if (!firstResolved) firstResolved = candidate;
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return firstResolved ?? workspacePath(artifactRoot, relPath, "artifact resource", projectRoot);
 }
 
 export function createDefaultResourceProviderRegistry(options = {}) {
   const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
-  const artifactRoot = path.resolve(projectRoot, options.artifactRoot ?? ".pi/runtime/artifacts");
+  const artifactRoot = resolveProjectRuntimeDir(projectRoot, {
+    rawDir: options.artifactRoot,
+    defaultSubdir: "artifacts"
+  });
   const registry = new ResourceProviderRegistry({ trace: options.trace });
 
   registry.register(

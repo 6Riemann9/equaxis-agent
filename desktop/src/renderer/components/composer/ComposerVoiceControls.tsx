@@ -8,6 +8,7 @@ import { normalizeTtsSettings } from "../../lib/tts-text-splitter";
 import {
   appendDictationTranscript,
   arrayBufferToBase64,
+  formatVoiceErrorMessage,
   getSpeechRecognitionCtor,
   normalizeVoiceSettings,
   pickSupportedRecordingMimeType,
@@ -265,7 +266,9 @@ export function useVoiceDictation({
             });
             if (!mountedRef.current) return;
             if (!res.ok) {
-              setVoiceError(res.error?.trim() || t("ccs.voice.transcribeFailed"));
+              setVoiceError(
+                formatVoiceErrorMessage(res.error) || t("ccs.voice.transcribeFailed")
+              );
             } else if (res.text.trim()) {
               appendTranscriptToDraft(res.text, boundSessionId);
               window.requestAnimationFrame(() => textareaRef.current?.focus());
@@ -275,7 +278,7 @@ export function useVoiceDictation({
           })
           .catch((err) => {
             if (!mountedRef.current) return;
-            setVoiceError(err instanceof Error ? err.message : String(err));
+            setVoiceError(formatVoiceErrorMessage(err) || t("ccs.voice.transcribeFailed"));
           })
           .finally(() => {
             if (mountedRef.current) {
@@ -290,7 +293,7 @@ export function useVoiceDictation({
       stopMediaResources();
       if (!mountedRef.current) return;
       setVoiceState("idle");
-      setVoiceError(err instanceof Error ? err.message : String(err));
+      setVoiceError(formatVoiceErrorMessage(err) || t("ccs.voice.recordingError"));
     }
   };
 

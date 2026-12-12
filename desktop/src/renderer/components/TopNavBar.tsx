@@ -29,6 +29,7 @@ import { getDesktopClient } from "../lib/client";
 import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { BrandAppMenu } from "./BrandAppMenu";
+import { AppReloadButton } from "./AppReloadButton";
 import { NetworkProfileBadge } from "./NetworkProfileBadge";
 import { NerdChevronIcon, NerdFolderIcon, NerdGitPrIcon } from "./NerdIcons";
 import { ProjectCreateModal } from "./ProjectCreateModal";
@@ -1016,6 +1017,8 @@ export const TopNavBar: React.FC = () => {
             )}
           </div>
         )}
+
+        <AppReloadButton />
 
         <button
           type="button"

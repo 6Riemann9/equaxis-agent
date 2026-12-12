@@ -16,7 +16,7 @@ import {
   createOtlpTelemetryExporter,
   resolveExtendedOtlpConfig
 } from "./otlp-extended.mjs";
-import { projectSlugForRoot, resolveGitCommonRoot, resolveTelemetryRoot } from "./paths.mjs";
+import { listTelemetryCandidateDirs, projectSlugForRoot, resolveGitCommonRoot, resolveTelemetryRoot } from "./paths.mjs";
 import { STRUCTURAL_METADATA_KEYS, redactSensitiveValue, redactWithStats } from "./redact.mjs";
 import { createSpanTracker, extractTraceEnv, generateSpanId, generateTraceId, injectTraceEnv, isValidSpanId, isValidTraceId } from "./span.mjs";
 import { createRotatingJsonlStore } from "./store.mjs";
@@ -50,6 +50,7 @@ export {
   resolveGitCommonRoot,
   resolveOtlpConfig,
   resolveTelemetryRoot,
+  listTelemetryCandidateDirs,
   spanToOtlpJson,
   stripSourceBodyAndRedact,
   toOtlpAttributes
@@ -68,9 +69,22 @@ export function openProjectTelemetryReadOnly({
   includeArchives = false,
   fileName = "events.jsonl"
 } = {}) {
-  const dir = resolveTelemetryRoot({ cwd, storage, rootDir, homeDir, env });
-  const store = createRotatingJsonlStore({ dir, fileName });
-  const storeStats = store.stats();
+  const candidates = listTelemetryCandidateDirs({ cwd, storage, rootDir, homeDir, env });
+  let dir = candidates[0];
+  let store = createRotatingJsonlStore({ dir, fileName });
+  let storeStats = store.stats();
+  if (!storeStats.exists) {
+    for (let i = 1; i < candidates.length; i += 1) {
+      const altStore = createRotatingJsonlStore({ dir: candidates[i], fileName });
+      const altStats = altStore.stats();
+      if (altStats.exists) {
+        dir = candidates[i];
+        store = altStore;
+        storeStats = altStats;
+        break;
+      }
+    }
+  }
   const events = storeStats.exists || includeArchives
     ? store.readEvents({ limit, includeArchives })
     : [];

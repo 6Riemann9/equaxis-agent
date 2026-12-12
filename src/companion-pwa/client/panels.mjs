@@ -233,7 +233,7 @@ function renderBudgetPanel(budget) {
 
 function renderSettings() {
   $("panel-body").innerHTML = '<div class="card">'
-    + '<p class="muted">Paste the bearer token printed by <code>companion serve</code> (it lives in <code>.pi/companion/webhook-token</code>). It stays in this browser only.</p>'
+    + '<p class="muted">Paste the bearer token printed by <code>companion serve</code> (it lives in <code>webhook-token</code> inside your project companion directory). It stays in this browser only.</p>'
     + '<div class="field"><label>Token</label><input id="token-input" type="password" placeholder="bearer token" value="' + esc(token()) + '"></div>'
     + '<div class="actions"><button id="token-save" class="primary">Save</button></div>'
     + "</div>";

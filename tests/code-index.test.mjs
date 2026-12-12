@@ -19,6 +19,7 @@ import {
   resolveRelativeImport,
   saveCodeIndex
 } from "../src/code-index.mjs";
+import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { createCheckpoint } from "#sandbox/workspace-guard";
 
 function workspace(t) {
@@ -304,7 +305,7 @@ test("collectEditedFilesFromCheckpoints stays deterministic when checkpoints sha
   // 强制覆写为同一毫秒时间但保留 createdSeq，验证同毫秒平手时仍严格最新优先
   const sharedTimestamp = "2026-12-03T12:00:00.000Z";
   for (const id of ["cp-1", "cp-2"]) {
-    const metaPath = path.join(root, ".pi", "runtime", "checkpoints", id, "meta.json");
+    const metaPath = path.join(resolveProjectRuntimeDir(root, { defaultSubdir: "checkpoints" }), id, "meta.json");
     const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
     meta.createdAt = sharedTimestamp;
     fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2) + "\n", "utf8");

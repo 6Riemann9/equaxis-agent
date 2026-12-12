@@ -16,6 +16,7 @@ import type { AgentBridge } from "../agent-bridge.js";
 import { isSameFsPath } from "../../shared/path-utils.js";
 import { listSessionMeta } from "../desktop-extras.js";
 import type { EquaxisServices } from "../equaxis-services.js";
+import { listDesktopProjectCompanionCandidateDirs } from "../settings/shared.js";
 import type { WorkspaceAuthManager } from "./workspace-auth.js";
 
 export function collectAuthorizedApprovalWorkspaces(
@@ -186,7 +187,9 @@ export async function backgroundTasksSnapshotOperation(
   for (const settled of queuedResults) {
     if (settled.status !== "fulfilled") continue;
     const { cwd: targetCwd, items } = settled.value;
-    const hasCompanionDir = fs.existsSync(path.join(targetCwd, ".pi", "companion"));
+    const hasCompanionDir = listDesktopProjectCompanionCandidateDirs(targetCwd).some((dir) =>
+      fs.existsSync(dir)
+    );
     const matchingSessions = sessions.filter(
       (s) => s.cwd && isSameFsPath(s.cwd, targetCwd)
     );

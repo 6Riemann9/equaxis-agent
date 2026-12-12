@@ -223,9 +223,10 @@ function sameFsPath(a, b) {
 function resolveEffectiveHome(homeDir, env = process.env) {
   if (typeof homeDir === "string" && homeDir.trim()) {
     const resolved = path.resolve(homeDir.trim());
+    const parentBase = path.basename(path.dirname(resolved)).toLowerCase();
     if (
       path.basename(resolved).toLowerCase() === "agent" &&
-      path.basename(path.dirname(resolved)).toLowerCase() === ".pi"
+      (parentBase === ".pi" || parentBase === ".equaxis")
     ) {
       return path.dirname(path.dirname(resolved));
     }
@@ -240,13 +241,16 @@ function resolveEffectiveHome(homeDir, env = process.env) {
 
 function resolveEffectiveAgentDir(homeDir, env = process.env) {
   if (typeof homeDir === "string" && homeDir.trim()) {
-    return path.join(resolveEffectiveHome(homeDir, env), ".pi", "agent");
+    return path.join(resolveEffectiveHome(homeDir, env), ".equaxis", "agent");
   }
-  const customAgentDir = typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  const customAgentDir =
+    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
+    "";
   if (customAgentDir) {
     return path.resolve(customAgentDir);
   }
-  return path.join(resolveEffectiveHome(undefined, env), ".pi", "agent");
+  return path.join(resolveEffectiveHome(undefined, env), ".equaxis", "agent");
 }
 
 /**
@@ -259,14 +263,23 @@ export function resolveEquaxisMagpieConfigPath(homeDir, env = process.env) {
     return path.resolve(override);
   }
   const resolvedHome = resolveEffectiveHome(homeDir, env);
-  const defaultAgentDir = path.join(resolvedHome, ".pi", "agent");
-  const customAgentDir = typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
-  if (customAgentDir && !sameFsPath(customAgentDir, defaultAgentDir)) {
+  const defaultAgentDir = path.join(resolvedHome, ".equaxis", "agent");
+  const legacyDefaultAgentDir = path.join(resolvedHome, ".pi", "agent");
+  const customAgentDir =
+    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
+    "";
+  if (
+    customAgentDir &&
+    !sameFsPath(customAgentDir, defaultAgentDir) &&
+    !sameFsPath(customAgentDir, legacyDefaultAgentDir)
+  ) {
     if (typeof homeDir !== "string" || !homeDir.trim()) {
       const resolvedCustom = path.resolve(customAgentDir);
+      const customParent = path.basename(path.dirname(resolvedCustom)).toLowerCase();
       if (
         path.basename(resolvedCustom).toLowerCase() === "agent" &&
-        path.basename(path.dirname(resolvedCustom)).toLowerCase() === ".pi"
+        (customParent === ".pi" || customParent === ".equaxis")
       ) {
         const siblingMagpie = path.join(path.dirname(path.dirname(resolvedCustom)), ".equaxis", "magpie.json");
         if (fs.existsSync(siblingMagpie)) return siblingMagpie;
@@ -313,22 +326,38 @@ export function readEquaxisMagpieConfig(homeDir, env = process.env) {
   };
 }
 
+function collectReadableAgentDirs(homeDir, env = process.env) {
+  const resolvedHome = resolveEffectiveHome(homeDir, env);
+  const agentDir = resolveEffectiveAgentDir(homeDir, env);
+  const hasExplicitOverride =
+    !(typeof homeDir === "string" && homeDir.trim()) &&
+    Boolean(
+      (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+      (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim())
+    );
+  const legacyDir = path.join(resolvedHome, ".pi", "agent");
+  const hasFallback = !hasExplicitOverride && !sameFsPath(agentDir, legacyDir);
+  return { resolvedHome, agentDir, hasFallback, legacyDir };
+}
+
 /**
  * The user's own providers (custom gateways etc.): Map<provider, Map<modelId, {name}>>
- * from ~/.pi/agent/models.json, models-store.json, and active ~/.equaxis/magpie.json.
+ * from ~/.equaxis/agent/models.json (compatible fallback ~/.pi/agent), models-store.json, and active ~/.equaxis/magpie.json.
  * `homeDir` defaults to os.homedir(); tests pass a fixture dir.
  */
 export function loadUserCatalog(homeDir, env = process.env) {
-  const resolvedHome = resolveEffectiveHome(homeDir, env);
-  const agentDir = resolveEffectiveAgentDir(homeDir, env);
-  const catalog = loadUserCatalogFromAgentDir(agentDir);
+  const { resolvedHome, agentDir, hasFallback, legacyDir } = collectReadableAgentDirs(homeDir, env);
+  const catalog = new Map();
+  for (const dir of hasFallback ? [legacyDir, agentDir] : [agentDir]) {
+    for (const [provider, models] of loadUserCatalogFromAgentDir(dir)) {
+      const target = catalog.get(provider) ?? new Map();
+      for (const [modelId, modelInfo] of models) target.set(modelId, modelInfo);
+      catalog.set(provider, target);
+    }
+  }
   const magpie = readEquaxisMagpieConfig(homeDir ?? resolvedHome, env);
   if (magpie && magpie.hasModelsArray) {
-    const modelsMap = new Map();
-    for (const model of providerModels(magpie.raw)) {
-      modelsMap.set(model.id, model);
-    }
-    catalog.set(magpie.providerId, modelsMap);
+    catalog.set(magpie.providerId, new Map(providerModels(magpie.raw).map((m) => [m.id, m])));
   }
   return catalog;
 }
@@ -342,34 +371,27 @@ export function loadModelCatalog(homeDir, env = process.env) {
   return catalog;
 }
 
-/**
- * Credential probe for a provider: active ~/.equaxis/magpie.json, a key in ~/.pi/agent/auth.json,
- * or an inline `apiKey` on the user's models.json provider entry. Environment
- * variables (e.g. DEEPSEEK_API_KEY) are not visible offline - a negative
- * result means "no local key found", never "cannot work".
- */
+/** Credential probe: active ~/.equaxis/magpie.json, auth.json, or inline models.json apiKey. */
 export function hasCredentials(provider, homeDir, env = process.env) {
   const magpie = readEquaxisMagpieConfig(homeDir, env);
-  if (magpie && provider === magpie.providerId) {
-    return { ok: true, source: "equaxis/magpie.json" };
-  }
-  const agentDir = resolveEffectiveAgentDir(homeDir, env);
-  try {
-    const auth = JSON.parse(fs.readFileSync(path.join(agentDir, "auth.json"), "utf8"));
-    if (auth && typeof auth === "object" && provider in auth) {
-      return { ok: true, source: "auth.json" };
+  if (magpie && provider === magpie.providerId) return { ok: true, source: "equaxis/magpie.json" };
+  const { agentDir, hasFallback, legacyDir } = collectReadableAgentDirs(homeDir, env);
+  const dirs = hasFallback ? [agentDir, legacyDir] : [agentDir];
+  for (const dir of dirs) {
+    try {
+      const auth = JSON.parse(fs.readFileSync(path.join(dir, "auth.json"), "utf8"));
+      if (auth && typeof auth === "object" && provider in auth) return { ok: true, source: "auth.json" };
+    } catch {
+      // catch-ok: 无 auth 文件或 JSON 不可解析时继续探测后续目录
     }
-  } catch {
-    // no auth file
   }
-  try {
-    const models = JSON.parse(fs.readFileSync(path.join(agentDir, "models.json"), "utf8"));
-    const entry = models?.providers?.[provider];
-    if (entry && typeof entry.apiKey === "string" && entry.apiKey) {
-      return { ok: true, source: "models.json" };
+  for (const dir of dirs) {
+    try {
+      const entry = JSON.parse(fs.readFileSync(path.join(dir, "models.json"), "utf8"))?.providers?.[provider];
+      if (entry && typeof entry.apiKey === "string" && entry.apiKey) return { ok: true, source: "models.json" };
+    } catch {
+      // catch-ok: 无 models 文件或 JSON 不可解析时继续探测后续目录
     }
-  } catch {
-    // no models file
   }
   return { ok: false, source: null };
 }
@@ -441,18 +463,19 @@ function hasCompleteMainModel(settings) {
 }
 
 /**
- * 解析用户级 Pi settings.json 路径：
- * 优先尊重环境变量 PI_CODING_AGENT_DIR，否则回落到 <homeDir>/.pi/agent/settings.json。
+ * 解析用户级 Equaxis Agent settings.json 路径：
+ * 优先尊重环境变量 EQUAXIS_AGENT_DIR / PI_CODING_AGENT_DIR，否则回落到 <homeDir>/.equaxis/agent/settings.json。
  */
 export function resolveUserPiSettingsPath(homeDir = os.homedir(), env = process.env) {
-  const customAgentDir = typeof env?.PI_CODING_AGENT_DIR === "string"
-    ? env.PI_CODING_AGENT_DIR.trim()
-    : "";
+  const customAgentDir =
+    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
+    "";
   if (customAgentDir) {
     return path.join(path.resolve(customAgentDir), "settings.json");
   }
   const resolvedHome = path.resolve(homeDir || os.homedir());
-  return path.join(resolvedHome, ".pi", "agent", "settings.json");
+  return path.join(resolvedHome, ".equaxis", "agent", "settings.json");
 }
 
 /**
@@ -461,23 +484,26 @@ export function resolveUserPiSettingsPath(homeDir = os.homedir(), env = process.
  */
 export function resolveDefaultMainModel({ cwd, homeDir = os.homedir(), env = process.env } = {}) {
   if (typeof cwd === "string" && cwd.trim()) {
-    const projectFile = path.join(path.resolve(cwd), ".pi", "settings.json");
-    const parsed = readPiSettingsSafe(projectFile);
-    if (parsed) {
-      const provider = typeof parsed.defaultProvider === "string" ? parsed.defaultProvider.trim() : "";
-      const model = typeof parsed.defaultModel === "string" ? parsed.defaultModel.trim() : "";
-      if (provider && model) {
-        const thinkingLevel =
-          typeof parsed.defaultThinkingLevel === "string" && parsed.defaultThinkingLevel.trim()
-            ? parsed.defaultThinkingLevel.trim()
-            : null;
-        return {
-          provider,
-          model,
-          thinkingLevel,
-          scope: "project",
-          file: projectFile
-        };
+    const resolvedCwd = path.resolve(cwd);
+    for (const relDir of [".equaxis", ".pi"]) {
+      const projectFile = path.join(resolvedCwd, relDir, "settings.json");
+      const parsed = readPiSettingsSafe(projectFile);
+      if (parsed) {
+        const provider = typeof parsed.defaultProvider === "string" ? parsed.defaultProvider.trim() : "";
+        const model = typeof parsed.defaultModel === "string" ? parsed.defaultModel.trim() : "";
+        if (provider && model) {
+          const thinkingLevel =
+            typeof parsed.defaultThinkingLevel === "string" && parsed.defaultThinkingLevel.trim()
+              ? parsed.defaultThinkingLevel.trim()
+              : null;
+          return {
+            provider,
+            model,
+            thinkingLevel,
+            scope: "project",
+            file: projectFile
+          };
+        }
       }
     }
   }
@@ -493,23 +519,32 @@ export function resolveDefaultMainModel({ cwd, homeDir = os.homedir(), env = pro
     };
   }
 
-  const userFile = resolveUserPiSettingsPath(homeDir, env);
-  const parsedUser = readPiSettingsSafe(userFile);
-  if (parsedUser) {
-    const provider = typeof parsedUser.defaultProvider === "string" ? parsedUser.defaultProvider.trim() : "";
-    const model = typeof parsedUser.defaultModel === "string" ? parsedUser.defaultModel.trim() : "";
-    if (provider && model) {
-      const thinkingLevel =
-        typeof parsedUser.defaultThinkingLevel === "string" && parsedUser.defaultThinkingLevel.trim()
-          ? parsedUser.defaultThinkingLevel.trim()
-          : null;
-      return {
-        provider,
-        model,
-        thinkingLevel,
-        scope: "user",
-        file: userFile
-      };
+  const primaryUserFile = resolveUserPiSettingsPath(homeDir, env);
+  const customAgentEnv =
+    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
+    "";
+  const legacyUserFile = !customAgentEnv
+    ? path.join(path.resolve(homeDir || os.homedir()), ".pi", "agent", "settings.json")
+    : null;
+  for (const userFile of legacyUserFile ? [primaryUserFile, legacyUserFile] : [primaryUserFile]) {
+    const parsedUser = readPiSettingsSafe(userFile);
+    if (parsedUser) {
+      const provider = typeof parsedUser.defaultProvider === "string" ? parsedUser.defaultProvider.trim() : "";
+      const model = typeof parsedUser.defaultModel === "string" ? parsedUser.defaultModel.trim() : "";
+      if (provider && model) {
+        const thinkingLevel =
+          typeof parsedUser.defaultThinkingLevel === "string" && parsedUser.defaultThinkingLevel.trim()
+            ? parsedUser.defaultThinkingLevel.trim()
+            : null;
+        return {
+          provider,
+          model,
+          thinkingLevel,
+          scope: "user",
+          file: userFile
+        };
+      }
     }
   }
 
@@ -635,7 +670,7 @@ export function applyModelSlot({
   const builtinAvailable = builtinCatalog.size > 0 || catalog.size > 0;
 
   if (slot.file === "pi-settings") {
-    // 主模型默认写入用户级配置；仅在显式指定 scope === "project" 时才允许写项目 .pi/settings.json
+    // 主模型默认写入用户级配置；仅在显式指定 scope === "project" 时才允许写项目 .equaxis/settings.json
     const effectiveScope = scope === "project" ? "project" : "user";
     if (effectiveScope === "project" && (!cwd || !String(cwd).trim())) {
       throw new Error('cwd is required when applying "main" slot with project scope');
@@ -645,17 +680,23 @@ export function applyModelSlot({
     if (!clear) {
       if (effectiveScope === "project" && builtinAvailable && !builtinCatalog.has(provider) && !catalog.has(provider)) {
         throw new Error(
-          `cannot write unresolvable private provider "${provider}" to project .pi/settings.json (not found in builtin or user model catalog)`
+          `cannot write unresolvable private provider "${provider}" to project .equaxis/settings.json (not found in builtin or user model catalog)`
         );
       }
       validation = validateModelRef(catalog, provider, model, { builtinAvailable });
       if (!validation.ok) throw new Error(validation.error);
     }
 
+    const resolvedProjectWrite = cwd ? path.join(path.resolve(cwd), ".equaxis", "settings.json") : "";
+    const resolvedProjectLegacy = cwd ? path.join(path.resolve(cwd), ".pi", "settings.json") : "";
     const settingsPath = effectiveScope === "project"
-      ? path.join(path.resolve(cwd), ".pi", "settings.json")
+      ? resolvedProjectWrite
       : resolveUserPiSettingsPath(homeDir, env);
-    const settings = readPiSettingsSafe(settingsPath) ?? {};
+    const seedReadPath =
+      effectiveScope === "project" && !fs.existsSync(resolvedProjectWrite) && fs.existsSync(resolvedProjectLegacy)
+        ? resolvedProjectLegacy
+        : settingsPath;
+    const settings = readPiSettingsSafe(seedReadPath) ?? {};
     let next = setAtPath(settings, slot.providerKey, clear ? undefined : provider, { pruneEmptyParents: false });
     next = setAtPath(next, slot.modelKey, clear ? undefined : model, { pruneEmptyParents: false });
     writeLayerFile(settingsPath, next);

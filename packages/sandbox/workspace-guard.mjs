@@ -2,6 +2,11 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertPathInsideBase, assertSafePathSegments } from "#protocol/path-safety";
+import {
+  assertPathInsideProjectOrRuntime,
+  listProjectRuntimeCandidateDirs,
+  resolveProjectRuntimeDir
+} from "#protocol/equaxis-paths";
 
 function normalizeSlashes(p) {
   return String(p ?? "").replaceAll("\\", "/");
@@ -81,9 +86,35 @@ function resolveSafeCheckpointDir(baseDir, id) {
 // 进程内单调递增序号，用于在同毫秒创建时间平手时稳定区分快照先后
 let nextCheckpointSeq = 0;
 
-function defaultCheckpointBase(projectRoot, traceDir = ".pi/runtime") {
-  const { absPath } = assertPathInside(path.join(traceDir, "checkpoints"), projectRoot);
-  return absPath;
+function resolveCheckpointBaseDir(projectRoot, traceDir = ".equaxis/runtime") {
+  const resolvedRoot = path.resolve(projectRoot ?? process.cwd());
+  if (typeof traceDir === "string" && traceDir.trim()) {
+    assertSafePathSegments(traceDir, { allowEmpty: false, allowAbsolute: true });
+  }
+  const targetDir = resolveProjectRuntimeDir(resolvedRoot, {
+    rawDir: traceDir,
+    defaultSubdir: "checkpoints"
+  });
+  return assertPathInsideProjectOrRuntime(targetDir, resolvedRoot, {
+    baseDirForRelative: resolvedRoot
+  }).absPath;
+}
+
+function listCheckpointCandidateBases(projectRoot, traceDir = ".equaxis/runtime") {
+  const resolvedRoot = path.resolve(projectRoot ?? process.cwd());
+  if (typeof traceDir === "string" && traceDir.trim()) {
+    assertSafePathSegments(traceDir, { allowEmpty: false, allowAbsolute: true });
+  }
+  return listProjectRuntimeCandidateDirs(resolvedRoot, {
+    rawDir: traceDir,
+    defaultSubdir: "checkpoints"
+  }).map((dir) =>
+    assertPathInsideProjectOrRuntime(dir, resolvedRoot, { baseDirForRelative: resolvedRoot }).absPath
+  );
+}
+
+function defaultCheckpointBase(projectRoot, traceDir = ".equaxis/runtime") {
+  return resolveCheckpointBaseDir(projectRoot, traceDir);
 }
 
 /**
@@ -146,40 +177,54 @@ export function createCheckpoint({
   return meta;
 }
 
-export function listCheckpoints({ projectRoot, traceDir = ".pi/runtime", limit = 25 } = {}) {
+export function listCheckpoints({ projectRoot, traceDir = ".equaxis/runtime", limit = 25 } = {}) {
   const resolvedRoot = path.resolve(projectRoot);
   if (!fs.existsSync(resolvedRoot)) return [];
-  const baseDir = defaultCheckpointBase(resolvedRoot, traceDir);
-  if (!fs.existsSync(baseDir)) return [];
   const items = [];
-  for (const name of fs.readdirSync(baseDir)) {
-    let chkDir;
-    try {
-      chkDir = resolveSafeCheckpointDir(baseDir, name);
-    } catch {
-      continue;
-    }
-    const metaPath = path.join(chkDir, "meta.json");
-    if (!fs.existsSync(metaPath)) continue;
-    try {
-      const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-      if (typeof meta?.id !== "string" || assertSafeCheckpointId(meta.id) !== name) {
+  const seenIds = new Set();
+  for (const baseDir of listCheckpointCandidateBases(resolvedRoot, traceDir)) {
+    if (!fs.existsSync(baseDir)) continue;
+    for (const name of fs.readdirSync(baseDir)) {
+      if (seenIds.has(name)) continue;
+      let chkDir;
+      try {
+        chkDir = resolveSafeCheckpointDir(baseDir, name);
+      } catch {
+        // catch-ok: 忽略非法的快照目录名防止目录遍历失败
         continue;
       }
-      items.push(meta);
-    } catch {
-      // skip corrupt or tampered metadata
+      const metaPath = path.join(chkDir, "meta.json");
+      if (!fs.existsSync(metaPath)) continue;
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+        if (typeof meta?.id !== "string" || assertSafeCheckpointId(meta.id) !== name) {
+          continue;
+        }
+        seenIds.add(name);
+        items.push(meta);
+      } catch {
+        // catch-ok: skip corrupt or tampered metadata
+      }
     }
   }
   items.sort(compareCheckpointsNewestFirst);
   return items.slice(0, Math.max(1, limit));
 }
 
-export function restoreCheckpoint({ projectRoot, id, traceDir = ".pi/runtime" }) {
+export function restoreCheckpoint({ projectRoot, id, traceDir = ".equaxis/runtime" }) {
   const resolvedRoot = path.resolve(projectRoot);
-  const baseDir = defaultCheckpointBase(resolvedRoot, traceDir);
-  const chkDir = resolveSafeCheckpointDir(baseDir, id);
-  const metaPath = path.join(chkDir, "meta.json");
+  const candidateBases = listCheckpointCandidateBases(resolvedRoot, traceDir);
+  let chkDir = resolveSafeCheckpointDir(candidateBases[0], id);
+  let metaPath = path.join(chkDir, "meta.json");
+  for (const baseDir of candidateBases) {
+    const candidateDir = resolveSafeCheckpointDir(baseDir, id);
+    const candidateMeta = path.join(candidateDir, "meta.json");
+    if (fs.existsSync(candidateMeta)) {
+      chkDir = candidateDir;
+      metaPath = candidateMeta;
+      break;
+    }
+  }
   if (!fs.existsSync(metaPath)) {
     throw new Error(`Checkpoint not found: ${id}`);
   }

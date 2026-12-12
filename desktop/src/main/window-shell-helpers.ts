@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+
 /**
  * Electron 主进程窗口壳层与远程通知编码辅助函数，保持 main/index.ts 精简可读。
  */
@@ -66,4 +69,78 @@ export function encodeRfc2047Header(raw: string, maxLength = 120): string {
   if (/^[\x20-\x7E]+$/.test(sanitized)) return sanitized;
   const b64 = Buffer.from(sanitized, "utf8").toString("base64");
   return `=?UTF-8?B?${b64}?=`;
+}
+
+/**
+ * 采集主进程与 Preload 核心构建产物的尺寸和修改时间指纹；文件缺失时不抛错，标记为 `missing`。
+ */
+export function computeMainArtifactsSignature(desktopRoot: string): string {
+  const relTargets = [
+    path.join("dist", "main", "index.mjs"),
+    path.join("dist", "preload", "index.cjs"),
+    path.join("dist", "main", "session-index-worker.mjs")
+  ];
+  return relTargets
+    .map((rel) => {
+      const abs = path.join(desktopRoot, rel);
+      try {
+        const st = fs.statSync(abs);
+        return `${rel}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+      } catch {
+        return `${rel}:missing`;
+      }
+    })
+    .join("|");
+}
+
+/**
+ * 根据重载模式及开发态产物指纹差异，决定原地清空缓存刷新页面还是优雅重启整个应用。
+ */
+export function decideSystemReloadAction(params: {
+  mode?: "smart" | "renderer" | "relaunch";
+  isPackaged: boolean;
+  bootSignature: string;
+  currentSignature: string;
+}): "reload" | "relaunch" {
+  if (params.mode === "relaunch") return "relaunch";
+  if (params.mode === "renderer") return "reload";
+  if (
+    !params.isPackaged &&
+    Boolean(params.bootSignature) &&
+    Boolean(params.currentSignature) &&
+    params.bootSignature !== params.currentSignature
+  ) {
+    return "relaunch";
+  }
+  return "reload";
+}
+
+/** 开发态守护进程（dev.mjs）约定的主动重启退出码：保留 Vite 服务，仅重启桌面主进程与桥接服务 */
+export const DEV_SUPERVISOR_RESTART_EXIT_CODE = 75;
+
+/**
+ * 判定当前进程在重启时应退出交由开发守护进程拉起（`supervisor-exit`），还是自行调用 `app.relaunch()`。
+ */
+export function resolveRelaunchStrategy(
+  env: Record<string, string | undefined> = process.env
+): "supervisor-exit" | "self-relaunch" {
+  return env?.EQUAXIS_DEV_SUPERVISOR === "1" ? "supervisor-exit" : "self-relaunch";
+}
+
+/**
+ * 构建 `app.relaunch(...)` 参数：保留原启动可执行文件及入口脚本参数，移除避免弹出窗口的 `--hidden`。
+ */
+export function buildAppRelaunchOptions(params: {
+  execPath: string;
+  argv: readonly string[];
+}): { execPath: string; args: string[] } {
+  const args = Array.isArray(params.argv)
+    ? params.argv
+        .slice(1)
+        .filter((arg): arg is string => typeof arg === "string" && arg.trim() !== "--hidden")
+    : [];
+  return {
+    execPath: params.execPath,
+    args
+  };
 }

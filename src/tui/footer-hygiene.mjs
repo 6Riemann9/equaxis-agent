@@ -53,7 +53,7 @@ export const SLASH_ZH_DESC_MAP = Object.freeze({
   model: "切换模型 · 选择当前对话主模型",
   thinking: "思考深度 · 调整推理预算 (off..max)",
   skills: "技能管理 · 浏览并启用 SKILL.md 技能包",
-  hotkeys: "键盘快捷键 · Pi 原生键位速查",
+  hotkeys: "键盘快捷键 · 原生键位速查",
   sandbox: "沙箱状态 · 查看或切换隔离执行层级",
   "harness-panel": "遥测面板 · 显示或隐藏 Harness 事件流",
   "memory-search": "记忆检索 · 按关键词检索历史笔记",
@@ -74,7 +74,7 @@ export const SLASH_ZH_DESC_MAP = Object.freeze({
   rewind: "检查点回滚 · 浏览时间线 Diff 并安全恢复",
   reload: "重载扩展 · 重新加载插件/主题/技能",
   quit: "退出 Equaxis · 结束当前 CLI 会话",
-  settings: "Pi 原生设置 · 底层编辑器与界面选项"
+  settings: "基础设置 · 编辑器与界面选项"
 });
 
 function toStatusEntries(statuses) {

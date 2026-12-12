@@ -2,12 +2,15 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const require = createRequire(import.meta.url);
 const DEFAULT_PRODUCT_NAME = "Equaxis Desktop";
 const DEFAULT_EXE_NAME = "equaxis-desktop.exe";
 const DEFAULT_COMPANY_NAME = "Equaxis Contributors";
 const STAMP_FILE_NAME = ".equaxis-dev-brand-stamp.json";
+/** 历史上曾被裸 electron.exe 污染的旧开发态 AUMID，在启动阶段自动清理 */
+export const LEGACY_POLLUTED_DEV_AUMID = "dev.equaxis.desktop.live";
 
 /** 构建用于判断开发二进制品牌缓存是否有效的指纹对象。 */
 export function buildDevBrandStamp({ electronStat, iconStat, productName, version }) {
@@ -134,6 +137,64 @@ export async function patchWindowsExeBrand({
 }
 
 /**
+ * 幂等清理历史上曾被裸 `electron.exe` 污染的 `dev.equaxis.desktop.live` 注册表键值，
+ * 避免 Windows 壳层从旧 AUMID 元数据读取默认原子图标（键不存在或失败时安全跳过）。
+ */
+export async function cleanupLegacyDevAumidRegistry(execFileImpl = execFile) {
+  const sysRoot = process.env.SystemRoot || "C:\\Windows";
+  const regPath = path.join(sysRoot, "System32", "reg.exe");
+  const bin = fs.existsSync(regPath) ? regPath : "reg.exe";
+  const keyPath = `HKCU\\Software\\Classes\\AppUserModelId\\${LEGACY_POLLUTED_DEV_AUMID}`;
+  try {
+    await execFileAsync(bin, ["delete", keyPath, "/f"], { windowsHide: true, timeout: 4000 }, execFileImpl);
+    return true;
+  } catch {
+    // catch-ok: 旧污染 AUMID 键通常已不存在，删除返回非零时忽略而不阻断启动
+    return false;
+  }
+}
+
+/**
+ * 在 Windows 开发二进制首次生成或每次启动器启动时，温和通知 Windows Shell 刷新图标缓存（失败不阻断启动）。
+ */
+export async function notifyWindowsShellIconRefresh(execFileImpl = execFile) {
+  const sysRoot = process.env.SystemRoot || "C:\\Windows";
+  const ie4uinitPath = path.join(sysRoot, "System32", "ie4uinit.exe");
+  const bin = fs.existsSync(ie4uinitPath) ? ie4uinitPath : "ie4uinit.exe";
+  try {
+    await execFileAsync(bin, ["-show"], { windowsHide: true, timeout: 4000 }, execFileImpl);
+  } catch (err) {
+    console.warn(`[dev] 通知 Windows Shell 刷新图标缓存失败（可忽略）: ${err?.message || err}`);
+  }
+
+  const shChangeCmd =
+    "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class EquaxisShellNotify { [DllImport(\"shell32.dll\")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2); }'; [EquaxisShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)";
+  const psArgs = ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", shChangeCmd];
+  try {
+    await execFileAsync("powershell.exe", psArgs, { windowsHide: true, timeout: 6000 }, execFileImpl);
+  } catch {
+    try {
+      await execFileAsync("pwsh", psArgs, { windowsHide: true, timeout: 6000 }, execFileImpl);
+    } catch (err) {
+      console.warn(`[dev] 调用 SHChangeNotify 刷新壳层图标缓存失败（可忽略）: ${err?.message || err}`);
+    }
+  }
+}
+
+/**
+ * 在 Windows 上执行一次完整的开发态图标与壳层刷新：清理旧污染 AUMID 并通知 Shell 重载关联缓存。
+ */
+export async function refreshWindowsDevBrandShell({
+  platform = process.platform,
+  execFileImpl = execFile
+} = {}) {
+  if (platform !== "win32") return false;
+  await cleanupLegacyDevAumidRegistry(execFileImpl);
+  await notifyWindowsShellIconRefresh(execFileImpl);
+  return true;
+}
+
+/**
  * 在 Windows 开发模式下按指纹缓存生成并复用带 Equaxis 品牌图标与 PE 元数据的独立可执行文件副本，
  * 避免污染原始 electron.exe，同时让任务管理器、托盘与任务栏显示「Equaxis Desktop」。
  */
@@ -143,7 +204,10 @@ export async function ensureBrandedWindowsDevElectron({
   exeName = DEFAULT_EXE_NAME,
   platform = process.platform,
   fsImpl = fs,
-  patchImpl = patchWindowsExeBrand
+  patchImpl = patchWindowsExeBrand,
+  execFileImpl = execFile,
+  refreshShellCache = false,
+  refreshImpl = refreshWindowsDevBrandShell
 }) {
   if (platform !== "win32") return null;
 
@@ -164,10 +228,19 @@ export async function ensureBrandedWindowsDevElectron({
     version
   });
 
+  const usingDefaultPatchImpl = patchImpl === patchWindowsExeBrand;
+  const shouldRunRefresh = usingDefaultPatchImpl || refreshImpl !== refreshWindowsDevBrandShell;
+
   if (fsImpl.existsSync(brandedExe) && fsImpl.existsSync(stampPath)) {
     try {
       const currentStamp = JSON.parse(fsImpl.readFileSync(stampPath, "utf8"));
       if (stampsEqual(currentStamp, expectedStamp)) {
+        if (
+          (refreshShellCache || process.env.EQUAXIS_REFRESH_BRAND_ICON === "1") &&
+          shouldRunRefresh
+        ) {
+          await refreshImpl({ platform, execFileImpl });
+        }
         return brandedExe;
       }
     } catch (err) {
@@ -200,6 +273,9 @@ export async function ensureBrandedWindowsDevElectron({
     }
 
     fsImpl.writeFileSync(stampPath, JSON.stringify(expectedStamp, null, 2), "utf8");
+    if (platform === "win32" && shouldRunRefresh) {
+      await refreshImpl({ platform, execFileImpl });
+    }
     return brandedExe;
   } catch (err) {
     console.warn(`[dev] 生成品牌化开发二进制失败，回退默认 electron.exe: ${err?.message || err}`);
@@ -213,4 +289,23 @@ export async function ensureBrandedWindowsDevElectron({
       console.warn(`[dev] 清理临时二进制失败 (${tmpExe}): ${err?.message || err}`);
     }
   }
+}
+
+const isEntrypoint =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isEntrypoint) {
+  const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  ensureBrandedWindowsDevElectron({
+    desktopRoot,
+    refreshShellCache: true
+  })
+    .then((exe) => {
+      console.log(`[dev] 品牌开发二进制与 Windows 图标缓存刷新完成: ${exe || "fallback-electron"}`);
+    })
+    .catch((err) => {
+      console.error(`[dev] 品牌开发二进制刷新失败: ${err?.message || err}`);
+      process.exit(1);
+    });
 }

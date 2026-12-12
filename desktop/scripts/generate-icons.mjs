@@ -33,8 +33,69 @@ function assertPngBuffer(buffer, label) {
 }
 
 /**
- * 将多尺寸 PNG Buffer 组装为规范 Windows PNG-encoded ICO 二进制。
- * @param {Array<{ size: number; buffer: Buffer }>} pngEntries
+ * 将指定尺寸的 RGBA 像素缓冲区编码为 Windows 标准 32-bit BMP DIB 图标帧
+ * （BITMAPINFOHEADER 40 字节 + 自底向上 BGRA XOR 位图 + 自底向上 1-bit AND 透明掩码）。
+ * @param {number} size
+ * @param {Buffer} rgbaBuffer
+ * @returns {Buffer}
+ */
+export function encodeBmpDibIconFrame(size, rgbaBuffer) {
+  if (!Number.isInteger(size) || size <= 0 || size >= 256) {
+    throw new Error(`BMP DIB 图标帧尺寸越界（仅支持 1..255）: ${size}`);
+  }
+  const expectedBytes = size * size * 4;
+  if (!Buffer.isBuffer(rgbaBuffer) || rgbaBuffer.length !== expectedBytes) {
+    throw new Error(`BMP DIB 像素缓冲区长度不匹配: 预期 ${expectedBytes}，实际 ${rgbaBuffer?.length ?? 0}`);
+  }
+
+  const xorSize = expectedBytes;
+  const maskRowStride = Math.ceil(size / 32) * 4;
+  const maskSize = maskRowStride * size;
+
+  // BITMAPINFOHEADER（biHeight 为 XOR 与 AND 两部分高度之和，即 size * 2）
+  const bih = Buffer.alloc(40);
+  bih.writeUInt32LE(40, 0); // biSize
+  bih.writeInt32LE(size, 4); // biWidth
+  bih.writeInt32LE(size * 2, 8); // biHeight
+  bih.writeUInt16LE(1, 12); // biPlanes
+  bih.writeUInt16LE(32, 14); // biBitCount
+  bih.writeUInt32LE(0, 16); // biCompression = BI_RGB
+  bih.writeUInt32LE(xorSize + maskSize, 20); // biSizeImage
+
+  const xorPixels = Buffer.alloc(xorSize);
+  const andMask = Buffer.alloc(maskSize);
+
+  for (let rowIdx = 0; rowIdx < size; rowIdx += 1) {
+    const srcY = size - 1 - rowIdx;
+    const dstXorRowOffset = rowIdx * size * 4;
+    const dstMaskRowOffset = rowIdx * maskRowStride;
+    for (let x = 0; x < size; x += 1) {
+      const srcOffset = (srcY * size + x) * 4;
+      const r = rgbaBuffer[srcOffset];
+      const g = rgbaBuffer[srcOffset + 1];
+      const b = rgbaBuffer[srcOffset + 2];
+      const a = rgbaBuffer[srcOffset + 3];
+
+      const dstOffset = dstXorRowOffset + x * 4;
+      xorPixels[dstOffset] = b;
+      xorPixels[dstOffset + 1] = g;
+      xorPixels[dstOffset + 2] = r;
+      xorPixels[dstOffset + 3] = a;
+
+      // 完全透明像素置位 1-bit AND 掩码（MSB 在前），其余保持 0
+      if (a === 0) {
+        andMask[dstMaskRowOffset + (x >> 3)] |= 0x80 >> (x & 7);
+      }
+    }
+  }
+
+  return Buffer.concat([bih, xorPixels, andMask]);
+}
+
+/**
+ * 将多尺寸图标条目组装为 Windows 混合格式 ICO 二进制：
+ * 当提供 rgba 且尺寸 < 256 时编码为标准 32-bit BMP DIB 帧，否则使用 PNG 帧（256px 及向后兼容场景）。
+ * @param {Array<{ size: number; buffer: Buffer; rgba?: Buffer | null }>} pngEntries
  * @returns {Buffer}
  */
 export function encodeIco(pngEntries) {
@@ -56,11 +117,18 @@ export function encodeIco(pngEntries) {
   const payloads = [];
 
   for (let i = 0; i < normalized.length; i += 1) {
-    const { size, buffer } = normalized[i];
+    const { size, buffer, rgba } = normalized[i];
     if (!Number.isInteger(size) || size <= 0 || size > 256) {
       throw new Error(`ICO 帧尺寸越界: ${size}`);
     }
-    assertPngBuffer(buffer, `ico:${size}`);
+
+    let frameBuffer;
+    if (size < 256 && Buffer.isBuffer(rgba)) {
+      frameBuffer = encodeBmpDibIconFrame(size, rgba);
+    } else {
+      assertPngBuffer(buffer, `ico:${size}`);
+      frameBuffer = buffer;
+    }
 
     const entryPos = headerSize + i * entrySize;
     header.writeUInt8(size === 256 ? 0 : size, entryPos + 0); // width (0 表示 256)
@@ -69,11 +137,11 @@ export function encodeIco(pngEntries) {
     header.writeUInt8(0, entryPos + 3); // reserved
     header.writeUInt16LE(1, entryPos + 4); // planes
     header.writeUInt16LE(32, entryPos + 6); // bits per pixel
-    header.writeUInt32LE(buffer.length, entryPos + 8);
+    header.writeUInt32LE(frameBuffer.length, entryPos + 8);
     header.writeUInt32LE(offset, entryPos + 12);
 
-    offset += buffer.length;
-    payloads.push(buffer);
+    offset += frameBuffer.length;
+    payloads.push(frameBuffer);
   }
 
   return Buffer.concat([header, ...payloads]);
@@ -135,10 +203,10 @@ function resolveElectronExecutable() {
 }
 
 /**
- * 借助仓库内置 Electron 离屏 Canvas 高精度光栅化品牌 SVG 为多尺寸透明背景 PNG。
+ * 借助仓库内置 Electron 离屏 Canvas 高精度光栅化品牌 SVG 为多尺寸透明背景 PNG 与 RGBA 像素数据。
  * @param {string} svgText
  * @param {number[]} sizes
- * @returns {Map<number, Buffer>}
+ * @returns {Map<number, { png: Buffer; rgba: Buffer | null }>}
  */
 function rasterizeSvgViaElectron(svgText, sizes) {
   const electronExe = resolveElectronExecutable();
@@ -172,6 +240,15 @@ app.whenReady().then(async () => {
     await win.loadURL("data:text/html;charset=utf-8,<html><body style='margin:0;background:transparent'></body></html>");
     const result = await win.webContents.executeJavaScript(\`
       new Promise((resolve, reject) => {
+        const bytesToBase64 = (bytes) => {
+          const chunks = [];
+          const chunkSize = 8192;
+          for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+            const slice = bytes.subarray(offset, offset + chunkSize);
+            chunks.push(String.fromCharCode.apply(null, slice));
+          }
+          return btoa(chunks.join(""));
+        };
         const img = new Image();
         img.onload = () => {
           const out = {};
@@ -185,7 +262,13 @@ app.whenReady().then(async () => {
             ctx.clearRect(0, 0, sz, sz);
             ctx.drawImage(img, 0, 0, sz, sz);
             const dataUrl = canvas.toDataURL("image/png");
-            out[sz] = dataUrl.replace(/^data:image\\\\/png;base64,/, "");
+            const pngB64 = dataUrl.replace(/^data:image\\\\/png;base64,/, "");
+            let rgbaB64 = null;
+            if (sz < 256) {
+              const rgbaBytes = ctx.getImageData(0, 0, sz, sz).data;
+              rgbaB64 = bytesToBase64(rgbaBytes);
+            }
+            out[sz] = { png: pngB64, rgba: rgbaB64 };
           }
           resolve(out);
         };
@@ -217,15 +300,23 @@ app.whenReady().then(async () => {
       throw new Error(`Electron 离屏光栅化失败 (exit=${proc.status})`);
     }
     const rawMap = JSON.parse(fs.readFileSync(outJsonPath, "utf8"));
-    const pngMap = new Map();
+    const rasterMap = new Map();
     for (const sz of sizes) {
-      const b64 = rawMap[String(sz)];
-      if (!b64) throw new Error(`缺少生成尺寸 ${sz}px 的 PNG 输出`);
-      const buf = Buffer.from(b64, "base64");
-      assertPngBuffer(buf, `raster:${sz}`);
-      pngMap.set(sz, buf);
+      const entry = rawMap[String(sz)];
+      if (!entry?.png) throw new Error(`缺少生成尺寸 ${sz}px 的 PNG 输出`);
+      const pngBuf = Buffer.from(entry.png, "base64");
+      assertPngBuffer(pngBuf, `raster:${sz}`);
+      let rgbaBuf = null;
+      if (sz < 256) {
+        if (!entry.rgba) throw new Error(`缺少生成尺寸 ${sz}px 的 RGBA 像素输出`);
+        rgbaBuf = Buffer.from(entry.rgba, "base64");
+        if (rgbaBuf.length !== sz * sz * 4) {
+          throw new Error(`尺寸 ${sz}px RGBA 长度异常: ${rgbaBuf.length}`);
+        }
+      }
+      rasterMap.set(sz, { png: pngBuf, rgba: rgbaBuf });
     }
-    return pngMap;
+    return rasterMap;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -237,17 +328,25 @@ export function generateDesktopIcons({
 } = {}) {
   const markSvg = fs.readFileSync(sourceSvgPath, "utf8");
   const appSvg = buildAppIconSvg(markSvg);
-  const pngBySize = rasterizeSvgViaElectron(appSvg, ALL_RENDER_SIZES);
+  const rasterBySize = rasterizeSvgViaElectron(appSvg, ALL_RENDER_SIZES);
+  const pngOnlyBySize = new Map(
+    Array.from(rasterBySize.entries(), ([sz, item]) => [sz, item.png])
+  );
 
   fs.mkdirSync(outDir, { recursive: true });
 
   const files = {
-    "icon.png": pngBySize.get(512),
-    "icon-256.png": pngBySize.get(256),
-    "tray-icon-16.png": pngBySize.get(16),
-    "tray-icon-32.png": pngBySize.get(32),
-    "icon.ico": encodeIco(ICO_SIZES.map((size) => ({ size, buffer: pngBySize.get(size) }))),
-    "icon.icns": encodeIcns(pngBySize)
+    "icon.png": rasterBySize.get(512).png,
+    "icon-256.png": rasterBySize.get(256).png,
+    "tray-icon-16.png": rasterBySize.get(16).png,
+    "tray-icon-32.png": rasterBySize.get(32).png,
+    "icon.ico": encodeIco(
+      ICO_SIZES.map((size) => {
+        const item = rasterBySize.get(size);
+        return { size, buffer: item.png, rgba: item.rgba };
+      })
+    ),
+    "icon.icns": encodeIcns(pngOnlyBySize)
   };
 
   for (const [name, buf] of Object.entries(files)) {

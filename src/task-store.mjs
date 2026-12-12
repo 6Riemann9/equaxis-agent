@@ -7,12 +7,17 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  assertPathInsideProjectOrRuntime,
+  listProjectRuntimeCandidateDirs,
+  resolveProjectRuntimeDir
+} from "#protocol/equaxis-paths";
 import { assertPathInsideBase, assertSafePathSegments } from "#protocol/path-safety";
 import { TASK_ITEM_STATUSES, redactWorkspaceText } from "#protocol/workspace-events";
 import { goalStatePath, loadGoalState, saveGoalState } from "./goal-state.mjs";
 
 export const TASK_GRAPH_SCHEMA_VERSION = 1;
-export const DEFAULT_TASKS_ROOT_DIR = ".pi/runtime/tasks";
+export const DEFAULT_TASKS_ROOT_DIR = ".equaxis/runtime/tasks";
 export const DEFAULT_TASK_OWNER = "main";
 export const MAX_RECOMMENDED_TODOS = 12;
 export const TASK_STATUSES = TASK_ITEM_STATUSES;
@@ -49,7 +54,13 @@ function assertSafeSessionId(sessionId) {
 export function taskGraphPath(projectRoot, sessionId, rootDir = DEFAULT_TASKS_ROOT_DIR) {
   const root = path.resolve(projectRoot ?? process.cwd());
   const safeId = assertSafeSessionId(sessionId || "default");
-  const { absPath: dirAbs } = assertPathInsideBase(path.resolve(root, rootDir), root);
+  if (typeof rootDir === "string" && rootDir.trim()) {
+    assertSafePathSegments(rootDir, { allowEmpty: false, allowAbsolute: true });
+  }
+  const targetDir = resolveProjectRuntimeDir(root, { rawDir: rootDir, defaultSubdir: "tasks" });
+  const { absPath: dirAbs } = assertPathInsideProjectOrRuntime(targetDir, root, {
+    baseDirForRelative: root
+  });
   return assertPathInsideBase(path.join(dirAbs, `${safeId}.json`), dirAbs).absPath;
 }
 
@@ -275,8 +286,21 @@ export function formatTaskRecitation(graph) {
 
 function syncActiveGoalSummary(projectRoot, goalRootDir, graph) {
   try {
-    const goalFile = goalStatePath(projectRoot, goalRootDir);
-    assertPathInsideBase(goalFile, projectRoot);
+    const primaryGoalFile = goalStatePath(projectRoot, goalRootDir);
+    let goalFile = primaryGoalFile;
+    if (!fs.existsSync(goalFile)) {
+      for (const dir of listProjectRuntimeCandidateDirs(projectRoot, {
+        rawDir: goalRootDir,
+        defaultSubdir: "goals"
+      })) {
+        const candidate = path.join(dir, "goal-state.json");
+        if (fs.existsSync(candidate)) {
+          goalFile = candidate;
+          break;
+        }
+      }
+    }
+    assertPathInsideProjectOrRuntime(goalFile, projectRoot, { baseDirForRelative: projectRoot });
     if (!fs.existsSync(goalFile)) return { synced: false, reason: "no_goal_file" };
     const packet = loadGoalState(goalFile);
     const activeId = packet?.activeGoalId;
@@ -304,13 +328,21 @@ export function createTaskStore(options = {}) {
   const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
   const sessionId = assertSafeSessionId(options.sessionId || "default");
   const rootDir = options.rootDir ?? DEFAULT_TASKS_ROOT_DIR;
-  const goalRootDir = options.goalRootDir ?? ".pi/runtime/goals";
+  const goalRootDir = options.goalRootDir ?? ".equaxis/runtime/goals";
   const syncGoal = options.syncGoal !== false;
   const now = options.now ?? (() => new Date().toISOString());
   const file = taskGraphPath(projectRoot, sessionId, rootDir);
+  const candidateFiles = listProjectRuntimeCandidateDirs(projectRoot, {
+    rawDir: rootDir,
+    defaultSubdir: "tasks"
+  }).map((dir) => path.join(dir, `${sessionId}.json`));
 
   const loadCurrent = () => {
-    const onDisk = loadTaskGraph(file);
+    let onDisk = null;
+    for (const candidate of [file, ...candidateFiles]) {
+      onDisk = loadTaskGraph(candidate);
+      if (onDisk) break;
+    }
     if (!onDisk) {
       return { schemaVersion: TASK_GRAPH_SCHEMA_VERSION, sessionId, items: [], revision: 0, updatedAt: nowIso(now) };
     }

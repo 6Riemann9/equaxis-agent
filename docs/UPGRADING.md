@@ -10,9 +10,9 @@
 
 ## 一、配置 Schema 迁移（`equaxis config migrate`）
 
-在早先架构收敛阶段（参见 [history/README.md](history/README.md)），Equaxis 移除了重型 Python 记忆桥接层及零散旧配置入口，统一以 **`.pi/equaxis.json`**（Schema `v1`）及用户级 **`~/.equaxis/equaxis.json`** 作为分层配置规范：
+在早先架构收敛阶段（参见 [history/README.md](history/README.md)），Equaxis 移除了重型 Python 记忆桥接层及零散旧配置入口，统一以项目级 **`.equaxis/equaxis.json`**（Schema `v1`，向下兼容 `.pi/equaxis.json`）及用户级 **`~/.equaxis/equaxis.json`** 作为分层配置规范：
 
-- 遗留旧版 `.pi/reliability.json` 与早期的 Python 桥接字段均已废弃，迁移后统一归并至 `.pi/equaxis.json`。
+- 遗留旧版 `.pi/reliability.json`、`.pi/memory.json` 与早期的 Python 桥接字段均已废弃，迁移后统一归并至 `.equaxis/equaxis.json`。
 - 内置迁移引擎 [src/config-migration.mjs](../src/config-migration.mjs) 会自动执行以下清理与转换：
   1. 清理已移除的 Python 记忆桥接键：`memory.pythonCommand`、`memory.defaultWing`、`memory.defaultRoom`、`memory.requestTimeoutMs`；
   2. 将遗留 `"memory.backend": "native"` 自动迁移为纯 Node.js 四层记忆后端 `"file"`；
@@ -25,7 +25,7 @@
 # 1. 干跑预览迁移差异与将被移除的废弃键（不会修改磁盘文件）
 equaxis config migrate --json
 
-# 2. 确认无误后写回 .pi/equaxis.json
+# 2. 确认无误后写回 .equaxis/equaxis.json
 equaxis config migrate --write
 
 # 3. 校验最终合并视图
@@ -74,4 +74,4 @@ npm run verify
 ## 三、Equaxis Desktop 桌面端升级
 
 - **在线差分增量更新**：桌面端内置更新器读取 `latest*.yml` 与 `.blockmap` 实施轻量差分更新，Windows 启用 Authenticode 发布主体签名校验（`verifyUpdateCodeSignature: true`），且内置防降级保护，拒绝回退至低于当前版本的包体。
-- **手动覆盖安装升级**：从 GitHub Releases 下载新版本安装器后，按 [INSTALL.md](INSTALL.md) 核验 `SHA256SUMS.txt` 与 `gh attestation verify` 后覆盖安装；用户级 `~/.pi/agent/auth.json`、`~/.equaxis/equaxis.json` 与桌面安全存储凭据库跨版本自动保留。
+- **手动覆盖安装升级**：从 GitHub Releases 下载新版本安装器后，按 [INSTALL.md](INSTALL.md) 核验 `SHA256SUMS.txt` 与 `gh attestation verify` 后覆盖安装；用户级 `~/.equaxis/agent/auth.json`（首次升级自动无损迁移历史 `~/.pi/agent/`）、`~/.equaxis/equaxis.json` 与桌面安全存储凭据库跨版本自动保留。

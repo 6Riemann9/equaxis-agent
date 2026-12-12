@@ -247,7 +247,7 @@ export const CustomizeView: React.FC = () => {
       {
         id: "companion",
         name: "Equaxis Companion Extensions",
-        category: "Pi 1.3.0 Contracts",
+        category: "Equaxis Extension Contracts",
         status: byId.get("extension-contracts")?.ok === false ? "degraded" : "connected",
         detail:
           extDetail ||

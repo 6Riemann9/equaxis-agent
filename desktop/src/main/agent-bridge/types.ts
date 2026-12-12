@@ -77,7 +77,7 @@ export interface PiSessionManagerStatic {
   create(cwd: string, sessionDir?: string, options?: { id?: string }): PiSessionManagerInstance;
   open(path: string, sessionDir?: string, cwdOverride?: string): PiSessionManagerInstance;
   list(cwd: string, sessionDir?: string): Promise<PiSessionInfoRaw[]>;
-  listAll(): Promise<PiSessionInfoRaw[]>;
+  listAll(sessionDir?: string): Promise<PiSessionInfoRaw[]>;
 }
 
 export interface PiCodingAgentWithSessions extends PiCodingAgentModule {

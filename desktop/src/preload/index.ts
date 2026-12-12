@@ -73,6 +73,7 @@ const api: EquaxisDesktopApi = {
     }
   },
   systemFlashAttention: () => ipcRenderer.invoke("equaxis:systemFlashAttention"),
+  systemReload: (params) => ipcRenderer.invoke("equaxis:systemReload", params),
   registerMcpSandboxDoc: (html) => ipcRenderer.invoke("equaxis:registerMcpSandboxDoc", html)
 };
 

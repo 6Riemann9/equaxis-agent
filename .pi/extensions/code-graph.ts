@@ -202,12 +202,12 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<QueryDetails>> {
       syncWorkspace(ctx);
       if (!config.enabled) {
-        return { content: [{ type: "text", text: "Code graph is disabled (.pi/equaxis.json codeGraph.enabled)." }], details: { enabled: false, rebuilt: false, stats: null } };
+        return { content: [{ type: "text", text: "Code graph is disabled (.equaxis/equaxis.json codeGraph.enabled)." }], details: { enabled: false, rebuilt: false, stats: null } };
       }
       const mod = await codeGraphService.ensure();
       const { index, rebuilt } = loadOrBuild(mod);
       if (!index) {
-        return { content: [{ type: "text", text: "Code graph is disabled (.pi/equaxis.json codeGraph.enabled)." }], details: { enabled: false, rebuilt: false, stats: null } };
+        return { content: [{ type: "text", text: "Code graph is disabled (.equaxis/equaxis.json codeGraph.enabled)." }], details: { enabled: false, rebuilt: false, stats: null } };
       }
       if (!isQueryKind(params.kind)) {
         throw new Error(`unknown query kind: ${params.kind}; expected one of ${QUERY_KINDS.join(", ")}`);
@@ -230,7 +230,7 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx): Promise<AgentToolResult<RebuildDetails>> {
       syncWorkspace(ctx);
       if (!config.enabled) {
-        return { content: [{ type: "text", text: "Code graph is disabled (.pi/equaxis.json codeGraph.enabled)." }], details: { enabled: false, stats: null, file: null } };
+        return { content: [{ type: "text", text: "Code graph is disabled (.equaxis/equaxis.json codeGraph.enabled)." }], details: { enabled: false, stats: null, file: null } };
       }
       const mod = await codeGraphService.ensure();
       const index = mod.buildCodeIndex({
@@ -252,7 +252,7 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
     handler: async (args, ctx) => {
       syncWorkspace(ctx);
       if (!config.enabled) {
-        ctx.ui.notify("Code graph is disabled (.pi/equaxis.json codeGraph.enabled)", "info");
+        ctx.ui.notify("Code graph is disabled (.equaxis/equaxis.json codeGraph.enabled)", "info");
         return;
       }
       const mod = await codeGraphService.ensure();

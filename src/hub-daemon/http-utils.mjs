@@ -105,6 +105,7 @@ const HUB_HTTP_ERROR_MESSAGES = {
   EBUSY: "Managed session is busy processing another turn",
   EUPSTREAMUNREACHABLE: "Model provider endpoint is unreachable",
   EPROMPTFAILED: "Managed session prompt failed",
+  EBACKENDSTART: "Failed to start managed session backend",
   EMODELFAILED: "Failed to switch managed session model",
   ETHINKINGFAILED: "Failed to update managed session thinking level",
   ECOMPACTFAILED: "Failed to compact managed session"

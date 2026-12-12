@@ -723,7 +723,7 @@ export default function equaxisTuiExtension(pi: ExtensionAPI) {
     }
     if (sub === "plugins") {
       const pluginLines = RECOMMENDED_COMMUNITY_PLUGINS.map((p) => `• ${p.name} [${p.kind}] — ${p.summary}\n  安装：${p.installHint}（${p.conflictNote}）`);
-      ctx.ui.notify(["已实测兼容 @earendil-works/pi-coding-agent@1.8.0 的推荐社区插件：", ...pluginLines, "", '接入方式：在 .pi/equaxis.json 的 "ui.externalExtensions" 数组添加插件包名或入口路径。'].join("\n"), "info");
+      ctx.ui.notify(["已实测兼容 Equaxis 扩展接口的推荐社区插件：", ...pluginLines, "", '接入方式：在 .equaxis/equaxis.json 的 "ui.externalExtensions" 数组添加插件包名或入口路径。'].join("\n"), "info");
       return;
     }
     const curTheme = String((ctx.ui.theme as { name?: string })?.name ?? "unknown");

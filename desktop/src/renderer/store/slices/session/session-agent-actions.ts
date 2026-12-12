@@ -1,5 +1,4 @@
 import {
-  PERMISSION_MODES,
   type AgentStreamEvent,
   type ChatMessage,
   type InlineReviewComment,
@@ -9,6 +8,7 @@ import { setSessionAbortingState } from "../../../lib/abort-state";
 import { shouldAutoPreviewWrittenHtml } from "../../../lib/chat-file-links";
 import { getDesktopClient } from "../../../lib/client";
 import { translate } from "../../../lib/i18n";
+import { resolveNextCyclePermissionMode } from "../../../lib/permission-defaults";
 import { sanitizeUserFacingError } from "../../../lib/sanitize-notice";
 import { playNotificationSound } from "../../../lib/sound";
 import { desktopTtsPlayer } from "../../../lib/tts-player";
@@ -221,17 +221,7 @@ export function createSessionAgentActions(deps: {
     },
 
     cyclePermissionMode: async () => {
-      const { permissionMode, bootstrap } = get();
-      if (permissionMode === "zen") {
-        await get().setPermissionMode("default");
-        return;
-      }
-      const sandboxed = Boolean(bootstrap?.sandboxed);
-      const available = PERMISSION_MODES.filter(
-        (m) => (!m.requiresSandbox || sandboxed) && !m.unrestricted
-      ).map((m) => m.id);
-      const idx = available.indexOf(permissionMode);
-      const next = available[(idx + 1) % available.length] ?? "default";
+      const next = resolveNextCyclePermissionMode(get().permissionMode);
       await get().setPermissionMode(next);
     },
 

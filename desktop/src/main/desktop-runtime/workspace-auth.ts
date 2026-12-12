@@ -10,6 +10,7 @@ import {
   readProjectRegistry,
   upsertProjectInRegistry
 } from "../projects-service.js";
+import { ensureDesktopGitInfoExcludeRules } from "../settings/shared.js";
 
 /**
  * 管理 DesktopRuntime 授权工作区白名单、受信任文件夹与最近工作区记录。
@@ -26,16 +27,19 @@ export class WorkspaceAuthManager {
   private readonly zenSessionIds = new Set<string>();
   private readonly projectsFile: string;
   private readonly scratchSessionsDir: string;
+  private readonly repoRoot?: string;
   private activeWorkspaceCwd: string;
 
   constructor(params: {
     defaultCwd: string;
     projectsFile: string;
     scratchSessionsDir: string;
+    repoRoot?: string;
   }) {
     this.activeWorkspaceCwd = params.defaultCwd;
     this.projectsFile = params.projectsFile;
     this.scratchSessionsDir = params.scratchSessionsDir;
+    this.repoRoot = params.repoRoot;
   }
 
   private rebuildAuthorizedWorkspaces(): void {
@@ -163,6 +167,9 @@ export class WorkspaceAuthManager {
     }
     if (!isInternalWt) {
       this.recordWorkspace(resolved);
+      if (isExistingDirectory(canonical)) {
+        ensureDesktopGitInfoExcludeRules(canonical, { ownPackageRoot: this.repoRoot });
+      }
     }
     return resolved;
   }

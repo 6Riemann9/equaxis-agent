@@ -644,7 +644,7 @@ export class PiRpcAdapter implements AgentBackend {
       });
     }
     if (!this.rpc) {
-      throw new Error("Pi RPC backend is not started");
+      throw new Error("Agent RPC backend is not started");
     }
     if (!isStallRetry && !this.streamState.isRunning && this.pendingApprovalRuleSyncCommands.length > 0) {
       await this.flushPendingApprovalRules();
@@ -711,7 +711,7 @@ export class PiRpcAdapter implements AgentBackend {
             // catch-ok: 插队打断超时回收卡死进程，由上层重建运行时后重发
           });
           this.resetTransientRunState(false);
-          throw new Error("Pi RPC backend recycled after timed-out steer interrupt");
+          throw new Error("Agent RPC backend recycled after timed-out steer interrupt");
         }
         this.streamState.interruptingForSteer = false;
         const rawAbortMsg = abortErr instanceof Error ? abortErr.message : String(abortErr);
@@ -728,7 +728,7 @@ export class PiRpcAdapter implements AgentBackend {
       }
       if (!this.rpc) {
         this.resetTransientRunState(false);
-        throw new Error("Pi RPC backend recycled after steer interrupt");
+        throw new Error("Agent RPC backend recycled after steer interrupt");
       }
 
       this.streamState.currentMessageId = null;
@@ -901,7 +901,7 @@ export class PiRpcAdapter implements AgentBackend {
 
   async setModel(provider: string, modelId: string): Promise<{ provider: string; id: string }> {
     if (!this.rpc) {
-      throw new Error("Pi RPC backend is not started");
+      throw new Error("Agent RPC backend is not started");
     }
     const result = await this.rpc.setModel(provider, modelId);
     this.streamState.currentModelLabel = `${provider}/${modelId}`;
@@ -910,7 +910,7 @@ export class PiRpcAdapter implements AgentBackend {
 
   async setThinkingLevel(level: string): Promise<string> {
     if (!this.rpc) {
-      throw new Error("Pi RPC backend is not started");
+      throw new Error("Agent RPC backend is not started");
     }
     this.pendingThinkingLevelUpdate = null;
     await this.rpc.setThinkingLevel(level);

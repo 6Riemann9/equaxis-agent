@@ -9,6 +9,7 @@ import path from "node:path";
 import { matchesKey } from "@earendil-works/pi-tui";
 import { redactWithStats } from "#observability";
 import { redactSecretText } from "#protocol/secrets";
+import { resolveProjectBucketSubdir } from "#protocol/equaxis-paths";
 import { defaultThemeAdapter, truncateAnsiWidth } from "./equaxis-tui-view.mjs";
 import { fitOverlayWidth, renderActiveAnchorRow, renderMetricBadge, renderOverlayBox } from "./overlay-frame.mjs";
 
@@ -347,7 +348,7 @@ export function exportSession({
   const resolvedCwd = path.resolve(cwd);
   const targetPath = outputPath
     ? (path.isAbsolute(outputPath) ? path.resolve(outputPath) : path.resolve(resolvedCwd, outputPath))
-    : path.join(resolvedCwd, ".pi", "exports", `session-${safeId}-${stamp}${ext}`);
+    : path.join(resolveProjectBucketSubdir(resolvedCwd, "exports"), `session-${safeId}-${stamp}${ext}`);
 
   if (targetPath.includes("\0")) throw new Error("导出路径包含非法 NUL 字节");
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });

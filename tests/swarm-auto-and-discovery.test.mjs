@@ -232,7 +232,8 @@ test("A1: /mode auto 同步环境变量并让 swarm add Worker 继承 auto 权�
   assert.equal(latestUpdate.workers.length, 2);
   assert.ok(latestUpdate.workers[0].sessionId, "swarm.update worker 必须携带 sessionId");
 
-  const rosterPath = path.join(workspace, ".pi", "runtime", "swarms", latestUpdate.swarmId, "roster.json");
+  const { resolveProjectRuntimeDir } = await import("#protocol/equaxis-paths");
+  const rosterPath = path.join(resolveProjectRuntimeDir(workspace, { defaultSubdir: "swarms" }), latestUpdate.swarmId, "roster.json");
   const roster = JSON.parse(fs.readFileSync(rosterPath, "utf8"));
   assert.equal(roster.members.coordinator.permissionMode, "auto");
   assert.equal(roster.members["worker-1"].permissionMode, "auto");
@@ -337,7 +338,8 @@ test("B1: createSwarmClient 自动发现同项目 .hub-cli-* Hub 且 roster/boar
   assert.equal(ovB.overview.workers.length, 2, "clientB 必须能直接查到 clientA 拉起的 2 个 worker");
   assert.equal(connB.stateDir, connA.stateDir, "clientB 必须复用 clientA 的 stateDir");
 
-  const swarmsDir = path.join(projectRoot, ".pi", "runtime", "swarms");
+  const { resolveProjectRuntimeDir } = await import("#protocol/equaxis-paths");
+  const swarmsDir = resolveProjectRuntimeDir(projectRoot, { defaultSubdir: "swarms" });
   const hubDirs = fs.readdirSync(swarmsDir).filter((name) => name.startsWith(".hub-cli-"));
   assert.equal(hubDirs.length, 1, "同项目不应多起第二个 .hub-cli-* Hub 目录");
 

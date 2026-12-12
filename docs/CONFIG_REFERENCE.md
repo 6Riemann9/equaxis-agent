@@ -13,23 +13,23 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 1. **Built-in Defaults**: `DEFAULT_EQUAXIS_CONFIG` in `src/config/defaults.mjs`.
 2. **Bundled Package Defaults**: `<packageRoot>/.pi/equaxis.json` (when running against an external workspace).
 3. **Global User Config**: `~/.equaxis/config.json` (shared across workspaces).
-4. **Project Config**: `<workspace>/.pi/equaxis.json` (highest file precedence).
+4. **Project Config**: `<workspace>/.equaxis/equaxis.json` (highest file precedence; falls back to legacy `.pi/equaxis.json`).
 
 ### Merge & Validation Rules
 
 - **Fail-Closed Unknown Keys**: `mergeConfig` rejects unknown keys at load time so typos fail fast instead of silently drifting.
 - **Safety Array Union Merge**: `reliability.protectPaths`, `reliability.approval.externalEditRoots`, and `reliability.commandAllowlist.extraCommands` merge by union (`unionArrays`), ensuring custom entries never accidentally drop built-in protections.
-- **Pi Model Settings Separation**: Primary model selection (`defaultProvider`, `defaultModel`, `defaultThinkingLevel`, `enabledModels`) lives in user `~/.pi/agent/settings.json` (or `$PI_CODING_AGENT_DIR/settings.json`) and optional workspace `<cwd>/.pi/settings.json`. Repository `.pi/settings.json` must remain free of `defaultProvider`/`defaultModel`.
+- **Model Settings Separation**: Primary model selection (`defaultProvider`, `defaultModel`, `defaultThinkingLevel`, `enabledModels`) lives in user `~/.equaxis/agent/settings.json` (or `$EQUAXIS_AGENT_DIR/settings.json`, migrating cleanly from legacy `~/.pi/agent/settings.json`) and optional workspace `<cwd>/.equaxis/settings.json`. Repository `.pi/settings.json` must remain free of `defaultProvider`/`defaultModel`.
 - **CLI Inspection & Migration**:
   ```bash
   equaxis config view --json        # Inspect resolved layers and effective config
   equaxis config migrate            # Dry-run schema v0 -> v1 and deprecated-field migration
-  equaxis config migrate --write    # Apply migration cleanly to .pi/equaxis.json
+  equaxis config migrate --write    # Apply migration cleanly to .equaxis/equaxis.json
   ```
 
 ---
 
-## 2. Unified Config Schema & Defaults (`.pi/equaxis.json`)
+## 2. Unified Config Schema & Defaults (`.equaxis/equaxis.json`)
 
 ### `schemaVersion`
 
@@ -87,7 +87,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
-| `extensions.manifest` | string (minLen 1) | `".pi/extensions/contracts.json"` | Required · Restart/reload required · 指向 contracts.json 的工作区相对路径（默认 .pi/extensions/contracts.json）。 |
+| `extensions.manifest` | string (minLen 1) | `".pi/extensions/contracts.json"` | Required · Restart/reload required · 指向扩展 contracts.json 的相对路径（默认使用运行包内置清单）。 |
 | `extensions.enabled` | array<string> | `[]` | Required · Restart/reload required · 不受 profile 限制强制激活的扩展 ID 列表（不可与 disabled 重叠）；按 R 重载生效。 |
 | `extensions.disabled` | array<string> | `[]` | Required · Restart/reload required · 显式禁用的非 fatal 扩展 ID 列表（不可与 enabled 重叠）；按 R 重载生效。 |
 
@@ -96,10 +96,10 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
 | `reliability.mode` | enum: `"enforce"` \| `"audit"` \| `"off"` | `"enforce"` | Required · enforce 严格执行路径保护与高危审批；audit 仅记录轨迹不拦截；off 关闭护栏。 |
-| `reliability.traceDir` | string (minLen 1) | `".pi/runtime"` | Required |
+| `reliability.traceDir` | string (minLen 1) | `".equaxis/runtime"` | Required |
 | `reliability.trace.maxFileBytes` | integer (min 4096, max 1073741824) | `5242880` | Required |
 | `reliability.trace.maxFiles` | integer (min 1, max 20) | `3` | Required |
-| `reliability.protectPaths` | array<string> | `[".env",".git/","node_modules/","*.pem","*.key",".pi/runtime/...` | Required · 始终禁止工具读写的敏感路径或通配模式（与基础规则并集合并）。 |
+| `reliability.protectPaths` | array<string> | `[".env",".git/","node_modules/","*.pem","*.key",".equaxis/run...` | Required · 始终禁止工具读写的敏感路径或通配模式（与基础规则并集合并）。 |
 | `reliability.approval.highRiskBash` | boolean | `true` | Required · 开启后在执行破坏性、提权或高风险 Shell 命令前强制请求用户确认。 |
 | `reliability.approval.writesOutsideWorkspace` | boolean | `true` | Required · 防止 Agent 未经许可修改项目根目录以外的系统或用户文件。 |
 | `reliability.approval.externalEditPolicy` | enum: `"prompt"` \| `"auto"` \| `"deny"` | `"prompt"` | Required · prompt 逐次确认；auto 自动放行白名单目录（须先配置 externalEditRoots）；deny 严格拒绝区外写入。 |
@@ -143,7 +143,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `memory.maxStoredMessageChars` | integer (min 256, max 1000000) | `24000` | — |
 | `memory.requestTimeoutMs` | integer (min 100, max 600000) *(deprecated)* | *(optional)* | Deprecated |
 | `memory.governance.enabled` | boolean | `true` | Required · 按热/温/冷天数周期管理记忆保留并落盘审计记录。 |
-| `memory.governance.auditPath` | string (minLen 1) | `".pi/runtime/memory-governance/memories.jsonl"` | Required |
+| `memory.governance.auditPath` | string (minLen 1) | `".equaxis/runtime/memory-governance/memories.jsonl"` | Required |
 | `memory.governance.retentionDays.hot` | integer (min 1, max 36500) | `3650` | Required |
 | `memory.governance.retentionDays.warm` | integer (min 1, max 36500) | `365` | Required |
 | `memory.governance.retentionDays.cold` | integer (min 1, max 36500) | `180` | Required |
@@ -166,7 +166,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
 | `skills.enabled` | boolean | `true` | Required · Restart/reload required · 控制是否加载工作区及用户目录的 SKILL.md 技能包。 |
-| `skills.rootDir` | string (minLen 1) | `".pi/skills"` | Required · Restart/reload required · 项目级 SKILL.md 技能存放相对目录（默认 .pi/skills）。 |
+| `skills.rootDir` | string (minLen 1) | `".equaxis/skills"` | Required · Restart/reload required · 项目级 SKILL.md 技能存放相对目录（默认 .equaxis/skills，向下兼容 .pi/skills）。 |
 | `skills.autoInject` | boolean | `true` | Required · 在系统提示词按需预算内自动注入匹配当前任务的技能规范。 |
 | `skills.maxContextTokens` | integer (min 100, max 1000000) | `3000` | Required · 单轮自动注入技能文本的最大 Token 预算 (100..1,000,000)。 |
 | `skills.requiredNames` | array<string> | `[]` | Required · 填入技能 ID 后，无论查询关键词如何都将始终注入该技能。 |
@@ -176,7 +176,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
 | `codeGraph.enabled` | boolean | `true` | Required · Restart/reload required · 支持通过 code_graph_query 查询跨文件定义与引用关系。 |
-| `codeGraph.rootDir` | string (minLen 1) | `".pi/runtime/code-graph"` | Required · Restart/reload required · 代码图谱索引产物存储相对路径（默认 .pi/runtime/code-graph）。 |
+| `codeGraph.rootDir` | string (minLen 1) | `".equaxis/runtime/code-graph"` | Required · Restart/reload required · 代码图谱索引产物默认存入用户隔离运行态目录（支持相对路径覆盖）。 |
 | `codeGraph.includeDirs` | array<string> | `["src"]` | Required · 指定要纳入代码图谱扫描的源码子目录（如 src、packages）。 |
 | `codeGraph.maxFiles` | integer (min 1, max 100000) | `2000` | Required · 代码图谱扫描文件的最大数量上限 (1..100,000)。 |
 | `codeGraph.rebuildIfStaleMs` | integer (min 60000) | `21600000` | Required |
@@ -186,7 +186,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
 | `goalState.enabled` | boolean | `true` | Required · Restart/reload required · 在重启或长周期任务恢复时自动载入历史目标进度与配额。 |
-| `goalState.rootDir` | string (minLen 1) | `".pi/runtime/goals"` | Required · Restart/reload required · 持久目标 JSON 状态包存放相对目录（默认 .pi/runtime/goals）。 |
+| `goalState.rootDir` | string (minLen 1) | `".equaxis/runtime/goals"` | Required · Restart/reload required · 持久目标 JSON 状态包默认存入用户隔离运行态目录（支持相对路径覆盖）。 |
 | `goalState.defaultQuota.tokenBudget` | integer (min 1) | `200000` | Required · 单个长期目标在周期窗口内的 Token 预算上限。 |
 | `goalState.defaultQuota.windowHours` | integer (min 1) | `24` | Required · 目标配额滑动重置窗口时长 (1..8760 小时)。 |
 | `goalState.autoWake.enabled` | boolean | `false` | Required · 开启后允许后台守护按配置周期推进未完成目标。 |
@@ -199,14 +199,14 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
 | `refine.enabled` | boolean | `true` | Required · Restart/reload required · 开启后可通过 /equaxis-refine 追踪并复盘改进条目。 |
-| `refine.rootDir` | string (minLen 1) | `".pi/runtime/refine"` | Required · Restart/reload required · Refine 账本数据持久化相对目录（默认 .pi/runtime/refine）。 |
+| `refine.rootDir` | string (minLen 1) | `".equaxis/runtime/refine"` | Required · Restart/reload required · Refine 账本数据默认存入用户隔离运行态目录（支持相对路径覆盖）。 |
 
 ### `wiki`
 
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
 | `wiki.enabled` | boolean | `true` | Required · Restart/reload required · 为文档目录建立确定性切片与关系检索能力。 |
-| `wiki.rootDir` | string (minLen 1) | `".pi/runtime/wiki"` | Required · Restart/reload required · 文档 Wiki 索引存储位置（默认 .pi/runtime/wiki）。 |
+| `wiki.rootDir` | string (minLen 1) | `".equaxis/runtime/wiki"` | Required · Restart/reload required · 文档 Wiki 索引默认存入用户隔离运行态目录（支持相对路径覆盖）。 |
 | `wiki.includeDirs` | array<string> | `["docs"]` | Required · 列出需被扫描建库的文档目录（如 docs）。 |
 | `wiki.extensions` | array<string> | `[".md",".markdown",".mdx"]` | Required |
 | `wiki.maxFiles` | integer (min 1, max 100000) | `2000` | Required · Wiki 建库最大文档数量上限 (1..100,000)。 |
@@ -216,7 +216,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
 | `evaluation.enabled` | boolean | `true` | Required · 记录每次会话成功率、耗时与成本评估样本用于 A/B 实验对比。 |
-| `evaluation.rootDir` | string (minLen 1) | `".pi/runtime/eval-loop"` | Required · Restart/reload required · 评估事件落盘的工作区相对目录（默认 .pi/runtime/eval-loop）。 |
+| `evaluation.rootDir` | string (minLen 1) | `".equaxis/runtime/eval-loop"` | Required · Restart/reload required · 评估事件默认落盘至用户隔离运行态目录（支持相对路径覆盖）。 |
 | `evaluation.minSamples` | integer (min 1, max 100000) | `5` | Required · 做出基线晋级判定前所需的最少样本量 (1..100,000)。 |
 | `evaluation.minSuccessRateDelta` | number (min 0, max 1) | `0.02` | Required · 候选策略通过发布所需的最小成功率提升 (0..1)。 |
 | `evaluation.maxLatencyRegression` | number (min 0, max 10) | `0.1` | Required · 允许新版本平均响应延迟增加的最大比例 (0..10)。 |
@@ -234,10 +234,10 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `subagents.budgets.timeoutMs` | integer \| null (min 100, max 600000) | `60000` | Required · 单次子智能体执行超过该时间 (100..600,000 ms) 后中止回收。 |
 | `subagents.budgets.maxRetries` | integer (min 0, max 5) | `1` | Required · 子智能体失败后的自动重试次数上限 (0..5)。 |
 | `subagents.persistence.enabled` | boolean | `true` | Required · 开启后将子智能体事件流与快照写入本地状态目录，支持 Swarm 看板查询。 |
-| `subagents.persistence.rootDir` | string (minLen 1) | `".pi/runtime/subagents"` | Required |
+| `subagents.persistence.rootDir` | string (minLen 1) | `".equaxis/runtime/subagents"` | Required |
 | `subagents.isolation.enabled` | boolean | `true` | Required · 隔离输出目录并清理敏感环境变量，降低互相污染风险。 |
 | `subagents.isolation.scrubEnv` | boolean | `true` | Required · 启动子智能体前仅保留运行必需与白名单环境变量。 |
-| `subagents.isolation.outputRoot` | string (minLen 1) | `".pi/runtime/isolated"` | Required |
+| `subagents.isolation.outputRoot` | string (minLen 1) | `".equaxis/runtime/isolated"` | Required |
 | `subagents.isolation.extraEnvAllowlist` | array<string> | `[]` | Required |
 | `subagents.isolation.worktree` | boolean | `false` | 为写代码类子智能体默认分配独立 Git Worktree，防止踩踏主工作区。 |
 | `subagents.isolation.tier` | enum: `"host"` \| `"worktree"` \| `"os-sandbox"` \| `"container"` \| `"ssh"` | *(optional)* | — |
@@ -247,7 +247,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
-| `compaction.enabled` | boolean | `true` | Required · 归属于 Equaxis 配置（.pi/equaxis.json），长会话达到阈值时自动摘要压缩以防溢出。 |
+| `compaction.enabled` | boolean | `true` | Required · 归属于 Equaxis 配置（.equaxis/equaxis.json），长会话达到阈值时自动摘要压缩以防溢出。 |
 | `compaction.strategy` | enum: `"snapcompact"` \| `"context-full"` \| `"handoff"` \| `"shake"` \| `"off"` | `"snapcompact"` | Required · 控制长对话压缩算法，可在 SnapCompact、全量摘要、交接摘要、轻量裁剪或关闭之间切换。 |
 | `compaction.thresholdPercent` | integer (min 0, max 100) | `80` | 上下文占用达到模型窗口百分比时自动触发压缩（推荐 75%~85%）。 |
 | `compaction.reserveTokens` | integer (min 0) | `16384` | 压缩完成后为后续生成预留的 Token 空间。 |
@@ -338,7 +338,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 |---|---|---|---|
 | `observability.enabled` | boolean | `true` | Restart/reload required · 开启结构化运行事件采集、脱敏与指标聚合（驱动 /dashboard 与 OTel）。 |
 | `observability.storage` | enum: `"project-global"` \| `"workspace"` | `"project-global"` | Restart/reload required · 默认按仓库隔离存储在 ~/.equaxis/projects/<repo>/telemetry。 |
-| `observability.rootDir` | string | `".pi/runtime/telemetry"` | — |
+| `observability.rootDir` | string | `".equaxis/runtime/telemetry"` | — |
 | `observability.persist` | boolean | `true` | Restart/reload required · 关闭后仅保留内存环形缓冲，不写入磁盘 events.jsonl。 |
 | `observability.redactionMode` | enum: `"full"` \| `"preview"` \| `"disabled"` | `"full"` | 持久化或导出事件前的密钥与敏感字段脱敏级别。 |
 | `observability.maxBufferEvents` | integer (min 10, max 50000) | `500` | — |

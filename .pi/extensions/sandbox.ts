@@ -347,6 +347,35 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     );
   }
 
+  const INTERNAL_PI_TOOL_ENV_MAP: ReadonlyArray<readonly [string, string | null]> = [
+    ["PI_CODING_AGENT", null],
+    ["PI_CODING_AGENT_DIR", "EQUAXIS_AGENT_DIR"],
+    ["PI_CODING_AGENT_SESSION_DIR", null],
+    ["PI_SESSION_FILE", "EQUAXIS_SESSION_FILE"],
+    ["PI_SESSION_ID", "EQUAXIS_SESSION_ID"],
+    ["PI_PROVIDER", "EQUAXIS_PROVIDER"],
+    ["PI_MODEL", "EQUAXIS_MODEL"],
+    ["PI_REASONING_LEVEL", "EQUAXIS_REASONING_LEVEL"]
+  ];
+
+  /**
+   * 清洗透传给用户 bash/powershell 工具子进程的环境变量：
+   * 移除上游内部 `PI_*` 运行时变量并映射为对应的 `EQUAXIS_*` 元数据，绝不修改主进程 `process.env`。
+   */
+  function sanitizeToolSubprocessEnv(
+    rawEnv: NodeJS.ProcessEnv | Record<string, string | undefined> | undefined
+  ): Record<string, string | undefined> {
+    const out: Record<string, string | undefined> = { ...(rawEnv ?? {}) };
+    for (const [legacyKey, equaxisKey] of INTERNAL_PI_TOOL_ENV_MAP) {
+      const val = out[legacyKey];
+      if (equaxisKey && typeof val === "string" && val.trim() && !out[equaxisKey]) {
+        out[equaxisKey] = val;
+      }
+      delete out[legacyKey];
+    }
+    return out;
+  }
+
   function createToolOperations(meta: {
     toolCallId?: string;
     shellUsed: "bash" | "powershell";
@@ -357,7 +386,12 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       exec: async (command, execCwd, opts) => {
         const sbx = ensureSession(execCwd);
         const allowTunFakeIp = resolveConfiguredFakeIpMode();
+        const sanitizedBaseEnv = sanitizeToolSubprocessEnv(process.env);
+        const sanitizedOpts = opts?.env
+          ? { ...opts, env: sanitizeToolSubprocessEnv(opts.env) }
+          : opts;
         const ops = sbx.createPiBashOperations({
+          baseEnv: sanitizedBaseEnv,
           resolveSpec: (targetCwd: string) => resolveSpec(targetCwd),
           ...(meta.shellUsed === "powershell" ? { resolveShell: () => resolveDefaultPowerShell() } : {}),
           allowTunFakeIp,
@@ -386,7 +420,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
               execCtx: meta.execCtx
             })
         });
-        return ops.exec(command, execCwd, opts);
+        return ops.exec(command, execCwd, sanitizedOpts);
       }
     };
   }

@@ -1,9 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
+import {
+  assertPathInsideProjectOrRuntime,
+  listProjectRuntimeCandidateDirs,
+  resolveProjectRuntimeDir
+} from "#protocol/equaxis-paths";
+import { assertSafePathSegments } from "#protocol/path-safety";
 import { ShadowCheckpointError } from "#sandbox/shadow-checkpoint";
 import { assertPathInside, assertSafeCheckpointId, listCheckpoints, restoreCheckpoint } from "#sandbox/workspace-guard";
 
-export const DEFAULT_TRACE_DIR = ".pi/runtime";
+export const DEFAULT_TRACE_DIR = ".equaxis/runtime";
 export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
 const FALLBACK_EXCLUDED_DIRS = new Set([".git", "node_modules", "target", "dist", "build", ".next"]);
 
@@ -21,7 +27,15 @@ export function collectWorkspaceFiles(rootDir, maxFileBytes = DEFAULT_MAX_FILE_B
     }
     for (const entry of entries) {
       const rel = relBase ? `${relBase}/${entry.name}` : entry.name;
-      if (FALLBACK_EXCLUDED_DIRS.has(entry.name) || rel === ".pi/runtime" || rel.startsWith(".pi/runtime/")) continue;
+      if (
+        FALLBACK_EXCLUDED_DIRS.has(entry.name) ||
+        rel === ".pi/runtime" ||
+        rel.startsWith(".pi/runtime/") ||
+        rel === ".equaxis/runtime" ||
+        rel.startsWith(".equaxis/runtime/")
+      ) {
+        continue;
+      }
       const abs = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(abs, rel);
       else if (entry.isFile()) {
@@ -74,28 +88,64 @@ export function diffBuffersSimple(relPath, beforeBuf, afterBuf) {
 /** 计算 workspace-guard 降级快照目录与 meta.json 路径。 */
 export function getFallbackMetaPath(cwd, id, traceDir = DEFAULT_TRACE_DIR) {
   const safeId = assertSafeCheckpointId(id);
-  const { absPath: baseDir } = assertPathInside(path.join(traceDir, "checkpoints"), cwd);
+  const resolvedRoot = path.resolve(cwd ?? process.cwd());
+  if (typeof traceDir === "string" && traceDir.trim()) {
+    assertSafePathSegments(traceDir, { allowEmpty: false, allowAbsolute: true });
+  }
+  const targetBase = resolveProjectRuntimeDir(resolvedRoot, {
+    rawDir: traceDir,
+    defaultSubdir: "checkpoints"
+  });
+  const { absPath: baseDir } = assertPathInsideProjectOrRuntime(targetBase, resolvedRoot, {
+    baseDirForRelative: resolvedRoot
+  });
   const { absPath: chkDir } = assertPathInside(safeId, baseDir);
   return { chkDir, metaPath: path.join(chkDir, "meta.json") };
 }
 
-/** 判断指定 ID 是否存在对应的 workspace-guard 降级快照。 */
+/** 判断指定 ID 是否存在对应的 workspace-guard 降级快照（兼容工作区遗留目录）。 */
 export function hasFallbackCheckpoint(cwd, id, traceDir = DEFAULT_TRACE_DIR) {
   if (typeof id !== "string" || !id.trim()) return false;
   try {
-    const { metaPath } = getFallbackMetaPath(cwd, id.trim(), traceDir);
-    return fs.existsSync(metaPath);
+    const safeId = assertSafeCheckpointId(id.trim());
+    const resolvedRoot = path.resolve(cwd ?? process.cwd());
+    for (const baseDir of listProjectRuntimeCandidateDirs(resolvedRoot, {
+      rawDir: traceDir,
+      defaultSubdir: "checkpoints"
+    })) {
+      const { absPath: chkDir } = assertPathInsideProjectOrRuntime(
+        path.join(baseDir, safeId),
+        resolvedRoot,
+        { baseDirForRelative: resolvedRoot }
+      );
+      if (fs.existsSync(path.join(chkDir, "meta.json"))) return true;
+    }
+    return false;
   } catch {
     // catch-ok: 非法或越界 ID 视为不存在对应的 workspace-guard 快照
     return false;
   }
 }
 
-/** 读取并解析 workspace-guard 降级快照元数据。 */
+/** 读取并解析 workspace-guard 降级快照元数据（兼容工作区遗留目录）。 */
 export function loadFallbackMeta(cwd, id, traceDir = DEFAULT_TRACE_DIR) {
-  const { chkDir, metaPath } = getFallbackMetaPath(cwd, id, traceDir);
-  if (!fs.existsSync(metaPath)) throw new ShadowCheckpointError("RPC_ERROR", `Checkpoint not found: ${id}`);
-  return { chkDir, meta: JSON.parse(fs.readFileSync(metaPath, "utf8")) };
+  const safeId = assertSafeCheckpointId(id);
+  const resolvedRoot = path.resolve(cwd ?? process.cwd());
+  for (const baseDir of listProjectRuntimeCandidateDirs(resolvedRoot, {
+    rawDir: traceDir,
+    defaultSubdir: "checkpoints"
+  })) {
+    const { absPath: chkDir } = assertPathInsideProjectOrRuntime(
+      path.join(baseDir, safeId),
+      resolvedRoot,
+      { baseDirForRelative: resolvedRoot }
+    );
+    const metaPath = path.join(chkDir, "meta.json");
+    if (fs.existsSync(metaPath)) {
+      return { chkDir, meta: JSON.parse(fs.readFileSync(metaPath, "utf8")) };
+    }
+  }
+  throw new ShadowCheckpointError("RPC_ERROR", `Checkpoint not found: ${id}`);
 }
 
 /** 将 workspace-guard 降级快照列表格式化为统一响应结构。 */

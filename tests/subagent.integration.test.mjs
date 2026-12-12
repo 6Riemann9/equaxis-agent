@@ -57,10 +57,13 @@ test("persists events and snapshots, restores completed work on a new runtime", 
   runtime.spawn({ id: "a", prompt: "work", label: "A" });
   await runtime.wait("a");
 
-  const eventFile = path.join(root, ".pi", "runtime", "subagents", "events.jsonl");
-  const snapshotDir = path.join(root, ".pi", "runtime", "subagents", "snapshots");
+  const { resolveProjectRuntimeDir } = await import("#protocol/equaxis-paths");
+  const subagentsDir = resolveProjectRuntimeDir(root, { defaultSubdir: "subagents" });
+  const eventFile = path.join(subagentsDir, "events.jsonl");
+  const snapshotDir = path.join(subagentsDir, "snapshots");
   assert.ok(fs.existsSync(eventFile), "events.jsonl written");
   assert.ok(fs.existsSync(path.join(snapshotDir, "a.json")), "snapshot written for a");
+  assert.equal(fs.existsSync(path.join(root, ".pi")), false, "worktree/workspace stays clean without .pi");
   const events = fs.readFileSync(eventFile, "utf8").split(/\r?\n/).filter(Boolean);
   assert.ok(events.some((line) => line.includes('"completed"')), "completion event recorded");
 

@@ -13,7 +13,7 @@ import {
 } from "../project-model-guard.js";
 import {
   resolveEquaxisUserHomeDir,
-  resolvePiAgentDir
+  resolveReadableAgentFile
 } from "../settings/shared.js";
 import { readJsonObjectSafe } from "./shared.js";
 
@@ -50,12 +50,11 @@ function detectLocalProviderForSideChat(
   piAgentHomeDir?: string
 ): { provider?: string; model?: string; hasKey: boolean } {
   const homeDir = resolveEquaxisUserHomeDir(piAgentHomeDir);
-  const agentDir = resolvePiAgentDir(piAgentHomeDir);
   const magpieConfig = readEquaxisMagpieConfig(piAgentHomeDir ? homeDir : undefined);
 
-  const authPath = path.join(agentDir, "auth.json");
+  const authPath = resolveReadableAgentFile("auth.json", piAgentHomeDir);
   const authDoc = readJsonObjectSafe(authPath);
-  const modelsPath = path.join(agentDir, "models.json");
+  const modelsPath = resolveReadableAgentFile("models.json", piAgentHomeDir);
   const modelsDoc = readJsonObjectSafe(modelsPath);
   const userProviders =
     modelsDoc?.providers && typeof modelsDoc.providers === "object"
@@ -83,8 +82,10 @@ function detectLocalProviderForSideChat(
     return false;
   };
 
-  // 1. 项目显式 .pi/settings.json > 用户 Magpie > 用户 ~/.pi/agent/settings.json > repoRoot 兜底
-  const projectSettings = readJsonObjectSafe(path.join(cwd, ".pi", "settings.json"));
+  // 1. 项目显式 .equaxis/settings.json / .pi/settings.json > 用户 Magpie > 用户 ~/.equaxis/agent/settings.json
+  const eqProjPath = path.join(cwd, ".equaxis", "settings.json");
+  const legacyProjPath = path.join(cwd, ".pi", "settings.json");
+  const projectSettings = readJsonObjectSafe(fs.existsSync(eqProjPath) ? eqProjPath : legacyProjPath);
   const projProvider =
     typeof projectSettings?.defaultProvider === "string" ? projectSettings.defaultProvider.trim() : "";
   const projModel =
@@ -285,7 +286,7 @@ function buildReadOnlySideChatFallback(params: {
   }
   if (hints.length === 0) {
     hints.push(
-      "本次侧边便签提问以只读瞬时模式运行，未写入 `~/.pi/agent/sessions/*.jsonl` 主会话记录，也不会修改任何工作区文件。"
+      "本次侧边便签提问以只读瞬时模式运行，未写入 `~/.equaxis/agent/sessions/*.jsonl` 主会话记录，也不会修改任何工作区文件。"
     );
   }
   lines.push("", "**分析结论**", ...hints);
@@ -339,7 +340,7 @@ export async function askSideChat(
     );
     if (!credProbe.hasKey && !deps.cliRunner) {
       degradeReason =
-        "未检测到可用模型凭据（环境变量、~/.equaxis/magpie.json 或 ~/.pi/agent/auth.json），已回退为只读本地摘要";
+        "未检测到可用模型凭据（环境变量、~/.equaxis/magpie.json 或 ~/.equaxis/agent/auth.json），已回退为只读本地摘要";
     } else {
       const piEntry = path.join(
         deps.repoRoot,
@@ -410,9 +411,9 @@ export async function askSideChat(
         if (cliReply && cliReply.trim().length > 0) {
           return { reply: cliReply.trim(), degraded: false };
         }
-        degradeReason = `Pi 瞬时 CLI 超时（>${Math.round(SIDE_CHAT_CLI_TIMEOUT_MS / 1000)}s）或未返回内容，已回退为只读本地摘要`;
+        degradeReason = `Equaxis 瞬时 CLI 超时（>${Math.round(SIDE_CHAT_CLI_TIMEOUT_MS / 1000)}s）或未返回内容，已回退为只读本地摘要`;
       } catch (err) {
-        degradeReason = `Pi 瞬时 CLI 执行失败（${err instanceof Error ? err.message : String(err)}），已回退为只读本地摘要`;
+        degradeReason = `Equaxis 瞬时 CLI 执行失败（${err instanceof Error ? err.message : String(err)}），已回退为只读本地摘要`;
       }
     }
   }

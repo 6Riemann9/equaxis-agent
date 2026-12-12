@@ -107,7 +107,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     if (cfg?.persistence?.enabled === false) return null;
     return new SubagentStateStore({
       projectRoot: root,
-      rootDir: cfg?.persistence?.rootDir ?? ".pi/runtime/subagents"
+      rootDir: cfg?.persistence?.rootDir ?? ".equaxis/runtime/subagents"
     });
   }
 
@@ -126,7 +126,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       : [];
     const iso = cfg?.isolation ?? {};
     // 方案 A：仅当配置显式指定 subagents.isolation.tier 时才将外层 pi 进程套入沙箱；
-    // 默认跑在宿主机以访问 ~/.pi/agent 锁/凭据与模型 API，同时通过受控安全扩展（sandbox + reliability-harness）约束 bash 与文件边界。
+    // 默认跑在宿主机以访问 ~/.equaxis/agent 锁/凭据与模型 API，同时通过受控安全扩展（sandbox + reliability-harness）约束 bash 与文件边界。
     const explicitTier = typeof iso.tier === "string" && iso.tier.trim() ? iso.tier.trim() : "";
     const resolvedTier = explicitTier || "host";
     const configuredExts = Array.isArray(cfg?.extensions)

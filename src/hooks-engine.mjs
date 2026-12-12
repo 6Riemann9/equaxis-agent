@@ -19,6 +19,7 @@ import {
   isValidHookMatcher,
   matchHookPattern,
   projectHooksConfigPath,
+  projectHooksWritePath,
   resolveHookEventTarget,
   validateHooksConfig
 } from "#protocol/hooks-schema";
@@ -186,7 +187,7 @@ export function saveHooksConfig(cwd, config, options = {}) {
   } else {
     targetPath = options.projectConfigPath
       ? path.resolve(options.projectConfigPath)
-      : projectHooksConfigPath(resolvedCwd);
+      : projectHooksWritePath(resolvedCwd);
   }
 
   const checked = validateHooksConfig(config, { throwOnError: true, source: targetPath });

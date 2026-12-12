@@ -491,10 +491,10 @@ export const ProjectDetailTab: React.FC = () => {
               {selectedProject.exists ? t("projects.dirExists") : t("projects.dirMissing")}
             </span>
             <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[var(--text-secondary)]">
-              .pi/equaxis.json {selectedProject.hasEquaxisConfig ? "✓" : "–"}
+              .equaxis/equaxis.json {selectedProject.hasEquaxisConfig ? "✓" : "–"}
             </span>
             <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[var(--text-secondary)]">
-              .pi/settings.json {selectedProject.hasPiSettings ? "✓" : "–"}
+              .equaxis/settings.json {selectedProject.hasPiSettings ? "✓" : "–"}
             </span>
             <span className="rounded-full bg-[var(--bg-surface)] px-2 py-0.5 text-[var(--text-secondary)]">
               {selectedProject.sessionCount} {t("projects.sessionsSuffix")}

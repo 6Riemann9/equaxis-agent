@@ -81,10 +81,10 @@ test("m2 sandbox: shared mode without homeDir keeps host HOME unmounted and work
 
 // ---- store: teammate home + webhook credential ----
 
-test("m2 store: teammateHome is per-name under .pi/companion/home", () => {
+test("m2 store: teammateHome is per-name under companion store rootDir/home", () => {
   const store = seededStore(tmpRoot());
   const home = store.teammateHome(store.getTeammate("scout"), "/proj");
-  assert.equal(home, path.join("/proj", ".pi", "companion", "home", "scout"));
+  assert.equal(home, path.join(store.rootDir, "home", "scout"));
 });
 
 test("m2 store: webhook credential is issued once and stays stable", () => {

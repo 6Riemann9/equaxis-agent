@@ -869,7 +869,7 @@ export class ManagedPiRpcClient {
 
   private getData<T = unknown>(response: RpcResponseEnvelope): T {
     if (!response.success) {
-      throw new Error(response.error || `Pi RPC command "${response.command ?? "unknown"}" failed`);
+      throw new Error(response.error || `Agent RPC command "${response.command ?? "unknown"}" failed`);
     }
     return response.data as T;
   }

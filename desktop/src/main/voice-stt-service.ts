@@ -10,6 +10,7 @@ import type {
 
 export const MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024;
 export const VOICE_STT_TIMEOUT_MS = 120_000;
+export const LOCAL_WHISPER_PYTHON_TIMEOUT_MS = 300_000;
 export const DEFAULT_VOICE_OPENAI_ENDPOINT = "https://api.openai.com/v1/audio/transcriptions";
 
 const AUDIO_MIME_EXT_MAP = new Map<string, string>([
@@ -371,6 +372,406 @@ function buildSanitizedChildEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return out;
 }
 
+const PYTHON_NO_WHISPER_EXIT_CODE = 42;
+const PYTHON_NO_WHISPER_MARKER = "EQUAXIS_NO_PYTHON_WHISPER";
+
+const LOCAL_WHISPER_PYTHON_SCRIPT = String.raw`import os
+import sys
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+
+
+def _has_cuda_12_runtime():
+    try:
+        import ctranslate2
+        if ctranslate2.get_cuda_device_count() <= 0:
+            return False
+    except Exception:
+        return False
+    if os.name == "nt":
+        import ctypes
+        for dll_name in ("cublas64_12.dll", "cublasLt64_12.dll"):
+            try:
+                ctypes.WinDLL(dll_name)
+            except OSError:
+                return False
+    return True
+
+
+def _transcribe_faster_whisper(audio_path, model_name, lang_arg, initial_prompt):
+    from faster_whisper import WhisperModel
+
+    def _run(device, compute_type):
+        model = WhisperModel(model_name, device=device, compute_type=compute_type)
+        kwargs = {}
+        if lang_arg:
+            kwargs["language"] = lang_arg
+        if initial_prompt:
+            kwargs["initial_prompt"] = initial_prompt
+        segments, _ = model.transcribe(audio_path, **kwargs)
+        parts = []
+        for seg in segments:
+            piece = (getattr(seg, "text", "") or "").strip()
+            if piece:
+                parts.append(piece)
+        return " ".join(parts).strip()
+
+    if _has_cuda_12_runtime():
+        try:
+            return _run("cuda", "float16")
+        except Exception:
+            pass
+    return _run("cpu", "int8")
+
+
+def _transcribe_openai_whisper(audio_path, model_name, lang_arg, initial_prompt):
+    import whisper
+
+    model = whisper.load_model(model_name)
+    kwargs = {"fp16": False}
+    if lang_arg:
+        kwargs["language"] = lang_arg
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+    try:
+        result = model.transcribe(audio_path, **kwargs)
+        return (result.get("text") or "").strip()
+    except FileNotFoundError:
+        import av
+        import numpy as np
+
+        samples = []
+        with av.open(audio_path) as container:
+            resampler = av.audio.resampler.AudioResampler(format="flt", layout="mono", rate=16000)
+            for frame in container.decode(audio=0):
+                for out_frame in resampler.resample(frame):
+                    samples.append(out_frame.to_ndarray().reshape(-1))
+            for out_frame in resampler.resample(None):
+                samples.append(out_frame.to_ndarray().reshape(-1))
+        if not samples:
+            return ""
+        audio_np = np.concatenate(samples).astype(np.float32, copy=False)
+        result = model.transcribe(audio_np, **kwargs)
+        return (result.get("text") or "").strip()
+
+
+def main():
+    if len(sys.argv) < 3:
+        sys.stderr.write("Usage: _equaxis_local_whisper.py <audio> <txt_out> [model] [lang] [raw_lang]\n")
+        sys.exit(2)
+
+    audio_path = sys.argv[1]
+    txt_out_path = sys.argv[2]
+    raw_model_name = sys.argv[3].strip() if len(sys.argv) > 3 and sys.argv[3].strip() else "base"
+    model_name = "base" if raw_model_name.lower() == "whisper-1" else raw_model_name
+    lang_code = sys.argv[4].strip() if len(sys.argv) > 4 else ""
+    raw_lang = sys.argv[5].strip().lower() if len(sys.argv) > 5 else ""
+    lang_arg = lang_code if lang_code and lang_code.lower() != "auto" else None
+    initial_prompt = None
+    if raw_lang in ("zh", "zh-cn", "zh_cn", "zh-hans", "zh-sg"):
+        initial_prompt = "\u4ee5\u4e0b\u662f\u666e\u901a\u8bdd\u7684\u53e5\u5b50\uff0c\u8bf7\u4f7f\u7528\u7b80\u4f53\u4e2d\u6587\u8f93\u51fa\u3002"
+
+    has_faster_whisper = False
+    try:
+        import faster_whisper  # noqa: F401
+        has_faster_whisper = True
+    except ImportError:
+        pass
+
+    if has_faster_whisper:
+        text = _transcribe_faster_whisper(audio_path, model_name, lang_arg, initial_prompt)
+    else:
+        has_openai_whisper = False
+        try:
+            import whisper  # noqa: F401
+            has_openai_whisper = True
+        except ImportError:
+            pass
+        if not has_openai_whisper:
+            sys.stderr.write("${PYTHON_NO_WHISPER_MARKER}\n")
+            sys.exit(${PYTHON_NO_WHISPER_EXIT_CODE})
+        text = _transcribe_openai_whisper(audio_path, model_name, lang_arg, initial_prompt)
+
+    with open(txt_out_path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+if __name__ == "__main__":
+    main()
+`;
+
+interface LocalPythonCandidate {
+  command: string;
+  prefixArgs: string[];
+}
+
+function normalizeBinaryToken(binary: string): string {
+  return path.basename(binary.trim()).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
+}
+
+function isExplicitBinaryPath(binary: string): boolean {
+  const trimmed = binary.trim();
+  return /[\\/]/.test(trimmed) || /\.(?:exe|cmd|bat|com|sh|ps1)$/i.test(trimmed);
+}
+
+function isWhisperCppBinary(binary: string): boolean {
+  const token = normalizeBinaryToken(binary);
+  return token === "whisper-cli" || token === "whisper-cpp";
+}
+
+function isFasterWhisperAlias(binary: string): boolean {
+  const token = normalizeBinaryToken(binary);
+  return token === "faster-whisper" || token === "faster_whisper";
+}
+
+function isBinaryMissingFailure(error: Error, stderr: string): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code === "ENOENT") return true;
+  const combined = `${error.message}\n${stderr}`.toLowerCase();
+  return (
+    combined.includes("enoent") ||
+    combined.includes("is not recognized as an internal or external command") ||
+    combined.includes("cannot find the file specified") ||
+    combined.includes("command not found")
+  );
+}
+
+function isFfmpegMissingFailure(error: Error, stderr: string): boolean {
+  const combined = `${error.message}\n${stderr}`.toLowerCase();
+  return (
+    combined.includes("ffmpeg") &&
+    (combined.includes("filenotfounderror") ||
+      combined.includes("winerror 2") ||
+      combined.includes("enoent") ||
+      combined.includes("not found"))
+  );
+}
+
+function isPythonInterpreterUnavailable(error: Error, stderr: string): boolean {
+  if (isBinaryMissingFailure(error, stderr)) return true;
+  const combined = `${error.message}\n${stderr}`.toLowerCase();
+  // Windows Microsoft Store 商店空壳 python.exe 占位提示
+  return (
+    combined.includes("python was not found") ||
+    combined.includes("run without arguments to install from the microsoft store")
+  );
+}
+
+function buildLocalWhisperCliArgs(
+  binary: string,
+  audioPath: string,
+  workDir: string,
+  model: string,
+  langCode: string | undefined
+): string[] {
+  if (isWhisperCppBinary(binary)) {
+    const args: string[] = [
+      "-f",
+      audioPath,
+      "-otxt",
+      "-of",
+      path.join(workDir, "audio"),
+      "-np"
+    ];
+    if (model) {
+      args.push("-m", model);
+    }
+    if (langCode) {
+      args.push("-l", langCode);
+    }
+    return args;
+  }
+
+  const args: string[] = [audioPath, "--output_format", "txt", "--output_dir", workDir];
+  if (model) {
+    args.push("--model", model);
+  }
+  if (langCode) {
+    args.push("--language", langCode);
+  }
+  return args;
+}
+
+function resolveLocalPythonCandidates(
+  envMap: NodeJS.ProcessEnv,
+  allowFilesystemDiscovery: boolean
+): LocalPythonCandidate[] {
+  const seen = new Set<string>();
+  const out: LocalPythonCandidate[] = [];
+  const pushCandidate = (command: string, prefixArgs: string[] = []) => {
+    const clean = command.trim();
+    if (!clean) return;
+    const key = `${clean.toLowerCase()}|${prefixArgs.join(" ")}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ command: clean, prefixArgs });
+  };
+
+  const explicitPy = typeof envMap.EQUAXIS_VOICE_PYTHON === "string" ? envMap.EQUAXIS_VOICE_PYTHON.trim() : "";
+  if (explicitPy && !SHELL_META_RE.test(explicitPy) && !/[\0\r\n]/.test(explicitPy)) {
+    pushCandidate(explicitPy);
+  }
+
+  pushCandidate("python");
+  if (process.platform === "win32") {
+    pushCandidate("py", ["-3"]);
+  }
+  pushCandidate("python3");
+
+  if (allowFilesystemDiscovery) {
+    const venvPaths = [envMap.VIRTUAL_ENV, envMap.CONDA_PREFIX].filter(
+      (dir): dir is string => typeof dir === "string" && dir.trim().length > 0
+    );
+    for (const venvDir of venvPaths) {
+      const pyBin =
+        process.platform === "win32"
+          ? path.join(venvDir.trim(), "Scripts", "python.exe")
+          : path.join(venvDir.trim(), "bin", "python");
+      if (fs.existsSync(pyBin)) {
+        pushCandidate(pyBin);
+      }
+    }
+
+    if (process.platform === "win32") {
+      const localAppData = envMap.LOCALAPPDATA || process.env.LOCALAPPDATA || "";
+      const roots = [
+        ...(localAppData ? [path.join(localAppData, "Programs", "Python")] : []),
+        "C:\\"
+      ];
+      for (const rootDir of roots) {
+        for (const ver of ["314", "313", "312", "311", "310"]) {
+          const folderName = `Python${ver}`;
+          const candidatePath = path.join(rootDir, folderName, "python.exe");
+          if (fs.existsSync(candidatePath)) {
+            pushCandidate(candidatePath);
+          }
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+function buildPythonSubprocessEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const sanitized = buildSanitizedChildEnv(baseEnv);
+  if (!sanitized.PYTHONIOENCODING) sanitized.PYTHONIOENCODING = "utf-8";
+  if (!sanitized.PYTHONUTF8) sanitized.PYTHONUTF8 = "1";
+  if (!sanitized.HF_HUB_DISABLE_SYMLINKS_WARNING) {
+    sanitized.HF_HUB_DISABLE_SYMLINKS_WARNING = "1";
+  }
+  return sanitized;
+}
+
+function execFilePromise(
+  execFileImpl: VoiceExecFileImpl,
+  file: string,
+  args: string[],
+  options: {
+    cwd: string;
+    timeout: number;
+    maxBuffer: number;
+    shell: false;
+    windowsHide: true;
+    env: NodeJS.ProcessEnv;
+  }
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFileImpl(file, args, options, (error, stdout, stderr) => {
+      if (error) {
+        const err = error as Error & { stderrText?: string };
+        err.stderrText = String(stderr ?? "");
+        reject(err);
+        return;
+      }
+      resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+    });
+  });
+}
+
+function extractConciseFailureDetail(stderr: string, fallbackMessage: string): string {
+  const lines = stderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return fallbackMessage;
+  const tail = lines[lines.length - 1];
+  return tail.length <= 280 ? tail : tail.slice(-280);
+}
+
+async function runLocalWhisperViaPython(
+  workDir: string,
+  audioPath: string,
+  txtOutPath: string,
+  model: string,
+  langCode: string | undefined,
+  rawLanguage: string | undefined,
+  binaryLabel: string,
+  deps: VoiceSttDeps,
+  execFileImpl: VoiceExecFileImpl
+): Promise<string> {
+  const scriptPath = path.join(workDir, "_equaxis_local_whisper.py");
+  fs.writeFileSync(scriptPath, LOCAL_WHISPER_PYTHON_SCRIPT, "utf8");
+
+  const envMap = deps.env ?? process.env;
+  const childEnv = buildPythonSubprocessEnv(envMap);
+  const candidates = resolveLocalPythonCandidates(envMap, !deps.execFileImpl);
+  const effectiveModel = !model || model.toLowerCase() === "whisper-1" ? "base" : model;
+  const scriptArgs = [scriptPath, audioPath, txtOutPath, effectiveModel, langCode ?? "", rawLanguage ?? ""];
+
+  let sawAnyPython = false;
+  let lastRuntimeFailure = "";
+
+  for (const candidate of candidates) {
+    try {
+      const { stdout } = await execFilePromise(
+        execFileImpl,
+        candidate.command,
+        [...candidate.prefixArgs, ...scriptArgs],
+        {
+          cwd: workDir,
+          timeout: Math.max(VOICE_STT_TIMEOUT_MS, LOCAL_WHISPER_PYTHON_TIMEOUT_MS),
+          maxBuffer: 4 * 1024 * 1024,
+          shell: false,
+          windowsHide: true,
+          env: childEnv
+        }
+      );
+      if (fs.existsSync(txtOutPath)) {
+        const fileText = fs.readFileSync(txtOutPath, "utf8").trim();
+        if (fileText) return fileText;
+      }
+      return stdout.trim();
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      const stderr = String((error as { stderrText?: string }).stderrText ?? "");
+      if (isPythonInterpreterUnavailable(error, stderr)) {
+        continue;
+      }
+      sawAnyPython = true;
+      const rawCode = (error as { code?: unknown }).code;
+      if (Number(rawCode) === PYTHON_NO_WHISPER_EXIT_CODE || stderr.includes(PYTHON_NO_WHISPER_MARKER)) {
+        continue;
+      }
+      lastRuntimeFailure = extractConciseFailureDetail(stderr, error.message);
+      break;
+    }
+  }
+
+  if (lastRuntimeFailure) {
+    throw new Error(`Local Whisper failed: ${lastRuntimeFailure}`);
+  }
+  if (!sawAnyPython) {
+    throw new Error(
+      `Local Whisper is unavailable: CLI "${binaryLabel}" was not found and Python with "faster-whisper" was not detected. Install faster-whisper (pip install faster-whisper) or switch to Cloud STT in Voice Settings.`
+    );
+  }
+  throw new Error(
+    `Local Whisper is unavailable: CLI "${binaryLabel}" was not found and Python package "faster-whisper" is not installed. Run "pip install faster-whisper" or switch to Cloud STT in Voice Settings.`
+  );
+}
+
 async function runLocalWhisperCli(
   buffer: Buffer,
   ext: string,
@@ -391,60 +792,79 @@ async function runLocalWhisperCli(
   fs.mkdirSync(baseTmp, { recursive: true });
   const workDir = fs.mkdtempSync(path.join(baseTmp, "equaxis-whisper-"));
   const audioPath = path.join(workDir, `audio.${ext}`);
+  const txtOutPath = path.join(workDir, "audio.txt");
 
   try {
     fs.writeFileSync(audioPath, buffer);
-    const args: string[] = [
-      audioPath,
-      "--output_format",
-      "txt",
-      "--output_dir",
-      workDir
-    ];
     const model = settings.model.trim();
-    if (model) {
-      args.push("--model", model);
-    }
     const langCode = normalizeLanguageHint(language);
-    if (langCode) {
-      args.push("--language", langCode);
-    }
+    const childEnv = buildSanitizedChildEnv(deps.env ?? process.env);
 
-    const stdoutText = await new Promise<string>((resolve, reject) => {
-      execFileImpl(
+    // 若未注入测试 mock 且明确选择了 Python 引擎预设 faster-whisper，直接运行 Python 适配脚本避免无效 spawn
+    if (!deps.execFileImpl && isFasterWhisperAlias(binary)) {
+      return await runLocalWhisperViaPython(
+        workDir,
+        audioPath,
+        txtOutPath,
+        model,
+        langCode,
+        language,
         binary,
-        args,
-        {
-          cwd: workDir,
-          timeout: VOICE_STT_TIMEOUT_MS,
-          maxBuffer: 4 * 1024 * 1024,
-          shell: false,
-          windowsHide: true,
-          env: buildSanitizedChildEnv(deps.env ?? process.env)
-        },
-        (error, stdout, stderr) => {
-          if (error) {
-            const detail = stderr?.trim() || error.message;
-            reject(new Error(`Local Whisper CLI failed: ${detail}`));
-            return;
-          }
-          resolve(stdout ?? "");
-        }
+        deps,
+        execFileImpl
       );
-    });
-
-    const txtOutPath = path.join(workDir, "audio.txt");
-    if (fs.existsSync(txtOutPath)) {
-      const fileText = fs.readFileSync(txtOutPath, "utf8").trim();
-      if (fileText) return fileText;
     }
 
-    return stdoutText.trim();
+    const args = buildLocalWhisperCliArgs(binary, audioPath, workDir, model, langCode);
+
+    try {
+      const { stdout } = await execFilePromise(execFileImpl, binary, args, {
+        cwd: workDir,
+        timeout: VOICE_STT_TIMEOUT_MS,
+        maxBuffer: 4 * 1024 * 1024,
+        shell: false,
+        windowsHide: true,
+        env: childEnv
+      });
+      if (fs.existsSync(txtOutPath)) {
+        const fileText = fs.readFileSync(txtOutPath, "utf8").trim();
+        if (fileText) return fileText;
+      }
+      return stdout.trim();
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      const stderr = String((error as { stderrText?: string }).stderrText ?? "");
+      const missingCli = isBinaryMissingFailure(error, stderr);
+      const missingFfmpeg = isFfmpegMissingFailure(error, stderr);
+
+      if (missingCli && isExplicitBinaryPath(binary)) {
+        throw new Error(
+          `Local Whisper executable not found: "${binary}". Please verify the binary path in Voice Settings.`
+        );
+      }
+
+      if ((missingCli && !isExplicitBinaryPath(binary)) || missingFfmpeg) {
+        return await runLocalWhisperViaPython(
+          workDir,
+          audioPath,
+          txtOutPath,
+          model,
+          langCode,
+          language,
+          binary,
+          deps,
+          execFileImpl
+        );
+      }
+
+      const detail = stderr.trim() || error.message;
+      throw new Error(`Local Whisper CLI failed: ${detail}`);
+    }
   } finally {
     try {
       fs.rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
     } catch {
-      // 忽略 Windows 临时句柄释放延迟
+      // catch-ok: 忽略 Windows 临时句柄释放延迟
     }
   }
 }

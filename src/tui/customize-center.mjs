@@ -9,7 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Input, fuzzyFilter, matchesKey } from "@earendil-works/pi-tui";
-import { HOOKS_CONFIG_SCHEMA_VERSION, HOOK_LIFECYCLE_EVENTS, globalHooksConfigPath, projectHooksConfigPath, validateHooksConfig } from "#protocol/hooks-schema";
+import { HOOKS_CONFIG_SCHEMA_VERSION, HOOK_LIFECYCLE_EVENTS, globalHooksConfigPath, projectHooksConfigPath, projectHooksWritePath, validateHooksConfig } from "#protocol/hooks-schema";
+import { resolveProjectConfigWritePath } from "#protocol/equaxis-paths";
 import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfigLayers, mergeConfig, migrateEquaxisConfig, validateEquaxisConfig } from "../equaxis-config.mjs";
 import { profileExtensionSelection } from "../runtime-profiles.mjs";
 import { ownPackageRoot } from "../runtime-root.mjs";
@@ -95,15 +96,18 @@ export function resolveCustomizePaths(options = {}) {
   return {
     homeDir, cwd, contractsPath,
     globalConfigPath: path.resolve(options.globalConfigPath || path.join(homeDir, ".equaxis", "config.json")),
-    projectConfigPath: path.join(cwd, ".pi", "equaxis.json"),
+    projectConfigPath: resolveProjectConfigWritePath(cwd, "equaxis.json"),
     userSkillsDir: path.resolve(options.userSkillsDir || path.join(homeDir, ".equaxis", "skills")),
-    projectSkillsDir: path.resolve(options.projectSkillsDir || path.join(cwd, ".pi", "skills")),
+    projectSkillsDir: path.resolve(options.projectSkillsDir || path.join(cwd, ".equaxis", "skills")),
+    legacyProjectSkillsDir: path.join(cwd, ".pi", "skills"),
     userMcpFile: path.resolve(options.userMcpFile || path.join(homeDir, ".equaxis", "mcp-servers.json")),
+    projectEquaxisMcpFile: path.join(cwd, ".equaxis", "mcp.json"),
     projectPiMcpFile: path.join(cwd, ".pi", "mcp.json"),
     projectRootMcpFile: path.join(cwd, ".mcp.json"),
     connectorPoliciesFile: path.resolve(options.connectorPoliciesFile || path.join(homeDir, ".equaxis", "desktop-connector-policies.json")),
     globalHooksFile: path.resolve(options.globalHooksFile || globalHooksConfigPath(homeDir)),
-    projectHooksFile: path.resolve(options.projectHooksFile || projectHooksConfigPath(cwd))
+    projectHooksFile: path.resolve(options.projectHooksFile || projectHooksConfigPath(cwd)),
+    projectHooksWriteFile: path.resolve(options.projectHooksFile || projectHooksWritePath(cwd))
   };
 }
 
@@ -155,9 +159,15 @@ export function scanSkillsWorkspace(options = {}) {
   const paths = resolveCustomizePaths(options);
   const layers = loadEquaxisConfigLayers(paths.cwd, { globalConfigPath: paths.globalConfigPath });
   const skillsCfg = layers.effective?.skills ?? {};
-  const roots = [{ scope: "global", dir: paths.userSkillsDir }, { scope: "project", dir: paths.projectSkillsDir }];
+  const roots = [
+    { scope: "global", dir: paths.userSkillsDir },
+    { scope: "project", dir: paths.projectSkillsDir },
+    ...(paths.legacyProjectSkillsDir && paths.legacyProjectSkillsDir !== paths.projectSkillsDir
+      ? [{ scope: "project", dir: paths.legacyProjectSkillsDir }]
+      : [])
+  ];
   const cfgRoot = typeof skillsCfg.rootDir === "string" && skillsCfg.rootDir.trim() ? path.resolve(paths.cwd, skillsCfg.rootDir.trim()) : null;
-  if (cfgRoot && cfgRoot !== paths.userSkillsDir && cfgRoot !== paths.projectSkillsDir) roots.push({ scope: "project", dir: cfgRoot });
+  if (cfgRoot && !roots.some((r) => r.dir === cfgRoot)) roots.push({ scope: "project", dir: cfgRoot });
 
   const byName = new Map(), rejectedEscapes = [];
   for (const root of roots) {
@@ -224,7 +234,12 @@ function readDesktopPoliciesMap(filePath) {
 }
 
 function collectMcpServers(paths) {
-  const files = [{ source: "global", file: paths.userMcpFile }, { source: "project", file: paths.projectPiMcpFile }, { source: "project", file: paths.projectRootMcpFile }];
+  const files = [
+    { source: "global", file: paths.userMcpFile },
+    { source: "project", file: paths.projectPiMcpFile },
+    { source: "project", file: paths.projectEquaxisMcpFile },
+    { source: "project", file: paths.projectRootMcpFile }
+  ];
   const out = new Map();
   const add = (name, cfg, source, file) => {
     const policyKey = SAFE_POLICY_KEY_RE.test(`mcp:${name}`) ? `mcp:${name}` : name;
@@ -296,8 +311,9 @@ export function toggleHookRuleState(options = {}) {
   const nextDoc = { ...doc, version: doc.version ?? HOOKS_CONFIG_SCHEMA_VERSION, hooks: Array.isArray(doc.hooks) ? doc.hooks.map((h, i) => (i === target.ruleIndex ? { ...h, enabled: !target.enabled } : h)) : [] };
   const check = validateHooksConfig(nextDoc);
   if (!check.ok) throw new Error(`Hooks 配置校验失败: ${check.errors.join("; ")}`);
-  atomicWriteJson(target.filePath, nextDoc);
-  return { ok: true, id: target.id, enabled: !target.enabled, file: target.filePath, state: loadHooksState(options) };
+  const writeTarget = scope === "project" ? state.paths.projectHooksWriteFile : target.filePath;
+  atomicWriteJson(writeTarget, nextDoc);
+  return { ok: true, id: target.id, enabled: !target.enabled, file: writeTarget, state: loadHooksState(options) };
 }
 
 /** 创建扩展与生态工作台交互浮层组件（Plugins / Skills / Connectors / Hooks 四标签页）。 */
@@ -373,7 +389,7 @@ export function createCustomizeCenterComponent({ ctx, pi, tui, theme, done, opti
       }
       if ((data === "s" || data === "S") && (tab === "plugins" || tab === "skills")) {
         scopeMode = scopeMode === "project" ? "global" : "project";
-        setStatus(`持久化目标作用域已切至 ${scopeMode === "global" ? "全局 (~/.equaxis)" : "项目 (.pi/equaxis.json)"}`, "accent"); tui?.requestRender?.(); return;
+        setStatus(`持久化目标作用域已切至 ${scopeMode === "global" ? "全局 (~/.equaxis)" : "项目 (.equaxis/equaxis.json)"}`, "accent"); tui?.requestRender?.(); return;
       }
       if (data === "r" || data === "R") { reloadAll(); setStatus("已刷新磁盘配置状态", "muted"); tui?.requestRender?.(); }
     },

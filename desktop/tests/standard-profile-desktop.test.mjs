@@ -74,11 +74,12 @@ test("desktop extensions scope & config-signature & UI 去档位化", async (t) 
     else process.env.EQUAXIS_HOME = prevEqxHome;
   });
   const globalCfg = path.join(tmpDir, ".equaxis", "config.json");
-  const projectCfg = path.join(wsDir, ".pi", "equaxis.json");
-  fs.mkdirSync(path.dirname(projectCfg), { recursive: true });
+  const legacyProjectCfg = path.join(wsDir, ".pi", "equaxis.json");
+  const projectCfg = path.join(wsDir, ".equaxis", "equaxis.json");
+  fs.mkdirSync(path.dirname(legacyProjectCfg), { recursive: true });
   trustWorkspace(wsDir);
   fs.writeFileSync(
-    projectCfg,
+    legacyProjectCfg,
     JSON.stringify({
       schemaVersion: 1,
       runtime: { profile: "standard" },
@@ -91,7 +92,7 @@ test("desktop extensions scope & config-signature & UI 去档位化", async (t) 
   const before = await listExtensionsAndProfile(wsDir, services, { repoRoot, globalConfigPath: globalCfg });
   assert.equal(before.profile, "full");
 
-  // 默认 scope="auto"：检测到 .pi/equaxis.json 覆盖 runtime.profile 和 extensions 时写入项目层立即生效
+  // 默认 scope="auto"：检测到项目 equaxis.json 覆盖时，升级写入 .equaxis/equaxis.json 并保留 legacy 只读兼容
   const afterAuto = await updateExtensionsOrProfile(
     wsDir,
     { profile: "full", extensionId: "ast-tools", enabled: false },

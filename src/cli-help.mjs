@@ -43,7 +43,7 @@ export const HELP_TOPICS = Object.freeze({
   },
   config: {
     group: "Models & Config",
-    summary: "Inspect layered config (.equaxis / .pi/equaxis.json) or run migrations",
+    summary: "Inspect layered config (~/.equaxis / .equaxis/equaxis.json) or run migrations",
     usage: "equaxis config <view|migrate> [--write] [--json]",
     examples: ["equaxis config view", "equaxis config migrate --write"]
   },
@@ -91,7 +91,7 @@ export const HELP_TOPICS = Object.freeze({
   },
   ext: {
     group: "Extensions",
-    summary: "Scaffold, validate and pack Equaxis/Pi extensions (ext init | validate | pack)",
+    summary: "Scaffold, validate and pack Equaxis extensions (ext init | validate | pack)",
     usage: "equaxis ext <init|validate|pack> [target] [--dir <dir>] [--out-dir <dir>] [--json]",
     examples: [
       "equaxis ext init my-tool",
@@ -120,6 +120,7 @@ const GROUP_ORDER = Object.freeze([
  */
 export function renderCliVersion({
   version = "0.0.0",
+  runtimeVersion = null,
   piVersion = null,
   nodeVersion = process.versions.node,
   json = false,
@@ -128,7 +129,7 @@ export function renderCliVersion({
   const payload = {
     name: "equaxis",
     version,
-    piVersion: piVersion ?? null,
+    runtimeVersion: runtimeVersion ?? piVersion ?? null,
     nodeVersion
   };
   if (json) {
@@ -137,7 +138,6 @@ export function renderCliVersion({
   const s = createTerminalStyle(caps);
   const g = s.glyphs;
   const parts = [`${s.accent(g.diamond)} ${s.bold("equaxis")} v${version}`];
-  if (piVersion) parts.push(s.muted(`pi v${piVersion}`));
   parts.push(s.dim(`node v${nodeVersion}`));
   return `${parts.join(` ${s.dim(g.dot)} `)}\n`;
 }
@@ -201,8 +201,7 @@ export function renderCliHelp(topic = null, { version, profile, caps = detectTer
         ["--doctor / --diagnostics", "Print runtime doctor checks or export redacted diagnostics"],
         ["--json", "Emit machine-readable pure JSON without ANSI banners"],
         ["--no-banner", "Suppress startup geometric banner"],
-        ["--pi-help", "Forward --help directly to underlying Pi CLI"],
-        ["-v, --version", "Print Equaxis, Pi runtime, and Node.js versions"],
+        ["-v, --version", "Print Equaxis and Node.js versions"],
         ["-h, --help", "Show this help or `equaxis <command> --help`"]
       ],
       { caps, keyWidth: 26 }

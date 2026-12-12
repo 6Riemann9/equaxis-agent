@@ -206,7 +206,7 @@ test("goal state file rejects corrupt content and enforces workspace path", (t) 
   assert.equal(loadGoalState(path.join(root, "missing.json")), null);
 
   const outside = path.join(os.tmpdir(), "outside-goals");
-  assert.throws(() => createGoalStore({ projectRoot: root, rootDir: outside }), /must stay inside the project root/);
+  assert.throws(() => createGoalStore({ projectRoot: root, rootDir: outside }), /must stay inside the project or isolated runtime root/);
 });
 
 test("saveGoalState round-trips through goalStatePath", (t) => {

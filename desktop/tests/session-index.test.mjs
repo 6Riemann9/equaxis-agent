@@ -67,7 +67,7 @@ function createTempFixture(t) {
   const tmpBase = fs.realpathSync.native(os.tmpdir());
   const root = fs.mkdtempSync(path.join(tmpBase, "equaxis-sess-idx-"));
   const homeDir = path.join(root, "home");
-  const sessionsRoot = path.join(homeDir, ".pi", "agent", "sessions");
+  const sessionsRoot = path.join(homeDir, ".equaxis", "agent", "sessions");
   const projectA = path.join(root, "project-alpha");
   const projectB = path.join(root, "project-beta");
   const scratchDir = path.join(homeDir, ".equaxis", "scratch-sessions");

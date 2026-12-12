@@ -466,6 +466,153 @@ test("voice-stt: 安全校验、拒绝明文密钥、SSRF 防护、音频限制�
   assert.equal(localResult.provider, "local-whisper");
   assert.equal(localResult.text, "这是本地 Whisper 识别文本");
 
+  // 5b. whisper CLI ENOENT 时自动回退到本机 Python faster-whisper 驱动（含多候选探测与 whisper-1 -> base 映射）
+  const fallbackExecCalls = [];
+  const pythonFallbackRes = await voiceStt.transcribeVoiceAudio(
+    {
+      audioBase64: tinyAudioB64,
+      mimeType: "audio/webm",
+      language: "zh-CN"
+    },
+    {
+      enabled: true,
+      provider: "local-whisper",
+      endpoint: "",
+      model: "whisper-1",
+      language: "zh-CN",
+      localBinary: "whisper",
+      apiKeyEnvVar: "OPENAI_API_KEY"
+    },
+    {
+      tempDir,
+      env: {
+        PATH: process.env.PATH ?? "",
+        OPENAI_API_KEY: "sk-must-not-leak-to-python",
+        EQUAXIS_VOICE_PYTHON: "C:\\PyMock\\python.exe"
+      },
+      execFileImpl: (file, args, options, callback) => {
+        fallbackExecCalls.push({ file, args, options });
+        if (file === "whisper") {
+          const err = Object.assign(new Error("spawn whisper ENOENT"), { code: "ENOENT" });
+          callback(err, "", "");
+          return;
+        }
+        if (file === "C:\\PyMock\\python.exe") {
+          const err = Object.assign(new Error("missing module"), { code: 42 });
+          callback(err, "", "EQUAXIS_NO_PYTHON_WHISPER\n");
+          return;
+        }
+        if (file === "python") {
+          const outTxt = args[2];
+          assert.ok(fs.existsSync(args[0]), "应生成临时 Python 驱动脚本");
+          assert.equal(args[3], "base", "whisper-1 在 Python 模式下应自动映射为 base");
+          assert.equal(args[4], "zh");
+          assert.equal(args[5], "zh-CN");
+          fs.writeFileSync(outTxt, "Python faster-whisper 识别成功", "utf8");
+          callback(null, "", "");
+          return;
+        }
+        callback(Object.assign(new Error("unexpected"), { code: "ENOENT" }), "", "");
+      }
+    }
+  );
+  assert.equal(fallbackExecCalls[0].file, "whisper");
+  assert.equal(fallbackExecCalls[1].file, "C:\\PyMock\\python.exe");
+  assert.equal(fallbackExecCalls[2].file, "python");
+  assert.equal(fallbackExecCalls[2].options.shell, false);
+  assert.equal(fallbackExecCalls[2].options.env.OPENAI_API_KEY, undefined);
+  assert.equal(fallbackExecCalls[2].options.env.PYTHONUTF8, "1");
+  assert.equal(pythonFallbackRes.text, "Python faster-whisper 识别成功");
+
+  // 5c. whisper-cli (whisper.cpp) 应使用 -f / -otxt / -of 参数格式
+  let capturedCppCall = null;
+  const cppResult = await voiceStt.transcribeVoiceAudio(
+    {
+      audioBase64: tinyAudioB64,
+      mimeType: "audio/wav",
+      language: "en-US"
+    },
+    {
+      enabled: true,
+      provider: "local-whisper",
+      endpoint: "",
+      model: "D:\\models\\ggml-base.bin",
+      language: "en-US",
+      localBinary: "whisper-cli",
+      apiKeyEnvVar: ""
+    },
+    {
+      tempDir,
+      execFileImpl: (file, args, options, callback) => {
+        capturedCppCall = { file, args, options };
+        const ofIdx = args.indexOf("-of");
+        assert.ok(ofIdx >= 0, "whisper-cli 应传 -of 参数");
+        fs.writeFileSync(`${args[ofIdx + 1]}.txt`, "whisper cpp ok", "utf8");
+        callback(null, "", "");
+      }
+    }
+  );
+  assert.equal(capturedCppCall.file, "whisper-cli");
+  assert.ok(capturedCppCall.args.includes("-f"));
+  assert.ok(capturedCppCall.args.includes("-otxt"));
+  assert.ok(capturedCppCall.args.includes("-m"));
+  assert.ok(capturedCppCall.args.includes("D:\\models\\ggml-base.bin"));
+  assert.ok(capturedCppCall.args.includes("-l"));
+  assert.ok(capturedCppCall.args.includes("en"));
+  assert.equal(cppResult.text, "whisper cpp ok");
+
+  // 5d. 自定义绝对路径缺失时不回退 Python，直接给出精确路径报错
+  await assert.rejects(
+    () =>
+      voiceStt.transcribeVoiceAudio(
+        { audioBase64: tinyAudioB64, mimeType: "audio/wav" },
+        {
+          enabled: true,
+          provider: "local-whisper",
+          endpoint: "",
+          model: "base",
+          language: "zh-CN",
+          localBinary: "C:\\tools\\missing-whisper.exe",
+          apiKeyEnvVar: ""
+        },
+        {
+          tempDir,
+          execFileImpl: (file, _args, _opts, cb) => {
+            cb(Object.assign(new Error(`spawn ${file} ENOENT`), { code: "ENOENT" }), "", "");
+          }
+        }
+      ),
+    /Local Whisper executable not found.*missing-whisper\.exe/i
+  );
+
+  // 5e. CLI 与 Python faster-whisper 均不可用时返回清晰可操作指引
+  await assert.rejects(
+    () =>
+      voiceStt.transcribeVoiceAudio(
+        { audioBase64: tinyAudioB64, mimeType: "audio/wav" },
+        {
+          enabled: true,
+          provider: "local-whisper",
+          endpoint: "",
+          model: "base",
+          language: "zh-CN",
+          localBinary: "whisper",
+          apiKeyEnvVar: ""
+        },
+        {
+          tempDir,
+          execFileImpl: (file, _args, _opts, cb) => {
+            if (file === "whisper") {
+              cb(Object.assign(new Error("spawn whisper ENOENT"), { code: "ENOENT" }), "", "");
+              return;
+            }
+            cb(Object.assign(new Error("no whisper pkg"), { code: 42 }), "", "EQUAXIS_NO_PYTHON_WHISPER\n");
+          }
+        }
+      ),
+    /pip install faster-whisper/i
+  );
+
   // 6. OpenAI-compatible 云端/本机服务 STT（读取指定环境变量密钥，发送 FormData）
   let capturedFetchUrl = "";
   let capturedAuthHeader = "";

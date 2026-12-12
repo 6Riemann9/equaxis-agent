@@ -42,10 +42,26 @@ function resolveDefaultDbPath(env = process.env) {
 
 function resolveSessionsRoot({ sessionsRootDir, piAgentHomeDir, env = process.env } = {}) {
   if (sessionsRootDir && String(sessionsRootDir).trim()) return path.resolve(String(sessionsRootDir).trim());
-  const agentDir = piAgentHomeDir && String(piAgentHomeDir).trim()
-    ? path.join(path.resolve(String(piAgentHomeDir).trim()), ".pi", "agent")
-    : String(env?.PI_CODING_AGENT_DIR ?? "").trim() || path.join(os.homedir(), ".pi", "agent");
-  return path.join(agentDir, "sessions");
+  const homeTrimmed = typeof piAgentHomeDir === "string" ? piAgentHomeDir.trim() : "";
+  const baseHome = homeTrimmed
+    ? path.resolve(homeTrimmed)
+    : (typeof env?.EQUAXIS_HOME === "string" && env.EQUAXIS_HOME.trim()) ||
+      (typeof env?.EQUAXIS_E2E_HOME === "string" && env.EQUAXIS_E2E_HOME.trim()) ||
+      os.homedir();
+  const explicitAgent = !homeTrimmed
+    ? (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+      (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
+      ""
+    : "";
+  const primaryAgentDir = explicitAgent
+    ? path.resolve(explicitAgent)
+    : path.join(baseHome, ".equaxis", "agent");
+  const primarySessions = path.join(primaryAgentDir, "sessions");
+  if (fs.existsSync(primarySessions) || explicitAgent) {
+    return primarySessions;
+  }
+  const legacySessions = path.join(baseHome, ".pi", "agent", "sessions");
+  return fs.existsSync(legacySessions) ? legacySessions : primarySessions;
 }
 
 function collapseWs(raw) {

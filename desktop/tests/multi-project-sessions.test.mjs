@@ -100,7 +100,7 @@ function createIsolatedRuntimeFixtures(t) {
   const tmpBase = fs.realpathSync.native(os.tmpdir());
   const root = fs.mkdtempSync(path.join(tmpBase, "equaxis-multi-proj-"));
   const homeDir = path.join(root, "home");
-  const agentDir = path.join(homeDir, ".pi", "agent");
+  const agentDir = path.join(homeDir, ".equaxis", "agent");
   const equaxisDir = path.join(homeDir, ".equaxis");
   const projectA = path.join(root, "project-alpha");
   const projectB = path.join(root, "project-beta");

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { computeMetricsSnapshot, createRotatingJsonlStore, openProjectTelemetryReadOnly, resolveGitCommonRoot } from "#observability";
+import { computeMetricsSnapshot, createRotatingJsonlStore, openProjectTelemetryReadOnly, resolveGitCommonRoot, resolveTelemetryRoot } from "#observability";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { computeBinaryStats, makeCheck } from "./common.mjs";
 
@@ -9,7 +9,7 @@ import { computeBinaryStats, makeCheck } from "./common.mjs";
  */
 export async function evaluateObservabilityMetrics(workDir) {
   const telemetryProjectDir = path.join(workDir, "obs-project");
-  const telemetryDir = path.join(telemetryProjectDir, ".pi", "runtime", "telemetry");
+  const telemetryDir = resolveTelemetryRoot({ cwd: telemetryProjectDir, storage: "workspace" });
   fs.mkdirSync(telemetryProjectDir, { recursive: true });
 
   const store = createRotatingJsonlStore({

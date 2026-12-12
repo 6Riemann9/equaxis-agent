@@ -6,7 +6,7 @@ import { assertSafePathSegments } from "#protocol/path-safety";
 export const TASK_STATUSES = ["pending", "running", "cancelling", "done", "failed", "cancelled"];
 export const MAX_ATTEMPTS = 3;
 export const MIN_ROUTINE_INTERVAL_MS = 60_000;
-export const DEFAULT_COMPANION_DIR = ".pi/companion";
+export const DEFAULT_COMPANION_DIR = ".equaxis/companion";
 export const CREDENTIAL_PREFIX = "eqc1_";
 
 export function nowIso() {

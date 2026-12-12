@@ -172,11 +172,12 @@ export async function updateExtensionsOrProfile(
   });
   const globalPath = options.globalConfigPath ?? layers.globalPath;
   const projectPath = options.projectConfigPath ?? layers.projectPath;
+  const projectReadPath = options.projectConfigPath ?? (layers as { projectReadPath?: string }).projectReadPath ?? projectPath;
   const globalRaw = readJsonObjectSafe(globalPath) ?? {};
-  const projectExists = fs.existsSync(projectPath);
-  const projectRaw = projectExists ? (readJsonObjectSafe(projectPath) ?? {}) : {};
+  const projectExists = fs.existsSync(projectReadPath);
+  const projectRaw = projectExists ? (readJsonObjectSafe(projectReadPath) ?? {}) : {};
 
-  // 检测项目级 .pi/equaxis.json 是否正在覆盖 runtime.profile 或 extensions.enabled/disabled
+  // 检测项目级 .equaxis/equaxis.json 或遗留 .pi/equaxis.json 是否正在覆盖 runtime.profile 或 extensions.enabled/disabled
   const projectRuntime = projectRaw.runtime as Record<string, any> | undefined;
   const projectExtensions = projectRaw.extensions as Record<string, any> | undefined;
   const projectOverridesProfile =
