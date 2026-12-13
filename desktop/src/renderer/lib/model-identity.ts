@@ -72,3 +72,50 @@ export function formatModelLabel(provider?: string | null, id?: string | null): 
   const m = typeof id === "string" ? id.trim() : "";
   return p && m ? `${p}/${m}` : "";
 }
+
+/** Magpie appends redundant routing information to auto group names. Keep the actual ID intact. */
+export function modelDisplayName(model: ModelRef & { name?: string }): string {
+  const name = model.name?.trim() || model.id;
+  return model.provider.toLowerCase() === "magpie" && model.id.startsWith("auto/")
+    ? name.replace(/\s*·\s*routing group$/i, "") || model.id
+    : name;
+}
+
+/** Filter only the models the caller already allowed for this network profile. */
+export function listPickerModels<T extends ModelRef & { name?: string }>(
+  models: readonly T[], pins: readonly string[], query: string
+): T[] {
+  const words = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const keys = new Set(pins);
+  const pinned: T[] = [];
+  const others: T[] = [];
+  for (const model of models) {
+    const key = formatModelLabel(model.provider, model.id);
+    const searchable = (key + " " + (model.name ?? "")).toLowerCase();
+    if (words.every(word => searchable.includes(word))) {
+      (keys.has(key) ? pinned : others).push(model);
+    }
+  }
+  return [...pinned, ...others];
+}
+
+const MODEL_PINS = "equaxis.pinned-models.v1";
+let temporaryPins: string[] | undefined;
+export function readPinnedModels(): string[] {
+  if (temporaryPins) return [...temporaryPins];
+  try {
+    const ids: unknown = JSON.parse(localStorage.getItem(MODEL_PINS) || "[]");
+    return Array.isArray(ids) ? ids.filter(id => typeof id === "string" && parseModelLabel(id)) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writePinnedModels(pins: readonly string[]): void {
+  try {
+    localStorage.setItem(MODEL_PINS, JSON.stringify(pins));
+    temporaryPins = undefined;
+  } catch {
+    temporaryPins = [...pins];
+  }
+}

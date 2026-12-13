@@ -32,7 +32,7 @@ export const HELP_TOPICS = Object.freeze({
   },
   model: {
     group: "Models & Config",
-    summary: "Inspect model catalog, credentials and configure main/dream/advisor slots",
+    summary: "Inspect models and choose optional roles including critic and challenge",
     usage: "equaxis model <list|catalog|set|main|unset> [...args] [--json]",
     examples: [
       "equaxis model list",
@@ -52,6 +52,12 @@ export const HELP_TOPICS = Object.freeze({
     summary: "Manage detached local Hub Daemon (start, stop, status, attach, detach)",
     usage: "equaxis hub <start|stop|status|attach|detach|rotate-log> [options]",
     examples: ["equaxis hub status", "equaxis hub start", "equaxis hub stop"]
+  },
+  pa: {
+    group: "Runtime & Hub",
+    summary: "Run local PA relay or link this machine for instant mobile remote control",
+    usage: "equaxis pa <up|relay|link|connect|status> [options]",
+    examples: ["equaxis pa up", "equaxis pa link --relay https://... --token eqpa_...", "equaxis pa connect"]
   },
   runtime: {
     group: "Runtime & Hub",

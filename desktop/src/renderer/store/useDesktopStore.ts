@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { installWindowQueueRecovery } from "./window-queue-recovery";
 import type {
   ModelDescriptor,
   PermissionMode,
@@ -11,6 +12,7 @@ import { getDesktopClient } from "../lib/client";
 import { registerLocaleHook, type Locale } from "../lib/i18n";
 import { resolveEffectiveProjectDefault } from "../lib/model-identity";
 import { resolveEffectiveDefaultPermissionMode } from "../lib/permission-defaults";
+import { sanitizeUserFacingError } from "../lib/sanitize-notice";
 import { mergeServerAndLocalSessionMeta } from "../lib/session-order";
 import { createGovernanceSlice, DEFAULT_CLIENT_SETTINGS } from "./slices/governance-slice";
 import {
@@ -24,6 +26,7 @@ import {
   resolveThemePreference,
   THEME_STORAGE_KEY
 } from "./slices/layout-slice";
+import { createPaSlice } from "./slices/pa-slice";
 import { createSessionSlice, commitSessionCacheUpdate } from "./slices/session-slice";
 import { createSwarmSlice } from "./slices/swarm-slice";
 import { createTodosSlice } from "./slices/todos-slice";
@@ -32,6 +35,8 @@ import type {
   DesktopState,
   DesktopStoreState,
   NavHistoryEntry,
+  PaRemoteThreadState,
+  PaSlice,
   RightTab,
   SecondaryPaneId,
   SessionFilter,
@@ -42,6 +47,7 @@ import type {
   TodosSlice,
   UpdateSessionTaskInput
 } from "./slices/types";
+import { createSidebarWorkspaceFilter } from "../lib/sidebar-projects";
 import { normalizeClientPath } from "./slices/types";
 import {
   hasScopedWindowLaunchParams,
@@ -55,6 +61,8 @@ export type {
   DesktopState,
   DesktopStoreState,
   NavHistoryEntry,
+  PaRemoteThreadState,
+  PaSlice,
   RightTab,
   SecondaryPaneId,
   SessionFilter,
@@ -89,6 +97,7 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
   ...createGovernanceSlice(set, get, store),
   ...createTodosSlice(set, get, store),
   ...createSwarmSlice(set, get, store),
+  ...createPaSlice(set, get, store),
 
   theme: initialDomVisuals.theme,
   brandTheme: initialDomVisuals.brandTheme,
@@ -99,8 +108,9 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
   globalErrorBanner: null,
 
   reportGlobalError: (msg) => {
-    const clean = typeof msg === "string" ? msg.trim() : String(msg ?? "").trim();
-    if (!clean) return;
+    const raw = typeof msg === "string" ? msg.trim() : String(msg ?? "").trim();
+    if (!raw) return;
+    const clean = sanitizeUserFacingError(raw, raw);
     const bounded = clean.length > 500 ? `${clean.slice(0, 497)}...` : clean;
     set({ globalErrorBanner: bounded });
   },
@@ -144,6 +154,12 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
             set({ previewState: state });
           });
 
+          if (typeof api.onPaEvent === "function") {
+            api.onPaEvent((ev) => {
+              get().paHandleEvent(ev);
+            });
+          }
+
           if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
             window.addEventListener("equaxis:ws-reconnected", () => {
               const curCwd = get().cwd;
@@ -154,6 +170,11 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
               // WS 重连后全量同步跨项目会话列表与各项目统计信息
               void get().refreshSessions();
               void get().refreshProjects();
+              if (typeof get().paRefreshState === "function") {
+                void get().paRefreshState().catch(() => {
+                  // catch-ok: WebSocket 重连后后台刷新 PA 状态失败时不阻塞本地恢复流程
+                });
+              }
               const activeId = get().activeSessionId;
               const activePath = get().activeSessionPath;
               if (activeId) {
@@ -204,10 +225,11 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
           typeof window !== "undefined" ? window.location?.search : ""
         );
         const rawDefaultCwd = bootstrap.defaultCwd || "";
+        const isVisibleWorkspace = createSidebarWorkspaceFilter(registeredProjects);
         const initialCwd = resolveStartupWorkspaceCwd({
           savedCwd: savedLastState?.cwd,
           defaultCwd: rawDefaultCwd,
-          recentWorkspaces: bootstrap.recentWorkspaces,
+          recentWorkspaces: bootstrap.recentWorkspaces?.filter(isVisibleWorkspace),
           registeredProjects,
           hasExplicitLaunchTarget: hasExplicitWindowTarget
         });
@@ -247,6 +269,7 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
           }
           set({
             settings: serverSettings,
+            queueRecoveryEnabled: serverSettings.code.recoverTextQueueOnReload === true,
             theme: resolved.theme,
             brandTheme: resolved.brandTheme,
             themePreference: serverSettings.appearance.theme,
@@ -308,7 +331,7 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
               }
             : {}),
           lastActiveSessionByMode: restoredLastActive,
-          recentWorkspaces: restoredRecent,
+          recentWorkspaces: restoredRecent.filter(isVisibleWorkspace),
           registeredProjects,
           settingsSelectedProject: preferredSettingsProject,
           models,
@@ -347,6 +370,12 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
         ) {
           void get().checkUpdates().catch(() => undefined);
         }
+
+        if (typeof get().paRefreshState === "function") {
+          void get().paRefreshState().catch(() => {
+            // catch-ok: 启动阶段异步同步 PA 状态失败时不阻塞桌面工作台首屏渲染
+          });
+        }
       } catch (err) {
         initializedOnce = false;
         const message = err instanceof Error ? err.message : String(err);
@@ -369,3 +398,4 @@ function useStoreLocale(): Locale {
 }
 
 registerLocaleHook(useStoreLocale);
+installWindowQueueRecovery(useDesktopStore, getDesktopClient);

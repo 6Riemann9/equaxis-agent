@@ -723,11 +723,11 @@ export function createSandboxSession(options = {}) {
         if (signal?.aborted) {
           throw new Error("aborted");
         }
-        const timeoutMs =
-          typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0
-            ? Math.floor(timeout * 1000)
-            : baseSpec.timeoutMs;
-        const spec = timeoutMs !== baseSpec.timeoutMs ? { ...baseSpec, timeoutMs } : baseSpec;
+        const hasExplicitTimeout = typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0;
+        const timeoutMs = hasExplicitTimeout ? Math.floor(timeout * 1000) : baseSpec.timeoutMs;
+        const spec = hasExplicitTimeout
+          ? { ...baseSpec, timeoutMs, outputIdleTimeoutMs: 0 }
+          : baseSpec;
 
         const mergedEnv = { ...effectiveBaseEnv, ...(env ?? {}) };
         let runCommand;

@@ -9,6 +9,7 @@ import { enEvalBench } from "./eval-bench";
 import { enHooks } from "./hooks";
 import { enM18NetworkSsh } from "./m18-network-ssh";
 import { enM19Ecosystem } from "./m19-ecosystem";
+import { enPa } from "./pa";
 import { enPreview } from "./preview";
 import { enProjects } from "./projects";
 import { enSettings } from "./settings";
@@ -32,6 +33,7 @@ export const enMessages = {
   ...enHooks,
   ...enM18NetworkSsh,
   ...enM19Ecosystem,
+  ...enPa,
   ...enSettings,
   ...enSxSettings,
   ...enSxSidebar,
@@ -53,6 +55,7 @@ export {
   enHooks,
   enM18NetworkSsh,
   enM19Ecosystem,
+  enPa,
   enPreview,
   enProjects,
   enSettings,

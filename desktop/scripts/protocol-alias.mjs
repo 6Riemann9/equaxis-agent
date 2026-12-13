@@ -6,6 +6,9 @@ const DEFAULT_REPO_ROOT = path.resolve(__dirname, "..", "..");
 
 const PROTOCOL_SUBPATH_FILES = Object.freeze({
   "#protocol": "index.mjs",
+  "#protocol/schedule-spec": "schedule-spec.mjs",
+  "#protocol/equaxis-paths": "equaxis-paths.mjs",
+  "#protocol/file-lease": "file-lease.mjs",
   "#protocol/approval-events": "approval-events.mjs",
   "#protocol/hooks-schema": "hooks-schema.mjs",
   "#protocol/memory-port": "memory-port.mjs",
@@ -14,6 +17,7 @@ const PROTOCOL_SUBPATH_FILES = Object.freeze({
   "#protocol/pr-core": "pr-core.mjs",
   "#protocol/prompt-injection": "prompt-injection.mjs",
   "#protocol/sandbox-spec": "sandbox-spec.mjs",
+  "#protocol/verification": "verification.mjs",
   "#protocol/secrets": "secrets.mjs",
   "#protocol/ssh-core": "ssh-core.mjs",
   "#protocol/telemetry": "telemetry.mjs",

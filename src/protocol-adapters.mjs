@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { toolDescriptor, wrapToolExecution } from "./tool-contract.mjs";
 
@@ -19,9 +21,25 @@ function detectLsp(adapter = {}, options = {}) {
     return { kind: "lsp", available: false, status: "skipped", reason: `entry not found: ${args[0]}`, command: commandLabel(command, args) };
   }
   const spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
-  const probe = spawnSyncImpl(command, args.includes("--stdio") ? [args[0], "--version"].filter(Boolean) : ["--version"], {
+  let executable = command;
+  let probeArgs = command === "node" && args[0] ? [args[0], "--version"] : ["--version"];
+  // Resolve the installed server independently of Windows .cmd shims. A health
+  // check must not start an interactive --stdio session or load workspace code.
+  if (command === "typescript-language-server" && spawnSyncImpl === spawnSync) {
+    try {
+      const pkg = createRequire(import.meta.url).resolve("typescript-language-server/package.json");
+      const cli = path.join(path.dirname(pkg), "lib", "cli.mjs");
+      if (fs.existsSync(cli)) {
+        executable = process.execPath;
+        probeArgs = [cli, "--version"];
+      }
+    } catch {
+      // catch-ok: a global installation may still be on PATH
+    }
+  }
+  const probe = spawnSyncImpl(executable, probeArgs, {
     cwd: options.cwd,
-    env: options.env ?? process.env,
+    env: executable === process.execPath ? { ...(options.env ?? process.env), ELECTRON_RUN_AS_NODE: "1" } : options.env ?? process.env,
     encoding: "utf8",
     windowsHide: true,
     timeout: 10_000

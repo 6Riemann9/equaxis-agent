@@ -214,6 +214,21 @@ npm run smoke:desktop
 - `verify-packaged-layout.mjs --stage-check` 在临时目录暂存并校验 `app.asar` / `app.asar.unpacked` / `native` / `runtime` 布局通过，且不在 `desktop/build-resources/` 留下脏文件。
 - `smoke:desktop` 完成 HTTP/WS Bridge、`equaxis-native` 通信并验证所有派生的子孙 PID 彻底退出无残留。
 
+### M20 无窗口检查
+
+先运行 `npm --prefix desktop run build`。脚本优先使用本机 Edge 或 Playwright Chromium，也可用 `EQUAXIS_HEADLESS_BROWSER` 指定浏览器可执行文件。前两项不调用模型，后两项使用本地 Magpie 并产生真实请求。
+
+| 命令 | 核验范围 |
+| --- | --- |
+| `npm --prefix desktop run test:preview:regions` | 通过 Chromium 检查收起状态、选择性展开、延迟内容、空面板、还原及表单保护。 |
+| `npm --prefix desktop run test:inspector` | 在无窗口浏览器中验证只读接口、DOM 过滤、七类敏感区域 PNG 遮罩和样式还原。Electron 原生截屏仍需单独验收。 |
+| `npm --prefix desktop run test:magpie:skills` | 在三个目录安装临时技能。通过技能页、自定义页、输入框分别插入并核验随机码，重载后检查引用和正文。随后移出临时项目，重启验证侧栏，再从会话历史归档、恢复并确认删除测试会话。 |
+| `npm --prefix desktop run test:magpie:restart` | 设置 `EQUAXIS_LIVE_MODEL` 为第二个 Magpie 模型 ID。核对 CLI 与桌面回复，并在重启桥接服务和渲染页后检查手动恢复只发送一次。 |
+
+在 `browser_action` 的 `snapshot` 或 `inspect_preview` 中启用 `includeCollapsibles` 可枚举折叠区。显式传入 `expandCollapsibles` 选择器数组或 `true` 会触发交互，默认逐项还原。优先使用具体选择器，检查 `emptyWhenExpanded`、展开失败和还原失败标记。需要保留展开状态供后续截图时设置 `restoreCollapsed: false`。
+
+开发版可在启动前显式设置 `EQUAXIS_DEV_UI_INSPECT=1`。仅在隔离的 QA 环境使用。主进程在 Electron 的 `userData` 目录创建 `dev-ui-inspect-<pid>.json`，记录本地 `origin` 与一次性 `token`。本机客户端通过 `X-Equaxis-Dev-Inspect-Token` 请求头访问 `GET /__dev-ui/snapshot` 或 `GET /__dev-ui/screenshot`。每次认证后重新读取文件，勿在日志或报告中记录令牌。退出时清理文件。打包版禁用此入口，渲染进程没有对应的 IPC。未标记的普通聊天内容可能出现在截图中，分享前仍需人工核查。
+
 ### Phase E：Playwright 真实 Electron E2E 回归（7 套件 / 27 用例）
 
 ```powershell

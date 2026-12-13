@@ -7,7 +7,7 @@
 export const WORKSPACE_EVENT_PROTOCOL_VERSION = 1;
 export const WORKSPACE_EVENT_STATUS_KEY = "equaxis.event";
 export const WORKSPACE_EVENT_STATUS_PREFIX = "equaxis.event:v1:";
-export const WORKSPACE_EVENT_KINDS = Object.freeze(["todo.snapshot", "swarm.update", "swarm.board_message", "checkpoint.created"]);
+export const WORKSPACE_EVENT_KINDS = Object.freeze(["todo.snapshot", "swarm.update", "swarm.board_message", "checkpoint.created", "notification.dispatch"]);
 export const TASK_ITEM_STATUSES = Object.freeze(["pending", "in_progress", "completed", "blocked", "cancelled"]);
 export const SWARM_WORKER_STATES = Object.freeze(["working", "waiting", "stopped", "killed"]);
 
@@ -199,7 +199,11 @@ function normalizeCheckpointCreated(raw, errors) {
   return { checkpointId, ...(sessionId ? { sessionId } : {}), ...(label ? { label } : {}), ...(reason ? { reason } : {}), ...(files ? { files } : {}), ...(backend ? { backend } : {}) };
 }
 
-const KIND_NORMALIZERS = { "todo.snapshot": normalizeTodoSnapshot, "swarm.update": normalizeSwarmUpdate, "swarm.board_message": normalizeSwarmBoardMessage, "checkpoint.created": normalizeCheckpointCreated };
+function normalizeNotice(raw,errors) {
+  return {title:readStr(raw,"title",150,errors,{required:true}),body:readStr(raw,"body",1800,errors,{required:true,singleLine:false})};
+}
+
+const KIND_NORMALIZERS = { "notification.dispatch": normalizeNotice, "todo.snapshot": normalizeTodoSnapshot, "swarm.update": normalizeSwarmUpdate, "swarm.board_message": normalizeSwarmBoardMessage, "checkpoint.created": normalizeCheckpointCreated };
 
 /**
  * 校验并规范化工作区事件，同时执行明文凭据脱敏与字段有界截断。

@@ -1,13 +1,42 @@
-import { pathToFileURL } from "node:url";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 function encodeMessage(payload) {
   const body = JSON.stringify(payload);
   return `Content-Length: ${Buffer.byteLength(body, "utf8")}\r\n\r\n${body}`;
 }
 
-function fileUri(path) {
-  if (/^file:/.test(String(path))) return String(path);
-  return pathToFileURL(String(path)).href;
+function fileUri(filePath) {
+  const raw = String(filePath ?? "");
+  if (/^file:\/\//i.test(raw)) return raw;
+  return pathToFileURL(path.resolve(raw)).href;
+}
+
+/**
+ * 规范化文件 URI 作为内存查找键：
+ * 解码 %3A 等盘符编码并统一 Windows 盘符大小写（如 file:///D:/a.ts 与 file:///d%3A/a.ts -> file:///d:/a.ts），
+ * 根治 Windows 下 LSP 服务端返回 URI 与本地路径不匹配导致诊断丢弃/超时的问题。
+ */
+export function canonicalFileUri(pathOrUri) {
+  const raw = String(pathOrUri ?? "").trim();
+  if (!raw) return "";
+  let uri = raw;
+  if (/^file:\/\//i.test(raw)) {
+    try {
+      // 跨平台安全解码：仅在当前平台合法时走 fileURLToPath，否则直接做 URL 规范化
+      if (/^file:\/\/\/[A-Za-z](?:%3[Aa]|:)\//.test(raw)) {
+        const decoded = decodeURIComponent(raw).replaceAll("\\", "/");
+        uri = decoded.replace(/^file:\/\/\/([A-Za-z]):\//i, (_, drive) => `file:///${drive.toLowerCase()}:/`);
+      } else {
+        uri = pathToFileURL(path.resolve(fileURLToPath(raw))).href;
+      }
+    } catch {
+      uri = raw;
+    }
+  } else {
+    uri = pathToFileURL(path.resolve(raw)).href;
+  }
+  return uri.replace(/^file:\/\/\/([A-Za-z])(?:%3[Aa]|:)\//i, (_, drive) => `file:///${drive.toLowerCase()}:/`);
 }
 
 export class LspClient {
@@ -22,6 +51,14 @@ export class LspClient {
     this.diagnostics = new Map();
     this.capabilities = null;
     this.transport.onMessage?.((message) => this.handleMessage(message));
+    this.transport.onClose?.(() => {
+      this.closed = true;
+      for (const {timer, reject} of this.pending.values()) {
+        clearTimeout(timer);
+        reject(new Error("LSP transport closed"));
+      }
+      this.pending.clear();
+    });
   }
 
   send(payload) {
@@ -29,6 +66,7 @@ export class LspClient {
   }
 
   request(method, params = {}) {
+    if (this.closed) return Promise.reject(new Error("LSP transport closed"));
     const id = this.nextId++;
     const payload = { jsonrpc: "2.0", id, method, params };
     const promise = new Promise((resolve, reject) => {
@@ -38,7 +76,16 @@ export class LspClient {
       }, this.requestTimeoutMs);
       this.pending.set(id, { resolve, reject, method, timer });
     });
-    this.send(payload);
+    try {
+      this.send(payload);
+    } catch (error) {
+      const pending = this.pending.get(id);
+      if (pending) {
+        clearTimeout(pending.timer);
+        this.pending.delete(id);
+        pending.reject(error);
+      }
+    }
     return promise;
   }
 
@@ -76,7 +123,7 @@ export class LspClient {
   handleMessage(message) {
     if (message?.method === "textDocument/publishDiagnostics") {
       const uri = message.params?.uri;
-      if (uri) this.diagnostics.set(uri, message.params?.diagnostics ?? []);
+      if (uri) this.diagnostics.set(canonicalFileUri(uri), message.params?.diagnostics ?? []);
       return;
     }
     if (!Object.prototype.hasOwnProperty.call(message ?? {}, "id")) return;
@@ -89,7 +136,7 @@ export class LspClient {
   }
 
   getDiagnostics(pathOrUri) {
-    return this.diagnostics.get(fileUri(pathOrUri)) ?? [];
+    return this.diagnostics.get(canonicalFileUri(pathOrUri)) ?? [];
   }
 }
 

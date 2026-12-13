@@ -24,7 +24,13 @@ interface IntentGateConfig {
   patterns: IntentPattern[];
 }
 
+const staged = {
+  regex: "\\b(staged|pilot|sample[- ]?first|trial[- ]?edit)\\b|先试改|先改一个|样板确认|分阶段确认|小步确认",
+  inject: "STAGED. Compare at most two approaches in three lines or edit one representative sample file and show its diff. Before widening scope, ask_user to choose continue, adjust sample, or roll back and stop.",
+  description: "Sample first"
+};
 const DEFAULT_PATTERNS: IntentPattern[] = [
+  staged,
   {
     regex: "\\b(ultrawork|ulw)\\b",
     inject: "Mode: ULTRAWORK. Work autonomously through the full task before reporting; batch related steps; do not stop for confirmation on low-risk steps.",
@@ -62,7 +68,21 @@ export default function equaxisIntentGate(pi: ExtensionAPI): void {
     services.trace.record(ctx, event, data);
   }
 
+  let stagedMode: boolean | undefined;
+  if (typeof pi.registerCommand === "function") pi.registerCommand("staged", {
+    description: "Confirm a sample before broad changes [on|off|status]",
+    async handler(args, ctx) {
+      const action = args.trim().toLowerCase();
+      if (action === "on" || action === "off") {
+        stagedMode = action === "on";
+        pi.appendEntry?.("equaxis-staged", { enabled: stagedMode });
+      }
+      ctx.ui.notify("Staged " + (stagedMode === undefined ? "auto" : stagedMode ? "on" : "off"), "info");
+    }
+  });
   pi.on("session_start", (_event, ctx) => {
+    const last = ctx.sessionManager?.getBranch?.().slice().reverse().find(e => e.type === "custom" && e.customType === "equaxis-staged");
+    stagedMode = last?.type === "custom" ? (last.data as { enabled?: boolean }).enabled : undefined;
     if (ctx?.cwd) {
       services.configure(ctx.cwd);
       compiled = compilePatterns(services.config.intentGate as IntentGateConfig | undefined);
@@ -72,7 +92,8 @@ export default function equaxisIntentGate(pi: ExtensionAPI): void {
   pi.on("before_agent_start", async (event, ctx) => {
     if (!compiled.length) return;
     const prompt = stripEquaxisControlBlocks(beforeAgentStartText(event)).slice(0, 20000); // bound regex work
-    const hits = compiled.filter(({ regex }) => regex.test(prompt));
+    const hits = compiled.filter(({ regex, inject }) => inject === staged.inject ? (stagedMode ?? regex.test(prompt)) : regex.test(prompt));
+    if (stagedMode && !hits.some(h => h.inject === staged.inject)) hits.push({ regex: /./, inject: staged.inject });
     if (!hits.length) return;
     const blocks = hits.map(({ inject }) => inject).join("\n");
     trace(ctx, "intent_gate_injected", { hits: hits.length, promptChars: prompt.length });

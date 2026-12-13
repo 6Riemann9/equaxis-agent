@@ -8,6 +8,7 @@ import {
   extractTraceEnv,
   resolveTelemetryRoot
 } from "#observability";
+import { StaleEditGuard } from "#sandbox/workspace-guard";
 import { loadEquaxisConfig } from "./equaxis-config.mjs";
 
 export const EXTENSION_RUNTIME_SERVICES_VERSION = 1;
@@ -62,7 +63,28 @@ function wrapStoreWithMinLevel(store, minLevel) {
 
 const hubByWorkspace = new Map();
 const latestHubByExt = new Map();
+const staleEditGuardByWorkspace = new Map();
 const pendingDisposals = new Set();
+
+/**
+ * 获取当前工作区跨扩展共享的 StaleEditGuard 单例，消除 reliability-harness 与 code-intelligence 双实例脑裂。
+ */
+export function getSharedStaleEditGuard(cwd) {
+  const key = workspaceKey(cwd);
+  let guard = staleEditGuardByWorkspace.get(key);
+  if (!guard) {
+    guard = new StaleEditGuard();
+    staleEditGuardByWorkspace.set(key, guard);
+  }
+  return guard;
+}
+
+/**
+ * 清理共享 StaleEditGuard 缓存（供测试隔离或会话卸载使用）。
+ */
+export function resetSharedStaleEditGuards() {
+  staleEditGuardByWorkspace.clear();
+}
 const fetchIdMap = new WeakMap();
 let nextFetchId = 1;
 

@@ -99,6 +99,7 @@ test("KNOWN_SUBCOMMANDS, levenshteinDistance, suggestSimilarSubcommand, inspectC
     "diagnostics",
     "versions",
     "hub",
+    "pa",
     "ext",
     "help"
   ]);

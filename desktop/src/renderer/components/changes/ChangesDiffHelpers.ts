@@ -44,6 +44,7 @@ export interface CheckpointCapableApi {
     cwd: string;
     id: string;
     dryRun?: boolean;
+    previewHash?: string;
     shadowDir?: string;
   }) => Promise<ShadowCheckpointRestoreResult>;
   sessionRewind?(params: SessionRewindParams): Promise<SessionRewindResult | { ok: boolean }>;
@@ -190,6 +191,7 @@ export async function executeCheckpointRestore(opts: {
   mode: CheckpointRestoreMode;
   cwd: string;
   checkpoint: ShadowCheckpointMeta;
+  previewHash?: string;
   api: CheckpointCapableApi;
   activeSessionId?: string | null;
   activeSessionPath?: string | null;
@@ -201,7 +203,10 @@ export async function executeCheckpointRestore(opts: {
   if (typeof opts.api.checkpointRestore !== "function") {
     throw new Error("checkpointRestore RPC is unavailable");
   }
-  const result = await opts.api.checkpointRestore({ cwd: opts.cwd, id: opts.checkpoint.id, dryRun: false });
+  const result = await opts.api.checkpointRestore({
+    cwd: opts.cwd, id: opts.checkpoint.id, dryRun: false,
+    ...(opts.previewHash ? { previewHash: opts.previewHash } : {})
+  });
   await opts.refreshGit(opts.cwd);
   if (typeof opts.refreshFileTree === "function") {
     await opts.refreshFileTree(opts.cwd);

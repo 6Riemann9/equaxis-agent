@@ -49,21 +49,112 @@ export function readConfigMaxCostUsd(projectRoot) {
   return null;
 }
 
-export function readSessionFileCostUsd(sessionFile) {
-  if (!sessionFile || !fs.existsSync(sessionFile)) return 0;
-  try {
-    let total = 0;
-    for (const line of fs.readFileSync(sessionFile, "utf8").split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const entry = JSON.parse(line);
+const MAX_SESSION_COST_CACHE = 512;
+const sessionCostCache = new Map();
+
+export function resetSessionCostCache() {
+  sessionCostCache.clear();
+}
+
+function parseCostLines(text, carryRemainder = "") {
+  const combined = carryRemainder ? `${carryRemainder}${text}` : text;
+  const endsWithNewline = combined.endsWith("\n");
+  const lines = combined.split(/\r?\n/);
+  const remainder = endsWithNewline ? "" : (lines.pop() ?? "");
+  let delta = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const entry = JSON.parse(trimmed);
       if (entry?.type === "message" && entry?.message?.role === "assistant") {
-        total += Number(entry.message?.usage?.cost?.total ?? 0);
+        const c = Number(entry.message?.usage?.cost?.total ?? 0);
+        if (Number.isFinite(c) && c > 0) delta += c;
+      }
+    } catch {
+      // catch-ok: 跳过未写完或损坏的 JSONL 行，防止统计费用中断
+    }
+  }
+  return { delta, remainder };
+}
+
+/**
+ * 按文件字节偏移增量统计会话 JSONL 累计费用，避免长会话每次同步反复全量重读数 MB 文件。
+ */
+export function readSessionFileCostUsd(sessionFile) {
+  if (!sessionFile) return 0;
+  let stat;
+  try {
+    stat = fs.statSync(sessionFile);
+  } catch {
+    // catch-ok: 会话文件不存在或不可读时清除缓存并返回 0
+    sessionCostCache.delete(sessionFile);
+    return 0;
+  }
+  if (!stat.isFile()) return 0;
+  const key = path.resolve(sessionFile);
+  const cached = sessionCostCache.get(key);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs && cached.ino === stat.ino) {
+    return Number(cached.totalCostUsd.toFixed(6));
+  }
+
+  let fd = null;
+  try {
+    const canResume = cached && cached.ino === stat.ino && stat.size >= cached.offset;
+    let offset = canResume ? cached.offset : 0;
+    let totalCostUsd = canResume ? cached.totalCostUsd : 0;
+    let remainder = canResume ? cached.remainder : "";
+
+    const bytesToRead = stat.size - offset;
+    if (bytesToRead > 0) {
+      fd = fs.openSync(key, "r");
+      const buf = Buffer.allocUnsafe(bytesToRead);
+      const bytesRead = fs.readSync(fd, buf, 0, bytesToRead, offset);
+      offset += bytesRead;
+      const chunkText = buf.subarray(0, bytesRead).toString("utf8");
+      const parsed = parseCostLines(chunkText, remainder);
+      totalCostUsd += parsed.delta;
+      remainder = parsed.remainder;
+    }
+
+    // 处理末尾无换行但已是完整 JSON 的场景（不消耗 remainder，仅计算即时视图）
+    let trailingDelta = 0;
+    if (remainder.trim()) {
+      try {
+        const entry = JSON.parse(remainder.trim());
+        if (entry?.type === "message" && entry?.message?.role === "assistant") {
+          const c = Number(entry.message?.usage?.cost?.total ?? 0);
+          if (Number.isFinite(c) && c > 0) trailingDelta = c;
+        }
+      } catch {
+        // catch-ok: 末尾残行尚未刷盘完整，等待下次追加再结算
       }
     }
-    return Number(total.toFixed(6));
+
+    if (sessionCostCache.size >= MAX_SESSION_COST_CACHE && !sessionCostCache.has(key)) {
+      const oldestKey = sessionCostCache.keys().next().value;
+      if (oldestKey !== undefined) sessionCostCache.delete(oldestKey);
+    }
+    sessionCostCache.set(key, {
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      ino: stat.ino,
+      offset,
+      totalCostUsd,
+      remainder
+    });
+    return Number((totalCostUsd + trailingDelta).toFixed(6));
   } catch {
-    // catch-ok: 读取会话文件费用失败时保持当前累计值
-    return 0;
+    // catch-ok: 读取会话文件费用失败时回退上次已知累计值或 0
+    return cached ? Number(cached.totalCostUsd.toFixed(6)) : 0;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // catch-ok: 关闭只读文件描述符失败忽略
+      }
+    }
   }
 }
 
@@ -158,11 +249,11 @@ export function messageMatchesAgent(entry, agent, group = null, mentionsOnly = t
   return Boolean(group && mentions.includes(group));
 }
 
-export function formatWorkerBriefPrompt({ swarmId, member, parentName, brief, seq, headSeq }) {
+export function formatWorkerBriefPrompt({ swarmId, member, parentName, brief, seq, headSeq, peerOwnerships = [] }) {
   const worktreeNote =
     member.workspaceMode === "worktree"
       ? [
-          `- Worktree note: ".git/" may be read-only inside the OS sandbox; do NOT run "git add" or "git commit" if blocked — leave verified edits in your worktree and report completion via \`post_message\` so @${parentName} can inspect diff and merge with \`autoCommit: true\`.`
+          `- Worktree note: ".git/" is read-only inside the OS sandbox. Do NOT attempt "git add" or "git commit". Leave verified edits in your worktree and report via \`post_message\` so @${parentName} can review and merge with \`autoCommit: true\`.`
         ]
       : [];
   return [
@@ -176,6 +267,9 @@ export function formatWorkerBriefPrompt({ swarmId, member, parentName, brief, se
     `- Use \`read_board\` with \`since: ${headSeq}\` for newer context or \`seqs: [${seq}]\` for specific posts.`,
     `- Report findings or completion to @${parentName} via \`post_message\` (start final delivery with "@${parentName} [done] ...").`,
     "- When idle and waiting for replies, call `swarm_wait` with your highest seen `seq` and end your turn immediately (0 idle tokens).",
+    ...(member.ownedPaths?.length ? ["Edit only your assigned paths: " + member.ownedPaths.join(", ")] : []),
+    ...peerOwnerships.filter(p => p.name !== member.name && p.ownedPaths?.length).map(
+      p => "Reserved for @" + p.name + " (do not modify): " + p.ownedPaths.join(", ")),
     ...worktreeNote
   ].join("\n");
 }

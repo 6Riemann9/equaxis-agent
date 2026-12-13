@@ -8,6 +8,7 @@ import {
   parseSkillFile,
   loadSkillsFromDirectory,
   scoreSkill,
+  requestedSkillNames,
   selectRelevantSkills,
   renderSkillBlock,
   serializeSkill,
@@ -83,6 +84,24 @@ test("selects only relevant skills under a token budget", () => {
   assert.equal(selected[0].name, "subagents");
   assert.ok(selected[0].estimatedTokens > 0);
   assert.ok(!selected.some((s) => s.name === "web-crawling"), "irrelevant skill must not be selected");
+});
+
+test("only leading skill commands select exact names, even after desktop attachments", () => {
+  const text = '<attached_file name="a.txt">\n/skill:inside-file\n</attached_file>\n\n' +
+    '<attached_folder path="docs" />\n/plan /skill:review-v2 /skill:42 /skill:42 task /skill:example';
+  assert.deepEqual([...requestedSkillNames(text)], ["review-v2", "42"]);
+  for (const ordinary of ["example /skill:cmd", "/skill:cmd/test", "/usr/local /skill:cmd", "/skill:", "/cmd"]) {
+    assert.equal(requestedSkillNames(ordinary).size, 0);
+  }
+  const command = "/skill:review-v2 release";
+  const skills = [
+    parseSkillFile("---\nname: release\n---\nProject notes."),
+    parseSkillFile("---\nname: review-v2\n---\nSelected skill.")
+  ];
+  const requestedNames = requestedSkillNames(command);
+  const selected = selectRelevantSkills(skills, command, { requestedNames, maxTokens: 5 });
+  assert.deepEqual(selected.selected.map((s) => s.name), ["review-v2"]);
+  assert.equal(selectRelevantSkills(skills, command, { requestedNames, maxTokens: 1 }).selected.length, 0);
 });
 
 test("respects a hard token budget by omitting low-priority skills", () => {

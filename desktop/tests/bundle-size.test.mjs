@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { after } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
+import { build as esbuild } from "esbuild";
 import { build as viteBuild } from "vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
 const rendererRoot = path.join(desktopRoot, "src", "renderer");
-const distRendererDir = path.join(desktopRoot, "dist", "renderer");
-const distAssetsDir = path.join(distRendererDir, "assets");
 
 const MAX_ENTRY_GZIP_BYTES = 250 * 1024;
 const MAX_SETTINGS_MODAL_RAW_BYTES = 120 * 1024;
 const MAX_JS_CHUNKS = 80;
+const MAX_INITIAL_JS_BYTES = 1_000_000;
+const MAX_JS_FILE_BYTES = 500_000;
 const tempBuildDirs = [];
 
 after(() => {
@@ -32,18 +34,8 @@ function readRendererSource(relPath) {
   return fs.readFileSync(path.join(rendererRoot, relPath), "utf8");
 }
 
-function hasUsableDistAssets() {
-  if (!fs.existsSync(distAssetsDir) || !fs.existsSync(path.join(distRendererDir, "index.html"))) {
-    return false;
-  }
-  const files = fs.readdirSync(distAssetsDir);
-  return files.some((name) => /^index-[^/\\]+\.js$/.test(name));
-}
-
-async function resolveBuiltRendererDir() {
-  if (hasUsableDistAssets()) {
-    return distRendererDir;
-  }
+// Always measure the working tree. dist may belong to a previous build.
+async function buildRenderer() {
   const tempOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-renderer-bundle-test-"));
   tempBuildDirs.push(tempOutDir);
   await viteBuild({
@@ -55,6 +47,7 @@ async function resolveBuiltRendererDir() {
       emptyOutDir: true
     }
   });
+  fs.writeFileSync(path.join(tempOutDir, "package.json"), '{"type":"module"}');
   return tempOutDir;
 }
 
@@ -144,6 +137,8 @@ test("Vite manualChunks 与 SettingsModal 按 Tab 精细懒加载、空闲预取
     "CoworkTab",
     "ImportExportTab",
     "SystemTab",
+    "VoiceTab",
+    "StorageTab",
     "ShortcutsTab",
     "SshRemoteTab",
     "DeveloperTab"
@@ -214,7 +209,7 @@ test("Vite manualChunks 与 SettingsModal 按 Tab 精细懒加载、空闲预取
 });
 
 test("产物门禁：主包 gzip < 250KB、SettingsModal < 120KB、无 shiki-wasm、JS chunk < 80、无 equaxis-demo", async () => {
-  const builtDir = await resolveBuiltRendererDir();
+  const builtDir = await buildRenderer();
   const assetsDir = path.join(builtDir, "assets");
   const assetFiles = fs.readdirSync(assetsDir);
   const jsChunks = assetFiles.filter((name) => name.endsWith(".js"));
@@ -225,6 +220,46 @@ test("产物门禁：主包 gzip < 250KB、SettingsModal < 120KB、无 shiki-was
   const entryFile = entryFiles[0];
   const entryBuffer = fs.readFileSync(path.join(assetsDir, entryFile));
   const entryGzipBytes = zlib.gzipSync(entryBuffer).byteLength;
+  const indexHtml = fs.readFileSync(path.join(builtDir, "index.html"), "utf8");
+  const eager = [...indexHtml.matchAll(/(?:src|href)=["']\.\/assets\/([^"']+\.js)["']/g)].map((match) => match[1]);
+  assert.ok(eager.includes(entryFile));
+  const initialBytes = eager.reduce((total, name) => total + fs.statSync(path.join(assetsDir, name)).size, 0);
+  assert.ok(initialBytes < MAX_INITIAL_JS_BYTES, "入口与预加载 JS 总计 " + initialBytes + " B");
+  for (const lazy of ["ProjectCreateModal", "WorktreeExitModal", "SessionRowMenus", "PullRequestPanel", "cpp"]) {
+    const file = jsChunks.find((name) => name.startsWith(lazy + "-"));
+    assert.ok(file, lazy + " must stay independently lazy");
+    assert.ok(!eager.includes(file), lazy + " must not be preloaded");
+  }
+  for (const file of jsChunks) {
+    const contents = fs.readFileSync(path.join(assetsDir, file));
+    assert.ok(contents.length && contents[0] !== 0, file + " is empty or invalid");
+    assert.ok(contents.length < MAX_JS_FILE_BYTES, file + " exceeds 500 kB");
+  }
+
+  // Compare both synchronous dictionaries, down to key order and placeholders.
+  const sourceLocales = path.join(builtDir, "source-locales.mjs");
+  await esbuild({
+    entryPoints: [path.join(rendererRoot, "lib", "locales", "index.ts")],
+    outfile: sourceLocales,
+    bundle: true,
+    format: "esm"
+  });
+  const translationsFile = eager.find((name) => name.startsWith("translations-"));
+  assert.ok(translationsFile, "同步词库必须可供首屏使用");
+  const { MESSAGES } = await import(pathToFileURL(sourceLocales).href);
+  const translations = await import(pathToFileURL(path.join(assetsDir, translationsFile)).href);
+  const messages = Object.values(translations).find((value) => value?.zh && value?.en);
+  assert.ok(messages, "同步词库必须包含中英文");
+  const digest = (data) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+  assert.equal(digest(messages), digest(MESSAGES), "构建后的双语词库必须与原始词库一致");
+
+  // Compare every grammar, including the embedded macro and shared dependencies.
+  const cppFile = jsChunks.find((name) => name.startsWith("cpp-"));
+  const [original, bundled] = await Promise.all([
+    import("shiki/langs/cpp.mjs"),
+    import(pathToFileURL(path.join(assetsDir, cppFile)).href)
+  ]);
+  assert.equal(digest(bundled.default), digest(original.default), "C++ 语法压缩必须完全无损");
 
   assert.ok(
     entryGzipBytes < MAX_ENTRY_GZIP_BYTES,
@@ -292,7 +327,6 @@ test("产物门禁：主包 gzip < 250KB、SettingsModal < 120KB、无 shiki-was
   );
 
   // 首屏 index.html 不得对惰性按需 chunk 注入 modulepreload
-  const indexHtml = fs.readFileSync(path.join(builtDir, "index.html"), "utf8");
   const preloads = [...indexHtml.matchAll(/<link[^>]+rel=["']modulepreload["'][^>]+href=["']([^"']+)["']/gi)].map(
     (m) => m[1]
   );

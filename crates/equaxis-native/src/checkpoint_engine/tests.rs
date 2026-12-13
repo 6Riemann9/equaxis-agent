@@ -29,6 +29,86 @@ mod suite {
         }
     }
 
+    fn restore_after_preview(
+        mut params: CheckpointRestoreParams,
+    ) -> Result<CheckpointRestoreResult, String> {
+        let preview = checkpoint_restore(CheckpointRestoreParams {
+            dry_run: Some(true),
+            ..params.clone()
+        })?;
+        params.preview_hash = Some(preview.preview_hash);
+        checkpoint_restore(params)
+    }
+
+    #[test]
+    fn checkpoint_restore_rejects_stale_edits_additions_and_deletions_before_mutation() {
+        let ws = TempDirGuard::new("equaxis-chk-stale");
+        let cwd = ws.path.to_string_lossy().into_owned();
+        let modified = ws.path.join("tracked.txt");
+        let deleted = ws.path.join("removed.txt");
+        let added = ws.path.join("generated.txt");
+        let user = ws.path.join("personal.txt");
+        fs::write(&modified, "base").unwrap();
+        fs::write(&deleted, "original").unwrap();
+        let snap = checkpoint_snapshot(CheckpointSnapshotParams {
+            cwd: cwd.clone(),
+            shadow_dir: None,
+            label: None,
+            max_file_bytes: Some(64),
+        })
+        .unwrap();
+        fs::write(&modified, "edit").unwrap();
+        fs::remove_file(&deleted).unwrap();
+        fs::write(&added, "new").unwrap();
+        let params = CheckpointRestoreParams {
+            cwd,
+            shadow_dir: None,
+            id: Some(snap.id),
+            commit: None,
+            dry_run: Some(false),
+            preview_hash: None,
+            max_file_bytes: Some(64),
+        };
+        assert!(checkpoint_restore(params.clone())
+            .unwrap_err()
+            .contains("CHECKPOINT_PREVIEW_REQUIRED"));
+        for i in 0..6 {
+            let preview = checkpoint_restore(CheckpointRestoreParams {
+                dry_run: Some(true),
+                ..params.clone()
+            })
+            .unwrap();
+            assert!(preview.preview_hash.starts_with("shadow-v1:"));
+            match i {
+                0 => fs::write(&modified, "user").unwrap(),
+                1 => fs::write(&added, "own").unwrap(),
+                2 => fs::write(&user, "personal").unwrap(),
+                3 => fs::remove_file(&modified).unwrap(),
+                4 => fs::write(&deleted, "recreated").unwrap(),
+                _ => fs::write(&deleted, vec![1; 65]).unwrap(),
+            }
+            let before = [&modified, &deleted, &added, &user].map(|p| fs::read(p).ok());
+            let error = checkpoint_restore(CheckpointRestoreParams {
+                preview_hash: Some(preview.preview_hash),
+                ..params.clone()
+            })
+            .unwrap_err();
+            assert!(error.contains("CHECKPOINT_PREVIEW_CHANGED"), "{error}");
+            assert_eq!(
+                before,
+                [&modified, &deleted, &added, &user].map(|p| fs::read(p).ok())
+            );
+            fs::write(&modified, "edit").unwrap();
+            fs::write(&added, "new").unwrap();
+            let _ = fs::remove_file(&deleted);
+            let _ = fs::remove_file(&user);
+        }
+        restore_after_preview(params).unwrap();
+        assert_eq!(fs::read_to_string(modified).unwrap(), "base");
+        assert_eq!(fs::read_to_string(deleted).unwrap(), "original");
+        assert!(!added.exists());
+    }
+
     fn run_user_git(cwd: &Path, args: &[&str]) -> String {
         let mut cmd = StdCommand::new("git");
         cmd.current_dir(cwd)
@@ -191,6 +271,7 @@ mod suite {
             id: Some(s1.id.clone()),
             commit: None,
             dry_run: Some(true),
+            preview_hash: None,
             max_file_bytes: None,
         })
         .expect("dryRun restore");
@@ -210,6 +291,7 @@ mod suite {
             id: Some(s1.id.clone()),
             commit: None,
             dry_run: Some(false),
+            preview_hash: Some(dry.preview_hash),
             max_file_bytes: None,
         })
         .expect("real restore");
@@ -230,12 +312,13 @@ mod suite {
         assert!(!ws.path.join("extra_dir").exists());
 
         // 仍可前进恢复至 s2
-        checkpoint_restore(CheckpointRestoreParams {
+        restore_after_preview(CheckpointRestoreParams {
             cwd: cwd_str,
             shadow_dir: None,
             id: Some(s2.commit),
             commit: None,
             dry_run: Some(false),
+            preview_hash: None,
             max_file_bytes: None,
         })
         .expect("forward restore s2");
@@ -295,12 +378,13 @@ mod suite {
         fs::write(ws.path.join("tracked.txt"), "mutated-by-agent\n").unwrap();
         fs::write(ws.path.join("agent_temp.txt"), "delete-me").unwrap();
 
-        let restore_res = checkpoint_restore(CheckpointRestoreParams {
+        let restore_res = restore_after_preview(CheckpointRestoreParams {
             cwd: cwd_str,
             shadow_dir: None,
             id: Some(s1.id),
             commit: None,
             dry_run: Some(false),
+            preview_hash: None,
             max_file_bytes: None,
         })
         .expect("restore");
@@ -381,12 +465,13 @@ mod suite {
 
         // 恢复时，原先就因超大而被跳过的 oversized.bin 绝不能被误删
         fs::write(ws.path.join("normal.txt"), "changed\n").unwrap();
-        checkpoint_restore(CheckpointRestoreParams {
+        restore_after_preview(CheckpointRestoreParams {
             cwd: cwd_str.clone(),
             shadow_dir: Some(custom_shadow.to_string()),
             id: Some(s1.id.clone()),
             commit: None,
             dry_run: Some(false),
+            preview_hash: None,
             max_file_bytes: Some(1024),
         })
         .expect("restore");
@@ -518,12 +603,13 @@ mod suite {
         assert_eq!(s_empty.file_count, 0);
 
         fs::write(ws.path.join("temp.txt"), "new").unwrap();
-        checkpoint_restore(CheckpointRestoreParams {
+        restore_after_preview(CheckpointRestoreParams {
             cwd: cwd_str.clone(),
             shadow_dir: None,
             id: Some(s_empty.id),
             commit: None,
             dry_run: Some(false),
+            preview_hash: None,
             max_file_bytes: None,
         })
         .expect("restore empty");
@@ -549,12 +635,13 @@ mod suite {
         fs::remove_dir_all(ws.path.join("dir_morph")).unwrap();
         fs::write(ws.path.join("dir_morph"), "now-file\n").unwrap();
 
-        checkpoint_restore(CheckpointRestoreParams {
+        restore_after_preview(CheckpointRestoreParams {
             cwd: cwd_str,
             shadow_dir: None,
             id: Some(s1.id),
             commit: None,
             dry_run: Some(false),
+            preview_hash: None,
             max_file_bytes: None,
         })
         .expect("restore morph");
@@ -595,12 +682,13 @@ mod suite {
         let linked = std::os::windows::fs::symlink_file(&target_file, &link_file).is_ok();
 
         if linked {
-            let res = checkpoint_restore(CheckpointRestoreParams {
+            let res = restore_after_preview(CheckpointRestoreParams {
                 cwd: cwd_str,
                 shadow_dir: None,
                 id: Some(s1.id),
                 commit: None,
                 dry_run: Some(false),
+                preview_hash: None,
                 max_file_bytes: None,
             })
             .expect("restore with post-checkpoint symlink");

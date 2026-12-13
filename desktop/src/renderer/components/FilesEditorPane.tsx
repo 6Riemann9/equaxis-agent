@@ -31,6 +31,7 @@ import {
   mergeTreeChildren
 } from "./files/EditorSelectionActions";
 import { FilesTreeSidebar } from "./files/FilesTreeSidebar";
+import { contextMenuTrigger } from "../lib/useMenuNavigation";
 import { detectDualModePreviewKind, FileRichPreview } from "./files/FileRichPreview";
 import {
   ensureHighlighterReady,
@@ -128,6 +129,18 @@ export const FilesEditorPane: React.FC = () => {
   const initialPrefs = useMemo(() => readFilesEditorPrefs(), []);
   const [treeFilter, setTreeFilter] = useState("");
   const [showFileTree, setShowFileTree] = useState(initialPrefs.showFileTree);
+  const filesRoot = useRef<HTMLDivElement>(null);
+  const [narrow, setNarrow] = useState(false);
+  const [browseOnly, setBrowseOnly] = useState(false);
+  useEffect(() => {
+    const root = filesRoot.current;
+    if (!root) return;
+    const measure = () => setNarrow(root.clientWidth < 530);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, []);
   const [fileTreePos, setFileTreePos] = useState<FileTreePosition>(initialPrefs.fileTreePos);
   const [wordWrap, setWordWrap] = useState(initialPrefs.wordWrap);
   const [autoSave, setAutoSave] = useState(initialPrefs.autoSave);
@@ -153,6 +166,7 @@ export const FilesEditorPane: React.FC = () => {
   const gutterRef = useRef<HTMLDivElement>(null);
   const highlightRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  const previewRef = useRef<HTMLDivElement>(null);
   const wrapMeasureHostRef = useRef<HTMLDivElement | null>(null);
   const justSavedTimerRef = useRef<number | null>(null);
 
@@ -216,6 +230,9 @@ export const FilesEditorPane: React.FC = () => {
   }, [usingCustomTree, activeTreeRoot, effectiveShowAll]);
 
   const currentRelPath = activeEditorPath;
+  const treeVisible = narrow ? (!currentRelPath || browseOnly) : showFileTree;
+  const toggleTree = () => narrow ? setBrowseOnly(v => !v) : setShowFileTree(v => !v);
+  useEffect(() => { setBrowseOnly(false); }, [currentRelPath, narrow]);
   const hasMemoryDraft = Boolean(currentRelPath && typeof editorDrafts[currentRelPath] === "string");
   const hasLoadFailure = Boolean(
     currentRelPath &&
@@ -548,7 +565,7 @@ export const FilesEditorPane: React.FC = () => {
   const syncDomPreviewSelection = (clientX?: number, clientY?: number) => {
     if (typeof window === "undefined" || !currentRelPath) return;
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed) {
+    if (!sel || sel.isCollapsed || !previewRef.current?.contains(sel.anchorNode) || !previewRef.current.contains(sel.focusNode)) {
       setEditorSelection(null);
       setSelectionPopoverPos(null);
       return;
@@ -585,6 +602,7 @@ export const FilesEditorPane: React.FC = () => {
   };
 
   const handleSelectTreeFile = (relPath: string) => {
+    setBrowseOnly(false);
     if (browseRoot) {
       void openFileEditor(relPath, { absPath: joinWorkspaceAbsPath(browseRoot, relPath) });
     } else {
@@ -660,7 +678,7 @@ export const FilesEditorPane: React.FC = () => {
     setFileTreePos((prev) => (prev === "auto" ? "left" : prev === "left" ? "right" : "auto"));
   };
 
-  const treeNode = showFileTree ? (
+  const treeNode = treeVisible ? (
     <FilesTreeSidebar
       locale={locale}
       nodes={displayedTreeNodes}
@@ -710,7 +728,7 @@ export const FilesEditorPane: React.FC = () => {
   ) : null;
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <div ref={filesRoot} className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Slim Top Toolbar with Collapse, Tree Toggle & ... Options */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 py-1.5">
         <div className="flex min-w-0 items-center gap-2">
@@ -853,11 +871,11 @@ export const FilesEditorPane: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setShowFileTree((v) => !v)}
+            onClick={toggleTree} disabled={narrow && !currentRelPath}
             aria-label={t("a11y.showFileTree")}
             title={t("a11y.showFileTree")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-              showFileTree
+              treeVisible
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
                 : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             }`}
@@ -933,12 +951,12 @@ export const FilesEditorPane: React.FC = () => {
               <button
                 type="button"
                 role="menuitemcheckbox"
-                aria-checked={showFileTree}
-                onClick={() => setShowFileTree((v) => !v)}
+                aria-checked={treeVisible}
+                onClick={toggleTree} disabled={narrow && !currentRelPath}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <span>{t("ccs.files.showFileTree")}</span>
-                {showFileTree && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+                {treeVisible && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
               </button>
 
               <button
@@ -1033,9 +1051,9 @@ export const FilesEditorPane: React.FC = () => {
           fileTreePos === "right" ? "flex-row-reverse" : "flex-row"
         }`}
       >
-        {treeNode}
+        {narrow && treeVisible ? <div className="flex min-w-0 flex-1 [&>*]:!w-full">{treeNode}</div> : treeNode}
 
-        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <div hidden={narrow && treeVisible} className={narrow && treeVisible ? "hidden" : "flex min-w-0 flex-1 flex-col overflow-hidden"}>
           {!currentRelPath ? (
             <div className="flex h-full flex-col items-center justify-center p-6 text-center">
               <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--bg-surface)] text-[var(--text-muted)]">
@@ -1150,15 +1168,16 @@ export const FilesEditorPane: React.FC = () => {
 
               {hasRichMedia || (dualModeKind && viewMode === "preview") ? (
                 <div
-                  className="flex min-h-0 flex-1 flex-col overflow-hidden"
-                  onMouseUp={(e) => syncDomPreviewSelection(e.clientX, e.clientY)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    syncDomPreviewSelection(e.clientX, e.clientY);
+                  ref={previewRef}
+                  role="region"
+                  aria-label={`${t("ccs.files.modePreview")} · ${currentRelPath}`}
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]"
+                  onPointerUp={(e) => syncDomPreviewSelection(e.clientX, e.clientY)}
+                  {...contextMenuTrigger(({ clientX, clientY }) => {
+                    syncDomPreviewSelection(clientX, clientY);
                     setSelectionPopoverPos(null);
-                    setEditorCtxMenu({ left: e.clientX, top: e.clientY });
-                  }}
+                    setEditorCtxMenu({ left: clientX, top: clientY });
+                  }, { focusable: true })}
                 >
                   <FileRichPreview
                     previewFile={previewFile}

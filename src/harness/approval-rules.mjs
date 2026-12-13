@@ -93,6 +93,12 @@ export function formatMcpToolSummary(toolName, input) {
  * @returns {string}
  */
 export function formatApprovalSummary(toolName, input) {
+  if (toolName === "schedule_manage") {
+    const { action, id, name, schedule, maxBudgetUsd, maxTotalBudgetUsd, isolatedWorktree, enforceIsolatedWorktree, prompt } = input;
+    return redactApprovalText(["schedule_manage",action,id || name,schedule,
+      "USD per run " + (maxBudgetUsd ?? "-") + " / total " + (maxTotalBudgetUsd ?? "-"),
+      "worktree " + (enforceIsolatedWorktree ? "required" : isolatedWorktree ? "isolated" : "shared"),prompt].filter(Boolean).join(" · "),1100);
+  }
   const name = String(toolName ?? "tool").trim() || "tool";
   const lower = name.toLowerCase();
   const record = input && typeof input === "object" && !Array.isArray(input) ? input : {};
@@ -355,6 +361,7 @@ export function buildRuleMetadata(event, classification, signature) {
           ? "connector.ask"
           : "policy.approval_required");
 
+  if (toolName === "schedule_manage") return {ruleId,allowHint:""};
   let allowHint = typeof classification?.allowHint === "string" ? classification.allowHint.trim() : "";
   if (!allowHint) {
     if (SHELL_TOOL_NAMES.has(toolName)) {

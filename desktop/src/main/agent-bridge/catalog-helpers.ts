@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { ModelDescriptor, SlashCommandItem } from "../../shared/protocol.js";
+import { readModelEndpoints } from "../model-endpoints.js";
 import { isSameFsPath } from "../../shared/path-utils.js";
 import { resolveSupportedThinkingLevels } from "../../shared/thinking-levels.js";
 import type { EquaxisServices } from "../equaxis-services.js";
@@ -9,43 +10,10 @@ import {
   readDefaultMainModel,
   readUserDefinedModels
 } from "../model-config-service.js";
-import { readEquaxisMagpieConfig } from "../project-model-guard.js";
 import { importRepoModule } from "../paths.js";
-import { resolveEquaxisUserHomeDir, resolveReadableAgentFile } from "../settings/shared.js";
+import { resolveEquaxisUserHomeDir } from "../settings/shared.js";
 import { listDesktopSkills } from "../settings/skills.js";
 import type { ManagedSessionRuntime } from "./types.js";
-
-/** 读取 `~/.equaxis/agent/models.json` 与 `~/.equaxis/magpie.json` 中每个自定义服务商配置的 `baseUrl`（用于判定是否为本地服务商）。 */
-export function readUserProviderBaseUrls(
-  homeDir?: string,
-  env: NodeJS.ProcessEnv = process.env
-): Map<string, string> {
-  const result = new Map<string, string>();
-  try {
-    const file = resolveReadableAgentFile("models.json", homeDir, env);
-    if (fs.existsSync(file)) {
-      const raw = JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "")) as {
-        providers?: Record<string, { baseUrl?: unknown }>;
-      };
-      const providers = raw?.providers && typeof raw.providers === "object" ? raw.providers : {};
-      for (const [providerId, cfg] of Object.entries(providers)) {
-        if (typeof cfg?.baseUrl === "string" && cfg.baseUrl.trim()) {
-          result.set(providerId, cfg.baseUrl.trim());
-        }
-      }
-    }
-  } catch {
-    // catch-ok: 读取 models.json baseUrl 失败时不阻断模型列表展示
-  }
-  const magpie = readEquaxisMagpieConfig(
-    homeDir?.trim() ? resolveEquaxisUserHomeDir(homeDir, env) : undefined,
-    env
-  );
-  if (magpie?.baseUrl) {
-    result.set(magpie.providerId, magpie.baseUrl);
-  }
-  return result;
-}
 
 export async function modelsListOperation(
   ctx: {
@@ -137,19 +105,12 @@ export async function modelsListOperation(
   }
 
   // 始终叠加用户最新在 ~/.pi/agent/models.json 新增/修改的自定义模型（无需重启运行中 Agent）
-  const providerBaseUrls = readUserProviderBaseUrls(homeDir);
+  const endpoints = readModelEndpoints(homeDir);
   const userModels = readUserDefinedModels(homeDir);
   const userDefinedKeys = new Set<string>();
   for (const userModel of userModels) {
     userDefinedKeys.add(`${userModel.provider}::${userModel.id}`);
-    const baseUrl = providerBaseUrls.get(userModel.provider);
-    addModel(baseUrl ? { ...userModel, baseUrl } : userModel);
-  }
-  for (const [key, item] of merged.entries()) {
-    if (!item.baseUrl) {
-      const baseUrl = providerBaseUrls.get(item.provider);
-      if (baseUrl) merged.set(key, { ...item, baseUrl });
-    }
+    addModel(userModel);
   }
 
   // 读取已完成配置的服务商与工作区默认主模型，确保默认模型与自定义模型永不被尾部截断丢弃
@@ -169,10 +130,10 @@ export async function modelsListOperation(
   const defaultModels: ModelDescriptor[] = [];
   const configuredCustomModels: ModelDescriptor[] = [];
   const configuredBuiltinModels: ModelDescriptor[] = [];
-  const unconfiguredModels: ModelDescriptor[] = [];
 
-  for (const item of merged.values()) {
-    if (defaultMain && item.provider === defaultMain.provider && item.id === defaultMain.id) {
+  for (const model of merged.values()) {
+    const item = endpoints.describe(model);
+    if (defaultMain && configuredProviders.has(item.provider) && item.provider === defaultMain.provider && item.id === defaultMain.id) {
       defaultModels.push(item);
       continue;
     }
@@ -181,16 +142,13 @@ export async function modelsListOperation(
       configuredCustomModels.push(item);
     } else if (configuredProviders.has(item.provider)) {
       configuredBuiltinModels.push(item);
-    } else {
-      unconfiguredModels.push(item);
     }
   }
 
   return [
     ...defaultModels,
     ...configuredCustomModels,
-    ...configuredBuiltinModels,
-    ...unconfiguredModels.slice(0, 260)
+    ...configuredBuiltinModels
   ];
 }
 

@@ -6,7 +6,7 @@ import {
   truncateSelectionPreview
 } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
-import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
+import { contextMenuTrigger, useMenuNavigation, type MenuAnchor } from "../../lib/useMenuNavigation";
 import {
   ChatFileContextMenu,
   type ChatContextMenuFileTarget,
@@ -86,13 +86,7 @@ export function useChatContextMenu(containerRef: React.RefObject<HTMLElement | n
   }, []);
 
   const handleContextMenu = useCallback(
-    (e: React.MouseEvent<HTMLElement>) => {
-      if (e.shiftKey || shouldBypassChatContextMenu(e.target)) {
-        setMenuState((prev) => (prev.open ? CLOSED_MENU : prev));
-        return;
-      }
-      e.preventDefault();
-
+    (e: MenuAnchor) => {
       const targetEl = e.target as HTMLElement | null;
       const viewportWidth = typeof window !== "undefined" ? window.innerWidth : 1280;
       const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
@@ -161,6 +155,23 @@ export function useChatContextMenu(containerRef: React.RefObject<HTMLElement | n
   return { menuState, closeMenu, handleContextMenu };
 }
 
+/** Virtualized rows are recycled on scroll, so avoid re-announcing the entire history. */
+export function ChatHistory({
+  onContextMenu, ...props
+}: Omit<React.ComponentPropsWithRef<"div">, "onContextMenu"> & {
+  onContextMenu?: (anchor: MenuAnchor) => void;
+}) {
+  const trigger = contextMenuTrigger(onContextMenu, { bypass: shouldBypassChatContextMenu, focusable: true });
+  return (
+    <div
+      role={onContextMenu ? "log" : undefined}
+      aria-live={onContextMenu ? "off" : undefined}
+      {...props}
+      {...trigger}
+    />
+  );
+}
+
 export interface ChatContextMenuProps {
   state: ChatContextMenuState;
   locale: Locale;
@@ -183,6 +194,7 @@ export const ChatContextMenu: React.FC<ChatContextMenuProps> = ({
 }) => {
   const t = useT(locale);
   const menuRef = useRef<HTMLDivElement>(null);
+  useMenuNavigation(menuRef, state.open, onClose);
 
   useEffect(() => {
     if (!state.open) return;
@@ -191,21 +203,11 @@ export const ChatContextMenu: React.FC<ChatContextMenuProps> = ({
         onClose();
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isImeComposingKeyEvent(e)) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
     const onBlur = () => onClose();
     document.addEventListener("mousedown", onMouseDown);
-    document.addEventListener("keydown", onKeyDown);
     window.addEventListener("blur", onBlur);
     return () => {
       document.removeEventListener("mousedown", onMouseDown);
-      document.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("blur", onBlur);
     };
   }, [state.open, onClose]);
@@ -240,6 +242,7 @@ export const ChatContextMenu: React.FC<ChatContextMenuProps> = ({
     <div
       ref={menuRef}
       role="menu"
+      aria-label={t("chatTools.chatMenu")}
       data-testid="chat-context-menu"
       style={{
         position: "fixed",

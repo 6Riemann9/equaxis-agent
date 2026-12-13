@@ -21,6 +21,9 @@ export const MEMORY_COMMANDS = Object.freeze([
  * 记忆系统硬边界：MEMORY.md 双重截断上限、扫描上限、按需召回上限与单文件上限。
  */
 export const MEMORY_LIMITS = Object.freeze({
+  // Optional note frontmatter: relatedFiles (JSON), anchorCommit (hex), rationale (one line).
+  MAX_RELATED_FILES: 16,
+  MAX_RATIONALE_CHARS: 240,
   MAX_INDEX_LINES: 200,
   MAX_INDEX_BYTES: 25 * 1024,
   MAX_MEMORY_FILES: 200,

@@ -417,13 +417,19 @@ test("D2: AgentBridge.agentSend emits system_notice warn when setModel/setThinki
     permissionMode: "default"
   });
 
-  // 次轮复用运行时并尝试切换非法模型与思考等级
-  await bridge.agentSend({
+  // A failed explicit switch must not send the prompt to the previous provider.
+  await assert.rejects(bridge.agentSend({
     sessionId: "sess-d2-warn",
     cwd: tempDir,
     message: "turn 2",
     permissionMode: "default",
-    model: { provider: "openai", modelId: "bad-model" },
+    model: { provider: "openai", modelId: "bad-model" }
+  }), /not sent/);
+  await bridge.agentSend({
+    sessionId: "sess-d2-warn",
+    cwd: tempDir,
+    message: "turn 3",
+    permissionMode: "default",
     thinkingLevel: "xhigh"
   });
 

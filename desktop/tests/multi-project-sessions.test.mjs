@@ -161,6 +161,18 @@ function makeSessionInfo(id, cwd, overrides = {}) {
   };
 }
 
+function workProjects(...names) {
+  return names.map((name, index) => ({
+    id: name,
+    name,
+    path: path.win32.join("D:\\work", name),
+    exists: true,
+    pinned: false,
+    addedAt: index + 1,
+    lastOpenedAt: index + 1
+  }));
+}
+
 function createStoreMockHarness(initial = {}) {
   const calls = {
     sessionsList: [],
@@ -382,6 +394,9 @@ function createStoreMockHarness(initial = {}) {
   return {
     api,
     calls,
+    get registeredProjects() {
+      return registeredProjects;
+    },
     setAllSessions: (next) => {
       allSessions = next;
     },
@@ -523,6 +538,7 @@ test("b) switchWorkspace 切往空白新项目时清空旧 activeSessionId、保
   try {
     resetStoreForTest(useDesktopStore, storeEpochs, {
       cwd: "D:\\work\\proj-a",
+      registeredProjects: harness.registeredProjects,
       activeSessionId: "sA-1",
       activeSessionPath: sA1.path,
       activeSessionCwd: sA1.cwd,
@@ -564,6 +580,7 @@ test("c) refreshWorkspace 拉取全量 sessionsList() 并自动选中本项目�
   });
 
   const harness = createStoreMockHarness({
+    registeredProjects: workProjects("proj-a", "proj-b"),
     allSessions: [sOtherNewer, sProjAArchived, sProjAWorktreeLatest, sProjAOlder]
   });
 
@@ -573,6 +590,7 @@ test("c) refreshWorkspace 拉取全量 sessionsList() 并自动选中本项目�
   try {
     resetStoreForTest(useDesktopStore, storeEpochs, {
       cwd: "D:\\work\\proj-a",
+      registeredProjects: harness.registeredProjects,
       activeSessionId: null,
       sessionMeta: {
         "s-a-archived": { archived: true }
@@ -605,6 +623,7 @@ test("d) selectSession 跨项目切换同步 cwd、recentWorkspaces、projectDef
   const sC1 = makeSessionInfo("sC-1", "D:\\work\\proj-c");
 
   const harness = createStoreMockHarness({
+    registeredProjects: workProjects("proj-a", "proj-b", "proj-c"),
     allSessions: [sA1, sB1, sC1],
     projectConfigs: {
       "D:\\work\\proj-b": {
@@ -671,6 +690,7 @@ test("d) selectSession 跨项目切换同步 cwd、recentWorkspaces、projectDef
   try {
     resetStoreForTest(useDesktopStore, storeEpochs, {
       cwd: "D:\\work\\proj-a",
+      registeredProjects: harness.registeredProjects,
       recentWorkspaces: ["D:\\work\\proj-a"],
       sessions: [sA1, sB1, sC1],
       activeSessionId: "sA-1",
@@ -749,6 +769,7 @@ test("e) createSession({ cwd: otherProject }) 跨项目新建保留现有全部�
 
   const sA1 = makeSessionInfo("sA-1", "D:\\work\\proj-a");
   const harness = createStoreMockHarness({
+    registeredProjects: workProjects("proj-a", "proj-b"),
     allSessions: [sA1],
     projectConfigs: {
       "D:\\work\\proj-b": {
@@ -778,6 +799,7 @@ test("e) createSession({ cwd: otherProject }) 跨项目新建保留现有全部�
   try {
     resetStoreForTest(useDesktopStore, storeEpochs, {
       cwd: "D:\\work\\proj-a",
+      registeredProjects: harness.registeredProjects,
       recentWorkspaces: ["D:\\work\\proj-a"],
       sessions: [sA1],
       activeSessionId: "sA-1"
@@ -988,6 +1010,7 @@ test("g) 默认权限模式：启动/切换工作区/切换历史会话/项目�
   const { useDesktopStore: store1 } = await importFreshStore("global-auto");
   const h1 = createStoreMockHarness({
     defaultCwd: "D:\\work\\proj-a",
+    registeredProjects: workProjects("proj-a", "proj-b"),
     allSessions: [sA1, sA2, sB1],
     settings: globalAutoSettings,
     sessionsReadImpl: async ({ sessionPath, permissionMode }) => {
@@ -1034,6 +1057,7 @@ test("g) 默认权限模式：启动/切换工作区/切换历史会话/项目�
   };
   const h2 = createStoreMockHarness({
     defaultCwd: "D:\\work\\proj-a",
+    registeredProjects: workProjects("proj-a", "proj-b"),
     allSessions: [sA1, sB1],
     settings: projOverrideSettings,
     projectConfigs: {
@@ -1219,6 +1243,78 @@ test("方案A: 持久化上次工作区、顶部模式与活跃会话并在重�
   }
 });
 
+test("空项目列表不恢复历史、新建代码会话先选项目，主动打开历史不写回最近目录", async () => {
+  await loadStoreModule();
+  const { useDesktopStore: store } = await import(pathToFileURL(storeOutfile).href + "?empty-projects");
+  const first = makeSessionInfo("old-a", "D:\\work\\proj-a");
+  const second = makeSessionInfo("old-b", "D:\\work\\proj-b");
+  const harness = createStoreMockHarness({
+    defaultCwd: first.cwd,
+    registeredProjects: [],
+    recentWorkspaces: [first.cwd, second.cwd],
+    allSessions: [first, second],
+    models: []
+  });
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    equaxis: harness.api,
+    location: { search: "" },
+    addEventListener: () => {},
+    matchMedia: () => ({ addEventListener: () => {} })
+  };
+  try {
+    await store.getState().initDesktop();
+    assert.equal(store.getState().topMode, "code");
+    assert.equal(store.getState().sessions.length, 2);
+    assert.equal(store.getState().activeSessionId, null);
+    assert.deepEqual(store.getState().recentWorkspaces, []);
+    store.getState().setTopMode("chat");
+    store.getState().setTopMode("code");
+    assert.equal(store.getState().activeSessionId, null);
+    assert.deepEqual(harness.calls.sessionsRead, []);
+
+    for (const options of [undefined, { fromComposer: true }]) {
+      assert.equal(await store.getState().createSession(options), null);
+      assert.equal(store.getState().projectModalOpen, true);
+      store.getState().setProjectModalOpen(false);
+    }
+    assert.deepEqual(harness.calls.sessionsCreate, []);
+    assert.deepEqual(harness.calls.sessionsCreateUnassigned, []);
+
+    await store.getState().selectSession(second);
+    assert.equal(store.getState().activeSessionId, second.id);
+    assert.equal(store.getState().cwd, second.cwd);
+    assert.deepEqual(store.getState().registeredProjects, []);
+    assert.deepEqual(store.getState().recentWorkspaces, []);
+
+    const original = [{ id: "attachment-from-history" }];
+    store.getState().setComposerDraft("属于旧会话");
+    store.getState().setComposerAttachments(original);
+    store.getState().setTopMode("chat");
+    assert.equal(store.getState().activeSessionId, null);
+    assert.equal(store.getState().composerDraft, "");
+    assert.deepEqual(store.getState().composerAttachments, []);
+    assert.equal(store.getState().composerDraftsBySession[second.id], "属于旧会话");
+    assert.deepEqual(store.getState().composerAttachmentsBySession[second.id], original);
+
+    store.getState().setTopMode("code");
+    store.getState().setComposerDraft("待选项目的第一条消息");
+    const pending = [{ id: "pending" }];
+    store.getState().setComposerAttachments(pending);
+    harness.setRegisteredProjects(workProjects("proj-a"));
+    await store.getState().refreshProjects();
+    await store.getState().switchWorkspace(first.cwd);
+    assert.equal(store.getState().activeSessionId, null, "新草稿不能自动落入已有会话");
+    assert.equal(store.getState().composerDraft, "待选项目的第一条消息");
+    assert.deepEqual(store.getState().composerAttachments, pending);
+    await store.getState().selectSession(second);
+    assert.equal(store.getState().composerDraft, "属于旧会话");
+    assert.deepEqual(store.getState().composerAttachments, original);
+  } finally {
+    globalThis.window = prevWin;
+  }
+});
+
 test("Zen 权限护栏：重启/无运行期显式设定时不静默延续会话残留 zen，当期显式或默认设为 zen 时保留", async () => {
   const { useDesktopStore } = await loadStoreModule();
   assert.ok(useDesktopStore);
@@ -1250,6 +1346,7 @@ test("Zen 权限护栏：重启/无运行期显式设定时不静默延续会话
     // 1) 重启恢复时旧会话带有 permissionMode="zen"，但全局/项目默认不是 zen -> 回落到 default（不得静默继承 zen）
     const hRestart = createStoreMockHarness({
       defaultCwd: "D:\\work\\proj-a",
+      registeredProjects: workProjects("proj-a"),
       allSessions: [sZenHistory, sNormal],
       sessionsReadImpl: async ({ sessionPath }) => {
         const target = [sZenHistory, sNormal].find((s) => s.path === sessionPath);
@@ -1274,6 +1371,7 @@ test("Zen 权限护栏：重启/无运行期显式设定时不静默延续会话
     // 3) 全局或项目显式配置 defaultPermissionMode="zen" -> 启动恢复保持 zen
     const hExplicitDefault = createStoreMockHarness({
       defaultCwd: "D:\\work\\proj-a",
+      registeredProjects: workProjects("proj-a"),
       allSessions: [sZenHistory, sNormal],
       projectConfigs: {
         "D:\\work\\proj-a": {

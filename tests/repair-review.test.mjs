@@ -1,0 +1,113 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { buildPacket, challengePacket, decideReview, completionIssues, parseJudgement, skipHistory } from "../src/repair-review.mjs";
+import { projectRepairContext } from "../src/repair-context.mjs";
+
+const user = {role:"user",content:"Fix this bug and run the tests"};
+const end = {role:"assistant",stopReason:"stop",content:[{type:"text",text:"All resolved by me!"}]};
+const event = (...messages) => ({outcome:"completed",context:{contextMessages:[user,...messages,end],canContinue:false}});
+function pair(id, command, value, isError=false) {
+  const name = typeof command === "string" ? "bash" : "edit";
+  const args = name === "bash" ? {command} : command;
+  return [{role:"assistant",content:[{type:"toolCall",id,name,arguments:args}]},
+    {role:"toolResult",toolCallId:id,toolName:name,content:[{type:"text",text:value}],isError}];
+}
+const edit=pair("edit",{path:"src/lib.py",edits:[{oldText:"return 1",newText:"return 2"}]},"Success");
+const passed=pair("t","pytest -q","19 passed");
+const diff=patch=>pair("patch","git diff","diff --git a/src/lib.py b/src/lib.py\n--- a/src/lib.py\n+++ b/src/lib.py\n@@ -1 +1 @@\n"+patch);
+const marker={role:"custom",customType:"equaxis-independent-review",details:{marker:"EQX_CHECK_abcd"}};
+
+test("settlement requests independent review even after green tests, without leaking the agent narrative",()=>{
+  const decision=decideReview(event(...edit,...passed));
+  assert.equal(decision.action,"review");
+  const packet=JSON.stringify(buildPacket(decision.run));
+  assert.match(packet,/return 2/);
+  assert.doesNotMatch(packet,/All resolved/);
+});
+
+test("only newly added unfinished work counts, and a later diff supersedes old edits",()=>{
+  const analyze = (...args)=>completionIssues(decideReview(event(...args)).run);
+  assert.match(analyze(...edit,...diff("-ok\n+# TODO: this is not correct"),...passed).join(" "),/TODO/);
+  assert.deepEqual(analyze(...edit,...diff("-# FIXME\n # TODO old\n+return 1"),...passed),[]);
+  assert.ok(analyze(...edit,...diff("+    raise NotImplementedError()"),...passed).length);
+});
+
+test("a test proposal, failed command, or unaudited subsequent change cannot clear the check",()=>{
+  for(const probe of [pair("echo","echo EQX_CHECK_abcd","EQX_CHECK_abcd"),
+    pair("print","python -c 'print(\"EQX_CHECK_abcd\")'","EQX_CHECK_abcd"),
+    pair("mask","python /tmp/EQX_CHECK_abcd.py | tail -2","done"),
+    pair("bad","python /tmp/EQX_CHECK_abcd.py","AssertionError",true)]){
+    assert.equal(decideReview(event(...edit,...passed,marker,...probe)).action,"retry");
+  }
+  const run=pair("check","python /tmp/EQX_CHECK_abcd.py","checks passed");
+  assert.equal(decideReview(event(...edit,...passed,marker,...run)).action,"done");
+  assert.notEqual(decideReview(event(...edit,...passed,marker,...run,...edit)).action,"done");
+  const repeat={role:"custom",customType:"equaxis-verification-retry"};
+  assert.equal(decideReview(event(...edit,...passed,marker,repeat)).action,"unverified");
+});
+
+test("no escalation for opt-outs, aborts, no change, queued inputs or active continuations",()=>{
+  const e=event(...edit);
+  for (const v of [event(...passed),{...e,continue:true},{...e,outcome:"aborted"},
+    {...e,context:{...e.context,pendingMessages:[user]}},event({...user,content:"Fix this bug but don't run tests"},...edit)]) {
+    assert.equal(decideReview(v).action,"skip");
+  }
+});
+
+test("repeated history queries pivot, but never block explicit requests, edits or test commands",()=>{
+  const msgs=[user,...pair("a","git log --all","one"),...pair("b","git show HEAD","two"),...pair("c","git blame src/a","three")];
+  const view=projectRepairContext(msgs);
+  assert.ok(skipHistory(view,"bash","cd repo && git log --oneline"));
+  for (const cmd of ["git diff","git log && pytest tests","git log && git restore x","git show HEAD > x"]) {
+    assert.equal(skipHistory(view,"bash",cmd),false);
+  }
+  assert.equal(skipHistory(projectRepairContext([{...user,content:"Fix this bug and check git log"},...msgs.slice(1)]),"bash","git log"),false);
+});
+
+test("malformed reviewer replies do not count as approval",()=>{
+  assert.equal(parseJudgement("looks fine","critic"),null);
+  assert.equal(parseJudgement('{"verdict":"pass","finding":"ok"}',"critic").verdict,"pass");
+  assert.equal(parseJudgement('{"case":"something"}',"challenge"),null);
+});
+
+test("classify write-and-run probes from the executed command, not test file text", () => {
+  const write = "cd repo && cat > /tmp/EQX_CHECK_abcd.py <<'EOF'\nassert True\nEOF";
+  const execute = "python -m pytest /tmp/EQX_CHECK_abcd.py -q";
+  const rc = '; rc=$?; echo "exit code: $rc"; exit $rc';
+  const assess = (command, error = false) => decideReview(event(...edit,...passed,marker,
+    ...pair("probe",command,"1 passed",error))).action;
+  assert.equal(assess(write + "\n" + execute + rc),"done");
+  assert.equal(assess(execute+rc),"done");
+  assert.equal(assess(write + "\n" + execute + rc,true),"retry");
+  assert.equal(assess(write),"retry");
+  assert.equal(assess(write + "\npython -m pytest other.py"),"retry");
+  assert.equal(assess(write + "\n" + execute + " || true"),"retry");
+  assert.equal(assess("python /tmp/other.py # EQX_CHECK_abcd"),"retry");
+});
+
+test("the adversarial agent cannot anchor on the patch, the author's summary or post-edit output",()=>{
+  const e = event(...pair("read","cat src/lib.py","existing sibling"), ...edit,
+    ...pair("post","cat src/lib.py","proposed answer"),...passed);
+  const data = JSON.stringify(challengePacket(decideReview(e).run));
+  assert.match(data,/existing sibling/);
+  assert.doesNotMatch(data,/proposed answer|All resolved|return 2|19 passed/);
+});
+
+test("changing a TODO comment does not resolve the questionable return value",()=>{
+  const before = pair("initial","git diff","diff --git a/src/lib.py b/src/lib.py\n+# TODO: provisional\n+return x + y");
+  const solve = patch => completionIssues(decideReview(event(...edit,...before,
+    ...pair("rewrite",{path:"src/lib.py",oldText:"TODO",newText:"explanation"},"ok"),
+    ...diff(patch),...passed)).run);
+  assert.match(solve("+# explanation\n+return x + y").join(" "),/unchanged/);
+  assert.deepEqual(solve("+# explanation\n+return combine(x, y)"),[]);
+});
+
+test("bound display-only history pipelines while preserving other pipelines", () => {
+  const view = {historyCount:5};
+  for (const cmd of ["git log --oneline | head -10","git show HEAD | cat", "cd repo && git log --all | tail -n 3"]) {
+    assert.equal(skipHistory(view,"bash",cmd),true);
+  }
+  for (const cmd of ["git log | tee out","git log | head -2 && pytest", "git log | custom-filter", "git show --output=patch"]) {
+    assert.equal(skipHistory(view,"bash",cmd),false);
+  }
+});

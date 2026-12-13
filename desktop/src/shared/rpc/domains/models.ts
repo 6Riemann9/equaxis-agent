@@ -1,11 +1,14 @@
 import type {
   EvalBenchSnapshotResult,
+  TaskBenchRequest,
+  TaskBenchSnapshot,
   ModelConnectionTestInput,
   ModelConnectionTestResult,
   ModelDescriptor,
   ModelProviderUpsertInput,
   ModelsConfigSnapshot,
-  ModelSlotId,
+  ModelSlotUpdateInput,
+  ModelAssignment,
   MultiModelCompareInput,
   MultiModelCompareResult
 } from "../../protocol.js";
@@ -19,6 +22,7 @@ export const MODELS_RPC_METHODS = [
   "modelsSlotUpdate",
   "modelsProviderTest",
   "modelsCompare",
+  "taskBench",
   "evalBenchSnapshot"
 ] as const;
 
@@ -47,12 +51,9 @@ export interface ModelsRpcSchema {
     result: ModelsConfigSnapshot;
   };
   modelsSlotUpdate: {
-    params: {
+    params: ModelSlotUpdateInput & {
       cwd: string;
-      slotId: ModelSlotId;
-      provider?: string;
-      model?: string;
-      clear?: boolean;
+      preset?: ModelAssignment[];
     };
     result: ModelsConfigSnapshot;
   };
@@ -68,4 +69,5 @@ export interface ModelsRpcSchema {
     params?: { cwd?: string; runLive?: boolean };
     result: EvalBenchSnapshotResult;
   };
+  taskBench: { params: TaskBenchRequest; result: TaskBenchSnapshot | null };
 }

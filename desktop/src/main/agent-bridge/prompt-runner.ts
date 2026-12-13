@@ -1,5 +1,5 @@
 import path from "node:path";
-import { isLocalModelProvider, resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
+import { resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
 import { isSameFsPath } from "../../shared/path-utils.js";
 import type {
   AgentStreamEvent,
@@ -19,7 +19,7 @@ import type { NativeClient } from "../native-client.js";
 import { validatePermissionModeChange } from "../permission-modes.js";
 import { collectAllowedVaultProviders, readDefaultMainModel } from "../project-model-guard.js";
 import { resolvePiAgentDir } from "../settings/shared.js";
-import { readUserProviderBaseUrls } from "./catalog-helpers.js";
+import { assertOfflineModels } from "../model-endpoints.js";
 import {
   buildRuntimeSnapshotForCwd,
   validateExecutionEnv,
@@ -181,18 +181,12 @@ export async function agentSendOperation(
   });
   const networkPolicy = resolveNetworkProfilePolicy(desktopSettings.system.networkProfile);
   if (!networkPolicy.allowCloudModels) {
-    const targetProvider =
-      params.model?.provider ??
-      prevSessionModel?.provider ??
-      readDefaultMainModel(params.cwd, ctx.piAgentHomeDir)?.provider;
-    if (targetProvider) {
-      const baseUrl = readUserProviderBaseUrls(ctx.piAgentHomeDir).get(targetProvider);
-      if (!isLocalModelProvider({ provider: targetProvider, baseUrl })) {
-        throw new Error(
-          `[ERR_OFFLINE_PROFILE] Remote model provider "${targetProvider}" is blocked while system.networkProfile is 'offline'`
-        );
-      }
-    }
+    const target = params.model ?? prevSessionModel;
+    const main = target ? null : readDefaultMainModel(params.cwd, ctx.piAgentHomeDir);
+    assertOfflineModels([{
+      provider: target?.provider ?? main?.provider ?? "",
+      model: target?.modelId ?? main?.id ?? ""
+    }], ctx.piAgentHomeDir);
   }
 
   const modeCheck = await ctx.setPermissionMode({
@@ -215,6 +209,16 @@ export async function agentSendOperation(
   }
 
   const prevSessionThinking = ctx.sessionThinkingLevels.get(params.sessionId);
+  const restoreSelection = () => {
+    if (ctx.sessionModels.get(params.sessionId) === params.model) {
+      if (prevSessionModel) ctx.sessionModels.set(params.sessionId, prevSessionModel);
+      else ctx.sessionModels.delete(params.sessionId);
+    }
+    if (params.thinkingLevel && ctx.sessionThinkingLevels.get(params.sessionId) === params.thinkingLevel) {
+      if (prevSessionThinking) ctx.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
+      else ctx.sessionThinkingLevels.delete(params.sessionId);
+    }
+  };
   if (params.model?.provider && params.model?.modelId) {
     ctx.sessionModels.set(params.sessionId, params.model);
   }
@@ -278,7 +282,6 @@ export async function agentSendOperation(
   }
 
   let reusedRuntime = prevRuntime !== null && runtime === prevRuntime;
-  let skipLiveSetModel = false;
   if (
     params.model?.provider &&
     runtime.injectedVaultProviders &&
@@ -291,118 +294,112 @@ export async function agentSendOperation(
         runtime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
         reusedRuntime = false;
       } else {
-        skipLiveSetModel = true;
         if (!runtime.pendingRestart) {
           runtime.pendingRestart = true;
           ctx.emit({
             sessionId: params.sessionId,
             type: "system_notice",
             level: "info",
-            message: `Switched to vault-encrypted provider "${params.model.provider}" while turn is running; runtime will restart with updated credentials after the turn completes.`
+            message: `Requested vault-encrypted provider "${params.model.provider}" while turn is running; runtime will restart with updated credentials after the turn completes.`
           });
         }
+        restoreSelection();
+        throw new Error("Model credentials changed during a running turn. Retry after the turn finishes.");
       }
     }
   }
 
-  if (!skipLiveSetModel && params.model?.provider && params.model?.modelId) {
-    const targetLabel = `${params.model.provider}/${params.model.modelId}`;
-    const needModelSync =
-      (reusedRuntime && runtime.currentModelLabel !== targetLabel) ||
-      (prevRuntime === null &&
-        runtime.currentModelLabel !== undefined &&
-        runtime.currentModelLabel !== targetLabel);
-    if (needModelSync) {
-      if (!runtime.backend.setModel) {
-        if (prevSessionModel) {
-          ctx.sessionModels.set(params.sessionId, prevSessionModel);
-        } else {
-          ctx.sessionModels.delete(params.sessionId);
-        }
-        const retained = runtime.currentModelLabel ?? "current model";
-        ctx.emit({
-          sessionId: params.sessionId,
-          type: "system_notice",
-          level: "warn",
-          message: `Backend (${runtime.backend.kind}) does not support live model switch to "${targetLabel}"; keeping ${retained}.`
-        });
-      } else {
-        try {
-          await runtime.backend.setModel(params.model.provider, params.model.modelId);
-          runtime.currentModelLabel = targetLabel;
-        } catch (err) {
-          if (prevSessionModel) {
-            ctx.sessionModels.set(params.sessionId, prevSessionModel);
-          } else {
-            ctx.sessionModels.delete(params.sessionId);
-          }
-          const reason = err instanceof Error ? err.message : String(err);
-          const retained = runtime.currentModelLabel ?? "current model";
-          ctx.emit({
-            sessionId: params.sessionId,
-            type: "system_notice",
-            level: "warn",
-            message: `Failed to switch model to "${targetLabel}" (${reason}); keeping ${retained}.`
-          });
-        }
-      }
-    }
-  }
-  if (
-    params.thinkingLevel &&
-    ((reusedRuntime && runtime.thinkingLevel !== params.thinkingLevel) ||
-      (prevRuntime === null &&
-        runtime.thinkingLevel !== undefined &&
-        runtime.thinkingLevel !== params.thinkingLevel))
-  ) {
-    if (!runtime.backend.setThinkingLevel) {
-      if (prevSessionThinking !== undefined) {
-        ctx.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
-      } else {
-        ctx.sessionThinkingLevels.delete(params.sessionId);
-      }
-      const retained = runtime.thinkingLevel ?? "current thinking level";
-      ctx.emit({
-        sessionId: params.sessionId,
-        type: "system_notice",
-        level: "warn",
-        message: `Backend (${runtime.backend.kind}) does not support live thinking level switch to "${params.thinkingLevel}"; keeping ${retained}.`
-      });
-    } else {
-      try {
-        const prevRuntimeThinking = runtime.thinkingLevel;
-        const applied = await runtime.backend.setThinkingLevel(params.thinkingLevel);
-        const actual =
-          (typeof applied === "string" && applied.trim()) ||
-          (runtime.thinkingLevel !== prevRuntimeThinking ? runtime.thinkingLevel : undefined) ||
-          params.thinkingLevel;
-        runtime.thinkingLevel = actual;
-        ctx.sessionThinkingLevels.set(params.sessionId, actual);
-      } catch (err) {
-        if (prevSessionThinking !== undefined) {
-          ctx.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
-        } else {
-          ctx.sessionThinkingLevels.delete(params.sessionId);
-        }
-        const reason = err instanceof Error ? err.message : String(err);
-        const retained = runtime.thinkingLevel ?? "current thinking level";
-        ctx.emit({
-          sessionId: params.sessionId,
-          type: "system_notice",
-          level: "warn",
-          message: `Failed to set thinking level to "${params.thinkingLevel}" (${reason}); keeping ${retained}.`
-        });
-      }
-    }
-  }
-
-  // 在 composeAgentPromptMessage 异步拼装上下文前持有准备期租约，防止空闲扫表或并发配置变更在发包前误杀 runtime
+  // 提前在 live setModel / setThinkingLevel 与 composeAgentPromptMessage 前持有准备期租约，防止并发空闲清理或配置刷新误杀运行态
   runtime.preparingPrompts += 1;
   runtime.lastActiveAtMs = coordinatorCtx.nowMs();
   let preparingTarget: ManagedSessionRuntime | null = runtime;
   let activeRuntime = runtime;
   let inFlightIncremented = false;
   try {
+    if (params.model?.provider && params.model?.modelId) {
+      const targetLabel = `${params.model.provider}/${params.model.modelId}`;
+      const needModelSync =
+        (reusedRuntime && runtime.currentModelLabel !== targetLabel) ||
+        (prevRuntime === null &&
+          runtime.currentModelLabel !== undefined &&
+          runtime.currentModelLabel !== targetLabel);
+      if (needModelSync) {
+        if (!runtime.backend.setModel) {
+          restoreSelection();
+          const retained = runtime.currentModelLabel ?? "current model";
+          ctx.emit({
+            sessionId: params.sessionId,
+            type: "system_notice",
+            level: "warn",
+            message: `Backend (${runtime.backend.kind}) does not support live model switch to "${targetLabel}"; keeping ${retained}.`
+          });
+          throw new Error("Model switch unavailable. Message was not sent.");
+        } else {
+          try {
+            await runtime.backend.setModel(params.model.provider, params.model.modelId);
+            runtime.currentModelLabel = targetLabel;
+          } catch (err) {
+            restoreSelection();
+            const reason = err instanceof Error ? err.message : String(err);
+            const retained = runtime.currentModelLabel ?? "current model";
+            ctx.emit({
+              sessionId: params.sessionId,
+              type: "system_notice",
+              level: "warn",
+              message: `Failed to switch model to "${targetLabel}" (${reason}); keeping ${retained}.`
+            });
+            throw new Error("Model switch failed. Message was not sent.");
+          }
+        }
+      }
+    }
+    if (
+      params.thinkingLevel &&
+      ((reusedRuntime && runtime.thinkingLevel !== params.thinkingLevel) ||
+        (prevRuntime === null &&
+          runtime.thinkingLevel !== undefined &&
+          runtime.thinkingLevel !== params.thinkingLevel))
+    ) {
+      if (!runtime.backend.setThinkingLevel) {
+        if (prevSessionThinking !== undefined) {
+          ctx.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
+        } else {
+          ctx.sessionThinkingLevels.delete(params.sessionId);
+        }
+        const retained = runtime.thinkingLevel ?? "current thinking level";
+        ctx.emit({
+          sessionId: params.sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `Backend (${runtime.backend.kind}) does not support live thinking level switch to "${params.thinkingLevel}"; keeping ${retained}.`
+        });
+      } else {
+        try {
+          const prevRuntimeThinking = runtime.thinkingLevel;
+          const applied = await runtime.backend.setThinkingLevel(params.thinkingLevel);
+          const actual =
+            (typeof applied === "string" && applied.trim()) ||
+            (runtime.thinkingLevel !== prevRuntimeThinking ? runtime.thinkingLevel : undefined) ||
+            params.thinkingLevel;
+          runtime.thinkingLevel = actual;
+          ctx.sessionThinkingLevels.set(params.sessionId, actual);
+        } catch (err) {
+          if (prevSessionThinking !== undefined) {
+            ctx.sessionThinkingLevels.set(params.sessionId, prevSessionThinking);
+          } else {
+            ctx.sessionThinkingLevels.delete(params.sessionId);
+          }
+          const reason = err instanceof Error ? err.message : String(err);
+          const retained = runtime.thinkingLevel ?? "current thinking level";
+          ctx.emit({
+            sessionId: params.sessionId,
+            type: "system_notice",
+            level: "warn",
+            message: `Failed to set thinking level to "${params.thinkingLevel}" (${reason}); keeping ${retained}.`
+          });
+        }
+      }
+    }
     if (runtime.lastInjectedPreferencesBlock === undefined) {
       const hydratedPref = extractLatestInjectedPreferencesBlock(
         params.sessionFile ?? runtime.sessionFile

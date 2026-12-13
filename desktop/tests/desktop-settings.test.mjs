@@ -84,6 +84,28 @@ test("readDesktopSettings and updateDesktopSettings validate fields and persist 
   assert.equal(withZen.code.defaultPermissionMode, "zen");
 });
 
+test("Appearance persists local font families independently and rejects malformed CSS names", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-fonts-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "settings.json");
+  const fonts = { interfaceFont: "local:MiSans", responseFont: "local:Source Han Serif SC" };
+  updateDesktopSettings({ appearance: fonts }, file);
+  const saved = readDesktopSettings(file).appearance;
+  assert.equal(saved.interfaceFont, fonts.interfaceFont);
+  assert.equal(saved.responseFont, fonts.responseFont);
+  for (const invalid of ["local:", "Bogus", "local:  ", "local:@SimSun", "local:bad\nname",
+    'local:foo", "bar', "local:url; color: red", "local:" + "x".repeat(121), null, 42]) {
+    const after = updateDesktopSettings({ appearance: { interfaceFont: invalid, responseFont: invalid } }, file);
+    assert.equal(after.appearance.interfaceFont, fonts.interfaceFont);
+    assert.equal(after.appearance.responseFont, fonts.responseFont);
+  }
+  for (const preset of ["serif", "system", "mono", "sans"]) {
+    updateDesktopSettings({ appearance: { interfaceFont: preset, responseFont: preset } }, file);
+    assert.equal(readDesktopSettings(file).appearance.interfaceFont, preset);
+    assert.equal(readDesktopSettings(file).appearance.responseFont, preset);
+  }
+});
+
 test("getPrivacyOverview strips credentials from endpoint URL and never exposes API keys", async (t) => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-privacy-"));
   t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
@@ -108,7 +130,7 @@ test("getPrivacyOverview strips credentials from endpoint URL and never exposes 
   const overview = await getPrivacyOverview(tempDir, services, {
     repoRoot,
     globalConfigPath: globalCfg,
-    env: { OPENAI_BASE_URL: "http://user:pass@127.0.0.1:3425/v1" }
+    env: { EQUAXIS_HOME: tempDir, OPENAI_BASE_URL: "http://user:pass@127.0.0.1:3425/v1" }
   });
 
   assert.equal(overview.defaultProvider, "openai");
@@ -593,7 +615,12 @@ rl.on("line", (line) => {
   }
 
   const priv = await runtime.invokeRpc("privacyOverview", { cwd: tempDir });
-  assert.ok(typeof priv.defaultProvider === "string" && priv.defaultProvider.length > 0);
+  // 隔离目录尚未选定服务商，隐私页不能凭空显示默认端点。
+  assert.equal(priv.defaultProvider, "");
+  const activeModel = { provider: "magpie", id: "auto/deepseek-v4.1-flash" };
+  const active = await runtime.invokeRpc("privacyOverview", { cwd: tempDir, activeModel });
+  assert.equal(active.defaultProvider, activeModel.provider);
+  assert.equal(active.modelId, activeModel.id);
 });
 
 test("updateDesktopSettings 支持安全图片 Data URL 头像并拦截 SVG 或超长载荷", (t) => {
@@ -640,7 +667,7 @@ test("getUsageSummary 尊崇隔离 piAgentHomeDir、按 mtime 降序扫描超 12
   );
 
   // 1) 写入 125 个旧 session 文件与 1 个最新 mtime 的 session 文件（测试不因 >120 上限漏扫最新）
-  const baseDate = new Date("2026-12-02T00:00:00.000Z");
+  const baseDate = new Date(2026, 11, 2, 0);
   for (let i = 0; i < 125; i += 1) {
     const f = path.join(sessionsDir, `000-old-${String(i).padStart(3, "0")}.jsonl`);
     fs.writeFileSync(
@@ -658,16 +685,16 @@ test("getUsageSummary 尊崇隔离 piAgentHomeDir、按 mtime 降序扫描超 12
       JSON.stringify({ type: "session", id: "sess-newest-only" }),
       JSON.stringify({
         type: "message",
-        timestamp: "2026-12-03T08:00:00.000Z",
+        timestamp: new Date(2026, 11, 3, 8).toISOString(),
         message: { role: "assistant", usage: { input: 200, output: 50, totalTokens: 250 } }
       })
     ].join("\n") + "\n",
     "utf8"
   );
-  const newestTime = new Date("2026-12-03T09:00:00.000Z");
+  const newestTime = new Date(2026, 11, 3, 9);
   fs.utimesSync(newestFile, newestTime, newestTime);
 
-  // 2) 注入跨天累计 telemetry 事件：Day1 (2026-12-02) 累计 1000/$0.01，Day2 (2026-12-03) 累计 3000/$0.03
+  // 2) 注入按本地时间跨天的累计 telemetry 事件：Day1 (2026-12-02) 累计 1000/$0.01，Day2 (2026-12-03) 累计 3000/$0.03
   const { createRotatingJsonlStore } = await import(
     pathToFileURL(path.join(repoRoot, "packages", "observability", "index.mjs")).href
   );
@@ -676,14 +703,14 @@ test("getUsageSummary 尊崇隔离 piAgentHomeDir、按 mtime 降序扫描超 12
     fileName: "events.jsonl"
   });
   store.append({
-    timestamp: "2026-12-02T22:00:00.000Z",
+    timestamp: new Date(2026, 11, 2, 22).toISOString(),
     source: "reliability",
     event: "turn_end",
     sessionId: "sess-multiday",
     data: { mode: "code", costUsd: 0.01, sessionUsage: { inputTokens: 800, outputTokens: 200, totalTokens: 1000 } }
   });
   store.append({
-    timestamp: "2026-12-03T02:00:00.000Z",
+    timestamp: new Date(2026, 11, 3, 2).toISOString(),
     source: "reliability",
     event: "turn_end",
     sessionId: "sess-multiday",
@@ -694,7 +721,7 @@ test("getUsageSummary 尊崇隔离 piAgentHomeDir、按 mtime 降序扫描超 12
   const summary = await getUsageSummary(wsDir, 7, services, {
     repoRoot,
     piAgentHomeDir: piHome,
-    now: new Date("2026-12-03T12:00:00.000Z")
+    now: new Date(2026, 11, 3, 12)
   });
 
   const day1 = summary.daily.find((d) => d.date === "2026-12-02");

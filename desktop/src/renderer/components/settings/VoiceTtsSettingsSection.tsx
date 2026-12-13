@@ -8,7 +8,8 @@ import {
   type TtsVoiceOption,
   useTtsPlayerSnapshot
 } from "../../lib/tts-player";
-import { normalizeTtsSettings } from "../../lib/tts-text-splitter";
+import { sanitizeUserFacingError } from "../../lib/sanitize-notice";
+import { DEFAULT_CLIENT_TTS_SETTINGS, normalizeTtsSettings } from "../../lib/tts-text-splitter";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import {
   SegmentedControl,
@@ -23,7 +24,7 @@ type CloneMode = "icl" | "xvec";
 const PREVIEW_SPEECH_ID = "settings-tts-preview";
 
 /**
- * 系统设置页「语音播报与本地 TTS」独立分段组件：
+ * 「语音」设置页的朗读与本地 TTS 组件：
  * 管理本机 Qwen3-TTS 流式服务端点、音色列表拉取、ICL/X-Vector 模式、表现力温度与即时试听。
  */
 export const VoiceTtsSettingsSection: React.FC = () => {
@@ -49,6 +50,7 @@ export const VoiceTtsSettingsSection: React.FC = () => {
   const [saveError, setSaveError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const voicesRequest = useRef(0);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tempDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSyncedJsonRef = useRef<string>(JSON.stringify(initialTts));
@@ -79,29 +81,37 @@ export const VoiceTtsSettingsSection: React.FC = () => {
   const loadVoices = useCallback(async (targetEndpoint: string) => {
     const cleanEndpoint = targetEndpoint.trim().replace(/\/+$/, "");
     if (!cleanEndpoint) return;
+    const request = ++voicesRequest.current;
     setLoadingVoices(true);
     setVoicesError(null);
+    setVoicesStatus("idle");
     try {
       const res = await fetchTtsVoices(cleanEndpoint);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || request !== voicesRequest.current) return;
       setVoices(res.voices);
       setVoicesStatus("ok");
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || request !== voicesRequest.current) return;
       setVoicesStatus("error");
-      setVoicesError(err instanceof Error ? err.message : String(err));
+      setVoicesError(sanitizeUserFacingError(err));
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && request === voicesRequest.current) {
         setLoadingVoices(false);
       }
     }
   }, []);
 
   useEffect(() => {
-    if (enabledDraft && endpointDraft) {
-      void loadVoices(endpointDraft);
+    // Never contact a half-typed address. Refresh explicitly or after saving.
+    voicesRequest.current++;
+    setVoices([]);
+    setVoicesError(null);
+    setVoicesStatus("idle");
+    setLoadingVoices(false);
+    if (enabledDraft && endpointDraft === initialTts.endpoint) {
+      void loadVoices(initialTts.endpoint);
     }
-  }, [enabledDraft, endpointDraft, loadVoices]);
+  }, [enabledDraft, endpointDraft, initialTts.endpoint, loadVoices]);
 
   const markSaved = () => {
     setSaved(true);
@@ -166,16 +176,13 @@ export const VoiceTtsSettingsSection: React.FC = () => {
 
   return (
     <SettingSection
+      id="sys-tts"
       title={t("ttsTab.sectionTitle")}
       description={t("ttsTab.sectionDesc")}
       action={
         voicesStatus === "ok" ? (
           <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-primary)]">
             {t("ttsTab.voicesConnected", { count: voices.length })}
-          </span>
-        ) : voicesStatus === "error" && voicesError ? (
-          <span className="max-w-[260px] truncate rounded-md bg-[var(--status-warn-soft)] px-2 py-0.5 text-[11px] text-[var(--status-warn)]">
-            {t("ttsTab.voicesOffline", { error: voicesError })}
           </span>
         ) : null
       }
@@ -215,22 +222,26 @@ export const VoiceTtsSettingsSection: React.FC = () => {
 
       <SettingRow
         title={t("ttsTab.endpointTitle")}
-        description={t("ttsTab.endpointDesc")}
+        description={voicesStatus === "error" && voicesError ? (
+          <span role="status" title={voicesError} className="text-[var(--status-warn)]">
+            {t("ttsTab.voicesOffline")}
+          </span>
+        ) : t("ttsTab.endpointDesc")}
         control={
-          <div className="flex items-center gap-2">
+          <div className="flex max-w-full flex-wrap items-center gap-2">
             <input
               type="text"
               data-testid="tts-endpoint-input"
               aria-label={t("ttsTab.endpointTitle")}
               value={endpointDraft}
               onChange={(e) => setEndpointDraft(e.target.value)}
-              placeholder="http://127.0.0.1:8880"
+              placeholder={DEFAULT_CLIENT_TTS_SETTINGS.endpoint}
               className="h-8 w-[210px] rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
             />
             <button
               type="button"
               data-testid="tts-refresh-voices-btn"
-              disabled={loadingVoices}
+              disabled={loadingVoices || !endpointDraft.trim()}
               aria-label={t("ttsTab.refreshVoicesBtn")}
               onClick={() => void loadVoices(endpointDraft)}
               className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"

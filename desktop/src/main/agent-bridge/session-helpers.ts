@@ -30,6 +30,7 @@ import { readDesktopSettings } from "../desktop-settings.js";
 import type { ProjectRuntimeOverrides } from "../projects-service.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import {
+  encodeSessionDirName,
   ensureDesktopGitInfoExcludeRules,
   resolveEquaxisUserHomeDir,
   resolvePiAgentDir
@@ -78,10 +79,7 @@ export function getPiSessionsRootDir(piAgentHomeDir?: string): string {
   return resolveExistingOrNearestReal(path.join(resolvePiAgentDir(piAgentHomeDir), "sessions"));
 }
 
-export function encodeSessionDirName(cwd: string): string {
-  const resolved = path.resolve(cwd);
-  return `--${resolved.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-}
+export { encodeSessionDirName };
 
 export function getEncodedSessionDirForCwd(cwd: string, piAgentHomeDir?: string): string {
   return path.join(getPiSessionsRootDir(piAgentHomeDir), encodeSessionDirName(cwd));
@@ -568,6 +566,7 @@ export async function sessionsReadOperation(
     inMemorySessions: Map<string, InMemorySessionRecord>;
     authorizedSessionPaths: Set<string>;
     sessionModels: Map<string, { provider: string; modelId: string }>;
+    sessionThinkingLevels?: Map<string, string>;
     getSessionPermissionMode: (
       sessionId: string,
       cwd?: string,
@@ -662,6 +661,15 @@ export async function sessionsReadOperation(
     : rememberedModel
       ? { provider: rememberedModel.provider, id: rememberedModel.modelId }
       : undefined;
+  if (projection.model?.provider && projection.model?.modelId && !ctx.sessionModels.has(id)) {
+    ctx.sessionModels.set(id, {
+      provider: projection.model.provider,
+      modelId: projection.model.modelId
+    });
+  }
+  if (projection.thinkingLevel && ctx.sessionThinkingLevels && !ctx.sessionThinkingLevels.has(id)) {
+    ctx.sessionThinkingLevels.set(id, projection.thinkingLevel);
+  }
 
   const rawSmName = sm.getSessionName();
   const explicitSmName = !isPlaceholderSessionName(rawSmName, id) ? rawSmName!.trim() : "";

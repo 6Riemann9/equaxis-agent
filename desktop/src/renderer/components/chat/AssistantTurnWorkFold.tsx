@@ -54,7 +54,8 @@ export const AssistantTurnWorkFold: React.FC<{
 
   useEffect(() => {
     if (wasActiveRef.current && !group.isActive && group.finalMessage) {
-      setUserOpen(null);
+      // 尊重用户在运行期间手动点开/固定的展开态，仅在未手动操作时回归默认折叠
+      setUserOpen((prev) => (prev === true ? true : null));
       setBulkThinking(null);
     }
     wasActiveRef.current = group.isActive;
@@ -94,11 +95,31 @@ export const AssistantTurnWorkFold: React.FC<{
         : t("chatTools.workCreateMany", { count: workStats.createdFileCount })
     );
   }
+  if (workStats.inspectCount > 0) {
+    actionParts.push(
+      workStats.inspectCount === 1
+        ? t("chatTools.workInspectOne")
+        : t("chatTools.workInspectMany", { count: workStats.inspectCount })
+    );
+  }
   if (workStats.failedCount > 0) {
     actionParts.push(t("chatTools.workFailedCount", { count: workStats.failedCount }));
   }
+  if (workStats.deniedCount) {
+    actionParts.push(t(workStats.deniedCount === 1 ? "chatTools.workDeniedOne" : "chatTools.workDeniedMany",
+      { count: workStats.deniedCount }));
+  }
+  if (workStats.abortedCount) {
+    actionParts.push(t(workStats.abortedCount === 1 ? "chatTools.workStoppedOne" : "chatTools.workStoppedMany",
+      { count: workStats.abortedCount }));
+  }
   const hasDiffStats = workStats.diffAdded > 0 || workStats.diffRemoved > 0;
   const actionSummaryText = actionParts.join(joiner);
+  const activeWorkingLabel = workStats.activeToolName
+    ? t("chatTools.workingStepTool", { step: Math.max(1, group.stepCount), tool: workStats.activeToolName })
+    : group.stepCount > 1
+      ? t("chatTools.workingStep", { step: group.stepCount })
+      : t("chatTools.workingInProgress");
   const summaryTooltip =
     group.toolCount > 0
       ? t("chatTools.workedStepToolSummary", { steps: group.stepCount, tools: group.toolCount })
@@ -116,14 +137,23 @@ export const AssistantTurnWorkFold: React.FC<{
           title={summaryTooltip}
           onClick={() => setUserOpen(!expanded)}
           className={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2 py-1 text-left text-[12px] text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-secondary)] focus-visible:border-[var(--accent-primary)]/70 ${
-            expanded ? "border-[var(--border-subtle)] bg-[var(--bg-surface)]/45" : "border-transparent"
+            workStats.failedCount > 0
+              ? "border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)]/35"
+              : expanded
+                ? "border-[var(--border-subtle)] bg-[var(--bg-surface)]/45"
+                : "border-transparent"
           }`}
         >
-          {group.isActive && (
-            <span className="animate-equaxis-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-ok)]" />
-          )}
           {group.isActive ? (
-            <span>{t("chatTools.workingInProgress")}</span>
+            <span className="animate-equaxis-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-ok)]" />
+          ) : workStats.failedCount || workStats.deniedCount || workStats.abortedCount ? (
+            <span
+              aria-hidden="true"
+              className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-warn)]"
+            />
+          ) : null}
+          {group.isActive ? (
+            <span>{activeWorkingLabel}</span>
           ) : (
             <>
               {actionSummaryText && <span>{actionSummaryText}</span>}

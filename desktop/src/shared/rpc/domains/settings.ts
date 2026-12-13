@@ -1,4 +1,5 @@
 import type {
+  CrossProjectChange, CrossProjectOverview,
   DesktopSettings,
   DesktopSettingsPatch,
   ExtensionsListData,
@@ -27,6 +28,7 @@ import type {
 export const SETTINGS_RPC_METHODS = [
   "settingsGet",
   "settingsUpdate",
+  "crossProjectMemoryGet", "crossProjectMemoryUpdate", "crossProjectMemoryForget",
   "privacyOverview",
   "usageSummary",
   "storageStats",
@@ -57,12 +59,15 @@ export interface SettingsRpcSchema {
     params: { patch: DesktopSettingsPatch };
     result: DesktopSettings;
   };
+  crossProjectMemoryGet: { params: void; result: CrossProjectOverview };
+  crossProjectMemoryUpdate: { params: CrossProjectChange; result: CrossProjectOverview };
+  crossProjectMemoryForget: { params: {id:string}; result: CrossProjectOverview };
   privacyOverview: {
-    params: { cwd: string };
+    params: { cwd: string; activeModel?: { provider: string; id: string } };
     result: PrivacyOverviewData;
   };
   usageSummary: {
-    params: { cwd: string; days?: 7 | 30 | 90 };
+    params: { cwd: string; days?: 7 | 30 | 90; scope?: "project" | "all" };
     result: UsageSummaryData;
   };
   storageStats: {

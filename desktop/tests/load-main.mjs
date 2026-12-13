@@ -42,6 +42,8 @@ export async function loadMainModule(name) {
       fs.mkdirSync(cacheDir, { recursive: true });
       const entries = [
         "paths.ts",
+        "mascot-bounds.ts",
+        "mascot-speech.ts",
         "permission-modes.ts",
         "native-client.ts",
         "preview-manager.ts",
@@ -51,12 +53,22 @@ export async function loadMainModule(name) {
         "notifications-service.ts",
         "browser-manager.ts",
         "model-config-service.ts",
+        "provider-request-policy.ts",
+        "model-endpoints.ts",
+        "task-bench.ts",
+        "task-bench-runner.ts",
+        "agent-bridge/catalog-helpers.ts",
+        "pi-rpc/structured-approval-staging.ts",
+        "model-config-batch.ts",
         "project-model-guard.ts",
         "projects-service.ts",
         "agent-bridge.ts",
         "desktop-runtime.ts",
+        "pa-fleet-manager.ts",
+        "desktop-runtime/pending-queues.ts",
         "bridge-server.ts",
         "security-hardening.ts",
+        "dev-ui-inspector.ts",
         "workspace-trust-service.ts",
         "updater-signature.ts",
         "updater-installer.ts",
@@ -90,7 +102,7 @@ export async function loadSharedModule(name) {
   if (!sharedBuildPromise) {
     sharedBuildPromise = (async () => {
       fs.mkdirSync(sharedOutDir, { recursive: true });
-      const entries = ["shortcuts.ts"].map((file) =>
+      const entries = ["shortcuts.ts", "network-profile.ts", "mascot.ts"].map((file) =>
         path.join(desktopRoot, "src", "shared", file)
       );
       await build({

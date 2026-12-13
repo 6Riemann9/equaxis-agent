@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Loader2, Lock, Puzzle, Search } from "lucide-react";
+import { ChevronRight, Loader2, Lock, Puzzle, Search } from "lucide-react";
 import type { ExtensionPluginItem, ExtensionsListData } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
 import { useT } from "../../../lib/i18n";
@@ -92,7 +92,7 @@ export const PluginsTab: React.FC = () => {
   };
 
   return (
-    <div className="space-y-5">
+    <div id="plugins-ext" className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="relative min-w-[200px] flex-1">
           <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-[var(--text-muted)]" />
@@ -210,7 +210,20 @@ export const PluginsTab: React.FC = () => {
         )}
       </div>
 
-      <MarketplacePanel />
+      <details
+        data-testid="plugins-marketplace-toggle"
+        className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/50"
+      >
+        <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-2.5 text-left text-[12.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)] [&::-webkit-details-marker]:hidden">
+          <span className="inline-flex items-center gap-2">
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)] transition-transform group-open:rotate-90" />
+            <span>{t("sx.plugins.marketplaceToggle")}</span>
+          </span>
+        </summary>
+        <div className="border-t border-[var(--border-subtle)] p-3">
+          <MarketplacePanel />
+        </div>
+      </details>
     </div>
   );
 };

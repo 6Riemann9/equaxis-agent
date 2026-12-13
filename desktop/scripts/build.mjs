@@ -20,7 +20,8 @@ const MAIN_ENTRY_SPECS = [
     out: ["dist", "main", "session-index-worker.mjs"],
     format: "esm"
   },
-  { entry: ["src", "preload", "index.ts"], out: ["dist", "preload", "index.cjs"], format: "cjs" }
+  { entry: ["src", "preload", "index.ts"], out: ["dist", "preload", "index.cjs"], format: "cjs" },
+  { entry: ["src", "preload", "mascot.ts"], out: ["dist", "preload", "mascot.cjs"], format: "cjs" }
 ];
 
 /**

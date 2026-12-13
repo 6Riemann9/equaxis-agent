@@ -228,6 +228,12 @@ docker compose -f deploy/docker-compose.yml up -d --build   # 或通过非 root 
 | `npm run test:protocols` | MCP / ACP / LSP / DAP 协议适配器验证套件 |
 | `npm run smoke:desktop` | Desktop Bridge 与 `equaxis-native` 端到端冒烟验证及子孙进程零泄漏断言 |
 | `npm --prefix desktop run test:e2e` | Playwright 真实 Electron 7 大稳定性恢复测试（`desktop/tests/e2e/electron-resilience-m5.spec.ts`） |
+| `npm --prefix desktop run test:magpie` | 先构建桌面端，再手动运行。通过本机 Magpie 发起一次随机码校验和一次短对话，服务商可能计费。 |
+| `npm --prefix desktop run test:magpie -- --queue` | 使用支持工具调用的 Magpie 模型，在临时项目拒绝写入、调整两条消息的顺序并重载窗口。手动恢复队列后核对会话日志中的两次回复。会产生真实请求，服务商可能计费。 |
+| `npm --prefix desktop run test:magpie:restart` | 把 `EQUAXIS_LIVE_MODEL` 设为第二个 Magpie 模型。通过 CLI 和无窗口桌面端发起真实请求，重启桥接服务和浏览器后确认队列保持暂停，切换模型并手动恢复，核对只发送一次。服务商可能计费。 |
+| `npm --prefix desktop run test:magpie:skills` | 构建桌面端后，在无窗口浏览器中用本地 Magpie 默认模型分别调用用户、项目、兼容目录的技能，检查同名命令、草稿、重载后的气泡及文件引用。三次请求可能计费。 |
+
+真实测试使用 `~/.equaxis/agent/models.json` 里指向本机的 Magpie 服务与 `settings.json` 中的默认模型。在 PowerShell 中可先设 `$env:EQUAXIS_LIVE_MODEL = 'auto/glm-5.3-flash'`，换成配置中与默认值不同的模型 ID，验证新对话首条消息的路由。脚本创建临时工作区，核对会话文件记录的模型及用量卡片显示的 token 数。常规测试不会触发这些请求。
 
 </details>
 
@@ -235,6 +241,8 @@ docker compose -f deploy/docker-compose.yml up -d --build   # 或通过非 root 
 
 <a id="documentation-map"></a>
 ## 文档导航
+
+近期规划见 [M24–M29 产品路线图](docs/ROADMAP_M24_M29.md)。模型分工、双盲检查和用量统计见 [独立审查指南](docs/REPAIR_REVIEW.md)。
 
 | 分类 | 文档链接 |
 |---|---|

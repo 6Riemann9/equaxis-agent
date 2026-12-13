@@ -43,6 +43,23 @@ export function sessionCost(ctx) {
 }
 
 /**
+ * 计算扣除 `/equaxis-budget reset` 基线偏移后的有效会话成本（USD）。
+ */
+export function effectiveSessionCost(ctx, state) {
+  const baseline = Number(state?.costBaselineUsd ?? 0) || 0;
+  return Math.max(0, sessionCost(ctx) - baseline);
+}
+
+/**
+ * 解析当前生效的会话费用上限（优先会话级 `/equaxis-budget set <usd>` 覆盖）。
+ */
+export function effectiveCostLimit(config, state) {
+  const override = Number(state?.costLimitOverrideUsd ?? 0);
+  if (Number.isFinite(override) && override > 0) return override;
+  return Number(config?.costBrake?.maxSessionCostUsd ?? 0);
+}
+
+/**
  * 检查单轮工具调用上限与高风险调用上限，并更新单轮计数器。
  * 传入 `{ deferHighRiskCount: true }` 时不在审批前扣减高风险额度，留待真正执行前通过 `commitHighRiskToolCall` 记账。
  */
@@ -69,10 +86,11 @@ export function commitHighRiskToolCall(state, classification) {
  */
 export function checkCostBrakeBeforeCall({ state, config, ctx, classification, effectiveMode }) {
   const activeMode = effectiveMode ?? state.mode;
-  if (activeMode === "enforce" && !state.costBrakeTriggered && config.costBrake?.enabled) {
+  const limit = effectiveCostLimit(config, state);
+  if (activeMode === "enforce" && !state.costBrakeTriggered && config.costBrake?.enabled && limit > 0) {
     try {
-      const spent = sessionCost(ctx);
-      if (spent >= Number(config.costBrake.maxSessionCostUsd ?? 0)) {
+      const spent = effectiveSessionCost(ctx, state);
+      if (spent >= limit) {
         state.costBrakeTriggered = true;
       }
     } catch (err) {
@@ -85,7 +103,7 @@ export function checkCostBrakeBeforeCall({ state, config, ctx, classification, e
     return {
       blocked: true,
       traceReason: "session cost budget exhausted",
-      reason: `Reliability Harness: session cost budget reached (${config.costBrake?.maxSessionCostUsd} USD); run /equaxis-budget reset to resume`
+      reason: `Reliability Harness: session cost budget reached (${limit} USD); run /equaxis-budget reset to resume`
     };
   }
   return { blocked: false, traceReason: null, reason: null };
@@ -98,8 +116,8 @@ export function applyCostBrakeAtTurnEnd({ state, config, ctx, trace, effectiveMo
   const activeMode = effectiveMode ?? state.mode;
   const brake = config.costBrake;
   if (!brake?.enabled || activeMode === "off") return { warned: false, triggered: false, costUsd: 0 };
-  const cost = sessionCost(ctx);
-  const limit = brake.maxSessionCostUsd;
+  const cost = effectiveSessionCost(ctx, state);
+  const limit = effectiveCostLimit(config, state);
   if (state.costBrakeTriggered) return { warned: state.costWarned, triggered: true, costUsd: cost };
 
   let warned = false;
@@ -128,18 +146,105 @@ export function applyCostBrakeAtTurnEnd({ state, config, ctx, trace, effectiveMo
 
 export function handleBudgetCommand({ args, ctx, state, config, saveState, trace }) {
   const brake = config.costBrake;
-  const cost = sessionCost(ctx);
-  const action = String(args ?? "").trim().toLowerCase();
+  const rawCost = sessionCost(ctx);
+  const effectiveCost = effectiveSessionCost(ctx, state);
+  const limit = effectiveCostLimit(config, state);
+  const rawAction = String(args ?? "").trim();
+  const action = rawAction.toLowerCase();
   if (action === "reset") {
+    state.costBaselineUsd = rawCost;
     state.costBrakeTriggered = false;
     state.costWarned = false;
+    state.costWarnedThresholds = [];
+    state.costBrakeNoticeSent = false;
     saveState();
-    trace(ctx, "cost_brake_reset", { costUsd: Number(cost.toFixed(4)), limitUsd: brake?.maxSessionCostUsd });
-    ctx.ui.notify(`Cost brake reset. Session cost ${cost.toFixed(4)} USD.`, "info");
+    trace(ctx, "cost_brake_reset", {
+      costUsd: Number(rawCost.toFixed(4)),
+      baselineUsd: Number(rawCost.toFixed(4)),
+      limitUsd: limit
+    });
+    ctx.ui.notify(`Cost brake reset (baseline ${rawCost.toFixed(4)} USD; new budget window ${limit} USD).`, "info");
     return;
   }
+  const setMatch = rawAction.match(/^set\s+(\d+(?:\.\d+)?)$/i);
+  if (setMatch) {
+    const nextLimit = Number(setMatch[1]);
+    if (Number.isFinite(nextLimit) && nextLimit > 0) {
+      state.costLimitOverrideUsd = nextLimit;
+      if (effectiveCost < nextLimit) {
+        state.costBrakeTriggered = false;
+        state.costBrakeNoticeSent = false;
+      }
+      saveState();
+      trace(ctx, "cost_brake_limit_updated", { costUsd: Number(effectiveCost.toFixed(4)), limitUsd: nextLimit });
+      ctx.ui.notify(`Session cost limit updated to ${nextLimit} USD (window spend ${effectiveCost.toFixed(4)} USD).`, "info");
+      return;
+    }
+  }
   ctx.ui.notify(
-    `Session cost: ${cost.toFixed(4)} USD${brake?.enabled ? ` of ${brake.maxSessionCostUsd} USD budget` : " (brake disabled)"}${state.costBrakeTriggered ? "; brake ACTIVE" : ""}`,
+    `Session cost: ${effectiveCost.toFixed(4)} USD${state.costBaselineUsd > 0 ? ` (total ${rawCost.toFixed(4)} USD)` : ""}${brake?.enabled ? ` of ${limit} USD budget` : " (brake disabled)"}${state.costBrakeTriggered ? "; brake ACTIVE" : ""}`,
     "info"
   );
+}
+
+export function evaluateBudgetWatermark({ state, config, ctx, costUsd = effectiveSessionCost(ctx, state) }) {
+  const brake = config.costBrake;
+  const limit = effectiveCostLimit(config, state);
+  if (!brake?.enabled || state.mode === "off" || !Number.isFinite(costUsd) || !(limit > 0)) return null;
+  const ratio = costUsd / limit;
+  const thresholds = brake.warnThresholds ?? [brake.warnAtFraction ?? 0.8];
+  const seen = state.costWarnedThresholds ??= state.costWarned ? [0.8] : [];
+  const crossed = thresholds.filter(x => x <= ratio && !seen.includes(x));
+  if (!crossed.length && (ratio < 1 || state.costBrakeNoticeSent)) return null;
+  seen.push(...crossed);
+  if (ratio >= 1) {
+    if (state.costBrakeNoticeSent) return null;
+    state.costBrakeNoticeSent = true;
+    state.costBrakeTriggered = true;
+  }
+  const percent = ratio >= 1 ? 100 : Math.round(Math.max(...crossed) * 100);
+  return "[equaxis:budget] " + percent + "% reached (" + costUsd.toFixed(4) + "/" + limit +
+    " USD). " + (percent === 100 ? "Budget exhausted. Stop high-risk work." : "Prioritize remaining work.");
+}
+
+export function mergeBudgetMessage(plan, notice) {
+  if (!notice) return plan;
+  return plan ? { ...plan, content: plan.content + "\n" + notice } :
+    { customType: "equaxis-budget", display: false, content: notice };
+}
+
+/**
+ * @param {{ event: any; config: any; state: any; ctx: any; execDurationMs?: number | null; result?: any; aborted?: boolean; blocked?: boolean; loopGuidance?: string | null }} params
+ */
+export function annotateToolTiming({ event, config, state, ctx, execDurationMs, result, aborted, blocked, loopGuidance = null }) {
+  if (aborted || blocked) return result;
+  const notes = [];
+  const isErr = Boolean(result?.isError ?? event?.isError);
+  const timedOut = Boolean(event?.details?.timedOut || event?.details?.equaxisExecution?.timedOut);
+  if (!isErr) {
+    const notice = evaluateBudgetWatermark({ state, config, ctx });
+    if (notice) notes.push(notice);
+  }
+  const slow = config.costBrake?.slowToolThresholdMs;
+  if (
+    (!isErr || timedOut) &&
+    slow > 0 &&
+    execDurationMs >= slow &&
+    !["ask_user", "swarm_wait", "subagent_wait"].includes(event.toolName)
+  ) {
+    notes.push(
+      "[equaxis:timing] tool=" +
+        event.toolName +
+        " took " +
+        (execDurationMs / 1000).toFixed(1) +
+        "s" +
+        (timedOut ? " (timed out)" : "")
+    );
+  }
+  if (typeof loopGuidance === "string" && loopGuidance.trim()) {
+    notes.push(loopGuidance.trim());
+  }
+  return notes.length
+    ? { ...(result ?? {}), content: [...(result?.content ?? event.content ?? []), { type: "text", text: notes.join("\n") }] }
+    : result;
 }

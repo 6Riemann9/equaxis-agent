@@ -396,7 +396,12 @@ export class AgentBridge {
     }
     if (backendKind === "hub") {
       return new HubDaemonBackend({
-        client: this.getOrCreateHubClient()
+        client: this.getOrCreateHubClient(),
+        onGapDetected: ({ sessionId }) => {
+          // 事件流断层时失效该会话的 JSONL 分片缓存，确保渲染层拉取到磁盘最新状态
+          const rt = this.runtimes.get(sessionId);
+          if (rt?.sessionFile) clearSessionReadRangeCache(rt.sessionFile);
+        }
       });
     }
     if (backendKind === "acp") {
@@ -512,6 +517,7 @@ export class AgentBridge {
         inMemorySessions: this.inMemorySessions,
         authorizedSessionPaths: this.authorizedSessionPaths,
         sessionModels: this.sessionModels,
+        sessionThinkingLevels: this.sessionThinkingLevels,
         getSessionPermissionMode: (id, cwd, cache) => this.getSessionPermissionMode(id, cwd, cache),
         setPermissionMode: (p) => this.setPermissionMode(p)
       },
@@ -716,7 +722,7 @@ export class AgentBridge {
     });
   }
 
-  async agentAbort(params: { sessionId: string }): Promise<void> {
+  async agentAbort(params: { sessionId: string; expectedRunStartedAtMs?: number }): Promise<void> {
     await agentAbortOperation(
       {
         runtimes: this.runtimes,
@@ -789,7 +795,8 @@ export class AgentBridge {
       if (runtime.isRunning || runtime.inFlightPrompts > 0 || runtime.preparingPrompts > 0) {
         runtime.pendingRestart = true;
       } else {
-        schedulePendingRestartTeardown(coordinatorCtx, runtime);
+        // Hub 托管模式仅释放本地挂载连接，避免修改普通偏好设置时强杀共享 Hub 中的远端会话
+        schedulePendingRestartTeardown(coordinatorCtx, runtime, runtime.backend.kind !== "hub");
       }
     }
   }

@@ -20,7 +20,7 @@ import type {
 import { type Locale, useT } from "../../lib/i18n";
 import { NerdFileIcon } from "../NerdIcons";
 
-const QUICK_COMMAND_TOKEN_RE = /^\/([a-zA-Z][a-zA-Z0-9_.:-]*)[ ]$/;
+const QUICK_COMMAND_TOKEN_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9_.:-]*)[ ]$/;
 const QUICK_MENTION_TOKEN_RE =
   /^@((?:[A-Za-z0-9_.\-/\\]*\.[A-Za-z0-9_-]+)|(?:[A-Za-z0-9_.-]+[/\\][A-Za-z0-9_.\-/\\]*))[ ]$/;
 
@@ -34,7 +34,9 @@ export function matchQuickInlineToken(
   const cmdMatch = QUICK_COMMAND_TOKEN_RE.exec(value);
   if (cmdMatch) {
     const typedLower = cmdMatch[1].toLowerCase();
-    const matchedCmd = commands.find((c) => c.name.toLowerCase() === typedLower);
+    // A real /cmd takes priority over a skill with the same short name.
+    const matchedCmd = commands.find((c) => c.name.toLowerCase() === typedLower)
+      ?? commands.find((c) => c.name.toLowerCase() === `skill:${typedLower}`);
     if (matchedCmd) {
       return { kind: "command", value: matchedCmd.name };
     }

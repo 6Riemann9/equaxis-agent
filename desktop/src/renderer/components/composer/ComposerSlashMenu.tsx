@@ -185,13 +185,12 @@ export function filterSlashCommands(
     .map((cmd, idx) => {
       const name = cmd.name.toLowerCase();
       const desc = cmd.description.toLowerCase();
-      const rank = name.startsWith(q)
-        ? 0
-        : name.includes(q)
-          ? 1
-          : desc.includes(q)
-            ? 2
-            : -1;
+      let rank = -1;
+      if (name === q) rank = 0;
+      else if (name === `skill:${q}`) rank = 1;
+      else if (name.startsWith(q)) rank = 2;
+      else if (name.includes(q)) rank = 3;
+      else if (desc.includes(q)) rank = 4;
       return { cmd, idx, rank };
     })
     .filter((entry) => entry.rank >= 0)

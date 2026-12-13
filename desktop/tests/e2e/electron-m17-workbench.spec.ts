@@ -227,8 +227,11 @@ test.describe("Equaxis Desktop M17a 多窗口、对话检索与脱敏导出 E2E"
       await expect(window.getByTestId("session-row-menu")).toBeVisible({ timeout: 5_000 });
       await window.getByTestId("row-menu-open-window-btn").click();
 
-      await expect.poll(() => electronApp.windows().length, { timeout: 15_000 }).toBe(2);
-      const secondaryWin = electronApp.windows().find((w) => w !== window);
+      // The floating mascot is shared across all workbench windows.
+      const workbenches = () => electronApp.windows().filter((w) => !w.url().endsWith("/mascot.html"));
+      const mascots = () => electronApp.windows().filter((w) => w.url().endsWith("/mascot.html"));
+      await expect.poll(() => workbenches().length, { timeout: 15_000 }).toBe(2);
+      const secondaryWin = workbenches().find((w) => w !== window);
       expect(secondaryWin).toBeDefined();
 
       const secondaryErrors: Error[] = [];
@@ -249,10 +252,14 @@ test.describe("Equaxis Desktop M17a 多窗口、对话检索与脱敏导出 E2E"
         return (await api?.windowList?.()) ?? [];
       });
       expect(windowList.length).toBe(2);
+      await expect.poll(() => mascots().length).toBe(1);
+      const mascot = mascots()[0];
 
       // 关闭次级窗口并确认主窗口依然存活可交互
       await secondaryWin!.close();
-      await expect.poll(() => electronApp.windows().length, { timeout: 10_000 }).toBe(1);
+      await expect.poll(() => workbenches().length, { timeout: 10_000 }).toBe(1);
+      expect(mascots()).toHaveLength(1);
+      expect(mascots()[0]).toBe(mascot);
       await expect(window.getByTestId("composer-textarea")).toBeVisible();
       await assertUiInvariants(window, "m17-split-popout");
       expect(secondaryErrors).toEqual([]);

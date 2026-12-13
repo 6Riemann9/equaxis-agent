@@ -286,6 +286,15 @@ test("updateModelSlot 默认将 main 写入用户级 settings.json（保持项�
   const projPiSettings = JSON.parse(fs.readFileSync(projectSettingsPath, "utf8"));
   assert.equal(projPiSettings.defaultProvider, "acme-ai");
   assert.equal(projPiSettings.defaultModel, "acme-fast");
+  const both = await updateModelSlot(
+    cwd, { slotId: "main", provider: "acme-ai", model: "acme-pro", scope: "user" }, opts
+  );
+  assert.equal(both.mainSource, "project");
+  assert.deepEqual(both.personalMain, { provider: "acme-ai", model: "acme-pro" });
+  assert.equal(both.slots.find((s) => s.slot === "main")?.resolved, "acme-ai/acme-fast");
+  const inherited = await updateModelSlot(cwd, { slotId: "main", clear: true, scope: "project" }, opts);
+  assert.equal(inherited.mainSource, "user");
+  assert.equal(inherited.slots.find((s) => s.slot === "main")?.resolved, "acme-ai/acme-pro");
 });
 
 test("deleteModelProvider cleans up provider and stored credential", async (t) => {
@@ -408,8 +417,18 @@ test("DesktopRuntime routes modelsConfigGet, modelsProviderUpsert, modelsSlotUpd
   });
   assert.equal(slotted.slots.find((s) => s.slot === "advisor")?.resolved, "rpc-custom/rpc-model-1");
 
+  const reviewRule = { enabled: true, metric: "files", threshold: 3, provider: "rpc-custom", model: "rpc-model-1" };
+  await runtime.invokeRpc("modelsSlotUpdate", { cwd: "", scope: "user", slotId: "challenge", reviewRule });
+  await assert.rejects(runtime.invokeRpc("modelsSlotUpdate", {
+    cwd, slotId: "challenge", reviewRule, preset: []
+  }), /preset/i);
   const fetched = await runtime.invokeRpc("modelsConfigGet", { cwd });
   assert.equal(fetched.slots.find((s) => s.slot === "advisor")?.resolved, "rpc-custom/rpc-model-1");
+  assert.deepEqual(fetched.slots.find(s => s.slot === "challenge").reviewRule, reviewRule);
+  const cleared = await runtime.invokeRpc("modelsSlotUpdate", {
+    cwd: "", scope: "user", slotId: "challenge", reviewRule: null
+  });
+  assert.equal(cleared.slots.find(s => s.slot === "challenge").reviewRule, undefined);
 
   const deleted = await runtime.invokeRpc("modelsProviderDelete", {
     cwd,

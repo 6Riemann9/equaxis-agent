@@ -18,6 +18,10 @@ import {
   type SystemReloadResult
 } from "../shared/protocol.js";
 import { DESKTOP_RPC_METHODS } from "../shared/rpc/registry.js";
+import { QuickEntryBinding } from "./quick-entry.js";
+import { startDevUiInspector } from "./dev-ui-inspector.js";
+import { MascotWindow } from "./mascot-window.js";
+import { detectQuickEntryApp } from "./quick-entry-windows.js";
 import { createAppIcon, createTrayIcon, resolveAppIconFilePath, resolveNotificationIconPath } from "./app-icons.js";
 import {
   MCP_SANDBOX_SCHEME,
@@ -68,8 +72,8 @@ const BRAND_WINDOW_CHROME: Record<
   BrandThemeId,
   { bg: string; topbar: string; symbol: string }
 > = {
-  obsidian: { bg: "#1C202C", topbar: "#171B25", symbol: "#B1B8C7" },
-  celadon: { bg: "#F2F6F8", topbar: "#E9EFF3", symbol: "#4C6073" },
+  obsidian: { bg: "#191B20", topbar: "#15181D", symbol: "#B1B8C7" },
+  celadon: { bg: "#FBFCFD", topbar: "#F5F6F8", symbol: "#35404E" },
   atelier: { bg: "#F7F5EF", topbar: "#EFECE4", symbol: "#645D53" }
 };
 
@@ -95,6 +99,7 @@ const MIME_TYPES: Record<string, string> = {
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".webp": "image/webp",
   ".ico": "image/x-icon",
   ".woff": "font/woff",
   ".woff2": "font/woff2"
@@ -225,6 +230,8 @@ function registerEquaxisProtocol(rendererDistDir: string): void {
 export type IpcWindowProvider = WindowManager | (() => BrowserWindow | null);
 
 export interface RegisterIpcHandlersOptions {
+  mascot?: Pick<MascotWindow, "gesture" | "remark" | "resetPosition">;
+  quickEntry?: QuickEntryBinding;
   onReload?: (params?: { mode?: SystemReloadMode }) => Promise<SystemReloadResult>;
 }
 
@@ -255,8 +262,21 @@ export function registerIpcHandlers(
     });
   };
   for (const method of DESKTOP_RPC_METHODS) {
-    handleTrusted(`equaxis:${method}`, (_event, params) => runtime.invokeRpc(method, params));
+    handleTrusted(`equaxis:${method}`, (_event, params) => {
+      const shortcut = method === "settingsUpdate" ? params?.patch?.system?.quickEntryShortcut : undefined;
+      const invoke = () => runtime.invokeRpc(method, params);
+      return options?.quickEntry && typeof shortcut === "string"
+        ? options.quickEntry.save(shortcut, invoke)
+        : invoke();
+    });
   }
+  handleTrusted("equaxis:quickEntryStatus", (_event, rejected) =>
+    options?.quickEntry?.report(rejected) ?? { state: "unsupported" });
+  handleTrusted("equaxis:quickEntryDetect", (event, combo) => {
+    const win = resolveSenderWindow(event);
+    if (!win) return null;
+    return detectQuickEntryApp(win, options?.quickEntry?.diagnosticCombo(combo) ?? null);
+  });
   handleTrusted("equaxis:windowAction", (event, action: "minimize" | "maximize" | "close") => {
     const win = resolveSenderWindow(event);
     if (!win || win.isDestroyed?.()) return;
@@ -272,6 +292,9 @@ export function registerIpcHandlers(
     windowManager ? windowManager.setWindowScope({ windowId: typeof input?.windowId === "string" ? input.windowId : undefined, webContents: event?.sender }, input ?? {}) : null
   );
   handleTrusted("equaxis:windowList", () => (windowManager ? windowManager.listWindows() : []));
+  handleTrusted("equaxis:mascotGesture", (event, action) => options?.mascot?.gesture(resolveSenderWindow(event), action));
+  handleTrusted("equaxis:mascotRemark", (event, kind) => options?.mascot?.remark(resolveSenderWindow(event), kind));
+  handleTrusted("equaxis:resetMascotPosition", () => options?.mascot?.resetPosition());
   handleTrusted("equaxis:openExternal", async (_event, rawUrl: string) => {
     const parsed = new URL(String(rawUrl));
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error(`Blocked non-HTTP external URL: ${parsed.protocol}`);
@@ -781,12 +804,14 @@ export async function bootstrapElectronApp(): Promise<void> {
   let lastTraySnapshot: BackgroundTasksSnapshot | null = null;
   let cachedNotificationIconPath: string | null = null;
   let cleanupPromise: Promise<void> | null = null;
+  let devUiInspector: Awaited<ReturnType<typeof startDevUiInspector>> = null;
   let runtime: DesktopRuntime | null = null;
   let trayRefreshController: ReturnType<typeof createTrayRefreshController> | null = null;
   let unsubPtyData = () => {};
   let unsubPtyExit = () => {};
   let unsubAgent = () => {};
   let unsubPreview = () => {};
+  let unsubPa = () => {};
   let pendingRelaunchOptions: { execPath: string; args: string[] } | null = null;
   let pendingExitCodeOverride: number | null = null;
   const quitLifecycle = createQuitLifecycleState({
@@ -848,6 +873,12 @@ export async function bootstrapElectronApp(): Promise<void> {
     }
   };
 
+  const mascot = new MascotWindow({
+    preload: path.resolve(currentDir, "../preload/mascot.cjs"),
+    settings: () => currentSettings,
+    userData: getUserDataDir,
+    openSettings: async () => dispatchAppAction({ type: "open_settings", tab: "mascot" })
+  });
   const windowManager = new WindowManager({
     getUserDataDir,
     isE2e,
@@ -873,6 +904,7 @@ export async function bootstrapElectronApp(): Promise<void> {
       fallbackEntryUrl: `${APP_SCHEME}://app/index.html`
     }),
     configureWebContents: (win) => {
+      mascot.attach(win);
       win.webContents.setWindowOpenHandler(
         createRateLimitedWindowOpenHandler({
           maxPerMinute: 10,
@@ -899,6 +931,11 @@ export async function bootstrapElectronApp(): Promise<void> {
   });
 
   const dispatchAppAction = async (action: DesktopAppAction): Promise<void> => { await windowManager.dispatchAppAction(action); };
+  const quickEntry = e2eConfig.disableTray ? undefined : new QuickEntryBinding(globalShortcut, () => {
+    void dispatchAppAction({ type: "quick_entry" }).catch((err) => {
+      console.warn(`[Equaxis Main] Quick Entry failed: ${sanitizeProcessErrorText(err, 280)}`);
+    });
+  });
 
   const handleDeepLinkUrl = async (rawUrl: string): Promise<void> => {
     const parsed = parseEquaxisDeepLink(rawUrl);
@@ -1027,22 +1064,7 @@ export async function bootstrapElectronApp(): Promise<void> {
       );
     }
 
-    if (!e2eConfig.disableTray) {
-      try {
-        globalShortcut.unregisterAll();
-        const rawShortcut = settings.system.quickEntryShortcut?.trim();
-        if (rawShortcut) {
-          const accelerator = rawShortcut.replace(/\bCtrl\b/gi, "CommandOrControl");
-          globalShortcut.register(accelerator, () => {
-            void windowManager.showOrCreatePrimaryWindow();
-          });
-        }
-      } catch (err) {
-        console.warn(
-          `[Equaxis Main] globalShortcut registration failed: ${sanitizeProcessErrorText(err, 280)}`
-        );
-      }
-    }
+    quickEntry?.sync(settings.system.quickEntryShortcut, settings.shortcuts);
 
     trayEnabled = !e2eConfig.disableTray && Boolean(settings.system.systemTray);
     if (trayEnabled) {
@@ -1061,6 +1083,7 @@ export async function bootstrapElectronApp(): Promise<void> {
     }
 
     windowManager.applyThemeChromeAll();
+    mascot.sync();
 
     syncPowerSaveBlocker();
 
@@ -1119,12 +1142,19 @@ export async function bootstrapElectronApp(): Promise<void> {
       unsubPtyExit();
       unsubAgent();
       unsubPreview();
+      unsubPa();
+      mascot.dispose();
+      try {
+        devUiInspector?.close();
+      } catch {
+        console.warn("[Equaxis Main] Could not remove the local UI inspection descriptor");
+      }
       windowManager.dispose();
       activeNotifications.clear();
       try {
-        globalShortcut.unregisterAll();
+        quickEntry?.dispose();
       } catch {
-        // catch-ok: ignore globalShortcut.unregisterAll error during app quit cleanup
+        // catch-ok: OS hotkeys are released when the process exits.
       }
       if (powerBlockerId !== null) {
         try {
@@ -1156,7 +1186,8 @@ export async function bootstrapElectronApp(): Promise<void> {
     isPackaged,
     env: process.env,
     appScheme: APP_SCHEME,
-    isVoiceMediaAllowed: () => Boolean(currentSettings.voice?.enabled)
+    isVoiceMediaAllowed: () => Boolean(currentSettings.voice?.enabled),
+    isManagedWebContents: (wc) => windowManager.isManagedWebContents(wc)
   });
   installWebContentsNavigationGuards(app, { isPackaged, env: process.env, appScheme: APP_SCHEME });
 
@@ -1221,8 +1252,13 @@ export async function bootstrapElectronApp(): Promise<void> {
   unsubPreview = activeRuntime.onPreviewEvent((ev) =>
     windowManager.emitToRenderer("equaxis:event:preview.event", ev, extractPreviewEventScope(ev))
   );
+  unsubPa = activeRuntime.onPaEvent((ev) =>
+    windowManager.emitToRenderer("equaxis:event:pa.event", ev)
+  );
 
   registerIpcHandlers(activeRuntime, windowManager, {
+    mascot,
+    quickEntry,
     onReload: async (params) => {
       const currentSignature = isPackaged ? "" : computeMainArtifactsSignature(desktopRoot);
       const action = decideSystemReloadAction({
@@ -1275,6 +1311,16 @@ export async function bootstrapElectronApp(): Promise<void> {
   const startHidden = shouldStartWindowHidden(process.argv, wasOpenedAsHidden, trayEnabled && Boolean(tray));
   await windowManager.createPrimaryWindow({ startHidden });
   markStartupStage("windowReady");
+  if (!isPackaged && process.env.EQUAXIS_DEV_UI_INSPECT === "1") {
+    try {
+      devUiInspector = await startDevUiInspector({
+        isPackaged, userData: app.getPath("userData"), getWindow: () => windowManager.getPrimaryWindow()
+      });
+      if (cleanupPromise) devUiInspector?.close();
+    } catch {
+      console.warn("[Equaxis Main] Local UI inspection unavailable");
+    }
+  }
   if (!isE2e && pendingDeepLinkUrl) {
     const initialDeepLink = pendingDeepLinkUrl;
     pendingDeepLinkUrl = null;

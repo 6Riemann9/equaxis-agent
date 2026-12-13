@@ -3,6 +3,7 @@ import { FS_RPC_METHODS, type FsRpcSchema } from "./domains/fs.js";
 import { GIT_RPC_METHODS, type GitRpcSchema } from "./domains/git.js";
 import { GOVERNANCE_RPC_METHODS, type GovernanceRpcSchema } from "./domains/governance.js";
 import { MODELS_RPC_METHODS, type ModelsRpcSchema } from "./domains/models.js";
+import { PA_RPC_METHODS, type PaRpcSchema } from "./domains/pa.js";
 import { PREVIEW_RPC_METHODS, type PreviewRpcSchema } from "./domains/preview.js";
 import { PROJECTS_RPC_METHODS, type ProjectsRpcSchema } from "./domains/projects.js";
 import { PTY_RPC_METHODS, type PtyRpcSchema } from "./domains/pty.js";
@@ -30,7 +31,8 @@ export const DESKTOP_RPC_DOMAINS = {
   projects: PROJECTS_RPC_METHODS,
   browser: BROWSER_RPC_METHODS,
   tasks: TASKS_RPC_METHODS,
-  swarm: SWARM_RPC_METHODS
+  swarm: SWARM_RPC_METHODS,
+  pa: PA_RPC_METHODS
 } as const;
 
 /** Desktop RPC 领域名称联合类型 */
@@ -50,7 +52,8 @@ export const DESKTOP_RPC_METHODS = [
   ...DESKTOP_RPC_DOMAINS.projects,
   ...DESKTOP_RPC_DOMAINS.browser,
   ...DESKTOP_RPC_DOMAINS.tasks,
-  ...DESKTOP_RPC_DOMAINS.swarm
+  ...DESKTOP_RPC_DOMAINS.swarm,
+  ...DESKTOP_RPC_DOMAINS.pa
 ] as const;
 
 /** 单个 RPC 方法契约的标准形态 */
@@ -73,7 +76,8 @@ export interface DesktopRpcSchema
     ProjectsRpcSchema,
     BrowserRpcSchema,
     TasksRpcSchema,
-    SwarmRpcSchema {}
+    SwarmRpcSchema,
+    PaRpcSchema {}
 
 /** 受支持的所有 Desktop RPC 方法名称联合类型 */
 export type DesktopRpcMethod = keyof DesktopRpcSchema;
@@ -129,6 +133,7 @@ type _AssertProjectsContract = AssertTrue<ExactMethodSet<typeof PROJECTS_RPC_MET
 type _AssertBrowserContract = AssertTrue<ExactMethodSet<typeof BROWSER_RPC_METHODS, BrowserRpcSchema>>;
 type _AssertTasksContract = AssertTrue<ExactMethodSet<typeof TASKS_RPC_METHODS, TasksRpcSchema>>;
 type _AssertSwarmContract = AssertTrue<ExactMethodSet<typeof SWARM_RPC_METHODS, SwarmRpcSchema>>;
+type _AssertPaContract = AssertTrue<ExactMethodSet<typeof PA_RPC_METHODS, PaRpcSchema>>;
 type _AssertGlobalContract = AssertTrue<ExactMethodSet<typeof DESKTOP_RPC_METHODS, DesktopRpcSchema>>;
 type _AssertUniqueMethods = AssertTrue<
   HasDuplicateMethods<typeof DESKTOP_RPC_METHODS> extends false ? true : false

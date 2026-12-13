@@ -140,7 +140,7 @@ export const ImportExportTab: React.FC = () => {
         </div>
       )}
 
-      <SettingSection title={t("prefs.io.exportSection")}>
+      <SettingSection id="export" title={t("prefs.io.exportSection")}>
         <SettingRow
           title={t("prefs.io.includeSessions")}
           control={
@@ -167,7 +167,7 @@ export const ImportExportTab: React.FC = () => {
         />
       </SettingSection>
 
-      <SettingSection title={t("prefs.io.importSection")}>
+      <SettingSection id="import" title={t("prefs.io.importSection")}>
         <SettingRow
           title={t("prefs.io.importTitle")}
           description={

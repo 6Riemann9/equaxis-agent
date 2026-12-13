@@ -29,6 +29,7 @@ export interface BackgroundTaskSessionSummary {
   status: string;
   isRunning: boolean;
   startedAt: string;
+  runStartedAtMs?: number;
   elapsedMs: number;
   lastCursor: number;
   managedByHub: boolean;

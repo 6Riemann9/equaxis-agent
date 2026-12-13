@@ -1,3 +1,26 @@
+declare module "#protocol/sandbox-spec" {
+  export function summarizeShellExecution(raw: unknown): import("../protocol/chat.js").ShellExecution | undefined;
+}
+
+declare module "#protocol/verification" {
+  export interface VerificationNotice {
+    entryId: string;
+    proposalEntryId?: string;
+    at: number;
+    text: string;
+    verification: import("../protocol/chat.js").ChatVerification;
+  }
+  export function isReviewMessage(message: unknown): boolean;
+  export function createVerificationProjection(): {
+    accept(message: unknown, entryId: string, at: number): VerificationNotice | undefined;
+    flush(): VerificationNotice | undefined;
+    isChecking(): boolean;
+    redactCheckText(text: string): string;
+    redactCheckText(text: string | undefined): string | undefined;
+    isCheckTool(name: string, args: unknown): boolean;
+  };
+}
+
 declare module "#protocol/teleport" {
   export const TELEPORT_PROTOCOL_VERSION: 1;
   export const TELEPORT_TARGETS: readonly [
@@ -479,3 +502,47 @@ declare module "#protocol/path-safety" {
     relPath: string;
   };
 }
+
+declare module "#protocol/schedule-spec" {
+  export const EVERY_INTERVAL_RE: RegExp;
+  export interface ParsedCron {
+      minutes: Set<number>;
+      hours: Set<number>;
+      daysOfMonth: Set<number>;
+      months: Set<number>;
+      daysOfWeek: Set<number>;
+      domWildcard: boolean;
+      dowWildcard: boolean;
+  }
+  /**
+   * 解析 `every <N>s|m|h` 间隔表达式为毫秒数；不匹配或非正整数时返回 null。
+   */
+  export function parseEveryIntervalMs(schedule: string): number | null;
+  /**
+   * 解析标准 5 段 Cron 表达式（分 时 日 月 周，支持 `*`、`*\/n`、`a-b`、`a,b` 与周日 `0`/`7` 等价）。
+   */
+  export function parseCronExpression(expr: string): ParsedCron | null;
+  /**
+   * 校验定时任务表达式（支持标准 5 段式 Cron 或 `every <N>s|m|h` 间隔）。
+   */
+  export function isValidScheduleExpression(expr: string): boolean;
+  export function validateScheduleExpression(expr: string): {
+      ok: true;
+  } | {
+      ok: false;
+      error: string;
+  };
+  /**
+   * 判断定时任务在当前时刻是否到期（支持 5 段 Cron 与 `every <N>s|m|h`）。
+   */
+  export function isScheduleDue(schedule: string, now?: Date, lastRunAt?: string): boolean;
+  /**
+   * 计算定时任务下一次预计触发时间的 ISO 字符串。
+   */
+  export function computeNextRunAt(schedule: string, now?: Date, lastRunAt?: string): string | null;
+}
+declare module "#protocol/file-lease" {
+  export function acquireFileLease(file:string): (()=>void) | null;
+  export function withFileLease<T>(file:string, fn:()=>Promise<T>): Promise<T>;
+}
+declare module "#protocol/equaxis-paths" { export function resolveEquaxisHomeDir(): string; }

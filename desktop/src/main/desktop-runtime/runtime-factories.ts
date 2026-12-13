@@ -180,6 +180,7 @@ export function createDesktopContextBuilders(deps: {
   return {
     getProjectSessionContext: () => ({
       repoRoot: deps.repoRoot,
+      settingsFile: deps.paths.settingsFile,
       projectsFile: deps.paths.projectsFile,
       uiStateFile: deps.paths.uiStateFile,
       scratchSessionsDir: deps.paths.scratchSessionsDir,
@@ -190,6 +191,8 @@ export function createDesktopContextBuilders(deps: {
       sessionIndexService: deps.sessionIndexService
     }),
     getSettingsOpsContext: () => ({
+      nativeClient: deps.nativeClient,
+      uiStateFile: deps.paths.uiStateFile,
       repoRoot: deps.repoRoot,
       settingsFile: deps.paths.settingsFile,
       hooksGlobalFile: deps.paths.hooksGlobalFile,
@@ -263,6 +266,48 @@ export function createRuntimePrService(params: {
   });
 }
 
+// The RPC prompt acknowledgement only means accepted. Keep the runner lease
+// through the terminal event and collect usage from the completed session.
+async function runScheduledTurn(bridge: AgentBridge, {task,runCwd}: ScheduleExecutionContext): Promise<ScheduleExecutionResult> {
+  const {session} = await bridge.sessionsCreate({cwd:runCwd, permissionMode:"default"});
+  let settle!: (error?: Error) => void;
+  const finished = new Promise<Error | undefined>(resolve => { settle=resolve; });
+  let costUsd=0, inputTokens=0, outputTokens=0;
+  const off = bridge.onAgentEvent(event => {
+    if (event.sessionId!==session.id) return;
+    if (event.type==="error") settle(new Error(event.message));
+    if (event.type==="message_end") {
+      if (event.aborted) settle(new Error("Scheduled task cancelled"));
+      costUsd+=event.usage?.costUsd??0;
+      inputTokens+=event.usage?.inputTokens??0;
+      outputTokens+=event.usage?.outputTokens??0;
+      if (task.maxBudgetUsd && costUsd >= task.maxBudgetUsd && event.expectingTools) {
+        void bridge.agentAbort({sessionId:session.id}).catch(()=>undefined);
+      }
+    }
+    if (event.type==="agent_end") settle();
+  });
+  const timer=setTimeout(()=>settle(new Error("Scheduled task timed out")),300_000);
+  try {
+    const sent=bridge.agentSend({
+      sessionId:session.id,cwd:runCwd,sessionFile:session.path,message:task.prompt,permissionMode:"default"
+    }).then(result=>{
+      if(!result.accepted) throw new Error("Scheduled task was not accepted");
+    });
+    const error=await Promise.race([finished,sent.then(()=>finished)]);
+    if (error) {
+      await bridge.agentAbort({sessionId:session.id}).catch(()=>undefined);
+      if (!task.maxBudgetUsd || costUsd<task.maxBudgetUsd) throw error;
+    }
+    const recorded=readSessionUsageMetricsSafe(session.path);
+    return {costUsd:Math.max(costUsd,recorded.costUsd??0),
+      inputTokens:Math.max(inputTokens,recorded.inputTokens??0),outputTokens:Math.max(outputTokens,recorded.outputTokens??0)};
+  } finally {
+    clearTimeout(timer);
+    off();
+  }
+}
+
 export function createRuntimeScheduleRunner(params: {
   options: DesktopRuntimeOptions;
   schedulesFile: string;
@@ -277,6 +322,7 @@ export function createRuntimeScheduleRunner(params: {
     services: params.services,
     schedulesFile: params.schedulesFile,
     historyFile: params.scheduleRunsFile,
+    notifyPause: async notice => { await params.notificationsDispatch({event:"scheduleCompleted",...notice}); },
     getWorkspaces: () => [...params.workspaceAuth.registeredWorkspaceRoots],
     createWorktree: async ({ cwd, branch, includeSync }) => {
       const res = await params.nativeClient.gitWorktreeCreate({ cwd, branch, includeSync });
@@ -302,20 +348,7 @@ export function createRuntimeScheduleRunner(params: {
     executor: async (context) => {
       const runExecutor =
         params.options.scheduleRunnerExecutor ??
-        (async ({ task, runCwd }: ScheduleExecutionContext): Promise<ScheduleExecutionResult> => {
-          const created = await params.agentBridge.sessionsCreate({
-            cwd: runCwd,
-            permissionMode: "default"
-          });
-          await params.agentBridge.agentSend({
-            sessionId: created.session.id,
-            cwd: runCwd,
-            sessionFile: created.session.path,
-            message: task.prompt,
-            permissionMode: "default"
-          });
-          return readSessionUsageMetricsSafe(created.session.path);
-        });
+        ((context:ScheduleExecutionContext)=>runScheduledTurn(params.agentBridge,context));
       try {
         const result = await runExecutor(context);
         const budgetLimit =

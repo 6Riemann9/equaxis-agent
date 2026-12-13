@@ -21,11 +21,12 @@ import {
   Unlock,
   X
 } from "lucide-react";
-import type {
-  DesktopSessionInfo,
-  RegisteredProjectItem,
-  TeleportLockState,
-  TeleportTarget
+import {
+  COWORK_ENABLED,
+  type DesktopSessionInfo,
+  type RegisteredProjectItem,
+  type TeleportLockState,
+  type TeleportTarget
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import { useT, type Locale } from "../../lib/i18n";
@@ -36,25 +37,8 @@ import { SessionExportItem, SessionNewWindowItem } from "./SessionExportItem";
 
 type ViewSubmenu = "group" | "sort" | "advanced" | null;
 
-/**
- * 计算弹出菜单在当前视口内的安全定位坐标，防止溢出屏幕边界。
- */
-export function clampPopoverPosition(
-  triggerRect: DOMRect,
-  menuWidth: number,
-  menuHeight: number,
-  preferRightEdge = false
-): { top: number; left: number } {
-  const margin = 8;
-  const maxLeft = Math.max(margin, window.innerWidth - menuWidth - margin);
-  const maxTop = Math.max(margin, window.innerHeight - menuHeight - margin);
-  const rawLeft = preferRightEdge ? triggerRect.right + 6 : triggerRect.left;
-  const rawTop = preferRightEdge ? triggerRect.top : triggerRect.bottom + 4;
-  return {
-    left: Math.min(maxLeft, Math.max(margin, Math.round(rawLeft))),
-    top: Math.min(maxTop, Math.max(margin, Math.round(rawTop)))
-  };
-}
+export { clampPopoverPosition } from "./menu-position";
+export { exportSessionHtmlAndDownload } from "./SessionExportItem";
 
 /**
  * 侧边栏会话视图过滤与排序菜单 Props。
@@ -88,6 +72,7 @@ export interface SessionViewMenuProps {
   onResetDefaults: () => void;
   /** 一键查看全部活跃会话回调 */
   onViewAll: () => void;
+  onOpenHistory?: () => void;
   /** 是否隐藏分组依据菜单项（对话模式隐藏项目分组入口） */
   hideGroupBy?: boolean;
   /** 关闭菜单回调 */
@@ -112,6 +97,7 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
   isDefaultView,
   onResetDefaults,
   onViewAll,
+  onOpenHistory,
   hideGroupBy = false,
   onClose
 }) => {
@@ -293,6 +279,18 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
 
       <div className="my-1 h-px bg-[var(--border-subtle)]" />
 
+      {onOpenHistory && (
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="view-menu-open-history"
+          onClick={() => { onClose?.(); onOpenHistory(); }}
+          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+        >
+          {t("sx.sidebar.allHistory")}
+          <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+        </button>
+      )}
       {/* 高级选项折叠区 */}
       <button
         type="button"
@@ -430,6 +428,8 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
       data-testid="session-row-menu"
       role="menu"
       style={{
+        maxHeight: `calc(100dvh - ${pos.top + 8}px)`,
+        overflowY: "auto",
         top: pos.top,
         left: pos.left,
         boxShadow: "var(--shadow-popover)"
@@ -945,19 +945,21 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
           </span>
         </button>
 
-        <button
-          type="button"
-          data-testid="teleport-to-companion-btn"
-          disabled={teleportBusyTarget !== null}
-          onClick={() => void handleTeleportTarget("companion")}
-          className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
-        >
-          <span className="flex items-center gap-2">
-            <Bot className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-            <span>{t("sx.sidebar.teleportSendCompanion")}</span>
-          </span>
-          <span className="font-mono text-[10px] text-[var(--text-muted)]">worker</span>
-        </button>
+        {COWORK_ENABLED && (
+          <button
+            type="button"
+            data-testid="teleport-to-companion-btn"
+            disabled={teleportBusyTarget !== null}
+            onClick={() => void handleTeleportTarget("companion")}
+            className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          >
+            <span className="flex items-center gap-2">
+              <Bot className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              <span>{t("sx.sidebar.teleportSendCompanion")}</span>
+            </span>
+            <span className="font-mono text-[10px] text-[var(--text-muted)]">worker</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -1057,3 +1059,8 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
     document.body
   );
 };
+
+export { ProjectGroupMenu } from "./ProjectGroupMenu";
+export { SessionDragOverlay } from "./SessionDragOverlay";
+export { TopNavProjectMenu } from "./TopNavProjectMenu";
+export { performSessionExitFlow, removeSessionWorktree } from "./session-exit";

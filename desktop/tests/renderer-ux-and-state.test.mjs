@@ -34,8 +34,7 @@ async function loadModules() {
             'export * from "./src/renderer/lib/sanitize-notice.ts";',
             'export * from "./src/renderer/lib/useFocusTrap.ts";',
             'export * from "./src/renderer/lib/chat-turn-groups.ts";',
-            'export { zhSxSettings } from "./src/renderer/lib/locales/zh/sx-settings.ts";',
-            'export { enSxSettings } from "./src/renderer/lib/locales/en/sx-settings.ts";'
+            'export { zhMessages, enMessages } from "./src/renderer/lib/locales/index.ts";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -207,7 +206,7 @@ test("Stage 4: handleFocusTrapKeyDown 在 EquaxisSelect Portal 打开或聚焦�
 });
 
 test("Stage 4: SettingsModal 搜索索引所有 titleKey 均存在于中英文词库且聊天回合分组 ID 稳定", async () => {
-  const { zhSxSettings, enSxSettings, groupMessagesIntoTurnItems } = await loadModules();
+  const { zhMessages, enMessages, groupMessagesIntoTurnItems } = await loadModules();
 
   const modalSrc = fs.readFileSync(
     path.join(desktopRoot, "src", "renderer", "components", "SettingsModal.tsx"),
@@ -218,8 +217,8 @@ test("Stage 4: SettingsModal 搜索索引所有 titleKey 均存在于中英文�
   assert.ok(titleKeys.includes("sx.settings.search.sysTts"));
   assert.ok(titleKeys.includes("sx.settings.search.sysNetwork"));
   for (const key of titleKeys) {
-    assert.ok(zhSxSettings[key], `Missing zh locale entry for ${key}`);
-    assert.ok(enSxSettings[key], `Missing en locale entry for ${key}`);
+    assert.ok(zhMessages[key], `Missing zh locale entry for ${key}`);
+    assert.ok(enMessages[key], `Missing en locale entry for ${key}`);
   }
 
   // 验证流式追加助手分片后 turnGroup.id 保持首消息 ID 不漂移

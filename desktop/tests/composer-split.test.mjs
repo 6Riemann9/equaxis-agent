@@ -353,6 +353,10 @@ test("拆分后的 ComposerBox、MessageAttachmentsList 与子组件辅助函数
   const ranked = slashMod.filterSlashCommands(manyCommands, "alpha");
   assert.equal(ranked[0]?.name, "alpha-first", "名称前缀匹配应优先排在描述匹配之前");
   assert.equal(ranked[1]?.name, "cmd-25");
+  const alias = { name: "skill:alpha", description: "", source: "skill" };
+  const direct = { name: "alpha", description: "", source: "extension" };
+  assert.equal(slashMod.filterSlashCommands([...manyCommands, alias], "alpha")[0], alias);
+  assert.equal(slashMod.filterSlashCommands([alias, direct], "alpha")[0], direct);
 
   const filteredSlashHtml = renderToStaticMarkup(
     React.createElement(slashMod.ComposerSlashMenu, {

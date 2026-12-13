@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { getDesktopClient } from "../../lib/client";
 import { useT } from "../../lib/i18n";
+import { createSidebarWorkspaceFilter } from "../../lib/sidebar-projects";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import {
   NerdFolderIcon,
@@ -41,6 +42,7 @@ export const ComposerEnvPopovers: React.FC<{
 
   const t = useT(locale);
   const [pathDraft, setPathDraft] = useState(cwd);
+  const [pathError, setPathError] = useState("");
   const [wtBranch, setWtBranch] = useState("");
   const [wtIncludeSync, setWtIncludeSync] = useState(true);
   const [creatingWt, setCreatingWt] = useState(false);
@@ -49,6 +51,7 @@ export const ComposerEnvPopovers: React.FC<{
 
   useEffect(() => {
     setPathDraft(cwd);
+    setPathError("");
   }, [cwd]);
 
   useEffect(() => {
@@ -261,8 +264,13 @@ export const ComposerEnvPopovers: React.FC<{
             <button
               type="button"
               onClick={async () => {
-                await pickWorkspaceDirectory();
-                onClose();
+                try {
+                  setPathError("");
+                  await pickWorkspaceDirectory();
+                  onClose();
+                } catch (error) {
+                  setPathError(error instanceof Error ? error.message : String(error));
+                }
               }}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]/50"
             >
@@ -271,12 +279,18 @@ export const ComposerEnvPopovers: React.FC<{
             </button>
           </div>
 
+          {pathError && <p role="alert" className="break-all text-xs text-[var(--status-danger)]">{pathError}</p>}
           <form
             onSubmit={async (e) => {
               e.preventDefault();
               if (!pathDraft.trim()) return;
-              await switchWorkspace(pathDraft);
-              onClose();
+              try {
+                setPathError("");
+                await useDesktopStore.getState().addProject(pathDraft.trim(), undefined, { switchToProject: true });
+                onClose();
+              } catch (error) {
+                setPathError(error instanceof Error ? error.message : String(error));
+              }
             }}
             className="flex items-center gap-1.5"
           >
@@ -458,21 +472,33 @@ export const ComposerEnvBar: React.FC<{
 }> = ({ showEnvBar, onToggleMenu }) => {
   const locale = useDesktopStore((s) => s.locale);
   const cwd = useDesktopStore((s) => s.cwd);
+  const registeredProjects = useDesktopStore((s) => s.registeredProjects);
+  const hasSession = useDesktopStore((s) => Boolean(s.activeSessionId));
   const gitStatus = useDesktopStore((s) => s.gitStatus);
   const executionEnv = useDesktopStore((s) => s.executionEnv);
   const selectedSshHost = useDesktopStore((s) => s.selectedSshHost);
   const t = useT(locale);
 
   if (!showEnvBar) return <div />;
+  if (!hasSession && !createSidebarWorkspaceFilter(registeredProjects)(cwd)) {
+    return (
+      <button type="button" data-testid="composer-select-project"
+        onClick={() => useDesktopStore.getState().setProjectModalOpen(true)}
+        className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">
+        <NerdFolderIcon className="h-3 w-3" useSemanticColor={false} />
+        {t("vm.topNav.selectProject")}
+      </button>
+    );
+  }
 
   const folderName = cwd ? cwd.split(/[/\\]/).filter(Boolean).pop() ?? cwd : "Workspace";
   const branchLabel = gitStatus?.isRepo ? gitStatus.branch || "HEAD" : t("ccs.composer.noGit");
   const envLabel =
     executionEnv === "cloud"
-      ? "Cloud"
+      ? t("envCloud")
       : executionEnv === "ssh"
         ? `SSH: ${selectedSshHost || "host"}`
-        : "Local";
+        : t("envLocal");
 
   return (
     <div className="flex flex-wrap items-center gap-1 text-[11.5px] text-[var(--text-muted)]">

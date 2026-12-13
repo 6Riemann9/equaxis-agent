@@ -89,14 +89,15 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
         title={t("prefs.general.profileSection")}
         action={
           savedFlag ? (
-            <span className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--status-ok)]">
-              <Check className="h-3.5 w-3.5" />
+            <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--status-ok)]">
+              <Check className="h-4 w-4" />
               {t("prefs.general.saved")}
             </span>
           ) : null
         }
       >
         <SettingRow
+          id="avatar"
           title={t("prefs.general.avatarTitle")}
           description={t("prefs.general.avatarDesc")}
           control={
@@ -125,16 +126,16 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                     fallbackIcon={<User className="h-4.5 w-4.5" />}
                   />
                   <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-full bg-black/50 text-white opacity-0 transition-opacity group-hover:opacity-100">
-                    <Upload className="h-3.5 w-3.5" />
+                    <Upload className="h-4 w-4" />
                   </span>
                 </button>
                 <button
                   type="button"
                   disabled={avatarUploading}
                   onClick={() => avatarFileInputRef.current?.click()}
-                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)] hover:bg-[var(--bg-hover)] disabled:cursor-wait disabled:opacity-50"
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[13px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)] hover:bg-[var(--bg-hover)] disabled:cursor-wait disabled:opacity-50"
                 >
-                  <Upload className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                  <Upload className="h-4 w-4 text-[var(--text-secondary)]" />
                   {avatarUploading ? t("prefs.general.processing") : t("prefs.general.changeAvatar")}
                 </button>
                 {hasImageAvatar && (
@@ -146,9 +147,9 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                       void commitProfilePatch({ avatar: "" });
                     }}
                     title={t("prefs.general.clearAvatarTitle")}
-                    className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-transparent px-2 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger)]/50 hover:text-[var(--status-danger)] disabled:opacity-50"
+                    className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-transparent px-2 text-[12px] text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger)]/50 hover:text-[var(--status-danger)] disabled:opacity-50"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="h-4 w-4" />
                     {t("prefs.general.removeAvatar")}
                   </button>
                 )}
@@ -165,7 +166,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                   }}
                   placeholder="EQ"
                   aria-label="Avatar"
-                  className="h-8 w-16 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2 text-center font-mono text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
+                  className="h-8 w-16 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 text-center font-mono text-[13px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
                 />
                 <input
                   value={displayName}
@@ -177,11 +178,11 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                   }}
                   placeholder={t("prefs.general.displayNamePlaceholder")}
                   aria-label="Display name"
-                  className="h-8 w-36 rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 text-[12px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
+                  className="h-8 w-36 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 text-[13px] text-[var(--text-primary)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
                 />
               </div>
               {avatarError && (
-                <div role="alert" className="text-[11.5px] text-[var(--status-danger)]">
+                <div role="alert" className="text-[12px] text-[var(--status-danger)]">
                   {avatarError}
                 </div>
               )}
@@ -190,6 +191,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
         />
 
         <SettingRow
+          id="work-role"
           title={t("prefs.general.workRole")}
           control={
             <SelectControl
@@ -209,9 +211,9 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
           }
         />
 
-        <div className="space-y-2 px-4 py-3.5">
+        <div id="global-instr" className="space-y-2 px-4 py-3.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+            <div className="text-[14px] font-medium text-[var(--text-primary)]">
               {t("prefs.general.globalInstructions")}
             </div>
             {globalInstructions !== settings.profile.globalInstructions && (
@@ -219,7 +221,7 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => void handleSaveInstructions()}
-                className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
+                className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
               >
                 {t("prefs.general.saveInstructions")}
               </button>
@@ -231,13 +233,14 @@ export const GeneralTab: React.FC<{ highlightTerm?: string }> = () => {
             onChange={(e) => setGlobalInstructions(e.target.value)}
             onBlur={() => void handleSaveInstructions()}
             placeholder={t("prefs.general.globalInstructionsPlaceholder")}
-            className="w-full rounded-xl border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
+            className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg-input)] px-3 py-2 text-[14px] leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
           />
         </div>
       </SettingSection>
 
       <SettingSection title={t("prefs.general.languageRegion")}>
         <SettingRow
+          id="language"
           title={t("settingsLanguage")}
           control={
             <SegmentedControl<"zh" | "en">

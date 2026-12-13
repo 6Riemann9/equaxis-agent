@@ -24,16 +24,17 @@ export const AgentActivityBar: React.FC<AgentActivityBarProps> = ({
 }) => {
   const t = useT(locale);
   const activity = deriveAgentActivity({ isRunning, isStopping, messages, locale });
+  const hasActivity = Boolean(activity);
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!activity) return;
+    if (!hasActivity) return;
     setNow(Date.now());
     const timer = window.setInterval(() => {
       setNow(Date.now());
     }, 250);
     return () => window.clearInterval(timer);
-  }, [activity?.phase, activity?.startedAt, activity?.toolName]);
+  }, [hasActivity, activity?.phase, activity?.startedAt, activity?.toolName]);
 
   if (!activity) return null;
 

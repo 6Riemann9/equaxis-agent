@@ -1,9 +1,10 @@
 import React from "react";
+import { VerificationCard } from "./VerificationCard";
 import { AlertCircle, Pin } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { formatApprovalSystemNoticeText } from "../../lib/approval-display";
 import type { ChatFindSection } from "../../lib/chat-find";
-import { extractCompletedAskUserItems, type AssistantTurnGroup } from "../../lib/chat-turn-groups";
+import { sumTurnUsage, extractCompletedAskUserItems, type AssistantTurnGroup } from "../../lib/chat-turn-groups";
 import { translate, useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ChatMarkdownContent } from "../ChatMarkdownContent";
@@ -92,16 +93,28 @@ export const SystemAndUserMessageRow: React.FC<{
         data-find-active={isActiveFindMatch ? "true" : undefined}
         className={`mx-auto w-full ${widthClass} py-2 ${isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/45" : ""}`}
       >
-        <div className="flex items-start gap-2.5 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
-          <div className="whitespace-pre-wrap break-words leading-relaxed">
-            <HighlightedText
-              text={formatApprovalSystemNoticeText(message.text, locale)}
-              query={highlightQuery}
-              active={isActiveFindMatch}
-            />
+        {message.verification ? (
+          <VerificationCard verification={message.verification} locale={locale} active={isActiveFindMatch}>
+            {message.text && <HighlightedText text={message.text} query={highlightQuery} active={isActiveFindMatch} />}
+          </VerificationCard>
+        ) : (
+          <div className="flex items-start gap-2.5 rounded-r-xl border-l-2 border-[var(--status-warn)] bg-[var(--status-warn-soft)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
+            <div className="whitespace-pre-wrap break-words leading-relaxed">
+              <HighlightedText
+                text={formatApprovalSystemNoticeText(message.text, locale)}
+                query={highlightQuery}
+                active={isActiveFindMatch}
+              />
+              {/\[MODEL_AUTH_(MISSING|REJECTED)\]/.test(message.text) && (
+                <button type="button" onClick={() => useDesktopStore.getState().openSettingsAt("models")}
+                  className="ml-2 rounded-md px-2 py-1 text-xs font-semibold text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]">
+                  {translate(locale, "sx.live.toModels")} →
+                </button>
+              )}
+            </div>
           </div>
-        </div>
+        )}
       </div>
     );
   }
@@ -321,17 +334,21 @@ export const AssistantTurnMessageRow: React.FC<{
         />
       )}
 
-      {!turnGroup.isActive && (onFork || onTogglePin || copyText.trim().length > 0) && (
-        <AssistantMessageActionBar
-          timestamp={headerMsg.timestamp}
-          copyText={copyText}
-          locale={locale}
-          pinned={isPinned}
-          disabledActions={isReadOnly || isSessionRunning || submittingEdit}
-          onFork={onFork ? () => onFork(headerMsg.entryId ?? headerMsg.id) : undefined}
-          onTogglePin={onTogglePin ? () => onTogglePin(turnGroup.id) : undefined}
-        />
-      )}
+      {!turnGroup.isActive && (onFork || onTogglePin || copyText.trim().length > 0) && (() => {
+        const turnUsage = sumTurnUsage(turnGroup.messages);
+        return (
+          <AssistantMessageActionBar
+            timestamp={headerMsg.timestamp}
+            copyText={copyText}
+            locale={locale}
+            pinned={isPinned}
+            usage={turnUsage}
+            disabledActions={isReadOnly || isSessionRunning || submittingEdit}
+            onFork={onFork ? () => onFork(headerMsg.entryId ?? headerMsg.id) : undefined}
+            onTogglePin={onTogglePin ? () => onTogglePin(turnGroup.id) : undefined}
+          />
+        );
+      })()}
       <span className="hidden" aria-hidden="true" data-message-copy-value={copyText} />
     </div>
   );

@@ -8,6 +8,7 @@ import type {
   UpdateCheckResult
 } from "@shared/protocol";
 import { DEFAULT_WORKBENCH_SHORTCUTS } from "@shared/shortcuts";
+import { DEFAULT_MASCOT, mergeMascotSettings } from "@shared/mascot";
 import { getDesktopClient } from "../../lib/client";
 import { resolveEffectiveDefaultPermissionMode } from "../../lib/permission-defaults";
 import {
@@ -28,6 +29,7 @@ import { normalizeClientPath, storeEpochs, type DesktopSliceCreator, type Govern
 
 export const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
   version: 1,
+  mascot: { ...DEFAULT_MASCOT },
   profile: {
     displayName: "",
     avatar: "",
@@ -57,6 +59,7 @@ export const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
     transcriptWidth: "narrow",
     defaultTranscriptView: "normal",
     midTurnSendMode: "queue",
+    recoverTextQueueOnReload: false,
     defaultPermissionMode: "default",
     allowBypassInSandbox: false,
     parallelWorkflows: false,
@@ -144,6 +147,7 @@ function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch):
   return {
     version: 1,
     profile: { ...base.profile, ...(patch.profile ?? {}) },
+    mascot: mergeMascotSettings(patch.mascot, base.mascot),
     appearance: { ...base.appearance, ...(patch.appearance ?? {}) },
     privacy: { ...base.privacy, ...(patch.privacy ?? {}) },
     code: { ...base.code, ...(patch.code ?? {}), notifyAttention: nextFlash },
@@ -197,9 +201,11 @@ function mergeSettingsPatch(base: DesktopSettings, patch: DesktopSettingsPatch):
 export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set, get) => {
   let settingsWriteQueue = Promise.resolve();
   let latestSettingsWriteSeq = 0;
+  let latestProjectRefresh = 0;
 
   return {
   settings: DEFAULT_CLIENT_SETTINGS,
+  queueRecoveryEnabled: null,
   updateStatus: null,
   checkingUpdates: false,
   models: [],
@@ -261,6 +267,10 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     const runWrite = settingsWriteQueue.catch(() => undefined).then(async () => {
       try {
         const saved = await getDesktopClient().settingsUpdate({ patch });
+        // These writes are serialized. Even if a newer view update is pending,
+        // the last successful persistence decision governs queue storage.
+        const queueRecoveryEnabled = saved.code.recoverTextQueueOnReload === true;
+        if (get().queueRecoveryEnabled !== queueRecoveryEnabled) set({ queueRecoveryEnabled });
         // 仅当当前写入仍是最新批次时覆写本地状态，避免并发串行响应倒灌覆盖更新设置
         if (latestSettingsWriteSeq === writeSeq) {
           const savedResolved = applySettingsToDom(saved);
@@ -344,9 +354,13 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   },
 
   refreshProjects: async () => {
-    const registeredProjects = await getDesktopClient()
-      .projectsList()
-      .catch(() => get().registeredProjects);
+    const request = ++latestProjectRefresh;
+    const previous = get().registeredProjects;
+    const registeredProjects = await getDesktopClient().projectsList().catch(() => null);
+    // A newer refresh or a completed add, update or removal owns the project list.
+    if (!registeredProjects || request !== latestProjectRefresh || previous !== get().registeredProjects) {
+      return;
+    }
     set((state) => {
       const keepSelected =
         state.settingsSelectedProject &&
@@ -505,20 +519,27 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
     const targetApproval =
       state.approvals.find((a) => a.id === id) ??
       state.backgroundTasks?.pendingApprovals?.find((a) => a.id === id);
-    const sessionId = targetApproval?.sessionId ?? state.activeSessionId ?? undefined;
+    if (!targetApproval) return;
+    const sessionId = targetApproval.sessionId || undefined;
     const sessionCwd = sessionId
       ? state.sessions.find((s) => s.id === sessionId)?.cwd
       : undefined;
     const targetCwd =
-      (targetApproval as { cwd?: string } | undefined)?.cwd || sessionCwd || state.cwd;
+      targetApproval.cwd || sessionCwd || state.cwd;
     if (!targetCwd) return;
-    await getDesktopClient().approvalsResolve({
+    if (sessionId && decision === "deny") state.setQueueHold(sessionId, "denied");
+    const result = await getDesktopClient().approvalsResolve({
       cwd: targetCwd,
       id,
       decision,
       ...(sessionId ? { sessionId } : {}),
       ...(responseValue !== undefined ? { responseValue } : {})
     });
+    if (!result.ok) {
+      set({ permissionNotice: state.locale === "zh"
+        ? "审批已失效或已处理，正在刷新列表。"
+        : "This approval is no longer pending. Refreshing the list." });
+    }
     await get().refreshGovernance(state.cwd || targetCwd);
   },
 

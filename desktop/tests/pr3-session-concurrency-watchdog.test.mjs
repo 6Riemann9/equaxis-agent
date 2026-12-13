@@ -1156,6 +1156,10 @@ test("P1-20, P1-24, P3-11, P1-25, P1-26, P2-39..40: Watchdog/LRU/并发竞态/�
     // P1-26: createSession 跨项目先清旧缓存并按目标项目 /repo-b 权限配置新建
     useDesktopStore.setState({
       cwd: "/repo-a",
+      registeredProjects: [
+        { id: "a", path: "/repo-a", name: "A", exists: true },
+        { id: "b", path: "/repo-b", name: "B", exists: true }
+      ],
       permissionMode: "auto",
       gitDiff: { cwd: "/repo-a", files: [], raw: "old diff" },
       reviewComments: [{ id: "c-old", filePath: "a.ts", side: "new", line: 1, body: "old", createdAt: 1 }]

@@ -1,3 +1,4 @@
+import { sumTurnUsage } from "../lib/chat-turn-groups";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -7,6 +8,7 @@ import {
   Pin,
   X
 } from "lucide-react";
+import { VerificationCard } from "./chat/VerificationCard";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { useIsSessionAborting } from "../lib/abort-state";
 import { formatApprovalSystemNoticeText } from "../lib/approval-display";
@@ -47,7 +49,7 @@ import { TodoProgressDock } from "./TodoProgressDock";
 import { UserAvatar } from "./UserAvatar";
 import { AskUserSummaryCard } from "./chat/AskUserSummaryCard";
 import { AssistantTurnWorkFold } from "./chat/AssistantTurnWorkFold";
-import { ChatContextMenu, useChatContextMenu } from "./chat/ChatContextMenu";
+import { ChatContextMenu, ChatHistory, useChatContextMenu } from "./chat/ChatContextMenu";
 import { buildDefaultChatFileMenuActions } from "./chat/ChatFileContextMenu";
 import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
 import {
@@ -127,16 +129,28 @@ export const ChatMessageItem: React.FC<{
         data-find-active={isActiveFindMatch ? "true" : undefined}
         className={`mx-auto w-full ${widthClass} ${isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/45" : ""}`}
       >
-        <div className="flex items-start gap-2.5 rounded-r-xl border-l-2 border-[var(--accent-primary)] bg-[var(--accent-soft)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
-          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
-          <div className="whitespace-pre-wrap leading-relaxed">
-            <HighlightedText
-              text={formatApprovalSystemNoticeText(message.text, locale)}
-              query={highlightQuery}
-              active={isActiveFindMatch}
-            />
+        {message.verification ? (
+          <VerificationCard verification={message.verification} locale={locale} active={isActiveFindMatch}>
+            {message.text && <HighlightedText text={message.text} query={highlightQuery} active={isActiveFindMatch} />}
+          </VerificationCard>
+        ) : (
+          <div className="flex items-start gap-2.5 rounded-r-xl border-l-2 border-[var(--accent-primary)] bg-[var(--accent-soft)]/70 px-3.5 py-2.5 text-[12.5px] text-[var(--text-primary)]">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
+            <div className="whitespace-pre-wrap leading-relaxed">
+              <HighlightedText
+                text={formatApprovalSystemNoticeText(message.text, locale)}
+                query={highlightQuery}
+                active={isActiveFindMatch}
+              />
+              {/\[MODEL_AUTH_(MISSING|REJECTED)\]/.test(message.text) && (
+                <button type="button" onClick={() => useDesktopStore.getState().openSettingsAt("models")}
+                  className="ml-2 rounded-md px-2 py-1 text-xs font-semibold text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]">
+                  {t("sx.live.toModels")} →
+                </button>
+              )}
+            </div>
           </div>
-        </div>
+        )}
       </div>
     );
   }
@@ -291,6 +305,7 @@ export const ChatMessageItem: React.FC<{
 
             {!turnGroup.isActive && (onFork || onTogglePin || copyText.trim().length > 0) && (
               <AssistantMessageActionBar
+                usage={sumTurnUsage(turnGroup.messages)}
                 timestamp={headerMsg.timestamp}
                 copyText={copyText}
                 locale={locale}
@@ -412,6 +427,7 @@ export const ChatMessageItem: React.FC<{
 
           {!message.streaming && (onFork || onTogglePin || message.text.trim().length > 0) && (
             <AssistantMessageActionBar
+              usage={message.usage}
               timestamp={message.timestamp}
               copyText={message.text}
               locale={locale}
@@ -1077,8 +1093,9 @@ export const ChatModeView: React.FC = () => {
           {planBannerNode}
           <div className="relative flex min-h-0 flex-1 flex-col">
             <ChatFindBar {...find.barProps} />
-            <div
+            <ChatHistory
               ref={scrollRef}
+              aria-label={t("chatTools.chatHistory")}
               data-testid="chat-mode-scroll"
               onScroll={handleScroll}
               onWheel={handleOuterWheel}
@@ -1087,7 +1104,7 @@ export const ChatModeView: React.FC = () => {
                 outerProgrammaticRef.current = false;
               }}
               onContextMenu={contextMenu.handleContextMenu}
-              className="flex-1 overflow-y-auto px-6 [overflow-anchor:none]"
+              className="flex-1 overflow-y-auto px-6 [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]"
             >
         <LoadOlderMessagesBanner
           windowMeta={windowMeta}
@@ -1162,7 +1179,7 @@ export const ChatModeView: React.FC = () => {
           })}
         </div>
         </ChatFileResolveContext.Provider>
-            </div>
+            </ChatHistory>
 
             {showScrollBottom && (
               <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center">

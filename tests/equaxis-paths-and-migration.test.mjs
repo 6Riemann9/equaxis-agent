@@ -33,6 +33,45 @@ function initGitRepo(dir) {
   execFileSync("git", ["commit", "-m", "init"], { cwd: dir, windowsHide: true, stdio: "ignore" });
 }
 
+test("fresh and legacy-only homes remain idempotent across startup", t => {
+  const homeDir = makeTmp(t, "equaxis-fresh-");
+  const migrate = () => migrateLegacyPiAgentDirIfNeeded({ homeDir, env: {} });
+  const from = path.join(homeDir, ".pi", "agent");
+  const to = path.join(homeDir, ".equaxis", "agent");
+  for (let attempt = 0; attempt < 2; attempt++) assert.equal(migrate().reason, "no-legacy-dir");
+  assert.equal(fs.existsSync(to), false);
+  fs.mkdirSync(from, { recursive: true });
+  fs.writeFileSync(path.join(from, "settings.json"), '{"theme":"dark"}');
+  assert.equal(migrate().copiedFiles, 1);
+  assert.equal(migrate().reason, "already-migrated");
+  assert.equal(fs.readFileSync(path.join(to, "settings.json"), "utf8"), '{"theme":"dark"}');
+  assert.equal(fs.readFileSync(path.join(from, "settings.json"), "utf8"), '{"theme":"dark"}');
+});
+
+test("partial migration retries missing files without overwriting new settings", t => {
+  const homeDir = makeTmp(t, "equaxis-retry-");
+  const migrate = () => migrateLegacyPiAgentDirIfNeeded({ homeDir, env: {} });
+  const from = path.join(homeDir, ".pi", "agent");
+  const to = path.join(homeDir, ".equaxis", "agent");
+  const marker = path.join(to, ".equaxis-migrated.json");
+  fs.mkdirSync(path.join(from, "sessions"), { recursive: true });
+  fs.writeFileSync(path.join(from, "settings.json"), "{}");
+  fs.writeFileSync(path.join(from, "sessions", "one.jsonl"), "one");
+  fs.mkdirSync(to, { recursive: true });
+  // A real filesystem conflict interrupts copying after settings.json.
+  fs.writeFileSync(path.join(to, "sessions"), "blocked");
+  assert.equal(migrate().reason, "error");
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(fs.readFileSync(path.join(to, "settings.json"), "utf8"), "{}");
+  fs.writeFileSync(path.join(to, "settings.json"), '{"theme":"new"}');
+  fs.renameSync(path.join(to, "sessions"), path.join(to, "sessions.bak"));
+  fs.writeFileSync(marker, '{"version":');
+  assert.equal(migrate().copiedFiles, 1);
+  assert.equal(migrate().reason, "already-migrated");
+  assert.equal(fs.readFileSync(path.join(to, "settings.json"), "utf8"), '{"theme":"new"}');
+  assert.equal(fs.readFileSync(path.join(to, "sessions", "one.jsonl"), "utf8"), "one");
+});
+
 test("migrateLegacyPiAgentDirIfNeeded: 非破坏性、不覆盖新文件、幂等迁移 ~/.pi/agent -> ~/.equaxis/agent", (t) => {
   const base = makeTmp(t, "equaxis-migrate-agent-");
   const homeDir = path.join(base, "home");
@@ -211,7 +250,7 @@ test("desktop WorkspaceAuthManager 激活外部 Git 仓时自动写 .git/info/ex
     scratchSessionsDir: path.join(base, "scratch"),
     repoRoot: REPO_ROOT
   });
-  mgr.authorizeWorkspace(extGit);
+  mgr.authorizeWorkspace(extGit, { initialWorkspace: true });
   const excludeText = fs.readFileSync(path.join(extGit, ".git", "info", "exclude"), "utf8");
   assert.ok(excludeText.includes(".equaxis/runtime/"));
   assert.equal(fs.existsSync(path.join(extGit, ".pi")), false);

@@ -1,15 +1,18 @@
 import React from "react";
-import { Check, Monitor } from "lucide-react";
+import { Check, Minus, Monitor, Plus } from "lucide-react";
 import type {
   AccentColorOption,
-  InterfaceFontOption,
   MotionPreference,
-  ResponseFontOption,
   TranscriptTextSize
 } from "@shared/protocol";
 import { selectByLocale, useT, type I18nKey } from "../../../lib/i18n";
 import { BRAND_THEME_META, BRAND_THEME_ORDER } from "../../../lib/spring";
+import {
+  formatZoomPercent, getCurrentAppZoomFactor, resetAppZoom, zoomInApp, zoomOutApp,
+  MAX_ZOOM_FACTOR, MIN_ZOOM_FACTOR, ZOOM_CHANGED_EVENT
+} from "../../../lib/window-zoom";
 import { useDesktopStore } from "../../../store/useDesktopStore";
+import { FontPicker, useFontCatalog } from "./FontPicker";
 import { SelectControl, SettingRow, SettingSection } from "../SettingsPrimitives";
 
 const ACCENT_PRESETS: Array<{
@@ -24,8 +27,42 @@ const ACCENT_PRESETS: Array<{
   { id: "amber", titleKey: "prefs.accent.amber", shortKey: "prefs.accent.amber", swatch: "#F59E0B" }
 ];
 
+function subscribeZoom(refresh: () => void) {
+  window.addEventListener(ZOOM_CHANGED_EVENT, refresh);
+  return () => window.removeEventListener(ZOOM_CHANGED_EVENT, refresh);
+}
+
+const ZoomRow: React.FC = () => {
+  const t = useT(useDesktopStore((s) => s.settings.appearance.locale));
+  const zoom = React.useSyncExternalStore(subscribeZoom, getCurrentAppZoomFactor, () => 1);
+  const percent = formatZoomPercent(zoom);
+  const button = "flex h-8 min-w-8 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] disabled:opacity-40";
+  return (
+    <SettingRow id="interface-zoom" title={t("brandMenu.zoom")} description={t("prefs.appearance.zoomDesc")}
+      control={
+        <div className="inline-flex items-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)]">
+          <button type="button" className={button} disabled={zoom <= MIN_ZOOM_FACTOR}
+            aria-label={t("brandMenu.zoomOut")} onClick={() => zoomOutApp()}>
+            <Minus size={16} />
+          </button>
+          <button type="button" className={`${button} w-16 text-[13px] font-medium tabular-nums`}
+            title={t("brandMenu.zoomReset")} aria-label={`${t("brandMenu.zoomReset")} (${percent})`}
+            onClick={() => resetAppZoom()}>
+            {percent}
+          </button>
+          <button type="button" className={button} disabled={zoom >= MAX_ZOOM_FACTOR}
+            aria-label={t("brandMenu.zoomIn")} onClick={() => zoomInApp()}>
+            <Plus size={16} />
+          </button>
+        </div>
+      }
+    />
+  );
+};
+
 export const AppearanceTab: React.FC = () => {
   const settings = useDesktopStore((s) => s.settings);
+  const fonts = useFontCatalog();
   const brandTheme = useDesktopStore((s) => s.brandTheme);
   const setBrandTheme = useDesktopStore((s) => s.setBrandTheme);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
@@ -33,14 +70,15 @@ export const AppearanceTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <SettingSection title={t("prefs.appearance.section")}>
+      <SettingSection id="theme" title={t("prefs.appearance.section")}>
         <div className="space-y-3 px-4 py-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+            <div className="text-[14px] font-medium text-[var(--text-primary)]">
               {t("prefs.appearance.themeMood")}
             </div>
             <button
               type="button"
+              aria-pressed={settings.appearance.theme === "system"}
               onClick={() =>
                 void updateSettings({
                   appearance: {
@@ -53,7 +91,7 @@ export const AppearanceTab: React.FC = () => {
                   }
                 })
               }
-              className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11.5px] font-medium transition-colors ${
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[13px] font-medium transition-colors ${
                 settings.appearance.theme === "system"
                   ? "border-[var(--accent-primary)] bg-[var(--bg-active)] text-[var(--text-primary)]"
                   : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
@@ -64,7 +102,7 @@ export const AppearanceTab: React.FC = () => {
             </button>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 @[500px]:grid-cols-3">
             {BRAND_THEME_ORDER.map((id) => {
               const meta = BRAND_THEME_META[id];
               const active = brandTheme === id;
@@ -72,11 +110,12 @@ export const AppearanceTab: React.FC = () => {
                 <button
                   key={id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setBrandTheme(id)}
                   className={`group flex flex-col gap-2.5 rounded-xl p-3 text-left transition-all active:scale-[0.985] ${
                     active
-                      ? "bg-[var(--bg-active)] ring-1.5 ring-[var(--accent-primary)]"
-                      : "bg-[var(--bg-canvas)]/65 ring-1 ring-[var(--border-subtle)]/80 hover:bg-[var(--bg-hover)] hover:ring-[var(--border-strong)]"
+                      ? "bg-[var(--bg-active)] ring-2 ring-[var(--accent-primary)]"
+                      : "bg-[var(--bg-canvas)] ring-1 ring-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:ring-[var(--border-strong)]"
                   }`}
                 >
                   <div
@@ -124,17 +163,17 @@ export const AppearanceTab: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="flex items-start justify-between gap-1.5">
+                  <div className="flex w-full items-start justify-between gap-1.5">
                     <div className="min-w-0">
-                      <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      <div className="text-[14px] font-medium text-[var(--text-primary)]">
                         {selectByLocale(t.locale, meta.nameZh, meta.nameEn)}
                       </div>
-                      <div className="mt-0.5 line-clamp-1 text-[10.5px] text-[var(--text-muted)]">
+                      <div className="mt-0.5 text-[12px] leading-5 text-[var(--text-secondary)]">
                         {selectByLocale(t.locale, meta.descZh, meta.descEn)}
                       </div>
                     </div>
                     {active && (
-                      <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                      <Check className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
                     )}
                   </div>
                 </button>
@@ -144,6 +183,7 @@ export const AppearanceTab: React.FC = () => {
         </div>
 
         <SettingRow
+          id="accent"
           title={t("prefs.appearance.accentColor")}
           control={
             <div className="flex flex-wrap items-center gap-1.5">
@@ -154,9 +194,10 @@ export const AppearanceTab: React.FC = () => {
                   <button
                     key={preset.id}
                     type="button"
+                    aria-pressed={active}
                     title={t(preset.titleKey)}
                     onClick={() => void updateSettings({ appearance: { accentColor: preset.id } })}
-                    className={`flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-all ${
+                    className={`flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors ${
                       active
                         ? "bg-[var(--bg-active)] text-[var(--text-primary)] ring-1 ring-[var(--accent-primary)]"
                         : "bg-[var(--bg-input)]/80 text-[var(--text-secondary)] ring-1 ring-[var(--border-subtle)]/75 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -174,18 +215,18 @@ export const AppearanceTab: React.FC = () => {
           }
         />
 
+        <ZoomRow />
+      </SettingSection>
+
+      <SettingSection id="fonts" title={t("prefs.appearance.typography")}>
         <SettingRow
           title={t("prefs.appearance.interfaceFont")}
           description={t("prefs.appearance.interfaceFontDesc")}
           control={
-            <SelectControl<InterfaceFontOption>
+            <FontPicker kind="interface" catalog={fonts}
+              label={t("prefs.appearance.interfaceFont")}
               value={settings.appearance.interfaceFont}
               onChange={(interfaceFont) => void updateSettings({ appearance: { interfaceFont } })}
-              options={[
-                { value: "sans", label: t("prefs.appearance.fontSansDefault") },
-                { value: "system", label: t("prefs.appearance.fontSystem") },
-                { value: "serif", label: t("prefs.appearance.fontSerif") }
-              ]}
             />
           }
         />
@@ -194,14 +235,10 @@ export const AppearanceTab: React.FC = () => {
           title={t("prefs.appearance.responseFont")}
           description={t("prefs.appearance.responseFontDesc")}
           control={
-            <SelectControl<ResponseFontOption>
+            <FontPicker kind="response" catalog={fonts}
+              label={t("prefs.appearance.responseFont")}
               value={settings.appearance.responseFont}
               onChange={(responseFont) => void updateSettings({ appearance: { responseFont } })}
-              options={[
-                { value: "sans", label: t("prefs.appearance.fontSansDefault") },
-                { value: "serif", label: t("prefs.appearance.fontSerifQuiet") },
-                { value: "mono", label: t("prefs.appearance.fontMono") }
-              ]}
             />
           }
         />
@@ -239,14 +276,19 @@ export const AppearanceTab: React.FC = () => {
         />
       </SettingSection>
 
-      {/* 实时人文排版预览（随字体、字号与暗亮色实时联动） */}
       <SettingSection
         title={t("prefs.appearance.specimenTitle")}
         description={t("prefs.appearance.specimenDesc")}
       >
-        <div className="space-y-2.5 bg-[var(--bg-canvas)]/55 px-4 py-3.5">
+        <div className="flex flex-wrap items-baseline gap-x-5 gap-y-2 px-4 py-3.5">
+          <span className="w-24 text-[13px] text-[var(--text-muted)]">{t("prefs.appearance.interfaceFont")}</span>
+          <span data-testid="interface-font-preview" className="text-[14px]">{t("prefs.appearance.interfaceSample")}</span>
+        </div>
+        <div className="flex flex-wrap items-baseline gap-x-5 gap-y-2 px-4 py-3.5">
+          <span className="w-24 text-[13px] text-[var(--text-muted)]">{t("prefs.appearance.responseFont")}</span>
           <div
-            className="equaxis-markdown text-[var(--text-primary)]"
+            data-testid="response-font-preview"
+            className="equaxis-markdown min-w-0 flex-[1_1_260px] text-[var(--text-primary)]"
             style={{
               fontFamily: "var(--font-response)",
               fontSize: "var(--font-transcript-size)"
@@ -259,10 +301,6 @@ export const AppearanceTab: React.FC = () => {
               </code>
               {t("prefs.appearance.specimenAfter")}
             </p>
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 font-mono text-[11px] text-[var(--text-muted)]">
-            <span>Recursive Variable · 霞鹜文楷 · Maple Mono</span>
-            <span className="tabular-nums">{"0 != 1 => true  // ligatures"}</span>
           </div>
         </div>
       </SettingSection>

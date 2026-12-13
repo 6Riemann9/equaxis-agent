@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { _electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
 import { assertUiInvariants } from "./ui-invariants";
 
@@ -64,7 +64,7 @@ interface IsolatedDesktopHarness {
   cleanup: () => Promise<void>;
 }
 
-async function launchIsolatedDesktop(): Promise<IsolatedDesktopHarness> {
+async function launchIsolatedDesktop(scaleFactor?: number): Promise<IsolatedDesktopHarness> {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pw-electron-"));
   const repoDir = path.join(tempDir, "repo");
   const e2eHomeDir = path.join(tempDir, "home");
@@ -91,6 +91,7 @@ async function launchIsolatedDesktop(): Promise<IsolatedDesktopHarness> {
     executablePath: electronPath,
     args: [
       mainEntry,
+      ...(scaleFactor ? [`--force-device-scale-factor=${scaleFactor}`] : []),
       "--no-sandbox",
       "--disable-gpu",
       "--disable-dev-shm-usage",
@@ -400,7 +401,10 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       await expect(window.locator("main")).toContainText("[HOOK_TOOL_DONE]");
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 15_000 });
 
-      const hooksLogPath = path.join(repoDir, ".pi", "runtime", "hooks-log.jsonl");
+      const { defaultHooksLogPath } = await import(pathToFileURL(
+        path.resolve(desktopRoot, "..", "packages/protocol/hooks-schema.mjs")
+      ).href);
+      const hooksLogPath = defaultHooksLogPath(repoDir, { homeDir: e2eHomeDir });
       await expect.poll(() => fs.existsSync(hooksLogPath), { timeout: 15_000 }).toBe(true);
       const logLines = fs
         .readFileSync(hooksLogPath, "utf8")
@@ -468,4 +472,206 @@ test.describe("Equaxis Desktop Electron 6 条核心主路径 E2E", () => {
       await ctx.cleanup();
     }
   });
+});
+
+test("陪伴 · mascot settings, persistence and session reactions", async ({}, testInfo) => {
+  // Reproduce fractional Windows scaling even on a 100% test display.
+  const ctx = await launchIsolatedDesktop(process.platform === "win32" ? 1.75 : undefined);
+  try {
+    const { window: page, pageErrors, electronApp } = ctx;
+    const mascotWindows = () => electronApp.windows().filter((w) => w.url().endsWith("/mascot.html"));
+    const getMascot = async () => {
+      await expect.poll(() => mascotWindows().length).toBe(1);
+      const win = mascotWindows()[0];
+      win.on("pageerror", (err) => pageErrors.push(err));
+      await expect.poll(() => win.locator("#mascot").evaluate((i: HTMLImageElement) => i.naturalWidth)).toBe(256);
+      return win;
+    };
+    const bounds = () => electronApp.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().endsWith("/mascot.html"));
+      return win && {
+        ...win.getBounds(), visible: win.isVisible(), top: win.isAlwaysOnTop(),
+        focusable: win.isFocusable(), resizable: win.isResizable()
+      };
+    });
+    const dialog = page.getByTestId("mascot-settings");
+    const select = (key: string) => dialog.locator('[data-seg-val="' + key + '"]').click();
+    const screenshot = async (name: string, target = page) => {
+      if (target !== page) await target.locator("#mascot").evaluate((img: HTMLImageElement) => img.decode());
+      await target.screenshot({
+        path: testInfo.outputPath(name + ".png"), animations: "disabled", scale: "css", omitBackground: target !== page
+      });
+    };
+
+    await createSessionFromSidebar(page);
+    await expect(page.getByTestId("session-mascot")).toHaveCount(0);
+    const pet = await getMascot();
+    const sprite = pet.locator("#mascot");
+    await expect.poll(bounds).toMatchObject({ visible: true, top: true, focusable: false, resizable: false });
+    expect(await pet.evaluate(() => "equaxis" in window)).toBe(false);
+    await pet.emulateMedia({ reducedMotion: "reduce" });
+    await expect(sprite).toHaveAttribute("src", /jade-(wave|rest)-still/);
+    await pet.emulateMedia({ reducedMotion: "no-preference" });
+    await expect(sprite).toHaveAttribute("src", /jade-(wave|rest)\.webp/);
+    await screenshot("floating", pet);
+
+    const initial = (await bounds())!;
+    const expectSize = async (edge: number) => {
+      const { width, height } = (await bounds())!;
+      // Electron rounds the two edges outward when converting native pixels to DIPs.
+      const drift = Math.max(Math.abs(width - edge), Math.abs(height - edge));
+      expect(drift, `Window is ${width} × ${height} DIP`).toBeLessThanOrEqual(1);
+    };
+    await expectSize(208);
+    await pet.mouse.move(104, 94);
+    await expect(pet.locator("body")).toHaveClass(/hovering/);
+    await pet.mouse.move(2, 2);
+    await expect(pet.locator("body")).not.toHaveClass(/hovering/);
+    await pet.mouse.click(2, 2, { button: "right" });
+    await expect(dialog).toHaveCount(0);
+    await pet.mouse.move(104, 94);
+    await expect(pet.locator("body")).toHaveClass(/hovering/);
+    await pet.mouse.down();
+    // A single jump misses cumulative rounding during a real drag on Windows at 175%.
+    await pet.mouse.move(92, 85, { steps: 28 });
+    await expectSize(208);
+    await pet.mouse.move(104, 94, { steps: 28 });
+    await pet.mouse.move(48, 46);
+    await pet.mouse.up();
+    await expectSize(208);
+    await expect.poll(async () => (await bounds())!.x).toBeLessThan(initial.x - 40);
+    await expect.poll(async () => (await bounds())!.y).toBeLessThan(initial.y - 35);
+    await expect(sprite).toHaveAttribute("data-pose", /wave|rest/);
+    await pet.mouse.click(104, 84);
+    await expect(sprite).toHaveAttribute("data-pose", "happy");
+    await screenshot("happy", pet);
+    await pet.mouse.click(104, 154);
+    await expect(sprite).toHaveAttribute("data-pose", "wave");
+
+    const workbench = await electronApp.browserWindow(page);
+    await workbench.evaluate((w) => w.minimize());
+    await expect.poll(() => workbench.evaluate((w) => w.isMinimized())).toBe(true);
+    await expect.poll(async () => (await bounds())?.visible).toBe(true);
+    await pet.mouse.click(104, 94, { button: "right" });
+    await expect.poll(() => workbench.evaluate((w) => w.isMinimized())).toBe(false);
+    await expect(dialog).toBeVisible();
+    await expect(page.getByTestId("settings-tab-mascot")).toHaveAttribute("aria-current", "page");
+    await expect.poll(() => dialog.locator("img").evaluateAll((items: HTMLImageElement[]) =>
+      items.every((img) => img.complete && img.naturalWidth > 0))).toBe(true);
+    await screenshot("settings");
+    const preview = dialog.getByTestId("mascot-try");
+    const bubble = pet.locator("#bubble");
+    const beforeTalk = (await bounds())!;
+    const spriteBefore = (await sprite.boundingBox())!;
+    await preview.click();
+    await expect(bubble).toHaveAttribute("data-kind", "preview");
+    const withTalk = (await bounds())!;
+    expect(Math.abs(withTalk.y + withTalk.height - beforeTalk.y - beforeTalk.height)).toBeLessThanOrEqual(1);
+    const spriteAfter = (await sprite.boundingBox())!;
+    expect(spriteAfter.height).toBeCloseTo(spriteBefore.height, 2);
+    expect(spriteAfter.width).toBeCloseTo(spriteBefore.width, 2);
+    await screenshot("preview", pet);
+    await bubble.click();
+    await expect(bubble).toBeHidden();
+    await expectSize(208);
+    await preview.click();
+    await expect(bubble).toBeVisible();
+    const { x, y, width, height } = (await sprite.boundingBox())!;
+    await pet.mouse.move(x + width / 2, y + height * 0.45);
+    await pet.mouse.down();
+    await pet.mouse.move(x + width / 2 - 24, y + height * 0.45, { steps: 8 });
+    await pet.mouse.up();
+    await expect(bubble).toBeVisible();
+    await expect.poll(async () => (await bounds())!.x).toBeLessThan(beforeTalk.x - 10);
+    await expect.poll(async () => Math.abs((await bounds())!.width - beforeTalk.width)).toBeLessThanOrEqual(1);
+    await select("off");
+    await expect(preview).toBeDisabled();
+    await expect(bubble).toBeHidden();
+    await expectSize(208);
+    await select("chatty");
+    await expect(preview).toBeEnabled();
+    await dialog.getByTestId("mascot-pose-happy").click();
+    await expect(dialog.getByTestId("mascot-preview")).toHaveAttribute("data-pose", "happy");
+    await select("fixed");
+    await select("large");
+    await select("office");
+    await expect(dialog.getByTestId("mascot-pose-happy")).toHaveCount(0);
+    await dialog.getByTestId("mascot-pose-read").click();
+    await dialog.getByRole("switch", { name: /播放动画|Play animations/ }).click();
+    await page.keyboard.press("Escape");
+    await expect(sprite).toHaveAttribute("src", /office-read-still/);
+    await expect.poll(async () => Math.abs((await bounds())!.width - 256)).toBeLessThanOrEqual(1);
+    await expectSize(256);
+    const position = await bounds();
+    await page.reload();
+    await expect(page.getByTestId("composer-textarea")).toBeVisible();
+    await expect(sprite).toHaveAttribute("src", /office-read-still/);
+    await screenshot("office", pet);
+
+    await pet.mouse.click(128, 110, { button: "right" });
+    await expect(dialog.locator('[data-seg-val="chatty"]')).toHaveAttribute("aria-pressed", "true");
+    await select("auto");
+    const enabled = dialog.getByRole("switch", { name: /桌面悬浮窗|Floating desktop mascot/ });
+    await enabled.click();
+    await expect.poll(() => mascotWindows().length).toBe(0);
+    await enabled.click();
+    const newPet = await getMascot();
+    const mascot = newPet.locator("#mascot");
+    // Windows may round DIP rectangles outwards by one pixel at fractional scales.
+    const distance = async (expected: NonNullable<typeof position>) => {
+      const current = (await bounds())!;
+      return Math.max(...(["width", "height", "x", "y"] as const).map((k) => Math.abs(current[k] - expected[k])));
+    };
+    await expect.poll(() => distance(position!)).toBeLessThanOrEqual(1);
+    await select("jade");
+    await select("medium");
+    await expect.poll(async () => Math.abs((await bounds())!.width - 208)).toBeLessThanOrEqual(1);
+    await dialog.getByTestId("mascot-reset").click();
+    await expect.poll(() => distance(initial)).toBeLessThanOrEqual(1);
+    await page.keyboard.press("Escape");
+    const send = async (text: string) => {
+      await page.getByTestId("composer-textarea").fill(text);
+      await page.getByTestId("composer-send-btn").click();
+    };
+    const speech = newPet.locator("#bubble");
+    await send("[E2E:SLOW_REPLY:mascot:2600] 检查项目");
+    await expect(mascot).toHaveAttribute("data-pose", "type");
+    await expect(speech).toHaveAttribute("data-kind", "reply");
+    await expect(speech).not.toContainText("检查项目");
+    await screenshot("working", newPet);
+    await expect(mascot).toHaveAttribute("data-pose", "cheer");
+    await expect(speech).toHaveAttribute("data-kind", "done");
+    await screenshot("done", newPet);
+    await expect(mascot).toHaveAttribute("data-pose", "rest");
+    await send("[E2E_APPROVAL] 等待确认");
+    await expect(mascot).toHaveAttribute("data-pose", "offer");
+    await expect(speech).toHaveAttribute("data-kind", "approval");
+    await screenshot("approval", newPet);
+    await page.getByTestId("inline-approvals-bar").getByRole("button", { name: /拒绝|Deny/i }).click();
+    await expect(page.getByTestId("inline-approvals-bar")).toBeHidden();
+    await expect(page.getByTestId("composer-send-btn")).toBeVisible();
+    await expect(mascot).toHaveAttribute("data-pose", "rest");
+    await expect(speech).toBeHidden();
+    await expectSize(208);
+    await page.locator('[data-nav-mode="chat"]').click();
+    await expect(mascot).toBeVisible();
+    await page.getByTestId("composer-textarea").fill("没有发送的草稿");
+    await page.getByRole("button", { name: /打开设置|Open settings/i }).click();
+    const search = page.getByPlaceholder(/搜索设置|Search settings/);
+    await search.fill("捧杯");
+    await search.press("Enter");
+    await expect(dialog).toBeVisible();
+    await expect(page.locator("#mascot-behavior")).toBeFocused();
+    await dialog.getByTestId("mascot-pose-focus").click();
+    await select("fixed");
+    await page.keyboard.press("Escape");
+    await expect(mascot).toHaveAttribute("src", /jade-focus-still/);
+    await expect(page.getByTestId("composer-textarea")).toHaveValue("没有发送的草稿");
+    await expect(page.getByTestId("session-mascot")).toHaveCount(0);
+    expect(mascotWindows()).toHaveLength(1);
+    await assertUiInvariants(page, "mascot");
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await ctx.cleanup();
+  }
 });

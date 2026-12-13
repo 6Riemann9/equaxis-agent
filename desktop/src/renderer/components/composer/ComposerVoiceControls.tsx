@@ -329,7 +329,7 @@ export function useVoiceDictation({
     clearVoiceError: () => setVoiceError(null),
     openVoiceSettings: () => {
       setVoiceError(null);
-      openSettingsAt("system");
+      openSettingsAt("voice");
     },
     toggleVoiceDictation: handleToggleVoiceDictation
   };

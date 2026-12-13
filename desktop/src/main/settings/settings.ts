@@ -9,7 +9,6 @@ import type {
   DesktopSettings,
   DesktopSettingsPatch,
   InactiveArchivePolicy,
-  InterfaceFontOption,
   MidTurnSendMode,
   MotionPreference,
   NetworkProfile,
@@ -17,7 +16,6 @@ import type {
   OutputStyleOption,
   PermissionMode,
   ProxyMode,
-  ResponseFontOption,
   SettingsExportBundle,
   SettingsImportResult,
   ThemePreference,
@@ -26,6 +24,8 @@ import type {
   WindowCloseBehavior,
   WorktreeLocationOption
 } from "../../shared/protocol.js";
+import { isDesktopFontChoice } from "../../shared/fonts.js";
+import { DEFAULT_MASCOT, mergeMascotSettings } from "../../shared/mascot.js";
 import {
   ALL_WORKBENCH_SHORTCUT_ACTIONS,
   DEFAULT_WORKBENCH_SHORTCUTS,
@@ -56,8 +56,6 @@ const VALID_THEMES = new Set<ThemePreference>(["system", "light", "dark"]);
 const VALID_BRAND_THEMES = new Set<BrandThemeId>(["obsidian", "celadon", "atelier"]);
 const VALID_ACCENTS = new Set<AccentColorOption>(["teal", "cobalt", "emerald", "amber"]);
 const VALID_LOCALES = new Set<"zh" | "en">(["zh", "en"]);
-const VALID_INTERFACE_FONTS = new Set<InterfaceFontOption>(["sans", "system", "serif"]);
-const VALID_RESPONSE_FONTS = new Set<ResponseFontOption>(["serif", "sans", "mono"]);
 const VALID_TRANSCRIPT_SIZES = new Set<TranscriptTextSize>(["small", "medium", "large"]);
 const VALID_MOTIONS = new Set<MotionPreference>(["system", "full", "reduced"]);
 const VALID_LIGHT_CODE_THEMES = new Set<CodeThemeLight>([
@@ -164,6 +162,7 @@ export function createDefaultDesktopSettings(): DesktopSettings {
       transcriptWidth: "narrow",
       defaultTranscriptView: "normal",
       midTurnSendMode: "queue",
+      recoverTextQueueOnReload: false,
       defaultPermissionMode: "default",
       allowBypassInSandbox: false,
       parallelWorkflows: false,
@@ -219,6 +218,7 @@ export function createDefaultDesktopSettings(): DesktopSettings {
     },
     shortcuts: { ...DEFAULT_WORKBENCH_SHORTCUTS },
     browser: createDefaultBrowserSettings(),
+    mascot: { ...DEFAULT_MASCOT },
     voice: createDefaultVoiceSettings(),
     tts: createDefaultTtsSettings(),
     layoutPresets: createDefaultLayoutPresetsSettings()
@@ -254,8 +254,8 @@ function sanitizeAppearanceSection(rawAppearance: unknown, out: DesktopSettings[
   if (isEnumValue(VALID_BRAND_THEMES, a.brandTheme)) out.brandTheme = a.brandTheme;
   if (isEnumValue(VALID_ACCENTS, a.accentColor)) out.accentColor = a.accentColor;
   if (isEnumValue(VALID_LOCALES, a.locale)) out.locale = a.locale;
-  if (isEnumValue(VALID_INTERFACE_FONTS, a.interfaceFont)) out.interfaceFont = a.interfaceFont;
-  if (isEnumValue(VALID_RESPONSE_FONTS, a.responseFont)) out.responseFont = a.responseFont;
+  if (isDesktopFontChoice(a.interfaceFont)) out.interfaceFont = a.interfaceFont;
+  if (isDesktopFontChoice(a.responseFont)) out.responseFont = a.responseFont;
   if (isEnumValue(VALID_TRANSCRIPT_SIZES, a.transcriptTextSize)) {
     out.transcriptTextSize = a.transcriptTextSize;
   }
@@ -292,6 +292,7 @@ function sanitizeCodeSection(rawCode: unknown, out: DesktopSettings["code"]): bo
   if (isEnumValue(VALID_MID_TURN_SEND_MODES, c.midTurnSendMode)) {
     out.midTurnSendMode = c.midTurnSendMode;
   }
+  if (typeof c.recoverTextQueueOnReload === "boolean") out.recoverTextQueueOnReload = c.recoverTextQueueOnReload;
   if (isEnumValue(VALID_PERMISSION_MODES, c.defaultPermissionMode)) {
     out.defaultPermissionMode = c.defaultPermissionMode;
   }
@@ -497,6 +498,7 @@ function sanitizeSettingsWithBase(
     },
     shortcuts: { ...base.shortcuts },
     browser: sanitizeBrowserSettings(raw?.browser, base.browser, strict),
+    mascot: mergeMascotSettings(raw?.mascot, base.mascot),
     voice: sanitizeVoiceSettings(raw?.voice, base.voice, strict),
     tts: sanitizeTtsSettings(raw?.tts, base.tts, strict),
     layoutPresets: sanitizeLayoutPresetsSettings(raw?.layoutPresets, base.layoutPresets, strict)

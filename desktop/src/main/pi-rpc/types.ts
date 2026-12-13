@@ -66,6 +66,7 @@ export interface PiCodingAgentModule {
 export interface PendingApprovalDialogEntry {
   id: string;
   approvalId: string;
+  toolCallId?: string;
   method: "select" | "confirm" | "input" | "editor";
   options?: string[];
   placeholder?: string;

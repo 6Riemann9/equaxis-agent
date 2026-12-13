@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import type {
   CodeThemeDark,
   CodeThemeLight,
@@ -17,6 +17,7 @@ import {
   SettingSection,
   ToggleSwitch
 } from "../SettingsPrimitives";
+import { FontPicker, useFontCatalog } from "./FontPicker";
 import { CodeDiffPreview } from "./CodeDiffPreview";
 
 const LIGHT_CODE_THEMES: Array<{ value: CodeThemeLight; label: string }> = [
@@ -40,15 +41,15 @@ export const CodeTab: React.FC = () => {
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const t = useT(settings.appearance.locale);
 
-  const [codeFontInput, setCodeFontInput] = useState(settings.code.codeFont);
-  useEffect(() => {
-    setCodeFontInput(settings.code.codeFont);
-  }, [settings.code.codeFont]);
+  const [saveQueueError, setSaveQueueError] = useState(false);
+  const [savingQueue, setSavingQueue] = useState(false);
+  const queueRecoveryEnabled = useDesktopStore(s => s.queueRecoveryEnabled);
+  const fonts = useFontCatalog();
 
   return (
     <div className="space-y-6">
       {/* Code appearance with live Shiki Light/Dark diff previews */}
-      <SettingSection
+      <SettingSection id="code-themes"
         title={t("prefs.code.appearance")}
         description={t("prefs.code.appearanceDesc")}
       >
@@ -64,7 +65,7 @@ export const CodeTab: React.FC = () => {
               mode="light"
               themeId={settings.code.lightCodeTheme}
               fontSize={settings.code.codeFontSize}
-              fontFamily={codeFontInput}
+              fontFamily={settings.code.codeFont}
             />
           </div>
           <div className="min-w-0 space-y-2">
@@ -78,29 +79,20 @@ export const CodeTab: React.FC = () => {
               mode="dark"
               themeId={settings.code.darkCodeTheme}
               fontSize={settings.code.codeFontSize}
-              fontFamily={codeFontInput}
+              fontFamily={settings.code.codeFont}
             />
           </div>
         </div>
 
         <SettingRow
+          id="code-font"
           title={t("prefs.code.codeFont")}
           control={
-            <input
-              value={codeFontInput}
-              onChange={(e) => setCodeFontInput(e.target.value)}
-              onBlur={() => {
-                if (codeFontInput.trim() !== settings.code.codeFont) {
-                  void updateSettings({ code: { codeFont: codeFontInput.trim() } });
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  void updateSettings({ code: { codeFont: codeFontInput.trim() } });
-                }
-              }}
-              placeholder={t("prefs.code.codeFontPlaceholder")}
-              className="h-8 w-44 max-w-full rounded-lg border border-[var(--border-strong)]/80 bg-[var(--bg-input)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none transition-all focus:border-[var(--accent-primary)] focus:ring-2 focus:ring-[var(--accent-soft)]"
+            <FontPicker kind="code" catalog={fonts} label={t("prefs.code.codeFont")}
+              value={settings.code.codeFont ? `local:${settings.code.codeFont}` : "mono"}
+              onChange={(choice) => void updateSettings({
+                code: { codeFont: choice.startsWith("local:") ? choice.slice(6) : "" }
+              })}
             />
           }
         />
@@ -124,7 +116,7 @@ export const CodeTab: React.FC = () => {
         />
       </SettingSection>
 
-      <SettingSection title={t("prefs.code.transcriptLayout")}>
+      <SettingSection id="transcript-layout" title={t("prefs.code.transcriptLayout")}>
         <SettingRow
           title={t("prefs.code.transcriptWidth")}
           control={
@@ -159,7 +151,29 @@ export const CodeTab: React.FC = () => {
 
       <SettingSection title={t("prefs.code.sessions")}>
         <MidTurnSendModeSetting isZh={t.locale === "zh"} value={settings.code.midTurnSendMode ?? "queue"} onChange={(midTurnSendMode) => void updateSettings({ code: { midTurnSendMode } })} />
+        <div id="code-queue" data-testid="queue-recovery-setting">
+          <SettingRow
+            title={t("queue.recoveryTitle")}
+            description={t("queue.recoveryDesc")}
+            control={
+              <ToggleSwitch
+                checked={queueRecoveryEnabled === true}
+                disabled={savingQueue}
+                label={t("queue.recoveryTitle")}
+                onChange={(recoverTextQueueOnReload) => {
+                  setSaveQueueError(false);
+                  setSavingQueue(true);
+                  void updateSettings({ code: { recoverTextQueueOnReload } }, { throwOnError: true })
+                    .catch(() => setSaveQueueError(true))
+                    .finally(() => setSavingQueue(false));
+                }}
+              />
+            }
+          />
+          {saveQueueError && <p role="alert" className="text-xs text-[var(--status-danger)]">{t("queue.settingFailed")}</p>}
+        </div>
         <SettingRow
+          id="code-bypass"
           title={t("prefs.code.allowBypass")}
           description={t("prefs.code.allowBypassDesc")}
           control={
@@ -181,6 +195,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
+          id="code-parallel"
           title={t("prefs.code.keepAwakeWorking")}
           control={
             <ToggleSwitch
@@ -201,6 +216,7 @@ export const CodeTab: React.FC = () => {
           }
         />
         <SettingRow
+          id="code-sessions"
           title={t("prefs.code.archiveInactive")}
           control={
             <SelectControl<InactiveArchivePolicy>

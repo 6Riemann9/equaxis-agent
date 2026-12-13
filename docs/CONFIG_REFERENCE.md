@@ -116,6 +116,8 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `reliability.limits.maxRepeatedCalls` | integer (min 1, max 50) | `3` | Required · 同一工具与参数签名连续重复调用的上限 (1..50)，防止模型死循环。 |
 | `reliability.toolRouting.enabled` | boolean | `true` | Required · 启用工具候选安全与能力匹配度排序路由策略。 |
 | `reliability.toolRouting.maxCandidates` | integer (min 1, max 50) | `5` | Required · tool_search 在未显式传入 limit 时的默认最大返回候选数量 (1..50)。 |
+| `reliability.costBrake.warnThresholds` | array<number> | `[0.8,0.9,0.95]` | — |
+| `reliability.costBrake.slowToolThresholdMs` | integer (min 0, max 600000) | `15000` | — |
 | `reliability.costBrake.enabled` | boolean | `true` | Required · 单会话累计花费达到预算上限时自动刹车，防止异常循环烧费。 |
 | `reliability.costBrake.maxSessionCostUsd` | number (min 0.01) | `2` | Required · 会话估算开销超过该美元限额（>= 0.01）后停止继续调度工具。 |
 | `reliability.costBrake.warnAtFraction` | number (min 0.1, max 1) | `0.8` | Required · 花费达到单会话预算该比例（如 0.8 即 80%）时提前发出成本提醒。 |
@@ -130,6 +132,12 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 
 | Key | Type / Constraints | Default | Notes |
 |---|---|---|---|
+| `memory.crossProject.enabled` | boolean | `false` | — |
+| `memory.crossProject.authorizedProjects` | array<string> | `[]` | — |
+| `memory.crossProject.storeDir` | string | `""` | — |
+| `memory.crossProject.recallLimit` | integer (min 1, max 30) | `3` | — |
+| `memory.crossProject.minConfidence` | number (min 0, max 1) | `0.35` | — |
+| `memory.crossProject.halfLifeDays` | integer (min 1, max 3650) | `30` | — |
 | `memory.enabled` | boolean | `true` | Restart/reload required · 开启后支持跨会话 MEMORY.md 与笔记读写、自动召回及 Dream 知识沉淀。 |
 | `memory.backend` | enum: `"file"` \| `"unconfigured"` | `"file"` | Restart/reload required · 默认使用纯 Node 文件式四层记忆后端。 |
 | `memory.storage` | enum: `"project-global"` \| `"workspace"` | `"project-global"` | Restart/reload required · project-global 按仓库哈希隔离存放在 ~/.equaxis；workspace 存放在项目目录内。 |
@@ -177,8 +185,8 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 |---|---|---|---|
 | `codeGraph.enabled` | boolean | `true` | Required · Restart/reload required · 支持通过 code_graph_query 查询跨文件定义与引用关系。 |
 | `codeGraph.rootDir` | string (minLen 1) | `".equaxis/runtime/code-graph"` | Required · Restart/reload required · 代码图谱索引产物默认存入用户隔离运行态目录（支持相对路径覆盖）。 |
-| `codeGraph.includeDirs` | array<string> | `["src"]` | Required · 指定要纳入代码图谱扫描的源码子目录（如 src、packages）。 |
-| `codeGraph.maxFiles` | integer (min 1, max 100000) | `2000` | Required · 代码图谱扫描文件的最大数量上限 (1..100,000)。 |
+| `codeGraph.includeDirs` | array<string> | `[]` | Required · 指定要纳入代码图谱扫描的源码子目录（如 src、packages）。 |
+| `codeGraph.maxFiles` | integer (min 1, max 100000) | `2500` | Required · 代码图谱扫描文件的最大数量上限 (1..100,000)。 |
 | `codeGraph.rebuildIfStaleMs` | integer (min 60000) | `21600000` | Required |
 
 ### `goalState`
@@ -254,6 +262,10 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `compaction.keepRecentTokens` | integer (min 0) | `20000` | 压缩时完整保留近期交互消息的 Token 预算。 |
 | `compaction.midTurnEnabled` | boolean | `true` | 防止单轮连续大量读文件或终端输出导致中途直接溢窗。 |
 | `compaction.autoContinue` | boolean | `true` | 压缩完成后配合 Todos 任务图无缝自动继续执行。 |
+| `compaction.contextHygiene.maxPins` | integer (min 1, max 64) | `8` | — |
+| `compaction.contextHygiene.maxPinTotalBytes` | integer (min 1, max 65536) | `4096` | — |
+| `compaction.contextHygiene.maxPinItemBytes` | integer (min 1, max 16384) | `1024` | — |
+| `compaction.contextHygiene.maxDiscardedBranches` | integer (min 1, max 128) | `16` | — |
 | `compaction.contextHygiene.spillByteLimit` | integer (min 4096, max 524288) | `32768` | 非结构化工具输出超过该字节数 (4096..524288) 后转储为磁盘日志并用头尾预览替换（检查类工具放宽 2x）。 |
 | `compaction.contextHygiene.spillLineLimit` | integer (min 50, max 5000) | `300` | 非结构化工具输出超过该行数 (50..5000) 后触发头尾预览与磁盘转储（检查类工具放宽 3x）。 |
 | `compaction.contextHygiene.headLines` | integer (min 10, max 500) | `60` | 工具输出触发溢写转储时，上下文内联预览保留的开头行数 (10..500，默认 60)。 |

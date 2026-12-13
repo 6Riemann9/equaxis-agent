@@ -318,8 +318,8 @@ test("NativeClient 转发 checkpoint.* RPC 且 checkpoint-ops 强制校验授权
             ? { checkpoints: [{ id: "chk_ops_1", commit: "abc", label: "ops", createdAt: "2026-12-06T00:00:00Z", fileCount: 1, changedCount: 1, skippedLargeFiles: 0 }], shadowDir: ".pi/s.git", elapsedMs: 1 }
             : req.method === "checkpoint.diff"
               ? { from: req.params.from, to: null, files: [], added: 0, removed: 0, unifiedDiff: "", truncated: false, shadowDir: ".pi/s.git", elapsedMs: 1 }
-              : req.method === "checkpoint.restore"
-                ? { ok: true, id: req.params.id, commit: "abc", dryRun: Boolean(req.params.dryRun), restoredFiles: [], deletedFiles: [], restoredCount: 0, deletedCount: 0, skippedLargeFiles: 0, shadowDir: ".pi/s.git", elapsedMs: 1 }
+              : req.method === "checkpoint.restore" || req.method === "checkpoint.restoreVerified"
+                ? { ok: true, id: req.params.id, commit: "abc", dryRun: Boolean(req.params.dryRun), previewHash: "shadow-v1:" + "a".repeat(64), restoredFiles: [], deletedFiles: [], restoredCount: 0, deletedCount: 0, skippedLargeFiles: 0, shadowDir: ".pi/s.git", elapsedMs: 1 }
                 : { method: req.method, params: req.params };
         queueMicrotask(() => {
           child.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + "\n");
@@ -367,6 +367,10 @@ test("NativeClient 转发 checkpoint.* RPC 且 checkpoint-ops 强制校验授权
   assert.equal(okDiff.from, "chk_ops_1");
   const okRestore = await checkpointRestoreOperation(ctx, { cwd: tmpWs, id: "chk_ops_1", dryRun: true });
   assert.equal(okRestore.ok, true);
+  assert.match(okRestore.previewHash, /^shadow-v1:[a-f0-9]{64}$/);
+  await checkpointRestoreOperation(ctx, { cwd: tmpWs, id: "chk_ops_1", dryRun: false, previewHash: okRestore.previewHash });
+  assert.equal(rpcCalls.at(-1).method, "checkpoint.restoreVerified");
+  assert.equal(rpcCalls.at(-1).params.previewHash, okRestore.previewHash);
 
   await assert.rejects(
     () => checkpointListOperation(ctx, { cwd: os.tmpdir() }),
@@ -468,6 +472,46 @@ test("previewCheckpointRestoreImpact 前置必触发 dryRun: true 且 Checkpoint
     })
   );
   assert.ok(timelineWithDialogHtml.includes('data-testid="checkpoint-restore-confirm-dialog"'));
+});
+
+test("兼容模式通过桌面预览和真实文件校验保留项，阻止使用过期预览", async (t) => {
+  const { uiMod, checkpointOpsMod, workspaceAuthMod } = await loadModules();
+  const { createTurnCheckpoint } = await import("../../src/checkpoint-manager.mjs");
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-checkpoint-retain-"));
+  const cwd = path.join(base, "ws");
+  fs.mkdirSync(cwd);
+  const previous = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(base, "home");
+  t.after(() => {
+    if (previous === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = previous;
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  const workspaceAuth = new workspaceAuthMod.WorkspaceAuthManager({
+    defaultCwd: cwd, projectsFile: path.join(base, "projects.json"), scratchSessionsDir: path.join(base, "scratch")
+  });
+  workspaceAuth.authorizeWorkspace(cwd);
+  const api = { checkpointRestore: (params) => checkpointOpsMod.checkpointRestoreOperation({ workspaceAuth, repoRoot }, params) };
+  const note = path.join(cwd, "personal.txt");
+  const tracked = path.join(cwd, "app.js");
+  fs.writeFileSync(tracked, "before");
+  const checkpoint = await createTurnCheckpoint({ cwd, files: [note, tracked] }, { forceFallback: true });
+  fs.writeFileSync(note, "mine");
+  fs.writeFileSync(tracked, "first change");
+  const options = { mode: "code_only", api, cwd, checkpoint };
+  const preview = await uiMod.previewCheckpointRestoreImpact(options);
+  const html = renderToStaticMarkup(React.createElement(uiMod.CheckpointRestoreDialog, {
+    preview, locale: "zh", restoring: false, onCancel() {}, onConfirm() {}
+  }));
+  assert.match(html, /data-testid="checkpoint-preview-retained-files"/);
+  assert.match(html, /personal\.txt/);
+  assert.deepEqual(preview.dryRunResult.deletedFiles, []);
+  fs.writeFileSync(tracked, "edited while dialog open");
+  await assert.rejects(uiMod.executeCheckpointRestore({
+    ...options, previewHash: preview.dryRunResult.previewHash, refreshGit() { assert.fail("stale restore"); }
+  }), /CHECKPOINT_PREVIEW_CHANGED/);
+  assert.equal(fs.readFileSync(tracked, "utf8"), "edited while dialog open");
+  assert.equal(fs.readFileSync(note, "utf8"), "mine");
 });
 
 test("端到端 Code+Chat 同步回滚持久化与 sessionFork：执行回滚后重启重载，消息与代码精确停留在目标检查点", async (t) => {

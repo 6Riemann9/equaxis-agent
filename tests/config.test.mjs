@@ -429,6 +429,7 @@ test("supports custom absolute memory.rootDir, desktop config, and repo equaxis.
   }));
   const mergedHygiene = loadEquaxisConfig(customRoot);
   assert.deepEqual(mergedHygiene.compaction.contextHygiene, {
+    maxPins: 8, maxPinTotalBytes: 4096, maxPinItemBytes: 1024, maxDiscardedBranches: 16,
     spillByteLimit: 16384,
     spillLineLimit: 300,
     headLines: 60,

@@ -1,4 +1,5 @@
 import type {
+  RefineProposal, RefineAction, RefineResult,
   ApprovalDecision,
   ApprovalItem,
   CompanionOverviewData,
@@ -24,6 +25,7 @@ import type {
 export const GOVERNANCE_RPC_METHODS = [
   "setPermissionMode",
   "harnessSnapshot",
+  "refineList", "refineApprove", "refineReject", "refineRollback",
   "memoryStats",
   "memorySearch",
   "memoryGraph",
@@ -61,6 +63,10 @@ export interface GovernanceRpcSchema {
     params: { cwd: string };
     result: HarnessSnapshotData;
   };
+  refineList: { params: {cwd:string}; result: RefineProposal[] };
+  refineApprove: { params: RefineAction; result: RefineResult };
+  refineReject: { params: RefineAction; result: RefineResult };
+  refineRollback: { params: RefineAction; result: RefineResult };
   memoryStats: {
     params: { cwd: string };
     result: MemoryStatsData;

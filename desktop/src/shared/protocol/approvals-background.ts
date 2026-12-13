@@ -7,6 +7,9 @@ export type ApprovalOutcome = "approved" | "denied" | "timeout" | "cancelled";
 
 export interface ApprovalItem {
   id: string;
+  /** Correlates the UI tool card. Only id is valid for an approval decision. */
+  toolCallId?: string;
+  cwd?: string;
   toolName: string;
   summary: string;
   risk: string;
@@ -50,6 +53,8 @@ export interface BackgroundSessionTaskItem {
   status: string;
   isRunning: boolean;
   startedAt: string;
+  /** 仅本地可在中止操作时原子核对当前轮次。 */
+  runStartedAtMs?: number;
   elapsedMs: number;
   lastCursor: number;
   managedByHub: boolean;

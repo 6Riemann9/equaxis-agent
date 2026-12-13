@@ -116,6 +116,12 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
       return String((tool.namespace as { name: string }).name);
     }
     const name = tool.name;
+    if (name === "schedule_manage" || name === "notify_user") return "automation";
+    if (name === "context_pin") return "context";
+    if (name === "cross_project_memory") return "memory";
+    if (name === "refine_propose") return "refine";
+    if (name.startsWith("checkpoint_")) return "checkpoint";
+    if (name.startsWith("browser_")) return "browser";
     if (name === "swarm" || name.startsWith("swarm_") || name === "post_message" || name === "read_board") return "swarm";
     if (name.startsWith("subagent_")) return "subagent";
     if (name.startsWith("companion_")) return "companion";
@@ -343,7 +349,10 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
       const init = await catalogService.tryEnsure();
       if (!init.ok) {
         const fallbackExt = liveExtensionCandidates(params.query, params.namespace, new Set(mcpResults.map((item) => item.name)));
-        const merged = await resolveCandidatePolicies([...mcpResults, ...fallbackExt].slice(0, limit));
+        const combinedFallback = [...mcpResults, ...fallbackExt].sort(
+          (a, b) => (b.score ?? 0) - (a.score ?? 0) || a.name.localeCompare(b.name)
+        );
+        const merged = await resolveCandidatePolicies(combinedFallback.slice(0, limit));
         const activated = activateMatchedTools(pi, merged, {
           query: params.query,
           limit,
@@ -388,12 +397,12 @@ export default function toolCatalogExtension(pi: ExtensionAPI, options: ToolCata
         ...results.map((item: { name: string }) => item.name)
       ]);
       const extResults = liveExtensionCandidates(params.query, params.namespace, seenNames);
-      // 合并静态目录与运行时扩展工具后统一按分数重排，避免低分静态词命中挤占高分扩展工具。
-      const rankedTools = [...results, ...extResults].sort(
+      // 合并静态目录、运行时扩展与 MCP 候选后统一按分数降序重排，避免低分 MCP 工具挤占高分本地工具。
+      const rankedTools = [...mcpResults, ...results, ...extResults].sort(
         (a: { name: string; score?: number }, b: { name: string; score?: number }) =>
           (b.score ?? 0) - (a.score ?? 0) || a.name.localeCompare(b.name)
       );
-      const merged = await resolveCandidatePolicies([...mcpResults, ...rankedTools].slice(0, limit));
+      const merged = await resolveCandidatePolicies(rankedTools.slice(0, limit));
       const activated = activateMatchedTools(pi, merged, {
         query: params.query,
         limit,

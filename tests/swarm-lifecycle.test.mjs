@@ -432,6 +432,33 @@ test("SwarmManager 覆盖 n 池、tasks 分片、fork、四态唤醒、热切模
   await mgr.dispose();
 });
 
+test("ownership strict blocks before dispatch, warning mode audits real worktrees, killed peers are excluded",async t=>{
+  const repo=await initGitRepo(t,"eq-ownership-");
+  const sessions=createFakeSessionsRegistry();
+  const mgr=createSwarmManager({projectRoot:repo,sessions,modelCatalogLoader:createFakeCatalogLoader()});
+  sessions.bindManager(mgr);
+  t.after(()=>mgr.dispose());
+  const ctx={swarmId:"own",name:"writer",brief:"edit",workspace:"worktree",ownedPaths:["lib/"]};
+  const first=await mgr.add(ctx);
+  const second={...ctx,name:"reader",ownedPaths:["lib/**/*.ts","shared.txt"]};
+  const before=mgr.getOverview(ctx.swarmId);
+  await assert.rejects(()=>mgr.add({...second,ownershipPolicy:"strict"}),e=>e.statusCode===409&&e.code==="EOWNERSHIPCONFLICT"&&e.conflicts.length>0);
+  assert.deepEqual(mgr.getOverview(ctx.swarmId).workers,before.workers);
+  const result=await mgr.add(second);
+  assert.ok(result.ownershipConflicts[0].existingPeer);
+  const dir=first.added[0].worktreePath;
+  fs.writeFileSync(path.join(dir,"shared.txt"),"outside");
+  const status=await mgr.getStatusWithOwnershipAudit("own");
+  const diff=await mgr.worktreeDiff(ctx);
+  const preview=await mgr.worktreeMerge({...ctx,dryRun:true,targetBranch:"main"});
+  for(const check of [status.workers.find(w=>w.name==="writer"),diff,preview]) {
+    assert.ok(check.outOfBoundsFiles.includes("shared.txt"));
+    assert.ok(check.peerConflictFiles.includes("shared.txt"));
+  }
+  await mgr.killWorker({...second,force:true});
+  await mgr.killWorker({...ctx,force:true});
+});
+
 test("SwarmManager worktree 脏区防 kill 守卫 + diff + conflict-precheck merge + 清理", async (t) => {
   const repo = await initGitRepo(t, "equaxis-swarm-wt-guard-");
   const sessions = createFakeSessionsRegistry();
@@ -639,7 +666,10 @@ test("Worktree Worker 扩展绑定 EQUAXIS_SWARM_PROJECT_ROOT 主公告板、预
     headSeq: 1
   });
   assert.match(wtPrompt, /autoCommit:\s*true/);
-  assert.match(wtPrompt, /do NOT run "git add" or "git commit"/);
+  assert.match(wtPrompt, /"\.git\/" is read-only inside the OS sandbox/);
+  assert.match(wtPrompt, /Do NOT attempt "git add" or "git commit"/);
+  assert.match(wtPrompt, /post_message.*@coordinator/);
+  assert.doesNotMatch(wtPrompt, /if blocked/);
 
   const inheritPrompt = formatWorkerBriefPrompt({
     swarmId: "default",
@@ -650,6 +680,7 @@ test("Worktree Worker 扩展绑定 EQUAXIS_SWARM_PROJECT_ROOT 主公告板、预
     headSeq: 1
   });
   assert.equal(inheritPrompt.includes("Worktree note:"), false);
+  assert.doesNotMatch(inheritPrompt, /autoCommit|git add|git commit/);
 
   // 2. 启动外部 Hub 并在主项目公告板写入 Coordinator #1 号消息
   const mainRepo = makeTempDir(t, "equaxis-swarm-main-");

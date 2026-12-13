@@ -26,16 +26,17 @@
    - 核验根仓 `package.json`、`desktop/package.json`、`crates/equaxis-native/Cargo.toml` 三端版本号完全一致，且与发布 Tag 匹配（对于 `vX.Y.Z-rc.N` 等预发布 Tag，自动剥离 `-prerelease` 后核验核心语义版本与三端清单一致）；
    - 运行 `npm run check`、`npm test`、`npm run eval:bench -- --json`、`npm run test:protocols` 与 `node desktop/scripts/verify-release-signing.mjs --mode static [--tag <tag>]`；
    - 打包 npm tarball（`equaxis-agent-<version>.tgz`），并调用 `node scripts/generate-sbom.mjs --target npm --out-dir release-assets` 生成 npm CycloneDX 1.5 SBOM（`equaxis-agent-<version>.cdx.json`）且经 `--verify` 校核后一并上传至 `release-npm-tarball` artifact。
-2. **`build-native`**（4 路并行矩阵）：
+2. **`build-native`**（5 路并行矩阵）：
 
 | 平台 | 构建机 | Rust Target | 产出二进制名称 | 说明 |
 |---|---|---|---|---|
 | Linux `x64` | `ubuntu-latest` | `x86_64-unknown-linux-gnu` | `equaxis-native-linux-x64` | 跑全量 `cargo test` 后 release 构建 |
+| Linux `arm64` | `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` | `equaxis-native-linux-arm64` | 在 ARM 构建机上运行 `cargo test` 并构建 |
 | Windows `x64` | `windows-latest` | `x86_64-pc-windows-msvc` | `equaxis-native-windows-x64.exe` | 跑全量 `cargo test` 后 release 构建 |
-| Windows `arm64` | `windows-latest` | `aarch64-pc-windows-msvc` | `equaxis-native-windows-arm64.exe` | 执行 `cargo check --tests` 校验编译后交叉构建 |
+| Windows `arm64` | `windows-11-arm` | `aarch64-pc-windows-msvc` | `equaxis-native-windows-arm64.exe` | 在 ARM 构建机上运行 `cargo test` 并构建 |
 | macOS `universal` | `macos-latest` | `aarch64-apple-darwin` + `x86_64-apple-darwin` | `equaxis-native-macos-universal` | 双架构分别编译并用 `lipo -create` 合并 |
 
-3. **`build-desktop`**（4 路并行打包矩阵，配置源位于 [`desktop/package.json`](../desktop/package.json)）：
+3. **`build-desktop`**（5 路并行打包矩阵，配置源位于 [`desktop/package.json`](../desktop/package.json)）：
    - 打包前由 `desktop/scripts/stage-package.mjs` 按 `--target-arch` 与 `--target-platform` 裁剪冗余原生 prebuilds，并执行 PE/Mach-O/ELF 二进制头防错配校验；
    - 打包后，Windows 运行 `Get-AuthenticodeSignature` 核验所有 `*-setup.exe` 签名状态（正式稳定 Tag 或已配签名凭据时 `Status == Valid`）；macOS 运行 `codesign --verify --deep --strict`、`spctl --assess --type exec` 与 `xcrun stapler validate *.dmg` 核验签名与公证装订；
    - 调用 `node scripts/generate-sbom.mjs --target desktop --out-dir desktop/release` 确定性生成并 `--verify` 校核桌面聚合 CycloneDX 1.5 SBOM（`equaxis-desktop-<version>.cdx.json`，汇聚 Desktop npm、内嵌运行时及 `equaxis-native` Cargo 依赖），随安装器与更新元数据一并上传。
@@ -45,13 +46,14 @@
 | Windows `x64` | `dist:win:x64` | `Equaxis-Desktop-<ver>-win-x64-setup.exe`、`Equaxis-Desktop-<ver>-win-x64.zip` | `latest.yml`、`*.exe.blockmap` |
 | Windows `arm64` | `dist:win:arm64` | `Equaxis-Desktop-<ver>-win-arm64-setup.exe`、`Equaxis-Desktop-<ver>-win-arm64.zip` | `latest.yml`、`*.exe.blockmap` |
 | macOS `universal` | `dist:mac` | `Equaxis-Desktop-<ver>-mac-universal.dmg`、`Equaxis-Desktop-<ver>-mac-universal.zip` | `latest-mac.yml`、`*.zip.blockmap` |
-| Linux `x64` | `dist:linux` | `Equaxis-Desktop-<ver>-linux-x64.AppImage` | `latest-linux.yml`（blockmap 内嵌于 AppImage） |
+| Linux `x64` | `dist:linux:x64` | `Equaxis-Desktop-<ver>-linux-x64` 的 `.AppImage`、`.deb`、`.rpm` | `latest-linux.yml`（AppImage 内嵌 blockmap） |
+| Linux `arm64` | `dist:linux:arm64` | `Equaxis-Desktop-<ver>-linux-arm64` 的 `.AppImage`、`.deb`、`.rpm` | `latest-linux-arm64.yml`（AppImage 内嵌 blockmap） |
 
 4. **`publish-release` & `publish-npm`**：
    - `release.yml` **顶层严格保持 `permissions: { contents: read }` 最小权限**，仅在发布 job 级授予必需写权限：`publish-release` 声明 `contents: write`、`id-token: write`、`attestations: write`；`publish-npm` 声明 `contents: read`、`id-token: write`；
    - 将各平台工件下载至独立子目录避免 Windows `x64`/`arm64` 的 `latest.yml` 相互覆盖，并在发布前自动合并为统一的多架构 `latest.yml`，同时核验各矩阵产出的 `.cdx.json` SBOM 字节级完全一致；
    - 通过 `verifyChangelogForTag` 强校验 `CHANGELOG.md`：正式稳定 Tag 必须存在带合法日期的 `## [X.Y.Z] - YYYY-MM-DD` 章节且正文非空；预发布 Tag（如 `1.5.0-rc.1`）若未单列小节则仅允许回退匹配当前周期核心版本 `## [1.5.0]`，严禁静默回退旧版本发布说明；
-   - 对全部发布资产（tarball、4 路 native 二进制、安装器、`.blockmap`、`latest*.yml`、全部 `.cdx.json` SBOM）生成全量 `SHA256SUMS.txt`；
+   - 对全部发布资产（tarball、5 路 native 二进制、安装器、`.blockmap`、`latest*.yml`、全部 `.cdx.json` SBOM）生成全量 `SHA256SUMS.txt`；
    - 执行 `node desktop/scripts/verify-release-signing.mjs --mode release --dir release-assets --tag "$TAG"`（正式稳定 Tag 自动附加 `--require-signed`；演练如跳过 macOS 则附加 `--skip-macos`）发布态门禁后，调用 `actions/attest-build-provenance@v2` 签发 GitHub SLSA Build Provenance 来源证明，随后上传至 GitHub Releases（若目标 Tag 已存在且含同名资产，拒绝覆盖保护报错退出，避免隐式 `--clobber` 篡改）；当 Tag 包含 `-`（如 `v1.5.0-rc.1`、`v1.5.0-beta.1`）时自动附加 `--prerelease` 标记；
    - `publish-npm` 仅在正式稳定 Tag（不包含 `-`）运行，优先使用 **npm OIDC Trusted Publishing**（`id-token: write`，无需静态密钥），在显式配置 `NPM_TOKEN` 时亦兼容回退，统一执行 `npm publish --provenance --access public`。
 
@@ -59,9 +61,11 @@
 
 ## 三、代码签名与 Apple 公证 Secret 配置
 
-### 1. Repository Secrets 清单
+### 1. 发布环境与签名凭据
 
-在 GitHub 仓库 `Settings -> Secrets and variables -> Actions` 按平台配置（正式稳定 Tag `vX.Y.Z` 发布前必须完整就绪）：
+在仓库 `Settings → Environments` 创建 `release`，设置审批人并限制允许发布的引用。把下列凭据仅保存在该环境中，移除仓库级同名副本。npm Trusted Publisher 配置需与工作流 `release.yml` 和环境名 `release` 一致。
+
+推送版本标签或手动指定标签时，`build-desktop`、`publish-release`、`publish-npm` 和 `publish-docker-hub` 均使用 `release`。手动指定标签只会检出 `refs/tags/` 下的对应版本。预发布版本跳过 npm。无标签演练请从分支启动且留空 `tag`，桌面打包使用无凭据的 `release-rehearsal` 环境，所有发布任务跳过。
 
 | Secret 名称 | 适用平台 | 稳定 Tag 强制性 | 用途说明 |
 |---|---|---|---|
@@ -78,7 +82,7 @@
 
 > [!IMPORTANT]
 > **稳定 Tag 前强制签署 Secret 核对清单（`v1.5.0` 正式发版闸门）**：
-> - Windows：`WIN_CSC_LINK` + `WIN_CSC_KEY_PASSWORD`（或完整 Azure Trusted Signing / DigiCert KeyLocker 企业凭据）均已写入仓库 Secrets 且非空；禁止复用 macOS `CSC_LINK` 替代 `WIN_CSC_LINK`。
+> - Windows 的 `WIN_CSC_LINK` 与 `WIN_CSC_KEY_PASSWORD`（或完整 Azure Trusted Signing / DigiCert KeyLocker 企业凭据）均已写入 `release` 环境且非空。禁止复用 macOS `CSC_LINK` 替代 `WIN_CSC_LINK`。
 > - macOS：`CSC_LINK` + `CSC_KEY_PASSWORD`（Developer ID Application）已写入，且公证凭据（`APPLE_API_KEY` + `APPLE_API_KEY_ID` + `APPLE_API_ISSUER`，或 `APPLE_ID` + `APPLE_APP_SPECIFIC_PASSWORD` + `APPLE_TEAM_ID`）完整就绪。
 > - 本地/预检验证：注入临时测试环境变量后执行 `node desktop/scripts/verify-release-signing.mjs --mode signing-gate --tag v1.5.0 --platform Windows` 与 `--platform macOS` 均返回 `OK`。
 
@@ -158,7 +162,7 @@
   ```bash
   node desktop/scripts/verify-release-signing.mjs --mode release --dir release-assets --tag v1.5.0 --require-signed
   ```
-  核验三端全量安装包、4 路 native 二进制、npm tarball、`equaxis-agent-<ver>.cdx.json` 与 `equaxis-desktop-<ver>.cdx.json` 规范 CycloneDX 1.5 SBOM、`latest*.yml`（含 Windows `x64`+`arm64` 双架构校验）、`*.blockmap` 与 `SHA256SUMS.txt` 的 100% 一致性，任一文件缺失或 1 字节被篡改立即中止发布。
+  核验三端全量安装包、5 路 native 二进制、npm tarball、`equaxis-agent-<ver>.cdx.json` 与 `equaxis-desktop-<ver>.cdx.json` 规范 CycloneDX 1.5 SBOM、`latest*.yml`（含 Windows 和 Linux 双架构校验）、`*.blockmap` 与 `SHA256SUMS.txt` 的一致性，任一文件缺失或 1 字节被篡改立即中止发布。
 
 ### 2. 故障回滚流程
 
@@ -197,7 +201,7 @@
 2. **阶段 B：三端安装、首次启动与完整性复核**
    - 在 Windows `x64`、Windows `arm64`、macOS `universal`（Apple Silicon + Intel）与 Linux `x64` 测试机下载资产，先离线核验 `SHA256SUMS.txt` 全量一致，再执行安装与首次启动检查（见下表）。
 3. **阶段 C：正式签名 Secret 就绪与 `v1.5.0` 正式发版**
-   - 在 GitHub Repository Secrets 完整配置第三节所列的 Windows 证书与 macOS 证书 + Apple 公证凭据；
+   - 在 GitHub 的 `release` 环境完整配置第三节所列的 Windows 证书、macOS 证书与 Apple 公证凭据。
    - 推送正式稳定 Tag `v1.5.0`，验证：
      - `build-desktop` 硬门禁通过，Windows `Get-AuthenticodeSignature` 与 macOS `codesign`/`spctl`/`stapler` 均绿灯通过（无 `[signing-audit]` 降级告警）；
      - `publish-release` 携带 `--require-signed` 通过门禁并发布非 Pre-release 的 GitHub Release `v1.5.0`；

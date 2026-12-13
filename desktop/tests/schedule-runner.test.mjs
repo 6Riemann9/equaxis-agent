@@ -186,3 +186,24 @@ test("DesktopScheduleRunner ticks deterministically, prevents concurrent re-entr
   const afterStop = await runner.tick(new Date("2026-12-03T12:00:00.000Z"));
   assert.deepEqual(afterStop, []);
 });
+test("Desktop honors the cross-process lease and stops agent schedules at their cumulative ceiling", async t=>{
+  const { DesktopScheduleRunner, cleanup } = await loadScheduleRunner();
+  t.after(cleanup);
+  const home=fs.mkdtempSync(path.join(os.tmpdir(),"eq-guard-"));
+  t.after(()=>fs.rmSync(home,{recursive:true,force:true}));
+  const {manageSchedule,schedulesPath}=await import("../../src/scheduled-tasks-store.mjs");
+  const {acquireFileLease}=await import("../../packages/protocol/file-lease.mjs");
+  fs.writeFileSync(path.join(home,"desktop-settings.json"),JSON.stringify({notifications:{enabled:false}}));
+  const {id}=await manageSchedule({home,projectRoot:home,approved:true},{action:"create",name:"guard",
+    prompt:"test",schedule:"every 1m",maxBudgetUsd:1,maxTotalBudgetUsd:1});
+  const services=new EquaxisServices({repoRoot});
+  const runner=new DesktopScheduleRunner({services,schedulesFile:schedulesPath(home),
+    historyFile:path.join(home,"history.json"),getWorkspaces:()=>[home],executor:async()=>({costUsd:1})});
+  const release=acquireFileLease(path.join(home,"schedule-runner.lock"));
+  try {assert.deepEqual(await runner.tick(),[]);} finally {release();}
+  const task=(await runner.tick()).find(t=>t.id===id);
+  assert.equal(task.enabled,false);
+  assert.equal(task.pauseReason,"budget_exhausted");
+  assert.equal(task.totalCostUsd,1);
+  assert.deepEqual(await runner.tick(new Date(Date.now()+120000)),[]);
+});

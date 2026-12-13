@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  ModelAssignment,
   ModelApiProtocol,
   ModelConnectionTestInput,
   ModelConnectionTestResult,
@@ -10,10 +11,13 @@ import type {
   ModelProviderUpsertInput,
   ModelsConfigSnapshot,
   ModelSlotId,
+  ModelSlotUpdateInput,
   ModelSlotSummary
 } from "../shared/protocol.js";
 import { resolveSupportedThinkingLevels } from "../shared/thinking-levels.js";
-import { atomicWriteJsonFile } from "./desktop-extras.js";
+import { saveModelDocuments } from "./model-config-batch.js";
+import { createModelEndpoints } from "./model-endpoints.js";
+import { sameProviderOrigin, selectRequestHeaders, redactProbeMessage } from "./provider-request-policy.js";
 import { defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import {
@@ -32,7 +36,6 @@ import {
   decodeAuthEntryApiKey,
   encodeEncryptedApiKeyEntry,
   resolveDefaultSafeStorage,
-  tightenWindowsAclBestEffort,
   vaultEnvVarNameForProvider,
   type SafeStorageLike
 } from "./credential-vault.js";
@@ -161,6 +164,7 @@ interface ModelSlotsModule {
     catalog: Map<string, Map<string, { name?: string | null }>>;
   }) => Array<{
     slot: string;
+    reviewRule?: ModelSlotSummary["reviewRule"];
     label: string;
     fallback: string;
     configured: boolean;
@@ -171,16 +175,12 @@ interface ModelSlotsModule {
     unverified: boolean;
     error: string | null;
   }>;
-  applyModelSlot: (args: {
-    slotId: string;
-    provider?: string;
-    model?: string;
-    clear?: boolean;
+  applyModelSlot: (args: ModelSlotUpdateInput & {
     cwd: string;
     layers: Record<string, unknown>;
     homeDir?: string;
     env?: NodeJS.ProcessEnv;
-    scope?: "user" | "project";
+    write?: (file: string, layer: Record<string, unknown>) => void;
   }) => unknown;
 }
 
@@ -225,35 +225,46 @@ function resolvePaths(cwd: string | undefined, options: ModelConfigServiceOption
   };
 }
 
-function readJsonObjectSafe(filePath: string): Record<string, unknown> | null {
+function readJsonObjectSafe(filePath: string, forUpdate = false): Record<string, unknown> | null {
   try {
-    if (!filePath || !fs.existsSync(filePath)) return null;
+    if (!filePath) return null;
     const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
-    return null;
-  } catch {
+    if (forUpdate) throw new Error("Expected a JSON object");
+  } catch (error) {
+    if (forUpdate && (error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new Error("Unable to update " + filePath + ". Check JSON format and read permissions.");
+    }
     return null;
   }
+  return null;
 }
 
-function readUserModelsDoc(modelsJsonPath: string): RawModelsJsonDoc {
-  const parsed = readJsonObjectSafe(modelsJsonPath);
+function readUserModelsDoc(modelsJsonPath: string, forUpdate = false): RawModelsJsonDoc {
+  const parsed = readJsonObjectSafe(modelsJsonPath, forUpdate);
   if (!parsed) {
     return { providers: {} };
   }
   const providersRaw = parsed.providers;
-  const providers: Record<string, Record<string, unknown>> = {};
+  const providers: Record<string, Record<string, unknown>> = Object.create(null);
+  if (forUpdate && providersRaw !== undefined &&
+      (!providersRaw || typeof providersRaw !== "object" || Array.isArray(providersRaw))) {
+    throw new Error("Expected a providers object in models.json");
+  }
   if (providersRaw && typeof providersRaw === "object" && !Array.isArray(providersRaw)) {
     for (const [k, v] of Object.entries(providersRaw)) {
       if (v && typeof v === "object" && !Array.isArray(v)) {
         providers[k] = { ...(v as Record<string, unknown>) };
+      } else if (forUpdate) {
+        throw new Error("Invalid provider entry in models.json");
       }
     }
   }
   return {
+    ...parsed,
     ...(typeof parsed.$schema === "string" && parsed.$schema.trim() ? { $schema: parsed.$schema.trim() } : {}),
     providers
   };
@@ -261,16 +272,6 @@ function readUserModelsDoc(modelsJsonPath: string): RawModelsJsonDoc {
 
 function readAuthDoc(authJsonPath: string): Record<string, unknown> {
   return readJsonObjectSafe(authJsonPath) ?? {};
-}
-
-function writeAuthDocAtomic(authJsonPath: string, doc: Record<string, unknown>): void {
-  atomicWriteJsonFile(authJsonPath, doc);
-  try {
-    fs.chmodSync(authJsonPath, 0o600);
-  } catch {
-    // catch-ok: Windows ACL 忽略 POSIX chmod，紧接着由 icacls 收紧独占权限。
-  }
-  tightenWindowsAclBestEffort(authJsonPath);
 }
 
 /**
@@ -561,11 +562,6 @@ function readHeadersSafe(entry: Record<string, unknown> | undefined): Record<str
   return out;
 }
 
-function sanitizeMessageSecret(message: string, secret: string | null): string {
-  if (!secret || secret.length < 4) return message;
-  return message.split(secret).join("[REDACTED]");
-}
-
 function buildProbeEndpoint(baseUrl: string, api: string): string {
   const url = new URL(baseUrl);
   url.username = "";
@@ -758,22 +754,16 @@ export async function getModelsConfigSnapshot(
   const builtinCatalog = slotsMod.loadBuiltinCatalog();
   const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
   const magpieConfig = readEquaxisMagpieConfig(paths.homeDir, paths.env);
-  if (magpieConfig && PROVIDER_ID_RE.test(magpieConfig.providerId)) {
+  const endpoints = createModelEndpoints(modelsDoc.providers, magpieConfig);
+  if (magpieConfig && endpoints.registered && PROVIDER_ID_RE.test(magpieConfig.providerId)) {
     const existingMagpie = modelsDoc.providers[magpieConfig.providerId];
     modelsDoc.providers[magpieConfig.providerId] = {
       name: "Magpie",
       ...existingMagpie,
-      baseUrl:
-        (existingMagpie && typeof existingMagpie.baseUrl === "string" && existingMagpie.baseUrl.trim()) ||
-        magpieConfig.baseUrl,
+      baseUrl: magpieConfig.baseUrl,
       apiKey: magpieConfig.apiKey,
-      api:
-        (existingMagpie && typeof existingMagpie.api === "string" && existingMagpie.api.trim()) ||
-        magpieConfig.api,
-      models:
-        Array.isArray(existingMagpie?.models) && existingMagpie.models.length > 0
-          ? existingMagpie.models
-          : magpieConfig.models
+      api: magpieConfig.api,
+      models: magpieConfig.models.length ? magpieConfig.models : existingMagpie?.models
     };
   }
   const authDoc = readAuthDoc(paths.authJsonPath);
@@ -871,6 +861,7 @@ export async function getModelsConfigSnapshot(
   // 合并生成选择器可用模型列表：优先自定义模型，同时保留内置目录能力
   const modelMap = new Map<string, ModelDescriptor>();
   const addDescriptor = (item: ModelDescriptor) => {
+    item = endpoints.describe(item);
     const key = `${item.provider}::${item.id}`;
     const prev = modelMap.get(key);
     if (!prev) {
@@ -889,12 +880,14 @@ export async function getModelsConfigSnapshot(
   };
 
   for (const prov of providers) {
+    if (!prov.configured) continue;
     const builtinModels = builtinCatalog.get(prov.id);
     if (builtinModels) {
       for (const [modelId, info] of builtinModels.entries()) {
         const hasCap = typeof info?.reasoning === "boolean" || Boolean(info?.thinkingLevelMap);
         addDescriptor({
           provider: prov.id,
+          baseUrl: prov.baseUrl,
           id: modelId,
           name: info?.name || modelId,
           ...(typeof info?.reasoning === "boolean" ? { reasoning: info.reasoning } : {}),
@@ -907,7 +900,7 @@ export async function getModelsConfigSnapshot(
     if (Array.isArray(rawCustomModels)) {
       for (const item of rawCustomModels) {
         const desc = buildUserModelDescriptor(prov.id, item, prov.api);
-        if (desc) addDescriptor(desc);
+        if (desc) addDescriptor({ ...desc, baseUrl: prov.baseUrl });
       }
     }
   }
@@ -923,6 +916,7 @@ export async function getModelsConfigSnapshot(
 
   const slots: ModelSlotSummary[] = rawSlots.map((slot) => ({
     slot: slot.slot as ModelSlotId,
+    ...(slot.reviewRule ? {reviewRule:slot.reviewRule} : {}),
     label: slot.label,
     fallback: slot.fallback,
     configured: slot.configured,
@@ -935,6 +929,15 @@ export async function getModelsConfigSnapshot(
   }));
 
   return {
+    ...(hasExplicitMainSettings(userPiSettings)
+      ? { personalMain: {
+          provider: String(userPiSettings.defaultProvider).trim(),
+          model: String(userPiSettings.defaultModel).trim()
+        } }
+      : {}),
+    mainSource: hasExplicitMainSettings(projectPiSettings) ? "project"
+      : hasExplicitMainSettings(equaxisMagpieSettings) ? "magpie"
+      : hasExplicitMainSettings(userPiSettings) ? "user" : "none",
     modelsJsonPath: paths.modelsJsonPath,
     authJsonPath: paths.authJsonPath,
     projectSettingsPath: paths.projectSettingsPath,
@@ -959,12 +962,15 @@ export async function upsertModelProvider(
   const paths = resolvePaths(cwd, options);
   const builtinMeta = BUILTIN_PROVIDER_MAP.get(id);
 
-  const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
+  const modelsDoc = readUserModelsDoc(paths.modelsJsonPath, true);
+  const authDoc = readJsonObjectSafe(paths.authJsonPath, true) ?? {};
+  const activeMagpie = readEquaxisMagpieConfig(paths.homeDir, paths.env);
+  const magpie = activeMagpie?.providerId === id ? activeMagpie : null;
   const prevProviderEntry = modelsDoc.providers[id] ? { ...modelsDoc.providers[id] } : undefined;
   const nextEntry: Record<string, unknown> = prevProviderEntry ? { ...prevProviderEntry } : {};
 
-  // 清除历史内联明文 apiKey，统一由 auth.json 维护
-  delete nextEntry.apiKey;
+  // Preserve existing references when the user only edits model metadata.
+  if (input.clearApiKey || input.apiKey?.trim()) delete nextEntry.apiKey;
 
   if (input.name !== undefined) {
     const cleanName = input.name.trim();
@@ -984,8 +990,22 @@ export async function upsertModelProvider(
     else delete nextEntry.baseUrl;
   }
 
-  if (input.headers !== undefined) {
-    const headers = sanitizeHeaders(input.headers);
+  const previousUrl = String(prevProviderEntry?.baseUrl || builtinMeta?.defaultBaseUrl || "");
+  const targetUrl = input.baseUrl === undefined ? (magpie?.baseUrl || previousUrl)
+    : String(nextEntry.baseUrl || builtinMeta?.defaultBaseUrl || "");
+  const headersOriginMatches = sameProviderOrigin(previousUrl, targetUrl);
+  const envName = resolveEnvVarName(id);
+  const implicitKey = envName && paths.env[envName]?.trim();
+  const existingKey = id in authDoc || prevProviderEntry?.apiKey || magpie?.apiKey;
+  const originChanged = ((previousUrl || !magpie) && !headersOriginMatches) ||
+    (magpie && !sameProviderOrigin(magpie.baseUrl, targetUrl));
+  if (originChanged && (implicitKey || (existingKey && !input.clearApiKey)) &&
+      (input.clearApiKey || !input.apiKey?.trim())) {
+    throw new Error("Provider origin changed. Enter a key for this address or remove the previous credential.");
+  }
+  if (input.headers !== undefined || !headersOriginMatches) {
+    const headers = selectRequestHeaders(readHeadersSafe(prevProviderEntry),
+      input.headers === undefined ? undefined : sanitizeHeaders(input.headers), headersOriginMatches);
     if (Object.keys(headers).length > 0) nextEntry.headers = headers;
     else delete nextEntry.headers;
   }
@@ -1005,7 +1025,7 @@ export async function upsertModelProvider(
 
   // 若是完全未做任何自定义覆写的内置服务商，避免在 models.json 中写空占位对象
   const hasModelsJsonData =
-    Boolean(nextEntry.baseUrl) ||
+    Boolean(nextEntry.baseUrl) || Boolean(nextEntry.apiKey) ||
     Boolean(nextEntry.headers && Object.keys(nextEntry.headers as object).length > 0) ||
     Boolean(Array.isArray(nextEntry.models) && nextEntry.models.length > 0) ||
     Boolean(nextEntry.compat) ||
@@ -1020,32 +1040,32 @@ export async function upsertModelProvider(
     }
   }
 
+  const documents = new Map<string, unknown>();
   if (hasModelsJsonData) {
     modelsDoc.providers[id] = nextEntry;
-    atomicWriteJsonFile(paths.modelsJsonPath, modelsDoc);
+    documents.set(paths.modelsJsonPath, modelsDoc);
   } else if (modelsDoc.providers[id]) {
     delete modelsDoc.providers[id];
-    atomicWriteJsonFile(paths.modelsJsonPath, modelsDoc);
+    documents.set(paths.modelsJsonPath, modelsDoc);
   }
 
-  const authDoc = readAuthDoc(paths.authJsonPath);
   if (input.clearApiKey) {
     if (id in authDoc) {
       delete authDoc[id];
-      writeAuthDocAtomic(paths.authJsonPath, authDoc);
+      documents.set(paths.authJsonPath, authDoc);
     }
   } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
     const trimmedKey = input.apiKey.trim();
     authDoc[id] = paths.safeStorageImpl?.isEncryptionAvailable()
       ? encodeEncryptedApiKeyEntry(id, trimmedKey, paths.safeStorageImpl)
       : { type: "api_key", key: trimmedKey };
-    writeAuthDocAtomic(paths.authJsonPath, authDoc);
+    documents.set(paths.authJsonPath, authDoc);
   }
 
   // 若存在激活的 ~/.equaxis/magpie.json 且编辑目标正是该服务商，则同步回写避免双源文件分裂回弹
   const magpiePath = resolveEquaxisMagpieConfigPath(paths.homeDir, paths.env);
   if (magpiePath && fs.existsSync(magpiePath)) {
-    const magpieRaw = readJsonObjectSafe(magpiePath);
+    const magpieRaw = readJsonObjectSafe(magpiePath, id === "magpie");
     const magpieProviderId =
       typeof magpieRaw?.defaultProvider === "string" && magpieRaw.defaultProvider.trim()
         ? magpieRaw.defaultProvider.trim()
@@ -1073,16 +1093,11 @@ export async function upsertModelProvider(
           ? `\${${vaultEnvVarNameForProvider(id)}}`
           : input.apiKey.trim();
       }
-      atomicWriteJsonFile(magpiePath, nextMagpie);
-      try {
-        if (process.platform !== "win32") fs.chmodSync(magpiePath, 0o600);
-        else tightenWindowsAclBestEffort(magpiePath);
-      } catch {
-        // catch-ok: 测试隔离或受限文件系统下尽力收紧 magpie.json 权限
-      }
+      documents.set(magpiePath, nextMagpie);
     }
   }
 
+  saveModelDocuments(documents, true);
   return await getModelsConfigSnapshot(cwd, options);
 }
 
@@ -1097,31 +1112,71 @@ export async function deleteModelProvider(
   const id = validateProviderId(providerIdRaw);
   const paths = resolvePaths(cwd, options);
 
-  const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
+  const modelsDoc = readUserModelsDoc(paths.modelsJsonPath, true);
+  const authDoc = readJsonObjectSafe(paths.authJsonPath, true) ?? {};
+  const documents = new Map<string, unknown>();
   if (id in modelsDoc.providers) {
     delete modelsDoc.providers[id];
-    atomicWriteJsonFile(paths.modelsJsonPath, modelsDoc);
+    documents.set(paths.modelsJsonPath, modelsDoc);
   }
 
-  const authDoc = readAuthDoc(paths.authJsonPath);
   if (id in authDoc) {
     delete authDoc[id];
-    writeAuthDocAtomic(paths.authJsonPath, authDoc);
+    documents.set(paths.authJsonPath, authDoc);
   }
 
   const magpiePath = resolveEquaxisMagpieConfigPath(paths.homeDir, paths.env);
   if (magpiePath && fs.existsSync(magpiePath)) {
-    const magpieRaw = readJsonObjectSafe(magpiePath);
+    const magpieRaw = readJsonObjectSafe(magpiePath, id === "magpie");
     const magpieProviderId =
       typeof magpieRaw?.defaultProvider === "string" && magpieRaw.defaultProvider.trim()
         ? magpieRaw.defaultProvider.trim()
         : "magpie";
     if (magpieRaw && id === magpieProviderId) {
-      atomicWriteJsonFile(magpiePath, {});
+      documents.set(magpiePath, {});
     }
   }
 
+  saveModelDocuments(documents, true);
   return await getModelsConfigSnapshot(cwd, options);
+}
+
+/** Validate the whole project preset before changing either configuration file. */
+export async function applyModelPreset(
+  cwd: string, assignments: ModelAssignment[], options: ModelConfigServiceOptions = {}
+): Promise<ModelsConfigSnapshot> {
+  const expected = new Set(["main", "dream", "planner", "advisor", "worker"]);
+  if (!cwd.trim() || !Array.isArray(assignments) || assignments.length !== expected.size) {
+    throw new Error("A project preset requires five slots");
+  }
+  const paths = resolvePaths(cwd, options);
+  const [before, slots, config] = await Promise.all([
+    getModelsConfigSnapshot(cwd, options),
+    importRepoModule<ModelSlotsModule>("src/model-slots.mjs", paths.repoRoot),
+    importRepoModule<EquaxisConfigModule>("src/equaxis-config.mjs", paths.repoRoot)
+  ]);
+  const layers = config.loadEquaxisConfigLayers(cwd, { globalConfigPath: paths.globalEquaxisConfigPath });
+  const staged = new Map<string, Record<string, unknown>>();
+  for (const { slotId, provider, model } of assignments) {
+    if (!expected.delete(slotId) ||
+        !before.availableModels.some(m => m.provider === provider && m.id === model)) {
+      throw new Error("Invalid or unavailable preset selection: " + slotId);
+    }
+    slots.applyModelSlot({
+      slotId, provider, model, cwd, layers, scope: "project", homeDir: paths.homeDir, env: paths.env,
+      write(file, layer) {
+        staged.set(file, layer);
+        if (slotId !== "main") layers.project = layer;
+      }
+    });
+  }
+  saveModelDocuments(staged);
+  const after = await getModelsConfigSnapshot(cwd, options);
+  if (assignments.some(a => !after.slots.some(s =>
+    s.slot === a.slotId && s.provider === a.provider && s.model === a.model))) {
+    throw new Error("Saved models differ from the effective project settings. Refresh your settings.");
+  }
+  return after;
 }
 
 /**
@@ -1131,13 +1186,7 @@ export async function deleteModelProvider(
  */
 export async function updateModelSlot(
   cwd: string,
-  params: {
-    slotId: ModelSlotId;
-    provider?: string;
-    model?: string;
-    clear?: boolean;
-    scope?: "user" | "project";
-  },
+  params: ModelSlotUpdateInput,
   options: ModelConfigServiceOptions = {}
 ): Promise<ModelsConfigSnapshot> {
   const paths = resolvePaths(cwd, options);
@@ -1154,6 +1203,7 @@ export async function updateModelSlot(
 
   slotsMod.applyModelSlot({
     slotId: params.slotId,
+    reviewRule: params.reviewRule,
     provider: params.provider?.trim(),
     model: params.model?.trim(),
     clear: Boolean(params.clear),
@@ -1192,17 +1242,15 @@ export async function testModelProviderConnection(
 
   const api =
     (typeof input.api === "string" && input.api.trim()) ||
-    (existingEntry && typeof existingEntry.api === "string" && existingEntry.api.trim()) ||
     magpieEntry?.api ||
+    (existingEntry && typeof existingEntry.api === "string" && existingEntry.api.trim()) ||
     builtinMeta?.api ||
     "openai-completions";
 
-  const candidateBaseUrl =
-    (typeof input.baseUrl === "string" && input.baseUrl.trim()) ||
-    (existingEntry && typeof existingEntry.baseUrl === "string" && existingEntry.baseUrl.trim()) ||
-    magpieEntry?.baseUrl ||
-    builtinMeta?.defaultBaseUrl ||
-    "";
+  const catalogBaseUrl = (existingEntry && typeof existingEntry.baseUrl === "string" && existingEntry.baseUrl.trim()) ||
+    builtinMeta?.defaultBaseUrl || "";
+  const savedBaseUrlRaw = magpieEntry?.baseUrl || catalogBaseUrl;
+  const candidateBaseUrl = (typeof input.baseUrl === "string" && input.baseUrl.trim()) || savedBaseUrlRaw;
 
   const cleanBaseUrl = sanitizeBaseUrl(candidateBaseUrl);
   if (!cleanBaseUrl) {
@@ -1210,22 +1258,8 @@ export async function testModelProviderConnection(
   }
   assertSafeProbeBaseUrl(cleanBaseUrl);
 
-  const savedBaseUrlRaw =
-    (existingEntry && typeof existingEntry.baseUrl === "string" && existingEntry.baseUrl.trim()) ||
-    magpieEntry?.baseUrl ||
-    builtinMeta?.defaultBaseUrl ||
-    "";
-  let cleanSavedBaseUrl = "";
-  try {
-    cleanSavedBaseUrl = savedBaseUrlRaw ? sanitizeBaseUrl(savedBaseUrlRaw) : "";
-  } catch {
-    // catch-ok: 已存基准地址异常时视作无基准地址，禁止跨源复用密钥
-    cleanSavedBaseUrl = "";
-  }
-  const inputExplicitBaseUrl = typeof input.baseUrl === "string" && input.baseUrl.trim() ? cleanBaseUrl : "";
-  const isSameSavedOrigin =
-    !inputExplicitBaseUrl ||
-    (Boolean(cleanSavedBaseUrl) && new URL(inputExplicitBaseUrl).origin === new URL(cleanSavedBaseUrl).origin);
+  const isSameSavedOrigin = sameProviderOrigin(savedBaseUrlRaw, cleanBaseUrl);
+  const catalogMatches = sameProviderOrigin(catalogBaseUrl, cleanBaseUrl);
 
   const endpoint = buildProbeEndpoint(cleanBaseUrl, api);
   const storedCred = providerId
@@ -1235,10 +1269,12 @@ export async function testModelProviderConnection(
     magpieEntry?.apiKey && !/^\$\{[^}]+\}$/.test(magpieEntry.apiKey.trim())
       ? magpieEntry.apiKey.trim()
       : null;
-  const savedStoredKey = storedCred.rawKey || magpiePlainKey || null;
+  const savedStoredKey = magpiePlainKey || (catalogMatches || !catalogBaseUrl || !magpieEntry ? storedCred.rawKey : null);
   const inputExplicitKey = typeof input.apiKey === "string" && input.apiKey.trim() ? input.apiKey.trim() : "";
 
-  if (!inputExplicitKey && savedStoredKey && !isSameSavedOrigin) {
+  // Even when a credential is a vault reference, a probe to a different
+  // origin must not silently fall back to an unauthenticated request.
+  if (!inputExplicitKey && (storedCred.rawKey || magpieEntry?.apiKey) && !isSameSavedOrigin) {
     throw new Error(
       "Refusing to reuse stored API key across different Base URL origin; enter the API key explicitly or save the new Base URL first"
     );
@@ -1246,10 +1282,8 @@ export async function testModelProviderConnection(
 
   const rawKey = inputExplicitKey || (isSameSavedOrigin ? savedStoredKey : null) || null;
 
-  const customHeaders = {
-    ...readHeadersSafe(existingEntry),
-    ...sanitizeHeaders(input.headers)
-  };
+  const customHeaders = selectRequestHeaders(readHeadersSafe(existingEntry),
+    input.headers === undefined ? undefined : sanitizeHeaders(input.headers), catalogMatches);
 
   const reqHeaders: Record<string, string> = {
     Accept: "application/json",
@@ -1316,9 +1350,9 @@ export async function testModelProviderConnection(
         latencyMs,
         statusCode: res.status,
         endpoint,
-        message: sanitizeMessageSecret(
+        message: redactProbeMessage(
           `HTTP ${res.status}${apiErrMsg ? `: ${apiErrMsg}` : ""}`,
-          rawKey
+          rawKey, customHeaders
         ),
         discoveredModels: []
       };
@@ -1348,7 +1382,7 @@ export async function testModelProviderConnection(
       ok: false,
       latencyMs,
       endpoint,
-      message: sanitizeMessageSecret(rawMsg, rawKey),
+      message: redactProbeMessage(rawMsg, rawKey, customHeaders),
       discoveredModels: []
     };
   } finally {

@@ -1,3 +1,5 @@
+import { createVerificationProjection, isReviewMessage, type VerificationNotice } from "#protocol/verification";
+import { summarizeShellExecution } from "#protocol/sandbox-spec";
 import {
   attachApprovalToTools,
   isSameCommandOrSummary,
@@ -149,6 +151,15 @@ function attachHistoricalApprovalNotice(
  */
 export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>): ChatMessage[] {
   const result: ChatMessage[] = [];
+  const reviews = createVerificationProjection();
+  const checkTools = new Set<string>();
+  const addVerification = (item?: VerificationNotice) => {
+    if (!item) return;
+    result.push({
+      id: "hist_" + item.entryId, entryId: item.entryId, timestamp: item.at,
+      role: "system", text: item.text, verification: item.verification
+    });
+  };
   const toolIndexByCallId = new Map<string, ToolExecutionCard>();
   const toolOwnerAbortedByCallId = new Map<string, boolean>();
 
@@ -164,6 +175,7 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
     const id = entryId ? `hist_${entryId}` : `hist_${idx}_${timestamp}`;
 
     if (role === "user") {
+      addVerification(reviews.flush());
       const rawText = extractTextFromContent(msg.content);
       const parsed = parsePersistedUserMessage(rawText);
       const replayPrefix = extractReplayPromptPrefix(rawText);
@@ -202,8 +214,8 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
 
     if (role === "assistant") {
       const contentArr = Array.isArray(msg.content) ? msg.content : [];
-      const text = extractTextFromContent(contentArr);
-      const thinking = extractThinkingFromContent(contentArr);
+      const text = reviews.redactCheckText(extractTextFromContent(contentArr));
+      const thinking = reviews.redactCheckText(extractThinkingFromContent(contentArr));
       const stopReason = String(msg.stopReason ?? "");
       const isAborted = stopReason === "aborted";
       const tools: ToolExecutionCard[] = [];
@@ -211,19 +223,21 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
       for (const block of contentArr) {
         if (block && typeof block === "object" && block.type === "toolCall") {
           const toolName = String(block.name ?? "tool");
+          const isCheck = reviews.isCheckTool(toolName, block.arguments);
           const filePath = extractToolFilePath(block.arguments);
           const writeAdded = extractWriteAddedLines(toolName, block.arguments);
           const askUser = toolName === "ask_user" ? extractAskUserSkeleton(block.arguments) : undefined;
           const card: ToolExecutionCard = {
             id: String(block.id ?? `tool_${idx}_${tools.length}`),
             name: toolName,
-            argsSummary: summarizeToolArgs(block.arguments),
+            argsSummary: isCheck ? "test-catalog" : summarizeToolArgs(block.arguments),
             status: isAborted ? "aborted" : "done",
-            ...(filePath ? { filePath } : {}),
-            ...(writeAdded !== undefined ? { diffAdded: writeAdded } : {}),
+            ...(filePath && !isCheck ? { filePath } : {}),
+            ...(writeAdded !== undefined && !isCheck ? { diffAdded: writeAdded } : {}),
             ...(askUser ? { askUser } : {})
           };
           tools.push(card);
+          if (isCheck) checkTools.add(card.id);
           toolIndexByCallId.set(card.id, card);
           toolOwnerAbortedByCallId.set(card.id, isAborted);
         }
@@ -235,11 +249,33 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
 
       const modelLabel =
         msg.provider && msg.model ? `${msg.provider}/${msg.model}` : undefined;
-      const rawErrorText = msg.errorMessage ? String(msg.errorMessage) : "";
+      const rawErrorText = msg.errorMessage ? reviews.redactCheckText(String(msg.errorMessage)) : "";
       const fallbackErrorText =
         !text && rawErrorText && !(isAborted && /\babort/i.test(rawErrorText))
           ? `Error: ${rawErrorText}`
           : "";
+
+      const rawUsage = msg.usage as Record<string, any> | undefined;
+      const inputTokens = Number(rawUsage?.input ?? rawUsage?.inputTokens ?? 0) || 0;
+      const outputTokens = Number(rawUsage?.output ?? rawUsage?.outputTokens ?? 0) || 0;
+      const cacheReadTokens = Number(rawUsage?.cacheRead ?? rawUsage?.cacheReadTokens ?? 0) || 0;
+      const cacheWriteTokens =
+        Number(rawUsage?.cacheWrite ?? rawUsage?.cacheWriteTokens ?? rawUsage?.cacheCreationTokens ?? 0) || 0;
+      const totalTokens =
+        Number(rawUsage?.totalTokens ?? rawUsage?.total ?? 0) ||
+        inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+      const rawCostTotal = Number(rawUsage?.cost?.total ?? rawUsage?.costUsd);
+      const usage =
+        totalTokens > 0
+          ? {
+              inputTokens,
+              outputTokens,
+              cacheReadTokens,
+              cacheWriteTokens,
+              totalTokens,
+              ...(Number.isFinite(rawCostTotal) && rawCostTotal > 0 ? { costUsd: rawCostTotal } : {})
+            }
+          : undefined;
 
       result.push({
         id,
@@ -250,7 +286,8 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
         ...(tools.length > 0 ? { tools } : {}),
         ...(isAborted ? { aborted: true } : {}),
         timestamp,
-        ...(modelLabel ? { modelLabel } : {})
+        ...(modelLabel ? { modelLabel } : {}),
+        ...(usage ? { usage } : {})
       });
       return;
     }
@@ -266,7 +303,10 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
           (Boolean(msg.isError) &&
             (Boolean(toolOwnerAbortedByCallId.get(callId)) || isAbortedToolOutputText(output)));
         card.status = resultAborted ? "aborted" : msg.isError ? "error" : "done";
+        if (checkTools.delete(callId)) return;
         card.output = output;
+        const execution = summarizeShellExecution(msg.details?.equaxisExecution);
+        if (execution && (card.name === "bash" || card.name === "powershell")) card.execution = execution;
         if (typeof msg.details?.diff === "string" && msg.details.diff.length > 0) {
           const counted = countDiffLines(msg.details.diff);
           card.diffAdded = counted.added;
@@ -315,6 +355,10 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
       return;
     }
 
+    if (role === "custom" && isReviewMessage(msg)) {
+      addVerification(reviews.accept(msg, entryId ?? id, timestamp));
+      return;
+    }
     if (role === "custom" && msg.display !== false) {
       const customText = extractTextFromContent(msg.content);
       if (attachHistoricalApprovalNotice(result, customText)) {
@@ -342,5 +386,6 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
     }
   });
 
+  addVerification(reviews.flush());
   return result;
 }

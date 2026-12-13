@@ -1,14 +1,33 @@
 import type { AskUserToolData, ChatMessage, ToolExecutionCard } from "@shared/protocol";
 import type { TranslatorFn } from "./i18n";
 
+export function sumTurnUsage(messages: readonly ChatMessage[]) {
+  const result = {inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0};
+  let costUsd: number | undefined;
+  for (const {usage} of messages) {
+    if (!usage) continue;
+    for (const key of Object.keys(result) as Array<keyof typeof result>) {
+      result[key] += Math.max(0, Number(usage[key]) || 0);
+    }
+    if (typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd)) {
+      costUsd = (costUsd ?? 0) + Math.max(0, usage.costUsd);
+    }
+  }
+  return result.totalTokens > 0 ? { ...result, costUsd } : undefined;
+}
+
 export interface TurnWorkSummaryStats {
   commandCount: number;
   editedFileCount: number;
   createdFileCount: number;
+  inspectCount: number;
   failedCount: number;
+  deniedCount?: number;
+  abortedCount?: number;
   diffAdded: number;
   diffRemoved: number;
   totalTools: number;
+  activeToolName?: string;
 }
 
 export interface AssistantTurnGroup {
@@ -326,10 +345,14 @@ export function groupMessagesIntoTurnItems(
  */
 export function summarizeTurnWorkStats(group: AssistantTurnGroup): TurnWorkSummaryStats {
   let commandCount = 0;
+  let inspectCount = 0;
   let failedCount = 0;
+  let deniedCount = 0;
+  let abortedCount = 0;
   let diffAdded = 0;
   let diffRemoved = 0;
   let totalTools = 0;
+  let activeToolName: string | undefined;
   const editedFiles = new Set<string>();
   const createdFiles = new Set<string>();
 
@@ -338,15 +361,46 @@ export function summarizeTurnWorkStats(group: AssistantTurnGroup): TurnWorkSumma
     for (const tool of stepMsg.tools) {
       totalTools += 1;
       const lowerName = tool.name.toLowerCase();
+      const approval = tool.approval?.status;
+      if (approval === "cancelled") {
+        abortedCount += 1;
+        continue;
+      }
+      if (approval === "timeout") {
+        failedCount += 1;
+        continue;
+      }
+      // Historical JSONL can contain only the harness result, without the live approval event.
+      if (approval === "denied" || tool.approval?.decision === "deny" ||
+          (tool.status === "error" && /^Reliability Harness: (?:(?:low|medium|high)-risk|blocked) action denied by user\s*$/i.test(tool.output ?? ""))) {
+        deniedCount += 1;
+        continue;
+      }
+      if (tool.status === "aborted") {
+        abortedCount += 1;
+        continue;
+      }
+      if (tool.status === "running") {
+        activeToolName = tool.name;
+      }
       if (tool.status === "error") {
         failedCount += 1;
       }
       if (/^(?:bash|shell|powershell|pwsh|run_command)$/.test(lowerName)) {
         commandCount += 1;
-      } else if (/^(?:edit|edit_file|multi_edit|patch)$/.test(lowerName)) {
+      }
+      // Preview diffs are available before the command is authorized or finished.
+      if (tool.status !== "done" || approval === "pending") continue;
+      if (/^(?:edit|edit_file|multi_edit|patch)$/.test(lowerName)) {
         editedFiles.add(tool.filePath || tool.argsSummary || tool.id);
       } else if (/^(?:write|write_file|create_file)$/.test(lowerName)) {
         createdFiles.add(tool.filePath || tool.argsSummary || tool.id);
+      } else if (
+        /^(?:read|read_file|grep|find|ls|glob|web_search|web_crawl|lsp_query|code_graph|ast_|tool_search|mcp_)/.test(
+          lowerName
+        )
+      ) {
+        inspectCount += 1;
       }
       if (typeof tool.diffAdded === "number" && Number.isFinite(tool.diffAdded)) {
         diffAdded += tool.diffAdded;
@@ -361,10 +415,14 @@ export function summarizeTurnWorkStats(group: AssistantTurnGroup): TurnWorkSumma
     commandCount,
     editedFileCount: editedFiles.size,
     createdFileCount: createdFiles.size,
+    inspectCount,
     failedCount,
+    ...(deniedCount ? { deniedCount } : {}),
+    ...(abortedCount ? { abortedCount } : {}),
     diffAdded,
     diffRemoved,
-    totalTools
+    totalTools,
+    ...(activeToolName ? { activeToolName } : {})
   };
 }
 

@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { decodeWorkspaceEvent } from "#protocol/workspace-events";
 import { resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
-import { writeApprovalDecision } from "../src/approval-queue.mjs";
+import { listPendingApprovals, writeApprovalDecision } from "../src/approval-queue.mjs";
 import { requestToolApproval } from "../src/harness/approval-flow.mjs";
 import { createHubDaemonManager } from "../src/hub-daemon.mjs";
 import { createBoardStore } from "../src/swarm/board-store.mjs";
@@ -246,7 +246,8 @@ test("A2: ctx.hasUI 下 requestToolApproval 并发监听文件审批队列并在
   const statuses = [];
 
   const timer = setTimeout(() => {
-    writeApprovalDecision(ws, ".pi/runtime", "tc-web-wake-1", "approve");
+    const pending = listPendingApprovals(ws, ".pi/runtime").find(item => item.toolCallId === "tc-web-wake-1");
+    writeApprovalDecision(ws, ".pi/runtime", pending.requestId, "approve");
   }, 60);
 
   const startedAt = Date.now();

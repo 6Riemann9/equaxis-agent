@@ -1126,6 +1126,17 @@ test("[P0-07] ChatApprovalsBar 与 InlineApprovalsBar 对齐 rememberForSession/
   };
 
   for (const BarComp of [ChatApprovalsBar, InlineApprovalsBar]) {
+    const renderDecisionButtons = overrides => {
+      const html = renderToStaticMarkup(React.createElement(BarComp, {
+        approvals: [{ ...baseApproval, ...overrides, summary: "one action" }],
+        sessionApprovalRules: [], locale: "zh", widthClass: "max-w-3xl",
+        onResolveApproval: async () => {}, onRevokeSessionRule: async () => {}
+      }));
+      return [...html.matchAll(/<button\b([^>]+)>/g)].slice(-2).map(match => match[1].includes("disabled="));
+    };
+    assert.deepEqual(renderDecisionButtons({ risk: "blocked" }), [true, false]);
+    assert.deepEqual(renderDecisionButtons({ timeoutMs: 1 }), [true, true]);
+    assert.deepEqual(renderDecisionButtons({ timeoutMs: 0 }), [false, false]);
     const html = renderToStaticMarkup(
       React.createElement(BarComp, {
         approvals: [baseApproval],

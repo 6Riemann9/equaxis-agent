@@ -377,7 +377,10 @@ fn is_lexical_within(root: &Path, candidate: &Path) -> bool {
     let norm_root = clean_root.to_string_lossy().replace('\\', "/");
     let norm_cand = clean_cand.to_string_lossy().replace('\\', "/");
     #[cfg(windows)]
-    let (r, c) = (norm_root.to_ascii_lowercase(), norm_cand.to_ascii_lowercase());
+    let (r, c) = (
+        norm_root.to_ascii_lowercase(),
+        norm_cand.to_ascii_lowercase(),
+    );
     #[cfg(not(windows))]
     let (r, c) = (norm_root, norm_cand);
     let r = r.trim_end_matches('/');
@@ -442,12 +445,13 @@ pub(crate) fn resolve_shadow_dir_internal(
                     }
                 } else {
                     let candidate = resolve_existing_or_missing_abs_inside(canon_cwd, raw)?;
-                    let rel = relative_path_within_root(canon_cwd, &candidate).ok_or_else(|| {
-                        format!(
-                            "Sandbox violation: shadowDir '{}' resolves outside workspace root",
-                            raw
-                        )
-                    })?;
+                    let rel =
+                        relative_path_within_root(canon_cwd, &candidate).ok_or_else(|| {
+                            format!(
+                                "Sandbox violation: shadowDir '{}' resolves outside workspace root",
+                                raw
+                            )
+                        })?;
                     let rel_slash = path_guard::normalize_rel_slashes(&rel);
                     if rel_slash.is_empty() {
                         return Err("shadowDir must not be the workspace root itself".to_string());

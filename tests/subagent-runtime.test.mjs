@@ -575,8 +575,8 @@ test("subagent-engine extension: rebuilds workspace on session_start, forwards r
     process.chdir(prevCwd);
     const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
     await resetTelemetryHubs();
-    fs.rmSync(ws1, { recursive: true, force: true });
-    fs.rmSync(ws2, { recursive: true, force: true });
+    fs.rmSync(ws1, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    fs.rmSync(ws2, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   const fakeScript = path.join(ws2, "delayed-exit.mjs");
   fs.writeFileSync(fakeScript, "setTimeout(() => console.log('ok'), 4000);\n", "utf8");

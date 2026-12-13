@@ -68,6 +68,7 @@ export function writeApprovalRequest(projectRoot, traceDir, request) {
   const risk = typeof request.risk === "string" && request.risk.trim() ? request.risk.trim() : undefined;
   fs.writeFileSync(filePath, JSON.stringify({
     requestId: request.requestId,
+    ...(typeof request.toolCallId === "string" && request.toolCallId ? { toolCallId: request.toolCallId } : {}),
     toolName: request.toolName,
     summary: request.summary ?? "",
     reason: request.reason ?? "",
@@ -93,7 +94,10 @@ export function writeApprovalDecision(projectRoot, traceDir, requestId, decision
       ? { note: meta.note.trim().slice(0, 500) }
       : {})
   };
-  fs.writeFileSync(filePath, JSON.stringify(record, null, 2), "utf8");
+  fs.writeFileSync(filePath, JSON.stringify(record, null, 2), {
+    encoding: "utf8",
+    flag: meta?.exclusive ? "wx" : "w"
+  });
   return filePath;
 }
 
@@ -138,7 +142,7 @@ export function listApprovalHistory(projectRoot, traceDir = ".equaxis/runtime", 
 export function readApprovalDecision(projectRoot, traceDir, requestId) {
   for (const root of approvalCandidateRoots(projectRoot, traceDir)) {
     const decision = readJson(approvalDecisionPath(root, requestId));
-    if (decision) return decision;
+    if (decision && decision.requestId === requestId) return decision;
   }
   return null;
 }
@@ -216,7 +220,9 @@ export function listL1Decisions(projectRoot, traceDir = ".equaxis/runtime", limi
       }
     }
   }
+  // 先按追加顺序反转再按时间戳降序，确保同一毫秒内的两条记录依然严格“最新在前”
   return entries
+    .reverse()
     .sort((a, b) => String(b?.decidedAt ?? "").localeCompare(String(a?.decidedAt ?? "")))
     .slice(0, limit);
 }

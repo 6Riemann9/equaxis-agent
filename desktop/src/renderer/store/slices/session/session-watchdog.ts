@@ -235,6 +235,12 @@ export function createSessionWatchdog(opts: {
                 : {})
             };
           });
+          // A missing completion event cannot establish whether the previous step succeeded.
+          for (const sid of toStopIds) {
+            if ((opts.get().queuedPromptsBySession[sid]?.length ?? 0) > 0) {
+              opts.get().setQueueHold(sid, "interrupted");
+            }
+          }
         }
       }
     } catch {

@@ -1,12 +1,19 @@
 import {
   appendQueuedPrompt,
+  clearQueueHold,
+  clearSessionQueueFromMap,
   createQueuedPromptItem,
+  moveQueuedPrompt,
+  queueMatchesProject,
   prependQueuedPrompt,
   removeQueuedPromptFromMap,
   takeQueuedPromptFromMap,
   updateQueuedPromptInMap,
   type QueuedPromptItem
 } from "../../lib/prompt-queue";
+import { isSessionAborting } from "../../lib/abort-state";
+import { getDesktopClient } from "../../lib/client";
+import { queueWriteBarrier } from "../window-queue-recovery";
 import type { DesktopSliceCreator, SessionSlice } from "./types";
 
 type SliceSet = Parameters<DesktopSliceCreator<SessionSlice>>[0];
@@ -16,7 +23,11 @@ export type PromptQueueActions = Pick<
   SessionSlice,
   | "enqueuePrompt"
   | "updateQueuedPrompt"
+  | "setQueueHold"
+  | "moveQueuedPrompt"
   | "removeQueuedPrompt"
+  | "discardQueuedPrompts"
+  | "rebindQueuedPromptsToCwd"
   | "steerQueuedPrompt"
   | "flushNextQueuedPrompt"
 >;
@@ -61,7 +72,10 @@ export function createPromptQueueActions(
     set((state) => {
       const res = takeQueuedPromptFromMap(state.queuedPromptsBySession, sessionId, itemId);
       taken = res.item;
-      return taken ? { queuedPromptsBySession: res.nextMap } : state;
+      return taken ? {
+        queuedPromptsBySession: res.nextMap,
+        queueHolds: res.nextMap[sessionId] ? state.queueHolds : clearQueueHold(state.queueHolds, sessionId)
+      } : state;
     });
     return taken;
   };
@@ -69,39 +83,106 @@ export function createPromptQueueActions(
   const dispatchQueuedItem = async (
     sessionId: string,
     item: QueuedPromptItem,
-    streamingBehavior?: "steer"
+    explicit: boolean
   ): Promise<boolean> => {
     let ok = false;
     try {
+      const barrier = queueWriteBarrier(get, sessionId);
+      if (barrier && !await barrier) throw new Error("Queue removal could not be confirmed");
+      // The active workspace, agent and approval state can change during a disk write.
+      const current = get();
+      const owner = current.sessions.find(s => s.id === sessionId);
+      const remote = current.backgroundTasks?.sessions?.find(s => s.sessionId === sessionId);
+      const busy = isSessionBusy(sessionId);
+      if (!owner || owner.cwd !== item.ownerCwd || (remote?.cwd && remote.cwd !== owner.cwd) ||
+          hasPendingApproval(sessionId) || remote?.pendingApprovalCount || isSessionAborting(sessionId) ||
+          (!explicit && (busy || remote?.isRunning || current.backgroundTasksStale ||
+            manuallyAbortedSessions.has(sessionId) || current.queueHolds[sessionId]))) {
+        throw new Error("Queue dispatch was interrupted");
+      }
       ok = Boolean(
         await get().sendPrompt(item.text, item.reviewComments ?? [], {
           targetSessionId: sessionId,
+          expectedCwd: item.ownerCwd,
           images: item.images,
           displayAttachments: item.displayAttachments,
           promptPrefix: item.promptPrefix,
-          ...(streamingBehavior ? { streamingBehavior } : {})
+          ...(busy ? { streamingBehavior: "steer" as const } : {})
         })
       );
     } catch {
       ok = false;
     }
     if (!ok) {
-      set((state) => ({
-        queuedPromptsBySession: prependQueuedPrompt(state.queuedPromptsBySession, sessionId, item)
-      }));
+      set((state) => state.sessions.some(s => s.id === sessionId) ? {
+        queuedPromptsBySession: prependQueuedPrompt(state.queuedPromptsBySession, sessionId, item),
+        queueHolds: { ...state.queueHolds, [sessionId]: isSessionAborting(sessionId) ? "stopped" :
+          state.queueHolds[sessionId] ?? "failed" }
+      } : state);
     }
     return ok;
   };
 
+  const canDispatch = (sid: string) => Boolean(sid && !isSessionAborting(sid) &&
+    get().sessions.some(s => s.id === sid) && !flushingQueueSessions.has(sid) && !hasPendingApproval(sid));
+
+  // Automatic and explicit sends share one lock. A rejected dispatch must
+  // return to the queue paused, even if a background refresh races the send.
+  const deliver = async (sessionId: string, itemId?: string) => {
+    if (!canDispatch(sessionId)) return false;
+    const busy = isSessionBusy(sessionId);
+    const state = get();
+    const remote = state.backgroundTasks?.sessions?.find(s => s.sessionId === sessionId);
+    const cwd = state.sessions.find(s => s.id === sessionId)?.cwd;
+    const items = state.queuedPromptsBySession[sessionId] ?? [];
+    if (state.queueHolds[sessionId] === "moved" || !queueMatchesProject(items, cwd) || (remote?.cwd && remote.cwd !== cwd)) {
+      if (state.queueHolds[sessionId] !== "moved") state.setQueueHold(sessionId, "moved");
+      return false;
+    }
+    if (!itemId && (busy || remote?.isRunning || remote?.pendingApprovalCount || state.backgroundTasksStale ||
+        manuallyAbortedSessions.has(sessionId) || state.queueHolds?.[sessionId])) return false;
+    flushingQueueSessions.add(sessionId);
+    try {
+      const item = popQueuedItem(sessionId, itemId);
+      if (!item) return false;
+      return await dispatchQueuedItem(sessionId, item, Boolean(itemId));
+    } finally {
+      flushingQueueSessions.delete(sessionId);
+    }
+  };
+
   return {
+    setQueueHold: (sessionId, reason) => {
+      if (!get().queuedPromptsBySession[sessionId]?.length) return;
+      if (get().queueHolds[sessionId] === "moved") return;
+      if (!reason && isSessionAborting(sessionId)) return;
+      set(state => ({ queueHolds: reason ? { ...state.queueHolds, [sessionId]: reason }
+        : clearQueueHold(state.queueHolds, sessionId) }));
+      if (!reason) {
+        manuallyAbortedSessions.delete(sessionId);
+        queueMicrotask(() => void get().flushNextQueuedPrompt(sessionId));
+      }
+    },
+    moveQueuedPrompt: (sessionId, itemId, direction) => {
+      set(state => ({ queuedPromptsBySession: moveQueuedPrompt(state.queuedPromptsBySession, sessionId, itemId, direction) }));
+    },
     enqueuePrompt: (params) => {
       const sid = params.sessionId ?? get().activeSessionId;
       if (!sid) return null;
-      const item = createQueuedPromptItem({ ...params, sessionId: sid });
+      const ownerCwd = get().sessions.find(s => s.id === sid)?.cwd;
+      if (!ownerCwd || !queueMatchesProject(get().queuedPromptsBySession[sid] ?? [], ownerCwd)) return null;
+      const item = createQueuedPromptItem({ ...params, sessionId: sid, ownerCwd });
       set((state) => ({
         queuedPromptsBySession: appendQueuedPrompt(state.queuedPromptsBySession, sid, item),
+        ...(manuallyAbortedSessions.has(sid) ? { queueHolds: { ...state.queueHolds, [sid]: "stopped" as const } } : {}),
         ...(params.reviewComments?.length ? { reviewComments: [] } : {})
       }));
+      // 若恰好在回合收尾临界帧入队导致会话已空闲且无挂起审批，微任务兜底立即出队防永久滞留
+      if (!isSessionBusy(sid) && !hasPendingApproval(sid) && !manuallyAbortedSessions.has(sid)) {
+        queueMicrotask(() => {
+          void get().flushNextQueuedPrompt(sid);
+        });
+      }
       return item;
     },
 
@@ -117,39 +198,43 @@ export function createPromptQueueActions(
     },
 
     removeQueuedPrompt: (sessionId, itemId) => {
-      set((state) => ({
-        queuedPromptsBySession: removeQueuedPromptFromMap(
-          state.queuedPromptsBySession,
-          sessionId,
-          itemId
-        )
+      set(state => {
+        const next = removeQueuedPromptFromMap(state.queuedPromptsBySession, sessionId, itemId);
+        return { queuedPromptsBySession: next,
+          queueHolds: next[sessionId] ? state.queueHolds : clearQueueHold(state.queueHolds, sessionId) };
+      });
+    },
+
+    discardQueuedPrompts: (sessionId) => {
+      set(state => ({
+        queuedPromptsBySession: clearSessionQueueFromMap(state.queuedPromptsBySession, sessionId),
+        queueHolds: clearQueueHold(state.queueHolds, sessionId)
       }));
     },
 
-    steerQueuedPrompt: async (sessionId, itemId) => {
-      const item = popQueuedItem(sessionId, itemId);
-      if (!item) return false;
-      return dispatchQueuedItem(sessionId, item, isSessionBusy(sessionId) ? "steer" : undefined);
-    },
-
-    flushNextQueuedPrompt: async (sessionId) => {
-      if (
-        !sessionId ||
-        flushingQueueSessions.has(sessionId) ||
-        manuallyAbortedSessions.has(sessionId) ||
-        isSessionBusy(sessionId) ||
-        hasPendingApproval(sessionId)
-      ) {
+    rebindQueuedPromptsToCwd: async (sessionId, nextCwd) => {
+      const owner = get().sessions.find(s => s.id === sessionId);
+      const items = get().queuedPromptsBySession[sessionId];
+      if (!owner || !nextCwd || owner.cwd !== nextCwd || !items?.length || !canDispatch(sessionId)) return false;
+      try {
+        if (!await getDesktopClient().sessionPendingQueueCanRebind({ id: sessionId, cwd: nextCwd, path: owner.path })) return false;
+      } catch {
         return false;
       }
-      const item = popQueuedItem(sessionId);
-      if (!item) return false;
-      flushingQueueSessions.add(sessionId);
-      try {
-        return await dispatchQueuedItem(sessionId, item);
-      } finally {
-        flushingQueueSessions.delete(sessionId);
-      }
-    }
+      const current = get();
+      const latest = current.sessions.find(s => s.id === sessionId);
+      const remote = current.backgroundTasks?.sessions?.find(s => s.sessionId === sessionId);
+      if (current.queuedPromptsBySession[sessionId] !== items || latest?.cwd !== nextCwd ||
+          latest.path !== owner.path || !canDispatch(sessionId) || (remote?.cwd && remote.cwd !== nextCwd)) return false;
+      set({
+        queuedPromptsBySession: { ...current.queuedPromptsBySession,
+          [sessionId]: items.map(item => ({ ...item, ownerCwd: nextCwd })) },
+        queueHolds: { ...current.queueHolds, [sessionId]: "manual" }
+      });
+      return true;
+    },
+
+    steerQueuedPrompt: (sessionId, itemId) => deliver(sessionId, itemId),
+    flushNextQueuedPrompt: sessionId => deliver(sessionId)
   };
 }

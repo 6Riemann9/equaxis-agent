@@ -28,27 +28,27 @@ html.dark,
 html[data-brand="obsidian"] {
   color-scheme: dark;
 
-  --bg-canvas: #1C202C;
+  --bg-canvas: #191B20;
   --bg-base: var(--bg-canvas);
-  --bg-sidebar: #141720;
-  --bg-chrome: #171B25;
-  --bg-surface: #232836;
-  --bg-elevated: #2B3142;
-  --bg-input: #171B24;
+  --bg-sidebar: #121419;
+  --bg-chrome: #15181D;
+  --bg-surface: #22252B;
+  --bg-elevated: #2D3038;
+  --bg-input: #16181D;
   --bg-hover: rgba(238, 235, 228, 0.06);
   --bg-active: rgba(125, 207, 182, 0.14);
   --glass-bg: rgba(28, 32, 44, 0.86);
 
-  --border-subtle: rgba(235, 232, 224, 0.085);
-  --border-strong: rgba(235, 232, 224, 0.16);
+  --border-subtle: rgba(233, 237, 245, 0.12);
+  --border-strong: rgba(233, 237, 245, 0.23);
   --border-focus: rgba(125, 207, 182, 0.56);
   --specular-top: inset 0 1px 0 0 rgba(255, 250, 240, 0.075);
 
-  --text-primary: #F4F2EC;
+  --text-primary: #F1F3F6;
   --text-prose: #DEDCD5;
   --text-strong: #FFFFFF;
-  --text-secondary: #CBD2DF;
-  --text-muted: #A3ACC0;
+  --text-secondary: #D1D6DF;
+  --text-muted: #ADB5C3;
 
   --accent-primary: #7DCFB6;
   --accent-hover: #96DBC6;
@@ -90,15 +90,15 @@ html[data-brand="obsidian"] {
     0 16px 36px -10px rgba(8, 11, 18, 0.62),
     0 0 0 1px rgba(125, 207, 182, 0.26);
 
-  --noise-opacity: 0;
   --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
 
   --swatch-obsidian: #7DCFB6;
   --swatch-celadon: #2E6485;
   --swatch-atelier: #A8411D;
 
-  --font-ui: "Recursive Variable", "LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-response: "Recursive Variable", "LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-desktop-sans: "Recursive Variable", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif;
+  --font-ui: var(--font-desktop-sans);
+  --font-response: var(--font-desktop-sans);
   --font-code: "Maple Mono", "Maple Mono NF CN", "LXGW WenKai Screen", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --font-transcript-size: 15px;
   --font-code-size: 13px;
@@ -109,26 +109,26 @@ html[data-brand="celadon"],
 html.light[data-brand="celadon"] {
   color-scheme: light;
 
-  --bg-canvas: #F2F6F8;
-  --bg-sidebar: #E9EFF3;
-  --bg-chrome: #E9EFF3;
-  --bg-surface: #FAFDFE;
+  --bg-canvas: #FBFCFD;
+  --bg-sidebar: #F5F6F8;
+  --bg-chrome: #F5F6F8;
+  --bg-surface: #FFFFFF;
   --bg-elevated: #FFFFFF;
-  --bg-input: #FAFDFE;
+  --bg-input: #FFFFFF;
   --bg-hover: rgba(22, 34, 46, 0.045);
   --bg-active: rgba(46, 100, 133, 0.095);
   --glass-bg: rgba(248, 251, 253, 0.88);
 
-  --border-subtle: rgba(22, 34, 46, 0.085);
-  --border-strong: rgba(22, 34, 46, 0.165);
+  --border-subtle: rgba(21, 26, 33, 0.115);
+  --border-strong: rgba(21, 26, 33, 0.22);
   --border-focus: rgba(46, 100, 133, 0.55);
   --specular-top: inset 0 1px 0 0 rgba(255, 255, 255, 0.92);
 
-  --text-primary: #16222E;
+  --text-primary: #151A21;
   --text-prose: #1E2D3B;
   --text-strong: #0B1520;
-  --text-secondary: #4C6073;
-  --text-muted: #526577;
+  --text-secondary: #35404E;
+  --text-muted: #596477;
 
   --accent-primary: #2E6485;
   --accent-hover: #24526E;
@@ -166,7 +166,6 @@ html.light[data-brand="celadon"] {
     0 14px 30px -12px rgba(18, 32, 46, 0.22),
     0 0 0 1px rgba(46, 100, 133, 0.22);
 
-  --noise-opacity: 0.016;
 }
 
 html[data-brand="atelier"],
@@ -230,7 +229,6 @@ html.light[data-brand="atelier"] {
     0 14px 30px -12px rgba(32, 26, 16, 0.22),
     0 0 0 1px rgba(200, 90, 50, 0.24);
 
-  --noise-opacity: 0.036;
 }
 
 /* 可选自定义品牌强调色覆盖（默认 "teal" 保留当前主题原配主色，不覆盖） */
@@ -303,37 +301,34 @@ html.light[data-accent="amber"] {
     color: var(--text-primary);
     font-family: var(--font-ui);
     font-feature-settings: "kern" 1, "liga" 1;
-    font-variation-settings: "CASL" 0.22, "CRSV" 0.25;
     font-synthesis-weight: none;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
     transition: background-color 220ms ease, color 180ms ease;
   }
 }
 
 /* ==========================================================================
-   120fps GPU 合成白名单动效与平嵌几何视觉原语
+   入场动画完成后释放合成层，静止文本和图标按正常布局绘制
    ========================================================================== */
 
 @keyframes eqViewEnter {
   from {
     opacity: 0;
-    transform: translate3d(0, var(--view-enter-y, 8px), 0) scale(0.995);
+    transform: translateY(var(--view-enter-y, 8px));
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: none;
   }
 }
 
 @keyframes eqModalEnter {
   from {
     opacity: 0;
-    transform: translate3d(0, -6px, 0) scale(0.985);
+    transform: translateY(-6px);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: none;
   }
 }
 
@@ -347,65 +342,58 @@ html.light[data-accent="amber"] {
 }
 
 .eq-view-enter {
-  animation: eqViewEnter 220ms var(--ease-out-quint) both;
-  will-change: transform, opacity;
+  animation: eqViewEnter 220ms var(--ease-out-quint);
 }
 
 .eq-modal-enter {
-  animation: eqModalEnter 180ms var(--ease-out-quint) both;
-  will-change: transform, opacity;
+  animation: eqModalEnter 180ms var(--ease-out-quint);
 }
 
 .eq-backdrop-enter {
-  animation: eqBackdropEnter 160ms ease both;
+  animation: eqBackdropEnter 160ms ease;
 }
 
 @keyframes eqPaneEnter {
   from {
     opacity: 0;
-    transform: translate3d(12px, 0, 0) scale(0.988);
+    transform: translateX(12px);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: none;
   }
 }
 
 .eq-pane-enter {
-  animation: eqPaneEnter 240ms var(--ease-out-quint) both;
-  will-change: transform, opacity;
+  animation: eqPaneEnter 240ms var(--ease-out-quint);
 }
 
 @keyframes eqMiniPaneEnter {
   from {
     opacity: 0;
-    transform: translate3d(0, 6px, 0) scale(0.985);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: none;
   }
 }
 
 .eq-mini-pane-enter {
-  animation: eqMiniPaneEnter 180ms var(--ease-out-quint) both;
-  will-change: transform, opacity;
+  animation: eqMiniPaneEnter 180ms var(--ease-out-quint);
 }
 
 .eq-sidebar-transition {
   transition: width 260ms var(--ease-out-quint);
-  will-change: width;
 }
 
 .eq-sidebar-content-transition {
   transition: transform 240ms var(--ease-out-quint), opacity 200ms var(--ease-out-quint);
-  will-change: transform, opacity;
 }
 
 .eq-popover-panel {
   transform-origin: top right;
   transition: opacity 180ms var(--ease-out-quint), transform 180ms var(--ease-out-quint);
-  will-change: transform, opacity;
 }
 
 .eq-popover-panel[data-state="closed"] {
@@ -416,7 +404,7 @@ html.light[data-accent="amber"] {
 
 .eq-popover-panel[data-state="open"] {
   opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
+  transform: none;
   pointer-events: auto;
 }
 
@@ -443,25 +431,6 @@ html.light[data-accent="amber"] {
   box-shadow: inset 0 0 0 1px var(--border-subtle);
   pointer-events: none;
   will-change: transform;
-}
-
-/* 水银悬停背板：平嵌极轻高亮基底 */
-.eq-mercury-plate {
-  background-color: var(--bg-hover);
-  box-shadow: inset 0 0 0 1px var(--border-subtle);
-  pointer-events: none;
-  will-change: transform;
-}
-
-/* 宣纸与青瓷温润弱感知微肌理层 */
-.eq-paper-noise {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-  pointer-events: none;
-  opacity: var(--noise-opacity, 0);
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-  transition: opacity 220ms ease;
 }
 
 /* Equaxis 品牌标识思考态太极律动与翡翠微光动效 */
@@ -577,7 +546,6 @@ html[data-motion="reduced"] *::after {
   font-family: var(--font-ui);
   font-weight: 600;
   letter-spacing: -0.02em;
-  font-variation-settings: "CASL" 0.42, "CRSV" 0.5;
 }
 
 code,
@@ -607,6 +575,10 @@ kbd,
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
+}
+
+.eq-settings-nav::-webkit-scrollbar {
+  width: 4px;
 }
 
 ::-webkit-scrollbar-track {

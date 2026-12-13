@@ -1,5 +1,9 @@
+import { summarizeShellExecution } from "#protocol/sandbox-spec";
+import { createVerificationProjection } from "#protocol/verification";
 import type { ToolExecutionCard } from "../../shared/protocol.js";
 import {
+  extractTextFromContent,
+  extractThinkingFromContent,
   formatCredentialHint,
   formatToolOutput,
   generateBackendMessageId,
@@ -34,6 +38,8 @@ export interface PiRpcStreamState {
   awaitingNextTurnStart?: boolean;
   turnInProgress?: boolean;
   interruptingForSteer?: boolean;
+  review?: ReturnType<typeof createVerificationProjection>;
+  reviewToolIds?: Set<string>;
 }
 
 export interface PiRpcEventHandlerContext extends ApprovalDialogHost {
@@ -49,6 +55,21 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
   const { streamState } = ctx;
   const sessionId = ctx.sessionId;
   const type = String(raw?.type ?? "");
+
+  // Pi appends review messages after agent_end, before the actual agent_settled.
+  if (type === "entry_appended" && raw.entry?.type === "custom_message") {
+    const entry = raw.entry;
+    if (typeof entry.id !== "string" || !entry.id) return;
+    const projection = streamState.review ??= createVerificationProjection();
+    const notice = projection.accept(entry, entry.id, Date.parse(entry.timestamp) || Date.now());
+    if (notice) ctx.emit({ sessionId, type: "verification", ...notice });
+    return;
+  }
+  if (type === "agent_settled" || (type === "message_start" && raw.message?.role === "user")) {
+    const notice = streamState.review?.flush();
+    if (notice) ctx.emit({ sessionId, type: "verification", ...notice });
+    if (type === "agent_settled") streamState.reviewToolIds?.clear();
+  }
 
   if (type === "extension_ui_request") {
     const reqId = String(raw.id ?? "");
@@ -160,6 +181,9 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
   }
 
   if (type === "message_update") {
+    // Deltas can split a staged path across arbitrary chunks. Project the complete
+    // assistant message at message_end only during the frozen test.
+    if (streamState.review?.isChecking()) return;
     const messageId = streamState.currentMessageId ?? generateBackendMessageId();
     streamState.currentMessageId = messageId;
     streamState.lastAssistantMessageId = messageId;
@@ -185,19 +209,21 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
     }
     streamState.lastAssistantMessageId = messageId;
     const toolName = String(raw.toolName ?? "tool");
-    const filePath = extractToolFilePath(raw.args);
-    const writeAdded = extractWriteAddedLines(toolName, raw.args);
+    const isCheck = streamState.review?.isCheckTool(toolName, raw.args);
+    const filePath = isCheck ? undefined : extractToolFilePath(raw.args);
+    const writeAdded = isCheck ? undefined : extractWriteAddedLines(toolName, raw.args);
     const askUserSkeleton = toolName === "ask_user" ? extractAskUserSkeleton(raw.args) : undefined;
     const tool: ToolExecutionCard = {
       id: String(raw.toolCallId ?? `tool_${Date.now()}`),
       name: toolName,
-      argsSummary: summarizeToolArgs(raw.args),
+      argsSummary: isCheck ? "test-catalog" : summarizeToolArgs(raw.args),
       status: "running",
       startedAt: Date.now(),
       ...(filePath ? { filePath } : {}),
       ...(writeAdded !== undefined ? { diffAdded: writeAdded } : {}),
       ...(askUserSkeleton ? { askUser: askUserSkeleton } : {})
     };
+    if (isCheck) (streamState.reviewToolIds ??= new Set()).add(tool.id);
     ctx.activeTools.set(tool.id, tool);
     ctx.toolMessageByCallId.set(tool.id, messageId);
     ctx.emit({ sessionId, type: "tool_start", messageId, tool });
@@ -206,6 +232,7 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
 
   if (type === "tool_execution_update") {
     const toolId = String(raw.toolCallId ?? "");
+    if (streamState.reviewToolIds?.has(toolId)) return;
     const messageId =
       ctx.toolMessageByCallId.get(toolId) ??
       streamState.currentMessageId ??
@@ -218,6 +245,7 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
 
   if (type === "tool_execution_end") {
     const toolId = String(raw.toolCallId ?? "");
+    const isCheck = streamState.reviewToolIds?.delete(toolId);
     const activeTool = ctx.activeTools.get(toolId);
     const messageId =
       ctx.toolMessageByCallId.get(toolId) ??
@@ -242,11 +270,14 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
     const durationMs = typeof raw.durationMs === "number" ? raw.durationMs : undefined;
     let diffAdded = activeTool?.diffAdded;
     let diffRemoved = activeTool?.diffRemoved;
-    if (typeof resultDetails?.diff === "string" && resultDetails.diff.length > 0) {
+    if (!isCheck && typeof resultDetails?.diff === "string" && resultDetails.diff.length > 0) {
       const counted = countDiffLines(resultDetails.diff);
       diffAdded = counted.added;
       diffRemoved = counted.removed;
     }
+    const execution = !isCheck && (activeTool?.name === "bash" || activeTool?.name === "powershell")
+      ? summarizeShellExecution(resultDetails?.equaxisExecution)
+      : undefined;
     const askUser =
       activeTool?.name === "ask_user"
         ? extractAskUserToolData(activeTool.askUser, resultDetails, output)
@@ -257,10 +288,11 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
       messageId,
       toolId,
       status,
-      output,
+      output: isCheck ? "" : output,
       durationMs,
       ...(diffAdded !== undefined ? { diffAdded } : {}),
       ...(diffRemoved !== undefined ? { diffRemoved } : {}),
+      ...(execution ? { execution } : {}),
       ...(askUser ? { askUser } : {})
     });
     return;
@@ -273,14 +305,43 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
         streamState.currentMessageId ?? streamState.lastAssistantMessageId ?? `msg_${Date.now()}`;
       const stopReason = String(msg.stopReason ?? "");
       const isAborted = stopReason === "aborted";
-      if (stopReason === "error" && msg.errorMessage) {
-        const errMsg = String(msg.errorMessage);
+      const review = streamState.review;
+      if (review?.isChecking()) {
+        const thinking = review.redactCheckText(extractThinkingFromContent(msg.content));
+        const text = review.redactCheckText(extractTextFromContent(msg.content));
+        if (thinking) ctx.emit({ sessionId, type: "thinking_delta", messageId, delta: thinking });
+        if (text) ctx.emit({ sessionId, type: "text_delta", messageId, delta: text });
+      }
+      if (stopReason === "error") {
+        const rawError = String(msg.errorMessage || "Model response failed");
+        const errMsg = review?.redactCheckText(rawError) ?? rawError;
         ctx.emit({
           sessionId,
           type: "error",
           message: isCredentialErrorText(errMsg) ? formatCredentialHint(errMsg) : errMsg
         });
       }
+      const rawUsage = msg.usage as Record<string, any> | undefined;
+      const inputTokens = Number(rawUsage?.input ?? rawUsage?.inputTokens ?? 0) || 0;
+      const outputTokens = Number(rawUsage?.output ?? rawUsage?.outputTokens ?? 0) || 0;
+      const cacheReadTokens = Number(rawUsage?.cacheRead ?? rawUsage?.cacheReadTokens ?? 0) || 0;
+      const cacheWriteTokens =
+        Number(rawUsage?.cacheWrite ?? rawUsage?.cacheWriteTokens ?? rawUsage?.cacheCreationTokens ?? 0) || 0;
+      const totalTokens =
+        Number(rawUsage?.totalTokens ?? rawUsage?.total ?? 0) ||
+        inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+      const rawCostTotal = Number(rawUsage?.cost?.total ?? rawUsage?.costUsd);
+      const usage =
+        totalTokens > 0
+          ? {
+              inputTokens,
+              outputTokens,
+              cacheReadTokens,
+              cacheWriteTokens,
+              totalTokens,
+              ...(Number.isFinite(rawCostTotal) && rawCostTotal > 0 ? { costUsd: rawCostTotal } : {})
+            }
+          : undefined;
       const planPending =
         ctx.permissionMode === "plan" &&
         stopReason !== "toolUse" &&
@@ -292,7 +353,8 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
         messageId,
         ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
         ...(planPending ? { planPending: true } : {}),
-        ...(isAborted ? { aborted: true } : {})
+        ...(isAborted ? { aborted: true } : {}),
+        ...(usage ? { usage } : {})
       });
       streamState.currentMessageId = null;
     }

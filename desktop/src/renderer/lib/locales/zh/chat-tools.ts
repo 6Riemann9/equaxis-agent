@@ -6,6 +6,9 @@ export const zhChatTools = {
   "chatTools.exportHtmlError": "导出 HTML 失败",
 
   // 对话内 Ctrl+F 搜索
+  "chatTools.chatHistory": "对话记录",
+  "chatTools.chatMenu": "对话操作",
+  "chatTools.composer": "撰写消息",
   "chatTools.findPlaceholder": "在当前对话中搜索消息、思考与工具输出…",
   "chatTools.findCount": "{current} / {total}",
   "chatTools.findNoResults": "无匹配",
@@ -32,6 +35,10 @@ export const zhChatTools = {
   "chatTools.workCreateOne": "创建 1 个文件",
   "chatTools.workCreateMany": "创建 {count} 个文件",
   "chatTools.workFailedCount": "{count} 失败",
+  "chatTools.workDeniedOne": "已拒绝 1 项操作",
+  "chatTools.workDeniedMany": "已拒绝 {count} 项操作",
+  "chatTools.workStoppedOne": "已停止 1 项操作",
+  "chatTools.workStoppedMany": "已停止 {count} 项操作",
   "chatTools.workJoiner": "，",
   "chatTools.workCountAria": "代码改动 +{added} -{removed}",
 
@@ -58,5 +65,19 @@ export const zhChatTools = {
   "chatTools.imageTooLarge": "图片超过 5 MB 上限，已跳过内联预览（{size}）",
   "chatTools.imageLoadFailed": "加载图片对比失败：{error}",
   "chatTools.imageDimensions": "{width} × {height}",
-  "chatTools.imageClickToInspect": "点击查看大图：{label}"
+  "chatTools.imageClickToInspect": "点击查看大图：{label}",
+  "chatTools.workInspectOne": "检索了 1 处",
+  "chatTools.workInspectMany": "检索了 {count} 处",
+  "chatTools.workingStepTool": "处理中 · 第 {step} 步 · {tool}",
+  "chatTools.workingStep": "处理中 · 第 {step} 步",
+  "chatTools.copyToolOutput": "复制工具输出",
+  "chatTools.copiedToolOutput": "已复制输出",
+  "chatTools.outputLinesCount": "{count} 行",
+  "chatTools.sandboxAppContainer": "沙箱可用",
+  "chatTools.sandboxRestricted": "沙箱受限",
+  "chatTools.sandboxBwrap": "bwrap 可用",
+  "chatTools.sandboxSeatbelt": "Seatbelt 可用",
+  "chatTools.sandboxContainer": "容器隔离",
+  "chatTools.sandboxHost": "宿主机模式",
+  "chatTools.sandboxBadgeTitle": "沙箱能力 · {engine}。实际隔离方式取决于每次执行的策略。"
 } as const;

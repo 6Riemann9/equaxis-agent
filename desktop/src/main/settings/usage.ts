@@ -1,13 +1,18 @@
-import fs from "node:fs";
 import path from "node:path";
+import { listSessionMeta } from "../extras/ui-state-session-meta.js";
 import type {
   UsageDailyPoint,
   UsageModeBreakdown,
+  UsageModelBreakdown,
   UsageSummaryData
 } from "../../shared/protocol.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import { importRepoModule } from "../paths.js";
 import { resolveReadableSessionsDir } from "./shared.js";
+import {
+  addCounters, counters, label, localDay, modeOf, readSessions, reviewSamples,
+  type Counters, type SessionSample, type UsageSample
+} from "./usage-sessions.js";
 
 function emptyUsageBreakdown(): UsageModeBreakdown {
   return {
@@ -21,117 +26,87 @@ function emptyUsageBreakdown(): UsageModeBreakdown {
   };
 }
 
-function formatDateDayUtc(date: Date): string {
-  return date.toISOString().slice(0, 10);
+function difference(current: Counters, previous: Counters): Counters {
+  return {
+    inputTokens: Math.max(0, current.inputTokens - previous.inputTokens),
+    outputTokens: Math.max(0, current.outputTokens - previous.outputTokens),
+    cacheReadTokens: Math.max(0, current.cacheReadTokens - previous.cacheReadTokens),
+    cacheWriteTokens: Math.max(0, current.cacheWriteTokens - previous.cacheWriteTokens),
+    totalTokens: Math.max(0, current.totalTokens - previous.totalTokens),
+    costUsd: Math.max(0, current.costUsd - previous.costUsd)
+  };
 }
 
-function extractDayKey(tsValue: unknown): string | null {
-  if (typeof tsValue === "number" && Number.isFinite(tsValue) && tsValue > 0) {
-    return formatDateDayUtc(new Date(tsValue));
-  }
-  if (typeof tsValue === "string" && tsValue.trim()) {
-    const ms = Date.parse(tsValue.trim());
-    if (Number.isFinite(ms)) {
-      return formatDateDayUtc(new Date(ms));
+function sum(samples: UsageSample[]): Counters {
+  const result = emptyUsageBreakdown();
+  for (const sample of samples) addCounters(result, sample);
+  return result;
+}
+
+function previousLogTotal(logs: Map<string, Counters> | undefined, day: string): Counters {
+  const result = emptyUsageBreakdown();
+  if (logs) {
+    for (const [date, total] of logs) {
+      if (date < day) addCounters(result, total);
     }
   }
-  return null;
+  return result;
 }
 
-function addIntoBreakdown(
-  target: UsageModeBreakdown,
-  src: {
-    inputTokens?: number;
-    outputTokens?: number;
-    cacheReadTokens?: number;
-    cacheWriteTokens?: number;
-    totalTokens?: number;
-    costUsd?: number;
-    webSearches?: number;
-  }
-): number {
-  const inp = Math.max(0, Number(src.inputTokens ?? 0) || 0);
-  const out = Math.max(0, Number(src.outputTokens ?? 0) || 0);
-  const cr = Math.max(0, Number(src.cacheReadTokens ?? 0) || 0);
-  const cw = Math.max(0, Number(src.cacheWriteTokens ?? 0) || 0);
-  const explicitTotal = Number(src.totalTokens ?? 0) || 0;
-  const computedTotal = explicitTotal > 0 ? explicitTotal : inp + out + cr + cw;
-
-  target.inputTokens += inp;
-  target.outputTokens += out;
-  target.cacheReadTokens += cr;
-  target.cacheWriteTokens += cw;
-  target.totalTokens += computedTotal;
-  target.webSearches += Math.max(0, Number(src.webSearches ?? 0) || 0);
-  target.costUsd += Math.max(0, Number(src.costUsd ?? 0) || 0);
-  return computedTotal;
+interface SessionDay {
+  id: string;
+  local: UsageSample[];
+  events: UsageSample[];
+  reviews: UsageSample[];
 }
 
-function detectModeFromTelemetryEvent(ev: Record<string, any>): "chat" | "cowork" | "code" {
-  const rawMode = String(ev?.data?.mode ?? ev?.data?.topMode ?? ev?.mode ?? "")
-    .trim()
-    .toLowerCase();
-  if (rawMode === "chat") return "chat";
-  if (rawMode === "cowork") return "cowork";
-  return "code";
+// Match by the unique request ID, including when a pending verdict is cancelled.
+// Older traces precede their Pi entry by a few milliseconds, sometimes across midnight.
+function reviewKey(id: string, row: SessionSample): string {
+  if (row.reviewId) return JSON.stringify(["call", row.reviewId]);
+  return JSON.stringify([id, row.reviewPhase, row.reviewMode, row.reviewRole, row.provider, row.model, row.inputTokens,
+    row.outputTokens, row.cacheReadTokens, row.cacheWriteTokens, row.totalTokens]);
 }
 
-function extractTokenFields(usageObj: unknown): {
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  totalTokens: number;
-} | null {
-  if (!usageObj || typeof usageObj !== "object") return null;
-  const u = usageObj as Record<string, unknown>;
-  const inputTokens = Math.max(0, Number(u.inputTokens ?? u.input ?? 0) || 0);
-  const outputTokens = Math.max(0, Number(u.outputTokens ?? u.output ?? 0) || 0);
-  const cacheReadTokens = Math.max(0, Number(u.cacheReadTokens ?? u.cacheRead ?? 0) || 0);
-  const cacheWriteTokens = Math.max(
-    0,
-    Number(u.cacheCreationTokens ?? u.cacheWriteTokens ?? u.cacheWrite ?? 0) || 0
-  );
-  const totalRaw = Number(u.totalTokens ?? 0) || 0;
-  const totalTokens =
-    totalRaw > 0 ? totalRaw : inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
-  if (totalTokens <= 0) return null;
-  return { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens };
-}
-
-function collectJsonlFilesBounded(rootDir: string, maxFiles: number): string[] {
-  if (!rootDir || !fs.existsSync(rootDir)) return [];
-  const candidates: Array<{ file: string; mtimeMs: number }> = [];
-  const stack: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
-  const maxScan = Math.max(maxFiles * 16, 2000);
-
-  while (stack.length > 0 && candidates.length < maxScan) {
-    const current = stack.pop()!;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(current.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (candidates.length >= maxScan) break;
-      const full = path.join(current.dir, entry.name);
-      if (entry.isDirectory()) {
-        if (current.depth < 3) {
-          stack.push({ dir: full, depth: current.depth + 1 });
-        }
-      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        try {
-          const stat = fs.statSync(full);
-          candidates.push({ file: full, mtimeMs: stat.mtimeMs });
-        } catch {
-          // catch-ok: 忽略并发删除或无权限读取的单个 JSONL 文件
-        }
-      }
+function takeReview(candidates: SessionSample[] | undefined, row: SessionSample): SessionSample | undefined {
+  if (!candidates?.length) return;
+  if (row.reviewId) return candidates.pop();
+  let nearest = -1;
+  let distance = 5_000;
+  for (let i = 0; i < candidates.length; i++) {
+    const delta = Math.abs((candidates[i].reviewTime ?? 0) - (row.reviewTime ?? 0));
+    if (delta <= distance) {
+      nearest = i;
+      distance = delta;
     }
   }
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return candidates.slice(0, maxFiles).map((c) => c.file);
+  if (nearest >= 0) return candidates.splice(nearest, 1)[0];
+}
+
+// A turn_end event describes a session counter, whereas a log records actual models per message.
+// Match on local day too, so one telemetry event cannot mask the rest of a multi-day session.
+function reconcile({ local, events }: SessionDay, hasRewindBackup: boolean): UsageSample[] {
+  if (!local.length) return events;
+  if (!events.length) return local;
+
+  const logged = sum(local);
+  const reported = sum(events);
+  if (!hasRewindBackup && !local.some(row => row.model) &&
+    (reported.totalTokens !== logged.totalTokens || events.some(row => row.model))) {
+    return events;
+  }
+  const mode = events.find(row => row.mode)?.mode;
+  const rows = local.map(row => ({ ...row, mode: row.mode ?? mode }));
+  // Never invent a per-model price for an aggregate cost. Preserve it at mode level below.
+  if (!hasRewindBackup && reported.totalTokens > logged.totalTokens) {
+    rows.push({
+      day: events[0].day, mode, provider: null, model: null,
+      ...difference(reported, logged)
+    });
+  } else if (rows.length === 1 && reported.totalTokens === logged.totalTokens && !logged.costUsd) {
+    rows[0].costUsd = reported.costUsd;
+  }
+  return rows;
 }
 
 /** 聚合指定天数内的 Equaxis 本地遥测与 Pi 会话用量，自动去重避免重复统计。 */
@@ -144,6 +119,8 @@ export async function getUsageSummary(
     piSessionsDir?: string;
     piAgentHomeDir?: string;
     now?: Date;
+    scope?: "project" | "all";
+    uiStateFile?: string;
   } = {}
 ): Promise<UsageSummaryData> {
   const days: 7 | 30 | 90 = daysInput === 7 || daysInput === 90 ? daysInput : 30;
@@ -151,25 +128,83 @@ export async function getUsageSummary(
   const repoRoot = options.repoRoot ?? services.getRepoRoot();
   const now = options.now ?? new Date();
 
-  const dailyList: UsageDailyPoint[] = [];
   const dailyMap = new Map<string, UsageDailyPoint>();
   for (let i = days - 1; i >= 0; i -= 1) {
-    const d = new Date(now.getTime() - i * 86_400_000);
-    const key = formatDateDayUtc(d);
-    const point: UsageDailyPoint = { date: key, chat: 0, cowork: 0, code: 0, total: 0 };
-    dailyList.push(point);
-    dailyMap.set(key, point);
+    const d = new Date(now);
+    d.setDate(d.getDate() - i);
+    const date = localDay(d.getTime())!;
+    dailyMap.set(date, { date, chat: 0, cowork: 0, code: 0, total: 0 });
   }
-
   const byMode = {
     chat: emptyUsageBreakdown(),
     cowork: emptyUsageBreakdown(),
     code: emptyUsageBreakdown()
   };
+  const byModel = new Map<string, UsageModelBreakdown>();
+  const groups = new Map<string, SessionDay>();
+  function getGroup(id: string, day: string): SessionDay {
+    const key = JSON.stringify([id, day]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { id, local: [], events: [], reviews: [] };
+      groups.set(key, group);
+    }
+    return group;
+  }
 
-  const sessionsSeenInTelemetry = new Set<string>();
+  const meta = listSessionMeta(options.uiStateFile ?? (options.piAgentHomeDir
+    ? path.join(options.piAgentHomeDir, ".equaxis", "desktop-ui-state.json") : undefined));
+  const scan = await readSessions(
+    options.piSessionsDir ?? resolveReadableSessionsDir(options.piAgentHomeDir),
+    options.scope === "project" ? resolvedCwd : undefined
+  );
+  let partial = scan.partial;
+  let sessionLogsUsed = false;
+  const loggedTotals = new Map<string, Map<string, Counters>>();
+  const inheritedTotals = new Map<string, Counters>();
+  const rewound = new Set<string>();
+  const localReviews = new Map<string, SessionSample[]>();
+  for (const session of scan.sessions) {
+    // turn_end snapshots only describe assistant messages. Review calls are separate
+    // requests and must not reduce main-session deltas at day or fork boundaries.
+    const inherited = session.inherited.filter(row => !row.reviewRole);
+    if (inherited.length) inheritedTotals.set(session.id, sum(inherited));
+    if (session.rewound) rewound.add(session.id);
+    const daysInFile = new Map<string, UsageSample[]>();
+    for (const sample of session.samples) {
+      if (sample.reviewRole) {
+        // Work on a copy so matching a trace never mutates the cached on-disk sample.
+        const row = { ...sample };
+        const key = reviewKey(session.id, row);
+        const matches = localReviews.get(key) ?? [];
+        // A restored copy can have a new session ID and no parent link.
+        if (row.reviewId && matches.length) {
+          if (!matches[0].costUsd) matches[0].costUsd = row.costUsd;
+          continue;
+        }
+        matches.push(row);
+        localReviews.set(key, matches);
+        if (dailyMap.has(sample.day)) {
+          sessionLogsUsed = true;
+          getGroup(session.id, sample.day).reviews.push(row);
+        }
+        continue;
+      }
+      const rows = daysInFile.get(sample.day) ?? [];
+      rows.push(sample);
+      daysInFile.set(sample.day, rows);
+    }
+    const history = loggedTotals.get(session.id) ?? new Map<string, Counters>();
+    loggedTotals.set(session.id, history);
+    for (const [day, samples] of daysInFile) {
+      const total = sum(samples);
+      history.set(day, total);
+      if (!dailyMap.has(day)) continue;
+      sessionLogsUsed = true;
+      getGroup(session.id, day).local = samples;
+    }
+  }
   let telemetryUsed = false;
-
   try {
     const [config, obsMod] = await Promise.all([
       services.loadConfigSafe(resolvedCwd),
@@ -178,6 +213,7 @@ export async function getUsageSummary(
           cwd?: string;
           storage?: string;
           rootDir?: string;
+          homeDir?: string;
           env?: NodeJS.ProcessEnv;
           limit?: number;
           includeArchives?: boolean;
@@ -190,160 +226,115 @@ export async function getUsageSummary(
       cwd: resolvedCwd,
       storage: obsCfg.storage,
       rootDir: obsCfg.rootDir,
+      homeDir: options.piAgentHomeDir,
       env: process.env,
-      limit: 10000,
+      // The rotating store already reads every retained archive here. Do not slice off
+      // early counters or tool events after it has loaded them.
+      limit: 0,
       includeArchives: true
     });
-
-    if (telemetry.exists && Array.isArray(telemetry.events) && telemetry.events.length > 0) {
-      telemetryUsed = true;
-      const cumulativeBySession = new Map<
-        string,
-        {
-          mode: "chat" | "cowork" | "code";
-          day: string;
-          inputTokens: number;
-          outputTokens: number;
-          cacheReadTokens: number;
-          cacheWriteTokens: number;
-          totalTokens: number;
-          costUsd: number;
-        }
-      >();
-
-      for (const ev of telemetry.events) {
-        if (!ev || typeof ev !== "object") continue;
-        const day = extractDayKey(ev.timestamp);
-        const mode = detectModeFromTelemetryEvent(ev);
-        const data = ev.data && typeof ev.data === "object" ? ev.data : {};
-        const inWindow = Boolean(day && dailyMap.has(day));
-
-        if (
-          inWindow &&
-          (ev.event === "tool_result" || ev.event === "tool_execution_end") &&
-          /^(web_crawl|web_fetch|web_search|search)$/i.test(String(data.toolName ?? ev.target ?? ""))
-        ) {
-          byMode[mode].webSearches += 1;
-        }
-
-        const usage = extractTokenFields(data.sessionUsage ?? data.usage);
-        if (!usage) continue;
-
-        const sessionId = typeof ev.sessionId === "string" && ev.sessionId.trim() ? ev.sessionId.trim() : "";
-        const isCumulative =
-          ev.event === "turn_end" ||
-          Boolean(data.sessionUsage) ||
-          (typeof data.costUsd === "number" && data.incremental !== true);
-
-        if (isCumulative && sessionId) {
-          if (inWindow) sessionsSeenInTelemetry.add(sessionId);
-          const prev = cumulativeBySession.get(sessionId);
-          const curCost = Math.max(0, Number(data.costUsd ?? 0) || 0);
-          const isReset = Boolean(prev && usage.totalTokens < prev.totalTokens);
-          const deltaInput = isReset ? usage.inputTokens : Math.max(0, usage.inputTokens - (prev?.inputTokens ?? 0));
-          const deltaOutput = isReset ? usage.outputTokens : Math.max(0, usage.outputTokens - (prev?.outputTokens ?? 0));
-          const deltaCacheRead = isReset ? usage.cacheReadTokens : Math.max(0, usage.cacheReadTokens - (prev?.cacheReadTokens ?? 0));
-          const deltaCacheWrite = isReset ? usage.cacheWriteTokens : Math.max(0, usage.cacheWriteTokens - (prev?.cacheWriteTokens ?? 0));
-          const deltaTotal = isReset ? usage.totalTokens : Math.max(0, usage.totalTokens - (prev?.totalTokens ?? 0));
-          const deltaCost = isReset ? curCost : Math.max(0, curCost - (prev?.costUsd ?? 0));
-
-          if (inWindow && day && (deltaTotal > 0 || deltaCost > 0)) {
-            const added = addIntoBreakdown(byMode[mode], {
-              inputTokens: deltaInput,
-              outputTokens: deltaOutput,
-              cacheReadTokens: deltaCacheRead,
-              cacheWriteTokens: deltaCacheWrite,
-              totalTokens: deltaTotal,
-              costUsd: deltaCost
-            });
-            const bucket = dailyMap.get(day);
-            if (bucket && added > 0) {
-              bucket[mode] += added;
-              bucket.total += added;
+    const cumulative = new Map<string, { day: string; history: Counters[] }>();
+    const reviewTraces = new Map<string, SessionSample>();
+    for (const ev of telemetry.events) {
+      if (!ev || typeof ev !== "object") continue;
+      const day = localDay(ev.timestamp);
+      if (!day) continue;
+      const id = label(ev.sessionId) ?? "";
+      const data = ev.data ?? {};
+      const mode = meta[id]?.mode ?? modeOf(data.mode ?? data.topMode ?? ev.mode);
+      if (ev.event === "repair_review_requested") {
+        // This trace mirrors the custom session entry, not an additional model request.
+        const time = new Date(ev.timestamp).getTime();
+        for (const row of reviewSamples(data.phase, data.reviews, day, time, mode)) {
+          if (!id && !row.reviewId) continue;
+          const key = reviewKey(id, row);
+          const trace = row.reviewId ? key : JSON.stringify([key, time, ev.traceId, ev.spanId]);
+          const existing = reviewTraces.get(trace) ?? takeReview(localReviews.get(key), row);
+          reviewTraces.set(trace, existing ?? row);
+          if (existing) {
+            if (!existing.costUsd && row.costUsd) {
+              existing.costUsd = row.costUsd;
+              if (dailyMap.has(existing.day)) telemetryUsed = true;
             }
+            continue;
           }
-
-          cumulativeBySession.set(sessionId, {
-            mode,
-            day: day ?? prev?.day ?? "",
-            inputTokens: isReset ? usage.inputTokens : Math.max(prev?.inputTokens ?? 0, usage.inputTokens),
-            outputTokens: isReset ? usage.outputTokens : Math.max(prev?.outputTokens ?? 0, usage.outputTokens),
-            cacheReadTokens: isReset ? usage.cacheReadTokens : Math.max(prev?.cacheReadTokens ?? 0, usage.cacheReadTokens),
-            cacheWriteTokens: isReset ? usage.cacheWriteTokens : Math.max(prev?.cacheWriteTokens ?? 0, usage.cacheWriteTokens),
-            totalTokens: isReset ? usage.totalTokens : Math.max(prev?.totalTokens ?? 0, usage.totalTokens),
-            costUsd: isReset ? curCost : Math.max(prev?.costUsd ?? 0, curCost)
-          });
-        } else if (inWindow && day) {
-          const added = addIntoBreakdown(byMode[mode], {
-            ...usage,
-            costUsd: Number(data.costUsd ?? 0) || 0
-          });
-          const bucket = dailyMap.get(day);
-          if (bucket && added > 0) {
-            bucket[mode] += added;
-            bucket.total += added;
+          if (!dailyMap.has(day)) continue;
+          getGroup(id, day).reviews.push(row);
+          telemetryUsed = true;
+        }
+        continue;
+      }
+      if (dailyMap.has(day) &&
+        (ev.event === "tool_result" || ev.event === "tool_execution_end") &&
+        /^(web_crawl|web_fetch|web_search|search)$/i.test(String(data.toolName ?? ev.target ?? ""))) {
+        byMode[mode ?? "code"].webSearches += 1;
+        telemetryUsed = true;
+      }
+      const usage = counters(data.sessionUsage ?? data.usage, data.costUsd);
+      if (!usage) continue;
+      let delta = usage;
+      if (id && data.incremental !== true && (ev.event === "turn_end" || data.sessionUsage || typeof data.costUsd === "number")) {
+        const prev = cumulative.get(id);
+        const history = prev?.history ?? [];
+        let baseline = history.at(-1);
+        const inherited = inheritedTotals.get(id);
+        // A session may resume after telemetry rotation or a day with logging disabled.
+        // Earlier messages count toward the first snapshot but not toward this day's usage.
+        if (baseline && usage.totalTokens < baseline.totalTokens) {
+          // A rewind keeps an earlier prefix. The active log + .rewind backup supply
+          // the exact billed calls. With telemetry alone, estimate from an earlier
+          // counter on this branch instead of counting the entire prefix a second time.
+          while (history.length && history.at(-1)!.totalTokens > usage.totalTokens) history.pop();
+          const exact = rewound.has(id) && loggedTotals.get(id)?.has(day);
+          if (!exact && dailyMap.has(day)) partial = true;
+          baseline = history.at(-1) ?? inherited ?? usage;
+        } else if (prev?.day !== day) {
+          const logged = previousLogTotal(loggedTotals.get(id), day);
+          if (inherited) addCounters(logged, inherited);
+          if (logged.totalTokens > (baseline?.totalTokens ?? 0) && logged.totalTokens <= usage.totalTokens) {
+            baseline = logged;
           }
         }
+        if (baseline && usage.totalTokens >= baseline.totalTokens) delta = difference(usage, baseline);
+        history.push(usage);
+        cumulative.set(id, { day, history });
       }
+      if (!dailyMap.has(day) || (!delta.totalTokens && !delta.costUsd)) continue;
+      telemetryUsed = true;
+      getGroup(id, day).events.push({
+        day, mode, model: label(data.model?.id ?? data.model), provider: label(data.provider ?? data.model?.provider),
+        ...delta
+      });
     }
   } catch {
-    // catch-ok: 遥测模块不可用或读取失败时退回会话日志扫描
+    partial = true;
   }
 
-  // 补充扫描本地会话 JSONL（忽略已在遥测中聚合的 sessionId，避免双倍计算）
-  const piSessionsDir =
-    options.piSessionsDir ?? resolveReadableSessionsDir(options.piAgentHomeDir);
-  const sessionFiles = collectJsonlFilesBounded(piSessionsDir, 120);
-  let sessionLogsUsed = false;
-
-  for (const file of sessionFiles) {
-    try {
-      const stat = fs.statSync(file);
-      if (stat.size > 6 * 1024 * 1024) continue;
-      const content = fs.readFileSync(file, "utf8");
-      const lines = content.split(/\r?\n/);
-      let fileSessionId = path.basename(file, ".jsonl");
-
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        let rec: Record<string, any>;
-        try {
-          rec = JSON.parse(line) as Record<string, any>;
-        } catch {
-          continue;
-        }
-        if (rec.type === "session" && typeof rec.id === "string" && rec.id.trim()) {
-          fileSessionId = rec.id.trim();
-          continue;
-        }
-        if (sessionsSeenInTelemetry.has(fileSessionId)) {
-          continue;
-        }
-
-        const msg = rec.type === "message" && rec.message ? rec.message : rec;
-        if (!msg || msg.role !== "assistant") continue;
-        const fields = extractTokenFields(msg.usage);
-        if (!fields) continue;
-        const day = extractDayKey(rec.timestamp ?? msg.timestamp ?? stat.mtimeMs);
-        if (!day || !dailyMap.has(day)) continue;
-
-        sessionLogsUsed = true;
-        const costTotal = Number(msg.usage?.cost?.total ?? 0) || 0;
-        const added = addIntoBreakdown(byMode.code, { ...fields, costUsd: costTotal });
-        const bucket = dailyMap.get(day);
-        if (bucket && added > 0) {
-          bucket.code += added;
-          bucket.total += added;
-        }
+  for (const group of groups.values()) {
+    const rows = reconcile(group, rewound.has(group.id));
+    const eventMode = group.events.find(row => row.mode)?.mode;
+    for (const row of [...rows, ...group.reviews]) {
+      const { day, mode: fallback, provider, model } = row;
+      const mode = meta[group.id]?.mode ?? fallback ?? eventMode ?? "code";
+      addCounters(byMode[mode], row);
+      const point = dailyMap.get(day)!;
+      point[mode] += row.totalTokens;
+      point.total += row.totalTokens;
+      const key = JSON.stringify([provider, model]);
+      const prev = byModel.get(key);
+      if (prev) addCounters(prev, row);
+      else {
+        const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, costUsd } = row;
+        byModel.set(key, { provider, model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, costUsd });
       }
-    } catch {
-      // catch-ok: 损坏或无权限读取的单个会话文件安全跳过
+    }
+    // The harness rounds to 4 decimals. Prefer unrounded per-message costs when available.
+    if (group.events.length && group.local.length && !rows.some(row => row.costUsd > 0)) {
+      const mode = meta[group.id]?.mode ?? group.events[0].mode ?? rows[0].mode ?? "code";
+      byMode[mode].costUsd += sum(group.events).costUsd;
     }
   }
-
-  const totalTokens =
-    byMode.chat.totalTokens + byMode.cowork.totalTokens + byMode.code.totalTokens;
-
+  const totalTokens = byMode.chat.totalTokens + byMode.cowork.totalTokens + byMode.code.totalTokens;
   const sourceLabel = telemetryUsed && sessionLogsUsed
     ? "Equaxis Telemetry + Local Sessions"
     : telemetryUsed
@@ -351,11 +342,14 @@ export async function getUsageSummary(
       : sessionLogsUsed
         ? "Local Sessions"
         : "No recorded usage yet";
-
   return {
     days,
+    partial,
     byMode,
-    daily: dailyList,
+    byModel: [...byModel.values()].sort((a, b) =>
+      b.totalTokens - a.totalTokens || (a.model ?? "").localeCompare(b.model ?? "") ||
+      (a.provider ?? "").localeCompare(b.provider ?? "")),
+    daily: [...dailyMap.values()],
     totalTokens,
     sourceLabel
   };

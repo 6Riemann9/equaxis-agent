@@ -4,11 +4,12 @@ import path from "node:path";
 import type { DesktopSettings } from "../../shared/protocol.js";
 import {
   isExistingDirectory,
+  isInternalCompanionWorkspacePath,
   isInternalWorktreePath,
   isRootFilesystemPath,
   normalizePathForCompare,
   readProjectRegistry,
-  upsertProjectInRegistry
+  touchRegisteredProject
 } from "../projects-service.js";
 import { ensureDesktopGitInfoExcludeRules } from "../settings/shared.js";
 
@@ -142,7 +143,7 @@ export class WorkspaceAuthManager {
     this.rebuildAuthorizedWorkspaces();
   }
 
-  authorizeWorkspace(cwd: string | undefined): string | null {
+  authorizeWorkspace(cwd: string | undefined, options?: { initialWorkspace?: boolean }): string | null {
     if (!cwd || typeof cwd !== "string" || cwd.includes("\0")) return null;
     const trimmed = cwd.trim();
     if (!trimmed) return null;
@@ -162,11 +163,7 @@ export class WorkspaceAuthManager {
     this.projectAuthorizedRoots.add(resolved);
     this.projectAuthorizedRoots.add(canonical);
     this.rebuildAuthorizedWorkspaces();
-    if (!isInternalWt && isExistingDirectory(resolved)) {
-      this.registeredWorkspaceRoots.add(resolved);
-    }
-    if (!isInternalWt) {
-      this.recordWorkspace(resolved);
+    if (!isInternalWt && this.recordWorkspace(resolved, options?.initialWorkspace)) {
       if (isExistingDirectory(canonical)) {
         ensureDesktopGitInfoExcludeRules(canonical, { ownPackageRoot: this.repoRoot });
       }
@@ -516,17 +513,28 @@ export class WorkspaceAuthManager {
     return { ok: true, cwd: resolved };
   }
 
-  recordWorkspace(cwd: string | undefined): void {
-    if (!cwd) return;
+  recordWorkspace(cwd: string | undefined, initialWorkspace = false): boolean {
+    if (!cwd) return false;
     const resolved = path.resolve(cwd);
     if (
       this.isScratchWorkspace(resolved) ||
+      isInternalCompanionWorkspacePath(resolved) ||
       isInternalWorktreePath(resolved) ||
       isRootFilesystemPath(resolved) ||
       !isExistingDirectory(resolved)
     ) {
-      return;
+      return false;
     }
+    try {
+      if (!touchRegisteredProject(resolved, this.projectsFile, initialWorkspace)) return false;
+    } catch (err) {
+      console.warn(
+        "[desktop-runtime] project registry persistence skipped:",
+        err instanceof Error ? err.message : String(err)
+      );
+      return false;
+    }
+    this.registeredWorkspaceRoots.add(resolved);
     const targetKey = normalizePathForCompare(resolved);
     for (let i = this.recentWorkspaces.length - 1; i >= 0; i -= 1) {
       if (normalizePathForCompare(this.recentWorkspaces[i]) === targetKey) {
@@ -537,18 +545,6 @@ export class WorkspaceAuthManager {
     if (this.recentWorkspaces.length > 8) {
       this.recentWorkspaces.length = 8;
     }
-    try {
-      upsertProjectInRegistry({
-        projectPath: resolved,
-        touchLastOpened: true,
-        requireExistingDir: true,
-        projectsFile: this.projectsFile
-      });
-    } catch (err) {
-      console.warn(
-        "[desktop-runtime] project registry persistence skipped:",
-        err instanceof Error ? err.message : String(err)
-      );
-    }
+    return true;
   }
 }

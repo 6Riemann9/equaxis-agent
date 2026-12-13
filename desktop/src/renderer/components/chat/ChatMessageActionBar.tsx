@@ -1,3 +1,4 @@
+import { estimatedCost } from "../../lib/usage-format";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, GitFork, Pencil, Pin, RotateCcw, Send, Square, Volume2, X } from "lucide-react";
 import { formatCompactMessageDate, formatRelativeMessageTime } from "../../lib/chat-interactions";
@@ -215,12 +216,20 @@ export interface AssistantMessageActionBarProps {
   locale: Locale;
   pinned?: boolean;
   disabledActions?: boolean;
+  usage?: import("@shared/protocol").ChatMessageUsage;
   onFork?: () => void;
   onTogglePin?: () => void;
 }
 
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 10_000) return `${Math.round(n / 1_000)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
 /**
- * 助手消息底部左对齐操作栏（复制 Markdown、分叉、收藏置顶、相对时间戳）。
+ * 助手消息底部左对齐操作栏（复制 Markdown、分叉、收藏置顶、相对时间戳与真实 Token/缓存命中胶囊）。
  */
 export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps> = ({
   timestamp,
@@ -228,6 +237,7 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
   locale,
   pinned = false,
   disabledActions = false,
+  usage,
   onFork,
   onTogglePin
 }) => {
@@ -324,6 +334,42 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           {relTime}
         </span>
       )}
+      {usage && Number(usage.totalTokens) > 0 && (() => {
+        const inputTok = Math.max(0, Number(usage.inputTokens) || 0);
+        const outputTok = Math.max(0, Number(usage.outputTokens) || 0);
+        const cacheReadTok = Math.max(0, Number(usage.cacheReadTokens) || 0);
+        const cacheWriteTok = Math.max(0, Number(usage.cacheWriteTokens) || 0);
+        const totalTok = Math.max(0, Number(usage.totalTokens) || 0);
+        const denom = inputTok + cacheReadTok + cacheWriteTok;
+        const hitPct =
+          denom > 0 && (cacheReadTok > 0 || cacheWriteTok > 0)
+            ? Math.round((cacheReadTok / denom) * 100)
+            : null;
+        const tooltip = [
+          `in ${inputTok.toLocaleString()}`,
+          `out ${outputTok.toLocaleString()}`,
+          cacheReadTok > 0 ? `cache_read ${cacheReadTok.toLocaleString()}` : "",
+          cacheWriteTok > 0 ? `cache_write ${cacheWriteTok.toLocaleString()}` : "",
+          usage.costUsd ? t("sx.models.estimatedCost", { cost: estimatedCost(usage.costUsd) }) : ""
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        return (
+          <span
+            data-testid="assistant-msg-usage-pill"
+            title={tooltip}
+            className="ml-2 inline-flex items-center gap-1 rounded bg-[var(--bg-surface)]/80 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-muted)]"
+          >
+            <span>{formatCompactTokens(totalTok)} tok</span>
+            {hitPct !== null && (
+              <span className="text-[var(--status-ok)]">· {hitPct}% cache</span>
+            )}
+            {typeof usage.costUsd === "number" && usage.costUsd > 0 && (
+              <span>· {estimatedCost(usage.costUsd)}</span>
+            )}
+          </span>
+        );
+      })()}
     </div>
   );
 };

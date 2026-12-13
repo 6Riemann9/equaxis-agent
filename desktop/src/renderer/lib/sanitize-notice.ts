@@ -1,5 +1,5 @@
 const IPC_PREFIX_RE = /^(?:Error:\s*)?Error invoking remote method '[^']+':\s*/i;
-const LEADING_ERROR_PREFIX_RE = /^Error:\s*/i;
+const LEADING_ERROR_PREFIX_RE = /^(?:[A-Z][A-Za-z0-9_]*Error|Error):\s*/;
 const BEARER_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
 const KEY_PREFIX_RE = /\b(?:sk|ghp|gho|ghu|ghs|xox[baprs])-[A-Za-z0-9_-]{12,}/g;
 const GHP_UNDERSCORE_RE = /\bghp_[A-Za-z0-9]{12,}/g;

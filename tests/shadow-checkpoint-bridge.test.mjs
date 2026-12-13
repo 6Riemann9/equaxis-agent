@@ -25,7 +25,8 @@ function resolveAvailableNativeBin() {
     process.env.EQUAXIS_NATIVE_BIN,
     path.resolve("crates", "equaxis-native", "target", "release", "equaxis-native.exe"),
     path.resolve("crates", "equaxis-native", "target", "release", "equaxis-native"),
-    "d:/test/equaxis-agent/crates/equaxis-native/target/release/equaxis-native.exe"
+    path.resolve("crates", "equaxis-native", "target", "debug", "equaxis-native.exe"),
+    path.resolve("crates", "equaxis-native", "target", "debug", "equaxis-native")
   ].filter(Boolean);
   for (const cand of candidates) {
     if (fs.existsSync(cand)) return cand;
@@ -75,11 +76,26 @@ test(
     assert.equal(dryRes.dryRun, true);
     assert.ok(dryRes.restoredFiles.includes("tracked.txt"));
     assert.ok(dryRes.deletedFiles.includes("bash-created.txt"));
+    assert.match(dryRes.previewHash, /^shadow-v1:[a-f0-9]{64}$/);
     assert.equal(fs.readFileSync(path.join(ws, "tracked.txt"), "utf8"), "v2-bash\n");
     assert.equal(fs.existsSync(path.join(ws, "bash-created.txt")), true);
 
-    // 真实回滚应恢复 tracked.txt 并清理 bash 创建的文件
-    const restored = await restoreTurnCheckpoint({ cwd: ws, id: snap1.id, dryRun: false }, runtime);
+    // 预览后外部改动同一新增文件，文件清单保持不变也必须停下。
+    const edited = path.join(ws, "bash-created.txt");
+    fs.writeFileSync(edited, "human edit\n");
+    const request = { cwd: ws, id: snap1.id, dryRun: false, previewHash: dryRes.previewHash };
+    await assert.rejects(restoreTurnCheckpoint(request, runtime), /CHECKPOINT_PREVIEW_CHANGED/);
+    assert.equal(fs.readFileSync(edited, "utf8"), "human edit\n");
+    assert.equal(fs.readFileSync(path.join(ws, "tracked.txt"), "utf8"), "v2-bash\n");
+    const latest = await restoreTurnCheckpoint({ cwd: ws, id: snap1.id, dryRun: true }, runtime);
+
+    // 确认时出现同名兼容快照，不允许原生回滚切换至另一套后端。
+    await createTurnCheckpoint({ cwd: ws, id: snap1.id, files: ["tracked.txt"] }, { forceFallback: true });
+    const confirmed = { ...request, previewHash: latest.previewHash };
+    await assert.rejects(restoreTurnCheckpoint(confirmed, { forceFallback: true }), /CHECKPOINT_PREVIEW_UNSUPPORTED/);
+    assert.equal(fs.readFileSync(edited, "utf8"), "human edit\n");
+    const restored = await restoreTurnCheckpoint(confirmed, runtime);
+    assert.equal(restored.backend, "shadow-git");
     assert.equal(restored.ok, true);
     assert.equal(restored.dryRun, false);
     assert.equal(fs.readFileSync(path.join(ws, "tracked.txt"), "utf8"), "v1\n");

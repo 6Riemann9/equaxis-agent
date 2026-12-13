@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'">
+  <title>Equaxis Mascot</title>
+  <style>
+    html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent;user-select:none;touch-action:none}
+    body{cursor:grab}
+    body.dragging{cursor:grabbing}
+    #mascot{position:absolute;left:0;bottom:0;display:block;width:100vw;height:100vw;-webkit-user-drag:none;pointer-events:none;mask-image:linear-gradient(#000 91%,transparent)}
+    body.hovering:not(.dragging) #mascot{filter:drop-shadow(0 0 4px #8ae2c85a)}
+    #bubble{
+      --paper:#f2fffa;position:absolute;bottom:100vw;left:0;right:0;margin:auto;
+      box-sizing:border-box;width:fit-content;max-width:calc(100% - 14px);padding:10px 13px;
+      border:1px solid #92d9c8;border-radius:17px;color:#164237;background:var(--paper);
+      box-shadow:0 3px 7px #082b2a35,inset 0 1px white;cursor:pointer;
+      font:550 14px/20px "Segoe UI","Microsoft YaHei UI",sans-serif;text-wrap:balance;text-align:center;
+    }
+    #bubble::after{content:"";position:absolute;width:12px;height:12px;left:calc(50% - 6px);bottom:-7px;
+      background:inherit;border:inherit;border-top:0;border-left:0;transform:rotate(45deg);border-bottom-right-radius:3px}
+    #bubble:is([data-kind="approval"],[data-kind="question"],[data-kind="plan"],[data-kind="issue"]){
+      --paper:#fff8e7;border-color:#efc67c;color:#674318}
+    #bubble:hover{filter:brightness(.97)}
+    [data-side="below"] #mascot{top:0;bottom:auto}
+    [data-side="below"] #bubble{top:calc(100vw + 10px);bottom:auto}
+    [data-side="below"] #bubble::after{top:-7px;bottom:auto;transform:rotate(225deg)}
+    @media(max-width:170px){#bubble{font-size:13px;line-height:17px;padding:7px 9px}}
+    #spark{position:fixed;pointer-events:none;width:21px;height:21px;margin:-10px 0 0 -10px;opacity:0;
+      background:radial-gradient(ellipse,#fffdf0 20%,#ffe2a0 80%);clip-path:polygon(50% 0,61% 37%,100% 50%,61% 63%,50% 100%,39% 63%,0 50%,39% 37%)}
+  </style>
+</head>
+<body>
+  <img id="mascot" draggable="false" alt="">
+  <button type="button" id="bubble" aria-live="polite" hidden></button>
+  <div id="spark" aria-hidden="true"></div>
+</body>
+</html>

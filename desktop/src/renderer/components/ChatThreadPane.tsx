@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, Lock, Pin, X } from "lucide-react";
 import { wrapPromptInstruction } from "@shared/prompt-instruction";
+import { resolveSessionDisplayTitle } from "@shared/session-naming";
 import { useIsSessionAborting } from "../lib/abort-state";
 import { collectSessionToolFilePaths } from "../lib/chat-file-links";
 import { findMatchesInMessages } from "../lib/chat-find";
@@ -27,7 +28,7 @@ import { EquaxisMark } from "./EquaxisMark";
 import { NerdChevronIcon } from "./NerdIcons";
 import { PlanConfirmationCard } from "./PlanConfirmationCard";
 import { AskUserSummaryCard } from "./chat/AskUserSummaryCard";
-import { ChatContextMenu, useChatContextMenu } from "./chat/ChatContextMenu";
+import { ChatContextMenu, ChatHistory, useChatContextMenu } from "./chat/ChatContextMenu";
 import { buildDefaultChatFileMenuActions } from "./chat/ChatFileContextMenu";
 import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
 import { AssistantMessageActionBar } from "./chat/ChatMessageActionBar";
@@ -307,6 +308,7 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
 
       {!message.streaming && (onFork || onTogglePin || message.text.trim().length > 0) && (
         <AssistantMessageActionBar
+          usage={message.usage}
           timestamp={message.timestamp}
           copyText={message.text}
           locale={locale}
@@ -667,10 +669,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   );
 
   const splitTitle = targetSession
-    ? sessionMeta[targetSession.id]?.customName ||
-      targetSession.name ||
-      targetSession.firstMessage ||
-      targetSession.id.slice(0, 8)
+    ? resolveSessionDisplayTitle(targetSession, sessionMeta[targetSession.id]?.customName)
     : t("ccs.chat.compareSession");
 
   return (
@@ -740,13 +739,14 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
       {/* 滚区与页内搜栏、回到底部悬浮胶囊统一封装在独立 flex-1 容器内，物理隔绝与底部 Dock 的重叠 */}
       <div className="relative flex min-h-0 flex-1 flex-col">
         <ChatFindBar {...find.barProps} />
-        <div
+        <ChatHistory
           ref={scrollParentRef}
+          aria-label={messages.length ? t("chatTools.chatHistory") : undefined}
           onScroll={handleScroll}
           onWheel={handleOuterWheel}
           onPointerDown={handleOuterPointerDown}
           onContextMenu={messages.length === 0 ? undefined : contextMenu.handleContextMenu}
-          className="relative min-h-0 flex-1 overflow-y-auto px-4 [overflow-anchor:none]"
+          className="relative min-h-0 flex-1 overflow-y-auto px-4 [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]"
         >
         {messages.length === 0 ? (
             <div className={`mx-auto flex min-h-full ${widthClass} flex-col items-center justify-center py-8`}>
@@ -849,7 +849,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
             </ChatFileResolveContext.Provider>
           </>
         )}
-        </div>
+        </ChatHistory>
 
         {/* Jump to Bottom Floating Pill */}
         {!stickToBottom && messages.length > 0 && (

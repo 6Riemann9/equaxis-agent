@@ -1,4 +1,5 @@
 import type {
+  AgentStreamEvent,
   ChatMessageAttachment,
   InlineReviewComment,
   PromptImageAttachment
@@ -7,6 +8,7 @@ import type {
 export interface QueuedPromptItem {
   id: string;
   sessionId: string;
+  ownerCwd?: string;
   text: string;
   reviewComments?: InlineReviewComment[];
   images?: PromptImageAttachment[];
@@ -16,6 +18,36 @@ export interface QueuedPromptItem {
 }
 
 export type QueuedPromptMap = Record<string, QueuedPromptItem[]>;
+export type QueueHold = "manual" | "editing" | "failed" | "stopped" | "denied" | "restored" | "interrupted" | "moved";
+
+export function queueMatchesProject(items: readonly QueuedPromptItem[], cwd?: string) {
+  return items.every(item => Boolean(cwd) && item.ownerCwd === cwd);
+}
+
+export function queueHoldForEvent(event: AgentStreamEvent): QueueHold | null {
+  if (event.type === "error") return "failed";
+  if (event.type === "message_end" && event.aborted) return "stopped";
+  if (event.type === "approval_resolved" &&
+      (event.decision === "deny" || (event.outcome && event.outcome !== "approved"))) return "denied";
+  return null;
+}
+
+export function moveQueuedPrompt(map: QueuedPromptMap, sessionId: string, itemId: string, direction: -1 | 1) {
+  const items = map[sessionId];
+  const index = items?.findIndex(item => item.id === itemId) ?? -1;
+  const target = index + direction;
+  if (index < 0 || target < 0 || target >= items.length) return map;
+  const next = items.slice();
+  [next[index], next[target]] = [next[target], next[index]];
+  return { ...map, [sessionId]: next };
+}
+
+export function clearQueueHold(holds: Record<string, QueueHold>, sessionId: string) {
+  if (!holds?.[sessionId]) return holds;
+  const next = { ...holds };
+  delete next[sessionId];
+  return next;
+}
 
 /** 生成单条待发送队列项（赋予唯一 ID 与时间戳） */
 export function createQueuedPromptItem(

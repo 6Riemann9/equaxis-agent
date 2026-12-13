@@ -696,10 +696,12 @@ export class NativeClient {
     cwd: string;
     id: string;
     dryRun?: boolean;
+    previewHash?: string;
     shadowDir?: string;
     maxFileBytes?: number;
   }): Promise<ShadowCheckpointRestoreResult> {
-    return await this.request<ShadowCheckpointRestoreResult>("checkpoint.restore", params);
+    const method = params.dryRun ? "checkpoint.restore" : "checkpoint.restoreVerified";
+    return await this.request<ShadowCheckpointRestoreResult>(method, params);
   }
 
   async ptySpawn(params: {

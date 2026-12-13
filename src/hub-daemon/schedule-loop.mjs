@@ -1,0 +1,202 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createHash, randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
+import { acquireFileLease } from "#protocol/file-lease";
+import { resolveEquaxisHomeDir } from "#protocol/equaxis-paths";
+import { computeNextRunAt, isScheduleDue } from "#protocol/schedule-spec";
+import { createWorktree } from "#sandbox/worktree";
+import {
+  buildHandoffPacket,
+  formatHandoffContext,
+  handoffPacketPath,
+  loadHandoffPacket,
+  saveHandoffPacket
+} from "../handoff-packet.mjs";
+import { editSchedules, readSchedules, scheduleGuard, validateAgentSchedule } from "../scheduled-tasks-store.mjs";
+
+const executeFile = promisify(execFile);
+
+function resolveWorktreeBranchName(task) {
+  if (!(task.isolatedWorktree || task.enforceIsolatedWorktree)) return null;
+  if (task.worktreeBranchStrategy === "persistent" || task.persistentWorktree === true) {
+    const safeId = String(task.id ?? "task").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 48);
+    return `schedule-persistent-${safeId}`;
+  }
+  return "schedule-" + randomUUID();
+}
+
+async function runTask(task, { signal }) {
+  const branch = resolveWorktreeBranchName(task);
+  const cwd = branch ? await createWorktree(task.cwd, branch, { branch }) : task.cwd;
+  const cli = fileURLToPath(new URL("../../scripts/equaxis.mjs", import.meta.url));
+  const pending = executeFile(process.execPath, [cli, "--no-banner", "--no-session", "--mode", "json", "--print"], {
+    cwd,
+    env: { ...process.env, EQUAXIS_DESKTOP_PERMISSION_MODE: "dontAsk" },
+    signal,
+    windowsHide: true,
+    timeout: Number(task.timeoutMs) > 0 ? Math.min(Number(task.timeoutMs), 900_000) : 300_000,
+    maxBuffer: 16 * 1024 * 1024
+  });
+  // Pi waits for EOF in non-interactive mode. Stdin also keeps task text out of process listings.
+  pending.child.stdin.on("error", () => { /* execFile reports the child failure */ });
+  pending.child.stdin.end(task.effectivePrompt ?? task.prompt);
+  const { stdout } = await pending;
+  const messages = stdout
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("{"))
+    .map((line) => {
+      try { return JSON.parse(line); } catch { return null; }
+    })
+    .filter((e) => e && e.type === "message_end" && e.message?.role === "assistant")
+    .map((e) => e.message);
+  if (!messages.length || ["error", "aborted"].includes(messages.at(-1).stopReason)) {
+    throw new Error("Scheduled model turn failed");
+  }
+  const sum = (pick) => messages.reduce((total, m) => total + Number(pick(m.usage ?? {}) ?? 0), 0);
+  const lastReply = (messages.at(-1).content ?? [])
+    .filter((c) => c.type === "text")
+    .map((c) => c.text)
+    .join("")
+    .trim();
+  return {
+    costUsd: sum((u) => u.cost?.total),
+    inputTokens: sum((u) => u.input),
+    outputTokens: sum((u) => u.output),
+    replyHash: createHash("sha256").update(lastReply).digest("hex"),
+    summary: lastReply.slice(0, 1500),
+    model: messages.at(-1).model,
+    provider: messages.at(-1).provider,
+    lastWorktreeBranch: branch
+  };
+}
+
+export async function runScheduleTick({
+  home = resolveEquaxisHomeDir(),
+  now = new Date(),
+  executor = runTask,
+  signal,
+  localOnly
+} = {}) {
+  const release = acquireFileLease(path.join(home, "schedule-runner.lock"), { staleTtlMs: 30 * 60_000 });
+  if (!release) return [];
+  try {
+    const results = [];
+    const update = (id, patch) =>
+      editSchedules(home, (tasks) => {
+        const row = tasks.find((t) => t.id === id);
+        if (row) Object.assign(row, patch);
+        return row;
+      });
+    for (const task of readSchedules(home).tasks) {
+      // Legacy desktop routines have no explicit consent to run without the desktop.
+      if (signal?.aborted || task.createdBy !== "agent" || !task.enabled || !isScheduleDue(task.schedule, now, task.lastRunAt)) {
+        continue;
+      }
+      const taskLease = acquireFileLease(
+        path.join(home, `schedule-task-${String(task.id).replace(/[^A-Za-z0-9._-]+/g, "_")}.lock`),
+        { staleTtlMs: 30 * 60_000 }
+      );
+      if (!taskLease) continue;
+      const opts = { home, now, localOnly };
+      try {
+        validateAgentSchedule(task);
+        const before = await scheduleGuard(task, opts);
+        if (before.pauseReason) {
+          await update(task.id, { pauseReason: before.pauseReason, ...(before.enabled === false ? { enabled: false } : {}) });
+          continue;
+        }
+        const started = now.toISOString();
+        const claimed = await editSchedules(home, (tasks) => {
+          const current = tasks.find((t) => t.id === task.id);
+          if (!current?.enabled || JSON.stringify(current) !== JSON.stringify(task)) return false;
+          Object.assign(current, { lastStatus: "running", lastRunAt: started, pauseReason: undefined });
+          return true;
+        });
+        if (!claimed) continue;
+
+        // 读取上一轮结构化交接包拼接到本轮 prompt 前置，支持长程任务多轮无失忆续跑
+        const handoffFile = handoffPacketPath(task.cwd, `schedule-${task.id}`);
+        const prevHandoff = loadHandoffPacket(handoffFile);
+        const handoffBlock = prevHandoff ? formatHandoffContext(prevHandoff) : "";
+        const effectivePrompt = handoffBlock ? `${handoffBlock}\n\n${task.prompt}` : task.prompt;
+
+        const result = await executor(
+          { ...task, maxBudgetUsd: before.limit, effectivePrompt, previousHandoff: prevHandoff },
+          { signal }
+        );
+        const costUsd = Number(result.costUsd ?? 0);
+        if (!Number.isFinite(costUsd) || costUsd < 0) throw new Error("Invalid usage");
+        const tokens = (result.inputTokens ?? 0) + (result.outputTokens ?? 0);
+        const after = await scheduleGuard(task, { ...opts, tokens, costUsd });
+        const nextTotalCostUsd = (task.totalCostUsd ?? 0) + costUsd;
+        const maxTotalBudgetUsd = Number(task.maxTotalBudgetUsd ?? 0);
+        const totalBudgetExhausted =
+          Number.isFinite(maxTotalBudgetUsd) && maxTotalBudgetUsd > 0 && nextTotalCostUsd >= maxTotalBudgetUsd;
+        // 修复致命 Bug：仅当达到累计预算/配额/目标终结时才永久停用；单次触发 maxBudgetUsd 但仍有累计预算时不误永久停用多轮任务
+        const singleRunOverLimit = Number.isFinite(before.limit) && before.limit > 0 && costUsd > before.limit;
+        const pauseReason = after.pauseReason ?? (totalBudgetExhausted ? "budget_exhausted" : undefined);
+        const shouldDisable = Boolean(pauseReason && pauseReason !== "gate_open");
+
+        const nextRunCount = (task.runCount ?? 0) + 1;
+        const nextStatus = singleRunOverLimit ? "error" : "ok";
+        await update(task.id, {
+          runCount: nextRunCount,
+          lastCostUsd: costUsd,
+          totalCostUsd: nextTotalCostUsd,
+          nextRunAt: computeNextRunAt(task.schedule, now, started),
+          lastStatus: nextStatus,
+          lastWorktreeBranch: result.lastWorktreeBranch,
+          ...(pauseReason ? { pauseReason, ...(shouldDisable ? { enabled: false } : {}) } : {})
+        });
+
+        // 落盘本轮结构化交接包供下次调度接力
+        try {
+          const nextPacket = buildHandoffPacket({
+            projectRoot: task.cwd,
+            key: `schedule-${task.id}`,
+            goalId: task.goalId ?? "",
+            worktreeBranch: result.lastWorktreeBranch ?? task.lastWorktreeBranch ?? "",
+            summary: result.summary ?? "",
+            changedFiles: result.changedFiles ?? [],
+            lastStatus: nextStatus,
+            runCount: nextRunCount,
+            now: () => now.toISOString()
+          });
+          saveHandoffPacket(handoffFile, nextPacket);
+        } catch {
+          // catch-ok: 交接包写入失败不影响已完成的调度记账
+        }
+
+        results.push({ id: task.id, ...result });
+      } catch {
+        // Never persist prompt or process stderr in a shared task record.
+        await update(task.id, { lastRunAt: now.toISOString(), lastStatus: "error", lastError: "Scheduled execution failed" });
+      } finally {
+        taskLease();
+      }
+    }
+    return results;
+  } finally {
+    release();
+  }
+}
+
+export function startScheduleLoop() {
+  const abort = new AbortController();
+  let running = null;
+  const timer = setInterval(() => {
+    if (!running) {
+      running = runScheduleTick({ signal: abort.signal })
+        .catch(() => console.warn("Schedule tick failed"))
+        .finally(() => { running = null; });
+    }
+  }, 15000);
+  timer.unref();
+  return async () => {
+    clearInterval(timer);
+    abort.abort();
+    await running;
+  };
+}

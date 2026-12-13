@@ -30,6 +30,16 @@ import type {
   MemorySearchItem,
   MemoryStatsData,
   ModelDescriptor,
+  PaDesktopConfigUpdateInput,
+  PaEventPayload,
+  PaNodeApprovalSnapshot,
+  PaRemoteChatMessage,
+  PaRemoteControlInput,
+  PaRemoteDiffOverview,
+  PaRemoteModelDescriptor,
+  PaRemoteResolveApprovalInput,
+  PaRemoteSessionSummary,
+  PaStateSnapshot,
   PermissionMode,
   PreviewServerState,
   PromptImageAttachment,
@@ -58,7 +68,7 @@ import type { ComposerAttachment } from "../../lib/composer-attachments";
 import type { Locale } from "../../lib/i18n";
 import type { SplitCompareSide } from "../../lib/session-screen-drop";
 import type { McpAppResourceInput } from "../../lib/mcp-apps";
-import type { QueuedPromptItem } from "../../lib/prompt-queue";
+import type { QueuedPromptItem, QueueHold } from "../../lib/prompt-queue";
 import type { PaneDropZone, SplitDirection, SplitLayoutNode } from "../../lib/split-layout";
 import type { SessionGroupBy } from "../../lib/sidebar-projects";
 import type { SessionMessageWindowMeta } from "../session-retention";
@@ -66,6 +76,7 @@ import type { SessionMessageWindowMeta } from "../session-retention";
 export type RightTab = "diff" | "preview" | "governance" | "file";
 export type ThemeMode = "dark" | "light";
 export type SessionFilter = "active" | "archived";
+export type TaskCenterSection = "sessions" | "scheduled" | "templates";
 export type { SessionGroupBy };
 
 export interface NavHistoryEntry {
@@ -143,11 +154,17 @@ export interface LayoutSlice {
   // Shell & navigation
   topMode: TopNavMode;
   sidebarView: SidebarView;
+  taskCenterSection: TaskCenterSection;
   lastActiveSessionByMode: Record<TopNavMode, string | null>;
   navHistory: NavHistoryEntry[];
   navHistoryIndex: number;
   sidebarOpen: boolean;
   sidebarWidth: number;
+  projectModalOpen: boolean;
+  setProjectModalOpen: (open: boolean) => void;
+  quickEntryPending: boolean;
+  requestQuickEntry: () => void;
+  insertCommandInChat: (name: string) => void;
   settingsOpen: boolean;
   settingsActiveTab: string;
   settingsSelectedProject: string | null;
@@ -185,7 +202,7 @@ export interface LayoutSlice {
 
   // Actions
   setTopMode: (mode: TopNavMode) => void;
-  setSidebarView: (view: SidebarView) => void;
+  setSidebarView: (view: SidebarView, section?: TaskCenterSection) => void;
   navigateBack: () => void;
   navigateForward: () => void;
   setSidebarOpen: (open: boolean) => void;
@@ -297,7 +314,7 @@ export interface WorkspaceSlice {
   pickWorkspaceDirectory: () => Promise<void>;
   refreshWorkspace: (
     targetCwd?: string,
-    options?: { restoreSavedSession?: boolean; preferredSessionId?: string | null }
+    options?: { restoreSavedSession?: boolean; preferredSessionId?: string | null; keepDraft?: boolean }
   ) => Promise<void>;
   refreshGit: (targetCwd?: string) => Promise<void>;
   refreshFileTree: (targetCwd?: string) => Promise<void>;
@@ -356,8 +373,12 @@ export interface SessionSlice {
   streamingSessionIds: string[];
   /** 每个会话待发送的消息队列（回答中排队模式使用） */
   queuedPromptsBySession: Record<string, QueuedPromptItem[]>;
+  queueHolds: Record<string, QueueHold>;
+  queueRecoveryFailed: boolean;
+  queueRecoveryStatus: Record<string, import("../window-queue-recovery").RecoveryStatus>;
   /** 后台运行会话与跨会话待审批聚合快照 */
   backgroundTasks: BackgroundTasksSnapshot | null;
+  backgroundTasksStale: boolean;
 
   activeModel: { provider: string; id: string } | null;
   thinkingLevel: string;
@@ -415,6 +436,8 @@ export interface SessionSlice {
   archiveSession: (sessionId: string, archived?: boolean) => Promise<void>;
   renameSession: (sessionId: string, customName: string) => Promise<void>;
   createSession: (opts?: {
+    /** Use the draft model when materializing a welcome-screen prompt. */
+    fromComposer?: boolean;
     cwd?: string;
     isolatedWorktree?: boolean;
     branchName?: string;
@@ -439,6 +462,7 @@ export interface SessionSlice {
       promptPrefix?: string;
       streamingBehavior?: "steer" | "followUp";
       targetSessionId?: string;
+      expectedCwd?: string;
     }
   ) => Promise<boolean | void>;
   enqueuePrompt: (
@@ -446,9 +470,13 @@ export interface SessionSlice {
   ) => QueuedPromptItem | null;
   updateQueuedPrompt: (sessionId: string, itemId: string, text: string) => void;
   removeQueuedPrompt: (sessionId: string, itemId: string) => void;
+  discardQueuedPrompts: (sessionId: string) => void;
+  rebindQueuedPromptsToCwd: (sessionId: string, nextCwd: string) => Promise<boolean>;
   steerQueuedPrompt: (sessionId: string, itemId: string) => Promise<boolean>;
+  setQueueHold: (sessionId: string, reason: QueueHold | null) => void;
+  moveQueuedPrompt: (sessionId: string, itemId: string, direction: -1 | 1) => void;
   flushNextQueuedPrompt: (sessionId: string) => Promise<boolean>;
-  abortAgent: (targetSessionId?: string) => Promise<void>;
+  abortAgent: (targetSessionId?: string, expectedRunStartedAtMs?: number) => Promise<void>;
   compactSession: (targetSessionId?: string) => Promise<boolean | void>;
   setModel: (provider: string, modelId: string) => Promise<void>;
   setThinkingLevel: (level: string) => Promise<void>;
@@ -478,6 +506,8 @@ export interface SessionSlice {
 /** 系统设置、模型、项目、审批、记忆图谱、治理快照、调度任务与 Companion Slice */
 export interface GovernanceSlice {
   settings: DesktopSettings;
+  /** Last value confirmed by settings IPC. Null while unavailable. */
+  queueRecoveryEnabled: boolean | null;
   updateStatus: UpdateCheckResult | null;
   checkingUpdates: boolean;
   models: ModelDescriptor[];
@@ -612,6 +642,134 @@ export interface SwarmSlice {
   }) => Promise<SwarmWorktreeMergeResult | null>;
 }
 
+/** PA 远程会话消息流状态 */
+export interface PaRemoteThreadState {
+  nodeId: string;
+  sessionId: string;
+  sessionFile: string;
+  cwd: string;
+  messages: PaRemoteChatMessage[];
+  total: number;
+  loadedStart: number;
+  hasMore: boolean;
+  loadingHistory: boolean;
+  loadingOlder: boolean;
+  loadedOnce: boolean;
+  isRunning: boolean;
+  streaming: boolean;
+  permissionMode: PermissionMode | string;
+  model: { provider: string; id: string } | null;
+  modelLabel?: string;
+  thinkingLevel?: string;
+  error?: string | null;
+}
+
+/** 单个远程节点的会话列表缓存 */
+export interface PaRemoteNodeSessionsCache {
+  sessions: PaRemoteSessionSummary[];
+  total: number;
+  loading: boolean;
+  error: string | null;
+  query: string;
+}
+
+/** 单个远程节点的模型目录缓存 */
+export interface PaRemoteNodeModelsCache {
+  models: PaRemoteModelDescriptor[];
+  defaultProvider?: string;
+  defaultModel?: string;
+  loading: boolean;
+  error?: string | null;
+}
+
+/** 单个远程文件 Diff 补丁状态 */
+export interface PaRemoteDiffPatchState {
+  patch: string;
+  truncated: boolean;
+  totalBytes: number;
+  loading: boolean;
+  error?: string;
+}
+
+/** 单个远程工作区 Git Diff 抽屉缓存 */
+export interface PaRemoteDiffState {
+  overview: PaRemoteDiffOverview | null;
+  loading: boolean;
+  selectedFile: string | null;
+  patches: Record<string, PaRemoteDiffPatchState>;
+  error?: string | null;
+}
+
+/** PA 多机远控、远程会话调度与双向通道 Slice */
+export interface PaSlice {
+  paState: PaStateSnapshot | null;
+  paLoading: boolean;
+  paSaving: boolean;
+  paError: string | null;
+  paActiveNodeId: "local" | string;
+  paSelectedProjectByNode: Record<string, string>;
+  paSessionsByNode: Record<string, PaRemoteNodeSessionsCache>;
+  paActiveSessionByNode: Record<string, { sessionId: string; sessionFile: string; cwd: string } | null>;
+  paThreadsByKey: Record<string, PaRemoteThreadState>;
+  paModelsByNode: Record<string, PaRemoteNodeModelsCache>;
+  paSelectedModelByNode: Record<string, { provider: string; modelId: string } | null>;
+  paPermissionModeByNode: Record<string, PermissionMode | string>;
+  paThinkingLevelByNode: Record<string, string>;
+  paLiveApprovalsByNode: Record<string, Record<string, PaNodeApprovalSnapshot>>;
+  paResolvingApprovalIds: Record<string, boolean>;
+  paRecentlyResolvedApprovals: Record<string, number>;
+  paDiffOpen: boolean;
+  paDiffByKey: Record<string, PaRemoteDiffState>;
+  paDraftByKey: Record<string, string>;
+
+  paRefreshState: () => Promise<PaStateSnapshot | null>;
+  paUpdateConfig: (patch: PaDesktopConfigUpdateInput) => Promise<PaStateSnapshot | null>;
+  paToggleNodeUplink: (enable: boolean) => Promise<PaStateSnapshot | null>;
+  paToggleFleetClient: (enable: boolean) => Promise<PaStateSnapshot | null>;
+  paSelectNode: (nodeId: "local" | string) => Promise<void>;
+  paSelectRemoteProject: (nodeId: string, cwd: string) => Promise<void>;
+  paLoadRemoteSessions: (
+    nodeId: string,
+    opts?: { cwd?: string; query?: string; offset?: number; limit?: number }
+  ) => Promise<void>;
+  paLoadRemoteModels: (nodeId: string, cwd?: string) => Promise<void>;
+  paSelectRemoteSession: (
+    nodeId: string,
+    session: { sessionId: string; sessionFile?: string; cwd?: string }
+  ) => Promise<void>;
+  paStartNewRemoteSession: (nodeId: string, cwd?: string) => void;
+  paLoadRemoteHistory: (
+    nodeId: string,
+    params: { sessionId?: string; sessionFile: string; older?: boolean; limit?: number }
+  ) => Promise<void>;
+  paDispatchRemotePrompt: (params: {
+    nodeId: string;
+    prompt: string;
+    cwd?: string;
+    sessionId?: string;
+    sessionFile?: string;
+    streamingBehavior?: "steer" | "followUp";
+  }) => Promise<boolean>;
+  paAbortRemoteSession: (nodeId: string, sessionId: string) => Promise<void>;
+  paSetRemoteControl: (input: PaRemoteControlInput) => Promise<boolean>;
+  paSetRemoteDraftModel: (nodeId: string, model: { provider: string; modelId: string } | null) => void;
+  paSetRemoteDraftPermissionMode: (nodeId: string, mode: PermissionMode | string) => void;
+  paSetRemoteDraftThinkingLevel: (nodeId: string, level: string) => void;
+  paSetRemoteDraftText: (key: string, text: string) => void;
+  paResolveRemoteApproval: (input: PaRemoteResolveApprovalInput) => Promise<boolean>;
+  paSetDiffOpen: (open: boolean) => void;
+  paLoadRemoteDiff: (nodeId: string, cwd?: string) => Promise<void>;
+  paLoadRemoteDiffFile: (
+    nodeId: string,
+    cwd: string,
+    filePath: string,
+    staged?: boolean
+  ) => Promise<void>;
+  paOfflineAction: (id: string, action: "flush" | "drop") => Promise<void>;
+  paHandleEvent: (event: PaEventPayload) => void;
+  paClearError: () => void;
+}
+
 /** 顶层应用启动与跨 Slice 初始化接口 */
 export interface AppBootstrapSlice {
   bootstrapping: boolean;
@@ -630,6 +788,7 @@ export type DesktopStoreState = LayoutSlice &
   GovernanceSlice &
   TodosSlice &
   SwarmSlice &
+  PaSlice &
   AppBootstrapSlice;
 
 export type DesktopState = DesktopStoreState;

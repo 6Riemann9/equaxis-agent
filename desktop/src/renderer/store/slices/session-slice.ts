@@ -181,8 +181,26 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     return ok;
   };
 
+  let externalSessionRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleExternalSessionsRefresh = () => {
+    if (externalSessionRefreshTimer !== null) {
+      clearTimeout(externalSessionRefreshTimer);
+    }
+    externalSessionRefreshTimer = setTimeout(() => {
+      externalSessionRefreshTimer = null;
+      void get().refreshSessions();
+    }, 300);
+  };
+
   const handleAgentEventWithRefresh: SessionSlice["handleAgentEvent"] = (event) => {
+    const isUnknownExternalSession =
+      (event.type === "status" || event.type === "message_start") &&
+      Boolean(event.sessionId) &&
+      !get().sessions.some((s) => s.id === event.sessionId);
     sessionAgentActions.handleAgentEvent(event);
+    if (isUnknownExternalSession) {
+      scheduleExternalSessionsRefresh();
+    }
     if (event.type !== "agent_end") return;
 
     const firstUserText = (get().messagesBySession[event.sessionId] ?? []).find(
@@ -237,7 +255,11 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     sessionAccessOrder: [],
     streamingSessionIds: [],
     queuedPromptsBySession: {},
+    queueHolds: {},
+    queueRecoveryFailed: false,
+    queueRecoveryStatus: {},
     backgroundTasks: null,
+    backgroundTasksStale: false,
 
     activeModel: null,
     thinkingLevel: "medium",

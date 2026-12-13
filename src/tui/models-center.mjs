@@ -1,6 +1,6 @@
 /**
  * Equaxis CLI 模型与服务商交互中心（对标桌面端 ModelsTab.tsx）：
- * - 标签 1「功能模型槽位」：管理 main / dream / advisor / planner / worker 五大槽位与默认思考强度（off..max），
+ * - 标签 1「功能模型槽位」：管理主模型、可选的角色分工与默认思考强度（off..max），
  *   支持 `/` 模糊检索模型、Enter 绑定并同步 pi.setModel / pi.setThinkingLevel、Delete/Backspace 清除覆盖回退默认。
  * - 标签 2「服务商与凭据」：安全读写 <agentDir>/auth.json（0o600 原子写）与 models.json，
  *   全链路脱敏显示 API Key（前4后4掩码），支持内联 Input 编辑与 5s 超时连通性探测。
@@ -11,8 +11,8 @@ import path from "node:path";
 import { Input, fuzzyFilter, matchesKey } from "@earendil-works/pi-tui";
 import { getAtPath, setAtPath } from "../config-sections.mjs";
 import { resolveProjectConfigReadPath, resolveProjectConfigWritePath, resolveEquaxisAgentDir } from "#protocol/equaxis-paths";
-import { loadEquaxisConfigLayers, mergeConfig, migrateEquaxisConfig, DEFAULT_EQUAXIS_CONFIG, validateEquaxisConfig } from "../equaxis-config.mjs";
-import { applyModelSlot, loadBuiltinCatalog, resolveDefaultMainModel } from "../model-slots.mjs";
+import { loadEquaxisConfigLayers } from "../equaxis-config.mjs";
+import { applyModelSlot, loadBuiltinCatalog, resolveDefaultMainModel, readPiSettingsSafe, readReviewRoutes, readDynamicReviewRule } from "../model-slots.mjs";
 import { defaultThemeAdapter, truncateAnsiWidth } from "./equaxis-tui-view.mjs";
 import { fitOverlayWidth, renderActiveAnchorRow, renderEmptyState, renderMetricBadge, renderOverlayBox, renderSourceBadge, renderTabStrip, renderTwoPaneLayout } from "./overlay-frame.mjs";
 
@@ -35,7 +35,9 @@ export const MODEL_CENTER_SLOT_META = Object.freeze([
   { id: "dream", titleZh: "记忆整理 (dream)", descZh: "从会话历史提炼持久化记忆 (memory.dream)", providerKey: "memory.dream.provider", modelKey: "memory.dream.model" },
   { id: "advisor", titleZh: "顾问审查 (advisor)", descZh: "高风险决策与复杂方案审查建议 (advisor)", providerKey: "advisor.provider", modelKey: "advisor.model" },
   { id: "planner", titleZh: "架构规划 (planner)", descZh: "Plan Mode 只读探索与架构规划 (plan.planner)", providerKey: "plan.planner.provider", modelKey: "plan.planner.model" },
-  { id: "worker", titleZh: "Swarm 执行 (worker)", descZh: "Swarm 并行子智能体默认模型 (swarm.worker)", providerKey: "swarm.worker.provider", modelKey: "swarm.worker.model" }
+  { id: "worker", titleZh: "Swarm 执行 (worker)", descZh: "Swarm 并行子智能体默认模型 (swarm.worker)", providerKey: "swarm.worker.provider", modelKey: "swarm.worker.model" },
+  { id: "critic", personal: true, titleZh: "独立审查 (critic)", descZh: "可选，所有项目的审查差异将发给该模型", providerKey: "reviewRoutes.critic.provider", modelKey: "reviewRoutes.critic.model" },
+  { id: "challenge", personal: true, titleZh: "反例生成 (challenge)", descZh: "可选，所有项目的需求与源码片段将发给该模型", providerKey: "reviewRoutes.challenge.provider", modelKey: "reviewRoutes.challenge.model" }
 ]);
 
 const BUILTIN_MAP = new Map(BUILTIN_PROVIDERS.map((p) => [p.id, p]));
@@ -94,7 +96,6 @@ export function resolveModelsCenterPaths(options = {}) {
     env, homeDir, agentDir, cwd, globalConfigPath,
     authJsonPath: path.join(agentDir, "auth.json"), modelsJsonPath: path.join(agentDir, "models.json"),
     modelsStorePath: path.join(agentDir, "models-store.json"), userSettingsPath: path.join(agentDir, "settings.json"),
-    userSettingsPath: path.join(agentDir, "settings.json"),
     projectSettingsPath: resolveProjectConfigReadPath(cwd, "settings.json"),
     projectSettingsWritePath: resolveProjectConfigWritePath(cwd, "settings.json"),
     projectConfigPath: resolveProjectConfigReadPath(cwd, "equaxis.json")
@@ -123,7 +124,7 @@ function readAgentModelsDoc(modelsJsonPath) {
   return { ...(typeof parsed?.$schema === "string" && parsed.$schema.trim() ? { $schema: parsed.$schema.trim() } : {}), providers: Object.fromEntries(Object.entries(rawProviders).filter(([, v]) => v && typeof v === "object" && !Array.isArray(v))) };
 }
 
-/** 加载模型中心聚合快照（5 槽位、思考强度、脱敏服务商凭据与可用模型列表）。 */
+/** 加载模型中心聚合快照（槽位、思考强度、脱敏服务商凭据与可用模型列表）。 */
 export function loadModelsCenterState(options = {}) {
   const paths = resolveModelsCenterPaths(options), { ctx, pi } = options;
   const layers = loadEquaxisConfigLayers(paths.cwd, { globalConfigPath: paths.globalConfigPath });
@@ -132,6 +133,7 @@ export function loadModelsCenterState(options = {}) {
   const builtinCatalog = loadBuiltinCatalog(), resolvedMain = resolveDefaultMainModel({ cwd: paths.cwd, homeDir: paths.homeDir, env: { ...paths.env, PI_CODING_AGENT_DIR: paths.agentDir } });
   const activeSessionModel = ctx?.model?.provider && ctx?.model?.id ? `${ctx.model.provider}/${ctx.model.id}` : null;
   const mainEffective = resolvedMain ? `${resolvedMain.provider}/${resolvedMain.model}` : activeSessionModel;
+  const reviewRoutes = readReviewRoutes({homeDir:paths.homeDir,env:{...paths.env,EQUAXIS_AGENT_DIR:paths.agentDir}});
 
   const slots = MODEL_CENTER_SLOT_META.map((meta) => {
     if (meta.id === "main") {
@@ -141,10 +143,17 @@ export function loadModelsCenterState(options = {}) {
         effectiveLabel: mainEffective ?? "未配置", source: resolvedMain ? (resolvedMain.scope === "project" ? "project" : "settings") : "default"
       };
     }
-    const provider = String(getAtPath(layers.effective, meta.providerKey) ?? "").trim() || null, model = String(getAtPath(layers.effective, meta.modelKey) ?? "").trim() || null;
+    const config = meta.personal ? {reviewRoutes} : layers.effective;
+    const provider = String(getAtPath(config, meta.providerKey) ?? "").trim() || null, model = String(getAtPath(config, meta.modelKey) ?? "").trim() || null;
     const configured = Boolean(provider && model);
-    const source = getAtPath(layers.project, meta.providerKey) ? "project" : getAtPath(layers.global, meta.providerKey) ? "global" : getAtPath(layers.bundled, meta.providerKey) ? "bundled" : "default";
-    return { ...meta, slot: meta.id, configured, provider, model, resolved: configured ? `${provider}/${model}` : null, effectiveLabel: configured ? `${provider}/${model}` : `跟随主模型 (${mainEffective ?? "未设"})`, source };
+    const rule = meta.personal ? readDynamicReviewRule(reviewRoutes,meta.id) : undefined;
+    const source = meta.personal ? (configured || rule?.enabled ? "settings" : "default") :
+      getAtPath(layers.project, meta.providerKey) ? "project" : getAtPath(layers.global, meta.providerKey) ? "global" : getAtPath(layers.bundled, meta.providerKey) ? "bundled" : "default";
+    const fallback = !meta.personal ? `跟随主模型 (${mainEffective ?? "未设"})` :
+      !reviewRoutes || Object.hasOwn(reviewRoutes,meta.id) || rule === null ? "请检查个人模型配置" :
+      rule?.enabled ? `动态 · ${rule.metric === "files" ? "文件" : "增删行"} ≥ ${rule.threshold} → ${rule.provider}/${rule.model}` :
+      activeSessionModel ? `跟随会话 (${activeSessionModel})` : "跟随会话";
+    return { ...meta, slot: meta.id, configured, provider, model, resolved: configured ? `${provider}/${model}` : null, effectiveLabel: configured ? `${provider}/${model}` : fallback, source };
   });
 
   const rawThink = pi?.getThinkingLevel?.() ?? projSettings.defaultThinkingLevel ?? userSettings.defaultThinkingLevel ?? ctx?.thinkingLevel ?? layers.effective?.providers?.thinking?.defaultLevel ?? "high";
@@ -181,24 +190,11 @@ export async function bindModelSlot(options = {}) {
   const { slotId, provider, model, clear = false, scope = "user", ctx, pi } = options;
   const paths = resolveModelsCenterPaths(options);
   const layers = loadEquaxisConfigLayers(paths.cwd, { globalConfigPath: paths.globalConfigPath });
-  let result;
-  try {
-    result = applyModelSlot({ slotId, provider, model, clear, cwd: paths.cwd, layers, homeDir: paths.homeDir, env: { ...paths.env, PI_CODING_AGENT_DIR: paths.agentDir }, scope });
-  } catch (err) {
-    const regModel = !clear ? ctx?.modelRegistry?.find?.(provider, model) : null;
-    if (regModel && slotId === "main" && scope !== "project") {
-      const cur = readJsonSafe(paths.userSettingsPath) ?? {};
-      atomicWriteJson(paths.userSettingsPath, setAtPath(setAtPath(cur, "defaultProvider", provider), "defaultModel", model));
-      result = { slot: "main", scope: "user", file: paths.userSettingsPath, provider, model, unverified: false };
-    } else if (regModel && slotId !== "main") {
-      const meta = MODEL_CENTER_SLOT_META.find((m) => m.id === slotId);
-      if (!meta) throw err;
-      const next = setAtPath(setAtPath(layers.project ?? {}, meta.providerKey, provider), meta.modelKey, model);
-      validateEquaxisConfig(mergeConfig(DEFAULT_EQUAXIS_CONFIG, migrateEquaxisConfig(next, layers.projectPath) ?? {}));
-      atomicWriteJson(layers.projectPath, next);
-      result = { slot: slotId, scope: "project", file: layers.projectPath, provider, model, unverified: true };
-    } else throw err;
-  }
+  const result = applyModelSlot({
+    slotId, provider, model, clear, cwd: paths.cwd, layers, homeDir: paths.homeDir,
+    env: { ...paths.env, EQUAXIS_AGENT_DIR: paths.agentDir, PI_CODING_AGENT_DIR: paths.agentDir }, scope,
+    runtimeModel: clear ? undefined : ctx?.modelRegistry?.find?.(provider, model)
+  });
   if (slotId === "main" && !clear && typeof pi?.setModel === "function") {
     const target = ctx?.modelRegistry?.find?.(provider, model) ?? ctx?.modelRegistry?.getAll?.()?.find((m) => m.provider === provider && m.id === model) ?? (!ctx?.modelRegistry ? { provider, id: model } : null);
     if (target) {
@@ -216,7 +212,7 @@ export function setDefaultThinkingLevel(options = {}) {
   const paths = resolveModelsCenterPaths(options);
   const readTarget = scope === "project" ? paths.projectSettingsPath : paths.userSettingsPath;
   const targetPath = scope === "project" ? paths.projectSettingsWritePath : paths.userSettingsPath;
-  atomicWriteJson(targetPath, setAtPath(readJsonSafe(readTarget) ?? {}, "defaultThinkingLevel", level));
+  atomicWriteJson(targetPath, setAtPath(readPiSettingsSafe(readTarget,true) ?? {}, "defaultThinkingLevel", level));
   if (typeof pi?.setThinkingLevel === "function") {
     try { pi.setThinkingLevel(level); } catch { /* catch-ok: 未绑定模型时忽略运行时思考深度同步错误。 */ }
   }

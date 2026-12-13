@@ -381,7 +381,8 @@ async function handleModelCommand(args) {
   if (command === "unset") {
     const slotId = pos[1];
     if (!slotId) await failSubcommandUsage("model", "Missing <slot> to clear.", asJson);
-    const result = applyModelSlot({ slotId, clear: true, cwd: modelRoot, layers: configLayers, homeDir, env: process.env });
+    const result = applyModelSlot({ slotId, clear: true, cwd: modelRoot, layers: configLayers, homeDir, env: process.env,
+      scope: args.includes("--project") ? "project" : undefined });
     if (asJson) { await printJson(result); return true; }
     const relTarget = path.relative(modelRoot, result.file);
     const displayTarget = relTarget && !relTarget.startsWith("..") ? relTarget : result.file;
@@ -460,27 +461,12 @@ async function handleLocalCommand(args) {
   const wantsJson = args.includes("--json");
   if (!group) return false;
 
-  if (group === "doctor") {
-    const report = await buildDoctorReportNow();
-    await writeFormatted(wantsJson, report, "formatPrettyDoctorReport");
-    process.exit(report.ok ? 0 : 1);
-  }
+  if (group === "doctor") { const r = await buildDoctorReportNow(); await writeFormatted(wantsJson, r, "formatPrettyDoctorReport"); process.exit(r.ok ? 0 : 1); }
   if (group === "status") return handleStatusCommand(args);
-  if (group === "setup") {
-    const { runSetup } = await import("./setup.mjs");
-    const setupResult = runSetup({ projectRoot: resolveSetupScopeRoot(), json: wantsJson, env: process.env });
-    process.exit(setupResult.ok ? 0 : 1);
-  }
+  if (group === "setup") { const { runSetup } = await import("./setup.mjs"); process.exit(runSetup({ projectRoot: resolveSetupScopeRoot(), json: wantsJson, env: process.env }).ok ? 0 : 1); }
   if (group === "model") return handleModelCommand(args);
-  if (group === "hub") {
-    try {
-      const { runHubDaemonCli } = await import("./hub-daemon.mjs");
-      await runHubDaemonCli(args.slice(1), process.env);
-      return true;
-    } catch (error) {
-      await failSubcommandUsage("hub", error instanceof Error ? error.message : String(error), wantsJson);
-    }
-  }
+  if (group === "hub") { try { const { runHubDaemonCli } = await import("./hub-daemon.mjs"); await runHubDaemonCli(args.slice(1), process.env); return true; } catch (e) { await failSubcommandUsage("hub", e instanceof Error ? e.message : String(e), wantsJson); } }
+  if (group === "pa") return (await import("../src/cli-pa.mjs")).runCliPaCommand(args.slice(1), { cwd: process.cwd(), env: process.env });
   if (group === "teleport") {
     try {
       const { runTeleportCli } = await import("../src/session-teleport.mjs");

@@ -17,6 +17,8 @@ async function loadSelectModules() {
   const result = await build({
     entryPoints: {
       selectUtils: path.join(desktopRoot, "src", "renderer", "lib", "select-utils.ts"),
+      fontCatalog: path.join(desktopRoot, "src", "renderer", "lib", "font-catalog.ts"),
+      fontStacks: path.join(desktopRoot, "src", "renderer", "lib", "font-stacks.ts"),
       EquaxisSelect: path.join(desktopRoot, "src", "renderer", "components", "ui", "EquaxisSelect.tsx")
     },
     outdir: cacheDir,
@@ -34,10 +36,53 @@ async function loadSelectModules() {
   return { utilsMod, compMod };
 }
 
-test("select-utils 支持平铺/分组归一化、关键字过滤、禁用项跳过及视口防裁剪翻转", async (t) => {
-  t.after(() => fs.rmSync(cacheDir, { recursive: true, force: true }));
-  const { utilsMod, compMod } = await loadSelectModules();
+test.after(() => fs.rmSync(cacheDir, { recursive: true, force: true }));
+const { utilsMod, compMod } = await loadSelectModules();
 
+test("本机字体按家族合并、过滤符号字体、兼容双语搜索与窄窗口", async () => {
+  const { collectFontFamilies } = await import(pathToFileURL(path.join(cacheDir, "fontCatalog.mjs")).href);
+  const { buildTextFontStack } = await import(pathToFileURL(path.join(cacheDir, "fontStacks.mjs")).href);
+  const families = collectFontFamilies([
+    { family: "DengXian", fullName: "等线 Bold", postscriptName: "DengXian-Bold" },
+    { family: "DengXian", fullName: "等线", postscriptName: "DengXian" },
+    { family: "Wingdings", fullName: "Wingdings", postscriptName: "Wingdings" },
+    { family: "JetBrains Mono", fullName: "JetBrains Mono", postscriptName: "JetBrainsMono" }
+  ]);
+  assert.deepEqual(families.map((f) => [f.family, f.group]), [["DengXian", "chinese"], ["JetBrains Mono", "mono"]]);
+  const fontOptions = utilsMod.normalizeSelectSections(families.map((f) => ({
+    label: f.zhName ?? f.family, value: "local:" + f.family, keywords: f.keywords
+  })));
+  for (const name of ["等线", "dengxian", "DengXian-Bold"]) {
+    assert.equal(utilsMod.filterSelectSections(fontOptions, name)[0].options[0].value, "local:DengXian");
+  }
+  assert.equal(buildTextFontStack("local:MiSans"), '"MiSans", var(--font-desktop-sans)');
+  assert.equal(buildTextFontStack('local:Arial"; color:red'), buildTextFontStack("sans"));
+  const narrowMenu = utilsMod.computeDropdownPlacement(
+    { top: 250, bottom: 282, left: 54, right: 290, width: 236, height: 32 },
+    { width: 320, height: 500 }, 396, 6, 10, 356
+  );
+  assert.equal(narrowMenu.placement, "top");
+  assert.equal(narrowMenu.minWidth, 300);
+  assert.equal(narrowMenu.left, 10);
+});
+
+test("下拉框按值跟踪异步加载后的选项，搜索优先精确匹配并保留键盘选择", () => {
+  const { resolveSelectActiveIndex } = utilsMod;
+  const selected = { value: "local:SimSun", label: "宋体" };
+  const options = [
+    { value: "local:STSong", label: "华文宋体" },
+    { value: "local:Source Han Serif SC", label: "思源宋体" },
+    selected
+  ];
+  assert.equal(resolveSelectActiveIndex([selected], selected.value, ""), 0);
+  assert.equal(resolveSelectActiveIndex(options, selected.value, ""), 2);
+  assert.equal(resolveSelectActiveIndex(options, null, " 宋体 "), 2);
+  assert.equal(resolveSelectActiveIndex(options, options[1].value, "宋体"), 1);
+  assert.equal(resolveSelectActiveIndex([{ ...selected, disabled: true }, options[0]], null, "宋体"), 1);
+  assert.equal(resolveSelectActiveIndex([], null, "宋体"), -1);
+});
+
+test("select-utils 支持平铺/分组归一化、关键字过滤、禁用项跳过及视口防裁剪翻转", () => {
   const sections = utilsMod.normalizeSelectSections(
     [{ value: "", label: "跟随默认模型" }],
     [
@@ -60,6 +105,16 @@ test("select-utils 支持平铺/分组归一化、关键字过滤、禁用项跳
 
   // 搜索可匹配组名、描述与标签
   const hitByGroup = utilsMod.filterSelectSections(sections, "openai");
+  const groupedModels = [{
+    groupLabel: "Magpie",
+    options: [
+      { value: "auto/glm-5.3-flash", label: "GLM-5.3 Flash" },
+      { value: "auto/glm-5.3", label: "GLM-5.3" }
+    ]
+  }];
+  assert.deepEqual(utilsMod.filterSelectSections(groupedModels, " GLM 5.3 FLASH   magpie "),
+    [{ groupLabel: "Magpie", options: [groupedModels[0].options[0]] }]);
+  assert.deepEqual(utilsMod.filterSelectSections(groupedModels, "glm unrelated"), []);
   assert.equal(hitByGroup.length, 1);
   assert.equal(hitByGroup[0].options[0].value, "openai/gpt-5");
 

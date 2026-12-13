@@ -12,6 +12,8 @@
  *   advisor — recommendation advisor (advisor.provider/model); same fallback
  *   planner — Plan Mode dedicated planner (plan.planner.provider/model); same fallback
  *   worker  — Swarm Worker default model (swarm.worker.provider/model); same fallback
+ *   critic, challenge — optional personal review routes. Blank follows the
+ *             live session, never a route supplied by the checkout.
  *
  * The catalog is the bundled pi-ai providers (dist/providers/data/*.json,
  * e.g. anthropic, deepseek) overlaid by the user's own
@@ -23,6 +25,7 @@
  */
 
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,6 +36,14 @@ import {
   migrateEquaxisConfig,
   validateEquaxisConfig
 } from "./equaxis-config.mjs";
+import {
+  collectReadableAgentDirs,
+  readEquaxisMagpieConfig,
+  readPiSettingsSafe,
+  resolveEquaxisMagpieConfigPath
+} from "./model-slots-paths.mjs";
+
+export { readEquaxisMagpieConfig, readPiSettingsSafe, resolveEquaxisMagpieConfigPath };
 
 export const MODEL_SLOTS = [
   {
@@ -80,7 +91,16 @@ export const MODEL_SLOTS = [
     providerKey: "swarm.worker.provider",
     modelKey: "swarm.worker.model",
     fallback: "session"
-  }
+  },
+  ...["critic", "challenge"].map(id => ({
+    id,
+    label: id === "critic" ? "Independent patch review" : "Counterexample design",
+    file: "review-settings",
+    description: "Optional personal route for this review role. Clear to follow the current session.",
+    providerKey: `reviewRoutes.${id}.provider`,
+    modelKey: `reviewRoutes.${id}.model`,
+    fallback: "session"
+  }))
 ];
 
 export function getSlot(id) {
@@ -214,132 +234,6 @@ function loadUserCatalogFromAgentDir(agentDir) {
   return catalog;
 }
 
-function sameFsPath(a, b) {
-  const pa = path.resolve(a);
-  const pb = path.resolve(b);
-  return process.platform === "win32" ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
-}
-
-function resolveEffectiveHome(homeDir, env = process.env) {
-  if (typeof homeDir === "string" && homeDir.trim()) {
-    const resolved = path.resolve(homeDir.trim());
-    const parentBase = path.basename(path.dirname(resolved)).toLowerCase();
-    if (
-      path.basename(resolved).toLowerCase() === "agent" &&
-      (parentBase === ".pi" || parentBase === ".equaxis")
-    ) {
-      return path.dirname(path.dirname(resolved));
-    }
-    return resolved;
-  }
-  const envHome =
-    (typeof env?.EQUAXIS_HOME === "string" && env.EQUAXIS_HOME.trim()) ||
-    (typeof env?.EQUAXIS_E2E_HOME === "string" && env.EQUAXIS_E2E_HOME.trim()) ||
-    "";
-  return envHome ? path.resolve(envHome) : os.homedir();
-}
-
-function resolveEffectiveAgentDir(homeDir, env = process.env) {
-  if (typeof homeDir === "string" && homeDir.trim()) {
-    return path.join(resolveEffectiveHome(homeDir, env), ".equaxis", "agent");
-  }
-  const customAgentDir =
-    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
-    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
-    "";
-  if (customAgentDir) {
-    return path.resolve(customAgentDir);
-  }
-  return path.join(resolveEffectiveHome(undefined, env), ".equaxis", "agent");
-}
-
-/**
- * 解析 Equaxis 独立 Magpie 配置文件路径（默认 `<homeDir>/.equaxis/magpie.json`）。
- * 若 `PI_CODING_AGENT_DIR` 指向非默认的隔离目录且未显式设置 `EQUAXIS_MAGPIE_CONFIG`，返回 `null` 以防单测或隔离运行态串读宿主配置。
- */
-export function resolveEquaxisMagpieConfigPath(homeDir, env = process.env) {
-  const override = typeof env?.EQUAXIS_MAGPIE_CONFIG === "string" ? env.EQUAXIS_MAGPIE_CONFIG.trim() : "";
-  if (override) {
-    return path.resolve(override);
-  }
-  const resolvedHome = resolveEffectiveHome(homeDir, env);
-  const defaultAgentDir = path.join(resolvedHome, ".equaxis", "agent");
-  const legacyDefaultAgentDir = path.join(resolvedHome, ".pi", "agent");
-  const customAgentDir =
-    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
-    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
-    "";
-  if (
-    customAgentDir &&
-    !sameFsPath(customAgentDir, defaultAgentDir) &&
-    !sameFsPath(customAgentDir, legacyDefaultAgentDir)
-  ) {
-    if (typeof homeDir !== "string" || !homeDir.trim()) {
-      const resolvedCustom = path.resolve(customAgentDir);
-      const customParent = path.basename(path.dirname(resolvedCustom)).toLowerCase();
-      if (
-        path.basename(resolvedCustom).toLowerCase() === "agent" &&
-        (customParent === ".pi" || customParent === ".equaxis")
-      ) {
-        const siblingMagpie = path.join(path.dirname(path.dirname(resolvedCustom)), ".equaxis", "magpie.json");
-        if (fs.existsSync(siblingMagpie)) return siblingMagpie;
-      }
-    }
-    return null;
-  }
-  return path.join(resolvedHome, ".equaxis", "magpie.json");
-}
-
-/**
- * 读取并校验激活态的 `~/.equaxis/magpie.json`（仅当同时包含非空 `baseUrl` 与 `apiKey` 时返回解析结果）。
- */
-export function readEquaxisMagpieConfig(homeDir, env = process.env) {
-  const filePath = resolveEquaxisMagpieConfigPath(homeDir, env);
-  if (!filePath) return null;
-  const parsed = readPiSettingsSafe(filePath);
-  if (!parsed) return null;
-  const baseUrl = typeof parsed.baseUrl === "string" ? parsed.baseUrl.trim() : "";
-  const apiKey = typeof parsed.apiKey === "string" ? parsed.apiKey.trim() : "";
-  if (!baseUrl || !apiKey) return null;
-  const providerId =
-    typeof parsed.defaultProvider === "string" && parsed.defaultProvider.trim()
-      ? parsed.defaultProvider.trim()
-      : "magpie";
-  const defaultModel = typeof parsed.defaultModel === "string" ? parsed.defaultModel.trim() : "";
-  const defaultThinkingLevel =
-    typeof parsed.defaultThinkingLevel === "string" && parsed.defaultThinkingLevel.trim()
-      ? parsed.defaultThinkingLevel.trim()
-      : null;
-  const api = typeof parsed.api === "string" && parsed.api.trim() ? parsed.api.trim() : "openai-completions";
-  const hasModelsArray = Array.isArray(parsed.models);
-  return {
-    file: filePath,
-    providerId,
-    defaultModel,
-    defaultThinkingLevel,
-    baseUrl,
-    apiKey,
-    api,
-    hasModelsArray,
-    models: hasModelsArray ? parsed.models : [],
-    raw: parsed
-  };
-}
-
-function collectReadableAgentDirs(homeDir, env = process.env) {
-  const resolvedHome = resolveEffectiveHome(homeDir, env);
-  const agentDir = resolveEffectiveAgentDir(homeDir, env);
-  const hasExplicitOverride =
-    !(typeof homeDir === "string" && homeDir.trim()) &&
-    Boolean(
-      (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
-      (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim())
-    );
-  const legacyDir = path.join(resolvedHome, ".pi", "agent");
-  const hasFallback = !hasExplicitOverride && !sameFsPath(agentDir, legacyDir);
-  return { resolvedHome, agentDir, hasFallback, legacyDir };
-}
-
 /**
  * The user's own providers (custom gateways etc.): Map<provider, Map<modelId, {name}>>
  * from ~/.equaxis/agent/models.json (compatible fallback ~/.pi/agent), models-store.json, and active ~/.equaxis/magpie.json.
@@ -436,23 +330,6 @@ export function validateModelRef(catalog, provider, model, { builtinAvailable = 
 }
 
 /**
- * 安全读取 JSON 对象文件（自动剥离 UTF-8 BOM）；不存在或损坏时返回 null。
- */
-function readPiSettingsSafe(filePath) {
-  if (!filePath) return null;
-  try {
-    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/**
  * 判断 settings 对象是否完整配置了非空的 defaultProvider 与 defaultModel。
  */
 function hasCompleteMainModel(settings) {
@@ -476,6 +353,36 @@ export function resolveUserPiSettingsPath(homeDir = os.homedir(), env = process.
   }
   const resolvedHome = path.resolve(homeDir || os.homedir());
   return path.join(resolvedHome, ".equaxis", "agent", "settings.json");
+}
+
+/** Never read review routes from an untrusted project or a merged Pi setting. */
+export function readReviewRoutes({homeDir, env} = {}) {
+  // Only a genuinely absent setting is consent to follow the active session.
+  try {
+    const settings = readPiSettingsSafe(resolveUserPiSettingsPath(homeDir, env),true);
+    if (!settings || !Object.hasOwn(settings,"reviewRoutes")) return {};
+    const routes = settings.reviewRoutes;
+    return routes && typeof routes === "object" && !Array.isArray(routes) ? routes : null;
+  } catch { return null; }
+}
+
+function normalizeReviewRule(rule) {
+  if (!rule || typeof rule.enabled !== "boolean" || !["files","lines"].includes(rule.metric) ||
+      !Number.isSafeInteger(rule.threshold) || rule.threshold < 1 ||
+      typeof rule.provider !== "string" || !rule.provider.trim() ||
+      typeof rule.model !== "string" || !rule.model.trim()) return null;
+  // Only expose the rule fields, never forward extra personal settings to the renderer.
+  return {enabled:rule.enabled, metric:rule.metric, threshold:rule.threshold,
+    provider:rule.provider.trim(), model:rule.model.trim()};
+}
+
+/** Absent is opt-out. Invalid configuration is never a fallback selection. */
+export function readDynamicReviewRule(routes, role) {
+  if (!routes) return null;
+  if (!Object.hasOwn(routes,"dynamic")) return undefined;
+  const rules = routes.dynamic;
+  if (!rules || typeof rules !== "object" || Array.isArray(rules)) return null;
+  return Object.hasOwn(rules,role) ? normalizeReviewRule(rules[role]) : undefined;
 }
 
 /**
@@ -589,14 +496,19 @@ export function listModelSlots({ effective, piSettings, cwd, homeDir, env, catal
     }
   }
 
+  const personal = {reviewRoutes:hasScopeContext ? readReviewRoutes({homeDir:resolvedHome,env:resolvedEnv}) : {}};
   return MODEL_SLOTS.map((slot) => {
-    const source = slot.file === "pi-settings" ? resolvedPiSettings : (effective ?? {});
+    const source = slot.file === "review-settings" ? personal :
+      slot.file === "pi-settings" ? resolvedPiSettings : (effective ?? {});
     const provider = readPath(source, slot.providerKey);
     const model = readPath(source, slot.modelKey);
     const configured = Boolean(provider && model);
-    const validation = configured
-      ? validateModelRef(resolvedCatalog, provider, model, { builtinAvailable })
-      : { ok: true, known: false };
+    const rule = slot.file === "review-settings" ? readDynamicReviewRule(personal.reviewRoutes,slot.id) : undefined;
+    // Personal review routes can point to live extension models absent from the static catalog.
+    const validation = !configured ? { ok: true, known: false } :
+      slot.file === "review-settings" && !resolvedCatalog.get(provider)?.has(model)
+        ? { ok: true, known: false, unverified: true }
+        : validateModelRef(resolvedCatalog, provider, model, { builtinAvailable });
     return {
       slot: slot.id,
       label: slot.label,
@@ -607,7 +519,10 @@ export function listModelSlots({ effective, piSettings, cwd, homeDir, env, catal
       resolved: configured ? `${provider}/${model}` : null,
       known: Boolean(validation.known),
       unverified: Boolean(validation.unverified),
-      error: validation.error ?? null
+      ...(rule ? {reviewRule:rule} : {}),
+      error: rule === null || (slot.file === "review-settings" && !configured &&
+        Object.hasOwn(personal.reviewRoutes,slot.id))
+        ? "Cannot read review routes. Check personal settings.json." : validation.error ?? null
     };
   });
 }
@@ -623,7 +538,14 @@ function readPath(object, dotPath) {
 
 function writeLayerFile(filePath, layer) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(layer, null, 2)}\n`, "utf8");
+  const temporary = filePath + "." + randomUUID() + ".tmp";
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(layer, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    fs.renameSync(temporary, filePath);
+  } catch (error) {
+    if (error?.code !== "EEXIST") fs.rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 /**
@@ -643,11 +565,17 @@ export function applyModelSlot({
   layers,
   homeDir = os.homedir(),
   env = process.env,
-  scope
+  scope,
+  runtimeModel,
+  reviewRule,
+  write = writeLayerFile
 }) {
   const slot = getSlot(slotId);
   if (!slot) {
     throw new Error(`unknown model slot "${slotId}" (available: ${MODEL_SLOTS.map((s) => s.id).join(", ")})`);
+  }
+  if (reviewRule !== undefined && (slot.file !== "review-settings" || clear || provider !== undefined || model !== undefined)) {
+    throw new Error("A review rule must be a separate personal review slot update.");
   }
 
   const builtinCatalog = loadBuiltinCatalog();
@@ -668,6 +596,48 @@ export function applyModelSlot({
   }
 
   const builtinAvailable = builtinCatalog.size > 0 || catalog.size > 0;
+  // The interactive registry may contain extension models. Always use the
+  // same strict file reads and writes, regardless of how a model was found.
+  const validateSelection = () => {
+    const result = validateModelRef(catalog, provider, model, { builtinAvailable });
+    if (!result.ok && provider && model && runtimeModel?.provider === provider && runtimeModel.id === model &&
+        !(slot.file === "pi-settings" && scope === "project")) {
+      return { ok:true, known:false, unverified:true };
+    }
+    return result;
+  };
+
+  if (slot.file === "review-settings") {
+    if (scope === "project") throw new Error("Review routes are personal. Use user scope.");
+    const file = resolveUserPiSettingsPath(homeDir,env);
+    const settings = readPiSettingsSafe(file,true) ?? {};
+    const routes = settings.reviewRoutes === undefined ? {} : settings.reviewRoutes;
+    if (!routes || typeof routes !== "object" || Array.isArray(routes)) {
+      throw new Error("Cannot read review routes. Check personal settings.json.");
+    }
+    const rulePath = `reviewRoutes.dynamic.${slotId}`;
+    if (reviewRule !== undefined) {
+      const rule = normalizeReviewRule(reviewRule);
+      if (reviewRule !== null && !rule) throw new Error("Invalid review rule.");
+      if (rule?.enabled && Object.hasOwn(routes,slotId)) {
+        throw new Error("Clear the fixed role before enabling a rule.");
+      }
+      write(file,setAtPath(settings,rulePath,rule ?? undefined));
+      return {slot:slotId,scope:"user",file,reviewRule:rule};
+    }
+    if (!clear && (typeof provider !== "string" || !provider.trim() || typeof model !== "string" || !model.trim())) {
+      throw new Error("provider and model are both required");
+    }
+    const route = clear ? undefined : {provider:provider.trim(), model:model.trim()};
+    // Clearing a fixed selection must not reactivate a former rule.
+    const oldRule = readDynamicReviewRule(routes,slotId);
+    const next = oldRule?.enabled ? setAtPath(settings,rulePath,{...oldRule,enabled:false}) : settings;
+    // An SDK extension can supply a model not yet in the on-disk catalog.
+    // Resolve the exact pair in the live registry at use time.
+    write(file,setAtPath(next,`reviewRoutes.${slotId}`,route));
+    return {slot:slotId,scope:"user",file,provider:route?.provider ?? null,model:route?.model ?? null,
+      unverified:!!route && !catalog.get(route.provider)?.has(route.model)};
+  }
 
   if (slot.file === "pi-settings") {
     // 主模型默认写入用户级配置；仅在显式指定 scope === "project" 时才允许写项目 .equaxis/settings.json
@@ -683,7 +653,7 @@ export function applyModelSlot({
           `cannot write unresolvable private provider "${provider}" to project .equaxis/settings.json (not found in builtin or user model catalog)`
         );
       }
-      validation = validateModelRef(catalog, provider, model, { builtinAvailable });
+      validation = validateSelection();
       if (!validation.ok) throw new Error(validation.error);
     }
 
@@ -696,10 +666,10 @@ export function applyModelSlot({
       effectiveScope === "project" && !fs.existsSync(resolvedProjectWrite) && fs.existsSync(resolvedProjectLegacy)
         ? resolvedProjectLegacy
         : settingsPath;
-    const settings = readPiSettingsSafe(seedReadPath) ?? {};
+    const settings = readPiSettingsSafe(seedReadPath, true) ?? {};
     let next = setAtPath(settings, slot.providerKey, clear ? undefined : provider, { pruneEmptyParents: false });
     next = setAtPath(next, slot.modelKey, clear ? undefined : model, { pruneEmptyParents: false });
-    writeLayerFile(settingsPath, next);
+    write(settingsPath, next);
     return {
       slot: slotId,
       scope: effectiveScope,
@@ -712,7 +682,7 @@ export function applyModelSlot({
 
   let validation = { ok: true, known: false, unverified: false };
   if (!clear) {
-    validation = validateModelRef(catalog, provider, model, { builtinAvailable });
+    validation = validateSelection();
     if (!validation.ok) throw new Error(validation.error);
   }
 
@@ -724,7 +694,7 @@ export function applyModelSlot({
   next = setAtPath(next, slot.modelKey, clear ? undefined : model, { pruneEmptyParents: false });
   const candidate = mergeConfig(DEFAULT_EQUAXIS_CONFIG, migrateEquaxisConfig(next ?? {}, filePath) ?? {});
   validateEquaxisConfig(candidate, filePath);
-  writeLayerFile(filePath, next);
+  write(filePath, next);
   return {
     slot: slotId,
     file: filePath,

@@ -349,7 +349,8 @@ export function handleFocusTrapKeyDown<T extends FocusableElementLike = HTMLElem
   );
   if (nextTarget && typeof nextTarget.focus === "function") {
     event.preventDefault?.();
-    nextTarget.focus({ preventScroll: true });
+    // Let keyboard navigation reveal off-screen controls in long dialogs.
+    nextTarget.focus();
     return true;
   }
 

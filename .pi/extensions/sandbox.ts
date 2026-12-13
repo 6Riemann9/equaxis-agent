@@ -7,7 +7,7 @@ import {
   encodeStructuredApprovalStatus
 } from "#protocol/approval-events";
 import { isUnrestrictedPermissionMode } from "#protocol/permission";
-import { createSandboxSpec } from "#protocol/sandbox-spec";
+import { createSandboxSpec, summarizeShellExecution } from "#protocol/sandbox-spec";
 import {
   buildWindowsSandboxBashToolMetadata,
   createSandboxSession,
@@ -47,6 +47,8 @@ interface SandboxConfigShape {
   enabled?: boolean;
   defaultTier?: string;
   fallbackAllowed?: boolean;
+  timeoutMs?: number;
+  outputIdleTimeoutMs?: number;
   network?: {
     policy?: string;
     allowedHosts?: string[];
@@ -141,8 +143,26 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     const rawExecEnv = !tierOverride ? process.env.EQUAXIS_DESKTOP_EXECUTION_ENV?.trim().toLowerCase() : "";
     const isZenMode = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
     const externalPaths = resolveExternalApprovalPaths(services.config, services.cwd);
+    const swarmProjectRootRaw = process.env.EQUAXIS_SWARM_PROJECT_ROOT?.trim();
+    const swarmReadOnlyExtras: string[] = [];
+    if (swarmProjectRootRaw) {
+      const resolvedSwarmRoot = path.resolve(swarmProjectRootRaw);
+      if (resolvedSwarmRoot !== path.resolve(services.cwd)) {
+        // Worktree Worker 经由 junction/symlink 复用主仓 node_modules 或参考主仓代码时，赋予只读访问权
+        swarmReadOnlyExtras.push(resolvedSwarmRoot);
+      }
+    }
     const writablePaths = mergeUniquePaths([cwd], externalPaths.writable);
-    const readOnlyPaths = mergeUniquePaths([services.cwd], externalPaths.readOnly);
+    const readOnlyPaths = mergeUniquePaths([services.cwd], [...externalPaths.readOnly, ...swarmReadOnlyExtras]);
+
+    const defaultTimeoutMs =
+      typeof cfg.timeoutMs === "number" && Number.isFinite(cfg.timeoutMs) && cfg.timeoutMs > 0
+        ? Math.floor(cfg.timeoutMs)
+        : 300_000;
+    const defaultOutputIdleTimeoutMs =
+      typeof cfg.outputIdleTimeoutMs === "number" && Number.isFinite(cfg.outputIdleTimeoutMs) && cfg.outputIdleTimeoutMs >= 0
+        ? Math.floor(cfg.outputIdleTimeoutMs)
+        : 180_000;
 
     if ((!enabled || (isZenMode && !tierOverride)) && rawExecEnv !== "ssh" && rawExecEnv !== "cloud") {
       return createSandboxSpec({
@@ -154,6 +174,8 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
         readOnlyPaths,
         protectedPaths: isZenMode ? [] : protectPaths,
         network: "full",
+        timeoutMs: defaultTimeoutMs,
+        outputIdleTimeoutMs: defaultOutputIdleTimeoutMs,
         envPolicy: { scrub: false }
       });
     }
@@ -189,6 +211,8 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       protectedPaths: protectPaths,
       network: netPolicy,
       allowedHosts: cfg.network?.allowedHosts ?? [],
+      timeoutMs: defaultTimeoutMs,
+      outputIdleTimeoutMs: defaultOutputIdleTimeoutMs,
       container: cfg.container
         ? {
             image: cfg.container.image,
@@ -275,6 +299,18 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     };
   }
 
+  // Failed shell tools throw before returning a result. Attach the same
+  // receipt to both paths via the final tool result hook.
+  const executions = new Map<string, NonNullable<ReturnType<typeof summarizeShellExecution>>>();
+  pi.on("tool_result", (event) => {
+    if (event.toolName !== "bash" && event.toolName !== "powershell") return;
+    const execution = executions.get(event.toolCallId);
+    if (!execution) return;
+    executions.delete(event.toolCallId);
+    const details = event.details && typeof event.details === "object" ? event.details : {};
+    return { details: { ...details, equaxisExecution: execution } };
+  });
+
   const recordExecutionEvent = ({
     spec,
     command: cmd,
@@ -304,6 +340,15 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     };
   }) => {
     const activeCtx = execCtx ?? latestCtx;
+    if (toolCallId) {
+      const execution = summarizeShellExecution({ requestedTier: spec.tier, ...result });
+      if (execution) {
+        // Cancellations can skip tool_result.
+        const oldest = executions.size >= 512 ? executions.keys().next().value : undefined;
+        if (oldest !== undefined) executions.delete(oldest);
+        executions.set(toolCallId, execution);
+      }
+    }
     const degradedToHost = spec.tier !== "host" && result.effectiveTier === "host";
     if (degradedToHost && activeCtx) {
       services.status.set(activeCtx, "sandbox", `sbx:${spec.tier}->host(degraded)`);
@@ -494,6 +539,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async () => {
+    executions.clear();
     if (session) {
       await session.dispose();
       session = null;

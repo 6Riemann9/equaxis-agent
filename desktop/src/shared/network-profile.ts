@@ -23,6 +23,7 @@ export interface NetworkProfilePolicy {
 
 export interface ModelProviderLike {
   provider?: string;
+  isRelay?: boolean;
   id?: string;
   name?: string;
   baseUrl?: string;
@@ -118,6 +119,9 @@ export function isLocalModelProvider(
   const obj: ModelProviderLike | null =
     typeof providerOrModel === "string" ? null : providerOrModel;
 
+  // A loopback relay may forward prompts to the cloud. Only discovery may contact it offline.
+  const providerId = typeof providerOrModel === "string" ? providerOrModel : obj?.provider ?? obj?.id;
+  if (obj?.isRelay || providerId?.trim().toLowerCase() === "magpie") return false;
   const baseUrl = String(
     explicitBaseUrl ?? obj?.baseUrl ?? obj?.url ?? obj?.endpoint ?? ""
   ).trim();

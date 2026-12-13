@@ -153,7 +153,7 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
     ["reliability", "costBrake"], ["reliability", "commandAllowlist"], ["reliability", "checkpoints"],
     ["protocols", "lsp"], ["protocols", "dap"],
     ["plan", "planner"], ["swarm", "worker"],
-    ["memory", "governance"], ["memory", "dream"], ["memory", "segmentation"],
+    ["memory", "crossProject"], ["memory", "governance"], ["memory", "dream"], ["memory", "segmentation"],
     ["goalState", "defaultQuota"], ["goalState", "autoWake"],
     ["subagents", "budgets"], ["subagents", "persistence"], ["subagents", "isolation"], ["subagents", "evidence"],
     ["compaction", "contextHygiene"],
@@ -185,6 +185,7 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
       ...(normalizedCustom.memory?.governance ?? {}),
       retentionDays: { ...base.memory.governance.retentionDays, ...(normalizedCustom.memory?.governance?.retentionDays ?? {}) }
     },
+    crossProject: { ...base.memory.crossProject, ...(normalizedCustom.memory?.crossProject ?? {}) },
     dream: { ...base.memory.dream, ...(normalizedCustom.memory?.dream ?? {}) },
     segmentation: { ...base.memory.segmentation, ...(normalizedCustom.memory?.segmentation ?? {}) }
   };

@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, Search, WifiOff } from "lucide-react";
+import { Check, ChevronRight, Search, Star, WifiOff } from "lucide-react";
 import {
   ALL_THINKING_LEVELS,
   THINKING_LEVEL_META,
@@ -8,8 +8,9 @@ import {
   resolveSupportedThinkingLevels,
   supportsThinkingAdjustment
 } from "../../../shared/thinking-levels";
+import { listPickerModels, modelDisplayName, readPinnedModels, writePinnedModels } from "../../lib/model-identity";
 import { selectByLocale, useT } from "../../lib/i18n";
-import { filterModelsForNetworkProfile, isLocalModelProvider, normalizeNetworkProfile } from "../../lib/network-profile";
+import { filterModelsForNetworkProfile, normalizeNetworkProfile } from "../../lib/network-profile";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ProviderIcon } from "../ProviderIcon";
 
@@ -40,6 +41,9 @@ export const ComposerModelMenu: React.FC<{
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
   const t = useT(locale);
   const [query, setQuery] = useState("");
+  const [pins, setPins] = useState(readPinnedModels);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const isOffline = networkProfile === "offline";
   const menuRef = useRef<HTMLDivElement>(null);
   const [menuBounds, setMenuBounds] = useState<{ maxHeight?: number; placeBelow?: boolean }>({});
@@ -85,9 +89,10 @@ export const ComposerModelMenu: React.FC<{
 
   const displayModels = useMemo(() => {
     const list = filterModelsForNetworkProfile(models, networkProfile);
+    // A persisted choice without a known endpoint cannot be trusted offline.
+    if (isOffline) return list.filter(item => Boolean(item.baseUrl?.trim()));
     if (
       projectDefaultModel &&
-      (!isOffline || isLocalModelProvider({ provider: projectDefaultModel.provider })) &&
       !list.some(
         (m) => m.provider === projectDefaultModel.provider && m.id === projectDefaultModel.id
       )
@@ -100,7 +105,6 @@ export const ComposerModelMenu: React.FC<{
     }
     if (
       activeModel &&
-      (!isOffline || isLocalModelProvider({ provider: activeModel.provider })) &&
       !list.some((m) => m.provider === activeModel.provider && m.id === activeModel.id)
     ) {
       list.unshift({
@@ -129,18 +133,49 @@ export const ComposerModelMenu: React.FC<{
   const activeIndex = Math.max(0, supportedLevels.indexOf(effectiveLevel));
   const activeMeta = getThinkingLevelMeta(effectiveLevel);
 
-  const filteredModels = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    if (!needle) return displayModels;
-    return displayModels.filter(
-      (m) =>
-        m.id.toLowerCase().includes(needle) ||
-        m.provider.toLowerCase().includes(needle) ||
-        Boolean(m.name && m.name.toLowerCase().includes(needle))
-    );
-  }, [displayModels, query]);
+  const filteredModels = useMemo(
+    () => listPickerModels(displayModels, pins, query), [displayModels, pins, query]
+  );
+  useEffect(() => {
+    if (open) {
+      setPins(readPinnedModels());
+      searchInput.current?.focus({ preventScroll: true });
+    }
+  }, [open]);
+  const togglePin = (key: string) => {
+    const next = pins.includes(key) ? pins.filter(p => p !== key) : [...pins, key];
+    setPins(next);
+    writePinnedModels(next);
+    listRef.current?.scrollTo({ top: 0 });
+  };
 
+  const backupProvider = useDesktopStore(s => s.settings?.code.fallbackProvider);
+  const backupId = useDesktopStore(s => s.settings?.code.fallbackModel);
+  const [switching, setSwitching] = useState(false);
   if (!open) return null;
+
+  const backup = displayModels.find(m => m.provider === backupProvider && m.id === backupId &&
+    models.some(item => item.provider === m.provider && item.id === m.id));
+  const usingBackup = backup && backup.provider === activeModel?.provider && backup.id === activeModel.id;
+  const choose = async (m: (typeof displayModels)[number]) => {
+    if (switching) return;
+    setSwitching(true);
+    try {
+      const session = useDesktopStore.getState().activeSessionId;
+      await setModel(m.provider, m.id);
+      const current = useDesktopStore.getState();
+      if (session !== current.activeSessionId || current.activeModel?.provider !== m.provider ||
+          current.activeModel.id !== m.id) return;
+      const nextLevels = resolveSupportedThinkingLevels(m);
+      const clamped = clampThinkingLevelForModel(m, thinkingLevel);
+      if (clamped !== thinkingLevel && (nextLevels.length > 1 || clamped === "off")) {
+        await setThinkingLevel(clamped);
+      }
+      onClose();
+    } finally {
+      setSwitching(false);
+    }
+  };
 
   const maxIdx = Math.max(1, supportedLevels.length - 1);
   const progressRatio = supportedLevels.length > 1 ? activeIndex / maxIdx : 0;
@@ -155,7 +190,7 @@ export const ComposerModelMenu: React.FC<{
     <div
       ref={menuRef}
       data-testid="composer-model-menu"
-      className={`eq-modal-enter absolute right-0 z-50 w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 ${
+      className={`eq-modal-enter absolute right-0 z-50 flex w-[22rem] max-w-[calc(100vw-2rem)] flex-col overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2.5 ${
         menuBounds.placeBelow ? "top-full mt-10" : "bottom-full mb-2"
       }`}
       style={{
@@ -163,7 +198,7 @@ export const ComposerModelMenu: React.FC<{
         ...(menuBounds.maxHeight ? { maxHeight: `${menuBounds.maxHeight}px` } : {})
       }}
     >
-      <div className="mb-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2.5">
+      <div className="mb-2.5 shrink-0 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-3 py-2.5">
         <div className="mb-2 flex items-center justify-between gap-2">
           <span className="text-[11px] font-semibold tracking-wide text-[var(--text-secondary)]">
             {t("thinkingDepth")}
@@ -272,7 +307,7 @@ export const ComposerModelMenu: React.FC<{
         )}
       </div>
 
-      <div>
+      <div className="flex min-h-[178px] flex-col">
         {isOffline && (
           <div
             data-testid="composer-offline-banner"
@@ -285,11 +320,38 @@ export const ComposerModelMenu: React.FC<{
         <div className="mb-1 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
           {t("modelLabel")}
         </div>
+        {backupProvider && backupId && !query && (
+          <button data-testid="composer-backup-model" type="button"
+            disabled={usingBackup || switching}
+            title={backupProvider + "/" + backupId}
+            onClick={() => {
+              if (backup) void choose(backup);
+              else { onClose(); openSettingsAt("models"); }
+            }}
+            className="mb-1.5 flex shrink-0 items-center justify-between gap-2 rounded-lg bg-[var(--accent-soft)] px-2 py-2 text-left text-xs text-[var(--accent-primary)] enabled:hover:brightness-110">
+            <span className="shrink-0">{!backup ? t("sx.models.noBackupMatch") :
+              usingBackup ? t("sx.models.usingBackup") : t("sx.models.useBackup")}</span>
+            {backup && <span className="truncate text-[var(--text-primary)]">{modelDisplayName(backup)} · {backup.provider}</span>}
+            {!usingBackup && <ChevronRight className="h-3 w-3 shrink-0" />}
+          </button>
+        )}
         {displayModels.length > 8 && (
           <div className="relative mb-1.5">
             <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--text-muted)]" />
             <input
               type="text"
+              ref={searchInput}
+              data-testid="model-picker-search"
+              aria-label={t("ccs.composer.filterModelsPlaceholder")}
+              onKeyDown={e => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key !== "ArrowDown" && e.key !== "Enter") return;
+                e.preventDefault();
+                e.stopPropagation();
+                const first = listRef.current?.querySelector<HTMLButtonElement>("[data-model-choice]");
+                if (e.key === "ArrowDown") first?.focus();
+                else first?.click();
+              }}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t("ccs.composer.filterModelsPlaceholder")}
@@ -297,7 +359,7 @@ export const ComposerModelMenu: React.FC<{
             />
           </div>
         )}
-        <div className="max-h-56 space-y-0.5 overflow-y-auto">
+        <div ref={listRef} className="min-h-[72px] max-h-56 space-y-0.5 overflow-y-auto">
           {displayModels.length === 0 ? (
             <div className="space-y-2 px-2 py-2.5">
               <div className="text-[11.5px] text-[var(--text-muted)]">
@@ -324,55 +386,72 @@ export const ComposerModelMenu: React.FC<{
               const selected = activeModel?.provider === m.provider && activeModel?.id === m.id;
               const isDefault =
                 projectDefaultModel?.provider === m.provider && projectDefaultModel?.id === m.id;
+              const key = m.provider + "/" + m.id;
+              const pinned = pins.includes(key);
+              const pinAction = pinned ? t("sx.live.unpin") : t("sx.live.pin");
               return (
-                <button
-                  key={`${m.provider}/${m.id}`}
-                  type="button"
-                  onClick={async () => {
-                    await setModel(m.provider, m.id);
-                    const nextLevels = resolveSupportedThinkingLevels(m);
-                    const clamped = clampThinkingLevelForModel(m, thinkingLevel);
-                    if (clamped !== thinkingLevel && (nextLevels.length > 1 || clamped === "off")) {
-                      await setThinkingLevel(clamped);
-                    }
-                    onClose();
-                  }}
-                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] transition-colors ${
-                    selected
-                      ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <ProviderIcon
-                      providerId={m.provider}
-                      modelId={m.id}
-                      modelName={m.name}
-                      api={m.api}
-                      size="sm"
-                      showBadgeFrame
-                    />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate font-medium text-[var(--text-primary)]">
-                          {m.name || m.id}
-                        </span>
-                        {isDefault && (
-                          <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--accent-primary)]">
-                            {t("ccs.composer.defaultTag")}
+                <div key={key} className="group/model flex items-center gap-1">
+                  <button
+                    data-model-choice={key}
+                    aria-pressed={selected}
+                    title={key}
+                    onKeyDown={e => {
+                      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const choices = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>("[data-model-choice]") ?? []);
+                      const n = choices.indexOf(e.currentTarget) + (e.key === "ArrowDown" ? 1 : -1);
+                      if (n < 0) (searchInput.current ?? choices[choices.length - 1])?.focus();
+                      else choices[n % choices.length]?.focus();
+                    }}
+                    type="button"
+                    onClick={() => void choose(m)}
+                    disabled={switching}
+                    className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] transition-colors ${
+                      selected
+                        ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <ProviderIcon
+                        providerId={m.provider}
+                        modelId={m.id}
+                        modelName={m.name}
+                        api={m.api}
+                        size="sm"
+                        showBadgeFrame
+                      />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            {modelDisplayName(m)}
                           </span>
-                        )}
-                      </div>
-                      <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
-                        {m.provider}
-                        {m.contextWindow ? ` · ${Math.round(m.contextWindow / 1000)}k` : ""}
+                          {isDefault && (
+                            <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--accent-primary)]">
+                              {t("ccs.composer.defaultTag")}
+                            </span>
+                          )}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                          {m.provider}{m.name && m.name !== m.id ? "/" + m.id : ""}
+                          {m.contextWindow ? ` · ${Math.round(m.contextWindow / 1000)}k` : ""}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  {selected && (
-                    <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                  )}
-                </button>
+                    {selected && (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                    )}
+                  </button>
+                  <button
+                    type="button" data-model-pin={key} aria-pressed={pinned}
+                    aria-label={pinAction + " " + modelDisplayName(m)} title={pinAction}
+                    onClick={() => togglePin(key)}
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
+                  >
+                    <Star className={pinned ? "h-3.5 w-3.5 fill-current text-[var(--accent-primary)]" : "h-3.5 w-3.5 opacity-60 group-hover/model:opacity-100"} />
+                  </button>
+                </div>
               );
             })
           )}
@@ -412,7 +491,7 @@ export const ComposerModelButton: React.FC<{
   const activeModelObj = models.find(
     (m) => activeModel && m.provider === activeModel.provider && m.id === activeModel.id
   );
-  const modelShortName = activeModelObj?.name || activeModel?.id || t("ccs.composer.defaultModel");
+  const modelShortName = activeModelObj ? modelDisplayName(activeModelObj) : activeModel?.id || t("ccs.composer.defaultModel");
   const providerName = activeModelObj?.provider || activeModel?.provider || "";
   const modelLabel =
     providerName && !modelShortName.toLowerCase().includes(providerName.toLowerCase())
@@ -428,6 +507,7 @@ export const ComposerModelButton: React.FC<{
     <button
       type="button"
       data-testid="composer-model-btn"
+      title={activeModel ? activeModel.provider + "/" + activeModel.id : modelShortName}
       onClick={onToggle}
       className="inline-flex h-6 max-w-[260px] items-center gap-1.5 rounded-md px-1.5 text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
     >

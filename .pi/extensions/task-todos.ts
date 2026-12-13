@@ -4,7 +4,8 @@ import { Type } from "typebox";
 import { WORKSPACE_EVENT_STATUS_KEY, encodeWorkspaceEvent } from "#protocol/workspace-events";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { isBeforeAgentStartUserRun } from "../../src/pi-event-utils.mjs";
-import { createTaskStore, formatTaskRecitation, summarizeTaskGraph } from "../../src/task-store.mjs";
+import { createTaskStore, formatTaskRecitation, projectTaskGraph, summarizeTaskGraph } from "../../src/task-store.mjs";
+import { acceptanceLines } from "../../src/task-acceptance.mjs";
 
 type TaskStatus = "pending" | "in_progress" | "completed" | "blocked" | "cancelled";
 
@@ -15,6 +16,7 @@ interface TaskItemRecord {
   owner?: string;
   blockedBy: string[];
   evidence?: string;
+  acceptance?: { result: { status: string } };
   updatedAt: string;
 }
 
@@ -50,6 +52,8 @@ interface TaskStoreInstance {
   sessionId: string;
   load(): TaskGraphRecord;
   getGraph(): TaskGraphRecord;
+  beginTest(event: unknown): unknown;
+  finishTest(event?: unknown, ticket?: unknown): TaskMutationResult | undefined;
   writeTodos(input: Record<string, unknown>): TaskMutationResult;
   updateTask(input: Record<string, unknown>): TaskMutationResult;
   listTasks(input?: Record<string, unknown>): {
@@ -74,9 +78,62 @@ const TaskStatusSchema = Type.Union([
   Type.Literal("cancelled")
 ]);
 
+const AcceptanceFields = {
+  criteria: Type.Optional(Type.String({ maxLength: 320, description: "Observable requirement." })),
+  files: Type.Optional(Type.Array(Type.String({ maxLength: 320 }), { maxItems: 24, description: "Required project-relative files." })),
+  verify: Type.Optional(Type.String({ maxLength: 512, description: "Single test command run after registering." })),
+  cwd: Type.Optional(Type.String({ maxLength: 240, description: "Relative subdir for verify." })),
+  ruledOut: Type.Optional(Type.Array(Type.String({ maxLength: 160 }), { maxItems: 12, description: "Rejected hypotheses (appended; [] clears)." })),
+  blocker: Type.Optional(Type.String({ maxLength: 240, description: "Obstacle, or empty to clear." }))
+};
+
 function sanitizeSessionId(raw: unknown): string {
   const cleaned = String(raw ?? "default").trim().replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
   return cleaned || "default";
+}
+
+/**
+ * 增量紧凑摘要（专用于 todo_write / task_update 返回值）：
+ * 仅展示进度计数、本次变更项与当前活跃项（最多 6 条），避免每次更新倾倒全部历史完成项形成 Token 黑洞。
+ */
+function formatCompactMutationSummary(
+  graph: TaskGraphRecord,
+  focusIds: string[] = []
+): string {
+  const { counts, readyItems } = summarizeTaskGraph(graph) as { counts: TaskCounts; readyItems: TaskItemRecord[] };
+  const header = [
+    `Tasks (${counts.completed}/${counts.total} completed · ${counts.in_progress} in_progress · ${counts.ready} ready · rev ${graph.revision})`,
+    graph.focus ? `Focus: ${graph.focus}` : ""
+  ].filter(Boolean);
+
+  const selected: TaskItemRecord[] = [];
+  const seen = new Set<string>();
+  const push = (item: TaskItemRecord | undefined) => {
+    if (!item || seen.has(item.id)) return;
+    seen.add(item.id);
+    selected.push(item);
+  };
+  for (const id of focusIds) push(graph.items.find((it) => it.id === id));
+  for (const it of graph.items) if (it.status === "in_progress") push(it);
+  for (const it of readyItems.slice(0, 3)) push(it);
+  for (const it of graph.items) {
+    if (selected.length >= 6) break;
+    if (it.status !== "completed" && it.status !== "cancelled") push(it);
+  }
+  if (selected.length === 0) return `${header.join("\n")}\n(all tasks settled)`;
+  const lines = selected.map((item) => {
+    const owner = item.owner && item.owner !== "main" ? ` @${item.owner}` : "";
+    const deps = item.blockedBy?.length ? ` [blockedBy: ${item.blockedBy.join(", ")}]` : "";
+    const accSt = item.acceptance?.result?.status ? ` [verify=${item.acceptance.result.status}]` : "";
+    return `- [${item.status}] ${item.id}: ${item.title}${owner}${deps}${accSt}`;
+  });
+  const remainingUnfinished = graph.items.filter(
+    (it) => it.status !== "completed" && it.status !== "cancelled" && !seen.has(it.id)
+  ).length;
+  if (remainingUnfinished > 0) {
+    lines.push(`... (+${remainingUnfinished} more active; call task_list for full view)`);
+  }
+  return `${header.join("\n")}\n${lines.join("\n")}`;
 }
 
 function formatGraphOverview(graph: TaskGraphRecord, items: TaskItemRecord[] = graph.items): string {
@@ -91,7 +148,7 @@ function formatGraphOverview(graph: TaskGraphRecord, items: TaskItemRecord[] = g
     const owner = item.owner && item.owner !== "main" ? ` @${item.owner}` : "";
     const deps = item.blockedBy?.length ? ` [blockedBy: ${item.blockedBy.join(", ")}]` : "";
     const ev = item.evidence ? ` — ${item.evidence}` : "";
-    return `- [${item.status}] ${item.id}: ${item.title}${owner}${deps}${ev}`;
+    return [`- [${item.status}] ${item.id}: ${item.title}${owner}${deps}${ev}`, ...acceptanceLines(item.acceptance)].join("\n  ");
   });
   return `${header.join("\n")}\n${lines.join("\n")}`;
 }
@@ -110,6 +167,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   let activeStoreKey = "";
   let pendingRecitation = false;
   let remindedThisRun = false;
+  const tests = new Map<string,unknown>();
 
   function ensureStore(ctx?: Pick<ExtensionContext, "cwd" | "sessionManager">): TaskStoreInstance {
     const cwd = ctx?.cwd ? path.resolve(ctx.cwd) : services.paths.workspace;
@@ -117,6 +175,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     const sessionId = sanitizeSessionId(ctx?.sessionManager?.getSessionId?.() ?? "default");
     const nextKey = `${cwd}::${sessionId}`;
     if (!store || activeStoreKey !== nextKey) {
+      tests.clear();
       store = createTaskStore({ projectRoot: cwd, sessionId }) as unknown as TaskStoreInstance;
       activeStoreKey = nextKey;
     }
@@ -136,7 +195,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   }
 
   function broadcastSnapshot(ctx: ExtensionContext | undefined, graph: TaskGraphRecord): void {
-    const encoded = encodeWorkspaceEvent({ kind: "todo.snapshot", graph });
+    const encoded = encodeWorkspaceEvent({ kind: "todo.snapshot", graph:projectTaskGraph(graph) });
     if (services.config.runtime?.services?.status !== false && ctx?.ui?.setStatus) {
       ctx.ui.setStatus(WORKSPACE_EVENT_STATUS_KEY, encoded);
     }
@@ -156,6 +215,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   }
 
   pi.on("session_start", async (event, ctx) => {
+    tests.clear();
     remindedThisRun = false;
     const current = ensureStore(ctx);
     const branchSnap = latestBranchSnapshot(ctx);
@@ -184,6 +244,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   });
 
   pi.on("session_tree", async (_event, ctx) => {
+    tests.clear();
     remindedThisRun = false;
     const current = ensureStore(ctx);
     const branchSnap = latestBranchSnapshot(ctx);
@@ -197,6 +258,48 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     });
   });
 
+  pi.on("tool_call", (event,ctx) => {
+    if (event.toolName !== "bash" && event.toolName !== "powershell") return;
+    const ticket = ensureStore(ctx).beginTest(event);
+    if (!ticket) return;
+    if (tests.size >= 64) tests.delete(tests.keys().next().value!);
+    tests.set(event.toolCallId,ticket);
+  });
+
+  function refreshChecks(ctx: ExtensionContext, event?: { toolCallId: string }) {
+    const current = ensureStore(ctx);
+    const ticket = event ? tests.get(event.toolCallId) : undefined;
+    if (event) tests.delete(event.toolCallId);
+    const changed = current.finishTest(event, ticket);
+    if (!changed) return;
+    // 不再每次验收刷新都武装 pendingRecitation（防止常规回合重复复诵膨胀上下文），仅落盘并广播给 UI
+    commitGraphSideEffects(ctx, changed.graph, "task_acceptance_updated");
+  }
+
+  pi.on("tool_result", (event, ctx) => {
+    if (["bash", "powershell", "write", "edit", "multi_edit", "apply_patch", "ast_rename", "checkpoint_undo"].includes(event.toolName)) {
+      refreshChecks(ctx, event);
+    }
+  });
+
+  pi.on("session_before_compact", (event, ctx) => {
+    // 无论任务是否附带 acceptance，长任务压缩前一律把未完成任务注入摘要源
+    const graph = ensureStore(ctx).getGraph();
+    const content = formatTaskRecitation(graph);
+    if (content) {
+      event.preparation.messagesToSummarize = [
+        ...event.preparation.messagesToSummarize,
+        {
+          role: "custom",
+          customType: RECITATION_CUSTOM_TYPE,
+          content,
+          display: false,
+          timestamp: Date.now()
+        }
+      ];
+    }
+  });
+
   pi.on("session_compact", async (_event, ctx) => {
     const graph = ensureStore(ctx).getGraph();
     pendingRecitation = Boolean(formatTaskRecitation(graph));
@@ -208,7 +311,36 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     });
   });
 
+  // 支持 mid-turn 自动压缩后立刻通过 context 钩子复诵任务图，无需等待下次用户输入
+  pi.on("context", (event, ctx) => {
+    if (!pendingRecitation) return;
+    const graph = ensureStore(ctx).getGraph();
+    const recitation = formatTaskRecitation(graph);
+    pendingRecitation = false;
+    if (!recitation) return;
+    services.trace.record(ctx, "task_recitation_injected", {
+      source: "context",
+      sessionId: graph.sessionId,
+      revision: graph.revision,
+      itemCount: graph.items.length
+    });
+    return {
+      messages: [
+        ...event.messages,
+        {
+          role: "custom" as const,
+          customType: RECITATION_CUSTOM_TYPE,
+          display: false,
+          timestamp: Date.now(),
+          content: recitation,
+          details: { sessionId: graph.sessionId, revision: graph.revision }
+        }
+      ]
+    };
+  });
+
   pi.on("before_agent_start", async (event, ctx) => {
+    refreshChecks(ctx);
     if (isBeforeAgentStartUserRun(event)) remindedThisRun = false;
     if (!pendingRecitation) return;
     pendingRecitation = false;
@@ -234,17 +366,20 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_before_settle", async (event, ctx) => {
+    if (event.outcome === "aborted") pendingRecitation = true;
     if (event.outcome !== "completed" || remindedThisRun) return;
+    refreshChecks(ctx);
     const graph = ensureStore(ctx).getGraph();
     const inProgress = graph.items.filter((item) => item.status === "in_progress");
     if (inProgress.length === 0) return;
 
     remindedThisRun = true;
-    const listText = inProgress.map((item) => `- ${item.id}: ${item.title}`).join("\n");
+    const listText = inProgress.map((item) => [`- ${item.id}: ${item.title}`,...acceptanceLines(item.acceptance)].join("\n  ")).join("\n");
     const reminderContent = [
       "<equaxis_todo_reminder>",
       "You still have task(s) marked `in_progress`:",
       listText,
+      ...(inProgress.some(item=>item.acceptance) ? ["Tracked items require a current passing test. Do not claim completion based only on a note."] : []),
       "If finished, call `task_update` with `status: \"completed\"` and brief `evidence`; if waiting on input or blocked, update status or note the pause clearly.",
       "</equaxis_todo_reminder>"
     ].join("\n");
@@ -269,6 +404,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", () => {
+    tests.clear();
     store = null;
     activeStoreKey = "";
     pendingRecitation = false;
@@ -279,38 +415,42 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     name: "todo_write",
     label: "Todo Write",
     description:
-      "Create or merge a concise 3-12 item task checklist (with optional owner and blockedBy dependency IDs). Skip for 1-2 step Q&A or trivial edits; invoke in parallel with business tools when tracking multi-step work.",
+      "Create or merge a 3-12 item task checklist (with optional owner and blockedBy).",
     promptSnippet: "Create or merge structured task checklist",
     promptGuidelines: [
-      "Skip todo_write for trivial 1-2 step work; for complex multi-step work, maintain 3-12 concise milestones (at most one in_progress per owner) in parallel with other tools."
+      "Skip todo_write for trivial 1-2 step work. For complex work split requirements into 3-12 milestones (at most one in_progress per owner). For testable changes give each item criteria, files and verify before running its tests. Use task_list to inspect evidence after edits."
     ],
     executionMode: "sequential",
     annotations: { readOnlyHint: false, idempotentHint: true },
     parameters: Type.Object({
-      objective: Type.Optional(Type.String({ description: "Overall task objective (optional)." })),
-      focus: Type.Optional(Type.String({ description: "Current active step summary (optional)." })),
+      objective: Type.Optional(Type.String({ description: "Overall objective." })),
+      focus: Type.Optional(Type.String({ description: "Active step summary." })),
       mode: Type.Optional(
         Type.Union([Type.Literal("merge"), Type.Literal("replace")], {
-          description: "merge (default, upsert by id) or replace (replace full checklist)."
+          description: "merge (default) or replace."
         })
       ),
       items: Type.Array(
         Type.Object({
-          id: Type.Optional(Type.String({ description: "Stable task ID (auto-assigned if omitted)." })),
-          title: Type.String({ description: "Concise imperative task title." }),
+          ...AcceptanceFields,
+          id: Type.Optional(Type.String({ description: "Task ID." })),
+          title: Type.String({ description: "Task title." }),
           status: Type.Optional(TaskStatusSchema),
-          owner: Type.Optional(Type.String({ description: "Task owner (default 'main')." })),
-          blockedBy: Type.Optional(Type.Array(Type.String(), { description: "Prerequisite task IDs." })),
-          evidence: Type.Optional(Type.String({ description: "Completion evidence summary." }))
+          owner: Type.Optional(Type.String({ description: "Owner." })),
+          blockedBy: Type.Optional(Type.Array(Type.String(), { description: "Prerequisite IDs." })),
+          evidence: Type.Optional(Type.String({ description: "Evidence." }))
         }),
-        { description: "Checklist items (aim for 3-12 milestone steps)." }
+        { description: "Checklist items." }
       )
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<{ graph: TaskGraphRecord; unlockedIds: string[]; warning?: string }>> {
       const result = ensureStore(ctx).writeTodos(params as Record<string, unknown>);
       commitGraphSideEffects(ctx, result.graph, "todo_write", { unlockedIds: result.unlockedIds, warningCount: result.warnings.length });
       const warning = result.warnings[0];
-      const parts = [formatGraphOverview(result.graph)];
+      const touchedIds = Array.isArray(params.items)
+        ? params.items.map((it) => (typeof it?.id === "string" ? it.id : "")).filter(Boolean)
+        : [];
+      const parts = [formatCompactMutationSummary(result.graph, [...touchedIds, ...result.unlockedIds])];
       if (result.unlockedIds.length > 0) parts.push(`Unlocked: ${result.unlockedIds.join(", ")}`);
       if (warning) parts.push(`Warning: ${warning}`);
       return {
@@ -324,19 +464,20 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     name: "task_update",
     label: "Task Update",
     description:
-      "Atomically patch a task by ID (status, title, owner, blockedBy, evidence, focus). Completing a blocker automatically unlocks blocked dependents to pending. Invoke in parallel with file/bash tools to save turns.",
+      "Patch a task by ID. Tracked items require passing verify before completion.",
     promptSnippet: "Incrementally update task status or evidence",
     executionMode: "sequential",
     annotations: { readOnlyHint: false, idempotentHint: true },
     parameters: Type.Object({
-      id: Type.String({ description: "Target task ID to update." }),
+      ...AcceptanceFields,
+      id: Type.String({ description: "Task ID." }),
       status: Type.Optional(TaskStatusSchema),
-      title: Type.Optional(Type.String({ description: "Updated title." })),
-      owner: Type.Optional(Type.String({ description: "Updated owner." })),
-      blockedBy: Type.Optional(Type.Array(Type.String(), { description: "Updated prerequisite IDs." })),
-      evidence: Type.Optional(Type.String({ description: "Verification evidence upon completion." })),
-      focus: Type.Optional(Type.String({ description: "Updated current focus label." })),
-      objective: Type.Optional(Type.String({ description: "Updated objective." }))
+      title: Type.Optional(Type.String({ description: "Title." })),
+      owner: Type.Optional(Type.String({ description: "Owner." })),
+      blockedBy: Type.Optional(Type.Array(Type.String(), { description: "Prerequisite IDs." })),
+      evidence: Type.Optional(Type.String({ description: "Evidence." })),
+      focus: Type.Optional(Type.String({ description: "Focus." })),
+      objective: Type.Optional(Type.String({ description: "Objective." }))
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<{ graph: TaskGraphRecord; task: TaskItemRecord | null; unlockedIds: string[] }>> {
       const result = ensureStore(ctx).updateTask(params as Record<string, unknown>);
@@ -349,7 +490,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
         `Updated ${result.task?.id ?? params.id} -> ${result.task?.status ?? "ok"}`,
         ...(result.unlockedIds.length > 0 ? [`Unlocked dependents: ${result.unlockedIds.join(", ")}`] : []),
         "",
-        formatGraphOverview(result.graph)
+        formatCompactMutationSummary(result.graph, [params.id, ...result.unlockedIds])
       ];
       return {
         content: [{ type: "text", text: lines.join("\n") }],
@@ -361,15 +502,14 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "task_list",
     label: "Task List",
-    description:
-      "Read-only query of the current session Task Graph with optional status, owner, or readyOnly filter (pending tasks whose blockedBy prerequisites are all completed).",
+    description: "Inspect the session task graph with optional filters.",
     promptSnippet: "Inspect current task graph and ready tasks",
     executionMode: "parallel",
     annotations: { readOnlyHint: true, idempotentHint: true },
     parameters: Type.Object({
       status: Type.Optional(TaskStatusSchema),
-      owner: Type.Optional(Type.String({ description: "Filter by owner name." })),
-      readyOnly: Type.Optional(Type.Boolean({ description: "Only return pending tasks with all prerequisites completed." }))
+      owner: Type.Optional(Type.String({ description: "Owner filter." })),
+      readyOnly: Type.Optional(Type.Boolean({ description: "Only unblocked pending tasks." }))
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<{ graph: TaskGraphRecord; items: TaskItemRecord[]; counts: TaskCounts }>> {
       const res = ensureStore(ctx).listTasks(params as Record<string, unknown>);
@@ -602,13 +742,16 @@ function createTasksOverlayViewer({
         });
 
         const cur = list[clampedIdx];
-        if (cur && (cur.evidence || cur.blockedBy?.length)) {
+        if (cur && (cur.acceptance || cur.evidence || cur.blockedBy?.length)) {
           bodyLines.push(overlay.fitOverlayWidth(t.fg("borderMuted", "─".repeat(innerWidth)), innerWidth));
           if (cur.blockedBy?.length) {
             bodyLines.push(overlay.fitOverlayWidth(t.fg("warning", `依赖前置: ${cur.blockedBy.join(", ")}`), innerWidth));
           }
+          for (const line of acceptanceLines(cur.acceptance)) {
+            bodyLines.push(overlay.fitOverlayWidth(view.truncateAnsiWidth(line,innerWidth),innerWidth));
+          }
           if (cur.evidence) {
-            bodyLines.push(overlay.fitOverlayWidth(view.truncateAnsiWidth(`${t.fg("success", "完成证据:")} ${cur.evidence}`, innerWidth), innerWidth));
+            bodyLines.push(overlay.fitOverlayWidth(view.truncateAnsiWidth(`${t.fg("muted", "备注")} ${cur.evidence}`, innerWidth), innerWidth));
           }
         }
       }

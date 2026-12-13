@@ -15,6 +15,7 @@
     "types": ["node", "vite/client"],
     "baseUrl": ".",
     "paths": {
+      "#protocol/*": ["../packages/protocol/*.mjs"],
       "@/*": ["src/renderer/*"],
       "@shared/*": ["src/shared/*"]
     }

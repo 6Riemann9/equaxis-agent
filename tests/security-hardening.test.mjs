@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { trustWorkspace } from "../src/workspace-trust.mjs";
+import { parseStructuredApprovalStatus } from "#protocol/approval-events";
 
 import {
   assertUrlAllowed,
@@ -460,6 +461,22 @@ test("registerChild, spawnTracked, and sweepRegisteredChildren enforce input che
 // 5. Desktop PermissionMode projection, StaleEditGuard ordering, sandbox escalation & telemetry metadata
 // ---------------------------------------------------------------------------
 
+function captureApprovalIds() {
+  const ids = new Map();
+  return {
+    setStatus(key, value) {
+      const event = parseStructuredApprovalStatus(key, value);
+      if (event?.kind === "approval.request") ids.set(event.toolCallId, event.approvalId);
+    },
+    assertTitle(titles, toolCallId) {
+      const approvalId = ids.get(toolCallId);
+      assert.ok(approvalId);
+      assert.notEqual(approvalId, toolCallId);
+      assert.ok(titles.some(title => title.startsWith(`[approval:${approvalId}]`)));
+    }
+  };
+}
+
 test("reliability-harness enforces EQUAXIS_DESKTOP_PERMISSION_MODE, delays StaleEditGuard until after policy, and preserves [approval:id]", async (t) => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-desktop-mode-ws-"));
   const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-desktop-ext-"));
@@ -530,6 +547,7 @@ test("reliability-harness enforces EQUAXIS_DESKTOP_PERMISSION_MODE, delays Stale
   assert.ok(toolCallHandler);
 
   const selectTitles = [];
+  const approvals = captureApprovalIds();
   const confirmTitles = [];
   const ctx = {
     cwd: ws,
@@ -537,7 +555,7 @@ test("reliability-harness enforces EQUAXIS_DESKTOP_PERMISSION_MODE, delays Stale
     sessionManager: { getSessionId: () => "sec-desktop-mode-sess", getBranch: () => [], getSessionFile: () => undefined },
     ui: {
       notify: () => {},
-      setStatus: () => {},
+      setStatus: approvals.setStatus,
       select: async (title) => {
         selectTitles.push(title);
         return "Deny this call";
@@ -573,14 +591,14 @@ test("reliability-harness enforces EQUAXIS_DESKTOP_PERMISSION_MODE, delays Stale
   );
   assert.equal(planLs, undefined);
 
-  // 2) default 模式要求写文件进审批队列且 UI 标题带 [approval:<toolCallId>]
+  // 2) UI 标题和结构化事件必须指向同一个独立审批请求。
   process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "default";
   const defaultWrite = await toolCallHandler(
     { toolCallId: "tc-def-123", toolName: "write", input: { path: "app.ts", content: "x" } },
     ctx
   );
   assert.equal(defaultWrite?.block, true);
-  assert.ok(selectTitles.some((t) => t.startsWith("[approval:tc-def-123]")));
+  approvals.assertTitle(selectTitles, "tc-def-123");
 
   // 3) acceptEdits + externalEditPolicy=auto + externalEditRoots 允许合法外部路径而不被 StaleEditGuard 抢跑误杀
   process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "acceptEdits";
@@ -797,13 +815,14 @@ test("evaluateConnectorPolicy and evaluateToolResultContractFromEvent enforce co
   assert.ok(toolCallHandler && toolResultHandler);
 
   const selectPrompts = [];
+  const approvals = captureApprovalIds();
   const ctx = {
     cwd: ws,
     hasUI: true,
     sessionManager: { getSessionId: () => "sec-connector-sess", getBranch: () => [], getSessionFile: () => undefined },
     ui: {
       notify: () => {},
-      setStatus: () => {},
+      setStatus: approvals.setStatus,
       select: async (title) => {
         selectPrompts.push(title);
         return "Deny this call";
@@ -834,7 +853,7 @@ test("evaluateConnectorPolicy and evaluateToolResultContractFromEvent enforce co
     ctx
   );
   assert.equal(askConn?.block, true);
-  assert.ok(selectPrompts.some((p) => p.includes("tc-conn-ask")));
+  approvals.assertTitle(selectPrompts, "tc-conn-ask");
 
   // allow 不得放宽 RISK.BLOCKED（例如写入受保护 .env）
   const envWrite = await toolCallHandler(

@@ -291,6 +291,7 @@ export function createSwarmClient({
       const message = diagParts.length > 0 ? `${baseMsg} [${diagParts.join(", ")}]` : baseMsg;
       const err = new Error(message);
       if (res.json?.code) err.code = res.json.code;
+      if (Array.isArray(res.json?.conflicts)) err.conflicts = res.json.conflicts;
       if (diag) err.diagnostic = diag;
       err.statusCode = res.status;
       throw err;
@@ -327,17 +328,19 @@ export function createSwarmClient({
     snapshot: () => service.snapshot(),
     ensure: () => service.ensure(),
     listSwarms: () => callHub("GET", `/swarms${buildQuery()}`),
+    statusWithOwnership: (swarmId = "default") => callHub("GET", "/swarms/status" + buildQuery({ swarmId })),
     overview: (swarmId = "default") =>
       callHub("GET", `/swarms/overview${buildQuery({ swarmId })}`),
     models: () => callHub("GET", `/swarms/models${buildQuery()}`),
-    add: (params) => callHub("POST", "/swarms/add", withRoot(params), 30_000),
+    add: (params) => callHub("POST", "/swarms/add", withRoot(params), 60_000),
     post: (params) => callHub("POST", "/swarms/post", withRoot(params), 15_000),
     readBoard: (params = {}) =>
       callHub("GET", `/swarms/board${buildQuery(params)}`),
     wait: (params = {}, opts = {}) => {
       const { signal: paramSignal, ...cleanParams } = params ?? {};
       const signal = opts?.signal ?? paramSignal;
-      const timeout = cleanParams.block ? Math.max(15_000, Number(cleanParams.timeoutMs ?? 60_000) + 5000) : 15_000;
+      const waitMs = Math.min(300_000, Math.max(100, Number(cleanParams.timeoutMs ?? 60_000)));
+      const timeout = cleanParams.block ? Math.max(15_000, waitMs + 5000) : 15_000;
       return callHub("POST", "/swarms/wait", withRoot(cleanParams), timeout, signal);
     },
     switchModel: (params) => callHub("POST", "/swarms/model", withRoot(params), 20_000),
@@ -346,7 +349,7 @@ export function createSwarmClient({
     worktreeDiff: (params) =>
       callHub("GET", `/swarms/worktree/diff${buildQuery(params)}`),
     worktreeMerge: (params) =>
-      callHub("POST", "/swarms/worktree/merge", withRoot(params), 20_000),
+      callHub("POST", "/swarms/worktree/merge", withRoot(params), 120_000),
     recordUsage: (params) => callHub("POST", "/swarms/usage", withRoot(params), 5_000),
     dispose: () => service.dispose()
   };

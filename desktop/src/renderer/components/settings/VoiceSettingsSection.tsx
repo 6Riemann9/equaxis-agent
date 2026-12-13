@@ -62,7 +62,7 @@ function buildInitialCustomMode(norm: DesktopVoiceSettings): VoiceCustomModeStat
 }
 
 /**
- * 系统设置页「语音听写与 STT 引擎」分段组件：
+ * 「语音」设置页的听写与 STT 引擎组件：
  * 按所选 STT 引擎动态提供语言、模型、服务商预设及本地 CLI 下拉选择，并按需展开自定义兜底输入框。
  */
 export const VoiceSettingsSection: React.FC = () => {
@@ -368,6 +368,7 @@ export const VoiceSettingsSection: React.FC = () => {
 
   return (
     <SettingSection
+      id="sys-voice"
       title={t("voiceTab.sectionTitle")}
       description={t("voiceTab.sectionDesc")}
     >

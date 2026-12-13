@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from "react";
 import type { DesktopAppAction, DesktopSessionInfo } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { normalizeProjectPathKey } from "../lib/layout-presets";
+import { hasVisibleBlockingOverlay } from "../lib/useFocusTrap";
 import { useDesktopStore } from "../store/useDesktopStore";
 
 export interface WindowLaunchParams {
@@ -17,6 +18,7 @@ export interface WindowBootstrapStoreApi {
   setSidebarOpen: (open: boolean) => void;
   setTopMode: (mode: "chat" | "code") => void;
   setCommandPaletteOpen: (open: boolean) => void;
+  requestQuickEntry: () => void;
   openSettingsAt: (tab?: string) => void;
   switchWorkspace: (nextCwd: string) => Promise<void>;
   refreshSessions: () => Promise<unknown>;
@@ -107,6 +109,14 @@ export async function handleWindowAppAction(
   clientApi?: WindowScopeClientApi
 ): Promise<void> {
   const state = getState();
+  if (action.type === "quick_entry") {
+    if (typeof document !== "undefined" && (
+      document.querySelector('[data-shortcut-recorder="true"]') ||
+      hasVisibleBlockingOverlay(document, '[role="dialog"]:not([data-shortcuts-settings])')
+    )) return;
+    state.requestQuickEntry();
+    return;
+  }
   if (action.type === "new_session") {
     state.setSidebarView("sessions");
     await state.createSession();

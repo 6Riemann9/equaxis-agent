@@ -275,6 +275,7 @@ test("VoiceTtsSettingsSection、AssistantMessageActionBar 与 ComposerTtsButton 
 
   const sectionHtml = renderToStaticMarkup(React.createElement(VoiceTtsSettingsSection));
   assert.ok(sectionHtml.includes('data-testid="tts-endpoint-input"'));
+  assert.ok(sectionHtml.includes('placeholder="http://127.0.0.1:8881"'));
   assert.ok(sectionHtml.includes('data-testid="tts-refresh-voices-btn"'));
   assert.ok(sectionHtml.includes('data-testid="tts-voice-select"'));
   assert.ok(sectionHtml.includes('data-testid="tts-temperature-slider"'));

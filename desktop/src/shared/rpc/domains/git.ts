@@ -155,6 +155,10 @@ export interface ShadowCheckpointRestoreResult {
   dryRun: boolean;
   restoredFiles: string[];
   deletedFiles: string[];
+  /** 兼容模式保留的文件，已被修改或无法验证来源。 */
+  retainedFiles?: string[];
+  /** 预览与执行之间校验文件清单及内容。 */
+  previewHash?: string;
   restoredCount: number;
   deletedCount: number;
   skippedLargeFiles: number;
@@ -195,6 +199,7 @@ export interface CheckpointRpcSchema {
       cwd: string;
       id: string;
       dryRun?: boolean;
+      previewHash?: string;
       shadowDir?: string;
       maxFileBytes?: number;
     };

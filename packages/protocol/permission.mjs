@@ -133,7 +133,7 @@ export const ISOLATED_SANDBOX_BACKENDS = Object.freeze([
 ]);
 
 export const PLAN_READ_ONLY_TOOLS = new Set([
-  "read", "grep", "find", "ls", "ast_inspect", "tool_search", "tool_schedule",
+  "read", "grep", "find", "ls", "checkpoint_diff", "ast_inspect", "tool_search", "tool_schedule",
   "settings_panel", "web_search", "advisor_consult", "web_crawl", "search", "crawl", "scrape",
   "code_graph_query", "wiki_search", "wiki_graph", "goal_status",
   "todo_write", "task_update", "task_list", "lsp_query", "read_board", "swarm_wait",
@@ -745,6 +745,11 @@ export function evaluateDesktopPermissionMode({
     };
   }
 
+  if (name === "schedule_manage" && safeInput.action !== "list") {
+    const deny = mode === "plan" || mode === "dontAsk" || safeClass.risk === RISK.BLOCKED;
+    return { allowed: false, decision: deny ? "deny" : "ask", mode,
+      risk: deny ? RISK.BLOCKED : RISK.HIGH, reason: "Every schedule change requires individual approval", sandboxed: isSandboxed };
+  }
   // Zen 全放行模式：无视所有风险检查、受保护路径、明文密钥拦截与沙箱约束直接放行
   if (isUnrestrictedPermissionMode(mode)) {
     return {
@@ -841,7 +846,7 @@ export function evaluateDesktopPermissionMode({
     const isInMemoryLsp = (name === "lsp_probe" || name === "dap_probe") && safeInput.mode !== "process";
     const isReadOnlySwarm = name === "swarm" && (safeInput.action === "status" || safeInput.action === "models" || safeInput.action === "diff");
 
-    if (PLAN_READ_ONLY_TOOLS.has(name) || isReadOnlyAstRename || isReadOnlyMemory || isInMemoryLsp || isReadOnlySwarm) {
+    if ((name === "schedule_manage" && safeInput.action === "list") || PLAN_READ_ONLY_TOOLS.has(name) || isReadOnlyAstRename || isReadOnlyMemory || isInMemoryLsp || isReadOnlySwarm) {
       return {
         allowed: true,
         decision: "allow",

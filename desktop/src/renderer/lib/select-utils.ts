@@ -2,6 +2,7 @@ export interface SelectOptionItem<T extends string = string> {
   value: T;
   label: string;
   description?: string;
+  keywords?: string;
   disabled?: boolean;
 }
 
@@ -79,16 +80,12 @@ export function filterSelectSections<T extends string>(
   }
 
   const filtered: NormalizedSelectSection<T>[] = [];
+  const words = q.split(/\s+/);
   for (const sec of sections) {
-    const groupHit = Boolean(sec.groupLabel && sec.groupLabel.toLowerCase().includes(q));
-    const matchedOptions = groupHit
-      ? [...sec.options]
-      : sec.options.filter(
-          (opt) =>
-            opt.label.toLowerCase().includes(q) ||
-            opt.value.toLowerCase().includes(q) ||
-            Boolean(opt.description && opt.description.toLowerCase().includes(q))
-        );
+    const matchedOptions = sec.options.filter((opt) => {
+      const haystack = [sec.groupLabel, opt.label, opt.value, opt.description, opt.keywords].join(" ").toLowerCase();
+      return words.every((word) => haystack.includes(word));
+    });
     if (matchedOptions.length > 0) {
       filtered.push({
         groupLabel: sec.groupLabel,
@@ -112,6 +109,22 @@ export function flattenSelectSections<T extends string>(
     }
   }
   return flat;
+}
+
+/** Track focus by value, since an asynchronously loaded group can move a row. */
+export function resolveSelectActiveIndex<T extends string>(
+  items: readonly SelectOptionItem<T>[],
+  activeValue: T | null,
+  query: string
+): number {
+  const active = items.findIndex((item) => !item.disabled && item.value === activeValue);
+  if (active >= 0) return active;
+  const exact = query.trim().toLowerCase();
+  if (exact) {
+    const match = items.findIndex((item) => !item.disabled && item.label.toLowerCase() === exact);
+    if (match >= 0) return match;
+  }
+  return items.findIndex((item) => !item.disabled);
 }
 
 /**
@@ -148,18 +161,22 @@ export function computeDropdownPlacement(
   viewport: ViewportLike,
   preferredMaxHeight = 296,
   gap = 6,
-  edgePadding = 10
+  edgePadding = 10,
+  preferredWidth?: number
 ): DropdownPlacementResult {
   const spaceBelow = Math.max(0, viewport.height - triggerRect.bottom - gap - edgePadding);
   const spaceAbove = Math.max(0, triggerRect.top - gap - edgePadding);
-  const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
+  const openUp = spaceBelow < (preferredWidth ? preferredMaxHeight : 180) && spaceAbove > spaceBelow;
   const availableSpace = openUp ? spaceAbove : spaceBelow;
   const maxHeight = Math.max(120, Math.min(preferredMaxHeight, availableSpace));
-  const minWidth = Math.max(140, Math.round(triggerRect.width));
+  const minWidth = preferredWidth
+    ? Math.min(preferredWidth, viewport.width - 2 * edgePadding)
+    : Math.max(140, Math.round(triggerRect.width));
   const maxWidth = Math.max(minWidth, Math.min(420, viewport.width - edgePadding * 2));
   const left = Math.max(
     edgePadding,
-    Math.min(triggerRect.left, Math.max(edgePadding, viewport.width - minWidth - edgePadding))
+    Math.min(preferredWidth ? triggerRect.right - minWidth : triggerRect.left,
+      Math.max(edgePadding, viewport.width - minWidth - edgePadding))
   );
   const top = openUp
     ? Math.max(edgePadding, triggerRect.top - gap)

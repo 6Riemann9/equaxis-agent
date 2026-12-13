@@ -237,23 +237,31 @@ export function applyMultiEdit({
   const resolvedCwd = path.resolve(cwd);
   const groups = normalizeFileGroups({ files, path: singlePath, edits: singleEdits }, resolvedCwd);
   const plans = [];
+  const validationErrors = [];
 
   for (const group of groups) {
     if (!fs.existsSync(group.absPath) || !fs.statSync(group.absPath).isFile()) {
-      fail("FILE_NOT_FOUND", `[${group.relPath}] File does not exist or is not a regular file`, { path: group.relPath });
+      validationErrors.push(new MultiEditError("FILE_NOT_FOUND", `[${group.relPath}] File does not exist or is not a regular file`, { path: group.relPath }));
+      continue;
     }
     if (staleGuard) {
       const staleErr = staleGuard.validateBeforeEdit("edit", { path: group.absPath }, { cwd: resolvedCwd, allowedRoots });
-      if (staleErr) fail("STALE_EDIT", `[${group.relPath}] ${staleErr.message}`, { path: group.relPath, code: staleErr.code });
+      if (staleErr) {
+        validationErrors.push(new MultiEditError("STALE_EDIT", `[${group.relPath}] ${staleErr.message}`, { path: group.relPath, code: staleErr.code }));
+        continue;
+      }
     }
 
     const originalBuf = fs.readFileSync(group.absPath);
     const rawUtf8 = originalBuf.toString("utf8");
     const sha256Before = hashText(rawUtf8);
     if (group.expectedSha256 && sha256Before !== group.expectedSha256) {
-      fail("STALE_EDIT", `[${group.relPath}] File SHA-256 mismatch (expected ${group.expectedSha256}, actual ${sha256Before})`, {
-        path: group.relPath, expectedSha256: group.expectedSha256, actualSha256: sha256Before
-      });
+      validationErrors.push(
+        new MultiEditError("STALE_EDIT", `[${group.relPath}] File SHA-256 mismatch (expected ${group.expectedSha256}, actual ${sha256Before})`, {
+          path: group.relPath, expectedSha256: group.expectedSha256, actualSha256: sha256Before
+        })
+      );
+      continue;
     }
 
     const hasBom = rawUtf8.startsWith("\uFEFF");
@@ -261,12 +269,20 @@ export function applyMultiEdit({
     const originalEol = detectEol(body);
     const sourceText = normalizeCrlf ? normalizeNewlines(body) : body;
 
-    const spans = group.edits.map((edit) => {
-      const span = locateUniqueEditSpan(sourceText, edit.oldText, {
-        relPath: group.relPath, fileIndex: edit.fileIndex, editIndex: edit.editIndex, normalizeTrailingWhitespace, normalizeCrlf
-      });
-      return { ...edit, ...span, replacement: normalizeCrlf ? normalizeNewlines(edit.newText) : edit.newText };
-    });
+    const spans = [];
+    let fileFailed = false;
+    for (const edit of group.edits) {
+      try {
+        const span = locateUniqueEditSpan(sourceText, edit.oldText, {
+          relPath: group.relPath, fileIndex: edit.fileIndex, editIndex: edit.editIndex, normalizeTrailingWhitespace, normalizeCrlf
+        });
+        spans.push({ ...edit, ...span, replacement: normalizeCrlf ? normalizeNewlines(edit.newText) : edit.newText });
+      } catch (err) {
+        fileFailed = true;
+        validationErrors.push(err instanceof MultiEditError ? err : new MultiEditError("MULTI_EDIT_ERROR", String(err), { path: group.relPath }));
+      }
+    }
+    if (fileFailed) continue;
 
     // 同文件多处 edit 区间冲突检查：按 start 升序检查相邻片段是否重叠
     const sortedAsc = [...spans].sort((a, b) => (a.start - b.start) || (a.end - b.end));
@@ -274,11 +290,15 @@ export function applyMultiEdit({
       const prev = sortedAsc[i - 1];
       const curr = sortedAsc[i];
       if (curr.start < prev.end) {
-        fail("OVERLAPPING_EDITS", `[${group.relPath}] edits[${prev.editIndex}] (line ${prev.line}) overlaps edits[${curr.editIndex}] (line ${curr.line})`, {
-          path: group.relPath, firstEditIndex: prev.editIndex, secondEditIndex: curr.editIndex, firstLine: prev.line, secondLine: curr.line
-        });
+        fileFailed = true;
+        validationErrors.push(
+          new MultiEditError("OVERLAPPING_EDITS", `[${group.relPath}] edits[${prev.editIndex}] (line ${prev.line}) overlaps edits[${curr.editIndex}] (line ${curr.line})`, {
+            path: group.relPath, firstEditIndex: prev.editIndex, secondEditIndex: curr.editIndex, firstLine: prev.line, secondLine: curr.line
+          })
+        );
       }
     }
+    if (fileFailed) continue;
 
     let updatedBody = sourceText;
     for (let i = sortedAsc.length - 1; i >= 0; i -= 1) {
@@ -298,6 +318,24 @@ export function applyMultiEdit({
       sha256After: hashText(nextUtf8),
       changed: !originalBuf.equals(nextBuf)
     });
+  }
+
+  // 全量校验汇总：单错保留原码与消息，多错一次报告全部出错位置便于单轮修复
+  if (validationErrors.length === 1) {
+    throw validationErrors[0];
+  }
+  if (validationErrors.length > 1) {
+    const primary = validationErrors[0];
+    const summaryLines = validationErrors.map((e, idx) => `${idx + 1}. [${e.code}] ${e.message}`).join("\n");
+    throw new MultiEditError(
+      primary.code,
+      `${validationErrors.length} edit validation errors across batch (no files modified):\n${summaryLines}`,
+      {
+        ...primary.details,
+        failureCount: validationErrors.length,
+        failures: validationErrors.map((e) => ({ code: e.code, message: e.message, details: e.details }))
+      }
+    );
   }
 
   if (dryRun) return buildResultPayload(plans, true);

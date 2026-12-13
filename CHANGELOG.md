@@ -5,7 +5,8 @@ All notable changes to Equaxis are documented here. Format follows [Keep a Chang
 ## [1.5.0] - 2026-12-06 — 可用性稳定化：CLI 凭据与子命令治理、审批/权限硬化、Windows 进程/沙箱与更新可靠性
 
 ### CLI 凭据对齐、本地子命令与一键更新/初始化
-- **CLI 凭据与 `PI_CODING_AGENT_DIR` 统一（`scripts/equaxis.mjs`、`src/cli-subcommands.mjs`、`docs/PROVIDER.md`）**：未显式设定 `PI_CODING_AGENT_DIR` 时与 Equaxis Desktop 对齐使用默认用户代理目录（`<home>/.pi/agent`），已设定时一致透传；修复仅检查 4 个环境变量导致的 `"no provider key found"` 误报，改为优先按 `defaultMain?.provider` 调用 `hasCredentials`，并全面兼容 `/login` 写入的 `auth.json`、`PI_CODING_AGENT_DIR/auth.json`、项目 `.pi/auth.json`、`models.json` 及主流 Provider Key 环境变量。
+- **统一 CLI 与桌面端的用户目录**。默认使用 `~/.equaxis/agent`，从旧版 `~/.pi/agent` 自动迁移，保留源文件且不覆盖目标中已有的配置。显式指定的 `EQUAXIS_AGENT_DIR` 或 `PI_CODING_AGENT_DIR` 仍然生效。
+- **凭据检测与启动诊断**。按首选模型的服务商检查 `/login` 保存的 `auth.json`、`models.json` 和环境变量。请将密钥保存在用户目录，避免把项目 `.equaxis/auth.json` 提交到仓库。`--doctor` 将缺失凭据、不可用的可选协议适配器和扩展信任提示标记为 `WARN`，仅阻断性错误使检查失败。
 - **无 `--` 本地子命令与拼写防误发防护（`src/cli-subcommands.mjs`、`scripts/equaxis.mjs`）**：新增 `KNOWN_SUBCOMMANDS`、`levenshteinDistance`、`suggestSimilarSubcommand` 与 `inspectCliSubcommandArgv`，直接本地执行 `equaxis doctor [--json]`、`equaxis setup [--json]` 与 `equaxis diagnostics [--json]`；对拼写相近单 token（编辑距离 `<= 2`，如 `doctr`/`modle`/`setp`/`teleprot`/`diagnotics`）拦截并给出 `--prompt` / 多词提示（退出码 `2`），避免误发给模型。
 - **真实更新流与初始化闭环（`src/productization.mjs`、`scripts/setup.mjs`、`README.md`、`README.zh-CN.md`）**：`update:equaxis` 按是否为 Git 仓库分别执行 `git pull --ff-only` 或 `npm update`、再执行 `npm install` 及 Desktop 依赖同步 + `npm run desktop:build`，并在报告中返回 `beforeVersion`/`afterVersion`/`versionChanged`；`scripts/setup.mjs` 自动检测并补装缺失的 `desktop` 依赖（`react`/`esbuild`），使用 Windows `.cmd` 受控调用并在失败时仍打印完整 Doctor 报告；修正 README `--approve` 为仅对本次运行生效的准确说明。
 

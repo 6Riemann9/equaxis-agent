@@ -227,7 +227,7 @@ export const DeveloperTab: React.FC = () => {
       )}
 
       {/* Local MCP Servers */}
-      <section className="space-y-3">
+      <section id="dev-mcp" className="space-y-3">
         {mcpSavedNotice && (
           <div
             data-testid="developer-mcp-saved-notice"
@@ -481,7 +481,7 @@ export const DeveloperTab: React.FC = () => {
       </section>
 
       {/* Equaxis Runtime Profile & Diagnostics */}
-      <SettingSection title={t("dev.runtimeSection")}>
+      <SettingSection id="dev-profile" title={t("dev.runtimeSection")}>
         {extSavedNotice && (
           <div
             data-testid="developer-extensions-saved-notice"

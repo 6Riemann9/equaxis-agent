@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { importRepoModule } from "./paths.js";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -22,126 +23,13 @@ import {
   truncateUtf8ByBytes
 } from "./schedule-history.js";
 
-import {
-  parseCronExpression,
-  parseEveryIntervalMs,
-  type ParsedCron
-} from "../shared/schedule-validation.js";
-
-export { parseCronExpression, parseEveryIntervalMs };
-
+import { acquireFileLease } from "#protocol/file-lease";
+import { computeNextRunAt, isScheduleDue } from "#protocol/schedule-spec";
+export { computeNextRunAt, isScheduleDue, parseCronExpression, parseEveryIntervalMs } from "#protocol/schedule-spec";
+type ScheduleGuard = (task: ScheduledTaskItem, opts: {
+  home: string; now: Date; tokens?: number; costUsd?: number; dispatch?: DesktopScheduleRunnerOptions["notifyPause"];
+}) => Promise<{ limit?: number; pauseReason?: ScheduledTaskItem["pauseReason"]; enabled?: false; detail?: string }>;
 const execFileAsync = promisify(execFile);
-
-function cronMatchesDay(cron: ParsedCron, date: Date): boolean {
-  const month = date.getMonth() + 1;
-  if (!cron.months.has(month)) return false;
-
-  const domMatch = cron.daysOfMonth.has(date.getDate());
-  const dowMatch = cron.daysOfWeek.has(date.getDay());
-
-  if (cron.domWildcard && cron.dowWildcard) return true;
-  if (cron.domWildcard) return dowMatch;
-  if (cron.dowWildcard) return domMatch;
-  // 标准 Vixie Cron：日与周均受限时满足其一即可触发
-  return domMatch || dowMatch;
-}
-
-function cronMatchesDate(cron: ParsedCron, date: Date): boolean {
-  return (
-    cronMatchesDay(cron, date) &&
-    cron.hours.has(date.getHours()) &&
-    cron.minutes.has(date.getMinutes())
-  );
-}
-
-function isSameLocalMinute(left: Date, right: Date): boolean {
-  return (
-    left.getFullYear() === right.getFullYear() &&
-    left.getMonth() === right.getMonth() &&
-    left.getDate() === right.getDate() &&
-    left.getHours() === right.getHours() &&
-    left.getMinutes() === right.getMinutes()
-  );
-}
-
-/**
- * 判断定时任务在当前时刻是否到期（支持 5 段 Cron 与 `every <N>s|m|h`）。
- */
-export function isScheduleDue(
-  schedule: string,
-  now: Date = new Date(),
-  lastRunAt?: string
-): boolean {
-  const intervalMs = parseEveryIntervalMs(schedule);
-  if (intervalMs !== null) {
-    if (!lastRunAt) return true;
-    const lastMs = Date.parse(lastRunAt);
-    if (!Number.isFinite(lastMs)) return true;
-    return now.getTime() - lastMs >= intervalMs;
-  }
-
-  const cron = parseCronExpression(schedule);
-  if (!cron) return false;
-  if (!cronMatchesDate(cron, now)) return false;
-
-  if (lastRunAt) {
-    const lastMs = Date.parse(lastRunAt);
-    if (Number.isFinite(lastMs)) {
-      const lastDate = new Date(lastMs);
-      if (isSameLocalMinute(lastDate, now) || lastMs > now.getTime()) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-/**
- * 计算定时任务下一次预计触发时间的 ISO 字符串。
- */
-export function computeNextRunAt(
-  schedule: string,
-  now: Date = new Date(),
-  lastRunAt?: string
-): string | null {
-  const intervalMs = parseEveryIntervalMs(schedule);
-  if (intervalMs !== null) {
-    const baseMs =
-      lastRunAt && Number.isFinite(Date.parse(lastRunAt))
-        ? Math.max(now.getTime(), Date.parse(lastRunAt) + intervalMs)
-        : now.getTime() + intervalMs;
-    return new Date(baseMs).toISOString();
-  }
-
-  const cron = parseCronExpression(schedule);
-  if (!cron) return null;
-
-  // 从下一整分钟开始向前搜索最多 4 年（覆盖闰年 2 月 29 日）
-  const cursor = new Date(now.getTime());
-  cursor.setSeconds(0, 0);
-  cursor.setMinutes(cursor.getMinutes() + 1);
-
-  const maxLimitMs = now.getTime() + 4 * 366 * 86_400_000;
-  while (cursor.getTime() <= maxLimitMs) {
-    if (!cronMatchesDay(cron, cursor)) {
-      cursor.setHours(0, 0, 0, 0);
-      cursor.setDate(cursor.getDate() + 1);
-      continue;
-    }
-    if (!cron.hours.has(cursor.getHours())) {
-      cursor.setMinutes(0, 0, 0);
-      cursor.setHours(cursor.getHours() + 1);
-      continue;
-    }
-    if (!cron.minutes.has(cursor.getMinutes())) {
-      cursor.setMinutes(cursor.getMinutes() + 1);
-      continue;
-    }
-    return cursor.toISOString();
-  }
-
-  return null;
-}
 
 export interface ScheduleExecutionContext {
   task: ScheduledTaskItem;
@@ -188,6 +76,7 @@ export interface DesktopScheduleRunnerOptions {
   captureWorktreePatch?: CaptureWorktreePatchHook;
   estimateRunCostUsd?: (context: ScheduleExecutionContext) => Promise<number | undefined> | number | undefined;
   executor: (context: ScheduleExecutionContext) => Promise<void | ScheduleExecutionResult>;
+  notifyPause?: (notice: {title:string;body:string}) => Promise<void>;
   onTaskUpdated?: (cwd: string, tasks: ScheduledTaskItem[]) => void;
   onRunRecorded?: (record: ScheduledTaskRunRecord) => void;
 }
@@ -355,6 +244,7 @@ export class DesktopScheduleRunner {
   private readonly captureWorktreePatch?: CaptureWorktreePatchHook;
   private readonly estimateRunCostUsd?: DesktopScheduleRunnerOptions["estimateRunCostUsd"];
   private readonly executor: DesktopScheduleRunnerOptions["executor"];
+  private readonly notifyPause: DesktopScheduleRunnerOptions["notifyPause"];
   private readonly onTaskUpdated?: DesktopScheduleRunnerOptions["onTaskUpdated"];
   private readonly onRunRecorded?: DesktopScheduleRunnerOptions["onRunRecorded"];
 
@@ -375,6 +265,7 @@ export class DesktopScheduleRunner {
     this.captureWorktreePatch = options.captureWorktreePatch;
     this.estimateRunCostUsd = options.estimateRunCostUsd;
     this.executor = options.executor;
+    this.notifyPause = options.notifyPause;
     this.onTaskUpdated = options.onTaskUpdated;
     this.onRunRecorded = options.onRunRecorded;
   }
@@ -443,12 +334,34 @@ export class DesktopScheduleRunner {
   }
 
   private async executeTask(task: ScheduledTaskItem, now: Date): Promise<ScheduledTaskItem> {
+    const opts = { home: path.dirname(this.schedulesFile), dispatch: this.notifyPause, now };
+    const guard = task.goalId || task.maxTotalBudgetUsd !== undefined
+      ? (await importRepoModule<{ scheduleGuard: ScheduleGuard }>(
+          "src/scheduled-tasks-store.mjs", this.services.getRepoRoot()
+        )).scheduleGuard
+      : undefined;
+    const before = await guard?.(task, opts);
+    if (before?.pauseReason) {
+      const tasks = await this.persistRunPatch(task.cwd, task.id, {
+        pauseReason: before.pauseReason, enabled: before.enabled,
+        lastError: before.detail || before.pauseReason
+      });
+      return tasks.find(row => row.id === task.id) ?? task;
+    }
     this.runningIds.add(task.id);
+    try {
+      return await this.executeGuarded(task, now, guard, before?.limit);
+    } finally {
+      this.runningIds.delete(task.id);
+    }
+  }
+
+  private async executeGuarded(task: ScheduledTaskItem, now: Date, guard?: ScheduleGuard, remaining?: number): Promise<ScheduledTaskItem> {
     const taskCwd = path.resolve(task.cwd);
     const startedWallMs = Date.now();
     const startedIso = now.toISOString();
     const initialNext = computeNextRunAt(task.schedule, now, task.lastRunAt) ?? undefined;
-    const budgetLimit =
+    const budgetLimit = remaining !== undefined && Number.isFinite(remaining) ? remaining :
       typeof task.maxBudgetUsd === "number" && Number.isFinite(task.maxBudgetUsd)
         ? Number(task.maxBudgetUsd.toFixed(6))
         : undefined;
@@ -456,7 +369,7 @@ export class DesktopScheduleRunner {
     const requireIsolated = Boolean(task.isolatedWorktree || enforceIsolated);
 
     await this.persistRunPatch(taskCwd, task.id, {
-      lastStatus: "running",
+      lastStatus: "running", lastRunAt: startedIso, pauseReason: null,
       lastError: null,
       nextRunAt: initialNext ?? null
     });
@@ -475,7 +388,7 @@ export class DesktopScheduleRunner {
     let runStatus: ScheduledTaskRunStatus = "ok";
     let runError: string | undefined;
 
-    try {
+    {
       try {
         // 1. 执行前单次预算上限门禁检查
         if (budgetLimit !== undefined && budgetLimit <= 0) {
@@ -529,7 +442,7 @@ export class DesktopScheduleRunner {
 
         // 3. 执行任务并提取可选度量与产物
         executorInvoked = true;
-        const execRes = await this.executor({ task, runCwd, now });
+        const execRes = await this.executor({ task: budgetLimit===undefined ? task : {...task,maxBudgetUsd:budgetLimit}, runCwd, now });
         if (execRes && typeof execRes === "object") {
           if (
             typeof execRes.costUsd === "number" &&
@@ -655,7 +568,11 @@ export class DesktopScheduleRunner {
         // 历史账本写入异常不阻断主状态回写
       }
 
+      const after = await guard?.(task, {
+        home: path.dirname(this.schedulesFile), dispatch: this.notifyPause, now, costUsd, tokens: (inputTokens ?? 0) + (outputTokens ?? 0)
+      }).catch(() => ({ pauseReason: "gate_open" as const, enabled: false as const }));
       latestTasks = await this.persistRunPatch(taskCwd, task.id, {
+        ...(after?.pauseReason ? { pauseReason: after.pauseReason, enabled: after.enabled } : {}),
         lastRunAt: startedIso,
         lastStatus: runStatus === "ok" ? "ok" : "error",
         lastError: runError ? runError.slice(0, 500) : null,
@@ -664,8 +581,6 @@ export class DesktopScheduleRunner {
         runCountDelta: 1,
         ...(worktreeBranch ? { lastWorktreeBranch: worktreeBranch } : {})
       });
-    } finally {
-      this.runningIds.delete(task.id);
     }
 
     const updated =
@@ -695,7 +610,16 @@ export class DesktopScheduleRunner {
    */
   async tick(now: Date = new Date()): Promise<ScheduledTaskItem[]> {
     if (this.stopped) return [];
+    const release = acquireFileLease(path.join(path.dirname(this.schedulesFile), "schedule-runner.lock"));
+    if (!release) return [];
+    try {
+      return await this.tickLocked(now);
+    } finally {
+      release();
+    }
+  }
 
+  private async tickLocked(now: Date): Promise<ScheduledTaskItem[]> {
     const workspaceSet = new Set<string>();
     for (const ws of this.getWorkspaces()) {
       if (ws && ws.trim()) {
@@ -753,6 +677,16 @@ export class DesktopScheduleRunner {
       throw new Error("定时任务 ID 不能为空");
     }
 
+    const release = acquireFileLease(path.join(path.dirname(this.schedulesFile), "schedule-runner.lock"));
+    if (!release) throw new Error("定时任务正在执行中，请勿重复触发");
+    try {
+      return await this.runNowLocked(resolvedCwd, trimmedId, now);
+    } finally {
+      release();
+    }
+  }
+
+  private async runNowLocked(resolvedCwd: string, trimmedId: string, now: Date) {
     const tasks = await listScheduledTasks({ cwd: resolvedCwd }, this.services, this.schedulesFile);
     const target = tasks.find((t) => t.id === trimmedId);
     if (!target) {
@@ -782,7 +716,7 @@ export class DesktopScheduleRunner {
       };
 
     return {
-      ok: finalTask.lastStatus !== "error",
+      ok: finalTask.lastStatus !== "error" && !finalTask.pauseReason,
       task: finalTask,
       tasks: latestTasks
     };

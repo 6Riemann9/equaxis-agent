@@ -95,20 +95,28 @@ const HUB_HTTP_ERROR_MESSAGES = {
   EBADREQUEST: "Invalid request parameters",
   ENOTFOUND: "Requested resource not found",
   EFORBIDDEN: "Forbidden request",
+  EFORBIDDENMODE: "Bypass permission mode is only permitted inside an isolated sandbox",
   ENOTSUP: "Managed session backend operation not supported",
   EDIRTYWORKTREE: "Swarm worktree has uncommitted changes",
   ESWARMSPAWN: "Swarm worker spawn failed",
   ESWARMWORKTREE: "Swarm worktree operation failed",
-  ERPCEXIT: "Swarm worker RPC process exited unexpectedly",
-  ETIMEOUT: "Swarm operation timed out",
+  ERPCREADY: "Agent RPC process failed readiness check",
+  ERPCEXIT: "Agent RPC process exited unexpectedly",
+  ETIMEOUT: "Operation timed out",
   EAUTHREQUIRED: "Model provider authentication required",
+  ERATELIMIT: "Model provider rate limit or quota exceeded",
+  ECONTEXTLENGTH: "Request exceeded the model context length limit",
+  EFSERROR: "Workspace filesystem access failed",
   EBUSY: "Managed session is busy processing another turn",
   EUPSTREAMUNREACHABLE: "Model provider endpoint is unreachable",
   EPROMPTFAILED: "Managed session prompt failed",
   EBACKENDSTART: "Failed to start managed session backend",
   EMODELFAILED: "Failed to switch managed session model",
   ETHINKINGFAILED: "Failed to update managed session thinking level",
-  ECOMPACTFAILED: "Failed to compact managed session"
+  ECOMPACTFAILED: "Failed to compact managed session",
+  EABORTFAILED: "Failed to abort managed session",
+  EMODEFAILED: "Failed to switch managed session permission mode",
+  EAPPROVALFAILED: "Failed to process managed session approval"
 };
 
 /**
@@ -127,10 +135,14 @@ export function safeHubHttpErrorMessage(statusCode, errCode, error = null, activ
     return HUB_HTTP_ERROR_MESSAGES[errCode];
   }
   if (statusCode === 400) return "Bad request";
+  if (statusCode === 403) return "Forbidden request";
   if (statusCode === 404) return "Not found";
   if (statusCode === 409) return "Resource conflict";
   if (statusCode === 413) return "Payload too large";
   if (statusCode === 415) return "Unsupported media type";
+  if (statusCode === 429) return "Too many requests";
+  if (statusCode === 502) return "Upstream service unreachable";
+  if (statusCode === 504) return "Operation timed out";
   return "Internal server error";
 }
 

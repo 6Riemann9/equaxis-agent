@@ -31,6 +31,7 @@ export function createDoctorRegistry() {
       return createHealthCheckResult({
         id: probe.id,
         name: raw.name ?? probe.name,
+        warning: raw.warning === true,
         ok,
         detail: raw.detail ?? (ok ? "ok" : "failed"),
         category: raw.category ?? probe.category
@@ -170,10 +171,13 @@ export function formatDoctorReport(report) {
     lines.push(`Project: ${report.projectRoot} (data-only; runtime from package)`);
   }
   lines.push(`Workspace: ${report.cwd ?? runtimeRoot}`, "");
+  let warnings = 0;
   for (const item of report.checks ?? []) {
     const ok = Boolean(item.ok ?? item.status);
-    lines.push(`${ok ? "PASS" : "FAIL"}  ${item.name}: ${item.detail}`);
+    const status = !ok ? "FAIL" : item.warning ? "WARN" : "PASS";
+    if (status === "WARN") warnings++;
+    lines.push(`${status}  ${item.name}: ${item.detail}`);
   }
-  lines.push("", report.ok ? "READY" : "NOT READY");
+  lines.push("", !report.ok ? "NOT READY" : warnings ? `READY WITH WARNINGS (${warnings})` : "READY");
   return lines.join("\n");
 }

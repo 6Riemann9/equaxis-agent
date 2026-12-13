@@ -696,8 +696,10 @@ test("BUG-005: SessionSidebar 与 TopNavBar 默认以 initialMode=\"open\" 打�
     "utf8"
   );
 
-  assert.match(sidebarSrc, /<ProjectCreateModal\b[^>]*\binitialMode="open"/);
-  assert.equal(/<ProjectCreateModal\b[^>]*\binitialMode="create"/.test(sidebarSrc), false);
+  assert.match(sidebarSrc, /data-testid="sidebar-new-project-btn"[^]*?setProjectModalOpen\(true\)/);
+  assert.match(sidebarSrc, /useDesktopStore\(\(s\) => s\.setProjectModalOpen\)/);
+  assert.doesNotMatch(sidebarSrc, /<ProjectCreateModal\b/);
+  assert.match(topNavSrc, /useDesktopStore\(\(s\) => s\.projectModalOpen\)/);
 
   assert.match(topNavSrc, /<ProjectCreateModal\b[\s\S]*?\binitialMode="open"/);
   assert.equal(/<ProjectCreateModal\b[\s\S]*?\binitialMode="create"/.test(topNavSrc), false);

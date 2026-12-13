@@ -1,3 +1,4 @@
+import { validatedOwnedPaths } from "./path-ownership.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -69,24 +70,65 @@ export function validateWorkerName(rawName) {
   return name;
 }
 
-export function expandWorkerSpecs({ name, brief, n, tasks } = {}) {
+function validateDependsOn(deps) {
+  if (deps === undefined || deps === null) return [];
+  if (!Array.isArray(deps) || deps.length > 16) {
+    throw new Error("dependsOn must be an array of up to 16 worker names");
+  }
+  return [...new Set(deps.map((dep) => validateWorkerName(dep)))];
+}
+
+function validateOptionalBudget(raw, fieldName = "workerMaxCostUsd") {
+  if (raw === undefined || raw === null) return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) {
+    throw new Error(`${fieldName} must be a positive number`);
+  }
+  return num;
+}
+
+export function expandWorkerSpecs({ name, brief, n, tasks, ownedPaths, dependsOn, workerMaxCostUsd } = {}) {
+  const ownership = paths => {
+    const rules = validatedOwnedPaths(paths ?? ownedPaths);
+    return rules.length ? { ownedPaths: rules } : {};
+  };
+  const dependencyField = deps => {
+    const list = validateDependsOn(deps ?? dependsOn);
+    return list.length ? { dependsOn: list } : {};
+  };
+  const budgetField = rawBudget => {
+    const val = validateOptionalBudget(rawBudget ?? workerMaxCostUsd);
+    return val !== null ? { workerMaxCostUsd: val } : {};
+  };
   const baseBrief = String(brief ?? "").trim();
   if (!baseBrief) throw new Error("swarm add requires a non-empty brief");
   const hasTasks = Array.isArray(tasks) && tasks.length > 0;
   const count = hasTasks ? tasks.length : n !== undefined ? Number(n) : 1;
   if (!Number.isInteger(count) || count < 1) throw new Error(`Invalid worker pool count n=${String(n)}`);
   if (!hasTasks && count === 1) {
-    return [{ name: validateWorkerName(name), group: null, brief: baseBrief, sliceTask: null }];
+    return [{
+      name: validateWorkerName(name),
+      group: null,
+      brief: baseBrief,
+      sliceTask: null,
+      ...ownership(),
+      ...dependencyField(),
+      ...budgetField()
+    }];
   }
   const baseName = validateWorkerName(name);
   return Array.from({ length: count }, (_, i) => {
     const indexedName = validateWorkerName(`${baseName}-${i + 1}`);
-    const slice = hasTasks ? String(tasks[i] ?? "").trim() : null;
+    const item = hasTasks ? tasks[i] : null;
+    const slice = hasTasks ? String(typeof item === "string" ? item : item?.task ?? "").trim() : null;
     if (hasTasks && !slice) throw new Error(`swarm add tasks[${i}] must be a non-empty string`);
     return {
       name: indexedName,
       group: baseName,
       brief: slice ? `${baseBrief}\n\n[Assigned Slice (${indexedName})]: ${slice}` : baseBrief,
+      ...ownership(item?.ownedPaths),
+      ...dependencyField(item?.dependsOn),
+      ...budgetField(item?.maxCostUsd ?? item?.workerMaxCostUsd),
       sliceTask: slice
     };
   });
@@ -127,6 +169,15 @@ export function createMemberRecord(fields) {
   const now = new Date().toISOString();
   return {
     name: fields.name,
+    ...(fields.ownedPaths?.length ? { ownedPaths: validatedOwnedPaths(fields.ownedPaths) } : {}),
+    ...(fields.dependsOn?.length ? { dependsOn: validateDependsOn(fields.dependsOn) } : {}),
+    ...(fields.pendingStart ? { pendingStart: true } : {}),
+    ...(fields.pendingBrief ? { pendingBrief: String(fields.pendingBrief) } : {}),
+    ...(fields.pendingSpawnConfig ? { pendingSpawnConfig: fields.pendingSpawnConfig } : {}),
+    ...(typeof fields.workerMaxCostUsd === "number" && fields.workerMaxCostUsd > 0
+      ? { workerMaxCostUsd: fields.workerMaxCostUsd }
+      : {}),
+    ...(fields.workerCostBrakeTriggered ? { workerCostBrakeTriggered: true } : {}),
     role: fields.role ?? "worker",
     parent: fields.parent ?? null,
     depth: fields.depth ?? 1,
@@ -395,12 +446,28 @@ export function createRosterStore({
     load();
     const delta = Number(deltaUsd);
     if (!Number.isFinite(delta) || delta <= 0) {
-      return { totalCostUsd: roster.totalCostUsd, maxCostUsd: roster.maxCostUsd, triggered: roster.costBrakeTriggered };
+      const existing = roster.members[name];
+      return {
+        totalCostUsd: roster.totalCostUsd,
+        maxCostUsd: roster.maxCostUsd,
+        triggered: roster.costBrakeTriggered,
+        workerTriggered: Boolean(existing?.workerCostBrakeTriggered)
+      };
     }
     const member = roster.members[name];
+    let workerTriggeredNow = false;
     if (member) {
       member.costUsd = Number(((member.costUsd ?? 0) + delta).toFixed(6));
       member.updatedAt = new Date().toISOString();
+      if (
+        typeof member.workerMaxCostUsd === "number" &&
+        member.workerMaxCostUsd > 0 &&
+        member.costUsd >= member.workerMaxCostUsd &&
+        !member.workerCostBrakeTriggered
+      ) {
+        member.workerCostBrakeTriggered = true;
+        workerTriggeredNow = true;
+      }
     }
     roster.totalCostUsd = Number((roster.totalCostUsd + delta).toFixed(6));
     if (roster.maxCostUsd && roster.maxCostUsd > 0 && roster.totalCostUsd >= roster.maxCostUsd) {
@@ -408,7 +475,13 @@ export function createRosterStore({
       roster.status = "paused";
     }
     saveRoster();
-    return { totalCostUsd: roster.totalCostUsd, maxCostUsd: roster.maxCostUsd, triggered: roster.costBrakeTriggered };
+    return {
+      totalCostUsd: roster.totalCostUsd,
+      maxCostUsd: roster.maxCostUsd,
+      triggered: roster.costBrakeTriggered,
+      workerTriggered: workerTriggeredNow,
+      ...(member?.workerMaxCostUsd ? { workerName: name, workerCostUsd: member.costUsd, workerMaxCostUsd: member.workerMaxCostUsd } : {})
+    };
   }
 
   function setMaxCostUsd(limitUsd) {
@@ -426,6 +499,11 @@ export function createRosterStore({
     load();
     const workers = listWorkers({ includeKilled: true }).map((w) => ({
       name: w.name,
+      ...(w.ownedPaths?.length ? { ownedPaths: w.ownedPaths } : {}),
+      ...(w.dependsOn?.length ? { dependsOn: w.dependsOn } : {}),
+      ...(w.pendingStart ? { pendingStart: true } : {}),
+      ...(typeof w.workerMaxCostUsd === "number" ? { workerMaxCostUsd: w.workerMaxCostUsd } : {}),
+      ...(w.workerCostBrakeTriggered ? { workerCostBrakeTriggered: true } : {}),
       role: w.role,
       parent: w.parent,
       depth: w.depth,

@@ -412,6 +412,7 @@ test("HubDaemonBackend 与控制面联调同步模型/思考等级/压缩，并�
 });
 
 test("AgentBridge 与 prompt-runner 拒绝存活但不支持热切后端的静默假成功", async (t) => {
+  let prompts = 0;
   const [{ AgentBridge }, { EquaxisServices }, { NativeClient }] = await Promise.all([
     loadMainModule("agent-bridge"),
     loadMainModule("equaxis-services"),
@@ -448,6 +449,7 @@ test("AgentBridge 与 prompt-runner 拒绝存活但不支持热切后端的静�
         },
         isAlive: () => true,
         async prompt() {
+          prompts++;
           for (const fn of listeners) fn({ sessionId: "sess-nosup", type: "agent_end" });
           for (const fn of listeners) fn({ sessionId: "sess-nosup", type: "status", isRunning: false });
           return { disposition: "started" };
@@ -503,14 +505,18 @@ test("AgentBridge 与 prompt-runner 拒绝存活但不支持热切后端的静�
     /不支持会话内热切换思考深度/
   );
 
-  // 3. agentSend 复用不支持热切的后端并要求切不同模型与思考等级时，回滚并发 system_notice warn
-  await bridge.agentSend({
+  // 3. 模型切换失败必须在原后端收到正文前中止。
+  await assert.rejects(bridge.agentSend({
     sessionId: "sess-nosup",
     cwd: tempDir,
     message: "switch via send",
     permissionMode: "default",
     model: { provider: "magpie", modelId: "auto/glm-5.3-flash" },
     thinkingLevel: "xhigh"
+  }), /Model switch unavailable.*not sent/);
+  assert.equal(prompts, 1);
+  await bridge.agentSend({
+    sessionId: "sess-nosup", cwd: tempDir, message: "same model", permissionMode: "default", thinkingLevel: "xhigh"
   });
   const warnNotices = events.filter((ev) => ev.type === "system_notice" && ev.level === "warn");
   assert.equal(warnNotices.length, 2);

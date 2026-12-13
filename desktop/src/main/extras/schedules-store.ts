@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
+import { resolveEquaxisHomeDir } from "#protocol/equaxis-paths";
+import { withFileLease } from "#protocol/file-lease";
 import path from "node:path";
 import type { ScheduledTaskItem } from "../../shared/protocol.js";
 import { validateScheduleExpression } from "../../shared/schedule-validation.js";
@@ -16,7 +17,7 @@ const scheduleWriteLocks = new Map<string, Promise<unknown>>();
 function withScheduleWriteLock<T>(schedulesFile: string, fn: () => Promise<T>): Promise<T> {
   const key = path.resolve(schedulesFile);
   const prev = scheduleWriteLocks.get(key) ?? Promise.resolve();
-  const next = prev.catch(() => undefined).then(fn);
+  const next = prev.catch(() => undefined).then(() => withFileLease(path.join(path.dirname(key), ".desktop-schedules.lock"), fn));
   scheduleWriteLocks.set(key, next);
   const cleanup = () => {
     if (scheduleWriteLocks.get(key) === next) {
@@ -34,6 +35,7 @@ function sameResolvedPath(left: string, right: string): boolean {
 }
 
 export interface ScheduleOverrideEntry {
+  pauseReason?: ScheduledTaskItem["pauseReason"];
   enabled?: boolean;
   hidden?: boolean;
   isolatedWorktree?: boolean;
@@ -56,6 +58,8 @@ export interface PersistedSchedulesDoc {
 }
 
 export interface ScheduledTaskRunStatePatch {
+  enabled?: boolean;
+  pauseReason?: ScheduledTaskItem["pauseReason"] | null;
   lastRunAt?: string;
   lastStatus?: "ok" | "error" | "running";
   lastError?: string | null;
@@ -71,7 +75,7 @@ export interface ScheduledTaskRunStatePatch {
 }
 
 export function defaultSchedulesPath(): string {
-  return path.join(os.homedir(), ".equaxis", "desktop-schedules.json");
+  return path.join(resolveEquaxisHomeDir(), "desktop-schedules.json");
 }
 
 function formatIntervalMs(ms: unknown): string {
@@ -197,6 +201,10 @@ function sanitizePersistedTask(raw: unknown, fallbackCwd: string): ScheduledTask
     schedule,
     prompt,
     cwd: path.resolve(cwdRaw),
+    ...(rec.createdBy === "agent" || rec.createdBy==="user" ? {createdBy:rec.createdBy} : {}),
+    ...(typeof rec.goalId === "string" && rec.goalId ? {goalId: rec.goalId} : {}),
+    ...(typeof rec.maxTotalBudgetUsd === "number" ? {maxTotalBudgetUsd: rec.maxTotalBudgetUsd} : {}),
+    ...(typeof rec.pauseReason === "string" ? {pauseReason: rec.pauseReason as ScheduledTaskItem["pauseReason"]} : {}),
     isolatedWorktree: Boolean(rec.isolatedWorktree),
     enabled: rec.enabled !== false,
     source,
@@ -234,6 +242,7 @@ function sanitizeScheduleOverrideEntry(raw: unknown): ScheduleOverrideEntry | nu
     lastWorktreeBranch: ov.lastWorktreeBranch
   });
   return {
+    ...(typeof ov.pauseReason==="string" ? {pauseReason:ov.pauseReason as ScheduledTaskItem["pauseReason"]} : {}),
     ...(typeof ov.enabled === "boolean" ? { enabled: ov.enabled } : {}),
     ...(typeof ov.hidden === "boolean" ? { hidden: ov.hidden } : {}),
     ...(typeof ov.isolatedWorktree === "boolean"
@@ -399,6 +408,7 @@ async function discoverEquaxisWorkspaceSchedules(
         seenIds.add(goalId);
         discovered.push({
           id: goalId,
+          ...(activeGoal?.id ? { goalId: String(activeGoal.id) } : {}),
           name: objective ? `Goal: ${objective.slice(0, 52)}` : "Equaxis Goal Auto-Wake",
           schedule: `every ${intervalMinutes}m`,
           prompt: nextAction || objective || "Run Equaxis scheduled goal wake probe",
@@ -439,6 +449,7 @@ export async function listScheduledTasks(
     if (override?.hidden) continue;
     const merged: ScheduledTaskItem = {
       ...wsItem,
+      ...(override?.pauseReason ? {pauseReason:override.pauseReason} : {}),
       ...(typeof override?.enabled === "boolean" ? { enabled: override.enabled } : {}),
       ...(typeof override?.isolatedWorktree === "boolean"
         ? { isolatedWorktree: override.isolatedWorktree }
@@ -470,6 +481,9 @@ function applyRunStatePatch(
   target: Omit<Partial<ScheduledTaskItem>, "maxBudgetUsd"> & { maxBudgetUsd?: number | null },
   patch: ScheduledTaskRunStatePatch
 ): void {
+  if (patch.enabled !== undefined) target.enabled = patch.enabled;
+  if (patch.pauseReason === null) delete target.pauseReason;
+  else if (patch.pauseReason !== undefined) target.pauseReason = patch.pauseReason;
   if (patch.lastRunAt !== undefined) target.lastRunAt = patch.lastRunAt;
   if (patch.lastStatus !== undefined) target.lastStatus = patch.lastStatus;
   if (patch.lastError === null) delete target.lastError;
@@ -579,6 +593,14 @@ export async function upsertScheduledTask(
 
     const maxBudgetUsd = parseValidatedMaxBudgetUsd(input.maxBudgetUsd);
     const enforceIsolatedWorktree = parseValidatedEnforceIsolated(input.enforceIsolatedWorktree);
+    const total=input.maxTotalBudgetUsd;
+    if (total!==undefined && (!Number.isFinite(total) || total<=0 || total<(maxBudgetUsd??0))) {
+      throw new Error("Invalid cumulative budget");
+    }
+    const limits={
+      ...(total!==undefined ? {maxTotalBudgetUsd:total} : {}),
+      ...(trimmedNonEmpty(input.goalId) ? {goalId:trimmedNonEmpty(input.goalId)} : {})
+    };
     const inputTotalCost =
       input.totalCostUsd !== undefined
         ? parseValidatedNonNegNumber(input.totalCostUsd, "totalCostUsd")
@@ -598,6 +620,8 @@ export async function upsertScheduledTask(
     if (existingIdx !== -1) {
       const prev = doc.tasks[existingIdx];
       doc.tasks[existingIdx] = {
+        ...prev, ...limits,
+        ...(input.enabled !== false ? {pauseReason: undefined} : {pauseReason: "manual" as const}),
         id,
         name,
         schedule,
@@ -633,6 +657,7 @@ export async function upsertScheduledTask(
         };
       } else {
         doc.tasks.push({
+          ...limits, createdBy:"user",
           id,
           name,
           schedule,

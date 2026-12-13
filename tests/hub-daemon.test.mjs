@@ -341,6 +341,7 @@ test("token enforces 0o600 permissions, never leaks to logs/state, and rejects i
   // 2. /status、/attach、/detach 缺失或错误 Token 返回 401
   for (const [method, reqPath] of [
     ["GET", "/status"],
+    ["GET", "/schedules"],
     ["POST", "/attach"],
     ["POST", "/detach"]
   ]) {
@@ -369,6 +370,11 @@ test("token enforces 0o600 permissions, never leaks to logs/state, and rejects i
     });
     assert.equal(wrongRes.status, 401, `${method} ${reqPath} wrong token must return 401`);
   }
+
+  const schedules = await rawHttpRequest({port:started.port,reqPath:"/schedules",
+    headers:{Host:"127.0.0.1:"+started.port,"X-Equaxis-Token":token}});
+  assert.equal(schedules.status,200);
+  assert.ok(schedules.json.tasks.every(t=>!("prompt" in t)));
 
   // 3. 禁止通过 URL Query 传输 Token
   const queryTokenRes = await rawHttpRequest({

@@ -1,4 +1,4 @@
-import os from "node:os";
+import { resolveEquaxisHomeDir } from "#protocol/equaxis-paths";
 import path from "node:path";
 
 export const UNIFIED_CONFIG_FILE = ".equaxis/equaxis.json";
@@ -68,7 +68,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     },
     limits: { maxToolCallsPerTurn: 30, maxHighRiskCallsPerTurn: 3, maxRepairAttemptsPerError: 2, maxRepeatedCalls: 3 },
     toolRouting: { enabled: true, maxCandidates: 5 },
-    costBrake: { enabled: true, maxSessionCostUsd: 2.0, warnAtFraction: 0.8 },
+    costBrake: { enabled: true, maxSessionCostUsd: 2.0, warnAtFraction: 0.8, warnThresholds: [0.8, 0.9, 0.95], slowToolThresholdMs: 15000 },
     commandAllowlist: { enabled: true, extraCommands: [] },
     promptInjection: { enabled: true, mode: "block", minSeverity: "high" }
   },
@@ -94,6 +94,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     }
   },
   memory: {
+    crossProject: { enabled: false, authorizedProjects: [], storeDir: "", recallLimit: 3, minConfidence: 0.35, halfLifeDays: 30 },
     enabled: true,
     backend: "file",
     storage: "project-global",
@@ -136,6 +137,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     midTurnEnabled: true,
     autoContinue: true,
     contextHygiene: {
+      maxPins: 8, maxPinTotalBytes: 4096, maxPinItemBytes: 1024, maxDiscardedBranches: 16,
       spillByteLimit: 32768,
       spillLineLimit: 300,
       headLines: 60,
@@ -152,8 +154,8 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
   codeGraph: {
     enabled: true,
     rootDir: ".equaxis/runtime/code-graph",
-    includeDirs: ["src"],
-    maxFiles: 2000,
+    includeDirs: [],
+    maxFiles: 2500,
     rebuildIfStaleMs: 6 * 3600 * 1000
   },
   goalState: {
@@ -299,7 +301,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
 
 /** User-level config layer: ~/.equaxis/config.json (applies to every project). */
 export function globalEquaxisConfigPath() {
-  return path.join(os.homedir(), ".equaxis", "config.json");
+  return path.join(resolveEquaxisHomeDir(), "config.json");
 }
 
 export function unifiedConfigPath(cwd) {

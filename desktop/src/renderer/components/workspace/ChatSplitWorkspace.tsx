@@ -1,3 +1,4 @@
+import { resizeHandle } from "../../lib/resize-handle";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { GripVertical, Maximize2, Minimize2, X } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
@@ -255,6 +256,7 @@ export const ChatSplitWorkspace: React.FC = () => {
         }`}
       >
         <div
+          id={`chat-primary-${node.id}`}
           style={{
             flex: `${node.ratio} 1 0%`,
             minWidth: isHorizontal ? 140 : 0,
@@ -265,31 +267,24 @@ export const ChatSplitWorkspace: React.FC = () => {
           {renderNode(node.first)}
         </div>
         <div
-          role="separator"
-          aria-orientation={isHorizontal ? "vertical" : "horizontal"}
-          onDoubleClick={() => setChatSplitRatio(node.id, 0.5)}
-          onPointerDown={(e) => {
-            const parentEl = e.currentTarget.parentElement;
-            if (!parentEl || e.button !== 0) return;
-            e.preventDefault();
-            try {
-              e.currentTarget.setPointerCapture(e.pointerId);
-            } catch {
-              // catch-ok: 忽略不支持 pointer capture 的环境，不影响会话分屏拖拽交互
-            }
-            setResizeDrag({
-              kind: "tree",
-              splitId: node.id,
-              direction: node.direction,
-              containerEl: parentEl,
-              currentRatio: node.ratio,
-              startClientX: e.clientX,
-              startClientY: e.clientY,
-              active: false
-            });
-          }}
+          {...resizeHandle(isHorizontal ? "vertical" : "horizontal",
+            t("vm.workspace.resizePanels"), pct, n => setChatSplitRatio(node.id, n / 100), {
+              onDragStart: (e, parentEl) => {
+                setResizeDrag({
+                  kind: "tree",
+                  splitId: node.id,
+                  direction: node.direction,
+                  containerEl: parentEl,
+                  currentRatio: node.ratio,
+                  startClientX: e.clientX,
+                  startClientY: e.clientY,
+                  active: false
+                });
+              }
+            })}
+          aria-controls={`chat-primary-${node.id}`}
           title={t("vm.workspace.splitterResizeTitle")}
-          className={`group relative z-10 shrink-0 select-none bg-transparent ${
+          className={`group relative z-10 shrink-0 touch-none select-none bg-transparent focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] ${
             isHorizontal ? "w-1.5 cursor-col-resize" : "h-1.5 cursor-row-resize"
           }`}
         >

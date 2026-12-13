@@ -1,4 +1,5 @@
 import type { SqliteDatabaseSync, SqliteParamValue } from "./session-index.js";
+import { redactSessionPreview } from "../shared/session-naming.js";
 
 /** 当前 SQLite 会话索引 Schema 版本（v1：引入 FTS5 trigram 全文索引与自动同步触发器） */
 export const SESSION_INDEX_SCHEMA_VERSION = 1;
@@ -412,7 +413,9 @@ export function extractMatchSnippet(
     { field: "id", text: record.id }
   ];
 
-  for (const { field, text } of fields) {
+  for (const { field, text: raw } of fields) {
+    // Mask before extracting a window, which could otherwise expose a token suffix.
+    const text = redactSessionPreview(raw);
     if (!text) continue;
     const lower = text.toLowerCase();
     let bestIdx = -1;
@@ -437,7 +440,7 @@ export function extractMatchSnippet(
     }
   }
 
-  const fallback = (record.firstMessage || record.searchText || record.name || "").trim();
+  const fallback = redactSessionPreview(record.firstMessage || record.searchText || record.name).trim();
   const sliced = fallback.length > maxLen ? `${fallback.slice(0, maxLen - 3)}...` : fallback;
   return {
     snippet: sliced,

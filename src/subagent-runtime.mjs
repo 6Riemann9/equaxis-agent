@@ -96,6 +96,62 @@ function validateResultSchema(value, schema) {
   }
 }
 
+const DEFAULT_SUBAGENT_TIMEOUT_MS = 300_000;
+const MAX_UPSTREAM_ITEM_CHARS = 4000;
+const MAX_UPSTREAM_TOTAL_CHARS = 12000;
+
+/**
+ * 解析子代理文本输出：支持直接 JSON 或 Markdown ```json ... ``` 代码块解包；
+ * 普通文本原样裁剪返回。
+ */
+export function unwrapStructuredOutput(rawText) {
+  const trimmed = String(rawText ?? "").trim();
+  if (!trimmed) return trimmed;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // catch-ok: 非裸 JSON 时继续尝试提取 Markdown fenced JSON 块
+  }
+  const matches = [...trimmed.matchAll(/```(?:json)?\s*\r?\n([\s\S]*?)```/gi)];
+  for (let i = matches.length - 1; i >= 0; i -= 1) {
+    const candidate = matches[i][1]?.trim();
+    if (!candidate) continue;
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {
+      // catch-ok: 代码块不是合法 JSON 时继续检查前序代码块
+    }
+  }
+  return trimmed;
+}
+
+function formatUpstreamResultsBlock(depTasks) {
+  const sections = [];
+  let totalChars = 0;
+  for (const dep of depTasks) {
+    if (!dep || dep.status !== "completed" || dep.result === null || dep.result === undefined) continue;
+    const rawBody = typeof dep.result === "string" ? dep.result.trim() : JSON.stringify(dep.result, null, 2);
+    if (!rawBody) continue;
+    const clipped =
+      rawBody.length > MAX_UPSTREAM_ITEM_CHARS
+        ? `${rawBody.slice(0, MAX_UPSTREAM_ITEM_CHARS)}\n... [truncated ${rawBody.length - MAX_UPSTREAM_ITEM_CHARS} chars]`
+        : rawBody;
+    const section = `### [${dep.label}] (${dep.id})\n${clipped}`;
+    if (totalChars + section.length > MAX_UPSTREAM_TOTAL_CHARS) {
+      const remaining = MAX_UPSTREAM_TOTAL_CHARS - totalChars;
+      if (remaining > 120) {
+        sections.push(`${section.slice(0, remaining)}\n... [upstream budget reached]`);
+      }
+      break;
+    }
+    sections.push(section);
+    totalChars += section.length + 2;
+  }
+  if (sections.length === 0) return "";
+  return `<upstream_results>\n${sections.join("\n\n")}\n</upstream_results>`;
+}
+
 /** Parse a reviewer result into { status, verdict, issues }. */
 export function parseReviewVerdict(value) {
   const verdict = typeof value?.verdict === "string" ? value.verdict.toUpperCase() : null;
@@ -122,6 +178,7 @@ export function classifyFailure(task) {
   const status = task?.status;
   if (status === "cancelled" || code === "ABORT_ERR") return { phase: "execution", kind: "cancelled" };
   if (code === "TIMEOUT") return { phase: "execution", kind: "timeout" };
+  if (code === "SUBAGENT_MODEL_ERROR") return { phase: "execution", kind: "model_error" };
   if (code === "SCHEMA") return { phase: "finalization", kind: "schema" };
   if (error.startsWith("dependency did not complete")) return { phase: "scheduling", kind: "dependency" };
   return { phase: "execution", kind: "executor" };
@@ -135,7 +192,7 @@ export class SubagentRuntime {
     this.maxConcurrent = options.maxConcurrent ?? 2;
     this.trace = options.trace ?? (() => {});
     this.wisdomPreamble = typeof options.wisdomPreamble === "function" ? options.wisdomPreamble : null;
-    this.defaultTimeoutMs = options.defaultTimeoutMs === undefined ? 60000 : options.defaultTimeoutMs;
+    this.defaultTimeoutMs = options.defaultTimeoutMs === undefined ? DEFAULT_SUBAGENT_TIMEOUT_MS : options.defaultTimeoutMs;
     this.defaultMaxRetries = options.defaultMaxRetries ?? 1;
     this.stateStore = options.stateStore ?? null;
     this.tasks = new Map();
@@ -174,7 +231,7 @@ export class SubagentRuntime {
       this.maxConcurrent = options.maxConcurrent;
     }
     if ("defaultTimeoutMs" in options) {
-      this.defaultTimeoutMs = options.defaultTimeoutMs === undefined ? 60000 : options.defaultTimeoutMs;
+      this.defaultTimeoutMs = options.defaultTimeoutMs === undefined ? DEFAULT_SUBAGENT_TIMEOUT_MS : options.defaultTimeoutMs;
     }
     if (options.defaultMaxRetries !== undefined) {
       this.defaultMaxRetries = options.defaultMaxRetries;
@@ -314,8 +371,10 @@ export class SubagentRuntime {
       provider: request.provider ?? null,
       workspace: request.workspace ?? null,
       worktree: null,
+      taskId: request.taskId ?? null,
       reviewPrompt: request.reviewPrompt ?? null,
       review: null,
+      upstreamInjected: false,
       modelKey: request.model ?? this.categoryRoutes[request.category]?.model ?? this.defaultModelKey,
       allowedTools: Array.isArray(request.allowedTools) ? [...request.allowedTools] : null,
       schema: request.schema ?? null,
@@ -377,15 +436,57 @@ export class SubagentRuntime {
       failurePhase: task.failurePhase ?? null,
       failureKind: task.failureKind ?? null,
       evidence: task.evidence ?? null,
-      review: task.review ?? null
+      review: task.review ?? null,
+      ...(task.taskId ? { taskId: task.taskId } : {}),
+      ...(task.usage ? { usage: task.usage } : {})
     };
   }
 
-  async wait(id) {
+  async wait(id, options = {}) {
     const task = this.tasks.get(id);
     if (!task) throw new Error(`unknown subagent: ${id}`);
-    await task.promise;
-    return this.status(id);
+    const signal = options?.signal;
+    const rawTimeout = options?.timeoutMs;
+    const hasTimeout = rawTimeout !== undefined && rawTimeout !== null && Number.isFinite(Number(rawTimeout)) && Number(rawTimeout) > 0;
+    if (!signal && !hasTimeout) {
+      await task.promise;
+      return this.status(id);
+    }
+    if (this.#isSettled(id)) {
+      return this.status(id);
+    }
+    if (signal?.aborted) {
+      throw abortError(signal.reason ?? "wait aborted");
+    }
+    let timer = null;
+    let onAbort = null;
+    try {
+      const outcome = await new Promise((resolve, reject) => {
+        let finished = false;
+        const finish = (fn, value) => {
+          if (finished) return;
+          finished = true;
+          fn(value);
+        };
+        task.promise.then(
+          () => finish(resolve, { timedOut: false }),
+          (err) => finish(reject, err)
+        );
+        if (signal) {
+          onAbort = () => finish(reject, abortError(signal.reason ?? "wait aborted"));
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        if (hasTimeout) {
+          timer = setTimeout(() => finish(resolve, { timedOut: true }), Math.max(1, Number(rawTimeout)));
+          timer.unref?.();
+        }
+      });
+      const snap = this.status(id);
+      return outcome?.timedOut ? { ...snap, waitTimedOut: true } : snap;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
   }
 
   cancel(id, reason = "cancelled") {
@@ -414,27 +515,63 @@ export class SubagentRuntime {
 
   /**
    * Declaratively schedule a DAG of subagents. Each node is a spawn request
-   * with an optional `dependsOn` array of sibling node names. Nodes whose
-   * dependencies are not yet spawned are spawned as blocked and released when
-   * their dependencies complete. Returns the spawned statuses in node order.
+   * with an optional `dependsOn` array of sibling node names. Nodes may be
+   * declared in any order: Kahn topological sort validates acyclicity and
+   * spawns upstream nodes first, while returning statuses in the input order.
    */
   schedule(nodes, options = {}) {
     if (!Array.isArray(nodes)) throw new Error("schedule requires a node array");
     const ids = new Map();
-    const seenNames = new Set();
+    const nodeByName = new Map();
     for (const node of nodes) {
-      if (!node.name || typeof node.name !== "string") throw new Error("each schedule node requires a name");
-      if (seenNames.has(node.name)) throw new Error(`duplicate schedule node name: ${node.name}`);
-      seenNames.add(node.name);
+      if (!node?.name || typeof node.name !== "string") throw new Error("each schedule node requires a name");
+      if (nodeByName.has(node.name)) throw new Error(`duplicate schedule node name: ${node.name}`);
+      nodeByName.set(node.name, node);
       ids.set(node.name, createId(node.name));
     }
-    const spawned = [];
+
+    // Kahn 拓扑排序 + 环路检测：允许调用方以任意声明顺序编排 DAG
+    const inDegree = new Map();
+    const dependents = new Map();
     for (const node of nodes) {
-      const id = ids.get(node.name);
-      const dependencies = (node.dependsOn ?? []).map((dep) => {
+      inDegree.set(node.name, 0);
+      dependents.set(node.name, []);
+    }
+    for (const node of nodes) {
+      const uniqueDeps = [...new Set(node.dependsOn ?? [])];
+      for (const dep of uniqueDeps) {
         if (!ids.has(dep)) throw new Error(`schedule node ${node.name} depends on unknown ${dep}`);
-        return ids.get(dep);
-      });
+        if (dep === node.name) {
+          throw new Error(`Circular dependency detected in subagent schedule: ${node.name} -> ${node.name}`);
+        }
+        inDegree.set(node.name, (inDegree.get(node.name) ?? 0) + 1);
+        dependents.get(dep).push(node.name);
+      }
+    }
+    const readyQueue = [];
+    for (const node of nodes) {
+      if (inDegree.get(node.name) === 0) readyQueue.push(node.name);
+    }
+    const topoNames = [];
+    while (readyQueue.length > 0) {
+      const current = readyQueue.shift();
+      topoNames.push(current);
+      for (const nextName of dependents.get(current) ?? []) {
+        const nextDeg = (inDegree.get(nextName) ?? 1) - 1;
+        inDegree.set(nextName, nextDeg);
+        if (nextDeg === 0) readyQueue.push(nextName);
+      }
+    }
+    if (topoNames.length < nodes.length) {
+      const cyclic = nodes.map((n) => n.name).filter((name) => !topoNames.includes(name));
+      throw new Error(`Circular dependency detected in subagent schedule: ${cyclic.join(" -> ")}`);
+    }
+
+    const spawnedByName = new Map();
+    for (const name of topoNames) {
+      const node = nodeByName.get(name);
+      const id = ids.get(name);
+      const dependencies = [...new Set(node.dependsOn ?? [])].map((dep) => ids.get(dep));
       // Wisdom accumulation (oh-my-opencode): prepend the wisdom of finished
       // dependencies so serial batches reuse lessons instead of re-tripping
       // the same pitfalls. Best-effort; missing wisdom adds nothing.
@@ -447,31 +584,48 @@ export class SubagentRuntime {
           // catch-ok: 读取编排依赖智慧摘要尽力而为，缺失时直接运行原提示词
         }
       }
-      spawned.push(this.spawn({
-        id,
-        label: node.name,
-        prompt,
-        schema: node.schema,
-        model: node.model,
-        provider: node.provider,
-        category: node.category,
-        role: node.role,
-        workspace: node.workspace,
-        allowedTools: node.allowedTools,
-        timeoutMs: node.timeoutMs,
-        maxRetries: node.maxRetries,
-        traceId: node.traceId,
-        dependencies
-      }));
+      spawnedByName.set(
+        name,
+        this.spawn({
+          id,
+          label: node.name,
+          prompt,
+          schema: node.schema,
+          model: node.model,
+          provider: node.provider,
+          category: node.category,
+          role: node.role,
+          workspace: node.workspace,
+          allowedTools: node.allowedTools,
+          timeoutMs: node.timeoutMs,
+          maxRetries: node.maxRetries,
+          traceId: node.traceId,
+          taskId: node.taskId,
+          reviewPrompt: node.reviewPrompt,
+          dependencies
+        })
+      );
     }
-    return spawned.map((status) => status);
+    return nodes.map((node) => spawnedByName.get(node.name));
   }
 
-  /** Wait for every listed subagent and return their statuses. */
-  async waitAll(ids) {
-    const statuses = [];
-    for (const id of ids) statuses.push(await this.wait(id));
-    return statuses;
+  /** Wait for every listed subagent (sharing optional timeoutMs/signal) and return their statuses. */
+  async waitAll(ids, options = {}) {
+    const signal = options?.signal;
+    const rawTimeout = options?.timeoutMs;
+    const hasTimeout = rawTimeout !== undefined && rawTimeout !== null && Number.isFinite(Number(rawTimeout)) && Number(rawTimeout) > 0;
+    if (!signal && !hasTimeout) {
+      const statuses = [];
+      for (const id of ids) statuses.push(await this.wait(id));
+      return statuses;
+    }
+    const deadline = hasTimeout ? Date.now() + Math.max(1, Number(rawTimeout)) : null;
+    return await Promise.all(
+      ids.map((id) => {
+        const remaining = deadline !== null ? Math.max(1, deadline - Date.now()) : undefined;
+        return this.wait(id, { signal, ...(remaining !== undefined ? { timeoutMs: remaining } : {}) });
+      })
+    );
   }
 
   /** Promote blocked tasks whose dependencies have all completed into the queue. */
@@ -494,6 +648,14 @@ export class SubagentRuntime {
         continue;
       }
       if (this.#dependenciesSatisfied(task)) {
+        if (!task.upstreamInjected && (task.dependencies?.length ?? 0) > 0) {
+          const depTasks = task.dependencies.map((depId) => this.tasks.get(depId)).filter(Boolean);
+          const upstreamBlock = formatUpstreamResultsBlock(depTasks);
+          if (upstreamBlock) {
+            task.prompt = `${upstreamBlock}\n\n${task.prompt}`;
+          }
+          task.upstreamInjected = true;
+        }
         task.status = "queued";
         this.queue.push(task);
         this.trace("subagent_unblocked", { id: task.id, traceId: task.traceId, dependencies: task.dependencies });
@@ -577,15 +739,9 @@ export class SubagentRuntime {
         timeoutPromise
       ]);
       // Production executor resolves the transport wrapper {ok, output, ...};
-      // unwrap the reviewer's stdout before parsing the verdict.
+      // unwrap the reviewer's stdout (including fenced JSON blocks) before parsing the verdict.
       const payload = reviewResult && typeof reviewResult === "object" && "output" in reviewResult
-        ? (() => {
-            try {
-              return JSON.parse(String(reviewResult.output ?? ""));
-            } catch {
-              return reviewResult.output;
-            }
-          })()
+        ? unwrapStructuredOutput(reviewResult.output)
         : reviewResult;
       if (task.controller.signal.aborted) throw abortError(task.controller.signal.reason);
       return parseReviewVerdict(payload);
@@ -726,18 +882,16 @@ export class SubagentRuntime {
         if (value && typeof value === "object" && value.worktree) {
           task.worktree = value.worktree;
         }
+        if (value && typeof value === "object" && value.usage) {
+          task.usage = value.usage;
+        }
         // Unwrap the transport envelope: production executors resolve
         // { ok, id, label, output, stderr } where output is the subagent's
-        // JSON reply text. Downstream consumers (schema validation, evidence
-        // verification, review, wisdom) must see the actual reply, not the
-        // envelope — otherwise every schema-verified task fails and evidence
-        // scanning reads the wrapper's 'output' field as an artifact.
+        // reply text (possibly fenced ```json ... ```). Downstream consumers
+        // (schema validation, evidence verification, review, wisdom) must see
+        // the actual parsed value rather than the envelope.
         if (value && typeof value === "object" && typeof value.output === "string" && value.output.trim()) {
-          try {
-            return JSON.parse(value.output);
-          } catch {
-            return value.output.trim(); // non-JSON text result
-          }
+          return unwrapStructuredOutput(value.output);
         }
         return value;
       })

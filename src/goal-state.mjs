@@ -28,6 +28,7 @@ import {
   resolveProjectRuntimeDir
 } from "#protocol/equaxis-paths";
 import { assertSafePathSegments } from "#protocol/path-safety";
+import { withFileLeaseSync } from "#protocol/file-lease";
 
 export const GOAL_STATE_SCHEMA_VERSION = 1;
 export const GATE_KINDS = Object.freeze(["user_gate", "quality_gate"]);
@@ -84,9 +85,14 @@ export function loadGoalState(filePath) {
 
 export function saveGoalState(filePath, state) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state), "utf8");
-  fs.renameSync(tmp, filePath);
+  const tmp = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(state), "utf8");
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* catch-ok: 清理临时文件失败不影响主异常抛出 */ }
+    throw err;
+  }
   return filePath;
 }
 
@@ -265,22 +271,35 @@ export function createGoalStore({ projectRoot, rootDir = ".equaxis/runtime/goals
   const root = path.resolve(projectRoot);
   const file = goalStatePath(root, rootDir);
   assertWorkspacePath(root, file, "goalState.rootDir");
-  let loaded = loadGoalState(file);
-  if (!loaded) {
-    for (const candidateDir of listProjectRuntimeCandidateDirs(root, { rawDir: rootDir, defaultSubdir: "goals" })) {
-      const legacyFile = path.join(candidateDir, "goal-state.json");
-      if (legacyFile !== file) {
-        loaded = loadGoalState(legacyFile);
-        if (loaded) break;
+  const readFromDisk = () => {
+    let loaded = loadGoalState(file);
+    if (!loaded) {
+      for (const candidateDir of listProjectRuntimeCandidateDirs(root, { rawDir: rootDir, defaultSubdir: "goals" })) {
+        const legacyFile = path.join(candidateDir, "goal-state.json");
+        if (legacyFile !== file) {
+          loaded = loadGoalState(legacyFile);
+          if (loaded) break;
+        }
       }
     }
-  }
-  let state = loaded ?? { schemaVersion: GOAL_STATE_SCHEMA_VERSION, activeGoalId: null, goals: {} };
+    return loaded ?? { schemaVersion: GOAL_STATE_SCHEMA_VERSION, activeGoalId: null, goals: {} };
+  };
 
-  const save = () => {
-    saveGoalState(file, state);
+  let state = readFromDisk();
+  const leaseFile = `${file}.lock`;
+
+  const reload = () => {
+    state = readFromDisk();
     return state;
   };
+
+  const mutate = (fn) =>
+    withFileLeaseSync(leaseFile, () => {
+      reload();
+      const result = fn();
+      saveGoalState(file, state);
+      return result;
+    });
 
   const touch = (goal) => {
     goal.updatedAt = nowIso(now);
@@ -294,150 +313,170 @@ export function createGoalStore({ projectRoot, rootDir = ".equaxis/runtime/goals
 
   return {
     file,
-    load: () => state,
+    load: () => reload(),
 
     activateGoal(input = {}) {
-      const goal = createGoal(input, { now });
-      state.goals[goal.id] = goal;
-      state.activeGoalId = goal.id;
-      goal.history.push({ at: nowIso(now), kind: "activated", detail: goal.objective });
-      save();
-      return goal;
+      return mutate(() => {
+        const goal = createGoal(input, { now });
+        state.goals[goal.id] = goal;
+        state.activeGoalId = goal.id;
+        goal.history.push({ at: nowIso(now), kind: "activated", detail: goal.objective });
+        return goal;
+      });
     },
 
     activeGoal() {
+      reload();
       return state.activeGoalId ? state.goals[state.activeGoalId] ?? null : null;
     },
 
     updateGoal(id, patch = {}) {
-      const goal = findGoal(id);
-      if (patch.objective !== undefined) {
-        const objective = String(patch.objective).trim();
-        if (!objective) throw new Error("objective must be non-empty");
-        goal.objective = objective;
-      }
-      if (patch.priorityStack !== undefined) goal.priorityStack = [...patch.priorityStack].map(String);
-      if (patch.nonGoals !== undefined) goal.nonGoals = [...patch.nonGoals].map(String);
-      if (patch.nextAction !== undefined) goal.nextAction = String(patch.nextAction ?? "");
-      touch(goal);
-      goal.history.push({ at: nowIso(now), kind: "updated", detail: String(patch.objective ?? "") });
-      save();
-      return goal;
+      return mutate(() => {
+        const goal = findGoal(id);
+        if (patch.objective !== undefined) {
+          const objective = String(patch.objective).trim();
+          if (!objective) throw new Error("objective must be non-empty");
+          goal.objective = objective;
+        }
+        if (patch.priorityStack !== undefined) goal.priorityStack = [...patch.priorityStack].map(String);
+        if (patch.nonGoals !== undefined) goal.nonGoals = [...patch.nonGoals].map(String);
+        if (patch.nextAction !== undefined) goal.nextAction = String(patch.nextAction ?? "");
+        touch(goal);
+        goal.history.push({ at: nowIso(now), kind: "updated", detail: String(patch.objective ?? "") });
+        return goal;
+      });
     },
 
     setGate(id, name, { status = "open", resolution = "", question = "", kind } = {}) {
-      const goal = findGoal(id);
-      if (!GATE_STATUSES.includes(status)) throw new Error(`invalid gate status: ${status}`);
-      let gate = goal.gates.find((entry) => entry.name === name);
-      const at = nowIso(now);
-      if (!gate) {
-        const gateKind = kind ?? (String(question).includes("quality") ? "quality_gate" : "user_gate");
-        if (!GATE_KINDS.includes(gateKind)) throw new Error(`invalid gate kind: ${gateKind}`);
-        gate = { name, kind: gateKind, question: String(question ?? ""), status: "open", resolution: "", resolvedAt: null };
-        goal.gates.push(gate);
-      }
-      gate.status = status;
-      if (status !== "open") {
-        gate.resolution = String(resolution ?? "");
-        gate.resolvedAt = at;
-      }
-      touch(goal);
-      goal.history.push({ at, kind: "gate", detail: `${name}: ${status}`, meta: { resolution: gate.resolution } });
-      save();
-      return gate;
+      return mutate(() => {
+        const goal = findGoal(id);
+        if (!GATE_STATUSES.includes(status)) throw new Error(`invalid gate status: ${status}`);
+        let gate = goal.gates.find((entry) => entry.name === name);
+        const at = nowIso(now);
+        if (!gate) {
+          const gateKind = kind ?? (String(question).includes("quality") ? "quality_gate" : "user_gate");
+          if (!GATE_KINDS.includes(gateKind)) throw new Error(`invalid gate kind: ${gateKind}`);
+          gate = { name, kind: gateKind, question: String(question ?? ""), status: "open", resolution: "", resolvedAt: null };
+          goal.gates.push(gate);
+        }
+        gate.status = status;
+        if (status !== "open") {
+          gate.resolution = String(resolution ?? "");
+          gate.resolvedAt = at;
+        }
+        touch(goal);
+        goal.history.push({ at, kind: "gate", detail: `${name}: ${status}`, meta: { resolution: gate.resolution } });
+        return gate;
+      });
     },
 
     addTodo(id, { text } = {}) {
-      const goal = findGoal(id);
-      if (!String(text ?? "").trim()) throw new Error("todo text is required");
-      const todo = {
-        id: `todo-${randomUUID()}`,
-        text: String(text).trim(),
-        status: "open",
-        owner: "",
-        leaseExpiresAt: null,
-        claimedAt: null,
-        completedAt: null,
-        evidence: []
-      };
-      goal.todos.push(todo);
-      touch(goal);
-      goal.history.push({ at: nowIso(now), kind: "todo", detail: `added ${todo.text}` });
-      save();
-      return todo;
+      return mutate(() => {
+        const goal = findGoal(id);
+        if (!String(text ?? "").trim()) throw new Error("todo text is required");
+        const todo = {
+          id: `todo-${randomUUID()}`,
+          text: String(text).trim(),
+          status: "open",
+          owner: "",
+          leaseExpiresAt: null,
+          claimedAt: null,
+          completedAt: null,
+          evidence: []
+        };
+        goal.todos.push(todo);
+        touch(goal);
+        goal.history.push({ at: nowIso(now), kind: "todo", detail: `added ${todo.text}` });
+        return todo;
+      });
     },
 
     claimTodo(id, todoId, { owner = "agent", ttlMs = DEFAULT_LEASE_TTL_MS } = {}) {
-      const goal = findGoal(id);
-      const result = claimTodoInGoal(goal, todoId, { owner, ttlMs, now });
-      if (result.ok) {
-        touch(goal);
-        goal.history.push({ at: nowIso(now), kind: "todo", detail: `claimed ${todoId} by ${owner}` });
-        save();
-      }
-      return result;
+      return withFileLeaseSync(leaseFile, () => {
+        reload();
+        const goal = findGoal(id);
+        const result = claimTodoInGoal(goal, todoId, { owner, ttlMs, now });
+        if (result.ok) {
+          touch(goal);
+          goal.history.push({ at: nowIso(now), kind: "todo", detail: `claimed ${todoId} by ${owner}` });
+          saveGoalState(file, state);
+        }
+        return result;
+      });
     },
 
     completeTodo(id, todoId, { evidence = "" } = {}) {
-      const goal = findGoal(id);
-      const todo = goal.todos.find((entry) => entry.id === todoId);
-      if (!todo) return { ok: false, reason: "no_such_todo" };
-      if (todo.status === "done") return { ok: false, reason: "already_done" };
-      todo.status = "done";
-      todo.completedAt = nowIso(now);
-      if (String(evidence ?? "").trim()) todo.evidence.push(String(evidence).trim());
-      touch(goal);
-      goal.history.push({ at: nowIso(now), kind: "todo", detail: `completed ${todoId}` });
-      save();
-      return { ok: true, todo };
+      return withFileLeaseSync(leaseFile, () => {
+        reload();
+        const goal = findGoal(id);
+        const todo = goal.todos.find((entry) => entry.id === todoId);
+        if (!todo) return { ok: false, reason: "no_such_todo" };
+        if (todo.status === "done") return { ok: false, reason: "already_done" };
+        todo.status = "done";
+        todo.completedAt = nowIso(now);
+        if (String(evidence ?? "").trim()) todo.evidence.push(String(evidence).trim());
+        touch(goal);
+        goal.history.push({ at: nowIso(now), kind: "todo", detail: `completed ${todoId}` });
+        saveGoalState(file, state);
+        return { ok: true, todo };
+      });
     },
 
     appendEvidence(id, input = {}) {
-      const goal = findGoal(id);
-      const record = appendEvidenceInGoal(goal, { ...input, now });
-      touch(goal);
-      goal.history.push({ at: nowIso(now), kind: "evidence", detail: record.kind });
-      save();
-      return record;
+      return mutate(() => {
+        const goal = findGoal(id);
+        const record = appendEvidenceInGoal(goal, { ...input, now });
+        touch(goal);
+        goal.history.push({ at: nowIso(now), kind: "evidence", detail: record.kind });
+        return record;
+      });
     },
 
     spendTokens(id, tokens) {
-      const goal = findGoal(id);
-      const accounting = spendGoalTokens(goal, tokens, { now });
-      touch(goal);
-      goal.history.push({ at: nowIso(now), kind: "spend", detail: String(tokens), meta: accounting });
-      save();
-      return accounting;
+      return mutate(() => {
+        const goal = findGoal(id);
+        const accounting = spendGoalTokens(goal, tokens, { now });
+        touch(goal);
+        goal.history.push({ at: nowIso(now), kind: "spend", detail: String(tokens), meta: accounting });
+        return accounting;
+      });
     },
 
     shouldRun(id) {
-      const goal = findGoal(id);
-      const decision = shouldRunGoal(goal, { now });
-      if (decision.windowReset) save();
-      return decision;
+      return withFileLeaseSync(leaseFile, () => {
+        reload();
+        const goal = findGoal(id);
+        const decision = shouldRunGoal(goal, { now });
+        if (decision.windowReset) saveGoalState(file, state);
+        return decision;
+      });
     },
 
     handoff(id, input = {}) {
-      const goal = findGoal(id);
-      const result = handoffGoal(goal, { ...input, now });
-      save();
-      return result;
+      return mutate(() => {
+        const goal = findGoal(id);
+        return handoffGoal(goal, { ...input, now });
+      });
     },
 
     recordFallback(id, { gate, note = "" } = {}) {
-      const goal = findGoal(id);
-      const at = nowIso(now);
-      goal.history.push({ at, kind: "fallback", detail: String(gate ?? ""), meta: { note: String(note ?? "") } });
-      touch(goal);
-      save();
-      return { ok: true, at };
+      return mutate(() => {
+        const goal = findGoal(id);
+        const at = nowIso(now);
+        goal.history.push({ at, kind: "fallback", detail: String(gate ?? ""), meta: { note: String(note ?? "") } });
+        touch(goal);
+        return { ok: true, at };
+      });
     },
 
     completeGoal(id, { summary = "" } = {}) {
-      const goal = findGoal(id);
-      const result = completeGoalInGoal(goal, { summary, now });
-      if (result.ok) save();
-      return result;
+      return withFileLeaseSync(leaseFile, () => {
+        reload();
+        const goal = findGoal(id);
+        const result = completeGoalInGoal(goal, { summary, now });
+        if (result.ok) saveGoalState(file, state);
+        return result;
+      });
     },
 
     status() {

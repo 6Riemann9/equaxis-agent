@@ -249,8 +249,27 @@ fn run_spawned_process(
     drop(private_desktop);
 
     let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    let mut stderr = err_handle.join().unwrap_or_default();
     let acl_cleaned = acl_guard.cleanup_now();
+    if exit_code_u32 != 0 && !aborted && !timed_out {
+        if let Some(warning) = acl_guard.write_root_warning.take() {
+            let lower = stderr.to_ascii_lowercase();
+            if [
+                "denied",
+                "拒绝",
+                "permissiondenied",
+                "unauthorizedaccess",
+                "eacces",
+                "eperm",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+            {
+                stderr.push('\n');
+                stderr.push_str(&warning);
+            }
+        }
+    }
 
     Ok(SandboxExecResult {
         run_id,

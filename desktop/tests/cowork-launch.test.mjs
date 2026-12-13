@@ -448,6 +448,7 @@ test("selectSession 与 refreshWorkspace 不被 Companion 内部工作区会话�
       activeSessionPath: null,
       activeSessionCwd: mainDir,
       sessionMeta: {},
+      registeredProjects: [{ id: "main", path: mainDir, name: "main", exists: true }],
       sessions: sessionListData
     });
 

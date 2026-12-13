@@ -302,6 +302,21 @@ test("SettingsModal SSR: open 从 false -> true -> false 连续切换无 Hooks �
   webMod.useDesktopStore.setState({ settingsOpen: true, settingsActiveTab: "general" });
   const openHtml = renderToStaticMarkup(React.createElement(webMod.SettingsModal));
   assert.match(openHtml, /font-display-equaxis/);
+  assert.doesNotMatch(openHtml, /backdrop-blur/);
+  const nav = openHtml.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? "";
+  const tabs = [...nav.matchAll(/<button\b[^>]*data-testid="settings-tab-([^"]+)"[^>]*>([\s\S]*?)<\/button>/g)];
+  assert.equal((nav.match(/aria-current="page"/g) ?? []).length, 1);
+  for (const id of ["general", "appearance", "voice", "storage", "unassigned"]) {
+    assert.ok(tabs.some(([, tab]) => tab === id), id);
+  }
+  assert.ok(tabs.length >= 20);
+  for (const [, id, content] of tabs) {
+    const svg = content.match(/<svg\b[^>]*>/)?.[0] ?? "";
+    assert.match(svg, /width="18"/, id);
+    assert.match(svg, /height="18"/, id);
+    assert.match(svg, /stroke="currentColor"/, id);
+    assert.match(svg, /aria-hidden="true"/, id);
+  }
 
   webMod.useDesktopStore.setState({ settingsOpen: false });
   const closedAgainHtml = renderToStaticMarkup(React.createElement(webMod.SettingsModal));

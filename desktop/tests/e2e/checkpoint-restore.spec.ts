@@ -178,7 +178,14 @@ async function launchIsolatedDesktop(
   initTempGitRepo(repoDir);
 
   if (beforeLaunch) {
-    await beforeLaunch({ repoDir, e2eHomeDir, piAgentDir });
+    const previousHome = process.env.EQUAXIS_HOME;
+    try {
+      process.env.EQUAXIS_HOME = e2eHomeDir;
+      await beforeLaunch({ repoDir, e2eHomeDir, piAgentDir });
+    } finally {
+      if (previousHome === undefined) delete process.env.EQUAXIS_HOME;
+      else process.env.EQUAXIS_HOME = previousHome;
+    }
   }
 
   const launchEnv: Record<string, string> = {};

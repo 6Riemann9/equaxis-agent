@@ -1,3 +1,4 @@
+import { executeCrossProjectCommand, recallCrossProject } from "../../src/cross-project-memory.mjs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createFileMemoryPort, createNullMemoryPort } from "#memory";
@@ -85,6 +86,8 @@ function extractTurnSummary(messages: unknown[], fallbackPrompt: string) {
   let userPrompt = fallbackPrompt;
   let assistantSummary = "";
   const toolsUsed: string[] = [];
+  const filesTouched = new Set<string>();
+  const mutatingTools = new Set(["write", "edit", "multi_edit", "apply_patch", "ast_rename", "checkpoint_undo"]);
 
   for (const item of messages) {
     if (!item || typeof item !== "object") continue;
@@ -98,18 +101,32 @@ function extractTurnSummary(messages: unknown[], fallbackPrompt: string) {
       if (Array.isArray(msg.content)) {
         for (const block of msg.content) {
           if (!block || typeof block !== "object") continue;
-          const b = block as { type?: unknown; name?: unknown };
+          const b = block as { type?: unknown; name?: unknown; arguments?: Record<string, unknown>; input?: Record<string, unknown> };
           if ((b.type === "toolCall" || b.type === "tool_use") && typeof b.name === "string" && b.name.trim()) {
-            toolsUsed.push(b.name.trim());
+            const name = b.name.trim();
+            toolsUsed.push(name);
+            if (mutatingTools.has(name)) {
+              const args = (b.arguments ?? b.input ?? {}) as Record<string, any>;
+              if (typeof args.path === "string" && args.path.trim()) filesTouched.add(args.path.trim());
+              if (Array.isArray(args.files)) {
+                for (const f of args.files) if (typeof f?.path === "string" && f.path.trim()) filesTouched.add(f.path.trim());
+              }
+            }
           }
         }
       }
     }
   }
 
+  const touchedList = [...filesTouched].slice(0, 20);
+  const enrichedSummary =
+    touchedList.length > 0 && assistantSummary
+      ? `${assistantSummary.trim()}\n[Files touched: ${touchedList.join(", ")}]`
+      : assistantSummary.trim();
+
   return {
     userPrompt: userPrompt.trim(),
-    assistantSummary: assistantSummary.trim(),
+    assistantSummary: enrichedSummary,
     toolsUsed: [...new Set(toolsUsed)]
   };
 }
@@ -142,6 +159,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
   let latestCtx: ExtensionContext | null = null;
   const loadedMemoryPaths = new Set<string>();
   let injectedIndexHash = "";
+  let pendingMidTurnCompactReinject = false;
 
   function hydrateMemoryStateFromBranch(ctx?: Pick<ExtensionContext, "sessionManager"> | null): void {
     loadedMemoryPaths.clear();
@@ -336,10 +354,26 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
   }
 
   pi.registerTool({
+    name: "cross_project_memory", label: "Cross-project experience", defaultActive: false,
+    description: "Search, list, share or forget grounded experience in user-authorized projects. For share include category, title, content and premise.",
+    parameters: Type.Object({
+      command: Type.Union(["search","list","share","forget"].map(c => Type.Literal(c))),
+      query: Type.Optional(Type.String()), id: Type.Optional(Type.String()),
+      category: Type.Optional(Type.Union(["architecture_constraint","team_preference","failure_root_cause"].map(c => Type.Literal(c)))),
+      title: Type.Optional(Type.String({maxLength:160})), content: Type.Optional(Type.String({maxLength:4096})),
+      premise: Type.Optional(Type.String({maxLength:240}))
+    }, {additionalProperties:false}),
+    async execute(_id, input, _signal, _update, ctx) {
+      const details = await executeCrossProjectCommand({ cwd:ctx.cwd, sessionId:ctx.sessionManager.getSessionId() },input);
+      return {content:[{type:"text" as const,text:JSON.stringify(details)}],details};
+    }
+  });
+
+  pi.registerTool({
     name: "memory",
     label: "Project Memory",
     description:
-      "Read and maintain persistent project memory files under MEMORY.md, notes/, and wiki/. Keep notes focused with brief YAML frontmatter (name, description, type: user|feedback|project|reference) for durable user preferences, workflow feedback, project architecture/decisions, and external references across sessions, and maintain concise links in MEMORY.md.",
+      "Read and maintain persistent project memory files under MEMORY.md, notes/, and wiki/. Keep notes focused with brief YAML frontmatter (name, description, type: user|feedback|project|reference) and optional relatedFiles JSON array, anchorCommit hex SHA and rationale to detect drift for durable user preferences, workflow feedback, project architecture/decisions, and external references across sessions, and maintain concise links in MEMORY.md.",
     promptSnippet: "Inspect or update persistent project memory files (MEMORY.md, notes/, wiki/)",
     promptGuidelines: [
       "Treat memory as a hint about past sessions — verify cited files, symbols, and behavior against live code."
@@ -406,13 +440,55 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
   });
 
   pi.on("session_compact", async () => {
-    // 压缩上下文后重置已加载笔记清单与索引指纹，确保后续按需重新注入
+    // 压缩上下文后重置已加载笔记清单与索引指纹，并标记 mid-turn 即时补注
     loadedMemoryPaths.clear();
     injectedIndexHash = "";
+    pendingMidTurnCompactReinject = true;
+  });
+
+  pi.on("context", async (event, ctx) => {
+    if (!pendingMidTurnCompactReinject) return;
+    pendingMidTurnCompactReinject = false;
+    const cfg = memoryConfig();
+    if (cfg.enabled === false || cfg.autoRecall === false || cfg.backend === "unconfigured") return;
+    if (ctx?.cwd && ctx.cwd !== services.cwd) {
+      memoryPort = buildPort(ctx.cwd);
+    }
+    const injected = (await memoryPort.loadInjectedContext({
+      prompt: activePrompt,
+      maxRelevant: Math.min(3, cfg.recallLimit ?? 5),
+      maxChars: Math.min(4000, cfg.maxContextChars ?? 8000),
+      alreadyLoaded: [...loadedMemoryPaths],
+      previousIndexHash: injectedIndexHash
+    })) as {
+      empty: boolean;
+      indexHash?: string;
+      indexIncluded?: boolean;
+      text: string;
+      relevant?: Array<{ path: string }>;
+    };
+    if (injected.empty || !injected.text) return;
+    for (const item of injected.relevant ?? []) {
+      if (item?.path) loadedMemoryPaths.add(item.path);
+    }
+    if (injected.indexIncluded && injected.indexHash) injectedIndexHash = injected.indexHash;
+    return {
+      messages: [
+        ...event.messages,
+        {
+          role: "custom" as const,
+          customType: "equaxis-memory",
+          display: false,
+          timestamp: Date.now(),
+          content: injected.text
+        }
+      ]
+    };
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
     latestCtx = ctx;
+    pendingMidTurnCompactReinject = false;
     const cfg = memoryConfig();
     if (!isBeforeAgentStartUserRun(event)) {
       lastRunWasUser = false;
@@ -430,7 +506,14 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       memoryPort = buildPort(ctx.cwd);
     }
 
+    let crossProjectText = "";
+    try {
+      crossProjectText = recallCrossProject({cwd:services.cwd},cleanPrompt,cfg.maxContextChars ?? 8000);
+    } catch {
+      services.trace.record(ctx,"cross_project_recall_skipped",{reason:"invalid_config_or_graph"});
+    }
     const injected = (await memoryPort.loadInjectedContext({
+      crossProjectText,
       prompt: cleanPrompt,
       maxRelevant: cfg.recallLimit ?? 5,
       maxChars: cfg.maxContextChars ?? 8000,
@@ -443,7 +526,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       text: string;
       chars: number;
       truncated: boolean;
-      relevant: Array<{ path: string }>;
+      relevant: Array<{ path: string; drift?: {status:string} }>;
     };
     if (injected.empty || !injected.text) return;
 
@@ -457,6 +540,8 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     services.trace.record(ctx, "memory_context_injected", {
       chars: injected.chars,
       relevantCount: injected.relevant.length,
+      driftedCount: injected.relevant.filter(n=>["drifted","missing"].includes(n.drift?.status ?? "")).length,
+      verifiedCount: injected.relevant.filter(n=>n.drift?.status==="verified").length,
       truncated: injected.truncated,
       indexIncluded: Boolean(injected.indexIncluded)
     });

@@ -1,6 +1,7 @@
 /**
  * 会话标题清洗、占位符识别与自动命名推导纯函数（主进程索引、AgentBridge 与渲染层共享单一事实源）。
  */
+import { redactSecretText } from "#protocol/secrets";
 
 const EQUAXIS_PAIRED_TAG_RE = /<(equaxis_[a-z0-9_]+)\b[^>]*>[\s\S]*?<\/\1>/gi;
 const EQUAXIS_STRAY_TAG_RE = /<\/?equaxis_[a-z0-9_]+\b[^>]*>/gi;
@@ -12,6 +13,16 @@ const ANSI_ESCAPE_RE = /\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07]*(?:\x07|\x1B\\)|
 export function stripAnsiEscapes(raw: string | undefined | null): string {
   if (typeof raw !== "string" || !raw) return "";
   return raw.replace(ANSI_ESCAPE_RE, "");
+}
+
+/** Old titles can cut a token before it reaches the full credential detector's minimum length. */
+export function redactSessionPreview(raw: string | undefined | null): string {
+  if (!raw) return "";
+  const text = stripAnsiEscapes(raw)
+    .replace(/\b(Bearer\s+)[a-z0-9._~+/-]+=*/gi, "$1•••")
+    .replace(/((?:\b|_)api[-_ ]?key["']?\s*[:=：]\s*["']?)[a-z0-9._~+/-]+=*/gi, "$1•••")
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_-]*/gi, "•••");
+  return redactSecretText(text, { mode: "full" }).replace(/\[REDACTED\]/g, "•••");
 }
 
 /**
@@ -86,7 +97,7 @@ export function deriveSessionTitleFromMessage(
   raw: string | undefined | null,
   maxLength = 48
 ): string {
-  const cleaned = stripEquaxisControlBlocks(raw);
+  const cleaned = redactSessionPreview(stripEquaxisControlBlocks(raw));
   if (!cleaned || maxLength <= 0) return "";
   if (cleaned.length <= maxLength) return cleaned;
   return cleaned.slice(0, maxLength).trim();
@@ -100,15 +111,15 @@ export function resolveSessionDisplayTitle(
   customName?: string | null
 ): string {
   const custom = typeof customName === "string" ? customName.trim() : "";
-  if (custom) return custom;
+  if (custom) return redactSessionPreview(custom);
 
   const rawName = typeof session.name === "string" ? session.name.trim() : "";
   if (rawName && !isPlaceholderSessionName(rawName, session.id)) {
-    return rawName;
+    return redactSessionPreview(rawName);
   }
 
   const fromFirst = deriveSessionTitleFromMessage(session.firstMessage);
   if (fromFirst) return fromFirst;
 
-  return rawName || session.id.slice(0, 8);
+  return redactSessionPreview(rawName) || session.id.slice(0, 8);
 }

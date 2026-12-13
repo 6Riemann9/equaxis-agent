@@ -7,25 +7,25 @@ interface WebCrawlerExtensionOptions {
 }
 
 const WEB_SEARCH_PARAMS = Type.Object({
-  query: Type.String({ minLength: 1, description: "Search query" }),
-  maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, default: 5, description: "Max results" })),
-  domains: Type.Optional(Type.Array(Type.String(), { maxItems: 8, description: "Domain allowlist" })),
-  freshness: Type.Optional(Type.Union([Type.Literal("day"), Type.Literal("week"), Type.Literal("month"), Type.Literal("year")], { description: "Recency filter" })),
-  fetchTop: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, default: 0, description: "Fetch Markdown for top N results" })),
+  query: Type.String({ minLength: 1 }),
+  maxResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 10, default: 5 })),
+  domains: Type.Optional(Type.Array(Type.String(), { maxItems: 8 })),
+  freshness: Type.Optional(Type.Union([Type.Literal("day"), Type.Literal("week"), Type.Literal("month"), Type.Literal("year")])),
+  fetchTop: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, default: 0 })),
   provider: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("tavily"), Type.Literal("brave"), Type.Literal("serper"), Type.Literal("exa"), Type.Literal("duckduckgo"), Type.Literal("bing"), Type.Literal("wikipedia")], { default: "auto" })),
-  timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 30000, default: 12000, description: "Timeout (ms)" }))
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 30000, default: 12000 }))
 });
 
 const WEB_CRAWL_PARAMS = Type.Object({
-  url: Type.Optional(Type.String({ description: "Single HTTP(S) URL" })),
-  urls: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 5, description: "Batch HTTP(S) URLs (up to 5)" })),
-  format: Type.Optional(Type.Union([Type.Literal("markdown"), Type.Literal("text")], { default: "markdown", description: "Output format" })),
-  maxPages: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, default: 1, description: "Max pages" })),
-  maxDepth: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, default: 0, description: "Link depth" })),
-  sameOrigin: Type.Optional(Type.Boolean({ default: true, description: "Stay on start origin" })),
-  includeLinks: Type.Optional(Type.Boolean({ default: false, description: "Include extracted links" })),
-  maxCharsPerPage: Type.Optional(Type.Integer({ minimum: 500, maximum: 30000, default: 10000, description: "Max chars per page" })),
-  timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 30000, default: 12000, description: "Timeout (ms)" }))
+  url: Type.Optional(Type.String()),
+  urls: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 5 })),
+  format: Type.Optional(Type.Union([Type.Literal("markdown"), Type.Literal("text")], { default: "markdown" })),
+  maxPages: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, default: 1 })),
+  maxDepth: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, default: 0 })),
+  sameOrigin: Type.Optional(Type.Boolean({ default: true })),
+  includeLinks: Type.Optional(Type.Boolean({ default: false })),
+  maxCharsPerPage: Type.Optional(Type.Integer({ minimum: 500, maximum: 30000, default: 10000 })),
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 1000, maximum: 30000, default: 12000 }))
 });
 
 export default function webCrawlerExtension(pi: ExtensionAPI, options: WebCrawlerExtensionOptions = {}): void {

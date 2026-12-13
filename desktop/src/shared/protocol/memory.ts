@@ -51,3 +51,40 @@ export interface MemoryEntityDetail {
   neighbors: Array<{ name: string; degree: number }>;
   error?: string;
 }
+
+export interface CrossProjectEntry {
+  id: string;
+  title: string;
+  content: string;
+  projectRoot: string;
+  category: string;
+  status: string;
+  decayedConfidence: number;
+  evidenceCount: number;
+  observedAt: string;
+  premise?: string;
+}
+
+export interface CrossProjectOverview {
+  enabled: boolean;
+  authorizedProjects: string[];
+  entries: CrossProjectEntry[];
+}
+
+export interface CrossProjectChange {
+  enabled?: boolean;
+  project?: string;
+  authorized?: boolean;
+}
+
+export interface RefineProposal {
+  id: string;
+  kind: "file" | "prompt" | "note" | "config";
+  target: string;
+  reason: string;
+  diff: string;
+  status: "pending" | "applied" | "rejected" | "rolled_back";
+  createdAt: string;
+}
+export interface RefineAction { cwd: string; id: string }
+export interface RefineResult { conflict: boolean; proposals: RefineProposal[] }

@@ -214,8 +214,17 @@ pub(super) fn apply_writable_and_protected_acls(
                 continue;
             }
             acl_guard.track(&p);
-            if let Ok(true) = apply_low_mandatory_label(&p) {
-                acl_guard.track_label(&p);
+            match apply_low_mandatory_label(&p) {
+                Ok(true) => acl_guard.track_label(&p),
+                Err(err) if p == Path::new(root_str) && acl_guard.write_root_warning.is_none() => {
+                    // A failed label keeps the stricter OS policy. Reads remain possible.
+                    acl_guard.write_root_warning = Some(format!(
+                        "[SANDBOX_WRITE_ROOT] Windows could not label {} for sandbox writes. Use a workspace owned and fully controlled by your account. {}",
+                        p.display(), err
+                    ));
+                }
+                // Individual read-only descendants should not block the rest of the workspace.
+                _ => {}
             }
         }
     }

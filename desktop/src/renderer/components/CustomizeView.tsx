@@ -1,8 +1,9 @@
+import { RefineTab } from "./RefineTab";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowRight,
-  BrainCircuit,
+  BrainCircuit, ClipboardCheck,
   Check,
   CheckCircle2,
   Copy,
@@ -30,7 +31,7 @@ import { getDesktopClient } from "../lib/client";
 import { useT, type I18nKey } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 
-type CustomizeTab = "connectors" | "skills" | "harness" | "memory";
+type CustomizeTab = "connectors" | "skills" | "harness" | "memory" | "refine";
 
 interface ConnectorDescriptor {
   id: string;
@@ -88,8 +89,7 @@ export const CustomizeView: React.FC = () => {
 
   const refreshGovernance = useDesktopStore((s) => s.refreshGovernance);
   const searchMemory = useDesktopStore((s) => s.searchMemory);
-  const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
-  const sendPrompt = useDesktopStore((s) => s.sendPrompt);
+  const insertCommandInChat = useDesktopStore((s) => s.insertCommandInChat);
   const setTopMode = useDesktopStore((s) => s.setTopMode);
   const setSidebarView = useDesktopStore((s) => s.setSidebarView);
   const openPane = useDesktopStore((s) => s.openPane);
@@ -284,26 +284,13 @@ export const CustomizeView: React.FC = () => {
     return counts;
   }, [slashCommands]);
 
-  const handleTryCommand = (cmd: SlashCommandItem, runImmediately: boolean) => {
-    const text = `/${cmd.name}${runImmediately ? "" : " "}`;
-    const switchingMode = useDesktopStore.getState().topMode !== "code";
+  const runImmediately = (cmd: SlashCommandItem) => {
     setSidebarView("sessions");
     setTopMode("code");
     openPane("chat");
-    if (runImmediately) {
-      if (switchingMode) {
-        window.setTimeout(() => {
-          void useDesktopStore.getState().sendPrompt(text.trim(), []);
-        }, 120);
-      } else {
-        void sendPrompt(text.trim(), []);
-      }
-    } else {
-      const existingDraft = useDesktopStore.getState().composerDraft;
-      setComposerDraft(
-        existingDraft.trim() ? `${existingDraft.replace(/\s+$/, "")}\n${text}` : text
-      );
-    }
+    // Resolve the destination immediately, before another session can take focus.
+    const state = useDesktopStore.getState();
+    void state.sendPrompt(`/${cmd.name}`, [], { targetSessionId: state.activeSessionId ?? undefined });
   };
 
   // Doctor 检查统计
@@ -427,7 +414,8 @@ export const CustomizeView: React.FC = () => {
     { id: "connectors", label: "Connectors (MCP)", icon: Plug },
     { id: "skills", label: "Skills & Commands", icon: Sparkles },
     { id: "harness", label: "Equaxis Harness", icon: ShieldCheck },
-    { id: "memory", label: "Memory & Knowledge Graph", icon: BrainCircuit }
+    { id: "memory", label: "Memory & Knowledge Graph", icon: BrainCircuit },
+    { id: "refine", label: t("sx.refine.title"), icon: ClipboardCheck }
   ];
 
   return (
@@ -468,7 +456,7 @@ export const CustomizeView: React.FC = () => {
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setActiveTab(tab.id)}
+                  data-testid={"customize-"+tab.id} onClick={() => setActiveTab(tab.id)}
                   className={`relative inline-flex items-center gap-2 rounded-t-xl border-b-2 px-3.5 py-2.5 text-[12.5px] font-medium transition-colors ${
                     active
                       ? "border-[var(--accent-primary)] bg-[var(--bg-canvas)] text-[var(--text-primary)]"
@@ -492,6 +480,7 @@ export const CustomizeView: React.FC = () => {
       <div className="flex-1 overflow-y-auto px-6 py-6">
         <div className="mx-auto max-w-6xl">
           {/* 1. Connectors (MCP) */}
+          {activeTab === "refine" && <RefineTab key={cwd} cwd={cwd} refreshing={refreshing} />}
           {activeTab === "connectors" && (
             <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5">
@@ -689,7 +678,9 @@ export const CustomizeView: React.FC = () => {
                       <div className="flex shrink-0 flex-col gap-1.5">
                         <button
                           type="button"
-                          onClick={() => handleTryCommand(cmd, false)}
+                          data-command-insert={cmd.name}
+                          title={t("sx.customize.tryHint")}
+                          onClick={() => insertCommandInChat(cmd.name)}
                           className="inline-flex items-center justify-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
                         >
                           <ArrowRight className="h-3 w-3" />
@@ -697,7 +688,8 @@ export const CustomizeView: React.FC = () => {
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleTryCommand(cmd, true)}
+                          data-command-execute={cmd.name}
+                          onClick={() => runImmediately(cmd)}
                           className="inline-flex items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                         >
                           <Play className="h-2.5 w-2.5 text-[var(--accent-primary)]" />

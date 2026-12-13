@@ -373,6 +373,21 @@
             "warnAtFraction"
           ],
           "properties": {
+            "warnThresholds": {
+              "type": "array",
+              "uniqueItems": true,
+              "maxItems": 20,
+              "items": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "exclusiveMaximum": 1
+              }
+            },
+            "slowToolThresholdMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 600000
+            },
             "enabled": {
               "type": "boolean"
             },
@@ -452,6 +467,39 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "crossProject": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "authorizedProjects": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "storeDir": {
+              "type": "string"
+            },
+            "recallLimit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 30
+            },
+            "minConfidence": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "halfLifeDays": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3650
+            }
+          }
+        },
         "enabled": {
           "type": "boolean"
         },
@@ -977,6 +1025,26 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "maxPins": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64
+            },
+            "maxPinTotalBytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65536
+            },
+            "maxPinItemBytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16384
+            },
+            "maxDiscardedBranches": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 128
+            },
             "spillByteLimit": { "type": "integer", "minimum": 4096, "maximum": 524288 },
             "spillLineLimit": { "type": "integer", "minimum": 50, "maximum": 5000 },
             "headLines": { "type": "integer", "minimum": 10, "maximum": 500 },

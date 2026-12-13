@@ -83,7 +83,13 @@ export const ImageDiffViewer: React.FC<ImageDiffViewerProps> = ({
   }, [cwd, file.path, file.oldPath, initialDiff]);
 
   const measureImageDims = (sideKey: "before" | "after", img: HTMLImageElement | null) => {
-    if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) return;
+    if (!img) return;
+    if (!img.complete) {
+      const onLoad = () => measureImageDims(sideKey, img);
+      img.addEventListener("load", onLoad, { once: true });
+      return () => img.removeEventListener("load", onLoad);
+    }
+    if (img.naturalWidth <= 0 || img.naturalHeight <= 0) return;
     const width = img.naturalWidth;
     const height = img.naturalHeight;
     setMeasuredDims((prev) => {
@@ -138,10 +144,9 @@ export const ImageDiffViewer: React.FC<ImageDiffViewerProps> = ({
                 src={side.dataUri}
                 alt={`${file.path} (${title})`}
                 ref={(img) => measureImageDims(sideKey, img)}
-                onLoad={(e) => measureImageDims(sideKey, e.currentTarget)}
                 className="max-h-[280px] max-w-full rounded object-contain"
               />
-              <span className="pointer-events-none absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+              <span className="pointer-events-none absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
                 <Expand className="h-2.5 w-2.5" />
               </span>
             </button>

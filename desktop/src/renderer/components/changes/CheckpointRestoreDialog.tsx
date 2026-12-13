@@ -91,11 +91,13 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
   const t = createTranslator(resolvedLocale);
   const [showAllRestored, setShowAllRestored] = useState(false);
   const [showAllDeleted, setShowAllDeleted] = useState(false);
+  const [showAllRetained, setShowAllRetained] = useState(false);
   const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setShowAllRestored(false);
     setShowAllDeleted(false);
+    setShowAllRetained(false);
   }, [preview?.checkpoint.id, preview?.mode]);
 
   useFocusTrap(dialogRef, {
@@ -111,9 +113,12 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
   const isSyncMode = mode === "code_and_chat";
   const restoredFiles = dryRunResult.restoredFiles ?? [];
   const deletedFiles = dryRunResult.deletedFiles ?? [];
+  const retainedFiles = dryRunResult.retainedFiles ?? [];
+  const nothingToRestore = !isSyncMode && !restoredFiles.length && !deletedFiles.length && retainedFiles.length > 0;
 
   const modalNode = (
     <div
+      role="presentation"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !restoring) onCancel();
@@ -125,7 +130,7 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
         aria-modal="true"
         aria-label={checkpoint.label || checkpoint.id}
         data-testid="checkpoint-restore-confirm-dialog"
-        className="w-full max-w-lg rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 font-sans text-[var(--text-primary)] shadow-2xl"
+        className="max-h-full w-full max-w-lg overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 font-sans text-[var(--text-primary)] shadow-2xl"
       >
         {/* 标题、快照时间与回滚模式徽章 */}
         <div className="flex items-start justify-between gap-3 border-b border-[var(--border-subtle)] pb-3">
@@ -164,6 +169,11 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
         </div>
 
         <div className="mt-3 space-y-2.5">
+          {dryRunResult.backend === "workspace-guard" && (
+            <div role="note" className="rounded-lg bg-[var(--status-warn-soft)] p-3 text-xs text-[var(--status-warn)]">
+              {t("sx.live.limitedRestore")}
+            </div>
+          )}
           {/* 区块 1：将被恢复的文件 */}
           <div
             data-testid="checkpoint-preview-restored-files"
@@ -225,7 +235,26 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
             />
           </div>
 
-          {/* 区块 3：将被回退的对话轮数 */}
+          {retainedFiles.length > 0 && (
+            <div
+              data-testid="checkpoint-preview-retained-files"
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-chrome)]/50 p-2.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                <span>{t("checkpoint.filesToKeep")}</span>
+                <span className="font-mono text-[10.5px]">{retainedFiles.length}</span>
+              </div>
+              <PreviewFileList
+                files={retainedFiles}
+                emptyText=""
+                expanded={showAllRetained}
+                onToggleExpand={() => setShowAllRetained(true)}
+                locale={t.locale}
+              />
+            </div>
+          )}
+
+          {/* 对话影响 */}
           <div
             data-testid="checkpoint-preview-chat-turns"
             className={`rounded-lg border p-2.5 ${
@@ -280,13 +309,13 @@ export const CheckpointRestoreDialog: React.FC<CheckpointRestoreDialogProps> = (
           <button
             type="button"
             data-testid="checkpoint-confirm-execute-btn"
-            disabled={restoring}
+            disabled={restoring || nothingToRestore}
             onClick={onConfirm}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
           >
             {isSyncMode ? <Undo2 className="h-3.5 w-3.5" /> : <RotateCcw className="h-3.5 w-3.5" />}
             <span>
-              {restoring ? t("checkpoint.restoring") : t("checkpoint.confirmRestore")}
+              {restoring ? t("checkpoint.restoring") : nothingToRestore ? t("checkpoint.noFilesToRestore") : t("checkpoint.confirmRestore")}
             </span>
           </button>
         </div>

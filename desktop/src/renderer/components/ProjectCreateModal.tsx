@@ -17,6 +17,10 @@ import { useFocusTrap } from "../lib/useFocusTrap";
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
 
+function preventImeSubmit(event: React.KeyboardEvent<HTMLInputElement>) {
+  if (event.key === "Enter" && isImeComposingKeyEvent(event)) event.preventDefault();
+}
+
 const INVALID_FOLDER_CHARS_RE = /[:*?"<>|\u0000-\u001f]/;
 
 /**
@@ -314,6 +318,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
 
   return createPortal(
     <div
+      role="presentation"
       data-testid="project-create-modal"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
       onMouseDown={(e) => {
@@ -389,19 +394,16 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
           {mode === "create" ? (
             <form
               onSubmit={(e) => void handleCreateSubmit(e)}
-              onKeyDown={(e) => {
-                if (isImeComposingKeyEvent(e) && e.key === "Enter") {
-                  e.preventDefault();
-                }
-              }}
               className="space-y-3.5"
             >
               <div>
-                <label className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                <label htmlFor="project-create-name-input" className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
                   {t("vm.projectModal.folderNameLabel")}
                 </label>
                 <input
                   ref={nameInputRef}
+                  id="project-create-name-input"
+                  onKeyDown={preventImeSubmit}
                   data-testid="project-create-name-input"
                   value={folderName}
                   onChange={(e) => setFolderName(e.target.value)}
@@ -411,11 +413,13 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
               </div>
 
               <div>
-                <label className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                <label htmlFor="project-create-parent-input" className="mb-1.5 block text-[11.5px] font-medium text-[var(--text-secondary)]">
                   {t("vm.projectModal.locationLabel")}
                 </label>
                 <div className="flex items-center gap-2">
                   <input
+                    id="project-create-parent-input"
+                    onKeyDown={preventImeSubmit}
                     data-testid="project-create-parent-input"
                     value={parentDir}
                     onChange={(e) => setParentDir(e.target.value)}
@@ -444,7 +448,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
               </div>
 
               {error && (
-                <div className="flex items-start gap-2 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]">
+                <div role="alert" className="flex items-start gap-2 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span className="flex-1 break-all">{error}</span>
                 </div>
@@ -488,6 +492,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                     <Search className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
                     <input
                       data-testid="project-open-filter-input"
+                      aria-label={t("vm.projectModal.filterPlaceholder")}
                       value={projectFilter}
                       onChange={(e) => setProjectFilter(e.target.value)}
                       placeholder={t("vm.projectModal.filterPlaceholder")}
@@ -626,11 +631,8 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
                   <input
                     value={manualOpenPath}
                     onChange={(e) => setManualOpenPath(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (isImeComposingKeyEvent(e) && e.key === "Enter") {
-                        e.preventDefault();
-                      }
-                    }}
+                    onKeyDown={preventImeSubmit}
+                    aria-label={t("vm.projectModal.manualPathPlaceholder")}
                     placeholder={t("vm.projectModal.manualPathPlaceholder")}
                     className="h-8.5 min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
                   />
@@ -645,7 +647,7 @@ export const ProjectCreateModal: React.FC<ProjectCreateModalProps> = ({
               </div>
 
               {error && (
-                <div className="flex items-start gap-2 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]">
+                <div role="alert" className="flex items-start gap-2 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                   <span className="flex-1 break-all">{error}</span>
                 </div>

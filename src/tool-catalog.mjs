@@ -2,6 +2,21 @@ import { selectWithinBudget } from "./context-budget.mjs";
 import { parseConnectorToolTarget, resolveConnectorToolPolicy } from "./policy.mjs";
 
 const DEFAULT_TOOLS = [
+  { name:"context_pin", namespace:"context", connector:"context", summary:"Pin key facts or discard an exploration before compaction.", keywords:["pin","discard","compaction","钉选","上下文","压缩"] },
+  { name:"cross_project_memory", namespace:"memory", connector:"memory", summary:"Search or share experience across authorized projects.", keywords:["cross-project","experience","跨项目","经验"] },
+  { name:"refine_propose", namespace:"refine", connector:"refine", summary:"Propose an editable file or config change for human review.", keywords:["propose","proposal","提案","建议","样板"] },
+  { name:"schedule_manage", namespace:"automation", connector:"automation", summary:"List or request individual approval to change a scheduled task.", keywords:["cron","schedule","automation","定时","计划任务","自动化"] },
+  { name:"notify_user", namespace:"automation", connector:"automation", summary:"Notify the user through existing channels.", keywords:["notify","notification","通知","提醒"] },
+  { name: "code_graph_query", namespace: "code_graph", connector: "code_graph", summary: "Trace symbol callers, callees, importers and impact across files.", keywords: ["impact","dead_code","callers","callees","importers","refactor","truncat","调用链","影响面","跨文件","重构","大文件","截断","死代码"] },
+  { name: "code_graph_rebuild", namespace: "code_graph", connector: "code_graph", summary: "Rebuild the project code graph.", keywords: ["reindex","rebuild","重建索引","更新图谱"] },
+  { name: "ast_inspect", namespace: "ast", connector: "ast", summary: "Locate JavaScript and TypeScript symbols and references.", keywords: ["symbol","refactor","rename","truncat","重构","定位","符号","跨文件","截断","大文件"] },
+  { name: "ast_rename", namespace: "ast", connector: "ast", summary: "Preview or apply a symbol rename across files.", keywords: ["refactor","rename","重命名","重构","跨文件"] },
+  { name: "checkpoint_diff", namespace: "checkpoint", connector: "checkpoint", summary: "Show the current session's changes and diff.", keywords: ["diff","changes","改动","差异","检查点"] },
+  { name: "checkpoint_undo", namespace: "checkpoint", connector: "checkpoint", summary: "Preview or undo one file edited by this session.", keywords: ["undo","rollback","revert","撤销","回滚","还原"] },
+  { name: "browser_action", namespace: "browser", connector: "browser",
+    summary: "Inspect page layout, rendered DOM, collapsible regions, screenshots and browser diagnostics.",
+    keywords: ["browser", "ui", "css", "style", "layout", "visual", "render", "preview", "screenshot", "snapshot",
+      "dom", "collapsible", "details", "aria-expanded", "界面", "样式", "排版", "预览", "截图", "视觉", "折叠", "展开", "前端"] },
   { name: "read", namespace: "workspace", connector: "filesystem", summary: "Read a text file inside the current workspace.", keywords: ["read", "file", "文件", "查看"] },
   { name: "write", namespace: "workspace", connector: "filesystem", summary: "Create or replace a workspace file.", keywords: ["write", "create", "file", "写入", "创建"] },
   { name: "edit", namespace: "workspace", connector: "filesystem", summary: "Apply a targeted edit to a workspace file.", keywords: ["edit", "patch", "modify", "修改", "编辑"] },
@@ -14,6 +29,12 @@ const DEFAULT_TOOLS = [
   { name: "todo_write", namespace: "tasks", connector: "task-graph", summary: "Create or replace structured session checklist items with dependencies.", keywords: ["todo", "todo_write", "checklist", "plan", "待办", "任务清单"] },
   { name: "task_update", namespace: "tasks", connector: "task-graph", summary: "Atomically update a task item status, dependencies, owner, or completion evidence.", keywords: ["task", "task_update", "progress", "blocked", "任务更新"] },
   { name: "task_list", namespace: "tasks", connector: "task-graph", summary: "Query the session task graph filtered by status, owner, or readiness.", keywords: ["task", "task_list", "todos", "status", "任务列表"] },
+  { name: "goal_status", namespace: "goal", connector: "goal-state", summary: "Inspect active persistent project goals, milestones, and progress.", keywords: ["goal", "goal_status", "milestone", "objective", "target", "长期目标", "目标状态", "里程碑"] },
+  { name: "goal_manage", namespace: "goal", connector: "goal-state", summary: "Create, update, advance milestones, or close a persistent project goal.", keywords: ["goal", "goal_manage", "milestone", "objective", "create", "complete", "目标管理", "设置目标", "推进里程碑"] },
+  { name: "subagent_schedule", namespace: "subagent", connector: "subagent-runtime", summary: "Schedule a DAG of isolated subagents with automatic upstream result handoff.", keywords: ["subagent", "subagent_schedule", "dag", "parallel", "delegate", "pipeline", "子代理", "并行编排", "委派"] },
+  { name: "subagent_spawn", namespace: "subagent", connector: "subagent-runtime", summary: "Spawn a single isolated subagent with optional worktree, role, and dependencies.", keywords: ["subagent", "subagent_spawn", "spawn", "delegate", "background", "子代理", "派生"] },
+  { name: "subagent_wait", namespace: "subagent", connector: "subagent-runtime", summary: "Wait for one or more subagents to settle with optional timeoutMs and abort support.", keywords: ["subagent", "subagent_wait", "wait", "collect", "join", "子代理", "等待结果"] },
+  { name: "subagent_check", namespace: "subagent", connector: "subagent-runtime", summary: "Non-blocking progress and status peek for a running or settled subagent.", keywords: ["subagent", "subagent_check", "check", "poll", "progress", "子代理", "进度检查"] },
   { name: "swarm", namespace: "swarm", connector: "swarm-runtime", summary: "Coordinate named swarm workers, shared message board, worktrees, and model switching.", keywords: ["swarm", "worker", "multi-agent", "worktree", "协作", "多智能体"] },
   { name: "post_message", namespace: "swarm", connector: "swarm-runtime", summary: "Post a message onto the shared swarm board and wake @mentioned workers.", keywords: ["swarm", "post", "message", "board", "reply", "mention", "公告板", "消息板", "回报"] },
   { name: "read_board", namespace: "swarm", connector: "swarm-runtime", summary: "Read swarm message board entries oldest first (supports since cursor or seqs).", keywords: ["swarm", "read", "board", "messages", "reply", "replies", "公告板", "消息板"] },
@@ -27,6 +48,19 @@ const DEFAULT_TOOLS = [
 ];
 
 const tokenize = (value) => String(value ?? "").toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);
+
+export function scoreScenarioBoost(tool, query, tokens) {
+  if (tokens.includes(tool.name)) return 40;
+  const graph = tool.name === "code_graph_query";
+  const inspect = tool.name === "ast_inspect";
+  if (graph && /callers|callees|importers|impact|dead_code|调用链|影响面|死代码/.test(query)) return 4;
+  if (/rename|refactor|重命名|重构/.test(query)) {
+    if (tool.name === "ast_rename") return 4;
+    if (inspect || graph) return 3;
+  }
+  if (/truncat|large file|cross.file|大文件|截断|跨文件|符号定位/.test(query)) return graph ? 3 : inspect ? 2 : 0;
+  return 0;
+}
 
 function scoreTool(tool, queryTokens) {
   const nameTokens = tokenize(tool.name.replaceAll("_", " "));
@@ -206,7 +240,7 @@ export function createToolCatalog(entries = DEFAULT_TOOLS) {
         .filter((tool) => !namespace || tool.namespace === namespace)
         .map((tool) => {
           const annotated = policies ? annotateCatalogEntryPolicy(tool, policies, options) : null;
-          return { tool, annotated, score: scoreTool(tool, queryTokens) };
+          return { tool, annotated, score: scoreTool(tool, queryTokens) + scoreScenarioBoost(tool, String(query).toLowerCase(), queryTokens) };
         })
         .filter(({ annotated, score }) => {
           if (annotated && excludeBlocked && annotated.policy === "block") return false;

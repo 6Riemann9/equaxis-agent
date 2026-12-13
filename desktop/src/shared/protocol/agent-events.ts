@@ -3,7 +3,7 @@
  */
 
 import type { ApprovalDecision, ApprovalItem, ApprovalOutcome } from "./approvals-background.js";
-import type { AskUserToolData, ToolExecutionCard } from "./chat.js";
+import type { AskUserToolData, ChatMessageUsage, ChatVerification, ToolExecutionCard } from "./chat.js";
 import type { SwarmBoardMessage, SwarmOverviewSnapshot } from "./swarm.js";
 import type { SessionTaskGraph } from "./todos.js";
 
@@ -17,6 +17,7 @@ export type AgentStreamEvent =
   | {
       sessionId: string;
       type: "tool_end";
+      execution?: ToolExecutionCard["execution"];
       messageId: string;
       toolId: string;
       status: "done" | "error" | "aborted";
@@ -27,10 +28,29 @@ export type AgentStreamEvent =
       askUser?: AskUserToolData;
       cursor?: number;
     }
-  | { sessionId: string; type: "message_end"; messageId: string; planPending?: boolean; expectingTools?: boolean; aborted?: boolean; cursor?: number }
+  | {
+      sessionId: string;
+      type: "message_end";
+      messageId: string;
+      planPending?: boolean;
+      expectingTools?: boolean;
+      aborted?: boolean;
+      usage?: ChatMessageUsage;
+      cursor?: number;
+    }
   | { sessionId: string; type: "thinking_level_changed"; level: string; cursor?: number }
   | { sessionId: string; type: "error"; message: string; cursor?: number }
   | { sessionId: string; type: "agent_end"; cursor?: number }
+  | {
+      sessionId: string;
+      type: "verification";
+      entryId: string;
+      proposalEntryId?: string;
+      at: number;
+      verification: ChatVerification;
+      text: string;
+      cursor?: number;
+    }
   | { sessionId: string; type: "system_notice"; level: "info" | "warn" | "error"; message: string; cursor?: number }
   | { sessionId: string; type: "approval_requested"; approval: ApprovalItem; cursor?: number }
   | {
@@ -42,6 +62,7 @@ export type AgentStreamEvent =
       reason?: string;
       cursor?: number;
     }
+  | { sessionId: string; type: "notification_dispatch"; title: string; body: string; cursor?: number }
   | { sessionId: string; type: "todo_updated"; graph: SessionTaskGraph; cursor?: number }
   | { sessionId: string; type: "swarm_updated"; overview: SwarmOverviewSnapshot; cursor?: number }
   | {

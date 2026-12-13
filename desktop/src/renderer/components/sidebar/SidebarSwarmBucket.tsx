@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type { DesktopSessionInfo } from "@shared/protocol";
+import { redactSessionPreview } from "@shared/session-naming";
 import { useT, type Locale } from "../../lib/i18n";
 import { parseSwarmWorkerSession } from "../../lib/swarm-sessions";
 import { PixelBeeAvatar } from "../swarm/PixelBeeAvatar";
@@ -94,7 +95,7 @@ export const SidebarSwarmBucket: React.FC<SidebarSwarmBucketProps> = ({
         >
           {swarmItems.map((item) => {
             const parsed = parseSwarmWorkerSession(item);
-            const workerName = parsed?.workerName || item.name || item.id.slice(0, 10);
+            const workerName = redactSessionPreview(parsed?.workerName || item.name) || item.id.slice(0, 10);
             const isActive = item.id === activeSessionId;
             return (
               <button
@@ -102,7 +103,7 @@ export const SidebarSwarmBucket: React.FC<SidebarSwarmBucketProps> = ({
                 type="button"
                 data-testid={`sidebar-swarm-item-${item.id}`}
                 onClick={() => onSelectSession(item)}
-                title={item.firstMessage || workerName}
+                title={redactSessionPreview(item.firstMessage) || workerName}
                 className={`flex h-6.5 w-full items-center justify-between gap-1.5 rounded px-1.5 text-left text-[11px] transition-colors ${
                   isActive
                     ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"

@@ -1,10 +1,74 @@
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { defineConfig } from "vite";
+import { gzipSync } from "node:zlib";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { MESSAGES } from "./src/renderer/lib/locales";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+/** Each translation key occurs in both dictionaries. Emit it once, keeping the
+ * synchronous API but skipping the per-category object spreads on startup. */
+function compactTranslations(): Plugin {
+  return {
+    name: "equaxis-translations",
+    apply: (config, env) => env.command === "build" && !config.build?.watch,
+    enforce: "pre",
+    transform(_source, id) {
+      if (!id.replace(/\\/g, "/").endsWith("/src/renderer/lib/locales/index.ts")) return null;
+      const keys = Object.keys(MESSAGES.zh) as Array<keyof typeof MESSAGES.zh>;
+      const enKeys = Object.keys(MESSAGES.en);
+      // Preserve enumeration order if a future locale uses a different order.
+      if (keys.length !== enKeys.length || keys.some((key, i) => enKeys[i] !== key)) return null;
+      const rows = keys.flatMap((key) => [key, MESSAGES.zh[key], MESSAGES.en[key]]);
+      return {
+        code: `
+          function createMessages() {
+            const rows = ${JSON.stringify(rows)};
+            const zh = {}, en = {};
+            for (let i = 0; i < rows.length; i += 3) {
+              const key = rows[i];
+              zh[key] = rows[i + 1];
+              en[key] = rows[i + 2];
+            }
+            return { zh, en };
+          }
+          export const MESSAGES = createMessages();
+          export const { zh: zhMessages, en: enMessages } = MESSAGES;
+          export * from "./zh";
+          export * from "./en";
+        `,
+        map: null
+      };
+    }
+  };
+}
+
+/** Keep Shiki's exact grammar and dependency list. Only inflate these large,
+ * repetitive TextMate patterns on the first C++ highlight, including file://. */
+function compressCppGrammars(): Plugin {
+  return {
+    name: "equaxis-cpp-grammar",
+    apply: "build",
+    enforce: "pre",
+    transform(source, id) {
+      if (!/\/@shikijs\/langs\/dist\/cpp(?:-macro)?\.mjs$/.test(id.replace(/\\/g, "/"))) return null;
+      // If Shiki changes its data format leave it untouched. The bundle size
+      // test will flag a regression without compromising grammar semantics.
+      const match = /const lang = Object\.freeze\(JSON\.parse\(("(?:[^"\\]|\\.)*")\)\)/.exec(source);
+      if (!match) return null;
+      const raw: string = JSON.parse(match[1]);
+      const payload = gzipSync(raw, { level: 9 }).toString("base64");
+      const inflate = `
+        const bytes = Uint8Array.from(atob("${payload}"), c => c.charCodeAt(0));
+        const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+        const lang = Object.freeze(await new Response(stream).json());
+      `;
+      return { code: source.replace(match[0], inflate), map: null };
+    }
+  };
+}
 
 /** 将第三方重型依赖与 Vite 运行时辅助模块稳定拆分至独立 chunk，压降首屏入口体积 */
 function resolveManualChunk(id: string): string | undefined {
@@ -12,6 +76,9 @@ function resolveManualChunk(id: string): string | undefined {
   if (normalized.endsWith(".css")) {
     return undefined;
   }
+
+  // Keep built-in synchronous translations cacheable across UI-only changes.
+  if (normalized.includes("/src/renderer/lib/locales/")) return "translations";
 
   // 将 Vite 动态导入预加载辅助函数与 CommonJS 桥接辅助函数归入 vendor，
   // 避免被 Rollup 误归入 shiki 等惰性 chunk 导致首屏静态反向依赖 shiki
@@ -26,12 +93,19 @@ function resolveManualChunk(id: string): string | undefined {
     return undefined;
   }
 
-  // Shiki 语法高亮：核心引擎与纯 JS 正则引擎归入 shiki chunk，收敛后的语言与主题各自按需拆分为惰性 chunk
+  // Shiki 语法高亮：主题合并至惰性 shiki-themes，常用小语种合并至 shiki-langs-extra，保留核心与大型语言按需拆包
+  if (
+    normalized.includes("/node_modules/@shikijs/themes/") ||
+    normalized.includes("/node_modules/shiki/dist/themes/")
+  ) {
+    return "shiki-themes";
+  }
+  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:json|toml|yaml|diff|rust|sql)\.mjs$/.test(normalized)) {
+    return "shiki-langs-extra";
+  }
   if (
     normalized.includes("/node_modules/@shikijs/langs/") ||
-    normalized.includes("/node_modules/@shikijs/themes/") ||
-    normalized.includes("/node_modules/shiki/dist/langs/") ||
-    normalized.includes("/node_modules/shiki/dist/themes/")
+    normalized.includes("/node_modules/shiki/dist/langs/")
   ) {
     return undefined;
   }
@@ -76,9 +150,11 @@ function resolveManualChunk(id: string): string | undefined {
 
 export default defineConfig({
   base: "./",
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), compactTranslations(), compressCppGrammars()],
   resolve: {
     alias: {
+      "#protocol/schedule-spec": resolve(__dirname, "../packages/protocol/schedule-spec.mjs"),
+      "#protocol/secrets": resolve(__dirname, "../packages/protocol/secrets.mjs"),
       "@": resolve(__dirname, "src/renderer"),
       "@shared": resolve(__dirname, "src/shared")
     }

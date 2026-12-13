@@ -93,6 +93,7 @@ test("M13-3: 会话权限拦截器仅对可信主源按需授权，拒绝预览�
   let reqHandler = null;
   let checkHandler = null;
   let voiceEnabled = false;
+  const managed = { getURL: () => "equaxis://app/index.html" };
 
   const mockSession = {
     setPermissionRequestHandler(fn) {
@@ -107,11 +108,27 @@ test("M13-3: 会话权限拦截器仅对可信主源按需授权，拒绝预览�
     isPackaged: true,
     env: {},
     appScheme: "equaxis",
+    isManagedWebContents: (wc) => wc === managed,
     isVoiceMediaAllowed: () => voiceEnabled
   });
 
   assert.equal(typeof reqHandler, "function");
   assert.equal(typeof checkHandler, "function");
+
+  for (const [wc, origin, mainFrame, expected] of [
+    [managed, managed.getURL(), true, true],
+    [managed, managed.getURL(), false, false],
+    [managed, managed.getURL(), undefined, false],
+    [{}, managed.getURL(), true, false],
+    [managed, "equaxis-sandbox://doc/index.html", true, false],
+    [managed, "https://example.invalid/", true, false]
+  ]) {
+    const details = { isMainFrame: mainFrame, securityOrigin: origin };
+    assert.equal(checkHandler(wc, "local-fonts", origin, details), expected);
+    let granted;
+    reqHandler(wc, "local-fonts", (allow) => { granted = allow; }, details);
+    assert.equal(granted, expected);
+  }
 
   const ask = (origin, perm) => {
     let granted = null;

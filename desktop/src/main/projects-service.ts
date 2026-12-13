@@ -409,6 +409,28 @@ export function writeProjectRegistry(
   atomicWriteJsonFile(projectsFile, doc);
 }
 
+/** Opening an old session must never enroll its directory as a project.
+ * Only a missing registry on first launch may be seeded automatically.
+ * A valid empty registry is the user's choice to show no projects.
+ */
+export function touchRegisteredProject(
+  projectPath: string,
+  projectsFile: string,
+  initialWorkspace = false
+): boolean {
+  if (initialWorkspace && !fs.existsSync(projectsFile)) {
+    upsertProjectInRegistry({ projectPath, projectsFile });
+    return true;
+  }
+  const projects = readProjectRegistry(projectsFile);
+  const key = normalizePathForCompare(projectPath);
+  const existing = projects.find(item => normalizePathForCompare(item.path) === key);
+  if (!existing) return false;
+  existing.lastOpenedAt = Date.now();
+  writeProjectRegistry(projects, projectsFile);
+  return true;
+}
+
 /**
  * 注册或更新已打开/手动添加的项目目录。
  */

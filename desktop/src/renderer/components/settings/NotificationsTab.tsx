@@ -201,6 +201,7 @@ export const NotificationsTab: React.FC = () => {
   return (
     <div className="space-y-6">
       <SettingSection
+        id="notify-attention"
         title={t("sx.notif.sectionTitle")}
         description={t("sx.notif.sectionDesc")}
         action={
@@ -398,6 +399,7 @@ export const NotificationsTab: React.FC = () => {
       )}
 
       <SettingSection
+        id="notify-events"
         title={t("sx.notif.eventsTitle")}
         description={t("sx.notif.eventsDesc")}
       >
@@ -460,6 +462,7 @@ export const NotificationsTab: React.FC = () => {
       </SettingSection>
 
       <SettingSection
+        id="notify-channels"
         title={t("sx.notif.channelsTitle")}
         description={t("sx.notif.channelsDesc")}
         action={

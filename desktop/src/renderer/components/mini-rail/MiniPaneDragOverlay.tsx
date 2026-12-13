@@ -10,7 +10,7 @@ export const MiniPaneDragOverlay: React.FC<{
   locale: Locale;
 }> = ({ miniDrag, dropZoneWidth, isMultiPane, locale }) => {
   const t = useT(locale);
-  const draggingMeta = getMiniPaneMeta(miniDrag.paneId);
+  const draggingMeta = getMiniPaneMeta(miniDrag.paneId, locale);
 
   return (
     <>

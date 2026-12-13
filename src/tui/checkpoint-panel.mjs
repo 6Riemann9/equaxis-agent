@@ -97,7 +97,7 @@ export async function previewCheckpointDiff({
 
 /**
  * 执行或预检检查点回滚（支持 `dryRun` 安全预演）。
- * @param {{ cwd?: string, id: string, backend?: string, traceDir?: string, dryRun?: boolean, runtimeOpts?: Record<string, any> }} options
+ * @param {{ cwd?: string, id: string, backend?: string, traceDir?: string, dryRun?: boolean, previewHash?: string, runtimeOpts?: Record<string, any> }} options
  */
 export async function executeCheckpointRewind({
   cwd = process.cwd(),
@@ -105,6 +105,7 @@ export async function executeCheckpointRewind({
   backend,
   traceDir,
   dryRun = true,
+  previewHash,
   runtimeOpts = {}
 } = {}) {
   const effOpts = {
@@ -112,7 +113,17 @@ export async function executeCheckpointRewind({
     ...(traceDir ? { traceDir } : {}),
     ...(backend === "workspace-guard" ? { forceFallback: true } : {})
   };
-  return await restoreTurnCheckpoint({ cwd, id, dryRun, traceDir }, effOpts);
+  return await restoreTurnCheckpoint({ cwd, id, dryRun, previewHash, traceDir }, effOpts);
+}
+
+function retainedSummary(result) {
+  return result.retainedFiles?.length ? `，保留 ${result.retainedFiles.length} 个文件` : "";
+}
+
+function restoreError(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (message.includes("CHECKPOINT_PREVIEW_UNSUPPORTED")) return "原生引擎无法校验预览，请更新或重启 Equaxis 后再试。";
+  return message.includes("CHECKPOINT_PREVIEW_CHANGED") ? "文件已变更，请重新预览后再确认。" : message;
 }
 
 /** 非 TUI 文本回退：格式化检查点时间线。 */
@@ -153,10 +164,11 @@ export function formatRewindRestoreText(result) {
   const deleted = Array.isArray(result.deletedFiles) ? result.deletedFiles : [];
   const prefix = result.dryRun ? "[Dry-Run 预检]" : "[已完成回滚]";
   const lines = [
-    `${prefix} 检查点 ${result.id}（后端=${result.backend ?? "unknown"}）：将恢复/已恢复 ${restored.length} 个文件，删除 ${deleted.length} 个新增文件`
+    `${prefix} 检查点 ${result.id}（后端=${result.backend ?? "unknown"}）${result.dryRun ? "将恢复" : "已恢复"} ${restored.length} 个文件，删除 ${deleted.length} 个新增文件${retainedSummary(result)}`
   ];
   for (const f of restored.slice(0, 12)) lines.push(`  ↺ 恢复: ${f}`);
   for (const f of deleted.slice(0, 12)) lines.push(`  ✕ 删除: ${f}`);
+  for (const f of result.retainedFiles?.slice(0, 12) ?? []) lines.push(`  · 保留 ${f}`);
   return lines.join("\n");
 }
 
@@ -328,7 +340,7 @@ export function renderCheckpointPanelLines({
     bodyLines.push(
       fitOverlayWidth(
         truncateAnsiWidth(
-          t.fg("warning", `⚠ 确认回滚至 ${confirmState.id}？将恢复 ${rCount} 个、删除 ${dCount} 个文件${affected ? ` (${affected})` : ""}`),
+          t.fg("warning", `⚠ 确认回滚至 ${confirmState.id}？将恢复 ${rCount} 个、删除 ${dCount} 个文件${retainedSummary(confirmState)}${affected ? ` (${affected})` : ""}`),
           innerWidth
         ),
         innerWidth
@@ -377,7 +389,7 @@ export class CheckpointOverlayPanel {
     this.requestRender = opts.requestRender;
     this.onLoadTimeline = opts.onLoadTimeline ?? (() => loadRewindTimeline({ cwd: this.cwd, traceDir: this.traceDir, runtimeOpts: this.runtimeOpts }));
     this.onLoadDiff = opts.onLoadDiff ?? ((item) => previewCheckpointDiff({ cwd: this.cwd, id: item.id, backend: item.backend, traceDir: this.traceDir, runtimeOpts: this.runtimeOpts }));
-    this.onRestore = opts.onRestore ?? ((item, dryRun) => executeCheckpointRewind({ cwd: this.cwd, id: item.id, backend: item.backend, traceDir: this.traceDir, dryRun, runtimeOpts: this.runtimeOpts }));
+    this.onRestore = opts.onRestore ?? ((item, dryRun, previewHash) => executeCheckpointRewind({ cwd: this.cwd, id: item.id, backend: item.backend, traceDir: this.traceDir, dryRun, previewHash, runtimeOpts: this.runtimeOpts }));
 
     this.selectedIndex = 0;
     this.diffOffset = 0;
@@ -456,10 +468,12 @@ export class CheckpointOverlayPanel {
         id: item.id,
         backend: item.backend,
         restoredFiles: dry?.restoredFiles ?? [],
-        deletedFiles: dry?.deletedFiles ?? []
+        deletedFiles: dry?.deletedFiles ?? [],
+        retainedFiles: dry?.retainedFiles ?? [],
+        previewHash: dry?.previewHash
       };
     } catch (err) {
-      this.feedback = { tone: "error", text: `预检失败: ${err instanceof Error ? err.message : String(err)}` };
+      this.feedback = { tone: "error", text: `预检失败，${restoreError(err)}` };
     } finally {
       this.busy = false;
       this.requestRender?.();
@@ -473,16 +487,16 @@ export class CheckpointOverlayPanel {
     this.busy = true;
     this.requestRender?.();
     try {
-      const res = await this.onRestore(item, false);
+      const res = await this.onRestore(item, false, target.previewHash);
       this.confirmState = null;
       this.diffsById.delete(item.id);
       this.feedback = {
         tone: "success",
-        text: `✓ 已回滚至 ${res.id}（恢复 ${res.restoredCount ?? res.restoredFiles?.length ?? 0} 个、删除 ${res.deletedCount ?? res.deletedFiles?.length ?? 0} 个文件）`
+        text: `✓ 已回滚至 ${res.id}（恢复 ${res.restoredCount ?? res.restoredFiles?.length ?? 0} 个、删除 ${res.deletedCount ?? res.deletedFiles?.length ?? 0} 个文件${retainedSummary(res)}）`
       };
     } catch (err) {
       this.confirmState = null;
-      this.feedback = { tone: "error", text: `回滚失败: ${err instanceof Error ? err.message : String(err)}` };
+      this.feedback = { tone: "error", text: `回滚失败，${restoreError(err)}` };
     } finally {
       this.busy = false;
       this.requestRender?.();
@@ -667,16 +681,16 @@ export async function handleRewindCommand(rawArgs, ctx, options = {}) {
     if (!confirmed && ctx?.hasUI && typeof ctx.ui?.confirm === "function") {
       confirmed = await ctx.ui.confirm(
         "确认回滚检查点",
-        `将恢复 ${dryRes.restoredFiles?.length ?? 0} 个文件、删除 ${dryRes.deletedFiles?.length ?? 0} 个新增文件到 ${target.id}，是否继续？`
+        `回滚至 ${target.id} 将恢复 ${dryRes.restoredFiles?.length ?? 0} 个文件、删除 ${dryRes.deletedFiles?.length ?? 0} 个新增文件${retainedSummary(dryRes)}，是否继续？`
       );
     }
     if (!confirmed) {
       ctx?.ui?.notify?.(`${formatRewindRestoreText(dryRes)}\n提示：非交互模式下请追加 --yes 执行真实回滚。`, "warning");
       return;
     }
-    const realRes = await executeCheckpointRewind({ cwd, id: target.id, backend: target.backend, dryRun: false, traceDir: options.traceDir, runtimeOpts: options.runtimeOpts });
+    const realRes = await executeCheckpointRewind({ cwd, id: target.id, backend: target.backend, dryRun: false, previewHash: dryRes.previewHash, traceDir: options.traceDir, runtimeOpts: options.runtimeOpts });
     ctx?.ui?.notify?.(hasFlag("--json") ? JSON.stringify(realRes, null, 2) : formatRewindRestoreText(realRes), "info");
   } catch (err) {
-    ctx?.ui?.notify?.(`检查点回滚失败: ${err instanceof Error ? err.message : String(err)}`, "error");
+    ctx?.ui?.notify?.(`检查点回滚失败，${restoreError(err)}`, "error");
   }
 }

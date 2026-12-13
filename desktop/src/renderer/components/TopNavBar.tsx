@@ -1,38 +1,35 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
-  Check,
-  CheckCircle2,
-  Clock,
-  ExternalLink,
-  FolderPlus,
-  GitMerge,
-  Loader2,
   MessageSquare,
-  Pin,
-  RefreshCw,
   Search,
   Settings,
-  ShieldCheck,
-  Sparkles,
-  X,
-  XCircle
+  X
 } from "lucide-react";
 import type {
   PrAutoMergeResult,
   PrAutofixResult,
-  PrCheckItem,
   PrStatusSnapshot
 } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
 import { useT } from "../lib/i18n";
+import { createSidebarWorkspaceFilter } from "../lib/sidebar-projects";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { BrandAppMenu } from "./BrandAppMenu";
 import { AppReloadButton } from "./AppReloadButton";
 import { NetworkProfileBadge } from "./NetworkProfileBadge";
+import { SandboxTrustBadge } from "./SandboxTrustBadge";
 import { NerdChevronIcon, NerdFolderIcon, NerdGitPrIcon } from "./NerdIcons";
-import { ProjectCreateModal } from "./ProjectCreateModal";
+import { ProjectCreateModal } from "./LazyProjectCreateModal";
+const TopNavNodeSwitcher = React.lazy(() =>
+  import("./pa/lazy-chrome").then((m) => ({ default: m.TopNavNodeSwitcher }))
+);
+
+const PullRequestPanel = React.lazy(() => import("./PullRequestPanel"));
+const TopNavProjectMenu = React.lazy(() =>
+  import("./sidebar/SessionRowMenus").then((m) => ({ default: m.TopNavProjectMenu }))
+);
 
 /** 规范化工作区路径以便跨平台比对（处理斜杠方向、末尾分隔符与 Windows 盘符大小写） */
 function normalizeProjectPathKey(rawPath: string): string {
@@ -61,19 +58,6 @@ function extractProjectBasename(rawPath: string): string {
   if (!trimmed) return "";
   const parts = trimmed.split(/[/\\]/).filter(Boolean);
   return parts[parts.length - 1] ?? trimmed;
-}
-
-function renderCheckStatusIcon(status: PrCheckItem["status"], className = "h-3.5 w-3.5") {
-  switch (status) {
-    case "pass":
-      return <CheckCircle2 className={`${className} shrink-0 text-[var(--status-ok)]`} />;
-    case "fail":
-      return <XCircle className={`${className} shrink-0 text-[var(--status-danger)]`} />;
-    case "pending":
-      return <Clock className={`${className} shrink-0 text-[var(--status-warn)]`} />;
-    default:
-      return <Clock className={`${className} shrink-0 text-[var(--text-muted)]`} />;
-  }
 }
 
 function ciToneClass(ciStatus: PrStatusSnapshot["ciStatus"]): string {
@@ -135,7 +119,8 @@ export const TopNavBar: React.FC = () => {
 
   // 顶栏当前项目快切浮层与新建/打开项目弹窗受控状态
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
-  const [projectModalOpen, setProjectModalOpen] = useState(false);
+  const projectModalOpen = useDesktopStore((s) => s.projectModalOpen);
+  const setProjectModalOpen = useDesktopStore((s) => s.setProjectModalOpen);
   const projectSwitcherRef = useRef<HTMLDivElement>(null);
 
   const [prStatus, setPrStatus] = useState<PrStatusSnapshot | null>(null);
@@ -243,15 +228,19 @@ export const TopNavBar: React.FC = () => {
       });
   }, [registeredProjects]);
 
+  const projectCwd = useMemo(
+    () => createSidebarWorkspaceFilter(registeredProjects)(cwd) ? cwd : "",
+    [cwd, registeredProjects]
+  );
   const currentProjectLabel = useMemo(() => {
-    if (cwd) {
-      const matched = registeredProjects.find((p) => isSameProjectPath(p.path, cwd));
+    if (projectCwd) {
+      const matched = registeredProjects.find((p) => isSameProjectPath(p.path, projectCwd));
       if (matched?.name?.trim()) return matched.name.trim();
-      const base = extractProjectBasename(cwd);
+      const base = extractProjectBasename(projectCwd);
       if (base) return base;
     }
     return t("vm.topNav.selectProject");
-  }, [cwd, registeredProjects, t]);
+  }, [projectCwd, registeredProjects, t]);
 
   // 点击面板外部或按 Esc 收起 PR 面板
   useEffect(() => {
@@ -479,6 +468,11 @@ export const TopNavBar: React.FC = () => {
           </button>
         </div>
 
+        {/* PA 多机节点切换器 */}
+        <React.Suspense fallback={null}>
+          <TopNavNodeSwitcher />
+        </React.Suspense>
+
         {/* 当前项目快捷切换器 */}
         <div ref={projectSwitcherRef} className="app-no-drag relative ml-0.5 flex min-w-0 items-center">
           <button
@@ -486,7 +480,7 @@ export const TopNavBar: React.FC = () => {
             data-testid="topbar-project-switcher"
             aria-expanded={projectMenuOpen}
             aria-haspopup="menu"
-            title={cwd || currentProjectLabel}
+            title={projectCwd || currentProjectLabel}
             aria-label={t("vm.topNav.switchProjectAria", { name: currentProjectLabel })}
             onClick={() => {
               setPanelOpen(false);
@@ -511,126 +505,33 @@ export const TopNavBar: React.FC = () => {
           </button>
 
           {projectMenuOpen && (
-            <div
-              data-testid="topbar-project-menu"
-              role="menu"
-              aria-label={t("vm.topNav.registeredProjectsAria")}
-              className="app-no-drag eq-modal-enter absolute left-0 top-[34px] z-50 w-[308px] max-w-[calc(100vw-24px)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12px] text-[var(--text-primary)]"
-              style={{ boxShadow: "var(--shadow-popover)" }}
-            >
-              <div className="flex items-center justify-between px-2 py-1 text-[10.5px] font-medium text-[var(--text-muted)]">
-                <span>{t("vm.topNav.registeredProjects")}</span>
-                <span className="font-mono tabular-nums">{availableProjects.length}</span>
-              </div>
-
-              {availableProjects.length === 0 ? (
-                <div className="px-2.5 py-3 text-center text-[11.5px] text-[var(--text-muted)]">
-                  {t("vm.topNav.noRegisteredProjects")}
-                </div>
-              ) : (
-                <div className="max-h-[260px] space-y-0.5 overflow-y-auto">
-                  {availableProjects.map((project) => {
-                    const isCurrent = Boolean(cwd && isSameProjectPath(project.path, cwd));
-                    return (
-                      <button
-                        key={project.id}
-                        type="button"
-                        role="menuitem"
-                        data-testid={`topbar-project-item-${project.id}`}
-                        onClick={() => {
-                          setProjectMenuOpen(false);
-                          void switchWorkspace(project.path);
-                        }}
-                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
-                          isCurrent
-                            ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
-                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            {project.pinned && (
-                              <Pin
-                                className="h-3 w-3 shrink-0 text-[var(--accent-primary)]"
-                                aria-label={t("vm.topNav.pinnedAria")}
-                              />
-                            )}
-                            <span
-                              className={`truncate text-[12px] ${
-                                isCurrent
-                                  ? "font-semibold text-[var(--text-primary)]"
-                                  : "font-medium text-[var(--text-primary)]"
-                              }`}
-                            >
-                              {project.name}
-                            </span>
-                            {isCurrent && (
-                              <span className="shrink-0 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
-                                {t("vm.topNav.activeBadge")}
-                              </span>
-                            )}
-                          </div>
-                          <div
-                            className="mt-0.5 truncate font-mono text-[10.5px] text-[var(--text-muted)]"
-                            title={project.path}
-                          >
-                            {project.path}
-                          </div>
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <span
-                            className="rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-secondary)]"
-                            title={t("vm.topNav.sessionsCountTitle", { count: project.sessionCount })}
-                          >
-                            {project.sessionCount}
-                          </span>
-                          {isCurrent && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              <div className="my-1 border-t border-[var(--border-subtle)]" />
-
-              <button
-                type="button"
-                role="menuitem"
-                data-testid="topbar-new-or-open-project-btn"
-                onClick={() => {
+            <React.Suspense fallback={null}>
+              <TopNavProjectMenu
+                availableProjects={availableProjects}
+                cwd={cwd}
+                isSameProjectPath={isSameProjectPath}
+                t={t}
+                onSelectProject={(path) => {
+                  setProjectMenuOpen(false);
+                  void switchWorkspace(path);
+                }}
+                onNewOrOpenProject={() => {
                   setProjectMenuOpen(false);
                   setProjectModalOpen(true);
                 }}
-                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-              >
-                <FolderPlus className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                <span>{t("vm.topNav.newOrOpenProject")}</span>
-              </button>
-
-              <button
-                type="button"
-                role="menuitem"
-                data-testid="topbar-manage-projects-btn"
-                onClick={() => {
+                onManageProjects={() => {
                   setProjectMenuOpen(false);
                   openSettingsAt("projects");
                 }}
-                className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <Settings className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                <span>{t("vm.topNav.manageAllProjects")}</span>
-              </button>
-            </div>
+              />
+            </React.Suspense>
           )}
         </div>
       </div>
 
       {/* Right: Optional PR lifecycle badge + Restrained Search & Settings icons */}
       <div className="app-no-drag flex shrink-0 items-center gap-1">
+        <SandboxTrustBadge />
         <NetworkProfileBadge />
         {showPrBadge && prStatus && (
           <div ref={prContainerRef} className="relative flex items-center">
@@ -694,325 +595,31 @@ export const TopNavBar: React.FC = () => {
                 className="eq-modal-enter absolute right-0 top-[34px] z-50 max-h-[calc(100vh-80px)] w-[364px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-3 text-[12px] text-[var(--text-primary)]"
                 style={{ boxShadow: "var(--shadow-popover)" }}
               >
-                {/* PR Header */}
-                <div className="flex items-start justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-mono text-[11px] font-semibold text-[var(--accent-primary)]">
-                        #{prStatus.number}
-                      </span>
-                      <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
-                        {prStatus.isDraft ? "DRAFT" : prStatus.state}
-                      </span>
-                      <span className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                        {prStatus.headRefName || prStatus.branch} → {prStatus.baseRefName || "main"}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (prStatus.url && /^https?:\/\//i.test(prStatus.url)) {
-                          void api.openExternal?.(prStatus.url);
-                        }
-                      }}
-                      className="mt-1 flex w-full items-center gap-1 text-left text-[12.5px] font-medium text-[var(--text-primary)] hover:text-[var(--accent-primary)]"
-                      title={prStatus.title || prStatus.url}
-                    >
-                      <span className="truncate">{prStatus.title || `PR #${prStatus.number}`}</span>
-                      {prStatus.url && <ExternalLink className="h-3 w-3 shrink-0 opacity-70" />}
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void refreshPrStatus(cwd)}
-                    disabled={prLoading}
-                    title={t("vm.topNav.refreshPr")}
-                    aria-label={t("vm.topNav.refreshPr")}
-                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${prLoading ? "animate-spin" : ""}`} />
-                  </button>
-                </div>
-
-                {/* 4-Gate Status Strip */}
-                <div className="mt-2.5 grid grid-cols-2 gap-1.5 text-[11px]">
-                  <div className="flex items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1">
-                    <span className="text-[var(--text-muted)]">CI</span>
-                    <span className={`font-medium ${ciToneClass(prStatus.ciStatus)}`}>
-                      {prStatus.ciStatus === "pass"
-                        ? t("vm.topNav.ciPassed")
-                        : prStatus.ciStatus === "fail"
-                          ? t("vm.topNav.ciFailed", { count: prStatus.checksSummary.failed })
-                          : prStatus.ciStatus === "pending"
-                            ? t("vm.topNav.ciPending")
-                            : t("vm.topNav.ciNone")}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1">
-                    <span className="text-[var(--text-muted)]">{t("vm.topNav.reviewLabel")}</span>
-                    <span
-                      className={`font-medium ${
-                        prStatus.reviewDecision === "APPROVED" &&
-                        prStatus.unresolvedCommentCount === 0
-                          ? "text-[var(--status-ok)]"
-                          : prStatus.reviewDecision === "CHANGES_REQUESTED" ||
-                              prStatus.unresolvedCommentCount > 0
-                            ? "text-[var(--status-warn)]"
-                            : "text-[var(--text-secondary)]"
-                      }`}
-                    >
-                      {prStatus.reviewDecision}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1">
-                    <span className="text-[var(--text-muted)]">{t("vm.topNav.mergeLabel")}</span>
-                    <span
-                      className={`font-medium ${
-                        prStatus.mergeable === "MERGEABLE"
-                          ? "text-[var(--status-ok)]"
-                          : prStatus.mergeable === "CONFLICTING"
-                            ? "text-[var(--status-danger)]"
-                            : "text-[var(--text-muted)]"
-                      }`}
-                    >
-                      {prStatus.mergeable}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2 py-1">
-                    <span className="text-[var(--text-muted)]">Equaxis</span>
-                    <span
-                      className={`font-medium ${
-                        equaxisGatePassed
-                          ? "text-[var(--status-ok)]"
-                          : "text-[var(--status-warn)]"
-                      }`}
-                    >
-                      {equaxisGatePassed
-                        ? t("vm.topNav.gateOk")
-                        : t("vm.topNav.gateNotReady")}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Checks List */}
-                <div className="mt-2.5">
-                  <div className="mb-1 flex items-center justify-between text-[11px] text-[var(--text-muted)]">
-                    <span>
-                      {t("vm.topNav.checksCount", {
-                        passed: prStatus.checksSummary.passed,
-                        total: prStatus.checksSummary.total
-                      })}
-                    </span>
-                    <span>
-                      {t("vm.topNav.unresolvedCount", { count: prStatus.unresolvedCommentCount })}
-                    </span>
-                  </div>
-                  {prStatus.checks.length > 0 ? (
-                    <div className="max-h-[120px] space-y-1 overflow-y-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-1.5">
-                      {prStatus.checks.map((item, idx) => (
-                        <div
-                          key={`${item.name}-${idx}`}
-                          className="flex items-center justify-between gap-2 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                        >
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            {renderCheckStatusIcon(item.status, "h-3 w-3")}
-                            <span className="truncate text-[var(--text-primary)]">{item.name}</span>
-                          </div>
-                          <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
-                            {item.conclusion || item.status}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2.5 py-2 text-[11px] text-[var(--text-muted)]">
-                      {t("vm.topNav.noCiChecks")}
-                    </div>
-                  )}
-                </div>
-
-                {/* /autofix-pr 诊断修复 */}
-                <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2.5">
-                  <button
-                    type="button"
-                    data-testid="pr-autofix-btn"
-                    onClick={() => void handleTriggerAutofix()}
-                    disabled={autofixLoading}
-                    className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-all hover:bg-[var(--bg-active)] active:scale-[0.98] disabled:opacity-60"
-                  >
-                    {autofixLoading ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                    )}
-                    <span>
-                      {t("vm.topNav.runAutofix")}
-                    </span>
-                  </button>
-
-                  {autofixResult && (
-                    <div
-                      data-testid="pr-autofix-summary"
-                      className={`mt-2 rounded-md border p-2 text-[11px] ${
-                        autofixResult.blocked
-                          ? "border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)]"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70"
-                      }`}
-                    >
-                      <div className="font-medium text-[var(--text-primary)]">
-                        {autofixResult.summary}
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
-                        <span>Worktree: {autofixResult.worktreeBranch}</span>
-                        <span>
-                          Rounds: {autofixResult.currentRound}/{autofixResult.maxRounds}
-                        </span>
-                        <span>
-                          Budget: ${autofixResult.costBrake.spentUsd.toFixed(2)}/
-                          ${autofixResult.costBrake.maxCostUsd.toFixed(2)}
-                        </span>
-                      </div>
-                      {autofixResult.steps.length > 0 && (
-                        <ul className="mt-1.5 space-y-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                          {autofixResult.steps.slice(0, 3).map((step, i) => (
-                            <li key={step.id} className="truncate">
-                              {i + 1}. {step.title}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                      {autofixResult.prompt && !autofixResult.blocked && (
-                        <div className="mt-1.5 flex items-center justify-between gap-2">
-                          <span className="text-[10.5px] text-[var(--status-ok)]">
-                            {draftInserted
-                              ? t("vm.topNav.insertedComposer")
-                              : t("vm.topNav.planReady")}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setComposerDraft(autofixResult.prompt);
-                              setDraftInserted(true);
-                              setSidebarView("sessions");
-                              setPanelOpen(false);
-                            }}
-                            className="rounded border border-[var(--border-strong)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                          >
-                            {t("vm.topNav.openInComposer")}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* 受控 Auto-Merge 门禁（默认关闭） */}
-                <div className="mt-2.5 border-t border-[var(--border-subtle)] pt-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <ShieldCheck className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                      <span className="text-[11.5px] font-medium">
-                        {t("vm.topNav.autoMergeTitle")}
-                      </span>
-                      <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                        {autoMergeEnabled
-                          ? t("vm.topNav.autoMergeEnabled")
-                          : t("vm.topNav.autoMergeOff")}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      data-testid="pr-automerge-switch"
-                      aria-checked={autoMergeEnabled}
-                      aria-label={t("vm.topNav.autoMergeSwitchAria")}
-                      onClick={handleToggleAutoMerge}
-                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
-                        autoMergeEnabled
-                          ? "border-[var(--status-ok)] bg-[var(--status-ok)]/85"
-                          : "border-[var(--border-strong)] bg-[var(--bg-elevated)]"
-                      }`}
-                    >
-                      <span
-                        className={`inline-block h-3.5 w-3.5 transform rounded-full shadow-sm transition-transform ${
-                          autoMergeEnabled
-                            ? "translate-x-4 bg-white"
-                            : "translate-x-0.5 bg-[var(--text-primary)]"
-                        }`}
-                      />
-                    </button>
-                  </div>
-
-                  {autoMergeEnabled && (
-                    <div className="mt-2 space-y-1.5">
-                      <div className="grid grid-cols-2 gap-1 text-[10.5px] text-[var(--text-secondary)]">
-                        <span>
-                          {prStatus.ciStatus === "pass" ? "✓" : "✕"} {t("vm.topNav.ciGreen")}
-                        </span>
-                        <span>
-                          {prStatus.reviewDecision === "APPROVED" &&
-                          prStatus.unresolvedCommentCount === 0
-                            ? "✓"
-                            : "✕"}{" "}
-                          {t("vm.topNav.approvedClean")}
-                        </span>
-                        <span>
-                          {equaxisGatePassed ? "✓" : "✕"}{" "}
-                          {t("vm.topNav.equaxisGate")}
-                        </span>
-                        <span>
-                          {prStatus.mergeable === "MERGEABLE" ? "✓" : "✕"}{" "}
-                          {t("vm.topNav.mergeable")}
-                        </span>
-                      </div>
-
-                      <button
-                        type="button"
-                        data-testid="pr-automerge-exec-btn"
-                        onClick={() => void handleExecuteAutoMerge()}
-                        disabled={autoMergeLoading}
-                        className="flex w-full items-center justify-center gap-1.5 rounded-md bg-[var(--accent-primary)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--accent-ink)] transition-opacity hover:opacity-90 disabled:opacity-60"
-                      >
-                        {autoMergeLoading ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <GitMerge className="h-3.5 w-3.5" />
-                        )}
-                        <span>
-                          {t("vm.topNav.verifyAutoMerge")}
-                        </span>
-                      </button>
-                    </div>
-                  )}
-
-                  {autoMergeResult && (
-                    <div
-                      data-testid="pr-automerge-result"
-                      className={`mt-2 rounded-md border p-2 text-[11px] ${
-                        autoMergeResult.merged
-                          ? "border-[var(--status-ok)]/40 bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-                          : "border-[var(--status-danger)]/40 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
-                      }`}
-                    >
-                      {autoMergeResult.merged ? (
-                        <div>
-                          {t("vm.topNav.mergedPr", { number: autoMergeResult.prNumber ?? "" })}
-                        </div>
-                      ) : (
-                        <div className="space-y-0.5">
-                          <div className="font-medium">
-                            {t("vm.topNav.autoMergeBlocked")}
-                          </div>
-                          {autoMergeResult.reasons.map((reason, idx) => (
-                            <div key={idx} className="text-[10.5px]">
-                              • {reason}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
+                <React.Suspense fallback={<span role="status">{t("common.loading")}</span>}>
+                  <PullRequestPanel
+                    t={t}
+                    prStatus={prStatus}
+                    prLoading={prLoading}
+                    ciTone={ciToneClass(prStatus.ciStatus)}
+                    equaxisGatePassed={equaxisGatePassed}
+                    autofixLoading={autofixLoading}
+                    autofixResult={autofixResult}
+                    draftInserted={draftInserted}
+                    autoMergeEnabled={autoMergeEnabled}
+                    autoMergeLoading={autoMergeLoading}
+                    autoMergeResult={autoMergeResult}
+                    onRefresh={() => void refreshPrStatus(cwd)}
+                    onTriggerAutofix={() => void handleTriggerAutofix()}
+                    onInsertDraft={(prompt) => {
+                      setComposerDraft(prompt);
+                      setDraftInserted(true);
+                      setSidebarView("sessions");
+                      setPanelOpen(false);
+                    }}
+                    onToggleAutoMerge={handleToggleAutoMerge}
+                    onExecuteAutoMerge={() => void handleExecuteAutoMerge()}
+                  />
+                </React.Suspense>
               </div>
             )}
           </div>
@@ -1069,12 +676,11 @@ export const TopNavBar: React.FC = () => {
       )}
 
       {/* 受控新建或打开项目弹窗 */}
-      <ProjectCreateModal
-        open={projectModalOpen}
-        initialMode="open"
-        switchOnSuccess
-        onClose={() => setProjectModalOpen(false)}
-      />
+      {projectModalOpen && (
+        <React.Suspense fallback={null}>
+          <ProjectCreateModal open initialMode="open" switchOnSuccess onClose={() => setProjectModalOpen(false)} />
+        </React.Suspense>
+      )}
     </header>
   );
 };

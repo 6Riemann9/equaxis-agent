@@ -155,13 +155,19 @@ test("EquaxisServices loads Harness snapshot, NativeMemoryCore stats/graph/entit
 });
 
 test("AgentBridge creates sessions, lists models/commands, and blocks bypass without sandbox", async (t) => {
+  const { homeDir } = withIsolatedHome(t, "equaxis-model-list-");
+  const dir = path.join(homeDir, ".equaxis", "agent");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "models.json"), JSON.stringify({
+    providers: { magpie: { models: [{ id: "auto/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" }] } }
+  }));
   const nativeClient = new NativeClient({
     desktopRoot,
     repoRoot,
     binaryPath: path.join(os.tmpdir(), "nonexistent-native.exe")
   });
   const services = new EquaxisServices({ repoRoot });
-  const bridge = new AgentBridge({ repoRoot, nativeClient, services });
+  const bridge = new AgentBridge({ repoRoot, nativeClient, services, piAgentHomeDir: homeDir });
 
   t.after(async () => {
     await bridge.dispose();
@@ -209,7 +215,7 @@ test("AgentBridge creates sessions, lists models/commands, and blocks bypass wit
     bridge.modelsList(),
     bridge.commandsList({ cwd: repoRoot })
   ]);
-  assert.ok(Array.isArray(models) && models.length > 0);
+  assert.ok(models.some(m => m.provider === "magpie" && m.id === "auto/deepseek-v4.1-flash"));
   assert.ok(commands.some((c) => c.name === "code-review"));
 });
 
@@ -257,7 +263,7 @@ test("EquaxisServices.harnessSnapshot aggregates persisted telemetry without cre
   assert.equal(emptySnap.eval.samples, 0);
   assert.equal(emptySnap.eval.successRate, null);
   assert.equal(emptySnap.observability?.otlpEnabled, true);
-  assert.equal(emptySnap.observability?.otlpEndpoint, "http://127.0.0.1:4318/v1/traces");
+  assert.equal(emptySnap.observability?.otlpEndpoint, "http://127.0.0.1:4318");
 
   const { createRotatingJsonlStore } = await import(
     pathToFileURL(path.join(repoRoot, "packages", "observability", "index.mjs")).href

@@ -9,7 +9,7 @@ export const SENSITIVE_KEY_RE =
  * LLM Token 计数类键名例外：避免 inputTokens / gen_ai.usage.input_tokens 等用量指标被误判为凭证。
  */
 export const NON_SECRET_TOKEN_COUNT_KEY_RE =
-  /^(?:.*(?:input|output|cache[-_]?read|cache[-_]?creation|cached|total|prompt|completion|max|context|prefix|reasoning|thinking)[-_]?tokens?|tokens?[-_]?(?:count|limit|used))$/i;
+  /^(?:.*(?:input|output|cache[-_]?read|cache[-_]?write|cache[-_]?creation|cached|total|prompt|completion|max|context|prefix|reasoning|thinking)[-_]?tokens?|tokens?[-_]?(?:count|limit|used))$/i;
 
 /**
  * 结构化关联与协议元数据键名白名单：

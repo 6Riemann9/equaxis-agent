@@ -11,7 +11,8 @@ import {
 import {
   buildShortcutCatalog,
   filterShortcutCatalog,
-  findShortcutConflicts,
+  findAllShortcutConflicts,
+  shortcutConflictPeers,
   formatShortcutForDisplay,
   type ShortcutCatalogGroupId
 } from "@shared/shortcuts";
@@ -54,10 +55,14 @@ export const ShortcutCheatsheetModal: React.FC = () => {
     [groups, query, activeGroup]
   );
 
-  const conflicts = useMemo(() => findShortcutConflicts(shortcuts), [shortcuts]);
-  const conflictingIds = useMemo(
-    () => new Set(Object.values(conflicts).flat()),
-    [conflicts]
+  const conflicts = useMemo(
+    () => findAllShortcutConflicts(shortcuts, quickEntryShortcut),
+    [shortcuts, quickEntryShortcut]
+  );
+  const conflictLabels = useMemo(
+    () => new Map(groups.flatMap((g) => g.items).map((item) =>
+      [item.conflictId, selectByLocale(locale, item.labelZh, item.labelEn)] as const)),
+    [groups, locale]
   );
 
   const totalShown = useMemo(
@@ -69,6 +74,7 @@ export const ShortcutCheatsheetModal: React.FC = () => {
 
   return (
     <div
+      role="presentation"
       data-testid="shortcut-cheatsheet-backdrop"
       className="eq-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-[2px] sm:p-5"
       onMouseDown={(e) => {
@@ -221,7 +227,8 @@ export const ShortcutCheatsheetModal: React.FC = () => {
 
                 <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65">
                   {group.items.map((item) => {
-                    const hasConflict = Boolean(item.actionId && conflictingIds.has(item.actionId));
+                    const peers = item.conflictId ? shortcutConflictPeers(conflicts, item.conflictId) : [];
+                    const hasConflict = peers.length > 0;
                     return (
                       <div
                         key={item.id}
@@ -234,7 +241,7 @@ export const ShortcutCheatsheetModal: React.FC = () => {
                             <span>{selectByLocale(locale, item.labelZh, item.labelEn)}</span>
                             {hasConflict && (
                               <span className="rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] text-[var(--status-warn)]">
-                                {t("vm.cheatsheet.conflictBadge")}
+                                {t("shortcuts.conflictWith")} {peers.map((id) => conflictLabels.get(id)).join(" / ")}
                               </span>
                             )}
                           </div>

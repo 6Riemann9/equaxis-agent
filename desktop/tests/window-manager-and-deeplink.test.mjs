@@ -287,9 +287,24 @@ test("WindowManager isolates scoped multi-window streams, uses per-window bounds
   const primaryClosedToTray = primary.close();
   assert.equal(primaryClosedToTray, false);
   assert.equal(primary.isDestroyed(), false);
+  await manager.dispatchAppAction({ type: "quick_entry" });
+  assert.equal(primary.isVisible(), true);
+  assert.deepEqual(primary.webContents.sent.at(-1), {
+    channel: "equaxis:event:app.action", payload: { type: "quick_entry" }
+  });
 
   closeToTray = false;
   manager.dispose();
+});
+
+test("Quick Entry canonicalizes native accelerators and distinguishes disabled from invalid", async () => {
+  const { quickEntryAccelerator } = await loadTsModule("src/main/quick-entry.ts");
+  for (const combo of ["Ctrl+Alt+Space", "Mod+Alt+Space", "Alt+CmdOrCtrl+Space"]) {
+    assert.equal(quickEntryAccelerator(combo), "CommandOrControl+Alt+Space");
+  }
+  assert.equal(quickEntryAccelerator(" "), "");
+  assert.equal(quickEntryAccelerator("Ctrl+"), null);
+  assert.equal(quickEntryAccelerator("A"), null);
 });
 
 test("security-hardening allows all managed windows via getManagedWindows while blocking unknown/subframe senders", async () => {
@@ -540,6 +555,7 @@ test("useWindowBootstrap helpers and tray bilingual export menu integrate cleanl
       return currentCwd;
     },
     sessions: [fakeSession],
+    requestQuickEntry: () => calls.push(["quickEntry"]),
     setSidebarView: (v) => calls.push(["sidebar", v]),
     setSidebarOpen: (o) => calls.push(["sidebarOpen", o]),
     setTopMode: (m) => calls.push(["topMode", m]),
@@ -567,6 +583,10 @@ test("useWindowBootstrap helpers and tray bilingual export menu integrate cleanl
     ["selectSession", "s-7"],
     ["setScope", { sessionId: "s-7", projectRoot: "C:\\code\\ws", compact: true }]
   ]);
+
+  calls.length = 0;
+  await handleWindowAppAction({ type: "quick_entry" }, () => fakeStore);
+  assert.deepEqual(calls, [["quickEntry"]]);
 
   let exported = 0;
   const handlers = createDesktopTrayMenuHandlers({

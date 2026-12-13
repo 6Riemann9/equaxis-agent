@@ -4,8 +4,45 @@ import ts from "typescript";
 import { spawnSyncManaged } from "#sandbox/spawn-managed";
 import { hashText } from "#sandbox/workspace-guard";
 
-const SUPPORTED_EXTENSIONS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"]);
-const IGNORED_DIRECTORIES = new Set([".git", "node_modules", ".pi", ".equaxis", "dist", "build", "coverage"]);
+const SUPPORTED_EXTENSIONS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"]);
+const IGNORED_DIRECTORIES = new Set([".git", "node_modules", ".pi", ".equaxis", "dist", "build", "coverage", "target", ".next", ".venv", "venv"]);
+const AST_SERVICE_CACHE = new Map();
+const MAX_AST_SERVICE_CACHE = 4;
+
+/** 清理进程级 AST LanguageService 缓存（测试或工作区重置时调用）。 */
+export function resetAstServiceCache() {
+  for (const entry of AST_SERVICE_CACHE.values()) {
+    try { entry.service?.dispose?.(); } catch { /* catch-ok: dispose 容错 */ }
+  }
+  AST_SERVICE_CACHE.clear();
+}
+
+function loadCompilerOptions(cwd, targetFile) {
+  const defaults = {
+    allowJs: true,
+    allowSyntheticDefaultImports: true,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    target: ts.ScriptTarget.ESNext,
+    jsx: ts.JsxEmit.ReactJSX,
+    skipLibCheck: true
+  };
+  try {
+    const startDir = targetFile ? path.dirname(targetFile) : cwd;
+    const cfgPath =
+      ts.findConfigFile(startDir, ts.sys.fileExists, "tsconfig.json") ??
+      ts.findConfigFile(startDir, ts.sys.fileExists, "jsconfig.json");
+    if (!cfgPath) return defaults;
+    const relCfg = path.relative(cwd, cfgPath);
+    if (relCfg.startsWith("..") || path.isAbsolute(relCfg)) return defaults;
+    const readRes = ts.readConfigFile(cfgPath, ts.sys.readFile);
+    if (readRes.error || !readRes.config) return defaults;
+    const parsed = ts.parseJsonConfigFileContent(readRes.config, ts.sys, path.dirname(cfgPath));
+    return { ...defaults, ...parsed.options, allowJs: true, skipLibCheck: true };
+  } catch {
+    return defaults;
+  }
+}
 
 function defaultRunCommand(command, args, options) {
   return spawnSyncManaged(command, args, {
@@ -55,19 +92,55 @@ function createLanguageService(filePath, text, options = {}) {
   const scope = options.scope === "workspace" ? "workspace" : "file";
   const scriptFiles = scope === "workspace" ? collectWorkspaceFiles(cwd, filePath) : [filePath];
   const textByFile = new Map(scriptFiles.map((name) => [name, name === filePath ? text : fs.readFileSync(name, "utf8")]));
+  const versionsByFile = new Map();
+  for (const [name, content] of textByFile.entries()) {
+    versionsByFile.set(name, hashText(content));
+  }
+
+  const cacheKey = `${cwd}::${scope}`;
+  if (scope === "workspace" && AST_SERVICE_CACHE.has(cacheKey)) {
+    const cached = AST_SERVICE_CACHE.get(cacheKey);
+    cached.scriptFiles = scriptFiles;
+    cached.textByFile = textByFile;
+    cached.versionsByFile = versionsByFile;
+    cached.compilerOptions = loadCompilerOptions(cwd, filePath);
+    return { service: cached.service, textByFile };
+  }
+
+  const state = {
+    scriptFiles,
+    textByFile,
+    versionsByFile,
+    compilerOptions: loadCompilerOptions(cwd, filePath),
+    service: null
+  };
   const host = {
-    getScriptFileNames: () => scriptFiles,
-    getScriptVersion: () => "1",
-    getScriptSnapshot: (name) => textByFile.has(name) ? ts.ScriptSnapshot.fromString(textByFile.get(name)) : ts.sys.fileExists(name) ? ts.ScriptSnapshot.fromString(ts.sys.readFile(name) ?? "") : undefined,
+    getScriptFileNames: () => state.scriptFiles,
+    getScriptVersion: (name) => state.versionsByFile.get(path.resolve(name)) ?? state.versionsByFile.get(name) ?? "0",
+    getScriptSnapshot: (name) => {
+      const hit = state.textByFile.get(name) ?? state.textByFile.get(path.resolve(name));
+      if (hit !== undefined) return ts.ScriptSnapshot.fromString(hit);
+      return ts.sys.fileExists(name) ? ts.ScriptSnapshot.fromString(ts.sys.readFile(name) ?? "") : undefined;
+    },
     getCurrentDirectory: () => cwd,
-    getCompilationSettings: () => ({ allowJs: true, allowSyntheticDefaultImports: true, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext, target: ts.ScriptTarget.ESNext, jsx: ts.JsxEmit.ReactJSX, skipLibCheck: true }),
+    getCompilationSettings: () => state.compilerOptions,
     getDefaultLibFileName: (compilerOptions) => ts.getDefaultLibFilePath(compilerOptions),
-    fileExists: (name) => textByFile.has(name) || ts.sys.fileExists(name),
-    readFile: (name) => textByFile.get(name) ?? ts.sys.readFile(name),
+    fileExists: (name) => state.textByFile.has(name) || state.textByFile.has(path.resolve(name)) || ts.sys.fileExists(name),
+    readFile: (name) => state.textByFile.get(name) ?? state.textByFile.get(path.resolve(name)) ?? ts.sys.readFile(name),
     readDirectory: ts.sys.readDirectory,
     directoryExists: ts.sys.directoryExists
   };
-  return { service: ts.createLanguageService(host), textByFile };
+  state.service = ts.createLanguageService(host);
+  if (scope === "workspace") {
+    if (AST_SERVICE_CACHE.size >= MAX_AST_SERVICE_CACHE) {
+      const oldestKey = AST_SERVICE_CACHE.keys().next().value;
+      const old = AST_SERVICE_CACHE.get(oldestKey);
+      try { old?.service?.dispose?.(); } catch { /* catch-ok: 旧 AST 语言服务释放失败不影响新实例创建 */ }
+      AST_SERVICE_CACHE.delete(oldestKey);
+    }
+    AST_SERVICE_CACHE.set(cacheKey, state);
+  }
+  return { service: state.service, textByFile };
 }
 
 function offsetAt(text, line, character) {
@@ -119,7 +192,7 @@ function expectedHashFor(input, fileEdit) {
 function writeFileAtomic(filePath, text) {
   const tempPath = `${filePath}.equaxis-ast-${process.pid}-${Date.now()}.tmp`;
   fs.writeFileSync(tempPath, text, "utf8");
-  try { fs.renameSync(tempPath, filePath); } catch (error) { try { fs.rmSync(tempPath, { force: true }); } catch {} throw error; }
+  try { fs.renameSync(tempPath, filePath); } catch (error) { try { fs.rmSync(tempPath, { force: true }); } catch { /* catch-ok: 原子替换失败后尽力清理临时文件 */ } throw error; }
 }
 
 export function inspectAst(input, options = {}) {
@@ -154,7 +227,28 @@ export function renameAst(input, options = {}) {
       if (!expectedHash) throw new Error(`expectedHashes[${file.path}] is required when apply=true`);
       if (expectedHash !== file.expectedHash) throw new Error(`AST target changed since preview: ${file.path}`);
     }
-    for (const file of files) writeFileAtomic(file.filePath, file.updatedText);
+    // 两阶段原子落盘：先保留所有文件原文 Buffer，任一写入失败即反向回滚已提交文件
+    const committed = [];
+    try {
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        const originalBuf = fs.readFileSync(file.filePath);
+        if (typeof options.onBeforeWriteFile === "function") {
+          options.onBeforeWriteFile({ filePath: file.filePath, path: file.path, index: i });
+        }
+        writeFileAtomic(file.filePath, file.updatedText);
+        committed.push({ filePath: file.filePath, originalBuf });
+      }
+    } catch (err) {
+      for (let i = committed.length - 1; i >= 0; i -= 1) {
+        try {
+          writeFileAtomic(committed[i].filePath, committed[i].originalBuf.toString("utf8"));
+        } catch {
+          // catch-ok: 回滚尽力恢复
+        }
+      }
+      throw new Error(`AST atomic rename failed (${err instanceof Error ? err.message : String(err)}); rolled back ${committed.length} file(s)`);
+    }
   }
   const preview = Object.fromEntries(files.map((file) => [file.path, file.updatedText.slice(0, 4000)]));
   const result = { path: relative(cwd, target.absolutePath), scope, symbol: rename.displayName ?? null, newName, changed: files.some((file) => file.editCount > 0), applied: input.apply === true, expectedHash: hashes[relative(cwd, target.absolutePath)] ?? hashText(target.text), expectedHashes: hashes, editCount: files.reduce((sum, file) => sum + file.editCount, 0), files: files.map(({ filePath, updatedText, ...file }) => file), edits: files.find((file) => file.filePath === target.absolutePath)?.edits ?? [], preview: preview[relative(cwd, target.absolutePath)] ?? "", previews: preview };

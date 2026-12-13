@@ -228,6 +228,12 @@ docker compose -f deploy/docker-compose.yml up -d --build   # Or run via hardene
 | `npm run test:protocols` | MCP / ACP / LSP / DAP protocol adapter verification suite |
 | `npm run smoke:desktop` | End-to-end Desktop bridge + `equaxis-native` smoke check with zero descendant process leak assertions |
 | `npm --prefix desktop run test:e2e` | Playwright real Electron resilience scenarios (`desktop/tests/e2e/electron-resilience-m5.spec.ts`) |
+| `npm --prefix desktop run test:magpie` | Opt-in live Electron test through local Magpie. Build the desktop first. This sends a verification code and a short chat request in a temporary workspace. Charges may apply. |
+| `npm --prefix desktop run test:magpie -- --queue` | Billable live queue check with a tool-capable model. It denies a write in a temporary project, reloads the window, resumes two reordered messages and verifies both real replies in session logs. |
+| `npm --prefix desktop run test:magpie:restart` | Opt-in, billable CLI and headless desktop check. Set `EQUAXIS_LIVE_MODEL` to a second Magpie model. Restarts the bridge and browser, checks that the queue stays paused, switches models and verifies a single delivery. |
+| `npm --prefix desktop run test:magpie:skills` | After building the desktop, run three billable requests through the default local Magpie model. Checks user, project and legacy skills, command name collisions, draft preservation and restored file references in a headless browser. |
+
+Magpie uses the loopback service configured in `~/.equaxis/agent/models.json` and the default from `settings.json`. For a first-turn routing check, set `EQUAXIS_LIVE_MODEL` to another configured Magpie ID such as `auto/glm-5.3-flash`. The test compares the stored session model and token count with the selection and usage card. It runs separately from the default test suite.
 
 </details>
 

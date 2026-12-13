@@ -16,7 +16,6 @@ export { normalizeSwarmBoardMessage, normalizeSwarmOverviewSnapshot };
 export const EQUAXIS_EVENT_STATUS_KEY = "equaxis.event";
 /** Equaxis 结构化事件协议 v1 载荷前缀 */
 export const EQUAXIS_EVENT_STATUS_PREFIX = "equaxis.event:v1:";
-
 const MAX_WORKSPACE_EVENT_TEXT_LEN = 64 * 1024;
 const MAX_TASK_ITEMS = 64;
 const VALID_TASK_STATUSES = new Set<EquaxisTaskStatus>([
@@ -81,11 +80,9 @@ export type EquaxisRoutedStatusEvent =
   | { route: "agent_event"; event: AgentStreamEvent }
   | { route: "reserved"; channel: "swarm" | "checkpoint"; kind: string; payload: Record<string, unknown> }
   | { route: "invalid" };
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
-
 function sanitizeEventText(raw: unknown, maxLen: number, singleLine = false): string {
   if (typeof raw !== "string") return "";
   let text = raw.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
@@ -94,13 +91,11 @@ function sanitizeEventText(raw: unknown, maxLen: number, singleLine = false): st
   if (!trimmed || trimmed.length <= maxLen) return trimmed;
   return maxLen <= 1 ? trimmed.slice(0, maxLen) : `${trimmed.slice(0, maxLen - 1)}…`;
 }
-
 function normalizeIsoTimestamp(raw: unknown, fallbackIso: string): string {
   if (typeof raw !== "string") return fallbackIso;
   const clean = sanitizeEventText(raw, 64, true);
   return clean && Number.isFinite(Date.parse(clean)) ? clean : fallbackIso;
 }
-
 function normalizeTaskItem(raw: unknown, fallbackIso: string): EquaxisTaskItem | null {
   if (!isPlainObject(raw)) return null;
   const id = sanitizeEventText(raw.id, 128, true);
@@ -231,6 +226,11 @@ export function routeEquaxisStatusEvent(params: {
   if (!rawPayload) return { route: "invalid" };
 
   const kind = typeof rawPayload.kind === "string" ? rawPayload.kind.trim() : "";
+  if (kind === "notification.dispatch") {
+    const title = sanitizeEventText(rawPayload.title,150,true);
+    const body = sanitizeEventText(rawPayload.body,1800);
+    return title && body ? {route:"agent_event",event:{sessionId,type:"notification_dispatch",title,body}} : {route:"invalid"};
+  }
   if (kind === "todo.snapshot") {
     const graphSource = isPlainObject(rawPayload.graph) ? rawPayload.graph : rawPayload;
     const graph = normalizeTodoSnapshotGraph(graphSource, sessionId);

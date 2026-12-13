@@ -6,6 +6,7 @@ import {
   createShadowCheckpoint,
   diffShadowCheckpoint,
   isShadowCheckpointAvailable,
+  isShadowPreviewHash,
   listShadowCheckpoints,
   restoreShadowCheckpoint
 } from "#sandbox/shadow-checkpoint";
@@ -152,7 +153,8 @@ export async function createTurnCheckpoint(params = {}, runtimeOpts = {}) {
       const scanned = Array.isArray(params.files) ? { files: params.files, skippedLargeFiles: 0 } : collectWorkspaceFiles(cwd, maxFileBytes);
       const meta = createCheckpoint({
         projectRoot: cwd, id: params.id || checkpointIdFor(`${Date.now()}_${Math.random()}`),
-        files: scanned.files, traceDir, reason: params.label ?? "turn-checkpoint", summary: params.summary ?? ""
+        files: scanned.files, workspaceSnapshot: !Array.isArray(params.files),
+        traceDir, reason: params.label ?? "turn-checkpoint", summary: params.summary ?? ""
       });
       return {
         id: meta.id, commit: meta.id, label: meta.reason || "", createdAt: meta.createdAt,
@@ -222,15 +224,27 @@ export async function restoreTurnCheckpoint(params = {}, runtimeOpts = {}) {
   const traceDir = params.traceDir ?? runtimeOpts.traceDir ?? DEFAULT_TRACE_DIR;
   const targetId = params.id ?? params.checkpointId ?? params.commit;
   const dryRun = Boolean(params.dryRun);
-  if (hasFallbackCheckpoint(cwd, targetId, traceDir)) {
-    return restoreFallbackCheckpoint({ cwd, traceDir, targetId, dryRun, start });
+  const restoreNative = async (runtime) => ({
+    ...(await restoreShadowCheckpoint({
+      cwd, id: targetId, dryRun, ...pickDefined(params, ["shadowDir", "maxFileBytes", "previewHash"])
+    }, runtime)),
+    backend: "shadow-git"
+  });
+  // 预览后锁定后端，即使出现同名兼容快照或原生引擎下线，也不能让另一套后端执行。
+  if (isShadowPreviewHash(params.previewHash)) {
+    const { available, runtime } = resolveShadowRuntime(runtimeOpts);
+    if (!available) throw new ShadowCheckpointError("NATIVE_UNAVAILABLE", "CHECKPOINT_PREVIEW_UNSUPPORTED");
+    return await restoreNative(runtime);
+  }
+  if (params.previewHash !== undefined && (typeof params.previewHash !== "string" || !/^[a-f0-9]{64}$/.test(params.previewHash))) {
+    throw new ShadowCheckpointError("INVALID_PARAMS", "Invalid checkpoint previewHash");
+  }
+  if (params.previewHash !== undefined || hasFallbackCheckpoint(cwd, targetId, traceDir)) {
+    return restoreFallbackCheckpoint({ cwd, traceDir, targetId, dryRun, previewHash: params.previewHash, start });
   }
   return await runWithShadowFallback(
     runtimeOpts,
-    async (runtime) => ({
-      ...(await restoreShadowCheckpoint({ cwd, id: targetId, dryRun, ...pickDefined(params, ["shadowDir", "maxFileBytes"]) }, runtime)),
-      backend: "shadow-git"
-    }),
+    restoreNative,
     async () => restoreFallbackCheckpoint({ cwd, traceDir, targetId, dryRun, start })
   );
 }

@@ -18,6 +18,36 @@ import {
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+test("only passive disclosure reports are classified as read-only snapshots", () => {
+  const risk = expandCollapsibles => classifyToolCall("browser_action",
+    { action: "snapshot", includeCollapsibles: true, expandCollapsibles }, { approval: {} }, repoRoot).risk;
+  assert.equal(risk(undefined), RISK.LOW);
+  assert.equal(risk(false), RISK.LOW);
+  assert.equal(risk([]), RISK.LOW);
+  assert.equal(risk(["#settings"]), RISK.MEDIUM);
+  assert.equal(risk(true), RISK.MEDIUM);
+});
+
+test("inspection forwards disclosure options and surfaces empty and failed expansions", async () => {
+  const url = "http://127.0.0.1:8040/";
+  const options = { includeCollapsibles: true, expandCollapsibles: ["details"], restoreCollapsed: false };
+  const collapsibles = [
+    { selector: "#a", summary: "Empty", expandedAfter: true, emptyWhenExpanded: true },
+    { selector: "#b", summary: "Missing", expandedAfter: false, expansionRequested: true }
+  ];
+  const result = await inspectPreviewPage({
+    async navigate() { return { url }; },
+    async snapshot(input) {
+      assert.deepEqual(input, { maxChars: 6000, ...options });
+      return { url, text: "", collapsibles };
+    }
+  }, { url, ...options });
+  assert.deepEqual(result.snapshot.collapsibles, collapsibles);
+  assert.match(result.summary, /Collapsible Regions \(2\)/);
+  assert.match(result.summary, /#a .*emptyWhenExpanded/);
+  assert.match(result.summary, /#b .*expansion failed/);
+});
+
 test("validateLoopbackPreviewUrl allows loopback http/https URLs and blocks remote, metadata, file/javascript, and credential URLs", () => {
   assert.equal(validateLoopbackPreviewUrl("http://localhost:3000/"), "http://localhost:3000/");
   assert.equal(

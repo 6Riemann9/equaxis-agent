@@ -13,6 +13,37 @@ export const NETWORK_ISOLATION_MODES = Object.freeze([
 ]);
 export const ESCALATION_KINDS = ["filesystem", "network", "process", "capability"];
 
+const SHELL_ENGINES = new Set([
+  "windows-restricted-token", "windows-appcontainer", "bwrap", "seatbelt", "docker", "podman", "git-worktree"
+]);
+
+/**
+ * Only copy bounded execution metadata into the transcript. This also runs
+ * when reading saved sessions so unknown fields never become display labels.
+ * @param {unknown} raw
+ */
+export function summarizeShellExecution(raw) {
+  if (!raw || typeof raw !== "object") return undefined;
+  const v = /** @type {Record<string, unknown>} */ (raw);
+  if (typeof v.effectiveTier !== "string" || !ISOLATION_TIERS.includes(v.effectiveTier)) return undefined;
+  return {
+    effectiveTier: v.effectiveTier,
+    ...(typeof v.requestedTier === "string" && ISOLATION_TIERS.includes(v.requestedTier)
+      ? { requestedTier: v.requestedTier } : {}),
+    ...(typeof v.engine === "string" && SHELL_ENGINES.has(v.engine) ? { engine: v.engine } : {}),
+    ...(typeof v.networkIsolationMode === "string" && NETWORK_ISOLATION_MODES.includes(v.networkIsolationMode)
+      ? { networkIsolationMode: v.networkIsolationMode } : {}),
+    ...(typeof v.kernelIsolated === "boolean" ? { kernelIsolated: v.kernelIsolated } : {}),
+    ...(typeof v.networkEnforcedByKernel === "boolean" ? { networkEnforcedByKernel: v.networkEnforcedByKernel } : {}),
+    ...(typeof v.exitCode === "number" && Number.isSafeInteger(v.exitCode) ? { exitCode: v.exitCode } : {}),
+    ...(v.blockedBySandbox === true ? { blockedBySandbox: true } : {}),
+    ...(v.escalated === true ? { escalated: true } : {}),
+    ...(v.fallbackUsed === true ? { fallbackUsed: true } : {}),
+    ...(v.writeRootWarning === true || (typeof v.stderr === "string" && v.stderr.includes("[SANDBOX_WRITE_ROOT]"))
+      ? { writeRootWarning: true } : {})
+  };
+}
+
 /**
  * 校验 networkIsolationMode 是否属于受支持的协议枚举值。
  * @param {unknown} mode
@@ -195,6 +226,11 @@ export function createSandboxSpec(input = {}) {
   const timeoutMs = Number.isFinite(timeoutMsRaw) && timeoutMsRaw > 0
     ? Math.floor(timeoutMsRaw)
     : 60_000;
+  const outputIdleTimeoutMsRaw = Number(input.outputIdleTimeoutMs ?? 0);
+  const outputIdleTimeoutMs =
+    Number.isFinite(outputIdleTimeoutMsRaw) && outputIdleTimeoutMsRaw > 0
+      ? Math.floor(outputIdleTimeoutMsRaw)
+      : 0;
 
   const envPolicyRaw = input.envPolicy && typeof input.envPolicy === "object" ? input.envPolicy : {};
   const envPolicy = {
@@ -249,6 +285,7 @@ export function createSandboxSpec(input = {}) {
     ...(networkIsolationReason ? { networkIsolationReason } : {}),
     allowedHosts: normalizeStringList(input.allowedHosts),
     timeoutMs,
+    ...(outputIdleTimeoutMs > 0 ? { outputIdleTimeoutMs } : {}),
     envPolicy,
     worktree,
     containerImage,

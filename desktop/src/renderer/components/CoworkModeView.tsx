@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { redactSessionPreview } from "@shared/session-naming";
 import {
   Activity,
   ArrowUpRight,
@@ -777,7 +778,7 @@ export const CoworkModeView: React.FC = () => {
                             }`}
                           />
                           <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-                            {s.name || s.firstMessage || t("vm.cowork.untitledSession")}
+                            {redactSessionPreview(s.name || s.firstMessage) || t("vm.cowork.untitledSession")}
                           </span>
                         </div>
                         <div className="mt-1 flex items-center gap-2 pl-4 text-[11px] text-[var(--text-muted)]">

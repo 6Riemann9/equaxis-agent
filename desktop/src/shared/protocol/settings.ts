@@ -4,6 +4,7 @@
 
 import type { ConnectorPolicyMap, PermissionMode } from "./governance.js";
 import type { NetworkProfile } from "../network-profile.js";
+import type { MascotSettings } from "../mascot.js";
 import type { BrowserMode } from "./updates-browser.js";
 
 export type { NetworkProfile };
@@ -52,6 +53,10 @@ export interface SshHostEntry {
 }
 
 export interface ScheduledTaskItem {
+  maxTotalBudgetUsd?: number;
+  goalId?: string;
+  createdBy?: "user" | "agent";
+  pauseReason?: "manual" | "goal_completed" | "budget_exhausted" | "quota_exhausted" | "gate_open";
   id: string;
   name: string;
   schedule: string;
@@ -111,8 +116,8 @@ export interface ScheduledRunHistoryResult {
 export type ThemePreference = "system" | "light" | "dark";
 export type BrandThemeId = "obsidian" | "celadon" | "atelier";
 export type AccentColorOption = "teal" | "cobalt" | "emerald" | "amber";
-export type InterfaceFontOption = "sans" | "system" | "serif";
-export type ResponseFontOption = "serif" | "sans" | "mono";
+export type InterfaceFontOption = import("../fonts.js").DesktopFontChoice;
+export type ResponseFontOption = InterfaceFontOption;
 export type TranscriptTextSize = "small" | "medium" | "large";
 export type MotionPreference = "system" | "full" | "reduced";
 export type CodeThemeLight =
@@ -166,6 +171,7 @@ export interface DesktopCodeSettings {
   transcriptWidth: TranscriptWidthOption;
   defaultTranscriptView: DefaultTranscriptView;
   midTurnSendMode: MidTurnSendMode;
+  recoverTextQueueOnReload?: boolean;
   defaultPermissionMode: PermissionMode;
   allowBypassInSandbox: boolean;
   parallelWorkflows: boolean;
@@ -349,6 +355,7 @@ export interface DesktopLayoutPresetsSettings {
 
 export interface DesktopSettings {
   version: 1;
+  mascot?: MascotSettings;
   profile: DesktopProfileSettings;
   appearance: DesktopAppearanceSettings;
   privacy: DesktopPrivacySettings;
@@ -364,6 +371,7 @@ export interface DesktopSettings {
 }
 
 export interface DesktopSettingsPatch {
+  mascot?: Partial<MascotSettings>;
   profile?: Partial<DesktopProfileSettings>;
   appearance?: Partial<DesktopAppearanceSettings>;
   privacy?: Partial<DesktopPrivacySettings>;
@@ -382,10 +390,15 @@ export interface DesktopSettingsPatch {
 }
 
 export interface PrivacyOverviewData {
+  /** Windows project root handle permissions only, not a test write. */
+  sandboxWriteConditions?: "ready" | "limited" | "unknown";
   defaultProvider: string;
   endpointHost: string;
   endpointUrl: string;
   isLocalEndpoint: boolean;
+  isLocalRelay?: boolean;
+  endpointConflict?: boolean;
+  modelId?: string;
   telemetryFile: string;
   otlpEnabled: boolean;
   otlpEndpoint?: string;
@@ -412,6 +425,11 @@ export interface UsageDailyPoint {
   total: number;
 }
 
+export interface UsageModelBreakdown extends Omit<UsageModeBreakdown, "webSearches"> {
+  provider: string | null;
+  model: string | null;
+}
+
 export interface UsageSummaryData {
   days: 7 | 30 | 90;
   byMode: {
@@ -420,8 +438,10 @@ export interface UsageSummaryData {
     code: UsageModeBreakdown;
   };
   daily: UsageDailyPoint[];
+  byModel: UsageModelBreakdown[];
   totalTokens: number;
   sourceLabel: string;
+  partial?: boolean;
 }
 
 export interface StorageBucketItem {
@@ -517,7 +537,16 @@ export interface SettingsImportResult {
   warnings: string[];
 }
 
+export type QuickEntryStatus = "active" | "disabled" | "invalid" | "unavailable" | "unsupported";
+
+export interface QuickEntryReport {
+  state: QuickEntryStatus;
+  otherEquaxisPid?: number;
+  alternative?: string;
+}
+
 export type DesktopAppAction =
+  | { type: "quick_entry" }
   | { type: "new_session" | "open_command_palette" | "check_updates" | "export_diagnostics" }
   | { type: "open_settings"; tab?: string }
   | { type: "switch_route"; route: "chat" | "code" | "cowork" | "scheduled" | "customize" }

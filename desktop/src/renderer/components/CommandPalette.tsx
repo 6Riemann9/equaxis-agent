@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Command, FileCode2, History, MessageSquare, Search, Zap } from "lucide-react";
 import { COWORK_ENABLED, type FileSearchMatch, type SessionSearchHit } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
+import { redactSessionPreview, resolveSessionDisplayTitle } from "@shared/session-naming";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
 import { useFocusTrap } from "../lib/useFocusTrap";
@@ -405,6 +406,7 @@ export const CommandPalette: React.FC = () => {
 
   return (
     <div
+      role="presentation"
       className="eq-backdrop-enter fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-[12vh] backdrop-blur-[2px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
@@ -522,7 +524,7 @@ export const CommandPalette: React.FC = () => {
                     <div className="flex items-center justify-between gap-2 text-[12px]">
                       <span className="flex min-w-0 items-center gap-2 font-medium text-[var(--text-primary)]">
                         <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                        <span className="truncate">{s.name || s.id}</span>
+                        <span className="truncate">{resolveSessionDisplayTitle(s, s.customName)}</span>
                       </span>
                       <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
                         {projectLabel} · {s.messageCount} msgs
@@ -530,7 +532,7 @@ export const CommandPalette: React.FC = () => {
                     </div>
                     {hit.snippet && (
                       <div className="truncate pl-5.5 text-[11px] text-[var(--text-muted)]">
-                        {hit.snippet}
+                        {redactSessionPreview(hit.snippet)}
                       </div>
                     )}
                   </button>

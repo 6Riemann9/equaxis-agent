@@ -1,3 +1,4 @@
+import type { QueueOwner, SaveQueue, SaveResult, StoredQueue } from "../../pending-queues.js";
 import type {
   DesktopSessionInfo,
   ExecutionEnv,
@@ -32,6 +33,9 @@ export const SESSION_RPC_METHODS = [
   "sessionsListAll",
   "sessionsSearch",
   "sessionsDelete",
+  "sessionPendingQueuesGet",
+  "sessionPendingQueuesSave",
+  "sessionPendingQueueCanRebind",
   "sessionsReassign",
   "sessionsExport",
   "sessionsCreateUnassigned",
@@ -53,6 +57,9 @@ export const SESSION_RPC_METHODS = [
 
 /** 会话与 Agent 领域 RPC 参数与返回类型契约 */
 export interface SessionRpcSchema {
+  sessionPendingQueuesGet: { params: void; result: StoredQueue[] };
+  sessionPendingQueuesSave: { params: SaveQueue; result: SaveResult };
+  sessionPendingQueueCanRebind: { params: QueueOwner; result: boolean };
   sessionsList: {
     params?: { cwd?: string };
     result: DesktopSessionInfo[];
@@ -172,7 +179,7 @@ export interface SessionRpcSchema {
     result: { accepted: boolean; disposition?: string };
   };
   agentAbort: {
-    params: { sessionId: string };
+    params: { sessionId: string; expectedRunStartedAtMs?: number };
     result: void;
   };
   agentCompact: {

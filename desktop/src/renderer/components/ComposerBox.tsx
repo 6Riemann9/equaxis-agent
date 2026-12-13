@@ -1,7 +1,9 @@
+import { StarterActions } from "./composer/StarterActions";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { CornerDownLeft, ListPlus, Square } from "lucide-react";
-import type { FileSearchMatch, MidTurnSendMode } from "@shared/protocol";
+import { COWORK_ENABLED, type FileSearchMatch, type MidTurnSendMode } from "@shared/protocol";
 import { useIsSessionAborting } from "../lib/abort-state";
+import { useQuickEntryFocus } from "../hooks/useQuickEntryFocus";
 import { getDesktopClient } from "../lib/client";
 import {
   appendCommandAttachment,
@@ -17,6 +19,7 @@ import {
   type ComposerMentionAttachment
 } from "../lib/composer-attachments";
 import { useT } from "../lib/i18n";
+import { createSidebarWorkspaceFilter } from "../lib/sidebar-projects";
 import { resolveSwarmCwd } from "../lib/swarm-sessions";
 import { isImeComposingKeyEvent, useImeSafeEnter } from "../lib/useImeSafeEnter";
 import type { SessionSlice } from "../store/slices/types";
@@ -27,12 +30,12 @@ import { ComposerEnvBar, type ComposerEnvMenuKind, ComposerEnvPopovers } from ".
 import { ComposerFileSearchMenu } from "./composer/ComposerFileSearchMenu";
 import { ComposerModelButton, ComposerModelMenu } from "./composer/ComposerModelControls";
 import { ComposerPermissionButton, ComposerPermissionMenu } from "./composer/ComposerPermissionMenu";
-import { ComposerAlertBanner, ComposerZenBanner } from "./composer/ComposerZenBanner";
+import { ComposerAlertBanner } from "./composer/ComposerAlertBanner";
 import { ComposerPlusButton, ComposerPlusMenu } from "./composer/ComposerPlusMenu";
+import { queueMatchesProject } from "../lib/prompt-queue";
 import { ComposerQueueDock } from "./composer/ComposerQueueDock";
 import {
-  ComposerSlashMenu, filterSlashCommands, getBuiltinSlashCommands,
-  mergeSlashCommands
+  ComposerSlashMenu, filterSlashCommands, getBuiltinSlashCommands, mergeSlashCommands
 } from "./composer/ComposerSlashMenu";
 import { executeComposerSubmit, resolveComposerLiveSubmit, type ComposerSubmitDeps } from "./composer/composer-submit";
 import { ComposerInlineTokens, matchQuickInlineToken } from "./composer/SlashCommandPill";
@@ -112,6 +115,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
   const effectiveSessionId = sessionIdProp ?? activeSessionId;
   const isExternalSession = Boolean(sessionIdProp && sessionIdProp !== activeSessionId);
+  useQuickEntryFocus(textareaRef, !isExternalSession);
   const composerDraft =
     isExternalSession && effectiveSessionId
       ? composerDraftsBySession?.[effectiveSessionId] ?? ""
@@ -156,6 +160,17 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const submittingRef = useRef(false);
   const isAborting = useIsSessionAborting(effectiveSessionId);
+  const hold = useDesktopStore(s => effectiveSessionId ? s.queueHolds[effectiveSessionId] : undefined);
+  const setQueueHold = useDesktopStore(s => s.setQueueHold);
+  const moveQueuedPrompt = useDesktopStore(s => s.moveQueuedPrompt);
+  const recovery = useDesktopStore(s => {
+    if (!s.queueRecoveryEnabled || !effectiveSessionId) return undefined;
+    return s.queueRecoveryFailed ? "saveFailed" : s.queueRecoveryStatus?.[effectiveSessionId] ?? "saving";
+  });
+  const approvalPending = useDesktopStore(s =>
+    s.backgroundTasks?.pendingApprovals?.some(a => a.sessionId === effectiveSessionId && (!a.status || a.status === "pending")) ||
+    s.approvals.some(a => (a.sessionId ?? s.activeSessionId) === effectiveSessionId && (!a.status || a.status === "pending"))
+  );
 
   const voice = useVoiceDictation({ containerRef, textareaRef, locale, sessionId: targetDraftSessionArg });
 
@@ -407,6 +422,13 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       forceSteer
     });
     if (submittingRef.current && !snap.isQueueEligible) return;
+    if (mode === "code" && !snap.liveSessionId) {
+      const state = useDesktopStore.getState();
+      if (!createSidebarWorkspaceFilter(state.registeredProjects)(state.cwd)) {
+        state.setProjectModalOpen(true);
+        return;
+      }
+    }
     if (!snap.isQueueEligible) {
       submittingRef.current = true;
       setSubmitting(true);
@@ -534,7 +556,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     () => estimateSessionContextUsage({
       messages: activeMessages,
       globalInstructions: settings.profile.globalInstructions,
-      coworkInstructions: settings.cowork.globalInstructions,
+      coworkInstructions: COWORK_ENABLED ? settings.cowork.globalInstructions : "",
       draft: composerDraft,
       attachments,
       contextWindow: activeModelObj?.contextWindow
@@ -576,23 +598,20 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         }}
       />
 
-      {permissionNotice && (
-        <ComposerAlertBanner
-          message={permissionNotice}
-          onDismiss={clearPermissionNotice}
-          dismissLabel={t("ccs.composer.dismissNotice")}
-        />
-      )}
-      {submitError && submitError !== permissionNotice && (
-        <ComposerAlertBanner
-          testId="composer-submit-error"
-          message={submitError}
-          onDismiss={() => setSubmitError(null)}
-          dismissLabel={t("ccs.composer.dismissError")}
-        />
-      )}
+      <ComposerAlertBanner kind="permission" message={permissionNotice} onDismiss={clearPermissionNotice} />
+      <ComposerAlertBanner kind="submit" message={submitError === permissionNotice ? null : submitError} onDismiss={() => setSubmitError(null)} />
 
       <ComposerQueueDock
+        key={effectiveSessionId}
+        hold={queueMatchesProject(activeQueue, activeSession?.cwd) ? hold : "moved"}
+        isAborting={isAborting}
+        approvalPending={approvalPending}
+        recovery={recovery}
+        targetCwd={activeSession?.cwd}
+        onRebind={() => activeSession ? useDesktopStore.getState().rebindQueuedPromptsToCwd(activeSession.id, activeSession.cwd) : Promise.resolve(false)}
+        onDiscard={() => effectiveSessionId && useDesktopStore.getState().discardQueuedPrompts(effectiveSessionId)}
+        onHold={(reason) => effectiveSessionId && setQueueHold(effectiveSessionId, reason)}
+        onMove={(id, direction) => effectiveSessionId && moveQueuedPrompt(effectiveSessionId, id, direction)}
         sessionId={effectiveSessionId}
         items={activeQueue}
         isRunning={isRunning}
@@ -609,10 +628,14 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
         <div
           data-testid="composer-card"
-          onDragEnter={(e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); dragDepthRef.current += 1; setIsDraggingFiles(true); } }}
-          onDragOver={(e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
-          onDragLeave={() => { dragDepthRef.current = Math.max(0, dragDepthRef.current - 1); if (dragDepthRef.current === 0) setIsDraggingFiles(false); }}
-          onDrop={handleDropFiles}
+          role="group"
+          aria-label={t("chatTools.composer")}
+          aria-keyshortcuts="Control+U Meta+U"
+          // Process file drops before a nested textarea can insert a local path.
+          onDragEnterCapture={(e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); dragDepthRef.current += 1; setIsDraggingFiles(true); } }}
+          onDragOverCapture={(e) => { if (e.dataTransfer?.types?.includes("Files")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
+          onDragLeaveCapture={() => { dragDepthRef.current = Math.max(0, dragDepthRef.current - 1); if (dragDepthRef.current === 0) setIsDraggingFiles(false); }}
+          onDropCapture={handleDropFiles}
           className={`relative mx-auto w-full min-w-0 overflow-hidden ${widthClass} rounded-2xl border bg-[var(--bg-input)] transition-colors ${
             isDraggingFiles
               ? "border-dashed border-[var(--accent-primary)] bg-[var(--accent-soft)]"
@@ -636,12 +659,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
               onToggle={() => setOpenMenu(openMenu === "plus" ? null : "plus")}
             />
 
-            <div
-              className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
-              onClick={(e) => {
-                if (e.target === e.currentTarget) textareaRef.current?.focus();
-              }}
-            >
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
               <ComposerInlineTokens
                 tokens={inlineTokens}
                 locale={locale}
@@ -650,6 +668,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
               <textarea
                 ref={textareaRef}
                 data-testid="composer-textarea"
+                aria-label={placeholder || t("composerPlaceholder")}
                 rows={1}
                 value={composerDraft}
                 onChange={(e) => {
@@ -751,24 +770,13 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         />
         <ComposerEnvPopovers showEnvBar={showEnvBar} activeMenu={activeEnvMenu} onClose={() => setOpenMenu(null)} />
         <ComposerModelMenu open={openMenu === "model"} onClose={() => setOpenMenu(null)} />
-        <ComposerPermissionMenu
-          open={openMenu === "perm"}
-          onClose={() => setOpenMenu(null)}
-        />
+        <ComposerPermissionMenu open={openMenu === "perm"} onClose={() => setOpenMenu(null)} />
         <ComposerContextPopover open={openMenu === "context"} sessionId={targetDraftSessionArg} mode={mode} contextUsage={contextUsage} hasMessages={activeMessages.length > 0} isRunning={isRunning} onClose={() => setOpenMenu(null)} />
       </div>
 
       <ComposerVoiceErrorBanner voiceError={voice.voiceError} locale={locale} onOpenSettings={voice.openVoiceSettings} onDismiss={voice.clearVoiceError} />
 
-      {attachmentErrors.length > 0 && (
-        <ComposerAlertBanner
-          message={attachmentErrors[0]}
-          onDismiss={() => setAttachmentErrors([])}
-          dismissLabel={t("ccs.composer.dismissAttachError")}
-          className="mt-1.5 rounded-lg px-2.5 py-1 text-[11px]"
-          iconSize="h-3 w-3"
-        />
-      )}
+      <ComposerAlertBanner kind="attachment" message={attachmentErrors[0]} onDismiss={() => setAttachmentErrors([])} />
 
       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-1 text-[12px]">
         <ComposerEnvBar showEnvBar={showEnvBar} onToggleMenu={(menu) => setOpenMenu(openMenu === menu ? null : menu)} />
@@ -779,11 +787,11 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         </div>
       </div>
 
-      {isZenActive && (
-        <ComposerZenBanner
-          locale={locale}
-          onExit={() => void setPermissionMode("default")}
-        />
+      {activeMessages.length === 0 && !isRunning && !composerDraft && !attachments.length && !activeComments.length && (
+        <StarterActions mode={mode} onChoose={(text) => {
+          updateDraft(text);
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }} />
       )}
     </div>
   );

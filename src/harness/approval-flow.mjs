@@ -1,3 +1,5 @@
+import { grantScheduleChange } from "./schedule-consent.mjs";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { generateSpanId } from "#observability";
@@ -69,12 +71,13 @@ export function recordL1GateDecision({ projectRoot, traceDir, toolCallId, toolNa
   }
 }
 
-export function writeWebApprovalRequest(projectRoot, cfg, requestId, toolName, summary, reason, risk) {
+export function writeWebApprovalRequest(projectRoot, cfg, requestId, toolName, summary, reason, risk, toolCallId) {
   const web = cfg.approval?.webQueue;
   if (!web?.enabled) return null;
   try {
     return persistApprovalRequest(projectRoot, cfg.traceDir, {
       requestId,
+      toolCallId,
       toolName,
       summary,
       reason,
@@ -137,9 +140,11 @@ export async function waitForWebApproval(projectRoot, cfg, requestId, signal) {
   }
 }
 
-function syncWebApprovalDecisionSafe({ projectRoot, config, ctx, toolCallId, decision, trace, parentSpanId }) {
+function syncWebApprovalDecisionSafe({ projectRoot, config, ctx, approvalId, toolCallId, decision, trace, parentSpanId }) {
   try {
-    writeWebApprovalDecision(projectRoot, config, toolCallId, decision);
+    if (!writeWebApprovalDecision(projectRoot, config, approvalId, decision)) {
+      throw new Error("Could not persist the approval decision");
+    }
   } catch (err) {
     trace(ctx, "web_approval_sync_failed", {
       kind: "approval",
@@ -147,6 +152,7 @@ function syncWebApprovalDecisionSafe({ projectRoot, config, ctx, toolCallId, dec
       status: "error",
       spanId: generateSpanId(),
       ...(parentSpanId ? { parentSpanId } : {}),
+      approvalId,
       toolCallId,
       decision,
       error: redactApprovalText(err instanceof Error ? err.message : String(err), 160)
@@ -169,6 +175,7 @@ export async function requestToolApproval({
   updateStatus
 }) {
   const inputRecord = event.input && typeof event.input === "object" ? event.input : {};
+  const single = event.toolName === "schedule_manage";
   const sessionSignature = deriveApprovalRuleSignature(event.toolName, inputRecord);
   const approvalStartedAt = performance.now();
   const approvalSpanId = decision?.spanId || generateSpanId();
@@ -206,7 +213,7 @@ export async function requestToolApproval({
     return { approved: false, ...(rephraseFlag ? { rephrase: true } : {}), outcome, block: { block: true, reason: blockReason } };
   };
 
-  if (matchesSessionApprovalRule(state, sessionSignature)) {
+  if (!single && matchesSessionApprovalRule(state, sessionSignature)) {
     state.approvedCalls += 1;
     emitApproval("approval_session_rule_matched", {
       status: "ok",
@@ -217,8 +224,11 @@ export async function requestToolApproval({
     return { approved: true, sessionRuleApproved: true, signature: sessionSignature };
   }
 
+  // Provider call IDs can repeat across sessions. A persisted decision belongs
+  // only to the request that created it, even for concurrent calls in one cwd.
+  const approvalId = config.approval?.webQueue?.enabled ? randomUUID() : event.toolCallId;
   state.phase = "awaiting_approval";
-  emitApproval("approval_requested", { status: "ok", phase: "awaiting_approval" });
+  emitApproval("approval_requested", { approvalId, status: "ok", phase: "awaiting_approval" });
   updateStatus(ctx);
 
   const summary = formatApprovalSummary(event.toolName, inputRecord);
@@ -226,19 +236,24 @@ export async function requestToolApproval({
   const { ruleId, allowHint } = buildRuleMetadata(event, classification, sessionSignature);
   const dialogTimeout = resolveApprovalTimeoutMs(config);
 
-  let webRequestId = null;
+  let webRequestPath = null;
   try {
-    webRequestId = writeWebApprovalRequest(
+    webRequestPath = writeWebApprovalRequest(
       projectRoot,
       config,
-      event.toolCallId,
+      approvalId,
       event.toolName,
       summary,
       classification.reason,
-      classification.risk
+      classification.risk,
+      event.toolCallId
     );
+    if (config.approval?.webQueue?.enabled && !webRequestPath) {
+      throw new Error("Could not persist the approval request");
+    }
   } catch (error) {
     emitApproval("approval_queue_write_failed", {
+      approvalId,
       level: "warn",
       status: "error",
       spanId: generateSpanId(),
@@ -255,12 +270,13 @@ export async function requestToolApproval({
   let resolvedReason = "";
   let webDecisionSynced = false;
   const ensureWebDecisionSynced = (decisionValue) => {
-    if (!webRequestId || webDecisionSynced) return;
+    if (!webRequestPath || webDecisionSynced) return;
     webDecisionSynced = true;
     syncWebApprovalDecisionSafe({
       projectRoot,
       config,
       ctx,
+      approvalId,
       toolCallId: event.toolCallId,
       decision: decisionValue,
       trace,
@@ -268,7 +284,7 @@ export async function requestToolApproval({
     });
   };
 
-  if (state.batchApprovedTurn && config.approval?.batchPerTurn) {
+  if (!single && state.batchApprovedTurn && config.approval?.batchPerTurn) {
     approved = true;
     batchApproved = true;
     resolvedOutcome = "approved";
@@ -280,12 +296,12 @@ export async function requestToolApproval({
     });
   } else if (ctx.hasUI) {
     ctx.ui.notify(`${riskLabel}: ${classification.reason}\n\n${summary.slice(0, 1200)}`, "warning");
-    const options = ["Approve this call", "Approve for this session", "Deny this call"];
+    const options = single ? ["Approve this call", "Deny this call"] : ["Approve this call", "Approve for this session", "Deny this call"];
     if (config.approval?.denyRephrase) options.push("Deny and rephrase this call");
-    if (config.approval?.batchPerTurn) options.push("Approve this call and all remaining high-risk calls this turn");
+    if (!single && config.approval?.batchPerTurn) options.push("Approve this call and all remaining high-risk calls this turn");
 
     const structuredEvent = createApprovalRequestEvent({
-      approvalId: event.toolCallId,
+      approvalId,
       toolCallId: event.toolCallId,
       toolName: event.toolName,
       risk: classification.risk,
@@ -295,7 +311,7 @@ export async function requestToolApproval({
       allowHint,
       timeoutMs: dialogTimeout,
       sessionSignature,
-      rememberForSession: true
+      rememberForSession: !single
     });
 
     const controller = new AbortController();
@@ -324,13 +340,13 @@ export async function requestToolApproval({
           : { signal: controller.signal };
       const selectPromise = Promise.resolve(
         ctx.ui.select(
-          ctx.mode === "tui" ? `${riskLabel} ${event.toolName}: ${classification.reason}` : `[approval:${event.toolCallId}] ${riskLabel} ${event.toolName} action: ${classification.reason}`,
+          ctx.mode === "tui" ? `${riskLabel} ${event.toolName}: ${classification.reason}` : `[approval:${approvalId}] ${riskLabel} ${event.toolName} action: ${classification.reason}`,
           options,
           selectOpts
         )
       );
-      const webQueuePromise = webRequestId
-        ? waitForWebApproval(projectRoot, config, event.toolCallId, webController.signal)
+      const webQueuePromise = webRequestPath
+        ? waitForWebApproval(projectRoot, config, approvalId, webController.signal)
         : null;
       selectPromise.catch(() => undefined);
       webQueuePromise?.catch(() => undefined);
@@ -384,7 +400,9 @@ export async function requestToolApproval({
         const choice = raceOutcome.source === "select" ? raceOutcome.value : undefined;
 
         if (typeof choice === "string" && choice.length > 0) {
-          if (choice.startsWith("Approve for this session")) {
+          if (single && choice.startsWith("Approve") && choice !== "Approve this call") {
+            approved = false;
+          } else if (choice.startsWith("Approve for this session")) {
             addSessionApprovalRule(state, {
               signature: sessionSignature,
               toolName: event.toolName,
@@ -455,7 +473,7 @@ export async function requestToolApproval({
         ensureWebDecisionSynced(approved ? "approve" : "deny");
         try {
           const resolvedEvent = createApprovalResolvedEvent({
-            approvalId: event.toolCallId,
+            approvalId,
             toolCallId: event.toolCallId,
             toolName: event.toolName,
             outcome: resolvedOutcome,
@@ -491,7 +509,7 @@ export async function requestToolApproval({
         extra: { reason: resolvedReason }
       });
     }
-  } else if (!config.approval?.webQueue?.enabled) {
+  } else if (!webRequestPath) {
     return rejectBlockedCall({
       eventName: "tool_blocked",
       outcome: "cancelled",
@@ -500,7 +518,7 @@ export async function requestToolApproval({
     });
   } else {
     const webTimeout = resolveApprovalTimeoutMs(config, { preferWebQueue: true });
-    const webDecision = await waitForWebApproval(projectRoot, config, event.toolCallId, ctx.signal);
+    const webDecision = await waitForWebApproval(projectRoot, config, approvalId, ctx.signal);
     if (webDecision === null) {
       ensureWebDecisionSynced("deny");
       const isAborted = Boolean(ctx.signal?.aborted);
@@ -550,6 +568,7 @@ export async function requestToolApproval({
   state.approvedCalls += 1;
   state.phase = "executing";
   const grantedDurationMs = elapsedMs();
+  if (single) grantScheduleChange(ctx, event.toolCallId, inputRecord);
   emitApproval("approval_granted", {
     status: "ok",
     phase: "executing",

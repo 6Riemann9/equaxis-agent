@@ -129,6 +129,16 @@ function buildInspectSummary({ url, title, snapshot, consoleErrors, failedReques
     lines.push("Screenshot: PNG attached");
   }
 
+  if (snapshot.collapsibles) {
+    lines.push("", `Collapsible Regions (${snapshot.collapsibles.length})`);
+    for (const region of snapshot.collapsibles) {
+      const state = region.expandedAfter ? "expanded" : region.expansionRequested ? "expansion failed" : "closed";
+      const flags = [state, region.emptyWhenExpanded && "emptyWhenExpanded", region.restoreFailed && "restore failed"].filter(Boolean);
+      lines.push(`  - ${region.selector} [${flags.join(", ")}] ${region.summary}`);
+      if (region.contentPreviewAfterExpand) lines.push("    " + region.contentPreviewAfterExpand);
+    }
+  }
+
   if (snapshot.text) {
     lines.push("", "DOM Text:", snapshot.text);
   }
@@ -170,7 +180,10 @@ export async function inspectPreviewPage(controller, options = {}) {
     validateLoopbackPreviewUrl(nav.url);
   }
 
-  const rawSnapshot = await controller.snapshot({ maxChars });
+  const rawSnapshot = await controller.snapshot({
+    maxChars, includeCollapsibles: opts.includeCollapsibles,
+    expandCollapsibles: opts.expandCollapsibles, restoreCollapsed: opts.restoreCollapsed
+  });
   if (
     rawSnapshot &&
     typeof rawSnapshot === "object" &&
@@ -190,6 +203,7 @@ export async function inspectPreviewPage(controller, options = {}) {
     title: finalTitle,
     text: rawText.slice(0, maxChars),
     interactive: Array.isArray(rawSnapshot?.interactive) ? rawSnapshot.interactive : [],
+    ...(Array.isArray(rawSnapshot?.collapsibles) ? { collapsibles: rawSnapshot.collapsibles } : {}),
     truncated: rawText.length > maxChars
   };
 

@@ -56,14 +56,6 @@ export const ChatFindBar: React.FC<ChatFindBarProps> = ({
       data-testid="chat-find-bar"
       role="search"
       aria-label={t("chatTools.findOpenLabel")}
-      onKeyDown={(e) => {
-        if (isImeComposingKeyEvent(e)) return;
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          onClose();
-        }
-      }}
       style={{ boxShadow: "var(--shadow-popover)" }}
       className="eq-modal-enter absolute right-4 top-3 z-30 flex w-[min(360px,calc(100%-2rem))] items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-2.5 py-1.5 backdrop-blur-md"
     >
@@ -83,7 +75,7 @@ export const ChatFindBar: React.FC<ChatFindBarProps> = ({
         aria-label={t("chatTools.findPlaceholder")}
         className="min-w-0 flex-1 bg-transparent text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
       />
-      <span data-testid="chat-find-count" className={`shrink-0 tabular-nums font-mono text-[10.5px] ${hasQuery && totalHits === 0 ? "text-[var(--status-danger)]" : "text-[var(--text-muted)]"}`}>
+      <span data-testid="chat-find-count" role="status" aria-atomic="true" className={`shrink-0 tabular-nums font-mono text-[10.5px] ${hasQuery && totalHits === 0 ? "text-[var(--status-danger)]" : "text-[var(--text-muted)]"}`}>
         {countLabel}
       </span>
       <button type="button" data-testid="chat-find-prev-btn" disabled={totalHits === 0} onClick={onPrev} aria-label={t("chatTools.findPrev")} title={t("chatTools.findPrev")} className={navBtnCls}>
@@ -121,6 +113,7 @@ export function useChatFindController(options: {
   const [query, setQuery] = useState("");
   const [hitIndex, setHitIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
 
   const hits = useMemo(() => (open ? findMatchesInMessages(messages, query) : []), [open, messages, query]);
   const safeHitIndex = hits.length > 0 ? Math.min(hitIndex, hits.length - 1) : 0;
@@ -128,6 +121,7 @@ export function useChatFindController(options: {
   const highlightQuery = open ? query.trim() : "";
 
   useEffect(() => {
+    returnFocusRef.current = null;
     setOpen(false);
     setQuery("");
     setHitIndex(0);
@@ -166,10 +160,18 @@ export function useChatFindController(options: {
   );
 
   const handleClose = useCallback(() => {
+    const previous = returnFocusRef.current;
+    returnFocusRef.current = null;
+    // A pointer click in the transcript can move focus while find is still open.
+    if (inputRef.current?.closest('[role="search"]')?.contains(document.activeElement)) {
+      const fallback = paneRootRef.current?.querySelector<HTMLElement>('[role="log"]');
+      const target = previous?.isConnected ? previous : fallback;
+      target?.focus({ preventScroll: true });
+    }
     setOpen(false);
     setQuery("");
     setHitIndex(0);
-  }, []);
+  }, [paneRootRef]);
 
   // 卸载时清理全局作用域记忆，防止切视图或关闭对比窗后 Ctrl+F 失灵
   useEffect(() => {
@@ -190,6 +192,7 @@ export function useChatFindController(options: {
       const root = paneRootRef.current;
       const activeEl = document.activeElement;
       const focusInside = Boolean(root && activeEl && root.contains(activeEl));
+      if (activeEl?.closest('[role="dialog"], [role="menu"], [role="listbox"]')) return;
       if (!focusInside && lastActiveChatScopeId !== scopeId) return;
       e.preventDefault();
       e.stopPropagation();
@@ -227,10 +230,14 @@ export function useChatFindController(options: {
         isLastActiveScope: lastActiveChatScopeId === scopeId, hasAnyActiveScope: lastActiveChatScopeId !== null,
         paneContainsActiveElement: Boolean(root && activeEl && root.contains(activeEl as Node)), activeElement: activeEl
       });
-      if (!ok) return;
+      if (!ok || document.activeElement?.closest('[role="dialog"], [role="menu"], [role="listbox"]')) return;
       e.preventDefault();
       e.stopPropagation();
       lastActiveChatScopeId = scopeId;
+      const focused = document.activeElement;
+      if (focused instanceof HTMLElement && root?.contains(focused) && !inputRef.current?.closest('[role="search"]')?.contains(focused)) {
+        returnFocusRef.current = focused;
+      }
       setOpen(true);
       window.requestAnimationFrame(() => { inputRef.current?.focus(); inputRef.current?.select(); });
     };

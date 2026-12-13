@@ -490,6 +490,7 @@ export class WindowManager {
   ): Promise<void> {
     const target = preferredWindow && this.isWindowAlive(preferredWindow) ? preferredWindow : await this.showOrCreatePrimaryWindow();
     if (!target || target.isDestroyed?.()) return;
+    if (action.type === "quick_entry") target.webContents.focus?.();
     if (deepLinkPayload) sendWhenMainFrameReady(target, "equaxis:event:deep-link", deepLinkPayload);
     sendWhenMainFrameReady(target, "equaxis:event:app.action", action);
   }

@@ -14,6 +14,18 @@ import {
 import { sanitizeSwarmId } from "./board-store.mjs";
 import { validateWorkerName } from "./roster-store.mjs";
 
+export async function listSwarmWorktreeChangedFiles({ projectRoot, worktreePath: cwd, execImpl = execFile }) {
+  const git = (dir, args) => new Promise((resolve, reject) => {
+    execImpl("git", args, { cwd: dir, windowsHide: true, timeout: 5000, maxBuffer: 4 * 1024 * 1024 },
+      (err, out) => err ? reject(err) : resolve(String(out)));
+  });
+  const head = (await git(projectRoot, ["rev-parse", "HEAD"])).trim();
+  if (!/^[0-9a-f]{40,64}$/.test(head)) throw new Error("Missing base commit");
+  const committed = await git(cwd, ["diff","--name-only","-z","--no-renames",head + "...HEAD","--"]);
+  const status = await git(cwd, ["status","--porcelain=v1","-z","--no-renames","-uall","--"]);
+  return [...new Set([...committed.split("\0"), ...status.split("\0").map(row => row.slice(3))].filter(Boolean))];
+}
+
 function execGitCount(execImpl, args, cwd) {
   return new Promise((resolve) => {
     execImpl("git", args, { cwd, windowsHide: true }, (err, stdout) => {
@@ -43,6 +55,7 @@ export async function createSwarmWorktree({
   swarmId,
   memberName,
   includeSync = true,
+  linkDependencies = true,
   execImpl
 } = {}) {
   const resolvedRoot = path.resolve(projectRoot ?? process.cwd());
@@ -61,6 +74,7 @@ export async function createSwarmWorktree({
   const createdPath = await createWorktree(resolvedRoot, worktreeId, {
     branch,
     includeSync,
+    linkDependencies,
     execImpl
   });
 
@@ -175,8 +189,44 @@ export async function diffSwarmWorktree({
   return await diffWorktree(resolvedRoot, target, { baseBranch, execImpl });
 }
 
+function runVerifyCommand(cmdSpec, cwd, timeoutMs = 60_000) {
+  return new Promise((resolve) => {
+    const isArray = Array.isArray(cmdSpec);
+    const label = isArray ? cmdSpec.join(" ") : String(cmdSpec ?? "").trim();
+    if (!label) {
+      resolve({ command: label, ok: false, exitCode: 1, output: "Empty verify command" });
+      return;
+    }
+    const execTarget = isArray
+      ? { file: String(cmdSpec[0]), args: cmdSpec.slice(1).map(String) }
+      : process.platform === "win32"
+        ? { file: "pwsh", args: ["-NoProfile", "-NonInteractive", "-Command", label] }
+        : { file: "/bin/sh", args: ["-lc", label] };
+    execFile(
+      execTarget.file,
+      execTarget.args,
+      { cwd, windowsHide: true, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const combined = `${String(stdout ?? "")}${stderr ? `\n${String(stderr)}` : ""}`.trim().slice(-2000);
+        if (!err) {
+          resolve({ command: label, ok: true, exitCode: 0, output: combined });
+          return;
+        }
+        const exitCode = typeof err.code === "number" ? err.code : Number.isInteger(err.status) ? err.status : 1;
+        resolve({
+          command: label,
+          ok: false,
+          exitCode,
+          output: combined || String(err.message ?? err)
+        });
+      }
+    );
+  });
+}
+
 /**
- * 合并 Swarm Worker Worktree 分支到主工作区（强制执行 `git merge-tree` 无副作用冲突预检）。
+ * 合并 Swarm Worker Worktree 分支到主分支（强制执行 `git merge-tree` 无副作用冲突预检，
+ * 并支持可选 Delivery Evidence Gate 验证命令）。
  */
 export async function mergeSwarmWorktree({
   projectRoot,
@@ -189,13 +239,51 @@ export async function mergeSwarmWorktree({
   autoCommit = true,
   commitMessage,
   beforeMerge,
+  verifyCommands,
+  verifyTimeoutMs = 60_000,
   execImpl
 } = {}) {
   const resolvedRoot = path.resolve(projectRoot ?? process.cwd());
   if (!dryRun && typeof beforeMerge === "function") {
     await beforeMerge({ projectRoot: resolvedRoot, branch, worktreeId, mode });
   }
-  return await mergeWorktreeBranch(resolvedRoot, {
+  const cmds = Array.isArray(verifyCommands) ? verifyCommands.filter(Boolean) : [];
+  let verificationResults = null;
+  if (!dryRun && cmds.length > 0) {
+    const runDir = wtPath ? path.resolve(wtPath) : worktreeId ? worktreePath(resolvedRoot, worktreeId) : null;
+    if (!runDir || !fs.existsSync(runDir)) {
+      return {
+        ok: false,
+        merged: false,
+        dryRun: false,
+        verificationFailed: true,
+        verificationResults: [],
+        error: "Delivery verification gate requires an existing worktree directory",
+        summary: "Verification gate failed: worktree not found"
+      };
+    }
+    verificationResults = [];
+    for (const cmd of cmds) {
+      const res = await runVerifyCommand(cmd, runDir, verifyTimeoutMs);
+      verificationResults.push(res);
+      if (!res.ok) {
+        return {
+          ok: false,
+          merged: false,
+          dryRun: false,
+          precheckPassed: false,
+          conflicted: false,
+          conflicts: [],
+          conflictedFiles: [],
+          verificationFailed: true,
+          verificationResults,
+          error: `Delivery verification failed for "${res.command}" (exit ${res.exitCode}): ${res.output.slice(-400)}`,
+          summary: `Verification gate failed (${res.command})`
+        };
+      }
+    }
+  }
+  const mergeRes = await mergeWorktreeBranch(resolvedRoot, {
     id: worktreeId,
     worktreePath: wtPath,
     branch,
@@ -206,6 +294,7 @@ export async function mergeSwarmWorktree({
     commitMessage,
     execImpl
   });
+  return verificationResults ? { ...mergeRes, verificationResults } : mergeRes;
 }
 
 /**

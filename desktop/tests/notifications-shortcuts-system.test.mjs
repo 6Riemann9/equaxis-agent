@@ -10,13 +10,15 @@ import { desktopRoot, loadMainModule, loadSharedModule, repoRoot } from "./load-
 const {
   DEFAULT_WORKBENCH_SHORTCUTS,
   WORKBENCH_SHORTCUT_ACTIONS,
+  buildShortcutCatalog,
   findAllShortcutConflicts,
   findShortcutConflicts,
   formatShortcutForDisplay,
   keyEventToShortcutCombo,
   matchSessionSlotShortcut,
   matchesShortcutEvent,
-  normalizeShortcutCombo
+  normalizeShortcutCombo,
+  shortcutConflictPeers
 } = await loadSharedModule("shortcuts");
 
 const {
@@ -208,6 +210,35 @@ test("shortcuts engine normalizes, matches, detects conflicts, and formats per p
     }),
     null
   );
+});
+
+test("Quick Entry resolves every conflicting action to a localized name without listing itself", () => {
+  const shortcuts = {
+    ...DEFAULT_WORKBENCH_SHORTCUTS,
+    commandPalette: "Ctrl+S",
+    newSession: "Mod+S",
+    openSettings: "Mod+Alt+9",
+    toggleTerminal: "Mod+Shift+=",
+    toggleSidebar: "Mod+0",
+    toggleVoiceDictation: "Shift+Enter",
+    toggleSideChat: "Mod+-",
+    cycleVerbosity: "Mod+U"
+  };
+  const conflicts = findAllShortcutConflicts(shortcuts, "CommandOrControl+S");
+  assert.deepEqual(shortcutConflictPeers(conflicts, "__quickEntry__"), [
+    "commandPalette", "newSession", "builtin:saveFile"
+  ]);
+  assert.deepEqual(shortcutConflictPeers(conflicts, "openSettings"), ["builtin:quickSwitch"]);
+  assert.deepEqual(shortcutConflictPeers(conflicts, "toggleTerminal"), ["builtin:zoomIn"]);
+  assert.deepEqual(shortcutConflictPeers(conflicts, "toggleVoiceDictation"), ["builtin:newline"]);
+  const items = buildShortcutCatalog(shortcuts, "Ctrl+S").flatMap((group) => group.items);
+  for (const id of new Set(Object.values(conflicts).flat())) {
+    const labels = items.filter((item) => item.conflictId === id);
+    assert.equal(labels.length, 1, id);
+    assert.ok(labels[0].labelZh && labels[0].labelEn, id);
+  }
+  assert.deepEqual(findAllShortcutConflicts(DEFAULT_WORKBENCH_SHORTCUTS, "Ctrl+Alt+Space"), {});
+  assert.equal(keyEventToShortcutCombo({ key: " ", ctrlKey: true, altKey: true }), "Mod+Alt+Space");
 });
 
 test("desktop-settings validates Phase 3 fields, syncs flashTaskbar, and redacts export secrets", async (t) => {

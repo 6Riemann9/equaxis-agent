@@ -11,7 +11,7 @@ import {
   resolveEffectiveDefaultPermissionMode,
   resolveSessionTargetPermissionMode
 } from "../../../lib/permission-defaults";
-import { clearSessionQueueFromMap } from "../../../lib/prompt-queue";
+import { clearQueueHold, clearSessionQueueFromMap } from "../../../lib/prompt-queue";
 import {
   mergeServerAndLocalSessionMeta,
   removeLocalSessionMode,
@@ -28,7 +28,7 @@ import {
   swapSessionLeafWithPrimary
 } from "../../../lib/split-layout";
 import { isSwarmWorkerSession, parseSwarmWorkerSession, resolveSwarmCwd } from "../../../lib/swarm-sessions";
-import { isInternalCompanionWorkspacePath } from "../../../lib/sidebar-projects";
+import { createSidebarWorkspaceFilter, isInternalCompanionWorkspacePath } from "../../../lib/sidebar-projects";
 import { parseCompositeSlashCommands } from "../../../lib/slash-commands";
 import { removeSessionAccess, touchSessionAccess } from "../../session-retention";
 import { persistLastSessionState } from "../last-session-state";
@@ -78,11 +78,11 @@ export type SessionCrudActions = Pick<
   | "togglePinMessage"
 >;
 
-function prependRecentWorkspace(list: readonly string[], cwd: string): string[] {
+function prependRecentWorkspace(state: DesktopStoreState, cwd: string): string[] {
   return [
     cwd,
-    ...list.filter((p) => normalizeClientPath(p) !== normalizeClientPath(cwd))
-  ].slice(0, 8);
+    ...state.recentWorkspaces.filter((p) => normalizeClientPath(p) !== normalizeClientPath(cwd))
+  ].filter(createSidebarWorkspaceFilter(state.registeredProjects)).slice(0, 8);
 }
 
 function resolveSplitCompareTarget(
@@ -289,11 +289,21 @@ export function createSessionCrudActions(deps: {
         activeSessionId: detail.session.id,
         sessions: nextSessions
       });
+      const nextDrafts = { ...state.composerDraftsBySession };
+      const nextAtts = { ...state.composerAttachmentsBySession };
+      if (state.activeSessionId && state.activeSessionId !== detail.session.id) {
+        nextDrafts[state.activeSessionId] = state.composerDraft;
+        nextAtts[state.activeSessionId] = state.composerAttachments;
+      }
       return {
         sessions: nextSessions,
         activeSessionId: detail.session.id,
         activeSessionPath: detail.session.path,
         activeSessionCwd: detail.session.cwd || state.cwd,
+        composerDraft: nextDrafts[detail.session.id] ?? "",
+        composerAttachments: nextAtts[detail.session.id] ?? [],
+        composerDraftsBySession: nextDrafts,
+        composerAttachmentsBySession: nextAtts,
         activeSwarmId: null,
         selectedWorkerDiff: null,
         permissionNotice: null,
@@ -455,6 +465,11 @@ export function createSessionCrudActions(deps: {
       const trimmedId = sessionId.trim();
       const trimmedCwd = targetCwd.trim();
       if (!trimmedId || !trimmedCwd) return;
+      if (get().queuedPromptsBySession[trimmedId]?.length || flushingQueueSessions.has(trimmedId)) {
+        throw new Error(get().locale === "zh"
+          ? "请先发完或取消此会话的排队消息，再移动到其他项目。"
+          : "Send or cancel queued messages before moving this session to another project.");
+      }
       const res = await getDesktopClient().sessionsReassign({
         sessionId: trimmedId,
         targetCwd: trimmedCwd
@@ -633,11 +648,21 @@ export function createSessionCrudActions(deps: {
           paneLayout: nextPaneLayout,
           chatPaneLayout: nextChatPaneLayout
         });
+        const nextDrafts = { ...state.composerDraftsBySession };
+        const nextAtts = { ...state.composerAttachmentsBySession };
+        if (state.activeSessionId && state.activeSessionId !== session.id) {
+          nextDrafts[state.activeSessionId] = state.composerDraft;
+          nextAtts[state.activeSessionId] = state.composerAttachments;
+        }
         return {
           topMode: targetMode,
           activeSessionId: session.id,
           activeSessionPath: session.path,
           activeSessionCwd: session.cwd || state.cwd,
+          composerDraft: nextDrafts[session.id] ?? "",
+          composerAttachments: nextAtts[session.id] ?? [],
+          composerDraftsBySession: nextDrafts,
+          composerAttachmentsBySession: nextAtts,
           activeSwarmId: workerMeta ? workerMeta.swarmId : null,
           selectedWorkerDiff: null,
           permissionNotice: null,
@@ -657,8 +682,8 @@ export function createSessionCrudActions(deps: {
             [targetMode]: session.id
           },
           permissionMode: optimisticPermissionMode,
-          executionEnv: meta?.env ?? state.executionEnv,
-          selectedSshHost: meta?.sshHost ?? state.selectedSshHost,
+          executionEnv: meta?.env ?? "local",
+          selectedSshHost: meta?.sshHost ?? null,
           messagesBySession: cache.messagesBySession,
           sessionAccessOrder: cache.sessionAccessOrder,
           messageWindowBySession: cache.messageWindowBySession
@@ -684,7 +709,7 @@ export function createSessionCrudActions(deps: {
         set((state) => ({
           cwd: targetCwd,
           ...emptyWorkspaceScopedCaches(),
-          recentWorkspaces: prependRecentWorkspace(state.recentWorkspaces, targetCwd)
+          recentWorkspaces: prependRecentWorkspace(state, targetCwd)
         }));
 
         if (typeof api.switchWorkspace === "function") {
@@ -989,9 +1014,20 @@ export function createSessionCrudActions(deps: {
       streamBuffer.flushPendingDeltas();
       const targetMode: TopNavMode = opts?.mode ?? (opts?.cwd ? "code" : get().topMode);
       const cwd = opts?.cwd?.trim() || get().cwd;
-      if (targetMode === "code" && !cwd) return null;
+      // A closed project's directory can still be open in an editor or a history view.
+      // Ask before creating a new session that would be invisible in the sidebar.
+      if (targetMode === "code" && (!cwd || !createSidebarWorkspaceFilter(get().registeredProjects)(cwd))) {
+        get().setProjectModalOpen(true);
+        return null;
+      }
       const api = getDesktopClient();
 
+      // A first send materializes an existing draft. A separate New Session
+      // action, in contrast, starts with the effective workspace defaults.
+      const draft = opts?.fromComposer && !opts.cwd && !get().activeSessionId
+        ? { activeModel: get().activeModel, thinkingLevel: get().thinkingLevel }
+        : null;
+      const draftSelection = draft?.activeModel ? draft : undefined;
       if (targetMode === "chat" && !opts?.cwd) {
         const { permissionMode, executionEnv, selectedSshHost } = get();
         storeEpochs.sessionsRefresh += 1;
@@ -1008,8 +1044,10 @@ export function createSessionCrudActions(deps: {
                 executionEnv,
                 ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
               });
-        applyCreatedSessionState(detail, undefined, "chat");
-        void patchSessionMetaOptimistic(detail.session.id, { mode: "chat" }, { mode: "chat" });
+        applyCreatedSessionState(detail, draftSelection ? () => draftSelection : undefined, "chat");
+        const createdMeta = { mode: "chat" as const, env: executionEnv,
+          ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {}) };
+        void patchSessionMetaOptimistic(detail.session.id, createdMeta, createdMeta);
         return detail.session;
       }
 
@@ -1025,7 +1063,7 @@ export function createSessionCrudActions(deps: {
         set((state) => ({
           cwd,
           ...emptyWorkspaceScopedCaches(),
-          recentWorkspaces: prependRecentWorkspace(state.recentWorkspaces, cwd)
+          recentWorkspaces: prependRecentWorkspace(state, cwd)
         }));
         if (typeof api.switchWorkspace === "function") {
           await api.switchWorkspace({ cwd }).catch(() => undefined);
@@ -1070,13 +1108,16 @@ export function createSessionCrudActions(deps: {
       applyCreatedSessionState(
         detail,
         (state) => ({
+          ...draftSelection,
           activeSessionCwd: targetCwd || state.cwd,
           cwd: targetCwd || state.cwd,
           ...(isCrossProject ? emptyWorkspaceScopedCaches() : {})
         }),
         targetMode
       );
-      void patchSessionMetaOptimistic(detail.session.id, { mode: targetMode }, { mode: targetMode });
+      const createdMeta = { mode: targetMode, env: executionEnv,
+        ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {}) };
+      void patchSessionMetaOptimistic(detail.session.id, createdMeta, createdMeta);
 
       if (isCrossProject && targetCwd) {
         await syncTargetWorkspaceContext({
@@ -1103,6 +1144,8 @@ export function createSessionCrudActions(deps: {
         const reason = res.errors[0]?.error || "Failed to delete session";
         throw new Error(reason);
       }
+      // Invalidate list reads started while the deletion was waiting for IPC.
+      storeEpochs.sessionsRefresh += 1;
       streamBuffer.clearSessionPendingDeltas(sessionId);
       lastEventAtBySession.delete(sessionId);
       explicitSessionPermissionModes.delete(sessionId);
@@ -1142,6 +1185,7 @@ export function createSessionCrudActions(deps: {
           composerAttachmentsBySession: nextAttachments,
           taskGraphsBySession: nextTaskGraphs,
           queuedPromptsBySession: clearSessionQueueFromMap(state.queuedPromptsBySession, sessionId),
+          queueHolds: clearQueueHold(state.queueHolds, sessionId),
           sessionAccessOrder: removeSessionAccess(state.sessionAccessOrder, sessionId),
           streamingSessionIds: removeStreamingId(state.streamingSessionIds, sessionId),
           activeSessionId: isRemovingActive ? null : state.activeSessionId,
@@ -1190,7 +1234,9 @@ export function createSessionCrudActions(deps: {
         ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
       });
       applyCreatedSessionState(detail, () => ({ settingsOpen: false }), targetMode);
-      void patchSessionMetaOptimistic(detail.session.id, { mode: targetMode }, { mode: targetMode });
+      const createdMeta = { mode: targetMode, env: executionEnv,
+        ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {}) };
+      void patchSessionMetaOptimistic(detail.session.id, createdMeta, createdMeta);
       return detail.session;
     },
 

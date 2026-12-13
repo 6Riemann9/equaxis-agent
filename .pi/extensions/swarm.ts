@@ -191,7 +191,16 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
       name: Type.Optional(Type.String({ description: "Worker name or pool base name" })),
       brief: Type.Optional(Type.String({ description: "Public assignment brief posted on the board" })),
       n: Type.Optional(Type.Integer({ minimum: 1, maximum: 8, description: "Spawn n homogeneous copies <name>-1..n" })),
-      tasks: Type.Optional(Type.Array(Type.String(), { description: "Per-worker sliced sub-tasks <name>-1..k" })),
+      ownedPaths: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
+      ownershipPolicy: Type.Optional(Type.Union([Type.Literal("warn"),Type.Literal("strict")])),
+      dependsOn: Type.Optional(Type.Array(Type.String(), { maxItems: 16, description: "Upstream worker names that must finish before starting this worker" })),
+      workerMaxCostUsd: Type.Optional(Type.Number({ minimum: 0.01, description: "Optional per-worker USD budget brake" })),
+      tasks: Type.Optional(Type.Array(Type.Union([Type.String(), Type.Object({
+        task: Type.String(),
+        ownedPaths: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
+        dependsOn: Type.Optional(Type.Array(Type.String(), { maxItems: 16 })),
+        maxCostUsd: Type.Optional(Type.Number({ minimum: 0.01 }))
+      })]), { description: "Per-worker task and optional workspace-relative paths, dependencies, and budget" })),
       workspace: Type.Optional(Type.Union([Type.Literal("inherit"), Type.Literal("worktree")])),
       fork: Type.Optional(Type.String({ description: "Fork conversation history from 'coordinator' or an existing member" })),
       model: Type.Optional(Type.String({ description: "Model selector (<provider>/<modelId> or alias)" })),
@@ -201,10 +210,12 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
       force: Type.Optional(Type.Boolean({ description: "Force kill even if worktree has uncommitted/unmerged changes" })),
       maxCostUsd: Type.Optional(Type.Number({ minimum: 0.01, description: "Optional swarm USD budget brake" })),
       targetBranch: Type.Optional(Type.String({ description: "Target git branch for merge" })),
-      mode: Type.Optional(Type.Union([Type.Literal("merge"), Type.Literal("rebase"), Type.Literal("squash")])),
+      mode: Type.Optional(Type.Union([Type.Literal("merge"), Type.Literal("rebase"), Type.Literal("squash"), Type.Literal("ff-only")])),
       dryRun: Type.Optional(Type.Boolean({ description: "Precheck merge conflicts without mutating target branch" })),
       autoCommit: Type.Optional(Type.Boolean({ description: "Stage and commit worktree changes on worker branch before merge" })),
-      commitMessage: Type.Optional(Type.String({ description: "Commit message used when autoCommit is enabled" }))
+      commitMessage: Type.Optional(Type.String({ description: "Commit message used when autoCommit is enabled" })),
+      enforceOwnership: Type.Optional(Type.Boolean({ description: "Reject merge with 409 if worker modified files outside ownedPaths or conflicted with peer ownedPaths" })),
+      verifyCommands: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 8, description: "Delivery Evidence Gate commands to run inside the worktree before merging" }))
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const swarmClient = ensureClient(ctx);
@@ -213,7 +224,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
 
       switch (params.action) {
         case "status": {
-          result = await swarmClient.overview(swarmId);
+          result = await swarmClient.statusWithOwnership(swarmId);
           broadcastOverview(ctx, result.overview as SwarmOverviewView | undefined);
           activateSwarmBoardTools();
           break;
@@ -248,6 +259,10 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             brief: params.brief,
             n: params.n,
             tasks: params.tasks,
+            ownedPaths: params.ownedPaths,
+            ownershipPolicy: params.ownershipPolicy,
+            dependsOn: params.dependsOn,
+            workerMaxCostUsd: params.workerMaxCostUsd,
             workspace: params.workspace,
             fork: params.fork,
             model: params.model,
@@ -309,7 +324,9 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             mode: params.mode,
             dryRun: params.dryRun,
             autoCommit: params.autoCommit,
-            commitMessage: params.commitMessage
+            commitMessage: params.commitMessage,
+            enforceOwnership: params.enforceOwnership,
+            verifyCommands: params.verifyCommands
           });
           if (result.merged) broadcastOverview(ctx, (await swarmClient.overview(swarmId)).overview as SwarmOverviewView);
           break;
@@ -372,6 +389,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
       since: Type.Integer({ minimum: 0, description: "Highest board seq seen so far (messages with seq > since wake you)" }),
       mentions_only: Type.Optional(Type.Boolean({ description: "Wake only for @name / @all mentions (default true)" })),
       block: Type.Optional(Type.Boolean({ description: "Wait synchronously until a matching message arrives or timeout (default true)" })),
+      wake_on_all_idle: Type.Optional(Type.Boolean({ description: "Wake immediately when all active workers leave working state (default true for coordinator)" })),
       timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 300000, description: "Wait timeout in ms" })),
       swarmId: Type.Optional(Type.String({ description: "Swarm namespace id" }))
     }),
@@ -387,6 +405,7 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             since: params.since,
             mentionsOnly: params.mentions_only ?? true,
             block: params.block ?? true,
+            wakeOnAllIdle: params.wake_on_all_idle ?? (envAgent === "coordinator"),
             timeoutMs: params.timeoutMs
           },
           { signal }

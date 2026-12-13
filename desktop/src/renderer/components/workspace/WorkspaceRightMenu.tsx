@@ -77,6 +77,10 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
   const [newPresetName, setNewPresetName] = useState("");
   const [renamingPresetId, setRenamingPresetId] = useState<string | null>(null);
   const [renamePresetDraft, setRenamePresetDraft] = useState("");
+  const presetInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (renamingPresetId) presetInput.current?.select();
+  }, [renamingPresetId]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -116,16 +120,16 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
     icon: React.ReactNode;
     shortcut?: string;
   }> = [
-    { id: "chat", label: "Chat", icon: <NerdChatStreamIcon className="h-3.5 w-3.5" /> },
-    { id: "diff", label: "Changes", icon: <NerdGitDiffIcon className="h-3.5 w-3.5" /> },
-    { id: "files", label: "Files", icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5" /> },
-    { id: "terminal", label: "Terminal", icon: <NerdTerminalIcon className="h-3.5 w-3.5" />, shortcut: terminalShortcut },
-    { id: "preview", label: "Preview", icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5" /> },
-    { id: "sidechat", label: "Side chat", icon: <StickyNote className="h-3.5 w-3.5" />, shortcut: sideChatShortcut },
-    { id: "inspector", label: "Context", icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5" /> },
+    { id: "chat", label: t("vm.pane.chat"), icon: <NerdChatStreamIcon className="h-3.5 w-3.5" /> },
+    { id: "diff", label: t("vm.pane.diff"), icon: <NerdGitDiffIcon className="h-3.5 w-3.5" /> },
+    { id: "files", label: t("vm.pane.files"), icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5" /> },
+    { id: "terminal", label: t("vm.pane.terminal"), icon: <NerdTerminalIcon className="h-3.5 w-3.5" />, shortcut: terminalShortcut },
+    { id: "preview", label: t("vm.pane.preview"), icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5" /> },
+    { id: "sidechat", label: t("vm.pane.sidechat"), icon: <StickyNote className="h-3.5 w-3.5" />, shortcut: sideChatShortcut },
+    { id: "inspector", label: t("vm.pane.inspector"), icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5" /> },
     {
       id: "swarm",
-      label: "Swarm",
+      label: t("vm.pane.swarm"),
       icon: <PixelBeeAvatar name="coordinator" state={swarmWorkingCount > 0 ? "active" : "waiting"} size={14} />
     }
   ];
@@ -361,7 +365,8 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                         className="flex items-center gap-1"
                       >
                         <input
-                          autoFocus
+                          ref={presetInput}
+                          aria-label={t("a11y.rename")}
                           value={renamePresetDraft}
                           onChange={(e) => setRenamePresetDraft(e.target.value)}
                           className="h-6 min-w-0 flex-1 rounded border border-[var(--accent-primary)] bg-[var(--bg-input)] px-1.5 text-[11px] text-[var(--text-primary)] outline-none"

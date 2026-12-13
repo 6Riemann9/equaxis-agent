@@ -47,10 +47,7 @@ export function removeStagedStructuredEvent(
   let removed = 0;
   for (let i = staged.length - 1; i >= 0; i -= 1) {
     const evt = staged[i].event;
-    if (
-      (approvalId && (evt.approvalId === approvalId || evt.toolCallId === approvalId)) ||
-      (toolCallId && (evt.approvalId === toolCallId || evt.toolCallId === toolCallId))
-    ) {
+    if (approvalId ? evt.approvalId === approvalId : toolCallId && evt.toolCallId === toolCallId) {
       staged.splice(i, 1);
       removed += 1;
     }

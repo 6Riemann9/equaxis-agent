@@ -134,7 +134,7 @@ test("Hub 控制面 /sessions/prompt|model|thinking|compact 透传脱敏诊断�
     provider: "qwen4",
     modelId: "missing"
   });
-  assert.equal(modelRes.status, 500);
+  assert.equal(modelRes.status, 400);
   assert.equal(modelRes.json.code, "EMODELFAILED");
   assert.match(modelRes.json.error, /Unknown model qwen4\/missing/);
 

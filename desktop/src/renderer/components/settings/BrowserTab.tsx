@@ -334,6 +334,7 @@ export const BrowserTab: React.FC = () => {
         }
       >
         <SettingRow
+          id="browser-mode"
           icon={<Globe className="h-4 w-4 text-[var(--accent-primary)]" />}
           title={t("browserTab.modeTitle")}
           description={

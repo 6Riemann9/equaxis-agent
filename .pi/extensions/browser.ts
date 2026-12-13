@@ -44,6 +44,11 @@ const BROWSER_ACTION_PARAMS = Type.Object({
   deltaY: Type.Optional(Type.Number({ description: "Vertical scroll delta in pixels" })),
   expression: Type.Optional(Type.String({ description: "JavaScript expression to run in active page" })),
   fullPage: Type.Optional(Type.Boolean({ description: "Capture full scrollable page in screenshot" })),
+  includeCollapsibles: Type.Optional(Type.Boolean({ description: "List collapsible regions in snapshot or inspect_preview without opening them" })),
+  expandCollapsibles: Type.Optional(Type.Union([
+    Type.Boolean(), Type.Array(Type.String({ minLength: 1, maxLength: 256 }), { maxItems: 25 })
+  ], { description: "Interact with disclosure controls to inspect their content. Use true or selected CSS selectors." })),
+  restoreCollapsed: Type.Optional(Type.Boolean({ default: true, description: "Restore each inspected region to its initial state" })),
   includeScreenshot: Type.Optional(
     Type.Boolean({ description: "Capture PNG screenshot during inspect_preview" })
   ),
@@ -197,7 +202,10 @@ export default function browserExtension(
           result = await controller.navigate(params.url ?? "");
           break;
         case "snapshot":
-          result = await controller.snapshot({ maxChars: params.maxChars });
+          result = await controller.snapshot({
+            maxChars: params.maxChars, includeCollapsibles: params.includeCollapsibles,
+            expandCollapsibles: params.expandCollapsibles, restoreCollapsed: params.restoreCollapsed
+          });
           break;
         case "click":
           result = await controller.click(params.selector ?? "");
@@ -269,6 +277,9 @@ export default function browserExtension(
           const inspection = await inspectPreviewPage(controller, {
             url: params.url ?? "",
             includeScreenshot: Boolean(params.includeScreenshot),
+            includeCollapsibles: params.includeCollapsibles,
+            expandCollapsibles: params.expandCollapsibles,
+            restoreCollapsed: params.restoreCollapsed,
             maxChars: params.maxChars,
             consoleLimit: params.limit,
             networkLimit: params.limit,

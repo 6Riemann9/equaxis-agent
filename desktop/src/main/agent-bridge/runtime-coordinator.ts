@@ -327,7 +327,8 @@ export async function evictIdleRuntimesOperation(
 
 export function schedulePendingRestartTeardown(
   ctx: RuntimeCoordinatorContext,
-  runtime: ManagedSessionRuntime
+  runtime: ManagedSessionRuntime,
+  terminateRemote: boolean = true
 ): void {
   if (runtime.inFlightPrompts > 0 || runtime.preparingPrompts > 0 || runtime.isRunning) return;
   if (ctx.runtimes.get(runtime.sessionId) !== runtime) return;
@@ -337,7 +338,7 @@ export function schedulePendingRestartTeardown(
     if (prevStop) {
       await prevStop.catch(() => undefined);
     }
-    await stopRuntimeEntry(ctx, runtime, true).catch(() => undefined);
+    await stopRuntimeEntry(ctx, runtime, terminateRemote).catch(() => undefined);
   })();
   ctx.stoppingRuntimes.set(runtime.sessionId, stopPromise);
   void stopPromise.finally(() => {
@@ -614,7 +615,8 @@ export async function ensureRuntimeOperation(
     rt.isRunning || rt.inFlightPrompts > 0 || rt.preparingPrompts > 0;
 
   while (ctx.startingRuntimes.has(params.sessionId)) {
-    const inFlight = await ctx.startingRuntimes.get(params.sessionId)!;
+    const inFlight = await ctx.startingRuntimes.get(params.sessionId)!.catch(() => null);
+    if (!inFlight) continue;
     if (matchesConfig(inFlight)) {
       inFlight.permissionMode = params.permissionMode;
       inFlight.lastActiveAtMs = ctx.nowMs();

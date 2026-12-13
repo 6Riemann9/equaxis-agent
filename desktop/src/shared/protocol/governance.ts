@@ -96,11 +96,26 @@ export interface NativeHealthResult {
   error?: string;
 }
 
+export interface SandboxCapabilityProfile {
+  backend:
+    | "windows-appcontainer"
+    | "windows-restricted-token"
+    | "bwrap"
+    | "seatbelt"
+    | "container"
+    | "host";
+  kernelIsolated: boolean;
+  networkIsolationMode: "kernel-none" | "kernel-wfp" | "proxy-env" | "full";
+  detail?: string;
+}
+
 export interface BootstrapPayload {
   defaultCwd: string;
   equaxisVersion: string;
   piVersion: string;
   sandboxed: boolean;
+  /** 本机可用工具沙箱分级概况（与进程自身是否容器化的 sandboxed 区分） */
+  sandboxProfile?: SandboxCapabilityProfile;
   engineHealth: NativeHealthResult;
   recentWorkspaces: string[];
 }

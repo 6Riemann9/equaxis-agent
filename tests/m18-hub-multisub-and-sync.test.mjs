@@ -600,13 +600,14 @@ test("M18-3 write-lock lease expiry recovery and session-teleport handoverSessio
   assert.equal(cliRun.payload.holder.clientId, "comp-handover-2");
   assert.equal(cliRun.payload.teleportSeq, 2);
 
-  // 验证真实 scripts/equaxis.mjs teleport handover 入口（不改 cli-subcommands 顶层名）
+  // 验证真实 scripts/equaxis.mjs teleport handover 入口（隔离 EQUAXIS_HOME，避免撞宿主机活跃 Hub Daemon）
+  const isolatedHome = path.join(tpStateDir, "isolated-home");
   const realCli = spawnSync(
     process.execPath,
     [equaxisCliScript, "teleport", "handover", "sess-tp-cli", "--to", "desktop", "--json"],
     {
       cwd: repoRoot,
-      env: { ...process.env, EQUAXIS_TELEPORT_DIR: tpStateDir },
+      env: { ...process.env, EQUAXIS_TELEPORT_DIR: tpStateDir, EQUAXIS_HOME: isolatedHome },
       encoding: "utf8",
       windowsHide: true
     }

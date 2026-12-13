@@ -34,11 +34,11 @@ export function normalizePermissionMode(rawMode, fallback, isSandboxed) {
     });
   }
   if (mode === "bypass" && !isSandboxed()) {
-    throw createHubError(
-      "Bypass permission mode is only permitted inside an isolated sandbox",
-      "EFORBIDDENMODE",
-      { statusCode: 403 }
-    );
+    const forbiddenMsg = "Bypass permission mode is only permitted inside an isolated sandbox";
+    throw createHubError(forbiddenMsg, "EFORBIDDENMODE", {
+      statusCode: 403,
+      publicMessage: forbiddenMsg
+    });
   }
   return mode;
 }
@@ -186,12 +186,21 @@ export async function resolveManagedApprovalInRegistry({
       }
     }
     let handled = false;
-    if (typeof entry.backend?.resolveApprovalDialog === "function") {
-      handled = Boolean(
-        await entry.backend.resolveApprovalDialog(approvalId, decision, responseValue)
-      );
-    } else if (typeof entry.backend?.resolveApproval === "function") {
-      handled = Boolean(await entry.backend.resolveApproval(approvalId, decision, responseValue));
+    try {
+      if (typeof entry.backend?.resolveApprovalDialog === "function") {
+        handled = Boolean(
+          await entry.backend.resolveApprovalDialog(approvalId, decision, responseValue)
+        );
+      } else if (typeof entry.backend?.resolveApproval === "function") {
+        handled = Boolean(await entry.backend.resolveApproval(approvalId, decision, responseValue));
+      }
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err ?? "");
+      const safeMsg = rawMsg.trim().slice(0, 320) || "Failed to process managed session approval";
+      throw createHubError(safeMsg, "EAPPROVALFAILED", {
+        statusCode: 500,
+        publicMessage: safeMsg
+      });
     }
 
     if (hadPending || handled) {

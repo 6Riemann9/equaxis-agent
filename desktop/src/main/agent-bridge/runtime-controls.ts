@@ -77,9 +77,18 @@ export async function agentAbortOperation(
     hasHubClient: () => boolean;
     getOrCreateHubClient: () => HubDaemonClient;
   },
-  params: { sessionId: string }
+  params: { sessionId: string; expectedRunStartedAtMs?: number }
 ): Promise<void> {
   let runtime = ctx.runtimes.get(params.sessionId);
+  // 侧栏确认与实际点击可能跨轮次。守卫请求不能等待新进程或退回 Hub 中止。
+  const expected = params.expectedRunStartedAtMs;
+  if (
+    expected !== undefined &&
+    (!Number.isSafeInteger(expected) || expected <= 0 || !runtime?.isRunning ||
+      runtime.backendKind === "hub" || runtime.runStartedAtMs !== expected)
+  ) {
+    throw new Error("BACKGROUND_RUN_CHANGED");
+  }
   if (!runtime && ctx.startingRuntimes?.has(params.sessionId)) {
     const startingPromise = ctx.startingRuntimes.get(params.sessionId);
     if (startingPromise) {
@@ -91,20 +100,24 @@ export async function agentAbortOperation(
       return await runtime.abortPromise;
     }
     runtime.lastActiveAtMs = ctx.nowMs();
-    let task: Promise<void> | null = null;
-    task = (async () => {
+    const task = (async () => {
+      let stopped = false;
       try {
         await runtime.backend.abort();
+        stopped = true;
       } finally {
-        runtime.isRunning = false;
-        runtime.runStartedAtMs = null;
-        if (task && runtime.abortPromise === task) {
-          runtime.abortPromise = null;
+        if (expected === undefined || (stopped && runtime.runStartedAtMs === expected)) {
+          runtime.isRunning = false;
+          runtime.runStartedAtMs = null;
         }
       }
     })();
     runtime.abortPromise = task;
-    await task;
+    try {
+      await task;
+    } finally {
+      if (runtime.abortPromise === task) runtime.abortPromise = null;
+    }
     return;
   }
   if (ctx.resolveManagedHubConfig().enabled || ctx.hasHubClient()) {

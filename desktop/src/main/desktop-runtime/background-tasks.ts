@@ -13,7 +13,7 @@ import type {
   SessionMetaOverride
 } from "../../shared/protocol.js";
 import type { AgentBridge } from "../agent-bridge.js";
-import { isSameFsPath } from "../../shared/path-utils.js";
+import { isSameFsPath, normalizeFsPath } from "../../shared/path-utils.js";
 import { listSessionMeta } from "../desktop-extras.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import { listDesktopProjectCompanionCandidateDirs } from "../settings/shared.js";
@@ -62,7 +62,7 @@ export async function approvalsListOperation(
   }
   for (const item of queued) {
     if (!byId.has(item.id)) {
-      byId.set(item.id, item);
+      byId.set(item.id, { ...item, cwd });
     }
   }
   return [...byId.values()];
@@ -84,37 +84,35 @@ export async function approvalsResolveOperation(
 ): Promise<{ ok: boolean; rememberedRule?: SessionApprovalRuleItem }> {
   const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
   // 优先走实时 RPC/Hub 通道裁决，防止先写文件队列导致 waitForWebApproval 抢跑竞态（吞掉 approve_session 与触发 Hub 404）
-  let bridgeHandled = false;
-  if (typeof ctx.agentBridge.resolveBackgroundApproval === "function") {
-    try {
-      const bridgeRes = await ctx.agentBridge.resolveBackgroundApproval(
-        params.id,
-        params.decision,
-        params.sessionId,
-        params.responseValue
-      );
-      bridgeHandled = Boolean(bridgeRes?.ok);
-    } catch {
-      bridgeHandled = false;
-    }
+  const matches = ctx.agentBridge.getPendingApprovals(cwd)
+    .filter(item => item.id === params.id && (!params.sessionId || item.sessionId === params.sessionId));
+  const target = matches[0];
+  if (matches.length !== 1 || !target?.sessionId) {
+    if (params.sessionId || matches.length) return { ok: false };
+    return ctx.services.approvalsResolve(cwd, params.id, params.decision, params.responseValue, {
+      emitCallback: false
+    });
   }
-  const res = bridgeHandled
-    ? (ctx.services.clearHarnessCache?.(cwd), { ok: true })
-    : await ctx.services.approvalsResolve(
-        cwd,
-        params.id,
-        params.decision,
-        params.responseValue,
-        { emitCallback: false }
-      );
+  if (!isPendingDecisionAllowed(target, params.decision)) return { ok: false };
+  const res = await ctx.agentBridge.resolveBackgroundApproval(
+    params.id, params.decision, target.sessionId, params.responseValue
+  );
+  if (!res.ok) return { ok: false };
+  ctx.services.clearHarnessCache(cwd);
   const allRules =
     params.decision === "approve_session"
       ? typeof ctx.agentBridge.listSessionApprovalRulesAsync === "function"
-        ? await ctx.agentBridge.listSessionApprovalRulesAsync(params.sessionId, cwd)
-        : ctx.agentBridge.listSessionApprovalRules(params.sessionId, cwd)
+        ? await ctx.agentBridge.listSessionApprovalRulesAsync(target.sessionId, cwd)
+        : ctx.agentBridge.listSessionApprovalRules(target.sessionId, cwd)
       : [];
   const rememberedRule = allRules.at(-1);
   return { ok: res.ok, ...(rememberedRule ? { rememberedRule } : {}) };
+}
+
+function isPendingDecisionAllowed(item: ApprovalItem, decision: ApprovalDecision): boolean {
+  if (item.status && item.status !== "pending") return false;
+  if (decision !== "deny" && item.risk?.trim().toLowerCase() === "blocked") return false;
+  return !item.timeoutMs || item.timeoutMs <= 0 || Date.parse(item.createdAt) + item.timeoutMs > Date.now();
 }
 
 /**
@@ -155,21 +153,20 @@ export async function backgroundTasksSnapshotOperation(
   });
 
   const pendingApprovals: BackgroundApprovalItem[] = [];
-  const seenApprovalIds = new Set<string>();
+  const seenSessionApprovals = new Set<string>();
+  const seenQueueApprovals = new Set<string>();
+  const approvalKey = (cwd: string, id: string) => JSON.stringify([normalizeFsPath(cwd), id]);
+  const addLive = (item: BackgroundApprovalItem) => {
+    const key = JSON.stringify([item.sessionId, item.id]);
+    if (!item.id || seenSessionApprovals.has(key)) return;
+    seenSessionApprovals.add(key);
+    seenQueueApprovals.add(approvalKey(item.cwd, item.id));
+    pendingApprovals.push({ ...item, source: "session" });
+  };
   for (const sess of sessions) {
-    for (const item of sess.pendingApprovals) {
-      if (item.id && !seenApprovalIds.has(item.id)) {
-        seenApprovalIds.add(item.id);
-        pendingApprovals.push(item);
-      }
-    }
+    for (const item of sess.pendingApprovals) addLive(item);
   }
-  for (const item of bridgeSnap.pendingApprovals) {
-    if (item.id && !seenApprovalIds.has(item.id)) {
-      seenApprovalIds.add(item.id);
-      pendingApprovals.push({ ...item, source: "session" });
-    }
-  }
+  for (const item of bridgeSnap.pendingApprovals) addLive(item);
 
   const candidateCwds = collectAuthorizedApprovalWorkspaces(
     ctx.workspaceAuth,
@@ -190,24 +187,23 @@ export async function backgroundTasksSnapshotOperation(
     const hasCompanionDir = listDesktopProjectCompanionCandidateDirs(targetCwd).some((dir) =>
       fs.existsSync(dir)
     );
-    const matchingSessions = sessions.filter(
-      (s) => s.cwd && isSameFsPath(s.cwd, targetCwd)
-    );
-    const soleSession = matchingSessions.length === 1 ? matchingSessions[0] : undefined;
-
     for (const item of items) {
-      if (!item.id || seenApprovalIds.has(item.id)) continue;
-      seenApprovalIds.add(item.id);
+      const key = approvalKey(targetCwd, item.id);
+      if (!item.id || seenQueueApprovals.has(key)) continue;
+      seenQueueApprovals.add(key);
+      const owner = item.sessionId && sessions.find(
+        (s) => s.sessionId === item.sessionId && isSameFsPath(s.cwd, targetCwd)
+      );
       const queuedItem: BackgroundApprovalItem = {
         ...item,
-        sessionId: soleSession?.sessionId ?? "",
+        sessionId: owner ? owner.sessionId : "",
         cwd: targetCwd,
         source: hasCompanionDir ? "companion" : "queue"
       };
       pendingApprovals.push(queuedItem);
-      if (soleSession) {
-        soleSession.pendingApprovals.push(queuedItem);
-        soleSession.pendingApprovalCount = soleSession.pendingApprovals.length;
+      if (owner) {
+        owner.pendingApprovals.push(queuedItem);
+        owner.pendingApprovalCount = owner.pendingApprovals.length;
       }
     }
   }
@@ -225,7 +221,7 @@ export async function backgroundTasksSnapshotOperation(
 }
 
 /**
- * 免开窗快捷处理后台审批：优先尝试 AgentBridge，同时联动工作区文件/Companion 审批队列。
+ * 后台审批仅交给所属通道。实时请求由 harness 同步文件，不能在会话失效后退回文件审批。
  */
 export async function backgroundApprovalResolveOperation(
   ctx: {
@@ -257,67 +253,39 @@ export async function backgroundApprovalResolveOperation(
   const cleanSessionId =
     rawSessionId && !rawSessionId.startsWith("queue:") ? rawSessionId : undefined;
 
-  let bridgeResolved = false;
-  let resolvedSessionId = cleanSessionId;
-  try {
-    const bridgeRes = await ctx.agentBridge.resolveBackgroundApproval(
-      approvalId,
-      decision,
-      cleanSessionId
+  const canResolve = (item: ApprovalItem) =>
+    item.id === approvalId &&
+    item.interactionKind !== "ask_user" && item.toolName !== "ask_user" &&
+    isPendingDecisionAllowed(item, decision);
+  const rejected = { ok: false, approvalId, decision };
+  if (cleanSessionId || !explicitCwd) {
+    const snapshot = await ctx.agentBridge.getBackgroundTasksSnapshot();
+    const candidates = snapshot.sessions.filter(s =>
+      (!cleanSessionId || s.sessionId === cleanSessionId) &&
+      (!explicitCwd || isSameFsPath(s.cwd, explicitCwd)) &&
+      s.pendingApprovals.some(item => item.id === approvalId)
     );
-    if (bridgeRes.ok) {
-      bridgeResolved = true;
-      resolvedSessionId = bridgeRes.sessionId ?? resolvedSessionId;
-    }
-  } catch (err) {
-    console.warn(
-      "[desktop-runtime] bridge background approval resolve fallback to queue:",
-      err instanceof Error ? err.message : String(err)
+    if (candidates.length !== 1) return rejected;
+    const session = candidates[0];
+    const live = session.pendingApprovals.find(item => item.id === approvalId);
+    if (!live || !canResolve(live) || !isSameFsPath(live.cwd, session.cwd) ||
+        live.sessionId !== session.sessionId) return rejected;
+    // An explicit target is mandatory even for older callers that only provided an ID.
+    const result = await ctx.agentBridge.resolveBackgroundApproval(
+      approvalId, decision, session.sessionId
     );
+    if (!result.ok || (result.sessionId && result.sessionId !== session.sessionId)) return rejected;
+    ctx.services.clearHarnessCache(session.cwd);
+    return { ok: true, approvalId, decision, sessionId: session.sessionId, source: "bridge" };
   }
 
-  let queueResolved = false;
-  const bridgeCwds =
-    (await ctx.agentBridge.getBackgroundTasksSnapshot().catch(() => null))?.sessions.map(
-      (s) => s.cwd
-    ) ?? [];
-  const candidateCwds = collectAuthorizedApprovalWorkspaces(
-    ctx.workspaceAuth,
-    ctx.defaultCwd,
-    explicitCwd,
-    bridgeCwds
-  );
-  for (const targetCwd of candidateCwds) {
-    try {
-      const queued = await ctx.services.approvalsList(targetCwd);
-      if (queued.some((item) => item.id === approvalId)) {
-        const res = await ctx.services.approvalsResolve(targetCwd, approvalId, decision, undefined, {
-          emitCallback: false
-        });
-        if (res.ok) {
-          queueResolved = true;
-        }
-      }
-    } catch (err) {
-      console.warn(
-        "[desktop-runtime] queue approval check skipped for",
-        targetCwd,
-        err instanceof Error ? err.message : String(err)
-      );
-    }
-  }
-
-  return {
-    ok: bridgeResolved || queueResolved,
-    approvalId,
-    decision,
-    ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
-    ...(bridgeResolved
-      ? { source: "bridge" as const }
-      : queueResolved
-        ? { source: "queue" as const }
-        : {})
-  };
+  // File-only approvals have no reliable session owner and require a workspace.
+  const pending = await ctx.services.approvalsList(explicitCwd);
+  if (!pending.some(canResolve)) return rejected;
+  const result = await ctx.services.approvalsResolve(explicitCwd, approvalId, decision, undefined, {
+    emitCallback: false
+  });
+  return result.ok ? { ok: true, approvalId, decision, source: "queue" } : rejected;
 }
 
 export function agentEventsDeltaOperation(

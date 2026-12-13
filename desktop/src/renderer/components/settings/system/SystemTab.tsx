@@ -1,10 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { FileArchive, FolderOpen, Globe, HardDrive, Loader2, RefreshCw, Server, Trash2, Wifi } from "lucide-react";
+import { FileArchive, FolderOpen, Globe, Loader2, RefreshCw, Server, Wifi } from "lucide-react";
 import type {
   DiagnosticBundleExportResult,
   NetworkProfile,
   ProxyMode,
-  StorageStatsData,
   UpdateCheckResult,
   UpdateDownloadResult,
   UpdateInstallResult,
@@ -16,16 +15,7 @@ import { NETWORK_PROFILE_OPTIONS, normalizeNetworkProfile, resolveNetworkProfile
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SegmentedControl, SettingRow, SettingSection, ToggleSwitch } from "../SettingsPrimitives";
 import { SystemUpdateSection } from "../SystemUpdateSection";
-import { VoiceSettingsSection } from "../VoiceSettingsSection";
-import { VoiceTtsSettingsSection } from "../VoiceTtsSettingsSection";
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${Math.round(bytes)} B`;
-}
+import { formatBytes } from "./formatBytes";
 
 export const SystemTab: React.FC = () => {
   const cwd = useDesktopStore((s) => s.cwd);
@@ -52,7 +42,6 @@ export const SystemTab: React.FC = () => {
   const [exportingDiag, setExportingDiag] = useState(false);
   const [diagResult, setDiagResult] = useState<DiagnosticBundleExportResult | null>(null);
   const [diagError, setDiagError] = useState<string | null>(null);
-  const [storageError, setStorageError] = useState<string | null>(null);
 
   const handleExportDiagnostics = async () => {
     if (typeof api.diagnosticsExportBundle !== "function") {
@@ -77,10 +66,6 @@ export const SystemTab: React.FC = () => {
       ? rawUpdateStatus
       : null;
   const isCheckingUpdates = checkingUpdatesLocal || storeCheckingUpdates;
-
-  const [manageStorage, setManageStorage] = useState(false);
-  const [storage, setStorage] = useState<StorageStatsData | null>(null);
-  const [loadingStorage, setLoadingStorage] = useState(false);
 
   const [proxyModeDraft, setProxyModeDraft] = useState<ProxyMode>(settings.system.proxyMode);
   const [proxyUrlDraft, setProxyUrlDraft] = useState(settings.system.proxyUrl);
@@ -110,43 +95,6 @@ export const SystemTab: React.FC = () => {
     settings.system.proxyUrl,
     settings.system.proxyBypassRules
   ]);
-
-  const fetchStorage = async () => {
-    if (!cwd) return;
-    setLoadingStorage(true);
-    setStorageError(null);
-    try {
-      const res = await api.storageStats({ cwd });
-      setStorage(res);
-    } catch (err) {
-      setStorageError(
-        t("sys.storageError", { msg: err instanceof Error ? err.message : String(err) })
-      );
-    } finally {
-      setLoadingStorage(false);
-    }
-  };
-
-  useEffect(() => {
-    void fetchStorage();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cwd]);
-
-  const handleClearStorage = async (target: "logs" | "cache") => {
-    if (!cwd || loadingStorage) return;
-    setLoadingStorage(true);
-    setStorageError(null);
-    try {
-      const res = await api.storageClearCache({ cwd, target });
-      setStorage(res);
-    } catch (err) {
-      setStorageError(
-        t("sys.storageError", { msg: err instanceof Error ? err.message : String(err) })
-      );
-    } finally {
-      setLoadingStorage(false);
-    }
-  };
 
   const handleProxyModeChange = async (mode: ProxyMode) => {
     setProxyModeDraft(mode);
@@ -268,7 +216,7 @@ export const SystemTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <SettingSection title={t("sys.sectionTitle")}>
+      <SettingSection id="sys-version" title={t("sys.sectionTitle")}>
         <SettingRow
           title={t("sys.appVersion")}
           description={
@@ -420,102 +368,6 @@ export const SystemTab: React.FC = () => {
         />
 
         <SettingRow
-          title={t("sys.storage")}
-          description={
-            !cwd
-              ? t("sys.storageRequiresWorkspace")
-              : storage
-                ? `${formatBytes(storage.totalBytes)} · ${storage.dataDir}`
-                : undefined
-          }
-          control={
-            <button
-              type="button"
-              disabled={!cwd}
-              onClick={() => {
-                const next = !manageStorage;
-                setManageStorage(next);
-                if (next) void fetchStorage();
-              }}
-              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              {manageStorage ? t("sys.hide") : t("sys.manage")}
-            </button>
-          }
-        />
-
-        {storageError && (
-          <div className="bg-[var(--status-danger-soft)] px-4 py-2 text-[11.5px] text-[var(--status-danger)]">
-            {storageError}
-          </div>
-        )}
-
-        {manageStorage && storage && (
-          <div className="space-y-3 bg-[var(--bg-canvas)]/40 px-4 py-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--text-secondary)]">
-                <HardDrive className="h-4 w-4 text-[var(--accent-primary)]" />
-                <span>
-                  {t("sys.total")}: {formatBytes(storage.totalBytes)}
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={loadingStorage}
-                  onClick={() => void handleClearStorage("logs")}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--status-warn)] hover:text-[var(--text-primary)]"
-                >
-                  <Trash2 className="h-3 w-3" />
-                  <span>{t("sys.clearLogs")}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={loadingStorage}
-                  onClick={() => void handleClearStorage("cache")}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--status-warn)] hover:text-[var(--text-primary)]"
-                >
-                  <Trash2 className="h-3 w-3" />
-                  <span>{t("sys.clearCache")}</span>
-                </button>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              {storage.buckets.map((bucket) => (
-                <div
-                  key={bucket.id}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px]"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="font-medium text-[var(--text-primary)]">{bucket.label}</div>
-                    <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
-                      {bucket.path} · {bucket.files} files
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span className="tabular-nums font-mono text-[var(--text-secondary)]">
-                      {formatBytes(bucket.bytes)}
-                    </span>
-                    {api.isElectron && typeof api.openPath === "function" && (
-                      <button
-                        type="button"
-                        onClick={() => void api.openPath?.(bucket.path)}
-                        title={t("sys.openFolder")}
-                        aria-label={t("sys.openFolder")}
-                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <SettingRow
           icon={<FileArchive className="h-4 w-4 text-[var(--accent-primary)]" />}
           title={t("diag.exportTitle")}
           description={t("diag.exportDesc")}
@@ -562,6 +414,7 @@ export const SystemTab: React.FC = () => {
       </SettingSection>
 
       <SettingSection
+        id="sys-network"
         title={t("m18.net.sectionTitle")}
         description={t("m18.net.sectionDesc")}
       >
@@ -617,6 +470,7 @@ export const SystemTab: React.FC = () => {
       </SettingSection>
 
       <SettingSection
+        id="sys-proxy"
         title={t("sys.networkProxy")}
         description={t("sys.networkProxyDesc")}
       >
@@ -690,9 +544,6 @@ export const SystemTab: React.FC = () => {
           </div>
         )}
       </SettingSection>
-
-      <VoiceSettingsSection />
-      <VoiceTtsSettingsSection />
     </div>
   );
 };

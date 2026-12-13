@@ -35,7 +35,7 @@ Exit codes: `0` success, `1` runtime/command failure, `2` invalid CLI usage or L
 
 ## 2. CLI Subcommands (`KNOWN_SUBCOMMANDS` & `HELP_TOPICS`)
 
-Registered subcommands (14): `doctor`, `status`, `setup`, `model`, `teleport`, `protocols`, `config`, `resources`, `runtime`, `diagnostics`, `versions`, `hub`, `ext`, `help`.
+Registered subcommands (15): `doctor`, `status`, `setup`, `model`, `teleport`, `protocols`, `config`, `resources`, `runtime`, `diagnostics`, `versions`, `hub`, `pa`, `ext`, `help`.
 
 ### Core & Health
 
@@ -49,7 +49,7 @@ Registered subcommands (14): `doctor`, `status`, `setup`, `model`, `teleport`, `
 
 | Subcommand | Usage | Summary | Examples |
 |---|---|---|---|
-| `model` | `equaxis model <list\|catalog\|set\|main\|unset> [...args] [--json]` | Inspect model catalog, credentials and configure main/dream/advisor slots | `equaxis model list`<br />`equaxis model catalog openai`<br />`equaxis model main deepseek deepseek-chat`<br />`equaxis model set dream deepseek deepseek-reasoner` |
+| `model` | `equaxis model <list\|catalog\|set\|main\|unset> [...args] [--json]` | Inspect models and choose optional roles including critic and challenge | `equaxis model list`<br />`equaxis model catalog openai`<br />`equaxis model main deepseek deepseek-chat`<br />`equaxis model set dream deepseek deepseek-reasoner` |
 | `config` | `equaxis config <view\|migrate> [--write] [--json]` | Inspect layered config (~/.equaxis / .equaxis/equaxis.json) or run migrations | `equaxis config view`<br />`equaxis config migrate --write` |
 
 ### Runtime & Hub
@@ -57,6 +57,7 @@ Registered subcommands (14): `doctor`, `status`, `setup`, `model`, `teleport`, `
 | Subcommand | Usage | Summary | Examples |
 |---|---|---|---|
 | `hub` | `equaxis hub <start\|stop\|status\|attach\|detach\|rotate-log> [options]` | Manage detached local Hub Daemon (start, stop, status, attach, detach) | `equaxis hub status`<br />`equaxis hub start`<br />`equaxis hub stop` |
+| `pa` | `equaxis pa <up\|relay\|link\|connect\|status> [options]` | Run local PA relay or link this machine for instant mobile remote control | `equaxis pa up`<br />`equaxis pa link --relay https://... --token eqpa_...`<br />`equaxis pa connect` |
 | `runtime` | `equaxis runtime <dashboard\|status> [--json]` | Print detailed runtime status dashboard or telemetry diagnostics | `equaxis runtime status`<br />`equaxis runtime dashboard --json` |
 | `protocols` | `equaxis protocols verify` | Verify protocol adapters (ACP / MCP / local integrations) | `equaxis protocols verify` |
 | `resources` | `equaxis resources read <uri> [--json]` | Read a URI through registered Equaxis resource providers | `equaxis resources read equaxis://health` |
@@ -100,7 +101,7 @@ Profiles filter optional extensions (`degrade`). Unless `raw` is chosen, `fatal`
 
 ## 4. Extension Contracts (`.pi/extensions/contracts.json`)
 
-Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0"`, `35` contracted extensions.
+Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0"`, `37` contracted extensions.
 
 | Extension ID | Entry | Failure Mode | Tools | Commands |
 |---|---|---|---|---|
@@ -111,7 +112,7 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 | `desktop-command` | `desktop.ts` | `degrade` | — | `/desktop` |
 | `sandbox` | `sandbox.ts` | `degrade` | `bash`, `powershell` | `/sandbox` |
 | `skills` | `skills.ts` | `degrade` | `skill_search`, `skill_list`, `skill_learn`, `skill_install` | `/skills` |
-| `memory` | `memory.ts` | `degrade` | `memory` | `/memory`, `/memory-search`, `/memory-dream` |
+| `memory` | `memory.ts` | `degrade` | `memory`, `cross_project_memory` | `/memory`, `/memory-search`, `/memory-dream` |
 | `web-crawler` | `web-crawler.ts` | `degrade` | `web_search`, `web_crawl` | `/web-search`, `/web-fetch` |
 | `browser` | `browser.ts` | `degrade` | `browser_action` | `/browser` |
 | `tool-catalog` | `tool-catalog.ts` | `degrade` | `tool_search` | — |
@@ -127,24 +128,26 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 | `subagent-engine` | `subagent-engine.ts` | `degrade` | `subagent_schedule`, `subagent_spawn`, `subagent_wait`, `subagent_list`, `subagent_cancel`, `subagent_message`, `subagent_messages`, `subagent_check` | — |
 | `companion` | `companion.ts` | `degrade` | `companion_create_teammate`, `companion_list_teammates`, `companion_submit_task`, `companion_send_message`, `companion_task_status`, `companion_logs`, `companion_artifacts`, `companion_routines`, `companion_credentials`, `companion_approvals`, `companion_backends`, `companion_template`, `companion_patch`, `companion_revert`, `companion_topology` | `/companion` |
 | `ast-tools` | `ast-tools.ts` | `degrade` | `ast_inspect`, `ast_rename` | — |
-| `intent-gate` | `intent-gate.ts` | `degrade` | — | — |
+| `intent-gate` | `intent-gate.ts` | `degrade` | — | `/staged` |
 | `code-graph` | `code-graph.ts` | `degrade` | `code_graph_query`, `code_graph_rebuild` | `/equaxis-code-graph` |
-| `goal-state` | `goal-state.ts` | `degrade` | `goal_status` | `/equaxis-goal` |
-| `refine` | `refine.ts` | `degrade` | — | `/equaxis-refine` |
+| `goal-state` | `goal-state.ts` | `degrade` | `goal_status`, `goal_manage` | `/equaxis-goal` |
+| `refine` | `refine.ts` | `degrade` | `refine_propose` | `/equaxis-refine` |
 | `doc-wiki` | `doc-wiki.ts` | `degrade` | `wiki_search`, `wiki_graph`, `wiki_ingest` | `/equaxis-wiki` |
 | `settings-panel` | `settings-panel.ts` | `degrade` | `settings_panel` | `/config`, `/models`, `/customize`, `/search`, `/export`, `/rewind`, `/equaxis-settings` |
 | `prefix-stability` | `prefix-stability.ts` | `degrade` | — | `/equaxis-prefix` |
 | `equaxis-tui` | `equaxis-tui.ts` | `degrade` | — | `/cmd`, `/theme`, `/tui`, `/help`, `/equaxis-theme`, `/equaxis-tui`, `/equaxis-help` |
 | `task-todos` | `task-todos.ts` | `degrade` | `todo_write`, `task_update`, `task_list` | `/tasks` |
 | `code-intelligence` | `code-intelligence.ts` | `degrade` | `multi_edit`, `lsp_query` | — |
-| `context-hygiene` | `context-hygiene.ts` | `degrade` | — | — |
+| `context-hygiene` | `context-hygiene.ts` | `degrade` | `context_pin` | `/context-pin`, `/context-discard` |
 | `swarm` | `swarm.ts` | `degrade` | `swarm`, `post_message`, `read_board`, `swarm_wait` | `/swarm` |
+| `checkpoint-tools` | `checkpoint-tools.ts` | `degrade` | `checkpoint_diff`, `checkpoint_undo` | — |
+| `automation-tools` | `automation-tools.ts` | `degrade` | `schedule_manage`, `notify_user` | — |
 
 ---
 
 ## 5. Interactive Slash Commands & Keyboard Shortcuts
 
-Total extension slash commands discovered (50):
+Total extension slash commands discovered (53):
 
 | Slash Command | Owner Extension | Discovery |
 |---|---|---|
@@ -152,6 +155,8 @@ Total extension slash commands discovered (50):
 | `/cmd` | `.pi/extensions/equaxis-tui.ts` | AST |
 | `/companion` | `.pi/extensions/companion.ts` | AST |
 | `/config` | `.pi/extensions/settings-panel.ts` | AST |
+| `/context-discard` | `.pi/extensions/context-hygiene.ts` | AST |
+| `/context-pin` | `.pi/extensions/context-hygiene.ts` | AST |
 | `/copy-all` | `.pi/extensions/vendor/my-pi-setup/extensions/copy-all` | contracts.json |
 | `/customize` | `.pi/extensions/settings-panel.ts` | AST |
 | `/dashboard` | `.pi/extensions/dashboard-command.ts` | AST |
@@ -190,6 +195,7 @@ Total extension slash commands discovered (50):
 | `/sandbox` | `.pi/extensions/sandbox.ts` | AST |
 | `/search` | `.pi/extensions/settings-panel.ts` | AST |
 | `/skills` | `.pi/extensions/skills.ts` | AST |
+| `/staged` | `.pi/extensions/intent-gate.ts` | AST |
 | `/summary-model` | `.pi/extensions/vendor/my-pi-setup/extensions/summaries` | contracts.json |
 | `/swarm` | `.pi/extensions/swarm.ts` | AST |
 | `/tasks` | `.pi/extensions/task-todos.ts` | AST |

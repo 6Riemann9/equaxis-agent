@@ -5,6 +5,7 @@
  * Single source of truth across all desktop layers.
  */
 
+import type { MascotAction, MascotRemark } from "./mascot.js";
 import type { AgentStreamEvent } from "./protocol/agent-events.js";
 import type {
   DeepLinkActionPayload,
@@ -13,8 +14,9 @@ import type {
   WindowOpenSessionResult,
   WindowSetScopeInput
 } from "./protocol/diagnostics.js";
+import type { PaEventPayload } from "./protocol/pa.js";
 import type { PtyDataEvent, PtyExitEvent } from "./protocol/pty.js";
-import type { DesktopAppAction } from "./protocol/settings.js";
+import type { DesktopAppAction, QuickEntryReport } from "./protocol/settings.js";
 import type { PreviewServerState } from "./protocol/updates-browser.js";
 import type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema } from "./rpc/registry.js";
 
@@ -30,6 +32,8 @@ export * from "./protocol/hooks.js";
 export * from "./protocol/marketplace.js";
 export * from "./protocol/memory.js";
 export * from "./protocol/models.js";
+export * from "./protocol/pa.js";
+export * from "./protocol/task-bench.js";
 export * from "./protocol/pr.js";
 export * from "./protocol/projects.js";
 export * from "./protocol/pty.js";
@@ -86,6 +90,7 @@ export interface EquaxisDesktopApi extends DesktopRpcApi {
   onPtyExit(listener: (event: PtyExitEvent) => void): () => void;
   onAgentEvent(listener: (event: AgentStreamEvent) => void): () => void;
   onPreviewEvent(listener: (state: PreviewServerState) => void): () => void;
+  onPaEvent(handler: (event: PaEventPayload) => void): () => void;
   onAppAction?(listener: (action: DesktopAppAction) => void): () => void;
   onDeepLink?(listener: (link: DeepLinkActionPayload) => void): () => void;
 
@@ -95,6 +100,11 @@ export interface EquaxisDesktopApi extends DesktopRpcApi {
   windowOpenSession?(params: WindowOpenSessionInput): Promise<WindowOpenSessionResult>;
   windowSetScope?(params: WindowSetScopeInput): Promise<ManagedWindowSummary | null>;
   windowList?(): Promise<ManagedWindowSummary[]>;
+  mascotGesture?(action: MascotAction): Promise<void>;
+  mascotRemark?(kind: MascotRemark | null): Promise<void>;
+  resetMascotPosition?(): Promise<void>;
+  quickEntryStatus?(rejected?: string): Promise<QuickEntryReport>;
+  quickEntryDetect?(combo?: string): Promise<string | null>;
   openExternal?(url: string): Promise<void>;
   openPath?(targetPath: string, options?: { mode?: "reveal" | "open" }): Promise<void>;
   getPathForFile?(file: File): string | null;

@@ -1,3 +1,113 @@
+// Serialized directly into the page. Keep this function self-contained.
+async function inspectCollapsibles({ maxItems, maxPreviewChars, expandSelectors, expandAll, restoreAfter }) {
+  const selectorFor = el => {
+    const testId = el.getAttribute("data-testid");
+    if (testId && testId.length < 100) {
+      const test = '[data-testid="' + CSS.escape(testId) + '"]';
+      if (document.querySelectorAll(test).length === 1) return test;
+    }
+    if (el.id && el.id.length < 100) return "#" + CSS.escape(el.id);
+    const parts = [];
+    for (let n = el; n?.parentElement && n !== document.body; n = n.parentElement) {
+      const index = Array.prototype.indexOf.call(n.parentElement.children, n) + 1;
+      parts.unshift(n.localName + ":nth-child(" + index + ")");
+    }
+    return parts.length ? ["body", ...parts].join(" > ") : el.localName;
+  };
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const until = async predicate => {
+    for (let i = 0; i < 8 && !predicate(); i++) await delay(40);
+  };
+  const visible = el => el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+  const clean = (value, max) => String(value || "").trim().replace(/\s+/g, " ").slice(0, max);
+  // Validate every selector before touching the first control.
+  for (const selector of expandSelectors) document.documentElement.matches(selector);
+  const nodes = Array.from(document.querySelectorAll("details,[aria-expanded],[aria-controls],[data-collapsible]"));
+  const reports = [];
+  for (const el of nodes.slice(0, maxItems)) {
+    if (!el.isConnected) continue;
+    const native = el.localName === "details";
+    const heading = native ? el.querySelector(":scope > summary") : el;
+    const controls = el.getAttribute("aria-controls")?.trim() || "";
+    const panel = () => controls ? document.getElementById(controls.split(/\s+/)[0]) :
+      el.querySelector(":scope > [data-collapsible-content]") || el.nextElementSibling;
+    const open = () => {
+      if (native) return el.open;
+      const state = el.getAttribute("aria-expanded");
+      return state === null ? Boolean((controls || el.hasAttribute("data-collapsible")) && visible(panel())) : state === "true";
+    };
+    const text = () => {
+      if (!visible(el) || !open()) return "";
+      if (!native) {
+        const target = panel();
+        return visible(target) ? clean(target.innerText, maxPreviewChars) : "";
+      }
+      return clean(Array.from(el.childNodes, node => {
+        if (node === heading) return "";
+        if (node.nodeType === 3) return node.textContent;
+        return node.nodeType === 1 && visible(node) ? node.innerText : "";
+      }).join(" "), maxPreviewChars);
+    };
+    const expandedBefore = open();
+    const requested = !expandedBefore && (expandAll || expandSelectors.some(s => el.matches(s)));
+    const report = {
+      index: reports.length, tag: el.localName, selector: selectorFor(el),
+      role: el.getAttribute("role") || undefined, ariaControls: controls || undefined,
+      summary: clean(heading?.getAttribute("aria-label") || heading?.innerText || "Details", 160),
+      expandedBefore, expansionRequested: requested
+    };
+    // Avoid links, form submission and controls with no known disclosure state.
+    const canClick = !native && el.matches('button,[role="button"]') &&
+      !el.closest("a[href],form,[inert]") && !el.matches(':disabled,[aria-disabled="true"]') &&
+      el.getAttribute("aria-expanded") === "false" && visible(el);
+    const peer = native && requested && el.name
+      ? nodes.find(other => other !== el && other.localName === "details" && other.name === el.name && other.open)
+      : null;
+    let touched = false;
+    try {
+      if (requested && (native || canClick)) {
+        touched = true;
+        if (native) el.open = true;
+        else el.click();
+        await until(() => open() && text());
+      }
+      report.expandedAfter = open();
+      if (report.expandedAfter) {
+        report.contentPreviewAfterExpand = text();
+        report.emptyWhenExpanded = !report.contentPreviewAfterExpand;
+      }
+    } finally {
+      if (touched && restoreAfter) {
+        if (native) {
+          el.open = false;
+          if (peer) peer.open = true;
+        } else if (el.isConnected && open()) {
+          el.click();
+          await until(() => !open());
+        }
+        if (!el.isConnected || open() || (peer && !peer.open)) report.restoreFailed = true;
+      }
+    }
+    reports.push(report);
+  }
+  return reports;
+}
+
+export function buildCollapsibleInspectExpression({
+  maxItems = 25, maxPreviewChars = 400, expandSelectors = [], expandAll = false, restoreAfter = true
+} = {}) {
+  const options = {
+    maxItems: Math.min(25, Math.max(1, Math.trunc(maxItems) || 25)),
+    maxPreviewChars: Math.min(400, Math.max(1, Math.trunc(maxPreviewChars) || 400)),
+    expandAll: expandAll === true,
+    expandSelectors: Array.isArray(expandSelectors) ? expandSelectors.slice(0, 25).filter(
+      s => typeof s === "string" && s.trim() && s.length <= 256
+    ) : [],
+    restoreAfter: restoreAfter !== false
+  };
+  return `(${inspectCollapsibles.toString()})(${JSON.stringify(options)})`;
+}
+
 export function buildSnapshotExpression(limit) {
   return `(() => {
       const title = document.title || "";

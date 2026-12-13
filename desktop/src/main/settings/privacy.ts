@@ -1,10 +1,12 @@
-import os from "node:os";
+import { readDefaultMainModel } from "../project-model-guard.js";
 import path from "node:path";
 import type { PrivacyOverviewData } from "../../shared/protocol.js";
+import { publicEndpointOrigin, publicModelUrl } from "../../shared/privacy-endpoint.js";
 import type { EquaxisServices } from "../equaxis-services.js";
 import { importRepoModule } from "../paths.js";
 import { isLoopbackHostname } from "../voice-stt-service.js";
-import { readJsonObjectSafe } from "./shared.js";
+import { readModelEndpoints } from "../model-endpoints.js";
+import { resolveEquaxisUserHomeDir } from "./shared.js";
 
 const DEFAULT_PROVIDER_ENDPOINTS: Record<string, string> = {
   deepseek: "https://api.deepseek.com",
@@ -35,11 +37,10 @@ function sanitizeEndpointUrl(rawUrl: string): { host: string; url: string; isLoc
   }
   try {
     const parsed = new URL(trimmed);
-    parsed.username = "";
-    parsed.password = "";
+    if (!["http:", "https:"].includes(parsed.protocol)) return { host: "", url: "", isLocal: false };
     return {
       host: parsed.host,
-      url: parsed.origin + (parsed.pathname !== "/" ? parsed.pathname : ""),
+      url: publicModelUrl(trimmed),
       isLocal: isLoopbackHostname(parsed.hostname)
     };
   } catch {
@@ -51,12 +52,16 @@ function sanitizeEndpointUrl(rawUrl: string): { host: string; url: string; isLoc
 export async function getPrivacyOverview(
   cwd: string,
   services: EquaxisServices,
-  options: { repoRoot?: string; globalConfigPath?: string; env?: NodeJS.ProcessEnv } = {}
+  options: {
+    repoRoot?: string; globalConfigPath?: string; env?: NodeJS.ProcessEnv; homeDir?: string;
+    activeModel?: { provider: string; id: string };
+  } = {}
 ): Promise<PrivacyOverviewData> {
   const resolvedCwd = path.resolve(cwd);
   const repoRoot = options.repoRoot ?? services.getRepoRoot();
   const env = options.env ?? process.env;
 
+  const home = resolveEquaxisUserHomeDir(options.homeDir, env);
   const [configMod, snapshot] = await Promise.all([
     importRepoModule<{
       loadEquaxisConfigLayers: (
@@ -64,6 +69,8 @@ export async function getPrivacyOverview(
         opts?: { globalConfigPath?: string }
       ) => {
         effective: Record<string, any>;
+        project?: Record<string, any>;
+        global?: Record<string, any>;
         globalPath: string;
         projectPath: string;
       };
@@ -72,11 +79,12 @@ export async function getPrivacyOverview(
   ]);
 
   const layers = configMod.loadEquaxisConfigLayers(resolvedCwd, {
-    globalConfigPath: options.globalConfigPath
+    globalConfigPath: options.globalConfigPath ?? path.join(home, ".equaxis", "config.json")
   });
   const config = layers.effective ?? {};
-  const defaultProvider =
-    String(config?.providers?.default ?? "deepseek").trim().toLowerCase() || "deepseek";
+  const selection = options.activeModel ?? readDefaultMainModel(resolvedCwd, home, env);
+  const defaultProvider = String(selection?.provider || layers.project?.providers?.default ||
+    layers.global?.providers?.default || "").trim();
   const providerEntry =
     config?.providers?.[defaultProvider] && typeof config.providers[defaultProvider] === "object"
       ? (config.providers[defaultProvider] as Record<string, unknown>)
@@ -93,7 +101,7 @@ export async function getPrivacyOverview(
           : "";
 
   let envBaseUrl = "";
-  for (const envName of PROVIDER_ENDPOINT_ENV_MAP[defaultProvider] ?? []) {
+  for (const envName of PROVIDER_ENDPOINT_ENV_MAP[defaultProvider.toLowerCase()] ?? []) {
     const val = env[envName]?.trim();
     if (val) {
       envBaseUrl = val;
@@ -101,38 +109,24 @@ export async function getPrivacyOverview(
     }
   }
 
-  let piModelBaseUrl = "";
-  if (!configBaseUrl && !envBaseUrl) {
-    const piModelsDoc = readJsonObjectSafe(path.join(os.homedir(), ".pi", "agent", "models.json"));
-    const piProviders =
-      piModelsDoc?.providers &&
-      typeof piModelsDoc.providers === "object" &&
-      !Array.isArray(piModelsDoc.providers)
-        ? (piModelsDoc.providers as Record<string, unknown>)
-        : null;
-    const piProv =
-      piProviders?.[defaultProvider] && typeof piProviders[defaultProvider] === "object"
-        ? (piProviders[defaultProvider] as Record<string, unknown>)
-        : null;
-    if (piProv && typeof piProv.baseUrl === "string") {
-      piModelBaseUrl = piProv.baseUrl;
-    }
-  }
-
-  const rawEndpoint =
-    configBaseUrl || envBaseUrl || piModelBaseUrl || DEFAULT_PROVIDER_ENDPOINTS[defaultProvider] || "";
+  const { baseUrl, isRelay, endpointConflict } = readModelEndpoints(home, env).resolve(defaultProvider, selection?.id);
+  const rawEndpoint = baseUrl || configBaseUrl || envBaseUrl ||
+    DEFAULT_PROVIDER_ENDPOINTS[defaultProvider.toLowerCase()] || "";
   const sanitized = sanitizeEndpointUrl(rawEndpoint);
+  const isLocalRelay = sanitized.isLocal && isRelay;
+  const otlpOrigin = publicEndpointOrigin(snapshot?.observability?.otlpEndpoint);
 
   return {
     defaultProvider,
-    endpointHost: sanitized.host || `${defaultProvider}.provider`,
-    endpointUrl: sanitized.url || rawEndpoint,
-    isLocalEndpoint: sanitized.isLocal,
+    modelId: selection?.id,
+    endpointHost: sanitized.host,
+    endpointUrl: sanitized.url,
+    isLocalEndpoint: sanitized.isLocal && !isLocalRelay,
+    isLocalRelay,
+    ...(endpointConflict ? { endpointConflict: true } : {}),
     telemetryFile: String(snapshot?.observability?.telemetryFile ?? ""),
     otlpEnabled: Boolean(snapshot?.observability?.otlpEnabled),
-    ...(snapshot?.observability?.otlpEndpoint
-      ? { otlpEndpoint: snapshot.observability.otlpEndpoint }
-      : {}),
+    ...(otlpOrigin ? { otlpEndpoint: otlpOrigin } : {}),
     sandboxed: services.isSandboxed(),
     globalConfigPath: layers.globalPath,
     projectConfigPath: layers.projectPath

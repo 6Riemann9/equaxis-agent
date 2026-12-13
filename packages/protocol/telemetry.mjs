@@ -261,6 +261,7 @@ export function createHealthCheckResult(input = {}) {
     name,
     status: ok,
     ok,
+    ...(ok && input.warning === true ? { warning: true } : {}),
     detail: String(input.detail ?? (ok ? "ok" : "failed")),
     category: String(input.category ?? "runtime")
   };

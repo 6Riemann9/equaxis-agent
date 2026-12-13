@@ -5,12 +5,21 @@ import { isOutsideWorkspace, resolveConnectorToolPolicy, RISK, validateToolInput
 import { evaluateResultContract } from "../tool-contract.mjs";
 import { registerRepairAttempt, validationFeedback } from "../tool-repair.mjs";
 
-export function createLoopGuardState() {
+const WRITE_SYNC_TOOLS = new Set(["read", "write", "edit", "multi_edit", "apply_patch", "ast_rename", "checkpoint_undo"]);
+const READ_ONLY_LOOP_TOOLS = new Set(["read", "grep", "find", "ls"]);
+
+export function createLoopGuardState(options = {}) {
   return {
     consecutiveCalls: { signature: "", count: 0 },
     repairAttempts: new Map(),
     consecutiveFailedTurns: 0,
-    staleEdit: new StaleEditGuard()
+    errorSignatureWindow: [],
+    readOnlyStreak: 0,
+    readTargetHits: new Map(),
+    editFailCounts: new Map(),
+    consecutiveTimeouts: 0,
+    madeProgressThisTurn: false,
+    staleEdit: options?.staleEdit ?? new StaleEditGuard()
   };
 }
 
@@ -19,6 +28,7 @@ export function recordFileRead(loopState, filePath, cwd, options = {}) {
     if (!loopState?.staleEdit || !filePath) return null;
     return loopState.staleEdit.recordRead(filePath, cwd ?? process.cwd(), options);
   } catch {
+    // catch-ok: 忽略非工作区或不存在路径的读取快照记录
     return null;
   }
 }
@@ -26,6 +36,65 @@ export function recordFileRead(loopState, filePath, cwd, options = {}) {
 export function resetLoopGuardTurn(loopState) {
   loopState.consecutiveCalls = { signature: "", count: 0 };
   loopState.repairAttempts.clear();
+}
+
+/**
+ * 每次用户发起新运行（agent_start / session_start / session_tree）重置跨步防循环状态；
+ * turn_start 仅重置单步进度标记，保留跨 LLM step 的重复调用、错误震荡与只读空转检测。
+ */
+export function resetLoopGuardRun(loopState) {
+  resetLoopGuardTurn(loopState);
+  loopState.consecutiveFailedTurns = 0;
+  loopState.errorSignatureWindow = [];
+  loopState.readOnlyStreak = 0;
+  loopState.readTargetHits?.clear?.();
+  loopState.editFailCounts?.clear?.();
+  loopState.consecutiveTimeouts = 0;
+  loopState.madeProgressThisTurn = false;
+}
+
+/**
+ * 从工具输入中提取所有可能涉及写盘的目标文件路径（兼容 path、multi_edit.files、ast_rename.expectedHashes、checkpoint_undo.paths）。
+ */
+export function extractMutationTargetPaths(toolName, input) {
+  if (!input || typeof input !== "object") return [];
+  const targets = [];
+  const push = (val) => {
+    if (typeof val === "string" && val.trim()) targets.push(val.trim());
+  };
+  push(input.path);
+  if (Array.isArray(input.paths)) {
+    for (const p of input.paths) push(p);
+  }
+  if (Array.isArray(input.files)) {
+    for (const entry of input.files) push(entry?.path);
+  }
+  if (toolName === "ast_rename" && input.expectedHashes && typeof input.expectedHashes === "object") {
+    for (const p of Object.keys(input.expectedHashes)) push(p);
+  }
+  return [...new Set(targets)];
+}
+
+/**
+ * 在 read / write / edit / multi_edit / apply_patch / ast_rename / checkpoint_undo 成功后统一刷新共享 StaleEditGuard 快照，
+ * 根治同一文件连续二次编辑误报 STALE_EDIT 的自锁问题。
+ */
+export function syncStaleEditAfterToolResult(loopState, event, cwd, allowedRoots = []) {
+  if (!loopState?.staleEdit || !event || event.isError) return 0;
+  const toolName = String(event.toolName ?? "");
+  if (!WRITE_SYNC_TOOLS.has(toolName)) return 0;
+  const input = event.input;
+  const detailPaths = Array.isArray(event.details?.files)
+    ? event.details.files.map((f) => (typeof f === "string" ? f : f?.path)).filter(Boolean)
+    : [];
+  const targets = [...new Set([...extractMutationTargetPaths(toolName, input), ...detailPaths])];
+  let synced = 0;
+  for (const target of targets) {
+    if (recordFileRead(loopState, target, cwd, { allowedRoots })) {
+      synced += 1;
+    }
+  }
+  return synced;
 }
 
 export function computeCallSignature(toolName, input) {
@@ -112,22 +181,28 @@ export function validateStaleEditAfterPolicy(
   { toolName, input, cwd, config, classification, desktopMode, maxRepairAttemptsPerError }
 ) {
   if (desktopMode === "zen") return { ok: true };
-  const rawTargetPath = typeof input?.path === "string" ? input.path : "";
-  if (!rawTargetPath || classification?.risk === RISK.BLOCKED) return { ok: true };
-  const allowedRoots = resolveExternalAllowedRoots({
-    targetPath: rawTargetPath,
-    cwd: cwd ?? process.cwd(),
-    config,
-    classification,
-    desktopMode
-  });
-  const validation =
-    loopState?.staleEdit?.validateBeforeEdit(toolName, input, {
+  if (classification?.risk === RISK.BLOCKED) return { ok: true };
+  const targetPaths = extractMutationTargetPaths(toolName, input);
+  if (targetPaths.length === 0) return { ok: true };
+  for (const rawTargetPath of targetPaths) {
+    const allowedRoots = resolveExternalAllowedRoots({
+      targetPath: rawTargetPath,
       cwd: cwd ?? process.cwd(),
-      allowedRoots
-    }) ?? null;
-  if (!validation) return { ok: true };
-  return trackRepairValidation(loopState, toolName, validation, maxRepairAttemptsPerError);
+      config,
+      classification,
+      desktopMode
+    });
+    const probeInput = rawTargetPath === input?.path ? input : { ...(input ?? {}), path: rawTargetPath };
+    const validation =
+      loopState?.staleEdit?.validateBeforeEdit(toolName, probeInput, {
+        cwd: cwd ?? process.cwd(),
+        allowedRoots
+      }) ?? null;
+    if (validation) {
+      return trackRepairValidation(loopState, toolName, validation, maxRepairAttemptsPerError);
+    }
+  }
+  return { ok: true };
 }
 
 export function formatValidationFailureTrace(check, toolName, redactedInput) {
@@ -170,19 +245,159 @@ export function checkRepeatedCallLimit(loopState, { toolName, input, maxRepeated
 }
 
 /**
- * 轮次级别无进展检测（连续多轮仅失败无进展时给出停止信号）。
+ * 轮次级别无进展检测（连续多轮仅失败且无净进展时给出停止信号）。
  */
-export function updateTurnProgress(loopState, { failedCallsThisTurn, maxConsecutiveFailedTurns = 0 }) {
-  if (failedCallsThisTurn > 0) {
+export function updateTurnProgress(loopState, { failedCallsThisTurn, hadProgress = false, maxConsecutiveFailedTurns = 0 }) {
+  if (hadProgress) {
+    loopState.consecutiveFailedTurns = 0;
+  } else if (failedCallsThisTurn > 0) {
     loopState.consecutiveFailedTurns += 1;
   } else {
     loopState.consecutiveFailedTurns = 0;
   }
+  loopState.madeProgressThisTurn = false;
   const limit = Number(maxConsecutiveFailedTurns ?? 0);
   return {
     consecutiveFailedTurns: loopState.consecutiveFailedTurns,
     noProgress: limit > 0 && loopState.consecutiveFailedTurns >= limit
   };
+}
+
+function extractResultText(event) {
+  if (!Array.isArray(event?.content)) return "";
+  return event.content
+    .filter((block) => block && block.type === "text" && typeof block.text === "string")
+    .map((block) => block.text)
+    .join("\n");
+}
+
+function normalizeErrorSignature(toolName, text) {
+  const firstMeaningful =
+    text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => /(?:error|fail|exception|panic|not found|multiple matches|stale_edit|timed out|enoent|eperm)/i.test(line)) ??
+    text.trim().split(/\r?\n/)[0] ??
+    "error";
+  const normalized = firstMeaningful
+    .replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, "<ts>")
+    .replace(/:\d+:\d+\b/g, ":<line>:<col>")
+    .replace(/\bline \d+\b/gi, "line <n>")
+    .replace(/0x[0-9a-f]+/gi, "<hex>")
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s)\b/gi, "<dur>")
+    .slice(0, 140);
+  return `${toolName}:${normalized}`;
+}
+
+/**
+ * 观测单次工具执行结果，执行四维防死循环检测（错误签名震荡、只读空转、edit 漂移失败、连环超时），
+ * 返回建设性纠偏尾注供模型主动跳出僵局（绝不污染静态 systemPrompt）。
+ * @param {any} loopState
+ * @param {{ event?: any; execDurationMs?: number | null; aborted?: boolean }} [options]
+ * @returns {string | null}
+ */
+export function observeToolResultForLoopGuard(loopState, { event, execDurationMs = 0, aborted = false } = {}) {
+  if (!loopState || !event || aborted) return null;
+  const toolName = String(event.toolName ?? "");
+  const isError = Boolean(event.isError);
+  const text = extractResultText(event);
+  const isMutation =
+    toolName === "write" ||
+    toolName === "edit" ||
+    toolName === "multi_edit" ||
+    toolName === "apply_patch" ||
+    toolName === "ast_rename" ||
+    toolName === "checkpoint_undo";
+  const guidance = [];
+
+  if (!isError) {
+    loopState.consecutiveTimeouts = 0;
+    if (isMutation) {
+      loopState.madeProgressThisTurn = true;
+      loopState.readOnlyStreak = 0;
+      loopState.readTargetHits?.clear?.();
+      for (const p of extractMutationTargetPaths(toolName, event.input)) {
+        loopState.editFailCounts?.delete?.(p);
+      }
+    } else if (READ_ONLY_LOOP_TOOLS.has(toolName)) {
+      loopState.readOnlyStreak = (loopState.readOnlyStreak ?? 0) + 1;
+      const targetKey = `${toolName}:${String(event.input?.path ?? event.input?.pattern ?? event.input?.glob ?? "").trim()}`;
+      const hits = (loopState.readTargetHits?.get?.(targetKey) ?? 0) + 1;
+      loopState.readTargetHits?.set?.(targetKey, hits);
+      if (hits === 3) {
+        guidance.push(
+          `[equaxis:loop-guard] Repeated read-only query (${targetKey}, ${hits}x). Reuse prior observations or switch to code_graph_query / ast_inspect / concrete implementation.`
+        );
+      } else if (loopState.readOnlyStreak === 10 || loopState.readOnlyStreak === 16) {
+        guidance.push(
+          `[equaxis:loop-guard] ${loopState.readOnlyStreak} consecutive read-only calls without edits or verification. Synthesize findings, update tasks, or apply a minimal scoped change.`
+        );
+      }
+    } else if (toolName === "bash" || toolName === "powershell") {
+      loopState.madeProgressThisTurn = true;
+      loopState.readOnlyStreak = 0;
+    }
+    return guidance.length > 0 ? guidance.join("\n") : null;
+  }
+
+  // 1) 超时连环检测
+  const timedOut =
+    Boolean(event.details?.timedOut) ||
+    Boolean(event.details?.equaxisExecution?.timedOut) ||
+    /\b(?:timed?\s*out|ETIMEDOUT|timeout:\d+)\b/i.test(text);
+  if (timedOut) {
+    loopState.consecutiveTimeouts = (loopState.consecutiveTimeouts ?? 0) + 1;
+    if (loopState.consecutiveTimeouts >= 2) {
+      guidance.push(
+        `[equaxis:loop-guard] ${loopState.consecutiveTimeouts} consecutive command timeouts (${Math.round(execDurationMs / 1000)}s). Narrow test scope (single file/filter), disable watch/interactive mode, or inspect hanging child processes.`
+      );
+    }
+  } else {
+    loopState.consecutiveTimeouts = 0;
+  }
+
+  // 2) edit / multi_edit 匹配失败专项自愈引导
+  if (
+    (toolName === "edit" || toolName === "multi_edit") &&
+    /(?:oldText|not found|multiple matches|could not find|STALE_EDIT|ambiguous)/i.test(text)
+  ) {
+    const targetPath = extractMutationTargetPaths(toolName, event.input)[0] || toolName;
+    const fails = (loopState.editFailCounts?.get?.(targetPath) ?? 0) + 1;
+    loopState.editFailCounts?.set?.(targetPath, fails);
+    if (fails === 1) {
+      guidance.push(
+        `[equaxis:loop-guard] Edit match failed on ${targetPath}. Read the exact surrounding line window with read(offset, limit) before retrying.`
+      );
+    } else if (fails >= 2) {
+      guidance.push(
+        `[equaxis:loop-guard] ${fails} consecutive edit match failures on ${targetPath}. Re-read the target region and include larger unique anchor context or switch to multi_edit / ast_rename.`
+      );
+    }
+  }
+
+  // 3) 错误签名滑动窗口与 A-B-A-B 震荡检测
+  const sig = normalizeErrorSignature(toolName, text);
+  const win = Array.isArray(loopState.errorSignatureWindow) ? loopState.errorSignatureWindow : [];
+  win.push(sig);
+  if (win.length > 12) win.shift();
+  loopState.errorSignatureWindow = win;
+  const occurrences = win.filter((entry) => entry === sig).length;
+  const oscillating =
+    win.length >= 4 &&
+    win[win.length - 1] === win[win.length - 3] &&
+    win[win.length - 2] === win[win.length - 4] &&
+    win[win.length - 1] !== win[win.length - 2];
+  if (oscillating || occurrences >= 3) {
+    guidance.push(
+      `[equaxis:loop-guard] ${oscillating ? "Error oscillation (A-B-A-B)" : `Persistent error loop (${occurrences}x)`} detected: "${sig}". Stop repeating this hypothesis—record it in ruledOut, isolate a minimal reproduction, or roll back via checkpoint_undo.`
+    );
+  } else if (occurrences === 2) {
+    guidance.push(
+      `[equaxis:loop-guard] Same error signature repeated (2x): "${sig}". Re-evaluate root cause before retrying the same approach.`
+    );
+  }
+
+  return guidance.length > 0 ? guidance.join("\n") : null;
 }
 
 const VALID_CONNECTOR_POLICIES = new Set(["allow", "ask", "block"]);

@@ -166,6 +166,30 @@ export function loadSkillsFromDirectory(dir, options = {}) {
   return skills;
 }
 
+/** Only leading /skill: tokens are invocations. Ignore quoted examples and file contents. */
+export function requestedSkillNames(prompt) {
+  let rest = String(prompt ?? "").trimStart();
+  while (rest.startsWith("<attached_")) {
+    const header = /^<attached_(?:file|folder)\s+[^>]*>/.exec(rest);
+    if (!header) break;
+    let end = header[0].length;
+    if (!header[0].endsWith("/>")) {
+      const close = rest.indexOf("</attached_file>", end);
+      if (close < 0) break;
+      end = close + "</attached_file>".length;
+    }
+    rest = rest.slice(end).trimStart();
+  }
+  const names = new Set();
+  while (rest.startsWith("/")) {
+    const token = /^\/([a-zA-Z][a-zA-Z0-9_.:-]*)(?=\s|$)/.exec(rest);
+    if (!token) break;
+    if (token[1].startsWith("skill:") && token[1].length > 6) names.add(token[1].slice(6));
+    rest = rest.slice(token[0].length).trimStart();
+  }
+  return names;
+}
+
 const tokenize = (value) => String(value ?? "").toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);
 
 const STOPWORDS = new Set([
@@ -217,7 +241,10 @@ export function selectRelevantSkills(skills, query, options = {}) {
   const scored = [];
   const omitted = [];
   for (const skill of active) {
-    const score = scoreSkill(skill, queryTokens);
+    // Explicit names outrank fuzzy matches, while respecting exclusions and the same token budget.
+    const score = options.requestedNames?.has(skill.name)
+      ? 5 * queryTokens.length + 1
+      : scoreSkill(skill, queryTokens);
     if (score <= 0 && queryTokens.length > 0) continue;
     const negativeTokens = negativeSpaceTokens(skill);
     const negativeHit = queryTokens.some((token) => negativeTokens.has(token));

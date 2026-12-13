@@ -137,7 +137,7 @@ function killTimedOutChild(child: ChildProcess): void {
   else try { child.kill("SIGKILL"); } catch { /* catch-ok: 超时终止时进程可能已退出 */ }
 }
 
-async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Promise<ModelCompareRunnerOutput> {
+export async function runPiCliCompareTarget(req: ModelCompareRunnerRequest): Promise<ModelCompareRunnerOutput> {
   const piEntry = path.join(req.repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
   if (!fs.existsSync(piEntry)) throw new Error(`Agent CLI entry not found: ${piEntry}`);
 

@@ -221,7 +221,7 @@ export const ConnectorsTab: React.FC = () => {
       }
     ];
     return list;
-  }, [harnessSnapshot, bootstrap, memoryStats]);
+  }, [harnessSnapshot, bootstrap, memoryStats, t.locale]);
 
   const builtinConnectorIds = useMemo(
     () => new Set(connectorItems.map((c) => c.id)),
@@ -311,7 +311,7 @@ export const ConnectorsTab: React.FC = () => {
       <SavedNoticeBanner message={savedNotice} testId="connectors-saved-notice" />
 
       {/* Built-in tools section */}
-      <section className="space-y-2.5">
+      <section id="connectors-builtin" className="space-y-2.5">
         <h3 className="text-[12.5px] font-semibold text-[var(--text-secondary)]">
           {t("sx.connectors.builtinHeading")}
         </h3>

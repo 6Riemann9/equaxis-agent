@@ -81,13 +81,223 @@ function prepareSubagentIsolation({ projectRoot, cwd, baseEnv, id, isolation = {
   return { cwd, env };
 }
 
+const PI_JSON_STREAM_TYPES = new Set([
+  "session",
+  "agent_start",
+  "agent_end",
+  "turn_start",
+  "turn_end",
+  "message_start",
+  "message_update",
+  "message_end",
+  "tool_execution_start",
+  "tool_execution_update",
+  "tool_execution_end",
+  "auto_compaction_start",
+  "auto_compaction_end",
+  "auto_retry_start",
+  "auto_retry_end",
+  "error"
+]);
+
+const MAX_CAPTURED_STREAM_CHARS = 4 * 1024 * 1024;
+const MAX_LINE_BUFFER_CHARS = 16 * 1024 * 1024;
+
+function extractAssistantMessageText(message) {
+  if (!message || typeof message !== "object") return "";
+  if (typeof message.content === "string") return message.content.trim();
+  if (!Array.isArray(message.content)) return "";
+  const parts = [];
+  for (const part of message.content) {
+    if (!part || typeof part !== "object") continue;
+    if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+      parts.push(part.text);
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+function accumulateUsage(target, usage) {
+  if (!usage || typeof usage !== "object") return;
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  target.input += num(usage.input);
+  target.output += num(usage.output);
+  target.cacheRead += num(usage.cacheRead);
+  target.cacheWrite += num(usage.cacheWrite);
+  target.totalTokens += num(usage.totalTokens || (num(usage.input) + num(usage.output)));
+  const costTotal = typeof usage.cost === "object" && usage.cost ? num(usage.cost.total) : num(usage.cost);
+  target.costUsd = Number((target.costUsd + costTotal).toFixed(6));
+}
+
+/**
+ * 增量解析 Pi `--mode json` 的多行 NDJSON 事件流，提取最终 assistant 回复、
+ * 模型错误/中止状态与累计 token/cost 统计；非 NDJSON 文本保持原样兼容。
+ */
+function createPiJsonStreamAccumulator() {
+  let isPiStream = false;
+  let lastAssistantText = "";
+  let stopReason = null;
+  let errorMessage = null;
+  let lastTopLevelError = null;
+  let hasSuccessfulAssistantAfterError = false;
+  let pendingLine = "";
+  let rawHead = "";
+  let rawTail = "";
+  let rawTotalChars = 0;
+  let sawAnyUsage = false;
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, costUsd: 0 };
+
+  function handleParsedEvent(ev) {
+    if (!ev || typeof ev !== "object" || typeof ev.type !== "string" || !PI_JSON_STREAM_TYPES.has(ev.type)) {
+      return;
+    }
+    isPiStream = true;
+    if (ev.type === "error") {
+      const msg = String(ev.message ?? ev.error ?? "subagent runtime error").trim();
+      if (msg) {
+        lastTopLevelError = msg;
+        hasSuccessfulAssistantAfterError = false;
+      }
+      return;
+    }
+    if (ev.type === "message_end" && ev.message?.role === "assistant") {
+      const msg = ev.message;
+      const text = extractAssistantMessageText(msg);
+      if (text) lastAssistantText = text;
+      if (typeof msg.stopReason === "string" && msg.stopReason) {
+        stopReason = msg.stopReason;
+      }
+      if (msg.stopReason === "error" || msg.stopReason === "aborted") {
+        errorMessage = String(msg.errorMessage ?? ev.errorMessage ?? msg.stopReason).trim();
+        hasSuccessfulAssistantAfterError = false;
+      } else if (text) {
+        errorMessage = null;
+        hasSuccessfulAssistantAfterError = true;
+      }
+      if (msg.usage) {
+        sawAnyUsage = true;
+        accumulateUsage(usage, msg.usage);
+      }
+      return;
+    }
+    if (ev.type === "agent_end" && Array.isArray(ev.messages)) {
+      for (let i = ev.messages.length - 1; i >= 0; i -= 1) {
+        const msg = ev.messages[i];
+        if (msg?.role !== "assistant") continue;
+        const text = extractAssistantMessageText(msg);
+        if (text) lastAssistantText = text;
+        if (typeof msg.stopReason === "string" && msg.stopReason) {
+          stopReason = msg.stopReason;
+        }
+        if (msg.stopReason === "error" || msg.stopReason === "aborted") {
+          errorMessage = String(msg.errorMessage ?? msg.stopReason).trim();
+          hasSuccessfulAssistantAfterError = false;
+        } else if (text) {
+          errorMessage = null;
+          hasSuccessfulAssistantAfterError = true;
+        }
+        if (!sawAnyUsage && msg.usage) {
+          sawAnyUsage = true;
+          accumulateUsage(usage, msg.usage);
+        }
+        break;
+      }
+    }
+  }
+
+  function processLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed[0] !== "{") return;
+    try {
+      const parsed = JSON.parse(trimmed);
+      handleParsedEvent(parsed);
+    } catch {
+      // catch-ok: 非 JSON 诊断行跳过，避免破坏 NDJSON 主流提取
+    }
+  }
+
+  function push(chunkStr) {
+    const str = String(chunkStr ?? "");
+    if (!str) return;
+    rawTotalChars += str.length;
+    const halfCap = Math.floor(MAX_CAPTURED_STREAM_CHARS / 2);
+    if (rawHead.length < halfCap) {
+      rawHead += str.slice(0, halfCap - rawHead.length);
+    }
+    rawTail = (rawTail + str).slice(-halfCap);
+
+    pendingLine += str;
+    if (pendingLine.length > MAX_LINE_BUFFER_CHARS) {
+      pendingLine = pendingLine.slice(-MAX_LINE_BUFFER_CHARS);
+    }
+    let idx = pendingLine.indexOf("\n");
+    while (idx !== -1) {
+      const line = pendingLine.slice(0, idx);
+      pendingLine = pendingLine.slice(idx + 1);
+      processLine(line);
+      idx = pendingLine.indexOf("\n");
+    }
+  }
+
+  function finalize() {
+    if (pendingLine.trim()) {
+      processLine(pendingLine);
+      pendingLine = "";
+    }
+    const rawCombined =
+      rawTotalChars <= MAX_CAPTURED_STREAM_CHARS
+        ? (rawTotalChars <= Math.floor(MAX_CAPTURED_STREAM_CHARS / 2) ? rawHead : `${rawHead}${rawTail.slice(Math.max(0, rawTail.length - (rawTotalChars - rawHead.length)))}`)
+        : `${rawHead}\n... [truncated ${rawTotalChars - MAX_CAPTURED_STREAM_CHARS} chars] ...\n${rawTail}`;
+
+    if (!isPiStream) {
+      return {
+        isPiStream: false,
+        failed: false,
+        stopReason: null,
+        errorMessage: null,
+        output: rawCombined.trim(),
+        rawStdout: rawCombined,
+        usage: null
+      };
+    }
+
+    const failedByStop = stopReason === "error" || stopReason === "aborted";
+    const failedByTopError = Boolean(lastTopLevelError && !hasSuccessfulAssistantAfterError);
+    const failed = failedByStop || failedByTopError;
+    const resolvedError = failed
+      ? (errorMessage || lastTopLevelError || `subagent finished with stopReason=${stopReason}`)
+      : null;
+    return {
+      isPiStream: true,
+      failed,
+      stopReason,
+      errorMessage: resolvedError,
+      output: lastAssistantText,
+      rawStdout: rawCombined,
+      usage: sawAnyUsage ? { ...usage } : null
+    };
+  }
+
+  return { push, finalize };
+}
+
+/**
+ * 解析 Pi `--mode json` 输出字符串，返回清洗后的 assistant 最终文本与状态。
+ * 非 Pi NDJSON 文本/单行 JSON 将原样透传以兼容轻量 mock 执行器。
+ */
+export function parsePiJsonStreamOutput(rawStdout) {
+  const acc = createPiJsonStreamAccumulator();
+  acc.push(String(rawStdout ?? ""));
+  return acc.finalize();
+}
+
 /**
  * Real subagent executor that runs Pi in JSON mode as a subprocess per agent.
  *
  * The executor is the "effect" a SubagentRuntime schedules. This module keeps
  * the subprocess plumbing isolated so the runtime stays deterministic and the
- * spawn is injectable for tests. Pi JSON mode writes its final reply to stdout;
- * we also expose stderr for diagnostics.
+ * spawn is injectable for tests. Pi JSON mode writes an NDJSON event stream to
+ * stdout; we extract the final assistant reply, usage, and model error status.
  */
 
 export function createPiJsonExecutor(options = {}) {
@@ -245,8 +455,16 @@ const PI_TOOL_ALIAS = {
       worktreeCwd = await prepareWorktreeSandbox(projectRoot, worktreeId, {
         execImpl: options.gitImpl,
         branch: worktreeBranch,
-        includeSync: isolation.includeSync !== false
+        includeSync: isolation.includeSync !== false,
+        linkDependencies: isolation.linkDependencies !== false
       });
+      if (!worktreeCwd) {
+        const wtErr = new Error(
+          `Fail-Closed: workspace="worktree" requires a Git repository (failed to create worktree in ${projectRoot})`
+        );
+        wtErr.code = "WORKTREE_REQUIRED";
+        throw wtErr;
+      }
     }
     const runCwd = worktreeCwd ?? cwd;
     // Track kill promise so we can await it before removing the worktree.
@@ -287,7 +505,10 @@ const PI_TOOL_ALIAS = {
           protectedPaths: Array.isArray(isolation.protectedPaths) ? isolation.protectedPaths : [],
           network: isolation.network ?? "allowlist",
           allowedHosts: isolation.allowedHosts ?? [],
-          timeoutMs: Number.isFinite(Number(task?.timeoutMs)) ? Number(task.timeoutMs) : 60_000,
+          timeoutMs: Number.isFinite(Number(task?.timeoutMs)) ? Number(task.timeoutMs) : 300_000,
+          outputIdleTimeoutMs: Number.isFinite(Number(isolation.outputIdleTimeoutMs))
+            ? Number(isolation.outputIdleTimeoutMs)
+            : 180_000,
           containerImage: isolation.containerImage,
           ssh: isolation.ssh,
           envPolicy: {
@@ -307,14 +528,30 @@ const PI_TOOL_ALIAS = {
               try {
                 onOutput(buf);
               } catch {
-                // an observer must never break the run
+                // catch-ok: 输出观察器异常不得中断子代理执行
               }
             }
           }
         });
         if (signal?.aborted || sbxOutcome.aborted) throw new Error("cancelled");
         if (sbxOutcome.exitCode === 0) {
-          outcome = { ok: true, id: task.id, label: task.label, output: sbxOutcome.stdout.trim(), stderr: sbxOutcome.stderr.trim() };
+          const parsed = parsePiJsonStreamOutput(sbxOutcome.stdout);
+          if (parsed.failed) {
+            const artifact = spillFailure(task, { code: 0, stdout: parsed.rawStdout, stderr: sbxOutcome.stderr });
+            const detail = artifact ? ` (full output: ${artifact})` : "";
+            const err = new Error(`subagent model error (${parsed.stopReason ?? "error"}): ${parsed.errorMessage}${detail}`);
+            err.code = "SUBAGENT_MODEL_ERROR";
+            err.stopReason = parsed.stopReason;
+            throw err;
+          }
+          outcome = {
+            ok: true,
+            id: task.id,
+            label: task.label,
+            output: parsed.output,
+            stderr: sbxOutcome.stderr.trim(),
+            ...(parsed.usage ? { usage: parsed.usage } : {})
+          };
         } else {
           const artifact = spillFailure(task, { code: sbxOutcome.exitCode, stdout: sbxOutcome.stdout, stderr: sbxOutcome.stderr });
           const tail = sbxOutcome.stderr.trim().slice(-400);
@@ -350,7 +587,7 @@ const PI_TOOL_ALIAS = {
         label: `subagent:${task.id}`,
         spawnImpl
       });
-      let stdout = "";
+      const streamAcc = createPiJsonStreamAccumulator();
       let stderr = "";
       let settled = false;
       const done = (error, { kill = true, spill = false } = {}) => {
@@ -363,26 +600,52 @@ const PI_TOOL_ALIAS = {
         if (kill && child?.pid) {
           killPromise = killProcessTree(child.pid);
         }
-        if (spill && (stdout || stderr)) spillFailure(task, { code: "aborted", stdout, stderr });
+        const parsed = streamAcc.finalize();
+        if (spill && (parsed.rawStdout || stderr)) {
+          spillFailure(task, { code: "aborted", stdout: parsed.rawStdout, stderr });
+        }
         if (error) return reject(error);
-        resolve({ ok: true, id: task.id, label: task.label, output: stdout.trim(), stderr: stderr.trim() });
+        if (parsed.failed) {
+          const artifact = spillFailure(task, { code: 0, stdout: parsed.rawStdout, stderr });
+          const detail = artifact ? ` (full output: ${artifact})` : "";
+          const modelErr = new Error(
+            `subagent model error (${parsed.stopReason ?? "error"}): ${parsed.errorMessage}${detail}`
+          );
+          modelErr.code = "SUBAGENT_MODEL_ERROR";
+          modelErr.stopReason = parsed.stopReason;
+          return reject(modelErr);
+        }
+        resolve({
+          ok: true,
+          id: task.id,
+          label: task.label,
+          output: parsed.output,
+          stderr: stderr.trim(),
+          ...(parsed.usage ? { usage: parsed.usage } : {})
+        });
       };
       child.stdout.on("data", (chunk) => {
-        stdout += chunk.toString();
+        streamAcc.push(chunk.toString());
         if (onOutput) {
           try {
             onOutput(chunk);
           } catch {
-            // an observer must never break the run
+            // catch-ok: 输出观察器异常不得中断子代理执行
           }
         }
       });
-      child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk.toString();
+        if (stderr.length > MAX_CAPTURED_STREAM_CHARS) {
+          stderr = stderr.slice(-MAX_CAPTURED_STREAM_CHARS);
+        }
+      });
       child.on("error", (error) => done(error, { spill: true }));
       child.on("close", (code) => {
         if (signal?.aborted) return done(new Error("cancelled"), { spill: true });
         if (code === 0) return done(undefined, { kill: false });
-        const artifact = spillFailure(task, { code, stdout, stderr });
+        const parsed = streamAcc.finalize();
+        const artifact = spillFailure(task, { code, stdout: parsed.rawStdout, stderr });
         const tail = stderr.trim().slice(-400);
         const detail = artifact ? ` (full output: ${artifact})` : "";
         // SUBAGENT_EXIT marks a post-dispatch failure: the subagent ran (its

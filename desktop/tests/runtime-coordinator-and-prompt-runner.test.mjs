@@ -475,14 +475,16 @@ test("prompt-runner 权限模式校验、消息发送、auto-steer、热切模�
   backendInstance.setModel = async () => {
     throw new Error("model quota");
   };
-  await mods.agentSendOperation(sendCtx, {
+  const before = backendInstance.calls.filter(c => c.op === "prompt").length;
+  await assert.rejects(mods.agentSendOperation(sendCtx, {
     sessionId: "s-run",
     cwd: tmpDir,
     message: "follow up",
     permissionMode: "auto",
     model: { provider: "anthropic", modelId: "claude-sonnet" },
     thinkingLevel: "high"
-  });
+  }), /Model switch failed.*not sent/);
+  assert.equal(backendInstance.calls.filter(c => c.op === "prompt").length, before);
   assert.equal(emitted.some((e) => e.type === "system_notice" && /Failed to switch model/.test(e.message)), true);
   assert.deepEqual(sessionModels.get("s-run"), { provider: "openai", modelId: "gpt-5" });
 

@@ -320,5 +320,24 @@ test("skills extension injects dynamic message instead of rewriting systemPrompt
   assert.equal(hit3?.systemPrompt, undefined);
   assert.deepEqual(hit3?.message?.details?.names, ["deploy-check"]);
 
+  // User and legacy directories participate only when explicitly requested by the user.
+  for (const [base, name, body] of [
+    [path.join(root, "home", ".equaxis"), "a-b", "USER COPY"],
+    [path.join(root, ".pi"), "a-b", "SHADOWED COPY"],
+    [path.join(root, ".pi"), "old-flow", "LEGACY COPY"]
+  ]) {
+    const dir = path.join(base, "skills", name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\n---\n${body}`);
+  }
+  assert.equal(await beforeStart({ messageType: "user", prompt: "Example /skill:a-b" }, ctx), undefined);
+  assert.equal(await beforeStart({ messageType: "custom", message: { content: "/skill:a-b" } }, ctx), undefined);
+  const explicit = await beforeStart({ messageType: "user", prompt: "/skill:a-b /skill:old-flow" }, ctx);
+  assert.deepEqual(explicit?.message?.details?.names, ["a-b", "old-flow"]);
+  assert.match(explicit.message.content, /USER COPY/);
+  assert.match(explicit.message.content, /LEGACY COPY/);
+  assert.doesNotMatch(explicit.message.content, /SHADOWED COPY/);
+  assert.equal(explicit.message.display, false);
+
   for (const h of skillsExt.handlers.get("session_shutdown") ?? []) await h({}, ctx);
 });

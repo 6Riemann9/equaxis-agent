@@ -73,6 +73,8 @@ export interface DesktopRuntimeOptions {
   sessionIndexWorkerPath?: string;
   autoStartSessionIndexWatcher?: boolean;
   autoStartCompanionWorker?: boolean;
+  autoStartPaFleet?: boolean;
+  paHomeDir?: string;
   companionWorkerOptions?: Partial<CompanionWorkerManagerOptions>;
   startupTracer?: StartupTracer;
   modelCompareRunner?: ModelCompareRunner;

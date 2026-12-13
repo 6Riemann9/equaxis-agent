@@ -32,6 +32,8 @@ export const DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST = new Set([
   "packages/sandbox/shadow-checkpoint.mjs",
   "packages/sandbox/worktree.mjs",
   "src/equaxis-config.mjs",
+  "src/refine-store.mjs",
+  "src/scheduled-tasks-store.mjs",
   "src/task-store.mjs",
   "src/checkpoint-manager.mjs",
   "src/swarm/swarm-client.mjs",
@@ -44,7 +46,11 @@ export const DESKTOP_IMPORT_REPO_MODULE_ALLOWLIST = new Set([
   "src/extension-marketplace.mjs",
   "src/extension-runtime-services.mjs",
   "src/companion-store.mjs",
-  "src/browser-runtime.mjs"
+  "src/browser-runtime.mjs",
+  "src/pa-relay/config.mjs",
+  "src/pa-relay/protocol.mjs",
+  "src/pa-relay/session-store.mjs",
+  "src/pa-relay/local-relay.mjs"
 ]);
 
 function walkFiles(dir, { exts = /\.(mjs|js|cjs)$/, excludeDirs = new Set() } = {}) {

@@ -282,6 +282,23 @@ export function reduceAgentEvent(
   let shouldTouch = false;
 
   switch (event.type) {
+    case "verification": {
+      if (prevMessages.some(m => m.entryId === event.entryId)) return {};
+      // History can load the pending proposal while the real check is still running.
+      const previous = event.proposalEntryId
+        ? prevMessages.filter(m => !m.verification || m.entryId !== event.proposalEntryId)
+        : prevMessages;
+      nextMessages = [...previous, {
+        id: `hist_${event.entryId}`,
+        entryId: event.entryId,
+        role: "system",
+        text: event.text,
+        timestamp: event.at,
+        verification: event.verification
+      }];
+      shouldTouch = true;
+      break;
+    }
     case "status": {
       if (event.isRunning) {
         if (isAbortedWindow) return {};
@@ -388,6 +405,7 @@ export function reduceAgentEvent(
               ...(event.diffAdded !== undefined ? { diffAdded: event.diffAdded } : {}),
               ...(event.diffRemoved !== undefined ? { diffRemoved: event.diffRemoved } : {}),
               ...(event.askUser ? { askUser: event.askUser } : {}),
+              ...(event.execution ? { execution: event.execution } : {}),
               ...(nextApproval ? { approval: nextApproval } : {})
             };
           })
@@ -398,14 +416,14 @@ export function reduceAgentEvent(
     case "message_end": {
       shouldTouch = true;
       const msgAborted = Boolean(event.aborted || isAbortedWindow);
-      if (msgAborted) {
+      {
         const target = prevMessages.find((m) => m.id === event.messageId);
         const isBlankAssistant = Boolean(
           target &&
             target.role === "assistant" &&
             !target.text.trim() &&
             !(target.thinking ?? "").trim() &&
-            !(target.tools?.length)
+            !(target.tools?.length) && !target.planPending && !target.attachments?.length && !event.usage?.totalTokens
         );
         if (isBlankAssistant) {
           nextMessages = prevMessages.filter((m) => m.id !== event.messageId);
@@ -418,12 +436,25 @@ export function reduceAgentEvent(
           msgAborted && m.tools?.some((t) => t.status === "running")
             ? m.tools.map((t) => (t.status === "running" ? { ...t, status: "aborted" as const } : t))
             : undefined;
+        const normalizedUsage = event.usage
+          ? {
+              inputTokens: Math.max(0, Number(event.usage.inputTokens) || 0),
+              outputTokens: Math.max(0, Number(event.usage.outputTokens) || 0),
+              cacheReadTokens: Math.max(0, Number(event.usage.cacheReadTokens) || 0),
+              cacheWriteTokens: Math.max(0, Number(event.usage.cacheWriteTokens) || 0),
+              totalTokens: Math.max(0, Number(event.usage.totalTokens) || 0),
+              ...(typeof event.usage.costUsd === "number" && Number.isFinite(event.usage.costUsd) && event.usage.costUsd > 0
+                ? { costUsd: event.usage.costUsd }
+                : {})
+            }
+          : undefined;
         return {
           ...m,
           streaming: msgAborted ? false : Boolean(event.expectingTools),
           ...(settledTools ? { tools: settledTools } : {}),
           planPending: msgAborted ? false : (event.planPending ?? m.planPending),
-          ...(msgAborted || m.aborted ? { aborted: true } : {})
+          ...(msgAborted || m.aborted ? { aborted: true } : {}),
+          ...(normalizedUsage && normalizedUsage.totalTokens > 0 ? { usage: normalizedUsage } : {})
         };
       });
       break;
@@ -507,7 +538,7 @@ export function reduceAgentEvent(
       const isAskUser = isAskUserApprovalItem(event.approval);
       if (!isAskUser) {
         const attached = attachApprovalToTurnMessages(prevMessages, {
-          id: event.approval.id,
+          id: event.approval.toolCallId ?? event.approval.id,
           toolName: event.approval.toolName,
           summary: event.approval.summary,
           approval: {

@@ -93,10 +93,37 @@ export function createManagedEventBuffer(
   let totalEntries = 0;
   let globalEvictedMaxCursor = 0;
 
+  const CRITICAL_EVENT_TYPES = new Set([
+    "message_start",
+    "message_end",
+    "tool_start",
+    "tool_end",
+    "agent_end",
+    "error",
+    "session_exit",
+    "approval_requested",
+    "approval_resolved",
+    "thinking_level_changed",
+    "todo_updated"
+  ]);
+  const isCriticalRecord = (rec) => {
+    const type = String(rec?.type ?? "");
+    if (CRITICAL_EVENT_TYPES.has(type)) return true;
+    // status 仅保护终态/空闲收敛事件，不锁死历史 isRunning: true 启动脉冲
+    if (type === "status" && rec?.isRunning === false) return true;
+    return false;
+  };
+  const criticalCapacity = Math.min(256, Math.max(32, partitionCapacity));
+
   function getOrCreatePartition(key) {
     let part = partitions.get(key);
     if (!part) {
-      part = { ring: new CircularBuffer(partitionCapacity), evictedMaxCursor: 0 };
+      part = {
+        ring: new CircularBuffer(partitionCapacity),
+        criticalRing: new CircularBuffer(criticalCapacity),
+        evictedMaxCursor: 0,
+        exited: false
+      };
       partitions.set(key, part);
     }
     return part;
@@ -107,11 +134,14 @@ export function createManagedEventBuffer(
       let victim = null;
       for (const part of partitions.values()) {
         if (part.ring.size === 0) continue;
-        // 优先裁剪占地最多且最早的分区，避免高产会话通过总配额淘汰慢会话历史
+        // 优先裁剪已退出会话分区，其次裁剪占地最多且最早的分区，避免高产或死会话挤占活跃会话历史
         if (
           !victim ||
-          part.ring.size > victim.ring.size ||
-          (part.ring.size === victim.ring.size && part.ring.peekOldest().cursor < victim.ring.peekOldest().cursor)
+          (part.exited && !victim.exited) ||
+          (part.exited === victim.exited && part.ring.size > victim.ring.size) ||
+          (part.exited === victim.exited &&
+            part.ring.size === victim.ring.size &&
+            part.ring.peekOldest().cursor < victim.ring.peekOldest().cursor)
         ) {
           victim = part;
         }
@@ -158,6 +188,12 @@ export function createManagedEventBuffer(
       };
 
       const part = getOrCreatePartition(cleanSid || "__global__");
+      if (isCriticalRecord(record)) {
+        part.criticalRing.push(record);
+      }
+      if (record.type === "session_exit") {
+        part.exited = true;
+      }
       const overwritten = part.ring.push(record);
       if (overwritten) {
         if (overwritten.cursor > part.evictedMaxCursor) part.evictedMaxCursor = overwritten.cursor;
@@ -170,15 +206,32 @@ export function createManagedEventBuffer(
     },
     query({ sessionId = "", since = 0, limit = 200 } = {}) {
       const cleanSince = Number.isInteger(since) && since >= 0 ? since : 0;
-      const pageCap = sessionId ? partitionCapacity : maxTotalEntries;
+      const pageCap = sessionId ? partitionCapacity + criticalCapacity : maxTotalEntries;
       const cleanLimit =
         Number.isInteger(limit) && limit > 0
           ? Math.min(limit, pageCap)
           : Math.min(200, pageCap);
 
+      const collectMergedPartition = (part, cap) => {
+        const primary = part.ring.collectAfter(cleanSince, cap + 1);
+        const critical = part.criticalRing.collectAfter(cleanSince, cap + 1);
+        if (critical.items.length === 0) {
+          return {
+            items: primary.items.slice(0, cap),
+            hasMore: primary.hasMore || primary.items.length > cap
+          };
+        }
+        const byCursor = new Map();
+        for (const item of critical.items) byCursor.set(item.cursor, item);
+        for (const item of primary.items) byCursor.set(item.cursor, item);
+        const merged = [...byCursor.values()].sort((a, b) => a.cursor - b.cursor);
+        const hasMore = primary.hasMore || critical.hasMore || merged.length > cap;
+        return { items: merged.slice(0, cap), hasMore };
+      };
+
       if (sessionId) {
         const part = partitions.get(sessionId);
-        if (!part || part.ring.size === 0) {
+        if (!part || (part.ring.size === 0 && part.criticalRing.size === 0)) {
           const evictedCursor = part ? part.evictedMaxCursor : 0;
           return {
             ok: true,
@@ -189,9 +242,11 @@ export function createManagedEventBuffer(
             hasMore: false
           };
         }
-        const oldestCursor = part.ring.peekOldest().cursor;
+        const oldestCursor = part.ring.size > 0
+          ? part.ring.peekOldest().cursor
+          : part.criticalRing.peekOldest().cursor;
         const gap = cleanSince > 0 && part.evictedMaxCursor > cleanSince;
-        const { items, hasMore } = part.ring.collectAfter(cleanSince, cleanLimit);
+        const { items, hasMore } = collectMergedPartition(part, cleanLimit);
         return { ok: true, events: items, latestCursor, oldestCursor, gap, hasMore };
       }
 
@@ -210,8 +265,8 @@ export function createManagedEventBuffer(
       const gap = cleanSince > 0 && globalEvictedMaxCursor > cleanSince;
       const matched = [];
       for (const part of partitions.values()) {
-        if (part.ring.size === 0) continue;
-        const { items } = part.ring.collectAfter(cleanSince, cleanLimit + 1);
+        if (part.ring.size === 0 && part.criticalRing.size === 0) continue;
+        const { items } = collectMergedPartition(part, cleanLimit + 1);
         for (const ev of items) matched.push(ev);
       }
       matched.sort((a, b) => a.cursor - b.cursor);

@@ -141,6 +141,12 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
   assertRecord(config.reliability.checkpoints, configPath, "reliability.checkpoints");
   assertBoolean(config.reliability.checkpoints.enabled, configPath, "reliability.checkpoints.enabled");
   assertRecord(config.reliability.costBrake, configPath, "reliability.costBrake");
+  const brake = config.reliability.costBrake;
+  assertInteger(brake.slowToolThresholdMs, configPath, "reliability.costBrake.slowToolThresholdMs", 0, 600000);
+  if (!Array.isArray(brake.warnThresholds) || brake.warnThresholds.length > 20 ||
+      brake.warnThresholds.some((n,i,a) => !Number.isFinite(n) || n <= 0 || n >= 1 || (i && n <= a[i-1]))) {
+    throw configError(configPath, "reliability.costBrake.warnThresholds", "expected increasing fractions between 0 and 1");
+  }
   assertBoolean(config.reliability.costBrake.enabled, configPath, "reliability.costBrake.enabled");
   if (!Number.isFinite(config.reliability.costBrake.maxSessionCostUsd) || config.reliability.costBrake.maxSessionCostUsd < 0.01) {
     throw configError(configPath, "reliability.costBrake.maxSessionCostUsd", "must be a positive number");
@@ -193,6 +199,19 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
         throw configError(configPath, `memory.${field}`, "must be a non-empty string");
       }
     }
+  }
+  const cross = config.memory.crossProject;
+  assertRecord(cross, configPath, "memory.crossProject");
+  assertBoolean(cross.enabled, configPath, "memory.crossProject.enabled");
+  assertInteger(cross.recallLimit, configPath, "memory.crossProject.recallLimit", 1, 30);
+  assertInteger(cross.halfLifeDays, configPath, "memory.crossProject.halfLifeDays", 1, 3650);
+  assertNumber(cross.minConfidence, configPath, "memory.crossProject.minConfidence", 0, 1);
+  if (!Array.isArray(cross.authorizedProjects) || cross.authorizedProjects.some(p => typeof p !== "string" ||
+      !path.isAbsolute(p) || p.includes("\0") || path.resolve(p) === path.parse(path.resolve(p)).root)) {
+    throw configError(configPath, "memory.crossProject.authorizedProjects", "expected absolute non-root directories");
+  }
+  if (typeof cross.storeDir !== "string" || (cross.storeDir && (!path.isAbsolute(cross.storeDir) || cross.storeDir.includes("\0")))) {
+    throw configError(configPath, "memory.crossProject.storeDir", "expected an absolute path or empty string");
   }
   assertMemoryRootDir(config.memory.rootDir, configPath, "memory.rootDir");
   assertInteger(config.memory.recallLimit, configPath, "memory.recallLimit", 1, 100);
@@ -438,8 +457,11 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     if (config.compaction.contextHygiene !== undefined) {
       const chCfg = config.compaction.contextHygiene;
       assertRecord(chCfg, configPath, "compaction.contextHygiene");
+      for (const [key,max] of Object.entries({maxPins: 64,maxPinTotalBytes: 65536,maxPinItemBytes: 16384,maxDiscardedBranches: 128})) {
+        assertInteger(chCfg[key], configPath, "compaction.contextHygiene." + key, 1, max);
+      }
       for (const key of Object.keys(chCfg)) {
-        if (!["spillByteLimit", "spillLineLimit", "headLines", "tailLines"].includes(key)) {
+        if (!["spillByteLimit", "spillLineLimit", "headLines", "tailLines", "maxPins", "maxPinTotalBytes", "maxPinItemBytes", "maxDiscardedBranches"].includes(key)) {
           throw configError(
             configPath,
             `compaction.contextHygiene.${key}`,

@@ -121,6 +121,13 @@ test("/rewind：检查点时间线、脱敏 Diff 预览、dryRun 确认回滚、
   assert.equal(panel.confirmState, null);
   assert.match(fs.readFileSync(targetFile, "utf8"), /version = 2/);
 
+  await panel.beginRewindConfirm();
+  fs.writeFileSync(targetFile, "version = 2.1");
+  await panel.confirmRewind();
+  assert.equal(panel.feedback.tone, "error");
+  assert.match(panel.feedback.text, /重新预览/);
+  assert.equal(fs.readFileSync(targetFile, "utf8"), "version = 2.1");
+
   panel.handleInput("\r");
   await new Promise((r) => setTimeout(r, 30));
   panel.handleInput("y");

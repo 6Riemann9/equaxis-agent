@@ -171,18 +171,18 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
   const resolvedCwd = path.resolve(cwd);
   const pkgRoot = ownPackageRoot(import.meta.url);
   const globalPath = options.globalConfigPath ?? globalEquaxisConfigPath();
-  const bundledPath = resolveProjectConfigReadPath(pkgRoot, "equaxis.json");
+  // The package defaults are immutable. Never import this checkout's personal
+  // .equaxis overrides when resolving a different workspace.
+  const bundledPath = path.join(pkgRoot, ".pi", "equaxis.json");
   const projectCandidates = listProjectConfigCandidatePaths(resolvedCwd, "equaxis.json");
-  const projectReadPath = resolveProjectConfigReadPath(resolvedCwd, "equaxis.json");
   const samePackageRoot = path.resolve(pkgRoot) === path.resolve(resolvedCwd);
-  const projectPath = samePackageRoot
-    ? bundledPath
-    : resolveProjectConfigWritePath(resolvedCwd, "equaxis.json");
+  const projectPath = resolveProjectConfigWritePath(resolvedCwd, "equaxis.json");
+  const projectReadPath = samePackageRoot ? projectPath : resolveProjectConfigReadPath(resolvedCwd, "equaxis.json");
   const legacyRelPath = path.join(resolvedCwd, LEGACY_RELIABILITY_FILE);
   const legacyMemPath = path.join(resolvedCwd, LEGACY_MEMORY_FILE);
-  const sameAsProject = samePackageRoot || path.resolve(bundledPath) === path.resolve(projectReadPath);
+  const sameAsProject = path.resolve(bundledPath) === path.resolve(projectReadPath);
   const projectTrusted =
-    sameAsProject ||
+    samePackageRoot || sameAsProject ||
     options.trustProjectConfig === true ||
     isWorkspaceTrusted(resolvedCwd, {
       homeDir: options.homeDir,
@@ -223,6 +223,12 @@ export function loadEquaxisConfigLayers(cwd, options = {}) {
   const bundledMigrated = migrateEquaxisConfig(bundledCustom ?? {}, bundledPath);
   const globalMigrated = migrateEquaxisConfig(globalCustom ?? {}, globalPath);
   const projectMigrated = migrateEquaxisConfig(projectCustom ?? {}, projectReadPath);
+  // Only user settings can grant sharing, including when opening a trusted repository.
+  const projectOptOut = projectTrusted && projectMigrated?.memory?.crossProject?.enabled === false;
+  for (const layer of [bundledMigrated, projectMigrated]) {
+    if (layer?.memory && typeof layer.memory === "object") delete layer.memory.crossProject;
+  }
+  if (projectOptOut) projectMigrated.memory.crossProject = { enabled: false };
   const hasExplicitNetworkPolicy = Boolean(
     bundledMigrated?.sandbox?.network?.policy ||
       globalMigrated?.sandbox?.network?.policy ||

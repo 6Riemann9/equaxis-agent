@@ -97,11 +97,41 @@ export function validateToolInput(toolName, input) {
       return { code: "MISSING_ARGUMENT", field: "key", message: "key is required for browser press", retryable: true };
     }
   }
+  if (toolName === "checkpoint_undo") {
+    const hasPath = typeof input.path === "string" && input.path.trim().length > 0;
+    const hasPaths = Array.isArray(input.paths) && input.paths.some((p) => typeof p === "string" && p.trim().length > 0);
+    const hasCheckpointId = typeof input.checkpointId === "string" && input.checkpointId.trim().length > 0;
+    if (!hasPath && !hasPaths && !hasCheckpointId) {
+      return { code: "MISSING_ARGUMENT", field: "path", message: "path, paths, or checkpointId must be provided", retryable: true };
+    }
+    if (Array.isArray(input.paths)) {
+      for (const p of input.paths) {
+        if (typeof p !== "string" || !p.trim() || p.includes("\0")) {
+          return { code: "INVALID_PATH", field: "paths", message: "paths entries must be non-empty strings without null bytes", retryable: false };
+        }
+      }
+    }
+  }
   if (toolName === "ast_rename" && !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(String(input.newName ?? ""))) {
     return { code: "INVALID_IDENTIFIER", field: "newName", message: "newName must be a valid JavaScript identifier", retryable: true };
   }
-  if (toolName === "ast_rename" && input.apply === true && (typeof input.expectedHash !== "string" || !/^[a-f0-9]{64}$/i.test(input.expectedHash))) {
-    return { code: "MISSING_ARGUMENT", field: "expectedHash", message: "expectedHash is required for an applied AST rename", retryable: true };
+  if (toolName === "ast_rename" && input.apply === true) {
+    const hasSingleHash = typeof input.expectedHash === "string" && /^[a-f0-9]{64}$/i.test(input.expectedHash);
+    const hashMap = input.expectedHashes && typeof input.expectedHashes === "object" && !Array.isArray(input.expectedHashes)
+      ? input.expectedHashes
+      : null;
+    const hashEntries = hashMap ? Object.entries(hashMap) : [];
+    const hasValidMap =
+      hashEntries.length > 0 &&
+      hashEntries.every(([k, v]) => typeof k === "string" && k.trim().length > 0 && !k.includes("\0") && typeof v === "string" && /^[a-f0-9]{64}$/i.test(v));
+    if (!hasSingleHash && !hasValidMap) {
+      return {
+        code: "MISSING_ARGUMENT",
+        field: "expectedHash",
+        message: "expectedHash or valid expectedHashes map is required for an applied AST rename",
+        retryable: true
+      };
+    }
   }
   if (toolName === "advisor_consult" && !["tool_call", "plan", "result"].includes(input.kind)) {
     return { code: "INVALID_ADVISOR_KIND", field: "kind", message: "kind must be tool_call, plan, or result", retryable: true };

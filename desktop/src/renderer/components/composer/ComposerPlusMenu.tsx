@@ -16,6 +16,8 @@ import type {
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../../lib/client";
 import { selectByLocale, useT } from "../../lib/i18n";
+import { useMenuNavigation } from "../../lib/useMenuNavigation";
+import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { useDesktopStore } from "../../store/useDesktopStore";
 
 const BUILTIN_CONNECTOR_ITEMS = [
@@ -44,6 +46,7 @@ export const ComposerPlusButton: React.FC<ComposerPlusButtonProps> = ({ isOpen, 
       aria-label={t("a11y.composerPlusMenu")}
       title={t("a11y.composerPlusMenu")}
       aria-expanded={isOpen}
+      aria-haspopup="dialog"
       className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors ${
         isOpen
           ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
@@ -78,11 +81,22 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
   const t = useT(locale);
 
+  const menuRef = useRef<HTMLDivElement>(null);
+  const connectorButtonRef = useRef<HTMLButtonElement>(null);
+  const connectorPanelRef = useRef<HTMLDivElement>(null);
+  const connectorPanelId = React.useId();
+  const focusConnectorOnOpen = useRef(false);
+  useMenuNavigation(menuRef, isOpen, onClose);
+
   const connectorsOpenTimerRef = useRef<number | null>(null);
   const connectorsCloseTimerRef = useRef<number | null>(null);
 
   const [connectorsSubmenuOpen, setConnectorsSubmenuOpen] = useState(false);
   const [folderInputOpen, setFolderInputOpen] = useState(false);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (folderInputOpen) folderInputRef.current?.focus();
+  }, [folderInputOpen]);
   const [folderPathDraft, setFolderPathDraft] = useState("");
 
   const [mcpConfig, setMcpConfig] = useState<McpConfigData | null>(null);
@@ -101,7 +115,8 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
     }
   };
 
-  const handleConnectorsMouseEnter = () => {
+  const handleConnectorsMouseEnter = (event: React.PointerEvent) => {
+    if (event.pointerType === "touch") return;
     clearConnectorsTimers();
     if (!folderInputOpen && !connectorsSubmenuOpen) {
       connectorsOpenTimerRef.current = window.setTimeout(() => {
@@ -111,16 +126,29 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
     }
   };
 
-  const handleConnectorsMouseLeave = () => {
+  const handleConnectorsMouseLeave = (event: React.PointerEvent) => {
+    if (event.pointerType === "touch") return;
     clearConnectorsTimers();
     connectorsCloseTimerRef.current = window.setTimeout(() => {
       connectorsCloseTimerRef.current = null;
-      setConnectorsSubmenuOpen(false);
+      if (!connectorPanelRef.current?.contains(document.activeElement)) setConnectorsSubmenuOpen(false);
     }, 120);
   };
 
+  const focusFirstConnector = () => {
+    connectorPanelRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+  };
+
+  useEffect(() => {
+    if (connectorsSubmenuOpen && focusConnectorOnOpen.current) {
+      focusConnectorOnOpen.current = false;
+      focusFirstConnector();
+    }
+  }, [connectorsSubmenuOpen]);
+
   useEffect(() => {
     if (!isOpen) {
+      focusConnectorOnOpen.current = false;
       clearConnectorsTimers();
       setConnectorsSubmenuOpen(false);
       setFolderInputOpen(false);
@@ -229,7 +257,24 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
   return (
         <div
           data-testid="composer-plus-menu"
-          role="menu"
+          ref={menuRef}
+          role="dialog"
+          aria-label={t("a11y.composerPlusMenu")}
+          onBlurCapture={(e) => {
+            if (e.relatedTarget instanceof HTMLElement && !e.currentTarget.contains(e.relatedTarget) &&
+                !e.relatedTarget.closest('[data-testid="composer-plus-btn"]')) onClose();
+          }}
+          onKeyDownCapture={(e) => {
+            if (isImeComposingKeyEvent(e) || e.defaultPrevented) return;
+            if (connectorsSubmenuOpen && (e.key === "Escape" ||
+                (e.key === "ArrowLeft" && connectorPanelRef.current?.contains(e.target as Node)))) {
+              e.preventDefault();
+              e.stopPropagation();
+              clearConnectorsTimers();
+              setConnectorsSubmenuOpen(false);
+              connectorButtonRef.current?.focus();
+            }
+          }}
           className="eq-modal-enter absolute bottom-full left-0 z-50 mb-2 w-60 max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12.5px] text-[var(--text-primary)]"
           style={{ boxShadow: "var(--shadow-popover)" }}
         >
@@ -274,7 +319,8 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
                 className="flex items-center gap-1"
               >
                 <input
-                  autoFocus
+                  ref={folderInputRef}
+                  aria-label={t("ccs.composer.folderPathPlaceholder")}
                   value={folderPathDraft}
                   onChange={(e) => setFolderPathDraft(e.target.value)}
                   placeholder={t("ccs.composer.folderPathPlaceholder")}
@@ -323,12 +369,25 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
 
           <div
             className="relative"
-            onMouseEnter={handleConnectorsMouseEnter}
-            onMouseLeave={handleConnectorsMouseLeave}
+            onPointerEnter={handleConnectorsMouseEnter}
+            onPointerLeave={handleConnectorsMouseLeave}
           >
             <button
               type="button"
               data-testid="plus-connectors"
+              ref={connectorButtonRef}
+              aria-controls={connectorsSubmenuOpen ? connectorPanelId : undefined}
+              onKeyDown={(e) => {
+                if (e.key !== "ArrowRight" || isImeComposingKeyEvent(e)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                clearConnectorsTimers();
+                if (connectorsSubmenuOpen) focusFirstConnector();
+                else {
+                  focusConnectorOnOpen.current = true;
+                  setConnectorsSubmenuOpen(true);
+                }
+              }}
               onClick={() => {
                 clearConnectorsTimers();
                 setConnectorsSubmenuOpen((v) => !v);
@@ -349,6 +408,10 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
               <div className="pt-1 @[540px]:absolute @[540px]:bottom-0 @[540px]:left-full @[540px]:z-50 @[540px]:pl-2 @[540px]:pt-0">
                 <div
                   data-testid="composer-connectors-submenu"
+                  ref={connectorPanelRef}
+                  id={connectorPanelId}
+                  role="group"
+                  aria-label={t("ccs.composer.connectors")}
                   className="eq-modal-enter rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[12px] @[540px]:w-64"
                   style={{ boxShadow: "var(--shadow-popover)" }}
                 >
@@ -369,9 +432,10 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
                         <button
                           key={srv.name}
                           type="button"
-                          disabled={savingConnectorKey === `mcp:${srv.name}`}
+                          aria-pressed={srv.enabled}
+                          aria-disabled={Boolean(savingConnectorKey)}
                           onClick={() => void toggleMcpServer(srv.name)}
-                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] aria-disabled:opacity-60"
                         >
                           <span className="flex min-w-0 items-center gap-2">
                             <span
@@ -401,9 +465,10 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
                         <button
                           key={item.id}
                           type="button"
-                          disabled={savingConnectorKey === item.id}
+                          aria-pressed={enabled}
+                          aria-disabled={Boolean(savingConnectorKey)}
                           onClick={() => void toggleBuiltinConnector(item.id)}
-                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-60"
+                          className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] aria-disabled:opacity-60"
                         >
                           <span className="flex min-w-0 items-center gap-2">
                             <span

@@ -18,6 +18,7 @@ import {
 } from "./browser-runtime/discovery.mjs";
 import {
   buildClickExpression,
+  buildCollapsibleInspectExpression,
   buildFillExpression,
   buildManagedLaunchArgs,
   buildSnapshotExpression,
@@ -491,7 +492,7 @@ export class BrowserController {
     }
   }
 
-  async snapshot({ maxChars = 6000 } = {}) {
+  async snapshot({ maxChars = 6000, includeCollapsibles, expandCollapsibles, restoreCollapsed } = {}) {
     const session = await this.ensureConnected();
     const limit = clampInt(maxChars, 500, 30000, 6000);
     const res = await session.send("Runtime.evaluate", {
@@ -499,6 +500,18 @@ export class BrowserController {
       returnByValue: true
     });
     const val = res?.result?.value ?? { url: this.activeUrl, title: this.activeTitle, text: "", interactive: [] };
+    if (includeCollapsibles || expandCollapsibles === true || (Array.isArray(expandCollapsibles) && expandCollapsibles.length)) {
+      const inspection = await session.send("Runtime.evaluate", {
+        expression: buildCollapsibleInspectExpression({
+          expandAll: expandCollapsibles === true, expandSelectors: expandCollapsibles, restoreAfter: restoreCollapsed
+        }),
+        awaitPromise: true, returnByValue: true
+      });
+      if (inspection?.exceptionDetails || !Array.isArray(inspection?.result?.value)) {
+        throw new Error("Could not inspect collapsible regions. Check the CSS selectors and page state.");
+      }
+      val.collapsibles = inspection.result.value;
+    }
     this.activeUrl = String(val.url ?? this.activeUrl);
     this.activeTitle = String(val.title ?? this.activeTitle);
     return val;

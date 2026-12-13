@@ -124,3 +124,20 @@ test("createDoctorRegistry runs sync and async probes, isolates failures, and fo
   assert.match(formatted, /PASS  Async Probe: async-ok/);
   assert.match(formatted, /READY$/);
 });
+
+test("doctor keeps warnings non-blocking and gives failures precedence", async () => {
+  const registry = createDoctorRegistry();
+  registry.register("optional", "Optional", () => ({ ok: true, warning: true, detail: "unavailable" }));
+  registry.register("normal", "Normal", () => true);
+  for (const report of [registry.runAll(), await registry.runAllAsync()]) {
+    assert.equal(report.ok, true);
+    assert.equal(report.checks[0].warning, true);
+    assert.equal("warning" in report.checks[1], false);
+    assert.match(formatDoctorReport(report), /WARN  Optional: unavailable[\s\S]+READY WITH WARNINGS \(1\)$/);
+  }
+  registry.register("broken", "Broken", () => ({ ok: false, warning: true, detail: "blocked" }));
+  const failed = registry.runAll();
+  assert.equal(failed.ok, false);
+  assert.equal("warning" in failed.checks[2], false);
+  assert.match(formatDoctorReport(failed), /FAIL  Broken: blocked[\s\S]+NOT READY$/);
+});

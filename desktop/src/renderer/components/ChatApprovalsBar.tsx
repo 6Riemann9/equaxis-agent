@@ -11,7 +11,7 @@ import { type Locale, type TranslatorFn, useT } from "../lib/i18n";
 import { AskUserPromptCard } from "./chat/AskUserPromptCard";
 
 function formatApprovalRiskBadge(risk: string | undefined, t: TranslatorFn) {
-  const normalized = String(risk ?? "high").toLowerCase();
+  const normalized = String(risk ?? "high").trim().toLowerCase();
   switch (normalized) {
     case "blocked":
       return {
@@ -117,19 +117,21 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
       ))}
       {securityApprovals.map((item) => {
         const riskBadge = formatApprovalRiskBadge(item.risk, t);
+        const blocked = item.risk?.trim().toLowerCase() === "blocked";
         const canRememberSession =
           item.rememberForSession !== false &&
           !item.isEscalation &&
-          String(item.risk).toLowerCase() !== "blocked";
+          !blocked;
         const isExpanded = Boolean(expandedIds[item.id]);
-        const isPendingAction = Boolean(pendingIds[item.id]);
         const createdMs = item.createdAt ? Date.parse(item.createdAt) : NaN;
         const remainingSec =
           item.timeoutMs && item.timeoutMs > 0
             ? Number.isFinite(createdMs)
               ? Math.max(0, Math.ceil((createdMs + item.timeoutMs - nowMs) / 1000))
-              : Math.max(1, Math.round(item.timeoutMs / 1000))
+              : 0
             : null;
+        const isPendingAction = Boolean(pendingIds[item.id]) || remainingSec === 0 ||
+          Boolean(item.status && item.status !== "pending");
 
         return (
           <div
@@ -182,7 +184,7 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
                 {item.allowHint && (
                   <div className="mt-1 rounded bg-[var(--bg-canvas)] px-2 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
                     {t("ccs.approvals.allowHintPrefix")}
-                    {item.allowHint}
+                    {localizeApprovalReason(item.allowHint, locale)}
                   </div>
                 )}
               </div>
@@ -190,7 +192,7 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
             <div className="flex shrink-0 flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                disabled={isPendingAction}
+                disabled={isPendingAction || blocked}
                 onClick={() => void handleResolveClick(item.id, "approve")}
                 className="inline-flex items-center gap-1 rounded-lg border border-[var(--status-ok)]/45 bg-[var(--status-ok-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-ok)] transition-colors hover:bg-[var(--status-ok)]/18 disabled:cursor-not-allowed disabled:opacity-50"
               >

@@ -3,6 +3,7 @@ import type {
   AgentStreamEvent,
   BackgroundTasksSnapshot,
   EquaxisDesktopApi,
+  PaEventPayload,
   PreviewServerState,
   PtyDataEvent,
   PtyExitEvent
@@ -50,7 +51,8 @@ type WsServerFrame =
       event: "agent.cursor_gap";
       payload: { latestCursor: number; oldestCursor: number; sessionId?: string };
     }
-  | { event: "preview.event"; payload: PreviewServerState };
+  | { event: "preview.event"; payload: PreviewServerState }
+  | { event: "pa.event"; payload: PaEventPayload };
 
 class WebSocketEventBus {
   private static readonly MAX_TRACKED_CURSORS = 2048;
@@ -70,6 +72,7 @@ class WebSocketEventBus {
   private ptyExitListeners = new Set<(ev: PtyExitEvent) => void>();
   private agentListeners = new Set<(ev: AgentStreamEvent) => void>();
   private previewListeners = new Set<(ev: PreviewServerState) => void>();
+  private paListeners = new Set<(ev: PaEventPayload) => void>();
 
   private emitAgentEvent(ev: AgentStreamEvent): void {
     for (const fn of this.agentListeners) fn(ev);
@@ -293,6 +296,9 @@ class WebSocketEventBus {
             case "preview.event":
               for (const fn of this.previewListeners) fn(parsed.payload);
               break;
+            case "pa.event":
+              for (const fn of this.paListeners) fn(parsed.payload);
+              break;
           }
         } catch {
           // catch-ok: 忽略格式异常的 WebSocket 服务端帧，保持长连接存活
@@ -356,6 +362,14 @@ class WebSocketEventBus {
     };
   }
 
+  onPaEvent(handler: (event: PaEventPayload) => void): () => void {
+    this.paListeners.add(handler);
+    this.ensureConnected();
+    return () => {
+      this.paListeners.delete(handler);
+    };
+  }
+
   dispose(): void {
     this.closedManually = true;
     if (this.reconnectTimer !== null && typeof window !== "undefined") {
@@ -374,6 +388,7 @@ class WebSocketEventBus {
     this.ptyExitListeners.clear();
     this.agentListeners.clear();
     this.previewListeners.clear();
+    this.paListeners.clear();
     this.pendingGapBuffer.length = 0;
     this.deliveredCursors.clear();
     this.deliveredCursorOrder.length = 0;
@@ -542,6 +557,7 @@ export function createHttpBridgeClient(): EquaxisDesktopApi {
     onPtyExit: (listener) => bus.onPtyExit(listener),
     onAgentEvent: (listener) => bus.onAgentEvent(listener),
     onPreviewEvent: (listener) => bus.onPreviewEvent(listener),
+    onPaEvent: (handler) => bus.onPaEvent(handler),
     onAppAction: () => () => {},
 
     openExternal: async (url: string) => {

@@ -187,10 +187,10 @@ export function appendDictationTranscript(existingDraft: string, transcript: str
 export function formatVoiceErrorMessage(raw: unknown): string {
   let msg = raw instanceof Error ? raw.message : String(raw ?? "");
   msg = msg.trim();
-  // 循环剥离多层 IPC/Error 包装前缀
+  // 循环剥离多层 IPC/Error/自定义子类异常名包装前缀
   for (let i = 0; i < 4; i += 1) {
     const strippedIpc = msg.replace(/^Error invoking remote method '[^']+':\s*/i, "");
-    const strippedErr = strippedIpc.replace(/^Error:\s*/i, "").trim();
+    const strippedErr = strippedIpc.replace(/^(?:[A-Z][A-Za-z0-9_]*Error|Error):\s*/, "").trim();
     if (strippedErr === msg) break;
     msg = strippedErr;
   }

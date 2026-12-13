@@ -625,13 +625,13 @@ export class AcpAdapter implements AgentBackend {
       this.currentMessageId = null;
       this.activeTools.clear();
       this.toolMessageByCallId.clear();
+      const raw = err instanceof Error ? err.message : String(err);
+      const formatted = isCredentialErrorText(raw) ? formatCredentialHint(raw) : raw;
+      this.emit({ sessionId: this.sessionId, type: "error", message: formatted });
       if (this.isRunning) {
         this.isRunning = false;
         this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
       }
-      const raw = err instanceof Error ? err.message : String(err);
-      const formatted = isCredentialErrorText(raw) ? formatCredentialHint(raw) : raw;
-      this.emit({ sessionId: this.sessionId, type: "error", message: formatted });
       throw new Error(formatted);
     }
   }

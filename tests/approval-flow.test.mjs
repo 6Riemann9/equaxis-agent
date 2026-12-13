@@ -459,6 +459,40 @@ test("A9: requestToolApproval 超时触发 abort 后若 select 异步 reject 不
   }
 });
 
+test("file approvals isolate concurrent calls and old decisions sharing the same tool ID", async (t) => {
+  const queue = await import("../src/approval-queue.mjs");
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-approval-isolation-"));
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  const traceDir = ".equaxis/runtime";
+  const toolCallId = "same-call";
+  queue.writeApprovalDecision(ws, traceDir, toolCallId, "approve");
+  const request = (name) => requestToolApproval({
+    event: { toolCallId, toolName: "write", input: { path: name } },
+    ctx: { cwd: ws, hasUI: false },
+    state: makeState(),
+    config: { traceDir, approval: { webQueue: { enabled: true, timeoutMs: 2000 } } },
+    projectRoot: ws,
+    classification: { risk: "medium", reason: name, approval: true },
+    decision: { toolCallId, toolName: "write" },
+    trace: () => {},
+    updateStatus: () => {}
+  });
+  const first = request("first.txt");
+  const second = request("second.txt");
+  const pending = queue.listPendingApprovals(ws, traceDir);
+  assert.equal(pending.length, 2);
+  assert.ok(pending.every(item => item.toolCallId === toolCallId && item.requestId !== toolCallId));
+  const a = pending.find(item => item.reason === "first.txt");
+  const b = pending.find(item => item.reason === "second.txt");
+  assert.notEqual(a.requestId, b.requestId);
+  queue.writeApprovalDecision(ws, traceDir, b.requestId, "approve");
+  assert.equal((await second).approved, true);
+  assert.equal(queue.listPendingApprovals(ws, traceDir)[0].requestId, a.requestId);
+  queue.writeApprovalDecision(ws, traceDir, a.requestId, "deny");
+  assert.equal((await first).approved, false);
+  assert.equal(queue.listPendingApprovals(ws, traceDir).length, 0);
+});
+
 test("approval-queue 保留 risk 且 requestToolApproval 中止/取消时自动收口不留孤儿请求", async () => {
   const queueMod = await import(
     pathToFileURL(path.join(repoRoot, "src", "approval-queue.mjs")).href
@@ -477,6 +511,16 @@ test("approval-queue 保留 risk 且 requestToolApproval 中止/取消时自动�
     assert.equal(pendingBefore[0].risk, "medium");
 
     // 1) select 期间外部 AbortSignal 取消时，webQueue 请求必须自动写入 deny 决策并清空待审批列表
+    const approvalIds = new Map();
+    const recordStatus = (key, value) => {
+      const evt = parseStructuredApprovalStatus(key, value);
+      if (evt?.kind === "approval.request") {
+        assert.notEqual(evt.approvalId, evt.toolCallId);
+        approvalIds.set(evt.toolCallId, evt.approvalId);
+      } else if (evt?.kind === "approval.resolved") {
+        assert.equal(approvalIds.get(evt.toolCallId), evt.approvalId);
+      }
+    };
     const abortCtrl = new AbortController();
     const cancelRes = await requestToolApproval({
       event: { toolCallId: "tc-cancel-queue", toolName: "bash", input: { command: "node src/slow-task.mjs 15" } },
@@ -486,7 +530,7 @@ test("approval-queue 保留 risk 且 requestToolApproval 中止/取消时自动�
         signal: abortCtrl.signal,
         ui: {
           notify: () => {},
-          setStatus: () => {},
+          setStatus: recordStatus,
           select: (_title, _opts, opts) =>
             new Promise((resolve) => {
               opts?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
@@ -505,7 +549,7 @@ test("approval-queue 保留 risk 且 requestToolApproval 中止/取消时自动�
     assert.equal(cancelRes.approved, false);
     assert.equal(cancelRes.outcome, "cancelled");
     assert.equal(
-      queueMod.readApprovalDecision(ws, ".pi/runtime", "tc-cancel-queue")?.decision,
+      queueMod.readApprovalDecision(ws, ".pi/runtime", approvalIds.get("tc-cancel-queue"))?.decision,
       "deny"
     );
 
@@ -518,7 +562,7 @@ test("approval-queue 保留 risk 且 requestToolApproval 中止/取消时自动�
           hasUI: true,
           ui: {
             notify: () => {},
-            setStatus: () => {},
+            setStatus: recordStatus,
             select: async () => {
               throw new Error("ui disconnected");
             }
@@ -534,7 +578,7 @@ test("approval-queue 保留 risk 且 requestToolApproval 中止/取消时自动�
       })
     );
     assert.equal(
-      queueMod.readApprovalDecision(ws, ".pi/runtime", "tc-throw-queue")?.decision,
+      queueMod.readApprovalDecision(ws, ".pi/runtime", approvalIds.get("tc-throw-queue"))?.decision,
       "deny"
     );
     const remainingPending = queueMod.listPendingApprovals(ws, ".pi/runtime");

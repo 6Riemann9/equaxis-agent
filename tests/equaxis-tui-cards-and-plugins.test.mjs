@@ -590,7 +590,9 @@ test("InteractiveMode startup and exit render a single Equaxis frame without the
   }
 
   const runSessionCheck = async (tuiMode) => {
-    const term = new SpyTerminal(94, 30);
+    // Extension diagnostics include absolute paths. Leave room for wrapped
+    // worktree paths so the first header row stays in the visible viewport.
+    const term = new SpyTerminal(94, 42);
     const runtime = await createAgentSessionRuntime(
       async ({ cwd, agentDir, sessionManager }) => {
         const settingsManager = SettingsManager.inMemory(

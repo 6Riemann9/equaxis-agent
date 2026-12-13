@@ -338,7 +338,7 @@ test("B4: WorkspaceAuthManager.authorizeWorkspace 不注册 worktree 为项目�
     projectsFile,
     scratchSessionsDir: scratchDir
   });
-  auth.authorizeWorkspace(repoDir);
+  auth.authorizeWorkspace(repoDir, { initialWorkspace: true });
   auth.authorizeWorkspace(wtDir);
 
   assert.equal(auth.isAuthorizedPath(wtDir), true, "worktree 目录应具有内存读写授权");

@@ -1,3 +1,5 @@
+import { summarizeShellExecution } from "#protocol/sandbox-spec";
+import { createVerificationProjection } from "#protocol/verification";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { killProcessTree } from "#sandbox/process-tree";
@@ -15,6 +17,7 @@ import {
   deriveFallbackSessionSignature,
   extractAskUserSkeleton,
   extractAskUserToolData,
+  extractTextFromContent,
   extractToolFilePath,
   extractWriteAddedLines,
   findMatchingSessionApprovalRule,
@@ -74,6 +77,8 @@ export function createDefaultPiRpcSessionBackend({
   const pendingApprovalRuleSyncCommands = [];
   const activeTools = new Map();
   const toolMessageByCallId = new Map();
+  const review = createVerificationProjection();
+  const reviewToolIds = new Set();
 
   let child = null;
   let stopping = false;
@@ -204,19 +209,11 @@ export function createDefaultPiRpcSessionBackend({
         const resolved = parsed.resolved;
         for (let i = stagedStructuredApprovals.length - 1; i >= 0; i -= 1) {
           const item = stagedStructuredApprovals[i];
-          if (
-            item.approvalId === resolved.approvalId ||
-            (resolved.toolCallId &&
-              (item.approvalId === resolved.toolCallId || item.toolCallId === resolved.toolCallId))
-          ) {
+          if (item.approvalId === resolved.approvalId) {
             stagedStructuredApprovals.splice(i, 1);
           }
         }
-        const pendingKey = pendingApprovalDialogs.has(resolved.approvalId)
-          ? resolved.approvalId
-          : resolved.toolCallId && pendingApprovalDialogs.has(resolved.toolCallId)
-            ? resolved.toolCallId
-            : null;
+        const pendingKey = pendingApprovalDialogs.has(resolved.approvalId) ? resolved.approvalId : null;
         if (pendingKey) {
           const dialog = pendingApprovalDialogs.get(pendingKey);
           if (dialog?.timer) clearTimeout(dialog.timer);
@@ -402,6 +399,7 @@ export function createDefaultPiRpcSessionBackend({
       const fallback = parseApprovalMetaFallback(rawTitle, rawMessage, reqId);
       const meta = {
         approvalId: staged?.approvalId ?? fallback.approvalId,
+        toolCallId: staged?.toolCallId ?? fallback.toolCallId,
         isEscalation: staged?.isEscalation ?? fallback.isEscalation,
         toolName: staged?.toolName ?? fallback.toolName,
         summary: staged?.summary ?? fallback.summary,
@@ -488,6 +486,7 @@ export function createDefaultPiRpcSessionBackend({
       pendingApprovalDialogs.set(dialogKey, {
         id: reqId,
         approvalId: meta.approvalId,
+        toolCallId: meta.toolCallId,
         method,
         options,
         toolName: meta.toolName,
@@ -512,6 +511,7 @@ export function createDefaultPiRpcSessionBackend({
         type: "approval_requested",
         approval: {
           id: meta.approvalId,
+          ...(meta.toolCallId ? { toolCallId: meta.toolCallId } : {}),
           toolName: meta.toolName,
           summary: meta.summary,
           risk: meta.risk,
@@ -544,6 +544,19 @@ export function createDefaultPiRpcSessionBackend({
 
   const handleRpcEvent = (raw) => {
     const type = String(raw?.type ?? "");
+
+    // Pi may append review entries after agent_end and before agent_settled.
+    if (type === "entry_appended" && raw.entry?.type === "custom_message") {
+      const entry = raw.entry;
+      if (typeof entry.id !== "string" || !entry.id) return;
+      const notice = review.accept(entry, entry.id, Date.parse(entry.timestamp) || Date.now());
+      if (notice) emit({ sessionId, type: "verification", ...notice });
+      return;
+    }
+    if (type === "agent_settled" || (type === "message_start" && raw.message?.role === "user")) {
+      const notice = review.flush();
+      if (notice) emit({ sessionId, type: "verification", ...notice });
+    }
 
     if (type === "extension_ui_request") {
       handleExtensionUiRequest(raw);
@@ -609,12 +622,19 @@ export function createDefaultPiRpcSessionBackend({
       lastAssistantMessageId = messageId;
       const ev = raw.assistantMessageEvent;
       if (!ev) return;
-      if (ev.type === "text_delta" && typeof ev.delta === "string") {
+      if (
+        ev.type === "text_start" ||
+        ev.type === "thinking_start" ||
+        ev.type === "toolcall_start" ||
+        ev.type === "toolcall_delta" ||
+        ev.type === "toolcall_end"
+      ) {
+        stallWatchdog?.noteProgress();
+      }
+      if ((ev.type === "text_delta" || ev.type === "thinking_delta") && typeof ev.delta === "string") {
         if (ev.delta.length > 0) stallWatchdog?.noteProgress();
-        emit({ sessionId, type: "text_delta", messageId, delta: ev.delta });
-      } else if (ev.type === "thinking_delta" && typeof ev.delta === "string") {
-        if (ev.delta.length > 0) stallWatchdog?.noteProgress();
-        emit({ sessionId, type: "thinking_delta", messageId, delta: ev.delta });
+        // A runner path or test can span chunks. Redact the complete message below.
+        if (!review.isChecking()) emit({ sessionId, type: ev.type, messageId, delta: ev.delta });
       }
       return;
     }
@@ -631,19 +651,21 @@ export function createDefaultPiRpcSessionBackend({
       }
       lastAssistantMessageId = messageId;
       const toolName = String(raw.toolName ?? "tool");
-      const filePath = extractToolFilePath(raw.args);
-      const writeAdded = extractWriteAddedLines(toolName, raw.args);
+      const isCheck = review.isCheckTool(toolName, raw.args);
+      const filePath = isCheck ? undefined : extractToolFilePath(raw.args);
+      const writeAdded = isCheck ? undefined : extractWriteAddedLines(toolName, raw.args);
       const askUserSkeleton = toolName === "ask_user" ? extractAskUserSkeleton(raw.args) : undefined;
       const tool = {
         id: String(raw.toolCallId ?? `tool_${Date.now()}`),
         name: toolName,
-        argsSummary: summarizeToolArgs(raw.args),
+        argsSummary: isCheck ? "test-catalog" : summarizeToolArgs(raw.args),
         status: "running",
         startedAt: Date.now(),
         ...(filePath ? { filePath } : {}),
         ...(writeAdded !== undefined ? { diffAdded: writeAdded } : {}),
         ...(askUserSkeleton ? { askUser: askUserSkeleton } : {})
       };
+      if (isCheck) reviewToolIds.add(tool.id);
       activeTools.set(tool.id, tool);
       toolMessageByCallId.set(tool.id, messageId);
       syncWatchdogHold();
@@ -653,6 +675,7 @@ export function createDefaultPiRpcSessionBackend({
 
     if (type === "tool_execution_update") {
       const toolId = String(raw.toolCallId ?? "");
+      if (reviewToolIds.has(toolId)) return;
       const messageId =
         toolMessageByCallId.get(toolId) ?? currentMessageId ?? lastAssistantMessageId;
       if (!messageId) return;
@@ -668,6 +691,7 @@ export function createDefaultPiRpcSessionBackend({
 
     if (type === "tool_execution_end") {
       const toolId = String(raw.toolCallId ?? "");
+      const isCheck = reviewToolIds.delete(toolId);
       const activeTool = activeTools.get(toolId);
       const messageId =
         toolMessageByCallId.get(toolId) ?? currentMessageId ?? lastAssistantMessageId;
@@ -677,7 +701,7 @@ export function createDefaultPiRpcSessionBackend({
       if (!messageId) return;
       const output = formatToolOutput(raw.result);
       const resultDetails =
-        raw.result && typeof raw.result === "object" ? raw.result.details : undefined;
+        !isCheck && raw.result && typeof raw.result === "object" ? raw.result.details : undefined;
       let diffAdded = activeTool?.diffAdded;
       let diffRemoved = activeTool?.diffRemoved;
       if (typeof resultDetails?.diff === "string" && resultDetails.diff.length > 0) {
@@ -685,6 +709,9 @@ export function createDefaultPiRpcSessionBackend({
         diffAdded = counted.added;
         diffRemoved = counted.removed;
       }
+      const execution = activeTool?.name === "bash" || activeTool?.name === "powershell"
+        ? summarizeShellExecution(resultDetails?.equaxisExecution)
+        : undefined;
       const askUser =
         activeTool?.name === "ask_user"
           ? extractAskUserToolData(activeTool.askUser, resultDetails, output)
@@ -700,10 +727,11 @@ export function createDefaultPiRpcSessionBackend({
         toolId,
         status: toolAborted ? "aborted" : raw.isError ? "error" : "done",
         ...(toolAborted ? { aborted: true } : {}),
-        output,
+        output: isCheck ? "" : output,
         ...(typeof raw.durationMs === "number" ? { durationMs: raw.durationMs } : {}),
         ...(diffAdded !== undefined ? { diffAdded } : {}),
         ...(diffRemoved !== undefined ? { diffRemoved } : {}),
+        ...(execution ? { execution } : {}),
         ...(askUser ? { askUser } : {})
       });
       return;
@@ -715,9 +743,40 @@ export function createDefaultPiRpcSessionBackend({
         const messageId = currentMessageId ?? lastAssistantMessageId ?? `msg_${Date.now()}`;
         const stopReason = String(msg.stopReason ?? "");
         const isAborted = stopReason === "aborted";
-        if (stopReason === "error" && msg.errorMessage) {
-          emit({ sessionId, type: "error", message: String(msg.errorMessage) });
+        if (review.isChecking()) {
+          const blocks = Array.isArray(msg.content) ? msg.content : [];
+          const thinking = review.redactCheckText(blocks
+            .filter(block => block?.type === "thinking" && typeof block.thinking === "string")
+            .map(block => block.thinking).join("\n\n"));
+          const text = review.redactCheckText(extractTextFromContent(msg.content));
+          if (thinking) emit({ sessionId, type: "thinking_delta", messageId, delta: thinking });
+          if (text) emit({ sessionId, type: "text_delta", messageId, delta: text });
         }
+        if (stopReason === "error") {
+          const message = review.redactCheckText(String(msg.errorMessage || "")) || "Model response failed";
+          emit({ sessionId, type: "error", message });
+        }
+        const rawUsage = msg.usage;
+        const inputTokens = Number(rawUsage?.input ?? rawUsage?.inputTokens ?? 0) || 0;
+        const outputTokens = Number(rawUsage?.output ?? rawUsage?.outputTokens ?? 0) || 0;
+        const cacheReadTokens = Number(rawUsage?.cacheRead ?? rawUsage?.cacheReadTokens ?? 0) || 0;
+        const cacheWriteTokens =
+          Number(rawUsage?.cacheWrite ?? rawUsage?.cacheWriteTokens ?? rawUsage?.cacheCreationTokens ?? 0) || 0;
+        const totalTokens =
+          Number(rawUsage?.totalTokens ?? rawUsage?.total ?? 0) ||
+          inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+        const rawCostTotal = Number(rawUsage?.cost?.total ?? rawUsage?.costUsd);
+        const usage =
+          totalTokens > 0
+            ? {
+                inputTokens,
+                outputTokens,
+                cacheReadTokens,
+                cacheWriteTokens,
+                totalTokens,
+                ...(Number.isFinite(rawCostTotal) && rawCostTotal > 0 ? { costUsd: rawCostTotal } : {})
+              }
+            : undefined;
         const planPending =
           permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error" && !isAborted;
         emit({
@@ -726,7 +785,8 @@ export function createDefaultPiRpcSessionBackend({
           messageId,
           ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
           ...(isAborted ? { aborted: true } : {}),
-          ...(planPending ? { planPending: true } : {})
+          ...(planPending ? { planPending: true } : {}),
+          ...(usage ? { usage } : {})
         });
         currentMessageId = null;
       }
@@ -743,6 +803,7 @@ export function createDefaultPiRpcSessionBackend({
       stallWatchdog?.endTurn();
       abortRequested = false;
       isRunning = false;
+      reviewToolIds.clear();
       activeTools.clear();
       toolMessageByCallId.clear();
       stagedStructuredApprovals.length = 0;
@@ -759,12 +820,14 @@ export function createDefaultPiRpcSessionBackend({
     }
   };
 
+  const MAX_RPC_STDOUT_LINE_BYTES = 16 * 1024 * 1024;
   const handleStdoutChunk = (chunk) => {
     stdoutBuffer += chunk;
-    let nl = stdoutBuffer.indexOf("\n");
+    let searchFrom = 0;
+    let nl = stdoutBuffer.indexOf("\n", searchFrom);
     while (nl !== -1) {
-      const line = stdoutBuffer.slice(0, nl).replace(/\r$/, "").trim();
-      stdoutBuffer = stdoutBuffer.slice(nl + 1);
+      const line = stdoutBuffer.slice(searchFrom, nl).replace(/\r$/, "").trim();
+      searchFrom = nl + 1;
       if (line) {
         const parsed = tryParseRpcJsonLine(line);
         if (parsed && parsed.type === "response" && parsed.id && pendingRequests.has(parsed.id)) {
@@ -775,7 +838,16 @@ export function createDefaultPiRpcSessionBackend({
           handleRpcEvent(parsed);
         }
       }
-      nl = stdoutBuffer.indexOf("\n");
+      nl = stdoutBuffer.indexOf("\n", searchFrom);
+    }
+    if (searchFrom > 0) {
+      stdoutBuffer = stdoutBuffer.slice(searchFrom);
+    }
+    if (stdoutBuffer.length > MAX_RPC_STDOUT_LINE_BYTES) {
+      console.warn(
+        `[hub-daemon] dropping oversized RPC stdout line (${stdoutBuffer.length} chars > ${MAX_RPC_STDOUT_LINE_BYTES})`
+      );
+      stdoutBuffer = "";
     }
   };
 
@@ -852,6 +924,8 @@ export function createDefaultPiRpcSessionBackend({
       });
       stdoutBuffer = "";
       stderrBuffer = "";
+      review.flush();
+      reviewToolIds.clear();
       activeTools.clear();
       toolMessageByCallId.clear();
       stagedStructuredApprovals.length = 0;
@@ -898,6 +972,7 @@ export function createDefaultPiRpcSessionBackend({
         clearPendingApprovals();
         child = null;
         if (isRunning) {
+          emit({ sessionId, type: "error", message: "Pi RPC process interrupted" });
           isRunning = false;
           emit({ sessionId, type: "status", isRunning: false });
         }
@@ -917,6 +992,7 @@ export function createDefaultPiRpcSessionBackend({
         toolMessageByCallId.clear();
         child = null;
         if (isRunning) {
+          emit({ sessionId, type: "error", message: "Pi RPC process interrupted" });
           isRunning = false;
           emit({ sessionId, type: "status", isRunning: false });
         }
@@ -935,6 +1011,10 @@ export function createDefaultPiRpcSessionBackend({
       } catch (err) {
         await api.stop().catch(() => null);
         throw err;
+      }
+
+      if (typeof readyState?.sessionFile === "string" && readyState.sessionFile.trim()) {
+        sessionFile = readyState.sessionFile.trim();
       }
 
       await syncInitialModelAndThinking({
@@ -1071,12 +1151,15 @@ export function createDefaultPiRpcSessionBackend({
       return thinkingLevel;
     },
     async compact(customInstructions) {
-      const resp = await sendRpc({
-        type: "compact",
-        ...(typeof customInstructions === "string" && customInstructions.trim()
-          ? { customInstructions: customInstructions.trim() }
-          : {})
-      });
+      const resp = await sendRpc(
+        {
+          type: "compact",
+          ...(typeof customInstructions === "string" && customInstructions.trim()
+            ? { customInstructions: customInstructions.trim() }
+            : {})
+        },
+        180_000
+      );
       if (!resp.success) throw new Error(resp.error || "compact failed");
       return resp.data;
     },
@@ -1098,6 +1181,9 @@ export function createDefaultPiRpcSessionBackend({
         permissionMode,
         pid: child?.pid ?? undefined
       };
+    },
+    getSessionFile() {
+      return sessionFile;
     },
     resolveApprovalDialog(approvalId, decision, responseValue) {
       let targetDialog = pendingApprovalDialogs.get(approvalId);

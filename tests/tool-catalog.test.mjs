@@ -6,6 +6,14 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createToolCatalog, defaultToolCatalog } from "../src/tool-catalog.mjs";
 
+test("browser diagnostics can be found by UI intent in both languages", () => {
+  for (const query of ["折叠区展开后界面排版", "css layout screenshot", "aria-expanded", "前端预览"]) {
+    const [top] = defaultToolCatalog.search(query, { limit: 1 });
+    assert.equal(top?.name, "browser_action", query);
+    assert.equal(top.namespace, "browser");
+  }
+});
+
 test("retrieves a small ranked candidate set instead of exposing the whole catalog", () => {
   const results = defaultToolCatalog.search("memory notes wiki", { limit: 2 });
   assert.ok(results.length >= 1);

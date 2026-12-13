@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DREAM_DEFAULTS, MEMORY_LIMITS } from "#protocol/memory-port";
+import { detectMemoryDrift } from "./drift.mjs";
 import { readMemoryIndex, scanMemoryFiles } from "./scanner.mjs";
 import { atomicWriteFile, ensureMemoryLayout, executeMemoryCommand } from "./store.mjs";
 import { listTranscriptSessions, readRecentTranscripts } from "./transcripts.mjs";
@@ -455,6 +456,7 @@ function repairBrokenLinksFromRemovedFiles(survivingFiles, removedFiles, dedupRe
 export async function runDreamCycle(
   memoryRoot,
   {
+    cwd = "",
     force = false,
     minIntervalHours = DREAM_DEFAULTS.MIN_INTERVAL_HOURS,
     minNewSessions = DREAM_DEFAULTS.MIN_NEW_SESSIONS,
@@ -587,17 +589,30 @@ export async function runDreamCycle(
     if (repairedBrokenLinks.length > 0) {
       finalFiles = scanMemoryFiles(resolvedRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs });
     }
+    // 消费代码漂移检测，将 missing / drifted 笔记标注到 Dream 报告与 MEMORY.md 索引描述中
+    const driftCheckedFiles = cwd ? detectMemoryDrift(finalFiles, cwd) : finalFiles;
+    const driftedNotes = [];
+    const indexedFiles = driftCheckedFiles.map((f) => {
+      if (f.drift && (f.drift.status === "missing" || f.drift.status === "drifted")) {
+        driftedNotes.push({ path: f.relPath, status: f.drift.status, warning: f.drift.warning });
+        const tag = `[${f.drift.status}]`;
+        const desc = String(f.description ?? "");
+        return desc.includes(tag) ? f : { ...f, description: `${tag} ${desc}`.trim() };
+      }
+      return f;
+    });
     const consolidate = {
       modelApplied,
       modelActions,
       dedupedCount: detResult.dedupedPaths.length,
       dedupedPaths: detResult.dedupedPaths,
       repairedBrokenLinks,
-      relativeDateWarnings: detResult.relativeDateWarnings
+      relativeDateWarnings: detResult.relativeDateWarnings,
+      driftedNotes
     };
     const nextIndexContent = buildMemoryIndexContent({
       existingIndexRaw: existingIndex.content,
-      files: finalFiles
+      files: indexedFiles
     });
     atomicWriteFile(path.join(resolvedRoot, "MEMORY.md"), nextIndexContent);
     const rebuiltIndex = readMemoryIndex(resolvedRoot);

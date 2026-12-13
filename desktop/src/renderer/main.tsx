@@ -18,8 +18,7 @@ if (typeof document !== "undefined" && typeof window !== "undefined") {
     root.classList.remove("dark", "light");
     root.classList.add(isDark ? "dark" : "light");
     root.dataset.brand = brand;
-    root.style.backgroundColor =
-      brand === "obsidian" ? "#1C202C" : brand === "atelier" ? "#F7F5EF" : "#F2F6F8";
+    root.style.backgroundColor = "var(--bg-canvas)";
   } catch {
     // ignore
   }

@@ -383,9 +383,11 @@ export async function diffShadowCheckpoint(params = {}, runtimeOpts = {}) {
   return await callShadowCheckpointRpc("checkpoint.diff", payload, runtime);
 }
 
-/**
- * 调用 `checkpoint.restore` 原子恢复工作区至目标快照（支持 `dryRun`）。
- */
+export function isShadowPreviewHash(value) {
+  return typeof value === "string" && /^shadow-v1:[a-f0-9]{64}$/.test(value);
+}
+
+/** 旧二进制会忽略未知字段。采用单独的执行方法，禁止降级为未校验的工作区恢复。 */
 export async function restoreShadowCheckpoint(params = {}, runtimeOpts = {}) {
   const { rpcInput, runtime } = splitInputAndRuntime(params, runtimeOpts);
   const cwd = validateAndNormalizeCwd(rpcInput.cwd);
@@ -400,5 +402,24 @@ export async function restoreShadowCheckpoint(params = {}, runtimeOpts = {}) {
   if (shadowDir !== undefined) payload.shadowDir = shadowDir;
   if (maxFileBytes !== undefined) payload.maxFileBytes = maxFileBytes;
 
-  return await callShadowCheckpointRpc("checkpoint.restore", payload, runtime);
+  let previewHash = rpcInput.previewHash;
+  if (previewHash !== undefined && !isShadowPreviewHash(previewHash)) {
+    throw new ShadowCheckpointError("INVALID_PARAMS", "Invalid shadow checkpoint previewHash");
+  }
+  if (dryRun || previewHash === undefined) {
+    const preview = await callShadowCheckpointRpc("checkpoint.restore", { ...payload, dryRun: true }, runtime);
+    if (!preview?.dryRun || !isShadowPreviewHash(preview.previewHash)) {
+      throw new ShadowCheckpointError("PREVIEW_UNSUPPORTED", "CHECKPOINT_PREVIEW_UNSUPPORTED");
+    }
+    if (dryRun) return preview;
+    previewHash = preview.previewHash;
+  }
+  try {
+    return await callShadowCheckpointRpc("checkpoint.restoreVerified", { ...payload, dryRun: false, previewHash }, runtime);
+  } catch (error) {
+    if (/unknown method.*checkpoint\.restoreVerified/i.test(String(error?.message ?? error))) {
+      throw new ShadowCheckpointError("PREVIEW_UNSUPPORTED", "CHECKPOINT_PREVIEW_UNSUPPORTED");
+    }
+    throw error;
+  }
 }

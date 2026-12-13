@@ -172,14 +172,18 @@ fn dispatch_request(
         )?)?),
         "checkpoint.list" => to_json(checkpoint_engine::checkpoint_list(decode_params(params)?)?),
         "checkpoint.diff" => to_json(checkpoint_engine::checkpoint_diff(decode_params(params)?)?),
-        "checkpoint.restore" => to_json(checkpoint_engine::checkpoint_restore(decode_params(
-            params,
-        )?)?),
+        "checkpoint.restore" | "checkpoint.restoreVerified" => to_json(
+            checkpoint_engine::checkpoint_restore(decode_params(params)?)?,
+        ),
         "pty.spawn" => to_json(pty.spawn(decode_params(params)?)?),
         "pty.write" => to_json(pty.write(decode_params(params)?)?),
         "pty.resize" => to_json(pty.resize(decode_params(params)?)?),
         "pty.kill" => to_json(pty.kill(decode_params(params)?)?),
         "sandbox.probe" => to_json(sandbox.probe(decode_params(params)?)),
+        #[cfg(windows)]
+        "sandbox.writeConditions" => to_json(windows_sandbox::write_conditions::probe(
+            decode_params(params)?,
+        )),
         "sandbox.exec" => to_json(sandbox.exec(decode_params(params)?)?),
         "sandbox.kill" => to_json(sandbox.kill(decode_params(params)?)?),
         other => Err(format!("Unknown method: {}", other)),
@@ -472,6 +476,46 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn sandbox_write_conditions_are_read_only_and_scoped_to_local_directories() {
+        let pty = test_pty();
+        let sbx = test_sandbox();
+        let root =
+            std::env::temp_dir().join(format!("equaxis-conditions-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let check = |path: &std::path::Path| {
+            dispatch_request(
+                "sandbox.writeConditions",
+                serde_json::json!({ "cwd": path }),
+                &pty,
+                &sbx,
+            )
+            .expect("write conditions probe")
+        };
+        assert_eq!(check(&root.join("missing")), "unknown");
+        assert_eq!(check(std::path::Path::new(".")), "unknown");
+        assert_eq!(
+            check(std::path::Path::new(r"\\example.invalid\test")),
+            "unknown"
+        );
+        let file = root.join("note.txt");
+        std::fs::write(&file, "preserve me").unwrap();
+        assert_eq!(check(&file), "unknown");
+        let before = std::fs::metadata(&root).unwrap().modified().unwrap();
+        let outcome = check(&root);
+        assert!(outcome == "ready" || outcome == "limited");
+        assert_eq!(check(&root), outcome);
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().modified().unwrap(),
+            before
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "preserve me");
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn unknown_method_and_bad_params_return_clean_errors() {
         let pty = test_pty();
         let sbx = test_sandbox();
@@ -497,6 +541,7 @@ mod tests {
             "checkpoint.list",
             "checkpoint.diff",
             "checkpoint.restore",
+            "checkpoint.restoreVerified",
         ] {
             let err = dispatch_request(method, serde_json::json!({}), &pty, &sbx).unwrap_err();
             assert!(
@@ -568,6 +613,33 @@ mod tests {
         )
         .expect("checkpoint.list ok");
         assert_eq!(listed["checkpoints"].as_array().map(|a| a.len()), Some(1));
+
+        std::fs::write(tmp.join("hello.txt"), "after\n").unwrap();
+        let dry = dispatch_request(
+            "checkpoint.restore",
+            serde_json::json!({ "cwd": cwd, "id": snap["id"], "dryRun": true }),
+            &pty,
+            &sbx,
+        )
+        .unwrap();
+        assert!(dry["previewHash"]
+            .as_str()
+            .unwrap()
+            .starts_with("shadow-v1:"));
+        let verified =
+            serde_json::json!({ "cwd": cwd, "id": snap["id"], "previewHash": dry["previewHash"] });
+        std::fs::write(tmp.join("personal.txt"), "mine").unwrap();
+        let error =
+            dispatch_request("checkpoint.restoreVerified", verified, &pty, &sbx).unwrap_err();
+        assert_eq!(error, "CHECKPOINT_PREVIEW_CHANGED");
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("personal.txt")).unwrap(),
+            "mine"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.join("hello.txt")).unwrap(),
+            "after\n"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

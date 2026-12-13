@@ -89,6 +89,7 @@ export async function checkpointRestoreOperation(
       cwd,
       id,
       ...(params?.dryRun !== undefined ? { dryRun: Boolean(params.dryRun) } : {}),
+      ...(params?.previewHash !== undefined ? { previewHash: params.previewHash } : {}),
       ...(params?.shadowDir !== undefined ? { shadowDir: params.shadowDir } : {}),
       ...(params?.maxFileBytes !== undefined ? { maxFileBytes: params.maxFileBytes } : {})
     },

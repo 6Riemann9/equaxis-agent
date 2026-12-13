@@ -12,6 +12,20 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(desktopRoot, "..");
 
+test("设置搜索结果必须指向实际面板中的元素", () => {
+  const root = path.join(desktopRoot, "src", "renderer", "components");
+  const modal = fs.readFileSync(path.join(root, "SettingsModal.tsx"), "utf8");
+  const index = [...modal.matchAll(/\{ id: "([^"]+)", tab: "[^"]+", titleKey:/g)].map(m => m[1]);
+  assert.ok(index.includes("code-queue") && index.includes("sandbox-write"));
+  assert.equal(new Set(index).size, index.length);
+  const dir = path.join(root, "settings");
+  const markup = fs.readdirSync(dir, { recursive: true })
+    .filter(file => file.endsWith(".tsx"))
+    .map(file => fs.readFileSync(path.join(dir, file), "utf8")).join("\n");
+  const targets = new Set([...markup.matchAll(/\sid="([^"]+)"/g)].map(match => match[1]));
+  assert.deepEqual(index.filter(id => !targets.has(id)), []);
+});
+
 const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
 fs.mkdirSync(cacheBaseDir, { recursive: true });
 const cacheDir = fs.mkdtempSync(path.join(cacheBaseDir, `equaxis-models-layout-${process.pid}-`));
@@ -58,6 +72,8 @@ async function loadUiModule() {
           contents: [
             'export { ModelProviderEditor } from "./src/renderer/components/settings/ModelProviderEditor.tsx";',
             'export { ModelsTab } from "./src/renderer/components/settings/ModelsTab.tsx";',
+            'export { ReviewRoutingEditor } from "./src/renderer/components/settings/ReviewRoutingEditor.tsx";',
+            'export { createTranslator } from "./src/renderer/lib/i18n.ts";',
             'export { SettingSection, SettingRow, SegmentedControl } from "./src/renderer/components/settings/SettingsPrimitives.tsx";'
           ].join("\n"),
           resolveDir: desktopRoot,
@@ -80,6 +96,29 @@ async function loadUiModule() {
   }
   return await compiledPromise;
 }
+
+test("optional routing requires an explicit choice and fixed roles cannot activate it", async () => {
+  const { ReviewRoutingEditor, createTranslator } = await loadUiModule();
+  for (const locale of ["zh","en"]) {
+    const t=createTranslator(locale);
+    const render=slot=>renderToStaticMarkup(React.createElement(ReviewRoutingEditor, {
+      title:t("sx.models.slot.critic.title"), slot:{slot:"critic",...slot}, groups:[],
+      t, pending:false, onSave:()=>assert.fail("Rendering must not apply a rule")
+    }));
+    const off=render({});
+    assert.ok(off.includes(t("sx.models.rule.off")));
+    assert.match(off, /disabled=""/);
+    const rule={enabled:true,metric:"lines",threshold:5,provider:"remote",model:"group/model-name"};
+    const active=render({reviewRule:rule});
+    assert.ok(active.includes("remote/group/model-name"));
+    assert.ok(active.includes(t("sx.models.rule.lines")));
+    assert.ok(active.includes(t("sx.models.rule.disable")));
+    const fixed=render({reviewRule:rule,configured:true});
+    assert.ok(fixed.includes(t("sx.models.rule.fixed")));
+    assert.ok(!fixed.includes(">"+t("sx.models.rule.enable")+"</button>"));
+    assert.ok(!fixed.includes("remote/group/model-name"));
+  }
+});
 
 test("ModelProviderEditor SSR 渲染极端长模型目录、长默认模型徽章、长 Header 与超长探测 URL", async () => {
   const { ModelProviderEditor } = await loadUiModule();
@@ -184,11 +223,9 @@ test("ModelProviderEditor SSR 渲染极端长模型目录、长默认模型徽�
   assert.ok(html.includes(longDefaultModel));
   assert.ok(html.includes('data-testid="models-test-connection-btn"'));
   assert.ok(html.includes('data-testid="models-save-provider-btn"'));
-  assert.ok(
-    html.includes(
-      'data-testid="catalog-model-row-tokenhub-deepexios/DeepSeek-V4.1-Flash-Long-Enterprise-Gateway-Alias-50"'
-    )
-  );
+  assert.equal((html.match(/data-testid="catalog-model-row-/g) ?? []).length, 12);
+  assert.ok(html.includes('data-testid="catalog-show-more"'));
+  assert.ok(!html.includes('data-testid="catalog-model-row-' + catalogModels[49].id + '"'));
   assert.ok(html.includes("X-Very-Long-Enterprise-Tenant-Routing-Header"));
   assert.ok(html.includes("gateway.internal.example.com"));
 
@@ -268,7 +305,7 @@ test("防横向撑爆与裁切布局守卫断言（ModelsTab / ModelProviderEdit
 
   // 1) ModelsTab 使用 minmax(0,1fr) 而不再使用撑破轨道的 grid-cols-[232px_1fr]
   assert.equal(modelsTabSrc.includes("grid-cols-[232px_1fr]"), false);
-  assert.match(modelsTabSrc, /md:grid-cols-\[208px_minmax\(0,1fr\)\]/);
+  assert.ok(modelsTabSrc.includes("@[600px]:grid-cols-[190px_minmax(0,1fr)]"));
   assert.ok(modelsTabSrc.includes('data-testid="models-provider-filter-input"'));
 
   // 2) ModelProviderEditor 具备容器查询、防撑宽 min-w-0、内部独立滚动与吸底按钮栏
@@ -284,7 +321,7 @@ test("防横向撑爆与裁切布局守卫断言（ModelsTab / ModelProviderEdit
 
   // 4) SettingsModal 右侧主滚动容器具备 min-w-0 并适当放宽最大宽度
   assert.match(modalSrc, /min-h-0\s+min-w-0\s+flex-1\s+overflow-y-auto/);
-  assert.ok(modalSrc.includes("max-w-[1120px]"));
+  assert.ok(modalSrc.includes("max-w-[1180px]"));
 });
 
 test("全设置页与 Swarm/Eval 同类防横向溢出与滚动复位守卫", async () => {
@@ -312,7 +349,8 @@ test("全设置页与 Swarm/Eval 同类防横向溢出与滚动复位守卫", as
   assert.ok(modalSrc.includes("rightPanelRef"));
   assert.match(modalSrc, /rightPanelRef\.current\?\.scrollTo\(\{\s*top:\s*0\s*\}\)/);
   assert.ok(modalSrc.includes("@container min-h-0 min-w-0 flex-1 overflow-y-auto"));
-  assert.ok(modalSrc.includes("w-48 shrink-0"));
+  assert.ok(modalSrc.includes("w-[172px] shrink-0"));
+  assert.ok(modalSrc.includes("md:w-[208px] lg:w-[228px] xl:w-[248px]"));
 
   // 2) SettingsPrimitives SSR 真实渲染验证换行、最大宽度限制及分段控件横向溢出保护
   const ui = await loadUiModule();
@@ -335,7 +373,9 @@ test("全设置页与 Swarm/Eval 同类防横向溢出与滚动复位守卫", as
     )
   );
   assert.ok(primitivesHtml.includes("break-words"));
-  assert.ok(primitivesHtml.includes("sm:max-w-[68%]"));
+  assert.ok(primitivesHtml.includes("flex flex-wrap items-center justify-between"));
+  assert.ok(primitivesHtml.includes("flex-[1_1_192px]"));
+  assert.ok(primitivesHtml.includes("@[600px]:max-w-[68%]"));
   assert.ok(primitivesHtml.includes("max-w-full overflow-x-auto"));
   assert.ok(primitivesHtml.includes("shrink-0"));
   assert.ok(primitivesHtml.includes("whitespace-nowrap"));

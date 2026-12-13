@@ -1,21 +1,28 @@
+import { ModelReplyCheck } from "./ModelReplyCheck";
+import { isLocalModelProvider } from "@shared/network-profile";
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
+  ChevronDown,
+  ChevronRight,
   Cpu,
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Star,
   X
 } from "lucide-react";
 import type {
+  DynamicReviewRule,
   ModelConnectionTestResult,
   ModelEntryConfig,
   ModelProviderSummary,
   ModelsConfigSnapshot,
   ModelSlotId
 } from "@shared/protocol";
+import { modelDisplayName } from "../../lib/model-identity";
 import { getDesktopClient } from "../../lib/client";
 import { useT, type I18nKey, type TranslatorFn } from "../../lib/i18n";
 import { pickRecommendedDefaultModel } from "../../lib/provider-icons";
@@ -24,7 +31,14 @@ import { ProviderIcon } from "../ProviderIcon";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { ModelProviderEditor, providerToDraft, type ProviderDraft } from "./ModelProviderEditor";
 import { SettingRow, SettingSection } from "./SettingsPrimitives";
-import { NEW_PROVIDER_PRESETS, type ProviderPreset } from "./model-presets";
+import { ReviewRoutingEditor } from "./ReviewRoutingEditor";
+import {
+  NEW_PROVIDER_PRESETS,
+  resolveSlotScenePreset,
+  SLOT_SCENE_PRESETS,
+  type ProviderPreset,
+  type SlotScenePresetId
+} from "./model-presets";
 
 const ModelEvalWorkbench = React.lazy(() =>
   import("../models/ModelEvalWorkbench").then((m) => ({ default: m.ModelEvalWorkbench }))
@@ -35,8 +49,14 @@ const SLOT_LABEL_KEYS: Record<ModelSlotId, { titleKey: I18nKey; descKey: I18nKey
   dream: { titleKey: "sx.models.slot.dream.title", descKey: "sx.models.slot.dream.desc" },
   advisor: { titleKey: "sx.models.slot.advisor.title", descKey: "sx.models.slot.advisor.desc" },
   planner: { titleKey: "sx.models.slot.planner.title", descKey: "sx.models.slot.planner.desc" },
-  worker: { titleKey: "sx.models.slot.worker.title", descKey: "sx.models.slot.worker.desc" }
+  worker: { titleKey: "sx.models.slot.worker.title", descKey: "sx.models.slot.worker.desc" },
+  critic: { titleKey: "sx.models.slot.critic.title", descKey: "sx.models.slot.critic.desc" },
+  challenge: { titleKey: "sx.models.slot.challenge.title", descKey: "sx.models.slot.challenge.desc" }
 };
+
+function personalReviewSlot(slot: ModelSlotId): boolean {
+  return slot === "critic" || slot === "challenge";
+}
 
 function getSlotTitle(slot: ModelSlotId, t: TranslatorFn): string {
   const entry = SLOT_LABEL_KEYS[slot];
@@ -59,9 +79,21 @@ export const ModelsTab: React.FC = () => {
   const api = getDesktopClient();
 
   const [snapshot, setSnapshot] = useState<ModelsConfigSnapshot | null>(null);
+  const [editScope, setEditScope] = useState<{ cwd: string; target: "project" | "user" } | null>(null);
+  const projectOverrides = snapshot?.mainSource === "project" || snapshot?.mainSource === "magpie";
+  const mainScope = cwd && editScope?.cwd === cwd ? editScope.target : cwd && projectOverrides ? "project" : "user";
   const [subTab, setSubTab] = useState<"config" | "eval">("config");
   const [loading, setLoading] = useState(false);
-  const [selectedId, setSelectedId] = useState<string>("deepseek");
+  const [applyingPresetId, setApplyingPresetId] = useState<SlotScenePresetId | null>(null);
+  const [advancedSlotsExpanded, setAdvancedSlotsExpanded] = useState<boolean | null>(null);
+  const [previewId, setPreviewId] = useState<SlotScenePresetId | null>(null);
+  const activeModel = useDesktopStore((state) => state.activeModel);
+  const providerAnchor = useRef<HTMLDivElement>(null);
+  const selectProviderPanel = () => {
+    setSubTab("config");
+    requestAnimationFrame(() => providerAnchor.current?.scrollIntoView({ block: "start" }));
+  };
+  const [selectedId, setSelectedId] = useState<string>("");
   const [draft, setDraft] = useState<ProviderDraft | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [presetMenuOpen, setPresetMenuOpen] = useState(false);
@@ -121,6 +153,7 @@ export const ModelsTab: React.FC = () => {
             ? preferredProviderId
             : null) ??
           (res.providers.some((p) => p.id === currentSelectedId) ? currentSelectedId : null) ??
+          res.slots.find(slot => slot.slot === "main" && res.providers.some(p => p.id === slot.provider))?.provider ??
           res.providers[0]?.id ??
           "";
         if (targetId) {
@@ -146,6 +179,7 @@ export const ModelsTab: React.FC = () => {
   );
 
   useEffect(() => {
+    setPreviewId(null);
     void loadSnapshot();
   }, [loadSnapshot]);
 
@@ -158,6 +192,19 @@ export const ModelsTab: React.FC = () => {
     () => snapshot?.slots.find((s) => s.slot === "main") ?? null,
     [snapshot]
   );
+
+  const activeRoute = snapshot?.availableModels.find(m =>
+    m.provider === activeModel?.provider && m.id === activeModel.id);
+  const canVerify = settings.system.networkProfile !== "offline" ||
+    Boolean(activeRoute?.baseUrl && isLocalModelProvider(activeRoute));
+  const separateUser = mainScope === "user" && projectOverrides;
+  const inherits = mainScope === "project" && snapshot?.mainSource !== "project";
+  const personal = separateUser ? snapshot?.personalMain : undefined;
+  const editableMain = mainSlot && (separateUser || inherits) ? {
+    ...mainSlot, configured: Boolean(personal), provider: personal?.provider ?? null,
+    model: personal?.model ?? null, resolved: personal ? personal.provider + "/" + personal.model : null,
+    error: null
+  } : mainSlot;
 
   const providerMap = useMemo(
     () => new Map((snapshot?.providers ?? []).map((p) => [p.id, p])),
@@ -198,7 +245,8 @@ export const ModelsTab: React.FC = () => {
       const list = groups.get(m.provider) ?? [];
       list.push({
         value: `${m.provider}/${m.id}`,
-        label: m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id
+        label: m.provider === "magpie" && m.id.startsWith("auto/") ? modelDisplayName(m)
+          : m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id
       });
       groups.set(m.provider, list);
     }
@@ -266,29 +314,46 @@ export const ModelsTab: React.FC = () => {
     await handleSlotChange("main", `${draft.id}/${recommended}`);
   };
 
-  const handleSlotChange = async (slotId: ModelSlotId, combinedValue: string) => {
-    if (savingSlotId || (!cwd && slotId !== "main")) return;
+  const handleSlotChange = async (slotId: ModelSlotId, combinedValue: string, reviewRule?: DynamicReviewRule | null) => {
+    if (savingSlotId || applyingPresetId || (!cwd && slotId !== "main" && !personalReviewSlot(slotId))) return;
+    setPreviewId(null);
+    const scope = slotId === "main" ? mainScope : personalReviewSlot(slotId) ? "user" : "project";
     setSavingSlotId(slotId);
     setErrorMsg(null);
     try {
       let next: ModelsConfigSnapshot;
-      if (!combinedValue) {
-        next = await api.modelsSlotUpdate({ cwd: cwd || "", slotId, clear: true });
+      if (reviewRule !== undefined) {
+        next = await api.modelsSlotUpdate({ cwd: cwd || "", slotId, scope: "user", reviewRule });
+      } else if (!combinedValue) {
+        next = await api.modelsSlotUpdate({ cwd: cwd || "", slotId, scope, clear: true });
       } else {
         const slashIdx = combinedValue.indexOf("/");
         const provider = combinedValue.slice(0, slashIdx);
         const model = combinedValue.slice(slashIdx + 1);
-        next = await api.modelsSlotUpdate({ cwd: cwd || "", slotId, provider, model });
+        next = await api.modelsSlotUpdate({ cwd: cwd || "", slotId, scope, provider, model });
       }
       setSnapshot(next);
       await refreshModels();
       if (slotId === "main") {
+        if (scope === "user" && (next.mainSource === "project" || next.mainSource === "magpie")) {
+          showToast(t("sx.models.personalSaved"));
+          return;
+        }
         const updatedMainSlot = next.slots.find((s) => s.slot === "main");
+        if (combinedValue && updatedMainSlot?.resolved !== combinedValue) {
+          setErrorMsg(t("sx.models.notSwitched"));
+          return;
+        }
         if (updatedMainSlot?.configured && updatedMainSlot.provider && updatedMainSlot.model) {
           await syncProjectDefaultModel(
             { provider: updatedMainSlot.provider, id: updatedMainSlot.model },
             { applyToActive: true }
           );
+          const selected = useDesktopStore.getState().activeModel;
+          if (selected?.provider !== updatedMainSlot.provider || selected.id !== updatedMainSlot.model) {
+            setErrorMsg(t("sx.models.notSwitched"));
+            return;
+          }
         } else {
           await syncProjectDefaultModel(null, { applyToActive: false });
         }
@@ -302,6 +367,64 @@ export const ModelsTab: React.FC = () => {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setSavingSlotId(null);
+    }
+  };
+
+  const handleApplySlotPreset = async (presetId: SlotScenePresetId) => {
+    if (!snapshot || applyingPresetId || savingSlotId) return;
+    setPreviewId(null);
+    const currentMainSlot = snapshot.slots.find((s) => s.slot === "main");
+    const currentMain =
+      currentMainSlot?.provider && currentMainSlot?.model
+        ? `${currentMainSlot.provider}/${currentMainSlot.model}`
+        : undefined;
+    const resolved = resolveSlotScenePreset(presetId, snapshot.availableModels ?? [], {
+      hasWorkspace: Boolean(cwd),
+      currentMain
+    });
+    if (resolved.assignments.length === 0) {
+      setErrorMsg(t(resolved.reasonKey ?? "sx.models.presetNoModel"));
+      return;
+    }
+    setApplyingPresetId(presetId);
+    setErrorMsg(null);
+    try {
+      const latest = await api.modelsSlotUpdate(cwd
+        ? { cwd, slotId: "main", scope: "project", preset: resolved.assignments }
+        : { cwd: "", ...resolved.assignments[0] });
+      if (resolved.assignments.some(item => !latest.slots.some(slot =>
+        slot.slot === item.slotId && slot.provider === item.provider && slot.model === item.model
+      ))) throw new Error(t("sx.models.notSwitched"));
+      setSnapshot(latest);
+      setEditScope(null);
+      await refreshModels();
+      const updatedMain = latest.slots.find((s) => s.slot === "main");
+      if (updatedMain?.configured && updatedMain.provider && updatedMain.model) {
+        await syncProjectDefaultModel(
+          { provider: updatedMain.provider, id: updatedMain.model },
+          { applyToActive: true }
+        );
+        const selected = useDesktopStore.getState().activeModel;
+        if (selected?.provider !== updatedMain.provider || selected.id !== updatedMain.model) {
+          setErrorMsg(t("sx.models.notSwitched"));
+          return;
+        }
+      }
+      if (resolved.assignments.length > 1) {
+        setAdvancedSlotsExpanded(true);
+      }
+      const meta = SLOT_SCENE_PRESETS.find((p) => p.id === presetId);
+      showToast(
+        t("sx.models.toastPresetApplied", {
+          preset: meta ? t(meta.titleKey) : presetId,
+          count: resolved.assignments.length
+        })
+      );
+    } catch (err) {
+      await loadSnapshot();
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setApplyingPresetId(null);
     }
   };
 
@@ -482,8 +605,17 @@ export const ModelsTab: React.FC = () => {
       ? `${settings.code.fallbackProvider}/${settings.code.fallbackModel}`
       : "";
 
+  const preview = previewId && snapshot ? resolveSlotScenePreset(previewId, snapshot.availableModels, {
+    hasWorkspace: Boolean(cwd), currentMain: mainSlot?.resolved ?? undefined
+  }) : null;
+  const source = snapshot?.mainSource === "project" ? t("sx.models.project")
+    : snapshot?.mainSource === "magpie" ? "Magpie" : t("sx.models.user");
+  const configuredCount = snapshot?.providers.filter(p => p.configured).length ?? 0;
+  const showAssignments = configuredCount > 0 || snapshot?.slots.some(slot => slot.configured || slot.reviewRule);
+  const pending = Boolean(savingSlotId || applyingPresetId || savingProvider || loading);
   return (
-    <div className="space-y-6">
+    <div id="model-slots" className="scroll-mt-20 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
       <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-1 text-[12px]">
         <button
           type="button"
@@ -511,6 +643,11 @@ export const ModelsTab: React.FC = () => {
         </button>
       </div>
 
+        <button type="button" onClick={selectProviderPanel} data-testid="jump-providers"
+          className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-soft)]">
+          {t("sx.models.toProviders")} <ChevronRight className="h-3.5 w-3.5" />
+        </button>
+      </div>
       {subTab === "eval" ? (
         <Suspense
           fallback={
@@ -538,8 +675,35 @@ export const ModelsTab: React.FC = () => {
         </div>
       )}
 
-      {/* 1. 模型槽位与备用模型 */}
-      <SettingSection
+      <div className="grid grid-cols-1 gap-3 rounded-xl border border-[var(--border-subtle)] bg-gradient-to-r from-[var(--accent-soft)]/55 to-[var(--bg-surface)] p-4 @lg:grid-cols-2">
+        {[
+          [t("sx.models.active"), activeModel ? activeModel.provider + "/" + activeModel.id : null],
+          [source, mainSlot?.resolved]
+        ].map(([label, value]) => (
+          <div key={label} className="min-w-0">
+            <div className="mb-1 text-[11px] font-medium text-[var(--text-secondary)]">{label}</div>
+            <div className="truncate font-mono text-xs font-semibold text-[var(--text-primary)]" title={value ?? undefined}>
+              {value || t("sx.models.noMain")}
+            </div>
+          </div>
+        ))}
+        {activeRoute && !canVerify && (
+          <div data-testid="model-reply-offline" role="status" className="col-span-full border-t border-[var(--border-subtle)] pt-2 text-xs text-[var(--text-secondary)]">
+            {t("sx.live.probeOffline")}
+          </div>
+        )}
+        {activeModel && activeRoute && canVerify && (
+          <ModelReplyCheck key={JSON.stringify([cwd, activeModel.provider, activeModel.id])}
+            cwd={cwd || ""} provider={activeModel.provider} model={activeModel.id} />
+        )}
+        {!configuredCount && !loading && (
+          <button type="button" onClick={selectProviderPanel} className="col-span-full text-left text-xs text-[var(--accent-primary)]">
+            {t("sx.models.presetNoModel")} →
+          </button>
+        )}
+      </div>
+      {/* Credentials come first when there are no models to assign. */}
+      {showAssignments && <SettingSection
         title={t("sx.models.slotsTitle")}
         description={t("sx.models.slotsDesc")}
         action={
@@ -562,15 +726,75 @@ export const ModelsTab: React.FC = () => {
           </div>
         }
       >
-        {(snapshot?.slots ?? []).map((slot) => {
+        {/* 一键多槽位场景预设栏 */}
+        <div
+          data-testid="model-slot-presets-bar"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-canvas)]/35 px-4 py-2.5"
+        >
+          <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+            <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <span>{t("sx.models.scenePresetsLabel")}</span>
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {SLOT_SCENE_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                data-testid={`model-slot-preset-${preset.id}`}
+                title={t(preset.descKey)}
+                aria-pressed={previewId === preset.id}
+                disabled={pending}
+                onClick={() => { setErrorMsg(null); setPreviewId(previewId === preset.id ? null : preset.id); }}
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)]/50 hover:bg-[var(--accent-soft)]/40 hover:text-[var(--text-primary)] disabled:opacity-50"
+              >
+                {t(preset.titleKey)}
+              </button>
+            ))}
+          </div>
+        </div>
+        {preview && previewId && (
+          <div className="space-y-2 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)]/30 p-4 text-xs" data-testid="preset-preview" aria-live="polite">
+            {preview.assignments.length ? (
+              <>
+                <p className="text-[var(--text-secondary)]">{t(SLOT_SCENE_PRESETS.find(p => p.id === previewId)!.descKey)}</p>
+                {preview.assignments.map(a => (
+                  <div key={a.slotId} className="flex items-center justify-between gap-3">
+                    <span className="shrink-0">{getSlotTitle(a.slotId, t)}</span>
+                    <code className="truncate" title={a.provider + "/" + a.model}>{a.provider}/{a.model}</code>
+                  </div>
+                ))}
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                  <span className="mr-auto text-[var(--text-muted)]">{cwd ? t("sx.models.scopeHelp") : t("sx.models.user")}</span>
+                  <button type="button" onClick={() => setPreviewId(null)} className="rounded-md px-3 py-1.5 hover:bg-[var(--bg-hover)]">{t("sx.models.back")}</button>
+                  <button type="button" disabled={pending} data-testid="confirm-model-preset" onClick={() => void handleApplySlotPreset(previewId)}
+                    className="rounded-md bg-[var(--accent-primary)] px-3 py-1.5 font-semibold text-[var(--bg-canvas)]">{t("sx.models.apply")}</button>
+                </div>
+              </>
+            ) : <button type="button" onClick={selectProviderPanel} className="text-left text-[var(--accent-primary)]">{t(preview.reasonKey ?? "sx.models.presetNoModel")} →</button>}
+          </div>
+        )}
+        {(() => {
+          const allSlots = snapshot?.slots ?? [];
+          const hasConfiguredSecondary = allSlots.some((s) => s.slot !== "main" && (s.configured || s.reviewRule?.enabled));
+          const showAdvancedSlots =
+            advancedSlotsExpanded !== null ? advancedSlotsExpanded : hasConfiguredSecondary;
+          const visibleSlots = allSlots.filter((s) => s.slot === "main" || showAdvancedSlots);
+          const hasSecondarySlots = allSlots.some((s) => s.slot !== "main");
+          return (
+            <>
+              {visibleSlots.map((effectiveSlot) => {
+          const isMain = effectiveSlot.slot === "main";
+          const needsProject = !cwd && !isMain && !personalReviewSlot(effectiveSlot.slot);
+          const slot = isMain && editableMain ? editableMain : effectiveSlot;
+          const dynamic = slot.reviewRule?.enabled && !slot.configured;
           const currentVal = slot.provider && slot.model ? `${slot.provider}/${slot.model}` : "";
           const slotProv = slot.provider ? providerMap.get(slot.provider) : undefined;
           const hasMissingOption =
             currentVal &&
             !(snapshot?.availableModels ?? []).some((m) => `${m.provider}/${m.id}` === currentVal);
           return (
+            <React.Fragment key={slot.slot}>
             <div
-              key={slot.slot}
               data-testid={`model-slot-row-${slot.slot}`}
               className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
             >
@@ -591,7 +815,21 @@ export const ModelsTab: React.FC = () => {
                     <span className="text-[13px] font-medium text-[var(--text-primary)]">
                       {getSlotTitle(slot.slot, t)}
                     </span>
-                    {slot.error ? (
+                    {isMain && cwd && (
+                      <div role="group" aria-label={t("sx.models.writeScope")} className="inline-flex gap-0.5 rounded-md bg-[var(--bg-chrome)] p-0.5">
+                        {(["project", "user"] as const).map(target => (
+                          <button key={target} type="button" data-testid={"model-scope-" + target}
+                            aria-pressed={mainScope === target} disabled={pending}
+                            onClick={() => setEditScope({ cwd, target })}
+                            className={"rounded px-2 py-1 text-[11px] transition-colors " + (mainScope === target
+                              ? "bg-[var(--bg-elevated)] font-medium text-[var(--accent-primary)]"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]")}>
+                            {target === "project" ? t("sx.models.project") : t("sx.models.user")}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {isMain && cwd && !slot.error ? null : slot.error ? (
                       <span className="rounded-md bg-[var(--status-danger-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">
                         {t("sx.models.invalidSlot")}
                       </span>
@@ -606,6 +844,7 @@ export const ModelsTab: React.FC = () => {
                       <span className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
                         {slot.slot === "main"
                           ? t("sx.models.unsetMain")
+                          : dynamic ? t("sx.models.rule.title")
                           : t("sx.models.followsSession")}
                       </span>
                     )}
@@ -613,8 +852,11 @@ export const ModelsTab: React.FC = () => {
                   <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
                     {slot.error
                       ? slot.error
-                      : !cwd && slot.slot !== "main"
+                      : needsProject
                         ? t("sx.models.projectSlotNeedsWorkspace")
+                        : isMain && separateUser ? t("sx.models.maskedUser")
+                        : isMain && cwd ? (mainScope === "project" ? t("sx.models.editProject") : t("sx.models.editUser"))
+                        : dynamic ? t("sx.models.rule.active")
                         : getSlotDesc(slot.slot, t)}
                   </p>
                 </div>
@@ -623,7 +865,7 @@ export const ModelsTab: React.FC = () => {
               <div className="flex min-w-0 max-w-full shrink-0 items-center gap-1.5">
                 <EquaxisSelect
                   ariaLabel={getSlotTitle(slot.slot, t)}
-                  disabled={savingSlotId === slot.slot || (!cwd && slot.slot !== "main")}
+                  disabled={pending || needsProject}
                   value={currentVal}
                   onChange={(val) => void handleSlotChange(slot.slot, val)}
                   searchable
@@ -634,8 +876,10 @@ export const ModelsTab: React.FC = () => {
                     {
                       value: "",
                       label:
-                        slot.slot === "main"
+                        isMain && mainScope === "project" ? t("sx.models.inherit")
+                        : slot.slot === "main"
                           ? t("sx.models.selectDefaultPlaceholder")
+                          : dynamic ? t("sx.models.rule.conditional")
                           : t("sx.models.followSessionAuto")
                     },
                     ...(hasMissingOption ? [{ value: currentVal, label: currentVal }] : [])
@@ -650,7 +894,7 @@ export const ModelsTab: React.FC = () => {
                     type="button"
                     aria-label={t("a11y.clearSlot")}
                     title={t("a11y.clearSlot")}
-                    disabled={savingSlotId === slot.slot}
+                    disabled={pending}
                     onClick={() => void handleSlotChange(slot.slot, "")}
                     className="flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
                   >
@@ -659,8 +903,42 @@ export const ModelsTab: React.FC = () => {
                 )}
               </div>
             </div>
+            {personalReviewSlot(slot.slot) && (
+              <ReviewRoutingEditor
+                key={JSON.stringify([slot.resolved,slot.reviewRule])}
+                slot={slot} title={getSlotTitle(slot.slot,t)} t={t} pending={pending}
+                groups={availableOptionsByProvider.map(([label, options]) => ({ label, options }))}
+                onSave={rule => void handleSlotChange(slot.slot, "", rule)}
+              />
+            )}
+            </React.Fragment>
           );
         })}
+              {hasSecondarySlots && (
+                <div className="border-t border-[var(--border-subtle)]/60 px-4 py-2">
+                  <button
+                    type="button"
+                    data-testid="model-slots-advanced-toggle"
+                    aria-expanded={showAdvancedSlots}
+                    onClick={() => setAdvancedSlotsExpanded(!showAdvancedSlots)}
+                    className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-muted)] transition-colors hover:text-[var(--text-primary)]"
+                  >
+                    {showAdvancedSlots ? (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span>
+                      {showAdvancedSlots
+                        ? t("sx.models.advancedSlotsToggleHide")
+                        : t("sx.models.advancedSlotsToggleShow")}
+                    </span>
+                  </button>
+                </div>
+              )}
+            </>
+          );
+        })()}
 
         <SettingRow
           icon={
@@ -680,7 +958,7 @@ export const ModelsTab: React.FC = () => {
           description={t("sx.models.fallbackAdvisoryDesc")}
           control={
             <EquaxisSelect
-              ariaLabel="Fallback model"
+              ariaLabel={t("sx.models.fallbackTargetTitle")}
               value={fallbackCombined}
               onChange={(val) => void handleFallbackModelChange(val)}
               searchable
@@ -700,9 +978,12 @@ export const ModelsTab: React.FC = () => {
             />
           }
         />
-      </SettingSection>
+      </SettingSection>}
 
-      {/* 2. 服务商、API Key 与自定义模型管理 */}
+      <div ref={providerAnchor} id="model-providers" className="flex scroll-mt-20 items-center justify-between text-xs text-[var(--text-muted)]">
+        {t("sx.models.connectedCount", { count: configuredCount })}
+        {showAssignments && <button type="button" className="text-[var(--accent-primary)]" onClick={() => providerAnchor.current?.parentElement?.scrollIntoView({block:"start"})}>↑ {t("sx.models.toSlots")}</button>}
+      </div>
       <SettingSection
         title={t("sx.models.providersTitle")}
         description={t("sx.models.providersDesc")}
@@ -752,9 +1033,9 @@ export const ModelsTab: React.FC = () => {
           </div>
         }
       >
-        <div className="grid grid-cols-1 divide-y divide-[var(--border-subtle)] md:grid-cols-[208px_minmax(0,1fr)] md:divide-x md:divide-y-0">
+        <div className="grid grid-cols-1 divide-y divide-[var(--border-subtle)] @[600px]:grid-cols-[190px_minmax(0,1fr)] @[600px]:divide-x @[600px]:divide-y-0">
           {/* 左侧服务商筛选与列表 */}
-          <div className="flex min-w-0 flex-col md:h-[560px]">
+          <div className="flex min-w-0 flex-col max-h-[200px] @[600px]:max-h-none @[600px]:h-[560px]">
             <div className="border-b border-[var(--border-subtle)]/70 p-2">
               <div className="relative flex items-center">
                 <Search className="pointer-events-none absolute left-2 h-3 w-3 text-[var(--text-muted)]" />
@@ -788,7 +1069,7 @@ export const ModelsTab: React.FC = () => {
                 filteredProviders.map((prov) => {
                   const active = selectedId === prov.id && !draft?.isNewCustom;
                   const isDefaultProvider = Boolean(
-                    mainSlot?.configured && mainSlot.provider === prov.id
+                    editableMain?.configured && editableMain.provider === prov.id
                   );
                   return (
                     <button
@@ -857,7 +1138,8 @@ export const ModelsTab: React.FC = () => {
             draft={draft}
             locale={locale}
             selectedProvider={selectedProvider}
-            mainSlot={mainSlot}
+            mainSlot={editableMain}
+            mainScope={mainScope}
             providerAvailableModels={providerAvailableModels}
             filteredAvailableModels={filteredAvailableModels}
             customModelIdSet={customModelIdSet}

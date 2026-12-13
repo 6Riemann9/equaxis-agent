@@ -1,3 +1,5 @@
+import { readSchedules } from "../scheduled-tasks-store.mjs";
+import { startScheduleLoop } from "./schedule-loop.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -64,6 +66,9 @@ const KNOWN_ROUTES = new Set([
   "/approvals/resolve",
   "/approvals/rules",
   "/approvals/rules/revoke",
+  "/schedules",
+  "/warm-pool/status",
+  "/warm-pool/prewarm",
   ...ALL_SWARM_ROUTES
 ]);
 
@@ -218,6 +223,7 @@ export async function startHubControlPlane(
     activeClients: runtimeState.activeClients,
     detachedSessions: runtimeState.detachedSessions,
     managedSessions: sessions.listManagedSessions(),
+    warmPool: sessions.getWarmPoolStatus(),
     latestCursor: eventBuffer.getLatestCursor(),
     version: runtimeState.version,
     supportedPermissionModes: [...VALID_PERMISSION_MODES]
@@ -322,10 +328,12 @@ export async function startHubControlPlane(
     };
   };
 
+  let stopSchedules;
   const shutdown = async ({ exitProcess = false } = {}) => {
     if (stopPromise) return stopPromise;
     stopPromise = (async () => {
       stopping = true;
+      await stopSchedules?.();
       await swarmRoutes.dispose();
       await sessions.stopAllManagedSessions();
       runtimeState.status = "stopped";
@@ -571,6 +579,20 @@ export async function startHubControlPlane(
         return;
       }
 
+      if (pathname === "/schedules") {
+        if (method !== "GET") return sendJsonResponse(res,405,{ok:false,error:"Method Not Allowed"});
+        return sendJsonResponse(res,200,{ok:true,tasks:readSchedules().tasks.map(({prompt,...task})=>task)});
+      }
+
+      if (pathname === "/warm-pool/status") {
+        if (method !== "GET") {
+          sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
+          return;
+        }
+        sendJsonResponse(res, 200, { ok: true, warmPool: sessions.getWarmPoolStatus() });
+        return;
+      }
+
       if (pathname === "/sessions/subscribers") {
         if (method !== "GET") {
           sendJsonResponse(res, 405, { ok: false, error: "Method Not Allowed" });
@@ -716,6 +738,12 @@ export async function startHubControlPlane(
         return;
       }
 
+      if (pathname === "/warm-pool/prewarm") {
+        const warmed = await sessions.prewarmSession(body);
+        sendJsonResponse(res, 200, { ok: true, warmed, warmPool: sessions.getWarmPoolStatus() });
+        return;
+      }
+
       if (pathname === "/stop") {
         const exitOnStop = Boolean(launchToken || handleSignals);
         res.once("finish", () => {
@@ -742,6 +770,7 @@ export async function startHubControlPlane(
         ok: false,
         ...(errCode ? { code: errCode } : {}),
         error: safeHubHttpErrorMessage(code, errCode, error, token),
+        ...(error?.code === "EOWNERSHIPCONFLICT" ? { conflicts: scrubValueSecrets(error.conflicts, token) } : {}),
         ...(error?.diagnostic && typeof error.diagnostic === "object"
           ? { diagnostic: scrubValueSecrets(error.diagnostic, token) }
           : {}),
@@ -811,6 +840,7 @@ export async function startHubControlPlane(
     token
   );
 
+  if (handleSignals || launchToken) stopSchedules = startScheduleLoop();
   if (handleSignals) {
     process.on("SIGINT", onSignal);
     process.on("SIGTERM", onSignal);

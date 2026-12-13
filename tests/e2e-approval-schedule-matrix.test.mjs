@@ -115,15 +115,17 @@ test("并发审批竞态解决、队列状态清理与 L1 审计溯源 E2E", asy
   }
   assert.equal(pending.length, 3);
   assert.deepEqual(
-    pending.map((item) => item.requestId).sort(),
+    pending.map((item) => item.toolCallId).sort(),
     ["tc-race-1", "tc-race-2", "tc-race-3"]
   );
+  const requestId = (toolCallId) => pending.find(item => item.toolCallId === toolCallId).requestId;
+  assert.equal(new Set(pending.map(item => item.requestId)).size, 3);
 
   // 乱序并发回写决策（2 拒绝、3 批准、1 批准）
   await Promise.all([
-    Promise.resolve().then(() => writeApprovalDecision(projectRoot, traceDir, "tc-race-2", "deny")),
-    new Promise((r) => setTimeout(r, 15)).then(() => writeApprovalDecision(projectRoot, traceDir, "tc-race-3", "approve")),
-    new Promise((r) => setTimeout(r, 30)).then(() => writeApprovalDecision(projectRoot, traceDir, "tc-race-1", "approve"))
+    Promise.resolve().then(() => writeApprovalDecision(projectRoot, traceDir, requestId("tc-race-2"), "deny")),
+    new Promise((r) => setTimeout(r, 15)).then(() => writeApprovalDecision(projectRoot, traceDir, requestId("tc-race-3"), "approve")),
+    new Promise((r) => setTimeout(r, 30)).then(() => writeApprovalDecision(projectRoot, traceDir, requestId("tc-race-1"), "approve"))
   ]);
 
   const outcomes = await waitersPromise;
@@ -137,7 +139,7 @@ test("并发审批竞态解决、队列状态清理与 L1 审计溯源 E2E", asy
 
   const history = listApprovalHistory(projectRoot, traceDir);
   assert.equal(history.length, 3);
-  assert.equal(history.find((h) => h.requestId === "tc-race-2")?.decision, "deny");
+  assert.equal(history.find((h) => h.requestId === requestId("tc-race-2"))?.decision, "deny");
 
   // 2. cleanupApprovals 应精准删除已裁决和过期请求，同时保留仍有效且未裁决的请求
   writeApprovalRequest(projectRoot, traceDir, {

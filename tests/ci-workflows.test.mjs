@@ -259,6 +259,7 @@ function parseWorkflowYaml(text, fileName) {
       if (!kv) continue;
       const [, key, rest] = kv;
       if (key === "name") currentJob.name = cleanScalar(rest);
+      else if (key === "environment") currentJob.environment = cleanScalar(rest);
       else if (key === "if") currentJob.if = cleanScalar(rest);
       else if (key === "runs-on") currentJob.runsOn = cleanScalar(rest);
       else if (key === "timeout-minutes") currentJob.timeoutMinutes = Number(rest);
@@ -771,6 +772,25 @@ test("pr.yml configures concurrency cancellation and 5-minute timeout", () => {
   assert.equal(pr.jobs["semantic-title"]?.timeoutMinutes, 5);
 });
 
+test("tag signing and every publisher require the protected release environment", () => {
+  const { jobs } = loadAllWorkflows()["release.yml"];
+  const tagBuild = "startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')";
+  assert.equal(jobs["build-desktop"].environment,
+    "${{ (" + tagBuild + ") && 'release' || 'release-rehearsal' }}");
+  for (const id of ["publish-release", "publish-npm", "publish-docker-hub"]) {
+    assert.equal(jobs[id].environment, "release", id);
+    assert.ok(jobs[id].if.includes(tagBuild), id);
+  }
+  for (const id of ["verify-and-pack", "build-native"]) {
+    assert.equal(jobs[id].environment, undefined, id);
+  }
+  for (const job of Object.values(jobs)) {
+    for (const step of job.steps.filter(s => s.uses?.startsWith("actions/checkout@"))) {
+      assert.equal(step.with.ref, "${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}", job.id);
+    }
+  }
+});
+
 test("release.yml enforces multi-arch matrix, conditional signing, update metadata, and signing gates", () => {
   const { "release.yml": release } = loadAllWorkflows();
   const {
@@ -942,7 +962,7 @@ test("release.yml enforces multi-arch matrix, conditional signing, update metada
   assert.ok(publishRuns.includes("verifyChangelogForTag"), "publish-release must validate CHANGELOG.md via verifyChangelogForTag");
   assert.ok(publishRuns.includes("--prerelease"), "publish-release must pass --prerelease for prerelease tags");
   assert.ok(
-    (publishNpm.if ?? "").includes("!contains(github.ref_name, '-')") &&
+    (publishNpm.if ?? "").includes("!contains(inputs.tag || github.ref_name, '-')") &&
       (publishNpm.if ?? "").includes("startsWith(inputs.tag, 'v')"),
     "publish-npm must support both tag push and dispatch inputs.tag while skipping prerelease tags containing '-'"
   );

@@ -85,7 +85,7 @@ function prepareCorpus(files) {
 
   for (const file of files) {
     const title = buildTermFreqMap(tokenizeText(`${file.name} ${file.relPath}`));
-    const meta = buildTermFreqMap(tokenizeText(`${file.description} ${file.tags.join(" ")} ${file.type}`));
+    const meta = buildTermFreqMap(tokenizeText(`${file.description} ${file.tags.join(" ")} ${file.type} ${file.rationale??""} ${(file.relatedFiles??[]).join(" ")}`));
     const body = buildTermFreqMap(tokenizeText(file.body));
 
     sumTitleLen += title.length;
@@ -152,8 +152,12 @@ function toSearchItem(file, score) {
     updatedAt: file.updatedAt,
     createdAt: file.updatedAt,
     age: file.age,
-    stale: file.age.stale,
-    warning: file.age.warning
+    ...(file.drift ? {drift:file.drift} : {}),
+    ...(file.rationale ? {rationale:file.rationale} : {}),
+    ...(file.relatedFiles ? {relatedFiles:file.relatedFiles} : {}),
+    ...(file.anchorCommit ? {anchorCommit:file.anchorCommit} : {}),
+    stale: file.drift?.stale ?? file.age.stale,
+    warning: file.drift?.warning ?? file.age.warning
   };
 }
 

@@ -25,14 +25,20 @@ const EXPECTED_DOMAINS = [
   "projects",
   "browser",
   "tasks",
-  "swarm"
+  "swarm",
+  "pa"
 ];
 
 const ELECTRON_LOCAL_CHANNELS = [
+  "equaxis:mascotGesture",
+  "equaxis:mascotRemark",
+  "equaxis:resetMascotPosition",
   "equaxis:windowAction",
   "equaxis:windowOpenSession",
   "equaxis:windowSetScope",
   "equaxis:windowList",
+  "equaxis:quickEntryStatus",
+  "equaxis:quickEntryDetect",
   "equaxis:openExternal",
   "equaxis:openPath",
   "equaxis:systemFlashAttention",
@@ -41,17 +47,23 @@ const ELECTRON_LOCAL_CHANNELS = [
 ];
 
 const NON_RPC_API_MEMBERS = [
+  "mascotGesture",
+  "mascotRemark",
+  "resetMascotPosition",
   "isElectron",
   "platform",
   "onPtyData",
   "onPtyExit",
   "onAgentEvent",
   "onPreviewEvent",
+  "onPaEvent",
   "onAppAction",
   "onDeepLink",
   "windowOpenSession",
   "windowSetScope",
   "windowList",
+  "quickEntryStatus",
+  "quickEntryDetect",
   "windowAction",
   "getZoomFactor",
   "setZoomFactor",
@@ -337,6 +349,8 @@ test("main/index.ts registerIpcHandlers 注册通道与 DESKTOP_RPC_METHODS 1:1 
     assert.deepEqual(result, { handledMethod: method, params: sampleParams });
   }
   assert.equal(invocations.length, DESKTOP_RPC_METHODS.length);
+  assert.deepEqual(await registeredHandlers.get("equaxis:quickEntryStatus")(trustedEvent), { state: "unsupported" });
+  assert.equal(await registeredHandlers.get("equaxis:quickEntryDetect")(trustedEvent), null);
 
   // M13-5: 伪造跨源 / 预览源 / MCP 沙箱 / 空 senderFrame / 子帧调用 equaxis:fsWrite 必须被拒绝
   const fsWriteHandler = registeredHandlers.get("equaxis:fsWrite");
@@ -348,6 +362,9 @@ test("main/index.ts registerIpcHandlers 注册通道与 DESKTOP_RPC_METHODS 1:1 
     { senderFrame: { url: "equaxis-sandbox://doc/1" } }
   ]) {
     await assert.rejects(() => fsWriteHandler(badEvent, { path: "evil.txt", content: "x" }), /Untrusted IPC sender blocked/);
+    for (const name of ["equaxis:quickEntryStatus", "equaxis:quickEntryDetect"]) {
+      await assert.rejects(() => registeredHandlers.get(name)(badEvent), /Untrusted IPC sender blocked/);
+    }
   }
 
   // 无活跃托管窗口时 Fail-Closed 拦截
@@ -445,6 +462,16 @@ test("preload/index.ts CJS 打包产物与 DESKTOP_RPC_METHODS 一致且兼容 E
   unsub();
   assert.equal(listenerMap.get("equaxis:event:pty.data")?.size, 0);
 
+  const receivedPaEvents = [];
+  const unsubPa = exposedApi.onPaEvent((ev) => receivedPaEvents.push(ev));
+  assert.equal(listenerMap.get("equaxis:event:pa.event")?.size, 1);
+  for (const fn of listenerMap.get("equaxis:event:pa.event")) {
+    fn({}, { type: "state_changed" });
+  }
+  assert.deepEqual(receivedPaEvents, [{ type: "state_changed" }]);
+  unsubPa();
+  assert.equal(listenerMap.get("equaxis:event:pa.event")?.size, 0);
+
   assert.equal(exposedApi.getPathForFile({ mockPath: "  /tmp/demo.txt  " }), "/tmp/demo.txt");
   assert.equal(exposedApi.getPathForFile({ mockPath: "   " }), null);
 
@@ -522,13 +549,18 @@ test("renderer/lib/client.ts HTTP Bridge 与 DESKTOP_RPC_METHODS 一致且保留
   assert.equal(rpcRequests[0].token, "test-bridge-token");
 
   const OPTIONAL_ELECTRON_ONLY_MEMBERS = new Set([
+    "mascotGesture",
+    "mascotRemark",
+    "resetMascotPosition",
     "windowAction",
     "getZoomFactor",
     "setZoomFactor",
     "onDeepLink",
     "windowOpenSession",
     "windowSetScope",
-    "windowList"
+    "windowList",
+    "quickEntryStatus",
+    "quickEntryDetect"
   ]);
   for (const member of NON_RPC_API_MEMBERS) {
     if (OPTIONAL_ELECTRON_ONLY_MEMBERS.has(member)) continue;

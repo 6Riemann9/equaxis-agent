@@ -158,8 +158,8 @@ export class PiRpcAdapter implements AgentBackend {
   private readonly defaultDedupWindowMs?: number;
   private readonly autoRetryOnTtftStallDefault: boolean;
 
-  private activeTtftTimeoutMs = 30_000;
-  private activeStreamIdleTimeoutMs = 90_000;
+  private activeTtftTimeoutMs = 90_000;
+  private activeStreamIdleTimeoutMs = 180_000;
   private readonly stallWatchdog = new StreamStallWatchdog(
     () => ({
       ttftMs: this.activeTtftTimeoutMs,
@@ -384,7 +384,14 @@ export class PiRpcAdapter implements AgentBackend {
     } else if (evType === "message_update") {
       const delta = raw?.assistantMessageEvent?.delta;
       const aeType = raw?.assistantMessageEvent?.type;
-      if ((aeType === "text_delta" || aeType === "thinking_delta") && typeof delta === "string" && delta.length > 0) {
+      if (
+        aeType === "text_start" ||
+        aeType === "thinking_start" ||
+        aeType === "toolcall_start" ||
+        aeType === "toolcall_delta" ||
+        aeType === "toolcall_end" ||
+        ((aeType === "text_delta" || aeType === "thinking_delta") && typeof delta === "string" && delta.length > 0)
+      ) {
         this.stallWatchdog.noteProgress();
       }
     } else if (evType === "tool_execution_start") {
@@ -475,12 +482,12 @@ export class PiRpcAdapter implements AgentBackend {
     this.activeTtftTimeoutMs = resolveNonNegativeTimeoutMs(
       startExtra.ttftTimeoutMs ?? this.defaultTtftTimeoutMs,
       "EQUAXIS_LLM_TTFT_TIMEOUT_MS",
-      30_000
+      90_000
     );
     this.activeStreamIdleTimeoutMs = resolveNonNegativeTimeoutMs(
       startExtra.streamIdleTimeoutMs ?? this.defaultStreamIdleTimeoutMs,
       "EQUAXIS_STREAM_IDLE_TIMEOUT_MS",
-      90_000
+      180_000
     );
 
     const [{ RpcClient }] = await Promise.all([
@@ -715,8 +722,8 @@ export class PiRpcAdapter implements AgentBackend {
         }
         this.streamState.interruptingForSteer = false;
         const rawAbortMsg = abortErr instanceof Error ? abortErr.message : String(abortErr);
-        this.resetTransientRunState(true);
         this.emit({ sessionId: this.sessionId, type: "error", message: rawAbortMsg });
+        this.resetTransientRunState(true);
         throw abortErr;
       } finally {
         this.streamState.interruptingForSteer = false;
@@ -828,11 +835,10 @@ export class PiRpcAdapter implements AgentBackend {
       this.stallWatchdog.endTurn();
       const raw = err instanceof Error ? err.message : String(err);
       const alreadyBusy = /already processing|specify streamingBehavior/i.test(raw);
-      if (!alreadyBusy) {
-        this.resetTransientRunState(true);
-      }
       const formatted = isCredentialErrorText(raw) ? formatCredentialHint(raw) : raw;
       this.emit({ sessionId: this.sessionId, type: "error", message: formatted });
+      // Idle listeners may advance an outgoing queue, so report failure first.
+      if (!alreadyBusy) this.resetTransientRunState(true);
       throw new Error(formatted);
     }
   }

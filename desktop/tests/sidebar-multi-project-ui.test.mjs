@@ -205,7 +205,7 @@ test("SessionSidebar 多项目树同时渲染老项目、0 会话新项目 my-te
   // 中文文案与顶部主按钮
   assert.ok(html.includes('data-testid="sidebar-new-session-btn"'), "应包含新建会话主按钮 testid");
   assert.ok(html.includes('data-testid="sidebar-new-project-btn"'), "应包含新建/打开项目按钮 testid");
-  for (const zhText of ["新建会话", "设置", "对话", "代码", "定时任务", "自定义"]) {
+  for (const zhText of ["新建会话", "设置", "对话", "代码", "任务中心", "自定义"]) {
     assert.ok(html.includes(zhText), `侧边栏应渲染简体中文文案「${zhText}」`);
   }
 
@@ -233,6 +233,37 @@ test("SessionSidebar 多项目树同时渲染老项目、0 会话新项目 my-te
   for (const key of ["proj-equaxis", "proj-my-text"]) {
     assert.ok(html.includes(`data-testid="project-new-session-btn-${key}"`), `项目 ${key} 应渲染 + 按钮`);
     assert.ok(html.includes(`data-testid="project-more-btn-${key}"`), `项目 ${key} 应渲染 ⋯ 按钮`);
+  }
+});
+
+test("移除项目后 46 条项目历史和 52 条其他历史不会混入真正的临时会话", async () => {
+  const { useDesktopStore, SessionSidebar } = await loadCompiledModules();
+  const prev = useDesktopStore.getState();
+  const cwd = "D:/work/demo";
+  const sessions = [
+    ...Array.from({ length: 46 }, (_, i) => makeSession({ id: `removed-${i}`, cwd })),
+    ...Array.from({ length: 52 }, (_, i) => makeSession({ id: `older-${i}`, cwd: "D:/old" })),
+    makeSession({ id: "scratch", cwd: "C:/Users/demo/.equaxis/scratch-sessions/only" })
+  ];
+  try {
+    useDesktopStore.setState({
+      locale: "zh", topMode: "code", sidebarView: "sessions", sessionGroupBy: "project",
+      sessionFilter: "active", registeredProjects: [], activeSessionId: "removed-0",
+      cwd, sessions, sessionMeta: { "removed-1": { pinned: true } }
+    });
+    const html = renderToStaticMarkup(React.createElement(SessionSidebar));
+    assert.equal((html.match(/data-testid="session-row-/g) ?? []).length, 1);
+    assert.ok(html.includes('data-testid="session-row-scratch"'));
+    assert.ok(html.includes("临时会话"));
+    assert.doesNotMatch(html, /其他会话|session-row-(?:removed|older)-|展开其余/);
+    assert.equal(useDesktopStore.getState().sessions.length, 99);
+
+    useDesktopStore.setState({ sessions: sessions.slice(0, -1) });
+    const empty = renderToStaticMarkup(React.createElement(SessionSidebar));
+    assert.ok(empty.includes('data-testid="sidebar-open-history"'));
+    assert.doesNotMatch(empty, /session-group-__unassigned__|data-testid="session-row-/);
+  } finally {
+    useDesktopStore.setState(prev, true);
   }
 });
 

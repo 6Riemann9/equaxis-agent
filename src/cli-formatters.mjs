@@ -26,9 +26,12 @@ export function formatPrettyDoctorReport(report, { caps = detectTerminalCapabili
   const s = createTerminalStyle(caps);
   const g = s.glyphs;
   const checks = Array.isArray(report?.checks) ? report.checks : [];
-  const passed = checks.filter((c) => Boolean(c.ok ?? c.status)).length;
+  const warnings = checks.filter((c) => c.warning && (c.ok ?? c.status)).length;
+  const passed = checks.filter((c) => !c.warning && Boolean(c.ok ?? c.status)).length;
   const failed = checks.filter((c) => !(c.ok ?? c.status));
-  const summaryBadge = renderStatusPill(report?.ok ? "ready" : "fail", report?.ok ? "READY" : "NOT READY", caps);
+  const summaryBadge = !report?.ok ? renderStatusPill("fail", "NOT READY", caps)
+    : warnings ? renderStatusPill("warn", "READY WITH WARNINGS (" + warnings + ")", caps)
+    : renderStatusPill("ready", "READY", caps);
 
   const lines = [
     "",
@@ -51,7 +54,7 @@ export function formatPrettyDoctorReport(report, { caps = detectTerminalCapabili
     lines.push(`  ${s.muted(category.toUpperCase())}`);
     for (const check of items) {
       const ok = Boolean(check.ok ?? check.status);
-      const icon = ok ? s.success(g.ok) : s.error(g.error);
+      const icon = !ok ? s.error(g.error) : check.warning ? s.warning(g.warn) : s.success(g.ok);
       const name = ok ? s.text(padDisplay(check.name ?? check.id, 22)) : s.error(padDisplay(check.name ?? check.id, 22));
       const detail = ok ? s.muted(check.detail ?? "") : s.text(check.detail ?? "");
       lines.push(`    ${icon} ${name} ${detail}`);
@@ -154,12 +157,15 @@ export function formatPrettyModelList(
   ];
 
   for (const slot of slots) {
-    const modelText = slot.resolved ?? s.dim("-");
+    const rule = !slot.configured && slot.reviewRule?.enabled ? slot.reviewRule : null;
+    const modelText = slot.resolved ?? (rule ? rule.provider + "/" + rule.model : s.dim("-"));
     let statusBadge;
-    if (!slot.configured) {
-      statusBadge = s.muted("session default");
-    } else if (slot.error) {
+    if (slot.error) {
       statusBadge = `${s.error(g.error)} ${s.error(slot.error)}`;
+    } else if (rule) {
+      statusBadge = s.accent(`dynamic · ${rule.metric} >= ${rule.threshold}`);
+    } else if (!slot.configured) {
+      statusBadge = s.muted("session default");
     } else if (slot.unverified) {
       statusBadge = `${s.warning(g.warn)} unverified id (remote/custom)`;
     } else {
@@ -169,7 +175,8 @@ export function formatPrettyModelList(
         : `${s.warning(g.warn)} key not found`;
     }
     lines.push(`  ${s.accent(padDisplay(slot.slot, 10))} ${padDisplay(modelText, 40)} ${statusBadge}`);
-    const fallbackText = slot.fallback === "none" ? "primary session model" : `falls back to ${slot.fallback}`;
+    const fallbackText = rule ? "otherwise follows the active session" :
+      slot.fallback === "none" ? "primary session model" : `falls back to ${slot.fallback}`;
     lines.push(`  ${" ".repeat(10)} ${s.dim(`${slot.label} ${g.dot} ${fallbackText}`)}`);
   }
 

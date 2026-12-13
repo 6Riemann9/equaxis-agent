@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, CornerUpLeft, ListOrdered, Pencil, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, CornerUpLeft, ListOrdered, Pause, Pencil, Play, Trash2, X } from "lucide-react";
 import { useT, type Locale, type TranslatorFn } from "../../lib/i18n";
-import type { QueuedPromptItem } from "../../lib/prompt-queue";
+import type { QueuedPromptItem, QueueHold } from "../../lib/prompt-queue";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 
 function resolveQueueLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {
@@ -15,6 +15,15 @@ export interface ComposerQueueDockProps extends Partial<{ isZh: boolean }> {
   sessionId: string | null;
   items: QueuedPromptItem[];
   isRunning: boolean;
+  hold?: QueueHold;
+  recovery?: "saved" | "saving" | "skipped" | "saveFailed";
+  targetCwd?: string;
+  onRebind?: () => Promise<boolean>;
+  onDiscard?: () => void;
+  isAborting?: boolean;
+  approvalPending?: boolean;
+  onHold?: (hold: QueueHold | null) => void;
+  onMove?: (itemId: string, direction: -1 | 1) => void;
   locale?: Locale;
   onSteer: (itemId: string) => void;
   onUpdate: (itemId: string, text: string) => void;
@@ -35,6 +44,15 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
   sessionId,
   items,
   isRunning,
+  hold,
+  recovery,
+  targetCwd,
+  onRebind,
+  onDiscard,
+  isAborting,
+  approvalPending,
+  onHold,
+  onMove,
   isZh,
   locale,
   onSteer,
@@ -44,6 +62,8 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
   const t = useT(resolveQueueLocale(locale, isZh));
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const [binding, setBinding] = useState(false);
+  const [bindError, setBindError] = useState(false);
   const editInputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
@@ -62,6 +82,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
   if (!sessionId || items.length === 0) return null;
 
   const beginEdit = (item: QueuedPromptItem) => {
+    if (!hold) onHold?.("editing");
     setEditingId(item.id);
     setEditDraft(item.text);
   };
@@ -85,19 +106,55 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
   return (
     <div
       data-testid="composer-queue-dock"
-      className="mb-2 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/92 shadow-xs"
+      className="@container mb-2 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/92 shadow-xs"
     >
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-elevated)]/45 px-3 py-1.5 text-[11px]">
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-elevated)]/45 px-3 py-1.5 text-[11px]">
         <div className="flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
           <ListOrdered className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
           <span>{t("queue.title", { count: items.length })}</span>
         </div>
-        <span className="truncate text-[10.5px] text-[var(--text-muted)]">
-          {isRunning ? t("queue.hintRunning") : t("queue.hintPaused")}
-        </span>
+        <div role="status" className="order-last basis-full text-[var(--text-secondary)] @[520px]:order-none @[520px]:flex-1 @[520px]:basis-auto">
+          <span data-testid="queue-state" data-hold={hold ?? ""}>
+            {hold ? t(`queue.hold.${hold}`) : approvalPending ? t("queue.hintApproval") : isRunning ? t("queue.hintRunning") : t("queue.hintReady")}
+          </span>
+          {recovery && <span data-testid="queue-recovery-status" className={recovery === "saved" || recovery === "saving" ? "text-[var(--text-muted)]" : "text-[var(--status-danger)]"}>
+            {" · "}{t(`queue.${recovery}`)}
+          </span>}
+        </div>
+        {hold === "moved" && (
+          <div className="order-last flex basis-full flex-wrap items-center gap-2">
+            <span className="min-w-0 flex-1 truncate" title={targetCwd}>{targetCwd}</span>
+            <button type="button" data-testid="queue-rebind" disabled={binding || !targetCwd || !onRebind || !!editingId || isAborting || approvalPending}
+              className="min-h-7 rounded-md bg-[var(--accent-soft)] px-2 text-[var(--accent-primary)] disabled:opacity-50"
+              onClick={async () => {
+                if (!onRebind) return;
+                setBindError(false);
+                setBinding(true);
+                try { setBindError(!await onRebind()); }
+                catch { setBindError(true); }
+                finally { setBinding(false); }
+              }}>{t("queue.rebind")}</button>
+            <button type="button" data-testid="queue-discard" disabled={binding || !onDiscard}
+              className="min-h-7 rounded-md px-2 text-[var(--status-danger)] hover:bg-[var(--bg-hover)]"
+              onClick={onDiscard}>{t("queue.discardAll")}</button>
+            {bindError && <span role="alert" className="basis-full text-[var(--status-danger)]">{t("queue.rebindFailed")}</span>}
+          </div>
+        )}
+        {hold !== "moved" && onHold && (
+          <button
+            type="button"
+            data-testid="queue-toggle-pause"
+            disabled={Boolean(editingId || isAborting)}
+            onClick={() => onHold(hold ? null : "manual")}
+            className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20 disabled:opacity-50"
+          >
+            {hold ? <Play size={13} /> : <Pause size={13} />}
+            {t(hold ? "queue.resume" : "queue.pause")}
+          </button>
+        )}
       </div>
 
-      <ul className="divide-y divide-[var(--border-subtle)]/60">
+      <ul className="max-h-[min(32vh,240px)] divide-y divide-[var(--border-subtle)]/60 overflow-y-auto overscroll-contain">
         {items.map((item, idx) => {
           const isEditing = editingId === item.id;
           const extras = summarizeItemExtras(item, t);
@@ -109,15 +166,16 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
             <li
               key={item.id}
               data-testid={`composer-queue-item-${item.id}`}
-              className="flex items-start gap-2.5 px-3 py-2 text-[12px]"
+              className="flex flex-wrap items-start gap-x-2 gap-y-1 px-3 py-2 text-[12px]"
             >
               <span className="mt-0.5 inline-flex h-4.5 min-w-5 shrink-0 items-center justify-center rounded-md bg-[var(--bg-hover)] px-1 font-mono text-[10.5px] text-[var(--text-secondary)]">
                 #{idx + 1}
               </span>
 
               {isEditing ? (
-                <div className="flex min-w-0 flex-1 flex-col gap-1.5 sm:flex-row sm:items-end">
+                <div className="flex min-w-0 flex-1 flex-col gap-1.5 @[430px]:flex-row @[430px]:items-end">
                   <textarea
+                    aria-label={t("queue.editTitle")}
                     ref={editInputRef}
                     data-testid={`queue-edit-input-${item.id}`}
                     rows={2}
@@ -169,13 +227,28 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                       </span>
                     )}
                   </div>
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-1 @[430px]:w-auto">
+                    {onMove && items.length > 1 && ([-1, 1] as const).map(direction => {
+                      const up = direction === -1;
+                      const label = t(up ? "queue.moveUp" : "queue.moveDown", { index: idx + 1 });
+                      return (
+                        <button key={direction} type="button" aria-label={label} title={label}
+                          data-testid={`queue-move-${up ? "up" : "down"}-${item.id}`}
+                          disabled={Boolean(editingId) || (up ? idx === 0 : idx === items.length - 1)}
+                          className="inline-flex size-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-30"
+                          onClick={() => onMove(item.id, direction)}
+                        >
+                          {up ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                        </button>
+                      );
+                    })}
                     <button
                       type="button"
                       data-testid={`queue-edit-btn-${item.id}`}
+                      disabled={Boolean(editingId)}
                       onClick={() => beginEdit(item)}
                       title={t("queue.editTitle")}
-                      className="inline-flex h-6.5 items-center gap-1 rounded-md border border-[var(--border-subtle)]/80 bg-[var(--bg-elevated)]/70 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                      className="inline-flex h-7 items-center gap-1 rounded-md disabled:opacity-45 border border-[var(--border-subtle)]/80 bg-[var(--bg-elevated)]/70 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       <Pencil className="h-3 w-3" />
                       <span>{t("queue.edit")}</span>
@@ -185,7 +258,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                       data-testid={`queue-cancel-btn-${item.id}`}
                       onClick={() => onRemove(item.id)}
                       title={t("queue.cancelTitle")}
-                      className="inline-flex h-6.5 items-center gap-1 rounded-md border border-[var(--border-subtle)]/80 bg-[var(--bg-elevated)]/70 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
+                      className="inline-flex h-7 items-center gap-1 rounded-md disabled:opacity-45 border border-[var(--border-subtle)]/80 bg-[var(--bg-elevated)]/70 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                     >
                       <Trash2 className="h-3 w-3" />
                       <span>{t("queue.cancel")}</span>
@@ -193,9 +266,10 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                     <button
                       type="button"
                       data-testid={`queue-steer-btn-${item.id}`}
+                      disabled={Boolean(editingId || isAborting || approvalPending || hold === "moved")}
                       onClick={() => onSteer(item.id)}
                       title={isRunning ? t("queue.steerTitle") : t("queue.sendTitle")}
-                      className="inline-flex h-6.5 items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
+                      className="inline-flex h-7 items-center gap-1 rounded-md disabled:opacity-45 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"
                     >
                       <CornerUpLeft className="h-3 w-3" />
                       <span>{isRunning ? t("queue.steer") : t("queue.send")}</span>

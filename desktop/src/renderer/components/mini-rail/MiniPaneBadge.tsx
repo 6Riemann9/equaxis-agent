@@ -1,6 +1,6 @@
 import React from "react";
 import { StickyNote, Users } from "lucide-react";
-import { useT, type Locale } from "../../lib/i18n";
+import { createTranslator, useT, type Locale } from "../../lib/i18n";
 import { pickPreviewDevScripts, splitPathDisplay, type MiniPaneId } from "../../lib/mini-pane-layout";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
 import {
@@ -11,41 +11,42 @@ import {
   NerdTerminalIcon
 } from "../NerdIcons";
 
-export function getMiniPaneMeta(pane: MiniPaneId): { title: string; icon: React.ReactNode } {
+export function getMiniPaneMeta(pane: MiniPaneId, locale: Locale): { title: string; icon: React.ReactNode } {
+  const t = createTranslator(locale);
   switch (pane) {
     case "diff":
       return {
-        title: "Changes",
+        title: t("vm.pane.diff"),
         icon: <NerdGitDiffIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "files":
       return {
-        title: "Files",
+        title: t("vm.pane.files"),
         icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "terminal":
       return {
-        title: "Terminal",
+        title: t("vm.pane.terminal"),
         icon: <NerdTerminalIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "preview":
       return {
-        title: "Preview",
+        title: t("vm.pane.preview"),
         icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "sidechat":
       return {
-        title: "Side chat",
+        title: t("vm.pane.sidechat"),
         icon: <StickyNote className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "inspector":
       return {
-        title: "Context",
+        title: t("vm.pane.inspector"),
         icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "swarm":
       return {
-        title: "Swarm",
+        title: t("vm.pane.swarm"),
         icon: <Users className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
   }

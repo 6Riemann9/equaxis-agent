@@ -20,6 +20,8 @@ mod stdio;
 mod token;
 #[cfg(windows)]
 mod wfp;
+#[cfg(windows)]
+pub(crate) mod write_conditions;
 
 #[cfg(windows)]
 mod imp {

@@ -1,0 +1,312 @@
+import { stripVTControlCharacters } from "node:util";
+import { stripEquaxisControlBlocks } from "./pi-event-utils.mjs";
+import { parseShellAst } from "./shell-ast/parser.mjs";
+
+// Only project the current request. Branches, resumed sessions and parallel tool calls
+// are reconstructed from Pi's messages, without a second mutable history.
+const SHELL = new Set(["bash", "powershell"]);
+const LOOKUP = new Set(["read", "grep", "find", "ls"]);
+const CHANGE = new Set(["write", "edit", "multi_edit", "apply_patch", "ast_rename", "checkpoint_undo"]);
+const HISTORY = /\bgit\s+(?:log|show|tag|branch|blame|reflog|fsck|rev-list|count-objects|merge-base)\b/;
+const HISTORY_REQUEST = /\b(?:bisect|blame|commit history|search history|git (?:log|show|reflog|rev-list|fsck|branch))\b|提交历史|追溯|二分查找|查.{0,5}历史/i;
+const SEARCH = /^(?:cat|sed|rg|grep|ls|head|tail|find|awk|wc|git (?:status|diff|grep)|Get-Content|Select-String)\s|^(?:ls|pwd)$/i;
+const PROBE = /(?:^|&&|;|\|\|)\s*(?:python[\d.]*|node|ruby|perl)\s+(?:-(?:c|e|$|\s)|<<)/i;
+const WRITE = /\b(?:apply_patch|patch|tee|Set-Content|Add-Content|Out-File)\b|(?:^|\s)sed\s+-\w*i\b|\.(?:write_text|write_bytes|writeFileSync|writeFile)\s*\(|\bopen\([^\n]{0,300}?,\s*['"][wax]|\bcat\s*>{1,2}\s*[^&]/i;
+const TEST = /^(?:pytest|py\.test|(?:\S*\/)?(?:runtests\.py|pytest(?:\.exe)?)|(?:\.\/)?bin\/test|unittest|vitest|jest|tsc(?:\s+.*--noEmit)?|(?:python[\d.]*\s+-m\s+)(?:pytest|unittest)|(?:npm|pnpm|yarn|bun)\s+(?:(?:--filter|--prefix|-C)\s+\S+\s+)*(?:run\s+)?(?:test|typecheck|check)|(?:go|cargo|dotnet)\s+(?:nextest\s+run|test|check|clippy)|node\s+--test|mvn\s+test|(?:\.\/)?gradlew?\s+test)\b/i;
+const FAIL = /(?:\b[1-9]\d*\s+(?:failed|failures?|errors?|exceptions?)\b|\b(?:failures|errors)=[1-9]|^[#ℹ] (?:fail|cancelled) [1-9]|^(?:FAIL(?:ED)?|ERROR)(?:\b|:)|^AssertionError\b|^--- FAIL:|^test\s+\S+\s+\.\.\.\s+FAILED\b|^✖\s|\berror\s+TS\d{4}:|\berror\[E\d+\]:|^Command exited with code [1-9])/im;
+const PASS = /\b[1-9]\d*\s+passed\b|^(?:OK(?:\s|\(|$)|PASS\s|ok\s+\S|test result: ok\. [1-9])/im;
+const GO_NO_TESTS_RE = /(?:\[no tests to run\]|testing:\s*warning:\s*no tests to run)/i;
+const TYPECHECK_OR_LINT_RE = /^(?:tsc\b|cargo\s+(?:check|clippy)\b|(?:npm|pnpm|yarn|bun)\s+(?:(?:--filter|--prefix|-C)\s+\S+\s+)*(?:run\s+)?(?:typecheck|check)\b)/i;
+const DIAGNOSTIC = /Traceback \(most recent|AssertionError|Command exited with code [1-9]|^\s*(?:TypeError|SyntaxError|ValueError|panic|error):/im;
+const REVIEW = "equaxis-repair-review";
+const KEEP_RECENT = 6;
+const BATCH_CHARS = 64000;
+
+// Only a leading skill invocation opts this user turn in. Never infer this
+// from code, a reference in conversation, or a previous turn.
+const BLIND_PREFIX = /^\/skill:test-catalog\s+(?:双盲(?:评测|模式)?|double-blind)(?=\s|$)\s*/i;
+
+export function isDoubleBlindRequest(prompt) {
+  return BLIND_PREFIX.test(stripEquaxisControlBlocks(prompt));
+}
+
+export function blindTaskText(prompt) {
+  return stripEquaxisControlBlocks(prompt).replace(BLIND_PREFIX, "");
+}
+
+export function isRepairTask(text) {
+  const prompt = stripEquaxisControlBlocks(text).slice(0, 4000);
+  if (/(?:只读|只分析|只解释|(?:别|不要|禁止|暂不|先不)改(?:动)?代码|\bread.only\b|\b(?:don't|do not) modify (?:the )?(?:files?|code)\b)/i.test(prompt)) return false;
+  if (/(?:不要|不用|别|无需|不允许|先不|禁止|暂不).{0,12}(?:测试|执行|运行|修改|动代码)|(?:do not|don't|never|skip|without|avoid|no)\s+(?:test(?:s|ing)?|(?:run(?:ning)?|execut\w*)\s+(?:(?:any|the|unit|automated)\s+){0,3}(?:tests?|commands?)|(?:chang\w*|edit\w*)\s+(?:the )?(?:code|files?))\b/i.test(prompt)) return false;
+  return isDoubleBlindRequest(prompt) || /(?:修复|修好|解决.{0,14}(?:bug|报错|回归)|修正.{0,12}(?:代码|错误)|改完.{0,12}测试)|\b(?:fix|repair|resolve)\s+(?:(?:this|a|the|these|an|my|our)\s+)?(?:repository|issue|bug|broken|failing|error|code|regression|test|failure)\b/i.test(prompt);
+}
+
+export const repairBrief = [
+  "For this fix, infer the full behavior from nearby implementations and tests. Check related paths, edge cases and exact observable output, not just the example.",
+  "Use two independent hypotheses: a local symptom vs an upstream invariant. Pick a distinguishing example. If the example already passes, audit neighboring callers, combinations and ordering rather than inventing a different bug. A proposed solution in a bug report is not the specification.",
+  "Prefer current sources to commit archaeology. Verify externally consumed representations against an independent convention. Inspect the final patch for admitted shortcuts and missing branches before declaring completion.",
+  "Prefer a small failing reproducer over searching git history. Once reproduced, try a minimal change and let tests guide further investigation. Run focused existing tests before editing when feasible and rerun them afterwards.",
+  "Compare behavior with and without the fix. Include a negative control that must stay unchanged and a variant that exercises a different branch or caller. Check the exact results, not only absence of errors.",
+  "If a previously passing test fails, fix the regression. Do not adjust expected outputs in a copy to justify it. Never call a failure pre-existing without matching evidence on the original code. Preserve user changes and report any unverified results."
+].join(" ");
+
+function text(message) {
+  if (typeof message.content === "string") return message.content;
+  return Array.isArray(message.content) ? message.content.filter(x => x.type === "text").map(x => x.text).join("\n") : "";
+}
+
+// Keep the directory, suite and selectors in the key. Only a terminal
+// display filter and stderr merging are irrelevant to a direct rerun.
+const DISPLAY_PIPE = /\|[ \t]*(?:head|tail)(?:[ \t]+(?:-n[ \t]*)?-?\d+)?[ \t]*$/;
+export function testScope(cmd) {
+  return cmd.replace(DISPLAY_PIPE,"").trimEnd().replace(/[ \t]+2>&1$/, "").trim();
+}
+
+function nodePassed(output, runner) {
+  // Do not join a logged "# pass" to another run's failure count, or
+  // accept a test-file wrapper after a filter selected zero subtests.
+  const summary = /^([#ℹ]) pass [1-9]\d*[ \t]*\r?\n\1 fail 0[ \t]*$/m.exec(output);
+  if (!summary || /^1\.\.0(?:[ \t]|$)/m.test(output)) return false;
+  const totals = {};
+  for (const [,format,key,n] of output.matchAll(/^([#ℹ]) (tests|pass|fail|cancelled|skipped|todo) (\d+)[ \t]*$/gm)) {
+    if (format !== summary[1] || key in totals) return false;
+    totals[key] = Number(n);
+  }
+  if (totals.tests !== undefined &&
+      totals.tests !== totals.pass + (totals.skipped ?? 0) + (totals.todo ?? 0)) return false;
+  if (summary[1] === "ℹ" && /--test-(?:name|skip)-pattern\b/.test(runner)) {
+    // The spec reporter omits TAP's empty plan and only prints file names.
+    const names = [...output.matchAll(/^[ \t]*✔[ \t]+(.+?)\s+\([\d.]+ms\)[ \t]*$/gm)];
+    if (names.length && names.every(m => /\.[cm]?[jt]s$/i.test(m[1]))) return false;
+  }
+  return true;
+}
+
+function unittestPassed(output) {
+  // Count executed cases only. Framework teardown messages can follow OK.
+  const runs = [...output.matchAll(/^Ran (\d+) tests? in .+$/gm)];
+  if (runs.length !== 1) return false;
+  const run = runs[0];
+  const status = /^\s*OK(?: \((?:skipped=(\d+)(?:, expected failures=(\d+))?|expected failures=(\d+))\))?[ \t]*(?:\r?\n|$)/
+    .exec(output.slice(run.index + run[0].length));
+  return Boolean(status && Number(run[1]) > Number(status[1] ?? 0) + Number(status[2] ?? status[3] ?? 0));
+}
+
+function runnerOf(key) {
+  return key.replace(/^cd [^;&|\r\n]+&&\s*/, "")
+    .replace(/^(?:(?:env|\w+=[^\s;&|]+|npx|bunx|uv run|poetry run|pnpm exec|yarn exec)\s+)+/, "")
+    .replace(/^python[\d.]*\s+(?=(?:\.\/)?(?:bin\/test|[\w./-]*runtests\.py)\b)/, "")
+    .replace(/;\s*(\w+)=\$\?;\s*(?:echo [^\n;]*;\s*)?exit ["']?\$\1["']?$/, "");
+}
+
+// Compound commands share one exit status. Without per-command results we
+// cannot tell where && stopped, so require a rerun of every candidate suite.
+function chainedScopes(key, dialect) {
+  const {body,parseError} = parseShellAst(key,{dialect});
+  if (parseError || body?.type !== "LogicalExpr" || body.operator !== "&&") return [];
+  const parts = [], scopes = [];
+  let part = body, directory = "";
+  while (part.type === "LogicalExpr" && part.operator === "&&") {
+    parts.push(part.right);
+    part = part.left;
+  }
+  parts.push(part);
+  for (const item of parts.reverse()) {
+    const cmd = item.type === "Pipeline" ? item.commands[0] : item;
+    if (cmd.type !== "Command" || !cmd.name) continue;
+    const raw = [...cmd.assignments.map(a=>a.value.raw), cmd.name.raw, ...cmd.args.map(a=>a.raw)].join(" ");
+    if (cmd.name.raw === "cd") directory += raw + " && ";
+    else if (TEST.test(runnerOf(raw))) scopes.push(directory + raw);
+  }
+  return scopes;
+}
+
+export function testResult(cmd, raw, error, dialect) {
+  const key = testScope(cmd);
+  const runner = runnerOf(key);
+  if (runner.includes("&&")) {
+    const keys = chainedScopes(key,dialect);
+    if (keys.length) return {keys,failed:true,incomplete:true,names:[],summary:false};
+  }
+  // A runner name in an echo, source listing or heredoc is not an invocation.
+  if (!TEST.test(runner)) return;
+  const output = stripVTControlCharacters(raw);
+  const pytest = /^\s*=*\s*(?:\d+ [\w ]+, )*[1-9]\d* passed\b.*\bin [\d.]+s\b/im.test(output);
+  const nodeRun = /^node\s+--test\b/.test(runner) || /^[#ℹ] (?:pass|fail|cancelled) \d/m.test(output);
+  const unittest = /^(?:python[\d.]*\s+-m\s+)?unittest\b/.test(runner) || /^Ran \d+ tests? in /m.test(output);
+  const goRun = /^go\s+test\b/i.test(runner);
+  const typeOrLint = TYPECHECK_OR_LINT_RE.test(runner);
+  const node = nodeRun && nodePassed(output, runner);
+  const python = unittest && unittestPassed(output);
+  const direct = !/[;&|<>\x60$\r\n]/.test(runner);
+  // 防止 go test "[no tests to run]" 产生假阳性通过；typecheck/lint 在无错且退出码为 0 时即视为通过
+  const goPassed = goRun && !GO_NO_TESTS_RE.test(output) && PASS.test(output);
+  const passed = nodeRun
+    ? node && !DISPLAY_PIPE.test(cmd)
+    : unittest
+      ? python
+      : goRun
+        ? goPassed
+        : typeOrLint
+          ? !error && !FAIL.test(output)
+          : PASS.test(output);
+  const failed = Boolean(error || FAIL.test(output));
+  const incomplete = !failed && (!direct || !passed);
+  const names = [
+    ...new Set([
+      ...[...output.matchAll(/^(?:--- )?(?:FAIL(?:ED)?|ERROR):?[ \t]+([^\n\r]+?)(?:[ \t]+-[ \t]+.*)?[ \t]*$/gm)].map((m) => m[1].trim()),
+      ...[...output.matchAll(/^test[ \t]+([^\s]+)[ \t]+\.\.\.[ \t]+FAILED\b/gm)].map((m) => m[1].trim()),
+      ...[...output.matchAll(/^[ \t]*[✖×✕][ \t]+([^\n\r(]+?)(?:[ \t]+\([\d.]+m?s\))?[ \t]*$/gm)].map((m) => m[1].trim())
+    ].filter(Boolean))
+  ];
+  // The separate blind check still requires an unqualified unittest OK.
+  const summary = node || (python && /\nOK\s*$/.test(output)) || pytest || goPassed || (typeOrLint && passed);
+  return { keys: [key], failed: failed || incomplete, incomplete, names, summary };
+}
+
+export function collect(messages) {
+  const start = messages.findLastIndex(m => m.role === "user");
+  if (start < 0 || !isRepairTask(text(messages[start]))) return;
+  const historyRequested = HISTORY_REQUEST.test(text(messages[start]));
+  const calls = new Map(), records = [];
+  for (let i = start + 1; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === "assistant" && Array.isArray(m.content)) {
+      for (const part of m.content) if (part.type === "toolCall") calls.set(part.id, part);
+    }
+    if (m.role !== "toolResult") continue;
+    const call = calls.get(m.toolCallId);
+    if (!call || call.name !== m.toolName) continue;
+    const shell = SHELL.has(call.name);
+    const args = call.arguments ?? {};
+    const cmd = shell ? String(args.command ?? "").trim() : "";
+    const out = text(m);
+    // Command receipts survive transcript import even when isError was lost.
+    const receipt = shell ? m.details?.equaxisExecution : undefined;
+    const error = !!m.isError || receipt?.blockedBySandbox === true ||
+      (Number.isSafeInteger(receipt?.exitCode) && receipt.exitCode !== 0);
+    const test = shell && testResult(cmd, out, error, call.name);
+    const temporary = /^(?:\/tmp\/|\/var\/tmp\/)/.test(String(args.path ?? "")) ||
+      (shell && /(?:\s|['"])\/(?:var\/)?tmp\//.test(cmd) && !/\b(?:apply_patch|patch|git\s+apply)\b|\.write_(?:text|bytes)\(|\bopen\(/.test(cmd));
+    const isAppliedAst = call.name !== "ast_rename" || args.apply === true;
+    const isAppliedUndo = call.name !== "checkpoint_undo" || (args.dryRun !== true && m.details?.dryRun !== true);
+    const changed = !temporary && !error && isAppliedAst && isAppliedUndo && (CHANGE.has(call.name) || (shell && WRITE.test(cmd)));
+    const history = !historyRequested && shell && HISTORY.test(cmd);
+    const lookup = LOOKUP.has(call.name) || (shell && (history || SEARCH.test(cmd.replace(/^cd [^;&\n]+&&\s*/, ""))));
+    records.push({index:i, id:m.toolCallId, out, test, changed, history, lookup, probe:shell && PROBE.test(cmd),
+      cmd, args, tool:call.name, error,
+      key:lookup ? call.name + JSON.stringify(args) : "", isTest:Boolean(test)});
+  }
+  return { start, records, prompt:stripEquaxisControlBlocks(text(messages[start])) };
+}
+
+export function failureState(records) {
+  const before = new Map(), pending = new Set();
+  let changed = false, tested = false;
+  for (const r of records) {
+    if (r.changed) { changed = true; tested = false; }
+    if (!r.test) continue;
+    const {keys, failed, names} = r.test;
+    if (changed && !r.test.incomplete) tested = true;
+    for (const key of keys) {
+      if (!changed) before.set(key, failed ? names : []);
+      else if (!failed) pending.delete(key);
+      else if (!names.length || !names.every(name => before.get(key)?.includes(name))) pending.add(key);
+    }
+  }
+  return { changed, tested, pending:pending.size, scopes:[...pending] };
+}
+
+// Never run a shell command from this hook. A single continuation can verify
+// the failure through the normal policy-checked tools or report a blocker.
+export function reviewAtSettle(event) {
+  if (event.outcome !== "completed" || event.continue || event.context?.pendingMessages?.length) return;
+  if (!event.context) return;
+  const messages = event.context.contextMessages;
+  if (!Array.isArray(messages)) return;
+  // Pi computes canContinue before applying our message. It is normally false
+  // immediately after the final assistant answer. Pi rechecks it after append.
+  const last = messages.at(-1);
+  if (!event.context.canContinue && !(last?.role === "assistant" && last.stopReason === "stop")) return;
+  const run = collect(messages);
+  if (!run || messages.slice(run.start).some(m => m.customType === REVIEW)) return;
+  const {changed, tested, pending} = failureState(run.records);
+  if (!changed || (tested && !pending)) return;
+  if (!pending && !/测试|验证|\b(?:test|tests|verify|retest)\b/i.test(text(messages[run.start]))) return;
+  const reason = pending
+    ? "A test run reported failures after an edit. A passing subset or a copy with changed expectations cannot clear the failed suite. Preserve existing behavior outside the requested change. Check against the unmodified baseline, fix the production code and rerun the original failing suite."
+    : "I did not detect a completed test run after the latest change. Verify the final diff with focused tests if still needed.";
+  return {type:"custom_message", customType:REVIEW, display:false,
+    content:reason+" Respect the user's constraints. Do not reset or stash the working tree. If verification is unavailable or already complete, state the evidence and remaining uncertainty."};
+}
+
+// Never rewrite the stored session. Re-project whole blocks, not a sliding
+// window that invalidates a cached prefix on each provider request.
+export function projectRepairContext(messages, protectedIds = new Set()) {
+  const run = collect(messages);
+  const result = { messages, removedChars:0, hints:0, historyCount:0, recentQueries:[], explorations:0 };
+  if (!run) return result;
+  const { records } = run;
+  result.historyCount = records.filter(r => r.history && !r.isTest && !r.changed).length;
+  result.recentQueries = records.filter(r => r.lookup && !r.isTest && !r.changed && !r.error)
+    .slice(-12).map(r => r.cmd).filter(Boolean);
+  result.explorations = records.slice(records.findLastIndex(r => r.changed || r.isTest) + 1)
+    .filter(r => r.lookup || r.probe).length;
+  const seen = new Map();
+  let lookups = 0, histories = 0, probes = 0, edited = false, checked = false;
+  let batch = [], chars = 0;
+  function replace(r, value) {
+    if (result.messages === messages) result.messages = messages.slice();
+    result.messages[r.index] = {...messages[r.index],content:[{type:"text",text:value}]};
+  }
+  for (const [pos,r] of records.entries()) {
+    const m = messages[r.index];
+    const eligible = !protectedIds.has(r.id) && Array.isArray(m.content) && m.content.length===1 && m.content[0].type==="text";
+    let hint = "";
+    if (r.changed || r.isTest || !r.lookup) {
+      lookups = 0;
+      if (r.changed) { seen.clear(); edited = true; histories = probes = 0; }
+    }
+    if (r.test && edited && !checked) {
+      checked = true;
+      hint = r.test.failed
+        ? "Failing tests detected. Compare against a clean baseline before calling them unrelated, then rerun the failed suite."
+        : "Passing this suite may miss adjacent behaviors. Check one counterexample that should stay unchanged and one alternate input or caller. Verify exact output, metadata and side effects.";
+    } else if (r.probe && !r.changed && !r.isTest && ++probes % 5 === 0) {
+      hint = edited
+        ? "Several probes since the last change. Consolidate the distinguishing cases into assertions, run the repository tests and review the final diff."
+        : "Several exploratory scripts already. Use the strongest counterexample to test a small patch now. If still inconclusive, identify the single missing fact before probing further.";
+    } else if (r.lookup && !r.changed && !r.isTest) {
+      lookups++;
+      if (r.history) histories++;
+      const prev = seen.get(r.key);
+      if (r.history && histories % 3 === 0) {
+        hint = `Several history queries already (${histories}). Stop mining commits. Compare current code paths on a distinguishing input and test a minimal change before exploring more.`;
+      } else if (prev?.out===r.out && !prev.warned) {
+        hint = "This lookup returned the same result. Reuse it and narrow the next check to a specific hypothesis.";
+      } else if (lookups===8 && histories<3) {
+        hint = "Pause broad searches. Identify the expected contract and test one distinguishing example before reading more.";
+      }
+      seen.set(r.key, {out:r.out, warned:prev?.out===r.out});
+    }
+    if (!eligible) continue;
+    if (hint) {
+      replace(r,r.out+"\n\n[Equaxis] "+hint);
+      result.hints++;
+    }
+    if (records.length-pos<=KEEP_RECENT || !r.lookup || r.changed || r.isTest || m.isError ||
+        r.out.length<1600 || DIAGNOSTIC.test(r.out) || FAIL.test(r.out)) continue;
+    batch.push(r);
+    chars+=r.out.length;
+    if (chars<BATCH_CHARS) continue;
+    for (const item of batch) {
+      const body=item.out;
+      const path = body.match(/完整路径:[^\r\n]+/)?.[0] ?? "";
+      const preview=body.slice(0,560)+"\n[Equaxis] Earlier lookup shortened in model context. Original retained in session. "+path.slice(0,400)+"\n"+body.slice(-360);
+      replace(item,preview);
+      result.removedChars+=body.length-preview.length;
+    }
+    batch=[];chars=0;
+  }
+  return result;
+}

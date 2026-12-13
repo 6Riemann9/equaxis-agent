@@ -27,12 +27,12 @@ import { EquaxisSelect } from "./ui/EquaxisSelect";
 export type { TerminalPrefs };
 
 const OBSIDIAN_XTERM_THEME = {
-  background: "#1C202C",
+  background: "#191B20",
   foreground: "#ECE9E2",
   cursor: "#7DCFB6",
-  cursorAccent: "#1C202C",
+  cursorAccent: "#191B20",
   selectionBackground: "rgba(125, 207, 182, 0.22)",
-  black: "#171B24",
+  black: "#16181D",
   red: "#EE8488",
   green: "#5CD6A8",
   yellow: "#E8B86D",
@@ -51,10 +51,10 @@ const OBSIDIAN_XTERM_THEME = {
 };
 
 const CELADON_XTERM_THEME = {
-  background: "#F2F6F8",
+  background: "#FBFCFD",
   foreground: "#16222E",
   cursor: "#2E6485",
-  cursorAccent: "#F2F6F8",
+  cursorAccent: "#FBFCFD",
   selectionBackground: "rgba(46, 100, 133, 0.20)",
   black: "#16222E",
   red: "#B83B2D",
@@ -167,6 +167,21 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(el);
+
+    // Bind to xterm's own surface, keeping keyboard focus in its built-in textarea.
+    const surface = term.element ?? el;
+    const handleContextMenu = (event: MouseEvent) => {
+      event.preventDefault();
+      if (term.hasSelection()) {
+        const selected = term.getSelection();
+        if (selected && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(selected).catch(() => undefined);
+        }
+        term.clearSelection();
+      }
+      term.focus();
+    };
+    surface.addEventListener("contextmenu", handleContextMenu);
 
     // Safe WebGL acceleration with canvas/DOM fallback
     try {
@@ -392,6 +407,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       unsubData();
       unsubExit();
       // 不在这里 kill PTY，保证缩小化悬浮与分屏布局调整时保留终端会话；仅关闭标签/窗口时由 store 销毁
+      surface.removeEventListener("contextmenu", handleContextMenu);
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
@@ -466,26 +482,11 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     return () => window.clearTimeout(timer);
   }, [active, pendingTerminalCommand, tab.status, tab.ptyId, consumePendingTerminalCommand]);
 
-  const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
-    const term = termRef.current;
-    if (!term) return;
-    e.preventDefault();
-    if (term.hasSelection()) {
-      const selected = term.getSelection();
-      if (selected && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(selected).catch(() => undefined);
-      }
-      term.clearSelection();
-      term.focus();
-      return;
-    }
-    term.focus();
-  };
-
   return (
     <div
       ref={containerRef}
-      onContextMenu={handleContextMenu}
+      role="group"
+      aria-label={tab.title}
       className={`h-full w-full overflow-hidden ${active ? "block" : "hidden"}`}
     />
   );

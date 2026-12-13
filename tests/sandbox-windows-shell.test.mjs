@@ -7,6 +7,7 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
+import { describeWindowsSandboxShell } from "#sandbox/windows-shell-hints";
 import {
   adaptCommandForWindowsPowerShell,
   analyzeEscalationFromResult,
@@ -16,6 +17,17 @@ import {
   resolveDefaultPowerShell,
   wrapCommandForWindowsSandboxPowerShell
 } from "#sandbox";
+
+test("UTF-8 file guidance only applies to commands routed to Windows PowerShell 5.1", () => {
+  const legacy = describeWindowsSandboxShell({ platform: "win32" });
+  assert.match(legacy, /-Encoding UTF8/);
+  assert.match(legacy, /read\/edit\/write/);
+  const modern = describeWindowsSandboxShell({ platform: "win32", shellKind: "pwsh" });
+  assert.match(modern, /PowerShell 7/);
+  assert.doesNotMatch(modern, /-Encoding|read\/edit\/write/);
+  assert.equal(describeWindowsSandboxShell({ platform: "linux" }), null);
+  assert.equal(describeWindowsSandboxShell({ platform: "win32", routedToPowerShell: false }), null);
+});
 
 /**
  * 构造临时目录树测试辅助函数，并在用例结束时自动清理。

@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, RefreshCw, Table2 } from "lucide-react";
-import type { UsageModeBreakdown, UsageSummaryData } from "@shared/protocol";
+import { estimatedCost } from "../../../lib/usage-format";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BarChart3, ChevronRight, Download, RefreshCw, Table2 } from "lucide-react";
+import { COWORK_ENABLED, type UsageModeBreakdown, type UsageSummaryData } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
 import { useT } from "../../../lib/i18n";
+import { downloadUsageCsv, usageModelCsv } from "../../../lib/usage-csv";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { SegmentedControl } from "../SettingsPrimitives";
 
@@ -19,45 +21,59 @@ export const UsageTab: React.FC = () => {
   const locale = useDesktopStore((s) => s.settings.appearance.locale);
   const t = useT(locale);
 
+  const [scope, setScope] = useState<"project" | "all">("all");
+  const [loadError, setLoadError] = useState(false);
   const [days, setDays] = useState<7 | 30 | 90>(30);
   const [viewType, setViewType] = useState<"chart" | "table">("chart");
   const [data, setData] = useState<UsageSummaryData | null>(null);
   const [loading, setLoading] = useState(false);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [showAllModels, setShowAllModels] = useState(false);
   const fetchSeqRef = useRef(0);
 
-  const fetchUsage = async (windowDays: 7 | 30 | 90) => {
+  const fetchUsage = useCallback(async (windowDays: 7 | 30 | 90) => {
     if (!cwd) return;
     const seq = ++fetchSeqRef.current;
     setLoading(true);
+    setLoadError(false);
+    setHoveredIdx(null);
     try {
-      const res = await getDesktopClient().usageSummary({ cwd, days: windowDays });
+      const res = await getDesktopClient().usageSummary({ cwd, days: windowDays, scope });
       if (fetchSeqRef.current !== seq) return;
       setData(res);
     } catch {
-      // catch-ok: 用量汇总刷新失败时保留上一次成功加载的数据
+      if (fetchSeqRef.current === seq) { setData(null); setLoadError(true); }
     } finally {
       if (fetchSeqRef.current === seq) {
         setLoading(false);
       }
     }
-  };
+  }, [cwd, scope]);
 
   useEffect(() => {
+    setData(null);
+    setShowAllModels(false);
     void fetchUsage(days);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cwd, days]);
-
-  useEffect(() => {
     return () => {
       fetchSeqRef.current += 1;
     };
-  }, []);
+  }, [days, fetchUsage]);
+
+  // Historical Cowork sessions still count even when the mode is unavailable for new sessions.
+  const showCowork = COWORK_ENABLED || Boolean(data?.byMode.cowork.totalTokens || data?.byMode.cowork.webSearches);
+  const models = data?.byModel ?? [];
+  const exportDaily = () => {
+    const rows = [
+      ["date", "chat", ...(showCowork ? ["cowork"] : []), "code", "total"],
+      ...daily.map(d => [d.date, d.chat, ...(showCowork ? [d.cowork] : []), d.code, d.total])
+    ];
+    downloadUsageCsv(rows.map(row => row.join(",")).join("\r\n"), "equaxis-usage-" + scope + "-" + days + "d.csv");
+  };
 
   const modeCards: Array<{ key: "chat" | "cowork" | "code"; title: string; color: string; stats?: UsageModeBreakdown }> = [
-    { key: "chat", title: "Chat", color: "#3B82F6", stats: data?.byMode.chat },
-    { key: "cowork", title: "Cowork", color: "#F59E0B", stats: data?.byMode.cowork },
-    { key: "code", title: "Code", color: "var(--accent-primary)", stats: data?.byMode.code }
+    { key: "chat", title: t("sx.live.modeChat"), color: "#3B82F6", stats: data?.byMode.chat },
+    ...(showCowork ? [{ key: "cowork" as const, title: "Cowork", color: "#F59E0B", stats: data?.byMode.cowork }] : []),
+    { key: "code", title: t("sx.live.modeCode"), color: "var(--accent-primary)", stats: data?.byMode.code }
   ];
 
   const daily = useMemo(() => data?.daily ?? [], [data?.daily]);
@@ -74,13 +90,16 @@ export const UsageTab: React.FC = () => {
   const hoveredPoint = hoveredIdx !== null ? daily[hoveredIdx] ?? null : null;
 
   return (
-    <div className="space-y-5">
+    <div id="usage-summary" className="scroll-mt-20 space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="font-mono text-[11px] text-[var(--text-muted)]">
-          {data?.sourceLabel ? `Source: ${data.sourceLabel}` : t("prefs.usage.localMetrics")}
-        </div>
-
-        <div className="flex items-center gap-2">
+        <SegmentedControl<"all" | "project"> value={scope} onChange={setScope} options={[
+          {value:"all", label:t("sx.live.scopeAll")}, {value:"project", label:t("sx.live.scopeProject")}
+        ]} />
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={exportDaily} data-testid="usage-export" disabled={!data || !data.totalTokens || loading}
+            className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50">
+            <Download className="h-3.5 w-3.5" />{t("sx.live.export")}
+          </button>
           <SegmentedControl<"7d" | "30d" | "90d">
             value={`${days}d`}
             onChange={(val) => setDays(val === "7d" ? 7 : val === "90d" ? 90 : 30)}
@@ -103,13 +122,20 @@ export const UsageTab: React.FC = () => {
         </div>
       </div>
 
-      {/* 3 Mode Summary Cards */}
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+      <div role="status" className="text-[11px] text-[var(--text-muted)]" title={data?.sourceLabel}>
+        {loadError ? t("sx.live.usageError") : loading ? t("prefs.usage.reading") :
+          t("sx.live.localDate") + " · " + Intl.DateTimeFormat().resolvedOptions().timeZone}
+        {data?.partial && <span className="ml-2 text-[var(--status-warn)]">{t("prefs.usage.partial")}</span>}
+      </div>
+      {data && <>
+      {/* Mode Summary Cards */}
+      <div className={`grid grid-cols-1 gap-3 ${showCowork ? "md:grid-cols-3" : "md:grid-cols-2"}`}>
         {modeCards.map((card) => {
           const st = card.stats;
           return (
             <div
               key={card.key}
+              data-testid={"usage-" + card.key} data-tokens={st?.totalTokens ?? 0}
               className="rounded-xl bg-[var(--bg-surface)]/82 p-4 ring-1 ring-[var(--border-subtle)]/75"
             >
               <div className="flex items-center justify-between">
@@ -129,29 +155,41 @@ export const UsageTab: React.FC = () => {
 
               <div className="mt-3 space-y-1 text-[11.5px] text-[var(--text-muted)]">
                 <div className="flex justify-between">
-                  <span>Input (uncached)</span>
+                  <span>{t("sx.live.input")}</span>
                   <span className="tabular-nums font-mono text-[var(--text-secondary)]">
                     {(st?.inputTokens ?? 0).toLocaleString()}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span>Output</span>
+                  <span>{t("sx.live.output")}</span>
                   <span className="tabular-nums font-mono text-[var(--text-secondary)]">
                     {(st?.outputTokens ?? 0).toLocaleString()}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span>Cache read</span>
+                  <span>{t("sx.live.read")}</span>
                   <span className="tabular-nums font-mono text-[var(--text-secondary)]">
                     {(st?.cacheReadTokens ?? 0).toLocaleString()}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span>Cache write</span>
+                  <span>{t("sx.live.write")}</span>
                   <span className="tabular-nums font-mono text-[var(--text-secondary)]">
                     {(st?.cacheWriteTokens ?? 0).toLocaleString()}
                   </span>
                 </div>
+                {(() => {
+                  const denom = (st?.inputTokens ?? 0) + (st?.cacheReadTokens ?? 0) + (st?.cacheWriteTokens ?? 0);
+                  const hitRate = denom > 0 ? Math.round(((st?.cacheReadTokens ?? 0) / denom) * 100) : null;
+                  return hitRate !== null ? (
+                    <div className="flex justify-between">
+                      <span>{t("prefs.usage.cacheHitRate")}</span>
+                      <span className="tabular-nums font-mono font-medium text-[var(--status-ok)]">
+                        {hitRate}%
+                      </span>
+                    </div>
+                  ) : null;
+                })()}
               </div>
 
               <div className="mt-3 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[11px] text-[var(--text-muted)]">
@@ -160,7 +198,7 @@ export const UsageTab: React.FC = () => {
                 </span>
                 {(st?.costUsd ?? 0) > 0 && (
                   <span className="tabular-nums font-mono text-[var(--text-secondary)]">
-                    ${st!.costUsd.toFixed(3)}
+                    {estimatedCost(st!.costUsd)}
                   </span>
                 )}
               </div>
@@ -169,8 +207,73 @@ export const UsageTab: React.FC = () => {
         })}
       </div>
 
+      {models.length > 0 && (
+        <section data-testid="usage-by-model" aria-label={t("prefs.usage.byModel")}
+          className="rounded-xl bg-[var(--bg-surface)]/82 p-4 ring-1 ring-[var(--border-subtle)]/75">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+              {t("prefs.usage.byModel")}
+              <span className="ml-2 text-[11.5px] font-normal tabular-nums text-[var(--text-muted)]">
+                {data.totalTokens.toLocaleString()} {t("prefs.usage.tokensSuffix")}
+              </span>
+            </h3>
+            <button type="button" data-testid="usage-model-export" disabled={loading}
+              onClick={() => downloadUsageCsv(usageModelCsv(models), "equaxis-models-" + scope + "-" + days + "d.csv")}
+              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-50">
+              <Download className="h-3.5 w-3.5" />{t("prefs.usage.modelExport")}
+            </button>
+          </div>
+          {(showAllModels ? models : models.slice(0, 4)).map((row) => {
+            const pct = 100 * row.totalTokens / Math.max(1, data.totalTokens);
+            return (
+              <details key={JSON.stringify([row.provider, row.model])} data-testid="usage-model-row"
+                data-provider={row.provider ?? ""} data-model={row.model ?? ""} data-tokens={row.totalTokens}
+                className="group mt-2 text-[11.5px] text-[var(--text-secondary)]">
+                <summary title={t("prefs.usage.modelDetails")} className="cursor-pointer list-none rounded-md py-1 hover:bg-[var(--bg-hover)]">
+                  <span className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                    <span className="flex min-w-0 flex-1 basis-44 items-center gap-1.5">
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 group-open:rotate-90" />
+                      <span className="truncate font-medium text-[var(--text-primary)]" title={row.model ?? undefined}>
+                        {row.model || t("prefs.usage.modelUnknown")}
+                      </span>
+                      {row.provider && <span className="max-w-[35%] shrink-0 truncate text-[var(--text-muted)]" title={row.provider}>{row.provider}</span>}
+                    </span>
+                    <span className="ml-auto inline-flex items-baseline gap-2 font-mono tabular-nums">
+                      {row.costUsd > 0 && <span className="text-[var(--text-muted)]">{estimatedCost(row.costUsd)}</span>}
+                      <span className="font-medium text-[var(--text-primary)]">{row.totalTokens.toLocaleString()}</span>
+                      <span className="w-12 text-right">{pct > 0 && pct < 0.1 ? "<0.1" : +pct.toFixed(1)}%</span>
+                    </span>
+                  </span>
+                  <span aria-hidden="true" className="mt-2 ml-5 block h-1 overflow-hidden rounded-full bg-[var(--border-subtle)]">
+                    <span className="block h-full rounded-full bg-[var(--accent-primary)]" style={{ width: pct + "%" }} />
+                  </span>
+                </summary>
+                <dl className="ml-5 mt-1 flex flex-wrap gap-x-5 gap-y-1 py-1">
+                  {[[t("sx.live.input"), row.inputTokens], [t("sx.live.output"), row.outputTokens],
+                    [t("sx.live.read"), row.cacheReadTokens], [t("sx.live.write"), row.cacheWriteTokens]].map(([name, count]) => (
+                    <div key={name} className="flex gap-1.5">
+                      <dt className="text-[var(--text-muted)]">{name}</dt>
+                      <dd className="font-mono tabular-nums">{count.toLocaleString()}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </details>
+            );
+          })}
+          {models.length > 4 && (
+            <button type="button" className="mt-3 text-xs text-[var(--accent-primary)] hover:underline"
+              aria-expanded={showAllModels} onClick={() => setShowAllModels((value) => !value)}>
+              {showAllModels ? t("prefs.usage.collapse") : t("prefs.usage.allModels", { count: models.length })}
+            </button>
+          )}
+          {modeCards.some(card => card.stats?.costUsd) && (
+            <p className="mt-3 text-[11px] text-[var(--text-muted)]">{t("prefs.usage.estimated")}</p>
+          )}
+        </section>
+      )}
+
       {/* Tokens per day chart / table */}
-      <div className="rounded-xl bg-[var(--bg-surface)]/82 p-4 ring-1 ring-[var(--border-subtle)]/75">
+      <div id="usage-chart" className="rounded-xl bg-[var(--bg-surface)]/82 p-4 ring-1 ring-[var(--border-subtle)]/75">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
@@ -203,21 +306,22 @@ export const UsageTab: React.FC = () => {
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
           <div className="flex items-center gap-4 text-[var(--text-secondary)]">
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-xs bg-[#3B82F6]" /> Chat
+              <span className="h-2.5 w-2.5 rounded-xs bg-[#3B82F6]" /> {t("sx.live.modeChat")}
             </span>
+            {showCowork && (
+              <span className="inline-flex items-center gap-1.5">
+                <span className="h-2.5 w-2.5 rounded-xs bg-[#F59E0B]" /> Cowork
+              </span>
+            )}
             <span className="inline-flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-xs bg-[#F59E0B]" /> Cowork
-            </span>
-            <span className="inline-flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-xs bg-[var(--accent-primary)]" /> Code
+              <span className="h-2.5 w-2.5 rounded-xs bg-[var(--accent-primary)]" /> {t("sx.live.modeCode")}
             </span>
           </div>
 
           {hoveredPoint && (
             <div className="font-mono text-[11px] text-[var(--text-primary)]">
-              {hoveredPoint.date} · {formatTokenCount(hoveredPoint.total)} total
-              (Chat {formatTokenCount(hoveredPoint.chat)} / Cowork {formatTokenCount(hoveredPoint.cowork)} / Code{" "}
-              {formatTokenCount(hoveredPoint.code)})
+              {hoveredPoint.date} · {t("prefs.usage.totalCol")} {formatTokenCount(hoveredPoint.total)}
+              {" (" + modeCards.map(card => card.title + " " + formatTokenCount(hoveredPoint[card.key])).join(" / ") + ")"}
             </div>
           )}
         </div>
@@ -362,9 +466,9 @@ export const UsageTab: React.FC = () => {
               <thead className="sticky top-0 bg-[var(--bg-surface)] text-[var(--text-muted)]">
                 <tr>
                   <th className="px-3 py-2 font-medium">{t("prefs.usage.dateCol")}</th>
-                  <th className="px-3 py-2 text-right font-medium">Chat</th>
-                  <th className="px-3 py-2 text-right font-medium">Cowork</th>
-                  <th className="px-3 py-2 text-right font-medium">Code</th>
+                  <th className="px-3 py-2 text-right font-medium">{t("sx.live.modeChat")}</th>
+                  {showCowork && <th className="px-3 py-2 text-right font-medium">Cowork</th>}
+                  <th className="px-3 py-2 text-right font-medium">{t("sx.live.modeCode")}</th>
                   <th className="px-3 py-2 text-right font-medium">{t("prefs.usage.totalCol")}</th>
                 </tr>
               </thead>
@@ -375,9 +479,11 @@ export const UsageTab: React.FC = () => {
                     <td className="px-3 py-1.5 text-right text-[var(--text-secondary)]">
                       {row.chat.toLocaleString()}
                     </td>
-                    <td className="px-3 py-1.5 text-right text-[var(--text-secondary)]">
-                      {row.cowork.toLocaleString()}
-                    </td>
+                    {showCowork && (
+                      <td className="px-3 py-1.5 text-right text-[var(--text-secondary)]">
+                        {row.cowork.toLocaleString()}
+                      </td>
+                    )}
                     <td className="px-3 py-1.5 text-right text-[var(--text-secondary)]">
                       {row.code.toLocaleString()}
                     </td>
@@ -391,6 +497,7 @@ export const UsageTab: React.FC = () => {
           </div>
         )}
       </div>
+      </>}
     </div>
   );
 };

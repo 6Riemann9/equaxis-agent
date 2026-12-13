@@ -2,13 +2,13 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { assertPathInside, StaleEditGuard } from "#sandbox/workspace-guard";
-import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
+import { createExtensionRuntimeServices, getSharedStaleEditGuard } from "../../src/extension-runtime-services.mjs";
 import { createLazyService } from "../../src/lazy-lifecycle.mjs";
 
-const DIAGNOSTIC_WAIT_CAP_MS = 1500;
+const DIAGNOSTIC_WAIT_CAP_MS = 2500;
 const DEFAULT_DIAGNOSTIC_WAIT_MS = 1200;
 const MAX_REPORTED_ERRORS = 15;
-const EDIT_TOOLS = new Set(["write", "edit", "multi_edit"]);
+const EDIT_TOOLS = new Set(["write", "edit", "multi_edit", "ast_rename", "checkpoint_undo"]);
 const SUPPORTED_LSP_EXTS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".py", ".pyi"]);
 
 export interface LspDiagnosticItem {
@@ -44,6 +44,11 @@ export interface LspPoolLike {
     text?: string;
     waitMs?: number;
   }): Promise<{ available: boolean; diagnostics: LspDiagnosticItem[]; timedOut?: boolean }>;
+  pushBatchUpdatesAndCollectDiagnostics?: (args: {
+    files: Array<{ filePath: string; text?: string } | string>;
+    workspaceRoot: string;
+    waitMs?: number;
+  }) => Promise<Array<{ filePath: string; available: boolean; diagnostics: LspDiagnosticItem[]; timedOut?: boolean }>>;
   disposeAll(): Promise<void>;
 }
 
@@ -54,16 +59,14 @@ export interface CodeIntelligenceOverrides {
 }
 
 const EditOperationSchema = Type.Object({
-  oldText: Type.String({ minLength: 1, description: "Exact existing snippet to replace (must match uniquely)" }),
-  newText: Type.String({ description: "Replacement text" })
+  oldText: Type.String({ minLength: 1 }),
+  newText: Type.String()
 });
 
 const FileEditGroupSchema = Type.Object({
-  path: Type.String({ minLength: 1, description: "Workspace-relative or inside-workspace file path" }),
-  edits: Type.Array(EditOperationSchema, { minItems: 1, description: "Non-overlapping edits for this file" }),
-  expectedSha256: Type.Optional(
-    Type.String({ minLength: 64, maxLength: 64, description: "Optional pre-edit SHA-256 guard" })
-  )
+  path: Type.String({ minLength: 1 }),
+  edits: Type.Array(EditOperationSchema, { minItems: 1 }),
+  expectedSha256: Type.Optional(Type.String({ minLength: 64, maxLength: 64 }))
 });
 
 function diagnosticFingerprint(diag: LspDiagnosticItem): string {
@@ -87,16 +90,36 @@ function filterNewErrorDiagnostics(
   return fresh;
 }
 
-function extractWorkspaceEditTargets(toolName: string, input: any, cwd: string): Array<{ absPath: string; relPath: string }> {
-  if (!EDIT_TOOLS.has(toolName) || !input || typeof input !== "object") return [];
+function extractWorkspaceEditTargets(
+  toolName: string,
+  input: any,
+  cwd: string,
+  details?: any
+): Array<{ absPath: string; relPath: string }> {
+  if (!EDIT_TOOLS.has(toolName)) return [];
+  if (toolName === "ast_rename" && input?.apply !== true) return [];
+  if (toolName === "checkpoint_undo" && (details?.dryRun === true || input?.dryRun === true)) return [];
   const rawPaths: string[] = [];
-  if (typeof input.path === "string" && input.path.trim()) {
-    rawPaths.push(input.path.trim());
+  if (input && typeof input === "object") {
+    if (typeof input.path === "string" && input.path.trim()) rawPaths.push(input.path.trim());
+    if (Array.isArray(input.paths)) {
+      for (const p of input.paths) if (typeof p === "string" && p.trim()) rawPaths.push(p.trim());
+    }
+    if (Array.isArray(input.files)) {
+      for (const entry of input.files) {
+        if (entry && typeof entry.path === "string" && entry.path.trim()) rawPaths.push(entry.path.trim());
+      }
+    }
+    if (toolName === "ast_rename" && input.expectedHashes && typeof input.expectedHashes === "object") {
+      for (const p of Object.keys(input.expectedHashes)) if (p.trim()) rawPaths.push(p.trim());
+    }
   }
-  if (Array.isArray(input.files)) {
-    for (const entry of input.files) {
-      if (entry && typeof entry.path === "string" && entry.path.trim()) {
-        rawPaths.push(entry.path.trim());
+  if (details && typeof details === "object") {
+    if (typeof details.path === "string" && details.path.trim()) rawPaths.push(details.path.trim());
+    if (Array.isArray(details.files)) {
+      for (const f of details.files) {
+        const p = typeof f === "string" ? f : f?.path;
+        if (typeof p === "string" && p.trim()) rawPaths.push(p.trim());
       }
     }
   }
@@ -145,7 +168,7 @@ export default function codeIntelligenceExtension(
     extensionId: "code-intelligence",
     pi
   });
-  const staleGuard = overrides.staleGuard ?? new StaleEditGuard();
+  const staleGuard = overrides.staleGuard ?? getSharedStaleEditGuard(services.cwd);
   const preEditErrorSnapshots = new Map<string, Map<string, Set<string>>>();
   const waitMs = Math.min(
     Math.max(50, Number(overrides.diagnosticWaitMs ?? DEFAULT_DIAGNOSTIC_WAIT_MS)),
@@ -170,7 +193,9 @@ export default function codeIntelligenceExtension(
         return overrides.lspPool;
       }
       const mod = await import("../../src/lsp-session-pool.mjs");
-      loadedPool = mod.createLspSessionPool() as unknown as LspPoolLike;
+      loadedPool = mod.createLspSessionPool({
+        protocolConfig: services.config.protocols?.lsp
+      }) as unknown as LspPoolLike;
       return loadedPool;
     },
     dispose: async (pool) => {
@@ -191,20 +216,18 @@ export default function codeIntelligenceExtension(
     name: "multi_edit",
     label: "Multi Edit",
     description:
-      "Atomically apply multiple exact search-and-replace edits across one or more workspace files. Checks uniqueness, rejects overlapping spans, guards stale reads, and rolls back all writes on failure.",
+      "Atomically apply exact non-overlapping search-and-replace edits across one or more workspace files (rolls back on error).",
     promptSnippet: "Apply multiple atomic search-and-replace edits across one or more files",
     promptGuidelines: [
       "Use multi_edit for coordinated atomic changes across multiple files; use edit for single-file edits (including multiple disjoint edits in one call).",
       "Every oldText must match uniquely; include enough context lines when an identifier repeats."
     ],
     parameters: Type.Object({
-      files: Type.Optional(Type.Array(FileEditGroupSchema, { minItems: 1, description: "Per-file edit batches" })),
-      path: Type.Optional(Type.String({ minLength: 1, description: "Single-file shorthand path" })),
-      edits: Type.Optional(Type.Array(EditOperationSchema, { minItems: 1, description: "Single-file shorthand edits" })),
-      normalizeTrailingWhitespace: Type.Optional(
-        Type.Boolean({ default: false, description: "Allow trailing-whitespace normalization when exact match fails" })
-      ),
-      dryRun: Type.Optional(Type.Boolean({ default: false, description: "Validate edits without modifying files" }))
+      files: Type.Optional(Type.Array(FileEditGroupSchema, { minItems: 1 })),
+      path: Type.Optional(Type.String({ minLength: 1 })),
+      edits: Type.Optional(Type.Array(EditOperationSchema, { minItems: 1 })),
+      normalizeTrailingWhitespace: Type.Optional(Type.Boolean({ default: false })),
+      dryRun: Type.Optional(Type.Boolean({ default: false }))
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const cwd = resolveCwd(ctx);
@@ -238,7 +261,7 @@ export default function codeIntelligenceExtension(
         };
       } catch (err) {
         return {
-          content: [{ type: "text" as const, text: init.value.formatMultiEditFailure(err) }],
+          content: [{ type: "text" as const, text: init.value.formatMultiEditFailure(err) + ((err as any)?.code === "AMBIGUOUS_MATCH" ? "\nFor symbol renames, preview ast_rename(scope=\"workspace\") first." : "") }],
           details: { code: (err as any)?.code ?? "MULTI_EDIT_ERROR", error: true },
           isError: true
         };
@@ -351,27 +374,48 @@ export default function codeIntelligenceExtension(
     preEditErrorSnapshots.delete(event.toolCallId);
 
     if (event.isError || !EDIT_TOOLS.has(event.toolName)) return;
-    const targets = extractWorkspaceEditTargets(event.toolName, event.input, cwd);
+    const targets = extractWorkspaceEditTargets(event.toolName, event.input, cwd, event.details);
     if (targets.length === 0) return;
 
     const init = await lspService.tryEnsure();
     if (!init.ok) return;
     const pool = init.value;
 
-    const budgetPerFile = Math.max(150, Math.floor(waitMs / targets.length));
     const collected: Array<{ relPath: string; errors: LspDiagnosticItem[] }> = [];
-
-    for (const target of targets) {
-      const res = await pool.pushDocumentUpdateAndCollectDiagnostics({
-        filePath: target.absPath,
+    if (typeof pool.pushBatchUpdatesAndCollectDiagnostics === "function" && targets.length > 1) {
+      const batchRes = await pool.pushBatchUpdatesAndCollectDiagnostics({
+        files: targets.map((t) => ({ filePath: t.absPath })),
         workspaceRoot: cwd,
-        waitMs: budgetPerFile
+        waitMs
       });
-      if (!res?.available) continue;
-      const preKeys = preMap?.get(target.absPath) ?? new Set<string>();
-      const newErrors = filterNewErrorDiagnostics(res.diagnostics ?? [], preKeys);
-      if (newErrors.length > 0) {
-        collected.push({ relPath: target.relPath, errors: newErrors });
+      for (let i = 0; i < targets.length; i += 1) {
+        const target = targets[i];
+        const res = batchRes[i];
+        if (!res?.available) continue;
+        const preKeys = preMap?.get(target.absPath) ?? new Set<string>();
+        const newErrors = filterNewErrorDiagnostics(res.diagnostics ?? [], preKeys);
+        if (newErrors.length > 0) {
+          collected.push({ relPath: target.relPath, errors: newErrors });
+        }
+      }
+    } else {
+      const results = await Promise.all(
+        targets.map(async (target) => ({
+          target,
+          res: await pool.pushDocumentUpdateAndCollectDiagnostics({
+            filePath: target.absPath,
+            workspaceRoot: cwd,
+            waitMs
+          })
+        }))
+      );
+      for (const { target, res } of results) {
+        if (!res?.available) continue;
+        const preKeys = preMap?.get(target.absPath) ?? new Set<string>();
+        const newErrors = filterNewErrorDiagnostics(res.diagnostics ?? [], preKeys);
+        if (newErrors.length > 0) {
+          collected.push({ relPath: target.relPath, errors: newErrors });
+        }
       }
     }
 

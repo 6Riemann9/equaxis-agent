@@ -12,6 +12,7 @@ import {
 import { detectCurrentSandbox } from "#sandbox/probe";
 import { describeProcessCleanup } from "#sandbox/process-tree";
 import { resolveNativeAccelerator } from "#sandbox/native-accelerator";
+import { resolveDefaultPowerShell } from "#sandbox/windows-shell-hints";
 import { checkExtensionContracts } from "./extension-compat.mjs";
 import { hasCredentials } from "./model-slots.mjs";
 import { resolveCliHomeDir } from "./cli-subcommands.mjs";
@@ -101,6 +102,8 @@ function detectLocalCredentialSource(projectRoot, cwd, env = process.env, unifie
 function buildContext(options = {}) {
   return {
     ...buildPreflightContext(options),
+    platform: options.platform ?? process.platform,
+    existsSyncImpl: options.existsSyncImpl ?? fs.existsSync,
     userExtensionsDir: options.userExtensionsDir,
     spawnSyncImpl: options.spawnSyncImpl ?? spawnSync
   };
@@ -270,6 +273,23 @@ export function createEquaxisDoctorRegistry(options = {}) {
     registry.register(probe.id, probe.name, probe.checkFn, probe.category);
   }
 
+  if (ctx.platform === "win32") {
+    registry.register(
+      "windows-shell",
+      "Windows sandbox shell",
+      ({ env, existsSyncImpl }) => {
+        const { kind } = resolveDefaultPowerShell({ env, existsSyncImpl });
+        if (kind === "pwsh") return { ok: true, detail: "PowerShell 7 (pwsh) found on PATH" };
+        return {
+          ok: true,
+          warning: true,
+          detail: "Using Windows PowerShell 5.1. For UTF-8 defaults, install PowerShell 7 with winget install Microsoft.PowerShell"
+        };
+      },
+      "sandbox"
+    );
+  }
+
   registry.register(
     "provider-credentials",
     "Provider credentials",
@@ -277,6 +297,7 @@ export function createEquaxisDoctorRegistry(options = {}) {
       const source = detectLocalCredentialSource(c.projectRoot, c.cwd, c.env, c.unifiedConfig);
       return {
         ok: true,
+        warning: !source,
         detail: source
           ? `available via ${source}`
           : "none detected locally (set API key env var or run /login)"
@@ -317,7 +338,11 @@ export function createEquaxisDoctorRegistry(options = {}) {
         env: c.env,
         spawnSyncImpl: c.spawnSyncImpl
       });
-      return { ok: true, detail: summarizeProtocolAdapters(discovery) };
+      return {
+        ok: true,
+        warning: Object.values(discovery).some(adapter => !adapter.available),
+        detail: summarizeProtocolAdapters(discovery)
+      };
     },
     "protocols"
   );
@@ -450,6 +475,7 @@ export function createEquaxisDoctorRegistry(options = {}) {
         const list = trust.untrusted.map((item) => `${item.name} [${item.trustLevel}]`).join(", ");
         return {
           ok: true,
+          warning: true,
           detail: `warning: ${trust.untrusted.length} third-party extension(s) require review: ${list} (core-contracted=${trust.coreContractedCount})`
         };
       }

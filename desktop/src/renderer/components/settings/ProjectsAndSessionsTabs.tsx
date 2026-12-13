@@ -1,3 +1,4 @@
+import { ProjectCrossProjectMemoryRow } from "./ProjectCrossProjectMemoryRow";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -34,6 +35,7 @@ import {
   type WorktreeLocationMode
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
+import { redactSessionPreview, resolveSessionDisplayTitle } from "@shared/session-naming";
 import { selectByLocale, useT, type TranslatorFn } from "../../lib/i18n";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { useDesktopStore } from "../../store/useDesktopStore";
@@ -186,19 +188,20 @@ export const ProjectDetailTab: React.FC = () => {
     }
   }, [selectedProject, selectedPath, setSelectedPath]);
 
+  const configProjectPath = selectedProject?.path;
   useEffect(() => {
-    if (!selectedProject) {
+    if (!configProjectPath) {
       loadConfigSeqRef.current += 1;
       setLoading(false);
       setConfig(null);
       setDraft(null);
       return;
     }
-    void loadConfig(selectedProject.path);
+    void loadConfig(configProjectPath);
     return () => {
       loadConfigSeqRef.current += 1;
     };
-  }, [selectedProject?.path, loadConfig]);
+  }, [configProjectPath, loadConfig]);
 
   const isDirty = useMemo(() => {
     if (!config || !draft) return false;
@@ -349,6 +352,7 @@ export const ProjectDetailTab: React.FC = () => {
     return (
       <div className="space-y-5">
         <SettingSection
+          id="projects-list"
           title={t("projects.emptyTitle")}
           description={t("projects.emptyDesc")}
           action={
@@ -454,6 +458,7 @@ export const ProjectDetailTab: React.FC = () => {
 
       {/* Header summary card */}
       <SettingSection
+        id="projects-list"
         title={t("projects.headerTitle", { name: selectedProject.name })}
         description={selectedProject.path}
         action={
@@ -506,6 +511,7 @@ export const ProjectDetailTab: React.FC = () => {
             <button type="button" disabled={!nameInput.trim() || nameInput.trim() === selectedProject.name} onClick={() => void handleRenameProject()} className="h-7 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] disabled:opacity-40">{t("projects.rename")}</button>
           </div>
         </div>
+        <ProjectCrossProjectMemoryRow project={selectedProject.path} exists={selectedProject.exists} />
       </SettingSection>
 
       {manualPathOpen && (
@@ -860,7 +866,8 @@ export const SessionsGovernanceTab: React.FC = () => {
       if (filter === "unassigned" && !item.isUnassigned) return false;
       if (filter === "archived" && !item.archived) return false;
       if (!q) return true;
-      return `${item.name} ${item.firstMessage} ${item.cwd} ${item.registeredProjectName ?? ""} ${item.id}`
+      const title = resolveSessionDisplayTitle(item, item.customName);
+      return `${title} ${redactSessionPreview(item.firstMessage)} ${item.cwd} ${item.registeredProjectName ?? ""} ${item.id}`
         .toLowerCase()
         .includes(q);
     });
@@ -1046,6 +1053,7 @@ export const SessionsGovernanceTab: React.FC = () => {
   return (
     <div className="space-y-5" data-testid="sessions-governance-panel">
       <SettingSection
+        id="unassigned-sessions"
         title={t("sessionsGov.title")}
         description={t("sessionsGov.desc")}
         action={
@@ -1199,6 +1207,7 @@ export const SessionsGovernanceTab: React.FC = () => {
         ) : (
           visibleEntries.map((entry) => {
             const isChecked = selectedIds.has(entry.id);
+            const title = resolveSessionDisplayTitle(entry, entry.customName);
             const targetDefault =
               availableTargetProjects.find((p) => !isSameWorkspacePath(p.path, entry.cwd))?.path ??
               availableTargetProjects[0]?.path ??
@@ -1216,13 +1225,13 @@ export const SessionsGovernanceTab: React.FC = () => {
                     type="checkbox"
                     checked={isChecked}
                     onChange={() => toggleSelect(entry.id)}
-                    aria-label={entry.name}
+                    aria-label={title}
                     className="mt-1 h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent-primary)]"
                   />
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
-                        {entry.customName || entry.name || entry.firstMessage || entry.id}
+                        {title}
                       </span>
                       {entry.isScratchSession ? (
                         <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)]">
@@ -1249,7 +1258,7 @@ export const SessionsGovernanceTab: React.FC = () => {
                     </div>
                     {entry.firstMessage && (
                       <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-secondary)]">
-                        {entry.firstMessage}
+                        {redactSessionPreview(entry.firstMessage)}
                       </div>
                     )}
                     <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-[var(--text-muted)]">

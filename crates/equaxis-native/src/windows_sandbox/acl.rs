@@ -564,6 +564,7 @@ pub(super) struct AclCleanupGuard {
     cap_sid: AlignedSid,
     touched_paths: Vec<PathBuf>,
     labeled_paths: Vec<PathBuf>,
+    pub(super) write_root_warning: Option<String>,
     cleanup_enabled: bool,
     cleaned: bool,
 }
@@ -574,6 +575,7 @@ impl AclCleanupGuard {
             cap_sid,
             touched_paths: Vec::new(),
             labeled_paths: Vec::new(),
+            write_root_warning: None,
             cleanup_enabled,
             cleaned: false,
         }

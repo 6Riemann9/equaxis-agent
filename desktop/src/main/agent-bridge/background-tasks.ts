@@ -56,9 +56,12 @@ export async function getBackgroundTasksSnapshotOperation(ctx: {
       .filter((item) => !isAskUserInteraction(item))
       .map((item) => ({
         id: String(item.id || item.approvalId || ""),
+        ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
         toolName: String(item.toolName ?? "tool"),
         summary: String(item.summary ?? ""),
         risk: String(item.risk ?? "high"),
+        ...(item.timeoutMs !== undefined ? { timeoutMs: item.timeoutMs } : {}),
+        ...(item.reason ? { reason: item.reason } : {}),
         createdAt: String(item.createdAt ?? new Date().toISOString()),
         status: String(item.status ?? "pending"),
         sessionId: hs.sessionId,
@@ -126,6 +129,9 @@ export async function getBackgroundTasksSnapshotOperation(ctx: {
       status,
       isRunning: runtime.isRunning,
       startedAt: runtime.startedAt,
+      ...(!managedByHub && runtime.isRunning && runtime.runStartedAtMs != null
+        ? { runStartedAtMs: runtime.runStartedAtMs }
+        : {}),
       elapsedMs,
       lastCursor: runtime.backend.getLastCursor?.() ?? 0,
       managedByHub,

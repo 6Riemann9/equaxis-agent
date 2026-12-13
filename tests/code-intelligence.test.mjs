@@ -483,7 +483,7 @@ test("context-hygiene: 超大 tool_result 自动转储与头尾预览，session_
   });
   assert.ok(byteSpill.content[0].text.length < widePayload.length);
   assert.ok(fs.existsSync(path.join(toolOutputsDir, "call_bytes.log")));
-  assert.match(byteSpill.content[0].text, /read\(\{[\s\S]*offset:\s*1[\s\S]*limit:\s*200/);
+  assert.match(byteSpill.content[0].text, /超长单行文本/);
 
   // 4.1) read 工具溢写额外提示针对原文件传 offset/limit；settings_panel / web_crawl 享受 2x 字节与 3x 行数宽限
   const readSpill = await pi.emit("tool_result", {
@@ -592,4 +592,87 @@ test("context-hygiene 读取工作区 compaction.contextHygiene 自定义阈值"
   });
   assert.equal(res.details?.contextHygieneSpilled, true);
   assert.match(res.content[0].text, /read\(\{[\s\S]*offset:\s*21[\s\S]*limit:\s*200/);
+});
+
+test("context-hygiene: bash/read 带 structuredContent 仍触发溢写，且提炼中间报错栈与处理超长单行", async (t) => {
+  const cwd = makeTempWorkspace("hygiene-structured-");
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  const pi = createMockPi(cwd);
+  contextHygieneExtension(pi);
+
+  // 1) bash 携带 structuredContent 且中间省略段包含 ANSI 报错行，应溢写并提炼关键报错
+  const bashLines = Array.from({ length: 360 }, (_, i) => {
+    if (i < 20) return "compiling";
+    if (i === 180) return "\u001B[31mAssertionError: expected 200 to equal 500\u001B[0m";
+    if (i === 181) return "    at src/hub-daemon/managed-sessions.mjs:495:11";
+    return `log_line_${i + 1}`;
+  }).join("\n");
+  const bashRes = await pi.emit("tool_result", {
+    type: "tool_result",
+    toolCallId: "bash_structured_1",
+    toolName: "bash",
+    structuredContent: { exitCode: 1, output: bashLines },
+    content: [{ type: "text", text: bashLines }],
+    isError: true
+  });
+  assert.equal(bashRes?.details?.contextHygieneSpilled, true, "bash 带 structuredContent 不得跳过溢写");
+  assert.match(bashRes.content[0].text, /关键报错\/异常摘录/);
+  assert.match(bashRes.content[0].text, /L181: AssertionError: expected 200 to equal 500/);
+  assert.match(bashRes.content[0].text, /offset:\s*79,\s*limit:\s*200/);
+  assert.doesNotMatch(bashRes.content[0].text, /\u001B\[/, "预览应剥离 ANSI 转义序列");
+
+  // 2) 非文本主工具（如自定义 MCP）携带 structuredContent 仍保持透传不破坏结构化协议
+  const mcpRes = await pi.emit("tool_result", {
+    type: "tool_result",
+    toolCallId: "mcp_structured_1",
+    toolName: "mcp__crm__query",
+    structuredContent: { rows: [1, 2, 3] },
+    content: [{ type: "text", text: "x\n".repeat(400) }],
+    isError: false
+  });
+  assert.equal(mcpRes.details?.contextHygieneSpilled, undefined, "第三方 MCP structuredContent 工具应继续透传");
+
+  // 3) 超长单行 minified JSON 不得误提示 read(offset: 1)
+  const giantSingleLine = JSON.stringify({ payload: "A".repeat(40_000) });
+  const singleRes = await pi.emit("tool_result", {
+    type: "tool_result",
+    toolCallId: "single_line_json_1",
+    toolName: "read",
+    structuredContent: { content: giantSingleLine },
+    content: [{ type: "text", text: giantSingleLine }],
+    isError: false
+  });
+  assert.equal(singleRes?.details?.contextHygieneSpilled, true);
+  assert.match(singleRes.content[0].text, /超长单行文本/);
+  assert.doesNotMatch(singleRes.content[0].text, /offset:\s*1,\s*limit:\s*200/);
+});
+test("LSP server exiting during initialization rejects pending calls without crashing the CLI", async t => {
+  const cwd = makeTempWorkspace("eq-lsp-exit-");
+  const pool = createLspSessionPool({
+    resolveServerSpec:()=>({command:process.execPath,args:["-e","process.exit(0)"]}),
+    requestTimeoutMs:10000
+  });
+  t.after(async()=>{await pool.disposeAll();fs.rmSync(cwd,{recursive:true,force:true,maxRetries:5});});
+  const start = Date.now();
+  await pool.didOpen({filePath:path.join(cwd,"file.ts"),workspaceRoot:cwd,text:"const x=1;"});
+  assert.ok(Date.now()-start<7000);
+});
+
+test("large JS reads and multi-file grep surface deferred tools once, without changing JSON payloads",async t=>{
+  const cwd=makeTempWorkspace("eq-hint-");
+  t.after(()=>fs.rmSync(cwd,{recursive:true,force:true,maxRetries:3}));
+  const pi=createMockPi(cwd);
+  contextHygieneExtension(pi);
+  const event={type:"tool_result",toolName:"read",input:{path:"src/a.ts"},toolCallId:"hint",
+    details:{truncation:{truncated:true}},content:[{type:"text",text:"const x=1;"}]};
+  const read=await pi.emit("tool_result",event);
+  assert.match(read.content.at(-1).text,/tool_search/);
+  assert.ok(read.details.codeGraphHintAttached);
+  const again=await pi.emit("tool_result",{...event,...read});
+  assert.equal(again.content.length,read.content.length);
+  const grep=await pi.emit("tool_result",{...event,toolName:"grep",toolCallId:"grep-files",
+    content:[{type:"text",text:"a.ts:2: foo\nb.js:3: foo\nc.cjs:4: foo\n".repeat(600)}]});
+  assert.match(grep.content.map(c=>c.text).join(" "),/ast_rename/);
+  const json=await pi.emit("tool_result",{...event,content:[{type:"text",text:'{"k":1}'}]});
+  assert.equal(json.content.length,1);
 });

@@ -1,3 +1,4 @@
+import { autoAnchor, detectMemoryDrift } from "./drift.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -185,6 +186,7 @@ export function executeMemoryCommand(
   memoryRoot,
   input,
   {
+    cwd,
     now = () => Date.now(),
     maxFiles = MEMORY_LIMITS.MAX_MEMORY_FILES,
     maxFileBytes = MEMORY_LIMITS.MAX_FILE_BYTES,
@@ -255,7 +257,10 @@ export function executeMemoryCommand(
     const rendered = formatLineNumbered(lines, startLine, endLine);
     const age = describeMemoryAge(stat.mtimeMs, now());
     const header = `File /memories/${target.relPath} (lines ${rendered.from}-${rendered.to} of ${lines.length}, updated ${age.label}):`;
-    const footer = age.stale ? `\n[${age.warning}]` : "";
+    const parsed = parseFrontmatter(raw,target.relPath);
+    const {drift} = detectMemoryDrift([{...parsed,age}],cwd)[0];
+    const footer = (drift ? "\n["+drift.warning+"]" : age.stale ? "\n["+age.warning+"]" : "") +
+      (parsed.rationale ? "\nRationale: "+parsed.rationale : "");
     return {
       ok: true,
       command: "view",
@@ -264,6 +269,7 @@ export function executeMemoryCommand(
       kind: "file",
       totalLines: lines.length,
       age,
+      ...(drift?{drift}:{}),
       content: raw,
       output: `${header}\n${rendered.text}${footer}`
     };
@@ -336,6 +342,18 @@ export function executeMemoryCommand(
           effectiveText = candidateText;
           effectiveBytes = candidateCheck.bytes;
           frontmatterNormalized = true;
+        }
+      } else if (cwd && parsed.relatedFiles?.length && !parsed.anchorCommit) {
+        // 含 relatedFiles 但未写 anchorCommit 时自动锚定当前 Git HEAD，确保未来代码变更可被漂移检测捕获
+        const sha = autoAnchor(cwd);
+        if (sha) {
+          const anchoredText = effectiveText.replace(/^---\r?\n([\s\S]*?)\r?\n---/, `---\n$1\nanchorCommit: ${sha}\n---`);
+          const candidateCheck = checkMemoryFileByteLimit(anchoredText, maxFileBytes);
+          if (candidateCheck.ok && anchoredText !== effectiveText) {
+            effectiveText = anchoredText;
+            effectiveBytes = candidateCheck.bytes;
+            frontmatterNormalized = true;
+          }
         }
       }
     }

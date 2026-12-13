@@ -31,6 +31,11 @@ export function resolveEquaxisUserHomeDir(
   return envHome ? path.resolve(envHome) : os.homedir();
 }
 
+export function encodeSessionDirName(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  return `--${resolved.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
+
 /**
  * 解析 Equaxis Agent 配置目录（`<home>/.equaxis/agent`；未显式传入 `homeDir` 时优先尊崇 `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR`）。
  */

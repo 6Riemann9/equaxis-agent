@@ -4,11 +4,13 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { containsSecretLikeInput } from "../../src/policy.mjs";
-import { beforeAgentStartText, stripEquaxisControlBlocks } from "../../src/pi-event-utils.mjs";
+import { defaultUserSkillsDir } from "#protocol/equaxis-paths";
+import { beforeAgentStartText, isBeforeAgentStartUserRun, stripEquaxisControlBlocks } from "../../src/pi-event-utils.mjs";
 import {
   deriveSkillFromRun,
   loadSkillsFromDirectory,
   renderSkillBlock,
+  requestedSkillNames,
   selectRelevantSkills
 } from "../../src/skill-store.mjs";
 import { applySkillCandidateGuarded, createSkillCandidate } from "../../src/skill-lifecycle.mjs";
@@ -30,6 +32,7 @@ interface LoadedSkill {
   body: string;
   filePath: string;
   baseDir: string;
+  retired?: boolean;
   score?: number;
   estimatedTokens?: number;
   mcpServers?: Array<{
@@ -105,10 +108,10 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
     }
   }
 
-  function loadSkills(): LoadedSkill[] {
+  function loadSkills(dir = skillsDir): LoadedSkill[] {
     if (!config.enabled) return [];
     try {
-      return loadSkillsFromDirectory(skillsDir);
+      return loadSkillsFromDirectory(dir);
     } catch (error) {
       services.trace.record({} as ExtensionContext, "skills_load_failed", { error: String(error) });
       return [];
@@ -138,10 +141,30 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
     syncWorkspace(ctx);
     const promptText = stripEquaxisControlBlocks(beforeAgentStartText(event));
     runGoal.current = promptText.slice(0, 120);
-    if (!config.enabled || !config.autoInject) return;
-    const skills = loadSkills();
+    if (!config.enabled) return;
+    const requested = isBeforeAgentStartUserRun(event) ? requestedSkillNames(promptText) : new Set<string>();
+    if (!config.autoInject && !requested.size) return;
+    const workspace = loadSkills();
+    let skills = workspace;
+    if (requested.size) {
+      // Match the desktop catalog's precedence. Only explicitly named skills are
+      // eligible outside the configured workspace directory.
+      const named = new Map<string, LoadedSkill>();
+      const collect = (items: LoadedSkill[]) => {
+        for (const item of items) {
+          if (requested.has(item.name) && !item.retired && !named.has(item.name)) named.set(item.name, item);
+        }
+      };
+      collect(loadSkills(defaultUserSkillsDir()));
+      collect(workspace);
+      const legacy = path.join(services.paths.workspace, ".pi", "skills");
+      if (named.size < requested.size && skillsDir !== legacy) collect(loadSkills(legacy));
+      skills = [...named.values()];
+      if (config.autoInject) skills.push(...workspace.filter((item) => !named.has(item.name)));
+    }
     if (!skills.length) return;
     const { selected } = selectRelevantSkills(skills, promptText, {
+      requestedNames: requested,
       maxTokens: config.maxContextTokens,
       requiredNames: config.requiredNames
     });

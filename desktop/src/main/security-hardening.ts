@@ -162,13 +162,22 @@ export function installSessionPermissionHandlers(
       handler: (webContents: unknown, permission: string, requestingOrigin: string, details: any) => boolean
     ) => void;
   } | null | undefined,
-  options: TrustedOriginOptions & { isVoiceMediaAllowed?: () => boolean } = {}
+  options: TrustedOriginOptions & {
+    isVoiceMediaAllowed?: () => boolean;
+    isManagedWebContents?: (webContents: unknown) => boolean;
+  } = {}
 ): void {
   if (!targetSession) return;
 
-  const isPermissionPermitted = (originUrl: string | undefined | null, permission: string): boolean => {
+  const isPermissionPermitted = (
+    originUrl: string | undefined | null, permission: string, webContents: unknown, isMainFrame?: boolean
+  ): boolean => {
+    if (isMainFrame === false) return false;
     if (!isTrustedAppOrigin(originUrl, options)) {
       return false;
+    }
+    if (permission === "local-fonts") {
+      return isMainFrame === true && Boolean(options.isManagedWebContents?.(webContents));
     }
     if (ALLOWED_MAIN_ORIGIN_PERMISSIONS.has(permission)) {
       return true;
@@ -181,31 +190,24 @@ export function installSessionPermissionHandlers(
 
   if (typeof targetSession.setPermissionCheckHandler === "function") {
     targetSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
-      if ((details as { isMainFrame?: boolean } | undefined)?.isMainFrame === false) {
-        return false;
-      }
       const origin =
         requestingOrigin ||
         details?.securityOrigin ||
         details?.requestingUrl ||
         (webContents as { getURL?: () => string })?.getURL?.() ||
         "";
-      return isPermissionPermitted(origin, permission);
+      return isPermissionPermitted(origin, permission, webContents, details?.isMainFrame);
     });
   }
 
   if (typeof targetSession.setPermissionRequestHandler === "function") {
     targetSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
-      if ((details as { isMainFrame?: boolean } | undefined)?.isMainFrame === false) {
-        callback(false);
-        return;
-      }
       const origin =
         details?.securityOrigin ||
         details?.requestingUrl ||
         (webContents as { getURL?: () => string })?.getURL?.() ||
         "";
-      callback(isPermissionPermitted(origin, permission));
+      callback(isPermissionPermitted(origin, permission, webContents, details?.isMainFrame));
     });
   }
 }

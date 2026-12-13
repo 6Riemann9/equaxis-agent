@@ -26,7 +26,9 @@ let bundlePromise = null;
 async function loadTestModules() {
   if (!bundlePromise) {
     bundlePromise = (async () => {
-      const storeStubPath = path.join(tmpDir, "store-stub.ts");
+      // esbuild resolves entry points through symlinks. Use the same canonical
+      // file for the store import when node_modules is a worktree junction.
+      const storeStubPath = path.join(fs.realpathSync(tmpDir), "store-stub.ts");
       fs.writeFileSync(
         storeStubPath,
         `

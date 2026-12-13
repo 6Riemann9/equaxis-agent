@@ -70,6 +70,7 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
   let config = services.config.goalState as GoalStateConfig;
   let store: GoalStore | null = null;
   let stopSettledListener: (() => void) | null = null;
+  let needsGoalInject = true;
 
   function trace(ctx: ExtensionContext, event: string, data: Record<string, unknown> = {}): void {
     services.trace.record(ctx, event, data);
@@ -89,6 +90,7 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
     config = services.config.goalState as GoalStateConfig;
     if (!config.enabled) return;
     store = null;
+    needsGoalInject = true;
     const current = ensureStore();
     const status = current.status();
     trace(ctx, "goal_state_loaded", {
@@ -120,10 +122,40 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
     });
   });
 
+  pi.on("session_compact", () => {
+    needsGoalInject = true;
+  });
+
+  pi.on("before_agent_start", () => {
+    if (!config.enabled || !needsGoalInject) return;
+    needsGoalInject = false;
+    const status = ensureStore().status();
+    const active = status.active;
+    if (!active || active.completedAt) return;
+    const gates = active.openGates.length
+      ? `Open gates: ${active.openGates.map((g) => `${g.name} (${g.kind})`).join(", ")}`
+      : "Open gates: none";
+    const text = [
+      "<equaxis_active_goal>",
+      `Goal [${active.id}]: ${active.objective}`,
+      gates,
+      `Todos: ${active.todos.open} open / ${active.todos.claimed} claimed / ${active.todos.done} done · Evidence: ${active.evidenceCount}`,
+      "</equaxis_active_goal>"
+    ].join("\n");
+    return {
+      message: {
+        customType: "equaxis-active-goal",
+        display: false,
+        content: text
+      }
+    };
+  });
+
   pi.on("session_shutdown", () => {
     stopSettledListener?.();
     stopSettledListener = null;
     store = null;
+    needsGoalInject = true;
   });
 
   pi.registerTool({
@@ -145,6 +177,115 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
       return {
         content: [{ type: "text", text }],
         details: { enabled: true, status }
+      };
+    }
+  });
+
+  // 惰性 goal_manage 工具（严格 defaultActive: false 且无 promptSnippet/promptGuidelines，保护 KV Prefix Cache）
+  pi.registerTool({
+    name: "goal_manage",
+    label: "Goal Manage",
+    defaultActive: false,
+    description:
+      "Create, update, record evidence, manage todos/gates/handoff, or complete the durable project goal in goal-state.json.",
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal("activate"),
+        Type.Literal("update"),
+        Type.Literal("gate"),
+        Type.Literal("add_todo"),
+        Type.Literal("claim_todo"),
+        Type.Literal("complete_todo"),
+        Type.Literal("evidence"),
+        Type.Literal("handoff"),
+        Type.Literal("complete")
+      ]),
+      id: Type.Optional(Type.String({ description: "Goal ID (optional; defaults to active goal or auto-generated on activate)" })),
+      objective: Type.Optional(Type.String({ description: "Goal objective text" })),
+      nextAction: Type.Optional(Type.String({ description: "Next actionable step for resume/handoff" })),
+      gateName: Type.Optional(Type.String({ description: "Gate name (for action=gate)" })),
+      gateStatus: Type.Optional(Type.Union([Type.Literal("open"), Type.Literal("satisfied"), Type.Literal("blocked")])),
+      question: Type.Optional(Type.String({ description: "Gate question or resolution detail" })),
+      todoId: Type.Optional(Type.String({ description: "Todo ID (for claim_todo / complete_todo)" })),
+      text: Type.Optional(Type.String({ description: "Todo text / evidence detail / completion summary / handoff note" })),
+      kind: Type.Optional(Type.String({ description: "Evidence kind (e.g. test, review, benchmark) or gate kind" })),
+      owner: Type.Optional(Type.String({ description: "Owner / handoff recipient" })),
+      artifactPath: Type.Optional(Type.String({ description: "Optional artifact path for evidence" }))
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx): Promise<AgentToolResult<Record<string, unknown>>> {
+      if (!config.enabled) {
+        return {
+          content: [{ type: "text", text: "Goal state is disabled (.equaxis/equaxis.json goalState.enabled)." }],
+          details: { enabled: false, ok: false }
+        };
+      }
+      const current = ensureStore();
+      const targetId = () => {
+        if (typeof params.id === "string" && params.id.trim()) return params.id.trim();
+        return activeOrThrow(current).id;
+      };
+      let out: unknown;
+      switch (params.action) {
+        case "activate": {
+          const obj = String(params.objective ?? params.text ?? "").trim();
+          if (!obj) throw new Error("activate requires objective");
+          out = current.activateGoal({ id: params.id, objective: obj, quota: parseQuota(config) });
+          break;
+        }
+        case "update": {
+          out = current.updateGoal(targetId(), {
+            ...(params.objective ? { objective: params.objective } : {}),
+            ...(params.nextAction !== undefined ? { nextAction: params.nextAction } : {})
+          });
+          break;
+        }
+        case "gate": {
+          const name = String(params.gateName ?? "").trim();
+          if (!name) throw new Error("gate requires gateName");
+          const status = params.gateStatus ?? "open";
+          out = current.setGate(targetId(), name, {
+            status,
+            question: status === "open" ? (params.question ?? params.text ?? "") : "",
+            resolution: status !== "open" ? (params.question ?? params.text ?? "") : "",
+            ...(params.kind ? { kind: params.kind } : {})
+          });
+          break;
+        }
+        case "add_todo": {
+          out = current.addTodo(targetId(), { text: String(params.text ?? "").trim() });
+          break;
+        }
+        case "claim_todo": {
+          if (!params.todoId) throw new Error("claim_todo requires todoId");
+          out = current.claimTodo(targetId(), params.todoId, { owner: params.owner || "agent" });
+          break;
+        }
+        case "complete_todo": {
+          if (!params.todoId) throw new Error("complete_todo requires todoId");
+          out = current.completeTodo(targetId(), params.todoId, { evidence: params.text ?? "" });
+          break;
+        }
+        case "evidence": {
+          out = current.appendEvidence(targetId(), {
+            kind: String(params.kind ?? "progress").trim() || "progress",
+            detail: String(params.text ?? "").trim(),
+            ...(params.artifactPath ? { artifactPath: params.artifactPath } : {})
+          });
+          break;
+        }
+        case "handoff": {
+          out = current.handoff(targetId(), { to: String(params.owner ?? "next-session").trim(), note: params.text ?? "" });
+          break;
+        }
+        case "complete": {
+          out = current.completeGoal(targetId(), { summary: params.text ?? "" });
+          break;
+        }
+      }
+      if (ctx) trace(ctx, "goal_managed", { action: params.action });
+      return {
+        content: [{ type: "text", text: JSON.stringify({ ok: true, action: params.action, result: out }, null, 2) }],
+        details: { ok: true, action: params.action, result: out }
       };
     }
   });

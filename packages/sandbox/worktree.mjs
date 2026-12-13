@@ -193,8 +193,147 @@ export function syncWorktreeIncludes(projectRoot, targetWorktree) {
   return copied;
 }
 
+const WORKTREE_DEP_MAX_LINKS = 32;
+
+function discoverDependencyDirs(projectRoot) {
+  const rootAbs = path.resolve(projectRoot);
+  const found = [];
+  const checkAndPush = (relDir) => {
+    if (found.length >= WORKTREE_DEP_MAX_LINKS) return;
+    const abs = path.join(rootAbs, relDir);
+    try {
+      const stat = fs.lstatSync(abs);
+      if (stat.isDirectory() && !stat.isSymbolicLink()) {
+        found.push(relDir.replaceAll("\\", "/"));
+      }
+    } catch {
+      // catch-ok: 依赖目录不存在时跳过
+    }
+  };
+  checkAndPush("node_modules");
+  let topEntries = [];
+  try {
+    topEntries = fs.readdirSync(rootAbs, { withFileTypes: true });
+  } catch {
+    // catch-ok: 无法列出主仓顶层目录时仅检查根 node_modules
+    return found;
+  }
+  for (const entry of topEntries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "target") continue;
+    checkAndPush(path.join(entry.name, "node_modules"));
+    if (entry.name === "packages" || entry.name === "apps" || entry.name === "services") {
+      try {
+        for (const sub of fs.readdirSync(path.join(rootAbs, entry.name), { withFileTypes: true })) {
+          if (!sub.isDirectory() || sub.isSymbolicLink() || sub.name.startsWith(".")) continue;
+          checkAndPush(path.join(entry.name, sub.name, "node_modules"));
+        }
+      } catch {
+        // catch-ok: 子包目录不可读时安全跳过
+      }
+    }
+  }
+  return found;
+}
+
+async function appendExcludeRulesToWorktreeGit(execImpl, targetWorktree, relDirs) {
+  if (!relDirs.length) return;
+  try {
+    const excludePathRes = await execGitAllowExit(execImpl, ["rev-parse", "--git-path", "info/exclude"], targetWorktree);
+    if (excludePathRes.code !== 0 || !excludePathRes.stdout.trim()) return;
+    const rawExclude = excludePathRes.stdout.trim();
+    const excludeFile = path.isAbsolute(rawExclude) ? rawExclude : path.resolve(targetWorktree, rawExclude);
+    fs.mkdirSync(path.dirname(excludeFile), { recursive: true });
+    const existing = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, "utf8") : "";
+    const existingLines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
+    const additions = [];
+    for (const rel of relDirs) {
+      const rule = `${rel.replace(/\/+$/, "")}/`;
+      if (!existingLines.has(rule) && !existingLines.has(rel)) {
+        additions.push(rule);
+        existingLines.add(rule);
+      }
+    }
+    if (additions.length === 0) return;
+    const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+    fs.appendFileSync(excludeFile, `${prefix}${additions.join("\n")}\n`, "utf8");
+  } catch {
+    // catch-ok: 追加 worktree 依赖排除规则失败不影响主流程
+  }
+}
+
 /**
- * 创建隔离 Git Worktree（严格校验分支名防 `-` 选项注入 + `.worktreeinclude` 同步）。
+ * 在新 worktree 内为主仓已安装的 `node_modules`（含一级子包）创建只读目录 junction/symlink，
+ * 避免 Worker 在隔离 worktree 内执行测试/类型检查时因缺少依赖而全部失败，并自动加入 git exclude。
+ */
+export async function linkWorktreeDependencies(projectRoot, targetWorktree, options = {}) {
+  const execImpl = options.execImpl ?? execFile;
+  const resolvedRoot = path.resolve(projectRoot);
+  const resolvedWt = path.resolve(targetWorktree);
+  const candidates = discoverDependencyDirs(resolvedRoot);
+  if (candidates.length === 0) return [];
+  const linked = [];
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  for (const relDir of candidates) {
+    const srcAbs = path.join(resolvedRoot, relDir);
+    const dstAbs = path.join(resolvedWt, relDir);
+    const dstParent = path.dirname(dstAbs);
+    if (!fs.existsSync(dstParent)) continue;
+    try {
+      fs.lstatSync(dstAbs);
+      continue; // 已存在目录或链接，不覆盖
+    } catch {
+      // catch-ok: 目标路径尚不存在时继续创建依赖链接
+    }
+    try {
+      fs.symlinkSync(srcAbs, dstAbs, linkType);
+      linked.push(relDir);
+    } catch {
+      // catch-ok: 平台权限受限无法创建依赖链接时静默跳过，不阻断 worktree 创建
+    }
+  }
+  if (linked.length > 0) {
+    await appendExcludeRulesToWorktreeGit(execImpl, resolvedWt, linked);
+  }
+  return linked;
+}
+
+function unlinkWorktreeDependencyLinks(targetWorktree) {
+  if (!targetWorktree || !fs.existsSync(targetWorktree)) return;
+  const tryUnlink = (dirPath) => {
+    try {
+      const stat = fs.lstatSync(dirPath);
+      if (stat.isSymbolicLink()) {
+        fs.unlinkSync(dirPath);
+      }
+    } catch {
+      // catch-ok: 依赖链接不存在或已被移除时跳过
+    }
+  };
+  tryUnlink(path.join(targetWorktree, "node_modules"));
+  try {
+    for (const entry of fs.readdirSync(targetWorktree, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "target") continue;
+      tryUnlink(path.join(targetWorktree, entry.name, "node_modules"));
+      if (entry.name === "packages" || entry.name === "apps" || entry.name === "services") {
+        try {
+          for (const sub of fs.readdirSync(path.join(targetWorktree, entry.name), { withFileTypes: true })) {
+            if (!sub.isDirectory() || sub.isSymbolicLink() || sub.name.startsWith(".")) continue;
+            tryUnlink(path.join(targetWorktree, entry.name, sub.name, "node_modules"));
+          }
+        } catch {
+          // catch-ok: 遍历子包目录失败时安全忽略
+        }
+      }
+    }
+  } catch {
+    // catch-ok: 遍历 worktree 清理依赖链接失败不影响后续目录移除
+  }
+}
+
+/**
+ * 创建隔离 Git Worktree（严格校验分支名防 `-` 选项注入 + `.worktreeinclude` 同步 + 依赖目录共享链接）。
  */
 export async function createWorktree(projectRoot, id, options = {}) {
   const execImpl = options.execImpl ?? execFile;
@@ -213,6 +352,9 @@ export async function createWorktree(projectRoot, id, options = {}) {
 
   if (options.includeSync) {
     syncWorktreeIncludes(projectRoot, target);
+  }
+  if (options.linkDependencies !== false) {
+    await linkWorktreeDependencies(projectRoot, target, { execImpl });
   }
   ensureGitInfoExcludeRules(target, { ownPackageRoot: options.ownPackageRoot ?? OWN_PACKAGE_ROOT });
   return target;
@@ -250,6 +392,8 @@ export async function inspectWorktreeDirty(targetWorktree, options = {}) {
 export async function removeWorktree(projectRoot, id, options = {}) {
   const execImpl = options.execImpl ?? execFile;
   const target = worktreePath(projectRoot, id);
+  // 删除 worktree 前先安全解除依赖目录 junction/symlink，杜绝任何跟随删除主仓依赖的可能
+  unlinkWorktreeDependencyLinks(target);
   try {
     await execGit(execImpl, ["worktree", "remove", "--force", target], projectRoot);
   } catch {
@@ -604,10 +748,15 @@ export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, may
 
   const dryRun = opts.dryRun === true;
   const autoCommit = opts.autoCommit === true;
-  const mode = opts.mode === "squash" || opts.mode === "ff-only" ? opts.mode : "merge";
+  const mode =
+    opts.mode === "squash" || opts.mode === "ff-only" || opts.mode === "rebase"
+      ? opts.mode
+      : "merge";
   const commitMessage = String(opts.commitMessage ?? `chore(swarm): merge ${sourceBranch ?? "worktree"}`).trim();
 
   let sourceRef = sourceBranch ?? sourceHeadSha;
+  let precheckSourceRef = sourceRef;
+  let needsAutoCommit = false;
   if (targetWorktree && fs.existsSync(targetWorktree)) {
     const dirtyInfo = await inspectWorktreeDirty(targetWorktree, { execImpl });
     if (dirtyInfo.dirty) {
@@ -628,18 +777,13 @@ export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, may
           summary: `Worktree has ${dirtyInfo.files.length} uncommitted file(s)`
         };
       }
-      if (dryRun) {
-        sourceRef = await buildEphemeralDirtyCommit(execImpl, targetWorktree, commitMessage);
-      } else {
-        await execGit(execImpl, ["add", "-A"], targetWorktree);
-        await execGit(execImpl, ["commit", "-m", commitMessage], targetWorktree);
-        sourceHeadSha = (await execGit(execImpl, ["rev-parse", "HEAD"], targetWorktree)).stdout.trim();
-        sourceRef = sourceBranch ?? sourceHeadSha;
-      }
+      // 无论是否 dryRun，先用无副作用临时 commit 做 merge-tree 冲突预检，避免冲突时污染 Worker 分支
+      precheckSourceRef = await buildEphemeralDirtyCommit(execImpl, targetWorktree, commitMessage);
+      needsAutoCommit = true;
     }
   }
 
-  const precheck = await runMergeTreePrecheck(execImpl, resolvedRoot, targetBranch, sourceRef);
+  const precheck = await runMergeTreePrecheck(execImpl, resolvedRoot, targetBranch, precheckSourceRef);
   if (!precheck.ok) {
     return {
       ok: false,
@@ -647,7 +791,7 @@ export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, may
       dryRun,
       precheckPassed: false,
       conflicted: true,
-      conflicts: precheck.conflicts,
+      conflicts: precheck.conflicts.slice(0, 20),
       conflictedFiles: precheck.conflictedFiles,
       sourceBranch,
       targetBranch,
@@ -669,8 +813,16 @@ export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, may
       mode,
       sourceBranch,
       targetBranch,
-      summary: `Clean merge precheck passed (${sourceBranch ?? sourceRef} -> ${targetBranch})`
+      summary: `Clean merge precheck passed (${sourceBranch ?? precheckSourceRef} -> ${targetBranch})`
     };
+  }
+
+  // 仅在冲突预检全部通过后，再将 worktree 脏改动真正提交到 Worker 分支
+  if (needsAutoCommit && targetWorktree && fs.existsSync(targetWorktree)) {
+    await execGit(execImpl, ["add", "-A"], targetWorktree);
+    await execGit(execImpl, ["commit", "-m", commitMessage], targetWorktree);
+    sourceHeadSha = (await execGit(execImpl, ["rev-parse", "HEAD"], targetWorktree)).stdout.trim();
+    sourceRef = sourceBranch ?? sourceHeadSha;
   }
 
   if (opts.targetBranch && currentRootBranch !== targetBranch) {
@@ -684,6 +836,31 @@ export async function mergeWorktreeBranch(projectRoot, branchOrOptions = {}, may
       await execGit(execImpl, ["commit", "-m", commitMessage], resolvedRoot);
     }
   } else if (mode === "ff-only") {
+    await execGit(execImpl, ["merge", "--ff-only", sourceRef], resolvedRoot);
+  } else if (mode === "rebase") {
+    if (!targetWorktree || !fs.existsSync(targetWorktree)) {
+      throw new Error('mergeWorktreeBranch mode="rebase" requires an existing worktreePath');
+    }
+    const rebaseRes = await execGitAllowExit(execImpl, ["rebase", targetBranch], targetWorktree);
+    if (rebaseRes.code !== 0) {
+      await execGitAllowExit(execImpl, ["rebase", "--abort"], targetWorktree);
+      return {
+        ok: false,
+        merged: false,
+        dryRun: false,
+        precheckPassed: true,
+        conflicted: true,
+        conflicts: [rebaseRes.stderr.trim() || rebaseRes.stdout.trim() || "git rebase failed"].filter(Boolean),
+        conflictedFiles: [],
+        mode,
+        sourceBranch,
+        targetBranch,
+        error: `Rebase onto ${targetBranch} failed and was aborted cleanly`,
+        summary: `Rebase conflict onto ${targetBranch} (aborted)`
+      };
+    }
+    sourceHeadSha = (await execGit(execImpl, ["rev-parse", "HEAD"], targetWorktree)).stdout.trim();
+    sourceRef = sourceBranch ?? sourceHeadSha;
     await execGit(execImpl, ["merge", "--ff-only", sourceRef], resolvedRoot);
   } else {
     await execGit(execImpl, ["merge", "--no-edit", "-m", commitMessage, sourceRef], resolvedRoot);

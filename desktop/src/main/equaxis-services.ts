@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { publicEndpointOrigin } from "../shared/privacy-endpoint.js";
 import type {
   ApprovalDecision,
   ApprovalItem,
@@ -15,7 +16,8 @@ import type {
   MemoryGraphEdge,
   MemoryGraphNode,
   MemorySearchItem,
-  MemoryStatsData
+  MemoryStatsData,
+  SandboxCapabilityProfile
 } from "../shared/protocol.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import { detectSandboxEnvironment } from "./permission-modes.js";
@@ -82,6 +84,7 @@ interface ApprovalQueueModule {
     traceDir?: string
   ) => Array<{
     requestId: string;
+    toolCallId?: string;
     toolName: string;
     summary?: string;
     reason?: string;
@@ -93,7 +96,7 @@ interface ApprovalQueueModule {
     traceDir: string,
     requestId: string,
     decision: "approve" | "deny",
-    meta?: { note?: string } | null
+    meta?: { note?: string; exclusive?: boolean } | null
   ) => string;
 }
 
@@ -292,6 +295,62 @@ export class EquaxisServices {
     return detectSandboxEnvironment();
   }
 
+  /**
+   * 轻量解析本机工具执行的真实 OS 沙箱能力概况，避免 Windows 上仅凭 /.dockerenv 恒报宿主机。
+   */
+  resolveSandboxProfile(engineHealth?: { ok?: boolean; engine?: string }): SandboxCapabilityProfile {
+    if (this.isSandboxed()) {
+      return {
+        backend: "container",
+        kernelIsolated: true,
+        networkIsolationMode: "kernel-none",
+        detail: "Process running inside isolated container/sandbox"
+      };
+    }
+    if (process.platform === "win32") {
+      if (engineHealth?.ok && engineHealth.engine === "rust") {
+        return {
+          backend: "windows-appcontainer",
+          kernelIsolated: false,
+          networkIsolationMode: "proxy-env",
+          detail: "Windows native sandbox available (AppContainer / Restricted Token)"
+        };
+      }
+      return {
+        backend: "windows-restricted-token",
+        kernelIsolated: false,
+        networkIsolationMode: "proxy-env",
+        detail: "Windows native sidecar unavailable; fallback sandbox policy"
+      };
+    }
+    if (process.platform === "darwin") {
+      if (fs.existsSync("/usr/bin/sandbox-exec")) {
+        return {
+          backend: "seatbelt",
+          kernelIsolated: true,
+          networkIsolationMode: "proxy-env",
+          detail: "macOS Seatbelt (sandbox-exec) ready"
+        };
+      }
+    }
+    if (process.platform === "linux") {
+      if (fs.existsSync("/usr/bin/bwrap") || fs.existsSync("/bin/bwrap")) {
+        return {
+          backend: "bwrap",
+          kernelIsolated: true,
+          networkIsolationMode: "kernel-none",
+          detail: "Linux Bubblewrap (bwrap) ready"
+        };
+      }
+    }
+    return {
+      backend: "host",
+      kernelIsolated: false,
+      networkIsolationMode: "full",
+      detail: "Host process execution"
+    };
+  }
+
   getVersions(): { equaxisVersion: string; piVersion: string } {
     const rootPkg = readJsonSafe(path.join(this.repoRoot, "package.json"));
     const piPkg = readJsonSafe(
@@ -366,6 +425,7 @@ export class EquaxisServices {
       limit: 2000
     });
     const otlpCfg = obsMod.resolveOtlpConfig(obsCfg.otlp, process.env);
+    const otlpOrigin = publicEndpointOrigin(otlpCfg.tracesUrl);
     const m = telemetrySnap.metrics;
 
     const samples = m.toolCalls;
@@ -408,7 +468,7 @@ export class EquaxisServices {
         storage: String(obsCfg.storage ?? "project-global"),
         telemetryFile: telemetrySnap.filePath,
         otlpEnabled: otlpCfg.active,
-        ...(otlpCfg.tracesUrl ? { otlpEndpoint: otlpCfg.tracesUrl } : {}),
+        ...(otlpOrigin ? { otlpEndpoint: otlpOrigin } : {}),
         p95ToolLatencyMs: m.toolCalls > 0 ? m.p95ToolLatencyMs : null,
         prefixAvgRatio: m.prefixStability.samples > 0 ? m.prefixStability.avgRatio : null,
         usage: { ...m.usage }
@@ -598,6 +658,7 @@ export class EquaxisServices {
       const risk = VALID_APPROVAL_RISKS.has(normalizedRisk) ? normalizedRisk : "high";
       return {
         id: item.requestId,
+        ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
         toolName: item.toolName,
         summary: item.summary ?? "",
         risk,
@@ -660,7 +721,21 @@ export class EquaxisServices {
     const traceDir = String(config?.reliability?.traceDir ?? ".equaxis/runtime");
     const mod = await importRepoModule<ApprovalQueueModule>("src/approval-queue.mjs", this.repoRoot);
     const queueDecision: "approve" | "deny" = decision === "approve_session" ? "approve" : decision;
-    mod.writeApprovalDecision(resolvedCwd, traceDir, id, queueDecision, responseValue ? { note: responseValue } : null);
+    // Recheck after all IPC/config awaits. A click can arrive after another
+    // window has settled the request, or after the tool has timed out.
+    const pending = mod.listPendingApprovals(resolvedCwd, traceDir).find(item => item.requestId === id);
+    if (!pending || pending.toolName === "ask_user" ||
+        (queueDecision === "approve" && pending.risk?.trim().toLowerCase() === "blocked")) {
+      return { ok: false };
+    }
+    try {
+      mod.writeApprovalDecision(resolvedCwd, traceDir, id, queueDecision, {
+        exclusive: true, ...(responseValue ? { note: responseValue } : {})
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") return { ok: false };
+      throw err;
+    }
     this.harnessCache.delete(resolvedCwd);
     if (options?.emitCallback !== false) {
       this.onApprovalResolvedCallback?.({ cwd: resolvedCwd, id, decision, responseValue });

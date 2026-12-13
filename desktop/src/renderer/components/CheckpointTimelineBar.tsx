@@ -5,7 +5,7 @@ import { getDesktopClient } from "../lib/client";
 import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import {
-  executeCheckpointRestore, formatCheckpointTime, previewCheckpointRestoreImpact,
+  executeCheckpointRestore, formatCheckpointTime, previewCheckpointRestoreImpact, refreshPreviewFileAfterRestore,
   type CheckpointCapableApi, type CheckpointRestoreMode, type CheckpointRestorePreview
 } from "./changes/ChangesDiffHelpers";
 import { CheckpointRestoreDialog } from "./changes/CheckpointRestoreDialog";
@@ -13,6 +13,7 @@ import { CheckpointRestoreDialog } from "./changes/CheckpointRestoreDialog";
 export { executeCheckpointRestore, previewCheckpointRestoreImpact, type CheckpointCapableApi, type CheckpointRestorePreview };
 
 export interface CheckpointTimelineBarProps {
+  compact?: boolean;
   initialCheckpoints?: ShadowCheckpointMeta[];
   initialBackend?: CheckpointBackend | null;
   initialSelectedId?: string | null;
@@ -22,8 +23,8 @@ export interface CheckpointTimelineBarProps {
   onAfterRestore?: () => Promise<void> | void;
 }
 
-/** ChangesPane 顶部的 Shadow Checkpoint 回滚时间线组件 */
 export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
+  compact = false,
   initialCheckpoints,
   initialBackend = null,
   initialSelectedId = null,
@@ -40,6 +41,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
   const refreshGit = useDesktopStore((s) => s.refreshGit);
   const refreshFileTree = useDesktopStore((s) => s.refreshFileTree);
   const t = useT(locale);
+  const restoreError = (message: string) => message.includes("CHECKPOINT_PREVIEW_UNSUPPORTED") ? t("checkpoint.upgradeNative") : message;
 
   const [checkpoints, setCheckpoints] = useState<ShadowCheckpointMeta[]>(() => initialCheckpoints ?? []);
   const [backend, setBackend] = useState<CheckpointBackend | null>(initialBackend);
@@ -98,12 +100,12 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
   }, [streamingCount, gitDiff, initialCheckpoints, loadCheckpoints]);
 
   const selectedCheckpoint = checkpoints.find((item) => item.id === selectedId) ?? null;
-
-  const handleSelectCheckpoint = async (cp: ShadowCheckpointMeta) => {
-    if (selectedId === cp.id) { setSelectedId(null); setDiffResult(null); return; }
+  const handleSelectCheckpoint = async (cp: ShadowCheckpointMeta, refresh = false) => {
+    if (!refresh && selectedId === cp.id) { setSelectedId(null); setDiffResult(null); return; }
     const reqEpoch = cwdEpochRef.current;
     const seq = ++selectSeqRef.current;
-    setSelectedId(cp.id); setStatusNote(null); setErrorMsg(null);
+    if (!refresh) { setSelectedId(cp.id); setStatusNote(null); setErrorMsg(null); }
+    setDiffResult(null);
     const api = getDesktopClient() as CheckpointCapableApi;
     if (!cwd || typeof api.checkpointDiff !== "function") return;
     setLoadingDiff(true);
@@ -119,7 +121,6 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
     }
   };
 
-  /** 先执行 dryRun 预览回滚影响，再打开二次确认弹窗 */
   const handleRequestRestore = async (mode: CheckpointRestoreMode) => {
     if (!cwd || !selectedCheckpoint || previewing || restoring) return;
     const reqEpoch = cwdEpochRef.current;
@@ -132,30 +133,33 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
       });
       if (cwdEpochRef.current === reqEpoch) setPendingPreview(preview);
     } catch (err) {
-      if (cwdEpochRef.current === reqEpoch) setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (cwdEpochRef.current === reqEpoch) setErrorMsg(restoreError(err instanceof Error ? err.message : String(err)));
     } finally {
       if (cwdEpochRef.current === reqEpoch) setPreviewing(false);
     }
   };
 
-  /** 用户在确认弹窗点击确认后，关闭弹窗并执行实质回滚 */
   const handleConfirmRestore = async () => {
     if (!cwd || !pendingPreview || restoring) return;
     const reqEpoch = cwdEpochRef.current;
-    const { mode, checkpoint } = pendingPreview;
+    const { mode, checkpoint, dryRunResult: { previewHash } } = pendingPreview;
     setPendingPreview(null); setRestoring(true); setErrorMsg(null);
     try {
       const { activeSessionPath } = useDesktopStore.getState();
       const res = await executeCheckpointRestore({
-        mode, cwd, checkpoint, api: getDesktopClient() as CheckpointCapableApi,
+        mode, cwd, checkpoint, previewHash, api: getDesktopClient() as CheckpointCapableApi,
         activeSessionId, activeSessionPath, refreshGit, refreshFileTree, onRestoreWithConversation
       });
       if (cwdEpochRef.current !== reqEpoch) return;
       setStatusNote(t("vm.checkpointBar.restoredBanner", { label: checkpoint.label || checkpoint.id, restored: res.restoredCount, deleted: res.deletedCount }));
-      await loadCheckpoints();
+      await Promise.all([loadCheckpoints(), handleSelectCheckpoint(checkpoint, true)]);
       if (cwdEpochRef.current === reqEpoch && onAfterRestore) await onAfterRestore();
     } catch (err) {
-      if (cwdEpochRef.current === reqEpoch) setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (cwdEpochRef.current !== reqEpoch) return;
+      const message = err instanceof Error ? err.message : String(err);
+      const stale = message.includes("CHECKPOINT_PREVIEW_CHANGED");
+      if (stale) await Promise.allSettled([handleSelectCheckpoint(checkpoint, true), refreshGit(cwd), refreshFileTree(cwd), refreshPreviewFileAfterRestore(cwd)]);
+      if (cwdEpochRef.current === reqEpoch) setErrorMsg(stale ? t("checkpoint.previewExpired") : restoreError(message));
     } finally {
       if (cwdEpochRef.current === reqEpoch) setRestoring(false);
     }
@@ -170,7 +174,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
           <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">{checkpoints.length}</span>
           {backend && (
             <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[9.5px] text-[var(--text-muted)]">
-              {backend === "shadow-git" ? "Shadow Git" : "Fallback"}
+              {backend === "shadow-git" ? "Shadow Git" : t("vm.pane.limited")}
             </span>
           )}
         </div>
@@ -185,7 +189,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
         <div className="mt-1.5 flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {checkpoints.map((cp) => (
             <button
-              key={cp.id} type="button" data-testid={`checkpoint-item-${cp.id}`} onClick={() => void handleSelectCheckpoint(cp)}
+              key={cp.id} type="button" disabled={restoring || previewing} data-testid={`checkpoint-item-${cp.id}`} onClick={() => void handleSelectCheckpoint(cp)}
               className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2 py-1 text-[10.5px] transition-colors ${
                 cp.id === selectedId
                   ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
@@ -199,7 +203,7 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
           ))}
         </div>
       ) : (
-        <p className="mt-1 text-[10.5px] text-[var(--text-muted)]">{t("vm.checkpointBar.empty")}</p>
+        !compact && <p className="mt-1 text-[10.5px] text-[var(--text-muted)]">{t("vm.checkpointBar.empty")}</p>
       )}
 
       {selectedCheckpoint && (
@@ -246,9 +250,8 @@ export const CheckpointTimelineBar: React.FC<CheckpointTimelineBarProps> = ({
           ) : null}
         </div>
       )}
-
       {statusNote && <div data-testid="checkpoint-status-banner" className="mt-1.5 rounded bg-[var(--status-ok-soft)] px-2 py-1 text-[10.5px] text-[var(--status-ok)]">{statusNote}</div>}
-      {errorMsg && <div className="mt-1.5 rounded bg-[var(--status-danger-soft)] px-2 py-1 text-[10.5px] text-[var(--status-danger)]">{errorMsg}</div>}
+      {errorMsg && <div role="alert" className="mt-1.5 rounded bg-[var(--status-danger-soft)] px-2 py-1 text-[10.5px] text-[var(--status-danger)]">{errorMsg}</div>}
       <CheckpointRestoreDialog preview={pendingPreview} locale={locale} restoring={restoring} onCancel={() => setPendingPreview(null)} onConfirm={() => void handleConfirmRestore()} />
     </section>
   );

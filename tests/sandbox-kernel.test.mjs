@@ -680,11 +680,12 @@ test("workspace-guard rejects path/ADS/symlink escapes and supports CheckpointSt
   const cpRestore = store.capture([fileA, path.join(root, "transient.txt")], { id: "cp-r" });
   assert.equal(cpRestore.id, "cp-r");
   fs.writeFileSync(fileA, "mutated\n", "utf8");
-  fs.writeFileSync(path.join(root, "transient.txt"), "should-delete\n", "utf8");
+  fs.writeFileSync(path.join(root, "transient.txt"), "personal\n", "utf8");
   const restored = store.restore("cp-r");
-  assert.equal(restored.restored.length, 2);
+  assert.deepEqual(restored.restored, [{ relPath: "app.txt", action: "restored" }]);
+  assert.deepEqual(restored.retained, ["transient.txt"]);
   assert.equal(fs.readFileSync(fileA, "utf8"), "v2\n");
-  assert.equal(fs.existsSync(path.join(root, "transient.txt")), false);
+  assert.equal(fs.readFileSync(path.join(root, "transient.txt"), "utf8"), "personal\n");
 
   // StaleEditGuard 检测外部并发改动
   const guard = new StaleEditGuard();
@@ -1709,7 +1710,7 @@ test(
   }
 );
 
-test("workspace-guard checkpoints block ID/backupRel traversal, remove dangling symlinks cleanly, and StaleEditGuard covers case/multi-edit/apply_patch", (t) => {
+test("workspace-guard checkpoints block ID/backupRel traversal, preserve unverified dangling symlinks, and StaleEditGuard covers case/multi-edit/apply_patch", (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-wg-sec-"));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-wg-out-"));
   t.after(() => {
@@ -1750,7 +1751,7 @@ test("workspace-guard checkpoints block ID/backupRel traversal, remove dangling 
   const metaPath = path.join(resolveProjectRuntimeDir(root, { defaultSubdir: "checkpoints" }), "cp-good", "meta.json");
   const metaJson = JSON.parse(fs.readFileSync(metaPath, "utf8"));
 
-  // 3a. 若在 !existed 处新建指向工作区内的悬空符号链接，restoreCheckpoint 使用 lstatSync 精准删除之
+  // 3a. 缺少工具创建证明的悬空链接也必须保留
   const danglingInside = path.join(root, "new-dangling-link");
   fs.symlinkSync(
     path.join(root, "never-created-dir"),
@@ -1759,8 +1760,8 @@ test("workspace-guard checkpoints block ID/backupRel traversal, remove dangling 
   );
   fs.writeFileSync(insideFile, "mutated", "utf8");
   const okRestore = restoreCheckpoint({ projectRoot: root, id: "cp-good" });
-  assert.equal(okRestore.restored.some((r) => r.relPath === "new-dangling-link" && r.action === "deleted"), true);
-  assert.throws(() => fs.lstatSync(danglingInside));
+  assert.deepEqual(okRestore.retained, ["new-dangling-link"]);
+  assert.ok(fs.lstatSync(danglingInside).isSymbolicLink());
 
   // 3b. 篡改 backupRel 试图读取 outside secret.txt
   const evilBackupMeta = {

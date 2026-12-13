@@ -192,6 +192,7 @@ export function getPendingApprovalsList(
   for (const dialog of pendingApprovalDialogs.values()) {
     items.push({
       id: dialog.approvalId,
+      ...(dialog.toolCallId ? { toolCallId: dialog.toolCallId } : {}),
       toolName: dialog.toolName,
       summary: dialog.summary,
       risk: dialog.risk || "high",
@@ -225,12 +226,8 @@ export function handleStructuredApprovalResolved(
     payload.approvalId,
     payload.toolCallId
   );
-  let dialogKey = payload.approvalId;
-  let dialog = host.pendingApprovalDialogs.get(dialogKey);
-  if (!dialog && payload.toolCallId) {
-    dialog = host.pendingApprovalDialogs.get(payload.toolCallId);
-    if (dialog) dialogKey = payload.toolCallId;
-  }
+  const dialogKey = payload.approvalId;
+  const dialog = host.pendingApprovalDialogs.get(dialogKey);
   if (!dialog) return;
 
   if (dialog.timer) clearTimeout(dialog.timer);
@@ -477,6 +474,7 @@ export function handleExtensionUiDialogRequest(
   host.pendingApprovalDialogs.set(approvalEvent.approvalId, {
     id: reqId,
     approvalId: approvalEvent.approvalId,
+    toolCallId: approvalEvent.toolCallId,
     method,
     options,
     toolName: approvalEvent.toolName,
@@ -499,6 +497,7 @@ export function handleExtensionUiDialogRequest(
     type: "approval_requested",
     approval: {
       id: approvalEvent.approvalId,
+      ...(approvalEvent.toolCallId ? { toolCallId: approvalEvent.toolCallId } : {}),
       toolName: approvalEvent.toolName,
       summary: approvalEvent.summary,
       risk,

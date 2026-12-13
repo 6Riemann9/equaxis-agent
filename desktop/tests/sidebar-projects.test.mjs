@@ -82,7 +82,8 @@ async function loadMenuModules() {
         stdin: {
           contents: [
             'export * from "./src/renderer/components/sidebar/ProjectGroupMenu.tsx";',
-            'export * from "./src/renderer/components/sidebar/SessionRowMenus.tsx";'
+            'export * from "./src/renderer/components/sidebar/SessionRowMenus.tsx";',
+            'export { COWORK_ENABLED } from "@shared/protocol";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -271,7 +272,7 @@ test("buildSidebarProjectGroups 展示 0 会话空白新项目、过滤失效项
   const lastGroup = groups[groups.length - 1];
   assert.equal(lastGroup.key, "__unassigned__");
   assert.equal(lastGroup.kind, "unassigned");
-  assert.equal(lastGroup.label, "临时 / 其他会话");
+  assert.equal(lastGroup.label, "临时会话");
   assert.deepEqual(
     lastGroup.items.map((s) => s.id),
     ["s-scratch"]
@@ -304,15 +305,9 @@ test("buildSidebarProjectGroups 排序规则（pinned -> lastOpenedAt -> label -
     isZh: false
   });
 
-  // 排序：PinnedTop (pinned,8000) -> Alpha (pinned,1000) -> unlisted-active (active,Date.now) -> Beta (5000) -> Zeta (5000) -> MonoRepo (2000) -> SubApp (2000) -> __unassigned__
-  assert.equal(groups[0].label, "PinnedTop");
-  assert.equal(groups[1].label, "Alpha");
-  assert.equal(groups[2].label, "unlisted-active");
-  assert.equal(groups[2].isActiveProject, true);
-  assert.equal(groups[3].label, "Beta");
-  assert.equal(groups[4].label, "Zeta");
-  assert.equal(groups[groups.length - 1].key, "__unassigned__");
-  assert.equal(groups[groups.length - 1].label, "Other / Scratch");
+  // An active directory that is absent from the registry must stay removed.
+  assert.deepEqual(groups.slice(0,4).map(g => g.label), ["PinnedTop","Alpha","Beta","Zeta"]);
+  assert.ok(!groups.some(group => group.label === "unlisted-active"));
 
   // 最长前缀匹配：D:\mono\apps\sub\.worktrees\fix-1 必须归入 SubApp 而非 MonoRepo
   const subGroup = groups.find((g) => g.key === "p-child");
@@ -512,6 +507,7 @@ test("i18n.ts MESSAGES.zh 侧边栏与顶部导航 10 个核心词条已中文�
 test("ProjectGroupMenu 与 SessionRowMenus 可正常编译渲染并保留全部关键 data-testid", async () => {
   const menus = await loadMenuModules();
   const {
+    COWORK_ENABLED,
     ProjectGroupMenu,
     SessionViewMenu,
     SessionRowActionMenu,
@@ -635,12 +631,16 @@ test("ProjectGroupMenu 与 SessionRowMenus 可正常编译渲染并保留全部�
       "teleport-refresh-btn",
       "teleport-seq-badge",
       "teleport-to-cli-btn",
-      "teleport-to-companion-btn",
       "teleport-to-pwa-btn",
       "teleport-release-btn"
     ]) {
       assert.ok(teleportHtml.includes(`data-testid="${tid}"`), `SessionTeleportPopover 应包含 ${tid}`);
     }
+    assert.equal(
+      teleportHtml.includes('data-testid="teleport-to-companion-btn"'),
+      Boolean(COWORK_ENABLED),
+      "SessionTeleportPopover 的 Companion 接力项应随 COWORK_ENABLED 开关显隐"
+    );
   } finally {
     if (prevDocument === undefined) {
       delete globalThis.document;
@@ -910,4 +910,34 @@ test("isInternalCompanionWorkspacePath 过滤 Companion 队友工作区并防止
     envGroups[0].items.map((s) => s.id),
     ["s-doc-writer"]
   );
+});
+
+test("removing a project hides its history even when pinned, nested, active or restored at startup", async () => {
+  const { sidebarProjects: lib } = await loadLibModules();
+  const parent = makeProject({ id: "parent", path: "D:/work" });
+  const project = makeProject({ id: "removed", path: "D:/work/demo" });
+  const sessions = [
+    makeSession({id:"pinned", cwd:"d:\\Work\\Demo"}),
+    makeSession({id:"child", cwd:"d:/work/demo/.worktrees/refactor"}),
+    makeSession({id:"old", cwd:"D:/elsewhere"}),
+    makeSession({id:"scratch", cwd:"D:/user/.equaxis/scratch-sessions/tmp"}),
+    makeSession({id:"actual", cwd:"D:/work"}),
+    makeSession({id:"internal", cwd:"D:/work/.pi/runtime/worktrees/fix"}),
+    makeSession({id:"chat", cwd:"D:/elsewhere"})
+  ];
+  const meta = {pinned:{pinned:true}, chat:{mode:"chat"}};
+  const visible = lib.listSidebarSessions(sessions, meta, "code", [parent]);
+  assert.deepEqual(visible.map(x=>x.id),["scratch","actual","internal"]);
+  assert.deepEqual(lib.listSidebarSessions(sessions,meta,"chat",[parent]).map(x=>x.id),["chat"]);
+  const shown = lib.listSidebarSessions(sessions,meta,"code",[parent,project]);
+  assert.deepEqual(shown.map(x=>x.id),["pinned","child","scratch","actual","internal"]);
+  for (const sessionGroupBy of ["project", "repo", "environment", "recent", "status"]) {
+    const groups = lib.buildSidebarProjectGroups({ registeredProjects:[parent], sessions:visible,
+      activeCwd:project.path, sessionGroupBy, isZh:true });
+    // A "recent" grouping carries the current cwd for actions, but is not a project.
+    assert.ok(!groups.some(g => (g.kind === "project" || g.kind === "repo") &&
+      g.path.toLowerCase() === project.path.toLowerCase()));
+    assert.deepEqual(groups.flatMap(g=>g.items.map(x=>x.id)).sort(), ["actual","internal","scratch"]);
+  }
+  assert.equal(sessions.length,7);
 });

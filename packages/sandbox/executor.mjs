@@ -50,6 +50,7 @@ export function compileSandboxSpecFromPolicy({
   network,
   allowedHosts,
   timeoutMs = 60_000,
+  outputIdleTimeoutMs,
   envPolicy,
   worktree,
   containerImage,
@@ -113,6 +114,7 @@ export function compileSandboxSpecFromPolicy({
     network: finalNetwork ?? "full",
     allowedHosts,
     timeoutMs,
+    ...(outputIdleTimeoutMs !== undefined ? { outputIdleTimeoutMs } : {}),
     envPolicy,
     worktree,
     containerImage,
@@ -513,6 +515,7 @@ export async function executeInSandbox(
       runOutcome = await new Promise((resolve, reject) => {
         let settled = false;
         let timedOut = false;
+        let idleTimedOut = false;
         let aborted = false;
 
         const child = spawnTracked({
@@ -531,9 +534,34 @@ export async function executeInSandbox(
 
         let stdout = "";
         let stderr = "";
+        const idleLimitMs =
+          typeof spec.outputIdleTimeoutMs === "number" &&
+          Number.isFinite(spec.outputIdleTimeoutMs) &&
+          spec.outputIdleTimeoutMs > 0 &&
+          spec.outputIdleTimeoutMs < spec.timeoutMs
+            ? Math.floor(spec.outputIdleTimeoutMs)
+            : 0;
+        let idleTimer = null;
+
+        const armIdleTimer = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          if (idleLimitMs <= 0 || settled) return;
+          idleTimer = setTimeout(() => {
+            if (settled) return;
+            timedOut = true;
+            idleTimedOut = true;
+            if (child?.pid) {
+              void killProcessTree(child.pid, { platform }).catch(() => {
+                // catch-ok: 输出静默超时清理子进程树容错
+              });
+            }
+          }, idleLimitMs);
+          idleTimer.unref?.();
+        };
 
         const cleanupListeners = () => {
           clearTimeout(timer);
+          if (idleTimer) clearTimeout(idleTimer);
           if (signal && onAbort) {
             signal.removeEventListener("abort", onAbort);
           }
@@ -542,10 +570,13 @@ export async function executeInSandbox(
         const timer = setTimeout(() => {
           timedOut = true;
           if (child?.pid) {
-            void killProcessTree(child.pid, { platform }).catch(() => {});
+            void killProcessTree(child.pid, { platform }).catch(() => {
+              // catch-ok: 命令超时清理子进程树容错
+            });
           }
         }, spec.timeoutMs);
         timer.unref?.();
+        armIdleTimer();
 
         const onAbort = () => {
           aborted = true;
@@ -574,12 +605,14 @@ export async function executeInSandbox(
         };
 
         child.stdout?.on?.("data", (chunk) => {
+          armIdleTimer();
           emitDecodedChunk(stdoutDecoder, chunk, (text) => {
             stdout += text;
           });
         });
 
         child.stderr?.on?.("data", (chunk) => {
+          armIdleTimer();
           emitDecodedChunk(stderrDecoder, chunk, (text) => {
             stderr += text;
           });
@@ -610,6 +643,7 @@ export async function executeInSandbox(
             exitCode: typeof code === "number" ? code : 1,
             signal: sig ?? null,
             timedOut,
+            ...(idleTimedOut ? { idleTimedOut: true } : {}),
             aborted,
             durationMs: Date.now() - startMs,
             stdout,
@@ -646,6 +680,7 @@ export async function executeInSandbox(
       exitCode: runOutcome.exitCode,
       signal: runOutcome.signal ?? null,
       timedOut: Boolean(runOutcome.timedOut),
+      idleTimedOut: Boolean(runOutcome.idleTimedOut),
       aborted: Boolean(runOutcome.aborted),
       durationMs: runOutcome.durationMs,
       stdout: runOutcome.stdout,

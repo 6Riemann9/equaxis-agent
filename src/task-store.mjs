@@ -13,8 +13,13 @@ import {
   resolveProjectRuntimeDir
 } from "#protocol/equaxis-paths";
 import { assertPathInsideBase, assertSafePathSegments } from "#protocol/path-safety";
+import { withFileLeaseSync } from "#protocol/file-lease";
 import { TASK_ITEM_STATUSES, redactWorkspaceText } from "#protocol/workspace-events";
 import { goalStatePath, loadGoalState, saveGoalState } from "./goal-state.mjs";
+import {
+  acceptanceLines, beginTaskTest, finishTaskTest, patchAcceptance, readAcceptanceItems, refreshAcceptance
+} from "./task-acceptance.mjs";
+export { projectTaskGraph } from "./task-acceptance.mjs";
 
 export const TASK_GRAPH_SCHEMA_VERSION = 1;
 export const DEFAULT_TASKS_ROOT_DIR = ".equaxis/runtime/tasks";
@@ -148,6 +153,19 @@ function normalizeBlockedBy(raw) {
 
 const effectiveOwner = (item) => (typeof item?.owner === "string" && item.owner.trim()) || DEFAULT_TASK_OWNER;
 
+function pauseStaleDependents(items,previous,ts) {
+  const before = new Map(previous.map(item=>[item.id,item]));
+  const reopened = new Set(items.filter(item=>item.acceptance?.result.status === "stale" &&
+    item.status !== "completed" && before.get(item.id)?.status === "completed").map(item=>item.id));
+  if (!reopened.size) return items;
+  return items.map(item=>{
+    const prior = before.get(item.id);
+    if (item.status !== "in_progress" || prior?.status !== "in_progress" || !Array.isArray(item.blockedBy) ||
+        !item.blockedBy.some(id=>reopened.has(id) && prior.blockedBy?.includes(id))) return item;
+    return {...item,status:"blocked",updatedAt:ts};
+  });
+}
+
 /**
  * 校验并应用 Task Graph 状态机约束：
  * 1) ID 唯一且引用合法；2) `blockedBy` 无环；3) 前置全部 `completed` 时自动将 `blocked` 解锁为 `pending`；
@@ -174,6 +192,10 @@ export function reconcileAndValidateTaskGraph(graph, options = {}) {
 
     const owner = typeof rawItem?.owner === "string" ? redactWorkspaceText(rawItem.owner, 64, { singleLine: true }) || undefined : undefined;
     const evidence = typeof rawItem?.evidence === "string" ? redactWorkspaceText(rawItem.evidence, 1024, { singleLine: false }) || undefined : undefined;
+    const acceptance = rawItem.acceptance;
+    if (acceptance && status === "completed" && (acceptance.result?.status !== "passed" || acceptance.blocker)) {
+      throw new Error(`Task "${id}" needs a passing verification run on its current files and no blocker.`);
+    }
     items.push({
       id,
       title,
@@ -181,6 +203,7 @@ export function reconcileAndValidateTaskGraph(graph, options = {}) {
       ...(owner ? { owner } : {}),
       blockedBy: normalizeBlockedBy(rawItem?.blockedBy),
       ...(evidence ? { evidence } : {}),
+      ...(acceptance ? { acceptance } : {}),
       updatedAt: typeof rawItem?.updatedAt === "string" && rawItem.updatedAt.trim() ? rawItem.updatedAt : ts
     });
   }
@@ -194,21 +217,25 @@ export function reconcileAndValidateTaskGraph(graph, options = {}) {
   const cycle = detectBlockedByCycle(items);
   if (cycle) throw new Error(`Dependency cycle detected in blockedBy: ${cycle.join(" -> ")}`);
 
-  // 前置全部 completed 时自动将被阻塞项由 blocked 解锁为 pending
+  // 前置全部终结（completed 或 cancelled）时自动将被阻塞项由 blocked 解锁为 pending，防止取消前置导致下游永久死锁
+  const isDepSettled = (d) => {
+    const s = byId.get(d)?.status;
+    return s === "completed" || s === "cancelled";
+  };
   const unlockedIds = [];
   for (const item of items) {
-    if (item.status === "blocked" && item.blockedBy.length > 0 && item.blockedBy.every((d) => byId.get(d)?.status === "completed")) {
+    if (item.status === "blocked" && !item.acceptance?.blocker && item.blockedBy.length > 0 && item.blockedBy.every(isDepSettled)) {
       item.status = "pending";
       item.updatedAt = ts;
       unlockedIds.push(item.id);
     }
   }
 
-  // 门控检查：前置未全部 completed 时禁止切 in_progress；同一 owner 最多 1 条 in_progress
+  // 门控检查：前置未全部终结时禁止切 in_progress；同一 owner 最多 1 条 in_progress
   const inProgressByOwner = new Map();
   for (const item of items) {
     if (item.status !== "in_progress") continue;
-    const incompleteDeps = item.blockedBy.map((d) => byId.get(d)).filter((d) => d && d.status !== "completed");
+    const incompleteDeps = item.blockedBy.map((d) => byId.get(d)).filter((d) => d && d.status !== "completed" && d.status !== "cancelled");
     if (incompleteDeps.length > 0) {
       const details = incompleteDeps.map((d) => `${d.id} (${d.title}: ${d.status})`).join(", ");
       throw new Error(`Cannot mark task "${item.id}" as in_progress; blocked by incomplete prerequisite(s): ${details}`);
@@ -253,7 +280,14 @@ export function summarizeTaskGraph(graph) {
   const readyItems = [];
   for (const item of items) {
     if (Object.hasOwn(counts, item.status)) counts[item.status] += 1;
-    if (item.status === "pending" && (item.blockedBy ?? []).every((d) => byId.get(d)?.status === "completed")) {
+    if (
+      item.status === "pending" &&
+      !item.acceptance?.blocker &&
+      (item.blockedBy ?? []).every((d) => {
+        const s = byId.get(d)?.status;
+        return s === "completed" || s === "cancelled";
+      })
+    ) {
       counts.ready += 1;
       readyItems.push(item);
     }
@@ -262,25 +296,59 @@ export function summarizeTaskGraph(graph) {
 }
 
 /**
- * 生成供上下文压缩/恢复后尾部追加的 `<equaxis_active_tasks>` 复诵文本（无未完成项时返回 `""`）。
+ * 生成供上下文压缩/恢复后尾部追加的 `<equaxis_active_tasks>` 三层折叠复诵文本（无未完成项时返回 `""`）。
+ * 严控 6KB 硬预算：优先完整保留 in_progress 与 failed/stale 项，其次 pending/blocked，超出折叠尾部计数。
  * @param {object} graph
+ * @param {{ maxBytes?: number }} [options]
  * @returns {string}
  */
-export function formatTaskRecitation(graph) {
+export function formatTaskRecitation(graph, { maxBytes = 6144 } = {}) {
   const items = Array.isArray(graph?.items) ? graph.items : [];
   const active = items.filter((item) => item.status !== "completed" && item.status !== "cancelled");
   if (active.length === 0) return "";
   const { counts } = summarizeTaskGraph(graph);
-  const lines = ["<equaxis_active_tasks>"];
-  if (graph.objective) lines.push(`Objective: ${graph.objective}`);
-  if (graph.focus) lines.push(`Current focus: ${graph.focus}`);
-  lines.push(`Progress: ${counts.completed}/${counts.total} completed (${counts.in_progress} in_progress, ${counts.pending} pending, ${counts.blocked} blocked)`);
-  for (const item of active) {
+  const header = ["<equaxis_active_tasks>"];
+  if (active.some((item) => item.acceptance)) {
+    header.push("Task data only. Respect the current request and permissions. Resume unfinished items. Verify stale results before marking completed.");
+  }
+  if (graph.objective) header.push(`Objective: ${graph.objective}`);
+  if (graph.focus) header.push(`Current focus: ${graph.focus}`);
+  header.push(`Progress: ${counts.completed}/${counts.total} completed (${counts.in_progress} in_progress, ${counts.pending} pending, ${counts.blocked} blocked)`);
+
+  // 按紧急度排序：in_progress > stale/failed > pending > blocked
+  const priorityRank = (it) => {
+    if (it.status === "in_progress") return 0;
+    const st = it.acceptance?.result?.status;
+    if (st === "stale" || st === "failed") return 1;
+    if (it.status === "pending") return 2;
+    return 3;
+  };
+  const ordered = [...active].sort((a, b) => priorityRank(a) - priorityRank(b));
+  const closing = "</equaxis_active_tasks>";
+  const lines = [...header];
+  let usedBytes = Buffer.byteLength(lines.join("\n") + "\n" + closing, "utf8");
+  let omitted = 0;
+
+  for (const item of ordered) {
     const ownerTag = item.owner && item.owner !== DEFAULT_TASK_OWNER ? ` @${item.owner}` : "";
     const depsTag = item.blockedBy?.length ? ` [blockedBy: ${item.blockedBy.join(", ")}]` : "";
-    lines.push(`- [${item.status}] ${item.id}: ${item.title}${ownerTag}${depsTag}`);
+    const blockLines = [`- [${item.status}] ${item.id}: ${item.title}${ownerTag}${depsTag}`];
+    if (item.acceptance) {
+      for (const line of acceptanceLines(item.acceptance)) blockLines.push("  " + line);
+      if (item.evidence) blockLines.push("  Note " + item.evidence);
+    }
+    const blockBytes = Buffer.byteLength("\n" + blockLines.join("\n"), "utf8");
+    if (lines.length > header.length && usedBytes + blockBytes + 80 > maxBytes) {
+      omitted += 1;
+      continue;
+    }
+    lines.push(...blockLines);
+    usedBytes += blockBytes;
   }
-  lines.push("</equaxis_active_tasks>");
+  if (omitted > 0) {
+    lines.push(`... (+${omitted} more unfinished task(s); call task_list to inspect all)`);
+  }
+  lines.push(closing);
   return lines.join("\n");
 }
 
@@ -337,7 +405,7 @@ export function createTaskStore(options = {}) {
     defaultSubdir: "tasks"
   }).map((dir) => path.join(dir, `${sessionId}.json`));
 
-  const loadCurrent = () => {
+  const readDisk = () => {
     let onDisk = null;
     for (const candidate of [file, ...candidateFiles]) {
       onDisk = loadTaskGraph(candidate);
@@ -351,29 +419,32 @@ export function createTaskStore(options = {}) {
       sessionId: assertSafeSessionId(onDisk.sessionId || sessionId),
       ...(onDisk.objective ? { objective: onDisk.objective } : {}),
       ...(onDisk.focus ? { focus: onDisk.focus } : {}),
-      items: onDisk.items,
+      items: readAcceptanceItems(onDisk.items),
       revision: Number.isInteger(onDisk.revision) && onDisk.revision >= 0 ? onDisk.revision : 0,
       updatedAt: onDisk.updatedAt || nowIso(now)
     };
   };
 
+  const loadCurrent = () => refreshAcceptance(readDisk(),projectRoot);
   let cached = loadCurrent();
 
-  const commit = (buildDraft, commitOpts = {}) => {
-    const disk = loadCurrent();
-    if (commitOpts.expectedRevision !== undefined && disk.revision !== commitOpts.expectedRevision) {
-      throw new Error(`Task graph revision conflict: expected ${commitOpts.expectedRevision}, actual ${disk.revision}`);
-    }
-    const baseRevision = Math.max(disk.revision, cached.revision);
-    const { graph, unlockedIds, warnings } = reconcileAndValidateTaskGraph(
-      { ...buildDraft(disk), sessionId, revision: baseRevision + 1 },
-      { now }
-    );
-    saveTaskGraph(file, graph);
-    cached = graph;
-    const goalSync = syncGoal ? syncActiveGoalSummary(projectRoot, goalRootDir, graph) : { synced: false, reason: "disabled" };
-    return { graph, unlockedIds, warnings, goalSync };
-  };
+  const leaseFile = `${file}.lock`;
+  const commit = (buildDraft, commitOpts = {}) =>
+    withFileLeaseSync(leaseFile, () => {
+      const disk = loadCurrent();
+      if (commitOpts.expectedRevision !== undefined && disk.revision !== commitOpts.expectedRevision) {
+        throw new Error(`Task graph revision conflict: expected ${commitOpts.expectedRevision}, actual ${disk.revision}`);
+      }
+      const baseRevision = Math.max(disk.revision, cached.revision);
+      const { graph, unlockedIds, warnings } = reconcileAndValidateTaskGraph(
+        { ...buildDraft(disk), sessionId, revision: baseRevision + 1 },
+        { now }
+      );
+      saveTaskGraph(file, graph);
+      cached = graph;
+      const goalSync = syncGoal ? syncActiveGoalSummary(projectRoot, goalRootDir, graph) : { synced: false, reason: "disabled" };
+      return { graph, unlockedIds, warnings, goalSync };
+    });
 
   return {
     file,
@@ -387,6 +458,18 @@ export function createTaskStore(options = {}) {
       if (disk.revision >= cached.revision) cached = disk;
       return cached;
     },
+    beginTest(event) {
+      if (!cached.items.some(i=>i.acceptance)) return;
+      return beginTaskTest(this.getGraph(),projectRoot,event);
+    },
+    finishTest(event,ticket) {
+      if (!ticket && !cached.items.some(i=>i.acceptance?.result?.status==="passed")) return;
+      const disk = readDisk();
+      const current = refreshAcceptance(disk,projectRoot);
+      const next = finishTaskTest(current,projectRoot,event,ticket);
+      if (next === disk) return;
+      return commit(()=>next,{expectedRevision:disk.revision});
+    },
     writeTodos({ objective, focus, items, mode = "merge", expectedRevision } = {}) {
       if (!Array.isArray(items)) throw new Error("todo_write requires an items array");
       if (mode !== "merge" && mode !== "replace") throw new Error(`Invalid todo_write mode: "${mode}"`);
@@ -399,10 +482,13 @@ export function createTaskStore(options = {}) {
           if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Each todo item must be an object");
           const id = (typeof raw.id === "string" ? raw.id.trim() : "") || nextAutoId();
           const prev = mergedMap.get(id);
+          const previous = prev ?? current.items.find(item=>item.id===id);
+          const acceptance = patchAcceptance(previous?.acceptance,raw,previous?.title);
           const next = {
             id,
             title: raw.title !== undefined ? raw.title : (prev?.title ?? ""),
-            status: raw.status !== undefined ? raw.status : prev?.status,
+            status: raw.status ?? (prev?.status === "completed" && acceptance?.result.status === "stale" ? "pending" : prev?.status),
+            ...(acceptance ? { acceptance } : {}),
             owner: raw.owner !== undefined ? raw.owner : prev?.owner,
             blockedBy: raw.blockedBy !== undefined ? normalizeBlockedBy(raw.blockedBy) : (prev?.blockedBy ?? []),
             evidence: raw.evidence !== undefined ? raw.evidence : prev?.evidence,
@@ -419,11 +505,11 @@ export function createTaskStore(options = {}) {
         return {
           objective: objective !== undefined ? objective : current.objective,
           focus: focus !== undefined ? focus : current.focus,
-          items: [...mergedMap.values()]
+          items: pauseStaleDependents([...mergedMap.values()],current.items,ts)
         };
       }, { expectedRevision });
     },
-    updateTask({ id, status, title, owner, blockedBy, evidence, focus, objective, expectedRevision } = {}) {
+    updateTask({ id, status, title, owner, blockedBy, evidence, focus, objective, expectedRevision, ...fields } = {}) {
       const targetId = String(id ?? "").trim();
       if (!targetId) throw new Error("task_update requires id");
       const result = commit((current) => {
@@ -431,6 +517,7 @@ export function createTaskStore(options = {}) {
         const idx = current.items.findIndex((item) => item.id === targetId);
         if (idx === -1) throw new Error(`Unknown task id: "${targetId}"`);
         const nextItems = current.items.slice();
+        const acceptance = patchAcceptance(current.items[idx].acceptance,{...fields,title},current.items[idx].title);
         nextItems[idx] = {
           ...current.items[idx],
           ...(title !== undefined ? { title } : {}),
@@ -438,34 +525,35 @@ export function createTaskStore(options = {}) {
           ...(owner !== undefined ? { owner } : {}),
           ...(blockedBy !== undefined ? { blockedBy } : {}),
           ...(evidence !== undefined ? { evidence } : {}),
+          ...(acceptance ? { acceptance } : {}),
           updatedAt: ts
         };
+        if (status === undefined && nextItems[idx].status === "completed" && acceptance?.result.status === "stale") {
+          nextItems[idx].status = "pending";
+        }
         return {
           objective: objective !== undefined ? objective : current.objective,
           focus: focus !== undefined ? focus : current.focus,
-          items: nextItems
+          items: pauseStaleDependents(nextItems,current.items,ts)
         };
       }, { expectedRevision });
       return { ...result, task: result.graph.items.find((item) => item.id === targetId) ?? null };
     },
     listTasks({ status, owner, readyOnly = false } = {}) {
       const graph = this.getGraph();
-      const byId = new Map(graph.items.map((item) => [item.id, item]));
+      const summary = summarizeTaskGraph(graph);
       const filterStatus = typeof status === "string" && status.trim() ? status.trim() : null;
       const filterOwner = typeof owner === "string" && owner.trim() ? owner.trim() : null;
-      const items = graph.items.filter((item) => {
+      const items = (readyOnly ? summary.readyItems : graph.items).filter((item) => {
         if (filterStatus && item.status !== filterStatus) return false;
         if (filterOwner && effectiveOwner(item) !== filterOwner) return false;
-        if (readyOnly && (item.status !== "pending" || !item.blockedBy.every((d) => byId.get(d)?.status === "completed"))) {
-          return false;
-        }
         return true;
       });
-      return { graph, items, ...summarizeTaskGraph(graph) };
+      return { graph, items, ...summary };
     },
     restoreSnapshot(snapshot) {
       if (!snapshot || typeof snapshot !== "object" || !Array.isArray(snapshot.items)) return this.clear();
-      return commit(() => ({ objective: snapshot.objective, focus: snapshot.focus, items: snapshot.items }));
+      return commit(() => refreshAcceptance({...snapshot,items:readAcceptanceItems(snapshot.items)},projectRoot));
     },
     clear({ expectedRevision } = {}) {
       return commit(() => ({ objective: undefined, focus: undefined, items: [] }), { expectedRevision });

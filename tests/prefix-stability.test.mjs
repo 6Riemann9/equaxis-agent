@@ -187,14 +187,6 @@ test("Issue #211: all defaultActive: false tools omit promptSnippet & promptGuid
   const { profileExtensionSelection } = await import("../src/runtime-profiles.mjs");
   const { buildEquaxisSystemPrompt } = await import("../src/harness/system-prompt.mjs");
 
-  const cfg = loadEquaxisConfigLayers(repoRoot).effective;
-  const contracts = checkExtensionContracts({
-    projectRoot: repoRoot,
-    manifestPath: path.resolve(repoRoot, cfg.extensions.manifest)
-  });
-  const sel = profileExtensionSelection("full", cfg.extensions);
-  const extPaths = extensionPaths(repoRoot, contracts.manifest, sel);
-
   const agentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-prefix-deferred-"));
   const prevHome = process.env.EQUAXIS_HOME;
   process.env.EQUAXIS_HOME = path.join(agentSandbox, "equaxis-home");
@@ -204,6 +196,15 @@ test("Issue #211: all defaultActive: false tools omit promptSnippet & promptGuid
     else process.env.EQUAXIS_HOME = prevHome;
     fs.rmSync(agentSandbox, { recursive: true, force: true });
   });
+
+  // Evaluate the bundled full profile, independent of local extension allowlists.
+  const cfg = loadEquaxisConfigLayers(agentSandbox).effective;
+  const contracts = checkExtensionContracts({
+    projectRoot: repoRoot,
+    manifestPath: path.resolve(repoRoot, cfg.extensions.manifest)
+  });
+  const sel = profileExtensionSelection("full", cfg.extensions);
+  const extPaths = extensionPaths(repoRoot, contracts.manifest, sel);
 
   // 1) 静态扩展注册校验：全仓库所有 .pi/extensions/*.ts 中的 defaultActive: false 工具不得声明 promptSnippet / promptGuidelines
   const loaded = await discoverAndLoadExtensions(

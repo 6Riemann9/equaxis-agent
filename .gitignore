@@ -44,3 +44,6 @@ nul
 Equaxis-后续开发路线图.md
 Subagent设计与Agent通信一页速记.md
 agent-system-questions.md
+relay/node_modules/
+relay/.wrangler/
+relay/bun.lock

@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -184,7 +184,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
@@ -267,6 +267,8 @@ jobs:
 
   build-desktop:
     name: Build Equaxis Desktop (${{ matrix.os }} / ${{ matrix.targetArch }})
+    # Only tag builds may request the signing environment, including release candidates.
+    environment: ${{ (startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')) && 'release' || 'release-rehearsal' }}
     needs: [verify-and-pack, build-native]
     runs-on: ${{ (inputs.skip_macos && matrix.os == 'macos-latest') && 'ubuntu-latest' || matrix.os }}
     timeout-minutes: 25
@@ -348,7 +350,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
@@ -625,6 +627,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release assets
+    environment: release
     needs: [verify-and-pack, build-native, build-desktop]
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
     runs-on: ubuntu-latest
@@ -636,7 +639,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -882,8 +885,9 @@ jobs:
 
   publish-npm:
     name: Publish npm package (OIDC Trusted Publishing / NPM_TOKEN)
+    environment: release
     needs: [verify-and-pack, publish-release]
-    if: (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')) || (startsWith(inputs.tag, 'v') && !contains(inputs.tag, '-'))
+    if: (startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')) && !contains(inputs.tag || github.ref_name, '-')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -913,6 +917,7 @@ jobs:
 
   publish-docker-hub:
     name: Build & Push Equaxis Hub Container Image
+    environment: release
     needs: [verify-and-pack, publish-release]
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
     runs-on: ubuntu-latest
@@ -925,7 +930,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5

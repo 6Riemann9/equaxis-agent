@@ -36,9 +36,12 @@ import {
 import type { SessionIndexService } from "../session-index-service.js";
 import { normalizeIndexPathKey } from "../session-index.js";
 import type { WorkspaceAuthManager } from "./workspace-auth.js";
+import type { QueueOwner } from "../../shared/pending-queues.js";
+import { forgetPendingQueues } from "./pending-queues.js";
 
 export interface ProjectSessionHandlerContext {
   repoRoot: string;
+  settingsFile?: string;
   projectsFile: string;
   uiStateFile: string;
   scratchSessionsDir: string;
@@ -52,12 +55,12 @@ export interface ProjectSessionHandlerContext {
 export async function projectsListOperation(
   ctx: ProjectSessionHandlerContext
 ): Promise<RegisteredProjectItem[]> {
-  const saved = readProjectRegistry(ctx.projectsFile);
   const sessions = await ctx.agentBridge.sessionsList({
     includeBranch: false,
     includeHub: false
   });
-  return enrichRegisteredProjects(saved, sessions);
+  // Project membership may change while the session index is being read.
+  return enrichRegisteredProjects(readProjectRegistry(ctx.projectsFile), sessions);
 }
 
 export async function projectsAddOperation(
@@ -319,6 +322,13 @@ export async function sessionsSearchOperation(
   };
 }
 
+export async function canRebindQueue(ctx: ProjectSessionHandlerContext, owner: QueueOwner) {
+  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(owner.cwd);
+  if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return false;
+  const sessions = await ctx.agentBridge.sessionsList({ cwd, includeBranch: false });
+  return sessions.some(s => s.id === owner.id && s.path === owner.path && s.cwd === owner.cwd);
+}
+
 export async function sessionsDeleteOperation(
   ctx: ProjectSessionHandlerContext,
   params: { sessionIds: string[] }
@@ -368,6 +378,7 @@ export async function sessionsDeleteOperation(
 
   if (deletedIds.length > 0) {
     removeSessionMetaEntries(deletedIds, ctx.uiStateFile);
+    if (ctx.settingsFile) forgetPendingQueues(ctx.settingsFile, deletedIds);
   }
 
   return {

@@ -175,32 +175,32 @@ export function defaultUserSkillsDir(
   return path.join(resolveEquaxisHomeDir(homeDir, env, platform), "skills");
 }
 
-function copyTreeNoClobber(srcDir, dstDir, stats) {
-  if (!fs.existsSync(srcDir)) return;
-  let entries;
+function copyMissingFile(src, dst, stats) {
+  if (fs.lstatSync(dst, { throwIfNoEntry: false })) return;
   try {
-    entries = fs.readdirSync(srcDir, { withFileTypes: true });
-  } catch {
-    // catch-ok: 不可读旧目录时跳过当前子树
-    return;
+    fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+    stats.copiedFiles++;
+  } catch (error) {
+    // Another client can complete the same migration during startup.
+    if (error.code !== "EEXIST") throw error;
   }
-  fs.mkdirSync(dstDir, { recursive: true });
-  for (const entry of entries) {
+}
+
+function copyTreeNoClobber(srcDir, dstDir, stats) {
+  const source = fs.lstatSync(srcDir, { throwIfNoEntry: false });
+  if (!source || source.isSymbolicLink()) return;
+  if (!source.isDirectory()) throw new Error(`Expected a migration directory at ${srcDir}`);
+  if (fs.lstatSync(dstDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error(`Refusing to follow a migration destination link at ${dstDir}`);
+  }
+  fs.mkdirSync(dstDir, { recursive: true, mode: 0o700 });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     const srcPath = path.join(srcDir, entry.name);
     const dstPath = path.join(dstDir, entry.name);
     if (entry.isDirectory()) {
       copyTreeNoClobber(srcPath, dstPath, stats);
-    } else if (entry.isFile() || entry.isSymbolicLink()) {
-      if (fs.existsSync(dstPath)) continue;
-      try {
-        const realSrc = entry.isSymbolicLink() ? fs.realpathSync.native(srcPath) : srcPath;
-        const st = fs.statSync(realSrc);
-        if (!st.isFile()) continue;
-        fs.copyFileSync(realSrc, dstPath);
-        stats.copiedFiles += 1;
-      } catch {
-        // catch-ok: 悬空符号链接或单文件读取异常时保留其余文件迁移
-      }
+    } else if (entry.isFile()) {
+      copyMissingFile(srcPath, dstPath, stats);
     }
   }
 }
@@ -230,26 +230,24 @@ export function migrateLegacyPiAgentDirIfNeeded({
   }
 
   const markerPath = path.join(effectiveTargetDir, ".equaxis-migrated.json");
-  if (!force && fs.existsSync(markerPath)) {
-    return { migrated: false, reason: "already-migrated", targetDir: effectiveTargetDir, legacyDir };
-  }
-
   const stats = { copiedFiles: 0 };
   try {
-    fs.mkdirSync(effectiveTargetDir, { recursive: true });
+    if (!force && fs.existsSync(markerPath)) {
+      try {
+        const marker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+        if (marker?.version === 1 && typeof marker.migratedAt === "string") {
+          return { migrated: false, reason: "already-migrated", targetDir: effectiveTargetDir, legacyDir };
+        }
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        // An interrupted marker write must not suppress the next migration.
+      }
+    }
+    fs.mkdirSync(effectiveTargetDir, { recursive: true, mode: 0o700 });
     for (const fileName of DEFAULT_AGENT_COPY_FILES) {
       const src = path.join(legacyDir, fileName);
       const dst = path.join(effectiveTargetDir, fileName);
-      if (fs.existsSync(src) && !fs.existsSync(dst)) {
-        try {
-          if (fs.statSync(src).isFile()) {
-            fs.copyFileSync(src, dst);
-            stats.copiedFiles += 1;
-          }
-        } catch {
-          // catch-ok: 单文件无法读取时不阻断其余迁移项
-        }
-      }
+      if (fs.lstatSync(src, { throwIfNoEntry: false })?.isFile()) copyMissingFile(src, dst, stats);
     }
     for (const dirName of DEFAULT_AGENT_COPY_DIRS) {
       copyTreeNoClobber(path.join(legacyDir, dirName), path.join(effectiveTargetDir, dirName), stats);
@@ -264,7 +262,13 @@ export function migrateLegacyPiAgentDirIfNeeded({
       null,
       2
     );
-    fs.writeFileSync(markerPath, `${markerPayload}\n`, "utf8");
+    const temp = path.join(effectiveTargetDir, `.equaxis-migrated-${crypto.randomUUID()}.tmp`);
+    try {
+      fs.writeFileSync(temp, `${markerPayload}\n`, { flag: "wx", mode: 0o600 });
+      fs.renameSync(temp, markerPath);
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
     return {
       migrated: true,
       copiedFiles: stats.copiedFiles,

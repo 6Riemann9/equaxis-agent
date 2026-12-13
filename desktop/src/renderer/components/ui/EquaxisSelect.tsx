@@ -7,6 +7,7 @@ import {
   filterSelectSections,
   flattenSelectSections,
   normalizeSelectSections,
+  resolveSelectActiveIndex,
   stepEnabledOptionIndex,
   type DropdownPlacementResult,
   type SelectOptionGroup,
@@ -25,6 +26,9 @@ export interface EquaxisSelectProps<T extends string = string> {
   ariaLabel?: string;
   className?: string;
   menuClassName?: string;
+  menuWidth?: number;
+  onOpen?: () => void;
+  renderOptionPreview?: (value: T) => React.ReactNode;
   size?: "sm" | "md";
   searchable?: boolean;
   searchPlaceholder?: string;
@@ -77,6 +81,9 @@ export function EquaxisSelect<T extends string>({
   ariaLabel,
   className = "",
   menuClassName = "",
+  menuWidth,
+  onOpen,
+  renderOptionPreview,
   size = "md",
   searchable,
   searchPlaceholder = "Filter options...",
@@ -87,12 +94,12 @@ export function EquaxisSelect<T extends string>({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const activeOptionRef = useRef<HTMLButtonElement>(null);
   const listboxId = useId();
 
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(-1);
+  const [activeValue, setActiveValue] = useState<T | null>(null);
   const [placement, setPlacement] = useState<DropdownPlacementResult>({
     top: 0,
     left: 0,
@@ -115,7 +122,9 @@ export function EquaxisSelect<T extends string>({
     [sections, showSearch, query]
   );
   const visibleFlat = useMemo(() => flattenSelectSections(visibleSections), [visibleSections]);
+  const activeIndex = open ? resolveSelectActiveIndex(visibleFlat, activeValue, query) : -1;
 
+  const preferredHeight = renderOptionPreview ? 396 : 296;
   const updateMenuPosition = useCallback(() => {
     const triggerEl = triggerRef.current;
     if (!triggerEl || typeof window === "undefined") return;
@@ -124,18 +133,20 @@ export function EquaxisSelect<T extends string>({
       computeDropdownPlacement(rect, {
         width: window.innerWidth,
         height: window.innerHeight
-      })
+      }, preferredHeight, 6, 10, menuWidth)
     );
-  }, []);
+  }, [menuWidth, preferredHeight]);
+
+  const openMenu = () => {
+    onOpen?.();
+    setQuery("");
+    setActiveValue(value);
+    setOpen(true);
+  };
 
   useLayoutEffect(() => {
-    if (!open) return;
-    updateMenuPosition();
-    const initialIdx = visibleFlat.findIndex((opt) => opt.value === value && !opt.disabled);
-    setActiveIndex(
-      initialIdx >= 0 ? initialIdx : stepEnabledOptionIndex(visibleFlat, -1, "first")
-    );
-  }, [open, updateMenuPosition]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (open) updateMenuPosition();
+  }, [open, updateMenuPosition]);
 
   useEffect(() => {
     if (!open) return;
@@ -201,32 +212,10 @@ export function EquaxisSelect<T extends string>({
     };
   }, [open, updateMenuPosition, closeMenu]);
 
-  useEffect(() => {
-    optionRefs.current.length = visibleFlat.length;
-    if (!open) return;
-    if (visibleFlat.length === 0) {
-      if (activeIndex !== -1) setActiveIndex(-1);
-      return;
-    }
-    if (
-      activeIndex < 0 ||
-      activeIndex >= visibleFlat.length ||
-      visibleFlat[activeIndex]?.disabled
-    ) {
-      const clamped = Math.min(Math.max(0, activeIndex), visibleFlat.length - 1);
-      const fallback = !visibleFlat[clamped]?.disabled
-        ? clamped
-        : stepEnabledOptionIndex(visibleFlat, -1, "first");
-      if (fallback !== activeIndex) {
-        setActiveIndex(fallback);
-      }
-    }
-  }, [open, visibleFlat, activeIndex]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open || activeIndex < 0) return;
-    optionRefs.current[activeIndex]?.scrollIntoView({ block: "nearest" });
-  }, [open, activeIndex]);
+    activeOptionRef.current?.scrollIntoView({ block: "nearest" });
+  }, [open, activeIndex, query, placement.maxHeight]);
 
   const commitValue = useCallback(
     (item: SelectOptionItem<T>) => {
@@ -245,24 +234,16 @@ export function EquaxisSelect<T extends string>({
     if (!open) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ") {
         e.preventDefault();
-        setQuery("");
-        setOpen(true);
+        openMenu();
       }
       return;
     }
 
-    if (e.key === "ArrowDown") {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
       e.preventDefault();
-      setActiveIndex((idx) => stepEnabledOptionIndex(visibleFlat, idx, 1));
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setActiveIndex((idx) => stepEnabledOptionIndex(visibleFlat, idx, -1));
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      setActiveIndex(stepEnabledOptionIndex(visibleFlat, -1, "first"));
-    } else if (e.key === "End") {
-      e.preventDefault();
-      setActiveIndex(stepEnabledOptionIndex(visibleFlat, -1, "last"));
+      const action = { ArrowDown: 1, ArrowUp: -1, Home: "first", End: "last" } as const;
+      const next = stepEnabledOptionIndex(visibleFlat, activeIndex, action[e.key]);
+      setActiveValue(visibleFlat[next]?.value ?? null);
     } else if (e.key === "Enter") {
       const targetItem = visibleFlat[activeIndex];
       if (targetItem && !targetItem.disabled) {
@@ -288,7 +269,7 @@ export function EquaxisSelect<T extends string>({
   const sizeClass =
     size === "sm"
       ? "h-7 px-2.5 text-[11.5px] rounded-md"
-      : "h-8 px-3 text-[12px] rounded-lg";
+      : "h-8 px-3 text-[13px] rounded-lg";
 
   let renderFlatCursor = -1;
 
@@ -309,27 +290,32 @@ export function EquaxisSelect<T extends string>({
               left: `${placement.left}px`,
               minWidth: `${placement.minWidth}px`,
               maxWidth: `${placement.maxWidth}px`,
+              width: menuWidth ? placement.minWidth : undefined,
+              maxHeight: menuWidth ? placement.maxHeight : undefined,
               transform: placement.placement === "top" ? "translateY(-100%)" : undefined,
               boxShadow: "var(--shadow-popover)"
             }}
           >
             {showSearch && (
-              <div className="mb-1 flex items-center gap-1.5 border-b border-[var(--border-subtle)]/70 px-2 pb-1.5 pt-1">
+              <div className="mb-1 flex shrink-0 items-center gap-1.5 border-b border-[var(--border-subtle)]/70 px-2 pb-1.5 pt-1">
                 <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                 <input
                   ref={searchInputRef}
+                  role="combobox"
+                  aria-expanded="true"
+                  aria-label={searchPlaceholder}
+                  aria-controls={listboxId}
+                  aria-autocomplete="list"
+                  aria-activedescendant={activeIndex < 0 ? undefined : listboxId + "-" + activeIndex}
                   type="text"
                   value={query}
                   onChange={(e) => {
                     const nextQuery = e.target.value;
                     setQuery(nextQuery);
-                    const nextFlat = flattenSelectSections(
-                      filterSelectSections(sections, nextQuery)
-                    );
-                    setActiveIndex(stepEnabledOptionIndex(nextFlat, -1, "first"));
+                    setActiveValue(nextQuery ? null : value);
                   }}
                   placeholder={searchPlaceholder}
-                  className="h-6 min-w-0 flex-1 bg-transparent text-[11.5px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none"
+                  className="h-6 min-w-0 flex-1 bg-transparent text-[13px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none"
                 />
                 {query && (
                   <button
@@ -337,7 +323,7 @@ export function EquaxisSelect<T extends string>({
                     aria-label="Clear filter"
                     onClick={() => {
                       setQuery("");
-                      setActiveIndex(stepEnabledOptionIndex(allFlat, -1, "first"));
+                      setActiveValue(value);
                       searchInputRef.current?.focus();
                     }}
                     className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -363,7 +349,7 @@ export function EquaxisSelect<T extends string>({
                     className={secIdx > 0 ? "mt-1 border-t border-[var(--border-subtle)]/55 pt-1" : ""}
                   >
                     {sec.groupLabel && (
-                      <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      <div className="px-2.5 py-1 text-[12px] font-medium text-[var(--text-muted)]">
                         {sec.groupLabel}
                       </div>
                     )}
@@ -375,15 +361,16 @@ export function EquaxisSelect<T extends string>({
                       return (
                         <button
                           key={opt.value}
-                          ref={(el) => {
-                            optionRefs.current[flatIdx] = el;
-                          }}
+                          ref={isActive ? activeOptionRef : undefined}
                           type="button"
                           role="option"
+                          title={renderOptionPreview ? opt.label : undefined}
+                          style={renderOptionPreview && !opt.description ? { contentVisibility: "auto", height: 36 } : undefined}
+                          id={listboxId + "-" + flatIdx}
                           aria-selected={isSelected}
                           disabled={opt.disabled}
                           onMouseEnter={() => {
-                            if (!opt.disabled) setActiveIndex(flatIdx);
+                            if (!opt.disabled) setActiveValue(opt.value);
                           }}
                           onClick={() => commitValue(opt)}
                           className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
@@ -398,20 +385,21 @@ export function EquaxisSelect<T extends string>({
                         >
                           <div className="min-w-0 flex-1">
                             <div
-                              className={`truncate text-[12px] ${
+                              className={`truncate text-[13px] ${
                                 mono ? "font-mono" : ""
                               }`}
                             >
                               {opt.label}
                             </div>
                             {opt.description && (
-                              <div className="mt-0.5 truncate text-[10.5px] text-[var(--text-muted)]">
+                              <div className="mt-0.5 truncate text-[12px] text-[var(--text-muted)]">
                                 {opt.description}
                               </div>
                             )}
                           </div>
-                          {isSelected && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                          {renderOptionPreview?.(opt.value)}
+                          {(isSelected || renderOptionPreview) && (
+                            <Check aria-hidden="true" className={`h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)] ${isSelected ? "" : "invisible"}`} />
                           )}
                         </button>
                       );
@@ -442,8 +430,7 @@ export function EquaxisSelect<T extends string>({
           if (open) {
             closeMenu();
           } else {
-            setQuery("");
-            setOpen(true);
+            openMenu();
           }
         }}
         onKeyDown={handleKeyDown}

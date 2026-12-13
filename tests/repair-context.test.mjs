@@ -1,0 +1,140 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { isRepairTask, projectRepairContext, reviewAtSettle } from "../src/repair-context.mjs";
+
+const user = {role: "user", content: [{type: "text", text: "Fix the repository issue and run the tests."}]};
+function shell(id, command, text = "ok", isError = false) {
+  return [
+    {role: "assistant", content: [{type: "toolCall", id, name: "bash", arguments: {command}}]},
+    {role: "toolResult", toolName: "bash", toolCallId: id, isError, content: [{type: "text", text}]}
+  ];
+}
+const edit = shell("e", "python - <<'PY'\np.write_text(new)\nPY");
+const fail = "tests finished: 8 passed, 1 failed\nAssertionError";
+const suite = "cd repo && python bin/test tests/test_numbers.py 2>&1 | tail -30";
+const boundary = messages => ({outcome:"completed", continue:false, context:{canContinue:true, contextMessages:messages}});
+
+test("limit repair coaching to coding tasks and respect no-test requests", () => {
+  assert.ok(isRepairTask("帮我修复导出格式的 bug 并测试"));
+  assert.ok(isRepairTask("Fix the repository issue below."));
+  for (const prompt of ["What does this regex do?", "仅解释报错，不要修改", "Fix this code but don't run tests", "修复这个 bug，先不跑测试"]) {
+    assert.equal(isRepairTask(prompt), false);
+  }
+});
+
+test("one history detour hint for varied commands, no blocking or editing the transcript", () => {
+  const ms = [user, ...shell("1","git tag -l"), ...shell("2","git log --oneline"),
+    ...shell("3","cd repo && git show abc"), ...shell("4","git log --all")];
+  const copy = structuredClone(ms);
+  const p = projectRepairContext(ms);
+  assert.equal(p.hints, 1);
+  assert.match(JSON.stringify(p.messages), /history/i);
+  assert.deepEqual(ms, copy);
+  assert.deepEqual(projectRepairContext(ms).messages, p.messages);
+  assert.equal(projectRepairContext([...ms, user]).hints, 0);
+});
+
+test("identical nonconsecutive searches get feedback, changed output or an intervening edit resets it", () => {
+  const a = shell("1","rg -n hello src","one");
+  const b = shell("2","rg -n hello src","one");
+  assert.equal(projectRepairContext([user,...a,...shell("q","ls"),...b]).hints,1);
+  assert.equal(projectRepairContext([user,...a,...edit,...b]).hints,0);
+  assert.equal(projectRepairContext([user,...a,...shell("2","rg -n hello src","two")]).hints,0);
+});
+
+test("project older successful reads in batches while retaining pinned results, recent evidence and pairing", () => {
+  const ms=[user];
+  for(let i=0;i<22;i++)ms.push(...shell("r"+i,"sed -n '1,90p' src/"+i,"line "+i+"\n"+"payload\n".repeat(690)));
+  ms[4].isError=true;
+  ms[6].content.push({type:"image",data:"image"});
+  ms[8].content[0].text += "\nAssertionError: diagnostic";
+  const orig=structuredClone(ms);
+  const p=projectRepairContext(ms,new Set(["r0"]));
+  assert.ok(p.removedChars>30000);
+  assert.deepEqual(ms,orig);
+  assert.deepEqual(p.messages.slice(0,9),ms.slice(0,9));
+  assert.deepEqual(p.messages.slice(-12),ms.slice(-12));
+  assert.deepEqual(p.messages.map(m=>[m.role,m.toolCallId]),ms.map(m=>[m.role,m.toolCallId]));
+  assert.deepEqual(projectRepairContext([...ms,...shell("r22","ls")],new Set(["r0"])).messages.slice(0,21),p.messages.slice(0,21));
+});
+
+test("piped failures survive unrelated successful tests and a narrower rerun", () => {
+  const ms=[user,...edit,...shell("1",suite,fail),...shell("2","pytest tests/other.py","5 passed"),
+    ...shell("3","python bin/test tests/test_numbers.py -k subset","1 passed")];
+  assert.ok(reviewAtSettle(boundary(ms)));
+  assert.equal(reviewAtSettle(boundary([...ms,...shell("4",suite,"tests finished: 9 passed")])),undefined);
+  assert.ok(reviewAtSettle(boundary([...ms,...shell("5",suite,"3 passed, 10 failed")])));
+  assert.equal(reviewAtSettle(boundary([...ms,user])),undefined);
+});
+
+test("compare actual before/after failure evidence, allow only one safe continuation", () => {
+  const before=shell("0",suite,fail);
+  const after=shell("1",suite,fail);
+  const base=[user,...before,...edit,...after];
+  assert.ok(reviewAtSettle(boundary(base)), "anonymous failure counts cannot establish a baseline");
+  const named="FAIL: test_format (cases.Test)\n1 failed";
+  const known=[user,...shell("0",suite,named),...edit,...shell("1",suite,named)];
+  assert.equal(reviewAtSettle(boundary(known)),undefined);
+  assert.ok(reviewAtSettle(boundary([...known,...shell("2",suite,"FAIL: test_other (cases.Test)\n1 failed")])));
+  assert.equal(reviewAtSettle({...boundary(base),outcome:"aborted"}),undefined);
+  assert.equal(reviewAtSettle({...boundary(base),continue:true}),undefined);
+  assert.equal(reviewAtSettle(boundary([...base,{role:"custom",customType:"equaxis-repair-review"}])),undefined);
+  assert.equal(reviewAtSettle(boundary([user,...after])),undefined);
+});
+
+test("a later edit invalidates a passing test but respects queued user input and stop flags", () => {
+  const changedAgain = [
+    user, ...edit, ...shell("pass", "node --test tests", "# pass 13\n# fail 0"),
+    ...shell("e2", "sed -i 's/a/b/' file")
+  ];
+  assert.equal(reviewAtSettle(boundary(changedAgain.slice(0, -2))), undefined);
+  const event = boundary(changedAgain);
+  assert.match(reviewAtSettle(event).content, /latest change/);
+  event.context.pendingMessages = [{role: "user", content: "Stop"}];
+  assert.equal(reviewAtSettle(event), undefined);
+  event.context.pendingMessages = [];
+  event.context.canContinue = false;
+  assert.equal(reviewAtSettle(event), undefined);
+});
+
+test("a piped Node failure stays pending until a successful rerun of the same scope", () => {
+  const failed = [user, ...edit, ...shell("fail", "node --test tests 2>&1 | tail -6", "# pass 13\n# fail 1")];
+  const view = projectRepairContext(failed);
+  assert.match(view.messages.at(-1).content[0].text, /Failing tests detected/);
+  assert.equal(failed.at(-1).content[0].text, "# pass 13\n# fail 1");
+  assert.match(reviewAtSettle(boundary(failed)).content, /reported failures/);
+  assert.equal(reviewAtSettle(boundary([...failed, ...shell("success", "node --test tests", "# pass 14\n# fail 0")])), undefined);
+});
+
+test("Pi can append a review after a final assistant stop even when the pre-append context cannot continue", () => {
+  const messages = [user, ...edit, ...shell("failed", suite, fail),
+    {role:"assistant", stopReason:"stop", content:[{type:"text", text:"Done."}]}];
+  const event = boundary(messages);
+  event.context.canContinue = false;
+  const review = reviewAtSettle(event);
+  assert.equal(review?.customType, "equaxis-repair-review");
+  assert.equal(review.display, false);
+  assert.equal(reviewAtSettle({...event, outcome:"aborted"}), undefined);
+  event.context.pendingMessages = [user];
+  assert.equal(reviewAtSettle(event), undefined);
+  event.context.pendingMessages = [];
+  messages.at(-1).stopReason = "error";
+  assert.equal(reviewAtSettle(event), undefined);
+});
+
+test("history drift is tracked across local probes unless the user explicitly asks for history", () => {
+  const probes = [...shell("a","git log --all"), ...shell("b","python repro.py"),
+    ...shell("c","git show HEAD~2"), ...shell("d","git merge-base HEAD ref")];
+  assert.equal(projectRepairContext([user, ...probes]).hints, 1);
+  const request = {role:"user", content:"Fix this bug and check git log."};
+  assert.equal(projectRepairContext([request, ...probes]).hints, 0);
+});
+
+test("varying script probes trigger a concrete next step and reset after an edit", () => {
+  const scripts = Array.from({length:5}, (_, i) =>
+    shell("p" + i, "cd repo && python - <<'PY'\nprint(" + i + ")\nPY")).flat();
+  const hint = messages => projectRepairContext(messages).messages.at(-1).content[0].text;
+  assert.match(hint([user, ...scripts]), /strongest counterexample/);
+  assert.match(hint([user, ...edit, ...scripts]), /Consolidate/);
+  assert.equal(hint([user, ...scripts.slice(0, 8), ...edit, ...scripts.slice(8)]), "ok");
+});

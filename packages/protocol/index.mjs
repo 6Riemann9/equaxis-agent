@@ -1,4 +1,5 @@
 export * from "./sandbox-spec.mjs";
+export * from "./verification.mjs";
 export * from "./memory-port.mjs";
 export * from "./telemetry.mjs";
 export * from "./permission.mjs";

@@ -1,12 +1,14 @@
 import React, { Suspense, useEffect, useRef, useState } from "react";
+import { listSidebarSessions } from "./lib/sidebar-projects";
 import { AlertCircle, AlertTriangle, RefreshCw, X } from "lucide-react";
+import { resizeHandle } from "./lib/resize-handle";
+import { createTranslator } from "./lib/i18n";
 import { SessionSidebar } from "./components/SessionSidebar";
 import { matchesShortcutEvent, matchSessionSlotShortcut } from "@shared/shortcuts";
 import { COWORK_ENABLED, type WorkspaceTrustStatus } from "@shared/protocol";
 import { getDesktopClient } from "./lib/client";
 import { normalizeProjectPathKey } from "./lib/layout-presets";
 import {
-  filterSessionsByMode,
   orderQuickSwitchSessions,
   readManualSessionOrder,
   readSessionSortBy
@@ -18,7 +20,10 @@ import { TopNavBar } from "./components/TopNavBar";
 import { useWindowBootstrap } from "./hooks/useWindowBootstrap";
 import { useDesktopStore } from "./store/useDesktopStore";
 
-// 主视图与全局弹窗按需懒加载，避免非首屏路由与弹窗代码打入入口主包
+// 主视图与全局弹窗按需懒加载，避免非首屏路由、桌宠与弹窗代码打入入口主包
+const MascotActivity = React.lazy(() =>
+  import("./components/mascot/Mascot").then((m) => ({ default: m.MascotActivity }))
+);
 const ChatModeView = React.lazy(() =>
   import("./components/ChatModeView").then((m) => ({ default: m.ChatModeView }))
 );
@@ -37,16 +42,20 @@ const ScheduledTasksView = React.lazy(() =>
 const SettingsModal = React.lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
 );
+const RemoteNodeWorkspace = React.lazy(() =>
+  import("./components/pa/RemoteNodeWorkspace").then((m) => ({ default: m.RemoteNodeWorkspace }))
+);
+const loadAppOverlays = () => import("./components/AppOverlays");
 const ShortcutCheatsheetModal = React.lazy(() =>
-  import("./components/ShortcutCheatsheetModal").then((m) => ({
+  loadAppOverlays().then((m) => ({
     default: m.ShortcutCheatsheetModal
   }))
 );
 const CommandPalette = React.lazy(() =>
-  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette }))
+  loadAppOverlays().then((m) => ({ default: m.CommandPalette }))
 );
 const WorkspaceTrustModal = React.lazy(() =>
-  import("./components/WorkspaceTrustModal").then((m) => ({ default: m.WorkspaceTrustModal }))
+  loadAppOverlays().then((m) => ({ default: m.WorkspaceTrustModal }))
 );
 
 const ROUTE_ORDER = ["chat", "code", "cowork", "scheduled", "customize"] as const;
@@ -69,6 +78,7 @@ export const App: React.FC = () => {
   const commandPaletteOpen = useDesktopStore((s) => s.commandPaletteOpen);
   const shortcutCheatsheetOpen = useDesktopStore((s) => s.shortcutCheatsheetOpen);
   const cwd = useDesktopStore((s) => s.cwd);
+  const paActiveNodeId = useDesktopStore((s) => s.paActiveNodeId);
   const serverLayoutPresets = useDesktopStore((s) => s.settings.layoutPresets);
   const syncLayoutPresetsFromSettings = useDesktopStore((s) => s.syncLayoutPresetsFromSettings);
   const applyProjectBoundLayoutPreset = useDesktopStore((s) => s.applyProjectBoundLayoutPreset);
@@ -304,7 +314,7 @@ export const App: React.FC = () => {
 
       const slotIdx = matchSessionSlotShortcut(e);
       if (slotIdx !== null) {
-        const modeSessions = filterSessionsByMode(state.sessions, state.sessionMeta, state.topMode)
+        const modeSessions = listSidebarSessions(state.sessions, state.sessionMeta, state.topMode, state.registeredProjects)
           .filter((session) => !isSwarmWorkerSession(session));
         const ordered = orderQuickSwitchSessions(
           modeSessions,
@@ -447,6 +457,9 @@ export const App: React.FC = () => {
   const openSidebarWidth = Math.min(sidebarWidth, maxAllowedSidebar);
 
   const renderMainRoute = () => {
+    if (paActiveNodeId !== "local") {
+      return <RemoteNodeWorkspace />;
+    }
     if (COWORK_ENABLED && sidebarView === "cowork") {
       return <CoworkModeView />;
     }
@@ -466,8 +479,12 @@ export const App: React.FC = () => {
         draggingSidebar ? "select-none" : ""
       }`}
     >
-      <div className="eq-paper-noise" aria-hidden="true" />
       <TopNavBar />
+      {!bootstrapping && !bootstrapError && (
+        <Suspense fallback={null}>
+          <MascotActivity />
+        </Suspense>
+      )}
 
       {bootstrapError && (
         <div
@@ -531,7 +548,7 @@ export const App: React.FC = () => {
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div
-          data-testid="sidebar-shell"
+          id="workspace-sidebar" data-testid="sidebar-shell"
           aria-hidden={!sidebarOpen}
           inert={!sidebarOpen || undefined}
           style={{ width: sidebarOpen ? openSidebarWidth : 0 }}
@@ -542,7 +559,7 @@ export const App: React.FC = () => {
           <div
             style={{
               width: openSidebarWidth,
-              transform: sidebarOpen ? "translate3d(0, 0, 0)" : "translate3d(-16px, 0, 0)",
+              transform: sidebarOpen ? "none" : "translateX(-16px)",
               opacity: sidebarOpen ? 1 : 0
             }}
             className={`h-full ${
@@ -553,20 +570,13 @@ export const App: React.FC = () => {
           </div>
         </div>
         <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-hidden={!sidebarOpen}
-          onPointerDown={(e) => {
-            if (e.button !== 0) return;
-            try {
-              e.currentTarget.setPointerCapture(e.pointerId);
-            } catch {
-              // catch-ok: 忽略不支持 pointer capture 的环境，不影响侧边栏拖拽交互
-            }
-            setDraggingSidebar(true);
-          }}
-          onMouseDown={() => setDraggingSidebar(true)}
-          className={`shrink-0 bg-transparent ${
+          {...resizeHandle("vertical", createTranslator(locale)("vm.workspace.resizeSidebar"), openSidebarWidth, setSidebarWidth, {
+            min: Math.min(216, maxAllowedSidebar), max: Math.min(420, maxAllowedSidebar),
+            reset: 240, step: 16, hidden: !sidebarOpen, unit: "px",
+            onDragStart: () => setDraggingSidebar(true)
+          })}
+          aria-controls="workspace-sidebar"
+          className={`shrink-0 touch-none bg-transparent focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] ${
             draggingSidebar
               ? ""
               : "transition-[width,opacity,background-color] duration-[220ms] ease-[var(--ease-out-quint)]"
@@ -579,7 +589,7 @@ export const App: React.FC = () => {
 
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <div
-            key={routeKey}
+            key={paActiveNodeId !== "local" ? `remote:${paActiveNodeId}` : routeKey}
             style={{ "--view-enter-y": `${enterDirRef.current}px` } as React.CSSProperties}
             className="eq-view-enter flex min-h-0 flex-1 flex-col overflow-hidden"
           >

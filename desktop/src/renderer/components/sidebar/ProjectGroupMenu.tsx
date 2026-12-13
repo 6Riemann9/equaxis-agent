@@ -81,6 +81,8 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
       role="menu"
       aria-label={t("sx.sidebar.projectMenuAria")}
       style={{
+        maxHeight: `calc(100dvh - ${pos.top + 8}px)`,
+        overflowY: "auto",
         top: pos.top,
         left: pos.left,
         boxShadow: "var(--shadow-popover)"

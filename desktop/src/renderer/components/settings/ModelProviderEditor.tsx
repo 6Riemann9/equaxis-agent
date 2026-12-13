@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import {
   Check,
   Eye,
@@ -70,6 +70,7 @@ export interface ModelProviderEditorProps {
   draft: ProviderDraft | null;
   locale: Locale;
   selectedProvider: ModelProviderSummary | null;
+  mainScope?: "project" | "user";
   mainSlot: ModelsConfigSnapshot["slots"][number] | null;
   providerAvailableModels: ModelsConfigSnapshot["availableModels"];
   filteredAvailableModels: ModelsConfigSnapshot["availableModels"];
@@ -102,6 +103,7 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
   locale,
   selectedProvider,
   mainSlot,
+  mainScope,
   providerAvailableModels,
   filteredAvailableModels,
   customModelIdSet,
@@ -127,6 +129,10 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
   const t = useT(locale);
   const editorScrollRef = useRef<HTMLDivElement>(null);
   const fieldIdPrefix = useId();
+  const [catalogLimit, setCatalogLimit] = useState(12);
+  const [editLimit, setEditLimit] = useState(8);
+  useEffect(() => setCatalogLimit(12), [draft?.id, catalogQuery]);
+  useEffect(() => setEditLimit(8), [draft?.id]);
   const providerIdInputId = `${fieldIdPrefix}-provider-id`;
   const displayNameInputId = `${fieldIdPrefix}-display-name`;
   const baseUrlInputId = `${fieldIdPrefix}-base-url`;
@@ -147,6 +153,17 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
     );
   }
 
+  const previousUrl = selectedProvider?.baseUrl || selectedProvider?.defaultBaseUrl;
+  const changedOrigin = (() => {
+    if (!previousUrl || draft.isNewCustom || !draft.baseUrl.trim()) return false;
+    try { return new URL(previousUrl).origin !== new URL(draft.baseUrl.trim()).origin; }
+    catch { return false; }
+  })();
+
+  const setDefaultLabel = mainScope === "project" ? t("sx.models.setProject") :
+    mainScope === "user" ? t("sx.models.setUser") : t("sx.models.setDefault");
+  const defaultLabel = mainScope === "project" ? t("sx.models.project") :
+    mainScope === "user" ? t("sx.models.user") : t("sx.models.defaultBadge");
   const headerDisplayName = draft.isNewCustom
     ? t("sx.models.newCustomProvider")
     : draft.name || draft.id;
@@ -186,10 +203,10 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
             >
               <Star className="h-3 w-3 shrink-0 fill-current" />
               <span
-                title={`${t("sx.models.defaultBadge")} · ${mainSlot.model}`}
+                title={`${defaultLabel} · ${mainSlot.model}`}
                 className="truncate"
               >
-                {t("sx.models.defaultBadge")} · {mainSlot.model}
+                {defaultLabel} · {mainSlot.model}
               </span>
             </span>
           ) : (
@@ -203,7 +220,7 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
                 className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] disabled:opacity-45"
               >
                 <Star className="h-3 w-3" />
-                <span>{t("sx.models.setDefault")}</span>
+                <span>{setDefaultLabel}</span>
               </button>
             )
           )}
@@ -312,6 +329,16 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
           </div>
         </div>
 
+        {changedOrigin && (selectedProvider?.hasApiKey || draft.headers.length > 0) && (
+          <div role="status" data-testid="provider-change-origin" className="rounded-lg bg-[var(--status-warn-soft)] p-3 text-xs leading-5 text-[var(--text-primary)]">
+            {t("sx.models.credentialReset")}
+            {draft.headers.length > 0 && (
+              <button type="button" className="ml-2 text-[var(--accent-primary)] underline"
+                onClick={() => onDraftChange({ ...draft, headers: [] })}>{t("sx.models.clearHeaders")}</button>
+            )}
+          </div>
+        )}
+
         {/* API Key 输入与脱敏状态 */}
         <div className="min-w-0">
           <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
@@ -410,6 +437,7 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
               className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto] items-center gap-1.5"
             >
               <input
+                aria-label={t("sx.models.headerName")}
                 value={h.key}
                 onChange={(e) => {
                   const next = [...draft.headers];
@@ -420,6 +448,9 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
                 className="h-7 w-full min-w-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
               />
               <input
+                type="password"
+                autoComplete="off"
+                aria-label={t("sx.models.headerValue")}
                 value={h.value}
                 onChange={(e) => {
                   const next = [...draft.headers];
@@ -510,7 +541,7 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
               </div>
             ) : (
               <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
-                {filteredAvailableModels.map((m) => {
+                {filteredAvailableModels.slice(0, catalogLimit).map((m) => {
                   const isMainDefault = Boolean(
                     mainSlot?.configured &&
                       mainSlot.provider === draft.id &&
@@ -561,12 +592,18 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
                           className="inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] disabled:opacity-45"
                         >
                           <Star className="h-2.5 w-2.5" />
-                          <span>{t("sx.models.setDefault")}</span>
+                          <span>{setDefaultLabel}</span>
                         </button>
                       )}
                     </div>
                   );
                 })}
+                {filteredAvailableModels.length > catalogLimit && (
+                  <button className="w-full rounded py-2 text-xs text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]"
+                    type="button" data-testid="catalog-show-more" onClick={() => setCatalogLimit(n => n + 25)}>
+                    {t("sx.live.showMore", {count: Math.min(25, filteredAvailableModels.length - catalogLimit)})}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -613,7 +650,7 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
 
           {draft.models.length > 0 && (
             <div className="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
-              {draft.models.map((m, idx) => (
+              {draft.models.slice(0, editLimit).map((m, idx) => (
                 <div
                   key={m.id}
                   className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px]"
@@ -720,6 +757,12 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
                   </div>
                 </div>
               ))}
+                {draft.models.length > editLimit && (
+                  <button className="w-full rounded py-2 text-xs text-[var(--accent-primary)] hover:bg-[var(--bg-hover)]"
+                    type="button" onClick={() => setEditLimit(n => n + 25)}>
+                    {t("sx.live.showMore", {count: Math.min(25, draft.models.length - editLimit)})}
+                  </button>
+                )}
             </div>
           )}
         </div>

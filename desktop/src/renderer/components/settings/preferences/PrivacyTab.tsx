@@ -1,3 +1,4 @@
+import { CrossProjectMemorySection } from "./CrossProjectMemorySection";
 import React, { useEffect, useState } from "react";
 import {
   Check,
@@ -5,6 +6,7 @@ import {
   ChevronRight,
   Flame,
   Lock,
+  RefreshCw,
   Shield,
   ShieldAlert,
   ShieldCheck
@@ -17,6 +19,7 @@ import {
   type PrivacyOverviewData
 } from "@shared/protocol";
 import { getDesktopClient } from "../../../lib/client";
+import { publicEndpointOrigin } from "../../../../shared/privacy-endpoint";
 import { selectByLocale, useT } from "../../../lib/i18n";
 import { partitionDesktopPermissionModes } from "../../../lib/permission-defaults";
 import { useDesktopStore } from "../../../store/useDesktopStore";
@@ -38,6 +41,7 @@ function PermissionIcon({ mode }: { mode: PermissionMode }) {
 }
 
 export const PrivacyTab: React.FC = () => {
+  const activeModel = useDesktopStore(s => s.activeModel);
   const cwd = useDesktopStore((s) => s.cwd);
   const settings = useDesktopStore((s) => s.settings);
   const bootstrap = useDesktopStore((s) => s.bootstrap);
@@ -51,7 +55,12 @@ export const PrivacyTab: React.FC = () => {
   const t = useT(locale);
   const sandboxed = Boolean(bootstrap?.sandboxed);
 
-  const [overview, setOverview] = useState<PrivacyOverviewData | null>(null);
+  const [snapshot, setSnapshot] = useState<{ key: string; data: PrivacyOverviewData } | null>(null);
+  const [refreshId, setRefreshId] = useState(0);
+  const snapshotKey = JSON.stringify([cwd, activeModel?.provider, activeModel?.id]);
+  const overview = snapshot?.key === snapshotKey ? snapshot.data : null;
+  const conditions = overview?.sandboxWriteConditions;
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [loading, setLoading] = useState(false);
   const [permError, setPermError] = useState<string | null>(null);
   const [updatingPerm, setUpdatingPerm] = useState(false);
@@ -160,68 +169,91 @@ export const PrivacyTab: React.FC = () => {
     if (!cwd) return;
     let cancelled = false;
     setLoading(true);
+    setRefreshFailed(false);
     void getDesktopClient()
-      .privacyOverview({ cwd })
+      .privacyOverview({ cwd, activeModel: activeModel ?? undefined })
       .then((res) => {
-        if (!cancelled) setOverview(res);
+        if (!cancelled) setSnapshot({ key: snapshotKey, data: res });
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (!cancelled) setRefreshFailed(true);
+      })
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [cwd]);
+  }, [cwd, activeModel, snapshotKey, refreshId]);
 
   return (
     <div className="space-y-6">
-      {/* 紧凑推理端点与隐私状态条 */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)]/82 px-4 py-3 text-[12px] ring-1 ring-[var(--border-subtle)]/75">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[var(--text-secondary)]">
-          <span>
-            {t("prefs.privacy.endpoint")}:{" "}
-            <code className="font-mono text-[var(--accent-primary)]">
-              {overview?.endpointHost ?? (loading ? "..." : "local")}
-            </code>
-          </span>
-          <span>
-            Provider:{" "}
-            <code className="font-mono text-[var(--text-primary)]">
-              {overview?.defaultProvider ?? "—"}
-            </code>
-          </span>
-          <span>
-            OTLP:{" "}
-            <code className="font-mono text-[var(--text-primary)]">
-              {overview?.otlpEnabled ? overview.otlpEndpoint || "on" : t("prefs.privacy.localOnly")}
-            </code>
-          </span>
-          <span>
-            {t("prefs.privacy.redact")}:{" "}
-            <code className="font-mono text-[var(--text-primary)]">
-              {t("prefs.privacy.redactFullEnforced")}
-            </code>
+      <section id="privacy-endpoint" data-testid="effective-endpoint" className="scroll-mt-20 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-3">
+          <h2 className="text-sm font-semibold">{t("sx.live.privacy")}</h2>
+          <span className="rounded-md bg-[var(--accent-soft)] px-2 py-1 text-xs font-medium text-[var(--accent-primary)]">
+            {overview?.isLocalRelay ? t("sx.live.relay")
+              : overview?.isLocalEndpoint ? t("sx.live.loopback")
+              : overview?.endpointHost ? t("sx.live.remote") : t("sx.live.unknown")}
           </span>
         </div>
-        <span
-          className={`shrink-0 rounded-full px-2.5 py-0.5 font-mono text-[10.5px] font-medium ${
-            sandboxed
-              ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-              : overview?.isLocalEndpoint
-                ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-                : "bg-[var(--accent-soft)] text-[var(--accent-primary)]"
-          }`}
-        >
-          {sandboxed
-            ? t("sandboxedBadge")
-            : overview?.isLocalEndpoint
-              ? t("prefs.privacy.localInference")
-              : t("hostBadge")}
-        </span>
-      </div>
+        <dl className="grid grid-cols-1 gap-x-5 gap-y-3 p-4 @lg:grid-cols-2">
+          {[
+            [t("sx.models.active"), overview?.modelId],
+            [t("sx.live.provider"), overview?.defaultProvider],
+            [t("prefs.privacy.endpoint"), overview?.endpointHost],
+            [t("sx.live.process"), sandboxed ? t("sandboxedBadge") : t("hostBadge")],
+            ["OTLP", overview && (overview.otlpEnabled
+              ? publicEndpointOrigin(overview.otlpEndpoint) || t("prefs.privacy.exportEnabled")
+              : t("prefs.privacy.localOnly"))],
+            [t("prefs.privacy.redact"), t("prefs.privacy.redactFullEnforced")]
+          ].map(([label, value]) => (
+            <div key={label} className="min-w-0">
+              <dt className="text-[11px] text-[var(--text-muted)]">{label}</dt>
+              <dd className="mt-1 break-all font-mono text-xs text-[var(--text-primary)]">{value || (loading ? "…" : t("sx.live.unknown"))}</dd>
+            </div>
+          ))}
+        </dl>
+        {overview?.endpointConflict && (
+          <p data-testid="privacy-endpoint-conflict" className="mx-4 mb-4 flex gap-2 rounded-lg bg-[var(--status-warn-soft)] p-3 text-xs leading-5 text-[var(--text-primary)]">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" aria-hidden />
+            {t("prefs.privacy.endpointConflict")}
+          </p>
+        )}
+        {cwd && (conditions || (refreshFailed && bootstrap?.sandboxProfile?.backend.startsWith("windows-"))) && (
+          <div id="sandbox-write" data-testid="sandbox-write-conditions" data-status={refreshFailed ? "unknown" : conditions}
+            aria-busy={loading} className="border-t border-[var(--border-subtle)] px-4 py-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-[13px] font-medium">{t("prefs.privacy.writeConditions")}</h3>
+              <span className="min-w-0 max-w-[16rem] truncate font-mono text-xs text-[var(--text-muted)]" title={cwd}>
+                {cwd.split(/[\\/]/).filter(Boolean).at(-1)}
+              </span>
+              <button type="button" data-testid="sandbox-write-refresh"
+                onClick={() => { if (!loading) setRefreshId(id => id + 1); }} aria-disabled={loading}
+                className="ml-auto inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-[var(--accent-primary)] hover:bg-[var(--bg-hover)] aria-disabled:pointer-events-none aria-disabled:opacity-60">
+                <RefreshCw aria-hidden className={loading ? "h-3 w-3 animate-spin" : "h-3 w-3"} />
+                {loading ? t("prefs.privacy.checkingRoot") : t("prefs.privacy.refreshRoot")}
+              </button>
+            </div>
+            <div role="status" className="mt-1.5 flex items-start gap-2 text-xs leading-5 text-[var(--text-secondary)]">
+              {refreshFailed || conditions === "unknown" ? (
+                <><Shield aria-hidden className="mt-0.5 h-4 w-4 shrink-0" />{t("prefs.privacy.writeUnknown")}</>
+              ) : conditions === "limited" ? (
+                <><ShieldAlert aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
+                  <p><strong className="font-medium text-[var(--status-warn)]">{t("prefs.privacy.writeLimited")}</strong>
+                    {" "}{t("prefs.privacy.writeSuggestion")}</p></>
+              ) : (
+                <><ShieldCheck aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-ok)]" />
+                  <p><strong className="font-medium text-[var(--status-ok)]">{t("prefs.privacy.writeReady")}</strong>
+                    {" "}{t("prefs.privacy.writeCaveat")}</p></>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
 
-      <SettingSection title={t("prefs.privacy.section")}>
+      <CrossProjectMemorySection />
+      <SettingSection id="privacy-toggles" title={t("prefs.privacy.section")}>
         <SettingRow
           title={t("prefs.privacy.redactDiagnostics")}
           description={t("prefs.privacy.redactEnforcedDesc")}
@@ -236,10 +268,13 @@ export const PrivacyTab: React.FC = () => {
         />
         <SettingRow
           title={t("prefs.privacy.localTelemetry")}
-          description={t("prefs.privacy.localTelemetryDesc")}
+          description={overview?.otlpEnabled ? t("prefs.privacy.exportDesc") : t("prefs.privacy.localTelemetryDesc")}
           control={
-            <span className="rounded-full bg-[var(--status-ok-soft)] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--status-ok)]">
-              {t("prefs.privacy.localTelemetryBadge")}
+            <span className={"rounded-full px-2.5 py-0.5 font-mono text-[10.5px] font-medium " +
+              (overview?.otlpEnabled ? "bg-[var(--status-warn-soft)] text-[var(--status-warn)]" :
+                overview ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]" : "text-[var(--text-muted)]")}>
+              {overview?.otlpEnabled ? t("prefs.privacy.exportEnabled") : overview ? t("prefs.privacy.localTelemetryBadge")
+                : loading ? "…" : t("sx.live.unknown")}
             </span>
           }
         />
@@ -258,7 +293,7 @@ export const PrivacyTab: React.FC = () => {
       </SettingSection>
 
       {/* 4 档常用权限模式 + 高级 / 自动化折叠区（底层完整保留 7 档协议兼容性） */}
-      <section className="space-y-3">
+      <section id="permissions" className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">{t("prefs.privacy.defaultPermissionMode")}</h3>

@@ -21,7 +21,7 @@ export const SshRemoteTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <SettingSection title={t("ssh.execEnvTitle")}>
+      <SettingSection id="ssh-env" title={t("ssh.execEnvTitle")}>
         <SettingRow
           title={t("ssh.activeTarget")}
           control={

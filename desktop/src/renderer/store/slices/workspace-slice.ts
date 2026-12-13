@@ -5,7 +5,7 @@ import { resolveEffectiveProjectDefault } from "../../lib/model-identity";
 import { sanitizeUserFacingError } from "../../lib/sanitize-notice";
 import { resolveEffectiveDefaultPermissionMode } from "../../lib/permission-defaults";
 import { resolveSessionMode } from "../../lib/session-order";
-import { isInternalCompanionWorkspacePath } from "../../lib/sidebar-projects";
+import { createSidebarWorkspaceFilter, isInternalCompanionWorkspacePath } from "../../lib/sidebar-projects";
 import { isSwarmWorkerSession } from "../../lib/swarm-sessions";
 import { normalizeMcpAppResource } from "../../lib/mcp-apps";
 import {
@@ -92,6 +92,9 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     storeEpochs.sessionSelect += 1;
 
     const prevState = get();
+    // Selecting a project for an unsent first prompt must not load an old chat over it.
+    const keepDraft = !prevState.activeSessionId && prevState.topMode === "code" &&
+      Boolean(prevState.composerDraft || prevState.composerAttachments?.length);
     const prevNorm = normalizeClientPath(prevState.cwd);
     const nextNorm = normalizeClientPath(trimmed);
     const isProjectChanged = nextNorm !== prevNorm;
@@ -161,6 +164,18 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
                       : prevState.splitSessionId
                 }
               : {}),
+            ...(prevState.activeSessionId ? {
+              composerDraftsBySession: {
+                ...prevState.composerDraftsBySession,
+                [prevState.activeSessionId]: prevState.composerDraft
+              },
+              composerAttachmentsBySession: {
+                ...prevState.composerAttachmentsBySession,
+                [prevState.activeSessionId]: prevState.composerAttachments
+              },
+              composerDraft: "",
+              composerAttachments: []
+            } : {}),
             activeSessionId: null,
             activeSessionPath: null,
             activeSessionCwd: trimmed
@@ -170,7 +185,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             activeEditorPath: null,
             editorLoadError: null
           }),
-      recentWorkspaces: [trimmed, ...prevRecent].slice(0, 8)
+      recentWorkspaces: [trimmed, ...prevRecent]
+        .filter(createSidebarWorkspaceFilter(prevState.registeredProjects)).slice(0, 8)
     });
     persistLastSessionState({
       cwd: trimmed,
@@ -221,14 +237,14 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       if (storeEpochs.workspace !== epoch) return;
     }
 
-    await Promise.all([get().refreshWorkspace(trimmed), get().refreshProjects()]);
+    await Promise.all([get().refreshWorkspace(trimmed, { keepDraft }), get().refreshProjects()]);
   },
 
   pickWorkspaceDirectory: async () => {
     const api = getDesktopClient();
     const chosen = await api.pickDirectory();
     if (chosen) {
-      await get().switchWorkspace(chosen);
+      await get().addProject(chosen, undefined, { switchToProject: true });
     }
   },
 
@@ -284,8 +300,10 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
 
           // 过滤属于当前工作区（精确匹配或子目录 Worktree）的未归档主会话，排除 Swarm 与 Companion 队友内部会话
           const latestMetaMap = get().sessionMeta;
+          const isVisible = createSidebarWorkspaceFilter(get().registeredProjects);
           const workspaceSessions = allSessions.filter(
             (s) =>
+              isVisible(s.cwd) &&
               resolveSessionMode(s.id, latestMetaMap) === "code" &&
               isSameOrSubClientPath(cwd, s.cwd) &&
               !latestMetaMap[s.id]?.archived &&
@@ -300,7 +318,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             currentActiveSession && isSameOrSubClientPath(cwd, currentActiveSession.cwd)
           );
 
-          if (get().topMode !== "chat" && !activeValidInWorkspace) {
+          if (get().topMode !== "chat" && !activeValidInWorkspace && !options?.keepDraft) {
             const targetSession = pickStartupWorkspaceSession({
               workspaceSessions,
               preferredSessionIds: [
@@ -371,8 +389,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const wEpoch = storeEpochs.workspace;
     const gEpoch = ++storeEpochs.gitRefresh;
     const api = getDesktopClient();
-    const [gitStatus, gitDiff, worktrees] = await Promise.all([
-      api.gitStatus({ cwd }).catch(() => null),
+    const gitStatus = await api.gitStatus({ cwd }).catch(() => null);
+    const [gitDiff, worktrees] = gitStatus?.isRepo === false ? [null, []] : await Promise.all([
       api.gitDiff({ cwd }).catch(() => null),
       api.gitWorktrees({ cwd }).catch(() => [] as GitWorktreeInfo[])
     ]);

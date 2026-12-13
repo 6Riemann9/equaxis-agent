@@ -14,6 +14,8 @@ const BUILTIN_EXTENSION_NAMES = new Set([
   "code-intelligence.ts",
   "companion.ts",
   "context-hygiene.ts",
+  "automation-tools.ts",
+  "checkpoint-tools.ts",
   "contracts.json",
   "dashboard-command.ts",
   "desktop.ts",

@@ -30,6 +30,7 @@ import { getDesktopClient } from "../lib/client";
 import { selectByLocale, useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { isSameWorkspacePath } from "./settings/project-config-helpers";
+import { TaskCenterView } from "./tasks/TaskCenterView";
 
 const CRON_PRESETS = [
   { expr: "0 9 * * 1-5", labelZh: "工作日 09:00", labelEn: "Weekdays 09:00" },
@@ -121,6 +122,11 @@ function PatchPreviewBlock({ patch }: { patch: string }) {
 }
 
 export const ScheduledTasksView: React.FC = () => {
+  const cwd = useDesktopStore((s) => s.cwd);
+  return <TaskCenterView><ScheduledEditor key={cwd} /></TaskCenterView>;
+};
+
+const ScheduledEditor: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const cwd = useDesktopStore((s) => s.cwd);
   const recentWorkspaces = useDesktopStore((s) => s.recentWorkspaces);
@@ -397,7 +403,7 @@ export const ScheduledTasksView: React.FC = () => {
   );
 
   return (
-    <div className="h-full w-full overflow-y-auto bg-[var(--bg-canvas)] px-6 py-7">
+    <div className="w-full bg-[var(--bg-canvas)]">
       <div className="mx-auto max-w-5xl space-y-6">
         {/* 顶栏 */}
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -406,9 +412,9 @@ export const ScheduledTasksView: React.FC = () => {
               <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent-primary)]">
                 <CalendarClock className="h-4.5 w-4.5" />
               </span>
-              <h1 className="font-display-equaxis text-[26px] font-semibold tracking-tight text-[var(--text-primary)]">
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">
                 {t("vm.scheduled.title")}
-              </h1>
+              </h2>
             </div>
           </div>
 
@@ -844,6 +850,12 @@ export const ScheduledTasksView: React.FC = () => {
                             {t("vm.scheduled.budgetCap", { amount: formatUsd(task.maxBudgetUsd) })}
                           </span>
                         )}
+                        {typeof task.maxTotalBudgetUsd==="number" && <span className="rounded-md bg-[var(--bg-elevated)] px-2 py-1 text-[12px] text-[var(--text-primary)]">
+                          {t("sx.schedule.total",{amount:formatUsd(task.maxTotalBudgetUsd)})}
+                        </span>}
+                        {task.pauseReason && <span className="rounded-md bg-[var(--status-warn-soft)] px-2 py-1 text-[12px] text-[var(--status-warn)]">
+                          {t(`sx.schedule.${task.pauseReason}`)}
+                        </span>}
                         {task.lastStatus && (
                           <span
                             className={`rounded-md border px-2 py-0.5 font-mono text-[10.5px] font-medium ${

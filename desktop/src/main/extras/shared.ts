@@ -33,7 +33,7 @@ export function atomicWriteJsonFile(filePath: string, data: unknown): void {
     `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
   );
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + "\n", "utf8");
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + "\n", { mode: 0o600, flag: "wx" });
     renameSyncWithRetry(tmpPath, filePath);
   } catch (err) {
     try {

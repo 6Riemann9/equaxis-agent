@@ -3,6 +3,7 @@ import { ensureGitInfoExcludeRules } from "#protocol/equaxis-paths";
 import { killProcessTree } from "#sandbox/process-tree";
 import { createDefaultPiRpcSessionBackend } from "./pi-rpc-backend.mjs";
 import { validateSafePiRpcSpawnArgs } from "./rpc-helpers.mjs";
+import { createWarmStandbyPool } from "./warm-pool.mjs";
 import {
   REPO_ROOT,
   createHubError,
@@ -118,12 +119,15 @@ function wrapManagedSessionBackendError(error, defaultCode, defaultMessage, acti
   ) {
     mappedCode = "EAUTHREQUIRED";
     statusCode = 400;
-  } else if (
-    defaultCode === "EBACKENDSTART" &&
-    /Unknown provider|Unknown model|Model not found/i.test(rawMsg)
-  ) {
+  } else if (/Unknown provider|Unknown model|Model not found/i.test(rawMsg)) {
     mappedCode = "EMODELFAILED";
     statusCode = 400;
+  } else if (/context length|maximum context|too many tokens|prompt is too long/i.test(rawMsg)) {
+    mappedCode = "ECONTEXTLENGTH";
+    statusCode = 400;
+  } else if (/\b429\b|rate[\s_-]?limit|quota exceeded|insufficient[\s_-]?quota/i.test(rawMsg)) {
+    mappedCode = "ERATELIMIT";
+    statusCode = 429;
   } else if (/already processing|specify streamingBehavior/i.test(rawMsg)) {
     mappedCode = "EBUSY";
     statusCode = 409;
@@ -136,6 +140,9 @@ function wrapManagedSessionBackendError(error, defaultCode, defaultMessage, acti
   } else if (/ECONNREFUSED|ENOTFOUND|ECONNRESET|fetch failed|connect ECONN/i.test(rawMsg)) {
     mappedCode = "EUPSTREAMUNREACHABLE";
     statusCode = 502;
+  } else if (/\b(?:ENOENT|EACCES|EPERM)\b/i.test(rawMsg)) {
+    mappedCode = "EFSERROR";
+    statusCode = /\b(?:EACCES|EPERM)\b/i.test(rawMsg) ? 403 : 400;
   }
 
   return createHubError(finalMsg, mappedCode, {
@@ -169,6 +176,32 @@ export function createManagedSessionRegistry({
   const managedSessions = new Map();
   const startingSessions = new Map();
   const trackedChildPids = new Set();
+
+  // 单机预热池：仅由外部显式预热激活，命中后自动异步补热，默认零副作用
+  const warmPool = createWarmStandbyPool({
+    platform,
+    onLog: (level, event, details) => storage.appendLog(level, event, details, token),
+    createBackend: (warmCtx) => {
+      if (sessionBackendFactory) {
+        return sessionBackendFactory({
+          ...warmCtx,
+          cliPath: cliPathOverride,
+          isSandboxed
+        });
+      }
+      return createDefaultPiRpcSessionBackend({
+        cliPath: cliPathOverride,
+        platform,
+        spawnImpl,
+        isSandboxed,
+        activeToken: token,
+        onChildPid: (pid) => {
+          warmCtx.onChildPid?.(pid);
+          trackedChildPids.add(pid);
+        }
+      });
+    }
+  });
 
   const assertWriteLock = (sessionId, rawParams = {}) => {
     if (!subscriberLock) return;
@@ -244,7 +277,10 @@ export function createManagedSessionRegistry({
     if (!rawEvent || typeof rawEvent !== "object") return;
     const ev = {
       ...rawEvent,
-      sessionId: sanitizeIdentifier(rawEvent.sessionId, entry.sessionId) || entry.sessionId
+      sessionId: entry.sessionId,
+      ...(rawEvent.approval && typeof rawEvent.approval === "object"
+        ? { approval: { ...rawEvent.approval, sessionId: entry.sessionId } }
+        : {})
     };
 
     if (ev.type === "status") {
@@ -343,6 +379,15 @@ export function createManagedSessionRegistry({
       });
       entry.lastCursor = statusRec.cursor;
     }
+    // 推送明确的退出终态事件，确保订阅轮询端立即感知后端退出并触发重建，不滞留在僵尸 alive=true 状态
+    const exitRec = eventBuffer.push({
+      sessionId: entry.sessionId,
+      type: "session_exit",
+      status: entry.status,
+      code: info && typeof info.code === "number" ? info.code : null,
+      signal: info && typeof info.signal === "string" ? info.signal : null
+    });
+    entry.lastCursor = exitRec.cursor;
     if (!entry.exitNotified) {
       entry.exitNotified = true;
       onSessionExit?.(entry.sessionId, info);
@@ -436,6 +481,7 @@ export function createManagedSessionRegistry({
 
     const activeEntries = [...managedSessions.values()];
     await Promise.all(activeEntries.map((entry) => stopManagedSessionEntry(entry, { forget: true })));
+    await warmPool.dispose();
 
     for (const pid of [...trackedChildPids]) {
       trackedChildPids.delete(pid);
@@ -481,18 +527,42 @@ export function createManagedSessionRegistry({
           ? normalizeSshHost(rawParams.sshHost)
           : existing?.sshHost;
       const effectiveSshHost = executionEnv === "ssh" ? sshHost : undefined;
+      const requestedSessionFile =
+        typeof rawParams.sessionFile === "string" && rawParams.sessionFile.trim()
+          ? path.resolve(rawParams.sessionFile.trim())
+          : undefined;
+      const existingSessionFile =
+        (typeof existing?.sessionFile === "string" && existing.sessionFile.trim()) ||
+        (typeof existing?.backend?.getSessionFile === "function"
+          ? existing.backend.getSessionFile()
+          : "") ||
+        "";
+      const sessionFileMatches =
+        !requestedSessionFile ||
+        (Boolean(existingSessionFile) &&
+          normalizeFsPathForCompare(existingSessionFile, platform) ===
+            normalizeFsPathForCompare(requestedSessionFile, platform));
 
       const canReuse =
         existing &&
         isBackendAlive(existing) &&
         normalizeFsPathForCompare(existing.cwd, platform) === normalizeFsPathForCompare(requestedCwd, platform) &&
         existing.executionEnv === executionEnv &&
-        (existing.sshHost ?? undefined) === effectiveSshHost;
+        (existing.sshHost ?? undefined) === effectiveSshHost &&
+        sessionFileMatches;
 
       if (canReuse) {
         existing.detached = false;
+        if (!existing.sessionFile && typeof existingSessionFile === "string" && existingSessionFile.trim()) {
+          existing.sessionFile = existingSessionFile.trim();
+        }
         if (rawParams.permissionMode && permissionMode !== existing.permissionMode) {
-          const modeResult = await existing.backend.setMode?.(permissionMode);
+          const modeResult = await invokeBackendCall(
+            () => existing.backend.setMode?.(permissionMode),
+            "EMODEFAILED",
+            "Failed to switch managed session permission mode",
+            token
+          );
           if (modeResult !== false) {
             existing.permissionMode = permissionMode;
           }
@@ -513,7 +583,12 @@ export function createManagedSessionRegistry({
                 { statusCode: 501 }
               );
             }
-            await existing.backend.setModel(nextProvider, nextModelId);
+            await invokeBackendCall(
+              () => existing.backend.setModel(nextProvider, nextModelId),
+              "EMODELFAILED",
+              "Failed to switch managed session model",
+              token
+            );
             existing.model = {
               provider: nextProvider,
               modelId: nextModelId
@@ -532,7 +607,12 @@ export function createManagedSessionRegistry({
               );
             }
             const prevThinkingLevel = existing.thinkingLevel;
-            const appliedLevel = await existing.backend.setThinkingLevel(nextThinkingLevel);
+            const appliedLevel = await invokeBackendCall(
+              () => existing.backend.setThinkingLevel(nextThinkingLevel),
+              "ETHINKINGFAILED",
+              "Failed to update managed session thinking level",
+              token
+            );
             existing.thinkingLevel =
               (typeof appliedLevel === "string" && appliedLevel.trim()) ||
               (existing.thinkingLevel !== prevThinkingLevel ? existing.thinkingLevel : undefined) ||
@@ -544,6 +624,7 @@ export function createManagedSessionRegistry({
           reused: true,
           created: false,
           session: summarizeManagedSession(existing),
+          startCursor: existing.startCursor,
           latestCursor: eventBuffer.getLatestCursor()
         };
       }
@@ -552,10 +633,7 @@ export function createManagedSessionRegistry({
         await stopManagedSessionEntry(existing, { forget: true });
       }
 
-      const sessionFile =
-        typeof rawParams.sessionFile === "string" && rawParams.sessionFile.trim()
-          ? path.resolve(rawParams.sessionFile.trim())
-          : undefined;
+      const sessionFile = requestedSessionFile;
       const model =
         rawParams.model?.provider && rawParams.model?.modelId
           ? {
@@ -568,7 +646,19 @@ export function createManagedSessionRegistry({
           ? rawParams.thinkingLevel.trim()
           : undefined;
 
-      ensureGitInfoExcludeRules(requestedCwd, { ownPackageRoot: REPO_ROOT });
+      try {
+        ensureGitInfoExcludeRules(requestedCwd, { ownPackageRoot: REPO_ROOT });
+      } catch (err) {
+        storage.appendLog(
+          "warn",
+          "git_info_exclude_failed",
+          {
+            sessionId,
+            error: err instanceof Error ? err.message : String(err)
+          },
+          token
+        );
+      }
       const startCursor = eventBuffer.getLatestCursor();
       const entry = {
         sessionId,
@@ -589,6 +679,7 @@ export function createManagedSessionRegistry({
         detached: false,
         stopping: false,
         exitNotified: false,
+        startCursor,
         lastCursor: startCursor,
         pid: null,
         error: null,
@@ -611,59 +702,131 @@ export function createManagedSessionRegistry({
         isSandboxed
       };
 
-      const backend = sessionBackendFactory
-        ? await sessionBackendFactory(context)
-        : createDefaultPiRpcSessionBackend({
-            cliPath: cliPathOverride,
-            platform,
-            spawnImpl,
-            isSandboxed,
-            activeToken: token,
-            onChildPid: (pid) => {
-              entry.pid = pid;
-              trackedChildPids.add(pid);
-            }
-          });
+      const sanitizedEnv = sanitizeSpawnEnv(rawParams.env);
+      const claimedWarm = warmPool.claim({
+        cwd: requestedCwd,
+        executionEnv,
+        sshHost: effectiveSshHost,
+        sessionFile,
+        args: sanitizedArgs,
+        env: sanitizedEnv,
+        unsetEnv: sanitizedUnsetEnv,
+        permissionMode,
+        model,
+        thinkingLevel
+      });
 
-      entry.backend = backend;
-      entry.unsubscribeEvent = backend.onEvent?.((ev) => handleSessionEvent(entry, ev)) ?? null;
-      entry.unsubscribeExit = backend.onExit?.((info) => handleSessionExit(entry, info)) ?? null;
-
-      try {
-        await backend.start?.({
-          sessionId,
-          cwd: requestedCwd,
-          sessionFile,
-          permissionMode,
-          model,
-          thinkingLevel,
-          executionEnv,
-          sshHost: effectiveSshHost,
-          env: sanitizeSpawnEnv(rawParams.env),
-          ...(sanitizedUnsetEnv ? { unsetEnv: sanitizedUnsetEnv } : {}),
-          ...(sanitizedArgs ? { args: sanitizedArgs } : {})
-        });
-      } catch (err) {
-        entry.unsubscribeEvent?.();
-        entry.unsubscribeExit?.();
-        const failedPid = entry.pid ?? extractBackendPid(backend);
-        if (failedPid && isPidAlive(failedPid)) {
-          await killProcessTree(failedPid, {
-            platform,
-            signal: "SIGKILL",
-            timeoutMs: 2000
-          }).catch(() => false);
+      let warmHit = false;
+      if (claimedWarm) {
+        warmHit = true;
+        entry.backend = claimedWarm.backend;
+        const warmSessionFile = claimedWarm.backend?.getSessionFile?.();
+        if (typeof warmSessionFile === "string" && warmSessionFile.trim()) {
+          entry.sessionFile = warmSessionFile.trim();
         }
-        if (failedPid) trackedChildPids.delete(failedPid);
-        throw wrapManagedSessionBackendError(
-          err,
-          "EBACKENDSTART",
-          "Failed to start managed session backend",
-          token
-        );
+        if (claimedWarm.pid) {
+          entry.pid = claimedWarm.pid;
+          trackedChildPids.add(claimedWarm.pid);
+        }
+        entry.unsubscribeEvent =
+          claimedWarm.backend.onEvent?.((ev) => handleSessionEvent(entry, ev)) ?? null;
+        entry.unsubscribeExit =
+          claimedWarm.backend.onExit?.((info) => handleSessionExit(entry, info)) ?? null;
+
+        if (rawParams.permissionMode && permissionMode !== claimedWarm.permissionMode) {
+          const modeResult = await invokeBackendCall(
+            () => claimedWarm.backend.setMode?.(permissionMode),
+            "EMODEFAILED",
+            "Failed to sync permission mode on warm session",
+            token
+          );
+          if (modeResult !== false) entry.permissionMode = permissionMode;
+        }
+        if (
+          model?.provider &&
+          model?.modelId &&
+          (claimedWarm.model?.provider !== model.provider || claimedWarm.model?.modelId !== model.modelId)
+        ) {
+          await invokeBackendCall(
+            () => claimedWarm.backend.setModel?.(model.provider, model.modelId),
+            "EMODELFAILED",
+            "Failed to switch model on warm session",
+            token
+          );
+        }
+        if (thinkingLevel && claimedWarm.thinkingLevel !== thinkingLevel) {
+          await invokeBackendCall(
+            () => claimedWarm.backend.setThinkingLevel?.(thinkingLevel),
+            "ETHINKINGFAILED",
+            "Failed to switch thinking level on warm session",
+            token
+          );
+        }
+      } else {
+        const backend = sessionBackendFactory
+          ? await invokeBackendCall(
+              () => sessionBackendFactory(context),
+              "EBACKENDSTART",
+              "Failed to start managed session backend",
+              token
+            )
+          : createDefaultPiRpcSessionBackend({
+              cliPath: cliPathOverride,
+              platform,
+              spawnImpl,
+              isSandboxed,
+              activeToken: token,
+              onChildPid: (pid) => {
+                entry.pid = pid;
+                trackedChildPids.add(pid);
+              }
+            });
+
+        entry.backend = backend;
+        entry.unsubscribeEvent = backend.onEvent?.((ev) => handleSessionEvent(entry, ev)) ?? null;
+        entry.unsubscribeExit = backend.onExit?.((info) => handleSessionExit(entry, info)) ?? null;
+
+        try {
+          await backend.start?.({
+            sessionId,
+            cwd: requestedCwd,
+            sessionFile,
+            permissionMode,
+            model,
+            thinkingLevel,
+            executionEnv,
+            sshHost: effectiveSshHost,
+            env: sanitizedEnv,
+            ...(sanitizedUnsetEnv ? { unsetEnv: sanitizedUnsetEnv } : {}),
+            ...(sanitizedArgs ? { args: sanitizedArgs } : {})
+          });
+        } catch (err) {
+          entry.unsubscribeEvent?.();
+          entry.unsubscribeExit?.();
+          const failedPid = entry.pid ?? extractBackendPid(backend);
+          if (failedPid && isPidAlive(failedPid)) {
+            await killProcessTree(failedPid, {
+              platform,
+              signal: "SIGKILL",
+              timeoutMs: 2000
+            }).catch(() => false);
+          }
+          if (failedPid) trackedChildPids.delete(failedPid);
+          throw wrapManagedSessionBackendError(
+            err,
+            "EBACKENDSTART",
+            "Failed to start managed session backend",
+            token
+          );
+        }
+
+        const startedSessionFile = backend.getSessionFile?.();
+        if (typeof startedSessionFile === "string" && startedSessionFile.trim()) {
+          entry.sessionFile = startedSessionFile.trim();
+        }
       }
 
-      const pid = entry.pid ?? extractBackendPid(backend);
+      const pid = entry.pid ?? extractBackendPid(entry.backend);
       if (pid) {
         entry.pid = pid;
         trackedChildPids.add(pid);
@@ -677,7 +840,8 @@ export function createManagedSessionRegistry({
           sessionId,
           cwd: requestedCwd,
           pid: entry.pid,
-          permissionMode
+          permissionMode,
+          warmHit
         },
         token
       );
@@ -686,6 +850,7 @@ export function createManagedSessionRegistry({
         ok: true,
         reused: false,
         created: true,
+        warmHit,
         session: summarizeManagedSession(entry),
         startCursor,
         latestCursor: eventBuffer.getLatestCursor()
@@ -792,7 +957,12 @@ export function createManagedSessionRegistry({
 
   const abortManagedSession = async (rawParams = {}) => {
     const { sessionId, entry } = requireManagedEntry(rawParams.sessionId, rawParams);
-    await entry.backend.abort?.();
+    await invokeBackendCall(
+      () => entry.backend.abort?.(),
+      "EABORTFAILED",
+      "Failed to abort managed session",
+      token
+    );
     if (entry.isRunning) handleSessionEvent(entry, { sessionId, type: "status", isRunning: false });
     return { ok: true, sessionId, session: summarizeManagedSession(entry) };
   };
@@ -801,7 +971,12 @@ export function createManagedSessionRegistry({
     const { sessionId, entry } = requireManagedEntry(rawParams.sessionId, rawParams);
     const mode = normalizePermissionMode(rawParams.mode ?? rawParams.permissionMode, "", isSandboxed);
     if (!mode) throw createHubError("mode is required", "EINVAL", { statusCode: 400 });
-    const modeResult = await entry.backend.setMode?.(mode);
+    const modeResult = await invokeBackendCall(
+      () => entry.backend.setMode?.(mode),
+      "EMODEFAILED",
+      "Failed to switch managed session permission mode",
+      token
+    );
     if (modeResult === false) {
       return {
         ok: false,
@@ -1009,7 +1184,12 @@ export function createManagedSessionRegistry({
         unsupported.push(entry.sessionId);
         continue;
       }
-      const count = await entry.backend.revokeSessionApprovalRule(idOrSignature);
+      const count = await invokeBackendCall(
+        () => entry.backend.revokeSessionApprovalRule(idOrSignature),
+        "EAPPROVALFAILED",
+        "Failed to revoke managed session approval rule",
+        token
+      );
       if (typeof count === "number" && Number.isFinite(count) && count > 0) {
         removed += count;
       }
@@ -1068,6 +1248,8 @@ export function createManagedSessionRegistry({
     revokeManagedApprovalRule,
     markDetachedForClients,
     clearDetachedForAttach,
+    prewarmSession: (opts) => warmPool.prewarm(opts),
+    getWarmPoolStatus: () => warmPool.status(),
     getManagedSessionCount: () => managedSessions.size
   };
 }

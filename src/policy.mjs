@@ -557,10 +557,20 @@ function classifyFileMutation(input, config, cwd) {
 function classifyMultiEdit(input, config, cwd) {
   const paths = [];
   if (typeof input?.path === "string" && input.path.trim()) paths.push(input.path);
+  if (Array.isArray(input?.paths)) {
+    for (const p of input.paths) {
+      if (typeof p === "string" && p.trim()) paths.push(p);
+    }
+  }
   for (const list of [input?.files, input?.edits]) {
     if (!Array.isArray(list)) continue;
     for (const entry of list) {
       if (typeof entry?.path === "string" && entry.path.trim()) paths.push(entry.path);
+    }
+  }
+  if (input?.expectedHashes && typeof input.expectedHashes === "object" && !Array.isArray(input.expectedHashes)) {
+    for (const p of Object.keys(input.expectedHashes)) {
+      if (typeof p === "string" && p.trim()) paths.push(p);
     }
   }
   if (paths.length === 0) {
@@ -597,8 +607,20 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
     (input, config, cwd) =>
       input?.apply !== true
         ? classifyReadInspectionTool("ast.rename_preview", input, cwd)
-        : classifyFileMutation(input, config, cwd)
+        : classifyMultiEdit(input, config, cwd)
   ],
+  ["schedule_manage", input => input?.action === "list"
+    ? { risk: RISK.LOW, reason: "read schedules", approval: false, ruleId: "automation.list" }
+    : { risk: RISK.HIGH, reason: "change persistent scheduled execution", approval: true, ruleId: "automation.change" }],
+  ["notify_user", () => ({ risk: RISK.MEDIUM, reason: "notify configured channels", approval: false, ruleId: "automation.notify" })],
+  ["context_pin", () => ({risk:RISK.LOW,reason:"session context pins",approval:false,ruleId:"context.pin"})],
+  ["cross_project_memory", input => {
+    const write = !["list","search"].includes(input?.command);
+    return {risk:write?RISK.MEDIUM:RISK.LOW, reason:"authorized cross-project memory",approval:write,ruleId:"memory.cross-project"};
+  }],
+  ["refine_propose", () => ({ risk: RISK.MEDIUM, reason: "save proposal for review", approval: false, ruleId: "refine.propose" })],
+  ["checkpoint_diff", () => ({ risk: RISK.LOW, reason: "session diff", approval: false, ruleId: "checkpoint.diff" })],
+  ["checkpoint_undo", (input, config, cwd) => classifyMultiEdit(input, config, cwd)],
   ["write", (input, config, cwd) => classifyFileMutation(input, config, cwd)],
   ["edit", (input, config, cwd) => classifyFileMutation(input, config, cwd)],
   ["multi_edit", (input, config, cwd) => classifyMultiEdit(input, config, cwd)],
@@ -613,7 +635,9 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
   [
     "browser_action",
     (input) =>
-      READ_ONLY_BROWSER_ACTIONS.has(String(input?.action ?? ""))
+      READ_ONLY_BROWSER_ACTIONS.has(String(input?.action ?? "")) &&
+      !(input?.action === "snapshot" && (input.expandCollapsibles === true ||
+        (Array.isArray(input.expandCollapsibles) && input.expandCollapsibles.length)))
         ? { risk: RISK.LOW, reason: "read-only browser inspection", approval: false, ruleId: "browser.read" }
         : { risk: RISK.MEDIUM, reason: "interactive browser control", approval: false, ruleId: "browser.control" }
   ],
@@ -649,6 +673,7 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
   ["wiki_graph", () => ({ risk: RISK.LOW, reason: "read-only documentation wiki graph", approval: false, ruleId: "wiki.graph" })],
   ["wiki_ingest", () => ({ risk: RISK.MEDIUM, reason: "documentation wiki index rebuild", approval: false, ruleId: "wiki.ingest" })],
   ["goal_status", () => ({ risk: RISK.LOW, reason: "read-only goal status inspection", approval: false, ruleId: "goal.status" })],
+  ["goal_manage", () => ({ risk: RISK.MEDIUM, reason: "durable goal state update", approval: false, ruleId: "goal.manage" })],
   ["todo_write", () => ({ risk: RISK.LOW, reason: "session task checklist update", approval: false, ruleId: "task.todo_write" })],
   ["task_update", () => ({ risk: RISK.LOW, reason: "session task item update", approval: false, ruleId: "task.update" })],
   ["task_list", () => ({ risk: RISK.LOW, reason: "read-only task list inspection", approval: false, ruleId: "task.list" })],

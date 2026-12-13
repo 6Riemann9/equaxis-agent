@@ -1,3 +1,4 @@
+import { cleanAnchors } from "./drift.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { MEMORY_LIMITS, isValidMemoryType } from "#protocol/memory-port";
@@ -112,11 +113,14 @@ export function parseFrontmatter(raw, relPath = "") {
         }
         const key = kvMatch[1].trim();
         const val = kvMatch[2].trim();
-        if (!val && (key === "tags" || key === "links")) {
+        if (!val && (["tags","links","relatedFiles","related_files"].includes(key))) {
           meta[key] = [];
           currentArrayKey = key;
-        } else if (key === "tags" || key === "links") {
-          meta[key] = parseListValue(val);
+        } else if (["tags","links","relatedFiles","related_files"].includes(key)) {
+          if (key==="relatedFiles" || key==="related_files") {
+            try { meta[key]=JSON.parse(val); }
+            catch { meta[key]=parseListValue(val); }
+          } else meta[key] = parseListValue(val);
           currentArrayKey = null;
         } else {
           meta[key] = stripQuotes(val);
@@ -144,6 +148,7 @@ export function parseFrontmatter(raw, relPath = "") {
 
   return {
     hasFrontmatter,
+    ...cleanAnchors(meta),
     name,
     description,
     type,
@@ -355,6 +360,7 @@ export function scanMemoryFiles(
       absPath,
       area: areaOfRelPath(relPath),
       hasFrontmatter: parsed.hasFrontmatter,
+      ...cleanAnchors(parsed),
       name: parsed.name,
       description: parsed.description,
       type: parsed.type,

@@ -67,6 +67,12 @@ export async function startDesktopBridgeServer(
       ...(options.autoStartCompanionWorker !== undefined
         ? { autoStartCompanionWorker: options.autoStartCompanionWorker }
         : {}),
+      ...(options.autoStartPaFleet !== undefined
+        ? { autoStartPaFleet: options.autoStartPaFleet }
+        : {}),
+      ...(options.paHomeDir !== undefined
+        ? { paHomeDir: options.paHomeDir }
+        : {}),
       ...(options.companionWorkerOptions
         ? { companionWorkerOptions: options.companionWorkerOptions }
         : {})
@@ -205,6 +211,7 @@ export async function startDesktopBridgeServer(
     broadcast("agent.event", payloadWithCursor);
   });
   const unsubPreview = runtime.onPreviewEvent((payload) => broadcast("preview.event", payload));
+  const unsubPa = runtime.onPaEvent((payload) => broadcast("pa.event", payload));
 
   wss.on("connection", (ws) => {
     clients.add(ws);
@@ -372,6 +379,7 @@ export async function startDesktopBridgeServer(
     unsubPtyExit();
     unsubAgent();
     unsubPreview();
+    unsubPa();
 
     for (const ws of clients) {
       try {

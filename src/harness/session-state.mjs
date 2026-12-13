@@ -3,7 +3,9 @@ import path from "node:path";
 import { redactSensitiveValue } from "#observability";
 import {
   checkpointIdFor,
+  confirmCheckpointMutation,
   createCheckpoint as persistCheckpoint,
+  hashText,
   listCheckpoints,
   restoreCheckpoint
 } from "#sandbox/workspace-guard";
@@ -158,6 +160,9 @@ export function initialHarnessState(mode) {
     failedCallsAtTurnStart: 0,
     batchApprovedTurn: false,
     costBrakeTriggered: false,
+    costBaselineUsd: 0,
+    costLimitOverrideUsd: null,
+    costWarnedThresholds: [], costBrakeNoticeSent: false,
     costWarned: false
   };
 }
@@ -174,6 +179,11 @@ export function persistedHarnessState(state) {
     lastRisk: state.lastRisk,
     mission: state.mission,
     costBrakeTriggered: state.costBrakeTriggered,
+    costBaselineUsd: Number(state.costBaselineUsd ?? 0) || 0,
+    ...(typeof state.costLimitOverrideUsd === "number" && state.costLimitOverrideUsd > 0
+      ? { costLimitOverrideUsd: state.costLimitOverrideUsd }
+      : {}),
+    costWarnedThresholds: state.costWarnedThresholds, costBrakeNoticeSent: state.costBrakeNoticeSent,
     costWarned: state.costWarned
   };
 }
@@ -199,6 +209,13 @@ export function restoreHarnessState(ctx, configuredMode) {
     failedCallsAtTurnStart: 0,
     batchApprovedTurn: false,
     costBrakeTriggered: latest.data.costBrakeTriggered ?? false,
+    costBaselineUsd: Number(latest.data.costBaselineUsd ?? 0) || 0,
+    costLimitOverrideUsd:
+      typeof latest.data.costLimitOverrideUsd === "number" && latest.data.costLimitOverrideUsd > 0
+        ? latest.data.costLimitOverrideUsd
+        : null,
+    costWarnedThresholds: latest.data.costWarnedThresholds ?? (latest.data.costWarned ? [0.8] : []),
+    costBrakeNoticeSent: latest.data.costBrakeNoticeSent ?? false,
     costWarned: latest.data.costWarned ?? false,
     mission: latest.data.mission ?? { objective: "", startedAt: "", turns: 0, lastOutcome: "none", status: "idle" }
   };
@@ -252,21 +269,31 @@ export function updateMissionFromPrompt(state, promptText) {
 
 export function snapshotToolCheckpoint({ event, ctx, state, config, projectRoot, trace }) {
   try {
-    if ((event.toolName === "write" || event.toolName === "edit") && config.checkpoints?.enabled !== false) {
-      const rawPath = event.input?.path;
-      if (typeof rawPath === "string" && rawPath.trim()) {
-        const target = path.resolve(ctx.cwd, rawPath);
-        persistCheckpoint({
-          projectRoot,
-          id: checkpointIdFor(event.toolCallId),
-          files: [target],
-          traceDir: config.traceDir,
-          reason: `${event.toolName} on ${path.relative(projectRoot, target)}`,
-          summary: state.mission?.objective ? `goal: ${state.mission.objective.slice(0, 120)}` : ""
-        });
-        trace(ctx, "checkpoint_created", { toolCallId: event.toolCallId, file: path.relative(projectRoot, target) });
+    const { toolName, input = {}, toolCallId } = event;
+    if (config.checkpoints?.enabled === false || !(["write","edit","multi_edit"].includes(toolName) ||
+      (toolName === "ast_rename" && input.apply === true))) return;
+    const targets = [input.path];
+    if (toolName === "multi_edit" && Array.isArray(input.files)) targets.push(...input.files.map(f => f.path));
+    if (toolName === "ast_rename" && input.scope === "workspace") targets.push(...Object.keys(input.expectedHashes ?? {}));
+    const files = [...new Set(targets.filter(p => typeof p === "string" && p.trim()).map(p => path.resolve(ctx.cwd, p)))];
+    if (!files.length) return;
+    const { traceDir } = config;
+    const meta = persistCheckpoint({
+      projectRoot, traceDir, files, id: checkpointIdFor(toolCallId),
+      sessionId: ctx.sessionManager?.getSessionId?.() ?? "", toolName, toolCallId,
+      reason: toolName + " on " + path.relative(projectRoot, files[0]),
+      summary: state.mission?.objective ? "goal: " + state.mission.objective.slice(0, 120) : ""
+    });
+    trace(ctx, "checkpoint_created", { toolCallId, file: path.relative(projectRoot, files[0]) });
+    const content = toolName === "write" && typeof input.content === "string" ? input.content : undefined;
+    return () => {
+      try {
+        confirmCheckpointMutation({ projectRoot, traceDir, meta, ...(content !== undefined ?
+          { expectedHash: hashText(content), expectedSize: Buffer.byteLength(content) } : {}) });
+      } catch {
+        trace(ctx, "checkpoint_write_unverified", { toolCallId });
       }
-    }
+    };
   } catch {
     trace(ctx, "checkpoint_failed", { toolName: event.toolName });
   }
@@ -525,8 +552,8 @@ export function registerHarnessCommands(pi, deps) {
       if (!target) { ctx.ui.notify("No checkpoint to restore."); return; }
       try {
         const result = restoreCheckpoint({ projectRoot: root, id: target, traceDir: config.traceDir });
-        trace(ctx, "checkpoint_restored", { id: target, files: result.restored });
-        ctx.ui.notify(`Restored checkpoint ${target}: ${result.restored.length} file(s) rewound.`);
+        trace(ctx, "checkpoint_restored", { id: target, files: result.restored, retained: result.retained.length });
+        ctx.ui.notify(`Restored checkpoint ${target} with ${result.restored.length} file(s) rewound and ${result.retained.length} kept.`);
       } catch (error) {
         ctx.ui.notify(`Restore failed: ${String(error?.message ?? error)}`, "error");
       }

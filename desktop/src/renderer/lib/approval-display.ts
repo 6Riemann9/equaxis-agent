@@ -54,6 +54,9 @@ const ZH_INNER_REASON_MAP: ReadonlyArray<readonly [string, string]> = [
   ["approved by user", "已由用户批准"],
   ["approved for this session", "已批准在本会话放行"],
   ["denied by user", "已由用户拒绝"],
+  ["approve once, allow matching calls for this session, or switch to accept edits / auto mode.", "可仅批准这一次，或在本会话内允许同类操作。如需自动处理，可在权限设置中调整。"],
+  ["approve once, allow this directory for this session, or add the path to reliability.approval.externaleditroots.", "可以仅批准一次，或仅在本会话内允许访问该目录。也可在 reliability.approval.externalEditRoots 中配置允许的路径。"],
+  ["approve once, allow for this session, or change this connector policy in settings -> connectors.", "可批准一次、在本会话内允许，或在设置的连接器页面调整策略。"],
   ["approval timed out", "审批已超时"],
   ["approval cancelled", "审批已取消"]
 ];
@@ -270,6 +273,8 @@ export function formatApprovalSystemNoticeText(
   if (!text) return rawText;
 
   const t = createTranslator(locale);
+  if (text.includes("[MODEL_AUTH_REJECTED]")) return t("sx.live.trouble");
+  if (text.includes("[MODEL_AUTH_MISSING]")) return t("sx.live.missing");
   const parsed = parseApprovalNoticeText(text);
   if (!parsed) {
     // 仅对包含多行审批前缀的聚合文本做命令行去重，避免误改普通输出/日志消息

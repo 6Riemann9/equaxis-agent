@@ -95,7 +95,7 @@ async function loadModules() {
               'export { ShortcutCheatsheetModal } from "./src/renderer/components/ShortcutCheatsheetModal.tsx";',
               'export { ProjectCreateModal } from "./src/renderer/components/ProjectCreateModal.tsx";',
               'export { ZenModeConfirmModal } from "./src/renderer/components/ZenModeConfirmModal.tsx";',
-              'export { ComposerZenBanner } from "./src/renderer/components/composer/ComposerZenBanner.tsx";',
+              'export { ComposerBox } from "./src/renderer/components/ComposerBox.tsx";',
               'export { WorktreeExitModal } from "./src/renderer/components/WorktreeExitModal.tsx";',
               'export { MiniPaneRail } from "./src/renderer/components/MiniPaneRail.tsx";',
               'export { CodeWorkspace } from "./src/renderer/components/CodeWorkspace.tsx";'
@@ -414,7 +414,7 @@ test("已接入 useFocusTrap 的弹窗组件在 SSR 渲染无报错且具备 rol
   );
   assert.ok(checkpointSrc.includes("createPortal("), "CheckpointRestoreDialog must portal to document.body");
 
-  const { ZenModeConfirmModal, ComposerZenBanner } = uiMod;
+  const { ZenModeConfirmModal } = uiMod;
   const zenModalHtml = renderToStaticMarkup(
     React.createElement(ZenModeConfirmModal, {
       open: true,
@@ -429,21 +429,26 @@ test("已接入 useFocusTrap 的弹窗组件在 SSR 渲染无报错且具备 rol
   assert.match(zenModalHtml, /data-testid="zen-mode-confirm-accept"/);
   assert.match(zenModalHtml, /无视所有风险/);
 
-  const zenBannerHtml = renderToStaticMarkup(
-    React.createElement(ComposerZenBanner, {
-      locale: "zh",
-      onExit: () => {}
-    })
-  );
-  assert.match(zenBannerHtml, /data-testid="composer-zen-banner"/);
-  assert.match(zenBannerHtml, /role="status"/);
-  assert.match(zenBannerHtml, /data-testid="composer-zen-exit-btn"/);
-  assert.match(zenBannerHtml, /退出 Zen/);
-
   const zenModalSrc = fs.readFileSync(
     path.join(desktopRoot, "src/renderer/components/ZenModeConfirmModal.tsx"),
     "utf8"
   );
   assert.ok(zenModalSrc.includes("useFocusTrap"));
   assert.ok(zenModalSrc.includes("createPortal("));
+});
+
+test("Zen keeps the permission switch and ordinary alerts without a second row below the composer", async () => {
+  const { uiMod: { ComposerBox, useDesktopStore } } = await loadModules();
+  const previous = useDesktopStore.getState();
+  try {
+    useDesktopStore.setState({ locale: "zh", permissionMode: "zen", permissionNotice: "测试权限提示" });
+    for (const mode of ["code", "chat"]) {
+      const html = renderToStaticMarkup(React.createElement(ComposerBox, { mode }));
+      assert.match(html, /data-testid="composer-perm-btn"[^>]*>[\s\S]*?Zen 模式/);
+      assert.match(html, /role="alert"[^>]*>[\s\S]*?测试权限提示/);
+      assert.doesNotMatch(html, /composer-zen-banner|composer-zen-exit-btn|ZEN 全权限|退出 Zen/);
+    }
+  } finally {
+    useDesktopStore.setState(previous, true);
+  }
 });

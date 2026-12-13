@@ -1,3 +1,5 @@
+import { detectOwnedPathOverlaps, auditChangedPathsOwnership } from "./path-ownership.mjs";
+import { listSwarmWorktreeChangedFiles } from "./worktree-ops.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -16,6 +18,31 @@ import {
 } from "./worktree-ops.mjs";
 
 const VALID_WORKSPACES = new Set(["inherit", "worktree"]);
+const MAX_SPAWN_CONCURRENCY = 3;
+
+async function runWithConcurrency(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  let firstError = null;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      if (firstError) return;
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= items.length) return;
+      try {
+        results[idx] = await fn(items[idx], idx);
+      } catch (err) {
+        if (!firstError) firstError = err;
+        return;
+      }
+    }
+  });
+  await Promise.all(runners);
+  if (firstError) throw firstError;
+  return results;
+}
 
 /**
  * 创建 Equaxis Swarm 核心编排管理器：
@@ -43,6 +70,7 @@ export function createSwarmManager({
   const workerTurnState = new Map();
   const wakingMembers = new Set();
   const pendingWakeupRecheck = new Set();
+  const activatingDependents = new Set();
 
   function ensureWorkerTurnState(sessionId) {
     let state = workerTurnState.get(sessionId);
@@ -104,10 +132,31 @@ export function createSwarmManager({
       for (const w of store.listWorkers({ includeKilled: false })) {
         if (w.sessionId) sessionToMember.set(w.sessionId, { swarmId, name: w.name });
       }
-      ctx = { swarmId, board, store };
+      ctx = { swarmId, board, store, idleWaiters: new Set() };
       contexts.set(swarmId, ctx);
     }
     return ctx;
+  }
+
+  function areAllWorkersIdle(ctx) {
+    const workers = ctx.store.listWorkers({ includeKilled: false });
+    if (workers.length === 0) return false;
+    return workers.every((w) => w.state !== "working" && !w.pendingStart);
+  }
+
+  function snapshotWorkerStates(ctx) {
+    return Object.fromEntries(
+      ctx.store.listWorkers({ includeKilled: false }).map((w) => [w.name, w.pendingStart ? "pending_start" : w.state])
+    );
+  }
+
+  function notifyAllIdleWaiters(ctx) {
+    if (!ctx?.idleWaiters || ctx.idleWaiters.size === 0) return;
+    if (!areAllWorkersIdle(ctx)) return;
+    for (const waiter of [...ctx.idleWaiters]) {
+      ctx.idleWaiters.delete(waiter);
+      waiter();
+    }
   }
 
   function getOverview(swarmId = "default") {
@@ -148,12 +197,21 @@ export function createSwarmManager({
     const parentSpanId = String(
       traceContext?.spanId ?? traceContext?.parentSpanId ?? process.env.EQUAXIS_SPAN_ID ?? ""
     ).trim();
+    const cargoTargetDir =
+      !process.env.CARGO_TARGET_DIR &&
+      member.workspaceMode === "worktree" &&
+      fs.existsSync(path.join(resolvedRoot, "Cargo.toml"))
+        ? path.join(resolvedRoot, "target")
+        : "";
+    const taskGraphFile = process.env.EQUAXIS_TASK_GRAPH_FILE?.trim() || "";
     return {
       EQUAXIS_SWARM_ID: ctx.swarmId,
       EQUAXIS_SWARM_AGENT: member.name,
       EQUAXIS_SWARM_PARENT: member.parent ?? "coordinator",
       EQUAXIS_SWARM_DEPTH: String(member.depth),
       EQUAXIS_SWARM_PROJECT_ROOT: resolvedRoot,
+      ...(cargoTargetDir ? { CARGO_TARGET_DIR: cargoTargetDir } : {}),
+      ...(taskGraphFile ? { EQUAXIS_TASK_GRAPH_FILE: taskGraphFile } : {}),
       ...(hubStateDir ? { EQUAXIS_HUB_STATE_DIR: hubStateDir } : {}),
       ...(traceId ? { EQUAXIS_TRACE_ID: traceId } : {}),
       ...(parentSpanId ? { EQUAXIS_PARENT_SPAN_ID: parentSpanId } : {})
@@ -206,11 +264,36 @@ export function createSwarmManager({
     emitUpdate(ctx);
   }
 
+  async function enforceWorkerCostBrake(ctx, workerName, workerCostUsd, workerMaxCostUsd) {
+    const live = ctx.store.getMember(workerName);
+    if (!live || live.state === "killed") return;
+    if (live.sessionId && live.state === "working") {
+      await sessions.abortManagedSession({ sessionId: live.sessionId }).catch(() => null);
+    }
+    ctx.store.setMemberState(workerName, "stopped", {
+      stoppedReason: "worker_cost_brake",
+      waitSince: null,
+      workerCostBrakeTriggered: true
+    });
+    const parentName = live.parent || "coordinator";
+    postSystemParentNotice(
+      ctx,
+      live,
+      `@${parentName} [worker-cost-brake] @${workerName} reached its budget (${workerCostUsd}/${workerMaxCostUsd} USD) and was paused (other workers unaffected).`
+    );
+    emitUpdate(ctx);
+    notifyAllIdleWaiters(ctx);
+  }
+
   function recordUsage({ swarmId = "default", agent = "coordinator", costUsd = 0 } = {}) {
     const ctx = getContext(swarmId);
     const prevTriggered = ctx.store.getRoster().costBrakeTriggered;
     const res = ctx.store.addMemberCost(agent, costUsd);
-    if (!prevTriggered && res.triggered) void enforceCostBrake(ctx);
+    if (!prevTriggered && res.triggered) {
+      void enforceCostBrake(ctx);
+    } else if (res.workerTriggered && res.workerName) {
+      void enforceWorkerCostBrake(ctx, res.workerName, res.workerCostUsd, res.workerMaxCostUsd);
+    }
     return res;
   }
 
@@ -302,12 +385,14 @@ export function createSwarmManager({
     memberPersisted,
     worktreeInfo
   }) {
-    sessionToMember.delete(sessionId);
-    workerTurnState.delete(sessionId);
-    try {
-      await sessions.stopManagedSession({ sessionId });
-    } catch {
-      // catch-ok: 回滚阶段停止失败子进程不得掩盖根因异常
+    if (sessionId) {
+      sessionToMember.delete(sessionId);
+      workerTurnState.delete(sessionId);
+      try {
+        await sessions.stopManagedSession({ sessionId });
+      } catch {
+        // catch-ok: 回滚阶段停止失败子进程不得掩盖根因异常
+      }
     }
     if (forkedSessionFile) {
       try {
@@ -384,7 +469,9 @@ export function createSwarmManager({
         _allowRecreate: true,
         ...createMemberRecord({
           name: spec.name, role: nextDepth > 1 ? "helper" : "worker", parent: callerAgent, depth: nextDepth,
-          group: spec.group, state: "working", sessionId, sessionFile: forkedSessionFile,
+          group: spec.group, ownedPaths: spec.ownedPaths, dependsOn: spec.dependsOn,
+          workerMaxCostUsd: spec.workerMaxCostUsd,
+          state: "working", sessionId, sessionFile: forkedSessionFile,
           model: modelSpec ? { provider: modelSpec.provider, modelId: modelSpec.modelId } : null,
           modelLabel: modelSpec?.modelLabel ?? null, workspaceMode, cwd: workerCwd,
           worktreeId: worktreeInfo?.worktreeId ?? null, worktreePath: worktreeInfo?.worktreePath ?? null,
@@ -420,6 +507,7 @@ export function createSwarmManager({
           swarmId: ctx.swarmId,
           member,
           parentName: callerAgent,
+          peerOwnerships: spec.peers,
           brief: spec.brief,
           seq: briefEntry.seq,
           headSeq: briefEntry.seq
@@ -455,9 +543,171 @@ export function createSwarmManager({
     }
   }
 
+  function isDependencySatisfied(ctx, depName) {
+    const dep = ctx.store.getMember(depName);
+    if (!dep || dep.state === "killed") return true;
+    if (dep.pendingStart) return false;
+    return dep.state === "waiting" || dep.state === "stopped" || dep.worktreeMerged === true;
+  }
+
+  function validateDependsOnGraph(ctx, specs) {
+    const specNames = new Set(specs.map((s) => s.name));
+    const depsMap = new Map();
+    for (const existing of ctx.store.listWorkers({ includeKilled: false })) {
+      if (existing.dependsOn?.length) depsMap.set(existing.name, [...existing.dependsOn]);
+    }
+    for (const spec of specs) {
+      if (!spec.dependsOn?.length) continue;
+      for (const dep of spec.dependsOn) {
+        if (dep === spec.name) {
+          throw new Error(`Circular dependency detected in swarm: ${spec.name} -> ${spec.name}`);
+        }
+        if (!specNames.has(dep) && !ctx.store.getMember(dep)) {
+          throw new Error(`Worker "${spec.name}" depends on unknown swarm worker "${dep}"`);
+        }
+      }
+      depsMap.set(spec.name, [...spec.dependsOn]);
+    }
+    const visit = new Map();
+    const stack = [];
+    const dfs = (node) => {
+      visit.set(node, 1);
+      stack.push(node);
+      for (const dep of depsMap.get(node) ?? []) {
+        const st = visit.get(dep) ?? 0;
+        if (st === 1) {
+          const cycle = [...stack.slice(stack.indexOf(dep)), dep].join(" -> ");
+          throw new Error(`Circular dependency detected in swarm: ${cycle}`);
+        }
+        if (st === 0 && depsMap.has(dep)) dfs(dep);
+      }
+      stack.pop();
+      visit.set(node, 2);
+    };
+    for (const name of depsMap.keys()) {
+      if (!visit.get(name)) dfs(name);
+    }
+  }
+
+  function buildUpstreamDependencyDigest(ctx, depNames) {
+    if (!Array.isArray(depNames) || depNames.length === 0) return "";
+    const recent = ctx.board.readBoard({ limit: 200 }).messages ?? [];
+    const lines = [];
+    for (const depName of depNames) {
+      const lastDone = [...recent].reverse().find((m) => m.agent === depName && m.kind === "done");
+      const lastAny = lastDone ?? [...recent].reverse().find((m) => m.agent === depName);
+      if (lastAny?.text) {
+        const clipped = lastAny.text.length > 1500 ? `${lastAny.text.slice(0, 1500)}…` : lastAny.text;
+        lines.push(`- @${depName} (#${lastAny.seq}): ${clipped}`);
+      }
+    }
+    if (lines.length === 0) return "";
+    return `[Upstream Swarm Dependencies Completed]\n${lines.join("\n")}\n\n`;
+  }
+
+  async function triggerReadyDependentWorkers(ctx) {
+    if (ctx.store.getRoster().costBrakeTriggered) return [];
+    const pendingWorkers = ctx.store
+      .listWorkers({ includeKilled: false })
+      .filter((w) => w.pendingStart && w.dependsOn?.length);
+    const activated = [];
+    for (const member of pendingWorkers) {
+      const actKey = `${ctx.swarmId}:${member.name}`;
+      if (activatingDependents.has(actKey)) continue;
+      if (!member.dependsOn.every((dep) => isDependencySatisfied(ctx, dep))) continue;
+      activatingDependents.add(actKey);
+      try {
+        const live = ctx.store.getMember(member.name);
+        if (!live || !live.pendingStart || live.state === "killed") continue;
+        const cfg = live.pendingSpawnConfig ?? {};
+        const upstreamPrefix = buildUpstreamDependencyDigest(ctx, live.dependsOn);
+        const mergedBrief = `${upstreamPrefix}${live.pendingBrief || live.taskSummary || "Continue assigned task"}`;
+        const res = await spawnOneWorker(
+          ctx,
+          {
+            name: live.name,
+            group: live.group,
+            brief: mergedBrief,
+            sliceTask: live.taskSummary,
+            ownedPaths: live.ownedPaths,
+            dependsOn: live.dependsOn,
+            workerMaxCostUsd: live.workerMaxCostUsd,
+            peers: cfg.peers ?? []
+          },
+          {
+            callerAgent: live.parent ?? "coordinator",
+            nextDepth: live.depth ?? 1,
+            workspaceMode: live.workspaceMode ?? "inherit",
+            modelSpec: live.model ? { provider: live.model.provider, modelId: live.model.modelId, modelLabel: live.modelLabel } : null,
+            sourceSessionFile: cfg.sourceSessionFile ?? null,
+            inheritedMode: live.permissionMode ?? "default",
+            traceContext: cfg.traceContext ?? {}
+          }
+        );
+        activated.push(res.member);
+        emitUpdate(ctx);
+      } catch (err) {
+        const live = ctx.store.getMember(member.name);
+        if (live && live.state !== "killed") {
+          ctx.store.setMemberState(member.name, "stopped", {
+            pendingStart: false,
+            stoppedReason: `dependency_activation_failed: ${err instanceof Error ? err.message : String(err)}`
+          });
+          postSystemParentNotice(
+            ctx,
+            live,
+            `@${live.parent || "coordinator"} [worker-interrupted] Failed to start dependent worker @${live.name}: ${err instanceof Error ? err.message : String(err)}`
+          );
+          emitUpdate(ctx);
+        }
+      } finally {
+        activatingDependents.delete(actKey);
+      }
+    }
+    return activated;
+  }
+
+  const pendingOwnerships = new Map();
+  function audit(ctx, member, changedFiles) {
+    if (!member.ownedPaths?.length) return {};
+    const peers = ctx.store.listWorkers().filter(w => w.state !== "killed");
+    const result = auditChangedPathsOwnership({ workerName: member.name, ownedPaths: member.ownedPaths, changedFiles,
+      peerOwnedPathsMap: Object.fromEntries(peers.map(p => [p.name, p.ownedPaths])) });
+    const warnings = [
+      ...result.outOfBoundsFiles.map(f => "out_of_bounds: " + f),
+      ...result.peerConflictFiles.map(f => "peer_conflict: " + f)
+    ];
+    return { ...result, warnings };
+  }
+
+  async function getStatusWithOwnershipAudit(swarmId = "default") {
+    const ctx = getContext(swarmId);
+    const overview = getOverview(swarmId);
+    for (const worker of overview.workers) {
+      if (!worker.ownedPaths?.length || !worker.worktreePath || worker.state === "killed") continue;
+      try {
+        const files = await listSwarmWorktreeChangedFiles({ projectRoot: resolvedRoot, worktreePath: worker.worktreePath, execImpl: gitImpl });
+        Object.assign(worker, audit(ctx, worker, files));
+      } catch {
+        worker.warnings = ["Ownership audit unavailable"];
+      }
+    }
+    return overview;
+  }
+
   async function add(params = {}) {
     const ctx = getContext(params.swarmId);
     const callerAgent = String(params.callerAgent ?? "coordinator").trim() || "coordinator";
+    const specs = expandWorkerSpecs(params);
+    const pending = pendingOwnerships.get(ctx.swarmId) ?? new Set();
+    const peers = [...ctx.store.listWorkers().filter(w => w.state !== "killed"), ...pending];
+    const uniquePeers = [...new Map(peers.map(p => [p.name,p])).values()];
+    const conflicts = detectOwnedPathOverlaps([...specs, ...uniquePeers.map(p => ({ ...p, existingPeer: true }))]);
+    if (conflicts.length && params.ownershipPolicy === "strict") {
+      throw Object.assign(new Error("Worker ownership conflict"), { statusCode: 409, code: "EOWNERSHIPCONFLICT", conflicts });
+    }
+    const warnings = conflicts.map(c => "ownership_conflict: " + c.workerA + " " + c.patternA + " / " + c.workerB + " " + c.patternB);
+    for (const spec of specs) spec.peers = [...uniquePeers, ...specs].map(({ name, ownedPaths }) => ({ name, ownedPaths }));
     ctx.store.setCoordinatorContext({
       sessionId: params.callerSessionId,
       sessionFile: params.callerSessionFile,
@@ -476,12 +726,12 @@ export function createSwarmManager({
     const workspaceMode = params.workspace ?? "inherit";
     if (!VALID_WORKSPACES.has(workspaceMode)) throw new Error(`Invalid workspace "${String(workspaceMode)}": expected "inherit" or "worktree"`);
 
-    const specs = expandWorkerSpecs({ name: params.name, brief: params.brief, n: params.n, tasks: params.tasks });
     if (ctx.store.activeWorkerCount() + specs.length > roster.maxWorkers) throw new Error(`Swarm worker limit exceeded (maxWorkers=${roster.maxWorkers})`);
     for (const spec of specs) {
       const existing = ctx.store.getMember(spec.name);
       if (existing && existing.state !== "killed") throw new Error(`Swarm worker already exists: "${spec.name}" (state=${existing.state})`);
     }
+    validateDependsOnGraph(ctx, specs);
     if (typeof params.title === "string" && params.title.trim() && callerAgent === "coordinator") {
       ctx.store.updateTitleAndPlan({ title: params.title.trim() });
     }
@@ -501,28 +751,95 @@ export function createSwarmManager({
 
     const inheritedMode = params.permissionMode ?? parentMember.permissionMode ?? "default";
     const traceContext = params.traceContext && typeof params.traceContext === "object" ? params.traceContext : {};
-    const added = [];
+    const addedByName = new Map();
     const rollbackRecords = [];
+    pendingOwnerships.set(ctx.swarmId, pending);
+    for (const spec of specs) pending.add(spec);
     try {
+      const batchNames = new Set(specs.map((s) => s.name));
+      const immediateSpecs = [];
+      const deferredSpecs = [];
       for (const spec of specs) {
-        const res = await spawnOneWorker(ctx, spec, {
-          callerAgent,
-          nextDepth,
-          workspaceMode,
-          modelSpec,
-          sourceSessionFile,
-          inheritedMode,
-          traceContext
-        });
-        added.push(res.member);
-        rollbackRecords.push(res.rollbackRecord);
+        const deps = spec.dependsOn ?? [];
+        const readyNow = deps.every((dep) => !batchNames.has(dep) && isDependencySatisfied(ctx, dep));
+        if (readyNow) immediateSpecs.push(spec);
+        else deferredSpecs.push(spec);
       }
-      return { ok: true, swarmId: ctx.swarmId, added, overview: compactOverviewForTool(emitUpdate(ctx)) };
+
+      if (immediateSpecs.length > 0) {
+        const spawnedResults = await runWithConcurrency(immediateSpecs, MAX_SPAWN_CONCURRENCY, async (spec) => {
+          const upstreamPrefix = spec.dependsOn?.length ? buildUpstreamDependencyDigest(ctx, spec.dependsOn) : "";
+          const effectiveSpec = upstreamPrefix ? { ...spec, brief: `${upstreamPrefix}${spec.brief}` } : spec;
+          const res = await spawnOneWorker(ctx, effectiveSpec, {
+            callerAgent,
+            nextDepth,
+            workspaceMode,
+            modelSpec,
+            sourceSessionFile,
+            inheritedMode,
+            traceContext
+          });
+          rollbackRecords.push(res.rollbackRecord);
+          return res;
+        });
+        for (const res of spawnedResults) {
+          addedByName.set(res.member.name, res.member);
+        }
+      }
+
+      for (const spec of deferredSpecs) {
+        const prev = ctx.store.getMember(spec.name);
+        const prevMember = prev ? { ...prev, pendingMentions: [...(prev.pendingMentions ?? [])] } : null;
+        const deferredMember = ctx.store.upsertMember({
+          _allowRecreate: true,
+          ...createMemberRecord({
+            name: spec.name,
+            role: nextDepth > 1 ? "helper" : "worker",
+            parent: callerAgent,
+            depth: nextDepth,
+            group: spec.group,
+            ownedPaths: spec.ownedPaths,
+            dependsOn: spec.dependsOn,
+            pendingStart: true,
+            pendingBrief: spec.brief,
+            pendingSpawnConfig: {
+              sourceSessionFile,
+              traceContext,
+              peers: spec.peers ?? []
+            },
+            workerMaxCostUsd: spec.workerMaxCostUsd,
+            state: "waiting",
+            model: modelSpec ? { provider: modelSpec.provider, modelId: modelSpec.modelId } : null,
+            modelLabel: modelSpec?.modelLabel ?? null,
+            workspaceMode,
+            cwd: resolvedRoot,
+            taskSummary: spec.sliceTask ?? spec.brief.slice(0, 140),
+            permissionMode: inheritedMode
+          })
+        });
+        addedByName.set(deferredMember.name, deferredMember);
+        rollbackRecords.push({
+          specName: spec.name,
+          prevMember,
+          sessionId: null,
+          forkedSessionFile: null,
+          briefSeq: null,
+          memberPersisted: true,
+          worktreeInfo: null
+        });
+      }
+
+      const added = specs.map((s) => addedByName.get(s.name)).filter(Boolean);
+      if (warnings.length) ctx.board.appendMessage({ agent: callerAgent, text: warnings.join("\n"), kind: "post" });
+      return { ok: true, swarmId: ctx.swarmId, added, ...(warnings.length ? { ownershipConflicts: conflicts, warnings } : {}), overview: compactOverviewForTool(emitUpdate(ctx)) };
     } catch (err) {
       for (const rec of rollbackRecords.reverse()) {
         await rollbackSpawnArtifacts(ctx, rec);
       }
       throw err;
+    } finally {
+      for (const spec of specs) pending.delete(spec);
+      if (!pending.size) pendingOwnerships.delete(ctx.swarmId);
     }
   }
 
@@ -545,6 +862,7 @@ export function createSwarmManager({
       const listeningAll = member.state === "waiting" && member.mentionsOnly === false;
       if (member.name === sender || (!mentioned && !listeningAll)) continue;
 
+      if (member.pendingStart) continue;
       if (member.state === "working") {
         const live = ctx.store.getMember(member.name);
         if (live) {
@@ -573,7 +891,16 @@ export function createSwarmManager({
     return { ok: true, swarmId: ctx.swarmId, message: entry, wokeAgents, queuedAgents };
   }
 
-  async function swarmWait({ swarmId = "default", agent = "coordinator", since = 0, mentionsOnly = true, block = false, timeoutMs = 60_000, signal } = {}) {
+  async function swarmWait({
+    swarmId = "default",
+    agent = "coordinator",
+    since = 0,
+    mentionsOnly = true,
+    block = false,
+    wakeOnAllIdle = false,
+    timeoutMs = 60_000,
+    signal
+  } = {}) {
     const ctx = getContext(swarmId);
     const caller = String(agent ?? "coordinator").trim() || "coordinator";
     const member = ctx.store.getMember(caller);
@@ -593,11 +920,77 @@ export function createSwarmManager({
     if (member && caller !== "coordinator") {
       ctx.store.setMemberState(caller, "waiting", { waitSince: minSeq, mentionsOnly: Boolean(mentionsOnly), pendingMentions: [] });
       emitUpdate(ctx);
+      void triggerReadyDependentWorkers(ctx);
+      notifyAllIdleWaiters(ctx);
     }
     if (!block) {
       return { ok: true, swarmId: ctx.swarmId, woke: false, waiting: true, waitSince: minSeq, mentionsOnly: Boolean(mentionsOnly), messages: [], head: initial.head };
     }
-    const res = await ctx.board.waitForMessage({ agent: caller, group: member?.group, since: minSeq, mentionsOnly, timeoutMs, signal });
+    if (wakeOnAllIdle && areAllWorkersIdle(ctx)) {
+      return {
+        ok: true,
+        swarmId: ctx.swarmId,
+        woke: true,
+        allIdle: true,
+        waiting: false,
+        messages: [],
+        head: initial.head,
+        workerStates: snapshotWorkerStates(ctx)
+      };
+    }
+
+    let res;
+    if (wakeOnAllIdle) {
+      const waitAbort = new AbortController();
+      const relayAbort = () => waitAbort.abort();
+      signal?.addEventListener("abort", relayAbort, { once: true });
+      let idleTriggered = false;
+      const idlePromise = new Promise((resolve) => {
+        const onIdle = () => {
+          idleTriggered = true;
+          waitAbort.abort();
+          const latestUnread = ctx.board.collectUnread({ agent: caller, group: member?.group, since: minSeq, mentionsOnly });
+          resolve({
+            ok: true,
+            swarmId: ctx.swarmId,
+            woke: true,
+            allIdle: true,
+            waiting: false,
+            messages: latestUnread.matched,
+            head: latestUnread.head,
+            workerStates: snapshotWorkerStates(ctx)
+          });
+        };
+        ctx.idleWaiters.add(onIdle);
+        if (areAllWorkersIdle(ctx)) {
+          ctx.idleWaiters.delete(onIdle);
+          onIdle();
+        }
+        waitAbort.signal.addEventListener("abort", () => ctx.idleWaiters.delete(onIdle), { once: true });
+      });
+      try {
+        const msgPromise = ctx.board.waitForMessage({
+          agent: caller,
+          group: member?.group,
+          since: minSeq,
+          mentionsOnly,
+          timeoutMs,
+          signal: waitAbort.signal
+        });
+        res = await Promise.race([
+          msgPromise.then((r) => {
+            if (!idleTriggered) waitAbort.abort();
+            return r;
+          }),
+          idlePromise
+        ]);
+      } finally {
+        signal?.removeEventListener("abort", relayAbort);
+      }
+    } else {
+      res = await ctx.board.waitForMessage({ agent: caller, group: member?.group, since: minSeq, mentionsOnly, timeoutMs, signal });
+    }
+
     const latest = caller !== "coordinator" ? ctx.store.getMember(caller) : null;
     if (latest && res.woke && latest.state === "waiting") {
       ctx.store.setMemberState(caller, "working", {
@@ -667,13 +1060,17 @@ export function createSwarmManager({
     if (member.state === "killed") return { ok: true, alreadyKilled: true, name: targetName, swarmId: ctx.swarmId };
 
     await assertMemberKillableWorktree(resolvedRoot, member, { force, execImpl: gitImpl });
-    await sessions.stopManagedSession({ sessionId: member.sessionId });
-    sessionToMember.delete(member.sessionId);
-    workerTurnState.delete(member.sessionId);
+    if (member.sessionId) {
+      await sessions.stopManagedSession({ sessionId: member.sessionId });
+      sessionToMember.delete(member.sessionId);
+      workerTurnState.delete(member.sessionId);
+    }
     if (member.workspaceMode === "worktree" && member.worktreeId) {
       await cleanupSwarmWorktree({ projectRoot: resolvedRoot, worktreeId: member.worktreeId, branch: member.worktreeBranch, deleteBranch: Boolean(force || member.worktreeMerged), execImpl: gitImpl });
     }
-    ctx.store.setMemberState(targetName, "killed", { killedAt: new Date().toISOString(), waitSince: null, pendingMentions: [] });
+    ctx.store.setMemberState(targetName, "killed", { killedAt: new Date().toISOString(), pendingStart: false, waitSince: null, pendingMentions: [] });
+    await triggerReadyDependentWorkers(ctx);
+    notifyAllIdleWaiters(ctx);
     return { ok: true, killed: true, name: targetName, swarmId: ctx.swarmId, overview: compactOverviewForTool(emitUpdate(ctx)) };
   }
 
@@ -694,18 +1091,61 @@ export function createSwarmManager({
       const ctx = getContext(swarmId);
       const member = requireWorktreeMember(ctx.store, name);
       const diff = await diffSwarmWorktree({ projectRoot: resolvedRoot, worktreeId: member.worktreeId, worktreePath: member.worktreePath, execImpl: gitImpl });
-      return { ...diff, swarmId: ctx.swarmId, workerName: member.name };
+      return { ...diff, ...audit(ctx, member, diff.files.map(f => f.path)), swarmId: ctx.swarmId, workerName: member.name };
     },
-    worktreeMerge: async ({ swarmId = "default", name, targetBranch, mode = "merge", dryRun = false, autoCommit = true, commitMessage, beforeMerge } = {}) => {
+    worktreeMerge: async ({
+      swarmId = "default",
+      name,
+      targetBranch,
+      mode = "merge",
+      dryRun = false,
+      autoCommit = true,
+      commitMessage,
+      beforeMerge,
+      enforceOwnership = false,
+      verifyCommands,
+      verifyTimeoutMs
+    } = {}) => {
       const ctx = getContext(swarmId);
       const member = requireWorktreeMember(ctx.store, name);
-      const res = await mergeSwarmWorktree({ projectRoot: resolvedRoot, worktreeId: member.worktreeId, worktreePath: member.worktreePath, branch: member.worktreeBranch, targetBranch, mode, dryRun, autoCommit, commitMessage, beforeMerge, execImpl: gitImpl });
+      const checked = member.ownedPaths?.length ? audit(ctx, member, await listSwarmWorktreeChangedFiles({
+        projectRoot: resolvedRoot, worktreePath: member.worktreePath, execImpl: gitImpl
+      })) : {};
+      if (
+        enforceOwnership &&
+        !dryRun &&
+        ((checked.outOfBoundsFiles?.length ?? 0) > 0 || (checked.peerConflictFiles?.length ?? 0) > 0)
+      ) {
+        const err = new Error(
+          `Ownership enforcement blocked merge for @${member.name}: ${(checked.warnings ?? []).join("; ")}`
+        );
+        err.statusCode = 409;
+        err.code = "EOWNERSHIPVIOLATION";
+        err.conflicts = checked.warnings ?? [];
+        throw err;
+      }
+      const res = await mergeSwarmWorktree({
+        projectRoot: resolvedRoot,
+        worktreeId: member.worktreeId,
+        worktreePath: member.worktreePath,
+        branch: member.worktreeBranch,
+        targetBranch,
+        mode,
+        dryRun,
+        autoCommit,
+        commitMessage,
+        beforeMerge,
+        verifyCommands,
+        verifyTimeoutMs,
+        execImpl: gitImpl
+      });
       if (res.merged) {
         member.worktreeMerged = true;
         ctx.store.saveRoster();
         emitUpdate(ctx);
+        void triggerReadyDependentWorkers(ctx);
       }
-      return { ...res, swarmId: ctx.swarmId, workerName: member.name };
+      return { ...res, ...checked, swarmId: ctx.swarmId, workerName: member.name };
     },
     listModels: () => listCatalogModels(modelCatalogLoader()),
     hasSwarm: (rawSwarmId = "default") => {
@@ -714,7 +1154,7 @@ export function createSwarmManager({
       const swarmDir = resolveSwarmDir(resolvedRoot, id);
       return fs.existsSync(path.join(swarmDir, "roster.json")) || fs.existsSync(path.join(swarmDir, "board.jsonl"));
     },
-    getOverview,
+    getOverview, getStatusWithOwnershipAudit,
     listSwarms: () => {
       for (const id of listSwarmIds(resolvedRoot)) getContext(id);
       return [...contexts.keys()].map((id) => getOverview(id));
@@ -810,6 +1250,7 @@ export function createSwarmManager({
           );
         }
       }
+      void triggerReadyDependentWorkers(ctx).finally(() => notifyAllIdleWaiters(ctx));
     },
     handleSessionExit(sessionId, info = {}) {
       workerTurnState.delete(sessionId);
@@ -835,6 +1276,7 @@ export function createSwarmManager({
               `@${parent} [worker-exited] @${member.name} process exited unexpectedly (${reason}).`
             );
           }
+          void triggerReadyDependentWorkers(ctx).finally(() => notifyAllIdleWaiters(ctx));
         }
       }
 
@@ -862,7 +1304,10 @@ export function createSwarmManager({
     },
     async dispose() {
       workerTurnState.clear();
-      for (const ctx of contexts.values()) ctx.board.cancelAllWaiters();
+      for (const ctx of contexts.values()) {
+        ctx.board.cancelAllWaiters();
+        ctx.idleWaiters?.clear();
+      }
     }
   };
 }

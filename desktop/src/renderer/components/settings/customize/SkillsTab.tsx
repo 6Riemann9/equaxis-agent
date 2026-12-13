@@ -11,11 +11,7 @@ export const SkillsTab: React.FC = () => {
   const cwd = useDesktopStore((s) => s.cwd);
   const locale = useDesktopStore((s) => s.settings.appearance.locale);
   const slashCommands = useDesktopStore((s) => s.slashCommands);
-  const setSettingsOpen = useDesktopStore((s) => s.setSettingsOpen);
-  const setSidebarView = useDesktopStore((s) => s.setSidebarView);
-  const setTopMode = useDesktopStore((s) => s.setTopMode);
-  const openPane = useDesktopStore((s) => s.openPane);
-  const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
+  const insertCommandInChat = useDesktopStore((s) => s.insertCommandInChat);
 
   const t = useT(locale);
   const api = getDesktopClient();
@@ -184,21 +180,9 @@ export const SkillsTab: React.FC = () => {
     }
   };
 
-  const handleUseInChat = (snippet: string) => {
-    const existingDraft = useDesktopStore.getState().composerDraft;
-    const nextDraft = existingDraft.trim()
-      ? `${existingDraft.replace(/\s+$/, "")}\n${snippet}`
-      : snippet;
-    setSidebarView("sessions");
-    setTopMode("code");
-    openPane("chat");
-    setComposerDraft(nextDraft);
-    setSettingsOpen(false);
-  };
-
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
+      <div id="skills-manage" className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="relative min-w-[200px] flex-1">
           <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-[var(--text-muted)]" />
           <input
@@ -385,7 +369,8 @@ export const SkillsTab: React.FC = () => {
                     </span>
                     <button
                       type="button"
-                      onClick={() => handleUseInChat(`/${item.name} `)}
+                      data-skill-insert={item.name}
+                      onClick={() => insertCommandInChat(`skill:${item.name}`)}
                       aria-label={t("a11y.useInChat")}
                       title={t("a11y.useInChat")}
                       className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
@@ -447,7 +432,7 @@ export const SkillsTab: React.FC = () => {
             <button
               key={`${cmd.source}-${cmd.name}`}
               type="button"
-              onClick={() => handleUseInChat(`/${cmd.name} `)}
+              onClick={() => insertCommandInChat(cmd.name)}
               className="flex min-w-0 items-start justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 text-left transition-colors hover:border-[var(--accent-primary)]/55"
             >
               <div className="min-w-0 flex-1">

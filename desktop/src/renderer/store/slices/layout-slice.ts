@@ -11,11 +11,13 @@ import {
   type VerbosityMode,
   type WorkspacePaneId
 } from "@shared/protocol";
+import { buildCodeFontStack, buildTextFontStack } from "../../lib/font-stacks";
+import { appendCommandAttachment, MAX_COMPOSER_COMMANDS } from "../../lib/composer-attachments";
 import { getDesktopClient } from "../../lib/client";
-import type { Locale } from "../../lib/i18n";
+import { translate, type Locale } from "../../lib/i18n";
 import { resolveSessionMode } from "../../lib/session-order";
 import { isSwarmWorkerSession } from "../../lib/swarm-sessions";
-import { readSessionGroupBy, writeSessionGroupBy } from "../../lib/sidebar-projects";
+import { listSidebarSessions, readSessionGroupBy, writeSessionGroupBy } from "../../lib/sidebar-projects";
 import {
   bindLayoutPresetToProject,
   deleteCustomLayoutPreset,
@@ -162,33 +164,13 @@ function readInitialVerbosity(): VerbosityMode {
   return "normal";
 }
 
-const INTERFACE_FONT_STACKS = {
-  sans: '"Recursive Variable", "LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-  system: 'system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
-  serif: '"LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "Iowan Old Style", Georgia, "Noto Serif SC", "Songti SC", serif'
-} as const;
-
-const RESPONSE_FONT_STACKS = {
-  serif: '"LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "Recursive Variable", "Iowan Old Style", Georgia, "Noto Serif SC", serif',
-  sans: '"Recursive Variable", "LXGW WenKai Screen", "LXGW WenKai", "霞鹜文楷", "PingFang SC", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
-  mono: '"Maple Mono", "Maple Mono NF CN", "LXGW WenKai Screen", ui-monospace, monospace'
-} as const;
-
 const TRANSCRIPT_SIZE_VALUES = {
   small: "13px",
   medium: "14.5px",
   large: "16px"
 } as const;
 
-const DEFAULT_CODE_FONT_STACK =
-  '"Maple Mono", "Maple Mono NF CN", "LXGW WenKai Screen", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
-
-/** 根据自定义字体名称构造代码等宽字体栈 */
-export function buildCodeFontStack(customFont: string): string {
-  const safe = customFont.replace(/["\\;{}]/g, "").trim();
-  if (!safe) return DEFAULT_CODE_FONT_STACK;
-  return `"${safe}", ${DEFAULT_CODE_FONT_STACK}`;
-}
+export { buildCodeFontStack };
 
 /** 返回对话流内容区对应的宽度 Tailwind 类名 */
 export function getTranscriptWidthClass(width: TranscriptWidthOption | undefined): string {
@@ -218,15 +200,10 @@ export function resolveBrandTheme(
 function applyThemeToDom(theme: ThemeMode, brandTheme: BrandThemeId) {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
-  const bgMap: Record<BrandThemeId, string> = {
-    obsidian: "#1C202C",
-    celadon: "#F2F6F8",
-    atelier: "#F7F5EF"
-  };
   root.classList.remove("dark", "light");
   root.classList.add(theme);
   root.dataset.brand = brandTheme;
-  root.style.backgroundColor = bgMap[brandTheme] ?? "#1C202C";
+  root.style.backgroundColor = "var(--bg-canvas)";
 }
 
 function applyLocaleToDom(locale: Locale) {
@@ -249,11 +226,11 @@ export function applySettingsToDom(settings: DesktopSettings): {
     root.dataset.motion = settings.appearance.motion || "system";
     root.style.setProperty(
       "--font-ui",
-      INTERFACE_FONT_STACKS[settings.appearance.interfaceFont] ?? INTERFACE_FONT_STACKS.sans
+      buildTextFontStack(settings.appearance.interfaceFont)
     );
     root.style.setProperty(
       "--font-response",
-      RESPONSE_FONT_STACKS[settings.appearance.responseFont] ?? RESPONSE_FONT_STACKS.sans
+      buildTextFontStack(settings.appearance.responseFont)
     );
     root.style.setProperty("--font-code", buildCodeFontStack(settings.code.codeFont));
     root.style.setProperty(
@@ -340,12 +317,9 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
       ) {
         nextLastActive[state.topMode] = state.activeSessionId;
       }
-      const candidates = sessionList.filter(
-        (s) =>
-          !isSwarmWorkerSession(s) &&
-          !metaMap[s.id]?.archived &&
-          resolveSessionMode(s.id, metaMap) === nextMode
-      );
+      const candidates = listSidebarSessions(
+        sessionList, metaMap, nextMode, state.registeredProjects
+      ).filter((s) => !isSwarmWorkerSession(s) && !metaMap[s.id]?.archived);
       const preferredId = nextLastActive[nextMode];
       const preferred = preferredId ? candidates.find((s) => s.id === preferredId) : undefined;
       const latest =
@@ -371,6 +345,8 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
         activeSessionId: target ? target.id : null,
         activeSessionPath: target ? target.path : null,
         activeSessionCwd: target ? target.cwd || state.cwd : state.cwd,
+        // Session drafts stay in their own caches when the other mode has no open chat.
+        ...(!target && state.activeSessionId ? { composerDraft: "", composerAttachments: [] } : {}),
         splitSessionId: null,
         splitCompareSide: "right",
         maximizedPane: null,
@@ -395,11 +371,44 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
   return {
     topMode: "code",
     sidebarView: "sessions",
+    taskCenterSection: "scheduled",
     lastActiveSessionByMode: { chat: null, code: null },
     navHistory: [{ topMode: "code", sidebarView: "sessions" }],
     navHistoryIndex: 0,
     sidebarOpen: true,
     sidebarWidth: 240,
+    projectModalOpen: false,
+    setProjectModalOpen: (projectModalOpen) => set({ projectModalOpen }),
+    quickEntryPending: false,
+    requestQuickEntry: () => {
+      const state = get();
+      // Leave unfinished settings, project pickers and other dialogs intact.
+      if (state.projectModalOpen || (state.settingsOpen && state.settingsActiveTab !== "shortcuts")) return;
+      state.setSidebarView("sessions");
+      if (state.topMode === "code") {
+        if (!state.openPanes.includes("chat")) state.openPane("chat");
+        if (state.maximizedPane && state.maximizedPane !== "chat") state.setMaximizedPane(null);
+      } else if (state.chatMaximizedPane && state.chatMaximizedPane !== "chat") {
+        state.setChatMaximizedPane(null);
+      }
+      set({ settingsOpen: false, quickEntryPending: true });
+    },
+    insertCommandInChat: (name) => {
+      // Resolve the destination session before reading its draft attachments.
+      get().setTopMode("code");
+      get().openPane("chat");
+      const state = get();
+      const next = appendCommandAttachment(state.composerAttachments, name);
+      if (next !== state.composerAttachments) {
+        state.setComposerAttachments(next);
+      } else if (!next.some((item) => item.kind === "command" && item.name.toLowerCase() === name.toLowerCase())) {
+        const full = next.filter((item) => item.kind === "command").length >= MAX_COMPOSER_COMMANDS;
+        state.reportGlobalError(full
+          ? translate(state.locale, "ccs.composer.commandLimit", { count: MAX_COMPOSER_COMMANDS })
+          : translate(state.locale, "ccs.composer.invalidCommand", { name }));
+      }
+      set({ settingsOpen: false, quickEntryPending: true });
+    },
     settingsOpen: false,
     settingsActiveTab: "general",
     settingsSelectedProject: null,
@@ -443,15 +452,18 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
       });
     },
 
-    setSidebarView: (requestedSidebarView: SidebarView) => {
+    setSidebarView: (requestedSidebarView: SidebarView, section = "scheduled") => {
       const sidebarView: SidebarView =
         !COWORK_ENABLED && requestedSidebarView === "cowork" ? "sessions" : requestedSidebarView;
       set((state) => {
-        if (state.sidebarView === sidebarView) return state;
+        // Preserve the existing scheduled-task deep links and command palette shortcut.
+        const sectionPatch = sidebarView === "scheduled" ? { taskCenterSection: section } : {};
+        if (state.sidebarView === sidebarView) return sectionPatch;
         const base = state.navHistory.slice(0, state.navHistoryIndex + 1);
         const nextEntry: NavHistoryEntry = { topMode: state.topMode, sidebarView };
         return {
           sidebarView,
+          ...sectionPatch,
           navHistory: [...base, nextEntry].slice(-30),
           navHistoryIndex: Math.min(base.length, 29)
         };

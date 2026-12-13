@@ -8,56 +8,59 @@ import {
 } from "../ui/EquaxisSelect";
 
 export const SettingSection: React.FC<{
+  id?: string;
   title: string;
   description?: string;
   action?: React.ReactNode;
   children: React.ReactNode;
-}> = ({ title, description, action, children }) => (
-  <section className="space-y-2.5">
+}> = ({ id, title, description, action, children }) => (
+  <section id={id} className="space-y-2.5">
     <div className="flex flex-wrap items-end justify-between gap-2 px-0.5">
       <div className="min-w-0 flex-1">
-        <h3 className="text-[13.5px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+        <h3 className="text-[16px] leading-6 font-semibold text-[var(--text-primary)]">
           {title}
         </h3>
         {description && (
-          <p className="mt-0.5 break-words text-[12px] leading-relaxed text-[var(--text-secondary)]">
+          <p className="mt-0.5 break-words text-[13px] leading-5 text-[var(--text-secondary)]">
             {description}
           </p>
         )}
       </div>
       {action}
     </div>
-    <div className="divide-y divide-[var(--border-subtle)]/60 overflow-hidden rounded-xl bg-[var(--bg-surface)]/82 ring-1 ring-[var(--border-subtle)]/75">
+    <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-xl bg-[var(--bg-surface)] ring-1 ring-[var(--border-subtle)]">
       {children}
     </div>
   </section>
 );
 
 export const SettingRow: React.FC<{
+  id?: string;
   title: string;
   description?: React.ReactNode;
   icon?: React.ReactNode;
   indented?: boolean;
   highlighted?: boolean;
   control: React.ReactNode;
-}> = ({ title, description, icon, indented = false, highlighted = false, control }) => (
+}> = ({ id, title, description, icon, indented = false, highlighted = false, control }) => (
   <div
-    className={`flex flex-col gap-2.5 px-4.5 py-3.5 transition-colors hover:bg-[var(--bg-hover)]/45 sm:flex-row sm:items-center sm:justify-between ${
+    id={id}
+    className={`flex flex-wrap items-center justify-between gap-2.5 px-4.5 py-3.5 transition-colors hover:bg-[var(--bg-hover)]/45 ${
       indented ? "pl-10" : ""
     } ${highlighted ? "bg-[var(--accent-soft)]/45 ring-1 ring-inset ring-[var(--accent-primary)]/40" : ""}`}
   >
-    <div className="flex min-w-0 flex-1 items-start gap-2.5">
+    <div className="flex min-w-0 flex-[1_1_192px] items-start gap-2.5">
       {icon && <span className="mt-0.5 shrink-0 text-[var(--text-secondary)]">{icon}</span>}
       <div className="min-w-0 flex-1">
-        <div className="break-words text-[13px] font-medium text-[var(--text-primary)]">{title}</div>
+        <div className="break-words text-[14px] leading-5 font-medium text-[var(--text-primary)]">{title}</div>
         {description && (
-          <div className="mt-0.5 break-words text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+          <div className="mt-0.5 break-words text-[13px] leading-5 text-[var(--text-secondary)]">
             {description}
           </div>
         )}
       </div>
     </div>
-    <div className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center justify-end gap-2 self-end sm:max-w-[68%] sm:self-center">{control}</div>
+    <div className="flex min-w-0 max-w-full shrink-0 flex-wrap items-center justify-end gap-2 @[600px]:max-w-[68%]">{control}</div>
   </div>
 );
 
@@ -122,7 +125,7 @@ export function SegmentedControl<T extends string>({
   return (
     <div
       ref={containerRef}
-      className="relative inline-flex max-w-full overflow-x-auto rounded-lg bg-[var(--bg-input)]/95 p-[3px] ring-1 ring-inset ring-[var(--border-subtle)]/75"
+      className="relative inline-flex max-w-full overflow-x-auto rounded-lg bg-[var(--bg-input)] p-[3px] ring-1 ring-inset ring-[var(--border-strong)]"
     >
       <div
         ref={pillRef}
@@ -134,12 +137,13 @@ export function SegmentedControl<T extends string>({
         return (
           <button
             key={opt.value}
+            aria-pressed={active}
             type="button"
             data-seg-val={opt.value}
             disabled={disabled}
             title={opt.title}
             onClick={() => onChange(opt.value)}
-            className={`relative z-10 inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors active:scale-[0.97] disabled:opacity-50 ${
+            className={`relative z-10 inline-flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-md px-2.5 py-1 text-[13px] font-medium transition-colors active:scale-[0.97] disabled:opacity-50 ${
               active
                 ? "font-semibold text-[var(--text-primary)]"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"

@@ -8,6 +8,9 @@ export const enChatTools = {
   "chatTools.exportHtmlError": "HTML export failed",
 
   // In-chat Ctrl+F find
+  "chatTools.chatHistory": "Conversation history",
+  "chatTools.chatMenu": "Conversation actions",
+  "chatTools.composer": "Compose message",
   "chatTools.findPlaceholder": "Find in messages, thinking, and tool output…",
   "chatTools.findCount": "{current} / {total}",
   "chatTools.findNoResults": "No results",
@@ -34,6 +37,10 @@ export const enChatTools = {
   "chatTools.workCreateOne": "created 1 file",
   "chatTools.workCreateMany": "created {count} files",
   "chatTools.workFailedCount": "{count} failed",
+  "chatTools.workDeniedOne": "1 action denied",
+  "chatTools.workDeniedMany": "{count} actions denied",
+  "chatTools.workStoppedOne": "1 action stopped",
+  "chatTools.workStoppedMany": "{count} actions stopped",
   "chatTools.workJoiner": ", ",
   "chatTools.workCountAria": "Diff stats +{added} -{removed}",
 
@@ -60,5 +67,19 @@ export const enChatTools = {
   "chatTools.imageTooLarge": "Image exceeds 5 MB inline limit ({size})",
   "chatTools.imageLoadFailed": "Failed to load image diff: {error}",
   "chatTools.imageDimensions": "{width} × {height}",
-  "chatTools.imageClickToInspect": "Click to inspect: {label}"
+  "chatTools.imageClickToInspect": "Click to inspect: {label}",
+  "chatTools.workInspectOne": "inspected 1 item",
+  "chatTools.workInspectMany": "inspected {count} items",
+  "chatTools.workingStepTool": "Working · step {step} · {tool}",
+  "chatTools.workingStep": "Working · step {step}",
+  "chatTools.copyToolOutput": "Copy tool output",
+  "chatTools.copiedToolOutput": "Copied output",
+  "chatTools.outputLinesCount": "{count} lines",
+  "chatTools.sandboxAppContainer": "Sandbox available",
+  "chatTools.sandboxRestricted": "Limited sandbox",
+  "chatTools.sandboxBwrap": "bwrap available",
+  "chatTools.sandboxSeatbelt": "Seatbelt available",
+  "chatTools.sandboxContainer": "Container",
+  "chatTools.sandboxHost": "Host mode",
+  "chatTools.sandboxBadgeTitle": "Available capability · {engine}. Actual isolation depends on execution policy."
 } as const satisfies Record<keyof typeof zhChatTools, string>;

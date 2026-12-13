@@ -170,7 +170,7 @@ export function createSwarmRoutes({ sessions, eventBuffer, stateDir = "", token 
             overview: typeof mgr.hasSwarm === "function" && !mgr.hasSwarm(swarmId) ? null : mgr.getOverview(swarmId)
           };
         case "/swarms/status":
-          return { ok: true, overview: mgr.getOverview(swarmId) };
+          return { ok: true, overview: await (mgr.getStatusWithOwnershipAudit?.(swarmId) ?? mgr.getOverview(swarmId)) };
         case "/swarms/models":
           return { ok: true, models: mgr.listModels() };
         case "/swarms/board":
@@ -191,6 +191,7 @@ export function createSwarmRoutes({ sessions, eventBuffer, stateDir = "", token 
           return await mgr.swarmWait({
             ...params,
             mentionsOnly: params.mentionsOnly ?? params.mentions_only ?? true,
+            wakeOnAllIdle: params.wakeOnAllIdle ?? params.wake_on_all_idle ?? false,
             signal
           });
         case "/swarms/model":

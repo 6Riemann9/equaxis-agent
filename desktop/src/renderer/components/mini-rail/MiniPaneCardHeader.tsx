@@ -44,7 +44,7 @@ export const MiniPaneCardHeader: React.FC<{
   onClose
 }) => {
   const t = useT(locale);
-  const meta = getMiniPaneMeta(miniPaneId);
+  const meta = getMiniPaneMeta(miniPaneId, locale);
 
   return (
     // 标题栏空白区支持点击快捷折叠，键盘无障碍操作由右侧独立折叠按钮承担

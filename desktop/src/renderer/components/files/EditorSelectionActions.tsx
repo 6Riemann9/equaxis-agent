@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { AtSign, Copy, ExternalLink, FolderOpen, MessageSquarePlus, Quote } from "lucide-react";
 import type { FileTreeNode } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
+import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import { clampFloatingPosition } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
 
@@ -264,6 +265,7 @@ export const EditorContextMenu: React.FC<EditorContextMenuProps> = ({
 }) => {
   const t = useT(locale);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  useMenuNavigation(menuRef, true, onClose);
   const winW = typeof window !== "undefined" ? window.innerWidth : 1280;
   const winH = typeof window !== "undefined" ? window.innerHeight : 800;
   const pos = clampFloatingPosition(
@@ -278,14 +280,9 @@ export const EditorContextMenu: React.FC<EditorContextMenuProps> = ({
         onClose();
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
     document.addEventListener("mousedown", onMouseDown);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("mousedown", onMouseDown);
-      document.removeEventListener("keydown", onKeyDown);
     };
   }, [onClose]);
 
@@ -299,6 +296,7 @@ export const EditorContextMenu: React.FC<EditorContextMenuProps> = ({
     <div
       ref={menuRef}
       role="menu"
+      aria-label={headerLabel}
       data-testid="files-editor-context-menu"
       style={{
         position: "fixed",

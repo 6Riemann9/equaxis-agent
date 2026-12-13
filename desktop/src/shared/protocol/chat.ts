@@ -31,7 +31,22 @@ export interface AskUserToolData {
   cancelled?: boolean;
 }
 
+export interface ShellExecution {
+  effectiveTier: "host" | "worktree" | "os-sandbox" | "container" | "ssh";
+  requestedTier?: ShellExecution["effectiveTier"];
+  engine?: string;
+  networkIsolationMode?: "kernel-none" | "kernel-allowlist" | "kernel-loopback" | "kernel-wfp" | "proxy-env" | "unrestricted";
+  kernelIsolated?: boolean;
+  networkEnforcedByKernel?: boolean;
+  exitCode?: number;
+  fallbackUsed?: boolean;
+  escalated?: boolean;
+  blockedBySandbox?: boolean;
+  writeRootWarning?: boolean;
+}
+
 export interface ToolExecutionCard {
+  execution?: ShellExecution;
   id: string;
   name: string;
   argsSummary: string;
@@ -65,12 +80,38 @@ export interface ChatMessageAttachment {
   content?: string;
 }
 
+export interface ChatMessageUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  totalTokens: number;
+  costUsd?: number;
+}
+
+/** Public review metadata only. Never forward review prompts, tests or staging paths. */
+export interface ChatVerification {
+  mode: "independent" | "double-blind";
+  status: "passed" | "revise" | "pending" | "failed";
+  sha256?: string;
+  criticModel?: string;
+  challengeModel?: string;
+  criticRoute?: "user" | "session" | "dynamic";
+  challengeRoute?: "user" | "session" | "dynamic";
+  criticReason?: ReviewRouteReason;
+  challengeReason?: ReviewRouteReason;
+  checks?: Record<"project" | "review" | "oracle" | "execution", ChatVerification["status"]>;
+}
+
+export interface ReviewRouteReason { metric:"files" | "lines"; actual:number; threshold:number }
+
 export interface ChatMessage {
   id: string;
   /** Pi 会话日志原始条目 ID（供精准定位回滚或分叉节点） */
   entryId?: string;
   role: "user" | "assistant" | "system";
   text: string;
+  verification?: ChatVerification;
   thinking?: string;
   tools?: ToolExecutionCard[];
   reviewComments?: InlineReviewComment[];
@@ -84,6 +125,8 @@ export interface ChatMessage {
   timestamp: number;
   streaming?: boolean;
   modelLabel?: string;
+  /** 模型服务端上报的单条助手消息真实 Token 用量与费用 */
+  usage?: ChatMessageUsage;
 }
 
 export interface SideChatMessage {

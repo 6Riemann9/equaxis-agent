@@ -225,19 +225,26 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   };
 
   const runtime = new SubagentRuntime({
-    maxConcurrent: config?.maxConcurrent ?? 2,
+    maxConcurrent: config?.maxConcurrent ?? 4,
     defaultTimeoutMs: config?.budgets?.timeoutMs === undefined ? undefined : config.budgets.timeoutMs,
     defaultMaxRetries: config?.budgets?.maxRetries ?? 1,
     modelConcurrency: config?.modelConcurrency,
     categoryRoutes: config?.categoryRoutes,
     stateStore,
     verifyEvidence: config?.evidence?.enabled === false ? null : verifyClaimedEvidence,
-    onTaskComplete: (task: { id: string; label: string; status: string; result?: unknown; error?: string | null; evidence?: unknown; review?: unknown }) => {
-      // Publish settled event for goal-state integration (Step 3).
+    onTaskComplete: (task: { id: string; label: string; status: string; taskId?: string | null; result?: unknown; error?: string | null; evidence?: unknown; review?: unknown }) => {
+      // Publish settled event for goal-state and task-graph integration.
       try {
-        pi.events.emit("subagent:settled", { id: task.id, label: task.label, status: task.status, error: task.error ?? null, evidence: task.evidence ?? null });
+        pi.events.emit("subagent:settled", {
+          id: task.id,
+          label: task.label,
+          status: task.status,
+          ...(task.taskId ? { taskId: task.taskId } : {}),
+          error: task.error ?? null,
+          evidence: task.evidence ?? null
+        });
       } catch {
-        // best effort
+        // catch-ok: 事件广播失败不得阻断子代理结果收尾
       }
       // Buffer result for automatic delivery to the main agent (Step 2).
       try {
@@ -253,7 +260,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         resultDelivery.defer(snap);
         if (sessionCtx?.isIdle?.()) flushResults();
       } catch {
-        // best effort — delivery failure must not break task finalization
+        // catch-ok: 结果投递缓冲异常不得破坏子代理终态结算
       }
     },
     executor: buildExecutor(workspaceRoot, services),
@@ -303,7 +310,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     runtime.reconfigure({
       ...(workspaceChanged ? { stateStore } : {}),
       executor: buildExecutor(workspaceRoot, services),
-      maxConcurrent: config?.maxConcurrent ?? 2,
+      maxConcurrent: config?.maxConcurrent ?? 4,
       defaultTimeoutMs: config?.budgets?.timeoutMs === undefined ? undefined : config.budgets.timeoutMs,
       defaultMaxRetries: config?.budgets?.maxRetries ?? 1,
       modelConcurrency: config?.modelConcurrency,
@@ -377,6 +384,8 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 600000, description: "Per-node timeout in milliseconds" })),
         maxRetries: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: "Per-node retry count after failures" })),
         traceId: Type.Optional(Type.String({ description: "Optional trace correlation id" })),
+        taskId: Type.Optional(Type.String({ description: "Optional linked session task-graph id" })),
+        reviewPrompt: Type.Optional(Type.String({ description: "Optional independent reviewer prompt for dual-review gate" })),
         schema: resultSchemaParameter
       }))
     }),
@@ -408,6 +417,8 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 600000, description: "Per-subagent timeout in milliseconds" })),
       maxRetries: Type.Optional(Type.Integer({ minimum: 0, maximum: 5, description: "Retry count after failures" })),
       traceId: Type.Optional(Type.String({ description: "Optional trace correlation id" })),
+      taskId: Type.Optional(Type.String({ description: "Optional linked session task-graph id" })),
+      reviewPrompt: Type.Optional(Type.String({ description: "Optional independent reviewer prompt for dual-review gate" })),
       schema: resultSchemaParameter
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -432,6 +443,8 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         timeoutMs: params.timeoutMs,
         maxRetries: params.maxRetries,
         traceId: params.traceId,
+        taskId: params.taskId,
+        reviewPrompt: params.reviewPrompt,
         schema: params.schema
       })!;
       trace(ctx ?? sessionCtx ?? ({} as ExtensionContext), "subagent_spawn", { id: spawned.id, label: spawned.label, role: params.role, model: params.model, workspace: params.workspace });
@@ -446,14 +459,35 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     name: "subagent_wait",
     label: "Wait for Subagents",
     defaultActive: false,
-    description: "Wait for one or more subagents to settle and return their final statuses and results. Consumes buffered auto-delivery so results are not delivered twice.",
+    description: "Wait for one or more subagents to settle and return their final statuses and results. Supports optional timeoutMs and honours cancellation signal without killing running subagents.",
     parameters: Type.Object({
-      ids: Type.Array(Type.String({ minLength: 1 }), { description: "Subagent ids to wait for" })
+      ids: Type.Array(Type.String({ minLength: 1 }), { description: "Subagent ids to wait for" }),
+      timeoutMs: Type.Optional(Type.Integer({ minimum: 100, maximum: 600000, description: "Optional max wait duration before returning a progress snapshot" }))
     }),
-    async execute(_toolCallId, params) {
-      const statuses = (await runtime.waitAll(params.ids)).map((status) => status!);
-      // Consume from delivery buffer so agent_settled won't re-deliver.
-      resultDelivery.consume(params.ids);
+    async execute(_toolCallId, params, signal) {
+      type WaitStatus = NonNullable<ReturnType<typeof runtime.status>> & { waitTimedOut?: boolean };
+      let statuses: WaitStatus[];
+      try {
+        statuses = (await runtime.waitAll(params.ids, { signal, timeoutMs: params.timeoutMs }))
+          .filter(Boolean) as WaitStatus[];
+      } catch (err) {
+        if (signal?.aborted || (err && typeof err === "object" && (err as { code?: string }).code === "ABORT_ERR")) {
+          const snapshots = params.ids.map((id) => runtime.status(id)).filter(Boolean) as WaitStatus[];
+          const payload = { aborted: true, statuses: snapshots };
+          return {
+            content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+            details: snapshots
+          };
+        }
+        throw err;
+      }
+      // 仅消费已进入终态的子代理自动投递缓存，超时仍在运行的任务保留后续自动投递能力
+      const settledIds = statuses
+        .filter((s) => ["completed", "failed", "cancelled"].includes(String(s.status ?? "")))
+        .map((s) => String(s.id));
+      if (settledIds.length > 0) {
+        resultDelivery.consume(settledIds);
+      }
       return {
         content: [{ type: "text", text: JSON.stringify(statuses, null, 2) }],
         details: statuses

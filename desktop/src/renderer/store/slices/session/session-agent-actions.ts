@@ -5,14 +5,13 @@ import {
   type PermissionMode
 } from "@shared/protocol";
 import { setSessionAbortingState } from "../../../lib/abort-state";
+import { queueHoldForEvent } from "../../../lib/prompt-queue";
 import { shouldAutoPreviewWrittenHtml } from "../../../lib/chat-file-links";
 import { getDesktopClient } from "../../../lib/client";
 import { translate } from "../../../lib/i18n";
 import { resolveNextCyclePermissionMode } from "../../../lib/permission-defaults";
 import { sanitizeUserFacingError } from "../../../lib/sanitize-notice";
 import { playNotificationSound } from "../../../lib/sound";
-import { desktopTtsPlayer } from "../../../lib/tts-player";
-import { normalizeTtsSettings } from "../../../lib/tts-text-splitter";
 import {
   addStreamingId,
   commitSessionCacheUpdate,
@@ -31,6 +30,44 @@ import type { SessionWatchdog } from "./session-watchdog";
 
 type SliceSet = Parameters<DesktopSliceCreator<SessionSlice>>[0];
 type SliceGet = Parameters<DesktopSliceCreator<SessionSlice>>[1];
+
+type TtsModules = {
+  desktopTtsPlayer: (typeof import("../../../lib/tts-player"))["desktopTtsPlayer"];
+  normalizeTtsSettings: (typeof import("../../../lib/tts-text-splitter"))["normalizeTtsSettings"];
+};
+
+let cachedTtsModules: TtsModules | null = null;
+let ttsModulesPromise: Promise<TtsModules> | null = null;
+
+function loadTtsModules(): Promise<TtsModules> {
+  if (cachedTtsModules) return Promise.resolve(cachedTtsModules);
+  if (!ttsModulesPromise) {
+    ttsModulesPromise = Promise.all([
+      import("../../../lib/tts-player"),
+      import("../../../lib/tts-text-splitter")
+    ]).then(([playerMod, splitterMod]) => {
+      cachedTtsModules = {
+        desktopTtsPlayer: playerMod.desktopTtsPlayer,
+        normalizeTtsSettings: splitterMod.normalizeTtsSettings
+      };
+      return cachedTtsModules;
+    });
+  }
+  return ttsModulesPromise;
+}
+
+/** 按需加载 TTS 播放器与分段设置，避免静态打入桌面端首屏入口包。 */
+function withLoadedTts(run: (mods: TtsModules) => void): void {
+  if (cachedTtsModules) {
+    run(cachedTtsModules);
+    return;
+  }
+  void loadTtsModules()
+    .then(run)
+    .catch(() => {
+      // catch-ok: 按需加载 TTS 播放器失败时降级跳过自动朗读
+    });
+}
 
 const GIT_REFRESH_DEBOUNCE_MS = 280;
 
@@ -81,6 +118,8 @@ export function createSessionAgentActions(deps: {
   let refreshGitDebounce: ReturnType<typeof setTimeout> | null = null;
   let pendingAgentEndRefresh = false;
   const inFlightAborts = abortingSessions ?? new Map<string, Promise<void>>();
+  // 等待主进程校验轮次时只暂停发送，继续接收流事件，避免丢失新一轮消息。
+  const pendingGuardedAborts = new Map<string, Promise<void>>();
   const abortEpochBySession = new Map<string, number>();
   const inFlightSends = new Set<string>();
   const awaitingBackendStartForSend = new Map<string, number>();
@@ -294,6 +333,7 @@ export function createSessionAgentActions(deps: {
         promptPrefix?: string;
         streamingBehavior?: "steer" | "followUp";
         targetSessionId?: string;
+        expectedCwd?: string;
       }
     ): Promise<boolean> => {
       streamBuffer.flushPendingDeltas();
@@ -320,7 +360,7 @@ export function createSessionAgentActions(deps: {
 
         if (!sessionId) {
           try {
-            const created = await get().createSession();
+            const created = await get().createSession({ fromComposer: true });
             if (!created) return false;
             sessionId = created.id;
             sessionPath = created.path;
@@ -329,7 +369,7 @@ export function createSessionAgentActions(deps: {
             return false;
           }
         }
-        const pendingAbort = inFlightAborts.get(sessionId);
+        const pendingAbort = inFlightAborts.get(sessionId) ?? pendingGuardedAborts.get(sessionId);
         if (pendingAbort) {
           await pendingAbort.catch(() => {
             // catch-ok: 等待在途手动停止结束后再发送后续消息
@@ -341,7 +381,7 @@ export function createSessionAgentActions(deps: {
           // loadLatestMessagesWindow 异步期间若用户点击中止，立刻撤回发送且不得抹除 manuallyAbortedSessions 守卫
           if (
             (abortEpochBySession.get(sessionId) ?? 0) !== abortEpochBeforeWindow ||
-            inFlightAborts.has(sessionId)
+            inFlightAborts.has(sessionId) || pendingGuardedAborts.has(sessionId)
           ) {
             return false;
           }
@@ -362,13 +402,13 @@ export function createSessionAgentActions(deps: {
             ? "followUp"
             : undefined
           : opts?.streamingBehavior ?? (wasRunning ? "steer" : undefined);
-        const cwd =
-          activeSessionRecord?.cwd ||
-          (opts?.targetSessionId && opts.targetSessionId !== get().activeSessionId
-            ? get().cwd
-            : get().activeSessionCwd || get().cwd);
+        // A background queue may outlive its project tab. Never borrow a
+        // different session's working directory or permission mode.
+        if (opts?.targetSessionId && !activeSessionRecord?.cwd) return false;
+        if (opts?.expectedCwd && opts.expectedCwd !== activeSessionRecord?.cwd) return false;
+        const cwd = activeSessionRecord?.cwd || get().activeSessionCwd || get().cwd;
         const permissionMode = opts?.targetSessionId
-          ? activeSessionRecord?.permissionMode ?? get().permissionMode
+          ? activeSessionRecord?.permissionMode ?? "default"
           : get().permissionMode;
         const displayText =
           trimmed ||
@@ -391,7 +431,7 @@ export function createSessionAgentActions(deps: {
         };
 
         if (sessionId === get().activeSessionId) {
-          desktopTtsPlayer.stop(true);
+          withLoadedTts(({ desktopTtsPlayer }) => desktopTtsPlayer.stop(true));
         }
         lastEventAtBySession.set(sessionId, Date.now());
         set((state) => {
@@ -429,6 +469,7 @@ export function createSessionAgentActions(deps: {
         watchdog.syncStreamingWatchdog();
 
         const rollbackWithNotice = (reasonText: string, prefix: "sys" | "err") => {
+          get().setQueueHold(sessionId!, "failed");
           const safeReason = sanitizeUserFacingError(reasonText);
           const noticeMsg: ChatMessage = {
             id: makeLocalId(prefix),
@@ -492,9 +533,9 @@ export function createSessionAgentActions(deps: {
           // 后台队列出队发往非当前激活会话时，严禁将前台 activeModel / thinkingLevel 串用到后台会话
           const isForegroundSession = !sessionId || sessionId === get().activeSessionId;
           const meta = sessionId ? sessionMeta[sessionId] : undefined;
-          const effectiveEnv = meta?.env ?? executionEnv;
+          const effectiveEnv = meta?.env ?? (isForegroundSession ? executionEnv : undefined);
           const effectiveSshHost =
-            effectiveEnv === "ssh" ? meta?.sshHost || selectedSshHost || undefined : undefined;
+            effectiveEnv === "ssh" ? meta?.sshHost || (isForegroundSession ? selectedSshHost : undefined) || undefined : undefined;
           const outgoingMessage = opts?.promptPrefix
             ? `${opts.promptPrefix}\n\n${displayText}`
             : displayText;
@@ -512,7 +553,7 @@ export function createSessionAgentActions(deps: {
               ? { model: { provider: activeModel.provider, modelId: activeModel.id } }
               : {}),
             ...(isForegroundSession && thinkingLevel ? { thinkingLevel } : {}),
-            executionEnv: effectiveEnv,
+            ...(effectiveEnv ? { executionEnv: effectiveEnv } : {}),
             ...(effectiveSshHost ? { sshHost: effectiveSshHost } : {})
           });
 
@@ -521,6 +562,7 @@ export function createSessionAgentActions(deps: {
             return false;
           }
           if (result.disposition === "deduplicated") {
+            get().setQueueHold(sessionId!, "failed");
             // 后端短窗防连击去重未触发真实回合：静默撤回乐观气泡并复位本次未运行会话的 UI 态
             if (!wasRunning) lastEventAtBySession.delete(sessionId!);
             set((state) => {
@@ -577,7 +619,10 @@ export function createSessionAgentActions(deps: {
             (abortEpochBySession.get(sessionId!) ?? 0) !== abortEpochBeforeWindow
           ) {
             lastEventAtBySession.delete(sessionId!);
-            desktopTtsPlayer.clearStreamBuffers(sessionId!);
+            withLoadedTts(({ desktopTtsPlayer }) =>
+              desktopTtsPlayer.clearStreamBuffers(sessionId!)
+            );
+            get().setQueueHold(sessionId!, "stopped");
             const dropOptimisticUserMsg = result.disposition === "aborted";
             set((state) => {
               const nextSessions = state.sessions.map((s) =>
@@ -645,13 +690,16 @@ export function createSessionAgentActions(deps: {
       }
     }) as unknown as SessionSlice["sendPrompt"],
 
-    abortAgent: async (targetSessionId) => {
+    abortAgent: async (targetSessionId, expectedRunStartedAtMs) => {
       streamBuffer.flushPendingDeltas();
+      const guarded = expectedRunStartedAtMs !== undefined;
+      if (guarded && !targetSessionId) throw new Error("BACKGROUND_RUN_CHANGED");
       const sessionId = targetSessionId ?? get().activeSessionId;
       if (!sessionId) return;
-      const existingAbort = inFlightAborts.get(sessionId);
+      const existingAbort = inFlightAborts.get(sessionId) ?? pendingGuardedAborts.get(sessionId);
       if (existingAbort) {
-        await existingAbort;
+        if (guarded) await existingAbort;
+        else await existingAbort.catch(() => undefined);
         return;
       }
 
@@ -697,33 +745,43 @@ export function createSessionAgentActions(deps: {
         watchdog.syncStreamingWatchdog();
       };
 
-      abortEpochBySession.set(sessionId, (abortEpochBySession.get(sessionId) ?? 0) + 1);
-      awaitingBackendStartForSend.delete(sessionId);
-      manuallyAbortedSessions.add(sessionId);
-      setSessionAbortingState(sessionId, true);
-      settleUiStopped();
-      desktopTtsPlayer.clearStreamBuffers(sessionId);
-      if (sessionId === get().activeSessionId) {
-        desktopTtsPlayer.stop(true);
-      }
-
-      let task: Promise<void> | null = null;
-      task = (async () => {
-        try {
-          await getDesktopClient().agentAbort({ sessionId });
-        } catch (err) {
-          set({ permissionNotice: sanitizeUserFacingError(err) });
-        } finally {
-          if (task && inFlightAborts.get(sessionId) === task) {
-            inFlightAborts.delete(sessionId);
+      const markStopped = () => {
+        abortEpochBySession.set(sessionId, (abortEpochBySession.get(sessionId) ?? 0) + 1);
+        awaitingBackendStartForSend.delete(sessionId);
+        manuallyAbortedSessions.add(sessionId);
+        get().setQueueHold(sessionId, "stopped");
+        settleUiStopped();
+        withLoadedTts(({ desktopTtsPlayer }) => {
+          desktopTtsPlayer.clearStreamBuffers(sessionId);
+          if (sessionId === get().activeSessionId) {
+            desktopTtsPlayer.stop(true);
           }
-          setSessionAbortingState(sessionId, false);
-          settleUiStopped();
-          backgroundSync.scheduleBackgroundRefresh(0);
+        });
+      };
+
+      const aborts = guarded ? pendingGuardedAborts : inFlightAborts;
+      setSessionAbortingState(sessionId, true);
+      if (!guarded) markStopped();
+      const task = (async () => {
+        try {
+          await getDesktopClient().agentAbort(
+            guarded ? { sessionId, expectedRunStartedAtMs } : { sessionId }
+          );
+          if (guarded) markStopped();
+        } catch (err) {
+          if (guarded) throw err;
+          set({ permissionNotice: sanitizeUserFacingError(err) });
         }
       })();
-      inFlightAborts.set(sessionId, task);
-      await task;
+      aborts.set(sessionId, task);
+      try {
+        await task;
+      } finally {
+        if (aborts.get(sessionId) === task) aborts.delete(sessionId);
+        setSessionAbortingState(sessionId, false);
+        if (!guarded) settleUiStopped();
+        backgroundSync.scheduleBackgroundRefresh(0);
+      }
     },
 
     compactSession: (async (targetSessionId?: string): Promise<boolean> => {
@@ -750,12 +808,13 @@ export function createSessionAgentActions(deps: {
     setModel: async (provider, modelId) => {
       const targetSessionId = get().activeSessionId;
       const prevModel = get().activeModel;
-      set({ activeModel: { provider, id: modelId } });
+      const requested = { provider, id: modelId };
+      set({ activeModel: requested });
       if (targetSessionId) {
         try {
           await getDesktopClient().agentSetModel({ sessionId: targetSessionId, provider, modelId });
         } catch (err) {
-          if (get().activeSessionId !== targetSessionId) return;
+          if (get().activeSessionId !== targetSessionId || get().activeModel !== requested) return;
           const reason = sanitizeUserFacingError(err);
           const fallbackLabel = prevModel ? `${prevModel.provider}/${prevModel.id}` : "previous model";
           set({
@@ -795,15 +854,25 @@ export function createSessionAgentActions(deps: {
         event.type === "tool_update"
       ) {
         if (isAbortedWindow) {
-          desktopTtsPlayer.clearStreamBuffers(event.sessionId);
+          withLoadedTts(({ desktopTtsPlayer }) =>
+            desktopTtsPlayer.clearStreamBuffers(event.sessionId)
+          );
           return;
         }
         streamBuffer.enqueueDeltaEvent(event);
         if (event.type === "text_delta" && event.sessionId === get().activeSessionId) {
-          const tts = normalizeTtsSettings(get().settings.tts);
-          if (tts.enabled && tts.autoRead) {
-            desktopTtsPlayer.handleStreamDelta(event.sessionId, event.messageId, event.delta, tts);
-          }
+          const ttsSetting = get().settings.tts;
+          withLoadedTts(({ desktopTtsPlayer, normalizeTtsSettings }) => {
+            const tts = normalizeTtsSettings(ttsSetting);
+            if (tts.enabled && tts.autoRead) {
+              desktopTtsPlayer.handleStreamDelta(
+                event.sessionId,
+                event.messageId,
+                event.delta,
+                tts
+              );
+            }
+          });
         }
         return;
       }
@@ -887,6 +956,10 @@ export function createSessionAgentActions(deps: {
       }
 
       const stateBefore = get();
+      const hold = queueHoldForEvent(event);
+      if (hold && stateBefore.queuedPromptsBySession[sessionId]?.length) {
+        stateBefore.setQueueHold(sessionId, hold);
+      }
       const wasRunningBefore = Boolean(
         stateBefore.sessions.find((s) => s.id === sessionId)?.isRunning ||
           stateBefore.streamingSessionIds.includes(sessionId)
@@ -901,14 +974,18 @@ export function createSessionAgentActions(deps: {
         (event.type === "agent_end" || (event.type === "status" && !event.isRunning))
       ) {
         if (sessionId === get().activeSessionId) {
-          desktopTtsPlayer.flushStream(sessionId, normalizeTtsSettings(get().settings.tts));
+          const ttsSetting = get().settings.tts;
+          withLoadedTts(({ desktopTtsPlayer, normalizeTtsSettings }) =>
+            desktopTtsPlayer.flushStream(sessionId, normalizeTtsSettings(ttsSetting))
+          );
         }
       } else if (event.type === "error" || isAbortedWindow) {
-        desktopTtsPlayer.clearStreamBuffers(sessionId);
+        withLoadedTts(({ desktopTtsPlayer }) => desktopTtsPlayer.clearStreamBuffers(sessionId));
       }
 
       if (
-        ((event.type === "status" && !event.isRunning && wasRunningBefore) || event.type === "agent_end") &&
+        ((event.type === "status" && !event.isRunning && wasRunningBefore) ||
+          event.type === "agent_end") &&
         !manuallyAbortedSessions.has(sessionId) &&
         (get().queuedPromptsBySession[sessionId]?.length ?? 0) > 0
       ) {

@@ -1,9 +1,14 @@
+export { getCrossProjectMemoryOverview, updateCrossProjectMemorySettings, forgetCrossProjectMemoryEntity } from "../settings/cross-project-memory.js";
+export { listRefineProposals, reviewRefineProposal } from "../settings/refine.js";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
-import { isLocalModelProvider, resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
+import { runPiCliCompareTarget } from "../model-eval-service.js";
+import { isLocalModelProvider, isLoopbackUrl, resolveNetworkProfilePolicy } from "../../shared/network-profile.js";
 import type * as P from "../../shared/protocol.js";
 import type { AgentBridge } from "../agent-bridge.js";
-import { readUserProviderBaseUrls } from "../agent-bridge/catalog-helpers.js";
+import { readModelEndpoints, isOfflineModelAllowed } from "../model-endpoints.js";
 import type { BrowserManager } from "../browser-manager.js";
+import { purgePendingQueues } from "./pending-queues.js";
 import {
   clearStorageTarget,
   deleteDesktopSkill,
@@ -25,7 +30,9 @@ import {
   upsertDesktopSkill
 } from "../desktop-settings.js";
 import type { EquaxisServices } from "../equaxis-services.js";
+import type { NativeClient } from "../native-client.js";
 import {
+  applyModelPreset,
   deleteModelProvider,
   getModelsConfigSnapshot,
   testModelProviderConnection,
@@ -43,6 +50,7 @@ import type { DesktopRuntimeOptions } from "./types.js";
 import type { WorkspaceAuthManager } from "./workspace-auth.js";
 
 export interface SettingsOpsContext {
+  nativeClient: NativeClient;
   repoRoot: string;
   settingsFile: string;
   hooksGlobalFile: string;
@@ -50,6 +58,7 @@ export interface SettingsOpsContext {
   userSkillsDir: string;
   connectorPoliciesFile: string;
   piAgentHomeDir?: string;
+  uiStateFile?: string;
   services: EquaxisServices;
   agentBridge: AgentBridge;
   browserManager: BrowserManager;
@@ -86,6 +95,7 @@ export function settingsUpdateOperation(
     }
   }
   const updated = updateDesktopSettings(patch, ctx.settingsFile);
+  if (patch?.code?.recoverTextQueueOnReload === false) purgePendingQueues(ctx.settingsFile);
   ctx.workspaceAuth.authorizeCoworkFoldersFromSettings(updated);
   ctx.browserManager.syncFromSettings(updated);
   ctx.onSettingsChanged?.(updated);
@@ -115,6 +125,7 @@ export function settingsImportOperation(
     connectorPoliciesFile: ctx.connectorPoliciesFile
   });
   ctx.workspaceAuth.authorizeCoworkFoldersFromSettings(result.importedSettings);
+  if (!result.importedSettings.code.recoverTextQueueOnReload) purgePendingQueues(ctx.settingsFile);
   ctx.browserManager.syncFromSettings(result.importedSettings);
   ctx.onSettingsChanged?.(result.importedSettings);
   return result;
@@ -152,20 +163,37 @@ export async function hooksSaveOperation(
   });
 }
 
+async function sandboxWriteConditions(client: NativeClient, cwd: string): Promise<P.PrivacyOverviewData["sandboxWriteConditions"]> {
+  if (process.platform !== "win32") return undefined;
+  try {
+    const value = await client.request("sandbox.writeConditions", { cwd }, 1800);
+    if (value === "ready" || value === "limited") return value;
+  } catch {
+    // catch-ok: older engines and missing binaries cannot verify the root permissions.
+  }
+  return "unknown";
+}
+
 export async function privacyOverviewOperation(
   ctx: SettingsOpsContext,
-  params: { cwd: string }
+  params: { cwd: string; activeModel?: {provider: string; id: string} }
 ): Promise<P.PrivacyOverviewData> {
   const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
-  return await getPrivacyOverview(cwd, ctx.services, { repoRoot: ctx.repoRoot });
+  const [overview, conditions] = await Promise.all([
+    getPrivacyOverview(cwd, ctx.services, { ...getModelServiceOptions(ctx), activeModel: params.activeModel }),
+    sandboxWriteConditions(ctx.nativeClient, cwd)
+  ]);
+  return conditions ? { ...overview, sandboxWriteConditions: conditions } : overview;
 }
 
 export async function usageSummaryOperation(
   ctx: SettingsOpsContext,
-  params: { cwd: string; days?: 7 | 30 | 90 }
+  params: { cwd: string; days?: 7 | 30 | 90; scope?: "project" | "all" }
 ): Promise<P.UsageSummaryData> {
   const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(params.cwd);
   return await getUsageSummary(cwd, params?.days, ctx.services, {
+    scope: params.scope,
+    uiStateFile: ctx.uiStateFile,
     repoRoot: ctx.repoRoot,
     piAgentHomeDir: ctx.piAgentHomeDir
   });
@@ -300,14 +328,20 @@ export async function modelsProviderDeleteOperation(
 
 export async function modelsSlotUpdateOperation(
   ctx: SettingsOpsContext,
-  params: { cwd?: string; slotId: P.ModelSlotId; provider?: string; model?: string; clear?: boolean }
+  params: P.ModelSlotUpdateInput & { cwd?: string; preset?: P.ModelAssignment[] }
 ): Promise<P.ModelsConfigSnapshot> {
+  if (params.reviewRule !== undefined && params.preset) {
+    throw new Error("Project presets cannot change personal review rules.");
+  }
   const hasExplicitCwd = typeof params?.cwd === "string" && params.cwd.trim().length > 0;
-  if (!hasExplicitCwd && params.slotId !== "main") {
+  const personalSlot = params.slotId === "main" || params.slotId === "critic" || params.slotId === "challenge";
+  if (!hasExplicitCwd && (!personalSlot || params.scope === "project" || params.preset)) {
     throw new Error(`Missing workspace cwd for project-scoped slot "${params.slotId}"`);
   }
   const cwd = resolveModelsWorkspaceCwd(ctx, params?.cwd);
-  const snapshot = await updateModelSlot(cwd, params, getModelServiceOptions(ctx));
+  const snapshot = params.preset
+    ? await applyModelPreset(cwd, params.preset, getModelServiceOptions(ctx))
+    : await updateModelSlot(cwd, params, getModelServiceOptions(ctx));
   ctx.agentBridge.invalidateIdleRuntimes?.();
   return snapshot;
 }
@@ -317,12 +351,37 @@ export async function modelsProviderTestOperation(
   params: P.ModelConnectionTestInput
 ): Promise<P.ModelConnectionTestResult> {
   const networkProfile = readDesktopSettings(ctx.settingsFile).system.networkProfile ?? "online";
+  if (params.replyCheck) {
+    const cwd = resolveModelsWorkspaceCwd(ctx, params.replyCheck.cwd);
+    const snapshot = await getModelsConfigSnapshot(cwd, getModelServiceOptions(ctx));
+    const selected = snapshot.availableModels.find(m =>
+      m.provider === params.providerId && m.id === params.replyCheck?.model);
+    if (!selected) throw new Error("Select a configured model first");
+    const base = { endpoint: selected.provider, discoveredModels: [], message: "" };
+    if (!resolveNetworkProfilePolicy(networkProfile).allowCloudModels &&
+        !isOfflineModelAllowed(selected.provider, selected.id, readModelEndpoints(ctx.piAgentHomeDir))) {
+      return { ...base, ok: false, latencyMs: 0, reply: { reason: "offline" } };
+    }
+    const nonce = randomBytes(5).toString("hex");
+    const result = await runPiCliCompareTarget({
+      cwd, repoRoot: ctx.repoRoot, piAgentHomeDir: ctx.piAgentHomeDir,
+      target: { provider: selected.provider, model: selected.id, thinkingLevels: selected.thinkingLevels },
+      systemPrompt: "Return only the supplied verification code, preserving its exact characters.",
+      prompt: nonce, timeoutMs: 45000
+    });
+    const ok = result.ok === true && result.output.trim().includes(nonce);
+    const reason = /401|403|credential|api.key|unauthorized/i.test(result.error ?? "") ? "auth"
+      : /timed? out|timeout/i.test(result.error ?? "") ? "timeout" : "other";
+    return { ...base, ok, latencyMs: result.totalMs ?? 0, reply: {
+      firstMs: result.ttftMs, outputTokens: result.outputTokens, reason: ok ? undefined : reason
+    } };
+  }
   const resolvedBaseUrl =
     params.baseUrl?.trim() ||
-    (params.providerId ? readUserProviderBaseUrls(ctx.piAgentHomeDir).get(params.providerId) : undefined);
+    (params.providerId ? readModelEndpoints(ctx.piAgentHomeDir).resolve(params.providerId).baseUrl : undefined);
   if (
     !resolveNetworkProfilePolicy(networkProfile).allowCloudModels &&
-    !isLocalModelProvider({ provider: params.providerId, baseUrl: resolvedBaseUrl })
+    !(resolvedBaseUrl ? isLoopbackUrl(resolvedBaseUrl) : isLocalModelProvider(params.providerId))
   ) {
     return {
       ok: false,

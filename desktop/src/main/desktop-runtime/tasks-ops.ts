@@ -30,6 +30,7 @@ interface TaskStoreInstance {
 
 interface TaskStoreModule {
   createTaskStore: (opts: { projectRoot: string; sessionId: string }) => TaskStoreInstance;
+  projectTaskGraph: (graph: P.SessionTaskGraph) => P.SessionTaskGraph;
 }
 
 export interface TasksOpsContext {
@@ -75,10 +76,11 @@ export async function tasksGetOperation(
   });
   return {
     ok: true,
-    graph:
+    graph: mod.projectTaskGraph(
       params?.status || params?.owner || params?.readyOnly
         ? { ...listed.graph, items: listed.items }
         : listed.graph
+    )
   };
 }
 
@@ -102,7 +104,7 @@ export async function tasksUpdateOperation(
     });
     return {
       ok: true,
-      graph: res.graph,
+      graph: mod.projectTaskGraph(res.graph),
       ...(res.unlockedIds ? { unlockedIds: res.unlockedIds } : {}),
       ...(res.warnings ? { warnings: res.warnings } : {})
     };
@@ -117,13 +119,13 @@ export async function tasksUpdateOperation(
     });
     return {
       ok: true,
-      graph: res.graph,
+      graph: mod.projectTaskGraph(res.graph),
       ...(res.unlockedIds ? { unlockedIds: res.unlockedIds } : {}),
       ...(res.warnings ? { warnings: res.warnings } : {})
     };
   }
 
-  return { ok: true, graph: store.getGraph() };
+  return { ok: true, graph: mod.projectTaskGraph(store.getGraph()) };
 }
 
 /**

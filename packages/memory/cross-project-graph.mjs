@@ -165,6 +165,7 @@ function normalizeNodeRecord(raw, projectRoot, evidence, nowMs, halfLifeDays) {
   const explicitObs = parseTimestampMs(raw.observedAt);
   const node = {
     id, category: raw.category, topicKey,
+    ...(raw.premise ? {premise:String(raw.premise).replace(/\s+/g," ").trim().slice(0,240)} : {}),
     title: String(raw.title ?? raw.name ?? topicKey).trim(),
     content: String(raw.content ?? raw.summary ?? raw.statement ?? raw.text ?? "").trim(),
     projectRoot,

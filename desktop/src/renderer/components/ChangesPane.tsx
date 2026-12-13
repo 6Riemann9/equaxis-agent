@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronsDownUp,
   ChevronsUpDown,
+  Copy,
   FilePenLine,
   ListTree,
   MoreHorizontal,
@@ -66,13 +67,14 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
 
   const t = useT(locale);
   const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>(initialLayoutMode);
-  const [showFiles, setShowFiles] = useState(true);
+  const [filesOverride, setFilesOverride] = useState<boolean | null>(null);
   const [fileListPos, setFileListPos] = useState<FileListPosition>("auto");
   const [wordWrap, setWordWrap] = useState(false);
   const [hideWhitespace, setHideWhitespace] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [blindCopy, setBlindCopy] = useState<"idle" | "copied" | "manual">("idle");
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>(() =>
     collectInitialCollapsedFiles(gitDiff?.files ?? [])
@@ -87,6 +89,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   const [hunkDiscardError, setHunkDiscardError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [paneWidth, setPaneWidth] = useState(720);
+  const [compact, setCompact] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string; caption?: string } | null>(null);
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -107,6 +110,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
       for (const entry of entries) {
         if (entry.contentRect.width > 0) {
           setPaneWidth(entry.contentRect.width);
+          setCompact(entry.contentRect.height < 400 || entry.contentRect.width < 400);
         }
       }
     });
@@ -116,6 +120,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
 
   useEffect(() => {
     if (!menuOpen) return;
+    setBlindCopy("idle");
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (!menuRef.current?.contains(target) && !menuPopoverRef.current?.contains(target)) {
@@ -350,6 +355,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
     );
   }
 
+  const showFiles = filesOverride ?? (!compact && (rawFiles.length > 1 || paneWidth > 550));
   const effectivePos = resolveEffectiveFileListPosition(fileListPos, paneWidth);
 
   const fileSidebarNode =
@@ -441,7 +447,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
         <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
-            onClick={() => setShowFiles((v) => !v)}
+            onClick={() => setFilesOverride(!showFiles)}
             aria-label={t("a11y.toggleFileList")}
             title={t("a11y.toggleFileList")}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
@@ -454,7 +460,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
           </button>
 
           {gitStatus?.branch && (
-            <span className="max-w-[140px] truncate font-mono text-[11px] font-medium text-[var(--text-secondary)]">
+            <span className="min-w-0 max-w-[140px] truncate font-mono text-[11px] font-medium text-[var(--text-secondary)]">
               {gitStatus.branch}
             </span>
           )}
@@ -489,20 +495,22 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
 
           <button
             type="button"
+            title="/code-review" aria-label="/code-review"
             onClick={() => void sendPrompt(t("ccs.changes.codeReviewPrompt"))}
             className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]"
           >
             <Sparkles className="h-3 w-3 text-[var(--accent-primary)]" />
-            <span>/code-review</span>
+            {paneWidth >= 510 && <span>/code-review</span>}
           </button>
 
           <button
             type="button"
+            title="/ultrareview" aria-label="/ultrareview"
             onClick={() => void sendPrompt(t("ccs.changes.ultraReviewPrompt"))}
-            className="hidden sm:inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]/50"
+            className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)]/50"
           >
             <Zap className="h-3 w-3 text-[var(--status-warn)]" />
-            <span>/ultrareview</span>
+            {paneWidth >= 510 && <span>/ultrareview</span>}
           </button>
 
           <button
@@ -555,9 +563,31 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
             >
               <button
                 type="button"
+                role="menuitem"
+                title={t("ccs.changes.blindPrompt")}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(t("ccs.changes.blindPrompt"));
+                    setBlindCopy("copied");
+                  } catch {
+                    setBlindCopy("manual");
+                  }
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <span aria-live="polite">{t(blindCopy === "copied" ? "ccs.changes.blindCopied" : "ccs.changes.blindCopy")}</span>
+                {blindCopy === "copied" ? <Check className="h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]" /> : <Copy className="h-3.5 w-3.5 shrink-0" />}
+              </button>
+              {blindCopy === "manual" && (
+                <p role="status" className="select-all break-words px-2.5 py-1.5 text-xs text-[var(--text-secondary)]">{t("ccs.changes.blindPrompt")}</p>
+              )}
+              <div className="my-1 border-t border-[var(--border-subtle)]" />
+
+              <button
+                type="button"
                 role="menuitemcheckbox"
                 aria-checked={showFiles}
-                onClick={() => setShowFiles((v) => !v)}
+                onClick={() => setFilesOverride(!showFiles)}
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <span>{t("ccs.changes.showFiles")}</span>
@@ -695,6 +725,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
 
       {/* 影子快照回滚时间线 */}
       <CheckpointTimelineBar
+        compact={compact}
         onRestoreWithConversation={handleRestoreWithConversation}
         onAfterRestore={handleAfterCheckpointRestore}
       />

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { buildCodeFontStack } from "../../../lib/font-stacks";
 import { highlightCodeToHtml } from "../../../lib/shiki";
 
 const SAMPLE_DIFF_CODE = [
@@ -61,9 +62,7 @@ export const CodeDiffPreview: React.FC<{
         backgroundColor: surfaceStyle.bg,
         color: surfaceStyle.fg,
         fontSize: `${fontSize}px`,
-        fontFamily: fontFamily.trim()
-          ? `"${fontFamily.replace(/["\\;{}]/g, "").trim()}", var(--font-code)`
-          : "var(--font-code)"
+        fontFamily: buildCodeFontStack(fontFamily)
       }}
     >
       <div className="py-2">

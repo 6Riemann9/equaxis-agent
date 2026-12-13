@@ -134,7 +134,7 @@ pub struct CheckpointDiffResult {
     pub elapsed_ms: f64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckpointRestoreParams {
     pub cwd: String,
@@ -143,6 +143,7 @@ pub struct CheckpointRestoreParams {
     pub id: Option<String>,
     pub commit: Option<String>,
     pub dry_run: Option<bool>,
+    pub preview_hash: Option<String>,
     pub max_file_bytes: Option<u64>,
 }
 
@@ -153,6 +154,7 @@ pub struct CheckpointRestoreResult {
     pub id: String,
     pub commit: String,
     pub dry_run: bool,
+    pub preview_hash: String,
     pub restored_files: Vec<String>,
     pub deleted_files: Vec<String>,
     pub restored_count: usize,

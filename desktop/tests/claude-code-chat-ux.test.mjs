@@ -75,7 +75,8 @@ async function loadRendererBundle() {
             'export { ChatApprovalsBar } from "./src/renderer/components/ChatApprovalsBar.tsx";',
             'export { executeComposerSubmit } from "./src/renderer/components/ComposerBox.tsx";',
             'export { parseBuiltinActionSlashCommand, parseSwarmSlashCommand, parseCompositeSlashCommands, extractLeadingSlashCommands, getBuiltinSlashCommands } from "./src/renderer/components/composer/ComposerSlashMenu.tsx";',
-            'export { SlashCommandPill, FileMentionPill, matchQuickInlineToken } from "./src/renderer/components/composer/SlashCommandPill.tsx";',
+            'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
+            'export { ComposerInlineTokens, SlashCommandPill, FileMentionPill, matchQuickInlineToken } from "./src/renderer/components/composer/SlashCommandPill.tsx";',
             'export { wrapPromptInstruction, stripPromptInstruction, serializeQuotePromptBlock, parsePersistedUserMessage, extractLeadingMarkdownQuote } from "./src/shared/prompt-instruction.ts";',
             'export { createQuoteAttachment, appendQuoteAttachment, createCommandAttachment, appendCommandAttachment, removeLastCommandAttachment, createMentionAttachment, appendMentionAttachment, removeLastInlineTokenAttachment } from "./src/renderer/lib/composer-attachments.ts";',
             'export { ComposerAttachmentStrip } from "./src/renderer/components/composer/ComposerAttachments.tsx";',
@@ -293,6 +294,7 @@ test("2. 回合动作汇总与 AssistantTurnWorkFold 渲染：展示命令数/�
   const stats = m.summarizeTurnWorkStats(turnItem.group);
   assert.deepEqual(stats, {
     commandCount: 2,
+    inspectCount: 0,
     editedFileCount: 1,
     createdFileCount: 1,
     failedCount: 1,
@@ -327,6 +329,47 @@ test("2. 回合动作汇总与 AssistantTurnWorkFold 渲染：展示命令数/�
   );
   assert.ok(htmlEn.includes("Ran 2 commands, edited 1 file, created 1 file, 1 failed"));
   assert.ok(htmlEn.includes("Worked for 15s"));
+});
+
+test("回合动作汇总区分审批拒绝、失败和停止，不把预览行数计作已落盘的修改", async () => {
+  const m = await loadRendererBundle();
+  const write = { id: "w", name: "write", argsSummary: "sample.txt", status: "error", diffAdded: 2 };
+  const groupFor = (tools) => m.groupMessagesIntoTurnItems([
+    { id: "u", role: "user", text: "write", timestamp: 1000 },
+    { id: "a", role: "assistant", text: "", timestamp: 2000, tools },
+    { id: "b", role: "assistant", text: "end", timestamp: 3000 }
+  ])[1].group;
+  for (const refusal of [
+    { approval: { status: "denied", decision: "deny" } },
+    { output: "Reliability Harness: medium-risk action denied by user" }
+  ]) {
+    const group = groupFor([{ ...write, ...refusal }]);
+    const stats = m.summarizeTurnWorkStats(group);
+    assert.equal(stats.createdFileCount, 0);
+    assert.equal(stats.diffAdded, 0);
+    assert.equal(stats.deniedCount, 1);
+    assert.equal(stats.failedCount, 0);
+    for (const locale of ["zh", "en"]) {
+      const html = renderToStaticMarkup(React.createElement(m.AssistantTurnWorkFold,
+        { group, locale, verbosity: "normal", defaultView: "normal" }));
+      assert.match(html, locale === "zh" ? /已拒绝 1 项操作/ : /1 action denied/);
+      assert.doesNotMatch(html, /创建 1 个文件|created 1 file|\+2/);
+    }
+  }
+  const stats = m.summarizeTurnWorkStats(groupFor([
+    { ...write, name: "edit", diffRemoved: 10 },
+    { ...write, id: "b", status: "aborted" },
+    { ...write, id: "c", status: "running" },
+    { ...write, id: "d", status: "done", argsSummary: "ok.txt", diffAdded: 7 }
+  ]));
+  assert.equal(stats.totalTools, 4);
+  assert.equal(stats.failedCount, 1);
+  assert.equal(stats.abortedCount, 1);
+  assert.equal(stats.createdFileCount, 1);
+  assert.equal(stats.editedFileCount, 0);
+  assert.equal(stats.diffAdded, 7);
+  assert.equal(stats.diffRemoved, 0);
+  assert.equal(stats.activeToolName, "write");
 });
 
 test("3. tool-card-meta 纯函数与 message-mapper 提取 Diff 行数及 ask_user 问答结构", async () => {
@@ -1005,6 +1048,43 @@ test("11. 内部偏好/控制块剥离保留换行，结构化引用解析与 Co
   assert.equal(bubbleHtml.includes("叫我主人"), false);
 });
 
+test("技能页引用与一键试用把命令放进当前会话的气泡，保留正文与文件，不直接发送", async (t) => {
+  const m = await loadRendererBundle();
+  const store = m.useDesktopStore;
+  const previous = store.getState();
+  t.after(() => store.setState(previous, true));
+  const draft = "已有正文  \n保留末尾空格 ";
+  const file = m.createMentionAttachment("README.md");
+  store.setState({
+    activeSessionId: "current", topMode: "code", sidebarView: "customize",
+    settingsOpen: true, settingsActiveTab: "skills",
+    composerDraft: draft, composerDraftsBySession: { current: draft, other: "other draft" },
+    composerAttachments: [file], composerAttachmentsBySession: { current: [file], other: [] }
+  });
+  const { insertCommandInChat } = store.getState();
+  insertCommandInChat("cmd");
+  insertCommandInChat("skill:cmd");
+  insertCommandInChat("skill:cmd");
+  const st = store.getState();
+  assert.equal(st.sidebarView, "sessions");
+  assert.equal(st.settingsOpen, false);
+  assert.equal(st.quickEntryPending, true);
+  assert.equal(st.composerDraft, draft);
+  assert.equal(st.composerDraftsBySession.other, "other draft");
+  assert.equal(st.composerAttachmentsBySession.current, st.composerAttachments);
+  assert.deepEqual(st.composerAttachmentsBySession.other, []);
+  assert.equal(st.composerAttachments[0], file);
+  assert.deepEqual(st.composerAttachments.slice(1).map((a) => a.name), ["cmd", "skill:cmd"]);
+  assert.equal(st.messagesBySession, previous.messagesBySession);
+  const html = renderToStaticMarkup(React.createElement(m.ComposerInlineTokens, {
+    tokens: st.composerAttachments, locale: "zh", onRemove: () => {}
+  }));
+  assert.equal((html.match(/data-testid="composer-command-pill"/g) ?? []).length, 2);
+  assert.equal((html.match(/data-testid="composer-command-remove-btn"/g) ?? []).length, 2);
+  assert.match(html, /data-command-name="skill:cmd"/);
+  assert.match(html, /data-mention-path="README.md"/);
+});
+
 test("12. 多斜杠命令组合解析、行内命令胶囊提交与消息气泡命令/@文件胶囊 SSR 渲染", async () => {
   const m = await loadRendererBundle();
 
@@ -1149,6 +1229,12 @@ test("12. 多斜杠命令组合解析、行内命令胶囊提交与消息气泡�
     value: "README.md"
   });
   assert.equal(m.matchQuickInlineToken("foo@bar.com ", []), null);
+  const known = [{ name: "skill:cmd" }, { name: "skill:42-test" }, { name: "cmd" }];
+  assert.equal(m.matchQuickInlineToken("/cmd ", known)?.value, "cmd");
+  assert.equal(m.matchQuickInlineToken("/skill:cmd ", known)?.value, "skill:cmd");
+  assert.equal(m.matchQuickInlineToken("/42-test ", known)?.value, "skill:42-test");
+  assert.equal(m.matchQuickInlineToken("/unknown ", known), null);
+  assert.equal(m.matchQuickInlineToken("/usr/local ", known), null);
 
   let inlineMixedAtts = [
     m.createCommandAttachment("swarm"),

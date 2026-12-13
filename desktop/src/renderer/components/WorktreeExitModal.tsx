@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { resolveSessionDisplayTitle } from "@shared/session-naming";
 import {
   AlertTriangle,
   Archive,
@@ -78,7 +79,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
 
   const isDelete = action === "delete";
   const isBusy = busyAction !== null;
-  const sessionTitle = session.name || session.firstMessage || session.id.slice(0, 8);
+  const sessionTitle = resolveSessionDisplayTitle(session);
   const changedCount = worktree.changedCount;
 
   const completeSessionExit = async () => {
@@ -147,6 +148,7 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
 
   return createPortal(
     <div
+      role="presentation"
       className="eq-backdrop-enter fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[2px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !isBusy) {

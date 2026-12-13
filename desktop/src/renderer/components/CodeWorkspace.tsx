@@ -1,3 +1,4 @@
+import { resizeHandle } from "../lib/resize-handle";
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -32,7 +33,7 @@ import {
 } from "../lib/split-layout";
 import { useFocusTrap } from "../lib/useFocusTrap";
 import { isAskUserApprovalItem } from "../lib/approval-display";
-import { useT } from "../lib/i18n";
+import { createTranslator, useT } from "../lib/i18n";
 import { resolveSessionActiveSwarm } from "../lib/swarm-sessions";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
 import { ChatThreadPane } from "./ChatThreadPane";
@@ -102,11 +103,12 @@ const DockPositionIcon: React.FC<{ side: DockSide }> = ({ side }) => {
 
 function getPaneMeta(
   pane: WorkspacePaneId,
-  _locale: "zh" | "en",
+  locale: "zh" | "en",
   sessions: readonly DesktopSessionInfo[] = [],
   sessionMeta: Record<string, SessionMetaOverride> = {},
   activeSessionId: string | null = null
 ): { title: string; icon: React.ReactNode } {
+  const t = createTranslator(locale);
   const tileSessionId = extractSessionPaneId(pane);
   if (tileSessionId) {
     const s = sessions.find((item) => item.id === tileSessionId);
@@ -119,37 +121,37 @@ function getPaneMeta(
   switch (pane) {
     case "diff":
       return {
-        title: "Changes",
+        title: t("vm.pane.diff"),
         icon: <NerdGitDiffIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "files":
       return {
-        title: "Files",
+        title: t("vm.pane.files"),
         icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "terminal":
       return {
-        title: "Terminal",
+        title: t("vm.pane.terminal"),
         icon: <NerdTerminalIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "preview":
       return {
-        title: "Preview",
+        title: t("vm.pane.preview"),
         icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "sidechat":
       return {
-        title: "Side chat",
+        title: t("vm.pane.sidechat"),
         icon: <StickyNote className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "inspector":
       return {
-        title: "Context",
+        title: t("vm.pane.inspector"),
         icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     case "swarm":
       return {
-        title: "Swarm",
+        title: t("vm.pane.swarm"),
         icon: <PixelBeeAvatar name="coordinator" size={14} />
       };
     case "chat":
@@ -158,7 +160,7 @@ function getPaneMeta(
       return {
         title: activeSession
           ? resolveSessionDisplayTitle(activeSession, sessionMeta[activeSession.id]?.customName)
-          : "Chat",
+          : t("vm.pane.chat"),
         icon: <NerdChatStreamIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
       };
     }
@@ -408,17 +410,11 @@ export const CodeWorkspace: React.FC = () => {
     : null;
 
   const sessionTitle = activeSession
-    ? sessionMeta[activeSession.id]?.customName ||
-      activeSession.name ||
-      activeSession.firstMessage ||
-      activeSession.id.slice(0, 8)
+    ? resolveSessionDisplayTitle(activeSession, sessionMeta[activeSession.id]?.customName)
     : t("vm.workspace.newSession");
 
   const splitTitle = splitSession
-    ? sessionMeta[splitSession.id]?.customName ||
-      splitSession.name ||
-      splitSession.firstMessage ||
-      splitSession.id.slice(0, 8)
+    ? resolveSessionDisplayTitle(splitSession, sessionMeta[splitSession.id]?.customName)
     : splitSessionId?.slice(0, 8) ?? "";
 
   const projectName = cwd ? cwd.split(/[/\\]/).filter(Boolean).pop() ?? cwd : "Equaxis";
@@ -469,6 +465,7 @@ export const CodeWorkspace: React.FC = () => {
               }`}
             >
               <div
+                id="workspace-compare-primary"
                 style={{
                   flex: `${splitCompareRatio} 1 0%`,
                   ...(isVerticalSplit ? { minHeight: 120 } : { minWidth: 160 })
@@ -480,31 +477,26 @@ export const CodeWorkspace: React.FC = () => {
 
               {/* 可自由拖拽调节对比分屏尺寸的分隔条 */}
               <div
-                role="separator"
-                aria-orientation={isVerticalSplit ? "horizontal" : "vertical"}
-                onDoubleClick={() => setSplitCompareRatio(0.5)}
-                onPointerDown={(e) => {
-                  const parentEl = e.currentTarget.parentElement;
-                  if (!parentEl || e.button !== 0) return;
-                  e.preventDefault();
-                  try {
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                  } catch {
-                    // catch-ok: 忽略不支持 pointer capture 的环境，不影响对比分屏拖拽交互
-                  }
-                  setResizeDrag({
-                    kind: "compare",
-                    splitId: "split-compare",
-                    direction: isVerticalSplit ? "vertical" : "horizontal",
-                    containerEl: parentEl,
-                    currentRatio: splitCompareRatio,
-                    startClientX: e.clientX,
-                    startClientY: e.clientY,
-                    active: false
-                  });
-                }}
+                {...resizeHandle(isVerticalSplit ? "horizontal" : "vertical",
+                  t("vm.workspace.resizePanels"), splitCompareRatio * 100,
+                  n => setSplitCompareRatio(n / 100), {
+                    min: 20, max: 80,
+                    onDragStart: (e, parentEl) => {
+                      setResizeDrag({
+                        kind: "compare",
+                        splitId: "split-compare",
+                        direction: isVerticalSplit ? "vertical" : "horizontal",
+                        containerEl: parentEl,
+                        currentRatio: splitCompareRatio,
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        active: false
+                      });
+                    }
+                  })}
+                aria-controls="workspace-compare-primary"
                 title={t("vm.workspace.splitCompareResizeTitle")}
-                className={`group relative z-10 shrink-0 bg-[var(--border-subtle)] select-none ${
+                className={`group relative z-10 shrink-0 touch-none bg-[var(--border-subtle)] select-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] ${
                   isVerticalSplit ? "h-[1px] cursor-row-resize" : "w-[1px] cursor-col-resize"
                 }`}
               >
@@ -859,6 +851,7 @@ export const CodeWorkspace: React.FC = () => {
         }`}
       >
         <div
+          id={`workspace-primary-${node.id}`}
           style={{
             flex: `${node.ratio} 1 0%`,
             minWidth: isHorizontal ? 140 : 0,
@@ -873,33 +866,26 @@ export const CodeWorkspace: React.FC = () => {
 
         {/* 卡片间隐形 11px 拖拽热区与柔和 6px 间距，悬停/拖拽高亮强调线，双击归中 50/50 */}
         <div
-          role="separator"
-          aria-orientation={isHorizontal ? "vertical" : "horizontal"}
+          {...resizeHandle(isHorizontal ? "vertical" : "horizontal",
+            t("vm.workspace.resizePanels"), leftPct, n => setSplitRatio(node.id, n / 100, true), {
+              onDragStart: (e, parentEl) => {
+                setDockMenuPane(null);
+                setResizeDrag({
+                  kind: "tree",
+                  splitId: node.id,
+                  direction: node.direction,
+                  containerEl: parentEl,
+                  currentRatio: node.ratio,
+                  startClientX: e.clientX,
+                  startClientY: e.clientY,
+                  active: false
+                });
+              }
+            })}
+          aria-controls={`workspace-primary-${node.id}`}
           data-testid={`pane-splitter-${node.id}`}
-          onDoubleClick={() => setSplitRatio(node.id, 0.5, true)}
-          onPointerDown={(e) => {
-            const parentEl = e.currentTarget.parentElement;
-            if (!parentEl || e.button !== 0) return;
-            e.preventDefault();
-            try {
-              e.currentTarget.setPointerCapture(e.pointerId);
-            } catch {
-              // catch-ok: 忽略不支持 pointer capture 的环境，不影响分屏拖拽交互
-            }
-            setDockMenuPane(null);
-            setResizeDrag({
-              kind: "tree",
-              splitId: node.id,
-              direction: node.direction,
-              containerEl: parentEl,
-              currentRatio: node.ratio,
-              startClientX: e.clientX,
-              startClientY: e.clientY,
-              active: false
-            });
-          }}
           title={t("vm.workspace.splitterResizeTitle")}
-          className={`group relative z-10 shrink-0 select-none bg-transparent ${
+          className={`group relative z-10 shrink-0 touch-none select-none bg-transparent focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] ${
             isHorizontal ? "w-1.5 cursor-col-resize" : "h-1.5 cursor-row-resize"
           }`}
         >

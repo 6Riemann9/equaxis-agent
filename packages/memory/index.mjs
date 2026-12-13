@@ -1,3 +1,6 @@
+import { autoAnchor, cleanAnchors, detectMemoryDrift } from "./drift.mjs";
+export { parseFrontmatter } from "./scanner.mjs";
+export { resolveCrossProjectMemoryRoot, resolveMemoryProjectRoot } from "./paths.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -104,7 +107,8 @@ function slugifyNoteName(raw) {
 
 function formatRelevantNote(item) {
   const ageLabel = item.age?.label ?? "today";
-  const staleLine = item.age?.stale && item.age?.warning ? `\nNote: ${item.age.warning}` : "";
+  const staleLine = (item.warning ? "\nNote: "+item.warning : "") +
+    (item.rationale ? "\nRationale: "+item.rationale : "");
   return `### ${item.name} (${item.path} · type=${item.type} · updated ${ageLabel})${staleLine}\n${item.content}`;
 }
 
@@ -251,6 +255,20 @@ export function createFileMemoryPort(options = {}) {
 
   const getNowMs = () => (typeof now === "function" ? Number(now()) : Number(now) || Date.now());
 
+  const scanSnapshot = (nowVal) => scanMemoryFiles(memoryRoot, { maxFiles: Infinity, includeWiki: true, now: nowVal });
+  /** 仅对 Top-K 命中结果执行按需代码漂移校验，避免每轮对全量历史笔记运行同步 git diff。 */
+  const applyDriftToResults = (items) => {
+    if (!Array.isArray(items) || items.length === 0) return items;
+    const checked = detectMemoryDrift(items, cwd);
+    return checked.map((item) => {
+      if (!item.drift) return item;
+      return {
+        ...item,
+        stale: item.drift.stale ?? item.stale,
+        warning: item.drift.warning ?? item.warning
+      };
+    });
+  };
   const inspectHealth = () => {
     const nowMs = getNowMs();
     const initialized = fs.existsSync(memoryRoot);
@@ -342,20 +360,24 @@ export function createFileMemoryPort(options = {}) {
     },
 
     async recall(query, opts = {}) {
-      return await findRelevantMemories(memoryRoot, query, {
+      const hits = await findRelevantMemories(memoryRoot, query, {
+        files: scanSnapshot(opts.now ?? getNowMs()),
         maxFiles: opts.limit ?? MEMORY_LIMITS.MAX_RELEVANT_FILES,
         sideQuery: opts.sideQuery ?? sideQuery,
         alreadyLoaded: opts.alreadyLoaded,
         now: opts.now ?? getNowMs()
       });
+      return applyDriftToResults(hits);
     },
 
     async search(query, opts = {}) {
-      return searchMemories(memoryRoot, query, {
+      const hits = searchMemories(memoryRoot, query, {
+        files: scanSnapshot(opts.now ?? getNowMs()),
         limit: opts.limit ?? 10,
         types: opts.types ?? (opts.wing ? [opts.wing] : null),
         now: opts.now ?? getNowMs()
       });
+      return applyDriftToResults(hits);
     },
 
     async remember(entry = {}) {
@@ -383,12 +405,18 @@ export function createFileMemoryPort(options = {}) {
       const tagsLine = Array.isArray(entry.tags) && entry.tags.length
         ? `\ntags: [${entry.tags.map((t) => JSON.stringify(String(t))).join(", ")}]`
         : "";
+      const anchorCommit=entry.anchorCommit??entry.anchor_commit;
+      const anchors=cleanAnchors({...entry,anchorCommit:anchorCommit==="auto"?autoAnchor(cwd):anchorCommit},cwd);
+      if(containsSecretText(JSON.stringify(anchors)))return {ok:false,stored:false,reason:"secret_detected"};
       const fileText = [
         "---",
         `name: ${JSON.stringify(title)}`,
         `description: ${JSON.stringify(description)}`,
         `type: ${type}`,
         `updatedAt: ${nowIso}${tagsLine}`,
+        ...(anchors.relatedFiles ? ["relatedFiles: "+JSON.stringify(anchors.relatedFiles)] : []),
+        ...(anchors.anchorCommit ? ["anchorCommit: "+anchors.anchorCommit] : []),
+        ...(anchors.rationale ? ["rationale: "+JSON.stringify(anchors.rationale)] : []),
         "---",
         "",
         content,
@@ -443,6 +471,7 @@ export function createFileMemoryPort(options = {}) {
 
     executeToolCommand(input) {
       return executeMemoryCommand(memoryRoot, input, {
+        cwd,
         now: getNowMs,
         maxFiles,
         maxFileBytes
@@ -458,18 +487,21 @@ export function createFileMemoryPort(options = {}) {
       alreadyLoaded = [],
       includeIndex = true,
       previousIndexHash = "",
+      crossProjectText = "",
       sideQuery: turnSideQuery = sideQuery
     } = {}) {
       const nowMs = getNowMs();
-      const index = readMemoryIndex(memoryRoot, { maxLines, maxBytes });
+      const budget=Math.max(0,Math.floor(Number(maxChars) || 8000));
+      const shared = crossProjectText ? ("\n"+crossProjectText).slice(0,Math.floor(budget*0.3)) : "";
+      const index = readMemoryIndex(memoryRoot, { maxLines:Math.min(MEMORY_LIMITS.MAX_INDEX_LINES,maxLines), maxBytes:Math.min(MEMORY_LIMITS.MAX_INDEX_BYTES,maxBytes) });
       const indexContent = index.exists ? index.content.trim() : "";
       const indexHash = indexContent
         ? crypto.createHash("sha256").update(indexContent, "utf8").digest("hex").slice(0, 16)
         : "";
-      // 单次扫描全量记忆快照并传入 findRelevantMemories，消除重复扫盘和 200 篇盲截
-      const files = scanMemoryFiles(memoryRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs });
+      // 单次轻量扫盘（不做全仓同步 git diff），仅在 BM25 选出 Top-K 后对命中笔记做按需漂移校验
+      const files = scanSnapshot(nowMs);
 
-      if (!index.exists && files.length === 0) {
+      if (!shared && !index.exists && files.length === 0) {
         return {
           empty: true,
           index,
@@ -490,7 +522,7 @@ export function createFileMemoryPort(options = {}) {
           (previousIndexHash === indexHash || previousIndexHash === "__legacy_injected__")
         );
 
-      const relevant = String(prompt ?? "").trim() && files.length > 0
+      const rawRelevant = String(prompt ?? "").trim() && files.length > 0
         ? await findRelevantMemories(memoryRoot, prompt, {
             maxFiles: maxRelevant,
             sideQuery: turnSideQuery,
@@ -499,8 +531,9 @@ export function createFileMemoryPort(options = {}) {
             now: nowMs
           })
         : [];
+      const relevant = applyDriftToResults(rawRelevant);
 
-      if (!shouldIncludeIndex && relevant.length === 0) {
+      if (!shared && !shouldIncludeIndex && relevant.length === 0) {
         return {
           empty: true,
           index,
@@ -529,20 +562,15 @@ export function createFileMemoryPort(options = {}) {
         if (relevant.length > 0) {
           parts.push("", "## Relevant Notes", ...relevant.map(formatRelevantNote));
         }
-      } else {
+      } else if (relevant.length) {
         parts.push("## Relevant Notes", ...relevant.map(formatRelevantNote));
       }
 
-      parts.push("</equaxis_memory>");
-
-      let text = parts.join("\n");
-      const budget = Math.max(256, Number(maxChars) || 8000);
-      let truncatedByBudget = false;
-      if (text.length > budget) {
-        truncatedByBudget = true;
-        const closing = "\n[truncated to memory context budget]\n</equaxis_memory>";
-        text = `${text.slice(0, Math.max(0, budget - closing.length))}${closing}`;
-      }
+      const ending = shared+"\n</equaxis_memory>";
+      const body = parts.join("\n");
+      const truncatedByBudget = body.length+ending.length>budget;
+      const closing = (truncatedByBudget ? "\n[truncated to memory context budget]" : "")+ending;
+      const text = (body.slice(0,Math.max(0,budget-closing.length))+closing).slice(0,budget);
 
       return {
         empty: false,
@@ -572,6 +600,7 @@ export function createFileMemoryPort(options = {}) {
 
     async dream(opts = {}) {
       return await runDreamCycle(memoryRoot, {
+        cwd,
         minIntervalHours,
         minNewSessions,
         staleLockMs,

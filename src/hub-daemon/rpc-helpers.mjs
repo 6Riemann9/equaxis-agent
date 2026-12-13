@@ -476,11 +476,11 @@ export async function waitForPiRpcReady({
   if (earlyPost) throw earlyPost;
 
   if (!resp || resp.success === false) {
-    throw createHubError(
-      `Pi RPC get_state readiness probe failed: ${sanitizeDiagnosticSummary(resp?.error || "unknown error", { activeToken })}`,
-      "ESWARMSPAWN",
-      { statusCode: 500 }
-    );
+    const probeErrMsg = `Agent RPC get_state readiness probe failed: ${sanitizeDiagnosticSummary(resp?.error || "unknown error", { activeToken })}`;
+    throw createHubError(probeErrMsg, "ERPCREADY", {
+      statusCode: 500,
+      publicMessage: probeErrMsg
+    });
   }
   return resp.data ?? null;
 }
@@ -546,12 +546,15 @@ export async function syncInitialModelAndThinking({
   }
 }
 
+export const DEFAULT_TTFT_TIMEOUT_MS = 90_000;
+export const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
+
 /**
  * 创建流式 TTFT 首字假死与分块空闲超时看门狗；存在在途工具或等待人工审批时自动挂起计时避免误杀。
  */
 export function createStreamStallWatchdog({
-  ttftTimeoutMs = 30_000,
-  idleTimeoutMs = 90_000,
+  ttftTimeoutMs = DEFAULT_TTFT_TIMEOUT_MS,
+  idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
   onTtftStall = () => {},
   onIdleStall = () => {}
 } = {}) {
@@ -725,8 +728,8 @@ export function createBackendTurnWatchdog({
   retryPrompt,
   onForceIdle
 }) {
-  const ttftTimeoutMs = resolveTimeoutSetting(startOpts.ttftTimeoutMs, "EQUAXIS_LLM_TTFT_TIMEOUT_MS", 30_000);
-  const idleTimeoutMs = resolveTimeoutSetting(startOpts.streamIdleTimeoutMs, "EQUAXIS_STREAM_IDLE_TIMEOUT_MS", 90_000);
+  const ttftTimeoutMs = resolveTimeoutSetting(startOpts.ttftTimeoutMs, "EQUAXIS_LLM_TTFT_TIMEOUT_MS", 90_000);
+  const idleTimeoutMs = resolveTimeoutSetting(startOpts.streamIdleTimeoutMs, "EQUAXIS_STREAM_IDLE_TIMEOUT_MS", 180_000);
   return createStreamStallWatchdog({
     ttftTimeoutMs,
     idleTimeoutMs,
@@ -844,6 +847,7 @@ export function resolveApprovalDialogEntry({
 export function listPendingApprovalsSnapshot(pendingApprovalDialogs) {
   return [...pendingApprovalDialogs.values()].map((d) => ({
     id: d.approvalId,
+    ...(d.toolCallId ? { toolCallId: d.toolCallId } : {}),
     toolName: d.toolName,
     summary: d.summary,
     risk: d.risk ?? "high",

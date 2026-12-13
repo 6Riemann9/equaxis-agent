@@ -666,7 +666,8 @@ test("M18-4 / M18-5 UI 渲染验证：NetworkProfileBadge、Composer 离线模�
     locale: "zh",
     models: [
       { provider: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet" },
-      { provider: "ollama", id: "qwen2.5:14b", name: "Qwen2.5 Local" }
+      { provider: "ollama", id: "qwen2.5:14b", name: "Qwen2.5 Local", baseUrl: "http://127.0.0.1:11434/v1" },
+      { provider: "ollama", id: "unknown", name: "Unverified endpoint" }
     ],
     activeModel: { provider: "anthropic", id: "claude-sonnet-4-5" },
     projectDefaultModel: { provider: "anthropic", id: "claude-sonnet-4-5" },
@@ -682,6 +683,7 @@ test("M18-4 / M18-5 UI 渲染验证：NetworkProfileBadge、Composer 离线模�
   );
   assert.ok(menuHtml.includes('data-testid="composer-offline-banner"'));
   assert.ok(menuHtml.includes("Qwen2.5 Local"), "offline 应展示 Ollama 本地模型");
+  assert.equal(menuHtml.includes("Unverified endpoint"), false);
   assert.equal(menuHtml.includes("Claude Sonnet"), false, "offline 严禁渲染云端模型");
 
   const btnHtml = renderToStaticMarkup(

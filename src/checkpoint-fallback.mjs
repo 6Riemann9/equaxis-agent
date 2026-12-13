@@ -7,7 +7,7 @@ import {
 } from "#protocol/equaxis-paths";
 import { assertSafePathSegments } from "#protocol/path-safety";
 import { ShadowCheckpointError } from "#sandbox/shadow-checkpoint";
-import { assertPathInside, assertSafeCheckpointId, listCheckpoints, restoreCheckpoint } from "#sandbox/workspace-guard";
+import { assertPathInside, assertSafeCheckpointId, checkpointEntries, listCheckpoints, restoreCheckpoint } from "#sandbox/workspace-guard";
 
 export const DEFAULT_TRACE_DIR = ".equaxis/runtime";
 export const DEFAULT_MAX_FILE_BYTES = 50 * 1024 * 1024;
@@ -63,7 +63,131 @@ export function readBufferSafe(filePath) {
   }
 }
 
-/** 对比前后两份文件内容 Buffer 并生成简化统一 Diff 摘要。 */
+function splitLinesForDiff(buf) {
+  if (!buf) return [];
+  const text = buf.toString("utf8");
+  if (!text) return [];
+  const lines = text.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+/**
+ * 基于公共前后缀裁剪 + LCS 生成真实行级编辑脚本（支持大文件自动降级防 O(N^2) 爆内存）。
+ */
+function computeLineDiffOps(beforeLines, afterLines) {
+  let prefix = 0;
+  const minLen = Math.min(beforeLines.length, afterLines.length);
+  while (prefix < minLen && beforeLines[prefix] === afterLines[prefix]) prefix += 1;
+
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    beforeLines[beforeLines.length - 1 - suffix] === afterLines[afterLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const aMid = beforeLines.slice(prefix, beforeLines.length - suffix);
+  const bMid = afterLines.slice(prefix, afterLines.length - suffix);
+  const ops = [];
+  for (let i = 0; i < prefix; i += 1) ops.push({ type: " ", text: beforeLines[i] });
+
+  const m = aMid.length;
+  const n = bMid.length;
+  if (m === 0 && n === 0) {
+    for (let i = beforeLines.length - suffix; i < beforeLines.length; i += 1) ops.push({ type: " ", text: beforeLines[i] });
+    return ops;
+  }
+
+  // 控制 DP 表上限为 2500x2500（约 6M 格），超大变更段直接用首尾裁剪后的整段替换避免卡顿
+  if (m * n <= 6_250_000) {
+    const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+    for (let i = m - 1; i >= 0; i -= 1) {
+      const row = dp[i];
+      const nextRow = dp[i + 1];
+      const ai = aMid[i];
+      for (let j = n - 1; j >= 0; j -= 1) {
+        row[j] = ai === bMid[j] ? nextRow[j + 1] + 1 : Math.max(nextRow[j], row[j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (aMid[i] === bMid[j]) {
+        ops.push({ type: " ", text: aMid[i] });
+        i += 1;
+        j += 1;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ type: "-", text: aMid[i] });
+        i += 1;
+      } else {
+        ops.push({ type: "+", text: bMid[j] });
+        j += 1;
+      }
+    }
+    while (i < m) ops.push({ type: "-", text: aMid[i++] });
+    while (j < n) ops.push({ type: "+", text: bMid[j++] });
+  } else {
+    for (const line of aMid) ops.push({ type: "-", text: line });
+    for (const line of bMid) ops.push({ type: "+", text: line });
+  }
+
+  for (let i = beforeLines.length - suffix; i < beforeLines.length; i += 1) ops.push({ type: " ", text: beforeLines[i] });
+  return ops;
+}
+
+/** 将行级编辑脚本折叠为标准 3 行上下文 Unified Diff Hunks。 */
+function formatUnifiedPatch(relPath, beforeExists, afterExists, ops, contextLines = 3) {
+  const changeIndices = [];
+  for (let i = 0; i < ops.length; i += 1) {
+    if (ops[i].type !== " ") changeIndices.push(i);
+  }
+  if (changeIndices.length === 0) return "";
+
+  const ranges = [];
+  for (const idx of changeIndices) {
+    const start = Math.max(0, idx - contextLines);
+    const end = Math.min(ops.length - 1, idx + contextLines);
+    const prev = ranges[ranges.length - 1];
+    if (prev && start <= prev.end + 1) prev.end = Math.max(prev.end, end);
+    else ranges.push({ start, end });
+  }
+
+  // 预计算每个 op 对应的 1-based 旧/新行号
+  const oldLineAt = new Array(ops.length);
+  const newLineAt = new Array(ops.length);
+  let oldLn = 1;
+  let newLn = 1;
+  for (let i = 0; i < ops.length; i += 1) {
+    oldLineAt[i] = oldLn;
+    newLineAt[i] = newLn;
+    if (ops[i].type !== "+") oldLn += 1;
+    if (ops[i].type !== "-") newLn += 1;
+  }
+
+  const out = [
+    `--- ${beforeExists ? `a/${relPath}` : "/dev/null"}`,
+    `+++ ${afterExists ? `b/${relPath}` : "/dev/null"}`
+  ];
+  for (const r of ranges) {
+    let oldCount = 0;
+    let newCount = 0;
+    const body = [];
+    for (let i = r.start; i <= r.end; i += 1) {
+      const op = ops[i];
+      if (op.type !== "+") oldCount += 1;
+      if (op.type !== "-") newCount += 1;
+      body.push(`${op.type}${op.text}`);
+    }
+    const oldStart = oldCount === 0 ? Math.max(0, oldLineAt[r.start] - 1) : oldLineAt[r.start];
+    const newStart = newCount === 0 ? Math.max(0, newLineAt[r.start] - 1) : newLineAt[r.start];
+    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`, ...body);
+  }
+  return out.join("\n") + "\n";
+}
+
+/** 对比前后两份文件内容 Buffer 并生成真实 3 行上下文 Unified Diff 与精确增删行数。 */
 export function diffBuffersSimple(relPath, beforeBuf, afterBuf) {
   if (!beforeBuf && !afterBuf) return null;
   if (beforeBuf?.includes(0) || afterBuf?.includes(0)) {
@@ -71,17 +195,20 @@ export function diffBuffersSimple(relPath, beforeBuf, afterBuf) {
     const status = beforeBuf ? (afterBuf ? "modified" : "deleted") : "added";
     return changed ? { file: { path: relPath, status, added: 0, removed: 0, binary: true }, patch: "" } : null;
   }
-  const beforeLines = beforeBuf ? beforeBuf.toString("utf8").split(/\r?\n/) : [];
-  const afterLines = afterBuf ? afterBuf.toString("utf8").split(/\r?\n/) : [];
-  if (beforeBuf && afterBuf && beforeLines.join("\n") === afterLines.join("\n")) return null;
+  const beforeLines = splitLinesForDiff(beforeBuf);
+  const afterLines = splitLinesForDiff(afterBuf);
+  if (beforeBuf && afterBuf && beforeLines.length === afterLines.length && beforeLines.every((l, i) => l === afterLines[i])) {
+    return null;
+  }
   const status = !beforeBuf ? "added" : !afterBuf ? "deleted" : "modified";
-  const added = !beforeBuf ? afterLines.length : !afterBuf ? 0 : Math.max(0, afterLines.length - beforeLines.length) + 1;
-  const removed = !afterBuf ? beforeLines.length : !beforeBuf ? 0 : Math.max(0, beforeLines.length - afterLines.length) + 1;
-  const patch = [
-    `--- ${beforeBuf ? `a/${relPath}` : "/dev/null"}`, `+++ ${afterBuf ? `b/${relPath}` : "/dev/null"}`,
-    `@@ -1,${beforeLines.length} +1,${afterLines.length} @@`,
-    ...beforeLines.map((l) => `-${l}`), ...afterLines.map((l) => `+${l}`)
-  ].join("\n") + "\n";
+  const ops = computeLineDiffOps(beforeLines, afterLines);
+  let added = 0;
+  let removed = 0;
+  for (const op of ops) {
+    if (op.type === "+") added += 1;
+    else if (op.type === "-") removed += 1;
+  }
+  const patch = formatUnifiedPatch(relPath, Boolean(beforeBuf), Boolean(afterBuf), ops, 3);
   return { file: { path: relPath, status, added, removed, binary: false }, patch };
 }
 
@@ -180,7 +307,8 @@ export function diffFallbackCheckpoint({ cwd, traceDir, fromId, toId, maxDiffByt
   let removed = 0;
   let unifiedDiff = "";
   let truncated = false;
-  for (const entry of fromSnap.meta.files ?? []) {
+  const entries = toSnap ? fromSnap.meta.files ?? [] : checkpointEntries({ projectRoot: cwd, ...fromSnap });
+  for (const entry of entries) {
     const beforeBuf =
       entry.existed && entry.backupRel
         ? readBufferSafe(assertPathInside(entry.backupRel, fromSnap.chkDir).absPath)
@@ -217,38 +345,17 @@ export function diffFallbackCheckpoint({ cwd, traceDir, fromId, toId, maxDiffByt
 }
 
 /** 恢复或预览恢复指定 workspace-guard 降级快照。 */
-export function restoreFallbackCheckpoint({ cwd, traceDir, targetId, dryRun, start }) {
+export function restoreFallbackCheckpoint({ cwd, traceDir, targetId, dryRun, previewHash, start }) {
   if (typeof targetId !== "string" || !targetId.trim()) {
     throw new ShadowCheckpointError("INVALID_PARAMS", 'Invalid "id": non-empty string is required');
   }
   const cleanId = targetId.trim();
   const restoredFiles = [];
   const deletedFiles = [];
-  if (dryRun) {
-    const { chkDir, meta } = loadFallbackMeta(cwd, cleanId, traceDir);
-    for (const entry of meta.files ?? []) {
-      const { absPath, relPath } = assertPathInside(entry.relPath, cwd);
-      if (entry.existed && entry.backupRel) {
-        const backupBuf = readBufferSafe(assertPathInside(entry.backupRel, chkDir).absPath);
-        const liveBuf = readBufferSafe(absPath);
-        if (!liveBuf || (backupBuf && !backupBuf.equals(liveBuf))) restoredFiles.push(relPath);
-      } else if (!entry.existed) {
-        let targetStat = null;
-        try {
-          targetStat = fs.lstatSync(absPath);
-        } catch (err) {
-          if (err?.code !== "ENOENT") throw err;
-        }
-        if (targetStat) {
-          deletedFiles.push(relPath);
-        }
-      }
-    }
-  } else {
-    for (const item of restoreCheckpoint({ projectRoot: cwd, id: cleanId, traceDir }).restored ?? []) {
-      if (item.action === "deleted") deletedFiles.push(item.relPath);
-      else restoredFiles.push(item.relPath);
-    }
+  const result = restoreCheckpoint({ projectRoot: cwd, id: cleanId, traceDir, dryRun, previewHash });
+  for (const item of result.restored) {
+    if (item.action === "deleted") deletedFiles.push(item.relPath);
+    else restoredFiles.push(item.relPath);
   }
   return {
     ok: true,
@@ -258,6 +365,8 @@ export function restoreFallbackCheckpoint({ cwd, traceDir, targetId, dryRun, sta
     dryRun,
     restoredFiles,
     deletedFiles,
+    retainedFiles: result.retained,
+    previewHash: result.previewHash,
     restoredCount: restoredFiles.length,
     deletedCount: deletedFiles.length,
     skippedLargeFiles: 0,

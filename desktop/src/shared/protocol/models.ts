@@ -15,6 +15,7 @@ export interface ModelDescriptor {
   thinkingLevels?: ThinkingLevel[];
   api?: string;
   baseUrl?: string;
+  isRelay?: boolean;
 }
 
 export interface SlashCommandItem {
@@ -56,10 +57,30 @@ export interface ModelProviderSummary {
   builtinModelCount: number;
 }
 
-export type ModelSlotId = "main" | "dream" | "advisor" | "planner" | "worker";
+export type ModelSlotId = "main" | "dream" | "advisor" | "planner" | "worker" | "critic" | "challenge";
+
+/** A personal, opt-in alternative for a single otherwise unbound review role. */
+export interface DynamicReviewRule {
+  enabled: boolean;
+  metric: "files" | "lines";
+  threshold: number;
+  provider: string;
+  model: string;
+}
+
+export interface ModelSlotUpdateInput {
+  slotId: ModelSlotId;
+  scope?: "user" | "project";
+  provider?: string;
+  model?: string;
+  clear?: boolean;
+  /** Omit for a fixed slot update. Null removes only the optional rule. */
+  reviewRule?: DynamicReviewRule | null;
+}
 
 export interface ModelSlotSummary {
   slot: ModelSlotId;
+  reviewRule?: DynamicReviewRule;
   label: string;
   fallback: string;
   configured: boolean;
@@ -71,7 +92,15 @@ export interface ModelSlotSummary {
   error: string | null;
 }
 
+export interface ModelAssignment {
+  slotId: ModelSlotId;
+  provider: string;
+  model: string;
+}
+
 export interface ModelsConfigSnapshot {
+  mainSource?: "project" | "magpie" | "user" | "none";
+  personalMain?: { provider: string; model: string };
   modelsJsonPath: string;
   authJsonPath: string;
   projectSettingsPath: string;
@@ -96,6 +125,8 @@ export interface ModelProviderUpsertInput {
 }
 
 export interface ModelConnectionTestInput {
+  /** Explicit, billable generation check. Uses the saved configuration only. */
+  replyCheck?: { model: string; cwd: string };
   providerId?: string;
   api?: ModelApiProtocol | string;
   baseUrl?: string;
@@ -104,6 +135,7 @@ export interface ModelConnectionTestInput {
 }
 
 export interface ModelConnectionTestResult {
+  reply?: { firstMs?: number | null; outputTokens?: number; reason?: "offline" | "auth" | "timeout" | "other" };
   ok: boolean;
   latencyMs: number;
   statusCode?: number;

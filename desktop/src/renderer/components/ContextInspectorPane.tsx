@@ -15,7 +15,7 @@ import {
   Terminal,
   Wrench
 } from "lucide-react";
-import type { ConnectorPolicyMap, McpConfigData } from "../../shared/protocol";
+import { COWORK_ENABLED, type ConnectorPolicyMap, type McpConfigData } from "../../shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
@@ -145,7 +145,7 @@ export const ContextInspectorPane: React.FC = () => {
 
     const instructionTokens =
       estimateTokensFromText(settings.profile.globalInstructions) +
-      estimateTokensFromText(settings.cowork.globalInstructions);
+      (COWORK_ENABLED ? estimateTokensFromText(settings.cowork.globalInstructions) : 0);
 
     const mcpToolTokens = enabledMcpServers.length * 220;
     const skillCommandTokens = slashCommands.length * 48;
@@ -436,16 +436,54 @@ export const ContextInspectorPane: React.FC = () => {
             ))}
           </div>
 
-          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1 border-t border-[var(--border-subtle)] pt-2 text-[10px] text-[var(--text-muted)]">
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--border-subtle)] pt-2 text-[10px] text-[var(--text-muted)]">
             <span>
               {hasKnownContextWindow ? t("inspector.estimated") : t("inspector.estimated128k")}
             </span>
-            {observedUsage && observedUsage.totalTokens > 0 ? (
-              <span className="inline-flex items-center gap-1 font-mono text-[var(--text-secondary)]">
-                <Database className="h-3 w-3 text-[var(--accent-primary)]" />
-                {t("inspector.observed")}: {formatCompactNumber(observedUsage.totalTokens)}
-              </span>
-            ) : null}
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[var(--text-secondary)]">
+              {(() => {
+                let sIn = 0;
+                let sCr = 0;
+                let sCw = 0;
+                for (const m of messages) {
+                  if (!m.usage) continue;
+                  sIn += Math.max(0, Number(m.usage.inputTokens) || 0);
+                  sCr += Math.max(0, Number(m.usage.cacheReadTokens) || 0);
+                  sCw += Math.max(0, Number(m.usage.cacheWriteTokens) || 0);
+                }
+                const obsDenom = observedUsage
+                  ? observedUsage.inputTokens + observedUsage.cacheReadTokens + observedUsage.cacheCreationTokens
+                  : 0;
+                const sDenom = sIn + sCr + sCw;
+                const hitRate =
+                  sDenom > 0
+                    ? sCr / sDenom
+                    : obsDenom > 0 && observedUsage && (observedUsage.cacheReadTokens > 0 || observedUsage.cacheCreationTokens > 0)
+                      ? observedUsage.cacheReadTokens / obsDenom
+                      : null;
+                const prefixAvg = harnessSnapshot?.observability?.prefixAvgRatio;
+                return (
+                  <>
+                    {hitRate != null && (
+                      <span className="text-[var(--status-ok)]">
+                        {t("inspector.cacheHit")}: {Math.round(hitRate * 100)}%
+                      </span>
+                    )}
+                    {prefixAvg != null && (
+                      <span>
+                        {t("inspector.prefixStable")}: {Math.round(prefixAvg * 100)}%
+                      </span>
+                    )}
+                  </>
+                );
+              })()}
+              {observedUsage && observedUsage.totalTokens > 0 ? (
+                <span className="inline-flex items-center gap-1">
+                  <Database className="h-3 w-3 text-[var(--accent-primary)]" />
+                  {t("inspector.observed")}: {formatCompactNumber(observedUsage.totalTokens)}
+                </span>
+              ) : null}
+            </div>
           </div>
         </section>
 

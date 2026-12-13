@@ -4,6 +4,8 @@ import type {
   SessionMetaOverride
 } from "@shared/protocol";
 import { createTranslator, type Locale, type TranslatorFn } from "./i18n";
+import { redactSessionPreview } from "@shared/session-naming";
+import { filterSessionsByMode, type SessionMode } from "./session-order";
 import { isSwarmWorkerSession } from "./swarm-sessions";
 
 /** 侧边栏项目折叠状态持久化存储键 */
@@ -257,9 +259,9 @@ function sessionMatchesQuery(
 ): boolean {
   const meta = sessionMeta?.[session.id];
   const candidates = [
-    meta?.customName,
-    session.name,
-    session.firstMessage,
+    redactSessionPreview(meta?.customName),
+    redactSessionPreview(session.name),
+    redactSessionPreview(session.firstMessage),
     session.branch,
     session.id,
     extractBasename(session.cwd || "")
@@ -271,7 +273,38 @@ function sessionMatchesQuery(
 
 function isScratchSessionPath(rawPath: string): boolean {
   const norm = normalizeProjectPathKey(rawPath);
-  return !norm || norm.includes("/.equaxis/scratch-sessions");
+  return /\/\.equaxis\/scratch-sessions(?:\/|$)/.test(norm);
+}
+
+/**
+ * The code sidebar is a project list, not the global session index. Filter
+ * before pinning, search and quick-switch so hidden history cannot reappear
+ * under a different grouping or a registered parent of the removed project.
+ */
+export function listSidebarSessions(
+  sessions: readonly DesktopSessionInfo[],
+  meta: Record<string, SessionMetaOverride>,
+  mode: SessionMode,
+  registeredProjects: readonly RegisteredProjectItem[]
+) {
+  const candidates = filterSessionsByMode(sessions, meta, mode);
+  if (mode === "chat") return candidates;
+  const isVisible = createSidebarWorkspaceFilter(registeredProjects);
+  return candidates.filter(session => isVisible(session.cwd));
+}
+
+export function createSidebarWorkspaceFilter(registeredProjects: readonly RegisteredProjectItem[] = []) {
+  const roots = new Set(registeredProjects
+    .filter(project => project.exists && !isInternalWorktreePath(project.path) &&
+      !isInternalCompanionWorkspacePath(project.path))
+    .map(project => normalizeProjectPathKey(project.path)).filter(Boolean));
+  const keys = [...roots].sort((a, b) => b.length - a.length);
+  return (cwd: string) => {
+    const key = normalizeProjectPathKey(cwd);
+    if (roots.has(key) || isScratchSessionPath(key)) return true;
+    const parent = findLongestPrefixProjectKey(key, keys);
+    return Boolean(parent && isInternalProjectSubPath(parent, key));
+  };
 }
 
 function stripWorktreeRawSuffix(rawPath: string): string {
@@ -661,36 +694,13 @@ export function buildSidebarProjectGroups(
     });
   }
 
-  // 2. 若当前活跃目录未在注册表中且不属于已注册项目的内部隔离目录，自动补入一组
+  // 2. 切换到历史会话不会把移除的目录重新加为项目。内部工作树标记所属项目。
   if (activeNormKey && !groupByNormPath.has(activeNormKey)) {
-    const sortedKeysDesc = Array.from(groupByNormPath.keys()).sort(
-      (a, b) => b.length - a.length
-    );
-    const parentWorktreeKey = findLongestPrefixProjectKey(activeNormKey, sortedKeysDesc);
-    if (parentWorktreeKey && isInternalProjectSubPath(parentWorktreeKey, activeNormKey)) {
-      const parentGroup = groupByNormPath.get(parentWorktreeKey);
-      if (parentGroup) {
-        parentGroup.isActiveProject = true;
-      }
-    } else if (
-      !isInternalWorktreePath(activeNormKey) &&
-      !isInternalCompanionWorkspacePath(activeNormKey)
-    ) {
-      groupByNormPath.set(activeNormKey, {
-        key: activeNormKey,
-        kind: "project",
-        label: extractBasename(activeCwd),
-        path: activeCwd.trim(),
-        exists: true,
-        isActiveProject: true,
-        pinned: false,
-        lastOpenedAt: Date.now(),
-        totalCount: 0,
-        runningCount: 0,
-        items: [],
-        swarmItems: [],
-        swarmRunningCount: 0
-      });
+    const keys = [...groupByNormPath.keys()].sort((a, b) => b.length - a.length);
+    const parent = findLongestPrefixProjectKey(activeNormKey, keys);
+    if (parent && isInternalProjectSubPath(parent, activeNormKey)) {
+      const group = groupByNormPath.get(parent);
+      if (group) group.isActiveProject = true;
     }
   }
 
@@ -759,7 +769,8 @@ export function buildSidebarProjectGroups(
     visibleProjectGroups.push({
       key: "__unassigned__",
       kind: "unassigned",
-      label: t("sx.sidebar.otherScratch"),
+      label: t(finalUnassignedItems.every(s => isScratchSessionPath(s.cwd)) &&
+        finalUnassignedSwarm.every(s => isScratchSessionPath(s.cwd)) ? "sx.sidebar.scratchOnly" : "sx.sidebar.otherScratch"),
       path: "",
       exists: false,
       isActiveProject: false,

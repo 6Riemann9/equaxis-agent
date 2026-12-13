@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
-import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -27,6 +26,14 @@ import {
   type HubDaemonClientOptions, type HubDaemonStatus, type HubEnsureSessionParams,
   type HubEnsureSessionResult, type HubEventsPage, type HubSessionApprovalItem, type HubSessionSummary
 } from "./hub-daemon-types.js";
+import {
+  assertLoopbackHost,
+  formatHostForHeader,
+  isPidAlive,
+  readFirstExistingText,
+  readHubLogTailSafe,
+  readJsonSafe
+} from "./hub-daemon-fs-utils.js";
 import { resolveRepoRoot } from "./paths.js";
 
 export { AdaptivePollBackoff, DEFAULT_HUB_PORT, EventCursorRingBuffer, HubDaemonClientError };
@@ -52,111 +59,6 @@ export function resolveEnsureSessionTimeoutMs(
   const envFloorMs =
     Number.isFinite(rawReadyMs) && rawReadyMs > 0 ? Math.floor(rawReadyMs) + 15_000 : 0;
   return Math.max(baseTimeoutMs, DEFAULT_ENSURE_SESSION_TIMEOUT_MS, envFloorMs);
-}
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
-const MAX_VALID_PID = 2_147_483_647;
-
-function normalizeHostname(raw: string): string {
-  const trimmed = raw.trim();
-  const unbracketed =
-    trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
-  return unbracketed.toLowerCase().replace(/\.$/, "");
-}
-
-function assertLoopbackHost(rawHost: string): string {
-  const normalized = normalizeHostname(rawHost);
-  if (normalized === "0.0.0.0" || normalized === "::") {
-    return "127.0.0.1";
-  }
-  if (!LOOPBACK_HOSTS.has(normalized)) {
-    throw new HubDaemonClientError(
-      `Refusing non-loopback Hub daemon host "${rawHost}"`,
-      "EFORBIDDENHOST"
-    );
-  }
-  return normalized;
-}
-
-function formatHostForHeader(host: string): string {
-  const norm = normalizeHostname(host);
-  return norm === "::1" || norm.includes(":") ? `[${norm}]` : norm;
-}
-
-function isPidAlive(pid: unknown): boolean {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid > MAX_VALID_PID) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as { code?: string })?.code === "EPERM";
-  }
-}
-
-function readJsonSafe(filePath: string): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function readFirstExistingText(candidates: string[]): string | null {
-  for (const filePath of candidates) {
-    try {
-      if (!fs.existsSync(filePath)) continue;
-      const value = fs.readFileSync(filePath, "utf8").trim();
-      if (value) return value;
-    } catch {
-      // catch-ok: 忽略单个状态文件瞬态读取异常，继续尝试其余候选路径
-    }
-  }
-  return null;
-}
-
-/**
- * 安全读取 `hub.log` 末尾最多 `maxLines` 行，为启动失败提供诊断上下文。
- */
-function readHubLogTailSafe(logPath: string, maxLines: number = 20): string {
-  if (!logPath) return "";
-  const lineLimit = Number.isInteger(maxLines) && maxLines > 0 ? maxLines : 20;
-  const maxTailBytes = 64 * 1024;
-  let fd: number | null = null;
-  try {
-    const stat = fs.statSync(logPath);
-    if (!stat.isFile() || stat.size <= 0) return "";
-    const readLen = Math.min(stat.size, maxTailBytes);
-    const start = Math.max(0, stat.size - readLen);
-    const buf = Buffer.allocUnsafe(readLen);
-    fd = fs.openSync(logPath, "r");
-    const bytesRead = fs.readSync(fd, buf, 0, readLen, start);
-    let chunk = buf.subarray(0, bytesRead);
-    if (start > 0) {
-      const firstNl = chunk.indexOf(0x0a);
-      if (firstNl !== -1 && firstNl + 1 < chunk.length) {
-        chunk = chunk.subarray(firstNl + 1);
-      }
-    }
-    const lines = chunk.toString("utf8").split(/\r?\n/);
-    while (lines.length > 0 && lines[lines.length - 1] === "") {
-      lines.pop();
-    }
-    return lines.slice(-lineLimit).join("\n");
-  } catch {
-    return "";
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // catch-ok: 清理 hub.log 只读句柄尽力而为
-      }
-    }
-  }
 }
 
 interface HubConnectionEndpoint {
@@ -342,6 +244,10 @@ export class HubDaemonClient {
           res.on("data", (chunk) => {
             chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
           });
+          res.on("error", reject);
+          res.on("close", () => {
+            if (!res.complete) reject(new HubDaemonClientError("Hub daemon response closed prematurely", "ECONNCLOSED"));
+          });
           res.on("end", () => {
             const text = Buffer.concat(chunks).toString("utf8");
             let json: T | null = null;
@@ -350,11 +256,7 @@ export class HubDaemonClient {
             } catch {
               json = null;
             }
-            resolve({
-              status: res.statusCode ?? 0,
-              json,
-              text
-            });
+            resolve({ status: res.statusCode ?? 0, json, text });
           });
         }
       );
@@ -454,23 +356,34 @@ export class HubDaemonClient {
           const stderrDecoder = new StringDecoder("utf8");
           let stdout = "";
           let stderr = "";
+          let settled = false;
           const decodeChunk = (decoder: StringDecoder, chunk: unknown): string => {
-            if (chunk === null || chunk === undefined) return "";
+            if (chunk == null) return "";
             if (typeof chunk === "string") return chunk;
             if (Buffer.isBuffer(chunk)) return decoder.write(chunk);
-            if (ArrayBuffer.isView(chunk)) {
-              return decoder.write(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-            }
-            return decoder.write(Buffer.from(String(chunk)));
+            return ArrayBuffer.isView(chunk)
+              ? decoder.write(Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength))
+              : decoder.write(Buffer.from(String(chunk)));
           };
-          child.stdout?.on("data", (chunk) => {
-            stdout += decodeChunk(stdoutDecoder, chunk);
+          const startTimer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try { child.kill("SIGKILL"); } catch { /* catch-ok: 子进程可能已提前退出 */ }
+            reject(new HubDaemonClientError("Hub daemon start timed out after 20000ms", "ESTARTTIMEOUT"));
+          }, 20_000);
+          startTimer.unref?.();
+          child.stdout?.on("data", (chunk) => { stdout += decodeChunk(stdoutDecoder, chunk); });
+          child.stderr?.on("data", (chunk) => { stderr += decodeChunk(stderrDecoder, chunk); });
+          child.once("error", (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(startTimer);
+            reject(err);
           });
-          child.stderr?.on("data", (chunk) => {
-            stderr += decodeChunk(stderrDecoder, chunk);
-          });
-          child.once("error", reject);
           child.once("exit", (code) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(startTimer);
             stdout += stdoutDecoder.end();
             stderr += stderrDecoder.end();
             resolve({ code, stdout, stderr });
@@ -570,7 +483,7 @@ export class HubDaemonClient {
     timeoutMs?: number
   ): Promise<T> {
     const endpoint = await this.ensureEndpoint();
-    const res = await this.httpRequestJson<T & { ok?: boolean; error?: string }>({
+    const res = await this.httpRequestJson<T & { ok?: boolean; error?: string; code?: string }>({
       host: endpoint.host,
       port: endpoint.port,
       method,
@@ -581,9 +494,10 @@ export class HubDaemonClient {
     });
 
     if (res.status < 200 || res.status >= 300 || !res.json?.ok) {
+      const serverCode = typeof res.json?.code === "string" && res.json.code.trim() ? res.json.code.trim() : "ECONTROLFAILED";
       throw new HubDaemonClientError(
         res.json?.error || `Hub daemon request failed (${method} ${reqPath}, HTTP ${res.status})`,
-        "ECONTROLFAILED",
+        serverCode,
         res.status
       );
     }
@@ -722,7 +636,7 @@ export class HubDaemonClient {
       ok?: boolean;
       data?: { provider?: string; id?: string };
       model?: { provider?: string; modelId?: string };
-    }>("POST", "/sessions/model", { sessionId, provider, modelId });
+    }>("POST", "/sessions/model", { sessionId, provider, modelId }, Math.max(this.requestTimeoutMs, 20_000));
     return {
       provider: res?.data?.provider ?? res?.model?.provider ?? provider,
       id: res?.data?.id ?? res?.model?.modelId ?? modelId
@@ -733,7 +647,8 @@ export class HubDaemonClient {
     const res = await this.requestAuthenticated<{ ok?: boolean; thinkingLevel?: string }>(
       "POST",
       "/sessions/thinking",
-      { sessionId, level }
+      { sessionId, level },
+      Math.max(this.requestTimeoutMs, 20_000)
     );
     return typeof res?.thinkingLevel === "string" && res.thinkingLevel.trim()
       ? res.thinkingLevel.trim()
@@ -741,10 +656,12 @@ export class HubDaemonClient {
   }
 
   async compactSession(sessionId: string, customInstructions?: string): Promise<unknown> {
-    const res = await this.requestAuthenticated<{ data?: unknown }>("POST", "/sessions/compact", {
-      sessionId,
-      ...(customInstructions ? { customInstructions } : {})
-    });
+    const res = await this.requestAuthenticated<{ data?: unknown }>(
+      "POST",
+      "/sessions/compact",
+      { sessionId, ...(customInstructions ? { customInstructions } : {}) },
+      Math.max(this.requestTimeoutMs, 180_000)
+    );
     return res?.data;
   }
 
@@ -844,8 +761,8 @@ const STREAM_EVENT_TYPE_MAP: Record<AgentStreamEvent["type"], true> = {
   status: true, message_start: true, text_delta: true, thinking_delta: true,
   tool_start: true, tool_update: true, tool_end: true, message_end: true,
   error: true, agent_end: true, thinking_level_changed: true, system_notice: true,
-  approval_requested: true, approval_resolved: true,
-  todo_updated: true, swarm_updated: true, swarm_board_message: true
+  approval_requested: true, approval_resolved: true, verification: true,
+  todo_updated: true, swarm_updated: true, swarm_board_message: true, notification_dispatch: true
 };
 const STREAM_EVENT_TYPES = new Set<string>(Object.keys(STREAM_EVENT_TYPE_MAP));
 
@@ -865,6 +782,7 @@ export class HubDaemonBackend implements AgentBackend {
   private readonly onGapDetected?: HubDaemonBackendOptions["onGapDetected"];
   private readonly pollBackoff: AdaptivePollBackoff;
   private lastPollEventCount = 0;
+  private consecutivePollFailures = 0;
   private nextPollDueAtMs = 0;
 
   private sessionId = "";
@@ -973,10 +891,36 @@ export class HubDaemonBackend implements AgentBackend {
 
   private async pollAndReschedule(): Promise<void> {
     if (!this.alive || this.detached || this.stopping) return;
-    const hasMore = await this.pollOnce().catch(() => false);
+    let hasMore = false;
+    let pollFailed = false;
+    try {
+      hasMore = await this.pollOnce();
+      this.consecutivePollFailures = 0;
+    } catch (err) {
+      pollFailed = true;
+      this.consecutivePollFailures += 1;
+      this.markDeadIfSessionGone(err);
+      if (this.alive && !this.detached && !this.stopping && this.consecutivePollFailures >= 6) {
+        const probeOk = await this.syncSnapshotFallback()
+          .then(() => true)
+          .catch(() => false);
+        if (!probeOk && this.alive && !this.detached && !this.stopping) {
+          this.emit({
+            sessionId: this.sessionId,
+            type: "system_notice",
+            level: "warn",
+            message: `Hub daemon event polling failed ${this.consecutivePollFailures} times consecutively; session marked disconnected.`
+          });
+          this.markSessionDead(1, null);
+          return;
+        }
+        if (probeOk) this.consecutivePollFailures = 0;
+      }
+    }
     if (this.alive && !this.detached && !this.stopping) {
       const active =
-        hasMore || this.isRunning || this.lastPollEventCount > 0 || this.pendingApprovals.size > 0;
+        !pollFailed &&
+        (hasMore || this.isRunning || this.lastPollEventCount > 0 || this.pendingApprovals.size > 0);
       const nextDelay = hasMore ? 0 : this.pollBackoff.onPollResult({ active });
       this.scheduleNextPoll(nextDelay);
     }
@@ -1001,6 +945,7 @@ export class HubDaemonBackend implements AgentBackend {
       nextIds.add(aid);
       const normalized: ApprovalItem = {
         id: aid,
+        ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
         toolName: item.toolName,
         summary: item.summary,
         risk: item.risk,
@@ -1059,19 +1004,38 @@ export class HubDaemonBackend implements AgentBackend {
       });
     }
 
-    if (summary.status === "stopped" || summary.status === "exited") {
-      this.alive = false;
-      this.clearPollTimer();
-      this.emitExit({
-        code: summary.status === "stopped" ? 0 : 1,
-        signal: null
-      });
+    if (summary.status === "stopped" || summary.status === "exited" || summary.status === "error") {
+      this.markSessionDead(summary.status === "stopped" ? 0 : 1);
+    }
+  }
+
+  private markSessionDead(code: number | null = 1, signal: NodeJS.Signals | null = null): void {
+    if (!this.alive) return;
+    this.alive = false;
+    this.isRunning = false;
+    this.clearPollTimer();
+    this.emitExit({ code, signal });
+  }
+
+  private markDeadIfSessionGone(err: unknown): void {
+    if (!(err instanceof HubDaemonClientError)) return;
+    if (
+      err.code === "ESESSIONDEAD" ||
+      err.code === "ESESSIONNOTFOUND" ||
+      (err.status === 409 && /not alive/i.test(err.message)) ||
+      (err.status === 404 && /Managed session not found/i.test(err.message))
+    ) {
+      this.markSessionDead(1, null);
     }
   }
 
   private async syncSnapshotFallback(): Promise<void> {
     const sessions = await this.client.listSessions({ sessionId: this.sessionId });
     const match = sessions.find((s) => s.sessionId === this.sessionId);
+    if (!match) {
+      if (this.alive && !this.stopping) this.markSessionDead(1, null);
+      return;
+    }
     this.applySessionSnapshot(match);
   }
 
@@ -1090,7 +1054,9 @@ export class HubDaemonBackend implements AgentBackend {
         limit: 200
       });
 
-      if (page.gap) {
+      const cursorRewound = page.latestCursor < this.lastCursor;
+      if (page.gap || cursorRewound) {
+        if (cursorRewound) this.lastCursor = 0;
         this.onGapDetected?.({
           sessionId: this.sessionId,
           sinceCursor: this.lastCursor,
@@ -1098,6 +1064,7 @@ export class HubDaemonBackend implements AgentBackend {
           latestCursor: page.latestCursor
         });
         await this.syncSnapshotFallback().catch(() => {});
+        if (!this.alive) return;
         this.emit({
           sessionId: this.sessionId,
           type: "system_notice",
@@ -1110,7 +1077,14 @@ export class HubDaemonBackend implements AgentBackend {
         if (typeof rawEv.cursor === "number" && rawEv.cursor > this.lastCursor) {
           this.lastCursor = rawEv.cursor;
         }
-        const ev = rawEv as unknown as AgentStreamEvent;
+        const ev = rawEv as unknown as AgentStreamEvent & { status?: string; code?: number | null; signal?: string | null };
+        if ((ev as { type: string }).type === "session_exit") {
+          this.markSessionDead(
+            typeof ev.code === "number" ? ev.code : 1,
+            typeof ev.signal === "string" ? (ev.signal as NodeJS.Signals) : null
+          );
+          break;
+        }
         if (ev.type === "status") {
           this.isRunning = Boolean(ev.isRunning);
         } else if (
@@ -1203,7 +1177,11 @@ export class HubDaemonBackend implements AgentBackend {
       this.thinkingLevel = ensured.session.thinkingLevel;
     }
     this.applySessionSnapshot(ensured.session);
-    if (!ensured.reused && this.lastCursor === 0) {
+    // A stable session ID can outlive multiple backend processes. Only replay
+    // events from the current process, even when attaching from another window.
+    if (typeof ensured.startCursor === "number" && ensured.startCursor > this.lastCursor) {
+      this.lastCursor = ensured.startCursor;
+    } else if (!ensured.reused && this.lastCursor === 0) {
       const initCursor = ensured.startCursor ?? ensured.latestCursor;
       if (typeof initCursor === "number" && initCursor > 0) this.lastCursor = initCursor;
     }
@@ -1280,6 +1258,7 @@ export class HubDaemonBackend implements AgentBackend {
           streamingBehavior: "steer"
         });
       } else {
+        this.markDeadIfSessionGone(err);
         throw err;
       }
     }
@@ -1302,10 +1281,17 @@ export class HubDaemonBackend implements AgentBackend {
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
+    const prevMode = this.permissionMode;
     this.permissionMode = mode;
     this.wakePoll();
     if (this.sessionId && this.alive) {
-      await this.client.setSessionMode(this.sessionId, mode);
+      try {
+        await this.client.setSessionMode(this.sessionId, mode);
+      } catch (err) {
+        this.permissionMode = prevMode;
+        this.markDeadIfSessionGone(err);
+        throw err;
+      }
     }
   }
 

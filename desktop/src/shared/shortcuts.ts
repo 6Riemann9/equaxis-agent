@@ -183,6 +183,7 @@ const NON_PRINTABLE_KEYS = new Set([
 ]);
 
 function normalizePrimaryKey(rawKey: string): string | null {
+  if (rawKey === " ") return "Space";
   const trimmed = rawKey.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
@@ -399,6 +400,12 @@ export type ShortcutConflictTargetId =
 const BUILTIN_LOCAL_SHORTCUT_COMBOS: ReadonlyArray<{ id: `builtin:${string}`; combo: string }> = [
   { id: "builtin:saveFile", combo: "Mod+S" },
   { id: "builtin:attachFile", combo: "Mod+U" },
+  { id: "builtin:zoomIn", combo: "Mod+=" },
+  { id: "builtin:zoomIn", combo: "Mod+Shift+=" },
+  { id: "builtin:zoomOut", combo: "Mod+-" },
+  { id: "builtin:zoomOut", combo: "Mod+Shift+-" },
+  { id: "builtin:zoomReset", combo: "Mod+0" },
+  { id: "builtin:newline", combo: "Shift+Enter" },
   ...Array.from({ length: 9 }, (_, i) => ({
     id: "builtin:quickSwitch" as const,
     combo: `Mod+Alt+${i + 1}`
@@ -439,6 +446,15 @@ export function findAllShortcutConflicts(
     }
   }
   return conflicts;
+}
+
+/** Resolve all peers, including built-ins with several bindings, without listing the target itself. */
+export function shortcutConflictPeers(
+  conflicts: ReturnType<typeof findAllShortcutConflicts>,
+  target: ShortcutConflictTargetId
+): ShortcutConflictTargetId[] {
+  const peers = Object.values(conflicts).filter((ids) => ids.includes(target)).flat();
+  return [...new Set(peers.filter((id) => id !== target))];
 }
 
 /**
@@ -485,6 +501,7 @@ export interface ShortcutCatalogItem {
   keywords: string;
   customizable: boolean;
   actionId?: WorkbenchShortcutActionId;
+  conflictId?: ShortcutConflictTargetId;
   settingsTab?: "shortcuts" | "system";
 }
 
@@ -529,6 +546,7 @@ export function buildShortcutCatalog(
       keywords,
       customizable: true,
       actionId: meta.id,
+      conflictId: meta.id,
       settingsTab: "shortcuts"
     };
   };
@@ -555,19 +573,21 @@ export function buildShortcutCatalog(
         makeActionItem(byId.get("openSettings")!, "workbench", "settings preferences 设置 偏好"),
         {
           id: "quick-entry",
+          conflictId: "__quickEntry__",
           group: "workbench",
-          comboDisplay: quickEntryShortcut.trim(),
+          comboDisplay: formatShortcutForDisplay(quickEntryShortcut, platformOverride) || quickEntryShortcut.trim(),
           rawCombo: quickEntryShortcut.trim(),
-          labelZh: "Quick Entry 系统级全局唤起",
-          labelEn: "Quick Entry Global Trigger",
-          descZh: "在桌面端后台时快速唤起或聚焦主工作台窗口",
-          descEn: "Summon or focus Equaxis Desktop globally",
-          keywords: "quick entry global system tray 唤起 全局",
+          labelZh: "唤起并输入",
+          labelEn: "Quick Entry",
+          descZh: "唤起主窗口并聚焦当前会话的输入框",
+          descEn: "Bring Equaxis forward and focus the current conversation’s input",
+          keywords: "quick entry global system tray 唤起 全局 输入",
           customizable: true,
           settingsTab: "shortcuts"
         },
         {
           id: "zoom-in",
+          conflictId: "builtin:zoomIn",
           group: "workbench",
           comboDisplay: (formatShortcutForDisplay("Mod+=", platformOverride) || "Ctrl+=").replace(/=$/, "+"),
           rawCombo: "Mod+=",
@@ -580,6 +600,7 @@ export function buildShortcutCatalog(
         },
         {
           id: "zoom-out",
+          conflictId: "builtin:zoomOut",
           group: "workbench",
           comboDisplay: formatShortcutForDisplay("Mod+-", platformOverride) || "Ctrl+-",
           rawCombo: "Mod+-",
@@ -592,6 +613,7 @@ export function buildShortcutCatalog(
         },
         {
           id: "zoom-reset",
+          conflictId: "builtin:zoomReset",
           group: "workbench",
           comboDisplay: formatShortcutForDisplay("Mod+0", platformOverride) || "Ctrl+0",
           rawCombo: "Mod+0",
@@ -611,6 +633,7 @@ export function buildShortcutCatalog(
       items: [
         {
           id: "session-quick-switch",
+          conflictId: "builtin:quickSwitch",
           group: "sessions",
           comboDisplay: slotCombo,
           rawCombo: "Mod+Alt+1..9",
@@ -656,6 +679,7 @@ export function buildShortcutCatalog(
         },
         {
           id: "editor-save-file",
+          conflictId: "builtin:saveFile",
           group: "workspace",
           comboDisplay: formatShortcutForDisplay("Mod+S", platformOverride),
           rawCombo: "Mod+S",
@@ -668,6 +692,7 @@ export function buildShortcutCatalog(
         },
         {
           id: "composer-attach",
+          conflictId: "builtin:attachFile",
           group: "workspace",
           comboDisplay: formatShortcutForDisplay("Mod+U", platformOverride),
           rawCombo: "Mod+U",
@@ -704,6 +729,7 @@ export function buildShortcutCatalog(
         },
         {
           id: "composer-submit",
+          conflictId: "builtin:newline",
           group: "workspace",
           comboDisplay: "Enter / Shift+Enter",
           rawCombo: "Enter",
