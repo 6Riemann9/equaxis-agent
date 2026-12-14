@@ -1,4 +1,18 @@
 import { DurableObject } from "cloudflare:workers";
+import {
+  PA_RELAY_CAPABILITIES,
+  approveCloudPairTicket,
+  authorizeCloudCredential,
+  claimCloudPairTicket,
+  createCloudPairTicket,
+  getCloudNodeApprovalSecret,
+  initPairingTables,
+  listCloudDevices,
+  listCloudPendingPairs,
+  readAndConsumeCloudPairStatus,
+  rejectCloudPairTicket,
+  revokeCloudDevice
+} from "./pairing";
 import { buildPaManifestJson, buildPaPwaHtml } from "./pwa";
 
 export interface Env {
@@ -12,6 +26,8 @@ type StoredNodeRow = {
   platform: string;
   projects_json: string;
   snapshot_json: string;
+  capabilities_json?: string;
+  device_id?: string;
   connected_at: string;
   last_seen_at: string;
 };
@@ -21,29 +37,13 @@ type StoredOfflineRow = {
   node_id: string;
   action: string;
   payload_json: string;
+  status?: string;
+  request_client_id?: string;
   queued_at: string;
 };
 
 const APPROVAL_TTL_MS = 10 * 60_000;
 const SAFE_NODE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
-
-/** 对令牌先做 SHA-256 摘要再执行恒定时间比对，避免长度与内容时序侧信道 */
-async function timingSafeEqualToken(a: string, b: string): Promise<boolean> {
-  if (!a || !b) return false;
-  const enc = new TextEncoder();
-  const [hashA, hashB] = await Promise.all([
-    crypto.subtle.digest("SHA-256", enc.encode(a)),
-    crypto.subtle.digest("SHA-256", enc.encode(b))
-  ]);
-  const bytesA = new Uint8Array(hashA);
-  const bytesB = new Uint8Array(hashB);
-  if (bytesA.length !== bytesB.length) return false;
-  let diff = 0;
-  for (let i = 0; i < bytesA.length; i += 1) {
-    diff |= bytesA[i] ^ bytesB[i];
-  }
-  return diff === 0;
-}
 
 /** 使用 Web Crypto API 为高危审批动作生成防伪造 HMAC-SHA256 签名（支持可选 responseValue） */
 async function signApprovalWebCrypto(
@@ -78,6 +78,33 @@ async function signApprovalWebCrypto(
   return [...new Uint8Array(sigBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function extractRequestToken(url: URL, headers: Headers): string {
+  const qTok = url.searchParams.get("token")?.trim();
+  if (qTok) return qTok;
+  const auth = headers.get("Authorization")?.trim() ?? "";
+  const m = /^Bearer\s+(.+)$/i.exec(auth);
+  if (m?.[1]) return m[1].trim();
+  const xTok = headers.get("X-Equaxis-Token")?.trim();
+  return xTok || "";
+}
+
+function jsonNoStore(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store"
+    }
+  });
+}
+
+async function readJsonRequest(request: Request): Promise<Record<string, unknown>> {
+  const text = await request.text();
+  if (!text.trim()) return {};
+  const parsed = JSON.parse(text);
+  return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+}
+
 /**
  * 锁定在亚太区 (locationHint: "apac") 的多机舰队状态协调 Durable Object。
  * 采用 SQLite 持久化影子状态 + WebSocket Hibernation API 实现空闲 0 计算费用保活。
@@ -93,6 +120,8 @@ export class FleetRelayDO extends DurableObject<Env> {
           platform TEXT NOT NULL,
           projects_json TEXT NOT NULL DEFAULT '[]',
           snapshot_json TEXT NOT NULL DEFAULT '{}',
+          capabilities_json TEXT NOT NULL DEFAULT '[]',
+          device_id TEXT,
           connected_at TEXT NOT NULL,
           last_seen_at TEXT NOT NULL
         );
@@ -101,15 +130,34 @@ export class FleetRelayDO extends DurableObject<Env> {
           node_id TEXT NOT NULL,
           action TEXT NOT NULL,
           payload_json TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'queued',
+          request_client_id TEXT NOT NULL DEFAULT '',
           queued_at TEXT NOT NULL
         );
       `);
+      for (const alterSql of [
+        "ALTER TABLE nodes ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE nodes ADD COLUMN device_id TEXT",
+        "ALTER TABLE offline_queue ADD COLUMN status TEXT NOT NULL DEFAULT 'queued'",
+        "ALTER TABLE offline_queue ADD COLUMN request_client_id TEXT NOT NULL DEFAULT ''"
+      ]) {
+        try {
+          this.ctx.storage.sql.exec(alterSql);
+        } catch {
+          // catch-ok: 旧版 Durable Object 表补列幂等升级，列已存在时忽略
+        }
+      }
+      initPairingTables(this.ctx.storage.sql);
     });
   }
 
   private isNodeOnline(nodeId: string): boolean {
     return this.ctx.getWebSockets(`node:${nodeId}`).length > 0;
   }
+
+  private isDeviceOnline = (deviceId: string): boolean => {
+    return this.ctx.getWebSockets(`device:${deviceId}`).length > 0;
+  };
 
   private buildFleetState() {
     const nodeRows = this.ctx.storage.sql.exec<StoredNodeRow>("SELECT * FROM nodes").toArray();
@@ -120,6 +168,7 @@ export class FleetRelayDO extends DurableObject<Env> {
     const nodes = nodeRows.map((row) => {
       let projects: unknown[] = [];
       let snapshot: Record<string, unknown> = {};
+      let capabilities: string[] = [];
       try {
         projects = JSON.parse(row.projects_json);
       } catch {
@@ -130,11 +179,19 @@ export class FleetRelayDO extends DurableObject<Env> {
       } catch {
         // catch-ok: SQLite 中历史损坏快照回退为空对象
       }
+      try {
+        const parsedCaps = JSON.parse(row.capabilities_json ?? "[]");
+        if (Array.isArray(parsedCaps)) capabilities = parsedCaps.map(String);
+      } catch {
+        // catch-ok: 损坏能力字段回退为空列表
+      }
       return {
         nodeId: row.node_id,
         name: row.name,
         platform: row.platform,
         online: this.isNodeOnline(row.node_id),
+        capabilities,
+        deviceId: row.device_id || row.node_id,
         connectedAt: row.connected_at,
         lastSeenAt: row.last_seen_at,
         projects,
@@ -158,11 +215,19 @@ export class FleetRelayDO extends DurableObject<Env> {
         nodeId: q.node_id,
         action: q.action,
         payload,
+        status: q.status === "delivering" ? "delivering" : "queued",
         queuedAt: q.queued_at
       };
     });
 
-    return { type: "fleet_state", nodes, offlineQueue };
+    return {
+      type: "fleet_state",
+      relayCapabilities: [...PA_RELAY_CAPABILITIES],
+      pendingPairs: listCloudPendingPairs(this.ctx.storage.sql),
+      devices: listCloudDevices(this.ctx.storage.sql, this.isDeviceOnline),
+      nodes,
+      offlineQueue
+    };
   }
 
   private broadcastClients(frame: unknown) {
@@ -172,6 +237,17 @@ export class FleetRelayDO extends DurableObject<Env> {
         ws.send(raw);
       } catch {
         // catch-ok: 客户端已休眠断线时交由 webSocketClose 回收
+      }
+    }
+  }
+
+  private broadcastNodes(frame: unknown) {
+    const raw = JSON.stringify(frame);
+    for (const ws of this.ctx.getWebSockets("role:node")) {
+      try {
+        ws.send(raw);
+      } catch {
+        // catch-ok: 节点已休眠断线时交由 webSocketClose 回收
       }
     }
   }
@@ -193,6 +269,23 @@ export class FleetRelayDO extends DurableObject<Env> {
     return sent;
   }
 
+  private sendToDevice(deviceId: string, frame: unknown): boolean {
+    if (!deviceId) return false;
+    const sockets = this.ctx.getWebSockets(`device:${deviceId}`);
+    if (sockets.length === 0) return false;
+    const raw = JSON.stringify(frame);
+    let sent = false;
+    for (const ws of sockets) {
+      try {
+        ws.send(raw);
+        sent = true;
+      } catch {
+        // catch-ok: 目标设备连接已关闭时交由后续清理
+      }
+    }
+    return sent;
+  }
+
   private sendToNode(nodeId: string, frame: unknown): boolean {
     const sockets = this.ctx.getWebSockets(`node:${nodeId}`);
     if (sockets.length === 0) return false;
@@ -209,24 +302,273 @@ export class FleetRelayDO extends DurableObject<Env> {
     return sent;
   }
 
+  private closeRevokedSockets(deviceId: string) {
+    for (const ws of [...this.ctx.getWebSockets(`device:${deviceId}`), ...this.ctx.getWebSockets(`node:${deviceId}`)]) {
+      try {
+        ws.close(1008, "Device revoked");
+      } catch {
+        // catch-ok: 已关闭连接忽略
+      }
+    }
+  }
+
+  private settleOfflineByAck(cmdId: string): void {
+    if (!cmdId) return;
+    const existing = this.ctx.storage.sql
+      .exec<{ id: string }>("SELECT id FROM offline_queue WHERE id = ?", cmdId)
+      .toArray();
+    if (existing.length === 0) return;
+    this.ctx.storage.sql.exec("DELETE FROM offline_queue WHERE id = ?", cmdId);
+    this.broadcastClients(this.buildFleetState());
+  }
+
+  private ensureNodePlaceholder(device: {
+    deviceId: string;
+    name: string;
+    platform: string;
+    createdAt: string;
+  }) {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO nodes (node_id, name, platform, device_id, connected_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(node_id) DO NOTHING`,
+      device.deviceId,
+      device.name,
+      device.platform || "unknown",
+      device.deviceId,
+      device.createdAt,
+      device.createdAt
+    );
+  }
+
+  private relayRtcSignal(senderWs: WebSocket, senderDeviceId: string, frame: Record<string, unknown>) {
+    const connGen = String(frame.connGen ?? "");
+    const targetDeviceId = String(frame.targetDeviceId ?? "").trim();
+    const targetNodeId = String(frame.targetNodeId ?? "").trim();
+    const expiresAt = Number(frame.expiresAt ?? 0);
+
+    if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+      senderWs.send(JSON.stringify({ type: "rtc_signal_error", connGen, reason: "expired" }));
+      return;
+    }
+
+    const revoked = new Set(
+      listCloudDevices(this.ctx.storage.sql, this.isDeviceOnline)
+        .filter((d) => d.revokedAt)
+        .map((d) => d.deviceId)
+    );
+    if ((targetDeviceId && revoked.has(targetDeviceId)) || (targetNodeId && revoked.has(targetNodeId))) {
+      senderWs.send(JSON.stringify({ type: "rtc_signal_error", connGen, reason: "target_revoked" }));
+      return;
+    }
+
+    const out = {
+      type: "rtc_signal",
+      connGen,
+      fromDeviceId: senderDeviceId,
+      targetDeviceId: targetDeviceId || targetNodeId,
+      ...(targetNodeId ? { targetNodeId } : {}),
+      signalType: String(frame.signalType ?? ""),
+      payload: frame.payload ?? null,
+      expiresAt
+    };
+
+    let delivered = false;
+    if (targetDeviceId) delivered = this.sendToDevice(targetDeviceId, out);
+    if (!delivered && targetNodeId) delivered = this.sendToNode(targetNodeId, out);
+    if (!delivered) {
+      senderWs.send(JSON.stringify({ type: "rtc_signal_error", connGen, reason: "target_unavailable" }));
+    }
+  }
+
+  private async handleControlFrame(
+    ws: WebSocket,
+    senderDeviceId: string,
+    frame: Record<string, unknown>
+  ): Promise<boolean> {
+    const cmdId = String(frame.cmdId ?? "");
+    const replyCtl = (ok: boolean, data?: unknown, error?: string) => {
+      if (!cmdId) return;
+      ws.send(
+        JSON.stringify({
+          type: "cmd_result",
+          cmdId,
+          action: frame.type,
+          ok,
+          ...(data !== undefined ? { data } : {}),
+          ...(error ? { error } : {})
+        })
+      );
+    };
+
+    if (frame.type === "pair_create") {
+      const ticket = createCloudPairTicket(this.ctx.storage.sql, {
+        ttlMs: frame.ttlMs,
+        createdByDeviceId: senderDeviceId
+      });
+      replyCtl(true, ticket);
+      return true;
+    }
+
+    if (frame.type === "pair_approve") {
+      const res = await approveCloudPairTicket(this.ctx.storage.sql, String(frame.pairId ?? ""));
+      if (res.ok && res.device?.role === "node") {
+        this.ensureNodePlaceholder(res.device);
+      }
+      this.broadcastClients(this.buildFleetState());
+      replyCtl(res.ok, res.ok ? res : undefined, res.error);
+      return true;
+    }
+
+    if (frame.type === "pair_reject") {
+      const res = rejectCloudPairTicket(this.ctx.storage.sql, String(frame.pairId ?? ""));
+      this.broadcastClients(this.buildFleetState());
+      replyCtl(res.ok, res.ok ? res : undefined, res.error);
+      return true;
+    }
+
+    if (frame.type === "device_revoke") {
+      const res = revokeCloudDevice(this.ctx.storage.sql, String(frame.deviceId ?? ""));
+      if (res.ok && res.deviceId) {
+        this.closeRevokedSockets(res.deviceId);
+        this.broadcastClients(this.buildFleetState());
+      }
+      replyCtl(res.ok, res.ok ? res : undefined, res.error);
+      return true;
+    }
+
+    if (frame.type === "list_devices") {
+      replyCtl(true, {
+        devices: listCloudDevices(this.ctx.storage.sql, this.isDeviceOnline),
+        pendingPairs: listCloudPendingPairs(this.ctx.storage.sql)
+      });
+      return true;
+    }
+
+    if (frame.type === "rtc_signal") {
+      this.relayRtcSignal(ws, senderDeviceId, frame);
+      return true;
+    }
+
+    return false;
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const token = this.env.RELAY_TOKEN ?? "";
-    const reqToken = url.searchParams.get("token") ?? "";
+    const masterToken = this.env.RELAY_TOKEN ?? "";
+    const reqToken = extractRequestToken(url, request.headers);
 
     if (url.pathname === "/healthz") {
       const fleet = this.buildFleetState();
-      return Response.json({
+      return jsonNoStore({
         ok: true,
         service: "equaxis-pa-relay",
+        relayCapabilities: [...PA_RELAY_CAPABILITIES],
         nodesOnline: fleet.nodes.filter((n) => n.online).length,
         nodesTotal: fleet.nodes.length,
         offlineQueued: fleet.offlineQueue.length
       });
     }
 
-    if (!token || !(await timingSafeEqualToken(reqToken, token))) {
+    if (url.pathname === "/api/pair/claim" && request.method === "POST") {
+      try {
+        const body = await readJsonRequest(request);
+        const claimed = await claimCloudPairTicket(this.ctx.storage.sql, body);
+        if (!claimed.ok) {
+          return jsonNoStore({ ok: false, error: claimed.error }, claimed.statusCode || 400);
+        }
+        this.broadcastClients(this.buildFleetState());
+        const notice = { type: "pair_pending", request: claimed.request };
+        this.broadcastClients(notice);
+        this.broadcastNodes(notice);
+        return jsonNoStore({
+          ok: true,
+          pairId: claimed.pairId,
+          status: claimed.status,
+          verifyCode: claimed.verifyCode,
+          expiresAt: claimed.expiresAt
+        });
+      } catch (err) {
+        return jsonNoStore({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    if (url.pathname === "/api/pair/status" && request.method === "GET") {
+      const st = readAndConsumeCloudPairStatus(
+        this.ctx.storage.sql,
+        url.searchParams.get("pairId") ?? "",
+        url.searchParams.get("deviceId") ?? ""
+      );
+      return jsonNoStore(st, st.ok ? 200 : st.statusCode || 400);
+    }
+
+    const auth = await authorizeCloudCredential(this.ctx.storage.sql, masterToken, reqToken);
+    if (!auth.ok) {
       return new Response("Unauthorized", { status: 401 });
+    }
+
+    if (url.pathname === "/api/pair/create" && request.method === "POST") {
+      try {
+        const body = await readJsonRequest(request);
+        const ticket = createCloudPairTicket(this.ctx.storage.sql, {
+          ttlMs: body.ttlMs,
+          createdByDeviceId: auth.deviceId ?? (typeof body.createdByDeviceId === "string" ? body.createdByDeviceId : null)
+        });
+        return jsonNoStore({ ok: true, ...ticket });
+      } catch (err) {
+        return jsonNoStore({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    if (url.pathname === "/api/pair/approve" && request.method === "POST") {
+      try {
+        const body = await readJsonRequest(request);
+        const approved = await approveCloudPairTicket(this.ctx.storage.sql, String(body.pairId ?? ""));
+        if (!approved.ok) {
+          return jsonNoStore({ ok: false, error: approved.error }, approved.statusCode || 400);
+        }
+        if (approved.device?.role === "node") {
+          this.ensureNodePlaceholder(approved.device);
+        }
+        this.broadcastClients(this.buildFleetState());
+        return jsonNoStore(approved);
+      } catch (err) {
+        return jsonNoStore({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    if (url.pathname === "/api/pair/reject" && request.method === "POST") {
+      try {
+        const body = await readJsonRequest(request);
+        const rejected = rejectCloudPairTicket(this.ctx.storage.sql, String(body.pairId ?? ""));
+        this.broadcastClients(this.buildFleetState());
+        return jsonNoStore(rejected, rejected.ok ? 200 : rejected.statusCode || 400);
+      } catch (err) {
+        return jsonNoStore({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+      }
+    }
+
+    if (url.pathname === "/api/devices" && request.method === "GET") {
+      return jsonNoStore({
+        ok: true,
+        devices: listCloudDevices(this.ctx.storage.sql, this.isDeviceOnline),
+        pendingPairs: listCloudPendingPairs(this.ctx.storage.sql)
+      });
+    }
+
+    if (url.pathname === "/api/devices/revoke" && request.method === "POST") {
+      try {
+        const body = await readJsonRequest(request);
+        const revoked = revokeCloudDevice(this.ctx.storage.sql, String(body.deviceId ?? ""));
+        if (!revoked.ok || !revoked.deviceId) {
+          return jsonNoStore(revoked, revoked.statusCode || 404);
+        }
+        this.closeRevokedSockets(revoked.deviceId);
+        this.broadcastClients(this.buildFleetState());
+        return jsonNoStore(revoked);
+      } catch (err) {
+        return jsonNoStore({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+      }
     }
 
     if (request.headers.get("Upgrade") !== "websocket") {
@@ -237,6 +579,9 @@ export class FleetRelayDO extends DurableObject<Env> {
       const nodeId = (url.searchParams.get("nodeId") ?? "").trim();
       if (!SAFE_NODE_ID_RE.test(nodeId)) {
         return new Response("Invalid nodeId", { status: 400 });
+      }
+      if (auth.kind === "device" && auth.device?.role === "client") {
+        return new Response("Forbidden", { status: 403 });
       }
 
       const pair = new WebSocketPair();
@@ -250,15 +595,20 @@ export class FleetRelayDO extends DurableObject<Env> {
         }
       }
 
-      this.ctx.acceptWebSocket(server, [`node:${nodeId}`, "role:node"]);
+      const deviceId = auth.deviceId || (url.searchParams.get("deviceId") ?? "").trim() || nodeId;
+      this.ctx.acceptWebSocket(server, [`node:${nodeId}`, "role:node", `device:${deviceId}`]);
       const now = new Date().toISOString();
       this.ctx.storage.sql.exec(
-        `INSERT INTO nodes (node_id, name, platform, connected_at, last_seen_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(node_id) DO UPDATE SET connected_at = excluded.connected_at, last_seen_at = excluded.last_seen_at`,
+        `INSERT INTO nodes (node_id, name, platform, device_id, connected_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(node_id) DO UPDATE SET
+           device_id = excluded.device_id,
+           connected_at = excluded.connected_at,
+           last_seen_at = excluded.last_seen_at`,
         nodeId,
         nodeId,
         "unknown",
+        deviceId,
         now,
         now
       );
@@ -270,7 +620,8 @@ export class FleetRelayDO extends DurableObject<Env> {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       const clientId = crypto.randomUUID();
-      this.ctx.acceptWebSocket(server, ["client", "role:client", `client:${clientId}`]);
+      const deviceId = auth.deviceId || (url.searchParams.get("deviceId") ?? "").trim() || clientId;
+      this.ctx.acceptWebSocket(server, ["client", "role:client", `client:${clientId}`, `device:${deviceId}`]);
       server.send(JSON.stringify(this.buildFleetState()));
       return new Response(null, { status: 101, webSocket: client });
     }
@@ -294,7 +645,15 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
 
     const tags = this.ctx.getTags(ws);
+    const deviceTag = tags.find((t) => t.startsWith("device:"));
     const nodeTag = tags.find((t) => t.startsWith("node:"));
+    const clientTag = tags.find((t) => t.startsWith("client:"));
+    const senderDeviceId =
+      deviceTag?.slice(7) || nodeTag?.slice(5) || clientTag?.slice(7) || "";
+
+    if (await this.handleControlFrame(ws, senderDeviceId, frame)) {
+      return;
+    }
 
     if (nodeTag) {
       const nodeId = nodeTag.slice(5);
@@ -304,18 +663,29 @@ export class FleetRelayDO extends DurableObject<Env> {
         const name = String(frame.name ?? nodeId).slice(0, 64);
         const platform = String(frame.platform ?? "unknown").slice(0, 32);
         const projectsJson = JSON.stringify(Array.isArray(frame.projects) ? frame.projects.slice(0, 64) : []);
+        const capabilitiesJson = JSON.stringify(
+          Array.isArray(frame.capabilities) ? frame.capabilities.slice(0, 32).map(String) : []
+        );
+        const deviceId =
+          typeof frame.deviceId === "string" && frame.deviceId.trim()
+            ? frame.deviceId.trim()
+            : senderDeviceId || nodeId;
         this.ctx.storage.sql.exec(
-          `INSERT INTO nodes (node_id, name, platform, projects_json, connected_at, last_seen_at)
-           VALUES (?, ?, ?, ?, ?, ?)
+          `INSERT INTO nodes (node_id, name, platform, projects_json, capabilities_json, device_id, connected_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(node_id) DO UPDATE SET
              name = excluded.name,
              platform = excluded.platform,
              projects_json = excluded.projects_json,
+             capabilities_json = excluded.capabilities_json,
+             device_id = excluded.device_id,
              last_seen_at = excluded.last_seen_at`,
           nodeId,
           name,
           platform,
           projectsJson,
+          capabilitiesJson,
+          deviceId,
           now,
           now
         );
@@ -339,28 +709,36 @@ export class FleetRelayDO extends DurableObject<Env> {
         return;
       }
 
-      if (frame.type === "cmd_result") {
+      if (frame.type === "dispatch_ack" || frame.type === "turn_bound") {
+        if (frame.type === "dispatch_ack" && frame.stage === "received") {
+          this.settleOfflineByAck(String(frame.cmdId ?? ""));
+        }
         const out = { ...frame, nodeId };
         const targetClientId =
           typeof frame.requestClientId === "string" && frame.requestClientId.trim()
             ? frame.requestClientId.trim()
             : "";
-        if (targetClientId) {
-          this.sendToClient(targetClientId, out);
-        } else {
-          this.broadcastClients(out);
-        }
+        if (targetClientId) this.sendToClient(targetClientId, out);
+        else this.broadcastClients(out);
+        return;
+      }
+
+      if (frame.type === "cmd_result") {
+        this.settleOfflineByAck(String(frame.cmdId ?? ""));
+        const out = { ...frame, nodeId };
+        const targetClientId =
+          typeof frame.requestClientId === "string" && frame.requestClientId.trim()
+            ? frame.requestClientId.trim()
+            : "";
+        if (targetClientId) this.sendToClient(targetClientId, out);
+        else this.broadcastClients(out);
       }
       return;
     }
 
-    if (!tags.includes("client")) {
-      return;
-    }
-    const clientTag = tags.find((t) => t.startsWith("client:"));
+    if (!tags.includes("client")) return;
     const requestClientId = clientTag ? clientTag.slice(7) : "";
 
-    // 来自手机/Web 客户端指令
     if (frame.type === "client_cmd") {
       const nodeId = String(frame.nodeId ?? "");
       const cmdId = String(frame.cmdId ?? `c_${Date.now().toString(36)}`);
@@ -381,14 +759,25 @@ export class FleetRelayDO extends DurableObject<Env> {
 
       if (action === "dispatch_task" && SAFE_NODE_ID_RE.test(nodeId)) {
         this.ctx.storage.sql.exec(
-          `INSERT OR REPLACE INTO offline_queue (id, node_id, action, payload_json, queued_at) VALUES (?, ?, ?, ?, ?)`,
+          `INSERT OR IGNORE INTO offline_queue (id, node_id, action, payload_json, status, request_client_id, queued_at)
+           VALUES (?, ?, ?, ?, 'queued', ?, ?)`,
           cmdId,
           nodeId,
           action,
           JSON.stringify(payload),
+          requestClientId,
           new Date().toISOString()
         );
         this.broadcastClients(this.buildFleetState());
+        ws.send(
+          JSON.stringify({
+            type: "dispatch_ack",
+            cmdId,
+            nodeId,
+            stage: "queued",
+            timestamp: new Date().toISOString()
+          })
+        );
         ws.send(
           JSON.stringify({
             type: "cmd_result",
@@ -418,8 +807,16 @@ export class FleetRelayDO extends DurableObject<Env> {
     }
 
     if (frame.type === "approve_action") {
-      const secret = this.env.RELAY_TOKEN ?? "";
+      const masterSecret = this.env.RELAY_TOKEN ?? "";
       const nodeId = String(frame.nodeId ?? "");
+      const nodeRow = this.ctx.storage.sql
+        .exec<{ device_id?: string | null }>("SELECT device_id FROM nodes WHERE node_id = ?", nodeId)
+        .toArray()[0];
+      const secret = getCloudNodeApprovalSecret(
+        this.ctx.storage.sql,
+        nodeRow?.device_id || nodeId,
+        masterSecret
+      );
       const sessionId = String(frame.sessionId ?? "");
       const approvalId = String(frame.approvalId ?? "");
       const decision = String(frame.decision ?? "");
@@ -457,7 +854,7 @@ export class FleetRelayDO extends DurableObject<Env> {
             nodeId,
             cmdId,
             action: "resolve_approval",
-            ...(requestClientId ? { requestClientId } : {}),
+            ...(requestClientId ? { requestClientId } : {}) ,
             ok: false,
             error: `Node ${nodeId} is offline`
           })
@@ -479,8 +876,32 @@ export class FleetRelayDO extends DurableObject<Env> {
       } catch {
         // catch-ok: 损坏载荷回退空对象
       }
-      if (this.sendToNode(row.node_id, { type: "cmd_dispatch", cmdId: row.id, action: row.action, payload })) {
-        this.ctx.storage.sql.exec("DELETE FROM offline_queue WHERE id = ?", id);
+      const nodeRow = this.ctx.storage.sql
+        .exec<{ capabilities_json?: string }>("SELECT capabilities_json FROM nodes WHERE node_id = ?", row.node_id)
+        .toArray()[0];
+      let caps: string[] = [];
+      try {
+        const parsedCaps = JSON.parse(nodeRow?.capabilities_json ?? "[]");
+        if (Array.isArray(parsedCaps)) caps = parsedCaps.map(String);
+      } catch {
+        // catch-ok: 忽略损坏能力列表
+      }
+      const supportsAckDelete = caps.includes("dispatch_ack_v1");
+
+      if (
+        this.sendToNode(row.node_id, {
+          type: "cmd_dispatch",
+          cmdId: row.id,
+          action: row.action,
+          payload,
+          ...(requestClientId ? { requestClientId } : row.request_client_id ? { requestClientId: row.request_client_id } : {})
+        })
+      ) {
+        if (supportsAckDelete) {
+          this.ctx.storage.sql.exec("UPDATE offline_queue SET status = 'delivering' WHERE id = ?", id);
+        } else {
+          this.ctx.storage.sql.exec("DELETE FROM offline_queue WHERE id = ?", id);
+        }
         this.broadcastClients(this.buildFleetState());
       }
       return;
@@ -494,14 +915,14 @@ export class FleetRelayDO extends DurableObject<Env> {
 
   async webSocketClose(ws: WebSocket) {
     const tags = this.ctx.getTags(ws);
-    if (tags.some((t) => t.startsWith("node:"))) {
+    if (tags.some((t) => t.startsWith("node:") || t.startsWith("device:"))) {
       this.broadcastClients(this.buildFleetState());
     }
   }
 
   async webSocketError(ws: WebSocket) {
     const tags = this.ctx.getTags(ws);
-    if (tags.some((t) => t.startsWith("node:"))) {
+    if (tags.some((t) => t.startsWith("node:") || t.startsWith("device:"))) {
       this.broadcastClients(this.buildFleetState());
     }
   }

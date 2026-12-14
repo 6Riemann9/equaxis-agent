@@ -72,6 +72,8 @@ export interface PaRelayConfigModule {
 }
 
 export interface PaRelayProtocolModule {
+  PA_NODE_CAPABILITIES?: string[];
+  PA_RELAY_CAPABILITIES?: string[];
   verifyApprovalAction: (
     secret: string,
     payload: {
@@ -89,6 +91,7 @@ export interface PaRelayProtocolModule {
   normalizeNodeSnapshot: (raw?: Record<string, unknown>) => Record<string, unknown>;
   createEventCoalescer: (opts: {
     flushMs?: number;
+    immediateFirstText?: boolean;
     onFlush: (events: Array<Record<string, unknown>>) => void;
   }) => {
     push: (event: Record<string, unknown>) => void;
@@ -96,6 +99,7 @@ export interface PaRelayProtocolModule {
     dispose: () => void;
   };
   safeParseJsonFrame: (raw: unknown) => Record<string, unknown> | null;
+  computeDispatchPayloadHash?: (action: string, payload: unknown) => string;
 }
 
 export interface PaRawNodeConfig {
@@ -103,6 +107,7 @@ export interface PaRawNodeConfig {
   nodeName: string;
   relayUrl: string;
   token: string;
+  deviceId?: string;
   projects: PaNodeProject[];
   updatedAt?: string;
 }
@@ -111,6 +116,7 @@ export interface PaDesktopSettingsFile {
   version: number;
   autoConnectNode: boolean;
   autoConnectClient: boolean;
+  rtcDirectEnabled?: boolean;
   updatedAt?: string;
 }
 

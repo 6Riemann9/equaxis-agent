@@ -1,10 +1,34 @@
 import crypto from "node:crypto";
 
 export const PA_PROTOCOL_VERSION = 2;
-export const DEFAULT_COALESCE_MS = 80;
+export const DEFAULT_COALESCE_MS = 35;
 export const DEFAULT_APPROVAL_TTL_MS = 10 * 60_000;
 export const MAX_PA_FRAME_BYTES = 512 * 1024;
+export const PAIR_TTL_MS = 5 * 60_000;
+export const MAX_PAIR_ATTEMPTS = 5;
 export const SAFE_NODE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+
+/** 节点（桌面端 / CLI Uplink）能力声明列表 */
+export const PA_NODE_CAPABILITIES = [
+  "dispatch_ack_v1",
+  "turn_bound_v1",
+  "stream_seq_v1",
+  "dispatch_dedup_v1",
+  "desktop_prewarm_v1",
+  "pair_v1",
+  "rtc_signal_v1"
+];
+
+/** 中继（Local Relay / Cloudflare Worker Relay）能力声明列表 */
+export const PA_RELAY_CAPABILITIES = [
+  "dispatch_ack_v1",
+  "turn_bound_v1",
+  "offline_ack_delete_v1",
+  "pair_code_v1",
+  "device_token_v1",
+  "device_revoke_v1",
+  "rtc_signal_v1"
+];
 
 /**
  * 为高危审批按钮生成防伪造、带过期时间的确定性 HMAC-SHA256 签名。
@@ -99,6 +123,9 @@ export function normalizeNodeHello(raw = {}) {
           path: p.path.trim()
         }))
     : [];
+  const capabilities = Array.isArray(raw.capabilities)
+    ? [...new Set(raw.capabilities.map((c) => String(c ?? "").trim()).filter(Boolean))].slice(0, 32)
+    : undefined;
   return {
     type: "node_hello",
     protocolVersion: PA_PROTOCOL_VERSION,
@@ -108,6 +135,7 @@ export function normalizeNodeHello(raw = {}) {
     arch: String(raw.arch ?? process.arch),
     hostname: String(raw.hostname ?? ""),
     hubVersion: String(raw.hubVersion ?? "1.5.0"),
+    ...(capabilities && capabilities.length > 0 ? { capabilities } : {}),
     projects,
     connectedAt: new Date().toISOString()
   };
@@ -189,13 +217,25 @@ export function normalizeNodeSnapshot(raw = {}) {
 }
 
 /**
- * 80ms 流式事件批合并器：
- * 将相邻同会话的 text_delta / thinking_delta 合并为单条事件，
- * 既保持手机端 60fps 丝滑流式观感，又将 WebSocket 帧数压低约 90%。
+ * 流式事件批合并器：
+ * - 支持首段非空 text_delta 立即按序 flush（思考片段 thinking_delta 不消耗首段机会）；
+ * - 后续按 flushMs 窗口合并相邻同会话 text_delta / thinking_delta；
+ * - 遇到审批、绑定、确认、结束或错误时立即刷新。
  */
-export function createEventCoalescer({ flushMs = DEFAULT_COALESCE_MS, onFlush }) {
+export function createEventCoalescer({
+  flushMs = DEFAULT_COALESCE_MS,
+  immediateFirstText = false,
+  onFlush
+}) {
   let queue = [];
   let timer = null;
+  const seenTextTurns = new Set();
+
+  const resolveTurnKey = (event) => {
+    const sid = String(event.sessionId || "__node__");
+    const tid = String(event.turnId || event.messageId || "__default__");
+    return `${sid}::${tid}`;
+  };
 
   const flush = () => {
     if (timer) {
@@ -210,10 +250,24 @@ export function createEventCoalescer({ flushMs = DEFAULT_COALESCE_MS, onFlush })
 
   const push = (event) => {
     if (!event || typeof event !== "object") return;
+    const turnKey = resolveTurnKey(event);
+    const isFirstText =
+      immediateFirstText &&
+      event.type === "text_delta" &&
+      typeof event.delta === "string" &&
+      event.delta.length > 0 &&
+      !seenTextTurns.has(turnKey);
+    if (isFirstText) {
+      if (seenTextTurns.size > 500) seenTextTurns.clear();
+      seenTextTurns.add(turnKey);
+    }
+
     const prev = queue[queue.length - 1];
     if (
       prev &&
       prev.sessionId === event.sessionId &&
+      prev.turnId === event.turnId &&
+      prev.messageId === event.messageId &&
       (event.type === "text_delta" || event.type === "thinking_delta") &&
       prev.type === event.type &&
       typeof prev.delta === "string" &&
@@ -221,13 +275,27 @@ export function createEventCoalescer({ flushMs = DEFAULT_COALESCE_MS, onFlush })
     ) {
       prev.delta += event.delta;
       if (event.cursor !== undefined) prev.cursor = event.cursor;
+      if (event.seq !== undefined) prev.seq = event.seq;
     } else {
       queue.push({ ...event });
     }
 
+    if (event.type === "agent_end" || event.type === "error") {
+      seenTextTurns.delete(turnKey);
+      if (event.sessionId) {
+        const prefix = `${String(event.sessionId)}::`;
+        for (const k of [...seenTextTurns]) {
+          if (k.startsWith(prefix)) seenTextTurns.delete(k);
+        }
+      }
+    }
+
     if (
+      isFirstText ||
       event.type === "approval_requested" ||
       event.type === "approval_resolved" ||
+      event.type === "turn_bound" ||
+      event.type === "dispatch_ack" ||
       event.type === "agent_end" ||
       event.type === "error" ||
       queue.length >= 24
@@ -246,6 +314,7 @@ export function createEventCoalescer({ flushMs = DEFAULT_COALESCE_MS, onFlush })
       timer = null;
     }
     queue = [];
+    seenTextTurns.clear();
   };
 
   return { push, flush, dispose };
@@ -266,4 +335,44 @@ export function safeParseJsonFrame(raw) {
 /** 生成 24 字节 URL 安全随机令牌 */
 export function generateRelayToken() {
   return `eqpa_${crypto.randomBytes(24).toString("base64url")}`;
+}
+
+/** 生成绑定单台设备的 24 字节 URL 安全独立凭证 */
+export function generateDeviceToken() {
+  return `eqdv_${crypto.randomBytes(24).toString("base64url")}`;
+}
+
+/** 生成 6 位一次性配对数字码 */
+export function generatePairCode() {
+  return crypto.randomInt(0, 1_000_000).toString().padStart(6, "0");
+}
+
+/** 根据配对编号与设备 ID 生成双方一致的 4 位带外核对码 */
+export function computePairVerifyCode(pairId, deviceId) {
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${String(pairId ?? "")}|${String(deviceId ?? "")}`, "utf8")
+    .digest();
+  const num = digest.readUInt32BE(0) % 10_000;
+  return String(num).padStart(4, "0");
+}
+
+function stableSortJson(value) {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(stableSortJson);
+  const out = {};
+  for (const k of Object.keys(value).sort()) {
+    const v = value[k];
+    if (v !== undefined) out[k] = stableSortJson(v);
+  }
+  return out;
+}
+
+/** 计算派单与控制指令的内容摘要（用于幂等去重校验） */
+export function computeDispatchPayloadHash(action, payload) {
+  const normalized = stableSortJson({
+    action: String(action ?? ""),
+    payload: payload && typeof payload === "object" ? payload : {}
+  });
+  return crypto.createHash("sha256").update(JSON.stringify(normalized), "utf8").digest("hex");
 }

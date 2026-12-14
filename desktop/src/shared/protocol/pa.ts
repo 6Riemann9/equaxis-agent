@@ -56,12 +56,118 @@ export interface PaNodeApprovalSnapshot {
   timeoutMs?: number;
 }
 
+/** PA 设备角色 */
+export type PaDeviceRole = "node" | "client";
+
+/** 一次配对生成的短期票据（不含长期全局密钥） */
+export interface PaPairingTicket {
+  pairId: string;
+  pairCode: string;
+  pairUrl: string;
+  expiresAt: string;
+  maxAttempts: number;
+}
+
+/** 等待受信任端批准的设备认领请求 */
+export interface PaPendingPairRequest {
+  pairId: string;
+  deviceId: string;
+  deviceName: string;
+  role: PaDeviceRole;
+  verifyCode: string;
+  platform?: string;
+  publicKey?: string;
+  createdAt: string;
+  expiresAt: string;
+}
+
+/** 已授权设备摘要（不含明文凭证或哈希） */
+export interface PaAuthorizedDevice {
+  deviceId: string;
+  name: string;
+  role: PaDeviceRole;
+  platform?: string;
+  createdAt: string;
+  lastSeenAt?: string;
+  revokedAt?: string | null;
+  online?: boolean;
+}
+
+/** 派单确认阶段 */
+export type PaDispatchAckStage = "queued" | "received" | "preparing_runtime";
+
+/** 中继或电脑端发送的派单阶段确认事件 */
+export interface PaDispatchAckEvent {
+  type: "dispatch_ack";
+  cmdId: string;
+  nodeId: string;
+  stage: PaDispatchAckStage;
+  timestamp?: string;
+}
+
+/** 电脑端在启动模型前发回的会话绑定事件 */
+export interface PaTurnBoundEvent {
+  type: "turn_bound";
+  cmdId: string;
+  nodeId: string;
+  sessionId: string;
+  turnId: string;
+  sessionFile?: string;
+  cwd?: string;
+}
+
+/** 派单幂等去重查询状态 */
+export type PaDispatchStatusState =
+  | "queued"
+  | "received"
+  | "preparing_runtime"
+  | "running"
+  | "completed"
+  | "failed"
+  | "unknown";
+
+/** 客户端查询原 cmdId 执行状态的结果 */
+export interface PaDispatchStatusResult {
+  ok: boolean;
+  cmdId: string;
+  status: PaDispatchStatusState;
+  sessionId?: string;
+  turnId?: string;
+  result?: PaRemoteDispatchResult;
+  error?: string;
+  updatedAt?: string;
+}
+
+/** 重连后按流代号与序号补齐缺失事件的结果 */
+export interface PaResumeSessionResult {
+  ok: boolean;
+  sessionId: string;
+  streamId: string;
+  events: PaStreamEvent[];
+  snapshotRequired?: boolean;
+  lastSeq?: number;
+}
+
+/** 已配对设备间的定向 WebRTC 信令帧 */
+export interface PaRtcSignalFrame {
+  type: "rtc_signal";
+  connGen: string;
+  fromDeviceId?: string;
+  targetDeviceId: string;
+  targetNodeId?: string;
+  signalType: "offer" | "answer" | "candidate" | "bye";
+  payload: unknown;
+  expiresAt: number;
+}
+
 /** PA 舰队中单台机器节点状态摘要 */
 export interface PaNodeSummary {
   nodeId: string;
   name: string;
   platform: string;
   online: boolean;
+  capabilities?: string[];
+  deviceId?: string;
   connectedAt?: string;
   lastSeenAt?: string;
   projects: PaNodeProject[];
@@ -78,6 +184,8 @@ export interface PaOfflineQueueItem {
   nodeId: string;
   action: string;
   payload: Record<string, unknown>;
+  status?: "queued" | "delivering";
+  requestClientId?: string;
   queuedAt: string;
 }
 
@@ -87,6 +195,9 @@ export interface PaFleetState {
   connecting?: boolean;
   relayUrl?: string;
   lastError?: string | null;
+  relayCapabilities?: string[];
+  pendingPairs?: PaPendingPairRequest[];
+  devices?: PaAuthorizedDevice[];
   nodes: PaNodeSummary[];
   offlineQueue: PaOfflineQueueItem[];
   updatedAt?: string;
@@ -100,9 +211,12 @@ export interface PaDesktopConfig {
   relayUrl: string;
   hasToken: boolean;
   tokenMask: string | null;
+  deviceId?: string;
+  defaultRelayUrl?: string;
   projects: PaNodeProject[];
   autoConnectNode: boolean;
   autoConnectClient: boolean;
+  rtcDirectEnabled?: boolean;
   updatedAt?: string;
 }
 
@@ -112,9 +226,11 @@ export interface PaDesktopConfigUpdateInput {
   token?: string;
   nodeId?: string;
   nodeName?: string;
+  deviceId?: string;
   projects?: PaNodeProject[];
   autoConnectNode?: boolean;
   autoConnectClient?: boolean;
+  rtcDirectEnabled?: boolean;
   reconnect?: boolean;
 }
 
@@ -266,7 +382,7 @@ export interface PaRemoteResolveApprovalInput {
 }
 
 /** Relay 转发的流式事件（兼容桌面标准 AgentStreamEvent 与 CLI/Hub 原始工具事件） */
-export type PaStreamEvent =
+export type PaStreamEvent = (
   | AgentStreamEvent
   | {
       type: "tool_execution_start" | "tool_execution_end";
@@ -277,7 +393,14 @@ export type PaStreamEvent =
       isError?: boolean;
       result?: unknown;
       cursor?: number;
-    };
+    }
+) & {
+  streamId?: string;
+  seq?: number;
+  turnId?: string;
+  messageId?: string;
+  cmdId?: string;
+};
 
 /** PA 主进程向渲染层推送的实时事件载荷 */
 export type PaEventPayload =
@@ -290,6 +413,22 @@ export type PaEventPayload =
       type: "node_events";
       nodeId: string;
       events: PaStreamEvent[];
+    }
+  | {
+      type: "dispatch_ack";
+      ack: PaDispatchAckEvent;
+    }
+  | {
+      type: "turn_bound";
+      bound: PaTurnBoundEvent;
+    }
+  | {
+      type: "pair_pending";
+      request: PaPendingPairRequest;
+    }
+  | {
+      type: "rtc_signal";
+      signal: PaRtcSignalFrame;
     }
   | {
       type: "local_sessions_changed";

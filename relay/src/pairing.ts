@@ -1,0 +1,500 @@
+export const PA_RELAY_CAPABILITIES = [
+  "dispatch_ack_v1",
+  "turn_bound_v1",
+  "offline_ack_delete_v1",
+  "pair_code_v1",
+  "device_token_v1",
+  "device_revoke_v1",
+  "rtc_signal_v1"
+];
+
+export const PAIR_TTL_MS = 5 * 60_000;
+export const MAX_PAIR_ATTEMPTS = 5;
+const SAFE_NODE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+
+export type StoredDeviceRow = {
+  device_id: string;
+  name: string;
+  role: string;
+  platform: string;
+  token_hash: string;
+  approval_secret?: string | null;
+  created_at: string;
+  last_seen_at: string;
+  revoked_at: string | null;
+};
+
+export type StoredPairingRow = {
+  pair_id: string;
+  pair_code: string;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  created_by_device_id: string | null;
+  created_at: string;
+  expires_at: string;
+  claimed_device_id: string | null;
+  claimed_name: string | null;
+  claimed_role: string | null;
+  claimed_platform: string | null;
+  claimed_public_key: string | null;
+  verify_code: string | null;
+  claimed_at: string | null;
+  pending_device_token: string | null;
+  pending_approval_secret?: string | null;
+};
+
+export async function sha256Hex(value: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function timingSafeEqualStr(a: string, b: string): Promise<boolean> {
+  if (!a || !b) return false;
+  const enc = new TextEncoder();
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b))
+  ]);
+  const bytesA = new Uint8Array(hashA);
+  const bytesB = new Uint8Array(hashB);
+  if (bytesA.length !== bytesB.length) return false;
+  let diff = 0;
+  for (let i = 0; i < bytesA.length; i += 1) {
+    diff |= bytesA[i] ^ bytesB[i];
+  }
+  return diff === 0;
+}
+
+function randomBase64Url(byteLen: number): string {
+  const buf = crypto.getRandomValues(new Uint8Array(byteLen));
+  let bin = "";
+  for (const b of buf) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function randomPairCode(): string {
+  const arr = crypto.getRandomValues(new Uint32Array(1));
+  return String(arr[0] % 1_000_000).padStart(6, "0");
+}
+
+async function computeVerifyCode(pairId: string, deviceId: string): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${pairId}|${deviceId}`))
+  );
+  const val = ((digest[0] << 24) | (digest[1] << 16) | (digest[2] << 8) | digest[3]) >>> 0;
+  return String(val % 10_000).padStart(4, "0");
+}
+
+export function initPairingTables(sql: SqlStorage): void {
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS devices (
+      device_id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL,
+      platform TEXT NOT NULL,
+      token_hash TEXT NOT NULL,
+      approval_secret TEXT,
+      created_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      revoked_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS pairings (
+      pair_id TEXT PRIMARY KEY,
+      pair_code TEXT NOT NULL,
+      status TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 5,
+      created_by_device_id TEXT,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      claimed_device_id TEXT,
+      claimed_name TEXT,
+      claimed_role TEXT,
+      claimed_platform TEXT,
+      claimed_public_key TEXT,
+      verify_code TEXT,
+      claimed_at TEXT,
+      pending_device_token TEXT,
+      pending_approval_secret TEXT
+    );
+  `);
+  for (const alterSql of [
+    "ALTER TABLE devices ADD COLUMN approval_secret TEXT",
+    "ALTER TABLE pairings ADD COLUMN pending_approval_secret TEXT"
+  ]) {
+    try {
+      sql.exec(alterSql);
+    } catch {
+      // catch-ok: 旧版表补列幂等升级
+    }
+  }
+}
+
+export function cleanupExpiredPairings(sql: SqlStorage, nowMs = Date.now()): void {
+  const rows = sql
+    .exec<{ pair_id: string; status: string; expires_at: string; created_at: string }>(
+      "SELECT pair_id, status, expires_at, created_at FROM pairings"
+    )
+    .toArray();
+  for (const row of rows) {
+    const exp = Date.parse(row.expires_at);
+    if ((row.status === "open" || row.status === "pending_approval") && Number.isFinite(exp) && nowMs > exp) {
+      sql.exec(
+        "UPDATE pairings SET status = 'expired', pending_device_token = NULL WHERE pair_id = ?",
+        row.pair_id
+      );
+    }
+    if (nowMs - Date.parse(row.created_at) > 24 * 3600_000) {
+      sql.exec("DELETE FROM pairings WHERE pair_id = ?", row.pair_id);
+    }
+  }
+}
+
+export async function authorizeCloudCredential(
+  sql: SqlStorage,
+  masterToken: string,
+  candidateToken: string
+): Promise<{ ok: boolean; kind?: "master" | "device"; deviceId: string | null; device?: StoredDeviceRow }> {
+  const clean = candidateToken.trim();
+  if (!clean) return { ok: false, deviceId: null };
+  if (masterToken && (await timingSafeEqualStr(clean, masterToken))) {
+    return { ok: true, kind: "master", deviceId: null };
+  }
+  const candHash = await sha256Hex(clean);
+  const rows = sql
+    .exec<StoredDeviceRow>("SELECT * FROM devices WHERE revoked_at IS NULL")
+    .toArray();
+  for (const row of rows) {
+    if (await timingSafeEqualStr(candHash, row.token_hash)) {
+      sql.exec("UPDATE devices SET last_seen_at = ? WHERE device_id = ?", new Date().toISOString(), row.device_id);
+      return { ok: true, kind: "device", deviceId: row.device_id, device: row };
+    }
+  }
+  return { ok: false, deviceId: null };
+}
+
+export function createCloudPairTicket(
+  sql: SqlStorage,
+  params: { ttlMs?: unknown; createdByDeviceId?: string | null }
+) {
+  cleanupExpiredPairings(sql);
+  const clampedTtl = Math.max(30_000, Math.min(600_000, Number(params.ttlMs) || PAIR_TTL_MS));
+  const pairId = `pr_${randomBase64Url(9).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 16) || Date.now().toString(36)}`;
+  const activeCodes = new Set(
+    sql
+      .exec<{ pair_code: string }>("SELECT pair_code FROM pairings WHERE status = 'open'")
+      .toArray()
+      .map((r) => r.pair_code)
+  );
+  let pairCode = randomPairCode();
+  for (let i = 0; i < 8 && activeCodes.has(pairCode); i += 1) {
+    pairCode = randomPairCode();
+  }
+  const now = Date.now();
+  const createdAt = new Date(now).toISOString();
+  const expiresAt = new Date(now + clampedTtl).toISOString();
+  sql.exec(
+    `INSERT INTO pairings (pair_id, pair_code, status, attempts, max_attempts, created_by_device_id, created_at, expires_at)
+     VALUES (?, ?, 'open', 0, ?, ?, ?, ?)`,
+    pairId,
+    pairCode,
+    MAX_PAIR_ATTEMPTS,
+    params.createdByDeviceId ?? null,
+    createdAt,
+    expiresAt
+  );
+  return {
+    pairId,
+    pairCode,
+    pairUrl: `#pair=${pairId}`,
+    expiresAt,
+    maxAttempts: MAX_PAIR_ATTEMPTS
+  };
+}
+
+export async function claimCloudPairTicket(sql: SqlStorage, body: Record<string, unknown>) {
+  cleanupExpiredPairings(sql);
+  const cleanDeviceId = String(body.deviceId ?? "").trim();
+  if (!SAFE_NODE_ID_RE.test(cleanDeviceId)) {
+    return { ok: false, statusCode: 400, error: "Invalid deviceId" };
+  }
+  const role = body.role === "node" ? "node" : body.role === "client" ? "client" : "";
+  if (!role) {
+    return { ok: false, statusCode: 400, error: "role must be node or client" };
+  }
+  const deviceName = String(body.deviceName ?? cleanDeviceId).trim().slice(0, 64) || cleanDeviceId;
+  const platform = String(body.platform ?? "unknown").slice(0, 32);
+  const publicKey = body.publicKey ? String(body.publicKey).slice(0, 512) : null;
+  const rawPairId = typeof body.pairId === "string" ? body.pairId.trim() : "";
+  const rawCode = typeof body.pairCode === "string" ? body.pairCode.trim() : "";
+  if (!rawPairId && !rawCode) {
+    return { ok: false, statusCode: 400, error: "pairId or pairCode is required" };
+  }
+
+  let target: StoredPairingRow | null = null;
+  if (rawPairId) {
+    target =
+      sql.exec<StoredPairingRow>("SELECT * FROM pairings WHERE pair_id = ?", rawPairId).toArray()[0] ??
+      null;
+    if (!target) return { ok: false, statusCode: 404, error: "pair_not_found" };
+    if (target.status === "expired") return { ok: false, statusCode: 410, error: "pair_expired" };
+    if (target.status === "locked") return { ok: false, statusCode: 429, error: "pair_locked" };
+    if (target.status !== "open") return { ok: false, statusCode: 409, error: "pair_already_used" };
+    if (rawCode && rawCode !== target.pair_code) {
+      const nextAttempts = target.attempts + 1;
+      const locked = nextAttempts >= target.max_attempts;
+      sql.exec(
+        "UPDATE pairings SET attempts = ?, status = ? WHERE pair_id = ?",
+        nextAttempts,
+        locked ? "locked" : "open",
+        target.pair_id
+      );
+      return { ok: false, statusCode: locked ? 429 : 401, error: locked ? "pair_locked" : "invalid_pair_code" };
+    }
+  } else {
+    if (!/^\d{6}$/.test(rawCode)) {
+      return { ok: false, statusCode: 400, error: "pairCode must be 6 digits" };
+    }
+    const openRows = sql
+      .exec<StoredPairingRow>("SELECT * FROM pairings WHERE status = 'open'")
+      .toArray();
+    target = openRows.find((r) => r.pair_code === rawCode) ?? null;
+    if (!target) {
+      let anyLocked = false;
+      for (const r of openRows) {
+        const nextAttempts = r.attempts + 1;
+        const locked = nextAttempts >= r.max_attempts;
+        if (locked) anyLocked = true;
+        sql.exec(
+          "UPDATE pairings SET attempts = ?, status = ? WHERE pair_id = ?",
+          nextAttempts,
+          locked ? "locked" : "open",
+          r.pair_id
+        );
+      }
+      return {
+        ok: false,
+        statusCode: anyLocked ? 429 : 401,
+        error: anyLocked ? "pair_locked" : "invalid_pair_code"
+      };
+    }
+  }
+
+  const verifyCode = await computeVerifyCode(target.pair_id, cleanDeviceId);
+  const claimedAt = new Date().toISOString();
+  sql.exec(
+    `UPDATE pairings
+     SET status = 'pending_approval',
+         claimed_device_id = ?,
+         claimed_name = ?,
+         claimed_role = ?,
+         claimed_platform = ?,
+         claimed_public_key = ?,
+         verify_code = ?,
+         claimed_at = ?
+     WHERE pair_id = ?`,
+    cleanDeviceId,
+    deviceName,
+    role,
+    platform,
+    publicKey,
+    verifyCode,
+    claimedAt,
+    target.pair_id
+  );
+
+  return {
+    ok: true,
+    pairId: target.pair_id,
+    status: "pending_approval",
+    verifyCode,
+    expiresAt: target.expires_at,
+    request: {
+      pairId: target.pair_id,
+      deviceId: cleanDeviceId,
+      deviceName,
+      role,
+      verifyCode,
+      platform,
+      ...(publicKey ? { publicKey } : {}),
+      createdAt: claimedAt,
+      expiresAt: target.expires_at
+    }
+  };
+}
+
+export async function approveCloudPairTicket(sql: SqlStorage, pairId: string) {
+  cleanupExpiredPairings(sql);
+  const target =
+    sql.exec<StoredPairingRow>("SELECT * FROM pairings WHERE pair_id = ?", pairId.trim()).toArray()[0] ??
+    null;
+  if (!target) return { ok: false, statusCode: 404, error: "pair_not_found" };
+  if (target.status === "expired") return { ok: false, statusCode: 410, error: "pair_expired" };
+  if (target.status !== "pending_approval" || !target.claimed_device_id) {
+    return { ok: false, statusCode: 409, error: "pair_not_pending" };
+  }
+
+  const deviceToken = `eqdv_${randomBase64Url(24)}`;
+  const approvalSecret = target.claimed_role === "node" ? `eqdv_${randomBase64Url(24)}` : null;
+  const tokenHash = await sha256Hex(deviceToken);
+  const nowIso = new Date().toISOString();
+  const devName = target.claimed_name || target.claimed_device_id;
+  const devRole = target.claimed_role || "client";
+  const devPlatform = target.claimed_platform || "unknown";
+
+  sql.exec(
+    `INSERT INTO devices (device_id, name, role, platform, token_hash, approval_secret, created_at, last_seen_at, revoked_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+     ON CONFLICT(device_id) DO UPDATE SET
+       name = excluded.name,
+       role = excluded.role,
+       platform = excluded.platform,
+       token_hash = excluded.token_hash,
+       approval_secret = excluded.approval_secret,
+       last_seen_at = excluded.last_seen_at,
+       revoked_at = NULL`,
+    target.claimed_device_id,
+    devName,
+    devRole,
+    devPlatform,
+    tokenHash,
+    approvalSecret,
+    nowIso,
+    nowIso
+  );
+
+  sql.exec(
+    "UPDATE pairings SET status = 'approved', pending_device_token = ?, pending_approval_secret = ? WHERE pair_id = ?",
+    deviceToken,
+    approvalSecret,
+    target.pair_id
+  );
+
+  return {
+    ok: true,
+    pairId: target.pair_id,
+    device: {
+      deviceId: target.claimed_device_id,
+      name: devName,
+      role: devRole,
+      platform: devPlatform,
+      createdAt: nowIso,
+      lastSeenAt: nowIso,
+      revokedAt: null
+    }
+  };
+}
+
+export function rejectCloudPairTicket(sql: SqlStorage, pairId: string) {
+  cleanupExpiredPairings(sql);
+  const target =
+    sql.exec<StoredPairingRow>("SELECT * FROM pairings WHERE pair_id = ?", pairId.trim()).toArray()[0] ??
+    null;
+  if (!target) return { ok: false, statusCode: 404, error: "pair_not_found" };
+  if (target.status !== "pending_approval" && target.status !== "open") {
+    return { ok: false, statusCode: 409, error: "pair_already_closed" };
+  }
+  sql.exec(
+    "UPDATE pairings SET status = 'rejected', pending_device_token = NULL WHERE pair_id = ?",
+    target.pair_id
+  );
+  return { ok: true, pairId: target.pair_id, status: "rejected" };
+}
+
+export function readAndConsumeCloudPairStatus(sql: SqlStorage, pairId: string, deviceId: string) {
+  cleanupExpiredPairings(sql);
+  const target =
+    sql.exec<StoredPairingRow>("SELECT * FROM pairings WHERE pair_id = ?", pairId.trim()).toArray()[0] ??
+    null;
+  if (!target) return { ok: false, statusCode: 404, error: "pair_not_found" };
+  const cleanDeviceId = deviceId.trim();
+  if (target.claimed_device_id && cleanDeviceId && target.claimed_device_id !== cleanDeviceId) {
+    return { ok: false, statusCode: 403, error: "device_mismatch" };
+  }
+  if (target.status === "approved" && target.pending_device_token && target.claimed_device_id) {
+    if (!cleanDeviceId || cleanDeviceId !== target.claimed_device_id) {
+      return { ok: false, statusCode: 403, error: "device_id_required" };
+    }
+    const token = target.pending_device_token;
+    const approvalSecret = target.pending_approval_secret || null;
+    sql.exec(
+      "UPDATE pairings SET status = 'consumed', pending_device_token = NULL, pending_approval_secret = NULL WHERE pair_id = ?",
+      target.pair_id
+    );
+    return {
+      ok: true,
+      pairId: target.pair_id,
+      status: "approved",
+      deviceId: target.claimed_device_id,
+      role: target.claimed_role,
+      deviceToken: token,
+      ...(approvalSecret ? { approvalSecret } : {}),
+      expiresAt: target.expires_at,
+      relayCapabilities: [...PA_RELAY_CAPABILITIES]
+    };
+  }
+  return {
+    ok: true,
+    pairId: target.pair_id,
+    status: target.status,
+    expiresAt: target.expires_at
+  };
+}
+
+export function listCloudPendingPairs(sql: SqlStorage) {
+  cleanupExpiredPairings(sql);
+  return sql
+    .exec<StoredPairingRow>("SELECT * FROM pairings WHERE status = 'pending_approval'")
+    .toArray()
+    .filter((r) => Boolean(r.claimed_device_id))
+    .map((r) => ({
+      pairId: r.pair_id,
+      deviceId: r.claimed_device_id!,
+      deviceName: r.claimed_name || r.claimed_device_id!,
+      role: r.claimed_role || "client",
+      verifyCode: r.verify_code || "0000",
+      platform: r.claimed_platform || "unknown",
+      ...(r.claimed_public_key ? { publicKey: r.claimed_public_key } : {}),
+      createdAt: r.claimed_at || r.created_at,
+      expiresAt: r.expires_at
+    }));
+}
+
+export function listCloudDevices(sql: SqlStorage, isOnlineFn: (deviceId: string) => boolean) {
+  return sql
+    .exec<StoredDeviceRow>("SELECT * FROM devices ORDER BY created_at DESC")
+    .toArray()
+    .map((d) => ({
+      deviceId: d.device_id,
+      name: d.name,
+      role: d.role,
+      platform: d.platform,
+      createdAt: d.created_at,
+      lastSeenAt: d.last_seen_at,
+      revokedAt: d.revoked_at,
+      online: !d.revoked_at && isOnlineFn(d.device_id)
+    }));
+}
+
+export function getCloudNodeApprovalSecret(sql: SqlStorage, nodeId: string, fallbackMaster: string): string {
+  const cleanId = nodeId.trim();
+  const rows = sql
+    .exec<{ approval_secret?: string | null; revoked_at?: string | null }>(
+      "SELECT approval_secret, revoked_at FROM devices WHERE device_id = ?",
+      cleanId
+    )
+    .toArray();
+  const hit = rows[0];
+  if (hit && !hit.revoked_at && hit.approval_secret) return hit.approval_secret;
+  return fallbackMaster;
+}
+
+export function revokeCloudDevice(sql: SqlStorage, deviceId: string) {
+  const cleanId = deviceId.trim();
+  const rows = sql.exec<StoredDeviceRow>("SELECT * FROM devices WHERE device_id = ?", cleanId).toArray();
+  if (rows.length === 0) return { ok: false, statusCode: 404, error: "device_not_found" };
+  const revokedAt = new Date().toISOString();
+  sql.exec("UPDATE devices SET revoked_at = ? WHERE device_id = ?", revokedAt, cleanId);
+  return { ok: true, deviceId: cleanId, revokedAt };
+}
