@@ -13,7 +13,14 @@ import {
   signApprovalAction
 } from "./protocol.mjs";
 import { createLocalPairingStore } from "./pairing-store.mjs";
-import { buildPaManifestJson, buildPaPwaHtml } from "./pwa-html.mjs";
+import {
+  PA_PWA_ASSET_VERSION,
+  buildPaManifestJson,
+  buildPaPwaCss,
+  buildPaPwaHtml,
+  buildPaPwaJs,
+  buildPaServiceWorkerJs
+} from "./pwa-html.mjs";
 import { upgradeToWebSocket } from "./ws-server.mjs";
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
@@ -636,6 +643,32 @@ export async function startLocalPaRelay({
     if (parsedUrl.pathname === "/manifest.webmanifest") {
       res.writeHead(200, { "Content-Type": "application/manifest+json; charset=utf-8" });
       res.end(buildPaManifestJson());
+      return;
+    }
+    if (parsedUrl.pathname === "/sw.js") {
+      res.writeHead(200, {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "no-cache"
+      });
+      res.end(buildPaServiceWorkerJs());
+      return;
+    }
+    if (parsedUrl.pathname === "/app.css") {
+      const immutable = parsedUrl.searchParams.get("v") === PA_PWA_ASSET_VERSION;
+      res.writeHead(200, {
+        "Content-Type": "text/css; charset=utf-8",
+        "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300"
+      });
+      res.end(buildPaPwaCss());
+      return;
+    }
+    if (parsedUrl.pathname === "/app.js") {
+      const immutable = parsedUrl.searchParams.get("v") === PA_PWA_ASSET_VERSION;
+      res.writeHead(200, {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300"
+      });
+      res.end(buildPaPwaJs({ defaultRelayUrl: publicRelayUrl }));
       return;
     }
     if (parsedUrl.pathname === "/" || parsedUrl.pathname === "/index.html") {

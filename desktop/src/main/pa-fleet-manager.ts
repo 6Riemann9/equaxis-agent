@@ -39,6 +39,7 @@ import {
   readPaDesktopSettingsFile,
   writePaDesktopSettingsFile
 } from "./pa-fleet/config-helpers.js";
+import { DesktopPrewarmManager } from "./pa-fleet/desktop-prewarm.js";
 import { DispatchDedupLedger, SessionStreamRingBuffer } from "./pa-fleet/dispatch-dedup.js";
 import {
   approvePairingHttp,
@@ -61,6 +62,7 @@ import {
   remoteGetDiffOp,
   remoteGetModelsOp,
   remoteListSessionsOp,
+  remoteOfflineActionOp,
   remoteReadHistoryOp,
   remoteResolveApprovalOp,
   remoteResumeSessionOp,
@@ -161,6 +163,7 @@ export class PaFleetManager {
 
   private readonly dispatchDedup = new DispatchDedupLedger();
   private readonly streamRingBuffer = new SessionStreamRingBuffer();
+  private readonly desktopPrewarm: DesktopPrewarmManager;
   private readonly pairClaimControllers = new Set<AbortController>();
 
   private unsubAgentEvents: () => void = () => {};
@@ -180,6 +183,12 @@ export class PaFleetManager {
     this.coalesceMs = options.coalesceMs ?? COALESCE_FLUSH_MS;
     this.remoteCommandTimeoutMs = options.remoteCommandTimeoutMs ?? REMOTE_CMD_TIMEOUT_MS;
     this.wsFactory = options.wsFactory;
+    this.desktopPrewarm = new DesktopPrewarmManager({
+      host: this.host,
+      onStatusChange: () => {
+        void this.pushSnapshotNow();
+      }
+    });
 
     this.unsubAgentEvents = this.host.onAgentEvent((event) => {
       this.handleLocalAgentEvent(event);
@@ -495,6 +504,7 @@ export class PaFleetManager {
       const configMod = await this.loadConfigModule();
       this.writePaDesktopSettings(configMod, { autoConnectNode: false });
     }
+    this.desktopPrewarm.clear();
     return await this.emitStateChanged();
   }
 
@@ -1227,31 +1237,17 @@ export class PaFleetManager {
     id: string;
     action: "flush" | "drop";
   }): Promise<{ ok: boolean; fleet: PaFleetState }> {
-    if (!this.clientConnected || !this.clientWs || this.clientWs.readyState !== WebSocket.OPEN) {
-      throw new Error("PA Fleet client is not connected");
-    }
-    const id = String(params.id ?? "").trim();
-    if (!id) {
-      throw new Error("Offline queue item id is required");
-    }
-    const frameType = params.action === "flush" ? "flush_offline_item" : "drop_offline_item";
-    const alreadyGone = !this.fleetState.offlineQueue.some((item) => item.id === id);
-    const waitPromise = alreadyGone
-      ? Promise.resolve()
-      : new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            this.offlineWaiters.delete(waiter);
-            resolve();
-          }, 1200);
-          timer.unref?.();
-          const waiter: OfflineWaiterEntry = { itemId: id, resolve, timer };
-          this.offlineWaiters.add(waiter);
-        });
-    if (!this.sendClientFrame({ type: frameType, id })) {
-      throw new Error("Failed to send offline queue action");
-    }
-    await waitPromise;
-    return { ok: true, fleet: this.getFleetStateSnapshot() };
+    return remoteOfflineActionOp(
+      {
+        isConnected: () =>
+          Boolean(this.clientConnected && this.clientWs && this.clientWs.readyState === WebSocket.OPEN),
+        getOfflineQueue: () => this.fleetState.offlineQueue,
+        offlineWaiters: this.offlineWaiters,
+        sendClientFrame: (frame) => this.sendClientFrame(frame),
+        getFleetStateSnapshot: () => this.getFleetStateSnapshot()
+      },
+      params
+    );
   }
 
   async remoteDispatchStatus(params: { nodeId: string; cmdId: string }): Promise<PaDispatchStatusResult> {
@@ -1422,6 +1418,7 @@ export class PaFleetManager {
       knownSessionIds: this.knownSessionIds,
       dedup: this.dispatchDedup,
       streamBuffer: this.streamRingBuffer,
+      prewarm: this.desktopPrewarm,
       loadProtocolModule: () => this.loadProtocolModule(),
       sendNodeFrame: (frame) => this.sendNodeFrame(frame),
       emitEvent: (payload) => this.emitEvent(payload),
@@ -1469,6 +1466,7 @@ export class PaFleetManager {
       this.offlineWaiters.delete(waiter);
       waiter.resolve();
     }
+    this.desktopPrewarm.dispose();
     await this.disconnectNode({ disableAutoConnect: false }).catch(() => {
       // catch-ok: teardown errors while closing node uplink are non-fatal
     });

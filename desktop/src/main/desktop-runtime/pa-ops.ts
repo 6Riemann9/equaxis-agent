@@ -89,7 +89,12 @@ export function createRuntimePaFleetManager(
       assertAuthorizedWorkspace: (cwd, label) => runtime.assertAuthorizedWorkspace(cwd, label),
       getAuthorizedWorkspaceRoots: () => runtime.getAuthorizedWorkspaceRoots(),
       projectsList: () => runtime.projectsList(),
-      sessionsList: (p) => runtime.sessionsList({ includeBranch: false, includeHub: false, ...p }),
+      sessionsList: (p) =>
+        runtime.agentBridge.sessionsList({
+          includeBranch: false,
+          includeHub: false,
+          ...(p?.cwd ? { cwd: runtime.assertAuthorizedWorkspace(p.cwd) } : {})
+        }),
       sessionsListAll: (p) => runtime.sessionsListAll(p),
       sessionsRead: (p) => runtime.sessionsRead(p),
       sessionsReadRange: (p) => runtime.sessionsReadRange(p),

@@ -964,3 +964,73 @@ test("PA v2 端到端：多客户端单播隔离、list_sessions/history、get_d
   await waitFor(msgsA, (m) => m.type === "node_events" && m.events?.some((e) => e.type === "approval_resolved"), "ask_user resolved");
   assert.equal(capturedResolves[0].responseValue, "Option B");
 });
+
+test("M3 PWA 版本化静态资源与 Service Worker：三主题、#pair= 自动换领、turn_bound/outbox/IME 与安全排除边界", async (t) => {
+  const { PA_PWA_ASSET_VERSION } = await import("../src/pa-relay/pwa-html.mjs");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-pwa-m3-"));
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: generateRelayToken(),
+    stateFile: path.join(tmpDir, "relay.json")
+  });
+  t.after(async () => {
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const verQ = encodeURIComponent(PA_PWA_ASSET_VERSION);
+  const [htmlRes, cssRes, jsRes, swRes] = await Promise.all([
+    fetch(`${relay.baseUrl}/`),
+    fetch(`${relay.baseUrl}/app.css?v=${verQ}`),
+    fetch(`${relay.baseUrl}/app.js?v=${verQ}`),
+    fetch(`${relay.baseUrl}/sw.js`)
+  ]);
+  const [html, css, js, sw] = await Promise.all([
+    htmlRes.text(),
+    cssRes.text(),
+    jsRes.text(),
+    swRes.text()
+  ]);
+
+  assert.equal(htmlRes.status, 200);
+  assert.ok(Buffer.byteLength(html, "utf8") < 72 * 1024);
+  assert.ok(html.includes(`/app.css?v=${verQ}`));
+  assert.ok(html.includes(`/app.js?v=${verQ}`));
+  assert.ok(html.includes('id="btnPairCode"'));
+  assert.ok(html.includes('id="advAuthDetails"'));
+  assert.ok(html.includes('data-theme="obsidian"'));
+
+  assert.equal(cssRes.status, 200);
+  assert.match(cssRes.headers.get("cache-control") || "", /immutable/);
+  assert.ok(css.includes('[data-theme="atelier"]'));
+  assert.ok(css.includes("#F7F5EF"));
+  assert.ok(css.includes("#A8411D"));
+  assert.ok(css.includes('[data-theme="celadon"]'));
+
+  assert.equal(jsRes.status, 200);
+  assert.match(jsRes.headers.get("cache-control") || "", /immutable/);
+  assert.doesNotThrow(() => new Function(js));
+  for (const needle of [
+    "turn_bound",
+    "dispatch_ack",
+    "eq.pa.outbox",
+    "resume_session",
+    "dispatch_status",
+    "compositionstart",
+    "isComposing",
+    "229",
+    "/api/pair/claim",
+    "/api/devices/revoke",
+    'serviceWorker.register("/sw.js")'
+  ]) {
+    assert.ok(js.includes(needle), `PWA 脚本缺少关键能力片段: ${needle}`);
+  }
+
+  assert.equal(swRes.status, 200);
+  assert.match(swRes.headers.get("cache-control") || "", /no-cache/);
+  assert.doesNotThrow(() => new Function(sw));
+  for (const excluded of ["/ws/", "/api/", "/healthz", "/sw.js"]) {
+    assert.ok(sw.includes(excluded), `Service Worker 必须显式排除: ${excluded}`);
+  }
+});

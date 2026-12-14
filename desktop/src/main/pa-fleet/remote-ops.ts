@@ -1,5 +1,7 @@
 import type {
   PaDispatchStatusResult,
+  PaFleetState,
+  PaOfflineQueueItem,
   PaRemoteControlInput,
   PaRemoteControlResult,
   PaRemoteDiffFileResult,
@@ -13,6 +15,7 @@ import type {
   PaStreamEvent,
   PermissionMode
 } from "../../shared/protocol.js";
+import type { OfflineWaiterEntry } from "./shared.js";
 
 export type RemoteCommandSender = (
   nodeId: string,
@@ -276,4 +279,43 @@ export async function remoteResumeSessionOp(
       : {}),
     ...(typeof data.lastSeq === "number" ? { lastSeq: data.lastSeq } : {})
   };
+}
+
+export interface OfflineActionContext {
+  isConnected: () => boolean;
+  getOfflineQueue: () => PaOfflineQueueItem[];
+  offlineWaiters: Set<OfflineWaiterEntry>;
+  sendClientFrame: (frame: Record<string, unknown>) => boolean;
+  getFleetStateSnapshot: () => PaFleetState;
+}
+
+export async function remoteOfflineActionOp(
+  ctx: OfflineActionContext,
+  params: { id: string; action: "flush" | "drop" }
+): Promise<{ ok: boolean; fleet: PaFleetState }> {
+  if (!ctx.isConnected()) {
+    throw new Error("PA Fleet client is not connected");
+  }
+  const id = String(params.id ?? "").trim();
+  if (!id) {
+    throw new Error("Offline queue item id is required");
+  }
+  const frameType = params.action === "flush" ? "flush_offline_item" : "drop_offline_item";
+  const alreadyGone = !ctx.getOfflineQueue().some((item) => item.id === id);
+  const waitPromise = alreadyGone
+    ? Promise.resolve()
+    : new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          ctx.offlineWaiters.delete(waiter);
+          resolve();
+        }, 1200);
+        timer.unref?.();
+        const waiter: OfflineWaiterEntry = { itemId: id, resolve, timer };
+        ctx.offlineWaiters.add(waiter);
+      });
+  if (!ctx.sendClientFrame({ type: frameType, id })) {
+    throw new Error("Failed to send offline queue action");
+  }
+  await waitPromise;
+  return { ok: true, fleet: ctx.getFleetStateSnapshot() };
 }

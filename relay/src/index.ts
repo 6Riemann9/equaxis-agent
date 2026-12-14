@@ -13,7 +13,14 @@ import {
   rejectCloudPairTicket,
   revokeCloudDevice
 } from "./pairing";
-import { buildPaManifestJson, buildPaPwaHtml } from "./pwa";
+import {
+  PA_PWA_ASSET_VERSION,
+  buildPaManifestJson,
+  buildPaPwaCss,
+  buildPaPwaHtml,
+  buildPaPwaJs,
+  buildPaServiceWorkerJs
+} from "./pwa";
 
 export interface Env {
   FLEET_RELAY: DurableObjectNamespace<FleetRelayDO>;
@@ -934,6 +941,32 @@ export default {
     if (url.pathname === "/manifest.webmanifest") {
       return new Response(buildPaManifestJson(), {
         headers: { "Content-Type": "application/manifest+json; charset=utf-8" }
+      });
+    }
+    if (url.pathname === "/sw.js") {
+      return new Response(buildPaServiceWorkerJs(), {
+        headers: {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "no-cache"
+        }
+      });
+    }
+    if (url.pathname === "/app.css") {
+      const immutable = url.searchParams.get("v") === PA_PWA_ASSET_VERSION;
+      return new Response(buildPaPwaCss(), {
+        headers: {
+          "Content-Type": "text/css; charset=utf-8",
+          "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300"
+        }
+      });
+    }
+    if (url.pathname === "/app.js") {
+      const immutable = url.searchParams.get("v") === PA_PWA_ASSET_VERSION;
+      return new Response(buildPaPwaJs(), {
+        headers: {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": immutable ? "public, max-age=31536000, immutable" : "public, max-age=300"
+        }
       });
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {

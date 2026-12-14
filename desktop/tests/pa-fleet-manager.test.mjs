@@ -1206,3 +1206,193 @@ test("M2 配对与撤销闭环：6位码配对落盘独立凭证 + approvalSecre
     return !st.localStatus.nodeConnected;
   });
 });
+
+test("M3 桌面候选预热池：真实 prewarm 建槽、列表隐藏空预热、派单 warmHit、后台补温与断连清理", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-m3-warm-"));
+  const workDir = path.join(tmpDir, "work");
+  const paHome = path.join(tmpDir, "home");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(paHome, { recursive: true });
+
+  const masterToken = generateRelayToken();
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: masterToken,
+    stateFile: path.join(tmpDir, "relay.json")
+  });
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+
+  let seq = 0;
+  const createdSessions = [];
+  const dispatchedSessionIds = [];
+
+  const mgr = new PaFleetManager({
+    repoRoot,
+    paHomeDir: paHome,
+    piAgentHomeDir: paHome,
+    snapshotIntervalMs: 60_000,
+    host: {
+      defaultCwd: workDir,
+      repoRoot,
+      paHomeDir: paHome,
+      piAgentHomeDir: paHome,
+      assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || workDir),
+      getAuthorizedWorkspaceRoots: () => [workDir],
+      projectsList: async () => [{ id: "p1", name: "work", path: workDir, exists: true }],
+      sessionsList: async () => [],
+      sessionsListAll: async () =>
+        createdSessions.map((s) => ({
+          ...s,
+          archived: false,
+          isRunning: false,
+          preview: "",
+          tags: [],
+          hasChildren: false
+        })),
+      sessionsRead: async ({ sessionPath }) => {
+        const hit = createdSessions.find((s) => s.path === sessionPath);
+        if (!hit) throw new Error("not found");
+        return { session: hit, messages: [] };
+      },
+      sessionsReadRange: async () => ({
+        sessionId: "",
+        sessionPath: "",
+        totalMessages: 0,
+        startIndex: 0,
+        endIndex: 0,
+        hasMoreBefore: false,
+        messages: []
+      }),
+      sessionsCreate: async ({ cwd, permissionMode }) => {
+        seq += 1;
+        const id = `warm-s-${seq}`;
+        const session = {
+          id,
+          cwd,
+          path: path.join(paHome, `${id}.jsonl`),
+          name: `Session ${seq}`,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          messageCount: 0,
+          permissionMode: permissionMode ?? "default"
+        };
+        createdSessions.push(session);
+        return { session, messages: [] };
+      },
+      agentSend: async ({ sessionId }) => {
+        dispatchedSessionIds.push(sessionId);
+        return { accepted: true };
+      },
+      agentAbort: async () => {},
+      agentSetModel: async () => {},
+      agentSetThinkingLevel: async () => {},
+      setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+      modelsList: async () => [],
+      approvalsList: async () => [],
+      approvalsResolve: async () => ({ ok: true }),
+      backgroundTasksSnapshot: async () => ({
+        managedByHub: false,
+        sessions: [],
+        pendingApprovals: [],
+        pendingApprovalCount: 0,
+        totalRunning: 0,
+        totalPendingApprovals: 0,
+        latestCursor: 0,
+        updatedAt: new Date().toISOString()
+      }),
+      onAgentEvent: () => () => {}
+    }
+  });
+
+  const clientWs = new WebSocket(`${relay.baseUrl.replace("http://", "ws://")}/ws/client?token=${masterToken}`);
+  const clientMsgs = [];
+  clientWs.addEventListener("message", (evt) => {
+    clientMsgs.push(JSON.parse(String(evt.data)));
+  });
+
+  t.after(async () => {
+    try {
+      clientWs.close();
+    } catch {
+      // catch-ok: 测试结束关闭 WS
+    }
+    await mgr.dispose();
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await mgr.updateConfig({
+    relayUrl: relay.baseUrl,
+    token: masterToken,
+    nodeId: "warm-pc",
+    nodeName: "Warm PC",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    reconnect: true
+  });
+
+  await waitFor(async () => {
+    const st = await mgr.getState();
+    return (
+      st.localStatus.nodeConnected &&
+      st.localStatus.clientConnected &&
+      clientWs.readyState === WebSocket.OPEN &&
+      st.fleet.nodes.some((n) => n.nodeId === "warm-pc" && n.online)
+    );
+  });
+
+  // 1) 发送 prewarm 指令触发真实桌面候选建槽（不再跳过）
+  clientWs.send(
+    JSON.stringify({
+      type: "client_cmd",
+      cmdId: "cmd-prewarm-1",
+      nodeId: "warm-pc",
+      action: "prewarm",
+      payload: { cwd: workDir }
+    })
+  );
+  const warmRes = await waitFor(
+    () => clientMsgs.find((m) => m.type === "cmd_result" && m.cmdId === "cmd-prewarm-1") ?? null
+  );
+  assert.equal(warmRes.ok, true);
+  assert.equal(warmRes.data.warmPool.ready, true);
+  assert.equal(warmRes.data.warmPool.warming, false);
+  assert.equal(createdSessions.length, 1);
+
+  // 2) 未认领的预热空会话不出现在 list_sessions 历史列表中
+  const beforeList = await mgr.remoteListSessions({ nodeId: "warm-pc", cwd: workDir });
+  assert.equal(beforeList.sessions.length, 0);
+
+  // 3) 发起新对话派单，应命中 warm-s-1 并返回 warmHit === true
+  const disp = await mgr.remoteDispatch({
+    nodeId: "warm-pc",
+    prompt: "hello prewarm",
+    cwd: workDir
+  });
+  assert.equal(disp.warmHit, true);
+  assert.equal(disp.reused, false);
+  assert.equal(disp.sessionId, "warm-s-1");
+  assert.equal(dispatchedSessionIds[0], "warm-s-1");
+
+  // 4) 验证 hits 计数递增且后台自动补温出第 2 个候选空槽（仍对外不可见）
+  await waitFor(async () => {
+    const st = await mgr.getState();
+    const node = st.fleet.nodes.find((n) => n.nodeId === "warm-pc");
+    return Boolean(node && node.warmPool?.hits >= 1 && node.warmPool?.ready && createdSessions.length === 2);
+  });
+  const afterList = await mgr.remoteListSessions({ nodeId: "warm-pc", cwd: workDir });
+  assert.deepEqual(
+    afterList.sessions.map((s) => s.sessionId),
+    ["warm-s-1"]
+  );
+
+  // 5) 断开节点后重连，预热槽应已清理（ready === false）
+  await mgr.disconnectNode({ disableAutoConnect: false });
+  await mgr.connectNode();
+  await waitFor(async () => {
+    const st = await mgr.getState();
+    const node = st.fleet.nodes.find((n) => n.nodeId === "warm-pc" && n.online);
+    return Boolean(node && node.warmPool?.ready === false);
+  });
+});

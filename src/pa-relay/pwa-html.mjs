@@ -1,5 +1,10 @@
 import { buildPaPwaScript } from "./pwa-app-script.mjs";
 import { buildPaPwaStyles } from "./pwa-styles.mjs";
+import { PA_PWA_ASSET_VERSION, buildPaServiceWorkerJs } from "./pwa-sw.mjs";
+
+export { PA_PWA_ASSET_VERSION, buildPaPwaStyles, buildPaPwaScript, buildPaServiceWorkerJs };
+export const buildPaPwaCss = buildPaPwaStyles;
+export const buildPaPwaJs = buildPaPwaScript;
 
 const EQUAXIS_MARK_PATHS = [
   {
@@ -63,11 +68,21 @@ export function buildPaManifestJson() {
 }
 
 /**
- * 构建零外部依赖、总大小 < 72KB、与 Equaxis Desktop 视觉与交互体系严格统一的移动版 Equaxis PWA。
+ * 构建零外部依赖、与 Equaxis Desktop 视觉与交互体系严格统一的移动版 Equaxis PWA。
+ * 默认输出轻量版本化 HTML 壳（外链同源 `/app.css?v=...` 与 `/app.js?v=...`），体积远低于 72KB。
  */
-export function buildPaPwaHtml({ defaultRelayUrl = "" } = {}) {
-  const styles = buildPaPwaStyles();
-  const script = buildPaPwaScript({ defaultRelayUrl });
+export function buildPaPwaHtml({ defaultRelayUrl = "", inline = false } = {}) {
+  const safeCfg = JSON.stringify({
+    defaultRelayUrl: String(defaultRelayUrl || ""),
+    version: PA_PWA_ASSET_VERSION
+  }).replace(/</g, "\\u003c");
+  const ver = encodeURIComponent(PA_PWA_ASSET_VERSION);
+  const headAssets = inline
+    ? `<style>${buildPaPwaStyles()}</style>`
+    : `<link rel="stylesheet" href="/app.css?v=${ver}" />`;
+  const scriptBlock = inline
+    ? `<script>window.__EQ_PA_CFG__=${safeCfg};</script><script>${buildPaPwaScript({ defaultRelayUrl })}</script>`
+    : `<script>window.__EQ_PA_CFG__=${safeCfg};</script><script src="/app.js?v=${ver}" defer></script>`;
   const body = `<div class="app">
 <header class="top">
 <div class="fx f1">
@@ -78,7 +93,7 @@ export function buildPaPwaHtml({ defaultRelayUrl = "" } = {}) {
 <button type="button" id="brandBtn" class="bb" title="切换机器与会话">
 ${renderEquaxisMarkSvg({ id: "topLogo", size: 22 })}
 <span id="topNodeName" class="bn trunc">Equaxis PA</span>
-<span class="fx xs" style="color:var(--text-muted)"><span id="connDot" class="dot"></span><span id="connText" class="ct">未连接</span></span>
+<span class="fx xs" style="color:var(--text-muted)"><span id="connDot" class="dot"></span><span id="connText" class="ct">未连接</span><span id="transportPill" class="tr-b">中继</span></span>
 </button>
 <button type="button" id="projPill" class="pp" title="切换目标项目"><span id="projLabel" class="trunc">默认目录</span></button>
 </div>
@@ -91,20 +106,38 @@ ${renderEquaxisMarkSvg({ id: "topLogo", size: 22 })}
 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
 <span class="lbl">新对话</span>
 </button>
-<button type="button" id="btnTheme" class="ib" aria-label="切换明暗主题">
+<button type="button" id="btnTheme" class="ib" aria-label="切换界面主题">
 <svg id="themeIcon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></svg>
 </button>
-<button type="button" id="btnLogout" class="ib hidden" aria-label="令牌设置">
+<button type="button" id="btnLogout" class="ib hidden" aria-label="连接与配对设置">
 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
 </button>
 </div>
 </header>
 <main id="authView" class="aw hidden">
 <div class="acrd">
-<div class="fx"><span id="authLogo"></span><div><div class="at">连接 Equaxis PA 中继</div><div id="relayOriginHint" class="sub"></div></div></div>
-<div class="sub">输入配对生成的 Relay Token（仅保存在本机浏览器，不经第三方服务）。</div>
-<input id="tokenInput" class="inp" type="password" placeholder="eqpa_..." autocomplete="off" />
-<button type="button" id="btnConnect" class="btn pri">连接多机舰队</button>
+<div class="fx"><span id="authLogo"></span><div><div class="at">连接 Equaxis 远控工作台</div><div id="relayOriginHint" class="sub"></div></div></div>
+<div id="pairPendingCard" class="pbox hidden">
+<div class="sm-b" style="color:var(--text-strong)">请在已授权电脑确认本次接入</div>
+<div class="sub">核对无误后点击「批准接入」，下方 4 位核对码应与电脑弹窗一致：</div>
+<div id="pairVerifyCode" class="pcode">----</div>
+<div id="pairPendingSub" class="sub">正在等待批准...</div>
+<button type="button" id="pairCancelBtn" class="btn sm">取消配对</button>
+</div>
+<div id="pairCodeSection" class="col" style="gap:10px">
+<div class="sub">输入电脑“远控设置”中的 6 位配对码（5 分钟有效），或扫桌面二维码免填自动接入。</div>
+<input id="pairCodeInput" class="inp mono" type="text" inputmode="numeric" maxlength="6" placeholder="输入 6 位数字配对码" autocomplete="one-time-code" />
+<input id="deviceNameInput" class="inp" type="text" placeholder="本机别名（如：我的手机，可选）" autocomplete="off" />
+<button type="button" id="btnPairCode" class="btn pri">使用 6 位配对码接入</button>
+</div>
+<details id="advAuthDetails" class="adv">
+<summary>高级：自定义 Relay 地址与手工 PA Token</summary>
+<div class="col" style="margin-top:9px;gap:8px">
+<input id="relayInput" class="inp" type="url" placeholder="自定义 Relay（留空使用默认中继）" autocomplete="off" />
+<input id="tokenInput" class="inp" type="password" placeholder="eqpa_... 或旧版全局 PA Token" autocomplete="off" />
+<button type="button" id="btnConnect" class="btn">使用手工密钥连接</button>
+</div>
+</details>
 </div>
 </main>
 <section id="mainView" class="mw hidden">
@@ -165,6 +198,14 @@ ${renderEquaxisMarkSvg({ id: "topLogo", size: 22 })}
 <button type="button" id="btnCloseSidebar" class="ib" aria-label="关闭侧栏">✕</button>
 </div>
 <div class="ssec">
+<div class="slb"><span>界面主题</span></div>
+<div class="thm-g">
+<button type="button" class="thm-b" data-theme-opt="obsidian">暮墨</button>
+<button type="button" class="thm-b" data-theme-opt="celadon">瓷青</button>
+<button type="button" class="thm-b" data-theme-opt="atelier">宣纸</button>
+</div>
+</div>
+<div class="ssec">
 <div class="slb"><span>在线设备</span><span id="fleetCount" class="mono">0/0</span></div>
 <div id="fleetList" class="fl"></div>
 </div>
@@ -186,6 +227,18 @@ ${renderEquaxisMarkSvg({ id: "topLogo", size: 22 })}
 <div class="slb"><span>离线待办队列</span><span id="offlineCount" class="bd warn">0</span></div>
 <div id="offlineList" class="col"></div>
 </div>
+<details id="deviceMgmtDetails" class="ssec">
+<summary class="slb" style="cursor:pointer"><span>设备配对与授权管理</span><span id="devCount" class="mono">0</span></summary>
+<div class="col" style="margin-top:6px;gap:6px">
+<div class="fx fw">
+<button type="button" id="btnGenPairCode" class="btn pri sm f1">生成 6 位配对码</button>
+<button type="button" id="btnRefreshDevices" class="btn sm">刷新列表</button>
+</div>
+<div id="drawerPairTicket" class="pbox hidden"></div>
+<div id="pendingPairsBox" class="col"></div>
+<div id="deviceList" class="col" style="max-height:150px;overflow-y:auto"></div>
+</div>
+</details>
 </aside>
 <aside id="diffDrawer" class="ddr" aria-label="代码变更审查">
 <div class="hd">
@@ -197,5 +250,5 @@ ${renderEquaxisMarkSvg({ id: "topLogo", size: 22 })}
 </aside>
 <div id="toast" class="tst hidden"></div>`.replace(/\n/g, "");
 
-  return `<!doctype html><html lang="zh-CN" data-theme="dark"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" /><meta name="theme-color" content="#15181D" /><meta name="apple-mobile-web-app-capable" content="yes" /><link rel="manifest" href="/manifest.webmanifest" /><title>Equaxis PA</title><style>${styles}</style></head><body>${body}<script>${script}</script></body></html>`;
+  return `<!doctype html><html lang="zh-CN" data-theme="obsidian"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover" /><meta name="theme-color" content="#15181D" /><meta name="apple-mobile-web-app-capable" content="yes" /><link rel="manifest" href="/manifest.webmanifest" /><title>Equaxis PA</title>${headAssets}</head><body>${body}${scriptBlock}</body></html>`;
 }

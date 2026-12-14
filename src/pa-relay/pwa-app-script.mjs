@@ -1,11 +1,12 @@
 /**
- * 构建 Equaxis Mobile PWA 客户端交互脚本（零外部依赖、单文件内联、支持 60fps 流式渲染与完整桌面协议）。
- * 注意：外层 `.mjs` 与生成内联脚本均避免空 catch 块，所有异常捕获均显式处理或带原因标注。
+ * 构建 Equaxis Mobile PWA 客户端交互脚本（零外部依赖、支持 60fps 流式渲染、
+ * 免手填配对、持久待发队列、早期 turn_bound 绑定、断线 seq 补齐与完整桌面协议）。
+ * 注意：外层 `.mjs` 与生成脚本均避免空 catch 块，所有异常捕获均显式处理或带原因标注。
  */
 export function buildPaPwaScript({ defaultRelayUrl = "" } = {}) {
   const safeDefaultUrl = JSON.stringify(String(defaultRelayUrl || ""));
   return `(()=>{
-const DR=${safeDefaultUrl},$=i=>document.getElementById(i);
+const CFG=window.__EQ_PA_CFG__||{},DR=String(CFG.defaultRelayUrl||${safeDefaultUrl}||""),$=i=>document.getElementById(i);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const np=p=>String(p||"").trim().replace(/[\\\\/]+$/,"").replace(/\\\\/g,"/").toLowerCase();
 const bn=p=>{const s=String(p||"").trim().replace(/[\\\\/]+$/,"").split(/[\\\\/]/).filter(Boolean);return s[s.length-1]||String(p||"");};
@@ -13,50 +14,101 @@ const ft=ts=>{if(!ts)return "";const d=typeof ts==="number"?ts:Date.parse(ts);if
 const fd=ms=>!ms||ms<0?"":ms<1e3?Math.round(ms)+"ms":(ms/1e3).toFixed(1)+"s";
 const pj=(s,fb)=>{try{return JSON.parse(s);}catch{return fb;}};
 const lsG=(k,fb="")=>{try{return localStorage.getItem(k)||fb;}catch{return fb;}};
-const lsS=(k,v)=>{try{v?localStorage.setItem(k,v):localStorage.removeItem(k);}catch{return;}};
+const lsS=(k,v)=>{try{v?localStorage.setItem(k,v):localStorage.removeItem(k);return true;}catch{return false;}};
 const B=(c,a,t)=>'<button type="button" class="'+c+'" '+a+">"+t+"</button>";
 const G=(c,t)=>'<span class="bd '+c+'">'+t+"</span>";
 
-let tok=lsG("eq.pa.token");
-if(location.hash.includes("token=")){
-  const m=location.hash.match(/token=([^&]+)/);
-  if(m){tok=decodeURIComponent(m[1]);lsS("eq.pa.token",tok);history.replaceState(null,"",location.pathname+location.search);}
+let tok=lsG("eq.pa.token"),relayOv=lsG("eq.pa.relay");
+let devId=lsG("eq.pa.devId");
+if(!devId){devId="pwa_"+Date.now().toString(36)+"_"+Math.random().toString(36).slice(2,8);lsS("eq.pa.devId",devId);}
+let initPairId="";
+if(location.hash){
+  const hm=location.hash.slice(1);
+  const hp=new URLSearchParams(hm.includes("=")?hm:"");
+  const rParam=hp.get("relay");if(rParam){relayOv=rParam.trim();lsS("eq.pa.relay",relayOv);}
+  const tParam=hp.get("token");if(tParam){tok=tParam.trim();lsS("eq.pa.token",tok);}
+  const pParam=hp.get("pair")||hp.get("pairId");if(pParam&&!tok){initPairId=pParam.trim();}
+  if(tParam||pParam||rParam){history.replaceState(null,"",location.pathname+location.search);}
 }
-let theme=lsG("eq.pa.theme","dark")==="light"?"light":"dark";
+
+const TH_ORDER=["obsidian","celadon","atelier"];
+const TH_META={obsidian:"#15181D",celadon:"#F5F6F8",atelier:"#EFECE4"};
+const normTheme=t=>t==="dark"?"obsidian":t==="light"?"celadon":TH_ORDER.includes(t)?t:"obsidian";
+let theme=normTheme(lsG("eq.pa.theme","obsidian"));
 function applyTheme(t){
-  theme=t==="light"?"light":"dark";
+  theme=normTheme(t);
   document.documentElement.dataset.theme=theme;lsS("eq.pa.theme",theme);
-  const mc=document.querySelector('meta[name="theme-color"]');if(mc)mc.content=theme==="light"?"#F5F6F8":"#15181D";
-  const ic=$("themeIcon");if(ic)ic.innerHTML=theme==="light"?'<path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/>':'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/>';
+  const mc=document.querySelector('meta[name="theme-color"]');if(mc)mc.content=TH_META[theme]||"#15181D";
+  const ic=$("themeIcon");
+  if(ic)ic.innerHTML=theme==="obsidian"
+    ?'<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/>'
+    :'<path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z"/>';
+  document.querySelectorAll("[data-theme-opt]").forEach(el=>{
+    el.classList.toggle("act",el.getAttribute("data-theme-opt")===theme);
+  });
 }
 applyTheme(theme);
 
-let ws=null,retryMs=800,conn="idle",seq=0,follow=true,ttmr=null,stmr=null,drOpen=false;
-let fleet={nodes:[],offlineQueue:[]},nid=lsG("eq.pa.node"),mode="default";
-let mByN=pj(lsG("eq.pa.models","{}"),{}),pByN=pj(lsG("eq.pa.projs","{}"),{});
-let aSid="",aFile="",aCwd="",pTurn=null;
-const ths={},diskS={},models={},pCmds={},synced={},liveA={},resA={},busyA={},askD={},folds={};
+let ws=null,connGen=0,retryMs=500,conn="idle",seq=0,follow=true,ttmr=null,stmr=null,reconnTmr=null,pingTmr=null,missedPongs=0,drOpen=false,navGen=0,composing=false,draftTmr=null;
+let fleet={nodes:[],offlineQueue:[]},nid=lsG("eq.pa.node"),manualOfflineNid="",mode="default";
+let mByN=pj(lsG("eq.pa.models","{}"),{}),pByN=pj(lsG("eq.pa.projs","{}"),{}),drafts=pj(lsG("eq.pa.drafts","{}"),{});
+let outbox=pj(lsG("eq.pa.outbox","[]"),[]);if(!Array.isArray(outbox))outbox=[];
+outbox=outbox.filter(x=>x&&x.cmdId&&Date.now()-(x.createdAt||0)<864e5);
+let aSid="",aFile="",aCwd="",dTurns=[];
+for(const ob of outbox){
+  if(!ob.sessionId&&ob.prompt)dTurns.push({cmdId:ob.cmdId,nid:ob.nodeId,cwd:ob.cwd||"",userMsg:{id:ob.userMsgId||("u_"+ob.cmdId),role:"user",text:ob.prompt,timestamp:ob.createdAt||Date.now(),cmdId:ob.cmdId},navGen:0,stage:ob.stage||"sending",error:ob.error||"",pl:ob.payload});
+}
+const ths={},preBuf={},diskS={},models={},pCmds={},synced={},liveA={},resA={},busyA={},askD={},folds={};
+let devState={devices:[],pendingPairs:[],ticket:null,loading:false},pairState=null,pairPollTmr=null;
 let cSeq=0,cMap={},diff={open:false,loading:false,nid:"",cwd:"",branch:"",status:"",files:[],sf:"",patches:{},err:""};
 
+function saveOutbox(){return lsS("eq.pa.outbox",JSON.stringify(outbox.slice(-30)));}
 function putC(t){const k="k"+(++cSeq);cMap[k]=t;const ks=Object.keys(cMap);if(ks.length>450)delete cMap[ks[0]];return k;}
-function toast(m,ms=2200){const e=$("toast");if(!e)return;e.textContent=m;e.classList.remove("hidden");clearTimeout(ttmr);ttmr=setTimeout(()=>e.classList.add("hidden"),ms);}
+function toast(m,ms=2400){const e=$("toast");if(!e)return;e.textContent=m;e.classList.remove("hidden");clearTimeout(ttmr);ttmr=setTimeout(()=>e.classList.add("hidden"),ms);}
 function copyTx(t){if(navigator.clipboard?.writeText)navigator.clipboard.writeText(t).then(()=>toast("已复制")).catch(()=>fbCopy(t));else fbCopy(t);}
 function fbCopy(t){const a=document.createElement("textarea");a.value=t;a.style.cssText="position:fixed;opacity:0;left:-9999px";document.body.appendChild(a);a.select();try{document.execCommand("copy");toast("已复制");}catch{toast("复制失败");}document.body.removeChild(a);}
-const baseUrl=()=>DR||location.origin;
+const baseUrl=()=>(relayOv||DR||location.origin).replace(/\\/+$/,"");
 const wsUrl=()=>{const u=new URL(baseUrl());u.protocol=u.protocol==="https:"?"wss:":"ws:";u.pathname=u.pathname.replace(/\\/+$/,"")+"/ws/client";u.searchParams.set("token",tok);return u.toString();};
 const curN=()=>fleet.nodes.find(n=>n.nodeId===nid)||fleet.nodes[0]||null;
 const curCwd=()=>$("projectSelect")?.value||curN()?.projects?.[0]?.path||"";
 const eqMark=(s,k)=>'<svg viewBox="0 0 100 100" width="'+s+'" height="'+s+'" fill="none" aria-hidden="true"'+(k?' class="eq-mark-thinking"':"")+'>'+($("topLogo")?.innerHTML||"")+"</svg>";
 const dStat=(a,r)=>(a||r)?'<span class="mono">'+(a?'<span style="color:var(--diff-add-text)">+'+a+"</span> ":"")+(r?'<span style="color:var(--diff-del-text)">-'+r+"</span>":"")+"</span>":"";
+const stageLabel=st=>st==="received"?"电脑已接收":st==="preparing_runtime"?"正在准备运行时...":st==="queued"?"已入离线队列":st==="bound"?"运行中":st==="failed"?"发送失败":"正在发送...";
 
-function sendCmd(action,payload,meta){
+function draftKey(){return (nid||"_")+":"+np(curCwd())+":"+(aSid||"__new__");}
+function flushDraft(){
+  const ta=$("promptBox");if(!ta)return;
+  const k=draftKey(),v=ta.value;
+  if(v.trim())drafts[k]=v;else delete drafts[k];
+  lsS("eq.pa.drafts",JSON.stringify(drafts));
+}
+function restoreDraft(){
+  const ta=$("promptBox");if(!ta)return;
+  const v=drafts[draftKey()]||"";
+  ta.value=v;ta.style.height="auto";if(v)ta.style.height=Math.min(136,ta.scrollHeight)+"px";
+}
+
+function sendRawCmd(cmdId,action,payload,meta,timeoutMs=25000){
   if(!ws||ws.readyState!==1)return "";
   const id=nid||curN()?.nodeId||"";if(!id)return "";
-  const cmdId="c_"+Date.now().toString(36)+"_"+(++seq).toString(36);
-  pCmds[cmdId]={action,nid:id,meta:meta||{},ts:Date.now()};
-  const ks=Object.keys(pCmds);if(ks.length>80)for(const k of ks)if(Date.now()-pCmds[k].ts>6e4)delete pCmds[k];
+  const rec={action,nid:id,meta:meta||{},ts:Date.now(),tmr:null};
+  if(timeoutMs>0){
+    rec.tmr=setTimeout(()=>{
+      const p=pCmds[cmdId];if(!p)return;
+      delete pCmds[cmdId];
+      if(action==="dispatch_task"||action==="send_prompt"){
+        onDispatchError(id,cmdId,p.meta,"等待回执超时，请点击核对或重试");
+      }
+    },timeoutMs);
+  }
+  pCmds[cmdId]=rec;
+  const ks=Object.keys(pCmds);if(ks.length>80)for(const k of ks)if(Date.now()-pCmds[k].ts>6e4){clearTimeout(pCmds[k].tmr);delete pCmds[k];}
   ws.send(JSON.stringify({type:"client_cmd",cmdId,nodeId:id,action,payload:payload||{}}));
   return cmdId;
+}
+function sendCmd(action,payload,meta){
+  const cmdId="c_"+Date.now().toString(36)+"_"+(++seq).toString(36);
+  return sendRawCmd(cmdId,action,payload,meta,action==="dispatch_task"||action==="send_prompt"?25000:0);
 }
 function sendApp(n,s,id,decision,rv){
   busyA[id]=true;rApps();
@@ -64,12 +116,12 @@ function sendApp(n,s,id,decision,rv){
 }
 function eTh(n,s){
   const k=n+":"+s;
-  if(!ths[k])ths[k]={sessionId:s,sessionFile:"",cwd:"",messages:[],total:0,loadedStart:0,hasMore:false,loadingHistory:false,loadedOnce:false,isRunning:false,modelLabel:""};
+  if(!ths[k])ths[k]={sessionId:s,sessionFile:"",cwd:"",messages:[],total:0,loadedStart:0,hasMore:false,loadingHistory:false,loadedOnce:false,isRunning:false,modelLabel:"",streamId:"",lastSeq:0};
   return ths[k];
 }
 const aTh=()=>nid&&aSid?ths[nid+":"+aSid]||null:null;
 function isRun(){
-  if(aTh()?.isRunning||(pTurn&&pTurn.nid===nid))return true;
+  if(aTh()?.isRunning||dTurns.some(t=>t.nid===nid&&t.stage!=="failed"))return true;
   const c=curN();if(aSid&&c?.sessions?.some(s=>s.sessionId===aSid&&s.isRunning))return true;
   return !aSid&&Boolean(c?.runningCount>0);
 }
@@ -122,8 +174,17 @@ function rTool(t){
 }
 
 function rMsg(m){
-  if(m.role==="user")return '<div class="mu" data-mid="'+esc(m.id)+'">'+esc(m.text)+"</div>";
-  if(m.role==="system")return '<div class="ms'+(m.isError?" err":"")+'" data-mid="'+esc(m.id)+'">'+esc(m.text)+"</div>";
+  if(m.role==="user"){
+    const ob=m.cmdId?outbox.find(x=>x.cmdId===m.cmdId):null;
+    const stH=ob?'<div class="ob-st">'+G(ob.stage==="failed"?"dn":ob.stage==="received"||ob.stage==="bound"?"ok":"warn",stageLabel(ob.stage))+(ob.stage==="failed"||ob.stage==="sending"?B("btn sm",'data-check-cmd="'+esc(ob.cmdId)+'"',"核对状态"):"")+"</div>":"";
+    return '<div class="col" style="align-items:flex-end;gap:2px" data-mid="'+esc(m.id)+'"><div class="mu">'+esc(m.text)+"</div>"+stH+"</div>";
+  }
+  if(m.role==="system"){
+    if(m.retryCmdId){
+      return '<div class="eb" data-mid="'+esc(m.id)+'"><span class="eb-tx">'+esc(m.text)+'</span><div class="fx">'+B("btn sm",'data-check-cmd="'+esc(m.retryCmdId)+'"',"核对")+B("btn pri sm",'data-retry-cmd="'+esc(m.retryCmdId)+'"',"重试")+"</div></div>";
+    }
+    return '<div class="ms'+(m.isError?" err":"")+'" data-mid="'+esc(m.id)+'">'+esc(m.text)+"</div>";
+  }
   const hasK=Boolean(m.thinking?.trim()),kSt=Boolean(m.streaming&&m._kS),kOp=folds["k:"+m.id]!==undefined?folds["k:"+m.id]:kSt;
   let kHtml="";
   if(hasK){
@@ -158,6 +219,47 @@ function parseOpt(raw){
   const s=String(raw||""),nl=s.indexOf("\\n"),h=nl===-1?s.trim():s.slice(0,nl).trim(),d=nl===-1?"":s.slice(nl+1).trim();
   const re=/\\s*(?:\\(\\s*recommended\\s*\\)|[（(]\\s*推荐\\s*[）)])\\s*$/i,rec=re.test(h);
   return {label:(rec?h.replace(re,"").trim():h)||h,desc:d,rec};
+}
+
+function pickActiveNode(){
+  const nodes=fleet.nodes||[];if(!nodes.length)return;
+  const cur=nodes.find(n=>n.nodeId===nid);
+  if(!cur){
+    const firstOn=nodes.find(n=>n.online&&n.runningCount>0)||nodes.find(n=>n.online)||nodes[0];
+    if(firstOn){nid=firstOn.nodeId;lsS("eq.pa.node",nid);}
+    return;
+  }
+  if(!cur.online&&cur.nodeId!==manualOfflineNid){
+    const bestOn=nodes.find(n=>n.online&&n.runningCount>0)||nodes.find(n=>n.online);
+    if(bestOn&&bestOn.nodeId!==cur.nodeId){
+      nid=bestOn.nodeId;aSid="";aFile="";aCwd="";navGen++;
+      lsS("eq.pa.node",nid);
+      toast("上次节点已离线，已自动切至在线节点 "+(bestOn.name||bestOn.nodeId));
+    }
+  }
+}
+
+function rAuth(){
+  $("relayOriginHint").textContent="当前中继: "+baseUrl();
+  const pending=Boolean(pairState);
+  $("pairPendingCard").classList.toggle("hidden",!pending);
+  $("pairCodeSection").classList.toggle("hidden",pending);
+  if(pending){
+    $("pairVerifyCode").textContent=pairState.verifyCode||"----";
+    $("pairPendingSub").textContent=pairState.statusText||"等待电脑确认配对请求...";
+  }
+}
+
+function rDevices(){
+  const cnt=(devState.devices?.length||0)+(devState.pendingPairs?.length||0);
+  $("devCount").textContent=String(cnt);
+  const tBox=$("drawerPairTicket");
+  if(devState.ticket){
+    tBox.classList.remove("hidden");
+    tBox.innerHTML='<div class="sub">在另一台手机/电脑输入以下 6 位配对码</div><div class="pcode">'+esc(devState.ticket.pairCode)+'</div><div class="sub">5 分钟有效，可随时关闭</div>';
+  }else{tBox.classList.add("hidden");tBox.innerHTML="";}
+  $("pendingPairsBox").innerHTML=(devState.pendingPairs||[]).map(p=>'<div class="dv-i"><div class="f1"><div class="sm-b trunc">'+esc(p.deviceName||p.deviceId)+" · "+G("acc","核对码 "+esc(p.verifyCode))+'</div><div class="sub" style="font-size:10.5px">'+esc(p.role)+" · "+esc(p.platform||"")+'</div></div><div class="fx">'+B("btn ok sm",'data-approve-pair="'+esc(p.pairId)+'"',"批准")+B("btn dn sm",'data-reject-pair="'+esc(p.pairId)+'"',"拒绝")+"</div></div>").join("");
+  $("deviceList").innerHTML=(devState.devices||[]).length?(devState.devices||[]).map(d=>'<div class="dv-i"><div class="f1"><div class="fx"><span class="dot '+(d.online?"ok":"")+'"></span><span class="sm-b trunc">'+esc(d.name||d.deviceId)+"</span>"+(d.deviceId===devId?G("acc","当前"):"")+G("",esc(d.role))+'</div><div class="sub mono" style="font-size:10.5px">'+esc(d.deviceId)+"</div></div>"+(d.revokedAt?G("dn","已撤销"):B("btn dn sm",'data-revoke-dev="'+esc(d.deviceId)+'"',"撤销"))+"</div>").join(""):'<div class="sub">'+(devState.loading?"正在读取授权设备...":"暂无单设备记录或旧版全局 Token 模式")+"</div>";
 }
 
 function rTop(){
@@ -212,7 +314,7 @@ function rSide(){
   $("fleetList").innerHTML=nodes.length?nodes.map(n=>{
     const act=n.nodeId===nid?" act":"",off=n.online?"":" off",apps=getApps(n).length;
     return B("nr"+act+off,'data-nid="'+esc(n.nodeId)+'"','<div class="fx f1"><span class="dot '+(n.online?(apps?"warn":"ok"):"")+'"></span><div class="f1"><div class="sm-b trunc">'+esc(n.name||n.nodeId)+'</div><div class="sub" style="font-size:10.5px">'+esc(n.platform||"")+(n.online?" · 在线":" · 离线")+'</div></div></div><div class="fx xs">'+(n.online&&n.warmPool?.ready?G("ok","⚡热"):"")+(n.runningCount>0?G("acc","运行 "+n.runningCount):"")+(apps>0?G("dn","审批 "+apps):"")+"</div>");
-  }).join(""):'<div class="sub">暂无接入设备，请在主机运行 equaxis pa link</div>';
+  }).join(""):'<div class="sub">暂无接入设备，请在电脑「远控设置」开启</div>';
 
   const cur=curN(),projs=cur?.projects||[],sel=$("projectSelect"),prev=sel.value||pByN[cur?.nodeId||""]||"";
   sel.innerHTML=projs.length?projs.map(p=>'<option value="'+esc(p.path)+'">'+esc(p.name)+" — "+esc(p.path)+"</option>").join(""):'<option value="">默认目录</option>';
@@ -235,12 +337,24 @@ function rSide(){
   $("offlineBox").classList.toggle("hidden",!oq.length);$("offlineCount").textContent=String(oq.length);
   $("offlineList").innerHTML=oq.map(it=>{
     const nd=fleet.nodes.find(n=>n.nodeId===it.nodeId);
-    return '<div class="oq"><div class="f1"><div class="sm-b">['+esc(nd?.name||it.nodeId)+"] "+(nd?.online?G("ok","已上线"):G("","离线等待"))+'</div><div class="sub trunc">'+esc(it.payload?.prompt||"")+'</div></div><div class="fx">'+(nd?.online?B("btn pri sm",'data-qrun="'+esc(it.id)+'"',"执行"):"")+B("btn sm",'data-qdel="'+esc(it.id)+'"',"删")+"</div></div>";
+    return '<div class="oq"><div class="f1"><div class="sm-b">['+esc(nd?.name||it.nodeId)+"] "+(it.status==="delivering"?G("warn","投递中"):nd?.online?G("ok","已上线"):G("","离线等待"))+'</div><div class="sub trunc">'+esc(it.payload?.prompt||"")+'</div></div><div class="fx">'+(nd?.online?B("btn pri sm",'data-qrun="'+esc(it.id)+'"',"执行"):"")+B("btn sm",'data-qdel="'+esc(it.id)+'"',"删")+"</div></div>";
   }).join("");
+  rDevices();
 }
 
 function rThread(){
-  const th=aTh(),pend=pTurn&&pTurn.nid===nid&&!aSid?[pTurn.userMsg]:[];
+  const th=aTh(),nodeDrafts=dTurns.filter(t=>t.nid===nid);
+  const pend=[];
+  if(!aSid){
+    for(const dt of nodeDrafts){
+      pend.push(dt.userMsg);
+      if(dt.error){
+        pend.push({id:"err_"+dt.cmdId,role:"system",text:"[派单失败] "+dt.error,isError:true,retryCmdId:dt.cmdId,timestamp:Date.now()});
+      }else if(dt.stage==="preparing_runtime"||dt.stage==="received"||dt.stage==="queued"){
+        pend.push({id:"st_"+dt.cmdId,role:"system",text:stageLabel(dt.stage),isError:false,timestamp:Date.now()});
+      }
+    }
+  }
   const msgs=th?th.messages:pend,showW=!aSid&&!msgs.length&&!th?.loadingHistory;
   $("welcomeView").classList.toggle("hidden",!showW);$("loadOlderWrap").classList.toggle("hidden",!th?.hasMore);
   $("messagesList").innerHTML=th?.loadingHistory&&!msgs.length?'<div class="sub" style="text-align:center;padding:24px 0">正在加载会话记录...</div>':msgs.map(rMsg).join("");
@@ -264,7 +378,7 @@ function rComp(){
   if(ck&&[...sel.options].some(o=>o.value===ck))sel.value=ck;
   const cur=curN(),wp=cur?.warmPool||{},cwd=curCwd(),wm=Boolean(cur?.online&&wp.ready&&(!wp.cwd||!cwd||np(wp.cwd)===np(cwd)));
   const p=$("warmPill");p.className="wp"+(wm?" ok":wp.warming?" warn":"");
-  p.textContent=!cur?.online?"离线队列":wm?"⚡ 热池命中":wp.warming?"⚡ 预热中":"⚡ 预热";
+  p.textContent=!cur?.online?"离线队列":wm?"⚡ 热池就绪":wp.warming?"⚡ 预热中":"⚡ 预热";
   $("promptBox").placeholder=run?"输入纠偏指令（发送将 steer 当前运行）...":"向当前节点派发任务或提问...";
 }
 
@@ -289,8 +403,8 @@ function rAll(){
   const ok=Boolean(tok);
   $("authView").classList.toggle("hidden",ok);$("mainView").classList.toggle("hidden",!ok);
   $("composer").classList.toggle("hidden",!ok);$("btnLogout").classList.toggle("hidden",!ok);
-  if(!ok){$("relayOriginHint").textContent="当前中继: "+baseUrl();return;}
-  if(!fleet.nodes.some(n=>n.nodeId===nid)&&fleet.nodes[0])nid=fleet.nodes[0].nodeId;
+  if(!ok){rAuth();return;}
+  pickActiveNode();
   if(nid)lsS("eq.pa.node",nid);
   rTop();rSide();rApps();rThread();rComp();rDiff();
 }
@@ -301,11 +415,90 @@ function syncNode(id){
   diskS[id]={...(diskS[id]||{sessions:[]}),loading:true};
   sendCmd("list_sessions",{...(cwd?{cwd}:{}),limit:30,...(q?{query:q}:{})});
   sendCmd("get_models",{...(cwd?{cwd}:{})});
+  if(aSid&&aSid!=="__node__"&&id===nid){
+    const th=eTh(id,aSid);
+    if(th.streamId&&th.lastSeq>0){
+      sendCmd("resume_session",{sessionId:aSid,streamId:th.streamId,lastSeq:th.lastSeq},{sessionId:aSid});
+    }
+  }
+}
+
+function updateOutboxStage(cmdId,patch){
+  const ob=outbox.find(x=>x.cmdId===cmdId);
+  if(ob){Object.assign(ob,patch);saveOutbox();}
+  return ob;
+}
+
+function onDispatchError(nodeId,cmdId,meta,errMsg){
+  updateOutboxStage(cmdId,{stage:"failed",error:errMsg});
+  const dt=dTurns.find(x=>x.cmdId===cmdId);
+  if(dt){
+    dt.stage="failed";dt.error=errMsg;
+  }else{
+    const sid=meta?.prevSid||meta?.sessionId||(nodeId===nid&&aSid?aSid:"");
+    if(sid){
+      const th=eTh(nodeId,sid);
+      if(!th.messages.some(m=>m.retryCmdId===cmdId)){
+        th.messages.push({id:"err_"+cmdId,role:"system",text:"[派单失败] "+errMsg,isError:true,retryCmdId:cmdId,timestamp:Date.now()});
+      }
+    }
+  }
+  toast("派单失败: "+errMsg,3200);
+  rAll();
+}
+
+function onDispatchAck(f){
+  const cmdId=String(f.cmdId||""),stage=String(f.stage||"received");
+  if(!cmdId)return;
+  if(pCmds[cmdId]?.tmr){clearTimeout(pCmds[cmdId].tmr);pCmds[cmdId].tmr=null;}
+  updateOutboxStage(cmdId,{stage,error:""});
+  const dt=dTurns.find(x=>x.cmdId===cmdId);
+  if(dt&&dt.stage!=="bound"){dt.stage=stage;dt.error="";}
+  if(stage==="preparing_runtime"||stage==="received"||stage==="queued"){
+    rThread();rComp();
+  }
+}
+
+function onTurnBound(f){
+  const cmdId=String(f.cmdId||""),sid=String(f.sessionId||""),nodeId=String(f.nodeId||nid||""),turnId=String(f.turnId||"");
+  if(!sid||!nodeId)return;
+  if(cmdId&&pCmds[cmdId]?.tmr){clearTimeout(pCmds[cmdId].tmr);pCmds[cmdId].tmr=null;}
+  const ob=cmdId?updateOutboxStage(cmdId,{sessionId:sid,turnId,stage:"bound",error:""}):null;
+  const idx=cmdId?dTurns.findIndex(x=>x.cmdId===cmdId):-1;
+  const dt=idx>=0?dTurns.splice(idx,1)[0]:null;
+  const th=eTh(nodeId,sid);
+  if(f.sessionFile)th.sessionFile=f.sessionFile;
+  if(f.cwd)th.cwd=f.cwd;
+  const uMsg=dt?.userMsg||pCmds[cmdId]?.meta?.userMsg;
+  if(uMsg&&!th.messages.some(m=>m.id===uMsg.id)){
+    const insertIdx=th.messages.findIndex(m=>m.role==="assistant"&&m.timestamp>=uMsg.timestamp-2e3);
+    if(insertIdx>=0)th.messages.splice(insertIdx,0,uMsg);else th.messages.push(uMsg);
+  }
+  if(turnId&&preBuf[turnId]){
+    const queued=preBuf[turnId];delete preBuf[turnId];
+    for(const ev of queued)onNodeEv(nodeId,{...ev,sessionId:sid});
+  }
+  const stayOnDraft=dt?dt.navGen===navGen:(!aSid&&nodeId===nid&&ob);
+  if(stayOnDraft&&nodeId===nid){
+    aSid=sid;aFile=f.sessionFile||th.sessionFile||"";aCwd=f.cwd||th.cwd||curCwd();
+    flushDraft();
+  }
+  if(cmdId&&pCmds[cmdId])pCmds[cmdId].meta.boundShown=true;
+  rAll();
 }
 
 function onNodeEv(n,ev){
   if(!ev||typeof ev!=="object")return;
-  const sid=String(ev.sessionId||"")||(n===nid?aSid:"")||"__node__",th=eTh(n,sid),act=n===nid&&sid===aSid,tp=ev.type;
+  if(!ev.sessionId&&ev.turnId){
+    const k=String(ev.turnId);if(!preBuf[k])preBuf[k]=[];if(preBuf[k].length<200)preBuf[k].push(ev);
+    return;
+  }
+  const sid=String(ev.sessionId||"")||(n===nid?aSid:"")||"__node__";
+  const th=eTh(n,sid),act=n===nid&&sid===aSid,tp=ev.type;
+  if(ev.streamId&&typeof ev.seq==="number"){
+    if(th.streamId===ev.streamId&&ev.seq<=th.lastSeq)return;
+    th.streamId=String(ev.streamId);th.lastSeq=Math.max(th.lastSeq||0,ev.seq);
+  }
   const getA=(mid,lbl)=>{
     let m=mid?th.messages.find(x=>x.id===mid):null;
     if(!m){const l=th.messages[th.messages.length-1];if(l?.role==="assistant"&&l.streaming)m=l;}
@@ -340,50 +533,96 @@ function onNodeEv(n,ev){
 }
 
 function onCmdRes(f){
-  const req=f.cmdId?pCmds[f.cmdId]:null;if(f.cmdId)delete pCmds[f.cmdId];
+  const req=f.cmdId?pCmds[f.cmdId]:null;
+  if(f.cmdId){if(pCmds[f.cmdId]?.tmr)clearTimeout(pCmds[f.cmdId].tmr);delete pCmds[f.cmdId];}
   const d=f.data||{},nodeId=f.nodeId||req?.nid||nid,ac=f.action;
   if(ac==="list_sessions"){if(f.ok&&Array.isArray(d.sessions))diskS[nodeId]={sessions:d.sessions,total:Number(d.total??d.sessions.length),loading:false};else if(diskS[nodeId])diskS[nodeId].loading=false;if(nodeId===nid)rSide();return;}
   if(ac==="get_models"){if(f.ok&&Array.isArray(d.models)){models[nodeId]={models:d.models,defaultProvider:d.defaultProvider||"",defaultModel:d.defaultModel||""};if(nodeId===nid)rComp();}return;}
+  if(ac==="resume_session"){
+    const sid=String(d.sessionId||req?.meta?.sessionId||aSid||"");if(!sid)return;
+    if(!f.ok||d.snapshotRequired){
+      const th=eTh(nodeId,sid);
+      sendCmd("get_session_history",{sessionId:sid,...(th.sessionFile?{sessionFile:th.sessionFile}:{}),limit:40},{sessionId:sid});
+      return;
+    }
+    const evs=Array.isArray(d.events)?d.events:[];
+    for(const ev of evs)onNodeEv(nodeId,{...ev,sessionId:sid});
+    return;
+  }
+  if(ac==="dispatch_status"){
+    const cid=String(d.cmdId||req?.meta?.checkCmdId||"");if(!cid)return;
+    const st=String(d.status||"unknown");
+    if(st==="completed"&&d.result?.sessionId){
+      const rSid=String(d.result.sessionId);
+      outbox=outbox.filter(x=>x.cmdId!==cid);saveOutbox();
+      const idx=dTurns.findIndex(x=>x.cmdId===cid);
+      const dt=idx>=0?dTurns.splice(idx,1)[0]:null;
+      if(nodeId===nid&&dt?.userMsg){selSess(rSid,d.result.sessionFile||"",d.result.cwd||curCwd());return;}
+      toast("核对结果：任务已完成");rAll();
+    }else if(st==="failed"){
+      onDispatchError(nodeId,cid,req?.meta,String(d.error||"对端执行失败"));
+    }else if(st==="running"||st==="preparing_runtime"||st==="received"){
+      updateOutboxStage(cid,{stage:st});toast("核对结果："+stageLabel(st));rAll();
+    }else{
+      toast("核对结果：节点暂无该指令记录，可点重试");
+    }
+    return;
+  }
   if(ac==="get_session_history"){
     const sid=String(d.sessionId||req?.meta?.sessionId||aSid||"");if(!sid)return;
-    const th=eTh(f.nodeId,sid);th.loadingHistory=false;th.loadedOnce=true;
-    if(!f.ok){if(f.nodeId===nid&&sid===aSid){toast(f.error||"加载失败");rThread();}return;}
+    const th=eTh(nodeId,sid);th.loadingHistory=false;th.loadedOnce=true;
+    if(!f.ok){if(nodeId===nid&&sid===aSid){toast(f.error||"加载失败");rThread();}return;}
     if(d.sessionFile){th.sessionFile=d.sessionFile;if(sid===aSid)aFile=d.sessionFile;}
     if(d.cwd){th.cwd=d.cwd;if(sid===aSid)aCwd=d.cwd;}
     if(d.permissionMode&&sid===aSid)mode=d.permissionMode;
-    if(d.model&&f.nodeId===nid){
-      if(typeof d.model==="object"&&d.model.provider&&d.model.id)mByN[f.nodeId]=d.model.provider+"::"+d.model.id;
-      else if(typeof d.model==="string"&&d.model.includes("/")){const i=d.model.indexOf("/");mByN[f.nodeId]=d.model.slice(0,i)+"::"+d.model.slice(i+1);}
+    if(d.model&&nodeId===nid){
+      if(typeof d.model==="object"&&d.model.provider&&d.model.id)mByN[nodeId]=d.model.provider+"::"+d.model.id;
+      else if(typeof d.model==="string"&&d.model.includes("/")){const i=d.model.indexOf("/");mByN[nodeId]=d.model.slice(0,i)+"::"+d.model.slice(i+1);}
     }
     const inc=(d.messages||[]).map(nMsg),tot=Number(d.total??d.totalMessages??inc.length),seen=new Set(inc.map(m=>m.id));
     if(req?.meta?.older){
       th.messages=[...inc.filter(m=>!th.messages.some(x=>x.id===m.id)),...th.messages];
       th.loadedStart=typeof d.startIndex==="number"?d.startIndex:typeof d.offset==="number"?d.offset:Math.max(0,(th.loadedStart||tot)-inc.length);
       th.hasMore=Boolean(d.hasMore??d.hasMoreBefore??(th.loadedStart>0));
-      if(f.nodeId===nid&&sid===aSid){const sc=$("threadScroll"),ph=req.meta.prevH||0;rThread();sc.scrollTop=Math.max(0,sc.scrollHeight-ph);}
+      if(nodeId===nid&&sid===aSid){const sc=$("threadScroll"),ph=req.meta.prevH||0;rThread();sc.scrollTop=Math.max(0,sc.scrollHeight-ph);}
     }else{
       const tail=th.isRunning?th.messages.filter(m=>m.streaming&&!seen.has(m.id)):[];
       th.messages=[...inc,...tail];th.loadedStart=typeof d.startIndex==="number"?d.startIndex:typeof d.offset==="number"?d.offset:Math.max(0,tot-inc.length);
       th.hasMore=Boolean(d.hasMore??d.hasMoreBefore??(th.loadedStart>0));
-      if(f.nodeId===nid&&sid===aSid){follow=true;rThread();rComp();rTop();}
+      if(nodeId===nid&&sid===aSid){follow=true;rThread();rComp();rTop();}
     }
     return;
   }
   if(ac==="dispatch_task"||ac==="send_prompt"){
-    if(f.ok&&f.queuedOffline){if(pTurn?.cmdId===f.cmdId)pTurn=null;toast("节点离线，已加入队列");rAll();return;}
-    if(f.ok&&d.sessionId){
-      const sid=String(d.sessionId),th=eTh(f.nodeId,sid),uMsg=req?.meta?.userMsg;
-      if(d.sessionFile)th.sessionFile=d.sessionFile;if(d.cwd)th.cwd=d.cwd;
-      if(uMsg&&!req?.meta?.prevSid&&!th.messages.some(m=>m.id===uMsg.id)){const idx=th.messages.findIndex(m=>m.role==="assistant"&&m.timestamp>=uMsg.timestamp-2e3);if(idx>=0)th.messages.splice(idx,0,uMsg);else th.messages.push(uMsg);}
-      if(pTurn?.cmdId===f.cmdId)pTurn=null;
-      if(f.nodeId===nid){aSid=sid;aFile=d.sessionFile||th.sessionFile||"";aCwd=d.cwd||th.cwd||curCwd();toast(d.reused?"⚡ 同会话续聊":d.warmHit?"⚡ 热池命中":"已派发");sendCmd("list_sessions",{...(aCwd?{cwd:aCwd}:{}),limit:30});rAll();}
-      return;
+    if(f.ok&&f.queuedOffline){
+      updateOutboxStage(f.cmdId,{stage:"queued"});
+      const dt=dTurns.find(x=>x.cmdId===f.cmdId);if(dt)dt.stage="queued";
+      toast("节点离线，已加入中继队列");rAll();return;
     }
-    if(!f.ok){if(pTurn?.cmdId===f.cmdId)pTurn=null;eTh(f.nodeId||nid,req?.meta?.prevSid||aSid||"__node__").messages.push({id:"err_"+Date.now(),role:"system",text:"[派单失败] "+(f.error||"未知错误"),isError:true,timestamp:Date.now()});rAll();}
+    if(f.ok&&d.sessionId){
+      const sid=String(d.sessionId),th=eTh(nodeId,sid),uMsg=req?.meta?.userMsg;
+      const dIdx=dTurns.findIndex(x=>x.cmdId===f.cmdId);if(dIdx>=0)dTurns.splice(dIdx,1);
+      outbox=outbox.filter(x=>x.cmdId!==f.cmdId);saveOutbox();
+      if(d.sessionFile)th.sessionFile=d.sessionFile;if(d.cwd)th.cwd=d.cwd;
+      if(uMsg&&!req?.meta?.prevSid&&!th.messages.some(m=>m.id===uMsg.id)){
+        const idx=th.messages.findIndex(m=>m.role==="assistant"&&m.timestamp>=uMsg.timestamp-2e3);
+        if(idx>=0)th.messages.splice(idx,0,uMsg);else th.messages.push(uMsg);
+      }
+      const sameView=req?.meta?.navGen===undefined||req.meta.navGen===navGen;
+      if(nodeId===nid&&sameView&&(!aSid||aSid===sid||req?.meta?.prevSid===aSid)){
+        aSid=sid;aFile=d.sessionFile||th.sessionFile||"";aCwd=d.cwd||th.cwd||curCwd();
+        sendCmd("list_sessions",{...(aCwd?{cwd:aCwd}:{}),limit:30});
+      }
+      if(!req?.meta?.boundShown){
+        toast(d.reused?"⚡ 同会话续聊":d.warmHit?"⚡ 热池命中":"已派发");
+      }
+      rAll();return;
+    }
+    if(!f.ok){onDispatchError(nodeId,String(f.cmdId||""),req?.meta,String(f.error||"未知错误"));return;}
     return;
   }
   if(ac==="set_mode"||ac==="set_model"){toast(f.ok?(ac==="set_mode"?"已切换权限模式":"已切换模型"):(f.error||"切换失败"));return;}
-  if(ac==="prewarm"){toast(f.ok?(d.skipped?"直连就绪":"⚡ 预热已触发"):(f.error||"预热失败"));return;}
+  if(ac==="prewarm"){toast(f.ok?(d.warmPool?.ready||d.reusedWarm?"⚡ 热池就绪":"⚡ 预热已完成"):(f.error||"预热失败"));return;}
   if(ac==="get_diff"){
     diff.loading=false;if(!f.ok){diff.err=f.error||"拉取失败";rDiff();return;}
     diff.err="";diff.branch=d.branch||"";diff.status=d.status||"";
@@ -396,14 +635,91 @@ function onCmdRes(f){
 }
 function loadDiffF(fp){if(!fp||diff.patches[fp])return;diff.patches[fp]={loading:true,patch:""};rDiff();sendCmd("get_diff_file",{cwd:diff.cwd||curCwd(),filePath:fp},{filePath:fp});}
 
+async function apiReq(path,method="GET",body=null,withAuth=true){
+  const hd={"Content-Type":"application/json"};
+  if(withAuth&&tok)hd["Authorization"]="Bearer "+tok;
+  const res=await fetch(baseUrl()+path,{method,headers:hd,...(body?{body:JSON.stringify(body)}:{})});
+  const data=await res.json().catch(()=>({ok:false,error:"响应解析失败"}));
+  if(!res.ok||data?.ok===false)throw new Error(data?.error||("HTTP "+res.status));
+  return data;
+}
+
+function stopPairPoll(){clearInterval(pairPollTmr);pairPollTmr=null;}
+async function startPairClaim({pairId,pairCode}){
+  try{
+    stopPairPoll();
+    const dn=($("deviceNameInput")?.value||"").trim()||("手机网页 · "+(navigator.platform||"Web").slice(0,16));
+    const res=await apiReq("/api/pair/claim","POST",{...(pairId?{pairId}:{}),...(pairCode?{pairCode}:{}),deviceId:devId,deviceName:dn,role:"client",platform:"web"},false);
+    pairState={pairId:res.pairId,verifyCode:res.verifyCode,statusText:"请在已授权电脑确认接入..."};
+    rAuth();
+    pairPollTmr=setInterval(async()=>{
+      if(!pairState||tok){stopPairPoll();return;}
+      try{
+        const st=await apiReq("/api/pair/status?pairId="+encodeURIComponent(pairState.pairId)+"&deviceId="+encodeURIComponent(devId),"GET",null,false);
+        if(st.status==="approved"&&st.deviceToken){
+          stopPairPoll();pairState=null;tok=st.deviceToken;lsS("eq.pa.token",tok);
+          toast("配对成功，正在接入舰队");rAll();connectWs();
+        }else if(st.status==="rejected"||st.status==="expired"){
+          stopPairPoll();pairState=null;toast(st.status==="rejected"?"电脑已拒绝本次配对":"配对票据已过期，请重试",3000);rAuth();
+        }
+      }catch(err){
+        if(String(err.message||"").includes("pair_not_found")){stopPairPoll();pairState=null;toast("配对票据失效或不存在");rAuth();}
+      }
+    },1500);
+  }catch(err){
+    pairState=null;toast("配对请求失败: "+(err instanceof Error?err.message:String(err)),3200);rAuth();
+  }
+}
+
+async function refreshDevices(){
+  if(!tok)return;
+  devState.loading=true;rDevices();
+  try{
+    const res=await apiReq("/api/devices","GET");
+    devState.devices=Array.isArray(res.devices)?res.devices:[];
+    devState.pendingPairs=Array.isArray(res.pendingPairs)?res.pendingPairs:[];
+  }catch(err){
+    toast("刷新设备列表失败: "+(err instanceof Error?err.message:String(err)));
+  }finally{devState.loading=false;rDevices();}
+}
+
+function stopKeepalive(){clearInterval(pingTmr);pingTmr=null;missedPongs=0;}
+function startKeepalive(myGen){
+  stopKeepalive();
+  pingTmr=setInterval(()=>{
+    if(myGen!==connGen||!ws||ws.readyState!==1)return;
+    if(document.visibilityState!=="visible")return;
+    if(missedPongs>=2){
+      stopKeepalive();
+      try{ws.close(4000,"Keepalive timeout");}catch(err){/* catch-ok: 心跳超时主动重连 */void err;}
+      return;
+    }
+    missedPongs+=1;
+    try{ws.send(JSON.stringify({type:"ping",ts:Date.now()}));}catch(err){/* catch-ok: 发送 ping 异常等待关闭事件 */void err;}
+  },15000);
+}
+
 function connectWs(){
   if(!tok)return;
-  try{ws?.close();}catch(err){/* catch-ok: 关闭旧连接触发重连 */void err;}
-  conn="connecting";rTop();ws=new WebSocket(wsUrl());
-  ws.onopen=()=>{conn="open";retryMs=800;for(const k of Object.keys(synced))delete synced[k];rTop();const c=curN();if(c?.online){synced[c.nodeId]=true;syncNode(c.nodeId);}};
-  ws.onmessage=e=>{
+  clearTimeout(reconnTmr);reconnTmr=null;stopKeepalive();
+  connGen+=1;const myGen=connGen;
+  const oldWs=ws;ws=null;
+  if(oldWs){try{oldWs.close();}catch(err){/* catch-ok: 关闭旧连接触发重连 */void err;}}
+  conn="connecting";rTop();
+  const nextWs=new WebSocket(wsUrl());ws=nextWs;
+  nextWs.onopen=()=>{
+    if(myGen!==connGen)return;
+    conn="open";retryMs=500;missedPongs=0;for(const k of Object.keys(synced))delete synced[k];
+    startKeepalive(myGen);
+    rTop();const c=curN();if(c?.online){synced[c.nodeId]=true;syncNode(c.nodeId);}
+    for(const ob of outbox)if(ob.stage==="sending"&&ob.nodeId===nid)sendCmd("dispatch_status",{cmdId:ob.cmdId},{checkCmdId:ob.cmdId});
+  };
+  nextWs.onmessage=e=>{
+    if(myGen!==connGen)return;
+    missedPongs=0;
     let f=null;try{f=JSON.parse(e.data);}catch{return;}
     if(!f||typeof f!=="object")return;
+    if(f.type==="pong")return;
     if(f.type==="fleet_state"){
       fleet={nodes:f.nodes||[],offlineQueue:f.offlineQueue||[]};
       for(const n of fleet.nodes){
@@ -412,40 +728,84 @@ function connectWs(){
       }
       rAll();const c=curN();if(c?.online&&!synced[c.nodeId]){synced[c.nodeId]=true;syncNode(c.nodeId);}return;
     }
+    if(f.type==="dispatch_ack"){onDispatchAck(f);return;}
+    if(f.type==="turn_bound"){onTurnBound(f);return;}
+    if(f.type==="pair_pending"&&f.request){devState.pendingPairs=[f.request,...(devState.pendingPairs||[]).filter(x=>x.pairId!==f.request.pairId)];rDevices();toast("收到新设备配对请求 · 核对码 "+f.request.verifyCode);return;}
     if(f.type==="node_events"){for(const ev of f.events||[])onNodeEv(f.nodeId,ev);return;}
     if(f.type==="cmd_result")onCmdRes(f);
   };
-  ws.onclose=()=>{conn="closed";rTop();setTimeout(()=>{if(tok)connectWs();},retryMs);retryMs=Math.min(1e4,Math.round(retryMs*1.6));};
+  nextWs.onclose=ev=>{
+    if(myGen!==connGen)return;
+    stopKeepalive();conn="closed";rTop();
+    if(ev&&ev.code===1008){
+      tok="";lsS("eq.pa.token","");toast("当前设备授权已失效或被撤销，请重新配对",3500);rAll();return;
+    }
+    const jitter=Math.round(retryMs*(0.75+Math.random()*0.5));
+    retryMs=Math.min(10000,Math.round(retryMs*1.6));
+    reconnTmr=setTimeout(()=>{if(tok&&myGen===connGen)connectWs();},jitter);
+  };
 }
 
 function setDr(o){drOpen=o;$("sidebarDrawer").classList.toggle("open",o);if(o){diff.open=false;$("diffDrawer").classList.remove("open");$("backdrop").classList.add("open");}else if(!diff.open)$("backdrop").classList.remove("open");}
 function openDiff(){setDr(false);diff={...diff,open:true,loading:true,nid,cwd:curCwd(),err:""};$("backdrop").classList.add("open");rDiff();sendCmd("get_diff",{cwd:diff.cwd});}
 function closeAll(){drOpen=false;diff.open=false;$("sidebarDrawer").classList.remove("open");$("diffDrawer").classList.remove("open");$("backdrop").classList.remove("open");}
-function newChat(){aSid="";aFile="";aCwd=curCwd();pTurn=null;follow=true;closeAll();rAll();$("promptBox")?.focus();}
+function newChat(){flushDraft();navGen++;aSid="";aFile="";aCwd=curCwd();follow=true;closeAll();rAll();restoreDraft();$("promptBox")?.focus();}
 function selSess(sid,sf,cwd){
-  aSid=sid;aFile=sf||"";aCwd=cwd||curCwd();pTurn=null;follow=true;
+  flushDraft();navGen++;aSid=sid;aFile=sf||"";aCwd=cwd||curCwd();follow=true;
   if(cwd&&$("projectSelect")&&[...$("projectSelect").options].some(o=>o.value===cwd))$("projectSelect").value=cwd;
   const th=eTh(nid,sid);if(sf)th.sessionFile=sf;if(cwd)th.cwd=cwd;th.loadingHistory=true;
-  closeAll();rAll();sendCmd("get_session_history",{sessionId:sid,...(sf?{sessionFile:sf}:{}),limit:40},{sessionId:sid});
+  closeAll();rAll();restoreDraft();sendCmd("get_session_history",{sessionId:sid,...(sf?{sessionFile:sf}:{}),limit:40},{sessionId:sid});
 }
 function submitComp(){
   const ta=$("promptBox"),tx=ta.value.trim();if(!tx||!nid)return;
-  ta.value="";ta.style.height="auto";
-  const cwd=curCwd(),rs=aSid&&aSid!=="__node__"?aSid:"",uMsg={id:"u_"+Date.now()+"_"+(++seq),role:"user",text:tx,timestamp:Date.now()};
+  const cwd=curCwd(),rs=aSid&&aSid!=="__node__"?aSid:"",cmdId="c_"+Date.now().toString(36)+"_"+(++seq).toString(36);
+  const uMsg={id:"u_"+cmdId,role:"user",text:tx,timestamp:Date.now(),cmdId};
   const pl={prompt:tx,cwd,permissionMode:mode};
   if(rs)pl.sessionId=rs;if(aFile)pl.sessionFile=aFile;
   const mk=$("modelSelect")?.value||"";if(mk.includes("::")){const [p,...r]=mk.split("::");pl.model={provider:p,modelId:r.join("::")};}
   if(isRun())pl.streamingBehavior="steer";
-  if(rs)eTh(nid,rs).messages.push(uMsg);else pTurn={nid,cwd,userMsg:uMsg,cmdId:""};
+
+  outbox.push({cmdId,nodeId:nid,cwd,sessionId:rs,sessionFile:aFile,prompt:tx,payload:pl,userMsgId:uMsg.id,stage:"sending",error:"",createdAt:Date.now()});
+  const savedOk=saveOutbox();
+  if(!savedOk&&(!ws||ws.readyState!==1)){toast("本地待发队列写入失败且未联网，已保留输入框内容",3000);outbox.pop();return;}
+
+  delete drafts[draftKey()];lsS("eq.pa.drafts",JSON.stringify(drafts));
+  ta.value="";ta.style.height="auto";
+  const myNav=navGen;
+  if(rs)eTh(nid,rs).messages.push(uMsg);
+  else dTurns.push({cmdId,nid,cwd,userMsg:uMsg,navGen:myNav,stage:"sending",error:"",pl});
   follow=true;rAll();
-  const cid=sendCmd("dispatch_task",pl,{userMsg:uMsg,prevSid:rs,cwd});
-  if(pTurn&&cid)pTurn.cmdId=cid;if(!cid)toast("WebSocket 未就绪");
+  const sentId=sendRawCmd(cmdId,"dispatch_task",pl,{userMsg:uMsg,prevSid:rs,cwd,navGen:myNav});
+  if(!sentId)onDispatchError(nid,cmdId,{prevSid:rs,cwd,userMsg:uMsg},"WebSocket 未就绪，请恢复连接后点击重试");
+}
+function retryCmd(cmdId){
+  const ob=outbox.find(x=>x.cmdId===cmdId);if(!ob)return;
+  const pl=ob.payload||{prompt:ob.prompt,cwd:ob.cwd||curCwd(),permissionMode:mode,...(ob.sessionId?{sessionId:ob.sessionId}:{})};
+  updateOutboxStage(cmdId,{stage:"sending",error:""});
+  const dt=dTurns.find(x=>x.cmdId===cmdId);if(dt){dt.stage="sending";dt.error="";}
+  else if(ob.sessionId){const th=eTh(ob.nodeId,ob.sessionId);th.messages=th.messages.filter(m=>m.retryCmdId!==cmdId);}
+  rAll();
+  const uMsg={id:ob.userMsgId||("u_"+cmdId),role:"user",text:ob.prompt,timestamp:ob.createdAt||Date.now(),cmdId};
+  const sent=sendRawCmd(cmdId,"dispatch_task",pl,{userMsg:uMsg,prevSid:ob.sessionId||"",cwd:ob.cwd,navGen});
+  if(!sent)onDispatchError(ob.nodeId,cmdId,{prevSid:ob.sessionId||"",cwd:ob.cwd},"WebSocket 未就绪");
 }
 
-$("btnConnect").onclick=()=>{let v=$("tokenInput").value.trim();if(!v)return;if(v.includes("token=")){const m=v.match(/token=([^&\\s]+)/);if(m)v=decodeURIComponent(m[1]);}tok=v;lsS("eq.pa.token",tok);rAll();connectWs();};
-$("btnLogout").onclick=()=>{tok="";lsS("eq.pa.token","");try{ws?.close();}catch(err){/* catch-ok: 注销断开 */void err;}closeAll();rAll();};
-$("btnTheme").onclick=()=>applyTheme(theme==="dark"?"light":"dark");
-$("btnDrawer").onclick=()=>setDr(!drOpen);$("brandBtn").onclick=()=>setDr(true);
+$("btnPairCode").onclick=()=>{
+  const code=$("pairCodeInput").value.replace(/\\D+/g,"").slice(0,6);
+  if(code.length!==6){toast("请输入 6 位数字配对码");return;}
+  startPairClaim({pairCode:code});
+};
+$("pairCancelBtn").onclick=()=>{stopPairPoll();pairState=null;rAuth();};
+$("btnConnect").onclick=()=>{
+  const r=$("relayInput").value.trim();if(r){relayOv=r;lsS("eq.pa.relay",relayOv);}else{relayOv="";lsS("eq.pa.relay","");}
+  let v=$("tokenInput").value.trim();if(!v){toast("请输入 PA Token");return;}
+  if(v.includes("token=")){const m=v.match(/token=([^&\\s]+)/);if(m)v=decodeURIComponent(m[1]);}
+  tok=v;lsS("eq.pa.token",tok);rAll();connectWs();
+};
+$("btnLogout").onclick=()=>{tok="";lsS("eq.pa.token","");stopKeepalive();clearTimeout(reconnTmr);try{ws?.close();}catch(err){/* catch-ok: 注销断开 */void err;}closeAll();rAll();};
+$("btnTheme").onclick=()=>applyTheme(TH_ORDER[(TH_ORDER.indexOf(theme)+1)%TH_ORDER.length]);
+$("btnDrawer").onclick=()=>{setDr(!drOpen);if(drOpen)refreshDevices();};
+$("brandBtn").onclick=()=>{setDr(true);refreshDevices();};
 $("projPill").onclick=()=>{setDr(true);setTimeout(()=>$("projectSelect")?.focus(),180);};
 $("btnCloseSidebar").onclick=closeAll;$("btnCloseDiff").onclick=closeAll;$("backdrop").onclick=closeAll;
 $("btnDiff").onclick=openDiff;$("btnRefreshDiff").onclick=openDiff;
@@ -455,21 +815,44 @@ $("btnPrewarm").onclick=()=>sendCmd("prewarm",{cwd:curCwd()});$("warmPill").oncl
 $("btnAbort").onclick=()=>{if(aSid){sendCmd("abort_session",{sessionId:aSid});toast("已发送中止指令");}};
 $("btnExitPlan").onclick=()=>{mode="default";if(aSid)sendCmd("set_mode",{sessionId:aSid,permissionMode:"default"});rComp();};
 $("jumpBottomBtn").onclick=()=>{follow=true;scrollBot();};
-$("projectSelect").onchange=()=>{const cwd=$("projectSelect").value;if(nid){pByN[nid]=cwd;lsS("eq.pa.projs",JSON.stringify(pByN));}aSid="";aFile="";aCwd=cwd;pTurn=null;sendCmd("prewarm",{cwd});syncNode(nid);rAll();};
+$("projectSelect").onchange=()=>{flushDraft();navGen++;const cwd=$("projectSelect").value;if(nid){pByN[nid]=cwd;lsS("eq.pa.projs",JSON.stringify(pByN));}aSid="";aFile="";aCwd=cwd;sendCmd("prewarm",{cwd});syncNode(nid);rAll();restoreDraft();};
 $("sessionSearch").oninput=()=>{rSide();clearTimeout(stmr);stmr=setTimeout(()=>{const q=$("sessionSearch").value.trim(),cwd=curCwd();sendCmd("list_sessions",{...(cwd?{cwd}:{}),limit:30,...(q?{query:q}:{})});},260);};
 $("modeSelect").onchange=()=>{mode=$("modeSelect").value||"default";if(aSid)sendCmd("set_mode",{sessionId:aSid,permissionMode:mode});rComp();};
 $("modelSelect").onchange=()=>{const v=$("modelSelect").value||"";if(nid){mByN[nid]=v;lsS("eq.pa.models",JSON.stringify(mByN));}if(aSid&&v.includes("::")){const [p,...r]=v.split("::");sendCmd("set_model",{sessionId:aSid,provider:p,modelId:r.join("::")});}};
 $("btnLoadOlder").onclick=()=>{const th=aTh();if(!th||!th.hasMore)return;sendCmd("get_session_history",{sessionId:th.sessionId,...(th.sessionFile?{sessionFile:th.sessionFile}:{}),limit:40,beforeIndex:th.loadedStart},{older:true,sessionId:th.sessionId,prevH:$("threadScroll").scrollHeight});};
 $("threadScroll").onscroll=()=>{const s=$("threadScroll"),d=s.scrollHeight-s.scrollTop-s.clientHeight;follow=d<48;$("jumpBottomBtn").classList.toggle("hidden",follow||s.scrollHeight<=s.clientHeight+40);};
-$("promptBox").oninput=e=>{const el=e.target;el.style.height="auto";el.style.height=Math.min(136,el.scrollHeight)+"px";};
-$("promptBox").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing&&!window.matchMedia("(pointer:coarse)").matches){e.preventDefault();submitComp();}};
+$("promptBox").addEventListener("compositionstart",()=>{composing=true;});
+$("promptBox").addEventListener("compositionend",()=>{composing=false;clearTimeout(draftTmr);draftTmr=setTimeout(flushDraft,180);});
+$("promptBox").oninput=e=>{const el=e.target;el.style.height="auto";el.style.height=Math.min(136,el.scrollHeight)+"px";clearTimeout(draftTmr);draftTmr=setTimeout(flushDraft,180);};
+$("promptBox").onkeydown=e=>{if(e.key==="Enter"&&!e.shiftKey&&!composing&&!e.isComposing&&e.keyCode!==229&&!window.matchMedia("(pointer:coarse)").matches){e.preventDefault();submitComp();}};
 $("composer").onsubmit=e=>{e.preventDefault();submitComp();};
+$("btnGenPairCode").onclick=async()=>{try{const r=await apiReq("/api/pair/create","POST",{createdByDeviceId:devId});devState.ticket=r;rDevices();toast("已生成 6 位配对码: "+r.pairCode);}catch(err){toast("生成失败: "+(err instanceof Error?err.message:String(err)));}};
+$("btnRefreshDevices").onclick=refreshDevices;
+$("deviceMgmtDetails").addEventListener("toggle",()=>{if($("deviceMgmtDetails").open)refreshDevices();});
+
+document.addEventListener("visibilitychange",()=>{
+  if(document.visibilityState==="hidden"){flushDraft();return;}
+  if(document.visibilityState==="visible"&&tok){
+    if(!ws||ws.readyState!==1)connectWs();
+    else{try{ws.send(JSON.stringify({type:"ping",ts:Date.now()}));}catch(err){/* catch-ok: 回前台探活失败交由重连 */void err;}if(aSid&&aSid!=="__node__")syncNode(nid);}
+  }
+});
 document.addEventListener("input",e=>{const i=e.target.closest("[data-ask-input]");if(i)askD[i.dataset.askInput]=i.value;});
-document.addEventListener("click",e=>{
+document.addEventListener("click",async e=>{
   const b=e.target.closest("button");if(!b)return;
+  if(b.dataset.themeOpt){applyTheme(b.dataset.themeOpt);return;}
   if(b.dataset.stop){e.stopPropagation();sendCmd("abort_session",{sessionId:b.dataset.stop});return;}
-  if(b.dataset.nid){nid=b.dataset.nid;aSid="";aFile="";pTurn=null;lsS("eq.pa.node",nid);rAll();if(curN()?.online)syncNode(nid);return;}
+  if(b.dataset.nid){
+    flushDraft();navGen++;nid=b.dataset.nid;const clickedNode=fleet.nodes.find(x=>x.nodeId===nid);
+    manualOfflineNid=clickedNode&&!clickedNode.online?nid:"";
+    aSid="";aFile="";lsS("eq.pa.node",nid);rAll();restoreDraft();if(clickedNode?.online)syncNode(nid);return;
+  }
   if(b.dataset.sid!==undefined){selSess(b.dataset.sid,b.dataset.sfile,b.dataset.scwd);return;}
+  if(b.dataset.retryCmd){retryCmd(b.dataset.retryCmd);return;}
+  if(b.dataset.checkCmd){sendCmd("dispatch_status",{cmdId:b.dataset.checkCmd},{checkCmdId:b.dataset.checkCmd});return;}
+  if(b.dataset.approvePair){try{await apiReq("/api/pair/approve","POST",{pairId:b.dataset.approvePair});toast("已批准接入");refreshDevices();}catch(err){toast("批准失败: "+(err instanceof Error?err.message:String(err)));}return;}
+  if(b.dataset.rejectPair){try{await apiReq("/api/pair/reject","POST",{pairId:b.dataset.rejectPair});toast("已拒绝");refreshDevices();}catch(err){toast("操作失败: "+(err instanceof Error?err.message:String(err)));}return;}
+  if(b.dataset.revokeDev){try{await apiReq("/api/devices/revoke","POST",{deviceId:b.dataset.revokeDev});toast("已吊销设备凭证");refreshDevices();}catch(err){toast("撤销失败: "+(err instanceof Error?err.message:String(err)));}return;}
   if(b.dataset.prompt){$("promptBox").value=b.dataset.prompt;$("promptBox").focus();$("promptBox").dispatchEvent(new Event("input"));return;}
   if(b.dataset.copyIdx!==undefined){const t=cMap[b.dataset.copyIdx];if(t!==undefined)copyTx(t);return;}
   if(b.dataset.toggleThink){folds["k:"+b.dataset.toggleThink]=b.getAttribute("aria-expanded")!=="true";rThread();return;}
@@ -488,9 +871,15 @@ if(SR){
   m.onclick=()=>{const r=new SR();r.lang="zh-CN";r.interimResults=false;m.textContent="⏺";r.onresult=ev=>{$("promptBox").value+=ev.results?.[0]?.[0]?.transcript||"";$("promptBox").dispatchEvent(new Event("input"));};r.onend=()=>{m.textContent="🎤";};r.onerror=()=>{m.textContent="🎤";toast("语音识别不可用");};r.start();};
 }
 
+if("serviceWorker" in navigator){
+  navigator.serviceWorker.register("/sw.js").catch(err=>{/* catch-ok: 本地测试或禁用 SW 环境静默跳过 */void err;});
+}
 if($("authLogo"))$("authLogo").innerHTML=eqMark(32);
 if($("welcomeLogo"))$("welcomeLogo").innerHTML=eqMark(52);
 if($("sbLogo"))$("sbLogo").innerHTML=eqMark(18);
-rAll();if(tok)connectWs();
+if(relayOv&&$("relayInput"))$("relayInput").value=relayOv;
+rAll();restoreDraft();
+if(tok)connectWs();
+else if(initPairId)startPairClaim({pairId:initPairId});
 })();`;
 }

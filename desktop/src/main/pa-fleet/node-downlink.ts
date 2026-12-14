@@ -21,6 +21,7 @@ import type {
   PermissionMode
 } from "../../shared/protocol.js";
 import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "../settings/shared.js";
+import type { DesktopPrewarmManager } from "./desktop-prewarm.js";
 import type { DispatchDedupLedger, SessionStreamRingBuffer } from "./dispatch-dedup.js";
 import {
   MAX_CMD_RESULT_BYTES,
@@ -51,6 +52,7 @@ export interface NodeDownlinkContext {
   readonly knownSessionIds: Set<string>;
   readonly dedup: DispatchDedupLedger;
   readonly streamBuffer: SessionStreamRingBuffer;
+  readonly prewarm: DesktopPrewarmManager;
   readonly loadProtocolModule: () => Promise<PaRelayProtocolModule>;
   readonly sendNodeFrame: (frame: Record<string, unknown>) => boolean;
   readonly emitEvent: (payload: PaEventPayload) => void;
@@ -225,14 +227,17 @@ export async function buildNodeSnapshotData(ctx: NodeDownlinkContext): Promise<{
     };
   });
 
+  const warmPool = ctx.prewarm.getStatus();
   const snapshot = protocolMod.normalizeNodeSnapshot({
     nodeId: ctx.activeNodeId,
     sessions,
-    pendingApprovals
+    pendingApprovals,
+    warmPool
   });
   const digest = JSON.stringify({
     s: sessions.map((x) => [x.sessionId, x.status, x.isRunning, x.pendingApprovalCount]),
-    a: pendingApprovals.map((x) => [x.id, x.toolName, x.interactionKind ?? ""])
+    a: pendingApprovals.map((x) => [x.id, x.toolName, x.interactionKind ?? ""]),
+    w: [warmPool.ready, warmPool.warming, warmPool.hits, warmPool.misses, warmPool.cwd ?? ""]
   });
   return { snapshot, digest };
 }
@@ -272,7 +277,10 @@ async function handleNodeListSessions(
   ]);
   const bgById = new Map((bgSnap?.sessions ?? []).map((s) => [s.sessionId, s]));
   const filtered = allSessions.filter(
-    (item) => !item.archived && (!cwdFilter || isSameFsPath(item.cwd, cwdFilter))
+    (item) =>
+      !item.archived &&
+      !ctx.prewarm.isReserved(item.id) &&
+      (!cwdFilter || isSameFsPath(item.cwd, cwdFilter))
   );
 
   const mapped: PaRemoteSessionSummary[] = filtered.slice(offset, offset + limit).map((item) => {
@@ -420,6 +428,8 @@ async function handleNodeDispatchTask(
     payload.streamingBehavior === "steer" || payload.streamingBehavior === "followUp"
       ? payload.streamingBehavior
       : undefined;
+  const executionEnv = typeof payload.executionEnv === "string" ? payload.executionEnv.trim() : "";
+  const modelKey = validModel ? `${validModel.provider}/${validModel.modelId}` : "";
 
   const cmdId = String(meta?.cmdId ?? payload.cmdId ?? "").trim();
   const requestClientId =
@@ -484,6 +494,7 @@ async function handleNodeDispatchTask(
   let sessionFile = "";
   let permissionMode: PermissionMode = requestedMode ?? "default";
   let reused = false;
+  let warmHit = false;
 
   try {
     if (rawSessionFile) {
@@ -525,24 +536,40 @@ async function handleNodeDispatchTask(
     }
 
     if (!sessionId) {
-      if (cmdId) {
-        ctx.dedup.updateStage(cmdId, { status: "preparing_runtime", cwd: targetCwd });
-        ctx.sendNodeFrame({
-          type: "dispatch_ack",
-          cmdId,
-          nodeId: ctx.activeNodeId,
-          stage: "preparing_runtime",
-          ...(requestClientId ? { requestClientId } : {}),
-          timestamp: new Date().toISOString()
-        });
+      const claimed = ctx.prewarm.claim({
+        cwd: targetCwd,
+        permissionMode,
+        ...(executionEnv ? { executionEnv } : {}),
+        ...(modelKey ? { modelKey } : {})
+      });
+      if (claimed) {
+        sessionId = claimed.sessionId;
+        sessionFile = claimed.sessionFile;
+        if (!requestedMode) {
+          permissionMode = claimed.permissionMode;
+        }
+        warmHit = true;
+        reused = false;
+      } else {
+        if (cmdId) {
+          ctx.dedup.updateStage(cmdId, { status: "preparing_runtime", cwd: targetCwd });
+          ctx.sendNodeFrame({
+            type: "dispatch_ack",
+            cmdId,
+            nodeId: ctx.activeNodeId,
+            stage: "preparing_runtime",
+            ...(requestClientId ? { requestClientId } : {}),
+            timestamp: new Date().toISOString()
+          });
+        }
+        const created = await ctx.host.sessionsCreate({ cwd: targetCwd, permissionMode });
+        sessionId = created.session.id;
+        sessionFile = created.session.path;
+        if (!requestedMode && created.session.permissionMode) {
+          permissionMode = created.session.permissionMode;
+        }
+        reused = false;
       }
-      const created = await ctx.host.sessionsCreate({ cwd: targetCwd, permissionMode });
-      sessionId = created.session.id;
-      sessionFile = created.session.path;
-      if (!requestedMode && created.session.permissionMode) {
-        permissionMode = created.session.permissionMode;
-      }
-      reused = false;
     }
 
     ctx.knownSessionIds.add(sessionId);
@@ -592,7 +619,7 @@ async function handleNodeDispatchTask(
       sessionId,
       sessionFile,
       cwd: targetCwd,
-      warmHit: false,
+      warmHit,
       reused,
       accepted: Boolean(sendRes?.accepted),
       ...(sendRes?.disposition ? { disposition: sendRes.disposition } : {})
@@ -831,7 +858,32 @@ export async function executeNodeDownlinkCommand(
     }
     if (action === "prewarm") {
       const targetCwd = await validateAuthorizedCwd(ctx.host, payload.cwd);
-      reply(true, { ok: true, skipped: "direct-rpc", cwd: targetCwd });
+      const rawMode = typeof payload.permissionMode === "string" ? payload.permissionMode.trim() : "";
+      if (rawMode && !VALID_PERMISSION_MODES.has(rawMode as PermissionMode)) {
+        return reply(false, undefined, `Invalid permissionMode: ${rawMode}`);
+      }
+      const modelObj =
+        payload.model && typeof payload.model === "object"
+          ? {
+              provider: String((payload.model as { provider?: unknown }).provider ?? "").trim(),
+              modelId: String((payload.model as { modelId?: unknown }).modelId ?? "").trim()
+            }
+          : undefined;
+      const modelKey =
+        modelObj && modelObj.provider && modelObj.modelId
+          ? `${modelObj.provider}/${modelObj.modelId}`
+          : typeof payload.modelKey === "string"
+            ? payload.modelKey.trim()
+            : "";
+      const executionEnv = typeof payload.executionEnv === "string" ? payload.executionEnv.trim() : "";
+      const warmRes = await ctx.prewarm.prewarm({
+        cwd: targetCwd,
+        ...(rawMode ? { permissionMode: rawMode as PermissionMode } : {}),
+        ...(executionEnv ? { executionEnv } : {}),
+        ...(modelKey ? { modelKey } : {})
+      });
+      void ctx.pushSnapshotNow();
+      reply(warmRes.ok, warmRes, warmRes.error);
       return;
     }
     if (action === "list_sessions") {

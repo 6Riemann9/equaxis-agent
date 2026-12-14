@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -23,6 +23,7 @@ import { useT } from "../../../lib/i18n";
 import { useDesktopStore } from "../../../store/useDesktopStore";
 import { QrCodeSvg } from "../../pa/QrCodeSvg";
 import { SettingRow, SettingSection, ToggleSwitch } from "../SettingsPrimitives";
+import { createPaSettingsTranslator } from "./remote-control-i18n";
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
   if (!text) return false;
@@ -55,6 +56,7 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 export const RemoteControlTab: React.FC = () => {
   const locale = useDesktopStore((s) => s.locale);
   const t = useT(locale);
+  const pt = useMemo(() => createPaSettingsTranslator(locale), [locale]);
   const paState = useDesktopStore((s) => s.paState);
   const paLoading = useDesktopStore((s) => s.paLoading);
   const paSaving = useDesktopStore((s) => s.paSaving);
@@ -200,7 +202,7 @@ export const RemoteControlTab: React.FC = () => {
       return (
         <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
           <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]/60" />
-          {t("pa.settings.statusUnconfigured")}
+          {pt("pa.settings.statusUnconfigured")}
         </span>
       );
     }
@@ -208,7 +210,7 @@ export const RemoteControlTab: React.FC = () => {
       return (
         <span className="inline-flex items-center gap-1 rounded-full bg-[var(--status-ok-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-ok)]">
           <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-          {t("pa.settings.statusConnected")}
+          {pt("pa.settings.statusConnected")}
         </span>
       );
     }
@@ -216,21 +218,21 @@ export const RemoteControlTab: React.FC = () => {
       return (
         <span className="inline-flex items-center gap-1 rounded-full bg-[var(--status-warn-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-warn)]">
           <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--status-warn)]" />
-          {t("pa.settings.statusConnecting")}
+          {pt("pa.settings.statusConnecting")}
         </span>
       );
     }
     return (
       <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-hover)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
         <span className="h-1.5 w-1.5 rounded-full bg-[var(--text-muted)]" />
-        {t("pa.settings.statusDisconnected")}
+        {pt("pa.settings.statusDisconnected")}
       </span>
     );
   };
 
   const tokenDescription = hasStoredToken
-    ? t("pa.settings.tokenDescStored", { mask: config?.tokenMask || "••••••" })
-    : t("pa.settings.tokenDescEmpty");
+    ? pt("pa.settings.tokenDescStored", { mask: config?.tokenMask || "••••••" })
+    : pt("pa.settings.tokenDescEmpty");
 
   return (
     <div id="pa-remote-control" className="space-y-6 pb-8">
@@ -251,8 +253,8 @@ export const RemoteControlTab: React.FC = () => {
       {/* 待确认配对请求（有设备认领时置顶高亮显示） */}
       {pendingPairs.length > 0 && (
         <SettingSection
-          title={t("pa.settings.pendingPairsSection")}
-          description={t("pa.settings.pendingPairsDesc")}
+          title={pt("pa.settings.pendingPairsSection")}
+          description={pt("pa.settings.pendingPairsDesc")}
         >
           <div className="divide-y divide-[var(--border-subtle)]">
             {pendingPairs.map((req) => (
@@ -267,10 +269,10 @@ export const RemoteControlTab: React.FC = () => {
                       {req.deviceName || req.deviceId}
                     </span>
                     <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                      {req.role === "node" ? t("pa.settings.roleNode") : t("pa.settings.roleClient")}
+                      {req.role === "node" ? pt("pa.settings.roleNode") : pt("pa.settings.roleClient")}
                     </span>
                     <span className="rounded-md bg-[var(--accent-primary)]/18 px-2 py-0.5 font-mono text-[12px] font-semibold text-[var(--accent-primary)]">
-                      {t("pa.settings.verifyCodeLabel", { code: req.verifyCode })}
+                      {pt("pa.settings.verifyCodeLabel", { code: req.verifyCode })}
                     </span>
                   </div>
                   {req.platform && (
@@ -285,14 +287,14 @@ export const RemoteControlTab: React.FC = () => {
                     onClick={() => void paRejectPair(req.pairId)}
                     className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]"
                   >
-                    {t("pa.settings.rejectBtn")}
+                    {pt("pa.settings.rejectBtn")}
                   </button>
                   <button
                     type="button"
                     onClick={() => void paApprovePair(req.pairId)}
                     className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
                   >
-                    {t("pa.settings.approveBtn")}
+                    {pt("pa.settings.approveBtn")}
                   </button>
                 </div>
               </div>
@@ -302,12 +304,12 @@ export const RemoteControlTab: React.FC = () => {
       )}
 
       {/* 本机在线状态、开关与设备名称 */}
-      <SettingSection title={t("pa.settings.switchesSection")} description={t("pa.settings.switchesDesc")}>
+      <SettingSection title={pt("pa.settings.switchesSection")} description={pt("pa.settings.switchesDesc")}>
         <div className="divide-y divide-[var(--border-subtle)]">
           <form onSubmit={(e) => void handleSaveNodeName(e)}>
             <SettingRow
-              title={t("pa.settings.nodeNameLabel")}
-              description={t("pa.settings.nodeNameDesc")}
+              title={pt("pa.settings.nodeNameLabel")}
+              description={pt("pa.settings.nodeNameDesc")}
               icon={<Laptop className="h-4 w-4 text-[var(--text-muted)]" />}
               control={
                 <div className="flex items-center gap-2">
@@ -318,7 +320,7 @@ export const RemoteControlTab: React.FC = () => {
                       dirtyRef.current = true;
                       setNodeName(e.target.value);
                     }}
-                    placeholder={t("pa.settings.nodeNamePlaceholder")}
+                    placeholder={pt("pa.settings.nodeNamePlaceholder")}
                     className="w-44 max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
                   />
                   <button
@@ -326,7 +328,7 @@ export const RemoteControlTab: React.FC = () => {
                     disabled={paSaving}
                     className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                   >
-                    {t("pa.settings.nodeNameSaveBtn")}
+                    {pt("pa.settings.nodeNameSaveBtn")}
                   </button>
                   {savedBanner && <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />}
                 </div>
@@ -336,8 +338,8 @@ export const RemoteControlTab: React.FC = () => {
 
           <div>
             <SettingRow
-              title={t("pa.settings.nodeUplinkTitle")}
-              description={t("pa.settings.nodeUplinkDesc")}
+              title={pt("pa.settings.nodeUplinkTitle")}
+              description={pt("pa.settings.nodeUplinkDesc")}
               icon={<Radio className="h-4 w-4 text-[var(--text-muted)]" />}
               control={
                 <div className="flex items-center gap-2.5">
@@ -349,7 +351,7 @@ export const RemoteControlTab: React.FC = () => {
                   <ToggleSwitch
                     checked={Boolean(config?.autoConnectNode)}
                     disabled={paSaving}
-                    label={t("pa.settings.nodeUplinkTitle")}
+                    label={pt("pa.settings.nodeUplinkTitle")}
                     onChange={(enabled) => void paToggleNodeUplink(enabled)}
                   />
                 </div>
@@ -357,7 +359,7 @@ export const RemoteControlTab: React.FC = () => {
             />
             {localStatus?.nodeLastError && (
               <div className="px-4 pb-2.5 text-[11.5px] text-[var(--status-danger)]">
-                {t("pa.settings.lastErrorPrefix")}
+                {pt("pa.settings.lastErrorPrefix")}
                 {localStatus.nodeLastError}
               </div>
             )}
@@ -365,8 +367,8 @@ export const RemoteControlTab: React.FC = () => {
 
           <div>
             <SettingRow
-              title={t("pa.settings.fleetClientTitle")}
-              description={t("pa.settings.fleetClientDesc")}
+              title={pt("pa.settings.fleetClientTitle")}
+              description={pt("pa.settings.fleetClientDesc")}
               icon={<Smartphone className="h-4 w-4 text-[var(--text-muted)]" />}
               control={
                 <div className="flex items-center gap-2.5">
@@ -378,7 +380,7 @@ export const RemoteControlTab: React.FC = () => {
                   <ToggleSwitch
                     checked={Boolean(config?.autoConnectClient)}
                     disabled={paSaving}
-                    label={t("pa.settings.fleetClientTitle")}
+                    label={pt("pa.settings.fleetClientTitle")}
                     onChange={(enabled) => void paToggleFleetClient(enabled)}
                   />
                 </div>
@@ -386,7 +388,7 @@ export const RemoteControlTab: React.FC = () => {
             />
             {localStatus?.clientLastError && (
               <div className="px-4 pb-2.5 text-[11.5px] text-[var(--status-danger)]">
-                {t("pa.settings.lastErrorPrefix")}
+                {pt("pa.settings.lastErrorPrefix")}
                 {localStatus.clientLastError}
               </div>
             )}
@@ -396,8 +398,8 @@ export const RemoteControlTab: React.FC = () => {
 
       {/* 扫码连接手机 / 生成一次性 6 位码 */}
       <SettingSection
-        title={t("pa.settings.pairMobileSection")}
-        description={t("pa.settings.pairMobileDesc")}
+        title={pt("pa.settings.pairMobileSection")}
+        description={pt("pa.settings.pairMobileDesc")}
         action={
           config?.configured ? (
             <button
@@ -407,7 +409,7 @@ export const RemoteControlTab: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
             >
               <QrCode className="h-3.5 w-3.5" />
-              {creatingPair ? t("pa.settings.pairGeneratingBtn") : t("pa.settings.pairGenerateBtn")}
+              {creatingPair ? pt("pa.settings.pairGeneratingBtn") : pt("pa.settings.pairGenerateBtn")}
             </button>
           ) : null
         }
@@ -415,7 +417,7 @@ export const RemoteControlTab: React.FC = () => {
         <div className="p-4">
           {!config?.configured ? (
             <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3.5 py-4 text-[12.5px] text-[var(--text-muted)]">
-              {t("pa.settings.pairEmptyHint")}
+              {pt("pa.settings.pairEmptyHint")}
             </div>
           ) : paActivePairTicket ? (
             <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center">
@@ -424,18 +426,18 @@ export const RemoteControlTab: React.FC = () => {
                   value={paActivePairTicket.pairUrl}
                   size={168}
                   ecLevel="M"
-                  ariaLabel={t("pa.settings.qrAriaLabel")}
+                  ariaLabel={pt("pa.settings.qrAriaLabel")}
                 />
               </div>
               <div className="min-w-0 flex-1 space-y-2.5">
                 <div className="text-[12px] font-medium text-[var(--text-primary)]">
-                  {t("pa.settings.pairCodeLabel")}
+                  {pt("pa.settings.pairCodeLabel")}
                 </div>
                 <div className="inline-flex items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 font-mono text-[22px] font-semibold tracking-[0.25em] text-[var(--accent-primary)]">
                   {paActivePairTicket.pairCode}
                 </div>
                 <div className="text-[11.5px] text-[var(--text-muted)]">
-                  {t("pa.settings.pairExpiresHint")}
+                  {pt("pa.settings.pairExpiresHint")}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 pt-0.5">
                   <button
@@ -446,12 +448,12 @@ export const RemoteControlTab: React.FC = () => {
                     {copiedTarget === "pairCode" ? (
                       <>
                         <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
-                        {t("pa.settings.copiedBtn")}
+                        {pt("pa.settings.copiedBtn")}
                       </>
                     ) : (
                       <>
                         <Copy className="h-3.5 w-3.5" />
-                        {t("pa.settings.pairCopyCodeBtn")}
+                        {pt("pa.settings.pairCopyCodeBtn")}
                       </>
                     )}
                   </button>
@@ -463,12 +465,12 @@ export const RemoteControlTab: React.FC = () => {
                     {copiedTarget === "pairUrl" ? (
                       <>
                         <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
-                        {t("pa.settings.copiedBtn")}
+                        {pt("pa.settings.copiedBtn")}
                       </>
                     ) : (
                       <>
                         <Copy className="h-3.5 w-3.5" />
-                        {t("pa.settings.pairCopyUrlBtn")}
+                        {pt("pa.settings.pairCopyUrlBtn")}
                       </>
                     )}
                   </button>
@@ -477,7 +479,7 @@ export const RemoteControlTab: React.FC = () => {
             </div>
           ) : (
             <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3.5 py-4 text-[12.5px] text-[var(--text-muted)]">
-              {t("pa.settings.pairEmptyHint")}
+              {pt("pa.settings.pairEmptyHint")}
             </div>
           )}
         </div>
@@ -485,13 +487,13 @@ export const RemoteControlTab: React.FC = () => {
 
       {/* 用 6 位码加入已有舰队 */}
       <SettingSection
-        title={t("pa.settings.pairPeerSection")}
-        description={t("pa.settings.pairPeerDesc")}
+        title={pt("pa.settings.pairPeerSection")}
+        description={pt("pa.settings.pairPeerDesc")}
       >
         <form onSubmit={(e) => void handleJoinByCode(e)} className="divide-y divide-[var(--border-subtle)]">
           <SettingRow
-            title={t("pa.settings.joinByCodeLabel")}
-            description={t("pa.settings.joinByCodeDesc")}
+            title={pt("pa.settings.joinByCodeLabel")}
+            description={pt("pa.settings.joinByCodeDesc")}
             icon={<KeyRound className="h-4 w-4 text-[var(--text-muted)]" />}
             control={
               <div className="flex items-center gap-2">
@@ -501,7 +503,7 @@ export const RemoteControlTab: React.FC = () => {
                   maxLength={6}
                   value={joinCodeInput}
                   onChange={(e) => setJoinCodeInput(e.target.value.replace(/\D+/g, "").slice(0, 6))}
-                  placeholder={t("pa.settings.joinCodePlaceholder")}
+                  placeholder={pt("pa.settings.joinCodePlaceholder")}
                   className="w-36 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-center font-mono text-[14px] tracking-[0.2em] text-[var(--text-primary)] placeholder:tracking-normal placeholder:text-[12px] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
                 />
                 <button
@@ -509,21 +511,21 @@ export const RemoteControlTab: React.FC = () => {
                   disabled={paSaving || joinCodeInput.length !== 6}
                   className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
                 >
-                  {t("pa.settings.joinSubmitBtn")}
+                  {pt("pa.settings.joinSubmitBtn")}
                 </button>
               </div>
             }
           />
           <SettingRow
-            title={t("pa.settings.joinRelayOverrideLabel")}
-            description={t("pa.settings.joinRelayOverrideDesc")}
+            title={pt("pa.settings.joinRelayOverrideLabel")}
+            description={pt("pa.settings.joinRelayOverrideDesc")}
             icon={<Server className="h-4 w-4 text-[var(--text-muted)]" />}
             control={
               <input
                 type="url"
                 value={joinRelayInput}
                 onChange={(e) => setJoinRelayInput(e.target.value)}
-                placeholder={config?.defaultRelayUrl || t("pa.settings.joinRelayOverridePlaceholder")}
+                placeholder={config?.defaultRelayUrl || pt("pa.settings.joinRelayOverridePlaceholder")}
                 className="w-64 max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
               />
             }
@@ -532,10 +534,10 @@ export const RemoteControlTab: React.FC = () => {
             <div className="flex items-center justify-between gap-3 bg-[color-mix(in_srgb,var(--accent-primary)_8%,transparent)] px-4 py-3">
               <div className="min-w-0 flex-1">
                 <div className="text-[12.5px] font-medium text-[var(--accent-primary)]">
-                  {t("pa.settings.waitingApprovalTitle", { code: paPendingClaim.verifyCode })}
+                  {pt("pa.settings.waitingApprovalTitle", { code: paPendingClaim.verifyCode })}
                 </div>
                 <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                  {t("pa.settings.waitingApprovalDesc")}
+                  {pt("pa.settings.waitingApprovalDesc")}
                 </div>
               </div>
               <button
@@ -543,7 +545,7 @@ export const RemoteControlTab: React.FC = () => {
                 onClick={paClearPendingClaim}
                 className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
               >
-                {t("pa.settings.cancelClaimBtn")}
+                {pt("pa.settings.cancelClaimBtn")}
               </button>
             </div>
           )}
@@ -553,8 +555,8 @@ export const RemoteControlTab: React.FC = () => {
       {/* 已授权设备管理 */}
       {config?.configured && (
         <SettingSection
-          title={t("pa.settings.devicesSection")}
-          description={t("pa.settings.devicesDesc")}
+          title={pt("pa.settings.devicesSection")}
+          description={pt("pa.settings.devicesDesc")}
           action={
             <button
               type="button"
@@ -562,14 +564,14 @@ export const RemoteControlTab: React.FC = () => {
               className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              {t("pa.settings.devicesRefreshBtn")}
+              {pt("pa.settings.devicesRefreshBtn")}
             </button>
           }
         >
           <div className="divide-y divide-[var(--border-subtle)]">
             {devices.length === 0 ? (
               <div className="px-4 py-4 text-[12.5px] text-[var(--text-muted)]">
-                {t("pa.settings.devicesEmpty")}
+                {pt("pa.settings.devicesEmpty")}
               </div>
             ) : (
               devices.map((dev) => (
@@ -585,7 +587,7 @@ export const RemoteControlTab: React.FC = () => {
                         {dev.name || dev.deviceId}
                       </span>
                       <span className="rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
-                        {dev.role === "node" ? t("pa.settings.roleNode") : t("pa.settings.roleClient")}
+                        {dev.role === "node" ? pt("pa.settings.roleNode") : pt("pa.settings.roleClient")}
                       </span>
                       {dev.platform && (
                         <span className="text-[11px] text-[var(--text-muted)]">{dev.platform}</span>
@@ -598,7 +600,7 @@ export const RemoteControlTab: React.FC = () => {
                     className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger-soft)]"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    {t("pa.settings.deviceRevokeBtn")}
+                    {pt("pa.settings.deviceRevokeBtn")}
                   </button>
                 </div>
               ))
@@ -609,8 +611,8 @@ export const RemoteControlTab: React.FC = () => {
 
       {/* 舰队节点清单 */}
       <SettingSection
-        title={t("pa.settings.fleetSection")}
-        description={t("pa.settings.fleetDesc")}
+        title={pt("pa.settings.fleetSection")}
+        description={pt("pa.settings.fleetDesc")}
         action={
           <button
             type="button"
@@ -619,14 +621,14 @@ export const RemoteControlTab: React.FC = () => {
             className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${paLoading ? "animate-spin" : ""}`} />
-            {t("pa.settings.fleetRefresh")}
+            {pt("pa.settings.fleetRefresh")}
           </button>
         }
       >
         <div className="divide-y divide-[var(--border-subtle)]">
           {fleetNodes.length === 0 ? (
             <div className="px-4 py-5 text-[12.5px] text-[var(--text-muted)]">
-              {t("pa.settings.fleetEmpty")}
+              {pt("pa.settings.fleetEmpty")}
             </div>
           ) : (
             fleetNodes.map((node) => {
@@ -647,7 +649,7 @@ export const RemoteControlTab: React.FC = () => {
                       </span>
                       {isLocal && (
                         <span className="rounded bg-[color-mix(in_srgb,var(--accent-primary)_14%,transparent)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent-primary)]">
-                          {t("pa.settings.fleetLocalTag")}
+                          {pt("pa.settings.fleetLocalTag")}
                         </span>
                       )}
                       <span className="text-[11px] text-[var(--text-muted)]">
@@ -681,7 +683,7 @@ export const RemoteControlTab: React.FC = () => {
                         : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     }`}
                   >
-                    {isActive ? t("pa.settings.fleetActiveBtn") : t("pa.settings.fleetSwitchBtn")}
+                    {isActive ? pt("pa.settings.fleetActiveBtn") : pt("pa.settings.fleetSwitchBtn")}
                   </button>
                 </div>
               );
@@ -692,8 +694,8 @@ export const RemoteControlTab: React.FC = () => {
 
       {/* 默认折叠：自定义 Relay 与手工密钥 / WebRTC / 旧版 CLI */}
       <SettingSection
-        title={t("pa.settings.advancedSection")}
-        description={t("pa.settings.advancedDesc")}
+        title={pt("pa.settings.advancedSection")}
+        description={pt("pa.settings.advancedDesc")}
         action={
           <button
             type="button"
@@ -703,12 +705,12 @@ export const RemoteControlTab: React.FC = () => {
             {showAdvanced ? (
               <>
                 <ChevronUp className="h-3.5 w-3.5" />
-                {t("pa.settings.advancedToggleHide")}
+                {pt("pa.settings.advancedToggleHide")}
               </>
             ) : (
               <>
                 <ChevronDown className="h-3.5 w-3.5" />
-                {t("pa.settings.advancedToggleShow")}
+                {pt("pa.settings.advancedToggleShow")}
               </>
             )}
           </button>
@@ -717,14 +719,14 @@ export const RemoteControlTab: React.FC = () => {
         {showAdvanced && (
           <div className="divide-y divide-[var(--border-subtle)]">
             <SettingRow
-              title={t("pa.settings.rtcDirectTitle")}
-              description={t("pa.settings.rtcDirectDesc")}
+              title={pt("pa.settings.rtcDirectTitle")}
+              description={pt("pa.settings.rtcDirectDesc")}
               icon={<Wifi className="h-4 w-4 text-[var(--text-muted)]" />}
               control={
                 <ToggleSwitch
                   checked={config?.rtcDirectEnabled !== false}
                   disabled={paSaving}
-                  label={t("pa.settings.rtcDirectTitle")}
+                  label={pt("pa.settings.rtcDirectTitle")}
                   onChange={(enabled) => void paUpdateConfig({ rtcDirectEnabled: enabled })}
                 />
               }
@@ -732,8 +734,8 @@ export const RemoteControlTab: React.FC = () => {
 
             <form onSubmit={(e) => void handleSaveAdvanced(e)} className="divide-y divide-[var(--border-subtle)]">
               <SettingRow
-                title={t("pa.settings.relayUrlLabel")}
-                description={t("pa.settings.relayUrlDesc")}
+                title={pt("pa.settings.relayUrlLabel")}
+                description={pt("pa.settings.relayUrlDesc")}
                 icon={<Server className="h-4 w-4 text-[var(--text-muted)]" />}
                 control={
                   <input
@@ -743,14 +745,14 @@ export const RemoteControlTab: React.FC = () => {
                       dirtyRef.current = true;
                       setRelayUrl(e.target.value);
                     }}
-                    placeholder={t("pa.settings.relayUrlPlaceholder")}
+                    placeholder={pt("pa.settings.relayUrlPlaceholder")}
                     className="w-64 max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
                   />
                 }
               />
 
               <SettingRow
-                title={t("pa.settings.tokenLabel")}
+                title={pt("pa.settings.tokenLabel")}
                 description={tokenDescription}
                 control={
                   tokenEditable ? (
@@ -765,8 +767,8 @@ export const RemoteControlTab: React.FC = () => {
                           }}
                           placeholder={
                             hasStoredToken
-                              ? t("pa.settings.tokenPlaceholderStored")
-                              : t("pa.settings.tokenPlaceholderEmpty")
+                              ? pt("pa.settings.tokenPlaceholderStored")
+                              : pt("pa.settings.tokenPlaceholderEmpty")
                           }
                           autoComplete="off"
                           className="w-56 max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-2.5 pr-8 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
@@ -790,7 +792,7 @@ export const RemoteControlTab: React.FC = () => {
                           }}
                           className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]"
                         >
-                          {t("pa.settings.tokenCancelReenter")}
+                          {pt("pa.settings.tokenCancelReenter")}
                         </button>
                       )}
                     </div>
@@ -804,7 +806,7 @@ export const RemoteControlTab: React.FC = () => {
                         onClick={() => setReenteringToken(true)}
                         className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
                       >
-                        {t("pa.settings.tokenReenter")}
+                        {pt("pa.settings.tokenReenter")}
                       </button>
                     </div>
                   )
@@ -817,7 +819,7 @@ export const RemoteControlTab: React.FC = () => {
                   disabled={paSaving}
                   className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
                 >
-                  {paSaving ? t("pa.settings.savingBtn") : t("pa.settings.saveBtn")}
+                  {paSaving ? pt("pa.settings.savingBtn") : pt("pa.settings.saveBtn")}
                 </button>
               </div>
             </form>
@@ -838,12 +840,12 @@ export const RemoteControlTab: React.FC = () => {
                   {copiedTarget === "join" ? (
                     <>
                       <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
-                      {t("pa.settings.copiedBtn")}
+                      {pt("pa.settings.copiedBtn")}
                     </>
                   ) : (
                     <>
                       <Copy className="h-3.5 w-3.5" />
-                      {t("pa.settings.copyBtn")}
+                      {pt("pa.settings.copyBtn")}
                     </>
                   )}
                 </button>
