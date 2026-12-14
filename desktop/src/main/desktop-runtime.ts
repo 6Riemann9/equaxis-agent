@@ -800,6 +800,14 @@ export class DesktopRuntime implements DesktopRpcApi {
   paRemoteGetDiff = (params: Parameters<DesktopRpcApi["paRemoteGetDiff"]>[0]) => this.paFleetManager.remoteGetDiff(params);
   paRemoteGetDiffFile = (params: Parameters<DesktopRpcApi["paRemoteGetDiffFile"]>[0]) => this.paFleetManager.remoteGetDiffFile(params);
   paRemoteOfflineAction = (params: Parameters<DesktopRpcApi["paRemoteOfflineAction"]>[0]) => this.paFleetManager.remoteOfflineAction(params);
+  paPairCreate = (params?: Parameters<DesktopRpcApi["paPairCreate"]>[0]) => this.paFleetManager.pairCreate(params);
+  paPairClaim = (params: Parameters<DesktopRpcApi["paPairClaim"]>[0]) => this.paFleetManager.pairClaim(params);
+  paPairApprove = (params: Parameters<DesktopRpcApi["paPairApprove"]>[0]) => this.paFleetManager.pairApprove(params);
+  paPairReject = (params: Parameters<DesktopRpcApi["paPairReject"]>[0]) => this.paFleetManager.pairReject(params);
+  paListDevices = () => this.paFleetManager.listDevices();
+  paRevokeDevice = (params: Parameters<DesktopRpcApi["paRevokeDevice"]>[0]) => this.paFleetManager.revokeDevice(params);
+  paRemoteDispatchStatus = (params: Parameters<DesktopRpcApi["paRemoteDispatchStatus"]>[0]) => this.paFleetManager.remoteDispatchStatus(params);
+  paRemoteResumeSession = (params: Parameters<DesktopRpcApi["paRemoteResumeSession"]>[0]) => this.paFleetManager.remoteResumeSession(params);
 
   async dispose(): Promise<void> {
     this.benchJobs.dispose();

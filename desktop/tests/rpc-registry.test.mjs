@@ -75,7 +75,9 @@ const NON_RPC_API_MEMBERS = [
   "registerMcpSandboxDoc"
 ];
 
-const tmpBuildDir = fs.mkdtempSync(path.join(os.tmpdir(), `equaxis-rpc-registry-${process.pid}-`));
+const rpcCacheRoot = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(rpcCacheRoot, { recursive: true });
+const tmpBuildDir = fs.mkdtempSync(path.join(rpcCacheRoot, `equaxis-rpc-registry-${process.pid}-`));
 process.on("exit", () => {
   try {
     fs.rmSync(tmpBuildDir, { recursive: true, force: true });

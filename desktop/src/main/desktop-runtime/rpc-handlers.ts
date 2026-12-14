@@ -182,6 +182,14 @@ export function createDesktopRpcHandlers(
     paRemoteResolveApproval: (params) => runtime.paRemoteResolveApproval(params),
     paRemoteGetDiff: (params) => runtime.paRemoteGetDiff(params),
     paRemoteGetDiffFile: (params) => runtime.paRemoteGetDiffFile(params),
-    paRemoteOfflineAction: (params) => runtime.paRemoteOfflineAction(params)
+    paRemoteOfflineAction: (params) => runtime.paRemoteOfflineAction(params),
+    paPairCreate: (params) => runtime.paPairCreate(params),
+    paPairClaim: (params) => runtime.paPairClaim(params),
+    paPairApprove: (params) => runtime.paPairApprove(params),
+    paPairReject: (params) => runtime.paPairReject(params),
+    paListDevices: () => runtime.paListDevices(),
+    paRevokeDevice: (params) => runtime.paRevokeDevice(params),
+    paRemoteDispatchStatus: (params) => runtime.paRemoteDispatchStatus(params),
+    paRemoteResumeSession: (params) => runtime.paRemoteResumeSession(params)
   };
 }

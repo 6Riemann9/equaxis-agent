@@ -1,18 +1,21 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import os from "node:os";
-import path from "node:path";
 import { WebSocket } from "ws";
 import type {
   AgentStreamEvent,
+  PaAuthorizedDevice,
   PaDesktopConfig,
   PaDesktopConfigUpdateInput,
+  PaDispatchAckEvent,
+  PaDispatchStatusResult,
   PaEventPayload,
   PaFleetState,
   PaLocalStatus,
   PaNodeProject,
   PaNodeSummary,
   PaOfflineQueueItem,
+  PaPairingTicket,
+  PaPendingPairRequest,
   PaRemoteControlInput,
   PaRemoteControlResult,
   PaRemoteDiffFileResult,
@@ -22,12 +25,29 @@ import type {
   PaRemoteModelsResult,
   PaRemoteResolveApprovalInput,
   PaRemoteSessionSummary,
+  PaResumeSessionResult,
   PaStateSnapshot,
   PaStreamEvent,
-  PermissionMode,
-  RegisteredProjectItem
+  PaTurnBoundEvent,
+  PermissionMode
 } from "../shared/protocol.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
+import {
+  buildLocalPaStatusHelper,
+  collectLocalProjectsHelper,
+  readFullPaConfigHelper,
+  readPaDesktopSettingsFile,
+  writePaDesktopSettingsFile
+} from "./pa-fleet/config-helpers.js";
+import { DispatchDedupLedger, SessionStreamRingBuffer } from "./pa-fleet/dispatch-dedup.js";
+import {
+  approvePairingHttp,
+  createPairingTicketHttp,
+  executeNodePairClaim,
+  listAuthorizedDevicesHttp,
+  rejectPairingHttp,
+  revokeAuthorizedDeviceHttp
+} from "./pa-fleet/pairing.js";
 import {
   type NodeDownlinkContext,
   buildNodeSnapshotData,
@@ -36,12 +56,14 @@ import {
 import {
   remoteAbortOp,
   remoteDispatchOp,
+  remoteDispatchStatusOp,
   remoteGetDiffFileOp,
   remoteGetDiffOp,
   remoteGetModelsOp,
   remoteListSessionsOp,
   remoteReadHistoryOp,
   remoteResolveApprovalOp,
+  remoteResumeSessionOp,
   remoteSetControlOp
 } from "./pa-fleet/remote-ops.js";
 import {
@@ -66,7 +88,6 @@ import {
   maskToken,
   normalizeRelayHttpUrl,
   normalizeWsMessageData,
-  quoteCliArg,
   sanitizeErrorText,
   scrubValueSecrets
 } from "./pa-fleet/shared.js";
@@ -134,7 +155,13 @@ export class PaFleetManager {
   private activeNodeName = "";
   private activeRelayUrl = "";
   private activeToken = "";
+  private activeDeviceId = "";
+  private activeApprovalSecret = "";
   private cachedProjectsCount = 0;
+
+  private readonly dispatchDedup = new DispatchDedupLedger();
+  private readonly streamRingBuffer = new SessionStreamRingBuffer();
+  private readonly pairClaimControllers = new Set<AbortController>();
 
   private unsubAgentEvents: () => void = () => {};
   private unsubSessionIndex: () => void = () => {};
@@ -206,65 +233,22 @@ export class PaFleetManager {
     return buildEffectivePaEnv(this.paHomeDir, this.piAgentHomeDir);
   }
 
-  private resolvePaDesktopFile(configMod: PaRelayConfigModule): string {
-    const home = configMod.resolvePaHomeDir(this.buildEffectiveEnv());
-    return path.join(home, ".equaxis", "pa-desktop.json");
-  }
-
   private readPaDesktopSettings(configMod: PaRelayConfigModule): PaDesktopSettingsFile {
-    const file = this.resolvePaDesktopFile(configMod);
-    try {
-      const raw = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
-      const parsed = JSON.parse(raw) as Partial<PaDesktopSettingsFile>;
-      return {
-        version: 1,
-        autoConnectNode: typeof parsed.autoConnectNode === "boolean" ? parsed.autoConnectNode : true,
-        autoConnectClient:
-          typeof parsed.autoConnectClient === "boolean" ? parsed.autoConnectClient : true,
-        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : undefined
-      };
-    } catch {
-      // catch-ok: absent or unreadable pa-desktop.json falls back to default auto-connect flags
-      return { version: 1, autoConnectNode: true, autoConnectClient: true };
-    }
+    return readPaDesktopSettingsFile(configMod, this.buildEffectiveEnv());
   }
 
   private writePaDesktopSettings(
     configMod: PaRelayConfigModule,
-    patch: Partial<Pick<PaDesktopSettingsFile, "autoConnectNode" | "autoConnectClient">>
+    patch: Partial<Pick<PaDesktopSettingsFile, "autoConnectNode" | "autoConnectClient" | "rtcDirectEnabled">>
   ): PaDesktopSettingsFile {
-    const current = this.readPaDesktopSettings(configMod);
-    const next: PaDesktopSettingsFile = {
-      version: 1,
-      autoConnectNode:
-        patch.autoConnectNode !== undefined ? Boolean(patch.autoConnectNode) : current.autoConnectNode,
-      autoConnectClient:
-        patch.autoConnectClient !== undefined
-          ? Boolean(patch.autoConnectClient)
-          : current.autoConnectClient,
-      updatedAt: new Date().toISOString()
-    };
-    const file = this.resolvePaDesktopFile(configMod);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(tmp, file);
-    return next;
+    return writePaDesktopSettingsFile(configMod, this.buildEffectiveEnv(), patch);
   }
 
   private async collectLocalProjects(
     configMod: PaRelayConfigModule,
     extraProjects: unknown[] = []
   ): Promise<PaNodeProject[]> {
-    const registered = await this.host.projectsList().catch(() => [] as RegisteredProjectItem[]);
-    const combined: Array<{ name: string; path: string }> = registered
-      .filter((p) => p && typeof p.path === "string" && p.path.trim() && p.exists !== false)
-      .map((p) => ({ name: p.name, path: p.path }));
-    return configMod.discoverLocalProjects({
-      cwd: this.host.defaultCwd,
-      extraProjects: [...combined, ...(Array.isArray(extraProjects) ? extraProjects : [])],
-      env: this.buildEffectiveEnv()
-    });
+    return collectLocalProjectsHelper(this.host, configMod, this.buildEffectiveEnv(), extraProjects);
   }
 
   private async readFullConfig(): Promise<{
@@ -276,65 +260,41 @@ export class PaFleetManager {
     joinCommand: string | null;
   }> {
     const configMod = await this.loadConfigModule();
-    const rawNode = configMod.readPaNodeConfig(this.buildEffectiveEnv());
-    const desktop = this.readPaDesktopSettings(configMod);
-    const projects = await this.collectLocalProjects(configMod, rawNode?.projects ?? []);
-    this.cachedProjectsCount = projects.length;
-
-    const relayUrl = typeof rawNode?.relayUrl === "string" ? rawNode.relayUrl.trim().replace(/\/+$/, "") : "";
-    const token = typeof rawNode?.token === "string" ? rawNode.token.trim() : "";
-    const nodeId = typeof rawNode?.nodeId === "string" ? rawNode.nodeId.trim() : "";
-    const nodeName =
-      (typeof rawNode?.nodeName === "string" && rawNode.nodeName.trim()) ||
-      os.hostname() ||
-      "Equaxis Node";
-    const configured = Boolean(relayUrl && token);
-
-    this.activeNodeId = nodeId;
-    this.activeNodeName = nodeName;
-    this.activeRelayUrl = relayUrl;
-    this.activeToken = token;
-
-    const mobileUrl = configured ? `${relayUrl}/#token=${encodeURIComponent(token)}` : null;
-    const joinCommand = configured
-      ? `node scripts/equaxis.mjs pa link --relay ${quoteCliArg(relayUrl)} --token ${quoteCliArg(token)} --name ${quoteCliArg(nodeName)}`
-      : null;
-
-    const publicConfig: PaDesktopConfig = {
-      configured,
-      nodeId,
-      nodeName,
-      relayUrl,
-      hasToken: Boolean(token),
-      tokenMask: maskToken(token),
-      projects,
-      autoConnectNode: desktop.autoConnectNode,
-      autoConnectClient: desktop.autoConnectClient,
-      ...(rawNode?.updatedAt ? { updatedAt: rawNode.updatedAt } : {})
+    const res = await readFullPaConfigHelper({
+      host: this.host,
+      configMod,
+      env: this.buildEffectiveEnv()
+    });
+    this.cachedProjectsCount = res.publicConfig.projects.length;
+    this.activeNodeId = res.publicConfig.nodeId;
+    this.activeNodeName = res.publicConfig.nodeName;
+    this.activeRelayUrl = res.publicConfig.relayUrl;
+    this.activeToken = typeof res.rawNode?.token === "string" ? res.rawNode.token.trim() : "";
+    this.activeDeviceId = res.activeDeviceId;
+    this.activeApprovalSecret = res.activeApprovalSecret;
+    return {
+      configMod,
+      rawNode: res.rawNode,
+      desktop: res.desktop,
+      publicConfig: res.publicConfig,
+      mobileUrl: res.mobileUrl,
+      joinCommand: res.joinCommand
     };
-
-    return { configMod, rawNode, desktop, publicConfig, mobileUrl, joinCommand };
   }
 
   private buildLocalStatus(publicConfig: PaDesktopConfig): PaLocalStatus {
-    const snapNodes = this.fleetState.nodes.find((n) => n.nodeId === publicConfig.nodeId);
-    return {
+    return buildLocalPaStatusHelper({
+      publicConfig,
+      fleetState: this.fleetState,
       nodeConnected: this.nodeConnected,
       nodeConnecting: this.nodeConnecting,
       nodeLastError: this.nodeLastError,
       clientConnected: this.clientConnected,
       clientConnecting: this.clientConnecting,
       clientLastError: this.clientLastError,
-      nodeId: publicConfig.nodeId,
-      nodeName: publicConfig.nodeName,
-      relayUrl: publicConfig.relayUrl,
-      configured: publicConfig.configured,
-      runningSessionsCount: snapNodes?.runningCount ?? 0,
-      pendingApprovalCount: snapNodes?.pendingApprovalCount ?? 0,
-      registeredProjectsCount:
-        publicConfig.projects.length > 0 ? publicConfig.projects.length : this.cachedProjectsCount,
+      cachedProjectsCount: this.cachedProjectsCount,
       lastSnapshotAt: this.lastSnapshotAt
-    };
+    });
   }
 
   private getFleetStateSnapshot(): PaFleetState {
@@ -409,21 +369,32 @@ export class PaFleetManager {
         ? params.projects
         : await this.collectLocalProjects(configMod, rawNode?.projects ?? []);
 
+    const nextDeviceId =
+      params.deviceId !== undefined && String(params.deviceId).trim() !== ""
+        ? String(params.deviceId).trim()
+        : (rawNode?.deviceId ?? "");
     const saved = configMod.writePaNodeConfig(
       {
         nodeId: nextNodeId,
         nodeName: nextNodeName,
         relayUrl: nextRelay,
         token: nextToken,
+        ...(nextDeviceId ? { deviceId: nextDeviceId } : {}),
+        ...(rawNode?.approvalSecret ? { approvalSecret: rawNode.approvalSecret } : {}),
         projects: nextProjects
       },
       env
     );
 
-    const desktopPatch: Partial<Pick<PaDesktopSettingsFile, "autoConnectNode" | "autoConnectClient">> = {};
+    const desktopPatch: Partial<
+      Pick<PaDesktopSettingsFile, "autoConnectNode" | "autoConnectClient" | "rtcDirectEnabled">
+    > = {};
     if (params.autoConnectNode !== undefined) desktopPatch.autoConnectNode = Boolean(params.autoConnectNode);
     if (params.autoConnectClient !== undefined) {
       desktopPatch.autoConnectClient = Boolean(params.autoConnectClient);
+    }
+    if (params.rtcDirectEnabled !== undefined) {
+      desktopPatch.rtcDirectEnabled = Boolean(params.rtcDirectEnabled);
     }
     const desktop = this.writePaDesktopSettings(configMod, desktopPatch);
 
@@ -431,6 +402,8 @@ export class PaFleetManager {
     this.activeNodeName = saved.config.nodeName;
     this.activeRelayUrl = saved.config.relayUrl;
     this.activeToken = saved.config.token;
+    this.activeDeviceId = saved.config.deviceId ?? "";
+    this.activeApprovalSecret = saved.config.approvalSecret ?? "";
 
     if (params.reconnect !== false) {
       if (saved.config.relayUrl && saved.config.token) {
@@ -487,6 +460,8 @@ export class PaFleetManager {
         nodeName: params?.nodeName?.trim() || existing?.nodeName || os.hostname() || "Equaxis Node",
         relayUrl,
         token,
+        ...(existing?.deviceId ? { deviceId: existing.deviceId } : {}),
+        ...(existing?.approvalSecret ? { approvalSecret: existing.approvalSecret } : {}),
         projects
       },
       this.buildEffectiveEnv()
@@ -545,6 +520,8 @@ export class PaFleetManager {
           nodeName: existing?.nodeName || os.hostname() || "Equaxis Node",
           relayUrl,
           token,
+          ...(existing?.deviceId ? { deviceId: existing.deviceId } : {}),
+          ...(existing?.approvalSecret ? { approvalSecret: existing.approvalSecret } : {}),
           projects
         },
         this.buildEffectiveEnv()
@@ -681,12 +658,17 @@ export class PaFleetManager {
     this.activeNodeName = config.nodeName;
     this.activeRelayUrl = config.relayUrl;
     this.activeToken = config.token;
+    this.activeDeviceId = config.deviceId || config.nodeId;
+    this.activeApprovalSecret = config.approvalSecret || "";
 
     this.coalescer = protocolMod.createEventCoalescer({
       flushMs: this.coalesceMs,
+      immediateFirstText: true,
       onFlush: (events) => {
         if (!this.nodeConnected || events.length === 0) return;
-        const scrubbed = events.map((ev) => scrubValueSecrets(ev, this.activeToken));
+        const scrubbed = events.map((ev) =>
+          scrubValueSecrets(ev, [this.activeToken, this.activeApprovalSecret])
+        );
         this.sendNodeFrame({
           type: "node_events",
           nodeId: this.activeNodeId,
@@ -695,7 +677,12 @@ export class PaFleetManager {
       }
     });
 
-    const wsUrl = configMod.buildNodeWsUrl(config.relayUrl, config.nodeId, config.token);
+    const wsUrl = configMod.buildNodeWsUrl(
+      config.relayUrl,
+      config.nodeId,
+      config.token,
+      config.deviceId || config.nodeId
+    );
     await this.openNodeSocket(wsUrl, config, configMod, protocolMod);
   }
 
@@ -754,6 +741,8 @@ export class PaFleetManager {
             this.sendNodeFrame(
               protocolMod.normalizeNodeHello({
                 nodeId: config.nodeId,
+                deviceId: config.deviceId || config.nodeId,
+                capabilities: protocolMod.PA_NODE_CAPABILITIES ? [...protocolMod.PA_NODE_CAPABILITIES] : [],
                 name: config.nodeName,
                 platform: process.platform,
                 arch: process.arch,
@@ -789,6 +778,8 @@ export class PaFleetManager {
         if (!frame) return;
         if (frame.type === "cmd_dispatch") {
           void this.handleDownlinkCommand(frame);
+        } else if (frame.type === "pair_pending" && frame.request && typeof frame.request === "object") {
+          this.emitEvent({ type: "pair_pending", request: frame.request as PaPendingPairRequest });
         } else if (frame.type === "ping") {
           this.sendNodeFrame({ type: "pong", ts: frame.ts ?? Date.now() });
         }
@@ -817,6 +808,9 @@ export class PaFleetManager {
             const reason = (evt as { reason?: string })?.reason || `code ${(evt as { code?: number })?.code ?? 1006}`;
             this.nodeLastError = `Node Uplink closed (${reason})`;
             settleErr(new Error(this.nodeLastError));
+          }
+          if ((evt as { code?: number })?.code === 1008) {
+            this.nodeStopped = true;
           }
           if (!this.nodeStopped && !this.disposed) {
             this.scheduleNodeReconnect(config, configMod, protocolMod);
@@ -953,11 +947,23 @@ export class PaFleetManager {
           const offlineQueue = Array.isArray(frame.offlineQueue)
             ? (frame.offlineQueue as PaOfflineQueueItem[])
             : [];
+          const relayCapabilities = Array.isArray(frame.relayCapabilities)
+            ? frame.relayCapabilities.map((item) => String(item))
+            : this.fleetState.relayCapabilities;
+          const pendingPairs = Array.isArray(frame.pendingPairs)
+            ? (frame.pendingPairs as PaPendingPairRequest[])
+            : [];
+          const devices = Array.isArray(frame.devices)
+            ? (frame.devices as PaAuthorizedDevice[])
+            : [];
           this.fleetState = {
             connected: this.clientConnected,
             connecting: this.clientConnecting,
             relayUrl: this.activeRelayUrl,
             lastError: null,
+            ...(relayCapabilities ? { relayCapabilities } : {}),
+            pendingPairs,
+            devices,
             nodes,
             offlineQueue,
             updatedAt: new Date().toISOString()
@@ -973,12 +979,25 @@ export class PaFleetManager {
               relayUrl: this.activeRelayUrl,
               hasToken: Boolean(this.activeToken),
               tokenMask: maskToken(this.activeToken),
+              ...(this.activeDeviceId ? { deviceId: this.activeDeviceId } : {}),
               projects: [],
               autoConnectNode: true,
               autoConnectClient: true
             })
           });
           if (opened) settleOk();
+          return;
+        }
+        if (frame.type === "dispatch_ack") {
+          this.emitEvent({ type: "dispatch_ack", ack: frame as unknown as PaDispatchAckEvent });
+          return;
+        }
+        if (frame.type === "turn_bound") {
+          this.emitEvent({ type: "turn_bound", bound: frame as unknown as PaTurnBoundEvent });
+          return;
+        }
+        if (frame.type === "pair_pending" && frame.request && typeof frame.request === "object") {
+          this.emitEvent({ type: "pair_pending", request: frame.request as PaPendingPairRequest });
           return;
         }
         if (frame.type === "node_events") {
@@ -1021,6 +1040,9 @@ export class PaFleetManager {
             const reason = (evt as { reason?: string })?.reason || `code ${(evt as { code?: number })?.code ?? 1006}`;
             this.clientLastError = `PA Fleet client closed (${reason})`;
             settleErr(new Error(this.clientLastError));
+          }
+          if ((evt as { code?: number })?.code === 1008) {
+            this.clientStopped = true;
           }
           if (!this.clientStopped && !this.disposed) {
             this.scheduleClientReconnect(relayUrl, token, protocolMod);
@@ -1232,6 +1254,98 @@ export class PaFleetManager {
     return { ok: true, fleet: this.getFleetStateSnapshot() };
   }
 
+  async remoteDispatchStatus(params: { nodeId: string; cmdId: string }): Promise<PaDispatchStatusResult> {
+    return remoteDispatchStatusOp(this.sendRemoteCommandBound, params);
+  }
+
+  async remoteResumeSession(params: {
+    nodeId: string;
+    sessionId: string;
+    streamId?: string;
+    lastSeq?: number;
+  }): Promise<PaResumeSessionResult> {
+    return remoteResumeSessionOp(this.sendRemoteCommandBound, params);
+  }
+
+  private async resolveRelayCreds(relayOverride?: string) {
+    const { rawNode } = await this.readFullConfig();
+    const relayUrl = normalizeRelayHttpUrl(relayOverride || rawNode?.relayUrl || "");
+    const token = rawNode?.token?.trim() || "";
+    if (!relayUrl || !token) throw new Error("PA Relay URL and Token are required");
+    return { relayUrl, token, deviceId: rawNode?.deviceId || rawNode?.nodeId || "" };
+  }
+
+  async pairCreate(params?: { relayUrl?: string; ttlMs?: number }): Promise<PaPairingTicket & { relayUrl: string }> {
+    const { relayUrl, token, deviceId } = await this.resolveRelayCreds(params?.relayUrl);
+    const ticket = await createPairingTicketHttp({ relayUrl, token, ttlMs: params?.ttlMs, createdByDeviceId: deviceId });
+    const fullUrl = ticket.pairUrl.startsWith("http")
+      ? ticket.pairUrl
+      : `${relayUrl}${ticket.pairUrl.startsWith("/") ? "" : "/"}${ticket.pairUrl}`;
+    return { ...ticket, pairUrl: fullUrl, relayUrl };
+  }
+
+  async pairClaim(params: {
+    pairCode: string;
+    relayUrl?: string;
+    deviceName?: string;
+    waitForApproval?: boolean;
+    timeoutMs?: number;
+  }) {
+    const { configMod, rawNode } = await this.readFullConfig();
+    return executeNodePairClaim({
+      configMod,
+      rawNode,
+      env: this.buildEffectiveEnv(),
+      collectProjects: (extra) => this.collectLocalProjects(configMod, extra),
+      pairCode: params.pairCode,
+      relayUrl: params.relayUrl,
+      deviceName: params.deviceName,
+      waitForApproval: params.waitForApproval,
+      timeoutMs: params.timeoutMs,
+      controllers: this.pairClaimControllers,
+      onApproved: async (saved) => {
+        this.writePaDesktopSettings(configMod, { autoConnectNode: true, autoConnectClient: true });
+        await this.startNodeConnection(saved).catch((err) => {
+          this.nodeLastError = sanitizeErrorText(err, [saved.token, saved.approvalSecret ?? ""]);
+        });
+        await this.startClientConnection(saved.relayUrl, saved.token).catch((err) => {
+          this.clientLastError = sanitizeErrorText(err, saved.token);
+        });
+        await this.emitStateChanged();
+      },
+      onBackgroundError: (errorMsg) => {
+        this.nodeLastError = errorMsg;
+        void this.emitStateChanged();
+      }
+    });
+  }
+
+  async pairApprove(params: { pairId: string }): Promise<{ ok: boolean; device?: PaAuthorizedDevice }> {
+    const { relayUrl, token } = await this.resolveRelayCreds();
+    const res = await approvePairingHttp({ relayUrl, token, pairId: params.pairId });
+    await this.emitStateChanged();
+    return res;
+  }
+
+  async pairReject(params: { pairId: string }): Promise<{ ok: boolean }> {
+    const { relayUrl, token } = await this.resolveRelayCreds();
+    const res = await rejectPairingHttp({ relayUrl, token, pairId: params.pairId });
+    await this.emitStateChanged();
+    return res;
+  }
+
+  async listDevices(): Promise<{ devices: PaAuthorizedDevice[]; pendingPairs: PaPendingPairRequest[] }> {
+    const { relayUrl, token } = await this.resolveRelayCreds();
+    return listAuthorizedDevicesHttp({ relayUrl, token });
+  }
+
+  async revokeDevice(params: { deviceId: string }): Promise<{ ok: boolean; deviceId: string }> {
+    const { relayUrl, token } = await this.resolveRelayCreds();
+    const res = await revokeAuthorizedDeviceHttp({ relayUrl, token, deviceId: params.deviceId });
+    await this.emitStateChanged();
+    return res;
+  }
+
   private handleLocalAgentEvent(event: AgentStreamEvent): void {
     if (this.disposed) return;
     const sessionId = typeof event.sessionId === "string" ? event.sessionId.trim() : "";
@@ -1243,7 +1357,14 @@ export class PaFleetManager {
     }
 
     if (this.nodeConnected && this.coalescer) {
-      const scrubbed = scrubValueSecrets(event, this.activeToken) as Record<string, unknown>;
+      const stamped = this.streamRingBuffer.stampEvent(
+        sessionId,
+        event as unknown as Record<string, unknown>
+      );
+      const scrubbed = scrubValueSecrets(stamped, [
+        this.activeToken,
+        this.activeApprovalSecret
+      ]) as Record<string, unknown>;
       this.coalescer.push(scrubbed);
       if (
         event.type === "status" ||
@@ -1295,9 +1416,12 @@ export class PaFleetManager {
       host: this.host,
       activeNodeId: this.activeNodeId,
       activeToken: this.activeToken,
+      activeApprovalSecret: this.activeApprovalSecret,
       paHomeDir: this.paHomeDir,
       piAgentHomeDir: this.piAgentHomeDir,
       knownSessionIds: this.knownSessionIds,
+      dedup: this.dispatchDedup,
+      streamBuffer: this.streamRingBuffer,
       loadProtocolModule: () => this.loadProtocolModule(),
       sendNodeFrame: (frame) => this.sendNodeFrame(frame),
       emitEvent: (payload) => this.emitEvent(payload),
@@ -1326,6 +1450,10 @@ export class PaFleetManager {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    for (const ac of [...this.pairClaimControllers]) {
+      ac.abort();
+    }
+    this.pairClaimControllers.clear();
     this.unsubAgentEvents();
     this.unsubSessionIndex();
     if (this.indexSyncDebounceTimer) {

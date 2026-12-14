@@ -1,7 +1,11 @@
 import type {
+  PaAuthorizedDevice,
   PaDesktopConfigUpdateInput,
+  PaDispatchStatusResult,
   PaFleetState,
   PaNodeProject,
+  PaPairingTicket,
+  PaPendingPairRequest,
   PaRemoteControlInput,
   PaRemoteControlResult,
   PaRemoteDiffFileResult,
@@ -11,6 +15,7 @@ import type {
   PaRemoteModelsResult,
   PaRemoteResolveApprovalInput,
   PaRemoteSessionSummary,
+  PaResumeSessionResult,
   PaStateSnapshot,
   PermissionMode
 } from "../../protocol.js";
@@ -32,7 +37,15 @@ export const PA_RPC_METHODS = [
   "paRemoteResolveApproval",
   "paRemoteGetDiff",
   "paRemoteGetDiffFile",
-  "paRemoteOfflineAction"
+  "paRemoteOfflineAction",
+  "paPairCreate",
+  "paPairClaim",
+  "paPairApprove",
+  "paPairReject",
+  "paListDevices",
+  "paRevokeDevice",
+  "paRemoteDispatchStatus",
+  "paRemoteResumeSession"
 ] as const;
 
 /** PA 领域强类型 RPC 参数与返回值契约 */
@@ -150,5 +163,79 @@ export interface PaRpcSchema {
       ok: boolean;
       fleet: PaFleetState;
     };
+  };
+  paPairCreate: {
+    params?: {
+      relayUrl?: string;
+      ttlMs?: number;
+    };
+    result: PaPairingTicket & { relayUrl: string };
+  };
+  paPairClaim: {
+    params: {
+      pairCode: string;
+      relayUrl?: string;
+      deviceName?: string;
+      waitForApproval?: boolean;
+      timeoutMs?: number;
+    };
+    result: {
+      ok: boolean;
+      pairId: string;
+      verifyCode: string;
+      expiresAt: string;
+      approved?: boolean;
+      deviceId?: string;
+      error?: string;
+    };
+  };
+  paPairApprove: {
+    params: {
+      pairId: string;
+    };
+    result: {
+      ok: boolean;
+      device?: PaAuthorizedDevice;
+    };
+  };
+  paPairReject: {
+    params: {
+      pairId: string;
+    };
+    result: {
+      ok: boolean;
+    };
+  };
+  paListDevices: {
+    params: void;
+    result: {
+      devices: PaAuthorizedDevice[];
+      pendingPairs: PaPendingPairRequest[];
+    };
+  };
+  paRevokeDevice: {
+    params: {
+      deviceId: string;
+    };
+    result: {
+      ok: boolean;
+      deviceId: string;
+    };
+  };
+  paRemoteDispatchStatus: {
+    params: {
+      nodeId: string;
+      cmdId: string;
+    };
+    result: PaDispatchStatusResult;
+  };
+  paRemoteResumeSession: {
+    params: {
+      nodeId: string;
+      sessionId: string;
+      streamId?: string;
+      lastSeq?: number;
+    };
+    result: PaResumeSessionResult;
   };
 }

@@ -30,9 +30,12 @@ import type {
   MemorySearchItem,
   MemoryStatsData,
   ModelDescriptor,
+  PaAuthorizedDevice,
   PaDesktopConfigUpdateInput,
   PaEventPayload,
   PaNodeApprovalSnapshot,
+  PaPairingTicket,
+  PaPendingPairRequest,
   PaRemoteChatMessage,
   PaRemoteControlInput,
   PaRemoteDiffOverview,
@@ -721,8 +724,32 @@ export interface PaSlice {
   paDiffOpen: boolean;
   paDiffByKey: Record<string, PaRemoteDiffState>;
   paDraftByKey: Record<string, string>;
+  paActivePairTicket: (PaPairingTicket & { relayUrl: string }) | null;
+  paPendingClaim: {
+    pairId: string;
+    verifyCode: string;
+    expiresAt: string;
+    deviceId?: string;
+  } | null;
+  paAuthorizedDevices: PaAuthorizedDevice[];
+  paPendingPairs: PaPendingPairRequest[];
+  paDispatchStageByKey: Record<string, { stage: string; cmdId: string; updatedAt: number }>;
 
   paRefreshState: () => Promise<PaStateSnapshot | null>;
+  paCreatePairTicket: (opts?: {
+    relayUrl?: string;
+    ttlMs?: number;
+  }) => Promise<(PaPairingTicket & { relayUrl: string }) | null>;
+  paClaimPairCode: (input: {
+    pairCode: string;
+    relayUrl?: string;
+    deviceName?: string;
+  }) => Promise<{ ok: boolean; verifyCode?: string; pairId?: string; expiresAt?: string; error?: string }>;
+  paClearPendingClaim: () => void;
+  paApprovePair: (pairId: string) => Promise<boolean>;
+  paRejectPair: (pairId: string) => Promise<boolean>;
+  paRefreshDevices: () => Promise<void>;
+  paRevokeDevice: (deviceId: string) => Promise<boolean>;
   paUpdateConfig: (patch: PaDesktopConfigUpdateInput) => Promise<PaStateSnapshot | null>;
   paToggleNodeUplink: (enable: boolean) => Promise<PaStateSnapshot | null>;
   paToggleFleetClient: (enable: boolean) => Promise<PaStateSnapshot | null>;

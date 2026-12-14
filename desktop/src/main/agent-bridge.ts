@@ -491,6 +491,7 @@ export class AgentBridge {
     return await sessionsListOperation(
       {
         loadPiModule: () => this.loadPiModule(),
+        piAgentHomeDir: this.piAgentHomeDir,
         nativeClient: this.nativeClient,
         runtimes: this.runtimes,
         inMemorySessions: this.inMemorySessions,

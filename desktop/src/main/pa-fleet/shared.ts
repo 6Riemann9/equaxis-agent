@@ -41,7 +41,7 @@ export const MAX_DIFF_FILE_BYTES = 384 * 1024;
 export const REMOTE_CMD_TIMEOUT_MS = 30_000;
 export const SNAPSHOT_INTERVAL_MS = 5_000;
 export const PING_INTERVAL_MS = 20_000;
-export const COALESCE_FLUSH_MS = 80;
+export const COALESCE_FLUSH_MS = 35;
 export const INDEX_SYNC_DEBOUNCE_MS = 450;
 export const LIFECYCLE_EVENT_DEBOUNCE_MS = 200;
 export const CONNECT_WAIT_TIMEOUT_MS = 10_000;
@@ -68,7 +68,7 @@ export interface PaRelayConfigModule {
     extraProjects?: unknown[];
     env?: NodeJS.ProcessEnv;
   }) => PaNodeProject[];
-  buildNodeWsUrl: (relayUrl: string, nodeId: string, token: string) => string;
+  buildNodeWsUrl: (relayUrl: string, nodeId: string, token: string, deviceId?: string) => string;
 }
 
 export interface PaRelayProtocolModule {
@@ -108,6 +108,7 @@ export interface PaRawNodeConfig {
   relayUrl: string;
   token: string;
   deviceId?: string;
+  approvalSecret?: string;
   projects: PaNodeProject[];
   updatedAt?: string;
 }
@@ -216,17 +217,55 @@ export function buildEffectivePaEnv(paHomeDir?: string, piAgentHomeDir?: string)
   return process.env;
 }
 
+const PROJECTS_LIST_CACHE_TTL_MS = 3_000;
+const projectsListCache = new WeakMap<
+  PaFleetRuntimeHost,
+  { ts: number; items: RegisteredProjectItem[]; inflight?: Promise<RegisteredProjectItem[]> }
+>();
+
+/** 缓存宿主 projectsList() 3 秒并合并并发请求，消除 PA 高频快照与校验导致的反复全盘扫描开销 */
+export async function readRegisteredProjectsCached(
+  host: PaFleetRuntimeHost
+): Promise<RegisteredProjectItem[]> {
+  const now = Date.now();
+  const cached = projectsListCache.get(host);
+  if (cached && cached.items && now - cached.ts < PROJECTS_LIST_CACHE_TTL_MS) {
+    return cached.items;
+  }
+  if (cached?.inflight) {
+    return cached.inflight;
+  }
+  const inflight = host
+    .projectsList()
+    .catch(() => [] as RegisteredProjectItem[])
+    .then((items) => {
+      projectsListCache.set(host, { ts: Date.now(), items });
+      return items;
+    });
+  projectsListCache.set(host, {
+    ts: cached?.ts ?? 0,
+    items: cached?.items ?? [],
+    inflight
+  });
+  return inflight;
+}
+
 export function scrubValueSecrets(
   value: unknown,
-  activeToken = "",
+  activeToken: string | readonly string[] = "",
   depth = 0,
   structuralKey = false
 ): unknown {
   if (depth > 8 || value === null || value === undefined) return value;
+  const extraSecrets = Array.isArray(activeToken)
+    ? activeToken.filter((item): item is string => typeof item === "string" && item.length >= 8)
+    : typeof activeToken === "string" && activeToken.length >= 8
+      ? [activeToken]
+      : [];
   if (typeof value === "string") {
     let out = redactSecretText(value, { mode: "full", structuralKey });
-    if (activeToken && activeToken.length >= 8) {
-      out = out.split(activeToken).join("[REDACTED:pa_token]");
+    for (const secret of extraSecrets) {
+      out = out.split(secret).join("[REDACTED:pa_token]");
     }
     return out;
   }
@@ -251,7 +290,7 @@ export function scrubValueSecrets(
   return String(value);
 }
 
-export function sanitizeErrorText(err: unknown, activeToken = ""): string {
+export function sanitizeErrorText(err: unknown, activeToken: string | readonly string[] = ""): string {
   const raw = err instanceof Error ? err.message : String(err ?? "Unknown error");
   return String(scrubValueSecrets(raw, activeToken, 0, false)).slice(0, 600);
 }

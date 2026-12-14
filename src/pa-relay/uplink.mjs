@@ -17,6 +17,8 @@ import { buildNodeWsUrl, discoverLocalProjects } from "./config.mjs";
 import {
   DEFAULT_COALESCE_MS,
   MAX_PA_FRAME_BYTES,
+  PA_NODE_CAPABILITIES,
+  computeDispatchPayloadHash,
   createEventCoalescer,
   normalizeNodeHello,
   normalizeNodeSnapshot,
@@ -435,6 +437,8 @@ function fitCmdResultWithinBudget(frame, maxBytes = MAX_PA_FRAME_BYTES) {
 export function createNodeUplink({
   relayUrl,
   token,
+  approvalSecret = "",
+  deviceId = "",
   nodeId,
   nodeName = os.hostname(),
   hubUrl,
@@ -505,10 +509,23 @@ export function createNodeUplink({
 
   const coalescer = createEventCoalescer({
     flushMs: coalesceMs,
+    immediateFirstText: true,
     onFlush: (events) => {
       sendFrame({ type: "node_events", nodeId, events });
     }
   });
+  const dispatchLedger = new Map();
+  const trimDispatchLedger = () => {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const [k, v] of dispatchLedger.entries()) {
+      if (v.updatedAtMs < cutoff) dispatchLedger.delete(k);
+    }
+    while (dispatchLedger.size > 2000) {
+      const oldest = dispatchLedger.keys().next().value;
+      if (!oldest) break;
+      dispatchLedger.delete(oldest);
+    }
+  };
 
   const fetchAndPushSnapshot = async (force = false) => {
     if (stopped || !connected) return;
@@ -758,6 +775,26 @@ export function createNodeUplink({
         return reply(true, buildAvailableModelsPayload(targetCwd, activeEnv()));
       }
 
+      if (action === "dispatch_status") {
+        const targetCmdId = String(payload.cmdId ?? "").trim();
+        if (!targetCmdId) return reply(false, undefined, "cmdId is required");
+        trimDispatchLedger();
+        const rec = dispatchLedger.get(targetCmdId);
+        if (!rec) {
+          return reply(true, { ok: true, cmdId: targetCmdId, status: "unknown" });
+        }
+        return reply(true, {
+          ok: true,
+          cmdId: rec.cmdId,
+          status: rec.status,
+          ...(rec.sessionId ? { sessionId: rec.sessionId } : {}),
+          ...(rec.turnId ? { turnId: rec.turnId } : {}),
+          ...(rec.result ? { result: rec.result } : {}),
+          ...(rec.error ? { error: rec.error } : {}),
+          updatedAt: new Date(rec.updatedAtMs).toISOString()
+        });
+      }
+
       if (action === "dispatch_task" || action === "send_prompt") {
         const message = String(payload.prompt ?? payload.message ?? "").trim();
         if (!message) return reply(false, undefined, "prompt is required");
@@ -766,12 +803,6 @@ export function createNodeUplink({
           typeof payload.sessionFile === "string" && payload.sessionFile.trim()
             ? assertSafeSessionFile(payload.sessionFile.trim(), activeEnv())
             : undefined;
-        const sessionId =
-          typeof payload.sessionId === "string" && payload.sessionId.trim()
-            ? payload.sessionId.trim()
-            : safeSessionFile
-              ? readSessionHeaderId(safeSessionFile, activeEnv())
-              : `pa-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
         const model =
           payload.model?.provider && payload.model?.modelId
             ? { provider: String(payload.model.provider).trim(), modelId: String(payload.model.modelId).trim() }
@@ -780,41 +811,144 @@ export function createNodeUplink({
           typeof payload.thinkingLevel === "string" && payload.thinkingLevel.trim()
             ? payload.thinkingLevel.trim()
             : undefined;
-
-        const ensured = await callLocalHub(hubUrl, hubToken, "/sessions/ensure", {
-          method: "POST",
-          body: {
-            sessionId,
-            cwd: targetCwd,
-            ...(safeSessionFile ? { sessionFile: safeSessionFile } : {}),
-            ...(payload.permissionMode ? { permissionMode: payload.permissionMode } : {}),
-            ...(model ? { model } : {}),
-            ...(thinkingLevel ? { thinkingLevel } : {})
-          }
-        });
-        const prompted = await callLocalHub(hubUrl, hubToken, "/sessions/prompt", {
-          method: "POST",
-          body: {
-            sessionId,
-            cwd: targetCwd,
-            message,
-            ...(payload.streamingBehavior ? { streamingBehavior: payload.streamingBehavior } : {})
-          }
-        });
-        await pollHubEvents();
-        void fetchAndPushSnapshot(true);
-        const returnedSessionFile =
-          (typeof ensured?.session?.sessionFile === "string" && ensured.session.sessionFile.trim()) ||
-          safeSessionFile ||
-          undefined;
-        return reply(true, {
-          sessionId,
-          ...(returnedSessionFile ? { sessionFile: returnedSessionFile } : {}),
+        const payloadHash = computeDispatchPayloadHash("dispatch_task", {
+          prompt: message,
           cwd: targetCwd,
-          warmHit: Boolean(ensured?.warmHit),
-          reused: Boolean(ensured?.reused),
-          prompted
+          sessionId: typeof payload.sessionId === "string" ? payload.sessionId.trim() : "",
+          sessionFile: safeSessionFile ?? "",
+          permissionMode: typeof payload.permissionMode === "string" ? payload.permissionMode.trim() : "",
+          model: model ?? null,
+          thinkingLevel: thinkingLevel ?? "",
+          streamingBehavior: payload.streamingBehavior ?? ""
         });
+        trimDispatchLedger();
+        const existingRec = cmdId ? dispatchLedger.get(cmdId) : null;
+        if (existingRec) {
+          if (existingRec.payloadHash !== payloadHash) {
+            return reply(false, undefined, "Conflicting payload for duplicate cmdId");
+          }
+          if (existingRec.status === "completed" && existingRec.result) {
+            return reply(true, existingRec.result);
+          }
+          if (existingRec.status === "failed") {
+            return reply(false, undefined, existingRec.error || "Previous dispatch failed");
+          }
+          return reply(true, {
+            sessionId: existingRec.sessionId,
+            ...(existingRec.sessionFile ? { sessionFile: existingRec.sessionFile } : {}),
+            cwd: targetCwd,
+            deduplicated: true
+          });
+        }
+
+        const sessionId =
+          typeof payload.sessionId === "string" && payload.sessionId.trim()
+            ? payload.sessionId.trim()
+            : safeSessionFile
+              ? readSessionHeaderId(safeSessionFile, activeEnv())
+              : `pa-${Date.now().toString(36)}-${crypto.randomBytes(2).toString("hex")}`;
+        const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
+        if (cmdId) {
+          dispatchLedger.set(cmdId, {
+            cmdId,
+            payloadHash,
+            status: "received",
+            sessionId,
+            turnId,
+            sessionFile: safeSessionFile,
+            updatedAtMs: Date.now()
+          });
+        }
+        sendFrame({
+          type: "dispatch_ack",
+          cmdId,
+          nodeId,
+          stage: "received",
+          ...(requestClientId ? { requestClientId } : {}),
+          timestamp: new Date().toISOString()
+        });
+        if (!payload.sessionId && !safeSessionFile) {
+          if (cmdId && dispatchLedger.has(cmdId)) {
+            dispatchLedger.get(cmdId).status = "preparing_runtime";
+            dispatchLedger.get(cmdId).updatedAtMs = Date.now();
+          }
+          sendFrame({
+            type: "dispatch_ack",
+            cmdId,
+            nodeId,
+            stage: "preparing_runtime",
+            ...(requestClientId ? { requestClientId } : {}),
+            timestamp: new Date().toISOString()
+          });
+        }
+
+        try {
+          const ensured = await callLocalHub(hubUrl, hubToken, "/sessions/ensure", {
+            method: "POST",
+            body: {
+              sessionId,
+              cwd: targetCwd,
+              ...(safeSessionFile ? { sessionFile: safeSessionFile } : {}),
+              ...(payload.permissionMode ? { permissionMode: payload.permissionMode } : {}),
+              ...(model ? { model } : {}),
+              ...(thinkingLevel ? { thinkingLevel } : {})
+            }
+          });
+          const returnedSessionFile =
+            (typeof ensured?.session?.sessionFile === "string" && ensured.session.sessionFile.trim()) ||
+            safeSessionFile ||
+            undefined;
+          if (cmdId && dispatchLedger.has(cmdId)) {
+            const rec = dispatchLedger.get(cmdId);
+            rec.status = "running";
+            rec.sessionFile = returnedSessionFile;
+            rec.updatedAtMs = Date.now();
+          }
+          sendFrame({
+            type: "turn_bound",
+            cmdId,
+            nodeId,
+            sessionId,
+            turnId,
+            ...(returnedSessionFile ? { sessionFile: returnedSessionFile } : {}),
+            cwd: targetCwd,
+            ...(requestClientId ? { requestClientId } : {})
+          });
+          const prompted = await callLocalHub(hubUrl, hubToken, "/sessions/prompt", {
+            method: "POST",
+            body: {
+              sessionId,
+              cwd: targetCwd,
+              message,
+              ...(payload.streamingBehavior ? { streamingBehavior: payload.streamingBehavior } : {})
+            }
+          });
+          await pollHubEvents();
+          void fetchAndPushSnapshot(true);
+          const resultData = {
+            sessionId,
+            ...(returnedSessionFile ? { sessionFile: returnedSessionFile } : {}),
+            cwd: targetCwd,
+            warmHit: Boolean(ensured?.warmHit),
+            reused: Boolean(ensured?.reused),
+            prompted
+          };
+          if (cmdId && dispatchLedger.has(cmdId)) {
+            const rec = dispatchLedger.get(cmdId);
+            rec.status = "completed";
+            rec.result = resultData;
+            rec.updatedAtMs = Date.now();
+          }
+          return reply(true, resultData);
+        } catch (dispatchErr) {
+          if (cmdId && dispatchLedger.has(cmdId)) {
+            const rec = dispatchLedger.get(cmdId);
+            rec.status = "failed";
+            rec.error = dispatchErr instanceof Error ? dispatchErr.message : String(dispatchErr);
+            rec.updatedAtMs = Date.now();
+          }
+          throw dispatchErr;
+        }
       }
 
       if (action === "set_mode") {
@@ -877,8 +1011,9 @@ export function createNodeUplink({
       if (action === "resolve_approval") {
         const responseValue =
           typeof payload.responseValue === "string" ? payload.responseValue : undefined;
-        // 严格强校验确定性 HMAC 签名，拒绝任何无签名、伪造或过期的审批指令
-        const verified = verifyApprovalAction(token, {
+        // 严格强校验确定性 HMAC 签名（优先使用每台电脑独立的 approvalSecret，兼容主密钥）
+        const verifySecret = approvalSecret || token;
+        const verified = verifyApprovalAction(verifySecret, {
           nodeId,
           sessionId: String(payload.sessionId ?? ""),
           approvalId: String(payload.approvalId ?? ""),
@@ -941,7 +1076,7 @@ export function createNodeUplink({
   const connect = () => {
     if (stopped) return;
     clearTimers();
-    const wsUrl = buildNodeWsUrl(relayUrl, nodeId, token);
+    const wsUrl = buildNodeWsUrl(relayUrl, nodeId, token, deviceId);
     try {
       ws = wsFactory(wsUrl);
     } catch (err) {
@@ -969,6 +1104,8 @@ export function createNodeUplink({
           sendFrame(
             normalizeNodeHello({
               nodeId,
+              deviceId: deviceId || nodeId,
+              capabilities: [...PA_NODE_CAPABILITIES],
               name: nodeName,
               platform: process.platform,
               arch: process.arch,

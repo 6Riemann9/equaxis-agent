@@ -339,17 +339,15 @@ test("全链路端到端实测：手机 WS 客户端 ↔ Local Relay ↔ Node Up
   assert.equal(cmdRes.data.warmHit, true, "远程派活必须毫秒级命中预热槽");
 
   await waitFor(
-    () =>
-      clientMessages.find(
-        (m) =>
-          m.type === "node_events" &&
-          m.events?.some(
-            (e) =>
-              e.type === "text_delta" &&
-              e.sessionId === cmdRes.data.sessionId &&
-              e.delta.includes("正在处理: 请执行需要审批的部署")
-          )
-      ),
+    () => {
+      const joined = clientMessages
+        .filter((m) => m.type === "node_events")
+        .flatMap((m) => m.events || [])
+        .filter((e) => e.type === "text_delta" && e.sessionId === cmdRes.data.sessionId)
+        .map((e) => String(e.delta || ""))
+        .join("");
+      return joined.includes("正在处理: 请执行需要审批的部署");
+    },
     4000,
     "coalesced text_delta with rewritten sessionId"
   );

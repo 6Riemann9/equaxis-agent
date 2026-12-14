@@ -1,4 +1,5 @@
 import type {
+  PaDispatchStatusResult,
   PaRemoteControlInput,
   PaRemoteControlResult,
   PaRemoteDiffFileResult,
@@ -8,6 +9,8 @@ import type {
   PaRemoteModelsResult,
   PaRemoteResolveApprovalInput,
   PaRemoteSessionSummary,
+  PaResumeSessionResult,
+  PaStreamEvent,
   PermissionMode
 } from "../../shared/protocol.js";
 
@@ -226,5 +229,51 @@ export async function remoteGetDiffFileOp(
     patch: String(data.patch ?? ""),
     truncated: Boolean(data.truncated),
     totalBytes: Number(data.totalBytes ?? 0)
+  };
+}
+
+export async function remoteDispatchStatusOp(
+  sendRemoteCommand: RemoteCommandSender,
+  params: { nodeId: string; cmdId: string }
+): Promise<PaDispatchStatusResult> {
+  const cmdId = String(params.cmdId ?? "").trim();
+  if (!cmdId) throw new Error("cmdId is required");
+  const res = await sendRemoteCommand(params.nodeId, "dispatch_status", { cmdId });
+  if (!res.ok) throw new Error(String(res.error ?? "Failed to query remote dispatch status"));
+  const data = (res.data ?? {}) as Partial<PaDispatchStatusResult>;
+  return {
+    ok: true,
+    cmdId: String(data.cmdId ?? cmdId),
+    status: data.status ?? "unknown",
+    ...(typeof data.sessionId === "string" ? { sessionId: data.sessionId } : {}),
+    ...(typeof data.turnId === "string" ? { turnId: data.turnId } : {}),
+    ...(data.result ? { result: data.result } : {}),
+    ...(typeof data.error === "string" ? { error: data.error } : {}),
+    ...(typeof data.updatedAt === "string" ? { updatedAt: data.updatedAt } : {})
+  };
+}
+
+export async function remoteResumeSessionOp(
+  sendRemoteCommand: RemoteCommandSender,
+  params: { nodeId: string; sessionId: string; streamId?: string; lastSeq?: number }
+): Promise<PaResumeSessionResult> {
+  const sessionId = String(params.sessionId ?? "").trim();
+  if (!sessionId) throw new Error("sessionId is required");
+  const res = await sendRemoteCommand(params.nodeId, "resume_session", {
+    sessionId,
+    ...(params.streamId ? { streamId: params.streamId } : {}),
+    ...(params.lastSeq !== undefined ? { lastSeq: Number(params.lastSeq) } : {})
+  });
+  if (!res.ok) throw new Error(String(res.error ?? "Failed to resume remote session stream"));
+  const data = (res.data ?? {}) as Partial<PaResumeSessionResult>;
+  return {
+    ok: true,
+    sessionId: String(data.sessionId ?? sessionId),
+    streamId: String(data.streamId ?? params.streamId ?? ""),
+    events: Array.isArray(data.events) ? (data.events as PaStreamEvent[]) : [],
+    ...(typeof data.snapshotRequired === "boolean"
+      ? { snapshotRequired: data.snapshotRequired }
+      : {}),
+    ...(typeof data.lastSeq === "number" ? { lastSeq: data.lastSeq } : {})
   };
 }

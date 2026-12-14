@@ -31,11 +31,16 @@ export function writePaNodeConfig(config, env = process.env) {
   const file = resolvePaConfigPath(env);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const defaultId = `${os.hostname().toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 20) || "node"}-${crypto.randomBytes(3).toString("hex")}`;
+  const cleanDeviceId = typeof config.deviceId === "string" ? config.deviceId.trim() : "";
+  const cleanApprovalSecret =
+    typeof config.approvalSecret === "string" ? config.approvalSecret.trim() : "";
   const normalized = {
     nodeId: String(config.nodeId || "").trim() || defaultId,
     nodeName: String(config.nodeName || "").trim() || os.hostname() || "Equaxis Node",
     relayUrl: String(config.relayUrl || "").trim().replace(/\/+$/, ""),
     token: String(config.token || "").trim(),
+    ...(cleanDeviceId ? { deviceId: cleanDeviceId } : {}),
+    ...(cleanApprovalSecret ? { approvalSecret: cleanApprovalSecret } : {}),
     projects: Array.isArray(config.projects) ? config.projects : [],
     updatedAt: new Date().toISOString()
   };
@@ -90,11 +95,14 @@ export function discoverLocalProjects({ cwd = process.cwd(), extraProjects = [],
 }
 
 /** 将 http(s):// Relay URL 转换为 ws(s):// 节点上行连接地址 */
-export function buildNodeWsUrl(relayUrl, nodeId, token) {
+export function buildNodeWsUrl(relayUrl, nodeId, token, deviceId = "") {
   const u = new URL(relayUrl);
   u.protocol = u.protocol === "https:" || u.protocol === "wss:" ? "wss:" : "ws:";
   u.pathname = `${u.pathname.replace(/\/+$/, "")}/ws/node`;
   u.searchParams.set("nodeId", nodeId);
   u.searchParams.set("token", token);
+  if (typeof deviceId === "string" && deviceId.trim()) {
+    u.searchParams.set("deviceId", deviceId.trim());
+  }
   return u.toString();
 }

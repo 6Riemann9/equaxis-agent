@@ -1,15 +1,22 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Eye,
   EyeOff,
+  KeyRound,
   Laptop,
+  QrCode,
   Radio,
   RefreshCw,
   Server,
+  ShieldCheck,
   Smartphone,
   Terminal,
+  Trash2,
+  Wifi,
   X
 } from "lucide-react";
 import { useT } from "../../../lib/i18n";
@@ -53,11 +60,22 @@ export const RemoteControlTab: React.FC = () => {
   const paSaving = useDesktopStore((s) => s.paSaving);
   const paError = useDesktopStore((s) => s.paError);
   const paActiveNodeId = useDesktopStore((s) => s.paActiveNodeId);
+  const paActivePairTicket = useDesktopStore((s) => s.paActivePairTicket);
+  const paPendingClaim = useDesktopStore((s) => s.paPendingClaim);
+  const paPendingPairs = useDesktopStore((s) => s.paPendingPairs);
+  const paAuthorizedDevices = useDesktopStore((s) => s.paAuthorizedDevices);
   const paRefreshState = useDesktopStore((s) => s.paRefreshState);
   const paUpdateConfig = useDesktopStore((s) => s.paUpdateConfig);
   const paToggleNodeUplink = useDesktopStore((s) => s.paToggleNodeUplink);
   const paToggleFleetClient = useDesktopStore((s) => s.paToggleFleetClient);
   const paSelectNode = useDesktopStore((s) => s.paSelectNode);
+  const paCreatePairTicket = useDesktopStore((s) => s.paCreatePairTicket);
+  const paClaimPairCode = useDesktopStore((s) => s.paClaimPairCode);
+  const paClearPendingClaim = useDesktopStore((s) => s.paClearPendingClaim);
+  const paApprovePair = useDesktopStore((s) => s.paApprovePair);
+  const paRejectPair = useDesktopStore((s) => s.paRejectPair);
+  const paRefreshDevices = useDesktopStore((s) => s.paRefreshDevices);
+  const paRevokeDevice = useDesktopStore((s) => s.paRevokeDevice);
   const paClearError = useDesktopStore((s) => s.paClearError);
   const setSettingsOpen = useDesktopStore((s) => s.setSettingsOpen);
 
@@ -67,14 +85,24 @@ export const RemoteControlTab: React.FC = () => {
   const [reenteringToken, setReenteringToken] = useState(false);
   const [showToken, setShowToken] = useState(false);
   const [savedBanner, setSavedBanner] = useState(false);
-  const [copiedTarget, setCopiedTarget] = useState<"mobile" | "join" | null>(null);
+  const [copiedTarget, setCopiedTarget] = useState<"pairUrl" | "pairCode" | "mobile" | "join" | null>(
+    null
+  );
+  const [creatingPair, setCreatingPair] = useState(false);
+  const [joinCodeInput, setJoinCodeInput] = useState("");
+  const [joinRelayInput, setJoinRelayInput] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const dirtyRef = useRef(false);
   const copyTimerRef = useRef<number | null>(null);
   const savedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    void paRefreshState();
-  }, [paRefreshState]);
+    void paRefreshState().then((st) => {
+      if (st?.config?.configured) {
+        void paRefreshDevices();
+      }
+    });
+  }, [paRefreshState, paRefreshDevices]);
 
   useEffect(() => {
     return () => {
@@ -86,6 +114,10 @@ export const RemoteControlTab: React.FC = () => {
   const config = paState?.config;
   const localStatus = paState?.localStatus;
   const fleetNodes = paState?.fleet?.nodes ?? [];
+  const fleetPendingPairs = paState?.fleet?.pendingPairs ?? [];
+  const fleetDevices = paState?.fleet?.devices ?? [];
+  const pendingPairs = paPendingPairs.length > 0 ? paPendingPairs : fleetPendingPairs;
+  const devices = paAuthorizedDevices.length > 0 ? paAuthorizedDevices : fleetDevices;
   const hasStoredToken = Boolean(config?.hasToken);
   const tokenEditable = !hasStoredToken || reenteringToken;
 
@@ -95,17 +127,30 @@ export const RemoteControlTab: React.FC = () => {
     setNodeName(config.nodeName || "");
   }, [config]);
 
-  const handleCopy = useCallback(async (target: "mobile" | "join", text: string) => {
-    const ok = await copyTextToClipboard(text);
-    if (!ok) return;
-    setCopiedTarget(target);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopiedTarget((prev) => (prev === target ? null : prev));
-    }, 1800);
-  }, []);
+  const handleCopy = useCallback(
+    async (target: "pairUrl" | "pairCode" | "mobile" | "join", text: string) => {
+      const ok = await copyTextToClipboard(text);
+      if (!ok) return;
+      setCopiedTarget(target);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedTarget((prev) => (prev === target ? null : prev));
+      }, 1800);
+    },
+    []
+  );
 
-  const handleSave = async (e: React.FormEvent) => {
+  const handleSaveNodeName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const updated = await paUpdateConfig({ nodeName: nodeName.trim() });
+    if (!updated) return;
+    dirtyRef.current = false;
+    setSavedBanner(true);
+    if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
+    savedTimerRef.current = window.setTimeout(() => setSavedBanner(false), 2600);
+  };
+
+  const handleSaveAdvanced = async (e: React.FormEvent) => {
     e.preventDefault();
     const patch: { relayUrl: string; nodeName: string; token?: string } = {
       relayUrl: relayUrl.trim(),
@@ -124,6 +169,30 @@ export const RemoteControlTab: React.FC = () => {
     setSavedBanner(true);
     if (savedTimerRef.current !== null) window.clearTimeout(savedTimerRef.current);
     savedTimerRef.current = window.setTimeout(() => setSavedBanner(false), 2600);
+    void paRefreshDevices();
+  };
+
+  const handleGeneratePair = async () => {
+    setCreatingPair(true);
+    try {
+      await paCreatePairTicket();
+    } finally {
+      setCreatingPair(false);
+    }
+  };
+
+  const handleJoinByCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = joinCodeInput.replace(/\D+/g, "").slice(0, 6);
+    if (code.length !== 6) return;
+    const res = await paClaimPairCode({
+      pairCode: code,
+      ...(joinRelayInput.trim() ? { relayUrl: joinRelayInput.trim() } : {}),
+      ...(nodeName.trim() ? { deviceName: nodeName.trim() } : {})
+    });
+    if (res.ok) {
+      setJoinCodeInput("");
+    }
   };
 
   const renderConnectionBadge = (connected: boolean, connecting: boolean, configured: boolean) => {
@@ -179,128 +248,92 @@ export const RemoteControlTab: React.FC = () => {
         </div>
       )}
 
-      {/* Relay 中继与本机身份表单 */}
-      <form onSubmit={(e) => void handleSave(e)}>
-        <SettingSection title={t("pa.settings.configSection")} description={t("pa.settings.configDesc")}>
-          <SettingRow
-            title={t("pa.settings.relayUrlLabel")}
-            description={t("pa.settings.relayUrlDesc")}
-            icon={<Server className="h-4 w-4 text-[var(--text-muted)]" />}
-            control={
-              <input
-                type="url"
-                value={relayUrl}
-                onChange={(e) => {
-                  dirtyRef.current = true;
-                  setRelayUrl(e.target.value);
-                }}
-                placeholder={t("pa.settings.relayUrlPlaceholder")}
-                className="w-64 max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
-              />
-            }
-          />
-
-          <SettingRow
-            title={t("pa.settings.tokenLabel")}
-            description={tokenDescription}
-            control={
-              tokenEditable ? (
-                <div className="flex items-center gap-1.5">
-                  <div className="relative flex items-center">
-                    <input
-                      type={showToken ? "text" : "password"}
-                      value={tokenInput}
-                      onChange={(e) => {
-                        dirtyRef.current = true;
-                        setTokenInput(e.target.value);
-                      }}
-                      placeholder={
-                        hasStoredToken
-                          ? t("pa.settings.tokenPlaceholderStored")
-                          : t("pa.settings.tokenPlaceholderEmpty")
-                      }
-                      autoComplete="off"
-                      className="w-56 max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-2.5 pr-8 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowToken((prev) => !prev)}
-                      aria-label={showToken ? t("a11y.hideToken") : t("a11y.showToken")}
-                      className="absolute right-1.5 flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      {showToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                    </button>
+      {/* 待确认配对请求（有设备认领时置顶高亮显示） */}
+      {pendingPairs.length > 0 && (
+        <SettingSection
+          title={t("pa.settings.pendingPairsSection")}
+          description={t("pa.settings.pendingPairsDesc")}
+        >
+          <div className="divide-y divide-[var(--border-subtle)]">
+            {pendingPairs.map((req) => (
+              <div
+                key={req.pairId}
+                className="flex flex-col gap-3 bg-[color-mix(in_srgb,var(--accent-primary)_7%,transparent)] px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ShieldCheck className="h-4 w-4 text-[var(--accent-primary)]" />
+                    <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                      {req.deviceName || req.deviceId}
+                    </span>
+                    <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                      {req.role === "node" ? t("pa.settings.roleNode") : t("pa.settings.roleClient")}
+                    </span>
+                    <span className="rounded-md bg-[var(--accent-primary)]/18 px-2 py-0.5 font-mono text-[12px] font-semibold text-[var(--accent-primary)]">
+                      {t("pa.settings.verifyCodeLabel", { code: req.verifyCode })}
+                    </span>
                   </div>
-                  {hasStoredToken && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setReenteringToken(false);
-                        setTokenInput("");
-                        setShowToken(false);
-                      }}
-                      className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]"
-                    >
-                      {t("pa.settings.tokenCancelReenter")}
-                    </button>
+                  {req.platform && (
+                    <div className="mt-1 text-[11.5px] text-[var(--text-muted)]">
+                      {req.platform} · {req.deviceId}
+                    </div>
                   )}
                 </div>
-              ) : (
-                <div className="flex items-center gap-2">
-                  <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-secondary)]">
-                    {config?.tokenMask || "••••••"}
-                  </span>
+                <div className="flex shrink-0 items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setReenteringToken(true)}
-                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                    onClick={() => void paRejectPair(req.pairId)}
+                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]"
                   >
-                    {t("pa.settings.tokenReenter")}
+                    {t("pa.settings.rejectBtn")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void paApprovePair(req.pairId)}
+                    className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)]"
+                  >
+                    {t("pa.settings.approveBtn")}
                   </button>
                 </div>
-              )
-            }
-          />
-
-          <SettingRow
-            title={t("pa.settings.nodeNameLabel")}
-            description={t("pa.settings.nodeNameDesc")}
-            icon={<Laptop className="h-4 w-4 text-[var(--text-muted)]" />}
-            control={
-              <input
-                type="text"
-                value={nodeName}
-                onChange={(e) => {
-                  dirtyRef.current = true;
-                  setNodeName(e.target.value);
-                }}
-                placeholder={t("pa.settings.nodeNamePlaceholder")}
-                className="w-56 max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
-              />
-            }
-          />
-
-          <div className="flex items-center justify-end gap-3 px-4 py-3">
-            {savedBanner && (
-              <span className="inline-flex items-center gap-1 text-[12px] text-[var(--status-ok)]">
-                <Check className="h-3.5 w-3.5" />
-                {t("pa.settings.savedHint")}
-              </span>
-            )}
-            <button
-              type="submit"
-              disabled={paSaving}
-              className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
-            >
-              {paSaving ? t("pa.settings.savingBtn") : t("pa.settings.saveBtn")}
-            </button>
+              </div>
+            ))}
           </div>
         </SettingSection>
-      </form>
+      )}
 
-      {/* 双向连接开关 */}
+      {/* 本机在线状态、开关与设备名称 */}
       <SettingSection title={t("pa.settings.switchesSection")} description={t("pa.settings.switchesDesc")}>
         <div className="divide-y divide-[var(--border-subtle)]">
+          <form onSubmit={(e) => void handleSaveNodeName(e)}>
+            <SettingRow
+              title={t("pa.settings.nodeNameLabel")}
+              description={t("pa.settings.nodeNameDesc")}
+              icon={<Laptop className="h-4 w-4 text-[var(--text-muted)]" />}
+              control={
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={nodeName}
+                    onChange={(e) => {
+                      dirtyRef.current = true;
+                      setNodeName(e.target.value);
+                    }}
+                    placeholder={t("pa.settings.nodeNamePlaceholder")}
+                    className="w-44 max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={paSaving}
+                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  >
+                    {t("pa.settings.nodeNameSaveBtn")}
+                  </button>
+                  {savedBanner && <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />}
+                </div>
+              }
+            />
+          </form>
+
           <div>
             <SettingRow
               title={t("pa.settings.nodeUplinkTitle")}
@@ -361,89 +394,218 @@ export const RemoteControlTab: React.FC = () => {
         </div>
       </SettingSection>
 
-      {/* 手机端直连扫码 (PWA) */}
-      <SettingSection title={t("pa.settings.mobileSection")} description={t("pa.settings.mobileDesc")}>
+      {/* 扫码连接手机 / 生成一次性 6 位码 */}
+      <SettingSection
+        title={t("pa.settings.pairMobileSection")}
+        description={t("pa.settings.pairMobileDesc")}
+        action={
+          config?.configured ? (
+            <button
+              type="button"
+              onClick={() => void handleGeneratePair()}
+              disabled={creatingPair}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              <QrCode className="h-3.5 w-3.5" />
+              {creatingPair ? t("pa.settings.pairGeneratingBtn") : t("pa.settings.pairGenerateBtn")}
+            </button>
+          ) : null
+        }
+      >
         <div className="p-4">
-          {paState?.mobileUrl ? (
+          {!config?.configured ? (
+            <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3.5 py-4 text-[12.5px] text-[var(--text-muted)]">
+              {t("pa.settings.pairEmptyHint")}
+            </div>
+          ) : paActivePairTicket ? (
             <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center">
               <div className="shrink-0 rounded-xl border border-[var(--border-subtle)] bg-[#FFFFFF] p-2 shadow-sm">
                 <QrCodeSvg
-                  value={paState.mobileUrl}
-                  size={172}
+                  value={paActivePairTicket.pairUrl}
+                  size={168}
                   ecLevel="M"
                   ariaLabel={t("pa.settings.qrAriaLabel")}
                 />
               </div>
               <div className="min-w-0 flex-1 space-y-2.5">
                 <div className="text-[12px] font-medium text-[var(--text-primary)]">
-                  {t("pa.settings.mobileUrlLabel")}
+                  {t("pa.settings.pairCodeLabel")}
                 </div>
-                <div className="select-all break-all rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-mono text-[11.5px] text-[var(--text-secondary)]">
-                  {paState.mobileUrl}
+                <div className="inline-flex items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 font-mono text-[22px] font-semibold tracking-[0.25em] text-[var(--accent-primary)]">
+                  {paActivePairTicket.pairCode}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleCopy("mobile", paState.mobileUrl || "")}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
-                >
-                  {copiedTarget === "mobile" ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
-                      {t("pa.settings.copiedBtn")}
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5" />
-                      {t("pa.settings.copyBtn")}
-                    </>
-                  )}
-                </button>
+                <div className="text-[11.5px] text-[var(--text-muted)]">
+                  {t("pa.settings.pairExpiresHint")}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy("pairCode", paActivePairTicket.pairCode)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    {copiedTarget === "pairCode" ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+                        {t("pa.settings.copiedBtn")}
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        {t("pa.settings.pairCopyCodeBtn")}
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy("pairUrl", paActivePairTicket.pairUrl)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                  >
+                    {copiedTarget === "pairUrl" ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+                        {t("pa.settings.copiedBtn")}
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        {t("pa.settings.pairCopyUrlBtn")}
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </div>
           ) : (
             <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3.5 py-4 text-[12.5px] text-[var(--text-muted)]">
-              {t("pa.settings.mobileNotConfigured")}
+              {t("pa.settings.pairEmptyHint")}
             </div>
           )}
         </div>
       </SettingSection>
 
-      {/* 其他电脑一键接入命令 */}
-      <SettingSection title={t("pa.settings.joinSection")} description={t("pa.settings.joinDesc")}>
-        <div className="p-4">
-          {paState?.joinCommand ? (
-            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-              <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
-                <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                <code className="min-w-0 flex-1 select-all break-all font-mono text-[11.5px] text-[var(--text-primary)]">
-                  {paState.joinCommand}
-                </code>
+      {/* 用 6 位码加入已有舰队 */}
+      <SettingSection
+        title={t("pa.settings.pairPeerSection")}
+        description={t("pa.settings.pairPeerDesc")}
+      >
+        <form onSubmit={(e) => void handleJoinByCode(e)} className="divide-y divide-[var(--border-subtle)]">
+          <SettingRow
+            title={t("pa.settings.joinByCodeLabel")}
+            description={t("pa.settings.joinByCodeDesc")}
+            icon={<KeyRound className="h-4 w-4 text-[var(--text-muted)]" />}
+            control={
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={joinCodeInput}
+                  onChange={(e) => setJoinCodeInput(e.target.value.replace(/\D+/g, "").slice(0, 6))}
+                  placeholder={t("pa.settings.joinCodePlaceholder")}
+                  className="w-36 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-center font-mono text-[14px] tracking-[0.2em] text-[var(--text-primary)] placeholder:tracking-normal placeholder:text-[12px] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={paSaving || joinCodeInput.length !== 6}
+                  className="rounded-lg bg-[var(--accent-primary)] px-3 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                >
+                  {t("pa.settings.joinSubmitBtn")}
+                </button>
+              </div>
+            }
+          />
+          <SettingRow
+            title={t("pa.settings.joinRelayOverrideLabel")}
+            description={t("pa.settings.joinRelayOverrideDesc")}
+            icon={<Server className="h-4 w-4 text-[var(--text-muted)]" />}
+            control={
+              <input
+                type="url"
+                value={joinRelayInput}
+                onChange={(e) => setJoinRelayInput(e.target.value)}
+                placeholder={config?.defaultRelayUrl || t("pa.settings.joinRelayOverridePlaceholder")}
+                className="w-64 max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+              />
+            }
+          />
+          {paPendingClaim && (
+            <div className="flex items-center justify-between gap-3 bg-[color-mix(in_srgb,var(--accent-primary)_8%,transparent)] px-4 py-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[12.5px] font-medium text-[var(--accent-primary)]">
+                  {t("pa.settings.waitingApprovalTitle", { code: paPendingClaim.verifyCode })}
+                </div>
+                <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
+                  {t("pa.settings.waitingApprovalDesc")}
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() => void handleCopy("join", paState.joinCommand || "")}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                onClick={paClearPendingClaim}
+                className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
               >
-                {copiedTarget === "join" ? (
-                  <>
-                    <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
-                    {t("pa.settings.copiedBtn")}
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" />
-                    {t("pa.settings.copyBtn")}
-                  </>
-                )}
+                {t("pa.settings.cancelClaimBtn")}
               </button>
             </div>
-          ) : (
-            <div className="rounded-lg border border-dashed border-[var(--border-subtle)] px-3.5 py-4 text-[12.5px] text-[var(--text-muted)]">
-              {t("pa.settings.joinNotConfigured")}
-            </div>
           )}
-        </div>
+        </form>
       </SettingSection>
+
+      {/* 已授权设备管理 */}
+      {config?.configured && (
+        <SettingSection
+          title={t("pa.settings.devicesSection")}
+          description={t("pa.settings.devicesDesc")}
+          action={
+            <button
+              type="button"
+              onClick={() => void paRefreshDevices()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {t("pa.settings.devicesRefreshBtn")}
+            </button>
+          }
+        >
+          <div className="divide-y divide-[var(--border-subtle)]">
+            {devices.length === 0 ? (
+              <div className="px-4 py-4 text-[12.5px] text-[var(--text-muted)]">
+                {t("pa.settings.devicesEmpty")}
+              </div>
+            ) : (
+              devices.map((dev) => (
+                <div key={dev.deviceId} className="flex items-center justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          dev.online ? "bg-[var(--status-ok)]" : "bg-[var(--text-muted)]/60"
+                        }`}
+                      />
+                      <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                        {dev.name || dev.deviceId}
+                      </span>
+                      <span className="rounded bg-[var(--bg-hover)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                        {dev.role === "node" ? t("pa.settings.roleNode") : t("pa.settings.roleClient")}
+                      </span>
+                      {dev.platform && (
+                        <span className="text-[11px] text-[var(--text-muted)]">{dev.platform}</span>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void paRevokeDevice(dev.deviceId)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger-soft)]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {t("pa.settings.deviceRevokeBtn")}
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </SettingSection>
+      )}
 
       {/* 舰队节点清单 */}
       <SettingSection
@@ -526,6 +688,169 @@ export const RemoteControlTab: React.FC = () => {
             })
           )}
         </div>
+      </SettingSection>
+
+      {/* 默认折叠：自定义 Relay 与手工密钥 / WebRTC / 旧版 CLI */}
+      <SettingSection
+        title={t("pa.settings.advancedSection")}
+        description={t("pa.settings.advancedDesc")}
+        action={
+          <button
+            type="button"
+            onClick={() => setShowAdvanced((prev) => !prev)}
+            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {showAdvanced ? (
+              <>
+                <ChevronUp className="h-3.5 w-3.5" />
+                {t("pa.settings.advancedToggleHide")}
+              </>
+            ) : (
+              <>
+                <ChevronDown className="h-3.5 w-3.5" />
+                {t("pa.settings.advancedToggleShow")}
+              </>
+            )}
+          </button>
+        }
+      >
+        {showAdvanced && (
+          <div className="divide-y divide-[var(--border-subtle)]">
+            <SettingRow
+              title={t("pa.settings.rtcDirectTitle")}
+              description={t("pa.settings.rtcDirectDesc")}
+              icon={<Wifi className="h-4 w-4 text-[var(--text-muted)]" />}
+              control={
+                <ToggleSwitch
+                  checked={config?.rtcDirectEnabled !== false}
+                  disabled={paSaving}
+                  label={t("pa.settings.rtcDirectTitle")}
+                  onChange={(enabled) => void paUpdateConfig({ rtcDirectEnabled: enabled })}
+                />
+              }
+            />
+
+            <form onSubmit={(e) => void handleSaveAdvanced(e)} className="divide-y divide-[var(--border-subtle)]">
+              <SettingRow
+                title={t("pa.settings.relayUrlLabel")}
+                description={t("pa.settings.relayUrlDesc")}
+                icon={<Server className="h-4 w-4 text-[var(--text-muted)]" />}
+                control={
+                  <input
+                    type="url"
+                    value={relayUrl}
+                    onChange={(e) => {
+                      dirtyRef.current = true;
+                      setRelayUrl(e.target.value);
+                    }}
+                    placeholder={t("pa.settings.relayUrlPlaceholder")}
+                    className="w-64 max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  />
+                }
+              />
+
+              <SettingRow
+                title={t("pa.settings.tokenLabel")}
+                description={tokenDescription}
+                control={
+                  tokenEditable ? (
+                    <div className="flex items-center gap-1.5">
+                      <div className="relative flex items-center">
+                        <input
+                          type={showToken ? "text" : "password"}
+                          value={tokenInput}
+                          onChange={(e) => {
+                            dirtyRef.current = true;
+                            setTokenInput(e.target.value);
+                          }}
+                          placeholder={
+                            hasStoredToken
+                              ? t("pa.settings.tokenPlaceholderStored")
+                              : t("pa.settings.tokenPlaceholderEmpty")
+                          }
+                          autoComplete="off"
+                          className="w-56 max-w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-2.5 pr-8 font-mono text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowToken((prev) => !prev)}
+                          aria-label={showToken ? t("a11y.hideToken") : t("a11y.showToken")}
+                          className="absolute right-1.5 flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          {showToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
+                      {hasStoredToken && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setReenteringToken(false);
+                            setTokenInput("");
+                            setShowToken(false);
+                          }}
+                          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]"
+                        >
+                          {t("pa.settings.tokenCancelReenter")}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2">
+                      <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-secondary)]">
+                        {config?.tokenMask || "••••••"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setReenteringToken(true)}
+                        className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                      >
+                        {t("pa.settings.tokenReenter")}
+                      </button>
+                    </div>
+                  )
+                }
+              />
+
+              <div className="flex items-center justify-end gap-3 px-4 py-3">
+                <button
+                  type="submit"
+                  disabled={paSaving}
+                  className="rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                >
+                  {paSaving ? t("pa.settings.savingBtn") : t("pa.settings.saveBtn")}
+                </button>
+              </div>
+            </form>
+
+            {paState?.joinCommand && (
+              <div className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center">
+                <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
+                  <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <code className="min-w-0 flex-1 select-all break-all font-mono text-[11.5px] text-[var(--text-primary)]">
+                    {paState.joinCommand}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy("join", paState.joinCommand || "")}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  {copiedTarget === "join" ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+                      {t("pa.settings.copiedBtn")}
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      {t("pa.settings.copyBtn")}
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </SettingSection>
     </div>
   );

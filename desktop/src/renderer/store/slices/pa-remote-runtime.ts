@@ -1,7 +1,9 @@
 import type {
+  PaDispatchAckEvent,
   PaEventPayload,
   PaNodeApprovalSnapshot,
   PaRemoteChatMessage,
+  PaTurnBoundEvent,
   ToolApprovalRecord
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
@@ -47,6 +49,7 @@ interface PaRuntimeScope {
   diffEpochByKey: Map<string, number>;
   syncedNodeOnConnect: Set<string>;
   localSessionsDebounceTimer: ReturnType<typeof setTimeout> | null;
+  pendingNewDispatchByNode: Map<string, { userMsg: PaRemoteChatMessage; cwd: string }>;
 }
 
 const LOCAL_SESSION_REFRESH_DEBOUNCE_MS = 300;
@@ -60,7 +63,8 @@ function getScope(get: () => DesktopStoreState): PaRuntimeScope {
       historyEpochByKey: new Map(),
       diffEpochByKey: new Map(),
       syncedNodeOnConnect: new Set(),
-      localSessionsDebounceTimer: null
+      localSessionsDebounceTimer: null,
+      pendingNewDispatchByNode: new Map()
     };
     scopeByStore.set(get, scope);
   }
@@ -599,6 +603,7 @@ export async function paDispatchRemotePrompt(
   };
 
   const draftKey = makePaThreadKey(nodeId, sessionId || "__new__");
+  const scope = getScope(get);
   if (sessionId) {
     const key = makePaThreadKey(nodeId, sessionId);
     set((state) => {
@@ -619,6 +624,7 @@ export async function paDispatchRemotePrompt(
       };
     });
   } else {
+    scope.pendingNewDispatchByNode.set(nodeId, { userMsg, cwd: targetCwd });
     set((state) => ({
       paDraftByKey: { ...state.paDraftByKey, [draftKey]: "" }
     }));
@@ -638,6 +644,7 @@ export async function paDispatchRemotePrompt(
     });
 
     if (res.queuedOffline) {
+      scope.pendingNewDispatchByNode.delete(nodeId);
       if (sessionId) {
         const key = makePaThreadKey(nodeId, sessionId);
         set((state) => {
@@ -662,6 +669,7 @@ export async function paDispatchRemotePrompt(
     const resolvedFile = res.sessionFile || sessionFile || "";
     const resolvedCwd = res.cwd || targetCwd;
     if (resolvedSid) {
+      scope.pendingNewDispatchByNode.delete(nodeId);
       const key = makePaThreadKey(nodeId, resolvedSid);
       set((state) => {
         const existing =
@@ -675,11 +683,18 @@ export async function paDispatchRemotePrompt(
           if (insertIdx >= 0) nextMessages.splice(insertIdx, 0, userMsg);
           else nextMessages.push(userMsg);
         }
+        const curActive = state.paActiveSessionByNode[nodeId];
+        const shouldBindForeground =
+          Boolean(sessionId) || !curActive || curActive.sessionId === resolvedSid;
         return {
-          paActiveSessionByNode: {
-            ...state.paActiveSessionByNode,
-            [nodeId]: { sessionId: resolvedSid, sessionFile: resolvedFile, cwd: resolvedCwd }
-          },
+          ...(shouldBindForeground
+            ? {
+                paActiveSessionByNode: {
+                  ...state.paActiveSessionByNode,
+                  [nodeId]: { sessionId: resolvedSid, sessionFile: resolvedFile, cwd: resolvedCwd }
+                }
+              }
+            : {}),
           paThreadsByKey: {
             ...state.paThreadsByKey,
             [key]: {
@@ -697,6 +712,7 @@ export async function paDispatchRemotePrompt(
     }
     return true;
   } catch (err) {
+    scope.pendingNewDispatchByNode.delete(nodeId);
     const msg = sanitizeUserFacingError(err);
     if (sessionId) {
       const key = makePaThreadKey(nodeId, sessionId);
@@ -1115,6 +1131,8 @@ export function handleFleetStateEvent(
             localStatus: event.localStatus
           }
         : state.paState,
+      ...(Array.isArray(event.fleet.pendingPairs) ? { paPendingPairs: event.fleet.pendingPairs } : {}),
+      ...(Array.isArray(event.fleet.devices) ? { paAuthorizedDevices: event.fleet.devices } : {}),
       paLiveApprovalsByNode: nextLive,
       ...(nextThreads !== state.paThreadsByKey ? { paThreadsByKey: nextThreads } : {})
     };
@@ -1148,5 +1166,177 @@ export function handleNodeEvents(
   });
   if (endedSessions.length > 0 && event.nodeId === get().paActiveNodeId) {
     void paLoadRemoteSessions(ctx, event.nodeId);
+  }
+}
+
+export function handleDispatchAckEvent(
+  { set }: PaRuntimeContext,
+  ack: PaDispatchAckEvent
+): void {
+  if (!ack || !ack.nodeId) return;
+  const key = makePaThreadKey(ack.nodeId, "__dispatch__");
+  set((state) => ({
+    paDispatchStageByKey: {
+      ...state.paDispatchStageByKey,
+      [key]: { stage: ack.stage, cmdId: ack.cmdId, updatedAt: Date.now() }
+    }
+  }));
+}
+
+export function handleTurnBoundEvent(
+  ctx: PaRuntimeContext,
+  bound: PaTurnBoundEvent
+): void {
+  const { set, get } = ctx;
+  if (!bound?.nodeId || !bound?.sessionId) return;
+  const scope = getScope(get);
+  const pending = scope.pendingNewDispatchByNode.get(bound.nodeId);
+  const key = makePaThreadKey(bound.nodeId, bound.sessionId);
+  set((state) => {
+    const existing =
+      state.paThreadsByKey[key] ??
+      emptyThread(bound.nodeId, bound.sessionId, bound.cwd ?? pending?.cwd ?? "", bound.sessionFile ?? "");
+    let nextMessages = existing.messages;
+    if (pending && !nextMessages.some((m) => m.id === pending.userMsg.id)) {
+      const insertIdx = nextMessages.findIndex(
+        (m) => m.role === "assistant" && m.timestamp >= pending.userMsg.timestamp - 2_000
+      );
+      nextMessages = [...nextMessages];
+      if (insertIdx >= 0) nextMessages.splice(insertIdx, 0, pending.userMsg);
+      else nextMessages.push(pending.userMsg);
+    }
+    const curActive = state.paActiveSessionByNode[bound.nodeId];
+    const shouldBindForeground = curActive === null || curActive === undefined;
+    return {
+      ...(shouldBindForeground
+        ? {
+            paActiveSessionByNode: {
+              ...state.paActiveSessionByNode,
+              [bound.nodeId]: {
+                sessionId: bound.sessionId,
+                sessionFile: bound.sessionFile ?? "",
+                cwd: bound.cwd ?? pending?.cwd ?? ""
+              }
+            }
+          }
+        : {}),
+      paThreadsByKey: {
+        ...state.paThreadsByKey,
+        [key]: {
+          ...existing,
+          sessionFile: bound.sessionFile || existing.sessionFile,
+          cwd: bound.cwd || existing.cwd,
+          isRunning: true,
+          streaming: true,
+          messages: nextMessages
+        }
+      }
+    };
+  });
+  scope.pendingNewDispatchByNode.delete(bound.nodeId);
+}
+
+export async function paCreatePairTicket(
+  { set }: PaRuntimeContext,
+  opts?: { relayUrl?: string; ttlMs?: number }
+) {
+  const api = getDesktopClient();
+  if (typeof api.paPairCreate !== "function") return null;
+  set({ paError: null });
+  try {
+    const ticket = await api.paPairCreate(opts);
+    set({ paActivePairTicket: ticket, paError: null });
+    return ticket;
+  } catch (err) {
+    set({ paError: sanitizeUserFacingError(err) });
+    return null;
+  }
+}
+
+export async function paClaimPairCode(
+  { set }: PaRuntimeContext,
+  input: { pairCode: string; relayUrl?: string; deviceName?: string }
+) {
+  const api = getDesktopClient();
+  if (typeof api.paPairClaim !== "function") {
+    return { ok: false, error: "Pairing API unavailable" };
+  }
+  set({ paSaving: true, paError: null });
+  try {
+    const res = await api.paPairClaim(input);
+    set({
+      paSaving: false,
+      paPendingClaim: res.ok && res.pairId
+        ? { pairId: res.pairId, verifyCode: res.verifyCode, expiresAt: res.expiresAt, deviceId: res.deviceId }
+        : null,
+      paError: res.ok ? null : res.error || "Failed to claim pairing code"
+    });
+    return res;
+  } catch (err) {
+    const msg = sanitizeUserFacingError(err);
+    set({ paSaving: false, paError: msg });
+    return { ok: false, error: msg };
+  }
+}
+
+export async function paApprovePair({ set }: PaRuntimeContext, pairId: string): Promise<boolean> {
+  const api = getDesktopClient();
+  if (typeof api.paPairApprove !== "function") return false;
+  try {
+    const res = await api.paPairApprove({ pairId });
+    set((state) => ({
+      paPendingPairs: state.paPendingPairs.filter((p) => p.pairId !== pairId)
+    }));
+    void paRefreshDevices({ set, get: () => ({}) as DesktopStoreState });
+    return Boolean(res.ok);
+  } catch (err) {
+    set({ paError: sanitizeUserFacingError(err) });
+    return false;
+  }
+}
+
+export async function paRejectPair({ set }: PaRuntimeContext, pairId: string): Promise<boolean> {
+  const api = getDesktopClient();
+  if (typeof api.paPairReject !== "function") return false;
+  try {
+    const res = await api.paPairReject({ pairId });
+    set((state) => ({
+      paPendingPairs: state.paPendingPairs.filter((p) => p.pairId !== pairId)
+    }));
+    return Boolean(res.ok);
+  } catch (err) {
+    set({ paError: sanitizeUserFacingError(err) });
+    return false;
+  }
+}
+
+export async function paRefreshDevices({ set }: PaRuntimeContext): Promise<void> {
+  const api = getDesktopClient();
+  if (typeof api.paListDevices !== "function") return;
+  try {
+    const res = await api.paListDevices();
+    set({
+      paAuthorizedDevices: Array.isArray(res.devices) ? res.devices : [],
+      paPendingPairs: Array.isArray(res.pendingPairs) ? res.pendingPairs : []
+    });
+  } catch (err) {
+    set({ paError: sanitizeUserFacingError(err) });
+  }
+}
+
+export async function paRevokeDevice({ set }: PaRuntimeContext, deviceId: string): Promise<boolean> {
+  const api = getDesktopClient();
+  if (typeof api.paRevokeDevice !== "function") return false;
+  try {
+    const res = await api.paRevokeDevice({ deviceId });
+    if (res.ok) {
+      set((state) => ({
+        paAuthorizedDevices: state.paAuthorizedDevices.filter((d) => d.deviceId !== deviceId)
+      }));
+    }
+    return Boolean(res.ok);
+  } catch (err) {
+    set({ paError: sanitizeUserFacingError(err) });
+    return false;
   }
 }

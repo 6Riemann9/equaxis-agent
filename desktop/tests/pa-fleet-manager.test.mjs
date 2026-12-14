@@ -738,3 +738,471 @@ test("PaFleetManager 单元验证：sessionIndexSynced 防抖通知、disconnect
   const modelsAfterReconnect = await manager.remoteGetModels({ nodeId: "node-unit-1" });
   assert.equal(modelsAfterReconnect.models[0].id, "auto/gpt-5.4");
 });
+
+test("M2 可靠派单与事件流：dispatch_ack/turn_bound 先行、cmdId 幂等、conflict 拒绝、resume_session 与 ACK 离线队列", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-m2-dedup-"));
+  const workDir = path.join(tmpDir, "work");
+  const paHomeDir = path.join(tmpDir, "pa-home");
+  const piAgentHomeDir = path.join(tmpDir, "pi-agent");
+  const sessionDir = path.join(piAgentHomeDir, ".equaxis", "agent", "sessions", "demo");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(paHomeDir, { recursive: true });
+  fs.mkdirSync(sessionDir, { recursive: true });
+
+  const sessionPath = path.join(sessionDir, "s-m2.jsonl");
+  fs.writeFileSync(sessionPath, "{}\n", "utf8");
+
+  const relayToken = generateRelayToken();
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: relayToken,
+    stateFile: path.join(tmpDir, "relay.json")
+  });
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+
+  let agentSendCount = 0;
+  const dispatchedPrompts = [];
+  let releaseAgentSend = null;
+  let agentEventListener = null;
+
+  const manager = new PaFleetManager({
+    repoRoot,
+    paHomeDir,
+    piAgentHomeDir,
+    snapshotIntervalMs: 60_000,
+    coalesceMs: 15,
+    host: {
+      defaultCwd: workDir,
+      repoRoot,
+      paHomeDir,
+      piAgentHomeDir,
+      assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || workDir),
+      getAuthorizedWorkspaceRoots: () => [workDir],
+      projectsList: async () => [{ id: "p1", name: "work", path: workDir, exists: true }],
+      sessionsList: async () => [],
+      sessionsListAll: async () => [],
+      sessionsRead: async () => ({
+        session: {
+          id: "s-m2",
+          cwd: workDir,
+          path: sessionPath,
+          name: "M2",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          messageCount: 0,
+          permissionMode: "default"
+        },
+        messages: []
+      }),
+      sessionsReadRange: async () => ({
+        sessionId: "s-m2",
+        sessionPath,
+        totalMessages: 0,
+        startIndex: 0,
+        endIndex: 0,
+        hasMoreBefore: false,
+        messages: []
+      }),
+      sessionsCreate: async () => ({
+        session: {
+          id: "s-m2",
+          cwd: workDir,
+          path: sessionPath,
+          name: "M2 Created",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          messageCount: 0,
+          permissionMode: "default"
+        },
+        messages: []
+      }),
+      agentSend: async (p) => {
+        agentSendCount += 1;
+        dispatchedPrompts.push(p.message);
+        if (releaseAgentSend) {
+          await new Promise((resolve) => {
+            releaseAgentSend = resolve;
+          });
+        }
+        return { accepted: true, disposition: "started" };
+      },
+      agentAbort: async () => {},
+      agentSetModel: async () => {},
+      agentSetThinkingLevel: async () => {},
+      setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+      modelsList: async () => [],
+      approvalsList: async () => [],
+      approvalsResolve: async () => ({ ok: true }),
+      backgroundTasksSnapshot: async () => ({
+        managedByHub: false,
+        sessions: [],
+        pendingApprovals: [],
+        pendingApprovalCount: 0,
+        totalRunning: 0,
+        totalPendingApprovals: 0,
+        latestCursor: 0,
+        updatedAt: new Date().toISOString()
+      }),
+      onAgentEvent: (fn) => {
+        agentEventListener = fn;
+        return () => {
+          agentEventListener = null;
+        };
+      }
+    }
+  });
+
+  const wireMsgs = [];
+  const rawWs = new globalThis.WebSocket(
+    `${relay.baseUrl.replace("http://", "ws://")}/ws/client?token=${encodeURIComponent(relayToken)}&deviceId=raw-client-1`
+  );
+  rawWs.addEventListener("message", (e) => {
+    wireMsgs.push(JSON.parse(String(e.data)));
+  });
+
+  t.after(async () => {
+    try {
+      rawWs.close();
+    } catch {
+      // catch-ok: 测试收尾清理 ws
+    }
+    await manager.dispose();
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await waitFor(() => rawWs.readyState === 1);
+  await manager.updateConfig({
+    relayUrl: relay.baseUrl,
+    token: relayToken,
+    nodeId: "node-m2",
+    nodeName: "M2 Node",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    reconnect: true
+  });
+  await waitFor(async () => {
+    const st = await manager.getState();
+    return (
+      st.localStatus.nodeConnected &&
+      st.localStatus.clientConnected &&
+      st.fleet.nodes.some((n) => n.nodeId === "node-m2" && n.online && n.capabilities?.includes("dispatch_ack_v1"))
+    );
+  });
+
+  // 挂起 agentSend 以证实 dispatch_ack 与 turn_bound 在 agentSend 返回前即已发回客户端
+  let pendingResolve = () => {};
+  releaseAgentSend = () => {};
+  const origWaiter = new Promise((resolve) => {
+    pendingResolve = resolve;
+  });
+  void origWaiter;
+  rawWs.send(
+    JSON.stringify({
+      type: "client_cmd",
+      cmdId: "dedup-cmd-1",
+      nodeId: "node-m2",
+      action: "dispatch_task",
+      payload: { prompt: "第一次执行", cwd: workDir }
+    })
+  );
+
+  await waitFor(() =>
+    wireMsgs.some((m) => m.type === "dispatch_ack" && m.cmdId === "dedup-cmd-1" && m.stage === "received")
+  );
+  await waitFor(() =>
+    wireMsgs.some(
+      (m) => m.type === "dispatch_ack" && m.cmdId === "dedup-cmd-1" && m.stage === "preparing_runtime"
+    )
+  );
+  const bound = await waitFor(() =>
+    wireMsgs.find((m) => m.type === "turn_bound" && m.cmdId === "dedup-cmd-1")
+  );
+  assert.equal(bound.sessionId, "s-m2");
+  assert.ok(bound.turnId);
+  assert.equal(
+    wireMsgs.some((m) => m.type === "cmd_result" && m.cmdId === "dedup-cmd-1"),
+    false,
+    "agentSend 未完成前 turn_bound 必须已先行到达"
+  );
+
+  const resolver = releaseAgentSend;
+  releaseAgentSend = null;
+  resolver?.();
+
+  const firstRes = await waitFor(() =>
+    wireMsgs.find((m) => m.type === "cmd_result" && m.cmdId === "dedup-cmd-1")
+  );
+  assert.equal(firstRes.ok, true);
+  assert.equal(agentSendCount, 1);
+
+  // 同 cmdId + 同 payload 幂等复放：禁止二次触发 agentSend
+  rawWs.send(
+    JSON.stringify({
+      type: "client_cmd",
+      cmdId: "dedup-cmd-1",
+      nodeId: "node-m2",
+      action: "dispatch_task",
+      payload: { prompt: "第一次执行", cwd: workDir }
+    })
+  );
+  await waitFor(
+    () => wireMsgs.filter((m) => m.type === "cmd_result" && m.cmdId === "dedup-cmd-1").length === 2
+  );
+  assert.equal(agentSendCount, 1);
+
+  // 同 cmdId + 不同 payload：必须拒绝
+  rawWs.send(
+    JSON.stringify({
+      type: "client_cmd",
+      cmdId: "dedup-cmd-1",
+      nodeId: "node-m2",
+      action: "dispatch_task",
+      payload: { prompt: "篡改载荷", cwd: workDir }
+    })
+  );
+  await waitFor(
+    () => wireMsgs.filter((m) => m.type === "cmd_result" && m.cmdId === "dedup-cmd-1").length === 3
+  );
+  const conflictRes = wireMsgs.filter((m) => m.type === "cmd_result" && m.cmdId === "dedup-cmd-1")[2];
+  assert.equal(conflictRes.ok, false);
+  assert.match(String(conflictRes.error), /Conflicting dispatch payload/);
+
+  const statusRes = await manager.remoteDispatchStatus({ nodeId: "node-m2", cmdId: "dedup-cmd-1" });
+  assert.equal(statusRes.status, "completed");
+  assert.equal(statusRes.sessionId, "s-m2");
+
+  // 事件环形缓冲 + resume_session
+  for (let i = 1; i <= 5; i += 1) {
+    agentEventListener?.({ type: "text_delta", sessionId: "s-m2", delta: `chunk-${i}` });
+  }
+  const resumed = await manager.remoteResumeSession({
+    nodeId: "node-m2",
+    sessionId: "s-m2"
+  });
+  assert.equal(resumed.snapshotRequired, true);
+  assert.ok(resumed.streamId);
+  assert.equal(resumed.lastSeq, 5);
+
+  const delta = await manager.remoteResumeSession({
+    nodeId: "node-m2",
+    sessionId: "s-m2",
+    streamId: resumed.streamId,
+    lastSeq: 3
+  });
+  assert.equal(delta.snapshotRequired, false);
+  assert.deepEqual(
+    delta.events.map((e) => e.seq),
+    [4, 5]
+  );
+
+  // dispatch_ack_v1 离线队列：flush 直到收到 dispatch_ack 后才移除
+  await manager.disconnectNode({ disableAutoConnect: false });
+  await waitFor(async () => {
+    const st = await manager.getState();
+    return st.fleet.nodes.some((n) => n.nodeId === "node-m2" && !n.online);
+  });
+  const offRes = await manager.remoteDispatch({
+    nodeId: "node-m2",
+    cwd: workDir,
+    prompt: "离线可靠排队任务"
+  });
+  assert.equal(offRes.queuedOffline, true);
+  const qSnap = await waitFor(async () => {
+    const st = await manager.getState();
+    return st.fleet.offlineQueue.length === 1 ? st : null;
+  });
+  await manager.connectNode({});
+  await waitFor(async () => {
+    const st = await manager.getState();
+    return st.fleet.nodes.some((n) => n.nodeId === "node-m2" && n.online);
+  });
+  await manager.remoteOfflineAction({ id: qSnap.fleet.offlineQueue[0].id, action: "flush" });
+  await waitFor(() => dispatchedPrompts.includes("离线可靠排队任务"));
+  await waitFor(async () => (await manager.getState()).fleet.offlineQueue.length === 0);
+});
+
+test("M2 配对与撤销闭环：6位码配对落盘独立凭证 + approvalSecret 验签 + revokeDevice 踢线", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-m2-pair-"));
+  const workDir = path.join(tmpDir, "work");
+  const homeA = path.join(tmpDir, "home-a");
+  const homeB = path.join(tmpDir, "home-b");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(homeA, { recursive: true });
+  fs.mkdirSync(homeB, { recursive: true });
+
+  const masterToken = generateRelayToken();
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: masterToken,
+    stateFile: path.join(tmpDir, "relay.json")
+  });
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+  let peerResolvedApprovals = 0;
+
+  const makeMockHost = (paHome) => ({
+    defaultCwd: workDir,
+    repoRoot,
+    paHomeDir: paHome,
+    piAgentHomeDir: paHome,
+    assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || workDir),
+    getAuthorizedWorkspaceRoots: () => [workDir],
+    projectsList: async () => [{ id: "p1", name: "work", path: workDir, exists: true }],
+    sessionsList: async () => [],
+    sessionsListAll: async () => [],
+    sessionsRead: async () => {
+      throw new Error("not found");
+    },
+    sessionsReadRange: async () => ({
+      sessionId: "",
+      sessionPath: "",
+      totalMessages: 0,
+      startIndex: 0,
+      endIndex: 0,
+      hasMoreBefore: false,
+      messages: []
+    }),
+    sessionsCreate: async () => ({
+      session: {
+        id: "s-peer-1",
+        cwd: workDir,
+        path: path.join(paHome, "s-peer-1.jsonl"),
+        name: "Peer",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        messageCount: 0,
+        permissionMode: "default"
+      },
+      messages: []
+    }),
+    agentSend: async () => ({ accepted: true }),
+    agentAbort: async () => {},
+    agentSetModel: async () => {},
+    agentSetThinkingLevel: async () => {},
+    setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+    modelsList: async () => [],
+    approvalsList: async () => [],
+    approvalsResolve: async () => {
+      peerResolvedApprovals += 1;
+      return { ok: true };
+    },
+    backgroundTasksSnapshot: async () => ({
+      managedByHub: false,
+      sessions: [],
+      pendingApprovals: [
+        {
+          id: "ap-peer-1",
+          sessionId: "s-peer-1",
+          cwd: workDir,
+          toolName: "bash",
+          risk: "high",
+          summary: "echo ok",
+          createdAt: new Date().toISOString()
+        }
+      ],
+      pendingApprovalCount: 1,
+      totalRunning: 1,
+      totalPendingApprovals: 1,
+      latestCursor: 0,
+      updatedAt: new Date().toISOString()
+    }),
+    onAgentEvent: () => () => {}
+  });
+
+  const trustedMgr = new PaFleetManager({
+    repoRoot,
+    paHomeDir: homeA,
+    piAgentHomeDir: homeA,
+    snapshotIntervalMs: 60_000,
+    host: makeMockHost(homeA)
+  });
+  const peerMgr = new PaFleetManager({
+    repoRoot,
+    paHomeDir: homeB,
+    piAgentHomeDir: homeB,
+    snapshotIntervalMs: 60_000,
+    host: makeMockHost(homeB)
+  });
+
+  t.after(async () => {
+    await peerMgr.dispose();
+    await trustedMgr.dispose();
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await trustedMgr.updateConfig({
+    relayUrl: relay.baseUrl,
+    token: masterToken,
+    nodeId: "trusted-pc",
+    nodeName: "Trusted PC",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    reconnect: true
+  });
+  await waitFor(async () => {
+    const st = await trustedMgr.getState();
+    return st.localStatus.nodeConnected && st.localStatus.clientConnected;
+  });
+
+  const ticket = await trustedMgr.pairCreate();
+  assert.match(ticket.pairCode, /^\d{6}$/);
+  assert.ok(ticket.pairUrl.includes("#pair="));
+
+  const claimPromise = peerMgr.pairClaim({
+    relayUrl: relay.baseUrl,
+    pairCode: ticket.pairCode,
+    deviceName: "New Paired PC",
+    waitForApproval: true,
+    timeoutMs: 8_000
+  });
+
+  const pendingReq = await waitFor(async () => {
+    const devState = await trustedMgr.listDevices();
+    return devState.pendingPairs.find((p) => p.pairId === ticket.pairId) ?? null;
+  });
+  assert.match(pendingReq.verifyCode, /^\d{4}$/);
+
+  const approved = await trustedMgr.pairApprove({ pairId: pendingReq.pairId });
+  assert.equal(approved.ok, true);
+
+  const claimed = await claimPromise;
+  assert.equal(claimed.ok, true);
+  assert.equal(claimed.approved, true);
+  assert.ok(claimed.deviceId);
+
+  const { readPaNodeConfig } = await import(new URL("../../src/pa-relay/config.mjs", import.meta.url).href);
+  const diskCfg = readPaNodeConfig({ EQUAXIS_HOME: homeB });
+  assert.match(diskCfg.token, /^eqdv_/);
+  assert.match(diskCfg.approvalSecret, /^eqdv_/);
+  assert.equal(diskCfg.deviceId, diskCfg.nodeId);
+
+  await waitFor(async () => {
+    const st = await peerMgr.getState();
+    const tr = await trustedMgr.getState();
+    return (
+      st.localStatus.nodeConnected &&
+      st.localStatus.clientConnected &&
+      tr.fleet.nodes.some((n) => n.nodeId === claimed.deviceId && n.online)
+    );
+  });
+
+  // 使用受信任端远程批准新配对机器的审批（验证 approvalSecret 签名闭环）
+  const appRes = await trustedMgr.remoteResolveApproval({
+    nodeId: claimed.deviceId,
+    sessionId: "s-peer-1",
+    approvalId: "ap-peer-1",
+    decision: "approve"
+  });
+  assert.equal(appRes.ok, true);
+  assert.equal(peerResolvedApprovals, 1);
+
+  // 撤销设备后立即断开
+  await trustedMgr.revokeDevice({ deviceId: claimed.deviceId });
+  await waitFor(async () => {
+    const st = await peerMgr.getState();
+    return !st.localStatus.nodeConnected;
+  });
+});

@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { startLocalPaRelay } from "../src/pa-relay/local-relay.mjs";
+import { createNodeUplink } from "../src/pa-relay/uplink.mjs";
+import { createHubDaemonManager } from "../src/hub-daemon.mjs";
 import {
   MAX_PAIR_ATTEMPTS,
   PA_NODE_CAPABILITIES,
@@ -340,4 +342,126 @@ test("M1 配对与安全：6位配对码认领、防连错5次锁定、单次消
 
   // 验证 signApprovalAction 的导出兼容性
   assert.ok(signApprovalAction("s", { nodeId: "n", sessionId: "s", approvalId: "a", decision: "deny", exp: Date.now() + 1000 }));
+});
+
+test("M2 uplink：dispatch_ack + turn_bound 提前发送、重复 cmdId 幂等、conflict 与 dispatch_status", async (t) => {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-uplink-m2-"));
+  const projDir = path.join(tempHome, "repo");
+  fs.mkdirSync(projDir, { recursive: true });
+  let promptCalls = 0;
+
+  const hubManager = createHubDaemonManager({
+    stateDir: path.join(tempHome, "hub"),
+    port: 0,
+    sessionBackendFactory: (ctx) => {
+      const listeners = new Set();
+      let alive = false;
+      return {
+        start: async () => { alive = true; },
+        stop: async () => { alive = false; },
+        isAlive: () => alive,
+        onEvent: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
+        onExit: () => () => {},
+        getSessionFile: () => ctx.sessionFile || path.join(tempHome, "up-m2.jsonl"),
+        setMode: async () => true,
+        setModel: async (p, m) => ({ provider: p, id: m }),
+        setThinkingLevel: async (l) => l,
+        prompt: async () => {
+          promptCalls += 1;
+          for (const fn of listeners) {
+            fn({ type: "status", isRunning: true });
+            fn({ type: "agent_end" });
+            fn({ type: "status", isRunning: false });
+          }
+          return { disposition: "started" };
+        },
+        resolveApprovalDialog: async () => true,
+        getPendingApprovals: () => []
+      };
+    }
+  });
+  const hub = await hubManager.startForeground({ inProcess: true, handleSignals: false });
+  const hubToken = fs.readFileSync(hubManager.files.tokenFile, "utf8").trim();
+  const relayToken = generateRelayToken();
+  const relay = await startLocalPaRelay({ host: "127.0.0.1", port: 0, token: relayToken });
+
+  const uplink = createNodeUplink({
+    relayUrl: relay.baseUrl,
+    token: relayToken,
+    nodeId: "uplink-m2-1",
+    hubUrl: hub.url,
+    hubToken,
+    projects: [{ name: "repo", path: projDir }],
+    cwd: projDir,
+    coalesceMs: 15,
+    eventPollMs: 30
+  });
+  uplink.start();
+
+  const clientMsgs = [];
+  const wsClient = new globalThis.WebSocket(
+    `${relay.baseUrl.replace("http://", "ws://")}/ws/client?token=${encodeURIComponent(relayToken)}`
+  );
+  wsClient.addEventListener("message", (e) => clientMsgs.push(JSON.parse(String(e.data))));
+
+  t.after(async () => {
+    try { wsClient.close(); } catch { /* catch-ok: 测试清理 */ }
+    await uplink.stop();
+    await relay.close();
+    await hubManager.stop();
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  await waitForMsg(
+    clientMsgs,
+    (m) =>
+      m.type === "fleet_state" &&
+      m.nodes?.some((n) => n.nodeId === "uplink-m2-1" && n.online && n.capabilities?.includes("dispatch_ack_v1")),
+    "uplink online with capabilities"
+  );
+
+  wsClient.send(
+    JSON.stringify({
+      type: "client_cmd",
+      cmdId: "up-dedup-1",
+      nodeId: "uplink-m2-1",
+      action: "dispatch_task",
+      payload: { prompt: "Uplink 幂等测试", cwd: projDir }
+    })
+  );
+
+  await waitForMsg(clientMsgs, (m) => m.type === "dispatch_ack" && m.cmdId === "up-dedup-1" && m.stage === "received", "ack received");
+  await waitForMsg(clientMsgs, (m) => m.type === "turn_bound" && m.cmdId === "up-dedup-1", "turn_bound");
+  const ok1 = await waitForMsg(clientMsgs, (m) => m.type === "cmd_result" && m.cmdId === "up-dedup-1", "cmd_result 1");
+  assert.equal(ok1.ok, true);
+  assert.equal(promptCalls, 1);
+
+  wsClient.send(
+    JSON.stringify({
+      type: "client_cmd",
+      cmdId: "up-dedup-1",
+      nodeId: "uplink-m2-1",
+      action: "dispatch_task",
+      payload: { prompt: "Uplink 幂等测试", cwd: projDir }
+    })
+  );
+  await waitForMsg(
+    clientMsgs,
+    () => clientMsgs.filter((m) => m.type === "cmd_result" && m.cmdId === "up-dedup-1").length === 2,
+    "cmd_result dup"
+  );
+  assert.equal(promptCalls, 1);
+
+  wsClient.send(
+    JSON.stringify({
+      type: "client_cmd",
+      cmdId: "up-dedup-status",
+      nodeId: "uplink-m2-1",
+      action: "dispatch_status",
+      payload: { cmdId: "up-dedup-1" }
+    })
+  );
+  const stRes = await waitForMsg(clientMsgs, (m) => m.type === "cmd_result" && m.cmdId === "up-dedup-status", "dispatch_status");
+  assert.equal(stRes.ok, true);
+  assert.equal(stRes.data.status, "completed");
 });

@@ -61,8 +61,21 @@ export const createPaSlice: DesktopSliceCreator<PaSlice> = (set, get) => {
     paDiffOpen: false,
     paDiffByKey: {},
     paDraftByKey: {},
+    paActivePairTicket: null,
+    paPendingClaim: null,
+    paAuthorizedDevices: [],
+    paPendingPairs: [],
+    paDispatchStageByKey: {},
 
     paClearError: () => set({ paError: null }),
+    paClearPendingClaim: () => set({ paPendingClaim: null }),
+
+    paCreatePairTicket: async (opts) => (await loadRemoteRuntime()).paCreatePairTicket(rtCtx, opts),
+    paClaimPairCode: async (input) => (await loadRemoteRuntime()).paClaimPairCode(rtCtx, input),
+    paApprovePair: async (pairId) => (await loadRemoteRuntime()).paApprovePair(rtCtx, pairId),
+    paRejectPair: async (pairId) => (await loadRemoteRuntime()).paRejectPair(rtCtx, pairId),
+    paRefreshDevices: async () => (await loadRemoteRuntime()).paRefreshDevices(rtCtx),
+    paRevokeDevice: async (deviceId) => (await loadRemoteRuntime()).paRevokeDevice(rtCtx, deviceId),
 
     paRefreshState: async () => {
       const api = getDesktopClient();
@@ -149,7 +162,36 @@ export const createPaSlice: DesktopSliceCreator<PaSlice> = (set, get) => {
     paHandleEvent: (event: PaEventPayload) => {
       if (!event || typeof event !== "object") return;
       if (event.type === "state_changed") {
-        set({ paState: event.state });
+        set((state) => ({
+          paState: event.state,
+          ...(event.state.config.configured && state.paPendingClaim ? { paPendingClaim: null } : {})
+        }));
+        return;
+      }
+      if (event.type === "pair_pending") {
+        set((state) => {
+          const exists = state.paPendingPairs.some((p) => p.pairId === event.request.pairId);
+          const next = exists
+            ? state.paPendingPairs.map((p) => (p.pairId === event.request.pairId ? event.request : p))
+            : [...state.paPendingPairs, event.request];
+          return { paPendingPairs: next };
+        });
+        return;
+      }
+      if (event.type === "dispatch_ack") {
+        if (cachedRuntime) {
+          cachedRuntime.handleDispatchAckEvent(rtCtx, event.ack);
+        } else {
+          enqueueRuntimeEvent((rt) => rt.handleDispatchAckEvent(rtCtx, event.ack));
+        }
+        return;
+      }
+      if (event.type === "turn_bound") {
+        if (cachedRuntime) {
+          cachedRuntime.handleTurnBoundEvent(rtCtx, event.bound);
+        } else {
+          enqueueRuntimeEvent((rt) => rt.handleTurnBoundEvent(rtCtx, event.bound));
+        }
         return;
       }
       if (event.type === "local_sessions_changed") {

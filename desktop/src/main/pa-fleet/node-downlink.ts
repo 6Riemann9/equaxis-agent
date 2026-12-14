@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { redactSecretText } from "#protocol/secrets";
@@ -17,10 +18,10 @@ import type {
   PaRemoteModelDescriptor,
   PaRemoteModelsResult,
   PaRemoteSessionSummary,
-  PermissionMode,
-  RegisteredProjectItem
+  PermissionMode
 } from "../../shared/protocol.js";
 import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "../settings/shared.js";
+import type { DispatchDedupLedger, SessionStreamRingBuffer } from "./dispatch-dedup.js";
 import {
   MAX_CMD_RESULT_BYTES,
   MAX_DIFF_FILE_BYTES,
@@ -32,6 +33,7 @@ import {
   fitHistoryWithinBudget,
   isFilesystemRootPath,
   isPathWithinRoot,
+  readRegisteredProjectsCached,
   resolveNearestCanonicalPath,
   sanitizeErrorText,
   scrubValueSecrets,
@@ -43,9 +45,12 @@ export interface NodeDownlinkContext {
   readonly host: PaFleetRuntimeHost;
   readonly activeNodeId: string;
   readonly activeToken: string;
+  readonly activeApprovalSecret?: string;
   readonly paHomeDir?: string;
   readonly piAgentHomeDir?: string;
   readonly knownSessionIds: Set<string>;
+  readonly dedup: DispatchDedupLedger;
+  readonly streamBuffer: SessionStreamRingBuffer;
   readonly loadProtocolModule: () => Promise<PaRelayProtocolModule>;
   readonly sendNodeFrame: (frame: Record<string, unknown>) => boolean;
   readonly emitEvent: (payload: PaEventPayload) => void;
@@ -77,13 +82,13 @@ async function collectAllAuthorizedWorkspaces(host: PaFleetRuntimeHost): Promise
   };
   addRoot(host.defaultCwd);
   for (const r of host.getAuthorizedWorkspaceRoots()) addRoot(r);
-  const registered = await host.projectsList().catch(() => [] as RegisteredProjectItem[]);
+  const registered = await readRegisteredProjectsCached(host);
   for (const p of registered) addRoot(p.path);
   return roots;
 }
 
 async function validateAuthorizedCwd(host: PaFleetRuntimeHost, rawCwd: unknown): Promise<string> {
-  const registered = await host.projectsList().catch(() => [] as RegisteredProjectItem[]);
+  const registered = await readRegisteredProjectsCached(host);
   const defaultCandidate = registered.find((p) => p.exists !== false)?.path || host.defaultCwd;
   const raw = typeof rawCwd === "string" && rawCwd.trim() ? rawCwd.trim() : defaultCandidate;
   if (!raw || raw.includes("\0")) throw new Error("Invalid workspace cwd");
@@ -375,7 +380,8 @@ async function handleNodeGetModels(
 
 async function handleNodeDispatchTask(
   ctx: NodeDownlinkContext,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  meta?: { cmdId?: string; requestClientId?: string }
 ): Promise<{
   sessionId: string;
   sessionFile: string;
@@ -384,6 +390,7 @@ async function handleNodeDispatchTask(
   reused: boolean;
   accepted: boolean;
   disposition?: string;
+  deduplicated?: boolean;
 }> {
   const prompt = String(payload.prompt ?? payload.message ?? "").trim();
   if (!prompt) throw new Error("prompt is required");
@@ -396,59 +403,6 @@ async function handleNodeDispatchTask(
   const requestedMode = rawMode ? (rawMode as PermissionMode) : undefined;
   const rawSessionFile = typeof payload.sessionFile === "string" ? payload.sessionFile.trim() : "";
   const rawSessionId = typeof payload.sessionId === "string" ? payload.sessionId.trim() : "";
-
-  let sessionId = "";
-  let sessionFile = "";
-  let permissionMode: PermissionMode = requestedMode ?? "default";
-  let reused = false;
-
-  if (rawSessionFile) {
-    const safeFile = assertAuthorizedSessionFile(ctx, rawSessionFile);
-    const detail = await ctx.host.sessionsRead({ sessionPath: safeFile });
-    sessionId = rawSessionId || detail.session.id;
-    sessionFile = detail.session.path;
-    if (!payload.cwd && detail.session.cwd) {
-      targetCwd = await validateAuthorizedCwd(ctx.host, detail.session.cwd);
-    }
-    permissionMode = requestedMode ?? detail.session.permissionMode ?? "default";
-    reused = true;
-  } else if (rawSessionId) {
-    const existingList = await ctx.host.sessionsList({ cwd: targetCwd }).catch(() => [] as DesktopSessionInfo[]);
-    const matchedLocal = existingList.find((s) => s.id === rawSessionId);
-    if (matchedLocal) {
-      sessionId = matchedLocal.id;
-      sessionFile = matchedLocal.path;
-      if (!payload.cwd && matchedLocal.cwd) {
-        targetCwd = await validateAuthorizedCwd(ctx.host, matchedLocal.cwd);
-      }
-      permissionMode = requestedMode ?? matchedLocal.permissionMode ?? "default";
-      reused = true;
-    } else {
-      const allList = await ctx.host.sessionsListAll({}).catch(() => []);
-      const matchedGlobal = allList.find((s) => s.id === rawSessionId);
-      if (matchedGlobal) {
-        sessionId = matchedGlobal.id;
-        sessionFile = matchedGlobal.path;
-        if (!payload.cwd && matchedGlobal.cwd) {
-          targetCwd = await validateAuthorizedCwd(ctx.host, matchedGlobal.cwd);
-        }
-        permissionMode = requestedMode ?? matchedGlobal.permissionMode ?? "default";
-        reused = true;
-      }
-    }
-  }
-
-  if (!sessionId) {
-    const created = await ctx.host.sessionsCreate({ cwd: targetCwd, permissionMode });
-    sessionId = created.session.id;
-    sessionFile = created.session.path;
-    if (!requestedMode && created.session.permissionMode) {
-      permissionMode = created.session.permissionMode;
-    }
-    reused = false;
-  }
-
-  ctx.knownSessionIds.add(sessionId);
 
   const modelObj =
     payload.model && typeof payload.model === "object"
@@ -467,35 +421,195 @@ async function handleNodeDispatchTask(
       ? payload.streamingBehavior
       : undefined;
 
-  const sendRes = await ctx.host.agentSend({
-    sessionId,
-    cwd: targetCwd,
-    ...(sessionFile ? { sessionFile } : {}),
-    message: prompt,
-    permissionMode,
-    ...(validModel ? { model: validModel } : {}),
-    ...(thinkingLevel ? { thinkingLevel } : {}),
-    ...(streamingBehavior ? { streamingBehavior } : {})
-  });
+  const cmdId = String(meta?.cmdId ?? payload.cmdId ?? "").trim();
+  const requestClientId =
+    typeof meta?.requestClientId === "string" && meta.requestClientId.trim()
+      ? meta.requestClientId.trim()
+      : undefined;
+  const protocolMod = await ctx.loadProtocolModule();
+  const payloadHash = protocolMod.computeDispatchPayloadHash
+    ? protocolMod.computeDispatchPayloadHash("dispatch_task", {
+        prompt,
+        cwd: targetCwd,
+        sessionId: rawSessionId,
+        sessionFile: rawSessionFile,
+        permissionMode: rawMode,
+        model: validModel ?? null,
+        thinkingLevel: thinkingLevel ?? "",
+        streamingBehavior: streamingBehavior ?? ""
+      })
+    : "";
 
-  ctx.emitEvent({
-    type: "local_sessions_changed",
-    reason: "pa_dispatch",
-    sessionId,
-    cwd: targetCwd,
-    timestamp: new Date().toISOString()
-  });
-  void ctx.pushSnapshotNow(true);
+  if (cmdId) {
+    const began = ctx.dedup.begin(cmdId, payloadHash);
+    if (began.kind === "conflict") {
+      throw new Error(`Conflicting dispatch payload for duplicate cmdId: ${cmdId}`);
+    }
+    if (began.kind === "duplicate") {
+      if (began.record.status === "completed" && began.record.result) {
+        return {
+          sessionId: began.record.result.sessionId ?? began.record.sessionId ?? "",
+          sessionFile: began.record.result.sessionFile ?? began.record.sessionFile ?? "",
+          cwd: began.record.result.cwd ?? began.record.cwd ?? targetCwd,
+          warmHit: Boolean(began.record.result.warmHit),
+          reused: Boolean(began.record.result.reused),
+          accepted: true,
+          deduplicated: true
+        };
+      }
+      if (began.record.status === "failed") {
+        throw new Error(began.record.error || `Dispatch ${cmdId} previously failed`);
+      }
+      return {
+        sessionId: began.record.sessionId ?? rawSessionId,
+        sessionFile: began.record.sessionFile ?? rawSessionFile,
+        cwd: began.record.cwd ?? targetCwd,
+        warmHit: false,
+        reused: true,
+        accepted: true,
+        deduplicated: true
+      };
+    }
+    ctx.sendNodeFrame({
+      type: "dispatch_ack",
+      cmdId,
+      nodeId: ctx.activeNodeId,
+      stage: "received",
+      ...(requestClientId ? { requestClientId } : {}),
+      timestamp: new Date().toISOString()
+    });
+  }
 
-  return {
-    sessionId,
-    sessionFile,
-    cwd: targetCwd,
-    warmHit: false,
-    reused,
-    accepted: Boolean(sendRes?.accepted),
-    ...(sendRes?.disposition ? { disposition: sendRes.disposition } : {})
-  };
+  let sessionId = "";
+  let sessionFile = "";
+  let permissionMode: PermissionMode = requestedMode ?? "default";
+  let reused = false;
+
+  try {
+    if (rawSessionFile) {
+      const safeFile = assertAuthorizedSessionFile(ctx, rawSessionFile);
+      const detail = await ctx.host.sessionsRead({ sessionPath: safeFile });
+      sessionId = rawSessionId || detail.session.id;
+      sessionFile = detail.session.path;
+      if (!payload.cwd && detail.session.cwd) {
+        targetCwd = await validateAuthorizedCwd(ctx.host, detail.session.cwd);
+      }
+      permissionMode = requestedMode ?? detail.session.permissionMode ?? "default";
+      reused = true;
+    } else if (rawSessionId) {
+      const existingList = await ctx.host
+        .sessionsList({ cwd: targetCwd })
+        .catch(() => [] as DesktopSessionInfo[]);
+      const matchedLocal = existingList.find((s) => s.id === rawSessionId);
+      if (matchedLocal) {
+        sessionId = matchedLocal.id;
+        sessionFile = matchedLocal.path;
+        if (!payload.cwd && matchedLocal.cwd) {
+          targetCwd = await validateAuthorizedCwd(ctx.host, matchedLocal.cwd);
+        }
+        permissionMode = requestedMode ?? matchedLocal.permissionMode ?? "default";
+        reused = true;
+      } else {
+        const allList = await ctx.host.sessionsListAll({}).catch(() => []);
+        const matchedGlobal = allList.find((s) => s.id === rawSessionId);
+        if (matchedGlobal) {
+          sessionId = matchedGlobal.id;
+          sessionFile = matchedGlobal.path;
+          if (!payload.cwd && matchedGlobal.cwd) {
+            targetCwd = await validateAuthorizedCwd(ctx.host, matchedGlobal.cwd);
+          }
+          permissionMode = requestedMode ?? matchedGlobal.permissionMode ?? "default";
+          reused = true;
+        }
+      }
+    }
+
+    if (!sessionId) {
+      if (cmdId) {
+        ctx.dedup.updateStage(cmdId, { status: "preparing_runtime", cwd: targetCwd });
+        ctx.sendNodeFrame({
+          type: "dispatch_ack",
+          cmdId,
+          nodeId: ctx.activeNodeId,
+          stage: "preparing_runtime",
+          ...(requestClientId ? { requestClientId } : {}),
+          timestamp: new Date().toISOString()
+        });
+      }
+      const created = await ctx.host.sessionsCreate({ cwd: targetCwd, permissionMode });
+      sessionId = created.session.id;
+      sessionFile = created.session.path;
+      if (!requestedMode && created.session.permissionMode) {
+        permissionMode = created.session.permissionMode;
+      }
+      reused = false;
+    }
+
+    ctx.knownSessionIds.add(sessionId);
+
+    const turnId = `turn_${crypto.randomBytes(6).toString("hex")}`;
+    if (cmdId) {
+      ctx.dedup.updateStage(cmdId, {
+        status: "running",
+        sessionId,
+        sessionFile,
+        cwd: targetCwd,
+        turnId
+      });
+      ctx.sendNodeFrame({
+        type: "turn_bound",
+        cmdId,
+        nodeId: ctx.activeNodeId,
+        sessionId,
+        turnId,
+        ...(sessionFile ? { sessionFile } : {}),
+        cwd: targetCwd,
+        ...(requestClientId ? { requestClientId } : {})
+      });
+    }
+
+    const sendRes = await ctx.host.agentSend({
+      sessionId,
+      cwd: targetCwd,
+      ...(sessionFile ? { sessionFile } : {}),
+      message: prompt,
+      permissionMode,
+      ...(validModel ? { model: validModel } : {}),
+      ...(thinkingLevel ? { thinkingLevel } : {}),
+      ...(streamingBehavior ? { streamingBehavior } : {})
+    });
+
+    ctx.emitEvent({
+      type: "local_sessions_changed",
+      reason: "pa_dispatch",
+      sessionId,
+      cwd: targetCwd,
+      timestamp: new Date().toISOString()
+    });
+    void ctx.pushSnapshotNow(true);
+
+    const out = {
+      sessionId,
+      sessionFile,
+      cwd: targetCwd,
+      warmHit: false,
+      reused,
+      accepted: Boolean(sendRes?.accepted),
+      ...(sendRes?.disposition ? { disposition: sendRes.disposition } : {})
+    };
+    if (cmdId) {
+      ctx.dedup.complete(cmdId, { ok: true, ...out });
+    }
+    return out;
+  } catch (err) {
+    if (cmdId) {
+      ctx.dedup.fail(
+        cmdId,
+        sanitizeErrorText(err, [ctx.activeToken, ctx.activeApprovalSecret ?? ""])
+      );
+    }
+    throw err;
+  }
 }
 
 async function handleNodeResolveApproval(
@@ -508,7 +622,8 @@ async function handleNodeResolveApproval(
   const decision = String(payload.decision ?? "").trim();
   const responseValue = typeof payload.responseValue === "string" ? payload.responseValue : undefined;
 
-  const verified = protocolMod.verifyApprovalAction(ctx.activeToken, {
+  const verifySecret = ctx.activeApprovalSecret || ctx.activeToken;
+  const verified = protocolMod.verifyApprovalAction(verifySecret, {
     nodeId: ctx.activeNodeId,
     sessionId,
     approvalId,
@@ -702,7 +817,9 @@ export async function executeNodeDownlinkCommand(
       ...(hasRequestClientId ? { requestClientId: frame.requestClientId } : {}),
       ok,
       ...(data !== undefined ? { data } : {}),
-      ...(error !== undefined ? { error: sanitizeErrorText(error, ctx.activeToken) } : {})
+      ...(error !== undefined
+        ? { error: sanitizeErrorText(error, [ctx.activeToken, ctx.activeApprovalSecret ?? ""]) }
+        : {})
     });
   };
 
@@ -729,8 +846,28 @@ export async function executeNodeDownlinkCommand(
       reply(true, await handleNodeGetModels(ctx, payload));
       return;
     }
+    if (action === "dispatch_status") {
+      const targetCmdId = String(payload.cmdId ?? "").trim();
+      if (!targetCmdId) return reply(false, undefined, "cmdId is required");
+      reply(true, ctx.dedup.getStatus(targetCmdId));
+      return;
+    }
+    if (action === "resume_session") {
+      const sessionId = String(payload.sessionId ?? "").trim();
+      if (!sessionId) return reply(false, undefined, "sessionId is required");
+      const streamId = typeof payload.streamId === "string" ? payload.streamId.trim() : undefined;
+      const lastSeq = typeof payload.lastSeq === "number" ? payload.lastSeq : 0;
+      reply(true, ctx.streamBuffer.resume(sessionId, streamId, lastSeq));
+      return;
+    }
     if (action === "dispatch_task" || action === "send_prompt") {
-      reply(true, await handleNodeDispatchTask(ctx, payload));
+      reply(
+        true,
+        await handleNodeDispatchTask(ctx, payload, {
+          cmdId,
+          ...(hasRequestClientId ? { requestClientId: String(frame.requestClientId) } : {})
+        })
+      );
       return;
     }
     if (action === "abort_session") {
