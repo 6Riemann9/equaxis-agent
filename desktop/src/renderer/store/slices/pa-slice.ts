@@ -15,6 +15,7 @@ export const createPaSlice: DesktopSliceCreator<PaSlice> = (set, get) => {
   let cachedRuntime: PaRemoteRuntimeModule | null = null;
   let runtimePromise: Promise<PaRemoteRuntimeModule> | null = null;
   let eventQueueTail: Promise<void> = Promise.resolve();
+  let rtcQueueTail: Promise<void> = Promise.resolve();
 
   const loadRemoteRuntime = (): Promise<PaRemoteRuntimeModule> => {
     if (cachedRuntime) return Promise.resolve(cachedRuntime);
@@ -232,6 +233,19 @@ export const createPaSlice: DesktopSliceCreator<PaSlice> = (set, get) => {
         } else {
           enqueueRuntimeEvent((rt) => rt.handleFleetStateEvent(rtCtx, event));
         }
+        return;
+      }
+      if (
+        event.type === "rtc_signal" ||
+        event.type === "rtc_outbound_frame" ||
+        event.type === "rtc_close"
+      ) {
+        rtcQueueTail = rtcQueueTail
+          .then(() => import("../../lib/pa-rtc-host"))
+          .then((mod) => mod.handlePaRtcHostEvent(event))
+          .catch(() => {
+            // catch-ok: 可选 WebRTC 宿主异常不得影响主 UI 链路
+          });
         return;
       }
       if (event.type === "node_events") {

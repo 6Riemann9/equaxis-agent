@@ -1396,3 +1396,227 @@ test("M3 桌面候选预热池：真实 prewarm 建槽、列表隐藏空预热�
     return Boolean(node && node.warmPool?.ready === false);
   });
 });
+
+test("M5 PaRtcBridge：开关关闭拒绝信令、只读直连回传、审批强制拒绝与跨通道 dispatch_task 去重", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-m5-rtc-"));
+  const workDir = path.join(tmpDir, "work");
+  const paHome = path.join(tmpDir, "home");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(paHome, { recursive: true });
+
+  const masterToken = generateRelayToken();
+  const relay = await startLocalPaRelay({
+    host: "127.0.0.1",
+    port: 0,
+    token: masterToken,
+    stateFile: path.join(tmpDir, "relay.json")
+  });
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+  let sendCount = 0;
+
+  const mgr = new PaFleetManager({
+    repoRoot,
+    paHomeDir: paHome,
+    piAgentHomeDir: paHome,
+    snapshotIntervalMs: 60_000,
+    host: {
+      defaultCwd: workDir,
+      repoRoot,
+      paHomeDir: paHome,
+      piAgentHomeDir: paHome,
+      assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || workDir),
+      getAuthorizedWorkspaceRoots: () => [workDir],
+      projectsList: async () => [{ id: "p1", name: "work", path: workDir, exists: true }],
+      sessionsList: async () => [],
+      sessionsListAll: async () => [
+        {
+          id: "rtc-s-1",
+          cwd: workDir,
+          path: path.join(paHome, "rtc-s-1.jsonl"),
+          name: "RTC Session",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          messageCount: 1,
+          archived: false,
+          isRunning: false,
+          preview: "hello",
+          tags: [],
+          hasChildren: false
+        }
+      ],
+      sessionsRead: async () => ({
+        session: {
+          id: "rtc-s-1",
+          cwd: workDir,
+          path: path.join(paHome, "rtc-s-1.jsonl"),
+          name: "RTC Session",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          messageCount: 1,
+          permissionMode: "default"
+        },
+        messages: []
+      }),
+      sessionsReadRange: async () => ({
+        sessionId: "rtc-s-1",
+        sessionPath: path.join(paHome, "rtc-s-1.jsonl"),
+        totalMessages: 0,
+        startIndex: 0,
+        endIndex: 0,
+        hasMoreBefore: false,
+        messages: []
+      }),
+      sessionsCreate: async () => ({
+        session: {
+          id: "rtc-s-new",
+          cwd: workDir,
+          path: path.join(paHome, "rtc-s-new.jsonl"),
+          name: "New",
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          messageCount: 0,
+          permissionMode: "default"
+        },
+        messages: []
+      }),
+      agentSend: async () => {
+        sendCount += 1;
+        return { accepted: true };
+      },
+      agentAbort: async () => {},
+      agentSetModel: async () => {},
+      agentSetThinkingLevel: async () => {},
+      setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+      modelsList: async () => [],
+      approvalsList: async () => [],
+      approvalsResolve: async () => ({ ok: true }),
+      backgroundTasksSnapshot: async () => ({
+        managedByHub: false,
+        sessions: [],
+        pendingApprovals: [],
+        pendingApprovalCount: 0,
+        totalRunning: 0,
+        totalPendingApprovals: 0,
+        latestCursor: 0,
+        updatedAt: new Date().toISOString()
+      }),
+      onAgentEvent: () => () => {}
+    }
+  });
+
+  const events = [];
+  const unsub = mgr.onEvent((ev) => events.push(ev));
+  const peerWs = new WebSocket(`${relay.baseUrl.replace("http://", "ws://")}/ws/client?token=${masterToken}`);
+  const peerMsgs = [];
+  peerWs.addEventListener("message", (evt) => {
+    peerMsgs.push(JSON.parse(String(evt.data)));
+  });
+
+  t.after(async () => {
+    unsub();
+    try {
+      peerWs.close();
+    } catch {
+      // catch-ok: 测试清理关闭客户端 WS
+    }
+    await mgr.dispose();
+    await relay.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1) rtcDirectEnabled = false 时，入站 rtc_signal 必须被拒绝
+  await mgr.updateConfig({
+    relayUrl: relay.baseUrl,
+    token: masterToken,
+    nodeId: "rtc-pc",
+    nodeName: "RTC PC",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    rtcDirectEnabled: false,
+    reconnect: true
+  });
+  await waitFor(async () => {
+    const st = await mgr.getState();
+    return st.localStatus.nodeConnected && peerWs.readyState === WebSocket.OPEN;
+  });
+
+  peerWs.send(
+    JSON.stringify({
+      type: "rtc_signal",
+      connGen: "gen-disabled",
+      targetDeviceId: "rtc-pc",
+      targetNodeId: "rtc-pc",
+      signalType: "offer",
+      payload: { type: "offer", sdp: "v=0" },
+      expiresAt: Date.now() + 30_000
+    })
+  );
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(events.some((e) => e.type === "rtc_signal" && e.signal?.connGen === "gen-disabled"), false);
+
+  // 2) 开启 rtcDirectEnabled 后接收合法信令、只读直连回传、审批强制拒走直连
+  await mgr.updateConfig({ rtcDirectEnabled: true, reconnect: false });
+  peerWs.send(
+    JSON.stringify({
+      type: "rtc_signal",
+      connGen: "gen-ok",
+      targetDeviceId: "rtc-pc",
+      targetNodeId: "rtc-pc",
+      signalType: "offer",
+      payload: { type: "offer", sdp: "v=0" },
+      expiresAt: Date.now() + 30_000
+    })
+  );
+  const sigEv = await waitFor(() => events.find((e) => e.type === "rtc_signal" && e.signal?.connGen === "gen-ok") ?? null);
+  const peerId = sigEv.signal.fromDeviceId;
+  assert.ok(peerId);
+
+  const openRes = await mgr.rtcInboundFrame({
+    connGen: "gen-ok",
+    peerDeviceId: peerId,
+    frame: { type: "rtc_state", state: "open" }
+  });
+  assert.equal(openRes.ok, true);
+
+  // 只读 list_sessions 经直连正常执行并通过 rtc_outbound_frame 返回
+  const readRes = await mgr.rtcInboundFrame({
+    connGen: "gen-ok",
+    peerDeviceId: peerId,
+    frame: { type: "client_cmd", cmdId: "rtc-list-1", action: "list_sessions", payload: { cwd: workDir } }
+  });
+  assert.equal(readRes.ok, true);
+  const directReply = events.find(
+    (e) => e.type === "rtc_outbound_frame" && e.frame?.type === "cmd_result" && e.frame?.cmdId === "rtc-list-1"
+  );
+  assert.equal(directReply.frame.ok, true);
+  assert.equal(directReply.frame.data.sessions[0].sessionId, "rtc-s-1");
+
+  // 审批动作强制拒走直连，保留 HMAC-WSS 安全边界
+  const badApproval = await mgr.rtcInboundFrame({
+    connGen: "gen-ok",
+    peerDeviceId: peerId,
+    frame: { type: "client_cmd", cmdId: "rtc-app-1", action: "resolve_approval", payload: {} }
+  });
+  assert.equal(badApproval.ok, false);
+  assert.match(badApproval.error, /HMAC/);
+
+  // 跨通道 dispatch_task 同一 cmdId 严格幂等（仅执行 1 次 agentSend）
+  const dedupCmd = {
+    type: "client_cmd",
+    cmdId: "rtc-disp-1",
+    action: "dispatch_task",
+    payload: { cwd: workDir, prompt: "same cmd across wss & rtc", sessionId: "rtc-s-1" }
+  };
+  await mgr.rtcInboundFrame({ connGen: "gen-ok", peerDeviceId: peerId, frame: dedupCmd });
+  peerWs.send(JSON.stringify({ ...dedupCmd, nodeId: "rtc-pc" }));
+  const wsRes = await waitFor(
+    () => peerMsgs.find((m) => m.type === "cmd_result" && m.cmdId === "rtc-disp-1") ?? null
+  );
+  assert.equal(wsRes.ok, true);
+  assert.equal(wsRes.data.deduplicated, true);
+  assert.equal(sendCount, 1);
+
+  // 关闭 rtcDirectEnabled 立即发送 rtc_close
+  await mgr.updateConfig({ rtcDirectEnabled: false, reconnect: false });
+  assert.ok(events.some((e) => e.type === "rtc_close" && e.reason === "rtc_disabled"));
+});

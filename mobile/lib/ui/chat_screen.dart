@@ -810,6 +810,13 @@ class _ChatScreenState extends State<ChatScreen> {
                 );
               }).toList(),
             ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: Text('WebRTC 直连加速', style: TextStyle(fontSize: 12.5, color: p.textPrimary)),
+              value: c.rtcEnabled,
+              onChanged: (v) => c.setRtcEnabled(v),
+            ),
             const SizedBox(height: 12),
             Text('在线设备 (${nodes.where((n) => n.online).length}/${nodes.length})',
                 style: TextStyle(fontSize: 11.5, color: p.textMuted)),

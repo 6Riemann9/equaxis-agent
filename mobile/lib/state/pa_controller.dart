@@ -4,6 +4,7 @@ import '../models/pa_protocol.dart';
 import '../storage/local_store.dart';
 import '../theme/equaxis_theme.dart';
 import '../transport/pa_transport.dart';
+import '../transport/rtc_channel.dart';
 
 /// 与 desktop/src/main/pa-fleet/pairing.ts 对齐的默认中继地址
 const String kDefaultPaRelayUrl = 'https://equaxis-pa-relay.woshilibai678.workers.dev';
@@ -95,15 +96,18 @@ class PaController extends ChangeNotifier {
   PaController({
     required this.store,
     required this.transport,
+    PaRtcChannel? rtcChannel,
     this.commandTimeout = const Duration(seconds: 25),
-  }) {
+  }) : _rtcChannel = rtcChannel ?? PaRtcChannel() {
     _frameSub = transport.frames.listen(_handleFrame);
     _statusSub = transport.statusStream.listen(_handleTransportStatus);
+    _rtcChannel.addListener(_onRtcChanged);
     _restoreFromLocal();
   }
 
   final PaLocalStore store;
   final PaTransportClient transport;
+  final PaRtcChannel _rtcChannel;
   final Duration commandTimeout;
 
   late final StreamSubscription<Map<String, dynamic>> _frameSub;
@@ -163,6 +167,8 @@ class PaController extends ChangeNotifier {
   bool get isAuthenticated => _token.isNotEmpty;
   PaConnectionPhase get connectionPhase => transport.currentStatus.phase;
   String get transportBadge => _transportBadge;
+  bool get rtcEnabled => _rtcChannel.enabled;
+  PaRtcChannel get rtcChannel => _rtcChannel;
   bool get isSyncing => _isSyncing;
   String get activeNodeId => _activeNodeId;
   String get permissionMode => _permissionMode;
@@ -374,8 +380,19 @@ class PaController extends ChangeNotifier {
     await store.saveDrafts(_drafts);
   }
 
+  void _onRtcChanged() {
+    setTransportBadge(_rtcChannel.badgeLabel);
+  }
+
+  Future<void> setRtcEnabled(bool enabled) async {
+    _rtcChannel.setEnabled(enabled);
+    await store.saveRtcEnabled(enabled);
+    _safeNotify();
+  }
+
   void _restoreFromLocal() {
     _themeMode = store.themeMode;
+    _rtcChannel.setEnabled(store.rtcEnabled);
     final savedRelay = store.relayUrl;
     if (savedRelay.isNotEmpty) _relayUrl = savedRelay;
     _token = store.token;
@@ -957,13 +974,16 @@ class PaController extends ChangeNotifier {
       checkCmdId: checkCmdId,
       timer: tmr,
     );
-    final ok = transport.sendFrame({
+    final frame = {
       'type': 'client_cmd',
       'cmdId': cmdId,
       'nodeId': nodeId,
       'action': action,
       'payload': payload,
-    });
+    };
+    final sentViaRtc =
+        _rtcChannel.shouldUseDirect(action, nodeId) && _rtcChannel.sendDirectCommand(frame);
+    final ok = sentViaRtc || transport.sendFrame(frame);
     if (!ok) {
       _pendingCmds.remove(cmdId)?.timer?.cancel();
       return '';
@@ -1094,6 +1114,16 @@ class PaController extends ChangeNotifier {
 
     if (type == 'cmd_result') {
       _onCmdResult(frame);
+      return;
+    }
+
+    if (type == 'rtc_signal') {
+      unawaited(_rtcChannel.handleSignal(frame));
+      return;
+    }
+
+    if (type == 'rtc_signal_error') {
+      _rtcChannel.handleSignalError(frame);
     }
   }
 
@@ -1706,6 +1736,8 @@ class PaController extends ChangeNotifier {
     _pendingCmds.clear();
     unawaited(_frameSub.cancel());
     unawaited(_statusSub.cancel());
+    _rtcChannel.removeListener(_onRtcChanged);
+    _rtcChannel.dispose();
     transport.dispose();
     super.dispose();
   }

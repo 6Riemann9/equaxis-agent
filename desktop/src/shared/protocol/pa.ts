@@ -431,6 +431,18 @@ export type PaEventPayload =
       signal: PaRtcSignalFrame;
     }
   | {
+      type: "rtc_outbound_frame";
+      connGen: string;
+      peerDeviceId: string;
+      frame: Record<string, unknown>;
+    }
+  | {
+      type: "rtc_close";
+      connGen?: string;
+      peerDeviceId?: string;
+      reason?: string;
+    }
+  | {
       type: "local_sessions_changed";
       reason: "pa_dispatch" | "agent_lifecycle" | "session_index_synced";
       sessionId?: string;

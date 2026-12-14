@@ -45,7 +45,9 @@ export const PA_RPC_METHODS = [
   "paListDevices",
   "paRevokeDevice",
   "paRemoteDispatchStatus",
-  "paRemoteResumeSession"
+  "paRemoteResumeSession",
+  "paRtcSendSignal",
+  "paRtcInboundFrame"
 ] as const;
 
 /** PA 领域强类型 RPC 参数与返回值契约 */
@@ -237,5 +239,29 @@ export interface PaRpcSchema {
       lastSeq?: number;
     };
     result: PaResumeSessionResult;
+  };
+  paRtcSendSignal: {
+    params: {
+      connGen: string;
+      targetDeviceId: string;
+      targetNodeId?: string;
+      signalType: "offer" | "answer" | "candidate" | "bye";
+      payload: unknown;
+      expiresAt?: number;
+    };
+    result: {
+      ok: boolean;
+    };
+  };
+  paRtcInboundFrame: {
+    params: {
+      connGen: string;
+      peerDeviceId: string;
+      frame: Record<string, unknown>;
+    };
+    result: {
+      ok: boolean;
+      error?: string;
+    };
   };
 }

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type {
   PaDispatchStatusResult,
   PaFleetState,
@@ -15,7 +16,7 @@ import type {
   PaStreamEvent,
   PermissionMode
 } from "../../shared/protocol.js";
-import type { OfflineWaiterEntry } from "./shared.js";
+import type { OfflineWaiterEntry, PendingCommandEntry } from "./shared.js";
 
 export type RemoteCommandSender = (
   nodeId: string,
@@ -318,4 +319,96 @@ export async function remoteOfflineActionOp(
   }
   await waitPromise;
   return { ok: true, fleet: ctx.getFleetStateSnapshot() };
+}
+
+export function handleClientCmdResultOp(
+  pendingCommands: Map<string, PendingCommandEntry>,
+  frame: Record<string, unknown>
+): void {
+  const cmdId = typeof frame.cmdId === "string" ? frame.cmdId : "";
+  let entry = cmdId ? pendingCommands.get(cmdId) : undefined;
+  let resolvedKey = cmdId;
+  if (!entry && frame.action === "resolve_approval") {
+    const nodeId = String(frame.nodeId ?? "");
+    for (const [key, cand] of pendingCommands.entries()) {
+      if (cand.action === "resolve_approval" && cand.nodeId === nodeId) {
+        entry = cand;
+        resolvedKey = key;
+        break;
+      }
+    }
+  }
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  pendingCommands.delete(resolvedKey);
+  entry.resolve(frame);
+}
+
+export function rejectAllPendingCommandsOp(
+  pendingCommands: Map<string, PendingCommandEntry>,
+  err: Error
+): void {
+  for (const [cmdId, entry] of pendingCommands.entries()) {
+    clearTimeout(entry.timer);
+    pendingCommands.delete(cmdId);
+    entry.reject(err);
+  }
+}
+
+export function resolveMatchingOfflineWaitersOp(
+  offlineWaiters: Set<OfflineWaiterEntry>,
+  queue: PaOfflineQueueItem[]
+): void {
+  const remainingIds = new Set(queue.map((item) => item.id));
+  for (const waiter of [...offlineWaiters]) {
+    if (!remainingIds.has(waiter.itemId)) {
+      clearTimeout(waiter.timer);
+      offlineWaiters.delete(waiter);
+      waiter.resolve();
+    }
+  }
+}
+
+export function sendRemoteCommandOp(params: {
+  isConnected: () => boolean;
+  pendingCommands: Map<string, PendingCommandEntry>;
+  sendClientFrame: (frame: Record<string, unknown>) => boolean;
+  timeoutMs: number;
+  nodeId: string;
+  action: string;
+  payload: Record<string, unknown>;
+  frameBuilder?: (cmdId: string) => Record<string, unknown>;
+}): Promise<Record<string, unknown>> {
+  if (!params.isConnected()) {
+    return Promise.reject(new Error("PA Fleet client is not connected"));
+  }
+  const cleanNodeId = String(params.nodeId ?? "").trim();
+  if (!cleanNodeId) {
+    return Promise.reject(new Error("Target nodeId is required"));
+  }
+  const cmdId = `pa_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      params.pendingCommands.delete(cmdId);
+      reject(new Error(`PA remote command "${params.action}" timed out after ${params.timeoutMs}ms`));
+    }, params.timeoutMs);
+    timer.unref?.();
+
+    params.pendingCommands.set(cmdId, {
+      action: params.action,
+      nodeId: cleanNodeId,
+      resolve,
+      reject,
+      timer
+    });
+
+    const outgoing = params.frameBuilder
+      ? params.frameBuilder(cmdId)
+      : { type: "client_cmd", cmdId, nodeId: cleanNodeId, action: params.action, payload: params.payload };
+    if (!params.sendClientFrame(outgoing)) {
+      clearTimeout(timer);
+      params.pendingCommands.delete(cmdId);
+      reject(new Error("Failed to send PA command over WebSocket"));
+    }
+  });
 }

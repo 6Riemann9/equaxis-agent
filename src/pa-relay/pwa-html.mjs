@@ -204,6 +204,7 @@ ${renderEquaxisMarkSvg({ id: "topLogo", size: 22 })}
 <button type="button" class="thm-b" data-theme-opt="celadon">瓷青</button>
 <button type="button" class="thm-b" data-theme-opt="atelier">宣纸</button>
 </div>
+<button type="button" id="btnToggleRtc" class="thm-b" style="margin-top:4px;width:100%">WebRTC 直连加速：已开启</button>
 </div>
 <div class="ssec">
 <div class="slb"><span>在线设备</span><span id="fleetCount" class="mono">0/0</span></div>

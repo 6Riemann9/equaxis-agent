@@ -808,6 +808,8 @@ export class DesktopRuntime implements DesktopRpcApi {
   paRevokeDevice = (params: Parameters<DesktopRpcApi["paRevokeDevice"]>[0]) => this.paFleetManager.revokeDevice(params);
   paRemoteDispatchStatus = (params: Parameters<DesktopRpcApi["paRemoteDispatchStatus"]>[0]) => this.paFleetManager.remoteDispatchStatus(params);
   paRemoteResumeSession = (params: Parameters<DesktopRpcApi["paRemoteResumeSession"]>[0]) => this.paFleetManager.remoteResumeSession(params);
+  paRtcSendSignal = (params: Parameters<DesktopRpcApi["paRtcSendSignal"]>[0]) => this.paFleetManager.rtcSendSignal(params);
+  paRtcInboundFrame = (params: Parameters<DesktopRpcApi["paRtcInboundFrame"]>[0]) => this.paFleetManager.rtcInboundFrame(params);
 
   async dispose(): Promise<void> {
     this.benchJobs.dispose();

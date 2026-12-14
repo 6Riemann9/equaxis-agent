@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import os from "node:os";
 import { WebSocket } from "ws";
 import type {
@@ -41,6 +40,7 @@ import {
 } from "./pa-fleet/config-helpers.js";
 import { DesktopPrewarmManager } from "./pa-fleet/desktop-prewarm.js";
 import { DispatchDedupLedger, SessionStreamRingBuffer } from "./pa-fleet/dispatch-dedup.js";
+import { PaRtcBridge } from "./pa-fleet/rtc-bridge.js";
 import {
   approvePairingHttp,
   createPairingTicketHttp,
@@ -55,6 +55,8 @@ import {
   executeNodeDownlinkCommand
 } from "./pa-fleet/node-downlink.js";
 import {
+  handleClientCmdResultOp,
+  rejectAllPendingCommandsOp,
   remoteAbortOp,
   remoteDispatchOp,
   remoteDispatchStatusOp,
@@ -66,7 +68,9 @@ import {
   remoteReadHistoryOp,
   remoteResolveApprovalOp,
   remoteResumeSessionOp,
-  remoteSetControlOp
+  remoteSetControlOp,
+  resolveMatchingOfflineWaitersOp,
+  sendRemoteCommandOp
 } from "./pa-fleet/remote-ops.js";
 import {
   COALESCE_FLUSH_MS,
@@ -164,6 +168,8 @@ export class PaFleetManager {
   private readonly dispatchDedup = new DispatchDedupLedger();
   private readonly streamRingBuffer = new SessionStreamRingBuffer();
   private readonly desktopPrewarm: DesktopPrewarmManager;
+  private readonly rtcBridge = new PaRtcBridge();
+  private activeRtcDirectEnabled = true;
   private readonly pairClaimControllers = new Set<AbortController>();
 
   private unsubAgentEvents: () => void = () => {};
@@ -281,6 +287,7 @@ export class PaFleetManager {
     this.activeToken = typeof res.rawNode?.token === "string" ? res.rawNode.token.trim() : "";
     this.activeDeviceId = res.activeDeviceId;
     this.activeApprovalSecret = res.activeApprovalSecret;
+    this.activeRtcDirectEnabled = res.desktop.rtcDirectEnabled !== false;
     return {
       configMod,
       rawNode: res.rawNode,
@@ -413,6 +420,10 @@ export class PaFleetManager {
     this.activeToken = saved.config.token;
     this.activeDeviceId = saved.config.deviceId ?? "";
     this.activeApprovalSecret = saved.config.approvalSecret ?? "";
+    this.activeRtcDirectEnabled = desktop.rtcDirectEnabled !== false;
+    if (!this.activeRtcDirectEnabled) {
+      this.rtcBridge.closeAll("rtc_disabled", (p) => this.emitEvent(p));
+    }
 
     if (params.reconnect !== false) {
       if (saved.config.relayUrl && saved.config.token) {
@@ -505,6 +516,7 @@ export class PaFleetManager {
       this.writePaDesktopSettings(configMod, { autoConnectNode: false });
     }
     this.desktopPrewarm.clear();
+    this.rtcBridge.closeAll("node_disconnected", (p) => this.emitEvent(p));
     return await this.emitStateChanged();
   }
 
@@ -679,13 +691,16 @@ export class PaFleetManager {
         const scrubbed = events.map((ev) =>
           scrubValueSecrets(ev, [this.activeToken, this.activeApprovalSecret])
         );
-        this.sendNodeFrame({
+        const outFrame = {
           type: "node_events",
           nodeId: this.activeNodeId,
           events: scrubbed
-        });
+        };
+        this.sendNodeFrame(outFrame);
+        this.rtcBridge.broadcastStreamFrame(outFrame, (payload) => this.emitEvent(payload));
       }
     });
+    this.activeRtcDirectEnabled = this.readPaDesktopSettings(configMod).rtcDirectEnabled !== false;
 
     const wsUrl = configMod.buildNodeWsUrl(
       config.relayUrl,
@@ -790,6 +805,8 @@ export class PaFleetManager {
           void this.handleDownlinkCommand(frame);
         } else if (frame.type === "pair_pending" && frame.request && typeof frame.request === "object") {
           this.emitEvent({ type: "pair_pending", request: frame.request as PaPendingPairRequest });
+        } else if (frame.type === "rtc_signal") {
+          this.rtcBridge.handleIncomingSignal(frame, this.activeRtcDirectEnabled, (p) => this.emitEvent(p));
         } else if (frame.type === "ping") {
           this.sendNodeFrame({ type: "pong", ts: frame.ts ?? Date.now() });
         }
@@ -1083,42 +1100,15 @@ export class PaFleetManager {
   }
 
   private handleClientCmdResult(frame: Record<string, unknown>): void {
-    const cmdId = typeof frame.cmdId === "string" ? frame.cmdId : "";
-    let entry = cmdId ? this.pendingCommands.get(cmdId) : undefined;
-    let resolvedKey = cmdId;
-    if (!entry && frame.action === "resolve_approval") {
-      const nodeId = String(frame.nodeId ?? "");
-      for (const [key, cand] of this.pendingCommands.entries()) {
-        if (cand.action === "resolve_approval" && cand.nodeId === nodeId) {
-          entry = cand;
-          resolvedKey = key;
-          break;
-        }
-      }
-    }
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    this.pendingCommands.delete(resolvedKey);
-    entry.resolve(frame);
+    handleClientCmdResultOp(this.pendingCommands, frame);
   }
 
   private rejectAllPendingCommands(err: Error): void {
-    for (const [cmdId, entry] of this.pendingCommands.entries()) {
-      clearTimeout(entry.timer);
-      this.pendingCommands.delete(cmdId);
-      entry.reject(err);
-    }
+    rejectAllPendingCommandsOp(this.pendingCommands, err);
   }
 
   private resolveMatchingOfflineWaiters(queue: PaOfflineQueueItem[]): void {
-    const remainingIds = new Set(queue.map((item) => item.id));
-    for (const waiter of [...this.offlineWaiters]) {
-      if (!remainingIds.has(waiter.itemId)) {
-        clearTimeout(waiter.timer);
-        this.offlineWaiters.delete(waiter);
-        waiter.resolve();
-      }
-    }
+    resolveMatchingOfflineWaitersOp(this.offlineWaiters, queue);
   }
 
   private readonly sendRemoteCommandBound = (
@@ -1126,47 +1116,18 @@ export class PaFleetManager {
     action: string,
     payload: Record<string, unknown>,
     frameBuilder?: (cmdId: string) => Record<string, unknown>
-  ): Promise<Record<string, unknown>> => this.sendRemoteCommand(nodeId, action, payload, frameBuilder);
-
-  private sendRemoteCommand(
-    nodeId: string,
-    action: string,
-    payload: Record<string, unknown>,
-    frameBuilder?: (cmdId: string) => Record<string, unknown>
-  ): Promise<Record<string, unknown>> {
-    if (!this.clientConnected || !this.clientWs || this.clientWs.readyState !== WebSocket.OPEN) {
-      return Promise.reject(new Error("PA Fleet client is not connected"));
-    }
-    const cleanNodeId = String(nodeId ?? "").trim();
-    if (!cleanNodeId) {
-      return Promise.reject(new Error("Target nodeId is required"));
-    }
-    const cmdId = `pa_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pendingCommands.delete(cmdId);
-        reject(new Error(`PA remote command "${action}" timed out after ${this.remoteCommandTimeoutMs}ms`));
-      }, this.remoteCommandTimeoutMs);
-      timer.unref?.();
-
-      this.pendingCommands.set(cmdId, {
-        action,
-        nodeId: cleanNodeId,
-        resolve,
-        reject,
-        timer
-      });
-
-      const outgoing = frameBuilder
-        ? frameBuilder(cmdId)
-        : { type: "client_cmd", cmdId, nodeId: cleanNodeId, action, payload };
-      if (!this.sendClientFrame(outgoing)) {
-        clearTimeout(timer);
-        this.pendingCommands.delete(cmdId);
-        reject(new Error("Failed to send PA command over WebSocket"));
-      }
+  ): Promise<Record<string, unknown>> =>
+    sendRemoteCommandOp({
+      isConnected: () =>
+        Boolean(this.clientConnected && this.clientWs && this.clientWs.readyState === WebSocket.OPEN),
+      pendingCommands: this.pendingCommands,
+      sendClientFrame: (frame) => this.sendClientFrame(frame),
+      timeoutMs: this.remoteCommandTimeoutMs,
+      nodeId,
+      action,
+      payload,
+      frameBuilder
     });
-  }
 
   async remoteListSessions(params: {
     nodeId: string;
@@ -1338,8 +1299,39 @@ export class PaFleetManager {
   async revokeDevice(params: { deviceId: string }): Promise<{ ok: boolean; deviceId: string }> {
     const { relayUrl, token } = await this.resolveRelayCreds();
     const res = await revokeAuthorizedDeviceHttp({ relayUrl, token, deviceId: params.deviceId });
+    this.rtcBridge.closePeer(res.deviceId, "device_revoked", (p) => this.emitEvent(p));
     await this.emitStateChanged();
     return res;
+  }
+
+  async rtcSendSignal(params: {
+    connGen: string;
+    targetDeviceId: string;
+    targetNodeId?: string;
+    signalType: "offer" | "answer" | "candidate" | "bye";
+    payload: unknown;
+    expiresAt?: number;
+  }): Promise<{ ok: boolean }> {
+    return this.rtcBridge.sendSignal(
+      params,
+      (frame) => this.sendNodeFrame(frame),
+      (p) => this.emitEvent(p)
+    );
+  }
+
+  async rtcInboundFrame(params: {
+    connGen: string;
+    peerDeviceId: string;
+    frame: Record<string, unknown>;
+  }): Promise<{ ok: boolean; error?: string }> {
+    if (!this.activeRtcDirectEnabled) {
+      return { ok: false, error: "WebRTC direct channel is disabled" };
+    }
+    return await this.rtcBridge.handleInboundDataFrame(
+      params,
+      (sendFrame) => ({ ...this.createDownlinkContext(), sendNodeFrame: sendFrame }),
+      (p) => this.emitEvent(p)
+    );
   }
 
   private handleLocalAgentEvent(event: AgentStreamEvent): void {
@@ -1467,6 +1459,7 @@ export class PaFleetManager {
       waiter.resolve();
     }
     this.desktopPrewarm.dispose();
+    this.rtcBridge.closeAll("disposed", (p) => this.emitEvent(p));
     await this.disconnectNode({ disableAutoConnect: false }).catch(() => {
       // catch-ok: teardown errors while closing node uplink are non-fatal
     });

@@ -190,6 +190,8 @@ export function createDesktopRpcHandlers(
     paListDevices: () => runtime.paListDevices(),
     paRevokeDevice: (params) => runtime.paRevokeDevice(params),
     paRemoteDispatchStatus: (params) => runtime.paRemoteDispatchStatus(params),
-    paRemoteResumeSession: (params) => runtime.paRemoteResumeSession(params)
+    paRemoteResumeSession: (params) => runtime.paRemoteResumeSession(params),
+    paRtcSendSignal: (params) => runtime.paRtcSendSignal(params),
+    paRtcInboundFrame: (params) => runtime.paRtcInboundFrame(params)
   };
 }

@@ -50,6 +50,8 @@ function applyTheme(t){
 applyTheme(theme);
 
 let ws=null,connGen=0,retryMs=500,conn="idle",seq=0,follow=true,ttmr=null,stmr=null,reconnTmr=null,pingTmr=null,missedPongs=0,drOpen=false,navGen=0,composing=false,draftTmr=null;
+let rtcPref=lsG("eq.pa.rtc","on")!=="off",rtc=null;
+const RTC_READONLY=new Set(["get_status","list_sessions","get_session_history","get_models","get_diff","get_diff_file","resume_session","dispatch_status","prewarm"]);
 let fleet={nodes:[],offlineQueue:[]},nid=lsG("eq.pa.node"),manualOfflineNid="",mode="default";
 let mByN=pj(lsG("eq.pa.models","{}"),{}),pByN=pj(lsG("eq.pa.projs","{}"),{}),drafts=pj(lsG("eq.pa.drafts","{}"),{});
 let outbox=pj(lsG("eq.pa.outbox","[]"),[]);if(!Array.isArray(outbox))outbox=[];
@@ -88,9 +90,10 @@ function restoreDraft(){
   ta.value=v;ta.style.height="auto";if(v)ta.style.height=Math.min(136,ta.scrollHeight)+"px";
 }
 
-function sendRawCmd(cmdId,action,payload,meta,timeoutMs=25000){
-  if(!ws||ws.readyState!==1)return "";
+const sendRawCmd=(cmdId,action,payload,meta,timeoutMs=25000)=>{
   const id=nid||curN()?.nodeId||"";if(!id)return "";
+  const canRtc=Boolean(rtc&&rtc.open&&rtc.dc?.readyState==="open"&&rtc.nid===id&&RTC_READONLY.has(action));
+  if(!canRtc&&(!ws||ws.readyState!==1))return "";
   const rec={action,nid:id,meta:meta||{},ts:Date.now(),tmr:null};
   if(timeoutMs>0){
     rec.tmr=setTimeout(()=>{
@@ -103,9 +106,14 @@ function sendRawCmd(cmdId,action,payload,meta,timeoutMs=25000){
   }
   pCmds[cmdId]=rec;
   const ks=Object.keys(pCmds);if(ks.length>80)for(const k of ks)if(Date.now()-pCmds[k].ts>6e4){clearTimeout(pCmds[k].tmr);delete pCmds[k];}
-  ws.send(JSON.stringify({type:"client_cmd",cmdId,nodeId:id,action,payload:payload||{}}));
+  const frame={type:"client_cmd",cmdId,nodeId:id,action,payload:payload||{}};
+  if(canRtc){
+    try{rtc.dc.send(JSON.stringify(frame));return cmdId;}
+    catch(err){/* catch-ok: 直连发送异常立即回退 WSS */void err;closeRtc(false);if(!ws||ws.readyState!==1)return "";}
+  }
+  ws.send(JSON.stringify(frame));
   return cmdId;
-}
+};
 function sendCmd(action,payload,meta){
   const cmdId="c_"+Date.now().toString(36)+"_"+(++seq).toString(36);
   return sendRawCmd(cmdId,action,payload,meta,action==="dispatch_task"||action==="send_prompt"?25000:0);
@@ -262,11 +270,94 @@ function rDevices(){
   $("deviceList").innerHTML=(devState.devices||[]).length?(devState.devices||[]).map(d=>'<div class="dv-i"><div class="f1"><div class="fx"><span class="dot '+(d.online?"ok":"")+'"></span><span class="sm-b trunc">'+esc(d.name||d.deviceId)+"</span>"+(d.deviceId===devId?G("acc","当前"):"")+G("",esc(d.role))+'</div><div class="sub mono" style="font-size:10.5px">'+esc(d.deviceId)+"</div></div>"+(d.revokedAt?G("dn","已撤销"):B("btn dn sm",'data-revoke-dev="'+esc(d.deviceId)+'"',"撤销"))+"</div>").join(""):'<div class="sub">'+(devState.loading?"正在读取授权设备...":"暂无单设备记录或旧版全局 Token 模式")+"</div>";
 }
 
+function rTransport(){
+  const tp=$("transportPill");
+  if(tp){
+    const direct=Boolean(rtc&&rtc.open&&rtc.nid===nid);
+    tp.textContent=direct?"直连":"中继";
+    tp.style.color=direct?"var(--status-ok)":"var(--text-muted)";
+    tp.style.borderColor=direct?"var(--status-ok)":"var(--border-subtle)";
+  }
+  const tb=$("btnToggleRtc");
+  if(tb)tb.textContent="WebRTC 直连加速："+(rtcPref?"已开启":"已关闭");
+}
+
+function closeRtc(sendBye=false){
+  if(!rtc){rTransport();return;}
+  const old=rtc;rtc=null;clearTimeout(old.tmr);
+  if(sendBye&&ws?.readyState===1&&old.targetId){
+    try{ws.send(JSON.stringify({type:"rtc_signal",connGen:old.gen,targetDeviceId:old.targetId,targetNodeId:old.nid,signalType:"bye",payload:null,expiresAt:Date.now()+10000}));}
+    catch(err){/* catch-ok: 发送 bye 失败不影响本地清理 */void err;}
+  }
+  try{old.dc?.close();}catch(err){/* catch-ok: 关闭过期 DC 忽略 */void err;}
+  try{old.pc?.close();}catch(err){/* catch-ok: 关闭过期 PC 忽略 */void err;}
+  rTransport();
+}
+
+function handleInboundFrame(f){
+  if(!f||typeof f!=="object")return;
+  if(f.type==="pong")return;
+  if(f.type==="dispatch_ack"){onDispatchAck(f);return;}
+  if(f.type==="turn_bound"){onTurnBound(f);return;}
+  if(f.type==="node_events"){for(const ev of f.events||[])onNodeEv(f.nodeId,ev);return;}
+  if(f.type==="cmd_result")onCmdRes(f);
+}
+
+async function maybeStartRtc(){
+  const c=curN();
+  if(!rtcPref||typeof RTCPeerConnection==="undefined"||conn!=="open"||!ws||ws.readyState!==1||!c?.online||!(c.capabilities||[]).includes("rtc_signal_v1")){
+    if(rtc&&(!rtcPref||!c?.online||rtc.nid!==c?.nodeId))closeRtc(false);
+    return;
+  }
+  if(rtc&&rtc.nid===c.nodeId)return;
+  closeRtc(true);
+  const gen="rtc_"+Date.now().toString(36)+"_"+(++seq).toString(36);
+  const targetId=c.deviceId||c.nodeId;
+  const pc=new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"}]});
+  const dc=pc.createDataChannel("equaxis-pa-v1");
+  const slot={pc,dc,open:false,nid:c.nodeId,targetId,gen,tmr:null};
+  rtc=slot;
+  slot.tmr=setTimeout(()=>{if(rtc===slot&&!slot.open)closeRtc(true);},2500);
+  dc.onopen=()=>{
+    if(rtc!==slot)return;
+    clearTimeout(slot.tmr);slot.open=true;
+    try{dc.send(JSON.stringify({type:"rtc_state",state:"open"}));}catch(err){/* catch-ok: DC 状态同步失败回退 WSS */void err;}
+    rTransport();
+  };
+  dc.onclose=()=>{if(rtc===slot)closeRtc(false);};
+  dc.onerror=()=>{if(rtc===slot)closeRtc(false);};
+  dc.onmessage=e=>{let d=null;try{d=JSON.parse(e.data);}catch{return;}handleInboundFrame(d);};
+  pc.onicecandidate=e=>{
+    if(!e.candidate||rtc!==slot||ws?.readyState!==1)return;
+    ws.send(JSON.stringify({type:"rtc_signal",connGen:gen,targetDeviceId:targetId,targetNodeId:c.nodeId,signalType:"candidate",payload:e.candidate.toJSON(),expiresAt:Date.now()+25000}));
+  };
+  try{
+    const offer=await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    if(rtc===slot&&ws?.readyState===1){
+      ws.send(JSON.stringify({type:"rtc_signal",connGen:gen,targetDeviceId:targetId,targetNodeId:c.nodeId,signalType:"offer",payload:offer,expiresAt:Date.now()+25000}));
+    }
+  }catch(err){/* catch-ok: WebRTC offer 创建失败静默回退 WSS */void err;if(rtc===slot)closeRtc(false);}
+}
+
+function onRtcSignal(f){
+  if(!rtc||f.connGen!==rtc.gen)return;
+  if(f.signalType==="bye"){closeRtc(false);return;}
+  if(f.signalType==="answer"&&f.payload){
+    rtc.pc.setRemoteDescription(new RTCSessionDescription(f.payload)).catch(()=>{/* catch-ok: 失效 SDP 回退 WSS */closeRtc(false);});
+    return;
+  }
+  if(f.signalType==="candidate"&&f.payload){
+    rtc.pc.addIceCandidate(new RTCIceCandidate(f.payload)).catch(()=>{/* catch-ok: 忽略单个失效候选 */});
+  }
+}
+
 function rTop(){
   const cur=curN(),dot=$("connDot"),txt=$("connText");
   dot.className=conn==="open"?"dot ok":conn==="connecting"?"dot warn":"dot";
   txt.textContent=conn==="open"?"在线":conn==="connecting"?"连接中":"离线重连";
   $("topNodeName").textContent=cur?(cur.name||cur.nodeId):"Equaxis PA";
+  rTransport();
   $("topLogo").classList.toggle("eq-mark-thinking",isRun());
   const cwd=curCwd();$("projLabel").textContent=cwd?bn(cwd):"默认目录";
   const tot=fleet.nodes.reduce((s,n)=>s+(n.online?getApps(n).length:0),0);
@@ -726,8 +817,10 @@ function connectWs(){
         const lv=liveA[n.nodeId];if(lv){const ids=new Set((n.pendingApprovals||[]).map(x=>x.id));for(const id of Object.keys(lv))if(ids.has(id)||Date.now()-lv[id]._ts>6e3)delete lv[id];}
         for(const s of n.sessions||[]){const th=ths[n.nodeId+":"+s.sessionId];if(th){th.isRunning=Boolean(s.isRunning);if(!th.isRunning)for(const m of th.messages)if(m.streaming){m.streaming=false;m._kS=false;}}}
       }
-      rAll();const c=curN();if(c?.online&&!synced[c.nodeId]){synced[c.nodeId]=true;syncNode(c.nodeId);}return;
+      rAll();const c=curN();if(c?.online&&!synced[c.nodeId]){synced[c.nodeId]=true;syncNode(c.nodeId);}void maybeStartRtc();return;
     }
+    if(f.type==="rtc_signal"){onRtcSignal(f);return;}
+    if(f.type==="rtc_signal_error"){if(rtc&&f.connGen===rtc.gen)closeRtc(false);return;}
     if(f.type==="dispatch_ack"){onDispatchAck(f);return;}
     if(f.type==="turn_bound"){onTurnBound(f);return;}
     if(f.type==="pair_pending"&&f.request){devState.pendingPairs=[f.request,...(devState.pendingPairs||[]).filter(x=>x.pairId!==f.request.pairId)];rDevices();toast("收到新设备配对请求 · 核对码 "+f.request.verifyCode);return;}
@@ -736,7 +829,7 @@ function connectWs(){
   };
   nextWs.onclose=ev=>{
     if(myGen!==connGen)return;
-    stopKeepalive();conn="closed";rTop();
+    stopKeepalive();closeRtc(false);conn="closed";rTop();
     if(ev&&ev.code===1008){
       tok="";lsS("eq.pa.token","");toast("当前设备授权已失效或被撤销，请重新配对",3500);rAll();return;
     }
@@ -802,7 +895,8 @@ $("btnConnect").onclick=()=>{
   if(v.includes("token=")){const m=v.match(/token=([^&\\s]+)/);if(m)v=decodeURIComponent(m[1]);}
   tok=v;lsS("eq.pa.token",tok);rAll();connectWs();
 };
-$("btnLogout").onclick=()=>{tok="";lsS("eq.pa.token","");stopKeepalive();clearTimeout(reconnTmr);try{ws?.close();}catch(err){/* catch-ok: 注销断开 */void err;}closeAll();rAll();};
+$("btnLogout").onclick=()=>{tok="";lsS("eq.pa.token","");stopKeepalive();closeRtc(true);clearTimeout(reconnTmr);try{ws?.close();}catch(err){/* catch-ok: 注销断开 */void err;}closeAll();rAll();};
+$("btnToggleRtc").onclick=()=>{rtcPref=!rtcPref;lsS("eq.pa.rtc",rtcPref?"on":"off");if(!rtcPref)closeRtc(true);else void maybeStartRtc();rTransport();toast(rtcPref?"已开启 WebRTC 直连加速":"已关闭 WebRTC，始终使用中继");};
 $("btnTheme").onclick=()=>applyTheme(TH_ORDER[(TH_ORDER.indexOf(theme)+1)%TH_ORDER.length]);
 $("btnDrawer").onclick=()=>{setDr(!drOpen);if(drOpen)refreshDevices();};
 $("brandBtn").onclick=()=>{setDr(true);refreshDevices();};
@@ -845,7 +939,7 @@ document.addEventListener("click",async e=>{
   if(b.dataset.nid){
     flushDraft();navGen++;nid=b.dataset.nid;const clickedNode=fleet.nodes.find(x=>x.nodeId===nid);
     manualOfflineNid=clickedNode&&!clickedNode.online?nid:"";
-    aSid="";aFile="";lsS("eq.pa.node",nid);rAll();restoreDraft();if(clickedNode?.online)syncNode(nid);return;
+    aSid="";aFile="";lsS("eq.pa.node",nid);closeRtc(true);rAll();restoreDraft();if(clickedNode?.online){syncNode(nid);void maybeStartRtc();}return;
   }
   if(b.dataset.sid!==undefined){selSess(b.dataset.sid,b.dataset.sfile,b.dataset.scwd);return;}
   if(b.dataset.retryCmd){retryCmd(b.dataset.retryCmd);return;}

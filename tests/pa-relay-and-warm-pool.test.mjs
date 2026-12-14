@@ -1022,7 +1022,11 @@ test("M3 PWA 版本化静态资源与 Service Worker：三主题、#pair= 自动
     "229",
     "/api/pair/claim",
     "/api/devices/revoke",
-    'serviceWorker.register("/sw.js")'
+    "serviceWorker.register(\"/sw.js\")",
+    "RTCPeerConnection",
+    "rtc_signal",
+    "2500",
+    "直连"
   ]) {
     assert.ok(js.includes(needle), `PWA 脚本缺少关键能力片段: ${needle}`);
   }
