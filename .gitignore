@@ -47,3 +47,12 @@ agent-system-questions.md
 relay/node_modules/
 relay/.wrangler/
 relay/bun.lock
+
+# Flutter Android build & local toolchain artifacts
+mobile/build/
+mobile/.dart_tool/
+mobile/.flutter-plugins*
+mobile/android/.gradle/
+mobile/android/local.properties
+*.apk
+*.aab

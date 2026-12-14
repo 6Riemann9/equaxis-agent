@@ -1,0 +1,1712 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart';
+import '../models/pa_protocol.dart';
+import '../storage/local_store.dart';
+import '../theme/equaxis_theme.dart';
+import '../transport/pa_transport.dart';
+
+/// 与 desktop/src/main/pa-fleet/pairing.ts 对齐的默认中继地址
+const String kDefaultPaRelayUrl = 'https://equaxis-pa-relay.woshilibai678.workers.dev';
+
+class PaThreadState {
+  PaThreadState({required this.sessionId});
+  final String sessionId;
+  String sessionFile = '';
+  String cwd = '';
+  bool loadingHistory = false;
+  bool loadedOnce = false;
+  bool hasMore = false;
+  int loadedStart = 0;
+  bool isRunning = false;
+  String modelLabel = '';
+  String streamId = '';
+  int lastSeq = 0;
+  final List<PaChatMessage> messages = [];
+}
+
+class PaDraftTurn {
+  PaDraftTurn({
+    required this.cmdId,
+    required this.nodeId,
+    required this.cwd,
+    required this.userMsg,
+    required this.navGen,
+    this.stage = 'sending',
+    this.error = '',
+  });
+
+  final String cmdId;
+  final String nodeId;
+  final String cwd;
+  final PaChatMessage userMsg;
+  final int navGen;
+  String stage;
+  String error;
+}
+
+class _PendingCommand {
+  _PendingCommand({
+    required this.cmdId,
+    required this.action,
+    required this.nodeId,
+    this.sessionId = '',
+    this.cwd = '',
+    this.userMsg,
+    this.navGen,
+    this.older = false,
+    this.filePath = '',
+    this.checkCmdId = '',
+    this.timer,
+  });
+
+  final String cmdId;
+  final String action;
+  final String nodeId;
+  final String sessionId;
+  final String cwd;
+  final PaChatMessage? userMsg;
+  final int? navGen;
+  final bool older;
+  final String filePath;
+  final String checkCmdId;
+  bool boundShown = false;
+  Timer? timer;
+}
+
+String stageDisplayLabel(String stage) {
+  switch (stage) {
+    case 'received':
+      return '电脑已接收';
+    case 'preparing_runtime':
+      return '正在准备运行时…';
+    case 'queued':
+      return '已加入离线队列';
+    case 'bound':
+      return '已绑定会话';
+    case 'failed':
+      return '发送失败';
+    default:
+      return '正在发送…';
+  }
+}
+
+/// Mobile 核心状态控制器：本地秒开、配对授权、早绑队列、断线补齐、审批与 Diff
+class PaController extends ChangeNotifier {
+  PaController({
+    required this.store,
+    required this.transport,
+    this.commandTimeout = const Duration(seconds: 25),
+  }) {
+    _frameSub = transport.frames.listen(_handleFrame);
+    _statusSub = transport.statusStream.listen(_handleTransportStatus);
+    _restoreFromLocal();
+  }
+
+  final PaLocalStore store;
+  final PaTransportClient transport;
+  final Duration commandTimeout;
+
+  late final StreamSubscription<Map<String, dynamic>> _frameSub;
+  late final StreamSubscription<PaTransportStatus> _statusSub;
+
+  EquaxisThemeMode _themeMode = EquaxisThemeMode.obsidian;
+  String _relayUrl = kDefaultPaRelayUrl;
+  String _token = '';
+  String _deviceId = '';
+  String _activeNodeId = '';
+  String _manualOfflineNodeId = '';
+  String _permissionMode = 'default';
+  String _selectedModelKey = '';
+  String _searchQuery = '';
+  String _noticeText = '';
+  String _authError = '';
+  String _transportBadge = '中继';
+  bool _isSyncing = false;
+  int _seqCounter = 0;
+  int _navGen = 0;
+
+  PaFleetState _fleet = const PaFleetState();
+  final Map<String, String> _projByNode = {};
+  final Map<String, String> _sessionByNode = {};
+  final Map<String, String> _drafts = {};
+  final List<PaOutboxItem> _outbox = [];
+  final List<PaDraftTurn> _draftTurns = [];
+  final Map<String, PaThreadState> _threads = {};
+  final Map<String, List<PaStreamEvent>> _preBindBuffer = {};
+  final Map<String, List<PaSessionSummary>> _sessionsByNode = {};
+  final Map<String, ({List<PaModelDescriptor> models, String defaultKey})> _modelsByNode = {};
+  final Map<String, _PendingCommand> _pendingCmds = {};
+  final Set<String> _syncedNodes = {};
+  final Set<String> _busyApprovalIds = {};
+  final Map<String, int> _resolvedApprovalAt = {};
+  final Map<String, Map<String, PaApprovalItem>> _liveApprovals = {};
+
+  PaDiffOverview _diffOverview = const PaDiffOverview(ok: true, cwd: '', branch: '', files: []);
+  final Map<String, ({bool loading, String patch, bool truncated, String error})> _diffPatches = {};
+  String _selectedDiffPath = '';
+  bool _diffLoading = false;
+
+  ({String pairId, String verifyCode, String relayUrl, String statusText})? _pendingPair;
+  Timer? _pairPollTimer;
+  Timer? _noticeTimer;
+  PaPairingTicket? _issuedTicket;
+  List<PaAuthorizedDevice> _devices = const [];
+  List<PaPendingPairRequest> _pendingPairs = const [];
+  bool _loadingDevices = false;
+  bool _disposed = false;
+
+  // Getters
+  EquaxisThemeMode get themeMode => _themeMode;
+  String get relayUrl => _relayUrl;
+  String get token => _token;
+  String get deviceId => _deviceId;
+  bool get isAuthenticated => _token.isNotEmpty;
+  PaConnectionPhase get connectionPhase => transport.currentStatus.phase;
+  String get transportBadge => _transportBadge;
+  bool get isSyncing => _isSyncing;
+  String get activeNodeId => _activeNodeId;
+  String get permissionMode => _permissionMode;
+  String get selectedModelKey => _selectedModelKey;
+  String get searchQuery => _searchQuery;
+  String get noticeText => _noticeText;
+  String get authError => _authError;
+  PaFleetState get fleet => _fleet;
+  List<PaOutboxItem> get outbox => List.unmodifiable(_outbox);
+  ({String pairId, String verifyCode, String relayUrl, String statusText})? get pendingPair =>
+      _pendingPair;
+  PaPairingTicket? get issuedTicket => _issuedTicket;
+  List<PaAuthorizedDevice> get devices => _devices;
+  List<PaPendingPairRequest> get pendingPairs => _pendingPairs;
+  bool get loadingDevices => _loadingDevices;
+
+  PaDiffOverview get diffOverview => _diffOverview;
+  bool get diffLoading => _diffLoading;
+  String get selectedDiffPath => _selectedDiffPath;
+  Map<String, ({bool loading, String patch, bool truncated, String error})> get diffPatches =>
+      _diffPatches;
+
+  void setTransportBadge(String badge) {
+    if (_transportBadge == badge) return;
+    _transportBadge = badge;
+    _safeNotify();
+  }
+
+  PaNodeInfo? get currentNode {
+    if (_fleet.nodes.isEmpty) return null;
+    for (final n in _fleet.nodes) {
+      if (n.nodeId == _activeNodeId) return n;
+    }
+    return _fleet.nodes.first;
+  }
+
+  String get currentCwd {
+    final saved = _projByNode[_activeNodeId] ?? '';
+    final node = currentNode;
+    if (saved.isNotEmpty) return saved;
+    if (node != null && node.projects.isNotEmpty) return node.projects.first.path;
+    return '';
+  }
+
+  String get activeSessionId => _sessionByNode[_activeNodeId] ?? '';
+
+  PaThreadState? get activeThread {
+    if (_activeNodeId.isEmpty || activeSessionId.isEmpty) return null;
+    return _threads['$_activeNodeId:$activeSessionId'];
+  }
+
+  List<PaDraftTurn> get activeDraftTurns {
+    if (activeSessionId.isNotEmpty) return const [];
+    return _draftTurns.where((t) => t.nodeId == _activeNodeId).toList();
+  }
+
+  List<PaChatMessage> get visibleMessages {
+    final th = activeThread;
+    if (th != null) return th.messages;
+    if (activeSessionId.isEmpty) {
+      final list = <PaChatMessage>[];
+      for (final dt in activeDraftTurns) {
+        list.add(dt.userMsg);
+        if (dt.error.isNotEmpty) {
+          list.add(
+            PaChatMessage(
+              id: 'err_${dt.cmdId}',
+              role: 'system',
+              text: '[派单失败] ${dt.error}',
+              isError: true,
+              retryCmdId: dt.cmdId,
+              timestamp: dt.userMsg.timestamp + 1,
+            ),
+          );
+        } else if (dt.stage != 'sending') {
+          list.add(
+            PaChatMessage(
+              id: 'st_${dt.cmdId}',
+              role: 'system',
+              text: stageDisplayLabel(dt.stage),
+              timestamp: dt.userMsg.timestamp + 1,
+            ),
+          );
+        }
+      }
+      return list;
+    }
+    return const [];
+  }
+
+  bool get isActiveSessionRunning {
+    if (activeThread?.isRunning == true) return true;
+    if (activeDraftTurns.any((t) => t.stage != 'failed')) return true;
+    final sid = activeSessionId;
+    final node = currentNode;
+    if (sid.isNotEmpty && node != null) {
+      return node.sessions.any((s) => s.sessionId == sid && s.isRunning);
+    }
+    return false;
+  }
+
+  List<PaModelDescriptor> get currentModels =>
+      _modelsByNode[_activeNodeId]?.models ?? const [];
+
+  List<PaApprovalItem> approvalsForNode(PaNodeInfo node) {
+    if (!node.online) return const [];
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final byId = <String, PaApprovalItem>{};
+    for (final a in node.pendingApprovals) {
+      final resolvedAt = _resolvedApprovalAt[a.id];
+      if (resolvedAt != null && now - resolvedAt <= 3000) continue;
+      byId[a.id] = a;
+    }
+    final live = _liveApprovals[node.nodeId];
+    if (live != null) {
+      live.forEach((id, item) {
+        byId.putIfAbsent(id, () => item);
+      });
+    }
+    return byId.values.toList();
+  }
+
+  List<PaApprovalItem> get currentApprovals {
+    final out = <PaApprovalItem>[];
+    for (final n in _fleet.nodes) {
+      out.addAll(approvalsForNode(n));
+    }
+    return out;
+  }
+
+  bool isApprovalBusy(String approvalId) => _busyApprovalIds.contains(approvalId);
+
+  List<PaSessionSummary> get mergedSessions {
+    final node = currentNode;
+    if (node == null) return const [];
+    final list = <PaSessionSummary>[];
+    final byId = <String, int>{};
+
+    for (final s in _sessionsByNode[node.nodeId] ?? const <PaSessionSummary>[]) {
+      byId[s.sessionId] = list.length;
+      list.add(s);
+    }
+    for (final snap in node.sessions) {
+      final idx = byId[snap.sessionId];
+      if (idx != null) {
+        list[idx] = list[idx].copyWith(
+          isRunning: snap.isRunning,
+          status: snap.status,
+          pendingApprovalCount: snap.pendingApprovalCount,
+          modelLabel: snap.modelLabel.isNotEmpty ? snap.modelLabel : list[idx].modelLabel,
+          permissionMode:
+              snap.permissionMode.isNotEmpty ? snap.permissionMode : list[idx].permissionMode,
+        );
+      } else {
+        byId[snap.sessionId] = list.length;
+        list.add(
+          PaSessionSummary(
+            sessionId: snap.sessionId,
+            sessionFile: snap.sessionFile,
+            cwd: snap.cwd,
+            title: snap.sessionId,
+            preview: '',
+            updatedAt: snap.startedAt,
+            isRunning: snap.isRunning,
+            status: snap.status,
+            pendingApprovalCount: snap.pendingApprovalCount,
+            modelLabel: snap.modelLabel,
+            permissionMode: snap.permissionMode,
+          ),
+        );
+      }
+    }
+
+    final q = _searchQuery.trim().toLowerCase();
+    final filtered = q.isEmpty
+        ? list
+        : list
+            .where((s) => '${s.title} ${s.preview} ${s.sessionId} ${s.cwd}'.toLowerCase().contains(q))
+            .toList();
+
+    filtered.sort((a, b) {
+      if (a.isRunning != b.isRunning) return a.isRunning ? -1 : 1;
+      return b.updatedAt.compareTo(a.updatedAt);
+    });
+    return filtered;
+  }
+
+  PaOutboxItem? findOutbox(String cmdId) {
+    for (final ob in _outbox) {
+      if (ob.cmdId == cmdId) return ob;
+    }
+    return null;
+  }
+
+  String _draftContextKey() {
+    final sid = activeSessionId.isEmpty ? '__new__' : activeSessionId;
+    return '$_activeNodeId:${currentCwd.toLowerCase()}:$sid';
+  }
+
+  String get currentDraftText => _drafts[_draftContextKey()] ?? '';
+
+  Future<void> saveCurrentDraft(String text) async {
+    final k = _draftContextKey();
+    if (text.trim().isEmpty) {
+      _drafts.remove(k);
+    } else {
+      _drafts[k] = text;
+    }
+    await store.saveDrafts(_drafts);
+  }
+
+  void _restoreFromLocal() {
+    _themeMode = store.themeMode;
+    final savedRelay = store.relayUrl;
+    if (savedRelay.isNotEmpty) _relayUrl = savedRelay;
+    _token = store.token;
+    _deviceId = store.getOrCreateDeviceId();
+    _activeNodeId = store.lastNodeId;
+    _projByNode.addAll(store.projByNode);
+    _sessionByNode.addAll(store.sessionByNode);
+    _drafts.addAll(store.drafts);
+    _outbox.addAll(store.loadOutbox());
+
+    // 恢复最近会话尾部缓存，确保弱网或冷启即时可见
+    final tails = store.loadTailCache();
+    tails.forEach((key, msgs) {
+      final sep = key.indexOf(':');
+      if (sep <= 0) return;
+      final nId = key.substring(0, sep);
+      final sId = key.substring(sep + 1);
+      final th = _ensureThread(nId, sId);
+      th.messages.addAll(msgs);
+    });
+
+    // 恢复未完成的新会话派单气泡（断网重启仍显示状态与重试入口）
+    for (final ob in _outbox) {
+      if (ob.sessionId.isEmpty && ob.prompt.isNotEmpty) {
+        _draftTurns.add(
+          PaDraftTurn(
+            cmdId: ob.cmdId,
+            nodeId: ob.nodeId,
+            cwd: ob.cwd,
+            userMsg: PaChatMessage(
+              id: ob.userMsgId.isNotEmpty ? ob.userMsgId : 'u_${ob.cmdId}',
+              role: 'user',
+              text: ob.prompt,
+              cmdId: ob.cmdId,
+              timestamp: ob.createdAt,
+            ),
+            navGen: _navGen,
+            stage: ob.stage,
+            error: ob.error,
+          ),
+        );
+      }
+    }
+
+    if (_token.isNotEmpty) {
+      _isSyncing = true;
+      unawaited(connect());
+    }
+  }
+
+  Future<void> connect() async {
+    if (_token.isEmpty || _relayUrl.isEmpty) return;
+    _isSyncing = true;
+    _safeNotify();
+    await transport.connect(relayUrl: _relayUrl, token: _token);
+  }
+
+  Future<void> connectManual({required String relayUrl, required String token}) async {
+    final cleanRelay = relayUrl.trim().isEmpty ? _relayUrl : relayUrl.trim();
+    final cleanToken = token.trim();
+    if (cleanToken.isEmpty) {
+      _authError = '请输入有效的 PA Token';
+      _safeNotify();
+      return;
+    }
+    _authError = '';
+    _relayUrl = DefaultPaTransportClient.normalizeRelayBase(cleanRelay);
+    _token = cleanToken;
+    await store.saveRelayUrl(_relayUrl);
+    await store.saveToken(_token);
+    await connect();
+  }
+
+  Future<void> claimPairing({
+    String? relayOverride,
+    String? pairId,
+    String? pairCode,
+    String? deviceName,
+  }) async {
+    final targetRelay = DefaultPaTransportClient.normalizeRelayBase(
+      (relayOverride != null && relayOverride.trim().isNotEmpty) ? relayOverride : _relayUrl,
+    );
+    if (targetRelay.isEmpty) {
+      _authError = '请先填写 Relay 地址';
+      _safeNotify();
+      return;
+    }
+    _authError = '';
+    try {
+      final res = await transport.claimPair(
+        relayUrl: targetRelay,
+        deviceId: _deviceId,
+        deviceName: (deviceName != null && deviceName.trim().isNotEmpty)
+            ? deviceName.trim()
+            : 'Android App',
+        pairId: pairId,
+        pairCode: pairCode,
+      );
+      _relayUrl = targetRelay;
+      await store.saveRelayUrl(_relayUrl);
+      _pendingPair = (
+        pairId: res.pairId,
+        verifyCode: res.verifyCode,
+        relayUrl: targetRelay,
+        statusText: '请在已授权电脑确认本次接入…',
+      );
+      _safeNotify();
+      _startPairPoll(targetRelay, res.pairId);
+    } catch (err) {
+      _pendingPair = null;
+      _authError = err.toString().replaceFirst('Bad state: ', '');
+      _safeNotify();
+    }
+  }
+
+  void _startPairPoll(String targetRelay, String pairId) {
+    _pairPollTimer?.cancel();
+    _pairPollTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) async {
+      if (_disposed || _pendingPair == null || _pendingPair!.pairId != pairId) {
+        _pairPollTimer?.cancel();
+        return;
+      }
+      try {
+        final st = await transport.readPairStatus(
+          relayUrl: targetRelay,
+          pairId: pairId,
+          deviceId: _deviceId,
+        );
+        if (st.status == 'approved' && st.deviceToken != null && st.deviceToken!.isNotEmpty) {
+          _pairPollTimer?.cancel();
+          _pendingPair = null;
+          _token = st.deviceToken!;
+          _authError = '';
+          await store.saveToken(_token);
+          _showNotice('配对成功，正在连接舰队');
+          await connect();
+        } else if (st.status == 'rejected' || st.status == 'expired') {
+          _pairPollTimer?.cancel();
+          _pendingPair = null;
+          _authError = st.status == 'rejected' ? '电脑已拒绝本次配对请求' : '配对码已过期，请重新生成';
+          _safeNotify();
+        }
+      } catch (err) {
+        if (err.toString().contains('pair_not_found')) {
+          _pairPollTimer?.cancel();
+          _pendingPair = null;
+          _authError = '配对票据已失效，请重试';
+          _safeNotify();
+        }
+      }
+    });
+  }
+
+  void cancelPendingPair() {
+    _pairPollTimer?.cancel();
+    _pendingPair = null;
+    _safeNotify();
+  }
+
+  Future<void> logout() async {
+    _pairPollTimer?.cancel();
+    _pendingPair = null;
+    _token = '';
+    _syncedNodes.clear();
+    await store.saveToken('');
+    await transport.disconnect();
+    _safeNotify();
+  }
+
+  Future<void> setThemeMode(EquaxisThemeMode mode) async {
+    _themeMode = mode;
+    await store.saveThemeMode(mode);
+    _safeNotify();
+  }
+
+  void setAppForeground(bool visible) {
+    transport.setForeground(visible);
+    if (visible && isAuthenticated && _activeNodeId.isNotEmpty) {
+      _syncNode(_activeNodeId, forceResume: true);
+    }
+  }
+
+  Future<void> selectNode(String nodeId) async {
+    _navGen += 1;
+    _activeNodeId = nodeId;
+    PaNodeInfo? target;
+    for (final n in _fleet.nodes) {
+      if (n.nodeId == nodeId) target = n;
+    }
+    _manualOfflineNodeId = (target != null && !target.online) ? nodeId : '';
+    await store.saveLastNodeId(nodeId);
+    if (target?.online == true) _syncNode(nodeId, forceResume: true);
+    _safeNotify();
+  }
+
+  Future<void> selectProject(String cwd) async {
+    if (_activeNodeId.isEmpty) return;
+    _navGen += 1;
+    _projByNode[_activeNodeId] = cwd;
+    _sessionByNode.remove(_activeNodeId);
+    await store.saveProjByNode(_projByNode);
+    await store.saveSessionByNode(_sessionByNode);
+    _sendCommand('prewarm', {'cwd': cwd});
+    _syncNode(_activeNodeId);
+    _safeNotify();
+  }
+
+  void startNewSession() {
+    if (_activeNodeId.isEmpty) return;
+    _navGen += 1;
+    _sessionByNode.remove(_activeNodeId);
+    unawaited(store.saveSessionByNode(_sessionByNode));
+    _safeNotify();
+  }
+
+  Future<void> selectSession(PaSessionSummary session) async {
+    if (_activeNodeId.isEmpty) return;
+    _navGen += 1;
+    _sessionByNode[_activeNodeId] = session.sessionId;
+    if (session.cwd.isNotEmpty) {
+      _projByNode[_activeNodeId] = session.cwd;
+      await store.saveProjByNode(_projByNode);
+    }
+    await store.saveSessionByNode(_sessionByNode);
+    final th = _ensureThread(_activeNodeId, session.sessionId);
+    th.sessionFile = session.sessionFile;
+    th.cwd = session.cwd;
+    th.loadingHistory = true;
+    _sendCommand(
+      'get_session_history',
+      {
+        'sessionId': session.sessionId,
+        if (session.sessionFile.isNotEmpty) 'sessionFile': session.sessionFile,
+        'limit': 40,
+      },
+      sessionId: session.sessionId,
+    );
+    _safeNotify();
+  }
+
+  void setSearchQuery(String query) {
+    _searchQuery = query;
+    _safeNotify();
+  }
+
+  void setPermissionMode(String nextMode) {
+    _permissionMode = nextMode;
+    if (activeSessionId.isNotEmpty) {
+      _sendCommand('set_mode', {'sessionId': activeSessionId, 'permissionMode': nextMode});
+    }
+    _safeNotify();
+  }
+
+  void setSelectedModel(String modelKey) {
+    _selectedModelKey = modelKey;
+    if (activeSessionId.isNotEmpty && modelKey.contains('::')) {
+      final idx = modelKey.indexOf('::');
+      _sendCommand('set_model', {
+        'sessionId': activeSessionId,
+        'provider': modelKey.substring(0, idx),
+        'modelId': modelKey.substring(idx + 2),
+      });
+    }
+    _safeNotify();
+  }
+
+  void triggerPrewarm() {
+    if (currentCwd.isEmpty) return;
+    _sendCommand('prewarm', {'cwd': currentCwd});
+  }
+
+  void abortActiveSession() {
+    if (activeSessionId.isEmpty) return;
+    _sendCommand('abort_session', {'sessionId': activeSessionId});
+    _showNotice('已发送中止指令');
+  }
+
+  Future<bool> dispatchPrompt(String rawPrompt) async {
+    final text = rawPrompt.trim();
+    if (text.isEmpty || _activeNodeId.isEmpty) return false;
+
+    final nodeId = _activeNodeId;
+    final cwd = currentCwd;
+    final prevSid = activeSessionId;
+    final thExisting = prevSid.isNotEmpty ? _threads['$nodeId:$prevSid'] : null;
+    final sFile = thExisting?.sessionFile ?? '';
+    final streamingBehavior = isActiveSessionRunning ? 'steer' : '';
+    final cmdId = _nextCmdId();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final uMsg = PaChatMessage(
+      id: 'u_$cmdId',
+      role: 'user',
+      text: text,
+      timestamp: now,
+      cmdId: cmdId,
+    );
+
+    final outboxItem = PaOutboxItem(
+      cmdId: cmdId,
+      nodeId: nodeId,
+      cwd: cwd,
+      sessionId: prevSid,
+      sessionFile: sFile,
+      prompt: text,
+      permissionMode: _permissionMode,
+      modelKey: _selectedModelKey,
+      streamingBehavior: streamingBehavior,
+      userMsgId: uMsg.id,
+      stage: 'sending',
+      createdAt: now,
+    );
+
+    _outbox.add(outboxItem);
+    final persisted = await store.saveOutbox(_outbox);
+    if (!persisted && transport.currentStatus.phase != PaConnectionPhase.open) {
+      _outbox.removeLast();
+      _showNotice('待发记录保存失败且当前离线，已保留编辑框文字');
+      return false;
+    }
+
+    _drafts.remove(_draftContextKey());
+    await store.saveDrafts(_drafts);
+
+    final myNavGen = _navGen;
+    if (prevSid.isNotEmpty) {
+      _ensureThread(nodeId, prevSid).messages.add(uMsg);
+      _persistTailCache();
+    } else {
+      _draftTurns.add(
+        PaDraftTurn(
+          cmdId: cmdId,
+          nodeId: nodeId,
+          cwd: cwd,
+          userMsg: uMsg,
+          navGen: myNavGen,
+        ),
+      );
+    }
+    _safeNotify();
+
+    final sent = _sendRawCommand(
+      cmdId: cmdId,
+      action: 'dispatch_task',
+      nodeId: nodeId,
+      payload: outboxItem.toPayload(),
+      sessionId: prevSid,
+      cwd: cwd,
+      userMsg: uMsg,
+      navGen: myNavGen,
+    );
+    if (sent.isEmpty) {
+      _onDispatchError(nodeId, cmdId, prevSid, 'WebSocket 未连接，请稍后重试');
+    }
+    return true;
+  }
+
+  void retryOutboxCommand(String cmdId) {
+    final ob = findOutbox(cmdId);
+    if (ob == null) return;
+    ob.stage = 'sending';
+    ob.error = '';
+    unawaited(store.saveOutbox(_outbox));
+
+    PaDraftTurn? matchedDraft;
+    for (final dt in _draftTurns) {
+      if (dt.cmdId == cmdId) {
+        matchedDraft = dt;
+        dt.stage = 'sending';
+        dt.error = '';
+      }
+    }
+    if (matchedDraft == null && ob.sessionId.isNotEmpty) {
+      _ensureThread(ob.nodeId, ob.sessionId)
+          .messages
+          .removeWhere((m) => m.retryCmdId == cmdId);
+    }
+    _safeNotify();
+
+    final uMsg = matchedDraft?.userMsg ??
+        PaChatMessage(
+          id: ob.userMsgId,
+          role: 'user',
+          text: ob.prompt,
+          timestamp: ob.createdAt,
+          cmdId: ob.cmdId,
+        );
+    final sent = _sendRawCommand(
+      cmdId: cmdId,
+      action: 'dispatch_task',
+      nodeId: ob.nodeId,
+      payload: ob.toPayload(),
+      sessionId: ob.sessionId,
+      cwd: ob.cwd,
+      userMsg: uMsg,
+      navGen: _navGen,
+    );
+    if (sent.isEmpty) {
+      _onDispatchError(ob.nodeId, cmdId, ob.sessionId, 'WebSocket 未连接，请稍后重试');
+    }
+  }
+
+  void checkDispatchStatus(String cmdId) {
+    _sendCommand('dispatch_status', {'cmdId': cmdId}, checkCmdId: cmdId);
+  }
+
+  void resolveApproval({
+    required String nodeId,
+    required String sessionId,
+    required String approvalId,
+    required String decision,
+    String? responseValue,
+  }) {
+    _busyApprovalIds.add(approvalId);
+    _safeNotify();
+    transport.sendFrame({
+      'type': 'approve_action',
+      'nodeId': nodeId,
+      'sessionId': sessionId,
+      'approvalId': approvalId,
+      'decision': decision,
+      'responseValue': ?responseValue,
+    });
+  }
+
+  void flushOfflineItem(String id) {
+    transport.sendFrame({'type': 'flush_offline_item', 'id': id});
+  }
+
+  void dropOfflineItem(String id) {
+    transport.sendFrame({'type': 'drop_offline_item', 'id': id});
+  }
+
+  void loadDiff() {
+    if (_activeNodeId.isEmpty) return;
+    _diffLoading = true;
+    _selectedDiffPath = '';
+    _diffPatches.clear();
+    _safeNotify();
+    _sendCommand('get_diff', {if (currentCwd.isNotEmpty) 'cwd': currentCwd});
+  }
+
+  void loadDiffFile(String filePath) {
+    _selectedDiffPath = filePath;
+    if (_diffPatches.containsKey(filePath)) {
+      _safeNotify();
+      return;
+    }
+    _diffPatches[filePath] = (loading: true, patch: '', truncated: false, error: '');
+    _safeNotify();
+    _sendCommand(
+      'get_diff_file',
+      {if (currentCwd.isNotEmpty) 'cwd': currentCwd, 'filePath': filePath},
+      filePath: filePath,
+    );
+  }
+
+  Future<void> refreshDevices() async {
+    if (_token.isEmpty || _relayUrl.isEmpty) return;
+    _loadingDevices = true;
+    _safeNotify();
+    try {
+      final res = await transport.listDevices(relayUrl: _relayUrl, token: _token);
+      _devices = res.devices;
+      _pendingPairs = res.pendingPairs;
+    } catch (err) {
+      _showNotice('刷新设备失败: $err');
+    } finally {
+      _loadingDevices = false;
+      _safeNotify();
+    }
+  }
+
+  Future<void> generatePairCodeForOtherDevice() async {
+    if (_token.isEmpty || _relayUrl.isEmpty) return;
+    try {
+      _issuedTicket = await transport.createPairTicket(
+        relayUrl: _relayUrl,
+        token: _token,
+        deviceId: _deviceId,
+      );
+      _showNotice('已生成 6 位配对码: ${_issuedTicket!.pairCode}');
+      _safeNotify();
+    } catch (err) {
+      _showNotice('生成配对码失败: $err');
+    }
+  }
+
+  Future<void> approvePendingPair(String pairId) async {
+    try {
+      await transport.approvePair(relayUrl: _relayUrl, token: _token, pairId: pairId);
+      _showNotice('已批准设备接入');
+      await refreshDevices();
+    } catch (err) {
+      _showNotice('批准失败: $err');
+    }
+  }
+
+  Future<void> rejectPendingPair(String pairId) async {
+    try {
+      await transport.rejectPair(relayUrl: _relayUrl, token: _token, pairId: pairId);
+      await refreshDevices();
+    } catch (err) {
+      _showNotice('拒绝失败: $err');
+    }
+  }
+
+  Future<void> revokeAuthorizedDevice(String deviceId) async {
+    try {
+      await transport.revokeDevice(relayUrl: _relayUrl, token: _token, deviceId: deviceId);
+      _showNotice('已吊销设备授权');
+      await refreshDevices();
+    } catch (err) {
+      _showNotice('撤销失败: $err');
+    }
+  }
+
+  // --- Internal Command & Frame Handling ---
+
+  String _nextCmdId() {
+    _seqCounter += 1;
+    return 'mc_${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}_$_seqCounter';
+  }
+
+  String _sendCommand(
+    String action,
+    Map<String, dynamic> payload, {
+    String sessionId = '',
+    bool older = false,
+    String filePath = '',
+    String checkCmdId = '',
+  }) {
+    return _sendRawCommand(
+      cmdId: _nextCmdId(),
+      action: action,
+      nodeId: _activeNodeId,
+      payload: payload,
+      sessionId: sessionId,
+      older: older,
+      filePath: filePath,
+      checkCmdId: checkCmdId,
+    );
+  }
+
+  String _sendRawCommand({
+    required String cmdId,
+    required String action,
+    required String nodeId,
+    required Map<String, dynamic> payload,
+    String sessionId = '',
+    String cwd = '',
+    PaChatMessage? userMsg,
+    int? navGen,
+    bool older = false,
+    String filePath = '',
+    String checkCmdId = '',
+  }) {
+    if (nodeId.isEmpty || transport.currentStatus.phase != PaConnectionPhase.open) {
+      return '';
+    }
+    Timer? tmr;
+    if (action == 'dispatch_task' || action == 'send_prompt') {
+      tmr = Timer(commandTimeout, () {
+        final p = _pendingCmds.remove(cmdId);
+        if (p != null) {
+          _onDispatchError(nodeId, cmdId, p.sessionId, '等待回执超时，可核对或重试');
+        }
+      });
+    }
+    _pendingCmds[cmdId] = _PendingCommand(
+      cmdId: cmdId,
+      action: action,
+      nodeId: nodeId,
+      sessionId: sessionId,
+      cwd: cwd,
+      userMsg: userMsg,
+      navGen: navGen,
+      older: older,
+      filePath: filePath,
+      checkCmdId: checkCmdId,
+      timer: tmr,
+    );
+    final ok = transport.sendFrame({
+      'type': 'client_cmd',
+      'cmdId': cmdId,
+      'nodeId': nodeId,
+      'action': action,
+      'payload': payload,
+    });
+    if (!ok) {
+      _pendingCmds.remove(cmdId)?.timer?.cancel();
+      return '';
+    }
+    return cmdId;
+  }
+
+  void _handleTransportStatus(PaTransportStatus st) {
+    if (st.revoked) {
+      _pairPollTimer?.cancel();
+      _token = '';
+      _syncedNodes.clear();
+      _authError = st.error ?? '设备授权已失效，请重新配对';
+      unawaited(store.saveToken(''));
+    } else if (st.phase == PaConnectionPhase.open) {
+      _syncedNodes.clear();
+      if (_activeNodeId.isNotEmpty) {
+        final node = currentNode;
+        if (node?.online == true) {
+          _syncNode(_activeNodeId, forceResume: true);
+        }
+      }
+      for (final ob in _outbox) {
+        if (ob.stage == 'sending' && ob.nodeId == _activeNodeId) {
+          _sendCommand('dispatch_status', {'cmdId': ob.cmdId}, checkCmdId: ob.cmdId);
+        }
+      }
+    }
+    _safeNotify();
+  }
+
+  void _syncNode(String nodeId, {bool forceResume = false}) {
+    if (nodeId.isEmpty || transport.currentStatus.phase != PaConnectionPhase.open) return;
+    _syncedNodes.add(nodeId);
+    final cwd = nodeId == _activeNodeId ? currentCwd : (_projByNode[nodeId] ?? '');
+    _sendRawCommand(
+      cmdId: _nextCmdId(),
+      action: 'list_sessions',
+      nodeId: nodeId,
+      payload: {if (cwd.isNotEmpty) 'cwd': cwd, 'limit': 30},
+    );
+    _sendRawCommand(
+      cmdId: _nextCmdId(),
+      action: 'get_models',
+      nodeId: nodeId,
+      payload: {if (cwd.isNotEmpty) 'cwd': cwd},
+    );
+    if (forceResume && nodeId == _activeNodeId && activeSessionId.isNotEmpty) {
+      final th = activeThread;
+      if (th != null && th.streamId.isNotEmpty && th.lastSeq > 0) {
+        _sendRawCommand(
+          cmdId: _nextCmdId(),
+          action: 'resume_session',
+          nodeId: nodeId,
+          sessionId: th.sessionId,
+          payload: {'sessionId': th.sessionId, 'streamId': th.streamId, 'lastSeq': th.lastSeq},
+        );
+      }
+    }
+  }
+
+  void _handleFrame(Map<String, dynamic> frame) {
+    final type = frame['type']?.toString() ?? '';
+    if (type == 'fleet_state') {
+      _isSyncing = false;
+      _fleet = PaFleetState.fromJson(frame);
+      _pickActiveNode();
+      for (final n in _fleet.nodes) {
+        final live = _liveApprovals[n.nodeId];
+        if (live != null) {
+          final snapIds = n.pendingApprovals.map((a) => a.id).toSet();
+          live.removeWhere((id, _) => snapIds.contains(id));
+        }
+        for (final snap in n.sessions) {
+          final th = _threads['${n.nodeId}:${snap.sessionId}'];
+          if (th != null) {
+            th.isRunning = snap.isRunning;
+            if (!th.isRunning) {
+              for (final m in th.messages) {
+                m.streaming = false;
+                for (final t in m.tools) {
+                  if (t.status == 'running') t.status = 'done';
+                }
+              }
+            }
+          }
+        }
+      }
+      final node = currentNode;
+      if (node != null && node.online && !_syncedNodes.contains(node.nodeId)) {
+        _syncNode(node.nodeId, forceResume: true);
+      }
+      _safeNotify();
+      return;
+    }
+
+    if (type == 'dispatch_ack') {
+      _onDispatchAck(frame);
+      return;
+    }
+
+    if (type == 'turn_bound') {
+      _onTurnBound(frame);
+      return;
+    }
+
+    if (type == 'pair_pending' && frame['request'] is Map) {
+      final req = PaPendingPairRequest.fromJson(
+        (frame['request'] as Map).map((k, v) => MapEntry(k.toString(), v)),
+      );
+      _pendingPairs = [req, ..._pendingPairs.where((p) => p.pairId != req.pairId)];
+      _showNotice('收到新设备配对请求 · 核对码 ${req.verifyCode}');
+      _safeNotify();
+      return;
+    }
+
+    if (type == 'node_events') {
+      final nodeId = frame['nodeId']?.toString() ?? '';
+      final events = frame['events'] is List ? frame['events'] as List : const [];
+      for (final item in events) {
+        if (item is Map) {
+          onNodeEvent(nodeId, PaStreamEvent.fromJson(item.map((k, v) => MapEntry(k.toString(), v))));
+        }
+      }
+      _safeNotify();
+      return;
+    }
+
+    if (type == 'cmd_result') {
+      _onCmdResult(frame);
+    }
+  }
+
+  void _pickActiveNode() {
+    if (_fleet.nodes.isEmpty) return;
+    PaNodeInfo? current;
+    for (final n in _fleet.nodes) {
+      if (n.nodeId == _activeNodeId) {
+        current = n;
+        break;
+      }
+    }
+    if (current == null) {
+      final firstOn = _fleet.nodes.where((n) => n.online).toList();
+      final chosen = firstOn.isNotEmpty ? firstOn.first : _fleet.nodes.first;
+      _activeNodeId = chosen.nodeId;
+      unawaited(store.saveLastNodeId(_activeNodeId));
+      return;
+    }
+    if (!current.online && current.nodeId != _manualOfflineNodeId) {
+      final onlineNodes = _fleet.nodes.where((n) => n.online).toList();
+      if (onlineNodes.isNotEmpty) {
+        onlineNodes.sort((a, b) => b.runningCount.compareTo(a.runningCount));
+        final best = onlineNodes.first;
+        _activeNodeId = best.nodeId;
+        _navGen += 1;
+        unawaited(store.saveLastNodeId(_activeNodeId));
+        _showNotice('上次节点已离线，已自动切至在线节点 ${best.name}');
+      }
+    }
+  }
+
+  void _onDispatchAck(Map<String, dynamic> frame) {
+    final cmdId = frame['cmdId']?.toString() ?? '';
+    final stage = frame['stage']?.toString() ?? 'received';
+    if (cmdId.isEmpty) return;
+    _pendingCmds[cmdId]?.timer?.cancel();
+    final ob = findOutbox(cmdId);
+    if (ob != null) {
+      ob.stage = stage;
+      ob.error = '';
+      unawaited(store.saveOutbox(_outbox));
+    }
+    for (final dt in _draftTurns) {
+      if (dt.cmdId == cmdId && dt.stage != 'bound') {
+        dt.stage = stage;
+        dt.error = '';
+      }
+    }
+    _safeNotify();
+  }
+
+  void _onTurnBound(Map<String, dynamic> frame) {
+    final cmdId = frame['cmdId']?.toString() ?? '';
+    final sid = frame['sessionId']?.toString() ?? '';
+    final nodeId = frame['nodeId']?.toString() ?? _activeNodeId;
+    final turnId = frame['turnId']?.toString() ?? '';
+    if (sid.isEmpty || nodeId.isEmpty) return;
+
+    _pendingCmds[cmdId]?.timer?.cancel();
+    final ob = findOutbox(cmdId);
+    if (ob != null) {
+      ob.sessionId = sid;
+      ob.turnId = turnId;
+      ob.stage = 'bound';
+      ob.error = '';
+      unawaited(store.saveOutbox(_outbox));
+    }
+
+    PaDraftTurn? dt;
+    final dtIdx = _draftTurns.indexWhere((t) => t.cmdId == cmdId);
+    if (dtIdx >= 0) {
+      dt = _draftTurns.removeAt(dtIdx);
+    }
+
+    final th = _ensureThread(nodeId, sid);
+    final sFile = frame['sessionFile']?.toString() ?? '';
+    final cwd = frame['cwd']?.toString() ?? '';
+    if (sFile.isNotEmpty) th.sessionFile = sFile;
+    if (cwd.isNotEmpty) th.cwd = cwd;
+
+    final uMsg = dt?.userMsg ?? _pendingCmds[cmdId]?.userMsg;
+    if (uMsg != null && !th.messages.any((m) => m.id == uMsg.id)) {
+      final insertIdx =
+          th.messages.indexWhere((m) => m.role == 'assistant' && m.timestamp >= uMsg.timestamp - 2000);
+      if (insertIdx >= 0) {
+        th.messages.insert(insertIdx, uMsg);
+      } else {
+        th.messages.add(uMsg);
+      }
+      _persistTailCache();
+    }
+
+    if (turnId.isNotEmpty) {
+      final buffered = _preBindBuffer.remove(turnId);
+      if (buffered != null) {
+        for (final ev in buffered) {
+          onNodeEvent(
+            nodeId,
+            PaStreamEvent.fromJson({...ev.raw, 'sessionId': sid}),
+          );
+        }
+      }
+    }
+
+    final stayOnDraft = dt != null ? dt.navGen == _navGen : (activeSessionId.isEmpty && ob != null);
+    if (stayOnDraft && nodeId == _activeNodeId) {
+      _sessionByNode[nodeId] = sid;
+      unawaited(store.saveSessionByNode(_sessionByNode));
+    }
+    if (cmdId.isNotEmpty && _pendingCmds.containsKey(cmdId)) {
+      _pendingCmds[cmdId]!.boundShown = true;
+    }
+    _safeNotify();
+  }
+
+  void _onDispatchError(String nodeId, String cmdId, String prevSid, String error) {
+    final ob = findOutbox(cmdId);
+    if (ob != null) {
+      ob.stage = 'failed';
+      ob.error = error;
+      unawaited(store.saveOutbox(_outbox));
+    }
+    PaDraftTurn? draft;
+    for (final dt in _draftTurns) {
+      if (dt.cmdId == cmdId) {
+        draft = dt;
+        dt.stage = 'failed';
+        dt.error = error;
+      }
+    }
+    if (draft == null && prevSid.isNotEmpty) {
+      final th = _ensureThread(nodeId, prevSid);
+      if (!th.messages.any((m) => m.retryCmdId == cmdId)) {
+        th.messages.add(
+          PaChatMessage(
+            id: 'err_$cmdId',
+            role: 'system',
+            text: '[派单失败] $error',
+            isError: true,
+            retryCmdId: cmdId,
+            timestamp: DateTime.now().millisecondsSinceEpoch,
+          ),
+        );
+      }
+    }
+    _showNotice('派单失败: $error');
+    _safeNotify();
+  }
+
+  void _onCmdResult(Map<String, dynamic> frame) {
+    final cmdId = frame['cmdId']?.toString() ?? '';
+    final req = cmdId.isNotEmpty ? _pendingCmds.remove(cmdId) : null;
+    req?.timer?.cancel();
+
+    final ok = frame['ok'] == true;
+    final action = frame['action']?.toString() ?? req?.action ?? '';
+    final nodeId = frame['nodeId']?.toString() ?? req?.nodeId ?? _activeNodeId;
+    final data = frame['data'] is Map
+        ? (frame['data'] as Map).map((k, v) => MapEntry(k.toString(), v))
+        : <String, dynamic>{};
+
+    if (action == 'list_sessions') {
+      if (ok && data['sessions'] is List) {
+        _sessionsByNode[nodeId] = (data['sessions'] as List)
+            .whereType<Map>()
+            .map((e) => PaSessionSummary.fromJson(e.map((k, v) => MapEntry(k.toString(), v))))
+            .toList();
+      }
+      _safeNotify();
+      return;
+    }
+
+    if (action == 'get_models') {
+      if (ok && data['models'] is List) {
+        final list = (data['models'] as List)
+            .whereType<Map>()
+            .map((e) => PaModelDescriptor.fromJson(e.map((k, v) => MapEntry(k.toString(), v))))
+            .toList();
+        final dp = data['defaultProvider']?.toString() ?? '';
+        final dm = data['defaultModel']?.toString() ?? '';
+        _modelsByNode[nodeId] = (
+          models: list,
+          defaultKey: dp.isNotEmpty && dm.isNotEmpty ? '$dp::$dm' : '',
+        );
+        if (_selectedModelKey.isEmpty && dp.isNotEmpty && dm.isNotEmpty) {
+          _selectedModelKey = '$dp::$dm';
+        }
+      }
+      _safeNotify();
+      return;
+    }
+
+    if (action == 'resume_session') {
+      final sid = data['sessionId']?.toString() ?? req?.sessionId ?? activeSessionId;
+      if (sid.isEmpty) return;
+      if (!ok || data['snapshotRequired'] == true) {
+        final th = _ensureThread(nodeId, sid);
+        _sendRawCommand(
+          cmdId: _nextCmdId(),
+          action: 'get_session_history',
+          nodeId: nodeId,
+          sessionId: sid,
+          payload: {
+            'sessionId': sid,
+            if (th.sessionFile.isNotEmpty) 'sessionFile': th.sessionFile,
+            'limit': 40,
+          },
+        );
+        return;
+      }
+      final events = data['events'] is List ? data['events'] as List : const [];
+      for (final item in events) {
+        if (item is Map) {
+          onNodeEvent(
+            nodeId,
+            PaStreamEvent.fromJson({
+              ...item.map((k, v) => MapEntry(k.toString(), v)),
+              'sessionId': sid,
+            }),
+          );
+        }
+      }
+      _safeNotify();
+      return;
+    }
+
+    if (action == 'dispatch_status') {
+      final checkId = data['cmdId']?.toString() ?? req?.checkCmdId ?? '';
+      if (checkId.isEmpty) return;
+      final st = data['status']?.toString() ?? 'unknown';
+      if (st == 'completed') {
+        _outbox.removeWhere((x) => x.cmdId == checkId);
+        unawaited(store.saveOutbox(_outbox));
+        _draftTurns.removeWhere((t) => t.cmdId == checkId);
+        _showNotice('核对结果：任务已完成');
+      } else if (st == 'failed') {
+        _onDispatchError(
+          nodeId,
+          checkId,
+          req?.sessionId ?? '',
+          data['error']?.toString() ?? '对端执行失败',
+        );
+      } else if (st == 'running' || st == 'preparing_runtime' || st == 'received') {
+        final ob = findOutbox(checkId);
+        if (ob != null) {
+          ob.stage = st;
+          unawaited(store.saveOutbox(_outbox));
+        }
+        _showNotice('核对结果：${stageDisplayLabel(st)}');
+      } else {
+        _showNotice('核对结果：未找到记录，可点击重试');
+      }
+      _safeNotify();
+      return;
+    }
+
+    if (action == 'get_session_history') {
+      final sid = data['sessionId']?.toString() ?? req?.sessionId ?? activeSessionId;
+      if (sid.isEmpty) return;
+      final th = _ensureThread(nodeId, sid);
+      th.loadingHistory = false;
+      th.loadedOnce = true;
+      if (!ok) {
+        _showNotice(frame['error']?.toString() ?? '历史加载失败');
+        _safeNotify();
+        return;
+      }
+      if (data['sessionFile'] != null) th.sessionFile = data['sessionFile'].toString();
+      if (data['cwd'] != null) th.cwd = data['cwd'].toString();
+      if (data['permissionMode'] != null && sid == activeSessionId) {
+        _permissionMode = data['permissionMode'].toString();
+      }
+      final inc = (data['messages'] is List ? data['messages'] as List : const [])
+          .whereType<Map>()
+          .map((e) => PaChatMessage.fromJson(e.map((k, v) => MapEntry(k.toString(), v))))
+          .toList();
+      final total = int.tryParse((data['total'] ?? data['totalMessages'] ?? inc.length).toString()) ?? inc.length;
+      if (req?.older == true) {
+        final existingIds = th.messages.map((m) => m.id).toSet();
+        th.messages.insertAll(0, inc.where((m) => !existingIds.contains(m.id)));
+        th.loadedStart = (th.loadedStart - inc.length).clamp(0, total);
+      } else {
+        final incIds = inc.map((m) => m.id).toSet();
+        final tail = th.isRunning
+            ? th.messages.where((m) => m.streaming && !incIds.contains(m.id)).toList()
+            : <PaChatMessage>[];
+        th.messages
+          ..clear()
+          ..addAll(inc)
+          ..addAll(tail);
+        th.loadedStart = (total - inc.length).clamp(0, total);
+      }
+      th.hasMore = data['hasMore'] == true || data['hasMoreBefore'] == true || th.loadedStart > 0;
+      _persistTailCache();
+      _safeNotify();
+      return;
+    }
+
+    if (action == 'dispatch_task' || action == 'send_prompt') {
+      if (ok && frame['queuedOffline'] == true) {
+        final ob = findOutbox(cmdId);
+        if (ob != null) {
+          ob.stage = 'queued';
+          unawaited(store.saveOutbox(_outbox));
+        }
+        for (final dt in _draftTurns) {
+          if (dt.cmdId == cmdId) dt.stage = 'queued';
+        }
+        _showNotice('节点离线，已加入中继离线队列');
+        _safeNotify();
+        return;
+      }
+      final sid = data['sessionId']?.toString() ?? '';
+      if (ok && sid.isNotEmpty) {
+        _draftTurns.removeWhere((t) => t.cmdId == cmdId);
+        _outbox.removeWhere((x) => x.cmdId == cmdId);
+        unawaited(store.saveOutbox(_outbox));
+
+        final th = _ensureThread(nodeId, sid);
+        final sf = data['sessionFile']?.toString() ?? '';
+        final cwd = data['cwd']?.toString() ?? '';
+        if (sf.isNotEmpty) th.sessionFile = sf;
+        if (cwd.isNotEmpty) th.cwd = cwd;
+
+        final uMsg = req?.userMsg;
+        if (uMsg != null && !th.messages.any((m) => m.id == uMsg.id)) {
+          final insertIdx = th.messages.indexWhere(
+            (m) => m.role == 'assistant' && m.timestamp >= uMsg.timestamp - 2000,
+          );
+          if (insertIdx >= 0) {
+            th.messages.insert(insertIdx, uMsg);
+          } else {
+            th.messages.add(uMsg);
+          }
+        }
+        final sameView = req?.navGen == null || req!.navGen == _navGen;
+        if (nodeId == _activeNodeId && sameView && (activeSessionId.isEmpty || activeSessionId == sid)) {
+          _sessionByNode[nodeId] = sid;
+          unawaited(store.saveSessionByNode(_sessionByNode));
+          _syncNode(nodeId);
+        }
+        if (req?.boundShown != true) {
+          _showNotice(
+            data['reused'] == true
+                ? '⚡ 同会话续聊'
+                : data['warmHit'] == true
+                    ? '⚡ 热池命中'
+                    : '已派发',
+          );
+        }
+        _persistTailCache();
+        _safeNotify();
+        return;
+      }
+      if (!ok) {
+        _onDispatchError(
+          nodeId,
+          cmdId,
+          req?.sessionId ?? '',
+          frame['error']?.toString() ?? '未知错误',
+        );
+      }
+      return;
+    }
+
+    if (action == 'get_diff') {
+      _diffLoading = false;
+      if (!ok) {
+        _diffOverview = PaDiffOverview(
+          ok: false,
+          cwd: currentCwd,
+          branch: '',
+          files: const [],
+          error: frame['error']?.toString() ?? '获取 Diff 失败',
+        );
+        _safeNotify();
+        return;
+      }
+      _diffOverview = PaDiffOverview.fromJson(data);
+      if (_diffOverview.files.isNotEmpty) {
+        loadDiffFile(_diffOverview.files.first.path);
+      }
+      _safeNotify();
+      return;
+    }
+
+    if (action == 'get_diff_file') {
+      final fp = data['filePath']?.toString() ?? req?.filePath ?? '';
+      if (fp.isEmpty) return;
+      _diffPatches[fp] = ok
+          ? (
+              loading: false,
+              patch: data['patch']?.toString() ?? '',
+              truncated: data['truncated'] == true,
+              error: '',
+            )
+          : (
+              loading: false,
+              patch: '',
+              truncated: false,
+              error: frame['error']?.toString() ?? '读取补丁失败',
+            );
+      _safeNotify();
+    }
+  }
+
+  /// 直接公开给单测与内部事件循环使用
+  void onNodeEvent(String nodeId, PaStreamEvent ev) {
+    if (ev.sessionId.isEmpty && ev.turnId.isNotEmpty) {
+      final list = _preBindBuffer.putIfAbsent(ev.turnId, () => []);
+      if (list.length < 200) list.add(ev);
+      return;
+    }
+    final sid = ev.sessionId.isNotEmpty ? ev.sessionId : '__node__';
+    final th = _ensureThread(nodeId, sid);
+
+    if (ev.streamId.isNotEmpty && ev.seq != null) {
+      if (th.streamId == ev.streamId && ev.seq! <= th.lastSeq) return;
+      th.streamId = ev.streamId;
+      if (ev.seq! > th.lastSeq) th.lastSeq = ev.seq!;
+    }
+
+    PaChatMessage getAssistant(String messageId, [String label = '']) {
+      if (messageId.isNotEmpty) {
+        for (final m in th.messages) {
+          if (m.id == messageId) {
+            if (label.isNotEmpty) m.modelLabel = label;
+            return m;
+          }
+        }
+      }
+      if (th.messages.isNotEmpty &&
+          th.messages.last.role == 'assistant' &&
+          th.messages.last.streaming) {
+        if (label.isNotEmpty) th.messages.last.modelLabel = label;
+        return th.messages.last;
+      }
+      final created = PaChatMessage(
+        id: messageId.isNotEmpty ? messageId : 'a_${DateTime.now().microsecondsSinceEpoch}',
+        role: 'assistant',
+        text: '',
+        timestamp: DateTime.now().millisecondsSinceEpoch,
+        streaming: true,
+        modelLabel: label.isNotEmpty ? label : th.modelLabel,
+      );
+      th.messages.add(created);
+      return created;
+    }
+
+    switch (ev.type) {
+      case 'status':
+        th.isRunning = ev.raw['isRunning'] == true;
+        if (!th.isRunning) {
+          for (final m in th.messages) {
+            m.streaming = false;
+            for (final t in m.tools) {
+              if (t.status == 'running') t.status = 'done';
+            }
+          }
+        }
+        return;
+      case 'message_start':
+        getAssistant(ev.messageId, ev.raw['modelLabel']?.toString() ?? '');
+        return;
+      case 'thinking_delta':
+      case 'thinking':
+        final d = ev.raw['delta']?.toString() ?? ev.raw['thinking']?.toString() ?? '';
+        if (d.isEmpty) return;
+        getAssistant(ev.messageId).thinking += d;
+        return;
+      case 'text_delta':
+        if (ev.delta.isEmpty) return;
+        getAssistant(ev.messageId).text += ev.delta;
+        return;
+      case 'tool_start':
+      case 'tool_execution_start':
+        final m = getAssistant(ev.messageId);
+        final tid = ev.raw['toolCallId']?.toString() ??
+            ev.raw['toolId']?.toString() ??
+            't_${DateTime.now().microsecondsSinceEpoch}';
+        final tName = ev.raw['toolName']?.toString() ?? ev.raw['name']?.toString() ?? 'tool';
+        final args = ev.raw['argsSummary']?.toString() ?? '';
+        final existingIdx = m.tools.indexWhere((t) => t.id == tid);
+        final nextTool = PaToolExecution(id: tid, name: tName, argsSummary: args, status: 'running');
+        if (existingIdx >= 0) {
+          m.tools[existingIdx] = nextTool;
+        } else {
+          m.tools.add(nextTool);
+        }
+        return;
+      case 'tool_update':
+      case 'tool_execution_update':
+        final tid = ev.raw['toolId']?.toString() ?? ev.raw['toolCallId']?.toString() ?? '';
+        for (var i = th.messages.length - 1; i >= 0; i--) {
+          for (final t in th.messages[i].tools) {
+            if (t.id == tid) {
+              t.output = ev.raw['output']?.toString() ?? t.output;
+              return;
+            }
+          }
+        }
+        return;
+      case 'tool_end':
+      case 'tool_execution_end':
+        final tid = ev.raw['toolId']?.toString() ?? ev.raw['toolCallId']?.toString() ?? '';
+        final st = ev.raw['status']?.toString() ??
+            (ev.raw['aborted'] == true
+                ? 'aborted'
+                : ev.raw['isError'] == true
+                    ? 'error'
+                    : 'done');
+        final out = ev.raw['output']?.toString();
+        for (var i = th.messages.length - 1; i >= 0; i--) {
+          for (final t in th.messages[i].tools) {
+            if (t.id == tid) {
+              t.status = st;
+              if (out != null) t.output = out;
+              return;
+            }
+          }
+        }
+        return;
+      case 'message_end':
+        for (final m in th.messages.reversed) {
+          if (m.id == ev.messageId || (m.role == 'assistant' && m.streaming)) {
+            m.streaming = false;
+            if (ev.raw['aborted'] == true) m.aborted = true;
+            if (ev.raw['planPending'] == true) m.planPending = true;
+            break;
+          }
+        }
+        _persistTailCache();
+        return;
+      case 'agent_end':
+        for (final m in th.messages) {
+          m.streaming = false;
+        }
+        _persistTailCache();
+        return;
+      case 'approval_requested':
+        final rawApp = ev.raw['approval'];
+        if (rawApp is Map) {
+          final item = PaApprovalItem.fromJson(
+            rawApp.map((k, v) => MapEntry(k.toString(), v)),
+          );
+          _liveApprovals.putIfAbsent(nodeId, () => {})[item.id] = item;
+        }
+        return;
+      case 'approval_resolved':
+        final id = ev.raw['id']?.toString() ?? '';
+        if (id.isNotEmpty) {
+          _liveApprovals[nodeId]?.remove(id);
+          _busyApprovalIds.remove(id);
+          _resolvedApprovalAt[id] = DateTime.now().millisecondsSinceEpoch;
+        }
+        return;
+      case 'error':
+        final msg = ev.raw['message']?.toString() ?? '';
+        if (msg.isNotEmpty) {
+          th.messages.add(
+            PaChatMessage(
+              id: 'err_${DateTime.now().microsecondsSinceEpoch}',
+              role: 'system',
+              text: '[错误] $msg',
+              isError: true,
+              timestamp: DateTime.now().millisecondsSinceEpoch,
+            ),
+          );
+        }
+        return;
+    }
+  }
+
+  PaThreadState _ensureThread(String nodeId, String sessionId) {
+    return _threads.putIfAbsent('$nodeId:$sessionId', () => PaThreadState(sessionId: sessionId));
+  }
+
+  void _persistTailCache() {
+    final cache = <String, List<PaChatMessage>>{};
+    _threads.forEach((key, th) {
+      if (th.sessionId == '__node__' || th.messages.isEmpty) return;
+      cache[key] = th.messages;
+    });
+    unawaited(store.saveTailCache(cache));
+  }
+
+  void _showNotice(String text) {
+    _noticeText = text;
+    _noticeTimer?.cancel();
+    _noticeTimer = Timer(const Duration(seconds: 3), () {
+      _noticeText = '';
+      _safeNotify();
+    });
+    _safeNotify();
+  }
+
+  void _safeNotify() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _pairPollTimer?.cancel();
+    _noticeTimer?.cancel();
+    for (final p in _pendingCmds.values) {
+      p.timer?.cancel();
+    }
+    _pendingCmds.clear();
+    unawaited(_frameSub.cancel());
+    unawaited(_statusSub.cancel());
+    transport.dispose();
+    super.dispose();
+  }
+}
