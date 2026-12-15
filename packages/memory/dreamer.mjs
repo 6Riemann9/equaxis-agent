@@ -4,7 +4,7 @@ import path from "node:path";
 import { DREAM_DEFAULTS, MEMORY_LIMITS } from "#protocol/memory-port";
 import { detectMemoryDrift } from "./drift.mjs";
 import { readMemoryIndex, scanMemoryFiles } from "./scanner.mjs";
-import { atomicWriteFile, ensureMemoryLayout, executeMemoryCommand } from "./store.mjs";
+import { atomicWriteFile, ensureMemoryLayout, executeMemoryCommand, withMemoryWriteLock } from "./store.mjs";
 import { listTranscriptSessions, readRecentTranscripts } from "./transcripts.mjs";
 import { buildWikiGraph, collectFileTargetKeys, rewriteWikiLinksInContent } from "./wiki-graph.mjs";
 
@@ -545,7 +545,8 @@ export async function runDreamCycle(
     let modelApplied = false;
     let modelActions = 0;
     if (typeof consolidateModel === "function") {
-      const boundExecute = (cmd) => executeMemoryCommand(resolvedRoot, cmd, { now: () => nowMs });
+      // 透传 cwd 激活 create 时的自动 anchorCommit 锚定
+      const boundExecute = (cmd) => executeMemoryCommand(resolvedRoot, cmd, { cwd, now: () => nowMs });
       const modelResult = await consolidateModel({
         orient,
         files: initialFiles.map((f) => ({
@@ -568,39 +569,62 @@ export async function runDreamCycle(
       }
     }
 
-    // 仅在模型实际介入修改文件后才重新扫盘，其余阶段直接复用已有内存快照
-    const postModelFiles = modelApplied
-      ? scanMemoryFiles(resolvedRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs })
-      : initialFiles;
-    const detResult = deterministicConsolidation(resolvedRoot, postModelFiles, { nowMs });
-
-    // Phase 4: Prune & Index（确定性断链清理、按分组重建 MEMORY.md 严格 <= 200 行 / 25 KB 并提交状态）
-    const dedupedSet = new Set(detResult.dedupedPaths);
-    let finalFiles = dedupedSet.size > 0
-      ? postModelFiles.filter((file) => !dedupedSet.has(file.relPath))
-      : postModelFiles;
-    const survivingPaths = new Set(finalFiles.map((file) => file.relPath));
-    const removedFiles = initialFiles.filter((file) => !survivingPaths.has(file.relPath));
-    const repairedBrokenLinks = repairBrokenLinksFromRemovedFiles(
+    // 在持有跨进程记忆写锁下重扫最新磁盘笔记并重读最新 MEMORY.md，防止 Dream 异步执行期间覆盖交互新增条目与 pinned 区块
+    const {
+      detResult,
+      repairedBrokenLinks,
+      driftedNotes,
       finalFiles,
-      removedFiles,
-      detResult.dedupReplacements
-    );
-    if (repairedBrokenLinks.length > 0) {
-      finalFiles = scanMemoryFiles(resolvedRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs });
-    }
-    // 消费代码漂移检测，将 missing / drifted 笔记标注到 Dream 报告与 MEMORY.md 索引描述中
-    const driftCheckedFiles = cwd ? detectMemoryDrift(finalFiles, cwd) : finalFiles;
-    const driftedNotes = [];
-    const indexedFiles = driftCheckedFiles.map((f) => {
-      if (f.drift && (f.drift.status === "missing" || f.drift.status === "drifted")) {
-        driftedNotes.push({ path: f.relPath, status: f.drift.status, warning: f.drift.warning });
-        const tag = `[${f.drift.status}]`;
-        const desc = String(f.description ?? "");
-        return desc.includes(tag) ? f : { ...f, description: `${tag} ${desc}`.trim() };
+      rebuiltIndex,
+      finalGraph
+    } = withMemoryWriteLock(resolvedRoot, () => {
+      const latestBeforeDet = scanMemoryFiles(resolvedRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs });
+      const det = deterministicConsolidation(resolvedRoot, latestBeforeDet, { nowMs });
+
+      const dedupedSet = new Set(det.dedupedPaths);
+      let surviving = dedupedSet.size > 0
+        ? latestBeforeDet.filter((file) => !dedupedSet.has(file.relPath))
+        : latestBeforeDet;
+      const survivingPaths = new Set(surviving.map((file) => file.relPath));
+      const removedFiles = initialFiles.filter((file) => !survivingPaths.has(file.relPath));
+      const repaired = repairBrokenLinksFromRemovedFiles(
+        surviving,
+        removedFiles,
+        det.dedupReplacements
+      );
+      if (repaired.length > 0) {
+        surviving = scanMemoryFiles(resolvedRoot, { maxFiles: Infinity, includeWiki: true, now: nowMs });
       }
-      return f;
+      // 消费代码漂移检测，将 missing / drifted 笔记标注到 Dream 报告与 MEMORY.md 索引描述中
+      const driftCheckedFiles = cwd ? detectMemoryDrift(surviving, cwd) : surviving;
+      const drifted = [];
+      const indexedFiles = driftCheckedFiles.map((f) => {
+        if (f.drift && (f.drift.status === "missing" || f.drift.status === "drifted")) {
+          drifted.push({ path: f.relPath, status: f.drift.status, warning: f.drift.warning });
+          const tag = `[${f.drift.status}]`;
+          const desc = String(f.description ?? "");
+          return desc.includes(tag) ? f : { ...f, description: `${tag} ${desc}`.trim() };
+        }
+        return f;
+      });
+      const latestIndex = readMemoryIndex(resolvedRoot);
+      const nextIndexContent = buildMemoryIndexContent({
+        existingIndexRaw: latestIndex.content,
+        files: indexedFiles
+      });
+      atomicWriteFile(path.join(resolvedRoot, "MEMORY.md"), nextIndexContent);
+      const rebuilt = readMemoryIndex(resolvedRoot);
+      const graph = buildWikiGraph(resolvedRoot, { limit: 500, maxFiles: Infinity, now: nowMs });
+      return {
+        detResult: det,
+        repairedBrokenLinks: repaired,
+        driftedNotes: drifted,
+        finalFiles: surviving,
+        rebuiltIndex: rebuilt,
+        finalGraph: graph
+      };
     });
+
     const consolidate = {
       modelApplied,
       modelActions,
@@ -610,15 +634,6 @@ export async function runDreamCycle(
       relativeDateWarnings: detResult.relativeDateWarnings,
       driftedNotes
     };
-    const nextIndexContent = buildMemoryIndexContent({
-      existingIndexRaw: existingIndex.content,
-      files: indexedFiles
-    });
-    atomicWriteFile(path.join(resolvedRoot, "MEMORY.md"), nextIndexContent);
-    const rebuiltIndex = readMemoryIndex(resolvedRoot);
-    const finalGraph = (modelApplied || dedupedSet.size > 0 || repairedBrokenLinks.length > 0)
-      ? buildWikiGraph(resolvedRoot, { limit: 500, maxFiles: Infinity, now: nowMs })
-      : initialGraph;
 
     const stats = {
       totalMemories: finalFiles.length,

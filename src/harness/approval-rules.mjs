@@ -5,27 +5,42 @@ import { RISK, isOutsideWorkspace, isWithinConfiguredRoot } from "../policy.mjs"
 import { extractCommandApprovalSignature } from "../shell-ast.mjs";
 
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 120_000;
+export const DEFAULT_MAX_DENY_REPHRASE_PER_TURN = 3;
 
 export const SHELL_TOOL_NAMES = new Set(["bash", "powershell", "pwsh", "cmd", "shell", "sh", "zsh"]);
 const SENSITIVE_ARG_KEY_RE =
   /(?:api[-_]?key|secret|token|password|passwd|auth(?:orization)?|cookie|credential|private[-_]?key|bearer)/i;
+const PATH_SCOPED_MUTATION_TOOLS = new Set(["write", "write_file", "edit", "edit_file", "multi_edit", "apply_patch"]);
 
 /**
- * 解析审批超时配置（毫秒）：显式传入 `0` 表示永不超时；默认 `DEFAULT_APPROVAL_TIMEOUT_MS` (120s)。
+ * 解析单轮 denyRephrase 最大重审次数上限，防止拒绝重述引发无限弹窗循环。
+ * @param {Record<string, any> | undefined | null} config
+ * @returns {number}
+ */
+export function resolveMaxDenyRephrasePerTurn(config) {
+  const raw = config?.approval?.maxDenyRephrasePerTurn;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+    return Math.trunc(raw);
+  }
+  return DEFAULT_MAX_DENY_REPHRASE_PER_TURN;
+}
+
+/**
+ * 解析审批超时配置（毫秒）：显式传入 `0` 表示永不超时；走 Web 队列且配置了 `webQueue.timeoutMs` 时优先采用；默认 `DEFAULT_APPROVAL_TIMEOUT_MS` (120s)。
  * @param {Record<string, any> | undefined | null} config
  * @param {{ preferWebQueue?: boolean }} [options]
  * @returns {number}
  */
 export function resolveApprovalTimeoutMs(config, options = {}) {
-  const rawTimeout = config?.approval?.timeoutMs;
-  if (typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout >= 0) {
-    return Math.trunc(rawTimeout);
-  }
   if (options.preferWebQueue) {
     const webTimeout = config?.approval?.webQueue?.timeoutMs;
     if (typeof webTimeout === "number" && Number.isFinite(webTimeout) && webTimeout >= 0) {
       return webTimeout === 0 ? 0 : Math.max(100, Math.trunc(webTimeout));
     }
+  }
+  const rawTimeout = config?.approval?.timeoutMs;
+  if (typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout >= 0) {
+    return Math.trunc(rawTimeout);
   }
   return DEFAULT_APPROVAL_TIMEOUT_MS;
 }
@@ -135,16 +150,42 @@ function normalizeFallbackExecutable(rawToken) {
 }
 
 function normalizeTargetPrefix(rawPath) {
-  const cleaned = String(rawPath ?? "")
-    .trim()
-    .replace(/\\/g, "/")
-    .replace(/\/+/g, "/");
-  if (!cleaned) return "";
-  if (cleaned.includes("/")) {
-    const dir = path.posix.dirname(cleaned);
-    return dir && dir !== "." ? dir : cleaned;
+  const raw = String(rawPath ?? "").trim().replace(/\\/g, "/");
+  if (!raw) return "";
+  const normalized = path.posix
+    .normalize(raw)
+    .replace(/^([A-Z]):\//, (_, drive) => `${drive.toLowerCase()}:/`)
+    .replace(/\/+$/, "");
+  if (!normalized || normalized === ".") return "";
+  if (normalized.includes("/")) {
+    const dir = path.posix.dirname(normalized);
+    return dir && dir !== "." ? dir : normalized;
   }
-  return cleaned;
+  return normalized;
+}
+
+function collectNormalizedMultiTargets(lower, record) {
+  const out = [];
+  const push = (candidate) => {
+    if (typeof candidate !== "string" || !candidate.trim()) return;
+    const prefix = normalizeTargetPrefix(candidate);
+    if (prefix) out.push(prefix);
+  };
+  if (Array.isArray(record.files)) {
+    for (const entry of record.files) {
+      if (typeof entry === "string") push(entry);
+      else if (entry && typeof entry === "object") {
+        push(entry.path ?? entry.filePath ?? entry.file_path ?? entry.file ?? entry.targetPath);
+      }
+    }
+  }
+  if (Array.isArray(record.paths)) {
+    for (const item of record.paths) push(item);
+  }
+  if (lower === "ast_rename" && record.expectedHashes && typeof record.expectedHashes === "object") {
+    for (const item of Object.keys(record.expectedHashes)) push(item);
+  }
+  return [...new Set(out)].sort();
 }
 
 /**
@@ -167,10 +208,26 @@ export function deriveApprovalRuleSignature(toolName, input) {
     return redactApprovalText(`${dialect}:${body || "<unknown>"}`, 256, { singleLine: true }) || `${dialect}:<unknown>`;
   }
 
-  const rawPath = record.path ?? record.filePath ?? record.file ?? record.targetPath;
+  const rawPath = record.path ?? record.filePath ?? record.file_path ?? record.file ?? record.targetPath;
   if (typeof rawPath === "string" && rawPath.trim()) {
     const prefix = normalizeTargetPrefix(rawPath);
-    return redactApprovalText(`${lower}:${prefix}`, 256, { singleLine: true }) || `${lower}:*`;
+    if (prefix) {
+      return redactApprovalText(`${lower}:${prefix}`, 256, { singleLine: true }) || `${lower}:<path>`;
+    }
+  }
+
+  const multiTargets = collectNormalizedMultiTargets(lower, record);
+  if (multiTargets.length > 0) {
+    const joined = multiTargets.join(",");
+    const scope =
+      joined.length <= 200
+        ? joined
+        : `${multiTargets.slice(0, 3).join(",")}+${multiTargets.length - 3}#${crypto.createHash("sha256").update(joined).digest("hex").slice(0, 12)}`;
+    return redactApprovalText(`${lower}:${scope}`, 256, { singleLine: true }) || `${lower}:<multi>`;
+  }
+
+  if (PATH_SCOPED_MUTATION_TOOLS.has(lower)) {
+    return `${lower}:<empty>`;
   }
 
   if (typeof record.url === "string" && record.url.trim()) {
@@ -257,6 +314,9 @@ export function addSessionApprovalRule(state, toolNameOrRule, inputOrMeta, maybe
         "command" in inputOrMeta ||
         "path" in inputOrMeta ||
         "filePath" in inputOrMeta ||
+        "file_path" in inputOrMeta ||
+        "files" in inputOrMeta ||
+        "paths" in inputOrMeta ||
         "url" in inputOrMeta ||
         !rawStr.includes(":"));
     if (looksLikeToolAndInput) {

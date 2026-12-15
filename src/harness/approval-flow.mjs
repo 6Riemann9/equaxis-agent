@@ -20,6 +20,7 @@ import {
 import { policyRuleVersion } from "../policy.mjs";
 import {
   DEFAULT_APPROVAL_TIMEOUT_MS,
+  DEFAULT_MAX_DENY_REPHRASE_PER_TURN,
   addSessionApprovalRule,
   buildRuleMetadata,
   clearSessionApprovalRules,
@@ -31,11 +32,13 @@ import {
   matchesSessionApprovalRule,
   resolveApprovalTimeoutMs,
   resolveExternalEditPolicy,
+  resolveMaxDenyRephrasePerTurn,
   revokeSessionApprovalRule
 } from "./approval-rules.mjs";
 
 export {
   DEFAULT_APPROVAL_TIMEOUT_MS,
+  DEFAULT_MAX_DENY_REPHRASE_PER_TURN,
   addSessionApprovalRule,
   clearSessionApprovalRules,
   deriveApprovalRuleSignature,
@@ -46,6 +49,7 @@ export {
   matchesSessionApprovalRule,
   resolveApprovalTimeoutMs,
   resolveExternalEditPolicy,
+  resolveMaxDenyRephrasePerTurn,
   revokeSessionApprovalRule
 };
 
@@ -163,17 +167,7 @@ function syncWebApprovalDecisionSafe({ projectRoot, config, ctx, approvalId, too
 /**
  * 单次工具调用 HITL 审批流：支持会话记忆规则、本轮批量审批、TUI/RPC 交互（含真实风险等级与三态结束事件）及 headless Web 队列。
  */
-export async function requestToolApproval({
-  event,
-  ctx,
-  state,
-  config,
-  projectRoot,
-  classification,
-  decision,
-  trace,
-  updateStatus
-}) {
+export async function requestToolApproval({ event, ctx, state, config, projectRoot, classification, decision, trace, updateStatus }) {
   const inputRecord = event.input && typeof event.input === "object" ? event.input : {};
   const single = event.toolName === "schedule_manage";
   const sessionSignature = deriveApprovalRuleSignature(event.toolName, inputRecord);
@@ -183,26 +177,10 @@ export async function requestToolApproval({
   const traceId = decision?.traceId;
   const elapsedMs = () => Math.max(0, Math.round(performance.now() - approvalStartedAt));
   const emitApproval = (eventName, extra = {}) => {
-    trace(ctx, eventName, {
-      ...decision,
-      kind: "approval",
-      target: decision?.target ?? event.toolName,
-      ...(traceId ? { traceId } : {}),
-      spanId: approvalSpanId,
-      ...(parentSpanId ? { parentSpanId } : {}),
-      ...extra
-    });
+    trace(ctx, eventName, { ...decision, kind: "approval", target: decision?.target ?? event.toolName, ...(traceId ? { traceId } : {}), spanId: approvalSpanId, ...(parentSpanId ? { parentSpanId } : {}), ...extra });
   };
   const recordBlockedL1 = (reasonText) => {
-    recordL1GateDecision({
-      projectRoot,
-      traceDir: config.traceDir,
-      toolCallId: event.toolCallId,
-      toolName: event.toolName,
-      risk: classification.risk,
-      reason: reasonText,
-      config
-    });
+    recordL1GateDecision({ projectRoot, traceDir: config.traceDir, toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, reason: reasonText, config });
   };
   const rejectBlockedCall = ({ eventName, outcome, reason, blockReason, rephraseFlag = false, extra = {} }) => {
     state.blockedCalls += 1;
@@ -215,13 +193,25 @@ export async function requestToolApproval({
 
   if (!single && matchesSessionApprovalRule(state, sessionSignature)) {
     state.approvedCalls += 1;
-    emitApproval("approval_session_rule_matched", {
-      status: "ok",
-      phase: "executing",
-      durationMs: elapsedMs(),
-      signature: sessionSignature
-    });
+    emitApproval("approval_session_rule_matched", { status: "ok", phase: "executing", durationMs: elapsedMs(), signature: sessionSignature });
     return { approved: true, sessionRuleApproved: true, signature: sessionSignature };
+  }
+
+  // 本轮批量放行快路径前置到切态与落盘之前，杜绝幻影审批请求文件与 awaiting_approval 抖动
+  if (!single && state.batchApprovedTurn && config.approval?.batchPerTurn) {
+    state.approvedCalls += 1;
+    state.phase = "executing";
+    const grantedDurationMs = elapsedMs();
+    emitApproval("approval_batched", { status: "ok", phase: "executing", durationMs: grantedDurationMs });
+    emitApproval("approval_granted", { status: "ok", phase: "executing", durationMs: grantedDurationMs, batch: true, sessionRule: false });
+    return { approved: true, outcome: "approved", durationMs: grantedDurationMs, batchApproved: true, sessionRuleApproved: false };
+  }
+
+  const maxDenyRephrase = resolveMaxDenyRephrasePerTurn(config);
+  const rephraseUsed = Number(state.denyRephraseCountThisTurn ?? 0);
+  if (!single && config.approval?.denyRephrase && maxDenyRephrase > 0 && rephraseUsed > maxDenyRephrase) {
+    const limitMsg = `High-risk action denied; per-turn rephrase limit (${maxDenyRephrase}) reached`;
+    return rejectBlockedCall({ eventName: "approval_denied", outcome: "denied", reason: limitMsg, blockReason: `Reliability Harness: ${limitMsg}`, extra: { rephraseCount: rephraseUsed, maxDenyRephrase } });
   }
 
   // Provider call IDs can repeat across sessions. A persisted decision belongs
@@ -284,20 +274,10 @@ export async function requestToolApproval({
     });
   };
 
-  if (!single && state.batchApprovedTurn && config.approval?.batchPerTurn) {
-    approved = true;
-    batchApproved = true;
-    resolvedOutcome = "approved";
-    resolvedReason = "Approved for remaining high-risk calls this turn";
-    emitApproval("approval_batched", {
-      status: "ok",
-      phase: "executing",
-      durationMs: elapsedMs()
-    });
-  } else if (ctx.hasUI) {
-    ctx.ui.notify(`${riskLabel}: ${classification.reason}\n\n${summary.slice(0, 1200)}`, "warning");
+  if (ctx.hasUI) {
+    const canRephrase = Boolean(config.approval?.denyRephrase) && maxDenyRephrase > 0 && rephraseUsed < maxDenyRephrase;
     const options = single ? ["Approve this call", "Deny this call"] : ["Approve this call", "Approve for this session", "Deny this call"];
-    if (config.approval?.denyRephrase) options.push("Deny and rephrase this call");
+    if (canRephrase) options.push("Deny and rephrase this call");
     if (!single && config.approval?.batchPerTurn) options.push("Approve this call and all remaining high-risk calls this turn");
 
     const structuredEvent = createApprovalRequestEvent({
@@ -330,6 +310,7 @@ export async function requestToolApproval({
     let timedOut = false;
     const startedAt = Date.now();
     try {
+      ctx.ui.notify(`${riskLabel}: ${classification.reason}\n\n${summary.slice(0, 1200)}`, "warning");
       ctx.ui.setStatus?.(
         EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
         encodeStructuredApprovalStatus(structuredEvent)
@@ -338,7 +319,7 @@ export async function requestToolApproval({
         dialogTimeout > 0
           ? { signal: controller.signal, timeout: dialogTimeout }
           : { signal: controller.signal };
-      const selectPromise = Promise.resolve(
+      const selectPromise = Promise.resolve().then(() =>
         ctx.ui.select(
           ctx.mode === "tui" ? `${riskLabel} ${event.toolName}: ${classification.reason}` : `[approval:${approvalId}] ${riskLabel} ${event.toolName} action: ${classification.reason}`,
           options,
@@ -348,8 +329,12 @@ export async function requestToolApproval({
       const webQueuePromise = webRequestPath
         ? waitForWebApproval(projectRoot, config, approvalId, webController.signal)
         : null;
-      selectPromise.catch(() => undefined);
-      webQueuePromise?.catch(() => undefined);
+      selectPromise.catch(() => {
+        // catch-ok: handled via raceOutcome promise rejection path
+      });
+      webQueuePromise?.catch(() => {
+        // catch-ok: web queue errors fall back to UI dialog outcome
+      });
 
       // Concurrent race between UI select and file-based web approval queue so Desktop sidebar actions wake blocked Hub workers immediately.
       const raceOutcome = await new Promise((resolve, reject) => {
@@ -425,9 +410,16 @@ export async function requestToolApproval({
             resolvedReason = "Approved by user";
           } else if (choice.startsWith("Deny and rephrase")) {
             approved = false;
-            rephrase = true;
             resolvedOutcome = "denied";
-            resolvedReason = `High-risk action denied; rephrase to avoid: ${classification.reason}`;
+            if (maxDenyRephrase > 0 && rephraseUsed < maxDenyRephrase) {
+              state.denyRephraseCountThisTurn = rephraseUsed + 1;
+              rephrase = true;
+              resolvedReason = `High-risk action denied; rephrase to avoid: ${classification.reason}`;
+            } else {
+              state.denyRephraseCountThisTurn = Math.max(rephraseUsed + 1, maxDenyRephrase + 1);
+              rephrase = false;
+              resolvedReason = `High-risk action denied; per-turn rephrase limit (${maxDenyRephrase}) reached`;
+            }
           } else {
             approved = false;
             resolvedOutcome = "denied";
@@ -451,19 +443,15 @@ export async function requestToolApproval({
         }
       }
     } catch (error) {
-      if (timedOut) {
-        approved = false;
+      // 捕获超时与 UI/RPC 传输异常并安全收口，绝不穿透未捕获异常把会话锁死在 awaiting_approval
+      approved = false;
+      if (timedOut || isTimeoutError(error)) {
         resolvedOutcome = "timeout";
         resolvedReason = `Approval timed out after ${dialogTimeout}ms waiting for user decision`;
       } else {
-        if (isTimeoutError(error)) {
-          resolvedOutcome = "timeout";
-          resolvedReason = `Approval timed out after ${dialogTimeout}ms`;
-        } else {
-          resolvedOutcome = "cancelled";
-          resolvedReason = `Approval cancelled: ${error instanceof Error ? error.message : String(error)}`;
-        }
-        throw error;
+        resolvedOutcome = "cancelled";
+        const errMsg = redactApprovalText(error instanceof Error ? error.message : String(error), 200, { singleLine: true });
+        resolvedReason = `Approval cancelled: ${errMsg || "approval dialog error"}`;
       }
     } finally {
       webController.abort();
@@ -495,30 +483,29 @@ export async function requestToolApproval({
           });
         }
       }
-      ctx.ui.setStatus?.(EQUAXIS_PROTOCOL_EVENT_STATUS_KEY, undefined);
+      try {
+        ctx.ui.setStatus?.(EQUAXIS_PROTOCOL_EVENT_STATUS_KEY, undefined);
+      } catch {
+        // catch-ok: best-effort status clear when UI transport already disconnected
+      }
     }
 
     if (rephrase) {
       ensureWebDecisionSynced("deny");
-      return rejectBlockedCall({
-        eventName: "approval_denied_rephrase",
-        outcome: "denied",
-        reason: resolvedReason || "Denied and rephrased",
-        blockReason: `Reliability Harness: ${resolvedReason}`,
-        rephraseFlag: true,
-        extra: { reason: resolvedReason }
-      });
+      return rejectBlockedCall({ eventName: "approval_denied_rephrase", outcome: "denied", reason: resolvedReason || "Denied and rephrased", blockReason: `Reliability Harness: ${resolvedReason}`, rephraseFlag: true, extra: { reason: resolvedReason, rephraseCount: Number(state.denyRephraseCountThisTurn ?? 0), maxDenyRephrase } });
     }
   } else if (!webRequestPath) {
-    return rejectBlockedCall({
-      eventName: "tool_blocked",
-      outcome: "cancelled",
-      reason: "high-risk action has no approval UI",
-      blockReason: "Reliability Harness: high-risk action blocked because approval UI is unavailable"
-    });
+    return rejectBlockedCall({ eventName: "tool_blocked", outcome: "cancelled", reason: "high-risk action has no approval UI", blockReason: "Reliability Harness: high-risk action blocked because approval UI is unavailable" });
   } else {
     const webTimeout = resolveApprovalTimeoutMs(config, { preferWebQueue: true });
-    const webDecision = await waitForWebApproval(projectRoot, config, approvalId, ctx.signal);
+    let webDecision = null;
+    try {
+      webDecision = await waitForWebApproval(projectRoot, config, approvalId, ctx.signal);
+    } catch (error) {
+      ensureWebDecisionSynced("deny");
+      const errMsg = redactApprovalText(error instanceof Error ? error.message : String(error), 200, { singleLine: true });
+      return rejectBlockedCall({ eventName: "approval_cancelled", outcome: "cancelled", reason: `Web approval queue error: ${errMsg || "unknown error"}`, blockReason: `Reliability Harness: Approval cancelled: ${errMsg || "web approval queue error"}` });
+    }
     if (webDecision === null) {
       ensureWebDecisionSynced("deny");
       const isAborted = Boolean(ctx.signal?.aborted);
@@ -526,9 +513,7 @@ export async function requestToolApproval({
         eventName: isAborted ? "approval_cancelled" : "tool_blocked",
         outcome: isAborted ? "cancelled" : "timeout",
         reason: isAborted ? "Approval cancelled while waiting for web queue" : `no web approval decision within ${webTimeout}ms`,
-        blockReason: isAborted
-          ? "Reliability Harness: Approval cancelled while waiting for web approval decision"
-          : "Reliability Harness: high-risk action blocked; no web approval decision arrived in time"
+        blockReason: isAborted ? "Reliability Harness: Approval cancelled while waiting for web approval decision" : "Reliability Harness: high-risk action blocked; no web approval decision arrived in time"
       });
     }
     webDecisionSynced = true;
@@ -540,50 +525,18 @@ export async function requestToolApproval({
   ensureWebDecisionSynced(approved ? "approve" : "deny");
 
   if (!approved) {
-    if (resolvedOutcome === "timeout") {
-      return rejectBlockedCall({
-        eventName: "approval_timeout",
-        outcome: "timeout",
-        reason: resolvedReason || `Approval timed out after ${dialogTimeout}ms`,
-        blockReason: `Reliability Harness: ${resolvedReason}`,
-        extra: { timeoutMs: dialogTimeout }
-      });
-    }
-    if (resolvedOutcome === "cancelled") {
-      return rejectBlockedCall({
-        eventName: "approval_cancelled",
-        outcome: "cancelled",
-        reason: resolvedReason || "Approval cancelled",
-        blockReason: `Reliability Harness: ${resolvedReason}`
-      });
-    }
-    return rejectBlockedCall({
-      eventName: "approval_denied",
-      outcome: "denied",
-      reason: resolvedReason || `${riskLabel.toLowerCase()} action denied by user`,
-      blockReason: `Reliability Harness: ${riskLabel.toLowerCase()} action denied by user`
-    });
+    if (resolvedOutcome === "timeout") return rejectBlockedCall({ eventName: "approval_timeout", outcome: "timeout", reason: resolvedReason || `Approval timed out after ${dialogTimeout}ms`, blockReason: `Reliability Harness: ${resolvedReason}`, extra: { timeoutMs: dialogTimeout } });
+    if (resolvedOutcome === "cancelled") return rejectBlockedCall({ eventName: "approval_cancelled", outcome: "cancelled", reason: resolvedReason || "Approval cancelled", blockReason: `Reliability Harness: ${resolvedReason}` });
+    const denyBlockText = resolvedReason && resolvedReason !== "Denied by user" && resolvedReason !== "Denied via web queue" ? resolvedReason : `${riskLabel.toLowerCase()} action denied by user`;
+    return rejectBlockedCall({ eventName: "approval_denied", outcome: "denied", reason: resolvedReason || `${riskLabel.toLowerCase()} action denied by user`, blockReason: `Reliability Harness: ${denyBlockText}` });
   }
 
   state.approvedCalls += 1;
   state.phase = "executing";
   const grantedDurationMs = elapsedMs();
   if (single) grantScheduleChange(ctx, event.toolCallId, inputRecord);
-  emitApproval("approval_granted", {
-    status: "ok",
-    phase: "executing",
-    durationMs: grantedDurationMs,
-    batch: batchApproved,
-    sessionRule: sessionRuleApproved
-  });
-  return {
-    approved: true,
-    outcome: "approved",
-    durationMs: grantedDurationMs,
-    batchApproved,
-    sessionRuleApproved,
-    ...(sessionRuleApproved ? { signature: sessionSignature } : {})
-  };
+  emitApproval("approval_granted", { status: "ok", phase: "executing", durationMs: grantedDurationMs, batch: batchApproved, sessionRule: sessionRuleApproved });
+  return { approved: true, outcome: "approved", durationMs: grantedDurationMs, batchApproved, sessionRuleApproved, ...(sessionRuleApproved ? { signature: sessionSignature } : {}) };
 }
 
 export async function requestSessionForkApproval({ event, ctx, config, state, trace }) {

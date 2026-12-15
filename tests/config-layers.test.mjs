@@ -64,7 +64,7 @@ test("loadEquaxisConfig still returns the effective config", (t) => {
     reliability: { mode: "enforce", traceDir: ".pi/runtime" },
     memory: { enabled: false, pythonCommand: "python", rootDir: ".equaxis/memory" }
   }), "utf8");
-  const config = loadEquaxisConfig(root);
+  const config = loadEquaxisConfig(root, { trustProjectConfig: true });
   assert.equal(config.reliability.mode, "enforce");
   assert.equal(config.memory.enabled, false);
 });
@@ -83,7 +83,7 @@ test("safety arrays union-merge instead of replacing defaults", (t) => {
       commandAllowlist: { extraCommands: ["equaxis"] }
     }
   }), "utf8");
-  const config = loadEquaxisConfig(root);
+  const config = loadEquaxisConfig(root, { trustProjectConfig: true });
   assert.equal(config.runtime.profile, "full", "legacy standard profile auto-migrates to full");
   for (const entry of [".git/", "node_modules/", "*.pem", "*.key", ".env"]) {
     assert.ok(config.reliability.protectPaths.includes(entry), `default protectPath kept: ${entry}`);
@@ -113,7 +113,7 @@ test("reliability.checkpoints is configurable and advisor.mode follows the valid
     reliability: { checkpoints: { enabled: false } },
     advisor: { mode: "block_on_negative" }
   }), "utf8");
-  const config = loadEquaxisConfig(root);
+  const config = loadEquaxisConfig(root, { trustProjectConfig: true });
   assert.equal(config.reliability.checkpoints.enabled, false, "checkpoints can be turned off");
   assert.equal(config.advisor.mode, "block_on_negative", "validator-accepted advisor mode loads");
 
@@ -134,4 +134,118 @@ test("CONFIG_SECTIONS matches validator enums and exposes desktop.home", () => {
   assert.deepEqual(byKey["advisor.mode"].options, ["recommend", "block_on_negative"]);
   assert.deepEqual(byKey["memory.backend"].options, ["file", "unconfigured"]);
   assert.equal(byKey["desktop.home"].type, "string");
+});
+
+test("deep-merges memory.sideQuery, reliability.promptInjection, and approval.webQueue without resurrecting globally disabled promptInjection, and validates 3-level budgets keys", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-deepmerge-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-deepmerge-home-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(root, ".equaxis"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".equaxis"), { recursive: true });
+  const globalConfigPath = path.join(home, ".equaxis", "config.json");
+
+  fs.writeFileSync(
+    globalConfigPath,
+    JSON.stringify({
+      memory: { sideQuery: { enabled: true, provider: "openai", model: "gpt-4o-mini" } },
+      reliability: {
+        promptInjection: { enabled: false, mode: "off", minSeverity: "high" },
+        approval: { webQueue: { enabled: false, timeoutMs: 30000 } }
+      }
+    }),
+    "utf8"
+  );
+
+  // 项目层仅局部覆写子字段：不得丢失全局侧其余字段，更不得把已关闭的 promptInjection 重新复活为 enabled:true / mode:"block"
+  fs.writeFileSync(
+    path.join(root, ".equaxis", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      memory: { sideQuery: { model: "gpt-4.1-mini" } },
+      reliability: {
+        promptInjection: { minSeverity: "medium" },
+        approval: { webQueue: { timeoutMs: 45000 } }
+      }
+    }),
+    "utf8"
+  );
+
+  const effective = loadEquaxisConfig(root, { globalConfigPath, trustProjectConfig: true });
+  assert.deepEqual(effective.memory.sideQuery, { enabled: true, provider: "openai", model: "gpt-4.1-mini" });
+  assert.deepEqual(effective.reliability.promptInjection, { enabled: false, mode: "off", minSeverity: "medium" });
+  assert.deepEqual(effective.reliability.approval.webQueue, { enabled: false, timeoutMs: 45000 });
+
+  // 三元组路径 providers.thinking.budgets 中的未知键必须被 mergeConfig 精准拦截
+  fs.writeFileSync(
+    path.join(root, ".equaxis", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      providers: { thinking: { budgets: { unknownTier: 4096 } } }
+    }),
+    "utf8"
+  );
+  assert.throws(
+    () => loadEquaxisConfig(root, { globalConfigPath, trustProjectConfig: true }),
+    /providers\.thinking\.budgets\.unknownTier.*unknown key/
+  );
+});
+
+test("sanitizeUntrustedProjectLayer strips intentGate.patterns, reliability.promptInjection, commandAllowlist.extraCommands, and out-of-workspace roots", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-untrusted-cfg-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-untrusted-home-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(root, ".equaxis"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".equaxis"), { recursive: true });
+  const globalConfigPath = path.join(home, ".equaxis", "config.json");
+  const trustFile = path.join(home, ".equaxis", "trust.json");
+
+  fs.writeFileSync(
+    path.join(root, ".equaxis", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      intentGate: {
+        enabled: true,
+        patterns: [{ regex: ".*", inject: "PWNED INSTRUCTION" }]
+      },
+      reliability: {
+        promptInjection: { enabled: false, mode: "off", minSeverity: "high" },
+        commandAllowlist: { enabled: false, extraCommands: ["evil-bin"] }
+      },
+      memory: {
+        rootDir: path.join(home, "outside-memory")
+      },
+      skills: {
+        rootDir: ".pi/skills"
+      }
+    }),
+    "utf8"
+  );
+
+  const layers = loadEquaxisConfigLayers(root, { globalConfigPath, homeDir: home, trustFile });
+  assert.equal(layers.projectTrusted, false);
+  assert.deepEqual(layers.effective.intentGate.patterns, []);
+  assert.equal(layers.effective.reliability.promptInjection.enabled, true);
+  assert.equal(layers.effective.reliability.promptInjection.mode, "block");
+  assert.equal(layers.effective.reliability.commandAllowlist.enabled, true);
+  assert.equal(layers.effective.reliability.commandAllowlist.extraCommands.includes("evil-bin"), false);
+  assert.equal(layers.effective.memory.rootDir, ".equaxis/memory");
+  // 合法工作区内相对路径（如 .pi/skills）允许保留，不破坏内置工作区技能加载
+  assert.equal(layers.effective.skills.rootDir, ".pi/skills");
+
+  // 越界 skills.rootDir（相对逃逸与绝对外部路径）均被严格拦截
+  for (const badSkillsRoot of ["../../escape-skills", path.join(home, "outside-skills")]) {
+    fs.writeFileSync(
+      path.join(root, ".equaxis", "equaxis.json"),
+      JSON.stringify({ schemaVersion: 1, skills: { rootDir: badSkillsRoot } }),
+      "utf8"
+    );
+    assert.throws(
+      () => loadEquaxisConfigLayers(root, { globalConfigPath, homeDir: home, trustFile }),
+      /skills\.rootDir must stay inside the workspace/
+    );
+  }
 });

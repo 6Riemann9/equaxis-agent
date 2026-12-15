@@ -75,7 +75,7 @@ test("Wave 3: foldDiscarded respects branch turnOffset, recite preserves discard
   const prep = {
     messagesToSummarize: [u3, a3],
     turnPrefixMessages: [],
-    fileOps: { modified: new Set() }
+    fileOps: { read: new Set(), written: new Set(), edited: new Set(), modified: new Set() }
   };
 
   let state = restoreHygieneState([]);
@@ -99,11 +99,12 @@ test("Wave 3: foldDiscarded respects branch turnOffset, recite preserves discard
   assert.match(reciteDir.content, /Keep API v2 stable/);
   assert.match(reciteDir.content, /Regex parser cannot handle nested generics/);
 
-  // Working State Capsule 汇总 multi_edit 文件 + 活跃任务，并回补 fileOps.modified
+  // Working State Capsule 汇总 multi_edit 文件 + 活跃任务，并回补 fileOps.edited（同时兼容 modified）
   const capsule = buildWorkingStateCapsule({ cwd, sessionId, preparation: prep });
   assert.ok(capsule);
   assert.match(capsule.content, /src\/parser\.ts/);
   assert.match(capsule.content, /Update parser/);
+  assert.ok(prep.fileOps.edited.has("src/parser.ts"));
   assert.ok(prep.fileOps.modified.has("src/parser.ts"));
 });
 
@@ -181,12 +182,27 @@ test("Wave 3: Mid-turn compaction recites capsule & pins via context hook and sp
   assert.match(injectedText, /Never drop cacheWriteTokens/);
   assert.match(injectedText, /src\/app\.ts/);
 
-  // 再次触发 context 不得重复注入
+  // 同轮后续 LLM 步骤的 context 钩子应持续补注（因 context 投影不落盘），且若已含该消息不得重复叠加
   const ctxOut2 = await handlers.get("context")(
     { messages: [{ role: "user", content: [{ type: "text", text: "continue" }] }] },
     fakeCtx
   );
-  assert.equal(ctxOut2, undefined);
+  assert.equal(ctxOut2?.messages?.length, 2, "mid-turn compaction recite must persist across remaining steps of the turn");
+  assert.match(ctxOut2.messages[1].content, /Never drop cacheWriteTokens/);
+
+  const ctxDedup = await handlers.get("context")({ messages: ctxOut2.messages }, fakeCtx);
+  assert.equal(ctxDedup, undefined, "already-projected directives must not stack duplicates");
+
+  // 进入下一用户轮次（before_agent_start）持久化接棒并清零 recite，之后 context 不再重复补注
+  const handoff = await handlers.get("before_agent_start")({ prompt: "next turn", messageType: "user" }, fakeCtx);
+  assert.equal(handoff?.message?.customType, "equaxis-compaction-directives");
+  assert.match(handoff.message.content, /Never drop cacheWriteTokens/);
+
+  const ctxAfterNextTurn = await handlers.get("context")(
+    { messages: [{ role: "user", content: [{ type: "text", text: "next turn" }] }] },
+    fakeCtx
+  );
+  assert.equal(ctxAfterNextTurn, undefined);
 });
 
 test("Wave 3: Memory drift works in monorepo subdirectory, store auto-anchors anchorCommit, and Dream marks drifted notes", async (t) => {

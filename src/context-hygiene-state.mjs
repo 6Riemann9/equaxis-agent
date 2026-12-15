@@ -1,5 +1,19 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { listProjectRuntimeCandidateDirs } from "#protocol/equaxis-paths";
 import { containsSecretInValue } from "#protocol/secrets";
+import {
+  DEFAULT_TOOL_CALL_ARGS_MAX_CHARS,
+  HYGIENE_MARKER,
+  clipLongLines,
+  collectToolCallMetadata,
+  resolveToolResultFilePath,
+  sanitizeCompactionArray,
+  sanitizeNonTextBlocksForCompaction,
+  sanitizeToolCallId,
+  spillSessionPrefix
+} from "./context-hygiene-media.mjs";
 import { listSessionEditedFiles } from "./session-checkpoint.mjs";
 import { loadTaskGraph, taskGraphPath } from "./task-store.mjs";
 import { goalStatePath, loadGoalState } from "./goal-state.mjs";
@@ -206,7 +220,7 @@ export function extractModifiedFilesFromMessages(messages) {
 
 /**
  * 确定性构建压缩前后的 Working State Capsule（零 LLM 调用，严格字节封顶）：
- * 汇总本会话已改动文件、未完成任务与最近完成验收、活跃 Goal 与约束，同步回补 preparation.fileOps.modified。
+ * 汇总本会话已改动文件、未完成任务与最近完成验收、活跃 Goal 与约束，同步回补 preparation.fileOps.edited（兼容 modified）。
  * @param {{ cwd?: string; sessionId?: string; preparation?: any; traceDir?: string; protectPaths?: string[]; maxBytes?: number }} [options]
  */
 export function buildWorkingStateCapsule({
@@ -236,8 +250,16 @@ export function buildWorkingStateCapsule({
   ]);
   for (const f of msgFiles) modifiedSet.add(f);
 
-  // 回补 preparation.fileOps.modified 供上游摘要模板精准感知全量改动文件
+  // 回补 preparation.fileOps.edited（Pi 真实结构为 { read, written, edited }），同时兼容单测 mock 的 modified
   if (preparation?.fileOps && modifiedSet.size > 0) {
+    if (preparation.fileOps.edited instanceof Set) {
+      for (const f of modifiedSet) preparation.fileOps.edited.add(f);
+    } else if (Array.isArray(preparation.fileOps.edited)) {
+      const existingEdited = new Set(preparation.fileOps.edited);
+      for (const f of modifiedSet) {
+        if (!existingEdited.has(f)) preparation.fileOps.edited.push(f);
+      }
+    }
     if (preparation.fileOps.modified instanceof Set) {
       for (const f of modifiedSet) preparation.fileOps.modified.add(f);
     } else if (Array.isArray(preparation.fileOps.modified)) {
@@ -280,7 +302,13 @@ export function buildWorkingStateCapsule({
   if (cwd) {
     try {
       const goals = loadGoalState(goalStatePath(cwd));
-      const activeGoal = Array.isArray(goals?.goals) ? goals.goals.find((g) => g.status === "active") : null;
+      let activeGoal = null;
+      if (goals?.activeGoalId && goals?.goals && !Array.isArray(goals.goals)) {
+        const candidate = goals.goals[goals.activeGoalId];
+        if (candidate && !candidate.completedAt) activeGoal = candidate;
+      } else if (Array.isArray(goals?.goals)) {
+        activeGoal = goals.goals.find((g) => g.status === "active") ?? null;
+      }
       if (activeGoal) {
         sections.push(`Active goal (${activeGoal.id}): ${activeGoal.objective ?? activeGoal.title ?? ""}`);
       }
@@ -300,5 +328,232 @@ export function buildWorkingStateCapsule({
     display: false,
     timestamp: Date.now(),
     content: `<equaxis_working_state_capsule>\n${body}\n</equaxis_working_state_capsule>`
+  };
+}
+
+const COMPACT_PRUNED_HEAD_LINES = 20;
+const COMPACT_PRUNED_TAIL_LINES = 10;
+const COMPACT_REPRUNE_CHAR_THRESHOLD = 1600;
+const DEFAULT_SPILL_BYTE_LIMIT = 32 * 1024;
+const DEFAULT_SPILL_LINE_LIMIT = 300;
+const DEFAULT_COMPACT_KEEP_RECENT_TURNS = 6;
+const TOOL_OUTPUT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const TOOL_OUTPUT_MAX_FILES = 200;
+
+export function extractTextFromContent(content) {
+  if (!Array.isArray(content)) return null;
+  const textParts = [];
+  const nonTextBlocks = [];
+  for (const part of content) {
+    if (part && part.type === "text" && typeof part.text === "string") {
+      textParts.push(part.text);
+    } else if (part) {
+      nonTextBlocks.push(part);
+    }
+  }
+  if (textParts.length === 0) return null;
+  return { text: textParts.join("\n"), nonTextBlocks };
+}
+
+/** 轻量清理当前项目 tool-outputs 目录中超 7 天或超数量上限的历史转储日志。 */
+export function cleanupStaleToolOutputs(outDir) {
+  try {
+    if (!fs.existsSync(outDir)) return;
+    const now = Date.now();
+    const entries = fs
+      .readdirSync(outDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.endsWith(".log"))
+      .map((e) => {
+        const full = path.join(outDir, e.name);
+        try {
+          return { full, mtimeMs: fs.statSync(full).mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    for (let i = 0; i < entries.length; i += 1) {
+      if (now - entries[i].mtimeMs > TOOL_OUTPUT_TTL_MS || i >= TOOL_OUTPUT_MAX_FILES) {
+        try {
+          fs.rmSync(entries[i].full, { force: true });
+        } catch {
+          // catch-ok: 清理陈旧转储日志尽力而为，不阻断会话初始化
+        }
+      }
+    }
+  } catch {
+    // catch-ok: 目录尚未创建或受限时静默跳过
+  }
+}
+
+function countKeptTailTurns(branchEntries, firstKeptEntryId) {
+  if (!Array.isArray(branchEntries) || branchEntries.length === 0 || !firstKeptEntryId) return 0;
+  const startIdx = branchEntries.findIndex((entry) => entry?.id === firstKeptEntryId);
+  if (startIdx === -1) return 0;
+  let userTurns = 0;
+  for (let i = startIdx; i < branchEntries.length; i += 1) {
+    if (branchEntries[i]?.message?.role === "user") userTurns += 1;
+  }
+  return userTurns;
+}
+
+/**
+ * 在 session_before_compact 阶段就地裁剪 CompactionPreparation 中：
+ * 1) 6 轮之前的巨型工具输出文本（同时将附带图片转为轻量文本占位，不再原样回塞大图）；
+ * 2) 全部待摘要历史 toolResult 中的图片块（替换为轻量文本占位）；
+ * 3) 待摘要 assistant 中的巨型 toolCall.arguments（> 4000 字符按头尾截断，保留 path 等元信息）。
+ * 所有改动均通过浅拷贝替换 preparation 数组元素，不破坏持久化历史记录。
+ */
+export function pruneOldCompactionOutputs(preparation, branchEntries, options = {}) {
+  if (!preparation || !Array.isArray(preparation.messagesToSummarize)) {
+    return { prunedCount: 0 };
+  }
+
+  const keepRecentTurns = Math.max(1, Number(options.keepRecentTurns ?? DEFAULT_COMPACT_KEEP_RECENT_TURNS));
+  const effectiveByteLimit =
+    typeof options.spillByteLimit === "number" && options.spillByteLimit > 0
+      ? options.spillByteLimit
+      : DEFAULT_SPILL_BYTE_LIMIT;
+  const effectiveLineLimit =
+    typeof options.spillLineLimit === "number" && options.spillLineLimit > 0
+      ? options.spillLineLimit
+      : DEFAULT_SPILL_LINE_LIMIT;
+  const maxToolCallArgChars =
+    typeof options.maxToolCallArgChars === "number" && options.maxToolCallArgChars > 0
+      ? options.maxToolCallArgChars
+      : DEFAULT_TOOL_CALL_ARGS_MAX_CHARS;
+
+  const summaryMsgs = preparation.messagesToSummarize;
+  const prefixMsgs = Array.isArray(preparation.turnPrefixMessages) ? preparation.turnPrefixMessages : [];
+  const allPrep = [...summaryMsgs, ...prefixMsgs];
+  if (allPrep.length === 0) return { prunedCount: 0 };
+
+  const toolCallMeta = collectToolCallMetadata(allPrep);
+  const sessPrefix = spillSessionPrefix(options.sessionId);
+
+  const computeBoundary = (role) => {
+    const indices = [];
+    let cur = -1;
+    for (const msg of allPrep) {
+      if (msg?.role === role || cur === -1) cur += 1;
+      indices.push(cur);
+    }
+    let keptTail = 0;
+    if (role === "user") {
+      keptTail = countKeptTailTurns(branchEntries, preparation.firstKeptEntryId);
+    } else if (Array.isArray(branchEntries) && preparation.firstKeptEntryId) {
+      const startIdx = branchEntries.findIndex((entry) => entry?.id === preparation.firstKeptEntryId);
+      if (startIdx !== -1) {
+        for (let i = startIdx; i < branchEntries.length; i += 1) {
+          if (branchEntries[i]?.message?.role === "assistant") keptTail += 1;
+        }
+      }
+    }
+    const total = cur + 1 + keptTail;
+    return { indices, cutoff: total - keepRecentTurns };
+  };
+
+  // 先按 user 轮次判断；若单 prompt 自主长任务只有 1 个 user 消息导致 cutoff <= 0，自动回退按 assistant 步数裁剪
+  const hasUser = allPrep.some((msg) => msg?.role === "user");
+  let chosen = hasUser ? computeBoundary("user") : computeBoundary("assistant");
+  if (chosen.cutoff <= 0 && hasUser && allPrep.some((msg) => msg?.role === "assistant")) {
+    const byStep = computeBoundary("assistant");
+    if (byStep.cutoff > 0) chosen = byStep;
+  }
+  const msgTurnIndex = chosen.indices;
+  const cutoffTurnExclusive = chosen.cutoff;
+
+  let textPrunedCount = 0;
+  let prunedImages = 0;
+  const pruneTargetArray = (arr, offset) => {
+    if (cutoffTurnExclusive <= 0) return;
+    for (let i = 0; i < arr.length; i += 1) {
+      const turnIdx = msgTurnIndex[offset + i];
+      if (turnIdx >= cutoffTurnExclusive) continue;
+
+      const msg = arr[i];
+      if (!msg || msg.role !== "toolResult" || options.protectedCalls?.has(msg.toolCallId)) continue;
+      const extracted = extractTextFromContent(msg.content);
+      if (!extracted) continue;
+      if (extracted.text.includes(`${HYGIENE_MARKER} 已裁剪 6 轮前`)) continue;
+
+      const toolName = String(msg.toolName ?? toolCallMeta.get(msg.toolCallId)?.toolName ?? "unknown");
+      const filePath = resolveToolResultFilePath(msg, toolCallMeta);
+      const alreadySpilled = extracted.text.includes(`${HYGIENE_MARKER} 工具输出超限`);
+      const totalBytes = Buffer.byteLength(extracted.text, "utf8");
+      const lines = extracted.text.split(/\r?\n/);
+
+      if (alreadySpilled) {
+        if (extracted.text.length <= COMPACT_REPRUNE_CHAR_THRESHOLD) continue;
+        const pathMatch = extracted.text.match(/完整路径:\s*(.+)/);
+        const spilledRef = pathMatch ? `\n完整原文转储: ${pathMatch[1].trim()}` : "";
+        const compactHead = clipLongLines(lines.slice(0, 8)).join("\n");
+        const compactTail = lines.length > 14 ? `\n\n${clipLongLines(lines.slice(-5)).join("\n")}` : "";
+        const safeNonText = sanitizeNonTextBlocksForCompaction(extracted.nonTextBlocks, { toolName, filePath });
+        prunedImages += safeNonText.replacedImages;
+        arr[i] = {
+          ...msg,
+          content: [
+            {
+              type: "text",
+              text: `${compactHead}\n\n${HYGIENE_MARKER} 已裁剪 6 轮前已溢写预览（tool=${toolName}），降低摘要上下文开销。${spilledRef}${compactTail}`
+            },
+            ...safeNonText.blocks
+          ]
+        };
+        textPrunedCount += 1;
+        continue;
+      }
+      if (totalBytes <= effectiveByteLimit && lines.length <= effectiveLineLimit) continue;
+
+      const safeId = sanitizeToolCallId(msg.toolCallId);
+      const candidateNames = sessPrefix ? [`${sessPrefix}_${safeId}.log`, `${safeId}.log`] : [`${safeId}.log`];
+      let existingAbs = "";
+      if (options.cwd) {
+        const cwdResolved = path.resolve(options.cwd);
+        outer: for (const dir of listProjectRuntimeCandidateDirs(cwdResolved, { defaultSubdir: "tool-outputs" })) {
+          for (const name of candidateNames) {
+            const cand = path.join(dir, name);
+            if (fs.existsSync(cand)) {
+              existingAbs = cand;
+              break outer;
+            }
+          }
+        }
+      }
+      const existingNote = existingAbs ? `\n历史转储文件: ${existingAbs}` : "";
+      const head = clipLongLines(lines.slice(0, COMPACT_PRUNED_HEAD_LINES)).join("\n");
+      const tail =
+        lines.length > COMPACT_PRUNED_HEAD_LINES + COMPACT_PRUNED_TAIL_LINES
+          ? `\n\n${clipLongLines(lines.slice(-COMPACT_PRUNED_TAIL_LINES)).join("\n")}`
+          : "";
+      const notice =
+        `\n\n${HYGIENE_MARKER} 已裁剪 6 轮前巨型工具输出（tool=${toolName}，原始 ${lines.length} 行 / ${totalBytes} 字节），防止摘要上下文溢出。${existingNote}`;
+      const safeNonText = sanitizeNonTextBlocksForCompaction(extracted.nonTextBlocks, { toolName, filePath });
+      prunedImages += safeNonText.replacedImages;
+
+      arr[i] = {
+        ...msg,
+        content: [{ type: "text", text: `${head}${notice}${tail}` }, ...safeNonText.blocks]
+      };
+      textPrunedCount += 1;
+    }
+  };
+
+  pruneTargetArray(summaryMsgs, 0);
+  pruneTargetArray(prefixMsgs, summaryMsgs.length);
+
+  // 无条件对全部待摘要消息执行历史图片占位化 + 巨型 toolCall.arguments 头尾截断，防摘要请求膨胀卡死
+  const sumSan = sanitizeCompactionArray(summaryMsgs, toolCallMeta, { maxToolCallArgChars });
+  const preSan = sanitizeCompactionArray(prefixMsgs, toolCallMeta, { maxToolCallArgChars });
+  prunedImages += sumSan.prunedImages + preSan.prunedImages;
+  const prunedToolCalls = sumSan.prunedToolCalls + preSan.prunedToolCalls;
+
+  return {
+    prunedCount: textPrunedCount + prunedImages + prunedToolCalls,
+    prunedImages,
+    prunedToolCalls
   };
 }

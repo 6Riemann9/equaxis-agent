@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 
-// 同进程持有中的规范化锁路径计数，用于 withFileLease / withFileLeaseSync 安全重入防自死锁
-const HELD_IN_PROCESS = new Map();
+// 按异步执行上下文隔离的可重入锁集合：
+// - 同一 async/sync 调用链内部嵌套调用 withFileLease / withFileLeaseSync 可安全重入防自死锁；
+// - 同进程两个独立并发异步任务拥有各自独立的 ALS 上下文，严格互斥排队，绝不互相击穿。
+const LEASE_CONTEXT = new AsyncLocalStorage();
 
 function normalizeLeaseKey(file) {
   const resolved = path.resolve(String(file));
@@ -40,19 +43,14 @@ export function acquireFileLease(file, options = {}) {
   const tmp = file + "." + nonce;
   const data = JSON.stringify({ pid: process.pid, nonce, at: Date.now() });
   fs.writeFileSync(tmp, data, { flag: "wx", mode: 0o600 });
-  const key = normalizeLeaseKey(file);
   try {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         fs.linkSync(tmp, file);
-        HELD_IN_PROCESS.set(key, (HELD_IN_PROCESS.get(key) ?? 0) + 1);
         let released = false;
         return () => {
           if (released) return;
           released = true;
-          const prev = HELD_IN_PROCESS.get(key) ?? 0;
-          if (prev <= 1) HELD_IN_PROCESS.delete(key);
-          else HELD_IN_PROCESS.set(key, prev - 1);
           tryUnlinkIfMatches(file, data);
         };
       } catch (e) {
@@ -91,16 +89,10 @@ export function acquireFileLease(file, options = {}) {
 
 export async function withFileLease(file, fn, timeoutMs = 10000, options = {}) {
   const key = normalizeLeaseKey(file);
-  if ((HELD_IN_PROCESS.get(key) ?? 0) > 0) {
-    // 同进程可重入，避免嵌套调用产生自死锁
-    HELD_IN_PROCESS.set(key, (HELD_IN_PROCESS.get(key) ?? 0) + 1);
-    try {
-      return await fn();
-    } finally {
-      const prev = HELD_IN_PROCESS.get(key) ?? 0;
-      if (prev <= 1) HELD_IN_PROCESS.delete(key);
-      else HELD_IN_PROCESS.set(key, prev - 1);
-    }
+  const held = LEASE_CONTEXT.getStore();
+  if (held?.has(key)) {
+    // 同一异步执行链路内部嵌套重入，避免自死锁
+    return await fn();
   }
   const until = Date.now() + timeoutMs;
   do {
@@ -111,8 +103,10 @@ export async function withFileLease(file, fn, timeoutMs = 10000, options = {}) {
       if (e?.code !== "ENOENT") throw e;
     }
     if (release) {
+      const nextHeld = new Set(held ?? []);
+      nextHeld.add(key);
       try {
-        return await fn();
+        return await LEASE_CONTEXT.run(nextHeld, fn);
       } finally {
         release();
       }
@@ -123,20 +117,14 @@ export async function withFileLease(file, fn, timeoutMs = 10000, options = {}) {
 }
 
 /**
- * 同步版本文件租约保护（支持同进程重入，跨进程冲突时带短暂退避重试），
+ * 同步版本文件租约保护（支持同一执行链路重入，跨进程/并发异步冲突时带短暂退避重试），
  * 适用于 task-store / goal-state 等同步落盘存储防并发覆盖撕裂。
  */
 export function withFileLeaseSync(file, fn, { timeoutMs = 3000, staleTtlMs = 30_000 } = {}) {
   const key = normalizeLeaseKey(file);
-  if ((HELD_IN_PROCESS.get(key) ?? 0) > 0) {
-    HELD_IN_PROCESS.set(key, (HELD_IN_PROCESS.get(key) ?? 0) + 1);
-    try {
-      return fn();
-    } finally {
-      const prev = HELD_IN_PROCESS.get(key) ?? 0;
-      if (prev <= 1) HELD_IN_PROCESS.delete(key);
-      else HELD_IN_PROCESS.set(key, prev - 1);
-    }
+  const held = LEASE_CONTEXT.getStore();
+  if (held?.has(key)) {
+    return fn();
   }
   const until = Date.now() + timeoutMs;
   const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
@@ -148,8 +136,10 @@ export function withFileLeaseSync(file, fn, { timeoutMs = 3000, staleTtlMs = 30_
       if (e?.code !== "ENOENT") throw e;
     }
     if (release) {
+      const nextHeld = new Set(held ?? []);
+      nextHeld.add(key);
       try {
-        return fn();
+        return LEASE_CONTEXT.run(nextHeld, fn);
       } finally {
         release();
       }

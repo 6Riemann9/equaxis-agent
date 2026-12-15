@@ -25,7 +25,8 @@ import {
   ensureMemoryLayout,
   executeMemoryCommand,
   isCountedMemoryPath,
-  isProtectedMemoryTarget
+  isProtectedMemoryTarget,
+  withMemoryWriteLock
 } from "./store.mjs";
 import { appendTranscriptTurn, listTranscriptSessions, readRecentTranscripts } from "./transcripts.mjs";
 import { buildWikiGraph, queryWikiEntity } from "./wiki-graph.mjs";
@@ -430,23 +431,28 @@ export function createFileMemoryPort(options = {}) {
       }
 
       const fileLimit = Number(entry.maxFiles ?? maxFiles);
-      const alreadyExists = fs.existsSync(prechecked.realPath);
-      if (!alreadyExists && isCountedMemoryPath(prechecked.relPath)) {
-        if (countMemoryFiles(memoryRoot) >= fileLimit) {
-          return { ok: false, stored: false, reason: "limit_exceeded" };
+      const checked = withMemoryWriteLock(memoryRoot, () => {
+        const alreadyExists = fs.existsSync(prechecked.realPath);
+        if (!alreadyExists && isCountedMemoryPath(prechecked.relPath)) {
+          if (countMemoryFiles(memoryRoot) >= fileLimit) {
+            return { limitExceeded: true };
+          }
         }
-      }
-
-      ensureMemoryLayout(memoryRoot);
-      const checked = assertMemoryPathInside(memoryRoot, prechecked.relPath);
-      atomicWriteFile(checked.realPath, fileText);
-      const files = scanMemoryFiles(memoryRoot, { maxFiles: Infinity, includeWiki: true, now: getNowMs() });
-      const existingIdx = readMemoryIndex(memoryRoot);
-      const nextIndex = buildMemoryIndexContent({
-        existingIndexRaw: existingIdx.content,
-        files
+        ensureMemoryLayout(memoryRoot);
+        const targetChecked = assertMemoryPathInside(memoryRoot, prechecked.relPath);
+        atomicWriteFile(targetChecked.realPath, fileText);
+        const files = scanMemoryFiles(memoryRoot, { maxFiles: Infinity, includeWiki: true, now: getNowMs() });
+        const existingIdx = readMemoryIndex(memoryRoot);
+        const nextIndex = buildMemoryIndexContent({
+          existingIndexRaw: existingIdx.content,
+          files
+        });
+        atomicWriteFile(path.join(memoryRoot, "MEMORY.md"), nextIndex);
+        return targetChecked;
       });
-      atomicWriteFile(path.join(memoryRoot, "MEMORY.md"), nextIndex);
+      if (checked?.limitExceeded) {
+        return { ok: false, stored: false, reason: "limit_exceeded" };
+      }
 
       return {
         ok: true,
@@ -566,11 +572,30 @@ export function createFileMemoryPort(options = {}) {
         parts.push("## Relevant Notes", ...relevant.map(formatRelevantNote));
       }
 
-      const ending = shared+"\n</equaxis_memory>";
+      const openTag = "<equaxis_memory>";
+      const closeTag = "\n</equaxis_memory>";
+      const truncNotice = "\n[truncated to memory context budget]";
+      const ending = shared + closeTag;
       const body = parts.join("\n");
-      const truncatedByBudget = body.length+ending.length>budget;
-      const closing = (truncatedByBudget ? "\n[truncated to memory context budget]" : "")+ending;
-      const text = (body.slice(0,Math.max(0,budget-closing.length))+closing).slice(0,budget);
+      const truncatedByBudget = body.length + ending.length > budget;
+      let text;
+      if (!truncatedByBudget) {
+        text = body + ending;
+      } else {
+        // 截断预算时严格保底闭合 </equaxis_memory> 标签，防止切飞闭合标签导致下游控制块剥离失效
+        const effectiveBudget = Math.max(budget, openTag.length + closeTag.length);
+        let sharedPart = shared;
+        let noticePart = truncNotice;
+        if (openTag.length + noticePart.length + sharedPart.length + closeTag.length > effectiveBudget) {
+          sharedPart = sharedPart.slice(0, Math.max(0, effectiveBudget - openTag.length - noticePart.length - closeTag.length));
+        }
+        if (openTag.length + noticePart.length + sharedPart.length + closeTag.length > effectiveBudget) {
+          noticePart = "";
+        }
+        const suffix = noticePart + sharedPart + closeTag;
+        const maxBodyLen = Math.max(openTag.length, effectiveBudget - suffix.length);
+        text = body.slice(0, maxBodyLen) + suffix;
+      }
 
       return {
         empty: false,

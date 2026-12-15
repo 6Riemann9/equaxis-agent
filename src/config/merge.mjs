@@ -149,11 +149,11 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
     ["providers", "thinking", "budgets"],
     ["providers", "deepseek"], ["providers", "openai"], ["providers", "anthropic"],
     ["runtime", "services"], ["runtime", "gates"],
-    ["reliability", "trace"], ["reliability", "approval"], ["reliability", "limits"], ["reliability", "toolRouting"],
-    ["reliability", "costBrake"], ["reliability", "commandAllowlist"], ["reliability", "checkpoints"],
+    ["reliability", "trace"], ["reliability", "approval"], ["reliability", "approval", "webQueue"], ["reliability", "limits"], ["reliability", "toolRouting"],
+    ["reliability", "costBrake"], ["reliability", "commandAllowlist"], ["reliability", "checkpoints"], ["reliability", "promptInjection"],
     ["protocols", "lsp"], ["protocols", "dap"],
     ["plan", "planner"], ["swarm", "worker"],
-    ["memory", "crossProject"], ["memory", "governance"], ["memory", "dream"], ["memory", "segmentation"],
+    ["memory", "crossProject"], ["memory", "governance"], ["memory", "governance", "retentionDays"], ["memory", "dream"], ["memory", "segmentation"], ["memory", "sideQuery"],
     ["goalState", "defaultQuota"], ["goalState", "autoWake"],
     ["subagents", "budgets"], ["subagents", "persistence"], ["subagents", "isolation"], ["subagents", "evidence"],
     ["compaction", "contextHygiene"],
@@ -171,9 +171,15 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
       assertKnownKeys(normalizedCustom[section], `custom.${section}`, base[section], configPath, extra);
     }
   }
-  for (const [section, sub] of SUB_SECTIONS) {
-    if (normalizedCustom[section]?.[sub]) {
-      assertKnownKeys(normalizedCustom[section][sub], `custom.${section}.${sub}`, base[section]?.[sub], configPath);
+  for (const pathSegments of SUB_SECTIONS) {
+    let customCursor = normalizedCustom;
+    let baseCursor = base;
+    for (const seg of pathSegments) {
+      customCursor = customCursor && typeof customCursor === "object" ? customCursor[seg] : undefined;
+      baseCursor = baseCursor && typeof baseCursor === "object" ? baseCursor[seg] : undefined;
+    }
+    if (customCursor && typeof customCursor === "object" && !Array.isArray(customCursor)) {
+      assertKnownKeys(customCursor, `custom.${pathSegments.join(".")}`, baseCursor, configPath);
     }
   }
 
@@ -187,7 +193,11 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
     },
     crossProject: { ...base.memory.crossProject, ...(normalizedCustom.memory?.crossProject ?? {}) },
     dream: { ...base.memory.dream, ...(normalizedCustom.memory?.dream ?? {}) },
-    segmentation: { ...base.memory.segmentation, ...(normalizedCustom.memory?.segmentation ?? {}) }
+    segmentation: { ...base.memory.segmentation, ...(normalizedCustom.memory?.segmentation ?? {}) },
+    sideQuery: {
+      ...(base.memory.sideQuery ?? { enabled: false, provider: "", model: "" }),
+      ...(normalizedCustom.memory?.sideQuery ?? {})
+    }
   };
   stripLegacyFields({ memory: mergedMemory });
   const sanitizedCustomReliability = { ...(normalizedCustom.reliability ?? {}) };
@@ -225,12 +235,20 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
       approval: {
         ...base.reliability.approval,
         ...(normalizedCustom.reliability?.approval ?? {}),
+        webQueue: {
+          ...(base.reliability?.approval?.webQueue ?? { enabled: true, timeoutMs: 60000 }),
+          ...(normalizedCustom.reliability?.approval?.webQueue ?? {})
+        },
         externalEditRoots: unionArrays(base.reliability.approval.externalEditRoots, normalizedCustom.reliability?.approval?.externalEditRoots)
       },
       limits: { ...base.reliability.limits, ...(normalizedCustom.reliability?.limits ?? {}) },
       toolRouting: { ...base.reliability.toolRouting, ...(normalizedCustom.reliability?.toolRouting ?? {}) },
       costBrake: { ...base.reliability.costBrake, ...(normalizedCustom.reliability?.costBrake ?? {}) },
       checkpoints: { ...base.reliability.checkpoints, ...(normalizedCustom.reliability?.checkpoints ?? {}) },
+      promptInjection: {
+        ...(base.reliability?.promptInjection ?? { enabled: true, mode: "block", minSeverity: "high" }),
+        ...(normalizedCustom.reliability?.promptInjection ?? {})
+      },
       commandAllowlist: {
         ...base.reliability.commandAllowlist,
         ...(normalizedCustom.reliability?.commandAllowlist ?? {}),
@@ -303,9 +321,19 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
       ssh: { ...base.sandbox.ssh, ...(normalizedCustom.sandbox?.ssh ?? {}) }
     },
     observability: {
+      persistMinLevel: "info",
+      localContentLink: true,
+      captureLocalLlmIo: "redacted",
+      maxPayloadDirBytes: 100 * 1024 * 1024,
+      maxPayloadFiles: 200,
       ...base.observability,
       ...(normalizedCustom.observability ?? {}),
       otlp: {
+        capturePrompts: false,
+        captureResponses: false,
+        captureTools: false,
+        captureThinking: false,
+        maxContentBytes: 16384,
         ...base.observability.otlp,
         ...(normalizedCustom.observability?.otlp ?? {}),
         headers: {

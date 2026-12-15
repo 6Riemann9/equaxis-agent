@@ -124,11 +124,34 @@ test("freeze blocks edits, wrong digests and overlapping or repeated tool calls 
   for (const ev of [run,{...stage,toolName:"edit"},{...stage,input:{...stage.input,content:"changed"}}]) {
     assert.equal(freezeTools(check).allow(ev),false);
   }
+  // P1-23: 并行发出 write + 精确 bash 时拒绝未就绪 bash，但不应把正在进行的 write 打死为 closed
   const race=freezeTools(check);
   assert.ok(race.allow(stage));
   assert.equal(race.allow(run),false);
   race.result({toolCallId:"w"});
+  assert.equal(race.allow(run),true);
   assert.equal(race.allow(run),false);
+
+  // 反向并行（stage 阶段先收到精确 bash 再收到 write）同样拒绝未就绪 bash 但不锁死 stage
+  const reverseRace=freezeTools(check);
+  assert.equal(reverseRace.allow(run),false);
+  assert.ok(reverseRace.allow(stage));
+  reverseRace.result({toolCallId:"w"});
+  assert.ok(reverseRace.allow(run));
+  assert.equal(reverseRace.allow(run),false);
+
+  // writing 期间若出现越权工具（edit 或非目标 bash）或 write 失败，仍永久关闭
+  const tampered=freezeTools(check);
+  assert.ok(tampered.allow(stage));
+  assert.equal(tampered.allow({toolCallId:"e",toolName:"edit",input:{path:"sum.mjs"}}),false);
+  tampered.result({toolCallId:"w"});
+  assert.equal(tampered.allow(run),false);
+
+  const failedWrite=freezeTools(check);
+  assert.ok(failedWrite.allow(stage));
+  failedWrite.result({toolCallId:"w",isError:true});
+  assert.equal(failedWrite.allow(run),false);
+
   const valid=freezeTools(check);
   assert.ok(valid.allow(stage));
   valid.result({toolCallId:"w"});

@@ -178,11 +178,8 @@ test("full profile loads all extensions with lazy defaultActive: false tools and
       assert.equal(activeBefore.has(deferred), false, `${deferred} 默认不应预注入模型上下文`);
     }
 
-    const { hasFirecrawlApiKey } = await import("../.pi/extensions/vendor/my-pi-setup/extensions/firecrawl-search/index.ts");
-    if (!hasFirecrawlApiKey()) {
-      for (const fcTool of ["search", "crawl", "scrape"]) {
-        assert.equal(allToolNames.has(fcTool), false, `未配置 FIRECRAWL_API_KEY 时不得注册 ${fcTool}`);
-      }
+    for (const fcTool of ["search", "crawl", "scrape"]) {
+      assert.equal(allToolNames.has(fcTool), false, `已移除 vendored firecrawl-search 后不得注册 ${fcTool}`);
     }
 
     // 量化校验：full 模式下初始活跃工具 Schema 字符数依然控制在 13,500 chars 以内

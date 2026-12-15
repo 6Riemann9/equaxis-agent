@@ -1,0 +1,656 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
+import contextHygieneExtension, {
+  pruneOldCompactionOutputs,
+  resolveSpillRelPath
+} from "../.pi/extensions/context-hygiene.ts";
+import equaxisGoalState from "../.pi/extensions/goal-state.ts";
+import equaxisTaskTodos from "../.pi/extensions/task-todos.ts";
+import {
+  DEFAULT_IMAGE_TOTAL_BASE64_BYTES,
+  estimateMessagesPayloadBytes,
+  projectMultimodalContext,
+  truncateToolCallArguments
+} from "../src/context-hygiene-media.mjs";
+import { buildWorkingStateCapsule } from "../src/context-hygiene-state.mjs";
+import { BLIND_REVIEW, lockedCheck } from "../src/double-blind.mjs";
+import { resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
+import { createGoalStore } from "../src/goal-state.mjs";
+
+function mkTempDir(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(async () => {
+    await resetTelemetryHubs();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  });
+  return dir;
+}
+
+function createFakePi() {
+  const handlers = new Map();
+  const tools = new Map();
+  const entries = [];
+  const eventListeners = new Map();
+  const pi = {
+    on(event, fn) {
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(fn);
+    },
+    registerTool(def) {
+      tools.set(def.name, def);
+    },
+    registerCommand() {},
+    appendEntry(customType, data) {
+      entries.push({ type: "custom", customType, data });
+    },
+    getActiveTools: () => [],
+    events: {
+      on(name, fn) {
+        if (!eventListeners.has(name)) eventListeners.set(name, new Set());
+        eventListeners.get(name).add(fn);
+        return () => eventListeners.get(name)?.delete(fn);
+      },
+      emit(name, payload) {
+        for (const fn of [...(eventListeners.get(name) ?? [])]) fn(payload);
+      }
+    }
+  };
+  async function emit(eventName, event, ctx) {
+    let last;
+    for (const fn of handlers.get(eventName) ?? []) {
+      last = await fn(event, ctx);
+    }
+    return last;
+  }
+  return { pi, handlers, tools, entries, eventListeners, emit };
+}
+
+function makeReadImagePair(id, filePath, base64Len, mimeType = "image/png") {
+  const data = "A".repeat(base64Len);
+  return [
+    {
+      role: "assistant",
+      content: [{ type: "toolCall", id, name: "read", arguments: { path: filePath } }]
+    },
+    {
+      role: "toolResult",
+      toolCallId: id,
+      toolName: "read",
+      content: [
+        { type: "text", text: `Read image file [${mimeType}]` },
+        { type: "image", data, mimeType }
+      ]
+    }
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// 1. 多模态旧图投影淘汰 + 压缩摘要图片占位 & 巨型 toolCall 参数截断
+// ---------------------------------------------------------------------------
+
+test("Req 1A: projectMultimodalContext evicts stale turns and enforces 2.2 MiB base64 budget without mutating source", () => {
+  const userImg = { type: "image", data: "U".repeat(50_000), mimeType: "image/jpeg" };
+  const msgs = [
+    { role: "user", content: [{ type: "text", text: "inspect screenshots" }, userImg] },
+    ...makeReadImagePair("img-1", "assets\\shot1.png", 100_000, "image/png"),
+    ...makeReadImagePair("img-2", "assets/shot2.png", 1_400_000, "image/png"),
+    ...makeReadImagePair("img-3", "assets/shot3.png", 1_200_000, "image/webp")
+  ];
+  const snapshot = JSON.stringify(msgs);
+
+  // 3 个工具回合：默认保留最近 2 回合 (img-2, img-3)，且默认总预算 2.2 MiB；
+  // img-3 (1.2M) 保留；img-2 (1.4M) 加上 img-3 超 2.2 MiB -> 预算淘汰；img-1 超过 2 回合 -> 旧轮次淘汰
+  const res = projectMultimodalContext(msgs);
+  assert.equal(JSON.stringify(msgs), snapshot, "source messages must never be mutated");
+  assert.equal(res.evictedCount, 2);
+  assert.equal(res.keptImageCount, 1);
+  assert.equal(res.keptImageBytes, 1_200_000);
+  assert.ok(res.keptImageBytes <= DEFAULT_IMAGE_TOTAL_BASE64_BYTES);
+
+  // 用户自身上传的图片必须原样保留
+  assert.equal(res.messages[0].content[1].type, "image");
+  assert.equal(res.messages[0].content[1].data.length, 50_000);
+
+  // img-1：旧轮次淘汰，含规范化正斜杠路径、mime、bytes 与重 read 提示
+  const img1Placeholder = res.messages[2].content[1];
+  assert.equal(img1Placeholder.type, "text");
+  assert.match(img1Placeholder.text, /path=assets\/shot1\.png/);
+  assert.match(img1Placeholder.text, /mime=image\/png/);
+  assert.match(img1Placeholder.text, /bytes=100000/);
+  assert.match(img1Placeholder.text, /reason=stale_turn/);
+  assert.match(img1Placeholder.text, /read\(\{ path: "assets\/shot1\.png" \}\)/);
+
+  // img-2：在最近 2 回合内但超出 2.2 MiB 总预算被淘汰
+  const img2Placeholder = res.messages[4].content[1];
+  assert.equal(img2Placeholder.type, "text");
+  assert.match(img2Placeholder.text, /path=assets\/shot2\.png/);
+  assert.match(img2Placeholder.text, /reason=budget_exceeded/);
+
+  // img-3：最新回合且在预算内，保留原图块
+  assert.equal(res.messages[6].content[1].type, "image");
+  assert.equal(res.messages[6].content[1].mimeType, "image/webp");
+
+  // 追问同一张图（仅 2 个 user 回合且预算足够）不得误淘汰上一轮的图片
+  const followupMsgs = [
+    { role: "user", content: [{ type: "text", text: "open ui.png" }] },
+    ...makeReadImagePair("f1", "ui.png", 50_000, "image/png"),
+    { role: "assistant", content: [{ type: "text", text: "I see a red button" }] },
+    { role: "user", content: [{ type: "text", text: "what color is its border?" }] }
+  ];
+  const followupRes = projectMultimodalContext(followupMsgs);
+  assert.equal(followupRes.evictedCount, 0);
+  assert.equal(followupRes.messages, followupMsgs, "unchanged projection must preserve input reference");
+});
+
+test("Req 1B: pruneOldCompactionOutputs strips all toolResult images and truncates giant toolCall.arguments in copies", () => {
+  const hugeContent = "HEAD_MARKER_" + "x".repeat(25_000) + "_TAIL_MARKER";
+  const hugeCmd = "echo START && " + "y".repeat(9_000) + " && echo END";
+  const originalWriteCall = {
+    type: "toolCall",
+    id: "w1",
+    name: "write",
+    arguments: { path: "src/generated.ts", content: hugeContent }
+  };
+  const originalMultiEditCall = {
+    type: "toolCall",
+    id: "m1",
+    name: "multi_edit",
+    arguments: {
+      files: [
+        { path: "src/a.ts", edits: [{ oldText: "A".repeat(4000), newText: "B".repeat(4000) }] },
+        { path: "src/b.ts", edits: [{ oldText: "old", newText: "new" }] }
+      ]
+    }
+  };
+  const originalBashCall = {
+    type: "toolCall",
+    id: "b1",
+    name: "bash",
+    arguments: { command: hugeCmd }
+  };
+  const originalImgResult = {
+    role: "toolResult",
+    toolCallId: "img-call",
+    toolName: "read",
+    content: [
+      { type: "text", text: "A".repeat(40_000) },
+      { type: "image", data: "Z".repeat(200_000), mimeType: "image/png" }
+    ]
+  };
+  const prefixImgResult = {
+    role: "toolResult",
+    toolCallId: "prefix-img",
+    toolName: "read",
+    content: [{ type: "image", data: "P".repeat(120_000), mimeType: "image/jpeg" }]
+  };
+
+  // 即使只有 2 轮（< 6 轮 cutoff），摘要源中的图片和巨型 toolCall 参数也必须被安全裁剪
+  const prep = {
+    messagesToSummarize: [
+      { role: "user", content: "edit files and inspect image" },
+      { role: "assistant", content: [originalWriteCall, originalMultiEditCall, originalBashCall] },
+      { role: "assistant", content: [{ type: "toolCall", id: "img-call", name: "read", arguments: { path: "docs/arch.png" } }] },
+      originalImgResult
+    ],
+    turnPrefixMessages: [
+      { role: "assistant", content: [{ type: "toolCall", id: "prefix-img", name: "read", arguments: { path: "docs/snap.jpg" } }] },
+      prefixImgResult
+    ]
+  };
+
+  const writeSnapshot = JSON.stringify(originalWriteCall);
+  const imgSnapshot = JSON.stringify(originalImgResult);
+
+  const res = pruneOldCompactionOutputs(prep, [], { keepRecentTurns: 6 });
+  assert.ok(res.prunedImages >= 2, "must replace image blocks in both messagesToSummarize and turnPrefixMessages");
+  assert.equal(res.prunedToolCalls, 3, "must truncate write, multi_edit, and bash oversized arguments");
+
+  // 原对象绝不被就地篡改
+  assert.equal(JSON.stringify(originalWriteCall), writeSnapshot);
+  assert.equal(JSON.stringify(originalImgResult), imgSnapshot);
+
+  // 截断后的 write 保留 path 及头尾标记，且总序列化长度受控
+  const prunedWrite = prep.messagesToSummarize[1].content[0];
+  assert.equal(prunedWrite.arguments.path, "src/generated.ts");
+  assert.match(prunedWrite.arguments.content, /HEAD_MARKER_/);
+  assert.match(prunedWrite.arguments.content, /_TAIL_MARKER/);
+  assert.ok(JSON.stringify(prunedWrite.arguments).length <= 4000);
+
+  // 截断后的 multi_edit 保留全部修改文件路径，确保 buildWorkingStateCapsule 不丢文件
+  const prunedMulti = prep.messagesToSummarize[1].content[1];
+  assert.deepEqual(prunedMulti.arguments.files.map((f) => f.path), ["src/a.ts", "src/b.ts"]);
+  assert.ok(JSON.stringify(prunedMulti.arguments).length <= 4000);
+
+  // 截断后的 bash 保留头尾命令
+  const prunedBash = prep.messagesToSummarize[1].content[2];
+  assert.match(prunedBash.arguments.command, /echo START/);
+  assert.match(prunedBash.arguments.command, /echo END/);
+  assert.ok(JSON.stringify(prunedBash.arguments).length <= 4000);
+
+  // 两个 toolResult 中不再有任何 image 块，均被替换为带路径/mime/bytes 的轻量文本占位
+  assert.equal(prep.messagesToSummarize[3].content.some((b) => b.type === "image"), false);
+  assert.match(prep.messagesToSummarize[3].content[1].text, /path=docs\/arch\.png/);
+  assert.match(prep.messagesToSummarize[3].content[1].text, /mime=image\/png/);
+
+  assert.equal(prep.turnPrefixMessages[1].content.some((b) => b.type === "image"), false);
+  assert.match(prep.turnPrefixMessages[1].content[0].text, /path=docs\/snap\.jpg/);
+  assert.match(prep.turnPrefixMessages[1].content[0].text, /mime=image\/jpeg/);
+
+  // 直接校验 truncateToolCallArguments 小参数返回 null 不做无谓拷贝
+  assert.equal(truncateToolCallArguments("write", { path: "a.ts", content: "short" }), null);
+});
+
+// ---------------------------------------------------------------------------
+// 2. buildWorkingStateCapsule 回补真实 Pi preparation.fileOps.edited 与活跃 Goal
+// ---------------------------------------------------------------------------
+
+test("Req 2: buildWorkingStateCapsule populates Pi fileOps.edited Set (without needing .modified) and reads active Goal", (t) => {
+  const cwd = mkTempDir(t, "eq-capsule-fileops-");
+  const goalStore = createGoalStore({ projectRoot: cwd });
+  goalStore.activateGoal({ id: "g-ship", objective: "Stabilize compaction pipeline" });
+
+  // 真实 Pi prepareCompaction 生成的 fileOps 仅有 { read, written, edited }，不存在 .modified
+  const fileOps = { read: new Set(["src/multi.ts", "src/readonly.ts"]), written: new Set(["src/new.ts"]), edited: new Set() };
+
+  const prep = {
+    messagesToSummarize: [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "toolCall",
+            id: "me1",
+            name: "multi_edit",
+            arguments: { files: [{ path: "src/multi.ts", edits: [] }, { path: "src/patch.ts", edits: [] }] }
+          }
+        ]
+      }
+    ],
+    turnPrefixMessages: [],
+    fileOps
+  };
+
+  const capsule = buildWorkingStateCapsule({ cwd, sessionId: "sess-ops", preparation: prep });
+  assert.ok(capsule);
+  assert.match(capsule.content, /src\/multi\.ts/);
+  assert.match(capsule.content, /src\/patch\.ts/);
+  assert.match(capsule.content, /Stabilize compaction pipeline/);
+
+  assert.equal("modified" in fileOps, false);
+  assert.equal(fileOps.edited.has("src/multi.ts"), true);
+  assert.equal(fileOps.edited.has("src/patch.ts"), true);
+
+  // 对齐 Pi compaction/utils.js computeFileLists 语义：modifiedFiles = edited ∪ written，readFiles = read \ modifiedFiles
+  const modified = new Set([...fileOps.edited, ...fileOps.written]);
+  const readOnly = [...fileOps.read].filter((f) => !modified.has(f)).sort();
+  assert.deepEqual([...modified].sort(), ["src/multi.ts", "src/new.ts", "src/patch.ts"]);
+  assert.deepEqual(readOnly, ["src/readonly.ts"]);
+});
+
+// ---------------------------------------------------------------------------
+// 3. Mid-Turn 压缩复诵持久保活（task-todos + goal-state）与 goal-state 禁用工作区解绑
+// ---------------------------------------------------------------------------
+
+test("Req 3: task-todos keeps mid-turn recitation alive across context calls until before_agent_start", async (t) => {
+  const cwd = mkTempDir(t, "eq-midturn-todos-");
+  const { pi, tools, entries, emit } = createFakePi();
+  equaxisTaskTodos(pi);
+  const ctx = {
+    cwd,
+    sessionManager: { getSessionId: () => "sess-todo-mid", getBranch: () => entries },
+    ui: { setStatus() {}, notify() {} }
+  };
+
+  await emit("session_start", { reason: "new" }, ctx);
+  await tools.get("todo_write").execute(
+    "tc1",
+    { objective: "Ship Wave 1", items: [{ id: "t1", title: "Fix compaction", status: "in_progress" }] },
+    undefined,
+    undefined,
+    ctx
+  );
+
+  await emit("session_compact", {}, ctx);
+
+  // 第 1 次与第 2 次 context 投影均应持续补注 <equaxis_active_tasks>
+  const c1 = await emit("context", { messages: [{ role: "user", content: "step 1" }] }, ctx);
+  assert.equal(c1?.messages?.length, 2);
+  assert.equal(c1.messages[1].customType, "equaxis-todo-recitation");
+  assert.match(c1.messages[1].content, /Fix compaction/);
+
+  const c2 = await emit("context", { messages: [{ role: "user", content: "step 2" }] }, ctx);
+  assert.equal(c2?.messages?.length, 2);
+  assert.match(c2.messages[1].content, /Fix compaction/);
+
+  // 重复传入已投影消息不叠加
+  const dedup = await emit("context", { messages: c2.messages }, ctx);
+  assert.equal(dedup, undefined);
+
+  // 进入下一用户轮次 before_agent_start 后持久化接棒并清零
+  const nextTurn = await emit("before_agent_start", { messageType: "user", prompt: "next" }, ctx);
+  assert.equal(nextTurn?.message?.customType, "equaxis-todo-recitation");
+  const c3 = await emit("context", { messages: [{ role: "user", content: "next" }] }, ctx);
+  assert.equal(c3, undefined);
+});
+
+test("Req 3: goal-state projects <equaxis_active_goal> via context after mid-turn compact and unsubscribes listener on disabled workspace", async (t) => {
+  const wsEnabled = mkTempDir(t, "eq-goal-on-");
+  const wsDisabled = mkTempDir(t, "eq-goal-off-");
+  fs.mkdirSync(path.join(wsDisabled, ".equaxis"), { recursive: true });
+  fs.writeFileSync(
+    path.join(wsDisabled, ".equaxis", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, goalState: { enabled: false } }),
+    "utf8"
+  );
+
+  const goalStore = createGoalStore({ projectRoot: wsEnabled });
+  goalStore.activateGoal({ id: "g1", objective: "Keep goal visible mid-turn" });
+  goalStore.setGate("g1", "qa", { kind: "quality_gate", question: "Tests green?", status: "open" });
+
+  const { pi, emit } = createFakePi();
+  equaxisGoalState(pi);
+  const ctxOn = { cwd: wsEnabled, sessionManager: { getSessionId: () => "s-goal" }, ui: { setStatus() {}, notify() {} } };
+  const ctxOff = { cwd: wsDisabled, sessionManager: { getSessionId: () => "s-goal-off" }, ui: { setStatus() {}, notify() {} } };
+
+  await emit("session_start", {}, ctxOn);
+  const firstStart = await emit("before_agent_start", { messageType: "user", prompt: "go" }, ctxOn);
+  assert.equal(firstStart?.message?.customType, "equaxis-active-goal");
+  assert.match(firstStart.message.content, /Keep goal visible mid-turn/);
+
+  // 常规步骤无须重复投影
+  assert.equal(await emit("context", { messages: [{ role: "user", content: "go" }] }, ctxOn), undefined);
+
+  // Mid-turn 压缩后通过 context 持续投影 <equaxis_active_goal>
+  await emit("session_compact", {}, ctxOn);
+  const g1 = await emit("context", { messages: [{ role: "user", content: "step 1" }] }, ctxOn);
+  assert.equal(g1?.messages?.length, 2);
+  assert.equal(g1.messages[1].customType, "equaxis-active-goal");
+  assert.match(g1.messages[1].content, /<equaxis_active_goal>/);
+  assert.match(g1.messages[1].content, /Open gates: qa \(quality_gate\)/);
+
+  const g2 = await emit("context", { messages: [{ role: "user", content: "step 2" }] }, ctxOn);
+  assert.equal(g2?.messages?.length, 2);
+  assert.equal(await emit("context", { messages: g2.messages }, ctxOn), undefined, "must not stack duplicate goal blocks");
+
+  // 下一用户轮次 before_agent_start 接棒清零
+  const secondStart = await emit("before_agent_start", { messageType: "user", prompt: "next" }, ctxOn);
+  assert.equal(secondStart?.message?.customType, "equaxis-active-goal");
+  assert.equal(await emit("context", { messages: [{ role: "user", content: "next" }] }, ctxOn), undefined);
+
+  // 切换到 goalState.enabled=false 工作区前必须解绑 subagent:settled，绝不跨工作区串写证据到 wsEnabled
+  const evidenceBefore = createGoalStore({ projectRoot: wsEnabled }).status().active.evidenceCount;
+  await emit("session_start", {}, ctxOff);
+  pi.events.emit("subagent:settled", { id: "sub-1", label: "worker-x", status: "completed" });
+  const evidenceAfter = createGoalStore({ projectRoot: wsEnabled }).status().active.evidenceCount;
+  assert.equal(evidenceAfter, evidenceBefore, "switching to disabled workspace must unsubscribe previous subagent:settled listener");
+});
+
+// ---------------------------------------------------------------------------
+// 4. context-hygiene.ts 溢写 4 项 Bug 回归
+// ---------------------------------------------------------------------------
+
+test("Req 4: spill fixes cross-drive relPath, forward-slash hint, omittedLines===0 slice hint, and session-prefixed filenames", async (t) => {
+  // 4.1 跨盘符路径：Windows 上 D:\repo 与 C:\Users\...\a.log 的 path.relative 返回绝对路径，必须回退正斜杠 absPath
+  if (process.platform === "win32") {
+    const crossRel = resolveSpillRelPath("D:\\other-repo", "C:\\Users\\EDY\\tool-outputs\\s_1_call_1.log", "s_1_call_1.log");
+    assert.equal(crossRel, "C:/Users/EDY/tool-outputs/s_1_call_1.log");
+  }
+
+  const cwd = mkTempDir(t, "eq-spill-fixes-");
+  const { pi, emit } = createFakePi();
+  contextHygieneExtension(pi);
+
+  const ctxAlpha = {
+    cwd,
+    sessionManager: { getSessionId: () => "session-alpha-2026-12-15", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {} }
+  };
+  const ctxBeta = {
+    cwd,
+    sessionManager: { getSessionId: () => "session-beta-2026-12-15", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {} }
+  };
+
+  // 4.2 & 4.3: 10 行（3 < totalLines <= head+tail），每行 5000 字符 -> omittedLines === 0，
+  // 绝不能提示 read({ offset: 1, limit: 200 }) 形成死循环，且提示中的路径必须使用正斜杠 /
+  const tenLongLines = Array.from({ length: 10 }, (_, i) => `ROW_${i}_${"X".repeat(5000)}`).join("\n");
+  const alphaRes = await emit(
+    "tool_result",
+    {
+      toolCallId: "call_1",
+      toolName: "read",
+      content: [{ type: "text", text: tenLongLines }],
+      isError: false
+    },
+    ctxAlpha
+  );
+  assert.equal(alphaRes?.details?.contextHygieneSpilled, true);
+  const alphaText = alphaRes.content[0].text;
+  assert.doesNotMatch(alphaText, /read\(\{[\s\S]*offset:\s*1,\s*limit:\s*200/, "omittedLines===0 must not recommend read(offset:1,limit:200)");
+  assert.match(alphaText, /bash 配合 node\/jq\/rg/);
+  // 提示内双引号路径中不得包含 Windows 反斜杠
+  const quotedHintPath = alphaText.match(/转储文件 "([^"]+)"/)?.[1] ?? "";
+  assert.ok(quotedHintPath.length > 0);
+  assert.equal(quotedHintPath.includes("\\"), false, "hint path must use forward slashes");
+
+  // 4.4 多会话同 toolCallId="call_1" 不得互踩，文件名携带不同短 sessionId 前缀
+  const betaPayload = Array.from({ length: 350 }, (_, i) => `BETA_LINE_${i + 1}`).join("\n");
+  const betaRes = await emit(
+    "tool_result",
+    {
+      toolCallId: "call_1",
+      toolName: "bash",
+      content: [{ type: "text", text: betaPayload }],
+      isError: false
+    },
+    ctxBeta
+  );
+  assert.equal(betaRes?.details?.contextHygieneSpilled, true);
+  assert.notEqual(alphaRes.details.spilledOutputPath, betaRes.details.spilledOutputPath);
+  assert.equal(fs.readFileSync(alphaRes.details.spilledOutputPath, "utf8"), tenLongLines);
+  assert.equal(fs.readFileSync(betaRes.details.spilledOutputPath, "utf8"), betaPayload);
+
+  // 普通多行溢写的 read({ path: "..." }) 提示同样使用正斜杠
+  const betaQuotedPath = betaRes.content[0].text.match(/read\(\{ path: "([^"]+)"/)?.[1] ?? "";
+  assert.ok(betaQuotedPath.length > 0);
+  assert.equal(betaQuotedPath.includes("\\"), false, "read continuation hint path must use forward slashes");
+});
+
+// ---------------------------------------------------------------------------
+// 5. agent_before_settle 超时中止、无 ctx.signal 即时取消与 frozen 清理
+// ---------------------------------------------------------------------------
+
+test("Req 5: agent_settled & session_compact clear frozen, and activeReview aborts on timeout or input even when ctx.signal is undefined", async (t) => {
+  const cwd = mkTempDir(t, "eq-settle-cancel-");
+  const check = lockedCheck({
+    runner: "node",
+    case: "demo",
+    test: 'import {test} from "node:test"; test("ok", () => {});'
+  });
+  assert.ok(check);
+
+  // 5.1 frozen 在 agent_settled 与 session_compact 后必须被清除
+  {
+    const { pi, emit } = createFakePi();
+    contextHygieneExtension(pi, {
+      reviewRepairFn: async () => ({
+        customType: BLIND_REVIEW,
+        display: false,
+        content: "blind check",
+        details: { check, reviews: [] }
+      })
+    });
+    const ctx = { cwd, sessionManager: { getSessionId: () => "s-frz", getBranch: () => [] }, ui: { setStatus() {}, notify() {} } };
+    await emit("session_start", {}, ctx);
+    const settled = await emit("agent_before_settle", { outcome: "completed", entries: [] }, ctx);
+    assert.equal(settled?.continue, true);
+
+    const blocked = await emit("tool_call", { toolCallId: "x1", toolName: "edit", input: { path: "a.ts" } }, ctx);
+    assert.equal(blocked?.block, true, "frozen must block unrelated edits during verification");
+
+    // agent_settled 强制清理 frozen
+    await emit("agent_settled", { aborted: true }, ctx);
+    const allowedAfterSettled = await emit("tool_call", { toolCallId: "x2", toolName: "edit", input: { path: "a.ts" } }, ctx);
+    assert.equal(allowedAfterSettled, undefined, "agent_settled must clear frozen");
+
+    // 再次进入 frozen，session_compact 也必须强制清理 frozen
+    await emit("agent_before_settle", { outcome: "completed", entries: [] }, ctx);
+    assert.equal((await emit("tool_call", { toolCallId: "x3", toolName: "edit", input: { path: "a.ts" } }, ctx))?.block, true);
+    await emit("session_compact", {}, ctx);
+    assert.equal(await emit("tool_call", { toolCallId: "x4", toolName: "edit", input: { path: "a.ts" } }, ctx), undefined);
+  }
+
+  // 5.2 Pi SDK 中 ctx.signal === undefined 且审查挂起时：安全超时立即中止，不挂载 frozen
+  {
+    let receivedSignal = null;
+    const { pi, emit } = createFakePi();
+    contextHygieneExtension(pi, {
+      reviewTimeoutMs: 60,
+      reviewRepairFn: async (_event, _ctx, signal) => {
+        receivedSignal = signal;
+        return await new Promise((resolve) => {
+          setTimeout(() => resolve({ customType: BLIND_REVIEW, display: false, content: "late", details: { check } }), 5_000).unref();
+        });
+      }
+    });
+    const ctx = { cwd, signal: undefined, sessionManager: { getSessionId: () => "s-timeout", getBranch: () => [] }, ui: { setStatus() {}, notify() {} } };
+    await emit("session_start", {}, ctx);
+    const t0 = Date.now();
+    const res = await emit("agent_before_settle", { outcome: "completed", entries: [] }, ctx);
+    const elapsed = Date.now() - t0;
+    assert.equal(res, undefined);
+    assert.ok(elapsed < 1000, `expected review timeout abort quickly, took ${elapsed}ms`);
+    assert.equal(receivedSignal?.aborted, true);
+    assert.equal(await emit("tool_call", { toolCallId: "x5", toolName: "edit", input: { path: "a.ts" } }, ctx), undefined);
+  }
+
+  // 5.3 input / agent_settled / session_shutdown 在 ctx.signal === undefined 时立即打断在途审查
+  {
+    let reviewSignal = null;
+    const { pi, emit } = createFakePi();
+    contextHygieneExtension(pi, {
+      reviewTimeoutMs: 10_000,
+      reviewRepairFn: async (_event, _ctx, signal) => {
+        reviewSignal = signal;
+        return await new Promise(() => {});
+      }
+    });
+    const ctx = { cwd, signal: undefined, sessionManager: { getSessionId: () => "s-abort", getBranch: () => [] }, ui: { setStatus() {}, notify() {} } };
+    await emit("session_start", {}, ctx);
+    const pending = emit("agent_before_settle", { outcome: "completed", entries: [] }, ctx);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(reviewSignal?.aborted, false);
+    const t0 = Date.now();
+    await emit("input", {}, ctx);
+    const out = await pending;
+    assert.equal(out, undefined);
+    assert.equal(reviewSignal?.aborted, true);
+    assert.ok(Date.now() - t0 < 500, "input must cancel activeReview immediately");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. equaxis.json 压缩字节安全预算监控与保护性触发
+// ---------------------------------------------------------------------------
+
+test("Req 6: monitors projected payload bytes after media eviction, warns in UI/trace, and triggers safe ctx.compact when idle", async (t) => {
+  const cwd = mkTempDir(t, "eq-budget-compact-");
+  const { pi, emit } = createFakePi();
+  contextHygieneExtension(pi, {
+    maxProjectedPayloadBytes: 4096,
+    safeCompactCooldownMs: 60_000
+  });
+
+  const notices = [];
+  const compactCalls = [];
+  let idle = false;
+  const ctx = {
+    cwd,
+    hasUI: true,
+    isIdle: () => idle,
+    hasPendingMessages: () => false,
+    getContextUsage: () => ({ percent: 45, tokens: 45_000, contextWindow: 100_000 }),
+    compact: (opts) => {
+      compactCalls.push(opts);
+      opts?.onComplete?.({ summary: "ok" });
+    },
+    sessionManager: { getSessionId: () => "s-budget", getBranch: () => [] },
+    ui: {
+      setStatus() {},
+      notify(msg, level) { notices.push({ msg, level }); }
+    }
+  };
+
+  await emit("session_start", {}, ctx);
+  const bigMessages = [
+    { role: "user", content: [{ type: "text", text: "M".repeat(6000) }] }
+  ];
+  assert.ok(estimateMessagesPayloadBytes(bigMessages) > 4096);
+
+  // context 钩子监测超安全字节预算：记录告警与温和提示，不直接中途 abort
+  await emit("context", { messages: bigMessages }, ctx);
+  assert.equal(compactCalls.length, 0, "must not call ctx.compact during context hook");
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].level, "warning");
+
+  // turn_end 时若仍在活跃工具循环 (isIdle=false) 不中断当前回合
+  await emit("turn_end", { toolResults: [{ role: "toolResult" }] }, ctx);
+  assert.equal(compactCalls.length, 0, "must not abort active mid-turn loop via ctx.compact while !isIdle()");
+
+  // agent_settled 空闲收口时安全触发 ctx.compact 一次，冷却期内不重复触发
+  idle = true;
+  await emit("agent_settled", { aborted: false }, ctx);
+  assert.equal(compactCalls.length, 1);
+
+  await emit("context", { messages: bigMessages }, ctx);
+  await emit("agent_settled", { aborted: false }, ctx);
+  assert.equal(compactCalls.length, 1, "cooldown must prevent repeated auto-compact loops");
+
+  // 若工作区 equaxis.json 关闭 compaction.enabled=false，绝不调用 ctx.compact
+  const cwdOff = mkTempDir(t, "eq-budget-off-");
+  fs.mkdirSync(path.join(cwdOff, ".equaxis"), { recursive: true });
+  fs.writeFileSync(
+    path.join(cwdOff, ".equaxis", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, compaction: { enabled: false, strategy: "off" } }),
+    "utf8"
+  );
+  const compactOffCalls = [];
+  const ctxOff = {
+    ...ctx,
+    cwd: cwdOff,
+    isIdle: () => true,
+    compact: (opts) => compactOffCalls.push(opts)
+  };
+  const fake2 = createFakePi();
+  contextHygieneExtension(fake2.pi, { maxProjectedPayloadBytes: 4096, safeCompactCooldownMs: 0 });
+  await fake2.emit("session_start", {}, ctxOff);
+  await fake2.emit("context", { messages: bigMessages }, ctxOff);
+  await fake2.emit("agent_settled", { aborted: false }, ctxOff);
+  assert.equal(compactOffCalls.length, 0, "disabled compaction in equaxis.json must not call ctx.compact");
+});
+
+test("All four modified extensions load cleanly via real Pi discoverAndLoadExtensions and stay <= 800 lines", async (t) => {
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const ws = mkTempDir(t, "eq-ext-load-");
+  const relPaths = [
+    ".pi/extensions/context-hygiene.ts",
+    ".pi/extensions/goal-state.ts",
+    ".pi/extensions/task-todos.ts",
+    ".pi/extensions/memory.ts"
+  ];
+  for (const rel of relPaths) {
+    const count = fs.readFileSync(path.join(repoRoot, rel), "utf8").split(/\r?\n/).length;
+    assert.ok(count <= 800, `${rel} must be <= 800 lines (got ${count})`);
+  }
+  const loaded = await discoverAndLoadExtensions(
+    relPaths.map((rel) => path.join(repoRoot, rel)),
+    ws,
+    path.join(ws, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  assert.equal(loaded.extensions.length, 4);
+});

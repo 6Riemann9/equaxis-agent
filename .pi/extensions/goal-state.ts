@@ -67,6 +67,7 @@ function activeOrThrow(store: GoalStore): { id: string; objective: string } {
  */
 export default function equaxisGoalState(pi: ExtensionAPI): void {
   const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "goal-state", pi });
+  const ACTIVE_GOAL_CUSTOM_TYPE = "equaxis-active-goal";
   let config = services.config.goalState as GoalStateConfig;
   let store: GoalStore | null = null;
   let stopSettledListener: (() => void) | null = null;
@@ -85,11 +86,34 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
     return store;
   }
 
+  function buildActiveGoalText(): string | null {
+    if (!config.enabled) return null;
+    const status = ensureStore().status();
+    const active = status.active;
+    if (!active || active.completedAt) return null;
+    const gates = active.openGates.length
+      ? `Open gates: ${active.openGates.map((g) => `${g.name} (${g.kind})`).join(", ")}`
+      : "Open gates: none";
+    return [
+      "<equaxis_active_goal>",
+      `Goal [${active.id}]: ${active.objective}`,
+      gates,
+      `Todos: ${active.todos.open} open / ${active.todos.claimed} claimed / ${active.todos.done} done · Evidence: ${active.evidenceCount}`,
+      "</equaxis_active_goal>"
+    ].join("\n");
+  }
+
   pi.on("session_start", async (_event, ctx) => {
+    // 切换工作区或禁用目标状态早退前先解绑旧监听器与 store，避免跨工作区串写证据
+    stopSettledListener?.();
+    stopSettledListener = null;
+    store = null;
     services.configure(ctx.cwd);
     config = services.config.goalState as GoalStateConfig;
-    if (!config.enabled) return;
-    store = null;
+    if (!config.enabled) {
+      needsGoalInject = false;
+      return;
+    }
     needsGoalInject = true;
     const current = ensureStore();
     const status = current.status();
@@ -101,8 +125,6 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
       file: status.file
     });
 
-    // Unsubscribe from any previous session's listener before subscribing again.
-    stopSettledListener?.();
     stopSettledListener = pi.events.on("subagent:settled", (data: unknown) => {
       try {
         const event = data as { id?: string; label?: string; status?: string; error?: string | null; evidence?: unknown } | null;
@@ -126,25 +148,35 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
     needsGoalInject = true;
   });
 
+  // mid-turn 压缩后在本轮剩余步骤持续通过 context 投影补注 <equaxis_active_goal>，直到下次 before_agent_start 接棒清零
+  pi.on("context", (event) => {
+    if (!config.enabled || !needsGoalInject) return;
+    const msgs = Array.isArray(event.messages) ? event.messages : [];
+    if (msgs.some((m: any) => m?.role === "custom" && m?.customType === ACTIVE_GOAL_CUSTOM_TYPE)) return;
+    const text = buildActiveGoalText();
+    if (!text) return;
+    return {
+      messages: [
+        ...msgs,
+        {
+          role: "custom" as const,
+          customType: ACTIVE_GOAL_CUSTOM_TYPE,
+          display: false,
+          timestamp: Date.now(),
+          content: text
+        }
+      ]
+    };
+  });
+
   pi.on("before_agent_start", () => {
     if (!config.enabled || !needsGoalInject) return;
     needsGoalInject = false;
-    const status = ensureStore().status();
-    const active = status.active;
-    if (!active || active.completedAt) return;
-    const gates = active.openGates.length
-      ? `Open gates: ${active.openGates.map((g) => `${g.name} (${g.kind})`).join(", ")}`
-      : "Open gates: none";
-    const text = [
-      "<equaxis_active_goal>",
-      `Goal [${active.id}]: ${active.objective}`,
-      gates,
-      `Todos: ${active.todos.open} open / ${active.todos.claimed} claimed / ${active.todos.done} done · Evidence: ${active.evidenceCount}`,
-      "</equaxis_active_goal>"
-    ].join("\n");
+    const text = buildActiveGoalText();
+    if (!text) return;
     return {
       message: {
-        customType: "equaxis-active-goal",
+        customType: ACTIVE_GOAL_CUSTOM_TYPE,
         display: false,
         content: text
       }

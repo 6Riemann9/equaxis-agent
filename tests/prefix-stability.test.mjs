@@ -266,8 +266,107 @@ test("Issue #211: all defaultActive: false tools omit promptSnippet & promptGuid
     const stats = stablePrefixStats(promptBefore, promptAfter);
     assert.equal(stats.stableRatio, 1, "activating deferred tools must not alter systemPrompt bytes");
     assert.equal(promptAfter, promptBefore);
+
+    // P0-6: before_agent_start 通过 structured systemPromptOptions 原地注入 Equaxis 提示词，绝不触发 forceSystemPrompt
+    const beforeResult = await session._extensionRunner.emitBeforeAgentStart(
+      { messageType: "user", prompt: "Inspect repo" },
+      session._baseSystemPromptOptions
+    );
+    assert.equal(
+      beforeResult.systemPromptOptions.forceSystemPrompt,
+      undefined,
+      "reliability-harness must not set forceSystemPrompt so incremental toolsAdded stay at transcript tail"
+    );
+    const { buildSystemPrompt } = await import(
+      new URL("../node_modules/@earendil-works/pi-coding-agent/dist/core/system-prompt.js", import.meta.url)
+    );
+    const rendered = buildSystemPrompt(beforeResult.systemPromptOptions);
+    assert.ok(rendered.startsWith("You are Equaxis, an expert coding assistant."));
+    assert.equal(rendered.includes("Pi documentation"), false);
+    assert.equal(rendered.includes("<equaxis_controls>"), true);
+
+    // 验证 transformContext 不会把尾部增量 system(toolsAdded) 拍扁抬升到 messages[0]
+    session._runSystemPromptOptions = beforeResult.systemPromptOptions;
+    const headSys = {
+      role: "system",
+      content: "",
+      sections: { preamble: "You are Equaxis" },
+      toolsAdded: [{ name: "read", description: "read", parameters: {} }],
+      timestamp: 1
+    };
+    const userMsg = { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 2 };
+    const tailToolsAdded = {
+      role: "system",
+      content: "",
+      toolsAdded: [{ name: "companion_submit_task", description: "submit", parameters: {} }],
+      timestamp: 3
+    };
+    const projected = await session.agent.transformContext([headSys, userMsg, tailToolsAdded]);
+    assert.equal(projected.length, 3, "incremental tail system message must not be collapsed into messages[0]");
+    assert.deepEqual(projected[0].toolsAdded.map((tool) => tool.name), ["read"]);
+    assert.deepEqual(projected[2].toolsAdded.map((tool) => tool.name), ["companion_submit_task"]);
   } finally {
     await session.dispose();
     await services.modelRuntime.dispose?.();
   }
+});
+
+test("P0-6: prefix-stability does not overwrite lastSessionSample within the same session and rotates only on session switch", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-prefix-cross-"));
+  const homeDir = path.join(root, ".equaxis-home");
+  const prevHome = process.env.EQUAXIS_HOME;
+  const prevCwd = process.cwd();
+  process.env.EQUAXIS_HOME = homeDir;
+  process.chdir(root);
+
+  t.after(async () => {
+    await resetTelemetryHubs();
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    process.chdir(prevCwd);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "prefix-stability.ts")],
+    root,
+    path.join(repoRoot, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  const ext = loaded.extensions.find((e) => path.basename(e.path) === "prefix-stability.ts");
+  const beforeStart = ext.handlers.get("before_agent_start")[0];
+  const sessionStart = ext.handlers.get("session_start")[0];
+
+  let currentSessionId = "session-A";
+  const ctx = {
+    cwd: root,
+    hasUI: false,
+    sessionManager: { getSessionId: () => currentSessionId },
+    ui: { setStatus: () => {}, notify: () => {} }
+  };
+
+  // Session A: no previous session exists -> crossSessionRatio must stay null across ALL turns of Session A
+  await sessionStart({ reason: "startup" }, ctx);
+  await beforeStart({ systemPrompt: "SESSION_A_PROMPT_V1" }, ctx);
+  await beforeStart({ systemPrompt: "SESSION_A_PROMPT_V1" }, ctx);
+
+  // Switch to Session B: baseline becomes Session A's sample and stays anchored to Session A across Session B turns
+  currentSessionId = "session-B";
+  await sessionStart({ reason: "new" }, ctx);
+  await beforeStart({ systemPrompt: "SESSION_A_PROMPT_V1" }, ctx);
+  await beforeStart({ systemPrompt: "COMPLETELY_DIFFERENT_B2" }, ctx);
+  await beforeStart({ systemPrompt: "COMPLETELY_DIFFERENT_B2" }, ctx);
+
+  const hub = getWorkspaceTelemetryHub(root);
+  const events = hub.query({ source: "prefix-stability", event: "prefix_stability" });
+  assert.equal(events.length, 5);
+  assert.equal(events[0].data.crossSessionRatio, null);
+  assert.equal(events[1].data.crossSessionRatio, null, "Turn 1 of first session must not compare against its own Turn 0");
+  assert.equal(events[2].data.isBaseline, true);
+  assert.equal(events[2].data.crossSessionRatio, 1, "Turn 0 of Session B should compare against Session A");
+  assert.equal(events[3].data.crossSessionRatio, 0, "Turn 1 of Session B compares against Session A");
+  assert.equal(events[4].data.stableRatio, 1, "Turn 2 intra-session matches Turn 1");
+  assert.equal(events[4].data.crossSessionRatio, 0, "Turn 2 crossSessionRatio must remain anchored to Session A, not overwritten by Turn 1");
+
+  for (const h of ext.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, ctx);
 });

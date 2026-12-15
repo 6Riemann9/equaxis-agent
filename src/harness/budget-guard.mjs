@@ -85,9 +85,12 @@ export function commitHighRiskToolCall(state, classification) {
  * 工具调用前的成本熔断校验（防止单轮内烧穿预算后继续放行高风险操作）。
  */
 export function checkCostBrakeBeforeCall({ state, config, ctx, classification, effectiveMode }) {
+  if (!config?.costBrake?.enabled) {
+    return { blocked: false, traceReason: null, reason: null };
+  }
   const activeMode = effectiveMode ?? state.mode;
   const limit = effectiveCostLimit(config, state);
-  if (activeMode === "enforce" && !state.costBrakeTriggered && config.costBrake?.enabled && limit > 0) {
+  if (activeMode === "enforce" && !state.costBrakeTriggered && limit > 0) {
     try {
       const spent = effectiveSessionCost(ctx, state);
       if (spent >= limit) {
@@ -182,7 +185,7 @@ export function handleBudgetCommand({ args, ctx, state, config, saveState, trace
     }
   }
   ctx.ui.notify(
-    `Session cost: ${effectiveCost.toFixed(4)} USD${state.costBaselineUsd > 0 ? ` (total ${rawCost.toFixed(4)} USD)` : ""}${brake?.enabled ? ` of ${limit} USD budget` : " (brake disabled)"}${state.costBrakeTriggered ? "; brake ACTIVE" : ""}`,
+    `Session cost: ${effectiveCost.toFixed(4)} USD${state.costBaselineUsd > 0 ? ` (total ${rawCost.toFixed(4)} USD)` : ""}${brake?.enabled ? ` of ${limit} USD budget` : " (brake disabled)"}${brake?.enabled && state.costBrakeTriggered ? "; brake ACTIVE" : ""}`,
     "info"
   );
 }
@@ -244,7 +247,14 @@ export function annotateToolTiming({ event, config, state, ctx, execDurationMs, 
   if (typeof loopGuidance === "string" && loopGuidance.trim()) {
     notes.push(loopGuidance.trim());
   }
-  return notes.length
-    ? { ...(result ?? {}), content: [...(result?.content ?? event.content ?? []), { type: "text", text: notes.join("\n") }] }
-    : result;
+  if (!notes.length) return result;
+  const structuredContent =
+    result && Object.hasOwn(result, "structuredContent")
+      ? result.structuredContent
+      : event?.structuredContent;
+  return {
+    ...(result ?? {}),
+    content: [...(result?.content ?? event.content ?? []), { type: "text", text: notes.join("\n") }],
+    ...(structuredContent !== undefined ? { structuredContent } : {})
+  };
 }

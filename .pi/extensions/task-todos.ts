@@ -5,7 +5,7 @@ import { WORKSPACE_EVENT_STATUS_KEY, encodeWorkspaceEvent } from "#protocol/work
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
 import { isBeforeAgentStartUserRun } from "../../src/pi-event-utils.mjs";
 import { createTaskStore, formatTaskRecitation, projectTaskGraph, summarizeTaskGraph } from "../../src/task-store.mjs";
-import { acceptanceLines } from "../../src/task-acceptance.mjs";
+import { acceptanceLines, hasVerificationGate } from "../../src/task-acceptance.mjs";
 
 type TaskStatus = "pending" | "in_progress" | "completed" | "blocked" | "cancelled";
 
@@ -16,7 +16,7 @@ interface TaskItemRecord {
   owner?: string;
   blockedBy: string[];
   evidence?: string;
-  acceptance?: { result: { status: string } };
+  acceptance?: { verify?: string; result: { status: string } };
   updatedAt: string;
 }
 
@@ -81,7 +81,7 @@ const TaskStatusSchema = Type.Union([
 const AcceptanceFields = {
   criteria: Type.Optional(Type.String({ maxLength: 320, description: "Observable requirement." })),
   files: Type.Optional(Type.Array(Type.String({ maxLength: 320 }), { maxItems: 24, description: "Required project-relative files." })),
-  verify: Type.Optional(Type.String({ maxLength: 512, description: "Single test command run after registering." })),
+  verify: Type.Optional(Type.String({ maxLength: 512, description: "Optional single test command run via bash/powershell after registering (requires files; omit for non-testable tasks)." })),
   cwd: Type.Optional(Type.String({ maxLength: 240, description: "Relative subdir for verify." })),
   ruledOut: Type.Optional(Type.Array(Type.String({ maxLength: 160 }), { maxItems: 12, description: "Rejected hypotheses (appended; [] clears)." })),
   blocker: Type.Optional(Type.String({ maxLength: 240, description: "Obstacle, or empty to clear." }))
@@ -124,7 +124,7 @@ function formatCompactMutationSummary(
   const lines = selected.map((item) => {
     const owner = item.owner && item.owner !== "main" ? ` @${item.owner}` : "";
     const deps = item.blockedBy?.length ? ` [blockedBy: ${item.blockedBy.join(", ")}]` : "";
-    const accSt = item.acceptance?.result?.status ? ` [verify=${item.acceptance.result.status}]` : "";
+    const accSt = hasVerificationGate(item.acceptance) && item.acceptance?.result?.status ? ` [verify=${item.acceptance.result.status}]` : "";
     return `- [${item.status}] ${item.id}: ${item.title}${owner}${deps}${accSt}`;
   });
   const remainingUnfinished = graph.items.filter(
@@ -166,6 +166,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   let store: TaskStoreInstance | null = null;
   let activeStoreKey = "";
   let pendingRecitation = false;
+  let recitationContextTraced = false;
   let remindedThisRun = false;
   const tests = new Map<string,unknown>();
 
@@ -233,6 +234,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
       event.reason === "reload" ||
       (event.reason === "startup" && graph.items.length > 0);
     pendingRecitation = isResumeLike && Boolean(formatTaskRecitation(graph));
+    recitationContextTraced = false;
     if (graph.items.length > 0) broadcastSnapshot(ctx, graph);
     services.trace.record(ctx, "task_store_loaded", {
       reason: event.reason,
@@ -250,6 +252,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     const branchSnap = latestBranchSnapshot(ctx);
     const res = branchSnap ? current.restoreSnapshot(branchSnap) : current.clear();
     pendingRecitation = Boolean(formatTaskRecitation(res.graph));
+    recitationContextTraced = false;
     broadcastSnapshot(ctx, res.graph);
     services.trace.record(ctx, "task_graph_tree_restored", {
       sessionId: res.graph.sessionId,
@@ -303,6 +306,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
   pi.on("session_compact", async (_event, ctx) => {
     const graph = ensureStore(ctx).getGraph();
     pendingRecitation = Boolean(formatTaskRecitation(graph));
+    recitationContextTraced = false;
     services.trace.record(ctx, "task_recitation_armed", {
       source: "session_compact",
       sessionId: graph.sessionId,
@@ -311,22 +315,26 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     });
   });
 
-  // 支持 mid-turn 自动压缩后立刻通过 context 钩子复诵任务图，无需等待下次用户输入
+  // 支持 mid-turn 自动压缩后在本轮剩余步骤持续通过 context 钩子复诵任务图，直到下一次 before_agent_start 接棒清零
   pi.on("context", (event, ctx) => {
     if (!pendingRecitation) return;
+    const msgs = Array.isArray(event.messages) ? event.messages : [];
+    if (msgs.some((m: any) => m?.role === "custom" && m?.customType === RECITATION_CUSTOM_TYPE)) return;
     const graph = ensureStore(ctx).getGraph();
     const recitation = formatTaskRecitation(graph);
-    pendingRecitation = false;
     if (!recitation) return;
-    services.trace.record(ctx, "task_recitation_injected", {
-      source: "context",
-      sessionId: graph.sessionId,
-      revision: graph.revision,
-      itemCount: graph.items.length
-    });
+    if (!recitationContextTraced) {
+      recitationContextTraced = true;
+      services.trace.record(ctx, "task_recitation_injected", {
+        source: "context",
+        sessionId: graph.sessionId,
+        revision: graph.revision,
+        itemCount: graph.items.length
+      });
+    }
     return {
       messages: [
-        ...event.messages,
+        ...msgs,
         {
           role: "custom" as const,
           customType: RECITATION_CUSTOM_TYPE,
@@ -344,6 +352,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     if (isBeforeAgentStartUserRun(event)) remindedThisRun = false;
     if (!pendingRecitation) return;
     pendingRecitation = false;
+    recitationContextTraced = false;
 
     const graph = ensureStore(ctx).getGraph();
     const recitation = formatTaskRecitation(graph);
@@ -379,7 +388,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
       "<equaxis_todo_reminder>",
       "You still have task(s) marked `in_progress`:",
       listText,
-      ...(inProgress.some(item=>item.acceptance) ? ["Tracked items require a current passing test. Do not claim completion based only on a note."] : []),
+      ...(inProgress.some(item=>hasVerificationGate(item.acceptance)) ? ["Tracked items with a registered verify command require a current passing test. Do not claim completion based only on a note."] : []),
       "If finished, call `task_update` with `status: \"completed\"` and brief `evidence`; if waiting on input or blocked, update status or note the pause clearly.",
       "</equaxis_todo_reminder>"
     ].join("\n");
@@ -408,6 +417,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     store = null;
     activeStoreKey = "";
     pendingRecitation = false;
+    recitationContextTraced = false;
     remindedThisRun = false;
   });
 
@@ -464,7 +474,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     name: "task_update",
     label: "Task Update",
     description:
-      "Patch a task by ID. Tracked items require passing verify before completion.",
+      "Patch a task by ID. Items with a registered verify command require a passing bash/powershell run before completion.",
     promptSnippet: "Incrementally update task status or evidence",
     executionMode: "sequential",
     annotations: { readOnlyHint: false, idempotentHint: true },
@@ -528,6 +538,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
       if (sub === "clear") {
         const res = current.clear();
         pendingRecitation = false;
+        recitationContextTraced = false;
         commitGraphSideEffects(ctx, res.graph, "tasks_cleared");
         ctx.ui.notify("Session task graph cleared.", "info");
         return;

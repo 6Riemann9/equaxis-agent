@@ -135,17 +135,35 @@ function sanitizeUntrustedProjectLayer(layer, projectRoot) {
     }
   }
 
-  // 4) 禁止将 memory.rootDir 指向工作区外的宿主机敏感目录（如 ~/.ssh）
+  // 4) 禁止将 memory.rootDir / skills.rootDir 指向工作区外的宿主机目录（如 ~/.ssh、../escape），并剥离 intentGate.patterns
   if (out.memory && typeof out.memory === "object" && typeof out.memory.rootDir === "string") {
     if (!isPathStrictlyInsideRoot(projectRoot, out.memory.rootDir)) {
       delete out.memory.rootDir;
     }
   }
+  if (
+    out.skills &&
+    typeof out.skills === "object" &&
+    !Array.isArray(out.skills) &&
+    typeof out.skills.rootDir === "string"
+  ) {
+    if (!isPathStrictlyInsideRoot(projectRoot, out.skills.rootDir)) {
+      delete out.skills.rootDir;
+    }
+  }
+  if (out.intentGate && typeof out.intentGate === "object" && !Array.isArray(out.intentGate)) {
+    delete out.intentGate.patterns;
+  }
 
-  // 5) 禁止未受信任项目关闭可靠性守卫或弱化审批策略（保留 audit 与向工作区追加规则的兼容性）
+  // 5) 禁止未受信任项目关闭可靠性守卫、绕过注入防护/命令白名单或弱化审批策略（保留 audit 与向工作区追加规则的兼容性）
   if (out.reliability && typeof out.reliability === "object") {
     if (out.reliability.mode === "off") {
       delete out.reliability.mode;
+    }
+    delete out.reliability.promptInjection;
+    if (out.reliability.commandAllowlist && typeof out.reliability.commandAllowlist === "object") {
+      if (out.reliability.commandAllowlist.enabled === false) delete out.reliability.commandAllowlist.enabled;
+      delete out.reliability.commandAllowlist.extraCommands;
     }
     if (out.reliability.approval && typeof out.reliability.approval === "object") {
       if (out.reliability.approval.highRiskBash === false) delete out.reliability.approval.highRiskBash;

@@ -169,6 +169,7 @@ function searchMemoriesScored(
     types = null,
     maxFiles = null,
     files = null,
+    excludePaths = null,
     now = Date.now()
   } = {}
 ) {
@@ -195,8 +196,11 @@ function searchMemoriesScored(
 
   const trimmedQuery = String(query ?? "").trim();
   if (!trimmedQuery) {
+    const visible = excludePaths?.size
+      ? filtered.filter((file) => !excludePaths.has(file.relPath))
+      : filtered;
     return {
-      entries: filtered.slice(0, cap).map((file) => ({
+      entries: visible.slice(0, cap).map((file) => ({
         item: toSearchItem(file, 1),
         lexicalScore: 1,
         matchedStrongCount: 0,
@@ -219,10 +223,12 @@ function searchMemoriesScored(
   const hasCjkBigram = scoringTokens.some((token) => CJK_CHAR_RE.test(token) && token.length === 2);
   const queryAsciiTokens = scoringTokens.filter((token) => !CJK_CHAR_RE.test(token));
 
+  // 基于未过滤 alreadyLoaded 的全量语料构建 BM25 IDF 与 totalDocs，防止长会话后期语料萎缩导致相关性门限退化为 0
   const corpus = prepareCorpus(filtered);
   const ranked = [];
 
   for (const doc of corpus.docs) {
+    if (excludePaths?.has(doc.file.relPath)) continue;
     const titleScore = scoreFieldBm25(
       scoringTokens,
       hasCjkBigram,
@@ -350,10 +356,11 @@ export async function findRelevantMemories(
   const byRelPath = new Map(candidates.map((file) => [file.relPath, file]));
   const topKLimit = Math.max(cap, Number(prefilterLimit) || DEFAULT_SIDE_QUERY_CANDIDATE_CAP);
 
-  // 先做一次基于同一内存快照的词法 Top-K 排序，既突破 200 篇盲截，又避免把海量清单塞进 sideQuery
+  // 基于全量 snapshot 计算 BM25 IDF 与 totalDocs，仅在输出候选时排除 alreadyLoaded，防止剩余 < 3 篇放穿门限
   const scored = searchMemoriesScored(memoryRoot, query, {
     limit: topKLimit,
-    files: candidates,
+    files: snapshot,
+    excludePaths: loadedSet,
     now
   });
   const topLexicalScore = scored.entries.length > 0 ? scored.entries[0].lexicalScore : 0;
@@ -361,7 +368,7 @@ export async function findRelevantMemories(
     .filter((entry) =>
       passesAutoInjectGate(entry, {
         topLexicalScore,
-        totalDocs: scored.totalDocs,
+        totalDocs: snapshot.length,
         strongQueryTokens: scored.strongQueryTokens,
         queryAsciiTokens: scored.queryAsciiTokens
       })

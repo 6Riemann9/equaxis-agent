@@ -7,6 +7,16 @@ import { registerRepairAttempt, validationFeedback } from "../tool-repair.mjs";
 
 const WRITE_SYNC_TOOLS = new Set(["read", "write", "edit", "multi_edit", "apply_patch", "ast_rename", "checkpoint_undo"]);
 const READ_ONLY_LOOP_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const POLLING_LOOP_TOOLS = new Set([
+  "subagent_check",
+  "subagent_wait",
+  "subagent_list",
+  "subagent_messages",
+  "swarm_wait",
+  "read_board",
+  "companion_task_status",
+  "companion_logs"
+]);
 
 export function createLoopGuardState(options = {}) {
   return {
@@ -33,9 +43,12 @@ export function recordFileRead(loopState, filePath, cwd, options = {}) {
   }
 }
 
-export function resetLoopGuardTurn(loopState) {
-  loopState.consecutiveCalls = { signature: "", count: 0 };
+export function resetLoopGuardTurn(loopState, { preserveConsecutiveCalls = false } = {}) {
+  if (!preserveConsecutiveCalls) {
+    loopState.consecutiveCalls = { signature: "", count: 0 };
+  }
   loopState.repairAttempts.clear();
+  loopState.madeProgressThisTurn = false;
 }
 
 /**
@@ -62,12 +75,20 @@ export function extractMutationTargetPaths(toolName, input) {
   const push = (val) => {
     if (typeof val === "string" && val.trim()) targets.push(val.trim());
   };
-  push(input.path);
+  push(input.path ?? input.file_path ?? input.filePath);
   if (Array.isArray(input.paths)) {
     for (const p of input.paths) push(p);
   }
   if (Array.isArray(input.files)) {
-    for (const entry of input.files) push(entry?.path);
+    for (const entry of input.files) {
+      if (typeof entry === "string") push(entry);
+      else push(entry?.path ?? entry?.file_path ?? entry?.filePath);
+    }
+  }
+  if (Array.isArray(input.edits)) {
+    for (const entry of input.edits) {
+      if (entry && typeof entry === "object") push(entry.path ?? entry.file_path ?? entry.filePath);
+    }
   }
   if (toolName === "ast_rename" && input.expectedHashes && typeof input.expectedHashes === "object") {
     for (const p of Object.keys(input.expectedHashes)) push(p);
@@ -97,15 +118,60 @@ export function syncStaleEditAfterToolResult(loopState, event, cwd, allowedRoots
   return synced;
 }
 
-export function computeCallSignature(toolName, input) {
-  return `${toolName}:${createHash("sha256").update(JSON.stringify(input ?? {})).digest("hex").slice(0, 16)}`;
+function canonicalizeForSignature(value, seen = new WeakSet()) {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value)) return "[Circular]";
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => canonicalizeForSignature(item, seen));
+    }
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) {
+      const next = value[key];
+      if (next === undefined) continue;
+      sorted[key] = canonicalizeForSignature(next, seen);
+    }
+    return sorted;
+  } finally {
+    seen.delete(value);
+  }
 }
 
-function trackRepairValidation(loopState, toolName, validation, maxRepairAttemptsPerError) {
+export function computeCallSignature(toolName, input) {
+  const canonical = JSON.stringify(canonicalizeForSignature(input ?? {}));
+  return `${toolName}:${createHash("sha256").update(canonical).digest("hex").slice(0, 16)}`;
+}
+
+function normalizeRepairTargetPath(targetPath, cwd) {
+  if (typeof targetPath !== "string" || !targetPath.trim()) return "";
+  const resolved = path.resolve(cwd ?? process.cwd(), targetPath.trim()).replaceAll("\\", "/");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function resolveValidationTargetPath(validation, input, fallbackPaths = []) {
+  const field = typeof validation?.field === "string" ? validation.field : "";
+  const indexed = /^(files|edits)\[(\d+)\]\.(?:path|file_path|filePath)$/.exec(field);
+  if (indexed && input && Array.isArray(input[indexed[1]])) {
+    const entry = input[indexed[1]][Number(indexed[2])];
+    const p = typeof entry === "string" ? entry : (entry?.path ?? entry?.file_path ?? entry?.filePath);
+    if (typeof p === "string" && p.trim()) return p.trim();
+  }
+  if (typeof input?.path === "string" && input.path.trim()) return input.path.trim();
+  if (typeof input?.file_path === "string" && input.file_path.trim()) return input.file_path.trim();
+  if (typeof input?.filePath === "string" && input.filePath.trim()) return input.filePath.trim();
+  return fallbackPaths[0] ?? "";
+}
+
+function trackRepairValidation(loopState, toolName, validation, maxRepairAttemptsPerError, targetPath = "", cwd) {
+  const normPath = normalizeRepairTargetPath(targetPath, cwd);
+  const keyValidation = normPath
+    ? { ...validation, field: `${validation.field ?? "_"}:${normPath}` }
+    : validation;
   const repair = registerRepairAttempt(
     loopState.repairAttempts,
     toolName,
-    validation,
+    keyValidation,
     maxRepairAttemptsPerError
   );
   const feedback = validationFeedback(toolName, validation, repair);
@@ -132,17 +198,19 @@ export function validateAndTrackRepair(
   loopState,
   { toolName, input, cwd, allowedRoots = [], maxRepairAttemptsPerError, skipStaleGuard = false }
 ) {
+  const resolvedCwd = cwd ?? process.cwd();
   const validation =
     validateToolInput(toolName, input) ??
     (!skipStaleGuard
       ? loopState?.staleEdit?.validateBeforeEdit(toolName, input, {
-          cwd: cwd ?? process.cwd(),
+          cwd: resolvedCwd,
           allowedRoots
         })
       : null) ??
     null;
   if (!validation) return { ok: true };
-  return trackRepairValidation(loopState, toolName, validation, maxRepairAttemptsPerError);
+  const targetPath = resolveValidationTargetPath(validation, input, extractMutationTargetPaths(toolName, input));
+  return trackRepairValidation(loopState, toolName, validation, maxRepairAttemptsPerError, targetPath, resolvedCwd);
 }
 
 /**
@@ -184,23 +252,28 @@ export function validateStaleEditAfterPolicy(
   if (classification?.risk === RISK.BLOCKED) return { ok: true };
   const targetPaths = extractMutationTargetPaths(toolName, input);
   if (targetPaths.length === 0) return { ok: true };
+  const resolvedCwd = cwd ?? process.cwd();
+  const allowedRootsSet = new Set();
   for (const rawTargetPath of targetPaths) {
-    const allowedRoots = resolveExternalAllowedRoots({
+    for (const root of resolveExternalAllowedRoots({
       targetPath: rawTargetPath,
-      cwd: cwd ?? process.cwd(),
+      cwd: resolvedCwd,
       config,
       classification,
       desktopMode
-    });
-    const probeInput = rawTargetPath === input?.path ? input : { ...(input ?? {}), path: rawTargetPath };
-    const validation =
-      loopState?.staleEdit?.validateBeforeEdit(toolName, probeInput, {
-        cwd: cwd ?? process.cwd(),
-        allowedRoots
-      }) ?? null;
-    if (validation) {
-      return trackRepairValidation(loopState, toolName, validation, maxRepairAttemptsPerError);
+    })) {
+      allowedRootsSet.add(root);
     }
+  }
+  // 合并所有目标的受控允许根并单次调用 validateBeforeEdit，避免 multi_edit 的 O(N^2) 重复校验与跨根误拒
+  const validation =
+    loopState?.staleEdit?.validateBeforeEdit(toolName, input, {
+      cwd: resolvedCwd,
+      allowedRoots: [...allowedRootsSet]
+    }) ?? null;
+  if (validation) {
+    const failedPath = resolveValidationTargetPath(validation, input, targetPaths);
+    return trackRepairValidation(loopState, toolName, validation, maxRepairAttemptsPerError, failedPath, resolvedCwd);
   }
   return { ok: true };
 }
@@ -228,7 +301,9 @@ export function checkRepeatedCallLimit(loopState, { toolName, input, maxRepeated
   } else {
     loopState.consecutiveCalls = { signature, count: 1 };
   }
-  const limit = Number(maxRepeatedCalls ?? 3);
+  const baseLimit = Number(maxRepeatedCalls ?? 3);
+  const lowerTool = String(toolName ?? "").trim().toLowerCase();
+  const limit = baseLimit > 0 && POLLING_LOOP_TOOLS.has(lowerTool) ? Math.max(baseLimit * 5, 15) : baseLimit;
   const repeats = loopState.consecutiveCalls.count;
   const detected = limit > 0 && repeats >= limit;
   const stopped = detected && mode === "enforce";

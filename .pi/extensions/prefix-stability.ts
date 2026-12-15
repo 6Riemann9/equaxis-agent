@@ -108,20 +108,47 @@ interface PrefixStats {
 
 export default function equaxisPrefixStability(pi: ExtensionAPI): void {
   const services = createExtensionRuntimeServices({ cwd: process.cwd(), extensionId: "prefix-stability", pi });
-  const tracker = createPrefixTracker({ windowSize: 10 });
+  let tracker = createPrefixTracker({ windowSize: 10 });
   const SAMPLE_CHARS = 120000;
   let loadedStateFile = "";
+  let activeSessionId = "";
   let lastSessionSample = "";
+  let currentSessionSample = "";
   let lastSystemPrompt = "";
 
-  function ensureStateLoaded(ctx?: { cwd?: string }): string {
+  function ensureStateLoaded(
+    ctx?: { cwd?: string; sessionManager?: { getSessionId?: () => string } },
+    forceSessionSwitch = false
+  ): string {
     if (ctx?.cwd && path.resolve(ctx.cwd) !== services.cwd) {
       services.configure(ctx.cwd);
     }
     const stateFile = path.join(services.paths.telemetryRoot, "prefix-stability.json");
+    const sessionId =
+      typeof ctx?.sessionManager?.getSessionId === "function"
+        ? String(ctx.sessionManager.getSessionId() ?? "")
+        : "";
     if (loadedStateFile !== stateFile) {
       loadedStateFile = stateFile;
       lastSessionSample = readState(stateFile)?.sample ?? "";
+      currentSessionSample = "";
+      lastSystemPrompt = "";
+      activeSessionId = sessionId;
+      return stateFile;
+    }
+    const switched = forceSessionSwitch || Boolean(activeSessionId && sessionId && sessionId !== activeSessionId);
+    if (switched) {
+      if (currentSessionSample) {
+        lastSessionSample = currentSessionSample;
+      } else {
+        lastSessionSample = readState(stateFile)?.sample ?? lastSessionSample;
+      }
+      currentSessionSample = "";
+      lastSystemPrompt = "";
+      tracker = createPrefixTracker({ windowSize: 10 });
+      activeSessionId = sessionId;
+    } else if (!activeSessionId && sessionId) {
+      activeSessionId = sessionId;
     }
     return stateFile;
   }
@@ -139,6 +166,15 @@ export default function equaxisPrefixStability(pi: ExtensionAPI): void {
     const pct = Math.round(stats.stableRatio * 100);
     services.status.set(ctx, "equaxis-prefix", `Prefix ${pct}% stable (${stats.commonPrefixLength}/${stats.currLength} chars)`);
   }
+
+  pi.on("session_start", async (event, ctx) => {
+    try {
+      const isSessionSwitch = event?.reason === "new" || event?.reason === "resume" || event?.reason === "fork";
+      ensureStateLoaded(ctx, isSessionSwitch);
+    } catch {
+      // catch-ok: observability only; never block session_start
+    }
+  });
 
   pi.on("before_agent_start", async (event, ctx) => {
     try {
@@ -169,10 +205,10 @@ export default function equaxisPrefixStability(pi: ExtensionAPI): void {
       trace(ctx, "prefix_stability", merged);
       updateStatus(ctx, merged);
       lastSystemPrompt = currentSystemPrompt;
-      lastSessionSample = sampleSlice;
-      writeState(stateFile, { sample: lastSessionSample, at: new Date().toISOString() });
+      currentSessionSample = sampleSlice;
+      writeState(stateFile, { sample: currentSessionSample, at: new Date().toISOString() });
     } catch {
-      // Observability only: never block agent start on measurement failure.
+      // catch-ok: Observability only; never block agent start on measurement failure.
     }
   });
 

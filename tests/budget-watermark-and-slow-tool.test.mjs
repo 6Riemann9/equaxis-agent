@@ -26,6 +26,37 @@ test("tool timing uses execution time only, leaves blocked, abort, waiting and s
   assert.equal(invoke("read",{aborted:true}),result);
   assert.equal(invoke("read",{execDurationMs:50}),result);
   assert.equal(invoke("read",{blocked:true}),result);
+
+  // P2-10: 附加 timing / budget / loopGuidance 尾注时保留 event.structuredContent，不让 Pi 删掉
+  const structuredPayload={ok:true,items:["a","b"]};
+  const preserved=annotateToolTiming({
+    config,
+    state:{},
+    event:{toolName:"read",content:[{type:"text",text:"body"}],structuredContent:structuredPayload},
+    execDurationMs:18400,
+    loopGuidance:"[equaxis:loop-guard] hint"
+  });
+  assert.deepEqual(preserved.structuredContent,structuredPayload);
+  assert.match(preserved.content.at(-1).text,/18\.4s[\s\S]*loop-guard/);
+
+  // 若前置 result 显式覆写或清空 structuredContent，以 result 为准
+  const overridden=annotateToolTiming({
+    config,
+    state:{},
+    event:{toolName:"read",content:[{type:"text",text:"body"}],structuredContent:structuredPayload},
+    result:{content:[{type:"text",text:"sanitized"}],structuredContent:{clean:true}},
+    execDurationMs:18400
+  });
+  assert.deepEqual(overridden.structuredContent,{clean:true});
+
+  const stripped=annotateToolTiming({
+    config,
+    state:{},
+    event:{toolName:"read",content:[{type:"text",text:"body"}],structuredContent:structuredPayload},
+    result:{content:[{type:"text",text:"stripped"}],structuredContent:undefined},
+    execDurationMs:18400
+  });
+  assert.equal(stripped.structuredContent,undefined);
 });
 test("production defaults are bounded and opt in for sharing",()=>{
   const cfg=loadEquaxisConfig(process.cwd());

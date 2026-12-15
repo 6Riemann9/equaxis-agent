@@ -235,22 +235,40 @@ export function negativeSpaceTokens(skill) {
 export function selectRelevantSkills(skills, query, options = {}) {
   const maxTokens = Math.max(1, Math.floor(Number(options.maxTokens ?? 3000)));
   const queryTokens = queryTokensFor(query);
+  const requiredSet = new Set(
+    Array.isArray(options.requiredNames)
+      ? options.requiredNames
+      : options.requiredNames instanceof Set
+        ? options.requiredNames
+        : []
+  );
+  const excludeSet = new Set(
+    Array.isArray(options.excludeNames)
+      ? options.excludeNames
+      : options.excludeNames instanceof Set
+        ? options.excludeNames
+        : []
+  );
   // Retired skills are excluded from injection: they failed evidence-driven
   // retirement (PracticeUnsafe 2608.12851) and must not resurface in context.
-  const active = skills.filter((skill) => skill.retired !== true);
+  const active = skills.filter((skill) => skill.retired !== true && !excludeSet.has(skill.name));
   const scored = [];
   const omitted = [];
   for (const skill of active) {
+    const isRequired = requiredSet.has(skill.name);
     // Explicit names outrank fuzzy matches, while respecting exclusions and the same token budget.
     const score = options.requestedNames?.has(skill.name)
       ? 5 * queryTokens.length + 1
       : scoreSkill(skill, queryTokens);
-    if (score <= 0 && queryTokens.length > 0) continue;
-    const negativeTokens = negativeSpaceTokens(skill);
-    const negativeHit = queryTokens.some((token) => negativeTokens.has(token));
-    if (negativeHit) {
-      omitted.push({ name: skill.name, reason: "negative_space", estimatedTokens: 0 });
-      continue;
+    // requiredNames 必须在零分过滤前优先保留，确保始终进入预算筛选与强制保留阶段
+    if (!isRequired && score <= 0 && queryTokens.length > 0) continue;
+    if (!isRequired) {
+      const negativeTokens = negativeSpaceTokens(skill);
+      const negativeHit = queryTokens.some((token) => negativeTokens.has(token));
+      if (negativeHit) {
+        omitted.push({ name: skill.name, reason: "negative_space", estimatedTokens: 0 });
+        continue;
+      }
     }
     scored.push({ skill, score });
   }

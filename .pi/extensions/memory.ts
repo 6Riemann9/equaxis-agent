@@ -143,6 +143,64 @@ function parseJsonBlock(rawText: string): unknown {
   }
 }
 
+type ProjectionBlock = { type: string; text?: string; textSignature?: string; [k: string]: unknown };
+type ProjectionMsg = { role?: unknown; customType?: unknown; content?: unknown; [k: string]: unknown };
+const isPlainTextBlock = (b: unknown): b is ProjectionBlock & { type: "text"; text: string } =>
+  Boolean(b && typeof b === "object" && (b as ProjectionBlock).type === "text" && typeof (b as ProjectionBlock).text === "string" && !(b as ProjectionBlock).textSignature);
+
+function normalizeMemoryBlocks(content: unknown): ProjectionBlock[] {
+  if (typeof content === "string") return content.trim() ? [{ type: "text", text: content }] : [];
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((item): ProjectionBlock[] => {
+    if (!item || typeof item !== "object") return [];
+    const b = item as ProjectionBlock;
+    return b.type !== "text" ? [{ ...b }] : typeof b.text === "string" && b.text.trim() ? [{ ...b, type: "text", text: b.text }] : [];
+  });
+}
+
+function mergeUserWithMemory<T>(userMsg: T & ProjectionMsg, memMsgs: ProjectionMsg[]): T {
+  const memBlocks = memMsgs.flatMap((m) => normalizeMemoryBlocks(m.content));
+  if (!memBlocks.length) return userMsg;
+  const plain = memBlocks.every(isPlainTextBlock);
+  const memText = plain ? memBlocks.map((b) => b.text).join("\n\n") : "";
+  const prefix = plain ? [{ type: "text", text: memText }] : memBlocks;
+  if (typeof userMsg.content === "string") {
+    return plain
+      ? { ...userMsg, content: userMsg.content ? `${memText}\n\n${userMsg.content}` : memText }
+      : { ...userMsg, content: [...memBlocks, ...(userMsg.content ? [{ type: "text", text: userMsg.content }] : [])] };
+  }
+  if (!Array.isArray(userMsg.content)) return { ...userMsg, content: prefix };
+  const blocks = userMsg.content as unknown[];
+  if (plain && blocks.length > 0 && isPlainTextBlock(blocks[0])) {
+    return { ...userMsg, content: [{ ...blocks[0], type: "text", text: blocks[0].text ? `${memText}\n\n${blocks[0].text}` : memText }, ...blocks.slice(1)] };
+  }
+  return { ...userMsg, content: [...prefix, ...blocks] };
+}
+
+/** 投影合并紧邻 `[user, custom(equaxis-memory)]` 为单条 `user`（记忆在前、提问在后），保持多轮前缀逐字节一致。 */
+export function projectMemoryContextMessages<T>(messages: T[]): T[] {
+  if (!Array.isArray(messages) || messages.length < 2) return messages;
+  let changed = false;
+  const out: T[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const cur = messages[i] as ProjectionMsg | undefined;
+    const mems: ProjectionMsg[] = [];
+    if (cur && typeof cur === "object" && cur.role === "user") {
+      while (i + 1 < messages.length) {
+        const next = messages[i + 1] as ProjectionMsg | undefined;
+        if (!next || typeof next !== "object" || next.role !== "custom" || next.customType !== "equaxis-memory") break;
+        mems.push(next);
+        i += 1;
+      }
+    }
+    if (mems.length > 0) {
+      out.push(mergeUserWithMemory(cur as T & ProjectionMsg, mems));
+      changed = true;
+    } else out.push(messages[i]);
+  }
+  return changed ? out : messages;
+}
+
 /**
  * Equaxis 文件式长期记忆扩展（对齐 Anthropic Engineering 四层架构 + memory_20250818 六命令）。
  */
@@ -160,6 +218,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
   const loadedMemoryPaths = new Set<string>();
   let injectedIndexHash = "";
   let pendingMidTurnCompactReinject = false;
+  let midTurnCompactMemoryText: string | null = null;
 
   function hydrateMemoryStateFromBranch(ctx?: Pick<ExtensionContext, "sessionManager"> | null): void {
     loadedMemoryPaths.clear();
@@ -393,10 +452,8 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       }
       const result = memoryPort.executeToolCommand(params);
       if (result.ok && params.command !== "view") {
-        services.trace.record(ctx, "memory_mutated", {
-          command: params.command,
-          path: result.relPath ?? result.path ?? result.newPath
-        });
+        midTurnCompactMemoryText = null;
+        services.trace.record(ctx, "memory_mutated", { command: params.command, path: result.relPath ?? result.path ?? result.newPath });
         updateStatus(ctx);
       }
       return {
@@ -415,80 +472,62 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, ctx) => {
     latestCtx = ctx;
+    pendingMidTurnCompactReinject = false;
+    midTurnCompactMemoryText = null;
     hydrateMemoryStateFromBranch(ctx);
     memoryPort = buildPort(ctx.cwd);
-    const status = memoryPort.status() as {
-      backend?: string;
-      initialized?: boolean;
-      totalMemories?: number;
-      notesCount?: number;
-      wikiCount?: number;
-    };
+    const status = memoryPort.status() as Record<string, unknown>;
     services.trace.record(ctx, "memory_status", {
-      backend: status.backend,
-      initialized: status.initialized,
-      totalMemories: status.totalMemories,
-      notesCount: status.notesCount,
-      wikiCount: status.wikiCount
+      backend: status.backend, initialized: status.initialized, totalMemories: status.totalMemories, notesCount: status.notesCount, wikiCount: status.wikiCount
     });
     updateStatus(ctx);
   });
 
   pi.on("session_tree", async (_event, ctx) => {
     latestCtx = ctx;
+    pendingMidTurnCompactReinject = false;
+    midTurnCompactMemoryText = null;
     hydrateMemoryStateFromBranch(ctx);
   });
 
   pi.on("session_compact", async () => {
-    // 压缩上下文后重置已加载笔记清单与索引指纹，并标记 mid-turn 即时补注
+    // 压缩上下文后重置已加载笔记清单与索引指纹，并标记 mid-turn 持续补注（临时投影不污染持久化去重状态）
     loadedMemoryPaths.clear();
     injectedIndexHash = "";
     pendingMidTurnCompactReinject = true;
+    midTurnCompactMemoryText = null;
   });
 
   pi.on("context", async (event, ctx) => {
-    if (!pendingMidTurnCompactReinject) return;
-    pendingMidTurnCompactReinject = false;
-    const cfg = memoryConfig();
-    if (cfg.enabled === false || cfg.autoRecall === false || cfg.backend === "unconfigured") return;
-    if (ctx?.cwd && ctx.cwd !== services.cwd) {
-      memoryPort = buildPort(ctx.cwd);
-    }
-    const injected = (await memoryPort.loadInjectedContext({
-      prompt: activePrompt,
-      maxRelevant: Math.min(3, cfg.recallLimit ?? 5),
-      maxChars: Math.min(4000, cfg.maxContextChars ?? 8000),
-      alreadyLoaded: [...loadedMemoryPaths],
-      previousIndexHash: injectedIndexHash
-    })) as {
-      empty: boolean;
-      indexHash?: string;
-      indexIncluded?: boolean;
-      text: string;
-      relevant?: Array<{ path: string }>;
-    };
-    if (injected.empty || !injected.text) return;
-    for (const item of injected.relevant ?? []) {
-      if (item?.path) loadedMemoryPaths.add(item.path);
-    }
-    if (injected.indexIncluded && injected.indexHash) injectedIndexHash = injected.indexHash;
-    return {
-      messages: [
-        ...event.messages,
-        {
-          role: "custom" as const,
-          customType: "equaxis-memory",
-          display: false,
-          timestamp: Date.now(),
-          content: injected.text
+    let working = Array.isArray(event.messages) ? event.messages : [];
+    let mutated = false;
+    if (pendingMidTurnCompactReinject) {
+      const hasInjectedCustom = working.some((m: any) => m?.role === "custom" && m?.customType === "equaxis-memory" && m?.details?.midTurnCompactReinject);
+      if (!hasInjectedCustom) {
+        if (midTurnCompactMemoryText === null) {
+          const cfg = memoryConfig();
+          if (cfg.enabled !== false && cfg.autoRecall !== false && cfg.backend !== "unconfigured") {
+            if (ctx?.cwd && ctx.cwd !== services.cwd) memoryPort = buildPort(ctx.cwd);
+            const injected = (await memoryPort.loadInjectedContext({ prompt: activePrompt, maxRelevant: Math.min(3, cfg.recallLimit ?? 5), maxChars: Math.min(4000, cfg.maxContextChars ?? 8000), alreadyLoaded: [...loadedMemoryPaths], previousIndexHash: injectedIndexHash })) as { empty: boolean; text: string };
+            midTurnCompactMemoryText = !injected.empty && injected.text ? injected.text : "";
+          } else midTurnCompactMemoryText = "";
         }
-      ]
-    };
+        const lastMsg = working[working.length - 1] as ProjectionMsg | undefined;
+        const alreadyInUser = Boolean(midTurnCompactMemoryText && lastMsg?.role === "user" && extractTextContent(lastMsg.content).includes(midTurnCompactMemoryText));
+        if (midTurnCompactMemoryText && !alreadyInUser) {
+          working = [...working, { role: "custom" as const, customType: "equaxis-memory", display: false, timestamp: Date.now(), content: midTurnCompactMemoryText, details: { midTurnCompactReinject: true } }];
+          mutated = true;
+        }
+      }
+    }
+    const projected = projectMemoryContextMessages(working);
+    return projected !== working ? { messages: projected } : mutated ? { messages: working } : undefined;
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
     latestCtx = ctx;
     pendingMidTurnCompactReinject = false;
+    midTurnCompactMemoryText = null;
     const cfg = memoryConfig();
     if (!isBeforeAgentStartUserRun(event)) {
       lastRunWasUser = false;
@@ -513,29 +552,13 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       services.trace.record(ctx,"cross_project_recall_skipped",{reason:"invalid_config_or_graph"});
     }
     const injected = (await memoryPort.loadInjectedContext({
-      crossProjectText,
-      prompt: cleanPrompt,
-      maxRelevant: cfg.recallLimit ?? 5,
-      maxChars: cfg.maxContextChars ?? 8000,
-      alreadyLoaded: [...loadedMemoryPaths],
-      previousIndexHash: injectedIndexHash
-    })) as {
-      empty: boolean;
-      indexHash?: string;
-      indexIncluded?: boolean;
-      text: string;
-      chars: number;
-      truncated: boolean;
-      relevant: Array<{ path: string; drift?: {status:string} }>;
-    };
+      crossProjectText, prompt: cleanPrompt, maxRelevant: cfg.recallLimit ?? 5, maxChars: cfg.maxContextChars ?? 8000,
+      alreadyLoaded: [...loadedMemoryPaths], previousIndexHash: injectedIndexHash
+    })) as { empty: boolean; indexHash?: string; indexIncluded?: boolean; text: string; chars: number; truncated: boolean; relevant: Array<{ path: string; drift?: { status: string } }> };
     if (injected.empty || !injected.text) return;
 
-    for (const item of injected.relevant ?? []) {
-      if (item?.path) loadedMemoryPaths.add(item.path);
-    }
-    if (injected.indexIncluded && injected.indexHash) {
-      injectedIndexHash = injected.indexHash;
-    }
+    for (const item of injected.relevant ?? []) if (item?.path) loadedMemoryPaths.add(item.path);
+    if (injected.indexIncluded && injected.indexHash) injectedIndexHash = injected.indexHash;
 
     services.trace.record(ctx, "memory_context_injected", {
       chars: injected.chars,
@@ -641,6 +664,8 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     }
     loadedMemoryPaths.clear();
     injectedIndexHash = "";
+    pendingMidTurnCompactReinject = false;
+    midTurnCompactMemoryText = null;
     await memoryPort.dispose();
     await services.dispose();
   });

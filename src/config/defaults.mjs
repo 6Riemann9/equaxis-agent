@@ -68,7 +68,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     },
     limits: { maxToolCallsPerTurn: 30, maxHighRiskCallsPerTurn: 3, maxRepairAttemptsPerError: 2, maxRepeatedCalls: 3 },
     toolRouting: { enabled: true, maxCandidates: 5 },
-    costBrake: { enabled: true, maxSessionCostUsd: 2.0, warnAtFraction: 0.8, warnThresholds: [0.8, 0.9, 0.95], slowToolThresholdMs: 15000 },
+    costBrake: { enabled: false, maxSessionCostUsd: 2.0, warnAtFraction: 0.8, warnThresholds: [0.8, 0.9, 0.95], slowToolThresholdMs: 15000 },
     commandAllowlist: { enabled: true, extraCommands: [] },
     promptInjection: { enabled: true, mode: "block", minSeverity: "high" }
   },
@@ -198,7 +198,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     piEntry: "",
     jsonArgs: [],
     budgets: {
-      timeoutMs: 60000,
+      timeoutMs: 300000,
       maxRetries: 1
     },
     persistence: {
@@ -267,6 +267,11 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     storage: "project-global",
     rootDir: ".equaxis/runtime/telemetry",
     persist: true,
+    persistMinLevel: "info",
+    localContentLink: true,
+    captureLocalLlmIo: "redacted",
+    maxPayloadDirBytes: 100 * 1024 * 1024,
+    maxPayloadFiles: 200,
     redactionMode: "full",
     maxBufferEvents: 500,
     maxFileBytes: 5 * 1024 * 1024,
@@ -279,7 +284,12 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
       headers: {},
       flushIntervalMs: 5000,
       maxBatchSize: 32,
-      timeoutMs: 5000
+      timeoutMs: 5000,
+      capturePrompts: false,
+      captureResponses: false,
+      captureTools: false,
+      captureThinking: false,
+      maxContentBytes: 16384
     }
   },
   desktop: {

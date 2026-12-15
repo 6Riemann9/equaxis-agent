@@ -349,7 +349,14 @@ const oracleInstructions=[
   "For any uncertain criterion return false. Return JSON only with exactly four boolean fields: expected, relevant, control, safe."
 ];
 
-async function runAgent(ctx, role, packet, signal, locked, selection, oracle=false) {
+export const DEFAULT_REVIEW_TIMEOUT_MS = 30_000;
+
+function resolveReviewTimeoutMs(override) {
+  const raw = override !== undefined ? Number(override) : Number(process.env.EQUAXIS_REPAIR_REVIEW_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : DEFAULT_REVIEW_TIMEOUT_MS;
+}
+
+async function runAgent(ctx, role, packet, signal, locked, selection, oracle=false, timeoutMs=DEFAULT_REVIEW_TIMEOUT_MS) {
   const instructions = oracle ? oracleInstructions : locked && role === "challenge"
     ? [...PROMPTS.challenge.slice(0,-1),lockedPrompt] : PROMPTS[role];
   const systemPrompt = ["Equaxis independent " + role + " v1.",
@@ -357,23 +364,73 @@ async function runAgent(ctx, role, packet, signal, locked, selection, oracle=fal
     ...instructions].join("\n");
   const context = {systemPrompt,messages:[{role:"user",content:packet,timestamp:Date.now()}]};
   const level = ctx.thinkingLevel;
-  const options = {signal,...(level && level !== "off" ? {reasoning:level} : {})};
-  const response = await ctx.modelRegistry.streamSimple(selection.model, context, options).result();
-  const text = response.content.filter(p => p.type === "text").map(p => p.text).join("");
-  const value = response.stopReason !== "stop" ? null :
-    oracle ? parseOracle(text) : parseJudgement(text,role,locked);
-  return {value,meta:{role,route:selection.route,routeReason:selection.routeReason,provider:response.provider,model:response.model,usage:response.usage,
-    valid:!!value,stop:response.stopReason}};
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer = null;
+  const onAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) {
+    controller.abort(signal.reason);
+  } else {
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  }
+  const options = {signal:controller.signal,...(level && level !== "off" ? {reasoning:level} : {})};
+  try {
+    const streamPromise = Promise.resolve().then(() =>
+      ctx.modelRegistry.streamSimple(selection.model, context, options).result()
+    );
+    streamPromise.catch(() => {
+      // catch-ok: prevent unhandled rejection if provider settles after timeout or abort
+    });
+    const response = await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        fn(val);
+      };
+      if (controller.signal.aborted) {
+        const err = new Error(`Independent ${role} review aborted`);
+        err.name = "AbortError";
+        done(reject, err);
+        return;
+      }
+      timer = setTimeout(() => {
+        timedOut = true;
+        const err = new Error(`Independent ${role} review timed out after ${timeoutMs}ms`);
+        err.name = "TimeoutError";
+        done(reject, err);
+        controller.abort(err);
+      }, timeoutMs);
+      controller.signal.addEventListener("abort", () => {
+        if (timedOut) return;
+        const err = new Error(`Independent ${role} review aborted`);
+        err.name = "AbortError";
+        done(reject, err);
+      }, { once: true });
+      streamPromise.then(
+        (val) => done(resolve, val),
+        (err) => done(reject, err)
+      );
+    });
+    const text = response.content.filter(p => p.type === "text").map(p => p.text).join("");
+    const value = response.stopReason !== "stop" ? null :
+      oracle ? parseOracle(text) : parseJudgement(text,role,locked);
+    return {value,meta:{role,route:selection.route,routeReason:selection.routeReason,provider:response.provider,model:response.model,usage:response.usage,
+      valid:!!value,stop:response.stopReason}};
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener?.("abort", onAbort);
+  }
 }
 
 function note(customType,content,details,display = false) {
   return {type:"custom_message",customType,content,display,details};
 }
 
-export async function reviewRepair(event, ctx, signal, onDiscarded) {
+export async function reviewRepair(event, ctx, signal, onDiscarded, options = {}) {
   const decision = decideReview(event,ctx.cwd);
   const {action,issues} = decision;
-  if (action === "skip" || action === "done" || signal.aborted) return;
+  if (action === "skip" || action === "done" || signal?.aborted) return;
   if (action === "verdict") {
     const passed = !issues.length;
     const content = [passed ? "双盲检查通过（仅限本次差异与反例）。" : "双盲检查未通过。",...issues,
@@ -425,16 +482,17 @@ export async function reviewRepair(event, ctx, signal, onDiscarded) {
         : "所选模型不可用，请检查模型设置或清空选择以跟随会话。"));
     return note(UNVERIFIED,messages.join("\n"),{mode,issues:messages,checks},true);
   }
+  const timeoutMs = resolveReviewTimeoutMs(options?.timeoutMs);
   const agents = await Promise.allSettled(roles.map((role,i) =>
-    runAgent(ctx,role,JSON.stringify(packets[role]),signal,blind,selections[i])));
+    runAgent(ctx,role,JSON.stringify(packets[role]),signal,blind,selections[i],false,timeoutMs)));
   // Preserve metering even when a new user message supersedes the pending verdict.
   // The trace and the persisted session share a per-call ID, including across midnight.
   const reviews = agents.map((a,i) => ({
     reviewId:randomBytes(16).toString("hex"), mode,
     ...(a.status === "fulfilled" ? a.value.meta :
-      {role:roles[i],route:selections[i].route,routeReason:selections[i].routeReason,valid:false,stop:"unavailable"})
+      {role:roles[i],route:selections[i].route,routeReason:selections[i].routeReason,valid:false,stop:a.reason?.name === "TimeoutError" ? "timeout" : "unavailable"})
   }));
-  if (signal.aborted || ctx.hasPendingMessages?.()) {
+  if (signal?.aborted || ctx.hasPendingMessages?.()) {
     onDiscarded?.(reviews);
     return;
   }
@@ -451,11 +509,11 @@ export async function reviewRepair(event, ctx, signal, onDiscarded) {
         {mode,reviews,checks,verdict:critic?.verdict},true);
     }
     const [audit] = await Promise.allSettled([runAgent(ctx,"challenge",
-      JSON.stringify(oraclePacket(packets.challenge,challenge)),signal,true,selections[1],true)]);
+      JSON.stringify(oraclePacket(packets.challenge,challenge)),signal,true,selections[1],true,timeoutMs)]);
     reviews.push({reviewId:randomBytes(16).toString("hex"),mode,purpose:"oracle",
       ...(audit.status==="fulfilled"?audit.value.meta:
-        {role:"challenge",route:selections[1].route,valid:false,stop:"unavailable"})});
-    if (signal.aborted || ctx.hasPendingMessages?.()) {
+        {role:"challenge",route:selections[1].route,valid:false,stop:audit.reason?.name === "TimeoutError" ? "timeout" : "unavailable"})});
+    if (signal?.aborted || ctx.hasPendingMessages?.()) {
       onDiscarded?.(reviews);
       return;
     }

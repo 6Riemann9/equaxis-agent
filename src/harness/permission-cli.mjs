@@ -369,6 +369,8 @@ export function canUseInteractiveSelect(ctx, { allowRpc = false } = {}) {
   return true;
 }
 
+export const EQUAXIS_MODE_RESULT_STATUS_KEY = "equaxis.mode_result";
+
 function applyModeTransition({
   ctx,
   currentMode,
@@ -395,7 +397,17 @@ function applyModeTransition({
       source,
       reason: transition.reason
     });
-    ctx?.ui?.notify?.(transition.reason ?? transition.summary, "warning");
+    const reasonText = transition.reason ?? transition.summary;
+    ctx?.ui?.setStatus?.(
+      EQUAXIS_MODE_RESULT_STATUS_KEY,
+      JSON.stringify({
+        ok: false,
+        requestedMode: targetMode,
+        mode: transition.mode,
+        reason: reasonText
+      })
+    );
+    ctx?.ui?.notify?.(reasonText, "warning");
     return transition;
   }
   setActiveMode(transition.mode);
@@ -407,6 +419,14 @@ function applyModeTransition({
     source
   });
   updateStatus?.(ctx);
+  ctx?.ui?.setStatus?.(
+    EQUAXIS_MODE_RESULT_STATUS_KEY,
+    JSON.stringify({
+      ok: true,
+      requestedMode: targetMode,
+      mode: transition.mode
+    })
+  );
   ctx?.ui?.notify?.(transition.summary, transition.mode === "zen" ? "warning" : "info");
   return transition;
 }
@@ -578,7 +598,7 @@ export function registerPermissionModeCommand(pi, deps) {
           return;
         }
       }
-      applyModeTransition({
+      const transition = applyModeTransition({
         ctx,
         currentMode,
         targetMode,
@@ -589,6 +609,9 @@ export function registerPermissionModeCommand(pi, deps) {
         updateStatus,
         source: "command_arg"
       });
+      if (!transition.ok && ctx?.mode === "rpc") {
+        throw new Error(transition.reason ?? transition.summary);
+      }
     }
   });
 }

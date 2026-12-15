@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildPacket, challengePacket, decideReview, completionIssues, parseJudgement, skipHistory } from "../src/repair-review.mjs";
+import { DEFAULT_REVIEW_TIMEOUT_MS, buildPacket, challengePacket, decideReview, completionIssues, parseJudgement, reviewRepair, skipHistory } from "../src/repair-review.mjs";
 import { projectRepairContext } from "../src/repair-context.mjs";
 
 const user = {role:"user",content:"Fix this bug and run the tests"};
@@ -110,4 +110,42 @@ test("bound display-only history pipelines while preserving other pipelines", ()
   for (const cmd of ["git log | tee out","git log | head -2 && pytest", "git log | custom-filter", "git show --output=patch"]) {
     assert.equal(skipHistory(view,"bash",cmd),false);
   }
+});
+
+test("P0-13: reviewRepair enforces internal LLM timeout without external signal and honors abort signal", async () => {
+  assert.equal(DEFAULT_REVIEW_TIMEOUT_MS, 30_000);
+  const seenSignals = [];
+  const hangingCtx = {
+    cwd: process.cwd(),
+    model: { provider: "mock", id: "mock-1" },
+    modelRegistry: {
+      streamSimple(_model, _context, options) {
+        seenSignals.push(options?.signal);
+        return { result: () => new Promise(() => {}) };
+      }
+    }
+  };
+  const started = Date.now();
+  const res = await reviewRepair(event(...edit, ...passed), hangingCtx, undefined, undefined, { timeoutMs: 45 });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 1000, `reviewRepair should time out promptly, took ${elapsed}ms`);
+  assert.equal(res?.customType, "equaxis-independent-review");
+  assert.equal(res?.details?.reviews?.length, 2);
+  assert.ok(res.details.reviews.every((r) => r.stop === "timeout" && r.valid === false));
+  assert.equal(seenSignals.length, 2);
+  assert.ok(seenSignals.every((sig) => sig?.aborted === true));
+
+  // External abort signal takes precedence before internal timeout
+  const externalAbort = new AbortController();
+  let discarded = null;
+  setTimeout(() => externalAbort.abort(), 20);
+  const abortedRes = await reviewRepair(
+    event(...edit, ...passed),
+    hangingCtx,
+    externalAbort.signal,
+    (reviews) => { discarded = reviews; },
+    { timeoutMs: 5000 }
+  );
+  assert.equal(abortedRes, undefined);
+  assert.ok(Array.isArray(discarded) && discarded.length === 2);
 });

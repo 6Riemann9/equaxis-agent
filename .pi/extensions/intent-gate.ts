@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createExtensionRuntimeServices } from "../../src/extension-runtime-services.mjs";
-import { beforeAgentStartText, stripEquaxisControlBlocks } from "../../src/pi-event-utils.mjs";
+import { beforeAgentStartText, isBeforeAgentStartUserRun, stripEquaxisControlBlocks } from "../../src/pi-event-utils.mjs";
 
 /**
  * IntentGate — lightweight regex keyword → mode-instruction injection
@@ -69,6 +69,11 @@ export default function equaxisIntentGate(pi: ExtensionAPI): void {
   }
 
   let stagedMode: boolean | undefined;
+  function syncStagedFromBranch(ctx?: Pick<ExtensionContext, "sessionManager">): void {
+    const last = ctx?.sessionManager?.getBranch?.().slice().reverse().find((e) => e.type === "custom" && e.customType === "equaxis-staged");
+    stagedMode = last?.type === "custom" ? (last.data as { enabled?: boolean }).enabled : undefined;
+  }
+
   if (typeof pi.registerCommand === "function") pi.registerCommand("staged", {
     description: "Confirm a sample before broad changes [on|off|status]",
     async handler(args, ctx) {
@@ -81,16 +86,18 @@ export default function equaxisIntentGate(pi: ExtensionAPI): void {
     }
   });
   pi.on("session_start", (_event, ctx) => {
-    const last = ctx.sessionManager?.getBranch?.().slice().reverse().find(e => e.type === "custom" && e.customType === "equaxis-staged");
-    stagedMode = last?.type === "custom" ? (last.data as { enabled?: boolean }).enabled : undefined;
+    syncStagedFromBranch(ctx);
     if (ctx?.cwd) {
       services.configure(ctx.cwd);
       compiled = compilePatterns(services.config.intentGate as IntentGateConfig | undefined);
     }
   });
+  pi.on("session_tree", (_event, ctx) => {
+    syncStagedFromBranch(ctx);
+  });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    if (!compiled.length) return;
+    if (!compiled.length || !isBeforeAgentStartUserRun(event)) return;
     const prompt = stripEquaxisControlBlocks(beforeAgentStartText(event)).slice(0, 20000); // bound regex work
     const hits = compiled.filter(({ regex, inject }) => inject === staged.inject ? (stagedMode ?? regex.test(prompt)) : regex.test(prompt));
     if (stagedMode && !hits.some(h => h.inject === staged.inject)) hits.push({ regex: /./, inject: staged.inject });

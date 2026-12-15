@@ -193,35 +193,21 @@ test("tool_search 收紧低分长尾误激活并跳过被连接器策略 block �
   assert.equal(setActiveCalls.length, callsBeforeBroad + 1);
 });
 
-test("firecrawl-search 缺失 FIRECRAWL_API_KEY 时跳过注册；tool_search 尊重 toolRouting.maxCandidates", async (t) => {
-  const fcUrl = pathToFileURL(
-    path.resolve(".pi/extensions/vendor/my-pi-setup/extensions/firecrawl-search/index.ts")
-  ).href;
-  const { default: firecrawlTools, hasFirecrawlApiKey } = await import(`${fcUrl}?v=fc-gate`);
-
+test("removed firecrawl-search is absent from contracts; tool_search 尊重 toolRouting.maxCandidates", async (t) => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-fc-gate-"));
   t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
-  const missingEnvFile = path.join(tmpRoot, "missing.env");
 
-  assert.equal(hasFirecrawlApiKey({ env: {}, envFilePath: missingEnvFile }), false);
-  const noKeyTools = [];
-  firecrawlTools(
-    { registerTool: (def) => noKeyTools.push(def.name) },
-    { env: {}, envFilePath: missingEnvFile }
+  const contracts = JSON.parse(fs.readFileSync(path.resolve(".pi/extensions/contracts.json"), "utf8"));
+  assert.equal(
+    (contracts.extensions ?? []).some((entry) => entry?.id === "firecrawl-search"),
+    false,
+    "firecrawl-search must not remain in contracts.json"
   );
-  assert.deepEqual(noKeyTools, []);
-
-  assert.equal(hasFirecrawlApiKey({ env: { FIRECRAWL_API_KEY: "fc-demo-key" }, envFilePath: missingEnvFile }), true);
-  const withKeyTools = [];
-  firecrawlTools(
-    { registerTool: (def) => withKeyTools.push({ name: def.name, defaultActive: def.defaultActive }) },
-    { env: { FIRECRAWL_API_KEY: "fc-demo-key" }, envFilePath: missingEnvFile }
+  assert.equal(
+    fs.existsSync(path.resolve(".pi/extensions/vendor/my-pi-setup/extensions/firecrawl-search")),
+    false,
+    "firecrawl-search vendor directory must not exist on disk"
   );
-  assert.deepEqual(withKeyTools, [
-    { name: "search", defaultActive: false },
-    { name: "crawl", defaultActive: false },
-    { name: "scrape", defaultActive: false }
-  ]);
 
   // tool_search 在省略 limit 时读取工作区 reliability.toolRouting.maxCandidates
   const ws = path.join(tmpRoot, "ws");

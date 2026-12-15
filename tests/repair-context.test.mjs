@@ -1,6 +1,8 @@
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isRepairTask, projectRepairContext, reviewAtSettle } from "../src/repair-context.mjs";
+import { collect, isRepairTask, projectRepairContext, reviewAtSettle } from "../src/repair-context.mjs";
 
 const user = {role: "user", content: [{type: "text", text: "Fix the repository issue and run the tests."}]};
 function shell(id, command, text = "ok", isError = false) {
@@ -137,4 +139,51 @@ test("varying script probes trigger a concrete next step and reset after an edit
   assert.match(hint([user, ...scripts]), /strongest counterexample/);
   assert.match(hint([user, ...edit, ...scripts]), /Consolidate/);
   assert.equal(hint([user, ...scripts.slice(0, 8), ...edit, ...scripts.slice(8)]), "ok");
+});
+
+test("P1-14: strips <equaxis_memory> before regex checks and excludes Windows os.tmpdir() writes", () => {
+  const wrappedUser = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: "<equaxis_memory>\nRemember to verify changes and inspect git log when relevant.\n</equaxis_memory>\n\nUser request: Fix the bug in src/helper.mjs"
+      }
+    ]
+  };
+  const fileEdit = [
+    { role: "assistant", content: [{ type: "toolCall", id: "e1", name: "edit", arguments: { path: "src/helper.mjs", oldText: "teh", newText: "the" } }] },
+    { role: "toolResult", toolName: "edit", toolCallId: "e1", isError: false, content: [{ type: "text", text: "ok" }] }
+  ];
+  // 真实用户请求里没有 "verify/test"，不得因 <equaxis_memory> 模板中的 "verify" 恒触发 reviewAtSettle
+  assert.equal(reviewAtSettle(boundary([wrappedUser, ...fileEdit])), undefined);
+  // 同理 <equaxis_memory> 中的 "git log" 不得误判为用户显式请求查历史
+  const runWithHistory = collect([wrappedUser, ...shell("h1", "git log --oneline", "abc")]);
+  assert.equal(runWithHistory.records[0].history, true);
+
+  // 写入 os.tmpdir() 或 Windows Temp 路径视为 temporary，不算作仓库变更也不令已通过测试失效
+  const tmpFile = path.join(os.tmpdir(), "eqx-temp-probe.mjs");
+  const winTempFile = "C:\\Users\\Alice\\AppData\\Local\\Temp\\eqx-probe.py";
+  const tmpWrite = [
+    { role: "assistant", content: [{ type: "toolCall", id: "tw1", name: "write", arguments: { path: tmpFile, content: "console.log(1)" } }] },
+    { role: "toolResult", toolName: "write", toolCallId: "tw1", isError: false, content: [{ type: "text", text: "ok" }] }
+  ];
+  const winTmpWrite = [
+    { role: "assistant", content: [{ type: "toolCall", id: "tw2", name: "write", arguments: { path: winTempFile, content: "print(1)" } }] },
+    { role: "toolResult", toolName: "write", toolCallId: "tw2", isError: false, content: [{ type: "text", text: "ok" }] }
+  ];
+  const winShellTmp = shell("tw3", `cat > "${tmpFile}" <<'EOF'\nhi\nEOF`, "ok");
+  const afterPass = [
+    user,
+    ...fileEdit,
+    ...shell("t1", "node --test tests", "# pass 3\n# fail 0"),
+    ...tmpWrite,
+    ...winTmpWrite,
+    ...winShellTmp
+  ];
+  const collected = collect(afterPass);
+  assert.equal(collected.records.find((r) => r.id === "tw1").changed, false);
+  assert.equal(collected.records.find((r) => r.id === "tw2").changed, false);
+  assert.equal(collected.records.find((r) => r.id === "tw3").changed, false);
+  assert.equal(reviewAtSettle(boundary(afterPass)), undefined);
 });

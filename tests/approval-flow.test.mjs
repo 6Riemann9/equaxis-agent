@@ -553,30 +553,36 @@ test("approval-queue 保留 risk 且 requestToolApproval 中止/取消时自动�
       "deny"
     );
 
-    // 2) select 抛出异常时同样必须同步收口，绝不遗留孤儿请求文件
-    await assert.rejects(() =>
-      requestToolApproval({
-        event: { toolCallId: "tc-throw-queue", toolName: "bash", input: { command: "echo hi" } },
-        ctx: {
-          cwd: ws,
-          hasUI: true,
-          ui: {
-            notify: () => {},
-            setStatus: recordStatus,
-            select: async () => {
-              throw new Error("ui disconnected");
-            }
+    // 2) select 抛出异常时同样必须捕获收口、安全复位 phase，绝不穿透未捕获异常或遗留孤儿请求文件
+    const throwState = makeState();
+    const throwTraces = [];
+    const throwRes = await requestToolApproval({
+      event: { toolCallId: "tc-throw-queue", toolName: "bash", input: { command: "echo hi" } },
+      ctx: {
+        cwd: ws,
+        hasUI: true,
+        ui: {
+          notify: () => {},
+          setStatus: recordStatus,
+          select: async () => {
+            throw new Error("ui disconnected");
           }
-        },
-        state: makeState(),
-        config: { approval: { timeoutMs: 5000, webQueue: { enabled: true } }, traceDir: ".pi/runtime" },
-        projectRoot: ws,
-        classification: { risk: "medium", reason: "needs confirmation", approval: true },
-        decision: { toolCallId: "tc-throw-queue", toolName: "bash" },
-        trace: () => {},
-        updateStatus: () => {}
-      })
-    );
+        }
+      },
+      state: throwState,
+      config: { approval: { timeoutMs: 5000, webQueue: { enabled: true } }, traceDir: ".pi/runtime" },
+      projectRoot: ws,
+      classification: { risk: "medium", reason: "needs confirmation", approval: true },
+      decision: { toolCallId: "tc-throw-queue", toolName: "bash" },
+      trace: (_ctx, ev, data) => throwTraces.push({ ev, data }),
+      updateStatus: () => {}
+    });
+    assert.equal(throwRes.approved, false);
+    assert.equal(throwRes.outcome, "cancelled");
+    assert.equal(throwRes.block?.block, true);
+    assert.notEqual(throwState.phase, "awaiting_approval");
+    assert.equal(throwState.phase, "planning");
+    assert.ok(throwTraces.some((item) => item.ev === "approval_cancelled"));
     assert.equal(
       queueMod.readApprovalDecision(ws, ".pi/runtime", approvalIds.get("tc-throw-queue"))?.decision,
       "deny"
@@ -589,4 +595,118 @@ test("approval-queue 保留 risk 且 requestToolApproval 中止/取消时自动�
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }
+});
+
+test("P1-17 & P1-18: batchApprovedTurn 无幻影落盘、webQueue.timeoutMs 生效、multi_edit 签名防提权与 denyRephrase 单轮上限", async (t) => {
+  const queueMod = await import(
+    pathToFileURL(path.join(repoRoot, "src", "approval-queue.mjs")).href
+  );
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-approval-p117-"));
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+
+  // 1) webQueue.timeoutMs 在 preferWebQueue=true 时优先于默认 approval.timeoutMs
+  assert.equal(
+    resolveApprovalTimeoutMs(
+      { approval: { timeoutMs: 120_000, webQueue: { enabled: true, timeoutMs: 30_000 } } },
+      { preferWebQueue: true }
+    ),
+    30_000
+  );
+  assert.equal(
+    resolveApprovalTimeoutMs(
+      { approval: { timeoutMs: 120_000, webQueue: { enabled: true, timeoutMs: 30_000 } } },
+      { preferWebQueue: false }
+    ),
+    120_000
+  );
+
+  // 2) deriveApprovalRuleSignature: multi_edit 不得返回通配 "multi_edit:*"，且 write/edit 路径先归一化防 .. 伪造
+  const sigMulti1 = deriveApprovalRuleSignature("multi_edit", {
+    files: [{ path: "tests/a.test.mjs" }, { path: "src/app.mjs" }]
+  });
+  const sigMulti2 = deriveApprovalRuleSignature("multi_edit", {
+    files: [{ path: "./src/sub/../app.mjs" }, { path: "tests\\b.test.mjs" }]
+  });
+  assert.equal(sigMulti1, "multi_edit:src,tests");
+  assert.equal(sigMulti2, "multi_edit:src,tests");
+  assert.notEqual(sigMulti1, "multi_edit:*");
+  assert.equal(deriveApprovalRuleSignature("multi_edit", { files: [] }), "multi_edit:<empty>");
+  assert.equal(
+    deriveApprovalRuleSignature("write", { path: "desktop/src/main/sub/../foo.ts" }),
+    "write:desktop/src/main"
+  );
+  assert.equal(
+    deriveApprovalRuleSignature("edit", { path: "desktop/src/main/../../../../outside/secret.ts" }),
+    "edit:../outside"
+  );
+
+  // 3) batchApprovedTurn 快路径必须在切态与 webQueue 落盘之前放行，杜绝幻影请求文件
+  const batchState = makeState({ batchApprovedTurn: true, phase: "planning" });
+  const batchTraces = [];
+  const batchRes = await requestToolApproval({
+    event: { toolCallId: "tc-batch-fast", toolName: "bash", input: { command: "rm -rf dist" } },
+    ctx: { cwd: ws, hasUI: false },
+    state: batchState,
+    config: { traceDir: ".pi/runtime", approval: { batchPerTurn: true, webQueue: { enabled: true, timeoutMs: 5000 } } },
+    projectRoot: ws,
+    classification: { risk: "high", reason: "rm", approval: true },
+    decision: { toolCallId: "tc-batch-fast", toolName: "bash" },
+    trace: (_ctx, ev, data) => batchTraces.push({ ev, data }),
+    updateStatus: () => {}
+  });
+  assert.equal(batchRes.approved, true);
+  assert.equal(batchRes.batchApproved, true);
+  assert.equal(batchTraces.some((e) => e.ev === "approval_requested"), false);
+  assert.equal(queueMod.listPendingApprovals(ws, ".pi/runtime").length, 0);
+  assert.equal(queueMod.listApprovalHistory(ws, ".pi/runtime").length, 0);
+
+  // 4) denyRephrase 单轮最大重审次数上限，阻止无限弹窗循环
+  const rephraseState = makeState();
+  const seenOptions = [];
+  let selectCalls = 0;
+  const rephraseCfg = {
+    traceDir: ".pi/runtime",
+    approval: { timeoutMs: 5000, denyRephrase: true, maxDenyRephrasePerTurn: 2, webQueue: { enabled: false } }
+  };
+  const callRephrase = (id) =>
+    requestToolApproval({
+      event: { toolCallId: id, toolName: "bash", input: { command: `rm -rf tmp-${id}` } },
+      ctx: {
+        cwd: ws,
+        hasUI: true,
+        ui: {
+          notify: () => {},
+          setStatus: () => {},
+          select: async (_title, options) => {
+            selectCalls += 1;
+            seenOptions.push([...options]);
+            return "Deny and rephrase this call";
+          }
+        }
+      },
+      state: rephraseState,
+      config: rephraseCfg,
+      projectRoot: ws,
+      classification: { risk: "high", reason: "destructive", approval: true },
+      decision: { toolCallId: id, toolName: "bash" },
+      trace: () => {},
+      updateStatus: () => {}
+    });
+
+  const rp1 = await callRephrase("rp-1");
+  const rp2 = await callRephrase("rp-2");
+  const rp3 = await callRephrase("rp-3");
+  const rp4 = await callRephrase("rp-4");
+
+  assert.equal(rp1.rephrase, true);
+  assert.equal(rp2.rephrase, true);
+  assert.equal(seenOptions[0].includes("Deny and rephrase this call"), true);
+  assert.equal(seenOptions[1].includes("Deny and rephrase this call"), true);
+  assert.equal(seenOptions[2].includes("Deny and rephrase this call"), false, "after maxDenyRephrasePerTurn, rephrase option must be withheld");
+  assert.equal(rp3.approved, false);
+  assert.equal(Boolean(rp3.rephrase), false);
+  assert.match(rp3.block.reason, /rephrase limit/i);
+  assert.equal(rp4.approved, false);
+  assert.match(rp4.block.reason, /rephrase limit/i);
+  assert.equal(selectCalls, 3, "4th call after exhausted rephrase cap must auto-block without opening another popup");
 });

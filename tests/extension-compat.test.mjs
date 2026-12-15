@@ -363,10 +363,21 @@ test("tool-catalog indexes live extension tools, intent-gate avoids systemPrompt
 
 test("removed redundant vendored extensions are absent and contracts.json entries all resolve on disk", () => {
   const vendorExtensionsDir = path.join(projectRoot, ".pi", "extensions", "vendor", "my-pi-setup", "extensions");
-  for (const removed of ["subagents", "background-terminals", "file-search", "git-info"]) {
+  for (const removed of [
+    "subagents",
+    "background-terminals",
+    "file-search",
+    "git-info",
+    "copy-all",
+    "firecrawl-search",
+    "model-info",
+    "summaries",
+    "ui-customization",
+    "workflows"
+  ]) {
     assert.equal(fs.existsSync(path.join(vendorExtensionsDir, removed)), false, `redundant vendored extension ${removed} must be removed`);
   }
-  for (const kept of ["ask-user", "copy-all", "firecrawl-search", "model-info", "summaries", "ui-customization", "workflows", "shared"]) {
+  for (const kept of ["ask-user", "shared"]) {
     assert.equal(fs.existsSync(path.join(vendorExtensionsDir, kept)), true, `active vendored directory ${kept} must remain`);
   }
 

@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { stripEquaxisControlBlocks } from "./pi-event-utils.mjs";
 import { parseShellAst } from "./shell-ast/parser.mjs";
@@ -164,10 +166,44 @@ export function testResult(cmd, raw, error, dialect) {
   return { keys: [key], failed: failed || incomplete, incomplete, names, summary };
 }
 
+function escapeRegex(value) {
+  return String(value ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isTemporaryPath(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return false;
+  const trimmed = rawPath.trim();
+  const normalized = trimmed.replaceAll("\\", "/");
+  if (/^(?:\/tmp\/|\/var\/tmp\/|\/private\/tmp\/)/i.test(normalized)) return true;
+  if (/^[a-z]:\/(?:users\/[^/]+\/appdata\/local\/temp|windows\/temp)(?:\/|$)/i.test(normalized)) return true;
+  if (/^(?:%temp%|%tmp%|\$env:temp|\$env:tmp)(?:\/|$)/i.test(normalized)) return true;
+  const sysTmp = path.resolve(os.tmpdir()).replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!sysTmp) return false;
+  const resolved = path.isAbsolute(trimmed) ? path.resolve(trimmed).replaceAll("\\", "/") : normalized;
+  const foldCase = process.platform === "win32" || /^[a-z]:\//i.test(sysTmp);
+  const cmpPath = foldCase ? resolved.toLowerCase() : resolved;
+  const cmpTmp = foldCase ? sysTmp.toLowerCase() : sysTmp;
+  return cmpPath === cmpTmp || cmpPath.startsWith(`${cmpTmp}/`);
+}
+
+function isTemporaryShellCommand(cmd) {
+  if (/(?:\s|['">])\/(?:(?:var|private)\/)?tmp\//.test(cmd)) return true;
+  if (/(?:\s|['">])(?:[a-z]:[\\/](?:users[\\/][^\\/\s'"]+[\\/]appdata[\\/]local[\\/]temp|windows[\\/]temp)[\\/]|(?:%temp%|%tmp%|\$env:temp|\$env:tmp)[\\/])/i.test(cmd)) {
+    return true;
+  }
+  const sysTmp = path.resolve(os.tmpdir()).replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!sysTmp) return false;
+  const sepPattern = escapeRegex(sysTmp).replaceAll("/", "[\\\\/]");
+  const flags = process.platform === "win32" || /^[a-z]:\//i.test(sysTmp) ? "i" : "";
+  return new RegExp(`(?:\\s|['">])${sepPattern}(?:[\\\\/]|['"\\s]|$)`, flags).test(cmd);
+}
+
 export function collect(messages) {
   const start = messages.findLastIndex(m => m.role === "user");
-  if (start < 0 || !isRepairTask(text(messages[start]))) return;
-  const historyRequested = HISTORY_REQUEST.test(text(messages[start]));
+  if (start < 0) return;
+  const cleanPrompt = stripEquaxisControlBlocks(text(messages[start]));
+  if (!isRepairTask(cleanPrompt)) return;
+  const historyRequested = HISTORY_REQUEST.test(cleanPrompt);
   const calls = new Map(), records = [];
   for (let i = start + 1; i < messages.length; i++) {
     const m = messages[i];
@@ -186,8 +222,10 @@ export function collect(messages) {
     const error = !!m.isError || receipt?.blockedBySandbox === true ||
       (Number.isSafeInteger(receipt?.exitCode) && receipt.exitCode !== 0);
     const test = shell && testResult(cmd, out, error, call.name);
-    const temporary = /^(?:\/tmp\/|\/var\/tmp\/)/.test(String(args.path ?? "")) ||
-      (shell && /(?:\s|['"])\/(?:var\/)?tmp\//.test(cmd) && !/\b(?:apply_patch|patch|git\s+apply)\b|\.write_(?:text|bytes)\(|\bopen\(/.test(cmd));
+    const pathTarget = args.path ?? args.file_path;
+    const temporary = isTemporaryPath(pathTarget) ||
+      (Array.isArray(args.files) && args.files.length > 0 && args.files.every((f) => isTemporaryPath(f?.path ?? f?.file_path))) ||
+      (shell && isTemporaryShellCommand(cmd) && !/\b(?:apply_patch|patch|git\s+apply)\b|\.write_(?:text|bytes)\(|\bopen\(/.test(cmd));
     const isAppliedAst = call.name !== "ast_rename" || args.apply === true;
     const isAppliedUndo = call.name !== "checkpoint_undo" || (args.dryRun !== true && m.details?.dryRun !== true);
     const changed = !temporary && !error && isAppliedAst && isAppliedUndo && (CHANGE.has(call.name) || (shell && WRITE.test(cmd)));
@@ -197,7 +235,7 @@ export function collect(messages) {
       cmd, args, tool:call.name, error,
       key:lookup ? call.name + JSON.stringify(args) : "", isTest:Boolean(test)});
   }
-  return { start, records, prompt:stripEquaxisControlBlocks(text(messages[start])) };
+  return { start, records, prompt: cleanPrompt };
 }
 
 export function failureState(records) {
@@ -232,7 +270,7 @@ export function reviewAtSettle(event) {
   if (!run || messages.slice(run.start).some(m => m.customType === REVIEW)) return;
   const {changed, tested, pending} = failureState(run.records);
   if (!changed || (tested && !pending)) return;
-  if (!pending && !/测试|验证|\b(?:test|tests|verify|retest)\b/i.test(text(messages[run.start]))) return;
+  if (!pending && !/测试|验证|\b(?:test|tests|verify|retest)\b/i.test(run.prompt)) return;
   const reason = pending
     ? "A test run reported failures after an edit. A passing subset or a copy with changed expectations cannot clear the failed suite. Preserve existing behavior outside the requested change. Check against the unmodified baseline, fix the production code and rerun the original failing suite."
     : "I did not detect a completed test run after the latest change. Verify the final diff with focused tests if still needed.";

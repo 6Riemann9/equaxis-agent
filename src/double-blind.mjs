@@ -108,8 +108,12 @@ export function lockedCheck(proposal) {
 }
 
 function exactStage(check, args) {
-  return args.path === check.file && typeof args.content === "string" &&
+  return Boolean(args && typeof args === "object") && args.path === check.file && typeof args.content === "string" &&
     digest(normalize(args.content)) === check.sha256;
+}
+
+function isExactRun(check, event) {
+  return ["bash","powershell"].includes(event?.toolName) && event?.input?.command === check.command;
 }
 
 // Narrow permissions only. The host's ordinary approval and sandbox hooks
@@ -118,13 +122,16 @@ export function freezeTools(check) {
   let state = "stage", pending;
   return {
     allow(event) {
-      if (state === "stage" && event.toolName === "write" && exactStage(check,event.input)) {
+      if (state === "stage" && event?.toolName === "write" && exactStage(check,event.input)) {
         state = "writing";
         pending = event.toolCallId;
         return true;
       }
-      if (state === "run" && ["bash","powershell"].includes(event.toolName) &&
-          event.input.command === check.command) {
+      // 模型在 stage/writing 阶段并行发出精确执行命令时仅拒绝未就绪调用，避免把正在进行的 write 打死为 closed
+      if ((state === "stage" || state === "writing") && isExactRun(check, event)) {
+        return false;
+      }
+      if (state === "run" && isExactRun(check, event)) {
         state = "closed";
         return true;
       }

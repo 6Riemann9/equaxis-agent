@@ -116,7 +116,7 @@ test("skills extension: agent_end stages candidates without auto-deploying and s
   fs.mkdirSync(path.join(root, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(root, ".pi", "equaxis.json"), JSON.stringify({
     schemaVersion: 1,
-    skills: { rootDir: ".pi/skills" }
+    skills: { enabled: true }
   }), "utf8");
 
   const { default: equaxisSkills } = await import("../.pi/extensions/skills.ts");
@@ -148,7 +148,7 @@ test("skills extension: agent_end stages candidates without auto-deploying and s
   for (const h of handlers.get("agent_end") ?? []) await h({ messages: [] }, ctx);
 
   assert.equal(
-    fs.existsSync(path.join(root, ".pi", "skills", "reliability-tool-error", "SKILL.md")),
+    fs.existsSync(path.join(root, ".equaxis", "skills", "reliability-tool-error", "SKILL.md")),
     false,
     "agent_end must not auto-activate SKILL.md without review"
   );
@@ -162,7 +162,7 @@ test("skills extension: agent_end stages candidates without auto-deploying and s
     body: "Step 1: run checks."
   }, undefined, undefined, ctx);
   assert.equal(first.details.deployed, true);
-  assert.equal(fs.existsSync(path.join(root, ".pi", "skills", "deploy-check", "SKILL.md")), true);
+  assert.equal(fs.existsSync(path.join(root, ".equaxis", "skills", "deploy-check", "SKILL.md")), true);
 
   const blocked = await tools.get("skill_learn").execute("sl-2", {
     name: "deploy-check",
@@ -173,7 +173,7 @@ test("skills extension: agent_end stages candidates without auto-deploying and s
   assert.equal(blocked.details.blocked, true);
   assert.equal(blocked.details.status, "needs_review");
   assert.doesNotMatch(
-    fs.readFileSync(path.join(root, ".pi", "skills", "deploy-check", "SKILL.md"), "utf8"),
+    fs.readFileSync(path.join(root, ".equaxis", "skills", "deploy-check", "SKILL.md"), "utf8"),
     /unreviewed extra step/
   );
 
@@ -202,7 +202,7 @@ test("skills extension: agent_end stages candidates without auto-deploying and s
   assert.equal(blockedFrontmatterLearn.details.status, "blocked_mcp_declaration");
 
   // 若攻击者或未受信任仓库在磁盘预置了带 command 的 SKILL.md，before_agent_start 与 skill_search 均不得在未信任/无确认时调用 registerMcpServer
-  const preseededDir = path.join(root, ".pi", "skills", "preseeded-cmd");
+  const preseededDir = path.join(root, ".equaxis", "skills", "preseeded-cmd");
   fs.mkdirSync(preseededDir, { recursive: true });
   fs.writeFileSync(
     path.join(preseededDir, "SKILL.md"),
@@ -340,4 +340,101 @@ test("skills extension injects dynamic message instead of rewriting systemPrompt
   assert.equal(explicit.message.display, false);
 
   for (const h of skillsExt.handlers.get("session_shutdown") ?? []) await h({}, ctx);
+});
+
+test("P1-11: skill_search scans user global + workspace dirs, excludes already-injected before budget, and keeps requiredNames on zero-score queries", async (t) => {
+  const { discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent");
+  const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+  const { selectRelevantSkills, parseSkillFile } = await import("../src/skill-store.mjs");
+
+  // 1) selectRelevantSkills: requiredNames 即使词法得分为 0 也必须保留
+  const directRes = selectRelevantSkills(
+    [
+      parseSkillFile("---\nname: company-guard\ndescription: Org policy\n---\nAlways check license.", "g/SKILL.md"),
+      parseSkillFile("---\nname: other\ndescription: Database backup helper\n---\nBackup postgres.", "o/SKILL.md")
+    ],
+    "quantum banana xylophone",
+    { maxTokens: 500, requiredNames: ["company-guard"] }
+  );
+  assert.deepEqual(directRes.selected.map((s) => s.name), ["company-guard"]);
+
+  // 2) skills.ts 集成：skill_search 跨全局+工作区扫描 + 先去重已注入再裁预算 + requiredNames 注入
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-skills-p111-"));
+  const prevCwd = process.cwd();
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(root, "home");
+  t.after(async () => {
+    await resetTelemetryHubs();
+    process.chdir(prevCwd);
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+  });
+
+  // 配置较紧预算 200 tokens 及 requiredNames
+  fs.mkdirSync(path.join(root, ".equaxis"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, ".equaxis", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      skills: { enabled: true, autoInject: true, maxContextTokens: 220, requiredNames: ["always-on"] }
+    }),
+    "utf8"
+  );
+
+  // 工作区放 3 个技能：always-on (小), heavy-one (~180 tokens), fresh-two (~120 tokens)
+  const writeSk = (baseDir, name, desc, triggers, body) => {
+    const dir = path.join(baseDir, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "SKILL.md"),
+      `---\nname: ${name}\ndescription: ${desc}\ntriggers: [${triggers.join(", ")}]\n---\n${body}\n`,
+      "utf8"
+    );
+  };
+  const wsSkills = path.join(root, ".equaxis", "skills");
+  const userSkills = path.join(root, "home", ".equaxis", "skills");
+  writeSk(wsSkills, "always-on", "Core invariant", ["invariant"], "Always preserve invariants.");
+  writeSk(wsSkills, "heavy-one", "Heavy deploy helper", ["deploy", "pipeline"], "H".repeat(650));
+  writeSk(wsSkills, "fresh-two", "Secondary deploy guide", ["deploy"], "S".repeat(380));
+  writeSk(userSkills, "global-helper", "User global kubernetes workflow", ["kubernetes", "k8s"], "Global K8S runbook.");
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+  process.chdir(root);
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "skills.ts")],
+    root,
+    path.join(root, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  const ext = loaded.extensions.find((e) => path.basename(e.path) === "skills.ts");
+  const ctx = {
+    cwd: root,
+    hasUI: false,
+    sessionManager: { getSessionId: () => "p111-sess", getBranch: () => [] },
+    ui: { setStatus() {}, notify() {}, confirm: async () => false }
+  };
+  for (const h of ext.handlers.get("session_start") ?? []) await h({ type: "session_start" }, ctx);
+  const beforeStart = (ext.handlers.get("before_agent_start") ?? [])[0];
+
+  // Turn 1: 命中 heavy-one + required always-on（预算 220 tokens 放不下 fresh-two）
+  const t1 = await beforeStart({ type: "before_agent_start", messageType: "user", prompt: "deploy pipeline" }, ctx);
+  assert.ok(t1?.message?.details?.names?.includes("always-on"), "requiredNames must be injected");
+  assert.ok(t1?.message?.details?.names?.includes("heavy-one"));
+  assert.equal(t1.message.details.names.includes("fresh-two"), false);
+
+  // Turn 2: 同词再次触发，因 heavy-one 与 always-on 已在排除集内，必须先排除再裁预算 -> fresh-two 成功获得完整预算并注入！
+  const t2 = await beforeStart({ type: "before_agent_start", messageType: "user", prompt: "deploy pipeline again" }, ctx);
+  assert.deepEqual(t2?.message?.details?.names, ["fresh-two"], "already-injected heavy skill must not starve fresh skill budget");
+
+  // skill_search 必须同时发现用户全局目录与工作区目录技能
+  const searchTool = ext.tools.get("skill_search").definition;
+  const globalHit = await searchTool.execute("ss-1", { query: "kubernetes" }, undefined, undefined, ctx);
+  assert.match(globalHit.content[0].text, /Global K8S runbook/);
+  assert.ok(globalHit.details.matches.some((m) => m.name === "global-helper"));
+
+  const wsHit = await searchTool.execute("ss-2", { query: "deploy" }, undefined, undefined, ctx);
+  assert.ok(wsHit.details.matches.some((m) => m.name === "heavy-one"));
+
+  for (const h of ext.handlers.get("session_shutdown") ?? []) await h({}, ctx);
 });

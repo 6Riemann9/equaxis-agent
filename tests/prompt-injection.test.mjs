@@ -17,6 +17,7 @@ import {
 import { isUnrestrictedPermissionMode, projectReliabilityConfigForMode } from "#protocol/permission";
 import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfig, validateEquaxisConfig } from "../src/equaxis-config.mjs";
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -177,10 +178,16 @@ test("scanPromptInjection keeps zero false positives on normal code, JSON, HTML 
 });
 
 test("shouldScanToolOutput covers external/MCP/unknown tools and skips trusted local tools", () => {
-  for (const extTool of ["web_fetch", "web_crawl", "browser_action", "mcp_github_get_issue", "mcp__slack__read", "custom_external_api"]) {
+  for (const extTool of ["web_fetch", "web_crawl", "browser_action", "mcp_github_get_issue", "mcp__slack__read", "skill_install", "custom_external_api"]) {
     assert.equal(shouldScanToolOutput(extTool), true, `expected true for ${extTool}`);
   }
-  for (const localTool of ["read", "write", "edit", "bash", "powershell", "grep", "find", "ls", "ast_inspect", "tool_search", ""]) {
+  for (const localTool of [
+    "read", "write", "edit", "bash", "powershell", "grep", "find", "ls", "ast_inspect", "tool_search",
+    "multi_edit", "apply_patch", "checkpoint_diff", "checkpoint_undo", "lsp_query",
+    "todo_write", "task_update", "task_list", "goal_manage", "context_pin",
+    "cross_project_memory", "refine_propose", "schedule_manage", "notify_user", "ask_user",
+    "swarm", "post_message", "read_board", "swarm_wait", ""
+  ]) {
     assert.equal(shouldScanToolOutput(localTool), false, `expected false for ${localTool}`);
   }
 });
@@ -213,6 +220,13 @@ test("config defaults, partial overrides, invalid config rejection, and schema c
   });
 
   const ws = makeTmpWorkspace(t);
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+  });
+  trustWorkspace(ws);
   fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
 
   // 局部覆写可正常加载并补齐默认值
@@ -278,6 +292,7 @@ async function loadHarnessInWorkspace(t, promptInjectionConfig) {
   );
 
   process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
+  trustWorkspace(ws);
   delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
 
   let loaded;

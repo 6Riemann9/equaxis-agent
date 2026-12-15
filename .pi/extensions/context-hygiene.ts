@@ -2,14 +2,30 @@ import { Type } from "typebox";
 import {
   buildWorkingStateCapsule,
   changeHygieneState,
+  cleanupStaleToolOutputs,
   compactionDirectives,
   computeBranchTurnOffset,
+  extractTextFromContent,
   foldDiscarded,
   protectedCalls,
+  pruneOldCompactionOutputs,
   restoreHygieneState,
   stateType
 } from "../../src/context-hygiene-state.mjs";
-import { createHash } from "node:crypto";
+import {
+  DEFAULT_IMAGE_KEEP_RECENT_TURNS,
+  DEFAULT_IMAGE_TOTAL_BASE64_BYTES,
+  DEFAULT_SAFE_PAYLOAD_BYTES,
+  HYGIENE_MARKER,
+  buildSpilledPreview,
+  estimateMessagesPayloadBytes,
+  extractShellErrorHighlights,
+  projectMultimodalContext,
+  resolveSpillRelPath,
+  sanitizeToolCallId,
+  spillSessionPrefix,
+  stripAnsiAndProgress
+} from "../../src/context-hygiene-media.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -18,423 +34,54 @@ import { beforeAgentStartUserText } from "../../src/pi-event-utils.mjs";
 import { isDoubleBlindRequest, isRepairTask, projectRepairContext, repairBrief, testResult } from "../../src/repair-context.mjs";
 import { BLIND_REVIEW, blindBrief, freezeTools } from "../../src/double-blind.mjs";
 import { reviewRepair, skipHistory } from "../../src/repair-review.mjs";
-import { listProjectRuntimeCandidateDirs, resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
+import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
+
+export {
+  projectMultimodalContext,
+  pruneOldCompactionOutputs,
+  resolveSpillRelPath,
+  sanitizeToolCallId,
+  spillSessionPrefix,
+  stripAnsiAndProgress
+};
 
 export const SPILL_BYTE_LIMIT = 32 * 1024;
 export const SPILL_LINE_LIMIT = 300;
 export const HEAD_LINES = 60;
 export const TAIL_LINES = 40;
 export const COMPACT_KEEP_RECENT_TURNS = 6;
+export const DEFAULT_REVIEW_TIMEOUT_MS = 45_000;
 
 const INSPECTION_TOOLS = new Set(["settings_panel", "web_crawl", "web_search"]);
 const INSPECTION_BYTE_MULTIPLIER = 2;
 const INSPECTION_LINE_MULTIPLIER = 3;
 // 上游 Pi 内置的 bash/powershell/read 始终携带 structuredContent，不能因此跳过溢写保护
 const TEXT_PRIMARY_TOOLS = new Set(["bash", "powershell", "read", "grep", "find", "ls"]);
+const SAFE_COMPACT_COOLDOWN_MS = 60_000;
+const COMPACT_DIRECTIVE_CUSTOM_TYPE = "equaxis-compaction-directives";
 
-const MAX_PREVIEW_LINE_CHARS = 512;
-const COMPACT_PRUNED_HEAD_LINES = 20;
-const COMPACT_PRUNED_TAIL_LINES = 10;
-const COMPACT_REPRUNE_CHAR_THRESHOLD = 1600;
-const HYGIENE_MARKER = "[context-hygiene]";
-const ANSI_ESCAPE_RE = /\u001B\[[0-9;?]*[ -/]*[@-~]/g;
-const SHELL_ERROR_LINE_RE =
-  /(?:\b(?:FAIL(?:ED)?|AssertionError|TypeError|SyntaxError|ReferenceError|RangeError|ERR!|Traceback|panic:)\b|\bError:|error\[E\d+\]|\bTS\d{4}:|Command exited with code [1-9]|^✖\s|^--- FAIL:|^E\s{3,}|^test\s+\S+\s+\.\.\.\s+FAILED\b|^thread\s+'.*'\s+panicked|^\s*\d+:\d+\s+error\b|^[#ℹ]\s*(?:fail|cancelled)\s+[1-9]|\b(?:Expected|Received):)/i;
-const MAX_ERROR_HIGHLIGHT_HEAD = 24;
-const MAX_ERROR_HIGHLIGHT_TAIL = 24;
-const MAX_ERROR_HIGHLIGHT_LINES = MAX_ERROR_HIGHLIGHT_HEAD + MAX_ERROR_HIGHLIGHT_TAIL;
-const TOOL_OUTPUT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const TOOL_OUTPUT_MAX_FILES = 200;
-
-/** 剥离 ANSI 颜色码与回车进度条刷新碎片，用于生成高信噪比模型预览（不篡改转储原文）。 */
-export function stripAnsiAndProgress(text: string): string {
-  return text
-    .replace(ANSI_ESCAPE_RE, "")
-    .split(/\r?\n/)
-    .map((line) => {
-      if (!line.includes("\r")) return line;
-      const segments = line.split("\r").filter((s) => s.length > 0);
-      return segments.length > 0 ? segments[segments.length - 1] : "";
-    })
-    .join("\n");
+export interface ContextHygieneOptions {
+  reviewTimeoutMs?: number;
+  reviewRepairFn?: typeof reviewRepair;
+  imageKeepRecentTurns?: number;
+  maxImageBase64Bytes?: number;
+  maxProjectedPayloadBytes?: number;
+  safeCompactCooldownMs?: number;
 }
 
-/** 折叠连续 4 行及以上完全相同的重复日志行，防止构建进度/轮询输出撑爆预览。 */
-function collapseRepeatedLines(lines: string[], originalLines: number[]): string[] {
-  const out: string[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    let j = i + 1;
-    while (j < lines.length && lines[j] === lines[i]) j += 1;
-    const runLen = j - i;
-    if (runLen >= 4) {
-      originalLines.push(i, i + 1);
-      out.push(lines[i], `... [重复 ${runLen - 1} 行已折叠]`);
-    } else {
-      for (let k = i; k < j; k += 1) {
-        originalLines.push(k);
-        out.push(lines[k]);
-      }
-    }
-    i = j;
-  }
-  return out;
-}
-
-/** 从被省略的中间输出采用头尾分桶提取关键报错窗口（前 24 + 后 24 行，去重），防止开头编译噪声吃光配额丢掉尾部测试汇总。 */
-function extractShellErrorHighlights(lines: string[], originalLines: number[], startIdx: number, endIdxExclusive: number): string[] {
-  if (endIdxExclusive <= startIdx) return [];
-  const headPicked = new Set<number>();
-  for (let i = startIdx; i < endIdxExclusive && headPicked.size < MAX_ERROR_HIGHLIGHT_HEAD; i += 1) {
-    if (!SHELL_ERROR_LINE_RE.test(lines[i])) continue;
-    const winStart = Math.max(startIdx, i - 1);
-    const winEnd = Math.min(endIdxExclusive - 1, i + 2);
-    for (let k = winStart; k <= winEnd && headPicked.size < MAX_ERROR_HIGHLIGHT_HEAD; k += 1) {
-      headPicked.add(k);
-    }
-  }
-  const tailPicked = new Set<number>();
-  for (let i = endIdxExclusive - 1; i >= startIdx && tailPicked.size < MAX_ERROR_HIGHLIGHT_TAIL; i -= 1) {
-    if (!SHELL_ERROR_LINE_RE.test(lines[i])) continue;
-    const winStart = Math.max(startIdx, i - 1);
-    const winEnd = Math.min(endIdxExclusive - 1, i + 2);
-    for (let k = winEnd; k >= winStart && tailPicked.size < MAX_ERROR_HIGHLIGHT_TAIL; k -= 1) {
-      if (!headPicked.has(k)) tailPicked.add(k);
-    }
-  }
-  const merged = new Set<number>([...headPicked, ...tailPicked]);
-  if (merged.size === 0) return [];
-  const sorted = [...merged].sort((a, b) => a - b).slice(0, MAX_ERROR_HIGHLIGHT_LINES);
-  return clipLongLines(sorted.map((idx) => `L${originalLines[idx] + 1}: ${lines[idx]}`));
-}
-
-/** 对 grep/find 长结果按文件或顶层目录聚簇 Top-8 计数，方便模型快速定位热点。 */
-function summarizeSearchDistribution(lines: string[], toolName?: string): string[] {
-  if (toolName !== "grep" && toolName !== "find") return [];
-  const counts = new Map<string, number>();
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line) continue;
-    let bucket = "";
-    if (toolName === "grep") {
-      const m = line.match(/^([^:\s][^:]*?):\d+:/);
-      bucket = m ? m[1] : "";
-    } else {
-      const normalized = line.replaceAll("\\", "/").replace(/^\.\//, "");
-      const parts = normalized.split("/").filter(Boolean);
-      bucket = parts.length > 1 ? `${parts[0]}/${parts[1]}` : parts[0] ?? "";
-    }
-    if (!bucket) continue;
-    counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
-  }
-  if (counts.size < 2) return [];
-  return [...counts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 8)
-    .map(([key, count]) => `  - ${key}: ${count} 条`);
-}
-
-/** 轻量异步清理当前项目 tool-outputs 目录中超 7 天或超数量上限的历史转储日志。 */
-function cleanupStaleToolOutputs(outDir: string): void {
-  try {
-    if (!fs.existsSync(outDir)) return;
-    const now = Date.now();
-    const entries = fs
-      .readdirSync(outDir, { withFileTypes: true })
-      .filter((e) => e.isFile() && e.name.endsWith(".log"))
-      .map((e) => {
-        const full = path.join(outDir, e.name);
-        try {
-          const st = fs.statSync(full);
-          return { full, mtimeMs: st.mtimeMs };
-        } catch {
-          return null;
-        }
-      })
-      .filter((x): x is { full: string; mtimeMs: number } => x !== null)
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
-
-    for (let i = 0; i < entries.length; i += 1) {
-      const expired = now - entries[i].mtimeMs > TOOL_OUTPUT_TTL_MS;
-      const overCap = i >= TOOL_OUTPUT_MAX_FILES;
-      if (expired || overCap) {
-        try {
-          fs.rmSync(entries[i].full, { force: true });
-        } catch {
-          // catch-ok: 清理陈旧转储日志尽力而为，不阻断会话初始化
-        }
-      }
-    }
-  } catch {
-    // catch-ok: 目录尚未创建或受限时静默跳过
-  }
-}
-
-/** 将 toolCallId 规范化为安全的单层日志文件名，防止 Windows 非法字符或路径穿越。 */
-export function sanitizeToolCallId(toolCallId: string | undefined): string {
-  const raw = String(toolCallId ?? "").trim();
-  const cleaned = raw.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+|\.+$/g, "");
-  if (cleaned && cleaned !== "." && cleaned !== "..") {
-    return cleaned.slice(0, 96);
-  }
-  const digest = createHash("sha256").update(raw || "unknown").digest("hex").slice(0, 12);
-  return `call_${digest}`;
-}
-
-function clipLongLines(lines: string[], maxLineChars = MAX_PREVIEW_LINE_CHARS): string[] {
-  return lines.map((line) =>
-    line.length > maxLineChars
-      ? `${line.slice(0, maxLineChars)} ...[单行共 ${line.length} 字符，已截取]`
-      : line
-  );
-}
-
-function extractTextFromContent(content: unknown): { text: string; nonTextBlocks: any[] } | null {
-  if (!Array.isArray(content)) return null;
-  const textParts: string[] = [];
-  const nonTextBlocks: any[] = [];
-  for (const part of content) {
-    if (part && part.type === "text" && typeof part.text === "string") {
-      textParts.push(part.text);
-    } else if (part) {
-      nonTextBlocks.push(part);
-    }
-  }
-  if (textParts.length === 0) return null;
-  return { text: textParts.join("\n"), nonTextBlocks };
-}
-
-function buildSpilledPreview(
-  text: string,
-  absPath: string,
-  relPath: string,
-  headCount: number,
-  tailCount: number,
-  toolName?: string
-): { preview: string; totalBytes: number; totalLines: number } {
-  const totalBytes = Buffer.byteLength(text, "utf8");
-  const rawLines = text.split(/\r?\n/);
-  const totalLines = rawLines.length;
-  const originalLines: number[] = [];
-  const cleanedLines = collapseRepeatedLines(stripAnsiAndProgress(text).split(/\r?\n/), originalLines);
-  const cleanTotalLines = cleanedLines.length;
-
-  let headLines: string[];
-  let tailLines: string[];
-  let omittedLines = 0;
-  let middleStart = 0;
-  let middleEnd = 0;
-
-  if (cleanTotalLines > headCount + tailCount) {
-    headLines = clipLongLines(cleanedLines.slice(0, headCount));
-    tailLines = clipLongLines(cleanedLines.slice(-tailCount));
-    omittedLines = cleanTotalLines - headCount - tailCount;
-    middleStart = headCount;
-    middleEnd = cleanTotalLines - tailCount;
-  } else {
-    const splitHead = Math.min(headCount, Math.ceil(cleanTotalLines / 2));
-    const splitTail = Math.max(0, Math.min(tailCount, cleanTotalLines - splitHead));
-    headLines = clipLongLines(cleanedLines.slice(0, splitHead));
-    tailLines = splitTail > 0 ? clipLongLines(cleanedLines.slice(cleanTotalLines - splitTail)) : [];
-    omittedLines = Math.max(0, cleanTotalLines - splitHead - splitTail);
-  }
-
-  const isMinifiedSingleLine = totalLines <= 3 && totalBytes > 4096;
-  const nextOffset = omittedLines > 0 ? originalLines[headLines.length] + 1 : 1;
-  const readContinuationHint = isMinifiedSingleLine
-    ? `[提示：检测到超长单行文本（共 ${totalLines} 行 / ${totalBytes} 字节），请使用 bash 配合 node/jq/rg 对完整转储文件 "${absPath}" 按字段或字节切片检索，避免直接 read 单行截断。]`
-    : `[提示：如需查阅省略的中间内容，请使用 read({ path: "${absPath}", offset: ${nextOffset}, limit: 200 }) 分段读取。]` +
-      (toolName === "read"
-        ? " 若目标为工作区源码文件，建议直接对原文件传入 offset 与 limit 参数分段读取。"
-        : "");
-
-  const isShellTool = toolName === "bash" || toolName === "powershell";
-  const errorHighlights = isShellTool ? extractShellErrorHighlights(cleanedLines, originalLines, middleStart, middleEnd) : [];
-  const searchSummary = summarizeSearchDistribution(cleanedLines, toolName);
-
-  const notice =
-    `${HYGIENE_MARKER} 工具输出超限（共 ${totalLines} 行 / ${totalBytes} 字节，已省略中间 ${omittedLines} 行），完整原文已转储至:\n` +
-    `完整路径: ${absPath}\n相对路径: ${relPath}\n${readContinuationHint}`;
-
-  const sections = [headLines.join("\n")];
-  if (errorHighlights.length > 0) {
-    sections.push(`--- [关键报错/异常摘录（取自省略段，共 ${errorHighlights.length} 行）] ---\n${errorHighlights.join("\n")}`);
-  }
-  if (searchSummary.length > 0) {
-    sections.push(`--- [命中分布 Top-${searchSummary.length}] ---\n${searchSummary.join("\n")}`);
-  }
-  sections.push(notice);
-  if (tailLines.length > 0) {
-    sections.push(tailLines.join("\n"));
-  }
-  return {
-    preview: sections.join("\n\n"),
-    totalBytes,
-    totalLines
-  };
-}
-
-/** 统计会话尾部未被压缩保留的消息轮次数，以便在压缩前精确识别 6 轮前的历史消息。 */
-function countKeptTailTurns(branchEntries: any[] | undefined, firstKeptEntryId: string | undefined): number {
-  if (!Array.isArray(branchEntries) || branchEntries.length === 0) return 0;
-  let startIdx = 0;
-  if (firstKeptEntryId) {
-    const idx = branchEntries.findIndex((entry) => entry?.id === firstKeptEntryId);
-    if (idx !== -1) startIdx = idx;
-    else return 0;
-  } else {
-    return 0;
-  }
-  let userTurns = 0;
-  for (let i = startIdx; i < branchEntries.length; i += 1) {
-    const msg = branchEntries[i]?.message;
-    if (msg?.role === "user") userTurns += 1;
-  }
-  return userTurns;
-}
-
-/**
- * 在 session_before_compact 阶段就地裁剪 CompactionPreparation 中 6 轮之前的巨型工具输出，
- * 创建浅拷贝替换 preparation 数组元素而不破坏持久化历史记录。
- */
-export function pruneOldCompactionOutputs(
-  preparation: {
-    firstKeptEntryId?: string;
-    messagesToSummarize?: any[];
-    turnPrefixMessages?: any[];
-  } | undefined,
-  branchEntries?: any[],
-  options: { protectedCalls?: Set<string>; keepRecentTurns?: number; cwd?: string; spillByteLimit?: number; spillLineLimit?: number } = {}
-): { prunedCount: number } {
-  if (!preparation || !Array.isArray(preparation.messagesToSummarize)) {
-    return { prunedCount: 0 };
-  }
-
-  const keepRecentTurns = Math.max(1, Number(options.keepRecentTurns ?? COMPACT_KEEP_RECENT_TURNS));
-  const effectiveByteLimit =
-    typeof options.spillByteLimit === "number" && options.spillByteLimit > 0
-      ? options.spillByteLimit
-      : SPILL_BYTE_LIMIT;
-  const effectiveLineLimit =
-    typeof options.spillLineLimit === "number" && options.spillLineLimit > 0
-      ? options.spillLineLimit
-      : SPILL_LINE_LIMIT;
-  const summaryMsgs = preparation.messagesToSummarize;
-  const prefixMsgs = Array.isArray(preparation.turnPrefixMessages) ? preparation.turnPrefixMessages : [];
-  const allPrep = [...summaryMsgs, ...prefixMsgs];
-  if (allPrep.length === 0) return { prunedCount: 0 };
-
-  const computeBoundary = (role: "user" | "assistant") => {
-    const indices: number[] = [];
-    let cur = -1;
-    for (const msg of allPrep) {
-      if (msg?.role === role || cur === -1) cur += 1;
-      indices.push(cur);
-    }
-    let keptTail = 0;
-    if (role === "user") {
-      keptTail = countKeptTailTurns(branchEntries, preparation.firstKeptEntryId);
-    } else if (Array.isArray(branchEntries) && preparation.firstKeptEntryId) {
-      const startIdx = branchEntries.findIndex((entry) => entry?.id === preparation.firstKeptEntryId);
-      if (startIdx !== -1) {
-        for (let i = startIdx; i < branchEntries.length; i += 1) {
-          if (branchEntries[i]?.message?.role === "assistant") keptTail += 1;
-        }
-      }
-    }
-    const total = cur + 1 + keptTail;
-    return { indices, cutoff: total - keepRecentTurns };
-  };
-
-  // 先按 user 轮次判断；若单 prompt 自主长任务只有 1 个 user 消息导致 cutoff <= 0，自动回退按 assistant 步数裁剪
-  const hasUser = allPrep.some((msg) => msg?.role === "user");
-  let chosen = hasUser ? computeBoundary("user") : computeBoundary("assistant");
-  if (chosen.cutoff <= 0 && hasUser && allPrep.some((msg) => msg?.role === "assistant")) {
-    const byStep = computeBoundary("assistant");
-    if (byStep.cutoff > 0) chosen = byStep;
-  }
-  const msgTurnIndex = chosen.indices;
-  const cutoffTurnExclusive = chosen.cutoff;
-  if (cutoffTurnExclusive <= 0) return { prunedCount: 0 };
-
-  let prunedCount = 0;
-  const pruneTargetArray = (arr: any[], offset: number) => {
-    for (let i = 0; i < arr.length; i += 1) {
-      const turnIdx = msgTurnIndex[offset + i];
-      if (turnIdx >= cutoffTurnExclusive) continue;
-
-      const msg = arr[i];
-      if (!msg || msg.role !== "toolResult" || options.protectedCalls?.has(msg.toolCallId)) continue;
-      const extracted = extractTextFromContent(msg.content);
-      if (!extracted) continue;
-      if (extracted.text.includes(`${HYGIENE_MARKER} 已裁剪`)) {
-        continue;
-      }
-
-      const alreadySpilled = extracted.text.includes(`${HYGIENE_MARKER} 工具输出超限`);
-      const totalBytes = Buffer.byteLength(extracted.text, "utf8");
-      const lines = extracted.text.split(/\r?\n/);
-      if (alreadySpilled) {
-        if (extracted.text.length <= COMPACT_REPRUNE_CHAR_THRESHOLD) continue;
-        const pathMatch = extracted.text.match(/完整路径:\s*(.+)/);
-        const spilledRef = pathMatch ? `\n完整原文转储: ${pathMatch[1].trim()}` : "";
-        const compactHead = clipLongLines(lines.slice(0, 8)).join("\n");
-        const compactTail = lines.length > 14 ? `\n\n${clipLongLines(lines.slice(-5)).join("\n")}` : "";
-        arr[i] = {
-          ...msg,
-          content: [
-            {
-              type: "text",
-              text: `${compactHead}\n\n${HYGIENE_MARKER} 已裁剪 6 轮前已溢写预览（tool=${String(msg.toolName ?? "unknown")}），降低摘要上下文开销。${spilledRef}${compactTail}`
-            },
-            ...extracted.nonTextBlocks
-          ]
-        };
-        prunedCount += 1;
-        continue;
-      }
-      if (totalBytes <= effectiveByteLimit && lines.length <= effectiveLineLimit) continue;
-
-      const safeId = sanitizeToolCallId(msg.toolCallId);
-      let existingAbs = "";
-      if (options.cwd) {
-        const cwdResolved = path.resolve(options.cwd);
-        for (const dir of listProjectRuntimeCandidateDirs(cwdResolved, { defaultSubdir: "tool-outputs" })) {
-          const cand = path.join(dir, `${safeId}.log`);
-          if (fs.existsSync(cand)) {
-            existingAbs = cand;
-            break;
-          }
-        }
-      }
-      const existingNote = existingAbs ? `\n历史转储文件: ${existingAbs}` : "";
-      const head = clipLongLines(lines.slice(0, COMPACT_PRUNED_HEAD_LINES)).join("\n");
-      const tail =
-        lines.length > COMPACT_PRUNED_HEAD_LINES + COMPACT_PRUNED_TAIL_LINES
-          ? `\n\n${clipLongLines(lines.slice(-COMPACT_PRUNED_TAIL_LINES)).join("\n")}`
-          : "";
-      const notice =
-        `\n\n${HYGIENE_MARKER} 已裁剪 6 轮前巨型工具输出（tool=${String(msg.toolName ?? "unknown")}，原始 ${lines.length} 行 / ${totalBytes} 字节），防止摘要上下文溢出。${existingNote}`;
-
-      arr[i] = {
-        ...msg,
-        content: [{ type: "text", text: `${head}${notice}${tail}` }, ...extracted.nonTextBlocks]
-      };
-      prunedCount += 1;
-    }
-  };
-
-  pruneTargetArray(summaryMsgs, 0);
-  pruneTargetArray(prefixMsgs, summaryMsgs.length);
-  return { prunedCount };
-}
-
-export default function contextHygieneExtension(pi: ExtensionAPI): void {
+export default function contextHygieneExtension(pi: ExtensionAPI, options: ContextHygieneOptions = {}): void {
   const services = createExtensionRuntimeServices({
     cwd: process.cwd(),
     extensionId: "context-hygiene",
     pi
   });
+  const reviewTimeoutMs = Math.max(20, Number(options.reviewTimeoutMs ?? DEFAULT_REVIEW_TIMEOUT_MS));
+  const runReviewRepair = options.reviewRepairFn ?? reviewRepair;
+  const imageKeepRecentTurns = options.imageKeepRecentTurns ?? DEFAULT_IMAGE_KEEP_RECENT_TURNS;
+  const maxImageBase64Bytes = options.maxImageBase64Bytes ?? DEFAULT_IMAGE_TOTAL_BASE64_BYTES;
+  const maxProjectedPayloadBytes = options.maxProjectedPayloadBytes ?? DEFAULT_SAFE_PAYLOAD_BYTES;
+  const safeCompactCooldownMs = Math.max(0, Number(options.safeCompactCooldownMs ?? SAFE_COMPACT_COOLDOWN_MS));
+
   let context: ExtensionContext | undefined;
 
   function resolveCwd(ctx?: Pick<ExtensionContext, "cwd">): string {
@@ -511,12 +158,13 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
     } : undefined;
 
     const safeId = sanitizeToolCallId(event.toolCallId);
+    const sessionId = ctx?.sessionManager?.getSessionId?.() ?? context?.sessionManager?.getSessionId?.() ?? "";
+    const sessPrefix = spillSessionPrefix(sessionId);
+    const fileName = sessPrefix ? `${sessPrefix}_${safeId}.log` : `${safeId}.log`;
     const outDir = resolveProjectRuntimeDir(cwd, { defaultSubdir: "tool-outputs" });
     fs.mkdirSync(outDir, { recursive: true });
-    const absPath = path.join(outDir, `${safeId}.log`);
-    const relPath = path.relative(path.resolve(cwd), absPath).startsWith("..")
-      ? absPath.replaceAll("\\", "/")
-      : `.equaxis/runtime/tool-outputs/${safeId}.log`;
+    const absPath = path.join(outDir, fileName);
+    const relPath = resolveSpillRelPath(cwd, absPath, fileName);
     fs.writeFileSync(absPath, extracted.text, "utf8");
 
     // 在溢写裁断之前先基于完整未截断原文计算测试裁决，解除大测试输出导致 task-acceptance 一刀切判 inconclusive 的死锁
@@ -580,12 +228,26 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
   let state = restoreHygieneState([]);
   let recite = false;
   let lastCapsuleContent = "";
+  let pendingSafeCompact: { reason: string; projectedBytes: number; usagePercent: number | null } | null = null;
+  let lastBudgetWarnSig = "";
+  let compactInFlight = false;
+  let lastAutoCompactAt = 0;
+
+  function resetCompactionWatch() {
+    pendingSafeCompact = null;
+    lastBudgetWarnSig = "";
+    compactInFlight = false;
+    lastAutoCompactAt = 0;
+  }
+
   function restore(ctx: ExtensionContext) {
     resolveCwd(ctx);
     state = restoreHygieneState(ctx.sessionManager?.getBranch?.() ?? [], limitsForPins());
     recite = false;
     lastCapsuleContent = "";
+    resetCompactionWatch();
   }
+
   function change(input: { action: string; [key: string]: unknown }) {
     if (input.action !== "list") {
       const next = changeHygieneState(state, input, limitsForPins());
@@ -594,6 +256,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
     }
     return state;
   }
+
   pi.registerTool({
     name: "context_pin", label: "Context pins", defaultActive: false,
     description: "Preserve concise facts across compaction, or mark exploratory branches disposable. turnRange is inclusive, starting at 1.",
@@ -628,6 +291,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
       ctx.ui.notify(JSON.stringify(result.discardedBranches),"info");
     }
   });
+
   let activeReview: AbortController | undefined;
   let exploration: {historyCount?:number; recentQueries?:string[]; explorations?:number} | undefined;
   function cancelReview() {
@@ -636,9 +300,105 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
     activeReview = undefined;
     exploration = undefined;
   }
+
+  function readCompactionSettings(ctx?: ExtensionContext) {
+    resolveCwd(ctx);
+    const comp = (services.config as {
+      compaction?: { enabled?: boolean; strategy?: string; thresholdPercent?: number; midTurnEnabled?: boolean };
+    })?.compaction;
+    return {
+      enabled: comp?.enabled !== false && comp?.strategy !== "off",
+      thresholdPercent: Number.isFinite(Number(comp?.thresholdPercent)) ? Number(comp?.thresholdPercent) : 80,
+      midTurnEnabled: comp?.midTurnEnabled !== false
+    };
+  }
+
+  function readUsagePercent(ctx?: ExtensionContext): number | null {
+    try {
+      const usage = ctx?.getContextUsage?.() as { percent?: number | null; tokens?: number | null; contextWindow?: number | null } | undefined;
+      if (typeof usage?.percent === "number" && Number.isFinite(usage.percent)) return usage.percent;
+      if (typeof usage?.tokens === "number" && typeof usage?.contextWindow === "number" && usage.contextWindow > 0) {
+        return (usage.tokens / usage.contextWindow) * 100;
+      }
+    } catch {
+      // catch-ok: 上下文用量探测失败不阻断正常请求
+    }
+    return null;
+  }
+
+  function evaluateSafeCompact(
+    ctx: ExtensionContext | undefined,
+    source: "turn_end" | "agent_settled",
+    event?: { toolResults?: unknown[] }
+  ) {
+    if (!ctx) return;
+    const settings = readCompactionSettings(ctx);
+    if (!settings.enabled) return;
+    const usagePercent = readUsagePercent(ctx);
+    const overBytes = Boolean(pendingSafeCompact && pendingSafeCompact.projectedBytes > maxProjectedPayloadBytes);
+    const overPercent = usagePercent !== null && usagePercent >= settings.thresholdPercent;
+    if (!overBytes && !overPercent) return;
+
+    const reason = overBytes ? "payload_bytes" : "threshold_percent";
+    const projectedBytes = pendingSafeCompact?.projectedBytes ?? 0;
+    if (source === "turn_end") {
+      if (!settings.midTurnEnabled) return;
+      // Pi 的 ctx.compact() 会先 abort 在途运行；仅在已空闲或无后续工具轮次时在 turn_end 直接触发，否则留待 agent_settled 安全收口
+      const isIdle = typeof ctx.isIdle === "function" ? ctx.isIdle() : (!Array.isArray(event?.toolResults) || event.toolResults.length === 0);
+      if (!isIdle) {
+        if (!pendingSafeCompact) pendingSafeCompact = { reason, projectedBytes, usagePercent };
+        return;
+      }
+    }
+    if (compactInFlight || ctx.hasPendingMessages?.()) return;
+    if (safeCompactCooldownMs > 0 && lastAutoCompactAt > 0 && Date.now() - lastAutoCompactAt < safeCompactCooldownMs) return;
+    if (typeof ctx.compact !== "function") return;
+
+    compactInFlight = true;
+    lastAutoCompactAt = Date.now();
+    pendingSafeCompact = null;
+    services.trace.record(ctx, "context_safe_compact_triggered", {
+      source,
+      reason,
+      projectedBytes,
+      budgetBytes: maxProjectedPayloadBytes,
+      usagePercent,
+      thresholdPercent: settings.thresholdPercent
+    });
+    try {
+      ctx.compact({
+        customInstructions: "Context safety threshold reached; preserve active goal, modified files, and unresolved tasks.",
+        onComplete: () => {
+          compactInFlight = false;
+        },
+        onError: (err: unknown) => {
+          compactInFlight = false;
+          services.trace.record(ctx, "context_safe_compact_failed", {
+            level: "warn",
+            source,
+            error: services.diagnostics.message(err)
+          });
+        }
+      });
+    } catch (err) {
+      compactInFlight = false;
+      services.trace.record(ctx, "context_safe_compact_failed", {
+        level: "warn",
+        source,
+        error: services.diagnostics.message(err)
+      });
+    }
+  }
+
   pi.on("input", () => { cancelReview(); });
-  pi.on("session_tree", (_event,ctx) => { cancelReview(); restore(ctx); });
-  pi.on("session_compact", () => { recite = true; });
+  pi.on("session_tree", (_event, ctx) => { cancelReview(); restore(ctx); });
+  pi.on("session_compact", () => {
+    cancelReview();
+    pendingSafeCompact = null;
+    lastBudgetWarnSig = "";
+    recite = true;
+  });
+
   function buildPostCompactReciteText(): string {
     const dir = compactionDirectives(state, true);
     return [lastCapsuleContent, dir?.content ?? ""].filter(Boolean).join("\n\n");
@@ -654,7 +414,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
     if (!reciteText && !repair) return;
     return {
       message: {
-        customType: reciteText ? "equaxis-compaction-directives" : "equaxis-repair-brief",
+        customType: reciteText ? COMPACT_DIRECTIVE_CUSTOM_TYPE : "equaxis-repair-brief",
         display: false,
         content: [repair ? brief : "", reciteText].filter(Boolean).join("\n\n")
       }
@@ -672,60 +432,146 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
         hints: view.hints
       });
     }
-    // 根治 mid-turn 自动压缩不触发 before_agent_start 的盲区：下一次 LLM 请求前通过 context 钩子即时复诵工作态胶囊与 Pins
+
+    // 发给模型前淘汰过旧/超预算的 toolResult 多模态图片块，绝不改写磁盘历史
+    const mediaView = projectMultimodalContext(nextMessages, {
+      keepRecentTurns: imageKeepRecentTurns,
+      maxImageBase64Bytes
+    });
+    if (mediaView.messages !== nextMessages) {
+      nextMessages = mediaView.messages;
+      services.trace.record(ctx, "context_media_evicted", {
+        evictedCount: mediaView.evictedCount,
+        evictedBytes: mediaView.evictedBytes,
+        keptImageCount: mediaView.keptImageCount,
+        keptImageBytes: mediaView.keptImageBytes
+      });
+    }
+
+    // mid-turn 自动压缩后在本轮剩余步骤持续通过 context 投影补注（不在此处清 recite，待下次 before_agent_start 持久化接棒后清零）
     if (recite) {
-      const reciteText = buildPostCompactReciteText();
-      recite = false;
-      if (reciteText) {
-        nextMessages = [
-          ...nextMessages,
-          {
-            role: "custom" as const,
-            customType: "equaxis-compaction-directives",
-            display: false,
-            timestamp: Date.now(),
-            content: reciteText
-          }
-        ];
+      const alreadyProjected = nextMessages.some(
+        (m: any) => m?.role === "custom" && m?.customType === COMPACT_DIRECTIVE_CUSTOM_TYPE
+      );
+      if (!alreadyProjected) {
+        const reciteText = buildPostCompactReciteText();
+        if (reciteText) {
+          nextMessages = [
+            ...nextMessages,
+            {
+              role: "custom" as const,
+              customType: COMPACT_DIRECTIVE_CUSTOM_TYPE,
+              display: false,
+              timestamp: Date.now(),
+              content: reciteText
+            }
+          ];
+        }
       }
     }
+
+    // 监控投影后总字节数与 equaxis.json 压缩阈值，超安全预算时记告警并预约安全压缩保护
+    const projectedBytes = estimateMessagesPayloadBytes(nextMessages);
+    const settings = readCompactionSettings(ctx);
+    const usagePercent = readUsagePercent(ctx);
+    if (projectedBytes > maxProjectedPayloadBytes) {
+      const sig = `${Math.floor(projectedBytes / (256 * 1024))}:${mediaView.evictedCount}`;
+      if (sig !== lastBudgetWarnSig) {
+        lastBudgetWarnSig = sig;
+        services.trace.record(ctx, "context_payload_budget_exceeded", {
+          level: "warn",
+          projectedBytes,
+          budgetBytes: maxProjectedPayloadBytes,
+          evictedImages: mediaView.evictedCount,
+          keptImageBytes: mediaView.keptImageBytes,
+          usagePercent,
+          thresholdPercent: settings.thresholdPercent
+        });
+        if (ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
+          const mb = (projectedBytes / (1024 * 1024)).toFixed(2);
+          ctx.ui.notify(
+            `上下文投影体积达 ${mb} MiB（超安全预算），将在本步结束后${settings.enabled && typeof ctx.compact === "function" ? "自动触发保护性压缩" : "建议执行 /compact"}。`,
+            "warning"
+          );
+        }
+      }
+      pendingSafeCompact = { reason: "payload_bytes", projectedBytes, usagePercent };
+    } else if (usagePercent !== null && usagePercent >= settings.thresholdPercent && settings.enabled) {
+      pendingSafeCompact = { reason: "threshold_percent", projectedBytes, usagePercent };
+    }
+
     if (nextMessages === event.messages) return;
     return { messages: nextMessages };
   });
 
-  pi.on("tool_call", (event,ctx) => {
+  pi.on("turn_end", (event, ctx) => {
+    evaluateSafeCompact(ctx, "turn_end", event as { toolResults?: unknown[] });
+  });
+
+  pi.on("agent_settled", (event, ctx) => {
+    cancelReview();
+    if (!(event as { aborted?: boolean })?.aborted) {
+      evaluateSafeCompact(ctx, "agent_settled");
+    }
+  });
+
+  pi.on("tool_call", (event, ctx) => {
     if (frozen && !frozen.allow(event)) {
-      return {block:true,reason:"Double-blind candidate frozen. Verification incomplete. Stop tool calls and report the discrepancy."};
+      return { block: true, reason: "Double-blind candidate frozen. Verification incomplete. Stop tool calls and report the discrepancy." };
     }
     if (!("command" in event.input) || !skipHistory(exploration, event.toolName, event.input.command)) return;
-    services.trace.record(ctx,"repair_exploration_pivot",{toolName:event.toolName});
-    return {block:true,reason:"Repeated exploration paused. Use current sources and tests. State the two likeliest causes, then run one distinguishing check instead of mining history."};
+    services.trace.record(ctx, "repair_exploration_pivot", { toolName: event.toolName });
+    return { block: true, reason: "Repeated exploration paused. Use current sources and tests. State the two likeliest causes, then run one distinguishing check instead of mining history." };
   });
 
   pi.on("agent_before_settle", async (event, ctx) => {
-    if (activeReview || ctx.signal?.aborted || ctx.hasPendingMessages?.()) return;
+    if (event?.outcome && event.outcome !== "completed") {
+      cancelReview();
+      return;
+    }
+    if (ctx.signal?.aborted) {
+      cancelReview();
+      return;
+    }
+    if (activeReview || ctx.hasPendingMessages?.()) return;
     const controller = new AbortController();
     activeReview = controller;
     const signal = ctx.signal;
     const abort = () => controller.abort();
-    signal?.addEventListener("abort",abort,{once:true});
+    signal?.addEventListener("abort", abort, { once: true });
+    let timedOut = false;
+    let abortResolve: (() => void) | undefined;
+    const abortRace = new Promise<undefined>((resolve) => {
+      abortResolve = () => resolve(undefined);
+      controller.signal.addEventListener("abort", abortResolve, { once: true });
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, reviewTimeoutMs);
+    timer.unref?.();
     try {
       const recordDiscarded = (reviews: unknown) => services.trace.record(ctx, "repair_review_requested", {
         phase: "equaxis-review-incomplete", reviews
       });
-      const review = await reviewRepair(event,ctx,controller.signal,recordDiscarded);
-      if (!review) return;
-      if (controller.signal.aborted || ctx.hasPendingMessages?.()) {
-        if (review.details?.reviews) recordDiscarded(review.details.reviews);
+      const reviewPromise = Promise.resolve(runReviewRepair(event, ctx, controller.signal, recordDiscarded)).catch(() => undefined);
+      const review = await Promise.race([reviewPromise, abortRace]);
+      if (timedOut) {
+        services.trace.record(ctx, "repair_review_timeout", { level: "warn", timeoutMs: reviewTimeoutMs });
+      }
+      if (!review || controller.signal.aborted || activeReview !== controller || ctx.hasPendingMessages?.()) {
+        if (review?.details?.reviews) recordDiscarded(review.details.reviews);
         return;
       }
       frozen = review.customType === BLIND_REVIEW ? freezeTools(review.details.check) : undefined;
       services.trace.record(ctx, "repair_review_requested", {
-        phase:review.customType, reviews:review.details?.reviews
+        phase: review.customType, reviews: review.details?.reviews
       });
       return { entries: [...(event.entries ?? []), { ...review, type: "custom_message" as const }], continue: !review.display };
     } finally {
-      signal?.removeEventListener("abort",abort);
+      clearTimeout(timer);
+      if (abortResolve) controller.signal.removeEventListener("abort", abortResolve);
+      signal?.removeEventListener("abort", abort);
       if (activeReview === controller) activeReview = undefined;
     }
   });
@@ -733,17 +579,22 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
   pi.on("session_before_compact", async (event, ctx) => {
     const cwd = resolveCwd(ctx);
     const limits = resolveHygieneLimits(cwd);
+    const sessionId = ctx?.sessionManager?.getSessionId?.() ?? "";
     const turnOffset = computeBranchTurnOffset(event.branchEntries, event.preparation?.messagesToSummarize);
     const discardedMessages = foldDiscarded(event.preparation, state, { turnOffset });
     const protectedIds = protectedCalls(state) as Set<string>;
-    const { prunedCount } = pruneOldCompactionOutputs(event.preparation, event.branchEntries, {
-      protectedCalls: protectedIds,
-      keepRecentTurns: COMPACT_KEEP_RECENT_TURNS,
-      cwd,
-      spillByteLimit: limits.effectiveByteLimit,
-      spillLineLimit: limits.effectiveLineLimit
-    });
-    const sessionId = ctx?.sessionManager?.getSessionId?.() ?? "";
+    const { prunedCount, prunedImages = 0, prunedToolCalls = 0 } = pruneOldCompactionOutputs(
+      event.preparation,
+      event.branchEntries,
+      {
+        protectedCalls: protectedIds,
+        keepRecentTurns: COMPACT_KEEP_RECENT_TURNS,
+        cwd,
+        sessionId,
+        spillByteLimit: limits.effectiveByteLimit,
+        spillLineLimit: limits.effectiveLineLimit
+      }
+    );
     const capsule = buildWorkingStateCapsule({
       cwd,
       sessionId,
@@ -761,6 +612,8 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
     if (traceCtx) {
       services.trace.record(traceCtx, "compact_hygiene_applied", {
         prunedToolOutputs: prunedCount,
+        prunedImages,
+        prunedToolCalls,
         discardedMessages,
         pinnedCount: state.pins.length,
         pinnedBytes: state.pinnedBytes,
@@ -770,7 +623,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
       });
     }
     if (prunedCount > 0 && traceCtx) {
-      services.trace.record(traceCtx, "compact_pruned_tool_outputs", { prunedCount });
+      services.trace.record(traceCtx, "compact_pruned_tool_outputs", { prunedCount, prunedImages, prunedToolCalls });
     }
   });
 
@@ -785,6 +638,9 @@ export default function contextHygieneExtension(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", async () => {
     cancelReview();
+    recite = false;
+    lastCapsuleContent = "";
+    resetCompactionWatch();
     context = undefined;
   });
 }

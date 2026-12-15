@@ -118,6 +118,27 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
     }
   }
 
+  /** 扫描用户全局目录、工作区配置目录与旧版 .pi/skills，按桌面目录优先级去重合并供 skill_search 使用。 */
+  function loadAllSearchableSkills(): LoadedSkill[] {
+    if (!config.enabled) return [];
+    const merged = new Map<string, LoadedSkill>();
+    const collect = (items: LoadedSkill[]) => {
+      for (const item of items) {
+        if (!merged.has(item.name)) merged.set(item.name, item);
+      }
+    };
+    const userDir = defaultUserSkillsDir();
+    const legacyDir = path.join(services.paths.workspace, ".pi", "skills");
+    collect(loadSkills(userDir));
+    if (path.resolve(skillsDir) !== path.resolve(userDir)) {
+      collect(loadSkills(skillsDir));
+    }
+    if (path.resolve(legacyDir) !== path.resolve(skillsDir) && path.resolve(legacyDir) !== path.resolve(userDir)) {
+      collect(loadSkills(legacyDir));
+    }
+    return [...merged.values()];
+  }
+
   function updateStatus(ctx: ExtensionContext, count: number): void {
     services.status.set(ctx, "equaxis-skills", config.enabled ? `${count} skills` : "off");
   }
@@ -163,15 +184,18 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
       if (config.autoInject) skills.push(...workspace.filter((item) => !named.has(item.name)));
     }
     if (!skills.length) return;
-    const { selected } = selectRelevantSkills(skills, promptText, {
+    // 先排除本会话已注入技能，再按 maxContextTokens 预算裁剪，防止已注入大技能虚占预算挤掉新相关技能
+    const uninjectedSkills = skills.filter((skill) => !injectedSkillNames.has(skill.name));
+    if (!uninjectedSkills.length) return;
+    const { selected: fresh } = selectRelevantSkills(uninjectedSkills, promptText, {
       requestedNames: requested,
       maxTokens: config.maxContextTokens,
       requiredNames: config.requiredNames
     });
-    if (!selected.length) return;
+    if (!fresh.length) return;
     const mcpRegistered = await ensureSkillMcpServers(
       pi,
-      selected,
+      fresh,
       (detail) => services.trace.record(ctx, "skill_mcp_registered", detail),
       {
         cwd: services.paths.workspace,
@@ -179,8 +203,6 @@ export default function equaxisSkills(pi: ExtensionAPI): void {
         confirmFn: typeof ctx?.ui?.confirm === "function" ? ctx.ui.confirm.bind(ctx.ui) : undefined
       }
     );
-    const fresh = selected.filter((skill) => !injectedSkillNames.has(skill.name));
-    if (!fresh.length) return;
     for (const skill of fresh) {
       injectedSkillNames.add(skill.name);
     }
@@ -364,7 +386,7 @@ async function ensureSkillMcpServers(
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       syncWorkspace(ctx);
-      const skills = loadSkills();
+      const skills = loadAllSearchableSkills();
       const { selected, omitted } = selectRelevantSkills(skills, params.query, { maxTokens: params.maxTokens ?? 3000 });
       // Skills surfaced by search become active too: bring up any MCP servers
       // they declare so the model can use them in the same turn.

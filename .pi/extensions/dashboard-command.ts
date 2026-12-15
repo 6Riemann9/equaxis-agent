@@ -270,7 +270,7 @@ export default function dashboardCommandExtension(pi: ExtensionAPI) {
         label: "Governance",
         state: relCfg.mode === "off" ? "warn" : "ready",
         stateText: `${String(relCfg.mode ?? "enforce")} (${permMode})`,
-        detail: `拦截 ${metrics.blockedCount} · 熔断 $${Number(relCfg.costBrake?.maxSessionCostUsd ?? 2).toFixed(2)}`
+        detail: `拦截 ${metrics.blockedCount} · ${relCfg.costBrake?.enabled ? `熔断 $${Number(relCfg.costBrake?.maxSessionCostUsd ?? 2).toFixed(2)}` : "费用熔断已关闭"}`
       }
     ];
 
@@ -286,7 +286,7 @@ export default function dashboardCommandExtension(pi: ExtensionAPI) {
       subsystems,
       sessionUsage: readSessionUsageSnapshot(ctx, readSafeThinkingLevel(ctx)),
       costBrake: {
-        enabled: relCfg.costBrake?.enabled !== false,
+        enabled: Boolean(relCfg.costBrake?.enabled),
         maxSessionCostUsd: Number(relCfg.costBrake?.maxSessionCostUsd ?? 2)
       },
       compaction: {
@@ -538,8 +538,11 @@ class DashboardViewer {
 
     lines.push(overlay.fitOverlayWidth(`${t.fg("accent", "◈")} ${t.bold("当前会话与遥测费用统计")}`, innerWidth));
     lines.push(overlay.fitOverlayWidth(`  会话累计: ${s.assistantTurns} 轮 · ${s.sessionTokens} tok (in=${s.sessionInputTokens} out=${s.sessionOutputTokens} cacheRead=${s.sessionCacheReadTokens}) · $${s.sessionCostUsd.toFixed(4)}`, innerWidth));
-    const brakeRatio = d.costBrake.maxSessionCostUsd > 0 ? Math.min(100, Math.round((m.costUsd / d.costBrake.maxSessionCostUsd) * 100)) : 0;
-    lines.push(overlay.fitOverlayWidth(`  遥测汇总: ${m.llmCalls} 次 LLM · ${m.usage.totalTokens} tok · $${m.costUsd.toFixed(4)} / $${d.costBrake.maxSessionCostUsd.toFixed(2)} (${brakeRatio}%)`, innerWidth));
+    const brakeRatio = d.costBrake.enabled && d.costBrake.maxSessionCostUsd > 0 ? Math.min(100, Math.round((m.costUsd / d.costBrake.maxSessionCostUsd) * 100)) : 0;
+    const brakeSummary = d.costBrake.enabled
+      ? `$${m.costUsd.toFixed(4)} / $${d.costBrake.maxSessionCostUsd.toFixed(2)} (${brakeRatio}%)`
+      : `$${m.costUsd.toFixed(4)} (费用上限已关闭)`;
+    lines.push(overlay.fitOverlayWidth(`  遥测汇总: ${m.llmCalls} 次 LLM · ${m.usage.totalTokens} tok · ${brakeSummary}`, innerWidth));
     const prefixText = m.prefixStability.samples > 0
       ? `${(m.prefixStability.avgRatio * 100).toFixed(1)}% (最低 ${(m.prefixStability.minRatio * 100).toFixed(1)}% · ${m.prefixStability.samples} 次采样)`
       : "暂无采样";

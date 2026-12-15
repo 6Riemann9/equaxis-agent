@@ -127,6 +127,15 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
   if (config.reliability.approval.timeoutMs !== undefined) {
     assertInteger(config.reliability.approval.timeoutMs, configPath, "reliability.approval.timeoutMs", 0, 24 * 60 * 60 * 1000);
   }
+  if (config.reliability.approval.webQueue !== undefined) {
+    assertRecord(config.reliability.approval.webQueue, configPath, "reliability.approval.webQueue");
+    if (config.reliability.approval.webQueue.enabled !== undefined) {
+      assertBoolean(config.reliability.approval.webQueue.enabled, configPath, "reliability.approval.webQueue.enabled");
+    }
+    if (config.reliability.approval.webQueue.timeoutMs !== undefined) {
+      assertInteger(config.reliability.approval.webQueue.timeoutMs, configPath, "reliability.approval.webQueue.timeoutMs", 0, 24 * 60 * 60 * 1000);
+    }
+  }
   assertRecord(config.reliability.limits, configPath, "reliability.limits");
   assertInteger(config.reliability.limits.maxToolCallsPerTurn, configPath, "reliability.limits.maxToolCallsPerTurn", 1, 1000);
   assertInteger(config.reliability.limits.maxHighRiskCallsPerTurn, configPath, "reliability.limits.maxHighRiskCallsPerTurn", 0, 100);
@@ -397,6 +406,41 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
   for (const field of ["enabled", "persist"]) {
     assertBoolean(config.observability[field], configPath, `observability.${field}`);
   }
+  if (config.observability.persistMinLevel !== undefined) {
+    if (!["debug", "info", "warn", "error"].includes(config.observability.persistMinLevel)) {
+      throw configError(configPath, "observability.persistMinLevel", "must be debug, info, warn, or error");
+    }
+  } else if (!Object.isFrozen(config.observability)) {
+    config.observability.persistMinLevel = "info";
+  }
+  if (config.observability.localContentLink !== undefined) {
+    assertBoolean(config.observability.localContentLink, configPath, "observability.localContentLink");
+  } else if (!Object.isFrozen(config.observability)) {
+    config.observability.localContentLink = true;
+  }
+  if (config.observability.captureLocalLlmIo !== undefined) {
+    if (!["off", "redacted", "raw"].includes(config.observability.captureLocalLlmIo)) {
+      throw configError(configPath, "observability.captureLocalLlmIo", "must be off, redacted, or raw");
+    }
+  } else if (!Object.isFrozen(config.observability)) {
+    config.observability.captureLocalLlmIo = "redacted";
+  }
+  if (config.observability.maxPayloadDirBytes !== undefined) {
+    assertInteger(
+      config.observability.maxPayloadDirBytes,
+      configPath,
+      "observability.maxPayloadDirBytes",
+      5 * 1024 * 1024,
+      2 * 1024 * 1024 * 1024
+    );
+  } else if (!Object.isFrozen(config.observability)) {
+    config.observability.maxPayloadDirBytes = 100 * 1024 * 1024;
+  }
+  if (config.observability.maxPayloadFiles !== undefined) {
+    assertInteger(config.observability.maxPayloadFiles, configPath, "observability.maxPayloadFiles", 10, 5000);
+  } else if (!Object.isFrozen(config.observability)) {
+    config.observability.maxPayloadFiles = 200;
+  }
   if (!["project-global", "workspace"].includes(config.observability.storage)) {
     throw configError(configPath, "observability.storage", "must be project-global or workspace");
   }
@@ -435,6 +479,18 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
   assertInteger(config.observability.otlp.flushIntervalMs, configPath, "observability.otlp.flushIntervalMs", 200, 300000);
   assertInteger(config.observability.otlp.maxBatchSize, configPath, "observability.otlp.maxBatchSize", 1, 1000);
   assertInteger(config.observability.otlp.timeoutMs, configPath, "observability.otlp.timeoutMs", 200, 120000);
+  for (const field of ["capturePrompts", "captureResponses", "captureTools", "captureThinking"]) {
+    if (config.observability.otlp[field] !== undefined) {
+      assertBoolean(config.observability.otlp[field], configPath, `observability.otlp.${field}`);
+    } else if (!Object.isFrozen(config.observability.otlp)) {
+      config.observability.otlp[field] = false;
+    }
+  }
+  if (config.observability.otlp.maxContentBytes !== undefined) {
+    assertInteger(config.observability.otlp.maxContentBytes, configPath, "observability.otlp.maxContentBytes", 512, 65536);
+  } else if (!Object.isFrozen(config.observability.otlp)) {
+    config.observability.otlp.maxContentBytes = 16384;
+  }
 
   if (config.providers !== undefined) {
     assertRecord(config.providers, configPath, "providers");
@@ -445,6 +501,15 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     assertRecord(config.providers.thinking, configPath, "providers.thinking");
     if (!["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(config.providers.thinking.defaultLevel)) {
       throw configError(configPath, "providers.thinking.defaultLevel", "must be off, minimal, low, medium, high, xhigh, or max");
+    }
+    if (config.providers.thinking.budgets !== undefined) {
+      assertRecord(config.providers.thinking.budgets, configPath, "providers.thinking.budgets");
+      for (const [level, budget] of Object.entries(config.providers.thinking.budgets)) {
+        if (!["minimal", "low", "medium", "high", "xhigh", "max"].includes(level)) {
+          throw configError(configPath, `providers.thinking.budgets.${level}`, "unknown thinking budget level");
+        }
+        assertInteger(budget, configPath, `providers.thinking.budgets.${level}`, 0, 1_000_000);
+      }
     }
   }
 
@@ -514,12 +579,6 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
     }
     if (piCfg.minSeverity !== undefined && !["low", "medium", "high"].includes(piCfg.minSeverity)) {
       throw configError(configPath, "reliability.promptInjection.minSeverity", "must be low, medium, or high");
-    }
-    // 兼容 mergeConfig 浅合并导致的局部覆写：仅补齐缺失字段，不修改冻结对象
-    if (!Object.isFrozen(piCfg)) {
-      if (piCfg.enabled === undefined) piCfg.enabled = true;
-      if (piCfg.mode === undefined) piCfg.mode = "block";
-      if (piCfg.minSeverity === undefined) piCfg.minSeverity = "high";
     }
   }
 

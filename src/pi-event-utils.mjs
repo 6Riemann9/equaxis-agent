@@ -37,29 +37,35 @@ export function isBeforeAgentStartUserRun(event) {
   return event.messageType === "user" || (event.messageType == null && typeof event.prompt === "string");
 }
 
-const EQUAXIS_PAIRED_CONTROL_BLOCK_RE =
-  /<(equaxis_[a-z0-9_]+)\b[^>]*>[\s\S]*?<\/\1>[ \t]*(?:\r?\n)*/gi;
+const PAIRED_CONTROL_BLOCK_RE =
+  /<(equaxis_[a-z0-9_]+|skill|attached_file)\b[^>]*>[\s\S]*?<\/\1>[ \t]*(?:\r?\n)*/gi;
+const SELF_CLOSING_ATTACHMENT_RE =
+  /<attached_(?:file|folder)\b[^>]*\/>[ \t]*(?:\r?\n)*/gi;
+const CONTROL_BLOCK_FAST_TEST_RE =
+  /<(?:equaxis_[a-z0-9_]+|skill|attached_(?:file|folder))\b/i;
 
 /**
- * 循环剥离成对的 `<equaxis_*>` 内部控制块及前导 `User request:`，返回干净的用户正文。
+ * 循环剥离成对的 `<equaxis_*>`、`<skill>`、`<attached_file>` 及自闭合附件控制块与前导 `User request:`，返回干净的用户正文。
  */
 export function stripEquaxisControlBlocks(text) {
   if (typeof text !== "string" || !text) return "";
-  if (!/<equaxis_[a-z0-9_]+\b/i.test(text)) return text.trim();
+  if (!CONTROL_BLOCK_FAST_TEST_RE.test(text)) return text.trim();
 
   let current = text;
-  let strippedBlock = false;
+  let strippedEquaxisBlock = false;
   while (true) {
-    EQUAXIS_PAIRED_CONTROL_BLOCK_RE.lastIndex = 0;
-    const next = current.replace(EQUAXIS_PAIRED_CONTROL_BLOCK_RE, () => {
-      strippedBlock = true;
+    PAIRED_CONTROL_BLOCK_RE.lastIndex = 0;
+    let next = current.replace(PAIRED_CONTROL_BLOCK_RE, (_full, tag) => {
+      if (String(tag).toLowerCase().startsWith("equaxis_")) strippedEquaxisBlock = true;
       return "";
     });
+    SELF_CLOSING_ATTACHMENT_RE.lastIndex = 0;
+    next = next.replace(SELF_CLOSING_ATTACHMENT_RE, "");
     if (next === current) break;
     current = next;
   }
 
-  if (strippedBlock) {
+  if (strippedEquaxisBlock) {
     current = current.replace(/^\s*User request:[ \t]*(?:\r?\n)*/i, "");
   }
 
