@@ -50,6 +50,19 @@ interface MemoryPortInstance {
     totalEntities?: number;
     totalFacts?: number;
     wings?: number;
+    rootDir?: string;
+  };
+  inspectHealth?: () => {
+    ok?: boolean;
+    rootDir?: string;
+    notesCount?: number;
+    wikiCount?: number;
+    brokenLinks?: number;
+    indexExists?: boolean;
+    indexLines?: number;
+    newSessionsSinceDream?: number;
+    lastDreamAt?: string | null;
+    warnings?: string[];
   };
   recall: (query: string, opts?: Record<string, unknown>) => Promise<Array<Record<string, any>>>;
   search: (query: string, opts?: Record<string, unknown>) => Promise<Array<Record<string, any>>>;
@@ -522,13 +535,25 @@ export class EquaxisServices {
     try {
       const { port, backend } = await this.openMemoryPort(cwd);
       const status = port.status();
+      const health = typeof port.inspectHealth === "function" ? port.inspectHealth() : undefined;
       return {
         ok: Boolean(status?.ok ?? true),
         backend: String(status?.backend ?? backend),
         totalMemories: Number(status?.totalMemories ?? 0),
         totalEntities: Number(status?.totalEntities ?? 0),
         totalFacts: Number(status?.totalFacts ?? 0),
-        wings: Number(status?.wings ?? 0)
+        wings: Number(status?.wings ?? 0),
+        ...(health?.rootDir || status?.rootDir ? { rootDir: String(health?.rootDir ?? status?.rootDir) } : {}),
+        ...(typeof health?.notesCount === "number" ? { notesCount: health.notesCount } : {}),
+        ...(typeof health?.wikiCount === "number" ? { wikiCount: health.wikiCount } : {}),
+        ...(typeof health?.brokenLinks === "number" ? { brokenLinks: health.brokenLinks } : {}),
+        ...(typeof health?.indexExists === "boolean" ? { indexExists: health.indexExists } : {}),
+        ...(typeof health?.indexLines === "number" ? { indexLines: health.indexLines } : {}),
+        ...(typeof health?.newSessionsSinceDream === "number"
+          ? { newSessionsSinceDream: health.newSessionsSinceDream }
+          : {}),
+        ...(health?.lastDreamAt !== undefined ? { lastDreamAt: health.lastDreamAt } : {}),
+        ...(Array.isArray(health?.warnings) ? { warnings: health.warnings.map(String) } : {})
       };
     } catch (err) {
       console.warn("[equaxis-services] memoryStats failed:", err);

@@ -45,6 +45,14 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 	let activeModel = { provider: "unknown", id: "unknown" };
 	let activeLlmSpan: ReturnType<typeof services.telemetry.startSpan> | null = null;
 	let activeLlmStartedAt = 0;
+	let activeTurnIndex: number | undefined = undefined;
+	let activeLlmRecordId: string | null = null;
+	let activeSystemPromptSha: string | null = null;
+	let activeLlmTraceId: string | null = null;
+	let activeLlmSpanId: string | null = null;
+	let activeLlmSessionId: string | undefined = undefined;
+	let activeLlmHttpStatus: number | undefined = undefined;
+	let activeLlmDurationMs: number | undefined = undefined;
 	let lastRenderAt = 0;
 	let renderTimer: ReturnType<typeof setTimeout> | null = null;
 	let renderDirty = false;
@@ -231,8 +239,28 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 		return { trusted: "undecided" };
 	});
 
+	function resetActiveLlmPayloadState(closeReason?: string) {
+		if (activeLlmSpan) {
+			activeLlmSpan.end({
+				status: "error",
+				statusMessage: closeReason ?? "abandoned",
+			});
+			activeLlmSpan = null;
+		}
+		activeLlmStartedAt = 0;
+		activeTurnIndex = undefined;
+		activeLlmRecordId = null;
+		activeSystemPromptSha = null;
+		activeLlmTraceId = null;
+		activeLlmSpanId = null;
+		activeLlmSessionId = undefined;
+		activeLlmHttpStatus = undefined;
+		activeLlmDurationMs = undefined;
+	}
+
 	pi.on("session_start", async (event, ctx) => {
 		shuttingDown = false;
+		resetActiveLlmPayloadState("session_start");
 		services.configure(ctx.cwd);
 		lastCtx = ctx;
 		ensureSubscribed();
@@ -260,10 +288,7 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 		unsubscribe = null;
 		subscribedHub = null;
 		lastCtx = null;
-		if (activeLlmSpan) {
-			activeLlmSpan.end({ status: "error", statusMessage: "session_shutdown" });
-			activeLlmSpan = null;
-		}
+		resetActiveLlmPayloadState("session_shutdown");
 		services.trace.record(ctx, "session_shutdown", { kind: "lifecycle", reason: event.reason });
 		await services.telemetry.flush();
 		await services.dispose();
@@ -274,9 +299,27 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 	pi.on("session_before_compact", async (event, ctx) =>
 		emit(ctx, "session_before_compact", { kind: "lifecycle", level: "warn", reason: event.reason }),
 	);
-	pi.on("session_compact", async (event, ctx) =>
-		emit(ctx, "session_compact", { kind: "lifecycle", status: "ok", reason: event.reason }),
-	);
+	pi.on("session_compact", async (event, ctx) => {
+		const compactEv = event as {
+			compactionEntryId?: unknown;
+			firstKeptEntryId?: unknown;
+			compactionEntry?: { id?: unknown; firstKeptEntryId?: unknown } | null;
+		};
+		const rawCompactionId =
+			compactEv?.compactionEntryId ?? compactEv?.compactionEntry?.id ?? ctx?.sessionManager?.getLeafId?.();
+		const compactionEntryId =
+			typeof rawCompactionId === "string" && rawCompactionId.trim() ? rawCompactionId.trim() : undefined;
+		const rawFirstKeptId = compactEv?.firstKeptEntryId ?? compactEv?.compactionEntry?.firstKeptEntryId;
+		const firstKeptEntryId =
+			typeof rawFirstKeptId === "string" && rawFirstKeptId.trim() ? rawFirstKeptId.trim() : undefined;
+		emit(ctx, "session_compact", {
+			kind: "lifecycle",
+			status: "ok",
+			reason: event.reason,
+			...(compactionEntryId ? { compactionEntryId } : {}),
+			...(firstKeptEntryId ? { firstKeptEntryId } : {}),
+		});
+	});
 
 	// 严格 metadata-only：仅记录来源与长度，绝不将用户输入原文或系统 Prompt 写入遥测
 	pi.on("input", async (event, ctx) =>
@@ -300,13 +343,16 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 	pi.on("agent_start", async (_event, ctx) =>
 		emit(ctx, "agent_start", { kind: "lifecycle", level: "debug" }),
 	);
-	pi.on("agent_settled", async (event, ctx) =>
+	pi.on("agent_settled", async (event, ctx) => {
+		if (activeLlmSpan || activeLlmStartedAt > 0) {
+			resetActiveLlmPayloadState(event.aborted ? "agent_aborted" : "agent_settled");
+		}
 		emit(ctx, "agent_settled", {
 			kind: "lifecycle",
 			status: event.aborted ? "error" : "ok",
 			aborted: Boolean(event.aborted),
-		}),
-	);
+		});
+	});
 	pi.on("context", async (event, ctx) =>
 		emit(ctx, "context", {
 			kind: "llm",
@@ -315,13 +361,20 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 		}),
 	);
 
+	pi.on("turn_start", async (event) => {
+		activeTurnIndex = typeof event.turnIndex === "number" ? event.turnIndex : undefined;
+	});
 	pi.on("before_provider_headers", async (_event, ctx) =>
 		emit(ctx, "provider_headers", { kind: "llm", level: "debug" }),
 	);
 	pi.on("before_provider_request", async (event, ctx) => {
+		if (ctx?.model?.id && activeModel.id === "unknown") {
+			activeModel = { provider: ctx.model.provider ?? "unknown", id: ctx.model.id };
+		}
 		const modelName = activeModel.id !== "unknown" ? activeModel.id : "llm";
 		if (activeLlmSpan) {
 			activeLlmSpan.end({ status: "error", statusMessage: "superseded" });
+			activeLlmSpan = null;
 		}
 		activeLlmStartedAt = performance.now();
 		const keys =
@@ -329,17 +382,36 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 				? Object.keys(event.payload as Record<string, unknown>).slice(0, 12)
 				: [];
 		const parentSpanId = services.telemetry.getActiveSpan("active-turn")?.spanId;
+		const sessionId = ctx?.sessionManager?.getSessionId?.();
 		activeLlmSpan = services.telemetry.startSpan({
 			name: `chat ${modelName}`,
 			kind: "CLIENT",
 			...(parentSpanId ? { parentSpanId } : {}),
-			sessionId: ctx?.sessionManager?.getSessionId?.(),
+			sessionId,
 			attributes: {
 				provider: activeModel.provider,
 				model: activeModel.id,
 				payloadKeys: keys,
 			},
 		});
+		const savedReq = services.llmPayloads.recordRequest({
+			traceId: activeLlmSpan.traceId,
+			sessionId,
+			spanId: activeLlmSpan.spanId,
+			parentSpanId,
+			turnIndex: activeTurnIndex,
+			provider: activeModel.provider,
+			model: activeModel.id,
+			payload: event.payload,
+		});
+		activeLlmRecordId = savedReq?.ok && !savedReq.skipped && savedReq.recordId ? savedReq.recordId : null;
+		activeSystemPromptSha =
+			savedReq?.ok && !savedReq.skipped && savedReq.systemPromptSha ? savedReq.systemPromptSha : null;
+		activeLlmTraceId = activeLlmSpan.traceId;
+		activeLlmSpanId = activeLlmSpan.spanId;
+		activeLlmSessionId = sessionId;
+		activeLlmHttpStatus = undefined;
+		activeLlmDurationMs = undefined;
 		emit(ctx, "provider_request", {
 			kind: "llm",
 			level: "debug",
@@ -349,6 +421,8 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 			traceId: activeLlmSpan.traceId,
 			spanId: activeLlmSpan.spanId,
 			...(parentSpanId ? { parentSpanId } : {}),
+			...(activeLlmRecordId ? { llmPayloadRecordId: activeLlmRecordId } : {}),
+			...(activeSystemPromptSha ? { systemPromptSha: activeSystemPromptSha } : {}),
 		});
 	});
 	pi.on("after_provider_response", async (event, ctx) => {
@@ -364,6 +438,26 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 			: null;
 		activeLlmSpan = null;
 		activeLlmStartedAt = 0;
+		activeLlmHttpStatus = event.status;
+		activeLlmDurationMs = durationMs;
+
+		const traceId = closed?.traceId ?? activeLlmTraceId ?? undefined;
+		const spanId = closed?.spanId ?? activeLlmSpanId ?? undefined;
+		if (event.status >= 400 && activeLlmRecordId && traceId) {
+			services.llmPayloads.recordResponse({
+				recordId: activeLlmRecordId,
+				traceId,
+				sessionId: activeLlmSessionId ?? ctx?.sessionManager?.getSessionId?.(),
+				spanId,
+				turnIndex: activeTurnIndex,
+				provider: activeModel.provider,
+				model: activeModel.id,
+				httpStatus: event.status,
+				durationMs,
+				stopReason: "error",
+				error: `HTTP ${event.status}`,
+			});
+		}
 
 		emit(ctx, "provider_response", {
 			kind: "llm",
@@ -373,7 +467,57 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 			httpStatus: event.status,
 			provider: activeModel.provider,
 			model: activeModel.id,
-			...(closed ? { traceId: closed.traceId, spanId: closed.spanId } : {}),
+			...(traceId ? { traceId } : {}),
+			...(spanId ? { spanId } : {}),
+			...(activeLlmRecordId ? { llmPayloadRecordId: activeLlmRecordId } : {}),
+			...(activeSystemPromptSha ? { systemPromptSha: activeSystemPromptSha } : {}),
+		});
+	});
+	pi.on("turn_end", async (event, ctx) => {
+		const recordId = activeLlmRecordId;
+		const traceId = activeLlmTraceId;
+		const spanId = activeLlmSpanId ?? undefined;
+		const sessionId = activeLlmSessionId ?? ctx?.sessionManager?.getSessionId?.();
+		const httpStatus = activeLlmHttpStatus;
+		const msg = event?.message as
+			| {
+					provider?: string;
+					model?: string;
+					stopReason?: string;
+					usage?: Record<string, unknown>;
+					durationMs?: number;
+					errorMessage?: string;
+					content?: unknown;
+				}
+			| undefined;
+		const durationMs =
+			activeLlmDurationMs ??
+			(typeof msg?.durationMs === "number" && Number.isFinite(msg.durationMs)
+				? Math.max(0, Math.round(msg.durationMs))
+				: activeLlmStartedAt > 0
+					? Math.max(0, Math.round(performance.now() - activeLlmStartedAt))
+					: undefined);
+
+		resetActiveLlmPayloadState(
+			msg?.errorMessage || (msg?.stopReason === "aborted" ? "aborted" : "turn_end_without_response"),
+		);
+		if (!recordId || !traceId) return;
+
+		services.llmPayloads.recordResponse({
+			recordId,
+			traceId,
+			sessionId,
+			spanId,
+			turnIndex: typeof event.turnIndex === "number" ? event.turnIndex : undefined,
+			provider: msg?.provider ?? activeModel.provider,
+			model: msg?.model ?? activeModel.id,
+			httpStatus,
+			durationMs,
+			stopReason: msg?.stopReason,
+			usage: msg?.usage,
+			message: msg,
+			toolResults: event.toolResults,
+			error: msg?.errorMessage,
 		});
 	});
 

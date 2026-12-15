@@ -14,17 +14,44 @@ import type {
   MemoryGraphData,
   MemorySearchItem,
   MemoryStatsData,
+  ObservabilityTracesResult,
+  OtlpConfigSaveInput,
+  OtlpConfigSnapshot,
+  OtlpExportActionInput,
+  OtlpExportActionResult,
   PermissionCheckResult,
   PermissionMode,
   ScheduledRunHistoryResult,
   ScheduledTaskItem,
-  SessionApprovalRuleItem
+  SessionApprovalRuleItem,
+  TraceAnalysisInput,
+  TraceAnalysisResult,
+  TraceLlmPayloadsInput,
+  TraceLlmPayloadsResult,
+  TraceRegressionCase,
+  TraceRegressionSaveInput,
+  TraceRegressionSnapshot,
+  TraceReplayInput,
+  TraceReplayResult,
+  TraceTranscriptInput,
+  TraceTranscriptResult
 } from "../../protocol.js";
 
 /** 安全治理、权限模式、Memory Atlas、定时任务与 Companion 团队领域 RPC 方法列表 */
 export const GOVERNANCE_RPC_METHODS = [
   "setPermissionMode",
   "harnessSnapshot",
+  "observabilityTracesList",
+  "observabilityTraceTranscript",
+  "observabilityTracePayloads",
+  "observabilityTraceAnalyze",
+  "observabilityTraceReplay",
+  "observabilityRegressionSave",
+  "observabilityRegressionDelete",
+  "observabilityRegressionSnapshotGet",
+  "observabilityOtlpConfigGet",
+  "observabilityOtlpConfigSave",
+  "observabilityOtlpExport",
   "refineList", "refineApprove", "refineReject", "refineRollback",
   "memoryStats",
   "memorySearch",
@@ -62,6 +89,50 @@ export interface GovernanceRpcSchema {
   harnessSnapshot: {
     params: { cwd: string };
     result: HarnessSnapshotData;
+  };
+  observabilityTracesList: {
+    params: { cwd: string; limit?: number; includeArchives?: boolean; allProjects?: boolean };
+    result: ObservabilityTracesResult;
+  };
+  observabilityTraceTranscript: {
+    params: TraceTranscriptInput;
+    result: TraceTranscriptResult;
+  };
+  observabilityTracePayloads: {
+    params: TraceLlmPayloadsInput;
+    result: TraceLlmPayloadsResult;
+  };
+  observabilityTraceAnalyze: {
+    params: TraceAnalysisInput;
+    result: TraceAnalysisResult;
+  };
+  observabilityTraceReplay: {
+    params: TraceReplayInput;
+    result: TraceReplayResult;
+  };
+  observabilityRegressionSave: {
+    params: TraceRegressionSaveInput;
+    result: TraceRegressionCase[];
+  };
+  observabilityRegressionDelete: {
+    params: { cwd: string; id: string };
+    result: TraceRegressionCase[];
+  };
+  observabilityRegressionSnapshotGet: {
+    params: { cwd: string; caseId: string };
+    result: TraceRegressionSnapshot | null;
+  };
+  observabilityOtlpConfigGet: {
+    params: { cwd: string };
+    result: OtlpConfigSnapshot;
+  };
+  observabilityOtlpConfigSave: {
+    params: OtlpConfigSaveInput;
+    result: OtlpConfigSnapshot;
+  };
+  observabilityOtlpExport: {
+    params: OtlpExportActionInput;
+    result: OtlpExportActionResult;
   };
   refineList: { params: {cwd:string}; result: RefineProposal[] };
   refineApprove: { params: RefineAction; result: RefineResult };

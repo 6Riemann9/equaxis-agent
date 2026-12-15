@@ -3,12 +3,243 @@ import { redactWithStats } from "./redact.mjs";
 
 const HTTP_URL_RE = /^https?:\/\/[^\s/$.?#].[^\s]*$/i;
 const SOURCE_BODY_KEY_RE =
-  /^(?:source_?(?:code|body|text|file)|file_?(?:content|body|text|source)|raw_?(?:content|body|text|source|diff|output|input)|content|patch|diff|unified_?diff|hunks?|std(?:in|out|err)|output_?body|prompt_?(?:body|text)|(?:system|user)_?prompt|code_?snippet|snippet|code|code_?body|script|script_?body|old_?text|new_?text|old_?str|new_?str)$/i;
+  /^(?:source_?(?:code|body|text|file)|file_?(?:content|body|text|source)|raw_?(?:content|body|text|source|diff|output|input)|content|patch|diff|unified_?diff|hunks?|std(?:in|out|err)|output_?body|prompt_?(?:body|text)|(?:system|user)_?prompt|prompts?|responses?|assistant_?(?:response|reply)|final_?reply|(?:input|output)_?messages|tool_?(?:arguments?|args|input|result|output)|thinking|reasoning(?:_?content)?|gen_ai\.(?:input\.messages|output\.messages|tool\.call\.(?:arguments|result)|output\.reasoning)|code_?snippet|snippet|code|code_?body|script|script_?body|old_?text|new_?text|old_?str|new_?str)$/i;
 const STRUCTURAL_KEEP_RE =
   /^(?:file_?path|path|tool_?name|exit_?code|rule_?id|duration_?ms|timestamp(?:_?ms)?|trace_?id|span_?id|parent_?span_?id|session_?id|tool_?call_?id|request_?id|response_?id|model|provider|event|source|kind|phase|mode|profile|status|risk|action|decision|outcome|language|task_?kind|model_?slot|file_?name)$/i;
-const RAW_DIFF_KEY_RE = /^(?:patch|diff|unified_?diff|hunks?)$/i;
+const COLLAPSE_BODY_KEY_RE =
+  /^(?:patch|diff|unified_?diff|hunks?|gen_ai\.(?:input\.messages|output\.messages|tool\.call\.(?:arguments|result)|output\.reasoning)|(?:input|output)_?messages|prompts?|responses?|assistant_?(?:response|reply)|final_?reply|tool_?(?:arguments?|args|input|result|output)|thinking|reasoning(?:_?content)?)$/i;
 const CODE_SYNTAX_RE =
   /\b(?:function\s+[A-Za-z_$][\w$]*\s*\([^)]*\)\s*\{|export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let)\b|import\s+(?:[\w*{}\s,]+\s+from\s+)?['"][^'"]+['"]|def\s+[A-Za-z_]\w*\s*\([^)]*\)\s*:|pub\s+fn\s+\w+|fn\s+[a-z_]\w*\s*\(|class\s+[A-Z]\w*\s*(?:extends|implements|\{))|diff --git\s+a\/|@@\s*-\d+,\d+\s+\+\d+,\d+\s*@@/;
+
+const MIN_CONTENT_BYTES = 512;
+const MAX_CONTENT_BYTES = 65536;
+const DEFAULT_CONTENT_BYTES = 16384;
+const CONTENT_TRUNCATED_MARKER = "... [TRUNCATED]";
+
+const CONTENT_CAPTURE_SPECS = Object.freeze([
+  Object.freeze({
+    flag: "capturePrompts",
+    otelKey: "gen_ai.input.messages",
+    inputKeys: Object.freeze([
+      "gen_ai.input.messages",
+      "inputMessages",
+      "input_messages",
+      "prompts",
+      "prompt",
+      "userPrompt",
+      "user_prompt",
+      "promptBody",
+      "prompt_body",
+      "promptText",
+      "prompt_text"
+    ])
+  }),
+  Object.freeze({
+    flag: "captureResponses",
+    otelKey: "gen_ai.output.messages",
+    inputKeys: Object.freeze([
+      "gen_ai.output.messages",
+      "outputMessages",
+      "output_messages",
+      "responses",
+      "response",
+      "assistantResponse",
+      "assistant_response",
+      "assistantReply",
+      "assistant_reply",
+      "finalReply",
+      "final_reply",
+      "outputBody",
+      "output_body"
+    ])
+  }),
+  Object.freeze({
+    flag: "captureTools",
+    otelKey: "gen_ai.tool.call.arguments",
+    inputKeys: Object.freeze([
+      "gen_ai.tool.call.arguments",
+      "toolArguments",
+      "tool_arguments",
+      "toolArgs",
+      "tool_args",
+      "toolInput",
+      "tool_input"
+    ])
+  }),
+  Object.freeze({
+    flag: "captureTools",
+    otelKey: "gen_ai.tool.call.result",
+    inputKeys: Object.freeze([
+      "gen_ai.tool.call.result",
+      "toolResult",
+      "tool_result",
+      "toolOutput",
+      "tool_output"
+    ])
+  }),
+  Object.freeze({
+    flag: "captureThinking",
+    otelKey: "gen_ai.output.reasoning",
+    inputKeys: Object.freeze([
+      "gen_ai.output.reasoning",
+      "thinking",
+      "reasoning",
+      "reasoningContent",
+      "reasoning_content"
+    ])
+  })
+]);
+
+/** OTLP 外发路径统一禁止 disabled 脱敏绕过：显式将 disabled 及非法值升格为 full。 */
+function enforceOtlpRedactionMode(mode = "full") {
+  const normalized = typeof mode === "string" ? mode.trim().toLowerCase() : "full";
+  if (normalized === "preview") return "preview";
+  return "full";
+}
+
+function parseEnvBoolean(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  const normalized = String(raw).trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (["1", "true", "yes", "on", "span_only", "event_only", "span_and_event"].includes(normalized)) {
+    return true;
+  }
+  if (["0", "false", "no", "off", "no_content"].includes(normalized)) {
+    return false;
+  }
+  return undefined;
+}
+
+/** 规范化 OTLP 四维内容采集策略（默认全关，maxContentBytes 钳位至 512..65536）。 */
+export function normalizeOtlpContentCapture(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  let maxContentBytes = DEFAULT_CONTENT_BYTES;
+  if (
+    src.maxContentBytes !== undefined &&
+    src.maxContentBytes !== null &&
+    src.maxContentBytes !== "" &&
+    typeof src.maxContentBytes !== "boolean"
+  ) {
+    const parsed = Number(src.maxContentBytes);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      maxContentBytes = Math.min(MAX_CONTENT_BYTES, Math.max(MIN_CONTENT_BYTES, Math.floor(parsed)));
+    }
+  }
+  return {
+    capturePrompts: src.capturePrompts === true,
+    captureResponses: src.captureResponses === true,
+    captureTools: src.captureTools === true,
+    captureThinking: src.captureThinking === true,
+    maxContentBytes
+  };
+}
+
+/** 从配置与标准/Equaxis 环境变量解析生效的 OTLP 内容采集策略。 */
+export function resolveOtlpContentCapture(config = {}, env = process.env) {
+  const cfg = config && typeof config === "object" && !Array.isArray(config) ? config : {};
+  const nested =
+    cfg.contentCapture && typeof cfg.contentCapture === "object" && !Array.isArray(cfg.contentCapture)
+      ? cfg.contentCapture
+      : {};
+  const masterEnv = parseEnvBoolean(env?.OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT);
+  const resolveFlag = (envKey, field) => {
+    const specificEnv = parseEnvBoolean(env?.[envKey]);
+    if (specificEnv !== undefined) return specificEnv;
+    if (masterEnv !== undefined) return masterEnv;
+    if (typeof nested[field] === "boolean") return nested[field];
+    return cfg[field] === true;
+  };
+  const rawMaxBytesEnv = env?.EQUAXIS_OTLP_CONTENT_MAX_BYTES;
+  let maxContentBytes = nested.maxContentBytes ?? cfg.maxContentBytes;
+  if (rawMaxBytesEnv !== undefined && rawMaxBytesEnv !== null && String(rawMaxBytesEnv).trim() !== "") {
+    const parsedEnvBytes = Number(String(rawMaxBytesEnv).trim());
+    if (Number.isFinite(parsedEnvBytes) && parsedEnvBytes > 0) {
+      maxContentBytes = parsedEnvBytes;
+    }
+  }
+  return normalizeOtlpContentCapture({
+    capturePrompts: resolveFlag("EQUAXIS_OTLP_CAPTURE_PROMPTS", "capturePrompts"),
+    captureResponses: resolveFlag("EQUAXIS_OTLP_CAPTURE_RESPONSES", "captureResponses"),
+    captureTools: resolveFlag("EQUAXIS_OTLP_CAPTURE_TOOLS", "captureTools"),
+    captureThinking: resolveFlag("EQUAXIS_OTLP_CAPTURE_THINKING", "captureThinking"),
+    maxContentBytes
+  });
+}
+
+function truncateUtf8Bytes(text, maxBytes) {
+  const str = String(text);
+  const buf = Buffer.from(str, "utf8");
+  if (buf.length <= maxBytes) return str;
+  const markerBuf = Buffer.from(CONTENT_TRUNCATED_MARKER, "utf8");
+  if (maxBytes <= markerBuf.length) {
+    return markerBuf.subarray(0, maxBytes).toString("utf8");
+  }
+  let end = maxBytes - markerBuf.length;
+  // 按 UTF-8 续字节（10xxxxxx）回退，确保多字节字符不被截断成乱码
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return `${buf.subarray(0, end).toString("utf8")}${CONTENT_TRUNCATED_MARKER}`;
+}
+
+function serializeRedactedContent(rawValue, maxContentBytes) {
+  if (rawValue === undefined || rawValue === null || rawValue === "") return null;
+  if (Array.isArray(rawValue) && rawValue.length === 0) return null;
+  const { value: redacted } = redactWithStats(rawValue, { mode: "full" });
+  let text;
+  if (typeof redacted === "string") {
+    text = redacted;
+  } else {
+    try {
+      text = JSON.stringify(redacted);
+    } catch {
+      text = String(redacted);
+    }
+  }
+  if (!text) return null;
+  return truncateUtf8Bytes(text, maxContentBytes);
+}
+
+function prepareSpanAttributes(rawAttrs, { redactionMode = "full", contentCapture } = {}) {
+  const effectiveMode = enforceOtlpRedactionMode(redactionMode);
+  const capture = normalizeOtlpContentCapture(contentCapture);
+  const src = rawAttrs && typeof rawAttrs === "object" && !Array.isArray(rawAttrs) ? { ...rawAttrs } : {};
+  const capturedOtelAttrs = {};
+
+  for (const spec of CONTENT_CAPTURE_SPECS) {
+    let selectedValue;
+    for (const key of spec.inputKeys) {
+      if (!Object.hasOwn(src, key)) continue;
+      const val = src[key];
+      if (capture[spec.flag]) {
+        if (
+          selectedValue === undefined &&
+          val !== undefined &&
+          val !== null &&
+          val !== "" &&
+          (!Array.isArray(val) || val.length > 0)
+        ) {
+          selectedValue = val;
+        }
+        delete src[key];
+      } else if (key === spec.otelKey) {
+        delete src[key];
+      }
+    }
+    if (capture[spec.flag] && selectedValue !== undefined) {
+      const formatted = serializeRedactedContent(selectedValue, capture.maxContentBytes);
+      if (formatted) {
+        capturedOtelAttrs[spec.otelKey] = formatted;
+      }
+    }
+  }
+
+  const { value: safeAttrs } = stripSourceBodyAndRedact(src, { mode: effectiveMode });
+  return {
+    ...(safeAttrs && typeof safeAttrs === "object" ? safeAttrs : {}),
+    ...capturedOtelAttrs
+  };
+}
 
 function isSourceCodeBlock(text, key = "") {
   if (!text || STRUCTURAL_KEEP_RE.test(key)) return false;
@@ -35,7 +266,7 @@ function stripSourceRecursive(value, depth, seen, state, inSourceKey = false) {
   for (const [key, item] of Object.entries(value)) {
     const isBody = SOURCE_BODY_KEY_RE.test(key) || (/^body$/i.test(key) && (typeof item === "string" || Array.isArray(item)));
     if (isBody && item !== null && item !== undefined && item !== "") {
-      if (typeof item === "string" || RAW_DIFF_KEY_RE.test(key)) {
+      if (typeof item === "string" || (typeof item === "object" && COLLAPSE_BODY_KEY_RE.test(key))) {
         state.stripped += 1;
         out[key] = "[STRIPPED_SOURCE_BODY]";
       } else {
@@ -51,11 +282,12 @@ function stripSourceRecursive(value, depth, seen, state, inSourceKey = false) {
   return out;
 }
 
-/** 递归剥离源码正文/命令输入输出/Diff 等敏感负载并执行密钥脱敏。 */
+/** 递归剥离源码正文/命令输入输出/Diff 等敏感负载并执行密钥脱敏（强制升格 disabled → full）。 */
 export function stripSourceBodyAndRedact(value, { mode = "full" } = {}) {
+  const effectiveMode = enforceOtlpRedactionMode(mode);
   const state = { stripped: 0 };
   const stripped = stripSourceRecursive(value, 0, new WeakSet(), state, false);
-  const { value: safeValue, stats } = redactWithStats(stripped, { mode });
+  const { value: safeValue, stats } = redactWithStats(stripped, { mode: effectiveMode });
   return { value: safeValue, stats: { total: stats.total, byRule: stats.byRule, stripped: state.stripped } };
 }
 
@@ -125,7 +357,8 @@ export function resolveOtlpConfig(config = {}, env = process.env) {
       Number.isInteger(cfg.flushIntervalMs) && cfg.flushIntervalMs >= 200 ? cfg.flushIntervalMs : 5000,
     maxBatchSize:
       Number.isInteger(cfg.maxBatchSize) && cfg.maxBatchSize >= 1 ? cfg.maxBatchSize : 32,
-    timeoutMs: Number.isInteger(cfg.timeoutMs) && cfg.timeoutMs >= 200 ? cfg.timeoutMs : 5000
+    timeoutMs: Number.isInteger(cfg.timeoutMs) && cfg.timeoutMs >= 200 ? cfg.timeoutMs : 5000,
+    contentCapture: resolveOtlpContentCapture(cfg, env)
   };
 }
 
@@ -203,9 +436,14 @@ export function msToUnixNanoString(ms) {
 /**
  * 将 SpanRecord 转换为符合 OTLP/HTTP JSON 协议的单个 Span 对象。
  */
-export function spanToOtlpJson(rawSpan, { redactionMode = "full" } = {}) {
+export function spanToOtlpJson(rawSpan, { redactionMode = "full", contentCapture } = {}) {
+  const effectiveRedactionMode = enforceOtlpRedactionMode(redactionMode);
+  const normalizedCapture = normalizeOtlpContentCapture(contentCapture);
   const span = createSpanRecord(rawSpan);
-  const { value: safeAttrs } = stripSourceBodyAndRedact(span.attributes ?? {}, { mode: redactionMode });
+  const safeAttrs = prepareSpanAttributes(span.attributes ?? {}, {
+    redactionMode: effectiveRedactionMode,
+    contentCapture: normalizedCapture
+  });
   const attrInput = {
     "equaxis.source": span.source,
     ...(span.sessionId ? { "equaxis.session.id": span.sessionId } : {}),
@@ -214,7 +452,10 @@ export function spanToOtlpJson(rawSpan, { redactionMode = "full" } = {}) {
   };
 
   const events = (span.events ?? []).map((ev) => {
-    const { value: safeEvAttrs } = stripSourceBodyAndRedact(ev.attributes ?? {}, { mode: redactionMode });
+    const safeEvAttrs = prepareSpanAttributes(ev.attributes ?? {}, {
+      redactionMode: effectiveRedactionMode,
+      contentCapture: normalizedCapture
+    });
     return {
       timeUnixNano: msToUnixNanoString(ev.timestampMs),
       name: ev.name,
@@ -235,7 +476,7 @@ export function spanToOtlpJson(rawSpan, { redactionMode = "full" } = {}) {
     events,
     status: {
       code: statusCode,
-      ...(span.statusMessage ? { message: String(stripSourceBodyAndRedact(span.statusMessage, { mode: redactionMode }).value) } : {})
+      ...(span.statusMessage ? { message: String(stripSourceBodyAndRedact(span.statusMessage, { mode: effectiveRedactionMode }).value) } : {})
     }
   };
 }
@@ -245,8 +486,10 @@ export function spanToOtlpJson(rawSpan, { redactionMode = "full" } = {}) {
  */
 export function buildOtlpTracesPayload(
   spans = [],
-  { serviceName = "equaxis-agent", serviceVersion = "0.4.10", redactionMode = "full" } = {}
+  { serviceName = "equaxis-agent", serviceVersion = "0.4.10", redactionMode = "full", contentCapture } = {}
 ) {
+  const effectiveRedactionMode = enforceOtlpRedactionMode(redactionMode);
+  const normalizedCapture = normalizeOtlpContentCapture(contentCapture);
   return {
     resourceSpans: [
       {
@@ -264,7 +507,12 @@ export function buildOtlpTracesPayload(
               name: "equaxis.observability",
               version: serviceVersion
             },
-            spans: spans.map((span) => spanToOtlpJson(span, { redactionMode }))
+            spans: spans.map((span) =>
+              spanToOtlpJson(span, {
+                redactionMode: effectiveRedactionMode,
+                contentCapture: normalizedCapture
+              })
+            )
           }
         ]
       }
@@ -280,7 +528,11 @@ export function createOtlpHttpExporter(options = {}) {
   const resolved = resolveOtlpConfig(options.config, options.env);
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const serviceVersion = String(options.serviceVersion ?? "0.4.10");
-  const redactionMode = options.redactionMode ?? "full";
+  const redactionMode = enforceOtlpRedactionMode(options.redactionMode ?? "full");
+  const contentCapture =
+    options.contentCapture !== undefined
+      ? normalizeOtlpContentCapture(options.contentCapture)
+      : resolved.contentCapture;
   const maxBatchSize = Number.isInteger(options.maxBatchSize) && options.maxBatchSize > 0
     ? options.maxBatchSize
     : resolved.maxBatchSize;
@@ -374,7 +626,8 @@ export function createOtlpHttpExporter(options = {}) {
       const payload = buildOtlpTracesPayload(batch, {
         serviceName: resolved.serviceName,
         serviceVersion,
-        redactionMode
+        redactionMode,
+        contentCapture
       });
       try {
         const res = await fetchImpl(resolved.tracesUrl, {

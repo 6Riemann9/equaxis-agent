@@ -1,6 +1,12 @@
 import { createMemoryTelemetrySink, createTelemetryHub } from "./bus.mjs";
 import { createDiagnosticBundle } from "./diagnostics.mjs";
 import { createBasicRuntimeChecks, createDoctorRegistry, formatDoctorReport } from "./doctor.mjs";
+import {
+  createLlmPayloadStore,
+  normalizeLocalLlmIoMode,
+  normalizeProviderRequestPayload,
+  readTraceLlmPayloads
+} from "./llm-payload-store.mjs";
 import { computeMetricsSnapshot } from "./metrics.mjs";
 import {
   buildOtlpTracesPayload,
@@ -30,6 +36,7 @@ export {
   createBasicRuntimeChecks,
   createDiagnosticBundle,
   createDoctorRegistry,
+  createLlmPayloadStore,
   createMemoryTelemetrySink,
   createOtlpHttpExporter,
   createOtlpTelemetryExporter,
@@ -43,7 +50,10 @@ export {
   injectTraceEnv,
   isValidSpanId,
   isValidTraceId,
+  normalizeLocalLlmIoMode,
+  normalizeProviderRequestPayload,
   projectSlugForRoot,
+  readTraceLlmPayloads,
   redactSensitiveValue,
   redactWithStats,
   resolveExtendedOtlpConfig,

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { withFileLeaseSync } from "#protocol/file-lease";
 
 const TAIL_CHUNK_BYTES = 64 * 1024;
 const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
@@ -13,13 +14,13 @@ function pauseSyncMs(ms) {
   }
 }
 
-function runWithFsRetry(fn, { maxAttempts = 4, delayMs = 6 } = {}) {
+function runWithFsRetry(fn, { maxAttempts = 4, delayMs = 6, ignoreEnoent = true } = {}) {
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       return fn();
     } catch (err) {
-      if (err?.code === "ENOENT") return null;
+      if (ignoreEnoent && err?.code === "ENOENT") return null;
       if (!WINDOWS_RETRY_CODES.has(err?.code) || attempt === maxAttempts) {
         lastErr = err;
         break;
@@ -42,6 +43,7 @@ export function createRotatingJsonlStore({
   const resolvedDir = path.resolve(String(dir ?? process.cwd()));
   const safeFileName = path.basename(String(fileName || "events.jsonl")) || "events.jsonl";
   const activeFile = path.join(resolvedDir, safeFileName);
+  const rotateLockFile = path.join(resolvedDir, `.${safeFileName}.rotate.lock`);
   const byteLimit = Number.isInteger(maxFileBytes) && maxFileBytes >= 4096 ? maxFileBytes : 5 * 1024 * 1024;
   const fileLimit = Number.isInteger(maxFiles) && maxFiles >= 1 ? maxFiles : 5;
 
@@ -54,34 +56,48 @@ export function createRotatingJsonlStore({
     return `${stem}.${index}${ext}`;
   }
 
-  function rotateIfNeeded(nextBytes) {
-    if (!fs.existsSync(activeFile)) return;
-    let currentBytes = 0;
+  function currentActiveSize() {
+    if (!fs.existsSync(activeFile)) return 0;
     try {
-      currentBytes = fs.statSync(activeFile).size;
+      return fs.statSync(activeFile).size;
     } catch (err) {
-      if (err?.code === "ENOENT") return;
+      if (err?.code === "ENOENT") return 0;
       throw err;
     }
-    if (currentBytes === 0 || currentBytes + nextBytes <= byteLimit) return;
+  }
+
+  function rotateIfNeeded(nextBytes) {
+    const fastBytes = currentActiveSize();
+    if (fastBytes === 0 || fastBytes + nextBytes <= byteLimit) return;
 
     try {
-      for (let idx = fileLimit - 1; idx >= 1; idx -= 1) {
-        const dst = archivePath(idx);
-        const src = idx === 1 ? activeFile : archivePath(idx - 1);
-        if (fs.existsSync(dst)) {
-          runWithFsRetry(() => fs.rmSync(dst, { force: true }));
-        }
-        if (fs.existsSync(src)) {
-          runWithFsRetry(() => fs.renameSync(src, dst));
-        }
-      }
-      if (fileLimit === 1 && fs.existsSync(activeFile)) {
-        runWithFsRetry(() => fs.rmSync(activeFile, { force: true }));
-      }
+      // 跨进程文件锁 + 锁内双重校验，彻底杜绝多进程并发轮转误删刚归档的 events.1.jsonl
+      withFileLeaseSync(
+        rotateLockFile,
+        () => {
+          const lockedBytes = currentActiveSize();
+          if (lockedBytes === 0 || lockedBytes + nextBytes <= byteLimit) return;
+          for (let idx = fileLimit - 1; idx >= 1; idx -= 1) {
+            const dst = archivePath(idx);
+            const src = idx === 1 ? activeFile : archivePath(idx - 1);
+            if (fs.existsSync(dst)) {
+              runWithFsRetry(() => fs.rmSync(dst, { force: true }));
+            }
+            if (fs.existsSync(src)) {
+              runWithFsRetry(() => fs.renameSync(src, dst));
+            }
+          }
+          if (fileLimit === 1 && fs.existsSync(activeFile)) {
+            runWithFsRetry(() => fs.rmSync(activeFile, { force: true }));
+          }
+        },
+        { timeoutMs: 2000, staleTtlMs: 15_000 }
+      );
     } catch (err) {
-      // 跨进程并发轮转发生 Windows 瞬时文件锁争用时，让后续 append 继续落盘避免丢事件
-      if (WINDOWS_RETRY_CODES.has(err?.code)) return;
+      // 跨进程并发轮转锁超时或 Windows 瞬时文件锁争用时跳过本次轮转，让后续 append 继续落盘避免丢事件
+      if (WINDOWS_RETRY_CODES.has(err?.code) || /Timed out waiting for file lease/i.test(String(err?.message ?? ""))) {
+        return;
+      }
       throw err;
     }
   }
@@ -92,7 +108,11 @@ export function createRotatingJsonlStore({
       const bytes = Buffer.byteLength(line, "utf8");
       fs.mkdirSync(resolvedDir, { recursive: true });
       rotateIfNeeded(bytes);
-      fs.appendFileSync(activeFile, line, "utf8");
+      runWithFsRetry(() => fs.appendFileSync(activeFile, line, "utf8"), {
+        maxAttempts: 5,
+        delayMs: 8,
+        ignoreEnoent: false
+      });
       return { ok: true, bytes };
     } catch (error) {
       writeErrors += 1;

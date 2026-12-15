@@ -1,8 +1,10 @@
 import {
   createOtlpHttpExporter,
   msToUnixNanoString,
+  normalizeOtlpContentCapture,
   parseOtlpHeadersString,
   resolveOtlpConfig,
+  resolveOtlpContentCapture,
   stripSourceBodyAndRedact,
   toOtlpAttributes
 } from "./otlp.mjs";
@@ -52,7 +54,8 @@ export function resolveExtendedOtlpConfig(config = {}, env = process.env) {
     tracesHeaders: { ...base.headers, ...parseOtlpHeadersString(env?.OTEL_EXPORTER_OTLP_TRACES_HEADERS) },
     metricsHeaders: { ...base.headers, ...parseOtlpHeadersString(env?.OTEL_EXPORTER_OTLP_METRICS_HEADERS) },
     logsHeaders: { ...base.headers, ...parseOtlpHeadersString(env?.OTEL_EXPORTER_OTLP_LOGS_HEADERS) },
-    serviceVersion: String(env?.OTEL_SERVICE_VERSION ?? "").trim() || String(cfg.serviceVersion ?? "").trim() || "0.4.10"
+    serviceVersion: String(env?.OTEL_SERVICE_VERSION ?? "").trim() || String(cfg.serviceVersion ?? "").trim() || "0.4.10",
+    contentCapture: resolveOtlpContentCapture(cfg, env)
   };
 }
 
@@ -270,7 +273,14 @@ export function createOtlpTelemetryExporter(options = {}) {
   const resolved = resolveExtendedOtlpConfig(options.config, options.env);
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const serviceVersion = String(options.serviceVersion ?? resolved.serviceVersion ?? "0.4.10");
-  const redactionMode = options.redactionMode === "disabled" ? "full" : (options.redactionMode ?? "full");
+  const redactionMode =
+    typeof options.redactionMode === "string" && options.redactionMode.trim().toLowerCase() === "preview"
+      ? "preview"
+      : "full";
+  const contentCapture =
+    options.contentCapture !== undefined
+      ? normalizeOtlpContentCapture(options.contentCapture)
+      : resolved.contentCapture;
   const posInt = (val, fallback, min = 1) => (Number.isInteger(val) && val >= min ? val : fallback);
   const maxBatchSize = posInt(options.maxBatchSize, resolved.maxBatchSize);
   const maxQueueSize = posInt(options.maxQueueSize, 512);
@@ -280,7 +290,7 @@ export function createOtlpTelemetryExporter(options = {}) {
   const traceExporter = createOtlpHttpExporter({
     ...options,
     config: { ...(options.config ?? {}), enabled: resolved.active && Boolean(resolved.tracesUrl), tracesEndpoint: resolved.tracesUrl, serviceName: resolved.serviceName, headers: resolved.tracesHeaders },
-    env: {}, serviceVersion, redactionMode, maxBatchSize, maxQueueSize, maxRetries, flushIntervalMs, timeoutMs, fetchImpl
+    env: {}, serviceVersion, redactionMode, contentCapture, maxBatchSize, maxQueueSize, maxRetries, flushIntervalMs, timeoutMs, fetchImpl
   });
 
   const active = resolved.active && typeof fetchImpl === "function";

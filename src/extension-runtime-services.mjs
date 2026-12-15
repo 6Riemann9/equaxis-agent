@@ -2,10 +2,12 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { resolveMemoryRoot } from "#memory";
 import {
+  createLlmPayloadStore,
   createOtlpHttpExporter,
   createRotatingJsonlStore,
   createTelemetryHub,
   extractTraceEnv,
+  normalizeLocalLlmIoMode,
   resolveTelemetryRoot
 } from "#observability";
 import { StaleEditGuard } from "#sandbox/workspace-guard";
@@ -121,6 +123,9 @@ function buildOptionsFingerprint(config, options = {}) {
       storage: obs.storage ?? "project-global",
       rootDir: obs.rootDir ?? "",
       redactionMode: obs.redactionMode ?? "full",
+      captureLocalLlmIo: obs.captureLocalLlmIo ?? "redacted",
+      maxPayloadDirBytes: obs.maxPayloadDirBytes ?? null,
+      maxPayloadFiles: obs.maxPayloadFiles ?? null,
       maxBufferEvents: obs.maxBufferEvents ?? null,
       maxFileBytes: obs.maxFileBytes ?? null,
       maxFiles: obs.maxFiles ?? null,
@@ -132,6 +137,7 @@ function buildOptionsFingerprint(config, options = {}) {
       persistMinLevel: options.persistMinLevel ?? env?.EQUAXIS_TELEMETRY_PERSIST_MIN_LEVEL ?? null,
       otlpEnabled: options.otlpEnabled ?? null,
       redactionMode: options.redactionMode ?? null,
+      captureLocalLlmIo: options.captureLocalLlmIo ?? env?.EQUAXIS_TELEMETRY_CAPTURE_LOCAL_LLM_IO ?? null,
       home: resolvedHome,
       fetch: getFetchToken(options.fetchImpl)
     },
@@ -257,6 +263,18 @@ function buildHubForWorkspace(cwd, config, options = {}) {
       })
     : null;
   const store = wrapStoreWithMinLevel(rawStore, persistMinLevel);
+  const requestedLlmIoMode = normalizeLocalLlmIoMode(
+    options.captureLocalLlmIo ??
+      env?.EQUAXIS_TELEMETRY_CAPTURE_LOCAL_LLM_IO ??
+      obs.captureLocalLlmIo ??
+      "redacted"
+  );
+  const llmPayloadStore = createLlmPayloadStore({
+    dir: telemetryDir,
+    mode: persistEnabled ? requestedLlmIoMode : "off",
+    maxDirBytes: obs.maxPayloadDirBytes,
+    maxFiles: obs.maxPayloadFiles
+  });
 
   const otlp =
     obs.enabled === false || options.otlpEnabled === false
@@ -273,6 +291,7 @@ function buildHubForWorkspace(cwd, config, options = {}) {
   return {
     telemetryDir,
     telemetryFile: store ? store.filePath : "in-memory telemetry sink",
+    llmPayloadStore,
     hub: createTelemetryHub({
       maxEvents,
       redactionMode,
@@ -299,6 +318,7 @@ function buildHubForWorkspace(cwd, config, options = {}) {
  * @param {any} [options.fetchImpl]
  * @param {boolean} [options.otlpEnabled]
  * @param {string} [options.redactionMode]
+ * @param {"off" | "redacted" | "raw"} [options.captureLocalLlmIo]
  * @param {number} [options.maxCachedHubs]
  */
 export function createExtensionRuntimeServices(options = {}) {
@@ -314,6 +334,7 @@ export function createExtensionRuntimeServices(options = {}) {
     fetchImpl,
     otlpEnabled,
     redactionMode,
+    captureLocalLlmIo,
     maxCachedHubs = DEFAULT_MAX_CACHED_HUBS
   } = options;
   let activeCwd = path.resolve(cwd ?? process.cwd());
@@ -331,7 +352,8 @@ export function createExtensionRuntimeServices(options = {}) {
     env,
     fetchImpl,
     otlpEnabled,
-    redactionMode
+    redactionMode,
+    captureLocalLlmIo
   };
 
   const releaseRecord = (record, { awaitDisposal = false } = {}) => {
@@ -487,6 +509,30 @@ export function createExtensionRuntimeServices(options = {}) {
     configure,
     dispose,
     trace: { record },
+    llmPayloads: {
+      get mode() {
+        return activeHubRecord?.llmPayloadStore?.mode ?? "off";
+      },
+      get dir() {
+        return activeHubRecord?.llmPayloadStore?.dir ?? "";
+      },
+      recordRequest(input) {
+        if (disposed || !activeHubRecord?.llmPayloadStore) {
+          return { ok: true, skipped: true, recordId: undefined, systemPromptSha: undefined };
+        }
+        return activeHubRecord.llmPayloadStore.recordRequest(input);
+      },
+      recordResponse(input) {
+        if (disposed || !activeHubRecord?.llmPayloadStore) {
+          return { ok: true, skipped: true, recordId: input?.recordId };
+        }
+        return activeHubRecord.llmPayloadStore.recordResponse(input);
+      },
+      getRecordIdForTurnSpan(turnSpanId) {
+        if (disposed || !activeHubRecord?.llmPayloadStore) return undefined;
+        return activeHubRecord.llmPayloadStore.getRecordIdForTurnSpan(turnSpanId);
+      }
+    },
     diagnostics: { notify, message: safeMessage },
     status: { set: setStatus }
   };
