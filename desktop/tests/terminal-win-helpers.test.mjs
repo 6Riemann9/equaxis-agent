@@ -614,4 +614,20 @@ test("Step5 P1-F: 跨行 H/f 物理行边界防止孤立 \\r 跨行擦错、不�
     sanitizeTerminalReplayOutput("\x1b[13;1HPS> \x1b[6n\x1b[13;5R\x1b[13;1HPS> echo ok\r\n"),
     "PS> echo ok\r\n"
   );
+
+  // 5) Step5 R7 新反例：真换行后定位不清空物理行跟踪、无参 E/F 默认 1、相对垂直移动 A/B、VPA d 与定位前孤立 \r 隔离
+  const cases = [
+    ["\u009b2;1HHeader\r\nError: C1\u009b1;1H\rPrompt", "Header\r\nError: C1\r\nPrompt"],
+    ["\u009b2;1HError: C1\u009bE\rPrompt", "Error: C1\r\nPrompt"],
+    ["\u009b2;1HError: C1\u009bF\rPrompt", "Error: C1\r\nPrompt"],
+    ["\u009b2;1HError: C1\u009b1B\rPrompt", "Error: C1\r\nPrompt"],
+    ["\u009b2;1HError: C1\u009b1A\rPrompt", "Error: C1\r\nPrompt"],
+    ["\u009b2;1HError: C1\u009b1d\rPrompt", "Error: C1\r\nPrompt"],
+    ["\u009b1;1HLine1\r\u009b2;1HLine2", "Line1\r\nLine2"]
+  ];
+  for (const [rawInput, expected] of cases) {
+    assert.equal(sanitizeTerminalReplayOutput(rawInput), expected, `sanitize 失败: ${JSON.stringify(rawInput)}`);
+    assert.equal(stripConptyReplayClear(rawInput), expected, `stripClear 失败: ${JSON.stringify(rawInput)}`);
+    assert.equal(filterConptyReplayFrame(rawInput), expected, `filterFrame 失败: ${JSON.stringify(rawInput)}`);
+  }
 });

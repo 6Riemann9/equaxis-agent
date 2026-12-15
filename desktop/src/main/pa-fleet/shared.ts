@@ -8,7 +8,7 @@ import {
   STRUCTURAL_METADATA_KEYS,
   redactSecretText
 } from "#protocol/secrets";
-import type { WebSocket } from "ws";
+import { WebSocket } from "ws";
 import { isSameFsPath, normalizeFsPath } from "../../shared/path-utils.js";
 export { isSameFsPath };
 import type {
@@ -467,4 +467,40 @@ export function fitHistoryWithinBudget(
     hasMore = true;
   }
   return { ...envelope, hasMore, messages: kept };
+}
+
+/** 安全关闭旧 WebSocket，忽略已断开状态异常 */
+export function closeWsSafely(ws: WebSocket | null, reason: string): void {
+  if (!ws) return;
+  try {
+    ws.close(1000, reason);
+  } catch {
+    // catch-ok: WebSocket 可能正处于 closing/closed 态，忽略关闭异常
+  }
+}
+
+/** 序列化并发送节点 JSON 帧（超 512 KiB cmd_result 自动退化为错误回执） */
+export function sendNodeWsJsonFrame(ws: WebSocket, frame: Record<string, unknown>): boolean {
+  try {
+    const json = JSON.stringify(frame);
+    if (frame.type === "cmd_result" && Buffer.byteLength(json, "utf8") > MAX_CMD_RESULT_BYTES) {
+      ws.send(
+        JSON.stringify({
+          type: "cmd_result",
+          nodeId: frame.nodeId,
+          cmdId: frame.cmdId,
+          action: frame.action,
+          ...(frame.requestClientId !== undefined ? { requestClientId: frame.requestClientId } : {}),
+          ok: false,
+          error: "Command result exceeded 512 KiB transport limit"
+        })
+      );
+      return true;
+    }
+    ws.send(json);
+    return true;
+  } catch {
+    // catch-ok: WebSocket 发送失败由 close 事件及重连逻辑兜底恢复
+    return false;
+  }
 }

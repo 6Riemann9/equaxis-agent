@@ -243,15 +243,16 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
 
   for (const [traceId, allItems] of buckets.entries()) {
     const runGroups = splitTraceIntoRuns(allItems);
-    const totalRunsInTrace = runGroups.length;
     const usedRunIds = new Set<string>();
+    const traceSummaries: TraceRunSummary[] = [];
 
     for (let runIdx = 0; runIdx < runGroups.length; runIdx += 1) {
       const items = runGroups[runIdx];
       const baseAnchor = deriveStableRunAnchor(items);
       const baseRunId = `${traceId}@${baseAnchor}`;
-      const collisionAlias = `${baseRunId}~${deriveRunCollisionHash(items, 0)}`;
-      let runId = baseRunId;
+      const fp = deriveRunCollisionHash(items, 0);
+      // 非 h: 锚点统一绑定首事件 6 位内容指纹，杜绝碰撞前序轮次被日志轮转淘汰后后续轮次接管其主锚点
+      let runId = baseAnchor.startsWith("h:") ? baseRunId : `${baseRunId}~${fp}`;
       if (usedRunIds.has(runId)) {
         let salt = 0;
         let candidateId = `${baseRunId}~${deriveRunCollisionHash(items, salt)}`;
@@ -262,10 +263,30 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
         runId = candidateId;
       }
       usedRunIds.add(runId);
-      const legacyRunIds = runId === baseRunId ? [collisionAlias] : undefined;
-      const runIndex = totalRunsInTrace > 1 ? runIdx + 1 : undefined;
+
       const rawEvents = items.map((entry) => entry.ev);
       const depthBySpan = computeSpanDepthMap(rawEvents);
+      let firstExecSpanId = "";
+      for (const rawEv of rawEvents) {
+        const d = rawEv?.data && typeof rawEv.data === "object" ? rawEv.data : {};
+        const sid =
+          (typeof rawEv?.spanId === "string" && rawEv.spanId.trim()) ||
+          (typeof d.spanId === "string" && d.spanId.trim()) ||
+          "";
+        if (sid) {
+          firstExecSpanId = sid;
+          break;
+        }
+      }
+      const legacySet = new Set<string>();
+      if (!baseAnchor.startsWith("h:") && baseRunId !== runId) {
+        legacySet.add(baseRunId);
+      }
+      if (baseAnchor.startsWith("h:") && firstExecSpanId) {
+        const lateSpanAlias = `${traceId}@s:${firstExecSpanId}`;
+        if (lateSpanAlias !== runId) legacySet.add(lateSpanAlias);
+      }
+      const legacyRunIds = legacySet.size > 0 ? [...legacySet] : undefined;
 
       let sessionId: string | undefined;
       let runProjectCwd: string | undefined;
@@ -685,10 +706,9 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
         runProjectCwd = sessionCwdBySessionId.get(sessionId);
       }
 
-      summaries.push({
+      traceSummaries.push({
         runId,
         ...(legacyRunIds ? { legacyRunIds } : {}),
-        ...(runIndex !== undefined ? { runIndex } : {}),
         traceId,
         ...(sessionId ? { sessionId } : {}),
         ...(runProjectCwd ? { projectCwd: runProjectCwd } : {}),
@@ -718,6 +738,13 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
         steps: steps.slice(-MAX_STEPS_PER_TRACE)
       });
     }
+    if (traceSummaries.length > 1) {
+      for (let i = 0; i < traceSummaries.length; i += 1) {
+        traceSummaries[i]!.runIndex = i + 1;
+        traceSummaries[i]!.hasSiblingRuns = true;
+      }
+    }
+    summaries.push(...traceSummaries);
   }
 
   summaries.sort((a, b) => parseTimestampMs(b.endedAt) - parseTimestampMs(a.endedAt));

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -78,14 +78,32 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
   const [exportBusyMode, setExportBusyMode] = useState<"preview" | "test" | "push" | null>(null);
   const [exportResult, setExportResult] = useState<OtlpExportActionResult | null>(null);
 
+  const activeCwdRef = useRef(cwd);
+  activeCwdRef.current = cwd;
+  const initialTraceIdRef = useRef(initialTraceId);
+  initialTraceIdRef.current = initialTraceId;
+  const loadConfigReqSeqRef = useRef(0);
+  const saveConfigReqSeqRef = useRef(0);
+  const exportReqSeqRef = useRef(0);
+
   useEffect(() => {
+    exportReqSeqRef.current += 1;
+    setExportBusyMode(null);
     setSelectedTraceId(initialTraceId ?? "");
     setExportResult(null);
   }, [initialTraceId]);
 
   useEffect(() => {
+    activeCwdRef.current = cwd;
+    loadConfigReqSeqRef.current += 1;
+    saveConfigReqSeqRef.current += 1;
+    exportReqSeqRef.current += 1;
+    setSelectedTraceId(initialTraceIdRef.current ?? "");
     setExportResult(null);
+    setExportBusyMode(null);
+    setSaving(false);
     setSavedBanner(false);
+    setError(null);
   }, [cwd]);
 
   const hydrateEditable = useCallback((snap: OtlpConfigSnapshot, targetScope: "global" | "project") => {
@@ -112,16 +130,22 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
 
   const loadConfig = useCallback(async () => {
     if (!cwd) return;
+    const reqCwd = cwd;
+    const reqSeq = ++loadConfigReqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
-      const snap = await getDesktopClient().observabilityOtlpConfigGet({ cwd });
+      const snap = await getDesktopClient().observabilityOtlpConfigGet({ cwd: reqCwd });
+      if (activeCwdRef.current !== reqCwd || loadConfigReqSeqRef.current !== reqSeq) return;
       setSnapshot(snap);
       hydrateEditable(snap, scope);
     } catch (err) {
+      if (activeCwdRef.current !== reqCwd || loadConfigReqSeqRef.current !== reqSeq) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (activeCwdRef.current === reqCwd && loadConfigReqSeqRef.current === reqSeq) {
+        setLoading(false);
+      }
     }
   }, [cwd, hydrateEditable, scope]);
 
@@ -148,6 +172,8 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cwd || saving) return;
+    const reqCwd = cwd;
+    const reqSeq = ++saveConfigReqSeqRef.current;
     setSaving(true);
     setError(null);
     setSavedBanner(false);
@@ -161,7 +187,7 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
         ? Math.min(65536, Math.max(512, rawMaxBytes))
         : 16384;
       const updated = await getDesktopClient().observabilityOtlpConfigSave({
-        cwd,
+        cwd: reqCwd,
         scope,
         enabled,
         endpoint: endpoint.trim(),
@@ -181,30 +207,38 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
         ...(Object.keys(upsertHeaders).length > 0 ? { upsertHeaders } : {}),
         ...(removedHeaderKeys.length > 0 ? { removeHeaderKeys: removedHeaderKeys } : {})
       });
+      if (activeCwdRef.current !== reqCwd || saveConfigReqSeqRef.current !== reqSeq) return;
       setSnapshot(updated);
       hydrateEditable(updated, scope);
       setSavedBanner(true);
       onConfigSaved?.();
     } catch (err) {
+      if (activeCwdRef.current !== reqCwd || saveConfigReqSeqRef.current !== reqSeq) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSaving(false);
+      if (activeCwdRef.current === reqCwd && saveConfigReqSeqRef.current === reqSeq) {
+        setSaving(false);
+      }
     }
   };
 
   const runExportAction = async (mode: "preview" | "test" | "push") => {
     if (!cwd || exportBusyMode) return;
+    const reqCwd = cwd;
+    const reqSeq = ++exportReqSeqRef.current;
     setExportBusyMode(mode);
     setError(null);
     try {
       const targetTraceId = selectedTraceId || traces[0]?.runId || traces[0]?.traceId || undefined;
       const res = await getDesktopClient().observabilityOtlpExport({
-        cwd,
+        cwd: reqCwd,
         mode,
         ...(targetTraceId ? { traceId: targetTraceId } : {})
       });
+      if (activeCwdRef.current !== reqCwd || exportReqSeqRef.current !== reqSeq) return;
       setExportResult(res);
     } catch (err) {
+      if (activeCwdRef.current !== reqCwd || exportReqSeqRef.current !== reqSeq) return;
       setExportResult({
         ok: false,
         mode,
@@ -215,7 +249,9 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
         error: err instanceof Error ? err.message : String(err)
       });
     } finally {
-      setExportBusyMode(null);
+      if (activeCwdRef.current === reqCwd && exportReqSeqRef.current === reqSeq) {
+        setExportBusyMode(null);
+      }
     }
   };
 

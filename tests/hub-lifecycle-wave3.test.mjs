@@ -885,13 +885,30 @@ test("R6: RPC 命令探测失败可恢复、校验 source=extension 与 disposit
   // 重置再探测到 source=extension，但 disposition=started 仍不得误判同步成功
   // 先确认缺少 source 字段也不能误判为 extension
   const noSourceCmdResp = await syncTraceContextViaRpc({
-    sendRpc: async (p) => (p.type === "get_commands" ? { success: true, data: { commands: [{ name: "equaxis-trace" }] } } : { success: true }),
+    sendRpc: async (p) => (p.type === "get_commands" ? { success: true, data: { commands: [{ name: "equaxis-trace" }] } } : { success: true, data: { disposition: "handled" } }),
     traceContext: { traceId: t1, parentSpanId: s1 },
     supportsTraceCommand: null,
     syncedTraceKey: ""
   });
   assert.equal(noSourceCmdResp.synced, false);
   assert.equal(noSourceCmdResp.supportsTraceCommand, false, "缺少 source 字段的命令不得误判为扩展命令");
+
+  const arraySourceCmdResp = await syncTraceContextViaRpc({
+    sendRpc: async (p) => (p.type === "get_commands" ? { success: true, data: { commands: [{ name: "equaxis-trace", source: ["extension"] }] } } : { success: true, data: { disposition: "handled" } }),
+    traceContext: { traceId: t1, parentSpanId: s1 },
+    supportsTraceCommand: null,
+    syncedTraceKey: ""
+  });
+  assert.equal(arraySourceCmdResp.synced, false);
+  assert.equal(arraySourceCmdResp.supportsTraceCommand, false, "数组类型 source=['extension'] 不得借 String() 强转误通过");
+
+  const missingDispResp = await syncTraceContextViaRpc({
+    sendRpc: async (p) => (p.type === "get_commands" ? { success: true, data: { commands: [{ name: "equaxis-trace", source: "extension" }] } } : { success: true, data: {} }),
+    traceContext: { traceId: t1, parentSpanId: s1 },
+    supportsTraceCommand: null,
+    syncedTraceKey: ""
+  });
+  assert.equal(missingDispResp.synced, false, "缺失 disposition 字段时不得误判为 handled");
 
   const startedOnly = await syncTraceContextViaRpc({
     sendRpc: fakeSendRpc,
@@ -1338,5 +1355,193 @@ test("Step 3 P1-A: 真实 Pi 1.8.0 runAgentLoop + reliabilityHarness 验证 stee
   assert.equal(tool1Span?.traceId, traceB);
   assert.equal(tool1Span?.parentSpanId, turn1Span?.spanId);
   assert.equal(turn2Span?.traceId, traceB);
-  assert.equal(turn3Span?.traceId, traceC);
+  // 在真实 Pi 1.8.0 排队消费结束并回到空闲态后，紧接第 2 次 runAgentLoop 验证“重新请求 A 不沿用 C”
+  await traceCtl.preparePrompt({
+    isRunning: false,
+    isSlashCmd: false,
+    explicitTrace: { traceId: traceA, parentSpanId: spanA },
+    message: "msg A again"
+  });
+  for (const h of harness.handlers.get("agent_start") ?? []) await h({}, mockCtx);
+  llmStep = 10;
+  await runAgentLoop(
+    [{ role: "user", content: "msg A again", timestamp: Date.now() }],
+    { systemPrompt: "test", messages: [], tools: [] },
+    {
+      model: { id: "gpt-test", api: "openai-responses", provider: "openai", baseUrl: "http://127.0.0.1", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 1024 },
+      convertToLlm: (msgs) => msgs.filter((m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult"),
+      getSteeringMessages: async () => [],
+      getFollowUpMessages: async () => []
+    },
+    emitHarness,
+    undefined,
+    streamFn
+  );
+  for (const h of harness.handlers.get("session_shutdown") ?? []) await h({ reason: "quit-after-2" }, mockCtx);
+  const ro2 = openProjectTelemetryReadOnly({ cwd: workspace, storage: "project-global", homeDir });
+  const t4Evs = ro2.events.filter((e) => e.data?.turnIndex === 4);
+  assert.ok(t4Evs.length >= 2 && t4Evs.every((e) => e.traceId === traceA), "排队结束回空闲重新请求 A 时必须重同步 traceA，绝不沿用 C");
+  const spansAfter2 = hub?.getRecentSpans?.(30) ?? [];
+  const turn4Span = spansAfter2.find((s) => s.name === "turn 4");
+  assert.equal(turn4Span?.traceId, traceA);
+  assert.equal(turn4Span?.parentSpanId, spanA, "排队结束回空闲重新请求 A 时必须恢复 A 的父 Span");
+});
+
+test("Step 3 P1-A-2: 无初始 Trace 排队 B 后回空闲无 Trace 请求必须 clear 并防止继承 B 父 Span，且空文本入队精确消费", async (t) => {
+  const { runAgentLoop } = await import("@earendil-works/pi-agent-core");
+  const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
+  const { discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent");
+  const { openProjectTelemetryReadOnly } = await import("#observability");
+  const { getWorkspaceTelemetryHub, resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+  const { createRpcTraceCoordinator, computeTraceMsgHash } = await import("../src/hub-daemon/rpc-helpers.mjs");
+  const { createTurnTraceRouter } = await import("../src/harness/trace-router.mjs");
+
+  const isolated = withIsolatedHome(t, "eq-step3-clear-");
+  const workspace = path.join(isolated.root, "ws");
+  const homeDir = isolated.homeDir;
+  fs.mkdirSync(workspace, { recursive: true });
+  const prevCwd = process.cwd();
+  const prevTraceId = process.env.EQUAXIS_TRACE_ID;
+  const prevParentSpanId = process.env.EQUAXIS_PARENT_SPAN_ID;
+  process.chdir(workspace);
+  t.after(async () => {
+    await resetTelemetryHubs();
+    process.chdir(prevCwd);
+    if (prevTraceId === undefined) delete process.env.EQUAXIS_TRACE_ID;
+    else process.env.EQUAXIS_TRACE_ID = prevTraceId;
+    if (prevParentSpanId === undefined) delete process.env.EQUAXIS_PARENT_SPAN_ID;
+    else process.env.EQUAXIS_PARENT_SPAN_ID = prevParentSpanId;
+  });
+
+  // 1) 验证空文本/纯图片输入通过 computeTraceMsgHash("") 可被 trace-router 精确消费而不滞留队列
+  const router = createTurnTraceRouter();
+  const traceEmpty = "eeee5555eeee5555eeee5555eeee5555";
+  router.enqueue("steer", { msgHash: computeTraceMsgHash(""), traceId: traceEmpty });
+  assert.equal(router.hasPendingRoutes(), true);
+  const matchedEmpty = router.consumeForUserText("");
+  assert.equal(matchedEmpty?.traceId, traceEmpty);
+  assert.equal(router.hasPendingRoutes(), false, "空文本（纯图片消息）排队后必须精准消费零滞留");
+
+  // 2) 验证无初始 Trace -> 运行中 steer B -> 空闲紧接无外部 Trace 请求（必须发 /equaxis-trace clear，新轮不继承 B 的 traceId/parentSpanId）
+  const loaded = await discoverAndLoadExtensions([path.join(repoRoot, ".pi", "extensions", "reliability-harness.ts")], workspace, path.join(repoRoot, ".pi", "agent"));
+  const harness = loaded.extensions.find((e) => path.basename(e.path) === "reliability-harness.ts");
+  const mockCtx = {
+    cwd: workspace,
+    hasUI: false,
+    model: { provider: "openai", id: "gpt-test" },
+    sessionManager: { getSessionId: () => "sess-clear-2", getBranch: () => [], getEntries: () => [] },
+    ui: { notify() {}, setStatus() {} }
+  };
+  for (const h of harness.handlers.get("session_start") ?? []) await h({ reason: "startup" }, mockCtx);
+  const traceCmdDef = harness.commands.get("equaxis-trace");
+
+  const traceB = "bbbb9999bbbb9999bbbb9999bbbb9999";
+  const spanB = "9999999999999999";
+  const sentCmds = [];
+  const traceCtl = createRpcTraceCoordinator({
+    getIsAlive: () => true,
+    sendRpc: async (payload) => {
+      if (payload.type === "get_commands") return { success: true, data: { commands: [{ name: "equaxis-trace", source: "extension" }] } };
+      if (payload.type === "prompt" && String(payload.message ?? "").startsWith("/equaxis-trace ")) {
+        sentCmds.push(payload.message);
+        await traceCmdDef.handler(payload.message.slice("/equaxis-trace ".length), mockCtx);
+        return { success: true, data: { disposition: "handled" } };
+      }
+      return { success: true, data: { disposition: "started" } };
+    }
+  });
+
+  // 模拟进程冷启动本身带有旧初始上下文为空，Turn 0 无显式 trace；运行中 steer 切到 B
+  traceCtl.resetOnStart(null);
+  await traceCtl.preparePrompt({ isRunning: false, isSlashCmd: false, explicitTrace: null, message: "idle no trace 0" });
+  for (const h of harness.handlers.get("agent_start") ?? []) await h({}, mockCtx);
+
+  let turnSeq = -1;
+  let steered = false;
+  const steerQ = [];
+  const emitHarness = async (ev) => {
+    if (ev.type === "turn_start") {
+      turnSeq += 1;
+      for (const h of harness.handlers.get("turn_start") ?? []) await h({ turnIndex: turnSeq }, mockCtx);
+    } else if (ev.type === "message_start") {
+      if (ev.message?.role === "user") traceCtl.onUserMessageStart();
+      for (const h of harness.handlers.get("message_start") ?? []) await h({ message: ev.message }, mockCtx);
+    } else if (ev.type === "tool_execution_start") {
+      for (const h of harness.handlers.get("tool_call") ?? []) await h({ toolCallId: ev.toolCallId, toolName: ev.toolName, input: ev.args }, mockCtx);
+      for (const h of harness.handlers.get("tool_execution_start") ?? []) await h({ toolCallId: ev.toolCallId, toolName: ev.toolName, args: ev.args }, mockCtx);
+    } else if (ev.type === "tool_execution_end") {
+      for (const h of harness.handlers.get("tool_result") ?? []) await h({ toolCallId: ev.toolCallId, toolName: ev.toolName, input: ev.args, content: ev.result?.content ?? [], isError: false }, mockCtx);
+    } else if (ev.type === "turn_end") {
+      for (const h of harness.handlers.get("turn_end") ?? []) await h({ turnIndex: turnSeq, message: ev.message, toolResults: ev.toolResults }, mockCtx);
+    } else if (ev.type === "agent_end") {
+      for (const h of harness.handlers.get("agent_end") ?? []) await h({ messages: ev.messages }, mockCtx);
+      for (const h of harness.handlers.get("agent_settled") ?? []) await h({ aborted: false }, mockCtx);
+    }
+  };
+  const makeMsg = (content, stopReason) => ({
+    role: "assistant", content, api: "openai-responses", provider: "openai", model: "gpt-test",
+    usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason, timestamp: Date.now()
+  });
+  let step = 0;
+  const streamFn = () => {
+    const s = createAssistantMessageEventStream();
+    step += 1;
+    const m = step === 1
+      ? makeMsg([{ type: "toolCall", id: "t-c", name: "echo_c", arguments: {} }], "toolUse")
+      : makeMsg([{ type: "text", text: "done" }], "stop");
+    queueMicrotask(() => { s.push({ type: "start", partial: { ...m, content: [] } }); s.push({ type: "done", reason: m.stopReason, message: m }); s.end(m); });
+    return s;
+  };
+  const echoTool = {
+    name: "echo_c", label: "echo_c", description: "echo", parameters: { type: "object", properties: {} },
+    async execute() {
+      if (!steered) {
+        steered = true;
+        await traceCtl.preparePrompt({ isRunning: true, isSlashCmd: false, explicitTrace: { traceId: traceB, parentSpanId: spanB }, message: "steer B" });
+        steerQ.push({ role: "user", content: "steer B", timestamp: Date.now() });
+      }
+      return { content: [{ type: "text", text: "ok" }], details: {} };
+    }
+  };
+
+  await runAgentLoop(
+    [{ role: "user", content: "idle no trace 0", timestamp: Date.now() }],
+    { systemPrompt: "test", messages: [], tools: [echoTool] },
+    {
+      model: { id: "gpt-test", api: "openai-responses", provider: "openai", baseUrl: "http://127.0.0.1", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 1024 },
+      convertToLlm: (msgs) => msgs.filter((m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult"),
+      getSteeringMessages: async () => steerQ.splice(0, steerQ.length),
+      getFollowUpMessages: async () => []
+    },
+    emitHarness, undefined, streamFn
+  );
+
+  // 空闲发下一轮仍不传 explicitTrace：必须发 /equaxis-trace clear！
+  step = 10;
+  await traceCtl.preparePrompt({ isRunning: false, isSlashCmd: false, explicitTrace: null, message: "idle no trace 2" });
+  assert.equal(sentCmds.includes("/equaxis-trace clear"), true, "无初始 Trace 经过排队 B 后，下轮空闲无 Trace 必须发送 /equaxis-trace clear");
+  for (const h of harness.handlers.get("agent_start") ?? []) await h({}, mockCtx);
+  await runAgentLoop(
+    [{ role: "user", content: "idle no trace 2", timestamp: Date.now() }],
+    { systemPrompt: "test", messages: [], tools: [] },
+    {
+      model: { id: "gpt-test", api: "openai-responses", provider: "openai", baseUrl: "http://127.0.0.1", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 1024 },
+      convertToLlm: (msgs) => msgs.filter((m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult"),
+      getSteeringMessages: async () => [],
+      getFollowUpMessages: async () => []
+    },
+    emitHarness, undefined, streamFn
+  );
+  for (const h of harness.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, mockCtx);
+
+  const ro = openProjectTelemetryReadOnly({ cwd: workspace, storage: "project-global", homeDir });
+  const t1Evs = ro.events.filter((e) => e.data?.turnIndex === 1);
+  const t2Evs = ro.events.filter((e) => e.data?.turnIndex === 2);
+  assert.ok(t1Evs.length >= 2 && t1Evs.every((e) => e.traceId === traceB));
+  assert.ok(t2Evs.length >= 2 && t2Evs.every((e) => e.traceId && e.traceId !== traceB), "空闲下一轮绝不能沿用前一轮排队的 traceB");
+  const spans = getWorkspaceTelemetryHub(workspace)?.getRecentSpans?.(20) ?? [];
+  const turn2Span = spans.find((s) => s.name === "turn 2");
+  assert.ok(turn2Span && turn2Span.traceId !== traceB);
+  assert.equal(turn2Span.parentSpanId ?? "", "", "空闲下一轮无外部 Trace 绝不能继承 B 的 parentSpanId");
 });

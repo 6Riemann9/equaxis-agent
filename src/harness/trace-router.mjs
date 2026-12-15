@@ -120,7 +120,8 @@ export function createTurnTraceRouter({ maxQueueSize = 64 } = {}) {
 
   function consumeForUserText(text) {
     const trimmed = String(text ?? "").trim();
-    const msgHash = trimmed ? computeTraceMsgHash(trimmed) : "";
+    // 空文本（如纯图片输入）与 Coordinator 的 computeTraceMsgHash("") 统一使用 SHA-256 空串摘要，并保留空字符串兜底兼容
+    const msgHash = computeTraceMsgHash(trimmed);
     const allowFallbackEmpty = !trimmed;
     return (
       shiftByTextHash(steeringQueue, msgHash, allowFallbackEmpty) ??

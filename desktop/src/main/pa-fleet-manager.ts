@@ -18,8 +18,10 @@ import type {
 } from "../shared/protocol.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import {
+  buildFleetStateUpdateHelper,
   buildLocalPaStatusHelper,
   collectLocalProjectsHelper,
+  persistPaConfigUpdateHelper,
   readFullPaConfigHelper,
   readPaDesktopSettingsFile,
   writePaDesktopSettingsFile
@@ -63,7 +65,6 @@ import {
   CONNECT_WAIT_TIMEOUT_MS,
   INDEX_SYNC_DEBOUNCE_MS,
   LIFECYCLE_EVENT_DEBOUNCE_MS,
-  MAX_CMD_RESULT_BYTES,
   type OfflineWaiterEntry,
   type PaDesktopSettingsFile,
   type PaFleetManagerOptions,
@@ -76,10 +77,11 @@ import {
   SNAPSHOT_INTERVAL_MS,
   buildClientWsUrl,
   buildEffectivePaEnv,
-  maskToken,
+  closeWsSafely,
   normalizeRelayHttpUrl,
   sanitizeErrorText,
-  scrubValueSecrets
+  scrubValueSecrets,
+  sendNodeWsJsonFrame
 } from "./pa-fleet/shared.js";
 import { type NodeSocketTarget, openClientSocketOp, openNodeSocketOp } from "./pa-fleet/socket-connect.js";
 
@@ -346,18 +348,32 @@ export class PaFleetManager {
 
   async autoStartIfConfigured(): Promise<void> {
     if (this.disposed) return;
+    const myNodeOp = ++this.nodeOpSeq;
+    const myClientOp = ++this.clientOpSeq;
     try {
-      const { rawNode, desktop } = await this.readFullConfig();
-      if (!rawNode?.relayUrl || !rawNode?.token) return;
-      if (desktop.autoConnectNode) {
-        void this.startNodeConnection(rawNode).catch((err) => {
-          this.nodeLastError = sanitizeErrorText(err, rawNode.token);
-        });
+      const { configMod, rawNode } = await this.readFullConfig();
+      if (this.disposed) return;
+      // await 期间用户若已主动 disconnect/updateConfig，以最新配置与操作序号为准
+      const latestNode = configMod.readPaNodeConfig(this.buildEffectiveEnv()) ?? rawNode;
+      const latestDesktop = this.readPaDesktopSettings(configMod);
+      if (!latestNode?.relayUrl || !latestNode?.token) return;
+      if (myNodeOp === this.nodeOpSeq && latestDesktop.autoConnectNode) {
+        const nodeEpoch = ++this.nodeConnectEpoch;
+        this.launchBgConnect(
+          "node",
+          nodeEpoch,
+          () => this.startNodeConnection(latestNode, nodeEpoch),
+          latestNode.token
+        );
       }
-      if (desktop.autoConnectClient) {
-        void this.startClientConnection(rawNode.relayUrl, rawNode.token).catch((err) => {
-          this.clientLastError = sanitizeErrorText(err, rawNode.token);
-        });
+      if (myClientOp === this.clientOpSeq && latestDesktop.autoConnectClient) {
+        const clientEpoch = ++this.clientConnectEpoch;
+        this.launchBgConnect(
+          "client",
+          clientEpoch,
+          () => this.startClientConnection(latestNode.relayUrl, latestNode.token, clientEpoch),
+          latestNode.token
+        );
       }
     } catch (err) {
       console.warn("[pa-fleet] autoStart skipped:", sanitizeErrorText(err, this.activeToken));
@@ -370,65 +386,18 @@ export class PaFleetManager {
     const myClientOp = ++this.clientOpSeq;
     const env = this.buildEffectiveEnv();
     const configMod = await this.loadConfigModule();
-    if (this.disposed || seq !== this.configUpdateSeq) {
-      return await this.getState();
-    }
-    const rawNode = configMod.readPaNodeConfig(env);
-
-    const nextRelay =
-      params.relayUrl !== undefined
-        ? normalizeRelayHttpUrl(String(params.relayUrl))
-        : (rawNode?.relayUrl ?? "");
-    const nextToken =
-      params.token !== undefined && String(params.token).trim() !== ""
-        ? String(params.token).trim()
-        : (rawNode?.token ?? "");
-    const nextNodeId =
-      params.nodeId !== undefined && String(params.nodeId).trim() !== ""
-        ? String(params.nodeId).trim()
-        : (rawNode?.nodeId ?? "");
-    const nextNodeName =
-      params.nodeName !== undefined && String(params.nodeName).trim() !== ""
-        ? String(params.nodeName).trim()
-        : (rawNode?.nodeName || os.hostname() || "Equaxis Node");
-    const nextProjects =
-      Array.isArray(params.projects) && params.projects.length > 0
-        ? params.projects
-        : await this.collectLocalProjects(configMod, rawNode?.projects ?? []);
-    if (this.disposed || seq !== this.configUpdateSeq) {
-      return await this.getState();
-    }
-
-    const nextDeviceId =
-      params.deviceId !== undefined && String(params.deviceId).trim() !== ""
-        ? String(params.deviceId).trim()
-        : (rawNode?.deviceId ?? "");
-    const saved = configMod.writePaNodeConfig(
-      {
-        nodeId: nextNodeId,
-        nodeName: nextNodeName,
-        relayUrl: nextRelay,
-        token: nextToken,
-        ...(nextDeviceId ? { deviceId: nextDeviceId } : {}),
-        ...(rawNode?.approvalSecret ? { approvalSecret: rawNode.approvalSecret } : {}),
-        projects: nextProjects
-      },
-      env
-    );
-
-    const desktopPatch: Partial<
-      Pick<PaDesktopSettingsFile, "autoConnectNode" | "autoConnectClient" | "rtcDirectEnabled">
-    > = {};
-    if (params.autoConnectNode !== undefined && myNodeOp === this.nodeOpSeq) {
-      desktopPatch.autoConnectNode = Boolean(params.autoConnectNode);
-    }
-    if (params.autoConnectClient !== undefined && myClientOp === this.clientOpSeq) {
-      desktopPatch.autoConnectClient = Boolean(params.autoConnectClient);
-    }
-    if (params.rtcDirectEnabled !== undefined) {
-      desktopPatch.rtcDirectEnabled = Boolean(params.rtcDirectEnabled);
-    }
-    const desktop = this.writePaDesktopSettings(configMod, desktopPatch);
+    if (this.disposed || seq !== this.configUpdateSeq) return await this.getState();
+    const persisted = await persistPaConfigUpdateHelper({
+      host: this.host,
+      configMod,
+      env,
+      input: params,
+      allowNodeAutoPatch: myNodeOp === this.nodeOpSeq,
+      allowClientAutoPatch: myClientOp === this.clientOpSeq,
+      shouldAbort: () => this.disposed || seq !== this.configUpdateSeq
+    });
+    if (persisted.aborted || !persisted.saved || !persisted.desktop) return await this.getState();
+    const { saved, desktop } = persisted;
 
     this.cachedProjectsCount = saved.config.projects.length;
     this.activeNodeId = saved.config.nodeId;
@@ -443,47 +412,31 @@ export class PaFleetManager {
     }
 
     if (params.reconnect !== false) {
-      if (saved.config.relayUrl && saved.config.token) {
-        if (myNodeOp === this.nodeOpSeq) {
-          if (desktop.autoConnectNode) {
-            const nodeEpoch = ++this.nodeConnectEpoch;
-            this.launchBgConnect(
-              "node",
-              nodeEpoch,
-              () => this.startNodeConnection(saved.config, nodeEpoch),
-              saved.config.token
-            );
-          } else {
-            await this.disconnectNode({ disableAutoConnect: false });
-            if (this.disposed || seq !== this.configUpdateSeq) return await this.getState();
-          }
-        }
-        if (myClientOp === this.clientOpSeq) {
-          if (desktop.autoConnectClient) {
-            const clientEpoch = ++this.clientConnectEpoch;
-            this.launchBgConnect(
-              "client",
-              clientEpoch,
-              () => this.startClientConnection(saved.config.relayUrl, saved.config.token, clientEpoch),
-              saved.config.token
-            );
-          } else {
-            await this.disconnectFleet({ disableAutoConnect: false });
-            if (this.disposed || seq !== this.configUpdateSeq) return await this.getState();
-          }
-        }
-      } else {
-        if (myNodeOp === this.nodeOpSeq) {
+      const hasCreds = Boolean(saved.config.relayUrl && saved.config.token);
+      if (myNodeOp === this.nodeOpSeq) {
+        if (hasCreds && desktop.autoConnectNode) {
+          const nodeEpoch = ++this.nodeConnectEpoch;
+          this.launchBgConnect("node", nodeEpoch, () => this.startNodeConnection(saved.config, nodeEpoch), saved.config.token);
+        } else {
           await this.disconnectNode({ disableAutoConnect: false });
           if (this.disposed || seq !== this.configUpdateSeq) return await this.getState();
         }
-        if (myClientOp === this.clientOpSeq) {
+      }
+      if (myClientOp === this.clientOpSeq) {
+        if (hasCreds && desktop.autoConnectClient) {
+          const clientEpoch = ++this.clientConnectEpoch;
+          this.launchBgConnect(
+            "client",
+            clientEpoch,
+            () => this.startClientConnection(saved.config.relayUrl, saved.config.token, clientEpoch),
+            saved.config.token
+          );
+        } else {
           await this.disconnectFleet({ disableAutoConnect: false });
           if (this.disposed || seq !== this.configUpdateSeq) return await this.getState();
         }
       }
     }
-
     return await this.emitStateChanged();
   }
 
@@ -560,8 +513,9 @@ export class PaFleetManager {
     });
     if (this.disposed || myOp !== this.nodeOpSeq) return await this.getState();
     this.writePaDesktopSettings(configMod, { autoConnectNode: true });
-    await this.startNodeConnection(saved.config);
-    return await this.emitStateChanged();
+    const nodeEpoch = ++this.nodeConnectEpoch;
+    await this.startNodeConnection(saved.config, nodeEpoch);
+    return myOp === this.nodeOpSeq ? await this.emitStateChanged() : await this.getState();
   }
 
   private pickUrl(raw: unknown, fallback = ""): string {
@@ -592,7 +546,7 @@ export class PaFleetManager {
   }
 
   async disconnectNode(params?: { disableAutoConnect?: boolean }): Promise<PaStateSnapshot> {
-    this.nodeOpSeq += 1;
+    const myOp = ++this.nodeOpSeq;
     this.nodeConnectEpoch += 1;
     this.nodeStopped = true;
     this.nodeConnecting = false;
@@ -609,16 +563,12 @@ export class PaFleetManager {
     this.coalescer = null;
     const ws = this.nodeWs;
     this.nodeWs = null;
-    if (ws) {
-      try {
-        ws.close(1000, "Node disconnected");
-      } catch {
-        // catch-ok: ignore ws.close error during intentional disconnect
-      }
-    }
+    closeWsSafely(ws, "Node disconnected");
     if (params?.disableAutoConnect !== false) {
       const configMod = await this.loadConfigModule();
-      this.writePaDesktopSettings(configMod, { autoConnectNode: false });
+      if (!this.disposed && myOp === this.nodeOpSeq) {
+        this.writePaDesktopSettings(configMod, { autoConnectNode: false });
+      }
     }
     this.desktopPrewarm.clear();
     this.rtcBridge.closeAll("node_disconnected", (p) => this.emitEvent(p));
@@ -642,12 +592,13 @@ export class PaFleetManager {
     }
     if (this.disposed || myOp !== this.clientOpSeq) return await this.getState();
     this.writePaDesktopSettings(configMod, { autoConnectClient: true });
-    await this.startClientConnection(relayUrl, token);
-    return await this.emitStateChanged();
+    const clientEpoch = ++this.clientConnectEpoch;
+    await this.startClientConnection(relayUrl, token, clientEpoch);
+    return myOp === this.clientOpSeq ? await this.emitStateChanged() : await this.getState();
   }
 
   async disconnectFleet(params?: { disableAutoConnect?: boolean }): Promise<PaStateSnapshot> {
-    this.clientOpSeq += 1;
+    const myOp = ++this.clientOpSeq;
     this.clientConnectEpoch += 1;
     this.clientStopped = true;
     this.clientConnecting = false;
@@ -659,13 +610,7 @@ export class PaFleetManager {
     this.clearClientTimers();
     const ws = this.clientWs;
     this.clientWs = null;
-    if (ws) {
-      try {
-        ws.close(1000, "Fleet client disconnected");
-      } catch {
-        // catch-ok: ignore ws.close error during intentional disconnect
-      }
-    }
+    closeWsSafely(ws, "Fleet client disconnected");
     this.rejectAllPendingCommands(new Error("PA Fleet client disconnected"));
     this.fleetState = {
       ...this.fleetState,
@@ -674,7 +619,9 @@ export class PaFleetManager {
     };
     if (params?.disableAutoConnect !== false) {
       const configMod = await this.loadConfigModule();
-      this.writePaDesktopSettings(configMod, { autoConnectClient: false });
+      if (!this.disposed && myOp === this.clientOpSeq) {
+        this.writePaDesktopSettings(configMod, { autoConnectClient: false });
+      }
     }
     return await this.emitStateChanged({ allowStaleProjects: true });
   }
@@ -717,32 +664,7 @@ export class PaFleetManager {
     ) {
       return false;
     }
-    try {
-      const json = JSON.stringify(frame);
-      if (
-        frame.type === "cmd_result" &&
-        Buffer.byteLength(json, "utf8") > MAX_CMD_RESULT_BYTES
-      ) {
-        const oversized = JSON.stringify({
-          type: "cmd_result",
-          nodeId: frame.nodeId,
-          cmdId: frame.cmdId,
-          action: frame.action,
-          ...(frame.requestClientId !== undefined
-            ? { requestClientId: frame.requestClientId }
-            : {}),
-          ok: false,
-          error: "Command result exceeded 512 KiB transport limit"
-        });
-        ws.send(oversized);
-        return true;
-      }
-      ws.send(json);
-      return true;
-    } catch {
-      // catch-ok: WebSocket send errors are handled by reconnect on close
-      return false;
-    }
+    return sendNodeWsJsonFrame(ws, frame);
   }
 
   private sendNodeFrame(frame: Record<string, unknown>, target?: NodeSocketTarget): boolean {
@@ -785,15 +707,9 @@ export class PaFleetManager {
     this.rtcBridge.closeAll("reconnecting", (p) => this.emitEvent(p));
     this.activeNodeTarget = null;
     this.lastCommittedSnapshotSeq = 0;
-    if (this.nodeWs) {
-      const old = this.nodeWs;
-      this.nodeWs = null;
-      try {
-        old.close(1000, "Reconnecting");
-      } catch {
-        // catch-ok: closing stale node socket before reconnect
-      }
-    }
+    const old = this.nodeWs;
+    this.nodeWs = null;
+    closeWsSafely(old, "Reconnecting");
 
     this.nodeStopped = false;
     this.nodeConnected = false;
@@ -936,7 +852,7 @@ export class PaFleetManager {
   private scheduleNodeReconnect(
     config: PaRawNodeConfig,
     configMod: PaRelayConfigModule,
-    protocolMod: PaRelayProtocolModule,
+    _protocolMod: PaRelayProtocolModule,
     epoch: number
   ): void {
     if (this.disposed || this.nodeStopped || this.nodeReconnectTimer || epoch !== this.nodeConnectEpoch) {
@@ -949,14 +865,11 @@ export class PaFleetManager {
       if (this.disposed || this.nodeStopped || epoch !== this.nodeConnectEpoch) return;
       const latest = configMod.readPaNodeConfig(this.buildEffectiveEnv()) ?? config;
       if (!latest.relayUrl || !latest.token) return;
-      const wsUrl = configMod.buildNodeWsUrl(
-        latest.relayUrl,
-        latest.nodeId,
-        latest.token,
-        latest.deviceId || latest.nodeId
-      );
-      void this.openNodeSocket(wsUrl, latest, configMod, protocolMod, epoch).catch((err) => {
-        if (epoch !== this.nodeConnectEpoch || this.nodeStopped || this.disposed) return;
+      // 自动重连必须递增世代、清场旧 Relay RTC 会话并重建绑定新世代的 coalescer
+      const nextEpoch = ++this.nodeConnectEpoch;
+      this.rtcBridge.closeAll("reconnecting", (p) => this.emitEvent(p));
+      void this.startNodeConnection(latest, nextEpoch).catch((err) => {
+        if (nextEpoch !== this.nodeConnectEpoch || this.nodeStopped || this.disposed) return;
         this.nodeLastError = sanitizeErrorText(err, latest.token);
         void this.emitStateChanged();
       });
@@ -979,15 +892,9 @@ export class PaFleetManager {
       this.clientReconnectTimer = null;
     }
     this.clearClientTimers();
-    if (this.clientWs) {
-      const old = this.clientWs;
-      this.clientWs = null;
-      try {
-        old.close(1000, "Reconnecting");
-      } catch {
-        // catch-ok: closing stale fleet client socket before reconnect
-      }
-    }
+    const old = this.clientWs;
+    this.clientWs = null;
+    closeWsSafely(old, "Reconnecting");
 
     this.clientStopped = false;
     this.clientConnected = false;
@@ -1013,92 +920,45 @@ export class PaFleetManager {
         isStopped: () => this.clientStopped,
         getEpoch: () => this.clientConnectEpoch,
         getWs: () => this.clientWs,
-        setWs: (ws) => {
-          this.clientWs = ws;
-        },
+        setWs: (ws) => { this.clientWs = ws; },
         createWebSocket: (url) => this.createWebSocket(url),
-        setConnectingFailure: (msg) => {
-          this.clientConnecting = false;
-          this.clientLastError = msg;
-        },
+        setConnectingFailure: (msg) => { this.clientConnecting = false; this.clientLastError = msg; },
         scheduleReconnect: () => this.scheduleClientReconnect(relayUrl, token, protocolMod, epoch),
         onOpen: (activeRelayUrl) => {
           this.clientConnected = true;
           this.clientConnecting = false;
           this.clientLastError = null;
           this.clientRetryDelayMs = 500;
-          this.fleetState = {
-            ...this.fleetState,
-            connected: true,
-            connecting: false,
-            relayUrl: activeRelayUrl,
-            lastError: null
-          };
+          this.fleetState = { ...this.fleetState, connected: true, connecting: false, relayUrl: activeRelayUrl, lastError: null };
           void this.emitStateChanged();
         },
         sendClientFrame: (frame) => this.sendClientFrame(frame),
-        setPingTimer: (pingTimer) => {
-          this.clientPingTimer = pingTimer;
-        },
+        setPingTimer: (pingTimer) => { this.clientPingTimer = pingTimer; },
         onFleetStateFrame: ({ nodes, offlineQueue, relayCapabilities, pendingPairs, devices }) => {
-          const nextCaps = relayCapabilities ?? this.fleetState.relayCapabilities;
-          this.fleetState = {
-            connected: this.clientConnected,
-            connecting: this.clientConnecting,
-            relayUrl: this.activeRelayUrl,
-            lastError: null,
-            ...(nextCaps ? { relayCapabilities: nextCaps } : {}),
-            pendingPairs,
-            devices,
-            nodes,
-            offlineQueue,
-            updatedAt: new Date().toISOString()
-          };
-          this.resolveMatchingOfflineWaiters(offlineQueue);
-          this.emitEvent({
-            type: "fleet_state",
-            fleet: this.getFleetStateSnapshot(),
-            localStatus: this.buildLocalStatus({
-              configured: Boolean(this.activeRelayUrl && this.activeToken),
-              nodeId: this.activeNodeId,
-              nodeName: this.activeNodeName,
-              relayUrl: this.activeRelayUrl,
-              hasToken: Boolean(this.activeToken),
-              tokenMask: maskToken(this.activeToken),
-              ...(this.activeDeviceId ? { deviceId: this.activeDeviceId } : {}),
-              projects: [],
-              autoConnectNode: true,
-              autoConnectClient: true
-            })
+          const updated = buildFleetStateUpdateHelper({
+            connected: this.clientConnected, connecting: this.clientConnecting, relayUrl: this.activeRelayUrl,
+            prevCaps: this.fleetState.relayCapabilities, relayCapabilities, nodes, offlineQueue, pendingPairs, devices,
+            activeNodeId: this.activeNodeId, activeNodeName: this.activeNodeName, activeToken: this.activeToken, activeDeviceId: this.activeDeviceId,
+            nodeConnected: this.nodeConnected, nodeConnecting: this.nodeConnecting, nodeLastError: this.nodeLastError, clientLastError: this.clientLastError,
+            cachedProjectsCount: this.cachedProjectsCount, lastSnapshotAt: this.lastSnapshotAt
           });
+          this.fleetState = updated.fleetState;
+          this.resolveMatchingOfflineWaiters(offlineQueue);
+          this.emitEvent({ type: "fleet_state", fleet: this.getFleetStateSnapshot(), localStatus: updated.localStatus });
         },
         emitEvent: (payload) => this.emitEvent(payload),
         onCmdResult: (frame) => this.handleClientCmdResult(frame),
-        setLastError: (msg) => {
-          this.clientLastError = msg;
-        },
-        setConnecting: (connecting) => {
-          this.clientConnecting = connecting;
-        },
+        setLastError: (msg) => { this.clientLastError = msg; },
+        setConnecting: (connecting) => { this.clientConnecting = connecting; },
         onClose: ({ code, settled, closeError }) => {
           this.clientConnected = false;
           this.clientConnecting = false;
           this.clearClientTimers();
           this.rejectAllPendingCommands(new Error("PA Fleet client disconnected"));
-          this.fleetState = {
-            ...this.fleetState,
-            connected: false,
-            connecting: false
-          };
-          if (!settled) {
-            this.clientLastError = closeError;
-          }
-          if (code === 1008) {
-            this.clientStopped = true;
-          }
-          if (!this.clientStopped && !this.disposed) {
-            this.scheduleClientReconnect(relayUrl, token, protocolMod, epoch);
-          }
+          this.fleetState = { ...this.fleetState, connected: false, connecting: false };
+          if (!settled) this.clientLastError = closeError;
+          if (code === 1008) this.clientStopped = true;
+          if (!this.clientStopped && !this.disposed) this.scheduleClientReconnect(relayUrl, token, protocolMod, epoch);
           void this.emitStateChanged();
         }
       },
@@ -1109,7 +969,7 @@ export class PaFleetManager {
   private scheduleClientReconnect(
     relayUrl: string,
     token: string,
-    protocolMod: PaRelayProtocolModule,
+    _protocolMod: PaRelayProtocolModule,
     epoch: number
   ): void {
     if (this.disposed || this.clientStopped || this.clientReconnectTimer || epoch !== this.clientConnectEpoch) {
@@ -1120,12 +980,23 @@ export class PaFleetManager {
     this.clientReconnectTimer = setTimeout(() => {
       this.clientReconnectTimer = null;
       if (this.disposed || this.clientStopped || epoch !== this.clientConnectEpoch) return;
-      const wsUrl = buildClientWsUrl(relayUrl, token);
-      void this.openClientSocket(wsUrl, relayUrl, token, protocolMod, epoch).catch((err) => {
-        if (epoch !== this.clientConnectEpoch || this.clientStopped || this.disposed) return;
-        this.clientLastError = sanitizeErrorText(err, token);
-        void this.emitStateChanged();
-      });
+      const nextEpoch = ++this.clientConnectEpoch;
+      let activeLatestToken = token;
+      void this.loadConfigModule()
+        .then((configMod) => {
+          if (this.disposed || this.clientStopped || nextEpoch !== this.clientConnectEpoch) return;
+          const latest = configMod.readPaNodeConfig(this.buildEffectiveEnv());
+          const nextRelay = latest?.relayUrl?.trim() ? latest.relayUrl : relayUrl;
+          const nextToken = latest?.token?.trim() ? latest.token : token;
+          activeLatestToken = nextToken;
+          if (!nextRelay || !nextToken) return;
+          return this.startClientConnection(nextRelay, nextToken, nextEpoch);
+        })
+        .catch((err) => {
+          if (nextEpoch !== this.clientConnectEpoch || this.clientStopped || this.disposed) return;
+          this.clientLastError = sanitizeErrorText(err, [token, activeLatestToken]);
+          void this.emitStateChanged();
+        });
     }, delay);
     this.clientReconnectTimer.unref?.();
   }
@@ -1171,15 +1042,14 @@ export class PaFleetManager {
   remoteGetDiffFile(params: Parameters<typeof remoteGetDiffFileOp>[1]) { return remoteGetDiffFileOp(this.sendRemoteCommandBound, params); }
   remoteListFiles(params: Parameters<typeof remoteListFilesOp>[1]) { return remoteListFilesOp(this.sendRemoteCommandBound, params); }
   remoteReadFile(params: Parameters<typeof remoteReadFileOp>[1]) { return remoteReadFileOp(this.sendRemoteCommandBound, params); }
-
-  async remoteOfflineAction(params: {
-    id: string;
-    action: "flush" | "drop";
-  }): Promise<{ ok: boolean; fleet: PaFleetState }> {
+  remoteDispatchStatus(params: { nodeId: string; cmdId: string }): Promise<PaDispatchStatusResult> { return remoteDispatchStatusOp(this.sendRemoteCommandBound, params); }
+  remoteResumeSession(params: { nodeId: string; sessionId: string; streamId?: string; lastSeq?: number }): Promise<PaResumeSessionResult> {
+    return remoteResumeSessionOp(this.sendRemoteCommandBound, params);
+  }
+  async remoteOfflineAction(params: { id: string; action: "flush" | "drop" }): Promise<{ ok: boolean; fleet: PaFleetState }> {
     return remoteOfflineActionOp(
       {
-        isConnected: () =>
-          Boolean(this.clientConnected && this.clientWs && this.clientWs.readyState === WebSocket.OPEN),
+        isConnected: () => Boolean(this.clientConnected && this.clientWs && this.clientWs.readyState === WebSocket.OPEN),
         getOfflineQueue: () => this.fleetState.offlineQueue,
         offlineWaiters: this.offlineWaiters,
         sendClientFrame: (frame) => this.sendClientFrame(frame),
@@ -1187,19 +1057,6 @@ export class PaFleetManager {
       },
       params
     );
-  }
-
-  async remoteDispatchStatus(params: { nodeId: string; cmdId: string }): Promise<PaDispatchStatusResult> {
-    return remoteDispatchStatusOp(this.sendRemoteCommandBound, params);
-  }
-
-  async remoteResumeSession(params: {
-    nodeId: string;
-    sessionId: string;
-    streamId?: string;
-    lastSeq?: number;
-  }): Promise<PaResumeSessionResult> {
-    return remoteResumeSessionOp(this.sendRemoteCommandBound, params);
   }
 
   private async resolveRelayCreds(relayOverride?: string) {
@@ -1211,14 +1068,11 @@ export class PaFleetManager {
     return await createPairingTicketOp(await this.resolveRelayCreds(params?.relayUrl), params);
   }
 
-  async pairClaim(params: {
-    pairCode: string;
-    relayUrl?: string;
-    deviceName?: string;
-    waitForApproval?: boolean;
-    timeoutMs?: number;
-  }) {
+  async pairClaim(params: { pairCode: string; relayUrl?: string; deviceName?: string; waitForApproval?: boolean; timeoutMs?: number }) {
+    const myNodeOp = ++this.nodeOpSeq;
+    const myClientOp = ++this.clientOpSeq;
     const { configMod, rawNode } = await this.readFullConfig();
+    if (this.disposed) throw new Error("PA Fleet manager disposed");
     return executeNodePairClaim({
       configMod,
       rawNode,
@@ -1227,14 +1081,24 @@ export class PaFleetManager {
       ...params,
       controllers: this.pairClaimControllers,
       onApproved: async (saved) => {
-        this.writePaDesktopSettings(configMod, { autoConnectNode: true, autoConnectClient: true });
-        await this.startNodeConnection(saved).catch((err) => {
-          this.nodeLastError = sanitizeErrorText(err, [saved.token, saved.approvalSecret ?? ""]);
-        });
-        await this.startClientConnection(saved.relayUrl, saved.token).catch((err) => {
-          this.clientLastError = sanitizeErrorText(err, saved.token);
-        });
-        await this.emitStateChanged();
+        if (this.disposed) return;
+        const patch: Partial<Pick<PaDesktopSettingsFile, "autoConnectNode" | "autoConnectClient">> = {};
+        if (myNodeOp === this.nodeOpSeq) patch.autoConnectNode = true;
+        if (myClientOp === this.clientOpSeq) patch.autoConnectClient = true;
+        if (Object.keys(patch).length > 0) this.writePaDesktopSettings(configMod, patch);
+        if (myNodeOp === this.nodeOpSeq) {
+          const nodeEpoch = ++this.nodeConnectEpoch;
+          await this.startNodeConnection(saved, nodeEpoch).catch((err) => {
+            if (nodeEpoch === this.nodeConnectEpoch && !this.nodeStopped) this.nodeLastError = sanitizeErrorText(err, [saved.token, saved.approvalSecret ?? ""]);
+          });
+        }
+        if (!this.disposed && myClientOp === this.clientOpSeq) {
+          const clientEpoch = ++this.clientConnectEpoch;
+          await this.startClientConnection(saved.relayUrl, saved.token, clientEpoch).catch((err) => {
+            if (clientEpoch === this.clientConnectEpoch && !this.clientStopped) this.clientLastError = sanitizeErrorText(err, saved.token);
+          });
+        }
+        if (!this.disposed) await this.emitStateChanged();
       },
       onBackgroundError: (errorMsg) => {
         this.nodeLastError = errorMsg;
@@ -1266,33 +1130,14 @@ export class PaFleetManager {
     return res;
   }
 
-  async rtcSendSignal(params: {
-    connGen: string;
-    targetDeviceId: string;
-    targetNodeId?: string;
-    signalType: "offer" | "answer" | "candidate" | "bye";
-    payload: unknown;
-    expiresAt?: number;
-  }): Promise<{ ok: boolean }> {
-    return this.rtcBridge.sendSignal(
-      params,
-      (frame) => this.sendNodeFrame(frame, this.activeNodeTarget ?? undefined),
-      (p) => this.emitEvent(p)
-    );
+  async rtcSendSignal(params: { connGen: string; targetDeviceId: string; targetNodeId?: string; signalType: "offer" | "answer" | "candidate" | "bye"; payload: unknown; expiresAt?: number }): Promise<{ ok: boolean }> {
+    return this.rtcBridge.sendSignal(params, (frame) => this.sendNodeFrame(frame, this.activeNodeTarget ?? undefined), (p) => this.emitEvent(p));
   }
 
-  async rtcInboundFrame(params: {
-    connGen: string;
-    peerDeviceId: string;
-    frame: Record<string, unknown>;
-  }): Promise<{ ok: boolean; error?: string }> {
-    if (!this.activeRtcDirectEnabled) {
-      return { ok: false, error: "WebRTC direct channel is disabled" };
-    }
+  async rtcInboundFrame(params: { connGen: string; peerDeviceId: string; frame: Record<string, unknown> }): Promise<{ ok: boolean; error?: string }> {
+    if (!this.activeRtcDirectEnabled) return { ok: false, error: "WebRTC direct channel is disabled" };
     const bound = this.captureBoundNodeSocket();
-    if (!bound) {
-      return { ok: false, error: "Node uplink is offline" };
-    }
+    if (!bound) return { ok: false, error: "Node uplink is offline" };
     return await this.rtcBridge.handleInboundDataFrame(
       params,
       (sendFrame) => ({ ...this.createDownlinkContext(bound), sendNodeFrame: sendFrame }),
@@ -1421,11 +1266,13 @@ export class PaFleetManager {
         if (!this.isBoundNodeAlive(bound)) return;
         this.emitEvent(payload);
       },
-      pushSnapshotNow: (force) =>
-        this.pushSnapshotNow(
-          force,
-          this.activeNodeTarget?.ws === bound.ws ? this.activeNodeTarget : undefined
-        )
+      pushSnapshotNow: (force) => {
+        const target = this.activeNodeTarget;
+        if (!this.isBoundNodeAlive(bound) || !target || target.ws !== bound.ws || target.epoch !== bound.epoch) {
+          return Promise.resolve();
+        }
+        return this.pushSnapshotNow(force, target);
+      }
     };
   }
 

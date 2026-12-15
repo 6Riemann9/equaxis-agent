@@ -59,9 +59,13 @@ import {
   normalizeDirCompareKey,
   extractEventProjectCwd,
   resolveCaseOwnerCwd,
+  readSnapshotProjectCwdSafe,
+  detectSharedTelemetryDirectory,
+  filterOwnedRegressionCases,
   sanitizeRegressionCaseRecord,
   buildSpansFromTraceRun
 } from "./shared.js";
+import { traceKeyOf } from "../../shared/observability-id.js";
 import { aggregateTracesFromEvents, computeTraceDiff, findTraceRunById } from "./trace-aggregation.js";
 import { getTraceTranscript } from "./transcript.js";
 import { buildTranscriptFromLlmPayloads, getTraceLlmPayloads } from "./llm-payloads.js";
@@ -193,67 +197,116 @@ export async function listObservabilityTraces(
   };
   const targetCwdNorm = normalizeCompareCwd(resolvedCwd);
 
+  const registeredCwdNorms = new Set<string>(registeredByCwdNorm.keys());
+
   for (const src of sources) {
     if (src.telemetrySnap.exists) anyExists = true;
     totalSizeBytes += src.telemetrySnap.sizeBytes;
     const regFile = path.join(src.telemetrySnap.dir, REGRESSIONS_FILE_NAME);
     const rawRegList = readRegressionsFileSafe(regFile);
     const linkedCwds = dirToCwds.get(src.dirKey) ?? [src];
-    const hasForeignMarker =
-      linkedCwds.length > 1 ||
-      src.telemetrySnap.events.some((ev) => {
-        const c = extractEventProjectCwd(ev);
-        return Boolean(c && normalizeCompareCwd(c) !== src.cwdNorm);
-      }) ||
-      rawRegList.some((reg) => {
-        const ow = resolveCaseOwnerCwd(reg, src.telemetrySnap.dir);
-        return Boolean(ow && normalizeCompareCwd(ow) !== src.cwdNorm);
-      });
+
+    // 当调用方传了较小的尾读 limit 或禁止归档时，额外仅在内部扫描一次全量事件以还原完整 sessionCwdMap 与多项目检测（绝不扩大返回窗口）
+    const fullHistoryEvents =
+      src.telemetrySnap.exists && (requestedLimit < MAX_EVENTS_SAFETY_CAP || !includeArchives)
+        ? obsMod.openProjectTelemetryReadOnly({
+            cwd: src.cwd,
+            storage: src.obsCfg.storage,
+            rootDir: src.obsCfg.rootDir,
+            env,
+            limit: MAX_EVENTS_SAFETY_CAP,
+            includeArchives: true
+          }).events
+        : src.telemetrySnap.events;
+
+    const isSharedDir = detectSharedTelemetryDirectory({
+      cwd: src.cwd,
+      telemetryDir: src.telemetrySnap.dir,
+      obsCfg: src.obsCfg,
+      linkedCount: linkedCwds.length,
+      events: fullHistoryEvents,
+      regressions: rawRegList,
+      obsMod
+    });
 
     const sessionCwdMap = new Map<string, string>();
-    for (const ev of src.telemetrySnap.events) {
+    for (const ev of fullHistoryEvents) {
       const sid = typeof ev.sessionId === "string" ? ev.sessionId.trim() : "";
       const c = extractEventProjectCwd(ev);
       if (sid && c && !sessionCwdMap.has(sid)) sessionCwdMap.set(sid, c);
     }
 
+    const resolveEventOwnerNorm = (ev: RawTelemetryEvent): string | undefined => {
+      const explicitCwd = extractEventProjectCwd(ev);
+      const sid = typeof ev.sessionId === "string" ? ev.sessionId.trim() : "";
+      const evOwner = explicitCwd ?? (sid ? sessionCwdMap.get(sid) : undefined);
+      return evOwner ? normalizeCompareCwd(evOwner) : undefined;
+    };
+
     const scopedEvents = params.allProjects
-      ? src.telemetrySnap.events
+      ? src.telemetrySnap.events.filter((ev) => {
+          const ownerNorm = resolveEventOwnerNorm(ev);
+          if (ownerNorm) return registeredCwdNorms.has(ownerNorm);
+          // 共享目录严禁把未知来源事件混入跨项目汇总；非共享私有目录归属 src.cwdNorm
+          return !isSharedDir && registeredCwdNorms.has(src.cwdNorm);
+        })
       : src.telemetrySnap.events.filter((ev) => {
-          const explicitCwd = extractEventProjectCwd(ev);
-          const sid = typeof ev.sessionId === "string" ? ev.sessionId.trim() : "";
-          const evOwner = explicitCwd ?? (sid ? sessionCwdMap.get(sid) : undefined);
-          return !evOwner || normalizeCompareCwd(evOwner) === targetCwdNorm;
+          const ownerNorm = resolveEventOwnerNorm(ev);
+          if (isSharedDir) return ownerNorm === targetCwdNorm;
+          return !ownerNorm || ownerNorm === targetCwdNorm;
         });
-    if (!params.allProjects && scopedEvents.length !== src.telemetrySnap.events.length) {
+    if (scopedEvents.length !== src.telemetrySnap.events.length) {
       primaryFiltered = true;
     }
     allEvents.push(...scopedEvents);
 
-    const projectTraces = aggregateTracesFromEvents(scopedEvents).map((tr) => {
-      if (tr.projectCwd) {
-        const matchedProj = registeredByCwdNorm.get(normalizeCompareCwd(tr.projectCwd));
-        return {
-          ...tr,
-          projectName: matchedProj?.name || path.basename(tr.projectCwd) || tr.projectCwd
-        };
+    const projectTraces = aggregateTracesFromEvents(scopedEvents).flatMap((tr) => {
+      const resolvedProjectCwd = tr.projectCwd || (tr.sessionId ? sessionCwdMap.get(tr.sessionId) : undefined);
+      if (resolvedProjectCwd) {
+        const trOwnerNorm = normalizeCompareCwd(resolvedProjectCwd);
+        if (!params.allProjects && trOwnerNorm !== targetCwdNorm) return [];
+        if (params.allProjects && !registeredCwdNorms.has(trOwnerNorm)) return [];
+        const matchedProj = registeredByCwdNorm.get(trOwnerNorm);
+        return [
+          {
+            ...tr,
+            projectCwd: resolvedProjectCwd,
+            projectName: matchedProj?.name || path.basename(resolvedProjectCwd) || resolvedProjectCwd
+          }
+        ];
       }
-      if (!hasForeignMarker) {
-        return { ...tr, projectCwd: src.cwd, projectName: src.name };
+      if (!isSharedDir) {
+        return [{ ...tr, projectCwd: src.cwd, projectName: src.name }];
       }
-      return tr;
+      return [];
     });
     allTraces.push(...projectTraces);
 
     for (const reg of rawRegList) {
       const ownerCwd = resolveCaseOwnerCwd(reg, src.telemetrySnap.dir);
-      if (!params.allProjects && ownerCwd && normalizeCompareCwd(ownerCwd) !== targetCwdNorm) {
-        continue;
+      const ownerNorm = ownerCwd ? normalizeCompareCwd(ownerCwd) : undefined;
+      if (params.allProjects) {
+        if (ownerNorm && !registeredCwdNorms.has(ownerNorm)) continue;
+        if (!ownerNorm && isSharedDir) continue;
+      } else {
+        if (isSharedDir && ownerNorm !== targetCwdNorm) continue;
+        if (!isSharedDir && ownerNorm && ownerNorm !== targetCwdNorm) continue;
       }
       if (seenRegIds.has(reg.id)) continue;
       seenRegIds.add(reg.id);
       const sanitized = sanitizeRegressionCaseRecord(reg, redactIndexText);
       regressions.push(ownerCwd && !sanitized.projectCwd ? { ...sanitized, projectCwd: ownerCwd } : sanitized);
+    }
+  }
+
+  // 跨源合并后在截断 MAX_TRACES_RETURNED 前标记多轮歧义，防止 500 截断导致裸 traceId 误命中
+  const countsByTraceId = new Map<string, number>();
+  for (const tr of allTraces) {
+    countsByTraceId.set(tr.traceId, (countsByTraceId.get(tr.traceId) ?? 0) + 1);
+  }
+  for (const tr of allTraces) {
+    if ((countsByTraceId.get(tr.traceId) ?? 0) > 1) {
+      tr.hasSiblingRuns = true;
     }
   }
 
@@ -309,6 +362,28 @@ export async function listObservabilityTraces(
   };
 }
 
+function loadProjectTelemetryMeta(
+  ctx: ObservabilityServiceContext,
+  resolvedCwd: string,
+  configMod: EquaxisConfigPkgModule,
+  obsMod: ObservabilityPkgModule
+) {
+  const env = ctx.env ?? process.env;
+  const layers = configMod.loadEquaxisConfigLayers(resolvedCwd, {
+    globalConfigPath: globalConfigPathFromContext(ctx)
+  });
+  const obsCfg = layers.effective?.observability ?? {};
+  const rawTelemetrySnap = obsMod.openProjectTelemetryReadOnly({
+    cwd: resolvedCwd,
+    storage: obsCfg.storage,
+    rootDir: obsCfg.rootDir,
+    env,
+    limit: MAX_EVENTS_SAFETY_CAP,
+    includeArchives: true
+  });
+  return { obsCfg, rawTelemetrySnap };
+}
+
 /**
  * 将历史失败或关键 Trace 转为结构化回归用例，并执行 Copy-on-Save 写前强脱敏快照固化至 `<telemetryDir>/eval-snapshots/<caseId>.json`。
  */
@@ -324,17 +399,58 @@ export async function saveTraceRegressionCase(
   if (!traceId) throw new Error("Source traceId is required");
 
   const resolvedCwd = path.resolve(input.cwd);
-  const [snapshot, obsMod] = await Promise.all([
+  const [snapshot, configMod, obsMod] = await Promise.all([
     listObservabilityTraces(ctx, { cwd: resolvedCwd }),
+    importRepoModule<EquaxisConfigPkgModule>("src/equaxis-config.mjs", ctx.repoRoot),
     importRepoModule<ObservabilityPkgModule>("packages/observability/index.mjs", ctx.repoRoot)
   ]);
-  const sourceTrace = findTraceRunById(snapshot.traces, traceId);
   const targetCwdNorm = normalizeCompareCwd(resolvedCwd);
-  if (sourceTrace?.projectCwd && normalizeCompareCwd(sourceTrace.projectCwd) !== targetCwdNorm) {
-    throw new Error("Cross-project trace regression save is forbidden");
-  }
   const regressionsDir = path.dirname(snapshot.telemetryFile);
   const regressionsFile = path.join(regressionsDir, REGRESSIONS_FILE_NAME);
+  const { obsCfg, rawTelemetrySnap } = loadProjectTelemetryMeta(ctx, resolvedCwd, configMod, obsMod);
+  const isSharedDir = detectSharedTelemetryDirectory({
+    cwd: resolvedCwd,
+    telemetryDir: regressionsDir,
+    obsCfg,
+    events: rawTelemetrySnap.events,
+    regressions: readRegressionsFileSafe(regressionsFile),
+    obsMod
+  });
+
+  // 必须唯一命中属于当前项目的真实来源 Trace；严禁在过滤后 sourceTrace===null 时凭空写入虚假“ok”基线
+  let sourceTrace = findTraceRunById(snapshot.traces, traceId, resolvedCwd);
+  if (sourceTrace) {
+    if (sourceTrace.projectCwd && normalizeCompareCwd(sourceTrace.projectCwd) !== targetCwdNorm) {
+      throw new Error("Cross-project trace regression save is forbidden");
+    }
+    if (!sourceTrace.projectCwd && isSharedDir) {
+      throw new Error("Source trace project ownership is unknown in shared telemetry directory");
+    }
+  } else {
+    const unfilteredTraces = aggregateTracesFromEvents(rawTelemetrySnap.events);
+    const matchingAny = unfilteredTraces.filter(
+      (item) =>
+        traceKeyOf(item) === traceId ||
+        Boolean(item.legacyRunIds?.includes(traceId)) ||
+        item.traceId === traceId
+    );
+    if (matchingAny.some((item) => item.projectCwd && normalizeCompareCwd(item.projectCwd) !== targetCwdNorm)) {
+      throw new Error("Cross-project trace regression save is forbidden");
+    }
+    if (isSharedDir && matchingAny.some((item) => !item.projectCwd)) {
+      throw new Error("Source trace project ownership is unknown in shared telemetry directory");
+    }
+    const exactOwn = findTraceRunById(unfilteredTraces, traceId, resolvedCwd);
+    if (
+      exactOwn &&
+      ((exactOwn.projectCwd && normalizeCompareCwd(exactOwn.projectCwd) === targetCwdNorm) ||
+        (!isSharedDir && !exactOwn.projectCwd))
+    ) {
+      sourceTrace = exactOwn;
+    } else {
+      throw new Error(`Source trace not found or ambiguous: ${traceId}`);
+    }
+  }
   fs.mkdirSync(regressionsDir, { recursive: true });
 
   // 在获取锁前只读加载对应 transcript，避免持锁期间做额外文件扫描；未命中时回落读取本地模型完整 Payload
@@ -523,13 +639,19 @@ export async function saveTraceRegressionCase(
     const cleanedExisting = existing
       .filter((item) => item.id !== nextCase.id)
       .map((item) => sanitizeRegressionCaseRecord(item, redactIndexText));
-    const updated = [nextCase, ...cleanedExisting].slice(0, MAX_REGRESSION_CASES);
+    // 按归一化归属项目独立限容（每项目最多保留 MAX_REGRESSION_CASES 条），防止共享索引一端新增挤占另一端历史用例
+    const perOwnerCounts = new Map<string, number>();
+    const updated: TraceRegressionCase[] = [];
+    for (const item of [nextCase, ...cleanedExisting]) {
+      const ow = resolveCaseOwnerCwd(item, regressionsDir);
+      const bucketKey = ow ? normalizeCompareCwd(ow) : "__unscoped__";
+      const count = perOwnerCounts.get(bucketKey) ?? 0;
+      if (count >= MAX_REGRESSION_CASES) continue;
+      perOwnerCounts.set(bucketKey, count + 1);
+      updated.push(item);
+    }
     atomicWriteJsonFile(regressionsFile, { version: 1, updatedAt: now, cases: updated });
-    const targetCwdNorm = normalizeCompareCwd(resolvedCwd);
-    return updated.filter((item) => {
-      const ownerCwd = resolveCaseOwnerCwd(item, regressionsDir);
-      return !ownerCwd || normalizeCompareCwd(ownerCwd) === targetCwdNorm;
-    });
+    return filterOwnedRegressionCases(updated, regressionsDir, isSharedDir, targetCwdNorm);
   });
 }
 
@@ -544,54 +666,80 @@ export async function deleteTraceRegressionCase(
   if (!id) throw new Error("Regression case id is required");
 
   const resolvedCwd = path.resolve(params.cwd);
-  const [snapshot, obsMod] = await Promise.all([
+  const [snapshot, configMod, obsMod] = await Promise.all([
     listObservabilityTraces(ctx, { cwd: resolvedCwd }),
+    importRepoModule<EquaxisConfigPkgModule>("src/equaxis-config.mjs", ctx.repoRoot),
     importRepoModule<ObservabilityPkgModule>("packages/observability/index.mjs", ctx.repoRoot)
   ]);
-  const redactIndexText = (rawText: string): string => {
-    if (!rawText) return "";
-    return String(obsMod.redactWithStats(rawText, { mode: "full" }).value);
-  };
+  const redactIndexText = (rawText: string): string =>
+    rawText ? String(obsMod.redactWithStats(rawText, { mode: "full" }).value) : "";
   const regressionsDir = path.dirname(snapshot.telemetryFile);
   const regressionsFile = path.join(regressionsDir, REGRESSIONS_FILE_NAME);
   if (!fs.existsSync(regressionsFile)) return [];
 
+  const { obsCfg, rawTelemetrySnap } = loadProjectTelemetryMeta(ctx, resolvedCwd, configMod, obsMod);
   const targetCwdNorm = normalizeCompareCwd(resolvedCwd);
   return await withFileLease(`${regressionsFile}.lock`, async () => {
     const existing = readRegressionsFileSafe(regressionsFile);
+    const isSharedDir = detectSharedTelemetryDirectory({
+      cwd: resolvedCwd,
+      telemetryDir: regressionsDir,
+      obsCfg,
+      events: rawTelemetrySnap.events,
+      regressions: existing,
+      obsMod
+    });
     const targetCase = existing.find((item) => item.id === id);
     if (targetCase) {
       const ownerCwd = resolveCaseOwnerCwd(targetCase, regressionsDir);
       if (ownerCwd && normalizeCompareCwd(ownerCwd) !== targetCwdNorm) {
         throw new Error("Cross-project regression deletion is forbidden");
       }
-    }
-    const removedCases = targetCase ? [targetCase] : [];
-    const updated = existing
-      .filter((item) => item.id !== id)
-      .map((item) => sanitizeRegressionCaseRecord(item, redactIndexText));
-    if (removedCases.length > 0) {
-      atomicWriteJsonFile(regressionsFile, { version: 1, updatedAt: new Date().toISOString(), cases: updated });
+      if (!ownerCwd && isSharedDir) {
+        throw new Error("Cross-project regression deletion is forbidden");
+      }
     }
 
     const snapshotsDir = path.join(regressionsDir, EVAL_SNAPSHOTS_DIR_NAME);
     const snapshotIds = new Set<string>();
-    if (removedCases.length > 0) snapshotIds.add(id);
-    for (const removed of removedCases) {
-      if (removed.snapshotId) snapshotIds.add(removed.snapshotId);
+    const addValidSnapId = (cand: unknown): void => {
+      if (typeof cand !== "string") return;
+      const clean = cand.trim();
+      if (!clean || !SAFE_CASE_ID_RE.test(clean) || clean.includes("..")) return;
+      snapshotIds.add(clean);
+    };
+    if (targetCase) {
+      addValidSnapId(id);
+      addValidSnapId((targetCase as unknown as Record<string, unknown>).snapshotId);
+    }
+
+    // 写回索引与清理文件前独立核验每个物理快照的实际归属，严禁先改索引后越权抛出导致半完成脏状态
+    for (const sid of snapshotIds) {
+      const snapCheck = readSnapshotProjectCwdSafe(snapshotsDir, sid);
+      if (snapCheck.exists) {
+        if (snapCheck.projectCwd && normalizeCompareCwd(snapCheck.projectCwd) !== targetCwdNorm) {
+          throw new Error("Cross-project regression snapshot deletion is forbidden");
+        }
+        if (!snapCheck.projectCwd && isSharedDir) {
+          throw new Error("Cross-project regression snapshot deletion is forbidden");
+        }
+      }
+    }
+
+    const updated = existing
+      .filter((item) => item.id !== id)
+      .map((item) => sanitizeRegressionCaseRecord(item, redactIndexText));
+    if (targetCase) {
+      atomicWriteJsonFile(regressionsFile, { version: 1, updatedAt: new Date().toISOString(), cases: updated });
     }
     for (const sid of snapshotIds) {
-      if (!SAFE_CASE_ID_RE.test(sid) || sid.includes("..")) continue;
       try {
         fs.rmSync(path.join(snapshotsDir, `${sid}.json`), { force: true });
       } catch {
         // catch-ok: 清理失败不阻断删除流程
       }
     }
-    return updated.filter((item) => {
-      const ownerCwd = resolveCaseOwnerCwd(item, regressionsDir);
-      return !ownerCwd || normalizeCompareCwd(ownerCwd) === targetCwdNorm;
-    });
+    return filterOwnedRegressionCases(updated, regressionsDir, isSharedDir, targetCwdNorm);
   });
 }
 
@@ -604,24 +752,34 @@ export async function getTraceRegressionSnapshot(
 ): Promise<TraceRegressionSnapshot | null> {
   const resolvedCwd = path.resolve(params.cwd);
   const caseId = assertValidCaseId(params.caseId);
-  const env = ctx.env ?? process.env;
-
   const [configMod, obsMod] = await Promise.all([
     importRepoModule<EquaxisConfigPkgModule>("src/equaxis-config.mjs", ctx.repoRoot),
     importRepoModule<ObservabilityPkgModule>("packages/observability/index.mjs", ctx.repoRoot)
   ]);
 
-  const layers = configMod.loadEquaxisConfigLayers(resolvedCwd, {
-    globalConfigPath: globalConfigPathFromContext(ctx)
-  });
-  const obsCfg = layers.effective?.observability ?? {};
-  const telemetrySnap = obsMod.openProjectTelemetryReadOnly({
+  const { obsCfg, rawTelemetrySnap: telemetrySnap } = loadProjectTelemetryMeta(ctx, resolvedCwd, configMod, obsMod);
+  const existingRegs = readRegressionsFileSafe(path.join(telemetrySnap.dir, REGRESSIONS_FILE_NAME));
+  const isSharedDir = detectSharedTelemetryDirectory({
     cwd: resolvedCwd,
-    storage: obsCfg.storage,
-    rootDir: obsCfg.rootDir,
-    env,
-    limit: 1
+    telemetryDir: telemetrySnap.dir,
+    obsCfg,
+    events: telemetrySnap.events,
+    regressions: existingRegs,
+    obsMod
   });
+
+  const indexedCase = existingRegs.find(
+    (item) => item.id === caseId || (typeof item.snapshotId === "string" && item.snapshotId === caseId)
+  );
+  if (indexedCase) {
+    const indexedOwnerCwd = resolveCaseOwnerCwd(indexedCase, telemetrySnap.dir);
+    if (indexedOwnerCwd && normalizeCompareCwd(indexedOwnerCwd) !== normalizeCompareCwd(resolvedCwd)) {
+      throw new Error("Cross-project regression snapshot access is forbidden");
+    }
+    if (!indexedOwnerCwd && isSharedDir) {
+      throw new Error("Cross-project regression snapshot access is forbidden");
+    }
+  }
 
   const snapshotFile = path.join(telemetrySnap.dir, EVAL_SNAPSHOTS_DIR_NAME, `${caseId}.json`);
   if (!fs.existsSync(snapshotFile)) return null;
@@ -636,12 +794,17 @@ export async function getTraceRegressionSnapshot(
 
   let ownerCwd = typeof raw.projectCwd === "string" && raw.projectCwd.trim() ? raw.projectCwd.trim() : undefined;
   if (!ownerCwd) {
-    const regCase = readRegressionsFileSafe(path.join(telemetrySnap.dir, REGRESSIONS_FILE_NAME)).find(
-      (item) => item.id === caseId || item.snapshotId === caseId
+    const regCase = existingRegs.find(
+      (item) => item.id === caseId || (typeof item.snapshotId === "string" && item.snapshotId === caseId)
     );
-    if (regCase?.projectCwd?.trim()) ownerCwd = regCase.projectCwd.trim();
+    if (regCase && typeof regCase.projectCwd === "string" && regCase.projectCwd.trim()) {
+      ownerCwd = regCase.projectCwd.trim();
+    }
   }
   if (ownerCwd && normalizeCompareCwd(ownerCwd) !== normalizeCompareCwd(resolvedCwd)) {
+    throw new Error("Cross-project regression snapshot access is forbidden");
+  }
+  if (!ownerCwd && isSharedDir) {
     throw new Error("Cross-project regression snapshot access is forbidden");
   }
 

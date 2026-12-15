@@ -6,6 +6,7 @@ import type {
   OtlpEditableConfig,
   PermissionMode,
   TraceRegressionCase,
+  TraceRunStatus,
   TraceRunSummary,
   TraceTokenUsage,
   TraceToolMetricsRow,
@@ -265,6 +266,7 @@ export interface ObservabilityPkgModule {
   generateSpanId: () => string;
   isValidTraceId: (id: unknown) => boolean;
   isValidSpanId: (id: unknown) => boolean;
+  resolveGitCommonRoot: (cwd: string) => string;
   readTraceLlmPayloads?: (opts: {
     dir: string;
     traceId: string;
@@ -420,11 +422,17 @@ export function computeSpanDepthMap(events: RawTelemetryEvent[]): Map<string, nu
 export function readRegressionsFileSafe(filePath: string): TraceRegressionCase[] {
   if (!fs.existsSync(filePath)) return [];
   try {
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as { cases?: unknown };
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "")) as { cases?: unknown };
     if (!Array.isArray(raw?.cases)) return [];
     return raw.cases.filter(
       (item): item is TraceRegressionCase =>
-        Boolean(item && typeof item === "object" && typeof (item as TraceRegressionCase).id === "string")
+        Boolean(
+          item &&
+            typeof item === "object" &&
+            !Array.isArray(item) &&
+            typeof (item as TraceRegressionCase).id === "string" &&
+            (item as TraceRegressionCase).id.trim().length > 0
+        )
     );
   } catch {
     return [];
@@ -628,68 +636,233 @@ export function extractEventProjectCwd(ev: RawTelemetryEvent | undefined): strin
   return undefined;
 }
 
+const VALID_TRACE_RUN_STATUSES = new Set<TraceRunStatus>(["ok", "error", "blocked", "aborted"]);
+
+/**
+ * 安全检查冻结快照 JSON 的实际归属项目路径（只读、耐受异常类型与损坏文件）。
+ */
+export function readSnapshotProjectCwdSafe(
+  snapshotsDir: string,
+  snapshotId: unknown
+): { exists: boolean; projectCwd?: string } {
+  if (typeof snapshotId !== "string") return { exists: false };
+  const sid = snapshotId.trim();
+  if (!sid || !SAFE_CASE_ID_RE.test(sid) || sid.includes("..")) {
+    return { exists: false };
+  }
+  const snapPath = path.join(snapshotsDir, `${sid}.json`);
+  if (!fs.existsSync(snapPath)) return { exists: false };
+  try {
+    const raw = JSON.parse(fs.readFileSync(snapPath, "utf8").replace(/^\uFEFF/, "")) as Record<string, unknown>;
+    if (raw && typeof raw === "object" && !Array.isArray(raw) && typeof raw.projectCwd === "string" && raw.projectCwd.trim()) {
+      return { exists: true, projectCwd: raw.projectCwd.trim() };
+    }
+  } catch {
+    // catch-ok: 快照解析失败时仍保留 exists=true，由上层按未知来源处理
+  }
+  return { exists: true };
+}
+
 export function resolveCaseOwnerCwd(
-  item: Partial<TraceRegressionCase>,
+  item: Partial<TraceRegressionCase> | null | undefined,
   regressionsDir?: string
 ): string | undefined {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
   if (typeof item.projectCwd === "string" && item.projectCwd.trim()) {
     return item.projectCwd.trim();
   }
   if (!regressionsDir) return undefined;
-  const sidRaw = typeof item.snapshotId === "string" ? item.snapshotId : typeof item.id === "string" ? item.id : "";
-  const sid = sidRaw.trim();
-  if (!sid || !SAFE_CASE_ID_RE.test(sid) || sid.includes("..")) return undefined;
-  const snapPath = path.join(regressionsDir, EVAL_SNAPSHOTS_DIR_NAME, `${sid}.json`);
-  if (!fs.existsSync(snapPath)) return undefined;
-  try {
-    const raw = JSON.parse(fs.readFileSync(snapPath, "utf8").replace(/^\uFEFF/, "")) as Record<string, unknown>;
-    if (typeof raw?.projectCwd === "string" && raw.projectCwd.trim()) {
-      return raw.projectCwd.trim();
-    }
-  } catch {
-    // catch-ok: 快照解析失败时视为无显式归属路径
+  const snapshotsDir = path.join(regressionsDir, EVAL_SNAPSHOTS_DIR_NAME);
+  for (const cand of [item.snapshotId, item.id]) {
+    const res = readSnapshotProjectCwdSafe(snapshotsDir, cand);
+    if (res.projectCwd) return res.projectCwd;
   }
   return undefined;
 }
 
 export function sanitizeRegressionCaseRecord(
-  item: TraceRegressionCase,
+  item: TraceRegressionCase | Record<string, unknown>,
   redactText: (raw: string) => string
 ): TraceRegressionCase {
-  const {
-    notes: rawNotes,
-    failureSummary: rawFailure,
-    baselineUserPrompt: rawBasePrompt,
-    baselineFinalReply: rawBaseReply,
-    projectCwd: rawCwd,
-    ...rest
-  } = item as TraceRegressionCase & Record<string, unknown>;
-  const explicitCwd = typeof rawCwd === "string" && rawCwd.trim() ? rawCwd.trim() : undefined;
-  const safeNameInput = typeof item.name === "string" ? item.name : "";
-  const safePromptInput = typeof item.prompt === "string" ? item.prompt : "";
-  const safeName = redactText(safeNameInput).trim().slice(0, 120) || "redacted-case";
-  const safePrompt = redactText(safePromptInput).slice(0, 8000);
-  const cleanNotes = typeof rawNotes === "string" ? rawNotes.trim() : "";
+  const raw = (item && typeof item === "object" && !Array.isArray(item) ? item : {}) as Record<string, unknown>;
+  const str = (val: unknown): string => (typeof val === "string" ? val : "");
+  const optTrimStr = (val: unknown): string | undefined =>
+    typeof val === "string" && val.trim() ? val.trim() : undefined;
+  const nonNegInt = (val: unknown): number =>
+    typeof val === "number" && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
+  const nonNegNum = (val: unknown): number =>
+    typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : 0;
+
+  const explicitCwd = optTrimStr(raw.projectCwd);
+  const safeName = redactText(str(raw.name)).trim().slice(0, 120) || "redacted-case";
+  const safePrompt = redactText(str(raw.prompt)).slice(0, 8000);
+  const cleanNotes = str(raw.notes).trim();
   const safeNotes = cleanNotes ? redactText(cleanNotes).slice(0, 1000) : undefined;
-  const safeFailure = typeof rawFailure === "string" && rawFailure ? redactText(rawFailure) : undefined;
-  const safeBasePrompt =
-    typeof rawBasePrompt === "string" && rawBasePrompt
-      ? clipPreviewText(redactText(rawBasePrompt), 480)
+  const rawFailure = str(raw.failureSummary);
+  const safeFailure = rawFailure ? redactText(rawFailure) : undefined;
+  const rawBasePrompt = str(raw.baselineUserPrompt);
+  const safeBasePrompt = rawBasePrompt ? clipPreviewText(redactText(rawBasePrompt), 480) : undefined;
+  const rawBaseReply = str(raw.baselineFinalReply);
+  const safeBaseReply = rawBaseReply ? clipPreviewText(redactText(rawBaseReply), 480) : undefined;
+
+  const rawSnapId = typeof raw.snapshotId === "string" ? raw.snapshotId.trim() : "";
+  const safeSnapId =
+    rawSnapId && SAFE_CASE_ID_RE.test(rawSnapId) && !rawSnapId.includes("..") ? rawSnapId : undefined;
+  const baselineStatus: TraceRunStatus =
+    typeof raw.baselineStatus === "string" && VALID_TRACE_RUN_STATUSES.has(raw.baselineStatus as TraceRunStatus)
+      ? (raw.baselineStatus as TraceRunStatus)
+      : "ok";
+  const baselineModelRaw = optTrimStr(raw.baselineModel);
+  const baselineModel = baselineModelRaw ? redactText(baselineModelRaw).trim() : undefined;
+  const sourceSessionId = optTrimStr(raw.sourceSessionId);
+  const baselineToolSequence = Array.isArray(raw.baselineToolSequence)
+    ? raw.baselineToolSequence
+        .filter((tool): tool is string => typeof tool === "string" && tool.trim().length > 0)
+        .map((tool) => tool.trim())
+        .slice(0, 128)
+    : [];
+  const expectedMaxLatencyMs =
+    typeof raw.expectedMaxLatencyMs === "number" && Number.isFinite(raw.expectedMaxLatencyMs) && raw.expectedMaxLatencyMs > 0
+      ? Math.round(raw.expectedMaxLatencyMs)
       : undefined;
-  const safeBaseReply =
-    typeof rawBaseReply === "string" && rawBaseReply
-      ? clipPreviewText(redactText(rawBaseReply), 480)
+  const snapshotRedactedCount =
+    typeof raw.snapshotRedactedCount === "number" && Number.isFinite(raw.snapshotRedactedCount) && raw.snapshotRedactedCount >= 0
+      ? Math.floor(raw.snapshotRedactedCount)
       : undefined;
+
   return {
-    ...(rest as TraceRegressionCase),
+    id: str(raw.id).trim(),
     name: safeName,
-    prompt: safePrompt,
+    sourceTraceId: str(raw.sourceTraceId).trim(),
+    ...(sourceSessionId ? { sourceSessionId } : {}),
     ...(explicitCwd ? { projectCwd: explicitCwd } : {}),
+    prompt: safePrompt,
+    ...(baselineModel ? { baselineModel } : {}),
+    baselineStatus,
+    baselineToolCalls: nonNegInt(raw.baselineToolCalls),
+    baselineToolErrors: nonNegInt(raw.baselineToolErrors),
+    baselineDurationMs: nonNegNum(raw.baselineDurationMs),
+    baselineCostUsd: nonNegNum(raw.baselineCostUsd),
+    baselineToolSequence,
     ...(safeFailure ? { failureSummary: safeFailure } : {}),
+    expectedMaxFailures: nonNegInt(raw.expectedMaxFailures),
+    ...(expectedMaxLatencyMs !== undefined ? { expectedMaxLatencyMs } : {}),
     ...(safeNotes ? { notes: safeNotes } : {}),
+    ...(safeSnapId ? { snapshotId: safeSnapId } : {}),
+    ...(typeof raw.hasSnapshot === "boolean" ? { hasSnapshot: raw.hasSnapshot } : {}),
+    ...(snapshotRedactedCount !== undefined ? { snapshotRedactedCount } : {}),
     ...(safeBasePrompt ? { baselineUserPrompt: safeBasePrompt } : {}),
-    ...(safeBaseReply ? { baselineFinalReply: safeBaseReply } : {})
+    ...(safeBaseReply ? { baselineFinalReply: safeBaseReply } : {}),
+    createdAt: str(raw.createdAt),
+    updatedAt: str(raw.updatedAt)
   };
+}
+
+function isDefaultWorkspaceTelemetryPlaceholder(rootDir: unknown): boolean {
+  const rel = String(rootDir ?? "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\/+$/, "");
+  return !rel || rel === ".equaxis/runtime/telemetry" || rel === ".pi/runtime/telemetry";
+}
+
+function realpathOrResolved(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  if (fs.existsSync(abs)) {
+    try {
+      return fs.realpathSync.native(abs);
+    } catch {
+      // catch-ok: realpath 失败时回退 path.resolve
+    }
+  }
+  return abs;
+}
+
+/**
+ * 综合判定遥测目录是否属于多项目或 Worktree 共享目录（共享目录严禁放行无明确归属来源的数据）。
+ */
+export function detectSharedTelemetryDirectory(opts: {
+  cwd: string;
+  telemetryDir: string;
+  obsCfg?: Record<string, unknown>;
+  linkedCount?: number;
+  events: RawTelemetryEvent[];
+  regressions: TraceRegressionCase[];
+  obsMod: Pick<ObservabilityPkgModule, "resolveGitCommonRoot">;
+}): boolean {
+  if ((opts.linkedCount ?? 1) > 1) return true;
+  const absCwd = path.resolve(opts.cwd);
+  const cwdNorm = normalizeCompareCwd(absCwd);
+  const cwdCanonical = normalizeCompareCwd(realpathOrResolved(absCwd));
+  const gitCommonRoot = opts.obsMod.resolveGitCommonRoot(absCwd);
+  const commonNorm = normalizeCompareCwd(realpathOrResolved(gitCommonRoot));
+  if (commonNorm !== cwdCanonical) return true;
+
+  const worktreesMetaDir = path.join(gitCommonRoot, ".git", "worktrees");
+  if (fs.existsSync(worktreesMetaDir)) {
+    try {
+      if (fs.readdirSync(worktreesMetaDir).length > 0) return true;
+    } catch {
+      // catch-ok: .git/worktrees 目录不可读时忽略
+    }
+  }
+
+  const rawRootDir = opts.obsCfg?.rootDir;
+  if (typeof rawRootDir === "string" && rawRootDir.trim() && !isDefaultWorkspaceTelemetryPlaceholder(rawRootDir)) {
+    const trimmed = rawRootDir.trim();
+    const resolvedRoot =
+      path.isAbsolute(trimmed) || /^([A-Za-z]:[\\/]|[\\/]{2})/.test(trimmed)
+        ? path.resolve(trimmed)
+        : path.resolve(absCwd, trimmed);
+    const rel = path.relative(realpathOrResolved(absCwd), realpathOrResolved(resolvedRoot));
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      return true;
+    }
+  }
+
+  const isForeignCwd = (candidate: string | undefined): boolean => {
+    if (!candidate) return false;
+    const norm = normalizeCompareCwd(candidate);
+    return norm !== cwdNorm && norm !== cwdCanonical;
+  };
+
+  for (const ev of opts.events) {
+    if (isForeignCwd(extractEventProjectCwd(ev))) return true;
+  }
+  for (const reg of opts.regressions) {
+    if (isForeignCwd(resolveCaseOwnerCwd(reg, opts.telemetryDir))) return true;
+  }
+
+  const snapshotsDir = path.join(opts.telemetryDir, EVAL_SNAPSHOTS_DIR_NAME);
+  if (fs.existsSync(snapshotsDir)) {
+    try {
+      for (const name of fs.readdirSync(snapshotsDir)) {
+        if (!name.endsWith(".json")) continue;
+        const snapInfo = readSnapshotProjectCwdSafe(snapshotsDir, name.slice(0, -".json".length));
+        if (isForeignCwd(snapInfo.projectCwd)) return true;
+      }
+    } catch {
+      // catch-ok: eval-snapshots 目录扫描失败时忽略
+    }
+  }
+  return false;
+}
+
+/**
+ * 过滤回归列表返回集合：共享目录严格仅保留明确归属于当前项目的记录；单项目私有目录兼容保留无来源历史记录。
+ */
+export function filterOwnedRegressionCases(
+  cases: TraceRegressionCase[],
+  regressionsDir: string,
+  isSharedDir: boolean,
+  targetCwdNorm: string
+): TraceRegressionCase[] {
+  return cases.filter((item) => {
+    const ownerCwd = resolveCaseOwnerCwd(item, regressionsDir);
+    if (isSharedDir) return Boolean(ownerCwd && normalizeCompareCwd(ownerCwd) === targetCwdNorm);
+    return !ownerCwd || normalizeCompareCwd(ownerCwd) === targetCwdNorm;
+  });
 }
 
 export function buildSpansFromTraceRun(

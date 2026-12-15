@@ -116,6 +116,13 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
   const [deepAiError, setDeepAiError] = useState<string | null>(null);
   const analysisCacheRef = useRef<Map<string, TraceAnalysisResult>>(new Map());
   const activeAnalysisKeyRef = useRef<string>("");
+  const activeCwdRef = useRef(cwd);
+  activeCwdRef.current = cwd;
+  const replayReqSeqRef = useRef(0);
+  const saveCaseReqSeqRef = useRef(0);
+  const deleteCaseReqSeqRef = useRef(0);
+  const benchReqSeqRef = useRef(0);
+  const snapshotReqSeqRef = useRef(0);
 
   // Regression frozen snapshot viewer state
   const [expandedSnapshots, setExpandedSnapshots] = useState<Record<string, boolean>>({});
@@ -136,6 +143,36 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
     analysisCacheRef.current.clear();
   }, [data?.generatedAt, cwd]);
 
+  // 切换工作区时使在途异步请求失效并彻底隔离前序项目的选型、重跑结果与模型配置
+  useEffect(() => {
+    activeCwdRef.current = cwd;
+    replayReqSeqRef.current += 1;
+    saveCaseReqSeqRef.current += 1;
+    deleteCaseReqSeqRef.current += 1;
+    benchReqSeqRef.current += 1;
+    snapshotReqSeqRef.current += 1;
+    setSelectedTraceId(null);
+    setCompareTraceId(null);
+    setReplayOpen(false);
+    setReplayTarget(null);
+    setReplayModelKey("");
+    setReplayPrompt("");
+    setReplaying(false);
+    setReplayResult(null);
+    setReplayError(null);
+    setSaveCaseOpen(false);
+    setSaveCaseTarget(null);
+    setSavingCase(false);
+    setCaseError(null);
+    setExpandedSnapshots({});
+    setSnapshotDataByCaseId({});
+    setSnapshotLoadingByCaseId({});
+    setSnapshotErrorByCaseId({});
+    setBenchSnapshot(null);
+    setBenchLoading(false);
+    setBenchError(null);
+  }, [cwd]);
+
   useEffect(() => {
     setVisibleCount(60);
   }, [filterKind, searchQuery, cwd, data?.projectCount]);
@@ -143,16 +180,20 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
   const loadBench = useCallback(
     async (runLive: boolean) => {
       if (!cwd) return;
+      const reqCwd = cwd;
+      const reqSeq = ++benchReqSeqRef.current;
       setBenchLoading(true);
       setBenchError(null);
       try {
-        const res = await getDesktopClient().evalBenchSnapshot({ cwd, runLive });
+        const res = await getDesktopClient().evalBenchSnapshot({ cwd: reqCwd, runLive });
+        if (activeCwdRef.current !== reqCwd || benchReqSeqRef.current !== reqSeq) return;
         setBenchSnapshot(res);
         if (res.error) setBenchError(res.error);
       } catch (err) {
+        if (activeCwdRef.current !== reqCwd || benchReqSeqRef.current !== reqSeq) return;
         setBenchError(err instanceof Error ? err.message : String(err));
       } finally {
-        setBenchLoading(false);
+        if (activeCwdRef.current === reqCwd && benchReqSeqRef.current === reqSeq) setBenchLoading(false);
       }
     },
     [cwd]
@@ -575,16 +616,28 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
     return targetCwd.replace(/\\/g, "/").toLowerCase() !== cwd.replace(/\\/g, "/").toLowerCase();
   };
 
+  const syncModelKeyForTarget = (nextTargetCwd: string) => {
+    if (isCrossProjectCwd(nextTargetCwd)) {
+      setReplayModelKey("");
+      return;
+    }
+    const prevTargetCwd = replayTarget?.cwd ?? "";
+    const targetChanged =
+      Boolean(prevTargetCwd) &&
+      prevTargetCwd.replace(/\\/g, "/").toLowerCase() !== nextTargetCwd.replace(/\\/g, "/").toLowerCase();
+    if (targetChanged || !replayModelKey) {
+      setReplayModelKey(models[0] ? `${models[0].provider}::${models[0].id}` : "");
+    }
+  };
+
   const openReplayFor = (trace: TraceRunSummary, customPrompt?: string) => {
     const nextTarget = lockTargetFromTrace(trace, cwd);
+    replayReqSeqRef.current += 1;
+    setReplaying(false);
     setSelectedTraceId(traceKeyOf(trace));
     setReplayTarget(nextTarget);
     setReplayPrompt(customPrompt ?? resolveFullPromptFor(trace));
-    if (isCrossProjectCwd(nextTarget.cwd)) {
-      setReplayModelKey("");
-    } else if (!replayModelKey && models[0]) {
-      setReplayModelKey(`${models[0].provider}::${models[0].id}`);
-    }
+    syncModelKeyForTarget(nextTarget.cwd);
     setReplayResult(null);
     setReplayError(null);
     setReplayOpen(true);
@@ -592,16 +645,12 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
 
   const handleReplaySavedCase = (item: TraceRegressionCase) => {
     const resolved = resolveSavedCaseReplayTarget(item, traces, cwd);
-    if (resolved.matchedTrace) {
-      setSelectedTraceId(traceKeyOf(resolved.matchedTrace));
-    }
+    replayReqSeqRef.current += 1;
+    setReplaying(false);
+    if (resolved.matchedTrace) setSelectedTraceId(traceKeyOf(resolved.matchedTrace));
     setReplayTarget(resolved.target);
     setReplayPrompt(resolved.prompt);
-    if (isCrossProjectCwd(resolved.target.cwd)) {
-      setReplayModelKey("");
-    } else if (!replayModelKey && models[0]) {
-      setReplayModelKey(`${models[0].provider}::${models[0].id}`);
-    }
+    syncModelKeyForTarget(resolved.target.cwd);
     setReplayResult(null);
     setReplayError(null);
     setReplayOpen(true);
@@ -669,31 +718,26 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
       return;
     }
     setExpandedSnapshots((prev) => ({ ...prev, [item.id]: true }));
-    if (
-      Object.prototype.hasOwnProperty.call(snapshotDataByCaseId, item.id) &&
-      snapshotDataByCaseId[item.id] !== undefined
-    ) {
-      return;
-    }
+    if (Object.prototype.hasOwnProperty.call(snapshotDataByCaseId, item.id) && snapshotDataByCaseId[item.id] !== undefined) return;
     const targetCaseCwd = item.projectCwd || cwd;
     if (!targetCaseCwd) return;
     const api = getDesktopClient();
     if (typeof api.observabilityRegressionSnapshotGet !== "function") return;
+    const reqCwd = cwd;
+    const reqSeq = snapshotReqSeqRef.current;
     setSnapshotLoadingByCaseId((prev) => ({ ...prev, [item.id]: true }));
     setSnapshotErrorByCaseId((prev) => ({ ...prev, [item.id]: null }));
     try {
-      const snap = await api.observabilityRegressionSnapshotGet({
-        cwd: targetCaseCwd,
-        caseId: item.id
-      });
+      const snap = await api.observabilityRegressionSnapshotGet({ cwd: targetCaseCwd, caseId: item.id });
+      if (activeCwdRef.current !== reqCwd || snapshotReqSeqRef.current !== reqSeq) return;
       setSnapshotDataByCaseId((prev) => ({ ...prev, [item.id]: snap }));
     } catch (err) {
-      setSnapshotErrorByCaseId((prev) => ({
-        ...prev,
-        [item.id]: err instanceof Error ? err.message : String(err)
-      }));
+      if (activeCwdRef.current !== reqCwd || snapshotReqSeqRef.current !== reqSeq) return;
+      setSnapshotErrorByCaseId((prev) => ({ ...prev, [item.id]: err instanceof Error ? err.message : String(err) }));
     } finally {
-      setSnapshotLoadingByCaseId((prev) => ({ ...prev, [item.id]: false }));
+      if (activeCwdRef.current === reqCwd && snapshotReqSeqRef.current === reqSeq) {
+        setSnapshotLoadingByCaseId((prev) => ({ ...prev, [item.id]: false }));
+      }
     }
   };
 
@@ -715,6 +759,8 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
         ? traceKeyOf(activeTrace)
         : undefined;
     if (!targetTraceCwd || !prompt || replaying) return;
+    const reqCwd = cwd;
+    const reqSeq = ++replayReqSeqRef.current;
     setReplaying(true);
     setReplayError(null);
     try {
@@ -726,6 +772,7 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
         ...(provider && model ? { provider, model } : {}),
         permissionMode: replayPermission
       });
+      if (activeCwdRef.current !== reqCwd || replayReqSeqRef.current !== reqSeq) return;
       setReplayResult(res);
       if (!res.ok && res.error) setReplayError(res.error);
       if (res.newTraceId && baselineTraceId && res.newTraceId !== baselineTraceId) {
@@ -733,9 +780,10 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
       }
       await onRefresh();
     } catch (err) {
+      if (activeCwdRef.current !== reqCwd || replayReqSeqRef.current !== reqSeq) return;
       setReplayError(err instanceof Error ? err.message : String(err));
     } finally {
-      setReplaying(false);
+      if (activeCwdRef.current === reqCwd && replayReqSeqRef.current === reqSeq) setReplaying(false);
     }
   };
 
@@ -750,6 +798,8 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
       setCaseError(ot("obs.cases.missingFields"));
       return;
     }
+    const reqCwd = cwd;
+    const reqSeq = ++saveCaseReqSeqRef.current;
     setSavingCase(true);
     setCaseError(null);
     try {
@@ -761,41 +811,40 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
         expectedMaxFailures: 0,
         ...(caseNotes.trim() ? { notes: caseNotes.trim() } : {})
       });
+      if (activeCwdRef.current !== reqCwd || saveCaseReqSeqRef.current !== reqSeq) return;
       if ((data?.projectCount ?? 1) > 1) {
         await onRefresh();
       } else {
         setCasesOverride(updated);
       }
+      if (activeCwdRef.current !== reqCwd || saveCaseReqSeqRef.current !== reqSeq) return;
       setSaveCaseOpen(false);
       setSaveCaseTarget(null);
     } catch (err) {
+      if (activeCwdRef.current !== reqCwd || saveCaseReqSeqRef.current !== reqSeq) return;
       setCaseError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingCase(false);
+      if (activeCwdRef.current === reqCwd && saveCaseReqSeqRef.current === reqSeq) setSavingCase(false);
     }
   };
 
   const handleDeleteCase = async (id: string, projectCwd?: string) => {
     const targetCaseCwd = projectCwd || cwd;
     if (!targetCaseCwd) return;
+    const reqCwd = cwd;
+    const reqSeq = ++deleteCaseReqSeqRef.current;
     try {
       const updated = await getDesktopClient().observabilityRegressionDelete({ cwd: targetCaseCwd, id });
-      setExpandedSnapshots((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
-      setSnapshotDataByCaseId((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
+      if (activeCwdRef.current !== reqCwd || deleteCaseReqSeqRef.current !== reqSeq) return;
+      setExpandedSnapshots((prev) => { const next = { ...prev }; delete next[id]; return next; });
+      setSnapshotDataByCaseId((prev) => { const next = { ...prev }; delete next[id]; return next; });
       if ((data?.projectCount ?? 1) > 1) {
         await onRefresh();
       } else {
         setCasesOverride(updated);
       }
     } catch (err) {
+      if (activeCwdRef.current !== reqCwd || deleteCaseReqSeqRef.current !== reqSeq) return;
       setCaseError(err instanceof Error ? err.message : String(err));
     }
   };

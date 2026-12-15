@@ -331,7 +331,9 @@ test("P1-4: 1440×900 六窗格布局消除极窄切片，极端右深嵌套或�
     )
   );
   const expandedAt1190 = sl.resolveAdaptiveWorkspaceView(legacyDeepSkewed, 1190, 850, "swarm");
+  assert.equal(expandedAt1190.stackedPanes.length, 0, "1190×850 大于最小物理和 1078px 时，6 窗格必须全部物理展开不误折叠");
   const rects1190 = sl.estimatePaneRects(expandedAt1190.layout, 1190, 850);
+  assert.equal(rects1190.size, 6, "1190×850 必须完整渲染全部 6 个窗格");
   for (const [pane, rect] of rects1190.entries()) {
     const minW = pane === "chat" ? sl.MIN_CHAT_PANE_WIDTH : sl.MIN_AUX_PANE_WIDTH;
     assert.ok(rect.width >= minW, `1190×850 下按比例重配后 ${pane} 宽度 ${rect.width}px 不得小于 ${minW}px`);
@@ -386,6 +388,11 @@ test("R8: 折叠渲染树完整保留持久化分支 ID，使拖拽分隔条调�
   for (const pane of ["terminal", "files", "diff", "preview", "swarm"]) {
     originalLayout = sl.insertPane(originalLayout, pane);
   }
+
+  // 在大于 6 窗格最小宽度和（832px）的 920×620 默认视口下，6 窗格必须完整展开零折叠（防提前折叠假绿）
+  const expandedAt920 = sl.resolveAdaptiveWorkspaceView(originalLayout, 920, 620, "preview");
+  assert.equal(expandedAt920.stackedPanes.length, 0, "920×620 下 6 窗格不得提前折叠");
+  assert.equal(sl.estimatePaneRects(expandedAt920.layout, 920, 620).size, 6);
 
   // 在真正小于 6 窗格最小宽度和（832px）的 780×560 窄视口下强制触发折叠（仅保留 2~3 个物理位 + 共享标签槽）
   const adaptive = sl.resolveAdaptiveWorkspaceView(originalLayout, 780, 560, "preview");
@@ -473,4 +480,10 @@ test("Step5 P1-G: 586px 精确临界容器下按最小需求比例等比锁定�
   assert.equal(cwSrc.includes("availAfterGap > minFirstPx + minSecondPx"), false);
   assert.equal(cwSrc.includes("clampSplitRatioForSize(0.01, axisPx, minFirstPx, minSecondPx)"), true);
   assert.equal(cwSrc.includes("clampSplitRatioForSize(0.99, axisPx, minFirstPx, minSecondPx)"), true);
+  assert.equal(cwSrc.includes("computeSplitAriaBounds(minRatio, maxRatio)"), true);
+
+  // 586px 临界下 ARIA 范围不得退回 12..88，必须准确反映锁定百分比 59..59
+  const minR586 = sl.clampSplitRatioForSize(0.01, 586, 340, 240);
+  const maxR586 = sl.clampSplitRatioForSize(0.99, 586, 340, 240);
+  assert.deepEqual(sl.computeSplitAriaBounds(minR586, maxR586), { min: 59, max: 59 });
 });

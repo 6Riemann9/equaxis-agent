@@ -47,15 +47,14 @@ async function ensureTraceCommandSupported(sendRpc, supportsTraceCommand) {
       : [];
   // 严格校验 source === "extension"，防止同名 prompt 模板或无来源伪命令误认
   return rawCommands.some((c) => {
-    const name = String(c?.name ?? "").replace(/^\//, "");
-    return name === "equaxis-trace" && String(c?.source ?? "") === "extension";
+    if (typeof c?.name !== "string" || c?.source !== "extension") return false;
+    return c.name.replace(/^\//, "") === "equaxis-trace";
   });
 }
 
 async function sendTraceSlashCommand(sendRpc, cmd) {
   const resp = await sendRpc({ type: "prompt", message: cmd }, 5000).catch(() => null);
-  const disposition = resp?.data?.disposition;
-  return Boolean(resp?.success) && (disposition === undefined || disposition === "handled");
+  return Boolean(resp?.success) && resp?.data?.disposition === "handled";
 }
 
 /**
@@ -105,6 +104,7 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
   const cap = Number.isInteger(maxQueueSize) && maxQueueSize > 0 ? maxQueueSize : 64;
   let supportsTraceCommand = null;
   let syncedTraceKey = "";
+  let remoteTraceDirty = false;
   let remoteQueuedCount = 0;
   let unconsumedInitialUserMsgs = 0;
 
@@ -120,18 +120,24 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
       sendRpc,
       traceContext,
       supportsTraceCommand,
-      syncedTraceKey
+      syncedTraceKey: remoteTraceDirty ? "" : syncedTraceKey
     });
     supportsTraceCommand = res.supportsTraceCommand;
     syncedTraceKey = res.traceKey;
+    if (res.synced) {
+      remoteTraceDirty = false;
+    }
     return res.synced;
   };
 
   const clearImmediate = async () => {
-    if (!getIsAlive() || !syncedTraceKey) return false;
+    if (!getIsAlive() || (!syncedTraceKey && !remoteTraceDirty)) return false;
     if (!(await ensureSupported())) return false;
     const ok = await sendTraceSlashCommand(sendRpc, "/equaxis-trace clear");
-    if (ok) syncedTraceKey = "";
+    if (ok) {
+      syncedTraceKey = "";
+      remoteTraceDirty = false;
+    }
     return ok;
   };
 
@@ -159,6 +165,8 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
     const ok = await sendTraceSlashCommand(sendRpc, `/equaxis-trace queue ${behavior} ${msgHash} ${tracePart}`);
     if (!ok) return null;
     if (remoteQueuedCount < cap) remoteQueuedCount += 1;
+    // 只要向远端注册过排队切换，后续空闲分支必须重新校准或 clear，不得沿用排队前的本地缓存 key
+    remoteTraceDirty = true;
     return { behavior, msgHash };
   };
 
@@ -174,12 +182,14 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
     resetOnStart(initialTraceContext) {
       syncedTraceKey = formatTraceSyncKey(initialTraceContext);
       supportsTraceCommand = null;
+      remoteTraceDirty = false;
       remoteQueuedCount = 0;
       unconsumedInitialUserMsgs = 0;
     },
     resetAll() {
       supportsTraceCommand = null;
       syncedTraceKey = "";
+      remoteTraceDirty = false;
       remoteQueuedCount = 0;
       unconsumedInitialUserMsgs = 0;
     },
@@ -196,6 +206,7 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
       }
       if (remoteQueuedCount > 0) {
         remoteQueuedCount -= 1;
+        remoteTraceDirty = true;
       }
     },
     async preparePrompt({ isRunning, isSlashCmd, explicitTrace, message = "", streamingBehavior }) {
@@ -204,7 +215,7 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
         if (remoteQueuedCount > 0) await sendQueueClear();
         if (explicitTrace) {
           await syncImmediate(explicitTrace);
-        } else if (syncedTraceKey) {
+        } else if (syncedTraceKey || remoteTraceDirty) {
           await clearImmediate();
         }
         unconsumedInitialUserMsgs += 1;
@@ -241,7 +252,7 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
       await sendQueueClear();
       if (prep?.explicitTrace) {
         await syncImmediate(prep.explicitTrace);
-      } else if (syncedTraceKey) {
+      } else if (syncedTraceKey || remoteTraceDirty) {
         await clearImmediate();
       }
       unconsumedInitialUserMsgs += 1;

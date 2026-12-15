@@ -3,10 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
+  PaAuthorizedDevice,
   PaDesktopConfig,
+  PaDesktopConfigUpdateInput,
   PaFleetState,
   PaLocalStatus,
-  PaNodeProject
+  PaNodeProject,
+  PaNodeSummary,
+  PaOfflineQueueItem,
+  PaPendingPairRequest
 } from "../../shared/protocol.js";
 import { DEFAULT_PA_RELAY_URL } from "./pairing.js";
 import {
@@ -15,6 +20,7 @@ import {
   type PaRawNodeConfig,
   type PaRelayConfigModule,
   maskToken,
+  normalizeRelayHttpUrl,
   quoteCliArg,
   readRegisteredProjectsCached
 } from "./shared.js";
@@ -202,4 +208,137 @@ export function buildLocalPaStatusHelper(params: {
         : params.cachedProjectsCount,
     lastSnapshotAt: params.lastSnapshotAt
   };
+}
+
+/** 计算并原子持久化 PA 节点与桌面开关配置更新 */
+export async function persistPaConfigUpdateHelper(params: {
+  host: PaFleetRuntimeHost;
+  configMod: PaRelayConfigModule;
+  env: NodeJS.ProcessEnv;
+  input: PaDesktopConfigUpdateInput;
+  allowNodeAutoPatch: boolean;
+  allowClientAutoPatch: boolean;
+  shouldAbort: () => boolean;
+}): Promise<{
+  aborted: boolean;
+  saved?: ReturnType<PaRelayConfigModule["writePaNodeConfig"]>;
+  desktop?: PaDesktopSettingsFile;
+}> {
+  const { configMod, env, input } = params;
+  const rawNode = configMod.readPaNodeConfig(env);
+  const nextRelay =
+    input.relayUrl !== undefined
+      ? normalizeRelayHttpUrl(String(input.relayUrl))
+      : (rawNode?.relayUrl ?? "");
+  const nextToken =
+    input.token !== undefined && String(input.token).trim() !== ""
+      ? String(input.token).trim()
+      : (rawNode?.token ?? "");
+  const nextNodeId =
+    input.nodeId !== undefined && String(input.nodeId).trim() !== ""
+      ? String(input.nodeId).trim()
+      : (rawNode?.nodeId ?? "");
+  const nextNodeName =
+    input.nodeName !== undefined && String(input.nodeName).trim() !== ""
+      ? String(input.nodeName).trim()
+      : (rawNode?.nodeName || os.hostname() || "Equaxis Node");
+  const nextProjects =
+    Array.isArray(input.projects) && input.projects.length > 0
+      ? input.projects
+      : await collectLocalProjectsHelper(params.host, configMod, env, rawNode?.projects ?? []);
+  if (params.shouldAbort()) {
+    return { aborted: true };
+  }
+  const nextDeviceId =
+    input.deviceId !== undefined && String(input.deviceId).trim() !== ""
+      ? String(input.deviceId).trim()
+      : (rawNode?.deviceId ?? "");
+  const saved = configMod.writePaNodeConfig(
+    {
+      nodeId: nextNodeId,
+      nodeName: nextNodeName,
+      relayUrl: nextRelay,
+      token: nextToken,
+      ...(nextDeviceId ? { deviceId: nextDeviceId } : {}),
+      ...(rawNode?.approvalSecret ? { approvalSecret: rawNode.approvalSecret } : {}),
+      projects: nextProjects
+    },
+    env
+  );
+  const desktopPatch: Partial<
+    Pick<PaDesktopSettingsFile, "autoConnectNode" | "autoConnectClient" | "rtcDirectEnabled">
+  > = {};
+  if (input.autoConnectNode !== undefined && params.allowNodeAutoPatch) {
+    desktopPatch.autoConnectNode = Boolean(input.autoConnectNode);
+  }
+  if (input.autoConnectClient !== undefined && params.allowClientAutoPatch) {
+    desktopPatch.autoConnectClient = Boolean(input.autoConnectClient);
+  }
+  if (input.rtcDirectEnabled !== undefined) {
+    desktopPatch.rtcDirectEnabled = Boolean(input.rtcDirectEnabled);
+  }
+  const desktop = writePaDesktopSettingsFile(configMod, env, desktopPatch);
+  return { aborted: false, saved, desktop };
+}
+
+/** 基于最新 fleet_state 帧组装舰队快照与本地状态载荷 */
+export function buildFleetStateUpdateHelper(params: {
+  connected: boolean;
+  connecting: boolean;
+  relayUrl: string;
+  prevCaps?: string[];
+  relayCapabilities?: string[];
+  nodes: PaNodeSummary[];
+  offlineQueue: PaOfflineQueueItem[];
+  pendingPairs: PaPendingPairRequest[];
+  devices: PaAuthorizedDevice[];
+  activeNodeId: string;
+  activeNodeName: string;
+  activeToken: string;
+  activeDeviceId: string;
+  nodeConnected: boolean;
+  nodeConnecting: boolean;
+  nodeLastError: string | null;
+  clientLastError: string | null;
+  cachedProjectsCount: number;
+  lastSnapshotAt: string | null;
+}): { fleetState: PaFleetState; localStatus: PaLocalStatus } {
+  const nextCaps = params.relayCapabilities ?? params.prevCaps;
+  const fleetState: PaFleetState = {
+    connected: params.connected,
+    connecting: params.connecting,
+    relayUrl: params.relayUrl,
+    lastError: null,
+    ...(nextCaps ? { relayCapabilities: nextCaps } : {}),
+    pendingPairs: params.pendingPairs,
+    devices: params.devices,
+    nodes: params.nodes,
+    offlineQueue: params.offlineQueue,
+    updatedAt: new Date().toISOString()
+  };
+  const publicConfig: PaDesktopConfig = {
+    configured: Boolean(params.relayUrl && params.activeToken),
+    nodeId: params.activeNodeId,
+    nodeName: params.activeNodeName,
+    relayUrl: params.relayUrl,
+    hasToken: Boolean(params.activeToken),
+    tokenMask: maskToken(params.activeToken),
+    ...(params.activeDeviceId ? { deviceId: params.activeDeviceId } : {}),
+    projects: [],
+    autoConnectNode: true,
+    autoConnectClient: true
+  };
+  const localStatus = buildLocalPaStatusHelper({
+    publicConfig,
+    fleetState,
+    nodeConnected: params.nodeConnected,
+    nodeConnecting: params.nodeConnecting,
+    nodeLastError: params.nodeLastError,
+    clientConnected: params.connected,
+    clientConnecting: params.connecting,
+    clientLastError: params.clientLastError,
+    cachedProjectsCount: params.cachedProjectsCount,
+    lastSnapshotAt: params.lastSnapshotAt
+  });
+  return { fleetState, localStatus };
 }

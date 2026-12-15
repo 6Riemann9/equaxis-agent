@@ -205,37 +205,107 @@ export function collapseSameRowConptyRedraw(raw: string): string {
 }
 
 /**
- * 线性识别跨物理行绝对定位（`H/f`）与清屏/行跳转（`2J` / `nE` / `nF`），插入 `\u0002` 物理行分隔哨兵；
+ * 线性状态机识别跨物理行定位（`H/f/d`）、清屏（`2J/3J`）与相对垂直行移动（`A/B/E/F`，含省略参数默认 1），
+ * 在换行推进递增物理行号（严禁清零 `currentRow`），插入 `\u0002` 物理行分隔哨兵；
  * 同行或行首首次定位不插入额外空行，保持 PSReadLine 行内重绘紧凑语义。
  */
 function markCrossRowCursorJumps(input: string): string {
   if (!input) return "";
-  let lastRow: number | null = null;
-  return input.replace(
-    /(\r?\n)|(?:\u001b\[|\u009b)(?:(?:\d+[EF]|2J)|(?:(\d+)(?:;\d+)?)?([Hf]))/g,
-    (match, newline: string | undefined, rowGroup: string | undefined, hfCmd: string | undefined) => {
-      if (newline !== undefined) {
-        lastRow = null;
-        return newline;
-      }
-      if (hfCmd === undefined) {
-        lastRow = null;
-        return REPLAY_CURSOR_JUMP_SENTINEL;
-      }
-      const nextRow = rowGroup !== undefined ? Number(rowGroup) : 1;
-      const crossedRow = lastRow !== null && Number.isFinite(nextRow) && nextRow !== lastRow;
-      lastRow = Number.isFinite(nextRow) ? nextRow : lastRow;
-      return crossedRow ? REPLAY_CURSOR_JUMP_SENTINEL : "";
+  let currentRow: number | null = null;
+  let lineHasVisibleContent = false;
+  let crossedNewline = false;
+  let out = "";
+  let lastIndex = 0;
+
+  const tokenRe = /(\r?\n)|(?:\u001b\[|\u009b)([0-9;?<>!=]*)([ -/]*)([@-~])/g;
+  const markPlainSegment = (plain: string): void => {
+    if (!plain) return;
+    if (/[^\r\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(plain)) {
+      lineHasVisibleContent = true;
     }
-  );
+    out += plain;
+  };
+
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(input)) !== null) {
+    markPlainSegment(input.slice(lastIndex, m.index));
+    lastIndex = tokenRe.lastIndex;
+
+    const newline = m[1];
+    if (newline !== undefined) {
+      if (currentRow !== null) {
+        currentRow += 1;
+      } else if (lineHasVisibleContent) {
+        crossedNewline = true;
+      }
+      lineHasVisibleContent = false;
+      out += newline;
+      continue;
+    }
+
+    const rawParams = m[2] ?? "";
+    const inter = m[3] ?? "";
+    const finalByte = m[4] ?? "";
+    const isPrivateOrInter = Boolean(inter) || /[?<>!=]/.test(rawParams);
+
+    if (!isPrivateOrInter && finalByte === "J" && (rawParams === "2" || rawParams === "3")) {
+      if (lineHasVisibleContent || currentRow !== null) {
+        out += REPLAY_CURSOR_JUMP_SENTINEL;
+      }
+      currentRow = null;
+      lineHasVisibleContent = false;
+      crossedNewline = false;
+      continue;
+    }
+
+    if (!isPrivateOrInter && (finalByte === "H" || finalByte === "f" || finalByte === "d")) {
+      const rowToken = finalByte === "d" ? rawParams : (rawParams.split(";", 1)[0] ?? "");
+      const parsedRow = rowToken === "" ? 1 : Number(rowToken);
+      const nextRow = Number.isFinite(parsedRow) ? (parsedRow <= 0 ? 1 : Math.floor(parsedRow)) : 1;
+      const crossedRow =
+        (currentRow !== null && nextRow !== currentRow) ||
+        (currentRow === null && crossedNewline && lineHasVisibleContent);
+      currentRow = nextRow;
+      crossedNewline = false;
+      if (crossedRow) {
+        out += REPLAY_CURSOR_JUMP_SENTINEL;
+        lineHasVisibleContent = false;
+      }
+      continue;
+    }
+
+    if (
+      !isPrivateOrInter &&
+      (finalByte === "A" || finalByte === "B" || finalByte === "E" || finalByte === "F")
+    ) {
+      const parsedStep = rawParams === "" ? 1 : Number(rawParams);
+      const step = Number.isFinite(parsedStep) ? (parsedStep <= 0 ? 1 : Math.floor(parsedStep)) : 1;
+      const delta = finalByte === "A" || finalByte === "F" ? -step : step;
+      if (currentRow !== null) {
+        currentRow = Math.max(1, currentRow + delta);
+      }
+      if (lineHasVisibleContent || currentRow !== null) {
+        out += REPLAY_CURSOR_JUMP_SENTINEL;
+        lineHasVisibleContent = false;
+      }
+      continue;
+    }
+
+    out += m[0];
+  }
+
+  markPlainSegment(input.slice(lastIndex));
+  return out;
 }
 
 /**
- * 在不跨越 `\u0002` 物理行边界的前提下处理孤立 `\r` 覆写，并将有效 `\u0002` 行跳转收敛为 `\r\n`。
+ * 在不跨越 `\u0002` 物理行边界的前提下处理孤立 `\r` 覆写（并清理跨行哨兵紧邻的前置 `\r`），
+ * 再将有效 `\u0002` 行跳转收敛为 `\r\n`。
  */
 function applyCursorJumpLineBoundaries(text: string): string {
   return text
     .replace(/(?:[^\r\n\u0002]*\r(?!\n))+(?=[^\r\n\u0002])/g, "")
+    .replace(/\r+(?=\u0002)/g, "")
     .replace(/(\r?\n|^)((?:\u001b\[[0-9;]*m)*)\u0002+/g, "$1$2")
     .replace(/([^\r\n])\u0002+/g, "$1\r\n")
     .replace(/\u0002+/g, "");
@@ -385,17 +455,17 @@ export function pruneTerminalReplaySnapshots(activeTabIds: Iterable<string>): vo
 export function stripConptyReplayClear(text: string): string {
   if (!text) return "";
   const marked = markCrossRowCursorJumps(text.replace(/\u0002/g, "")).replace(
-    /(?:\u001b\[|\u009b)(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|\??6n|\d+;\d+R)/g,
+    /(?:\u001b\[|\u009b)(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|(?:\d*)?[ABEFd]|\??6n|\d+;\d+R)/g,
     ""
   );
   return applyCursorJumpLineBoundaries(marked);
 }
 
-/** 判断帧文本是否为 ConPTY 恢复/尺寸重绘产生的清屏、绝对定位、DSR/CPR 或大段空行冗余帧（兼容 ESC [ 与 C1 \x9b）。 */
+/** 判断帧文本是否为 ConPTY 恢复/尺寸重绘产生的清屏、绝对/相对行定位、DSR/CPR 或大段空行冗余帧（兼容 ESC [ 与 C1 \x9b）。 */
 export function isConptyReplayRedrawFrame(text: string): boolean {
   if (!text) return false;
   return (
-    /(?:\u001b\[|\u009b)(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|\d+[dB]|\??6n|\d+;\d+R)/.test(text) ||
+    /(?:\u001b\[|\u009b)(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|(?:\d*)?[ABEFd]|\??6n|\d+;\d+R)/.test(text) ||
     /(?:[ \t]*\r?\n){4,}/.test(text)
   );
 }

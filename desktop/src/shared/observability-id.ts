@@ -21,7 +21,7 @@ export function findTraceRunById(
   const queryId = String(rawQueryId ?? "").trim();
   if (!queryId || traces.length === 0) return null;
 
-  const norm = (p?: string): string => (p ? p.replace(/\\/g, "/").toLowerCase() : "");
+  const norm = (p?: string): string => (p ? p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() : "");
   const normPref = norm(preferredProjectCwd);
 
   const pool = normPref
@@ -55,5 +55,8 @@ export function findTraceRunById(
   }
 
   const sameTraceMatches = pool.filter((item) => item.traceId === queryId);
-  return sameTraceMatches.length === 1 ? (sameTraceMatches[0] ?? null) : null;
+  if (sameTraceMatches.length !== 1) return null;
+  const only = sameTraceMatches[0];
+  if (!only || only.hasSiblingRuns || only.runIndex !== undefined) return null;
+  return only;
 }

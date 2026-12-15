@@ -27,6 +27,7 @@ import {
   MIN_AUX_PANE_WIDTH,
   clampRatio,
   clampSplitRatioForSize,
+  computeSplitAriaBounds,
   extractSessionPaneId,
   getPaneDockSide,
   isSessionPaneId,
@@ -1014,8 +1015,7 @@ export const CodeWorkspace: React.FC = () => {
     const secondChildAxis = availAfterGap - firstChildAxis;
     const minRatio = availAfterGap > 0 ? clampSplitRatioForSize(0.01, axisPx, minFirstPx, minSecondPx) : 0.12;
     const maxRatio = availAfterGap > 0 ? clampSplitRatioForSize(0.99, axisPx, minFirstPx, minSecondPx) : 0.88;
-    const minPct = Math.ceil(minRatio * 100);
-    const maxPct = Math.floor(maxRatio * 100);
+    const ariaBounds = computeSplitAriaBounds(minRatio, maxRatio);
 
     return (
       <div
@@ -1055,8 +1055,8 @@ export const CodeWorkspace: React.FC = () => {
                 true
               ),
             {
-              min: minPct <= maxPct ? minPct : 12,
-              max: minPct <= maxPct ? maxPct : 88,
+              min: ariaBounds.min,
+              max: ariaBounds.max,
               onDragStart: (e, parentEl) => {
                 setDockMenuPane(null);
                 setResizeDrag({

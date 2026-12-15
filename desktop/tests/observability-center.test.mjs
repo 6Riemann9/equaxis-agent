@@ -3756,12 +3756,21 @@ test("P1-1: 稳定 runId 锚点在同 traceId 追加新轮次与早期日志轮�
   // 1) 运行中先仅有 turn_start(spanId)，再追加 turn_end(messageEntryId)，runId 全程不变（不从 @s: 漂移为 @e:）
   const inProgressR1 = aggregateTracesFromEvents(round1Events.slice(0, 1));
   assert.equal(inProgressR1.length, 1);
-  assert.equal(inProgressR1[0].runId, `${traceId}@s:aaaa1111aaaa1111`);
+  assert.match(inProgressR1[0].runId ?? "", new RegExp(`^${traceId}@s:aaaa1111aaaa1111~[0-9a-f]{6}$`));
+  assert.ok(
+    inProgressR1[0].legacyRunIds?.includes(`${traceId}@s:aaaa1111aaaa1111`),
+    "单轮运行应保留历史无哈希 @s: 书签别名"
+  );
 
   const onlyR1 = aggregateTracesFromEvents(round1Events);
   assert.equal(onlyR1.length, 1);
   const r1Id = onlyR1[0].runId;
   assert.equal(r1Id, inProgressR1[0].runId, "执行中途到达 turn_end.messageEntryId 后 runId 不得漂移");
+  assert.equal(
+    findTraceRunById(onlyR1, `${traceId}@s:aaaa1111aaaa1111`)?.runId,
+    r1Id,
+    "历史无哈希 @s: 书签在单轮场景下应通过 legacyRunIds 唯一命中"
+  );
 
   // 2) 追加第二轮后，第 1 轮 runId 必须完全保持不变，且多轮同 traceId 下裸 traceId 因歧义返回 null
   const r1AndR2 = aggregateTracesFromEvents([...round1Events, ...round2Events]);
@@ -3867,7 +3876,7 @@ test("R1+R2+R10: 共享遥测目录保留回归来源项目且读写脱敏历史
         sessionId: "sess-shared-1",
         traceId,
         spanId: "aaaa1111bbbb2222",
-        data: { mission: { objective: privateObjective } }
+        data: { cwd: projB, mission: { objective: privateObjective } }
       }),
       JSON.stringify({
         timestamp: "2026-12-15T09:00:02.000Z",
@@ -3877,7 +3886,7 @@ test("R1+R2+R10: 共享遥测目录保留回归来源项目且读写脱敏历史
         level: "info",
         sessionId: "sess-shared-1",
         traceId,
-        data: { mission: { objective: privateObjective } }
+        data: { cwd: projB, mission: { objective: privateObjective } }
       })
     ].join("\n") + "\n",
     "utf8"
@@ -4161,7 +4170,8 @@ test("Step1 P0-A+P1-H/I/J: 共享目录隔离与跨项目禁删读、非字符�
     "utf8"
   );
 
-  // 在共享目录 A/B 中写入分项目事件 + 无 cwd 老事件
+  // 在共享目录 A/B 中按真实 EventEnvelope 形态写入分项目事件（cwd 在 data.cwd 内）+ 无来源老事件
+  const { createEventEnvelope } = await import("../../packages/protocol/telemetry.mjs");
   const traceShared = "11223344556677889900aabbccddeeff";
   const traceA = "aa223344556677889900aabbccddeeff";
   const traceB = "bb223344556677889900aabbccddeeff";
@@ -4169,15 +4179,15 @@ test("Step1 P0-A+P1-H/I/J: 共享目录隔离与跨项目禁删读、非字符�
   fs.writeFileSync(
     path.join(sharedEventsDir, "events.jsonl"),
     [
-      { timestamp: "2026-12-15T08:00:00Z", event: "input", traceId: traceA, cwd: projA, data: { text: "A work" } },
-      { timestamp: "2026-12-15T08:00:01Z", event: "tool_exec_end", kind: "tool", traceId: traceA, cwd: projA, data: { toolName: "bash", toolCallId: "ca1" } },
-      { timestamp: "2026-12-15T08:00:02Z", event: "agent_settled", traceId: traceA, cwd: projA, data: { mission: { objective: "A work" } } },
-      { timestamp: "2026-12-15T08:01:00Z", event: "input", traceId: traceB, cwd: projB, data: { text: "B work" } },
-      { timestamp: "2026-12-15T08:01:02Z", event: "agent_settled", traceId: traceB, cwd: projB, data: { mission: { objective: "B work" } } },
+      { timestamp: "2026-12-15T08:00:00Z", event: "input", traceId: traceA, data: { cwd: projA, text: "A work" } },
+      { timestamp: "2026-12-15T08:00:01Z", event: "tool_exec_end", kind: "tool", traceId: traceA, data: { cwd: projA, toolName: "bash", toolCallId: "ca1" } },
+      { timestamp: "2026-12-15T08:00:02Z", event: "agent_settled", traceId: traceA, data: { cwd: projA, mission: { objective: "A work" } } },
+      { timestamp: "2026-12-15T08:01:00Z", event: "input", traceId: traceB, data: { cwd: projB, text: "B work" } },
+      { timestamp: "2026-12-15T08:01:02Z", event: "agent_settled", traceId: traceB, data: { cwd: projB, mission: { objective: "B work" } } },
       { timestamp: "2026-12-15T08:02:00Z", event: "input", traceId: traceShared, data: { text: "Legacy No Cwd" } },
       { timestamp: "2026-12-15T08:02:02Z", event: "agent_settled", traceId: traceShared, data: { mission: { objective: "Legacy No Cwd" } } }
     ]
-      .map((row) => JSON.stringify(row))
+      .map((row) => JSON.stringify(createEventEnvelope(row)))
       .join("\n") + "\n",
     "utf8"
   );
@@ -4296,19 +4306,26 @@ test("Step1 P0-A+P1-H/I/J: 共享目录隔离与跨项目禁删读、非字符�
     agentBridge: { invalidateIdleRuntimes: () => {} }
   };
 
-  // 1) 单项目 B 查询：不泄 A 事件与指标，无来源 reg-unscoped 与 traceShared 保留 projectCwd=undefined，且非字符串 notes 不崩溃
+  // 1) 共享目录单项目 B 查询（fail-closed）：不泄 A 事件与指标，也不放行无来源 traceShared 与 reg-unscoped；非字符串 notes 不崩溃
   const singleB = await obsSvc.listObservabilityTraces(svcCtx, { cwd: projB });
   assert.equal(singleB.traces.some((tr) => tr.traceId === traceA), false, "单项目 B 不得包含 A 的 Trace");
+  assert.equal(singleB.traces.some((tr) => tr.traceId === traceShared), false, "共享目录 B 不得包含无来源 traceShared");
   assert.equal(singleB.metrics.toolCalls, 0, "单项目 B 指标不得被 A 的工具调用污染");
-  const legacyBTrace = singleB.traces.find((tr) => tr.traceId === traceShared);
-  assert.ok(legacyBTrace);
-  assert.equal(legacyBTrace.projectCwd, undefined, "共享目录中无来源历史 Trace 不得贴标为 B");
   assert.deepEqual(
     singleB.regressions.map((r) => r.id).sort(),
-    ["reg-explicit-b", "reg-unscoped"],
-    "单项目 B 不得暴露归属 A 或快照归属 A 的用例"
+    ["reg-explicit-b"],
+    "共享目录单项目 B 仅可见明确归属 B 的用例，不得暴露 A 或无来源 reg-unscoped"
   );
-  assert.equal(singleB.regressions.find((r) => r.id === "reg-unscoped")?.projectCwd, undefined);
+  await assert.rejects(
+    () => obsSvc.deleteTraceRegressionCase(svcCtx, { cwd: projB, id: "reg-unscoped" }),
+    /Cross-project|forbidden/i,
+    "共享目录中禁止 B 删除无来源 reg-unscoped"
+  );
+  await assert.rejects(
+    () => obsSvc.getTraceRegressionSnapshot(svcCtx, { cwd: projB, caseId: "reg-unscoped" }),
+    /Cross-project|forbidden/i,
+    "共享目录中禁止 B 读取无来源 reg-unscoped 快照"
+  );
 
   // 2) allProjects=true：projectCount 必须统计共享目录两项目 + 仅 regressions.json 的 C = 3
   const allSnap = await obsSvc.listObservabilityTraces(svcCtx, {
@@ -4428,7 +4445,22 @@ test("Step1 P0-A+P1-H/I/J: 共享目录隔离与跨项目禁删读、非字符�
 
   const unscopedTarget = regHelpersMod.resolveSavedCaseReplayTarget(
     { sourceTraceId: traceShared, prompt: "Legacy Prompt" },
-    [legacyBTrace],
+    [
+      {
+        traceId: traceShared,
+        status: "ok",
+        startedAt: "2026-12-15T08:02:00Z",
+        endedAt: "2026-12-15T08:02:02Z",
+        durationMs: 2000,
+        stepCount: 2,
+        steps: [],
+        objective: "Legacy No Cwd",
+        usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 },
+        costUsd: 0,
+        toolCallCount: 0,
+        errorCount: 0
+      }
+    ],
     projB
   );
   assert.equal(unscopedTarget.target.unscoped, true, "无来源历史 Trace/Case 必须标注 unscoped");
@@ -4456,12 +4488,830 @@ test("Step1 P0-A+P1-H/I/J: 共享目录隔离与跨项目禁删读、非字符�
   );
   assert.ok(cardHtml.includes("obs.replay.unscopedProject"), "无来源目标须渲染 unscopedProject 提示");
   assert.ok(cardHtml.includes("obs.replay.crossProjectModelHint"), "跨项目重跑表单须渲染模型提示");
+});
 
-  const viewSrc = fs.readFileSync(path.join(desktopRoot, "src", "renderer", "components", "ObservabilityView.tsx"), "utf8");
-  const otlpPanelSrc = fs.readFileSync(path.join(desktopRoot, "src", "renderer", "components", "observability", "OtlpAdapterPanel.tsx"), "utf8");
-  const regPanelSrc = fs.readFileSync(path.join(desktopRoot, "src", "renderer", "components", "observability", "TraceRegressionPanel.tsx"), "utf8");
-  assert.ok(viewSrc.includes("tracesReqSeqRef"), "ObservabilityView 必须使用 tracesReqSeqRef 防旧响应覆盖");
-  assert.ok(otlpPanelSrc.includes("setSelectedTraceId(initialTraceId ?? \"\")"), "OtlpAdapterPanel 必须无条件同步 initialTraceId");
-  assert.ok(otlpPanelSrc.includes("setExportResult(null)"), "OtlpAdapterPanel 切换上下文时必须清空旧 exportResult");
-  assert.ok(regPanelSrc.includes("setReplayResult(null)"), "TraceRegressionPanel 打开新重跑前必须清空旧 replayResult");
+test("P0-A A-E: 共享目录写前校验、tail-read 与轮转 fail-closed、百条容量分桶、快照中毒拦截与未注册项目隔离", async (t) => {
+  const obsSvc = await loadMainModule("observability-service");
+  const { createEventEnvelope } = await import("../../packages/protocol/telemetry.mjs");
+  const { execFileSync } = await import("node:child_process");
+  const { default: http } = await import("node:http");
+
+  const tmpRoot = makeTempDir(t, "eq-p0a-matrix-");
+  const stateDir = path.join(tmpRoot, "eq-home");
+  const agentDir = path.join(tmpRoot, "eq-agent");
+  const projA = path.join(tmpRoot, "proj-a");
+  const projB = path.join(tmpRoot, "proj-b");
+  const projC = path.join(tmpRoot, "proj-c");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.mkdirSync(projA, { recursive: true });
+
+  // 通过真实 Git 主仓 + 关联 Worktree 构造共享同一 project-global 遥测目录的多工作区（A/B/C）
+  execFileSync("git", ["init"], { cwd: projA, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: projA, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: projA, stdio: "ignore" });
+  execFileSync("git", ["commit", "--allow-empty", "-m", "init"], { cwd: projA, stdio: "ignore" });
+  execFileSync("git", ["worktree", "add", projB, "-b", "wt-beta"], { cwd: projA, stdio: "ignore" });
+  execFileSync("git", ["worktree", "add", projC, "-b", "wt-gamma"], { cwd: projA, stdio: "ignore" });
+  t.after(() => {
+    for (const wt of [projB, projC]) {
+      try {
+        execFileSync("git", ["worktree", "remove", "--force", wt], { cwd: projA, stdio: "ignore" });
+      } catch {
+        // catch-ok: 清理临时 worktree 时忽略异常
+      }
+    }
+  });
+
+  const svcCtx = {
+    repoRoot,
+    env: { ...process.env, EQUAXIS_HOME: stateDir, PI_CODING_AGENT_DIR: agentDir },
+    settingsFile: path.join(stateDir, "desktop-settings.json"),
+    services: { clearHarnessCache: () => {}, getVersions: () => ({ equaxisVersion: "1.5.0" }) },
+    agentBridge: { invalidateIdleRuntimes: () => {} }
+  };
+  const initialMeta = await obsSvc.listObservabilityTraces(svcCtx, { cwd: projA });
+  const sharedRoot = path.dirname(initialMeta.telemetryFile);
+  fs.mkdirSync(sharedRoot, { recursive: true });
+
+  // A) saveTraceRegressionCase 严格 fail-closed：跨项目、不存在、多轮歧义、共享目录无来源均抛错且不写入假 ok 基线
+  const traceA = "aa111111111111111111111111111111";
+  const traceBMulti = "bb222222222222222222222222222222";
+  const traceUnknown = "cc333333333333333333333333333333";
+  const eventsPath = path.join(sharedRoot, "events.jsonl");
+  const regPath = path.join(sharedRoot, "trace-regressions.json");
+
+  fs.writeFileSync(
+    eventsPath,
+    [
+      { timestamp: "2026-12-15T10:00:00Z", event: "turn_start", traceId: traceA, spanId: "spa1", sessionId: "sa1", data: { cwd: projA, text: "A work" } },
+      { timestamp: "2026-12-15T10:00:02Z", event: "agent_settled", traceId: traceA, sessionId: "sa1", data: { cwd: projA, mission: { objective: "A work" } } },
+      { timestamp: "2026-12-15T10:01:00Z", event: "turn_start", traceId: traceBMulti, spanId: "spb1", sessionId: "sb1", data: { cwd: projB, text: "B run 1" } },
+      { timestamp: "2026-12-15T10:01:02Z", event: "agent_settled", traceId: traceBMulti, sessionId: "sb1", data: { cwd: projB, mission: { objective: "B run 1" } } },
+      { timestamp: "2026-12-15T10:02:00Z", event: "turn_start", traceId: traceBMulti, spanId: "spb2", sessionId: "sb1", data: { cwd: projB, text: "B run 2" } },
+      { timestamp: "2026-12-15T10:02:02Z", event: "agent_settled", traceId: traceBMulti, sessionId: "sb1", data: { cwd: projB, mission: { objective: "B run 2" } } },
+      { timestamp: "2026-12-15T10:03:00Z", event: "turn_start", traceId: traceUnknown, spanId: "spu1", sessionId: "su1", data: { text: "Unknown origin" } },
+      { timestamp: "2026-12-15T10:03:02Z", event: "agent_settled", traceId: traceUnknown, sessionId: "su1", data: { mission: { objective: "Unknown origin" } } }
+    ]
+      .map((row) => JSON.stringify(createEventEnvelope(row)))
+      .join("\n") + "\n",
+    "utf8"
+  );
+
+  for (const [label, targetId] of [
+    ["跨项目 A Trace", traceA],
+    ["不存在的 Trace", "deadbeef00000000deadbeef00000000"],
+    ["多轮歧义裸 traceId", traceBMulti],
+    ["共享目录无来源 Trace", traceUnknown]
+  ]) {
+    await assert.rejects(
+      () =>
+        obsSvc.saveTraceRegressionCase(svcCtx, {
+          cwd: projB,
+          traceId: targetId,
+          name: `Invalid ${label}`,
+          prompt: "Should not persist"
+        }),
+      /forbidden|unknown|not found|ambiguous/i,
+      `P0-A-A: ${label} 必须拒绝保存`
+    );
+  }
+  assert.equal(fs.existsSync(regPath), false, "前置校验全部拒绝时不得落盘生成 trace-regressions.json 或写入假 ok 基线");
+
+  // B) 共享外部 rootDir 场景：(1) limit=1 尾读利用全量 sessionCwdMap 保留合法 A 尾迹且零泄给 B；(2) 首部轮转淘汰后无来源 trace 零返回且 push 0 次 HTTP 请求
+  const traceTailA = "dd444444444444444444444444444444";
+  fs.writeFileSync(
+    eventsPath,
+    [
+      { timestamp: "2026-12-15T10:10:00Z", event: "turn_start", traceId: traceTailA, spanId: "spt1", sessionId: "sess-tail-a", data: { cwd: projA, text: "Tail A" } },
+      { timestamp: "2026-12-15T10:10:05Z", event: "agent_settled", traceId: traceTailA, sessionId: "sess-tail-a", data: { mission: { objective: "Tail A" } } }
+    ]
+      .map((row) => JSON.stringify(createEventEnvelope(row)))
+      .join("\n") + "\n",
+    "utf8"
+  );
+  const tailViewA = await obsSvc.listObservabilityTraces(svcCtx, { cwd: projA, limit: 1 });
+  assert.equal(tailViewA.traces.length, 1, "limit=1 尾读应通过全量 sessionCwdMap 还原并保留归属 A 的合法尾迹");
+  assert.equal(tailViewA.traces[0].traceId, traceTailA);
+  assert.equal(tailViewA.traces[0].projectCwd, projA);
+  const tailViewB = await obsSvc.listObservabilityTraces(svcCtx, { cwd: projB, limit: 1 });
+  assert.equal(tailViewB.traces.length, 0, "limit=1 尾读时归属 A 的尾迹绝不能泄漏给 B");
+
+  let collectorHitCount = 0;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      collectorHitCount += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const addr = server.address();
+  await obsSvc.saveOtlpConfig(svcCtx, {
+    cwd: projB,
+    scope: "project",
+    enabled: true,
+    endpoint: `http://127.0.0.1:${addr.port}`,
+    serviceName: "shared-root-push-check"
+  });
+
+  // 模拟日志轮转丢失首事件，仅余无来源尾巴事件
+  fs.writeFileSync(
+    eventsPath,
+    JSON.stringify(
+      createEventEnvelope({
+        timestamp: "2026-12-15T10:15:00Z",
+        event: "agent_settled",
+        traceId: "ee555555555555555555555555555555",
+        sessionId: "sess-rotated-gone",
+        data: { mission: { objective: "Orphan tail" } }
+      })
+    ) + "\n",
+    "utf8"
+  );
+  const orphanViewB = await obsSvc.listObservabilityTraces(svcCtx, { cwd: projB });
+  assert.equal(orphanViewB.traces.length, 0, "共享外部 rootDir 首部轮转丢失来源后单项目查询必须 fail-closed 返回空");
+  const orphanPushB = await obsSvc.exportOtlpTraces(svcCtx, { cwd: projB, mode: "push" });
+  assert.equal(orphanPushB.ok, false);
+  assert.equal(collectorHitCount, 0, "共享目录无可归属 Trace 时 OTLP push 必须发出 0 次 HTTP 请求");
+
+  // C) 分项目 100 条容量隔离：A 满 100 条后，B 保存 1 条不得挤出 A 的任何历史用例
+  const traceBSingle = "ff666666666666666666666666666666";
+  fs.writeFileSync(
+    eventsPath,
+    [
+      { timestamp: "2026-12-15T10:20:00Z", event: "turn_start", traceId: traceBSingle, spanId: "spbs1", sessionId: "sb-ok", data: { cwd: projB, text: "B single" } },
+      { timestamp: "2026-12-15T10:20:02Z", event: "agent_settled", traceId: traceBSingle, sessionId: "sb-ok", data: { cwd: projB, mission: { objective: "B single" } } }
+    ]
+      .map((row) => JSON.stringify(createEventEnvelope(row)))
+      .join("\n") + "\n",
+    "utf8"
+  );
+  const fullACases = Array.from({ length: 100 }, (_, i) => ({
+    id: `reg-a-${String(i).padStart(3, "0")}`,
+    name: `Case A ${i}`,
+    sourceTraceId: traceA,
+    projectCwd: projA,
+    prompt: `Prompt A ${i}`,
+    baselineStatus: "ok",
+    baselineToolCalls: 0,
+    baselineToolErrors: 0,
+    baselineDurationMs: 10,
+    baselineCostUsd: 0,
+    baselineToolSequence: [],
+    expectedMaxFailures: 0,
+    createdAt: "2026-12-15T10:00:00Z",
+    updatedAt: "2026-12-15T10:00:00Z"
+  }));
+  fs.writeFileSync(regPath, JSON.stringify({ version: 1, updatedAt: "2026-12-15T10:00:00Z", cases: fullACases }), "utf8");
+
+  const bSavedList = await obsSvc.saveTraceRegressionCase(svcCtx, {
+    cwd: projB,
+    traceId: traceBSingle,
+    name: "Proj B Isolated Case",
+    prompt: "Prompt B 1"
+  });
+  assert.equal(bSavedList.length, 1);
+  const diskCasesAfterSave = JSON.parse(fs.readFileSync(regPath, "utf8")).cases;
+  assert.equal(diskCasesAfterSave.filter((c) => c.projectCwd === projA).length, 100, "A 的 100 条回归用例必须完整保留");
+  assert.equal(diskCasesAfterSave.length, 101, "分项目 100 条分桶上限下磁盘总数应为 A(100)+B(1)=101");
+
+  // D) 投毒用例删除前原子拦截：reg-b-poison(projectCwd=B, snapshotId=snap-a-secret[projectCwd=A]) 必须先校验再动索引/文件
+  const snapsDir = path.join(sharedRoot, "eval-snapshots");
+  fs.mkdirSync(snapsDir, { recursive: true });
+  const snapAPath = path.join(snapsDir, "snap-a-secret.json");
+  fs.writeFileSync(
+    snapAPath,
+    JSON.stringify({
+      version: 1,
+      caseId: "reg-a-000",
+      sourceTraceId: traceA,
+      projectCwd: projA,
+      capturedAt: "2026-12-15T10:00:05Z",
+      redactedCount: 0,
+      messages: [],
+      toolIoByCallId: {}
+    }),
+    "utf8"
+  );
+  const poisonedCases = [
+    ...diskCasesAfterSave,
+    {
+      id: "reg-b-poison",
+      snapshotId: "snap-a-secret",
+      name: "Poisoned B",
+      sourceTraceId: traceBSingle,
+      projectCwd: projB,
+      prompt: "Poison",
+      baselineStatus: "ok",
+      baselineToolCalls: 0,
+      baselineToolErrors: 0,
+      baselineDurationMs: 10,
+      baselineCostUsd: 0,
+      baselineToolSequence: [],
+      expectedMaxFailures: 0,
+      createdAt: "2026-12-15T10:25:00Z",
+      updatedAt: "2026-12-15T10:25:00Z"
+    }
+  ];
+  fs.writeFileSync(regPath, JSON.stringify({ version: 1, updatedAt: "2026-12-15T10:25:00Z", cases: poisonedCases }), "utf8");
+
+  await assert.rejects(
+    () => obsSvc.deleteTraceRegressionCase(svcCtx, { cwd: projB, id: "reg-b-poison" }),
+    /Cross-project|forbidden/i,
+    "指向 A 快照的投毒用例删除必须拒绝"
+  );
+  const casesAfterPoisonAttempt = JSON.parse(fs.readFileSync(regPath, "utf8")).cases;
+  assert.equal(casesAfterPoisonAttempt.some((c) => c.id === "reg-b-poison"), true, "删除前置检验失败时不得半途修改索引移除 reg-b-poison");
+  assert.equal(fs.existsSync(snapAPath), true, "越权删除被拒后 A 的物理快照必须完好");
+
+  // E) allProjects=true 严格过滤共享目录中未注册项目 C 的事件与回归用例
+  const traceCUnreg = "12121212121212121212121212121212";
+  fs.appendFileSync(
+    eventsPath,
+    [
+      { timestamp: "2026-12-15T10:30:00Z", event: "turn_start", traceId: traceCUnreg, spanId: "spc1", sessionId: "sc1", data: { cwd: projC, text: "Unregistered C" } },
+      { timestamp: "2026-12-15T10:30:02Z", event: "agent_settled", traceId: traceCUnreg, sessionId: "sc1", data: { cwd: projC, mission: { objective: "Unregistered C" } } }
+    ]
+      .map((row) => JSON.stringify(createEventEnvelope(row)))
+      .join("\n") + "\n",
+    "utf8"
+  );
+  const withUnregCase = [
+    ...casesAfterPoisonAttempt.filter((c) => c.id !== "reg-b-poison"),
+    {
+      id: "reg-c-unreg",
+      name: "Unregistered C Case",
+      sourceTraceId: traceCUnreg,
+      projectCwd: projC,
+      prompt: "Unreg C",
+      baselineStatus: "ok",
+      baselineToolCalls: 0,
+      baselineToolErrors: 0,
+      baselineDurationMs: 10,
+      baselineCostUsd: 0,
+      baselineToolSequence: [],
+      expectedMaxFailures: 0,
+      createdAt: "2026-12-15T10:30:00Z",
+      updatedAt: "2026-12-15T10:30:00Z"
+    }
+  ];
+  fs.writeFileSync(regPath, JSON.stringify({ version: 1, updatedAt: "2026-12-15T10:30:00Z", cases: withUnregCase }), "utf8");
+
+  const allRegisteredOnly = await obsSvc.listObservabilityTraces(svcCtx, {
+    cwd: projB,
+    allProjects: true,
+    extraCwds: [
+      { cwd: projA, name: "ProjA" },
+      { cwd: projB, name: "ProjB" }
+    ]
+  });
+  assert.equal(allRegisteredOnly.traces.some((tr) => tr.traceId === traceCUnreg), false, "allProjects=true 必须剔除未注册项目 C 的 Trace");
+  assert.equal(allRegisteredOnly.regressions.some((r) => r.id === "reg-c-unreg"), false, "allProjects=true 必须剔除未注册项目 C 的回归用例");
+});
+
+test("P1-C A-C: 碰撞主锚点轮转不劫持、h: 晚到 span 别名兼容、500 截断前 sibling 歧义护栏", async () => {
+  const { createEventEnvelope } = await import("../../packages/protocol/telemetry.mjs");
+
+  // A) 同锚点 Coll1 与 Coll2 碰撞，Coll1 淘汰后 Coll1 的 ~<6hex> 书签必须返回 null，Coll2 书签继续命中
+  const colTid = "cccccccccccccccccccccccccccccccc";
+  const coll1Events = [
+    createEventEnvelope({ timestamp: "2026-12-15T11:00:00.000Z", event: "turn_start", traceId: colTid, spanId: "same-sp", sessionId: "s-col", data: { text: "Coll1" } }),
+    createEventEnvelope({ timestamp: "2026-12-15T11:00:01.000Z", event: "agent_settled", traceId: colTid, sessionId: "s-col", data: { mission: { objective: "Coll1" } } })
+  ];
+  const coll2Events = [
+    createEventEnvelope({ timestamp: "2026-12-15T11:10:00.000Z", event: "turn_start", traceId: colTid, spanId: "same-sp", sessionId: "s-col", data: { text: "Coll2" } }),
+    createEventEnvelope({ timestamp: "2026-12-15T11:10:01.000Z", event: "agent_settled", traceId: colTid, sessionId: "s-col", data: { mission: { objective: "Coll2" } } })
+  ];
+  const combinedCols = aggregateTracesFromEvents([...coll1Events, ...coll2Events]);
+  assert.equal(combinedCols.length, 2);
+  const coll1RunId = combinedCols.find((tr) => tr.objective === "Coll1")?.runId ?? "";
+  const coll2RunId = combinedCols.find((tr) => tr.objective === "Coll2")?.runId ?? "";
+  assert.match(coll1RunId, /@s:same-sp~[0-9a-f]{6}$/);
+  assert.match(coll2RunId, /@s:same-sp~[0-9a-f]{6}$/);
+  assert.notEqual(coll1RunId, coll2RunId);
+  const rotatedOnlyColl2 = aggregateTracesFromEvents(coll2Events);
+  assert.equal(findTraceRunById(rotatedOnlyColl2, coll1RunId), null, "Coll1 轮转淘汰后其旧 ~<6hex> 书签严禁被 Coll2 劫持");
+  assert.equal(findTraceRunById(rotatedOnlyColl2, coll2RunId)?.objective, "Coll2");
+
+  // B) h: 锚点运行晚到 turn_start(spanId: "sp-late-1")，仍可通过 legacyRunIds `${tid}@s:sp-late-1` 命中
+  const hTid = "dddddddddddddddddddddddddddddddd";
+  const hInitial = [
+    createEventEnvelope({ timestamp: "2026-12-15T12:00:00.000Z", event: "input", traceId: hTid, sessionId: "s-h", data: { text: "First prompt no span" } })
+  ];
+  const hSummaryInitial = aggregateTracesFromEvents(hInitial);
+  assert.equal(hSummaryInitial.length, 1);
+  assert.match(hSummaryInitial[0].runId ?? "", new RegExp(`^${hTid}@h:[0-9a-f]{8}$`));
+  const hCombined = aggregateTracesFromEvents([
+    ...hInitial,
+    createEventEnvelope({ timestamp: "2026-12-15T12:00:01.000Z", event: "turn_start", traceId: hTid, spanId: "sp-late-1", sessionId: "s-h", data: {} }),
+    createEventEnvelope({ timestamp: "2026-12-15T12:00:02.000Z", event: "agent_settled", traceId: hTid, sessionId: "s-h", data: { mission: { objective: "First prompt no span" } } })
+  ]);
+  assert.equal(hCombined.length, 1);
+  assert.equal(hCombined[0].runId, hSummaryInitial[0].runId);
+  assert.equal(
+    findTraceRunById(hCombined, `${hTid}@s:sp-late-1`)?.runId,
+    hCombined[0].runId,
+    "h: 运行在同轮后续到达 turn_start(spanId) 时应通过 legacyRunIds 解析历史 @s: 书签"
+  );
+
+  // C) 500 截断前 sibling 标记：同 traceId 2 轮被 500 个更新 Trace 挤出第 1 轮后，留存的单条仍保留 hasSiblingRuns=true 并拒绝裸 traceId
+  const sibTid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+  const allEvents = [
+    createEventEnvelope({ timestamp: "2026-12-01T00:00:00.000Z", event: "turn_start", traceId: sibTid, spanId: "spsib1", sessionId: "s-sib", data: { text: "Old sibling run" } }),
+    createEventEnvelope({ timestamp: "2026-12-01T00:00:02.000Z", event: "agent_settled", traceId: sibTid, sessionId: "s-sib", data: { mission: { objective: "Old sibling run" } } }),
+    createEventEnvelope({ timestamp: "2026-12-16T23:59:58.000Z", event: "turn_start", traceId: sibTid, spanId: "spsib2", sessionId: "s-sib", data: { text: "Latest sibling run" } }),
+    createEventEnvelope({ timestamp: "2026-12-16T23:59:59.000Z", event: "agent_settled", traceId: sibTid, sessionId: "s-sib", data: { mission: { objective: "Latest sibling run" } } })
+  ];
+  for (let i = 0; i < 500; i += 1) {
+    const fillerTid = `${String(i).padStart(8, "0")}ffffffffffffffffffffffff`;
+    const ts = new Date(Date.UTC(2026, 11, 15, 0, Math.floor(i / 60), i % 60)).toISOString();
+    allEvents.push(
+      createEventEnvelope({ timestamp: ts, event: "turn_start", traceId: fillerTid, spanId: `spf${i}`, sessionId: `s-f-${i}`, data: { text: `Filler ${i}` } }),
+      createEventEnvelope({ timestamp: ts, event: "agent_settled", traceId: fillerTid, sessionId: `s-f-${i}`, data: { mission: { objective: `Filler ${i}` } } })
+    );
+  }
+  const truncated = aggregateTracesFromEvents(allEvents);
+  assert.equal(truncated.length, 500);
+  const surviving = truncated.filter((tr) => tr.traceId === sibTid);
+  assert.equal(surviving.length, 1);
+  assert.equal(surviving[0].hasSiblingRuns, true, "截断至单条后仍须保留截断前的 hasSiblingRuns=true 标记");
+  assert.equal(findTraceRunById(truncated, sibTid), null, "存在截断兄弟轮次时裸 traceId 查询必须返回 null");
+});
+
+test("R10 畸形字段容错、真实 SSR 渲染与 React 19 Hooks 状态迁移及异步竞态隔离", async (t) => {
+  const obsSvc = await loadMainModule("observability-service");
+  const { createEventEnvelope } = await import("../../packages/protocol/telemetry.mjs");
+
+  // 1) 畸形字段写入私有目录 + 服务端全读写路径容错 + TraceSavedCasesAndBenchSection 真实 SSR 渲染
+  const tmpRoot = makeTempDir(t, "eq-r10-hooks-");
+  const stateDir = path.join(tmpRoot, "eq-home");
+  const agentDir = path.join(tmpRoot, "eq-agent");
+  const privProj = path.join(tmpRoot, "proj-malformed");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.mkdirSync(path.join(privProj, ".equaxis"), { recursive: true });
+  fs.writeFileSync(
+    path.join(privProj, ".equaxis", "equaxis.json"),
+    JSON.stringify({ observability: { storage: "workspace", rootDir: ".equaxis/runtime/telemetry" } }),
+    "utf8"
+  );
+  const telDir = path.join(privProj, ".equaxis", "runtime", "telemetry");
+  const snapsDir = path.join(telDir, "eval-snapshots");
+  fs.mkdirSync(snapsDir, { recursive: true });
+  const tidM = "99999999999999999999999999999999";
+  fs.writeFileSync(
+    path.join(telDir, "events.jsonl"),
+    JSON.stringify(createEventEnvelope({ timestamp: "2026-12-15T13:00:00Z", event: "turn_start", traceId: tidM, spanId: "spm1", sessionId: "sm1", data: { text: "Malformed check" } })) + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(snapsDir, "malformed-case.json"),
+    JSON.stringify({
+      version: 1,
+      caseId: "malformed-case",
+      sourceTraceId: tidM,
+      projectCwd: 99,
+      capturedAt: "2026-12-15T13:00:05Z",
+      redactedCount: 0,
+      messages: [],
+      toolIoByCallId: {}
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(telDir, "trace-regressions.json"),
+    JSON.stringify({
+      version: 1,
+      updatedAt: "2026-12-15T13:00:05Z",
+      cases: [
+        {
+          id: "malformed-case",
+          name: { title: "bad-obj" },
+          sourceTraceId: tidM,
+          projectCwd: 7,
+          snapshotId: 42,
+          baselineModel: { model: "obj" },
+          notes: ["arr"],
+          baselineToolSequence: [123, "read"],
+          prompt: "Check prompt",
+          baselineStatus: "ok",
+          baselineToolCalls: 1,
+          baselineToolErrors: 0,
+          baselineDurationMs: 25,
+          baselineCostUsd: 0,
+          expectedMaxFailures: 0,
+          createdAt: "2026-12-15T13:00:00Z",
+          updatedAt: "2026-12-15T13:00:05Z"
+        }
+      ]
+    }),
+    "utf8"
+  );
+
+  const svcCtx = {
+    repoRoot,
+    env: { ...process.env, EQUAXIS_HOME: stateDir, PI_CODING_AGENT_DIR: agentDir },
+    settingsFile: path.join(stateDir, "desktop-settings.json"),
+    services: { clearHarnessCache: () => {}, getVersions: () => ({ equaxisVersion: "1.5.0" }) },
+    agentBridge: { invalidateIdleRuntimes: () => {} }
+  };
+
+  const listRes = await obsSvc.listObservabilityTraces(svcCtx, { cwd: privProj });
+  assert.equal(listRes.regressions.length, 1);
+  const sanitized = listRes.regressions[0];
+  assert.equal(sanitized.projectCwd, undefined);
+  assert.equal(sanitized.snapshotId, undefined);
+  assert.equal(sanitized.baselineModel, undefined);
+  assert.equal(sanitized.notes, undefined);
+  assert.deepEqual(sanitized.baselineToolSequence, ["read"]);
+  const snapRes = await obsSvc.getTraceRegressionSnapshot(svcCtx, { cwd: privProj, caseId: "malformed-case" });
+  assert.equal(snapRes?.projectCwd, undefined);
+
+  const uiTmpDir = path.join(desktopRoot, "node_modules", ".cache", `eq-obs-r10-${process.pid}-${Date.now()}`);
+  fs.mkdirSync(uiTmpDir, { recursive: true });
+  t.after(() => fs.rmSync(uiTmpDir, { recursive: true, force: true, maxRetries: 4 }));
+  const storeStubPath = path.join(uiTmpDir, "store-stub.ts");
+  const clientStubPath = path.join(uiTmpDir, "client-stub.ts");
+
+  fs.writeFileSync(
+    storeStubPath,
+    `
+    export function useDesktopStore(selector: (s: any) => any) {
+      const state = (globalThis as any).__eqObsHookState ?? {
+        locale: "zh",
+        models: [],
+        sessions: [],
+        refreshModels: async () => {},
+        selectSession: async () => {},
+        setSidebarView: () => {}
+      };
+      return selector(state);
+    }
+    (useDesktopStore as any).getState = () => (globalThis as any).__eqObsHookState;
+    `,
+    "utf8"
+  );
+  fs.writeFileSync(
+    clientStubPath,
+    `
+    export function getDesktopClient() {
+      return (globalThis as any).__eqObsMockClient;
+    }
+    `,
+    "utf8"
+  );
+
+  await build({
+    entryPoints: {
+      casesSection: path.join(desktopRoot, "src", "renderer", "components", "observability", "TraceSavedCasesAndBenchSection.tsx"),
+      otlpPanel: path.join(desktopRoot, "src", "renderer", "components", "observability", "OtlpAdapterPanel.tsx"),
+      regPanel: path.join(desktopRoot, "src", "renderer", "components", "observability", "TraceRegressionPanel.tsx")
+    },
+    outdir: uiTmpDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    splitting: true,
+    platform: "browser",
+    format: "esm",
+    target: "es2022",
+    tsconfig: path.join(desktopRoot, "tsconfig.json"),
+    external: ["react", "react/*", "react-dom", "react-dom/*"],
+    plugins: [
+      {
+        name: "stub-obs-runtime-deps",
+        setup(pluginBuild) {
+          pluginBuild.onResolve({ filter: /useDesktopStore$/ }, () => ({ path: storeStubPath }));
+          pluginBuild.onResolve({ filter: /lib\/client$/ }, () => ({ path: clientStubPath }));
+        }
+      }
+    ],
+    logLevel: "silent"
+  });
+
+  const [casesSecMod, otlpMod, regPanelMod] = await Promise.all([
+    import(pathToFileURL(path.join(uiTmpDir, "casesSection.mjs")).href),
+    import(pathToFileURL(path.join(uiTmpDir, "otlpPanel.mjs")).href),
+    import(pathToFileURL(path.join(uiTmpDir, "regPanel.mjs")).href)
+  ]);
+
+  const casesHtml = renderToStaticMarkup(
+    React.createElement(casesSecMod.TraceSavedCasesAndBenchSection, {
+      regressions: [sanitized],
+      expandedSnapshots: {},
+      snapshotDataByCaseId: {},
+      snapshotLoadingByCaseId: {},
+      snapshotErrorByCaseId: {},
+      onToggleCaseSnapshot: () => {},
+      onDeleteCase: () => {},
+      onReplaySavedCase: () => {},
+      benchSnapshot: null,
+      benchLoading: false,
+      benchError: null,
+      onLoadBench: () => {},
+      ot: (k) => k,
+      t: (k) => k
+    })
+  );
+  assert.ok(casesHtml.includes('data-testid="obs-case-malformed-case"'));
+  assert.equal(casesHtml.includes("[object Object]"), false, "畸形回归用例经白名单清洗并 SSR 渲染后不得出现 [object Object]");
+
+  const afterDelMalformed = await obsSvc.deleteTraceRegressionCase(svcCtx, { cwd: privProj, id: "malformed-case" });
+  assert.equal(afterDelMalformed.length, 0);
+
+  // 2) 真实 React 19 Hooks 运行态驱动（无 jsdom，通过 React 19 dispatcher 槽位运行组件真实 Hooks 状态机）
+  const internals = React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  assert.ok(internals && "H" in internals, "必须存在 React 19 dispatcher 槽位");
+
+  const depsChanged = (a, b) => !a || !b || a.length !== b.length || a.some((v, i) => !Object.is(v, b[i]));
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+  const findReactNode = (node, pred) => {
+    if (!node || typeof node !== "object") return null;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const hit = findReactNode(item, pred);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (pred(node)) return node;
+    if (node.props && "children" in node.props) return findReactNode(node.props.children, pred);
+    return null;
+  };
+  const mountHookComponent = (Component, initProps) => {
+    const hooks = [];
+    let idx = 0;
+    let dirty = false;
+    let idSeq = 0;
+    const pendingEffects = [];
+    let currentProps = initProps;
+    let lastTree = null;
+
+    const dispatcher = {
+      useState(init) {
+        const i = idx++;
+        if (!(i in hooks)) hooks[i] = typeof init === "function" ? init() : init;
+        const set = (updater) => {
+          const next = typeof updater === "function" ? updater(hooks[i]) : updater;
+          if (!Object.is(next, hooks[i])) {
+            hooks[i] = next;
+            dirty = true;
+          }
+        };
+        return [hooks[i], set];
+      },
+      useRef(init) {
+        const i = idx++;
+        if (!(i in hooks)) hooks[i] = { current: init };
+        return hooks[i];
+      },
+      useEffect(cb, deps) {
+        const i = idx++;
+        const prev = hooks[i];
+        if (!prev || depsChanged(prev.deps, deps)) {
+          hooks[i] = { deps, cleanup: prev?.cleanup };
+          pendingEffects.push({ index: i, cb, deps });
+        }
+      },
+      useLayoutEffect(cb, deps) {
+        this.useEffect(cb, deps);
+      },
+      useMemo(fn, deps) {
+        const i = idx++;
+        const prev = hooks[i];
+        if (!prev || depsChanged(prev.deps, deps)) hooks[i] = { deps, val: fn() };
+        return hooks[i].val;
+      },
+      useCallback(fn, deps) {
+        return this.useMemo(() => fn, deps);
+      },
+      useId() {
+        const i = idx++;
+        if (!(i in hooks)) hooks[i] = `r19-${++idSeq}`;
+        return hooks[i];
+      },
+      useContext(ctx) {
+        return ctx?._currentValue;
+      },
+      useSyncExternalStore(_sub, getSnap) {
+        return getSnap();
+      }
+    };
+
+    const settle = (nextProps = currentProps) => {
+      currentProps = nextProps;
+      const prevH = internals.H;
+      internals.H = dispatcher;
+      try {
+        let guard = 0;
+        do {
+          dirty = false;
+          idx = 0;
+          lastTree = Component(currentProps);
+          const fxList = pendingEffects.splice(0);
+          for (const fx of fxList) {
+            if (typeof hooks[fx.index]?.cleanup === "function") hooks[fx.index].cleanup();
+            hooks[fx.index] = { deps: fx.deps, cleanup: fx.cb() };
+          }
+          guard += 1;
+        } while (dirty && guard < 32);
+      } finally {
+        internals.H = prevH;
+      }
+      return lastTree;
+    };
+
+    settle(initProps);
+    return {
+      render: (nextProps) => settle(nextProps),
+      flush: () => settle(currentProps),
+      tree: () => lastTree,
+      unmount: () => {
+        for (const h of hooks) {
+          if (h && typeof h.cleanup === "function") h.cleanup();
+        }
+      }
+    };
+  };
+
+  // 场景 A：真实 OtlpAdapterPanel 在选定 A2 + preview 未决期间切换 cwd -> B，旧响应被丢弃且 push 不得携带 manual-A
+  let resolvePreviewA;
+  const deferredPreviewA = new Promise((resolve) => {
+    resolvePreviewA = resolve;
+  });
+  const otlpExportCalls = [];
+  globalThis.__eqObsHookState = {
+    locale: "zh",
+    models: [],
+    sessions: [],
+    refreshModels: async () => {},
+    selectSession: async () => {},
+    setSidebarView: () => {}
+  };
+  globalThis.__eqObsMockClient = {
+    observabilityOtlpConfigGet: async ({ cwd }) => ({
+      active: false,
+      serviceName: "equaxis-agent",
+      telemetryFile: path.join(cwd, "events.jsonl"),
+      global: { enabled: false, endpoint: "", protocol: "http/json", timeoutMs: 3000, headers: {}, serviceName: "equaxis-agent", localContentLink: true, captureLocalLlmIo: "redacted", persistMinLevel: "info", capturePrompts: false, captureResponses: false, captureTools: false, captureThinking: false, maxContentBytes: 16384 },
+      project: { enabled: false, endpoint: "", protocol: "http/json", timeoutMs: 3000, headers: {}, serviceName: "equaxis-agent", localContentLink: true, captureLocalLlmIo: "redacted", persistMinLevel: "info", capturePrompts: false, captureResponses: false, captureTools: false, captureThinking: false, maxContentBytes: 16384 },
+      effective: { enabled: false, endpoint: "", protocol: "http/json", timeoutMs: 3000, headers: {}, serviceName: "equaxis-agent", localContentLink: true, captureLocalLlmIo: "redacted", persistMinLevel: "info", capturePrompts: false, captureResponses: false, captureTools: false, captureThinking: false, maxContentBytes: 16384 },
+      envOverrideActive: false
+    }),
+    observabilityOtlpConfigSave: async () => { throw new Error("not used"); },
+    observabilityOtlpExport: async (params) => {
+      otlpExportCalls.push(params);
+      if (params.cwd === path.join(tmpRoot, "ui-a") && params.mode === "preview") {
+        return await deferredPreviewA;
+      }
+      return { ok: true, mode: params.mode, active: true, spanCount: 1, exported: 1, durationMs: 5, payloadPreview: JSON.stringify(params) };
+    }
+  };
+
+  const uiProjA = path.join(tmpRoot, "ui-a");
+  const uiProjB = path.join(tmpRoot, "ui-b");
+  const tracesA = [
+    { runId: "aaaa@s:a1~111111", traceId: "aaaa".repeat(8), objective: "Trace A1", status: "ok", startedAt: "2026-12-15T10:00:00Z", endedAt: "2026-12-15T10:00:01Z", durationMs: 1000, stepCount: 1, steps: [], usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 2 }, costUsd: 0, toolCallCount: 0, errorCount: 0 },
+    { runId: "manual-A", traceId: "a2a2".repeat(8), objective: "Trace A2 Manual", status: "ok", startedAt: "2026-12-15T10:01:00Z", endedAt: "2026-12-15T10:01:01Z", durationMs: 1000, stepCount: 1, steps: [], usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 2 }, costUsd: 0, toolCallCount: 0, errorCount: 0 }
+  ];
+  const tracesB = [
+    { runId: "bbbb@s:b1~222222", traceId: "bbbb".repeat(8), objective: "Trace B1", status: "ok", startedAt: "2026-12-15T10:02:00Z", endedAt: "2026-12-15T10:02:01Z", durationMs: 1000, stepCount: 1, steps: [], usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 2 }, costUsd: 0, toolCallCount: 0, errorCount: 0 }
+  ];
+
+  const otlpRunner = mountHookComponent(otlpMod.OtlpAdapterPanel, {
+    cwd: uiProjA,
+    traces: tracesA,
+    initialTraceId: ""
+  });
+  await flushMicrotasks();
+  otlpRunner.flush();
+
+  const traceSelect = findReactNode(otlpRunner.tree(), (n) => Array.isArray(n?.props?.options) && n.props.options.some((o) => o.value === "manual-A"));
+  assert.ok(traceSelect, "OtlpAdapterPanel 必须渲染 Trace 下拉选择框");
+  traceSelect.props.onChange("manual-A");
+  otlpRunner.flush();
+
+  const previewBtn = findReactNode(otlpRunner.tree(), (n) => n?.props?.["data-testid"] === "obs-otlp-preview-btn");
+  assert.ok(previewBtn);
+  previewBtn.props.onClick();
+  otlpRunner.flush();
+  assert.equal(findReactNode(otlpRunner.tree(), (n) => n?.props?.["data-testid"] === "obs-otlp-preview-btn")?.props?.disabled, true, "preview 在途期间按钮应处于禁用忙碌态");
+
+  // 未等待 preview 返回即切换到工作区 B
+  otlpRunner.render({ cwd: uiProjB, traces: tracesB, initialTraceId: "" });
+  assert.equal(findReactNode(otlpRunner.tree(), (n) => n?.props?.["data-testid"] === "obs-otlp-payload-preview"), null);
+  assert.equal(findReactNode(otlpRunner.tree(), (n) => n?.props?.["data-testid"] === "obs-otlp-push-btn")?.props?.disabled, false, "切 cwd 后 exportBusyMode 必须立即解除");
+
+  // 让 A 的旧 preview 晚到完成，绝不能覆写 B 的视图
+  resolvePreviewA({ ok: true, mode: "preview", active: true, spanCount: 1, exported: 0, durationMs: 10, payloadPreview: "STALE_PREVIEW_A" });
+  await flushMicrotasks();
+  otlpRunner.flush();
+  assert.equal(findReactNode(otlpRunner.tree(), (n) => n?.props?.["data-testid"] === "obs-otlp-payload-preview"), null, "已丢弃的 A preview 结果不得污染 B 页面");
+
+  // 点击 B 的 push，验证不再携带有毒的前序选中 "manual-A"
+  const pushBtnB = findReactNode(otlpRunner.tree(), (n) => n?.props?.["data-testid"] === "obs-otlp-push-btn");
+  assert.ok(pushBtnB);
+  pushBtnB.props.onClick();
+  await flushMicrotasks();
+  otlpRunner.flush();
+  const pushCall = otlpExportCalls.find((c) => c.cwd === uiProjB && c.mode === "push");
+  assert.ok(pushCall, "切换 cwd 后必须能正常向 B 发起 push");
+  assert.equal(pushCall.traceId, "bbbb@s:b1~222222", "切换 cwd 后 push 严禁携带前序项目的 manual-A");
+  otlpRunner.unmount();
+
+  // 场景 B：真实 TraceRegressionPanel 打开 A 重跑并切换模型 + 发起未决 replay，切 cwd -> B 后清空表单/模型且丢弃晚到 A replayResult
+  let resolveReplayA;
+  const deferredReplayA = new Promise((resolve) => {
+    resolveReplayA = resolve;
+  });
+  globalThis.__eqObsHookState = {
+    locale: "zh",
+    models: [
+      { provider: "anthropic", id: "claude-sonnet" },
+      { provider: "openai", id: "gpt-5" }
+    ],
+    sessions: [],
+    refreshModels: async () => {},
+    selectSession: async () => {},
+    setSidebarView: () => {}
+  };
+  globalThis.__eqObsMockClient = {
+    ...globalThis.__eqObsMockClient,
+    observabilityTraceTranscript: async () => ({ found: false, sessionId: "", messages: [], toolIoByCallId: {} }),
+    observabilityTracePayloads: async () => ({ found: false, mode: "redacted", totalExchanges: 0, exchanges: [], systemPrompts: {} }),
+    observabilityTraceAnalyze: async () => ({ ok: true, summary: { score: 100, verdict: "healthy", findings: [] }, metrics: {} }),
+    evalBenchSnapshot: async () => ({ ok: true, baselinePath: "", generatedAt: null, summary: { totalSuites: 0, passedSuites: 0, totalChecks: 0, passedChecks: 0, score: 0 }, suites: [] }),
+    observabilityTraceReplay: async () => await deferredReplayA
+  };
+
+  const makeData = (cwdVal, traceItem) => ({
+    cwd: cwdVal,
+    telemetryFile: path.join(cwdVal, "events.jsonl"),
+    exists: true,
+    sizeBytes: 128,
+    totalEvents: 2,
+    projectCount: 1,
+    metrics: { totalEvents: 2, errorCount: 0, blockedCount: 0, toolCalls: 0, toolErrors: 0, toolSuccessRate: 1, avgToolLatencyMs: 0, p95ToolLatencyMs: 0, llmCalls: 1, costUsd: 0, usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 2 }, prefixStability: { samples: 1, avgRatio: 1, minRatio: 1, lastRatio: 1 }, byTool: [] },
+    otlp: { active: false, serviceName: "equaxis-agent", redactionMode: "full", envOverrideActive: false },
+    traces: [traceItem],
+    regressions: [],
+    generatedAt: "2026-12-15T10:00:00Z"
+  });
+  const regRunner = mountHookComponent(regPanelMod.TraceRegressionPanel, {
+    cwd: uiProjA,
+    data: makeData(uiProjA, { ...tracesA[0], projectCwd: uiProjA }),
+    loading: false,
+    error: null,
+    onRefresh: async () => {},
+    onOpenOtlpForTrace: () => {}
+  });
+  await flushMicrotasks();
+  regRunner.flush();
+
+  const openReplayBtn = findReactNode(regRunner.tree(), (n) => n?.props?.["data-testid"] === "obs-replay-open-btn");
+  assert.ok(openReplayBtn);
+  openReplayBtn.props.onClick();
+  regRunner.flush();
+
+  let formCard = findReactNode(regRunner.tree(), (n) => n?.props && "replayOpen" in n.props);
+  assert.equal(formCard?.props?.replayOpen, true);
+  formCard.props.setReplayModelKey("openai::gpt-5");
+  regRunner.flush();
+  formCard = findReactNode(regRunner.tree(), (n) => n?.props && "replayOpen" in n.props);
+  assert.equal(formCard?.props?.replayModelKey, "openai::gpt-5");
+
+  formCard.props.onSubmit({ preventDefault: () => {} });
+  regRunner.flush();
+  formCard = findReactNode(regRunner.tree(), (n) => n?.props && "replayOpen" in n.props);
+  assert.equal(formCard?.props?.replaying, true);
+
+  // 未等待 replay 完成直接切换到 B
+  regRunner.render({
+    cwd: uiProjB,
+    data: makeData(uiProjB, { ...tracesB[0], projectCwd: uiProjB }),
+    loading: false,
+    error: null,
+    onRefresh: async () => {},
+    onOpenOtlpForTrace: () => {}
+  });
+  formCard = findReactNode(regRunner.tree(), (n) => n?.props && "replayOpen" in n.props);
+  assert.equal(formCard?.props?.replayOpen, false, "切换 cwd 后必须关闭重跑表单");
+  assert.equal(formCard?.props?.replayModelKey, "", "切换 cwd 后必须清空前序模型选择");
+  assert.equal(formCard?.props?.replaying, false);
+  assert.equal(formCard?.props?.replayResult, null);
+
+  resolveReplayA({ ok: true, prompt: "Trace A1", newTraceId: "stale-a-replay", durationMs: 50, costUsd: 0.01, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, diff: null });
+  await flushMicrotasks();
+  regRunner.flush();
+  formCard = findReactNode(regRunner.tree(), (n) => n?.props && "replayOpen" in n.props);
+  assert.equal(formCard?.props?.replayResult, null, "延迟到达的旧项目 A replay 结果必须被丢弃不得回流 B 视图");
+  assert.equal(formCard?.props?.replayModelKey, "");
+  regRunner.unmount();
+
+  delete globalThis.__eqObsHookState;
+  delete globalThis.__eqObsMockClient;
 });

@@ -112,6 +112,20 @@ export function clampSplitRatioForSize(
   return clampRatio(rawRatio, minR, maxR);
 }
 
+/** 计算分割线 aria-valuemin / aria-valuemax 百分比边界，当最小最大区间收敛于同一位置时返回等比锁定值 */
+export function computeSplitAriaBounds(
+  minRatio: number,
+  maxRatio: number
+): { min: number; max: number } {
+  const minPct = Math.ceil(minRatio * 100);
+  const maxPct = Math.floor(maxRatio * 100);
+  if (minPct <= maxPct) {
+    return { min: minPct, max: maxPct };
+  }
+  const lockedPct = Math.round(((minRatio + maxRatio) / 2) * 100);
+  return { min: lockedPct, max: lockedPct };
+}
+
 function countLeaves(node: SplitLayoutNode): number {
   return node.type === "leaf" ? 1 : countLeaves(node.first) + countLeaves(node.second);
 }
