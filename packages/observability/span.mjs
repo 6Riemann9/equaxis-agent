@@ -85,8 +85,11 @@ export function createSpanTracker({
         sessionId: fallbackSessionId
       };
     }
+    const wantsReset = next.reset === true;
     if (isValidTraceId(next.traceId)) {
       fallbackTraceId = next.traceId.trim().toLowerCase();
+    } else if (wantsReset) {
+      fallbackTraceId = generateTraceId();
     }
     if (Object.hasOwn(next, "parentSpanId")) {
       fallbackParentSpanId = isValidSpanId(next.parentSpanId)
@@ -94,6 +97,8 @@ export function createSpanTracker({
         : undefined;
     } else if (isValidSpanId(next.spanId)) {
       fallbackParentSpanId = next.spanId.trim().toLowerCase();
+    } else if (wantsReset) {
+      fallbackParentSpanId = undefined;
     }
     if (typeof next.sessionId === "string" && next.sessionId.trim()) {
       fallbackSessionId = next.sessionId.trim();
@@ -103,6 +108,33 @@ export function createSpanTracker({
       parentSpanId: fallbackParentSpanId,
       sessionId: fallbackSessionId
     };
+  }
+
+  /**
+   * 原地重绑未关闭活跃 Span 的追踪上下文（供 Pi 1.8.0 turn_start -> message_start(user) 阶段对齐队列 Trace）。
+   */
+  function rebindActiveSpanTrace(key, next = {}) {
+    const entry = activeByKey.get(String(key ?? ""));
+    if (!entry || entry.endedRecord) return null;
+    const payload = next && typeof next === "object" ? next : {};
+    if (isValidTraceId(payload.traceId)) {
+      entry.traceId = payload.traceId.trim().toLowerCase();
+    } else if (payload.reset === true) {
+      entry.traceId = fallbackTraceId;
+    }
+    if (Object.hasOwn(payload, "parentSpanId")) {
+      entry.parentSpanId = isValidSpanId(payload.parentSpanId)
+        ? payload.parentSpanId.trim().toLowerCase()
+        : undefined;
+    } else if (isValidSpanId(payload.spanId)) {
+      entry.parentSpanId = payload.spanId.trim().toLowerCase();
+    } else if (payload.reset === true) {
+      entry.parentSpanId = undefined;
+    }
+    if (typeof payload.sessionId === "string" && payload.sessionId.trim()) {
+      entry.sessionId = payload.sessionId.trim();
+    }
+    return entry.handle;
   }
 
   function removeKey(key) {
@@ -163,9 +195,13 @@ export function createSpanTracker({
     keyOrder.push(key);
 
     const handle = {
-      traceId,
+      get traceId() {
+        return state.traceId;
+      },
       spanId,
-      parentSpanId,
+      get parentSpanId() {
+        return state.parentSpanId;
+      },
       setAttribute(attrKey, value) {
         if (state.endedRecord) return handle;
         const cleanKey = String(attrKey ?? "").trim();
@@ -238,6 +274,7 @@ export function createSpanTracker({
       return fallbackSessionId;
     },
     setTraceContext,
+    rebindActiveSpanTrace,
     startSpan,
     getActiveSpan(key) {
       return activeByKey.get(String(key ?? ""))?.handle ?? null;

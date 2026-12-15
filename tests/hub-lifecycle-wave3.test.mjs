@@ -644,7 +644,7 @@ test("P1-2: 常驻 Pi RPC 逐轮同步 traceContext、warmPool.claim 热认领�
               type: "response",
               command: "get_commands",
               success: true,
-              data: { commands: [{ name: "equaxis-trace" }, { name: "mode" }] }
+              data: { commands: [{ name: "equaxis-trace", source: "extension" }, { name: "mode", source: "extension" }] }
             });
           } else if (cmd.type === "prompt") {
             sentPrompts.push(cmd);
@@ -883,6 +883,16 @@ test("R6: RPC 命令探测失败可恢复、校验 source=extension 与 disposit
   assert.equal(promptTemplateOnly.supportsTraceCommand, false, "source=prompt 模板不得误判为扩展命令");
 
   // 重置再探测到 source=extension，但 disposition=started 仍不得误判同步成功
+  // 先确认缺少 source 字段也不能误判为 extension
+  const noSourceCmdResp = await syncTraceContextViaRpc({
+    sendRpc: async (p) => (p.type === "get_commands" ? { success: true, data: { commands: [{ name: "equaxis-trace" }] } } : { success: true }),
+    traceContext: { traceId: t1, parentSpanId: s1 },
+    supportsTraceCommand: null,
+    syncedTraceKey: ""
+  });
+  assert.equal(noSourceCmdResp.synced, false);
+  assert.equal(noSourceCmdResp.supportsTraceCommand, false, "缺少 source 字段的命令不得误判为扩展命令");
+
   const startedOnly = await syncTraceContextViaRpc({
     sendRpc: fakeSendRpc,
     traceContext: { traceId: t1, parentSpanId: s1 },
@@ -997,16 +1007,29 @@ test("R6: RPC 命令探测失败可恢复、校验 source=extension 与 disposit
     "/tmp/ 路径请求在空闲时必须先于消息同步上下文"
   );
 
-  // 随后发送不带 traceContext 的普通请求：不得重复/错拿残留
+  // 随后发送不带 traceContext 的普通请求：因为此前同步过 tP4，必须先发 /equaxis-trace clear 清理残留
   const countBeforeUnscoped = prompts.length;
   await backend.prompt({ message: "plain message without trace" });
   await new Promise((r) => setTimeout(r, 20));
-  assert.deepEqual(prompts.slice(countBeforeUnscoped), ["plain message without trace"]);
+  assert.deepEqual(
+    prompts.slice(countBeforeUnscoped),
+    ["/equaxis-trace clear", "plain message without trace"],
+    "外部 trace 之后紧接无 trace 请求必须先发 /equaxis-trace clear"
+  );
 
-  // 运行中先后排队两条 followUp（P2、P3）：必须按 FIFO 在各自 message_start(user) 消费时同步，不互相覆盖
+  // 再发送第二条无 traceContext 请求：已经 clear 过，不得重复发 /equaxis-trace clear
+  const countBeforeSecondUnscoped = prompts.length;
+  await backend.prompt({ message: "second plain message" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(prompts.slice(countBeforeSecondUnscoped), ["second plain message"]);
+
+  // 运行中先后排队两条 followUp（P2、P3）与一条无 trace 默认 steer：
+  // 必须发出 /equaxis-trace queue <behavior> <msgHash> <traceId|none>，绝不能在排队阶段发 /equaxis-trace context 覆写首轮 P1
+  const { computeTraceMsgHash } = await import("../src/hub-daemon/rpc-helpers.mjs");
   holdInitialTurn = true;
   await backend.prompt({ message: "active turn", traceContext: { traceId: tP1, parentSpanId: "1111111111111111" } });
   await new Promise((r) => setTimeout(r, 20));
+  const countDuringActive = prompts.length;
   await backend.prompt({
     message: "queued turn 1",
     streamingBehavior: "followUp",
@@ -1017,23 +1040,303 @@ test("R6: RPC 命令探测失败可恢复、校验 source=extension 与 disposit
     streamingBehavior: "followUp",
     traceContext: { traceId: tP3, parentSpanId: "3333333333333333" }
   });
-  // 入队阶段尚不得提前覆盖正在跑的首轮 P1 上下文
+  await backend.prompt({
+    message: "urgent steer without trace"
+  });
   assert.equal(
-    prompts.some((m) => m.includes(tP2) || m.includes(tP3)),
+    prompts.slice(countDuringActive).some((m) => m.startsWith("/equaxis-trace context")),
     false,
-    "排队阶段不得提前覆写正在执行的首轮上下文"
+    "排队阶段不得提前发 /equaxis-trace context 覆写正在执行的首轮上下文"
   );
+  assert.deepEqual(prompts.slice(countDuringActive), [
+    `/equaxis-trace queue followUp ${computeTraceMsgHash("queued turn 1")} ${tP2} 2222222222222222`,
+    "queued turn 1",
+    `/equaxis-trace queue followUp ${computeTraceMsgHash("queued turn 2")} ${tP3} 3333333333333333`,
+    "queued turn 2",
+    `/equaxis-trace queue steer ${computeTraceMsgHash("urgent steer without trace")} none`,
+    "urgent steer without trace"
+  ]);
 
-  // 模拟 Pi 依次消费 queued turn 1 -> queued turn 2
-  activeChild.stdout.emit("data", `${JSON.stringify({ type: "message_start", message: { role: "user" } })}\n`);
+  // 运行中 abort 触发 clearQueue 时通知远端清理未消费队列
+  await backend.abort();
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(prompts.includes(`/equaxis-trace context ${tP2} 2222222222222222`), true);
-  assert.equal(prompts.includes(`/equaxis-trace context ${tP3} 3333333333333333`), false);
-
-  activeChild.stdout.emit("data", `${JSON.stringify({ type: "message_start", message: { role: "user" } })}\n`);
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(prompts.includes(`/equaxis-trace context ${tP3} 3333333333333333`), true);
+  assert.equal(prompts.includes("/equaxis-trace clear-queue"), true);
 
   activeChild.stdout.emit("data", `${JSON.stringify({ type: "agent_end", messages: [] })}\n`);
   activeChild.stdout.emit("data", `${JSON.stringify({ type: "agent_settled", aborted: false })}\n`);
+});
+
+test("Step 3 P1-A: 真实 Pi 1.8.0 runAgentLoop + reliabilityHarness 验证 steer 抢占 > followUp 与工具续跑零串台", async (t) => {
+  const { runAgentLoop } = await import("@earendil-works/pi-agent-core");
+  const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
+  const { discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent");
+  const { openProjectTelemetryReadOnly } = await import("#observability");
+  const { getWorkspaceTelemetryHub, resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+  const { createRpcTraceCoordinator } = await import("../src/hub-daemon/rpc-helpers.mjs");
+
+  const isolated = withIsolatedHome(t, "eq-step3-loop-");
+  const workspace = path.join(isolated.root, "ws");
+  const homeDir = isolated.homeDir;
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const prevCwd = process.cwd();
+  const prevTraceId = process.env.EQUAXIS_TRACE_ID;
+  const prevParentSpanId = process.env.EQUAXIS_PARENT_SPAN_ID;
+  process.chdir(workspace);
+  t.after(async () => {
+    await resetTelemetryHubs();
+    process.chdir(prevCwd);
+    if (prevTraceId === undefined) delete process.env.EQUAXIS_TRACE_ID;
+    else process.env.EQUAXIS_TRACE_ID = prevTraceId;
+    if (prevParentSpanId === undefined) delete process.env.EQUAXIS_PARENT_SPAN_ID;
+    else process.env.EQUAXIS_PARENT_SPAN_ID = prevParentSpanId;
+  });
+
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "reliability-harness.ts")],
+    workspace,
+    path.join(repoRoot, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  const harness = loaded.extensions.find((e) => path.basename(e.path) === "reliability-harness.ts");
+  assert.ok(harness, "应成功加载 reliability-harness.ts");
+
+  const mockCtx = {
+    cwd: workspace,
+    hasUI: false,
+    model: { provider: "openai", id: "gpt-test" },
+    sessionManager: {
+      getSessionId: () => "sess-real-loop-p1a",
+      getBranch: () => [],
+      getEntries: () => []
+    },
+    ui: { notify() {}, setStatus() {} }
+  };
+
+  for (const h of harness.handlers.get("session_start") ?? []) {
+    await h({ reason: "startup" }, mockCtx);
+  }
+
+  const traceCmdDef = harness.commands.get("equaxis-trace");
+  assert.ok(traceCmdDef?.handler, "harness 必须注册 equaxis-trace 命令");
+
+  const traceA = "aaaa1111aaaa1111aaaa1111aaaa1111";
+  const spanA = "1111111111111111";
+  const traceB = "bbbb2222bbbb2222bbbb2222bbbb2222";
+  const spanB = "2222222222222222";
+
+  const steeringQueue = [];
+  const followUpQueue = [];
+  const traceCtl = createRpcTraceCoordinator({
+    getIsAlive: () => true,
+    sendRpc: async (payload) => {
+      if (payload.type === "get_commands") {
+        return { success: true, data: { commands: [{ name: "equaxis-trace", source: "extension" }] } };
+      }
+      if (payload.type === "prompt" && String(payload.message ?? "").startsWith("/equaxis-trace ")) {
+        const argStr = payload.message.slice("/equaxis-trace ".length);
+        await traceCmdDef.handler(argStr, mockCtx);
+        return { success: true, data: { disposition: "handled" } };
+      }
+      return { success: true, data: { disposition: "started" } };
+    }
+  });
+
+  // 首轮启动前先绑定 traceA
+  await traceCtl.preparePrompt({
+    isRunning: false,
+    isSlashCmd: false,
+    explicitTrace: { traceId: traceA, parentSpanId: spanA },
+    message: "msg A"
+  });
+  for (const h of harness.handlers.get("agent_start") ?? []) await h({}, mockCtx);
+
+  let turnSeq = -1;
+  let queuesEnqueued = false;
+  let llmStep = 0;
+  const userOrder = [];
+  const toolInputEcho = { type: "object", properties: { label: { type: "string" } }, required: ["label"] };
+
+  const emitHarness = async (ev) => {
+    if (ev.type === "agent_start") {
+      return;
+    }
+    if (ev.type === "turn_start") {
+      turnSeq += 1;
+      for (const h of harness.handlers.get("turn_start") ?? []) {
+        await h({ turnIndex: turnSeq }, mockCtx);
+      }
+      return;
+    }
+    if (ev.type === "message_start") {
+      if (ev.message?.role === "user") {
+        userOrder.push(ev.message.content);
+        traceCtl.onUserMessageStart();
+      }
+      for (const h of harness.handlers.get("message_start") ?? []) {
+        await h({ message: ev.message }, mockCtx);
+      }
+      return;
+    }
+    if (ev.type === "tool_execution_start") {
+      for (const h of harness.handlers.get("tool_call") ?? []) {
+        await h({ toolCallId: ev.toolCallId, toolName: ev.toolName, input: ev.args }, mockCtx);
+      }
+      for (const h of harness.handlers.get("tool_execution_start") ?? []) {
+        await h({ toolCallId: ev.toolCallId, toolName: ev.toolName, args: ev.args }, mockCtx);
+      }
+      return;
+    }
+    if (ev.type === "tool_execution_end") {
+      for (const h of harness.handlers.get("tool_result") ?? []) {
+        await h({
+          toolCallId: ev.toolCallId,
+          toolName: ev.toolName,
+          input: ev.args,
+          content: ev.result?.content ?? [],
+          isError: Boolean(ev.isError)
+        }, mockCtx);
+      }
+      return;
+    }
+    if (ev.type === "turn_end") {
+      for (const h of harness.handlers.get("turn_end") ?? []) {
+        await h({ turnIndex: turnSeq, message: ev.message, toolResults: ev.toolResults }, mockCtx);
+      }
+      return;
+    }
+    if (ev.type === "agent_end") {
+      for (const h of harness.handlers.get("agent_end") ?? []) {
+        await h({ messages: ev.messages }, mockCtx);
+      }
+      for (const h of harness.handlers.get("agent_settled") ?? []) {
+        await h({ aborted: false }, mockCtx);
+      }
+    }
+  };
+
+  const makeAssistantMsg = (content, stopReason) => ({
+    role: "assistant",
+    content,
+    api: "openai-responses",
+    provider: "openai",
+    model: "gpt-test",
+    usage: {
+      input: 10,
+      output: 5,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 15,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+    },
+    stopReason,
+    timestamp: Date.now()
+  });
+
+  const streamFn = () => {
+    const stream = createAssistantMessageEventStream();
+    llmStep += 1;
+    let msg;
+    if (llmStep === 1) {
+      msg = makeAssistantMsg([{ type: "toolCall", id: "tc-1", name: "echo_step", arguments: { label: "step0" } }], "toolUse");
+    } else if (llmStep === 2) {
+      msg = makeAssistantMsg([{ type: "toolCall", id: "tc-2", name: "echo_step", arguments: { label: "step1" } }], "toolUse");
+    } else {
+      msg = makeAssistantMsg([{ type: "text", text: `done-${llmStep}` }], "stop");
+    }
+    queueMicrotask(() => {
+      stream.push({ type: "start", partial: { ...msg, content: [] } });
+      stream.push({ type: "done", reason: msg.stopReason, message: msg });
+      stream.end(msg);
+    });
+    return stream;
+  };
+
+  const echoTool = {
+    name: "echo_step",
+    label: "echo_step",
+    description: "echo step",
+    parameters: toolInputEcho,
+    async execute(_id, params) {
+      // 在首轮工具执行期间先入队 followUp C（无 trace），再入队 steer B（traceB）
+      if (params.label === "step0" && !queuesEnqueued) {
+        queuesEnqueued = true;
+        await traceCtl.preparePrompt({
+          isRunning: true,
+          isSlashCmd: false,
+          explicitTrace: null,
+          message: "followup C",
+          streamingBehavior: "followUp"
+        });
+        followUpQueue.push({ role: "user", content: "followup C", timestamp: Date.now() });
+
+        await traceCtl.preparePrompt({
+          isRunning: true,
+          isSlashCmd: false,
+          explicitTrace: { traceId: traceB, parentSpanId: spanB },
+          message: "steer B"
+        });
+        steeringQueue.push({ role: "user", content: "steer B", timestamp: Date.now() });
+      }
+      return { content: [{ type: "text", text: `ok:${params.label}` }], details: {} };
+    }
+  };
+
+  await runAgentLoop(
+    [{ role: "user", content: "msg A", timestamp: Date.now() }],
+    { systemPrompt: "test", messages: [], tools: [echoTool] },
+    {
+      model: { id: "gpt-test", api: "openai-responses", provider: "openai", baseUrl: "http://127.0.0.1", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8192, maxTokens: 1024 },
+      convertToLlm: (msgs) => msgs.filter((m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult"),
+      getSteeringMessages: async () => steeringQueue.splice(0, steeringQueue.length),
+      getFollowUpMessages: async () => followUpQueue.splice(0, followUpQueue.length)
+    },
+    emitHarness,
+    undefined,
+    streamFn
+  );
+
+  for (const h of harness.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, mockCtx);
+
+  assert.deepEqual(userOrder, ["msg A", "steer B", "followup C"], "steer 必须抢占 followUp 优先被 Pi 1.8.0 循环消费");
+
+  const ro = openProjectTelemetryReadOnly({ cwd: workspace, storage: "project-global", homeDir });
+  assert.equal(ro.exists, true);
+  const byTurn = new Map();
+  for (const ev of ro.events) {
+    if (typeof ev.data?.turnIndex === "number") {
+      if (!byTurn.has(ev.data.turnIndex)) byTurn.set(ev.data.turnIndex, []);
+      byTurn.get(ev.data.turnIndex).push(ev);
+    }
+  }
+  const t0Events = [...(byTurn.get(0) ?? []), ...ro.events.filter((e) => e.data?.toolCallId === "tc-1")];
+  const t1Events = [...(byTurn.get(1) ?? []), ...ro.events.filter((e) => e.data?.toolCallId === "tc-2")];
+  const t2Events = byTurn.get(2) ?? [];
+  const t3Events = byTurn.get(3) ?? [];
+
+  assert.ok(t0Events.length >= 2 && t0Events.every((e) => e.traceId === traceA), "Turn 0（含工具调用）必须全程绑定 traceA");
+  assert.ok(t1Events.length >= 2 && t1Events.every((e) => e.traceId === traceB), "Turn 1（steer 抢占含工具调用）必须全程绑定 traceB");
+  assert.ok(t2Events.length >= 2 && t2Events.every((e) => e.traceId === traceB), "Turn 2（Turn 1 工具结果续跑）必须延续 traceB 且不得误耗 followUp 队列");
+
+  const traceC = t3Events.find((e) => e.event === "turn_start")?.traceId;
+  assert.ok(traceC && traceC !== traceA && traceC !== traceB, `Turn 3 followUp(无外部 trace)必须分配全新独立 traceId, 实际: ${traceC}`);
+  assert.ok(t3Events.length >= 2 && t3Events.every((e) => e.traceId === traceC), "Turn 3 followUp 全程所有事件必须共享同一全新 traceC");
+
+  // 验证真实关闭的 Turn / Tool Span 也 100% 绑定到各自正确的 Trace（无延迟漂移与父子错乱）
+  const hub = getWorkspaceTelemetryHub(workspace);
+  const spans = hub?.getRecentSpans?.(20) ?? [];
+  const turn0Span = spans.find((s) => s.name === "turn 0");
+  const turn1Span = spans.find((s) => s.name === "turn 1");
+  const turn2Span = spans.find((s) => s.name === "turn 2");
+  const turn3Span = spans.find((s) => s.name === "turn 3");
+  const tool0Span = spans.find((s) => s.attributes?.toolCallId === "tc-1");
+  const tool1Span = spans.find((s) => s.attributes?.toolCallId === "tc-2");
+  assert.equal(turn0Span?.traceId, traceA);
+  assert.equal(tool0Span?.traceId, traceA);
+  assert.equal(tool0Span?.parentSpanId, turn0Span?.spanId);
+  assert.equal(turn1Span?.traceId, traceB);
+  assert.equal(tool1Span?.traceId, traceB);
+  assert.equal(tool1Span?.parentSpanId, turn1Span?.spanId);
+  assert.equal(turn2Span?.traceId, traceB);
+  assert.equal(turn3Span?.traceId, traceC);
 });

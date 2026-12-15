@@ -643,3 +643,120 @@ test("P0-2: Harness 终态（completed 与 aborted）在 turn_end 节流保存�
     /Custom failure wrapping Extension runtime not initialized/
   );
 });
+
+test("Step 4 P1-B: 含密钥首任务脱敏激活不滞留 idle、abortRetry() 分支抹除收敛 aborted，重试耗尽与 compaction 失败维持 failed", async (t) => {
+  const { workspace, homeDir } = setupIsolatedWorkspace(t, "equaxis-step4-p1b-");
+  const { default: harnessExt } = await import("../.pi/extensions/reliability-harness.ts");
+
+  function makeHarnessRunner(sessionId) {
+    const handlers = new Map();
+    const persistedLog = [];
+    const branchEntries = [];
+    const mockPi = {
+      registerTool() {},
+      registerCommand() {},
+      registerFlag() {},
+      getFlag() { return undefined; },
+      on(ev, fn) {
+        if (!handlers.has(ev)) handlers.set(ev, []);
+        handlers.get(ev).push(fn);
+      },
+      appendEntry(type, data) {
+        const rec = { type: "custom", customType: type, data: JSON.parse(JSON.stringify(data)) };
+        persistedLog.push(rec);
+        branchEntries.push(rec);
+      },
+      events: { emit() {}, on() { return () => {}; } }
+    };
+    harnessExt(mockPi);
+    const ctx = {
+      cwd: workspace,
+      hasUI: false,
+      model: { provider: "openai", id: "gpt-test" },
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getBranch: () => branchEntries,
+        getEntries: () => branchEntries
+      },
+      ui: { notify() {}, setStatus() {} }
+    };
+    const emit = async (ev, payload = {}) => {
+      for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
+    };
+    return { emit, ctx, branchEntries, persistedLog };
+  }
+
+  // 1) 含密钥首任务激活：绝不滞留 idle，且重试成功后收敛为 completed，不落盘明文密钥
+  const secretToken = ["sk", "live", "secret12345678901234567890"].join("-");
+  const secretCase = makeHarnessRunner("sess-step4-secret");
+  await secretCase.emit("session_start", { reason: "startup" });
+  await secretCase.emit("before_agent_start", { prompt: `请检查令牌 ${secretToken} 的权限配置`, systemPrompt: "" });
+  await secretCase.emit("agent_start", {});
+  await secretCase.emit("turn_start", { turnIndex: 1 });
+  await secretCase.emit("turn_end", { turnIndex: 1, messageEntryId: "err-s1", message: { stopReason: "error", errorMessage: "429" } });
+  await secretCase.emit("agent_end", { messages: [{ stopReason: "error", errorMessage: "429" }] });
+  const afterFailSecret = restoreHarnessState(secretCase.ctx, "enforce");
+  assert.ok(afterFailSecret.mission.objective.length > 0, "含密钥首任务仍需激活 mission.objective");
+  assert.equal(afterFailSecret.mission.objective.includes(secretToken), false, "mission.objective 禁止泄露明文密钥");
+  assert.equal(afterFailSecret.mission.status, "failed");
+
+  await secretCase.emit("agent_start", {});
+  await secretCase.emit("turn_start", { turnIndex: 2 });
+  await secretCase.emit("turn_end", { turnIndex: 2, messageEntryId: "ok-s2", message: { stopReason: "stop" } });
+  await secretCase.emit("agent_end", { messages: [{ stopReason: "stop" }] });
+  await secretCase.emit("agent_settled", { aborted: false });
+  const afterRetryOk = restoreHarnessState(secretCase.ctx, "enforce");
+  assert.equal(afterRetryOk.mission.status, "completed", "含密钥首任务重试成功后必须收敛为 completed 而非 idle");
+  assert.equal(JSON.stringify(secretCase.persistedLog).includes(secretToken), false);
+  await secretCase.emit("session_shutdown", { reason: "quit" });
+
+  // 2) abortRetry()：Pi 退避中止写入 context_edit(targetId=lastFailedTurnEntryId, replacement=null) 并以 aborted:false 结算
+  const abortRetryCase = makeHarnessRunner("sess-step4-abort-retry");
+  await abortRetryCase.emit("session_start", { reason: "startup" });
+  await abortRetryCase.emit("before_agent_start", { prompt: "退避期间取消重试", systemPrompt: "" });
+  await abortRetryCase.emit("agent_start", {});
+  await abortRetryCase.emit("turn_start", { turnIndex: 1 });
+  await abortRetryCase.emit("turn_end", { turnIndex: 1, messageEntryId: "entry-err-1", message: { stopReason: "error", errorMessage: "429" } });
+  await abortRetryCase.emit("agent_end", { messages: [{ stopReason: "error", errorMessage: "429" }] });
+  abortRetryCase.branchEntries.push({ type: "context_edit", targetId: "entry-err-1", replacement: null });
+  await abortRetryCase.emit("agent_settled", { aborted: false });
+  assert.equal(restoreHarnessState(abortRetryCase.ctx, "enforce").mission.status, "aborted");
+  await abortRetryCase.emit("session_shutdown", { reason: "quit" });
+
+  const ro = openProjectTelemetryReadOnly({ cwd: workspace, storage: "project-global", homeDir });
+  assert.equal(
+    ro.events.some(
+      (e) =>
+        e.sessionId === "sess-step4-abort-retry" &&
+        e.event === "abort_requested" &&
+        e.data?.source === "agent_settled"
+    ),
+    true,
+    "abortRetry() 结算后必须写入 source=agent_settled 的 abort_requested 遥测事件"
+  );
+
+  // 3a) 重试耗尽（无 context_edit）与 3b) session_compact_failed（即使含旧 context_edit）均必须维持 failed
+  const exhaustedCase = makeHarnessRunner("sess-step4-exhausted");
+  await exhaustedCase.emit("session_start", { reason: "startup" });
+  await exhaustedCase.emit("before_agent_start", { prompt: "重试耗尽失败任务", systemPrompt: "" });
+  await exhaustedCase.emit("agent_start", {});
+  await exhaustedCase.emit("turn_start", { turnIndex: 1 });
+  await exhaustedCase.emit("turn_end", { turnIndex: 1, messageEntryId: "entry-err-2", message: { stopReason: "error", errorMessage: "503" } });
+  await exhaustedCase.emit("agent_end", { messages: [{ stopReason: "error", errorMessage: "503" }] });
+  await exhaustedCase.emit("agent_settled", { aborted: false });
+  assert.equal(restoreHarnessState(exhaustedCase.ctx, "enforce").mission.status, "failed");
+  await exhaustedCase.emit("session_shutdown", { reason: "quit" });
+
+  const compactFailCase = makeHarnessRunner("sess-step4-compact-fail");
+  await compactFailCase.emit("session_start", { reason: "startup" });
+  await compactFailCase.emit("before_agent_start", { prompt: "Compaction 失败保持 failed", systemPrompt: "" });
+  await compactFailCase.emit("agent_start", {});
+  await compactFailCase.emit("turn_start", { turnIndex: 1 });
+  await compactFailCase.emit("turn_end", { turnIndex: 1, messageEntryId: "entry-err-3", message: { stopReason: "error", errorMessage: "context overflow" } });
+  await compactFailCase.emit("agent_end", { messages: [{ stopReason: "error", errorMessage: "context overflow" }] });
+  compactFailCase.branchEntries.push({ type: "context_edit", targetId: "entry-err-3", replacement: null });
+  await compactFailCase.emit("session_compact_failed", { error: "compaction failed" });
+  await compactFailCase.emit("agent_settled", { aborted: false });
+  assert.equal(restoreHarnessState(compactFailCase.ctx, "enforce").mission.status, "failed");
+  await compactFailCase.emit("session_shutdown", { reason: "quit" });
+});

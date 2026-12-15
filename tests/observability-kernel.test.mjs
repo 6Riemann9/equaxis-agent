@@ -985,3 +985,60 @@ test("isolated-home aligns EQUAXIS_HOME/EQUAXIS_E2E_HOME with resolveEquaxisHome
   }
   await resetTelemetryHubs();
 });
+
+test("OTLP real HTTP export redacts and strips equaxis.source and equaxis.session.id", async (t) => {
+  const receivedPayloads = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      receivedPayloads.push(Buffer.concat(chunks).toString("utf8"));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const exporter = createOtlpHttpExporter({
+    config: {
+      enabled: true,
+      tracesEndpoint: `http://127.0.0.1:${addr.port}/v1/traces`,
+      serviceName: "equaxis-http-redaction-test"
+    },
+    env: {},
+    maxRetries: 0
+  });
+
+  const secretSrc = "sk-source-secret-9988776655443322";
+  const secretSess = "sk-session-secret-1122334455667788";
+  exporter.enqueueSpan({
+    traceId: "e".repeat(32),
+    spanId: "f".repeat(16),
+    name: "equaxis.task",
+    source: `agent-src ${secretSrc}`,
+    sessionId: `export const leak = () => {\n  return "${secretSess}";\n};`,
+    startedAtMs: Date.now() - 20,
+    endedAtMs: Date.now(),
+    status: "ok",
+    attributes: { event: "turn_end" }
+  });
+
+  const flushRes = await exporter.shutdown();
+  assert.equal(flushRes.ok, true);
+  assert.equal(receivedPayloads.length, 1);
+
+  const rawBody = receivedPayloads[0];
+  assert.equal(rawBody.includes(secretSrc), false, "HTTP OTLP payload must redact secret in equaxis.source");
+  assert.equal(rawBody.includes(secretSess), false, "HTTP OTLP payload must redact secret in equaxis.session.id");
+
+  const parsed = JSON.parse(rawBody);
+  const spanAttrs = parsed.resourceSpans[0].scopeSpans[0].spans[0].attributes;
+  const sourceAttr = spanAttrs.find((a) => a.key === "equaxis.source")?.value?.stringValue ?? "";
+  const sessAttr = spanAttrs.find((a) => a.key === "equaxis.session.id")?.value?.stringValue ?? "";
+  assert.match(sourceAttr, /\[REDACTED/);
+  assert.equal(sessAttr, "[STRIPPED_SOURCE_BODY]");
+});

@@ -1204,7 +1204,13 @@ export function createDefaultPiRpcSessionBackend({
         });
       }
       const explicitTrace = params?.traceContext?.traceId ? params.traceContext : null;
-      const tracePrep = await traceCtl.preparePrompt({ isRunning, isSlashCmd, explicitTrace });
+      const tracePrep = await traceCtl.preparePrompt({
+        isRunning,
+        isSlashCmd,
+        explicitTrace,
+        message: msgText,
+        streamingBehavior: params?.streamingBehavior
+      });
       lastPromptResponseSettledCounter = null;
       let startSeqBefore = agentStartCounter;
       let endSeqBefore = agentEndCounter;

@@ -28,8 +28,27 @@ export function findTraceRunById(
     ? traces.filter((item) => !item.projectCwd || norm(item.projectCwd) === normPref)
     : traces;
 
-  const exactRun = pool.find((item) => traceKeyOf(item) === queryId);
-  if (exactRun) return exactRun;
+  const exactMatches = pool.filter(
+    (item) => traceKeyOf(item) === queryId || item.legacyRunIds?.includes(queryId)
+  );
+  if (exactMatches.length === 1) return exactMatches[0] ?? null;
+  if (exactMatches.length > 1) return null;
+
+  const atEntryIdx = queryId.indexOf("@e:");
+  if (atEntryIdx > 0) {
+    const baseTraceId = queryId.slice(0, atEntryIdx);
+    const entryAnchor = queryId.slice(atEntryIdx + 3);
+    if (entryAnchor && !entryAnchor.includes("@") && !entryAnchor.includes("#") && !entryAnchor.includes("~")) {
+      const entryMatches = pool.filter(
+        (item) =>
+          item.traceId === baseTraceId &&
+          Array.isArray(item.entryIds) &&
+          item.entryIds.includes(entryAnchor)
+      );
+      if (entryMatches.length === 1) return entryMatches[0] ?? null;
+    }
+    return null;
+  }
 
   if (queryId.includes("@") || queryId.includes("#")) {
     return null;

@@ -444,9 +444,17 @@ export function spanToOtlpJson(rawSpan, { redactionMode = "full", contentCapture
     redactionMode: effectiveRedactionMode,
     contentCapture: normalizedCapture
   });
+  const safeSource = String(
+    stripSourceBodyAndRedact(String(span.source), { mode: effectiveRedactionMode }).value
+  );
+  const safeSessionId = span.sessionId
+    ? String(
+        stripSourceBodyAndRedact(String(span.sessionId), { mode: effectiveRedactionMode }).value
+      )
+    : "";
   const attrInput = {
-    "equaxis.source": span.source,
-    ...(span.sessionId ? { "equaxis.session.id": span.sessionId } : {}),
+    "equaxis.source": safeSource,
+    ...(safeSessionId ? { "equaxis.session.id": safeSessionId } : {}),
     ...(span.status === "blocked" ? { "equaxis.blocked": true } : {}),
     ...(safeAttrs && typeof safeAttrs === "object" ? safeAttrs : {})
   };

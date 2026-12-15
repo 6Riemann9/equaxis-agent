@@ -16,8 +16,7 @@ import type {
   TraceReplayInput,
   TraceReplayResult,
   TraceRunSummary,
-  TraceTranscriptResult,
-  TraceTranscriptTurnOutput
+  TraceTranscriptResult
 } from "../../shared/protocol.js";
 import { publicEndpointOrigin } from "../../shared/privacy-endpoint.js";
 import { atomicWriteJsonFile } from "../extras/shared.js";
@@ -41,7 +40,6 @@ import {
   MAX_MAX_CONTENT_BYTES,
   SAFE_CASE_ID_RE,
   OTLP_CAPTURED_CONTENT_KEYS,
-  type OtlpContentCaptureConfig,
   type RawTelemetryEvent,
   type ObservabilityPkgModule,
   type EquaxisConfigPkgModule,
@@ -56,204 +54,17 @@ import {
   resolveEffectiveContentCapture,
   assertValidCaseId,
   clipPreviewText,
-  extractEditableOtlp
+  extractEditableOtlp,
+  normalizeCompareCwd,
+  normalizeDirCompareKey,
+  extractEventProjectCwd,
+  resolveCaseOwnerCwd,
+  sanitizeRegressionCaseRecord,
+  buildSpansFromTraceRun
 } from "./shared.js";
 import { aggregateTracesFromEvents, computeTraceDiff, findTraceRunById } from "./trace-aggregation.js";
 import { getTraceTranscript } from "./transcript.js";
 import { buildTranscriptFromLlmPayloads, getTraceLlmPayloads } from "./llm-payloads.js";
-
-function normalizeCompareCwd(cwdPath: string): string {
-  const resolved = path.resolve(cwdPath).replace(/\\/g, "/");
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-function sanitizeRegressionCaseRecord(
-  item: TraceRegressionCase,
-  redactText: (raw: string) => string,
-  fallbackProjectCwd?: string
-): TraceRegressionCase {
-  const {
-    notes: rawNotes,
-    failureSummary: rawFailure,
-    baselineUserPrompt: rawBasePrompt,
-    baselineFinalReply: rawBaseReply,
-    projectCwd: rawCwd,
-    ...rest
-  } = item;
-  const explicitCwd = typeof rawCwd === "string" && rawCwd.trim() ? rawCwd.trim() : undefined;
-  const effectiveCwd = explicitCwd ?? fallbackProjectCwd;
-  const safeName = redactText(item.name ?? "").trim().slice(0, 120) || "redacted-case";
-  const safePrompt = redactText(item.prompt ?? "").slice(0, 8000);
-  const safeNotes = rawNotes?.trim() ? redactText(rawNotes.trim()).slice(0, 1000) : undefined;
-  const safeFailure = rawFailure ? redactText(rawFailure) : undefined;
-  const safeBasePrompt = rawBasePrompt ? clipPreviewText(redactText(rawBasePrompt), 480) : undefined;
-  const safeBaseReply = rawBaseReply ? clipPreviewText(redactText(rawBaseReply), 480) : undefined;
-  return {
-    ...rest,
-    name: safeName,
-    prompt: safePrompt,
-    ...(effectiveCwd ? { projectCwd: effectiveCwd } : {}),
-    ...(safeFailure ? { failureSummary: safeFailure } : {}),
-    ...(safeNotes ? { notes: safeNotes } : {}),
-    ...(safeBasePrompt ? { baselineUserPrompt: safeBasePrompt } : {}),
-    ...(safeBaseReply ? { baselineFinalReply: safeBaseReply } : {})
-  };
-}
-
-function buildSpansFromTraceRun(
-  run: TraceRunSummary,
-  obsMod: ObservabilityPkgModule,
-  opts?: {
-    transcript?: TraceTranscriptResult | null;
-    contentCapture?: OtlpContentCaptureConfig;
-  }
-): Array<Record<string, unknown>> {
-  const validTraceId = obsMod.isValidTraceId(run.traceId) ? run.traceId : obsMod.generateTraceId();
-  const rootSpanId = obsMod.generateSpanId();
-  const traceStartMs = parseTimestampMs(run.startedAt) || Date.now();
-  const traceEndMs = Math.max(traceStartMs, parseTimestampMs(run.endedAt) || traceStartMs + run.durationMs);
-
-  const capture = opts?.contentCapture;
-  const transcript = opts?.transcript?.found ? opts.transcript : null;
-  const anyCapture = Boolean(
-    capture &&
-      (capture.capturePrompts || capture.captureResponses || capture.captureTools || capture.captureThinking)
-  );
-
-  const rootContentAttrs: Record<string, unknown> = {};
-  if (anyCapture && capture && transcript) {
-    if (capture.capturePrompts && transcript.userPrompt) {
-      rootContentAttrs["gen_ai.input.messages"] = JSON.stringify([
-        { role: "user", content: transcript.userPrompt }
-      ]);
-    }
-    if (capture.captureResponses && transcript.finalReply) {
-      rootContentAttrs["gen_ai.output.messages"] = JSON.stringify([
-        { role: "assistant", content: transcript.finalReply }
-      ]);
-    }
-  }
-
-  const spans: Array<Record<string, unknown>> = [
-    {
-      traceId: validTraceId,
-      spanId: rootSpanId,
-      name: "equaxis.task",
-      kind: "SERVER",
-      source: "observability-center",
-      sessionId: run.sessionId ?? "",
-      startedAtMs: traceStartMs,
-      endedAtMs: traceEndMs,
-      status: run.status === "ok" ? "ok" : run.status === "blocked" ? "blocked" : "error",
-      statusMessage: run.failureSummary ?? "",
-      attributes: {
-        ...(run.provider ? { provider: run.provider } : {}),
-        ...(run.model ? { model: run.model } : {}),
-        costUsd: run.costUsd,
-        usage: run.usage,
-        "equaxis.trace.tool_calls": run.toolCalls,
-        "equaxis.trace.tool_errors": run.toolErrors,
-        ...rootContentAttrs
-      }
-    }
-  ];
-
-  const turnOutputs = transcript?.turnOutputs ?? [];
-  const turnByEntryId = new Map<string, TraceTranscriptTurnOutput>();
-  const turnByIndex = new Map<number, TraceTranscriptTurnOutput>();
-  for (const item of turnOutputs) {
-    if (item.entryId) turnByEntryId.set(item.entryId, item);
-    turnByIndex.set(item.turnIndex, item);
-  }
-  const llmSeqByEvent = new Map<string, number>();
-
-  for (const step of run.steps) {
-    if (
-      step.kind !== "tool" &&
-      step.kind !== "llm" &&
-      !step.isError &&
-      !step.isBlocked &&
-      step.event !== "prefix_stability"
-    ) {
-      continue;
-    }
-    const endMs = parseTimestampMs(step.timestamp) || traceEndMs;
-    const durMs = step.durationMs ?? 0;
-    const startMs = Math.max(0, endMs - durMs);
-    const spanId = obsMod.isValidSpanId(step.spanId) ? step.spanId! : obsMod.generateSpanId();
-    const parentSpanId = obsMod.isValidSpanId(step.parentSpanId) ? step.parentSpanId! : rootSpanId;
-
-    const stepContentAttrs: Record<string, unknown> = {};
-    if (anyCapture && capture && transcript) {
-      if (step.kind === "llm") {
-        // 按事件类型（provider_response / turn_end 等）分别计数，避免同一轮多条 LLM 事件共用序号导致跨轮错位
-        const eventKey = step.event || "llm";
-        const eventSeq = llmSeqByEvent.get(eventKey) ?? 0;
-        const matchedTurn =
-          (step.messageEntryId ? turnByEntryId.get(step.messageEntryId) : undefined) ??
-          (typeof step.turnIndex === "number" ? turnByIndex.get(step.turnIndex) : undefined) ??
-          turnOutputs[eventSeq];
-        llmSeqByEvent.set(eventKey, eventSeq + 1);
-        if (matchedTurn) {
-          if (capture.capturePrompts && matchedTurn.turnIndex === 0 && transcript.userPrompt) {
-            stepContentAttrs["gen_ai.input.messages"] = JSON.stringify([
-              { role: "user", content: transcript.userPrompt }
-            ]);
-          }
-          if (capture.captureResponses && matchedTurn.text) {
-            stepContentAttrs["gen_ai.output.messages"] = JSON.stringify([
-              { role: "assistant", content: matchedTurn.text }
-            ]);
-          }
-          if (capture.captureThinking && matchedTurn.thinking) {
-            stepContentAttrs["gen_ai.output.reasoning"] = matchedTurn.thinking;
-          }
-        }
-      } else if (step.kind === "tool" && step.toolCallId && capture.captureTools) {
-        const io = transcript.toolIoByCallId[step.toolCallId];
-        if (io?.argumentsText) {
-          stepContentAttrs["gen_ai.tool.call.arguments"] = io.argumentsText;
-        }
-        if (io?.resultText !== undefined) {
-          stepContentAttrs["gen_ai.tool.call.result"] = io.resultText;
-        }
-      }
-    }
-
-    spans.push({
-      traceId: validTraceId,
-      spanId,
-      parentSpanId,
-      name: step.toolName ? `tool.${step.toolName}` : `${step.kind}.${step.event}`,
-      kind: step.kind === "llm" ? "CLIENT" : "INTERNAL",
-      source: step.source,
-      sessionId: run.sessionId ?? "",
-      startedAtMs: startMs,
-      endedAtMs: endMs,
-      status: step.isBlocked ? "blocked" : step.isError ? "error" : "ok",
-      statusMessage: step.reason ?? "",
-      attributes: {
-        ...(step.provider ? { provider: step.provider } : {}),
-        ...(step.model ? { model: step.model } : {}),
-        ...(step.toolName ? { toolName: step.toolName } : {}),
-        ...(step.toolCallId ? { toolCallId: step.toolCallId } : {}),
-        ...(step.risk ? { risk: step.risk } : {}),
-        ...(step.capability ? { capability: step.capability } : {}),
-        ...(step.httpStatus !== undefined ? { "http.response.status_code": step.httpStatus } : {}),
-        ...(step.queueWaitMs !== null ? { "equaxis.tool.queue_wait_ms": step.queueWaitMs } : {}),
-        ...(step.execDurationMs !== null ? { "equaxis.tool.exec_duration_ms": step.execDurationMs } : {}),
-        ...(step.costUsd !== undefined ? { costUsd: step.costUsd } : {}),
-        ...(step.stableRatio !== undefined && step.stableRatio !== null
-          ? { "equaxis.prefix.stable_ratio": step.stableRatio }
-          : {}),
-        event: step.event,
-        ...stepContentAttrs
-      }
-    });
-  }
-
-  return spans;
-}
 
 /**
  * 读取项目（或全部已注册项目）真实遥测 JSONL，聚合历史 Trace 列表、指标、OTLP 状态及已保存回归用例（只读无磁盘副作用）。
@@ -309,7 +120,20 @@ export async function listObservabilityTraces(
     };
   };
 
-  const primary = readSingleProject(resolvedCwd);
+  type ProjectSource = ReturnType<typeof readSingleProject> & {
+    cwdNorm: string;
+    dirKey: string;
+    hasRegressionsFile: boolean;
+    hasOwnData: boolean;
+  };
+  const enrichSource = (s: ReturnType<typeof readSingleProject>): ProjectSource => {
+    const dirKey = normalizeDirCompareKey(s.telemetrySnap.dir);
+    const hasRegressionsFile = fs.existsSync(path.join(s.telemetrySnap.dir, REGRESSIONS_FILE_NAME));
+    const hasOwnData = s.telemetrySnap.events.length > 0 || s.telemetrySnap.exists || hasRegressionsFile;
+    return { ...s, cwdNorm: normalizeCompareCwd(s.cwd), dirKey, hasRegressionsFile, hasOwnData };
+  };
+
+  const primary = enrichSource(readSingleProject(resolvedCwd));
   const otlpCfg = obsMod.resolveExtendedOtlpConfig(primary.obsCfg.otlp, env);
   const envOverrideActive = Boolean(
     env.OTEL_EXPORTER_OTLP_ENDPOINT ||
@@ -318,24 +142,35 @@ export async function listObservabilityTraces(
       env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
   );
 
-  const sources = [primary];
-  const seenTelemetryDirs = new Set<string>([primary.telemetrySnap.dir.replace(/\\/g, "/").toLowerCase()]);
+  const sources: ProjectSource[] = [primary];
+  const seenTelemetryDirs = new Set<string>([primary.dirKey]);
+  const dirToCwds = new Map<string, ProjectSource[]>([[primary.dirKey, [primary]]]);
+  const registeredByCwdNorm = new Map<string, ProjectSource>([[primary.cwdNorm, primary]]);
+  const activeProjectCwds = new Set<string>();
+  if (primary.hasOwnData) activeProjectCwds.add(primary.cwdNorm);
 
   if (params.allProjects && Array.isArray(params.extraCwds)) {
     for (const item of params.extraCwds) {
       if (!item?.cwd) continue;
       try {
-        const extra = readSingleProject(item.cwd, item.name);
-        const dirKey = extra.telemetrySnap.dir.replace(/\\/g, "/").toLowerCase();
-        if (seenTelemetryDirs.has(dirKey)) {
-          // 若主工作区命中同一遥测目录，补充更友好的项目名
-          if (dirKey === primary.telemetrySnap.dir.replace(/\\/g, "/").toLowerCase() && item.name?.trim()) {
-            primary.name = item.name.trim();
-          }
-          continue;
+        const extra = enrichSource(readSingleProject(item.cwd, item.name));
+        const existingReg = registeredByCwdNorm.get(extra.cwdNorm);
+        if (!existingReg) {
+          registeredByCwdNorm.set(extra.cwdNorm, extra);
+        } else if (item.name?.trim()) {
+          existingReg.name = item.name.trim();
+          if (extra.cwdNorm === primary.cwdNorm) primary.name = item.name.trim();
         }
-        seenTelemetryDirs.add(dirKey);
-        if (extra.telemetrySnap.events.length > 0 || extra.telemetrySnap.exists) {
+        const dirGroup = dirToCwds.get(extra.dirKey) ?? [];
+        if (!dirGroup.some((entry) => entry.cwdNorm === extra.cwdNorm)) {
+          dirGroup.push(extra);
+          dirToCwds.set(extra.dirKey, dirGroup);
+        }
+        if (extra.hasOwnData) {
+          activeProjectCwds.add(extra.cwdNorm);
+        }
+        if (!seenTelemetryDirs.has(extra.dirKey) && extra.hasOwnData) {
+          seenTelemetryDirs.add(extra.dirKey);
           sources.push(extra);
         }
       } catch {
@@ -350,6 +185,7 @@ export async function listObservabilityTraces(
   const seenRegIds = new Set<string>();
   let totalSizeBytes = 0;
   let anyExists = false;
+  let primaryFiltered = false;
 
   const redactIndexText = (rawText: string): string => {
     if (!rawText) return "";
@@ -360,24 +196,64 @@ export async function listObservabilityTraces(
   for (const src of sources) {
     if (src.telemetrySnap.exists) anyExists = true;
     totalSizeBytes += src.telemetrySnap.sizeBytes;
-    allEvents.push(...src.telemetrySnap.events);
+    const regFile = path.join(src.telemetrySnap.dir, REGRESSIONS_FILE_NAME);
+    const rawRegList = readRegressionsFileSafe(regFile);
+    const linkedCwds = dirToCwds.get(src.dirKey) ?? [src];
+    const hasForeignMarker =
+      linkedCwds.length > 1 ||
+      src.telemetrySnap.events.some((ev) => {
+        const c = extractEventProjectCwd(ev);
+        return Boolean(c && normalizeCompareCwd(c) !== src.cwdNorm);
+      }) ||
+      rawRegList.some((reg) => {
+        const ow = resolveCaseOwnerCwd(reg, src.telemetrySnap.dir);
+        return Boolean(ow && normalizeCompareCwd(ow) !== src.cwdNorm);
+      });
 
-    const projectTraces = aggregateTracesFromEvents(src.telemetrySnap.events).map((tr) => ({
-      ...tr,
-      projectCwd: src.cwd,
-      projectName: src.name
-    }));
+    const sessionCwdMap = new Map<string, string>();
+    for (const ev of src.telemetrySnap.events) {
+      const sid = typeof ev.sessionId === "string" ? ev.sessionId.trim() : "";
+      const c = extractEventProjectCwd(ev);
+      if (sid && c && !sessionCwdMap.has(sid)) sessionCwdMap.set(sid, c);
+    }
+
+    const scopedEvents = params.allProjects
+      ? src.telemetrySnap.events
+      : src.telemetrySnap.events.filter((ev) => {
+          const explicitCwd = extractEventProjectCwd(ev);
+          const sid = typeof ev.sessionId === "string" ? ev.sessionId.trim() : "";
+          const evOwner = explicitCwd ?? (sid ? sessionCwdMap.get(sid) : undefined);
+          return !evOwner || normalizeCompareCwd(evOwner) === targetCwdNorm;
+        });
+    if (!params.allProjects && scopedEvents.length !== src.telemetrySnap.events.length) {
+      primaryFiltered = true;
+    }
+    allEvents.push(...scopedEvents);
+
+    const projectTraces = aggregateTracesFromEvents(scopedEvents).map((tr) => {
+      if (tr.projectCwd) {
+        const matchedProj = registeredByCwdNorm.get(normalizeCompareCwd(tr.projectCwd));
+        return {
+          ...tr,
+          projectName: matchedProj?.name || path.basename(tr.projectCwd) || tr.projectCwd
+        };
+      }
+      if (!hasForeignMarker) {
+        return { ...tr, projectCwd: src.cwd, projectName: src.name };
+      }
+      return tr;
+    });
     allTraces.push(...projectTraces);
 
-    const regFile = path.join(src.telemetrySnap.dir, REGRESSIONS_FILE_NAME);
-    for (const reg of readRegressionsFileSafe(regFile)) {
-      const explicitCwd = typeof reg.projectCwd === "string" && reg.projectCwd.trim() ? reg.projectCwd.trim() : "";
-      if (!params.allProjects && explicitCwd && normalizeCompareCwd(explicitCwd) !== targetCwdNorm) {
+    for (const reg of rawRegList) {
+      const ownerCwd = resolveCaseOwnerCwd(reg, src.telemetrySnap.dir);
+      if (!params.allProjects && ownerCwd && normalizeCompareCwd(ownerCwd) !== targetCwdNorm) {
         continue;
       }
       if (seenRegIds.has(reg.id)) continue;
       seenRegIds.add(reg.id);
-      regressions.push(sanitizeRegressionCaseRecord(reg, redactIndexText, src.cwd));
+      const sanitized = sanitizeRegressionCaseRecord(reg, redactIndexText);
+      regressions.push(ownerCwd && !sanitized.projectCwd ? { ...sanitized, projectCwd: ownerCwd } : sanitized);
     }
   }
 
@@ -387,7 +263,9 @@ export async function listObservabilityTraces(
   }
 
   const m =
-    sources.length === 1 ? primary.telemetrySnap.metrics : obsMod.computeMetricsSnapshot(allEvents);
+    sources.length === 1 && !primaryFiltered
+      ? primary.telemetrySnap.metrics
+      : obsMod.computeMetricsSnapshot(allEvents);
 
   return {
     cwd: resolvedCwd,
@@ -395,7 +273,7 @@ export async function listObservabilityTraces(
     exists: anyExists,
     sizeBytes: totalSizeBytes,
     totalEvents: m.totalEvents,
-    projectCount: sources.length,
+    projectCount: params.allProjects ? Math.max(1, activeProjectCwds.size) : 1,
     metrics: {
       totalEvents: m.totalEvents,
       errorCount: m.errorCount,
@@ -451,6 +329,10 @@ export async function saveTraceRegressionCase(
     importRepoModule<ObservabilityPkgModule>("packages/observability/index.mjs", ctx.repoRoot)
   ]);
   const sourceTrace = findTraceRunById(snapshot.traces, traceId);
+  const targetCwdNorm = normalizeCompareCwd(resolvedCwd);
+  if (sourceTrace?.projectCwd && normalizeCompareCwd(sourceTrace.projectCwd) !== targetCwdNorm) {
+    throw new Error("Cross-project trace regression save is forbidden");
+  }
   const regressionsDir = path.dirname(snapshot.telemetryFile);
   const regressionsFile = path.join(regressionsDir, REGRESSIONS_FILE_NAME);
   fs.mkdirSync(regressionsDir, { recursive: true });
@@ -644,7 +526,10 @@ export async function saveTraceRegressionCase(
     const updated = [nextCase, ...cleanedExisting].slice(0, MAX_REGRESSION_CASES);
     atomicWriteJsonFile(regressionsFile, { version: 1, updatedAt: now, cases: updated });
     const targetCwdNorm = normalizeCompareCwd(resolvedCwd);
-    return updated.filter((item) => !item.projectCwd || normalizeCompareCwd(item.projectCwd) === targetCwdNorm);
+    return updated.filter((item) => {
+      const ownerCwd = resolveCaseOwnerCwd(item, regressionsDir);
+      return !ownerCwd || normalizeCompareCwd(ownerCwd) === targetCwdNorm;
+    });
   });
 }
 
@@ -671,16 +556,27 @@ export async function deleteTraceRegressionCase(
   const regressionsFile = path.join(regressionsDir, REGRESSIONS_FILE_NAME);
   if (!fs.existsSync(regressionsFile)) return [];
 
+  const targetCwdNorm = normalizeCompareCwd(resolvedCwd);
   return await withFileLease(`${regressionsFile}.lock`, async () => {
     const existing = readRegressionsFileSafe(regressionsFile);
-    const removedCases = existing.filter((item) => item.id === id);
+    const targetCase = existing.find((item) => item.id === id);
+    if (targetCase) {
+      const ownerCwd = resolveCaseOwnerCwd(targetCase, regressionsDir);
+      if (ownerCwd && normalizeCompareCwd(ownerCwd) !== targetCwdNorm) {
+        throw new Error("Cross-project regression deletion is forbidden");
+      }
+    }
+    const removedCases = targetCase ? [targetCase] : [];
     const updated = existing
       .filter((item) => item.id !== id)
       .map((item) => sanitizeRegressionCaseRecord(item, redactIndexText));
-    atomicWriteJsonFile(regressionsFile, { version: 1, updatedAt: new Date().toISOString(), cases: updated });
+    if (removedCases.length > 0) {
+      atomicWriteJsonFile(regressionsFile, { version: 1, updatedAt: new Date().toISOString(), cases: updated });
+    }
 
     const snapshotsDir = path.join(regressionsDir, EVAL_SNAPSHOTS_DIR_NAME);
-    const snapshotIds = new Set<string>([id]);
+    const snapshotIds = new Set<string>();
+    if (removedCases.length > 0) snapshotIds.add(id);
     for (const removed of removedCases) {
       if (removed.snapshotId) snapshotIds.add(removed.snapshotId);
     }
@@ -692,7 +588,10 @@ export async function deleteTraceRegressionCase(
         // catch-ok: 清理失败不阻断删除流程
       }
     }
-    return updated;
+    return updated.filter((item) => {
+      const ownerCwd = resolveCaseOwnerCwd(item, regressionsDir);
+      return !ownerCwd || normalizeCompareCwd(ownerCwd) === targetCwdNorm;
+    });
   });
 }
 
@@ -726,10 +625,27 @@ export async function getTraceRegressionSnapshot(
 
   const snapshotFile = path.join(telemetrySnap.dir, EVAL_SNAPSHOTS_DIR_NAME, `${caseId}.json`);
   if (!fs.existsSync(snapshotFile)) return null;
+  let raw: Record<string, any>;
   try {
-    const raw = JSON.parse(fs.readFileSync(snapshotFile, "utf8").replace(/^\uFEFF/, "")) as Record<string, any>;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-    return {
+    const parsed = JSON.parse(fs.readFileSync(snapshotFile, "utf8").replace(/^\uFEFF/, ""));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    raw = parsed as Record<string, any>;
+  } catch {
+    return null;
+  }
+
+  let ownerCwd = typeof raw.projectCwd === "string" && raw.projectCwd.trim() ? raw.projectCwd.trim() : undefined;
+  if (!ownerCwd) {
+    const regCase = readRegressionsFileSafe(path.join(telemetrySnap.dir, REGRESSIONS_FILE_NAME)).find(
+      (item) => item.id === caseId || item.snapshotId === caseId
+    );
+    if (regCase?.projectCwd?.trim()) ownerCwd = regCase.projectCwd.trim();
+  }
+  if (ownerCwd && normalizeCompareCwd(ownerCwd) !== normalizeCompareCwd(resolvedCwd)) {
+    throw new Error("Cross-project regression snapshot access is forbidden");
+  }
+
+  return {
       version: Number(raw.version ?? 1),
       caseId: typeof raw.caseId === "string" ? raw.caseId : caseId,
       sourceTraceId: typeof raw.sourceTraceId === "string" ? raw.sourceTraceId : "",
@@ -756,9 +672,6 @@ export async function getTraceRegressionSnapshot(
           : {},
       ...(Array.isArray(raw.turnOutputs) ? { turnOutputs: raw.turnOutputs } : {})
     };
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -1032,9 +945,32 @@ export async function exportOtlpTraces(
     ];
   } else {
     const tracesData = await listObservabilityTraces(ctx, { cwd: resolvedCwd });
-    const targetTrace = input.traceId
-      ? findTraceRunById(tracesData.traces, input.traceId)
+    const requestedTraceId = typeof input.traceId === "string" ? input.traceId.trim() : "";
+    const targetTrace = requestedTraceId
+      ? findTraceRunById(tracesData.traces, requestedTraceId)
       : tracesData.traces[0];
+    if (requestedTraceId && !targetTrace) {
+      return {
+        ok: false,
+        mode,
+        active: otlpCfg.active,
+        spanCount: 0,
+        exported: 0,
+        durationMs: Math.max(1, Math.round(performance.now() - startedAt)),
+        error: `Trace not found: ${requestedTraceId}`
+      };
+    }
+    if (!targetTrace && mode === "push") {
+      return {
+        ok: false,
+        mode,
+        active: otlpCfg.active,
+        spanCount: 0,
+        exported: 0,
+        durationMs: Math.max(1, Math.round(performance.now() - startedAt)),
+        error: "No trace available to export"
+      };
+    }
     if (targetTrace) {
       let transcript: TraceTranscriptResult | null = null;
       if (anyContentCapture && targetTrace.sessionId) {
@@ -1078,6 +1014,13 @@ export async function exportOtlpTraces(
     let totalRedacted = 0;
     let totalStripped = 0;
     for (const sp of spans) {
+      for (const field of [sp.source, sp.sessionId]) {
+        if (typeof field === "string" && field) {
+          const { stats } = obsMod.stripSourceBodyAndRedact(field, { mode: redactionMode });
+          totalRedacted += Number(stats?.total ?? 0);
+          totalStripped += Number(stats?.stripped ?? 0);
+        }
+      }
       const attrs = (sp.attributes ?? {}) as Record<string, unknown>;
       if (anyContentCapture) {
         const contentAttrs: Record<string, unknown> = {};

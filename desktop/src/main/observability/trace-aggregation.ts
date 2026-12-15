@@ -146,59 +146,69 @@ function splitTraceIntoRuns(
   return runs;
 }
 
-function deriveStableRunAnchor(items: Array<{ seq: number; ev: RawTelemetryEvent }>): string {
-  let firstSpanId = "";
-  let fallbackSpanId = "";
-  let firstEntryId = "";
-  let firstSessionId = "";
-  let firstTs = "";
-  let firstEventName = "";
-
-  for (const { ev } of items) {
-    const data = ev.data && typeof ev.data === "object" ? ev.data : {};
-    const evName = String(ev.event ?? "");
-    if (!firstEventName && evName) firstEventName = evName;
-    if (!firstSessionId && typeof ev.sessionId === "string" && ev.sessionId.trim()) {
-      firstSessionId = ev.sessionId.trim();
-    }
-    if (!firstTs && typeof ev.timestamp === "string" && ev.timestamp.trim()) {
-      firstTs = ev.timestamp.trim();
-    }
-
-    const candidateSpan =
-      (typeof ev.spanId === "string" && ev.spanId.trim()) ||
-      (typeof data.spanId === "string" && data.spanId.trim()) ||
-      "";
-    if (candidateSpan) {
-      if (!fallbackSpanId) fallbackSpanId = candidateSpan;
-      if (
-        !firstSpanId &&
-        (RUN_START_EVENTS.has(evName) || RUN_EXECUTION_EVENTS.has(evName) || evName === "agent_start")
-      ) {
-        firstSpanId = candidateSpan;
-      }
-    }
-
-    const candidateEntry =
-      (typeof data.messageEntryId === "string" && data.messageEntryId.trim()) ||
-      (typeof data.compactionEntryId === "string" && data.compactionEntryId.trim()) ||
-      "";
-    if (!firstEntryId && candidateEntry) {
-      firstEntryId = candidateEntry;
+function extractEventProjectCwd(ev: RawTelemetryEvent | undefined): string | undefined {
+  if (!ev || typeof ev !== "object") return undefined;
+  const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+  for (const candidate of [ev.cwd, data.cwd, data.projectCwd, data.workspaceCwd]) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
     }
   }
+  return undefined;
+}
 
-  // 优先采用运行启动即就绪的首个 spanId，避免执行途中到达 turn_end.messageEntryId 时发生锚点漂移
-  const chosenSpan = firstSpanId || fallbackSpanId;
-  if (chosenSpan) return `s:${chosenSpan}`;
+function deriveStableRunAnchor(items: Array<{ seq: number; ev: RawTelemetryEvent }>): string {
+  const first = items[0]?.ev;
+  if (!first || typeof first !== "object") return "h:empty";
+  const data = first.data && typeof first.data === "object" ? first.data : {};
+
+  // 严格仅读取该轮次物理首事件的不变量确定主锚点，杜绝后续事件追加导致 e:/s: 升级漂移
+  const firstSpanId =
+    (typeof first.spanId === "string" && first.spanId.trim()) ||
+    (typeof data.spanId === "string" && data.spanId.trim()) ||
+    "";
+  if (firstSpanId) return `s:${firstSpanId}`;
+
+  const firstEntryId =
+    (typeof data.messageEntryId === "string" && data.messageEntryId.trim()) ||
+    (typeof data.compactionEntryId === "string" && data.compactionEntryId.trim()) ||
+    "";
   if (firstEntryId) return `e:${firstEntryId}`;
+
+  const firstSessionId = typeof first.sessionId === "string" ? first.sessionId.trim() : "";
+  const firstTs = typeof first.timestamp === "string" ? first.timestamp.trim() : "";
+  const firstEventName = String(first.event ?? "");
+  const firstPromptHint =
+    typeof data.text === "string"
+      ? data.text.trim().slice(0, 64)
+      : typeof data.prompt === "string"
+        ? data.prompt.trim().slice(0, 64)
+        : "";
 
   const digest = crypto
     .createHash("sha256")
-    .update(`${firstSessionId}\n${firstTs}\n${firstEventName}`)
+    .update(`${firstSessionId}\n${firstTs}\n${firstEventName}\n${firstPromptHint}`)
     .digest("hex")
     .slice(0, 8);
   return `h:${digest}`;
+}
+
+function deriveRunCollisionHash(
+  items: Array<{ seq: number; ev: RawTelemetryEvent }>,
+  disambigSalt = 0
+): string {
+  const first = items[0]?.ev;
+  const data = first?.data && typeof first.data === "object" ? first.data : {};
+  const sig = [
+    typeof first?.timestamp === "string" ? first.timestamp.trim() : "",
+    String(first?.event ?? ""),
+    typeof first?.sessionId === "string" ? first.sessionId.trim() : "",
+    typeof data.messageEntryId === "string" ? data.messageEntryId.trim() : "",
+    typeof data.text === "string" ? data.text.trim().slice(0, 64) : "",
+    typeof data.prompt === "string" ? data.prompt.trim().slice(0, 64) : "",
+    disambigSalt > 0 ? String(disambigSalt) : ""
+  ].join("\n");
+  return crypto.createHash("sha256").update(sig).digest("hex").slice(0, 6);
 }
 
 /**
@@ -206,6 +216,7 @@ function deriveStableRunAnchor(items: Array<{ seq: number; ev: RawTelemetryEvent
  */
 export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): TraceRunSummary[] {
   const buckets = new Map<string, Array<{ seq: number; ev: RawTelemetryEvent }>>();
+  const sessionCwdBySessionId = new Map<string, string>();
   let seq = 0;
 
   for (const raw of events) {
@@ -213,6 +224,10 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
     if (!raw || typeof raw !== "object") continue;
     const traceId = typeof raw.traceId === "string" ? raw.traceId.trim() : "";
     const sessionId = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
+    const evCwd = extractEventProjectCwd(raw);
+    if (sessionId && evCwd && !sessionCwdBySessionId.has(sessionId)) {
+      sessionCwdBySessionId.set(sessionId, evCwd);
+    }
     const key = traceId || (sessionId ? `session:${sessionId}` : "");
     if (!key) continue;
     let list = buckets.get(key);
@@ -234,18 +249,26 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
     for (let runIdx = 0; runIdx < runGroups.length; runIdx += 1) {
       const items = runGroups[runIdx];
       const baseAnchor = deriveStableRunAnchor(items);
-      let runId = `${traceId}@${baseAnchor}`;
+      const baseRunId = `${traceId}@${baseAnchor}`;
+      const collisionAlias = `${baseRunId}~${deriveRunCollisionHash(items, 0)}`;
+      let runId = baseRunId;
       if (usedRunIds.has(runId)) {
-        let collision = 2;
-        while (usedRunIds.has(`${runId}~${collision}`)) collision += 1;
-        runId = `${runId}~${collision}`;
+        let salt = 0;
+        let candidateId = `${baseRunId}~${deriveRunCollisionHash(items, salt)}`;
+        while (usedRunIds.has(candidateId)) {
+          salt += 1;
+          candidateId = `${baseRunId}~${deriveRunCollisionHash(items, salt)}`;
+        }
+        runId = candidateId;
       }
       usedRunIds.add(runId);
+      const legacyRunIds = runId === baseRunId ? [collisionAlias] : undefined;
       const runIndex = totalRunsInTrace > 1 ? runIdx + 1 : undefined;
       const rawEvents = items.map((entry) => entry.ev);
       const depthBySpan = computeSpanDepthMap(rawEvents);
 
       let sessionId: string | undefined;
+      let runProjectCwd: string | undefined;
       let objective = "";
       let provider: string | undefined;
       let model: string | undefined;
@@ -327,6 +350,10 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
         }
         if (!sessionId && typeof ev.sessionId === "string" && ev.sessionId.trim()) {
           sessionId = ev.sessionId.trim();
+        }
+        if (!runProjectCwd) {
+          const evCwd = extractEventProjectCwd(ev);
+          if (evCwd) runProjectCwd = evCwd;
         }
         const modelMeta = extractModelMeta(data);
         if (modelMeta.provider) provider = modelMeta.provider;
@@ -654,11 +681,17 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
 
       if (!hasMeaningfulActivity) continue;
 
+      if (!runProjectCwd && sessionId) {
+        runProjectCwd = sessionCwdBySessionId.get(sessionId);
+      }
+
       summaries.push({
         runId,
+        ...(legacyRunIds ? { legacyRunIds } : {}),
         ...(runIndex !== undefined ? { runIndex } : {}),
         traceId,
         ...(sessionId ? { sessionId } : {}),
+        ...(runProjectCwd ? { projectCwd: runProjectCwd } : {}),
         objective: objective || (sessionId ? `Session ${sessionId.slice(0, 8)}` : `Trace ${traceId.slice(0, 8)}`),
         ...(provider ? { provider } : {}),
         ...(model ? { model } : {}),

@@ -70,6 +70,8 @@ export const ZH_OBS_COPY = {
   "obs.replay.safetyHint": "将在独立新会话中运行并自动采集新 Trace，不污染原对话记录",
   "obs.replay.runningBtn": "正在重跑采集 Trace...",
   "obs.replay.runBtn": "开始回归重跑",
+  "obs.replay.unscopedProject": "未绑定来源项目（沿用当前工作区）",
+  "obs.replay.crossProjectModelHint": "跨项目重跑：默认沿用目标项目默认模型，或谨慎手动指定模型",
 
   "obs.cases.saveBtn": "转为回归用例",
   "obs.cases.formTitle": "保存为 Trace 回归用例",
@@ -357,6 +359,8 @@ export const EN_OBS_COPY = {
   "obs.replay.safetyHint": "Runs in a fresh session and collects a real trace without mutating the original thread",
   "obs.replay.runningBtn": "Replaying & Capturing Trace...",
   "obs.replay.runBtn": "Start Regression Replay",
+  "obs.replay.unscopedProject": "Unscoped legacy trace (runs in active workspace)",
+  "obs.replay.crossProjectModelHint": "Cross-project replay: defaults to target project model unless overridden",
 
   "obs.cases.saveBtn": "Save as Regression",
   "obs.cases.formTitle": "Save Trace as Regression Case",

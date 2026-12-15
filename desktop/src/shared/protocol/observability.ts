@@ -65,9 +65,11 @@ export interface TraceStepItem {
 }
 
 export interface TraceRunSummary {
-  /** 单次任务运行稳定标识（基于不可变事件锚点，不随新增轮次或日志轮转漂移） */
+  /** 单次任务运行稳定标识（仅基于首事件不可变锚点，不随新增轮次或日志轮转漂移） */
   runId?: string;
-  /** 同一 traceId 拆分出多轮任务时的展示顺序号（1-based，仅辅助展示与兼容历史 #N 查询） */
+  /** 兼容早期锚点规则生成的别名（用于历史书签精确回查） */
+  legacyRunIds?: string[];
+  /** 同一 traceId 拆分出多轮任务时的展示顺序号（1-based，仅辅助展示，禁止用于 ID 查询） */
   runIndex?: number;
   traceId: string;
   sessionId?: string;

@@ -576,6 +576,7 @@ export interface LockedTraceFormTarget {
   cwd: string;
   traceId?: string;
   label: string;
+  unscoped?: boolean;
 }
 
 export function projectDisplayLabel(projectCwd: string, explicitName?: string): string {
@@ -589,11 +590,13 @@ export function lockTargetFromTrace(
   trace: { runId?: string; traceId: string; projectCwd?: string; projectName?: string },
   fallbackCwd: string
 ): LockedTraceFormTarget {
-  const targetCwd = trace.projectCwd || fallbackCwd;
+  const hasExplicitProject = Boolean(trace.projectCwd?.trim());
+  const targetCwd = trace.projectCwd?.trim() || fallbackCwd;
   return {
     cwd: targetCwd,
     traceId: traceKeyOf(trace),
-    label: projectDisplayLabel(targetCwd, trace.projectName)
+    label: projectDisplayLabel(targetCwd, trace.projectName),
+    ...(hasExplicitProject ? {} : { unscoped: true })
   };
 }
 
@@ -604,19 +607,26 @@ export function resolveSavedCaseReplayTarget(
 ): { matchedTrace: TraceRunSummary | null; target: LockedTraceFormTarget; prompt: string } {
   const matchedTrace = findTraceRunById(traces, item.sourceTraceId, item.projectCwd);
   if (matchedTrace) {
+    const resolvedCwd = matchedTrace.projectCwd?.trim() || item.projectCwd?.trim();
+    const locked = lockTargetFromTrace(
+      resolvedCwd ? { ...matchedTrace, projectCwd: resolvedCwd } : matchedTrace,
+      resolvedCwd || fallbackCwd
+    );
     return {
       matchedTrace,
-      target: lockTargetFromTrace(matchedTrace, item.projectCwd || fallbackCwd),
+      target: locked,
       prompt: item.prompt
     };
   }
-  const targetCwd = item.projectCwd || fallbackCwd;
+  const hasExplicitProject = Boolean(item.projectCwd?.trim());
+  const targetCwd = item.projectCwd?.trim() || fallbackCwd;
   return {
     matchedTrace: null,
     target: {
       cwd: targetCwd,
       ...(item.sourceTraceId ? { traceId: item.sourceTraceId } : {}),
-      label: projectDisplayLabel(targetCwd)
+      label: projectDisplayLabel(targetCwd),
+      ...(hasExplicitProject ? {} : { unscoped: true })
     },
     prompt: item.prompt
   };

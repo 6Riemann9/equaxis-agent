@@ -86,9 +86,10 @@ export async function collectLocalProjectsHelper(
   host: PaFleetRuntimeHost,
   configMod: PaRelayConfigModule,
   env: NodeJS.ProcessEnv,
-  extraProjects: unknown[] = []
+  extraProjects: unknown[] = [],
+  allowStaleIfInflight = false
 ): Promise<PaNodeProject[]> {
-  const registered = await readRegisteredProjectsCached(host);
+  const registered = await readRegisteredProjectsCached(host, { allowStaleIfInflight });
   const combined: Array<{ name: string; path: string }> = registered
     .filter((p) => p && typeof p.path === "string" && p.path.trim() && p.exists !== false)
     .map((p) => ({ name: p.name, path: p.path }));
@@ -104,6 +105,7 @@ export async function readFullPaConfigHelper(params: {
   host: PaFleetRuntimeHost;
   configMod: PaRelayConfigModule;
   env: NodeJS.ProcessEnv;
+  allowStaleProjects?: boolean;
 }): Promise<{
   rawNode: PaRawNodeConfig | null;
   desktop: PaDesktopSettingsFile;
@@ -119,7 +121,8 @@ export async function readFullPaConfigHelper(params: {
     params.host,
     params.configMod,
     params.env,
-    rawNode?.projects ?? []
+    rawNode?.projects ?? [],
+    Boolean(params.allowStaleProjects)
   );
 
   const relayUrl = typeof rawNode?.relayUrl === "string" ? rawNode.relayUrl.trim().replace(/\/+$/, "") : "";

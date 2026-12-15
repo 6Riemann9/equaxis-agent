@@ -81,8 +81,12 @@ function makeTempDir(t, prefix) {
         if (i === 24) {
           try {
             fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-          } catch {
+          } catch (retryErr) {
             // catch-ok: Windows 并发测试下已终止孙进程的临时目录句柄释放偶发延迟
+            console.warn(
+              "[rpc-permissions-controls-wave3] temp cleanup warning:",
+              retryErr?.code ?? String(retryErr)
+            );
           }
           return;
         }

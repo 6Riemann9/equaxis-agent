@@ -239,6 +239,7 @@ export function createTelemetryHub({
         return spanTracker.defaultParentSpanId;
       },
       setTraceContext: (ctx) => spanTracker.setTraceContext(ctx),
+      rebindActiveSpanTrace: (key, next) => spanTracker.rebindActiveSpanTrace(key, next),
       emit(rawEnvelope = {}) {
         return emit({
           ...rawEnvelope,
@@ -302,6 +303,7 @@ export function createTelemetryHub({
       return spanTracker.defaultParentSpanId;
     },
     setTraceContext: (ctx) => spanTracker.setTraceContext(ctx),
+    rebindActiveSpanTrace: (key, next) => spanTracker.rebindActiveSpanTrace(key, next),
     emit,
     query,
     subscribe,

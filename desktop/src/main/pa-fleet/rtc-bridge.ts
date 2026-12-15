@@ -23,6 +23,8 @@ const RTC_ALLOWED_ACTIONS = new Set([
 interface ActiveRtcSession {
   connGen: string;
   peerDeviceId: string;
+  relayEpoch?: number;
+  nodeId?: string;
   open: boolean;
   createdAt: number;
   lastActivityAt: number;
@@ -61,7 +63,8 @@ export class PaRtcBridge {
   handleIncomingSignal(
     rawFrame: Record<string, unknown>,
     enabled: boolean,
-    emitEvent: (ev: PaEventPayload) => void
+    emitEvent: (ev: PaEventPayload) => void,
+    binding?: { relayEpoch: number; nodeId: string }
   ): { accepted: boolean; reason?: string } {
     if (!enabled) {
       return { accepted: false, reason: "rtc_disabled" };
@@ -77,6 +80,15 @@ export class PaRtcBridge {
     if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
       return { accepted: false, reason: "expired" };
     }
+    const existing = this.sessions.get(connGen);
+    if (
+      existing &&
+      binding &&
+      ((existing.relayEpoch !== undefined && existing.relayEpoch !== binding.relayEpoch) ||
+        (existing.nodeId !== undefined && existing.nodeId !== binding.nodeId))
+    ) {
+      return { accepted: false, reason: "epoch_mismatch" };
+    }
     if (signalType === "bye") {
       this.sessions.delete(connGen);
       emitEvent({ type: "rtc_close", connGen, peerDeviceId, reason: "peer_bye" });
@@ -86,10 +98,13 @@ export class PaRtcBridge {
       return { accepted: false, reason: "invalid_signal_type" };
     }
 
-    const existing = this.sessions.get(connGen);
     if (existing) {
       if (existing.peerDeviceId !== peerDeviceId) {
         return { accepted: false, reason: "peer_mismatch" };
+      }
+      if (binding) {
+        existing.relayEpoch = binding.relayEpoch;
+        existing.nodeId = binding.nodeId;
       }
       existing.lastActivityAt = Date.now();
     } else {
@@ -98,6 +113,7 @@ export class PaRtcBridge {
       this.sessions.set(connGen, {
         connGen,
         peerDeviceId,
+        ...(binding ? { relayEpoch: binding.relayEpoch, nodeId: binding.nodeId } : {}),
         open: false,
         createdAt: now,
         lastActivityAt: now
@@ -161,13 +177,21 @@ export class PaRtcBridge {
   async handleInboundDataFrame(
     params: { connGen: string; peerDeviceId: string; frame: Record<string, unknown> },
     createDownlinkCtx: (sendFrame: (f: Record<string, unknown>) => boolean) => NodeDownlinkContext,
-    emitEvent: (ev: PaEventPayload) => void
+    emitEvent: (ev: PaEventPayload) => void,
+    expected?: { relayEpoch: number; nodeId: string }
   ): Promise<{ ok: boolean; error?: string }> {
     const connGen = String(params.connGen ?? "").trim();
     const peerDeviceId = String(params.peerDeviceId ?? "").trim();
     const session = this.sessions.get(connGen);
     if (!session || session.peerDeviceId !== peerDeviceId) {
       return { ok: false, error: "Unauthorized or unknown RTC session" };
+    }
+    if (
+      expected &&
+      ((session.relayEpoch !== undefined && session.relayEpoch !== expected.relayEpoch) ||
+        (session.nodeId !== undefined && session.nodeId !== expected.nodeId))
+    ) {
+      return { ok: false, error: "Stale RTC session identity mismatch" };
     }
     session.lastActivityAt = Date.now();
 
@@ -227,11 +251,21 @@ export class PaRtcBridge {
     return { ok: true };
   }
 
-  broadcastStreamFrame(frame: Record<string, unknown>, emitEvent: (ev: PaEventPayload) => void): void {
+  broadcastStreamFrame(
+    frame: Record<string, unknown>,
+    emitEvent: (ev: PaEventPayload) => void,
+    expected?: { relayEpoch?: number; nodeId?: string }
+  ): void {
     if (this.sessions.size === 0) return;
     if (frame.type !== "node_events") return;
     for (const session of this.sessions.values()) {
       if (!session.open) continue;
+      if (expected?.relayEpoch !== undefined && session.relayEpoch !== undefined && session.relayEpoch !== expected.relayEpoch) {
+        continue;
+      }
+      if (expected?.nodeId !== undefined && session.nodeId !== undefined && session.nodeId !== expected.nodeId) {
+        continue;
+      }
       emitEvent({
         type: "rtc_outbound_frame",
         connGen: session.connGen,

@@ -102,8 +102,10 @@ export function clampSplitRatioForSize(
     return clampRatio(rawRatio);
   }
   const avail = Math.max(1, containerPx - SPLITTER_GAP_PX);
-  if (avail <= minFirstPx + minSecondPx) {
-    return clampRatio(rawRatio);
+  const totalMin = minFirstPx + minSecondPx;
+  if (avail <= totalMin) {
+    const proportional = totalMin > 0 ? minFirstPx / totalMin : 0.5;
+    return clampRatio(proportional, 0.12, 0.88);
   }
   const minR = Math.max(0.12, Math.min(0.85, minFirstPx / avail));
   const maxR = Math.min(0.88, Math.max(minR, 1 - minSecondPx / avail));

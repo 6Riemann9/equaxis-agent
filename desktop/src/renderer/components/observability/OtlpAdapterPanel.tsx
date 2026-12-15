@@ -79,8 +79,14 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
   const [exportResult, setExportResult] = useState<OtlpExportActionResult | null>(null);
 
   useEffect(() => {
-    if (initialTraceId) setSelectedTraceId(initialTraceId);
+    setSelectedTraceId(initialTraceId ?? "");
+    setExportResult(null);
   }, [initialTraceId]);
+
+  useEffect(() => {
+    setExportResult(null);
+    setSavedBanner(false);
+  }, [cwd]);
 
   const hydrateEditable = useCallback((snap: OtlpConfigSnapshot, targetScope: "global" | "project") => {
     const src = targetScope === "project" ? snap.projectEditable : snap.globalEditable;

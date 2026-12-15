@@ -412,3 +412,43 @@ export async function executeNodePairClaim(params: {
     deviceId
   };
 }
+
+/** 提取 Relay 配对/设备管理所需的已配置凭据与设备 ID */
+export function resolveRelayAdminCreds(
+  rawNode: PaRawNodeConfig | null,
+  relayOverride?: string
+): { relayUrl: string; token: string; deviceId: string } {
+  const relayUrl = normalizeRelayHttpUrl(relayOverride || rawNode?.relayUrl || "");
+  const token = rawNode?.token?.trim() || "";
+  if (!relayUrl || !token) throw new Error("PA Relay URL and Token are required");
+  return { relayUrl, token, deviceId: rawNode?.deviceId || rawNode?.nodeId || "" };
+}
+
+/** 创建带完整 Relay URL 拼装的一次性配对票据 */
+export async function createPairingTicketOp(
+  creds: { relayUrl: string; token: string; deviceId: string },
+  params?: { ttlMs?: number }
+): Promise<PaPairingTicket & { relayUrl: string }> {
+  const ticket = await createPairingTicketHttp({
+    relayUrl: creds.relayUrl,
+    token: creds.token,
+    ttlMs: params?.ttlMs,
+    createdByDeviceId: creds.deviceId
+  });
+  const fullUrl = ticket.pairUrl.startsWith("http")
+    ? ticket.pairUrl
+    : `${creds.relayUrl}${ticket.pairUrl.startsWith("/") ? "" : "/"}${ticket.pairUrl}`;
+  return { ...ticket, pairUrl: fullUrl, relayUrl: creds.relayUrl };
+}
+
+/** 统一执行 Relay 管理员配对与设备管理 HTTP 操作 */
+export async function runPairingAdminOp(
+  action: "approve" | "reject" | "list" | "revoke",
+  creds: { relayUrl: string; token: string },
+  targetId = ""
+): Promise<unknown> {
+  if (action === "approve") return await approvePairingHttp({ ...creds, pairId: targetId });
+  if (action === "reject") return await rejectPairingHttp({ ...creds, pairId: targetId });
+  if (action === "list") return await listAuthorizedDevicesHttp(creds);
+  return await revokeAuthorizedDeviceHttp({ ...creds, deviceId: targetId });
+}

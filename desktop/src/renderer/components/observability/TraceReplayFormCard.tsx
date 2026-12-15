@@ -25,6 +25,7 @@ export interface TraceReplayFormCardProps {
   replayResult: TraceReplayResult | null;
   hasActiveTrace: boolean;
   models: ModelDescriptor[];
+  activeWorkspaceCwd?: string;
   onClose: () => void;
   onSubmit: (e: React.FormEvent) => void;
   ot: ObsTranslator;
@@ -48,11 +49,18 @@ export const TraceReplayFormCard: React.FC<TraceReplayFormCardProps> = ({
   replayResult,
   hasActiveTrace,
   models,
+  activeWorkspaceCwd,
   onClose,
   onSubmit,
   ot,
   t
 }) => {
+  const isCrossProject = Boolean(
+    activeWorkspaceCwd &&
+      replayTarget?.cwd &&
+      activeWorkspaceCwd.replace(/\\/g, "/").toLowerCase() !== replayTarget.cwd.replace(/\\/g, "/").toLowerCase()
+  );
+
   return (
     <>
       {replayOpen && (
@@ -69,9 +77,9 @@ export const TraceReplayFormCard: React.FC<TraceReplayFormCardProps> = ({
                 <span
                   data-testid="obs-replay-locked-project"
                   title={replayTarget.cwd}
-                  className="max-w-[200px] truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-[var(--text-secondary)]"
+                  className="max-w-[260px] truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-[var(--text-secondary)]"
                 >
-                  {replayTarget.label}
+                  {replayTarget.unscoped ? `${replayTarget.label} · ${ot("obs.replay.unscopedProject")}` : replayTarget.label}
                 </span>
               )}
             </div>
@@ -105,6 +113,11 @@ export const TraceReplayFormCard: React.FC<TraceReplayFormCardProps> = ({
                   }))
                 ]}
               />
+              {isCrossProject && (
+                <p className="mt-1 text-[10.5px] text-[var(--text-muted)]">
+                  {ot("obs.replay.crossProjectModelHint")}
+                </p>
+              )}
             </div>
             <div>
               <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">

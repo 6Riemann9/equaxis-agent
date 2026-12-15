@@ -191,42 +191,78 @@ interface TerminalReplaySnapshotEntry {
 const terminalReplaySnapshots = new Map<string, TerminalReplaySnapshotEntry>();
 
 /**
- * 仅折叠同一物理行内因 `\x1b[row;1H` 反复重绘导致的重复片段，严格禁止跨越换行或其他行光标定位指令（以免误删其他行文本）。
+ * 清理独立 DSR/CPR 探测序列并仅折叠同一物理行内因 `\x1b[row;1H` / `\x9b row;1H` 反复重绘导致的重复片段，
+ * 严格禁止跨越换行、C1 控制序列或其他行光标定位指令（以免误删其他行文本）。
  */
 export function collapseSameRowConptyRedraw(raw: string): string {
   if (!raw) return "";
-  return raw.replace(
-    /\u001b\[(\d+);1[Hf](?:[^\r\n\u001b]|\u001b\[(?:[0-9;]*[mKCDG]|\1(?:;\d+)?[Hf]))*?(?=\u001b\[\1;1[Hf])/g,
-    ""
+  return raw
+    .replace(/(?:\u001b\[|\u009b)(?:\??6n|\d+;\d+R)/g, "")
+    .replace(
+      /(?:\u001b\[|\u009b)(\d+);1[Hf](?:[^\r\n\u001b\u009b]|(?:\u001b\[|\u009b)(?:[0-9;]*[mKCDG]|\1(?:;\d+)?[Hf]))*?(?=(?:\u001b\[|\u009b)\1;1[Hf])/g,
+      ""
+    );
+}
+
+/**
+ * 线性识别跨物理行绝对定位（`H/f`）与清屏/行跳转（`2J` / `nE` / `nF`），插入 `\u0002` 物理行分隔哨兵；
+ * 同行或行首首次定位不插入额外空行，保持 PSReadLine 行内重绘紧凑语义。
+ */
+function markCrossRowCursorJumps(input: string): string {
+  if (!input) return "";
+  let lastRow: number | null = null;
+  return input.replace(
+    /(\r?\n)|(?:\u001b\[|\u009b)(?:(?:\d+[EF]|2J)|(?:(\d+)(?:;\d+)?)?([Hf]))/g,
+    (match, newline: string | undefined, rowGroup: string | undefined, hfCmd: string | undefined) => {
+      if (newline !== undefined) {
+        lastRow = null;
+        return newline;
+      }
+      if (hfCmd === undefined) {
+        lastRow = null;
+        return REPLAY_CURSOR_JUMP_SENTINEL;
+      }
+      const nextRow = rowGroup !== undefined ? Number(rowGroup) : 1;
+      const crossedRow = lastRow !== null && Number.isFinite(nextRow) && nextRow !== lastRow;
+      lastRow = Number.isFinite(nextRow) ? nextRow : lastRow;
+      return crossedRow ? REPLAY_CURSOR_JUMP_SENTINEL : "";
+    }
   );
+}
+
+/**
+ * 在不跨越 `\u0002` 物理行边界的前提下处理孤立 `\r` 覆写，并将有效 `\u0002` 行跳转收敛为 `\r\n`。
+ */
+function applyCursorJumpLineBoundaries(text: string): string {
+  return text
+    .replace(/(?:[^\r\n\u0002]*\r(?!\n))+(?=[^\r\n\u0002])/g, "")
+    .replace(/(\r?\n|^)((?:\u001b\[[0-9;]*m)*)\u0002+/g, "$1$2")
+    .replace(/([^\r\n])\u0002+/g, "$1\r\n")
+    .replace(/\u0002+/g, "");
 }
 
 /**
  * 清理历史输出回放缓冲中的 ConPTY 噪点：
  * - 移除 OSC（`\x1b]...\x07` / `\x1b]...\x1b\\`）与 DCS/PM/APC 控制串；
- * - 仅将前有实际文本的全屏清屏或行定位（`\x1b[2J`、`\x1b[nE/F`）转为 `\r\n` 换行；不把 PSReadLine 行内定位 `\x1b[row;colH` 膨胀成多行；
- * - 移除 DSR 查询（`\x1b[6n`）、CPR 光标报告（`\x1b[row;colR`）、私有模式设置序列（`\x1b[?...h/l`）与其它非 SGR CSI 序列；
+ * - 识别全屏清屏、行跳转（`\x1b[2J`、`\x1b[nE/F`）与跨行光标定位（`row1 !== row2` 的 `H/f`），建立 `\u0002` 物理行边界防孤立 `\r` 跨行误擦，并保持首次或同行定位不膨胀；
+ * - 移除 DSR 查询、CPR 光标报告、私有模式设置序列与其它非 SGR CSI 序列（兼容 ESC [ 与 C1 \x9b）；
  * - 保留可读文本与常用 SGR 颜色序列（`\x1b[...m`），折叠 3 个以上连续空行并裁去末尾连续多余空行。
  */
 export function sanitizeTerminalReplayOutput(raw: string): string {
   if (!raw) return "";
-  const collapsedRowRedraw = collapseSameRowConptyRedraw(raw);
-  return collapsedRowRedraw
+  const collapsedRowRedraw = collapseSameRowConptyRedraw(raw)
     .replace(/[\u0000\u0002]/g, "")
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\|$)/g, "")
     .replace(/\u009d[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c|$)/g, "")
     .replace(/\u001b[PX^_][^\u0007\u001b]*(?:\u0007|\u001b\\|$)/g, "")
-    .replace(/\u001b[()*+][0-9A-Za-z]/g, "")
-    .replace(/\u001b\[(?:\d+[EF]|2J)/g, REPLAY_CURSOR_JUMP_SENTINEL)
+    .replace(/\u001b[()*+][0-9A-Za-z]/g, "");
+  const marked = markCrossRowCursorJumps(collapsedRowRedraw)
     .replace(/\u001b\[[0-9;?<>!=]*[ -/]*(?:[@-ln-~]|$)/g, "")
     .replace(/\u009b[0-9;?<>!=]*[ -/]*(?:[@-ln-~]|$)/g, "")
     .replace(/\u001b[@-Z\\-_=>78c]/g, "")
     .replace(/[\u0000\u0007]/g, "")
-    .replace(/\u001b(?!\[[0-9;]*m)/g, "")
-    .replace(/(?:[^\r\n]*\r(?!\n))+(?=[^\r\n])/g, "")
-    .replace(/(\r?\n|^)((?:\u001b\[[0-9;]*m)*)\u0002+/g, "$1$2")
-    .replace(/([^\r\n])\u0002+/g, "$1\r\n")
-    .replace(/\u0002+/g, "")
+    .replace(/\u001b(?!\[[0-9;]*m)/g, "");
+  return applyCursorJumpLineBoundaries(marked)
     .replace(/(?:[ \t]*\r?\n){3,}/g, "\r\n\r\n")
     .replace(/(?:[ \t]*\r?\n){2,}$/, "");
 }
@@ -345,17 +381,21 @@ export function pruneTerminalReplaySnapshots(activeTabIds: Iterable<string>): vo
   }
 }
 
-/** 剥离 ConPTY 在恢复/重绘窗口内发出的清屏序列（`[0-3]?J`）、绝对光标定位（`H/f`）、DSR（`[?6n`/`[6n`）与 CPR（`[row;colR`），保留 SGR 颜色码与普通文本。 */
+/** 剥离 ConPTY 在恢复/重绘窗口内发出的清屏序列、跨行定位（保留物理行边界）、DSR 与 CPR，兼容 ESC [ 与 C1 \x9b 并保留 SGR 颜色码与普通文本。 */
 export function stripConptyReplayClear(text: string): string {
   if (!text) return "";
-  return text.replace(/\u001b\[(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|\??6n|\d+;\d+R)/g, "");
+  const marked = markCrossRowCursorJumps(text.replace(/\u0002/g, "")).replace(
+    /(?:\u001b\[|\u009b)(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|\??6n|\d+;\d+R)/g,
+    ""
+  );
+  return applyCursorJumpLineBoundaries(marked);
 }
 
-/** 判断帧文本是否为 ConPTY 恢复/尺寸重绘产生的清屏、绝对定位、DSR/CPR 或大段空行冗余帧（普通输出与 SGR 颜色日志返回 false）。 */
+/** 判断帧文本是否为 ConPTY 恢复/尺寸重绘产生的清屏、绝对定位、DSR/CPR 或大段空行冗余帧（兼容 ESC [ 与 C1 \x9b）。 */
 export function isConptyReplayRedrawFrame(text: string): boolean {
   if (!text) return false;
   return (
-    /\u001b\[(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|\d+[dB]|\??6n|\d+;\d+R)/.test(text) ||
+    /(?:\u001b\[|\u009b)(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|\d+[dB]|\??6n|\d+;\d+R)/.test(text) ||
     /(?:[ \t]*\r?\n){4,}/.test(text)
   );
 }

@@ -6,8 +6,11 @@ import type {
   OtlpEditableConfig,
   PermissionMode,
   TraceRegressionCase,
+  TraceRunSummary,
   TraceTokenUsage,
-  TraceToolMetricsRow
+  TraceToolMetricsRow,
+  TraceTranscriptResult,
+  TraceTranscriptTurnOutput
 } from "../../shared/protocol.js";
 import type { AgentBridge } from "../agent-bridge.js";
 import type { EquaxisServices } from "../equaxis-services.js";
@@ -124,6 +127,7 @@ export interface RawTelemetryEvent {
   version?: number;
   timestamp?: string;
   source?: string;
+  cwd?: string;
   event?: string;
   level?: string;
   kind?: string;
@@ -603,4 +607,242 @@ export function clipTranscriptText(raw: string, maxChars: number): string {
   const trimmed = raw.trim();
   if (trimmed.length <= maxChars) return trimmed;
   return `${trimmed.slice(0, maxChars)}\n… (已截断，原始长度 ${trimmed.length} 字符)`;
+}
+
+export function normalizeCompareCwd(cwdPath: string): string {
+  const resolved = path.resolve(cwdPath).replace(/\\/g, "/");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function normalizeDirCompareKey(dirPath: string): string {
+  const resolved = path.resolve(dirPath).replace(/\\/g, "/");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function extractEventProjectCwd(ev: RawTelemetryEvent | undefined): string | undefined {
+  if (!ev || typeof ev !== "object") return undefined;
+  const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+  for (const candidate of [ev.cwd, data.cwd, data.projectCwd, data.workspaceCwd]) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  }
+  return undefined;
+}
+
+export function resolveCaseOwnerCwd(
+  item: Partial<TraceRegressionCase>,
+  regressionsDir?: string
+): string | undefined {
+  if (typeof item.projectCwd === "string" && item.projectCwd.trim()) {
+    return item.projectCwd.trim();
+  }
+  if (!regressionsDir) return undefined;
+  const sidRaw = typeof item.snapshotId === "string" ? item.snapshotId : typeof item.id === "string" ? item.id : "";
+  const sid = sidRaw.trim();
+  if (!sid || !SAFE_CASE_ID_RE.test(sid) || sid.includes("..")) return undefined;
+  const snapPath = path.join(regressionsDir, EVAL_SNAPSHOTS_DIR_NAME, `${sid}.json`);
+  if (!fs.existsSync(snapPath)) return undefined;
+  try {
+    const raw = JSON.parse(fs.readFileSync(snapPath, "utf8").replace(/^\uFEFF/, "")) as Record<string, unknown>;
+    if (typeof raw?.projectCwd === "string" && raw.projectCwd.trim()) {
+      return raw.projectCwd.trim();
+    }
+  } catch {
+    // catch-ok: 快照解析失败时视为无显式归属路径
+  }
+  return undefined;
+}
+
+export function sanitizeRegressionCaseRecord(
+  item: TraceRegressionCase,
+  redactText: (raw: string) => string
+): TraceRegressionCase {
+  const {
+    notes: rawNotes,
+    failureSummary: rawFailure,
+    baselineUserPrompt: rawBasePrompt,
+    baselineFinalReply: rawBaseReply,
+    projectCwd: rawCwd,
+    ...rest
+  } = item as TraceRegressionCase & Record<string, unknown>;
+  const explicitCwd = typeof rawCwd === "string" && rawCwd.trim() ? rawCwd.trim() : undefined;
+  const safeNameInput = typeof item.name === "string" ? item.name : "";
+  const safePromptInput = typeof item.prompt === "string" ? item.prompt : "";
+  const safeName = redactText(safeNameInput).trim().slice(0, 120) || "redacted-case";
+  const safePrompt = redactText(safePromptInput).slice(0, 8000);
+  const cleanNotes = typeof rawNotes === "string" ? rawNotes.trim() : "";
+  const safeNotes = cleanNotes ? redactText(cleanNotes).slice(0, 1000) : undefined;
+  const safeFailure = typeof rawFailure === "string" && rawFailure ? redactText(rawFailure) : undefined;
+  const safeBasePrompt =
+    typeof rawBasePrompt === "string" && rawBasePrompt
+      ? clipPreviewText(redactText(rawBasePrompt), 480)
+      : undefined;
+  const safeBaseReply =
+    typeof rawBaseReply === "string" && rawBaseReply
+      ? clipPreviewText(redactText(rawBaseReply), 480)
+      : undefined;
+  return {
+    ...(rest as TraceRegressionCase),
+    name: safeName,
+    prompt: safePrompt,
+    ...(explicitCwd ? { projectCwd: explicitCwd } : {}),
+    ...(safeFailure ? { failureSummary: safeFailure } : {}),
+    ...(safeNotes ? { notes: safeNotes } : {}),
+    ...(safeBasePrompt ? { baselineUserPrompt: safeBasePrompt } : {}),
+    ...(safeBaseReply ? { baselineFinalReply: safeBaseReply } : {})
+  };
+}
+
+export function buildSpansFromTraceRun(
+  run: TraceRunSummary,
+  obsMod: ObservabilityPkgModule,
+  opts?: {
+    transcript?: TraceTranscriptResult | null;
+    contentCapture?: OtlpContentCaptureConfig;
+  }
+): Array<Record<string, unknown>> {
+  const validTraceId = obsMod.isValidTraceId(run.traceId) ? run.traceId : obsMod.generateTraceId();
+  const rootSpanId = obsMod.generateSpanId();
+  const traceStartMs = parseTimestampMs(run.startedAt) || Date.now();
+  const traceEndMs = Math.max(traceStartMs, parseTimestampMs(run.endedAt) || traceStartMs + run.durationMs);
+
+  const capture = opts?.contentCapture;
+  const transcript = opts?.transcript?.found ? opts.transcript : null;
+  const anyCapture = Boolean(
+    capture &&
+      (capture.capturePrompts || capture.captureResponses || capture.captureTools || capture.captureThinking)
+  );
+
+  const rootContentAttrs: Record<string, unknown> = {};
+  if (anyCapture && capture && transcript) {
+    if (capture.capturePrompts && transcript.userPrompt) {
+      rootContentAttrs["gen_ai.input.messages"] = JSON.stringify([
+        { role: "user", content: transcript.userPrompt }
+      ]);
+    }
+    if (capture.captureResponses && transcript.finalReply) {
+      rootContentAttrs["gen_ai.output.messages"] = JSON.stringify([
+        { role: "assistant", content: transcript.finalReply }
+      ]);
+    }
+  }
+
+  const spans: Array<Record<string, unknown>> = [
+    {
+      traceId: validTraceId,
+      spanId: rootSpanId,
+      name: "equaxis.task",
+      kind: "SERVER",
+      source: "observability-center",
+      sessionId: run.sessionId ?? "",
+      startedAtMs: traceStartMs,
+      endedAtMs: traceEndMs,
+      status: run.status === "ok" ? "ok" : run.status === "blocked" ? "blocked" : "error",
+      statusMessage: run.failureSummary ?? "",
+      attributes: {
+        ...(run.provider ? { provider: run.provider } : {}),
+        ...(run.model ? { model: run.model } : {}),
+        costUsd: run.costUsd,
+        usage: run.usage,
+        "equaxis.trace.tool_calls": run.toolCalls,
+        "equaxis.trace.tool_errors": run.toolErrors,
+        ...rootContentAttrs
+      }
+    }
+  ];
+
+  const turnOutputs = transcript?.turnOutputs ?? [];
+  const turnByEntryId = new Map<string, TraceTranscriptTurnOutput>();
+  const turnByIndex = new Map<number, TraceTranscriptTurnOutput>();
+  for (const item of turnOutputs) {
+    if (item.entryId) turnByEntryId.set(item.entryId, item);
+    turnByIndex.set(item.turnIndex, item);
+  }
+  const llmSeqByEvent = new Map<string, number>();
+
+  for (const step of run.steps) {
+    if (
+      step.kind !== "tool" &&
+      step.kind !== "llm" &&
+      !step.isError &&
+      !step.isBlocked &&
+      step.event !== "prefix_stability"
+    ) {
+      continue;
+    }
+    const endMs = parseTimestampMs(step.timestamp) || traceEndMs;
+    const durMs = step.durationMs ?? 0;
+    const startMs = Math.max(0, endMs - durMs);
+    const spanId = obsMod.isValidSpanId(step.spanId) ? step.spanId! : obsMod.generateSpanId();
+    const parentSpanId = obsMod.isValidSpanId(step.parentSpanId) ? step.parentSpanId! : rootSpanId;
+
+    const stepContentAttrs: Record<string, unknown> = {};
+    if (anyCapture && capture && transcript) {
+      if (step.kind === "llm") {
+        // 按事件类型（provider_response / turn_end 等）分别计数，避免同一轮多条 LLM 事件共用序号导致跨轮错位
+        const eventKey = step.event || "llm";
+        const eventSeq = llmSeqByEvent.get(eventKey) ?? 0;
+        const matchedTurn =
+          (step.messageEntryId ? turnByEntryId.get(step.messageEntryId) : undefined) ??
+          (typeof step.turnIndex === "number" ? turnByIndex.get(step.turnIndex) : undefined) ??
+          turnOutputs[eventSeq];
+        llmSeqByEvent.set(eventKey, eventSeq + 1);
+        if (matchedTurn) {
+          if (capture.capturePrompts && matchedTurn.turnIndex === 0 && transcript.userPrompt) {
+            stepContentAttrs["gen_ai.input.messages"] = JSON.stringify([
+              { role: "user", content: transcript.userPrompt }
+            ]);
+          }
+          if (capture.captureResponses && matchedTurn.text) {
+            stepContentAttrs["gen_ai.output.messages"] = JSON.stringify([
+              { role: "assistant", content: matchedTurn.text }
+            ]);
+          }
+          if (capture.captureThinking && matchedTurn.thinking) {
+            stepContentAttrs["gen_ai.output.reasoning"] = matchedTurn.thinking;
+          }
+        }
+      } else if (step.kind === "tool" && step.toolCallId && capture.captureTools) {
+        const io = transcript.toolIoByCallId[step.toolCallId];
+        if (io?.argumentsText) {
+          stepContentAttrs["gen_ai.tool.call.arguments"] = io.argumentsText;
+        }
+        if (io?.resultText !== undefined) {
+          stepContentAttrs["gen_ai.tool.call.result"] = io.resultText;
+        }
+      }
+    }
+
+    spans.push({
+      traceId: validTraceId,
+      spanId,
+      parentSpanId,
+      name: step.toolName ? `tool.${step.toolName}` : `${step.kind}.${step.event}`,
+      kind: step.kind === "llm" ? "CLIENT" : "INTERNAL",
+      source: step.source,
+      sessionId: run.sessionId ?? "",
+      startedAtMs: startMs,
+      endedAtMs: endMs,
+      status: step.isBlocked ? "blocked" : step.isError ? "error" : "ok",
+      statusMessage: step.reason ?? "",
+      attributes: {
+        ...(step.provider ? { provider: step.provider } : {}),
+        ...(step.model ? { model: step.model } : {}),
+        ...(step.toolName ? { toolName: step.toolName } : {}),
+        ...(step.toolCallId ? { toolCallId: step.toolCallId } : {}),
+        ...(step.risk ? { risk: step.risk } : {}),
+        ...(step.capability ? { capability: step.capability } : {}),
+        ...(step.httpStatus !== undefined ? { "http.response.status_code": step.httpStatus } : {}),
+        ...(step.queueWaitMs !== null ? { "equaxis.tool.queue_wait_ms": step.queueWaitMs } : {}),
+        ...(step.execDurationMs !== null ? { "equaxis.tool.exec_duration_ms": step.execDurationMs } : {}),
+        ...(step.costUsd !== undefined ? { costUsd: step.costUsd } : {}),
+        ...(step.stableRatio !== undefined && step.stableRatio !== null
+          ? { "equaxis.prefix.stable_ratio": step.stableRatio }
+          : {}),
+        event: step.event,
+        ...stepContentAttrs
+      }
+    });
+  }
+
+  return spans;
 }

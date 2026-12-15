@@ -570,13 +570,22 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
     return trace.objective;
   };
 
+  const isCrossProjectCwd = (targetCwd: string): boolean => {
+    if (!cwd || !targetCwd) return false;
+    return targetCwd.replace(/\\/g, "/").toLowerCase() !== cwd.replace(/\\/g, "/").toLowerCase();
+  };
+
   const openReplayFor = (trace: TraceRunSummary, customPrompt?: string) => {
+    const nextTarget = lockTargetFromTrace(trace, cwd);
     setSelectedTraceId(traceKeyOf(trace));
-    setReplayTarget(lockTargetFromTrace(trace, cwd));
+    setReplayTarget(nextTarget);
     setReplayPrompt(customPrompt ?? resolveFullPromptFor(trace));
-    if (!replayModelKey && models[0]) {
+    if (isCrossProjectCwd(nextTarget.cwd)) {
+      setReplayModelKey("");
+    } else if (!replayModelKey && models[0]) {
       setReplayModelKey(`${models[0].provider}::${models[0].id}`);
     }
+    setReplayResult(null);
     setReplayError(null);
     setReplayOpen(true);
   };
@@ -588,9 +597,12 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
     }
     setReplayTarget(resolved.target);
     setReplayPrompt(resolved.prompt);
-    if (!replayModelKey && models[0]) {
+    if (isCrossProjectCwd(resolved.target.cwd)) {
+      setReplayModelKey("");
+    } else if (!replayModelKey && models[0]) {
       setReplayModelKey(`${models[0].provider}::${models[0].id}`);
     }
+    setReplayResult(null);
     setReplayError(null);
     setReplayOpen(true);
   };
@@ -1103,6 +1115,7 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
             replayResult={replayResult}
             hasActiveTrace={Boolean(activeTrace)}
             models={models}
+            activeWorkspaceCwd={cwd}
             onClose={() => {
               setReplayOpen(false);
               setReplayTarget(null);

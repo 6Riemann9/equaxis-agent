@@ -22,10 +22,14 @@ import {
   sanitizeErrorText
 } from "./shared.js";
 
-/** 绑定当前 Node Uplink 连接与世代的发送目标 */
+/** 绑定当前 Node Uplink 连接与不可变身份的冻结快照 */
 export interface NodeSocketTarget {
-  ws: WebSocket;
-  epoch: number;
+  readonly ws: WebSocket;
+  readonly epoch: number;
+  readonly nodeId: string;
+  readonly relayUrl: string;
+  readonly token: string;
+  readonly approvalSecret: string;
 }
 
 /**
@@ -63,7 +67,7 @@ export interface NodeSocketHost {
     target?: NodeSocketTarget
   ): Promise<void>;
   emitEvent(payload: PaEventPayload): void;
-  handleIncomingRtcSignal(frame: Record<string, unknown>): void;
+  handleIncomingRtcSignal(frame: Record<string, unknown>, target: NodeSocketTarget): void;
   onClose(info: { code?: number; settled: boolean; closeError: string }): void;
 }
 
@@ -178,7 +182,14 @@ export function openNodeSocketOp(
       return;
     }
     host.setWs(ws);
-    const target: NodeSocketTarget = { ws, epoch };
+    const target: NodeSocketTarget = Object.freeze({
+      ws,
+      epoch,
+      nodeId: config.nodeId,
+      relayUrl: config.relayUrl,
+      token: config.token,
+      approvalSecret: config.approvalSecret || ""
+    });
 
     ws.addEventListener("open", () => {
       if (!isCurrentSocket()) return;
@@ -247,7 +258,7 @@ export function openNodeSocketOp(
       } else if (frame.type === "pair_pending" && frame.request && typeof frame.request === "object") {
         host.emitEvent({ type: "pair_pending", request: frame.request as PaPendingPairRequest });
       } else if (frame.type === "rtc_signal") {
-        host.handleIncomingRtcSignal(frame);
+        host.handleIncomingRtcSignal(frame, target);
       } else if (frame.type === "ping") {
         host.sendNodeFrame({ type: "pong", ts: frame.ts ?? Date.now() }, target);
       }

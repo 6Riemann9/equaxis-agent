@@ -226,7 +226,8 @@ const projectsListCache = new WeakMap<
 
 /** 缓存宿主 projectsList() 3 秒并合并并发请求，消除 PA 高频快照与校验导致的反复全盘扫描开销 */
 export async function readRegisteredProjectsCached(
-  host: PaFleetRuntimeHost
+  host: PaFleetRuntimeHost,
+  opts?: { allowStaleIfInflight?: boolean }
 ): Promise<RegisteredProjectItem[]> {
   const now = Date.now();
   const cached = projectsListCache.get(host);
@@ -234,7 +235,7 @@ export async function readRegisteredProjectsCached(
     return cached.items;
   }
   if (cached?.inflight) {
-    return cached.inflight;
+    return opts?.allowStaleIfInflight ? cached.items : cached.inflight;
   }
   const inflight = host
     .projectsList()

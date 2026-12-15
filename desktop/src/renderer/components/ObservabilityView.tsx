@@ -54,9 +54,11 @@ export const ObservabilityView: React.FC = () => {
     memoryGraph: MemoryGraphData | null;
   } | null>(null);
   const govReqSeqRef = useRef(0);
+  const tracesReqSeqRef = useRef(0);
 
   useEffect(() => {
     setSelectedProjectCwd("");
+    setOtlpTraceId("");
   }, [cwd]);
 
   const projectOptions = useMemo(() => {
@@ -93,6 +95,7 @@ export const ObservabilityView: React.FC = () => {
 
   const loadTraces = useCallback(async () => {
     if (!targetCwd) return;
+    const reqSeq = ++tracesReqSeqRef.current;
     setLoadingTraces(true);
     setTracesError(null);
     try {
@@ -102,11 +105,15 @@ export const ObservabilityView: React.FC = () => {
         includeArchives: true,
         ...(isAllProjects ? { allProjects: true } : {})
       });
+      if (tracesReqSeqRef.current !== reqSeq) return;
       setTracesData(res);
     } catch (err) {
+      if (tracesReqSeqRef.current !== reqSeq) return;
       setTracesError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoadingTraces(false);
+      if (tracesReqSeqRef.current === reqSeq) {
+        setLoadingTraces(false);
+      }
     }
   }, [targetCwd, isAllProjects]);
 
@@ -222,7 +229,7 @@ export const ObservabilityView: React.FC = () => {
     if (projectCwd && isAllProjects) {
       setSelectedProjectCwd(projectCwd === cwd ? "" : projectCwd);
     }
-    if (traceId) setOtlpTraceId(traceId);
+    setOtlpTraceId(traceId || "");
     setActiveTab("otel");
   };
 
@@ -230,6 +237,7 @@ export const ObservabilityView: React.FC = () => {
     if (projectCwd && isAllProjects) {
       setSelectedProjectCwd(projectCwd === cwd ? "" : projectCwd);
     }
+    setOtlpTraceId("");
     setActiveTab("otel");
   };
 
@@ -264,7 +272,10 @@ export const ObservabilityView: React.FC = () => {
                   ariaLabel={ot("obs.projectLabel")}
                   dataTestId="obs-project-select"
                   value={isAllProjects ? ALL_PROJECTS_VALUE : targetCwd}
-                  onChange={(next) => setSelectedProjectCwd(next)}
+                  onChange={(next) => {
+                    setSelectedProjectCwd(next);
+                    setOtlpTraceId("");
+                  }}
                   className="max-w-[220px]"
                   options={[
                     { value: ALL_PROJECTS_VALUE, label: ot("obs.allProjects") },

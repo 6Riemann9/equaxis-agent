@@ -330,8 +330,17 @@ test("P1-4: 1440×900 六窗格布局消除极窄切片，极端右深嵌套或�
       )
     )
   );
-  const stackedView = sl.resolveAdaptiveWorkspaceView(legacyDeepSkewed, 1190, 850, "swarm");
-  const stackedRects = sl.estimatePaneRects(stackedView.layout, 1190, 850);
+  const expandedAt1190 = sl.resolveAdaptiveWorkspaceView(legacyDeepSkewed, 1190, 850, "swarm");
+  const rects1190 = sl.estimatePaneRects(expandedAt1190.layout, 1190, 850);
+  for (const [pane, rect] of rects1190.entries()) {
+    const minW = pane === "chat" ? sl.MIN_CHAT_PANE_WIDTH : sl.MIN_AUX_PANE_WIDTH;
+    assert.ok(rect.width >= minW, `1190×850 下按比例重配后 ${pane} 宽度 ${rect.width}px 不得小于 ${minW}px`);
+    assert.ok(rect.height >= sl.MIN_AUX_PANE_HEIGHT, `1190×850 下 ${pane} 高度 ${rect.height}px 不得小于 ${sl.MIN_AUX_PANE_HEIGHT}px`);
+  }
+
+  // 在真正小于最小物理和（1078px）的 960×680 紧凑工作区下，必须自动折叠入共享标签槽且 6 窗格全可达
+  const stackedView = sl.resolveAdaptiveWorkspaceView(legacyDeepSkewed, 960, 680, "swarm");
+  const stackedRects = sl.estimatePaneRects(stackedView.layout, 960, 680);
   for (const [pane, rect] of stackedRects.entries()) {
     const minW = pane === "chat" ? sl.MIN_CHAT_PANE_WIDTH : sl.MIN_AUX_PANE_WIDTH;
     assert.ok(rect.width >= minW, `折叠后可见窗格 ${pane} 宽度 ${rect.width}px 不得小于 ${minW}px`);
@@ -378,8 +387,8 @@ test("R8: 折叠渲染树完整保留持久化分支 ID，使拖拽分隔条调�
     originalLayout = sl.insertPane(originalLayout, pane);
   }
 
-  // 在较窄视口下强制触发折叠（仅保留 2~3 个物理位 + 共享标签槽）
-  const adaptive = sl.resolveAdaptiveWorkspaceView(originalLayout, 920, 620, "preview");
+  // 在真正小于 6 窗格最小宽度和（832px）的 780×560 窄视口下强制触发折叠（仅保留 2~3 个物理位 + 共享标签槽）
+  const adaptive = sl.resolveAdaptiveWorkspaceView(originalLayout, 780, 560, "preview");
   assert.ok(adaptive.stackedPanes.length >= 2, "窄视口应触发折叠");
   assert.equal(adaptive.layout.type, "split");
   assert.equal(adaptive.layout.id, originalLayout.id, "折叠后根分支必须保留原持久化 split ID");
@@ -436,4 +445,32 @@ test("R8: minAxisPxForSubtree 识别嵌套子树内 chat(340px) 与多列下限�
   // 两列辅助区并排的子树最小总宽度应累加 SPLITTER_GAP_PX (240 + 240 + 6 = 486)
   const twoAuxCols = sl.createSplit("horizontal", 0.5, sl.createLeaf("diff"), sl.createLeaf("preview"));
   assert.equal(sl.minAxisPxForSubtree(twoAuxCols, "horizontal"), 240 + 240 + 6);
+});
+
+test("Step5 P1-G: 586px 精确临界容器下按最小需求比例等比锁定，彻底消除崩跌到 0.12 且 CodeWorkspace 无重复公式", async () => {
+  const sl = await loadSplitLayout();
+
+  // chat(340) + aux(240) + gap(6) = 586px 临界区：在 400 / 585 / 586 处必须稳定在 ~0.5862，绝不崩塌到 0.12 / 0.88
+  const expectedAtThreshold = Math.round((340 / 580) * 10000) / 10000;
+  for (const width of [400, 585, 586]) {
+    assert.equal(sl.clampSplitRatioForSize(0.01, width, 340, 240), expectedAtThreshold);
+    assert.equal(sl.clampSplitRatioForSize(0.99, width, 340, 240), expectedAtThreshold);
+  }
+  const low587 = sl.clampSplitRatioForSize(0.01, 587, 340, 240);
+  const high587 = sl.clampSplitRatioForSize(0.99, 587, 340, 240);
+  assert.ok(Math.abs(low587 - expectedAtThreshold) < 0.005, `587px 下边界应连续平滑: ${low587}`);
+  assert.ok(Math.abs(high587 - expectedAtThreshold) < 0.005, `587px 上边界应连续平滑: ${high587}`);
+
+  // 极端比例在小容器中受 [0.12, 0.88] 安全兜底钳制
+  assert.equal(sl.clampSplitRatioForSize(0.5, 400, 500, 50), 0.88);
+  assert.equal(sl.clampSplitRatioForSize(0.5, 400, 50, 500), 0.12);
+
+  // CodeWorkspace.tsx 不再重复计算 availAfterGap > minFirstPx + minSecondPx 分叉，直接复用 clampSplitRatioForSize
+  const cwSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "CodeWorkspace.tsx"),
+    "utf8"
+  );
+  assert.equal(cwSrc.includes("availAfterGap > minFirstPx + minSecondPx"), false);
+  assert.equal(cwSrc.includes("clampSplitRatioForSize(0.01, axisPx, minFirstPx, minSecondPx)"), true);
+  assert.equal(cwSrc.includes("clampSplitRatioForSize(0.99, axisPx, minFirstPx, minSecondPx)"), true);
 });

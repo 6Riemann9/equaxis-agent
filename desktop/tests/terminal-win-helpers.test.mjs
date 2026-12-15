@@ -584,3 +584,34 @@ test("P1-3: 终端单调游标在缓冲满容后完整追回增量，且 ConPTY 
   const crossRowFiltered = filterConptyReplayFrame(crossRowRaw);
   assert.ok(crossRowFiltered.includes("Error: EACCES"), `实时过滤丢失报错: ${crossRowFiltered}`);
 });
+
+test("Step5 P1-F: 跨行 H/f 物理行边界防止孤立 \\r 跨行擦错、不粘连，且完整兼容 C1 \\x9b 与行内 DSR/CPR", () => {
+  // 1) \r 只能覆盖当前物理行，禁止跨越 \x1b[2;1H 把 Line1 擦掉
+  assert.equal(sanitizeTerminalReplayOutput("\x1b[1;1HLine1\x1b[2;1HLine2\rOverwrite"), "Line1\r\nOverwrite");
+
+  // 2) 第2行报错 -> 回到第1行 + \r 重绘提示符，或者 2J + \r：必须保留 Error: EACCES 且分行不粘连
+  const sanitizedPrompt = sanitizeTerminalReplayOutput("\x1b[2;1HError: EACCES\x1b[1;1H\rPrompt");
+  assert.equal(sanitizedPrompt, "Error: EACCES\r\nPrompt");
+  const filteredPrompt = filterConptyReplayFrame("\x1b[2;1HError: EACCES\x1b[1;1H\rPrompt");
+  assert.equal(filteredPrompt, "Error: EACCES\r\nPrompt");
+  assert.equal(sanitizeTerminalReplayOutput("\x1b[2;1HError: EACCES\x1b[2J\rPrompt"), "Error: EACCES\r\nPrompt");
+  assert.equal(stripConptyReplayClear("\x1b[1;1HA\x1b[2;1HError: EACCES\x1b[1;1H\rB"), "A\r\nError: EACCES\r\nB");
+
+  // 3) C1 控制码 (\u009b) 兼容：跨行保留报错不误吞、同 row 消重、DSR/CPR 纯帧丢弃
+  assert.equal(
+    sanitizeTerminalReplayOutput("\u009b1;1HA\u009b2;1HError: C1\u009b1;1H\rB"),
+    "A\r\nError: C1\r\nB"
+  );
+  assert.equal(
+    filterConptyReplayFrame("\u009b13;1HPS> \u009b13;1HPS> ok\r\n"),
+    "PS> ok\r\n"
+  );
+  assert.equal(filterConptyReplayFrame("\u009b6n"), "");
+  assert.equal(filterConptyReplayFrame("\u009b24;80R"), "");
+
+  // 4) 同 row 重绘内部夹杂 DSR/CPR 探测序列时仍能准确消重
+  assert.equal(
+    sanitizeTerminalReplayOutput("\x1b[13;1HPS> \x1b[6n\x1b[13;5R\x1b[13;1HPS> echo ok\r\n"),
+    "PS> echo ok\r\n"
+  );
+});

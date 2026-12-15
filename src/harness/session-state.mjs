@@ -257,8 +257,15 @@ const TRIVIAL_CONTINUATION_PROMPT_RE =
   /^(?:retry|continue|go\s+on|proceed|resume|ok|okay|yes|yep|sure|done|next|继续|重试|再试(?:一下|一次)?|好的|好|可以|嗯|行|开始(?:吧)?|继续吧|没问题|是的|对)[!！。.~～?？]*$/i;
 
 export function updateMissionFromPrompt(state, promptText) {
-  if (containsSecretLikeInput({ content: promptText })) return;
-  const objective = stripEquaxisControlTags(promptText).slice(0, 160);
+  const stripped = stripEquaxisControlTags(promptText);
+  if (!stripped) return;
+  let objective = stripped;
+  if (containsSecretLikeInput({ content: promptText }) || containsSecretLikeInput({ content: stripped })) {
+    const redacted = redactSensitiveValue(stripped);
+    const safeStr = typeof redacted === "string" ? redacted.trim() : "";
+    objective = !safeStr || containsSecretLikeInput({ content: safeStr }) ? "[redacted task]" : safeStr;
+  }
+  objective = objective.slice(0, 160);
   if (!objective) return;
   if (state.mission?.objective && TRIVIAL_CONTINUATION_PROMPT_RE.test(objective)) {
     state.mission.status = "active";
@@ -279,6 +286,41 @@ export function reactivateMissionForRun(state) {
   if (state?.mission?.objective && state.mission.status !== "active") {
     state.mission.status = "active";
   }
+}
+
+/**
+ * 检查当前会话分支中是否包含针对指定失败助手消息的 `context_edit(replacement: null)` 抹除记录（Pi `abortRetry()` 真实标记）。
+ * @param {unknown} branch
+ * @param {unknown} targetEntryId
+ * @returns {boolean}
+ */
+export function isAssistantEntryOmittedInBranch(branch, targetEntryId) {
+  if (!Array.isArray(branch) || typeof targetEntryId !== "string" || !targetEntryId.trim()) {
+    return false;
+  }
+  const target = targetEntryId.trim();
+  return branch.some(
+    (entry) => entry && entry.type === "context_edit" && entry.targetId === target && entry.replacement === null
+  );
+}
+
+/**
+ * 综合 `agent_settled.aborted`、Compaction 失败标记与 `abortRetry()` 分支抹除记录判定最终是否中止。
+ * @param {{ eventAborted?: boolean, compactionFailed?: boolean, lastFailedTurnEntryId?: string, branch?: unknown }} opts
+ * @returns {boolean}
+ */
+export function resolveEffectiveSettledAborted({
+  eventAborted = false,
+  compactionFailed = false,
+  lastFailedTurnEntryId,
+  branch
+} = {}) {
+  if (Boolean(eventAborted)) return true;
+  if (Boolean(compactionFailed)) return false;
+  if (lastFailedTurnEntryId && isAssistantEntryOmittedInBranch(branch, lastFailedTurnEntryId)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -548,7 +590,7 @@ function readActiveGoalSummary(cwd, getConfig) {
 }
 
 export function registerHarnessCommands(pi, deps) {
-  const { getState, getConfig, getTraceFile, getTelemetry, getWorkspace, saveState, trace, updateStatus } = deps;
+  const { getState, getConfig, getTraceFile, getTelemetry, getWorkspace, saveState, trace, updateStatus, traceRouter } = deps;
 
   pi.registerCommand("equaxis", {
     description: "Show Equaxis governance status",
@@ -722,6 +764,50 @@ export function registerHarnessCommands(pi, deps) {
           if (parentSpanId) process.env[TRACE_ENV_KEYS.PARENT_SPAN_ID] = parentSpanId;
           else delete process.env[TRACE_ENV_KEYS.PARENT_SPAN_ID];
         }
+        return;
+      }
+      if (mode === "clear") {
+        const sid = ctx?.sessionManager?.getSessionId?.();
+        const applied = telemetry?.setTraceContext?.({
+          reset: true,
+          ...(typeof sid === "string" && sid.trim() ? { sessionId: sid.trim() } : {})
+        });
+        if (applied?.traceId) {
+          process.env[TRACE_ENV_KEYS.TRACE_ID] = applied.traceId;
+        } else {
+          delete process.env[TRACE_ENV_KEYS.TRACE_ID];
+        }
+        delete process.env[TRACE_ENV_KEYS.PARENT_SPAN_ID];
+        return;
+      }
+      if (mode === "queue") {
+        const behavior = tokens[1];
+        const msgHash = String(tokens[2] ?? "").trim();
+        const rawTrace = String(tokens[3] ?? "").trim().toLowerCase();
+        const rawParent = String(tokens[4] ?? "").trim().toLowerCase();
+        if ((behavior === "steer" || behavior === "followUp") && msgHash) {
+          const isNone = rawTrace === "none";
+          if (isNone || isValidTraceId(rawTrace)) {
+            traceRouter?.enqueue?.(behavior, {
+              msgHash,
+              traceId: isNone ? null : rawTrace,
+              parentSpanId: !isNone && isValidSpanId(rawParent) ? rawParent : undefined,
+              reset: isNone
+            });
+          }
+        }
+        return;
+      }
+      if (mode === "drop") {
+        const behavior = tokens[1];
+        const msgHash = String(tokens[2] ?? "").trim();
+        if ((behavior === "steer" || behavior === "followUp") && msgHash) {
+          traceRouter?.drop?.(behavior, msgHash);
+        }
+        return;
+      }
+      if (mode === "clear-queue") {
+        traceRouter?.clear?.();
         return;
       }
       if ((mode === "stats" || mode === "metrics") && telemetry) {
