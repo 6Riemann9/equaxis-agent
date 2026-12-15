@@ -60,4 +60,4 @@ equaxis model unset challenge
 
 扩展根据工具记录判断执行证据，不能证明断言充分，也不能从未显示的输出来确认测试结果。多个命令组合、截断的差异、脚本间接写入以及只有异常计数的日志都可能造成漏判或误判。仍须以项目测试、独立复现和实际判分为准。
 
-相关实现见 [审查流程](../src/repair-review.mjs)、[上下文处理](../src/repair-context.mjs) 和 [Pi 扩展](../.pi/extensions/context-hygiene.ts)。可运行 `node --test tests/repair-review.test.mjs tests/repair-context.test.mjs` 验证流程边界。
+相关实现见 [审查流程](../../src/repair-review.mjs)、[上下文处理](../../src/repair-context.mjs) 和 [Pi 扩展](../../.pi/extensions/context-hygiene.ts)。可运行 `node --test tests/repair-review.test.mjs tests/repair-context.test.mjs` 验证流程边界。

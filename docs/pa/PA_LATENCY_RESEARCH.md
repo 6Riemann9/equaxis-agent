@@ -34,24 +34,24 @@
 | 迁移至 `~/.equaxis/agent` 后首次真实派单，配置文件含 8 个 `npm:` 扩展包 | `POST /sessions/ensure` 在 45,000 ms 触发 `504 ETIMEOUT`，`stderr` 显示后台正在依次安装 8 组共 220+ 依赖包；全部装完后实测 `scripts/equaxis.mjs --mode rpc` 握手耗时 `7536 ms`，零错误 | 首次扩展补装耗时计入运行时握手超时，且失败原因未回传给手机端 |
 | 外部写入配置与手机端扫码切换实测 | 外部写入 `pa-node.json` 后重开桌面设置页，开关默认渲染为开启且显示二维码，但 `pa-desktop.json` 尚未触发建连时节点仍离线；新对话（`aSid === ""`）派单失败写入 `__node__`，`aTh()` 返回 `null` 吞掉错误并退回欢迎页；手机 `localStorage["eq.pa.node"]` 命中离线旧节点时不自动切在线节点 | 设置页未拆开“本地配置存在”与“真实在线”，新对话报错和离线节点切换缺少明确处理 |
 
-测试使用 Node.js 24.21.0。首次常规环境下桌面测试工作进程约 88 秒仍未完成，已停止，原因未确定。改用独立临时用户与工作目录后，[桌面 PA 用例](../desktop/tests/pa-fleet-manager.test.mjs) 2 项和 [Hub 与中继用例](../tests/pa-relay-and-warm-pool.test.mjs) 7 项一起通过。用例含模拟后端。真实启动实验只做握手、状态读取和停止，未发送模型请求。没有手机真机、地域中继 A/B 或线上远控压测数据。
+测试使用 Node.js 24.21.0。首次常规环境下桌面测试工作进程约 88 秒仍未完成，已停止，原因未确定。改用独立临时用户与工作目录后，[桌面 PA 用例](../../desktop/tests/pa-fleet-manager.test.mjs) 2 项和 [Hub 与中继用例](../../tests/pa-relay-and-warm-pool.test.mjs) 7 项一起通过。用例含模拟后端。真实启动实验只做握手、状态读取和停止，未发送模型请求。没有手机真机、地域中继 A/B 或线上远控压测数据。
 
 ## 先改哪里
 
 ### 1. 把桌面预热接到真正会用的会话
 
-- 桌面 PA 收到 `prewarm` 仅校验目录，返回 `skipped: "direct-rpc"`。派单结果把 `warmHit` 固定为假，`reused` 表示找到了历史会话。网页把 skipped 解释成“直连就绪”。这三项都无法证明热进程可用，更无法说明手机与电脑是点对点连接。[桌面下行处理](../desktop/src/main/pa-fleet/node-downlink.ts#L405) · [预热分支](../desktop/src/main/pa-fleet/node-downlink.ts#L715) · [网页提示](../src/pa-relay/pwa-app-script.mjs#L386)
-- 桌面启用 Hub 时，新建会话会得到文件路径，启动时还会传环境设置。现有通用热池明确拒绝带会话文件、额外环境项等请求。另一条 CLI 路径在连接时已尝试预热，直接打开这个开关不能覆盖桌面路径。[后端选择](../desktop/src/main/agent-bridge.ts#L366) · [新建会话](../desktop/src/main/agent-bridge/session-helpers.ts#L795) · [桌面启动](../desktop/src/main/agent-bridge/runtime-coordinator.ts#L552) · [Hub 参数](../desktop/src/main/hub-daemon-client.ts#L1144) · [认领条件](../src/hub-daemon/warm-pool.mjs#L157) · [CLI 路径](../src/cli-pa.mjs#L51)
-- **续聊优先复用存活的对应运行时。** 已关闭的长会话在选中后按原文件恢复。新对话则在明确选定项目后，提前准备一个有独立身份的空会话。由桌面端复用现有权限校验、环境构造和并发启动合并，发送时认领同一会话。首次派单前不写入可见历史，不调用模型，不触发业务工具。保留历史隔离与环境检查。[运行时匹配规则](../desktop/src/main/agent-bridge/runtime-coordinator.ts#L591) · [发送前置条件](../desktop/src/main/agent-bridge/prompt-runner.ts#L165)
+- 桌面 PA 收到 `prewarm` 仅校验目录，返回 `skipped: "direct-rpc"`。派单结果把 `warmHit` 固定为假，`reused` 表示找到了历史会话。网页把 skipped 解释成“直连就绪”。这三项都无法证明热进程可用，更无法说明手机与电脑是点对点连接。[桌面下行处理](../../desktop/src/main/pa-fleet/node-downlink.ts#L405) · [预热分支](../../desktop/src/main/pa-fleet/node-downlink.ts#L715) · [网页提示](../../src/pa-relay/pwa-app-script.mjs#L386)
+- 桌面启用 Hub 时，新建会话会得到文件路径，启动时还会传环境设置。现有通用热池明确拒绝带会话文件、额外环境项等请求。另一条 CLI 路径在连接时已尝试预热，直接打开这个开关不能覆盖桌面路径。[后端选择](../../desktop/src/main/agent-bridge.ts#L366) · [新建会话](../../desktop/src/main/agent-bridge/session-helpers.ts#L795) · [桌面启动](../../desktop/src/main/agent-bridge/runtime-coordinator.ts#L552) · [Hub 参数](../../desktop/src/main/hub-daemon-client.ts#L1144) · [认领条件](../../src/hub-daemon/warm-pool.mjs#L157) · [CLI 路径](../../src/cli-pa.mjs#L51)
+- **续聊优先复用存活的对应运行时。** 已关闭的长会话在选中后按原文件恢复。新对话则在明确选定项目后，提前准备一个有独立身份的空会话。由桌面端复用现有权限校验、环境构造和并发启动合并，发送时认领同一会话。首次派单前不写入可见历史，不调用模型，不触发业务工具。保留历史隔离与环境检查。[运行时匹配规则](../../desktop/src/main/agent-bridge/runtime-coordinator.ts#L591) · [发送前置条件](../../desktop/src/main/agent-bridge/prompt-runner.ts#L165)
 - **初始资源策略**为每台电脑保留一个候选新会话。远程开启后可提前准备上次明确授权的项目，切项目防抖，资源紧张、超时、撤销授权就回收。项目、账号、模型、权限、执行环境或配置版本变化先重新校验。记录准备中、可认领、命中、未命中原因、内存和 CPU。监测预热对本机交互的影响。
 
 ### 2. 让首段正文不再等待派单结果
 
-新对话当前先等待 `agentSend` 返回，再用 `cmd_result` 切换当前会话。网页按当前会话判断是否渲染流式事件，因此正文可能已到手机却暂时不可见。现有代码在 `aSid === ""` 时将派单错误写入 `__node__` 而 `aTh()` 返回 `null`，导致首轮失败报错被吞并退回空白欢迎页；打开网页时 `curN()` 也会优先锁死在 `localStorage["eq.pa.node"]` 记住的离线旧节点上；桌面设置页开关则直接读取默认开启意向而与真实在线态混用。最重要的改动是**在派单之前建好消息与会话的关联**。[派单顺序](../desktop/src/main/pa-fleet/node-downlink.ts#L440) · [正文处理](../src/pa-relay/pwa-app-script.mjs#L306) · [派单回执](../src/pa-relay/pwa-app-script.mjs#L372) · [提交](../src/pa-relay/pwa-app-script.mjs#L431) · [节点与空会话读取](../src/pa-relay/pwa-app-script.mjs#L47) · [空会话返回值](../src/pa-relay/pwa-app-script.mjs#L70) · [派单失败写回](../src/pa-relay/pwa-app-script.mjs#L382) · [桌面开关渲染](../desktop/src/renderer/components/settings/system/RemoteControlTab.tsx#L316)
+新对话当前先等待 `agentSend` 返回，再用 `cmd_result` 切换当前会话。网页按当前会话判断是否渲染流式事件，因此正文可能已到手机却暂时不可见。现有代码在 `aSid === ""` 时将派单错误写入 `__node__` 而 `aTh()` 返回 `null`，导致首轮失败报错被吞并退回空白欢迎页；打开网页时 `curN()` 也会优先锁死在 `localStorage["eq.pa.node"]` 记住的离线旧节点上；桌面设置页开关则直接读取默认开启意向而与真实在线态混用。最重要的改动是**在派单之前建好消息与会话的关联**。[派单顺序](../../desktop/src/main/pa-fleet/node-downlink.ts#L440) · [正文处理](../../src/pa-relay/pwa-app-script.mjs#L306) · [派单回执](../../src/pa-relay/pwa-app-script.mjs#L372) · [提交](../../src/pa-relay/pwa-app-script.mjs#L431) · [节点与空会话读取](../../src/pa-relay/pwa-app-script.mjs#L47) · [空会话返回值](../../src/pa-relay/pwa-app-script.mjs#L70) · [派单失败写回](../../src/pa-relay/pwa-app-script.mjs#L382) · [桌面开关渲染](../../desktop/src/renderer/components/settings/system/RemoteControlTab.tsx#L316)
 
 建议手机生成稳定的 `cmdId`，电脑确认并分配 `sessionId`、`turnId` 后立刻回传映射。所有早到事件带回相同关联信息，按对应会话展示。切会话后迟到的确认只更新原会话，不能把用户拉回去。多个客户端同看一个会话时以消息 ID 合并，不能按文本去重。
 
-还要检查两次等待。桌面 Hub 默认最短轮询间隔 100 ms，发送后会主动拉取一次，空闲时退避。CLI 上行默认每 200 ms 拉取，部分动作后会主动拉取。其后还有默认 80 ms 的事件合并。这些值不能按固定耗时相加。[桌面轮询](../desktop/src/main/hub-daemon-client.ts#L810) · [发送后拉取](../desktop/src/main/hub-daemon-client.ts#L1265) · [CLI 轮询](../src/pa-relay/uplink.mjs#L446) · [事件合并](../src/pa-relay/protocol.mjs#L196)
+还要检查两次等待。桌面 Hub 默认最短轮询间隔 100 ms，发送后会主动拉取一次，空闲时退避。CLI 上行默认每 200 ms 拉取，部分动作后会主动拉取。其后还有默认 80 ms 的事件合并。这些值不能按固定耗时相加。[桌面轮询](../../desktop/src/main/hub-daemon-client.ts#L810) · [发送后拉取](../../desktop/src/main/hub-daemon-client.ts#L1265) · [CLI 轮询](../../src/pa-relay/uplink.mjs#L446) · [事件合并](../../src/pa-relay/protocol.mjs#L196)
 
 **建议先让每轮首段非空正文按序立即刷新**，前面的思考事件不消耗这个机会。审批、错误、结束保持立即转发。后续先试 30–50 ms 合并，按设备掉帧和积压调整。若 Hub 到桌面仍慢，改为带游标的事件订阅或长轮询，保留现有轮询作为兼容路径。避免所有空闲会话高频轮询。
 
@@ -59,15 +59,15 @@
 
 **App** 用系统输入控件、本地消息列表和本地导航。保存最近会话尾部、草稿和待发记录，按账号、电脑、项目和会话分开。缓存受本机保护并可清除，过期内容标注时间。账号退出清理私有数据。前台维护连接，后台靠通知提醒审批与完成，切回主动同步。iOS 的后台通知可能延后，Android 休眠时会限制网络，所以不能靠后台长连接维持正确性。[Android 离线优先设计](https://developer.android.com/topic/architecture/data-layer/offline-first) · [Apple 后台通知](https://developer.apple.com/documentation/usernotifications/pushing-background-updates-to-your-app) · [Android 休眠限制](https://developer.android.com/training/monitoring-device-state/doze-standby)
 
-**Web** 继续支持完整派单、续聊、审批、停止、看差异。当前首页有 manifest，但页面响应为 `no-store`，未发现注册离线缓存脚本。只给版本化的静态页面与资源做缓存，首次访问仍依赖可达入口。私有缓存默认最小化。在恢复可见、返回历史页或网络变化时检查连接并补数据。[网页入口](../src/pa-relay/pwa-html.mjs#L200) · [Worker 首页](../relay/src/index.ts#L510) · [MDN 静态资源缓存](https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API/Using_Service_Workers) · [Chrome 页面生命周期](https://developer.chrome.com/docs/web-platform/page-lifecycle-api)
+**Web** 继续支持完整派单、续聊、审批、停止、看差异。当前首页有 manifest，但页面响应为 `no-store`，未发现注册离线缓存脚本。只给版本化的静态页面与资源做缓存，首次访问仍依赖可达入口。私有缓存默认最小化。在恢复可见、返回历史页或网络变化时检查连接并补数据。[网页入口](../../src/pa-relay/pwa-html.mjs#L200) · [Worker 首页](../../relay/src/index.ts#L510) · [MDN 静态资源缓存](https://developer.mozilla.org/en-US/docs/Web/API/Service_Worker_API/Using_Service_Workers) · [Chrome 页面生命周期](https://developer.chrome.com/docs/web-platform/page-lifecycle-api)
 
-**两端共享的交互规则**。中文组词时不触发发送、不替换输入框，流式回复只追加末尾可见内容，已完成的段落不反复解析。大代码块延迟高亮，历史列表按可见范围渲染。当前网页会在文字更新时重建整条助手消息，部分状态变化还会重绘整个会话。桌面会话列表先取全量再按项目过滤，建议改成带项目和分页条件的索引查询。这些是候选优化点，需要用长对话实测收益。[消息更新](../src/pa-relay/pwa-app-script.mjs#L141) · [全量绘制](../src/pa-relay/pwa-app-script.mjs#L242) · [会话列表](../desktop/src/main/pa-fleet/node-downlink.ts#L250) · [中文输入事件](https://developer.mozilla.org/en-US/docs/Web/API/KeyboardEvent/isComposing)
+**两端共享的交互规则**。中文组词时不触发发送、不替换输入框，流式回复只追加末尾可见内容，已完成的段落不反复解析。大代码块延迟高亮，历史列表按可见范围渲染。当前网页会在文字更新时重建整条助手消息，部分状态变化还会重绘整个会话。桌面会话列表先取全量再按项目过滤，建议改成带项目和分页条件的索引查询。这些是候选优化点，需要用长对话实测收益。[消息更新](../../src/pa-relay/pwa-app-script.mjs#L141) · [全量绘制](../../src/pa-relay/pwa-app-script.mjs#L242) · [会话列表](../../desktop/src/main/pa-fleet/node-downlink.ts#L250) · [中文输入事件](https://developer.mozilla.org/en-US/docs/Web/API/KeyboardEvent/isComposing)
 
 ### 4. 切网时可以放心重试
 
 - **同一操作只认一个编号。** 手机先持久化待发记录，电脑在开始执行前原子登记账号、设备、指令编号与内容摘要。重复请求查原状态，内容不一致则拒绝。已开始且结果未知的外部操作先对账，禁止盲目重放。去重记录要覆盖允许离线重试的期限。[AWS 关于安全重试的实践](https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/)
-- **队列等电脑明确接收再删除。** 本地中继在发给节点之前就移除离线项，云端在 socket 发送成功后删除，两者都早于电脑业务回执。改为“待投递 → 投递中 → 电脑已持久接收”，允许用户撤回尚未执行的任务。审批、停止和运行中纠偏只作用于原来的有效请求，不能在电脑重新上线后无条件补执行。[本地中继](../src/pa-relay/local-relay.mjs#L268) · [云端中继](../relay/src/index.ts#L469)
-- **断点恢复。** 现有网页重连主要刷新列表和模型。增加每会话单调递增的事件序号、运行实例代号和最后确认位置。重连优先恢复当前会话和未完成指令。缺口超出保留范围则取最新快照与尾部历史，再按消息 ID 合并。前台探活超时立即换连接，加随机退避，旧连接的回调不能关闭新连接。[网页重连](../src/pa-relay/pwa-app-script.mjs#L399) · [Hub 已有游标处理](../desktop/src/main/hub-daemon-client.ts#L1053)
+- **队列等电脑明确接收再删除。** 本地中继在发给节点之前就移除离线项，云端在 socket 发送成功后删除，两者都早于电脑业务回执。改为“待投递 → 投递中 → 电脑已持久接收”，允许用户撤回尚未执行的任务。审批、停止和运行中纠偏只作用于原来的有效请求，不能在电脑重新上线后无条件补执行。[本地中继](../../src/pa-relay/local-relay.mjs#L268) · [云端中继](../../relay/src/index.ts#L469)
+- **断点恢复。** 现有网页重连主要刷新列表和模型。增加每会话单调递增的事件序号、运行实例代号和最后确认位置。重连优先恢复当前会话和未完成指令。缺口超出保留范围则取最新快照与尾部历史，再按消息 ID 合并。前台探活超时立即换连接，加随机退避，旧连接的回调不能关闭新连接。[网页重连](../../src/pa-relay/pwa-app-script.mjs#L399) · [Hub 已有游标处理](../../desktop/src/main/hub-daemon-client.ts#L1053)
 
 ## 异地网络怎么选
 
@@ -80,7 +80,7 @@
 
 **故障切换需要两端配合。** 第一版先做单一权威队列和可恢复的连接。保留第二入口时，让手机与电脑接入同一套设备路由、指令记录和游标，验证切换后才能称为自动容灾。两个各自存状态的中继无法自动接续任务。只并发探测线路，不把同一条执行指令同时投给两边。网页的静态入口也要在目标网络可用。
 
-**面向多用户发布前要做隔离。** 当前 Worker 使用统一的默认对象和共享凭证，网页持久保存凭证并在建连 URL 中传递，中继还会签发审批。现有自托管版本用本地文件保存状态。建议把它们用作验证环境。产品版按账号与设备授权，采用一次性扫码配对、短期凭证、独立撤销、逐项目校验和日志脱敏。若要求中继无法读取项目内容，需另做设备端加密与审批验证，WSS 本身仅保护各段传输。[网页认证](../src/pa-relay/pwa-app-script.mjs#L20) · [云端认证](../relay/src/index.ts#L212) · [审批签发](../relay/src/index.ts#L420) · [对象选择](../relay/src/index.ts#L525) · [本地持久化](../src/pa-relay/local-relay.mjs#L60) · [OWASP WebSocket 指南](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html)
+**面向多用户发布前要做隔离。** 当前 Worker 使用统一的默认对象和共享凭证，网页持久保存凭证并在建连 URL 中传递，中继还会签发审批。现有自托管版本用本地文件保存状态。建议把它们用作验证环境。产品版按账号与设备授权，采用一次性扫码配对、短期凭证、独立撤销、逐项目校验和日志脱敏。若要求中继无法读取项目内容，需另做设备端加密与审批验证，WSS 本身仅保护各段传输。[网页认证](../../src/pa-relay/pwa-app-script.mjs#L20) · [云端认证](../../relay/src/index.ts#L212) · [审批签发](../../relay/src/index.ts#L420) · [对象选择](../../relay/src/index.ts#L525) · [本地持久化](../../src/pa-relay/local-relay.mjs#L60) · [OWASP WebSocket 指南](https://cheatsheetseries.owasp.org/cheatsheets/WebSocket_Security_Cheat_Sheet.html)
 
 ## 实施和验收
 

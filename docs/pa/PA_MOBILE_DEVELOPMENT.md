@@ -24,7 +24,7 @@
 
 | 时机 | 用户体验 | 实现要求 |
 |---|---|---|
-| 首次使用 | 电脑开远控即出一次性二维码，手机扫码后在电脑点批准；加第 2 台电脑只输 6 位一次性配对码 | 沿用[桌面远控设置](../desktop/src/renderer/components/settings/system/RemoteControlTab.tsx)入口，默认将 `Relay 地址` 与 `PA Token` 折叠至“高级：自定义中继与手工密钥”区域，支持默认固定中继地址。一次性扫码与 5 分钟有效 6 位配对码用于签发单设备独立密钥，不再手工复制网址或翻看 `pa-node.json`。摄像头仅在扫码时申请权限 |
+| 首次使用 | 电脑开远控即出一次性二维码，手机扫码后在电脑点批准；加第 2 台电脑只输 6 位一次性配对码 | 沿用[桌面远控设置](../../desktop/src/renderer/components/settings/system/RemoteControlTab.tsx)入口，默认将 `Relay 地址` 与 `PA Token` 折叠至“高级：自定义中继与手工密钥”区域，支持默认固定中继地址。一次性扫码与 5 分钟有效 6 位配对码用于签发单设备独立密钥，不再手工复制网址或翻看 `pa-node.json`。摄像头仅在扫码时申请权限 |
 | 再次打开 | 先显示最近会话尾部、草稿和可输入的编辑框，标注“正在同步” | 本地恢复与联网并发。先同步选中会话、未完成任务和待审批，延后加载模型列表、其他项目和 Diff。缓存未核实前禁用审批 |
 | 中文输入 | 拼音选词、长按编辑、换行和系统返回键正常 | 组词过程中禁止回车发送。按键不走网络，流式回复不重建输入框。草稿按配对、节点、项目、会话隔离，新对话用临时会话标识。输入防抖保存，切后台和切会话立即保存 |
 | 点击发送 | 自己的消息立即出现，状态可查 | 本地持久化成功后再清空编辑框。保存失败保留文字并提示。尚未发出的消息可以改或撤销。已经发出但回执丢失时显示“正在核对”，提供查询入口 |
@@ -36,7 +36,7 @@ Android 与 Web 还要支持切换节点和项目、新建与续聊、查看历�
 
 ### 2.2 与桌面端保持一致
 
-以[桌面主题定义](../desktop/src/renderer/styles/globals.css)、[EquaxisMark](../desktop/src/renderer/components/EquaxisMark.tsx)、[聊天行](../desktop/src/renderer/components/chat/ChatMessageRow.tsx)、[模型选择](../desktop/src/renderer/components/composer/ComposerModelControls.tsx)和[权限菜单](../desktop/src/renderer/components/composer/ComposerPermissionMenu.tsx)为设计依据。以下颜色取自当前桌面源码。
+以[桌面主题定义](../../desktop/src/renderer/styles/globals.css)、[EquaxisMark](../../desktop/src/renderer/components/EquaxisMark.tsx)、[聊天行](../../desktop/src/renderer/components/chat/ChatMessageRow.tsx)、[模型选择](../../desktop/src/renderer/components/composer/ComposerModelControls.tsx)和[权限菜单](../../desktop/src/renderer/components/composer/ComposerPermissionMenu.tsx)为设计依据。以下颜色取自当前桌面源码。
 
 | 桌面主题 | 画布 | 侧栏 | 卡片 | 正文 | 强调色 |
 |---|---|---|---|---|---|
@@ -68,7 +68,7 @@ Android App ─┐                                  ┌─ Desktop → 会话运
 
 ### 4.1 保留现有接口
 
-当前 [PA 协议](../src/pa-relay/protocol.mjs) 为 v2。[桌面端类型](../desktop/src/shared/protocol/pa.ts)和[节点命令处理](../desktop/src/main/pa-fleet/node-downlink.ts)是兼容性基线。客户端继续使用 `client_cmd`，中继生成可信的 `requestClientId` 后下发 `cmd_dispatch`，电脑按目标客户端返回 `cmd_result`。节点状态与流式事件仍经 `fleet_state`、`node_events` 传输。
+当前 [PA 协议](../../src/pa-relay/protocol.mjs) 为 v2。[桌面端类型](../../desktop/src/shared/protocol/pa.ts)和[节点命令处理](../../desktop/src/main/pa-fleet/node-downlink.ts)是兼容性基线。客户端继续使用 `client_cmd`，中继生成可信的 `requestClientId` 后下发 `cmd_dispatch`，电脑按目标客户端返回 `cmd_result`。节点状态与流式事件仍经 `fleet_state`、`node_events` 传输。
 
 | 已有动作 | 客户端用途 |
 |---|---|
@@ -133,24 +133,24 @@ Android App ─┐                                  ┌─ Desktop → 会话运
 
 ### 5.1 桌面预热
 
-当前桌面 [`prewarm` 分支](../desktop/src/main/pa-fleet/node-downlink.ts#L715)会跳过预热，网页却显示直连就绪。CLI 已有[预热入口](../src/cli-pa.mjs#L51)。[通用热池](../src/hub-daemon/warm-pool.mjs#L157)会跳过带会话文件或额外环境参数的请求。需要在桌面实际发送路径验证命中。
+当前桌面 [`prewarm` 分支](../../desktop/src/main/pa-fleet/node-downlink.ts#L715)会跳过预热，网页却显示直连就绪。CLI 已有[预热入口](../../src/cli-pa.mjs#L51)。[通用热池](../../src/hub-daemon/warm-pool.mjs#L157)会跳过带会话文件或额外环境参数的请求。需要在桌面实际发送路径验证命中。
 
 1. 开启远控后，先考虑上次明确授权的本地项目。手机选定项目时防抖触发准备。电脑只保留一个候选新会话，已有会话按原身份恢复。预热期间不发模型请求、不执行工具、不在历史中产生空对话。
-2. 复用[运行时配置匹配](../desktop/src/main/agent-bridge/runtime-coordinator.ts#L591)与[发送前校验](../desktop/src/main/agent-bridge/prompt-runner.ts#L165)。项目、身份、后端、权限、执行环境及配置版本必须一致。拒绝跨项目复用。远端 SSH 或特殊参数先沿用原启动路径。
+2. 复用[运行时配置匹配](../../desktop/src/main/agent-bridge/runtime-coordinator.ts#L591)与[发送前校验](../../desktop/src/main/agent-bridge/prompt-runner.ts#L165)。项目、身份、后端、权限、执行环境及配置版本必须一致。拒绝跨项目复用。远端 SSH 或特殊参数先沿用原启动路径。
 3. 发送时原子认领。正在准备的同一会话复用启动任务，已失效或失败时回到按需启动。两个同时新建请求只能有一个拿到候选。取消远控、权限撤销、资源紧张或候选闲置超时后回收，不能停止真实活跃会话。
 4. 分开返回 `warming`、`ready`、`warmHit` 与 `reused`。只有本次发送实际拿到就绪运行时才算命中。记录未命中原因、准备时间、内存和 CPU。收到跳过响应时不显示“已预热”或“已直连”。
 
 ### 5.2 流式正文及页面缓存
 
-- 在[事件合并器](../src/pa-relay/protocol.mjs#L196)中，按会话、轮次、消息和事件类型区分缓冲。每轮第一段非空正文到达时，按序刷新之前的事件和正文。思考片段不占用首段机会。后续建议从 35 ms 合并窗口试起，审批、错误、结束立即刷新。
-- 分别测量[桌面 Hub 取事件](../desktop/src/main/hub-daemon-client.ts#L872)、[CLI 上行](../src/pa-relay/uplink.mjs#L552)和手机绘制延迟。优先优化活跃会话，保持空闲退避。降低批次间隔后同步观察 CPU、网络帧数和免费额度消耗。
-- 现有网页在[提交](../src/pa-relay/pwa-app-script.mjs#L431)和[派单回执](../src/pa-relay/pwa-app-script.mjs#L372)之间增加持久待发与早期绑定，替换整条长消息反复解析的更新方式。恢复前台时刷新当前会话，原有列表和模型请求放到后台。
+- 在[事件合并器](../../src/pa-relay/protocol.mjs#L196)中，按会话、轮次、消息和事件类型区分缓冲。每轮第一段非空正文到达时，按序刷新之前的事件和正文。思考片段不占用首段机会。后续建议从 35 ms 合并窗口试起，审批、错误、结束立即刷新。
+- 分别测量[桌面 Hub 取事件](../../desktop/src/main/hub-daemon-client.ts#L872)、[CLI 上行](../../src/pa-relay/uplink.mjs#L552)和手机绘制延迟。优先优化活跃会话，保持空闲退避。降低批次间隔后同步观察 CPU、网络帧数和免费额度消耗。
+- 现有网页在[提交](../../src/pa-relay/pwa-app-script.mjs#L431)和[派单回执](../../src/pa-relay/pwa-app-script.mjs#L372)之间增加持久待发与早期绑定，替换整条长消息反复解析的更新方式。恢复前台时刷新当前会话，原有列表和模型请求放到后台。
 - 修复现有网页三处实测缺陷：新对话 `aSid === ""` 派单报错写入 `__node__` 被 `aTh()` 吞错退回空白页、上次记住的旧节点离线时不自动切到在线节点、电脑首次装扩展或冷启准备阶段透出 `preparing_runtime` 阶段进度。
-- 在[现有网页入口](../src/pa-relay/pwa-html.mjs)注册同源 Service Worker。云端与本地中继提供一致的版本化静态资源和离线页面。仅缓存公开页面外壳，排除认证信息、WebSocket、动态会话和代码差异。首次访问仍需联网，升级失败可回到上一个可用静态版本。
+- 在[现有网页入口](../../src/pa-relay/pwa-html.mjs)注册同源 Service Worker。云端与本地中继提供一致的版本化静态资源和离线页面。仅缓存公开页面外壳，排除认证信息、WebSocket、动态会话和代码差异。首次访问仍需联网，升级失败可回到上一个可用静态版本。
 
 ## 6. 安全与发布边界
 
-一次性扫码审批、6 位配对码加机、单设备独立 `deviceToken` 与按设备撤销作为本轮正式安全边界实现，同时在桌面“高级：自定义中继与手工密钥”折叠区保留既有全局 `RELAY_TOKEN` 与 `pa link` 兼容降级路径，保障个人过渡期不断线。当前[云端入口](../relay/src/index.ts#L525)在启用设备凭证后按 `deviceId` 与授权房间隔离，未启用多租户前个人部署仍以受保护的授权对象为主。
+一次性扫码审批、6 位配对码加机、单设备独立 `deviceToken` 与按设备撤销作为本轮正式安全边界实现，同时在桌面“高级：自定义中继与手工密钥”折叠区保留既有全局 `RELAY_TOKEN` 与 `pa link` 兼容降级路径，保障个人过渡期不断线。当前[云端入口](../../relay/src/index.ts#L525)在启用设备凭证后按 `deviceId` 与授权房间隔离，未启用多租户前个人部署仍以受保护的授权对象为主。
 
 - Android 在系统保护的存储中保存配对凭证，Web 使用独立设备凭证与短期会话。桌面确认后每台设备持有独立 `deviceToken` 并可逐台撤销。旧二维码与新配对入口分版本兼容。禁止把长期全局密钥打进 APK、日志、截图、示例和可转发链接。
 - 中继仅向已授权的设备发送节点状态、历史和事件。设备撤销后立即关闭其连接与直连通道，清理本地私有缓存。桌面每次执行前重新检查工作区、会话文件、权限模式及锁，历史缓存不能授权执行。
@@ -160,9 +160,9 @@ Android App ─┐                                  ┌─ Desktop → 会话运
 
 | 批次 | 工程入口 | 完成条件 |
 |---|---|---|
-| 01 基线与兼容 | [现有协议](../src/pa-relay/protocol.mjs)、[桌面类型](../desktop/src/shared/protocol/pa.ts)、[云端](../relay/src/index.ts)、[本地中继](../src/pa-relay/local-relay.mjs) | 固定同一组脱敏消息样本，定义能力字段、`pair_*` / `device_revoke` 字段、单设备凭证存储结构、错误、追踪时间和旧版降级。旧网页、旧桌面与新中继互通 |
-| 02 可靠派单与免填配对 | [桌面节点管理](../desktop/src/main/pa-fleet-manager.ts)、[命令处理](../desktop/src/main/pa-fleet/node-downlink.ts)、[CLI 上行](../src/pa-relay/uplink.mjs)、[桌面远控设置](../desktop/src/renderer/components/settings/system/RemoteControlTab.tsx)、两种中继 | 先实现去重、分段回执、结果查询、离线待办确认与中继 6 位配对码 / `device_revoke`，再打开重试；桌面设置页折叠高级手工配置并接入审批弹窗与 6 位码加机入口。故障注入不重复执行 |
-| 03 现有网页与桌面提速 | [网页脚本](../src/pa-relay/pwa-app-script.mjs)、[样式](../src/pa-relay/pwa-styles.mjs)、[桌面桥接](../desktop/src/main/desktop-runtime/pa-ops.ts)、[AgentBridge](../desktop/src/main/agent-bridge.ts) | 原入口可用，长对话输入不断，早到正文可见，修复新对话吞错与离线旧节点不自动切在线节点，真实桌面会话预热可验证。热池故障不阻塞正常发送 |
+| 01 基线与兼容 | [现有协议](../../src/pa-relay/protocol.mjs)、[桌面类型](../../desktop/src/shared/protocol/pa.ts)、[云端](../../relay/src/index.ts)、[本地中继](../../src/pa-relay/local-relay.mjs) | 固定同一组脱敏消息样本，定义能力字段、`pair_*` / `device_revoke` 字段、单设备凭证存储结构、错误、追踪时间和旧版降级。旧网页、旧桌面与新中继互通 |
+| 02 可靠派单与免填配对 | [桌面节点管理](../../desktop/src/main/pa-fleet-manager.ts)、[命令处理](../../desktop/src/main/pa-fleet/node-downlink.ts)、[CLI 上行](../../src/pa-relay/uplink.mjs)、[桌面远控设置](../../desktop/src/renderer/components/settings/system/RemoteControlTab.tsx)、两种中继 | 先实现去重、分段回执、结果查询、离线待办确认与中继 6 位配对码 / `device_revoke`，再打开重试；桌面设置页折叠高级手工配置并接入审批弹窗与 6 位码加机入口。故障注入不重复执行 |
+| 03 现有网页与桌面提速 | [网页脚本](../../src/pa-relay/pwa-app-script.mjs)、[样式](../../src/pa-relay/pwa-styles.mjs)、[桌面桥接](../../desktop/src/main/desktop-runtime/pa-ops.ts)、[AgentBridge](../../desktop/src/main/agent-bridge.ts) | 原入口可用，长对话输入不断，早到正文可见，修复新对话吞错与离线旧节点不自动切在线节点，真实桌面会话预热可验证。热池故障不阻塞正常发送 |
 | 04 Android | 建议新增 `mobile/lib/` 下的配对、会话、收发队列、传输、主题与视图模块 | 01 完成即可并行做本地界面与协议样本测试。交付前跑通真实桌面、现有网页与 Android 三端协作，输出 APK、签名类型和测试记录 |
 | 05 直连与发布验证 | 两端传输模块、桌面节点、两种中继 | 同网直连、跨网尝试、禁止 UDP、切网和回落都可验证。单独关闭直连后核心流程仍然完整 |
 
@@ -203,7 +203,7 @@ Android App ─┐                                  ┌─ Desktop → 会话运
 
 ### 测试入口与证据
 
-优先扩展[现有中继与热池测试](../tests/pa-relay-and-warm-pool.test.mjs)及[桌面双向桥接测试](../desktop/tests/pa-fleet-manager.test.mjs)。在仓库根目录、依赖已安装的隔离测试环境执行以下现有检查。
+优先扩展[现有中继与热池测试](../../tests/pa-relay-and-warm-pool.test.mjs)及[桌面双向桥接测试](../../desktop/tests/pa-fleet-manager.test.mjs)。在仓库根目录、依赖已安装的隔离测试环境执行以下现有检查。
 
 ```powershell
 node --test tests/pa-relay-and-warm-pool.test.mjs desktop/tests/pa-fleet-manager.test.mjs

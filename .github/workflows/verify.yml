@@ -186,7 +186,7 @@ jobs:
           if (paths.has("scripts/setup-python.mjs")) {
             throw new Error("Removed dead script scripts/setup-python.mjs leaked into package");
           }
-          for (const legacyDir of ["subagents", "background-terminals", "file-search", "git-info"]) {
+          for (const legacyDir of ["subagents", "background-terminals", "file-search", "git-info", "copy-all", "firecrawl-search", "model-info", "summaries", "ui-customization", "workflows"]) {
             const prefix = `.pi/extensions/vendor/my-pi-setup/extensions/${legacyDir}/`;
             for (const p of paths) {
               if (p.startsWith(prefix)) {

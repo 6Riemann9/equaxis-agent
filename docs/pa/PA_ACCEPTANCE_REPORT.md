@@ -45,7 +45,7 @@
 ## 3. 安全边界核查结论
 
 1. **凭证与作用域**：不再由扫码链接分发全局 `RELAY_TOKEN`；一次性 `#pair=` 链接及 5 分钟有效 6 位配对码经 4 位核对码人工确认后签发单设备独立 `deviceToken`，`POST /api/devices/revoke` 吊销后即刻关闭 WebSocket 与 WebRTC 会话。
-2. **审批与路径**：WebRTC DataChannel 在 [PaRtcBridge](../desktop/src/main/pa-fleet/rtc-bridge.ts) 及 [PaRtcChannel](../mobile/lib/transport/rtc_channel.dart) 中均禁止 `resolve_approval` / `approve_action` 直连执行，强制保留 HMAC-WSS 校验链路。
+2. **审批与路径**：WebRTC DataChannel 在 [PaRtcBridge](../../desktop/src/main/pa-fleet/rtc-bridge.ts) 及 [PaRtcChannel](../../mobile/lib/transport/rtc_channel.dart) 中均禁止 `resolve_approval` / `approve_action` 直连执行，强制保留 HMAC-WSS 校验链路。
 3. **本机生产配置未受污染**：全流程测试均在独立临时目录隔离运行，未修改用户本机 `~/.equaxis/pa-node.json` 或线上 Cloudflare Worker Secret。
 
 ---

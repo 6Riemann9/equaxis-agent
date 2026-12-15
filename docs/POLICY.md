@@ -29,7 +29,7 @@ Equaxis 的所有工具调用、Shell 命令、文件系统写入、外部连接
 
 ---
 
-## 2. 风险评级（`RISK`）与六档权限模式（`PERMISSION_MODES`）
+## 2. 风险评级（`RISK`）与七档权限模式（`PERMISSION_MODES`）
 
 ### 2.1 四级风险判定
 
@@ -40,18 +40,19 @@ Equaxis 的所有工具调用、Shell 命令、文件系统写入、外部连接
 - **`high`**：高风险 Shell 指令（`classifyBash` 识别到的网络外联、全局安装、系统配置改写、删除大范围文件等）、向工作区之外写入（`isOutsideWorkspace`）或需沙箱升级的操作，在 `enforce` 模式下要求人工审批（HITL）或强制约束在强隔离后端中。
 - **`blocked`**：明确危害宿主机安全或绕过保护边界的指令（如直接读写或外泄 `.env` / 私钥 / `~/.equaxis/agent/**` / `.equaxis/runtime/approvals/` 等命中 `matchesProtectedPath` 的受保护路径、格式化磁盘、强制提权破坏命令），**无条件拒绝且禁止进入提权/审批队列**。
 
-### 2.2 六档运行权限模式
+### 2.2 七档运行权限模式
 
-`packages/protocol/permission.mjs` 定义了 6 种 `PERMISSION_MODES`，并通过 `projectReliabilityConfigForMode` 与 `evaluateDesktopPermissionMode`（联动环境变量 `EQUAXIS_DESKTOP_PERMISSION_MODE`）统一映射 CLI 与桌面端的执行策略：
+`packages/protocol/permission.mjs` 定义了 7 种 `PERMISSION_MODES`，并通过 `projectReliabilityConfigForMode` 与 `evaluateDesktopPermissionMode`（联动环境变量 `EQUAXIS_DESKTOP_PERMISSION_MODE`）统一映射 CLI 与桌面端的执行策略；同时可通过 [src/team-policy-pack.mjs](../src/team-policy-pack.mjs) 的签名组织策略包（`allowedPermissionModes` / `disableZen` / `disableBypass`）向更严格方向单向收紧：
 
 | 权限模式 | 行为与守卫特性 |
 | --- | --- |
 | `default` | 遵循标准 `enforce` 规则：工作区读安全放行，文件写入与高风险动作受相应审批/范围约束 |
 | `acceptEdits` | 自动放行工作区范围内的常规文件编辑，但高风险 Shell 与越界写入仍受审批守卫 |
 | `plan` | 强制只读规划模式：依据 `PLAN_READ_ONLY_TOOLS` 白名单与 `hasMutatingShellSyntaxForPlan` 拦截任何文件修改与写入型/变更型 Shell 语法 |
-| `auto` | 自动护栏模式：借助 `ISOLATED_SANDBOX_BACKENDS` 约束，要求自动放行的命令必须落于真实隔离沙箱（`os-sandbox` / `container` 等）之中 |
+| `auto` | 自动护栏模式：借助 `ISOLATED_SANDBOX_BACKENDS` 约束，要求自动放行的命令必须落于真实隔离沙箱（`os-sandbox` / `container` 等）之中，**绝不自动放行 `high` 或 `blocked`** |
 | `dontAsk` | 静默非交互模式：禁止弹出阻塞式交互询问，未获预授权的需审批动作直接按拒绝处理，适合 CI 与非交互脚本 |
-| `bypass` | 调试/受控全放行模式：跳过常规交互门禁（仅限可信自动化容器或显式授权测试，仍保留基础路径与契约边界校验） |
+| `bypass` | 调试/受控全放行模式：跳过常规交互门禁，仅限隔离沙箱（`bwrap`/`container`/`os-sandbox`）内允许启用，宿主机强制禁止 |
+| `zen` | 无限制全放行模式：跳过审批、受保护路径、明文密钥拦截、连接器限制与沙箱约束；需显式二次风险确认、禁止跨重启自动沿用，并受组织策略 `disableZen` 封禁管控 |
 
 ---
 

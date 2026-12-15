@@ -35,10 +35,13 @@ equaxis-agent/
 │   └── observability/            # 结构化遥测与诊断追踪（基于 effect ^3.22.6 等）
 ├── crates/equaxis-native/        # Rust 原生 helper（v1.5.0）：NDJSON-RPC 守护进程、PTY、AppContainer/NTFS ACL、path_guard、Shadow Git 引擎
 ├── desktop/                      # @equaxis/desktop（v1.5.0）：Electron ^45.6.1 主进程 + React ^19.1.0 + Zustand ^5.0.0 渲染层
+├── relay/                        # Cloudflare Worker + Durable Objects 远控中继（PA v2 配对、WSS、WebRTC 信令）
+├── mobile/                       # Equaxis Mobile（Flutter Android 客户端，与桌面三主题/双圆角/PA v2 同源）
 ├── .pi/                          # 运行时配置与扩展注册表：equaxis.json、equaxis.schema.json、extensions/contracts.json
-│   └── extensions/               # Pi 1.8.0 扩展入口（28 个一线 .ts 扩展 + vendor/my-pi-setup/ 扩展）
+│   └── extensions/               # Pi 1.8.0 扩展入口（30 个顶层 .ts 扩展 + vendor/my-pi-setup/ 扩展）
 ├── tests/                        # Node 内置 test runner 单元测试、协议回归、沙箱探针与回归矩阵测试
-└── docs/                         # 架构、治理、沙箱、记忆、扩展打包与交付工程文档
+├── AGENTS.md / GLOSSARY.md       # 编码 Agent 自动指引与全仓库唯一权威领域术语表
+└── docs/                         # 架构、治理、沙箱、记忆、踩坑红线、设计语言、联动清单、协议全景与 ADR 决策记录
 ```
 
 ### 静态依赖隔离规则（`check-arch-deps.mjs`）
@@ -64,7 +67,7 @@ equaxis-agent/
                                       v
 +-----------------------------------------------------------------------------+
 | 启动与 Profile 裁剪层：scripts/equaxis.mjs -> runtime-profiles.mjs           |
-|   raw (0 扩展) | minimal (4 核心) | standard (默认 12 个) | full (全部 35)   |
+|   raw (0 扩展) | minimal (4 核心) | full (默认全部 37 项 + 专科工具懒加载)    |
 +-----------------------------------------------------------------------------+
                                       |
                                       v
@@ -95,11 +98,11 @@ equaxis-agent/
 
 通过 `EQUAXIS_PROFILE` 环境变量、`.equaxis/equaxis.json`（兼容 `.pi/equaxis.json`）中的 `profile` 字段或 `--profile` 参数，[runtime-profiles.mjs](../src/runtime-profiles.mjs) 中的 `RUNTIME_PROFILES` 与 `profileExtensionSelection` 决定本次会话激活的扩展子集：
 
-| Profile | 定位 | 扩展装载策略（以 `.pi/extensions/contracts.json` 35 项契约为准） |
+| Profile | 定位 | 扩展装载策略（以 `.pi/extensions/contracts.json` 37 项契约为准） |
 | --- | --- | --- |
 | `raw` | 纯上游基准模式 | `extensionIds: []`——不加载任何 Equaxis 扩展，仅运行原生 Pi `1.8.0`（对应 `npm run pi:raw`，即 `pi --no-extensions`） |
 | `minimal` | 极简安全验证环境 | 强制装载 `fatal` 核心（`provider`、`reliability`）+ `harness-panel`、`dashboard-command` |
-| `full` | 默认全能力工作台（按需懒加载） | `extensionIds: null`——装载 `contracts.json` 中的全部 35 项扩展（专科工具统一 `defaultActive: false` + `tool_search` 按需激活；仍受 `extensions.enabled` / `extensions.disabled` 裁剪） |
+| `full` | 默认全能力工作台（按需懒加载） | `extensionIds: null`——装载 `contracts.json` 中的全部 37 项扩展（专科工具统一 `defaultActive: false` + `tool_search` 按需激活；仍受 `extensions.enabled` / `extensions.disabled` 裁剪） |
 
 ### 3.2 分层配置与 Schema 校验
 
@@ -117,10 +120,10 @@ equaxis-agent/
 
 ### 3.4 扩展契约与失败语义
 
-[.pi/extensions/contracts.json](../.pi/extensions/contracts.json)（`schemaVersion: 1`，`manifestVersion: 1`，兼容范围 `piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0"`）记录了全部 35 个内置与第三方封装扩展的 `failureMode`、`services`、`requires`、`provides` 及 `promptImpact`：
+[.pi/extensions/contracts.json](../.pi/extensions/contracts.json)（`schemaVersion: 1`，`manifestVersion: 1`，兼容范围 `piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0"`）记录了全部 37 个内置与第三方封装扩展的 `failureMode`、`services`、`requires`、`provides` 及 `promptImpact`：
 
 - **`fatal` 语义（2 项）**：`provider`（`provider.ts`）与 `reliability`（`reliability-harness.ts`）为核心治理基石；若加载失败或核心依赖缺失，启动器必须显式报错并阻断非安全运行。
-- **`degrade` 语义（33 项）**：包括 26 项第一方能力扩展与 7 项 `vendor/my-pi-setup/extensions/*` 封装扩展；单点失败或被 Profile 裁剪时，由 [extension-compat.mjs](../src/extension-compat.mjs)（`validateExtensionManifest`、`checkExtensionContracts`、`inspectLoadedExtensions`）记录诊断状态并优雅降级，不影响主会话循环。
+- **`degrade` 语义（35 项）**：包括 28 项第一方能力扩展与 7 项 `vendor/my-pi-setup/extensions/*` 封装扩展；单点失败或被 Profile 裁剪时，由 [extension-compat.mjs](../src/extension-compat.mjs)（`validateExtensionManifest`、`checkExtensionContracts`、`inspectLoadedExtensions`）记录诊断状态并优雅降级，不影响主会话循环。
 
 ---
 
@@ -138,7 +141,7 @@ v1.5.0 针对万行级长会话、高频工具输出和复杂回滚场景重构�
 
 ### 4.2 持久化 Checkpoint 回滚与会话分叉
 
-- **双引擎回合快照**：[checkpoint-manager.mjs](../src/checkpoint-manager.mjs) 提供 `createTurnCheckpoint`、`listTurnCheckpoints`、`diffTurnCheckpoint`、`restoreTurnCheckpoint`，优先基于 Shadow Git 隔离仓库追踪工作区变更（每 `SHADOW_GC_INTERVAL = 50` 触发一次清理），并在非 Git 或受限环境中无缝回退至 `workspace-guard` 快照存储；Rust 侧 [checkpoint_engine.rs](../crates/equaxis-native/src/checkpoint_engine.rs) 为大模型仓提供单文件 `50 MiB` 上限与 `1 MiB` / `8 MiB` diff 截断保护。
+- **双引擎回合快照**：[checkpoint-manager.mjs](../src/checkpoint-manager.mjs) 提供 `createTurnCheckpoint`、`listTurnCheckpoints`、`diffTurnCheckpoint`、`restoreTurnCheckpoint`，优先基于 Shadow Git 隔离仓库追踪工作区变更（每 `SHADOW_GC_INTERVAL = 50` 触发一次清理），并在非 Git 或受限环境中无缝回退至 `workspace-guard` 快照存储；Rust 侧 [checkpoint_engine/mod.rs](../crates/equaxis-native/src/checkpoint_engine/mod.rs) 为大模型仓提供单文件 `50 MiB` 上限与 `1 MiB` / `8 MiB` diff 截断保护。
 - **会话回溯（Rewind）与分叉（Fork）**：桌面端 `session-rewind-fork.ts` 中的 `sessionRewindOperation` 在回滚前先安全终止活跃运行态，生成 `.bak` 备份，按目标消息节点截断记录并修复 `parentId` 链完整性，最后以原子写入提交并触发索引重算；`sessionForkOperation` 则从任意历史消息分叉出独立新会话树。
 
 ### 4.3 长会话窗口分页与滚动锚点
@@ -181,4 +184,4 @@ v1.5.0 针对万行级长会话、高频工具输出和复杂回滚场景重构�
   - [RELEASE_ENGINEERING.md](RELEASE_ENGINEERING.md) — 质量门禁、版本发布与签名流程
   - [WINDOWS_REGRESSION_MATRIX.md](WINDOWS_REGRESSION_MATRIX.md) — Windows 专项路径、Shell 与沙箱回归矩阵
 - 仓库入口与治理文档：
-  - [README.md](../README.md) · [README.zh-CN.md](../README.zh-CN.md) · [CHANGELOG.md](../CHANGELOG.md) · [CONTRIBUTING.md](../CONTRIBUTING.md) · [SECURITY.md](../SECURITY.md) · [SUPPORT.md](../SUPPORT.md)
+  - [文档总索引](README.md) · [AGENTS.md](../AGENTS.md) · [GLOSSARY.md](../GLOSSARY.md) · [DEV_PITFALLS.md](engineering/DEV_PITFALLS.md) · [DESIGN_SYSTEM.md](engineering/DESIGN_SYSTEM.md) · [CHANGE_PLAYBOOK.md](engineering/CHANGE_PLAYBOOK.md) · [RUNTIME_STATE_AND_ENV.md](engineering/RUNTIME_STATE_AND_ENV.md) · [PROTOCOLS_MAP.md](engineering/PROTOCOLS_MAP.md) · [ADR 索引](adr/0001-upstream-pi-without-fork.md) · [README.md](../README.md) · [README.zh-CN.md](../README.zh-CN.md) · [CHANGELOG.md](../CHANGELOG.md) · [CONTRIBUTING.md](../CONTRIBUTING.md) · [SECURITY.md](../SECURITY.md) · [SUPPORT.md](../SUPPORT.md)

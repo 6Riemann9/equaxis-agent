@@ -118,7 +118,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `reliability.toolRouting.maxCandidates` | integer (min 1, max 50) | `5` | Required · tool_search 在未显式传入 limit 时的默认最大返回候选数量 (1..50)。 |
 | `reliability.costBrake.warnThresholds` | array<number> | `[0.8,0.9,0.95]` | — |
 | `reliability.costBrake.slowToolThresholdMs` | integer (min 0, max 600000) | `15000` | — |
-| `reliability.costBrake.enabled` | boolean | `true` | Required · 单会话累计花费达到预算上限时自动刹车，防止异常循环烧费。 |
+| `reliability.costBrake.enabled` | boolean | `false` | Required · 单会话累计花费达到预算上限时自动刹车，防止异常循环烧费。 |
 | `reliability.costBrake.maxSessionCostUsd` | number (min 0.01) | `2` | Required · 会话估算开销超过该美元限额（>= 0.01）后停止继续调度工具。 |
 | `reliability.costBrake.warnAtFraction` | number (min 0.1, max 1) | `0.8` | Required · 花费达到单会话预算该比例（如 0.8 即 80%）时提前发出成本提醒。 |
 | `reliability.commandAllowlist.enabled` | boolean | `true` | Required · 开启后 ls、cat、git status 等纯只读命令视为低风险直接放行。 |
@@ -239,7 +239,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `subagents.maxConcurrent` | integer (min 1, max 32) | `2` | Required · 同时运行的子智能体进程数量上限 (1..32)。 |
 | `subagents.piEntry` | string | `""` | Required |
 | `subagents.jsonArgs` | array<string> | `[]` | Required |
-| `subagents.budgets.timeoutMs` | integer \| null (min 100, max 600000) | `60000` | Required · 单次子智能体执行超过该时间 (100..600,000 ms) 后中止回收。 |
+| `subagents.budgets.timeoutMs` | integer \| null (min 100, max 600000) | `300000` | Required · 单次子智能体执行超过该时间 (100..600,000 ms) 后中止回收。 |
 | `subagents.budgets.maxRetries` | integer (min 0, max 5) | `1` | Required · 子智能体失败后的自动重试次数上限 (0..5)。 |
 | `subagents.persistence.enabled` | boolean | `true` | Required · 开启后将子智能体事件流与快照写入本地状态目录，支持 Swarm 看板查询。 |
 | `subagents.persistence.rootDir` | string (minLen 1) | `".equaxis/runtime/subagents"` | Required |
@@ -364,6 +364,16 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `observability.otlp.flushIntervalMs` | integer (min 200, max 300000) | `5000` | — |
 | `observability.otlp.maxBatchSize` | integer (min 1, max 1000) | `32` | — |
 | `observability.otlp.timeoutMs` | integer (min 200, max 120000) | `5000` | — |
+| `observability.otlp.capturePrompts` | boolean | `false` | — |
+| `observability.otlp.captureResponses` | boolean | `false` | — |
+| `observability.otlp.captureTools` | boolean | `false` | — |
+| `observability.otlp.captureThinking` | boolean | `false` | — |
+| `observability.otlp.maxContentBytes` | integer | `16384` | — |
+| `observability.persistMinLevel` | string | `"info"` | — |
+| `observability.localContentLink` | boolean | `true` | — |
+| `observability.captureLocalLlmIo` | string | `"redacted"` | — |
+| `observability.maxPayloadDirBytes` | integer | `104857600` | — |
+| `observability.maxPayloadFiles` | integer | `200` | — |
 
 ### `ui`
 

@@ -101,16 +101,16 @@ Profiles filter optional extensions (`degrade`). Unless `raw` is chosen, `fatal`
 
 ## 4. Extension Contracts (`.pi/extensions/contracts.json`)
 
-Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0"`, `37` contracted extensions.
+Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 || >=1.3.0 <2.0.0"`, `31` contracted extensions.
 
 | Extension ID | Entry | Failure Mode | Tools | Commands |
 |---|---|---|---|---|
 | `provider` | `provider.ts` | `fatal` | — | — |
+| `sandbox` | `sandbox.ts` | `degrade` | `bash`, `powershell` | `/sandbox` |
 | `reliability` | `reliability-harness.ts` | `fatal` | — | `/equaxis`, `/equaxis-mode`, `/mode`, `/equaxis-eval`, `/equaxis-policy`, `/equaxis-trace` |
 | `harness-panel` | `harness-panel.ts` | `degrade` | — | `/harness-flow`, `/harness-panel`, `/harness-clear` |
 | `dashboard-command` | `dashboard-command.ts` | `degrade` | — | `/dashboard` |
 | `desktop-command` | `desktop.ts` | `degrade` | — | `/desktop` |
-| `sandbox` | `sandbox.ts` | `degrade` | `bash`, `powershell` | `/sandbox` |
 | `skills` | `skills.ts` | `degrade` | `skill_search`, `skill_list`, `skill_learn`, `skill_install` | `/skills` |
 | `memory` | `memory.ts` | `degrade` | `memory`, `cross_project_memory` | `/memory`, `/memory-search`, `/memory-dream` |
 | `web-crawler` | `web-crawler.ts` | `degrade` | `web_search`, `web_crawl` | `/web-search`, `/web-fetch` |
@@ -119,12 +119,6 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 | `tool-scheduler` | `tool-scheduler.ts` | `degrade` | `tool_schedule` | — |
 | `protocol-tools` | `protocol-tools.ts` | `degrade` | `advisor_consult`, `lsp_probe`, `dap_probe` | — |
 | `ask-user` | `vendor/my-pi-setup/extensions/ask-user` | `degrade` | `ask_user` | — |
-| `copy-all` | `vendor/my-pi-setup/extensions/copy-all` | `degrade` | — | `/copy-all` |
-| `firecrawl-search` | `vendor/my-pi-setup/extensions/firecrawl-search` | `degrade` | `search`, `crawl`, `scrape` | — |
-| `model-info` | `vendor/my-pi-setup/extensions/model-info` | `degrade` | — | — |
-| `summaries` | `vendor/my-pi-setup/extensions/summaries` | `degrade` | — | `/summary-model` |
-| `ui-customization` | `vendor/my-pi-setup/extensions/ui-customization` | `degrade` | — | — |
-| `workflows` | `vendor/my-pi-setup/extensions/workflows` | `degrade` | `workflow` | `/workflows` |
 | `subagent-engine` | `subagent-engine.ts` | `degrade` | `subagent_schedule`, `subagent_spawn`, `subagent_wait`, `subagent_list`, `subagent_cancel`, `subagent_message`, `subagent_messages`, `subagent_check` | — |
 | `companion` | `companion.ts` | `degrade` | `companion_create_teammate`, `companion_list_teammates`, `companion_submit_task`, `companion_send_message`, `companion_task_status`, `companion_logs`, `companion_artifacts`, `companion_routines`, `companion_credentials`, `companion_approvals`, `companion_backends`, `companion_template`, `companion_patch`, `companion_revert`, `companion_topology` | `/companion` |
 | `ast-tools` | `ast-tools.ts` | `degrade` | `ast_inspect`, `ast_rename` | — |
@@ -136,9 +130,9 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 | `settings-panel` | `settings-panel.ts` | `degrade` | `settings_panel` | `/config`, `/models`, `/customize`, `/search`, `/export`, `/rewind`, `/equaxis-settings` |
 | `prefix-stability` | `prefix-stability.ts` | `degrade` | — | `/equaxis-prefix` |
 | `equaxis-tui` | `equaxis-tui.ts` | `degrade` | — | `/cmd`, `/theme`, `/tui`, `/help`, `/equaxis-theme`, `/equaxis-tui`, `/equaxis-help` |
+| `context-hygiene` | `context-hygiene.ts` | `degrade` | `context_pin` | `/context-pin`, `/context-discard` |
 | `task-todos` | `task-todos.ts` | `degrade` | `todo_write`, `task_update`, `task_list` | `/tasks` |
 | `code-intelligence` | `code-intelligence.ts` | `degrade` | `multi_edit`, `lsp_query` | — |
-| `context-hygiene` | `context-hygiene.ts` | `degrade` | `context_pin` | `/context-pin`, `/context-discard` |
 | `swarm` | `swarm.ts` | `degrade` | `swarm`, `post_message`, `read_board`, `swarm_wait` | `/swarm` |
 | `checkpoint-tools` | `checkpoint-tools.ts` | `degrade` | `checkpoint_diff`, `checkpoint_undo` | — |
 | `automation-tools` | `automation-tools.ts` | `degrade` | `schedule_manage`, `notify_user` | — |
@@ -147,7 +141,7 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 
 ## 5. Interactive Slash Commands & Keyboard Shortcuts
 
-Total extension slash commands discovered (53):
+Total extension slash commands discovered (50):
 
 | Slash Command | Owner Extension | Discovery |
 |---|---|---|
@@ -157,7 +151,6 @@ Total extension slash commands discovered (53):
 | `/config` | `.pi/extensions/settings-panel.ts` | AST |
 | `/context-discard` | `.pi/extensions/context-hygiene.ts` | AST |
 | `/context-pin` | `.pi/extensions/context-hygiene.ts` | AST |
-| `/copy-all` | `.pi/extensions/vendor/my-pi-setup/extensions/copy-all` | contracts.json |
 | `/customize` | `.pi/extensions/settings-panel.ts` | AST |
 | `/dashboard` | `.pi/extensions/dashboard-command.ts` | AST |
 | `/desktop` | `.pi/extensions/desktop.ts` | AST |
@@ -196,14 +189,12 @@ Total extension slash commands discovered (53):
 | `/search` | `.pi/extensions/settings-panel.ts` | AST |
 | `/skills` | `.pi/extensions/skills.ts` | AST |
 | `/staged` | `.pi/extensions/intent-gate.ts` | AST |
-| `/summary-model` | `.pi/extensions/vendor/my-pi-setup/extensions/summaries` | contracts.json |
 | `/swarm` | `.pi/extensions/swarm.ts` | AST |
 | `/tasks` | `.pi/extensions/task-todos.ts` | AST |
 | `/theme` | `.pi/extensions/equaxis-tui.ts` | AST |
 | `/tui` | `.pi/extensions/equaxis-tui.ts` | AST |
 | `/web-fetch` | `.pi/extensions/web-crawler.ts` | AST |
 | `/web-search` | `.pi/extensions/web-crawler.ts` | AST |
-| `/workflows` | `.pi/extensions/vendor/my-pi-setup/extensions/workflows` | contracts.json |
 
 ### Keyboard Shortcuts
 

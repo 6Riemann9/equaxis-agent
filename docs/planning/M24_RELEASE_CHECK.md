@@ -36,7 +36,7 @@
 
 ## Windows 门禁和待签收项
 
-按 [Windows 回归矩阵](WINDOWS_REGRESSION_MATRIX.md) 运行以下测试，43 项通过，无失败或跳过。窗口和打包布局部分使用测试脚本的隔离夹具。
+按 [Windows 回归矩阵](../WINDOWS_REGRESSION_MATRIX.md) 运行以下测试，43 项通过，无失败或跳过。窗口和打包布局部分使用测试脚本的隔离夹具。
 
 ```powershell
 node --test tests/windows-regression-matrix.test.mjs tests/permission-matrix-windows.test.mjs tests/sandbox-windows-shell.test.mjs tests/stage-hygiene.test.mjs desktop/tests/windows-desktop-shell.test.mjs desktop/tests/stage-package-prebuilds.test.mjs

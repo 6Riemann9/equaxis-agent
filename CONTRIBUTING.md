@@ -22,7 +22,7 @@ npm run setup          # checks Node, installs root & Desktop deps, runs doctor
 
 ## Architecture & Project layout
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and dependency DAG.
+See [docs/README.md](docs/README.md) for the full documentation index, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and dependency DAG, [GLOSSARY.md](GLOSSARY.md) for canonical domain terminology, [docs/engineering/DEV_PITFALLS.md](docs/engineering/DEV_PITFALLS.md) for historical development pitfalls and non-negotiable invariants, [docs/engineering/CHANGE_PLAYBOOK.md](docs/engineering/CHANGE_PLAYBOOK.md) for multi-file wiring checklists, [docs/engineering/RUNTIME_STATE_AND_ENV.md](docs/engineering/RUNTIME_STATE_AND_ENV.md) & [docs/engineering/PROTOCOLS_MAP.md](docs/engineering/PROTOCOLS_MAP.md) for state/env/protocol boundaries, [docs/engineering/DESIGN_SYSTEM.md](docs/engineering/DESIGN_SYSTEM.md) for the cross-platform frontend design language, and `docs/adr/` for key architectural decisions.
 
 | Path | What lives there |
 |---|---|
@@ -36,7 +36,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and depende
 | `crates/equaxis-native/` | Rust native engine (`equaxis-native`) over stdio NDJSON-RPC (index, Git, PTY, path guard, Windows AppContainer / Restricted Token sandbox) |
 | `scripts/` | CLI entry (`scripts/equaxis.mjs`), setup, doctor, SBOM, version bump, benchmarks |
 | `tests/` & `desktop/tests/` | Node test suites (`tests/*.test.mjs`, `desktop/tests/*.test.mjs`) and Playwright Electron E2E |
-| `docs/` | [Install](docs/INSTALL.md), [Quickstart](docs/QUICKSTART.md), [CLI Reference](docs/CLI_REFERENCE.md), [Config Reference](docs/CONFIG_REFERENCE.md), [Architecture](docs/ARCHITECTURE.md), [Sandbox](docs/SANDBOX.md), [Policy](docs/POLICY.md), [Desktop Guide](docs/DESKTOP_GUIDE.md), [Swarm & Todos](docs/SWARM_AND_TODOS.md), [Hooks & MCP](docs/HOOKS_AND_MCP.md), [Extension Dev & Compatibility](docs/EXTENSION_COMPATIBILITY.md), [Release Engineering](docs/RELEASE_ENGINEERING.md), [Windows Matrix](docs/WINDOWS_REGRESSION_MATRIX.md) |
+| `docs/` | [Docs Index](docs/README.md), [Install](docs/INSTALL.md), [Quickstart](docs/QUICKSTART.md), [CLI Reference](docs/CLI_REFERENCE.md), [Config Reference](docs/CONFIG_REFERENCE.md), [Architecture](docs/ARCHITECTURE.md), [Sandbox](docs/SANDBOX.md), [Policy](docs/POLICY.md), [Desktop Guide](docs/DESKTOP_GUIDE.md), [Swarm & Todos](docs/SWARM_AND_TODOS.md), [Hooks & MCP](docs/HOOKS_AND_MCP.md), [Extension Dev & Compatibility](docs/EXTENSION_COMPATIBILITY.md), [Release Engineering](docs/RELEASE_ENGINEERING.md), [Windows Matrix](docs/WINDOWS_REGRESSION_MATRIX.md) |
 
 ## Verification loop
 

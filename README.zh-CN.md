@@ -242,12 +242,12 @@ docker compose -f deploy/docker-compose.yml up -d --build   # 或通过非 root 
 <a id="documentation-map"></a>
 ## 文档导航
 
-近期规划见 [M24–M29 产品路线图](docs/ROADMAP_M24_M29.md)。模型分工、双盲检查和用量统计见 [独立审查指南](docs/REPAIR_REVIEW.md)。
+完整分类目录见 [文档总索引](docs/README.md)。近期规划见 [M24–M29 产品路线图](docs/planning/ROADMAP_M24_M29.md)。模型分工、双盲检查和用量统计见 [独立审查指南](docs/verification/REPAIR_REVIEW.md)。
 
 | 分类 | 文档链接 |
 |---|---|
 | **快速入门与安装** | [安装与完整性校验](docs/INSTALL.md) · [30 秒快速上手](docs/QUICKSTART.md) · [Desktop 桌面指南](docs/DESKTOP_GUIDE.md) · [升级与迁移指南](docs/UPGRADING.md) · [故障排查手册](docs/TROUBLESHOOTING.md) |
-| **CLI、配置与核心架构** | [架构设计](docs/ARCHITECTURE.md) · [CLI 命令参考](docs/CLI_REFERENCE.md) · [配置项全量参考](docs/CONFIG_REFERENCE.md) · [Provider 与模型槽位](docs/PROVIDER.md) · [Hooks 与 MCP 集成](docs/HOOKS_AND_MCP.md) |
+| **CLI、配置与核心架构** | [文档总索引](docs/README.md) · [架构设计](docs/ARCHITECTURE.md) · [领域术语表](GLOSSARY.md) · [开发踩坑与防回归红线](docs/engineering/DEV_PITFALLS.md) · [多文件联动清单](docs/engineering/CHANGE_PLAYBOOK.md) · [状态与环境变量地图](docs/engineering/RUNTIME_STATE_AND_ENV.md) · [跨进程协议全景图](docs/engineering/PROTOCOLS_MAP.md) · [前端设计语言规范](docs/engineering/DESIGN_SYSTEM.md) · [CLI 命令参考](docs/CLI_REFERENCE.md) · [配置项全量参考](docs/CONFIG_REFERENCE.md) · [Provider 与模型槽位](docs/PROVIDER.md) · [Hooks 与 MCP 集成](docs/HOOKS_AND_MCP.md) |
 | **多智能体、记忆与扩展** | [Swarm 与统一任务树](docs/SWARM_AND_TODOS.md) · [Companion 持久队友](docs/COMPANION.md) · [纯 Node 四层记忆](docs/MEMORY.md) · [扩展兼容性矩阵](docs/EXTENSION_COMPATIBILITY.md) · [扩展开发指南](docs/EXTENSION_DEV_GUIDE.md) · [扩展契约与打包](docs/EXTENSION_PACKAGING.md) |
 | **安全隔离、Hub 与发版** | [5 层沙箱与 AppContainer](docs/SANDBOX.md) · [治理与策略说明](docs/POLICY.md) · [自托管 Hub Daemon](docs/SELF_HOSTED_HUB.md) · [发布工程与签名更新](docs/RELEASE_ENGINEERING.md) · [Windows 回归矩阵](docs/WINDOWS_REGRESSION_MATRIX.md) · [安全漏洞报告](SECURITY.md) · [更新日志](CHANGELOG.md) |
 | **社区与历史归档** | [贡献指南](CONTRIBUTING.md) · [支持与帮助](SUPPORT.md) · [行为准则](CODE_OF_CONDUCT.md) · [历史文档归档索引](docs/history/README.md) · [English](README.md) |
