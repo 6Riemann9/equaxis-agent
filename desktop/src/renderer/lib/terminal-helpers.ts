@@ -185,7 +185,7 @@ export interface TerminalBufferLike {
 
 interface TerminalReplaySnapshotEntry {
   text: string;
-  recentOutputLen: number;
+  savedCursor: number;
 }
 
 const terminalReplaySnapshots = new Map<string, TerminalReplaySnapshotEntry>();
@@ -199,7 +199,12 @@ const terminalReplaySnapshots = new Map<string, TerminalReplaySnapshotEntry>();
  */
 export function sanitizeTerminalReplayOutput(raw: string): string {
   if (!raw) return "";
-  return raw
+  // 消除同一物理行内连续出现相同 row 且回到第 1 列的 ConPTY 重绘旧片段，防止命令回显拼接重复
+  const collapsedRowRedraw = raw.replace(
+    /\u001b\[(\d+);1[Hf][^\r\n]*?(?=\u001b\[\1;1[Hf])/g,
+    ""
+  );
+  return collapsedRowRedraw
     .replace(/[\u0000\u0002]/g, "")
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\|$)/g, "")
     .replace(/\u009d[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c|$)/g, "")
@@ -211,6 +216,7 @@ export function sanitizeTerminalReplayOutput(raw: string): string {
     .replace(/\u001b[@-Z\\-_=>78c]/g, "")
     .replace(/[\u0000\u0007]/g, "")
     .replace(/\u001b(?!\[[0-9;]*m)/g, "")
+    .replace(/(?:[^\r\n]*\r(?!\n))+(?=[^\r\n])/g, "")
     .replace(/(\r?\n|^)((?:\u001b\[[0-9;]*m)*)\u0002+/g, "$1$2")
     .replace(/([^\r\n])\u0002+/g, "$1\r\n")
     .replace(/\u0002+/g, "")
@@ -265,16 +271,16 @@ export function extractTerminalBufferSnapshot(
   return sliced.join("\r\n");
 }
 
-/** 缓存指定终端标签页卸载前的屏幕缓冲快照及其对应的 `recentOutput` 长度游标。 */
+/** 缓存指定终端标签页卸载前的屏幕缓冲快照及其对应的单调输出游标。 */
 export function saveTerminalReplaySnapshot(
   tabId: string,
   text: string,
-  recentOutputLen: number
+  savedCursor: number
 ): void {
   if (!tabId) return;
-  const normalizedLen =
-    Number.isFinite(recentOutputLen) && recentOutputLen > 0 ? Math.floor(recentOutputLen) : 0;
-  terminalReplaySnapshots.set(tabId, { text, recentOutputLen: normalizedLen });
+  const normalizedCursor =
+    Number.isFinite(savedCursor) && savedCursor > 0 ? Math.floor(savedCursor) : 0;
+  terminalReplaySnapshots.set(tabId, { text, savedCursor: normalizedCursor });
 }
 
 /** 检查指定终端标签页是否已有已保存的缓冲回放快照。 */
@@ -282,13 +288,26 @@ export function hasTerminalReplaySnapshot(tabId: string): boolean {
   return terminalReplaySnapshots.has(tabId);
 }
 
-/** 读取指定标签页回放快照，并将卸载期间 `recentOutput` 新增片段清理后增量追加在末尾。 */
-export function readTerminalReplaySnapshot(tabId: string, currentRecentOutput = ""): string {
+/** 读取指定标签页回放快照，并结合单调输出游标（或兼容长度）无损追回卸载期间新增输出。 */
+export function readTerminalReplaySnapshot(
+  tabId: string,
+  currentRecentOutput = "",
+  currentOutputCursor?: number
+): string {
   const entry = terminalReplaySnapshots.get(tabId);
   if (!entry) return "";
   let result = entry.text;
-  if (currentRecentOutput.length > entry.recentOutputLen) {
-    const rawDelta = currentRecentOutput.slice(entry.recentOutputLen);
+  let rawDelta = "";
+  if (typeof currentOutputCursor === "number" && Number.isFinite(currentOutputCursor)) {
+    const deltaLen = Math.max(0, Math.floor(currentOutputCursor) - entry.savedCursor);
+    const takeLen = Math.min(deltaLen, currentRecentOutput.length);
+    if (takeLen > 0) {
+      rawDelta = currentRecentOutput.slice(currentRecentOutput.length - takeLen);
+    }
+  } else if (currentRecentOutput.length > entry.savedCursor) {
+    rawDelta = currentRecentOutput.slice(entry.savedCursor);
+  }
+  if (rawDelta) {
     const cleanedDelta = sanitizeTerminalReplayOutput(rawDelta).replace(/(?:[ \t]*\r?\n)+$/, "");
     if (cleanedDelta.trim().length > 0) {
       const normalizedDelta = cleanedDelta.replace(/\r?\n/g, "\r\n");
@@ -332,6 +351,21 @@ export function isConptyReplayRedrawFrame(text: string): boolean {
     /\u001b\[(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|\d+[dB])/.test(text) ||
     /(?:[ \t]*\r?\n){4,}/.test(text)
   );
+}
+
+/**
+ * 过滤恢复保护窗口内的 ConPTY 帧：纯清屏/空行重绘帧返回空串跳过；
+ * 若同一帧混入了真实文本或报错，剥离清屏/定位序列并完整保留可读内容。
+ */
+export function filterConptyReplayFrame(text: string): string {
+  if (!text) return "";
+  if (!isConptyReplayRedrawFrame(text)) return text;
+  const cleaned = stripConptyReplayClear(text);
+  const meaningful = sanitizeTerminalReplayOutput(cleaned)
+    .replace(/\u001b\[[0-9;]*m/g, "")
+    .trim();
+  if (!meaningful) return "";
+  return cleaned.replace(/(?:[ \t]*\r?\n){3,}/g, "\r\n\r\n");
 }
 
 /** 将历史回放输出格式化为 xterm 恢复挂载可直接写入的文本（裁去尾部所有空行并统一 CRLF）。 */

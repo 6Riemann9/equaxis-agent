@@ -65,8 +65,10 @@ export interface TraceStepItem {
 }
 
 export interface TraceRunSummary {
-  /** 单次任务运行唯一标识（同一会话 traceId 下包含多轮任务时自动切分为 traceId#N） */
+  /** 单次任务运行稳定标识（基于不可变事件锚点，不随新增轮次或日志轮转漂移） */
   runId?: string;
+  /** 同一 traceId 拆分出多轮任务时的展示顺序号（1-based，仅辅助展示与兼容历史 #N 查询） */
+  runIndex?: number;
   traceId: string;
   sessionId?: string;
   /** 跨项目汇总视图中标识该 Trace 所属项目路径与名称 */

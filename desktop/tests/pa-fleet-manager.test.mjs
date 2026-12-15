@@ -1732,3 +1732,185 @@ test("PaFleetManager.updateConfig 原子写盘后立即返回，不被不可达�
 
   await waitFor(() => wsAttempts.length >= 2, 2000, "expected background Node and Client WebSocket attempts");
 });
+
+test("P1-5: 连接世代保护阻断旧连接晚到 error/close/message 污染新连接，且主动断连后不误置错", async (t) => {
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-epoch-"));
+  const workDir = path.join(tmpDir, "work");
+  const paHomeDir = path.join(tmpDir, "pa-home");
+  const piAgentHomeDir = path.join(tmpDir, "pi-home");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(paHomeDir, { recursive: true });
+  fs.mkdirSync(piAgentHomeDir, { recursive: true });
+
+  const sockets = [];
+  class FakeRaceWs extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 0; // CONNECTING
+      this.sent = [];
+      this.closedCalls = [];
+      sockets.push(this);
+    }
+    emitOpen() {
+      this.readyState = 1; // OPEN
+      this.dispatchEvent(new Event("open"));
+    }
+    emitJson(obj) {
+      this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(obj) }));
+    }
+    emitError(message) {
+      const ev = new Event("error");
+      ev.message = message;
+      this.dispatchEvent(ev);
+    }
+    emitClose(code = 1006, reason = "network lost") {
+      this.readyState = 3; // CLOSED
+      const ev = new Event("close");
+      ev.code = code;
+      ev.reason = reason;
+      this.dispatchEvent(ev);
+    }
+    send(data) {
+      this.sent.push(String(data));
+    }
+    close(code = 1000, reason = "closed") {
+      this.closedCalls.push({ code, reason });
+      this.readyState = 3;
+    }
+  }
+
+  const emittedEvents = [];
+  const manager = new PaFleetManager({
+    repoRoot,
+    paHomeDir,
+    piAgentHomeDir,
+    wsFactory: (url) => new FakeRaceWs(url),
+    host: {
+      defaultCwd: workDir,
+      repoRoot,
+      paHomeDir,
+      piAgentHomeDir,
+      assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || workDir),
+      getAuthorizedWorkspaceRoots: () => [workDir],
+      projectsList: async () => [{ id: "p1", name: "work", path: workDir, exists: true }],
+      sessionsList: async () => [],
+      sessionsListAll: async () => [],
+      sessionsRead: async () => { throw new Error("unused"); },
+      sessionsReadRange: async () => { throw new Error("unused"); },
+      sessionsCreate: async () => { throw new Error("unused"); },
+      agentSend: async () => ({ accepted: false, disposition: "unused" }),
+      agentAbort: async () => {},
+      agentSetModel: async () => {},
+      agentSetThinkingLevel: async () => {},
+      setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+      modelsList: async () => [],
+      approvalsList: async () => [],
+      approvalsResolve: async () => ({ ok: true }),
+      backgroundTasksSnapshot: async () => ({
+        managedByHub: false,
+        sessions: [],
+        pendingApprovals: [],
+        pendingApprovalCount: 0,
+        totalRunning: 0,
+        totalPendingApprovals: 0,
+        latestCursor: 0,
+        updatedAt: new Date().toISOString()
+      }),
+      onAgentEvent: () => () => {}
+    }
+  });
+  const unsub = manager.onEvent((ev) => emittedEvents.push(ev));
+
+  t.after(async () => {
+    unsub();
+    await manager.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1) 快速连续切换配置：Relay A（慢连接未 open）-> Relay B（秒连成功）
+  await manager.updateConfig({
+    relayUrl: "http://127.0.0.1:19001",
+    token: "tok-race-relay-alpha-1234",
+    nodeId: "node-race",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    reconnect: true
+  });
+  await waitFor(() => sockets.length >= 2, 1000, "first round sockets created");
+  const oldNodeWs = sockets.find((s) => s.url.includes("19001") && s.url.includes("/ws/node"));
+  const oldClientWs = sockets.find((s) => s.url.includes("19001") && s.url.includes("/ws/client"));
+  assert.ok(oldNodeWs && oldClientWs);
+
+  await manager.updateConfig({
+    relayUrl: "http://127.0.0.1:19002",
+    token: "tok-race-relay-beta-5678",
+    nodeId: "node-race",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    reconnect: true
+  });
+  await waitFor(() => sockets.filter((s) => s.url.includes("19002")).length >= 2, 1000, "second round sockets created");
+  const newNodeWs = sockets.find((s) => s.url.includes("19002") && s.url.includes("/ws/node"));
+  const newClientWs = sockets.find((s) => s.url.includes("19002") && s.url.includes("/ws/client"));
+  assert.ok(newNodeWs && newClientWs);
+
+  newNodeWs.emitOpen();
+  newClientWs.emitOpen();
+  newClientWs.emitJson({
+    type: "fleet_state",
+    nodes: [{ nodeId: "node-new", name: "RelayBNode", online: true, projects: [], pendingApprovalCount: 0 }],
+    offlineQueue: [],
+    pendingPairs: [],
+    devices: []
+  });
+  await waitFor(async () => {
+    const st = await manager.getState();
+    return st.localStatus.nodeConnected && st.fleet.connected;
+  }, 1500, "Relay B should become connected");
+
+  // 2) 旧 Relay A socket 晚到 error / close 与晚到 message，绝不能覆盖新 Relay B 连接或污染 fleetState
+  oldNodeWs.emitJson({ type: "pair_pending", request: { pairId: "stale-pair", deviceName: "GhostDevice" } });
+  oldClientWs.emitJson({
+    type: "fleet_state",
+    nodes: [{ nodeId: "node-stale", name: "StaleGhost", online: false, projects: [], pendingApprovalCount: 9 }],
+    offlineQueue: []
+  });
+  oldNodeWs.emitError("Relay A late network error");
+  oldNodeWs.emitClose(1006, "Relay A late close");
+  oldClientWs.emitError("Relay A client late timeout");
+  oldClientWs.emitClose(1006, "Relay A client late close");
+
+  await new Promise((r) => setTimeout(r, 30));
+  const afterStaleSnap = await manager.getState();
+  assert.equal(afterStaleSnap.localStatus.nodeConnected, true);
+  assert.equal(afterStaleSnap.localStatus.nodeLastError, null);
+  assert.equal(afterStaleSnap.localStatus.clientLastError, null);
+  assert.equal(afterStaleSnap.fleet.connected, true);
+  assert.equal(afterStaleSnap.fleet.lastError, null);
+  assert.deepEqual(afterStaleSnap.fleet.nodes.map((n) => n.nodeId), ["node-new"]);
+  assert.equal(
+    emittedEvents.some((ev) => ev.type === "pair_pending" && ev.request?.pairId === "stale-pair"),
+    false,
+    "旧连接晚到 pair_pending 帧必须被世代拦截"
+  );
+
+  // 3) 主动 disconnectNode / disconnectFleet 后再滞后收到 socket error/close，不误置报错也不触发额外重连
+  const socketCountBeforeDisconnect = sockets.length;
+  await manager.disconnectNode({ disableAutoConnect: false });
+  await manager.disconnectFleet({ disableAutoConnect: false });
+  newNodeWs.emitError("post-disconnect late node error");
+  newNodeWs.emitClose(1006, "post-disconnect late node close");
+  newClientWs.emitError("post-disconnect late client error");
+  newClientWs.emitClose(1006, "post-disconnect late client close");
+
+  await new Promise((r) => setTimeout(r, 60));
+  const afterDisconnectSnap = await manager.getState();
+  assert.equal(afterDisconnectSnap.localStatus.nodeConnected, false);
+  assert.equal(afterDisconnectSnap.localStatus.nodeLastError, null);
+  assert.equal(afterDisconnectSnap.localStatus.clientLastError, null);
+  assert.equal(afterDisconnectSnap.fleet.connected, false);
+  assert.equal(afterDisconnectSnap.fleet.lastError, null);
+  assert.equal(sockets.length, socketCountBeforeDisconnect, "主动断连后旧连接关闭不得触发重连");
+});

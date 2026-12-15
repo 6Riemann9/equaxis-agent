@@ -1,6 +1,7 @@
 # Equaxis 全量 Trace 整理与可观测性体系深度审计报告
 
-> **审计基准日期**：2026-12-14
+> **审计基准日期**：2026-12-14（历史基线） · **状态追踪更新**：2026-12-15
+> **文档性质**：第一至六章完整保留 **2026-12-14 历史全量审计基线**，并修正部分归因与统计口径；**第七章**汇总截至 **2026-12-15** 已落地整改项与剩余待决项。
 > **审计范围**：本机 `~/.equaxis/` 全量运行期遥测（Telemetry）、审批与 Swarm 状态、Pi 会话 JSONL、Hub/Launcher 日志、3,269 个 `projects/` 子目录，以及 `packages/observability/`、`packages/protocol/`、`.pi/extensions/`、`src/`、`desktop/`、`tests/` 相关源码体系。
 > **隐私与脱敏声明**：本报告严格以只读方式采集并聚合统计，不含任何明文 API Key、Bearer/Hub Token、凭据路径或私人对话正文，所有用户目录均以 `~` 或 `C:\Users\<USER>` 脱敏替代。
 
@@ -14,15 +15,15 @@
 
 1. **Trace 暴露出的真实系统与工程问题**：
    - **测试与评估污染严重失控**：`~/.equaxis/projects/` 中 **3,266 / 3,269（99.91%）** 的目录为测试/评估脚本写入的垃圾目录（共 **11.51 MB / 9,561 个文件**，仅 `2026-12-14` 当天即新增 **972 个**）；4 次 E2E 测试（`equaxis-e2e-bridge-*`）还直接污染了真实 `~/.equaxis/hub/hub.log`；`equaxis-agent` 项目的 259 个遥测会话中有 **247 个（95.4%）为零轮次测试空跑**。
-   - **Hub 进程异常退出与客户端竞态高频发生**：`hub.log` 36 次启动中有 **17 次触发 `stale_lock_reclaimed`（47.2%）**，仅 12 次正常 `daemon_stopped`；`pa-hub/hub.log` 4 次启动中有 **3 次回收僵死锁（75%）**；同时记录 **18 次 `http_request_failed`**（含审批并发过期 404 6 次、死会话 409 2 次、模型/鉴权 500/400 5 次）。
+   - **Hub 启动旧锁回收频次偏高与客户端竞态并发**：`hub.log` 36 次启动中有 **17 次触发 `stale_lock_reclaimed`（47.2%）**，12 次记录正常 `daemon_stopped`（该计数包含异常退出遗留、桌面端热重启/多终端接管及历史锁未清理等多种情形，不能直接等同于进程崩退率）；`pa-hub/hub.log` 4 次启动中有 **3 次回收旧锁（75%）**；同时记录 **18 次 `http_request_failed`**（含审批并发过期 404 6 次、死会话 409 2 次、模型/鉴权 500/400 5 次）。
    - **Windows 工具链与沙箱路径高频踩坑**：124 个会话中工具失败 Top 项集中于受保护路径拦截（`node_modules/` 64 次）、WSL UTF-16LE 乱码错误（67 次）、Unix 命令缺失退出码 127（`rg`/`node`/`python` 共 42 次）、`edit` 陈旧文本匹配失败（39 次）及跨目录写导致 `checkpoint_failed`（9 次）。
    - **上游鉴权与模型稳定性故障**：会话共出现 **91 次 `stopReason=error`（2.46%）**、**16 次 `aborted`（0.43%）**、**23 次纯空回复（`stopReason=stop` 且无文本无工具，全部发生于 DeepSeek 系列，占 0.62%）**，错误集中在 Provider Key 脚本失败（17 次）、本地网关 `127.0.0.1:3425` `ECONNREFUSED`（12 次）、上游 502/503（26 次）。
-   - **长会话缺乏 Compaction 与非原子写入隐患**：124 个会话 **Compaction 次数为 0**（单文件膨胀至 4.05 MB / 1,744 行），且存在 1 处崩溃导致的 **12,214 字节 `\x00` 损坏行**。
+   - **历史会话样本 Compaction 零记录与非原子写入隐患**：2026-12-14 采样窗口内 124 个会话 **Compaction 次数为 0**（最大单文件体积达 4.05 MB / 1,744 行；是否触发 Compaction 取决于单轮真实上下文 Token 占用与触发阈值，不能单凭磁盘行/体积推论失效），另存在 1 处崩溃导致的 **12,214 字节 `\x00` 损坏行**。
 
-2. **Trace / 可观测性体系自身十大结构性短板**：
+2. **Trace / 可观测性体系自身十大结构性短板（2026-12-14 基线）**：
    - `Desktop -> Hub -> Pi CLI -> Swarm Worker -> Subagent` 链路多处断链（`Desktop`/`Hub` 未生成传播 `traceId`，`swarm-manager.mjs` 与 `swarm.ts` 误读不存在的 `EQUAXIS_SPAN_ID`）；
    - JSONL 轮转与清理策略碎片化（`events.jsonl` 单项上限 5 MB×5=25 MB 且无 TTL，`l1-decisions.jsonl` / `hooks-log.jsonl` / `subagents/events.jsonl` / `board.jsonl` / `checkpoints` / `sessions` 均无轮转与 GC）；
-   - `equaxis-reliability-state` 每轮全量快照写入，占全量会话 **26.87% 行数**（近期会话 **28.16% 行数**）；
+   - `equaxis-reliability-state` 每轮全量快照写入，占全量会话 **26.87% 行数 / 4.42% 字节**（近期会话 **28.16% 行数 / 6.16% 字节**）；
    - `persistMinLevel="info"` 截断造成 `provider_request`/`tool_exec_start` 等 `debug` 事件丢失，留下大量“无头配对半事件”；
    - 错误分类与上下文吞吐丢失（`checkpoint_failed` 吞掉异常详情，`turn_end` 未记 `stopReason`/`errorClass`，`l1-decisions.jsonl` 缺少 `decision` 与 `traceId`）；
    - `projects/remove`、`config.json`、`models.json`、`auth.json` 变更完全缺乏审计日志；
@@ -146,8 +147,8 @@
    - **量化证据**：`~/.equaxis/projects/` 中 3,266/3,269 为测试目录；`hub.log` 含 4 次 E2E 测试记录；`equaxis-agent-6588837a3335` 含 247 个零轮次测试空会话；`agent/sessions/` 混入 `--C--Users-<USER>-AppData-Local-Temp-equaxis-rt-settings-*` 目录。
    - **源码定位**：`tests/helpers/isolated-home.mjs:7-13` 缺少 `EQUAXIS_HOME` 与 `EQUAXIS_E2E_HOME`；`packages/observability/paths.mjs:121-124` 仅读取 `env?.EQUAXIS_HOME` 后直接回退 `os.homedir()`，完全忽略 `env.HOME` / `env.USERPROFILE`；197 个测试文件及 `scripts/eval-suites/schedule-approval.mjs` 未全面隔离。
 
-2. **P0 — Hub Daemon 异常崩退率高达 47%–75% 及控制面状态竞态**
-   - **量化证据**：`hub.log` 36 次启动仅 12 次正常 `daemon_stopped`，**17 次（47.2%）**被迫 `stale_lock_reclaimed`；`pa-hub/hub.log` 4 次启动 **3 次（75%）**回收死锁。HTTP 请求失败 18 次，含 6 次 `POST /approvals/resolve` 404（待批已超时或失效）及 4 次 `ESESSIONDEAD`/`EMODELFAILED`（子进程已死但客户端仍发请求）。
+2. **P0 — Hub Daemon 旧锁回收频次偏高（47.2%–75%）及控制面状态竞态**
+   - **量化证据**：`hub.log` 36 次启动仅 12 次记录正常 `daemon_stopped`，**17 次（47.2%）** 触发 `stale_lock_reclaimed`；`pa-hub/hub.log` 4 次启动 **3 次（75%）** 回收旧锁（该数字合计数同时包含异常退出遗留、热重启/多端切换接管及历史锁残留，不可直接等价为进程崩溃率）。HTTP 请求失败 18 次，含 6 次 `POST /approvals/resolve` 404（待批已超时或失效）及 4 次 `ESESSIONDEAD`/`EMODELFAILED`（子进程已死但客户端仍发请求）。
    - **源码定位**：`src/hub-daemon/daemon-lifecycle.mjs` 与 Desktop 退出/热更新链未能优雅关闭 detached daemon；`src/hub-daemon/managed-sessions.mjs:115-121` 在早期曾将无 API Key 错返回 HTTP 500（12-08 记录），后已收敛为 `EAUTHREQUIRED` 400。
 
 3. **P0 — Windows 工具链与沙箱边界高频撞墙（占会话工具失败 75%+）**
@@ -158,9 +159,9 @@
    - **量化证据**：91 次会话 `error` 中，外部 Key 解析脚本失败 17 次、本地代理 `127.0.0.1:3425` 拒连 12 次、502/503 上游失败 26 次；另有 **23 次 `stopReason=stop` 且完全无文本、无 thinking、无 toolCall 的静默空停**，100% 集中在 `openai-inprior/deepseek-v4-*`。
    - **源码定位**：Pi 流式响应处理对 `stopReason="stop"` 但 `content=[]` 的空包未触发自动重试或异常标注，直接按成功结束透传给用户。
 
-5. **P1 — 长会话零 Compaction 膨胀与崩溃写损风险**
-   - **量化证据**：124 个真实会话（含多个 >1,000 行、最大 4.05 MB 的会话）**`compaction` 记录数为 0**；`2026-08-21` 会话文件第 248 行残留 **12,214 字节 `\x00` 填充损坏行**。
-   - **源码定位**：超长会话未自动触发压缩，且会话文件增量追加未做原子行写入/启动自愈截断校验。
+5. **P1 — 历史样本 Compaction 零记录与崩溃写损风险**
+   - **量化证据**：124 个历史采样会话（含单文件 4.05 MB / 1,744 行记录）在采样期内 **`compaction` 记录数为 0**；`2026-08-21` 会话文件第 248 行残留 **12,214 字节 `\x00` 填充损坏行**。
+   - **口径说明**：会话文件总体积/行数与真实上下文 Token 占用并非严格线性等价（高比例来自工具结果 JSON 与状态条目），因此是否触发 Compaction 仍需结合上下文窗口占比与设定阈值核验；另外会话文件增量追加需完善异常截断与自愈校验。
 
 6. **P1 — 扩展埋点竞态、状态不同步与前缀缓存抖动**
    - **量化证据**：`my-text-equaxis` 与 `equaxis-agent` 中每次用户中止均在 5–12 ms 内连续写入 2 条 `abort_requested`（`abort_signal` + `agent_settled`）；`swarms/default/roster.json` 中 `coordinator` `costUsd=0` 且 `state` 滞留 `working`；`prefix_stability` 在 `toolCount` 变化（19→24→18）时稳定度从 `1.0` 断崖跌至 `0.0009–0.0011`。
@@ -177,7 +178,7 @@
 | :---: | :--- | :--- | :--- |
 | **1** | **全链路分布式追踪多处断链** | Desktop 发起会话/Prompt、Hub 转发 RPC 时均未生成/透传 `EQUAXIS_TRACE_ID`；`swarm.ts` 与 `swarm-manager.mjs` 误读不存在的 `EQUAXIS_SPAN_ID`（协议规范为 `EQUAXIS_PARENT_SPAN_ID`）；`board.jsonl`、`l1-decisions.jsonl`、`hub.log` 零 `traceId`。实测 `events.jsonl` 仅 **33.3%**（`my-text-equaxis`）与 **6.9%**（`equaxis-agent`）含 `parentSpanId`。 | `packages/protocol/telemetry.mjs:19-23`、`src/swarm/swarm-manager.mjs:196-199`、`.pi/extensions/swarm.ts:249`、`src/hub-daemon/managed-sessions.mjs` |
 | **2** | **日志轮转与生命周期清理体系割裂** | 仅 `events.jsonl`（5 MB×5=25 MB）与 `hub.log`（1 MB×3=3 MB）有字节轮转且**均无按天/TTL 清理**；`l1-decisions.jsonl`（已达 128 KB）、`hooks-log.jsonl`、`subagents/events.jsonl`、`board.jsonl`、`runtime/checkpoints/`、`runtime/tool-outputs/`、`agent/sessions/`、`launcher.log` **全部无大小上限与自动 GC**。 | `packages/observability/store.mjs:39-40`、`src/approval-queue.mjs:191-205`、`src/subagent-state-store.mjs:71-77`、`src/swarm/board-store.mjs` |
-| **3** | **`equaxis-reliability-state` 每轮全量膨胀会话日志** | 每个 `turn_end` 无条件全量 `appendEntry` 写入 `mode/mission/costWarnedThresholds` 等完整状态，占全量 124 个会话 **26.87% 行数（3,481/12,954 行，1.42 MB）**，近期会话达 **28.16% 行数 / 6.16% 字节**（单文件多达 524 条）。 | `.pi/extensions/reliability-harness.ts:47,307`、`src/harness/session-state.mjs:170-189` |
+| **3** | **`equaxis-reliability-state` 每轮全量膨胀会话日志** | 每个 `turn_end` 无条件全量 `appendEntry` 写入 `mode/mission/costWarnedThresholds` 等完整状态，占全量 124 个会话 **26.87% 行数（3,481/12,954 行），字节占比 4.42%（1.42 MB / 32.04 MB）**，近期会话达 **28.16% 行数 / 6.16% 字节**（单文件多达 524 条）。 | `.pi/extensions/reliability-harness.ts:47,307`、`src/harness/session-state.mjs:170-189` |
 | **4** | **`persistMinLevel="info"` 截断造成半边事件与启动噪声** | 2026-12-08 起 `info` 过滤掉 `debug` 级 `provider_request`、`tool_exec_start`、`tool_exec_end(ok)`，却保留 `info` 级 `provider_response` 和 `error` 级 `tool_exec_end`，造成请求/响应断配对；同时 8 个扩展每次 `session_start` 各写一条 `info` 状态，致 `equaxis-agent` 产生 1,493 条无效启动噪声（51.3%）。 | `src/extension-runtime-services.mjs:17,46-62`、`.pi/extensions/harness-panel.ts:345,393,408`、`.pi/extensions/{memory,task-todos,code-graph,ast-tools,goal-state,doc-wiki,protocol-tools,refine}.ts` |
 | **5** | **错误归因缺失与异常吞噬** | `snapshotToolCheckpoint` `catch` 吞掉错误栈与目标路径，致 9 次 `checkpoint_failed` 仅有 `{ toolName }`；`turn_end` 未透传 `stopReason`/`errorClass`/`httpStatus`；`provider_response` 仅记 `httpStatus`，导致会话 JSONL 中 17 次 Key 错、12 次 `ECONNREFUSED`、26 次 502/503 在 `events.jsonl` 中**完全不可见**；`l1-decisions.jsonl` 缺少 `decision` 结论枚举与 `sessionId`。 | `src/harness/session-state.mjs:297-299`、`.pi/extensions/reliability-harness.ts:306`、`.pi/extensions/harness-panel.ts:368-377`、`src/approval-queue.mjs:195-202` |
 | **6** | **配置、模型与项目列表变更审计完全盲区** | `projects/remove`（`removeProjectsFromRegistry`）、`projects/add`、`config.json`、`models.json`、`auth.json`、`desktop-settings.json` 变更均无任何结构化审计事件，唯一可追溯历史反而是修复脚本留下的 `config.json.before-repair-20261213.bak`。 | `desktop/src/main/desktop-runtime/project-session-handlers.ts:140-161`、`desktop/src/main/projects-service.ts`、`desktop/src/main/model-config-service.ts` |
@@ -203,7 +204,7 @@
 
 | 编号 | 整改项 | 目标改动文件 | 具体策略设计 | 预期收益 |
 | :--- | :--- | :--- | :--- | :--- |
-| **P1-1** | **治理 `equaxis-reliability-state` 每轮全量写放大** | `.pi/extensions/reliability-harness.ts`<br>`src/harness/session-state.mjs` | 改为 **Dirty-Diff / 节流快照** 策略：仅当核心持久化字段（`mode`/`mission.objective`/`mission.status`/`costBrakeTriggered`/`costWarnedThresholds`）发生实质变化，或每 N 轮（如每 5 轮）及 `agent_end`/`session_shutdown` 时才调用 `saveState()`，避免无意义每轮追加 450–877 B 全量 JSON。 | 预期减少会话 `.jsonl` 行数 **20%–26%**，大幅降低磁盘写入与会话加载解析耗时。 |
+| **P1-1** | **治理 `equaxis-reliability-state` 每轮全量写放大** | `.pi/extensions/reliability-harness.ts`<br>`src/harness/session-state.mjs` | 改为 **Dirty-Diff / 节流快照 + 终态复核** 策略：构造后 `reset(state)` 建立首轮基线，默认仅当核心字段变化或每 N 轮（如每 5 轮）写盘，`flushIfDirty()` 在 `agent_end`/`agent_settled`/`session_shutdown` 重新比对完整序列化 JSON 保证 `completed`/`aborted`/成本制动终态必落盘。 | 预期减少会话 `.jsonl` 行数 **20%–26%**（对应磁盘字节收益约 **3%–6%**，并消除终态漂移）。 |
 | **P1-2** | **消除 `persistMinLevel` 断头事件与启动状态噪声** | `src/extension-runtime-services.mjs`<br>`.pi/extensions/harness-panel.ts`<br>`.pi/extensions/{memory,task-todos,code-graph,ast-tools,goal-state,doc-wiki,protocol-tools,refine}.ts`<br>`.pi/extensions/subagent-engine.ts` | 1. 扩展启动横幅事件（`memory_status`、`task_store_loaded`、`code_graph_status` 等）统一降级为 `level: "debug"`（仅在异常或状态异常时发 `warn`/`error`）；<br>2. `provider_request`/`tool_exec_start` 与 `provider_response`/`tool_exec_end` 对齐采样级别或由 `reliability` 统一记录带 `durationMs`/`httpStatus`/`errorClass` 的单条完整终态事件；<br>3. 修复 `subagent-engine.ts:267` 双重 `subagent_subagent_*` 前缀。 | 降低无效启动日志 >50%，消除配对事件断链与事件名冗余。 |
 | **P1-3** | **统一全系统 JSONL 轮转与 TTL 自动清理（GC）** | `packages/observability/store.mjs`<br>`src/approval-queue.mjs`<br>`src/hooks-engine.mjs`<br>`src/subagent-state-store.mjs`<br>`src/swarm/board-store.mjs`<br>`src/hub-daemon/state-storage.mjs` | 1. 将 `l1-decisions.jsonl`、`hooks-log.jsonl`、`subagents/events.jsonl` 统一迁入带上限的 `createRotatingJsonlStore`（如默认 2 MB×3）；<br>2. 为 `events.jsonl` 归档与 `runtime/checkpoints/`、`runtime/tool-outputs/` 增加启动期惰性 TTL 清理（如默认保留 14 天 / 上限 50 MB）；<br>3. 增加 `launcher.log` 1 MB 上限截断轮转与结构化行格式，并在 Desktop `StorageTab` 提供“一键清理孤立/过期测试项目目录”按钮。 | 杜绝长期运行后 `l1-decisions.jsonl`、`checkpoints/`、`tool-outputs/` 无限增长。 |
 | **P1-4** | **补齐核心配置与项目注册表变更审计** | `desktop/src/main/desktop-runtime/project-session-handlers.ts`<br>`desktop/src/main/desktop-runtime/settings-ops.ts`<br>`desktop/src/main/model-config-service.ts` | 写入统一安全审计流 `~/.equaxis/audit/config-audit.jsonl`（受 `createRotatingJsonlStore` 保护且强制脱敏），记录 `projects/add`、`projects/remove`、`config.json`、`models.json`、`auth.json`（仅记录 provider 变更类型，绝不记明文密钥）与 `desktop-settings.json` 关键变更的 `timestamp`、`actor`、`action`、`diffKeys`。 | 解决 `config.json` 被改写或项目被移除后“无案可查”的盲区。 |
@@ -240,3 +241,19 @@
    - `tests/complex-code-intel-wave2.test.mjs`、`tests/compaction-memory-wave3.test.mjs`、`tests/long-task-orchestration-wave4.test.mjs`、`tests/swarm-subagent-wave5.test.mjs`、`tests/automation-tools.test.mjs`、`tests/companion.test.mjs`、`tests/companion-m18-pwa-diff.test.mjs`
    - `desktop/tests/approval-schedule-e2e.test.mjs`、`desktop/tests/checkpoint-plan-ui.test.mjs`、`desktop/tests/pa-fleet-manager.test.mjs`、`desktop/tests/agent-bridge.test.mjs`，以及向真实 `~/.equaxis/hub/hub.log` 写入 `equaxis-e2e-bridge-*` 的桌面端桥接 E2E 测试（核查 `EQUAXIS_HUB_STATE_DIR` 透传）。
 4. **存量清理建议**：待上述隔离修补就绪并验证测试零泄漏后，在用户确认下可安全归档/清理 `~/.equaxis/projects/` 中除 `my-text-equaxis-7218e04ef6ce`、`equaxis-agent-6588837a3335`、`<USER>-f31f91cbe5b4` 外的 **3,266 个历史测试目录**，立即释放 **11.51 MB / 9,561 个碎文件**。
+
+---
+
+## 七、当前整改状态与验证追踪表（截至 2026-12-15）
+
+下表对照第一至六章的 2026-12-14 历史审计基线，记录截至 **2026-12-15** 已落实的代码/测试/文档整改进度与尚未彻底完结的尾巴，严禁将历史基线误当作未修复现状或将未完成项写成“全部完结”：
+
+| 审计条目 | 当前状态 | 核心修改落点与实证行为 | 对应回归与核查边界 |
+| :--- | :--- | :--- | :--- |
+| **P0-1 测试隔离与零污染** | **已落地（核心链路零新增）** | `packages/observability/paths.mjs` 已统一复用 `#protocol/equaxis-paths` 的 `resolveEquaxisHomeDir`；`tests/helpers/isolated-home.mjs` 已补齐 `EQUAXIS_HOME` / `EQUAXIS_E2E_HOME` 并清理 `EQUAXIS_AGENT_DIR`；Wave 2 主要漏隔离测试与评估脚本已接入，宿主机 `~/.equaxis/projects/` 维持仅 3 个真实目录。 | `tests/equaxis-paths-and-migration.test.mjs`、`tests/observability-kernel.test.mjs`；全套 `npm test` + `npm --prefix desktop test` 跑完后核对宿主机目录增量严格为 0。 |
+| **P0-2 `DiagnosticsBundle` 日志盲区与脱敏** | **已落地** | `desktop/src/main/diagnostics-bundle.ts` 已改为从 `hub/hub.log`、`pa-hub/hub.log`、`launcher/launcher.log` 与项目 `telemetry/events.jsonl` 有界尾读并双重正则脱敏；`packages/observability/otlp.mjs` 全出口均经 `enforceOtlpRedactionMode()` 兜底强制按 `"full"` 脱敏。 | `desktop/tests/diagnostics-bundle.test.mjs`、`tests/observability-kernel.test.mjs`（含 OTLP `redactionMode="disabled"` 拦截验证）。 |
+| **P0-3 全链路逐轮 `traceContext` 传播** | **已落地（含常驻与预热池）** | `packages/observability/{span,bus}.mjs` 支持 `setTraceContext` 动态更新回落上下文；`src/harness/session-state.mjs` 复用白名单 `/equaxis-trace context <traceId> [parentSpanId]` 静默热同步；`src/hub-daemon/{rpc-helpers,pi-rpc-backend,managed-sessions}.mjs` 实现冷启动注入、常驻进程连续多轮热同步以及 `warmPool.claim` 认领后即时更新。 | `tests/hub-lifecycle-wave3.test.mjs`（覆盖双轮热同步 + 预热认领）、`tests/observability-kernel.test.mjs`。 |
+| **P0-4 `abort_requested` 去重与 `checkpoint_failed` 错误上下文** | **已落地** | `.pi/extensions/reliability-harness.ts` 将 `resetRun()` 推迟到 `agent_settled` 收尾后，消除双写 `abort_requested`；`src/harness/session-state.mjs` 在 `snapshotToolCheckpoint` `catch` 记录脱敏错误与相对路径。 | `tests/trace-observability-eval-regression.test.mjs`。 |
+| **P1-1 Harness 状态节流与终态持久化** | **已落地（含终态收敛修正）** | `src/harness/session-state.mjs` 对 `mission`/`costWarnedThresholds` 浅拷贝防活引用共享；`createStatePersistController` 构造后 `reset(state)` 建立首轮基线，`flushIfDirty()` 比对完整持久化 JSON 保证 `completed`/`aborted`/制动终态 100% 落盘。 | `tests/trace-observability-eval-regression.test.mjs`（使用 `JSON.parse(JSON.stringify(...))` 序列化快照断言终态）。 |
+| **P1-2/P2 观测面板、不可变锚点与回归安全隔离** | **已落地（P2 模块职责继续观察）** | 主进程观测已按职责拆分至 `desktop/src/main/observability/*.ts`；`trace-aggregation.ts` 为每轮生成不可变 `${traceId}@${anchor}` 锚点取代易漂移 `#N` 下标；`saveTraceRegressionCase` 对索引强制脱敏并固化真实 `projectCwd`；前端 `TraceRegressionPanel` 打开重跑/保存弹窗时锁定来源项目；`transcript.ts` 兼容 `workspace` 与 `project-global` 布局。 | `desktop/tests/observability-center.test.mjs`、`npm --prefix desktop run typecheck`；**待后续 P2**：继续细拆 `TraceRegressionPanel.tsx`（40+ `useState`）与 `traces-and-otlp.ts` 多职责耦合并完善 CLI/Hub/Desktop `errorClass` 全口径统一。 |
+| **Windows 终端、多窗格工作台与 PA 连接世代** | **已落地** | `TerminalTabItem.outputCursor` 单调增量游标 + `MAX_TERMINAL_RECENT_OUTPUT = 12_000` + `filterConptyReplayFrame` 混合报错帧保留；`split-layout.ts` / `CodeWorkspace.tsx` 增加最小可用尺寸保护与 `workspace-stacked-tabs` 标签收拢；`PaFleetManager`（含 `pa-fleet/socket-connect.ts`）对异步建连、重连与 WebSocket 事件注入 `epoch` + `isCurrentSocket` 守卫。 | `desktop/tests/terminal-win-helpers.test.mjs`、`desktop/tests/split-layout.test.mjs`、`desktop/tests/pa-fleet-manager.test.mjs`；**待签收**：线上 Relay 与 Android 真机蜂窝网切换压测。 |

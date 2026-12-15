@@ -9,6 +9,139 @@ import { migrateLegacyPiAgentDirIfNeeded, resolveEquaxisAgentDir } from "#protoc
 import { decodeWorkspaceEvent } from "#protocol/workspace-events";
 import { REPO_ROOT, createHubError, sanitizeDiagnosticSummary } from "./security-utils.mjs";
 
+export function tryParseRpcJsonLine(line) {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return null;
+  }
+}
+
+export function destroyStreamSafe(stream) {
+  try {
+    stream?.destroy?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function formatTraceSyncKey(traceContext) {
+  const traceId = typeof traceContext?.traceId === "string" ? traceContext.traceId.trim().toLowerCase() : "";
+  if (!traceId) return "";
+  const parentSpanId =
+    typeof (traceContext?.parentSpanId ?? traceContext?.spanId) === "string"
+      ? String(traceContext.parentSpanId ?? traceContext.spanId).trim().toLowerCase()
+      : "";
+  return parentSpanId ? `${traceId}:${parentSpanId}` : traceId;
+}
+
+/**
+ * 通过 Pi RPC 的 `get_commands` + `/equaxis-trace context <traceId> [parentSpanId]`
+ * 将本轮追踪上下文热同步到常驻或预热的子进程中（仅支持该命令且上下文变化时下发）。
+ */
+export async function syncTraceContextViaRpc({
+  sendRpc,
+  traceContext,
+  supportsTraceCommand = null,
+  syncedTraceKey = ""
+}) {
+  const traceId = typeof traceContext?.traceId === "string" ? traceContext.traceId.trim().toLowerCase() : "";
+  const parentSpanId =
+    typeof (traceContext?.parentSpanId ?? traceContext?.spanId) === "string"
+      ? String(traceContext.parentSpanId ?? traceContext.spanId).trim().toLowerCase()
+      : "";
+  const nextKey = formatTraceSyncKey({ traceId, parentSpanId });
+  if (!nextKey || nextKey === syncedTraceKey) {
+    return { synced: nextKey === syncedTraceKey && Boolean(nextKey), supportsTraceCommand, traceKey: syncedTraceKey };
+  }
+
+  let supported = supportsTraceCommand;
+  if (supported === null) {
+    const cmdsResp = await sendRpc({ type: "get_commands" }, 3000).catch(() => null);
+    const rawCommands = Array.isArray(cmdsResp?.data?.commands)
+      ? cmdsResp.data.commands
+      : Array.isArray(cmdsResp?.data)
+        ? cmdsResp.data
+        : [];
+    supported = rawCommands.some((c) => String(c?.name ?? "").replace(/^\//, "") === "equaxis-trace");
+  }
+  if (!supported) {
+    return { synced: false, supportsTraceCommand: false, traceKey: syncedTraceKey };
+  }
+
+  const cmd = parentSpanId
+    ? `/equaxis-trace context ${traceId} ${parentSpanId}`
+    : `/equaxis-trace context ${traceId}`;
+  const resp = await sendRpc({ type: "prompt", message: cmd }, 5000).catch(() => null);
+  const ok = Boolean(resp?.success);
+  return {
+    synced: ok,
+    supportsTraceCommand: true,
+    traceKey: ok ? nextKey : syncedTraceKey
+  };
+}
+
+/**
+ * 处理 Pi RPC `setStatus("equaxis.event", ...)` 推送的结构化审批与工作区状态事件。
+ */
+export function applyEquaxisStatusEvent({
+  statusKey,
+  statusText,
+  stagedStructuredApprovals,
+  pendingApprovalDialogs,
+  sessionApprovalRules,
+  sessionId,
+  syncWatchdogHold,
+  emit
+}) {
+  const parsed = parseEquaxisStatusPayload(statusKey, statusText);
+  if (parsed.kind === "clear_approvals") {
+    stagedStructuredApprovals.length = 0;
+  } else if (parsed.kind === "approval_resolved") {
+    const resolved = parsed.resolved;
+    for (let i = stagedStructuredApprovals.length - 1; i >= 0; i -= 1) {
+      if (stagedStructuredApprovals[i].approvalId === resolved.approvalId) {
+        stagedStructuredApprovals.splice(i, 1);
+      }
+    }
+    const dialog = pendingApprovalDialogs.has(resolved.approvalId)
+      ? pendingApprovalDialogs.get(resolved.approvalId)
+      : null;
+    if (dialog) {
+      if (dialog.timer) clearTimeout(dialog.timer);
+      pendingApprovalDialogs.delete(resolved.approvalId);
+      syncWatchdogHold();
+      if (resolved.outcome === "approved" && resolved.rememberForSession && dialog.signature) {
+        recordSessionApprovalRule(sessionApprovalRules, dialog.toolName, dialog.signature, sessionId);
+      }
+      const decision =
+        resolved.outcome === "approved"
+          ? resolved.rememberForSession
+            ? "approve_session"
+            : "approve"
+          : "deny";
+      emit({
+        sessionId,
+        type: "approval_resolved",
+        id: dialog.approvalId ?? resolved.approvalId,
+        decision,
+        outcome: resolved.outcome,
+        reason: resolved.reason
+      });
+    }
+  } else if (parsed.kind === "approval") {
+    stagedStructuredApprovals.push(parsed.structured);
+    if (stagedStructuredApprovals.length > 32) stagedStructuredApprovals.shift();
+  } else if (parsed.kind === "todo_updated") {
+    emit({ sessionId, type: "todo_updated", graph: parsed.graph });
+  } else if (parsed.kind === "swarm_updated") {
+    emit({ sessionId, type: "swarm_updated", overview: parsed.overview });
+  } else if (parsed.kind === "swarm_board_message") {
+    emit({ sessionId, type: "swarm_board_message", swarmId: parsed.swarmId, message: parsed.message });
+  }
+}
+
 export function summarizeToolArgs(args) {
   if (!args || typeof args !== "object") return "";
   if (typeof args.path === "string") return args.path;

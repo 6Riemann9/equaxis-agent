@@ -1,8 +1,7 @@
 import React from "react";
 import { Activity, AlertCircle, Eye, Loader2, Lock, Play, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
-import type { EvalBenchSnapshotResult, TraceRegressionCase, TraceRegressionSnapshot, TraceRunSummary } from "@shared/protocol";
+import type { EvalBenchSnapshotResult, TraceRegressionCase, TraceRegressionSnapshot } from "@shared/protocol";
 import {
-  traceKeyOf,
   statusTone,
   formatDuration,
   formatCost,
@@ -13,15 +12,13 @@ import {
 
 export interface TraceSavedCasesAndBenchSectionProps {
   regressions: TraceRegressionCase[];
-  traces: TraceRunSummary[];
   expandedSnapshots: Record<string, boolean>;
   snapshotDataByCaseId: Record<string, TraceRegressionSnapshot | null | undefined>;
   snapshotLoadingByCaseId: Record<string, boolean>;
   snapshotErrorByCaseId: Record<string, string | null>;
   onToggleCaseSnapshot: (item: TraceRegressionCase) => void;
   onDeleteCase: (id: string, projectCwd?: string) => void;
-  onOpenReplayFor: (trace: TraceRunSummary, customPrompt?: string) => void;
-  onReplayCasePrompt: (prompt: string) => void;
+  onReplaySavedCase: (item: TraceRegressionCase) => void;
   benchSnapshot: EvalBenchSnapshotResult | null;
   benchLoading: boolean;
   benchError: string | null;
@@ -32,15 +29,13 @@ export interface TraceSavedCasesAndBenchSectionProps {
 
 export const TraceSavedCasesAndBenchSection: React.FC<TraceSavedCasesAndBenchSectionProps> = ({
   regressions,
-  traces,
   expandedSnapshots,
   snapshotDataByCaseId,
   snapshotLoadingByCaseId,
   snapshotErrorByCaseId,
   onToggleCaseSnapshot,
   onDeleteCase,
-  onOpenReplayFor,
-  onReplayCasePrompt,
+  onReplaySavedCase,
   benchSnapshot,
   benchLoading,
   benchError,
@@ -252,16 +247,7 @@ export const TraceSavedCasesAndBenchSection: React.FC<TraceSavedCasesAndBenchSec
                     )}
                     <button
                       type="button"
-                      onClick={() => {
-                        const matched = traces.find(
-                          (tr) => traceKeyOf(tr) === item.sourceTraceId || tr.traceId === item.sourceTraceId
-                        );
-                        if (matched) {
-                          onOpenReplayFor(matched, item.prompt);
-                        } else {
-                          onReplayCasePrompt(item.prompt);
-                        }
-                      }}
+                      onClick={() => onReplaySavedCase(item)}
                       className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-ink)]"
                     >
                       <Play className="h-3 w-3" />

@@ -33,6 +33,8 @@ import {
   type WorkspaceSlice
 } from "./types";
 
+const MAX_TERMINAL_RECENT_OUTPUT = 12_000;
+
 function stripAnsi(input: string): string {
   return input
     .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
@@ -818,6 +820,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       cwd,
       status: "connecting",
       recentOutput: "",
+      outputCursor: 0,
       restartEpoch: 0
     };
     set((state) => {
@@ -929,9 +932,14 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     set((state) => ({
       terminalTabs: state.terminalTabs.map((t) => {
         if (t.ptyId !== ptyId) return t;
+        const prevCursor = t.outputCursor ?? t.recentOutput.length;
+        const nextCursor = prevCursor + clean.length;
         const combined = `${t.recentOutput}${clean}`;
-        const sliced = combined.length > 4500 ? combined.slice(combined.length - 4500) : combined;
-        return { ...t, recentOutput: sliced };
+        const sliced =
+          combined.length > MAX_TERMINAL_RECENT_OUTPUT
+            ? combined.slice(combined.length - MAX_TERMINAL_RECENT_OUTPUT)
+            : combined;
+        return { ...t, recentOutput: sliced, outputCursor: nextCursor };
       })
     }));
   },

@@ -8,7 +8,7 @@ import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { computeMetricsSnapshot, openProjectTelemetryReadOnly, redactWithStats } from "#observability";
 import { listL1Decisions } from "../src/approval-queue.mjs";
 import { createExtensionRuntimeServices, getWorkspaceTelemetryHub, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
-import { initialHarnessState } from "../src/harness/session-state.mjs";
+import { initialHarnessState, restoreHarnessState } from "../src/harness/session-state.mjs";
 import { requestToolApproval, resolveTurnOutcome } from "../src/harness/approval-flow.mjs";
 import { createPrefixTracker } from "../src/prefix-stability.mjs";
 import { RISK } from "../src/policy.mjs";
@@ -399,7 +399,7 @@ test("P0-4 & P1-1/P1-2: single abort_requested on end+settled, checkpoint_failed
       handlers.get(ev).push(fn);
     },
     appendEntry(type, data) {
-      appendedEntries.push({ type, data });
+      appendedEntries.push({ type, data: JSON.parse(JSON.stringify(data)) });
     },
     events: { emit() {}, on() { return () => {}; } }
   };
@@ -487,4 +487,78 @@ test("P0-4 & P1-1/P1-2: single abort_requested on end+settled, checkpoint_failed
     await h({ reason: "quit" });
   }
   void homeDir;
+});
+
+test("P0-2: Harness 终态（completed 与 aborted）在 turn_end 节流保存后经真实 JSON 序列化重载不回退为 active", async (t) => {
+  const { workspace } = setupIsolatedWorkspace(t, "equaxis-harness-p0-2-");
+  const { default: harnessExt } = await import("../.pi/extensions/reliability-harness.ts");
+
+  function setupHarnessSession(sessionId) {
+    const handlers = new Map();
+    const persistedLog = [];
+    const abortCtrl = new AbortController();
+    const mockPi = {
+      registerTool() {},
+      registerCommand() {},
+      registerFlag() {},
+      getFlag() { return undefined; },
+      on(ev, fn) {
+        if (!handlers.has(ev)) handlers.set(ev, []);
+        handlers.get(ev).push(fn);
+      },
+      appendEntry(type, data) {
+        persistedLog.push({ type: "custom", customType: type, data: JSON.parse(JSON.stringify(data)) });
+      },
+      events: { emit() {}, on() { return () => {}; } }
+    };
+    harnessExt(mockPi);
+    const ctx = {
+      cwd: workspace,
+      hasUI: false,
+      get signal() { return abortCtrl.signal; },
+      model: { provider: "openai", id: "gpt-test" },
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getBranch: () => persistedLog,
+        getEntries: () => persistedLog
+      },
+      ui: { notify() {}, setStatus() {} }
+    };
+    const emit = async (ev, payload = {}) => {
+      for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
+    };
+    return { emit, persistedLog, ctx };
+  }
+
+  // 场景 A：空会话启动后无变动直接退出，不产生冗余状态条目
+  const idleCase = setupHarnessSession("sess-p0-2-idle");
+  await idleCase.emit("session_start", { reason: "startup" });
+  assert.equal(idleCase.persistedLog.length, 0);
+  await idleCase.emit("session_shutdown", { reason: "quit" });
+  assert.equal(idleCase.persistedLog.length, 0, "空会话退出不得产生冗余持久化");
+
+  // 场景 B：turn_end 已节流写盘后，agent_end 修改 mission.status='completed' 必须触发终态写盘
+  const completedCase = setupHarnessSession("sess-p0-2-done");
+  await completedCase.emit("session_start", { reason: "startup" });
+  await completedCase.emit("before_agent_start", { prompt: "完成回归校验", systemPrompt: "" });
+  await completedCase.emit("agent_start", {});
+  await completedCase.emit("turn_start", { turnIndex: 1 });
+  await completedCase.emit("turn_end", { turnIndex: 1, message: { stopReason: "stop" } });
+  await completedCase.emit("agent_end", { messages: [{ stopReason: "stop" }] });
+  const restoredCompleted = restoreHarnessState(completedCase.ctx, "enforce");
+  assert.equal(restoredCompleted.mission.status, "completed", "正常结束后经 JSON 序列化恢复应保持 completed");
+  await completedCase.emit("session_shutdown", { reason: "quit" });
+
+  // 场景 C：agent_end 先置 completed，随后 agent_settled(aborted=true) 置 aborted 必须再次刷盘覆盖终态
+  const abortedCase = setupHarnessSession("sess-p0-2-abort");
+  await abortedCase.emit("session_start", { reason: "startup" });
+  await abortedCase.emit("before_agent_start", { prompt: "执行长任务", systemPrompt: "" });
+  await abortedCase.emit("agent_start", {});
+  await abortedCase.emit("turn_start", { turnIndex: 1 });
+  await abortedCase.emit("turn_end", { turnIndex: 1, message: { stopReason: "stop" } });
+  await abortedCase.emit("agent_end", { messages: [{ stopReason: "stop" }] });
+  await abortedCase.emit("agent_settled", { aborted: true });
+  const restoredAborted = restoreHarnessState(abortedCase.ctx, "enforce");
+  assert.equal(restoredAborted.mission.status, "aborted", "收尾中止后经 JSON 序列化恢复应保持 aborted");
+  await abortedCase.emit("session_shutdown", { reason: "quit" });
 });

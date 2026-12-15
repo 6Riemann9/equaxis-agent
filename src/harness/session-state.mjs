@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { redactSensitiveValue } from "#observability";
+import { isValidSpanId, isValidTraceId, redactSensitiveValue } from "#observability";
+import { TRACE_ENV_KEYS } from "#protocol/telemetry";
 import {
   checkpointIdFor,
   confirmCheckpointMutation,
@@ -179,13 +180,14 @@ export function persistedHarnessState(state) {
     approvedCalls: state.approvedCalls,
     failedCalls: state.failedCalls,
     lastRisk: state.lastRisk,
-    mission: state.mission,
+    mission: state.mission ? { ...state.mission } : { objective: "", startedAt: "", turns: 0, lastOutcome: "none", status: "idle" },
     costBrakeTriggered: state.costBrakeTriggered,
     costBaselineUsd: Number(state.costBaselineUsd ?? 0) || 0,
     ...(typeof state.costLimitOverrideUsd === "number" && state.costLimitOverrideUsd > 0
       ? { costLimitOverrideUsd: state.costLimitOverrideUsd }
       : {}),
-    costWarnedThresholds: state.costWarnedThresholds, costBrakeNoticeSent: state.costBrakeNoticeSent,
+    costWarnedThresholds: Array.isArray(state.costWarnedThresholds) ? [...state.costWarnedThresholds] : [],
+    costBrakeNoticeSent: state.costBrakeNoticeSent,
     costWarned: state.costWarned
   };
 }
@@ -361,7 +363,15 @@ export function createStatePersistController(opts = {}) {
       dirty = true;
       return false;
     }
-    append?.(snap);
+    try {
+      append?.(snap);
+    } catch (err) {
+      // 无 session 的离机加载/测试未绑定 ExtensionRunner 时，Pi stub 会抛出未初始化错，安全跳过写入
+      if (err instanceof Error && err.message.includes("Extension runtime not initialized")) {
+        return false;
+      }
+      throw err;
+    }
     lastFullJson = fullJson;
     lastKeyJson = keyJson;
     lastSavedTurn = currentTurn;
@@ -371,7 +381,13 @@ export function createStatePersistController(opts = {}) {
 
   return {
     maybeSave,
-    flushIfDirty: (state) => (dirty ? maybeSave(state, { force: true }) : false),
+    flushIfDirty: (state) => {
+      if (dirty) return maybeSave(state, { force: true });
+      if (!lastFullJson) return false;
+      return JSON.stringify(persistedHarnessState(state)) !== lastFullJson
+        ? maybeSave(state, { force: true })
+        : false;
+    },
     reset: (restoredState) => {
       dirty = false;
       if (restoredState) {
@@ -658,8 +674,26 @@ export function registerHarnessCommands(pi, deps) {
   pi.registerCommand("equaxis-trace", {
     description: "Show the JSONL telemetry path or live observability stats (/equaxis-trace stats)",
     handler: async (args, ctx) => {
-      const mode = String(args ?? "").trim().toLowerCase();
+      const tokens = String(args ?? "").trim().split(/\s+/).filter(Boolean);
+      const mode = (tokens[0] ?? "").toLowerCase();
       const telemetry = typeof getTelemetry === "function" ? getTelemetry() : null;
+      if (mode === "context") {
+        const rawTrace = String(tokens[1] ?? "").trim().toLowerCase();
+        const rawParent = String(tokens[2] ?? "").trim().toLowerCase();
+        if (isValidTraceId(rawTrace)) {
+          const parentSpanId = isValidSpanId(rawParent) ? rawParent : undefined;
+          const sid = ctx?.sessionManager?.getSessionId?.();
+          telemetry?.setTraceContext?.({
+            traceId: rawTrace,
+            parentSpanId,
+            ...(typeof sid === "string" && sid.trim() ? { sessionId: sid.trim() } : {})
+          });
+          process.env[TRACE_ENV_KEYS.TRACE_ID] = rawTrace;
+          if (parentSpanId) process.env[TRACE_ENV_KEYS.PARENT_SPAN_ID] = parentSpanId;
+          else delete process.env[TRACE_ENV_KEYS.PARENT_SPAN_ID];
+        }
+        return;
+      }
       if ((mode === "stats" || mode === "metrics") && telemetry) {
         const m = telemetry.metrics();
         const otlp = telemetry.otlpStats();

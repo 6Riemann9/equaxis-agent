@@ -814,6 +814,14 @@ export function createManagedSessionRegistry({
           } else if (typeof claimedWarm.backend.rebindSessionId === "function") {
             await Promise.resolve(claimedWarm.backend.rebindSessionId(sessionId));
           }
+          if (reqTrace?.traceId && typeof claimedWarm.backend.setTraceContext === "function") {
+            await Promise.resolve(claimedWarm.backend.setTraceContext(reqTrace)).catch((err) => {
+              console.warn(
+                "[hub-daemon] warm session traceContext sync warning:",
+                err instanceof Error ? err.message : String(err)
+              );
+            });
+          }
           // 无论调用方是否省略 permissionMode，只要目标模式与预热槽位不一致就必须强制同步，杜绝槽位权限越级
           if (permissionMode !== claimedWarm.permissionMode) {
             if (typeof claimedWarm.backend.setMode !== "function") {

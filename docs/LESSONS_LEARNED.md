@@ -57,15 +57,17 @@
 - **【症状现象】**
   1. Windows 集成终端内按 `Ctrl+V` 时，终端里直接打印字面量 `^V` 而不是粘贴文本；修复快捷键后若浏览器原生 `paste` 事件未拦截，又出现粘贴一次输入两份相同文本的双倍粘贴；
   2. 按 `Ctrl+C` 时若无选区本应发送 `SIGINT`，若与复制快捷键混用会导致误杀运行中进程；
-  3. 终端缩小悬停再展开或回放历史输出时，屏幕开头残留 `\x1b[6n`（DSR）或 `\x1b[1;1R` / `\x1b[24;80R`（CPR）控制序列乱码。
+  3. 终端缩小悬停再展开或回放历史输出时，屏幕开头残留 `\x1b[6n`（DSR）或 `\x1b[1;1R` / `\x1b[24;80R`（CPR）控制序列乱码；
+  4. 长时间输出使 `recentOutput` 达固定字符上限后，按字符串长度估算增量游标会在最小化/切页恢复后停滞甚至丢失后续输出；同时若保护窗口整帧丢弃判定为重绘的输出，还会把夹带真实报错的混合帧一起丢掉。
 - **【真实根因】**
   1. Windows ConPTY 将未经前端拦截的 `Ctrl+V` 原始键码按控制字符 `\x16` 送入 PTY（显示 `^V`）；
   2. 同时在 xterm.js 表面绑定 `attachCustomKeyEventHandler` 与 DOM `paste` 事件监听器时，自定义剪贴板读取与浏览器原生粘贴会在 400ms 窗口内先后触发两次 `term.paste()`；
-  3. Windows ConPTY 启动握手阶段会向输出流写入 DSR/CPR 游标查询与回包序列，直接把 `recentOutput` 原样喂给新 `Terminal` 实例就会在回放中重现乱码。
+  3. Windows ConPTY 启动握手阶段会向输出流写入 DSR/CPR 游标查询与回包序列，直接把 `recentOutput` 原样喂给新 `Terminal` 实例就会在回放中重现乱码；
+  4. 固定长度尾截断后 `recentOutput.length` 不再递增，依赖字符串下标差分的回放逻辑无法追踪真实增量偏移，且未经精细区分的恢复期整帧过滤会误伤混合报错帧、同行 `\r` 覆盖与同 row 光标重绘序列。
 - **【正确解法】**
   1. 在 `desktop/src/renderer/lib/terminal-helpers.ts` 通过 `classifyTerminalKey` 分平台精确分发：`win32` 下 `Ctrl+C` 有选区走 `"copy"`、无选区 `"passthrough"`（透传 `^C`）；`Ctrl+Shift+C` 无选区返回 `"noop"` 防止误杀；`Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` 返回 `"paste"` 并 `ev.preventDefault()`；
   2. 在 `desktop/src/renderer/components/TerminalPane.tsx` 捕获阶段挂载 `handleNativePaste`，配合 `pasteInFlight` 与 `suppressNativePasteUntil`（400ms 抑制窗）彻底杜绝双倍粘贴；
-  3. 回放历史输出前统一经 `sanitizeTerminalReplayOutput` 剥离 `\x1b[?6n` / `\x1b[6n` / `\x1b[row;colR`，并仅在 `win32` 显式启用 `windowsPty: { backend: "conpty" }`。
+  3. 引入单调递增的 `TerminalTabItem.outputCursor` 并提升尾缓冲上限至 `MAX_TERMINAL_RECENT_OUTPUT = 12_000`；实时侧经 `filterConptyReplayFrame` 仅剥离纯 DSR/CPR 控制帧而保留夹带报错的混合帧；历史回放前经 `sanitizeTerminalReplayOutput` 统一消重同行 `\r` 覆盖、孤立 `\r` 与同 row 定位重绘，并仅在 `win32` 显式启用 `windowsPty: { backend: "conpty" }`。
 - **【对应门禁/测试防线】**
   - [desktop/tests/terminal-win-helpers.test.mjs](../desktop/tests/terminal-win-helpers.test.mjs)
   - [desktop/src/renderer/lib/terminal-helpers.ts](../desktop/src/renderer/lib/terminal-helpers.ts)
@@ -167,10 +169,10 @@
 - **【正确解法】**
   1. 配置变更类 IPC 必须遵循**“落盘即返回、建连后台化”**：`PaFleetManager.updateConfig()` 原子落盘并刷新内存状态（先将 `nodeConnecting` / `clientConnecting` 设为 `true`）后立即返回快照给渲染层（单测硬性要求 `< 1000ms`）；
   2. 将 `startNodeConnection` / `startClientConnection` 放到后台异步启动，通过 `.catch(...)` 捕获失败写入脱敏后的 `lastError` 并调用 `emitStateChanged()` 推送 UI；
-  3. 引入单调递增的 `nodeConnectEpoch` / `clientConnectEpoch`，`disconnectNode` / `disconnectFleet` 与重连协程在 `await` 前后比对代际号，彻底杜绝过期异步连接回写污染当前状态。
+  3. 引入单调递增的 `nodeConnectEpoch` / `clientConnectEpoch` 与当前 socket 句柄比对（`isCurrentSocket`）：不仅覆盖 `disconnectNode` / `disconnectFleet` 与 `await` 前后，还覆盖异步建连、重连定时器以及 `openNodeSocketOp` / `openClientSocketOp` 内全部 `ws.addEventListener("open" | "message" | "error" | "close")` 回调，彻底杜绝过期连接晚到错误、断连重连或脏帧污染当前状态。
 - **【对应门禁/测试防线】**
-  - [desktop/src/main/pa-fleet-manager.ts](../desktop/src/main/pa-fleet-manager.ts)
-  - [desktop/tests/pa-fleet-manager.test.mjs](../desktop/tests/pa-fleet-manager.test.mjs)（`PaFleetManager.updateConfig 原子写盘后立即返回，不被不可达或慢握手 Relay WebSocket 阻塞`）
+  - [desktop/src/main/pa-fleet-manager.ts](../desktop/src/main/pa-fleet-manager.ts) & [desktop/src/main/pa-fleet/socket-connect.ts](../desktop/src/main/pa-fleet/socket-connect.ts)
+  - [desktop/tests/pa-fleet-manager.test.mjs](../desktop/tests/pa-fleet-manager.test.mjs)（`PaFleetManager.updateConfig 原子写盘后立即返回...` & `P1-5: 连接世代保护阻断旧连接...`）
 
 ### 2.5 默认自动探测本地环回服务缺少熔断退避（TTS 连 `127.0.0.1:8881` 狂刷 49 次 `ERR_CONNECTION_REFUSED`）
 
@@ -451,25 +453,25 @@
   - [tests/helpers/isolated-home.mjs](../tests/helpers/isolated-home.mjs) & [scripts/eval-suites/schedule-approval.mjs](../scripts/eval-suites/schedule-approval.mjs)
   - [tests/observability-kernel.test.mjs](../tests/observability-kernel.test.mjs) & [tests/equaxis-paths-and-migration.test.mjs](../tests/equaxis-paths-and-migration.test.mjs)
 
-### 5.6 Trace 链路断链与埋点陷阱：`EQUAXIS_SPAN_ID` 键名不一致、`abort_requested` 双写与 `equaxis-reliability-state` 膨胀（26.87%）
+### 5.6 Trace 链路断链与埋点陷阱：`EQUAXIS_SPAN_ID` 键名不一致、`abort_requested` 双写与 `equaxis-reliability-state` 膨胀（26.87% 行数 / 4.42% 字节）
 
 - **【症状现象】**
-  1. Desktop → Hub → Pi CLI → Swarm / Subagent 多级调用下，子智能体与 Swarm Worker 产生的 Span/事件无法串联回父 Turn（`parentSpanId` 断链）；或子代理遥测事件名出现畸形的 `subagent_subagent_spawn` 双重前缀；
+  1. Desktop → Hub → Pi CLI → Swarm / Subagent 多级调用下，常驻或预热认领的 Pi 进程后续轮次以及子智能体/Swarm Worker 产生的 Span 无法串联回当前轮次的父 Trace/Span（`parentSpanId` 断链）；或子代理遥测事件名出现畸形的 `subagent_subagent_spawn` 双重前缀；
   2. 用户或信号触发中止时，遥测流中连续出现两条 `abort_requested` 事件；
-  3. 长会话的 `.jsonl` 会话文件体积异常膨胀，其中 `equaxis-reliability-state` 自定义条目实测占到全部行数的 **26.87%**。
+  3. 长会话的 `.jsonl` 会话文件行数膨胀，其中 `equaxis-reliability-state` 自定义条目在历史样本实测占到全部行数的 **26.87%**（字节占比 **4.42%**），而加入节流控制器后若 `agent_end` 仅改内存对象且复用旧 `dirty` 标志，会导致最终 JSONL 中遗留过期 `active` 状态。
 - **【真实根因】**
-  1. **Trace 环境变量命名错位**：Hub Daemon（`control-plane.mjs` → `pi-rpc-backend.mjs`）通过请求头 `x-equaxis-trace-id` / `x-equaxis-parent-span-id` 提取上下文后，向 Pi RPC 子进程注入的是 `EQUAXIS_TRACE_ID` 与 **`EQUAXIS_PARENT_SPAN_ID`**；而 `.pi/extensions/swarm.ts` 与早期 `swarm-manager.mjs` 却只读取不存在的 `EQUAXIS_SPAN_ID`，导致 `parentSpanId` 丢失；另外 `.pi/extensions/subagent-engine.ts` 无条件给事件拼 `"subagent_" + event` 前缀，遇到自带 `subagent_` 的事件就成了 `subagent_subagent_*`；
+  1. **Trace 环境变量与常驻进程逐轮传播断点**：Hub Daemon（`control-plane.mjs` → `pi-rpc-backend.mjs`）冷启动子进程时注入了 `EQUAXIS_TRACE_ID` 与 **`EQUAXIS_PARENT_SPAN_ID`**，但早期向常驻进程发送 `prompt` RPC（或 `warmPool.claim` 认领复用）时未更新运行中扩展/Hub 上下文；同时 `.pi/extensions/swarm.ts` 与早期 `swarm-manager.mjs` 误读不存在的 `EQUAXIS_SPAN_ID`，`.pi/extensions/subagent-engine.ts` 无条件拼接 `"subagent_"` 前缀；
   2. **生命周期重置过早**：`.pi/extensions/reliability-harness.ts` 早期在 `agent_end` 末尾立刻调用了 `resetRun()`，清除了 `runCtl.hasRecordedAbort()` 状态标志；随后 Pi 框架在同一次中止收尾中紧接着触发 `agent_settled({ aborted: true })`，看到 `!runCtl.hasRecordedAbort()` 为真，于是再记录一次 `abort_requested`；
-  3. **无条件逐轮状态快照**：`turn_end` 原本每次都无条件调用 `pi.appendEntry("equaxis-reliability-state", ...)` 把完整 Harness 状态追加入会话 JSONL，即便连续数轮关键字段（模式、策略次数、任务目标等）毫无实质变化也会照常落盘，直接把 `equaxis-reliability-state` 刷到占整份会话约四分之一以上行数。
+  3. **无条件快照与活引用共享缺陷**：`turn_end` 原本每次无条件 `appendEntry` 导致行数刷屏；引入 `createStatePersistController` 节流后，若 `persistedHarnessState()` 直接返回活引用（如 `mission` 对象）且 `flushIfDirty` 只认布尔 `dirty` 而不重新核对完整持久化 JSON，一旦 `turn_end` 写盘清零 `dirty` 后再改 `mission.status = "completed"/"aborted"`，终态就会丢落盘（且若测试 mock `appendEntry` 只存引用不作 `JSON.parse(JSON.stringify(...))` 会掩盖此缺陷）。
 - **【正确解法】**
-  1. 全链路统一 `traceContext` + HTTP 请求头 `x-equaxis-trace-id` / `x-equaxis-parent-span-id` → 子进程环境变量 `EQUAXIS_TRACE_ID` / **`EQUAXIS_PARENT_SPAN_ID`**（扩展层以 `EQUAXIS_PARENT_SPAN_ID` 为主并保留 `EQUAXIS_SPAN_ID` 兼容回退）；`subagent-engine.ts` 先判定 `startsWith("subagent_")` 再补前缀；
+  1. 全链路统一 `traceContext`：HTTP 请求头 `x-equaxis-trace-id` / `x-equaxis-parent-span-id` → 子进程启动环境变量 `EQUAXIS_TRACE_ID` / **`EQUAXIS_PARENT_SPAN_ID`** + 常驻/预热（`warmPool.claim`）Pi RPC 通过白名单 `/equaxis-trace context <traceId> [parentSpanId]` 静默热更新 `TelemetryHub.setTraceContext()`（`ObservabilityHub.setTraceContext` 暴露实时 `defaultTraceId`/`defaultParentSpanId`）；`subagent-engine.ts` 先判定 `startsWith("subagent_")` 再补前缀；
   2. `reliability-harness.ts` 改用 `agentRunEnded` 标记替代在 `agent_end` 过早调用 `resetRun()`，把 `resetRun()` 推迟到 `agent_settled` 判重之后（或下一轮 `turn_start`/`agent_start` 兜底重置），保证每次中止仅写一条 `abort_requested`；
-  3. 通过 `src/harness/session-state.mjs` 的 `createStatePersistController`（默认每 5 轮节流 + `keyStateFingerprint` 关键字段脏值比对 + 全 JSON 去重 + `agent_end`/`agent_settled`/`session_shutdown` 时 `flushIfDirty`）拦截无意义逐轮落盘；同时 `snapshotToolCheckpoint` 在 `catch` 中记录脱敏 `error` 与相对 `path`，`turn_end` 补全 `stopReason`/`errorClass`，高频常规扩展启动事件降级为 `level: "debug"`（`l1-decisions.jsonl` 接入 `createRotatingJsonlStore` 轮转防单文件无限增长）。
+  3. 通过 `src/harness/session-state.mjs` 实现：`persistedHarnessState()` 对 `mission` 和 `costWarnedThresholds` 浅拷贝消除活引用共享；扩展启动时 `statePersist.reset(state)` 建立首轮基线；`flushIfDirty()` 在 `agent_end`/`agent_settled`/`session_shutdown` 时重新比较 `JSON.stringify(persistedHarnessState(state)) !== lastFullJson` 确保终态 100% 落盘（测试中 mock `appendEntry` 必须序列化快照验证）；同时 `snapshotToolCheckpoint` `catch` 记录脱敏错误，高噪声启动事件降为 `level: "debug"`，`l1-decisions.jsonl` 接入 `createRotatingJsonlStore`。
 - **【对应门禁/测试防线】**
-  - [.pi/extensions/swarm.ts](../.pi/extensions/swarm.ts) & [src/swarm/swarm-manager.mjs](../src/swarm/swarm-manager.mjs)
-  - [src/hub-daemon/control-plane.mjs](../src/hub-daemon/control-plane.mjs) & [src/hub-daemon/pi-rpc-backend.mjs](../src/hub-daemon/pi-rpc-backend.mjs)
+  - [.pi/extensions/swarm.ts](../.pi/extensions/swarm.ts) & [src/swarm/swarm-manager.mjs](../src/swarm/swarm-manager.mjs) & [packages/observability/span.mjs](../packages/observability/span.mjs)
+  - [src/hub-daemon/control-plane.mjs](../src/hub-daemon/control-plane.mjs) & [src/hub-daemon/pi-rpc-backend.mjs](../src/hub-daemon/pi-rpc-backend.mjs) & [src/hub-daemon/managed-sessions.mjs](../src/hub-daemon/managed-sessions.mjs)
   - [.pi/extensions/reliability-harness.ts](../.pi/extensions/reliability-harness.ts) & [src/harness/session-state.mjs](../src/harness/session-state.mjs) & [.pi/extensions/subagent-engine.ts](../.pi/extensions/subagent-engine.ts)
-  - [tests/trace-observability-eval-regression.test.mjs](../tests/trace-observability-eval-regression.test.mjs)（`P0-4 & P1-1/P1-2` 回归）
+  - [tests/trace-observability-eval-regression.test.mjs](../tests/trace-observability-eval-regression.test.mjs)（含终态序列化回归）& [tests/hub-lifecycle-wave3.test.mjs](../tests/hub-lifecycle-wave3.test.mjs)（双轮热同步 + 预热认领）& [tests/observability-kernel.test.mjs](../tests/observability-kernel.test.mjs)
 
 ### 5.7 `DiagnosticsBundle` 日志采集路径与实际 `~/.equaxis` 布局脱节及 JSON 引号凭据漏脱敏
 
@@ -549,7 +551,7 @@
 - [ ] **禁止裸 `spawn`**：`src/`、`packages/`、`desktop/src/main/` 下不直接裸调 `node`/`npx`/`npm.cmd`/`npx.cmd`，所有 `child_process.spawn` 必带 `windowsHide: true` 或走 `#sandbox/spawn-managed`。
 - [ ] **测试环境变量与磁盘隔离**：涉及配置、权限、Swarm、评估或遥测的测试文件，已在初始化清理 `EQUAXIS_DESKTOP_PERMISSION_MODE` 并通过 `withIsolatedHome` / `globalConfigPath` / `port: 0` 完全隔离 `EQUAXIS_HOME`、`EQUAXIS_E2E_HOME`、`HOME`、`USERPROFILE` 与端口；临时目录放在 `os.tmpdir()` 并在 `t.after` 销毁，确保宿主机 `~/.equaxis/projects/` 增量为 `0`。
 - [ ] **禁止硬编码工作区 `.pi/`**：外部仓库仅可幂等维护 `.git/info/exclude`，所有运行态数据写入 `~/.equaxis/projects/<slug>-<hash12>/runtime/`，路径解析统一复用 `#protocol/equaxis-paths` 的 `resolveEquaxisHomeDir`。
-- [ ] **Trace 与埋点纪律**：父子 span 传递统一使用 `EQUAXIS_PARENT_SPAN_ID`（及 HTTP 头 `x-equaxis-trace-id` / `x-equaxis-parent-span-id`）；周期状态落盘须走脏值比对/节流控制器避免膨胀会话 JSONL；日志采集与导出必须经 `#protocol/secrets` 与 JSON 引号键值正则双重脱敏。
+- [ ] **Trace 与埋点纪律**：父子 span 传递统一使用 `EQUAXIS_PARENT_SPAN_ID`（及 HTTP 头 `x-equaxis-trace-id` / `x-equaxis-parent-span-id` 与常驻/预热 `/equaxis-trace context` 热更新）；Trace 轮次标识以 `${traceId}@${anchor}` 不可变锚点寻址，禁止依赖易漂移的 `#N` 下标；周期状态落盘须在终态使用完整 JSON 比对（禁共享活引用）；回归用例索引、诊断包与 OTLP 导出必须强制经 `#protocol/secrets` 脱敏。
 
 ### B. Electron / IPC / Windows 桌面端清单
 - [ ] **主渲染安全边界**：所有浏览器能力调用确认是否受 `sandbox: true` 或 `security-hardening.ts` 权限白名单限制；新增权限只对可信主源主帧放行。

@@ -8,6 +8,7 @@ import { useDesktopStore } from "../../store/useDesktopStore";
 import { useObsT } from "./obs-copy";
 import {
   traceKeyOf,
+  findTraceRunById,
   statusTone,
   formatDuration,
   formatCost,
@@ -15,6 +16,9 @@ import {
   formatShortTime,
   computeClientDiff,
   isKeyStep,
+  lockTargetFromTrace,
+  resolveSavedCaseReplayTarget,
+  type LockedTraceFormTarget,
   type PayloadSummaryData,
   type TraceFilterKind
 } from "./trace-regression-helpers";
@@ -71,6 +75,7 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
   const [replaying, setReplaying] = useState(false);
   const [replayResult, setReplayResult] = useState<TraceReplayResult | null>(null);
   const [replayError, setReplayError] = useState<string | null>(null);
+  const [replayTarget, setReplayTarget] = useState<LockedTraceFormTarget | null>(null);
 
   // Save regression case form state
   const [saveCaseOpen, setSaveCaseOpen] = useState(false);
@@ -79,6 +84,7 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
   const [caseNotes, setCaseNotes] = useState("");
   const [savingCase, setSavingCase] = useState(false);
   const [caseError, setCaseError] = useState<string | null>(null);
+  const [saveCaseTarget, setSaveCaseTarget] = useState<LockedTraceFormTarget | null>(null);
   const [casesOverride, setCasesOverride] = useState<TraceRegressionCase[] | null>(null);
 
   // Offline eval benchmark state
@@ -202,7 +208,7 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
 
   const activeTrace = useMemo(() => {
     if (selectedTraceId) {
-      const exact = traces.find((item) => traceKeyOf(item) === selectedTraceId || item.traceId === selectedTraceId);
+      const exact = findTraceRunById(traces, selectedTraceId);
       if (exact) return exact;
     }
     return filteredTraces[0] ?? traces[0] ?? null;
@@ -395,8 +401,7 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
   }, [activeTrace, cwd, data?.generatedAt]);
 
   const compareTrace = useMemo(() => {
-    if (!compareTraceId) return null;
-    return traces.find((item) => traceKeyOf(item) === compareTraceId || item.traceId === compareTraceId) ?? null;
+    return findTraceRunById(traces, compareTraceId);
   }, [compareTraceId, traces]);
 
   const activeDiff: TraceDiffSummary | null = useMemo(() => {
@@ -566,7 +571,22 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
 
   const openReplayFor = (trace: TraceRunSummary, customPrompt?: string) => {
     setSelectedTraceId(traceKeyOf(trace));
+    setReplayTarget(lockTargetFromTrace(trace, cwd));
     setReplayPrompt(customPrompt ?? resolveFullPromptFor(trace));
+    if (!replayModelKey && models[0]) {
+      setReplayModelKey(`${models[0].provider}::${models[0].id}`);
+    }
+    setReplayError(null);
+    setReplayOpen(true);
+  };
+
+  const handleReplaySavedCase = (item: TraceRegressionCase) => {
+    const resolved = resolveSavedCaseReplayTarget(item, traces, cwd);
+    if (resolved.matchedTrace) {
+      setSelectedTraceId(traceKeyOf(resolved.matchedTrace));
+    }
+    setReplayTarget(resolved.target);
+    setReplayPrompt(resolved.prompt);
     if (!replayModelKey && models[0]) {
       setReplayModelKey(`${models[0].provider}::${models[0].id}`);
     }
@@ -577,6 +597,7 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
   const openSaveCaseFor = (trace: TraceRunSummary) => {
     const fullPrompt = resolveFullPromptFor(trace);
     const titleBase = fullPrompt.replace(/\s+/g, " ").trim();
+    setSaveCaseTarget(lockTargetFromTrace(trace, cwd));
     setCaseName((titleBase || trace.objective).slice(0, 64));
     setCasePrompt(fullPrompt);
     setCaseNotes(trace.failureSummary ?? "");
@@ -674,22 +695,27 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
   const handleRunReplay = async (e: React.FormEvent) => {
     e.preventDefault();
     const prompt = replayPrompt.trim();
-    if (!cwd || !prompt || replaying) return;
+    const targetTraceCwd = replayTarget?.cwd || activeTrace?.projectCwd || cwd;
+    const baselineTraceId = replayTarget
+      ? replayTarget.traceId
+      : activeTrace
+        ? traceKeyOf(activeTrace)
+        : undefined;
+    if (!targetTraceCwd || !prompt || replaying) return;
     setReplaying(true);
     setReplayError(null);
     try {
-      const targetTraceCwd = activeTrace?.projectCwd || cwd;
       const [provider, model] = replayModelKey ? replayModelKey.split("::") : ["", ""];
       const res = await getDesktopClient().observabilityTraceReplay({
         cwd: targetTraceCwd,
-        ...(activeTrace ? { baselineTraceId: traceKeyOf(activeTrace) } : {}),
+        ...(baselineTraceId ? { baselineTraceId } : {}),
         prompt,
         ...(provider && model ? { provider, model } : {}),
         permissionMode: replayPermission
       });
       setReplayResult(res);
       if (!res.ok && res.error) setReplayError(res.error);
-      if (res.newTraceId && activeTrace && res.newTraceId !== activeTrace.traceId) {
+      if (res.newTraceId && baselineTraceId && res.newTraceId !== baselineTraceId) {
         setCompareTraceId(res.newTraceId);
       }
       await onRefresh();
@@ -702,7 +728,9 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
 
   const handleSaveCase = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!cwd || !activeTrace || savingCase) return;
+    const targetTraceCwd = saveCaseTarget?.cwd || activeTrace?.projectCwd || cwd;
+    const targetTraceId = saveCaseTarget?.traceId || (activeTrace ? traceKeyOf(activeTrace) : "");
+    if (!targetTraceCwd || !targetTraceId || savingCase) return;
     const trimmedName = caseName.trim();
     const trimmedPrompt = casePrompt.trim();
     if (!trimmedName || !trimmedPrompt) {
@@ -712,10 +740,9 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
     setSavingCase(true);
     setCaseError(null);
     try {
-      const targetTraceCwd = activeTrace.projectCwd || cwd;
       const updated = await getDesktopClient().observabilityRegressionSave({
         cwd: targetTraceCwd,
-        traceId: traceKeyOf(activeTrace),
+        traceId: targetTraceId,
         name: trimmedName,
         prompt: trimmedPrompt,
         expectedMaxFailures: 0,
@@ -727,6 +754,7 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
         setCasesOverride(updated);
       }
       setSaveCaseOpen(false);
+      setSaveCaseTarget(null);
     } catch (err) {
       setCaseError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1195,15 +1223,27 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
                   data-testid="obs-replay-form"
                   className="space-y-3 rounded-xl border border-[var(--accent-primary)]/40 bg-[var(--bg-canvas)] p-4"
                 >
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
-                      <Play className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
+                      <Play className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
                       <span>{ot("obs.replay.panelTitle")}</span>
+                      {replayTarget?.label && (
+                        <span
+                          data-testid="obs-replay-locked-project"
+                          title={replayTarget.cwd}
+                          className="max-w-[200px] truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-[var(--text-secondary)]"
+                        >
+                          {replayTarget.label}
+                        </span>
+                      )}
                     </div>
                     <button
                       type="button"
                       aria-label={t("common.close")}
-                      onClick={() => setReplayOpen(false)}
+                      onClick={() => {
+                        setReplayOpen(false);
+                        setReplayTarget(null);
+                      }}
                       className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -1291,14 +1331,28 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
                   data-testid="obs-save-case-form"
                   className="space-y-3 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-canvas)] p-4"
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                      {ot("obs.cases.formTitle")}
-                    </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                        {ot("obs.cases.formTitle")}
+                      </span>
+                      {saveCaseTarget?.label && (
+                        <span
+                          data-testid="obs-save-locked-project"
+                          title={saveCaseTarget.cwd}
+                          className="max-w-[200px] truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]"
+                        >
+                          {saveCaseTarget.label}
+                        </span>
+                      )}
+                    </div>
                     <button
                       type="button"
                       aria-label={t("common.close")}
-                      onClick={() => setSaveCaseOpen(false)}
+                      onClick={() => {
+                        setSaveCaseOpen(false);
+                        setSaveCaseTarget(null);
+                      }}
                       className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -1333,7 +1387,10 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
                     <div className="flex justify-end gap-2">
                       <button
                         type="button"
-                        onClick={() => setSaveCaseOpen(false)}
+                        onClick={() => {
+                          setSaveCaseOpen(false);
+                          setSaveCaseTarget(null);
+                        }}
                         className="rounded-lg border border-[var(--border-subtle)] px-3 py-1 text-[12px] text-[var(--text-secondary)]"
                       >
                         {t("common.cancel")}
@@ -1406,18 +1463,13 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
 
       <TraceSavedCasesAndBenchSection
         regressions={regressions}
-        traces={traces}
         expandedSnapshots={expandedSnapshots}
         snapshotDataByCaseId={snapshotDataByCaseId}
         snapshotLoadingByCaseId={snapshotLoadingByCaseId}
         snapshotErrorByCaseId={snapshotErrorByCaseId}
         onToggleCaseSnapshot={(item) => void handleToggleCaseSnapshot(item)}
         onDeleteCase={(id, projectCwd) => void handleDeleteCase(id, projectCwd)}
-        onOpenReplayFor={openReplayFor}
-        onReplayCasePrompt={(prompt) => {
-          setReplayPrompt(prompt);
-          setReplayOpen(true);
-        }}
+        onReplaySavedCase={handleReplaySavedCase}
         benchSnapshot={benchSnapshot}
         benchLoading={benchLoading}
         benchError={benchError}

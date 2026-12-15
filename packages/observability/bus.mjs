@@ -107,6 +107,12 @@ export function createTelemetryHub({
   function emit(rawEnvelope) {
     const normalized = createEventEnvelope({
       traceId: rawEnvelope?.traceId ?? spanTracker.defaultTraceId,
+      ...(rawEnvelope?.parentSpanId === undefined && spanTracker.defaultParentSpanId
+        ? { parentSpanId: spanTracker.defaultParentSpanId }
+        : {}),
+      ...(rawEnvelope?.sessionId === undefined && spanTracker.defaultSessionId
+        ? { sessionId: spanTracker.defaultSessionId }
+        : {}),
       ...rawEnvelope
     });
     const { value: safeData, stats: dataStats } = redactWithStats(normalized.data, { mode: redactionMode });
@@ -229,6 +235,10 @@ export function createTelemetryHub({
       get defaultTraceId() {
         return spanTracker.defaultTraceId;
       },
+      get defaultParentSpanId() {
+        return spanTracker.defaultParentSpanId;
+      },
+      setTraceContext: (ctx) => spanTracker.setTraceContext(ctx),
       emit(rawEnvelope = {}) {
         return emit({
           ...rawEnvelope,
@@ -285,7 +295,13 @@ export function createTelemetryHub({
 
   const hub = {
     version: 1,
-    defaultTraceId: spanTracker.defaultTraceId,
+    get defaultTraceId() {
+      return spanTracker.defaultTraceId;
+    },
+    get defaultParentSpanId() {
+      return spanTracker.defaultParentSpanId;
+    },
+    setTraceContext: (ctx) => spanTracker.setTraceContext(ctx),
     emit,
     query,
     subscribe,

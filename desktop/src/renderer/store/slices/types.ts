@@ -96,6 +96,8 @@ export interface TerminalTabItem {
   status: "connecting" | "ready" | "exited";
   exitCode?: number | null;
   recentOutput: string;
+  /** 终端标签页历史输出的累计字符游标（单调递增，清屏归零；不随 recentOutput 滑动截断停止增长） */
+  outputCursor?: number;
   restartEpoch?: number;
 }
 

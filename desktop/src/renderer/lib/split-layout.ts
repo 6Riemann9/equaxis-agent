@@ -80,10 +80,38 @@ export function collectOpenSessionIds(root: SplitLayoutNode | null | undefined):
   return out;
 }
 
+export const MIN_CHAT_PANE_WIDTH = 340;
+export const MIN_AUX_PANE_WIDTH = 240;
+export const MIN_AUX_PANE_HEIGHT = 160;
+const SPLITTER_GAP_PX = 6;
+
 export function clampRatio(ratio: number, min = 0.12, max = 0.88): number {
   if (typeof ratio !== "number" || !Number.isFinite(ratio)) return 0.5;
   const clamped = Math.min(max, Math.max(min, ratio));
   return Math.round(clamped * 10000) / 10000;
+}
+
+/** 结合容器像素尺寸与子窗格最小可用宽度/高度钳制分屏比例，避免拖出极窄纸片窗格 */
+export function clampSplitRatioForSize(
+  rawRatio: number,
+  containerPx: number,
+  minFirstPx = MIN_AUX_PANE_WIDTH,
+  minSecondPx = MIN_AUX_PANE_WIDTH
+): number {
+  if (typeof containerPx !== "number" || !Number.isFinite(containerPx) || containerPx <= 0) {
+    return clampRatio(rawRatio);
+  }
+  const avail = Math.max(1, containerPx - SPLITTER_GAP_PX);
+  if (avail <= minFirstPx + minSecondPx) {
+    return clampRatio(rawRatio);
+  }
+  const minR = Math.max(0.12, Math.min(0.85, minFirstPx / avail));
+  const maxR = Math.min(0.88, Math.max(minR, 1 - minSecondPx / avail));
+  return clampRatio(rawRatio, minR, maxR);
+}
+
+function countLeaves(node: SplitLayoutNode): number {
+  return node.type === "leaf" ? 1 : countLeaves(node.first) + countLeaves(node.second);
 }
 
 export function collectPanes(root: SplitLayoutNode): WorkspacePaneId[] {
@@ -193,6 +221,13 @@ function insertAdaptive(
   if (node.type === "leaf") {
     const nextDir: SplitDirection = parentDir === "vertical" ? "horizontal" : "vertical";
     return createSplit(nextDir, ratioOverride ?? 0.52, node, createLeaf(pane));
+  }
+  // 辅助区出现多叶子嵌套时，优先切分叶子更少（空间更充裕）的一侧，避免单边持续递归切出极窄条带
+  const firstLeaves = countLeaves(node.first);
+  const secondLeaves = countLeaves(node.second);
+  if (firstLeaves < secondLeaves) {
+    const nextFirst = insertAdaptive(node.first, pane, node.direction, ratioOverride);
+    return createSplit(node.direction, node.ratio, nextFirst, node.second);
   }
   const nextSecond = insertAdaptive(node.second, pane, node.direction, ratioOverride);
   return createSplit(node.direction, node.ratio, node.first, nextSecond);
@@ -604,4 +639,163 @@ export function getPaneDockSide(
     return root.direction === "horizontal" ? "right" : "bottom";
   }
   return getPaneDockSide(root.first, pane) ?? getPaneDockSide(root.second, pane);
+}
+
+export interface EstimatedPaneRect {
+  width: number;
+  height: number;
+}
+
+/** 估算给定容器像素尺寸下，当前分屏树每个叶子窗格的实际渲染宽高 */
+export function estimatePaneRects(
+  root: SplitLayoutNode,
+  width: number,
+  height: number
+): Map<WorkspacePaneId, EstimatedPaneRect> {
+  const out = new Map<WorkspacePaneId, EstimatedPaneRect>();
+  const walk = (node: SplitLayoutNode, w: number, h: number) => {
+    if (node.type === "leaf") {
+      out.set(node.pane, { width: Math.round(w), height: Math.round(h) });
+      return;
+    }
+    if (node.direction === "horizontal") {
+      const avail = Math.max(0, w - SPLITTER_GAP_PX);
+      const w1 = avail * node.ratio;
+      const w2 = avail - w1;
+      walk(node.first, w1, h);
+      walk(node.second, w2, h);
+    } else {
+      const avail = Math.max(0, h - SPLITTER_GAP_PX);
+      const h1 = avail * node.ratio;
+      const h2 = avail - h1;
+      walk(node.first, w, h1);
+      walk(node.second, w, h2);
+    }
+  };
+  walk(root, Math.max(0, width), Math.max(0, height));
+  return out;
+}
+
+export interface AdaptiveWorkspaceView {
+  layout: SplitLayoutNode;
+  hostPane: WorkspacePaneId | null;
+  stackedPanes: WorkspacePaneId[];
+  activeStackedPane: WorkspacePaneId | null;
+}
+
+const FOLD_PRIORITY_ORDER: readonly WorkspacePaneId[] = [
+  "swarm",
+  "inspector",
+  "preview",
+  "sidechat",
+  "diff",
+  "files",
+  "terminal"
+];
+
+function foldPriorityScore(pane: WorkspacePaneId): number {
+  const idx = FOLD_PRIORITY_ORDER.indexOf(pane);
+  return idx !== -1 ? idx : 10;
+}
+
+/**
+ * 自适应工作区视图保护：宽屏与少量窗格完全保持自由分屏；当容器不足以容纳所有窗格达到最小可用尺寸
+ * （对话区 >= 340px、辅助区 >= 240×160px）时，仅在渲染层将溢出辅助窗格归并入共享标签槽，绝不覆盖持久化布局。
+ */
+export function resolveAdaptiveWorkspaceView(
+  root: SplitLayoutNode,
+  width: number,
+  height: number,
+  preferredStackedPane?: WorkspacePaneId | null
+): AdaptiveWorkspaceView {
+  const initialPanes = collectPanes(root);
+  if (root.type === "leaf" || initialPanes.length <= 1 || width <= 0 || height <= 0) {
+    return { layout: root, hostPane: null, stackedPanes: [], activeStackedPane: null };
+  }
+
+  let current: SplitLayoutNode = root;
+  const folded: WorkspacePaneId[] = [];
+  let lastFoldParentSibling: WorkspacePaneId | null = null;
+
+  const findNearestSiblingLeaf = (node: SplitLayoutNode, victim: WorkspacePaneId): WorkspacePaneId | null => {
+    if (node.type === "leaf") return null;
+    const inFirst = containsPane(node.first, victim);
+    const inSecond = containsPane(node.second, victim);
+    if (inFirst && !inSecond) {
+      const deeper = findNearestSiblingLeaf(node.first, victim);
+      if (deeper) return deeper;
+      const siblings = collectPanes(node.second).filter((p) => p !== "chat");
+      return siblings[siblings.length - 1] ?? null;
+    }
+    if (inSecond && !inFirst) {
+      const deeper = findNearestSiblingLeaf(node.second, victim);
+      if (deeper) return deeper;
+      const siblings = collectPanes(node.first).filter((p) => p !== "chat");
+      return siblings[siblings.length - 1] ?? null;
+    }
+    return null;
+  };
+
+  while (true) {
+    const rects = estimatePaneRects(current, width, height);
+    const leaves = [...rects.entries()];
+    const hasUndersized = leaves.some(([pane, rect]) => {
+      const minW = pane === "chat" ? Math.min(MIN_CHAT_PANE_WIDTH, width) : Math.min(MIN_AUX_PANE_WIDTH, width);
+      const minH = Math.min(MIN_AUX_PANE_HEIGHT, height);
+      return rect.width < minW || rect.height < minH;
+    });
+    if (!hasUndersized) break;
+
+    const auxLeaves = leaves.filter(([pane]) => pane !== "chat");
+    if (auxLeaves.length <= 1) break;
+
+    // 优先选择面积最小（其次最小边最窄、其次优先级最低）且移除后不让唯一辅助位消失的叶子
+    auxLeaves.sort(([pa, ra], [pb, rb]) => {
+      const minA = Math.min(ra.width, ra.height);
+      const minB = Math.min(rb.width, rb.height);
+      const underA = ra.width < MIN_AUX_PANE_WIDTH || ra.height < MIN_AUX_PANE_HEIGHT ? 0 : 1;
+      const underB = rb.width < MIN_AUX_PANE_WIDTH || rb.height < MIN_AUX_PANE_HEIGHT ? 0 : 1;
+      if (underA !== underB) return underA - underB;
+      if (minA !== minB) return minA - minB;
+      const areaA = ra.width * ra.height;
+      const areaB = rb.width * rb.height;
+      if (areaA !== areaB) return areaA - areaB;
+      return foldPriorityScore(pa) - foldPriorityScore(pb);
+    });
+
+    const victim = auxLeaves[0]![0];
+    const sibling = findNearestSiblingLeaf(current, victim);
+    if (sibling) lastFoldParentSibling = sibling;
+    const pruned = removeLeaf(current, victim);
+    if (!pruned) break;
+    current = pruned;
+    folded.push(victim);
+  }
+
+  if (folded.length === 0) {
+    return { layout: root, hostPane: null, stackedPanes: [], activeStackedPane: null };
+  }
+
+  const remainingAux: WorkspacePaneId[] = collectPanes(current).filter((p) => p !== "chat");
+  const hostPane =
+    (lastFoldParentSibling && remainingAux.includes(lastFoldParentSibling)
+      ? lastFoldParentSibling
+      : null) ??
+    remainingAux[remainingAux.length - 1] ??
+    collectPanes(current)[collectPanes(current).length - 1] ??
+    null;
+
+  if (!hostPane) {
+    return { layout: root, hostPane: null, stackedPanes: [], activeStackedPane: null };
+  }
+
+  // 按原本面板顺序组织标签页，保证标签顺手稳定
+  const stackedSet = new Set<WorkspacePaneId>([hostPane, ...folded]);
+  const stackedPanes = initialPanes.filter((p) => stackedSet.has(p));
+  const activeStackedPane =
+    preferredStackedPane && stackedPanes.includes(preferredStackedPane)
+      ? preferredStackedPane
+      : stackedPanes[0] ?? hostPane;
+
+  return { layout: current, hostPane, stackedPanes, activeStackedPane };
 }

@@ -91,7 +91,9 @@ export const SidebarNodeBanner: React.FC = () => {
     <div
       data-testid="sidebar-node-banner"
       data-node-mode="local"
-      className="flex shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2.5 py-1.5 text-[11px]"
+      className={`${
+        totalRemoteApprovals > 0 ? "flex" : "hidden min-[1120px]:flex"
+      } shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-2.5 py-1.5 text-[11px]`}
     >
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
         <Laptop className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />

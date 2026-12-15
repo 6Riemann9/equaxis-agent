@@ -459,6 +459,36 @@ test("OTLP/HTTP JSON exporter sends nested turn -> chat/tool GenAI spans, stays 
   );
 });
 
+test("createOtlpHttpExporter enforces redaction even when redactionMode=disabled is passed", async (t) => {
+  const sentBodies = [];
+  const secret = ["sk", "proj", "otlp_never_disable_redaction_8888"].join("-");
+  const exporter = createOtlpHttpExporter({
+    config: { enabled: true, endpoint: "http://127.0.0.1:19998" },
+    redactionMode: "disabled",
+    flushIntervalMs: 60_000,
+    fetchImpl: async (_url, init) => {
+      sentBodies.push(String(init?.body ?? ""));
+      return { ok: true, status: 200 };
+    }
+  });
+  t.after(async () => {
+    await exporter.shutdown();
+  });
+
+  exporter.enqueueSpan({
+    traceId: "c".repeat(32),
+    spanId: "d".repeat(16),
+    name: "redaction-enforced-span",
+    statusMessage: `failed with ${secret}`,
+    attributes: { apiKey: secret }
+  });
+  const res = await exporter.flush();
+  assert.equal(res.ok, true);
+  assert.equal(sentBodies.length, 1);
+  assert.doesNotMatch(sentBodies[0], /otlp_never_disable_redaction_8888/);
+  assert.match(sentBodies[0], /\[REDACTED\]/);
+});
+
 test("harness-panel subscribes to shared TelemetryHub, keeps input metadata-only, and links chat/tool spans under turn span", async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-panel-it-"));
   const workspace = path.join(base, "ws");

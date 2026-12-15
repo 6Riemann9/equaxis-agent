@@ -748,7 +748,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
           onWheel={handleOuterWheel}
           onPointerDown={handleOuterPointerDown}
           onContextMenu={messages.length === 0 ? undefined : contextMenu.handleContextMenu}
-          className="relative min-h-0 flex-1 overflow-y-auto px-4 [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]"
+          className="relative min-h-0 flex-1 overflow-y-auto px-4 [container-type:inline-size] [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]"
         >
         {messages.length === 0 ? (
             <div className={`mx-auto flex min-h-full ${widthClass} flex-col items-center justify-center py-8`}>
@@ -756,7 +756,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                 <EquaxisMark className="h-10 w-10" />
               </div>
 
-              <h1 className="font-display-equaxis mb-6 text-center text-[26px] font-semibold tracking-tight text-[var(--text-primary)] sm:text-[30px]">
+              <h1 className="font-display-equaxis mb-6 text-center text-[clamp(18px,4.5cqw,30px)] font-semibold leading-tight tracking-tight text-[var(--text-primary)]">
                 {welcomeTitle}
               </h1>
 

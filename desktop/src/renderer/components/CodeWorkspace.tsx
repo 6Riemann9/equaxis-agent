@@ -23,11 +23,15 @@ import {
   type ResizeDragState
 } from "../lib/pane-drop-target";
 import {
+  MIN_AUX_PANE_HEIGHT,
+  MIN_AUX_PANE_WIDTH,
   clampRatio,
+  clampSplitRatioForSize,
   extractSessionPaneId,
   getPaneDockSide,
   isSessionPaneId,
   makeSessionPaneId,
+  resolveAdaptiveWorkspaceView,
   type DockSide,
   type SplitLayoutNode
 } from "../lib/split-layout";
@@ -209,6 +213,12 @@ export const CodeWorkspace: React.FC = () => {
   const [dockDialogPos, setDockDialogPos] = useState<{ top: number; left: number } | null>(null);
   const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
   const [paneDrag, setPaneDrag] = useState<PaneDragState | null>(null);
+  const [workspaceSize, setWorkspaceSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0
+  });
+  const [activeStackedPane, setActiveStackedPane] = useState<WorkspacePaneId | null>(null);
+  const prevOpenPanesRef = useRef<readonly WorkspacePaneId[]>(openPanes);
   const [miniSideHint, setMiniSideHint] = useState<{
     pane: SecondaryPaneId;
     side: "left" | "right";
@@ -224,6 +234,47 @@ export const CodeWorkspace: React.FC = () => {
     },
     [minimizePane, paneLayout]
   );
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setWorkspaceSize((prev) =>
+          Math.abs(prev.width - rect.width) >= 2 || Math.abs(prev.height - rect.height) >= 2
+            ? { width: rect.width, height: rect.height }
+            : prev
+        );
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const adaptiveView = useMemo(
+    () =>
+      resolveAdaptiveWorkspaceView(
+        paneLayout,
+        workspaceSize.width,
+        workspaceSize.height,
+        activeStackedPane
+      ),
+    [paneLayout, workspaceSize.width, workspaceSize.height, activeStackedPane]
+  );
+
+  // 新开辅助面板落入共享标签槽时，自动切换聚焦到新面板以便立即可见
+  useEffect(() => {
+    const prevSet = new Set(prevOpenPanesRef.current);
+    const newlyAdded = openPanes.find((p) => !prevSet.has(p));
+    prevOpenPanesRef.current = openPanes;
+    if (newlyAdded && adaptiveView.stackedPanes.includes(newlyAdded)) {
+      setActiveStackedPane(newlyAdded);
+    }
+  }, [openPanes, adaptiveView.stackedPanes]);
 
   const resizeDragRef = useRef<ResizeDragState | null>(null);
   resizeDragRef.current = resizeDrag;
@@ -301,14 +352,17 @@ export const CodeWorkspace: React.FC = () => {
       if (!isNowActive) return;
 
       const rect = current.containerEl.getBoundingClientRect();
+      const containerAxisPx = current.direction === "horizontal" ? rect.width : rect.height;
       const rawRatio =
         current.direction === "horizontal"
           ? (e.clientX - rect.left) / Math.max(1, rect.width)
           : (e.clientY - rect.top) / Math.max(1, rect.height);
+      const minAxisPx =
+        current.direction === "horizontal" ? MIN_AUX_PANE_WIDTH : MIN_AUX_PANE_HEIGHT;
       const nextRatio =
         current.kind === "compare"
           ? clampRatio(rawRatio, 0.2, 0.8)
-          : clampRatio(rawRatio);
+          : clampSplitRatioForSize(rawRatio, containerAxisPx, minAxisPx, minAxisPx);
 
       const updated: ResizeDragState = {
         ...current,
@@ -561,7 +615,14 @@ export const CodeWorkspace: React.FC = () => {
     }
   };
 
-  const renderLeafPane = (paneId: WorkspacePaneId) => {
+  const renderLeafPane = (rawPaneId: WorkspacePaneId) => {
+    const isStackedHost = Boolean(
+      !validMaximizedPane &&
+        adaptiveView.hostPane === rawPaneId &&
+        adaptiveView.stackedPanes.length > 1
+    );
+    const paneId =
+      isStackedHost && adaptiveView.activeStackedPane ? adaptiveView.activeStackedPane : rawPaneId;
     const meta = getPaneMeta(paneId, locale, sessions, sessionMeta, activeSessionId);
     const isMax = maximizedPane === paneId;
     const isCardShell = isMultiPane || isMax;
@@ -809,6 +870,51 @@ export const CodeWorkspace: React.FC = () => {
                 </button>
               )}
             </div>
+          </div>
+        )}
+
+        {isStackedHost && (
+          <div
+            role="tablist"
+            aria-label={t("vm.workspace.resizePanels")}
+            data-testid="workspace-stacked-tabs"
+            className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2 py-1"
+          >
+            {adaptiveView.stackedPanes.map((sp) => {
+              const spMeta = getPaneMeta(sp, locale, sessions, sessionMeta, activeSessionId);
+              const isSelected = sp === paneId;
+              return (
+                <div
+                  key={sp}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                    isSelected
+                      ? "border-[var(--accent-primary)]/45 bg-[var(--bg-surface)] font-medium text-[var(--accent-primary)]"
+                      : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    data-testid={`stacked-pane-tab-${sp}`}
+                    onClick={() => setActiveStackedPane(sp)}
+                    className="inline-flex items-center gap-1 whitespace-nowrap"
+                  >
+                    {spMeta.icon}
+                    <span>{spMeta.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={t("a11y.closePane")}
+                    title={t("a11y.closePane")}
+                    onClick={() => closePane(sp)}
+                    className="ml-0.5 rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -1106,7 +1212,7 @@ export const CodeWorkspace: React.FC = () => {
       >
         {validMaximizedPane
           ? renderLeafPane(validMaximizedPane)
-          : renderSplitNode(paneLayout)}
+          : renderSplitNode(adaptiveView.layout)}
 
         {/* 左右双侧自动整理悬浮预览轨 */}
         {!validMaximizedPane && minimizedPanes.length > 0 && (

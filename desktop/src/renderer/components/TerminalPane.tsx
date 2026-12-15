@@ -15,7 +15,7 @@ import { useMenuNavigation } from "../lib/useMenuNavigation";
 import {
   TERMINAL_SHELL_OPTIONS, classifyTerminalKey, clearSyncedPtySize, clearTerminalReplaySnapshot,
   extractTerminalBufferSnapshot, formatTerminalReplayForWrite, getTerminalShortcutLabels, getXtermTheme,
-  hasTerminalReplaySnapshot, isConptyReplayRedrawFrame, pruneTerminalReplaySnapshots, readTerminalPrefs, readTerminalReplaySnapshot,
+  hasTerminalReplaySnapshot, filterConptyReplayFrame, pruneTerminalReplaySnapshots, readTerminalPrefs, readTerminalReplaySnapshot,
   recordSyncedPtySize, resolveTerminalPlatform, sanitizeTerminalReplayOutput, saveTerminalReplaySnapshot,
   syncPtySizeIfNeeded, writeTerminalPrefs, type TerminalPrefs, type TerminalShellId
 } from "../lib/terminal-helpers";
@@ -33,29 +33,25 @@ const pendingPtySpawns = new Set<string>();
 export async function readTerminalClipboardText(
   api: Pick<EquaxisDesktopApi, "clipboardReadText"> = getDesktopClient()
 ): Promise<string> {
-  if (typeof api.clipboardReadText === "function") {
-    try {
+  try {
+    if (typeof api.clipboardReadText === "function") {
       const text = await api.clipboardReadText();
-      if (typeof text === "string") {
-        return text;
-      }
-    } catch {
-      // catch-ok: Electron 主进程或 Bridge 剪贴板读取失败时回退至浏览器 Clipboard API
+      if (typeof text === "string") return text;
     }
+  } catch {
+    // catch-ok: Electron 主进程或 Bridge 剪贴板读取失败时回退至浏览器 Clipboard API
   }
-  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
-    try {
+  try {
+    if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
       return await navigator.clipboard.readText();
-    } catch {
-      // catch-ok: 浏览器环境剪贴板读取被拒或无焦点时返回空字符串，避免阻断终端交互
     }
+  } catch {
+    // catch-ok: 浏览器环境剪贴板读取被拒或无焦点时返回空字符串，避免阻断终端交互
   }
   return "";
 }
 
-/**
- * 优先通过受信任 Electron IPC / Bridge 通道写入剪贴板文本，失败或不可用时回退浏览器 Clipboard API。
- */
+/** 优先通过受信任 Electron IPC / Bridge 通道写入剪贴板文本，失败或不可用时回退浏览器 Clipboard API。 */
 export async function writeTerminalClipboardText(
   text: string,
   api: Pick<EquaxisDesktopApi, "clipboardWriteText"> = getDesktopClient()
@@ -291,7 +287,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       clearTerminalReplaySnapshot(tab.id);
       useDesktopStore.setState((state) => ({
         terminalTabs: state.terminalTabs.map((item) =>
-          item.id === tab.id ? { ...item, recentOutput: "" } : item
+          item.id === tab.id ? { ...item, recentOutput: "", outputCursor: 0 } : item
         )
       }));
     };
@@ -362,14 +358,18 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       if (disposed || ev.id !== ptyIdRef.current) return;
       try {
         const bytes = decodeBase64ToUint8Array(ev.dataBase64);
-        const text = textDecoder.decode(bytes, { stream: true });
-        if (Date.now() < suppressReplayClearUntil && isConptyReplayRedrawFrame(text)) {
-          return;
+        const rawText = textDecoder.decode(bytes, { stream: true });
+        let writePayload: string | Uint8Array = bytes;
+        let effectiveText = rawText;
+        if (Date.now() < suppressReplayClearUntil) {
+          effectiveText = filterConptyReplayFrame(rawText);
+          if (!effectiveText) return;
+          if (effectiveText !== rawText) writePayload = effectiveText;
         }
-        term.write(bytes);
-        if (text) {
+        term.write(writePayload);
+        if (effectiveText) {
           pendingPtyId = ev.id;
-          pendingOutput += text;
+          pendingOutput += effectiveText;
           if (outputFlushTimer === null) {
             outputFlushTimer = window.setTimeout(flushPendingOutput, 48);
           }
@@ -440,7 +440,11 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id) ?? tab;
 
     const replayText = hasTerminalReplaySnapshot(tab.id)
-      ? readTerminalReplaySnapshot(tab.id, latestTab.recentOutput)
+      ? readTerminalReplaySnapshot(
+          tab.id,
+          latestTab.recentOutput,
+          latestTab.outputCursor ?? latestTab.recentOutput.length
+        )
       : formatTerminalReplayForWrite(latestTab.recentOutput);
     if (replayText) {
       if (!compact && latestTab.ptyId) {
@@ -518,9 +522,9 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       unsubExit();
       // 不在这里 kill PTY，保证缩小化悬浮与分屏布局调整时保留终端会话；仅关闭标签/窗口时由 store 销毁
       if (!compact) {
-        const latestRecentLen =
-          useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id)?.recentOutput?.length ?? 0;
-        saveTerminalReplaySnapshot(tab.id, extractTerminalBufferSnapshot(term.buffer.active), latestRecentLen);
+        const liveSnapTab = useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id);
+        const latestCursor = liveSnapTab?.outputCursor ?? liveSnapTab?.recentOutput?.length ?? 0;
+        saveTerminalReplaySnapshot(tab.id, extractTerminalBufferSnapshot(term.buffer.active), latestCursor);
       }
       surface.removeEventListener("contextmenu", handleContextMenu, true);
       surface.removeEventListener("paste", handleNativePaste, true);

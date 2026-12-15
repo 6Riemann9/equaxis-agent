@@ -18,6 +18,7 @@ import { listObservabilityTraces } from "./traces-and-otlp.js";
 import { getTraceTranscript } from "./transcript.js";
 import { buildTranscriptFromLlmPayloads, getTraceLlmPayloads } from "./llm-payloads.js";
 import { analyzeTraceLocally } from "./trace-analysis.js";
+import { findTraceRunById } from "./trace-aggregation.js";
 
 async function runDeepAiTraceDiagnosis(
   ctx: ObservabilityServiceContext,
@@ -340,7 +341,7 @@ export async function analyzeObservabilityTrace(
     importRepoModule<ObservabilityPkgModule>("packages/observability/index.mjs", ctx.repoRoot)
   ]);
 
-  const targetTrace = snapshot.traces.find((item) => item.runId === traceId || item.traceId === traceId);
+  const targetTrace = findTraceRunById(snapshot.traces, traceId);
   if (!targetTrace) {
     throw new Error(`Trace not found: ${traceId}`);
   }

@@ -1,6 +1,6 @@
 import React from "react";
 import { AlertTriangle } from "lucide-react";
-import type { TraceAnalysisResult, TraceAnalysisSeverity, TraceDiffSummary, TraceLlmExchange, TraceLlmExchangeOutput, TraceLlmPayloadMessage, TraceLlmSystemPromptRef, TraceRunStatus, TraceRunSummary, TraceStepItem, TraceTokenUsage, TraceTranscriptTurnOutput } from "@shared/protocol";
+import type { TraceAnalysisResult, TraceAnalysisSeverity, TraceDiffSummary, TraceLlmExchange, TraceLlmExchangeOutput, TraceLlmPayloadMessage, TraceLlmSystemPromptRef, TraceRegressionCase, TraceRunStatus, TraceRunSummary, TraceStepItem, TraceTokenUsage, TraceTranscriptTurnOutput } from "@shared/protocol";
 import type { I18nKey } from "../../lib/locales";
 import type { ObsCopyKey } from "./obs-copy";
 
@@ -8,6 +8,44 @@ export type TraceFilterKind = "all" | "issues" | "slow";
 
 export function traceKeyOf(item: Pick<TraceRunSummary, "runId" | "traceId">): string {
   return item.runId ?? item.traceId;
+}
+
+/**
+ * 同构匹配单次任务运行（支持稳定 runId、历史 `#N` 及裸 traceId；精确标识不存在时不误命中后续轮次）。
+ */
+export function findTraceRunById(
+  traces: TraceRunSummary[],
+  rawQueryId: string | null | undefined,
+  preferredProjectCwd?: string
+): TraceRunSummary | null {
+  const queryId = String(rawQueryId ?? "").trim();
+  if (!queryId || traces.length === 0) return null;
+
+  const norm = (p?: string): string => (p ? p.replace(/\\/g, "/").toLowerCase() : "");
+  const normPref = norm(preferredProjectCwd);
+
+  const searchPool = (pool: TraceRunSummary[]): TraceRunSummary | null => {
+    const exactRun = pool.find((item) => traceKeyOf(item) === queryId);
+    if (exactRun) return exactRun;
+
+    const legacyHash = /^(.+)#(\d+)$/.exec(queryId);
+    if (legacyHash) {
+      const [, baseTraceId, rawIdx] = legacyHash;
+      const idxNum = Number(rawIdx);
+      return pool.find((item) => item.traceId === baseTraceId && item.runIndex === idxNum) ?? null;
+    }
+
+    if (!queryId.includes("@")) {
+      return pool.find((item) => item.traceId === queryId) ?? null;
+    }
+    return null;
+  };
+
+  if (normPref) {
+    const sameProjectPool = traces.filter((item) => !item.projectCwd || norm(item.projectCwd) === normPref);
+    return searchPool(sameProjectPool);
+  }
+  return searchPool(traces);
 }
 
 export function statusTone(status: TraceRunStatus): string {
@@ -571,6 +609,56 @@ export interface PayloadSummaryData {
   effectiveMode: "raw" | "redacted";
   totalRedacted: number;
   systemPromptEntries: Array<{ ref: TraceLlmSystemPromptRef; usageCount: number }>;
+}
+
+export interface LockedTraceFormTarget {
+  cwd: string;
+  traceId?: string;
+  label: string;
+}
+
+export function projectDisplayLabel(projectCwd: string, explicitName?: string): string {
+  const cleanName = explicitName?.trim();
+  if (cleanName) return cleanName;
+  const parts = projectCwd.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] || projectCwd;
+}
+
+export function lockTargetFromTrace(
+  trace: { runId?: string; traceId: string; projectCwd?: string; projectName?: string },
+  fallbackCwd: string
+): LockedTraceFormTarget {
+  const targetCwd = trace.projectCwd || fallbackCwd;
+  return {
+    cwd: targetCwd,
+    traceId: traceKeyOf(trace),
+    label: projectDisplayLabel(targetCwd, trace.projectName)
+  };
+}
+
+export function resolveSavedCaseReplayTarget(
+  item: Pick<TraceRegressionCase, "sourceTraceId" | "prompt"> & { projectCwd?: string },
+  traces: TraceRunSummary[],
+  fallbackCwd: string
+): { matchedTrace: TraceRunSummary | null; target: LockedTraceFormTarget; prompt: string } {
+  const matchedTrace = findTraceRunById(traces, item.sourceTraceId, item.projectCwd);
+  if (matchedTrace) {
+    return {
+      matchedTrace,
+      target: lockTargetFromTrace(matchedTrace, fallbackCwd),
+      prompt: item.prompt
+    };
+  }
+  const targetCwd = item.projectCwd || fallbackCwd;
+  return {
+    matchedTrace: null,
+    target: {
+      cwd: targetCwd,
+      ...(item.sourceTraceId ? { traceId: item.sourceTraceId } : {}),
+      label: projectDisplayLabel(targetCwd)
+    },
+    prompt: item.prompt
+  };
 }
 
 export type ExchangeByStepMap = Map<string, { exchange: TraceLlmExchange; callIndex: number }>;

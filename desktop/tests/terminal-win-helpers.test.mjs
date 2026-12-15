@@ -17,6 +17,7 @@ const {
   clearSyncedPtySize,
   clearTerminalReplaySnapshot,
   extractTerminalBufferSnapshot,
+  filterConptyReplayFrame,
   formatTerminalReplayForWrite,
   getTerminalShortcutLabels,
   hasTerminalReplaySnapshot,
@@ -59,8 +60,9 @@ test("sanitizeTerminalReplayOutput strips DSR queries and residual CPR sequences
     "PS C:\\repo> \x1b[13;1Hecho BEFORE_MINIMIZE_LINE_1\x1b[13;28H\x1b[13;1Hecho BEFORE_MINIMIZE_LINE_1\r\nBEFORE_MINIMIZE_LINE_1\r\nPS C:\\repo>\r\n\r\n\r\n   \r\n";
   assert.equal(
     sanitizeTerminalReplayOutput(psReadLineAndBlankTail),
-    "PS C:\\repo> echo BEFORE_MINIMIZE_LINE_1echo BEFORE_MINIMIZE_LINE_1\r\nBEFORE_MINIMIZE_LINE_1\r\nPS C:\\repo>"
+    "PS C:\\repo> echo BEFORE_MINIMIZE_LINE_1\r\nBEFORE_MINIMIZE_LINE_1\r\nPS C:\\repo>"
   );
+  assert.equal(sanitizeTerminalReplayOutput("10%\r50%\r100%\r\n"), "100%\r\n");
   assert.equal(
     formatTerminalReplayForWrite("\x1b[36mPS>\x1b[0m \x1b[2Jecho hi\n\n"),
     "\x1b[36mPS>\x1b[0m \r\necho hi"
@@ -536,4 +538,33 @@ test("TerminalPane dual-path clipboard helpers prioritize Electron IPC and fall 
   ]) {
     assert.ok(paneSrc.includes(marker), `TerminalPane.tsx 应包含 ${marker}`);
   }
+});
+
+test("P1-3: 终端单调游标在缓冲满容后完整追回增量，且 ConPTY 保护窗口保留混合错误帧、丢弃纯清屏帧", () => {
+  // 1) 复现 4,500 与 12,000 上限满缓冲场景：使用单调递增 outputCursor 绝不因长度封顶而丢失或截断新增输出
+  const tailWin = 12_000;
+  for (const capCase of [4495, 4500, 12_000]) {
+    const initialBuf = "X".repeat(capCase);
+    const delta = "\r\nBACKGROUND_DONE";
+    const combined = `${initialBuf}${delta}`;
+    const trimmedRecent = combined.length > tailWin ? combined.slice(combined.length - tailWin) : combined;
+    const nextCursor = capCase + delta.length;
+
+    saveTerminalReplaySnapshot(`tab-cap-${capCase}`, "SCREEN_BEFORE", capCase);
+    const recovered = readTerminalReplaySnapshot(`tab-cap-${capCase}`, trimmedRecent, nextCursor);
+    assert.equal(
+      recovered,
+      "SCREEN_BEFORE\r\nBACKGROUND_DONE",
+      `缓冲达到 ${capCase} 时单调游标必须完整恢复 BACKGROUND_DONE`
+    );
+    clearTerminalReplaySnapshot(`tab-cap-${capCase}`);
+  }
+
+  // 2) filterConptyReplayFrame：纯清屏+空行帧丢弃，混合真实报错帧剥离清屏序列后保留正文
+  assert.equal(filterConptyReplayFrame("\x1b[2J\x1b[1;1H\r\n\r\n\r\n\r\n"), "");
+  assert.equal(
+    filterConptyReplayFrame("\x1b[2J\x1b[1;1H\x1b[31mError: EACCES\x1b[0m\r\n"),
+    "\x1b[31mError: EACCES\x1b[0m\r\n"
+  );
+  assert.equal(filterConptyReplayFrame("\x1b[32mnormal line\x1b[0m\r\n"), "\x1b[32mnormal line\x1b[0m\r\n");
 });

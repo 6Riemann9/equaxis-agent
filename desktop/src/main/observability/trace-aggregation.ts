@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type {
   TraceDiffSummary,
   TracePathStepDiff,
@@ -142,6 +143,110 @@ function splitTraceIntoRuns(
   return runs;
 }
 
+function deriveStableRunAnchor(items: Array<{ seq: number; ev: RawTelemetryEvent }>): string {
+  let firstEntryId = "";
+  let firstSpanId = "";
+  let fallbackSpanId = "";
+  let firstSessionId = "";
+  let firstTs = "";
+  let firstObjective = "";
+  const eventNames: string[] = [];
+
+  for (const { ev } of items) {
+    const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+    const evName = String(ev.event ?? "");
+    if (eventNames.length < 3 && evName) eventNames.push(evName);
+    if (!firstSessionId && typeof ev.sessionId === "string" && ev.sessionId.trim()) {
+      firstSessionId = ev.sessionId.trim();
+    }
+    if (!firstTs && typeof ev.timestamp === "string" && ev.timestamp.trim()) {
+      firstTs = ev.timestamp.trim();
+    }
+    if (!firstObjective) {
+      const mObj = typeof data.mission?.objective === "string" ? data.mission.objective.trim() : "";
+      const prompt =
+        evName === "input" && typeof data.text === "string"
+          ? data.text.trim()
+          : typeof data.prompt === "string"
+            ? data.prompt.trim()
+            : "";
+      firstObjective = mObj || prompt;
+    }
+
+    const candidateEntry =
+      (typeof data.messageEntryId === "string" && data.messageEntryId.trim()) ||
+      (typeof data.compactionEntryId === "string" && data.compactionEntryId.trim()) ||
+      "";
+    if (!firstEntryId && candidateEntry) {
+      firstEntryId = candidateEntry;
+    }
+
+    const candidateSpan =
+      (typeof ev.spanId === "string" && ev.spanId.trim()) ||
+      (typeof data.spanId === "string" && data.spanId.trim()) ||
+      "";
+    if (candidateSpan) {
+      if (!fallbackSpanId) fallbackSpanId = candidateSpan;
+      if (
+        !firstSpanId &&
+        (RUN_START_EVENTS.has(evName) || RUN_EXECUTION_EVENTS.has(evName) || evName === "agent_start")
+      ) {
+        firstSpanId = candidateSpan;
+      }
+    }
+  }
+
+  if (firstEntryId) return `e:${firstEntryId}`;
+  const chosenSpan = firstSpanId || fallbackSpanId;
+  if (chosenSpan) return `s:${chosenSpan}`;
+
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${firstSessionId}\n${firstTs}\n${eventNames.join(",")}\n${firstObjective}`)
+    .digest("hex")
+    .slice(0, 8);
+  return `h:${digest}`;
+}
+
+/**
+ * 按稳定 runId、历史 `#N` 序号或裸 traceId 安全匹配单次任务运行；
+ * 当给定具体 runId（含 `@` 或 `#`）而该轮已因轮转移除时返回 null，绝不误命中后续轮次。
+ */
+export function findTraceRunById(
+  traces: TraceRunSummary[],
+  rawQueryId: string | null | undefined,
+  preferredProjectCwd?: string
+): TraceRunSummary | null {
+  const queryId = String(rawQueryId ?? "").trim();
+  if (!queryId || traces.length === 0) return null;
+
+  const norm = (p?: string): string => (p ? p.replace(/\\/g, "/").toLowerCase() : "");
+  const normPref = norm(preferredProjectCwd);
+
+  const searchPool = (pool: TraceRunSummary[]): TraceRunSummary | null => {
+    const exactRun = pool.find((item) => (item.runId ?? item.traceId) === queryId);
+    if (exactRun) return exactRun;
+
+    const legacyHash = /^(.+)#(\d+)$/.exec(queryId);
+    if (legacyHash) {
+      const [, baseTraceId, rawIdx] = legacyHash;
+      const idxNum = Number(rawIdx);
+      return pool.find((item) => item.traceId === baseTraceId && item.runIndex === idxNum) ?? null;
+    }
+
+    if (!queryId.includes("@")) {
+      return pool.find((item) => item.traceId === queryId) ?? null;
+    }
+    return null;
+  };
+
+  if (normPref) {
+    const sameProjectPool = traces.filter((item) => !item.projectCwd || norm(item.projectCwd) === normPref);
+    return searchPool(sameProjectPool);
+  }
+  return searchPool(traces);
+}
+
 /**
  * 纯函数将 JSONL 遥测事件聚合为按「单次任务执行」切分的历史摘要、逐步时间线与工具执行路径。
  */
@@ -170,10 +275,19 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
   for (const [traceId, allItems] of buckets.entries()) {
     const runGroups = splitTraceIntoRuns(allItems);
     const totalRunsInTrace = runGroups.length;
+    const usedRunIds = new Set<string>();
 
     for (let runIdx = 0; runIdx < runGroups.length; runIdx += 1) {
       const items = runGroups[runIdx];
-      const runId = totalRunsInTrace > 1 ? `${traceId}#${runIdx + 1}` : traceId;
+      const baseAnchor = deriveStableRunAnchor(items);
+      let runId = `${traceId}@${baseAnchor}`;
+      if (usedRunIds.has(runId)) {
+        let collision = 2;
+        while (usedRunIds.has(`${runId}~${collision}`)) collision += 1;
+        runId = `${runId}~${collision}`;
+      }
+      usedRunIds.add(runId);
+      const runIndex = totalRunsInTrace > 1 ? runIdx + 1 : undefined;
       const rawEvents = items.map((entry) => entry.ev);
       const depthBySpan = computeSpanDepthMap(rawEvents);
 
@@ -588,6 +702,7 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
 
       summaries.push({
         runId,
+        ...(runIndex !== undefined ? { runIndex } : {}),
         traceId,
         ...(sessionId ? { sessionId } : {}),
         objective: objective || (sessionId ? `Session ${sessionId.slice(0, 8)}` : `Trace ${traceId.slice(0, 8)}`),

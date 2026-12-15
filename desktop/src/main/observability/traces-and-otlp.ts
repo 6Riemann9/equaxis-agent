@@ -58,7 +58,7 @@ import {
   clipPreviewText,
   extractEditableOtlp
 } from "./shared.js";
-import { aggregateTracesFromEvents, computeTraceDiff } from "./trace-aggregation.js";
+import { aggregateTracesFromEvents, computeTraceDiff, findTraceRunById } from "./trace-aggregation.js";
 import { getTraceTranscript } from "./transcript.js";
 import { buildTranscriptFromLlmPayloads, getTraceLlmPayloads } from "./llm-payloads.js";
 
@@ -402,7 +402,7 @@ export async function saveTraceRegressionCase(
     listObservabilityTraces(ctx, { cwd: resolvedCwd }),
     importRepoModule<ObservabilityPkgModule>("packages/observability/index.mjs", ctx.repoRoot)
   ]);
-  const sourceTrace = snapshot.traces.find((t) => t.runId === traceId || t.traceId === traceId);
+  const sourceTrace = findTraceRunById(snapshot.traces, traceId);
   const regressionsDir = path.dirname(snapshot.telemetryFile);
   const regressionsFile = path.join(regressionsDir, REGRESSIONS_FILE_NAME);
   fs.mkdirSync(regressionsDir, { recursive: true });
@@ -555,12 +555,25 @@ export async function saveTraceRegressionCase(
       };
     }
 
+    const redactIndexText = (rawText: string): string => {
+      if (!rawText) return "";
+      return String(obsMod.redactWithStats(rawText, { mode: "full" }).value);
+    };
+    const safeName = redactIndexText(name).trim().slice(0, 120) || "redacted-case";
+    const safePrompt = redactIndexText(prompt).slice(0, 8000);
+    const trimmedNotes = input.notes?.trim() ?? "";
+    const safeNotes = trimmedNotes ? redactIndexText(trimmedNotes).slice(0, 1000) : undefined;
+    const safeFailureSummary = sourceTrace?.failureSummary
+      ? redactIndexText(sourceTrace.failureSummary)
+      : undefined;
+
     const nextCase: TraceRegressionCase = {
       id: caseId,
-      name: name.slice(0, 120),
-      sourceTraceId: traceId,
+      name: safeName,
+      sourceTraceId: sourceTrace ? (sourceTrace.runId ?? sourceTrace.traceId) : traceId,
       ...(sourceTrace?.sessionId ? { sourceSessionId: sourceTrace.sessionId } : {}),
-      prompt: prompt.slice(0, 8000),
+      projectCwd: resolvedCwd,
+      prompt: safePrompt,
       ...(baselineModel ? { baselineModel } : {}),
       baselineStatus: sourceTrace?.status ?? "ok",
       baselineToolCalls: sourceTrace?.toolCalls ?? 0,
@@ -568,10 +581,10 @@ export async function saveTraceRegressionCase(
       baselineDurationMs: sourceTrace?.durationMs ?? 0,
       baselineCostUsd: sourceTrace?.costUsd ?? 0,
       baselineToolSequence: sourceTrace?.toolSequence ?? [],
-      ...(sourceTrace?.failureSummary ? { failureSummary: sourceTrace.failureSummary } : {}),
+      ...(safeFailureSummary ? { failureSummary: safeFailureSummary } : {}),
       expectedMaxFailures,
       ...(expectedMaxLatencyMs !== undefined ? { expectedMaxLatencyMs } : {}),
-      ...(input.notes?.trim() ? { notes: input.notes.trim().slice(0, 1000) } : {}),
+      ...(safeNotes ? { notes: safeNotes } : {}),
       ...snapshotMeta,
       createdAt: now,
       updatedAt: now
@@ -958,7 +971,7 @@ export async function exportOtlpTraces(
   } else {
     const tracesData = await listObservabilityTraces(ctx, { cwd: resolvedCwd });
     const targetTrace = input.traceId
-      ? tracesData.traces.find((item) => item.runId === input.traceId || item.traceId === input.traceId)
+      ? findTraceRunById(tracesData.traces, input.traceId)
       : tracesData.traces[0];
     if (targetTrace) {
       let transcript: TraceTranscriptResult | null = null;
@@ -1113,8 +1126,8 @@ export async function replayTraceTask(
   const baselineSnap = input.baselineTraceId
     ? await listObservabilityTraces(ctx, { cwd: resolvedCwd }).catch(() => null)
     : null;
-  const baselineTrace = input.baselineTraceId
-    ? baselineSnap?.traces.find((t) => t.runId === input.baselineTraceId || t.traceId === input.baselineTraceId)
+  const baselineTrace = input.baselineTraceId && baselineSnap
+    ? findTraceRunById(baselineSnap.traces, input.baselineTraceId) ?? undefined
     : undefined;
 
   const startedAtPerf = performance.now();

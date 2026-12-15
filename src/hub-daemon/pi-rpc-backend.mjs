@@ -10,11 +10,13 @@ import {
 } from "./security-utils.mjs";
 import {
   DEFAULT_PI_RPC_READY_TIMEOUT_MS,
+  applyEquaxisStatusEvent,
   buildPiRpcChildEnv,
   buildPiRpcSpawnArgs,
   countDiffLines,
   createBackendTurnWatchdog,
   deriveFallbackSessionSignature,
+  destroyStreamSafe,
   extractAskUserSkeleton,
   extractAskUserToolData,
   extractTextFromContent,
@@ -23,6 +25,7 @@ import {
   findMatchingSessionApprovalRule,
   flushPendingApprovalRuleSyncs,
   formatToolOutput,
+  formatTraceSyncKey,
   isApprovalDialogRequest,
   isAskUserDialogRequest,
   listPendingApprovalsSnapshot,
@@ -37,25 +40,10 @@ import {
   summarizeToolArgs,
   syncInitialModelAndThinking,
   syncPermissionModeViaRpc,
+  syncTraceContextViaRpc,
+  tryParseRpcJsonLine,
   waitForPiRpcReady
 } from "./rpc-helpers.mjs";
-
-function tryParseRpcJsonLine(line) {
-  try {
-    return JSON.parse(line);
-  } catch {
-    return null;
-  }
-}
-
-function destroyStreamSafe(stream) {
-  try {
-    stream?.destroy?.();
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /**
  * 创建 Hub 默认 Pi RPC 托管会话后端：直接驱动 `--mode rpc` 子进程并在 Hub 内管理审批与事件流。
@@ -97,6 +85,9 @@ export function createDefaultPiRpcSessionBackend({
   let sessionFile;
   let permissionMode = "default";
   let permissionModeSynced = true;
+  let supportsTraceCommand = null;
+  let syncedTraceKey = "";
+  let pendingTraceContext = null;
   let isRunning = false;
   let currentMessageId = null;
   let lastAssistantMessageId = null;
@@ -229,60 +220,16 @@ export function createDefaultPiRpcSessionBackend({
       return;
     }
     if (method === "setStatus" && raw.statusKey === "equaxis.event") {
-      const parsed = parseEquaxisStatusPayload(raw.statusKey, raw.statusText);
-      if (parsed.kind === "clear_approvals") {
-        stagedStructuredApprovals.length = 0;
-      } else if (parsed.kind === "approval_resolved") {
-        const resolved = parsed.resolved;
-        for (let i = stagedStructuredApprovals.length - 1; i >= 0; i -= 1) {
-          const item = stagedStructuredApprovals[i];
-          if (item.approvalId === resolved.approvalId) {
-            stagedStructuredApprovals.splice(i, 1);
-          }
-        }
-        const pendingKey = pendingApprovalDialogs.has(resolved.approvalId) ? resolved.approvalId : null;
-        if (pendingKey) {
-          const dialog = pendingApprovalDialogs.get(pendingKey);
-          if (dialog?.timer) clearTimeout(dialog.timer);
-          pendingApprovalDialogs.delete(pendingKey);
-          syncWatchdogHold();
-          if (
-            resolved.outcome === "approved" &&
-            resolved.rememberForSession &&
-            dialog?.signature
-          ) {
-            recordSessionApprovalRule(
-              sessionApprovalRules,
-              dialog.toolName,
-              dialog.signature,
-              sessionId
-            );
-          }
-          const decision =
-            resolved.outcome === "approved"
-              ? resolved.rememberForSession
-                ? "approve_session"
-                : "approve"
-              : "deny";
-          emit({
-            sessionId,
-            type: "approval_resolved",
-            id: dialog?.approvalId ?? resolved.approvalId,
-            decision,
-            outcome: resolved.outcome,
-            reason: resolved.reason
-          });
-        }
-      } else if (parsed.kind === "approval") {
-        stagedStructuredApprovals.push(parsed.structured);
-        if (stagedStructuredApprovals.length > 32) stagedStructuredApprovals.shift();
-      } else if (parsed.kind === "todo_updated") {
-        emit({ sessionId, type: "todo_updated", graph: parsed.graph });
-      } else if (parsed.kind === "swarm_updated") {
-        emit({ sessionId, type: "swarm_updated", overview: parsed.overview });
-      } else if (parsed.kind === "swarm_board_message") {
-        emit({ sessionId, type: "swarm_board_message", swarmId: parsed.swarmId, message: parsed.message });
-      }
+      applyEquaxisStatusEvent({
+        statusKey: raw.statusKey,
+        statusText: raw.statusText,
+        stagedStructuredApprovals,
+        pendingApprovalDialogs,
+        sessionApprovalRules,
+        sessionId,
+        syncWatchdogHold,
+        emit
+      });
       return;
     }
 
@@ -1043,6 +990,9 @@ export function createDefaultPiRpcSessionBackend({
       if ((tc?.parentSpanId || tc?.spanId) && !String(childEnv.EQUAXIS_PARENT_SPAN_ID ?? "").trim()) {
         childEnv.EQUAXIS_PARENT_SPAN_ID = String(tc.parentSpanId ?? tc.spanId).trim();
       }
+      syncedTraceKey = formatTraceSyncKey(tc);
+      supportsTraceCommand = null;
+      pendingTraceContext = null;
 
       const spawned = spawnImpl(process.execPath, args, {
         cwd: resolvedCwd,
@@ -1207,6 +1157,9 @@ export function createDefaultPiRpcSessionBackend({
       toolMessageByCallId.clear();
       sessionApprovalRules.length = 0;
       pendingApprovalRuleSyncCommands.length = 0;
+      supportsTraceCommand = null;
+      syncedTraceKey = "";
+      pendingTraceContext = null;
       isRunning = false;
 
       destroyStreamSafe(target?.stdin);
@@ -1250,6 +1203,15 @@ export function createDefaultPiRpcSessionBackend({
           isRunning: false,
           activeToken
         });
+      }
+      const nextTrace = params?.traceContext ?? pendingTraceContext;
+      if (nextTrace?.traceId) {
+        if (!isRunning && !msgText.trimStart().startsWith("/")) {
+          pendingTraceContext = null;
+          await api.setTraceContext(nextTrace);
+        } else {
+          pendingTraceContext = nextTrace;
+        }
       }
       lastPromptResponseSettledCounter = null;
       let startSeqBefore = agentStartCounter;
@@ -1366,6 +1328,14 @@ export function createDefaultPiRpcSessionBackend({
       if (killedOnTimeout) {
         emitExit({ code: null, signal: "SIGKILL" });
       }
+    },
+    async setTraceContext(traceContext) {
+      if (!traceContext?.traceId) return false;
+      if (!api.isAlive() || isRunning) { pendingTraceContext = traceContext; return false; }
+      const res = await syncTraceContextViaRpc({ sendRpc, traceContext, supportsTraceCommand, syncedTraceKey });
+      supportsTraceCommand = res.supportsTraceCommand;
+      syncedTraceKey = res.traceKey;
+      return res.synced;
     },
     async setMode(mode) {
       if (permissionMode === mode && permissionModeSynced && api.isAlive()) return true;

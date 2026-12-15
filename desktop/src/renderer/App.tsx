@@ -472,10 +472,12 @@ export const App: React.FC = () => {
     };
   }, [draggingSidebar, setSidebarWidth]);
 
-  // 窄窗口保护：确保主路由区域至少保留 380px
+  // 窄窗口保护：确保主路由区域至少保留 380px，并在 <1120px 窄屏时优雅收窄默认侧栏至 <=204px
   const minMainWidth = 380;
   const maxAllowedSidebar = Math.max(200, viewportWidth - minMainWidth);
-  const openSidebarWidth = Math.min(sidebarWidth, maxAllowedSidebar);
+  const narrowSidebarCap =
+    viewportWidth > 0 && viewportWidth < 1120 ? Math.min(204, maxAllowedSidebar) : maxAllowedSidebar;
+  const openSidebarWidth = Math.min(sidebarWidth, narrowSidebarCap);
 
   const renderMainRoute = () => {
     if (paActiveNodeId !== "local") {

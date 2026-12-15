@@ -68,10 +68,42 @@ export function createSpanTracker({
   const activeByKey = new Map();
   const keyOrder = [];
   const cap = Number.isInteger(maxActiveSpans) && maxActiveSpans > 0 ? maxActiveSpans : 256;
-  const fallbackTraceId = isValidTraceId(defaultTraceId) ? defaultTraceId.toLowerCase() : generateTraceId();
-  const fallbackParentSpanId = isValidSpanId(defaultParentSpanId)
+  let fallbackTraceId = isValidTraceId(defaultTraceId) ? defaultTraceId.toLowerCase() : generateTraceId();
+  let fallbackParentSpanId = isValidSpanId(defaultParentSpanId)
     ? defaultParentSpanId.toLowerCase()
     : undefined;
+  let fallbackSessionId =
+    typeof defaultSessionId === "string" && defaultSessionId.trim()
+      ? defaultSessionId.trim()
+      : undefined;
+
+  function setTraceContext(next = {}) {
+    if (!next || typeof next !== "object") {
+      return {
+        traceId: fallbackTraceId,
+        parentSpanId: fallbackParentSpanId,
+        sessionId: fallbackSessionId
+      };
+    }
+    if (isValidTraceId(next.traceId)) {
+      fallbackTraceId = next.traceId.trim().toLowerCase();
+    }
+    if (Object.hasOwn(next, "parentSpanId")) {
+      fallbackParentSpanId = isValidSpanId(next.parentSpanId)
+        ? next.parentSpanId.trim().toLowerCase()
+        : undefined;
+    } else if (isValidSpanId(next.spanId)) {
+      fallbackParentSpanId = next.spanId.trim().toLowerCase();
+    }
+    if (typeof next.sessionId === "string" && next.sessionId.trim()) {
+      fallbackSessionId = next.sessionId.trim();
+    }
+    return {
+      traceId: fallbackTraceId,
+      parentSpanId: fallbackParentSpanId,
+      sessionId: fallbackSessionId
+    };
+  }
 
   function removeKey(key) {
     activeByKey.delete(key);
@@ -115,7 +147,7 @@ export function createSpanTracker({
       name: String(opts.name ?? "span").trim() || "span",
       kind: opts.kind ?? "INTERNAL",
       source: String(opts.source ?? defaultSource).trim() || defaultSource,
-      sessionId: opts.sessionId ?? defaultSessionId,
+      sessionId: opts.sessionId ?? fallbackSessionId,
       startedAtMs,
       attributes:
         opts.attributes && typeof opts.attributes === "object" && !Array.isArray(opts.attributes)
@@ -196,7 +228,16 @@ export function createSpanTracker({
   }
 
   return {
-    defaultTraceId: fallbackTraceId,
+    get defaultTraceId() {
+      return fallbackTraceId;
+    },
+    get defaultParentSpanId() {
+      return fallbackParentSpanId;
+    },
+    get defaultSessionId() {
+      return fallbackSessionId;
+    },
+    setTraceContext,
     startSpan,
     getActiveSpan(key) {
       return activeByKey.get(String(key ?? ""))?.handle ?? null;

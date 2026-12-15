@@ -16,7 +16,8 @@ const {
   analyzeTraceLocally,
   computeNewMessageStartIndex,
   computeTraceDiff,
-  extractTraceTranscriptFromEntries
+  extractTraceTranscriptFromEntries,
+  findTraceRunById
 } = await loadMainModule("observability-service");
 
 const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
@@ -3512,4 +3513,287 @@ test("Wave 4 Observability: Rewind 累计成本基线重置、OTLP 区分 provid
   assert.equal(diagRes.aiDiagnosis?.ok, true, "deep AI diagnosis must wait through willRetry");
   assert.equal(diagAborts, 0);
   assert.match(diagRes.aiDiagnosis?.content ?? "", /重试后恢复正常/);
+});
+
+test("P0-1: 回归用例索引与快照统一脱敏落盘，且表单回放/保存锁定来源项目防跨项目串台", async (t) => {
+  const tmpDir = makeTempDir(t, "eq-obs-p0-1-");
+  const cwd = path.join(tmpDir, "proj-a");
+  const stateDir = path.join(tmpDir, "state");
+  const telemetryDir = path.join(cwd, ".equaxis", "runtime", "telemetry");
+  fs.mkdirSync(telemetryDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(cwd, ".equaxis", "equaxis.json"),
+    JSON.stringify({ observability: { storage: "workspace" } }),
+    "utf8"
+  );
+
+  const traceId = "aa11bb22cc33dd44ee55ff6677889900";
+  const secretKey = "sk-proj-IndexLeakSecretToken999988887777";
+  const secretBearer = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.indexpayload.sig";
+  fs.writeFileSync(
+    path.join(telemetryDir, "events.jsonl"),
+    [
+      JSON.stringify({
+        timestamp: "2026-12-15T08:00:00.000Z",
+        source: "reliability",
+        event: "input",
+        kind: "lifecycle",
+        level: "info",
+        sessionId: "sess-p0-1",
+        traceId,
+        data: { text: `执行检查 ${secretKey}` }
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-15T08:00:01.000Z",
+        source: "reliability",
+        event: "tool_execution_end",
+        kind: "tool",
+        level: "error",
+        status: "error",
+        sessionId: "sess-p0-1",
+        traceId,
+        data: { toolName: "bash", toolCallId: "tc-p0-1", isError: true, error: `Denied with ${secretBearer}` }
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-15T08:00:02.000Z",
+        source: "reliability",
+        event: "agent_settled",
+        kind: "lifecycle",
+        level: "info",
+        sessionId: "sess-p0-1",
+        traceId,
+        data: { mission: { objective: "安全检查" } }
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const runtime = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: cwd,
+    piAgentHomeDir: cwd,
+    settingsFile: path.join(stateDir, "desktop-settings.json"),
+    projectsFile: path.join(stateDir, "projects.json"),
+    uiStateFile: path.join(stateDir, "ui.json"),
+    autoStartCompanionWorker: false,
+    autoStartScheduleRunner: false
+  });
+  t.after(() => runtime.dispose());
+
+  const saved = await runtime.rpcHandlers.observabilityRegressionSave({
+    cwd,
+    traceId,
+    name: `泄漏标题 ${secretKey}`,
+    prompt: `使用凭据 ${secretKey} 和 ${secretBearer} 请求接口`,
+    notes: `备注排查 ${secretBearer}`
+  });
+  assert.equal(saved.length, 1);
+  assert.equal(path.resolve(saved[0].projectCwd ?? ""), path.resolve(cwd));
+
+  const regFileText = fs.readFileSync(path.join(telemetryDir, "trace-regressions.json"), "utf8");
+  assert.equal(regFileText.includes(secretKey), false, "trace-regressions.json 不得保存明文 API Key");
+  assert.equal(regFileText.includes(secretBearer), false, "trace-regressions.json 不得保存明文 Bearer Token");
+
+  // 验证前端表单目标锁定纯函数（打开 A 表单后即使 activeTrace 切换到 B，仍锁定 A；找不到 Trace 时仍保留 case.projectCwd）
+  await build({
+    entryPoints: {
+      regHelpers: path.join(
+        desktopRoot,
+        "src",
+        "renderer",
+        "components",
+        "observability",
+        "trace-regression-helpers.tsx"
+      )
+    },
+    outdir: uiTmpDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    platform: "browser",
+    format: "esm",
+    target: "es2022",
+    tsconfig: path.join(desktopRoot, "tsconfig.json"),
+    external: ["react", "react/*", "lucide-react"],
+    logLevel: "silent"
+  });
+  const helpers = await import(pathToFileURL(path.join(uiTmpDir, "regHelpers.mjs")).href);
+
+  const projACwd = path.join(tmpDir, "project-alpha");
+  const projBCwd = path.join(tmpDir, "project-beta");
+  const traceA = {
+    traceId: "trace-shared-id",
+    runId: "trace-shared-id@runA",
+    projectCwd: projACwd,
+    projectName: "Alpha",
+    objective: "Prompt A",
+    startedAt: "2026-12-15T01:00:00Z",
+    endedAt: "2026-12-15T01:00:01Z",
+    durationMs: 1000,
+    status: "ok",
+    eventCount: 1,
+    turnCount: 1,
+    llmCalls: 1,
+    toolCalls: 0,
+    toolErrors: 0,
+    blockedCalls: 0,
+    slowToolCalls: 0,
+    maxToolLatencyMs: null,
+    avgToolLatencyMs: null,
+    p95ToolLatencyMs: null,
+    costUsd: 0,
+    usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, totalTokens: 0 },
+    prefixAvgRatio: null,
+    toolSequence: [],
+    steps: []
+  };
+  const traceB = {
+    ...traceA,
+    runId: "trace-shared-id@runB",
+    projectCwd: projBCwd,
+    projectName: "Beta",
+    objective: "Prompt B"
+  };
+
+  const locked = helpers.lockTargetFromTrace(traceA, projBCwd);
+  assert.equal(locked.cwd, projACwd);
+  assert.equal(locked.traceId, "trace-shared-id@runA");
+  assert.equal(locked.label, "Alpha");
+
+  // 用例属于 project-alpha 但 traces 列表中仅剩 project-beta 的同 traceId：绝不错误匹配到 Beta
+  const missingSourceReplay = helpers.resolveSavedCaseReplayTarget(
+    {
+      sourceTraceId: "trace-shared-id",
+      projectCwd: projACwd,
+      prompt: "已保存回归提示词"
+    },
+    [traceB],
+    projBCwd
+  );
+  assert.equal(missingSourceReplay.matchedTrace, null);
+  assert.equal(missingSourceReplay.target.cwd, projACwd);
+  assert.equal(missingSourceReplay.target.traceId, "trace-shared-id");
+});
+
+test("P1-1: 稳定 runId 锚点在同 traceId 追加新轮次与早期日志轮转淘汰后不漂移、不误命中后续轮次", () => {
+  const traceId = "1234567890abcdef1234567890abcdef";
+  const round1Events = [
+    {
+      timestamp: "2026-12-15T01:00:00.000Z",
+      event: "agent_requested",
+      sessionId: "sess-stable-1",
+      traceId,
+      spanId: "aaaa1111aaaa1111",
+      data: { prompt: "第一轮任务" }
+    },
+    {
+      timestamp: "2026-12-15T01:00:01.000Z",
+      event: "turn_end",
+      sessionId: "sess-stable-1",
+      traceId,
+      spanId: "aaaa1111aaaa1111",
+      data: { messageEntryId: "entry-msg-r1", mission: { objective: "第一轮任务" }, costUsd: 0.001 }
+    },
+    {
+      timestamp: "2026-12-15T01:00:02.000Z",
+      event: "agent_settled",
+      sessionId: "sess-stable-1",
+      traceId,
+      data: { mission: { objective: "第一轮任务" } }
+    }
+  ];
+  const round2Events = [
+    {
+      timestamp: "2026-12-15T02:00:00.000Z",
+      event: "agent_requested",
+      sessionId: "sess-stable-1",
+      traceId,
+      spanId: "bbbb2222bbbb2222",
+      data: { prompt: "第二轮任务" }
+    },
+    {
+      timestamp: "2026-12-15T02:00:01.000Z",
+      event: "turn_end",
+      sessionId: "sess-stable-1",
+      traceId,
+      spanId: "bbbb2222bbbb2222",
+      data: { messageEntryId: "entry-msg-r2", mission: { objective: "第二轮任务" }, costUsd: 0.002 }
+    },
+    {
+      timestamp: "2026-12-15T02:00:02.000Z",
+      event: "agent_settled",
+      sessionId: "sess-stable-1",
+      traceId,
+      data: { mission: { objective: "第二轮任务" } }
+    }
+  ];
+  const round3Events = [
+    {
+      timestamp: "2026-12-15T03:00:00.000Z",
+      event: "agent_requested",
+      sessionId: "sess-stable-1",
+      traceId,
+      spanId: "cccc3333cccc3333",
+      data: { prompt: "第三轮任务" }
+    },
+    {
+      timestamp: "2026-12-15T03:00:01.000Z",
+      event: "turn_end",
+      sessionId: "sess-stable-1",
+      traceId,
+      spanId: "cccc3333cccc3333",
+      data: { messageEntryId: "entry-msg-r3", mission: { objective: "第三轮任务" }, costUsd: 0.003 }
+    },
+    {
+      timestamp: "2026-12-15T03:00:02.000Z",
+      event: "agent_settled",
+      sessionId: "sess-stable-1",
+      traceId,
+      data: { mission: { objective: "第三轮任务" } }
+    }
+  ];
+
+  // 1) 初始仅有一轮
+  const onlyR1 = aggregateTracesFromEvents(round1Events);
+  assert.equal(onlyR1.length, 1);
+  const r1Id = onlyR1[0].runId;
+  assert.ok(r1Id && r1Id.includes("@e:entry-msg-r1"));
+
+  // 2) 追加第二轮后，第 1 轮 runId 必须完全保持不变，不能从裸 traceId 漂移为 #1
+  const r1AndR2 = aggregateTracesFromEvents([...round1Events, ...round2Events]);
+  assert.equal(r1AndR2.length, 2);
+  const foundR1AfterAppend = findTraceRunById(r1AndR2, r1Id);
+  assert.equal(foundR1AfterAppend?.objective, "第一轮任务");
+  assert.equal(foundR1AfterAppend?.runId, r1Id);
+  const r2Summary = r1AndR2.find((t) => t.objective === "第二轮任务");
+  assert.ok(r2Summary?.runId && r2Summary.runId !== r1Id);
+  const r2Id = r2Summary.runId;
+
+  // 3) 第一轮日志被轮转淘汰，仅剩第二轮和第三轮：
+  //    - 第二轮 runId 必须完全不变；
+  //    - 用旧 r1Id 查找必须返回 null，绝不能误命中第二轮！
+  const afterRotation = aggregateTracesFromEvents([...round2Events, ...round3Events]);
+  assert.equal(afterRotation.length, 2);
+  assert.equal(findTraceRunById(afterRotation, r1Id), null, "第 1 轮轮转丢失后，旧 r1Id 绝不能误命中第 2 轮");
+  assert.equal(findTraceRunById(afterRotation, `${traceId}#1`)?.objective, "第二轮任务"); // legacy #1 映射第 1 个剩余多轮展示位，而稳定 runId 不会误撞
+  const foundR2AfterRotate = findTraceRunById(afterRotation, r2Id);
+  assert.equal(foundR2AfterRotate?.objective, "第二轮任务");
+  assert.equal(foundR2AfterRotate?.runId, r2Id);
+
+  // 4) 无 entryId / spanId 的纯合成事件也应凭借内容哈希保持稳定
+  const anon1 = [
+    { timestamp: "2026-12-15T04:00:00Z", event: "input", traceId: "tr-anon", data: { text: "A" } },
+    { timestamp: "2026-12-15T04:00:00.500Z", event: "turn_end", traceId: "tr-anon", data: { mission: { objective: "A" } } },
+    { timestamp: "2026-12-15T04:00:01Z", event: "agent_settled", traceId: "tr-anon", data: {} }
+  ];
+  const anon2 = [
+    { timestamp: "2026-12-15T05:00:00Z", event: "input", traceId: "tr-anon", data: { text: "B" } },
+    { timestamp: "2026-12-15T05:00:00.500Z", event: "turn_end", traceId: "tr-anon", data: { mission: { objective: "B" } } },
+    { timestamp: "2026-12-15T05:00:01Z", event: "agent_settled", traceId: "tr-anon", data: {} }
+  ];
+  const anonSingleId = aggregateTracesFromEvents(anon1)[0].runId;
+  const anonDouble = aggregateTracesFromEvents([...anon1, ...anon2]);
+  assert.equal(findTraceRunById(anonDouble, anonSingleId)?.objective, "A");
+  const anonRotated = aggregateTracesFromEvents(anon2);
+  assert.equal(findTraceRunById(anonRotated, anonSingleId), null);
 });

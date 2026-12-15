@@ -42,6 +42,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     services.status.set(ctx, STATUS_KEY, `Equaxis ${state.mode}${activePerm ? ` (${activePerm})` : ""} · ${state.phase}${risk} · blocked ${state.blockedCalls}`);
   };
   const statePersist = createStatePersistController({ append: (snap) => pi.appendEntry(STATE_ENTRY, snap) });
+  statePersist.reset(state);
   const saveState = () => statePersist.maybeSave(state, { force: true });
   const recordBlockedL1 = (ctx: ExtensionContext, event: { toolCallId: string; toolName: string }, classification: { risk: string; reason: string }, blockReason: string) => {
     if (!recordL1GateDecision({ projectRoot: services.paths.workspace, traceDir: config.traceDir, toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, reason: `blocked: ${blockReason.slice(0, 200)}`, config, sessionId: ctx?.sessionManager?.getSessionId?.(), decision: "block" })) trace(ctx, "l1_audit_write_failed", { kind: "policy", level: "warn", toolName: event.toolName, toolCallId: event.toolCallId });

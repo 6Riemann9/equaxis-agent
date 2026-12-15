@@ -60,6 +60,11 @@ function createFakeBackend(overrides = {}) {
       boundSessionId = sid;
       calls.push({ op: "setSessionId", sid });
     },
+    setTraceContext: async (traceContext) => {
+      calls.push({ op: "setTraceContext", traceContext });
+      if (overrides.onSetTraceContext) return await overrides.onSetTraceContext(traceContext);
+      return true;
+    },
     start: async (opts) => {
       calls.push({ op: "start", opts });
       if (overrides.onStart) await overrides.onStart(opts);
@@ -590,4 +595,236 @@ test("P2-4: scripts/equaxis.mjs 单传 --model 不强注默认 --provider，且 
       `${resumeArgs.join(" ")} 不得注入默认 --thinking`
     );
   }
+});
+
+test("P1-2: 常驻 Pi RPC 逐轮同步 traceContext、warmPool.claim 热认领同步，以及 TelemetryHub + equaxis-trace 真实双轮落盘验证", async (t) => {
+  const { EventEmitter } = await import("node:events");
+  const { createDefaultPiRpcSessionBackend } = await import("../src/hub-daemon/pi-rpc-backend.mjs");
+  const { registerHarnessCommands } = await import("../src/harness/session-state.mjs");
+  const { createExtensionRuntimeServices, resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
+
+  const traceA = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+  const spanP1 = "1111111111111111";
+  const traceB = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+  const spanP2 = "2222222222222222";
+  const warmTrace = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+  const warmSpan = "3333333333333333";
+
+  // 1) PiRpcBackend 常驻进程连续两轮发送：每轮 prompt 前发送 /equaxis-trace context，不污染实际 prompt 报文
+  const tmpDir = makeTempDir(t, "eq-trace-prop-");
+  const fakeCli = path.join(tmpDir, "fake-cli.mjs");
+  fs.writeFileSync(fakeCli, "// fake\n", "utf8");
+  const sentPrompts = [];
+  let getCommandsCount = 0;
+
+  const backend = createDefaultPiRpcSessionBackend({
+    cliPath: fakeCli,
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.pid = 777777;
+      child.exitCode = null;
+      child.signalCode = null;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = new EventEmitter();
+      child.stdin.writable = true;
+      child.stdin.write = (chunk) => {
+        for (const line of String(chunk).split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const cmd = JSON.parse(trimmed);
+          const emitStdout = (obj) =>
+            queueMicrotask(() => child.stdout.emit("data", `${JSON.stringify(obj)}\n`));
+          if (cmd.type === "get_state") {
+            emitStdout({ id: cmd.id, type: "response", command: "get_state", success: true, data: {} });
+          } else if (cmd.type === "get_commands") {
+            getCommandsCount += 1;
+            emitStdout({
+              id: cmd.id,
+              type: "response",
+              command: "get_commands",
+              success: true,
+              data: { commands: [{ name: "equaxis-trace" }, { name: "mode" }] }
+            });
+          } else if (cmd.type === "prompt") {
+            sentPrompts.push(cmd);
+            if (cmd.message.startsWith("/equaxis-trace ")) {
+              emitStdout({
+                id: cmd.id,
+                type: "response",
+                command: "prompt",
+                success: true,
+                data: { disposition: "handled" }
+              });
+            } else {
+              emitStdout({
+                id: cmd.id,
+                type: "response",
+                command: "prompt",
+                success: true,
+                data: { disposition: "started" }
+              });
+              queueMicrotask(() => {
+                child.stdout.emit("data", `${JSON.stringify({ type: "agent_start" })}\n`);
+                child.stdout.emit("data", `${JSON.stringify({ type: "agent_end", messages: [] })}\n`);
+                child.stdout.emit("data", `${JSON.stringify({ type: "agent_settled", aborted: false })}\n`);
+              });
+            }
+          }
+        }
+        return true;
+      };
+      child.stdin.end = () => {};
+      child.stdin.destroy = () => {};
+      child.kill = () => {
+        child.exitCode = 0;
+        queueMicrotask(() => child.emit("exit", 0, null));
+        return true;
+      };
+      return child;
+    }
+  });
+  t.after(() => backend.stop());
+
+  await backend.start({
+    cwd: tmpDir,
+    sessionId: "sess-trace-prop",
+    traceContext: { traceId: traceA, parentSpanId: spanP1 }
+  });
+
+  // 首轮上下文与启动环境变量一致，不重复下发冗余同步
+  await backend.prompt({
+    message: "第一轮请求",
+    traceContext: { traceId: traceA, parentSpanId: spanP1 }
+  });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // 第二轮切换到新 traceId / parentSpanId，同一常驻进程必须热同步 /equaxis-trace context，且相同 key 后不重复发
+  await backend.prompt({
+    message: "第二轮请求",
+    traceContext: { traceId: traceB, parentSpanId: spanP2 }
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  await backend.prompt({
+    message: "第三轮复用同上下文",
+    traceContext: { traceId: traceB, parentSpanId: spanP2 }
+  });
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(getCommandsCount, 1, "get_commands 探测结果应缓存，不每轮重复探测");
+  const syncCmds = sentPrompts.filter((p) => p.message.startsWith("/equaxis-trace context"));
+  assert.deepEqual(
+    syncCmds.map((c) => c.message),
+    [`/equaxis-trace context ${traceB} ${spanP2}`]
+  );
+  const userPrompts = sentPrompts.filter((p) => !p.message.startsWith("/equaxis-trace "));
+  assert.deepEqual(
+    userPrompts.map((p) => ({ type: p.type, message: p.message, hasTraceContext: "traceContext" in p })),
+    [
+      { type: "prompt", message: "第一轮请求", hasTraceContext: false },
+      { type: "prompt", message: "第二轮请求", hasTraceContext: false },
+      { type: "prompt", message: "第三轮复用同上下文", hasTraceContext: false }
+    ]
+  );
+
+  // 2) warmPool.claim 命中预热会话时，managed-sessions 必须立即把认领方 reqTrace 同步给预热后端
+  const warmCwd = makeTempDir(t, "eq-warm-trace-");
+  const warmBackends = [];
+  const registry = createManagedSessionRegistry({
+    sessionBackendFactory: async (ctx) => {
+      const b = createFakeBackend({ sessionId: ctx.sessionId || "warm-slot" });
+      warmBackends.push(b);
+      return b;
+    },
+    eventBuffer: createManagedEventBuffer(),
+    runtimeState: { detachedSessions: [] },
+    storage: { appendLog() {} },
+    token: "tok-warm-trace",
+    isSandboxed: () => false
+  });
+  t.after(() => registry.stopAllManagedSessions());
+
+  const warmed = await registry.prewarmSession({ cwd: warmCwd, permissionMode: "default" });
+  assert.equal(warmed, true);
+  assert.equal(warmBackends.length, 1);
+
+  await registry.ensureManagedSession({
+    sessionId: "claimed-sess-1",
+    cwd: warmCwd,
+    permissionMode: "default",
+    traceContext: { traceId: warmTrace, parentSpanId: warmSpan }
+  });
+  const syncCall = warmBackends[0].calls.find((c) => c.op === "setTraceContext");
+  assert.deepEqual(syncCall?.traceContext, { traceId: warmTrace, parentSpanId: warmSpan });
+
+  // 3) 真实 TelemetryHub + registerHarnessCommands(/equaxis-trace context) 双轮 JSONL 落盘与 env 继承验证
+  const rtWorkspace = makeTempDir(t, "eq-rt-trace-sync-");
+  fs.mkdirSync(path.join(rtWorkspace, ".equaxis"), { recursive: true });
+  fs.writeFileSync(
+    path.join(rtWorkspace, ".equaxis", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, observability: { storage: "workspace" } }),
+    "utf8"
+  );
+  const prevEnvTrace = process.env.EQUAXIS_TRACE_ID;
+  const prevEnvParent = process.env.EQUAXIS_PARENT_SPAN_ID;
+  t.after(async () => {
+    if (prevEnvTrace === undefined) delete process.env.EQUAXIS_TRACE_ID;
+    else process.env.EQUAXIS_TRACE_ID = prevEnvTrace;
+    if (prevEnvParent === undefined) delete process.env.EQUAXIS_PARENT_SPAN_ID;
+    else process.env.EQUAXIS_PARENT_SPAN_ID = prevEnvParent;
+    await resetTelemetryHubs();
+  });
+
+  const svc = createExtensionRuntimeServices({
+    cwd: rtWorkspace,
+    extensionId: "reliability",
+    persist: true
+  });
+  svc.configure(rtWorkspace);
+  const cmds = new Map();
+  const cmdNotices = [];
+  registerHarnessCommands(
+    { registerCommand: (name, def) => cmds.set(name, def) },
+    {
+      getState: () => ({ mode: "enforce", mission: {} }),
+      getConfig: () => svc.config,
+      getTraceFile: () => svc.paths.telemetryFile,
+      getTelemetry: () => svc.telemetry,
+      getWorkspace: () => rtWorkspace,
+      saveState: () => {},
+      trace: svc.trace.record,
+      updateStatus: () => {}
+    }
+  );
+  const cmdCtx = {
+    cwd: rtWorkspace,
+    sessionManager: { getSessionId: () => "sess-live-sync" },
+    ui: { notify: (m) => cmdNotices.push(m) }
+  };
+
+  await cmds.get("equaxis-trace").handler(`context ${traceA} ${spanP1}`, cmdCtx);
+  assert.equal(process.env.EQUAXIS_TRACE_ID, traceA);
+  assert.equal(process.env.EQUAXIS_PARENT_SPAN_ID, spanP1);
+  const span1 = svc.telemetry.startSpan({ name: "turn 1" });
+  span1.end();
+  svc.trace.record(cmdCtx, "turn_end", { kind: "llm", spanId: span1.spanId, turnIndex: 1 });
+
+  await cmds.get("equaxis-trace").handler(`context ${traceB} ${spanP2}`, cmdCtx);
+  assert.equal(process.env.EQUAXIS_TRACE_ID, traceB);
+  assert.equal(process.env.EQUAXIS_PARENT_SPAN_ID, spanP2);
+  const span2 = svc.telemetry.startSpan({ name: "turn 2" });
+  span2.end();
+  svc.trace.record(cmdCtx, "turn_end", { kind: "llm", spanId: span2.spanId, turnIndex: 2 });
+
+  assert.equal(cmdNotices.length, 0, "内部 context 同步指令不得弹出桌面 UI notify");
+  const lines = fs
+    .readFileSync(svc.paths.telemetryFile, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => JSON.parse(line));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].traceId, traceA);
+  assert.equal(lines[0].parentSpanId, spanP1);
+  assert.equal(lines[1].traceId, traceB);
+  assert.equal(lines[1].parentSpanId, spanP2);
 });

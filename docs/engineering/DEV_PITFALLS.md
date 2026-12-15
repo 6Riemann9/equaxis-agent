@@ -342,18 +342,19 @@
 
 ---
 
-## 十一、当前已知未决隐患与刻意保留的边界（截至 2026-12-15）
+## 十一、当前已知未决隐患、已闭环归档与刻意保留的边界（截至 2026-12-15）
 
-下面几项**尚未修复或属于有意保留的边界**，后续接手时请先核对，不要误判为已解决，也不要盲目推翻设计前提。
+下面先列出已解决闭环的历史隐患及本次 PR 二次核对固化的防回归红线，再列出尚待产品拍板的边界与刻意保留的平台特性，后续接手时请先核对，不要误判或盲目推翻设计前提。
 
-### 待修 Bug（2026-12-15 实锤，当前工作树仍存在）
+### 已解决闭环（2026-12-15 PR 核对验证通过）
 
-1. **`packages/observability/otlp.mjs:283` 未拦截 `redactionMode = "disabled"`（安全隐患）**  
-   `otlp-extended.mjs:273` 与 `diagnostics.mjs:29` 都把 `"disabled"` 强制升格回 `"full"`，但运行期 `extension-runtime-services.mjs:264` 实际调用的 `createOtlpHttpExporter` 直接使用 `options.redactionMode ?? "full"`，若传入 `"disabled"` 会绕过正则脱敏。
-2. **`desktop/src/main/observability-service.ts:2131` `workspace` 存储模式拼错回落目录**  
-   用 `path.dirname(snap.dir)` 拼接 `memory/transcripts`，在 `observability.storage === "workspace"` 时拼成 `.equaxis/runtime/memory/transcripts`，与真实目录 `.equaxis/memory/transcripts` 错位。
-3. **`desktop/src/renderer/components/observability/TraceRegressionPanel.tsx:461-477` 预填截断原文**  
-   打开重跑（Replay）与保存回归用例弹窗时直接预填 `160` 字截断的 `trace.objective`，未优先取已联查到的完整 `transcript.userPrompt`。
+1. **`packages/observability/otlp.mjs` 全出口强制升级 `redactionMode = "disabled"`**：`prepareSpanAttributes`、`stripSourceBodyAndRedact`、`spanToOtlpJson`、`buildOtlpTracesPayload` 与 `createOtlpHttpExporter` 均已统一经 `enforceOtlpRedactionMode()` 兜底强制按 `"full"` 脱敏，并由 `tests/observability-kernel.test.mjs` 回归锁定。
+2. **`desktop/src/main/observability/transcript.ts` 兼容 `workspace` 与 `project-global` 两种 `memory/transcripts` 存储布局**：不再错拼 `.equaxis/runtime/memory/transcripts`，按存储模式精准寻址 `.equaxis/memory/transcripts` 与 `<telemetry父目录>/memory/transcripts`。
+3. **`TraceRegressionPanel.tsx` 优先取完整 `transcript.userPrompt` 预填重跑/保存表单**：不再退回 160 字截断的 `trace.objective`。
+4. **Trace 回归用例脱敏与跨项目表单锁定**：`saveTraceRegressionCase` 在写 `trace-regressions.json` 索引前强制经 `redactWithStats(..., { mode: "full" })` 脱敏 `name`/`prompt`/`notes`/`failureSummary` 并持久化真实 `projectCwd`/`sourceTraceId`；前端打开保存/重跑弹窗时锁定提交时的目标上下文并在找不到原 Trace 时保留已保存用例自身的 `projectCwd`。
+5. **Harness 终态持久化收敛（`flushIfDirty` + 深拷贝隔离 + `reset` 基线）**：`persistedHarnessState()` 对 `mission` 和 `costWarnedThresholds` 隔离活引用；`createStatePersistController` 构造后必须 `reset(state)` 建立首轮基线，且 `flushIfDirty()` 在节流窗口外比对完整持久化 JSON 确保 `completed` / `aborted` / 制动状态 100% 落盘。
+6. **不可变 Trace 轮次锚点 & Desktop→Hub→常驻/预热 Pi RPC 逐轮 `traceContext` 传播**：单轮以 `messageEntryId` / `compactionEntryId` / `spanId` / 内容哈希生成稳定 `${traceId}@${anchor}` 锚点取代易漂移的 `#N` 下标，严格按精确 ID（并可选匹配项目）寻址；Hub 复用白名单 `/equaxis-trace context` 命令实时热同步 `TelemetryHub` 与 `EQUAXIS_*` 环境，同时覆盖 `warmPool` 预热认领的进程。
+7. **终端增量游标 + ConPTY 混合帧保留 + 多窗格缩放保护 + PA Socket 跨等待世代锁**：`TerminalTabItem` 维护单调 `outputCursor` 并按 `12,000` 缓冲上限增量裁剪，`filterConptyReplayFrame` 仅剥离纯 DSR/CPR 控制帧而保留夹带真实报错的混合输出；Split 工作区在面板宽度/高度跌破可用下限时自动收拢为 `workspace-stacked-tabs` 标签页；`PaFleetManager`（含 `pa-fleet/socket-connect.ts`）对异步建连、重连定时器与 WebSocket `open/message/error/close` 回调全量强制比对 `epoch` 与当前 socket 引用。
 
 ### 待拍板产品边界（Observations）
 
