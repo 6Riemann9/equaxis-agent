@@ -1,0 +1,684 @@
+import type {
+  TraceDiffSummary,
+  TracePathStepDiff,
+  TraceRunStatus,
+  TraceRunSummary,
+  TraceStepItem,
+  TraceTokenUsage
+} from "../../shared/protocol.js";
+import {
+  BLOCKED_EVENTS,
+  MAX_TRACES_RETURNED,
+  MAX_STEPS_PER_TRACE,
+  SLOW_TOOL_MS,
+  type RawTelemetryEvent,
+  emptyUsage,
+  addUsage,
+  maxUsage,
+  parseTimestampMs,
+  extractModelMeta,
+  buildCompactDataPreview,
+  computeSpanDepthMap
+} from "./shared.js";
+
+// 仅真实的用户新输入 / 新请求视为新一轮对话开始；agent_start 在自动重试或可靠性续跑中会复发，不可作为切分点
+const RUN_START_EVENTS = new Set(["input", "agent_requested"]);
+// 仅 agent_settled 表示整轮对话彻底结束；agent_end 在自动重试（退避重连）或续跑中间也会触发，不可提前截断
+const RUN_CLOSE_EVENTS = new Set(["agent_settled"]);
+const TASK_LIFECYCLE_EVENTS = new Set(["agent_start", "agent_end", "abort_requested"]);
+const RUN_EXECUTION_EVENTS = new Set([
+  "turn_start",
+  "turn_end",
+  "provider_request",
+  "provider_response",
+  "after_provider_response",
+  "llm_response",
+  "tool_exec_start",
+  "tool_exec_end",
+  "tool_execution_end",
+  "tool_result",
+  "tool_allowed",
+  "tool_blocked"
+]);
+
+function splitSessionStreamIntoRuns(
+  items: Array<{ seq: number; ev: RawTelemetryEvent }>
+): Array<Array<{ seq: number; ev: RawTelemetryEvent }>> {
+  const runs: Array<Array<{ seq: number; ev: RawTelemetryEvent }>> = [];
+  let current: Array<{ seq: number; ev: RawTelemetryEvent }> = [];
+  let currentHasExecution = false;
+  let currentClosed = false;
+  let currentObjective = "";
+
+  const startNewRun = () => {
+    if (current.length > 0) runs.push(current);
+    current = [];
+    currentHasExecution = false;
+    currentClosed = false;
+    currentObjective = "";
+  };
+
+  for (const item of items) {
+    const ev = item.ev;
+    const evName = String(ev.event ?? "");
+    const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+    const missionObj =
+      typeof data.mission?.objective === "string" ? data.mission.objective.trim() : "";
+
+    const isRunStartEvent = RUN_START_EVENTS.has(evName);
+    const isRunCloseEvent = RUN_CLOSE_EVENTS.has(evName);
+    const isTaskLifecycleEvent = TASK_LIFECYCLE_EVENTS.has(evName);
+    const isExecutionEvent = RUN_EXECUTION_EVENTS.has(evName);
+    const isErrorLike =
+      ev.level === "error" || ev.status === "error" || ev.status === "blocked" || data.isError === true;
+
+    if (isRunStartEvent && currentHasExecution) {
+      startNewRun();
+    } else if (currentClosed && (isExecutionEvent || evName === "agent_start")) {
+      startNewRun();
+    } else if (
+      missionObj &&
+      currentObjective &&
+      missionObj !== currentObjective &&
+      currentHasExecution
+    ) {
+      startNewRun();
+    } else if (
+      currentClosed &&
+      !isRunStartEvent &&
+      !isRunCloseEvent &&
+      !isExecutionEvent &&
+      !isTaskLifecycleEvent &&
+      !isErrorLike
+    ) {
+      // 忽略任务已彻底结束（agent_settled）后的后台例行事件（如 session_shutdown / memory_dream_auto），避免拉长任务耗时
+      continue;
+    }
+
+    current.push(item);
+
+    if (missionObj) currentObjective = missionObj;
+    if (isExecutionEvent || isErrorLike) {
+      currentHasExecution = true;
+    }
+    if (isRunCloseEvent && currentHasExecution) {
+      currentClosed = true;
+    }
+  }
+
+  if (current.length > 0) runs.push(current);
+  return runs;
+}
+
+function splitTraceIntoRuns(
+  items: Array<{ seq: number; ev: RawTelemetryEvent }>
+): Array<Array<{ seq: number; ev: RawTelemetryEvent }>> {
+  // 先按 sessionId 分组，防止 Swarm 并发 Worker 与 Coordinator 交错把同一任务切碎
+  let primarySessionId = "";
+  for (const { ev } of items) {
+    const sid = typeof ev.sessionId === "string" ? ev.sessionId.trim() : "";
+    if (sid) {
+      primarySessionId = sid;
+      break;
+    }
+  }
+  const bySession = new Map<string, Array<{ seq: number; ev: RawTelemetryEvent }>>();
+  for (const item of items) {
+    const rawSid = typeof item.ev.sessionId === "string" ? item.ev.sessionId.trim() : "";
+    const key = rawSid || primarySessionId || "__default__";
+    let list = bySession.get(key);
+    if (!list) {
+      list = [];
+      bySession.set(key, list);
+    }
+    list.push(item);
+  }
+
+  const runs: Array<Array<{ seq: number; ev: RawTelemetryEvent }>> = [];
+  for (const stream of bySession.values()) {
+    runs.push(...splitSessionStreamIntoRuns(stream));
+  }
+  runs.sort((a, b) => (a[0]?.seq ?? 0) - (b[0]?.seq ?? 0));
+  return runs;
+}
+
+/**
+ * 纯函数将 JSONL 遥测事件聚合为按「单次任务执行」切分的历史摘要、逐步时间线与工具执行路径。
+ */
+export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): TraceRunSummary[] {
+  const buckets = new Map<string, Array<{ seq: number; ev: RawTelemetryEvent }>>();
+  let seq = 0;
+
+  for (const raw of events) {
+    seq += 1;
+    if (!raw || typeof raw !== "object") continue;
+    const traceId = typeof raw.traceId === "string" ? raw.traceId.trim() : "";
+    const sessionId = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
+    const key = traceId || (sessionId ? `session:${sessionId}` : "");
+    if (!key) continue;
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    list.push({ seq, ev: raw });
+  }
+
+  const summaries: TraceRunSummary[] = [];
+  const prevCumulativeBySession = new Map<string, { costUsd: number; usage: TraceTokenUsage }>();
+
+  for (const [traceId, allItems] of buckets.entries()) {
+    const runGroups = splitTraceIntoRuns(allItems);
+    const totalRunsInTrace = runGroups.length;
+
+    for (let runIdx = 0; runIdx < runGroups.length; runIdx += 1) {
+      const items = runGroups[runIdx];
+      const runId = totalRunsInTrace > 1 ? `${traceId}#${runIdx + 1}` : traceId;
+      const rawEvents = items.map((entry) => entry.ev);
+      const depthBySpan = computeSpanDepthMap(rawEvents);
+
+      let sessionId: string | undefined;
+      let objective = "";
+      let provider: string | undefined;
+      let model: string | undefined;
+      let startedAt = "";
+      let endedAt = "";
+      let startedAtMs = Number.POSITIVE_INFINITY;
+      let execStartedAt = "";
+      let execStartedAtMs = Number.POSITIVE_INFINITY;
+      let endedAtMs = 0;
+      let turnCount = 0;
+      let llmCalls = 0;
+      let turnEndCalls = 0;
+      let blockedCalls = 0;
+      let sawAborted = false;
+      let sawNonAbortedError = false;
+      let failureSummary: string | undefined;
+
+      const sessionCumulative = new Map<string, { costUsd: number; usage: TraceTokenUsage }>();
+      const incrementalUsage = emptyUsage();
+      let incrementalCostUsd = 0;
+
+      const toolOutcomesByCallId = new Map<
+        string,
+        { order: number; toolName: string; isError: boolean; durationMs: number | null; priority: number }
+      >();
+      const blockedToolCallIds = new Set<string>();
+      const abortedToolCallIds = new Set<string>();
+      const anonymousToolOutcomes: Array<{
+        order: number;
+        toolName: string;
+        isError: boolean;
+        durationMs: number | null;
+      }> = [];
+
+      let prefixSum = 0;
+      let prefixCount = 0;
+      const steps: TraceStepItem[] = [];
+      const runEntryIds: string[] = [];
+      const seenRunEntryIds = new Set<string>();
+      const recordRunEntryId = (rawId: unknown): void => {
+        if (typeof rawId !== "string") return;
+        const clean = rawId.trim();
+        if (!clean || seenRunEntryIds.has(clean)) return;
+        seenRunEntryIds.add(clean);
+        runEntryIds.push(clean);
+      };
+      let toolOrder = 0;
+
+      for (const { seq: itemSeq, ev } of items) {
+        const data = ev.data && typeof ev.data === "object" ? ev.data : {};
+        const evName = String(ev.event ?? "event");
+        const kind = String(ev.kind ?? "custom");
+        const level = String(ev.level ?? "info");
+        const status = String(ev.status ?? "");
+        const ts = typeof ev.timestamp === "string" ? ev.timestamp : "";
+        const tsMs = parseTimestampMs(ts);
+        if (tsMs > 0) {
+          if (tsMs < startedAtMs) {
+            startedAtMs = tsMs;
+            startedAt = ts;
+          }
+          const isTaskTimestamp =
+            RUN_START_EVENTS.has(evName) ||
+            RUN_EXECUTION_EVENTS.has(evName) ||
+            RUN_CLOSE_EVENTS.has(evName) ||
+            TASK_LIFECYCLE_EVENTS.has(evName) ||
+            level === "error" ||
+            status === "error" ||
+            status === "blocked" ||
+            data.isError === true;
+          if (isTaskTimestamp && tsMs < execStartedAtMs) {
+            execStartedAtMs = tsMs;
+            execStartedAt = ts;
+          }
+          if (tsMs >= endedAtMs) {
+            endedAtMs = tsMs;
+            endedAt = ts;
+          }
+        }
+        if (!sessionId && typeof ev.sessionId === "string" && ev.sessionId.trim()) {
+          sessionId = ev.sessionId.trim();
+        }
+        const modelMeta = extractModelMeta(data);
+        if (modelMeta.provider) provider = modelMeta.provider;
+        if (modelMeta.model) model = modelMeta.model;
+
+        const missionObjective =
+          typeof data.mission?.objective === "string" ? data.mission.objective.trim() : "";
+        const inputPrompt =
+          ev.event === "input" && typeof data.text === "string"
+            ? data.text.trim()
+            : typeof data.prompt === "string"
+              ? data.prompt.trim()
+              : "";
+        if (missionObjective) objective = missionObjective;
+        else if (!objective && inputPrompt) objective = inputPrompt;
+        const callId = typeof data.toolCallId === "string" && data.toolCallId.trim() ? data.toolCallId.trim() : undefined;
+        const toolName =
+          typeof data.toolName === "string" && data.toolName.trim()
+            ? data.toolName.trim()
+            : kind === "tool" && typeof ev.target === "string" && ev.target.trim()
+              ? ev.target.trim()
+              : undefined;
+
+        const isBlocked = status === "blocked" || BLOCKED_EVENTS.has(evName);
+        const isAborted =
+          Boolean(data.aborted) ||
+          (callId ? abortedToolCallIds.has(callId) : false) ||
+          data.mission?.status === "aborted" ||
+          data.mission?.lastOutcome === "aborted";
+        if (data.aborted && callId) abortedToolCallIds.add(callId);
+        if (isAborted && (evName === "agent_settled" || evName === "agent_end" || evName === "abort_requested")) {
+          sawAborted = true;
+        }
+
+        const isError = !isAborted && (level === "error" || status === "error" || data.isError === true);
+        if (isBlocked) {
+          blockedCalls += 1;
+          if (callId) blockedToolCallIds.add(callId);
+        }
+        if (isError && !isBlocked) {
+          sawNonAbortedError = true;
+        }
+
+        const rawDur = ev.durationMs ?? data.durationMs ?? data.execDurationMs;
+        const durationMs =
+          typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur >= 0 ? Math.round(rawDur) : null;
+        const rawQueueWait = data.queueWaitMs;
+        const queueWaitMs =
+          typeof rawQueueWait === "number" && Number.isFinite(rawQueueWait) && rawQueueWait >= 0
+            ? Math.round(rawQueueWait)
+            : null;
+        const rawExecDur = data.execDurationMs;
+        const execDurationMs =
+          typeof rawExecDur === "number" && Number.isFinite(rawExecDur) && rawExecDur >= 0
+            ? Math.round(rawExecDur)
+            : null;
+
+        if (evName === "turn_start") turnCount += 1;
+        if (evName === "provider_response" || evName === "after_provider_response" || evName === "llm_response") {
+          llmCalls += 1;
+        }
+        if (
+          evName === "tool_result" ||
+          (kind === "tool" && (evName === "tool_execution_end" || evName === "tool_exec_end"))
+        ) {
+          const resolvedToolName = toolName ?? "unknown";
+          const priority = evName === "tool_result" ? 2 : 1;
+          toolOrder += 1;
+          if (callId) {
+            const prev = toolOutcomesByCallId.get(callId);
+            if (!prev || priority >= prev.priority) {
+              toolOutcomesByCallId.set(callId, {
+                order: prev?.order ?? toolOrder,
+                toolName: resolvedToolName,
+                isError: isAborted ? false : Boolean(data.isError ?? status === "error"),
+                durationMs: durationMs ?? prev?.durationMs ?? null,
+                priority
+              });
+            }
+          } else {
+            anonymousToolOutcomes.push({
+              order: toolOrder,
+              toolName: resolvedToolName,
+              isError: isAborted ? false : Boolean(data.isError ?? status === "error"),
+              durationMs
+            });
+          }
+        }
+
+        const sessionKey = sessionId ?? "__default__";
+        if (evName === "turn_end" || data.sessionUsage || (typeof data.costUsd === "number" && data.incremental !== true)) {
+          if (evName === "turn_end") turnEndCalls += 1;
+          const entry = sessionCumulative.get(sessionKey) ?? { costUsd: 0, usage: emptyUsage() };
+          if (typeof data.costUsd === "number" && Number.isFinite(data.costUsd) && data.costUsd > entry.costUsd) {
+            entry.costUsd = data.costUsd;
+          }
+          if (data.sessionUsage && typeof data.sessionUsage === "object") {
+            maxUsage(entry.usage, data.sessionUsage);
+          } else if (data.usage && typeof data.usage === "object") {
+            maxUsage(entry.usage, data.usage);
+          }
+          sessionCumulative.set(sessionKey, entry);
+        } else if (data.usage && typeof data.usage === "object") {
+          addUsage(incrementalUsage, data.usage);
+          if (typeof data.costUsd === "number" && Number.isFinite(data.costUsd)) {
+            incrementalCostUsd += data.costUsd;
+          }
+        }
+
+        let stableRatio: number | null | undefined;
+        if (evName === "prefix_stability" || kind === "prefix") {
+          const isCold =
+            data.isBaseline === true ||
+            data.stableRatio === null ||
+            data.stableRatio === undefined ||
+            (data.prevLength === 0 && Number(data.commonPrefixLength ?? 0) === 0 && Number(data.stableRatio) === 0);
+          if (!isCold && typeof data.stableRatio === "number" && Number.isFinite(data.stableRatio)) {
+            const ratio = data.stableRatio;
+            if (ratio >= 0 && ratio <= 1) {
+              prefixCount += 1;
+              prefixSum += ratio;
+              stableRatio = ratio;
+            }
+          } else {
+            stableRatio = null;
+          }
+        }
+
+        const reason =
+          typeof data.reason === "string" && data.reason.trim()
+            ? data.reason.trim()
+            : typeof data.error === "string" && data.error.trim()
+              ? data.error.trim()
+              : typeof data.message === "string" && data.message.trim()
+                ? data.message.trim()
+                : undefined;
+
+        if (!failureSummary && (isError || isBlocked)) {
+          const subject = toolName ? `${toolName} (${evName})` : evName;
+          failureSummary = reason
+            ? `${subject}: ${reason}`
+            : durationMs !== null
+              ? `${subject} · ${durationMs}ms`
+              : subject;
+        }
+
+        const spanId = typeof ev.spanId === "string" && ev.spanId.trim() ? ev.spanId.trim() : undefined;
+        const parentSpanId =
+          typeof ev.parentSpanId === "string" && ev.parentSpanId.trim() ? ev.parentSpanId.trim() : undefined;
+        const depth = spanId
+          ? depthBySpan.get(spanId) ?? (parentSpanId ? 1 : 0)
+          : parentSpanId
+            ? (depthBySpan.get(parentSpanId) ?? 0) + 1
+            : 0;
+
+        // Phase 1：从 turn_end / session_compact 等遥测事件提取精确会话指针与上下文哈希（保持 metadata-only）
+        const messageEntryId =
+          typeof data.messageEntryId === "string" && data.messageEntryId.trim()
+            ? data.messageEntryId.trim()
+            : typeof data.sessionEntryId === "string" && data.sessionEntryId.trim()
+              ? data.sessionEntryId.trim()
+              : undefined;
+        const toolResultEntryIds = Array.isArray(data.toolResultEntryIds)
+          ? data.toolResultEntryIds
+              .filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0)
+              .map((id: string) => id.trim())
+          : undefined;
+        const systemPromptSha =
+          typeof data.systemPromptSha === "string" && data.systemPromptSha.trim()
+            ? data.systemPromptSha.trim()
+            : undefined;
+        const llmPayloadRecordId =
+          typeof data.llmPayloadRecordId === "string" && data.llmPayloadRecordId.trim()
+            ? data.llmPayloadRecordId.trim()
+            : undefined;
+        const compactionEntryId =
+          typeof data.compactionEntryId === "string" && data.compactionEntryId.trim()
+            ? data.compactionEntryId.trim()
+            : undefined;
+        const firstKeptEntryId =
+          typeof data.firstKeptEntryId === "string" && data.firstKeptEntryId.trim()
+            ? data.firstKeptEntryId.trim()
+            : undefined;
+
+        if (messageEntryId) recordRunEntryId(messageEntryId);
+        if (toolResultEntryIds) {
+          for (const trId of toolResultEntryIds) recordRunEntryId(trId);
+        }
+        if (compactionEntryId) recordRunEntryId(compactionEntryId);
+
+        steps.push({
+          id: `${runId}-${itemSeq}`,
+          seq: itemSeq,
+          timestamp: ts,
+          event: evName,
+          source: String(ev.source ?? "unknown"),
+          kind,
+          level,
+          status: status || (isError ? "error" : isBlocked ? "blocked" : "ok"),
+          isError,
+          isBlocked,
+          ...(spanId ? { spanId } : {}),
+          ...(parentSpanId ? { parentSpanId } : {}),
+          depth: Math.min(6, depth),
+          durationMs,
+          queueWaitMs,
+          execDurationMs,
+          ...(toolName ? { toolName } : {}),
+          ...(callId ? { toolCallId: callId } : {}),
+          ...(modelMeta.provider ? { provider: modelMeta.provider } : {}),
+          ...(modelMeta.model ? { model: modelMeta.model } : {}),
+          ...(typeof data.httpStatus === "number" ? { httpStatus: data.httpStatus } : {}),
+          ...(typeof data.risk === "string" && data.risk ? { risk: data.risk } : {}),
+          ...(typeof data.capability === "string" && data.capability ? { capability: data.capability } : {}),
+          ...(reason ? { reason } : {}),
+          ...(typeof data.turnIndex === "number" ? { turnIndex: data.turnIndex } : {}),
+          ...(typeof data.costUsd === "number" && Number.isFinite(data.costUsd) ? { costUsd: data.costUsd } : {}),
+          ...(stableRatio !== undefined ? { stableRatio } : {}),
+          ...(messageEntryId ? { messageEntryId } : {}),
+          ...(toolResultEntryIds && toolResultEntryIds.length > 0 ? { toolResultEntryIds } : {}),
+          ...(systemPromptSha ? { systemPromptSha } : {}),
+          ...(llmPayloadRecordId ? { llmPayloadRecordId } : {}),
+          ...(compactionEntryId ? { compactionEntryId } : {}),
+          ...(firstKeptEntryId ? { firstKeptEntryId } : {}),
+          dataPreview: buildCompactDataPreview(data)
+        });
+      }
+
+      for (const blockedId of blockedToolCallIds) {
+        toolOutcomesByCallId.delete(blockedId);
+      }
+      for (const [callId, outcome] of toolOutcomesByCallId.entries()) {
+        if (abortedToolCallIds.has(callId)) outcome.isError = false;
+      }
+
+      const orderedTools = [...toolOutcomesByCallId.values(), ...anonymousToolOutcomes].sort(
+        (a, b) => a.order - b.order
+      );
+      const toolCalls = orderedTools.length;
+      let toolErrors = 0;
+      let slowToolCalls = 0;
+      const toolLatencies: number[] = [];
+      const toolSequence: string[] = [];
+
+      for (const item of orderedTools) {
+        toolSequence.push(item.toolName);
+        if (item.isError) toolErrors += 1;
+        if (item.durationMs !== null) {
+          toolLatencies.push(item.durationMs);
+          if (item.durationMs >= SLOW_TOOL_MS) slowToolCalls += 1;
+        }
+      }
+
+      let avgToolLatencyMs: number | null = null;
+      let p95ToolLatencyMs: number | null = null;
+      let maxToolLatencyMs: number | null = null;
+      if (toolLatencies.length > 0) {
+        const sorted = [...toolLatencies].sort((a, b) => a - b);
+        avgToolLatencyMs = Math.round(sorted.reduce((sum, v) => sum + v, 0) / sorted.length);
+        maxToolLatencyMs = sorted[sorted.length - 1];
+        const p95Idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1));
+        p95ToolLatencyMs = sorted[p95Idx];
+      }
+
+      const usage = emptyUsage();
+      let costUsd = 0;
+      for (const [sessKey, entry] of sessionCumulative.entries()) {
+        const prev = prevCumulativeBySession.get(sessKey);
+        const costRewound = Boolean(prev && entry.costUsd < prev.costUsd);
+        const usageRewound = Boolean(prev && entry.usage.totalTokens < prev.usage.totalTokens);
+        const deltaCost =
+          prev && !costRewound ? entry.costUsd - prev.costUsd : entry.costUsd;
+        costUsd += deltaCost;
+        const deltaUsage: TraceTokenUsage =
+          prev && !usageRewound
+            ? {
+                inputTokens: Math.max(0, entry.usage.inputTokens - prev.usage.inputTokens),
+                outputTokens: Math.max(0, entry.usage.outputTokens - prev.usage.outputTokens),
+                cacheReadTokens: Math.max(0, entry.usage.cacheReadTokens - prev.usage.cacheReadTokens),
+                cacheCreationTokens: Math.max(0, entry.usage.cacheCreationTokens - prev.usage.cacheCreationTokens),
+                totalTokens: Math.max(0, entry.usage.totalTokens - prev.usage.totalTokens)
+              }
+            : entry.usage;
+        addUsage(usage, deltaUsage as unknown as Record<string, unknown>);
+        // Rewind 分支导致累计值回落低于旧高水位时，重置基线为当前累计值，避免后续每轮重复累加全量历史成本
+        prevCumulativeBySession.set(sessKey, {
+          costUsd: costRewound ? entry.costUsd : Math.max(prev?.costUsd ?? 0, entry.costUsd),
+          usage: usageRewound
+            ? { ...entry.usage }
+            : {
+                inputTokens: Math.max(prev?.usage.inputTokens ?? 0, entry.usage.inputTokens),
+                outputTokens: Math.max(prev?.usage.outputTokens ?? 0, entry.usage.outputTokens),
+                cacheReadTokens: Math.max(prev?.usage.cacheReadTokens ?? 0, entry.usage.cacheReadTokens),
+                cacheCreationTokens: Math.max(prev?.usage.cacheCreationTokens ?? 0, entry.usage.cacheCreationTokens),
+                totalTokens: Math.max(prev?.usage.totalTokens ?? 0, entry.usage.totalTokens)
+              }
+        });
+      }
+      addUsage(usage, incrementalUsage as unknown as Record<string, unknown>);
+      costUsd = Number((costUsd + incrementalCostUsd).toFixed(6));
+
+      const effectiveLlmCalls = llmCalls > 0 ? llmCalls : turnEndCalls;
+      const effectiveTurnCount = Math.max(turnCount, turnEndCalls);
+      const effectiveStartMs = Number.isFinite(execStartedAtMs) ? execStartedAtMs : startedAtMs;
+      const effectiveStart = execStartedAt || startedAt;
+      const durationMs =
+        Number.isFinite(effectiveStartMs) && endedAtMs >= effectiveStartMs
+          ? Math.max(0, Math.round(endedAtMs - effectiveStartMs))
+          : toolLatencies.reduce((sum, v) => sum + v, 0);
+
+      let traceStatus: TraceRunStatus = "ok";
+      if (toolErrors > 0 || sawNonAbortedError) traceStatus = "error";
+      else if (blockedCalls > 0) traceStatus = "blocked";
+      else if (sawAborted) traceStatus = "aborted";
+
+      const hasMeaningfulActivity =
+        effectiveTurnCount > 0 ||
+        effectiveLlmCalls > 0 ||
+        toolCalls > 0 ||
+        toolErrors > 0 ||
+        blockedCalls > 0 ||
+        sawNonAbortedError ||
+        sawAborted ||
+        Boolean(objective);
+
+      if (!hasMeaningfulActivity) continue;
+
+      summaries.push({
+        runId,
+        traceId,
+        ...(sessionId ? { sessionId } : {}),
+        objective: objective || (sessionId ? `Session ${sessionId.slice(0, 8)}` : `Trace ${traceId.slice(0, 8)}`),
+        ...(provider ? { provider } : {}),
+        ...(model ? { model } : {}),
+        startedAt: effectiveStart || endedAt || new Date(0).toISOString(),
+        endedAt: endedAt || effectiveStart || new Date(0).toISOString(),
+        durationMs,
+        status: traceStatus,
+        eventCount: items.length,
+        turnCount: effectiveTurnCount,
+        llmCalls: effectiveLlmCalls,
+        toolCalls,
+        toolErrors,
+        blockedCalls,
+        slowToolCalls,
+        maxToolLatencyMs,
+        avgToolLatencyMs,
+        p95ToolLatencyMs,
+        costUsd,
+        usage,
+        prefixAvgRatio: prefixCount > 0 ? Number((prefixSum / prefixCount).toFixed(4)) : null,
+        toolSequence,
+        ...(runEntryIds.length > 0 ? { entryIds: runEntryIds } : {}),
+        ...(failureSummary ? { failureSummary } : {}),
+        steps: steps.slice(-MAX_STEPS_PER_TRACE)
+      });
+    }
+  }
+
+  summaries.sort((a, b) => parseTimestampMs(b.endedAt) - parseTimestampMs(a.endedAt));
+  return summaries.slice(0, MAX_TRACES_RETURNED);
+}
+
+/**
+ * 纯函数计算两条 Trace 之间的回归差异（成功率、失败数、耗时、成本、Token 与工具执行路径）。
+ */
+export function computeTraceDiff(baseline: TraceRunSummary, candidate: TraceRunSummary): TraceDiffSummary {
+  const rateOf = (run: TraceRunSummary): number | null =>
+    run.toolCalls > 0 ? Number(((run.toolCalls - run.toolErrors) / run.toolCalls).toFixed(4)) : null;
+
+  const successRateBaseline = rateOf(baseline);
+  const successRateCandidate = rateOf(candidate);
+  const successRateDelta =
+    successRateBaseline !== null && successRateCandidate !== null
+      ? Number((successRateCandidate - successRateBaseline).toFixed(4))
+      : null;
+
+  const maxLen = Math.max(baseline.toolSequence.length, candidate.toolSequence.length);
+  const pathSteps: TracePathStepDiff[] = [];
+  let pathIdentical = baseline.toolSequence.length === candidate.toolSequence.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    const baselineTool = baseline.toolSequence[i] ?? null;
+    const candidateTool = candidate.toolSequence[i] ?? null;
+    const changed = baselineTool !== candidateTool;
+    if (changed) pathIdentical = false;
+    pathSteps.push({
+      index: i + 1,
+      baselineTool,
+      candidateTool,
+      changed
+    });
+  }
+
+  const prefixRatioDelta =
+    baseline.prefixAvgRatio !== null && candidate.prefixAvgRatio !== null
+      ? Number((candidate.prefixAvgRatio - baseline.prefixAvgRatio).toFixed(4))
+      : null;
+
+  const formatModel = (run: TraceRunSummary): string | undefined =>
+    run.provider && run.model ? `${run.provider}/${run.model}` : run.model || run.provider;
+
+  return {
+    baselineTraceId: baseline.traceId,
+    candidateTraceId: candidate.traceId,
+    baselineModel: formatModel(baseline),
+    candidateModel: formatModel(candidate),
+    baselineStatus: baseline.status,
+    candidateStatus: candidate.status,
+    successRateBaseline,
+    successRateCandidate,
+    successRateDelta,
+    toolCallsDelta: candidate.toolCalls - baseline.toolCalls,
+    toolErrorsDelta: candidate.toolErrors - baseline.toolErrors,
+    blockedCallsDelta: candidate.blockedCalls - baseline.blockedCalls,
+    durationMsDelta: candidate.durationMs - baseline.durationMs,
+    costUsdDelta: Number((candidate.costUsd - baseline.costUsd).toFixed(6)),
+    totalTokensDelta: candidate.usage.totalTokens - baseline.usage.totalTokens,
+    cacheReadTokensDelta: candidate.usage.cacheReadTokens - baseline.usage.cacheReadTokens,
+    prefixRatioDelta,
+    pathIdentical,
+    pathSteps
+  };
+}
