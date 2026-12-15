@@ -670,7 +670,7 @@ export const CoworkModeView: React.FC = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setSidebarView("customize")}
+                  onClick={() => setSidebarView("observability")}
                   className="inline-flex items-center gap-1 text-[12px] text-[var(--accent-primary)] hover:underline"
                 >
                   <span>{t("vm.cowork.details")}</span>

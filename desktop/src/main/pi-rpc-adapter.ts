@@ -104,7 +104,7 @@ export async function stopRpcClientSafe(rpc: PiRpcClientInstance, repoRoot: stri
 
 function isRecoverableAbortFailure(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /Timeout waiting for response to abort|stdin is not writable|process exited|Client not started|RPC client stopped/i.test(
+  return /Timeout waiting for (?:RPC )?response to abort|stdin is not writable|process exited|Client not started|RPC client stopped/i.test(
     msg
   );
 }
@@ -158,13 +158,19 @@ export class PiRpcAdapter implements AgentBackend {
   private readonly defaultDedupWindowMs?: number;
   private readonly autoRetryOnTtftStallDefault: boolean;
 
-  private activeTtftTimeoutMs = 90_000;
-  private activeStreamIdleTimeoutMs = 180_000;
+  private activeTtftTimeoutMs = 180_000;
+  private activeStreamIdleTimeoutMs = 240_000;
+  private isCompacting = false;
+  private isAutoRetrying = false;
   private readonly stallWatchdog = new StreamStallWatchdog(
     () => ({
       ttftMs: this.activeTtftTimeoutMs,
       idleMs: this.activeStreamIdleTimeoutMs,
-      paused: this.activeTools.size > 0 || this.pendingApprovalDialogs.size > 0
+      paused:
+        this.activeTools.size > 0 ||
+        this.pendingApprovalDialogs.size > 0 ||
+        this.isCompacting ||
+        this.isAutoRetrying
     }),
     (waitingTtft) => this.handleStreamStall(waitingTtft)
   );
@@ -194,6 +200,13 @@ export class PiRpcAdapter implements AgentBackend {
   }
 
   private lastPromptResponseSettledCounter: number | null = null;
+  private promptDispatchTail: Promise<void> = Promise.resolve();
+  private activeModeSyncResult: { ok: boolean; mode?: string; reason?: string } | null = null;
+  private pendingQueuedRecovery: {
+    params: AgentBackendPromptParams;
+    behavior?: "steer" | "followUp";
+  } | null = null;
+  private queuedRecoveryInFlight = false;
 
   private async loadPiModule(): Promise<PiCodingAgentModule> {
     if (this.loadPiModuleFn) {
@@ -234,6 +247,8 @@ export class PiRpcAdapter implements AgentBackend {
   }
 
   private resetTransientRunState(emitStopStatus = false): void {
+    this.isCompacting = false;
+    this.isAutoRetrying = false;
     this.stallWatchdog.endTurn();
     this.streamState.isRunning = false;
     this.streamState.turnInProgress = false;
@@ -328,17 +343,43 @@ export class PiRpcAdapter implements AgentBackend {
   private async handleStreamStall(waitingTtft: boolean): Promise<void> {
     const rpc = this.rpc;
     if (!rpc || this.stopping) return;
-    await rpc.abort().catch(() => {});
 
+    const abortEpochBefore = this.abortEpoch;
     const isSubTurn = this.turnHadTools;
     // 工具完成后的子回合超时绝不向持久 JSONL 注入伪造 `"Continue from..."` 用户消息污染上下文
-    if (
+    const canRetry =
       waitingTtft &&
       !isSubTurn &&
       this.stallRetryCount < 2 &&
-      this.lastPromptParams &&
-      this.autoRetryOnTtftStallDefault
-    ) {
+      Boolean(this.lastPromptParams) &&
+      this.autoRetryOnTtftStallDefault;
+    if (canRetry) {
+      // 中止阻塞流期间屏蔽 agent_end / status(false)，防止触发渲染层队列误出队与本次重试撞车
+      this.streamState.interruptingForSteer = true;
+      let abortErr: unknown = null;
+      try {
+        await rpc.abort();
+      } catch (err) {
+        abortErr = err;
+      } finally {
+        this.streamState.interruptingForSteer = false;
+      }
+      if (this.stopping || this.abortEpoch !== abortEpochBefore || this.rpc !== rpc) {
+        return;
+      }
+      if (abortErr && isRecoverableAbortFailure(abortErr)) {
+        await this.stop().catch(() => {
+          // catch-ok: TTFT 假死且 abort 超时时强制回收卡死进程
+        });
+        this.emit({
+          sessionId: this.sessionId,
+          type: "error",
+          message: "stream_stalled: abort timed out while recovering from TTFT stall; recycled hung process"
+        });
+        this.resetTransientRunState(true);
+        this.emitExit({ code: null, signal: "SIGKILL" });
+        return;
+      }
       this.stallRetryCount += 1;
       this.streamState.isRunning = false;
       this.emit({
@@ -347,8 +388,11 @@ export class PiRpcAdapter implements AgentBackend {
         level: "warn",
         message: `[stream_stalled] 首字输出超时 (${this.activeTtftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
       });
+      if (this.stopping || this.abortEpoch !== abortEpochBefore || this.rpc !== rpc) {
+        return;
+      }
       try {
-        await this.dispatchPromptInternal(this.lastPromptParams, true);
+        await this.dispatchPromptInternal(this.lastPromptParams!, true);
         return;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -361,18 +405,154 @@ export class PiRpcAdapter implements AgentBackend {
           : `stream_stalled: 0-token TTFT timeout (${this.activeTtftTimeoutMs}ms)`
         : `stream_stalled: stream idle timeout (${this.activeStreamIdleTimeoutMs}ms)`;
       this.emit({ sessionId: this.sessionId, type: "error", message: reason });
+      let abortErr: unknown = null;
+      try {
+        await rpc.abort();
+      } catch (err) {
+        abortErr = err;
+      }
+      if (this.stopping || this.abortEpoch !== abortEpochBefore || this.rpc !== rpc) {
+        return;
+      }
+      if (abortErr && isRecoverableAbortFailure(abortErr)) {
+        await this.stop().catch(() => {
+          // catch-ok: 流假死且 abort 超时时强制回收卡死进程，避免残留僵尸子进程
+        });
+        this.resetTransientRunState(true);
+        this.emitExit({ code: null, signal: "SIGKILL" });
+        return;
+      }
     }
 
+    const shouldEmitStop = this.streamState.isRunning;
     this.streamState.isRunning = false;
+    this.isCompacting = false;
+    this.isAutoRetrying = false;
     this.activeTools.clear();
     this.toolMessageByCallId.clear();
-    this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+    if (shouldEmitStop) {
+      this.emit({ sessionId: this.sessionId, type: "status", isRunning: false });
+    }
+  }
+
+  private async requeuePreservedFollowUps(
+    rpc: PiRpcClientInstance,
+    followUps: readonly string[]
+  ): Promise<void> {
+    for (const msg of followUps) {
+      if (!this.isAlive() || this.rpc !== rpc) break;
+      await rpc.prompt(msg, undefined, "followUp").catch(() => {
+        // catch-ok: 尽力恢复原排队 followUp 消息，单项失败不阻断其余消息与主回合
+      });
+    }
+  }
+
+  private extractPreservedFollowUps(
+    cleared: unknown,
+    excludeMessage?: string
+  ): string[] {
+    const rawList =
+      cleared && typeof cleared === "object" && Array.isArray((cleared as { followUp?: unknown }).followUp)
+        ? ((cleared as { followUp: unknown[] }).followUp as unknown[])
+        : [];
+    const list = rawList.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+    if (!excludeMessage) return list;
+    let removedOne = false;
+    return list.filter((item) => {
+      if (!removedOne && item === excludeMessage) {
+        removedOne = true;
+        return false;
+      }
+      return true;
+    });
+  }
+
+  private async recoverStrandedQueuedPromptIfNeeded(): Promise<void> {
+    if (this.queuedRecoveryInFlight || this.stopping || this.abortPromise) return;
+    const pending = this.pendingQueuedRecovery;
+    const rpc = this.rpc;
+    if (!pending || !rpc || typeof rpc.getState !== "function") return;
+    this.queuedRecoveryInFlight = true;
+    const epochBefore = this.abortEpoch;
+    try {
+      const st = await rpc.getState().catch(() => null);
+      if (
+        this.pendingQueuedRecovery !== pending ||
+        this.stopping ||
+        this.abortEpoch !== epochBefore ||
+        this.rpc !== rpc ||
+        this.streamState.isRunning
+      ) {
+        return;
+      }
+      if (!st || st.isStreaming || Number(st.pendingMessageCount ?? 0) <= 0) {
+        this.pendingQueuedRecovery = null;
+        return;
+      }
+      this.pendingQueuedRecovery = null;
+      const cleared =
+        typeof rpc.clearQueue === "function" ? await rpc.clearQueue().catch(() => null) : null;
+      const preservedFollowUps = this.extractPreservedFollowUps(
+        cleared,
+        pending.behavior === "followUp" ? pending.params.message : undefined
+      );
+      if (this.stopping || this.abortEpoch !== epochBefore || this.rpc !== rpc) return;
+      await this.dispatchPromptInternal(
+        { ...pending.params, streamingBehavior: undefined },
+        true
+      );
+      if (preservedFollowUps.length > 0) {
+        await this.requeuePreservedFollowUps(rpc, preservedFollowUps);
+      }
+    } catch {
+      // catch-ok: 滞留队列异步补发失败时保持空闲态，避免未捕获异常
+    } finally {
+      this.queuedRecoveryInFlight = false;
+    }
   }
 
   private handleRpcEvent(raw: Record<string, any>): void {
     const evType = String(raw?.type ?? "");
+    if (
+      evType === "extension_ui_request" &&
+      String(raw?.method ?? "") === "setStatus" &&
+      raw?.statusKey === "equaxis.mode_result"
+    ) {
+      if (typeof raw?.statusText === "string") {
+        try {
+          const parsed = JSON.parse(raw.statusText) as { ok?: unknown; mode?: string; reason?: string };
+          if (parsed && typeof parsed.ok === "boolean") {
+            this.activeModeSyncResult = { ok: parsed.ok, mode: parsed.mode, reason: parsed.reason };
+          }
+        } catch {
+          // catch-ok: 忽略格式异常的内部模式切换状态载荷
+        }
+      }
+      return;
+    }
+    if (evType === "extension_error" && String(raw?.extensionPath ?? "") === "command:mode") {
+      this.activeModeSyncResult = {
+        ok: false,
+        reason: String(raw?.error ?? "Permission mode transition rejected")
+      };
+    }
     if (evType === "agent_start") {
+      this.pendingQueuedRecovery = null;
+      this.isCompacting = false;
+      this.isAutoRetrying = false;
       this.stallWatchdog.startTurn();
+    } else if (evType === "compaction_start" || evType === "auto_compaction_start") {
+      this.isCompacting = true;
+      this.stallWatchdog.reschedule();
+    } else if (evType === "compaction_end" || evType === "auto_compaction_end") {
+      this.isCompacting = false;
+      this.stallWatchdog.reschedule();
+    } else if (evType === "auto_retry_start") {
+      this.isAutoRetrying = true;
+      this.stallWatchdog.reschedule();
+    } else if (evType === "auto_retry_end") {
+      this.isAutoRetrying = false;
+      this.stallWatchdog.reschedule();
     } else if (evType === "turn_start") {
       this.stallWatchdog.beginSubTurn();
     } else if (evType === "thinking_level_changed") {
@@ -397,9 +577,23 @@ export class PiRpcAdapter implements AgentBackend {
     } else if (evType === "tool_execution_start") {
       this.turnHadTools = true;
       this.stallWatchdog.noteProgress();
-    } else if (evType === "agent_end" || evType === "agent_settled") {
+    } else if (evType === "agent_end") {
+      const willRetry = Boolean(raw?.willRetry);
+      if (willRetry) {
+        this.isAutoRetrying = true;
+        this.stallWatchdog.reschedule();
+      } else {
+        this.isCompacting = false;
+        this.isAutoRetrying = false;
+        this.stallWatchdog.endTurn();
+        // 回合正常结束后重置短窗去重态，避免后续 < 1500ms 合法重发同文本被误吞
+        this.lastPromptSignature = null;
+        this.lastPromptAt = 0;
+      }
+    } else if (evType === "agent_settled") {
+      this.isCompacting = false;
+      this.isAutoRetrying = false;
       this.stallWatchdog.endTurn();
-      // 回合正常结束后重置短窗去重态，避免后续 < 1500ms 合法重发同文本被误吞
       this.lastPromptSignature = null;
       this.lastPromptAt = 0;
     }
@@ -420,8 +614,13 @@ export class PiRpcAdapter implements AgentBackend {
     ) {
       this.stallWatchdog.reschedule();
     }
-    if (evType === "agent_settled" && this.pendingApprovalRuleSyncCommands.length > 0) {
-      void this.flushPendingApprovalRules();
+    if (evType === "agent_settled") {
+      if (this.pendingApprovalRuleSyncCommands.length > 0) {
+        void this.flushPendingApprovalRules();
+      }
+      if (this.pendingQueuedRecovery && !this.streamState.isRunning) {
+        void this.recoverStrandedQueuedPromptIfNeeded();
+      }
     }
   }
 
@@ -463,6 +662,10 @@ export class PiRpcAdapter implements AgentBackend {
     this.permissionModeSynced = true;
     this.abortPromise = null;
     this.abortEpoch = 0;
+    this.activeModeSyncResult = null;
+    this.pendingQueuedRecovery = null;
+    this.queuedRecoveryInFlight = false;
+    this.promptDispatchTail = Promise.resolve();
     this.streamState.lastAssistantMessageId = null;
     this.streamState.currentModelLabel = undefined;
     this.thinkingLevel = undefined;
@@ -482,12 +685,12 @@ export class PiRpcAdapter implements AgentBackend {
     this.activeTtftTimeoutMs = resolveNonNegativeTimeoutMs(
       startExtra.ttftTimeoutMs ?? this.defaultTtftTimeoutMs,
       "EQUAXIS_LLM_TTFT_TIMEOUT_MS",
-      90_000
+      180_000
     );
     this.activeStreamIdleTimeoutMs = resolveNonNegativeTimeoutMs(
       startExtra.streamIdleTimeoutMs ?? this.defaultStreamIdleTimeoutMs,
       "EQUAXIS_STREAM_IDLE_TIMEOUT_MS",
-      180_000
+      240_000
     );
 
     const [{ RpcClient }] = await Promise.all([
@@ -566,6 +769,10 @@ export class PiRpcAdapter implements AgentBackend {
       }
     }
 
+    if (readyState?.model?.provider && readyState?.model?.id) {
+      this.streamState.currentModelLabel = `${readyState.model.provider}/${readyState.model.id}`;
+    }
+
     if (options.model?.provider && options.model?.modelId) {
       const targetModel = `${options.model.provider}/${options.model.modelId}`;
       const matched =
@@ -619,6 +826,9 @@ export class PiRpcAdapter implements AgentBackend {
     const rpc = this.rpc;
     this.rpc = null;
     this.permissionModeSynced = false;
+    this.activeModeSyncResult = null;
+    this.pendingQueuedRecovery = null;
+    this.queuedRecoveryInFlight = false;
 
     clearPendingApprovalDialogs(this.createDialogHost(), "backend stopped");
     this.lastPromptSignature = null;
@@ -636,7 +846,23 @@ export class PiRpcAdapter implements AgentBackend {
   }
 
   async prompt(params: AgentBackendPromptParams): Promise<AgentBackendPromptResult> {
-    return await this.dispatchPromptInternal(params, false);
+    const abortEpochAtQueue = this.abortEpoch;
+    const prev = this.promptDispatchTail;
+    let release!: () => void;
+    this.promptDispatchTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev.catch(() => {
+      // catch-ok: 前序 prompt 异常不影响后续串行化发包获得锁
+    });
+    try {
+      if (params.streamingBehavior === "steer" && this.abortEpoch !== abortEpochAtQueue) {
+        return { disposition: "aborted" };
+      }
+      return await this.dispatchPromptInternal(params, false);
+    } finally {
+      release();
+    }
   }
 
   private async dispatchPromptInternal(
@@ -674,14 +900,23 @@ export class PiRpcAdapter implements AgentBackend {
     }
     this.lastPromptSignature = signature;
     this.lastPromptAt = now;
+    const isMidRunQueueOrSteer =
+      this.streamState.isRunning &&
+      (params.streamingBehavior === "steer" ||
+        params.streamingBehavior === "followUp" ||
+        !params.streamingBehavior);
     if (!isStallRetry) {
-      this.stallRetryCount = 0;
-      this.turnHadTools = false;
-      this.lastPromptParams = {
-        message: params.message,
-        ...(params.images ? { images: params.images } : {}),
-        ...(params.streamingBehavior ? { streamingBehavior: params.streamingBehavior } : {})
-      };
+      if (!isMidRunQueueOrSteer) {
+        this.stallRetryCount = 0;
+        this.turnHadTools = false;
+      }
+      if (!isMidRunQueueOrSteer || params.streamingBehavior !== "followUp") {
+        this.lastPromptParams = {
+          message: params.message,
+          ...(params.images ? { images: params.images } : {}),
+          ...(params.streamingBehavior ? { streamingBehavior: params.streamingBehavior } : {})
+        };
+      }
     }
 
     let effectiveBehavior = waitedForAbort
@@ -690,7 +925,9 @@ export class PiRpcAdapter implements AgentBackend {
         : undefined
       : params.streamingBehavior ?? (this.streamState.isRunning ? "steer" : undefined);
 
-    // 运行工具、流式输出或回合执行中收到 steer 时先中止阻塞回合，再以新 prompt 立即接管
+    let preservedFollowUps: string[] = [];
+
+    // 运行工具、流式输出或回合执行中收到 steer 时先中止阻塞回合，保留既有 followUp 后再以新 prompt 立即接管
     if (
       !isStallRetry &&
       effectiveBehavior === "steer" &&
@@ -701,15 +938,15 @@ export class PiRpcAdapter implements AgentBackend {
         this.pendingApprovalDialogs.size > 0)
     ) {
       const epochBefore = this.abortEpoch;
+      this.pendingQueuedRecovery = null;
       this.streamState.interruptingForSteer = true;
       this.stallWatchdog.endTurn();
       clearPendingApprovalDialogs(this.createDialogHost(), "interrupted by steering message");
       this.stagedStructuredEvents.length = 0;
       try {
         if (typeof this.rpc.clearQueue === "function") {
-          await this.rpc.clearQueue().catch(() => {
-            // catch-ok: 插队打断前清空旧队列失败不阻断打断流程
-          });
+          const cleared = await this.rpc.clearQueue().catch(() => null);
+          preservedFollowUps = this.extractPreservedFollowUps(cleared);
         }
         await this.rpc.abort();
       } catch (abortErr) {
@@ -740,6 +977,8 @@ export class PiRpcAdapter implements AgentBackend {
 
       this.streamState.currentMessageId = null;
       this.streamState.turnInProgress = false;
+      this.turnHadTools = false;
+      this.stallRetryCount = 0;
       this.activeTools.clear();
       this.toolMessageByCallId.clear();
       effectiveBehavior = undefined;
@@ -765,27 +1004,42 @@ export class PiRpcAdapter implements AgentBackend {
       }
       if (disposition === "started" || Boolean(effectiveBehavior)) {
         let alreadySettled = this.streamState.settledCounter > settledSeqBefore;
-        if (
-          disposition === "queued" &&
-          alreadySettled &&
-          !this.streamState.isRunning &&
-          typeof this.rpc.getState === "function"
-        ) {
-          const st = await this.rpc.getState().catch(() => null);
-          if (st && !st.isStreaming && Number(st.pendingMessageCount ?? 0) > 0) {
-            if (typeof this.rpc.clearQueue === "function") {
-              await this.rpc.clearQueue().catch(() => {
-                // catch-ok: 清空滞留队列失败时仍尝试兜底重发
-              });
+        if (disposition === "queued") {
+          if (alreadySettled && !this.streamState.isRunning && typeof this.rpc.getState === "function") {
+            const st = await this.rpc.getState().catch(() => null);
+            if (st && !st.isStreaming && Number(st.pendingMessageCount ?? 0) > 0) {
+              const cleared =
+                typeof this.rpc.clearQueue === "function"
+                  ? await this.rpc.clearQueue().catch(() => null)
+                  : null;
+              const rescuedFollowUps = this.extractPreservedFollowUps(
+                cleared,
+                effectiveBehavior === "followUp" ? params.message : undefined
+              );
+              if (rescuedFollowUps.length > 0) {
+                preservedFollowUps = [...preservedFollowUps, ...rescuedFollowUps];
+              }
+              this.lastPromptResponseSettledCounter = null;
+              startSeqBefore = this.streamState.agentStartCounter;
+              endSeqBefore = this.streamState.agentEndCounter ?? 0;
+              settledSeqBefore = this.streamState.settledCounter;
+              disposition = await this.rpc.prompt(params.message, params.images, undefined);
+              effectiveBehavior = undefined;
+              alreadySettled = this.streamState.settledCounter > settledSeqBefore;
             }
-            this.lastPromptResponseSettledCounter = null;
-            startSeqBefore = this.streamState.agentStartCounter;
-            endSeqBefore = this.streamState.agentEndCounter ?? 0;
-            settledSeqBefore = this.streamState.settledCounter;
-            disposition = await this.rpc.prompt(params.message, params.images, undefined);
-            effectiveBehavior = undefined;
-            alreadySettled = this.streamState.settledCounter > settledSeqBefore;
+          } else if (this.streamState.agentStartCounter === startSeqBefore) {
+            // 若 agent_settled 晚 1ms 才到达，登记滞留补发钩子在 agent_settled 时核验并重发
+            this.pendingQueuedRecovery = {
+              params: {
+                message: params.message,
+                ...(params.images ? { images: params.images } : {})
+              },
+              behavior: effectiveBehavior
+            };
           }
+        }
+        if (preservedFollowUps.length > 0 && this.rpc) {
+          await this.requeuePreservedFollowUps(this.rpc, preservedFollowUps);
         }
 
         const alreadyStarted = this.streamState.agentStartCounter > startSeqBefore;
@@ -845,6 +1099,7 @@ export class PiRpcAdapter implements AgentBackend {
 
   async abort(): Promise<void> {
     this.abortEpoch += 1;
+    this.pendingQueuedRecovery = null;
     if (this.abortPromise) {
       return await this.abortPromise;
     }
@@ -879,6 +1134,7 @@ export class PiRpcAdapter implements AgentBackend {
             message: "中止超时或后台响应中断，已自动重置会话进程，您可以继续发送消息。"
           });
           this.resetTransientRunState(true);
+          this.emitExit({ code: null, signal: "SIGKILL" });
           return;
         }
         this.streamState.currentMessageId = null;
@@ -937,25 +1193,35 @@ export class PiRpcAdapter implements AgentBackend {
     if (this.permissionMode === mode && this.permissionModeSynced && this.isAlive()) {
       return true;
     }
-    this.permissionMode = mode;
     if (!this.rpc || !this.isAlive() || this.streamState.isRunning) {
-      this.permissionModeSynced = false;
       return false;
     }
+    this.activeModeSyncResult = null;
     try {
       const commands = typeof this.rpc.getCommands === "function" ? await this.rpc.getCommands() : [];
       const hasModeCmd = Array.isArray(commands) && commands.some((cmd) => String(cmd?.name ?? "").replace(/^\//, "") === "mode");
       if (!hasModeCmd) {
-        this.permissionModeSynced = false;
         return false;
       }
       const disposition = await this.rpc.prompt(`/mode ${mode}`);
-      this.permissionModeSynced = disposition === "handled" || disposition === undefined;
-      return this.permissionModeSynced;
-    } catch {
-      // catch-ok: 查询或热切权限模式失败时回退为未同步状态，由下次 prompt 重试
-      this.permissionModeSynced = false;
+      const handled = disposition === "handled" || disposition === undefined;
+      const modeSyncResult = this.activeModeSyncResult as {
+        ok: boolean;
+        mode?: string;
+        reason?: string;
+      } | null;
+      const rejected = modeSyncResult !== null && modeSyncResult.ok === false;
+      if (handled && !rejected) {
+        this.permissionMode = mode;
+        this.permissionModeSynced = true;
+        return true;
+      }
       return false;
+    } catch {
+      // catch-ok: 查询或热切权限模式失败时不篡改本地 permissionMode，避免状态撕裂
+      return false;
+    } finally {
+      this.activeModeSyncResult = null;
     }
   }
 
@@ -973,6 +1239,9 @@ export class PiRpcAdapter implements AgentBackend {
     const st = await this.rpc.getState();
     if (st?.sessionFile) {
       this.sessionFile = st.sessionFile;
+    }
+    if (st?.model?.provider && st?.model?.id) {
+      this.streamState.currentModelLabel = `${st.model.provider}/${st.model.id}`;
     }
     if (typeof st?.thinkingLevel === "string" && st.thinkingLevel.trim()) {
       this.thinkingLevel = st.thinkingLevel.trim();

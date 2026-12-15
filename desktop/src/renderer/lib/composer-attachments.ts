@@ -8,6 +8,20 @@ import {
   serializeQuotePromptBlock
 } from "../../shared/prompt-instruction";
 import { createTranslator } from "./i18n";
+import {
+  appendCommandAttachment,
+  createCommandAttachment,
+  makeAttachmentId,
+  MAX_COMPOSER_COMMANDS,
+  type ComposerCommandAttachment
+} from "./composer-command-attachments";
+
+export {
+  appendCommandAttachment,
+  createCommandAttachment,
+  MAX_COMPOSER_COMMANDS,
+  type ComposerCommandAttachment
+};
 
 export const MAX_COMPOSER_ATTACHMENTS = 8;
 export const MAX_ATTACHMENT_FILE_BYTES = 20 * 1024 * 1024;
@@ -62,12 +76,6 @@ export interface ComposerQuoteAttachment {
   content: string;
 }
 
-export interface ComposerCommandAttachment {
-  id: string;
-  kind: "command";
-  name: string;
-}
-
 export interface ComposerMentionAttachment {
   id: string;
   kind: "mention";
@@ -84,9 +92,7 @@ export type ComposerAttachment =
   | ComposerCommandAttachment
   | ComposerMentionAttachment;
 
-export const MAX_COMPOSER_COMMANDS = 6;
 export const MAX_COMPOSER_MENTIONS = 12;
-const VALID_COMMAND_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_.:-]*$/;
 
 const SUPPORTED_IMAGE_MIMES = new Set([
   "image/png",
@@ -350,33 +356,6 @@ export function appendQuoteAttachment(
   return [...existing, quote];
 }
 
-export function createCommandAttachment(rawName: string): ComposerCommandAttachment | null {
-  const cleaned = rawName.trim().replace(/^\/+/, "").trim();
-  if (!cleaned || !VALID_COMMAND_NAME_RE.test(cleaned)) return null;
-  return {
-    id: makeAttachmentId(),
-    kind: "command",
-    name: cleaned
-  };
-}
-
-export function appendCommandAttachment(
-  existing: ComposerAttachment[],
-  rawName: string
-): ComposerAttachment[] {
-  const cmd = createCommandAttachment(rawName);
-  if (!cmd) return existing;
-  const targetLower = cmd.name.toLowerCase();
-  if (existing.some((item) => item.kind === "command" && item.name.toLowerCase() === targetLower)) {
-    return existing;
-  }
-  const commandCount = existing.filter((item) => item.kind === "command").length;
-  if (commandCount >= MAX_COMPOSER_COMMANDS) {
-    return existing;
-  }
-  return [...existing, cmd];
-}
-
 export function createMentionAttachment(rawPath: string): ComposerMentionAttachment | null {
   const cleaned = rawPath.trim().replace(/^@+/, "").trim();
   if (!cleaned) return null;
@@ -635,10 +614,6 @@ export function formatCompactTokens(tokens: number): string {
   if (tokens >= 10_000) return `${Math.round(tokens / 1_000)}k`;
   if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
   return String(Math.round(tokens));
-}
-
-function makeAttachmentId(): string {
-  return `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {

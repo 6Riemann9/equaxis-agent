@@ -9,6 +9,15 @@ export interface MemoryStatsData {
   totalEntities: number;
   totalFacts: number;
   wings: number;
+  rootDir?: string;
+  notesCount?: number;
+  wikiCount?: number;
+  brokenLinks?: number;
+  indexExists?: boolean;
+  indexLines?: number;
+  newSessionsSinceDream?: number;
+  lastDreamAt?: string | null;
+  warnings?: string[];
   error?: string;
 }
 

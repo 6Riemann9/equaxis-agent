@@ -26,10 +26,99 @@ import {
 import { acquireFileLease } from "#protocol/file-lease";
 import { computeNextRunAt, isScheduleDue } from "#protocol/schedule-spec";
 export { computeNextRunAt, isScheduleDue, parseCronExpression, parseEveryIntervalMs } from "#protocol/schedule-spec";
+
+type AcquireFileLeaseWithOptions = (
+  file: string,
+  options?: { staleTtlMs?: number }
+) => (() => void) | null;
+const acquireScheduleLease = acquireFileLease as unknown as AcquireFileLeaseWithOptions;
 type ScheduleGuard = (task: ScheduledTaskItem, opts: {
   home: string; now: Date; tokens?: number; costUsd?: number; dispatch?: DesktopScheduleRunnerOptions["notifyPause"];
 }) => Promise<{ limit?: number; pauseReason?: ScheduledTaskItem["pauseReason"]; enabled?: false; detail?: string }>;
 const execFileAsync = promisify(execFile);
+const DEFAULT_SCHEDULE_LEASE_STALE_TTL_MS = 30 * 60_000;
+
+type ScheduledTaskWorktreeExt = ScheduledTaskItem & {
+  persistentWorktree?: boolean;
+  worktreeBranchStrategy?: string;
+};
+
+function isPersistentWorktreeBranchName(branch: string | undefined): boolean {
+  const normalized = normalizeGitBranchRef(branch);
+  return normalized.startsWith("sched/persistent-") || normalized.startsWith("schedule-persistent-");
+}
+
+function isPersistentWorktreeTask(
+  task: ScheduledTaskItem,
+  schedulesFile?: string,
+  knownPersistentIds?: ReadonlySet<string>
+): boolean {
+  const ext = task as ScheduledTaskWorktreeExt;
+  if (ext.worktreeBranchStrategy === "persistent" || ext.persistentWorktree === true) {
+    return true;
+  }
+  if (ext.worktreeBranchStrategy === "ephemeral" || ext.persistentWorktree === false) {
+    return false;
+  }
+  if (knownPersistentIds?.has(task.id)) {
+    return true;
+  }
+  if (isPersistentWorktreeBranchName(task.lastWorktreeBranch)) {
+    return true;
+  }
+  if (schedulesFile && fs.existsSync(schedulesFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(schedulesFile, "utf8")) as unknown;
+      const rawTasks = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { tasks?: unknown }).tasks)
+          ? (parsed as { tasks: unknown[] }).tasks
+          : [];
+      for (const row of rawTasks) {
+        if (!row || typeof row !== "object") continue;
+        const rec = row as Record<string, unknown>;
+        if (String(rec.id ?? "").trim() !== task.id) continue;
+        return rec.worktreeBranchStrategy === "persistent" || rec.persistentWorktree === true;
+      }
+    } catch {
+      // catch-ok: 读取原始任务持久化策略失败时安全回落 ephemeral
+    }
+  }
+  return false;
+}
+
+function normalizeGitBranchRef(raw: string | undefined): string {
+  const trimmed = String(raw ?? "").trim();
+  return trimmed.startsWith("refs/heads/") ? trimmed.slice("refs/heads/".length) : trimmed;
+}
+
+function parseGitWorktreeListPorcelain(output: string): Array<{ path: string; branch?: string }> {
+  const entries: Array<{ path: string; branch?: string }> = [];
+  let currentPath = "";
+  let currentBranch: string | undefined;
+  const flush = () => {
+    if (currentPath) {
+      entries.push({ path: currentPath, ...(currentBranch ? { branch: currentBranch } : {}) });
+    }
+    currentPath = "";
+    currentBranch = undefined;
+  };
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      flush();
+      continue;
+    }
+    if (line.startsWith("worktree ")) {
+      if (currentPath) flush();
+      currentPath = line.slice("worktree ".length).trim();
+    } else if (line.startsWith("branch ")) {
+      currentBranch = normalizeGitBranchRef(line.slice("branch ".length));
+    }
+  }
+  flush();
+  return entries;
+}
 
 export interface ScheduleExecutionContext {
   task: ScheduledTaskItem;
@@ -67,12 +156,20 @@ export interface DesktopScheduleRunnerOptions {
   maxHistoryEntries?: number;
   maxPatchBytes?: number;
   pollIntervalMs?: number;
+  leaseStaleTtlMs?: number;
+  nowMs?: () => number;
   getWorkspaces?: () => string[];
+  listWorktrees?: (params: { cwd: string }) => Promise<Array<{ path: string; branch?: string }>>;
   createWorktree?: (params: {
     cwd: string;
     branch: string;
     includeSync?: boolean;
   }) => Promise<{ ok: boolean; path: string; branch: string }>;
+  removeWorktree?: (params: {
+    cwd: string;
+    worktreePath: string;
+    force?: boolean;
+  }) => Promise<{ ok: boolean } | void>;
   captureWorktreePatch?: CaptureWorktreePatchHook;
   estimateRunCostUsd?: (context: ScheduleExecutionContext) => Promise<number | undefined> | number | undefined;
   executor: (context: ScheduleExecutionContext) => Promise<void | ScheduleExecutionResult>;
@@ -239,8 +336,12 @@ export class DesktopScheduleRunner {
   private readonly maxHistoryEntries: number;
   private readonly maxPatchBytes: number;
   private readonly pollIntervalMs: number;
+  private readonly leaseStaleTtlMs: number;
+  private readonly nowMs: () => number;
   private readonly getWorkspaces: () => string[];
+  private readonly listWorktrees?: DesktopScheduleRunnerOptions["listWorktrees"];
   private readonly createWorktree?: DesktopScheduleRunnerOptions["createWorktree"];
+  private readonly removeWorktree?: DesktopScheduleRunnerOptions["removeWorktree"];
   private readonly captureWorktreePatch?: CaptureWorktreePatchHook;
   private readonly estimateRunCostUsd?: DesktopScheduleRunnerOptions["estimateRunCostUsd"];
   private readonly executor: DesktopScheduleRunnerOptions["executor"];
@@ -252,6 +353,7 @@ export class DesktopScheduleRunner {
   private stopped = false;
   private readonly runningIds = new Set<string>();
   private readonly inFlight = new Set<Promise<void>>();
+  private readonly persistentTaskIds = new Set<string>();
 
   constructor(options: DesktopScheduleRunnerOptions) {
     this.services = options.services;
@@ -260,8 +362,17 @@ export class DesktopScheduleRunner {
     this.maxHistoryEntries = options.maxHistoryEntries ?? DEFAULT_SCHEDULE_RUNS_MAX_ENTRIES;
     this.maxPatchBytes = options.maxPatchBytes ?? DEFAULT_SCHEDULE_PATCH_MAX_BYTES;
     this.pollIntervalMs = Math.max(500, options.pollIntervalMs ?? 30_000);
+    this.leaseStaleTtlMs =
+      typeof options.leaseStaleTtlMs === "number" &&
+      Number.isFinite(options.leaseStaleTtlMs) &&
+      options.leaseStaleTtlMs > 0
+        ? Math.floor(options.leaseStaleTtlMs)
+        : DEFAULT_SCHEDULE_LEASE_STALE_TTL_MS;
+    this.nowMs = options.nowMs ?? (() => Date.now());
     this.getWorkspaces = options.getWorkspaces ?? (() => [this.services.getRepoRoot()]);
+    this.listWorktrees = options.listWorktrees;
     this.createWorktree = options.createWorktree;
+    this.removeWorktree = options.removeWorktree;
     this.captureWorktreePatch = options.captureWorktreePatch;
     this.estimateRunCostUsd = options.estimateRunCostUsd;
     this.executor = options.executor;
@@ -333,6 +444,49 @@ export class DesktopScheduleRunner {
     }
   }
 
+  private async findExistingWorktreeForBranch(
+    taskCwd: string,
+    branch: string
+  ): Promise<{ path: string; branch: string } | null> {
+    const targetBranch = normalizeGitBranchRef(branch);
+    if (!targetBranch) return null;
+    let entries: Array<{ path: string; branch?: string }> = [];
+    if (this.listWorktrees) {
+      try {
+        entries = (await this.listWorktrees({ cwd: taskCwd })) ?? [];
+      } catch {
+        entries = [];
+      }
+    }
+    if (entries.length === 0) {
+      const porcelain = await runGitText(taskCwd, ["worktree", "list", "--porcelain"]);
+      if (porcelain) {
+        entries = parseGitWorktreeListPorcelain(porcelain);
+      }
+    }
+    for (const item of entries) {
+      if (!item?.path) continue;
+      const itemBranch = normalizeGitBranchRef(item.branch);
+      if (itemBranch !== targetBranch) continue;
+      const resolved = path.resolve(item.path);
+      if (sameResolvedPath(resolved, taskCwd)) continue;
+      if (!fs.existsSync(resolved)) continue;
+      return { path: resolved, branch: itemBranch };
+    }
+    return null;
+  }
+
+  private async cleanupEphemeralWorktree(taskCwd: string, worktreePath: string): Promise<void> {
+    if (!worktreePath || sameResolvedPath(worktreePath, taskCwd)) return;
+    if (this.removeWorktree) {
+      await this.removeWorktree({ cwd: taskCwd, worktreePath, force: true }).catch(() => undefined);
+      return;
+    }
+    if (!fs.existsSync(worktreePath)) return;
+    await runGitText(taskCwd, ["worktree", "remove", "--force", worktreePath]);
+    await runGitText(taskCwd, ["worktree", "prune"]);
+  }
+
   private async executeTask(task: ScheduledTaskItem, now: Date): Promise<ScheduledTaskItem> {
     const opts = { home: path.dirname(this.schedulesFile), dispatch: this.notifyPause, now };
     const guard = task.goalId || task.maxTotalBudgetUsd !== undefined
@@ -340,10 +494,24 @@ export class DesktopScheduleRunner {
           "src/scheduled-tasks-store.mjs", this.services.getRepoRoot()
         )).scheduleGuard
       : undefined;
-    const before = await guard?.(task, opts);
+    let before: Awaited<ReturnType<ScheduleGuard>> | undefined;
+    if (guard) {
+      try {
+        before = await guard(task, opts);
+      } catch (err) {
+        // guard 瞬态异常时跳过本次执行并记录错误，绝不写死 enabled: false 永久禁用任务
+        const detail = err instanceof Error ? err.message : String(err);
+        const tasks = await this.persistRunPatch(task.cwd, task.id, {
+          pauseReason: "gate_open",
+          lastError: `scheduleGuard 瞬态异常（已保留启用状态等待下次重试）：${detail}`.slice(0, 500)
+        });
+        return tasks.find((row) => row.id === task.id) ?? task;
+      }
+    }
     if (before?.pauseReason) {
       const tasks = await this.persistRunPatch(task.cwd, task.id, {
-        pauseReason: before.pauseReason, enabled: before.enabled,
+        pauseReason: before.pauseReason,
+        ...(before.enabled === false ? { enabled: false } : {}),
         lastError: before.detail || before.pauseReason
       });
       return tasks.find(row => row.id === task.id) ?? task;
@@ -358,7 +526,7 @@ export class DesktopScheduleRunner {
 
   private async executeGuarded(task: ScheduledTaskItem, now: Date, guard?: ScheduleGuard, remaining?: number): Promise<ScheduledTaskItem> {
     const taskCwd = path.resolve(task.cwd);
-    const startedWallMs = Date.now();
+    const startedWallMs = this.nowMs();
     const startedIso = now.toISOString();
     const initialNext = computeNextRunAt(task.schedule, now, task.lastRunAt) ?? undefined;
     const budgetLimit = remaining !== undefined && Number.isFinite(remaining) ? remaining :
@@ -367,6 +535,10 @@ export class DesktopScheduleRunner {
         : undefined;
     const enforceIsolated = Boolean(task.enforceIsolatedWorktree);
     const requireIsolated = Boolean(task.isolatedWorktree || enforceIsolated);
+    const persistentWorktree = isPersistentWorktreeTask(task, this.schedulesFile, this.persistentTaskIds);
+    if (persistentWorktree) {
+      this.persistentTaskIds.add(task.id);
+    }
 
     await this.persistRunPatch(taskCwd, task.id, {
       lastStatus: "running", lastRunAt: startedIso, pauseReason: null,
@@ -409,26 +581,59 @@ export class DesktopScheduleRunner {
           }
         }
 
-        // 2. 隔离 Worktree 创建与 Fail-Closed 校验（绝不回退主工作区）
+        // 2. 隔离 Worktree 创建/复用与 Fail-Closed 校验（绝不回退主工作区）
         if (requireIsolated) {
-          if (!this.createWorktree) {
-            throw new Error(
-              enforceIsolated
-                ? "任务已开启强制独立 Worktree 隔离（enforceIsolatedWorktree），但未配置 Worktree 创建器，已拒绝在主工作区执行"
-                : "未配置隔离 Worktree 创建器，无法在 isolatedWorktree 模式下执行"
-            );
-          }
           const safeId = task.id.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 20) || "task";
-          const branch = `sched/${safeId}-${now.getTime().toString(36)}`;
-          const wt = await this.createWorktree({ cwd: taskCwd, branch, includeSync: true });
-          if (!wt?.ok || !wt.path || !String(wt.path).trim()) {
-            throw new Error(
-              `创建隔离 Git Worktree 失败（分支 ${branch}）${
-                enforceIsolated ? "，已拒绝回退至主工作区执行" : ""
-              }`
-            );
+          const branch = persistentWorktree
+            ? normalizeGitBranchRef(task.lastWorktreeBranch) || `sched/persistent-${safeId}`
+            : `sched/${safeId}-${now.getTime().toString(36)}`;
+
+          let resolvedWt: string | undefined;
+          let resolvedBranch = branch;
+
+          if (persistentWorktree) {
+            const existing = await this.findExistingWorktreeForBranch(taskCwd, branch);
+            if (existing) {
+              resolvedWt = existing.path;
+              resolvedBranch = existing.branch;
+            }
           }
-          const resolvedWt = path.resolve(wt.path);
+
+          if (!resolvedWt) {
+            if (!this.createWorktree) {
+              throw new Error(
+                enforceIsolated
+                  ? "任务已开启强制独立 Worktree 隔离（enforceIsolatedWorktree），但未配置 Worktree 创建器，已拒绝在主工作区执行"
+                  : "未配置隔离 Worktree 创建器，无法在 isolatedWorktree 模式下执行"
+              );
+            }
+            try {
+              const wt = await this.createWorktree({ cwd: taskCwd, branch, includeSync: true });
+              if (!wt?.ok || !wt.path || !String(wt.path).trim()) {
+                throw new Error(
+                  `创建隔离 Git Worktree 失败（分支 ${branch}）${
+                    enforceIsolated ? "，已拒绝回退至主工作区执行" : ""
+                  }`
+                );
+              }
+              resolvedWt = path.resolve(wt.path);
+              resolvedBranch =
+                typeof wt.branch === "string" && wt.branch.trim() ? wt.branch.trim() : branch;
+            } catch (createErr) {
+              if (persistentWorktree) {
+                const retryExisting = await this.findExistingWorktreeForBranch(taskCwd, branch);
+                if (retryExisting) {
+                  resolvedWt = retryExisting.path;
+                  resolvedBranch = retryExisting.branch;
+                } else {
+                  throw createErr;
+                }
+              } else {
+                throw createErr;
+              }
+            }
+          }
+
           if (sameResolvedPath(resolvedWt, taskCwd)) {
             throw new Error(
               `隔离 Worktree 路径异常（与主工作区相同：${resolvedWt}），已拒绝在主工作区执行`
@@ -436,8 +641,7 @@ export class DesktopScheduleRunner {
           }
           runCwd = resolvedWt;
           worktreePath = resolvedWt;
-          worktreeBranch =
-            typeof wt.branch === "string" && wt.branch.trim() ? wt.branch.trim() : branch;
+          worktreeBranch = resolvedBranch;
         }
 
         // 3. 执行任务并提取可选度量与产物
@@ -529,11 +733,18 @@ export class DesktopScheduleRunner {
           runStatus = "error";
           runError = err instanceof Error ? err.message : String(err);
         }
+      } finally {
+        // 非持久隔离任务在补丁采集结束后清理临时 worktree，避免长期堆积泄漏
+        if (worktreePath && !persistentWorktree) {
+          await this.cleanupEphemeralWorktree(taskCwd, worktreePath).catch(() => undefined);
+        }
       }
 
-      const durationMs = Math.max(0, Date.now() - startedWallMs);
-      const finishedIso = new Date(now.getTime() + durationMs).toISOString();
-      const nextRunAt = computeNextRunAt(task.schedule, now, startedIso) ?? null;
+      const durationMs = Math.max(0, this.nowMs() - startedWallMs);
+      const finishedAt = new Date(now.getTime() + durationMs);
+      const finishedIso = finishedAt.toISOString();
+      // 基于实际结束时间计算下次触发时间，避免长任务刚结束即触发背靠背连发
+      const nextRunAt = computeNextRunAt(task.schedule, finishedAt, finishedIso) ?? null;
 
       try {
         const recorded = await appendScheduledRunRecord(
@@ -568,14 +779,29 @@ export class DesktopScheduleRunner {
         // 历史账本写入异常不阻断主状态回写
       }
 
-      const after = await guard?.(task, {
-        home: path.dirname(this.schedulesFile), dispatch: this.notifyPause, now, costUsd, tokens: (inputTokens ?? 0) + (outputTokens ?? 0)
-      }).catch(() => ({ pauseReason: "gate_open" as const, enabled: false as const }));
+      const after: Awaited<ReturnType<ScheduleGuard>> | undefined = await guard
+        ?.(task, {
+          home: path.dirname(this.schedulesFile),
+          dispatch: this.notifyPause,
+          now: finishedAt,
+          costUsd,
+          tokens: (inputTokens ?? 0) + (outputTokens ?? 0)
+        })
+        .catch((guardErr) => ({
+          pauseReason: "gate_open" as const,
+          detail: `scheduleGuard 瞬态异常（保留启用状态）：${guardErr instanceof Error ? guardErr.message : String(guardErr)}`
+        }));
+      const effectiveRunError = runError ?? (after?.pauseReason === "gate_open" ? after.detail : undefined);
       latestTasks = await this.persistRunPatch(taskCwd, task.id, {
-        ...(after?.pauseReason ? { pauseReason: after.pauseReason, enabled: after.enabled } : {}),
+        ...(after?.pauseReason
+          ? {
+              pauseReason: after.pauseReason,
+              ...(after.enabled === false ? { enabled: false } : {})
+            }
+          : {}),
         lastRunAt: startedIso,
         lastStatus: runStatus === "ok" ? "ok" : "error",
-        lastError: runError ? runError.slice(0, 500) : null,
+        lastError: effectiveRunError ? effectiveRunError.slice(0, 500) : null,
         nextRunAt,
         costUsd,
         runCountDelta: 1,
@@ -610,7 +836,9 @@ export class DesktopScheduleRunner {
    */
   async tick(now: Date = new Date()): Promise<ScheduledTaskItem[]> {
     if (this.stopped) return [];
-    const release = acquireFileLease(path.join(path.dirname(this.schedulesFile), "schedule-runner.lock"));
+    const release = acquireScheduleLease(path.join(path.dirname(this.schedulesFile), "schedule-runner.lock"), {
+      staleTtlMs: this.leaseStaleTtlMs
+    });
     if (!release) return [];
     try {
       return await this.tickLocked(now);
@@ -643,6 +871,10 @@ export class DesktopScheduleRunner {
         seenTaskIds.add(task.id);
         if (!task.enabled) continue;
         if (this.runningIds.has(task.id)) continue;
+        const scheduledNextMs = task.nextRunAt ? Date.parse(task.nextRunAt) : Number.NaN;
+        if (task.lastRunAt && Number.isFinite(scheduledNextMs) && now.getTime() < scheduledNextMs) {
+          continue;
+        }
         if (isScheduleDue(task.schedule, now, task.lastRunAt)) {
           dueTasks.push(task);
         }
@@ -677,7 +909,9 @@ export class DesktopScheduleRunner {
       throw new Error("定时任务 ID 不能为空");
     }
 
-    const release = acquireFileLease(path.join(path.dirname(this.schedulesFile), "schedule-runner.lock"));
+    const release = acquireScheduleLease(path.join(path.dirname(this.schedulesFile), "schedule-runner.lock"), {
+      staleTtlMs: this.leaseStaleTtlMs
+    });
     if (!release) throw new Error("定时任务正在执行中，请勿重复触发");
     try {
       return await this.runNowLocked(resolvedCwd, trimmedId, now);

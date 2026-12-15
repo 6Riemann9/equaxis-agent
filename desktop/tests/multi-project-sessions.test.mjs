@@ -1315,7 +1315,7 @@ test("空项目列表不恢复历史、新建代码会话先选项目，主动�
   }
 });
 
-test("Zen 权限护栏：重启/无运行期显式设定时不静默延续会话残留 zen，当期显式或默认设为 zen 时保留", async () => {
+test("按会话记住审批模式：重载/切会话保留会话已保存的 zen，新建会话仍沿用默认模式，组织策略禁止时由服务端降级", async () => {
   const { useDesktopStore } = await loadStoreModule();
   assert.ok(useDesktopStore);
 
@@ -1343,7 +1343,7 @@ test("Zen 权限护栏：重启/无运行期显式设定时不静默延续会话
 
   const prevWin = globalThis.window;
   try {
-    // 1) 重启恢复时旧会话带有 permissionMode="zen"，但全局/项目默认不是 zen -> 回落到 default（不得静默继承 zen）
+    // 1) 重启恢复时旧会话已保存 permissionMode="zen"，未被组织策略禁止 -> 按会话记住并保留 zen
     const hRestart = createStoreMockHarness({
       defaultCwd: "D:\\work\\proj-a",
       registeredProjects: workProjects("proj-a"),
@@ -1354,21 +1354,37 @@ test("Zen 权限护栏：重启/无运行期显式设定时不静默延续会话
       }
     });
     globalThis.window = makeMockWin(hRestart.api);
-    const { useDesktopStore: restartedStore } = await importFreshStore("no-sticky-zen");
+    const { useDesktopStore: restartedStore } = await importFreshStore("remember-session-zen");
     await restartedStore.getState().initDesktop();
-    assert.equal(restartedStore.getState().permissionMode, "default");
-    assert.equal(hRestart.calls.sessionsRead[0]?.permissionMode, "default");
-
-    // 2) 同一运行期内用户显式对会话开启 zen -> 切走再切回同一会话应保持 zen
-    await restartedStore.getState().selectSession(sNormal);
-    await restartedStore.getState().setPermissionMode("zen");
     assert.equal(restartedStore.getState().permissionMode, "zen");
+    assert.equal(hRestart.calls.sessionsRead[0]?.permissionMode, "zen");
+
+    // 2) 切到普通会话回到默认模式，再切回 zen 会话仍保留 zen；新建会话沿用全局/项目默认模式而不继承旧会话 zen
+    await restartedStore.getState().selectSession(sNormal);
+    assert.equal(restartedStore.getState().permissionMode, "default");
     await restartedStore.getState().selectSession(sZenHistory);
-    assert.equal(restartedStore.getState().permissionMode, "default");
-    await restartedStore.getState().selectSession(sNormal);
     assert.equal(restartedStore.getState().permissionMode, "zen");
 
-    // 3) 全局或项目显式配置 defaultPermissionMode="zen" -> 启动恢复保持 zen
+    await restartedStore.getState().createSession();
+    assert.equal(restartedStore.getState().permissionMode, "default");
+    assert.equal(hRestart.calls.sessionsCreate[0]?.permissionMode, "default");
+
+    // 3) 服务端组织策略禁止 zen（返回降级后的 default）时，遵循服务端裁决回落 default
+    const hOrgBlocked = createStoreMockHarness({
+      defaultCwd: "D:\\work\\proj-a",
+      registeredProjects: workProjects("proj-a"),
+      allSessions: [sZenHistory, sNormal],
+      sessionsReadImpl: async ({ sessionPath }) => {
+        const target = [sZenHistory, sNormal].find((s) => s.path === sessionPath);
+        return { session: { ...target, permissionMode: "default" }, messages: [] };
+      }
+    });
+    globalThis.window = makeMockWin(hOrgBlocked.api);
+    const { useDesktopStore: orgBlockedStore } = await importFreshStore("org-blocked-zen");
+    await orgBlockedStore.getState().initDesktop();
+    assert.equal(orgBlockedStore.getState().permissionMode, "default");
+
+    // 4) 全局或项目显式配置 defaultPermissionMode="zen" -> 新建会话也沿用项目默认 zen
     const hExplicitDefault = createStoreMockHarness({
       defaultCwd: "D:\\work\\proj-a",
       registeredProjects: workProjects("proj-a"),
@@ -1402,6 +1418,9 @@ test("Zen 权限护栏：重启/无运行期显式设定时不静默延续会话
     const { useDesktopStore: explicitDefaultStore } = await importFreshStore("explicit-default-zen");
     await explicitDefaultStore.getState().initDesktop();
     assert.equal(explicitDefaultStore.getState().permissionMode, "zen");
+    await explicitDefaultStore.getState().createSession();
+    assert.equal(explicitDefaultStore.getState().permissionMode, "zen");
+    assert.equal(hExplicitDefault.calls.sessionsCreate[0]?.permissionMode, "zen");
   } finally {
     globalThis.window = prevWin;
   }

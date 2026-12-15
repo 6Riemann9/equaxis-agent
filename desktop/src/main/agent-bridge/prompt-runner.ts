@@ -122,6 +122,7 @@ export async function agentSendOperation(
     sessionExecutionEnvs: Map<string, ExecutionEnv>;
     sessionSshHosts: Map<string, string | undefined>;
     sessionBackendKinds: Map<string, string>;
+    sessionAbortEpochs?: Map<string, number>;
     connectorPoliciesFile: string;
     settingsFile: string;
     mcpServersFile: string;
@@ -153,6 +154,9 @@ export async function agentSendOperation(
     backendKind?: AgentBackendKind | string;
   }
 ): Promise<{ accepted: boolean; disposition?: string }> {
+  const abortEpochAtStart = ctx.sessionAbortEpochs?.get(params.sessionId) ?? 0;
+  const isAbortedDuringPrepare = () =>
+    (ctx.sessionAbortEpochs?.get(params.sessionId) ?? 0) !== abortEpochAtStart;
   const executionEnv =
     params.executionEnv !== undefined
       ? validateExecutionEnv(params.executionEnv)
@@ -196,6 +200,9 @@ export async function agentSendOperation(
   });
   if (!modeCheck.ok) {
     throw new Error(modeCheck.reason ?? `Permission mode "${params.permissionMode}" is denied`);
+  }
+  if (isAbortedDuringPrepare()) {
+    return { accepted: true, disposition: "aborted" };
   }
 
   if (params.backendKind) {
@@ -241,6 +248,10 @@ export async function agentSendOperation(
     await prevRuntime.abortPromise.catch(() => {
       // catch-ok: 等待在途 abort 收尾后再发起新请求，避免新消息误当成 steer 进入垂死回合
     });
+    if (isAbortedDuringPrepare()) {
+      restoreSelection();
+      return { accepted: true, disposition: "aborted" };
+    }
   }
   const coordinatorCtx = ctx.getRuntimeCoordinatorContext();
   const ensureOpts = {
@@ -266,11 +277,19 @@ export async function agentSendOperation(
     allowedVaultProviders
   };
   let runtime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
+  if (isAbortedDuringPrepare()) {
+    restoreSelection();
+    return { accepted: true, disposition: "aborted" };
+  }
   if (runtime.abortPromise) {
     waitedForAbort = true;
     await runtime.abortPromise.catch(() => {
       // catch-ok: 等待并发触发的 abort 收尾后再继续发送
     });
+    if (isAbortedDuringPrepare()) {
+      restoreSelection();
+      return { accepted: true, disposition: "aborted" };
+    }
     const latestRuntime = ctx.runtimes.get(params.sessionId);
     if (latestRuntime && latestRuntime !== runtime && latestRuntime.backend.isAlive()) {
       runtime = latestRuntime;
@@ -279,6 +298,10 @@ export async function agentSendOperation(
     }
   } else if (!runtime.backend.isAlive()) {
     runtime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
+  }
+  if (isAbortedDuringPrepare()) {
+    restoreSelection();
+    return { accepted: true, disposition: "aborted" };
   }
 
   let reusedRuntime = prevRuntime !== null && runtime === prevRuntime;
@@ -293,6 +316,10 @@ export async function agentSendOperation(
         runtime.pendingRestart = true;
         runtime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
         reusedRuntime = false;
+        if (isAbortedDuringPrepare()) {
+          restoreSelection();
+          return { accepted: true, disposition: "aborted" };
+        }
       } else {
         if (!runtime.pendingRestart) {
           runtime.pendingRestart = true;
@@ -421,6 +448,10 @@ export async function agentSendOperation(
       backendKind: runtime.backend.kind ?? backendKind,
       lastInjectedPreferencesBlock: runtime.lastInjectedPreferencesBlock
     });
+    if (isAbortedDuringPrepare()) {
+      restoreSelection();
+      return { accepted: true, disposition: "aborted" };
+    }
 
     let streamingBehavior = waitedForAbort
       ? params.streamingBehavior === "followUp"
@@ -467,6 +498,10 @@ export async function agentSendOperation(
           preparingTarget = null;
         }
         activeRuntime = await ensureRuntimeOperation(coordinatorCtx, ensureOpts);
+        if (isAbortedDuringPrepare()) {
+          restoreSelection();
+          return { accepted: true, disposition: "aborted" };
+        }
         activeRuntime.preparingPrompts += 1;
         preparingTarget = activeRuntime;
         activeRuntime.lastActiveAtMs = coordinatorCtx.nowMs();

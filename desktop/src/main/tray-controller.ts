@@ -170,7 +170,7 @@ export interface TrayMenuHandlers {
   onNewSession?: () => void;
   onOpenCommandPalette?: () => void;
   onOpenSettings?: (tab?: string) => void;
-  onSwitchRoute?: (route: "chat" | "code" | "cowork" | "scheduled" | "customize") => void;
+  onSwitchRoute?: (route: "chat" | "code" | "cowork" | "scheduled" | "observability" | "customize") => void;
   onCheckUpdates?: () => void;
   onExportDiagnostics?: () => void;
   onRefreshTasks?: () => void;

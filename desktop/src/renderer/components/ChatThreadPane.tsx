@@ -12,6 +12,7 @@ import {
   groupMessagesIntoTurnItems
 } from "../lib/chat-turn-groups";
 import { translate, useT } from "../lib/i18n";
+import { sanitizeAssistantMessageText } from "../lib/sanitize-leaked-tool-xml";
 import {
   canPauseAutoFollowOnUpwardWheel,
   isNearBottom
@@ -144,6 +145,7 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
 
   const hasThinking = Boolean(message.thinking);
   const toolCount = message.tools?.length ?? 0;
+  const displayText = sanitizeAssistantMessageText(message);
   const askUserItems = extractCompletedAskUserItems([message]);
   const hasErrorTool = Boolean(message.tools?.some((tool) => tool.status === "error"));
   const collapseDetails = verbosity === "summary" && !summaryExpanded && !hasErrorTool;
@@ -191,7 +193,7 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
               <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
               {message.tools?.some((tool) => tool.status === "running")
                 ? t("ccs.chat.runningTool")
-                : message.text.trim().length > 0
+                : displayText.trim().length > 0
                   ? t("ccs.chat.generatingLabel")
                   : (message.thinking ?? "").trim().length > 0 && toolCount === 0
                     ? t("ccs.chat.thinkingLabel")
@@ -201,7 +203,7 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
         </div>
 
         <div className="flex items-center gap-2">
-          <CopyMessageButton text={message.text} locale={locale} />
+          <CopyMessageButton text={displayText} locale={locale} />
           <span className="tabular-nums font-mono text-[10px]">
             {new Date(message.timestamp).toLocaleTimeString([], {
               hour: "2-digit",
@@ -214,10 +216,10 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
 
       {collapseDetails && (hasThinking || toolCount > 0) ? (
         <>
-          {toolCount > 0 && message.text && (
+          {toolCount > 0 && displayText && (
             <div className="mb-2.5">
               <ChatMarkdownContent
-                text={message.text}
+                text={displayText}
                 highlightQuery={highlightQuery}
                 isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
               />
@@ -231,9 +233,9 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
             <NerdChevronIcon direction="right" className="h-3 w-3 text-[var(--accent-primary)]" />
             <span>{t("ccs.chat.summaryCollapsedPrefix", { parts: collapsedParts })}</span>
           </button>
-          {toolCount === 0 && message.text && (
+          {toolCount === 0 && displayText && (
             <ChatMarkdownContent
-              text={message.text}
+              text={displayText}
               highlightQuery={highlightQuery}
               isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
             />
@@ -263,10 +265,10 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
             />
           )}
 
-          {message.text && (
+          {displayText && (
             <div className={toolCount > 0 ? "mb-2.5" : undefined}>
               <ChatMarkdownContent
-                text={message.text}
+                text={displayText}
                 highlightQuery={highlightQuery}
                 isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
               />
@@ -306,11 +308,11 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
         />
       )}
 
-      {!message.streaming && (onFork || onTogglePin || message.text.trim().length > 0) && (
+      {!message.streaming && (onFork || onTogglePin || displayText.trim().length > 0) && (
         <AssistantMessageActionBar
           usage={message.usage}
           timestamp={message.timestamp}
-          copyText={message.text}
+          copyText={displayText}
           locale={locale}
           pinned={isPinned}
           disabledActions={isReadOnly || isSessionRunning}
@@ -318,7 +320,7 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
           onTogglePin={onTogglePin ? () => onTogglePin(message.id) : undefined}
         />
       )}
-      <span className="hidden" aria-hidden="true" data-message-copy-value={message.text} />
+      <span className="hidden" aria-hidden="true" data-message-copy-value={displayText} />
     </div>
   );
 });

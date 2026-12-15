@@ -117,10 +117,15 @@ export function resolveEffectiveDefaultPermissionMode(
   );
 }
 
+const KNOWN_PERMISSION_MODES: ReadonlySet<string> = new Set<PermissionMode>([
+  ...PRIMARY_PERMISSION_MODE_IDS,
+  ...ADVANCED_PERMISSION_MODE_IDS
+]);
+
 /**
  * 解析切换/读取指定会话时的目标权限模式：
- * 1. 若用户在当前运行期对该会话显式设定过权限，优先保留单会话设定；
- * 2. 若会话自身记录是非 default 的显式模式，保留该会话模式；
+ * 1. 若用户在当前运行期对该会话显式设定过权限且当前策略允许，优先保留单会话设定；
+ * 2. 若会话自身持久化的模式合法（含 zen）且未被策略/沙箱禁止，按会话记住并保留；
  * 3. 否则回落到当前项目/全局有效默认模式，避免未设置过的历史 "default" 覆盖用户的 Auto 等默认偏好。
  */
 export function resolveSessionTargetPermissionMode(params: {
@@ -128,17 +133,34 @@ export function resolveSessionTargetPermissionMode(params: {
   sessionPermissionMode?: PermissionMode;
   explicitSessionModes: ReadonlyMap<string, PermissionMode>;
   effectiveDefault: PermissionMode;
+  sandboxed?: boolean;
+  allowBypassInSandbox?: boolean;
+  disallowedModes?: ReadonlySet<PermissionMode>;
+  allowedModes?: readonly PermissionMode[];
 }): PermissionMode {
+  const isAllowed = (mode: PermissionMode | undefined): mode is PermissionMode => {
+    if (!mode || !KNOWN_PERMISSION_MODES.has(mode)) return false;
+    if (params.disallowedModes?.has(mode)) return false;
+    if (Array.isArray(params.allowedModes) && !params.allowedModes.includes(mode)) return false;
+    if (
+      mode === "bypass" &&
+      (params.sandboxed === false || params.allowBypassInSandbox === false)
+    ) {
+      return false;
+    }
+    return true;
+  };
+
   const explicitMode = params.explicitSessionModes.get(params.sessionId);
-  if (explicitMode) {
+  if (isAllowed(explicitMode)) {
     return explicitMode;
   }
-  // 防止跨重启时旧会话残留的 Zen 全放行模式在未设为默认的情况下静默继承生效
-  if (params.sessionPermissionMode === "zen" && params.effectiveDefault !== "zen") {
-    return params.effectiveDefault;
-  }
-  if (params.sessionPermissionMode && params.sessionPermissionMode !== "default") {
+  if (
+    params.sessionPermissionMode &&
+    params.sessionPermissionMode !== "default" &&
+    isAllowed(params.sessionPermissionMode)
+  ) {
     return params.sessionPermissionMode;
   }
-  return params.effectiveDefault;
+  return isAllowed(params.effectiveDefault) ? params.effectiveDefault : "default";
 }

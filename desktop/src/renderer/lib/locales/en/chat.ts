@@ -90,6 +90,10 @@ export const enChat = {
   "activity.toolFinished": "Tool finished, waiting for next step…",
   "activity.thinking": "Thinking…",
   "activity.stopping": "Stopping…",
+  "activity.compacting": "Compacting context…",
+  "activity.compactingOverflow": "Context overflow, compacting to recover…",
+  "activity.retrying": "Auto-retrying (attempt {attempt})…",
+  "activity.retryingWithMax": "Auto-retrying (attempt {attempt}/{max})…",
 
   // ComposerQueueDock
   "queue.attachmentsSuffix": "{count} file(s)",

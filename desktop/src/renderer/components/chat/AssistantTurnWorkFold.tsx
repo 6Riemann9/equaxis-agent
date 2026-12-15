@@ -1,7 +1,7 @@
 /**
- * 助手多步过程融合折叠组件：
- * 运行/审批期间展开展示每步思考、过渡文案与工具卡片；
- * 出完最终答案结束回合后自动折叠为单行「已运行 X 秒 >」时间线开关，支持点击展开回看完整过程。
+ * 助手多步过程融合折叠组件（Codex 式穿插时间线）：
+ * 运行/审批期间按步骤穿插展开每步思考、阶段说明文字与工具卡片；
+ * 出完最终答案结束回合后自动折叠隐藏为单行「已运行 X 秒 >」开关，支持点击展开回看完整穿插过程。
  */
 import React, { useEffect, useRef, useState } from "react";
 import type { DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
@@ -13,6 +13,7 @@ import {
   type AssistantTurnGroup
 } from "../../lib/chat-turn-groups";
 import { useT, type Locale } from "../../lib/i18n";
+import { sanitizeAssistantMessageText } from "../../lib/sanitize-leaked-tool-xml";
 import { ChatMarkdownContent } from "../ChatMarkdownContent";
 import { NerdChevronIcon } from "../NerdIcons";
 import { SharedThinkingFold, SharedToolCard } from "./ChatMessageShared";
@@ -125,6 +126,7 @@ export const AssistantTurnWorkFold: React.FC<{
       ? t("chatTools.workedStepToolSummary", { steps: group.stepCount, tools: group.toolCount })
       : t("chatTools.workedStepSummary", { steps: group.stepCount });
   const durationLabel = formatWorkedDurationLabel(group.elapsedMs, t);
+  const turnToolNames = group.messages.flatMap((m) => m.tools?.map((tool) => tool.name) ?? []);
 
   return (
     <div data-testid="assistant-work-fold" className="mb-2">
@@ -209,10 +211,15 @@ export const AssistantTurnWorkFold: React.FC<{
       {expanded && (
         <div
           data-testid="assistant-work-fold-body"
-          className="mt-1.5 mb-2.5 ml-1 space-y-1.5 border-l-2 border-[var(--border-subtle)]/80 pl-3.5 py-0.5"
+          className={
+            group.isActive
+              ? "mt-2 mb-3 space-y-3"
+              : "mt-1.5 mb-2.5 ml-1 space-y-2.5 border-l-2 border-[var(--border-subtle)]/80 pl-3.5 py-0.5"
+          }
         >
           {group.processSteps.map((step) => {
             const stepHasTools = Boolean(step.tools && step.tools.length > 0);
+            const stepDisplayText = sanitizeAssistantMessageText(step, turnToolNames);
             const isStepActive = Boolean(
               activeHitMessageId &&
                 (step.id === activeHitMessageId ||
@@ -220,7 +227,7 @@ export const AssistantTurnWorkFold: React.FC<{
                   step.id === `${activeHitMessageId}__process`)
             );
             return (
-              <div key={step.id} className="space-y-0.5">
+              <div key={step.id} className="space-y-1.5">
                 {step.thinking && (
                   <SharedThinkingFold
                     thinking={step.thinking}
@@ -236,10 +243,10 @@ export const AssistantTurnWorkFold: React.FC<{
                     bulkExpanded={bulkThinking}
                   />
                 )}
-                {step.text && (
-                  <div className={`${stepHasTools ? "mb-1" : ""} text-[var(--text-secondary)]`}>
+                {stepDisplayText && (
+                  <div className={group.isActive ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}>
                     <ChatMarkdownContent
-                      text={step.text}
+                      text={stepDisplayText}
                       highlightQuery={highlightQuery}
                       isActiveFindMatch={isStepActive && activeFindSection === "text"}
                     />

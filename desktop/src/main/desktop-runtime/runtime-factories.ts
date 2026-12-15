@@ -266,45 +266,165 @@ export function createRuntimePrService(params: {
   });
 }
 
+const RETRYABLE_TRANSIENT_ERROR_RE =
+  /\b(?:429|500|502|503|504|529)\b|rate[\s_-]?limit|too many requests|overloaded|temporarily unavailable|service unavailable|bad gateway|gateway timeout|econnreset|etimedout|epipe|socket hang up|fetch failed|network error|context[\s_-]?(?:length|window|overflow)|prompt is too long|maximum context/i;
+
+function isRetryableTransientErrorMessage(message: string | undefined): boolean {
+  return typeof message === "string" && RETRYABLE_TRANSIENT_ERROR_RE.test(message);
+}
+
 // The RPC prompt acknowledgement only means accepted. Keep the runner lease
-// through the terminal event and collect usage from the completed session.
-async function runScheduledTurn(bridge: AgentBridge, {task,runCwd}: ScheduleExecutionContext): Promise<ScheduleExecutionResult> {
-  const {session} = await bridge.sessionsCreate({cwd:runCwd, permissionMode:"default"});
-  let settle!: (error?: Error) => void;
-  const finished = new Promise<Error | undefined>(resolve => { settle=resolve; });
-  let costUsd=0, inputTokens=0, outputTokens=0;
-  const off = bridge.onAgentEvent(event => {
-    if (event.sessionId!==session.id) return;
-    if (event.type==="error") settle(new Error(event.message));
-    if (event.type==="message_end") {
-      if (event.aborted) settle(new Error("Scheduled task cancelled"));
-      costUsd+=event.usage?.costUsd??0;
-      inputTokens+=event.usage?.inputTokens??0;
-      outputTokens+=event.usage?.outputTokens??0;
-      if (task.maxBudgetUsd && costUsd >= task.maxBudgetUsd && event.expectingTools) {
-        void bridge.agentAbort({sessionId:session.id}).catch(()=>undefined);
+// through the settled terminal event (ignoring intermediate willRetry agent_end
+// cycles), run headlessly under dontAsk, and stop the temporary session runtime.
+export async function runScheduledTurn(
+  bridge: AgentBridge,
+  { task, runCwd }: ScheduleExecutionContext
+): Promise<ScheduleExecutionResult> {
+  const { session } = await bridge.sessionsCreate({ cwd: runCwd, permissionMode: "dontAsk" });
+  let settled = false;
+  let settleResolve!: (error?: Error) => void;
+  const finished = new Promise<Error | undefined>((resolve) => {
+    settleResolve = resolve;
+  });
+
+  let sawRunning = false;
+  let retryingOrCompacting = false;
+  let pendingError: Error | null = null;
+  let errorGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  let budgetAbortTriggered = false;
+  let costUsd = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+
+  const clearErrorGraceTimer = () => {
+    if (errorGraceTimer) {
+      clearTimeout(errorGraceTimer);
+      errorGraceTimer = null;
+    }
+  };
+
+  const settle = (error?: Error) => {
+    if (settled) return;
+    settled = true;
+    clearErrorGraceTimer();
+    settleResolve(error);
+  };
+
+  const off = bridge.onAgentEvent((event) => {
+    if (event.sessionId !== session.id) return;
+    if (event.type === "status") {
+      if (event.isRunning) {
+        sawRunning = true;
+        clearErrorGraceTimer();
+      } else {
+        settle(pendingError ?? undefined);
+      }
+      return;
+    }
+    if (event.type === "auto_retry_start" || event.type === "compaction_start") {
+      retryingOrCompacting = true;
+      clearErrorGraceTimer();
+      pendingError = null;
+      return;
+    }
+    if (event.type === "auto_retry_end") {
+      retryingOrCompacting = false;
+      if (!event.success) {
+        pendingError = new Error(
+          event.finalError || event.errorMessage || pendingError?.message || "Scheduled task auto-retry failed"
+        );
+      } else {
+        pendingError = null;
+      }
+      return;
+    }
+    if (event.type === "compaction_end") {
+      retryingOrCompacting = Boolean(event.willRetry);
+      if (event.willRetry) {
+        pendingError = null;
+      } else if (event.aborted) {
+        pendingError = new Error(event.errorMessage || "Scheduled task compaction aborted");
+      }
+      return;
+    }
+    if (event.type === "message_start") {
+      clearErrorGraceTimer();
+      pendingError = null;
+      return;
+    }
+    if (event.type === "error") {
+      const err = new Error(event.message || "Scheduled task error");
+      pendingError = err;
+      if (!sawRunning && !retryingOrCompacting && !isRetryableTransientErrorMessage(event.message)) {
+        clearErrorGraceTimer();
+        errorGraceTimer = setTimeout(() => {
+          errorGraceTimer = null;
+          if (!retryingOrCompacting && pendingError) {
+            settle(pendingError);
+          }
+        }, 50);
+        errorGraceTimer.unref?.();
+      }
+      return;
+    }
+    if (event.type === "message_end") {
+      if (event.aborted) {
+        settle(new Error("Scheduled task cancelled"));
+        return;
+      }
+      costUsd += event.usage?.costUsd ?? 0;
+      inputTokens += event.usage?.inputTokens ?? 0;
+      outputTokens += event.usage?.outputTokens ?? 0;
+      if (task.maxBudgetUsd && costUsd >= task.maxBudgetUsd && event.expectingTools && !budgetAbortTriggered) {
+        budgetAbortTriggered = true;
+        void bridge.agentAbort({ sessionId: session.id }).catch(() => undefined);
+      }
+      return;
+    }
+    if (event.type === "agent_end") {
+      if (event.willRetry) {
+        retryingOrCompacting = true;
+        clearErrorGraceTimer();
+        pendingError = null;
+        return;
+      }
+      retryingOrCompacting = false;
+      if (!sawRunning) {
+        settle(pendingError ?? undefined);
       }
     }
-    if (event.type==="agent_end") settle();
   });
-  const timer=setTimeout(()=>settle(new Error("Scheduled task timed out")),300_000);
+
+  const timer = setTimeout(() => settle(new Error("Scheduled task timed out")), 300_000);
+  timer.unref?.();
   try {
-    const sent=bridge.agentSend({
-      sessionId:session.id,cwd:runCwd,sessionFile:session.path,message:task.prompt,permissionMode:"default"
-    }).then(result=>{
-      if(!result.accepted) throw new Error("Scheduled task was not accepted");
-    });
-    const error=await Promise.race([finished,sent.then(()=>finished)]);
+    const sent = bridge
+      .agentSend({
+        sessionId: session.id,
+        cwd: runCwd,
+        sessionFile: session.path,
+        message: task.prompt,
+        permissionMode: "dontAsk"
+      })
+      .then((result) => {
+        if (!result.accepted) throw new Error("Scheduled task was not accepted");
+      });
+    const error = await Promise.race([finished, sent.then(() => finished)]);
     if (error) {
-      await bridge.agentAbort({sessionId:session.id}).catch(()=>undefined);
-      if (!task.maxBudgetUsd || costUsd<task.maxBudgetUsd) throw error;
+      await bridge.agentAbort({ sessionId: session.id }).catch(() => undefined);
+      if (!task.maxBudgetUsd || costUsd < task.maxBudgetUsd) throw error;
     }
-    const recorded=readSessionUsageMetricsSafe(session.path);
-    return {costUsd:Math.max(costUsd,recorded.costUsd??0),
-      inputTokens:Math.max(inputTokens,recorded.inputTokens??0),outputTokens:Math.max(outputTokens,recorded.outputTokens??0)};
+    const recorded = readSessionUsageMetricsSafe(session.path);
+    return {
+      costUsd: Math.max(costUsd, recorded.costUsd ?? 0),
+      inputTokens: Math.max(inputTokens, recorded.inputTokens ?? 0),
+      outputTokens: Math.max(outputTokens, recorded.outputTokens ?? 0)
+    };
   } finally {
     clearTimeout(timer);
+    clearErrorGraceTimer();
     off();
+    await bridge.stopSessionRuntime?.(session.id).catch(() => undefined);
   }
 }
 
@@ -322,14 +442,26 @@ export function createRuntimeScheduleRunner(params: {
     services: params.services,
     schedulesFile: params.schedulesFile,
     historyFile: params.scheduleRunsFile,
-    notifyPause: async notice => { await params.notificationsDispatch({event:"scheduleCompleted",...notice}); },
+    notifyPause: async (notice) => {
+      await params.notificationsDispatch({ event: "scheduleCompleted", ...notice });
+    },
     getWorkspaces: () => [...params.workspaceAuth.registeredWorkspaceRoots],
+    listWorktrees: async ({ cwd }) => {
+      const list = await params.nativeClient.gitWorktrees({ cwd });
+      for (const wt of list) {
+        if (wt.path) params.workspaceAuth.authorizeWorkspace(wt.path);
+      }
+      return list;
+    },
     createWorktree: async ({ cwd, branch, includeSync }) => {
       const res = await params.nativeClient.gitWorktreeCreate({ cwd, branch, includeSync });
       if (res.ok && res.path) {
         params.workspaceAuth.authorizeWorkspace(res.path);
       }
       return { ok: res.ok, path: res.path, branch: res.branch };
+    },
+    removeWorktree: async ({ cwd, worktreePath, force }) => {
+      return await params.nativeClient.gitWorktreeRemove({ cwd, worktreePath, force });
     },
     captureWorktreePatch:
       params.options.scheduleCaptureWorktreePatch ??

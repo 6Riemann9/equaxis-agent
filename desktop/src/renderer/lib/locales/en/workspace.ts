@@ -9,6 +9,7 @@ export const enWorkspace = {
   newSession: "New session",
   newSessionIsolated: "Isolated Worktree",
   navScheduled: "Scheduled",
+  navObservability: "Observability",
   navCustomize: "Customize",
   filterSessionsPlaceholder: "Filter sessions, repo, branch...",
   filterActive: "Active",

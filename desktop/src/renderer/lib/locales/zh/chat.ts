@@ -88,6 +88,10 @@ export const zhChat = {
   "activity.toolFinished": "工具执行完成，正在等待模型继续…",
   "activity.thinking": "正在深度思考…",
   "activity.stopping": "正在停止…",
+  "activity.compacting": "正在压缩上下文…",
+  "activity.compactingOverflow": "上下文超限，正在压缩并恢复…",
+  "activity.retrying": "正在自动重试（第 {attempt} 次）…",
+  "activity.retryingWithMax": "正在自动重试（第 {attempt}/{max} 次）…",
 
   // ComposerQueueDock
   "queue.attachmentsSuffix": "{count} 个附件",

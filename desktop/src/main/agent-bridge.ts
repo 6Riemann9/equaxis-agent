@@ -108,6 +108,7 @@ import {
 import type { NativeClient } from "./native-client.js";
 import { importRepoModule, resolveRepoRoot } from "./paths.js";
 import { PiRpcAdapter, stopRpcClientSafe } from "./pi-rpc-adapter.js";
+import { collectAllowedVaultProviders } from "./project-model-guard.js";
 import {
   defaultHooksConfigPath,
   defaultMcpServersPath,
@@ -164,7 +165,12 @@ export class AgentBridge {
   private readonly sessionSshHosts = new Map<string, string | undefined>();
   private readonly sessionBackendKinds = new Map<string, string>();
   private readonly sessionFiles = new Map<string, string>();
+  private readonly sessionAbortEpochs = new Map<string, number>();
   private readonly protectedSessionIds = new Set<string>();
+  private readonly sessionForgottenListeners = new Set<(sessionId: string) => void>();
+  private readonly permissionModeListeners = new Set<
+    (sessionId: string, result: { ok: boolean; mode: PermissionMode }) => void
+  >();
   private activeViewedSessionId: string | null = null;
   private readonly connectorPoliciesFile: string;
   private readonly settingsFile: string;
@@ -427,6 +433,22 @@ export class AgentBridge {
     };
   }
 
+  onSessionForgotten(listener: (sessionId: string) => void): () => void {
+    this.sessionForgottenListeners.add(listener);
+    return () => {
+      this.sessionForgottenListeners.delete(listener);
+    };
+  }
+
+  onPermissionModeChanged(
+    listener: (sessionId: string, result: { ok: boolean; mode: PermissionMode }) => void
+  ): () => void {
+    this.permissionModeListeners.add(listener);
+    return () => {
+      this.permissionModeListeners.delete(listener);
+    };
+  }
+
   getEventsSince(
     sinceCursor: number = 0,
     sessionId?: string,
@@ -469,7 +491,7 @@ export class AgentBridge {
   }
 
   async setPermissionMode(params: { sessionId: string; cwd: string; mode: PermissionMode }) {
-    return await setPermissionModeOperation(
+    const result = await setPermissionModeOperation(
       {
         repoRoot: this.repoRoot,
         settingsFile: this.settingsFile,
@@ -481,6 +503,14 @@ export class AgentBridge {
       },
       params
     );
+    for (const listener of [...this.permissionModeListeners]) {
+      try {
+        listener(params.sessionId, result);
+      } catch {
+        // catch-ok: 隔离权限模式订阅者异常，避免阻断权限切换返回
+      }
+    }
+    return result;
   }
 
   async sessionsList(params?: {
@@ -650,6 +680,7 @@ export class AgentBridge {
         sessionExecutionEnvs: this.sessionExecutionEnvs,
         sessionSshHosts: this.sessionSshHosts,
         sessionBackendKinds: this.sessionBackendKinds,
+        sessionAbortEpochs: this.sessionAbortEpochs,
         connectorPoliciesFile: this.connectorPoliciesFile,
         settingsFile: this.settingsFile,
         mcpServersFile: this.mcpServersFile,
@@ -690,6 +721,7 @@ export class AgentBridge {
     const {
       policySnapshot,
       projectOverrides,
+      desktopSettings,
       proxySnapshot,
       browserSnapshot,
       runtimeConfigSignature
@@ -701,6 +733,12 @@ export class AgentBridge {
       hooksGlobalFile: this.hooksGlobalFile,
       userSkillsDir: this.userSkillsDir,
       piAgentHomeDir: this.piAgentHomeDir
+    });
+    const allowedVaultProviders = collectAllowedVaultProviders({
+      cwd: params.cwd,
+      piAgentHomeDir: this.piAgentHomeDir,
+      sessionProvider: this.sessionModels.get(params.sessionId)?.provider,
+      fallbackProvider: desktopSettings.code.fallbackProvider
     });
 
     await ensureRuntimeOperation(this.getRuntimeCoordinatorContext(), {
@@ -719,7 +757,9 @@ export class AgentBridge {
       proxyConfig: proxySnapshot.config,
       browserConfigSignature: browserSnapshot.signature,
       browserConfigJson: browserSnapshot.json,
-      runtimeConfigSignature
+      runtimeConfigSignature,
+      networkProfile: desktopSettings.system.networkProfile,
+      allowedVaultProviders
     });
   }
 
@@ -728,6 +768,7 @@ export class AgentBridge {
       {
         runtimes: this.runtimes,
         startingRuntimes: this.startingRuntimes,
+        sessionAbortEpochs: this.sessionAbortEpochs,
         nowMs: () => this.nowImpl(),
         resolveManagedHubConfig: () => this.resolveManagedHubConfig(),
         hasHubClient: () => Boolean(this.hubClientInstance),
@@ -790,14 +831,19 @@ export class AgentBridge {
     );
   }
 
-  invalidateIdleRuntimes(): void {
+  invalidateIdleRuntimes(options?: { terminateRemoteHub?: boolean }): void {
     const coordinatorCtx = this.getRuntimeCoordinatorContext();
+    const terminateHub = options?.terminateRemoteHub ?? true;
     for (const runtime of [...this.runtimes.values()]) {
       if (runtime.isRunning || runtime.inFlightPrompts > 0 || runtime.preparingPrompts > 0) {
         runtime.pendingRestart = true;
       } else {
-        // Hub 托管模式仅释放本地挂载连接，避免修改普通偏好设置时强杀共享 Hub 中的远端会话
-        schedulePendingRestartTeardown(coordinatorCtx, runtime, runtime.backend.kind !== "hub");
+        // 凭据/配置变更时允许销毁空闲 Hub 会话以重建子进程环境（仅当调用方显式传 terminateRemoteHub: false 时降级为仅本地解绑）
+        schedulePendingRestartTeardown(
+          coordinatorCtx,
+          runtime,
+          runtime.backend.kind !== "hub" || terminateHub
+        );
       }
     }
   }
@@ -822,9 +868,17 @@ export class AgentBridge {
     this.sessionSshHosts.delete(sessionId);
     this.sessionBackendKinds.delete(sessionId);
     this.sessionFiles.delete(sessionId);
+    this.sessionAbortEpochs.delete(sessionId);
     this.protectedSessionIds.delete(sessionId);
     if (this.activeViewedSessionId === sessionId) {
       this.activeViewedSessionId = null;
+    }
+    for (const listener of [...this.sessionForgottenListeners]) {
+      try {
+        listener(sessionId);
+      } catch {
+        // catch-ok: 隔离会话遗忘回调异常，避免影响主清理流程
+      }
     }
   }
 

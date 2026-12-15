@@ -493,8 +493,8 @@ async function createRuntimeInternal(
           .catch(() => false);
       }
     } else if (ev.type === "agent_end") {
-      // agent_end 早于 agent_settled(status:false) 到达时同步收敛 runtime.isRunning，防止 sessionsList() 倒灌复活运行态并阻塞出队
-      if (runtime.isRunning) {
+      // willRetry === true 时 Pi 即将自动重试或溢写压缩续跑，绝不可提前收敛 runtime.isRunning
+      if (!ev.willRetry && runtime.isRunning) {
         settleRuntimeRun();
       }
     } else if (ev.type === "message_start" && ev.modelLabel) {
@@ -562,6 +562,9 @@ async function createRuntimeInternal(
     });
     if (backend.isAlive()) {
       const st = await backend.getState().catch(() => null);
+      if (st?.model?.provider && st?.model?.id) {
+        runtime.currentModelLabel = `${st.model.provider}/${st.model.id}`;
+      }
       if (typeof st?.thinkingLevel === "string" && st.thinkingLevel.trim()) {
         const clamped = st.thinkingLevel.trim();
         runtime.thinkingLevel = clamped;

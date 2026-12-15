@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertCircle, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, ListChecks,
+  Activity, AlertCircle, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, ListChecks,
   FolderPlus, Keyboard, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings, SlidersHorizontal,
   SplitSquareHorizontal, X
 } from "lucide-react";
@@ -15,9 +15,9 @@ import { useImeSafeEnter } from "../lib/useImeSafeEnter";
 import { orderQuickSwitchSessions, readManualSessionOrder, readSessionSortBy, SESSION_SORT_STORAGE_KEY, sortSessionList, writeManualSessionOrder, type SessionSortBy } from "../lib/session-order";
 import { buildSidebarProjectGroups, listSidebarSessions, formatCompactRelativeAge, partitionPinnedSessions, readCollapsedGroups, resolveGroupVisibleItems, resolveSessionProjectLabel, resolveSidebarHeaderLabel, SIDEBAR_DEFAULT_VISIBLE_SESSIONS, writeCollapsedGroups, type SidebarProjectGroup } from "../lib/sidebar-projects";
 import { useSpringIndicator } from "../lib/spring";
-import { resolveMainBranch, type WorktreeExitAction } from "../lib/worktree-exit";
+import type { WorktreeExitAction } from "../lib/worktree-exit";
 import { useDesktopStore } from "../store/useDesktopStore";
-import { NerdChatStreamIcon, NerdCodeWorkspaceIcon, NerdCoworkMeshIcon } from "./NerdIcons";
+import { NerdChatStreamIcon, NerdCodeWorkspaceIcon, NerdCoworkMeshIcon } from "./NerdChromeIcons";
 import { clampPopoverPosition } from "./sidebar/menu-position";
 
 const SidebarNodeBanner = React.lazy(() =>
@@ -530,11 +530,12 @@ export const SessionSidebar: React.FC = () => {
               ? [{ id: "cowork" as const, labelKey: "navCowork" as const, icon: NerdCoworkMeshIcon, count: securityApprovals.length, warn: true }]
               : []),
             { id: "scheduled" as const, labelKey: "vm.center.title" as const, icon: ListChecks, count: pendingApprovalSessionIds.size || runningSessionIds.size, warn: pendingApprovalSessionIds.size > 0 },
+            { id: "observability" as const, labelKey: "navObservability" as const, icon: Activity, count: 0, warn: false },
             { id: "customize" as const, labelKey: "navCustomize" as const, icon: SlidersHorizontal, count: 0, warn: false }
           ].map(({ id, labelKey, icon: Icon, count, warn }) => {
             const active = sidebarView === id;
             return (
-              <button key={id} type="button" onClick={() => useDesktopStore.getState().setSidebarView(active ? "sessions" : id, "sessions")} className={`flex h-9 w-full items-center justify-between rounded-md px-2.5 text-[14px] transition-all active:scale-[0.985] ${active ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]" : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}>
+              <button key={id} type="button" data-testid={`sidebar-nav-${id}`} onClick={() => useDesktopStore.getState().setSidebarView(active ? "sessions" : id, "sessions")} className={`flex h-9 w-full items-center justify-between rounded-md px-2.5 text-[14px] transition-all active:scale-[0.985] ${active ? "eq-active-anchor bg-[var(--bg-active)] font-medium text-[var(--text-primary)]" : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}>
                 <span className="flex items-center gap-2">
                   <Icon className={`h-4 w-4 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-primary)]"}`} />
                   <span>{t(labelKey)}</span>
@@ -773,7 +774,7 @@ export const SessionSidebar: React.FC = () => {
         <button type="button" data-testid="sidebar-shortcuts-btn" onClick={() => useDesktopStore.getState().setShortcutCheatsheetOpen(true)} title={t("sx.sidebar.keyboardShortcuts")} aria-label={t("sx.sidebar.keyboardShortcuts")} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"><Keyboard className="h-4 w-4" /></button>
       </div>
       {worktreeExitPrompt && (
-        <React.Suspense fallback={null}><WorktreeExitModal open action={worktreeExitPrompt.action} session={worktreeExitPrompt.session} worktree={worktreeExitPrompt.worktree} mainBranch={resolveMainBranch(worktreeExitPrompt.worktrees)} onRemoveWorktree={async (wt, force) => (await loadSessionMenus()).removeSessionWorktree(worktreeExitPrompt.session.cwd, wt, worktreeExitPrompt.worktrees, force)} onClose={() => setWorktreeExitPrompt(null)} /></React.Suspense>
+        <React.Suspense fallback={null}><WorktreeExitModal open action={worktreeExitPrompt.action} session={worktreeExitPrompt.session} worktree={worktreeExitPrompt.worktree} worktrees={worktreeExitPrompt.worktrees} onRemoveWorktree={async (wt, force) => (await loadSessionMenus()).removeSessionWorktree(worktreeExitPrompt.session.cwd, wt, worktreeExitPrompt.worktrees, force)} onClose={() => setWorktreeExitPrompt(null)} /></React.Suspense>
       )}
       {sessionDrag?.active && (
         <React.Suspense fallback={null}><SessionDragOverlay drag={sessionDrag} locale={locale} /></React.Suspense>

@@ -222,6 +222,8 @@ export function groupMessagesIntoTurnItems(
       continue;
     }
 
+    // Codex 式分步展示：中间带工具步骤保留各自正文在 processSteps 中按时间穿插展示（绝不堆叠成一坨），
+    // 仅将尾部最终回答（含尾随纯记账工具正文与短收尾前的实质长正文）提升为外层 finalMessage，完成后自动折叠中间过程
     const promotedSet = new Set<number>();
     if (hasStandaloneFinal) {
       promotedSet.add(run.length - 1);

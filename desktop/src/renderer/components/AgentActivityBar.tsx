@@ -1,8 +1,16 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { Square } from "lucide-react";
 import type { ChatMessage } from "@shared/protocol";
-import { deriveAgentActivity, formatElapsedCompact } from "../lib/agent-activity";
+import {
+  deriveAgentActivity,
+  formatElapsedCompact,
+  getSessionTransientActivity,
+  getTransientActivityVersion,
+  subscribeTransientActivity,
+  type SessionTransientActivity
+} from "../lib/agent-activity";
 import { useT } from "../lib/i18n";
+import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
 
 export interface AgentActivityBarProps {
@@ -12,6 +20,8 @@ export interface AgentActivityBarProps {
   locale: "zh" | "en";
   widthClass: string;
   onAbort: () => void;
+  sessionId?: string | null;
+  transientActivity?: SessionTransientActivity | null;
 }
 
 export const AgentActivityBar: React.FC<AgentActivityBarProps> = ({
@@ -20,10 +30,40 @@ export const AgentActivityBar: React.FC<AgentActivityBarProps> = ({
   messages,
   locale,
   widthClass,
-  onAbort
+  onAbort,
+  sessionId,
+  transientActivity
 }) => {
   const t = useT(locale);
-  const activity = deriveAgentActivity({ isRunning, isStopping, messages, locale });
+  useSyncExternalStore(
+    subscribeTransientActivity,
+    getTransientActivityVersion,
+    getTransientActivityVersion
+  );
+  const inferredSessionId = useDesktopStore((state) => {
+    if (sessionId) return sessionId;
+    for (const [sid, list] of Object.entries(state.messagesBySession)) {
+      if (list === messages) return sid;
+    }
+    if (
+      state.activeSessionId &&
+      (messages.length === 0 || !state.messagesBySession[state.activeSessionId]?.length)
+    ) {
+      return state.activeSessionId;
+    }
+    return null;
+  });
+  const effectiveTransient =
+    transientActivity !== undefined
+      ? transientActivity
+      : getSessionTransientActivity(inferredSessionId);
+  const activity = deriveAgentActivity({
+    isRunning,
+    isStopping,
+    messages,
+    locale,
+    transientActivity: effectiveTransient
+  });
   const hasActivity = Boolean(activity);
   const [now, setNow] = useState(() => Date.now());
 
@@ -34,7 +74,7 @@ export const AgentActivityBar: React.FC<AgentActivityBarProps> = ({
       setNow(Date.now());
     }, 250);
     return () => window.clearInterval(timer);
-  }, [hasActivity, activity?.phase, activity?.startedAt, activity?.toolName]);
+  }, [hasActivity, activity?.phase, activity?.label, activity?.startedAt, activity?.toolName]);
 
   if (!activity) return null;
 

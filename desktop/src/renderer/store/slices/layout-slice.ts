@@ -12,7 +12,7 @@ import {
   type WorkspacePaneId
 } from "@shared/protocol";
 import { buildCodeFontStack, buildTextFontStack } from "../../lib/font-stacks";
-import { appendCommandAttachment, MAX_COMPOSER_COMMANDS } from "../../lib/composer-attachments";
+import { appendCommandAttachment, MAX_COMPOSER_COMMANDS } from "../../lib/composer-command-attachments";
 import { getDesktopClient } from "../../lib/client";
 import { translate, type Locale } from "../../lib/i18n";
 import { resolveSessionMode } from "../../lib/session-order";
@@ -372,6 +372,7 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     topMode: "code",
     sidebarView: "sessions",
     taskCenterSection: "scheduled",
+    observabilitySection: "traces",
     lastActiveSessionByMode: { chat: null, code: null },
     navHistory: [{ topMode: "code", sidebarView: "sessions" }],
     navHistoryIndex: 0,
@@ -469,6 +470,8 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
         };
       });
     },
+
+    setObservabilitySection: (observabilitySection) => set({ observabilitySection }),
 
     navigateBack: () => {
       const cur = get();

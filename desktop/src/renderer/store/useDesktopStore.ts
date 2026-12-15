@@ -8,6 +8,7 @@ import type {
   SshHostEntry,
   TopNavMode
 } from "@shared/protocol";
+import { clearSessionTransientActivity } from "../lib/agent-activity";
 import { getDesktopClient } from "../lib/client";
 import { registerLocaleHook, type Locale } from "../lib/i18n";
 import { resolveEffectiveProjectDefault } from "../lib/model-identity";
@@ -27,7 +28,13 @@ import {
   THEME_STORAGE_KEY
 } from "./slices/layout-slice";
 import { createPaSlice } from "./slices/pa-slice";
+import { addStreamingId, removeStreamingId } from "./slices/session-cache-helpers";
 import { createSessionSlice, commitSessionCacheUpdate } from "./slices/session-slice";
+import {
+  mergeDiskHistoryWithStreamingTail,
+  syncDesktopWindowScope
+} from "./slices/session/session-crud-actions";
+import { settleStreamingMessages } from "./slices/session/session-event-reducer";
 import { createSwarmSlice } from "./slices/swarm-slice";
 import { createTodosSlice } from "./slices/todos-slice";
 import type {
@@ -90,9 +97,20 @@ let listenersBound = false;
 let detachSystemThemeListener: (() => void) | null = null;
 
 /** 桌面端全局状态 Store：按领域 Slice 组合 Layout、Workspace、Session、Governance、Todos 与 Swarm */
-export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => ({
+export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => {
+  const workspaceSlice = createWorkspaceSlice(set, get, store);
+  return {
   ...createLayoutSlice(set, get, store),
-  ...createWorkspaceSlice(set, get, store),
+  ...workspaceSlice,
+  switchWorkspace: async (nextCwd) => {
+    await workspaceSlice.switchWorkspace(nextCwd);
+    const after = get();
+    syncDesktopWindowScope(getDesktopClient(), {
+      sessionId: after.activeSessionId,
+      projectRoot: after.cwd,
+      clearSession: !after.activeSessionId
+    });
+  },
   ...createSessionSlice(set, get, store),
   ...createGovernanceSlice(set, get, store),
   ...createTodosSlice(set, get, store),
@@ -188,16 +206,51 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
                   })
                   .then((detail) => {
                     if (get().activeSessionId !== detail.session.id) return;
-                    set((state) =>
-                      commitSessionCacheUpdate({
+                    const backendRunning = Boolean(detail.session.isRunning);
+                    if (!backendRunning) {
+                      clearSessionTransientActivity(detail.session.id);
+                    }
+                    set((state) => {
+                      const nextSessions = state.sessions.map((s) =>
+                        s.id === detail.session.id
+                          ? {
+                              ...s,
+                              isRunning: backendRunning,
+                              updatedAt: detail.session.updatedAt || s.updatedAt,
+                              messageCount: detail.session.messageCount ?? s.messageCount
+                            }
+                          : s
+                      );
+                      const nextStreamingIds = backendRunning
+                        ? addStreamingId(state.streamingSessionIds, detail.session.id)
+                        : removeStreamingId(state.streamingSessionIds, detail.session.id);
+                      const existingMessages = state.messagesBySession[detail.session.id] ?? [];
+                      const resolvedMessages = backendRunning
+                        ? detail.messages.length > 0
+                          ? mergeDiskHistoryWithStreamingTail(detail.messages, existingMessages)
+                          : existingMessages
+                        : detail.messages.length > 0
+                          ? detail.messages
+                          : settleStreamingMessages(existingMessages, false);
+                      const cache = commitSessionCacheUpdate({
                         state,
                         sessionId: detail.session.id,
-                        messages: detail.messages,
-                        preserveNonEmptyMemory: true,
+                        messages: resolvedMessages,
+                        preserveNonEmptyMemory: false,
+                        windowMode: "replace",
                         touch: true,
-                        prune: true
-                      })
-                    );
+                        prune: true,
+                        streamingSessionIds: nextStreamingIds,
+                        sessions: nextSessions
+                      });
+                      return {
+                        sessions: nextSessions,
+                        streamingSessionIds: nextStreamingIds,
+                        messagesBySession: cache.messagesBySession,
+                        sessionAccessOrder: cache.sessionAccessOrder,
+                        messageWindowBySession: cache.messageWindowBySession
+                      };
+                    });
                   })
                   .catch(() => undefined);
               }
@@ -391,7 +444,8 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
     initInFlight = run;
     return run;
   }
-}));
+  };
+});
 
 function useStoreLocale(): Locale {
   return useDesktopStore((s) => s.locale ?? s.settings.appearance.locale ?? "zh");

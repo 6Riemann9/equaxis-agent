@@ -25,6 +25,7 @@ import * as workspaceOps from "./desktop-runtime/workspace-ops.js";
 import { EquaxisServices } from "./equaxis-services.js";
 import { readGitImageDiff } from "./git-image-diff.js";
 import { readEvalBenchSnapshot, type EvalBenchLiveRunner, type ModelCompareRunner } from "./model-eval-service.js";
+import * as observabilityOps from "./desktop-runtime/observability-ops.js";
 import { getDesktopWorkspaceTrustStatus, setDesktopWorkspaceTrust } from "./workspace-trust-service.js";
 import { NativeClient } from "./native-client.js";
 import type { NotificationTestTarget } from "./notifications-service.js";
@@ -70,7 +71,11 @@ export class DesktopRuntime implements DesktopRpcApi {
   private readonly modelCompareRunner?: ModelCompareRunner;
   private readonly benchJobs = new TaskBenchController();
   private readonly evalBenchLiveRunner?: EvalBenchLiveRunner;
+  private readonly otlpFetchImpl?: typeof fetch;
+  private readonly piAgentHomeDir?: string;
   private readonly agentEventUnsubscribe: () => void;
+  private readonly sessionForgottenUnsubscribe: () => void;
+  private readonly permissionModeUnsubscribe: () => void;
   private readonly startupTracer: StartupTracer;
   private readonly contexts: ReturnType<typeof createDesktopContextBuilders>;
   private readonly rpcHandlers: DesktopRpcApi &
@@ -84,6 +89,8 @@ export class DesktopRuntime implements DesktopRpcApi {
     this.pickDirectoryImpl = options.pickDirectoryImpl;
     this.modelCompareRunner = options.modelCompareRunner;
     this.evalBenchLiveRunner = options.evalBenchLiveRunner;
+    this.otlpFetchImpl = options.otlpFetchImpl;
+    this.piAgentHomeDir = options.piAgentHomeDir;
     this.startupTracer = options.startupTracer ?? defaultStartupTracer;
     this.teleportService =
       options.teleportService ??
@@ -153,6 +160,12 @@ export class DesktopRuntime implements DesktopRpcApi {
       }
       fsReadOps.registerReadOnlyPathsFromEvent(this.workspaceAuth, event);
       void this.notificationDispatcher.handleEvent(event, (input) => this.notificationsDispatch(input));
+    });
+    this.sessionForgottenUnsubscribe = this.agentBridge.onSessionForgotten((sessionId) => {
+      this.workspaceAuth.setSessionZenMode(sessionId, false);
+    });
+    this.permissionModeUnsubscribe = this.agentBridge.onPermissionModeChanged((sessionId, result) => {
+      this.workspaceAuth.setSessionZenMode(sessionId, Boolean(result.ok && result.mode === "zen"));
     });
     this.previewManager = new PreviewManager({ repoRoot: this.repoRoot });
     this.browserManager = new BrowserManager({ repoRoot: this.repoRoot, settingsFile: this.paths.settingsFile, controllerOptions: options.browserControllerOptions });
@@ -331,7 +344,7 @@ export class DesktopRuntime implements DesktopRpcApi {
 
   async setPermissionMode(params: { sessionId: string; cwd: string; mode: P.PermissionMode }): Promise<P.PermissionCheckResult> {
     const res = await this.agentBridge.setPermissionMode({ ...params, cwd: this.assertAuthorizedWorkspace(params.cwd) });
-    this.workspaceAuth.setSessionZenMode(params.sessionId, params.mode === "zen");
+    this.workspaceAuth.setSessionZenMode(params.sessionId, Boolean(res.ok && res.mode === "zen"));
     return res;
   }
 
@@ -397,14 +410,18 @@ export class DesktopRuntime implements DesktopRpcApi {
 
   async agentSend(params: { sessionId: string; cwd: string; sessionFile?: string; message: string; permissionMode: P.PermissionMode; reviewComments?: P.InlineReviewComment[]; images?: P.PromptImageAttachment[]; streamingBehavior?: "steer" | "followUp"; model?: { provider: string; modelId: string }; thinkingLevel?: string; executionEnv?: P.ExecutionEnv; sshHost?: string }): Promise<{ accepted: boolean; disposition?: string }> {
     const cwd = this.assertAuthorizedWorkspace(params.cwd);
-    this.workspaceAuth.setSessionZenMode(params.sessionId, params.permissionMode === "zen");
     const lock = await this.teleportService.getStatusSafe(params.sessionId);
     if (lock?.locked && lock.holder && lock.holder !== "desktop") {
       throw new Error(
         `TELEPORT_LOCK_HELD: Session "${params.sessionId}" is locked by "${lock.holder}" (seq=${lock.seq}). Release or teleport back to desktop before sending.`
       );
     }
-    return await this.agentBridge.agentSend({ ...params, cwd });
+    const result = await this.agentBridge.agentSend({ ...params, cwd });
+    this.workspaceAuth.setSessionZenMode(
+      params.sessionId,
+      this.agentBridge.getSessionPermissionMode(params.sessionId, cwd) === "zen"
+    );
+    return result;
   }
 
   async agentAbort(params: { sessionId: string; expectedRunStartedAtMs?: number }): Promise<void> {
@@ -438,6 +455,34 @@ export class DesktopRuntime implements DesktopRpcApi {
   async harnessSnapshot(params: { cwd: string }): Promise<P.HarnessSnapshotData> {
     return await this.services.harnessSnapshot(this.assertAuthorizedWorkspace(params.cwd));
   }
+
+  private getObservabilityContext(): observabilityOps.RuntimeObservabilityOpsContext {
+    return {
+      serviceContext: {
+        repoRoot: this.repoRoot,
+        settingsFile: this.paths.settingsFile,
+        services: this.services,
+        agentBridge: this.agentBridge,
+        ...(this.piAgentHomeDir ? { piAgentHomeDir: this.piAgentHomeDir } : {}),
+        ...(this.otlpFetchImpl ? { fetchImpl: this.otlpFetchImpl } : {})
+      },
+      scratchSessionsDir: this.paths.scratchSessionsDir,
+      assertAuthorizedWorkspace: (cwd, label) => this.assertAuthorizedWorkspace(cwd, label),
+      listRegisteredProjects: () => this.projectsList()
+    };
+  }
+
+  observabilityTracesList: DesktopRpcApi["observabilityTracesList"] = (params) => observabilityOps.observabilityTracesListOperation(this.getObservabilityContext(), params);
+  observabilityTraceTranscript: DesktopRpcApi["observabilityTraceTranscript"] = (params) => observabilityOps.observabilityTraceTranscriptOperation(this.getObservabilityContext(), params);
+  observabilityTracePayloads: DesktopRpcApi["observabilityTracePayloads"] = (params) => observabilityOps.observabilityTracePayloadsOperation(this.getObservabilityContext(), params);
+  observabilityTraceAnalyze: DesktopRpcApi["observabilityTraceAnalyze"] = (params) => observabilityOps.observabilityTraceAnalyzeOperation(this.getObservabilityContext(), params);
+  observabilityTraceReplay: DesktopRpcApi["observabilityTraceReplay"] = (params) => observabilityOps.observabilityTraceReplayOperation(this.getObservabilityContext(), params);
+  observabilityRegressionSave: DesktopRpcApi["observabilityRegressionSave"] = (params) => observabilityOps.observabilityRegressionSaveOperation(this.getObservabilityContext(), params);
+  observabilityRegressionDelete: DesktopRpcApi["observabilityRegressionDelete"] = (params) => observabilityOps.observabilityRegressionDeleteOperation(this.getObservabilityContext(), params);
+  observabilityRegressionSnapshotGet: DesktopRpcApi["observabilityRegressionSnapshotGet"] = (params) => observabilityOps.observabilityRegressionSnapshotGetOperation(this.getObservabilityContext(), params);
+  observabilityOtlpConfigGet: DesktopRpcApi["observabilityOtlpConfigGet"] = (params) => observabilityOps.observabilityOtlpConfigGetOperation(this.getObservabilityContext(), params);
+  observabilityOtlpConfigSave: DesktopRpcApi["observabilityOtlpConfigSave"] = (params) => observabilityOps.observabilityOtlpConfigSaveOperation(this.getObservabilityContext(), params);
+  observabilityOtlpExport: DesktopRpcApi["observabilityOtlpExport"] = (params) => observabilityOps.observabilityOtlpExportOperation(this.getObservabilityContext(), params);
 
   refineList = ({cwd}: {cwd:string}) => settingsOps.listRefineProposals(this.contexts.getSettingsOpsContext(), cwd);
   refineApprove = (p: P.RefineAction) => settingsOps.reviewRefineProposal(this.contexts.getSettingsOpsContext(), p, "approveAndApplyProposal");
@@ -677,47 +722,21 @@ export class DesktopRuntime implements DesktopRpcApi {
     return await readEvalBenchSnapshot({ cwd, repoRoot: this.repoRoot, runLive: Boolean(params?.runLive), runLiveImpl: this.evalBenchLiveRunner });
   }
 
-  projectsList: DesktopRpcApi["projectsList"] = () =>
-    projectOps.projectsListOperation(this.contexts.getProjectSessionContext());
-
-  projectsAdd: DesktopRpcApi["projectsAdd"] = (params) =>
-    projectOps.projectsAddOperation(this.contexts.getProjectSessionContext(), params);
-
-  projectsUpdate: DesktopRpcApi["projectsUpdate"] = (params) =>
-    projectOps.projectsUpdateOperation(this.contexts.getProjectSessionContext(), params);
-
-  projectsRemove: DesktopRpcApi["projectsRemove"] = (params) =>
-    projectOps.projectsRemoveOperation(this.contexts.getProjectSessionContext(), params);
-
-  projectConfigGet: DesktopRpcApi["projectConfigGet"] = (params) =>
-    projectOps.projectConfigGetOperation(this.contexts.getProjectSessionContext(), params);
-
-  projectConfigUpdate: DesktopRpcApi["projectConfigUpdate"] = (params) =>
-    projectOps.projectConfigUpdateOperation(this.contexts.getProjectSessionContext(), params);
-
-  sessionsListAll: DesktopRpcApi["sessionsListAll"] = (params) =>
-    projectOps.sessionsListAllOperation(this.contexts.getProjectSessionContext(), params);
-
-  sessionsSearch: DesktopRpcApi["sessionsSearch"] = (params) =>
-    projectOps.sessionsSearchOperation(this.contexts.getProjectSessionContext(), params);
-
-  sessionsDelete: DesktopRpcApi["sessionsDelete"] = (params) =>
-    projectOps.sessionsDeleteOperation(this.contexts.getProjectSessionContext(), params);
-
+  projectsList: DesktopRpcApi["projectsList"] = () => projectOps.projectsListOperation(this.contexts.getProjectSessionContext());
+  projectsAdd: DesktopRpcApi["projectsAdd"] = (params) => projectOps.projectsAddOperation(this.contexts.getProjectSessionContext(), params);
+  projectsUpdate: DesktopRpcApi["projectsUpdate"] = (params) => projectOps.projectsUpdateOperation(this.contexts.getProjectSessionContext(), params);
+  projectsRemove: DesktopRpcApi["projectsRemove"] = (params) => projectOps.projectsRemoveOperation(this.contexts.getProjectSessionContext(), params);
+  projectConfigGet: DesktopRpcApi["projectConfigGet"] = (params) => projectOps.projectConfigGetOperation(this.contexts.getProjectSessionContext(), params);
+  projectConfigUpdate: DesktopRpcApi["projectConfigUpdate"] = (params) => projectOps.projectConfigUpdateOperation(this.contexts.getProjectSessionContext(), params);
+  sessionsListAll: DesktopRpcApi["sessionsListAll"] = (params) => projectOps.sessionsListAllOperation(this.contexts.getProjectSessionContext(), params);
+  sessionsSearch: DesktopRpcApi["sessionsSearch"] = (params) => projectOps.sessionsSearchOperation(this.contexts.getProjectSessionContext(), params);
+  sessionsDelete: DesktopRpcApi["sessionsDelete"] = (params) => projectOps.sessionsDeleteOperation(this.contexts.getProjectSessionContext(), params);
   sessionPendingQueuesGet = async () => getPendingQueues(this.paths.settingsFile);
-  sessionPendingQueuesSave: DesktopRpcApi["sessionPendingQueuesSave"] = async (params) =>
-    savePendingQueue(this.paths.settingsFile, params);
-  sessionPendingQueueCanRebind: DesktopRpcApi["sessionPendingQueueCanRebind"] = (params) =>
-    projectOps.canRebindQueue(this.contexts.getProjectSessionContext(), params);
-
-  sessionsReassign: DesktopRpcApi["sessionsReassign"] = (params) =>
-    projectOps.sessionsReassignOperation(this.contexts.getProjectSessionContext(), params);
-
-  sessionsExport: DesktopRpcApi["sessionsExport"] = (params) =>
-    projectOps.sessionsExportOperation(this.contexts.getProjectSessionContext(), params);
-
-  sessionsCreateUnassigned: DesktopRpcApi["sessionsCreateUnassigned"] = (params) =>
-    projectOps.sessionsCreateUnassignedOperation(this.contexts.getProjectSessionContext(), params);
+  sessionPendingQueuesSave: DesktopRpcApi["sessionPendingQueuesSave"] = async (params) => savePendingQueue(this.paths.settingsFile, params);
+  sessionPendingQueueCanRebind: DesktopRpcApi["sessionPendingQueueCanRebind"] = (params) => projectOps.canRebindQueue(this.contexts.getProjectSessionContext(), params);
+  sessionsReassign: DesktopRpcApi["sessionsReassign"] = (params) => projectOps.sessionsReassignOperation(this.contexts.getProjectSessionContext(), params);
+  sessionsExport: DesktopRpcApi["sessionsExport"] = (params) => projectOps.sessionsExportOperation(this.contexts.getProjectSessionContext(), params);
+  sessionsCreateUnassigned: DesktopRpcApi["sessionsCreateUnassigned"] = (params) => projectOps.sessionsCreateUnassignedOperation(this.contexts.getProjectSessionContext(), params);
 
   notificationsDispatch = (params: P.NotificationDispatchInput): Promise<P.NotificationDispatchResult> => settingsOps.notificationsDispatchOperation(this.contexts.getSettingsOpsContext(), params);
   notificationsTest = (params?: { channel?: NotificationTestTarget }): Promise<P.NotificationDispatchResult> => settingsOps.notificationsTestOperation(this.contexts.getSettingsOpsContext(), params);
@@ -799,6 +818,8 @@ export class DesktopRuntime implements DesktopRpcApi {
   paRemoteResolveApproval = (params: Parameters<DesktopRpcApi["paRemoteResolveApproval"]>[0]) => this.paFleetManager.remoteResolveApproval(params);
   paRemoteGetDiff = (params: Parameters<DesktopRpcApi["paRemoteGetDiff"]>[0]) => this.paFleetManager.remoteGetDiff(params);
   paRemoteGetDiffFile = (params: Parameters<DesktopRpcApi["paRemoteGetDiffFile"]>[0]) => this.paFleetManager.remoteGetDiffFile(params);
+  paRemoteListFiles = (params: Parameters<DesktopRpcApi["paRemoteListFiles"]>[0]) => this.paFleetManager.remoteListFiles(params);
+  paRemoteReadFile = (params: Parameters<DesktopRpcApi["paRemoteReadFile"]>[0]) => this.paFleetManager.remoteReadFile(params);
   paRemoteOfflineAction = (params: Parameters<DesktopRpcApi["paRemoteOfflineAction"]>[0]) => this.paFleetManager.remoteOfflineAction(params);
   paPairCreate = (params?: Parameters<DesktopRpcApi["paPairCreate"]>[0]) => this.paFleetManager.pairCreate(params);
   paPairClaim = (params: Parameters<DesktopRpcApi["paPairClaim"]>[0]) => this.paFleetManager.pairClaim(params);
@@ -814,6 +835,8 @@ export class DesktopRuntime implements DesktopRpcApi {
   async dispose(): Promise<void> {
     this.benchJobs.dispose();
     this.agentEventUnsubscribe();
+    this.sessionForgottenUnsubscribe();
+    this.permissionModeUnsubscribe();
     await this.scheduleRunner.stop().catch(() => false);
     const detachOnly = settingsOps.readCurrentSettings(this.paths.settingsFile).system.detachOnQuit !== false;
     await Promise.allSettled([

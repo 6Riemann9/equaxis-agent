@@ -15,6 +15,7 @@ import {
 import type { DesktopSessionInfo, GitWorktreeInfo } from "@shared/protocol";
 import {
   buildWorktreeExitAgentPrompt,
+  resolveMainBranch,
   type WorktreeExitAction
 } from "../lib/worktree-exit";
 import { useT } from "../lib/i18n";
@@ -26,6 +27,7 @@ export interface WorktreeExitModalProps {
   action: WorktreeExitAction;
   session: DesktopSessionInfo | null;
   worktree: GitWorktreeInfo | null;
+  worktrees?: GitWorktreeInfo[];
   mainBranch?: string;
   onRemoveWorktree?: (worktree: GitWorktreeInfo, force: boolean) => Promise<void>;
   onClose: () => void;
@@ -38,7 +40,8 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
   action,
   session,
   worktree,
-  mainBranch = "main",
+  worktrees,
+  mainBranch,
   onRemoveWorktree,
   onClose
 }) => {
@@ -55,7 +58,8 @@ export const WorktreeExitModal: React.FC<WorktreeExitModalProps> = ({
   const dialogRef = useRef<HTMLDivElement>(null);
 
   const t = useT(locale);
-  const targetMainBranch = mainBranch.trim() || "main";
+  const resolvedMainBranch = mainBranch ?? (worktrees ? resolveMainBranch(worktrees) : "main");
+  const targetMainBranch = resolvedMainBranch.trim() || "main";
   const canRender = open && Boolean(session) && Boolean(worktree) && typeof document !== "undefined";
 
   useEffect(() => {

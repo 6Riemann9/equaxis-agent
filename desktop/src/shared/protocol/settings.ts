@@ -27,7 +27,7 @@ export const COWORK_ENABLED = false;
 
 export type TopNavMode = "chat" | "code";
 
-export type SidebarView = "sessions" | "cowork" | "scheduled" | "customize";
+export type SidebarView = "sessions" | "cowork" | "scheduled" | "observability" | "customize";
 
 export type BuiltinWorkspacePaneId =
   | "chat"
@@ -549,7 +549,7 @@ export type DesktopAppAction =
   | { type: "quick_entry" }
   | { type: "new_session" | "open_command_palette" | "check_updates" | "export_diagnostics" }
   | { type: "open_settings"; tab?: string }
-  | { type: "switch_route"; route: "chat" | "code" | "cowork" | "scheduled" | "customize" }
+  | { type: "switch_route"; route: "chat" | "code" | "cowork" | "scheduled" | "observability" | "customize" }
   | { type: "select_session"; sessionId: string; cwd?: string }
   | { type: "open-session"; sessionId: string; projectRoot?: string; compact?: boolean }
   | { type: "open-project"; projectRoot: string }

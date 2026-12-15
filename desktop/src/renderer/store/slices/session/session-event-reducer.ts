@@ -15,6 +15,8 @@ import type {
 } from "@shared/protocol";
 import { resolveSyncedActiveModel } from "../../../lib/model-identity";
 import { isAskUserApprovalItem } from "../../../lib/approval-display";
+import { resolveSessionMode } from "../../../lib/session-order";
+import { isSwarmWorkerSession } from "../../../lib/swarm-sessions";
 import {
   addStreamingId,
   commitBufferedDeltaBatch,
@@ -23,7 +25,7 @@ import {
   type BufferedDeltaOp
 } from "../session-cache-helpers";
 import { appendDeduplicatedSystemMessage, collectOpenVisibleSessionIds } from "../session-helpers";
-import { makeLocalId, type DesktopStoreState } from "../types";
+import { makeLocalId, normalizeClientPath, type DesktopStoreState } from "../types";
 
 export interface ReduceAgentEventOptions {
   inFlightAborts?: { has(sessionId: string): boolean };
@@ -598,11 +600,75 @@ export function reduceAgentEvent(
     }
     case "agent_end": {
       shouldTouch = true;
+      if (event.willRetry) {
+        if (isAbortedWindow) return {};
+        nextSessions = state.sessions.map((s) =>
+          s.id === sessionId ? { ...s, isRunning: true } : s
+        );
+        nextStreamingIds = addStreamingId(nextStreamingIds, sessionId);
+        break;
+      }
       nextSessions = state.sessions.map((s) =>
         s.id === sessionId ? { ...s, isRunning: false } : s
       );
       nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
       nextMessages = settleStreamingMessages(prevMessages, isAbortedWindow);
+      break;
+    }
+    case "compaction_start": {
+      if (isAbortedWindow) return {};
+      shouldTouch = true;
+      nextSessions = state.sessions.map((s) =>
+        s.id === sessionId ? { ...s, isRunning: true } : s
+      );
+      nextStreamingIds = addStreamingId(nextStreamingIds, sessionId);
+      break;
+    }
+    case "compaction_end": {
+      shouldTouch = true;
+      if (event.errorMessage && !event.aborted && !isAbortedWindow) {
+        nextMessages = appendDeduplicatedSystemMessage(prevMessages, {
+          id: makeLocalId("compact-err"),
+          role: "system",
+          text: event.errorMessage,
+          timestamp: Date.now()
+        });
+      }
+      const hasActiveTurnInMessages = prevMessages.some(
+        (m) => m.streaming || Boolean(m.tools?.some((t) => t.status === "running"))
+      );
+      if (event.reason === "manual" && !event.willRetry && !hasActiveTurnInMessages) {
+        nextSessions = state.sessions.map((s) =>
+          s.id === sessionId ? { ...s, isRunning: false } : s
+        );
+        nextStreamingIds = removeStreamingId(nextStreamingIds, sessionId);
+      }
+      break;
+    }
+    case "auto_retry_start": {
+      if (isAbortedWindow) return {};
+      shouldTouch = true;
+      nextSessions = state.sessions.map((s) =>
+        s.id === sessionId ? { ...s, isRunning: true } : s
+      );
+      nextStreamingIds = addStreamingId(nextStreamingIds, sessionId);
+      break;
+    }
+    case "auto_retry_end": {
+      shouldTouch = true;
+      if (
+        !event.success &&
+        event.errorMessage &&
+        !isAbortedWindow &&
+        !/^retry cancelled$/i.test(event.errorMessage.trim())
+      ) {
+        nextMessages = appendDeduplicatedSystemMessage(prevMessages, {
+          id: makeLocalId("retry-err"),
+          role: "system",
+          text: event.errorMessage,
+          timestamp: Date.now()
+        });
+      }
       break;
     }
   }
@@ -635,4 +701,130 @@ export function reduceAgentEvent(
     ...(nextApprovals !== state.approvals ? { approvals: nextApprovals } : {}),
     ...(nextActiveModel !== state.activeModel ? { activeModel: nextActiveModel } : {})
   };
+}
+
+function isLikelySameChatMessage(diskMsg: ChatMessage, memMsg: ChatMessage): boolean {
+  if (diskMsg.entryId && memMsg.entryId && diskMsg.entryId === memMsg.entryId) return true;
+  if (diskMsg.id && memMsg.id && diskMsg.id === memMsg.id) return true;
+  if (diskMsg.role !== memMsg.role) return false;
+  const dText = diskMsg.text.trim();
+  const mText = memMsg.text.trim();
+  if (diskMsg.role === "user" || diskMsg.role === "system") {
+    return Boolean(dText && mText && dText === mText);
+  }
+  const diskToolIds = new Set((diskMsg.tools ?? []).map((t) => t.id).filter(Boolean));
+  if (diskToolIds.size > 0 && (memMsg.tools ?? []).some((t) => diskToolIds.has(t.id))) {
+    return true;
+  }
+  return Boolean(dText && mText && (mText.startsWith(dText) || dText.startsWith(mText)));
+}
+
+function mergeOverlappingChatMessage(diskMsg: ChatMessage, memMsg: ChatMessage): ChatMessage {
+  const memIsLive = Boolean(
+    memMsg.streaming || memMsg.tools?.some((t) => t.status === "running")
+  );
+  if (memIsLive || memMsg.text.length >= diskMsg.text.length) {
+    return diskMsg.entryId && !memMsg.entryId ? { ...memMsg, entryId: diskMsg.entryId } : memMsg;
+  }
+  return diskMsg;
+}
+
+/**
+ * 合并磁盘完整历史与内存流式尾部：既保留实时流式气泡，又防止 LRU 驱逐或 WS 断线后丢历史。
+ */
+export function mergeDiskHistoryWithStreamingTail(
+  diskMessages: readonly ChatMessage[],
+  memoryMessages: readonly ChatMessage[]
+): ChatMessage[] {
+  if (diskMessages.length === 0) return [...memoryMessages];
+  if (memoryMessages.length === 0) return [...diskMessages];
+
+  if (isLikelySameChatMessage(diskMessages[0], memoryMessages[0])) {
+    if (memoryMessages.length >= diskMessages.length) {
+      return [...memoryMessages];
+    }
+    let matchedPrefix = 0;
+    while (
+      matchedPrefix < memoryMessages.length &&
+      matchedPrefix < diskMessages.length &&
+      isLikelySameChatMessage(diskMessages[matchedPrefix], memoryMessages[matchedPrefix])
+    ) {
+      matchedPrefix += 1;
+    }
+    if (matchedPrefix === memoryMessages.length) {
+      return [...diskMessages];
+    }
+    const merged: ChatMessage[] = [...diskMessages];
+    for (const tailMsg of memoryMessages.slice(matchedPrefix)) {
+      if (!merged.some((d) => isLikelySameChatMessage(d, tailMsg))) {
+        merged.push(tailMsg);
+      }
+    }
+    return merged;
+  }
+
+  const maxOverlap = Math.min(diskMessages.length, memoryMessages.length);
+  for (let overlap = maxOverlap; overlap >= 1; overlap -= 1) {
+    let allMatch = true;
+    for (let j = 0; j < overlap; j += 1) {
+      if (!isLikelySameChatMessage(diskMessages[diskMessages.length - overlap + j], memoryMessages[j])) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) {
+      const prefix = diskMessages.slice(0, diskMessages.length - overlap);
+      const mergedOverlap: ChatMessage[] = [];
+      for (let j = 0; j < overlap; j += 1) {
+        mergedOverlap.push(
+          mergeOverlappingChatMessage(
+            diskMessages[diskMessages.length - overlap + j],
+            memoryMessages[j]
+          )
+        );
+      }
+      return [...prefix, ...mergedOverlap, ...memoryMessages.slice(overlap)];
+    }
+  }
+
+  const diskKeys = new Set<string>();
+  for (const d of diskMessages) {
+    if (d.entryId) diskKeys.add(`e:${d.entryId}`);
+    if (d.id) diskKeys.add(`i:${d.id}`);
+  }
+  return [
+    ...diskMessages,
+    ...memoryMessages.filter(
+      (m) => !(m.entryId && diskKeys.has(`e:${m.entryId}`)) && !(m.id && diskKeys.has(`i:${m.id}`))
+    )
+  ];
+}
+
+export function resolveSplitCompareTarget(
+  state: DesktopStoreState,
+  requested: DesktopStoreState["sessions"][number]
+): DesktopStoreState["sessions"][number] {
+  if (requested.id !== state.activeSessionId) return requested;
+  const targetMode = resolveSessionMode(requested.id, state.sessionMeta);
+  const eligible = (s: DesktopStoreState["sessions"][number]) =>
+    s.id !== requested.id &&
+    !isSwarmWorkerSession(s) &&
+    !state.sessionMeta[s.id]?.archived &&
+    resolveSessionMode(s.id, state.sessionMeta) === targetMode;
+  const existingSplit = state.splitSessionId
+    ? state.sessions.find((s) => s.id === state.splitSessionId && eligible(s))
+    : undefined;
+  if (existingSplit) return existingSplit;
+  const reqCwd = requested.cwd ? normalizeClientPath(requested.cwd) : "";
+  const companions = state.sessions.filter(eligible);
+  if (companions.length === 0) return requested;
+  companions.sort((a, b) => {
+    if (targetMode !== "chat" && reqCwd) {
+      const aSame = normalizeClientPath(a.cwd || "") === reqCwd ? 1 : 0;
+      const bSame = normalizeClientPath(b.cwd || "") === reqCwd ? 1 : 0;
+      if (aSame !== bSame) return bSame - aSame;
+    }
+    return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+  });
+  return companions[0];
 }

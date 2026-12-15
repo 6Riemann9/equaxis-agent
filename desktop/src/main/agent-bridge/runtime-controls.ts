@@ -72,6 +72,7 @@ export async function agentAbortOperation(
   ctx: {
     runtimes: Map<string, ManagedSessionRuntime>;
     startingRuntimes?: Map<string, Promise<ManagedSessionRuntime>>;
+    sessionAbortEpochs?: Map<string, number>;
     nowMs: () => number;
     resolveManagedHubConfig: () => { enabled: boolean; detachOnQuit: boolean };
     hasHubClient: () => boolean;
@@ -88,6 +89,11 @@ export async function agentAbortOperation(
       runtime.backendKind === "hub" || runtime.runStartedAtMs !== expected)
   ) {
     throw new Error("BACKGROUND_RUN_CHANGED");
+  }
+  // 立即递增会话中止代际，阻断冷启动或准备阶段（setPermissionMode/ensureRuntime/compose）的竞态 prompt 发出
+  if (ctx.sessionAbortEpochs) {
+    const nextEpoch = (ctx.sessionAbortEpochs.get(params.sessionId) ?? 0) + 1;
+    ctx.sessionAbortEpochs.set(params.sessionId, nextEpoch);
   }
   if (!runtime && ctx.startingRuntimes?.has(params.sessionId)) {
     const startingPromise = ctx.startingRuntimes.get(params.sessionId);
@@ -142,7 +148,7 @@ export async function agentCompactOperation(
   params: { sessionId: string; customInstructions?: string }
 ): Promise<void> {
   const runtime = ctx.runtimes.get(params.sessionId);
-  if (!runtime) {
+  if (!runtime || !runtime.backend.isAlive()) {
     throw new Error("Session has no active agent process to compact");
   }
   runtime.lastActiveAtMs = ctx.nowMs();
@@ -165,7 +171,7 @@ export async function agentSetModelOperation(
 ): Promise<void> {
   const prevModel = ctx.sessionModels.get(params.sessionId);
   const runtime = ctx.runtimes.get(params.sessionId);
-  if (runtime) {
+  if (runtime && runtime.backend.isAlive()) {
     runtime.lastActiveAtMs = ctx.nowMs();
     const missingVaultProvider =
       Boolean(runtime.injectedVaultProviders) &&
@@ -184,24 +190,24 @@ export async function agentSetModelOperation(
       return;
     }
     if (!runtime.backend.setModel) {
-      if (runtime.backend.isAlive()) {
-        throw new Error(
-          `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换模型，请新建会话以应用新模型`
-        );
-      }
-    } else {
-      try {
-        await runtime.backend.setModel(params.provider, params.modelId);
-        runtime.currentModelLabel = `${params.provider}/${params.modelId}`;
-      } catch (err) {
-        if (prevModel) {
-          ctx.sessionModels.set(params.sessionId, prevModel);
-        } else {
-          ctx.sessionModels.delete(params.sessionId);
-        }
-        throw err;
-      }
+      throw new Error(
+        `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换模型，请新建会话以应用新模型`
+      );
     }
+    try {
+      await runtime.backend.setModel(params.provider, params.modelId);
+      runtime.currentModelLabel = `${params.provider}/${params.modelId}`;
+    } catch (err) {
+      if (prevModel) {
+        ctx.sessionModels.set(params.sessionId, prevModel);
+      } else {
+        ctx.sessionModels.delete(params.sessionId);
+      }
+      throw err;
+    }
+  } else if (runtime) {
+    // 后端进程已死亡：跳过死会话 RPC，仅记录模型选择并标记重建
+    runtime.pendingRestart = true;
   }
   ctx.sessionModels.set(params.sessionId, {
     provider: params.provider,
@@ -221,32 +227,32 @@ export async function agentSetThinkingLevelOperation(
   const prevLevel = ctx.sessionThinkingLevels.get(params.sessionId);
   const runtime = ctx.runtimes.get(params.sessionId);
   let actualLevel = params.level;
-  if (runtime) {
+  if (runtime && runtime.backend.isAlive()) {
     runtime.lastActiveAtMs = ctx.nowMs();
     if (!runtime.backend.setThinkingLevel) {
-      if (runtime.backend.isAlive()) {
-        throw new Error(
-          `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换思考深度，请新建会话以应用新设置`
-        );
-      }
-    } else {
-      try {
-        const prevRuntimeThinking = runtime.thinkingLevel;
-        const applied = await runtime.backend.setThinkingLevel(params.level);
-        actualLevel =
-          (typeof applied === "string" && applied.trim()) ||
-          (runtime.thinkingLevel !== prevRuntimeThinking ? runtime.thinkingLevel : undefined) ||
-          params.level;
-        runtime.thinkingLevel = actualLevel;
-      } catch (err) {
-        if (prevLevel !== undefined) {
-          ctx.sessionThinkingLevels.set(params.sessionId, prevLevel);
-        } else {
-          ctx.sessionThinkingLevels.delete(params.sessionId);
-        }
-        throw err;
-      }
+      throw new Error(
+        `当前运行后端 (${runtime.backend.kind}) 不支持会话内热切换思考深度，请新建会话以应用新设置`
+      );
     }
+    try {
+      const prevRuntimeThinking = runtime.thinkingLevel;
+      const applied = await runtime.backend.setThinkingLevel(params.level);
+      actualLevel =
+        (typeof applied === "string" && applied.trim()) ||
+        (runtime.thinkingLevel !== prevRuntimeThinking ? runtime.thinkingLevel : undefined) ||
+        params.level;
+      runtime.thinkingLevel = actualLevel;
+    } catch (err) {
+      if (prevLevel !== undefined) {
+        ctx.sessionThinkingLevels.set(params.sessionId, prevLevel);
+      } else {
+        ctx.sessionThinkingLevels.delete(params.sessionId);
+      }
+      throw err;
+    }
+  } else if (runtime) {
+    // 后端进程已死亡：跳过死会话 RPC，仅记录思考深度并标记重建
+    runtime.pendingRestart = true;
   }
   ctx.sessionThinkingLevels.set(params.sessionId, actualLevel);
 }

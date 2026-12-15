@@ -170,3 +170,111 @@ test("only a current authorized session can rebind a moved queue, with a separat
   assert.equal(store.getState().queuedPromptsBySession[session.id][0].ownerCwd, root);
   assert.equal(await store.getState().flushNextQueuedPrompt(session.id), false);
 });
+
+test("P1-32: failed or in-flight sessionPendingQueuesGet never deadlocks queueWriteBarrier", async t => {
+  const { owner, enable } = fixture(t);
+  await enable(true);
+
+  // 1) sessionPendingQueuesGet 抛出失败后，queueRecoveryFailed=true，但用户仍可正常入队并发送，不永久锁死
+  const sentOnFailure = [];
+  const failClient = {
+    sessionPendingQueuesGet: async () => { throw new Error("IPC unavailable"); },
+    sessionPendingQueuesSave: async () => ({ revision: null, skipped: false })
+  };
+  const failStore = createStore((set, get) => ({
+    bootstrap: {}, queueRecoveryEnabled: true, queueRecoveryFailed: false,
+    sessions: [{ ...owner, isRunning: false }], activeSessionId: owner.id,
+    queueHolds: {}, queuedPromptsBySession: {}, queueRecoveryStatus: {},
+    approvals: [], streamingSessionIds: [],
+    sendPrompt: async text => { sentOnFailure.push(text); return true; },
+    ...createPromptQueueActions(set, get, new Set(), new Set())
+  }));
+  const stopFail = installWindowQueueRecovery(failStore, () => failClient);
+  t.after(stopFail);
+  await settled();
+  assert.equal(failStore.getState().queueRecoveryFailed, true);
+  failStore.getState().enqueuePrompt({ text: "send-after-get-error" });
+  await settled();
+  assert.deepEqual(sentOnFailure, ["send-after-get-error"]);
+  assert.deepEqual(failStore.getState().queuedPromptsBySession, {});
+
+  // 2) sessionPendingQueuesGet 仍在途（尚未 ready）时入队并立即触发发送，等待加载落定后顺利发包而非恒返 false
+  let resolveGet;
+  const inflightSent = [];
+  const slowClient = {
+    sessionPendingQueuesGet: () => new Promise(resolve => { resolveGet = resolve; }),
+    sessionPendingQueuesSave: async () => ({ revision: null, skipped: false })
+  };
+  const slowStore = createStore((set, get) => ({
+    bootstrap: {}, queueRecoveryEnabled: true, queueRecoveryFailed: false,
+    sessions: [{ ...owner, isRunning: true }], activeSessionId: owner.id,
+    queueHolds: {}, queuedPromptsBySession: {}, queueRecoveryStatus: {},
+    approvals: [], streamingSessionIds: [],
+    sendPrompt: async text => { inflightSent.push(text); return true; },
+    ...createPromptQueueActions(set, get, new Set(), new Set())
+  }));
+  const stopSlow = installWindowQueueRecovery(slowStore, () => slowClient);
+  t.after(stopSlow);
+  const queued = slowStore.getState().enqueuePrompt({ text: "early-before-ready" });
+  assert.ok(queued);
+  const steerPromise = slowStore.getState().steerQueuedPrompt(owner.id, queued.id);
+  resolveGet([]);
+  assert.equal(await steerPromise, true);
+  assert.deepEqual(inflightSent, ["early-before-ready"]);
+});
+
+test("P1-32: restoreAvailable skip does not leave stale pending entry deadlocking future save or dispatch", async t => {
+  const { owner, enable, snapshot, save, runtime } = fixture(t);
+  await enable(true);
+  // 磁盘已有一条同会话待恢复记录
+  save(snapshot("stale-disk-item"));
+
+  // 1) 同会话在 load 完成前已有活跃内存队列：restoreAvailable 跳过恢复但必须清理 pending 并继承 revision，后续 save 与发送正常
+  let releaseGet;
+  const rowsPromise = runtime.sessionPendingQueuesGet();
+  const delayedClient = {
+    sessionPendingQueuesGet: () => new Promise(resolve => { releaseGet = () => rowsPromise.then(resolve); }),
+    sessionPendingQueuesSave: params => runtime.sessionPendingQueuesSave(params)
+  };
+  const liveSent = [];
+  const store = createStore((set, get) => ({
+    bootstrap: {}, queueRecoveryEnabled: true, queueRecoveryFailed: false,
+    sessions: [{ ...owner, isRunning: true }], activeSessionId: owner.id,
+    queueHolds: {}, queuedPromptsBySession: {}, queueRecoveryStatus: {},
+    approvals: [], streamingSessionIds: [],
+    sendPrompt: async text => { liveSent.push(text); return true; },
+    ...createPromptQueueActions(set, get, new Set(), new Set())
+  }));
+  const stop = installWindowQueueRecovery(store, () => delayedClient);
+  t.after(stop);
+  store.getState().enqueuePrompt({ text: "live-user-prompt" });
+  releaseGet();
+  await settled();
+  await settled();
+  assert.equal(store.getState().queueRecoveryStatus[owner.id], "saved");
+  store.setState({ sessions: [{ ...owner, isRunning: false }] });
+  assert.equal(await store.getState().flushNextQueuedPrompt(owner.id), true);
+  assert.deepEqual(liveSent, ["live-user-prompt"]);
+
+  // 2) 磁盘记录 path 与当前会话不匹配时，当前会话新入队与发送不得被 pending.has(id) 永久锁死，且不覆写原磁盘记录
+  save(snapshot("other-path-item"));
+  const movedSent = [];
+  const movedSession = { ...owner, path: path.join(owner.cwd, "different-session.jsonl"), isRunning: true };
+  const movedStore = createStore((set, get) => ({
+    bootstrap: {}, queueRecoveryEnabled: true, queueRecoveryFailed: false,
+    sessions: [movedSession], activeSessionId: owner.id,
+    queueHolds: {}, queuedPromptsBySession: {}, queueRecoveryStatus: {},
+    approvals: [], streamingSessionIds: [],
+    sendPrompt: async text => { movedSent.push(text); return true; },
+    ...createPromptQueueActions(set, get, new Set(), new Set())
+  }));
+  const stopMoved = installWindowQueueRecovery(movedStore, () => runtime);
+  t.after(stopMoved);
+  await settled();
+  movedStore.getState().enqueuePrompt({ text: "send-on-different-path" });
+  await settled();
+  movedStore.setState({ sessions: [{ ...movedSession, isRunning: false }] });
+  assert.equal(await movedStore.getState().flushNextQueuedPrompt(owner.id), true);
+  assert.deepEqual(movedSent, ["send-on-different-path"]);
+  assert.equal((await runtime.sessionPendingQueuesGet())[0]?.snapshot.items[0]?.text, "other-path-item");
+});

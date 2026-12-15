@@ -18,7 +18,7 @@ import {
 } from "../../shared/session-naming.js";
 import { isSameFsPath, normalizeFsPath } from "../../shared/path-utils.js";
 import type { AgentBackendKind } from "../agent-backend.js";
-import type { HubDaemonClient } from "../hub-daemon-client.js";
+import type { HubDaemonClient, HubSessionSummary } from "../hub-daemon-client.js";
 import { readDefaultMainModel } from "../model-config-service.js";
 import type { NativeClient } from "../native-client.js";
 import {
@@ -399,16 +399,16 @@ export async function composeAgentPromptMessage(params: {
   return outgoing;
 }
 
-async function listHubRunningIdsSafe(params: {
+async function listHubRunningSessionsSafe(params: {
   includeHub: boolean;
   hubEnabled: boolean;
   hasHubClient: boolean;
   getOrCreateHubClient: () => HubDaemonClient;
   targetCwd?: string;
-}): Promise<Set<string>> {
-  const hubRunningIds = new Set<string>();
+}): Promise<Map<string, HubSessionSummary>> {
+  const hubRunningSessions = new Map<string, HubSessionSummary>();
   if (!params.includeHub || (!params.hubEnabled && !params.hasHubClient)) {
-    return hubRunningIds;
+    return hubRunningSessions;
   }
   try {
     const client = params.getOrCreateHubClient();
@@ -416,14 +416,14 @@ async function listHubRunningIdsSafe(params: {
       const hubSessions = await client.listSessions({ cwd: params.targetCwd });
       for (const hs of hubSessions) {
         if (hs.isRunning) {
-          hubRunningIds.add(hs.sessionId);
+          hubRunningSessions.set(hs.sessionId, hs);
         }
       }
     }
   } catch {
-    return hubRunningIds;
+    return hubRunningSessions;
   }
-  return hubRunningIds;
+  return hubRunningSessions;
 }
 
 export async function sessionsListOperation(
@@ -464,7 +464,7 @@ export async function sessionsListOperation(
   }
 
   const hubConfig = ctx.resolveManagedHubConfig();
-  const hubRunningIds = await listHubRunningIdsSafe({
+  const hubRunningSessions = await listHubRunningSessionsSafe({
     includeHub,
     hubEnabled: hubConfig.enabled,
     hasHubClient: ctx.hasHubClient(),
@@ -506,7 +506,7 @@ export async function sessionsListOperation(
       updatedAt,
       messageCount: item.messageCount ?? 0,
       firstMessage: cleanFirst,
-      isRunning: Boolean(runtime?.isRunning || hubRunningIds.has(item.id)),
+      isRunning: Boolean(runtime?.isRunning || hubRunningSessions.has(item.id)),
       permissionMode: ctx.getSessionPermissionMode(item.id, itemCwd, defaultModeCache)
     });
   }
@@ -529,8 +529,47 @@ export async function sessionsListOperation(
       updatedAt: mem.updatedAt,
       messageCount: 0,
       firstMessage: "",
-      isRunning: Boolean(runtime?.isRunning || hubRunningIds.has(mem.id)),
+      isRunning: Boolean(runtime?.isRunning || hubRunningSessions.has(mem.id)),
       permissionMode: ctx.getSessionPermissionMode(mem.id, mem.cwd, defaultModeCache)
+    });
+  }
+
+  // 兜底补齐仍在运行中的本地 runtime 或 Hub 托管会话，防止磁盘扫描异常或未索引时导致前端 30s 流式看门狗误杀长任务
+  for (const runtime of ctx.runtimes.values()) {
+    if (byId.has(runtime.sessionId)) continue;
+    if (!runtime.isRunning && !hubRunningSessions.has(runtime.sessionId)) continue;
+    if (targetCwd && !isSameFsPath(runtime.cwd, targetCwd)) continue;
+    const nowIso = new Date(runtime.lastActiveAtMs || Date.now()).toISOString();
+    byId.set(runtime.sessionId, {
+      id: runtime.sessionId,
+      path: runtime.sessionFile ?? "",
+      cwd: runtime.cwd,
+      name: `Session ${runtime.sessionId.slice(0, 8)}`,
+      createdAt: runtime.startedAt || nowIso,
+      updatedAt: nowIso,
+      messageCount: 0,
+      firstMessage: "",
+      isRunning: true,
+      permissionMode: ctx.getSessionPermissionMode(runtime.sessionId, runtime.cwd, defaultModeCache)
+    });
+  }
+
+  for (const hs of hubRunningSessions.values()) {
+    if (byId.has(hs.sessionId)) continue;
+    const hsCwd = hs.cwd || targetCwd || process.cwd();
+    if (targetCwd && !isSameFsPath(hsCwd, targetCwd)) continue;
+    const startedAt = hs.startedAt || new Date().toISOString();
+    byId.set(hs.sessionId, {
+      id: hs.sessionId,
+      path: hs.sessionFile ?? "",
+      cwd: hsCwd,
+      name: `Session ${hs.sessionId.slice(0, 8)}`,
+      createdAt: startedAt,
+      updatedAt: startedAt,
+      messageCount: 0,
+      firstMessage: "",
+      isRunning: true,
+      permissionMode: ctx.getSessionPermissionMode(hs.sessionId, hsCwd, defaultModeCache)
     });
   }
 

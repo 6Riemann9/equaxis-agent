@@ -168,6 +168,11 @@ export const CommandPalette: React.FC = () => {
         run: () => setSidebarView("scheduled")
       },
       {
+        id: "open-observability",
+        label: translate(locale, "cmdOpenObservability"),
+        run: () => setSidebarView("observability")
+      },
+      {
         id: "open-customize",
         label: translate(locale, "cmdOpenCustomize"),
         run: () => setSidebarView("customize")

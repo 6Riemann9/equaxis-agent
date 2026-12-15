@@ -6,6 +6,7 @@ import { formatApprovalSystemNoticeText } from "../../lib/approval-display";
 import type { ChatFindSection } from "../../lib/chat-find";
 import { sumTurnUsage, extractCompletedAskUserItems, type AssistantTurnGroup } from "../../lib/chat-turn-groups";
 import { translate, useT } from "../../lib/i18n";
+import { sanitizeAssistantTurnTexts } from "../../lib/sanitize-leaked-tool-xml";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ChatMarkdownContent } from "../ChatMarkdownContent";
 import { EquaxisMark } from "../EquaxisMark";
@@ -230,11 +231,11 @@ export const AssistantTurnMessageRow: React.FC<{
   const headerMsg = turnGroup.lastMessage;
   const displayModelLabel =
     headerMsg.modelLabel || turnGroup.messages.find((m) => Boolean(m.modelLabel))?.modelLabel;
-  const copyText = turnGroup.finalMessage?.text ?? (!turnGroup.hasProcess ? headerMsg.text : "");
   const allTools = turnGroup.messages.flatMap((m) => m.tools ?? []);
+  const { finalDisplayText, copyText } = sanitizeAssistantTurnTexts(turnGroup);
   const askUserItems = extractCompletedAskUserItems(turnGroup.messages);
   const hasRunningTool = allTools.some((tool) => tool.status === "running");
-  const hasFinalText = Boolean(turnGroup.finalMessage?.text?.trim());
+  const hasFinalText = Boolean(finalDisplayText.trim());
   const hasThinkingOnly =
     !hasFinalText &&
     allTools.length === 0 &&
@@ -308,9 +309,9 @@ export const AssistantTurnMessageRow: React.FC<{
 
       <AskUserSummaryCard items={askUserItems} locale={locale} />
 
-      {turnGroup.finalMessage?.text && (
+      {finalDisplayText && (
         <ChatMarkdownContent
-          text={turnGroup.finalMessage.text}
+          text={finalDisplayText}
           highlightQuery={highlightQuery}
           isActiveFindMatch={
             isActiveFindMatch &&

@@ -122,6 +122,8 @@ export interface ChatMessage {
   promptPrefix?: string;
   planPending?: boolean;
   aborted?: boolean;
+  /** 模型在部分输出或失败中断后携带的错误信息 */
+  errorMessage?: string;
   timestamp: number;
   streaming?: boolean;
   modelLabel?: string;

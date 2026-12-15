@@ -249,11 +249,15 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
 
       const modelLabel =
         msg.provider && msg.model ? `${msg.provider}/${msg.model}` : undefined;
+      const isError = stopReason === "error";
       const rawErrorText = msg.errorMessage ? reviews.redactCheckText(String(msg.errorMessage)) : "";
-      const fallbackErrorText =
-        !text && rawErrorText && !(isAborted && /\babort/i.test(rawErrorText))
-          ? `Error: ${rawErrorText}`
-          : "";
+      const resolvedErrorText =
+        rawErrorText && !(isAborted && /\babort/i.test(rawErrorText))
+          ? rawErrorText
+          : isError
+            ? "Model response failed"
+            : "";
+      const fallbackErrorText = !text && resolvedErrorText ? `Error: ${resolvedErrorText}` : "";
 
       const rawUsage = msg.usage as Record<string, any> | undefined;
       const inputTokens = Number(rawUsage?.input ?? rawUsage?.inputTokens ?? 0) || 0;
@@ -285,10 +289,19 @@ export function mapSessionMessagesToChat(rawMessages: Array<Record<string, any>>
         ...(thinking ? { thinking } : {}),
         ...(tools.length > 0 ? { tools } : {}),
         ...(isAborted ? { aborted: true } : {}),
+        ...(isError && resolvedErrorText ? { errorMessage: resolvedErrorText } : {}),
         timestamp,
         ...(modelLabel ? { modelLabel } : {}),
         ...(usage ? { usage } : {})
       });
+      if (isError && text && resolvedErrorText && !text.includes(resolvedErrorText)) {
+        result.push({
+          id: `${id}_err`,
+          role: "system",
+          text: `Error: ${resolvedErrorText}`,
+          timestamp
+        });
+      }
       return;
     }
 

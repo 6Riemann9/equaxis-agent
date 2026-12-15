@@ -1,28 +1,20 @@
 import { RefineTab } from "./RefineTab";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   ArrowRight,
-  BrainCircuit, ClipboardCheck,
-  Check,
-  CheckCircle2,
-  Copy,
-  Database,
+  ClipboardCheck,
   Play,
   Plug,
   RefreshCw,
   Search,
   Shield,
-  ShieldAlert,
-  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
-  Terminal,
-  XCircle
+  Terminal
 } from "lucide-react";
 import type {
   ConnectorPolicyMap,
-  MemoryEntityDetail,
   PermissionMode,
   SlashCommandItem,
   ToolPolicyDecision
@@ -31,7 +23,7 @@ import { getDesktopClient } from "../lib/client";
 import { useT, type I18nKey } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 
-type CustomizeTab = "connectors" | "skills" | "harness" | "memory" | "refine";
+type CustomizeTab = "connectors" | "skills" | "refine";
 
 interface ConnectorDescriptor {
   id: string;
@@ -84,11 +76,8 @@ export const CustomizeView: React.FC = () => {
   const slashCommands = useDesktopStore((s) => s.slashCommands);
   const harnessSnapshot = useDesktopStore((s) => s.harnessSnapshot);
   const memoryStats = useDesktopStore((s) => s.memoryStats);
-  const memoryResults = useDesktopStore((s) => s.memoryResults);
-  const memoryGraph = useDesktopStore((s) => s.memoryGraph);
 
   const refreshGovernance = useDesktopStore((s) => s.refreshGovernance);
-  const searchMemory = useDesktopStore((s) => s.searchMemory);
   const insertCommandInChat = useDesktopStore((s) => s.insertCommandInChat);
   const setTopMode = useDesktopStore((s) => s.setTopMode);
   const setSidebarView = useDesktopStore((s) => s.setSidebarView);
@@ -143,30 +132,10 @@ export const CustomizeView: React.FC = () => {
   const [skillFilter, setSkillFilter] = useState<string>("");
   const [sourceFilter, setSourceFilter] = useState<"all" | SlashCommandItem["source"]>("all");
 
-  // Harness 状态
-  const [doctorFilter, setDoctorFilter] = useState<"all" | "fail">("all");
-  const [copiedPolicy, setCopiedPolicy] = useState(false);
-
-  // Memory & Knowledge Graph 状态
-  const [memQuery, setMemQuery] = useState("");
-  const [searchingMem, setSearchingMem] = useState(false);
-  const [memError, setMemError] = useState<string | null>(null);
-  const [selectedEntity, setSelectedEntity] = useState<string | null>(null);
-  const [entityTrail, setEntityTrail] = useState<string[]>([]);
-  const [entityDetail, setEntityDetail] = useState<MemoryEntityDetail | null>(null);
-  const [loadingEntity, setLoadingEntity] = useState(false);
-  const entityReqSeqRef = useRef(0);
-
   useEffect(() => {
     if (!cwd) return;
     void refreshGovernance(cwd);
   }, [cwd, refreshGovernance]);
-
-  useEffect(() => {
-    return () => {
-      entityReqSeqRef.current += 1;
-    };
-  }, [cwd]);
 
   const handleRefresh = async () => {
     if (!cwd || refreshing) return;
@@ -288,122 +257,8 @@ export const CustomizeView: React.FC = () => {
     setSidebarView("sessions");
     setTopMode("code");
     openPane("chat");
-    // Resolve the destination immediately, before another session can take focus.
     const state = useDesktopStore.getState();
     void state.sendPrompt(`/${cmd.name}`, [], { targetSessionId: state.activeSessionId ?? undefined });
-  };
-
-  // Doctor 检查统计
-  const doctorChecks = useMemo(
-    () => harnessSnapshot?.doctor?.checks ?? [],
-    [harnessSnapshot]
-  );
-  const doctorPassCount = useMemo(
-    () => doctorChecks.filter((c) => c.ok).length,
-    [doctorChecks]
-  );
-  const visibleDoctorChecks = useMemo(
-    () => (doctorFilter === "fail" ? doctorChecks.filter((c) => !c.ok) : doctorChecks),
-    [doctorChecks, doctorFilter]
-  );
-
-  // Knowledge Graph 节点点击钻取
-  const inspectEntity = async (entityName: string, pushTrail = true) => {
-    if (!cwd || !entityName) return;
-    const seq = ++entityReqSeqRef.current;
-    setSelectedEntity(entityName);
-    if (pushTrail) {
-      setEntityTrail((prev) =>
-        prev[prev.length - 1] === entityName ? prev : [...prev.slice(-7), entityName]
-      );
-    }
-    setLoadingEntity(true);
-    try {
-      const detail = await getDesktopClient().memoryEntity({ cwd, entity: entityName });
-      if (entityReqSeqRef.current !== seq) return;
-      setEntityDetail(detail);
-    } catch {
-      if (entityReqSeqRef.current !== seq) return;
-      setEntityDetail(null);
-    } finally {
-      if (entityReqSeqRef.current === seq) {
-        setLoadingEntity(false);
-      }
-    }
-  };
-
-  // 如果已有图谱且尚未选中节点，默认选中度最高的中心节点
-  const activeFocalId = useMemo(() => {
-    if (selectedEntity) return selectedEntity;
-    return memoryGraph?.nodes?.[0]?.id ?? null;
-  }, [selectedEntity, memoryGraph]);
-
-  // 暖炭画布 + 陶土橙中心节点 / 暖灰边 布局计算
-  const graphLayout = useMemo(() => {
-    const rawNodes = (memoryGraph?.nodes ?? []).slice(0, 26);
-    const edges = memoryGraph?.edges ?? [];
-    const width = 560;
-    const height = 340;
-    const cx = width / 2;
-    const cy = height / 2;
-
-    // 把当前焦点节点置为居中核心节点
-    const focalIndex = activeFocalId
-      ? rawNodes.findIndex((n) => n.id === activeFocalId)
-      : 0;
-    const orderedNodes = [...rawNodes];
-    if (focalIndex > 0) {
-      const [focal] = orderedNodes.splice(focalIndex, 1);
-      orderedNodes.unshift(focal);
-    }
-
-    const coords = new Map<string, { x: number; y: number }>();
-    orderedNodes.forEach((node, idx) => {
-      if (idx === 0) {
-        coords.set(node.id, { x: cx, y: cy });
-        return;
-      }
-      const ring = idx <= 8 ? 1 : 2;
-      const ringCount =
-        ring === 1 ? Math.min(8, orderedNodes.length - 1) : Math.max(1, orderedNodes.length - 9);
-      const indexInRing = ring === 1 ? idx - 1 : idx - 9;
-      const angle = (indexInRing / ringCount) * Math.PI * 2 - Math.PI / 2;
-      const rx = ring === 1 ? 124 : 226;
-      const ry = ring === 1 ? 86 : 136;
-      coords.set(node.id, {
-        x: cx + Math.cos(angle) * rx,
-        y: cy + Math.sin(angle) * ry
-      });
-    });
-
-    return { width, height, nodes: orderedNodes, edges, coords };
-  }, [memoryGraph, activeFocalId]);
-
-  const handleSearchMemory = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const q = memQuery.trim();
-    if (!q || searchingMem) return;
-    setSearchingMem(true);
-    setMemError(null);
-    try {
-      await searchMemory(q);
-    } catch (err) {
-      setMemError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSearchingMem(false);
-    }
-  };
-
-  const handleCopyPolicyFingerprint = async () => {
-    const val = harnessSnapshot?.policyRuleVersion;
-    if (!val) return;
-    try {
-      await navigator.clipboard.writeText(val);
-      setCopiedPolicy(true);
-      window.setTimeout(() => setCopiedPolicy(false), 1600);
-    } catch {
-      // ignore clipboard errors
-    }
   };
 
   const tabs: Array<{
@@ -413,14 +268,12 @@ export const CustomizeView: React.FC = () => {
   }> = [
     { id: "connectors", label: "Connectors (MCP)", icon: Plug },
     { id: "skills", label: "Skills & Commands", icon: Sparkles },
-    { id: "harness", label: "Equaxis Harness", icon: ShieldCheck },
-    { id: "memory", label: "Memory & Knowledge Graph", icon: BrainCircuit },
     { id: "refine", label: t("sx.refine.title"), icon: ClipboardCheck }
   ];
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      {/* 顶部标题 + 4 个清晰暖色子标签 */}
+      {/* 顶部标题 + 扩展子标签 */}
       <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-6 pt-6 pb-0">
         <div className="mx-auto max-w-6xl">
           <div className="flex flex-wrap items-start justify-between gap-4">
@@ -436,6 +289,14 @@ export const CustomizeView: React.FC = () => {
             </div>
 
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSidebarView("observability")}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent-primary)]/50 hover:text-[var(--accent-primary)]"
+              >
+                <Activity className="h-3.5 w-3.5" />
+                <span>{t("navObservability")}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => void handleRefresh()}
@@ -456,7 +317,8 @@ export const CustomizeView: React.FC = () => {
                 <button
                   key={tab.id}
                   type="button"
-                  data-testid={"customize-"+tab.id} onClick={() => setActiveTab(tab.id)}
+                  data-testid={"customize-" + tab.id}
+                  onClick={() => setActiveTab(tab.id)}
                   className={`relative inline-flex items-center gap-2 rounded-t-xl border-b-2 px-3.5 py-2.5 text-[12.5px] font-medium transition-colors ${
                     active
                       ? "border-[var(--accent-primary)] bg-[var(--bg-canvas)] text-[var(--text-primary)]"
@@ -479,7 +341,6 @@ export const CustomizeView: React.FC = () => {
       {/* 子标签主内容区 */}
       <div className="flex-1 overflow-y-auto px-6 py-6">
         <div className="mx-auto max-w-6xl">
-          {/* 1. Connectors (MCP) */}
           {activeTab === "refine" && <RefineTab key={cwd} cwd={cwd} refreshing={refreshing} />}
           {activeTab === "connectors" && (
             <div className="space-y-5">
@@ -562,7 +423,6 @@ export const CustomizeView: React.FC = () => {
                         </div>
                       </div>
 
-                      {/* Allow / Ask / Block 服务端持久化治理分段按钮 */}
                       <div className="mt-4 flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
                         <span className="text-[11.5px] text-[var(--text-muted)]">
                           {t("sx.customize.policyLabel")}
@@ -610,7 +470,6 @@ export const CustomizeView: React.FC = () => {
             </div>
           )}
 
-          {/* 2. Skills & Commands */}
           {activeTab === "skills" && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -625,25 +484,23 @@ export const CustomizeView: React.FC = () => {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {(["all", "skill", "prompt", "extension", "builtin"] as const).map(
-                    (src) => (
-                      <button
-                        key={src}
-                        type="button"
-                        onClick={() => setSourceFilter(src)}
-                        className={`rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium capitalize transition-colors ${
-                          sourceFilter === src
-                            ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
-                            : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                        }`}
-                      >
-                        {src}{" "}
-                        <span className="tabular-nums font-mono text-[10px] opacity-75">
-                          ({commandSourceCounts[src] ?? 0})
-                        </span>
-                      </button>
-                    )
-                  )}
+                  {(["all", "skill", "prompt", "extension", "builtin"] as const).map((src) => (
+                    <button
+                      key={src}
+                      type="button"
+                      onClick={() => setSourceFilter(src)}
+                      className={`rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium capitalize transition-colors ${
+                        sourceFilter === src
+                          ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                          : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {src}{" "}
+                      <span className="tabular-nums font-mono text-[10px] opacity-75">
+                        ({commandSourceCounts[src] ?? 0})
+                      </span>
+                    </button>
+                  ))}
                 </div>
               </div>
 
@@ -700,521 +557,6 @@ export const CustomizeView: React.FC = () => {
                   ))}
                 </div>
               )}
-            </div>
-          )}
-
-          {/* 3. Equaxis Harness (23 项 Doctor 检查 + Profile + Reliability + Policy Fingerprint + Trace/Eval) */}
-          {activeTab === "harness" && (
-            <div className="space-y-5">
-              {/* 核心指纹与指标卡 */}
-              <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
-                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-                  <div className="text-[11.5px] text-[var(--text-muted)]">
-                    {t("sx.customize.profileReliability")}
-                  </div>
-                  <div className="mt-1.5 flex items-center gap-2 font-mono text-[15px] font-semibold text-[var(--text-primary)]">
-                    <span>{harnessSnapshot?.profile ?? "full"}</span>
-                    <span className="text-[var(--text-muted)]">·</span>
-                    <span className="text-[var(--accent-primary)]">
-                      {harnessSnapshot?.reliabilityMode ?? "enforce"}
-                    </span>
-                  </div>
-                  <div className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    {harnessSnapshot?.runtime?.activeExtensions ?? 0}{" "}
-                    {t("sx.customize.activeExtensionsUnit")}
-                  </div>
-                </div>
-
-                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-                  <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
-                    <span>Policy Rule Version</span>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyPolicyFingerprint()}
-                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      {copiedPolicy ? (
-                        <>
-                          <Check className="h-3 w-3 text-[var(--status-ok)]" />
-                          <span>{t("sx.customize.copied")}</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-3 w-3" />
-                          <span>{t("sx.customize.copyFingerprint")}</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                  <div className="mt-1.5 truncate font-mono text-[14px] font-semibold text-[var(--accent-primary)]">
-                    {harnessSnapshot?.policyRuleVersion ?? "v1"}
-                  </div>
-                  <div className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    {t("sx.customize.policyHashDesc")}
-                  </div>
-                </div>
-
-                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-                  <div className="text-[11.5px] text-[var(--text-muted)]">
-                    {t("sx.customize.traceCost")}
-                  </div>
-                  <div className="tabular-nums mt-1.5 font-mono text-[15px] font-semibold text-[var(--text-primary)]">
-                    {harnessSnapshot?.runtime?.traceCount ?? 0} traces
-                    {typeof harnessSnapshot?.runtime?.costUsd === "number"
-                      ? ` · $${harnessSnapshot.runtime.costUsd.toFixed(3)}`
-                      : ""}
-                  </div>
-                  <div className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    {harnessSnapshot?.runtime?.approvalsPending ?? 0}{" "}
-                    {t("sx.customize.pendingApprovalsUnit")}
-                  </div>
-                </div>
-
-                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
-                  <div className="text-[11.5px] text-[var(--text-muted)]">
-                    {t("sx.customize.evalStats")}
-                  </div>
-                  <div className="tabular-nums mt-1.5 font-mono text-[15px] font-semibold text-[var(--status-ok)]">
-                    {typeof harnessSnapshot?.eval?.successRate === "number"
-                      ? `${Math.round(harnessSnapshot.eval.successRate * 100)}%`
-                      : "N/A"}
-                  </div>
-                  <div className="tabular-nums mt-1 text-[11px] text-[var(--text-muted)]">
-                    {harnessSnapshot?.eval?.samples ?? 0} samples
-                    {typeof harnessSnapshot?.eval?.avgLatencyMs === "number"
-                      ? ` · avg ${harnessSnapshot.eval.avgLatencyMs}ms`
-                      : ""}
-                  </div>
-                </div>
-              </div>
-
-              {/* 23 项 Doctor 检查完整列表 */}
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
-                <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <Activity className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
-                    <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
-                      {t("sx.customize.doctorTitle", {
-                        passed: doctorPassCount,
-                        total: doctorChecks.length
-                      })}
-                    </h2>
-                    <span
-                      className={`rounded-full px-2.5 py-0.5 font-mono text-[10.5px] font-semibold ${
-                        harnessSnapshot?.doctor?.ok
-                          ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
-                          : "bg-[var(--status-warn-soft)] text-[var(--status-warn)]"
-                      }`}
-                    >
-                      {harnessSnapshot?.doctor?.ok ? "READY" : "ATTENTION"}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setDoctorFilter("all")}
-                      className={`rounded-lg px-2.5 py-1 text-[11.5px] ${
-                        doctorFilter === "all"
-                          ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                      }`}
-                    >
-                      {t("sx.customize.doctorAllBtn", { count: doctorChecks.length })}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setDoctorFilter("fail")}
-                      className={`rounded-lg px-2.5 py-1 text-[11.5px] ${
-                        doctorFilter === "fail"
-                          ? "bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                      }`}
-                    >
-                      {t("sx.customize.doctorFailedBtn", {
-                        count: doctorChecks.length - doctorPassCount
-                      })}
-                    </button>
-                  </div>
-                </div>
-
-                {visibleDoctorChecks.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-[var(--border-subtle)] py-8 text-center text-[12.5px] text-[var(--text-muted)]">
-                    {doctorChecks.length === 0
-                      ? t("sx.customize.waitingHarness")
-                      : t("sx.customize.allChecksPassed")}
-                  </div>
-                ) : (
-                  <div className="divide-y divide-[var(--border-subtle)] overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50">
-                    {visibleDoctorChecks.map((chk, idx) => (
-                      <div
-                        key={chk.id || `${chk.label}-${idx}`}
-                        className="flex flex-col gap-1 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
-                      >
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <span className="tabular-nums w-6 shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
-                            #{String(idx + 1).padStart(2, "0")}
-                          </span>
-                          {chk.ok ? (
-                            <CheckCircle2 className="h-4 w-4 shrink-0 text-[var(--status-ok)]" />
-                          ) : (
-                            <XCircle className="h-4 w-4 shrink-0 text-[var(--status-danger)]" />
-                          )}
-                          <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
-                            {chk.label}
-                          </span>
-                        </div>
-                        <span className="font-mono text-[11.5px] break-all text-[var(--text-secondary)] sm:text-right">
-                          {chk.detail}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* 4. Memory & Knowledge Graph */}
-          {activeTab === "memory" && (
-            <div className="space-y-5">
-              {/* 顶部记忆统计与即时搜索 */}
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
-                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Database className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
-                    <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
-                      {t("sx.customize.memorySearchTitle")}
-                    </h2>
-                  </div>
-
-                  {memoryStats && (
-                    <div className="tabular-nums flex items-center gap-2 font-mono text-[11.5px] text-[var(--text-secondary)]">
-                      <span className="rounded-md bg-[var(--bg-canvas)] px-2 py-0.5">
-                        {memoryStats.backend}
-                      </span>
-                      <span>{memoryStats.totalMemories} memories</span>
-                      <span>·</span>
-                      <span>{memoryStats.totalEntities} entities</span>
-                      <span>·</span>
-                      <span>{memoryStats.totalFacts} facts</span>
-                      <span>·</span>
-                      <span>{memoryStats.wings} wings</span>
-                    </div>
-                  )}
-                </div>
-
-                <form onSubmit={(e) => void handleSearchMemory(e)} className="flex gap-2">
-                  <div className="relative flex-1">
-                    <Search className="pointer-events-none absolute top-2.5 left-3 h-4 w-4 text-[var(--text-muted)]" />
-                    <input
-                      value={memQuery}
-                      onChange={(e) => setMemQuery(e.target.value)}
-                      placeholder={t("sx.customize.memoryPlaceholder")}
-                      className="h-9 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] pr-3 pl-9 text-[13px] text-[var(--text-primary)] placeholder-[var(--text-muted)] outline-none focus:border-[var(--accent-primary)]"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={searchingMem || !memQuery.trim()}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[var(--accent-primary)] px-4 text-[12.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                  >
-                    <span>{searchingMem ? t("sx.customize.searching") : t("sx.customize.searchBtn")}</span>
-                  </button>
-                </form>
-
-                {memError && (
-                  <div className="mt-3 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3.5 py-2 text-[12px] text-[var(--status-danger)]">
-                    {memError}
-                  </div>
-                )}
-
-                {memoryResults.length > 0 && (
-                  <div className="mt-4 grid max-h-64 grid-cols-1 gap-2.5 overflow-y-auto md:grid-cols-2">
-                    {memoryResults.map((item) => (
-                      <div
-                        key={item.id}
-                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3"
-                      >
-                        <div className="flex items-center justify-between gap-2 text-[10.5px]">
-                          <span className="font-mono text-[var(--accent-primary)]">
-                            {[item.wing, item.room, item.hall].filter(Boolean).join(" / ") ||
-                              "drawer"}
-                          </span>
-                          {typeof item.score === "number" && (
-                            <span className="tabular-nums font-mono text-[var(--text-muted)]">
-                              score {item.score.toFixed(2)}
-                            </span>
-                          )}
-                        </div>
-                        <p className="mt-1.5 line-clamp-3 text-[12px] leading-relaxed text-[var(--text-primary)]">
-                          {item.content}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* 交互式 SVG 知识图谱（暖炭画布 + 陶土橙中心节点/暖灰边）+ 实体三元组钻取 */}
-              <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 lg:col-span-7">
-                  <div className="mb-3 flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                      <BrainCircuit className="h-4.5 w-4.5 text-[var(--accent-primary)]" />
-                      <h3 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                        {t("sx.customize.knowledgeGraphTitle")}
-                      </h3>
-                    </div>
-                    <span className="tabular-nums font-mono text-[11px] text-[var(--text-muted)]">
-                      {graphLayout.nodes.length} nodes · {graphLayout.edges.length} edges
-                    </span>
-                  </div>
-
-                  {graphLayout.nodes.length === 0 ? (
-                    <div className="flex h-72 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-chrome)] text-center">
-                      <ShieldAlert className="mb-2 h-7 w-7 text-[var(--text-muted)]" />
-                      <p className="text-[12.5px] text-[var(--text-secondary)]">
-                        {t("sx.customize.noKnowledgeTriples")}
-                      </p>
-                    </div>
-                  ) : (
-                    <div className="overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-chrome)]">
-                      <svg
-                        viewBox={`0 0 ${graphLayout.width} ${graphLayout.height}`}
-                        className="h-[340px] w-full select-none"
-                      >
-                        <defs>
-                          <radialGradient id="equaxis-node-glow" cx="50%" cy="50%" r="50%">
-                            <stop offset="0%" stopColor="var(--accent-primary)" stopOpacity="0.42" />
-                            <stop offset="100%" stopColor="var(--accent-primary)" stopOpacity="0" />
-                          </radialGradient>
-                        </defs>
-
-                        {/* 关联边：选中焦点关联边使用品牌强调色高亮 */}
-                        {graphLayout.edges.map((edge, idx) => {
-                          const p1 = graphLayout.coords.get(edge.source);
-                          const p2 = graphLayout.coords.get(edge.target);
-                          if (!p1 || !p2) return null;
-                          const highlighted =
-                            activeFocalId === edge.source || activeFocalId === edge.target;
-                          return (
-                            <g key={`${edge.source}-${edge.target}-${idx}`}>
-                              <line
-                                x1={p1.x}
-                                y1={p1.y}
-                                x2={p2.x}
-                                y2={p2.y}
-                                stroke={
-                                  highlighted
-                                    ? "var(--accent-primary)"
-                                    : "var(--border-strong)"
-                                }
-                                strokeWidth={highlighted ? 1.75 : 1}
-                                strokeOpacity={highlighted ? 0.92 : 0.72}
-                              />
-                              {highlighted && (
-                                <text
-                                  x={(p1.x + p2.x) / 2}
-                                  y={(p1.y + p2.y) / 2 - 4}
-                                  textAnchor="middle"
-                                  fill="var(--accent-primary)"
-                                  fontSize="8.5"
-                                  fontFamily="JetBrains Mono, monospace"
-                                >
-                                  {edge.predicate}
-                                </text>
-                              )}
-                            </g>
-                          );
-                        })}
-
-                        {/* 节点：中心/选中节点高亮，其余中性石板色 */}
-                        {graphLayout.nodes.map((node, idx) => {
-                          const pos = graphLayout.coords.get(node.id);
-                          if (!pos) return null;
-                          const isCenterOrSelected =
-                            node.id === activeFocalId || (!activeFocalId && idx === 0);
-                          const r = isCenterOrSelected
-                            ? 15
-                            : Math.min(12, 6.5 + Math.sqrt(Math.max(1, node.degree)) * 1.8);
-
-                          return (
-                            <g
-                              key={node.id}
-                              onClick={() => void inspectEntity(node.id)}
-                              className="cursor-pointer"
-                            >
-                              {isCenterOrSelected && (
-                                <circle
-                                  cx={pos.x}
-                                  cy={pos.y}
-                                  r={r + 12}
-                                  fill="url(#equaxis-node-glow)"
-                                />
-                              )}
-                              <circle
-                                cx={pos.x}
-                                cy={pos.y}
-                                r={r}
-                                fill={isCenterOrSelected ? "var(--accent-primary)" : "var(--bg-elevated)"}
-                                stroke={isCenterOrSelected ? "var(--text-primary)" : "var(--text-muted)"}
-                                strokeWidth={isCenterOrSelected ? 2 : 1.1}
-                              />
-                              <text
-                                x={pos.x}
-                                y={pos.y + r + 12}
-                                textAnchor="middle"
-                                fill={isCenterOrSelected ? "var(--text-primary)" : "var(--text-secondary)"}
-                                fontSize={isCenterOrSelected ? "10" : "9"}
-                                fontWeight={isCenterOrSelected ? "600" : "400"}
-                                fontFamily="JetBrains Mono, monospace"
-                              >
-                                {node.label.slice(0, 18)}
-                              </text>
-                            </g>
-                          );
-                        })}
-                      </svg>
-                    </div>
-                  )}
-                </div>
-
-                {/* 右侧实体三元组钻取面板 */}
-                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 lg:col-span-5">
-                  <div className="mb-3 flex items-center justify-between">
-                    <h3 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-                      {t("sx.customize.entityDetailsTitle")}
-                    </h3>
-                    {selectedEntity && (
-                      <span className="rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[11px] font-semibold text-[var(--accent-primary)]">
-                        {selectedEntity}
-                      </span>
-                    )}
-                  </div>
-
-                  {entityTrail.length > 1 && (
-                    <div className="mb-3 flex flex-wrap items-center gap-1 text-[11px] text-[var(--text-muted)]">
-                      {entityTrail.map((item, i) => (
-                        <React.Fragment key={`${item}-${i}`}>
-                          {i > 0 && <span>/</span>}
-                          <button
-                            type="button"
-                            onClick={() => void inspectEntity(item, false)}
-                            className={`font-mono hover:text-[var(--accent-primary)] ${
-                              item === selectedEntity
-                                ? "font-semibold text-[var(--accent-primary)]"
-                                : ""
-                            }`}
-                          >
-                            {item}
-                          </button>
-                        </React.Fragment>
-                      ))}
-                    </div>
-                  )}
-
-                  {!selectedEntity ? (
-                    <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-12 text-center text-[12.5px] text-[var(--text-muted)]">
-                      {t("sx.customize.selectNodeHint")}
-                    </div>
-                  ) : loadingEntity ? (
-                    <div className="py-10 text-center text-[12.5px] text-[var(--text-muted)]">
-                      {t("sx.customize.loading")}
-                    </div>
-                  ) : entityDetail && entityDetail.ok ? (
-                    <div className="space-y-4">
-                      <div>
-                        <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                          {t("sx.customize.outgoingCount", { count: entityDetail.outgoing.length })}
-                        </div>
-                        {entityDetail.outgoing.length === 0 ? (
-                          <div className="text-[11.5px] text-[var(--text-muted)]">
-                            {t("sx.customize.none")}
-                          </div>
-                        ) : (
-                          <div className="max-h-36 space-y-1 overflow-y-auto font-mono text-[11.5px]">
-                            {entityDetail.outgoing.map((t, i) => (
-                              <div
-                                key={`${t.predicate}-${t.object}-${i}`}
-                                className="flex items-center gap-1.5 rounded-lg bg-[var(--bg-canvas)]/70 px-2.5 py-1.5"
-                              >
-                                <span className="shrink-0 text-[var(--accent-primary)]">
-                                  {t.predicate}
-                                </span>
-                                <span className="text-[var(--text-muted)]">→</span>
-                                <button
-                                  type="button"
-                                  onClick={() => void inspectEntity(t.object)}
-                                  className="truncate text-left text-[var(--text-primary)] underline decoration-dotted hover:text-[var(--accent-primary)]"
-                                >
-                                  {t.object}
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      <div>
-                        <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                          {t("sx.customize.incomingCount", { count: entityDetail.incoming.length })}
-                        </div>
-                        {entityDetail.incoming.length === 0 ? (
-                          <div className="text-[11.5px] text-[var(--text-muted)]">
-                            {t("sx.customize.none")}
-                          </div>
-                        ) : (
-                          <div className="max-h-36 space-y-1 overflow-y-auto font-mono text-[11.5px]">
-                            {entityDetail.incoming.map((t, i) => (
-                              <div
-                                key={`${t.subject}-${t.predicate}-${i}`}
-                                className="flex items-center gap-1.5 rounded-lg bg-[var(--bg-canvas)]/70 px-2.5 py-1.5"
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => void inspectEntity(t.subject)}
-                                  className="truncate text-left text-[var(--text-primary)] underline decoration-dotted hover:text-[var(--accent-primary)]"
-                                >
-                                  {t.subject}
-                                </button>
-                                <span className="text-[var(--text-muted)]">→</span>
-                                <span className="shrink-0 text-[var(--accent-primary)]">
-                                  {t.predicate}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-
-                      {entityDetail.neighbors.length > 0 && (
-                        <div>
-                          <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                            {t("sx.customize.neighborsTitle")}
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {entityDetail.neighbors.map((nb) => (
-                              <button
-                                key={nb.name}
-                                type="button"
-                                onClick={() => void inspectEntity(nb.name)}
-                                className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] transition-colors hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
-                              >
-                                {nb.name} ({nb.degree})
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-4 text-[12px] text-[var(--text-muted)]">
-                      {entityDetail?.error || t("sx.customize.noTriplesFound")}
-                    </div>
-                  )}
-                </div>
-              </div>
             </div>
           )}
         </div>

@@ -12,6 +12,7 @@ import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
 const {
   isLoopbackHostHeader,
   isLoopbackOriginAllowed,
+  shouldDisableBridgePaAutoStart,
   startDesktopBridgeServer,
   validateLoopbackRequestHeaders
 } = await loadMainModule("bridge-server");
@@ -693,4 +694,15 @@ rl.on("line", (line) => {
 
   const missingDocRes = await fetch(`${badHandle.url}/api/mcp-sandbox-doc/00000000-0000-0000-0000-000000000000.html`);
   assert.equal(missingDocRes.status, 404);
+});
+
+test("shouldDisableBridgePaAutoStart supports CLI/env guard and dev supervisor isolates Electron PA node", () => {
+  assert.equal(shouldDisableBridgePaAutoStart([], {}), false);
+  assert.equal(shouldDisableBridgePaAutoStart(["--no-pa-autostart"], {}), true);
+  assert.equal(shouldDisableBridgePaAutoStart([], { EQUAXIS_DISABLE_PA_AUTOSTART: "1" }), true);
+  assert.equal(shouldDisableBridgePaAutoStart([], { EQUAXIS_DISABLE_PA_AUTOSTART: " true " }), true);
+  assert.equal(shouldDisableBridgePaAutoStart([], { EQUAXIS_DISABLE_PA_AUTOSTART: "0" }), false);
+
+  const devScript = fs.readFileSync(path.join(desktopRoot, "scripts", "dev.mjs"), "utf8");
+  assert.match(devScript, /webOnly\s*\?\s*\{\}\s*:\s*\{\s*EQUAXIS_DISABLE_PA_AUTOSTART:\s*"1"\s*\}/);
 });

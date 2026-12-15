@@ -88,7 +88,7 @@ async function loadPr3Bundles() {
               'export { handlePiRpcEvent } from "./src/main/pi-rpc/pi-rpc-event-handler.ts";',
               'export { extractProjectionMessagesWithEntryId, mapSessionMessagesToChat } from "./src/main/agent-bridge/message-mapper.ts";',
               'export { truncateEntriesByTimestamp } from "./src/main/agent-bridge/session-jsonl.ts";',
-              'export { sessionsReadOperation } from "./src/main/agent-bridge/session-helpers.ts";',
+              'export { sessionsListOperation, sessionsReadOperation } from "./src/main/agent-bridge/session-helpers.ts";',
               'export { getPendingApprovalsOperation } from "./src/main/agent-bridge/prompt-runner.ts";',
               'export { ensureRuntimeOperation } from "./src/main/agent-bridge/runtime-coordinator.ts";'
             ].join("\n"),
@@ -1417,4 +1417,75 @@ test("AUDIT-10-04 主进程竞态: runtime-coordinator 在 agent_end 清零运�
   assert.equal(adapterEvs.at(-1)?.type, "status");
   assert.equal(adapterEvs.at(-1)?.isRunning, false);
   await adapter.stop();
+});
+
+test("Long-task watchdog safety: sessionsListOperation preserves live running runtimes and Hub sessions when disk scan misses or fails", async () => {
+  const { main } = await loadPr3Bundles();
+  const { sessionsListOperation } = main;
+
+  const runtimes = new Map([
+    [
+      "s-live-runtime",
+      {
+        sessionId: "s-live-runtime",
+        cwd: repoRoot,
+        sessionFile: path.join(repoRoot, "s-live-runtime.jsonl"),
+        isRunning: true,
+        startedAt: "2026-12-15T06:00:00.000Z",
+        startedAtMs: Date.now() - 60_000,
+        lastActiveAtMs: Date.now()
+      }
+    ],
+    [
+      "s-idle-runtime",
+      {
+        sessionId: "s-idle-runtime",
+        cwd: repoRoot,
+        isRunning: false,
+        startedAt: "2026-12-15T05:00:00.000Z",
+        startedAtMs: Date.now() - 120_000,
+        lastActiveAtMs: Date.now() - 120_000
+      }
+    ]
+  ]);
+
+  const list = await sessionsListOperation(
+    {
+      loadPiModule: async () => ({
+        SessionManager: {
+          list: async () => {
+            throw new Error("simulated disk scan failure");
+          },
+          listAll: async () => {
+            throw new Error("simulated disk scan failure");
+          }
+        }
+      }),
+      nativeClient: {},
+      runtimes,
+      inMemorySessions: new Map(),
+      authorizedSessionPaths: new Set(),
+      getSessionPermissionMode: () => "auto",
+      resolveManagedHubConfig: () => ({ enabled: true, detachOnQuit: true }),
+      hasHubClient: () => true,
+      getOrCreateHubClient: () => ({
+        isRunning: async () => true,
+        listSessions: async () => [
+          {
+            sessionId: "s-hub-detached",
+            cwd: repoRoot,
+            sessionFile: path.join(repoRoot, "s-hub-detached.jsonl"),
+            isRunning: true,
+            startedAt: "2026-12-15T06:05:00.000Z"
+          }
+        ]
+      })
+    },
+    { includeBranch: false, includeHub: true }
+  );
+
+  const byId = new Map(list.map((s) => [s.id, s]));
+  assert.equal(byId.get("s-live-runtime")?.isRunning, true, "live running runtime must never vanish from sessionsList");
+  assert.equal(byId.get("s-hub-detached")?.isRunning, true, "live running Hub session must never vanish from sessionsList");
+  assert.equal(byId.has("s-idle-runtime"), false, "idle unpersisted runtime should not be synthesized");
 });

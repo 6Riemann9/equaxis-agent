@@ -5,8 +5,11 @@ import {
   type PermissionMode
 } from "@shared/protocol";
 import { setSessionAbortingState } from "../../../lib/abort-state";
-import { queueHoldForEvent } from "../../../lib/prompt-queue";
-import { shouldAutoPreviewWrittenHtml } from "../../../lib/chat-file-links";
+import {
+  clearSessionTransientActivity,
+  setSessionTransientActivity
+} from "../../../lib/agent-activity";
+import { clearQueueHold, queueHoldForEvent } from "../../../lib/prompt-queue";
 import { getDesktopClient } from "../../../lib/client";
 import { translate } from "../../../lib/i18n";
 import { resolveNextCyclePermissionMode } from "../../../lib/permission-defaults";
@@ -124,6 +127,121 @@ export function createSessionAgentActions(deps: {
   const inFlightSends = new Set<string>();
   const awaitingBackendStartForSend = new Map<string, number>();
   let nextSendAttemptSeq = 0;
+  let approvalFetchSeq = 0;
+
+  interface TurnNotifyState {
+    hadFatalError: boolean;
+    hadAborted: boolean;
+    inAutoRetry: boolean;
+    retryAttemptErrored: boolean;
+    pendingError: { message: string; timer: ReturnType<typeof setTimeout> | null } | null;
+  }
+  const RENDERER_ERROR_NOTIFY_DEFER_MS = 60;
+  const turnNotificationBySession = new Map<string, TurnNotifyState>();
+
+  const getOrCreateTurnNotifyState = (sessionId: string): TurnNotifyState => {
+    let st = turnNotificationBySession.get(sessionId);
+    if (!st) {
+      st = {
+        hadFatalError: false,
+        hadAborted: false,
+        inAutoRetry: false,
+        retryAttemptErrored: false,
+        pendingError: null
+      };
+      turnNotificationBySession.set(sessionId, st);
+    }
+    return st;
+  };
+
+  const clearPendingErrorNotify = (st: TurnNotifyState): void => {
+    if (st.pendingError?.timer !== null && st.pendingError?.timer !== undefined) {
+      clearTimeout(st.pendingError.timer);
+    }
+    st.pendingError = null;
+  };
+
+  const resetTurnNotifyState = (sessionId: string): void => {
+    const st = turnNotificationBySession.get(sessionId);
+    if (st) {
+      clearPendingErrorNotify(st);
+      turnNotificationBySession.delete(sessionId);
+    }
+  };
+
+  const markTurnNotifyAborted = (sessionId: string): void => {
+    const st = getOrCreateTurnNotifyState(sessionId);
+    clearPendingErrorNotify(st);
+    st.hadAborted = true;
+    st.inAutoRetry = false;
+    st.retryAttemptErrored = false;
+  };
+
+  const deliverBrowserNotification = (
+    eventKey: "agentCompleted" | "approvalRequested" | "agentError",
+    payload: { summary?: string; message?: string }
+  ): void => {
+    const currentSettings = get().settings;
+    const isUnfocused =
+      typeof document !== "undefined" &&
+      (!document.hasFocus() || document.visibilityState === "hidden");
+
+    if (currentSettings.notifications.enabled) {
+      const eventEnabled = currentSettings.notifications.events[eventKey];
+      if (eventEnabled && (!currentSettings.notifications.onlyWhenUnfocused || isUnfocused)) {
+        if (
+          currentSettings.notifications.soundEnabled &&
+          currentSettings.notifications.soundPreset !== "none"
+        ) {
+          playNotificationSound(currentSettings.notifications.soundPreset);
+        }
+        const hasElectronBridge = typeof window !== "undefined" && Boolean(window.equaxis);
+        if (
+          !hasElectronBridge &&
+          currentSettings.notifications.nativeBanner &&
+          typeof window !== "undefined" &&
+          typeof window.Notification === "function" &&
+          window.Notification.permission === "granted"
+        ) {
+          const title =
+            eventKey === "agentCompleted"
+              ? "Equaxis · 任务已完成"
+              : eventKey === "approvalRequested"
+                ? "Equaxis · 等待审批"
+                : "Equaxis · 执行失败";
+          const body =
+            eventKey === "approvalRequested"
+              ? payload.summary || "请确认工具审批请求"
+              : eventKey === "agentError"
+                ? payload.message || "执行出现异常"
+                : "当前会话已完成回复";
+          try {
+            new window.Notification(title, { body });
+          } catch {
+            // catch-ok: 浏览器原生通知构造在非安全上下文或权限被撤回时可能抛错，静默降级
+          }
+        }
+      }
+    }
+
+    if (
+      (eventKey === "agentCompleted" || eventKey === "approvalRequested") &&
+      (currentSettings.notifications.flashTaskbar || currentSettings.code.notifyAttention) &&
+      typeof document !== "undefined" &&
+      !document.hasFocus()
+    ) {
+      void getDesktopClient().systemFlashAttention?.().catch(() => undefined);
+    }
+  };
+
+  const flushPendingErrorNotify = (st: TurnNotifyState): boolean => {
+    if (!st.pendingError) return false;
+    const message = st.pendingError.message;
+    clearPendingErrorNotify(st);
+    st.hadFatalError = true;
+    deliverBrowserNotification("agentError", { message });
+    return true;
+  };
 
   const settleMessagesOnAbort = (messages: readonly ChatMessage[]): ChatMessage[] => {
     let changed = false;
@@ -148,67 +266,124 @@ export function createSessionAgentActions(deps: {
   };
 
   const notifyEventIfNeeded = (event: AgentStreamEvent) => {
-    const currentSettings = get().settings;
-    const isUnfocused =
-      typeof document !== "undefined" &&
-      (!document.hasFocus() || document.visibilityState === "hidden");
-
-    if (
-      currentSettings.notifications.enabled &&
-      (event.type === "agent_end" ||
-        event.type === "approval_requested" ||
-        event.type === "error")
-    ) {
-      const eventKey =
-        event.type === "agent_end"
-          ? "agentCompleted"
-          : event.type === "approval_requested"
-            ? "approvalRequested"
-            : "agentError";
-      const eventEnabled = currentSettings.notifications.events[eventKey];
-      if (eventEnabled && (!currentSettings.notifications.onlyWhenUnfocused || isUnfocused)) {
-        if (
-          currentSettings.notifications.soundEnabled &&
-          currentSettings.notifications.soundPreset !== "none"
-        ) {
-          playNotificationSound(currentSettings.notifications.soundPreset);
-        }
-        const hasElectronBridge = typeof window !== "undefined" && Boolean(window.equaxis);
-        if (
-          !hasElectronBridge &&
-          currentSettings.notifications.nativeBanner &&
-          typeof window !== "undefined" &&
-          typeof window.Notification === "function" &&
-          window.Notification.permission === "granted"
-        ) {
-          const title =
-            event.type === "agent_end"
-              ? "Equaxis · 任务已完成"
-              : event.type === "approval_requested"
-                ? "Equaxis · 等待审批"
-                : "Equaxis · 执行失败";
-          const body =
-            event.type === "approval_requested"
-              ? event.approval?.summary || "请确认工具审批请求"
-              : event.type === "error"
-                ? event.message || "执行出现异常"
-                : "当前会话已完成回复";
-          try {
-            new window.Notification(title, { body });
-          } catch {
-            // catch-ok: 浏览器原生通知构造在非安全上下文或权限被撤回时可能抛错，静默降级
-          }
-        }
-      }
+    const sid = event.sessionId;
+    if (!sid) return;
+    if (event.type === "approval_requested") {
+      deliverBrowserNotification("approvalRequested", { summary: event.approval?.summary });
+      return;
     }
 
-    if (
-      (event.type === "agent_end" || event.type === "approval_requested") &&
-      (currentSettings.notifications.flashTaskbar || currentSettings.code.notifyAttention) &&
-      typeof document !== "undefined" &&
-      !document.hasFocus()
-    ) {
-      void getDesktopClient().systemFlashAttention?.().catch(() => undefined);
+    const st = getOrCreateTurnNotifyState(sid);
+    switch (event.type) {
+      case "status": {
+        if (event.isRunning) {
+          if (!st.inAutoRetry) {
+            clearPendingErrorNotify(st);
+            st.hadFatalError = false;
+            st.hadAborted = false;
+            st.retryAttemptErrored = false;
+          }
+        } else if (st.pendingError && !st.inAutoRetry) {
+          flushPendingErrorNotify(st);
+        }
+        return;
+      }
+      case "message_start": {
+        clearPendingErrorNotify(st);
+        if (!st.inAutoRetry) {
+          st.hadFatalError = false;
+          st.hadAborted = false;
+        }
+        st.retryAttemptErrored = false;
+        return;
+      }
+      case "message_end": {
+        if (event.aborted) {
+          clearPendingErrorNotify(st);
+          st.hadAborted = true;
+        }
+        return;
+      }
+      case "auto_retry_start": {
+        clearPendingErrorNotify(st);
+        st.inAutoRetry = true;
+        st.hadFatalError = false;
+        st.retryAttemptErrored = false;
+        return;
+      }
+      case "auto_retry_end": {
+        st.inAutoRetry = false;
+        if (event.success) {
+          clearPendingErrorNotify(st);
+          st.hadFatalError = false;
+          st.retryAttemptErrored = false;
+          return;
+        }
+        if (st.hadAborted || /^retry cancelled$/i.test(String(event.errorMessage ?? "").trim())) {
+          clearPendingErrorNotify(st);
+          st.hadAborted = true;
+          return;
+        }
+        if (!st.hadFatalError) {
+          if (!flushPendingErrorNotify(st)) {
+            st.hadFatalError = true;
+            deliverBrowserNotification("agentError", {
+              message: event.errorMessage || "执行出现异常"
+            });
+          }
+        }
+        return;
+      }
+      case "error": {
+        if (st.hadAborted) return;
+        if (st.inAutoRetry) {
+          st.retryAttemptErrored = true;
+        }
+        clearPendingErrorNotify(st);
+        const message = event.message || "执行出现异常";
+        const timer = setTimeout(() => {
+          const latest = turnNotificationBySession.get(sid);
+          if (!latest || !latest.pendingError || latest.pendingError.timer !== timer) return;
+          if (latest.hadAborted || latest.inAutoRetry) {
+            latest.pendingError = null;
+            return;
+          }
+          latest.pendingError = null;
+          latest.hadFatalError = true;
+          deliverBrowserNotification("agentError", { message });
+        }, RENDERER_ERROR_NOTIFY_DEFER_MS);
+        (timer as { unref?: () => void }).unref?.();
+        st.pendingError = { message, timer };
+        return;
+      }
+      case "agent_end": {
+        if (event.willRetry) {
+          clearPendingErrorNotify(st);
+          st.inAutoRetry = true;
+          st.hadFatalError = false;
+          st.retryAttemptErrored = false;
+          return;
+        }
+        if (st.hadAborted) {
+          clearPendingErrorNotify(st);
+          return;
+        }
+        if (st.pendingError) {
+          // 本轮发生致命错误：立刻下发单次执行失败通知并屏蔽“已完成”通知
+          flushPendingErrorNotify(st);
+          return;
+        }
+        if (st.hadFatalError) {
+          return;
+        }
+        if (st.inAutoRetry && st.retryAttemptErrored) {
+          st.hadFatalError = true;
+          deliverBrowserNotification("agentError", { message: "执行出现异常" });
+          return;
+        }
+        deliverBrowserNotification("agentCompleted", {});
+        return;
+      }
     }
   };
 
@@ -392,6 +567,7 @@ export function createSessionAgentActions(deps: {
         manuallyAbortedSessions.delete(sessionId);
         inFlightAborts.delete(sessionId);
         setSessionAbortingState(sessionId, false);
+        resetTurnNotifyState(sessionId);
 
         const activeSessionRecord = get().sessions.find((s) => s.id === sessionId);
         const wasRunning = Boolean(
@@ -747,8 +923,11 @@ export function createSessionAgentActions(deps: {
 
       const markStopped = () => {
         abortEpochBySession.set(sessionId, (abortEpochBySession.get(sessionId) ?? 0) + 1);
+        approvalFetchSeq += 1;
         awaitingBackendStartForSend.delete(sessionId);
         manuallyAbortedSessions.add(sessionId);
+        markTurnNotifyAborted(sessionId);
+        clearSessionTransientActivity(sessionId);
         get().setQueueHold(sessionId, "stopped");
         settleUiStopped();
         withLoadedTts(({ desktopTtsPlayer }) => {
@@ -859,6 +1038,9 @@ export function createSessionAgentActions(deps: {
           );
           return;
         }
+        if (event.type === "text_delta" || event.type === "thinking_delta") {
+          clearSessionTransientActivity(event.sessionId, "retrying");
+        }
         streamBuffer.enqueueDeltaEvent(event);
         if (event.type === "text_delta" && event.sessionId === get().activeSessionId) {
           const ttsSetting = get().settings.tts;
@@ -877,11 +1059,15 @@ export function createSessionAgentActions(deps: {
         return;
       }
 
+      const isTerminalAgentEnd = event.type === "agent_end" && !event.willRetry;
+
       // 遇新回合运行信号、错误或结束事件时清除等待首帧起跑标记；仍在途等待新一轮 agentSend 时屏蔽上一轮延迟抵达的 status(false)
       if (
         (event.type === "status" && event.isRunning) ||
         event.type === "message_start" ||
         event.type === "tool_start" ||
+        event.type === "compaction_start" ||
+        event.type === "auto_retry_start" ||
         event.type === "agent_end" ||
         event.type === "error"
       ) {
@@ -900,6 +1086,9 @@ export function createSessionAgentActions(deps: {
         isAbortedWindow &&
         (event.type === "message_start" ||
           event.type === "tool_start" ||
+          event.type === "compaction_start" ||
+          event.type === "auto_retry_start" ||
+          (event.type === "agent_end" && Boolean(event.willRetry)) ||
           (event.type === "status" && event.isRunning) ||
           event.type === "approval_requested")
       ) {
@@ -913,16 +1102,54 @@ export function createSessionAgentActions(deps: {
         isAbortedWindow ||
         (event.type === "status" && !event.isRunning) ||
         event.type === "error" ||
-        event.type === "agent_end"
+        isTerminalAgentEnd
       ) {
         lastEventAtBySession.delete(sessionId);
       } else {
         lastEventAtBySession.set(sessionId, Date.now());
       }
+
+      // 同步活动状态条的后台压缩 / 自动重试瞬态状态
+      if (event.type === "compaction_start") {
+        setSessionTransientActivity(sessionId, {
+          kind: "compacting",
+          reason: event.reason,
+          startedAt: Date.now()
+        });
+      } else if (event.type === "compaction_end") {
+        clearSessionTransientActivity(sessionId, "compacting");
+      } else if (event.type === "auto_retry_start") {
+        setSessionTransientActivity(sessionId, {
+          kind: "retrying",
+          attempt: event.attempt,
+          maxAttempts: event.maxAttempts,
+          delayMs: event.delayMs,
+          errorMessage: event.errorMessage,
+          startedAt: Date.now()
+        });
+        if (get().queueHolds[sessionId] === "failed") {
+          set((state) => ({ queueHolds: clearQueueHold(state.queueHolds, sessionId) }));
+        }
+      } else if (event.type === "auto_retry_end") {
+        clearSessionTransientActivity(sessionId, "retrying");
+        if (event.success && get().queueHolds[sessionId] === "failed") {
+          set((state) => ({ queueHolds: clearQueueHold(state.queueHolds, sessionId) }));
+        }
+      } else if (event.type === "agent_end" && event.willRetry) {
+        if (get().queueHolds[sessionId] === "failed") {
+          set((state) => ({ queueHolds: clearQueueHold(state.queueHolds, sessionId) }));
+        }
+      } else if (event.type === "message_start" || event.type === "tool_start") {
+        clearSessionTransientActivity(sessionId, "retrying");
+      } else if ((event.type === "status" && !event.isRunning) || isTerminalAgentEnd) {
+        clearSessionTransientActivity(sessionId);
+      }
+
       if (event.type === "approval_requested") {
         approvalSessionById.set(event.approval.id, sessionId);
       } else if (event.type === "approval_resolved") {
         approvalSessionById.delete(event.id);
+        approvalFetchSeq += 1;
       } else if (event.type === "todo_updated") {
         if (typeof get().applyTodoGraph === "function") {
           get().applyTodoGraph(sessionId, event.graph);
@@ -971,7 +1198,7 @@ export function createSessionAgentActions(deps: {
 
       if (
         !isAbortedWindow &&
-        (event.type === "agent_end" || (event.type === "status" && !event.isRunning))
+        (isTerminalAgentEnd || (event.type === "status" && !event.isRunning))
       ) {
         if (sessionId === get().activeSessionId) {
           const ttsSetting = get().settings.tts;
@@ -985,7 +1212,7 @@ export function createSessionAgentActions(deps: {
 
       if (
         ((event.type === "status" && !event.isRunning && wasRunningBefore) ||
-          event.type === "agent_end") &&
+          isTerminalAgentEnd) &&
         !manuallyAbortedSessions.has(sessionId) &&
         (get().queuedPromptsBySession[sessionId]?.length ?? 0) > 0
       ) {
@@ -1000,7 +1227,11 @@ export function createSessionAgentActions(deps: {
 
       if (event.type === "approval_requested" || event.type === "approval_resolved") {
         backgroundSync.scheduleBackgroundRefresh(0);
-      } else if (event.type === "status" || event.type === "agent_end" || event.type === "error") {
+      } else if (
+        event.type === "status" ||
+        isTerminalAgentEnd ||
+        event.type === "error"
+      ) {
         backgroundSync.scheduleBackgroundRefresh(120);
       }
 
@@ -1013,18 +1244,29 @@ export function createSessionAgentActions(deps: {
       ) {
         const currentCwd = get().cwd;
         if (currentCwd) {
+          const fetchSeq = ++approvalFetchSeq;
+          const expectedActiveSessionId = get().activeSessionId;
+          const expectedSplitSessionId = get().splitSessionId;
           const client = getDesktopClient();
           void fetchVisibleApprovals(client, get(), {
             primaryCwd: currentCwd,
             approvalSessionMap: approvalSessionById
           })
             .then((approvals) => {
-              if (get().cwd === currentCwd && !inFlightAborts.has(sessionId)) {
-                for (const item of approvals) {
-                  if (item.sessionId) approvalSessionById.set(item.id, item.sessionId);
-                }
-                set({ approvals });
+              const latest = get();
+              if (
+                approvalFetchSeq !== fetchSeq ||
+                latest.cwd !== currentCwd ||
+                latest.activeSessionId !== expectedActiveSessionId ||
+                latest.splitSessionId !== expectedSplitSessionId ||
+                inFlightAborts.has(sessionId)
+              ) {
+                return;
               }
+              for (const item of approvals) {
+                if (item.sessionId) approvalSessionById.set(item.id, item.sessionId);
+              }
+              set({ approvals });
             })
             .catch(() => undefined);
           if (
@@ -1043,7 +1285,7 @@ export function createSessionAgentActions(deps: {
         }
       }
 
-      if (event.type === "tool_end" || event.type === "agent_end") {
+      if (event.type === "tool_end" || isTerminalAgentEnd) {
         if (event.type === "tool_end" && event.status === "done") {
           const stateAfter = get();
           const sessionMsgs = stateAfter.messagesBySession[sessionId] ?? [];
@@ -1056,23 +1298,37 @@ export function createSessionAgentActions(deps: {
             ) {
               void get().refreshFileTree(stateAfter.cwd);
             }
-            const autoPreviewRelPath = shouldAutoPreviewWrittenHtml({
-              toolName: finishedTool.name,
-              argsSummary: finishedTool.argsSummary,
-              status: event.status,
-              cwd: stateAfter.cwd,
-              isActiveSession: sessionId === stateAfter.activeSessionId,
-              topMode: stateAfter.topMode,
-              sidebarView: stateAfter.sidebarView,
-              previewState: stateAfter.previewState
-            });
-            if (autoPreviewRelPath) {
-              void get().openPreviewTarget(autoPreviewRelPath).catch(() => undefined);
+            if (
+              /^(?:write|write_file|create_file|edit)$/i.test(finishedTool.name.trim()) &&
+              sessionId === stateAfter.activeSessionId &&
+              stateAfter.topMode === "code" &&
+              stateAfter.sidebarView === "sessions"
+            ) {
+              const autoPreviewParams = {
+                toolName: finishedTool.name,
+                argsSummary: finishedTool.argsSummary,
+                status: event.status,
+                cwd: stateAfter.cwd,
+                isActiveSession: true,
+                topMode: stateAfter.topMode,
+                sidebarView: stateAfter.sidebarView,
+                previewState: stateAfter.previewState
+              };
+              void import("../../../lib/chat-file-links")
+                .then(({ shouldAutoPreviewWrittenHtml }) => {
+                  const autoPreviewRelPath = shouldAutoPreviewWrittenHtml(autoPreviewParams);
+                  if (autoPreviewRelPath) {
+                    void get().openPreviewTarget(autoPreviewRelPath).catch(() => undefined);
+                  }
+                })
+                .catch(() => {
+                  // catch-ok: 按需加载自动预览路径判定失败时跳过自动打开预览
+                });
             }
           }
         }
 
-        if (event.type === "agent_end") {
+        if (isTerminalAgentEnd) {
           pendingAgentEndRefresh = true;
         }
         if (refreshGitDebounce !== null) {

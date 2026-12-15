@@ -325,7 +325,73 @@ test("PiRpcAdapter 工具完成后新子回合 (turn_start) 0-token 假死按 tt
   assert.equal(abortCalls, 1);
   assert.equal(promptCalls.length, 1, "子回合假死绝不可再次调用 prompt 注入伪造用户消息");
   assert.equal(elapsed < 450, true, `PiRpcAdapter 应在 ttftTimeoutMs 内中止 (elapsed=${elapsed}ms)`);
-  assert.ok(events.some((e) => e.type === "error" && /stream_stalled: 0-token TTFT timeout after tool calls/.test(e.message)));
+  const errIdx = events.findIndex((e) => e.type === "error" && /stream_stalled: 0-token TTFT timeout after tool calls/.test(e.message));
+  const stopIdx = events.findIndex((e) => e.type === "status" && e.isRunning === false);
+  assert.ok(errIdx >= 0 && stopIdx > errIdx, "PiRpcAdapter 子回合 TTFT 超时 error 必须严格先于 status:isRunning=false 到达");
+  assert.equal(events.filter((e) => e.type === "status" && e.isRunning === false).length, 1);
   assert.equal(events.at(-1)?.type, "status");
   assert.equal(events.at(-1)?.isRunning, false);
+});
+
+test("PiRpcAdapter 在 compaction_start 与 auto_retry_start 期间暂停 TTFT 看门狗并在结束后恢复", async (t) => {
+  let emitFn = null;
+  let abortCalls = 0;
+  const proc = { pid: 9993, exitCode: null, signalCode: null, stdin: { writable: true, destroyed: false, write() {} } };
+
+  const adapter = new PiRpcAdapter({
+    repoRoot,
+    ttftTimeoutMs: 55,
+    streamIdleTimeoutMs: 500,
+    loadPiModule: async () => ({
+      RpcClient: class {
+        process = proc;
+        onEvent(cb) {
+          emitFn = cb;
+          return () => { emitFn = null; };
+        }
+        getStderr() { return ""; }
+        async start() {}
+        async stop() {}
+        async getState() { return {}; }
+        async prompt() {
+          queueMicrotask(() => {
+            emitFn?.({ type: "agent_start" });
+            emitFn?.({ type: "turn_start" });
+            emitFn?.({ type: "tool_execution_start", toolCallId: "tc-c1", toolName: "bash", args: { command: "echo 1" } });
+            emitFn?.({ type: "tool_execution_end", toolCallId: "tc-c1", isError: false, result: { content: [{ type: "text", text: "1" }] } });
+            emitFn?.({ type: "turn_end" });
+            emitFn?.({ type: "turn_start" });
+            emitFn?.({ type: "compaction_start", reason: "threshold" });
+          });
+          return "started";
+        }
+        async abort() {
+          abortCalls += 1;
+          emitFn?.({ type: "agent_end" });
+          emitFn?.({ type: "agent_settled" });
+        }
+      }
+    })
+  });
+
+  const events = [];
+  adapter.onEvent((e) => events.push(e));
+  t.after(() => adapter.stop());
+  await adapter.start({ sessionId: "compaction-hold-adapter", cwd: process.cwd() });
+  await adapter.prompt({ message: "long task" });
+
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(abortCalls, 0, "compaction_start 期间不应触发 TTFT 超时中止");
+
+  emitFn?.({ type: "compaction_end", reason: "threshold", aborted: false, willRetry: false });
+  emitFn?.({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 200 });
+  await new Promise((r) => setTimeout(r, 140));
+  assert.equal(abortCalls, 0, "auto_retry_start 期间不应触发 TTFT 超时中止");
+
+  emitFn?.({ type: "auto_retry_end", success: true, attempt: 1 });
+  const deadline = Date.now() + 1500;
+  while (Date.now() < deadline && !events.some((e) => e.type === "error" && /stream_stalled/.test(e.message))) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(abortCalls, 1, "auto_retry_end 后若仍 0-token 静默应恢复触发中止");
 });

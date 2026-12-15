@@ -36,6 +36,9 @@ const CoworkModeView = React.lazy(() =>
 const CustomizeView = React.lazy(() =>
   import("./components/CustomizeView").then((m) => ({ default: m.CustomizeView }))
 );
+const ObservabilityView = React.lazy(() =>
+  import("./components/ObservabilityView").then((m) => ({ default: m.ObservabilityView }))
+);
 const ScheduledTasksView = React.lazy(() =>
   import("./components/ScheduledTasksView").then((m) => ({ default: m.ScheduledTasksView }))
 );
@@ -58,7 +61,7 @@ const WorkspaceTrustModal = React.lazy(() =>
   loadAppOverlays().then((m) => ({ default: m.WorkspaceTrustModal }))
 );
 
-const ROUTE_ORDER = ["chat", "code", "cowork", "scheduled", "customize"] as const;
+const ROUTE_ORDER = ["chat", "code", "cowork", "scheduled", "observability", "customize"] as const;
 type RouteKey = (typeof ROUTE_ORDER)[number];
 
 export const App: React.FC = () => {
@@ -102,9 +105,11 @@ export const App: React.FC = () => {
       ? "cowork"
       : sidebarView === "scheduled"
         ? "scheduled"
-        : sidebarView === "customize"
-          ? "customize"
-          : topMode;
+        : sidebarView === "observability"
+          ? "observability"
+          : sidebarView === "customize"
+            ? "customize"
+            : topMode;
   const prevRouteRef = useRef<RouteKey>(routeKey);
   const enterDirRef = useRef<number>(8);
   if (prevRouteRef.current !== routeKey) {
@@ -465,6 +470,9 @@ export const App: React.FC = () => {
     }
     if (sidebarView === "scheduled") {
       return <ScheduledTasksView />;
+    }
+    if (sidebarView === "observability") {
+      return <ObservabilityView />;
     }
     if (sidebarView === "customize") {
       return <CustomizeView />;

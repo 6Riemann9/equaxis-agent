@@ -63,6 +63,7 @@ class WebSocketEventBus {
   private closedManually = false;
   private hasConnectedOnce = false;
   private lastEventCursor = 0;
+  private reconnectedSinceCursor: number | null = null;
   private deliveredCursors = new Set<number>();
   private deliveredCursorOrder: number[] = [];
   private deltaRecoveryPromise: Promise<void> | null = null;
@@ -88,6 +89,14 @@ class WebSocketEventBus {
     }
   }
 
+  private resetCursorTracking(nextCursor = 0): void {
+    this.deliveredCursors.clear();
+    this.deliveredCursorOrder.length = 0;
+    this.pendingGapBuffer.length = 0;
+    this.lastEventCursor = Math.max(0, Math.floor(nextCursor));
+    this.reconnectedSinceCursor = null;
+  }
+
   private markCursorDelivered(cursor: number): boolean {
     if (this.deliveredCursors.has(cursor)) return false;
     this.deliveredCursors.add(cursor);
@@ -108,6 +117,8 @@ class WebSocketEventBus {
     if (this.deltaRecoveryPromise || this.closedManually) return;
     let promise: Promise<void> | null = null;
     promise = (async () => {
+      let recoveryFailed = false;
+      let cursorRewound = false;
       try {
         let nextSince = sinceCursor;
         let pages = 0;
@@ -118,6 +129,23 @@ class WebSocketEventBus {
             `/api/events/delta?since=${encodeURIComponent(String(nextSince))}`
           );
           if (this.closedManually) return;
+
+          if (
+            typeof delta?.latestCursor === "number" &&
+            Number.isFinite(delta.latestCursor) &&
+            delta.latestCursor < nextSince
+          ) {
+            // Bridge 重启导致游标回卷：重置本地去重与游标基准，并通知上层全量同步快照
+            cursorRewound = true;
+            this.resetCursorTracking(0);
+            this.dispatchWsReconnected({
+              latestCursor: delta.latestCursor,
+              oldestCursor: delta.oldestCursor,
+              cursorGap: true,
+              cursorRewound: true
+            });
+            break;
+          }
 
           const hasGap = Boolean(delta?.gap || delta?.cursorGap);
           if (hasGap) {
@@ -150,12 +178,14 @@ class WebSocketEventBus {
           nextSince = highestPageCursor;
         }
       } catch {
-        // catch-ok: 增量事件补拉失败时不阻断后续实时 WebSocket 事件继续消费
+        // catch-ok: 增量事件补拉失败时不阻断后续实时 WebSocket 事件继续消费，但在收尾阶段兜底触发快照重同步
+        recoveryFailed = true;
       } finally {
         if (!this.closedManually) {
           const buffered = this.pendingGapBuffer.splice(0, this.pendingGapBuffer.length);
           buffered.sort((a, b) => (a.cursor ?? 0) - (b.cursor ?? 0));
           let nextJumpSince: number | null = null;
+          let triggeredFallbackSync = false;
           for (let i = 0; i < buffered.length; i += 1) {
             const item = buffered[i];
             const c = item?.cursor;
@@ -164,6 +194,21 @@ class WebSocketEventBus {
                 continue;
               }
               if (this.lastEventCursor > 0 && c > this.lastEventCursor + 1) {
+                if (recoveryFailed || this.lastEventCursor <= sinceCursor) {
+                  // 增量补拉失败或服务端未补齐缺口时，不再把缓冲事件死锁在队列中：先通知快照兜底并顺序放行最新实时事件
+                  if (!triggeredFallbackSync && !cursorRewound) {
+                    triggeredFallbackSync = true;
+                    this.dispatchWsReconnected({
+                      latestCursor: c,
+                      oldestCursor: sinceCursor,
+                      cursorGap: true,
+                      ...(recoveryFailed ? { recoveryFailed: true } : {})
+                    });
+                  }
+                  this.markCursorDelivered(c);
+                  this.emitAgentEvent(item);
+                  continue;
+                }
                 nextJumpSince = this.lastEventCursor;
                 this.pendingGapBuffer.push(...buffered.slice(i));
                 break;
@@ -173,6 +218,14 @@ class WebSocketEventBus {
             } else {
               this.emitAgentEvent(item);
             }
+          }
+          if (recoveryFailed && !triggeredFallbackSync && !cursorRewound) {
+            this.dispatchWsReconnected({
+              latestCursor: this.lastEventCursor,
+              oldestCursor: sinceCursor,
+              cursorGap: true,
+              recoveryFailed: true
+            });
           }
           if (this.deltaRecoveryPromise === promise) {
             this.deltaRecoveryPromise = null;
@@ -216,6 +269,7 @@ class WebSocketEventBus {
         this.hasConnectedOnce = true;
         this.backoffMs = 400;
         if (isReconnect && this.lastEventCursor > 0) {
+          this.reconnectedSinceCursor = this.lastEventCursor;
           try {
             socket.send(
               JSON.stringify({
@@ -246,6 +300,24 @@ class WebSocketEventBus {
               const hasValidPositiveIntCursor =
                 typeof rawCursor === "number" && Number.isInteger(rawCursor) && rawCursor > 0;
               if (hasValidPositiveIntCursor) {
+                // Bridge 重启后游标从 1 重新递增：重连后若收到严格小于重连前游标的新事件，立即复位游标并触发全量同步
+                if (
+                  this.reconnectedSinceCursor !== null &&
+                  rawCursor < this.reconnectedSinceCursor
+                ) {
+                  this.resetCursorTracking(0);
+                  this.dispatchWsReconnected({
+                    latestCursor: rawCursor,
+                    oldestCursor: rawCursor,
+                    cursorGap: true,
+                    cursorRewound: true
+                  });
+                } else if (
+                  this.reconnectedSinceCursor !== null &&
+                  rawCursor > this.reconnectedSinceCursor
+                ) {
+                  this.reconnectedSinceCursor = null;
+                }
                 if (this.deliveredCursors.has(rawCursor)) {
                   break;
                 }
@@ -283,14 +355,25 @@ class WebSocketEventBus {
             }
             case "agent.cursor_gap": {
               const latest = parsed.payload?.latestCursor;
-              if (
+              const isRewound =
+                typeof latest === "number" &&
+                Number.isFinite(latest) &&
+                latest < this.lastEventCursor;
+              if (isRewound) {
+                this.resetCursorTracking(latest);
+              } else if (
                 typeof latest === "number" &&
                 Number.isFinite(latest) &&
                 latest > this.lastEventCursor
               ) {
                 this.lastEventCursor = latest;
+                this.reconnectedSinceCursor = null;
+              } else {
+                this.reconnectedSinceCursor = null;
               }
-              this.dispatchWsReconnected(parsed.payload);
+              this.dispatchWsReconnected(
+                isRewound ? { ...parsed.payload, cursorRewound: true } : parsed.payload
+              );
               break;
             }
             case "preview.event":
@@ -392,6 +475,7 @@ class WebSocketEventBus {
     this.pendingGapBuffer.length = 0;
     this.deliveredCursors.clear();
     this.deliveredCursorOrder.length = 0;
+    this.reconnectedSinceCursor = null;
     this.deltaRecoveryPromise = null;
   }
 }
@@ -603,6 +687,15 @@ export function createHttpBridgeClient(): EquaxisDesktopApi {
 let cachedClient: EquaxisDesktopApi | null = null;
 let cachedBus: WebSocketEventBus | null = null;
 
+/** 在纯浏览器远控模式下注入自定义 client 传输层实现（不影响 Electron `window.equaxis`） */
+export function setDesktopClient(client: EquaxisDesktopApi | null): void {
+  if (cachedBus) {
+    cachedBus.dispose();
+    cachedBus = null;
+  }
+  cachedClient = client;
+}
+
 export function getDesktopClient(): EquaxisDesktopApi {
   if (typeof window !== "undefined" && window.equaxis) {
     return window.equaxis;
@@ -641,4 +734,60 @@ export function decodeBase64ToUint8Array(base64: string): Uint8Array {
 
 export function decodeBase64ToUtf8(base64: string): string {
   return new TextDecoder().decode(decodeBase64ToUint8Array(base64));
+}
+
+const windowPrimaryByApi = new WeakMap<object, boolean>();
+
+function hasWindowScopeLaunchParams(search?: string): boolean {
+  if (!search) return false;
+  try {
+    const params = new URLSearchParams(search);
+    return Boolean(params.get("session")?.trim() || params.get("project")?.trim());
+  } catch {
+    // catch-ok: 查询串解析异常时按无显式作用域参数处理
+    return false;
+  }
+}
+
+/**
+ * 同步更新或清除 Electron 窗口作用域，避免深链/子窗口切会话、建会话、分屏或切工作区后
+ * 因仍绑定旧 sessionId / projectRoot 而永久收不到新会话的流式事件。
+ */
+export function syncDesktopWindowScope(
+  api: Pick<EquaxisDesktopApi, "windowSetScope"> & { isElectron?: boolean },
+  nextScope: { sessionId?: string | null; projectRoot?: string | null; clearSession?: boolean }
+): void {
+  const setScope = api?.windowSetScope;
+  if (!api || typeof setScope !== "function" || api.isElectron === false) {
+    return;
+  }
+  const search = typeof window !== "undefined" ? window.location?.search : "";
+  const hasScopedLaunch = hasWindowScopeLaunchParams(search);
+  const knownIsPrimary = windowPrimaryByApi.get(api as object);
+  const targetSessionId = nextScope.clearSession ? "" : (nextScope.sessionId ?? "").trim();
+  const targetProjectRoot = (nextScope.projectRoot ?? "").trim();
+
+  const desiredPayload =
+    knownIsPrimary === true || (!hasScopedLaunch && knownIsPrimary !== false)
+      ? { sessionId: "", projectRoot: "" }
+      : { sessionId: targetSessionId, projectRoot: targetProjectRoot };
+
+  void Promise.resolve(setScope(desiredPayload))
+    .then((summary) => {
+      if (!summary || typeof summary.isPrimary !== "boolean") return;
+      windowPrimaryByApi.set(api as object, summary.isPrimary);
+      if (summary.isPrimary && (desiredPayload.sessionId || desiredPayload.projectRoot)) {
+        void Promise.resolve(setScope({ sessionId: "", projectRoot: "" })).catch(() => undefined);
+      } else if (
+        !summary.isPrimary &&
+        !desiredPayload.sessionId &&
+        !desiredPayload.projectRoot &&
+        (targetSessionId || targetProjectRoot)
+      ) {
+        void Promise.resolve(
+          setScope({ sessionId: targetSessionId, projectRoot: targetProjectRoot })
+        ).catch(() => undefined);
+      }
+    })
+    .catch(() => undefined);
 }

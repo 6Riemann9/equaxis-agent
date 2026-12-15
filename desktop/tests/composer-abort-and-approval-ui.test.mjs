@@ -1250,6 +1250,7 @@ test("AssistantTurnWorkFold 回归：尾随 memory/记账工具与长正文+短�
   assert.equal(turnItems[1].kind, "assistant_turn");
   const group = turnItems[1].group;
 
+  // Codex 式分步：中间带工具步骤保留各自正文按时间穿插在 processSteps 中，完成后自动折叠，外层仅保留最终回答
   assert.deepEqual(group.finalMessageIds, ["step-answer-memory", "step-closing"]);
   assert.ok(group.finalMessage?.text.includes("SUBSTANTIVE_ANSWER_HEAD"));
   assert.ok(group.finalMessage?.text.includes("条目一：核心词源解释"));
@@ -1259,7 +1260,9 @@ test("AssistantTurnWorkFold 回归：尾随 memory/记账工具与长正文+短�
 
   assert.equal(group.processSteps.length, 3);
   assert.equal(group.processSteps[0].id, "step-search-1");
+  assert.equal(group.processSteps[0].text, "TRANSIENT_TRANSITION_1: 先查证一下再接。");
   assert.equal(group.processSteps[1].id, "step-search-2");
+  assert.equal(group.processSteps[1].text, "TRANSIENT_TRANSITION_2: 再精确搜一下。");
   assert.equal(group.processSteps[2].id, "step-answer-memory__process");
   assert.equal(group.processSteps[2].text, "", "已提升的正文不得在过程面板内重复保留");
   assert.equal(group.processSteps[2].thinking, "整理结论并记录偏好");
@@ -1314,6 +1317,30 @@ test("AssistantTurnWorkFold 回归：尾随 memory/记账工具与长正文+短�
       }
     }
     assert.ok(chatHtml.includes("chat-find-highlight"), "搜索命中被提升的中间主体回答应在外层高亮");
+
+    // 运行中时按 Codex 穿插顺序展开：每步文字紧跟自己的工具卡片（不是堆在一起）
+    const activeItems = groupMessagesIntoTurnItems([u1, s1, s2], { isSessionRunning: true });
+    const activeGroup = activeItems[1].group;
+    const activeHtml = renderToStaticMarkup(
+      React.createElement(MessageRow, {
+        message: activeGroup.lastMessage,
+        turnGroup: activeGroup,
+        verbosity: "normal",
+        widthClass: "max-w-3xl",
+        defaultView: "normal",
+        userAvatar: "",
+        onExecuteAuto: noop,
+        onExecuteStep: noop,
+        onExecuteSwarm: noop,
+        onRefinePlan: noop
+      })
+    );
+    assert.ok(activeHtml.includes('data-testid="assistant-work-fold-body"'), "运行中应展开穿插过程");
+    const idxT1 = activeHtml.indexOf("TRANSIENT_TRANSITION_1");
+    const idxTool1 = activeHtml.indexOf("query 1");
+    const idxT2 = activeHtml.indexOf("TRANSIENT_TRANSITION_2");
+    const idxTool2 = activeHtml.indexOf("query 2");
+    assert.ok(idxT1 > 0 && idxTool1 > idxT1 && idxT2 > idxTool1 && idxTool2 > idxT2, "运行中每步文字与工具必须严格按时间穿插排列");
   } finally {
     useDesktopStore.setState({ locale: prevLocale });
   }

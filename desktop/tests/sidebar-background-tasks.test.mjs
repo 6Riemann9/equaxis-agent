@@ -91,3 +91,49 @@ test("侧栏首屏审批优先，列表可访问全部任务和审批，阻止�
   assert.match(markup, /Equaxis/);
   assert.match(markup, /Review changes/);
 });
+
+test("已结束空闲的 detached 会话不滞留在侧栏后台任务，无活跃任务时整块自动隐藏，运行中 detached 仍正常展示", async (t) => {
+  const { SidebarBackgroundTasksPanel } = await loadSource(t, "renderer/components/sidebar/SidebarBackgroundTasksPanel.tsx");
+  const idleDetached = {
+    ...session,
+    sessionId: "idle-detached",
+    name: "已跑完的历史任务",
+    isRunning: false,
+    detached: true,
+    managedByHub: true,
+    pendingApprovals: [],
+    pendingApprovalCount: 0
+  };
+  const runningDetached = {
+    ...session,
+    sessionId: "running-detached",
+    name: "后台仍在运行的任务",
+    isRunning: true,
+    detached: true,
+    managedByHub: true,
+    pendingApprovals: [],
+    pendingApprovalCount: 0
+  };
+
+  // 1) 仅有已结束空闲的 detached 会话时，即使开启 Hub 托管也自动隐藏整块面板
+  const hiddenMarkup = renderToStaticMarkup(React.createElement(SidebarBackgroundTasksPanel, {
+    locale: "zh", sessions: [], cwd: session.cwd, hubDaemonManaged: true,
+    backgroundTasks: { sessions: [idleDetached], pendingApprovals: [], updatedAt, totalRunning: 0, managedByHub: true }
+  }));
+  assert.equal(hiddenMarkup, "");
+
+  // 2) 同时存在运行中与已空闲 detached 会话时，仅展示运行中的托管任务，不展示已结束的历史会话
+  const activeMarkup = renderToStaticMarkup(React.createElement(SidebarBackgroundTasksPanel, {
+    locale: "zh", sessions: [], cwd: session.cwd, hubDaemonManaged: true,
+    backgroundTasks: {
+      sessions: [idleDetached, runningDetached],
+      pendingApprovals: [],
+      updatedAt,
+      totalRunning: 1,
+      managedByHub: true
+    }
+  }));
+  assert.match(activeMarkup, /sidebar-bg-session-running-detached/);
+  assert.match(activeMarkup, /托管中/);
+  assert.doesNotMatch(activeMarkup, /sidebar-bg-session-idle-detached/);
+});

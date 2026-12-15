@@ -760,8 +760,9 @@ export interface HubDaemonBackendOptions {
 const STREAM_EVENT_TYPE_MAP: Record<AgentStreamEvent["type"], true> = {
   status: true, message_start: true, text_delta: true, thinking_delta: true,
   tool_start: true, tool_update: true, tool_end: true, message_end: true,
-  error: true, agent_end: true, thinking_level_changed: true, system_notice: true,
-  approval_requested: true, approval_resolved: true, verification: true,
+  error: true, agent_end: true, compaction_start: true, compaction_end: true,
+  auto_retry_start: true, auto_retry_end: true, thinking_level_changed: true,
+  system_notice: true, approval_requested: true, approval_resolved: true, verification: true,
   todo_updated: true, swarm_updated: true, swarm_board_message: true, notification_dispatch: true
 };
 const STREAM_EVENT_TYPES = new Set<string>(Object.keys(STREAM_EVENT_TYPE_MAP));
@@ -1054,12 +1055,15 @@ export class HubDaemonBackend implements AgentBackend {
         limit: 200
       });
 
-      const cursorRewound = page.latestCursor < this.lastCursor;
-      if (page.gap || cursorRewound) {
-        if (cursorRewound) this.lastCursor = 0;
+      const prevCursor = this.lastCursor;
+      const cursorRewound = page.latestCursor < prevCursor;
+      if (cursorRewound || page.gap) {
+        if (cursorRewound) {
+          this.lastCursor = 0;
+        }
         this.onGapDetected?.({
           sessionId: this.sessionId,
-          sinceCursor: this.lastCursor,
+          sinceCursor: prevCursor,
           oldestCursor: page.oldestCursor,
           latestCursor: page.latestCursor
         });
@@ -1069,8 +1073,17 @@ export class HubDaemonBackend implements AgentBackend {
           sessionId: this.sessionId,
           type: "system_notice",
           level: "warn",
-          message: `Event cursor gap detected (since=${this.lastCursor}, oldest=${page.oldestCursor}); synchronized session snapshot.`
+          message: cursorRewound
+            ? `Event cursor rewound (since=${prevCursor}, latest=${page.latestCursor}); reset cursor to 0 and synchronized session snapshot.`
+            : `Event cursor gap detected (since=${prevCursor}, oldest=${page.oldestCursor}); synchronized session snapshot.`
         });
+        // cursorRewound 直接返回防底部覆写归零游标；page.gap 已应用权威快照，跳至 latestCursor 避免旧事件倒灌
+        if (!cursorRewound && page.latestCursor > this.lastCursor) {
+          this.lastCursor = page.latestCursor;
+        }
+        this.lastPollEventCount = 0;
+        hasMore = cursorRewound ? page.latestCursor > 0 : false;
+        return;
       }
 
       for (const rawEv of page.events) {
@@ -1276,7 +1289,12 @@ export class HubDaemonBackend implements AgentBackend {
   async abort(): Promise<void> {
     if (!this.sessionId) return;
     this.wakePoll();
-    await this.client.abortSession(this.sessionId);
+    try {
+      await this.client.abortSession(this.sessionId);
+    } catch (err) {
+      this.markDeadIfSessionGone(err);
+      throw err;
+    }
     await this.pollOnce().catch(() => {});
   }
 
@@ -1312,6 +1330,7 @@ export class HubDaemonBackend implements AgentBackend {
       return updated;
     } catch (err) {
       if (!this.isLegacyRouteMissing(err)) {
+        this.markDeadIfSessionGone(err);
         throw err;
       }
       const ensured = await this.client.ensureSession({
@@ -1352,6 +1371,7 @@ export class HubDaemonBackend implements AgentBackend {
       return this.thinkingLevel;
     } catch (err) {
       if (!this.isLegacyRouteMissing(err)) {
+        this.markDeadIfSessionGone(err);
         throw err;
       }
       const ensured = await this.client.ensureSession({
@@ -1383,7 +1403,12 @@ export class HubDaemonBackend implements AgentBackend {
     if (!this.sessionId || !this.isAlive()) {
       throw new HubDaemonClientError("Hub daemon backend is not active", "ENOTALIVE");
     }
-    return await this.client.compactSession(this.sessionId, customInstructions);
+    try {
+      return await this.client.compactSession(this.sessionId, customInstructions);
+    } catch (err) {
+      this.markDeadIfSessionGone(err);
+      throw err;
+    }
   }
 
   async getState(): Promise<AgentBackendState> {
@@ -1404,10 +1429,11 @@ export class HubDaemonBackend implements AgentBackend {
   async resolveApprovalRemote(
     approvalId: string,
     decision: ApprovalDecision,
-    responseValue?: string
+    responseValue?: string,
+    opts?: { hadLocal?: boolean }
   ): Promise<boolean> {
     if (!this.sessionId) return false;
-    const hadLocal = this.pendingApprovals.has(approvalId);
+    const hadLocal = opts?.hadLocal ?? this.pendingApprovals.has(approvalId);
     try {
       await this.client.resolveApproval({
         approvalId,
@@ -1432,26 +1458,18 @@ export class HubDaemonBackend implements AgentBackend {
     }
   }
 
-  resolveApprovalDialog(
-    approvalId: string,
-    decision: ApprovalDecision,
-    responseValue?: string
-  ): boolean {
-    const known = this.pendingApprovals.has(approvalId);
-    if (!known) return false;
-    this.pendingApprovals.delete(approvalId);
+  resolveApprovalDialog(approvalId: string, decision: ApprovalDecision, responseValue?: string): boolean {
+    if (!this.pendingApprovals.has(approvalId)) return false;
     this.wakePoll();
-    void this.resolveApprovalRemote(approvalId, decision, responseValue).catch(() => {});
+    void this.resolveApprovalRemote(approvalId, decision, responseValue, { hadLocal: true }).catch((err) => {
+      console.warn("[hub-daemon-client] resolveApprovalDialog remote sync failed:", err instanceof Error ? err.message : String(err));
+      void this.syncSnapshotFallback().catch(() => {});
+    });
     return true;
   }
 
-  getPendingApprovals(): ApprovalItem[] {
-    return [...this.pendingApprovals.values()];
-  }
-
-  listSessionApprovalRules(): SessionApprovalRuleItem[] {
-    return [...this.sessionApprovalRules.values()];
-  }
+  getPendingApprovals(): ApprovalItem[] { return [...this.pendingApprovals.values()]; }
+  listSessionApprovalRules(): SessionApprovalRuleItem[] { return [...this.sessionApprovalRules.values()]; }
 
   async revokeSessionApprovalRule(idOrSignature?: string): Promise<number> {
     if (!this.sessionId) return 0;

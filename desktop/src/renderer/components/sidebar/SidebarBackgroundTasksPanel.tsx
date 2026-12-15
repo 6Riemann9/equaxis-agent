@@ -47,7 +47,7 @@ export const SidebarBackgroundTasksPanel: React.FC<SidebarBackgroundTasksPanelPr
 
   const active = useMemo(
     () => (backgroundTasks?.sessions ?? [])
-      .filter((s) => s.isRunning || s.pendingApprovalCount > 0 || s.detached)
+      .filter((s) => s.isRunning || s.pendingApprovalCount > 0)
       .sort((a, b) => Number(b.isRunning) - Number(a.isRunning)),
     [backgroundTasks]
   );
@@ -95,7 +95,7 @@ export const SidebarBackgroundTasksPanel: React.FC<SidebarBackgroundTasksPanelPr
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  if (!hasItems && !hubDaemonManaged && !stale && !notice) return null;
+  if (!hasItems && !stale && !notice) return null;
 
   const locate = ({ sessionId, cwd: targetCwd }: SessionTarget) =>
     runAction(async () => {

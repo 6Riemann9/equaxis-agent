@@ -7,11 +7,34 @@ import { parseQueueSnapshots, queueSnapshot, restoreQueue } from "../lib/queue-r
 type Store = Pick<StoreApi<DesktopStoreState>, "getState" | "subscribe" | "setState">;
 type Client = Pick<DesktopRpcApi, "sessionPendingQueuesGet" | "sessionPendingQueuesSave">;
 export type RecoveryStatus = "saving" | "saved" | "skipped" | "saveFailed";
-const flushers = new WeakMap<Store["getState"], Map<string, Promise<boolean>>>();
+
+type RecoveryController = {
+  writes: Map<string, Promise<boolean>>;
+  isReady: () => boolean;
+  getLoadPromise: () => Promise<void> | null;
+  hasPersistedRevision: (id: string) => boolean;
+};
+
+const controllers = new WeakMap<Store["getState"], RecoveryController>();
 
 // Called synchronously after removing the message, before sending it to the agent.
 export function queueWriteBarrier(get: Store["getState"], id: string) {
-  return get().queueRecoveryEnabled ? flushers.get(get)?.get(id) ?? Promise.resolve(false) : null;
+  const state = get();
+  if (!state.queueRecoveryEnabled || state.queueRecoveryFailed) return null;
+  const controller = controllers.get(get);
+  if (!controller) return null;
+  const activeWrite = controller.writes.get(id);
+  if (activeWrite) return activeWrite;
+  if (!controller.isReady()) {
+    const loading = controller.getLoadPromise();
+    if (!loading) return null;
+    return loading.then(() => {
+      const after = get();
+      if (!after.queueRecoveryEnabled || after.queueRecoveryFailed) return true;
+      return controller.writes.get(id) ?? true;
+    });
+  }
+  return controller.hasPersistedRevision(id) ? Promise.resolve(false) : null;
 }
 
 export function installWindowQueueRecovery(store: Store, client: () => Client) {
@@ -22,6 +45,7 @@ export function installWindowQueueRecovery(store: Store, client: () => Client) {
   let enabled: boolean | undefined;
   let ready = false;
   let restoring = false;
+  let loadPromise: Promise<void> | null = null;
 
   function status(id: string, value?: RecoveryStatus) {
     const before = store.getState().queueRecoveryStatus;
@@ -38,10 +62,27 @@ export function installWindowQueueRecovery(store: Store, client: () => Client) {
     if (items?.length && !owner) return;
     const snapshot = owner && items?.length ? queueSnapshot(owner, items) : null;
     const write = (writes.get(id) ?? Promise.resolve(true)).then(async () => {
-      if (epoch !== generation || !ready || pending.has(id)) return false;
+      if (epoch !== generation) return !store.getState().queueRecoveryEnabled;
+      if (!ready) return Boolean(store.getState().queueRecoveryFailed);
+      const pendingRow = pending.get(id);
+      if (pendingRow) {
+        if (pendingRow.expiresAt <= Date.now()) {
+          pending.delete(id);
+        } else if (
+          owner &&
+          (!pendingRow.revision || owner.path === pendingRow.snapshot.path) &&
+          owner.cwd === pendingRow.snapshot.cwd
+        ) {
+          pending.delete(id);
+          if (pendingRow.revision && !revisions.has(id)) revisions.set(id, pendingRow.revision);
+        } else {
+          // 磁盘待恢复项属于其他路径/工作区且尚未匹配：不覆写异路径磁盘条目，跳过落盘避免锁死当前会话发送屏障
+          return true;
+        }
+      }
       const expectedRevision = revisions.get(id) ?? null;
       const result = await client().sessionPendingQueuesSave({ id, expectedRevision, snapshot });
-      if (epoch !== generation) return false;
+      if (epoch !== generation) return !store.getState().queueRecoveryEnabled;
       if (result.revision) revisions.set(id, result.revision);
       else revisions.delete(id);
       return true;
@@ -69,11 +110,25 @@ export function installWindowQueueRecovery(store: Store, client: () => Client) {
         pending.delete(session.id);
         continue;
       }
+      // 若当前会话已有活跃内存队列且归属一致，立即清理 pending 并接管磁盘 revision，防止后续 save() 被 pending.has(id) 永久死锁。
+      if (queues[session.id]?.length) {
+        if ((!row.revision || session.path === row.snapshot.path) && session.cwd === row.snapshot.cwd) {
+          pending.delete(session.id);
+          if (row.revision && !revisions.has(session.id)) revisions.set(session.id, row.revision);
+        }
+        continue;
+      }
       // A disk entry cannot follow a session into a different JSONL file.
       // Only the legacy single-window snapshot may have a provisional timestamp.
       if (row.revision && session.path !== row.snapshot.path) continue;
       const items = restoreQueue(session, row.snapshot);
-      if (!items || queues[session.id]?.length) continue;
+      if (!items) {
+        if (session.cwd === row.snapshot.cwd && session.path === row.snapshot.path) {
+          pending.delete(session.id);
+          if (row.revision && !revisions.has(session.id)) revisions.set(session.id, row.revision);
+        }
+        continue;
+      }
       pending.delete(session.id);
       if (row.revision) revisions.set(session.id, row.revision);
       else imported.push(session);
@@ -131,7 +186,13 @@ export function installWindowQueueRecovery(store: Store, client: () => Client) {
         // catch-ok: Legacy sessionStorage may be blocked. The main process is authoritative.
       }
       store.setState({ queueRecoveryFailed: false, queueRecoveryStatus: {} });
-      if (enabled) void load(generation, legacy);
+      loadPromise = null;
+      if (enabled) {
+        const currentLoad = load(generation, legacy).finally(() => {
+          if (loadPromise === currentLoad) loadPromise = null;
+        });
+        loadPromise = currentLoad;
+      }
       return;
     }
     if (!enabled || !ready) return;
@@ -147,12 +208,18 @@ export function installWindowQueueRecovery(store: Store, client: () => Client) {
     if (sessionsChanged && pending.size) restoreAvailable();
   }
 
-  flushers.set(store.getState, writes);
+  controllers.set(store.getState, {
+    writes,
+    isReady: () => ready,
+    getLoadPromise: () => loadPromise,
+    hasPersistedRevision: id => revisions.has(id)
+  });
   const unsubscribe = store.subscribe(sync);
   sync(store.getState(), store.getState());
   return () => {
     generation++;
-    flushers.delete(store.getState);
+    loadPromise = null;
+    controllers.delete(store.getState);
     unsubscribe();
   };
 }

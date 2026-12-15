@@ -168,7 +168,12 @@ test("DesktopScheduleRunner ticks deterministically, prevents concurrent re-entr
   const failTask = afterTick.find((item) => item.id === "task-wt-fail");
   assert.equal(okTask?.lastStatus, "ok");
   assert.equal(okTask?.lastRunAt, t0.toISOString());
-  assert.equal(okTask?.nextRunAt, "2026-12-03T10:10:00.000Z");
+  const okNextMs = Date.parse(okTask?.nextRunAt ?? "");
+  assert.ok(
+    okNextMs >= Date.parse("2026-12-03T10:10:00.000Z") &&
+      okNextMs < Date.parse("2026-12-03T10:10:05.000Z"),
+    `expected nextRunAt based on finished time within [10:10:00, 10:10:05), got ${okTask?.nextRunAt}`
+  );
   assert.equal(okTask?.lastError, undefined);
 
   // isolatedWorktree 失败必须显式写入 error 状态与错误详情
@@ -206,4 +211,298 @@ test("Desktop honors the cross-process lease and stops agent schedules at their 
   assert.equal(task.pauseReason,"budget_exhausted");
   assert.equal(task.totalCostUsd,1);
   assert.deepEqual(await runner.tick(new Date(Date.now()+120000)),[]);
+});
+
+test("Wave 4: runScheduledTurn uses dontAsk, ignores willRetry agent_end, waits for status(false), and stops session runtime", async (t) => {
+  const outDir = path.join(desktopRoot, "node_modules", ".cache", `equaxis-rt-fac-test-${process.pid}`);
+  fs.mkdirSync(outDir, { recursive: true });
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+  const outFile = path.join(outDir, "runtime-factories.mjs");
+  await build({
+    entryPoints: [path.join(desktopRoot, "src", "main", "desktop-runtime", "runtime-factories.ts")],
+    outfile: outFile,
+    bundle: true,
+    splitting: false,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    alias: getProtocolEsbuildAlias(repoRoot),
+    external: ["electron", "ws", "@earendil-works/*", "fsevents"],
+    logLevel: "silent"
+  });
+  const { runScheduledTurn } = await import(pathToFileURL(outFile).href);
+
+  const listeners = new Set();
+  const createdModes = [];
+  const sentModes = [];
+  const stoppedIds = [];
+  let abortCalls = 0;
+
+  const stubBridge = {
+    async sessionsCreate(p) {
+      createdModes.push(p.permissionMode);
+      return { session: { id: "sched-sess-retry", path: path.join(outDir, "missing.jsonl"), cwd: p.cwd } };
+    },
+    onAgentEvent(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    async agentSend(p) {
+      sentModes.push(p.permissionMode);
+      setTimeout(() => {
+        for (const fn of listeners) fn({ sessionId: p.sessionId, type: "status", isRunning: true });
+        // 1) 瞬态 429 错误 + willRetry: true 的中间 agent_end，绝不能提前失败或 abort
+        for (const fn of listeners) fn({ sessionId: p.sessionId, type: "error", message: "HTTP 429 rate limit exceeded" });
+        for (const fn of listeners) fn({ sessionId: p.sessionId, type: "agent_end", willRetry: true });
+        for (const fn of listeners) fn({ sessionId: p.sessionId, type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 10 });
+        setTimeout(() => {
+          for (const fn of listeners) fn({ sessionId: p.sessionId, type: "auto_retry_end", success: true, attempt: 1 });
+          for (const fn of listeners) fn({ sessionId: p.sessionId, type: "message_start", messageId: "m2" });
+          for (const fn of listeners) {
+            fn({
+              sessionId: p.sessionId,
+              type: "message_end",
+              messageId: "m2",
+              usage: { inputTokens: 120, outputTokens: 45, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 165, costUsd: 0.012 }
+            });
+          }
+          // 2) 中间 agent_end 后仍有扩展后续轮次（sawRunning=true 时应等到 status(false) 才结算）
+          for (const fn of listeners) fn({ sessionId: p.sessionId, type: "agent_end", willRetry: false });
+          setTimeout(() => {
+            for (const fn of listeners) {
+              fn({
+                sessionId: p.sessionId,
+                type: "message_end",
+                messageId: "m3",
+                usage: { inputTokens: 30, outputTokens: 15, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 45, costUsd: 0.003 }
+              });
+            }
+            for (const fn of listeners) fn({ sessionId: p.sessionId, type: "status", isRunning: false });
+          }, 15);
+        }, 15);
+      }, 5);
+      return { accepted: true };
+    },
+    async agentAbort() {
+      abortCalls += 1;
+    },
+    async stopSessionRuntime(sid) {
+      stoppedIds.push(sid);
+    }
+  };
+
+  const res = await runScheduledTurn(stubBridge, {
+    task: {
+      id: "t-headless",
+      name: "Headless retry task",
+      schedule: "every 5m",
+      prompt: "Check health",
+      cwd: outDir,
+      isolatedWorktree: false,
+      enabled: true,
+      source: "desktop"
+    },
+    runCwd: outDir,
+    now: new Date()
+  });
+
+  assert.deepEqual(createdModes, ["dontAsk"]);
+  assert.deepEqual(sentModes, ["dontAsk"]);
+  assert.equal(abortCalls, 0, "transient willRetry error must not abort session");
+  assert.deepEqual(stoppedIds, ["sched-sess-retry"], "finally must stop temporary session runtime");
+  assert.equal(res.inputTokens, 150, "must wait through status(false) to collect follow-up turn tokens");
+  assert.equal(res.outputTokens, 60);
+  assert.ok(Math.abs(res.costUsd - 0.015) < 1e-6);
+});
+
+test("Wave 4: persistent worktree reuse, ephemeral worktree cleanup, stale lease recovery, transient guard resilience, and finished-time nextRunAt", async (t) => {
+  const { DesktopScheduleRunner, cleanup } = await loadScheduleRunner();
+  t.after(cleanup);
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sched-wave4-"));
+  const workspaceDir = path.join(tempDir, "ws");
+  const persistentWtDir = path.join(tempDir, "wt-persistent");
+  const ephemeralWtDir = path.join(tempDir, "wt-ephemeral");
+  const schedulesFile = path.join(tempDir, "desktop-schedules.json");
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.mkdirSync(persistentWtDir, { recursive: true });
+  fs.mkdirSync(ephemeralWtDir, { recursive: true });
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const services = new EquaxisServices({ repoRoot });
+  fs.writeFileSync(
+    schedulesFile,
+    JSON.stringify({
+      version: 1,
+      tasks: [
+        {
+          id: "wt-persist",
+          name: "Persistent WT Task",
+          schedule: "every 10m",
+          prompt: "Continue work",
+          cwd: workspaceDir,
+          isolatedWorktree: true,
+          persistentWorktree: true,
+          worktreeBranchStrategy: "persistent",
+          enabled: true,
+          source: "desktop"
+        },
+        {
+          id: "wt-ephem",
+          name: "Ephemeral WT Task",
+          schedule: "every 10m",
+          prompt: "One-off check",
+          cwd: workspaceDir,
+          isolatedWorktree: true,
+          enabled: true,
+          source: "desktop"
+        }
+      ],
+      overrides: {}
+    }),
+    "utf8"
+  );
+
+  // 1) 写入带有当前存活 PID 但时间戳已超时的旧 schedule-runner.lock，验证 staleTtlMs 自动回收防永久死锁
+  const lockFile = path.join(tempDir, "schedule-runner.lock");
+  fs.writeFileSync(
+    lockFile,
+    JSON.stringify({ pid: process.pid, nonce: "stale-pid-reuse", at: Date.now() - 10_000 }),
+    "utf8"
+  );
+
+  let fakeNowMs = Date.parse("2026-12-15T10:00:00.000Z");
+  const createdWorktrees = [];
+  const removedWorktrees = [];
+  const existingWorktrees = [];
+  const executedCwds = [];
+
+  const runner = new DesktopScheduleRunner({
+    services,
+    schedulesFile,
+    historyFile: path.join(tempDir, "runs.json"),
+    leaseStaleTtlMs: 1_000,
+    nowMs: () => fakeNowMs,
+    getWorkspaces: () => [workspaceDir],
+    listWorktrees: async () => [...existingWorktrees],
+    createWorktree: async ({ branch }) => {
+      createdWorktrees.push(branch);
+      const wtPath = branch.includes("persistent") ? persistentWtDir : ephemeralWtDir;
+      if (branch.includes("persistent")) {
+        existingWorktrees.push({ path: wtPath, branch });
+      }
+      return { ok: true, path: wtPath, branch };
+    },
+    removeWorktree: async ({ worktreePath }) => {
+      removedWorktrees.push(worktreePath);
+      return { ok: true };
+    },
+    captureWorktreePatch: async ({ task }) => ({
+      changedFilesCount: 1,
+      diffStat: `${task.id}.txt | 1 +`,
+      patchPreview: `+ok ${task.id}`
+    }),
+    executor: async ({ task, runCwd }) => {
+      executedCwds.push({ id: task.id, runCwd });
+      // 模拟长任务耗时 11 分钟（超过 every 10m 周期）
+      if (task.id === "wt-ephem") {
+        fakeNowMs += 11 * 60_000;
+      }
+      return { costUsd: 0.01 };
+    }
+  });
+
+  // 2) 首轮 tick：成功回收过期锁并执行两个任务；ephemeral 结束后应被清理，persistent 不清理
+  const run1 = await runner.tick(new Date("2026-12-15T10:00:00.000Z"));
+  assert.equal(run1.length, 2, "stale lease must be recovered so tick runs");
+  assert.equal(createdWorktrees.length, 2);
+  assert.deepEqual(removedWorktrees, [ephemeralWtDir], "only ephemeral worktree must be removed after run");
+
+  // 3) 长任务刚结束 5 秒后（10:11:05）再次 tick：由于按结束时间（10:11）排定 nextRunAt=10:21，绝不背靠背连发
+  const runImmediate = await runner.tick(new Date("2026-12-15T10:11:05.000Z"));
+  assert.equal(
+    runImmediate.some((t) => t.id === "wt-ephem"),
+    false,
+    "long task must not fire back-to-back immediately after completion"
+  );
+  // 到达结束时间 + 10m 之后（10:21:05）触发第 2 轮：持久任务直接复用已有 persistent worktree（不再调 createWorktree），临时任务新建并再次清理
+  const run2 = await runner.tick(new Date("2026-12-15T10:21:05.000Z"));
+  assert.equal(run2.some((t) => t.id === "wt-persist"), true);
+  assert.equal(
+    createdWorktrees.filter((b) => b.includes("persistent")).length,
+    1,
+    "persistent worktree second run must reuse existing worktree without re-creating"
+  );
+  assert.equal(
+    executedCwds.filter((x) => x.id === "wt-persist").every((x) => x.runCwd === persistentWtDir),
+    true
+  );
+  assert.equal(removedWorktrees.length, 2, "ephemeral worktree must be cleaned up after every run");
+  assert.equal(removedWorktrees.every((p) => p === ephemeralWtDir), true);
+
+  // 4) scheduleGuard 瞬态异常时绝不将任务 enabled 设为 false；并且 scheduleGuard 与 createGoalStore 共用同一 goal-state.json.lock
+  const { createGoalStore, goalStatePath } = await import("../../src/goal-state.mjs");
+  const { scheduleGuard } = await import("../../src/scheduled-tasks-store.mjs");
+  const { acquireFileLease } = await import("../../packages/protocol/file-lease.mjs");
+
+  const goalDir = path.join(tempDir, "goal-proj");
+  fs.mkdirSync(goalDir, { recursive: true });
+  const goalStore = createGoalStore({ projectRoot: goalDir });
+  const goal = goalStore.activateGoal({ objective: "Ship reliable schedules", quota: { tokenBudget: 1000, windowHours: 24 } });
+  const goalFile = goalStatePath(goalDir);
+  const goalLockFile = `${goalFile}.lock`;
+
+  // 持锁短暂占用 goal-state.json.lock 120ms 后释放，验证 scheduleGuard 串行等待同一把锁完成扣费且不丢失并发写入
+  const holdRelease = acquireFileLease(goalLockFile, { staleTtlMs: 30_000 });
+  assert.ok(holdRelease);
+  const startedWait = Date.now();
+  setTimeout(() => holdRelease(), 120);
+  const guardRes = await scheduleGuard(
+    { id: "g-task", name: "Goal Task", cwd: goalDir, goalId: goal.id },
+    { tokens: 250, home: tempDir, localOnly: true }
+  );
+  assert.ok(Date.now() - startedWait >= 90, "scheduleGuard must synchronize on goal-state.json.lock");
+  assert.equal(guardRes.pauseReason, undefined);
+  assert.equal(goalStore.load().goals[goal.id].quota.spentTokens, 250);
+
+  // 锁被长期占用触发 scheduleGuard 瞬态锁超时异常：DesktopScheduleRunner 不得永久禁用任务（enabled 保持 true）
+  const stuckRelease = acquireFileLease(goalLockFile, { staleTtlMs: 60_000 });
+  assert.ok(stuckRelease);
+  try {
+    const guardSchedFile = path.join(tempDir, "guard-transient-schedules.json");
+    fs.writeFileSync(
+      guardSchedFile,
+      JSON.stringify({
+        version: 1,
+        tasks: [
+          {
+            id: "guard-transient",
+            name: "Transient Guard Task",
+            schedule: "every 5m",
+            prompt: "Run under goal",
+            cwd: goalDir,
+            goalId: goal.id,
+            isolatedWorktree: false,
+            enabled: true,
+            source: "desktop"
+          }
+        ],
+        overrides: {}
+      }),
+      "utf8"
+    );
+    const transientRunner = new DesktopScheduleRunner({
+      services,
+      schedulesFile: guardSchedFile,
+      historyFile: path.join(tempDir, "guard-runs.json"),
+      getWorkspaces: () => [goalDir],
+      executor: async () => ({ costUsd: 0.01 })
+    });
+    const resList = await transientRunner.tick(new Date("2026-12-15T11:00:00.000Z"));
+    assert.equal(resList.length, 1);
+    assert.equal(resList[0].enabled, true, "transient guard failure must NOT permanently disable task");
+    assert.equal(resList[0].pauseReason, "gate_open");
+  } finally {
+    stuckRelease();
+  }
 });

@@ -4,7 +4,29 @@
 import type { ChatMessage } from "@shared/protocol";
 import { createTranslator } from "./i18n";
 
-export type AgentActivityPhase = "waiting" | "thinking" | "tool" | "writing" | "stopping";
+export type AgentActivityPhase =
+  | "waiting"
+  | "thinking"
+  | "tool"
+  | "writing"
+  | "stopping"
+  | "compacting"
+  | "retrying";
+
+export type SessionTransientActivity =
+  | {
+      kind: "compacting";
+      reason?: string;
+      startedAt: number;
+    }
+  | {
+      kind: "retrying";
+      attempt: number;
+      maxAttempts?: number;
+      delayMs?: number;
+      errorMessage?: string;
+      startedAt: number;
+    };
 
 export interface AgentActivitySnapshot {
   phase: AgentActivityPhase;
@@ -12,6 +34,62 @@ export interface AgentActivitySnapshot {
   detail?: string;
   toolName?: string;
   startedAt: number;
+}
+
+const transientActivityBySession = new Map<string, SessionTransientActivity>();
+const transientActivityListeners = new Set<() => void>();
+let transientActivityVersion = 0;
+
+function emitTransientActivityChange(): void {
+  transientActivityVersion += 1;
+  for (const listener of transientActivityListeners) {
+    listener();
+  }
+}
+
+export function setSessionTransientActivity(
+  sessionId: string,
+  activity: SessionTransientActivity | null
+): void {
+  if (!sessionId) return;
+  if (!activity) {
+    if (transientActivityBySession.delete(sessionId)) {
+      emitTransientActivityChange();
+    }
+    return;
+  }
+  transientActivityBySession.set(sessionId, activity);
+  emitTransientActivityChange();
+}
+
+export function clearSessionTransientActivity(
+  sessionId: string,
+  expectedKind?: SessionTransientActivity["kind"]
+): void {
+  if (!sessionId) return;
+  const existing = transientActivityBySession.get(sessionId);
+  if (!existing) return;
+  if (expectedKind && existing.kind !== expectedKind) return;
+  transientActivityBySession.delete(sessionId);
+  emitTransientActivityChange();
+}
+
+export function getSessionTransientActivity(
+  sessionId: string | null | undefined
+): SessionTransientActivity | null {
+  if (!sessionId) return null;
+  return transientActivityBySession.get(sessionId) ?? null;
+}
+
+export function subscribeTransientActivity(listener: () => void): () => void {
+  transientActivityListeners.add(listener);
+  return () => {
+    transientActivityListeners.delete(listener);
+  };
+}
+
+export function getTransientActivityVersion(): number {
+  return transientActivityVersion;
 }
 
 /**
@@ -45,9 +123,10 @@ export function deriveAgentActivity(options: {
   isStopping?: boolean;
   messages: readonly ChatMessage[];
   locale: "zh" | "en";
+  transientActivity?: SessionTransientActivity | null;
 }): AgentActivitySnapshot | null {
-  const { isRunning, isStopping = false, messages, locale } = options;
-  if (!isRunning && !isStopping) return null;
+  const { isRunning, isStopping = false, messages, locale, transientActivity = null } = options;
+  if (!isRunning && !isStopping && !transientActivity) return null;
 
   const t = createTranslator(locale);
   let lastUserIdx = -1;
@@ -77,6 +156,48 @@ export function deriveAgentActivity(options: {
       phase: "stopping",
       label: t("activity.stopping"),
       startedAt: fallbackStart
+    };
+  }
+
+  if (transientActivity?.kind === "compacting") {
+    return {
+      phase: "compacting",
+      label:
+        transientActivity.reason === "overflow"
+          ? t("activity.compactingOverflow")
+          : t("activity.compacting"),
+      startedAt: transientActivity.startedAt || fallbackStart
+    };
+  }
+
+  if (transientActivity?.kind === "retrying") {
+    const attempt = Math.max(1, Math.floor(transientActivity.attempt || 1));
+    const max =
+      typeof transientActivity.maxAttempts === "number" &&
+      Number.isFinite(transientActivity.maxAttempts) &&
+      transientActivity.maxAttempts >= attempt
+        ? Math.floor(transientActivity.maxAttempts)
+        : undefined;
+    const label = max
+      ? t("activity.retryingWithMax", { attempt, max })
+      : t("activity.retrying", { attempt });
+    const detailParts: string[] = [];
+    if (
+      typeof transientActivity.delayMs === "number" &&
+      Number.isFinite(transientActivity.delayMs) &&
+      transientActivity.delayMs > 0
+    ) {
+      detailParts.push(formatElapsedCompact(transientActivity.delayMs));
+    }
+    if (transientActivity.errorMessage?.trim()) {
+      const compactErr = transientActivity.errorMessage.trim().replace(/\s+/g, " ");
+      detailParts.push(compactErr.length > 80 ? `${compactErr.slice(0, 77)}…` : compactErr);
+    }
+    return {
+      phase: "retrying",
+      label,
+      ...(detailParts.length > 0 ? { detail: detailParts.join(" · ") } : {}),
+      startedAt: transientActivity.startedAt || fallbackStart
     };
   }
 

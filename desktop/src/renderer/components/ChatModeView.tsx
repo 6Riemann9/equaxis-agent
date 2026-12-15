@@ -23,6 +23,10 @@ import {
   type AssistantTurnGroup
 } from "../lib/chat-turn-groups";
 import { normalizeLocale, translate, type Locale, useT } from "../lib/i18n";
+import {
+  sanitizeAssistantMessageText,
+  sanitizeAssistantTurnTexts
+} from "../lib/sanitize-leaked-tool-xml";
 import { sanitizeUserFacingError } from "../lib/sanitize-notice";
 import { hasVisibleBlockingOverlay } from "../lib/useFocusTrap";
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
@@ -44,8 +48,10 @@ import { ComposerBox, MessageAttachmentsList } from "./ComposerBox";
 import { getCleanUserMessageText, UserMessageContent } from "./chat/UserMessageContent";
 import { ChatSplitWorkspace } from "./workspace/ChatSplitWorkspace";
 import { EquaxisMark } from "./EquaxisMark";
-import { SideChatPane } from "./SideChatPane";
 import { TodoProgressDock } from "./TodoProgressDock";
+const SideChatPane = React.lazy(() =>
+  import("./SideChatPane").then((m) => ({ default: m.SideChatPane }))
+);
 import { UserAvatar } from "./UserAvatar";
 import { AskUserSummaryCard } from "./chat/AskUserSummaryCard";
 import { AssistantTurnWorkFold } from "./chat/AssistantTurnWorkFold";
@@ -213,8 +219,7 @@ export const ChatMessageItem: React.FC<{
     const headerMsg = turnGroup.lastMessage;
     const displayModelLabel =
       headerMsg.modelLabel || turnGroup.messages.find((m) => Boolean(m.modelLabel))?.modelLabel;
-    const copyText =
-      turnGroup.finalMessage?.text ?? (!turnGroup.hasProcess ? headerMsg.text : "");
+    const { finalDisplayText, copyText } = sanitizeAssistantTurnTexts(turnGroup);
     const askUserItems = extractCompletedAskUserItems(turnGroup.messages);
     const turnAborted = !turnGroup.isActive && Boolean(headerMsg.aborted);
 
@@ -275,9 +280,9 @@ export const ChatMessageItem: React.FC<{
 
             <AskUserSummaryCard items={askUserItems} locale={locale} />
 
-            {turnGroup.finalMessage?.text ? (
+            {finalDisplayText ? (
               <ChatMarkdownContent
-                text={turnGroup.finalMessage.text}
+                text={finalDisplayText}
                 highlightQuery={highlightQuery}
                 isActiveFindMatch={
                   isActiveFindMatch &&
@@ -323,6 +328,7 @@ export const ChatMessageItem: React.FC<{
   }
 
   const askUserItems = extractCompletedAskUserItems([message]);
+  const displayText = sanitizeAssistantMessageText(message);
 
   return (
     <div
@@ -366,7 +372,7 @@ export const ChatMessageItem: React.FC<{
                 </span>
               )}
             </div>
-            <CopyMessageButton text={message.text} locale={locale} />
+            <CopyMessageButton text={displayText} locale={locale} />
           </div>
 
           {message.thinking && (
@@ -383,10 +389,10 @@ export const ChatMessageItem: React.FC<{
             />
           )}
 
-          {message.text ? (
+          {displayText ? (
             <div className={message.tools && message.tools.length > 0 ? "mb-2.5" : undefined}>
               <ChatMarkdownContent
-                text={message.text}
+                text={displayText}
                 highlightQuery={highlightQuery}
                 isActiveFindMatch={isActiveFindMatch && activeFindSection === "text"}
               />
@@ -425,11 +431,11 @@ export const ChatMessageItem: React.FC<{
             />
           )}
 
-          {!message.streaming && (onFork || onTogglePin || message.text.trim().length > 0) && (
+          {!message.streaming && (onFork || onTogglePin || displayText.trim().length > 0) && (
             <AssistantMessageActionBar
               usage={message.usage}
               timestamp={message.timestamp}
-              copyText={message.text}
+              copyText={displayText}
               locale={locale}
               pinned={isPinned}
               disabledActions={isSessionRunning}
@@ -437,7 +443,7 @@ export const ChatMessageItem: React.FC<{
               onTogglePin={onTogglePin ? () => onTogglePin(message.id) : undefined}
             />
           )}
-          <span className="hidden" aria-hidden="true" data-message-copy-value={message.text} />
+          <span className="hidden" aria-hidden="true" data-message-copy-value={displayText} />
         </div>
       </div>
     </div>
@@ -958,7 +964,9 @@ export const ChatModeView: React.FC = () => {
         </button>
       </div>
       <div className="min-h-0 flex-1">
-        <SideChatPane />
+        <React.Suspense fallback={null}>
+          <SideChatPane />
+        </React.Suspense>
       </div>
     </aside>
   ) : null;

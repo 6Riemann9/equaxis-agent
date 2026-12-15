@@ -71,14 +71,18 @@ export function computeTodoProgressStats(graph: SessionTaskGraph, locale: Locale
   const inProgressItem = graph.items.find((item) => item.status === "in_progress");
   const nextPendingItem = graph.items.find((item) => item.status === "pending");
   const blockedItem = graph.items.find((item) => item.status === "blocked");
+  const hasUnfinished = graph.items.some(
+    (item) => item.status !== "completed" && item.status !== "cancelled"
+  );
 
-  const activeLabel =
-    graph.focus?.trim() ||
-    inProgressItem?.title ||
-    nextPendingItem?.title ||
-    blockedItem?.title ||
-    graph.objective?.trim() ||
-    translate(locale, "vm.todo.allCompleted");
+  const activeLabel = !hasUnfinished
+    ? translate(locale, "vm.todo.allCompleted")
+    : graph.focus?.trim() ||
+      inProgressItem?.title ||
+      nextPendingItem?.title ||
+      blockedItem?.title ||
+      graph.objective?.trim() ||
+      translate(locale, "vm.todo.allCompleted");
 
   return {
     completed,
@@ -92,7 +96,7 @@ export function computeTodoProgressStats(graph: SessionTaskGraph, locale: Locale
 
 /**
  * 停靠于 Chat 输入框正上方的实时任务进度条（Todos / Task Graph Dock）：
- * 无任务图或条目为空时完全不渲染（零占位）；折叠态约 34px 高，点击可展开完整 Checklist。
+ * 无任务图、条目为空或全部任务完成后自动隐藏（零占位）；折叠态约 34px 高，点击可展开完整 Checklist。
  */
 export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
   sessionId,
@@ -128,6 +132,10 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
   }, [graph]);
 
   if (!graph || !Array.isArray(graph.items) || graph.items.length === 0) return null;
+  const hasUnfinished = graph.items.some(
+    (item) => item.status !== "completed" && item.status !== "cancelled"
+  );
+  if (!hasUnfinished) return null;
 
   const stats = computeTodoProgressStats(graph, locale);
   const allCompleted = stats.total > 0 && stats.completed === stats.total;

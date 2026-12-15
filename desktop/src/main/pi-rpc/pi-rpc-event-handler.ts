@@ -141,6 +141,81 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
     return;
   }
 
+  if (type === "compaction_start" || type === "auto_compaction_start") {
+    const reason =
+      typeof raw.reason === "string" && raw.reason.trim()
+        ? raw.reason.trim()
+        : type === "auto_compaction_start"
+          ? "threshold"
+          : undefined;
+    ctx.emit({
+      sessionId,
+      type: "compaction_start",
+      ...(reason ? { reason } : {})
+    });
+    return;
+  }
+
+  if (type === "compaction_end" || type === "auto_compaction_end") {
+    const reason =
+      typeof raw.reason === "string" && raw.reason.trim()
+        ? raw.reason.trim()
+        : type === "auto_compaction_end"
+          ? "threshold"
+          : undefined;
+    const errorMessage =
+      typeof raw.errorMessage === "string" && raw.errorMessage.trim()
+        ? raw.errorMessage.trim()
+        : undefined;
+    ctx.emit({
+      sessionId,
+      type: "compaction_end",
+      ...(reason ? { reason } : {}),
+      ...(typeof raw.aborted === "boolean" ? { aborted: raw.aborted } : {}),
+      ...(typeof raw.willRetry === "boolean" ? { willRetry: raw.willRetry } : {}),
+      ...(errorMessage ? { errorMessage } : {})
+    });
+    return;
+  }
+
+  if (type === "auto_retry_start") {
+    const attempt = Math.max(1, Number(raw.attempt) || 1);
+    const maxAttempts = Math.max(attempt, Number(raw.maxAttempts) || attempt);
+    const delayMs = Math.max(0, Number(raw.delayMs) || 0);
+    const errorMessage =
+      typeof raw.errorMessage === "string" && raw.errorMessage.trim()
+        ? raw.errorMessage.trim()
+        : undefined;
+    ctx.emit({
+      sessionId,
+      type: "auto_retry_start",
+      attempt,
+      maxAttempts,
+      delayMs,
+      ...(errorMessage ? { errorMessage } : {})
+    });
+    return;
+  }
+
+  if (type === "auto_retry_end") {
+    const attempt = Math.max(0, Number(raw.attempt) || 0);
+    const success = Boolean(raw.success);
+    const rawErr =
+      typeof raw.errorMessage === "string" && raw.errorMessage.trim()
+        ? raw.errorMessage.trim()
+        : typeof raw.finalError === "string" && raw.finalError.trim()
+          ? raw.finalError.trim()
+          : undefined;
+    ctx.emit({
+      sessionId,
+      type: "auto_retry_end",
+      success,
+      attempt,
+      ...(rawErr ? { errorMessage: rawErr, finalError: rawErr } : {})
+    });
+    return;
+  }
+
   if (type === "turn_start") {
     streamState.turnInProgress = true;
     return;
@@ -362,10 +437,13 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
   }
 
   if (type === "agent_end") {
-    streamState.agentEndCounter = (streamState.agentEndCounter ?? 0) + 1;
+    const willRetry = Boolean(raw.willRetry);
+    if (!willRetry) {
+      streamState.agentEndCounter = (streamState.agentEndCounter ?? 0) + 1;
+    }
     streamState.turnInProgress = false;
     if (!streamState.interruptingForSteer) {
-      ctx.emit({ sessionId, type: "agent_end" });
+      ctx.emit({ sessionId, type: "agent_end", willRetry });
     }
     return;
   }

@@ -48,6 +48,7 @@ export async function loadMainModule(name) {
         "native-client.ts",
         "preview-manager.ts",
         "equaxis-services.ts",
+        "observability-service.ts",
         "desktop-extras.ts",
         "desktop-settings.ts",
         "notifications-service.ts",

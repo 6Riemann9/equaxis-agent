@@ -407,6 +407,15 @@ export async function startDesktopBridgeServer(
   return { server, wss, port: actualPort, url, authToken, runtime, close };
 }
 
+/** 允许 dev 托管模式在 Electron 主进程接管 PA 节点时禁用辅助 Bridge 的自动连网，避免同 nodeId 互相踢线 */
+export function shouldDisableBridgePaAutoStart(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv
+): boolean {
+  const flag = String(env.EQUAXIS_DISABLE_PA_AUTOSTART ?? "").trim().toLowerCase();
+  return argv.includes("--no-pa-autostart") || flag === "1" || flag === "true";
+}
+
 function isExecutedAsEntry(): boolean {
   const entry = process.argv[1];
   if (!entry) return false;
@@ -432,12 +441,14 @@ if (isExecutedAsEntry()) {
     process.argv.includes("--allow-dev-origin") ||
     process.env.EQUAXIS_ALLOW_DEV_ORIGIN === "1" ||
     Boolean(process.env.EQUAXIS_DEV_URL);
+  const disablePaAutostart = shouldDisableBridgePaAutoStart(process.argv, process.env);
 
   startDesktopBridgeServer({
     port,
     defaultCwd,
     allowDevOrigin,
-    autoStartCompanionWorker: COWORK_ENABLED
+    autoStartCompanionWorker: COWORK_ENABLED,
+    ...(disablePaAutostart ? { autoStartPaFleet: false } : {})
   })
     .then((handle) => {
       process.stdout.write(`Equaxis Desktop Bridge listening on ${handle.url}\n`);

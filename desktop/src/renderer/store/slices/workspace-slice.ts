@@ -7,7 +7,7 @@ import { resolveEffectiveDefaultPermissionMode } from "../../lib/permission-defa
 import { resolveSessionMode } from "../../lib/session-order";
 import { createSidebarWorkspaceFilter, isInternalCompanionWorkspacePath } from "../../lib/sidebar-projects";
 import { isSwarmWorkerSession } from "../../lib/swarm-sessions";
-import { normalizeMcpAppResource } from "../../lib/mcp-apps";
+import { normalizeMcpAppResource } from "../../lib/mcp-apps/validate";
 import {
   collectOpenSessionIds,
   collectPanes,
@@ -432,6 +432,16 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   },
 
   openFileEditor: async (relPath, opts) => {
+    const activePaNode = get().paActiveNodeId;
+    if (activePaNode && activePaNode !== "local" && relPath) {
+      const explicitAbs = opts?.absPath?.trim() || "";
+      const targetPath =
+        explicitAbs && (relPath.startsWith("..") || relPath === explicitAbs)
+          ? explicitAbs
+          : relPath;
+      await get().paOpenRemoteFile(activePaNode, targetPath, { line: opts?.line });
+      return;
+    }
     const cwd = get().cwd;
     const explicitAbs = opts?.absPath?.trim() || "";
     const targetLine =
@@ -742,6 +752,14 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   },
 
   openPreviewTarget: async (target, opts) => {
+    const activePaNode = get().paActiveNodeId;
+    if (activePaNode && activePaNode !== "local") {
+      const cleanTarget = target.trim();
+      if (cleanTarget) {
+        await get().paOpenRemoteFile(activePaNode, cleanTarget);
+      }
+      return null;
+    }
     const cwd = get().cwd;
     const trimmed = target.trim();
     if (!cwd || !trimmed) return null;

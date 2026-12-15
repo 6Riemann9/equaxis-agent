@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import type { DesktopAppAction, DesktopSessionInfo } from "@shared/protocol";
+import type { DesktopAppAction, DesktopSessionInfo, SidebarView } from "@shared/protocol";
 import { getDesktopClient } from "../lib/client";
 import { normalizeProjectPathKey } from "../lib/layout-presets";
 import { hasVisibleBlockingOverlay } from "../lib/useFocusTrap";
@@ -14,7 +14,7 @@ export interface WindowLaunchParams {
 export interface WindowBootstrapStoreApi {
   cwd: string;
   sessions: DesktopSessionInfo[];
-  setSidebarView: (view: "sessions" | "cowork" | "scheduled" | "customize") => void;
+  setSidebarView: (view: SidebarView) => void;
   setSidebarOpen: (open: boolean) => void;
   setTopMode: (mode: "chat" | "code") => void;
   setCommandPaletteOpen: (open: boolean) => void;

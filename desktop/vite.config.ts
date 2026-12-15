@@ -100,7 +100,7 @@ function resolveManualChunk(id: string): string | undefined {
   ) {
     return "shiki-themes";
   }
-  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:json|toml|yaml|diff|rust|sql)\.mjs$/.test(normalized)) {
+  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:json|toml|yaml|diff|rust|sql|bash|powershell|java|go|css)\.mjs$/.test(normalized)) {
     return "shiki-langs-extra";
   }
   if (

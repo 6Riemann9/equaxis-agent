@@ -30,6 +30,7 @@ import type {
   MemorySearchItem,
   MemoryStatsData,
   ModelDescriptor,
+  ObservabilitySection,
   PaAuthorizedDevice,
   PaDesktopConfigUpdateInput,
   PaEventPayload,
@@ -158,6 +159,7 @@ export interface LayoutSlice {
   topMode: TopNavMode;
   sidebarView: SidebarView;
   taskCenterSection: TaskCenterSection;
+  observabilitySection: ObservabilitySection;
   lastActiveSessionByMode: Record<TopNavMode, string | null>;
   navHistory: NavHistoryEntry[];
   navHistoryIndex: number;
@@ -206,6 +208,7 @@ export interface LayoutSlice {
   // Actions
   setTopMode: (mode: TopNavMode) => void;
   setSidebarView: (view: SidebarView, section?: TaskCenterSection) => void;
+  setObservabilitySection: (section: ObservabilitySection) => void;
   navigateBack: () => void;
   navigateForward: () => void;
   setSidebarOpen: (open: boolean) => void;
@@ -703,6 +706,20 @@ export interface PaRemoteDiffState {
   error?: string | null;
 }
 
+/** 单个远程工作区文件树与预览缓存 */
+export interface PaRemoteFilesState {
+  root: string;
+  nodes: FileTreeNode[];
+  loading: boolean;
+  error: string | null;
+  truncated: boolean;
+  selectedPath: string | null;
+  targetLine: number | null;
+  loadingFile: boolean;
+  fileError: string | null;
+  filesByPath: Record<string, FileReadResult>;
+}
+
 /** PA 多机远控、远程会话调度与双向通道 Slice */
 export interface PaSlice {
   paState: PaStateSnapshot | null;
@@ -723,6 +740,8 @@ export interface PaSlice {
   paRecentlyResolvedApprovals: Record<string, number>;
   paDiffOpen: boolean;
   paDiffByKey: Record<string, PaRemoteDiffState>;
+  paFilesOpen: boolean;
+  paFilesByKey: Record<string, PaRemoteFilesState>;
   paDraftByKey: Record<string, string>;
   paActivePairTicket: (PaPairingTicket & { relayUrl: string }) | null;
   paPendingClaim: {
@@ -791,6 +810,13 @@ export interface PaSlice {
     cwd: string,
     filePath: string,
     staged?: boolean
+  ) => Promise<void>;
+  paSetFilesOpen: (open: boolean) => void;
+  paLoadRemoteFiles: (nodeId: string, cwd?: string, dirPath?: string) => Promise<void>;
+  paOpenRemoteFile: (
+    nodeId: string,
+    filePath: string,
+    opts?: { cwd?: string; line?: number }
   ) => Promise<void>;
   paOfflineAction: (id: string, action: "flush" | "drop") => Promise<void>;
   paHandleEvent: (event: PaEventPayload) => void;

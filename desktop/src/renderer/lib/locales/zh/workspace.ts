@@ -7,6 +7,7 @@ export const zhWorkspace = {
   newSession: "新建会话",
   newSessionIsolated: "隔离 Worktree",
   navScheduled: "定时任务",
+  navObservability: "观测与记忆",
   navCustomize: "自定义",
   filterSessionsPlaceholder: "筛选会话、项目或分支...",
   filterActive: "活跃",

@@ -6,7 +6,7 @@
  */
 
 import type { MascotAction, MascotRemark } from "./mascot.js";
-import type { AgentStreamEvent } from "./protocol/agent-events.js";
+import type { AgentStreamEvent as BaseAgentStreamEvent } from "./protocol/agent-events.js";
 import type {
   DeepLinkActionPayload,
   ManagedWindowSummary,
@@ -22,7 +22,55 @@ import type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema } from "./rpc/re
 
 export type { DesktopRpcApi, DesktopRpcMethod, DesktopRpcSchema };
 
-export * from "./protocol/agent-events.js";
+export type AgentStreamEvent =
+  | Exclude<BaseAgentStreamEvent, { type: "agent_end" }>
+  | { sessionId: string; type: "agent_end"; willRetry?: boolean; cursor?: number }
+  | {
+      sessionId: string;
+      type: "compaction_start";
+      reason?: string;
+      cursor?: number;
+    }
+  | {
+      sessionId: string;
+      type: "compaction_end";
+      reason?: string;
+      aborted?: boolean;
+      willRetry?: boolean;
+      errorMessage?: string;
+      cursor?: number;
+    }
+  | {
+      sessionId: string;
+      type: "auto_retry_start";
+      attempt: number;
+      maxAttempts: number;
+      delayMs: number;
+      errorMessage?: string;
+      cursor?: number;
+    }
+  | {
+      sessionId: string;
+      type: "auto_retry_end";
+      success: boolean;
+      attempt: number;
+      finalError?: string;
+      errorMessage?: string;
+      cursor?: number;
+    };
+
+export type CursoredAgentStreamEvent = AgentStreamEvent & {
+  cursor: number;
+  timestamp?: string;
+};
+
+export interface AgentEventsDeltaPayload {
+  events: CursoredAgentStreamEvent[];
+  latestCursor: number;
+  oldestCursor: number;
+  gap: boolean;
+  hasMore: boolean;
+}
 export * from "./protocol/approvals-background.js";
 export * from "./protocol/chat.js";
 export * from "./protocol/companion.js";
@@ -32,6 +80,7 @@ export * from "./protocol/hooks.js";
 export * from "./protocol/marketplace.js";
 export * from "./protocol/memory.js";
 export * from "./protocol/models.js";
+export * from "./protocol/observability.js";
 export * from "./protocol/pa.js";
 export * from "./protocol/task-bench.js";
 export * from "./protocol/pr.js";

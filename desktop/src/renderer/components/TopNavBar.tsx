@@ -20,7 +20,7 @@ import { BrandAppMenu } from "./BrandAppMenu";
 import { AppReloadButton } from "./AppReloadButton";
 import { NetworkProfileBadge } from "./NetworkProfileBadge";
 import { SandboxTrustBadge } from "./SandboxTrustBadge";
-import { NerdChevronIcon, NerdFolderIcon, NerdGitPrIcon } from "./NerdIcons";
+import { NerdChevronIcon, NerdPlainFolderIcon, NerdGitPrIcon } from "./NerdChromeIcons";
 import { ProjectCreateModal } from "./LazyProjectCreateModal";
 const TopNavNodeSwitcher = React.lazy(() =>
   import("./pa/lazy-chrome").then((m) => ({ default: m.TopNavNodeSwitcher }))
@@ -492,7 +492,7 @@ export const TopNavBar: React.FC = () => {
                 : "border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             }`}
           >
-            <NerdFolderIcon open={projectMenuOpen} className="h-3.5 w-3.5 shrink-0" />
+            <NerdPlainFolderIcon open={projectMenuOpen} className="h-3.5 w-3.5 shrink-0" />
             <span className="min-w-0 truncate font-medium text-[var(--text-primary)]">
               {currentProjectLabel}
             </span>

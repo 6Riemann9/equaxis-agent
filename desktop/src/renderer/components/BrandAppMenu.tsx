@@ -38,11 +38,11 @@ const BRAND_THEME_CHOICES: ReadonlyArray<{
 }> = [
   { id: "obsidian", zh: "暮墨", en: "Ink", swatch: "#7DCFB6" },
   { id: "celadon", zh: "瓷青", en: "Celadon", swatch: "#2E6485" },
-  { id: "atelier", zh: "宣纸", en: "Atelier", swatch: "#C85A32" }
+  { id: "atelier", zh: "宣纸", en: "Atelier", swatch: "#A8411D" }
 ];
 
 const WORKSPACE_ROUTES: ReadonlyArray<{
-  id: "chat" | "code" | "cowork" | "scheduled" | "customize";
+  id: "chat" | "code" | "cowork" | "scheduled" | "observability" | "customize";
   zh: string;
   en: string;
 }> = [
@@ -50,6 +50,7 @@ const WORKSPACE_ROUTES: ReadonlyArray<{
   { id: "code", zh: "代码", en: "Code" },
   ...(COWORK_ENABLED ? [{ id: "cowork" as const, zh: "Cowork", en: "Cowork" }] : []),
   { id: "scheduled", zh: "定时", en: "Sched" },
+  { id: "observability", zh: "观测", en: "Obs" },
   { id: "customize", zh: "扩展", en: "Ext" }
 ];
 
@@ -115,7 +116,10 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
   }, [open]);
 
   const activeRoute =
-    (COWORK_ENABLED && sidebarView === "cowork") || sidebarView === "scheduled" || sidebarView === "customize"
+    (COWORK_ENABLED && sidebarView === "cowork") ||
+    sidebarView === "scheduled" ||
+    sidebarView === "observability" ||
+    sidebarView === "customize"
       ? sidebarView
       : topMode;
   const version = updateStatus?.currentVersion || bootstrap?.equaxisVersion || "1.5.0";
@@ -230,7 +234,7 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
             <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
               {t("brandMenu.workspace")}
             </div>
-            <div className={`grid gap-1 ${COWORK_ENABLED ? "grid-cols-5" : "grid-cols-4"}`}>
+            <div className={`grid gap-1 ${COWORK_ENABLED ? "grid-cols-6" : "grid-cols-5"}`}>
               {WORKSPACE_ROUTES.map((item) => {
                 const active = activeRoute === item.id;
                 return (

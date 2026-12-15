@@ -203,6 +203,7 @@ export interface SessionRpcSchema {
       cwd: string;
       question: string;
       mainContextSummary: string;
+      images?: PromptImageAttachment[];
     };
     result: { reply: string; degraded?: boolean; reason?: string };
   };

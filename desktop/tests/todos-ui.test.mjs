@@ -394,6 +394,35 @@ test("TodoProgressDock 覆盖空态隐藏、折叠态进度条与展开态清单
   assert.match(expandedEnHtml, /Pending/);
   assert.match(expandedEnHtml, /Depends on:/);
   assert.match(expandedEnHtml, /Evidence/);
+
+  // 5. 全部任务完成（或仅剩已完成/已取消）时自动隐藏，且统计摘要不再显示过时 focus
+  const completedGraph = makeSampleGraph({
+    focus: "第 2 步: 测状态流转与依赖解锁",
+    items: [
+      { id: "t1", title: "Step 1", status: "completed", blockedBy: [] },
+      { id: "t2", title: "Step 2", status: "completed", blockedBy: ["t1"] }
+    ]
+  });
+  assert.equal(computeTodoProgressStats(completedGraph, "zh").activeLabel, "全部任务已完成");
+  assert.equal(computeTodoProgressStats(completedGraph, "en").activeLabel, "All tasks completed");
+  assert.equal(
+    renderToStaticMarkup(React.createElement(TodoProgressDock, { graph: completedGraph, locale: "zh" })),
+    "",
+    "全部任务完成后任务栏必须自动隐藏"
+  );
+
+  const terminalMixGraph = makeSampleGraph({
+    focus: "旧焦点",
+    items: [
+      { id: "t1", title: "Step 1", status: "completed", blockedBy: [] },
+      { id: "t2", title: "Step 2", status: "cancelled", blockedBy: [] }
+    ]
+  });
+  assert.equal(
+    renderToStaticMarkup(React.createElement(TodoProgressDock, { graph: terminalMixGraph, locale: "zh" })),
+    "",
+    "全部为 completed/cancelled 终态时任务栏必须自动隐藏"
+  );
 });
 
 test("useDesktopStore 的 todos-slice 实时消费 todo_updated 事件并支持读取/更新/清空", async () => {

@@ -79,5 +79,6 @@ export interface DesktopRuntimeOptions {
   startupTracer?: StartupTracer;
   modelCompareRunner?: ModelCompareRunner;
   evalBenchLiveRunner?: EvalBenchLiveRunner;
+  otlpFetchImpl?: typeof fetch;
   sshWorkspaceTransport?: SshWorkspaceTransport;
 }

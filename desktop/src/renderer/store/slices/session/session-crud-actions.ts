@@ -5,7 +5,8 @@ import type {
   SessionMetaOverride,
   TopNavMode
 } from "@shared/protocol";
-import { getDesktopClient } from "../../../lib/client";
+import { clearSessionTransientActivity } from "../../../lib/agent-activity";
+import { getDesktopClient, syncDesktopWindowScope } from "../../../lib/client";
 import { resolveEffectiveProjectDefault } from "../../../lib/model-identity";
 import {
   resolveEffectiveDefaultPermissionMode,
@@ -51,8 +52,11 @@ import {
   type DesktopStoreState,
   type SessionSlice
 } from "../types";
+import { mergeDiskHistoryWithStreamingTail, resolveSplitCompareTarget } from "./session-event-reducer";
 import type { SessionStreamBuffer } from "./session-stream-buffer";
 import type { SessionWatchdog } from "./session-watchdog";
+
+export { mergeDiskHistoryWithStreamingTail, syncDesktopWindowScope };
 
 type SliceSet = Parameters<DesktopSliceCreator<SessionSlice>>[0];
 type SliceGet = Parameters<DesktopSliceCreator<SessionSlice>>[1];
@@ -85,49 +89,6 @@ function prependRecentWorkspace(state: DesktopStoreState, cwd: string): string[]
   ].filter(createSidebarWorkspaceFilter(state.registeredProjects)).slice(0, 8);
 }
 
-function resolveSplitCompareTarget(
-  state: DesktopStoreState,
-  requested: DesktopStoreState["sessions"][number]
-): DesktopStoreState["sessions"][number] {
-  if (requested.id !== state.activeSessionId) {
-    return requested;
-  }
-  const targetMode = resolveSessionMode(requested.id, state.sessionMeta);
-  const existingSplit = state.splitSessionId
-    ? state.sessions.find(
-        (s) =>
-          s.id === state.splitSessionId &&
-          s.id !== requested.id &&
-          !isSwarmWorkerSession(s) &&
-          !state.sessionMeta[s.id]?.archived &&
-          resolveSessionMode(s.id, state.sessionMeta) === targetMode
-      )
-    : undefined;
-  if (existingSplit) {
-    return existingSplit;
-  }
-  const reqCwd = requested.cwd ? normalizeClientPath(requested.cwd) : "";
-  const companions = state.sessions.filter(
-    (s) =>
-      s.id !== requested.id &&
-      !isSwarmWorkerSession(s) &&
-      !state.sessionMeta[s.id]?.archived &&
-      resolveSessionMode(s.id, state.sessionMeta) === targetMode
-  );
-  if (companions.length === 0) {
-    return requested;
-  }
-  companions.sort((a, b) => {
-    if (targetMode !== "chat" && reqCwd) {
-      const aSame = normalizeClientPath(a.cwd || "") === reqCwd ? 1 : 0;
-      const bSame = normalizeClientPath(b.cwd || "") === reqCwd ? 1 : 0;
-      if (aSame !== bSame) return bSame - aSame;
-    }
-    return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
-  });
-  return companions[0];
-}
-
 function resolveDefaultPermMode(
   state: DesktopStoreState,
   projectDefaultOverride?: PermissionMode | null
@@ -136,6 +97,23 @@ function resolveDefaultPermMode(
     projectDefaultPermissionMode:
       projectDefaultOverride !== undefined ? projectDefaultOverride : state.projectDefaultPermissionMode,
     globalDefaultPermissionMode: state.settings?.code?.defaultPermissionMode,
+    sandboxed: Boolean(state.bootstrap?.sandboxed),
+    allowBypassInSandbox: state.settings?.code?.allowBypassInSandbox
+  });
+}
+
+function resolveSessionPermMode(
+  state: DesktopStoreState,
+  explicitSessionModes: ReadonlyMap<string, PermissionMode>,
+  sessionId: string,
+  sessionPermissionMode: PermissionMode | undefined,
+  effectiveDefault: PermissionMode
+): PermissionMode {
+  return resolveSessionTargetPermissionMode({
+    sessionId,
+    sessionPermissionMode,
+    explicitSessionModes,
+    effectiveDefault,
     sandboxed: Boolean(state.bootstrap?.sandboxed),
     allowBypassInSandbox: state.settings?.code?.allowBypassInSandbox
   });
@@ -325,10 +303,15 @@ export function createSessionCrudActions(deps: {
         messageWindowBySession: cache.messageWindowBySession,
         activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
         thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
+        permissionMode: detail.session.permissionMode ?? state.permissionMode,
         ...(extra ? extra(state) : {})
       };
     });
     const resolvedMode = sessionMode ?? get().topMode;
+    syncDesktopWindowScope(getDesktopClient(), {
+      sessionId: detail.session.id,
+      projectRoot: detail.session.cwd || get().cwd
+    });
     persistLastSessionState({
       cwd: resolvedMode === "code" ? detail.session.cwd || get().cwd : get().cwd,
       topMode: resolvedMode,
@@ -347,8 +330,18 @@ export function createSessionCrudActions(deps: {
     sEpoch?: number;
     sessionId?: string;
     overrideActiveModel?: boolean;
+    preserveSessionPermissionMode?: boolean;
+    sessionPermissionMode?: PermissionMode;
   }): Promise<{ aborted: boolean; appliedPermissionMode: boolean }> => {
-    const { targetCwd, swEpoch, sEpoch, sessionId, overrideActiveModel } = params;
+    const {
+      targetCwd,
+      swEpoch,
+      sEpoch,
+      sessionId,
+      overrideActiveModel,
+      preserveSessionPermissionMode = false,
+      sessionPermissionMode
+    } = params;
     const api = getDesktopClient();
     const isStale = () =>
       storeEpochs.workspace !== swEpoch ||
@@ -375,7 +368,17 @@ export function createSessionCrudActions(deps: {
     });
 
     const curState = get();
-    const targetPermMode = resolveDefaultPermMode(curState, nextPermDefault);
+    const effectiveDefault = resolveDefaultPermMode(curState, nextPermDefault);
+    const targetPermMode =
+      preserveSessionPermissionMode && sessionId
+        ? resolveSessionPermMode(
+            curState,
+            explicitSessionPermissionModes,
+            sessionId,
+            sessionPermissionMode ?? curState.sessions.find((s) => s.id === sessionId)?.permissionMode,
+            effectiveDefault
+          )
+        : effectiveDefault;
     let appliedPermissionMode = false;
     if (projCfg?.defaultPermissionMode || targetPermMode !== curState.permissionMode) {
       await curState.setPermissionMode(targetPermMode, { markExplicit: false });
@@ -572,6 +575,10 @@ export function createSessionCrudActions(deps: {
           };
         });
 
+        syncDesktopWindowScope(api, {
+          clearSession: true,
+          projectRoot: splitTarget.cwd || get().cwd
+        });
         try {
           const detail = await api.sessionsRead({
             sessionPath: splitTarget.path,
@@ -623,17 +630,15 @@ export function createSessionCrudActions(deps: {
           );
         }
         const nextSplit = state.splitSessionId === session.id ? null : state.splitSessionId;
-        const effectiveDefault = resolveDefaultPermMode(
-          state,
-          shouldSwitchWorkspace ? null : undefined
-        );
+        const effectiveDefault = resolveDefaultPermMode(state, shouldSwitchWorkspace ? null : undefined);
         const liveSessionMode = state.sessions.find((s) => s.id === session.id)?.permissionMode;
-        const optimisticPermissionMode = resolveSessionTargetPermissionMode({
-          sessionId: session.id,
-          sessionPermissionMode: liveSessionMode ?? session.permissionMode,
-          explicitSessionModes: explicitSessionPermissionModes,
+        const optimisticPermissionMode = resolveSessionPermMode(
+          state,
+          explicitSessionPermissionModes,
+          session.id,
+          liveSessionMode ?? session.permissionMode,
           effectiveDefault
-        });
+        );
         const cache = commitSessionCacheUpdate({
           state,
           sessionId: session.id,
@@ -689,6 +694,7 @@ export function createSessionCrudActions(deps: {
           messageWindowBySession: cache.messageWindowBySession
         };
       });
+      syncDesktopWindowScope(api, { sessionId: session.id, projectRoot: session.cwd || get().cwd });
       persistLastSessionState({
         cwd:
           targetMode === "code" && shouldSwitchWorkspace && session.cwd
@@ -723,58 +729,50 @@ export function createSessionCrudActions(deps: {
           return;
         }
 
+        const rememberedBeforeSwitch =
+          get().sessions.find((s) => s.id === session.id)?.permissionMode ?? session.permissionMode;
         const syncRes = await syncTargetWorkspaceContext({
-          targetCwd,
-          swEpoch,
-          sEpoch,
-          sessionId: session.id,
-          overrideActiveModel: true
+          targetCwd, swEpoch, sEpoch, sessionId: session.id, overrideActiveModel: true,
+          preserveSessionPermissionMode: true, sessionPermissionMode: rememberedBeforeSwitch
         });
-        if (syncRes.aborted) {
-          return;
-        }
+        if (syncRes.aborted) return;
         appliedWorkspacePermissionMode = syncRes.appliedPermissionMode;
       }
 
       try {
         const curState = get();
-        const latestDefault = resolveDefaultPermMode(curState);
         const liveSessionMode = curState.sessions.find((s) => s.id === session.id)?.permissionMode;
         const readPermissionMode = appliedWorkspacePermissionMode
           ? curState.permissionMode
-          : resolveSessionTargetPermissionMode({
-              sessionId: session.id,
-              sessionPermissionMode: liveSessionMode ?? session.permissionMode,
-              explicitSessionModes: explicitSessionPermissionModes,
-              effectiveDefault: latestDefault
-            });
-        const detail = await api.sessionsRead({
-          sessionPath: session.path,
-          permissionMode: readPermissionMode
-        });
-        if (
-          storeEpochs.workspace !== expectedWorkspaceEpoch ||
-          storeEpochs.sessionSelect !== sEpoch ||
-          get().activeSessionId !== session.id
-        ) {
+          : resolveSessionPermMode(curState, explicitSessionPermissionModes, session.id, liveSessionMode ?? session.permissionMode, resolveDefaultPermMode(curState));
+        const detail = await api.sessionsRead({ sessionPath: session.path, permissionMode: readPermissionMode });
+        if (storeEpochs.workspace !== expectedWorkspaceEpoch || storeEpochs.sessionSelect !== sEpoch || get().activeSessionId !== session.id) {
           return;
         }
         set((state) => {
+          const existingMessages = state.messagesBySession[detail.session.id] ?? [];
+          const isStreamingMem =
+            state.streamingSessionIds.includes(detail.session.id) ||
+            existingMessages.some((m) => m.streaming || Boolean(m.tools?.some((t) => t.status === "running")));
+          const shouldMergeStreaming = isStreamingMem && existingMessages.length > 0 && detail.messages.length > 0;
           const cache = commitSessionCacheUpdate({
             state,
             sessionId: detail.session.id,
-            messages: detail.messages,
-            preserveNonEmptyMemory: true,
+            messages: shouldMergeStreaming ? mergeDiskHistoryWithStreamingTail(detail.messages, existingMessages) : detail.messages,
+            preserveNonEmptyMemory: !shouldMergeStreaming,
             windowMode: "replace",
             touch: true,
             prune: true
           });
-          const resolvedDetailPermMode =
-            explicitSessionPermissionModes.get(detail.session.id) ??
-            (detail.session.permissionMode === "zen" && resolveDefaultPermMode(state) !== "zen"
-              ? readPermissionMode
-              : detail.session.permissionMode ?? state.permissionMode);
+          const resolvedDetailPermMode = resolveSessionPermMode(
+            state, explicitSessionPermissionModes, detail.session.id,
+            detail.session.permissionMode ?? readPermissionMode, resolveDefaultPermMode(state)
+          );
+          const nextSessions = detail.session.permissionMode
+            ? state.sessions.map((s) => (s.id === detail.session.id ? { ...s, permissionMode: resolvedDetailPermMode } : s))
+            : state.sessions;
           return {
+            ...(nextSessions !== state.sessions ? { sessions: nextSessions } : {}),
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
             messageWindowBySession: cache.messageWindowBySession,
@@ -789,7 +787,7 @@ export function createSessionCrudActions(deps: {
       if (!shouldSwitchWorkspace && typeof api.approvalsList === "function") {
         void fetchVisibleApprovals(api, get(), { primaryCwd: get().cwd })
           .then((approvals) => {
-            if (storeEpochs.sessionSelect === sEpoch && get().activeSessionId === session.id) {
+            if (storeEpochs.workspace === expectedWorkspaceEpoch && storeEpochs.sessionSelect === sEpoch && get().activeSessionId === session.id) {
               set({ approvals });
             }
           })
@@ -873,6 +871,7 @@ export function createSessionCrudActions(deps: {
         };
       });
 
+      syncDesktopWindowScope(api, { clearSession: true, projectRoot: splitTarget.cwd || get().cwd });
       if (typeof api.approvalsList === "function") {
         void fetchVisibleApprovals(api, get(), { primaryCwd: splitTarget.cwd || get().cwd })
           .then((approvals) => {
@@ -1029,18 +1028,19 @@ export function createSessionCrudActions(deps: {
         : null;
       const draftSelection = draft?.activeModel ? draft : undefined;
       if (targetMode === "chat" && !opts?.cwd) {
-        const { permissionMode, executionEnv, selectedSshHost } = get();
+        const { executionEnv, selectedSshHost } = get();
+        const resolvedChatPermMode = draft ? get().permissionMode : resolveDefaultPermMode(get());
         storeEpochs.sessionsRefresh += 1;
         const detail =
           typeof api.sessionsCreateUnassigned === "function"
             ? await api.sessionsCreateUnassigned({
-                permissionMode,
+                permissionMode: resolvedChatPermMode,
                 executionEnv,
                 ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
               })
             : await api.sessionsCreate({
                 cwd: cwd || "",
-                permissionMode,
+                permissionMode: resolvedChatPermMode,
                 executionEnv,
                 ...(executionEnv === "ssh" && selectedSshHost ? { sshHost: selectedSshHost } : {})
               });
@@ -1073,7 +1073,7 @@ export function createSessionCrudActions(deps: {
         storeEpochs.sessionsRefresh += 1;
       }
 
-      let resolvedCreatePermMode = get().permissionMode;
+      let resolvedCreatePermMode = draft ? get().permissionMode : resolveDefaultPermMode(get());
       if (isCrossProject) {
         const projCfg =
           typeof api.projectConfigGet === "function"
@@ -1147,11 +1147,13 @@ export function createSessionCrudActions(deps: {
       // Invalidate list reads started while the deletion was waiting for IPC.
       storeEpochs.sessionsRefresh += 1;
       streamBuffer.clearSessionPendingDeltas(sessionId);
+      clearSessionTransientActivity(sessionId);
       lastEventAtBySession.delete(sessionId);
       explicitSessionPermissionModes.delete(sessionId);
       manuallyAbortedSessions.delete(sessionId);
       flushingQueueSessions.delete(sessionId);
       removeLocalSessionMode(sessionId);
+      const wasActiveBeforeDelete = get().activeSessionId === sessionId;
       set((state) => {
         const nextMeta = { ...state.sessionMeta };
         delete nextMeta[sessionId];
@@ -1217,6 +1219,9 @@ export function createSessionCrudActions(deps: {
       watchdog.syncStreamingWatchdog();
       void get().refreshProjects();
       const postDelete = get();
+      if (wasActiveBeforeDelete) {
+        syncDesktopWindowScope(getDesktopClient(), { clearSession: true, projectRoot: postDelete.cwd });
+      }
       persistLastSessionState({
         activeSessionId: postDelete.activeSessionId,
         lastActiveSessionByMode: postDelete.lastActiveSessionByMode
@@ -1227,7 +1232,8 @@ export function createSessionCrudActions(deps: {
       streamBuffer.flushPendingDeltas();
       const api = getDesktopClient();
       const targetMode = get().topMode;
-      const { permissionMode, executionEnv, selectedSshHost } = get();
+      const { executionEnv, selectedSshHost } = get();
+      const permissionMode = resolveDefaultPermMode(get());
       const detail = await api.sessionsCreateUnassigned({
         permissionMode,
         executionEnv,

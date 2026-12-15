@@ -180,6 +180,7 @@ export interface ManagedPiRpcClientOptions {
   waitForReady?: boolean;
   startupSettleMs?: number;
   maxStderrBytes?: number;
+  platform?: NodeJS.Platform;
   onMalformedLine?: (line: string, error: unknown) => void;
   onRpcResponse?: (response: RpcResponseEnvelope) => void;
   spawnImpl?: (
@@ -295,6 +296,7 @@ export class ManagedPiRpcClient {
   private readonly readyTimeoutMs: number;
   private readonly startupSettleMs: number;
   private readonly maxStderrBytes: number;
+  private readonly platform: NodeJS.Platform;
   private readonly spawnImpl: NonNullable<ManagedPiRpcClientOptions["spawnImpl"]>;
   private readonly killProcessTreeImpl: NonNullable<
     ManagedPiRpcClientOptions["killProcessTreeImpl"]
@@ -328,6 +330,7 @@ export class ManagedPiRpcClient {
       typeof options.maxStderrBytes === "number" && options.maxStderrBytes > 0
         ? options.maxStderrBytes
         : DEFAULT_MAX_STDERR_BYTES;
+    this.platform = options.platform ?? process.platform;
     this.spawnImpl = options.spawnImpl ?? spawn;
     this.killProcessTreeImpl = options.killProcessTreeImpl ?? killProcessTreeSafe;
   }
@@ -386,6 +389,7 @@ export class ManagedPiRpcClient {
     const child = this.spawnImpl(process.execPath, spawnArgs, {
       cwd: resolvedCwd,
       env: childEnv as NodeJS.ProcessEnv,
+      detached: this.platform !== "win32",
       windowsHide: true,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"]
@@ -583,7 +587,18 @@ export class ManagedPiRpcClient {
       // catch-ok: 停止 RPC 进程时关闭 stdin 存在并发退出竞态
     }
 
-    if (proc.exitCode == null && proc.signalCode == null) {
+    let treeKilled = false;
+    // 先按进程树统一清理（Windows taskkill /T /F、POSIX 进程组 -pid），杜绝先单杀父 PID 遗留孙进程 pi-coding-agent
+    if (pid && proc.exitCode == null && proc.signalCode == null) {
+      const killResult = await this.killProcessTreeImpl(pid, {
+        signal: "SIGKILL",
+        timeoutMs: 5000,
+        repoRoot: this.repoRoot
+      }).catch(() => ({ pid, killed: false, reason: "kill-failed" }));
+      treeKilled = Boolean(killResult?.killed);
+    }
+
+    if (!treeKilled && proc.exitCode == null && proc.signalCode == null) {
       try {
         proc.kill?.("SIGTERM");
       } catch {
@@ -606,6 +621,14 @@ export class ManagedPiRpcClient {
           finish();
         }
       });
+
+      if (proc.exitCode == null && proc.signalCode == null) {
+        try {
+          proc.kill?.("SIGKILL");
+        } catch {
+          // catch-ok: 兜底强杀已退出进程时安全忽略
+        }
+      }
     }
 
     try {
@@ -614,14 +637,6 @@ export class ManagedPiRpcClient {
       proc.stderr?.destroy?.();
     } catch {
       // catch-ok: 停止后尽力销毁子进程 stdio 流句柄
-    }
-
-    if (pid && proc.exitCode == null && proc.signalCode == null) {
-      await this.killProcessTreeImpl(pid, {
-        signal: "SIGKILL",
-        timeoutMs: 5000,
-        repoRoot: this.repoRoot
-      }).catch(() => {});
     }
   }
 
