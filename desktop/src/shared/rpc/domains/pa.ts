@@ -11,8 +11,10 @@ import type {
   PaRemoteDiffFileResult,
   PaRemoteDiffOverview,
   PaRemoteDispatchResult,
+  PaRemoteFilesListResult,
   PaRemoteHistoryResult,
   PaRemoteModelsResult,
+  PaRemoteReadFileResult,
   PaRemoteResolveApprovalInput,
   PaRemoteSessionSummary,
   PaResumeSessionResult,
@@ -37,6 +39,8 @@ export const PA_RPC_METHODS = [
   "paRemoteResolveApproval",
   "paRemoteGetDiff",
   "paRemoteGetDiffFile",
+  "paRemoteListFiles",
+  "paRemoteReadFile",
   "paRemoteOfflineAction",
   "paPairCreate",
   "paPairClaim",
@@ -155,6 +159,23 @@ export interface PaRpcSchema {
       staged?: boolean;
     };
     result: PaRemoteDiffFileResult;
+  };
+  paRemoteListFiles: {
+    params: {
+      nodeId: string;
+      cwd?: string;
+      dirPath?: string;
+      maxDepth?: number;
+    };
+    result: PaRemoteFilesListResult;
+  };
+  paRemoteReadFile: {
+    params: {
+      nodeId: string;
+      cwd?: string;
+      filePath: string;
+    };
+    result: PaRemoteReadFileResult;
   };
   paRemoteOfflineAction: {
     params: {

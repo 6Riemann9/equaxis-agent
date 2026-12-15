@@ -6,6 +6,7 @@
 import type { AgentStreamEvent } from "./agent-events.js";
 import type { ApprovalDecision } from "./approvals-background.js";
 import type { ChatMessage } from "./chat.js";
+import type { FileReadResult, FileTreeNode } from "./fs-git.js";
 import type { PermissionMode } from "./governance.js";
 
 /** PA 节点上暴露的项目摘要 */
@@ -337,6 +338,23 @@ export interface PaRemoteDiffFileResult {
   patch: string;
   truncated: boolean;
   totalBytes: number;
+  error?: string;
+}
+
+/** 远端节点工作区文件树读取结果 */
+export interface PaRemoteFilesListResult {
+  ok: boolean;
+  root?: string;
+  dirPath: string;
+  nodes: FileTreeNode[];
+  truncated?: boolean;
+  error?: string;
+}
+
+/** 远端节点单文件内容/富媒体读取结果 */
+export interface PaRemoteReadFileResult {
+  ok: boolean;
+  file?: FileReadResult;
   error?: string;
 }
 

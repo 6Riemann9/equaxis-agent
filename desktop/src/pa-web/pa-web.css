@@ -1,0 +1,3 @@
+@import "../renderer/styles/globals.css";
+@source "../renderer";
+@source ".";

@@ -12,6 +12,8 @@ const RTC_ALLOWED_ACTIONS = new Set([
   "get_models",
   "get_diff",
   "get_diff_file",
+  "list_files",
+  "read_file",
   "dispatch_status",
   "resume_session",
   "prewarm",

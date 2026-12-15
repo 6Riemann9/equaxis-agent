@@ -30,8 +30,14 @@ interface MergedRemoteSession extends PaRemoteSessionSummary {
   startedAt?: string;
 }
 
+export interface RemoteSessionSidebarBodyProps {
+  onSessionSelected?: () => void;
+}
+
 /** 远程节点专属侧边栏主体：项目切换、搜索、新建远程对话、会话列表与离线队列 */
-export const RemoteSessionSidebarBody: React.FC = () => {
+export const RemoteSessionSidebarBody: React.FC<RemoteSessionSidebarBodyProps> = ({
+  onSessionSelected
+}) => {
   const locale = useDesktopStore((s) => s.locale);
   const paState = useDesktopStore((s) => s.paState);
   const paActiveNodeId = useDesktopStore((s) => s.paActiveNodeId);
@@ -171,7 +177,10 @@ export const RemoteSessionSidebarBody: React.FC = () => {
           <button
             type="button"
             data-testid="remote-new-session-btn"
-            onClick={() => paStartNewRemoteSession(nodeId, selectedCwd)}
+            onClick={() => {
+              paStartNewRemoteSession(nodeId, selectedCwd);
+              onSessionSelected?.();
+            }}
             className="flex h-8.5 min-w-0 flex-1 items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[13px] font-medium text-[var(--text-primary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] active:scale-[0.985]"
           >
             <span className="flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)]">
@@ -294,13 +303,14 @@ export const RemoteSessionSidebarBody: React.FC = () => {
               >
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
                     void paSelectRemoteSession(nodeId, {
                       sessionId: item.sessionId,
                       sessionFile: item.sessionFile,
                       cwd: item.cwd
-                    })
-                  }
+                    });
+                    onSessionSelected?.();
+                  }}
                   className="min-w-0 flex-1 text-left"
                 >
                   <div className="flex items-center gap-1.5">

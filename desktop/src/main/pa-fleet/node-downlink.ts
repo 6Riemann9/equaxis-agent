@@ -23,6 +23,7 @@ import type {
 import { resolveEquaxisUserHomeDir, resolvePiAgentDir } from "../settings/shared.js";
 import type { DesktopPrewarmManager } from "./desktop-prewarm.js";
 import type { DispatchDedupLedger, SessionStreamRingBuffer } from "./dispatch-dedup.js";
+import { listWorkspaceFilesSafe, readWorkspaceFileSafe } from "./node-files.js";
 import {
   MAX_CMD_RESULT_BYTES,
   MAX_DIFF_FILE_BYTES,
@@ -979,6 +980,21 @@ export async function executeNodeDownlinkCommand(
     if (action === "get_diff_file") {
       const fileDiff = await handleNodeGetDiffFile(ctx, payload);
       reply(fileDiff.ok, fileDiff, fileDiff.error);
+      return;
+    }
+    if (action === "list_files") {
+      const targetCwd = await validateAuthorizedCwd(ctx.host, payload.cwd);
+      const filesRes = listWorkspaceFilesSafe(targetCwd, {
+        dirPath: typeof payload.dirPath === "string" ? payload.dirPath : undefined,
+        maxDepth: typeof payload.maxDepth === "number" ? payload.maxDepth : undefined
+      });
+      reply(filesRes.ok, filesRes, filesRes.error);
+      return;
+    }
+    if (action === "read_file") {
+      const targetCwd = await validateAuthorizedCwd(ctx.host, payload.cwd);
+      const fileRes = readWorkspaceFileSafe(targetCwd, String(payload.filePath ?? ""));
+      reply(fileRes.ok, fileRes, fileRes.error);
       return;
     }
     reply(false, undefined, `Unsupported action: ${action}`);

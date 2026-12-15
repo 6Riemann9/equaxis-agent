@@ -14,6 +14,7 @@ import {
   resolveEffectiveHome
 } from "../model-slots-paths.mjs";
 import { buildNodeWsUrl, discoverLocalProjects } from "./config.mjs";
+import { listNodeWorkspaceFiles, readNodeWorkspaceFile } from "./files-ops.mjs";
 import {
   DEFAULT_COALESCE_MS,
   MAX_PA_FRAME_BYTES,
@@ -410,6 +411,18 @@ function fitCmdResultWithinBudget(frame, maxBytes = MAX_PA_FRAME_BYTES) {
       while (data.files.length > 0 && Buffer.byteLength(JSON.stringify(cloned), "utf8") > maxBytes) {
         data.files.pop();
         data.truncated = true;
+      }
+    }
+    if (data.file && typeof data.file === "object" && Buffer.byteLength(JSON.stringify(cloned), "utf8") > maxBytes) {
+      if (typeof data.file.dataUrl === "string" && data.file.dataUrl) {
+        data.file.dataUrl = "";
+        data.file.truncated = true;
+      } else if (typeof data.file.content === "string") {
+        const overhead = Buffer.byteLength(JSON.stringify({ ...cloned, data: { ...data, file: { ...data.file, content: "" } } }), "utf8");
+        const room = Math.max(512, maxBytes - overhead - 64);
+        const capped = truncateUtf8ToByteLimit(data.file.content, room);
+        data.file.content = capped.text;
+        data.file.truncated = true;
       }
     }
   }
@@ -1049,6 +1062,18 @@ export function createNodeUplink({
         const targetCwd = assertAuthorizedCwd(payload.cwd);
         const diffFile = await readGitDiffFile(targetCwd, payload.filePath, Boolean(payload.staged));
         return reply(true, diffFile);
+      }
+
+      if (action === "list_files") {
+        const targetCwd = assertAuthorizedCwd(payload.cwd);
+        const filesRes = listNodeWorkspaceFiles(targetCwd, payload);
+        return reply(filesRes.ok, filesRes, filesRes.error);
+      }
+
+      if (action === "read_file") {
+        const targetCwd = assertAuthorizedCwd(payload.cwd);
+        const fileRes = readNodeWorkspaceFile(targetCwd, payload.filePath);
+        return reply(fileRes.ok, fileRes, fileRes.error);
       }
 
       return reply(false, undefined, `Unsupported action: ${action}`);

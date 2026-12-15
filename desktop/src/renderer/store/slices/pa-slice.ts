@@ -61,6 +61,8 @@ export const createPaSlice: DesktopSliceCreator<PaSlice> = (set, get) => {
     paRecentlyResolvedApprovals: {},
     paDiffOpen: false,
     paDiffByKey: {},
+    paFilesOpen: false,
+    paFilesByKey: {},
     paDraftByKey: {},
     paActivePairTicket: null,
     paPendingClaim: null,
@@ -152,11 +154,24 @@ export const createPaSlice: DesktopSliceCreator<PaSlice> = (set, get) => {
 
     paResolveRemoteApproval: async (input) =>
       (await loadRemoteRuntime()).paResolveRemoteApproval(rtCtx, input),
-    paSetDiffOpen: (open) => set({ paDiffOpen: open }),
+    paSetDiffOpen: (open) =>
+      set(() => ({
+        paDiffOpen: open,
+        ...(open ? { paFilesOpen: false } : {})
+      })),
     paLoadRemoteDiff: async (nodeId, cwd) =>
       (await loadRemoteRuntime()).paLoadRemoteDiff(rtCtx, nodeId, cwd),
     paLoadRemoteDiffFile: async (nodeId, cwd, filePath, staged) =>
       (await loadRemoteRuntime()).paLoadRemoteDiffFile(rtCtx, nodeId, cwd, filePath, staged),
+    paSetFilesOpen: (open) =>
+      set(() => ({
+        paFilesOpen: open,
+        ...(open ? { paDiffOpen: false } : {})
+      })),
+    paLoadRemoteFiles: async (nodeId, cwd, dirPath) =>
+      (await loadRemoteRuntime()).paLoadRemoteFiles(rtCtx, nodeId, cwd, dirPath),
+    paOpenRemoteFile: async (nodeId, filePath, opts) =>
+      (await loadRemoteRuntime()).paOpenRemoteFile(rtCtx, nodeId, filePath, opts),
     paOfflineAction: async (id, action) =>
       (await loadRemoteRuntime()).paOfflineAction(rtCtx, id, action),
 

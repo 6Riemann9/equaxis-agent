@@ -3,11 +3,15 @@ import {
   AlertCircle,
   ArrowLeft,
   Check,
+  Eye,
   FileDiff,
   FolderOpen,
+  FolderTree,
   GitBranch,
   History,
   Loader2,
+  Menu,
+  PanelLeftOpen,
   RefreshCw,
   Send,
   ShieldAlert,
@@ -37,6 +41,7 @@ import {
   SharedToolCard
 } from "../chat/ChatMessageShared";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
+import { RemoteFilesDrawer } from "./RemoteFilesDrawer";
 
 function extractBasename(rawPath: string): string {
   const clean = rawPath.trim().replace(/[\\/]+$/, "");
@@ -70,8 +75,20 @@ function toApprovalItem(item: PaNodeApprovalSnapshot): ApprovalItem {
   };
 }
 
+export interface RemoteNodeWorkspaceProps {
+  webMode?: boolean;
+  onOpenSidebar?: () => void;
+  sidebarCollapsed?: boolean;
+  onExpandSidebar?: () => void;
+}
+
 /** 远程计算机多机遥控工作台：复刻本地对话线程质感，集成热池指示、内联审批与 Git Diff 审查抽屉 */
-export const RemoteNodeWorkspace: React.FC = () => {
+export const RemoteNodeWorkspace: React.FC<RemoteNodeWorkspaceProps> = ({
+  webMode = false,
+  onOpenSidebar,
+  sidebarCollapsed = false,
+  onExpandSidebar
+}) => {
   const locale = useDesktopStore((s) => s.locale);
   const settings = useDesktopStore((s) => s.settings);
   const verbosity = useDesktopStore((s) => s.verbosity);
@@ -90,6 +107,7 @@ export const RemoteNodeWorkspace: React.FC = () => {
   const paRecentlyResolvedApprovals = useDesktopStore((s) => s.paRecentlyResolvedApprovals);
   const paDiffOpen = useDesktopStore((s) => s.paDiffOpen);
   const paDiffByKey = useDesktopStore((s) => s.paDiffByKey);
+  const paFilesOpen = useDesktopStore((s) => s.paFilesOpen);
   const paDraftByKey = useDesktopStore((s) => s.paDraftByKey);
 
   const paSelectNode = useDesktopStore((s) => s.paSelectNode);
@@ -106,6 +124,9 @@ export const RemoteNodeWorkspace: React.FC = () => {
   const paSetDiffOpen = useDesktopStore((s) => s.paSetDiffOpen);
   const paLoadRemoteDiff = useDesktopStore((s) => s.paLoadRemoteDiff);
   const paLoadRemoteDiffFile = useDesktopStore((s) => s.paLoadRemoteDiffFile);
+  const paSetFilesOpen = useDesktopStore((s) => s.paSetFilesOpen);
+  const paLoadRemoteFiles = useDesktopStore((s) => s.paLoadRemoteFiles);
+  const paOpenRemoteFile = useDesktopStore((s) => s.paOpenRemoteFile);
   const paClearError = useDesktopStore((s) => s.paClearError);
 
   const t = useT(locale);
@@ -274,6 +295,14 @@ export const RemoteNodeWorkspace: React.FC = () => {
     }
   };
 
+  const handleToggleFilesDrawer = () => {
+    const next = !paFilesOpen;
+    paSetFilesOpen(next);
+    if (next && isOnline) {
+      void paLoadRemoteFiles(nodeId, activeCwd || undefined);
+    }
+  };
+
   const handleModeChange = (nextMode: string) => {
     if (activeSessionId && isOnline) {
       void paSetRemoteControl({
@@ -393,9 +422,32 @@ export const RemoteNodeWorkspace: React.FC = () => {
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]"
     >
       {/* 顶部控制栏：节点身份 / 项目 / 热池状态 / Diff 抽屉开关 / 切回本机 */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/80 px-4 py-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-2">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/80 px-3 py-2 sm:px-4">
+        <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
+          {webMode && onOpenSidebar && (
+            <button
+              type="button"
+              data-testid="web-open-sidebar-btn"
+              aria-label={selectByLocale(locale, "打开设备与会话侧栏", "Open devices and sessions sidebar")}
+              onClick={onOpenSidebar}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] lg:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+          )}
+          {webMode && sidebarCollapsed && onExpandSidebar && (
+            <button
+              type="button"
+              data-testid="web-expand-sidebar-btn"
+              aria-label={selectByLocale(locale, "展开侧边栏", "Expand sidebar")}
+              title={selectByLocale(locale, "展开侧边栏 (Ctrl+B)", "Expand sidebar (Ctrl+B)")}
+              onClick={onExpandSidebar}
+              className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] lg:inline-flex"
+            >
+              <PanelLeftOpen className="h-3.5 w-3.5" />
+            </button>
+          )}
+          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
             <EquaxisMark
               className="h-5 w-5 shrink-0"
               thinking={isRunning || Boolean(warmPool?.warming)}
@@ -404,7 +456,7 @@ export const RemoteNodeWorkspace: React.FC = () => {
               {activeNode?.name || nodeId}
             </span>
             <span
-              className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+              className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                 isOnline
                   ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
                   : "bg-[var(--bg-surface)] text-[var(--text-muted)]"
@@ -425,7 +477,7 @@ export const RemoteNodeWorkspace: React.FC = () => {
           </div>
 
           {projects.length > 0 && (
-            <div className="flex items-center gap-1.5">
+            <div className={webMode ? "hidden min-w-0 items-center gap-1.5 sm:flex" : "flex items-center gap-1.5"}>
               <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
               <EquaxisSelect<string>
                 size="sm"
@@ -439,7 +491,7 @@ export const RemoteNodeWorkspace: React.FC = () => {
           )}
 
           <span
-            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+            className={`hidden shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium sm:inline-flex ${
               !isOnline
                 ? "bg-[var(--bg-surface)] text-[var(--text-muted)]"
                 : warmMatchesCwd
@@ -483,6 +535,21 @@ export const RemoteNodeWorkspace: React.FC = () => {
 
           <button
             type="button"
+            data-testid="remote-files-toggle-btn"
+            aria-pressed={paFilesOpen}
+            onClick={handleToggleFilesDrawer}
+            className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors sm:px-2.5 ${
+              paFilesOpen
+                ? "border-[var(--accent-primary)] bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <FolderTree className="h-3.5 w-3.5" />
+            <span>{selectByLocale(locale, "文件", "Files")}</span>
+          </button>
+
+          <button
+            type="button"
             data-testid="remote-diff-toggle-btn"
             aria-pressed={paDiffOpen}
             onClick={handleToggleDiffDrawer}
@@ -501,15 +568,17 @@ export const RemoteNodeWorkspace: React.FC = () => {
             )}
           </button>
 
-          <button
-            type="button"
-            data-testid="remote-back-local-btn"
-            onClick={() => void paSelectNode("local")}
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span>{t("pa.topNav.backToLocal")}</span>
-          </button>
+          {!webMode && (
+            <button
+              type="button"
+              data-testid="remote-back-local-btn"
+              onClick={() => void paSelectNode("local")}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>{t("pa.topNav.backToLocal")}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -750,11 +819,11 @@ export const RemoteNodeWorkspace: React.FC = () => {
                     key={item.id}
                     className={`mx-auto flex w-full ${widthClass} flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] ring-1 ring-[var(--status-warn)]/35`}
                   >
-                    <div className="flex min-w-0 flex-1 items-start gap-2">
+                    <div className="flex min-w-[min(100%,200px)] flex-1 items-start gap-2">
                       <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-warn)]" />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                          <span className="rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--status-warn)]">
+                          <span className="shrink-0 whitespace-nowrap rounded bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--status-warn)]">
                             {t("pa.workspace.approvalBadge")}
                           </span>
                           <span className="font-mono text-[11.5px] text-[var(--text-primary)]">
@@ -839,7 +908,7 @@ export const RemoteNodeWorkspace: React.FC = () => {
           )}
 
           {/* 底部派单 / 续聊 / 控制条 */}
-          <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3">
+          <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-4 sm:py-3">
             <div className={`mx-auto w-full ${widthClass} space-y-2`}>
               {permissionMode === "plan" && (
                 <div className="rounded-lg border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-3 py-1.5 text-[11.5px] text-[var(--accent-primary)]">
@@ -870,7 +939,7 @@ export const RemoteNodeWorkspace: React.FC = () => {
                       ? t("pa.workspace.placeholderRunning")
                       : t("pa.workspace.placeholderIdle", { name: activeNode?.name || nodeId })
                   }
-                  className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+                  className="w-full resize-none bg-transparent text-[16px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none sm:text-[13.5px]"
                 />
 
                 <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)]/70 pt-2">
@@ -947,7 +1016,11 @@ export const RemoteNodeWorkspace: React.FC = () => {
         {paDiffOpen && (
           <aside
             data-testid="remote-diff-drawer"
-            className="flex h-full w-[380px] shrink-0 flex-col overflow-hidden border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)] xl:w-[460px]"
+            className={
+              webMode
+                ? "fixed inset-0 z-40 flex h-full w-full flex-col overflow-hidden bg-[var(--bg-sidebar)] pb-[env(safe-area-inset-bottom)] md:static md:w-[380px] md:shrink-0 md:border-l md:border-[var(--border-subtle)] md:pb-0 xl:w-[460px]"
+                : "flex h-full w-[380px] shrink-0 flex-col overflow-hidden border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)] xl:w-[460px]"
+            }
           >
             <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-2.5">
               <div className="flex min-w-0 items-center gap-2">
@@ -1010,35 +1083,49 @@ export const RemoteNodeWorkspace: React.FC = () => {
                       ? "bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
                       : "bg-[var(--status-warn-soft)] text-[var(--status-warn)]";
                   return (
-                    <button
+                    <div
                       key={file.path}
-                      type="button"
-                      onClick={() =>
-                        void paLoadRemoteDiffFile(nodeId, activeCwd, file.path)
-                      }
-                      className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[11.5px] transition-colors ${
+                      className={`flex items-center gap-1 rounded-md px-2 py-1.5 transition-colors ${
                         selected
                           ? "bg-[var(--bg-active)] font-medium text-[var(--text-primary)]"
                           : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       }`}
                     >
-                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                        <span
-                          className={`shrink-0 rounded px-1 py-0.2 font-mono text-[10px] font-semibold ${statusColor}`}
-                        >
-                          {file.status}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void paLoadRemoteDiffFile(nodeId, activeCwd, file.path)
+                        }
+                        className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left text-[11.5px]"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <span
+                            className={`shrink-0 rounded px-1 py-0.2 font-mono text-[10px] font-semibold ${statusColor}`}
+                          >
+                            {file.status}
+                          </span>
+                          <span className="truncate font-mono">{file.path}</span>
+                        </div>
+                        <span className="shrink-0 font-mono text-[10px] tabular-nums">
+                          {file.added > 0 && (
+                            <span className="text-[var(--diff-add-text)]">+{file.added} </span>
+                          )}
+                          {file.removed > 0 && (
+                            <span className="text-[var(--diff-del-text)]">-{file.removed}</span>
+                          )}
                         </span>
-                        <span className="truncate font-mono">{file.path}</span>
-                      </div>
-                      <span className="shrink-0 font-mono text-[10px] tabular-nums">
-                        {file.added > 0 && (
-                          <span className="text-[var(--diff-add-text)]">+{file.added} </span>
-                        )}
-                        {file.removed > 0 && (
-                          <span className="text-[var(--diff-del-text)]">-{file.removed}</span>
-                        )}
-                      </span>
-                    </button>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`remote-diff-preview-file-${file.path}`}
+                        aria-label={selectByLocale(locale, `预览 ${file.path}`, `Preview ${file.path}`)}
+                        title={selectByLocale(locale, "打开完整文件预览", "Open full file preview")}
+                        onClick={() => void paOpenRemoteFile(nodeId, file.path, { cwd: activeCwd })}
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   );
                 })
               )}
@@ -1091,6 +1178,16 @@ export const RemoteNodeWorkspace: React.FC = () => {
               )}
             </div>
           </aside>
+        )}
+
+        {/* 右侧可折叠远程文件树与富格式文件预览抽屉 */}
+        {paFilesOpen && (
+          <RemoteFilesDrawer
+            nodeId={nodeId}
+            cwd={activeCwd}
+            isOnline={isOnline}
+            webMode={webMode}
+          />
         )}
       </div>
     </div>

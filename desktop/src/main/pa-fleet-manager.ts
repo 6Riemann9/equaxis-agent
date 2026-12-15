@@ -63,8 +63,10 @@ import {
   remoteGetDiffFileOp,
   remoteGetDiffOp,
   remoteGetModelsOp,
+  remoteListFilesOp,
   remoteListSessionsOp,
   remoteOfflineActionOp,
+  remoteReadFileOp,
   remoteReadHistoryOp,
   remoteResolveApprovalOp,
   remoteResumeSessionOp,
@@ -1192,6 +1194,14 @@ export class PaFleetManager {
     staged?: boolean;
   }): Promise<PaRemoteDiffFileResult> {
     return remoteGetDiffFileOp(this.sendRemoteCommandBound, params);
+  }
+
+  remoteListFiles(params: { nodeId: string; cwd?: string; dirPath?: string; maxDepth?: number }) {
+    return remoteListFilesOp(this.sendRemoteCommandBound, params);
+  }
+
+  remoteReadFile(params: { nodeId: string; cwd?: string; filePath: string }) {
+    return remoteReadFileOp(this.sendRemoteCommandBound, params);
   }
 
   async remoteOfflineAction(params: {

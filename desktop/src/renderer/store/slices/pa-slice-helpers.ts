@@ -14,6 +14,7 @@ import {
   normalizeClientPath,
   type DesktopStoreState,
   type PaRemoteDiffState,
+  type PaRemoteFilesState,
   type PaRemoteNodeModelsCache,
   type PaRemoteNodeSessionsCache,
   type PaRemoteThreadState
@@ -40,6 +41,21 @@ export function emptyModelsCache(): PaRemoteNodeModelsCache {
 
 export function emptyDiffState(): PaRemoteDiffState {
   return { overview: null, loading: false, selectedFile: null, patches: {}, error: null };
+}
+
+export function emptyFilesState(): PaRemoteFilesState {
+  return {
+    root: "",
+    nodes: [],
+    loading: false,
+    error: null,
+    truncated: false,
+    selectedPath: null,
+    targetLine: null,
+    loadingFile: false,
+    fileError: null,
+    filesByPath: {}
+  };
 }
 
 export function emptyThread(

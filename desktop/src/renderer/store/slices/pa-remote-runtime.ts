@@ -9,6 +9,7 @@ import type {
 import { getDesktopClient } from "../../lib/client";
 import { sanitizeUserFacingError } from "../../lib/sanitize-notice";
 import { commitSessionCacheUpdate } from "./session-cache-helpers";
+import { paLoadRemoteFilesOp, paOpenRemoteFileOp } from "./pa-remote-files-ops";
 import {
   APPROVAL_RESOLUTION_TTL_MS,
   DEFAULT_HISTORY_PAGE_LIMIT,
@@ -230,7 +231,7 @@ export async function paSelectNode(
   const { set, get } = ctx;
   const cleanId = nodeId || "local";
   if (cleanId === "local") {
-    set({ paActiveNodeId: "local", paDiffOpen: false, paError: null });
+    set({ paActiveNodeId: "local", paDiffOpen: false, paFilesOpen: false, paError: null });
     return;
   }
   const state = get();
@@ -277,7 +278,13 @@ export async function paSelectRemoteProject(
   if (get().paDiffOpen && get().paActiveNodeId === nodeId) {
     void paLoadRemoteDiff(ctx, nodeId, cwd || undefined);
   }
+  if (get().paFilesOpen && get().paActiveNodeId === nodeId) {
+    void paLoadRemoteFilesOp(ctx, nodeId, cwd || undefined);
+  }
 }
+
+export const paLoadRemoteFiles = paLoadRemoteFilesOp;
+export const paOpenRemoteFile = paOpenRemoteFileOp;
 
 export async function paLoadRemoteSessions(
   { set, get }: PaRuntimeContext,

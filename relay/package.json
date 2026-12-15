@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "build:web": "npm --prefix ../desktop run build:pa-web",
+    "deploy": "npm run build:web && wrangler deploy",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

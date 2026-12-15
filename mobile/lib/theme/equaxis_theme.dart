@@ -174,10 +174,10 @@ class EquaxisPalette extends ThemeExtension<EquaxisPalette> {
     diffAddText: Color(0xFF226045),
     diffDelBg: Color(0x17B94227),
     diffDelText: Color(0xFF9E341D),
-    markArchPrimary: Color(0xFF1B1916),
-    markArchSecondary: Color(0xFF5E574D),
-    markDotMuted: Color(0xFF8C8275),
-    markAccent: Color(0xFFA8411D),
+    markArchPrimary: Color(0xFF111317),
+    markArchSecondary: Color(0xFF3A4250),
+    markDotMuted: Color(0xFF8A93A2),
+    markAccent: Color(0xFF10B981),
   );
 
   static EquaxisPalette ofMode(EquaxisThemeMode mode) {

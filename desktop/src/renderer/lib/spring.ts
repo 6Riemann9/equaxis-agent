@@ -79,11 +79,11 @@ export const BRAND_THEME_META: Record<BrandThemeId, BrandThemeMeta> = {
     descZh: "浅色 · 暖白背景",
     descEn: "Light · Warm white",
     isDark: false,
-    swatchHex: "#C85A32",
+    swatchHex: "#A8411D",
     bgHex: "#F7F5EF",
     cardHex: "#FCFBF8",
-    accentHex: "#C85A32",
-    signalHex: "#C85A32",
+    accentHex: "#A8411D",
+    signalHex: "#A8411D",
     springs: {
       primary: { stiffness: 230, damping: 28, mass: 1.10 },
       flow: { stiffness: 300, damping: 31, mass: 0.96 }

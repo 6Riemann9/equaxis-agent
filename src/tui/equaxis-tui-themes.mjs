@@ -53,7 +53,7 @@ export const EQUAXIS_BUILTIN_THEMES = Object.freeze([
     label: "03 宣纸墨石 · Atelier（桌面暖纸同源）",
     appearance: "light",
     description: "对齐桌面端 03 宣纸墨石 · 棉纸底色与赤陶松烟炭墨质感",
-    swatches: ["#F7F5EF", "#C85A32", "#2D7751", "#3B649B"]
+    swatches: ["#F7F5EF", "#A8411D", "#2D7751", "#3B649B"]
   }
 ]);
 

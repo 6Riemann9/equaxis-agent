@@ -25,6 +25,7 @@ import {
 export interface Env {
   FLEET_RELAY: DurableObjectNamespace<FleetRelayDO>;
   RELAY_TOKEN?: string;
+  ASSETS?: Fetcher;
 }
 
 type StoredNodeRow = {
@@ -969,7 +970,15 @@ export default {
         }
       });
     }
+    if (url.pathname === "/legacy") {
+      return new Response(buildPaPwaHtml(), {
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }
+      });
+    }
     if (url.pathname === "/" || url.pathname === "/index.html") {
+      if (env.ASSETS) {
+        return env.ASSETS.fetch(request);
+      }
       return new Response(buildPaPwaHtml(), {
         headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }
       });

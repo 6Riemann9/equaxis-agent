@@ -8,8 +8,10 @@ import type {
   PaRemoteDiffFileResult,
   PaRemoteDiffOverview,
   PaRemoteDispatchResult,
+  PaRemoteFilesListResult,
   PaRemoteHistoryResult,
   PaRemoteModelsResult,
+  PaRemoteReadFileResult,
   PaRemoteResolveApprovalInput,
   PaRemoteSessionSummary,
   PaResumeSessionResult,
@@ -233,6 +235,54 @@ export async function remoteGetDiffFileOp(
     patch: String(data.patch ?? ""),
     truncated: Boolean(data.truncated),
     totalBytes: Number(data.totalBytes ?? 0)
+  };
+}
+
+export async function remoteListFilesOp(
+  sendRemoteCommand: RemoteCommandSender,
+  params: { nodeId: string; cwd?: string; dirPath?: string; maxDepth?: number }
+): Promise<PaRemoteFilesListResult> {
+  const res = await sendRemoteCommand(params.nodeId, "list_files", {
+    ...(params.cwd ? { cwd: params.cwd } : {}),
+    ...(params.dirPath ? { dirPath: params.dirPath } : {}),
+    ...(params.maxDepth !== undefined ? { maxDepth: params.maxDepth } : {})
+  });
+  const data = (res.data ?? {}) as Partial<PaRemoteFilesListResult>;
+  if (!res.ok) {
+    return {
+      ok: false,
+      dirPath: String(data.dirPath ?? params.dirPath ?? ""),
+      nodes: Array.isArray(data.nodes) ? data.nodes : [],
+      error: String(res.error ?? data.error ?? "Failed to list remote files")
+    };
+  }
+  return {
+    ok: data.ok !== false,
+    ...(typeof data.root === "string" ? { root: data.root } : {}),
+    dirPath: String(data.dirPath ?? params.dirPath ?? ""),
+    nodes: Array.isArray(data.nodes) ? data.nodes : [],
+    ...(typeof data.truncated === "boolean" ? { truncated: data.truncated } : {})
+  };
+}
+
+export async function remoteReadFileOp(
+  sendRemoteCommand: RemoteCommandSender,
+  params: { nodeId: string; cwd?: string; filePath: string }
+): Promise<PaRemoteReadFileResult> {
+  const res = await sendRemoteCommand(params.nodeId, "read_file", {
+    ...(params.cwd ? { cwd: params.cwd } : {}),
+    filePath: params.filePath
+  });
+  const data = (res.data ?? {}) as Partial<PaRemoteReadFileResult>;
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: String(res.error ?? data.error ?? "Failed to read remote file")
+    };
+  }
+  return {
+    ok: data.ok !== false,
+    ...(data.file ? { file: data.file } : {})
   };
 }
 

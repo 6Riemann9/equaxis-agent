@@ -17,6 +17,15 @@ const lsG=(k,fb="")=>{try{return localStorage.getItem(k)||fb;}catch{return fb;}}
 const lsS=(k,v)=>{try{v?localStorage.setItem(k,v):localStorage.removeItem(k);return true;}catch{return false;}};
 const B=(c,a,t)=>'<button type="button" class="'+c+'" '+a+">"+t+"</button>";
 const G=(c,t)=>'<span class="bd '+c+'">'+t+"</span>";
+const ico=(p,s=14,c="")=>'<svg class="ico'+(c?" "+c:"")+'" viewBox="0 0 24 24" width="'+s+'" height="'+s+'" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+p+"</svg>";
+const icoZap=(s=12)=>ico('<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>',s);
+const icoCopy=(s=12)=>ico('<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',s);
+const icoCheck=(s=12)=>ico('<path d="M20 6 9 17l-5-5"/>',s);
+const icoChev=(op,s=13)=>ico('<path d="m9 18 6-6-6-6"/>',s,"chev"+(op?" op":""));
+const icoTool=(s=13)=>ico('<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',s,"tb-ic");
+const icoSpark=(s=13)=>ico('<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>',s,"fb-ic");
+const icoMic=(s=16)=>ico('<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/>',s);
+const icoMicStop=(s=16)=>ico('<circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1"/>',s);
 
 let tok=lsG("eq.pa.token"),relayOv=lsG("eq.pa.relay");
 let devId=lsG("eq.pa.devId");
@@ -49,7 +58,22 @@ function applyTheme(t){
 }
 applyTheme(theme);
 
-let ws=null,connGen=0,retryMs=500,conn="idle",seq=0,follow=true,ttmr=null,stmr=null,reconnTmr=null,pingTmr=null,missedPongs=0,drOpen=false,navGen=0,composing=false,draftTmr=null;
+let ws=null,connGen=0,retryMs=500,conn="idle",seq=0,follow=true,ttmr=null,stmr=null,reconnTmr=null,pingTmr=null,missedPongs=0,drOpen=false,sbCollapsed=lsG("eq.pa.sbCollapsed")==="1",navGen=0,composing=false,draftTmr=null;
+const isDesktop=()=>window.matchMedia("(min-width:1024px)").matches;
+const isWideDiff=()=>window.matchMedia("(min-width:1280px)").matches;
+function syncShell(){
+  const appEl=$("appRoot")||document.querySelector(".app");
+  const ok=Boolean(tok),desk=isDesktop(),wide=isWideDiff();
+  if(appEl){
+    appEl.classList.toggle("is-auth",!ok);
+    appEl.classList.toggle("sidebar-collapsed",Boolean(ok&&sbCollapsed));
+    appEl.classList.toggle("diff-open",Boolean(ok&&diff.open));
+  }
+  $("sidebarDrawer")?.classList.toggle("open",Boolean(ok&&!desk&&drOpen));
+  $("diffDrawer")?.classList.toggle("open",Boolean(ok&&diff.open));
+  $("backdrop")?.classList.toggle("open",Boolean(ok&&((!desk&&drOpen)||(diff.open&&!wide))));
+  $("btnDrawer")?.setAttribute("aria-expanded",String(desk?!sbCollapsed:drOpen));
+}
 let rtcPref=lsG("eq.pa.rtc","on")!=="off",rtc=null;
 const RTC_READONLY=new Set(["get_status","list_sessions","get_session_history","get_models","get_diff","get_diff_file","resume_session","dispatch_status","prewarm"]);
 let fleet={nodes:[],offlineQueue:[]},nid=lsG("eq.pa.node"),manualOfflineNid="",mode="default";
@@ -67,8 +91,20 @@ let cSeq=0,cMap={},diff={open:false,loading:false,nid:"",cwd:"",branch:"",status
 function saveOutbox(){return lsS("eq.pa.outbox",JSON.stringify(outbox.slice(-30)));}
 function putC(t){const k="k"+(++cSeq);cMap[k]=t;const ks=Object.keys(cMap);if(ks.length>450)delete cMap[ks[0]];return k;}
 function toast(m,ms=2400){const e=$("toast");if(!e)return;e.textContent=m;e.classList.remove("hidden");clearTimeout(ttmr);ttmr=setTimeout(()=>e.classList.add("hidden"),ms);}
-function copyTx(t){if(navigator.clipboard?.writeText)navigator.clipboard.writeText(t).then(()=>toast("已复制")).catch(()=>fbCopy(t));else fbCopy(t);}
-function fbCopy(t){const a=document.createElement("textarea");a.value=t;a.style.cssText="position:fixed;opacity:0;left:-9999px";document.body.appendChild(a);a.select();try{document.execCommand("copy");toast("已复制");}catch{toast("复制失败");}document.body.removeChild(a);}
+function markCopied(btn){
+  if(!btn)return;
+  if(!btn._origHtml)btn._origHtml=btn.innerHTML;
+  clearTimeout(btn._cpTmr);
+  btn.classList.add("is-copied");
+  btn.innerHTML=icoCheck(12)+"<span>已复制</span>";
+  btn._cpTmr=setTimeout(()=>{btn.classList.remove("is-copied");if(btn._origHtml)btn.innerHTML=btn._origHtml;},1600);
+}
+function copyTx(t,btn){
+  const ok=()=>{toast("已复制");markCopied(btn);};
+  if(navigator.clipboard?.writeText)navigator.clipboard.writeText(t).then(ok).catch(()=>fbCopy(t,btn));
+  else fbCopy(t,btn);
+}
+function fbCopy(t,btn){const a=document.createElement("textarea");a.value=t;a.style.cssText="position:fixed;opacity:0;left:-9999px";document.body.appendChild(a);a.select();try{document.execCommand("copy");toast("已复制");markCopied(btn);}catch{toast("复制失败");}document.body.removeChild(a);}
 const baseUrl=()=>(relayOv||DR||location.origin).replace(/\\/+$/,"");
 const wsUrl=()=>{const u=new URL(baseUrl());u.protocol=u.protocol==="https:"?"wss:":"ws:";u.pathname=u.pathname.replace(/\\/+$/,"")+"/ws/client";u.searchParams.set("token",tok);return u.toString();};
 const curN=()=>fleet.nodes.find(n=>n.nodeId===nid)||fleet.nodes[0]||null;
@@ -143,21 +179,68 @@ function rInl(es){
   s=s.replace(/\\*\\*([^*]+)\\*\\*/g,"<strong>$1</strong>").replace(/~~([^~]+)~~/g,"<del>$1</del>").replace(/(^|[^\\w*])\\*([^\\n*]+)\\*(?!\\w)/g,"$1<em>$2</em>");
   return s.replace(/\\x01I(\\d+)\\x01/g,(_,i)=>'<code class="ic">'+ic[Number(i)]+"</code>");
 }
+function splitTbl(ln){
+  let s=ln.trim();
+  if(s.startsWith("|"))s=s.slice(1);
+  if(s.endsWith("|")&&!s.endsWith("\\\\|"))s=s.slice(0,-1);
+  const out=[];let cur="",inC=false;
+  for(let i=0;i<s.length;i++){
+    const ch=s[i];
+    if(ch==="\\\`"){inC=!inC;cur+=ch;}
+    else if(ch==="|"&&!inC&&s[i-1]!=="\\\\"){out.push(cur.trim());cur="";}
+    else cur+=ch;
+  }
+  out.push(cur.trim());
+  return out;
+}
+function isTblSep(ln){
+  if(!ln.includes("|"))return false;
+  const cells=splitTbl(ln);
+  return cells.length>=1&&cells.every(c=>/^:?-{2,}:?$/.test(c))&&(cells.length>=2||ln.trim().startsWith("|"));
+}
 function rMd(raw){
   if(!raw)return "";
   const bl=[];
-  let src=String(raw).replace(/\\x01/g,"").replace(/\\\`\\\`\\\`([^\\n\\\`]*)\\n([\\s\\S]*?)\\\`\\\`\\\`/g,(_,l,c)=>{bl.push({l:(l||"text").trim(),c:c.replace(/\\n$/,"")});return "\\n\\x01B"+(bl.length-1)+"\\x01\\n";});
-  src=src.replace(/\\\`\\\`\\\`([^\\n\\\`]*)\\n([\\s\\S]*)$/g,(_,l,c)=>{bl.push({l:(l||"text").trim(),c});return "\\n\\x01B"+(bl.length-1)+"\\x01\\n";});
+  let src=String(raw).replace(/\\x01/g,"").replace(/\\\`\\\`\\\`([^\\n\\\`]*)\\r?\\n([\\s\\S]*?)\\\`\\\`\\\`/g,(_,l,c)=>{bl.push({l:(l||"text").trim(),c:c.replace(/\\r?\\n$/,"")});return "\\n\\x01B"+(bl.length-1)+"\\x01\\n";});
+  src=src.replace(/\\\`\\\`\\\`([^\\n\\\`]*)\\r?\\n([\\s\\S]*)$/g,(_,l,c)=>{bl.push({l:(l||"text").trim(),c});return "\\n\\x01B"+(bl.length-1)+"\\x01\\n";});
   const lns=esc(src).split(/\\r?\\n/);let o="",lt="",p=[];
-  const fl=()=>{if(p.length){o+="<p>"+p.map(rInl).join("<br/>")+"</p>";p=[];}},cl=()=>{if(lt){o+="</"+lt+">";lt="";}};
+  const fl=()=>{if(p.length){o+="<p>"+p.map(rInl).join("<br/>")+"</p>";p=[];}},cl=()=>{if(lt){o+="</"+(lt==="ult"?"ul":lt)+">";lt="";}};
   for(let i=0;i<lns.length;i++){
     const ln=lns[i],cb=/^\\s*\\x01B(\\d+)\\x01\\s*$/.exec(ln);
-    if(cb){fl();cl();const b=bl[Number(cb[1])];o+='<div class="cw"><div class="chd"><span>'+esc(b.l)+"</span>"+B("cb",'data-copy-idx="'+putC(b.c)+'"',"复制")+"</div><pre><code>"+esc(b.c)+"</code></pre></div>";continue;}
+    if(cb){fl();cl();const b=bl[Number(cb[1])];o+='<div class="cw"><div class="chd"><span class="c-lang">'+esc(b.l)+"</span>"+B("cb",'data-copy-idx="'+putC(b.c)+'" aria-label="复制代码"',icoCopy(12)+"<span>复制</span>")+"</div><pre><code>"+esc(b.c)+"</code></pre></div>";continue;}
     if(!ln.trim()){fl();cl();continue;}
-    const h=/^(#{1,3})\\s+(.+)$/.exec(ln);if(h){fl();cl();o+="<h"+h[1].length+">"+rInl(h[2])+"</h"+h[1].length+">";continue;}
+    const h=/^(#{1,4})\\s+(.+)$/.exec(ln);if(h){fl();cl();o+="<h"+h[1].length+">"+rInl(h[2])+"</h"+h[1].length+">";continue;}
     if(/^(-{3,}|\\*{3,})$/.test(ln.trim())){fl();cl();o+="<hr/>";continue;}
-    if(ln.startsWith("&gt;")){fl();cl();const q=[ln.replace(/^&gt;\\s?/,"")];while(i+1<lns.length&&lns[i+1].startsWith("&gt;")){i++;q.push(lns[i].replace(/^&gt;\\s?/,""));}o+="<blockquote>"+q.map(rInl).join("<br/>")+"</blockquote>";continue;}
-    const ul=/^\\s*[-*]\\s+(.+)$/.exec(ln);if(ul){fl();if(lt!=="ul"){cl();lt="ul";o+="<ul>";}o+="<li>"+rInl(ul[1])+"</li>";continue;}
+    if(ln.trimStart().startsWith("&gt;")){fl();cl();const q=[ln.trimStart().replace(/^&gt;\\s?/,"")];while(i+1<lns.length&&lns[i+1].trimStart().startsWith("&gt;")){i++;q.push(lns[i].trimStart().replace(/^&gt;\\s?/,""));}o+="<blockquote>"+q.map(rInl).join("<br/>")+"</blockquote>";continue;}
+    if(i+1<lns.length&&ln.includes("|")&&isTblSep(lns[i+1])){
+      fl();cl();
+      const hd=splitTbl(ln),al=splitTbl(lns[i+1]).map(c=>c.startsWith(":")&&c.endsWith(":")?"center":c.endsWith(":")?"right":c.startsWith(":")?"left":"");
+      i+=2;
+      let th="<thead><tr>"+hd.map((c,idx)=>"<th"+(al[idx]?' style="text-align:'+al[idx]+'"':"")+">"+rInl(c)+"</th>").join("")+"</tr></thead>";
+      let tb="";
+      while(i<lns.length&&lns[i].trim()&&lns[i].includes("|")&&!/^\\s*\\x01B\\d+\\x01\\s*$/.test(lns[i])&&!/^(#{1,4})\\s+/.test(lns[i])&&!lns[i].trimStart().startsWith("&gt;")){
+        const row=splitTbl(lns[i]);
+        tb+="<tr>"+hd.map((_,idx)=>"<td"+(al[idx]?' style="text-align:'+al[idx]+'"':"")+">"+rInl(row[idx]??"")+"</td>").join("")+"</tr>";
+        i++;
+      }
+      i--;
+      o+='<div class="md-tw"><table>'+th+"<tbody>"+tb+"</tbody></table></div>";
+      continue;
+    }
+    const ul=/^\\s*[-*+]\\s+(.+)$/.exec(ln);
+    if(ul){
+      fl();
+      const tk=/^\\[( |x|X)\\](?:\\s+(.*))?$/.exec(ul[1]);
+      if(tk){
+        if(lt!=="ult"){cl();lt="ult";o+='<ul class="md-tl">';}
+        const done=tk[1].toLowerCase()==="x";
+        o+='<li class="md-ti'+(done?" is-done":"")+'" data-checked="'+done+'"><span class="md-chk'+(done?" is-done":"")+'" aria-hidden="true">'+(done?icoCheck(11):"")+'</span><span class="md-tt">'+rInl(tk[2]||"")+"</span></li>";
+      }else{
+        if(lt!=="ul"){cl();lt="ul";o+="<ul>";}
+        o+="<li>"+rInl(ul[1])+"</li>";
+      }
+      continue;
+    }
     const ol=/^\\s*\\d+\\.\\s+(.+)$/.exec(ln);if(ol){fl();if(lt!=="ol"){cl();lt="ol";o+="<ol>";}o+="<li>"+rInl(ol[1])+"</li>";continue;}
     cl();p.push(ln);
   }
@@ -177,15 +260,15 @@ function rTool(t){
   const st=t.status||"done",op=folds["t:"+t.id]!==undefined?folds["t:"+t.id]:(st==="error");
   const stL=st==="running"?"运行中":st==="error"?"失败":st==="aborted"?"已中止":"完成",stC=st==="running"?"acc":st==="error"?"dn":st==="aborted"?"warn":"ok";
   const out=op&&(t.output||t.argsSummary)?'<pre class="to">'+(t.argsSummary?"$ "+esc(t.argsSummary)+"\\n":"")+esc(t.output||"(无输出)")+(t.truncated?"\\n... [已截断]":"")+"</pre>":"";
-  const ask=t.askUser?.question?'<div class="kd"><b>问: '+esc(t.askUser.question)+'</b><span style="color:var(--accent-primary)">答: '+(t.askUser.cancelled?"已取消":esc(t.askUser.answer||"已确认"))+"</span></div>":"";
-  return '<div class="tc">'+B("tb",'data-toggle-tool="'+esc(t.id)+'" aria-expanded="'+op+'"','<div class="fx f1"><span class="dot '+(st==="running"?"ok pulse":st==="error"?"err":st==="aborted"?"warn":"")+'"></span><span class="tn">'+esc(t.name)+'</span><span class="mono sub trunc">'+esc(t.argsSummary||t.filePath||"")+'</span></div><div class="fx xs">'+dStat(t.diffAdded,t.diffRemoved)+(t.durationMs?'<span class="mono sub">'+esc(fd(t.durationMs))+"</span>":"")+G(stC,stL)+"<span>"+(op?"⌄":"›")+"</span></div>")+out+"</div>"+ask;
+  const ask=t.askUser?.question?'<div class="kd"><b class="kd-q">问: '+esc(t.askUser.question)+'</b><span class="kd-a">答: '+(t.askUser.cancelled?"已取消":esc(t.askUser.answer||"已确认"))+"</span></div>":"";
+  return '<div class="tc is-'+esc(st)+(op?" is-open":"")+'">'+B("tb",'data-toggle-tool="'+esc(t.id)+'" aria-expanded="'+op+'"','<span class="tb-l fx f1"><span class="dot '+(st==="running"?"ok pulse":st==="error"?"err":st==="aborted"?"warn":"")+'"></span>'+icoTool(13)+'<span class="tn">'+esc(t.name)+'</span><span class="ta mono sub trunc">'+esc(t.argsSummary||t.filePath||"")+'</span></span><span class="tb-r fx xs">'+dStat(t.diffAdded,t.diffRemoved)+(t.durationMs?'<span class="mono sub">'+esc(fd(t.durationMs))+"</span>":"")+G(stC,stL)+icoChev(op,13)+"</span>")+out+"</div>"+ask;
 }
 
 function rMsg(m){
   if(m.role==="user"){
     const ob=m.cmdId?outbox.find(x=>x.cmdId===m.cmdId):null;
     const stH=ob?'<div class="ob-st">'+G(ob.stage==="failed"?"dn":ob.stage==="received"||ob.stage==="bound"?"ok":"warn",stageLabel(ob.stage))+(ob.stage==="failed"||ob.stage==="sending"?B("btn sm",'data-check-cmd="'+esc(ob.cmdId)+'"',"核对状态"):"")+"</div>":"";
-    return '<div class="col" style="align-items:flex-end;gap:2px" data-mid="'+esc(m.id)+'"><div class="mu">'+esc(m.text)+"</div>"+stH+"</div>";
+    return '<div class="mu-w col" data-mid="'+esc(m.id)+'"><div class="mu">'+esc(m.text)+"</div>"+stH+"</div>";
   }
   if(m.role==="system"){
     if(m.retryCmdId){
@@ -197,14 +280,14 @@ function rMsg(m){
   let kHtml="";
   if(hasK){
     const pv=m.thinking.replace(/\\s+/g," ").trim().slice(0,56);
-    kHtml=B("fb",'data-toggle-think="'+esc(m.id)+'" aria-expanded="'+kOp+'"','<span class="trunc"><span class="dot '+(kSt?"ok pulse":"")+'" style="margin-right:6px"></span>'+(kSt?"正在思考":"思考过程")+(kOp||!pv?"":" · "+esc(pv))+'</span><span class="mono xs">'+m.thinking.length+" 字 "+(kOp?"⌄":"›")+"</span>")+(kOp?'<div class="kb">'+esc(m.thinking)+"</div>":"");
+    kHtml='<div class="kf'+(kOp?" is-open":"")+(kSt?" is-streaming":"")+'">'+B("fb",'data-toggle-think="'+esc(m.id)+'" aria-expanded="'+kOp+'"','<span class="fb-l fx f1">'+(kSt?'<span class="dot ok pulse"></span>':icoSpark(13))+'<span class="fb-t">'+(kSt?"正在思考":"思考过程")+'</span>'+(!kOp&&pv?'<span class="fb-pv trunc">'+esc(pv)+"</span>":"")+'</span><span class="fb-r fx xs"><span class="mono xs">'+m.thinking.length+" 字</span>"+icoChev(kOp,13)+"</span>")+(kOp?'<div class="kb">'+esc(m.thinking)+"</div>":"")+"</div>";
   }
   const tHtml=(m.tools||[]).map(rTool).join("");
   let body="",cId="";
   if(m.text?.trim()){cId=putC(m.text);body='<div class="md">'+rMd(m.text)+"</div>";}
-  else if(m.streaming&&!hasK&&!m.tools?.length)body='<div class="sub">正在生成响应...</div>';
+  else if(m.streaming&&!hasK&&!m.tools?.length)body='<div class="ma-wait sub"><span class="dot ok pulse"></span><span>正在生成响应...</span></div>';
   const note=m.aborted?G("warn","已中止"):m.planPending?G("acc","计划待确认"):"";
-  return '<div class="ma" data-mid="'+esc(m.id)+'"><div class="fxb"><div class="mab">'+eqMark(18,Boolean(m.streaming))+"<span>Equaxis</span>"+(m.modelLabel?G("mono",esc(m.modelLabel)):"")+note+'</div><div class="fx sub">'+(cId?B("mc",'data-copy-idx="'+cId+'"',"复制"):"")+"<span>"+esc(ft(m.timestamp))+"</span></div></div>"+kHtml+tHtml+body+"</div>";
+  return '<div class="ma'+(m.streaming?" is-streaming":"")+'" data-mid="'+esc(m.id)+'"><div class="fxb ma-hd"><div class="mab">'+eqMark(18,Boolean(m.streaming))+'<span class="ma-who">Equaxis</span>'+(m.modelLabel?G("mono",esc(m.modelLabel)):"")+note+'</div><div class="fx sub ma-meta">'+(cId?B("mc",'data-copy-idx="'+cId+'" aria-label="复制回复"',icoCopy(12)+"<span>复制</span>"):"")+'<span class="ma-ts">'+esc(ft(m.timestamp))+"</span></div></div>"+kHtml+tHtml+body+"</div>";
 }
 
 function patchMsg(m){
@@ -248,6 +331,11 @@ function pickActiveNode(){
 }
 
 function rAuth(){
+  if($("topNodeName"))$("topNodeName").textContent="Equaxis PA";
+  $("drawerBadgeDot")?.classList.add("hidden");
+  $("diffBadge")?.classList.add("hidden");
+  $("btnDiff")?.classList.remove("hdif");
+  $("topLogo")?.classList.remove("eq-mark-thinking");
   $("relayOriginHint").textContent="当前中继: "+baseUrl();
   const pending=Boolean(pairState);
   $("pairPendingCard").classList.toggle("hidden",!pending);
@@ -275,8 +363,7 @@ function rTransport(){
   if(tp){
     const direct=Boolean(rtc&&rtc.open&&rtc.nid===nid);
     tp.textContent=direct?"直连":"中继";
-    tp.style.color=direct?"var(--status-ok)":"var(--text-muted)";
-    tp.style.borderColor=direct?"var(--status-ok)":"var(--border-subtle)";
+    tp.classList.toggle("is-direct",direct);
   }
   const tb=$("btnToggleRtc");
   if(tb)tb.textContent="WebRTC 直连加速："+(rtcPref?"已开启":"已关闭");
@@ -369,19 +456,19 @@ function rApps(){
   const z=$("approvalZone"),items=[];
   for(const n of fleet.nodes)for(const a of getApps(n))items.push({n,a});
   z.classList.toggle("hidden",!items.length);if(!items.length){z.innerHTML="";return;}
-  z.innerHTML=items.map(({n,a})=>{
+  z.innerHTML='<div class="az-in">'+items.map(({n,a})=>{
     const dis=busyA[a.id]?"disabled":"",at='data-n="'+esc(n.nodeId)+'" data-s="'+esc(a.sessionId)+'" data-id="'+esc(a.id)+'"';
     if(a.interactionKind==="ask_user"||a.toolName==="ask_user"){
       const opts=(a.options||[]).map(parseOpt),q=a.reason?.trim()||a.summary||"请确认下一步操作",dr=askD[a.id]||"";
-      const oH=opts.length?'<div class="col">'+opts.map((o,i)=>B("ko"+(o.rec?" rec":""),dis+' data-ask-opt="'+i+'" '+at,'<span class="kn">'+(i+1)+'</span><div class="f1"><div class="sm-b">'+esc(o.label)+(o.rec?G("acc","推荐"):"")+"</div>"+(o.desc?'<div class="sub">'+esc(o.desc)+"</div>":"")+"</div>")).join("")+"</div>":"";
-      const cH=a.dialogMethod==="confirm"&&!opts.length?'<div class="fx fw">'+B("btn pri sm",dis+' data-app="approve" '+at,"确认")+B("btn dn sm",dis+' data-app="deny" '+at,"取消")+"</div>":"";
-      const iH=a.dialogMethod==="confirm"&&!opts.length?"":'<div class="fx"><input class="inp" style="padding:6px 9px;font-size:12.5px" data-ask-input="'+esc(a.id)+'" value="'+esc(dr)+'" placeholder="'+esc(a.placeholder||"输入自定义回复...")+'" />'+B("btn pri sm",dis+' data-ask-send="'+esc(a.id)+'" data-n="'+esc(n.nodeId)+'" data-s="'+esc(a.sessionId)+'"',"提交")+"</div>";
-      return '<div class="kc"><div class="fxb"><div class="fx">'+G("acc","智能体提问")+'<span class="sub">'+esc(n.name||n.nodeId)+"</span></div>"+B("btn sm",dis+' data-app="deny" '+at,"跳过")+'</div><div class="sm-b" style="color:var(--text-strong)">'+esc(q)+"</div>"+oH+cH+iH+"</div>";
+      const oH=opts.length?'<div class="kc-opts col">'+opts.map((o,i)=>B("ko"+(o.rec?" rec":""),dis+' data-ask-opt="'+i+'" '+at,'<span class="kn">'+(i+1)+'</span><span class="ko-b f1"><span class="ko-t sm-b">'+esc(o.label)+(o.rec?G("acc","推荐"):"")+"</span>"+(o.desc?'<span class="ko-d sub">'+esc(o.desc)+"</span>":"")+"</span>")).join("")+"</div>":"";
+      const cH=a.dialogMethod==="confirm"&&!opts.length?'<div class="kc-form fx fw">'+B("btn pri sm",dis+' data-app="approve" '+at,"确认")+B("btn dn sm",dis+' data-app="deny" '+at,"取消")+"</div>":"";
+      const iH=a.dialogMethod==="confirm"&&!opts.length?"":'<div class="kc-form fx"><input class="inp kc-inp" data-ask-input="'+esc(a.id)+'" value="'+esc(dr)+'" placeholder="'+esc(a.placeholder||"输入自定义回复...")+'" />'+B("btn pri sm",dis+' data-ask-send="'+esc(a.id)+'" data-n="'+esc(n.nodeId)+'" data-s="'+esc(a.sessionId)+'"',"提交")+"</div>";
+      return '<div class="kc"><div class="kc-hd fxb"><div class="fx">'+G("acc","智能体提问")+'<span class="sub">'+esc(n.name||n.nodeId)+"</span></div>"+B("btn sm",dis+' data-app="deny" '+at,"跳过")+'</div><div class="kc-q sm-b">'+esc(q)+"</div>"+oH+cH+iH+"</div>";
     }
     const r=String(a.risk||"medium").toLowerCase(),rc=r==="low"?"ok":r==="medium"?"warn":"dn",blk=r==="blocked";
     const sBtn=a.rememberForSession!==false&&!a.isEscalation&&!blk?B("btn acc sm",dis+' data-app="approve_session" '+at,"本会话放行"):"";
-    return '<div class="ac"><div class="fx fw">'+G("warn","审批请求")+'<strong class="sm-b">'+esc(n.name||n.nodeId)+"</strong>"+G("mono",esc(a.toolName))+G(rc,esc(r.toUpperCase()))+"</div>"+(a.summary?'<div class="asum">'+esc(a.summary)+"</div>":"")+(a.reason&&a.reason!==a.summary?'<div class="sub">'+esc(a.reason)+"</div>":"")+'<div class="fx fw">'+B("btn ok sm",(dis||blk?"disabled":"")+' data-app="approve" '+at,"允许一次")+sBtn+B("btn dn sm",dis+' data-app="deny" '+at,"拒绝")+"</div></div>";
-  }).join("");
+    return '<div class="ac"><div class="ac-hd fx fw">'+G("warn","审批请求")+'<strong class="sm-b">'+esc(n.name||n.nodeId)+"</strong>"+G("mono",esc(a.toolName))+G(rc,esc(r.toUpperCase()))+"</div>"+(a.summary?'<div class="asum">'+esc(a.summary)+"</div>":"")+(a.reason&&a.reason!==a.summary?'<div class="ac-rsn sub">'+esc(a.reason)+"</div>":"")+'<div class="ac-act fx fw">'+B("btn ok sm",(dis||blk?"disabled":"")+' data-app="approve" '+at,"允许一次")+sBtn+B("btn dn sm",dis+' data-app="deny" '+at,"拒绝")+"</div></div>";
+  }).join("")+"</div>";
 }
 
 function mergeS(cur){
@@ -404,7 +491,7 @@ function rSide(){
   $("fleetCount").textContent=onN+"/"+nodes.length+" 在线";
   $("fleetList").innerHTML=nodes.length?nodes.map(n=>{
     const act=n.nodeId===nid?" act":"",off=n.online?"":" off",apps=getApps(n).length;
-    return B("nr"+act+off,'data-nid="'+esc(n.nodeId)+'"','<div class="fx f1"><span class="dot '+(n.online?(apps?"warn":"ok"):"")+'"></span><div class="f1"><div class="sm-b trunc">'+esc(n.name||n.nodeId)+'</div><div class="sub" style="font-size:10.5px">'+esc(n.platform||"")+(n.online?" · 在线":" · 离线")+'</div></div></div><div class="fx xs">'+(n.online&&n.warmPool?.ready?G("ok","⚡热"):"")+(n.runningCount>0?G("acc","运行 "+n.runningCount):"")+(apps>0?G("dn","审批 "+apps):"")+"</div>");
+    return B("nr"+act+off,'data-nid="'+esc(n.nodeId)+'"','<span class="fx f1"><span class="dot '+(n.online?(apps?"warn":"ok"):"")+'"></span><span class="f1 nr-b"><span class="sm-b trunc">'+esc(n.name||n.nodeId)+'</span><span class="sub nr-sub">'+esc(n.platform||"")+(n.online?" · 在线":" · 离线")+'</span></span></span><span class="fx xs">'+(n.online&&n.warmPool?.ready?G("ok",icoZap(11)+"<span>热池</span>"):"")+(n.runningCount>0?G("acc","运行 "+n.runningCount):"")+(apps>0?G("dn","审批 "+apps):"")+"</span>");
   }).join(""):'<div class="sub">暂无接入设备，请在电脑「远控设置」开启</div>';
 
   const cur=curN(),projs=cur?.projects||[],sel=$("projectSelect"),prev=sel.value||pByN[cur?.nodeId||""]||"";
@@ -413,7 +500,7 @@ function rSide(){
   if(cur?.nodeId&&sel.value){pByN[cur.nodeId]=sel.value;lsS("eq.pa.projs",JSON.stringify(pByN));}
 
   const wp=cur?.warmPool||{},cwd=curCwd(),wm=Boolean(wp.ready&&(!wp.cwd||!cwd||np(wp.cwd)===np(cwd)));
-  $("warmSummary").textContent=cur?.online?(wp.ready?(wm?"⚡ 当前项目热池就绪（命中 "+(wp.hits||0)+" 次）":"⚡ 其他目录已预热，切换可重热"):(wp.warming?"⚡ 正在后台预热中...":"热池未预热（点击 ⚡ 立即预热）")):"当前节点离线";
+  $("warmSummary").textContent=cur?.online?(wp.ready?(wm?"当前项目热池就绪（命中 "+(wp.hits||0)+" 次）":"其他目录已预热，切换可重热"):(wp.warming?"正在后台预热中...":"热池未预热（点击预热立即就绪）")):"当前节点离线";
 
   const merged=mergeS(cur),q=($("sessionSearch")?.value||"").trim().toLowerCase();
   const fil=q?merged.filter(s=>(s.title+" "+s.preview+" "+s.sessionId+" "+s.cwd).toLowerCase().includes(q)):merged;
@@ -421,14 +508,14 @@ function rSide(){
   $("sessionList").innerHTML=fil.length?fil.map(s=>{
     const isA=s.sessionId===aSid||(aFile&&s.sessionFile&&np(s.sessionFile)===np(aFile));
     const st=s.pendingApprovalCount>0?G("warn","待审批"):s.isRunning?G("ok",'<span class="dot ok pulse"></span>运行中'):"";
-    return '<div class="si'+(isA?" act":"")+'">'+B("sm-n",'data-sid="'+esc(s.sessionId)+'" data-sfile="'+esc(s.sessionFile||"")+'" data-scwd="'+esc(s.cwd||"")+'"','<div class="sm-b trunc">'+esc(s.title||s.sessionId)+"</div>"+(s.preview?'<div class="sub trunc" style="font-size:11.5px">'+esc(s.preview)+"</div>":"")+'<div class="sm-m">'+st+"<span>"+esc(bn(s.cwd))+"</span><span>"+esc(ft(s.updatedAt||s.startedAt))+"</span>"+(s.modelLabel?G("mono",esc(s.modelLabel)):"")+"</div>")+(s.isRunning?B("btn dn sm",'data-stop="'+esc(s.sessionId)+'"',"停"):"")+"</div>";
-  }).join(""):'<div class="sub" style="padding:12px 4px;text-align:center">'+(cur?.online?"暂无匹配会话，点击「新对话」开始":"节点离线，指令将加入离线队列")+"</div>";
+    return '<div class="si'+(isA?" act":"")+'">'+B("sm-n",'data-sid="'+esc(s.sessionId)+'" data-sfile="'+esc(s.sessionFile||"")+'" data-scwd="'+esc(s.cwd||"")+'"','<span class="sm-b trunc">'+esc(s.title||s.sessionId)+"</span>"+(s.preview?'<span class="sub trunc sm-pv">'+esc(s.preview)+"</span>":"")+'<span class="sm-m">'+st+"<span>"+esc(bn(s.cwd))+"</span><span>"+esc(ft(s.updatedAt||s.startedAt))+"</span>"+(s.modelLabel?G("mono",esc(s.modelLabel)):"")+"</span>")+(s.isRunning?B("btn dn sm si-stop",'data-stop="'+esc(s.sessionId)+'"',"停"):"")+"</div>";
+  }).join(""):'<div class="sub sb-empty">'+(cur?.online?"暂无匹配会话，点击「新对话」开始":"节点离线，指令将加入离线队列")+"</div>";
 
   const oq=fleet.offlineQueue||[];
   $("offlineBox").classList.toggle("hidden",!oq.length);$("offlineCount").textContent=String(oq.length);
   $("offlineList").innerHTML=oq.map(it=>{
     const nd=fleet.nodes.find(n=>n.nodeId===it.nodeId);
-    return '<div class="oq"><div class="f1"><div class="sm-b">['+esc(nd?.name||it.nodeId)+"] "+(it.status==="delivering"?G("warn","投递中"):nd?.online?G("ok","已上线"):G("","离线等待"))+'</div><div class="sub trunc">'+esc(it.payload?.prompt||"")+'</div></div><div class="fx">'+(nd?.online?B("btn pri sm",'data-qrun="'+esc(it.id)+'"',"执行"):"")+B("btn sm",'data-qdel="'+esc(it.id)+'"',"删")+"</div></div>";
+    return '<div class="oq"><div class="f1 oq-b"><div class="sm-b">['+esc(nd?.name||it.nodeId)+"] "+(it.status==="delivering"?G("warn","投递中"):nd?.online?G("ok","已上线"):G("","离线等待"))+'</div><div class="sub trunc">'+esc(it.payload?.prompt||"")+'</div></div><div class="fx oq-act">'+(nd?.online?B("btn pri sm",'data-qrun="'+esc(it.id)+'"',"执行"):"")+B("btn sm",'data-qdel="'+esc(it.id)+'"',"删")+"</div></div>";
   }).join("");
   rDevices();
 }
@@ -453,7 +540,7 @@ function rThread(){
     const cur=curN(),wp=cur?.warmPool||{},cwd=curCwd(),wOk=Boolean(cur?.online&&wp.ready&&(!wp.cwd||!cwd||np(wp.cwd)===np(cwd)));
     $("welcomeLogo")?.firstElementChild?.classList.toggle("eq-mark-thinking",Boolean(wp.warming||isRun()));
     $("welcomeTitle").textContent=cur?(cur.name||cur.nodeId)+" · "+(cwd?bn(cwd):"Equaxis"):"Equaxis 移动工作台";
-    $("welcomeStatus").textContent=cur?(cur.online?(wOk?"节点在线 · ⚡ 热池就绪":"节点在线 · 随时派单"):"节点离线 · 新指令将进入离线队列"):"等待接入 Equaxis 设备...";
+    $("welcomeStatus").textContent=cur?(cur.online?(wOk?"节点在线 · 热池就绪":"节点在线 · 随时派单"):"节点离线 · 新指令将进入离线队列"):"等待接入 Equaxis 设备...";
     $("btnOpenSessions").classList.toggle("hidden",mergeS(cur).length===0);
   }
   if(follow)scrollBot();
@@ -469,7 +556,8 @@ function rComp(){
   if(ck&&[...sel.options].some(o=>o.value===ck))sel.value=ck;
   const cur=curN(),wp=cur?.warmPool||{},cwd=curCwd(),wm=Boolean(cur?.online&&wp.ready&&(!wp.cwd||!cwd||np(wp.cwd)===np(cwd)));
   const p=$("warmPill");p.className="wp"+(wm?" ok":wp.warming?" warn":"");
-  p.textContent=!cur?.online?"离线队列":wm?"⚡ 热池就绪":wp.warming?"⚡ 预热中":"⚡ 预热";
+  const wl=!cur?.online?"离线队列":wm?"热池就绪":wp.warming?"预热中":"预热";
+  p.innerHTML=(cur?.online?icoZap(12):"")+"<span>"+wl+"</span>";
   $("promptBox").placeholder=run?"输入纠偏指令（发送将 steer 当前运行）...":"向当前节点派发任务或提问...";
 }
 
@@ -494,6 +582,7 @@ function rAll(){
   const ok=Boolean(tok);
   $("authView").classList.toggle("hidden",ok);$("mainView").classList.toggle("hidden",!ok);
   $("composer").classList.toggle("hidden",!ok);$("btnLogout").classList.toggle("hidden",!ok);
+  syncShell();
   if(!ok){rAuth();return;}
   pickActiveNode();
   if(nid)lsS("eq.pa.node",nid);
@@ -705,7 +794,7 @@ function onCmdRes(f){
         sendCmd("list_sessions",{...(aCwd?{cwd:aCwd}:{}),limit:30});
       }
       if(!req?.meta?.boundShown){
-        toast(d.reused?"⚡ 同会话续聊":d.warmHit?"⚡ 热池命中":"已派发");
+        toast(d.reused?"同会话续聊":d.warmHit?"热池命中":"已派发");
       }
       rAll();return;
     }
@@ -713,7 +802,7 @@ function onCmdRes(f){
     return;
   }
   if(ac==="set_mode"||ac==="set_model"){toast(f.ok?(ac==="set_mode"?"已切换权限模式":"已切换模型"):(f.error||"切换失败"));return;}
-  if(ac==="prewarm"){toast(f.ok?(d.warmPool?.ready||d.reusedWarm?"⚡ 热池就绪":"⚡ 预热已完成"):(f.error||"预热失败"));return;}
+  if(ac==="prewarm"){toast(f.ok?(d.warmPool?.ready||d.reusedWarm?"热池就绪":"预热已完成"):(f.error||"预热失败"));return;}
   if(ac==="get_diff"){
     diff.loading=false;if(!f.ok){diff.err=f.error||"拉取失败";rDiff();return;}
     diff.err="";diff.branch=d.branch||"";diff.status=d.status||"";
@@ -839,15 +928,25 @@ function connectWs(){
   };
 }
 
-function setDr(o){drOpen=o;$("sidebarDrawer").classList.toggle("open",o);if(o){diff.open=false;$("diffDrawer").classList.remove("open");$("backdrop").classList.add("open");}else if(!diff.open)$("backdrop").classList.remove("open");}
-function openDiff(){setDr(false);diff={...diff,open:true,loading:true,nid,cwd:curCwd(),err:""};$("backdrop").classList.add("open");rDiff();sendCmd("get_diff",{cwd:diff.cwd});}
-function closeAll(){drOpen=false;diff.open=false;$("sidebarDrawer").classList.remove("open");$("diffDrawer").classList.remove("open");$("backdrop").classList.remove("open");}
-function newChat(){flushDraft();navGen++;aSid="";aFile="";aCwd=curCwd();follow=true;closeAll();rAll();restoreDraft();$("promptBox")?.focus();}
+function setDr(o){drOpen=o;if(o&&!isWideDiff())diff.open=false;syncShell();}
+function toggleSidebar(){
+  if(isDesktop()){
+    sbCollapsed=!sbCollapsed;lsS("eq.pa.sbCollapsed",sbCollapsed?"1":"");syncShell();
+    if(!sbCollapsed)refreshDevices();
+  }else{
+    setDr(!drOpen);
+    if(drOpen)refreshDevices();
+  }
+}
+function openDiff(){if(!isDesktop())drOpen=false;diff={...diff,open:true,loading:true,nid,cwd:curCwd(),err:""};rDiff();syncShell();sendCmd("get_diff",{cwd:diff.cwd});}
+function closeAll(){drOpen=false;diff.open=false;syncShell();}
+function closeOverlays(){if(!isDesktop())drOpen=false;if(!isWideDiff())diff.open=false;syncShell();}
+function newChat(){flushDraft();navGen++;aSid="";aFile="";aCwd=curCwd();follow=true;closeOverlays();rAll();restoreDraft();$("promptBox")?.focus();}
 function selSess(sid,sf,cwd){
   flushDraft();navGen++;aSid=sid;aFile=sf||"";aCwd=cwd||curCwd();follow=true;
   if(cwd&&$("projectSelect")&&[...$("projectSelect").options].some(o=>o.value===cwd))$("projectSelect").value=cwd;
   const th=eTh(nid,sid);if(sf)th.sessionFile=sf;if(cwd)th.cwd=cwd;th.loadingHistory=true;
-  closeAll();rAll();restoreDraft();sendCmd("get_session_history",{sessionId:sid,...(sf?{sessionFile:sf}:{}),limit:40},{sessionId:sid});
+  closeOverlays();rAll();restoreDraft();sendCmd("get_session_history",{sessionId:sid,...(sf?{sessionFile:sf}:{}),limit:40},{sessionId:sid});
 }
 function submitComp(){
   const ta=$("promptBox"),tx=ta.value.trim();if(!tx||!nid)return;
@@ -898,12 +997,16 @@ $("btnConnect").onclick=()=>{
 $("btnLogout").onclick=()=>{tok="";lsS("eq.pa.token","");stopKeepalive();closeRtc(true);clearTimeout(reconnTmr);try{ws?.close();}catch(err){/* catch-ok: 注销断开 */void err;}closeAll();rAll();};
 $("btnToggleRtc").onclick=()=>{rtcPref=!rtcPref;lsS("eq.pa.rtc",rtcPref?"on":"off");if(!rtcPref)closeRtc(true);else void maybeStartRtc();rTransport();toast(rtcPref?"已开启 WebRTC 直连加速":"已关闭 WebRTC，始终使用中继");};
 $("btnTheme").onclick=()=>applyTheme(TH_ORDER[(TH_ORDER.indexOf(theme)+1)%TH_ORDER.length]);
-$("btnDrawer").onclick=()=>{setDr(!drOpen);if(drOpen)refreshDevices();};
-$("brandBtn").onclick=()=>{setDr(true);refreshDevices();};
-$("projPill").onclick=()=>{setDr(true);setTimeout(()=>$("projectSelect")?.focus(),180);};
-$("btnCloseSidebar").onclick=closeAll;$("btnCloseDiff").onclick=closeAll;$("backdrop").onclick=closeAll;
-$("btnDiff").onclick=openDiff;$("btnRefreshDiff").onclick=openDiff;
-$("btnNewChat").onclick=newChat;$("btnDrawerNewChat").onclick=newChat;$("btnOpenSessions").onclick=()=>setDr(true);
+$("btnDrawer").onclick=toggleSidebar;
+$("brandBtn").onclick=()=>{if(!tok)return;if(isDesktop()){if(sbCollapsed){sbCollapsed=false;lsS("eq.pa.sbCollapsed","");syncShell();}refreshDevices();}else{setDr(true);refreshDevices();}};
+$("projPill").onclick=()=>{if(!tok)return;if(isDesktop()){if(sbCollapsed){sbCollapsed=false;lsS("eq.pa.sbCollapsed","");syncShell();}}else{setDr(true);}setTimeout(()=>$("projectSelect")?.focus(),180);};
+$("btnCloseSidebar").onclick=()=>{if(isDesktop()){sbCollapsed=true;lsS("eq.pa.sbCollapsed","1");syncShell();}else setDr(false);};
+$("btnCloseDiff").onclick=()=>{diff.open=false;syncShell();};
+$("backdrop").onclick=()=>{drOpen=false;if(!isWideDiff())diff.open=false;syncShell();};
+$("btnDiff").onclick=()=>{if(diff.open){diff.open=false;syncShell();}else openDiff();};
+$("btnRefreshDiff").onclick=openDiff;
+$("btnNewChat").onclick=newChat;$("btnDrawerNewChat").onclick=newChat;
+$("btnOpenSessions").onclick=()=>{if(isDesktop()){sbCollapsed=false;lsS("eq.pa.sbCollapsed","");syncShell();refreshDevices();}else{setDr(true);refreshDevices();}};
 $("btnRefreshSessions").onclick=()=>syncNode(nid);
 $("btnPrewarm").onclick=()=>sendCmd("prewarm",{cwd:curCwd()});$("warmPill").onclick=()=>sendCmd("prewarm",{cwd:curCwd()});
 $("btnAbort").onclick=()=>{if(aSid){sendCmd("abort_session",{sessionId:aSid});toast("已发送中止指令");}};
@@ -937,9 +1040,12 @@ document.addEventListener("click",async e=>{
   if(b.dataset.themeOpt){applyTheme(b.dataset.themeOpt);return;}
   if(b.dataset.stop){e.stopPropagation();sendCmd("abort_session",{sessionId:b.dataset.stop});return;}
   if(b.dataset.nid){
+    const prevNid=nid;
     flushDraft();navGen++;nid=b.dataset.nid;const clickedNode=fleet.nodes.find(x=>x.nodeId===nid);
     manualOfflineNid=clickedNode&&!clickedNode.online?nid:"";
-    aSid="";aFile="";lsS("eq.pa.node",nid);closeRtc(true);rAll();restoreDraft();if(clickedNode?.online){syncNode(nid);void maybeStartRtc();}return;
+    aSid="";aFile="";lsS("eq.pa.node",nid);closeRtc(true);
+    if(prevNid!==nid){diff={...diff,loading:false,branch:"",status:"",files:[],sf:"",patches:{},err:""};}
+    rAll();restoreDraft();if(clickedNode?.online){syncNode(nid);void maybeStartRtc();if(diff.open&&prevNid!==nid)openDiff();}return;
   }
   if(b.dataset.sid!==undefined){selSess(b.dataset.sid,b.dataset.sfile,b.dataset.scwd);return;}
   if(b.dataset.retryCmd){retryCmd(b.dataset.retryCmd);return;}
@@ -948,7 +1054,7 @@ document.addEventListener("click",async e=>{
   if(b.dataset.rejectPair){try{await apiReq("/api/pair/reject","POST",{pairId:b.dataset.rejectPair});toast("已拒绝");refreshDevices();}catch(err){toast("操作失败: "+(err instanceof Error?err.message:String(err)));}return;}
   if(b.dataset.revokeDev){try{await apiReq("/api/devices/revoke","POST",{deviceId:b.dataset.revokeDev});toast("已吊销设备凭证");refreshDevices();}catch(err){toast("撤销失败: "+(err instanceof Error?err.message:String(err)));}return;}
   if(b.dataset.prompt){$("promptBox").value=b.dataset.prompt;$("promptBox").focus();$("promptBox").dispatchEvent(new Event("input"));return;}
-  if(b.dataset.copyIdx!==undefined){const t=cMap[b.dataset.copyIdx];if(t!==undefined)copyTx(t);return;}
+  if(b.dataset.copyIdx!==undefined){const t=cMap[b.dataset.copyIdx];if(t!==undefined)copyTx(t,b);return;}
   if(b.dataset.toggleThink){folds["k:"+b.dataset.toggleThink]=b.getAttribute("aria-expanded")!=="true";rThread();return;}
   if(b.dataset.toggleTool){folds["t:"+b.dataset.toggleTool]=b.getAttribute("aria-expanded")!=="true";rThread();return;}
   if(b.dataset.dfile){diff.sf=b.dataset.dfile;rDiff();loadDiffF(b.dataset.dfile);return;}
@@ -959,16 +1065,29 @@ document.addEventListener("click",async e=>{
   if(b.dataset.qdel){ws?.send(JSON.stringify({type:"drop_offline_item",id:b.dataset.qdel}));return;}
 });
 
+window.addEventListener("resize",syncShell);
+document.addEventListener("keydown",e=>{
+  if(e.isComposing||composing||e.keyCode===229)return;
+  if((e.ctrlKey||e.metaKey)&&!e.shiftKey&&!e.altKey&&e.key.toLowerCase()==="b"){
+    if(!tok)return;
+    e.preventDefault();toggleSidebar();return;
+  }
+  if(e.key==="Escape"){
+    if(!isDesktop()&&drOpen){e.preventDefault();setDr(false);return;}
+    if(diff.open){e.preventDefault();diff.open=false;syncShell();}
+  }
+});
+
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
 if(SR){
   const m=$("btnMic");m.classList.remove("hidden");
-  m.onclick=()=>{const r=new SR();r.lang="zh-CN";r.interimResults=false;m.textContent="⏺";r.onresult=ev=>{$("promptBox").value+=ev.results?.[0]?.[0]?.transcript||"";$("promptBox").dispatchEvent(new Event("input"));};r.onend=()=>{m.textContent="🎤";};r.onerror=()=>{m.textContent="🎤";toast("语音识别不可用");};r.start();};
+  m.onclick=()=>{const r=new SR();r.lang="zh-CN";r.interimResults=false;m.classList.add("is-rec");m.innerHTML=icoMicStop(16);r.onresult=ev=>{$("promptBox").value+=ev.results?.[0]?.[0]?.transcript||"";$("promptBox").dispatchEvent(new Event("input"));};r.onend=()=>{m.classList.remove("is-rec");m.innerHTML=icoMic(16);};r.onerror=()=>{m.classList.remove("is-rec");m.innerHTML=icoMic(16);toast("语音识别不可用");};r.start();};
 }
 
 if("serviceWorker" in navigator){
   navigator.serviceWorker.register("/sw.js").catch(err=>{/* catch-ok: 本地测试或禁用 SW 环境静默跳过 */void err;});
 }
-if($("authLogo"))$("authLogo").innerHTML=eqMark(32);
+if($("authLogo"))$("authLogo").innerHTML=eqMark(36);
 if($("welcomeLogo"))$("welcomeLogo").innerHTML=eqMark(52);
 if($("sbLogo"))$("sbLogo").innerHTML=eqMark(18);
 if(relayOv&&$("relayInput"))$("relayInput").value=relayOv;

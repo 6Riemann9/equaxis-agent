@@ -10,6 +10,7 @@ import {
 } from "#protocol/secrets";
 import type { WebSocket } from "ws";
 import { isSameFsPath, normalizeFsPath } from "../../shared/path-utils.js";
+export { isSameFsPath };
 import type {
   AgentStreamEvent,
   ApprovalDecision,

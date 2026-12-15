@@ -2,7 +2,7 @@
  * Equaxis PA PWA 版本化静态资源版本号与 Service Worker 构建器。
  * 严格遵循零外链、仅缓存公开壳资源、严禁缓存 `/ws/*` `/api/*` `/healthz` 的安全边界。
  */
-export const PA_PWA_ASSET_VERSION = "pa-v3-20261214";
+export const PA_PWA_ASSET_VERSION = "pa-v4-20261214";
 
 export function buildPaServiceWorkerJs({ version = PA_PWA_ASSET_VERSION } = {}) {
   const safeVer = JSON.stringify(String(version || PA_PWA_ASSET_VERSION));
