@@ -1,3 +1,5 @@
+import type { BrandThemeId } from "@shared/protocol";
+
 export type TerminalShellId = "" | "pwsh" | "powershell" | "cmd" | "git-bash";
 
 export interface TerminalShellOption {
@@ -42,9 +44,124 @@ export interface TerminalKeyEventLike {
   type?: string;
 }
 
-export type WindowsTerminalKeyAction = "copy" | "paste" | "passthrough";
+export type TerminalKeyAction = "copy" | "paste" | "passthrough" | "noop";
+export type WindowsTerminalKeyAction = TerminalKeyAction;
+export type TerminalPlatform = "win32" | "darwin" | "linux" | (string & {});
 
 const VALID_SHELL_IDS = new Set<string>(TERMINAL_SHELL_OPTIONS.map((item) => item.value));
+
+function normalizeTerminalPlatform(platform: string): "win32" | "darwin" | "linux" {
+  const normalized = platform.trim().toLowerCase();
+  if (normalized === "win32" || normalized.startsWith("win")) return "win32";
+  if (normalized === "darwin" || normalized.includes("mac")) return "darwin";
+  return "linux";
+}
+
+const OBSIDIAN_XTERM_THEME = {
+  background: "#191B20",
+  foreground: "#ECE9E2",
+  cursor: "#7DCFB6",
+  cursorAccent: "#191B20",
+  selectionBackground: "rgba(125, 207, 182, 0.22)",
+  black: "#16181D",
+  red: "#EE8488",
+  green: "#5CD6A8",
+  yellow: "#E8B86D",
+  blue: "#8AB4E8",
+  magenta: "#C49BF8",
+  cyan: "#7DCFB6",
+  white: "#ECE9E2",
+  brightBlack: "#828A9E",
+  brightRed: "#F9B2B5",
+  brightGreen: "#86E6C3",
+  brightYellow: "#F5D08A",
+  brightBlue: "#A6C8F2",
+  brightMagenta: "#D7B8FB",
+  brightCyan: "#9CE0CC",
+  brightWhite: "#FAF8F3"
+};
+
+const CELADON_XTERM_THEME = {
+  background: "#FBFCFD",
+  foreground: "#16222E",
+  cursor: "#2E6485",
+  cursorAccent: "#FBFCFD",
+  selectionBackground: "rgba(46, 100, 133, 0.20)",
+  black: "#16222E",
+  red: "#B83B2D",
+  green: "#2B7A62",
+  yellow: "#9E6514",
+  blue: "#2E6485",
+  magenta: "#7C3AED",
+  cyan: "#3A6E8C",
+  white: "#E5ECF0",
+  brightBlack: "#5E7284",
+  brightRed: "#C44536",
+  brightGreen: "#30A46C",
+  brightYellow: "#B45309",
+  brightBlue: "#24526E",
+  brightMagenta: "#9333EA",
+  brightCyan: "#2E6485",
+  brightWhite: "#FFFFFF"
+};
+
+const ATELIER_XTERM_THEME = {
+  background: "#F7F5EF",
+  foreground: "#1B1916",
+  cursor: "#C85A32",
+  cursorAccent: "#F7F5EF",
+  selectionBackground: "rgba(200, 90, 50, 0.18)",
+  black: "#1B1916",
+  red: "#B94227",
+  green: "#2E7D5B",
+  yellow: "#9C5B0A",
+  blue: "#376D96",
+  magenta: "#8B5CF6",
+  cyan: "#376D96",
+  white: "#EBE8E0",
+  brightBlack: "#766E63",
+  brightRed: "#C85A32",
+  brightGreen: "#2E7D5B",
+  brightYellow: "#B45309",
+  brightBlue: "#2E6485",
+  brightMagenta: "#9333EA",
+  brightCyan: "#2E7D5B",
+  brightWhite: "#FCFBF8"
+};
+
+/** 根据品牌主题返回 xterm 配色表。 */
+export function getXtermTheme(brandTheme: BrandThemeId) {
+  if (brandTheme === "celadon") return CELADON_XTERM_THEME;
+  if (brandTheme === "atelier") return ATELIER_XTERM_THEME;
+  return OBSIDIAN_XTERM_THEME;
+}
+
+/** 结合客户端接口与浏览器 User-Agent 解析当前运行平台标识。 */
+export function resolveTerminalPlatform(apiPlatform?: string): "win32" | "darwin" | "linux" {
+  if (apiPlatform && apiPlatform.trim()) {
+    return normalizeTerminalPlatform(apiPlatform);
+  }
+  if (typeof navigator !== "undefined") {
+    if (/win/i.test(navigator.userAgent)) return "win32";
+    if (/mac/i.test(navigator.userAgent)) return "darwin";
+  }
+  return "linux";
+}
+
+/** 返回贴合操作系统的终端复制/粘贴快捷键展示文案。 */
+export function getTerminalShortcutLabels(platform: TerminalPlatform = "linux"): {
+  copy: string;
+  paste: string;
+} {
+  const resolved = normalizeTerminalPlatform(platform);
+  if (resolved === "darwin") {
+    return { copy: "⌘+C", paste: "⌘+V" };
+  }
+  if (resolved === "win32") {
+    return { copy: "Ctrl+C", paste: "Ctrl+V" };
+  }
+  return { copy: "Ctrl+Shift+C", paste: "Ctrl+Shift+V" };
+}
 
 /** 规范化终端默认 Shell 偏好，非白名单值回退为空字符串（自动选择）。 */
 export function normalizeTerminalShell(raw: unknown): TerminalShellId {
@@ -53,17 +170,272 @@ export function normalizeTerminalShell(raw: unknown): TerminalShellId {
   return VALID_SHELL_IDS.has(normalized) ? (normalized as TerminalShellId) : "";
 }
 
-/** 清理历史输出回放缓冲中的 ConPTY DSR 查询（`\x1b[6n`）与残留 CPR 光标报告（`\x1b[row;colR`）。 */
+const REPLAY_CURSOR_JUMP_SENTINEL = "\u0002";
+const syncedPtySizes = new Map<string, { cols: number; rows: number }>();
+
+export interface TerminalBufferLineLike {
+  readonly isWrapped?: boolean;
+  translateToString(trimRight?: boolean): string;
+}
+
+export interface TerminalBufferLike {
+  readonly length: number;
+  getLine(y: number): TerminalBufferLineLike | undefined;
+}
+
+interface TerminalReplaySnapshotEntry {
+  text: string;
+  recentOutputLen: number;
+}
+
+const terminalReplaySnapshots = new Map<string, TerminalReplaySnapshotEntry>();
+
+/**
+ * 清理历史输出回放缓冲中的 ConPTY 噪点：
+ * - 移除 OSC（`\x1b]...\x07` / `\x1b]...\x1b\\`）与 DCS/PM/APC 控制串；
+ * - 仅将前有实际文本的全屏清屏或行定位（`\x1b[2J`、`\x1b[nE/F`）转为 `\r\n` 换行；不把 PSReadLine 行内定位 `\x1b[row;colH` 膨胀成多行；
+ * - 移除 DSR 查询（`\x1b[6n`）、CPR 光标报告（`\x1b[row;colR`）、私有模式设置序列（`\x1b[?...h/l`）与其它非 SGR CSI 序列；
+ * - 保留可读文本与常用 SGR 颜色序列（`\x1b[...m`），折叠 3 个以上连续空行并裁去末尾连续多余空行。
+ */
 export function sanitizeTerminalReplayOutput(raw: string): string {
   if (!raw) return "";
-  return raw.replace(/\u001b\[\??6n/g, "").replace(/\u001b\[\??\d+;\d+R/g, "");
+  return raw
+    .replace(/[\u0000\u0002]/g, "")
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\|$)/g, "")
+    .replace(/\u009d[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c|$)/g, "")
+    .replace(/\u001b[PX^_][^\u0007\u001b]*(?:\u0007|\u001b\\|$)/g, "")
+    .replace(/\u001b[()*+][0-9A-Za-z]/g, "")
+    .replace(/\u001b\[(?:\d+[EF]|2J)/g, REPLAY_CURSOR_JUMP_SENTINEL)
+    .replace(/\u001b\[[0-9;?<>!=]*[ -/]*(?:[@-ln-~]|$)/g, "")
+    .replace(/\u009b[0-9;?<>!=]*[ -/]*(?:[@-ln-~]|$)/g, "")
+    .replace(/\u001b[@-Z\\-_=>78c]/g, "")
+    .replace(/[\u0000\u0007]/g, "")
+    .replace(/\u001b(?!\[[0-9;]*m)/g, "")
+    .replace(/(\r?\n|^)((?:\u001b\[[0-9;]*m)*)\u0002+/g, "$1$2")
+    .replace(/([^\r\n])\u0002+/g, "$1\r\n")
+    .replace(/\u0002+/g, "")
+    .replace(/(?:[ \t]*\r?\n){3,}/g, "\r\n\r\n")
+    .replace(/(?:[ \t]*\r?\n){2,}$/, "");
 }
 
 /**
- * 分类 Windows 终端下的快捷键动作：
- * - 有选区时 `Ctrl+C` / `Ctrl+Shift+C` 返回 `"copy"`，无选区返回 `"passthrough"` 以保留 SIGINT（`^C`）；
- * - `Ctrl+V` / `Ctrl+Shift+V` 返回 `"paste"` 以便阻止原生按键并防止 `cmd.exe` 收到 `^V` 控制符；
- * - 非 Windows 或非 `keydown` 阶段直接返回 `"passthrough"`，避免重复触发剪贴板操作。
+ * 从 xterm `buffer.active` 提取整洁的逻辑行快照：
+ * - 合并 `isWrapped` 折行；
+ * - 剥离前导与末尾所有空行/纯空白行，并将正文内部连续 2 行以上纯空白行折叠为最多 1 个空行；
+ * - 截取最后 `maxLines` 行并以 `\r\n` 连接。
+ */
+export function extractTerminalBufferSnapshot(
+  buffer: TerminalBufferLike | null | undefined,
+  maxLines = 300
+): string {
+  if (!buffer || buffer.length <= 0) return "";
+  const rawLines: string[] = [];
+  for (let i = 0; i < buffer.length; i += 1) {
+    const line = buffer.getLine(i);
+    if (!line) continue;
+    const text = line.translateToString(true);
+    if (line.isWrapped && rawLines.length > 0) {
+      rawLines[rawLines.length - 1] += text;
+    } else {
+      rawLines.push(text);
+    }
+  }
+  const logicalLines: string[] = [];
+  let blankRun = 0;
+  for (const rawLine of rawLines) {
+    if (rawLine.trim().length === 0) {
+      blankRun += 1;
+      if (blankRun <= 1 && logicalLines.length > 0) {
+        logicalLines.push("");
+      }
+    } else {
+      blankRun = 0;
+      logicalLines.push(rawLine);
+    }
+  }
+  while (logicalLines.length > 0 && logicalLines[logicalLines.length - 1]!.trim().length === 0) {
+    logicalLines.pop();
+  }
+  if (logicalLines.length === 0) return "";
+  const limit = Math.max(1, Math.floor(maxLines));
+  const sliced = logicalLines.slice(-limit);
+  while (sliced.length > 0 && sliced[0]!.trim().length === 0) {
+    sliced.shift();
+  }
+  return sliced.join("\r\n");
+}
+
+/** 缓存指定终端标签页卸载前的屏幕缓冲快照及其对应的 `recentOutput` 长度游标。 */
+export function saveTerminalReplaySnapshot(
+  tabId: string,
+  text: string,
+  recentOutputLen: number
+): void {
+  if (!tabId) return;
+  const normalizedLen =
+    Number.isFinite(recentOutputLen) && recentOutputLen > 0 ? Math.floor(recentOutputLen) : 0;
+  terminalReplaySnapshots.set(tabId, { text, recentOutputLen: normalizedLen });
+}
+
+/** 检查指定终端标签页是否已有已保存的缓冲回放快照。 */
+export function hasTerminalReplaySnapshot(tabId: string): boolean {
+  return terminalReplaySnapshots.has(tabId);
+}
+
+/** 读取指定标签页回放快照，并将卸载期间 `recentOutput` 新增片段清理后增量追加在末尾。 */
+export function readTerminalReplaySnapshot(tabId: string, currentRecentOutput = ""): string {
+  const entry = terminalReplaySnapshots.get(tabId);
+  if (!entry) return "";
+  let result = entry.text;
+  if (currentRecentOutput.length > entry.recentOutputLen) {
+    const rawDelta = currentRecentOutput.slice(entry.recentOutputLen);
+    const cleanedDelta = sanitizeTerminalReplayOutput(rawDelta).replace(/(?:[ \t]*\r?\n)+$/, "");
+    if (cleanedDelta.trim().length > 0) {
+      const normalizedDelta = cleanedDelta.replace(/\r?\n/g, "\r\n");
+      if (!result) {
+        result = normalizedDelta.replace(/^(?:[ \t]*\r?\n)+/, "");
+      } else if (/^\r?\n/.test(normalizedDelta)) {
+        result = `${result}${normalizedDelta}`;
+      } else {
+        result = `${result}\r\n${normalizedDelta}`;
+      }
+    }
+  }
+  return result;
+}
+
+/** 清理单个标签页的终端回放快照缓存（清屏或重置时调用）。 */
+export function clearTerminalReplaySnapshot(tabId: string): void {
+  terminalReplaySnapshots.delete(tabId);
+}
+
+/** 仅保留活跃标签页对应的终端回放快照，释放已关闭标签页的内存引用。 */
+export function pruneTerminalReplaySnapshots(activeTabIds: Iterable<string>): void {
+  const activeSet = activeTabIds instanceof Set ? activeTabIds : new Set(activeTabIds);
+  for (const key of terminalReplaySnapshots.keys()) {
+    if (!activeSet.has(key)) {
+      terminalReplaySnapshots.delete(key);
+    }
+  }
+}
+
+/** 剥离 ConPTY 在恢复/重绘窗口内发出的清屏序列（`[0-3]?J`）与绝对光标定位（`H/f`），保留 SGR 颜色码与普通文本。 */
+export function stripConptyReplayClear(text: string): string {
+  if (!text) return "";
+  return text.replace(/\u001b\[(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf])/g, "");
+}
+
+/** 判断帧文本是否为 ConPTY 恢复/尺寸重绘产生的全屏清屏、绝对定位或大段空行冗余帧（普通输出与 SGR 颜色日志返回 false）。 */
+export function isConptyReplayRedrawFrame(text: string): boolean {
+  if (!text) return false;
+  return (
+    /\u001b\[(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|\d+[dB])/.test(text) ||
+    /(?:[ \t]*\r?\n){4,}/.test(text)
+  );
+}
+
+/** 将历史回放输出格式化为 xterm 恢复挂载可直接写入的文本（裁去尾部所有空行并统一 CRLF）。 */
+export function formatTerminalReplayForWrite(raw: string): string {
+  if (!raw) return "";
+  return sanitizeTerminalReplayOutput(raw)
+    .replace(/(?:[ \t]*\r?\n)+$/, "")
+    .replace(/\r?\n/g, "\r\n");
+}
+
+/** 记录指定 PTY 最近一次已同步的终端尺寸。 */
+export function recordSyncedPtySize(ptyId: string, cols: number, rows: number): void {
+  syncedPtySizes.set(ptyId, { cols, rows });
+}
+
+/** 清理已退出 PTY 的尺寸缓存。 */
+export function clearSyncedPtySize(ptyId: string): void {
+  syncedPtySizes.delete(ptyId);
+}
+
+/** 仅当尺寸发生变化时下发 ptyResize，避免同尺寸重挂载触发 ConPTY 冗余清屏；返回是否执行了 resize。 */
+export function syncPtySizeIfNeeded(
+  ptyId: string,
+  cols: number,
+  rows: number,
+  resizeFn: (payload: { id: string; cols: number; rows: number }) => Promise<unknown>
+): boolean {
+  const prev = syncedPtySizes.get(ptyId);
+  if (prev && prev.cols === cols && prev.rows === rows) {
+    return false;
+  }
+  syncedPtySizes.set(ptyId, { cols, rows });
+  void resizeFn({ id: ptyId, cols, rows }).catch(() => undefined);
+  return true;
+}
+
+/**
+ * 跨平台分类终端快捷键动作（Windows / macOS / Linux）：
+ * - Windows：`Ctrl+C` 有选区 `"copy"`、无选区 `"passthrough"`（保留 `^C`）；`Ctrl+Shift+C` 有选区 `"copy"`、无选区 `"noop"`（防误杀进程）；
+ *   `Ctrl+V` / `Ctrl+Shift+V` → `"paste"`；`Ctrl+Insert` 有选区 `"copy"`、无选区 `"noop"`；`Shift+Insert` → `"paste"`；
+ * - macOS：`Meta+C` 有选区 `"copy"`、无选区 `"noop"`；`Meta+V` → `"paste"`；保留 `Ctrl+C` 作为 `^C`；
+ * - Linux：`Ctrl+Shift+C` 有选区 `"copy"`、无选区 `"noop"`；`Ctrl+Shift+V` → `"paste"`；`Ctrl+Insert` / `Shift+Insert` 同上；
+ * - 非 `keydown` 阶段或含 `Alt`（防劫持 `AltGr`）统一返回 `"passthrough"`。
+ */
+export function classifyTerminalKey(
+  input: TerminalKeyEventLike,
+  hasSelection: boolean,
+  platform: TerminalPlatform = "linux"
+): TerminalKeyAction {
+  if (input.type !== undefined && input.type !== "keydown") {
+    return "passthrough";
+  }
+
+  const key = input.key.toLowerCase();
+  const resolved = normalizeTerminalPlatform(platform);
+
+  if (resolved === "darwin") {
+    if (input.metaKey && !input.ctrlKey && !input.altKey && !input.shiftKey) {
+      if (key === "c") return hasSelection ? "copy" : "noop";
+      if (key === "v") return "paste";
+    }
+    return "passthrough";
+  }
+
+  if (input.altKey || input.metaKey) {
+    return "passthrough";
+  }
+
+  if (key === "insert") {
+    if (input.ctrlKey && !input.shiftKey) {
+      return hasSelection ? "copy" : "noop";
+    }
+    if (!input.ctrlKey && input.shiftKey) {
+      return "paste";
+    }
+    return "passthrough";
+  }
+
+  if (!input.ctrlKey) {
+    return "passthrough";
+  }
+
+  if (resolved === "win32") {
+    if (key === "c") {
+      if (input.shiftKey) {
+        return hasSelection ? "copy" : "noop";
+      }
+      return hasSelection ? "copy" : "passthrough";
+    }
+    if (key === "v") {
+      return "paste";
+    }
+    return "passthrough";
+  }
+
+  if (input.shiftKey) {
+    if (key === "c") return hasSelection ? "copy" : "noop";
+    if (key === "v") return "paste";
+  }
+  return "passthrough";
+}
+
+/**
+ * 分类 Windows 终端下的快捷键动作（复用跨平台 `classifyTerminalKey`；非 Windows 保持 `"passthrough"` 兼容既有契约）。
  */
 export function classifyWindowsTerminalKey(
   input: TerminalKeyEventLike,
@@ -73,20 +445,7 @@ export function classifyWindowsTerminalKey(
   if (!isWindows) {
     return "passthrough";
   }
-  if (input.type !== undefined && input.type !== "keydown") {
-    return "passthrough";
-  }
-  if (!input.ctrlKey || input.altKey || input.metaKey) {
-    return "passthrough";
-  }
-  const key = input.key.toLowerCase();
-  if (key === "c") {
-    return hasSelection ? "copy" : "passthrough";
-  }
-  if (key === "v") {
-    return "paste";
-  }
-  return "passthrough";
+  return classifyTerminalKey(input, hasSelection, "win32");
 }
 
 /** 从存储读取终端偏好（含 `defaultShell`），异常或缺失字段安全回退默认值。 */

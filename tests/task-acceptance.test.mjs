@@ -4,6 +4,15 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-task-acceptance-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { discoverAndLoadExtensions, convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import { createTaskStore, formatTaskRecitation, projectTaskGraph } from "../src/task-store.mjs";
 import { resetTelemetryHubs } from "../src/extension-runtime-services.mjs";

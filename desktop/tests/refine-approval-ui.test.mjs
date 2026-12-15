@@ -9,6 +9,15 @@ function temp(t) {
   return cwd;
 }
 import {loadMainModule, repoRoot} from "./load-main.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-refine-apr-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import {createProposal} from "../../src/refine-store.mjs";
 import {upsertCrossProjectNode} from "../../packages/memory/index.mjs";
 const {DesktopRuntime}=await loadMainModule("desktop-runtime");

@@ -4,6 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-approval-flow-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 

@@ -935,6 +935,13 @@ export function createDefaultPiRpcSessionBackend({
       const resolvedCwd = path.resolve(String(startOpts.cwd || process.cwd()));
       const args = buildPiRpcSpawnArgs({ cliPath, sessionId, startOpts });
       const childEnv = buildPiRpcChildEnv(startOpts, permissionMode);
+      const tc = startOpts.traceContext && typeof startOpts.traceContext === "object" ? startOpts.traceContext : null;
+      if (tc?.traceId && !String(childEnv.EQUAXIS_TRACE_ID ?? "").trim()) {
+        childEnv.EQUAXIS_TRACE_ID = String(tc.traceId).trim();
+      }
+      if ((tc?.parentSpanId || tc?.spanId) && !String(childEnv.EQUAXIS_PARENT_SPAN_ID ?? "").trim()) {
+        childEnv.EQUAXIS_PARENT_SPAN_ID = String(tc.parentSpanId ?? tc.spanId).trim();
+      }
 
       const spawned = spawnImpl(process.execPath, args, {
         cwd: resolvedCwd,

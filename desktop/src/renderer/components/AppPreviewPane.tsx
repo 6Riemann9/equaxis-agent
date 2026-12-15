@@ -303,7 +303,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   }
 
   const viewportSwitcher = (
-    <div className="flex h-7 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+    <div className="flex h-7 max-w-full shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
       {VIEWPORT_OPTIONS.map(({ id, icon: Icon, labelKey }) => (
         <button
           key={id}
@@ -324,9 +324,9 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
   );
 
   return (
-    <div className="@container flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <div className="@container flex h-full flex-col overflow-hidden min-w-0 bg-[var(--bg-canvas)]">
       {/* Compact Browser-Style Control Bar */}
-      <div className="flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2.5 py-1.5">
+      <div className="flex shrink-0 flex-wrap items-center min-w-0 gap-x-1.5 gap-y-1.5 overflow-hidden border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)] px-2 py-1.5 @[320px]:px-2.5">
         <div ref={menuRef} className="relative order-1 shrink-0">
           <button
             type="button"
@@ -387,7 +387,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
         <div
           role="tablist"
           aria-label={t("preview.modeTablistLabel")}
-          className="order-1 flex h-7 shrink-0 items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
+          className="order-1 flex h-7 max-w-full min-w-0 items-center overflow-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
         >
           <button
             type="button"
@@ -493,7 +493,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
               ) : null}
             </form>
 
-            <div className="order-2 ml-auto flex shrink-0 flex-wrap items-center justify-end gap-1 @[860px]:order-3 @[860px]:ml-0">
+            <div className="order-2 ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-1 @[860px]:order-3 @[860px]:ml-0">
               {isRunning || isStarting ? (
                 <button
                   type="button"
@@ -620,7 +620,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
             </div>
           ) : null}
 
-          <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center overflow-auto bg-[var(--bg-canvas)] p-3">
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center overflow-auto bg-[var(--bg-canvas)] p-2 @[320px]:p-3">
             {isRunning && previewState?.url ? (
               <div
                 style={{ width: VIEWPORT_WIDTHS[viewport], maxWidth: "100%" }}

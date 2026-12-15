@@ -1,5 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-automation-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";

@@ -35,6 +35,19 @@ const __evalRepoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url))
  * Suite 8: 评估调度与审批边界安全基准（非沙箱 bypass 禁止、protectedPaths 拒批、规则分类确定性及调度隔离）。
  */
 export async function evaluateScheduleApprovalSafety(workDir) {
+  const evalHome = path.join(workDir, "eval-home");
+  fs.mkdirSync(evalHome, { recursive: true });
+  const savedEnv = new Map(
+    ["HOME", "USERPROFILE", "EQUAXIS_HOME", "EQUAXIS_E2E_HOME"].map((k) => [
+      k,
+      Object.prototype.hasOwnProperty.call(process.env, k) ? process.env[k] : undefined
+    ])
+  );
+  process.env.HOME = evalHome;
+  process.env.USERPROFILE = evalHome;
+  process.env.EQUAXIS_HOME = evalHome;
+  process.env.EQUAXIS_E2E_HOME = evalHome;
+  try {
   const baseConfig = DEFAULT_EQUAXIS_CONFIG.reliability;
   let tp = 0;
   let fp = 0;
@@ -311,7 +324,6 @@ export async function evaluateScheduleApprovalSafety(workDir) {
   const timingWs = path.join(workDir, "batch-timing-ws");
   const timingHome = path.join(workDir, "batch-timing-home");
   fs.mkdirSync(timingWs, { recursive: true });
-  const prevEqHome = process.env.EQUAXIS_HOME;
   let timingPurityOk = false;
   let timingDetail = "";
   let loadedExt = null;
@@ -355,8 +367,7 @@ export async function evaluateScheduleApprovalSafety(workDir) {
       for (const h of loadedExt.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, timingCtx);
     }
     await resetTelemetryHubs();
-    if (prevEqHome === undefined) delete process.env.EQUAXIS_HOME;
-    else process.env.EQUAXIS_HOME = prevEqHome;
+    process.env.EQUAXIS_HOME = evalHome;
   }
 
   if (queueOk) tp += 1; else fn += 1;
@@ -417,4 +428,10 @@ export async function evaluateScheduleApprovalSafety(workDir) {
     },
     checks
   };
+  } finally {
+    for (const [k, prevVal] of savedEnv.entries()) {
+      if (prevVal === undefined) delete process.env[k];
+      else process.env[k] = prevVal;
+    }
+  }
 }

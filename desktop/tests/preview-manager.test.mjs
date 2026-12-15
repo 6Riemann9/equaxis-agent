@@ -6,6 +6,15 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { loadMainModule, repoRoot } from "./load-main.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-preview-mgr-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 
 const { PreviewManager } = await loadMainModule("preview-manager");
 

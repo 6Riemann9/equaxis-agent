@@ -3,6 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-settings-ctr-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { CURSOR_MARKER } from "@earendil-works/pi-tui";
 import { CONFIG_SECTIONS, getAtPath, resolveSectionKeyPath, setAtPath } from "../src/config-sections.mjs";

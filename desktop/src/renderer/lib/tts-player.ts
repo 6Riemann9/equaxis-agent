@@ -23,6 +23,8 @@ export interface TtsPlayerSnapshot {
   lastTtfaMs: number | null;
 }
 
+export const TTS_UNAVAILABLE_COOLDOWN_MS = 90_000;
+
 interface TtsQueueItem {
   gen: number;
   sentence: string;
@@ -30,6 +32,35 @@ interface TtsQueueItem {
   speechId: string | null;
   sessionId: string | null;
   interrupt: boolean;
+  manual: boolean;
+}
+
+function normalizeEndpointKey(raw: string): string {
+  return raw.trim().replace(/\/+$/, "");
+}
+
+function readErrorTextAndCode(err: unknown): string {
+  if (!err || typeof err !== "object") return String(err ?? "");
+  const rec = err as { message?: unknown; code?: unknown; cause?: unknown };
+  const parts: string[] = [];
+  if (typeof rec.message === "string") parts.push(rec.message);
+  if (typeof rec.code === "string") parts.push(rec.code);
+  if (rec.cause && typeof rec.cause === "object") {
+    const cause = rec.cause as { message?: unknown; code?: unknown };
+    if (typeof cause.message === "string") parts.push(cause.message);
+    if (typeof cause.code === "string") parts.push(cause.code);
+  }
+  return parts.join(" ");
+}
+
+/** 判断 TTS 请求错误是否属于本地服务不可达或连接拒绝类瞬断。 */
+export function isTtsNetworkUnavailableError(err: unknown): boolean {
+  if (err instanceof Error && err.name === "AbortError") return false;
+  if (err instanceof TypeError) return true;
+  const detail = readErrorTextAndCode(err);
+  return /failed to fetch|fetch failed|econnrefused|err_connection_refused|connection refused|networkerror|network request failed|econnreset|ehostunreach|enetunreach|enotfound/i.test(
+    detail
+  );
 }
 
 const SERVER_SNAPSHOT: TtsPlayerSnapshot = Object.freeze({
@@ -95,10 +126,63 @@ export class DesktopTtsPlayer {
   private generationSeq = 0;
   private streamBuffers = new Map<string, TtsSentenceBuffer>();
   private lastEndpoint = "";
+  private lastAutoEndpoint = "";
+  private lastAutoReadEnabled: boolean | null = null;
+  private endpointUnavailableUntil = new Map<string, number>();
+  private readonly now: () => number;
+  private readonly cooldownMs: number;
   private listeners = new Set<() => void>();
   private snapshot: TtsPlayerSnapshot = SERVER_SNAPSHOT;
 
+  constructor(opts?: { now?: () => number; cooldownMs?: number }) {
+    this.now = opts?.now ?? (() => Date.now());
+    this.cooldownMs = opts?.cooldownMs ?? TTS_UNAVAILABLE_COOLDOWN_MS;
+  }
+
   getSnapshot = (): TtsPlayerSnapshot => this.snapshot;
+
+  /** 判断指定 TTS 端点当前是否处于不可达熔断冷却窗口内。 */
+  isEndpointUnavailable(endpoint: string): boolean {
+    const key = normalizeEndpointKey(endpoint);
+    if (!key) return false;
+    const until = this.endpointUnavailableUntil.get(key);
+    if (until === undefined) return false;
+    if (this.now() >= until) {
+      this.endpointUnavailableUntil.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  /** 手动清除指定端点或全部端点的 TTS 不可达熔断冷却。 */
+  resetCircuitBreaker(endpoint?: string): void {
+    if (endpoint !== undefined) {
+      const key = normalizeEndpointKey(endpoint);
+      if (key) this.endpointUnavailableUntil.delete(key);
+      return;
+    }
+    this.endpointUnavailableUntil.clear();
+  }
+
+  private markEndpointUnavailable(endpoint: string): void {
+    const key = normalizeEndpointKey(endpoint);
+    if (!key) return;
+    this.endpointUnavailableUntil.set(key, this.now() + this.cooldownMs);
+  }
+
+  private syncAutoSettingsState(settings: DesktopTtsSettings): void {
+    const endpoint = normalizeEndpointKey(settings.endpoint);
+    const autoActive = Boolean(settings.enabled && settings.autoRead);
+    if (this.lastAutoEndpoint && endpoint && endpoint !== this.lastAutoEndpoint) {
+      this.endpointUnavailableUntil.delete(endpoint);
+      this.endpointUnavailableUntil.delete(this.lastAutoEndpoint);
+    }
+    if (this.lastAutoReadEnabled === false && autoActive && endpoint) {
+      this.endpointUnavailableUntil.delete(endpoint);
+    }
+    if (endpoint) this.lastAutoEndpoint = endpoint;
+    this.lastAutoReadEnabled = autoActive;
+  }
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -140,7 +224,13 @@ export class DesktopTtsPlayer {
     this.activeSources.clear();
     this.nextPlayTime = this.audioCtx ? this.audioCtx.currentTime : 0;
 
-    if (notifyServer && hadActivity && stopEndpoint && typeof fetch === "function") {
+    if (
+      notifyServer &&
+      hadActivity &&
+      stopEndpoint &&
+      !this.isEndpointUnavailable(stopEndpoint) &&
+      typeof fetch === "function"
+    ) {
       void fetch(`${stopEndpoint}/v1/audio/stop`, { method: "POST" }).catch(() => undefined);
     }
 
@@ -165,6 +255,7 @@ export class DesktopTtsPlayer {
     if (segments.length === 0) return;
 
     this.stop(opts?.interrupt !== false);
+    this.resetCircuitBreaker(settings.endpoint);
     this.lastEndpoint = settings.endpoint;
     const gen = this.generationSeq;
     const speechId = opts?.speechId ?? null;
@@ -177,7 +268,8 @@ export class DesktopTtsPlayer {
         settings,
         speechId,
         sessionId,
-        interrupt: idx === 0 && opts?.interrupt !== false
+        interrupt: idx === 0 && opts?.interrupt !== false,
+        manual: true
       });
     });
 
@@ -199,7 +291,12 @@ export class DesktopTtsPlayer {
     rawSettings?: Partial<DesktopTtsSettings> | null
   ): void {
     const settings = normalizeTtsSettings(rawSettings);
+    this.syncAutoSettingsState(settings);
     if (!settings.enabled || !settings.autoRead || !settings.endpoint || !delta) return;
+    if (this.isEndpointUnavailable(settings.endpoint)) {
+      this.clearStreamBuffers(sessionId);
+      return;
+    }
 
     const key = `${sessionId}\0${messageId}`;
     let buf = this.streamBuffers.get(key);
@@ -229,6 +326,11 @@ export class DesktopTtsPlayer {
   /** 在当前会话输出结束或收尾时冲刷尚未成句的尾部文本。 */
   flushStream(sessionId: string, rawSettings?: Partial<DesktopTtsSettings> | null): void {
     const settings = normalizeTtsSettings(rawSettings);
+    this.syncAutoSettingsState(settings);
+    if (this.isEndpointUnavailable(settings.endpoint)) {
+      this.clearStreamBuffers(sessionId);
+      return;
+    }
     const prefix = `${sessionId}\0`;
     for (const [key, buf] of Array.from(this.streamBuffers.entries())) {
       if (!key.startsWith(prefix)) continue;
@@ -261,6 +363,7 @@ export class DesktopTtsPlayer {
     sentences: string[],
     settings: DesktopTtsSettings
   ): void {
+    if (this.isEndpointUnavailable(settings.endpoint)) return;
     this.lastEndpoint = settings.endpoint;
     const gen = this.generationSeq;
     const speechId = `stream:${sessionId}:${messageId}`;
@@ -273,7 +376,8 @@ export class DesktopTtsPlayer {
         settings,
         speechId,
         sessionId,
-        interrupt: false
+        interrupt: false,
+        manual: false
       });
     }
 
@@ -320,6 +424,7 @@ export class DesktopTtsPlayer {
       while (this.queue.length > 0) {
         const item = this.queue.shift()!;
         if (item.gen !== this.generationSeq) continue;
+        if (!item.manual && this.isEndpointUnavailable(item.settings.endpoint)) continue;
 
         const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
         if (ctrl) this.activeControllers.add(ctrl);
@@ -331,12 +436,27 @@ export class DesktopTtsPlayer {
           const isAbort = err instanceof Error && err.name === "AbortError";
           if (!isAbort) {
             const msg = err instanceof Error ? err.message : String(err);
-            // 单句出错时清空同一轮后续排队，防止反复报错弹轰炸
-            this.queue = this.queue.filter((q) => q.gen !== item.gen);
-            this.setSnapshot({
-              ...this.snapshot,
-              lastError: msg
-            });
+            if (isTtsNetworkUnavailableError(err)) {
+              this.markEndpointUnavailable(item.settings.endpoint);
+              this.queue = this.queue.filter(
+                (q) =>
+                  q.gen !== item.gen &&
+                  normalizeEndpointKey(q.settings.endpoint) !==
+                    normalizeEndpointKey(item.settings.endpoint)
+              );
+              this.clearStreamBuffers(item.sessionId ?? undefined);
+              this.setSnapshot({
+                ...this.snapshot,
+                lastError: item.manual ? msg : null
+              });
+            } else {
+              // 单句出错时清空同一轮后续排队，防止反复报错弹轰炸
+              this.queue = this.queue.filter((q) => q.gen !== item.gen);
+              this.setSnapshot({
+                ...this.snapshot,
+                lastError: msg
+              });
+            }
             break;
           }
         } finally {

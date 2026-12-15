@@ -159,6 +159,26 @@ async function invokeBackendCall(fn, defaultCode, defaultMessage, activeToken = 
   }
 }
 
+function resolveSessionTraceContext(rawParams = {}) {
+  if (!rawParams || typeof rawParams !== "object") return undefined;
+  const clean = (val) => (typeof val === "string" && val.trim() ? val.trim() : undefined);
+  const tc =
+    rawParams.traceContext && typeof rawParams.traceContext === "object" && !Array.isArray(rawParams.traceContext)
+      ? rawParams.traceContext
+      : {};
+  const traceId = clean(tc.traceId) ?? clean(rawParams.traceId) ?? clean(rawParams.env?.EQUAXIS_TRACE_ID);
+  const parentSpanId =
+    clean(tc.parentSpanId) ??
+    clean(tc.spanId) ??
+    clean(rawParams.parentSpanId) ??
+    clean(rawParams.env?.EQUAXIS_PARENT_SPAN_ID);
+  if (!traceId && !parentSpanId) return undefined;
+  return {
+    ...(traceId ? { traceId } : {}),
+    ...(parentSpanId ? { parentSpanId } : {})
+  };
+}
+
 /**
  * 创建 Hub 托管会话注册表与全生命周期调度器。
  */
@@ -268,6 +288,8 @@ export function createManagedSessionRegistry({
       ...(entry.model ? { model: entry.model } : {}),
       ...(entry.modelLabel ? { modelLabel: entry.modelLabel } : {}),
       ...(entry.thinkingLevel ? { thinkingLevel: entry.thinkingLevel } : {}),
+      ...(entry.traceId ? { traceId: entry.traceId } : {}),
+      ...(entry.parentSpanId ? { parentSpanId: entry.parentSpanId } : {}),
       pid: entry.pid ?? null,
       ...(entry.error ? { error: scrubValueSecrets(entry.error, token) } : {})
     };
@@ -509,6 +531,7 @@ export function createManagedSessionRegistry({
 
     const runEnsure = async () => {
       const existing = managedSessions.get(sessionId);
+      const reqTrace = resolveSessionTraceContext(rawParams);
       const requestedCwd =
         typeof rawParams.cwd === "string" && rawParams.cwd.trim()
           ? path.resolve(rawParams.cwd.trim())
@@ -553,6 +576,8 @@ export function createManagedSessionRegistry({
 
       if (canReuse) {
         existing.detached = false;
+        if (reqTrace?.traceId) existing.traceId = reqTrace.traceId;
+        if (reqTrace?.parentSpanId) existing.parentSpanId = reqTrace.parentSpanId;
         if (!existing.sessionFile && typeof existingSessionFile === "string" && existingSessionFile.trim()) {
           existing.sessionFile = existingSessionFile.trim();
         }
@@ -667,9 +692,10 @@ export function createManagedSessionRegistry({
         permissionMode,
         executionEnv,
         sshHost: effectiveSshHost,
-        model,
-        modelLabel: model ? `${model.provider}/${model.modelId}` : undefined,
+        ...(model ? { model, modelLabel: `${model.provider}/${model.modelId}` } : {}),
         thinkingLevel,
+        ...(reqTrace?.traceId ? { traceId: reqTrace.traceId } : {}),
+        ...(reqTrace?.parentSpanId ? { parentSpanId: reqTrace.parentSpanId } : {}),
         startedAt: nowIso(),
         startedAtMs: Date.now(),
         runStartedAtMs: null,
@@ -698,6 +724,7 @@ export function createManagedSessionRegistry({
         thinkingLevel,
         executionEnv,
         sshHost: effectiveSshHost,
+        ...(reqTrace ? { traceContext: reqTrace } : {}),
         cliPath: cliPathOverride,
         isSandboxed
       };
@@ -786,6 +813,16 @@ export function createManagedSessionRegistry({
         entry.unsubscribeEvent = backend.onEvent?.((ev) => handleSessionEvent(entry, ev)) ?? null;
         entry.unsubscribeExit = backend.onExit?.((info) => handleSessionExit(entry, info)) ?? null;
 
+        const startEnv = reqTrace
+          ? {
+              ...(sanitizedEnv ?? {}),
+              ...(reqTrace.traceId && !sanitizedEnv?.EQUAXIS_TRACE_ID ? { EQUAXIS_TRACE_ID: reqTrace.traceId } : {}),
+              ...(reqTrace.parentSpanId && !sanitizedEnv?.EQUAXIS_PARENT_SPAN_ID
+                ? { EQUAXIS_PARENT_SPAN_ID: reqTrace.parentSpanId }
+                : {})
+            }
+          : sanitizedEnv;
+
         try {
           await backend.start?.({
             sessionId,
@@ -796,7 +833,8 @@ export function createManagedSessionRegistry({
             thinkingLevel,
             executionEnv,
             sshHost: effectiveSshHost,
-            env: sanitizedEnv,
+            env: startEnv,
+            ...(reqTrace ? { traceContext: reqTrace } : {}),
             ...(sanitizedUnsetEnv ? { unsetEnv: sanitizedUnsetEnv } : {}),
             ...(sanitizedArgs ? { args: sanitizedArgs } : {})
           });
@@ -841,7 +879,9 @@ export function createManagedSessionRegistry({
           cwd: requestedCwd,
           pid: entry.pid,
           permissionMode,
-          warmHit
+          warmHit,
+          ...(entry.traceId ? { traceId: entry.traceId } : {}),
+          ...(entry.parentSpanId ? { parentSpanId: entry.parentSpanId } : {})
         },
         token
       );
@@ -909,6 +949,10 @@ export function createManagedSessionRegistry({
     if (!entry.isRunning) {
       entry.runStartedAtMs = Date.now();
     }
+    const promptTrace = resolveSessionTraceContext(rawParams);
+    if (promptTrace?.traceId) entry.traceId = promptTrace.traceId;
+    if (promptTrace?.parentSpanId) entry.parentSpanId = promptTrace.parentSpanId;
+
     const streamingBehavior =
       rawParams.streamingBehavior || (entry.isRunning ? "steer" : undefined);
     const promptResult = await invokeBackendCall(
@@ -918,7 +962,8 @@ export function createManagedSessionRegistry({
           ...(Array.isArray(rawParams.images) && rawParams.images.length > 0
             ? { images: rawParams.images }
             : {}),
-          ...(streamingBehavior ? { streamingBehavior } : {})
+          ...(streamingBehavior ? { streamingBehavior } : {}),
+          ...(promptTrace ? { traceContext: promptTrace } : {})
         }),
       "EPROMPTFAILED",
       "Managed session prompt failed",

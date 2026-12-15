@@ -3,7 +3,16 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-companion-m18-home-");
+});
+after(async () => {
+  await suiteHome?.restore();
+});
 import { readApprovalDecision, writeApprovalDecision, writeApprovalRequest } from "../src/approval-queue.mjs";
 import {
   EVENT_SEVERITIES,

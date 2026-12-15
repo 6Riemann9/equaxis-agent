@@ -358,9 +358,11 @@ test(".pi/extensions/sandbox.ts 在 handleEscalation 调用 confirm 前发出 sa
   const prevCwd = process.cwd();
   const prevHome = process.env.EQUAXIS_HOME;
   const prevExecEnv = process.env.EQUAXIS_DESKTOP_EXECUTION_ENV;
+  const prevDesktopPermMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
   process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
   trustWorkspace(ws);
   delete process.env.EQUAXIS_DESKTOP_EXECUTION_ENV;
+  delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
 
   fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
   fs.writeFileSync(
@@ -388,6 +390,8 @@ test(".pi/extensions/sandbox.ts 在 handleEscalation 调用 confirm 前发出 sa
     else process.env.EQUAXIS_HOME = prevHome;
     if (prevExecEnv === undefined) delete process.env.EQUAXIS_DESKTOP_EXECUTION_ENV;
     else process.env.EQUAXIS_DESKTOP_EXECUTION_ENV = prevExecEnv;
+    if (prevDesktopPermMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+    else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevDesktopPermMode;
     try {
       fs.rmSync(ws, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     } catch {

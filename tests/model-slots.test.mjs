@@ -3,7 +3,16 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-model-slots-home-");
+});
+after(async () => {
+  await suiteHome?.restore();
+});
 import { fileURLToPath } from "node:url";
 import { loadEquaxisConfigLayers } from "../src/equaxis-config.mjs";
 import {

@@ -274,11 +274,20 @@ export function checkExtensionContracts(options = {}) {
 }
 
 export function extensionPaths(projectRoot, manifest, selection = {}) {
-  const enabled = new Set(selection.enabled ?? []);
-  const disabled = new Set(selection.disabled ?? []);
+  const sel = selection ?? {};
+  const enabled = new Set(sel.enabled ?? []);
+  const disabled = new Set(sel.disabled ?? []);
+  const required = new Set(
+    Array.isArray(sel.required)
+      ? sel.required.map((id) => String(id ?? "").trim()).filter(Boolean)
+      : []
+  );
   return (manifest.extensions ?? [])
-    .filter((contract) => !disabled.has(contract.id))
-    .filter((contract) => enabled.size === 0 || enabled.has(contract.id) || contract.failureMode === "fatal")
+    .filter((contract) => {
+      if (required.has(contract.id) || contract.failureMode === "fatal") return true;
+      if (disabled.has(contract.id)) return false;
+      return enabled.size === 0 || enabled.has(contract.id);
+    })
     .map((contract) => path.join(
       path.resolve(projectRoot), ".pi", "extensions", contract.entry
     ));

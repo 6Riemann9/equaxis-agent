@@ -8,6 +8,15 @@ import { build } from "esbuild";
 import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import { loadMainModule, repoRoot } from "./load-main.mjs";
 import { trustWorkspace } from "../../src/workspace-trust.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-std-profile-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 
 async function loadDesktopTsModule(t, relPath) {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-desktop-mod-"));
@@ -167,4 +176,52 @@ test("desktop extensions scope & config-signature & UI 去档位化", async (t) 
   assert.ok(uiSource.includes("projects.capabilitiesActiveHint"));
   assert.ok(projectsZhLocale.includes("高级调试选项"));
   assert.ok(projectsZhLocale.includes("开箱已全量智能按需启用"));
+
+  // 5) full 模式下即使配置残留非空 extensions.enabled，仍激活除 disabled 外全部扩展，且开启扩展不写入 enabled
+  const fullCleanDir = path.join(tmpDir, "full-clean-ws");
+  const fullGlobalCfg = path.join(tmpDir, "full-global.json");
+  fs.mkdirSync(path.join(fullCleanDir, ".equaxis"), { recursive: true });
+  trustWorkspace(fullCleanDir);
+  fs.writeFileSync(
+    fullGlobalCfg,
+    JSON.stringify({
+      schemaVersion: 1,
+      runtime: { profile: "full" },
+      extensions: { manifest: ".pi/extensions/contracts.json", enabled: ["memory", "web-crawler"], disabled: ["ast-tools"] }
+    }),
+    "utf8"
+  );
+  const fullBefore = await listExtensionsAndProfile(fullCleanDir, services, { repoRoot, globalConfigPath: fullGlobalCfg });
+  assert.equal(fullBefore.profile, "full");
+  assert.equal(fullBefore.extensions.find((e) => e.id === "swarm")?.active, true, "full 模式下 swarm 必须保持 active");
+  assert.equal(fullBefore.extensions.find((e) => e.id === "ast-tools")?.active, false, "disabled 扩展应保持未激活");
+  assert.equal(
+    fullBefore.extensions.filter((e) => e.active).length,
+    fullBefore.extensions.length - 1,
+    "full 模式激活数应为全部契约扩展减去非 fatal disabled 项"
+  );
+
+  // EquaxisServices.harnessSnapshot 计数应与 listExtensionsAndProfile 一致（先测试 global 层开关，再用项目层测 harnessSnapshot）
+  const reEnabled = await updateExtensionsOrProfile(
+    fullCleanDir,
+    { extensionId: "ast-tools", enabled: true, scope: "global" },
+    services,
+    { repoRoot, globalConfigPath: fullGlobalCfg }
+  );
+  assert.equal(reEnabled.extensions.find((e) => e.id === "ast-tools")?.active, true);
+  const savedGlobal = JSON.parse(fs.readFileSync(fullGlobalCfg, "utf8"));
+  assert.equal(savedGlobal.extensions.disabled.includes("ast-tools"), false);
+  assert.equal(savedGlobal.extensions.enabled.includes("ast-tools"), false, "full 模式下开启扩展不得写入 enabled 白名单");
+
+  fs.writeFileSync(
+    path.join(fullCleanDir, ".equaxis", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      runtime: { profile: "full" },
+      extensions: { manifest: ".pi/extensions/contracts.json", enabled: ["memory"], disabled: ["ast-tools"] }
+    }),
+    "utf8"
+  );
+  const fullSnap = await services.harnessSnapshot(fullCleanDir);
+  assert.equal(fullSnap.runtime.activeExtensions, fullBefore.extensions.length - 1);
 });

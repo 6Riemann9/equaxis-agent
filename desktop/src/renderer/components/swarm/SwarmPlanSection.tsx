@@ -34,7 +34,7 @@ export const SwarmOverviewHeader: React.FC<{
   ];
 
   return (
-    <header className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-3 pt-2">
+    <header className="@container min-w-0 shrink-0 overflow-hidden border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 pt-2 @[320px]:px-3">
       <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pb-1.5">
         <div className="flex min-w-[160px] flex-1 items-center gap-2">
           <PixelBeeAvatar name="coordinator" state={workingCount > 0 ? "active" : "waiting"} size={20} className="shrink-0" />
@@ -54,7 +54,7 @@ export const SwarmOverviewHeader: React.FC<{
           )}
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        <div className="flex max-w-full min-w-0 flex-wrap items-center gap-1.5">
           <span className="shrink-0 whitespace-nowrap rounded-full border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10.5px] font-medium text-[var(--accent-primary)]">
             {t("ccs.swarm.workingCount", { working: workingCount, total: totalCount })}
           </span>
@@ -140,19 +140,19 @@ export const SwarmEmptyState: React.FC<{
   return (
     <div
       data-testid="swarm-overview-pane"
-      className="flex h-full flex-col items-center justify-center bg-[var(--bg-canvas)] p-6 text-center"
+      className="@container flex h-full w-full max-w-full min-w-0 flex-col items-center justify-center overflow-hidden bg-[var(--bg-canvas)] px-2 py-2.5 text-center @[240px]:px-5 @[440px]:p-6"
     >
       <div
         data-testid="swarm-empty-state"
-        className="max-w-md rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 p-6"
+        className="w-full max-w-md min-w-0 overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 px-2 py-3 @[240px]:px-5 @[440px]:p-6"
       >
-        <div className="mx-auto mb-3 flex items-center justify-center">
+        <div className="mx-auto mb-2.5 flex items-center justify-center @[320px]:mb-3">
           <PixelBeeAvatar name="coordinator" state="active" size={40} framed />
         </div>
-        <h3 className="text-[14px] font-semibold text-[var(--text-primary)]">
+        <h3 className="max-w-full min-w-0 [overflow-wrap:anywhere] text-[12px] font-semibold text-[var(--text-primary)] @[320px]:text-[14px]">
           {t("ccs.swarm.emptyTitle")}
         </h3>
-        <p className="mt-1.5 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+        <p className="mt-1.5 max-w-full min-w-0 [overflow-wrap:anywhere] text-[11px] leading-relaxed text-[var(--text-secondary)] @[320px]:text-[12px]">
           {t("ccs.swarm.emptyDesc")}
         </p>
         <button
@@ -160,10 +160,12 @@ export const SwarmEmptyState: React.FC<{
           data-testid="swarm-refresh-btn"
           disabled={loading}
           onClick={onRefresh}
-          className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          aria-label={t("ccs.swarm.refreshBtn")}
+          title={t("ccs.swarm.refreshBtn")}
+          className="mt-3 inline-flex max-w-full min-w-0 flex-wrap items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-2 py-1.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 @[240px]:px-3 @[320px]:mt-4 @[320px]:text-[12px]"
         >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          <span>{t("ccs.swarm.refreshBtn")}</span>
+          <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${loading ? "animate-spin" : ""}`} />
+          <span className="hidden min-w-0 [overflow-wrap:anywhere] @[190px]:inline">{t("ccs.swarm.refreshBtn")}</span>
         </button>
       </div>
     </div>
@@ -184,16 +186,16 @@ export const SwarmPlanSection: React.FC<{
   return (
     <section
       data-testid="swarm-plan-section"
-      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 p-3"
+      className="min-w-0 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 p-2.5 @[320px]:p-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] font-semibold text-[var(--text-primary)]">
-        <span className="flex items-center gap-1.5">
-          <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-          <span>{t("ccs.swarm.planSectionTitle")}</span>
+        <span className="flex min-w-0 items-center gap-1.5">
+          <Layers className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+          <span className="truncate">{t("ccs.swarm.planSectionTitle")}</span>
         </span>
         {threads.length > 0 && (
-          <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-medium text-[var(--status-ok)]">
-            <CheckCircle2 className="h-3.5 w-3.5" />
+          <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] font-medium text-[var(--status-ok)]">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
             <span>
               {t("ccs.swarm.tasksCompleted", { completed: completedCount, total: threads.length })}
             </span>
@@ -201,7 +203,7 @@ export const SwarmPlanSection: React.FC<{
         )}
       </div>
       {plan?.objective && (
-        <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">{plan.objective}</p>
+        <p className="mt-1 break-words text-[12px] leading-relaxed text-[var(--text-secondary)]">{plan.objective}</p>
       )}
       {threads.length > 0 && (
         <div className="mt-2 grid grid-cols-1 gap-1.5 @md:grid-cols-2">

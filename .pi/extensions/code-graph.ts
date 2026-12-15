@@ -327,6 +327,7 @@ export default function equaxisCodeGraph(pi: ExtensionAPI): void {
     const builtMs = existing?.builtAt ? Date.parse(existing.builtAt) : NaN;
     const stale = existing ? (!Number.isFinite(builtMs) || Date.now() - builtMs > config.rebuildIfStaleMs) : null;
     trace(ctx, "code_graph_status", {
+      level: "debug",
       enabled: config.enabled,
       built: existing !== null,
       stale,

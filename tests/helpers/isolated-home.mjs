@@ -7,6 +7,9 @@ const RETRYABLE_RM_CODES = new Set(["EPERM", "EBUSY", "ENOTEMPTY", "EACCES"]);
 const ISOLATED_ENV_KEYS = [
   "HOME",
   "USERPROFILE",
+  "EQUAXIS_HOME",
+  "EQUAXIS_E2E_HOME",
+  "EQUAXIS_AGENT_DIR",
   "PI_CODING_AGENT_DIR",
   "EQUAXIS_HUB_STATE_DIR",
   "EQUAXIS_HUB_PORT"
@@ -51,9 +54,11 @@ export function withIsolatedHome(t, prefix = "equaxis-test-home-") {
   const homeDir = path.join(root, "home");
   const piAgentDir = path.join(homeDir, ".pi", "agent");
   const equaxisDir = path.join(homeDir, ".equaxis");
+  const equaxisAgentDir = path.join(equaxisDir, "agent");
   const hubStateDir = path.join(equaxisDir, "hub");
 
   fs.mkdirSync(piAgentDir, { recursive: true });
+  fs.mkdirSync(equaxisAgentDir, { recursive: true });
   fs.mkdirSync(hubStateDir, { recursive: true });
 
   // 逐键记录修改前状态，区分“原本未定义”与“原本为空串/具体值”
@@ -65,6 +70,9 @@ export function withIsolatedHome(t, prefix = "equaxis-test-home-") {
 
   process.env.HOME = homeDir;
   process.env.USERPROFILE = homeDir;
+  process.env.EQUAXIS_HOME = homeDir;
+  process.env.EQUAXIS_E2E_HOME = homeDir;
+  delete process.env.EQUAXIS_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = piAgentDir;
   process.env.EQUAXIS_HUB_STATE_DIR = hubStateDir;
   process.env.EQUAXIS_HUB_PORT = "0";
@@ -103,6 +111,7 @@ export function withIsolatedHome(t, prefix = "equaxis-test-home-") {
     homeDir,
     piAgentDir,
     equaxisDir,
+    equaxisAgentDir,
     hubStateDir,
     env,
     restore

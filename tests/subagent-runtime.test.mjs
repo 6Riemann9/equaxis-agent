@@ -1,6 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { classifyRetryFailure, SubagentRuntime } from "../src/subagent-runtime.mjs";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-subagent-runtime-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

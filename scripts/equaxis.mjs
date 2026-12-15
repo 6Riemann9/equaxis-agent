@@ -15,7 +15,7 @@ import {
   resolveCliPiAgentDir,
   translateEquaxisPromptArgs
 } from "../src/cli-subcommands.mjs";
-import { isRuntimeProfile, profileExtensionSelection } from "../src/runtime-profiles.mjs";
+import { isRuntimeProfile, profileExtensionSelection, resolveRequiredExtensionsFromEnv } from "../src/runtime-profiles.mjs";
 import {
   checkExtensionContracts,
   extensionPaths,
@@ -632,9 +632,11 @@ if (!extensionContracts.ok) {
 }
 
 const profileSelection = profileExtensionSelection(runtimeProfile, unifiedConfig.extensions);
+const required = resolveRequiredExtensionsFromEnv(process.env);
 const extensionArgs = profileSelection === null
   ? []
-  : extensionPaths(runtimeRoot, extensionContracts.manifest, profileSelection).flatMap((extPath) => ["--extension", extPath]);
+  : extensionPaths(runtimeRoot, extensionContracts.manifest, { ...profileSelection, required })
+      .flatMap((extPath) => ["--extension", extPath]);
 
 const hasOption = (name) => {
   for (const arg of cliArgsWithoutProfile) {

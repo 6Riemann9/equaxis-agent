@@ -3,6 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-swarm-auto-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { decodeWorkspaceEvent } from "#protocol/workspace-events";

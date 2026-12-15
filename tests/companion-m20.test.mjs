@@ -3,7 +3,16 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-companion-m20-home-");
+});
+after(async () => {
+  await suiteHome?.restore();
+});
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { writeApprovalRequest } from "../src/approval-queue.mjs";
 import { buildCodeIndex, saveCodeIndex, codeIndexPath } from "../src/code-index.mjs";

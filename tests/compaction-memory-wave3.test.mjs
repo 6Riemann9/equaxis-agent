@@ -4,6 +4,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-wave3-compaction-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { createFileMemoryPort, runDreamCycle } from "#memory";
 import { detectMemoryDrift } from "../packages/memory/drift.mjs";
 import contextHygieneExtension, { pruneOldCompactionOutputs } from "../.pi/extensions/context-hygiene.ts";

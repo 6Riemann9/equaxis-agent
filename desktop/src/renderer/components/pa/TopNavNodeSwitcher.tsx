@@ -79,16 +79,18 @@ export const TopNavNodeSwitcher: React.FC = () => {
     ? localNodeName
     : activeRemoteNode?.name || paActiveNodeId;
 
-  const isOnline = isLocal ? true : Boolean(activeRemoteNode?.online);
-  const dotClass = isLocal
-    ? paState?.localStatus.nodeConnected
-      ? "bg-[var(--status-ok)]"
-      : paState?.localStatus.nodeConnecting
-        ? "bg-[var(--status-warn)] animate-pulse"
-        : "bg-[var(--status-ok)]/80"
-    : isOnline
-      ? "bg-[var(--status-ok)]"
-      : "bg-[var(--text-muted)]";
+  const isConfigured = Boolean(paState?.config?.configured);
+  const isOnline = isLocal
+    ? isConfigured && Boolean(paState?.localStatus.nodeConnected)
+    : Boolean(activeRemoteNode?.online);
+  const isConnecting = isLocal
+    ? isConfigured && Boolean(paState?.localStatus.nodeConnecting)
+    : false;
+  const dotClass = isOnline
+    ? "bg-[var(--status-ok)]"
+    : isConnecting
+      ? "bg-[var(--status-warn)] animate-pulse"
+      : "bg-[var(--text-muted)]/60";
 
   return (
     <div ref={containerRef} className="app-no-drag relative ml-0.5 flex min-w-0 items-center">

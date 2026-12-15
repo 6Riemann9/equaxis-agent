@@ -5,6 +5,15 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { loadMainModule, repoRoot } from "./load-main.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-desktop-settings-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 
 const {
   clearStorageTarget,
@@ -809,4 +818,47 @@ test("updateDesktopSettings 支持 browser.profileDir 传空串重置默认值�
     filePath: afterAddSkill[0].filePath
   });
   assert.deepEqual(afterDeleteSkill, []);
+});
+
+test("full 模式下开关扩展仅维护 disabled 列表，不污染 enabled 为排他白名单", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-full-ext-toggle-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const wsDir = path.join(tempDir, "ws");
+  const globalCfg = path.join(tempDir, "global-config.json");
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.writeFileSync(
+    globalCfg,
+    JSON.stringify({
+      schemaVersion: 1,
+      runtime: { profile: "full" },
+      extensions: { enabled: ["memory"], disabled: [] }
+    }),
+    "utf8"
+  );
+
+  const services = new EquaxisServices({ repoRoot });
+  const initial = await listExtensionsAndProfile(wsDir, services, { repoRoot, globalConfigPath: globalCfg });
+  assert.equal(initial.profile, "full");
+  assert.equal(initial.extensions.find((e) => e.id === "swarm")?.active, true);
+
+  const afterDisable = await updateExtensionsOrProfile(
+    wsDir,
+    { extensionId: "browser", enabled: false, scope: "global" },
+    services,
+    { repoRoot, globalConfigPath: globalCfg }
+  );
+  assert.equal(afterDisable.extensions.find((e) => e.id === "browser")?.active, false);
+  assert.equal(afterDisable.extensions.find((e) => e.id === "swarm")?.active, true);
+
+  const afterEnable = await updateExtensionsOrProfile(
+    wsDir,
+    { extensionId: "browser", enabled: true, scope: "global" },
+    services,
+    { repoRoot, globalConfigPath: globalCfg }
+  );
+  assert.equal(afterEnable.extensions.find((e) => e.id === "browser")?.active, true);
+  const persisted = JSON.parse(fs.readFileSync(globalCfg, "utf8"));
+  assert.deepEqual(persisted.extensions.disabled, []);
+  assert.equal(persisted.extensions.enabled.includes("browser"), false);
 });

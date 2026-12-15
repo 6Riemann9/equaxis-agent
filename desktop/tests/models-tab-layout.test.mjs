@@ -7,6 +7,7 @@ import { build } from "esbuild";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
+import { loadMainModule } from "./load-main.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
@@ -71,7 +72,7 @@ async function loadUiModule() {
         stdin: {
           contents: [
             'export { ModelProviderEditor } from "./src/renderer/components/settings/ModelProviderEditor.tsx";',
-            'export { ModelsTab } from "./src/renderer/components/settings/ModelsTab.tsx";',
+            'export { ModelsTab, buildImportedModelEntry } from "./src/renderer/components/settings/ModelsTab.tsx";',
             'export { ReviewRoutingEditor } from "./src/renderer/components/settings/ReviewRoutingEditor.tsx";',
             'export { createTranslator } from "./src/renderer/lib/i18n.ts";',
             'export { SettingSection, SettingRow, SegmentedControl } from "./src/renderer/components/settings/SettingsPrimitives.tsx";'
@@ -474,4 +475,138 @@ test("listDesktopSkills 真实解析 YAML description: >- 与 | 块标量而非�
     fs.rmSync(tmpProject, { recursive: true, force: true });
     fs.rmSync(tmpUserDir, { recursive: true, force: true });
   }
+});
+
+test("buildImportedModelEntry 优先继承内置目录推理/上下文并扩大现代推理模型兜底匹配", async () => {
+  const { buildImportedModelEntry } = await loadUiModule();
+  const availableModels = [
+    {
+      provider: "deepseek",
+      id: "deepseek-flash",
+      name: "DeepSeek V4.1 Flash",
+      reasoning: true,
+      contextWindow: 1000000
+    },
+    {
+      provider: "openai",
+      id: "gpt-4o",
+      name: "GPT-4o",
+      reasoning: false,
+      contextWindow: 128000
+    }
+  ];
+
+  // 1) 命中同 provider 或去分组前缀（deepseek/）后的内置目录：真实继承 reasoning 与 contextWindow
+  const directFlash = buildImportedModelEntry("deepseek-flash", "deepseek", availableModels);
+  assert.equal(directFlash.reasoning, true);
+  assert.equal(directFlash.contextWindow, 1000000);
+
+  const prefixedFlash = buildImportedModelEntry("deepseek/deepseek-flash", "custom-gateway", availableModels);
+  assert.equal(prefixedFlash.reasoning, true);
+  assert.equal(prefixedFlash.contextWindow, 1000000);
+
+  const nonReasoningBuiltin = buildImportedModelEntry("auto/gpt-4o", "custom-gateway", availableModels);
+  assert.equal(nonReasoningBuiltin.reasoning, false);
+  assert.equal(nonReasoningBuiltin.contextWindow, 128000);
+  assert.deepEqual(nonReasoningBuiltin.input, ["text", "image"]);
+
+  // 2) 未命中内置目录时，覆盖现代推理模型兜底正则，且常规对话模型不误判
+  for (const reasoningId of [
+    "deepseek-flash",
+    "deepseek-v4",
+    "deepseek-v3.2",
+    "deepseek-reasoner",
+    "custom-reason-x",
+    "deepseek-r1",
+    "o1-preview",
+    "o3-mini",
+    "o4-mini",
+    "qwen-thinking",
+    "claude-sonnet-4-6",
+    "claude-opus-4-6",
+    "gemini-pro",
+    "gpt-5.4",
+    "gemini-2.5-flash",
+    "gemini-3-flash-preview",
+    "qwen3-235b",
+    "glm-4.5",
+    "glm-5.2",
+    "kimi-k3"
+  ]) {
+    assert.equal(
+      buildImportedModelEntry(reasoningId, "unlisted-gw", []).reasoning,
+      true,
+      `${reasoningId} 应命中现代推理模型兜底正则`
+    );
+  }
+  assert.equal(buildImportedModelEntry("deepseek-chat", "unlisted-gw", []).reasoning, false);
+  assert.equal(buildImportedModelEntry("gpt-4o-mini", "unlisted-gw", []).reasoning, false);
+});
+
+test("model-config-service 读取 models.json 时自动继承 pi-ai 内置 thinkingLevelMap 与 contextWindow", async (t) => {
+  const { readUserDefinedModels, getModelsConfigSnapshot } = await loadMainModule("model-config-service");
+  const root = fs.mkdtempSync(path.join(cacheDir, "model-inherit-"));
+  const homeDir = path.join(root, "home");
+  const cwd = path.join(root, "proj");
+  const settingsFile = path.join(homeDir, ".equaxis", "desktop-settings.json");
+  fs.mkdirSync(path.join(homeDir, ".equaxis", "agent"), { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(homeDir, ".equaxis", "agent", "models.json"),
+    JSON.stringify({
+      providers: {
+        deepseek: {
+          api: "openai-completions",
+          baseUrl: "https://api.deepseek.com",
+          models: [
+            { id: "deepseek-flash", name: "deepseek-flash", reasoning: true, input: ["text"] },
+            { id: "deepseek-v4-pro", name: "deepseek-v4-pro", reasoning: true, input: ["text"] },
+            {
+              id: "deepseek-flash-custom",
+              name: "Custom Override",
+              reasoning: true,
+              thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high" }
+            }
+          ]
+        },
+        "custom-deepseek": {
+          api: "openai-completions",
+          baseUrl: "https://proxy.example/v1",
+          models: [
+            { id: "deepseek/deepseek-flash", name: "Proxied Flash", reasoning: true, input: ["text"] },
+            { id: "deepseek-v4-pro", name: "Disabled Reasoning", reasoning: false, input: ["text"] }
+          ]
+        }
+      }
+    }),
+    "utf8"
+  );
+
+  const userModels = readUserDefinedModels(homeDir, {});
+  const dsFlash = userModels.find((m) => m.provider === "deepseek" && m.id === "deepseek-flash");
+  assert.deepEqual(dsFlash?.thinkingLevels, ["off", "low", "high", "max"]);
+  assert.equal(dsFlash?.contextWindow, 1000000);
+
+  const dsPro = userModels.find((m) => m.provider === "deepseek" && m.id === "deepseek-v4-pro");
+  assert.deepEqual(dsPro?.thinkingLevels, ["off", "high", "max"]);
+
+  const explicitCustom = userModels.find((m) => m.provider === "deepseek" && m.id === "deepseek-flash-custom");
+  assert.deepEqual(explicitCustom?.thinkingLevels, ["low", "medium", "high"]);
+
+  const proxiedFlash = userModels.find((m) => m.provider === "custom-deepseek" && m.id === "deepseek/deepseek-flash");
+  assert.deepEqual(proxiedFlash?.thinkingLevels, ["off", "low", "high", "max"]);
+  assert.equal(proxiedFlash?.contextWindow, 1000000);
+
+  const disabledPro = userModels.find((m) => m.provider === "custom-deepseek" && m.id === "deepseek-v4-pro");
+  assert.equal(disabledPro?.reasoning, false);
+  assert.deepEqual(disabledPro?.thinkingLevels, ["off"]);
+
+  const snap = await getModelsConfigSnapshot(cwd, { homeDir, env: {}, repoRoot, settingsFile });
+  const snapFlash = snap.availableModels.find((m) => m.provider === "deepseek" && m.id === "deepseek-flash");
+  assert.deepEqual(snapFlash?.thinkingLevels, ["off", "low", "high", "max"]);
+  assert.equal(snapFlash?.contextWindow, 1000000);
+  const snapProxied = snap.availableModels.find((m) => m.provider === "custom-deepseek" && m.id === "deepseek/deepseek-flash");
+  assert.deepEqual(snapProxied?.thinkingLevels, ["off", "low", "high", "max"]);
 });

@@ -13,6 +13,12 @@ export type AgentBackendKind = "pi" | "acp" | "hub";
 
 export type AgentPromptStreamingBehavior = "steer" | "followUp";
 
+export interface TraceContext {
+  traceId?: string;
+  parentSpanId?: string;
+  spanId?: string;
+}
+
 export interface AgentBackendStartOptions {
   sessionId: string;
   cwd: string;
@@ -24,12 +30,14 @@ export interface AgentBackendStartOptions {
   sshHost?: string;
   env?: Record<string, string | undefined>;
   args?: string[];
+  traceContext?: TraceContext;
 }
 
 export interface AgentBackendPromptParams {
   message: string;
   images?: Array<{ type: "image"; data: string; mimeType: string }>;
   streamingBehavior?: AgentPromptStreamingBehavior;
+  traceContext?: TraceContext;
 }
 
 export interface AgentBackendPromptResult {

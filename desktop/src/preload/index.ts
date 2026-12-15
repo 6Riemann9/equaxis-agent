@@ -115,7 +115,9 @@ const api: EquaxisDesktopApi = {
   },
   systemFlashAttention: () => invokeIpc("equaxis:systemFlashAttention"),
   systemReload: (params) => invokeIpc("equaxis:systemReload", params),
-  registerMcpSandboxDoc: (html) => invokeIpc("equaxis:registerMcpSandboxDoc", html)
+  registerMcpSandboxDoc: (html) => invokeIpc("equaxis:registerMcpSandboxDoc", html),
+  clipboardReadText: () => invokeIpc<string>("equaxis:clipboardReadText"),
+  clipboardWriteText: (text: string) => invokeIpc<void>("equaxis:clipboardWriteText", text)
 };
 
 contextBridge.exposeInMainWorld("equaxis", api);

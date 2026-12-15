@@ -73,7 +73,13 @@ test("custom catalogs respect the common list", () => {
   assert.deepEqual(preview.tail, ["exotic"]);
 });
 
-test("tool_search 收紧低分长尾误激活并跳过被连接器策略 block 的工具", async () => {
+test("tool_search 收紧低分长尾误激活并跳过被连接器策略 block 的工具", async (t) => {
+  const prevDesktopPermMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  t.after(() => {
+    if (prevDesktopPermMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+    else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevDesktopPermMode;
+  });
   const extUrl = pathToFileURL(path.resolve(".pi/extensions/tool-catalog.ts")).href;
   const { default: toolCatalogExt } = await import(`${extUrl}?v=tight-activate`);
 

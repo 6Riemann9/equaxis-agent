@@ -4,6 +4,9 @@ import zlib from "node:zlib";
 import { NON_SECRET_TOKEN_COUNT_KEY_RE, SENSITIVE_KEY_RE, STRUCTURAL_METADATA_KEYS, redactSecretText } from "#protocol/secrets";
 import type { DiagnosticBundleExportInput, DiagnosticBundleExportResult, DesktopSettings, StartupTraceSnapshot } from "../shared/protocol.js";
 import { defaultEquaxisHomeDir, defaultSettingsPath, readDesktopSettings } from "./desktop-settings.js";
+import { readHubLogTailSafe } from "./hub-daemon-fs-utils.js";
+import { importRepoModule, resolveRepoRoot } from "./paths.js";
+import { resolveDesktopProjectDataDir } from "./settings/shared.js";
 import { defaultStartupTracer } from "./startup-trace.js";
 
 export interface ZipArchiveEntryInput {
@@ -152,10 +155,15 @@ function serializeAndScrubJson(value: unknown, counter: { count: number }): stri
 
 function scrubLogText(rawText: string, counter: { count: number }): string {
   return rawText.split(/\r?\n/).map((line) => {
-    const scrubbed = redactSecretText(line, { mode: "full" }).replace(
-      /(\b(?:api[-_]?key|apikey|token|secret|password|passwd|authorization)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|\S+)/gi,
-      "$1[REDACTED]"
-    );
+    const scrubbed = redactSecretText(line, { mode: "full" })
+      .replace(
+        /("(?:api[-_]?key|apikey|token|secret|password|passwd|authorization)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi,
+        "$1[REDACTED]$3"
+      )
+      .replace(
+        /(\b(?:api[-_]?key|apikey|token|secret|password|passwd|authorization)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|\S+)/gi,
+        "$1[REDACTED]"
+      );
     if (scrubbed !== line) counter.count += 1;
     return scrubbed;
   }).join("\n");
@@ -285,25 +293,119 @@ function resolveAppVersion(desktopRoot?: string, explicitAppVersion?: string): s
   return "0.0.0";
 }
 
-function collectRecentLogs(homeDir: string, explicitLogs: string | string[] | undefined, startupTrace: StartupTraceSnapshot): string {
+const MAX_DIAGNOSTIC_LOGS_BYTES = 256 * 1024;
+const DIAGNOSTIC_LOG_TAIL_LINES = 150;
+
+async function resolveProjectTelemetryFiles(
+  homeDir: string,
+  cwd: string | undefined,
+  repoRoot: string | undefined
+): Promise<Array<{ label: string; fullPath: string }>> {
+  const targetCwd = cwd?.trim() || process.cwd();
+  const normalizedHome = path.resolve(homeDir);
+  const userHome =
+    path.basename(normalizedHome).toLowerCase() === ".equaxis"
+      ? path.dirname(normalizedHome)
+      : normalizedHome;
+  const dirs: string[] = [];
+  try {
+    const mod = await importRepoModule<{
+      listTelemetryCandidateDirs?: (opts: { cwd?: string; homeDir?: string }) => string[];
+    }>("packages/observability/index.mjs", repoRoot ?? resolveRepoRoot());
+    if (typeof mod?.listTelemetryCandidateDirs === "function") {
+      dirs.push(...mod.listTelemetryCandidateDirs({ cwd: targetCwd, homeDir: userHome }));
+    }
+  } catch {
+    // catch-ok: packaged fallback uses local desktop project path helper
+  }
+  if (dirs.length === 0) {
+    dirs.push(
+      path.join(resolveDesktopProjectDataDir(targetCwd, userHome), "telemetry"),
+      path.join(path.resolve(targetCwd), ".equaxis", "telemetry"),
+      path.join(path.resolve(targetCwd), ".pi", "telemetry")
+    );
+  }
+  if (path.basename(normalizedHome).toLowerCase() !== ".equaxis") {
+    const slugDir = path.basename(resolveDesktopProjectDataDir(targetCwd, userHome));
+    dirs.push(path.join(normalizedHome, "projects", slugDir, "telemetry"));
+  }
+  const seen = new Set<string>();
+  const files: Array<{ label: string; fullPath: string }> = [];
+  for (const dir of dirs) {
+    const fullPath = path.resolve(dir, "events.jsonl");
+    const key = process.platform === "win32" ? fullPath.toLowerCase() : fullPath;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    files.push({
+      label: `${path.basename(path.dirname(dir))}/${path.basename(dir)}/events.jsonl`,
+      fullPath
+    });
+  }
+  return files;
+}
+
+async function collectRecentLogs(
+  homeDir: string,
+  explicitLogs: string | string[] | undefined,
+  startupTrace: StartupTraceSnapshot,
+  options: { cwd?: string; repoRoot?: string } = {}
+): Promise<string> {
   if (typeof explicitLogs === "string") return explicitLogs;
   if (Array.isArray(explicitLogs)) return explicitLogs.join("\n");
+
   const chunks: string[] = [];
+  const seenFiles = new Set<string>();
+  let totalBytes = 0;
+
+  const appendTailSection = (label: string, fullPath: string): void => {
+    if (totalBytes >= MAX_DIAGNOSTIC_LOGS_BYTES) return;
+    const key = process.platform === "win32" ? path.resolve(fullPath).toLowerCase() : path.resolve(fullPath);
+    if (seenFiles.has(key)) return;
+    seenFiles.add(key);
+    const tail = readHubLogTailSafe(fullPath, DIAGNOSTIC_LOG_TAIL_LINES).trim();
+    if (!tail) return;
+    let section = `=== ${label} ===\n${tail}`;
+    const remaining = MAX_DIAGNOSTIC_LOGS_BYTES - totalBytes;
+    if (Buffer.byteLength(section, "utf8") > remaining) {
+      section = Buffer.from(section, "utf8").subarray(0, remaining).toString("utf8");
+    }
+    chunks.push(section);
+    totalBytes += Buffer.byteLength(section, "utf8");
+  };
+
+  const runtimeLogs = [
+    { label: "hub/hub.log", fullPath: path.join(homeDir, "hub", "hub.log") },
+    { label: "pa-hub/hub.log", fullPath: path.join(homeDir, "pa-hub", "hub.log") },
+    { label: "launcher/launcher.log", fullPath: path.join(homeDir, "launcher", "launcher.log") }
+  ];
+  for (const item of runtimeLogs) {
+    appendTailSection(item.label, item.fullPath);
+  }
+
   for (const dir of [path.join(homeDir, "logs"), path.join(homeDir, "telemetry")]) {
     try {
       if (!fs.existsSync(dir)) continue;
       const entries = fs.readdirSync(dir, { withFileTypes: true })
         .filter((e) => e.isFile() && /\.(?:log|txt|jsonl)$/i.test(e.name))
-        .map((e) => ({ full: path.join(dir, e.name), mtimeMs: fs.statSync(path.join(dir, e.name)).mtimeMs }))
+        .map((e) => ({
+          name: e.name,
+          full: path.join(dir, e.name),
+          mtimeMs: fs.statSync(path.join(dir, e.name)).mtimeMs
+        }))
         .sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 3);
       for (const item of entries) {
-        const tail = fs.readFileSync(item.full, "utf8").split(/\r?\n/).slice(-150).join("\n").trim();
-        if (tail) chunks.push(`=== ${path.basename(item.full)} ===\n${tail}`);
+        appendTailSection(item.name, item.full);
       }
     } catch {
       // catch-ok: missing or unreadable log files do not block diagnostic export
     }
   }
+
+  const telemetryFiles = await resolveProjectTelemetryFiles(homeDir, options.cwd, options.repoRoot);
+  for (const item of telemetryFiles) {
+    appendTailSection(item.label, item.fullPath);
+  }
+
   if (chunks.length === 0) {
     const traceLines = startupTrace.stages.map((s) => `[startup-trace] ${s.stage}: ${s.offsetMs}ms (+${s.deltaMs}ms)`).join("\n");
     return traceLines || "[diagnostics] No desktop log files found.";
@@ -354,7 +456,10 @@ export async function exportDiagnosticBundle(options: ExportDiagnosticBundleOpti
     exportedAt: now.toISOString()
   };
   const doctorReport = buildDoctorReport(homeDir, settingsFile, startupTrace, options.cwd, options.doctorReport);
-  const rawLogs = collectRecentLogs(homeDir, options.recentLogs, startupTrace);
+  const rawLogs = await collectRecentLogs(homeDir, options.recentLogs, startupTrace, {
+    cwd: options.cwd,
+    repoRoot: options.repoRoot
+  });
 
   const counter = { count: 0 };
   const archiveEntries: ZipArchiveEntryInput[] = [

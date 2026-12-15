@@ -13,7 +13,7 @@ import { createHarnessRunController, recordL1GateDecision, requestSessionForkApp
 import { annotateToolTiming, evaluateBudgetWatermark, mergeBudgetMessage, applyCostBrakeAtTurnEnd, checkCostBrakeBeforeCall, checkTurnToolLimits, commitHighRiskToolCall, sessionUsageSummary } from "../../src/harness/budget-guard.mjs";
 import { checkRepeatedCallLimit, createLoopGuardState, evaluateConnectorPolicy, evaluateToolResultContractFromEvent, extractMutationTargetPaths, formatValidationFailureTrace, observeToolResultForLoopGuard, resetLoopGuardRun, syncStaleEditAfterToolResult, updateTurnProgress, validateAndTrackRepair, validateStaleEditAfterPolicy } from "../../src/harness/loop-guard.mjs";
 import { buildPlanModeMessage, createPermissionModeController, handlePlanModeAgentEnd, registerPermissionModeCommand, resolveEffectiveShellSandboxed } from "../../src/harness/permission-cli.mjs";
-import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, compactToolInput, currentModelFromContext, initialHarnessState, isHarnessMode, persistedHarnessState, registerHarnessCommands, restoreHarnessState, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
+import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, classifyTurnErrorClass, compactToolInput, createStatePersistController, currentModelFromContext, initialHarnessState, isHarnessMode, persistedHarnessState, registerHarnessCommands, restoreHarnessState, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
 import { buildEquaxisSystemPrompt, stripPiBranding } from "../../src/harness/system-prompt.mjs";
 import { createHarnessHooksRunner } from "../../src/harness/hooks-bridge.mjs";
 
@@ -33,6 +33,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   const permMode = createPermissionModeController();
   let activeModel = { provider: "unknown", id: "unknown" };
   let blockedCallsAtTurnStart = 0;
+  let agentRunEnded = false;
   const runCtl = createHarnessRunController({ services, getState: () => state });
   const { trace, attachSignalWatcher, detachSignalWatcher, resetRun, recordAbortOnce } = runCtl;
 
@@ -44,10 +45,12 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const permTag = activePerm ? ` (${activePerm})` : "";
     services.status.set(ctx, STATUS_KEY, `Equaxis ${state.mode}${permTag} · ${state.phase}${risk} · blocked ${state.blockedCalls}`);
   };
-  const saveState = () => pi.appendEntry(STATE_ENTRY, persistedHarnessState(state));
+  const statePersist = createStatePersistController({ append: (snap) => pi.appendEntry(STATE_ENTRY, snap) });
+  const saveState = () => statePersist.maybeSave(state, { force: true });
   const recordBlockedL1 = (ctx: ExtensionContext, event: { toolCallId: string; toolName: string }, classification: { risk: string; reason: string }, blockReason: string) => {
-    const ok = recordL1GateDecision({ projectRoot: services.paths.workspace, traceDir: config.traceDir, toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, reason: `blocked: ${blockReason.slice(0, 200)}`, config });
-    if (!ok) trace(ctx, "l1_audit_write_failed", { kind: "policy", level: "warn", toolName: event.toolName, toolCallId: event.toolCallId });
+    if (!recordL1GateDecision({ projectRoot: services.paths.workspace, traceDir: config.traceDir, toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, reason: `blocked: ${blockReason.slice(0, 200)}`, config, sessionId: ctx?.sessionManager?.getSessionId?.(), decision: "block" })) {
+      trace(ctx, "l1_audit_write_failed", { kind: "policy", level: "warn", toolName: event.toolName, toolCallId: event.toolCallId });
+    }
   };
   const blockToolCall = (ctx: ExtensionContext, event: { toolCallId: string; toolName: string }, classification: { risk: string; reason: string }, risk: string, reason: string, extra: Record<string, unknown> = {}) => {
     state.lastRisk = risk; state.blockedCalls += 1; runCtl.markBlock();
@@ -63,10 +66,10 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     config = services.configure(ctx.cwd).reliability;
     traceFile = services.paths.telemetryFile;
     try { cleanupApprovals(services.paths.workspace, config.traceDir); } catch { /* best effort */ }
-    state = restoreHarnessState(ctx, config.mode);
+    state = restoreHarnessState(ctx, config.mode); statePersist.reset(state);
     const cliMode = pi.getFlag("equaxis-mode");
     if (isHarnessMode(cliMode)) state.mode = cliMode;
-    pending.clear(); resetRun(); detachSignalWatcher();
+    agentRunEnded = false; pending.clear(); resetRun(); detachSignalWatcher();
     loopGuard.staleEdit = getSharedStaleEditGuard(services.paths.workspace); resetLoopGuardRun(loopGuard);
     activeModel = currentModelFromContext(ctx);
     const activePerm = permMode.sync();
@@ -76,9 +79,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   });
 
   pi.on("session_tree", async (_event, ctx) => {
-    state = restoreHarnessState(ctx, config.mode); resetLoopGuardRun(loopGuard);
-    trace(ctx, "state_reconstructed", { kind: "lifecycle", source: "session_tree" });
-    updateStatus(ctx);
+    state = restoreHarnessState(ctx, config.mode); statePersist.reset(state); agentRunEnded = false;
+    resetLoopGuardRun(loopGuard); trace(ctx, "state_reconstructed", { kind: "lifecycle", source: "session_tree" }); updateStatus(ctx);
   });
 
   pi.on("input", async (event, ctx) => {
@@ -89,7 +91,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("agent_start", async (_event, ctx) => { resetRun(); resetLoopGuardRun(loopGuard); attachSignalWatcher(ctx); });
+  pi.on("agent_start", async (_event, ctx) => { agentRunEnded = false; resetRun(); resetLoopGuardRun(loopGuard); attachSignalWatcher(ctx); });
 
   pi.on("before_agent_start", async (event, ctx) => {
     attachSignalWatcher(ctx);
@@ -114,6 +116,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   });
 
   pi.on("turn_start", async (event, ctx) => {
+    if (agentRunEnded) { agentRunEnded = false; resetRun(); }
     attachSignalWatcher(ctx);
     state.turnCount += 1;
     state.phase = "planning";
@@ -226,7 +229,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
 
       const hookBlock = await hooks.onPreToolUse(ctx, event, redactedInput, classification);
       if (hookBlock) { runCtl.markBlock(); return hookBlock; }
-      if (!recordL1GateDecision({ projectRoot: services.paths.workspace, traceDir: effectiveConfig.traceDir, toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, reason: classification.reason, config: effectiveConfig })) {
+      if (!recordL1GateDecision({ projectRoot: services.paths.workspace, traceDir: effectiveConfig.traceDir, toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, reason: classification.reason, config: effectiveConfig, sessionId: ctx?.sessionManager?.getSessionId?.(), decision: "allow", traceId: turnSpan?.traceId })) {
         trace(ctx, "l1_audit_write_failed", { kind: "policy", level: "warn", toolName: event.toolName, toolCallId: event.toolCallId });
       }
       const confirmWrite = snapshotToolCheckpoint({ event, ctx, state, config: effectiveConfig, projectRoot: services.paths.workspace, trace });
@@ -293,8 +296,11 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     pending.clear();
     state.mission.turns += 1;
     const stopReason = String((event as { message?: { stopReason?: string } })?.message?.stopReason ?? "");
+    const rawErr = (event as { message?: { errorMessage?: unknown } })?.message?.errorMessage;
+    const errorMessage = typeof rawErr === "string" && rawErr.trim() ? rawErr.trim().slice(0, 300) : undefined;
     const deltaFailed = state.failedCalls - state.failedCallsAtTurnStart;
     const outcome = runCtl.resolveTurnEndOutcome({ deltaFailed, deltaBlocked: state.blockedCalls - blockedCallsAtTurnStart, toolCallsThisTurn: state.toolCallsThisTurn, ctx, stopReason, prevOutcome: state.mission.lastOutcome }) as "ok" | "failed" | "blocked" | "aborted";
+    const errorClass = classifyTurnErrorClass({ errorMessage, stopReason, outcome, deltaFailed });
     updateTurnProgress(loopGuard, { failedCallsThisTurn: deltaFailed, hadProgress: loopGuard.madeProgressThisTurn, maxConsecutiveFailedTurns: config.limits?.maxConsecutiveFailedTurns ?? 0 });
     state.mission.lastOutcome = outcome;
     const turnPermMode = permMode.sync();
@@ -302,47 +308,34 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
     const turnEffectiveCfg = (turnPermMode ? projectReliabilityConfigForMode(config, turnPermMode, turnSandboxed) : config) as Record<string, any>;
     applyCostBrakeAtTurnEnd({ state, config: turnEffectiveCfg, ctx, trace, effectiveMode: turnPermMode && isHarnessMode(turnEffectiveCfg.mode) ? turnEffectiveCfg.mode : state.mode });
     const usage = sessionUsageSummary(ctx);
-    const closedTurn = services.telemetry.endSpan("active-turn", { status: outcome === "failed" ? "error" : "ok", attributes: { costUsd: Number(usage.costUsd.toFixed(4)), usage } });
-    trace(ctx, "turn_end", { kind: "llm", ...(closedTurn ? { traceId: closedTurn.traceId, spanId: closedTurn.spanId } : {}), turnIndex: event.turnIndex, evaluation: buildEvalSnapshot(state), mission: state.mission, costUsd: Number(usage.costUsd.toFixed(4)), sessionUsage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheCreationTokens: usage.cacheCreationTokens, totalTokens: usage.totalTokens } });
-    saveState(); updateStatus(ctx);
+    const closedTurn = services.telemetry.endSpan("active-turn", { status: outcome === "failed" ? "error" : "ok", attributes: { costUsd: Number(usage.costUsd.toFixed(4)), usage, ...(errorClass ? { errorClass } : {}) } });
+    trace(ctx, "turn_end", { kind: "llm", ...(closedTurn ? { traceId: closedTurn.traceId, spanId: closedTurn.spanId } : {}), turnIndex: event.turnIndex, ...(stopReason ? { stopReason } : {}), ...(errorClass ? { errorClass } : {}), ...(errorMessage ? { error: errorMessage } : {}), evaluation: buildEvalSnapshot(state), mission: state.mission, costUsd: Number(usage.costUsd.toFixed(4)), sessionUsage: { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, cacheReadTokens: usage.cacheReadTokens, cacheCreationTokens: usage.cacheCreationTokens, totalTokens: usage.totalTokens } });
+    statePersist.maybeSave(state); updateStatus(ctx);
   });
 
-  const applyActivePermMode = (nextMode: string | null) => {
-    if (nextMode) process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = nextMode;
-    permMode.set(nextMode); permMode.sync();
-  };
+  const applyActivePermMode = (nextMode: string | null) => { if (nextMode) process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = nextMode; permMode.set(nextMode); permMode.sync(); };
 
   pi.on("agent_end", async (event, ctx) => {
     const activePerm = permMode.sync();
     const endAborted = runCtl.isRunAborted() || (Array.isArray(event?.messages) && (event.messages.at(-1) as { stopReason?: string } | undefined)?.stopReason === "aborted");
-    if (state.mission.status === "active") {
-      state.mission.status = endAborted ? "aborted" : state.mission.lastOutcome === "failed" ? "failed" : state.mission.lastOutcome === "blocked" ? "blocked" : "completed";
-    }
+    if (state.mission.status === "active") state.mission.status = endAborted ? "aborted" : state.mission.lastOutcome === "failed" ? "failed" : state.mission.lastOutcome === "blocked" ? "blocked" : "completed";
     trace(ctx, "agent_end", { kind: "lifecycle", evaluation: buildEvalSnapshot(state), mission: state.mission, ...(activePerm ? { permissionMode: activePerm } : {}) });
     await handlePlanModeAgentEnd({ ctx, activeMode: activePerm, sandboxed: detectCurrentSandbox(), baseConfig: config, setActiveMode: applyActivePermMode, trace, updateStatus });
-    resetRun();
+    statePersist.flushIfDirty(state); agentRunEnded = true;
   });
 
   pi.on("agent_settled", async (event, ctx) => {
-    if (event.aborted) {
-      if (!runCtl.hasRecordedAbort()) recordAbortOnce(ctx, runCtl.getAbortReason() ?? "user_stop", { source: "agent_settled" });
-      if (state.mission.status === "active" || state.mission.status === "completed") state.mission.status = "aborted";
-    }
-    resetRun();
+    if (event.aborted) { if (!runCtl.hasRecordedAbort()) recordAbortOnce(ctx, runCtl.getAbortReason() ?? "user_stop", { source: "agent_settled" }); if (state.mission.status === "active" || state.mission.status === "completed") state.mission.status = "aborted"; }
+    statePersist.flushIfDirty(state); agentRunEnded = false; resetRun();
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
-    detachSignalWatcher();
-    await hooks.onSessionShutdown(event, ctx);
-    const swept = await sweepRegisteredChildren();
-    for (const r of swept.results ?? []) {
-      services.trace.record(undefined as unknown as ExtensionContext, "process_cleanup_swept", { kind: "sandbox", pid: r.pid, label: r.label, killed: r.killed, reason: r.reason ?? null });
-    }
+    statePersist.flushIfDirty(state); detachSignalWatcher(); await hooks.onSessionShutdown(event, ctx);
+    for (const r of (await sweepRegisteredChildren()).results ?? []) services.trace.record(undefined as unknown as ExtensionContext, "process_cleanup_swept", { kind: "sandbox", pid: r.pid, label: r.label, killed: r.killed, reason: r.reason ?? null });
     await services.telemetry.flush();
   });
 
   pi.on("session_before_fork", async (event, ctx) => requestSessionForkApproval({ event, ctx, config, state, trace }));
-
   registerHarnessCommands(pi, { getState: () => state, getConfig: () => config, getTraceFile: () => traceFile, getTelemetry: () => services.telemetry, getWorkspace: () => services.paths.workspace, saveState, trace, updateStatus });
   registerPermissionModeCommand(pi, { getActiveMode: permMode.sync, setActiveMode: applyActivePermMode, getConfig: () => config, isSandboxed: detectCurrentSandbox, getState: () => state, trace, updateStatus });
 }

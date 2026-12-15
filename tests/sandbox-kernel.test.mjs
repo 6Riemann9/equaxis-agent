@@ -7,8 +7,17 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-sandbox-kernel-home-");
+});
+after(async () => {
+  await suiteHome?.restore();
+});
 import { ISOLATED_SANDBOX_BACKENDS } from "#protocol/permission";
 import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { createSandboxSpec, validateSandboxSpec } from "#protocol/sandbox-spec";

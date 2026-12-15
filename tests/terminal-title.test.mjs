@@ -182,6 +182,7 @@ test("applyInitialEquaxisTitle 与 installProcessTitleGuard 保护结构化模�
       ...process.env,
       HOME: cliSandbox,
       USERPROFILE: cliSandbox,
+      EQUAXIS_HOME: path.join(cliSandbox, ".equaxis"),
       PI_CODING_AGENT_DIR: path.join(cliSandbox, "agent"),
       EQUAXIS_PI_ENTRY: mockPi,
       ELECTRON_RUN_AS_NODE: "1"
@@ -228,7 +229,26 @@ test("真实 Pi InteractiveMode + equaxis-tui.ts 全流程与 mode.updateTermina
   const { loadEquaxisConfig } = await import("../src/equaxis-config.mjs");
   const { profileExtensionSelection } = await import("../src/runtime-profiles.mjs");
 
-  const cfg = loadEquaxisConfig(repoRoot);
+  const agentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-title-tui-"));
+  const prevPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevPiOffline = process.env.PI_OFFLINE;
+  const prevEquaxisHome = process.env.EQUAXIS_HOME;
+  process.env.PI_CODING_AGENT_DIR = agentSandbox;
+  process.env.PI_OFFLINE = "1";
+  process.env.EQUAXIS_HOME = path.join(agentSandbox, ".equaxis-home");
+  t.after(() => {
+    if (prevPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevPiAgentDir;
+    if (prevPiOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = prevPiOffline;
+    if (prevEquaxisHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEquaxisHome;
+    fs.rmSync(agentSandbox, { recursive: true, force: true });
+  });
+
+  const cfg = loadEquaxisConfig(repoRoot, {
+    globalConfigPath: path.join(agentSandbox, "global-config.json")
+  });
   const contracts = checkExtensionContracts({
     projectRoot: repoRoot,
     manifestPath: path.resolve(repoRoot, cfg.extensions.manifest)
@@ -236,19 +256,6 @@ test("真实 Pi InteractiveMode + equaxis-tui.ts 全流程与 mode.updateTermina
   const sel = profileExtensionSelection(cfg.runtime.profile, cfg.extensions);
   const extPaths = extensionPaths(repoRoot, contracts.manifest, sel);
   const themeFiles = listThemeJsonFiles(path.join(repoRoot, ".pi", "themes"));
-
-  const agentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-title-tui-"));
-  const prevPiAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const prevPiOffline = process.env.PI_OFFLINE;
-  process.env.PI_CODING_AGENT_DIR = agentSandbox;
-  process.env.PI_OFFLINE = "1";
-  t.after(() => {
-    if (prevPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = prevPiAgentDir;
-    if (prevPiOffline === undefined) delete process.env.PI_OFFLINE;
-    else process.env.PI_OFFLINE = prevPiOffline;
-    fs.rmSync(agentSandbox, { recursive: true, force: true });
-  });
 
   class TitleSpyTerminal {
     constructor() {

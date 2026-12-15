@@ -3,6 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-wave4-orch-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { acquireFileLease, withFileLease, withFileLeaseSync } from "#protocol/file-lease";
 import { createGoalStore, goalStatePath, loadGoalState, saveGoalState } from "../src/goal-state.mjs";
 import { buildHandoffPacket, formatHandoffContext, handoffPacketPath, loadHandoffPacket, saveHandoffPacket } from "../src/handoff-packet.mjs";

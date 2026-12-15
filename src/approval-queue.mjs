@@ -14,10 +14,14 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { createRotatingJsonlStore } from "#observability";
 import {
   listProjectRuntimeCandidateDirs,
   resolveProjectRuntimeDir
 } from "#protocol/equaxis-paths";
+
+const DEFAULT_L1_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_L1_MAX_FILES = 3;
 
 function safeId(value) {
   return String(value).replace(/[^A-Za-z0-9_.-]/g, "_");
@@ -188,37 +192,53 @@ export function cleanupApprovals(projectRoot, traceDir = ".equaxis/runtime", max
  * fingerprint (policyRuleVersion) — is auditable after rule changes.
  * Append-only JSONL under approvals/l1-decisions.jsonl.
  */
-export function recordL1Decision(projectRoot, traceDir, entry) {
+export function recordL1Decision(projectRoot, traceDir, entry, options = {}) {
   const root = approvalRoot(projectRoot, traceDir);
-  fs.mkdirSync(root, { recursive: true });
-  const filePath = path.join(root, "l1-decisions.jsonl");
-  const line = JSON.stringify({
+  const maxFileBytes =
+    Number.isInteger(options?.maxFileBytes) && options.maxFileBytes >= 4096
+      ? options.maxFileBytes
+      : DEFAULT_L1_MAX_FILE_BYTES;
+  const maxFiles =
+    Number.isInteger(options?.maxFiles) && options.maxFiles >= 1
+      ? options.maxFiles
+      : DEFAULT_L1_MAX_FILES;
+  const store = createRotatingJsonlStore({
+    dir: root,
+    fileName: "l1-decisions.jsonl",
+    maxFileBytes,
+    maxFiles
+  });
+  const record = {
     toolCallId: entry.toolCallId ?? "",
     toolName: entry.toolName ?? "",
     risk: entry.risk ?? "unknown",
     reason: entry.reason ?? "",
     ruleVersion: entry.ruleVersion ?? "unversioned",
+    ...(entry.sessionId ? { sessionId: String(entry.sessionId) } : {}),
+    ...(entry.decision ? { decision: String(entry.decision) } : {}),
+    ...(entry.traceId ? { traceId: String(entry.traceId) } : {}),
+    ...(entry.spanId ? { spanId: String(entry.spanId) } : {}),
     decidedAt: new Date().toISOString()
-  });
-  fs.appendFileSync(filePath, `${line}\n`, "utf8");
-  return filePath;
+  };
+  const res = store.append(record);
+  if (!res.ok) {
+    throw new Error(res.error || "Failed to append L1 decision");
+  }
+  return store.filePath;
 }
 
 /** Read L1 audit trail, newest first. */
 export function listL1Decisions(projectRoot, traceDir = ".equaxis/runtime", limit = 50) {
   const entries = [];
   for (const root of approvalCandidateRoots(projectRoot, traceDir)) {
-    const filePath = path.join(root, "l1-decisions.jsonl");
-    if (!fs.existsSync(filePath)) continue;
-    const lines = fs.readFileSync(filePath, "utf8").split("\n").filter(Boolean);
-    for (const line of lines) {
-      try {
-        const parsed = JSON.parse(line);
-        if (parsed) entries.push(parsed);
-      } catch {
-        // catch-ok: 跳过受损 L1 审计行
-      }
-    }
+    const store = createRotatingJsonlStore({
+      dir: root,
+      fileName: "l1-decisions.jsonl",
+      maxFileBytes: DEFAULT_L1_MAX_FILE_BYTES,
+      maxFiles: DEFAULT_L1_MAX_FILES
+    });
+    const parsed = store.readEvents({ includeArchives: true });
+    if (parsed.length > 0) entries.push(...parsed);
   }
   // 先按追加顺序反转再按时间戳降序，确保同一毫秒内的两条记录依然严格“最新在前”
   return entries

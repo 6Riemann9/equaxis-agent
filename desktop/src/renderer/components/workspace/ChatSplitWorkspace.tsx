@@ -259,8 +259,8 @@ export const ChatSplitWorkspace: React.FC = () => {
           id={`chat-primary-${node.id}`}
           style={{
             flex: `${node.ratio} 1 0%`,
-            minWidth: isHorizontal ? 140 : 0,
-            minHeight: isHorizontal ? 0 : 110
+            minWidth: 0,
+            minHeight: 0
           }}
           className="flex min-h-0 min-w-0 overflow-hidden"
         >
@@ -313,8 +313,8 @@ export const ChatSplitWorkspace: React.FC = () => {
         <div
           style={{
             flex: `${1 - node.ratio} 1 0%`,
-            minWidth: isHorizontal ? 140 : 0,
-            minHeight: isHorizontal ? 0 : 110
+            minWidth: 0,
+            minHeight: 0
           }}
           className="flex min-h-0 min-w-0 overflow-hidden"
         >

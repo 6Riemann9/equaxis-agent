@@ -276,14 +276,17 @@ export const SwarmOverviewPane: React.FC<SwarmOverviewPaneProps> = ({
   );
 
   return (
-    <div data-testid="swarm-overview-pane" className="@container flex h-full min-h-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <div
+      data-testid="swarm-overview-pane"
+      className="@container flex h-full min-h-0 w-full max-w-full min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]"
+    >
       <SwarmOverviewHeader
         activeSwarm={activeSwarm} swarmList={sessionSwarmList} viewTab={viewTab} locale={locale} swarmLoading={swarmLoading}
         onSelectSwarm={setActiveSwarmId} onChangeTab={setViewTab} onRefresh={() => void handleRefresh()}
       />
 
       {/* 主体滚动区 */}
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+      <div className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto overflow-x-hidden p-2 @[240px]:p-3">
         {activeSwarm.costBrakeTriggered && (
           <div data-testid="swarm-cost-brake-banner" className="flex items-center gap-2 rounded-xl border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]">
             <AlertTriangle className="h-4 w-4 shrink-0" /><span>{t("vm.swarm.costBrakeBanner")}</span>

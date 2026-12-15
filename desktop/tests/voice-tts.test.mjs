@@ -82,7 +82,7 @@ async function loadModules() {
               'export { VoiceTtsSettingsSection } from "./src/renderer/components/settings/VoiceTtsSettingsSection.tsx";',
               'export { AssistantMessageActionBar } from "./src/renderer/components/chat/ChatMessageActionBar.tsx";',
               'export { ComposerTtsButton } from "./src/renderer/components/composer/ComposerVoiceControls.tsx";',
-              'export { desktopTtsPlayer } from "./src/renderer/lib/tts-player.ts";'
+              'export { desktopTtsPlayer, DesktopTtsPlayer, TTS_UNAVAILABLE_COOLDOWN_MS, isTtsNetworkUnavailableError } from "./src/renderer/lib/tts-player.ts";'
             ].join("\n"),
             resolveDir: desktopRoot,
             loader: "ts"
@@ -335,5 +335,144 @@ test("handleAgentEvent 流式 text_delta / tool_start / message_start 不得调�
     assert.equal(stopCalls, 0, "流式事件不应误掐断当前活跃会话的流式 TTS 播报");
   } finally {
     desktopTtsPlayer.stop = origStop;
+  }
+});
+
+test("DesktopTtsPlayer 连接拒绝触发 90s 熔断冷却，跳过流式重连并支持手动播报/换端点重置", async () => {
+  const { uiMod } = await loadModules();
+  const { DesktopTtsPlayer, TTS_UNAVAILABLE_COOLDOWN_MS, isTtsNetworkUnavailableError } = uiMod;
+
+  assert.equal(TTS_UNAVAILABLE_COOLDOWN_MS, 90_000);
+  assert.equal(isTtsNetworkUnavailableError(new TypeError("Failed to fetch")), true);
+  assert.equal(
+    isTtsNetworkUnavailableError(Object.assign(new Error("connect failed"), { cause: { code: "ECONNREFUSED" } })),
+    true
+  );
+  assert.equal(
+    isTtsNetworkUnavailableError(Object.assign(new Error("Aborted"), { name: "AbortError" })),
+    false
+  );
+
+  let fakeNow = 1_000_000;
+  let fetchCalls = 0;
+  let shouldFailFetch = true;
+  const requestedEndpoints = [];
+
+  class FakeAudioBufferSourceNode {
+    constructor() {
+      this.buffer = null;
+      this.onended = null;
+    }
+    connect() {}
+    start() {
+      if (typeof this.onended === "function") this.onended();
+    }
+    stop() {}
+  }
+  class FakeAudioContext {
+    constructor() {
+      this.state = "running";
+      this.currentTime = 0;
+      this.destination = {};
+    }
+    resume() {
+      return Promise.resolve();
+    }
+    createBuffer(_ch, len) {
+      return { duration: len / 24000, getChannelData: () => new Float32Array(len) };
+    }
+    createBufferSource() {
+      return new FakeAudioBufferSourceNode();
+    }
+  }
+
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  globalThis.window = { AudioContext: FakeAudioContext };
+  globalThis.fetch = async (url) => {
+    fetchCalls += 1;
+    requestedEndpoints.push(String(url));
+    if (shouldFailFetch) {
+      throw new TypeError("Failed to fetch (net::ERR_CONNECTION_REFUSED)");
+    }
+    const pcmChunk = new Uint8Array(64);
+    let readOnce = false;
+    return {
+      ok: true,
+      headers: { get: () => "24000" },
+      body: {
+        getReader: () => ({
+          read: async () => {
+            if (readOnce) return { value: undefined, done: true };
+            readOnce = true;
+            return { value: pcmChunk, done: false };
+          },
+          cancel: async () => undefined
+        })
+      }
+    };
+  };
+
+  try {
+    const player = new DesktopTtsPlayer({ now: () => fakeNow });
+    const baseSettings = {
+      enabled: true,
+      autoRead: true,
+      endpoint: "http://127.0.0.1:8881",
+      voice: "小e",
+      useIcl: true,
+      temperature: 0.8
+    };
+
+    // 1. 首次流式分句触发 ECONNREFUSED -> 仅发起 1 次请求，清空同批后续排队并开启 90s 熔断
+    player.handleStreamDelta("s-1", "m-1", "第一句失败了。第二句不该继续撞接口。", baseSettings);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fetchCalls, 1, "同一批分句首句连接拒绝后应立即清空剩余队列");
+    assert.equal(player.isEndpointUnavailable("http://127.0.0.1:8881"), true);
+    assert.equal(player.getSnapshot().status, "idle");
+    assert.equal(player.getSnapshot().lastError, null, "自动朗读熔断应静默降级");
+
+    // 2. 冷却窗口期内继续流式 delta 与 flushStream 均直接跳过网络请求
+    fakeNow += 15_000;
+    player.handleStreamDelta("s-1", "m-2", "冷却期内的第三句。第四句。", baseSettings);
+    player.flushStream("s-1", baseSettings);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fetchCalls, 1, "90s 冷却期内不应再请求 127.0.0.1:8881");
+
+    // 3. 主动手动点击朗读/试听（speakText）清除熔断并重新尝试
+    shouldFailFetch = false;
+    player.speakText("手动重听成功。", baseSettings, { speechId: "manual-1" });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fetchCalls, 2, "手动 speakText 应重置熔断并尝试合成");
+    assert.equal(player.isEndpointUnavailable("http://127.0.0.1:8881"), false);
+
+    // 4. 再次失败后进入冷却，切换新 endpoint 或开关重新打开或超过 90s 均会恢复尝试
+    shouldFailFetch = true;
+    player.handleStreamDelta("s-2", "m-3", "再次断开。", baseSettings);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fetchCalls, 3);
+    assert.equal(player.isEndpointUnavailable("http://127.0.0.1:8881"), true);
+
+    // 修改 endpoint 不受旧端点冷却限制
+    player.handleStreamDelta("s-2", "m-4", "换新端点。", {
+      ...baseSettings,
+      endpoint: "http://127.0.0.1:8882"
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fetchCalls, 4);
+    assert.equal(requestedEndpoints[3], "http://127.0.0.1:8882/v1/audio/speech");
+
+    // 超过 90s 窗口后自动恢复
+    fakeNow += TTS_UNAVAILABLE_COOLDOWN_MS + 1;
+    shouldFailFetch = false;
+    player.handleStreamDelta("s-2", "m-5", "冷却到期恢复。", {
+      ...baseSettings,
+      endpoint: "http://127.0.0.1:8882"
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(fetchCalls, 5);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.fetch = prevFetch;
   }
 });

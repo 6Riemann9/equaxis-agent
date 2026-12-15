@@ -4,6 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-codeintel-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { StaleEditGuard } from "#sandbox/workspace-guard";
 import { applyMultiEdit, MultiEditError } from "../src/code-edit-atomic.mjs";

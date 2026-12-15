@@ -246,7 +246,10 @@ export default function equaxisSwarmExtension(pi: ExtensionAPI): void {
             activeSpan?.traceId ??
             process.env.EQUAXIS_TRACE_ID?.trim() ??
             services.hub?.defaultTraceId;
-          const spanId = activeSpan?.spanId ?? process.env.EQUAXIS_SPAN_ID?.trim();
+          const spanId =
+            activeSpan?.spanId ??
+            process.env.EQUAXIS_PARENT_SPAN_ID?.trim() ??
+            process.env.EQUAXIS_SPAN_ID?.trim();
           result = await swarmClient.add({
             swarmId,
             callerAgent: envAgent,

@@ -596,6 +596,22 @@ export function createHttpBridgeClient(): EquaxisDesktopApi {
         throw new Error(data.error || "Failed to register MCP sandbox document");
       }
       return data.url;
+    },
+    clipboardReadText: async () => {
+      if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
+        return String((await navigator.clipboard.readText()) ?? "");
+      }
+      throw createWebBridgeUnsupportedError("clipboardReadText");
+    },
+    clipboardWriteText: async (text: string) => {
+      if (typeof text !== "string") {
+        throw new Error("Clipboard text must be a string");
+      }
+      if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      throw createWebBridgeUnsupportedError("clipboardWriteText");
     }
   };
 }

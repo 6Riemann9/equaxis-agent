@@ -5,6 +5,15 @@ import path from "node:path";
 import test from "node:test";
 import { readApprovalDecision, writeApprovalRequest } from "../../src/approval-queue.mjs";
 import { loadMainModule, repoRoot } from "./load-main.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-bg-apr-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 
 const { DesktopRuntime } = await loadMainModule("desktop-runtime");
 

@@ -18,6 +18,14 @@ import { encodeWorkspaceEvent } from "../../packages/protocol/workspace-events.m
 import { parseEquaxisStatusPayload } from "../../src/hub-daemon/rpc-helpers.mjs";
 import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-hub-bridge-suite-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(desktopRoot, "..");

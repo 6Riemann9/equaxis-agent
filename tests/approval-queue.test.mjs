@@ -3,6 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-approval-queue-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import {
   approvalDecisionPath,
@@ -158,4 +167,35 @@ test("approvalRoot, paths and write/read/list/cleanup handle full L2 queue lifec
   assert.equal(fs.existsSync(pLive), true);
   assert.equal(fs.existsSync(path.join(base, "requests", "keep.txt")), true);
   assert.equal(listL1Decisions(root, ".pi/runtime", 1).length <= 1, true);
+});
+
+test("recordL1Decision rotates l1-decisions.jsonl by size and records optional sessionId/decision", (t) => {
+  const root = workspace(t);
+  const longReason = "policy-reason-".repeat(25);
+  for (let i = 0; i < 20; i += 1) {
+    recordL1Decision(
+      root,
+      ".pi/runtime",
+      {
+        toolCallId: `rot-${i}`,
+        toolName: "bash",
+        risk: "high",
+        reason: `${longReason}-${i}`,
+        ruleVersion: "v-rot",
+        sessionId: "sess-l1-rot",
+        decision: i % 2 === 0 ? "allow" : "block"
+      },
+      { maxFileBytes: 4096, maxFiles: 3 }
+    );
+  }
+  const base = approvalRoot(root, ".pi/runtime");
+  assert.equal(fs.existsSync(path.join(base, "l1-decisions.1.jsonl")), true, "expected rotated archive file");
+
+  const all = listL1Decisions(root, ".pi/runtime", 50);
+  assert.equal(all.length, 20);
+  assert.equal(all[0].toolCallId, "rot-19");
+  assert.equal(all[0].sessionId, "sess-l1-rot");
+  assert.equal(all[0].decision, "block");
+  assert.equal(all[19].toolCallId, "rot-0");
+  assert.equal(all[19].decision, "allow");
 });

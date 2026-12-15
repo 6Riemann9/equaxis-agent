@@ -264,6 +264,13 @@ export const zhVmViews = {
   "vm.terminal.copyOnSelect": "选中即复制",
   "vm.terminal.scrollback": "回滚行数",
   "vm.terminal.linesUnit": "行",
+  "vm.terminal.contextMenuAria": "终端操作菜单",
+  "vm.terminal.copy": "复制",
+  "vm.terminal.paste": "粘贴",
+  "vm.terminal.selectAll": "全选",
+  "vm.terminal.clear": "清屏",
+  "vm.terminal.sendToChat": "发送到对话",
+  "vm.terminal.copied": "已复制",
 
   // WorkspaceRightMenu
   "vm.rightMenu.menuAria": "工作区面板与布局",

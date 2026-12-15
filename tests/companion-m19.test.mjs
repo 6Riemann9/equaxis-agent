@@ -3,7 +3,16 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-companion-m19-home-");
+});
+after(async () => {
+  await suiteHome?.restore();
+});
 import { COMPANION_PWA_ASSETS } from "../src/companion-pwa.mjs";
 import { CompanionStore } from "../src/companion-store.mjs";
 import { startCompanionWebhook } from "../src/companion-webhook.mjs";

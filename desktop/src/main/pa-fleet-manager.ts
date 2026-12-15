@@ -141,6 +141,8 @@ export class PaFleetManager {
   private indexSyncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private lifecycleSessionTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingLifecycleSessionId: string | undefined;
+  private nodeConnectEpoch = 0;
+  private clientConnectEpoch = 0;
   private disposed = false;
 
   constructor(options: PaFleetManagerOptions) {
@@ -435,15 +437,34 @@ export class PaFleetManager {
     if (params.reconnect !== false) {
       if (saved.config.relayUrl && saved.config.token) {
         if (desktop.autoConnectNode) {
-          await this.startNodeConnection(saved.config).catch((err) => {
+          this.nodeStopped = false;
+          this.nodeConnected = false;
+          this.nodeConnecting = true;
+          this.nodeLastError = null;
+          void this.startNodeConnection(saved.config).catch((err) => {
+            this.nodeConnecting = false;
             this.nodeLastError = sanitizeErrorText(err, saved.config.token);
+            void this.emitStateChanged();
           });
         } else {
           await this.disconnectNode({ disableAutoConnect: false });
         }
         if (desktop.autoConnectClient) {
-          await this.startClientConnection(saved.config.relayUrl, saved.config.token).catch((err) => {
+          this.clientStopped = false;
+          this.clientConnected = false;
+          this.clientConnecting = true;
+          this.clientLastError = null;
+          this.fleetState = {
+            ...this.fleetState,
+            connected: false,
+            connecting: true,
+            relayUrl: saved.config.relayUrl,
+            lastError: null
+          };
+          void this.startClientConnection(saved.config.relayUrl, saved.config.token).catch((err) => {
+            this.clientConnecting = false;
             this.clientLastError = sanitizeErrorText(err, saved.config.token);
+            void this.emitStateChanged();
           });
         } else {
           await this.disconnectFleet({ disableAutoConnect: false });
@@ -497,6 +518,7 @@ export class PaFleetManager {
   }
 
   async disconnectNode(params?: { disableAutoConnect?: boolean }): Promise<PaStateSnapshot> {
+    this.nodeConnectEpoch += 1;
     this.nodeStopped = true;
     this.nodeConnecting = false;
     this.nodeConnected = false;
@@ -556,6 +578,7 @@ export class PaFleetManager {
   }
 
   async disconnectFleet(params?: { disableAutoConnect?: boolean }): Promise<PaStateSnapshot> {
+    this.clientConnectEpoch += 1;
     this.clientStopped = true;
     this.clientConnecting = false;
     this.clientConnected = false;
@@ -652,10 +675,12 @@ export class PaFleetManager {
 
   private async startNodeConnection(config: PaRawNodeConfig): Promise<void> {
     if (this.disposed) return;
+    const epoch = ++this.nodeConnectEpoch;
     const [configMod, protocolMod] = await Promise.all([
       this.loadConfigModule(),
       this.loadProtocolModule()
     ]);
+    if (this.disposed || epoch !== this.nodeConnectEpoch) return;
 
     if (this.nodeReconnectTimer) {
       clearTimeout(this.nodeReconnectTimer);
@@ -850,7 +875,9 @@ export class PaFleetManager {
 
   private async startClientConnection(relayUrl: string, token: string): Promise<void> {
     if (this.disposed) return;
+    const epoch = ++this.clientConnectEpoch;
     const protocolMod = await this.loadProtocolModule();
+    if (this.disposed || epoch !== this.clientConnectEpoch) return;
 
     if (this.clientReconnectTimer) {
       clearTimeout(this.clientReconnectTimer);

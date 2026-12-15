@@ -5,6 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-hooks-engine-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import {
   DEFAULT_HOOK_MAX_LOG_ENTRIES,
   HOOK_FAILURE_POLICIES,

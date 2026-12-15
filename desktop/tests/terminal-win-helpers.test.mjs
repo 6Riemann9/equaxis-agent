@@ -4,16 +4,32 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
 import { desktopRoot, loadMainModule, loadRendererLibModule, repoRoot } from "./load-main.mjs";
 
 const {
   DEFAULT_TERMINAL_PREFS,
   TERMINAL_PREFS_KEY,
   TERMINAL_SHELL_OPTIONS,
+  classifyTerminalKey,
   classifyWindowsTerminalKey,
+  clearSyncedPtySize,
+  clearTerminalReplaySnapshot,
+  extractTerminalBufferSnapshot,
+  formatTerminalReplayForWrite,
+  getTerminalShortcutLabels,
+  hasTerminalReplaySnapshot,
+  isConptyReplayRedrawFrame,
   normalizeTerminalShell,
+  pruneTerminalReplaySnapshots,
   readTerminalPrefs,
+  readTerminalReplaySnapshot,
+  resolveTerminalPlatform,
   sanitizeTerminalReplayOutput,
+  saveTerminalReplaySnapshot,
+  stripConptyReplayClear,
+  syncPtySizeIfNeeded,
   writeTerminalPrefs
 } = await loadRendererLibModule("terminal-helpers");
 
@@ -33,6 +49,98 @@ test("sanitizeTerminalReplayOutput strips DSR queries and residual CPR sequences
   assert.equal(cleaned.includes("\x1b[6n"), false);
   assert.equal(cleaned.includes("\x1b[1;1R"), false);
   assert.equal(cleaned.includes("\x1b[24;80R"), false);
+
+  const conptyRaw =
+    "\x1b]0;PowerShell 7\x07\x1b]9;9;C:\\repo\x1b\\\x1b[?25l\x1b[2J\x1b[1;1H\x1b(B\x1b[36mPS>\x1b[0m ls\r\n\x1b[Kfile.ts\r\n\x1b[?25h\x1b[?1049l";
+  const conptyClean = sanitizeTerminalReplayOutput(conptyRaw);
+  assert.equal(conptyClean, "\x1b[36mPS>\x1b[0m ls\r\nfile.ts\r\n");
+
+  const psReadLineAndBlankTail =
+    "PS C:\\repo> \x1b[13;1Hecho BEFORE_MINIMIZE_LINE_1\x1b[13;28H\x1b[13;1Hecho BEFORE_MINIMIZE_LINE_1\r\nBEFORE_MINIMIZE_LINE_1\r\nPS C:\\repo>\r\n\r\n\r\n   \r\n";
+  assert.equal(
+    sanitizeTerminalReplayOutput(psReadLineAndBlankTail),
+    "PS C:\\repo> echo BEFORE_MINIMIZE_LINE_1echo BEFORE_MINIMIZE_LINE_1\r\nBEFORE_MINIMIZE_LINE_1\r\nPS C:\\repo>"
+  );
+  assert.equal(
+    formatTerminalReplayForWrite("\x1b[36mPS>\x1b[0m \x1b[2Jecho hi\n\n"),
+    "\x1b[36mPS>\x1b[0m \r\necho hi"
+  );
+  assert.equal(formatTerminalReplayForWrite("\x1b[36m\x1b[2J\x1b[1;1HPS> ls\n"), "\x1b[36mPS> ls");
+
+  // extractTerminalBufferSnapshot：前导/尾空白剥离、24 个内部连续空行折叠为 <= 1 行、isWrapped 续行合并、maxLines 截断
+  const mockRows = [
+    { isWrapped: false, text: "" },
+    { isWrapped: false, text: "   " },
+    { isWrapped: false, text: "older line 0" },
+    ...Array.from({ length: 24 }, () => ({ isWrapped: false, text: "  " })),
+    { isWrapped: false, text: "echo BEFORE_MINIMIZE_LINE_" },
+    { isWrapped: true, text: "1" },
+    { isWrapped: false, text: "BEFORE_MINIMIZE_LINE_1" },
+    { isWrapped: false, text: "PS C:\\repo> " },
+    { isWrapped: false, text: "" },
+    { isWrapped: false, text: "   " }
+  ];
+  const mockBuffer = {
+    length: mockRows.length,
+    getLine: (idx) => ({
+      isWrapped: mockRows[idx].isWrapped,
+      translateToString: (trimRight) => (trimRight ? mockRows[idx].text.replace(/\s+$/, "") : mockRows[idx].text)
+    })
+  };
+  assert.equal(
+    extractTerminalBufferSnapshot(mockBuffer),
+    "older line 0\r\n\r\necho BEFORE_MINIMIZE_LINE_1\r\nBEFORE_MINIMIZE_LINE_1\r\nPS C:\\repo>"
+  );
+  assert.equal(
+    extractTerminalBufferSnapshot(mockBuffer, 2),
+    "BEFORE_MINIMIZE_LINE_1\r\nPS C:\\repo>"
+  );
+  assert.equal(
+    extractTerminalBufferSnapshot(mockBuffer, 4),
+    "echo BEFORE_MINIMIZE_LINE_1\r\nBEFORE_MINIMIZE_LINE_1\r\nPS C:\\repo>"
+  );
+  assert.equal(extractTerminalBufferSnapshot(null), "");
+
+  // 快照缓存：save / has / read(无增量 & 含增量 & 忽略空白增量) / clear / prune
+  saveTerminalReplaySnapshot("tab-keep", "line1\r\nPS>", 10);
+  saveTerminalReplaySnapshot("tab-drop", "drop me", 7);
+  assert.equal(hasTerminalReplaySnapshot("tab-keep"), true);
+  assert.equal(readTerminalReplaySnapshot("tab-keep", "0123456789"), "line1\r\nPS>");
+  assert.equal(readTerminalReplaySnapshot("tab-keep", "0123456789   \r\n\r\n"), "line1\r\nPS>");
+  assert.equal(readTerminalReplaySnapshot("tab-keep", "0123456789echo hi\r\nhi\r\n\r\n"), "line1\r\nPS>\r\necho hi\r\nhi");
+  pruneTerminalReplaySnapshots(new Set(["tab-keep"]));
+  assert.equal(hasTerminalReplaySnapshot("tab-drop"), false);
+  assert.equal(hasTerminalReplaySnapshot("tab-keep"), true);
+  clearTerminalReplaySnapshot("tab-keep");
+  assert.equal(hasTerminalReplaySnapshot("tab-keep"), false);
+  assert.equal(readTerminalReplaySnapshot("tab-keep", "anything"), "");
+
+  assert.equal(
+    stripConptyReplayClear("\x1b[1;1H\x1b[J\x1b[0J\x1b[2J\x1b[3J\x1b[H\x1b[12;4f\x1b[36mPS>\x1b[0m ls\r\nfile.ts\r\n"),
+    "\x1b[36mPS>\x1b[0m ls\r\nfile.ts\r\n"
+  );
+  assert.equal(stripConptyReplayClear("\x1b[1;1H\x1b[J"), "");
+
+  assert.equal(isConptyReplayRedrawFrame("\x1b[2J"), true);
+  assert.equal(isConptyReplayRedrawFrame("\x1b[J"), true);
+  assert.equal(isConptyReplayRedrawFrame("\x1b[1;1HPS>"), true);
+  assert.equal(isConptyReplayRedrawFrame("\x1b[38d"), true);
+  assert.equal(isConptyReplayRedrawFrame("\x1b[5B"), true);
+  assert.equal(isConptyReplayRedrawFrame("line\r\n\r\n\r\n\r\nPS>"), true);
+  assert.equal(isConptyReplayRedrawFrame("normal output\r\n\r\nnext line\r\n"), false);
+  assert.equal(isConptyReplayRedrawFrame("\x1b[32mINFO\x1b[0m ok\r\n"), false);
+
+  const resizeCalls = [];
+  const resizeStub = async (payload) => {
+    resizeCalls.push(payload);
+  };
+  assert.equal(syncPtySizeIfNeeded("pty-sync-test", 80, 24, resizeStub), true);
+  assert.equal(syncPtySizeIfNeeded("pty-sync-test", 80, 24, resizeStub), false);
+  assert.equal(syncPtySizeIfNeeded("pty-sync-test", 82, 24, resizeStub), true);
+  clearSyncedPtySize("pty-sync-test");
+  assert.equal(syncPtySizeIfNeeded("pty-sync-test", 82, 24, resizeStub), true);
+  clearSyncedPtySize("pty-sync-test");
+  assert.equal(resizeCalls.length, 3);
 });
 
 test("classifyWindowsTerminalKey handles Windows Ctrl+C copy/SIGINT, Ctrl+V paste, and non-Windows passthrough", () => {
@@ -97,6 +205,89 @@ test("classifyWindowsTerminalKey handles Windows Ctrl+C copy/SIGINT, Ctrl+V past
     classifyWindowsTerminalKey({ key: "v", ctrlKey: true, ...baseModifiers }, false, false),
     "passthrough"
   );
+});
+
+test("classifyTerminalKey supports cross-platform copy, paste, SIGINT passthrough, and noop guards", () => {
+  const keydown = { shiftKey: false, altKey: false, metaKey: false, type: "keydown" };
+
+  // Windows: Ctrl+C (选区 copy / 无选区 SIGINT passthrough), Ctrl+Shift+C (无选区 noop), Ctrl+V/Ctrl+Shift+V, Ctrl/Shift+Insert
+  assert.equal(classifyTerminalKey({ key: "c", ctrlKey: true, ...keydown }, true, "win32"), "copy");
+  assert.equal(classifyTerminalKey({ key: "c", ctrlKey: true, ...keydown }, false, "win32"), "passthrough");
+  assert.equal(
+    classifyTerminalKey({ key: "C", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, true, "win32"),
+    "copy"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "C", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, false, "win32"),
+    "noop"
+  );
+  assert.equal(classifyTerminalKey({ key: "v", ctrlKey: true, ...keydown }, false, "win32"), "paste");
+  assert.equal(
+    classifyTerminalKey({ key: "V", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, false, "win32"),
+    "paste"
+  );
+  assert.equal(classifyTerminalKey({ key: "Insert", ctrlKey: true, ...keydown }, true, "win32"), "copy");
+  assert.equal(classifyTerminalKey({ key: "Insert", ctrlKey: true, ...keydown }, false, "win32"), "noop");
+  assert.equal(
+    classifyTerminalKey({ key: "Insert", ctrlKey: false, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, false, "win32"),
+    "paste"
+  );
+  // classifyWindowsTerminalKey 复用 Windows 新增强行为
+  assert.equal(
+    classifyWindowsTerminalKey({ key: "C", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, false, true),
+    "noop"
+  );
+  assert.equal(classifyWindowsTerminalKey({ key: "Insert", ctrlKey: true, ...keydown }, true, true), "copy");
+  assert.equal(
+    classifyWindowsTerminalKey({ key: "Insert", ctrlKey: false, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, false, true),
+    "paste"
+  );
+
+  // macOS: Meta+C / Meta+V，同时保留 Ctrl+C 与 Ctrl+V 给终端
+  assert.equal(
+    classifyTerminalKey({ key: "c", ctrlKey: false, shiftKey: false, altKey: false, metaKey: true, type: "keydown" }, true, "darwin"),
+    "copy"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "c", ctrlKey: false, shiftKey: false, altKey: false, metaKey: true, type: "keydown" }, false, "darwin"),
+    "noop"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "v", ctrlKey: false, shiftKey: false, altKey: false, metaKey: true, type: "keydown" }, false, "darwin"),
+    "paste"
+  );
+  assert.equal(classifyTerminalKey({ key: "c", ctrlKey: true, ...keydown }, true, "darwin"), "passthrough");
+  assert.equal(classifyTerminalKey({ key: "v", ctrlKey: true, ...keydown }, false, "darwin"), "passthrough");
+
+  // Linux: Ctrl+Shift+C / Ctrl+Shift+V / Ctrl+Insert / Shift+Insert，保留 Ctrl+C / Ctrl+V 给终端
+  assert.equal(
+    classifyTerminalKey({ key: "C", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, true, "linux"),
+    "copy"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "C", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, false, "linux"),
+    "noop"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "V", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, false, "linux"),
+    "paste"
+  );
+  assert.equal(classifyTerminalKey({ key: "Insert", ctrlKey: true, ...keydown }, true, "linux"), "copy");
+  assert.equal(classifyTerminalKey({ key: "Insert", ctrlKey: true, ...keydown }, false, "linux"), "noop");
+  assert.equal(
+    classifyTerminalKey({ key: "Insert", ctrlKey: false, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, false, "linux"),
+    "paste"
+  );
+  assert.equal(classifyTerminalKey({ key: "c", ctrlKey: true, ...keydown }, true, "linux"), "passthrough");
+  assert.equal(classifyTerminalKey({ key: "v", ctrlKey: true, ...keydown }, false, "linux"), "passthrough");
+
+  // 平台展示标签与解析辅助
+  assert.deepEqual(getTerminalShortcutLabels("win32"), { copy: "Ctrl+C", paste: "Ctrl+V" });
+  assert.deepEqual(getTerminalShortcutLabels("darwin"), { copy: "⌘+C", paste: "⌘+V" });
+  assert.deepEqual(getTerminalShortcutLabels("linux"), { copy: "Ctrl+Shift+C", paste: "Ctrl+Shift+V" });
+  assert.equal(resolveTerminalPlatform("win32"), "win32");
+  assert.equal(resolveTerminalPlatform("darwin"), "darwin");
+  assert.equal(resolveTerminalPlatform("linux"), "linux");
 });
 
 test("TERMINAL_SHELL_OPTIONS and TerminalPrefs persistence handle defaultShell safely", () => {
@@ -210,4 +401,139 @@ rl.on("line", (line) => {
   assert.match(warnings[0], /\[NativeClient\] Ignoring malformed stdout line/);
   assert.ok(warnings[0].includes("..."));
   assert.ok(warnings[0].length < 300);
+});
+
+test("TerminalPane dual-path clipboard helpers prioritize Electron IPC and fall back to navigator.clipboard", async (t) => {
+  const cacheBase = path.join(desktopRoot, "node_modules", ".cache");
+  fs.mkdirSync(cacheBase, { recursive: true });
+  const tempDir = fs.mkdtempSync(path.join(cacheBase, `equaxis-term-clipboard-${process.pid}-`));
+  const outFile = path.join(tempDir, "terminal-pane.mjs");
+  const xtermStubPlugin = {
+    name: "stub-xterm",
+    setup(pluginBuild) {
+      pluginBuild.onResolve({ filter: /^@xterm\// }, (args) => ({
+        path: args.path,
+        namespace: "stub-xterm"
+      }));
+      pluginBuild.onLoad({ filter: /.*/, namespace: "stub-xterm" }, () => ({
+        contents: `
+          export class Terminal {}
+          export class FitAddon {}
+          export class WebglAddon {}
+        `,
+        loader: "js"
+      }));
+    }
+  };
+  await build({
+    entryPoints: [path.join(desktopRoot, "src", "renderer", "components", "TerminalPane.tsx")],
+    outfile: outFile,
+    bundle: true,
+    platform: "browser",
+    format: "esm",
+    target: "es2022",
+    tsconfig: path.join(desktopRoot, "tsconfig.json"),
+    plugins: [xtermStubPlugin],
+    external: ["react", "react/*", "react-dom", "react-dom/*", "lucide-react", "zustand", "zustand/*"],
+    logLevel: "silent"
+  });
+  const { readTerminalClipboardText, writeTerminalClipboardText } = await import(pathToFileURL(outFile).href);
+
+  const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    if (prevNavigatorDesc) Object.defineProperty(globalThis, "navigator", prevNavigatorDesc);
+    else delete globalThis.navigator;
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const setMockClipboard = (clip) => {
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      writable: true,
+      value: clip ? { clipboard: clip } : {}
+    });
+  };
+
+  // 1. 优先使用受信任 IPC clipboardReadText / clipboardWriteText
+  let webReadCalled = 0;
+  let webWriteCalled = 0;
+  setMockClipboard({
+    readText: async () => {
+      webReadCalled += 1;
+      return "from-web";
+    },
+    writeText: async () => {
+      webWriteCalled += 1;
+    }
+  });
+  const ipcWritten = [];
+  const ipcApi = {
+    clipboardReadText: async () => "from-ipc",
+    clipboardWriteText: async (text) => {
+      ipcWritten.push(text);
+    }
+  };
+  assert.equal(await readTerminalClipboardText(ipcApi), "from-ipc");
+  assert.equal(await writeTerminalClipboardText("hello-ipc", ipcApi), true);
+  assert.deepEqual(ipcWritten, ["hello-ipc"]);
+  assert.equal(webReadCalled, 0);
+  assert.equal(webWriteCalled, 0);
+
+  // 2. IPC 不可用或抛错时回退 navigator.clipboard
+  const webWritten = [];
+  setMockClipboard({
+    readText: async () => "from-web-fallback",
+    writeText: async (text) => {
+      webWritten.push(text);
+    }
+  });
+  const failingApi = {
+    clipboardReadText: async () => {
+      throw new Error("ipc read failed");
+    },
+    clipboardWriteText: async () => {
+      throw new Error("ipc write failed");
+    }
+  };
+  assert.equal(await readTerminalClipboardText(failingApi), "from-web-fallback");
+  assert.equal(await readTerminalClipboardText({}), "from-web-fallback");
+  assert.equal(await writeTerminalClipboardText("hello-web", failingApi), true);
+  assert.equal(await writeTerminalClipboardText("hello-web-2", {}), true);
+  assert.deepEqual(webWritten, ["hello-web", "hello-web-2"]);
+
+  // 3. 空文本写入与双路均不可用时安全降级不抛错
+  assert.equal(await writeTerminalClipboardText("", ipcApi), false);
+  setMockClipboard({
+    readText: async () => {
+      throw new Error("denied");
+    },
+    writeText: async () => {
+      throw new Error("denied");
+    }
+  });
+  assert.equal(await readTerminalClipboardText(failingApi), "");
+  assert.equal(await writeTerminalClipboardText("fail-both", failingApi), false);
+  setMockClipboard(null);
+  assert.equal(await readTerminalClipboardText({}), "");
+  assert.equal(await writeTerminalClipboardText("no-api", {}), false);
+
+  // 4. 源码结构核验：双路闭环、原生 paste 防重入、右键上下文菜单项与 1.5s 复制提示均已接入
+  const paneSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "TerminalPane.tsx"),
+    "utf8"
+  );
+  for (const marker of [
+    "terminal-context-menu",
+    "terminal-ctx-copy",
+    "terminal-ctx-paste",
+    "terminal-ctx-select-all",
+    "terminal-ctx-clear",
+    "terminal-ctx-send-to-chat",
+    "terminal-copied-badge",
+    "classifyTerminalKey",
+    "handleNativePaste",
+    "suppressNativePasteUntil"
+  ]) {
+    assert.ok(paneSrc.includes(marker), `TerminalPane.tsx 应包含 ${marker}`);
+  }
 });

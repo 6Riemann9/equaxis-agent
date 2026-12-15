@@ -5,6 +5,15 @@ import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-ext-compat-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import {
   checkExtensionContracts,
@@ -16,6 +25,9 @@ import {
   satisfiesVersion,
   validateExtensionManifest
 } from "../src/extension-compat.mjs";
+import { profileExtensionSelection } from "../src/runtime-profiles.mjs";
+import { createSwarmManager } from "../src/swarm/swarm-manager.mjs";
+import { loadPluginsState, togglePluginState } from "../src/tui/customize-center.mjs";
 
 const projectRoot = path.resolve(import.meta.dirname, "..");
 
@@ -380,4 +392,133 @@ test("removed redundant vendored extensions are absent and contracts.json entrie
   for (const entryPath of resolved) {
     assert.equal(fs.existsSync(entryPath), true, `contract entry must exist on disk: ${entryPath}`);
   }
+});
+
+test("extensionPaths supports full with stale enabled, honors disabled, and force-loads required & fatal extensions", () => {
+  const manifest = {
+    extensions: [
+      { id: "provider", entry: "provider.ts", failureMode: "fatal" },
+      { id: "harness-panel", entry: "harness-panel.ts", failureMode: "degrade" },
+      { id: "memory", entry: "memory.ts", failureMode: "degrade" },
+      { id: "web", entry: "web.ts", failureMode: "degrade" },
+      { id: "swarm", entry: "swarm.ts", failureMode: "degrade" }
+    ]
+  };
+
+  // full 模式即使配置了非空 enabled，仍加载除 disabled 外的全部扩展
+  const fullSelection = profileExtensionSelection("full", {
+    enabled: ["memory"],
+    disabled: ["web", "provider"]
+  });
+  const fullLoaded = extensionPaths("/project", manifest, fullSelection).map((item) => path.basename(item));
+  assert.deepEqual(fullLoaded, ["provider.ts", "harness-panel.ts", "memory.ts", "swarm.ts"]);
+
+  // minimal 模式且误在 disabled 中禁用 swarm，传入 required: ["swarm"] 时仍强制加载 swarm
+  const minimalSelection = profileExtensionSelection("minimal", { disabled: ["swarm"] });
+  const minimalWorkerLoaded = extensionPaths("/project", manifest, {
+    ...minimalSelection,
+    required: ["swarm"]
+  }).map((item) => path.basename(item));
+  assert.deepEqual(minimalWorkerLoaded, ["provider.ts", "harness-panel.ts", "swarm.ts"]);
+});
+
+test("Swarm worker env injects EQUAXIS_REQUIRED_EXTENSIONS=swarm and equaxis CLI loads swarm even in minimal+disabled", async (t) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-swarm-req-"));
+  t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+
+  const sessions = {
+    ensureCalls: [],
+    async ensureManagedSession(opts) {
+      this.ensureCalls.push(opts);
+      return { sessionId: opts.sessionId, status: "running", isRunning: false };
+    },
+    async promptManagedSession() {
+      return { ok: true, disposition: "started" };
+    },
+    async stopManagedSession() {},
+    listManagedSessions() {
+      return [];
+    }
+  };
+  const mgr = createSwarmManager({ projectRoot: sandbox, sessions });
+  await mgr.add({ name: "worker-a", brief: "verify required swarm extension" });
+  assert.equal(sessions.ensureCalls[0].env.EQUAXIS_SWARM_AGENT, "worker-a");
+  assert.equal(sessions.ensureCalls[0].env.EQUAXIS_REQUIRED_EXTENSIONS, "swarm");
+
+  const eqHome = path.join(sandbox, ".equaxis-home");
+  fs.mkdirSync(eqHome, { recursive: true });
+  fs.writeFileSync(
+    path.join(eqHome, "config.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      runtime: { profile: "minimal" },
+      extensions: { enabled: [], disabled: ["swarm"] }
+    }),
+    "utf8"
+  );
+  const mockPi = path.join(sandbox, "mock-pi-argv.mjs");
+  const argvOut = path.join(sandbox, "argv.json");
+  fs.writeFileSync(
+    mockPi,
+    `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(argvOut)}, JSON.stringify(process.argv.slice(2)), "utf8");\n`,
+    "utf8"
+  );
+
+  const runCliWithEnv = (extraEnv) => {
+    const res = spawnSync(process.execPath, [path.join(projectRoot, "scripts", "equaxis.mjs"), "--mode", "json"], {
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        HOME: sandbox,
+        USERPROFILE: sandbox,
+        EQUAXIS_HOME: eqHome,
+        PI_CODING_AGENT_DIR: path.join(sandbox, "agent"),
+        EQUAXIS_PI_ENTRY: mockPi,
+        ELECTRON_RUN_AS_NODE: "1",
+        ...extraEnv
+      },
+      encoding: "utf8",
+      windowsHide: true
+    });
+    assert.equal(res.status, 0, res.stderr);
+    return JSON.parse(fs.readFileSync(argvOut, "utf8"));
+  };
+
+  const minimalWorkerArgv = runCliWithEnv({
+    EQUAXIS_SWARM_AGENT: "worker-a",
+    EQUAXIS_REQUIRED_EXTENSIONS: "swarm"
+  });
+  assert.equal(
+    minimalWorkerArgv.some((arg) => arg.endsWith(`${path.sep}swarm.ts`) || arg.endsWith("/swarm.ts")),
+    true,
+    `minimal + disabled=["swarm"] 下 Swarm Worker 必须强制加载 swarm.ts: ${JSON.stringify(minimalWorkerArgv)}`
+  );
+
+  const rawWorkerArgv = runCliWithEnv({
+    EQUAXIS_PROFILE: "raw",
+    EQUAXIS_SWARM_AGENT: "worker-a",
+    EQUAXIS_REQUIRED_EXTENSIONS: "swarm"
+  });
+  assert.equal(rawWorkerArgv.includes("--extension"), false, "raw profile 仍保持 0 Equaxis 扩展");
+
+  // customize-center 在 full 模式下即使配置了历史 enabled，也展示除 disabled 外的全部扩展，且开启扩展不再写入 enabled
+  const customWs = path.join(sandbox, "custom-ws");
+  const customGlobal = path.join(sandbox, "custom-global.json");
+  fs.mkdirSync(path.join(customWs, ".equaxis"), { recursive: true });
+  fs.writeFileSync(
+    customGlobal,
+    JSON.stringify({
+      schemaVersion: 1,
+      runtime: { profile: "full" },
+      extensions: { enabled: ["memory"], disabled: ["ast-tools"] }
+    }),
+    "utf8"
+  );
+  const pluginSnap = loadPluginsState({ cwd: customWs, globalConfigPath: customGlobal });
+  assert.equal(pluginSnap.plugins.find((p) => p.id === "swarm")?.enabled, true);
+  assert.equal(pluginSnap.plugins.find((p) => p.id === "ast-tools")?.enabled, false);
+  togglePluginState({ cwd: customWs, globalConfigPath: customGlobal, pluginId: "ast-tools", enabled: true, scope: "global" });
+  const savedGlobal = JSON.parse(fs.readFileSync(customGlobal, "utf8"));
+  assert.equal(savedGlobal.extensions.disabled.includes("ast-tools"), false);
+  assert.equal(savedGlobal.extensions.enabled.includes("ast-tools"), false);
 });

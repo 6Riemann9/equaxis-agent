@@ -8,6 +8,15 @@ import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-sched-gov-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 
 const tmpBuildDir = fs.mkdtempSync(
   path.join(os.tmpdir(), `equaxis-sched-gov-test-${process.pid}-`)

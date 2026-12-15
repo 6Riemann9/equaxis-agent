@@ -4,7 +4,11 @@ import path from "node:path";
 const DEFAULT_APP_SCHEME = "equaxis";
 const DEFAULT_APP_HOST = "app";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const ALLOWED_MAIN_ORIGIN_PERMISSIONS = new Set(["notifications", "clipboard-sanitized-write"]);
+const ALLOWED_MAIN_ORIGIN_PERMISSIONS = new Set([
+  "notifications",
+  "clipboard-sanitized-write",
+  "clipboard-read"
+]);
 
 export interface TrustedOriginOptions {
   isPackaged?: boolean;

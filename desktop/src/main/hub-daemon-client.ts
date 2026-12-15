@@ -21,10 +21,13 @@ import type {
   AgentBackendState
 } from "./agent-backend.js";
 import {
-  AdaptivePollBackoff, DEFAULT_HUB_PORT, EventCursorRingBuffer, HubDaemonClientError,
+  AdaptivePollBackoff, DEFAULT_ENSURE_SESSION_TIMEOUT_MS, DEFAULT_HUB_PORT,
+  EventCursorRingBuffer, HubDaemonClientError, buildTraceHttpHeaders, normalizeTraceContextInput,
+  resolveEnsureSessionTimeoutMs,
   type AdaptivePollBackoffOptions, type CursoredAgentEvent, type EventCursorQueryResult,
   type HubDaemonClientOptions, type HubDaemonStatus, type HubEnsureSessionParams,
-  type HubEnsureSessionResult, type HubEventsPage, type HubSessionApprovalItem, type HubSessionSummary
+  type HubEnsureSessionResult, type HubEventsPage, type HubSessionApprovalItem,
+  type HubSessionSummary, type HubTraceContext
 } from "./hub-daemon-types.js";
 import {
   assertLoopbackHost,
@@ -36,30 +39,18 @@ import {
 } from "./hub-daemon-fs-utils.js";
 import { resolveRepoRoot } from "./paths.js";
 
-export { AdaptivePollBackoff, DEFAULT_HUB_PORT, EventCursorRingBuffer, HubDaemonClientError };
+export {
+  AdaptivePollBackoff, DEFAULT_ENSURE_SESSION_TIMEOUT_MS, DEFAULT_HUB_PORT,
+  EventCursorRingBuffer, HubDaemonClientError, resolveEnsureSessionTimeoutMs
+};
 export type {
   AdaptivePollBackoffOptions, CursoredAgentEvent, EventCursorQueryResult, HubDaemonClientOptions,
   HubDaemonStatus, HubEnsureSessionParams, HubEnsureSessionResult, HubEventsPage,
-  HubSessionApprovalItem, HubSessionSummary
+  HubSessionApprovalItem, HubSessionSummary, HubTraceContext
 };
 
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5000;
-/** `/sessions/ensure` 默认 HTTP 超时（ms），须高于 Hub 服务端 45s Pi RPC 就绪超时避免客户端先断连。 */
-export const DEFAULT_ENSURE_SESSION_TIMEOUT_MS = 60_000;
-
-/**
- * 计算客户端调用 `POST /sessions/ensure` 的超时预算（ms），兼容 `EQUAXIS_PI_RPC_READY_TIMEOUT_MS`。
- */
-export function resolveEnsureSessionTimeoutMs(
-  baseTimeoutMs: number,
-  env: NodeJS.ProcessEnv = process.env
-): number {
-  const rawReadyMs = Number(env?.EQUAXIS_PI_RPC_READY_TIMEOUT_MS);
-  const envFloorMs =
-    Number.isFinite(rawReadyMs) && rawReadyMs > 0 ? Math.floor(rawReadyMs) + 15_000 : 0;
-  return Math.max(baseTimeoutMs, DEFAULT_ENSURE_SESSION_TIMEOUT_MS, envFloorMs);
-}
 
 interface HubConnectionEndpoint {
   host: string;
@@ -99,7 +90,11 @@ export class HubDaemonClient {
     this.stateDir = path.resolve(
       options.stateDir?.trim() ||
         envStateDir ||
-        path.join(os.homedir(), ".equaxis", "hub")
+        path.join(
+          process.env.EQUAXIS_HOME?.trim() || process.env.EQUAXIS_E2E_HOME?.trim() || os.homedir(),
+          ".equaxis",
+          "hub"
+        )
     );
     this.hubCliPath = path.resolve(
       options.hubCliPath?.trim() || path.join(this.repoRoot, "scripts", "hub-daemon.mjs")
@@ -211,6 +206,7 @@ export class HubDaemonClient {
     reqPath: string;
     token?: string;
     body?: unknown;
+    headers?: Record<string, string>;
     timeoutMs?: number;
   }): Promise<{ status: number; json: T | null; text: string }> {
     return new Promise((resolve, reject) => {
@@ -219,6 +215,7 @@ export class HubDaemonClient {
       const payload = params.body === undefined ? null : JSON.stringify(params.body);
       const timeoutMs = params.timeoutMs ?? this.requestTimeoutMs;
       const headers: Record<string, string> = {
+        ...(params.headers ?? {}),
         Host: hostHeader,
         Accept: "application/json"
       };
@@ -480,7 +477,8 @@ export class HubDaemonClient {
     method: "GET" | "POST",
     reqPath: string,
     body?: unknown,
-    timeoutMs?: number
+    timeoutMs?: number,
+    headers?: Record<string, string>
   ): Promise<T> {
     const endpoint = await this.ensureEndpoint();
     const res = await this.httpRequestJson<T & { ok?: boolean; error?: string; code?: string }>({
@@ -490,6 +488,7 @@ export class HubDaemonClient {
       reqPath,
       token: endpoint.token,
       body,
+      headers,
       timeoutMs
     });
 
@@ -572,31 +571,30 @@ export class HubDaemonClient {
         }
       }
     }
-    const payload: HubEnsureSessionParams = {
-      ...params,
-      ...(params.env !== undefined ? { env: cleanEnv } : {}),
-      ...(unsetSet.size > 0 ? { unsetEnv: [...unsetSet] } : {})
+    const paramsWithTrace = <T extends Record<string, unknown>>(p: T, tc?: HubTraceContext) => {
+      const n = normalizeTraceContextInput(tc);
+      return { payload: n ? { ...p, traceContext: n } : p, headers: buildTraceHttpHeaders(n) };
     };
+    const traceContext = normalizeTraceContextInput(params.traceContext);
+    const { payload, headers } = paramsWithTrace(
+      { ...params, ...(params.env !== undefined ? { env: cleanEnv } : {}), ...(unsetSet.size > 0 ? { unsetEnv: [...unsetSet] } : {}) },
+      traceContext
+    );
     return await this.requestAuthenticated<HubEnsureSessionResult>(
       "POST",
       "/sessions/ensure",
       payload,
-      resolveEnsureSessionTimeoutMs(this.requestTimeoutMs)
+      resolveEnsureSessionTimeoutMs(this.requestTimeoutMs),
+      headers
     );
   }
 
-  async listSessions(filter?: {
-    sessionId?: string;
-    cwd?: string;
-  }): Promise<HubSessionSummary[]> {
+  async listSessions(filter?: { sessionId?: string; cwd?: string }): Promise<HubSessionSummary[]> {
     const qs = new URLSearchParams();
     if (filter?.sessionId) qs.set("sessionId", filter.sessionId);
     if (filter?.cwd) qs.set("cwd", filter.cwd);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    const res = await this.requestAuthenticated<{ ok: boolean; sessions: HubSessionSummary[] }>(
-      "GET",
-      `/sessions${suffix}`
-    );
+    const res = await this.requestAuthenticated<{ ok: boolean; sessions: HubSessionSummary[] }>("GET", `/sessions${suffix}`);
     return Array.isArray(res.sessions) ? res.sessions : [];
   }
 
@@ -605,12 +603,15 @@ export class HubDaemonClient {
     message: string;
     images?: Array<{ type: "image"; data: string; mimeType: string }>;
     streamingBehavior?: "steer" | "followUp";
+    traceContext?: HubTraceContext;
   }): Promise<{ ok: boolean; accepted?: boolean; disposition?: string; stopReason?: string }> {
+    const tc = normalizeTraceContextInput(params.traceContext);
     return await this.requestAuthenticated(
       "POST",
       "/sessions/prompt",
-      params,
-      Math.max(this.requestTimeoutMs, 30_000)
+      tc ? { ...params, traceContext: tc } : params,
+      Math.max(this.requestTimeoutMs, 30_000),
+      buildTraceHttpHeaders(tc)
     );
   }
 
@@ -704,8 +705,17 @@ export class HubDaemonClient {
     decision: ApprovalDecision;
     sessionId?: string;
     responseValue?: string;
+    traceContext?: HubTraceContext;
   }): Promise<{ ok: boolean; resolved?: boolean; sessionId?: string }> {
-    return await this.requestAuthenticated("POST", "/approvals/resolve", params);
+    const traceContext = normalizeTraceContextInput(params.traceContext);
+    const payload = traceContext ? { ...params, traceContext } : params;
+    return await this.requestAuthenticated(
+      "POST",
+      "/approvals/resolve",
+      payload,
+      undefined,
+      buildTraceHttpHeaders(traceContext)
+    );
   }
 
   async listApprovalRules(filter?: {
@@ -793,6 +803,7 @@ export class HubDaemonBackend implements AgentBackend {
   private thinkingLevel?: string;
   private pid?: number;
   private startOptions?: AgentBackendStartOptions;
+  private traceContext?: { traceId: string; parentSpanId?: string };
   private isRunning = false;
   private alive = false;
   private detached = false;
@@ -1137,45 +1148,24 @@ export class HubDaemonBackend implements AgentBackend {
     this.detached = false;
     this.stopping = false;
 
-    await this.client
-      .attach({ sessionIds: [this.sessionId] })
-      .catch(() => {});
+    const normalizedStartTrace = normalizeTraceContextInput(options.traceContext);
+    this.traceContext = {
+      traceId: normalizedStartTrace?.traceId ?? crypto.randomBytes(16).toString("hex"),
+      parentSpanId: normalizedStartTrace?.parentSpanId ?? crypto.randomBytes(8).toString("hex")
+    };
 
-    const ensured = await this.client.ensureSession({
-      sessionId: options.sessionId,
-      cwd: this.cwd,
-      sessionFile: options.sessionFile,
-      permissionMode: options.permissionMode,
-      model: options.model,
-      thinkingLevel: options.thinkingLevel,
-      executionEnv: options.executionEnv,
-      sshHost: options.sshHost,
-      env: options.env,
-      args: options.args
-    });
+    await this.client.attach({ sessionIds: [this.sessionId] }).catch(() => {});
+    const ensured = await this.client.ensureSession({ ...options, cwd: this.cwd, traceContext: this.traceContext });
 
     this.alive = true;
     this.isRunning = Boolean(ensured.session?.isRunning);
-    if (ensured.session?.sessionFile) {
-      this.sessionFile = ensured.session.sessionFile;
+    if (ensured.session?.sessionFile) this.sessionFile = ensured.session.sessionFile;
+    if (typeof ensured.session?.pid === "number") this.pid = ensured.session.pid;
+    const resolvedModel = ensured.session?.model ?? options.model;
+    if (resolvedModel?.provider && resolvedModel?.modelId) {
+      this.model = { provider: resolvedModel.provider, id: resolvedModel.modelId };
     }
-    if (typeof ensured.session?.pid === "number") {
-      this.pid = ensured.session.pid;
-    }
-    if (ensured.session?.model?.provider && ensured.session?.model?.modelId) {
-      this.model = {
-        provider: ensured.session.model.provider,
-        id: ensured.session.model.modelId
-      };
-    } else if (options.model?.provider && options.model?.modelId) {
-      this.model = {
-        provider: options.model.provider,
-        id: options.model.modelId
-      };
-    }
-    if (ensured.session?.thinkingLevel) {
-      this.thinkingLevel = ensured.session.thinkingLevel;
-    }
+    if (ensured.session?.thinkingLevel) this.thinkingLevel = ensured.session.thinkingLevel;
     this.applySessionSnapshot(ensured.session);
     // A stable session ID can outlive multiple backend processes. Only replay
     // events from the current process, even when attaching from another window.
@@ -1239,24 +1229,29 @@ export class HubDaemonBackend implements AgentBackend {
       throw new HubDaemonClientError("Hub daemon backend is not active", "ENOTALIVE");
     }
     const initialBehavior = params.streamingBehavior ?? (this.isRunning ? "steer" : undefined);
-    let res: { ok: boolean; accepted?: boolean; disposition?: string; stopReason?: string };
-    try {
-      res = await this.client.promptSession({
+    const paramTrace = normalizeTraceContextInput(params.traceContext);
+    const turnTrace = this.traceContext || paramTrace
+      ? {
+          traceId: paramTrace?.traceId ?? this.traceContext?.traceId ?? crypto.randomBytes(16).toString("hex"),
+          parentSpanId: paramTrace?.parentSpanId ?? crypto.randomBytes(8).toString("hex")
+        }
+      : undefined;
+    const sendPrompt = (streamingBehavior?: "steer" | "followUp") =>
+      this.client.promptSession({
         sessionId: this.sessionId,
         message: params.message,
         images: params.images,
-        streamingBehavior: initialBehavior
+        streamingBehavior,
+        ...(turnTrace ? { traceContext: turnTrace } : {})
       });
+    let res: { ok: boolean; accepted?: boolean; disposition?: string; stopReason?: string };
+    try {
+      res = await sendPrompt(initialBehavior);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (!initialBehavior && /already processing|specify streamingBehavior/i.test(msg)) {
         this.isRunning = true;
-        res = await this.client.promptSession({
-          sessionId: this.sessionId,
-          message: params.message,
-          images: params.images,
-          streamingBehavior: "steer"
-        });
+        res = await sendPrompt("steer");
       } else {
         this.markDeadIfSessionGone(err);
         throw err;

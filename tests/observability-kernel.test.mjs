@@ -610,6 +610,8 @@ test("createDiagnosticBundle enforces redaction even when redactionMode=disabled
 });
 
 test("createPiJsonExecutor propagates EQUAXIS_TRACE_ID / EQUAXIS_PARENT_SPAN_ID / EQUAXIS_SESSION_ID through scrubbed isolated env", async (t) => {
+  const { withIsolatedHome } = await import("./helpers/isolated-home.mjs");
+  withIsolatedHome(t, "equaxis-trace-prop-home-");
   const root = makeTmpDir(t, "equaxis-trace-prop-");
   const calls = [];
   const spawnImpl = (command, args, options) => {
@@ -868,4 +870,82 @@ test("redactWithStats preserves DAG shared references without false [CIRCULAR] w
   const { value: safeCyclic } = redactWithStats(cyclic, { mode: "full" });
   assert.equal(safeCyclic.name, "root");
   assert.equal(safeCyclic.self, "[CIRCULAR]");
+});
+
+test("isolated-home aligns EQUAXIS_HOME/EQUAXIS_E2E_HOME with resolveEquaxisHomeDir and startup status banners emit at debug", async (t) => {
+  const isolated = (await import("./helpers/isolated-home.mjs")).withIsolatedHome(t, "equaxis-p01-p12-");
+  const { resolveEquaxisHomeDir } = await import("#protocol/equaxis-paths");
+  assert.equal(process.env.EQUAXIS_HOME, isolated.homeDir);
+  assert.equal(process.env.EQUAXIS_E2E_HOME, isolated.homeDir);
+  assert.equal(resolveEquaxisHomeDir(), isolated.equaxisDir);
+  assert.equal(
+    resolveTelemetryRoot({ cwd: isolated.root }),
+    path.join(isolated.equaxisDir, "projects", path.basename(path.dirname(resolveTelemetryRoot({ cwd: isolated.root }))), "telemetry")
+  );
+
+  const ws = makeTmpDir(t, "equaxis-startup-noise-");
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, observability: { storage: "workspace" } }),
+    "utf8"
+  );
+  const loaded = await discoverAndLoadExtensions(
+    [
+      path.join(repoRoot, ".pi", "extensions", "memory.ts"),
+      path.join(repoRoot, ".pi", "extensions", "task-todos.ts"),
+      path.join(repoRoot, ".pi", "extensions", "code-graph.ts"),
+      path.join(repoRoot, ".pi", "extensions", "ast-tools.ts"),
+      path.join(repoRoot, ".pi", "extensions", "goal-state.ts"),
+      path.join(repoRoot, ".pi", "extensions", "doc-wiki.ts"),
+      path.join(repoRoot, ".pi", "extensions", "protocol-tools.ts")
+    ],
+    ws,
+    path.join(repoRoot, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+
+  const ctx = {
+    cwd: ws,
+    hasUI: false,
+    sessionManager: { getSessionId: () => "sess-noise-check", getBranch: () => [] },
+    ui: { notify: () => {}, setStatus: () => {} }
+  };
+  for (const ext of loaded.extensions) {
+    for (const h of ext.handlers.get("session_start") ?? []) {
+      await h({ reason: "startup" }, ctx);
+    }
+  }
+
+  const hub = getWorkspaceTelemetryHub(ws);
+  const memEvents = hub.query();
+  const statusNames = [
+    "memory_status",
+    "task_store_loaded",
+    "code_graph_status",
+    "ast_tools_started",
+    "goal_state_loaded",
+    "wiki_status",
+    "protocol_tools_started"
+  ];
+  for (const name of statusNames) {
+    const matched = memEvents.find((e) => e.event === name);
+    assert.ok(matched, `expected startup status event ${name} in memory hub`);
+    assert.equal(matched.level, "debug", `${name} must be downgraded to debug`);
+  }
+
+  const ro = openProjectTelemetryReadOnly({ cwd: ws, storage: "workspace" });
+  for (const name of statusNames) {
+    assert.equal(
+      ro.events.some((e) => e.event === name),
+      false,
+      `${name} should not pollute disk events.jsonl at default info persistMinLevel`
+    );
+  }
+  for (const ext of loaded.extensions) {
+    for (const h of ext.handlers.get("session_shutdown") ?? []) {
+      await h({ reason: "quit" }, ctx);
+    }
+  }
+  await resetTelemetryHubs();
 });

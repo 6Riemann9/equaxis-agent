@@ -235,6 +235,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     pendingRecitation = isResumeLike && Boolean(formatTaskRecitation(graph));
     if (graph.items.length > 0) broadcastSnapshot(ctx, graph);
     services.trace.record(ctx, "task_store_loaded", {
+      level: "debug",
       reason: event.reason,
       sessionId: graph.sessionId,
       revision: graph.revision,
@@ -252,6 +253,7 @@ export default function equaxisTaskTodos(pi: ExtensionAPI): void {
     pendingRecitation = Boolean(formatTaskRecitation(res.graph));
     broadcastSnapshot(ctx, res.graph);
     services.trace.record(ctx, "task_graph_tree_restored", {
+      level: "debug",
       sessionId: res.graph.sessionId,
       revision: res.graph.revision,
       itemCount: res.graph.items.length

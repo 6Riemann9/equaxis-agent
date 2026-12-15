@@ -9,7 +9,44 @@ import type {
 
 /** 默认 Hub 控制面端口（与桌面 Bridge 默认端口 30142 错开）。 */
 export const DEFAULT_HUB_PORT = 30143;
+/** `/sessions/ensure` 默认 HTTP 超时（ms），须高于 Hub 服务端 45s Pi RPC 就绪超时避免客户端先断连。 */
+export const DEFAULT_ENSURE_SESSION_TIMEOUT_MS = 60_000;
 const DEFAULT_EVENT_BUFFER_SIZE = 2000;
+
+export function resolveEnsureSessionTimeoutMs(
+  baseTimeoutMs: number,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  const rawReadyMs = Number(env?.EQUAXIS_PI_RPC_READY_TIMEOUT_MS);
+  const envFloorMs =
+    Number.isFinite(rawReadyMs) && rawReadyMs > 0 ? Math.floor(rawReadyMs) + 15_000 : 0;
+  return Math.max(baseTimeoutMs, DEFAULT_ENSURE_SESSION_TIMEOUT_MS, envFloorMs);
+}
+
+export function normalizeTraceContextInput(
+  raw?: HubTraceContext
+): { traceId?: string; parentSpanId?: string } | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const traceId = typeof raw.traceId === "string" && raw.traceId.trim() ? raw.traceId.trim() : undefined;
+  const parentRaw =
+    typeof raw.parentSpanId === "string" && raw.parentSpanId.trim()
+      ? raw.parentSpanId.trim()
+      : typeof raw.spanId === "string" && raw.spanId.trim()
+        ? raw.spanId.trim()
+        : undefined;
+  if (!traceId && !parentRaw) return undefined;
+  return { ...(traceId ? { traceId } : {}), ...(parentRaw ? { parentSpanId: parentRaw } : {}) };
+}
+
+export function buildTraceHttpHeaders(
+  traceContext?: { traceId?: string; parentSpanId?: string }
+): Record<string, string> | undefined {
+  if (!traceContext) return undefined;
+  const out: Record<string, string> = {};
+  if (traceContext.traceId) out["x-equaxis-trace-id"] = traceContext.traceId;
+  if (traceContext.parentSpanId) out["x-equaxis-parent-span-id"] = traceContext.parentSpanId;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 export type CursoredAgentEvent = AgentStreamEvent & {
   cursor: number;
@@ -335,6 +372,12 @@ export interface HubSessionSummary {
   error?: string;
 }
 
+export interface HubTraceContext {
+  traceId?: string;
+  parentSpanId?: string;
+  spanId?: string;
+}
+
 export interface HubEnsureSessionParams {
   sessionId: string;
   cwd: string;
@@ -347,6 +390,7 @@ export interface HubEnsureSessionParams {
   env?: Record<string, string | undefined>;
   unsetEnv?: string[];
   args?: string[];
+  traceContext?: HubTraceContext;
 }
 
 export interface HubEnsureSessionResult {

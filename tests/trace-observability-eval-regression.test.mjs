@@ -12,25 +12,26 @@ import { initialHarnessState } from "../src/harness/session-state.mjs";
 import { requestToolApproval, resolveTurnOutcome } from "../src/harness/approval-flow.mjs";
 import { createPrefixTracker } from "../src/prefix-stability.mjs";
 import { RISK } from "../src/policy.mjs";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 function setupIsolatedWorkspace(t, prefix) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const isolated = withIsolatedHome(t, `${prefix}home-`);
+  const root = isolated.root;
   const workspace = path.join(root, "ws");
-  const homeDir = path.join(root, "home");
+  const homeDir = isolated.homeDir;
   fs.mkdirSync(workspace, { recursive: true });
-  const prevHome = process.env.EQUAXIS_HOME;
+  const prevDesktopPermMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
   const prevCwd = process.cwd();
-  process.env.EQUAXIS_HOME = homeDir;
+  delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
   process.chdir(workspace);
 
   t.after(async () => {
     await resetTelemetryHubs();
-    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
-    else process.env.EQUAXIS_HOME = prevHome;
+    if (prevDesktopPermMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+    else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevDesktopPermMode;
     process.chdir(prevCwd);
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   return { root, workspace, homeDir };
@@ -353,4 +354,137 @@ test("BUG-015 & BUG-021: reliability-harness 写入 cwd/gitRoot、去重 decisio
   );
 
   for (const h of ext.handlers.get("session_shutdown") ?? []) await h({ reason: "quit" }, baseCtx());
+});
+
+test("P0-4 & P1-1/P1-2: single abort_requested on end+settled, checkpoint_failed error/path, turn_end errorClass, dirty-diff state, and subagent single prefix", async (t) => {
+  const { workspace, homeDir } = setupIsolatedWorkspace(t, "equaxis-p04-p11-");
+  const { snapshotToolCheckpoint } = await import("../src/harness/session-state.mjs");
+  const { default: subagentExt } = await import("../.pi/extensions/subagent-engine.ts");
+  const { default: harnessExt } = await import("../.pi/extensions/reliability-harness.ts");
+
+  fs.mkdirSync(path.join(workspace, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(workspace, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, observability: { storage: "workspace" }, reliability: { checkpoints: { enabled: true } } }),
+    "utf8"
+  );
+
+  // 1) checkpoint_failed 携带脱敏 error 与相对 path
+  const ckTraces = [];
+  snapshotToolCheckpoint({
+    event: { toolName: "write", toolCallId: "tc-bad-ck", input: { path: "src/secret.ts" } },
+    ctx: { cwd: workspace, sessionManager: { getSessionId: () => "sess-ck" } },
+    state: initialHarnessState("enforce"),
+    config: { traceDir: "\0bad-dir", checkpoints: { enabled: true } },
+    projectRoot: workspace,
+    trace: (_c, event, data) => ckTraces.push({ event, data })
+  });
+  const ckFail = ckTraces.find((e) => e.event === "checkpoint_failed");
+  assert.ok(ckFail, "expected checkpoint_failed event");
+  assert.ok(typeof ckFail.data.error === "string" && ckFail.data.error.length > 0);
+  assert.equal(ckFail.data.path, "src/secret.ts");
+
+  // 2) reliability-harness: abort 不双写、turn_end errorClass、equaxis-reliability-state 节流
+  const handlers = new Map();
+  const appendedEntries = [];
+  const abortCtrl = new AbortController();
+  let activeSignal = abortCtrl.signal;
+  const mockPi = {
+    registerTool() {},
+    registerCommand() {},
+    registerFlag() {},
+    getFlag() { return undefined; },
+    on(ev, fn) {
+      if (!handlers.has(ev)) handlers.set(ev, []);
+      handlers.get(ev).push(fn);
+    },
+    appendEntry(type, data) {
+      appendedEntries.push({ type, data });
+    },
+    events: { emit() {}, on() { return () => {}; } }
+  };
+  harnessExt(mockPi);
+
+  const ctx = {
+    cwd: workspace,
+    hasUI: false,
+    get signal() { return activeSignal; },
+    model: { provider: "openai", id: "gpt-test" },
+    sessionManager: {
+      getSessionId: () => "sess-p04-1",
+      getBranch: () => [],
+      getEntries: () => []
+    },
+    ui: { notify() {}, setStatus() {} }
+  };
+  const runFirst = (ev, arg) => handlers.get(ev)?.[0]?.(arg, ctx);
+  await runFirst("session_start", { reason: "startup" });
+  await runFirst("agent_start", {});
+  await runFirst("turn_start", { turnIndex: 1 });
+  abortCtrl.abort();
+  await runFirst("turn_end", {
+    turnIndex: 1,
+    message: { stopReason: "aborted", errorMessage: "rate limit 429 exceeded" }
+  });
+  await runFirst("agent_end", { messages: [{ stopReason: "aborted" }] });
+  await runFirst("agent_settled", { aborted: true });
+
+  // 连续 8 轮无核心变更，不应每轮写盘
+  activeSignal = new AbortController().signal;
+  const countBeforeCleanTurns = appendedEntries.filter((e) => e.type === "equaxis-reliability-state").length;
+  await runFirst("agent_start", {});
+  for (let i = 2; i <= 9; i += 1) {
+    await runFirst("turn_start", { turnIndex: i });
+    await runFirst("turn_end", {
+      turnIndex: i,
+      message: { stopReason: i === 5 ? "error" : "stop", ...(i === 5 ? { errorMessage: "upstream 502 bad gateway" } : {}) }
+    });
+  }
+  await runFirst("agent_end", { messages: [] });
+  await runFirst("session_shutdown", { reason: "quit" });
+
+  const hub = getWorkspaceTelemetryHub(workspace);
+  const events = hub.query();
+  const aborts = events.filter((e) => e.event === "abort_requested");
+  assert.equal(aborts.length, 1, "agent_end + agent_settled must emit abort_requested once");
+
+  const turnEnds = events.filter((e) => e.event === "turn_end");
+  assert.equal(turnEnds[0]?.data?.stopReason, "aborted");
+  assert.equal(turnEnds[0]?.data?.errorClass, "aborted");
+  const errTurn = turnEnds.find((e) => e.data?.turnIndex === 5);
+  assert.equal(errTurn?.data?.stopReason, "error");
+  assert.equal(errTurn?.data?.errorClass, "provider_error");
+
+  const l1All = listL1Decisions(workspace);
+  assert.ok(Array.isArray(l1All));
+
+  const countAfterCleanTurns = appendedEntries.filter((e) => e.type === "equaxis-reliability-state").length;
+  const writesDuring8Turns = countAfterCleanTurns - countBeforeCleanTurns;
+  assert.ok(writesDuring8Turns < 8, `expected throttled state writes (<8), got ${writesDuring8Turns}`);
+
+  // 3) subagent-engine 不得生成 subagent_subagent_* 双重前缀
+  const subTools = new Map();
+  const subHandlers = new Map();
+  const subMockPi = {
+    registerTool(def) { subTools.set(def.name, def); },
+    on(ev, fn) {
+      if (!subHandlers.has(ev)) subHandlers.set(ev, []);
+      subHandlers.get(ev).push(fn);
+    },
+    events: { emit() {} },
+    sendMessage() {}
+  };
+  subagentExt(subMockPi);
+  for (const h of subHandlers.get("session_start") ?? []) {
+    await h({ reason: "startup" }, { cwd: workspace, sessionManager: { getSessionId: () => "sub-pfx-sess" } });
+  }
+  await subTools.get("subagent_schedule")?.execute("tc-sub-pfx", {
+    nodes: [{ name: "n1", prompt: "echo", role: "expert" }]
+  });
+  const subEvents = getWorkspaceTelemetryHub(workspace).query().map((e) => e.event);
+  assert.equal(subEvents.some((name) => name.startsWith("subagent_subagent_")), false, "must not emit double subagent_subagent_ prefix");
+  for (const h of subHandlers.get("session_shutdown") ?? []) {
+    await h({ reason: "quit" });
+  }
+  void homeDir;
 });

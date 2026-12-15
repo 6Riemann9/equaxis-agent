@@ -738,3 +738,109 @@ test("PaFleetManager 单元验证：sessionIndexSynced 防抖通知、disconnect
   const modelsAfterReconnect = await manager.remoteGetModels({ nodeId: "node-unit-1" });
   assert.equal(modelsAfterReconnect.models[0].id, "auto/gpt-5.4");
 });
+
+test("PaFleetManager.updateConfig 原子写盘后立即返回，不被不可达或慢握手 Relay WebSocket 阻塞", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-fast-save-"));
+  const workDir = path.join(tmpDir, "work");
+  const paHomeDir = path.join(tmpDir, "pa-home");
+  const piAgentHomeDir = path.join(tmpDir, "pi-agent");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(paHomeDir, { recursive: true });
+  fs.mkdirSync(piAgentHomeDir, { recursive: true });
+
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+  const wsAttempts = [];
+  const createHangingWs = (url) => {
+    wsAttempts.push(url);
+    const listeners = new Map();
+    return {
+      readyState: 0,
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      send() {},
+      close() {
+        this.readyState = 3;
+        for (const fn of listeners.get("close") ?? []) {
+          fn({ code: 1000, reason: "closed" });
+        }
+      }
+    };
+  };
+
+  const manager = new PaFleetManager({
+    repoRoot,
+    paHomeDir,
+    piAgentHomeDir,
+    wsFactory: createHangingWs,
+    host: {
+      defaultCwd: workDir,
+      repoRoot,
+      paHomeDir,
+      piAgentHomeDir,
+      assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || workDir),
+      getAuthorizedWorkspaceRoots: () => [workDir],
+      projectsList: async () => [{ id: "p1", name: "work", path: workDir, exists: true }],
+      sessionsList: async () => [],
+      sessionsListAll: async () => [],
+      sessionsRead: async () => {
+        throw new Error("not used");
+      },
+      sessionsReadRange: async () => {
+        throw new Error("not used");
+      },
+      sessionsCreate: async () => {
+        throw new Error("not used");
+      },
+      agentSend: async () => ({ accepted: false, disposition: "unused" }),
+      agentAbort: async () => {},
+      agentSetModel: async () => {},
+      agentSetThinkingLevel: async () => {},
+      setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+      modelsList: async () => [],
+      approvalsList: async () => [],
+      approvalsResolve: async () => ({ ok: true }),
+      backgroundTasksSnapshot: async () => ({
+        managedByHub: false,
+        sessions: [],
+        pendingApprovals: [],
+        pendingApprovalCount: 0,
+        totalRunning: 0,
+        totalPendingApprovals: 0,
+        latestCursor: 0,
+        updatedAt: new Date().toISOString()
+      }),
+      onAgentEvent: () => () => {}
+    }
+  });
+
+  t.after(async () => {
+    await manager.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const startedAt = Date.now();
+  const snap = await manager.updateConfig({
+    relayUrl: "http://192.0.2.1:9999",
+    token: "tok-nonblocking-test-123456",
+    nodeId: "node-fast-1",
+    nodeName: "FastSaveNode",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    reconnect: true
+  });
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.ok(elapsedMs < 1000, `updateConfig 不应等待外部 WebSocket 超时，实际耗时 ${elapsedMs}ms`);
+  assert.equal(snap.config.configured, true);
+  assert.equal(snap.config.relayUrl, "http://192.0.2.1:9999");
+  assert.equal(snap.localStatus.nodeConnecting, true);
+  assert.equal(snap.localStatus.clientConnecting, true);
+  assert.ok(fs.existsSync(path.join(paHomeDir, ".equaxis", "pa-node.json")));
+
+  await waitFor(() => wsAttempts.length >= 2, 2000, "expected background Node and Client WebSocket attempts");
+});

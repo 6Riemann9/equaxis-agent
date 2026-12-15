@@ -1,4 +1,5 @@
 import type { DesktopSessionInfo, SwarmOverviewSnapshot, SwarmWorkerCard } from "@shared/protocol";
+import { deriveSessionTitleFromMessage, isPlaceholderSessionName } from "@shared/session-naming";
 import { normalizeProjectPathKey } from "./sidebar-projects";
 
 export interface ResolveSwarmCwdState {
@@ -122,6 +123,17 @@ export function findSessionForSwarmWorker(
   return bestSameSwarm ?? bestAnySwarm;
 }
 
+function sortUpdatedDesc<T extends { updatedAt?: string }>(list: readonly T[]): T[] {
+  return [...list].sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
+}
+
+function baseProjectPathKey(rawPath?: string | null): string {
+  const norm = normalizeProjectPathKey(rawPath || "");
+  if (!norm) return "";
+  const idx = norm.search(/\/(?:\.(?:pi|equaxis)\/(?:runtime\/worktrees|companion\/workspaces)|\.worktrees|\.equaxis\/worktrees)(?:\/|$)/);
+  return idx > 0 ? norm.slice(0, idx) : norm;
+}
+
 /**
  * 从 Swarm 子会话一键返回主对话：优先恢复记忆的 `preferredMainId`，其次同工作区最近普通会话，兜底任意最新普通会话。
  */
@@ -138,15 +150,8 @@ export function findReturnMainSession(
     if (preferred) return preferred;
   }
 
-  const currentNormCwd = normalizeProjectPathKey(currentSession?.cwd || "");
-  const worktreeSuffixIdx = currentNormCwd.search(
-    /\/(?:\.pi\/runtime\/worktrees|\.worktrees|\.equaxis\/worktrees)(?:\/|$)/
-  );
-  const targetNormCwd =
-    worktreeSuffixIdx > 0 ? currentNormCwd.slice(0, worktreeSuffixIdx) : currentNormCwd;
-  const sorted = [...normalSessions].sort((a, b) =>
-    (b.updatedAt || "").localeCompare(a.updatedAt || "")
-  );
+  const targetNormCwd = baseProjectPathKey(currentSession?.cwd);
+  const sorted = sortUpdatedDesc(normalSessions);
   if (targetNormCwd) {
     const sameProject = sorted.find((s) => normalizeProjectPathKey(s.cwd || "") === targetNormCwd);
     if (sameProject) return sameProject;
@@ -176,6 +181,19 @@ export function doesSwarmBelongToSession(
   return false;
 }
 
+function getSessionOwnedSwarms(
+  swarmsById: Record<string, SwarmOverviewSnapshot | undefined>,
+  sessionId: string,
+  sessions?: readonly DesktopSessionInfo[]
+): SwarmOverviewSnapshot[] {
+  const workerMeta = parseSwarmWorkerSession(sessions?.find((s) => s.id === sessionId));
+  return sortUpdatedDesc(
+    Object.values(swarmsById).filter(
+      (s): s is SwarmOverviewSnapshot => Boolean(s) && doesSwarmBelongToSession(s, sessionId, workerMeta)
+    )
+  );
+}
+
 /** 按当前活跃会话严格解析应展示的 Swarm；当前会话无 Swarm 时返回 null，不跨会话回退 */
 export function resolveSessionActiveSwarm(params: {
   swarmsById: Record<string, SwarmOverviewSnapshot | undefined>;
@@ -184,39 +202,19 @@ export function resolveSessionActiveSwarm(params: {
   sessions?: readonly DesktopSessionInfo[];
 }): SwarmOverviewSnapshot | null {
   const { swarmsById, activeSwarmId, activeSessionId, sessions } = params;
-  const allSwarms = Object.values(swarmsById)
-    .filter((s): s is SwarmOverviewSnapshot => Boolean(s))
-    .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
-  if (allSwarms.length === 0) return null;
-
+  const selected = activeSwarmId ? swarmsById[activeSwarmId] ?? null : null;
   if (!activeSessionId) {
-    return (
-      (activeSwarmId ? swarmsById[activeSwarmId] ?? null : null) ??
-      allSwarms.find((s) => s.workers.some((w) => w.state !== "killed")) ??
-      allSwarms[0] ??
-      null
-    );
+    const allSwarms = sortUpdatedDesc(Object.values(swarmsById).filter((s): s is SwarmOverviewSnapshot => Boolean(s)));
+    return selected ?? allSwarms.find((s) => s.workers.some((w) => w.state !== "killed")) ?? allSwarms[0] ?? null;
   }
 
   const activeSessionObj = sessions?.find((s) => s.id === activeSessionId);
   const workerMeta = parseSwarmWorkerSession(activeSessionObj);
-  const sessionSwarms = allSwarms.filter((s) =>
-    doesSwarmBelongToSession(s, activeSessionId, workerMeta)
-  );
-
-  const selected = activeSwarmId ? swarmsById[activeSwarmId] ?? null : null;
-  if (
-    selected &&
-    (doesSwarmBelongToSession(selected, activeSessionId, workerMeta) || !selected.sessionId)
-  ) {
+  if (selected && (doesSwarmBelongToSession(selected, activeSessionId, workerMeta) || !selected.sessionId)) {
     return selected;
   }
-
-  return (
-    sessionSwarms.find((s) => s.workers.some((w) => w.state !== "killed")) ??
-    sessionSwarms[0] ??
-    null
-  );
+  const sessionSwarms = getSessionOwnedSwarms(swarmsById, activeSessionId, sessions);
+  return sessionSwarms.find((s) => s.workers.some((w) => w.state !== "killed")) ?? sessionSwarms[0] ?? null;
 }
 
 /** 筛选当前会话可切换的 Swarm 列表（无会话上下文时返回全量，切换会话时仅展示本会话 Swarm） */
@@ -227,18 +225,74 @@ export function filterSwarmsForSession(params: {
   activeSwarm?: SwarmOverviewSnapshot | null;
 }): SwarmOverviewSnapshot[] {
   const { swarmsById, activeSessionId, sessions, activeSwarm } = params;
-  const allSwarms = Object.values(swarmsById)
-    .filter((s): s is SwarmOverviewSnapshot => Boolean(s))
-    .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""));
-  if (!activeSessionId) return allSwarms;
-
-  const activeSessionObj = sessions?.find((s) => s.id === activeSessionId);
-  const workerMeta = parseSwarmWorkerSession(activeSessionObj);
-  const list = allSwarms.filter((s) =>
-    doesSwarmBelongToSession(s, activeSessionId, workerMeta)
-  );
+  if (!activeSessionId) {
+    return sortUpdatedDesc(Object.values(swarmsById).filter((s): s is SwarmOverviewSnapshot => Boolean(s)));
+  }
+  const list = getSessionOwnedSwarms(swarmsById, activeSessionId, sessions);
   if (activeSwarm && !list.some((s) => s.swarmId === activeSwarm.swarmId)) {
     list.unshift(activeSwarm);
   }
   return list;
+}
+
+export interface ActiveSessionSwarmInfo {
+  swarmId: string;
+  workingCount: number;
+  totalWorkers: number;
+}
+
+const TEMP_TITLE_RE = /^(?:新对话|新会话|临时.*|未命名.*|new (?:chat|session)|untitled.*)$/i;
+
+function hasRealTitle(s: Pick<DesktopSessionInfo, "id" | "name" | "firstMessage">): boolean {
+  const n = s.name?.trim();
+  if (n && !isPlaceholderSessionName(n, s.id) && !TEMP_TITLE_RE.test(n)) return true;
+  const d = deriveSessionTitleFromMessage(s.firstMessage);
+  return Boolean(d && !TEMP_TITLE_RE.test(d));
+}
+
+/**
+ * 收集各主会话名下仍在后台运行的 Swarm 活跃信息（仅保留 `workingCount > 0`），用于侧边栏保活指示。
+ */
+export function collectActiveSwarmInfoBySession(
+  swarmsById: Record<string, SwarmOverviewSnapshot | undefined> | null | undefined,
+  sessions: readonly DesktopSessionInfo[] | null | undefined
+): Map<string, ActiveSessionSwarmInfo> {
+  const out = new Map<string, ActiveSessionSwarmInfo>();
+  if (!swarmsById || !sessions?.length) return out;
+  const allSwarms = sortUpdatedDesc(Object.values(swarmsById).filter((s): s is SwarmOverviewSnapshot => Boolean(s?.swarmId)));
+  if (!allSwarms.length) return out;
+
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  const normals = sortUpdatedDesc(sessions.filter((s) => !isSwarmWorkerSession(s)));
+  const projectCounts = new Map<string, number>();
+  const unowned: Array<{ swarm: SwarmOverviewSnapshot; info: ActiveSessionSwarmInfo }> = [];
+
+  for (const swarm of allSwarms) {
+    const key = baseProjectPathKey(swarm.cwd) || (swarm.sessionId ? baseProjectPathKey(byId.get(swarm.sessionId)?.cwd) : "");
+    if (key) projectCounts.set(key, (projectCounts.get(key) ?? 0) + 1);
+    const workers = swarm.workers ?? [];
+    const workingCount = workers.filter((w) => w.state === "working").length;
+    if (workingCount <= 0) continue;
+    const info = { swarmId: swarm.swarmId, workingCount, totalWorkers: workers.filter((w) => w.state !== "killed").length };
+    const owner = swarm.sessionId?.trim();
+    if (owner) {
+      if (byId.has(owner) && !out.has(owner)) out.set(owner, info);
+    } else {
+      unowned.push({ swarm, info });
+    }
+  }
+
+  for (const { swarm, info } of unowned) {
+    const hit = normals.find(
+      (s) => !out.has(s.id) && (swarm.swarmId === `s-${s.id.slice(0, 12)}` || swarm.swarmId === buildSessionDefaultSwarmId(s.id))
+    );
+    if (hit) out.set(hit.id, info);
+    else if (swarm.swarmId === "default") {
+      const key = baseProjectPathKey(swarm.cwd);
+      if (!key || projectCounts.get(key) !== 1) continue;
+      const cand = normals.find((s) => !out.has(s.id) && baseProjectPathKey(s.cwd) === key && hasRealTitle(s));
+      if (cand) out.set(cand.id, info);
+    }
+  }
+  return out;
 }

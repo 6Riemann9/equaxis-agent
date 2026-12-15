@@ -4,6 +4,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-wave2-codeintel-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { renameAst, resetAstServiceCache } from "../src/ast-tools.mjs";
 import { diffBuffersSimple } from "../src/checkpoint-fallback.mjs";
 import { applyMultiEdit, MultiEditError } from "../src/code-edit-atomic.mjs";

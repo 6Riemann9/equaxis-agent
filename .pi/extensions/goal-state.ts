@@ -94,6 +94,7 @@ export default function equaxisGoalState(pi: ExtensionAPI): void {
     const current = ensureStore();
     const status = current.status();
     trace(ctx, "goal_state_loaded", {
+      level: "debug",
       enabled: true,
       activeGoalId: status.activeGoalId,
       objective: status.active?.objective ?? null,

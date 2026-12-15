@@ -78,7 +78,7 @@ export async function listExtensionsAndProfile(
       profileExtensionSelection: (
         profile: string,
         selection?: { enabled?: string[]; disabled?: string[] }
-      ) => { enabled: string[] } | null;
+      ) => { enabled: string[]; disabled?: string[] } | null;
     }>("src/runtime-profiles.mjs", repoRoot)
   ]);
 
@@ -98,7 +98,11 @@ export async function listExtensionsAndProfile(
 
   const selection = profilesMod.profileExtensionSelection(profile, effective?.extensions ?? {});
   const disabledSet = new Set<string>(
-    Array.isArray(effective?.extensions?.disabled) ? effective.extensions.disabled.map(String) : []
+    Array.isArray(selection?.disabled)
+      ? selection.disabled.map(String)
+      : Array.isArray(effective?.extensions?.disabled)
+        ? effective.extensions.disabled.map(String)
+        : []
   );
   const enabledSet = selection ? new Set<string>(selection.enabled.map(String)) : null;
 
@@ -107,14 +111,12 @@ export async function listExtensionsAndProfile(
     .map((ext) => {
       const id = String(ext.id);
       const failureMode: "fatal" | "degrade" = ext.failureMode === "fatal" ? "fatal" : "degrade";
-      const explicitlyDisabled = disabledSet.has(id);
+      const explicitlyDisabled = failureMode !== "fatal" && disabledSet.has(id);
       const active =
-        !explicitlyDisabled &&
-        (failureMode === "fatal"
-          ? true
-          : selection === null
-            ? false
-            : profile === "full" || !enabledSet || enabledSet.has(id));
+        failureMode === "fatal" ||
+        (!explicitlyDisabled &&
+          selection !== null &&
+          (profile === "full" || (enabledSet !== null && enabledSet.has(id))));
 
       return {
         id,
@@ -235,12 +237,15 @@ export async function updateExtensionsOrProfile(
         ? layers.effective.extensions.disabled
         : [];
 
+    const targetProfile = params.profile ?? currentList.profile;
     const enabledList = new Set<string>(rawEnabled.map(String));
     const disabledList = new Set<string>(rawDisabled.map(String));
 
     if (params.enabled) {
       disabledList.delete(extId);
-      enabledList.add(extId);
+      if (targetProfile !== "full") {
+        enabledList.add(extId);
+      }
     } else {
       enabledList.delete(extId);
       disabledList.add(extId);

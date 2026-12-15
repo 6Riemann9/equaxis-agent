@@ -425,6 +425,7 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
       wikiCount?: number;
     };
     services.trace.record(ctx, "memory_status", {
+      level: "debug",
       backend: status.backend,
       initialized: status.initialized,
       totalMemories: status.totalMemories,
