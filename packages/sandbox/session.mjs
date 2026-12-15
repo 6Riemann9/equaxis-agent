@@ -66,6 +66,8 @@ export {
  * @property {string} [fallbackReason]
  * @property {boolean} [kernelIsolated]
  * @property {string} [engine]
+ * @property {string} [effectiveShell]
+ * @property {boolean} [routedToPowerShell]
  * @property {number} tierRank
  * @property {any[]} proxyDenials
  * @property {boolean} blockedBySandbox
@@ -78,9 +80,10 @@ export {
  * @property {(cwd: string, env?: NodeJS.ProcessEnv) => any | Promise<any>} resolveSpec
  * @property {Record<string, string | undefined>} [baseEnv]
  * @property {(ctx: { spec: any; cwd: string }) => { shell: string; args: string[]; kind: string }} [resolveShell]
- * @property {(escalation: any) => Promise<{ approved?: boolean; rememberForSession?: boolean }>} [onEscalation]
+ * @property {string} [toolCallId]
+ * @property {(escalation: any, opts?: { signal?: AbortSignal }) => Promise<{ approved?: boolean; rememberForSession?: boolean }>} [onEscalation]
  * @property {boolean | "dns" | "off" | "all"} [allowTunFakeIp]
- * @property {(ev: { spec: any; command: string; cwd: string; result: SandboxExecutionOutcome }) => void} [onExecutionEvent]
+ * @property {(ev: { spec: any; command: string; cwd: string; effectiveShell: string; routedToPowerShell: boolean; result: SandboxExecutionOutcome }) => void} [onExecutionEvent]
  */
 
 function buildSessionAbortedResult(spec) {
@@ -646,6 +649,40 @@ export function createSandboxSession(options = {}) {
     }
   }
 
+  async function awaitEscalationDecision(onEscalation, esc, signal) {
+    if (signal?.aborted) {
+      return { approved: false, rememberForSession: false, aborted: true };
+    }
+    const decisionPromise = Promise.resolve().then(() => onEscalation(esc, { signal }));
+    if (!signal) {
+      return await decisionPromise;
+    }
+    decisionPromise.catch(() => {});
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        resolve({ approved: false, rememberForSession: false, aborted: true });
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      decisionPromise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        }
+      );
+    });
+  }
+
   async function execWithEscalation(spec, { onEscalation, ...execOpts } = {}) {
     if (execOpts.signal?.aborted) {
       return { ...buildSessionAbortedResult(spec), escalated: false };
@@ -663,8 +700,8 @@ export function createSandboxSession(options = {}) {
       return { ...first, escalated: false };
     }
 
-    const decision = await onEscalation(esc);
-    if (execOpts.signal?.aborted) {
+    const decision = await awaitEscalationDecision(onEscalation, esc, execOpts.signal);
+    if (execOpts.signal?.aborted || decision?.aborted) {
       return { ...first, ok: false, aborted: true, escalated: false };
     }
     if (!decision?.approved) {
@@ -735,6 +772,8 @@ export function createSandboxSession(options = {}) {
         let rawCommand = false;
         let routedToSandboxPowerShell = false;
         let routedPowerShellKind = "powershell";
+        let isPowerShellCfg = false;
+        let configuredPowerShellKind = "powershell";
         const hasCustomResolveShell = typeof opsOptions.resolveShell === "function";
 
         if (spec.tier === "ssh") {
@@ -743,10 +782,16 @@ export function createSandboxSession(options = {}) {
           rawCommand = true;
         } else {
           const shellCfg = resolveShell({ spec, cwd });
-          const isPowerShellCfg =
+          isPowerShellCfg =
             shellCfg?.kind === "powershell" ||
             shellCfg?.kind === "pwsh" ||
             /pwsh(?:\.exe)?$|powershell(?:\.exe)?$/i.test(String(shellCfg?.shell ?? "").trim());
+          if (isPowerShellCfg) {
+            configuredPowerShellKind =
+              shellCfg?.kind === "pwsh" || /pwsh(?:\.exe)?$/i.test(String(shellCfg?.shell ?? "").trim())
+                ? "pwsh"
+                : "powershell";
+          }
           if (platform === "win32" && spec.tier === "os-sandbox" && isMsysBashShell(shellCfg)) {
             const probe = await ensureProbe(false);
             if (signal?.aborted) {
@@ -779,13 +824,19 @@ export function createSandboxSession(options = {}) {
             runArgs = [...(shellCfg.args ?? ["-NoProfile", "-NonInteractive", "-Command"]), adaptedCommand];
             if (useSandboxPsWrapper) {
               routedToSandboxPowerShell = true;
-              routedPowerShellKind = shellCfg?.kind === "pwsh" ? "pwsh" : "powershell";
+              routedPowerShellKind = configuredPowerShellKind;
             }
           } else {
             runCommand = shellCfg.shell;
             runArgs = [...(shellCfg.args ?? ["-c"]), command];
           }
         }
+
+        const effectiveShell = routedToSandboxPowerShell
+          ? (routedPowerShellKind || "powershell")
+          : isPowerShellCfg
+            ? (configuredPowerShellKind || "powershell")
+            : "bash";
 
         // 准备阶段（resolveSpec / resolveShell / ensureProbe）结束后在真正 spawn 前二次检查取消信号
         if (signal?.aborted) {
@@ -798,6 +849,7 @@ export function createSandboxSession(options = {}) {
           rawCommand,
           onData,
           signal,
+          ...(opsOptions.toolCallId ? { toolCallId: opsOptions.toolCallId } : {}),
           baseEnv: mergedEnv,
           ...(opsOptions.allowTunFakeIp !== undefined ? { allowTunFakeIp: opsOptions.allowTunFakeIp } : {}),
           onEscalation
@@ -823,16 +875,29 @@ export function createSandboxSession(options = {}) {
         const result = hasParserError
           ? {
               ...rawResult,
+              effectiveShell,
+              routedToPowerShell: routedToSandboxPowerShell,
               stderr: rawResult.stderr
                 ? `${rawResult.stderr}\n${POWERSHELL_SYNTAX_DIAGNOSTIC_HINT}`
                 : POWERSHELL_SYNTAX_DIAGNOSTIC_HINT,
               diagnostic: POWERSHELL_SYNTAX_DIAGNOSTIC_HINT
             }
-          : rawResult;
+          : {
+              ...rawResult,
+              effectiveShell,
+              routedToPowerShell: routedToSandboxPowerShell
+            };
 
         if (typeof onExecutionEvent === "function") {
           try {
-            onExecutionEvent({ spec, command, cwd, result });
+            onExecutionEvent({
+              spec,
+              command,
+              cwd,
+              effectiveShell,
+              routedToPowerShell: routedToSandboxPowerShell,
+              result
+            });
           } catch {
             // observer never breaks shell execution
           }
@@ -870,8 +935,18 @@ export function createSandboxSession(options = {}) {
         }
 
         return hasParserError
-          ? { exitCode: result.exitCode, diagnostic: POWERSHELL_SYNTAX_DIAGNOSTIC_HINT, stderr: result.stderr }
-          : { exitCode: result.exitCode };
+          ? {
+              exitCode: result.exitCode,
+              effectiveShell,
+              routedToPowerShell: routedToSandboxPowerShell,
+              diagnostic: POWERSHELL_SYNTAX_DIAGNOSTIC_HINT,
+              stderr: result.stderr
+            }
+          : {
+              exitCode: result.exitCode,
+              effectiveShell,
+              routedToPowerShell: routedToSandboxPowerShell
+            };
       }
     };
   }

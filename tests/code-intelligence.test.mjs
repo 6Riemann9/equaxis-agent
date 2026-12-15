@@ -184,6 +184,60 @@ test("applyMultiEdit: 跨文件与同文件多处原子编辑、严格唯一性�
   );
   assert.equal(fs.readFileSync(aPath, "utf8"), aOriginal, "File A 必须回滚至编辑前原始内容");
   assert.equal(fs.readFileSync(bPath, "utf8"), bOriginal);
+
+  // 7) Windows 大小写不敏感路径去重合并、原始字节 Buffer SHA-256 对齐与 EBUSY 重命名重试
+  const mixedFile = path.join(cwd, "MixedCase.ts");
+  const rawBytes = Buffer.concat([
+    Buffer.from("const first = 1;\nconst second = 2;\n// non-utf8: ", "utf8"),
+    Buffer.from([0xff, 0xfe, 0x0a])
+  ]);
+  fs.writeFileSync(mixedFile, rawBytes);
+  const snap = guard.recordRead("MixedCase.ts", cwd);
+  const dryBufHash = applyMultiEdit({
+    cwd,
+    dryRun: true,
+    platform: "win32",
+    files: [
+      { path: "MixedCase.ts", expectedSha256: snap.sha256, edits: [{ oldText: "first = 1", newText: "first = 10" }] },
+      { path: "mixedcase.ts", edits: [{ oldText: "second = 2", newText: "second = 20" }] }
+    ]
+  });
+  assert.equal(dryBufHash.editsPerFile.length, 1, "win32 下同文件不同大小写应合并为单组");
+  assert.equal(dryBufHash.editsPerFile[0].sha256Before, snap.sha256, "sha256Before 应与 StaleEditGuard 原始字节哈希一致");
+
+  // 同一文件大小写不同且修改区重叠必须报 OVERLAPPING_EDITS
+  assert.throws(
+    () =>
+      applyMultiEdit({
+        cwd,
+        platform: "win32",
+        files: [
+          { path: "MixedCase.ts", edits: [{ oldText: "const first = 1;\nconst second", newText: "X" }] },
+          { path: "mixedcase.ts", edits: [{ oldText: "const second = 2;", newText: "Y" }] }
+        ]
+      }),
+    (err) => err instanceof MultiEditError && err.code === "OVERLAPPING_EDITS"
+  );
+
+  // 真实落盘验证双处修改同时保留（后写不吞先写）且 renameSync 重试 EBUSY 成功
+  fs.writeFileSync(mixedFile, "const first = 1;\nconst second = 2;\n", "utf8");
+  let renameTries = 0;
+  const winRes = applyMultiEdit({
+    cwd,
+    platform: "win32",
+    files: [
+      { path: "MixedCase.ts", edits: [{ oldText: "first = 1", newText: "first = 11" }] },
+      { path: "mixedcase.ts", edits: [{ oldText: "second = 2", newText: "second = 22" }] }
+    ],
+    renameSyncImpl(from, to) {
+      renameTries += 1;
+      if (renameTries === 1) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+      fs.renameSync(from, to);
+    }
+  });
+  assert.equal(winRes.editsPerFile.length, 1);
+  assert.equal(renameTries, 2);
+  assert.equal(fs.readFileSync(mixedFile, "utf8"), "const first = 11;\nconst second = 22;\n");
 });
 
 test("createLspSessionPool & code-intelligence: 惰性池、单次降级缓存、空闲回收与增量 Error 诊断保持 isError:false", async (t) => {

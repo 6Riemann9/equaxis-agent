@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { PLAN_READ_ONLY_TOOLS } from "#protocol/permission";
 import {
   normalizeToolError,
   toolDescriptor,
@@ -6,6 +7,22 @@ import {
 } from "./tool-contract.mjs";
 
 const DEFAULT_MAX_CONCURRENCY = 4;
+const MUTATING_PLAN_TOOLS = new Set(["todo_write", "task_update", "ask_user"]);
+
+/**
+ * 判定任务是否只读：
+ * - 显式布尔 `task.readOnly` 优先；
+ * - 次之检查 `task.descriptor.sideEffect`；
+ * - 未显式声明时仅对协议白名单内的只读工具默认只读，写工具与未知工具默认非只读以防盲目并发。
+ */
+function resolveTaskReadOnly(task) {
+  if (typeof task?.readOnly === "boolean") return task.readOnly;
+  const sideEffect = task?.descriptor?.sideEffect;
+  if (sideEffect === "read" || sideEffect === "none") return true;
+  if (sideEffect === "write" || sideEffect === "side-effect") return false;
+  const name = String(task?.toolName ?? "").trim().toLowerCase();
+  return PLAN_READ_ONLY_TOOLS.has(name) && !MUTATING_PLAN_TOOLS.has(name);
+}
 
 function normalizeTask(task) {
   if (!task || typeof task !== "object") throw new Error("task must be an object");
@@ -16,7 +33,7 @@ function normalizeTask(task) {
     id,
     toolName,
     dependsOn: [...new Set((task.dependsOn ?? []).map(String))],
-    readOnly: task.readOnly !== false,
+    readOnly: resolveTaskReadOnly(task),
     risk: String(task.risk ?? "low"),
     priority: Number.isFinite(Number(task.priority)) ? Number(task.priority) : 0,
     estimatedMs: Math.max(0, Number(task.estimatedMs ?? 0))
@@ -142,62 +159,117 @@ async function runOne(task, executor, options) {
     };
   }
 
-  const controller = new AbortController();
-  const unlink = linkAbort(options.signal, controller);
-  const timeout = options.timeoutMs > 0
-    ? setTimeout(() => controller.abort(`task timeout after ${options.timeoutMs}ms`), options.timeoutMs)
-    : undefined;
-  options.controllers.add(controller);
+  // 同波次并发到达相同 idempotencyKey 时复用在途单飞 Promise，杜绝重复执行
+  const existingInFlight = options.inFlight?.get(key);
+  if (existingInFlight) {
+    const leader = await existingInFlight;
+    if (leader.status === "completed") {
+      return {
+        task,
+        status: "deduplicated",
+        key,
+        result: leader.result,
+        ...(leader.outcome ? { outcome: leader.outcome } : {})
+      };
+    }
+    return {
+      task,
+      status: leader.status,
+      key,
+      error: leader.error,
+      ...(leader.outcome ? { outcome: leader.outcome } : {})
+    };
+  }
 
-  const descriptor = task.descriptor ?? toolDescriptor({
-    name: task.toolName,
-    namespace: task.namespace ?? null,
-    risk: task.risk ?? "medium",
-    sideEffect: task.readOnly === false ? "write" : "read",
-    resultContract: task.resultContract ?? options.resultContracts?.[task.toolName] ?? null
-  });
+  const executeLeader = async () => {
+    const controller = new AbortController();
+    const unlink = linkAbort(options.signal, controller);
+    const timeout = options.timeoutMs > 0
+      ? setTimeout(() => controller.abort(`task timeout after ${options.timeoutMs}ms`), options.timeoutMs)
+      : undefined;
+    timeout?.unref?.();
+    options.controllers.add(controller);
 
-  const wrapped = wrapToolExecution(descriptor, async (_invocation, contractContext) => {
-    if (controller.signal.aborted) throw abortError(controller.signal.reason);
-    const rawResult = await executor({ ...task, idempotencyKey: key }, {
-      signal: contractContext.signal,
-      idempotencyKey: key,
-      invocation: contractContext.invocation,
-      descriptor: contractContext.descriptor
+    const isReadOnly = resolveTaskReadOnly(task);
+    const descriptor = task.descriptor ?? toolDescriptor({
+      name: task.toolName,
+      namespace: task.namespace ?? null,
+      risk: task.risk ?? "medium",
+      sideEffect: isReadOnly ? "read" : "write",
+      resultContract: task.resultContract ?? options.resultContracts?.[task.toolName] ?? null
     });
-    if (options.resultMiddleware && !descriptor.resultContract) {
-      return options.resultMiddleware(task, rawResult, contractContext);
-    }
-    return rawResult;
-  });
 
-  try {
-    const outcome = await wrapped({
-      invocationId: task.invocationId ?? String(task.id ?? key),
-      toolName: task.toolName,
-      arguments: task.args ?? task.arguments ?? {},
-      source: task.source ?? "scheduler",
-      risk: task.risk ?? descriptor.risk,
-      reason: task.reason ?? null,
-      traceRef: key
-    }, { signal: controller.signal });
+    const wrapped = wrapToolExecution(descriptor, async (_invocation, contractContext) => {
+      if (controller.signal.aborted) throw abortError(controller.signal.reason);
+      const rawResult = await executor({ ...task, idempotencyKey: key }, {
+        signal: contractContext.signal,
+        idempotencyKey: key,
+        invocation: contractContext.invocation,
+        descriptor: contractContext.descriptor
+      });
+      if (options.resultMiddleware && !descriptor.resultContract) {
+        return options.resultMiddleware(task, rawResult, contractContext);
+      }
+      return rawResult;
+    });
 
-    if (!outcome.ok) {
-      const normalized = normalizeToolError(outcome.error, { aborted: controller.signal.aborted });
+    let onAbortReject = null;
+    const abortPromise = new Promise((_resolve, reject) => {
+      onAbortReject = () => reject(abortError(controller.signal.reason ?? "cancelled"));
+      if (controller.signal.aborted) {
+        onAbortReject();
+      } else {
+        controller.signal.addEventListener("abort", onAbortReject, { once: true });
+      }
+    });
+    abortPromise.catch(() => {
+      // catch-ok: abortPromise rejection is handled by Promise.race
+    });
+
+    try {
+      const wrappedPromise = wrapped({
+        invocationId: task.invocationId ?? String(task.id ?? key),
+        toolName: task.toolName,
+        arguments: task.args ?? task.arguments ?? {},
+        source: task.source ?? "scheduler",
+        risk: task.risk ?? descriptor.risk,
+        reason: task.reason ?? null,
+        traceRef: key
+      }, { signal: controller.signal });
+      wrappedPromise.catch(() => {
+        // catch-ok: ignore late rejection if a non-cooperative executor settles after timeout/cancel race
+      });
+
+      const outcome = await Promise.race([wrappedPromise, abortPromise]);
+
+      if (!outcome.ok) {
+        const normalized = normalizeToolError(outcome.error, { aborted: controller.signal.aborted });
+        const cancelled = controller.signal.aborted || normalized.cancelled;
+        return { task, status: cancelled ? "cancelled" : "failed", key, error: outcome.error, outcome };
+      }
+
+      options.idempotency.set(key, { status: "completed", result: outcome.result, outcome });
+      return { task, status: "completed", key, result: outcome.result, outcome };
+    } catch (error) {
+      const normalized = normalizeToolError(error, { aborted: controller.signal.aborted });
       const cancelled = controller.signal.aborted || normalized.cancelled;
-      return { task, status: cancelled ? "cancelled" : "failed", key, error: outcome.error, outcome };
+      return { task, status: cancelled ? "cancelled" : "failed", key, error: normalized.message };
+    } finally {
+      if (onAbortReject) controller.signal.removeEventListener("abort", onAbortReject);
+      if (timeout) clearTimeout(timeout);
+      unlink();
+      options.controllers.delete(controller);
     }
+  };
 
-    options.idempotency.set(key, { status: "completed", result: outcome.result, outcome });
-    return { task, status: "completed", key, result: outcome.result, outcome };
-  } catch (error) {
-    const normalized = normalizeToolError(error, { aborted: controller.signal.aborted });
-    const cancelled = controller.signal.aborted || normalized.cancelled;
-    return { task, status: cancelled ? "cancelled" : "failed", key, error: normalized.message };
+  const leaderPromise = executeLeader();
+  options.inFlight?.set(key, leaderPromise);
+  try {
+    return await leaderPromise;
   } finally {
-    if (timeout) clearTimeout(timeout);
-    unlink();
-    options.controllers.delete(controller);
+    if (options.inFlight?.get(key) === leaderPromise) {
+      options.inFlight.delete(key);
+    }
   }
 }
 
@@ -232,6 +304,7 @@ export async function executeToolPlan(initialTasks, executor, options = {}) {
     timeoutMs: Math.max(0, Number(options.timeoutMs ?? 30000)),
     signal: options.signal,
     idempotency: options.idempotency ?? new IdempotencyStore(),
+    inFlight: new Map(),
     controllers: new Set(),
     resultMiddleware: options.resultMiddleware,
     resultContracts: options.resultContracts,
@@ -243,55 +316,86 @@ export async function executeToolPlan(initialTasks, executor, options = {}) {
   const failed = new Map();
   const skipped = new Map();
   const executed = [];
+  const compensation = [];
+  let compensationRan = false;
   let waves = 0;
+
+  const rollback = async () => {
+    if (compensationRan || !settings.compensateOnFailure) return compensation;
+    compensationRan = true;
+    for (const result of [...executed].reverse()) {
+      const key = result.task.compensationKey;
+      if (!key || typeof settings.compensators[key] !== "function") continue;
+      try {
+        await settings.compensators[key](
+          { ...result.task, idempotencyKey: idempotencyKey(result.task) },
+          { signal: settings.signal }
+        );
+        compensation.push({ taskId: result.task.id, status: "completed" });
+      } catch (error) {
+        compensation.push({ taskId: result.task.id, status: "failed", error: String(error) });
+      }
+    }
+    return compensation;
+  };
 
   const onAbort = () => settings.controllers.forEach((controller) => controller.abort(settings.signal.reason ?? "parent cancelled"));
   settings.signal?.addEventListener("abort", onAbort, { once: true });
   try {
-    while (true) {
-      const remaining = [...tasks.values()].filter((task) => !completed.has(task.id) && !failed.has(task.id) && !skipped.has(task.id));
-      if (!remaining.length || settings.signal?.aborted) break;
-      const ready = readyTasks(remaining, new Set(completed.keys()));
-      const blocked = remaining.filter((task) => (task.dependsOn ?? []).some((dependency) => failed.has(dependency) || skipped.has(dependency)));
-      for (const task of blocked) skipped.set(task.id, "dependency_failed");
-      if (!ready.length) {
-        if (blocked.length) continue;
-        throw new Error("dynamic plan cannot make progress; check dependencies");
-      }
-      const safe = ready.filter((task) => task.readOnly !== false && task.risk !== "high" && task.risk !== "blocked");
-      const wave = safe.length ? safe.slice(0, settings.maxConcurrency) : [ready.find((task) => task.readOnly === false || ["high", "blocked"].includes(task.risk)) ?? ready[0]];
-      waves += 1;
-      const results = await runWave(wave, executor, settings);
-      for (const result of results) {
-        if (result.status === "completed" || result.status === "deduplicated") {
-          completed.set(result.task.id, result);
-          if (result.status === "completed") executed.push(result);
-        } else failed.set(result.task.id, result);
-      }
-      if (options.replan) {
-        const additions = await options.replan({ completed, failed, skipped, wave: results });
-        for (const task of additions ?? []) {
-          if (tasks.has(task.id)) throw new Error(`dynamic plan duplicate task: ${task.id}`);
-          tasks.set(task.id, { ...task, dependsOn: [...(task.dependsOn ?? [])] });
+    try {
+      while (true) {
+        const remaining = [...tasks.values()].filter((task) => !completed.has(task.id) && !failed.has(task.id) && !skipped.has(task.id));
+        if (!remaining.length || settings.signal?.aborted) break;
+        const ready = readyTasks(remaining, new Set(completed.keys())).sort((left, right) => {
+          const lp = Number.isFinite(Number(left.priority)) ? Number(left.priority) : 0;
+          const rp = Number.isFinite(Number(right.priority)) ? Number(right.priority) : 0;
+          return rp - lp || String(left.id).localeCompare(String(right.id));
+        });
+        const blocked = remaining.filter((task) => (task.dependsOn ?? []).some((dependency) => failed.has(dependency) || skipped.has(dependency)));
+        for (const task of blocked) skipped.set(task.id, "dependency_failed");
+        if (!ready.length) {
+          if (blocked.length) continue;
+          throw new Error("dynamic plan cannot make progress; check dependencies");
+        }
+        const safe = ready.filter((task) => resolveTaskReadOnly(task) && task.risk !== "high" && task.risk !== "blocked");
+        const wave = safe.length
+          ? safe.slice(0, settings.maxConcurrency)
+          : [ready.find((task) => !resolveTaskReadOnly(task) || ["high", "blocked"].includes(task.risk)) ?? ready[0]];
+        waves += 1;
+        const results = await runWave(wave, executor, settings);
+        for (const result of results) {
+          if (result.status === "completed" || result.status === "deduplicated") {
+            completed.set(result.task.id, result);
+            if (result.status === "completed") executed.push(result);
+          } else failed.set(result.task.id, result);
+        }
+        if (options.replan) {
+          const additions = await options.replan({ completed, failed, skipped, wave: results });
+          for (const task of additions ?? []) {
+            if (tasks.has(task.id)) throw new Error(`dynamic plan duplicate task: ${task.id}`);
+            tasks.set(task.id, { ...task, dependsOn: [...(task.dependsOn ?? [])] });
+          }
+        }
+        if (
+          results.some((result) => result.status === "failed" || result.status === "cancelled") &&
+          settings.compensateOnFailure
+        ) {
+          break;
         }
       }
-      if (results.some((result) => result.status === "failed") && settings.compensateOnFailure) break;
+    } catch (planError) {
+      await rollback();
+      if (planError && typeof planError === "object") {
+        planError.compensation = compensation;
+      }
+      throw planError;
     }
 
-    const cancelled = Boolean(settings.signal?.aborted);
-    const needsCompensation = failed.size > 0 && settings.compensateOnFailure;
-    const compensation = [];
-    if (needsCompensation) {
-      for (const result of [...executed].reverse()) {
-        const key = result.task.compensationKey;
-        if (!key || typeof settings.compensators[key] !== "function") continue;
-        try {
-          await settings.compensators[key]({ ...result.task, idempotencyKey: idempotencyKey(result.task) }, { signal: settings.signal });
-          compensation.push({ taskId: result.task.id, status: "completed" });
-        } catch (error) {
-          compensation.push({ taskId: result.task.id, status: "failed", error: String(error) });
-        }
-      }
+    const cancelled =
+      Boolean(settings.signal?.aborted) ||
+      (failed.size > 0 && [...failed.values()].every((item) => item.status === "cancelled"));
+    if (failed.size > 0 && settings.compensateOnFailure) {
+      await rollback();
     }
     return {
       status: cancelled ? "cancelled" : failed.size ? "failed" : "completed",

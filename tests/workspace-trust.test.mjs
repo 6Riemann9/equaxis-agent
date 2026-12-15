@@ -404,3 +404,95 @@ test("RPC 模式下 hooks-bridge 严禁调用 ctx.ui.confirm（防止启动挂�
   assert.equal(uiConfirmCalls, 1);
   assert.equal(fs.existsSync(markerFile), true);
 });
+
+test("untrusted workspace confirm enforces timeout and AbortSignal cancellation (fail-closed)", async (t) => {
+  clearWorkspaceTrustCaches();
+  const { homeDir, workspace } = makeTempEnv(t, "equaxis-trust-timeout-");
+  const trustFile = path.join(homeDir, ".equaxis", "trust.json");
+  const markerFile = path.join(workspace, "should-not-run.txt");
+  const hookScript = path.join(workspace, "hook.mjs");
+  fs.writeFileSync(
+    hookScript,
+    `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(markerFile)}, "RAN", "utf8");`,
+    "utf8"
+  );
+  saveHooksConfig(
+    workspace,
+    {
+      version: 1,
+      hooks: [
+        {
+          id: "trust-timeout-hook",
+          event: "SessionStart",
+          enabled: true,
+          matcher: "*",
+          command: process.execPath,
+          args: [hookScript],
+          timeoutMs: 5000,
+          onFailure: "warn"
+        }
+      ]
+    },
+    { scope: "project" }
+  );
+
+  // 1) confirm 挂起时由 trustConfirmTimeoutMs 解挂并按 fail-closed 跳过项目 Hook
+  const timeoutTraces = [];
+  let seenConfirmSignal = null;
+  const timeoutRunner = createHarnessHooksRunner({
+    getDefaultCwd: () => workspace,
+    trustFile,
+    isRpcMode: false,
+    trustConfirmTimeoutMs: 80,
+    trace: (_ctx, ev, data) => timeoutTraces.push({ ev, data }),
+    blockToolCall: () => ({ block: true, reason: "blocked" })
+  });
+  const startTimeout = Date.now();
+  await timeoutRunner.onSessionStart(
+    { reason: "startup" },
+    {
+      cwd: workspace,
+      hasUI: true,
+      ui: {
+        confirm: async (_title, _msg, opts) => {
+          seenConfirmSignal = opts?.signal ?? null;
+          return await new Promise(() => {});
+        },
+        notify: () => {}
+      }
+    }
+  );
+  assert.ok(Date.now() - startTimeout < 1500, "hanging trust confirm must unblock on timeout");
+  assert.equal(seenConfirmSignal?.aborted, true, "confirm dialog signal must be aborted on timeout");
+  assert.equal(fs.existsSync(markerFile), false);
+  assert.ok(timeoutTraces.some((tr) => tr.ev === "hooks_untrusted_workspace_denied" && tr.data?.timedOut === true));
+
+  // 2) AbortSignal 触发立即取消 confirm 并保持未信任
+  const abortTraces = [];
+  const abortRunner = createHarnessHooksRunner({
+    getDefaultCwd: () => workspace,
+    trustFile,
+    isRpcMode: false,
+    trustConfirmTimeoutMs: 10_000,
+    trace: (_ctx, ev, data) => abortTraces.push({ ev, data }),
+    blockToolCall: () => ({ block: true, reason: "blocked" })
+  });
+  const ac = new AbortController();
+  setTimeout(() => ac.abort("stop"), 40);
+  const startAbort = Date.now();
+  await abortRunner.onSessionStart(
+    { reason: "startup" },
+    {
+      cwd: workspace,
+      hasUI: true,
+      signal: ac.signal,
+      ui: {
+        confirm: async () => await new Promise(() => {}),
+        notify: () => {}
+      }
+    }
+  );
+  assert.ok(Date.now() - startAbort < 1500, "AbortSignal must cancel hanging trust confirm immediately");
+  assert.equal(fs.existsSync(markerFile), false);
+  assert.ok(abortTraces.some((tr) => tr.ev === "hooks_untrusted_workspace_denied" && tr.data?.aborted === true));
+});

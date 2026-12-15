@@ -7,10 +7,23 @@ import path from "node:path";
 
 const WINDOWS_BARE_DRIVE_RE = /^[A-Za-z]:(?![/\\])/;
 const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+const MSYS_DRIVE_PATH_RE = /^\/([A-Za-z])\/(.*)$/;
 const PORTABLE_ABSOLUTE_RE = /^([A-Za-z]:[\\/]|[\\/]{2})/;
 const UNC_PREFIX_RE = /^(?:\\\\|\/\/)/;
 const WINDOWS_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
 const DEFAULT_MAX_SYMLINK_DEPTH = 40;
+
+/**
+ * 在 Windows 平台将 MSYS/Git Bash 盘符路径（`/c/Users/...`）规范化为 `C:/Users/...`。
+ * 保留 UNC 路径（`//server/share`）与其他非单盘符 POSIX 路径原样不变。
+ */
+export function normalizeMsysDrivePath(rawPath, platform = process.platform) {
+  if (typeof rawPath !== "string") return rawPath;
+  if (platform !== "win32") return rawPath;
+  const match = MSYS_DRIVE_PATH_RE.exec(rawPath);
+  if (!match) return rawPath;
+  return `${match[1].toUpperCase()}:/${match[2]}`;
+}
 
 function stripWinExtendedPrefix(p) {
   const str = String(p ?? "");
@@ -28,7 +41,8 @@ function normalizeSlashes(p) {
 }
 
 function normalizeForPlatform(target) {
-  const resolved = path.resolve(stripWinExtendedPrefix(target));
+  const normalized = normalizeMsysDrivePath(stripWinExtendedPrefix(target));
+  const resolved = path.resolve(normalized);
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
@@ -70,7 +84,7 @@ export function assertSafePathSegments(rawPath, options = {}) {
   const rejectUnc = options.rejectUnc ?? !allowAbsolute;
   const rejectTraversal = options.rejectTraversal === true;
 
-  const strippedPath = stripWinExtendedPrefix(rawPath);
+  const strippedPath = normalizeMsysDrivePath(stripWinExtendedPrefix(rawPath));
 
   if (!allowEmpty && !strippedPath.trim()) {
     throw new Error("Path validation failed: empty target");
@@ -253,7 +267,7 @@ function resolveInsideRealRoot(candidateAbs, realRoot, rawForError, state) {
 }
 
 function validateDotDotIntermediateSegments(rawTarget, resolvedRoot, realRoot, maxDepth) {
-  const stripped = stripWinExtendedPrefix(rawTarget);
+  const stripped = normalizeMsysDrivePath(stripWinExtendedPrefix(rawTarget));
   const normSlashed = normalizeSlashes(stripped);
   if (!normSlashed.split("/").includes("..")) {
     return;
@@ -368,13 +382,15 @@ export function resolveSafeRealPath(targetAbs, rootAbs, options = {}) {
       ? options.maxSymlinkDepth
       : DEFAULT_MAX_SYMLINK_DEPTH;
 
-  const resolvedRoot = path.resolve(stripWinExtendedPrefix(rootAbs));
-  const resolvedTarget = path.resolve(resolvedRoot, stripWinExtendedPrefix(targetAbs));
+  const normalizedRoot = normalizeMsysDrivePath(stripWinExtendedPrefix(rootAbs));
+  const normalizedTarget = normalizeMsysDrivePath(stripWinExtendedPrefix(targetAbs));
+  const resolvedRoot = path.resolve(normalizedRoot);
+  const resolvedTarget = path.resolve(resolvedRoot, normalizedTarget);
   const { realRoot, rootExists } = resolveRootRealState(resolvedRoot);
 
   // 含 `..` 的原始路径必须先逐级核验已存在中间段不得经 symlink 出界，阻断 lexical fold 先消解 `..`
   if (rootExists) {
-    validateDotDotIntermediateSegments(targetAbs, resolvedRoot, realRoot, maxDepth);
+    validateDotDotIntermediateSegments(normalizedTarget, resolvedRoot, realRoot, maxDepth);
   }
 
   const candidateInsideRealRoot = mapAliasIntoRealRoot(resolvedTarget, resolvedRoot, realRoot);
@@ -406,15 +422,17 @@ export function assertPathInsideBase(targetPath, rootDir, options = {}) {
 
   assertSafePathSegments(targetPath, options);
 
-  const resolvedRoot = path.resolve(stripWinExtendedPrefix(rootDir));
-  const isPortableAbs = PORTABLE_ABSOLUTE_RE.test(targetPath);
-  if (isPortableAbs && process.platform !== "win32" && !targetPath.startsWith("/")) {
+  const normalizedRoot = normalizeMsysDrivePath(stripWinExtendedPrefix(rootDir));
+  const normalizedTarget = normalizeMsysDrivePath(stripWinExtendedPrefix(targetPath));
+  const resolvedRoot = path.resolve(normalizedRoot);
+  const isPortableAbs = PORTABLE_ABSOLUTE_RE.test(normalizedTarget);
+  if (isPortableAbs && process.platform !== "win32" && !normalizedTarget.startsWith("/")) {
     throw new Error(`Path escapes sandbox root: ${targetPath}`);
   }
 
   const resolvedTarget = isPortableAbs
-    ? path.resolve(stripWinExtendedPrefix(targetPath))
-    : path.resolve(resolvedRoot, stripWinExtendedPrefix(targetPath));
+    ? path.resolve(normalizedTarget)
+    : path.resolve(resolvedRoot, normalizedTarget);
 
   const { realRoot, rootExists } = resolveRootRealState(resolvedRoot);
   const mappedTarget = mapAliasIntoRealRoot(resolvedTarget, resolvedRoot, realRoot);
@@ -429,7 +447,7 @@ export function assertPathInsideBase(targetPath, rootDir, options = {}) {
       Number.isInteger(options.maxSymlinkDepth) && options.maxSymlinkDepth > 0
         ? options.maxSymlinkDepth
         : DEFAULT_MAX_SYMLINK_DEPTH;
-    validateDotDotIntermediateSegments(targetPath, resolvedRoot, realRoot, maxDepth);
+    validateDotDotIntermediateSegments(normalizedTarget, resolvedRoot, realRoot, maxDepth);
   }
 
   const realPath = resolveSafeRealPath(resolvedTarget, resolvedRoot, options);

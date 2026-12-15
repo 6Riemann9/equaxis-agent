@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { registeredChildren } from "#sandbox/process-tree";
 import {
   DEFAULT_HOOK_MAX_LOG_ENTRIES,
   HOOK_FAILURE_POLICIES,
@@ -648,4 +649,105 @@ test("bounded ring-buffer logs enforce cap (default 200 & custom cap) and persis
   assert.equal(defaultLogs.length, 200);
   assert.equal(defaultLogs[0].target, "prompt-6");
   assert.equal(defaultLogs[199].target, "prompt-205");
+});
+
+test("executeSingleHook supports AbortSignal (pre-aborted & mid-flight tree kill) and tracks child via trackProcessTree", async (t) => {
+  const workspace = makeTempDir(t, "equaxis-hooks-abort-");
+  const pidsFile = path.join(workspace, "abort-pids.json");
+  const sleeperScript = path.join(workspace, "abort-grandchild.mjs");
+  fs.writeFileSync(
+    sleeperScript,
+    [
+      'import { spawn } from "node:child_process";',
+      'import fs from "node:fs";',
+      'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore", windowsHide: true });',
+      `fs.writeFileSync(${JSON.stringify(pidsFile)}, JSON.stringify({ parentPid: process.pid, childPid: child.pid }));`,
+      "setTimeout(() => {}, 30000);"
+    ].join("\n"),
+    "utf8"
+  );
+
+  // 1) 已中止的 AbortSignal 在派生前拦截（零子进程）并对 PreToolUse+block 按 fail-closed 阻断
+  let spawnCount = 0;
+  const preAbortedEngine = createHooksEngine({
+    cwd: workspace,
+    spawnImpl: () => {
+      spawnCount += 1;
+      throw new Error("must not spawn when already aborted");
+    },
+    config: {
+      version: 1,
+      hooks: [
+        {
+          id: "pre-abort-block",
+          name: "Pre Abort Block",
+          event: "PreToolUse",
+          matcher: "bash",
+          command: process.execPath,
+          args: ["-e", "process.exit(0)"],
+          timeoutMs: 10_000,
+          onFailure: "block"
+        }
+      ]
+    }
+  });
+  const preAc = new AbortController();
+  preAc.abort("user clicked stop");
+  const preRes = await preAbortedEngine.runEvent("PreToolUse", { toolName: "bash" }, { signal: preAc.signal });
+  assert.equal(spawnCount, 0);
+  assert.equal(preRes.blocked, true);
+  assert.equal(preRes.aborted, true);
+  assert.equal(preRes.results[0].aborted, true);
+  assert.match(preRes.reason, /aborted/i);
+
+  // 2) 运行中触发 AbortSignal：验证子进程已在 process-tree 登记、立刻强杀进程树且退出后注销
+  const liveEngine = createHooksEngine({
+    cwd: workspace,
+    config: {
+      version: 1,
+      hooks: [
+        {
+          id: "mid-abort-hook",
+          name: "Mid Abort Hook",
+          event: "PreToolUse",
+          matcher: "write",
+          command: process.execPath,
+          args: [sleeperScript],
+          timeoutMs: 30_000,
+          onFailure: "block"
+        }
+      ]
+    }
+  });
+
+  const liveAc = new AbortController();
+  const startedAt = Date.now();
+  const runPromise = liveEngine.runEvent("PreToolUse", { toolName: "write" }, { signal: liveAc.signal });
+
+  // 等真实子进程写完 pids.json，检查其已登记在 registeredChildren()
+  const deadline = Date.now() + 5000;
+  while (!fs.existsSync(pidsFile) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(fs.existsSync(pidsFile), true);
+  const { parentPid, childPid } = JSON.parse(fs.readFileSync(pidsFile, "utf8"));
+  assert.ok(
+    registeredChildren().some((c) => c.pid === parentPid && c.label === "hook:mid-abort-hook"),
+    "running hook process must be tracked via trackProcessTree: true"
+  );
+
+  liveAc.abort("stop requested");
+  const liveRes = await runPromise;
+  assert.ok(Date.now() - startedAt < 5000, "mid-flight abort must resolve promptly without waiting for 30s timeout");
+  assert.equal(liveRes.blocked, true);
+  assert.equal(liveRes.aborted, true);
+  assert.equal(liveRes.results[0].aborted, true);
+  assert.equal(liveRes.results[0].timedOut, false);
+  assert.equal(await waitForPidGone(parentPid, 5000), true);
+  assert.equal(await waitForPidGone(childPid, 5000), true);
+  assert.equal(
+    registeredChildren().some((c) => c.pid === parentPid),
+    false,
+    "hook PID must be unregistered after exit"
+  );
 });

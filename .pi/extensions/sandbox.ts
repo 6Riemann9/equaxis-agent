@@ -3,6 +3,7 @@ import type { BashOperations, ExtensionAPI, ExtensionContext, PowerShellOperatio
 import { createBashToolDefinition, createPowerShellToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
   EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+  createApprovalResolvedEvent,
   createSandboxEscalationEvent,
   encodeStructuredApprovalStatus
 } from "#protocol/approval-events";
@@ -57,6 +58,7 @@ interface SandboxConfigShape {
   escalation?: {
     mode?: "prompt" | "deny";
     rememberApprovedHosts?: boolean;
+    timeoutMs?: number;
   };
   windows?: {
     engine?: "auto" | "restricted-token" | "elevated-user" | "fallback";
@@ -240,25 +242,46 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     });
   }
 
-  async function handleEscalation(escalation: {
-    id: string;
-    kind: string;
-    reason: string;
-    blockedTarget?: string;
-    currentTier: string;
-    requestedTier: string;
-    escalatable?: boolean;
-    toolCallId?: string;
-  }) {
-    if (escalation.escalatable === false) {
+  function resolveEscalationTimeoutMs(): number {
+    const escTimeout = sandboxCfg().escalation?.timeoutMs;
+    if (typeof escTimeout === "number" && Number.isFinite(escTimeout) && escTimeout >= 0) {
+      return Math.trunc(escTimeout);
+    }
+    const approvalTimeout = (services.config?.reliability?.approval as { timeoutMs?: unknown } | undefined)?.timeoutMs;
+    if (typeof approvalTimeout === "number" && Number.isFinite(approvalTimeout) && approvalTimeout >= 0) {
+      return Math.trunc(approvalTimeout);
+    }
+    return 120_000;
+  }
+
+  async function handleEscalation(
+    escalation: {
+      id: string;
+      kind: string;
+      reason: string;
+      blockedTarget?: string;
+      currentTier: string;
+      requestedTier: string;
+      escalatable?: boolean;
+      toolCallId?: string;
+    },
+    callOpts: {
+      execCtx?: ExtensionContext | null;
+      signal?: AbortSignal;
+      toolCallId?: string;
+    } = {}
+  ) {
+    if (escalation.escalatable === false || callOpts.signal?.aborted) {
       return { approved: false, rememberForSession: false };
     }
+    const activeCtx = callOpts.execCtx ?? latestCtx;
     const cfg = sandboxCfg();
-    if (cfg.escalation?.mode === "deny" || !latestCtx?.hasUI) {
+    if (cfg.escalation?.mode === "deny" || !activeCtx?.hasUI) {
       return { approved: false, rememberForSession: false };
     }
     // 默认仅单次网络授权或明确启用会话记住时才写入会话白名单，确保提示文案与实际行为一致
     const canRememberHost = escalation.kind === "network" && cfg.escalation?.rememberApprovedHosts === true;
+    const dialogTimeout = resolveEscalationTimeoutMs();
     const title = `[sandbox-escalation] Sandbox Escalation (${escalation.kind})`;
     const body = [
       escalation.reason,
@@ -272,7 +295,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       .join("\n");
     const structuredEvent = createSandboxEscalationEvent({
       approvalId: escalation.id,
-      toolCallId: escalation.toolCallId,
+      toolCallId: callOpts.toolCallId ?? escalation.toolCallId,
       toolName: "sandbox_escalation",
       risk: "high",
       reason: escalation.reason,
@@ -281,17 +304,118 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       blockedTarget: escalation.blockedTarget,
       currentTier: escalation.currentTier,
       requestedTier: escalation.requestedTier,
+      timeoutMs: dialogTimeout,
       rememberForSession: canRememberHost
     });
+
+    const dialogController = new AbortController();
+    let timedOut = false;
+    let aborted = Boolean(callOpts.signal?.aborted);
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    const onExternalAbort = () => {
+      aborted = true;
+      dialogController.abort();
+    };
+    if (callOpts.signal) {
+      if (callOpts.signal.aborted) {
+        onExternalAbort();
+      } else {
+        callOpts.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
     let approved = false;
+    let resolvedOutcome: "approved" | "denied" | "timeout" | "cancelled" = "cancelled";
+    let resolvedReason = "Sandbox escalation cancelled";
     try {
-      latestCtx.ui.setStatus?.(
+      activeCtx.ui.setStatus?.(
         EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
         encodeStructuredApprovalStatus(structuredEvent)
       );
-      approved = await latestCtx.ui.confirm(title, body);
+      const confirmOpts =
+        dialogTimeout > 0
+          ? { signal: dialogController.signal, timeout: dialogTimeout }
+          : { signal: dialogController.signal };
+      const confirmPromise = Promise.resolve().then(() =>
+        activeCtx.ui.confirm(title, body, confirmOpts)
+      );
+      confirmPromise.catch(() => undefined);
+
+      const raceResult = await new Promise<
+        { source: "confirm"; value: boolean } | { source: "abort" } | { source: "timeout" }
+      >((resolve, reject) => {
+        let settled = false;
+        const settle = (res: { source: "confirm"; value: boolean } | { source: "abort" } | { source: "timeout" }) => {
+          if (settled) return;
+          settled = true;
+          resolve(res);
+        };
+        const onDialogAbort = () => settle({ source: timedOut ? "timeout" : "abort" });
+        if (dialogController.signal.aborted) {
+          onDialogAbort();
+          return;
+        }
+        dialogController.signal.addEventListener("abort", onDialogAbort, { once: true });
+        confirmPromise.then(
+          (value) => {
+            dialogController.signal.removeEventListener("abort", onDialogAbort);
+            settle({ source: "confirm", value: Boolean(value) });
+          },
+          (err) => {
+            dialogController.signal.removeEventListener("abort", onDialogAbort);
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          }
+        );
+        if (dialogTimeout > 0) {
+          timeoutTimer = setTimeout(() => {
+            timedOut = true;
+            settle({ source: "timeout" });
+            dialogController.abort();
+          }, dialogTimeout);
+          timeoutTimer.unref?.();
+        }
+      });
+
+      if (raceResult.source === "timeout" || timedOut) {
+        approved = false;
+        resolvedOutcome = "timeout";
+        resolvedReason = `Sandbox escalation timed out after ${dialogTimeout}ms`;
+      } else if (raceResult.source === "abort" || aborted || callOpts.signal?.aborted) {
+        approved = false;
+        resolvedOutcome = "cancelled";
+        resolvedReason = "Sandbox escalation cancelled";
+      } else {
+        approved = Boolean(raceResult.value);
+        resolvedOutcome = approved ? "approved" : "denied";
+        resolvedReason = approved ? "Approved by user" : "Denied by user";
+      }
+    } catch (error) {
+      approved = false;
+      if (timedOut) {
+        resolvedOutcome = "timeout";
+        resolvedReason = `Sandbox escalation timed out after ${dialogTimeout}ms`;
+      } else {
+        resolvedOutcome = "cancelled";
+        resolvedReason = `Sandbox escalation cancelled: ${error instanceof Error ? error.message : String(error)}`;
+      }
     } finally {
-      latestCtx.ui.setStatus?.(EQUAXIS_PROTOCOL_EVENT_STATUS_KEY, undefined);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      callOpts.signal?.removeEventListener?.("abort", onExternalAbort);
+      const resolvedEvent = createApprovalResolvedEvent({
+        approvalId: structuredEvent.approvalId,
+        toolCallId: structuredEvent.toolCallId,
+        toolName: structuredEvent.toolName,
+        outcome: resolvedOutcome,
+        reason: resolvedReason,
+        ...(approved && canRememberHost ? { rememberForSession: true } : {})
+      });
+      activeCtx.ui.setStatus?.(
+        EQUAXIS_PROTOCOL_EVENT_STATUS_KEY,
+        encodeStructuredApprovalStatus(resolvedEvent)
+      );
     }
     return {
       approved: Boolean(approved),
@@ -318,16 +442,20 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     toolCallId,
     parentSpanId,
     shellUsed,
+    routedToPowerShell,
     execCtx
   }: {
     spec: { tier: string; network: string };
     command: string;
     toolCallId?: string;
     parentSpanId?: string | null;
-    shellUsed?: "bash" | "powershell";
+    shellUsed?: string;
+    routedToPowerShell?: boolean;
     execCtx?: ExtensionContext | null;
     result: {
       effectiveTier: string;
+      effectiveShell?: string;
+      routedToPowerShell?: boolean;
       networkEnforcedByKernel?: boolean;
       networkIsolationMode?: string | null;
       exitCode: number;
@@ -359,6 +487,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     const status = result.blockedBySandbox ? "blocked" : isError ? "error" : "ok";
     const stderrPreview =
       typeof result.stderr === "string" && result.stderr.trim() ? result.stderr.trim().slice(0, 240) : "";
+    const effectiveShellUsed = result.effectiveShell ?? shellUsed ?? "bash";
 
     services.trace.record(activeCtx, "sandbox_exec", {
       kind: "sandbox",
@@ -367,7 +496,8 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       toolCallId: toolCallId ?? null,
       parentSpanId: parentSpanId ?? null,
       aborted,
-      shellUsed: shellUsed ?? "bash",
+      shellUsed: effectiveShellUsed,
+      routedToPowerShell: Boolean(routedToPowerShell ?? result.routedToPowerShell),
       stderrPreview,
       proxyDenials,
       requestedTier: spec.tier,
@@ -439,13 +569,23 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
           baseEnv: sanitizedBaseEnv,
           resolveSpec: (targetCwd: string) => resolveSpec(targetCwd),
           ...(meta.shellUsed === "powershell" ? { resolveShell: () => resolveDefaultPowerShell() } : {}),
+          ...(meta.toolCallId ? { toolCallId: meta.toolCallId } : {}),
           allowTunFakeIp,
-          onEscalation: handleEscalation,
+          onEscalation: (esc, escOpts) =>
+            handleEscalation(esc, {
+              execCtx: meta.execCtx ?? latestCtx,
+              signal: escOpts?.signal ?? sanitizedOpts?.signal,
+              toolCallId: esc.toolCallId ?? meta.toolCallId
+            }),
           onExecutionEvent: (ev: {
             spec: { tier: string; network: string };
             command: string;
+            effectiveShell?: string;
+            routedToPowerShell?: boolean;
             result: {
               effectiveTier: string;
+              effectiveShell?: string;
+              routedToPowerShell?: boolean;
               networkEnforcedByKernel?: boolean;
               networkIsolationMode?: string | null;
               exitCode: number;
@@ -461,7 +601,8 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
               ...ev,
               toolCallId: meta.toolCallId,
               parentSpanId: meta.parentSpanId ?? null,
-              shellUsed: meta.shellUsed,
+              shellUsed: ev.effectiveShell ?? ev.result?.effectiveShell ?? meta.shellUsed,
+              routedToPowerShell: Boolean(ev.routedToPowerShell ?? ev.result?.routedToPowerShell),
               execCtx: meta.execCtx
             })
         });
@@ -473,33 +614,75 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
   const baseBashDef = createBashToolDefinition(process.cwd(), {
     operations: createToolOperations({ shellUsed: "bash" })
   });
-  const initialSandboxCfg = sandboxCfg();
-  const initialZenMode = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
-  const bashMeta = buildWindowsSandboxBashToolMetadata(baseBashDef, {
-    platform: process.platform,
-    sandboxEnabled: !initialZenMode && initialSandboxCfg.enabled !== false,
-    defaultTier: initialZenMode ? "host" : initialSandboxCfg.defaultTier,
-    shellKind: process.platform === "win32" ? resolveDefaultPowerShell().kind : undefined
-  });
-  pi.registerTool({
-    ...baseBashDef,
-    description: bashMeta.description ?? baseBashDef.description,
-    promptSnippet: bashMeta.promptSnippet ?? baseBashDef.promptSnippet,
-    promptGuidelines: bashMeta.promptGuidelines ?? baseBashDef.promptGuidelines,
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
-      latestCtx = ctx;
-      const targetCwd = ctx?.cwd || services.cwd || process.cwd();
-      const runnerDef = createBashToolDefinition(targetCwd, {
-        operations: createToolOperations({
-          toolCallId,
-          shellUsed: "bash",
-          parentSpanId: resolveActiveParentSpanId(),
-          execCtx: ctx
-        })
-      });
-      return runnerDef.execute(toolCallId, params, signal, onUpdate, ctx);
+  let lastBashMetaFingerprint: string | null = null;
+
+  function computeEffectiveSandboxRuntimeMeta() {
+    const cfg = sandboxCfg();
+    const rawExecEnv = !tierOverride ? process.env.EQUAXIS_DESKTOP_EXECUTION_ENV?.trim().toLowerCase() : "";
+    const isZenMode = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
+    const enabled = cfg.enabled !== false;
+    let effectiveTier: string;
+    if ((!enabled || (isZenMode && !tierOverride)) && rawExecEnv !== "ssh" && rawExecEnv !== "cloud") {
+      effectiveTier = "host";
+    } else if (rawExecEnv === "ssh") {
+      effectiveTier = "ssh";
+    } else if (rawExecEnv === "cloud") {
+      effectiveTier = "container";
+    } else {
+      effectiveTier = tierOverride ?? cfg.defaultTier ?? "os-sandbox";
     }
-  });
+    const sandboxEnabled = effectiveTier !== "host";
+    const shellKind = process.platform === "win32" ? resolveDefaultPowerShell().kind : undefined;
+    const statusText =
+      isZenMode && !tierOverride && rawExecEnv !== "ssh" && rawExecEnv !== "cloud"
+        ? "sbx:off(zen)"
+        : !enabled && !tierOverride && rawExecEnv !== "ssh" && rawExecEnv !== "cloud"
+          ? "sbx:off"
+          : `sbx:${effectiveTier}`;
+    return {
+      effectiveTier,
+      sandboxEnabled,
+      isZenMode,
+      shellKind,
+      statusText,
+      fingerprint: `${process.platform}|${sandboxEnabled}|${effectiveTier}|${shellKind ?? ""}`
+    };
+  }
+
+  function registerOrRefreshBashTool(force = false) {
+    const runtimeMeta = computeEffectiveSandboxRuntimeMeta();
+    if (!force && runtimeMeta.fingerprint === lastBashMetaFingerprint) {
+      return runtimeMeta;
+    }
+    lastBashMetaFingerprint = runtimeMeta.fingerprint;
+    const bashMeta = buildWindowsSandboxBashToolMetadata(baseBashDef, {
+      platform: process.platform,
+      sandboxEnabled: runtimeMeta.sandboxEnabled,
+      defaultTier: runtimeMeta.effectiveTier,
+      shellKind: runtimeMeta.shellKind
+    });
+    pi.registerTool({
+      ...baseBashDef,
+      description: bashMeta.description ?? baseBashDef.description,
+      promptSnippet: bashMeta.promptSnippet ?? baseBashDef.promptSnippet,
+      promptGuidelines: bashMeta.promptGuidelines ?? baseBashDef.promptGuidelines,
+      async execute(toolCallId, params, signal, onUpdate, ctx) {
+        const targetCwd = ctx?.cwd || services.cwd || process.cwd();
+        const runnerDef = createBashToolDefinition(targetCwd, {
+          operations: createToolOperations({
+            toolCallId,
+            shellUsed: "bash",
+            parentSpanId: resolveActiveParentSpanId(),
+            execCtx: ctx
+          })
+        });
+        return runnerDef.execute(toolCallId, params, signal, onUpdate, ctx);
+      }
+    });
+    return runtimeMeta;
+  }
+
+  registerOrRefreshBashTool(true);
 
   if (process.platform === "win32") {
     const basePsDef = createPowerShellToolDefinition(process.cwd(), {
@@ -510,7 +693,6 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
       ...psToolBase,
       defaultActive: false,
       async execute(toolCallId, params, signal, onUpdate, ctx) {
-        latestCtx = ctx;
         const targetCwd = ctx?.cwd || services.cwd || process.cwd();
         const runnerDef = createPowerShellToolDefinition(targetCwd, {
           operations: createToolOperations({
@@ -530,15 +712,21 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
     services.configure(ctx?.cwd);
     tierOverride = null;
     networkOverride = null;
-    const activeZen = isUnrestrictedPermissionMode(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE);
-    services.status.set(
-      ctx,
-      "sandbox",
-      activeZen ? "sbx:off(zen)" : `sbx:${sandboxCfg().defaultTier ?? "os-sandbox"}`
-    );
+    const runtimeMeta = registerOrRefreshBashTool();
+    services.status.set(ctx, "sandbox", runtimeMeta.statusText);
+  });
+
+  pi.on("before_agent_start", async (_event, ctx) => {
+    if (ctx?.cwd) services.configure(ctx.cwd);
+    const prevFingerprint = lastBashMetaFingerprint;
+    const runtimeMeta = registerOrRefreshBashTool();
+    if (runtimeMeta.fingerprint !== prevFingerprint) {
+      services.status.set(ctx, "sandbox", runtimeMeta.statusText);
+    }
   });
 
   pi.on("session_shutdown", async () => {
+    latestCtx = null;
     executions.clear();
     if (session) {
       await session.dispose();
@@ -569,6 +757,7 @@ export default function equaxisSandbox(pi: ExtensionAPI): void {
           return;
         }
         tierOverride = target;
+        registerOrRefreshBashTool();
         services.status.set(ctx, "sandbox", `sbx:${target}`);
         ctx.ui?.notify?.(`Sandbox tier set to ${target} for this session.`, "info");
         return;

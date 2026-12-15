@@ -1,13 +1,19 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { spawnSyncManaged } from "#sandbox/spawn-managed";
-import { hashText } from "#sandbox/workspace-guard";
+import { assertPathInside, hashText, renameSyncWithRetry } from "#sandbox/workspace-guard";
 
 const SUPPORTED_EXTENSIONS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"]);
 const IGNORED_DIRECTORIES = new Set([".git", "node_modules", ".pi", ".equaxis", "dist", "build", "coverage", "target", ".next", ".venv", "venv"]);
 const AST_SERVICE_CACHE = new Map();
 const MAX_AST_SERVICE_CACHE = 4;
+
+function astPathKey(filePath, platform = process.platform) {
+  const resolved = path.resolve(String(filePath ?? ""));
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 
 /** 清理进程级 AST LanguageService 缓存（测试或工作区重置时调用）。 */
 export function resetAstServiceCache() {
@@ -56,21 +62,25 @@ function defaultRunCommand(command, args, options) {
   });
 }
 
-function assertWorkspacePath(cwd, absolutePath, label) {
-  const relativePath = path.relative(cwd, absolutePath);
-  if (relativePath.startsWith("..") || path.isAbsolute(relativePath)) throw new Error(`${label} must stay inside the workspace`);
+function assertWorkspacePath(cwd, targetPath, label) {
+  try {
+    return assertPathInside(targetPath, cwd);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`${label} must stay inside the workspace (${detail})`);
+  }
 }
 
 function readTarget(cwd, target) {
-  const absolutePath = path.resolve(cwd, String(target ?? ""));
-  assertWorkspacePath(cwd, absolutePath, "AST target");
+  const { absPath: absolutePath } = assertWorkspacePath(cwd, String(target ?? ""), "AST target");
   if (!SUPPORTED_EXTENSIONS.has(path.extname(absolutePath).toLowerCase())) throw new Error("AST tools support JavaScript and TypeScript files only");
   if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) throw new Error(`AST target does not exist: ${target}`);
   return { absolutePath, text: fs.readFileSync(absolutePath, "utf8") };
 }
 
-function collectWorkspaceFiles(cwd, targetPath) {
+function collectWorkspaceFiles(cwd, targetPath, platform = process.platform) {
   const files = [];
+  const seen = new Set();
   const visit = (directory) => {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       if (entry.isDirectory()) {
@@ -79,54 +89,75 @@ function collectWorkspaceFiles(cwd, targetPath) {
       }
       if (!entry.isFile()) continue;
       const filePath = path.join(directory, entry.name);
-      if (SUPPORTED_EXTENSIONS.has(path.extname(filePath).toLowerCase())) files.push(filePath);
+      if (SUPPORTED_EXTENSIONS.has(path.extname(filePath).toLowerCase())) {
+        const key = astPathKey(filePath, platform);
+        if (!seen.has(key)) {
+          seen.add(key);
+          files.push(filePath);
+        }
+      }
     }
   };
   visit(cwd);
-  if (!files.includes(targetPath)) files.push(targetPath);
+  const targetKey = astPathKey(targetPath, platform);
+  if (!seen.has(targetKey)) {
+    seen.add(targetKey);
+    files.push(targetPath);
+  }
   return files.sort();
 }
 
 function createLanguageService(filePath, text, options = {}) {
   const cwd = path.resolve(options.cwd ?? path.dirname(filePath));
+  const platform = options.platform ?? process.platform;
   const scope = options.scope === "workspace" ? "workspace" : "file";
-  const scriptFiles = scope === "workspace" ? collectWorkspaceFiles(cwd, filePath) : [filePath];
-  const textByFile = new Map(scriptFiles.map((name) => [name, name === filePath ? text : fs.readFileSync(name, "utf8")]));
+  const scriptFiles = scope === "workspace" ? collectWorkspaceFiles(cwd, filePath, platform) : [filePath];
+  const targetKey = astPathKey(filePath, platform);
+  const textByFile = new Map();
+  const canonicalPathByKey = new Map();
   const versionsByFile = new Map();
-  for (const [name, content] of textByFile.entries()) {
-    versionsByFile.set(name, hashText(content));
+  for (const name of scriptFiles) {
+    const key = astPathKey(name, platform);
+    const content = key === targetKey ? text : fs.readFileSync(name, "utf8");
+    textByFile.set(key, content);
+    canonicalPathByKey.set(key, path.resolve(name));
+    versionsByFile.set(key, hashText(content));
   }
+  const canonicalTargetPath = canonicalPathByKey.get(targetKey) ?? path.resolve(filePath);
 
-  const cacheKey = `${cwd}::${scope}`;
+  const cacheKey = `${astPathKey(cwd, platform)}::${scope}`;
   if (scope === "workspace" && AST_SERVICE_CACHE.has(cacheKey)) {
     const cached = AST_SERVICE_CACHE.get(cacheKey);
     cached.scriptFiles = scriptFiles;
     cached.textByFile = textByFile;
+    cached.canonicalPathByKey = canonicalPathByKey;
     cached.versionsByFile = versionsByFile;
-    cached.compilerOptions = loadCompilerOptions(cwd, filePath);
-    return { service: cached.service, textByFile };
+    cached.compilerOptions = loadCompilerOptions(cwd, canonicalTargetPath);
+    return { service: cached.service, textByFile, canonicalPathByKey, canonicalTargetPath };
   }
 
   const state = {
     scriptFiles,
     textByFile,
+    canonicalPathByKey,
     versionsByFile,
-    compilerOptions: loadCompilerOptions(cwd, filePath),
+    compilerOptions: loadCompilerOptions(cwd, canonicalTargetPath),
     service: null
   };
   const host = {
+    useCaseSensitiveFileNames: () => platform !== "win32",
     getScriptFileNames: () => state.scriptFiles,
-    getScriptVersion: (name) => state.versionsByFile.get(path.resolve(name)) ?? state.versionsByFile.get(name) ?? "0",
+    getScriptVersion: (name) => state.versionsByFile.get(astPathKey(name, platform)) ?? "0",
     getScriptSnapshot: (name) => {
-      const hit = state.textByFile.get(name) ?? state.textByFile.get(path.resolve(name));
+      const hit = state.textByFile.get(astPathKey(name, platform));
       if (hit !== undefined) return ts.ScriptSnapshot.fromString(hit);
       return ts.sys.fileExists(name) ? ts.ScriptSnapshot.fromString(ts.sys.readFile(name) ?? "") : undefined;
     },
     getCurrentDirectory: () => cwd,
     getCompilationSettings: () => state.compilerOptions,
     getDefaultLibFileName: (compilerOptions) => ts.getDefaultLibFilePath(compilerOptions),
-    fileExists: (name) => state.textByFile.has(name) || state.textByFile.has(path.resolve(name)) || ts.sys.fileExists(name),
-    readFile: (name) => state.textByFile.get(name) ?? state.textByFile.get(path.resolve(name)) ?? ts.sys.readFile(name),
+    fileExists: (name) => state.textByFile.has(astPathKey(name, platform)) || ts.sys.fileExists(name),
+    readFile: (name) => state.textByFile.get(astPathKey(name, platform)) ?? ts.sys.readFile(name),
     readDirectory: ts.sys.readDirectory,
     directoryExists: ts.sys.directoryExists
   };
@@ -140,7 +171,7 @@ function createLanguageService(filePath, text, options = {}) {
     }
     AST_SERVICE_CACHE.set(cacheKey, state);
   }
-  return { service: state.service, textByFile };
+  return { service: state.service, textByFile, canonicalPathByKey, canonicalTargetPath };
 }
 
 function offsetAt(text, line, character) {
@@ -160,23 +191,26 @@ function rangeFor(text, start, length) {
 
 function relative(cwd, filePath) { return path.relative(cwd, filePath).replaceAll("\\", "/") || path.basename(filePath); }
 
-function locationSummary(cwd, textByFile, location) {
-  const filePath = path.resolve(location.fileName);
-  const fileText = textByFile.get(filePath) ?? (fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "");
+function locationSummary(cwd, textByFile, canonicalPathByKey, location, platform = process.platform) {
+  const key = astPathKey(location.fileName, platform);
+  const filePath = canonicalPathByKey.get(key) ?? path.resolve(location.fileName);
+  const fileText = textByFile.get(key) ?? (fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "");
   return { filePath: relative(cwd, filePath), start: location.textSpan.start, length: location.textSpan.length, range: rangeFor(fileText, location.textSpan.start, location.textSpan.length) };
 }
 
-function groupedEdits(cwd, textByFile, locations, newName) {
+function groupedEdits(cwd, textByFile, canonicalPathByKey, locations, newName, platform = process.platform) {
   const byFile = new Map();
   for (const item of locations) {
-    const filePath = path.resolve(item.fileName);
-    const fileText = textByFile.get(filePath);
-    if (!fileText) continue;
-    if (!byFile.has(filePath)) byFile.set(filePath, []);
-    byFile.get(filePath).push({ start: item.textSpan.start, length: item.textSpan.length, newText: `${item.prefixText ?? ""}${newName}${item.suffixText ?? ""}`, range: rangeFor(fileText, item.textSpan.start, item.textSpan.length) });
+    const key = astPathKey(item.fileName, platform);
+    const fileText = textByFile.get(key);
+    if (fileText === undefined) continue;
+    const filePath = canonicalPathByKey.get(key) ?? path.resolve(item.fileName);
+    assertWorkspacePath(cwd, filePath, "AST target");
+    if (!byFile.has(key)) byFile.set(key, { filePath, edits: [] });
+    byFile.get(key).edits.push({ start: item.textSpan.start, length: item.textSpan.length, newText: `${item.prefixText ?? ""}${newName}${item.suffixText ?? ""}`, range: rangeFor(fileText, item.textSpan.start, item.textSpan.length) });
   }
-  return [...byFile.entries()].map(([filePath, edits]) => {
-    const originalText = textByFile.get(filePath);
+  return [...byFile.entries()].map(([key, { filePath, edits }]) => {
+    const originalText = textByFile.get(key);
     const sorted = edits.sort((left, right) => right.start - left.start);
     let updatedText = originalText;
     for (const edit of sorted) updatedText = updatedText.slice(0, edit.start) + edit.newText + updatedText.slice(edit.start + edit.length);
@@ -184,46 +218,96 @@ function groupedEdits(cwd, textByFile, locations, newName) {
   }).sort((left, right) => left.path.localeCompare(right.path));
 }
 
-function expectedHashFor(input, fileEdit) {
+function expectedHashFor(input, fileEdit, platform = process.platform) {
   const expectedHashes = input.expectedHashes && typeof input.expectedHashes === "object" ? input.expectedHashes : {};
-  return String(expectedHashes[fileEdit.path] ?? expectedHashes[fileEdit.filePath] ?? input.expectedHash ?? "").trim().toLowerCase();
+  let raw = expectedHashes[fileEdit.path] ?? expectedHashes[fileEdit.filePath];
+  if (raw === undefined && platform === "win32") {
+    const relLower = fileEdit.path.toLowerCase();
+    const absLower = fileEdit.filePath.toLowerCase();
+    for (const [k, v] of Object.entries(expectedHashes)) {
+      const kNorm = String(k).replaceAll("\\", "/").toLowerCase();
+      if (kNorm === relLower || path.resolve(k).toLowerCase() === absLower) {
+        raw = v;
+        break;
+      }
+    }
+  }
+  return String(raw ?? input.expectedHash ?? "").trim().toLowerCase();
 }
 
-function writeFileAtomic(filePath, text) {
-  const tempPath = `${filePath}.equaxis-ast-${process.pid}-${Date.now()}.tmp`;
-  fs.writeFileSync(tempPath, text, "utf8");
-  try { fs.renameSync(tempPath, filePath); } catch (error) { try { fs.rmSync(tempPath, { force: true }); } catch { /* catch-ok: 原子替换失败后尽力清理临时文件 */ } throw error; }
+function writeFileAtomic(filePath, content, { renameSyncImpl } = {}) {
+  const tempPath = `${filePath}.equaxis-ast-${process.pid}-${crypto.randomUUID()}.tmp`;
+  let mode;
+  try {
+    mode = fs.statSync(filePath).mode & 0o777;
+  } catch {
+    // catch-ok: target may not exist yet or stat may fail; fall back to default mode
+  }
+  try {
+    const writeOpts = Buffer.isBuffer(content)
+      ? (mode !== undefined ? { mode } : undefined)
+      : (mode !== undefined ? { encoding: "utf8", mode } : "utf8");
+    fs.writeFileSync(tempPath, content, writeOpts);
+    if (mode !== undefined) {
+      try {
+        fs.chmodSync(tempPath, mode);
+      } catch {
+        // catch-ok: chmod may be unsupported on some filesystems
+      }
+    }
+    renameSyncWithRetry(tempPath, filePath, renameSyncImpl ? { renameSyncImpl, baseDelayMs: 1 } : undefined);
+  } catch (error) {
+    try {
+      fs.rmSync(tempPath, { force: true });
+    } catch {
+      /* catch-ok: 原子替换失败后尽力清理临时文件 */
+    }
+    throw error;
+  }
 }
 
 export function inspectAst(input, options = {}) {
   const cwd = path.resolve(options.cwd ?? process.cwd());
+  const platform = options.platform ?? process.platform;
   const target = readTarget(cwd, input.path);
   const scope = input.scope === "workspace" ? "workspace" : "file";
-  const { service, textByFile } = createLanguageService(target.absolutePath, target.text, { cwd, scope });
+  const { service, textByFile, canonicalPathByKey, canonicalTargetPath } = createLanguageService(
+    target.absolutePath,
+    target.text,
+    { cwd, scope, platform }
+  );
   const offset = offsetAt(target.text, input.line, input.character);
-  const quickInfo = service.getQuickInfoAtPosition(target.absolutePath, offset);
-  const definitions = service.getDefinitionAtPosition(target.absolutePath, offset) ?? [];
-  const rename = service.getRenameInfo(target.absolutePath, offset, { allowRenameOfImportPath: false });
-  return { path: relative(cwd, target.absolutePath), scope, position: { line: Number(input.line ?? 0), character: Number(input.character ?? 0) }, symbol: quickInfo?.displayParts ? ts.displayPartsToString(quickInfo.displayParts) : null, kind: quickInfo?.kind ?? null, canRename: Boolean(rename.canRename), renameReason: rename.canRename ? null : rename.localizedErrorMessage, triggerSpan: rename.triggerSpan ? rangeFor(target.text, rename.triggerSpan.start, rename.triggerSpan.length) : null, definitions: definitions.map((item) => locationSummary(cwd, textByFile, item)) };
+  const quickInfo = service.getQuickInfoAtPosition(canonicalTargetPath, offset);
+  const definitions = service.getDefinitionAtPosition(canonicalTargetPath, offset) ?? [];
+  const rename = service.getRenameInfo(canonicalTargetPath, offset, { allowRenameOfImportPath: false });
+  return { path: relative(cwd, canonicalTargetPath), scope, position: { line: Number(input.line ?? 0), character: Number(input.character ?? 0) }, symbol: quickInfo?.displayParts ? ts.displayPartsToString(quickInfo.displayParts) : null, kind: quickInfo?.kind ?? null, canRename: Boolean(rename.canRename), renameReason: rename.canRename ? null : rename.localizedErrorMessage, triggerSpan: rename.triggerSpan ? rangeFor(target.text, rename.triggerSpan.start, rename.triggerSpan.length) : null, definitions: definitions.map((item) => locationSummary(cwd, textByFile, canonicalPathByKey, item, platform)) };
 }
 
 export function renameAst(input, options = {}) {
   const cwd = path.resolve(options.cwd ?? process.cwd());
+  const platform = options.platform ?? process.platform;
   const target = readTarget(cwd, input.path);
   const newName = String(input.newName ?? "").trim();
   if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(newName)) throw new Error("newName must be a valid JavaScript identifier");
   const scope = input.scope === "workspace" ? "workspace" : "file";
-  const { service, textByFile } = createLanguageService(target.absolutePath, target.text, { cwd, scope });
+  const { service, textByFile, canonicalPathByKey, canonicalTargetPath } = createLanguageService(
+    target.absolutePath,
+    target.text,
+    { cwd, scope, platform }
+  );
+  const targetKey = astPathKey(canonicalTargetPath, platform);
   const offset = offsetAt(target.text, input.line, input.character);
-  const rename = service.getRenameInfo(target.absolutePath, offset, { allowRenameOfImportPath: false });
+  const rename = service.getRenameInfo(canonicalTargetPath, offset, { allowRenameOfImportPath: false });
   if (!rename.canRename) throw new Error(rename.localizedErrorMessage || "symbol cannot be renamed");
-  const locations = service.findRenameLocations(target.absolutePath, offset, false, false, { providePrefixAndSuffixTextForRename: true }) ?? [];
-  if (scope !== "workspace" && locations.some((item) => path.resolve(item.fileName) !== target.absolutePath)) throw new Error("rename would modify files outside the selected target; pass scope=workspace to preview all affected files");
-  const files = groupedEdits(cwd, textByFile, locations, newName);
+  const locations = service.findRenameLocations(canonicalTargetPath, offset, false, false, { providePrefixAndSuffixTextForRename: true }) ?? [];
+  if (scope !== "workspace" && locations.some((item) => astPathKey(item.fileName, platform) !== targetKey)) throw new Error("rename would modify files outside the selected target; pass scope=workspace to preview all affected files");
+  const files = groupedEdits(cwd, textByFile, canonicalPathByKey, locations, newName, platform);
   const hashes = Object.fromEntries(files.map((file) => [file.path, file.expectedHash]));
+  const writeOpts = options.renameSyncImpl ? { renameSyncImpl: options.renameSyncImpl } : undefined;
   if (input.apply === true) {
     for (const file of files) {
-      const expectedHash = expectedHashFor(input, file);
+      assertWorkspacePath(cwd, file.filePath, "AST target");
+      const expectedHash = expectedHashFor(input, file, platform);
       if (!expectedHash) throw new Error(`expectedHashes[${file.path}] is required when apply=true`);
       if (expectedHash !== file.expectedHash) throw new Error(`AST target changed since preview: ${file.path}`);
     }
@@ -232,26 +316,30 @@ export function renameAst(input, options = {}) {
     try {
       for (let i = 0; i < files.length; i += 1) {
         const file = files[i];
+        assertWorkspacePath(cwd, file.filePath, "AST target");
         const originalBuf = fs.readFileSync(file.filePath);
         if (typeof options.onBeforeWriteFile === "function") {
           options.onBeforeWriteFile({ filePath: file.filePath, path: file.path, index: i });
         }
-        writeFileAtomic(file.filePath, file.updatedText);
-        committed.push({ filePath: file.filePath, originalBuf });
+        writeFileAtomic(file.filePath, file.updatedText, writeOpts);
+        committed.push({ filePath: file.filePath, path: file.path, originalBuf });
       }
     } catch (err) {
+      const rollbackErrors = [];
       for (let i = committed.length - 1; i >= 0; i -= 1) {
         try {
-          writeFileAtomic(committed[i].filePath, committed[i].originalBuf.toString("utf8"));
-        } catch {
-          // catch-ok: 回滚尽力恢复
+          writeFileAtomic(committed[i].filePath, committed[i].originalBuf, writeOpts);
+        } catch (rbErr) {
+          rollbackErrors.push(`${committed[i].path}: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
         }
       }
-      throw new Error(`AST atomic rename failed (${err instanceof Error ? err.message : String(err)}); rolled back ${committed.length} file(s)`);
+      const rbSuffix = rollbackErrors.length > 0 ? `; rollback failures: ${rollbackErrors.join("; ")}` : "";
+      throw new Error(`AST atomic rename failed (${err instanceof Error ? err.message : String(err)}); rolled back ${committed.length} file(s)${rbSuffix}`);
     }
   }
   const preview = Object.fromEntries(files.map((file) => [file.path, file.updatedText.slice(0, 4000)]));
-  const result = { path: relative(cwd, target.absolutePath), scope, symbol: rename.displayName ?? null, newName, changed: files.some((file) => file.editCount > 0), applied: input.apply === true, expectedHash: hashes[relative(cwd, target.absolutePath)] ?? hashText(target.text), expectedHashes: hashes, editCount: files.reduce((sum, file) => sum + file.editCount, 0), files: files.map(({ filePath, updatedText, ...file }) => file), edits: files.find((file) => file.filePath === target.absolutePath)?.edits ?? [], preview: preview[relative(cwd, target.absolutePath)] ?? "", previews: preview };
+  const relTarget = relative(cwd, canonicalTargetPath);
+  const result = { path: relTarget, scope, symbol: rename.displayName ?? null, newName, changed: files.some((file) => file.editCount > 0), applied: input.apply === true, expectedHash: hashes[relTarget] ?? hashText(target.text), expectedHashes: hashes, editCount: files.reduce((sum, file) => sum + file.editCount, 0), files: files.map(({ filePath, updatedText, ...file }) => file), edits: files.find((file) => astPathKey(file.filePath, platform) === targetKey)?.edits ?? [], preview: preview[relTarget] ?? "", previews: preview };
   // Optional post-apply verification: run a type check after a workspace
   // rename so cross-file breakage surfaces immediately. Opt-in via verify.
   if (input.apply === true && input.verify === "tsc") {

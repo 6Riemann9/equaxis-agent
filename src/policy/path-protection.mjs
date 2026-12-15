@@ -1,9 +1,10 @@
 import path from "node:path";
-import { resolveSafeRealPath } from "#protocol/path-safety";
+import { normalizeMsysDrivePath, resolveSafeRealPath } from "#protocol/path-safety";
 import { analyzeShellAst } from "../shell-ast.mjs";
 
 export function normalizeForPolicy(value) {
-  return String(value ?? "").replaceAll("\\", "/").toLowerCase();
+  const slashed = String(value ?? "").replaceAll("\\", "/");
+  return normalizeMsysDrivePath(slashed).toLowerCase();
 }
 
 function canonicalizeSegmentsForPolicy(value) {
@@ -244,7 +245,9 @@ function isPortableAbsolute(value) {
 }
 
 function resolvePortable(base, target) {
-  return path.resolve(isPortableAbsolute(target) ? target : path.resolve(base, target));
+  const normBase = normalizeMsysDrivePath(base);
+  const normTarget = normalizeMsysDrivePath(target);
+  return path.resolve(isPortableAbsolute(normTarget) ? normTarget : path.resolve(normBase, normTarget));
 }
 
 export function isOutsideWorkspace(targetPath, cwd) {
@@ -252,7 +255,7 @@ export function isOutsideWorkspace(targetPath, cwd) {
     return true;
   }
   try {
-    const rootAbs = path.resolve(cwd);
+    const rootAbs = path.resolve(normalizeMsysDrivePath(cwd));
     const targetAbs = resolvePortable(cwd, targetPath);
     resolveSafeRealPath(targetAbs, rootAbs);
     return false;
@@ -268,7 +271,7 @@ export function isWithinConfiguredRoot(targetPath, cwd, roots = []) {
   const targetAbs = resolvePortable(cwd, targetPath);
   return roots.some((root) => {
     try {
-      const resolvedRoot = path.resolve(root === "<workspace>" ? cwd : root);
+      const resolvedRoot = path.resolve(normalizeMsysDrivePath(root === "<workspace>" ? cwd : root));
       resolveSafeRealPath(targetAbs, resolvedRoot);
       return true;
     } catch {

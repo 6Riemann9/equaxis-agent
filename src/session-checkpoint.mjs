@@ -1,22 +1,63 @@
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { redactSecretText } from "#protocol/secrets";
 import {
   assertPathInside,
+  checkpointIdFor,
   createCheckpoint,
   confirmCheckpointMutation,
   hashFileBytes,
   hashText,
   listCheckpoints,
+  pruneCheckpoints,
   readIsolatedBackup,
+  renameSyncWithRetry,
   verifyCheckpointIdentity
 } from "#sandbox/workspace-guard";
 import { matchesProtectedPath } from "./policy/path-protection.mjs";
 import { diffBuffersSimple } from "./checkpoint-fallback.mjs";
 
+const DEFAULT_UNDO_CHECKPOINT_KEEP = 100;
 const refuse = (code, extra = {}) => ({ ok: false, code, ...extra });
 const defaults = [".git", ".env", "*.key", "*.pem", "node_modules", ".pi/runtime", ".equaxis/runtime"];
+
+function relPathKey(relPath, platform = process.platform) {
+  const norm = String(relPath ?? "").replaceAll("\\", "/");
+  return platform === "win32" ? norm.toLowerCase() : norm;
+}
+
+function findPostWriteEntry(postWriteFiles, relPath, platform = process.platform) {
+  if (!postWriteFiles || typeof postWriteFiles !== "object") return undefined;
+  if (Object.prototype.hasOwnProperty.call(postWriteFiles, relPath)) return postWriteFiles[relPath];
+  if (platform === "win32") {
+    const targetKey = relPathKey(relPath, platform);
+    for (const [k, v] of Object.entries(postWriteFiles)) {
+      if (relPathKey(k, platform) === targetKey) return v;
+    }
+  }
+  return undefined;
+}
+
+function hashBuffer(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+function uniqueUndoAuditId(sessionId) {
+  const sessTag = sessionId
+    ? createHash("sha256").update(String(sessionId)).digest("hex").slice(0, 8)
+    : "session";
+  return checkpointIdFor(`undo_${sessTag}_${Date.now()}_${randomUUID().slice(0, 8)}`);
+}
+
+function pruneCheckpointsBestEffort(projectRoot, traceDir, keepOpt) {
+  const keep = Number.isInteger(keepOpt) && keepOpt > 0 ? keepOpt : DEFAULT_UNDO_CHECKPOINT_KEEP;
+  try {
+    pruneCheckpoints({ projectRoot, traceDir, keep });
+  } catch {
+    // catch-ok: best-effort checkpoint pruning must not fail completed undo
+  }
+}
 
 export function safeMutationTarget(root, file, protectPaths = []) {
   if (!file || file.split(/[\\/]/).includes("..")) throw new Error("Unsafe path");
@@ -34,8 +75,9 @@ export function safeMutationTarget(root, file, protectPaths = []) {
 }
 
 function history(opts) {
-  const { projectRoot, path: file, sessionId, protectPaths } = opts;
+  const { projectRoot, path: file, sessionId, protectPaths, platform = process.platform } = opts;
   const filter = file && safeMutationTarget(projectRoot, file, protectPaths).relPath;
+  const filterKey = filter ? relPathKey(filter, platform) : null;
   const byFile = new Map();
   if (!sessionId) return byFile;
   for (const meta of listCheckpoints({ ...opts, limit: Infinity, isolatedOnly: true })) {
@@ -48,8 +90,9 @@ function history(opts) {
     }
     for (const entry of meta.files ?? []) {
       const { relPath } = entry;
-      if (filter && filter !== relPath) continue;
-      const post = meta.postWriteFiles?.[relPath];
+      const key = relPathKey(relPath, platform);
+      if (filterKey && filterKey !== key) continue;
+      const post = findPostWriteEntry(meta.postWriteFiles, relPath, platform);
       if (!post || (!post.afterHash && post.deleted !== true)) continue;
       if (!filter) {
         try {
@@ -58,8 +101,8 @@ function history(opts) {
           continue; // catch-ok: protected files are never included in a bulk report.
         }
       }
-      if (!byFile.has(relPath)) byFile.set(relPath, []);
-      byFile.get(relPath).push({ meta, entry, post });
+      if (!byFile.has(key)) byFile.set(key, { relPath, rows: [] });
+      byFile.get(key).rows.push({ meta, entry, post });
     }
   }
   return byFile;
@@ -81,7 +124,9 @@ function describe(root, rel, rows) {
 }
 
 export function listSessionEditedFiles(opts) {
-  return [...history({ ...opts, path: undefined })].map(([rel, rows]) => describe(opts.projectRoot, rel, rows));
+  return [...history({ ...opts, path: undefined }).values()].map(({ relPath, rows }) =>
+    describe(opts.projectRoot, relPath, rows)
+  );
 }
 
 function select(rows, id, last) {
@@ -105,7 +150,7 @@ export function diffSessionCheckpoint(opts) {
   const summaryOnly = Boolean(opts.summaryOnly);
   const limit = Math.min(65536, Math.max(1, Number(opts.maxDiffBytes ?? 65536)));
 
-  for (const [rel, rows] of history(opts)) {
+  for (const { relPath: rel, rows } of history(opts).values()) {
     const target = select(rows, opts.checkpointId, opts.scope === "last");
     if (!target) continue;
     const info = describe(opts.projectRoot, rel, rows);
@@ -114,7 +159,7 @@ export function diffSessionCheckpoint(opts) {
       info.conflict = "USER_MODIFICATION_CONFLICT";
       continue;
     }
-    const before = readIsolatedBackup(opts.projectRoot, target.meta, target.entry);
+    const before = readIsolatedBackup(opts.projectRoot, target.meta, target.entry, opts.traceDir);
     const absFile = path.resolve(opts.projectRoot, rel);
     const after = fs.existsSync(absFile) ? fs.readFileSync(absFile) : null;
     const diff = diffBuffersSimple(rel, before, after);
@@ -142,9 +187,10 @@ export function diffSessionCheckpoint(opts) {
     : refuse("NOT_MODIFIED_IN_SESSION");
 }
 
-function planSingleUndo({ projectRoot, sessionId, protectPaths, targetOpt, checkpointId, file, allHistory }) {
+function planSingleUndo({ projectRoot, traceDir, sessionId, protectPaths, targetOpt, checkpointId, file, allHistory, platform = process.platform }) {
   const { absPath, relPath } = safeMutationTarget(projectRoot, file, protectPaths);
-  const rows = allHistory.get(relPath);
+  const historyBucket = allHistory.get(relPathKey(relPath, platform));
+  const rows = historyBucket?.rows;
   const target = rows && select(rows, checkpointId, targetOpt !== "session_baseline");
   if (!target) return { ok: false, code: "NOT_MODIFIED_IN_SESSION", path: relPath };
   const latest = rows[0];
@@ -163,7 +209,7 @@ function planSingleUndo({ projectRoot, sessionId, protectPaths, targetOpt, check
   if (interrupted(rows, target) || !matches()) {
     return { ok: false, code: "USER_MODIFICATION_CONFLICT", path: relPath };
   }
-  const bytes = readIsolatedBackup(projectRoot, target.meta, target.entry);
+  const bytes = readIsolatedBackup(projectRoot, target.meta, target.entry, traceDir);
   const action = bytes ? "restore" : "delete";
   const hash = hashText(
     JSON.stringify([sessionId, target.meta.id, relPath, action, expectedAfterHash, target.entry.beforeHash ?? null])
@@ -186,13 +232,17 @@ function planSingleUndo({ projectRoot, sessionId, protectPaths, targetOpt, check
 
 function writeTempAtomic(absPath, bytes) {
   fs.mkdirSync(path.dirname(absPath), { recursive: true });
-  const mode = fs.existsSync(absPath) ? fs.statSync(absPath).mode : 0o644;
+  const mode = fs.existsSync(absPath) ? fs.statSync(absPath).mode & 0o777 : 0o644;
   const tmp = absPath + "." + randomUUID() + ".tmp";
   fs.writeFileSync(tmp, bytes, { flag: "wx", mode });
   try {
-    fs.renameSync(tmp, absPath);
+    renameSyncWithRetry(tmp, absPath);
   } finally {
-    fs.rmSync(tmp, { force: true });
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // catch-ok: best-effort cleanup of temp undo file
+    }
   }
 }
 
@@ -201,7 +251,19 @@ function writeTempAtomic(absPath, bytes) {
  * Phase 1 全量安全与冲突预检 + 统一 previewHash；Phase 2 逐文件落盘并在异常时反向回滚已改动文件。
  */
 export function undoSessionBatch(opts) {
-  const { projectRoot, traceDir, sessionId, previewHash, dryRun, protectPaths, checkpointId, target: targetOpt } = opts;
+  const {
+    projectRoot,
+    traceDir,
+    sessionId,
+    previewHash,
+    dryRun,
+    protectPaths,
+    checkpointId,
+    target: targetOpt,
+    platform = process.platform,
+    onBeforeWriteFile,
+    onBeforeRollbackFile
+  } = opts;
   const allHistory = history({ ...opts, path: undefined });
 
   let rawPaths = [];
@@ -210,8 +272,8 @@ export function undoSessionBatch(opts) {
   } else if (typeof opts.path === "string" && opts.path.trim()) {
     rawPaths = [opts.path.trim()];
   } else if (checkpointId) {
-    for (const [rel, rows] of allHistory.entries()) {
-      if (rows.some((r) => r.meta.id === checkpointId)) rawPaths.push(rel);
+    for (const { relPath, rows } of allHistory.values()) {
+      if (rows.some((r) => r.meta.id === checkpointId)) rawPaths.push(relPath);
     }
   }
   if (rawPaths.length === 0) return refuse("NOT_MODIFIED_IN_SESSION");
@@ -219,10 +281,21 @@ export function undoSessionBatch(opts) {
   const plans = [];
   const seen = new Set();
   for (const raw of rawPaths) {
-    const plan = planSingleUndo({ projectRoot, sessionId, protectPaths, targetOpt, checkpointId, file: raw, allHistory });
+    const plan = planSingleUndo({
+      projectRoot,
+      traceDir,
+      sessionId,
+      protectPaths,
+      targetOpt,
+      checkpointId,
+      file: raw,
+      allHistory,
+      platform
+    });
     if (!plan.ok) return refuse(plan.code, { path: plan.path });
-    if (seen.has(plan.relPath)) continue;
-    seen.add(plan.relPath);
+    const dedupKey = relPathKey(plan.relPath, platform);
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
     plans.push(plan);
   }
 
@@ -242,6 +315,7 @@ export function undoSessionBatch(opts) {
   const audit = createCheckpoint({
     projectRoot,
     traceDir,
+    id: uniqueUndoAuditId(sessionId),
     files: plans.map((p) => p.relPath),
     sessionId,
     reason: `agent-undo batch (${plans.length} files)`,
@@ -251,7 +325,8 @@ export function undoSessionBatch(opts) {
 
   // 写前再核对审计快照与预期 hash 一致
   for (const plan of plans) {
-    const auditEntry = audit.files.find((f) => f.relPath === plan.relPath);
+    const planKey = relPathKey(plan.relPath, platform);
+    const auditEntry = audit.files.find((f) => relPathKey(f.relPath, platform) === planKey);
     if ((auditEntry?.beforeHash ?? null) !== plan.expectedAfterHash) {
       return refuse("USER_MODIFICATION_CONFLICT", { path: plan.relPath });
     }
@@ -265,8 +340,12 @@ export function undoSessionBatch(opts) {
   const committed = [];
 
   try {
-    for (const orig of originals) {
+    for (let i = 0; i < originals.length; i += 1) {
+      const orig = originals[i];
       const { plan } = orig;
+      if (typeof onBeforeWriteFile === "function") {
+        onBeforeWriteFile({ absPath: plan.absPath, relPath: plan.relPath, index: i, action: plan.action });
+      }
       if (!plan.matches()) {
         throw Object.assign(new Error(`USER_MODIFICATION_CONFLICT: ${plan.relPath}`), { code: "USER_MODIFICATION_CONFLICT", path: plan.relPath });
       }
@@ -278,14 +357,31 @@ export function undoSessionBatch(opts) {
       committed.push(orig);
     }
   } catch (err) {
+    const rollbackErrors = [];
     for (let i = committed.length - 1; i >= 0; i -= 1) {
       const orig = committed[i];
       try {
+        if (typeof onBeforeRollbackFile === "function") {
+          onBeforeRollbackFile({ absPath: orig.plan.absPath, relPath: orig.plan.relPath, index: i });
+        }
         if (orig.existed && orig.buf) writeTempAtomic(orig.plan.absPath, orig.buf);
         else if (!orig.existed && fs.existsSync(orig.plan.absPath)) fs.unlinkSync(orig.plan.absPath);
-      } catch {
-        // catch-ok: 回滚尽力恢复
+      } catch (rbErr) {
+        rollbackErrors.push({
+          path: orig.plan.relPath,
+          error: rbErr instanceof Error ? rbErr.message : String(rbErr)
+        });
       }
+    }
+    if (rollbackErrors.length > 0) {
+      const detail = rollbackErrors.map((item) => `${item.path}: ${item.error}`).join("; ");
+      const primaryMsg = err instanceof Error ? err.message : String(err);
+      throw Object.assign(
+        new Error(
+          `Undo batch rollback incomplete after "${primaryMsg}"; failed to restore ${rollbackErrors.length} file(s): ${detail}`
+        ),
+        { code: "UNDO_ROLLBACK_FAILED", rollbackErrors, cause: err }
+      );
     }
     if (err?.code === "USER_MODIFICATION_CONFLICT") {
       return refuse("USER_MODIFICATION_CONFLICT", { path: err.path });
@@ -293,7 +389,25 @@ export function undoSessionBatch(opts) {
     throw err;
   }
 
-  confirmCheckpointMutation({ projectRoot, traceDir, meta: audit, allowDeleted: true });
+  const expectedFiles = Object.create(null);
+  for (const plan of plans) {
+    if (plan.bytes) {
+      expectedFiles[plan.relPath] = {
+        expectedHash: plan.target.entry.beforeHash ?? hashBuffer(plan.bytes),
+        expectedSize: plan.bytes.length
+      };
+    }
+  }
+  const singleRestored = plans.length === 1 && plans[0].bytes ? expectedFiles[plans[0].relPath] : null;
+  confirmCheckpointMutation({
+    projectRoot,
+    traceDir,
+    meta: audit,
+    allowDeleted: true,
+    expectedFiles,
+    ...(singleRestored ?? {})
+  });
+  pruneCheckpointsBestEffort(projectRoot, traceDir, opts.keepCheckpoints);
   return { ok: true, batch: true, files: summaryFiles, previewHash: batchPreviewHash, auditId: audit.id };
 }
 
@@ -301,16 +415,18 @@ export function undoSessionFile(opts) {
   if ((Array.isArray(opts.paths) && opts.paths.length > 0) || (!opts.path && opts.checkpointId)) {
     return undoSessionBatch(opts);
   }
-  const { projectRoot, traceDir, sessionId, previewHash, dryRun } = opts;
+  const { projectRoot, traceDir, sessionId, previewHash, dryRun, platform = process.platform } = opts;
   const allHistory = history(opts);
   const plan = planSingleUndo({
     projectRoot,
+    traceDir,
     sessionId,
     protectPaths: opts.protectPaths,
     targetOpt: opts.target,
     checkpointId: opts.checkpointId,
     file: opts.path,
-    allHistory
+    allHistory,
+    platform
   });
   if (!plan.ok) return refuse(plan.code);
 
@@ -327,6 +443,7 @@ export function undoSessionFile(opts) {
   const audit = createCheckpoint({
     projectRoot,
     traceDir,
+    id: uniqueUndoAuditId(sessionId),
     files: [plan.relPath],
     sessionId,
     reason: "agent-undo " + plan.relPath,
@@ -338,12 +455,19 @@ export function undoSessionFile(opts) {
   if (plan.bytes) {
     if (!plan.matches()) return refuse("USER_MODIFICATION_CONFLICT");
     writeTempAtomic(plan.absPath, plan.bytes);
-    confirmCheckpointMutation({ projectRoot, traceDir, meta: audit, expectedHash: plan.target.entry.beforeHash });
+    confirmCheckpointMutation({
+      projectRoot,
+      traceDir,
+      meta: audit,
+      expectedHash: plan.target.entry.beforeHash ?? hashBuffer(plan.bytes),
+      expectedSize: plan.bytes.length
+    });
   } else {
     if (!plan.matches()) return refuse("USER_MODIFICATION_CONFLICT");
     fs.unlinkSync(plan.absPath);
     // 记录已确认删除态，避免后续 checkpoint_diff / 再次检查会话历史时误报状态异常
     confirmCheckpointMutation({ projectRoot, traceDir, meta: audit, allowDeleted: true });
   }
+  pruneCheckpointsBestEffort(projectRoot, traceDir, opts.keepCheckpoints);
   return { ...result, auditId: audit.id };
 }

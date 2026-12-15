@@ -1,7 +1,15 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { assertPathInside, hashText } from "#sandbox/workspace-guard";
+import { assertPathInside, renameSyncWithRetry } from "#sandbox/workspace-guard";
+
+function hashBuffer(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function pathDedupKey(absPath, platform = process.platform) {
+  return platform === "win32" ? String(absPath).toLowerCase() : String(absPath);
+}
 
 /** 多处原子编辑统一结构化异常，携带失败定位元数据。 */
 export class MultiEditError extends Error {
@@ -125,7 +133,7 @@ function locateUniqueEditSpan(sourceText, rawOldText, opts) {
 }
 
 /** 规范化单文件或多文件输入，并按工作区安全路径聚合同一文件的全部替换操作。 */
-function normalizeFileGroups(input, cwd) {
+function normalizeFileGroups(input, cwd, platform = process.platform) {
   const rawEntries = Array.isArray(input?.files) && input.files.length > 0
     ? input.files
     : (typeof input?.path === "string" && Array.isArray(input?.edits)
@@ -152,10 +160,11 @@ function normalizeFileGroups(input, cwd) {
       });
     }
 
-    let group = byAbsPath.get(resolved.absPath);
+    const dedupKey = pathDedupKey(resolved.absPath, platform);
+    let group = byAbsPath.get(dedupKey);
     if (!group) {
       group = { absPath: resolved.absPath, relPath: resolved.relPath, expectedSha256: entry.expectedSha256 ?? null, edits: [] };
-      byAbsPath.set(resolved.absPath, group);
+      byAbsPath.set(dedupKey, group);
     } else if (entry.expectedSha256) {
       if (group.expectedSha256 && group.expectedSha256 !== entry.expectedSha256) {
         fail("INVALID_INPUT", `[${resolved.relPath}] Conflicting expectedSha256 for same file`, { path: resolved.relPath, fileIndex });
@@ -181,11 +190,24 @@ function normalizeFileGroups(input, cwd) {
   return [...byAbsPath.values()];
 }
 
-function writeBufferAtomically(absPath, buf) {
+function writeBufferAtomically(absPath, buf, { renameSyncImpl } = {}) {
   const tempPath = path.join(path.dirname(absPath), `.multi-edit.${process.pid}.${crypto.randomUUID()}.tmp`);
+  let mode;
   try {
-    fs.writeFileSync(tempPath, buf);
-    fs.renameSync(tempPath, absPath);
+    mode = fs.statSync(absPath).mode & 0o777;
+  } catch {
+    // catch-ok: target may not exist yet or stat may fail; fall back to default mode
+  }
+  try {
+    fs.writeFileSync(tempPath, buf, mode !== undefined ? { mode } : undefined);
+    if (mode !== undefined) {
+      try {
+        fs.chmodSync(tempPath, mode);
+      } catch {
+        // catch-ok: chmod may be unsupported on some filesystems; writeFileSync mode already applied
+      }
+    }
+    renameSyncWithRetry(tempPath, absPath, renameSyncImpl ? { renameSyncImpl, baseDelayMs: 1 } : undefined);
   } catch (err) {
     try {
       if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
@@ -232,10 +254,12 @@ export function applyMultiEdit({
   staleGuard = null,
   allowedRoots = [],
   dryRun = false,
-  onBeforeWriteFile = null
+  onBeforeWriteFile = null,
+  platform = process.platform,
+  renameSyncImpl = null
 } = {}) {
   const resolvedCwd = path.resolve(cwd);
-  const groups = normalizeFileGroups({ files, path: singlePath, edits: singleEdits }, resolvedCwd);
+  const groups = normalizeFileGroups({ files, path: singlePath, edits: singleEdits }, resolvedCwd, platform);
   const plans = [];
   const validationErrors = [];
 
@@ -254,7 +278,7 @@ export function applyMultiEdit({
 
     const originalBuf = fs.readFileSync(group.absPath);
     const rawUtf8 = originalBuf.toString("utf8");
-    const sha256Before = hashText(rawUtf8);
+    const sha256Before = hashBuffer(originalBuf);
     if (group.expectedSha256 && sha256Before !== group.expectedSha256) {
       validationErrors.push(
         new MultiEditError("STALE_EDIT", `[${group.relPath}] File SHA-256 mismatch (expected ${group.expectedSha256}, actual ${sha256Before})`, {
@@ -315,7 +339,7 @@ export function applyMultiEdit({
       originalBuf,
       nextBuf,
       sha256Before,
-      sha256After: hashText(nextUtf8),
+      sha256After: hashBuffer(nextBuf),
       changed: !originalBuf.equals(nextBuf)
     });
   }
@@ -340,20 +364,21 @@ export function applyMultiEdit({
 
   if (dryRun) return buildResultPayload(plans, true);
 
+  const writeOpts = renameSyncImpl ? { renameSyncImpl } : undefined;
   const committed = [];
   try {
     for (let i = 0; i < plans.length; i += 1) {
       const plan = plans[i];
       if (typeof onBeforeWriteFile === "function") onBeforeWriteFile({ absPath: plan.absPath, relPath: plan.relPath, index: i });
       if (!plan.changed) continue;
-      writeBufferAtomically(plan.absPath, plan.nextBuf);
+      writeBufferAtomically(plan.absPath, plan.nextBuf, writeOpts);
       committed.push(plan);
     }
   } catch (err) {
     const rollbackErrors = [];
     for (let i = committed.length - 1; i >= 0; i -= 1) {
       try {
-        writeBufferAtomically(committed[i].absPath, committed[i].originalBuf);
+        writeBufferAtomically(committed[i].absPath, committed[i].originalBuf, writeOpts);
       } catch (rbErr) {
         rollbackErrors.push({ path: committed[i].relPath, error: rbErr instanceof Error ? rbErr.message : String(rbErr) });
       }

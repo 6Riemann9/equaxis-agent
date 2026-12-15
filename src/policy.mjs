@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PLAN_READ_ONLY_TOOLS, RISK } from "#protocol/permission";
+import { normalizeMsysDrivePath } from "#protocol/path-safety";
 import { analyzeShellAst } from "./shell-ast.mjs";
 import { classifyBash, classifyBashLegacy } from "./policy/bash-rules.mjs";
 import { parseConnectorToolTarget, resolveConnectorToolPolicy } from "./policy/connector.mjs";
@@ -64,14 +65,18 @@ function collectKnownHomeDirs() {
   const homes = [];
   for (const raw of rawHomes) {
     if (typeof raw !== "string" || !raw.trim()) continue;
-    const norm = raw.trim().replace(/^\\\\\?\\/, "").replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+    const norm = normalizeMsysDrivePath(raw.trim().replace(/^\\\\\?\\/, "").replaceAll("\\", "/"))
+      .replace(/\/+$/, "")
+      .toLowerCase();
     if (norm && !homes.includes(norm)) homes.push(norm);
   }
   const rawAgentDir =
     (typeof process.env.EQUAXIS_AGENT_DIR === "string" && process.env.EQUAXIS_AGENT_DIR.trim()) ||
     (typeof process.env.PI_CODING_AGENT_DIR === "string" ? process.env.PI_CODING_AGENT_DIR.trim() : "");
   const agentDir = rawAgentDir
-    ? rawAgentDir.replace(/^\\\\\?\\/, "").replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase()
+    ? normalizeMsysDrivePath(rawAgentDir.replace(/^\\\\\?\\/, "").replaceAll("\\", "/"))
+        .replace(/\/+$/, "")
+        .toLowerCase()
     : "";
   homes.sort((a, b) => b.length - a.length);
   return { homes, agentDir };
@@ -112,13 +117,23 @@ function normalizeSymbolicHome(rawSlash, homes, agentDir) {
   s = s
     .replace(/^(?:\$\{env:(?:equaxis_agent_dir|pi_coding_agent_dir)\}|\$env:(?:equaxis_agent_dir|pi_coding_agent_dir)|\$\{(?:equaxis_agent_dir|pi_coding_agent_dir)\}|\$(?:equaxis_agent_dir|pi_coding_agent_dir)|%(?:equaxis_agent_dir|pi_coding_agent_dir)%)(?=$|\/)/i, "<home>/.equaxis/agent")
     .replace(/^(?:~|\$\{env:(?:userprofile|home)\}|\$env:(?:userprofile|home)|\$\{(?:userprofile|home|homepath)\}|\$(?:userprofile|home|homepath)|%(?:userprofile|home|homepath)%|%homedrive%%homepath%|\$env:homedrive\$env:homepath)(?=$|\/)/i, "<home>");
-  const lower = s.toLowerCase();
-  if (agentDir && (lower === agentDir || lower.startsWith(`${agentDir}/`))) {
-    return `<home>/.equaxis/agent${lower.slice(agentDir.length)}`;
+  const hasWinDriveHome =
+    process.platform === "win32" ||
+    homes.some((h) => /^[a-z]:\//.test(h)) ||
+    /^[a-z]:\//.test(agentDir);
+  if (hasWinDriveHome) {
+    s = normalizeMsysDrivePath(s, "win32");
   }
-  for (const h of homes) {
-    if (lower === h || lower.startsWith(`${h}/`)) {
-      return `<home>${lower.slice(h.length)}`;
+  const lower = s.toLowerCase();
+  const candidates = lower.includes("..") ? [canonicalizeSlashPath(lower), lower] : [lower];
+  for (const cand of candidates) {
+    if (agentDir && (cand === agentDir || cand.startsWith(`${agentDir}/`))) {
+      return `<home>/.equaxis/agent${cand.slice(agentDir.length)}`;
+    }
+    for (const h of homes) {
+      if (cand === h || cand.startsWith(`${h}/`)) {
+        return `<home>${cand.slice(h.length)}`;
+      }
     }
   }
   return lower;
@@ -217,7 +232,7 @@ export function inspectHostCredentialPath(targetPath, cwd, envMap = null) {
         const hasSymbolicPrefix = symNorm.startsWith("<home>") || /[$%]/.test(variant);
         if (cwd && !hasSymbolicPrefix && !variant.includes("*") && !variant.includes("?")) {
           try {
-            const abs = path.resolve(cwd, variant);
+            const abs = path.resolve(normalizeMsysDrivePath(cwd), normalizeMsysDrivePath(variant));
             const absHit = matchNormalizedCredentialCandidate(normalizeSymbolicHome(abs, homes, agentDir));
             if (absHit) return { pattern: absHit, target: candidate };
             try {
@@ -359,7 +374,7 @@ function extractShellCommandPathCandidates(cmd) {
 }
 
 const INLINE_CREDENTIAL_TEXT_RE =
-  /(?:^|[\s"'`(/\\])(?:~|[.$%]?(?:env:)?(?:userprofile|home|equaxis_agent_dir|pi_coding_agent_dir)|[a-z]:)?[/\\]*(?:\.(?:equaxis|pi)[/\\]+agent(?:[/\\]+(?:auth\.json|oauth|credentials|models\.json|\*\*?)|$)|\.(?:equaxis|pi)[/\\]+auth\.json|\.ssh(?:[/\\]|$)|\.aws(?:[/\\]|$)|\.gnupg(?:[/\\]|$)|\.kube(?:[/\\]|$)|\.docker[/\\]+config\.json|\.git-credentials|\.netrc|\.npmrc|\.pypirc|\.equaxis[/\\]+hub)/i;
+  /(?:^|[\s"'`(/\\])(?:~|[.$%]?(?:env:)?(?:userprofile|home|equaxis_agent_dir|pi_coding_agent_dir)|[a-z]:|\/[a-z])?[/\\]*(?:\.(?:equaxis|pi)[/\\]+agent(?:[/\\]+(?:auth\.json|oauth|credentials|models\.json|\*\*?)|$)|\.(?:equaxis|pi)[/\\]+auth\.json|\.ssh(?:[/\\]|$)|\.aws(?:[/\\]|$)|\.gnupg(?:[/\\]|$)|\.kube(?:[/\\]|$)|\.docker[/\\]+config\.json|\.config[/\\]+(?:gh|gcloud)(?:[/\\]|$)|\.azure(?:[/\\]|$)|\.git-credentials|\.netrc|\.npmrc|\.pypirc|\.vault-token|\.equaxis[/\\]+hub)/i;
 
 function inspectHostCredentialShellCall(command, { dialect = "auto", analysis, cwd } = {}) {
   const ast = analysis ?? analyzeShellAst(command, { dialect });
@@ -592,9 +607,47 @@ const READ_ONLY_BROWSER_ACTIONS = new Set([
 
 const SWARM_READ_ACTIONS = new Set(["status", "models", "diff"]);
 
+const SHELL_RISK_RANK = Object.freeze({
+  [RISK.LOW]: 0,
+  [RISK.MEDIUM]: 1,
+  [RISK.HIGH]: 2,
+  [RISK.BLOCKED]: 3
+});
+
+function shouldEvaluatePowerShellForBash(config) {
+  const platform = config?.platform ?? process.platform;
+  if (platform !== "win32") return false;
+  if (config?.sandbox?.enabled === false) return false;
+  const tier = config?.sandbox?.defaultTier ?? config?.sandboxTier;
+  if (typeof tier === "string" && tier.trim() && tier.trim() !== "os-sandbox") return false;
+  const rawExecEnv = String(process.env.EQUAXIS_DESKTOP_EXECUTION_ENV ?? "").trim().toLowerCase();
+  if (rawExecEnv === "ssh" || rawExecEnv === "cloud") return false;
+  const rawPermMode = String(process.env.EQUAXIS_DESKTOP_PERMISSION_MODE ?? "").trim().toLowerCase();
+  if (rawPermMode === "zen" && !tier) return false;
+  return true;
+}
+
+function pickStricterShellVerdict(primary, secondary) {
+  if (!secondary) return primary;
+  const pRank = SHELL_RISK_RANK[primary?.risk] ?? 0;
+  const sRank = SHELL_RISK_RANK[secondary?.risk] ?? 0;
+  if (sRank > pRank) return secondary;
+  if (sRank === pRank && !primary?.approval && secondary?.approval) return secondary;
+  return primary;
+}
+
+function classifyBashWithPlatformSemantics(input, config, cwd) {
+  const primary = classifyRegisteredShellCall("auto", input, config, cwd);
+  if (primary.risk === RISK.BLOCKED || !shouldEvaluatePowerShellForBash(config)) {
+    return primary;
+  }
+  const psVerdict = classifyRegisteredShellCall("powershell", input, config, cwd);
+  return pickStricterShellVerdict(primary, psVerdict);
+}
+
 /** 工具名 → 策略分类器注册表（统一覆盖 Shell 方言、内建工具及与 PLAN_READ_ONLY_TOOLS 对齐的只读扩展工具）。 */
 export const TOOL_CLASSIFIER_REGISTRY = new Map([
-  ["bash", (input, config, cwd) => classifyRegisteredShellCall("auto", input, config, cwd)],
+  ["bash", (input, config, cwd) => classifyBashWithPlatformSemantics(input, config, cwd)],
   ["powershell", (input, config, cwd) => classifyRegisteredShellCall("powershell", input, config, cwd)],
   ["pwsh", (input, config, cwd) => classifyRegisteredShellCall("powershell", input, config, cwd)],
   ["read", (input, _config, cwd) => classifyReadInspectionTool("fs.read", input, cwd)],

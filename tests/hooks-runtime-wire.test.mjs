@@ -12,6 +12,7 @@ import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import {
   boundValueForHook,
+  createHarnessHooksRunner,
   createRuntimeHooksBridge,
   sanitizeHookToolInput,
   summarizePromptText,
@@ -1165,4 +1166,82 @@ test("BUG-017: hooks-bridge 无匹配启用事件的生命周期走快速路径�
   assert.equal(trustCalls, 2);
   assert.equal(bridge.getStats().runs, 1);
   assert.equal(spawnCalls, 1);
+});
+
+test("malformed hooks.json fails closed on PreToolUse (with opt-out) and forwards AbortSignal through hooks-bridge", async (t) => {
+  const { homeDir, workspace } = setupIsolatedWorkspace(t, "equaxis-hooks-failclosed-");
+  trustWorkspace(workspace, { homeDir });
+
+  const projectCfg = projectHooksConfigPath(workspace);
+  fs.mkdirSync(path.dirname(projectCfg), { recursive: true });
+  fs.writeFileSync(projectCfg, "{ malformed json", "utf8");
+
+  // 1) 默认 fail-closed：损坏的受信任 hooks.json 阻断 PreToolUse，同时保持 UserPromptSubmit 不阻断
+  const bridge = createRuntimeHooksBridge({ cwd: workspace, homeDir });
+  const preBlocked = await bridge.runEvent("PreToolUse", { toolName: "bash" });
+  assert.equal(preBlocked.blocked, true);
+  assert.equal(preBlocked.configError, true);
+  assert.match(preBlocked.reason ?? "", /invalid/i);
+  assert.ok(typeof preBlocked.error === "string" && preBlocked.error.length > 0);
+
+  const promptOutcome = await bridge.runEvent("UserPromptSubmit", { promptSummary: "hello" });
+  assert.equal(promptOutcome.blocked, false);
+  assert.equal(promptOutcome.error, preBlocked.error);
+
+  // 显式 failClosedOnConfigError: false 时允许降级放行但保留 error
+  const lenientOutcome = await bridge.runEvent("PreToolUse", { toolName: "bash" }, { failClosedOnConfigError: false });
+  assert.equal(lenientOutcome.blocked, false);
+  assert.equal(lenientOutcome.error, preBlocked.error);
+
+  // 2) createHarnessHooksRunner.onPreToolUse 阻断调用、写入 hooks_config_error trace 并推送 UI error 通知
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = homeDir;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+  });
+
+  const traces = [];
+  const runner = createHarnessHooksRunner({
+    getDefaultCwd: () => workspace,
+    trace: (_ctx, ev, data) => traces.push({ ev, data }),
+    blockToolCall: (_ctx, _ev, _cls, _risk, reason, extra) => ({ block: true, reason, extra })
+  });
+  const ctx = createHarnessCtx(workspace, { sessionId: "cfg-err-sess" });
+  const blockedCall = await runner.onPreToolUse(ctx, { toolCallId: "tc-cfg-err", toolName: "bash" }, { command: "echo hi" });
+  assert.equal(blockedCall?.block, true);
+  assert.match(blockedCall.reason, /invalid/i);
+  assert.ok(traces.some((tr) => tr.ev === "hooks_config_error" && tr.data?.blocked === true));
+  assert.ok(ctx.notifications.some((n) => n.level === "error" && /Hooks config error/.test(n.message)));
+
+  // 3) 修复配置后透传 AbortSignal 至底层 HooksEngine
+  writeConfigWithDistinctMtime(
+    projectCfg,
+    {
+      version: 1,
+      hooks: [
+        {
+          id: "bridge-abort-rule",
+          name: "Bridge Abort Rule",
+          event: "PreToolUse",
+          enabled: true,
+          matcher: "bash",
+          command: process.execPath,
+          args: ["-e", "setTimeout(() => {}, 20000)"],
+          timeoutMs: 20_000,
+          onFailure: "block"
+        }
+      ]
+    },
+    fs.statSync(projectCfg).mtimeMs
+  );
+  const ac = new AbortController();
+  ac.abort("cancel tool");
+  const abortedCall = await runner.onPreToolUse(
+    { ...ctx, signal: ac.signal },
+    { toolCallId: "tc-bridge-abort", toolName: "bash" },
+    { command: "echo hi" }
+  );
+  assert.equal(abortedCall?.block, true);
+  assert.match(abortedCall.reason, /aborted/i);
 });

@@ -12,6 +12,75 @@ function normalizeSlashes(p) {
   return String(p ?? "").replaceAll("\\", "/");
 }
 
+const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
+const SYNC_WAIT_BUF = typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function pauseSyncMs(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  if (SYNC_WAIT_BUF) {
+    try {
+      Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
+      return;
+    } catch {
+      // catch-ok: Atomics.wait may be disallowed on restricted threads
+    }
+  }
+  const deadline = Date.now() + Math.min(ms, 200);
+  while (Date.now() < deadline) {
+    // brief bounded spin fallback when Atomics.wait is unavailable
+  }
+}
+
+/**
+ * 跨平台原子重命名（封装 Windows EPERM/EBUSY/EACCES/EEXIST 短暂重试，抵御杀软与索引器瞬间占用）。
+ */
+export function renameSyncWithRetry(
+  fromPath,
+  toPath,
+  { maxAttempts = 6, baseDelayMs = 10, renameSyncImpl = fs.renameSync } = {}
+) {
+  const attempts = Math.max(1, Math.floor(Number(maxAttempts) || 6));
+  const delayUnit = Number.isFinite(Number(baseDelayMs)) ? Math.max(0, Number(baseDelayMs)) : 10;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      renameSyncImpl(fromPath, toPath);
+      return;
+    } catch (error) {
+      if (!WINDOWS_RENAME_RETRY_CODES.has(error?.code) || attempt === attempts) {
+        throw error;
+      }
+      if (delayUnit > 0) pauseSyncMs(delayUnit * attempt);
+    }
+  }
+}
+
+function relPathCompareKey(relPath, platform = process.platform) {
+  const norm = normalizeSlashes(relPath);
+  return platform === "win32" ? norm.toLowerCase() : norm;
+}
+
+function lookupByRelPath(record, relPath, platform = process.platform) {
+  if (!record || typeof record !== "object") return undefined;
+  if (record instanceof Map) {
+    if (record.has(relPath)) return record.get(relPath);
+    if (platform === "win32") {
+      const targetKey = relPathCompareKey(relPath, platform);
+      for (const [k, v] of record.entries()) {
+        if (relPathCompareKey(k, platform) === targetKey) return v;
+      }
+    }
+    return undefined;
+  }
+  if (Object.prototype.hasOwnProperty.call(record, relPath)) return record[relPath];
+  if (platform === "win32") {
+    const targetKey = relPathCompareKey(relPath, platform);
+    for (const [k, v] of Object.entries(record)) {
+      if (relPathCompareKey(k, platform) === targetKey) return v;
+    }
+  }
+  return undefined;
+}
+
 /**
  * 强校验目标路径必须严格位于 rootDir 之内（复用 #protocol/path-safety：
  * 阻断空字节、NTFS ADS 流、无斜杠盘符、尾部点/空格、保留设备名、悬空 symlink 逃逸与 realpath 异常 fail-open）。
@@ -145,7 +214,7 @@ export function createCheckpoint({
   const resolvedRoot = path.resolve(projectRoot);
   const baseDir = defaultCheckpointBase(resolvedRoot, traceDir);
   const rawId = id !== undefined && id !== null ? String(id).trim() : "";
-  const chkId = assertSafeCheckpointId(rawId || checkpointIdFor(Date.now()));
+  const chkId = assertSafeCheckpointId(rawId || checkpointIdFor(`${Date.now()}_${randomUUID().slice(0, 8)}`));
   const chkDir = resolveSafeCheckpointDir(baseDir, chkId);
   fs.mkdirSync(chkDir, { recursive: true });
 
@@ -180,7 +249,18 @@ export function createCheckpoint({
     summary: String(summary ?? ""),
     files: entries
   };
-  fs.writeFileSync(path.join(chkDir, "meta.json"), JSON.stringify(meta, null, 2) + "\n", "utf8");
+  const metaPath = path.join(chkDir, "meta.json");
+  const metaTemp = path.join(chkDir, `.meta.${randomUUID()}.tmp`);
+  fs.writeFileSync(metaTemp, JSON.stringify(meta, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
+  try {
+    renameSyncWithRetry(metaTemp, metaPath);
+  } finally {
+    try {
+      fs.rmSync(metaTemp, { force: true });
+    } catch {
+      // catch-ok: best-effort cleanup of temp checkpoint meta file
+    }
+  }
   return meta;
 }
 
@@ -189,7 +269,9 @@ export function listCheckpoints({ projectRoot, traceDir = ".equaxis/runtime", li
   if (!fs.existsSync(resolvedRoot)) return [];
   const items = [];
   const seenIds = new Set();
-  const bases = isolatedOnly ? [defaultCheckpointBase(resolvedRoot)] : listCheckpointCandidateBases(resolvedRoot, traceDir);
+  const bases = isolatedOnly
+    ? [defaultCheckpointBase(resolvedRoot, traceDir)]
+    : listCheckpointCandidateBases(resolvedRoot, traceDir);
   for (const baseDir of bases) {
     if (!fs.existsSync(baseDir)) continue;
     for (const name of fs.readdirSync(baseDir)) {
@@ -222,7 +304,7 @@ export function listCheckpoints({ projectRoot, traceDir = ".equaxis/runtime", li
 
 // 只有工作区之外、属于本项目的用户隔离目录可出具删除凭据。旧工作区快照仍可用于恢复备份。
 function isIsolatedCheckpoint(root, chkDir, base = defaultCheckpointBase(root)) {
-  if (path.dirname(chkDir) !== base) return false;
+  if (snapshotPathKey(path.dirname(chkDir)) !== snapshotPathKey(base)) return false;
   const realDir = fs.realpathSync.native(chkDir);
   const rel = path.relative(fs.realpathSync.native(root), realDir);
   if (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep)) return false;
@@ -261,8 +343,9 @@ function writeProof(meta) {
 /** 仅在一次成功的 write 返回后调用，确认磁盘内容与工具实际请求相同。 */
 export function confirmCheckpointWrite({ projectRoot, traceDir, meta, expectedSize, expectedHash }) {
   const root = path.resolve(projectRoot);
-  const chkDir = resolveSafeCheckpointDir(defaultCheckpointBase(root, traceDir), meta.id);
-  if (!isIsolatedCheckpoint(root, chkDir) || meta.files.length !== 1 || meta.files[0].existed !== false) return;
+  const base = defaultCheckpointBase(root, traceDir);
+  const chkDir = resolveSafeCheckpointDir(base, meta.id);
+  if (!isIsolatedCheckpoint(root, chkDir, base) || meta.files.length !== 1 || meta.files[0].existed !== false) return;
   const { relPath } = meta.files[0];
   if (typeof expectedHash !== "string") return;
   const fingerprint = createdFileFingerprint(root, { relPath, size: expectedSize, source: writeSource(meta) }, expectedHash);
@@ -273,17 +356,30 @@ export function confirmCheckpointWrite({ projectRoot, traceDir, meta, expectedSi
   const temp = path.join(chkDir, randomUUID() + ".tmp");
   fs.writeFileSync(temp, JSON.stringify(next, null, 2) + "\n", { flag: "wx" });
   try {
-    fs.renameSync(temp, metaPath);
+    renameSyncWithRetry(temp, metaPath);
   } finally {
-    fs.rmSync(temp, { force: true });
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch {
+      // catch-ok: best-effort cleanup of temp write-proof meta file
+    }
   }
 }
 
 /** 整轮快照仅补入后续工具成功创建的文件，不扫描、推断或删除其他未跟踪文件。 */
-export function confirmCheckpointMutation({ projectRoot, traceDir, meta, expectedSize, expectedHash, allowDeleted = false }) {
+export function confirmCheckpointMutation({
+  projectRoot,
+  traceDir,
+  meta,
+  expectedSize,
+  expectedHash,
+  expectedFiles = null,
+  allowDeleted = false
+}) {
   const root = path.resolve(projectRoot);
-  const dir = resolveSafeCheckpointDir(defaultCheckpointBase(root, traceDir), meta.id);
-  if (!isIsolatedCheckpoint(root, dir)) return;
+  const base = defaultCheckpointBase(root, traceDir);
+  const dir = resolveSafeCheckpointDir(base, meta.id);
+  if (!isIsolatedCheckpoint(root, dir, base)) return;
   const file = path.join(dir, "meta.json");
   if (JSON.stringify(JSON.parse(fs.readFileSync(file, "utf8"))) !== JSON.stringify(meta)) return;
   const postWriteFiles = Object.create(null);
@@ -300,55 +396,74 @@ export function confirmCheckpointMutation({ projectRoot, traceDir, meta, expecte
     }
     if (!stat.isFile() || stat.nlink !== 1) continue;
     const afterHash = hashFileBytes(absPath);
-    if (expectedHash && expectedHash !== afterHash) continue;
-    if (!existed && (!expectedHash || stat.size !== expectedSize || meta.files.length !== 1)) continue;
+    const fileExpect = lookupByRelPath(expectedFiles, relPath);
+    const effExpectedHash = typeof fileExpect?.expectedHash === "string" ? fileExpect.expectedHash : expectedHash;
+    const effExpectedSize = Number.isInteger(fileExpect?.expectedSize) ? fileExpect.expectedSize : expectedSize;
+    if (effExpectedHash && effExpectedHash !== afterHash) continue;
+    if (!existed) {
+      const hasPerFileProof = Boolean(fileExpect && typeof effExpectedHash === "string" && Number.isInteger(effExpectedSize));
+      const hasSingleFileProof = meta.files.length === 1 && typeof effExpectedHash === "string" && Number.isInteger(effExpectedSize);
+      if ((!hasPerFileProof && !hasSingleFileProof) || stat.size !== effExpectedSize) continue;
+    }
     if (afterHash === entry.beforeHash) continue;
     const proof = { relPath, size: stat.size, source: writeSource(meta) };
     const fingerprint = createdFileFingerprint(root, proof, afterHash);
     if (!fingerprint) continue;
     postWriteFiles[relPath] = { afterHash, afterSize: stat.size, recordedAt: new Date().toISOString(), fingerprint };
-    if (!existed) next.createdWrite = { relPath, size: stat.size, fingerprint };
+    if (!existed && meta.files.length === 1) next.createdWrite = { relPath, size: stat.size, fingerprint };
   }
   if (!Object.keys(postWriteFiles).length) return;
   const temp = path.join(dir, randomUUID() + ".tmp");
   fs.writeFileSync(temp, JSON.stringify(next, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-  try { fs.renameSync(temp, file); } finally { fs.rmSync(temp, { force: true }); }
+  try {
+    renameSyncWithRetry(temp, file);
+  } finally {
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch {
+      // catch-ok: best-effort cleanup of temp mutation meta file
+    }
+  }
   return next;
 }
 
 export function verifyCheckpointIdentity(projectRoot, meta, relPath) {
-  const post = meta.postWriteFiles?.[relPath];
+  const post = lookupByRelPath(meta.postWriteFiles, relPath);
   return Boolean(post?.fingerprint && createdFileFingerprint(projectRoot,
     { relPath, size: post.afterSize, source: writeSource(meta) }, post.afterHash) === post.fingerprint);
 }
 
-export function readIsolatedBackup(projectRoot, meta, entry) {
+export function readIsolatedBackup(projectRoot, meta, entry, traceDir) {
   if (!entry.existed) return null;
-  const dir = resolveSafeCheckpointDir(defaultCheckpointBase(projectRoot), meta.id);
-  if (!isIsolatedCheckpoint(projectRoot, dir)) throw new Error("Checkpoint outside isolated history");
+  const resolvedRoot = path.resolve(projectRoot);
+  const base = defaultCheckpointBase(resolvedRoot, traceDir);
+  const dir = resolveSafeCheckpointDir(base, meta.id);
+  if (!isIsolatedCheckpoint(resolvedRoot, dir, base)) throw new Error("Checkpoint outside isolated history");
   const { absPath } = assertPathInside(entry.backupRel, dir);
   const stat = fs.lstatSync(absPath);
   if (!stat.isFile() || stat.nlink !== 1 || hashFileBytes(absPath) !== entry.beforeHash) throw new Error("Invalid checkpoint backup");
   return fs.readFileSync(absPath);
 }
 
-export function checkpointEntries({ projectRoot, chkDir, meta }) {
+export function checkpointEntries({ projectRoot, chkDir, meta, traceDir }) {
+  const resolvedRoot = path.resolve(projectRoot);
+  const base = defaultCheckpointBase(resolvedRoot, traceDir);
   const files = meta.files ?? [];
   const entries = files.map(({ relPath, existed, backupRel }) => ({ relPath, existed, backupRel }));
-  if (meta.id !== path.basename(chkDir) || !isIsolatedCheckpoint(projectRoot, chkDir)) return entries;
+  if (meta.id !== path.basename(chkDir) || !isIsolatedCheckpoint(resolvedRoot, chkDir, base)) return entries;
   if (meta.scope !== "workspace") {
     const proof = writeProof(meta);
     if (proof) entries[0].proof = proof;
     return entries;
   }
-  const seen = new Set(entries.map((e) => snapshotPathKey(path.resolve(projectRoot, e.relPath))));
-  const history = listCheckpoints({ projectRoot, limit: Infinity, isolatedOnly: true });
+  const seen = new Set(entries.map((e) => snapshotPathKey(path.resolve(resolvedRoot, e.relPath))));
+  const history = listCheckpoints({ projectRoot: resolvedRoot, traceDir, limit: Infinity, isolatedOnly: true });
   const index = history.findIndex((item) => item.id === meta.id && item.createdAt === meta.createdAt && item.createdSeq === meta.createdSeq);
   if (index < 1) return entries;
   for (const item of history.slice(0, index)) {
     const proof = writeProof(item);
     if (!proof) continue;
-    const key = snapshotPathKey(path.resolve(projectRoot, proof.relPath));
+    const key = snapshotPathKey(path.resolve(resolvedRoot, proof.relPath));
     if (seen.has(key)) continue;
     seen.add(key);
     entries.push({ relPath: proof.relPath, existed: false, backupRel: null, proof });
@@ -377,7 +492,7 @@ export function restoreCheckpoint({ projectRoot, id, traceDir = ".equaxis/runtim
   if (meta.id !== id) throw new Error(`Checkpoint ID mismatch: ${id}`);
   const plan = [];
   const retained = [];
-  for (const entry of checkpointEntries({ projectRoot: resolvedRoot, chkDir, meta })) {
+  for (const entry of checkpointEntries({ projectRoot: resolvedRoot, chkDir, meta, traceDir })) {
     const { absPath, relPath } = assertPathInside(entry.relPath, resolvedRoot);
     const target = fs.lstatSync(absPath, { throwIfNoEntry: false });
     if (entry.existed && entry.backupRel) {
@@ -431,9 +546,11 @@ export function pruneCheckpoints({ projectRoot, traceDir = ".pi/runtime", keep =
     try {
       targetDir = resolveSafeCheckpointDir(baseDir, item.id);
     } catch {
+      // catch-ok: skip invalid checkpoint directory names during pruning
       continue;
     }
-    fs.rmSync(targetDir, { recursive: true, force: true });
+    if (!fs.existsSync(targetDir)) continue;
+    fs.rmSync(targetDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 });
     removed += 1;
   }
   return { removed };

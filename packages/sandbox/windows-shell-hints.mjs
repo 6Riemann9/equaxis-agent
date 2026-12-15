@@ -2,19 +2,19 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const POWERSHELL_PARSER_ERROR_RE =
-  /(?:ParserError|Unexpected token|is not a valid statement separator|不是此版本中的有效语句分隔符|表达式或语句中包含意外标记|表达式后面缺少|Missing '\(' after|Missing type name after|Missing expression after|You must provide a value expression|IncompleteParseException|UnexpectedToken)/i;
+  /(?:ParserError|Unexpected token|is not a valid statement separator|不是此版本中的有效语句分隔符|表达式或语句中包含意外标记|表达式后面缺少|Missing '\(' after|Missing type name after|Missing expression after|You must provide a value expression|IncompleteParseException|UnexpectedToken|RedirectionNotSupported|The '<' operator is reserved for future use|保留了[“"']?<[”"']?运算符|[“"']?<[”"']?运算符是为将来使用而保留的)/i;
 
 export const POWERSHELL_SYNTAX_DIAGNOSTIC_HINT =
-  "[Equaxis Sandbox] 该命令疑似包含 bash 语法，当前 Windows 沙箱执行器为 PowerShell，请改用 PowerShell 语法或使用独立执行参数（Windows PowerShell 5.1 不支持 && / || 与 /dev/null，请改用 ; 与 $null）";
+  "[Equaxis Sandbox] 该命令疑似包含 bash 语法，当前 Windows 沙箱执行器为 PowerShell，请改用 PowerShell 语法或使用独立执行参数（Windows PowerShell 5.1 不支持 && / ||、/dev/null 与 << / <<< heredoc；请改用 ; 与 $null，多行输入请使用 PowerShell here-string 如 @' ... '@ | python - 或先写入脚本文件后执行）";
 
 export const WINDOWS_POWERSHELL_SANDBOX_NOTE =
-  "\n[equaxis-sandbox] Note: Windows os-sandbox runs commands via Windows PowerShell 5.1 (MSYS2 Git Bash cannot start under Windows Restricted Token); &&, ||, and /dev/null are unsupported—use ';', '$LASTEXITCODE', and '$null'.\n";
+  "\n[equaxis-sandbox] Note: Windows os-sandbox runs commands via Windows PowerShell 5.1 (MSYS2 Git Bash cannot start under Windows Restricted Token); &&, ||, /dev/null, and << / <<< heredocs are unsupported—use ';', '$LASTEXITCODE', '$null', and PowerShell here-strings (e.g. @' ... '@ | python -) or write a script file.\n";
 
 const POWERSHELL_STRING_BINARY_OP_RE =
   /^-(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|replace|split|join|contains|notcontains|in|notin|is|isnot|as|f|and|or|xor|band|bor|bxor|shl|shr|ceq|ieq|cne|ine|cgt|igt|cge|ige|clt|ilt|cle|ile|clike|ilike|cnotlike|inotlike|cmatch|imatch|cnotmatch|inotmatch|creplace|ireplace|csplit|isplit|ccontains|icontains|cnotcontains|inotcontains|cin|iin|cnotin|inotin)\b/i;
 
 const POWERSHELL_BASH_STDERR_RE =
-  /(?:CommandNotFoundException|PositionalParameterNotFound|ParameterBindingException|Cannot find path ['"]?(?:[A-Za-z]:)?[\\/]*dev[\\/]null|找不到路径.*dev[\\/]null)/i;
+  /(?:CommandNotFoundException|PositionalParameterNotFound|ParameterBindingException|RedirectionNotSupported|The '<' operator is reserved for future use|保留了[“"']?<[”"']?运算符|[“"']?<[”"']?运算符是为将来使用而保留的|Cannot find path ['"]?(?:[A-Za-z]:)?[\\/]*dev[\\/]null|找不到路径.*dev[\\/]null)/i;
 
 /**
  * 在指定位置解析成对单/双引号包裹的字符串（兼容 PowerShell `""` / `` `" `` 与 `''` 转义），返回闭合引号索引；未闭合返回 -1。
@@ -180,6 +180,9 @@ export function shouldEmitWindowsPowerShellHint(command, stderr = "") {
 
   const unquoted = stripQuotedLiterals(command);
   if (/(?:&&|\|\|)/.test(unquoted)) {
+    return true;
+  }
+  if (/(?:<<<|<<)/.test(unquoted)) {
     return true;
   }
   if (/(?:^|[\s;|&])(?:2>|&>|>|>>)\s*\/dev\/null\b|(?:^|\s)\/dev\/null(?:\s|$)/i.test(unquoted)) {
@@ -427,12 +430,51 @@ export function isMsysBashShell(shellCfg) {
   );
 }
 
+function startsWithPowerShellScriptPrologue(script) {
+  const text = String(script ?? "").replace(/^\uFEFF/, "");
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i])) i += 1;
+    if (i >= text.length) return false;
+    if (/^#requires\b/i.test(text.slice(i))) {
+      return true;
+    }
+    if (text[i] === "<" && text[i + 1] === "#") {
+      const end = text.indexOf("#>", i + 2);
+      if (end === -1) return false;
+      i = end + 2;
+      continue;
+    }
+    if (text[i] === "#") {
+      const nl = text.indexOf("\n", i);
+      if (nl === -1) return false;
+      i = nl + 1;
+      continue;
+    }
+    if (/^\[cmdletbinding\b[^\]]*\]/i.test(text.slice(i))) {
+      const close = text.indexOf("]", i);
+      if (close === -1) return false;
+      i = close + 1;
+      continue;
+    }
+    if (/^param\s*\(/i.test(text.slice(i))) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 /**
  * 为 Windows os-sandbox 下自动路由到 PowerShell 的命令注入 UTF-8 无 BOM 输出编码、常用 `ls` 兼容前导函数，
  * 并自动调用 `adaptCommandForWindowsPowerShell` 适配引号可执行路径。
+ * 若脚本以 `#Requires` 或 `param(` 开头，跳过前置 preamble 以避免破坏 PowerShell 脚本语法。
  */
 export function wrapCommandForWindowsSandboxPowerShell(command, options = {}) {
   const adaptedCommand = adaptCommandForWindowsPowerShell(command, options);
+  if (startsWithPowerShellScriptPrologue(adaptedCommand)) {
+    return adaptedCommand;
+  }
   // 注释行保留旧测试正则兼容标记且不实际启用带 BOM 的 Encoding::UTF8，真正执行一律使用 UTF8Encoding(false) 杜绝 BOM
   const preamble = [
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false);",

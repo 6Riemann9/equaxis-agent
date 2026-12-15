@@ -315,33 +315,39 @@ test("requestToolApproval 在调用 select 前通过 setStatus 发送结构化�
   assert.equal(parsed.isEscalation, false);
   assert.equal(parsed.summary.includes(token), false);
 
-  // select 抛错时 finally 仍必须清理 status
+  // select 抛错时安全捕获、复位 state.phase、记录审计且 finally 仍必须清理 status（P1-17）
   const errTimeline = [];
-  await assert.rejects(
-    () =>
-      requestToolApproval({
-        event: { toolCallId: "tc-flow-err", toolName: "write", input: { path: "a.txt" } },
-        ctx: {
-          cwd: ws,
-          hasUI: true,
-          ui: {
-            notify: () => {},
-            setStatus: (key, text) => errTimeline.push({ op: "setStatus", key, text }),
-            select: async () => {
-              errTimeline.push({ op: "select" });
-              throw new Error("dialog aborted");
-            }
-          }
-        },
-        state,
-        config,
-        projectRoot: ws,
-        classification: { risk: "medium", reason: "write outside", approval: true },
-        decision: { toolCallId: "tc-flow-err" },
-        trace: () => {},
-        updateStatus: () => {}
-      }),
-    /dialog aborted/
+  const errTraceEvents = [];
+  const errRes = await requestToolApproval({
+    event: { toolCallId: "tc-flow-err", toolName: "write", input: { path: "a.txt" } },
+    ctx: {
+      cwd: ws,
+      hasUI: true,
+      ui: {
+        notify: () => {},
+        setStatus: (key, text) => errTimeline.push({ op: "setStatus", key, text }),
+        select: async () => {
+          errTimeline.push({ op: "select" });
+          throw new Error("dialog aborted");
+        }
+      }
+    },
+    state,
+    config,
+    projectRoot: ws,
+    classification: { risk: "medium", reason: "write outside", approval: true },
+    decision: { toolCallId: "tc-flow-err" },
+    trace: (_ctx, eventName, payload) => errTraceEvents.push({ eventName, payload }),
+    updateStatus: () => {}
+  });
+  assert.equal(errRes.approved, false);
+  assert.equal(errRes.outcome, "cancelled");
+  assert.equal(errRes.block?.block, true);
+  assert.match(errRes.block?.reason ?? "", /dialog aborted/);
+  assert.equal(state.phase, "planning");
+  assert.ok(
+    errTraceEvents.some((e) => e.eventName === "approval_cancelled" && e.payload?.outcome === "cancelled"),
+    "select 抛错必须记录 approval_cancelled 审计事件"
   );
   assert.equal(errTimeline[0].op, "setStatus");
   assert.equal(typeof errTimeline[0].text, "string");
@@ -353,7 +359,7 @@ test("requestToolApproval 在调用 select 前通过 setStatus 发送结构化�
   assert.equal(errTimeline[3].text, undefined);
 });
 
-test(".pi/extensions/sandbox.ts 在 handleEscalation 调用 confirm 前发出 sandbox.escalation 结构化状态并在结束后清理", async (t) => {
+test(".pi/extensions/sandbox.ts 在 handleEscalation 调用 confirm 前发出 sandbox.escalation 结构化状态并在结束后发送 approval.resolved", async (t) => {
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sbx-structured-"));
   const prevCwd = process.cwd();
   const prevHome = process.env.EQUAXIS_HOME;
@@ -452,14 +458,30 @@ test(".pi/extensions/sandbox.ts 在 handleEscalation 调用 confirm 前发出 sa
     (entry) => entry.op === "setStatus" && entry.key === EQUAXIS_PROTOCOL_EVENT_STATUS_KEY && typeof entry.text === "string"
   );
   const confirmIdx = uiTimeline.findIndex((entry) => entry.op === "confirm");
-  const clearIdx = uiTimeline.findIndex(
-    (entry, idx) => idx > confirmIdx && entry.op === "setStatus" && entry.key === EQUAXIS_PROTOCOL_EVENT_STATUS_KEY && entry.text === undefined
+  const resolvedIdx = uiTimeline.findIndex(
+    (entry, idx) =>
+      idx > confirmIdx &&
+      entry.op === "setStatus" &&
+      entry.key === EQUAXIS_PROTOCOL_EVENT_STATUS_KEY &&
+      typeof entry.text === "string"
+  );
+  const unscopedClearIdx = uiTimeline.findIndex(
+    (entry, idx) =>
+      idx > confirmIdx &&
+      entry.op === "setStatus" &&
+      entry.key === EQUAXIS_PROTOCOL_EVENT_STATUS_KEY &&
+      entry.text === undefined
   );
 
   assert.notEqual(eventIdx, -1, "expected equaxis.event setStatus before confirm");
   assert.notEqual(confirmIdx, -1, "expected confirm prompt");
   assert.ok(eventIdx < confirmIdx, "setStatus must be emitted before confirm");
-  assert.ok(clearIdx > confirmIdx, "setStatus(undefined) must clear after confirm");
+  assert.ok(resolvedIdx > confirmIdx, "approval.resolved must be emitted after confirm");
+  assert.equal(
+    unscopedClearIdx,
+    -1,
+    "must not emit unscoped setStatus(undefined) that wipes sibling concurrent approvals"
+  );
 
   const parsedEsc = parseStructuredApprovalStatus(uiTimeline[eventIdx].key, uiTimeline[eventIdx].text);
   assert.ok(parsedEsc);
@@ -467,8 +489,17 @@ test(".pi/extensions/sandbox.ts 在 handleEscalation 调用 confirm 前发出 sa
   assert.equal(parsedEsc.isEscalation, true);
   assert.equal(parsedEsc.escalationKind, "network");
   assert.equal(parsedEsc.toolName, "sandbox_escalation");
+  assert.equal(parsedEsc.toolCallId, "tc-sbx-struct");
   assert.equal(parsedEsc.rememberForSession, false);
   assert.match(parsedEsc.blockedTarget ?? "", /blocked\.example\.com/);
+
+  const parsedResolved = parseStructuredApprovalStatus(uiTimeline[resolvedIdx].key, uiTimeline[resolvedIdx].text);
+  assert.ok(parsedResolved);
+  assert.equal(parsedResolved.kind, "approval.resolved");
+  assert.equal(parsedResolved.approvalId, parsedEsc.approvalId);
+  assert.equal(parsedResolved.toolCallId, "tc-sbx-struct");
+  assert.equal(parsedResolved.toolName, "sandbox_escalation");
+  assert.equal(parsedResolved.outcome, "denied");
 });
 
 test("hub-daemon rpc-helpers 解析 equaxis.event:v1: 与 Medium/Low 风险并在 PiRpcSessionBackend setMode 时下发 /mode", async (t) => {

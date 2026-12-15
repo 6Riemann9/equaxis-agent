@@ -1,22 +1,15 @@
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
-import path from "node:path";
 import { buildProxyEnv } from "./network-proxy.mjs";
 import {
   assertSafeContainerMounts,
   buildSanitizedEnv,
+  createContainerPathMapper,
   resolveNetworkIsolationMetadata,
   resolveProtectedTargets
 } from "./os-backends.mjs";
 import { killProcessTree, spawnTracked } from "./process-tree.mjs";
 import { createManagedStreamDecoder } from "./spawn-managed.mjs";
-
-function resolvePosix(target) {
-  const normalized = String(target).replaceAll("\\", "/");
-  if (normalized.startsWith("/")) return path.posix.resolve(normalized);
-  if (/^[A-Za-z]:\//.test(normalized)) return path.posix.normalize(normalized);
-  return path.resolve(target).replaceAll("\\", "/");
-}
 
 /**
  * 构建支持会话级复用的 OCI 容器隔离运行器（docker run -d -> docker exec -> docker rm -f）。
@@ -43,6 +36,8 @@ export function createContainerSession({
     backend: "container",
     proxyPort: validProxyPort
   });
+
+  const pathMapper = createContainerPathMapper(spec, { platform });
 
   let containerId = null;
   let startPromise = null;
@@ -95,26 +90,43 @@ export function createContainerSession({
       args.push("--add-host", hostEntry);
     }
 
-    const rootNorm = resolvePosix(spec.projectRoot || spec.cwd);
-    args.push("-v", `${rootNorm}:${rootNorm}:ro`);
-
+    const writableEntries = [];
+    const seenWritableTargets = new Set();
     for (const rw of spec.writablePaths ?? []) {
-      const rwNorm = resolvePosix(rw);
-      args.push("-v", `${rwNorm}:${rwNorm}:rw`);
+      const rwHost = pathMapper.resolveHostPath(rw);
+      const rwContainer = pathMapper.toContainerPath(rwHost);
+      if (!seenWritableTargets.has(rwContainer)) {
+        seenWritableTargets.add(rwContainer);
+        writableEntries.push({ host: rwHost, container: rwContainer });
+      }
+    }
+
+    if (!seenWritableTargets.has(pathMapper.rootContainer)) {
+      args.push("-v", `${pathMapper.hostRoot}:${pathMapper.rootContainer}:ro`);
+    }
+
+    for (const entry of writableEntries) {
+      args.push("-v", `${entry.host}:${entry.container}:rw`);
     }
 
     // 对真实存在的受保护路径加挂 :ro 只读覆盖，防止写入 .env / .git / *.pem / *.key
+    const seenProtectedTargets = new Set();
     for (const prot of resolveProtectedTargets(spec)) {
       try {
         if (fs.existsSync(prot) && !fs.lstatSync(prot).isSymbolicLink()) {
-          args.push("-v", `${prot}:${prot}:ro`);
+          const protHost = pathMapper.resolveHostPath(prot);
+          const protContainer = pathMapper.toContainerPath(protHost);
+          if (!seenProtectedTargets.has(protContainer)) {
+            seenProtectedTargets.add(protContainer);
+            args.push("-v", `${protHost}:${protContainer}:ro`);
+          }
         }
       } catch {
         // ignore stat errors
       }
     }
 
-    args.push("-w", resolvePosix(spec.cwd), image, "sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done");
+    args.push("-w", pathMapper.toContainerPath(spec.cwd), image, "sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done");
     return args;
   }
 
@@ -161,7 +173,7 @@ export function createContainerSession({
     cleanEnv.EQUAXIS_CONTAINER_EXEC_ID = execRunId;
 
     const spawnEnv = { ...baseEnv };
-    const execArgs = ["exec", "-w", resolvePosix(cwd || spec.cwd)];
+    const execArgs = ["exec", "-w", pathMapper.toContainerPath(cwd || spec.cwd)];
     for (const [k, v] of Object.entries(cleanEnv)) {
       if (v === undefined) continue;
       // 避免覆盖容器内部 PATH 与 HOME 基础系统变量（除非用户显式 allowlist/extra）

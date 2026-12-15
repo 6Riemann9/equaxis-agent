@@ -159,3 +159,32 @@ test("approvalRoot, paths and write/read/list/cleanup handle full L2 queue lifec
   assert.equal(fs.existsSync(path.join(base, "requests", "keep.txt")), true);
   assert.equal(listL1Decisions(root, ".pi/runtime", 1).length <= 1, true);
 });
+
+test("writeApprovalDecision publishes atomically via same-dir temp + rename retry and enforces exclusive writes", (t) => {
+  const root = workspace(t);
+  const base = approvalRoot(root, ".pi/runtime");
+
+  // 1) 重试 Windows EPERM / EBUSY 重命名错误且不遗留临时文件
+  let renameAttempts = 0;
+  const decPath = writeApprovalDecision(root, ".pi/runtime", "req-atomic-1", "approve", {
+    clientDecisionId: "cli-atomic",
+    renameSyncImpl(from, to) {
+      renameAttempts += 1;
+      if (renameAttempts === 1) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      if (renameAttempts === 2) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+      fs.renameSync(from, to);
+    }
+  });
+  assert.equal(renameAttempts, 3);
+  assert.equal(readApprovalDecision(root, ".pi/runtime", "req-atomic-1")?.decision, "approve");
+  assert.equal(fs.readdirSync(path.dirname(decPath)).some((f) => f.endsWith(".tmp")), false);
+
+  // 2) exclusive: true 首次发布成功，二次写入原子抛 EEXIST 且不覆写既有决策
+  writeApprovalDecision(root, ".pi/runtime", "req-excl-1", "approve", { exclusive: true });
+  assert.throws(
+    () => writeApprovalDecision(root, ".pi/runtime", "req-excl-1", "deny", { exclusive: true }),
+    (err) => err?.code === "EEXIST"
+  );
+  assert.equal(readApprovalDecision(root, ".pi/runtime", "req-excl-1")?.decision, "approve");
+  assert.equal(fs.readdirSync(path.join(base, "decisions")).some((f) => f.endsWith(".tmp")), false);
+});

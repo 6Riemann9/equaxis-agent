@@ -29,11 +29,70 @@ const DEFAULT_SAFE_ENV_KEYS = new Set([
 const SECRET_KEY_RE =
   /(?:api[-_]?key|secret|token|password|passwd|credential|private[-_]?key|equaxis_vault_key_|aws_|anthropic|openai|deepseek|gemini)/i;
 
+const WINDOWS_DRIVE_POSIX_RE = /^[A-Za-z]:\//;
+const CONTAINER_WORKSPACE_ROOT = "/workspace";
+
+function stripTrailingPosixSlash(p) {
+  if (!p || p === "/" || /^[A-Za-z]:\/$/.test(p)) return p;
+  return p.replace(/\/+$/, "");
+}
+
 function resolvePosix(target) {
   const normalized = String(target).replaceAll("\\", "/");
+  if (normalized.startsWith("//")) return stripTrailingPosixSlash(normalized);
   if (normalized.startsWith("/")) return path.posix.resolve(normalized);
-  if (/^[A-Za-z]:\//.test(normalized)) return path.posix.normalize(normalized);
-  return path.resolve(target).replaceAll("\\", "/");
+  if (WINDOWS_DRIVE_POSIX_RE.test(normalized)) return stripTrailingPosixSlash(path.posix.normalize(normalized));
+  if (/^[A-Za-z]:$/.test(normalized)) return `${normalized}/`;
+  return stripTrailingPosixSlash(path.resolve(target).replaceAll("\\", "/"));
+}
+
+/**
+ * 构造宿主机路径 -> 容器内 POSIX 挂载目标路径的映射器。
+ * 在 Windows 宿主机（或含盘符 `C:/...` 路径）下，将 `projectRoot` 映射为 `/workspace`、
+ * 子路径映射为 `/workspace/<rel>`、工作区外盘符路径映射为 `/mnt/<drive>/...`，避免生成非法 `-v C:/...:C:/...`。
+ */
+export function createContainerPathMapper(spec, options = {}) {
+  const platform = options.platform ?? process.platform;
+  const hostRoot = resolvePosix(spec?.projectRoot || spec?.cwd || ".");
+  const isWinRoot = WINDOWS_DRIVE_POSIX_RE.test(hostRoot) || hostRoot.startsWith("//");
+  const rootContainer = isWinRoot ? CONTAINER_WORKSPACE_ROOT : hostRoot;
+  const hostRootLower = hostRoot.toLowerCase();
+  const hostRootPrefixLower = hostRootLower.endsWith("/") ? hostRootLower : `${hostRootLower}/`;
+
+  const toContainerPath = (rawTarget) => {
+    const hostNorm = resolvePosix(rawTarget);
+    const isWinTarget = WINDOWS_DRIVE_POSIX_RE.test(hostNorm) || hostNorm.startsWith("//");
+    if (isWinRoot && isWinTarget) {
+      const lower = hostNorm.toLowerCase();
+      if (lower === hostRootLower) {
+        return rootContainer;
+      }
+      if (lower.startsWith(hostRootPrefixLower)) {
+        const rel = hostNorm.slice(hostRootPrefixLower.length);
+        return rel ? path.posix.join(rootContainer, rel) : rootContainer;
+      }
+    }
+    if (WINDOWS_DRIVE_POSIX_RE.test(hostNorm)) {
+      const drive = hostNorm[0].toLowerCase();
+      const rest = hostNorm.slice(3);
+      return rest ? path.posix.join("/mnt", drive, rest) : `/mnt/${drive}`;
+    }
+    if (hostNorm.startsWith("//")) {
+      const rest = hostNorm.replace(/^\/+/, "");
+      return rest ? path.posix.join("/mnt/unc", rest) : "/mnt/unc";
+    }
+    if (platform === "win32" && !hostNorm.startsWith("/")) {
+      return path.posix.join(CONTAINER_WORKSPACE_ROOT, hostNorm);
+    }
+    return hostNorm;
+  };
+
+  return {
+    hostRoot,
+    rootContainer,
+    resolveHostPath: resolvePosix,
+    toContainerPath
+  };
 }
 
 function joinPosix(...parts) {
@@ -316,7 +375,7 @@ export function resolveNetworkIsolationMetadata({
 export function assertSafeContainerMounts(spec) {
   const checkPath = (raw, label) => {
     const norm = resolvePosix(raw).replace(/\/+$/, "") || "/";
-    if (DANGEROUS_CONTAINER_MOUNTS.has(norm.toLowerCase())) {
+    if (DANGEROUS_CONTAINER_MOUNTS.has(norm.toLowerCase()) || /^[a-z]:$/i.test(norm)) {
       throw new Error(`Unsafe container ${label} mount rejected: ${raw}`);
     }
   };
@@ -745,26 +804,44 @@ export function buildContainerInvocation(spec, command, args = [], options = {})
     runArgs.push("--add-host", extraHost);
   }
 
-  const rootNorm = resolvePosix(spec.projectRoot || spec.cwd);
-  runArgs.push("-v", `${rootNorm}:${rootNorm}:ro`);
-
+  const pathMapper = createContainerPathMapper(spec, { platform: options.platform });
+  const writableEntries = [];
+  const seenWritableTargets = new Set();
   for (const rw of spec.writablePaths ?? []) {
-    const rwNorm = resolvePosix(rw);
-    runArgs.push("-v", `${rwNorm}:${rwNorm}:rw`);
+    const rwHost = pathMapper.resolveHostPath(rw);
+    const rwContainer = pathMapper.toContainerPath(rwHost);
+    if (!seenWritableTargets.has(rwContainer)) {
+      seenWritableTargets.add(rwContainer);
+      writableEntries.push({ host: rwHost, container: rwContainer });
+    }
+  }
+
+  if (!seenWritableTargets.has(pathMapper.rootContainer)) {
+    runArgs.push("-v", `${pathMapper.hostRoot}:${pathMapper.rootContainer}:ro`);
+  }
+
+  for (const entry of writableEntries) {
+    runArgs.push("-v", `${entry.host}:${entry.container}:rw`);
   }
 
   // 对宿主机真实存在的受保护路径追加 :ro 只读覆盖，防止通过可写挂载改写 .env / .git / *.pem
+  const seenProtectedTargets = new Set();
   for (const prot of resolveProtectedTargets(spec)) {
     try {
       if (fs.existsSync(prot) && !fs.lstatSync(prot).isSymbolicLink()) {
-        runArgs.push("-v", `${prot}:${prot}:ro`);
+        const protHost = pathMapper.resolveHostPath(prot);
+        const protContainer = pathMapper.toContainerPath(protHost);
+        if (!seenProtectedTargets.has(protContainer)) {
+          seenProtectedTargets.add(protContainer);
+          runArgs.push("-v", `${protHost}:${protContainer}:ro`);
+        }
       }
     } catch {
       // catch-ok: 跳过不可访问的宿主机受保护路径覆盖挂载
     }
   }
 
-  runArgs.push("-w", resolvePosix(spec.cwd), image, command, ...args);
+  runArgs.push("-w", pathMapper.toContainerPath(spec.cwd), image, command, ...args);
 
   return {
     command: engine,

@@ -677,3 +677,96 @@ test("BUG-025: blocks host credential reads and glob scans in Default and Auto m
     fs.rmSync(fakeHome, { recursive: true, force: true });
   }
 });
+
+test("P0-10: Windows MSYS /<drive>/... paths block host credentials without falsely flagging workspace edits as outside", () => {
+  const ws = makeTempDir("equaxis-msys-policy-ws-");
+  const fakeHome = makeTempDir("equaxis-msys-policy-home-");
+  const prevUserProfile = process.env.USERPROFILE;
+  const prevHome = process.env.HOME;
+  const winHome = process.platform === "win32" ? fakeHome : "C:\\Users\\MockUser";
+  const msysHome = (() => {
+    const m = /^([A-Za-z]):[\\/](.*)$/.exec(winHome);
+    return m ? `/${m[1].toLowerCase()}/${m[2].replaceAll("\\", "/")}` : winHome.replaceAll("\\", "/");
+  })();
+
+  process.env.USERPROFILE = winHome;
+  process.env.HOME = winHome;
+  try {
+    const msysCredentialTargets = [
+      `${msysHome}/.npmrc`,
+      `${msysHome}/.kube/config`,
+      `${msysHome}/.docker/config.json`,
+      `${msysHome}/.equaxis/hub/tokens.json`,
+      `${msysHome}/.config/gcloud/credentials.db`,
+      `${msysHome}/.config/gh/hosts.yml`,
+      `${msysHome}/.ssh/id_rsa`,
+      `${msysHome}/../${path.basename(winHome)}/.npmrc`
+    ];
+
+    for (const credPath of msysCredentialTargets) {
+      for (const [toolName, input] of [
+        ["read", { path: credPath }],
+        ["write", { path: credPath, content: "x" }],
+        ["bash", { command: `cat ${credPath}` }]
+      ]) {
+        const cls = classifyToolCall(toolName, input, CONFIG, ws);
+        assert.equal(
+          cls.risk,
+          RISK.BLOCKED,
+          `MSYS credential path must be BLOCKED for ${toolName} ${credPath}, got ${cls.risk} (${cls.ruleId})`
+        );
+        assert.equal(cls.ruleId, "policy.credential_path_blocked");
+      }
+    }
+
+    const inlineCred = classifyToolCall(
+      "bash",
+      { command: `node -e "require('fs').readFileSync('${msysHome}/.config/gcloud/credentials.db')"` },
+      CONFIG,
+      ws
+    );
+    assert.equal(inlineCred.risk, RISK.BLOCKED);
+    assert.equal(inlineCred.ruleId, "policy.credential_path_blocked");
+
+    if (process.platform === "win32") {
+      const m = /^([A-Za-z]):[\\/](.*)$/.exec(path.resolve(ws));
+      assert.ok(m);
+      const msysWs = `/${m[1].toLowerCase()}/${m[2].replaceAll("\\", "/")}`;
+      const insideWrite = classifyToolCall("write", { path: `${msysWs}/src/feature.ts`, content: "ok" }, CONFIG, ws);
+      assert.equal(insideWrite.risk, RISK.MEDIUM, "MSYS path inside workspace must stay workspace_mutation, not outside_workspace");
+      assert.equal(insideWrite.ruleId, "fs.workspace_mutation");
+      assert.equal(insideWrite.approval, false);
+    }
+  } finally {
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("P0-9: Windows os-sandbox bash classification evaluates PowerShell semantics (catches rm -r / rm -f)", () => {
+  const winConfig = { ...CONFIG, platform: "win32", sandbox: { enabled: true, defaultTier: "os-sandbox" } };
+  const linuxConfig = { ...CONFIG, platform: "linux" };
+  const hostWinConfig = { ...CONFIG, platform: "win32", sandbox: { enabled: false, defaultTier: "host" } };
+
+  const winRmR = classifyToolCall("bash", { command: "rm -r build_dir" }, winConfig, "C:\\ws");
+  assert.equal(winRmR.risk, RISK.HIGH);
+  assert.equal(winRmR.reason, "recursive deletion");
+  assert.equal(winRmR.approval, true);
+
+  const winRmF = classifyToolCall("bash", { command: "rm -f important.txt" }, winConfig, "C:\\ws");
+  assert.equal(winRmF.risk, RISK.HIGH);
+  assert.equal(winRmF.reason, "recursive deletion");
+  assert.equal(winRmF.approval, true);
+
+  // Non-Windows or host tier retains standard bash semantics
+  assert.equal(classifyToolCall("bash", { command: "rm -r build_dir" }, linuxConfig, "/tmp/ws").risk, RISK.MEDIUM);
+  assert.equal(classifyToolCall("bash", { command: "rm -r build_dir" }, hostWinConfig, "C:\\ws").risk, RISK.MEDIUM);
+
+  // Read-only commands stay LOW under Windows os-sandbox dual evaluation
+  assert.equal(classifyToolCall("bash", { command: "ls -la" }, winConfig, "C:\\ws").risk, RISK.LOW);
+  assert.equal(classifyToolCall("bash", { command: "git status --short" }, winConfig, "C:\\ws").risk, RISK.LOW);
+});

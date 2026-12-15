@@ -166,3 +166,63 @@ test("renameAst can run an injected post-apply type check", () => {
   assert.equal(failed.verify.ok, false);
   assert.match(failed.verify.output, /TS2322/);
 });
+
+test("ast tools block symlink/junction escape outside workspace, tolerate Windows casing, and retry renameSync", (t) => {
+  const cwd = makeWorkspace({
+    "Mixed.ts": "export function alpha(n: number) { return n + 1; }\nexport const out = alpha(2);\n"
+  });
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-ast-outside-"));
+  t.after(() => {
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 4 });
+    fs.rmSync(outside, { recursive: true, force: true, maxRetries: 4 });
+  });
+
+  // 1) 工作区内指向工作区外的符号链接/junction 必须被 realpath 拦截
+  const outsideFile = path.join(outside, "secret.ts");
+  fs.writeFileSync(outsideFile, "export const secretVal = 1;\n", "utf8");
+  const linkDir = path.join(cwd, "linked-out");
+  fs.symlinkSync(outside, linkDir, process.platform === "win32" ? "junction" : "dir");
+
+  assert.throws(
+    () => inspectAst({ path: "linked-out/secret.ts", line: 0, character: 14 }, { cwd }),
+    /inside the workspace/
+  );
+  assert.throws(
+    () => renameAst({ path: "linked-out/secret.ts", line: 0, character: 14, newName: "pwned", apply: true }, { cwd }),
+    /inside the workspace/
+  );
+  assert.equal(fs.readFileSync(outsideFile, "utf8"), "export const secretVal = 1;\n");
+
+  // 2) Windows 大小写不敏感路径匹配（仅在大小写不敏感文件系统/win32 用不同大小写访问同一文件）与 renameSync EBUSY 重试
+  const lookupName = process.platform === "win32" ? "mixed.ts" : "Mixed.ts";
+  const preview = renameAst(
+    { path: lookupName, line: 0, character: 17, scope: "workspace", newName: "beta" },
+    { cwd, platform: "win32" }
+  );
+  assert.equal(preview.changed, true);
+  assert.ok(preview.editCount >= 2);
+  let renameAttempts = 0;
+  const applied = renameAst(
+    {
+      path: lookupName,
+      line: 0,
+      character: 17,
+      scope: "workspace",
+      newName: "beta",
+      apply: true,
+      expectedHashes: { "MIXED.TS": preview.expectedHash }
+    },
+    {
+      cwd,
+      platform: "win32",
+      renameSyncImpl(from, to) {
+        renameAttempts += 1;
+        if (renameAttempts === 1) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+        fs.renameSync(from, to);
+      }
+    }
+  );
+  assert.equal(applied.applied, true);
+  assert.equal(renameAttempts, 2);
+  assert.match(fs.readFileSync(path.join(cwd, "Mixed.ts"), "utf8"), /function beta\(/);
+});

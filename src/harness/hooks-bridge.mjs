@@ -16,6 +16,65 @@ const VALID_HOOK_EVENTS = new Set(HOOK_LIFECYCLE_EVENTS);
 const DEFAULT_PROMPT_SUMMARY_CHARS = 400;
 const DEFAULT_RESULT_SUMMARY_CHARS = 500;
 const DEFAULT_INPUT_STRING_CHARS = 400;
+const DEFAULT_TRUST_CONFIRM_TIMEOUT_MS = 30_000;
+
+async function confirmUntrustedWorkspaceWithTimeout(ctx, title, message, { signal, timeoutMs } = {}) {
+  const effectiveTimeoutMs =
+    Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Math.floor(Number(timeoutMs))
+      : DEFAULT_TRUST_CONFIRM_TIMEOUT_MS;
+  if (signal?.aborted) {
+    return { approved: false, aborted: true, timedOut: false };
+  }
+  const dialogController = new AbortController();
+  let timer = null;
+  let onParentAbort = null;
+  let onDialogRace = null;
+  let timedOut = false;
+  let aborted = false;
+
+  const racePromise = new Promise((resolve) => {
+    onDialogRace = () => resolve({ approved: false, aborted, timedOut });
+    if (signal) {
+      onParentAbort = () => {
+        aborted = true;
+        dialogController.abort(signal.reason ?? "aborted");
+        onDialogRace();
+      };
+      if (signal.aborted) {
+        onParentAbort();
+      } else {
+        signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      dialogController.abort(`workspace trust confirm timed out after ${effectiveTimeoutMs}ms`);
+      onDialogRace();
+    }, effectiveTimeoutMs);
+    timer.unref?.();
+  });
+
+  const confirmPromise = Promise.resolve()
+    .then(() => ctx.ui.confirm(title, message, { signal: dialogController.signal, timeout: effectiveTimeoutMs }))
+    .then((approved) => ({ approved: Boolean(approved), aborted: false, timedOut: false }))
+    .catch((err) => ({
+      approved: false,
+      aborted: Boolean(signal?.aborted),
+      timedOut,
+      error: err instanceof Error ? err.message : String(err)
+    }));
+  confirmPromise.catch(() => {
+    // catch-ok: late rejection from timed-out or aborted confirm dialog is ignored
+  });
+
+  try {
+    return await Promise.race([confirmPromise, racePromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onParentAbort) signal.removeEventListener("abort", onParentAbort);
+  }
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -248,6 +307,7 @@ export function createRuntimeHooksBridge(options = {}) {
   let disposed = false;
   let lastProjectBlockedByTrust = false;
   const requireWorkspaceTrust = options.requireWorkspaceTrust !== false;
+  const failClosedOnConfigError = options.failClosedOnConfigError !== false;
   const trustFileOverride = options.trustFile;
   const trustEvaluator = typeof options.trustEvaluator === "function" ? options.trustEvaluator : isWorkspaceTrusted;
 
@@ -460,7 +520,7 @@ export function createRuntimeHooksBridge(options = {}) {
    *
    * @param {"SessionStart" | "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "SessionShutdown"} event
    * @param {Record<string, any>} [context]
-   * @param {{ cwd?: string }} [callOptions]
+   * @param {{ cwd?: string; signal?: AbortSignal; failClosedOnConfigError?: boolean }} [callOptions]
    * @returns {Promise<HookBridgeRunOutcome>}
    */
   async function runEvent(event, context = {}, callOptions = {}) {
@@ -479,28 +539,46 @@ export function createRuntimeHooksBridge(options = {}) {
       }
     }
 
+    const signal = callOptions?.signal ?? context?.signal;
     const state = ensureActiveEngine(event, callOptions?.cwd);
     if (!state.ready || !engine) {
       const base = createNoopHookResult(event);
       if (state.projectHooksBlockedByTrust) {
         base.projectHooksBlockedByTrust = true;
       }
-      return state.error ? { ...base, error: state.error } : base;
+      if (state.error) {
+        const shouldFailClosed =
+          event === "PreToolUse" &&
+          (callOptions?.failClosedOnConfigError ?? failClosedOnConfigError);
+        if (shouldFailClosed) {
+          return {
+            ...base,
+            blocked: true,
+            reason: `Hooks configuration is invalid (PreToolUse fail-closed): ${state.error}`,
+            error: state.error,
+            configError: true
+          };
+        }
+        return { ...base, error: state.error, configError: true };
+      }
+      return base;
     }
 
     stats.runs += 1;
     const rawContext = isPlainObject(context) ? context : {};
+    const { signal: _ignoredSignal, ...contextWithoutSignal } = rawContext;
     const sanitizedContext = redactSensitiveValue({
-      ...rawContext,
+      ...contextWithoutSignal,
       cwd: rawContext.cwd ?? state.paths.cwd
     });
 
-    const outcome = await engine.runEvent(event, sanitizedContext);
+    const outcome = await engine.runEvent(event, sanitizedContext, signal ? { signal } : undefined);
     return {
       event: outcome.event,
       executed: outcome.results.length,
       matchedCount: outcome.matchedCount,
       blocked: Boolean(outcome.blocked),
+      ...(outcome.aborted ? { aborted: true } : {}),
       reason: outcome.reason ?? null,
       ...(state.projectHooksBlockedByTrust ? { projectHooksBlockedByTrust: true } : {}),
       results: outcome.results
@@ -598,6 +676,11 @@ export function createHarnessHooksRunner(options) {
   /** @type {ReturnType<typeof createRuntimeHooksBridge> | null} */
   let bridge = null;
   const promptedUntrustedCwds = new Set();
+  let lastNotifiedConfigError = null;
+  const trustConfirmTimeoutMs =
+    Number.isFinite(Number(options.trustConfirmTimeoutMs)) && Number(options.trustConfirmTimeoutMs) > 0
+      ? Math.floor(Number(options.trustConfirmTimeoutMs))
+      : DEFAULT_TRUST_CONFIRM_TIMEOUT_MS;
 
   const resolveCwd = (ctx) => ctx?.cwd || getDefaultCwd();
   const ensureBridge = (targetCwd) => {
@@ -605,6 +688,7 @@ export function createHarnessHooksRunner(options) {
       bridge = createRuntimeHooksBridge({
         cwd: targetCwd,
         requireWorkspaceTrust: options.requireWorkspaceTrust,
+        failClosedOnConfigError: options.failClosedOnConfigError,
         trustFile: options.trustFile
       });
     } else if (targetCwd) {
@@ -619,11 +703,14 @@ export function createHarnessHooksRunner(options) {
    * @param {Record<string, any>} context
    * @param {string} hookCwd
    * @param {Record<string, any>} [extraTrace]
+   * @param {{ signal?: AbortSignal }} [runOptions]
    * @returns {Promise<HookBridgeRunOutcome>}
    */
-  async function run(ctx, hookEvent, context, hookCwd, extraTrace = {}) {
+  async function run(ctx, hookEvent, context, hookCwd, extraTrace = {}, runOptions = {}) {
+    const signal = runOptions?.signal ?? ctx?.signal;
+    const callOpts = { cwd: hookCwd, ...(signal ? { signal } : {}) };
     try {
-      let outcome = await ensureBridge(hookCwd).runEvent(hookEvent, context, { cwd: hookCwd });
+      let outcome = await ensureBridge(hookCwd).runEvent(hookEvent, context, callOpts);
       if (outcome.projectHooksBlockedByTrust) {
         const trustKey = normalizeWorkspaceTrustPath(hookCwd).storageKey;
         if (!promptedUntrustedCwds.has(trustKey)) {
@@ -634,19 +721,29 @@ export function createHarnessHooksRunner(options) {
             const hookConfigHint = fs.existsSync(path.join(hookCwd, ".equaxis", "hooks.json"))
               ? ".equaxis/hooks.json"
               : ".pi/hooks.json";
-            const approved = await ctx.ui.confirm(
+            const confirmOutcome = await confirmUntrustedWorkspaceWithTimeout(
+              ctx,
               "Equaxis 工作区信任确认",
-              `工作区 ${hookCwd} 包含项目级 ${hookConfigHint}，首次启用前需确认信任；拒绝将继续跳过项目钩子。是否信任此工作区？`
+              `工作区 ${hookCwd} 包含项目级 ${hookConfigHint}，首次启用前需确认信任；拒绝将继续跳过项目钩子。是否信任此工作区？`,
+              { signal, timeoutMs: trustConfirmTimeoutMs }
             );
-            if (approved) {
+            if (confirmOutcome.approved) {
               trustWorkspace(hookCwd, {
                 source: "cli-ui-confirm",
                 ...(options.trustFile ? { trustFile: options.trustFile } : {})
               });
               trace(ctx, "workspace_trusted", { kind: "trust", cwd: hookCwd, hookEvent });
-              outcome = await ensureBridge(hookCwd).runEvent(hookEvent, context, { cwd: hookCwd });
+              outcome = await ensureBridge(hookCwd).runEvent(hookEvent, context, callOpts);
             } else {
-              trace(ctx, "hooks_untrusted_workspace_denied", { kind: "hooks", hookEvent, cwd: hookCwd, ...extraTrace });
+              trace(ctx, "hooks_untrusted_workspace_denied", {
+                kind: "hooks",
+                hookEvent,
+                cwd: hookCwd,
+                ...(confirmOutcome.timedOut ? { timedOut: true } : {}),
+                ...(confirmOutcome.aborted ? { aborted: true } : {}),
+                ...(confirmOutcome.error ? { error: confirmOutcome.error } : {}),
+                ...extraTrace
+              });
               ctx.ui.notify?.(`已按安全策略跳过未受信工作区 ${hookCwd} 的项目级 Hooks。`, "warning");
             }
           } else {
@@ -655,8 +752,22 @@ export function createHarnessHooksRunner(options) {
           }
         }
       }
-      if (outcome.error && ctx) {
-        trace(ctx, "hooks_config_error", { kind: "hooks", hookEvent, error: outcome.error, ...extraTrace });
+      if (outcome.error) {
+        if (ctx) {
+          trace(ctx, "hooks_config_error", {
+            kind: "hooks",
+            hookEvent,
+            blocked: Boolean(outcome.blocked),
+            error: outcome.error,
+            ...extraTrace
+          });
+          if (ctx.hasUI && lastNotifiedConfigError !== outcome.error) {
+            lastNotifiedConfigError = outcome.error;
+            ctx.ui.notify?.(`Hooks config error (${hookEvent}): ${outcome.error}`, "error");
+          }
+        }
+      } else {
+        lastNotifiedConfigError = null;
       }
       if (outcome.executed > 0) {
         if (ctx) {
@@ -690,7 +801,7 @@ export function createHarnessHooksRunner(options) {
     /**
      * @param {any} event
      * @param {any} ctx
-     * @param {{ harnessMode?: string; profile?: string; permissionMode?: string | null }} [meta]
+     * @param {{ harnessMode?: string; profile?: string; permissionMode?: string | null; signal?: AbortSignal }} [meta]
      */
     async onSessionStart(event, ctx, meta = {}) {
       const hookCwd = resolveCwd(ctx);
@@ -702,13 +813,13 @@ export function createHarnessHooksRunner(options) {
         ...(meta.profile ? { profile: meta.profile } : {}),
         ...(meta.permissionMode ? { permissionMode: meta.permissionMode } : {}),
         ...(event?.previousSessionFile ? { previousSessionFile: event.previousSessionFile } : {})
-      }, hookCwd);
+      }, hookCwd, {}, { signal: meta.signal ?? event?.signal ?? ctx?.signal });
     },
 
     /**
      * @param {any} event
      * @param {any} ctx
-     * @param {{ promptText?: string; permissionMode?: string | null }} [meta]
+     * @param {{ promptText?: string; permissionMode?: string | null; signal?: AbortSignal }} [meta]
      */
     async onBeforeAgentStart(event, ctx, meta = {}) {
       const hookCwd = resolveCwd(ctx);
@@ -718,7 +829,7 @@ export function createHarnessHooksRunner(options) {
         messageType: event?.messageType,
         ...summarizePromptText(meta.promptText ?? ""),
         ...(meta.permissionMode ? { permissionMode: meta.permissionMode } : {})
-      }, hookCwd);
+      }, hookCwd, {}, { signal: meta.signal ?? event?.signal ?? ctx?.signal });
     },
 
     /**
@@ -737,7 +848,7 @@ export function createHarnessHooksRunner(options) {
         target: event?.toolName,
         toolInput: sanitizeHookToolInput(rawInput),
         risk: classification?.risk ?? "low"
-      }, hookCwd, { toolCallId: event?.toolCallId, toolName: event?.toolName });
+      }, hookCwd, { toolCallId: event?.toolCallId, toolName: event?.toolName }, { signal: event?.signal ?? ctx?.signal });
       if (!outcome.blocked) return undefined;
       const reason = outcome.reason ?? "blocked by PreToolUse hook";
       return blockToolCall(
@@ -749,6 +860,7 @@ export function createHarnessHooksRunner(options) {
         {
           source: "hooks",
           hookEvent: "PreToolUse",
+          ...(outcome.configError ? { configError: outcome.error } : {}),
           hooks: summarizeHookResults(outcome.results)
         }
       );
@@ -772,7 +884,7 @@ export function createHarnessHooksRunner(options) {
         isError: Boolean(isError),
         durationMs,
         ...summarizeToolResultContent(content)
-      }, hookCwd, { toolCallId: event?.toolCallId, toolName: event?.toolName });
+      }, hookCwd, { toolCallId: event?.toolCallId, toolName: event?.toolName }, { signal: event?.signal ?? ctx?.signal });
     },
 
     /**
@@ -787,7 +899,7 @@ export function createHarnessHooksRunner(options) {
           sessionId: ctx?.sessionManager?.getSessionId?.() ?? undefined,
           reason: event?.reason ?? "quit",
           ...(event?.targetSessionFile ? { targetSessionFile: event.targetSessionFile } : {})
-        }, hookCwd);
+        }, hookCwd, {}, { signal: event?.signal ?? ctx?.signal });
       } finally {
         bridge?.dispose();
         bridge = null;

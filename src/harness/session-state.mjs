@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { redactSensitiveValue } from "#observability";
@@ -7,6 +8,7 @@ import {
   createCheckpoint as persistCheckpoint,
   hashText,
   listCheckpoints,
+  pruneCheckpoints,
   restoreCheckpoint
 } from "#sandbox/workspace-guard";
 import { RISK, containsSecretLikeInput } from "../policy.mjs";
@@ -267,6 +269,8 @@ export function updateMissionFromPrompt(state, promptText) {
   }
 }
 
+const DEFAULT_SNAPSHOT_CHECKPOINT_KEEP = 100;
+
 export function snapshotToolCheckpoint({ event, ctx, state, config, projectRoot, trace }) {
   try {
     const { toolName, input = {}, toolCallId } = event;
@@ -275,16 +279,40 @@ export function snapshotToolCheckpoint({ event, ctx, state, config, projectRoot,
     const targets = [input.path];
     if (toolName === "multi_edit" && Array.isArray(input.files)) targets.push(...input.files.map(f => f.path));
     if (toolName === "ast_rename" && input.scope === "workspace") targets.push(...Object.keys(input.expectedHashes ?? {}));
-    const files = [...new Set(targets.filter(p => typeof p === "string" && p.trim()).map(p => path.resolve(ctx.cwd, p)))];
+    const seenFiles = new Set();
+    const files = [];
+    for (const rawTarget of targets) {
+      if (typeof rawTarget !== "string" || !rawTarget.trim()) continue;
+      const abs = path.resolve(ctx.cwd, rawTarget);
+      const dedupKey = process.platform === "win32" ? abs.toLowerCase() : abs;
+      if (seenFiles.has(dedupKey)) continue;
+      seenFiles.add(dedupKey);
+      files.push(abs);
+    }
     if (!files.length) return;
     const { traceDir } = config;
+    const rawSessionId = ctx.sessionManager?.getSessionId?.();
+    const sessionId = typeof rawSessionId === "string" ? rawSessionId.trim() : "";
+    const rawCallId = typeof toolCallId === "string" && toolCallId.trim()
+      ? toolCallId.trim()
+      : `${Date.now()}_${randomUUID().slice(0, 8)}`;
+    const sessionTag = sessionId ? createHash("sha256").update(sessionId).digest("hex").slice(0, 8) : "";
+    const scopedIdInput = sessionTag ? `${sessionTag}_${rawCallId}` : rawCallId;
     const meta = persistCheckpoint({
-      projectRoot, traceDir, files, id: checkpointIdFor(toolCallId),
-      sessionId: ctx.sessionManager?.getSessionId?.() ?? "", toolName, toolCallId,
+      projectRoot, traceDir, files, id: checkpointIdFor(scopedIdInput),
+      sessionId, toolName, toolCallId,
       reason: toolName + " on " + path.relative(projectRoot, files[0]),
       summary: state.mission?.objective ? "goal: " + state.mission.objective.slice(0, 120) : ""
     });
-    trace(ctx, "checkpoint_created", { toolCallId, file: path.relative(projectRoot, files[0]) });
+    const keep = Number.isInteger(config.checkpoints?.keep) && config.checkpoints.keep > 0
+      ? config.checkpoints.keep
+      : DEFAULT_SNAPSHOT_CHECKPOINT_KEEP;
+    try {
+      pruneCheckpoints({ projectRoot, traceDir, keep });
+    } catch {
+      // catch-ok: best-effort checkpoint pruning must not fail tool snapshot creation
+    }
+    trace(ctx, "checkpoint_created", { toolCallId, checkpointId: meta.id, file: path.relative(projectRoot, files[0]) });
     const content = toolName === "write" && typeof input.content === "string" ? input.content : undefined;
     return () => {
       try {

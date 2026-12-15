@@ -338,17 +338,55 @@ function unlinkWorktreeDependencyLinks(targetWorktree) {
 export async function createWorktree(projectRoot, id, options = {}) {
   const execImpl = options.execImpl ?? execFile;
   const target = worktreePath(projectRoot, id);
+  const reuseExisting = options.reuseExisting === true;
+  const hasBranch =
+    options.branch !== undefined && options.branch !== null && String(options.branch) !== "";
+  const branch = hasBranch ? validateGitBranchName(options.branch) : null;
   fs.mkdirSync(path.dirname(target), { recursive: true });
 
-  let args;
-  if (options.branch !== undefined && options.branch !== null && String(options.branch) !== "") {
-    const branch = validateGitBranchName(options.branch);
-    args = ["worktree", "add", "-b", branch, target];
-  } else {
-    args = ["worktree", "add", "--detach", target];
+  let reused = false;
+  if (reuseExisting && fs.existsSync(target) && (await isGitRepository(target, { execImpl }))) {
+    if (branch) {
+      const headRef = await execGitAllowExit(execImpl, ["rev-parse", "--abbrev-ref", "HEAD"], target);
+      if (headRef.code === 0 && headRef.stdout.trim() !== branch) {
+        const branchExists = await execGitAllowExit(
+          execImpl,
+          ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
+          projectRoot
+        );
+        if (branchExists.code === 0) {
+          await execGit(execImpl, ["checkout", branch], target);
+        } else {
+          await execGit(execImpl, ["checkout", "-b", branch], target);
+        }
+      }
+    }
+    reused = true;
   }
 
-  await execGit(execImpl, args, projectRoot);
+  if (!reused) {
+    let args;
+    if (branch) {
+      if (reuseExisting) {
+        await execGitAllowExit(execImpl, ["worktree", "prune"], projectRoot);
+        const branchExists = await execGitAllowExit(
+          execImpl,
+          ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
+          projectRoot
+        );
+        args =
+          branchExists.code === 0
+            ? ["worktree", "add", target, branch]
+            : ["worktree", "add", "-b", branch, target];
+      } else {
+        args = ["worktree", "add", "-b", branch, target];
+      }
+    } else {
+      args = ["worktree", "add", "--detach", target];
+    }
+
+    await execGit(execImpl, args, projectRoot);
+  }
 
   if (options.includeSync) {
     syncWorktreeIncludes(projectRoot, target);

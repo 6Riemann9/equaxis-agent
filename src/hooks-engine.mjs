@@ -25,7 +25,7 @@ import {
 } from "#protocol/hooks-schema";
 import { SENSITIVE_KEY_RE, containsSecretText, redactSecretText } from "#protocol/secrets";
 import { buildSanitizedEnv } from "#sandbox/os-backends";
-import { killProcessTree } from "#sandbox/process-tree";
+import { killProcessTree, unregisterChild } from "#sandbox/process-tree";
 import { spawnManaged } from "#sandbox/spawn-managed";
 
 export {
@@ -295,7 +295,11 @@ function determineFailureStatus(event, rule, timedOut) {
   return { status: "error", blocked: false };
 }
 
-function formatFailureReason(rule, { timedOut, exitCode, spawnError, stderr }) {
+function formatFailureReason(rule, { timedOut, aborted, abortReason, exitCode, spawnError, stderr }) {
+  if (aborted) {
+    const detail = abortReason ? `: ${String(abortReason).trim().slice(0, 200)}` : "";
+    return `Hook "${rule.name}" (${rule.id}) aborted${detail}`;
+  }
   if (timedOut) {
     return `Hook "${rule.name}" (${rule.id}) timed out after ${rule.timeoutMs}ms`;
   }
@@ -304,6 +308,13 @@ function formatFailureReason(rule, { timedOut, exitCode, spawnError, stderr }) {
   }
   const stderrTail = stderr ? `: ${stderr.trim().slice(0, 240)}` : "";
   return `Hook "${rule.name}" (${rule.id}) exited with code ${exitCode ?? "unknown"}${stderrTail}`;
+}
+
+function stripSignalFromContext(context) {
+  if (!isPlainObject(context)) return {};
+  if (!Object.prototype.hasOwnProperty.call(context, "signal")) return context;
+  const { signal: _signal, ...rest } = context;
+  return rest;
 }
 
 /**
@@ -389,57 +400,25 @@ export function createHooksEngine(options = {}) {
     return cleanEntry;
   }
 
-  async function executeSingleHook(rule, event, target, context) {
+  async function executeSingleHook(rule, event, target, context, runOptions = {}) {
     const runId = `hook-${crypto.randomUUID().slice(0, 12)}`;
     const startedAtMs = Date.now();
     const timestamp = new Date(startedAtMs).toISOString();
     const timeoutMs = clampHookTimeout(rule.timeoutMs);
+    const abortSignal = runOptions?.signal ?? context?.signal ?? null;
+    const cleanContext = stripSignalFromContext(context);
 
-    const sanitizedPayload = redactSensitiveValue({
-      event,
-      runId,
-      timestamp,
-      cwd,
-      target,
-      hook: {
-        id: rule.id,
-        name: rule.name,
-        matcher: rule.matcher,
-        onFailure: rule.onFailure
-      },
-      context: isPlainObject(context) ? context : {}
-    });
-    const stdinText = `${JSON.stringify(sanitizedPayload)}\n`;
-    const childEnv = buildHookChildEnv({
-      baseEnv,
-      envAllowlist,
-      cwd,
-      event,
-      rule,
-      runId,
-      context
-    });
-
-    const stdoutCollector = createStreamCollector(maxOutputBytes);
-    const stderrCollector = createStreamCollector(maxOutputBytes);
-
-    let child;
-    try {
-      child = spawnManaged(rule.command, rule.args, {
-        cwd,
-        env: childEnv,
-        stdio: ["pipe", "pipe", "pipe"],
-        shell: false,
-        windowsHide: true,
-        // POSIX 下将子进程置于独立进程组，便于 killProcessTree(-pid) 清理整棵进程树
-        detached: process.platform !== "win32",
-        ...(spawnImpl ? { spawnImpl } : {}),
-        ...(options.platform ? { platform: options.platform } : {})
-      });
-    } catch (error) {
-      const spawnError = error instanceof Error ? error.message : String(error);
+    if (abortSignal?.aborted) {
+      const abortReason = abortSignal.reason ? String(abortSignal.reason) : "";
       const { status, blocked } = determineFailureStatus(event, rule, false);
-      const reason = formatFailureReason(rule, { timedOut: false, exitCode: null, spawnError, stderr: "" });
+      const reason = formatFailureReason(rule, {
+        timedOut: false,
+        aborted: true,
+        abortReason,
+        exitCode: null,
+        spawnError: null,
+        stderr: ""
+      });
       const result = {
         runId,
         timestamp,
@@ -454,6 +433,82 @@ export function createHooksEngine(options = {}) {
         exitCode: null,
         signal: null,
         timedOut: false,
+        aborted: true,
+        blocked,
+        durationMs: Math.max(0, Date.now() - startedAtMs),
+        stdout: "",
+        stderr: "",
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        error: abortReason || "aborted",
+        reason
+      };
+      recordLog(result);
+      return result;
+    }
+
+    const sanitizedPayload = redactSensitiveValue({
+      event,
+      runId,
+      timestamp,
+      cwd,
+      target,
+      hook: {
+        id: rule.id,
+        name: rule.name,
+        matcher: rule.matcher,
+        onFailure: rule.onFailure
+      },
+      context: cleanContext
+    });
+    const stdinText = `${JSON.stringify(sanitizedPayload)}\n`;
+    const childEnv = buildHookChildEnv({
+      baseEnv,
+      envAllowlist,
+      cwd,
+      event,
+      rule,
+      runId,
+      context: cleanContext
+    });
+
+    const stdoutCollector = createStreamCollector(maxOutputBytes);
+    const stderrCollector = createStreamCollector(maxOutputBytes);
+
+    let child;
+    try {
+      child = spawnManaged(rule.command, rule.args, {
+        cwd,
+        env: childEnv,
+        stdio: ["pipe", "pipe", "pipe"],
+        shell: false,
+        windowsHide: true,
+        trackProcessTree: true,
+        processLabel: `hook:${rule.id}`,
+        // POSIX 下将子进程置于独立进程组，便于 killProcessTree(-pid) 清理整棵进程树
+        detached: process.platform !== "win32",
+        ...(spawnImpl ? { spawnImpl } : {}),
+        ...(options.platform ? { platform: options.platform } : {})
+      });
+    } catch (error) {
+      const spawnError = error instanceof Error ? error.message : String(error);
+      const { status, blocked } = determineFailureStatus(event, rule, false);
+      const reason = formatFailureReason(rule, { timedOut: false, aborted: false, exitCode: null, spawnError, stderr: "" });
+      const result = {
+        runId,
+        timestamp,
+        event,
+        ruleId: rule.id,
+        ruleName: rule.name,
+        matcher: rule.matcher,
+        onFailure: rule.onFailure,
+        target,
+        ok: false,
+        status,
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        aborted: false,
         blocked,
         durationMs: Math.max(0, Date.now() - startedAtMs),
         stdout: "",
@@ -470,23 +525,57 @@ export function createHooksEngine(options = {}) {
     return await new Promise((resolve) => {
       let settled = false;
       let timedOut = false;
+      let aborted = false;
+      let abortReason = "";
       let timer = null;
       let closeGraceTimer = null;
       let killPromise = null;
 
+      const triggerTreeKill = () => {
+        if (killPromise) return;
+        const pid = child.pid;
+        killPromise = (
+          pid
+            ? Promise.resolve(killProcessTreeImpl(pid, { signal: "SIGKILL" })).catch(() => null)
+            : Promise.resolve(null)
+        ).finally(() => {
+          if (settled) return;
+          closeGraceTimer = setTimeout(() => {
+            for (const stream of [child.stdout, child.stderr, child.stdin]) {
+              try {
+                stream?.destroy?.();
+              } catch {
+                // catch-ok: ignore stream destroy race during hook termination cleanup
+              }
+            }
+            void finalize({ exitCode: null, signal: "SIGKILL", spawnError: null });
+          }, 250);
+          closeGraceTimer.unref?.();
+        });
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        aborted = true;
+        abortReason = abortSignal?.reason ? String(abortSignal.reason) : "";
+        triggerTreeKill();
+      };
+
       const finalize = async ({ exitCode, signal, spawnError }) => {
         if (settled) return;
         settled = true;
+        if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
         if (timer) clearTimeout(timer);
         if (closeGraceTimer) clearTimeout(closeGraceTimer);
         if (killPromise) {
           await killPromise;
         }
+        if (child?.pid) unregisterChild(child.pid);
 
         const out = stdoutCollector.result();
         const errOut = stderrCollector.result();
         const durationMs = Math.max(0, Date.now() - startedAtMs);
-        const succeeded = !timedOut && !spawnError && exitCode === 0;
+        const succeeded = !timedOut && !aborted && !spawnError && exitCode === 0;
 
         let status = "ok";
         let blocked = false;
@@ -497,6 +586,8 @@ export function createHooksEngine(options = {}) {
           blocked = outcome.blocked;
           reason = formatFailureReason(rule, {
             timedOut,
+            aborted,
+            abortReason,
             exitCode,
             spawnError,
             stderr: errOut.text
@@ -517,13 +608,14 @@ export function createHooksEngine(options = {}) {
           exitCode: exitCode ?? null,
           signal: signal ?? null,
           timedOut,
+          aborted,
           blocked,
           durationMs,
           stdout: out.text,
           stderr: errOut.text,
           stdoutTruncated: out.truncated,
           stderrTruncated: errOut.truncated,
-          error: spawnError ?? null,
+          error: spawnError ?? (aborted ? (abortReason || "aborted") : null),
           reason
         };
         recordLog(result);
@@ -559,28 +651,15 @@ export function createHooksEngine(options = {}) {
         void finalize({ exitCode: code, signal, spawnError: null });
       });
 
+      if (abortSignal) {
+        if (abortSignal.aborted) onAbort();
+        else abortSignal.addEventListener("abort", onAbort, { once: true });
+      }
+
       timer = setTimeout(() => {
-        if (settled) return;
+        if (settled || aborted) return;
         timedOut = true;
-        const pid = child.pid;
-        killPromise = (
-          pid
-            ? Promise.resolve(killProcessTreeImpl(pid, { signal: "SIGKILL" })).catch(() => null)
-            : Promise.resolve(null)
-        ).finally(() => {
-          if (settled) return;
-          closeGraceTimer = setTimeout(() => {
-            for (const stream of [child.stdout, child.stderr, child.stdin]) {
-              try {
-                stream?.destroy?.();
-              } catch {
-                // catch-ok: ignore stream destroy race during hook timeout cleanup
-              }
-            }
-            void finalize({ exitCode: null, signal: "SIGKILL", spawnError: null });
-          }, 250);
-          closeGraceTimer.unref?.();
-        });
+        triggerTreeKill();
       }, timeoutMs);
       timer.unref?.();
     });
@@ -588,28 +667,51 @@ export function createHooksEngine(options = {}) {
 
   /**
    * 按序执行匹配指定生命周期事件的启用 Hook 规则。
-   * 当 `event === "PreToolUse"` 且匹配规则非零退出或超时且 `onFailure === "block"` 时立即阻断返回。
+   * 当 `event === "PreToolUse"` 且匹配规则非零退出、超时或中止且 `onFailure === "block"` 时立即阻断返回。
    *
    * @param {string} event
    * @param {Record<string, any>} [context]
+   * @param {{ signal?: AbortSignal }} [runOptions]
    */
-  async function runEvent(event, context = {}) {
+  async function runEvent(event, context = {}, runOptions = {}) {
     if (!isValidHookLifecycleEvent(event)) {
       throw new Error(`Invalid hook lifecycle event "${String(event)}" (expected: ${HOOK_LIFECYCLE_EVENTS.join(", ")})`);
     }
+    const abortSignal = runOptions?.signal ?? context?.signal ?? null;
     const target = resolveHookEventTarget(event, context);
     const matchingRules = (currentConfig.hooks ?? []).filter(
       (rule) => rule.enabled && rule.event === event && matchHookPattern(rule.matcher, target)
     );
 
     const results = [];
-    for (const rule of matchingRules) {
-      const outcome = await executeSingleHook(rule, event, target, context);
+    for (let i = 0; i < matchingRules.length; i += 1) {
+      const rule = matchingRules[i];
+      if (abortSignal?.aborted && results.length > 0) {
+        // 已中止后不再继续拉起后续普通 Hook；若存在未完成的 PreToolUse block 规则则按 fail-closed 零派生阻断
+        const pendingBlockRule = event === "PreToolUse"
+          ? matchingRules.slice(i).find((r) => r.onFailure === "block")
+          : null;
+        if (pendingBlockRule) {
+          const outcome = await executeSingleHook(pendingBlockRule, event, target, context, { signal: abortSignal });
+          results.push(outcome);
+          return {
+            event,
+            blocked: true,
+            aborted: true,
+            reason: outcome.reason ?? `Blocked by PreToolUse hook "${pendingBlockRule.name}" (${pendingBlockRule.id})`,
+            matchedCount: matchingRules.length,
+            results
+          };
+        }
+        break;
+      }
+      const outcome = await executeSingleHook(rule, event, target, context, { signal: abortSignal });
       results.push(outcome);
       if (event === "PreToolUse" && outcome.blocked) {
         return {
           event,
           blocked: true,
+          ...(outcome.aborted ? { aborted: true } : {}),
           reason: outcome.reason ?? `Blocked by PreToolUse hook "${rule.name}" (${rule.id})`,
           matchedCount: matchingRules.length,
           results
@@ -617,9 +719,11 @@ export function createHooksEngine(options = {}) {
       }
     }
 
+    const wasAborted = Boolean(abortSignal?.aborted) || results.some((r) => r.aborted);
     return {
       event,
       blocked: false,
+      ...(wasAborted ? { aborted: true } : {}),
       reason: null,
       matchedCount: matchingRules.length,
       results

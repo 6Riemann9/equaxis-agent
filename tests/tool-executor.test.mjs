@@ -90,3 +90,96 @@ test("executes tasks through unified ToolOutcome contract and enforces declarati
   assert.equal(contractPlan.failed[0].outcome.ok, false);
   assert.match(contractPlan.failed[0].error, /RESULT_INCOMPLETE/);
 });
+
+test("Promise.race times out non-cooperative executors, stops later waves, and compensates prior waves", async () => {
+  const executedIds = [];
+  const compensated = [];
+  const startedAt = Date.now();
+  const result = await executeToolPlan(
+    [
+      { id: "step-0-write", toolName: "write", readOnly: false, compensationKey: "undo-write", priority: 10 },
+      { id: "step-1-hang", toolName: "read", readOnly: true, dependsOn: ["step-0-write"] },
+      { id: "step-2-after", toolName: "write", readOnly: false, dependsOn: ["step-0-write"], priority: -1 }
+    ],
+    async (task) => {
+      executedIds.push(task.id);
+      if (task.id === "step-1-hang") {
+        // 故意忽略 signal 永不 resolve，验证 Promise.race 超时保护
+        return await new Promise(() => {});
+      }
+      return "ok";
+    },
+    {
+      timeoutMs: 60,
+      compensators: {
+        "undo-write": async (task) => {
+          compensated.push(task.id);
+        }
+      }
+    }
+  );
+  assert.ok(Date.now() - startedAt < 2000, "non-cooperative executor must be interrupted promptly by timeout");
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.failed[0].task.id, "step-1-hang");
+  assert.equal(result.failed[0].status, "cancelled");
+  assert.equal(executedIds.includes("step-2-after"), false, "subsequent wave must not execute after timeout cancellation");
+  assert.deepEqual(compensated, ["step-0-write"], "completed wave must be compensated after timeout cancellation");
+});
+
+test("dynamic plan errors still trigger rollback compensation in reverse order", async () => {
+  const compensated = [];
+  await assert.rejects(
+    () =>
+      executeToolPlan(
+        [{ id: "create-a", toolName: "write", readOnly: false, compensationKey: "cleanup" }],
+        async () => "created",
+        {
+          compensators: { cleanup: async (task) => compensated.push(task.id) },
+          replan: () => [{ id: "create-a", toolName: "read" }]
+        }
+      ),
+    (err) => /duplicate task/.test(err.message) && err.compensation?.length === 1
+  );
+  assert.deepEqual(compensated, ["create-a"]);
+});
+
+test("serializes undeclared write tasks and deduplicates same-wave identical idempotencyKey", async () => {
+  let activeWrites = 0;
+  let peakWrites = 0;
+  const writePlan = await executeToolPlan(
+    [
+      { id: "w1", toolName: "write" },
+      { id: "w2", toolName: "edit" }
+    ],
+    async () => {
+      activeWrites += 1;
+      peakWrites = Math.max(peakWrites, activeWrites);
+      await sleep(15);
+      activeWrites -= 1;
+      return "written";
+    },
+    { maxConcurrency: 4 }
+  );
+  assert.equal(writePlan.status, "completed");
+  assert.equal(peakWrites, 1, "undeclared write/edit tasks must not execute concurrently in the same wave");
+
+  let readExecutions = 0;
+  const dedupPlan = await executeToolPlan(
+    [
+      { id: "r1", toolName: "read", idempotencyKey: "same-wave-key" },
+      { id: "r2", toolName: "read", idempotencyKey: "same-wave-key" }
+    ],
+    async () => {
+      readExecutions += 1;
+      await sleep(20);
+      return { payload: "shared" };
+    },
+    { maxConcurrency: 4 }
+  );
+  assert.equal(dedupPlan.status, "completed");
+  assert.equal(readExecutions, 1, "same-wave tasks sharing idempotencyKey must only execute once");
+  assert.deepEqual(
+    dedupPlan.completed.map((item) => item.status).sort(),
+    ["completed", "deduplicated"]
+  );
+});

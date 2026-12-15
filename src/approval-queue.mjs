@@ -12,12 +12,14 @@
  *   approvals/decisions/<requestId>.json  { requestId, decision: "approve" | "deny", decidedAt }
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
   listProjectRuntimeCandidateDirs,
   resolveProjectRuntimeDir
 } from "#protocol/equaxis-paths";
+import { renameSyncWithRetry } from "#sandbox/workspace-guard";
 
 function safeId(value) {
   return String(value).replace(/[^A-Za-z0-9_.-]/g, "_");
@@ -61,12 +63,45 @@ function listJson(dir) {
     .filter(Boolean);
 }
 
+function writeJsonAtomic(dirPath, filePath, payload, { exclusive = false, renameSyncImpl = null } = {}) {
+  fs.mkdirSync(dirPath, { recursive: true });
+  const tmpPath = path.join(dirPath, `.approval-${process.pid}-${crypto.randomUUID()}.tmp`);
+  const renameOpts = renameSyncImpl ? { renameSyncImpl, baseDelayMs: 1 } : undefined;
+  try {
+    fs.writeFileSync(tmpPath, payload, { encoding: "utf8", flag: "wx" });
+    if (exclusive) {
+      // 独占发布：linkSync 在目标已存在时原子抛 EEXIST，且避免 fs.watch 读到半截 JSON
+      try {
+        fs.linkSync(tmpPath, filePath);
+        return filePath;
+      } catch (err) {
+        if (err?.code === "EEXIST") throw err;
+        if (fs.existsSync(filePath)) {
+          const existsErr = new Error(`EEXIST: file already exists, open '${filePath}'`);
+          existsErr.code = "EEXIST";
+          throw existsErr;
+        }
+        renameSyncWithRetry(tmpPath, filePath, renameOpts);
+        return filePath;
+      }
+    }
+    renameSyncWithRetry(tmpPath, filePath, renameOpts);
+    return filePath;
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // catch-ok: best-effort cleanup of temp approval file
+    }
+  }
+}
+
 export function writeApprovalRequest(projectRoot, traceDir, request) {
   const root = approvalRoot(projectRoot, traceDir);
-  fs.mkdirSync(path.join(root, "requests"), { recursive: true });
+  const requestsDir = path.join(root, "requests");
   const filePath = approvalRequestPath(root, request.requestId);
   const risk = typeof request.risk === "string" && request.risk.trim() ? request.risk.trim() : undefined;
-  fs.writeFileSync(filePath, JSON.stringify({
+  const payload = JSON.stringify({
     requestId: request.requestId,
     ...(typeof request.toolCallId === "string" && request.toolCallId ? { toolCallId: request.toolCallId } : {}),
     toolName: request.toolName,
@@ -74,14 +109,14 @@ export function writeApprovalRequest(projectRoot, traceDir, request) {
     reason: request.reason ?? "",
     ...(risk ? { risk } : {}),
     requestedAt: new Date().toISOString()
-  }, null, 2), "utf8");
-  return filePath;
+  }, null, 2);
+  return writeJsonAtomic(requestsDir, filePath, payload);
 }
 
 export function writeApprovalDecision(projectRoot, traceDir, requestId, decision, meta = null) {
   if (decision !== "approve" && decision !== "deny") throw new Error("decision must be approve or deny");
   const root = approvalRoot(projectRoot, traceDir);
-  fs.mkdirSync(path.join(root, "decisions"), { recursive: true });
+  const decisionsDir = path.join(root, "decisions");
   const filePath = approvalDecisionPath(root, requestId);
   const record = {
     requestId,
@@ -94,11 +129,10 @@ export function writeApprovalDecision(projectRoot, traceDir, requestId, decision
       ? { note: meta.note.trim().slice(0, 500) }
       : {})
   };
-  fs.writeFileSync(filePath, JSON.stringify(record, null, 2), {
-    encoding: "utf8",
-    flag: meta?.exclusive ? "wx" : "w"
+  return writeJsonAtomic(decisionsDir, filePath, JSON.stringify(record, null, 2), {
+    exclusive: Boolean(meta?.exclusive),
+    renameSyncImpl: meta?.renameSyncImpl ?? null
   });
-  return filePath;
 }
 
 /** Pending requests = requests without a decision file. */

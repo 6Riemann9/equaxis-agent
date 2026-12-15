@@ -6,8 +6,17 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
-import { describeWindowsSandboxShell } from "#sandbox/windows-shell-hints";
+import { getWorkspaceTelemetryHub, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
+import { trustWorkspace } from "../src/workspace-trust.mjs";
+import {
+  POWERSHELL_PARSER_ERROR_RE,
+  POWERSHELL_SYNTAX_DIAGNOSTIC_HINT,
+  WINDOWS_POWERSHELL_SANDBOX_NOTE,
+  describeWindowsSandboxShell,
+  shouldEmitWindowsPowerShellHint
+} from "#sandbox/windows-shell-hints";
 import {
   adaptCommandForWindowsPowerShell,
   analyzeEscalationFromResult,
@@ -15,6 +24,7 @@ import {
   createSandboxSession,
   resolveDefaultBashShell,
   resolveDefaultPowerShell,
+  resolveNativeAccelerator,
   wrapCommandForWindowsSandboxPowerShell
 } from "#sandbox";
 
@@ -427,4 +437,260 @@ test("sandbox.ts 在 Zen / host 模式下不注入 Windows PowerShell 5.1 提示
     await fn({ reason: "startup" }, ctx);
   }
   assert.equal(statuses.get("sandbox"), "sbx:off(zen)");
+});
+
+test("P0-9: PowerShell 5.1 heredoc 中英文报错匹配、替代方案提示与 #Requires / param( 免破坏 preamble", async (t) => {
+  // 1) 中英文 heredoc 报错与 RedirectionNotSupported 全部命中
+  const heredocErrors = [
+    "所在位置 行:1 字符: 10\n+ python - <<'PY'\n+          ~\n为将来使用保留了“<”运算符。\n    + FullyQualifiedErrorId : RedirectionNotSupported",
+    "“<”运算符是为将来使用而保留的。",
+    "At line:1 char:10\nThe '<' operator is reserved for future use.\n    + FullyQualifiedErrorId : RedirectionNotSupported"
+  ];
+  for (const errText of heredocErrors) {
+    assert.equal(POWERSHELL_PARSER_ERROR_RE.test(errText), true, `POWERSHELL_PARSER_ERROR_RE must match: ${errText}`);
+    assert.equal(shouldEmitWindowsPowerShellHint("python - <<'PY'\nprint(1)\nPY", errText), true);
+  }
+
+  // 2) shouldEmitWindowsPowerShellHint 识别未加引号的 << / <<< heredoc 且不误伤引号内 <<
+  assert.equal(shouldEmitWindowsPowerShellHint("python - <<'PY'\nprint(1)\nPY", ""), true);
+  assert.equal(shouldEmitWindowsPowerShellHint("cat <<EOF\nhello\nEOF", ""), true);
+  assert.equal(shouldEmitWindowsPowerShellHint('grep foo <<< "foo"', ""), true);
+  assert.equal(shouldEmitWindowsPowerShellHint('node -e "console.log(1 << 2)"', "AssertionError"), false);
+
+  // 3) 诊断提示包含明确的 PowerShell here-string / 脚本文件替代方案
+  assert.match(POWERSHELL_SYNTAX_DIAGNOSTIC_HINT, /@'\s*\.\.\.\s*'@|脚本文件/);
+  assert.match(WINDOWS_POWERSHELL_SANDBOX_NOTE, /@'\s*\.\.\.\s*'@|script file/i);
+
+  // 4) wrapCommandForWindowsSandboxPowerShell 跳过 #Requires 与 param( 脚本的 preamble 注入
+  const reqScript = "#Requires -Version 5.1\nWrite-Output ok";
+  assert.equal(wrapCommandForWindowsSandboxPowerShell(reqScript), reqScript);
+
+  const paramScript = 'param([string]$Name = "equaxis")\nWrite-Output $Name';
+  assert.equal(wrapCommandForWindowsSandboxPowerShell(paramScript), paramScript);
+
+  const attrParamScript = "# header comment\n<# block #>\n[CmdletBinding()]\nparam([int]$N = 1)\nWrite-Output $N";
+  assert.equal(wrapCommandForWindowsSandboxPowerShell(attrParamScript), attrParamScript);
+
+  // 普通命令依然注入 preamble
+  assert.match(wrapCommandForWindowsSandboxPowerShell("Write-Output ok"), /UTF8Encoding/);
+
+  // 5) session.createPiBashOperations 透传真实 effectiveShell / routedToPowerShell，并在 heredoc 中文错时输出替代提示
+  const root = createTempTree(t, "equaxis-p0-9-heredoc-");
+  const session = createSandboxSession({
+    platform: "win32",
+    baseEnv: { PATH: "", SystemRoot: "C:\\Windows" },
+    existsSyncImpl: () => false,
+    probeImpl: async () => ({
+      platform: "win32",
+      currentlySandboxed: false,
+      tiers: [],
+      byTier: {
+        host: { tier: "host", engine: "host", available: true, kernelIsolated: false },
+        "os-sandbox": {
+          tier: "os-sandbox",
+          engine: "windows-restricted-token",
+          binary: "C:\\mock\\equaxis-native.exe",
+          available: true,
+          kernelIsolated: true
+        }
+      }
+    }),
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.pid = 9601;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      queueMicrotask(() => {
+        child.stdout.end("");
+        child.stderr.end("为将来使用保留了“<”运算符。\nFullyQualifiedErrorId : RedirectionNotSupported");
+        child.emit("close", 1, null);
+      });
+      return child;
+    }
+  });
+  t.after(() => session.dispose());
+
+  const events = [];
+  const ops = session.createPiBashOperations({
+    resolveSpec: (cwd) =>
+      createSandboxSpec({ cwd, projectRoot: root, tier: "os-sandbox", writablePaths: [root], network: "full" }),
+    resolveShell: () => ({ shell: "C:\\Program Files\\Git\\bin\\bash.exe", args: ["-c"], kind: "bash" }),
+    onExecutionEvent: (ev) => events.push(ev)
+  });
+
+  const chunks = [];
+  const out = await ops.exec("python - <<'PY'\nprint(1)\nPY", root, {
+    onData: (buf) => chunks.push(buf.toString("utf8"))
+  });
+  assert.equal(out.exitCode, 1);
+  assert.equal(out.effectiveShell, "powershell");
+  assert.equal(out.routedToPowerShell, true);
+  assert.match(String(out.diagnostic ?? ""), /@'\s*\.\.\.\s*'@/);
+  assert.match(chunks.join(""), /@'\s*\.\.\.\s*'@/);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].effectiveShell, "powershell");
+  assert.equal(events[0].routedToPowerShell, true);
+  assert.equal(events[0].result.effectiveShell, "powershell");
+  assert.equal(events[0].result.routedToPowerShell, true);
+
+  // host 模式下直接跑 Git Bash 时透传 effectiveShell: "bash", routedToPowerShell: false
+  const hostEvents = [];
+  const hostOps = session.createPiBashOperations({
+    resolveSpec: (cwd) =>
+      createSandboxSpec({ cwd, projectRoot: root, tier: "host", writablePaths: [root], network: "full" }),
+    resolveShell: () => ({ shell: "C:\\Program Files\\Git\\bin\\bash.exe", args: ["-c"], kind: "bash" }),
+    onExecutionEvent: (ev) => hostEvents.push(ev)
+  });
+  const hostOut = await hostOps.exec("echo ok", root, {});
+  assert.equal(hostOut.effectiveShell, "bash");
+  assert.equal(hostOut.routedToPowerShell, false);
+  assert.equal(hostEvents[0].effectiveShell, "bash");
+  assert.equal(hostEvents[0].routedToPowerShell, false);
+});
+
+test("P0-9: sandbox.ts 在 session_start / 模式切换 / /sandbox tier 变更时动态刷新 bash 元数据", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Windows os-sandbox bash tool metadata refresh test");
+    return;
+  }
+
+  const root = createTempTree(t, "equaxis-p0-9-meta-refresh-");
+  fs.mkdirSync(path.join(root, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, ".pi", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, sandbox: { enabled: true, defaultTier: "os-sandbox" } }),
+    "utf8"
+  );
+
+  const prevDesktopMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  const prevHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(root, ".equaxis-home");
+  delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  t.after(() => {
+    if (prevDesktopMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+    else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevDesktopMode;
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+  });
+
+  const modUrl = pathToFileURL(path.resolve(".pi/extensions/sandbox.ts")).href;
+  const { default: equaxisSandbox } = await import(`${modUrl}?v=p0-9-refresh`);
+
+  const tools = new Map();
+  const commands = new Map();
+  const handlers = new Map();
+  const statuses = new Map();
+  const mockPi = {
+    registerTool: (def) => tools.set(def.name, def),
+    registerCommand: (name, def) => commands.set(name, def),
+    on: (ev, fn) => {
+      if (!handlers.has(ev)) handlers.set(ev, []);
+      handlers.get(ev).push(fn);
+    }
+  };
+  equaxisSandbox(mockPi);
+
+  const metaText = () => {
+    const def = tools.get("bash");
+    return [def?.description ?? "", def?.promptSnippet ?? "", ...(def?.promptGuidelines ?? [])].join("\n");
+  };
+
+  const ctx = {
+    cwd: root,
+    hasUI: true,
+    ui: {
+      setStatus: (key, val) => statuses.set(key, val),
+      notify: () => {}
+    }
+  };
+
+  // 1) session_start 在 os-sandbox 下注入 PowerShell 提示
+  for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "startup" }, ctx);
+  assert.match(metaText(), /PowerShell/i);
+  assert.equal(statuses.get("sandbox"), "sbx:os-sandbox");
+
+  // 2) 运行时切换 /sandbox tier host 立即移除 PowerShell 提示
+  await commands.get("sandbox").handler("tier host", ctx);
+  assert.equal(/Windows os-sandbox uses/i.test(metaText()), false);
+  assert.equal(statuses.get("sandbox"), "sbx:host");
+
+  // 3) 切回 /sandbox tier os-sandbox 重新注入 PowerShell 提示
+  await commands.get("sandbox").handler("tier os-sandbox", ctx);
+  assert.match(metaText(), /Windows os-sandbox uses/i);
+
+  // 4) session_start 重置 tierOverride 后切换至 zen 模式并触发 before_agent_start，刷新元数据与状态
+  for (const fn of handlers.get("session_start") ?? []) await fn({ reason: "startup" }, ctx);
+  process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = "zen";
+  for (const fn of handlers.get("before_agent_start") ?? []) await fn({}, ctx);
+  assert.equal(/Windows os-sandbox uses/i.test(metaText()), false);
+  assert.equal(statuses.get("sandbox"), "sbx:off(zen)");
+});
+
+test("P0-9: sandbox.ts sandbox_exec 遥测记录 Windows os-sandbox 路由后的真实 shellUsed 与 routedToPowerShell", async (t) => {
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  if (process.platform !== "win32" || !resolveNativeAccelerator({ repoRoot }).available) {
+    t.skip("requires win32 with built equaxis-native.exe");
+    return;
+  }
+
+  const ws = createTempTree(t, "equaxis-p0-9-trace-shell-");
+  const prevHome = process.env.EQUAXIS_HOME;
+  const prevPermMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  const prevExecEnv = process.env.EQUAXIS_DESKTOP_EXECUTION_ENV;
+  process.env.EQUAXIS_HOME = path.join(ws, ".equaxis-home");
+  delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  delete process.env.EQUAXIS_DESKTOP_EXECUTION_ENV;
+  trustWorkspace(ws);
+
+  fs.mkdirSync(path.join(ws, ".pi"), { recursive: true });
+  fs.writeFileSync(
+    path.join(ws, ".pi", "equaxis.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      sandbox: { enabled: true, defaultTier: "os-sandbox", network: { policy: "full" } }
+    }),
+    "utf8"
+  );
+
+  let sbxExt;
+  t.after(async () => {
+    for (const h of sbxExt?.handlers?.get("session_shutdown") ?? []) {
+      await h({}, { cwd: ws, hasUI: false });
+    }
+    await resetTelemetryHubs();
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    if (prevPermMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+    else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevPermMode;
+    if (prevExecEnv === undefined) delete process.env.EQUAXIS_DESKTOP_EXECUTION_ENV;
+    else process.env.EQUAXIS_DESKTOP_EXECUTION_ENV = prevExecEnv;
+  });
+
+  const loaded = await discoverAndLoadExtensions(
+    [path.join(repoRoot, ".pi", "extensions", "sandbox.ts")],
+    ws,
+    path.join(ws, ".pi", "agent")
+  );
+  assert.deepEqual(loaded.errors, []);
+  sbxExt = loaded.extensions.find((e) => path.basename(e.path) === "sandbox.ts");
+  assert.ok(sbxExt);
+
+  const ctx = {
+    cwd: ws,
+    hasUI: false,
+    sessionManager: { getSessionId: () => "p0-9-shell-trace", getBranch: () => [], getSessionFile: () => undefined },
+    ui: { setStatus: () => {}, notify: () => {} }
+  };
+  for (const h of sbxExt.handlers.get("session_start") ?? []) await h({ reason: "startup" }, ctx);
+
+  const bashTool = sbxExt.tools.get("bash");
+  const expectedPsKind = resolveDefaultPowerShell().kind;
+  await bashTool.definition.execute("tc-p09-sbx-ps", { command: "Write-Output ok" }, undefined, undefined, ctx);
+
+  const hub = getWorkspaceTelemetryHub(ws);
+  const sbxExecEvents = hub.query({ source: "sandbox", event: "sandbox_exec" });
+  const routedEv = sbxExecEvents.find((e) => e.data?.toolCallId === "tc-p09-sbx-ps");
+  assert.ok(routedEv, "expected sandbox_exec trace event");
+  assert.equal(routedEv.data.shellUsed, expectedPsKind, "shellUsed must reflect actual routed PowerShell, not hardcoded bash");
+  assert.equal(routedEv.data.routedToPowerShell, true);
 });

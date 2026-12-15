@@ -32,3 +32,15 @@ test("isolates high-risk tasks and rejects cycles", () => {
     { id: "b", toolName: "read", dependsOn: ["a"] }
   ]), /cycle/);
 });
+
+test("serializes undeclared write and unknown tools instead of blindly parallelizing them", () => {
+  const plan = scheduleTools([
+    { id: "r1", toolName: "read" },
+    { id: "r2", toolName: "grep" },
+    { id: "w1", toolName: "write" },
+    { id: "w2", toolName: "edit" },
+    { id: "u1", toolName: "custom_mutate" }
+  ], { maxConcurrency: 4 });
+  assert.deepEqual(plan.waves[0].tasks.map((t) => t.id), ["r1", "r2"]);
+  assert.deepEqual(plan.waves.slice(1).map((w) => w.tasks.map((t) => t.id)), [["u1"], ["w1"], ["w2"]]);
+});
