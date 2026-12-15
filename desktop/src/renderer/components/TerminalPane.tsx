@@ -3,109 +3,106 @@ import { createPortal } from "react-dom";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Check, ChevronRight, Eraser, MoreHorizontal, Plus, RotateCcw, Send, X } from "lucide-react";
-import type { BrandThemeId } from "@shared/protocol";
 import {
-  decodeBase64ToUint8Array,
-  encodeUtf8ToBase64,
-  getDesktopClient
-} from "../lib/client";
+  Check, ChevronRight, ClipboardPaste, Copy, Eraser, MoreHorizontal, Plus, RotateCcw, Send, TextSelect, X
+} from "lucide-react";
+import type { EquaxisDesktopApi } from "@shared/protocol";
+import { clampFloatingPosition } from "../lib/chat-interactions";
+import { decodeBase64ToUint8Array, encodeUtf8ToBase64, getDesktopClient } from "../lib/client";
 import { selectByLocale, useT, type Locale } from "../lib/i18n";
 import { useImeSafeEnter } from "../lib/useImeSafeEnter";
+import { useMenuNavigation } from "../lib/useMenuNavigation";
 import {
-  TERMINAL_SHELL_OPTIONS,
-  classifyWindowsTerminalKey,
-  readTerminalPrefs,
-  sanitizeTerminalReplayOutput,
-  writeTerminalPrefs,
-  type TerminalPrefs,
-  type TerminalShellId
+  TERMINAL_SHELL_OPTIONS, classifyTerminalKey, clearSyncedPtySize, clearTerminalReplaySnapshot,
+  extractTerminalBufferSnapshot, formatTerminalReplayForWrite, getTerminalShortcutLabels, getXtermTheme,
+  hasTerminalReplaySnapshot, isConptyReplayRedrawFrame, pruneTerminalReplaySnapshots, readTerminalPrefs, readTerminalReplaySnapshot,
+  recordSyncedPtySize, resolveTerminalPlatform, sanitizeTerminalReplayOutput, saveTerminalReplaySnapshot,
+  syncPtySizeIfNeeded, writeTerminalPrefs, type TerminalPrefs, type TerminalShellId
 } from "../lib/terminal-helpers";
 import { buildCodeFontStack, useDesktopStore, type TerminalTabItem } from "../store/useDesktopStore";
 import { EquaxisSelect } from "./ui/EquaxisSelect";
 
 export type { TerminalPrefs };
 
-const OBSIDIAN_XTERM_THEME = {
-  background: "#191B20",
-  foreground: "#ECE9E2",
-  cursor: "#7DCFB6",
-  cursorAccent: "#191B20",
-  selectionBackground: "rgba(125, 207, 182, 0.22)",
-  black: "#16181D",
-  red: "#EE8488",
-  green: "#5CD6A8",
-  yellow: "#E8B86D",
-  blue: "#8AB4E8",
-  magenta: "#C49BF8",
-  cyan: "#7DCFB6",
-  white: "#ECE9E2",
-  brightBlack: "#828A9E",
-  brightRed: "#F9B2B5",
-  brightGreen: "#86E6C3",
-  brightYellow: "#F5D08A",
-  brightBlue: "#A6C8F2",
-  brightMagenta: "#D7B8FB",
-  brightCyan: "#9CE0CC",
-  brightWhite: "#FAF8F3"
-};
-
-const CELADON_XTERM_THEME = {
-  background: "#FBFCFD",
-  foreground: "#16222E",
-  cursor: "#2E6485",
-  cursorAccent: "#FBFCFD",
-  selectionBackground: "rgba(46, 100, 133, 0.20)",
-  black: "#16222E",
-  red: "#B83B2D",
-  green: "#2B7A62",
-  yellow: "#9E6514",
-  blue: "#2E6485",
-  magenta: "#7C3AED",
-  cyan: "#3A6E8C",
-  white: "#E5ECF0",
-  brightBlack: "#5E7284",
-  brightRed: "#C44536",
-  brightGreen: "#30A46C",
-  brightYellow: "#B45309",
-  brightBlue: "#24526E",
-  brightMagenta: "#9333EA",
-  brightCyan: "#2E6485",
-  brightWhite: "#FFFFFF"
-};
-
-const ATELIER_XTERM_THEME = {
-  background: "#F7F5EF",
-  foreground: "#1B1916",
-  cursor: "#A8411D",
-  cursorAccent: "#F7F5EF",
-  selectionBackground: "rgba(168, 65, 29, 0.18)",
-  black: "#1B1916",
-  red: "#B94227",
-  green: "#2E7D5B",
-  yellow: "#9C5B0A",
-  blue: "#376D96",
-  magenta: "#8B5CF6",
-  cyan: "#376D96",
-  white: "#EBE8E0",
-  brightBlack: "#766E63",
-  brightRed: "#A8411D",
-  brightGreen: "#2E7D5B",
-  brightYellow: "#B45309",
-  brightBlue: "#2E6485",
-  brightMagenta: "#9333EA",
-  brightCyan: "#2E7D5B",
-  brightWhite: "#FCFBF8"
-};
-
-function getXtermTheme(brandTheme: BrandThemeId) {
-  if (brandTheme === "celadon") return CELADON_XTERM_THEME;
-  if (brandTheme === "atelier") return ATELIER_XTERM_THEME;
-  return OBSIDIAN_XTERM_THEME;
-}
-
 // 防止跨组件切换或 StrictMode 重复创建 PTY
 const pendingPtySpawns = new Set<string>();
+
+/**
+ * 优先通过受信任 Electron IPC / Bridge 通道读取剪贴板文本，失败或不可用时回退浏览器 Clipboard API。
+ */
+export async function readTerminalClipboardText(
+  api: Pick<EquaxisDesktopApi, "clipboardReadText"> = getDesktopClient()
+): Promise<string> {
+  if (typeof api.clipboardReadText === "function") {
+    try {
+      const text = await api.clipboardReadText();
+      if (typeof text === "string") {
+        return text;
+      }
+    } catch {
+      // catch-ok: Electron 主进程或 Bridge 剪贴板读取失败时回退至浏览器 Clipboard API
+    }
+  }
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
+    try {
+      return await navigator.clipboard.readText();
+    } catch {
+      // catch-ok: 浏览器环境剪贴板读取被拒或无焦点时返回空字符串，避免阻断终端交互
+    }
+  }
+  return "";
+}
+
+/**
+ * 优先通过受信任 Electron IPC / Bridge 通道写入剪贴板文本，失败或不可用时回退浏览器 Clipboard API。
+ */
+export async function writeTerminalClipboardText(
+  text: string,
+  api: Pick<EquaxisDesktopApi, "clipboardWriteText"> = getDesktopClient()
+): Promise<boolean> {
+  if (!text) return false;
+  if (typeof api.clipboardWriteText === "function") {
+    try {
+      await api.clipboardWriteText(text);
+      return true;
+    } catch {
+      // catch-ok: Electron 主进程或 Bridge 剪贴板写入失败时回退至浏览器 Clipboard API
+    }
+  }
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // catch-ok: 浏览器环境剪贴板写入被拒时静默降级，避免中断终端操作
+    }
+  }
+  return false;
+}
+
+interface TerminalSurfaceHandlers {
+  clear: () => void;
+  selectAll: () => void;
+  copySelection: (overrideText?: string) => Promise<boolean>;
+  paste: () => Promise<void>;
+  focus: () => void;
+}
+
+interface TerminalContextMenuOpenPayload {
+  tabId: string;
+  clientX: number;
+  clientY: number;
+  hasSelection: boolean;
+  selectedText: string;
+}
+
+interface TerminalContextMenuState {
+  tabId: string;
+  left: number;
+  top: number;
+  hasSelection: boolean;
+  selectedText: string;
+}
 
 interface TerminalSurfaceProps {
   tab: TerminalTabItem;
@@ -113,7 +110,9 @@ interface TerminalSurfaceProps {
   paneVisible: boolean;
   compact?: boolean;
   prefs: TerminalPrefs;
-  registerClearHandler: (tabId: string, fn: () => void) => void;
+  registerSurfaceHandlers: (tabId: string, handlers: TerminalSurfaceHandlers) => void;
+  onCopied: () => void;
+  onOpenContextMenu: (payload: TerminalContextMenuOpenPayload) => void;
 }
 
 const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
@@ -122,7 +121,9 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   paneVisible,
   compact = false,
   prefs,
-  registerClearHandler
+  registerSurfaceHandlers,
+  onCopied,
+  onOpenContextMenu
 }) => {
   const brandTheme = useDesktopStore((s) => s.brandTheme);
   const codeFont = useDesktopStore((s) => s.settings.code.codeFont);
@@ -137,6 +138,12 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   const ptyIdRef = useRef<string | null>(tab.ptyId);
   const prefsRef = useRef<TerminalPrefs>(prefs);
   prefsRef.current = prefs;
+  const registerSurfaceHandlersRef = useRef(registerSurfaceHandlers);
+  registerSurfaceHandlersRef.current = registerSurfaceHandlers;
+  const onCopiedRef = useRef(onCopied);
+  onCopiedRef.current = onCopied;
+  const onOpenContextMenuRef = useRef(onOpenContextMenu);
+  onOpenContextMenuRef.current = onOpenContextMenu;
 
   useEffect(() => {
     ptyIdRef.current = tab.ptyId;
@@ -152,7 +159,8 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
 
     const api = getDesktopClient();
     const initialPrefs = prefsRef.current;
-    const isWindows = typeof navigator !== "undefined" && /win/i.test(navigator.userAgent);
+    const platform = resolveTerminalPlatform(api.platform);
+    const isWindows = platform === "win32";
     const term = new Terminal({
       cursorStyle: initialPrefs.cursorStyle,
       cursorBlink: initialPrefs.cursorBlink,
@@ -168,20 +176,70 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     term.loadAddon(fitAddon);
     term.open(el);
 
-    // Bind to xterm's own surface, keeping keyboard focus in its built-in textarea.
+    let disposed = false;
+    let pasteInFlight = false;
+    let suppressNativePasteUntil = 0;
+
+    const copySelectionToClipboard = async (overrideText?: string): Promise<boolean> => {
+      const selected = overrideText !== undefined ? overrideText : term.getSelection();
+      if (!selected) return false;
+      const ok = await writeTerminalClipboardText(selected, api);
+      if (!disposed) {
+        term.clearSelection();
+        if (ok) {
+          onCopiedRef.current();
+        }
+      }
+      return ok;
+    };
+
+    const pasteFromClipboard = async (): Promise<void> => {
+      if (disposed || pasteInFlight) return;
+      pasteInFlight = true;
+      suppressNativePasteUntil = Date.now() + 400;
+      try {
+        const text = await readTerminalClipboardText(api);
+        if (!disposed && text) {
+          term.paste(text);
+        }
+      } finally {
+        pasteInFlight = false;
+      }
+    };
+
+    // Capture phase on xterm's surface so native rightClickHandler won't move hidden textarea or pop OS menu.
     const surface = term.element ?? el;
     const handleContextMenu = (event: MouseEvent) => {
       event.preventDefault();
-      if (term.hasSelection()) {
-        const selected = term.getSelection();
-        if (selected && navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(selected).catch(() => undefined);
-        }
-        term.clearSelection();
-      }
+      event.stopPropagation();
+      const hasSelection = term.hasSelection();
+      const selectedText = hasSelection ? term.getSelection() : "";
       term.focus();
+      onOpenContextMenuRef.current({
+        tabId: tab.id,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        hasSelection,
+        selectedText
+      });
     };
-    surface.addEventListener("contextmenu", handleContextMenu);
+    const handleNativePaste = (event: ClipboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+      if (disposed) return;
+      if (Date.now() < suppressNativePasteUntil || pasteInFlight) {
+        return;
+      }
+      const clipboardText = event.clipboardData?.getData("text/plain") ?? "";
+      if (clipboardText) {
+        term.paste(clipboardText);
+        return;
+      }
+      void pasteFromClipboard();
+    };
+    surface.addEventListener("contextmenu", handleContextMenu, true);
+    surface.addEventListener("paste", handleNativePaste, true);
 
     // Safe WebGL acceleration with canvas/DOM fallback
     try {
@@ -198,13 +256,75 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       // WebGL unavailable or blocked; default renderer remains active
     }
 
+    const textDecoder = new TextDecoder("utf-8", { fatal: false });
+    let pendingOutput = "";
+    let pendingPtyId: string | null = null;
+    let outputFlushTimer: number | null = null;
+    let ptyResizeTimer: number | null = null;
+    let suppressReplayClearUntil = 0;
+    let replayGuardUntil = 0;
+
+    const flushPendingOutput = () => {
+      if (outputFlushTimer !== null) {
+        window.clearTimeout(outputFlushTimer);
+        outputFlushTimer = null;
+      }
+      if (pendingOutput && pendingPtyId) {
+        const chunk = sanitizeTerminalReplayOutput(pendingOutput);
+        const pid = pendingPtyId;
+        pendingOutput = "";
+        if (chunk) {
+          appendTerminalOutput(pid, chunk);
+        }
+      }
+    };
+
+    const clearTerminalAndCache = () => {
+      pendingOutput = "";
+      pendingPtyId = null;
+      if (outputFlushTimer !== null) {
+        window.clearTimeout(outputFlushTimer);
+        outputFlushTimer = null;
+      }
+      term.write("\u001b[2J\u001b[3J\u001b[H");
+      term.clear();
+      clearTerminalReplaySnapshot(tab.id);
+      useDesktopStore.setState((state) => ({
+        terminalTabs: state.terminalTabs.map((item) =>
+          item.id === tab.id ? { ...item, recentOutput: "" } : item
+        )
+      }));
+    };
+
+    const schedulePtyResize = (pid: string, cols: number, rows: number) => {
+      if (compact) return;
+      if (ptyResizeTimer !== null) {
+        window.clearTimeout(ptyResizeTimer);
+      }
+      ptyResizeTimer = window.setTimeout(() => {
+        ptyResizeTimer = null;
+        if (disposed || ptyIdRef.current !== pid) return;
+        const nextCols = Math.max(40, term.cols || cols || 80);
+        const nextRows = Math.max(10, term.rows || rows || 24);
+        const resized = syncPtySizeIfNeeded(pid, nextCols, nextRows, (payload) => api.ptyResize(payload));
+        if (resized && Date.now() < replayGuardUntil) {
+          suppressReplayClearUntil = Math.max(suppressReplayClearUntil, Date.now() + 800);
+        }
+      }, 280);
+    };
+
     termRef.current = term;
     fitRef.current = fitAddon;
-    registerClearHandler(tab.id, () => term.clear());
+    registerSurfaceHandlersRef.current(tab.id, {
+      clear: clearTerminalAndCache,
+      selectAll: () => term.selectAll(),
+      copySelection: copySelectionToClipboard,
+      paste: pasteFromClipboard,
+      focus: () => term.focus()
+    });
 
-    let disposed = false;
     term.attachCustomKeyEventHandler((ev) => {
-      const action = classifyWindowsTerminalKey(
+      const action = classifyTerminalKey(
         {
           key: ev.key,
           ctrlKey: ev.ctrlKey,
@@ -214,58 +334,39 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
           type: ev.type
         },
         term.hasSelection(),
-        isWindows
+        platform
       );
+      if (action === "noop") {
+        ev.preventDefault();
+        return false;
+      }
       if (action === "copy") {
         ev.preventDefault();
-        const selected = term.getSelection();
-        if (selected && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(selected).catch(() => undefined);
+        if (!ev.repeat) {
+          void copySelectionToClipboard();
         }
-        term.clearSelection();
         return false;
       }
       if (action === "paste") {
         ev.preventDefault();
-        if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
-          void navigator.clipboard
-            .readText()
-            .then((text) => {
-              if (!disposed && text) {
-                term.paste(text);
-              }
-            })
-            .catch(() => undefined);
+        suppressNativePasteUntil = Date.now() + 400;
+        if (!ev.repeat) {
+          void pasteFromClipboard();
         }
         return false;
       }
       return true;
     });
 
-    const textDecoder = new TextDecoder("utf-8", { fatal: false });
-    let pendingOutput = "";
-    let pendingPtyId: string | null = null;
-    let outputFlushTimer: number | null = null;
-
-    const flushPendingOutput = () => {
-      if (outputFlushTimer !== null) {
-        window.clearTimeout(outputFlushTimer);
-        outputFlushTimer = null;
-      }
-      if (pendingOutput && pendingPtyId) {
-        const chunk = pendingOutput;
-        const pid = pendingPtyId;
-        pendingOutput = "";
-        appendTerminalOutput(pid, chunk);
-      }
-    };
-
     const unsubData = api.onPtyData((ev) => {
       if (disposed || ev.id !== ptyIdRef.current) return;
       try {
         const bytes = decodeBase64ToUint8Array(ev.dataBase64);
-        term.write(bytes);
         const text = textDecoder.decode(bytes, { stream: true });
+        if (Date.now() < suppressReplayClearUntil && isConptyReplayRedrawFrame(text)) {
+          return;
+        }
+        term.write(bytes);
         if (text) {
           pendingPtyId = ev.id;
           pendingOutput += text;
@@ -280,6 +381,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
 
     const unsubExit = api.onPtyExit((ev) => {
       if (disposed || ev.id !== ptyIdRef.current) return;
+      clearSyncedPtySize(ev.id);
       const tail = textDecoder.decode();
       if (tail) {
         pendingPtyId = ev.id;
@@ -291,6 +393,8 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     });
 
     const inputDisposable = term.onData((data) => {
+      suppressReplayClearUntil = 0;
+      replayGuardUntil = 0;
       const pid = ptyIdRef.current;
       if (!pid) return;
       void api
@@ -308,15 +412,15 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     const selectionDisposable = term.onSelectionChange(() => {
       if (!prefsRef.current.copyOnSelect) return;
       const selected = term.getSelection();
-      if (selected && typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(selected).catch(() => undefined);
+      if (selected) {
+        void writeTerminalClipboardText(selected, api);
       }
     });
 
     const resizeDisposable = term.onResize(({ cols, rows }) => {
+      if (compact) return;
       const pid = ptyIdRef.current;
-      if (!pid) return;
-      void api.ptyResize({ id: pid, cols, rows }).catch(() => undefined);
+      if (pid) schedulePtyResize(pid, cols, rows);
     });
 
     const safeFit = () => {
@@ -328,31 +432,39 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       }
     };
 
-    // 如果 tab 已携带活跃 PTY（如缩小预览与分屏之间切换），直接复用并回放近期输出
+    // 如果 tab 已携带活跃 PTY（如缩小预览与分屏之间切换），先贴合容器尺寸再回放并滚动到底部
+    if (el.clientWidth > 0 && el.clientHeight > 0) {
+      safeFit();
+    }
     const latestTab =
       useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id) ?? tab;
 
-    if (latestTab.recentOutput) {
-      const sanitized = sanitizeTerminalReplayOutput(latestTab.recentOutput);
-      if (sanitized) {
-        term.write(sanitized.replace(/\r?\n/g, "\r\n"));
+    const replayText = hasTerminalReplaySnapshot(tab.id)
+      ? readTerminalReplaySnapshot(tab.id, latestTab.recentOutput)
+      : formatTerminalReplayForWrite(latestTab.recentOutput);
+    if (replayText) {
+      if (!compact && latestTab.ptyId) {
+        suppressReplayClearUntil = Date.now() + 1200;
+        replayGuardUntil = Date.now() + 1200;
       }
+      term.write(replayText, () => {
+        if (!disposed) {
+          safeFit();
+          term.scrollToBottom();
+        }
+      });
     }
 
     window.requestAnimationFrame(() => {
       safeFit();
+      term.scrollToBottom();
       const liveTab =
         useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id) ?? latestTab;
 
       if (liveTab.ptyId && liveTab.status !== "exited") {
         ptyIdRef.current = liveTab.ptyId;
-        void api
-          .ptyResize({
-            id: liveTab.ptyId,
-            cols: Math.max(40, term.cols || 80),
-            rows: Math.max(10, term.rows || 24)
-          })
-          .catch(() => undefined);
+        if (compact) return;
+        schedulePtyResize(liveTab.ptyId, term.cols, term.rows);
         return;
       }
 
@@ -365,12 +477,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       const rows = Math.max(12, term.rows || 24);
       const preferredShell = prefsRef.current.defaultShell.trim();
       void api
-        .ptySpawn({
-          cwd: liveTab.cwd,
-          cols,
-          rows,
-          ...(preferredShell ? { shell: preferredShell } : {})
-        })
+        .ptySpawn({ cwd: liveTab.cwd, cols, rows, ...(preferredShell ? { shell: preferredShell } : {}) })
         .then((res) => {
           pendingPtySpawns.delete(tab.id);
           const shellBase = res.shell.split(/[/\\]/).pop() || "shell";
@@ -378,9 +485,8 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
           if (disposed) return;
           ptyIdRef.current = res.id;
           safeFit();
-          void api
-            .ptyResize({ id: res.id, cols: term.cols, rows: term.rows })
-            .catch(() => undefined);
+          recordSyncedPtySize(res.id, term.cols, term.rows);
+          void api.ptyResize({ id: res.id, cols: term.cols, rows: term.rows }).catch(() => undefined);
         })
         .catch((err) => {
           pendingPtySpawns.delete(tab.id);
@@ -399,6 +505,10 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
 
     return () => {
       disposed = true;
+      if (ptyResizeTimer !== null) {
+        window.clearTimeout(ptyResizeTimer);
+        ptyResizeTimer = null;
+      }
       flushPendingOutput();
       ro.disconnect();
       inputDisposable.dispose();
@@ -407,7 +517,13 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       unsubData();
       unsubExit();
       // 不在这里 kill PTY，保证缩小化悬浮与分屏布局调整时保留终端会话；仅关闭标签/窗口时由 store 销毁
-      surface.removeEventListener("contextmenu", handleContextMenu);
+      if (!compact) {
+        const latestRecentLen =
+          useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id)?.recentOutput?.length ?? 0;
+        saveTerminalReplaySnapshot(tab.id, extractTerminalBufferSnapshot(term.buffer.active), latestRecentLen);
+      }
+      surface.removeEventListener("contextmenu", handleContextMenu, true);
+      surface.removeEventListener("paste", handleNativePaste, true);
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
@@ -451,6 +567,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       window.requestAnimationFrame(() => {
         try {
           fitRef.current?.fit();
+          termRef.current?.scrollToBottom();
           if (!compact) {
             termRef.current?.focus();
           }
@@ -527,7 +644,7 @@ const TerminalCompactPreview: React.FC<{
           decoder = new TextDecoder("utf-8", { fatal: false });
           decoders.set(ev.id, decoder);
         }
-        const chunk = decoder.decode(bytes, { stream: true });
+        const chunk = sanitizeTerminalReplayOutput(decoder.decode(bytes, { stream: true }));
         if (chunk) {
           appendTerminalOutput(ev.id, chunk);
         }
@@ -539,7 +656,7 @@ const TerminalCompactPreview: React.FC<{
       if (!tabsRef.current.some((t) => t.ptyId === ev.id)) return;
       const decoder = decoders.get(ev.id);
       if (decoder) {
-        const tail = decoder.decode();
+        const tail = sanitizeTerminalReplayOutput(decoder.decode());
         if (tail) appendTerminalOutput(ev.id, tail);
         decoders.delete(ev.id);
       }
@@ -554,6 +671,7 @@ const TerminalCompactPreview: React.FC<{
   const tailText = React.useMemo(() => {
     if (!activeTab?.recentOutput) return "";
     const lines = sanitizeTerminalReplayOutput(activeTab.recentOutput)
+      .replace(/\u001b\[[0-9;]*m/g, "")
       .split(/\r?\n/)
       .map((line) => line.replace(/\s+$/, ""))
       .filter((line) => line.trim().length > 0);
@@ -723,10 +841,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [subMenu, setSubMenu] = useState<"cursor" | "scrollback" | null>(null);
+  const [contextMenu, setContextMenu] = useState<TerminalContextMenuState | null>(null);
+  const [copiedFeedback, setCopiedFeedback] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuPopoverRef = useRef<HTMLDivElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
-  const clearHandlersRef = useRef<Record<string, () => void>>({});
+  const copiedTimerRef = useRef<number | null>(null);
+  const surfaceHandlersRef = useRef<Record<string, TerminalSurfaceHandlers>>({});
 
   const t = useT(locale);
   const activeTab = terminalTabs.find((t) => t.id === activeTerminalTabId) ?? terminalTabs[0] ?? null;
@@ -734,14 +857,107 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
     ? minimizedPanes.includes("terminal")
     : openPanes.includes("terminal") && (!maximizedPane || maximizedPane === "terminal");
 
+  const closeContextMenu = React.useCallback(() => {
+    setContextMenu(null);
+  }, []);
+
+  const triggerCopiedFeedback = React.useCallback(() => {
+    setCopiedFeedback(true);
+    if (copiedTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    if (typeof window !== "undefined") {
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedFeedback(false);
+      }, 1500);
+    }
+  }, []);
+
+  const openSurfaceContextMenu = React.useCallback((payload: TerminalContextMenuOpenPayload) => {
+    const winW = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const winH = typeof window !== "undefined" ? window.innerHeight : 800;
+    const pos = clampFloatingPosition(
+      { x: payload.clientX, y: payload.clientY },
+      { width: 224, height: 224 },
+      { width: winW, height: winH }
+    );
+    setMenuOpen(false);
+    setContextMenu({
+      tabId: payload.tabId,
+      left: pos.left,
+      top: pos.top,
+      hasSelection: payload.hasSelection,
+      selectedText: payload.selectedText
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     const liveIds = new Set(terminalTabs.map((item) => item.id));
-    for (const key of Object.keys(clearHandlersRef.current)) {
+    pruneTerminalReplaySnapshots(liveIds);
+    for (const key of Object.keys(surfaceHandlersRef.current)) {
       if (!liveIds.has(key)) {
-        delete clearHandlersRef.current[key];
+        delete surfaceHandlersRef.current[key];
       }
     }
   }, [terminalTabs]);
+
+  useEffect(() => {
+    if (!paneVisible || !activeTab || (contextMenu && contextMenu.tabId !== activeTab.id)) {
+      setContextMenu(null);
+    }
+  }, [paneVisible, activeTab, contextMenu]);
+
+  useMenuNavigation(contextMenuRef, Boolean(contextMenu), closeContextMenu);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!contextMenuRef.current?.contains(target)) {
+        setContextMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setContextMenu(null);
+      }
+    };
+    const onDismiss = () => setContextMenu(null);
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onDismiss);
+    window.addEventListener("blur", onDismiss);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onDismiss);
+      window.removeEventListener("blur", onDismiss);
+    };
+  }, [contextMenu]);
+
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button !== 0 || !activeTerminalTabId) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("button")) return;
+      surfaceHandlersRef.current[activeTerminalTabId]?.focus();
+    };
+    viewport.addEventListener("mousedown", onMouseDown);
+    return () => {
+      viewport.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [activeTerminalTabId]);
 
   useEffect(() => {
     if (!menuOpen) {
@@ -793,16 +1009,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
 
   const handleClear = () => {
     if (!activeTab) return;
-    clearHandlersRef.current[activeTab.id]?.();
+    surfaceHandlersRef.current[activeTab.id]?.clear();
+    surfaceHandlersRef.current[activeTab.id]?.focus();
   };
 
-  const handleSendOutputToAgent = () => {
-    if (!activeTab || !activeTab.recentOutput.trim()) return;
-    const tail = activeTab.recentOutput.trim().slice(-2400);
+  const handleSendOutputToAgent = (targetTab: TerminalTabItem | null = activeTab) => {
+    if (!targetTab || !targetTab.recentOutput.trim()) return;
+    const tail = targetTab.recentOutput.trim().slice(-2400);
     appendToComposer(
       `${t("vm.terminal.sendOutputPromptPrefix")}\n\`\`\`terminal\n${tail}\n\`\`\``
     );
   };
+
+  const shortcutLabels = getTerminalShortcutLabels(resolveTerminalPlatform(getDesktopClient().platform));
 
   if (compact) {
     return (
@@ -819,57 +1038,64 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
   }
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+    <div className="@container flex h-full min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Sub-toolbar: Tabs, Actions & Terminal More Menu */}
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5">
-        <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
-          {terminalTabs.map((tab) => {
-            const active = tab.id === activeTerminalTabId;
-            return (
-              <div
-                key={tab.id}
-                className={`group flex h-6 items-center gap-1.5 rounded-md border px-2 text-[11px] transition-colors ${
-                  active
-                    ? "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                    : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => setActiveTerminalTab(tab.id)}
-                  className="flex items-center gap-1.5"
+      <div className="flex h-9 min-w-0 shrink-0 items-center justify-between gap-1 overflow-hidden border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-1.5 @[460px]:gap-2 @[460px]:px-2.5">
+        <div className="flex min-w-[116px] flex-1 items-center gap-1 overflow-hidden">
+          <div
+            data-testid="terminal-tab-list"
+            className={`flex flex-initial items-center gap-1 overflow-x-auto ${
+              terminalTabs.length > 0 ? "min-w-[88px]" : "min-w-0"
+            }`}
+          >
+            {terminalTabs.map((tab) => {
+              const active = tab.id === activeTerminalTabId;
+              return (
+                <div
+                  key={tab.id}
+                  className={`group flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-[11px] transition-colors ${
+                    active
+                      ? "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                      : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                  }`}
                 >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      tab.status === "ready"
-                        ? "bg-[var(--status-ok)]"
-                        : tab.status === "exited"
-                          ? "bg-[var(--status-danger)]"
-                          : "animate-pulse bg-[var(--status-warn)]"
-                    }`}
-                  />
-                  <span className="font-mono">{tab.title}</span>
-                </button>
-                {tab.status === "exited" && restartTerminalTab && (
                   <button
                     type="button"
-                    onClick={() => void restartTerminalTab(tab.id)}
-                    aria-label={t("a11y.restartTerminal")}
-                    title={t("a11y.restartTerminal")}
-                    className="rounded p-0.5 text-[var(--status-warn)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
-                  ><RotateCcw className="h-2.5 w-2.5" /></button>
-                )}
-                <button
-                  type="button"
-                  aria-label={t("a11y.closeTerminalTab")}
-                  onClick={() => void closeTerminalTab(tab.id)}
-                  className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
-                >
-                  <X className="h-2.5 w-2.5" />
-                </button>
-              </div>
-            );
-          })}
+                    onClick={() => setActiveTerminalTab(tab.id)}
+                    className="flex items-center gap-1.5"
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        tab.status === "ready"
+                          ? "bg-[var(--status-ok)]"
+                          : tab.status === "exited"
+                            ? "bg-[var(--status-danger)]"
+                            : "animate-pulse bg-[var(--status-warn)]"
+                      }`}
+                    />
+                    <span className="font-mono">{tab.title}</span>
+                  </button>
+                  {tab.status === "exited" && restartTerminalTab && (
+                    <button
+                      type="button"
+                      onClick={() => void restartTerminalTab(tab.id)}
+                      aria-label={t("a11y.restartTerminal")}
+                      title={t("a11y.restartTerminal")}
+                      className="rounded p-0.5 text-[var(--status-warn)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
+                    ><RotateCcw className="h-2.5 w-2.5" /></button>
+                  )}
+                  <button
+                    type="button"
+                    aria-label={t("a11y.closeTerminalTab")}
+                    onClick={() => void closeTerminalTab(tab.id)}
+                    className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
+                  >
+                    <X className="h-2.5 w-2.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
 
           <button
             type="button"
@@ -883,8 +1109,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
         </div>
 
         <div ref={menuRef} className="relative flex shrink-0 items-center gap-1">
+          {copiedFeedback && (
+            <span
+              role="status"
+              aria-live="polite"
+              data-testid="terminal-copied-badge"
+              title={t("vm.terminal.copied")}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--status-ok)]/35 bg-[var(--status-ok)]/12 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-ok)]"
+            >
+              <Check className="h-3 w-3 shrink-0" />
+              <span className="hidden @[480px]:inline">{t("vm.terminal.copied")}</span>
+            </span>
+          )}
           {activeTab && (
-            <span className="hidden max-w-[140px] truncate font-mono text-[10px] text-[var(--text-muted)] xl:inline">
+            <span
+              title={activeTab.cwd}
+              className="hidden min-w-0 max-w-[120px] truncate font-mono text-[10px] text-[var(--text-muted)] @[680px]:inline-block"
+            >
               {activeTab.cwd}
             </span>
           )}
@@ -900,28 +1141,32 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
               label: selectByLocale(locale, opt.labelZh, opt.label)
             }))}
             onChange={(nextShell) => updatePrefs({ defaultShell: nextShell })}
-            className="h-6! max-w-[144px] px-2 text-[10.5px]"
+            className="h-6! max-w-[84px]! px-1.5 text-[10.5px] @[480px]:max-w-[116px]! @[480px]:px-2 @[640px]:max-w-[144px]!"
           />
 
           <button
             type="button"
             onClick={handleClear}
             disabled={!activeTab}
+            aria-label={t("terminalClear")}
             title={t("terminalClear")}
-            className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40"
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-[var(--border-subtle)] px-1.5 text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40 @[560px]:px-2"
           >
-            <Eraser className="h-3 w-3" />
-            <span className="hidden md:inline">{t("terminalClear")}</span>
+            <Eraser className="h-3 w-3 shrink-0" />
+            <span className="hidden @[560px]:inline">{t("terminalClear")}</span>
           </button>
 
           <button
             type="button"
-            onClick={handleSendOutputToAgent}
+            onClick={() => handleSendOutputToAgent()}
             disabled={!activeTab || !activeTab.recentOutput.trim()}
-            className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-2 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-40"
+            aria-label={t("terminalSendOutput")}
+            title={t("terminalSendOutput")}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-[var(--accent-primary)]/35 bg-[var(--accent-soft)] px-1.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)] disabled:opacity-40 @[480px]:px-2"
           >
-            <Send className="h-3 w-3 text-[var(--accent-primary)]" />
-            <span>{t("terminalSendOutput")}</span>
+            <Send className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+            <span className="hidden @[480px]:inline @[660px]:hidden">{t("send")}</span>
+            <span className="hidden @[660px]:inline">{t("terminalSendOutput")}</span>
           </button>
 
           <button
@@ -932,6 +1177,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
               if (menuOpen) {
                 setMenuOpen(false);
               } else {
+                setContextMenu(null);
                 const rect = e.currentTarget.getBoundingClientRect();
                 const winW = typeof window !== "undefined" ? window.innerWidth : 1280;
                 const winH = typeof window !== "undefined" ? window.innerHeight : 800;
@@ -946,7 +1192,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
             aria-expanded={menuOpen}
             aria-label={t("a11y.terminalOptions")}
             title={t("a11y.terminalOptions")}
-            className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors ${
               menuOpen
                 ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
                 : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -1079,7 +1325,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
       </div>
 
       {/* Terminal Viewport */}
-      <div className="min-h-0 flex-1 bg-[var(--bg-canvas)] p-1.5">
+      <div ref={viewportRef} className="min-h-0 flex-1 bg-[var(--bg-canvas)] p-1.5">
         {terminalTabs.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-[12px] text-[var(--text-muted)]">
             <p>{t("terminalNoTabs")}</p>
@@ -1100,13 +1346,148 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
               active={tab.id === activeTerminalTabId}
               paneVisible={paneVisible}
               prefs={prefs}
-              registerClearHandler={(id, fn) => {
-                clearHandlersRef.current[id] = fn;
+              registerSurfaceHandlers={(id, handlers) => {
+                surfaceHandlersRef.current[id] = handlers;
               }}
+              onCopied={triggerCopiedFeedback}
+              onOpenContextMenu={openSurfaceContextMenu}
             />
           ))
         )}
       </div>
+
+      {contextMenu && (() => {
+        const targetTab = terminalTabs.find((item) => item.id === contextMenu.tabId) ?? activeTab;
+        const canSendOutput = Boolean(targetTab && targetTab.recentOutput.trim());
+        const menuItemCls =
+          "flex w-full items-center justify-between gap-4 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:pointer-events-none disabled:opacity-40";
+        const kbdCls =
+          "rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]";
+        const focusTargetTerminal = () => {
+          surfaceHandlersRef.current[contextMenu.tabId]?.focus();
+          if (typeof window !== "undefined") {
+            window.requestAnimationFrame(() => surfaceHandlersRef.current[contextMenu.tabId]?.focus());
+          }
+        };
+        const entries: Array<{
+          id: string;
+          testId: string;
+          label: string;
+          icon: React.ReactNode;
+          shortcut?: string;
+          disabled?: boolean;
+          dividerBefore?: boolean;
+          onSelect: () => void;
+        }> = [
+          {
+            id: "copy",
+            testId: "terminal-ctx-copy",
+            label: t("vm.terminal.copy"),
+            icon: <Copy className="h-3.5 w-3.5 text-[var(--accent-primary)]" />,
+            shortcut: shortcutLabels.copy,
+            disabled: !contextMenu.hasSelection,
+            onSelect: () => {
+              const handlers = surfaceHandlersRef.current[contextMenu.tabId];
+              const selectedText = contextMenu.selectedText;
+              setContextMenu(null);
+              void (async () => {
+                if (handlers) await handlers.copySelection(selectedText);
+                else if (await writeTerminalClipboardText(selectedText, getDesktopClient())) triggerCopiedFeedback();
+                focusTargetTerminal();
+              })();
+            }
+          },
+          {
+            id: "paste",
+            testId: "terminal-ctx-paste",
+            label: t("vm.terminal.paste"),
+            icon: <ClipboardPaste className="h-3.5 w-3.5 text-[var(--accent-primary)]" />,
+            shortcut: shortcutLabels.paste,
+            onSelect: () => {
+              const handlers = surfaceHandlersRef.current[contextMenu.tabId];
+              setContextMenu(null);
+              focusTargetTerminal();
+              if (handlers) void handlers.paste().finally(focusTargetTerminal);
+            }
+          },
+          {
+            id: "select-all",
+            testId: "terminal-ctx-select-all",
+            label: t("vm.terminal.selectAll"),
+            icon: <TextSelect className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
+            dividerBefore: true,
+            onSelect: () => {
+              const handlers = surfaceHandlersRef.current[contextMenu.tabId];
+              setContextMenu(null);
+              handlers?.selectAll();
+              focusTargetTerminal();
+            }
+          },
+          {
+            id: "clear",
+            testId: "terminal-ctx-clear",
+            label: t("vm.terminal.clear"),
+            icon: <Eraser className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
+            onSelect: () => {
+              const handlers = surfaceHandlersRef.current[contextMenu.tabId];
+              setContextMenu(null);
+              handlers?.clear();
+              focusTargetTerminal();
+            }
+          },
+          {
+            id: "send-to-chat",
+            testId: "terminal-ctx-send-to-chat",
+            label: t("vm.terminal.sendToChat"),
+            icon: <Send className="h-3.5 w-3.5 text-[var(--accent-primary)]" />,
+            disabled: !canSendOutput,
+            dividerBefore: true,
+            onSelect: () => {
+              setContextMenu(null);
+              handleSendOutputToAgent(targetTab);
+            }
+          }
+        ];
+        const ctxMenuNode = (
+          <div
+            ref={contextMenuRef}
+            role="menu"
+            aria-label={t("vm.terminal.contextMenuAria")}
+            data-testid="terminal-context-menu"
+            style={{
+              position: "fixed",
+              left: `${contextMenu.left}px`,
+              top: `${contextMenu.top}px`,
+              zIndex: 1200,
+              boxShadow: "var(--shadow-popover)"
+            }}
+            className="w-56 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-primary)]"
+          >
+            {entries.map((entry) => (
+              <React.Fragment key={entry.id}>
+                {entry.dividerBefore && <div className="my-1 border-t border-[var(--border-subtle)]" />}
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid={entry.testId}
+                  disabled={entry.disabled}
+                  onClick={entry.onSelect}
+                  className={menuItemCls}
+                >
+                  <span className="flex items-center gap-2">
+                    {entry.icon}
+                    <span>{entry.label}</span>
+                  </span>
+                  {entry.shortcut && <span className={kbdCls}>{entry.shortcut}</span>}
+                </button>
+              </React.Fragment>
+            ))}
+          </div>
+        );
+        return typeof document !== "undefined" && document.body
+          ? createPortal(ctxMenuNode, document.body)
+          : ctxMenuNode;
+      })()}
     </div>
   );
 };

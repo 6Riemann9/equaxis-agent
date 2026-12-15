@@ -2,13 +2,22 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test, { after } from "node:test";
+import test, { after, before } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import { WebSocket } from "ws";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 import { createHubDaemonManager, isPidAlive } from "../../src/hub-daemon.mjs";
 import { readApprovalDecision, writeApprovalRequest } from "../../src/approval-queue.mjs";
+
+let suiteHome;
+before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-tray-bg-home-");
+});
+after(async () => {
+  await suiteHome?.restore();
+});
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");

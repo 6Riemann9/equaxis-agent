@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test, { after } from "node:test";
+import test, { after, before } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { getProtocolEsbuildAlias, withProtocolEsbuildOptions } from "../scripts/protocol-alias.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 import {
   HOOK_LIFECYCLE_EVENTS,
   loadHooksConfig,
@@ -18,6 +19,14 @@ import {
   releaseSessionTeleportLock as cliRelease,
   transferSessionTeleport as cliTransfer
 } from "../../src/session-teleport.mjs";
+
+let suiteHome;
+before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-proto-ssot-home-");
+});
+after(async () => {
+  await suiteHome?.restore();
+});
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");

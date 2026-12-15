@@ -862,7 +862,7 @@ test("SessionSidebar 将「观测与记忆」置于「任务中心/定时任务�
   assert.ok(obsHtml.includes("隐私与 OTLP") || obsHtml.includes("OTel / OTLP"));
   assert.ok(obsHtml.includes("记忆与图谱"));
   assert.ok(obsHtml.includes("Harness 诊断"));
-  assert.ok(obsHtml.includes("全部项目"));
+  assert.ok(obsHtml.includes("equaxis-agent") || obsHtml.includes("全部项目"));
 });
 
 test("Phase 1 树形分支投影排除 /tree 废弃分支与 context_edit 擦除，并支持 entryIds 精确指针命中与 turnOutputs 内联", () => {

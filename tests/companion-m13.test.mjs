@@ -2,7 +2,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-companion-m13-home-");
+});
+after(async () => {
+  await suiteHome?.restore();
+});
 import { listPendingApprovals, readApprovalDecision, writeApprovalRequest } from "../src/approval-queue.mjs";
 import { COMPANION_PWA_ASSETS } from "../src/companion-pwa.mjs";
 import { CompanionStore } from "../src/companion-store.mjs";

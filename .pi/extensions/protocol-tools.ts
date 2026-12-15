@@ -569,7 +569,7 @@ export default function protocolToolsExtension(pi: ExtensionAPI, options: Protoc
     const active = getServices();
     active.configure(ctx.cwd);
     updateStatus(ctx);
-    trace("protocol_tools_started", { advisorEnabled: Boolean(active.config.advisor?.enabled), lazy: true });
+    trace("protocol_tools_started", { level: "debug", advisorEnabled: Boolean(active.config.advisor?.enabled), lazy: true });
   });
 
   pi.on("session_shutdown", async () => {

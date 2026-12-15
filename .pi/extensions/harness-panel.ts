@@ -429,11 +429,21 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 		const durationMs =
 			activeLlmStartedAt > 0 ? Math.max(0, Math.round(performance.now() - activeLlmStartedAt)) : undefined;
 		const status = event.status >= 400 ? "error" : "ok";
+		const errorClass =
+			status === "error"
+				? event.status === 429
+					? "rate_limited"
+					: event.status === 401 || event.status === 403
+						? "auth_error"
+						: event.status >= 500
+							? "provider_server_error"
+							: "http_error"
+				: undefined;
 		const closed = activeLlmSpan
 			? activeLlmSpan.end({
 					status,
 					...(status === "error" ? { statusMessage: `HTTP ${event.status}` } : {}),
-					attributes: { "http.status_code": event.status },
+					attributes: { "http.status_code": event.status, ...(errorClass ? { errorClass } : {}) },
 				})
 			: null;
 		activeLlmSpan = null;
@@ -463,6 +473,7 @@ export default function harnessPanelExtension(pi: ExtensionAPI) {
 			kind: "llm",
 			level: status === "error" ? "error" : "info",
 			status,
+			...(errorClass ? { errorClass } : {}),
 			...(durationMs !== undefined ? { durationMs } : {}),
 			httpStatus: event.status,
 			provider: activeModel.provider,

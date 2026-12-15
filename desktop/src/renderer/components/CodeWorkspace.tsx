@@ -468,7 +468,8 @@ export const CodeWorkspace: React.FC = () => {
                 id="workspace-compare-primary"
                 style={{
                   flex: `${splitCompareRatio} 1 0%`,
-                  ...(isVerticalSplit ? { minHeight: 120 } : { minWidth: 160 })
+                  minWidth: 0,
+                  minHeight: 0
                 }}
                 className="flex min-h-0 min-w-0 overflow-hidden"
               >
@@ -532,7 +533,8 @@ export const CodeWorkspace: React.FC = () => {
               <div
                 style={{
                   flex: `${1 - splitCompareRatio} 1 0%`,
-                  ...(isVerticalSplit ? { minHeight: 120 } : { minWidth: 160 })
+                  minWidth: 0,
+                  minHeight: 0
                 }}
                 className="flex min-h-0 min-w-0 overflow-hidden"
               >
@@ -854,8 +856,8 @@ export const CodeWorkspace: React.FC = () => {
           id={`workspace-primary-${node.id}`}
           style={{
             flex: `${node.ratio} 1 0%`,
-            minWidth: isHorizontal ? 140 : 0,
-            minHeight: isHorizontal ? 0 : 110
+            minWidth: 0,
+            minHeight: 0
           }}
           className={`flex min-h-0 min-w-0 overflow-hidden ${
             isActivelyResizing ? "" : "transition-[flex-grow] duration-[240ms] ease-[var(--ease-out-quint)]"
@@ -926,8 +928,8 @@ export const CodeWorkspace: React.FC = () => {
         <div
           style={{
             flex: `${1 - node.ratio} 1 0%`,
-            minWidth: isHorizontal ? 140 : 0,
-            minHeight: isHorizontal ? 0 : 110
+            minWidth: 0,
+            minHeight: 0
           }}
           className={`flex min-h-0 min-w-0 overflow-hidden ${
             isActivelyResizing ? "" : "transition-[flex-grow] duration-[240ms] ease-[var(--ease-out-quint)]"

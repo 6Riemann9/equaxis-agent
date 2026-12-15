@@ -266,6 +266,13 @@ export const enVmViews = {
   "vm.terminal.copyOnSelect": "Copy on select",
   "vm.terminal.scrollback": "Scrollback",
   "vm.terminal.linesUnit": "lines",
+  "vm.terminal.contextMenuAria": "Terminal context menu",
+  "vm.terminal.copy": "Copy",
+  "vm.terminal.paste": "Paste",
+  "vm.terminal.selectAll": "Select All",
+  "vm.terminal.clear": "Clear",
+  "vm.terminal.sendToChat": "Send to Chat",
+  "vm.terminal.copied": "Copied",
 
   // WorkspaceRightMenu
   "vm.rightMenu.menuAria": "Workspace panes & presets",

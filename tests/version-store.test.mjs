@@ -3,6 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-version-store-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { VersionStore } from "../src/version-store.mjs";
 
 function workspace(t) {

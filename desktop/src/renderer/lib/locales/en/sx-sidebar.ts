@@ -9,6 +9,8 @@ export const enSxSidebar = {
 
   // SidebarSwarmBucket
   "sx.sidebar.swarmSubChats": "Swarm sub-chats",
+  "sx.sidebar.swarmRunningTitle": "Swarm running ({count} working)",
+  "sx.sidebar.swarmWorkingBadge": "Swarm · {count}",
 
   // ProjectGroupMenu
   "sx.sidebar.projectMenuAria": "Project menu",

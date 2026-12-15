@@ -250,11 +250,30 @@ export const App: React.FC = () => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const targetEl = e.target as HTMLElement | null;
       if (targetEl?.closest?.('[data-shortcut-recorder="true"]')) return;
+      const state = useDesktopStore.getState();
+      const shortcuts = state.settings.shortcuts;
       const isEditable = Boolean(
         targetEl?.isContentEditable ||
         (targetEl && ["INPUT", "TEXTAREA", "SELECT"].includes(targetEl.tagName))
       );
-      if (isEditable && !e.metaKey && !e.ctrlKey && !e.altKey) return;
+      if (isEditable) {
+        const blocking =
+          trustPromptOpenRef.current ||
+          state.commandPaletteOpen ||
+          state.shortcutCheatsheetOpen ||
+          state.settingsOpen ||
+          hasVisibleBlockingOverlay(document, '[role="dialog"]');
+        if (
+          !blocking &&
+          matchesShortcutEvent(shortcuts.cyclePermissionMode, e) &&
+          !targetEl?.closest?.(".xterm")
+        ) {
+          e.preventDefault();
+          void state.cyclePermissionMode();
+          return;
+        }
+        if (!e.metaKey && !e.ctrlKey && !e.altKey) return;
+      }
 
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") {
@@ -273,9 +292,6 @@ export const App: React.FC = () => {
           return;
         }
       }
-
-      const state = useDesktopStore.getState();
-      const shortcuts = state.settings.shortcuts;
 
       if (trustPromptOpenRef.current) return;
 

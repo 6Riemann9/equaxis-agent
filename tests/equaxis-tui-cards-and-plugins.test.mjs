@@ -510,7 +510,26 @@ test("InteractiveMode startup and exit render a single Equaxis frame without the
   const { profileExtensionSelection } = await import("../src/runtime-profiles.mjs");
   const { checkExtensionContracts, extensionPaths } = await import("../src/extension-compat.mjs");
 
-  const cfg = loadEquaxisConfig(repoRoot);
+  const agentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-tui-integration-"));
+  const prevPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const prevPiOffline = process.env.PI_OFFLINE;
+  const prevEquaxisHome = process.env.EQUAXIS_HOME;
+  process.env.PI_CODING_AGENT_DIR = agentSandbox;
+  process.env.PI_OFFLINE = "1";
+  process.env.EQUAXIS_HOME = path.join(agentSandbox, ".equaxis-home");
+  t.after(() => {
+    if (prevPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevPiAgentDir;
+    if (prevPiOffline === undefined) delete process.env.PI_OFFLINE;
+    else process.env.PI_OFFLINE = prevPiOffline;
+    if (prevEquaxisHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEquaxisHome;
+    fs.rmSync(agentSandbox, { recursive: true, force: true });
+  });
+
+  const cfg = loadEquaxisConfig(repoRoot, {
+    globalConfigPath: path.join(agentSandbox, "global-config.json")
+  });
   const contracts = checkExtensionContracts({
     projectRoot: repoRoot,
     manifestPath: path.resolve(repoRoot, cfg.extensions.manifest)
@@ -519,19 +538,6 @@ test("InteractiveMode startup and exit render a single Equaxis frame without the
   const extPaths = extensionPaths(repoRoot, contracts.manifest, sel);
   const themeFiles = listThemeJsonFiles(path.join(repoRoot, ".pi", "themes"));
   assert.equal(themeFiles.length, 6);
-
-  const agentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-tui-integration-"));
-  const prevPiAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const prevPiOffline = process.env.PI_OFFLINE;
-  process.env.PI_CODING_AGENT_DIR = agentSandbox;
-  process.env.PI_OFFLINE = "1";
-  t.after(() => {
-    if (prevPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = prevPiAgentDir;
-    if (prevPiOffline === undefined) delete process.env.PI_OFFLINE;
-    else process.env.PI_OFFLINE = prevPiOffline;
-    fs.rmSync(agentSandbox, { recursive: true, force: true });
-  });
 
   // 1. 验证 projectTrusted: true 与 false 下均可无冲突加载全部 6 套内置主题
   for (const projectTrusted of [true, false]) {
@@ -686,7 +692,13 @@ test("slash autocomplete ranks clean core commands first without dropping legacy
   assert.equal((await filePassProvider.getSuggestions(["@src/"], 0, 5, { signal: new AbortController().signal })).items[0].value, "src/a.mjs");
 
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-tui-persist-"));
-  t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+  const prevEqxHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(sandbox, ".equaxis-home");
+  t.after(() => {
+    if (prevEqxHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqxHome;
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  });
   fs.mkdirSync(path.join(sandbox, ".pi"), { recursive: true });
   fs.writeFileSync(path.join(sandbox, ".pi", "equaxis.json"), JSON.stringify({ schemaVersion: 1, runtime: { profile: "full" }, memory: { recallLimit: 7 } }, null, 2));
   assert.equal(persistEquaxisUiPatch(sandbox, { style: "minimal" }).ok, true);

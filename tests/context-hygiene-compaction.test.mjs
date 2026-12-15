@@ -20,6 +20,16 @@ import { buildWorkingStateCapsule } from "../src/context-hygiene-state.mjs";
 import { BLIND_REVIEW, lockedCheck } from "../src/double-blind.mjs";
 import { resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import { createGoalStore } from "../src/goal-state.mjs";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-ctx-compact-home-");
+});
+test.after(async () => {
+  await resetTelemetryHubs();
+  await suiteHome?.restore();
+});
 
 function mkTempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

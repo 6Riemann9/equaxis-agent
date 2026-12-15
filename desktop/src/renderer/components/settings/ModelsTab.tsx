@@ -17,6 +17,7 @@ import {
 import type {
   DynamicReviewRule,
   ModelConnectionTestResult,
+  ModelDescriptor,
   ModelEntryConfig,
   ModelProviderSummary,
   ModelsConfigSnapshot,
@@ -66,6 +67,105 @@ function getSlotTitle(slot: ModelSlotId, t: TranslatorFn): string {
 function getSlotDesc(slot: ModelSlotId, t: TranslatorFn): string {
   const entry = SLOT_LABEL_KEYS[slot];
   return entry ? t(entry.descKey) : "";
+}
+
+const REASONING_MODEL_FALLBACK_RE =
+  /(?:deepseek-flash|deepseek-v4|deepseek-v3\.2|deepseek-reasoner|reason|r1|o1|o3|o4|thinking|sonnet|opus|pro|gpt-5|gemini-2\.5|gemini-3|qwen3|glm-4\.5|glm-5|kimi-k)/i;
+const IMAGE_INPUT_FALLBACK_RE = /vision|vl|gpt-4o|gpt-5|claude|gemini/i;
+
+function stripModelGroupPrefix(modelId: string): { prefix: string; afterFirst: string; bareId: string } {
+  const trimmed = modelId.trim();
+  const firstSlash = trimmed.indexOf("/");
+  if (firstSlash < 0) {
+    return { prefix: "", afterFirst: trimmed, bareId: trimmed };
+  }
+  const lastSlash = trimmed.lastIndexOf("/");
+  return {
+    prefix: trimmed.slice(0, firstSlash),
+    afterFirst: trimmed.slice(firstSlash + 1),
+    bareId: trimmed.slice(lastSlash + 1)
+  };
+}
+
+function sameModelToken(a: string, b: string): boolean {
+  return a === b || a.toLowerCase() === b.toLowerCase();
+}
+
+function findBuiltinDescriptorMatch(
+  modelId: string,
+  providerId: string,
+  availableModels: readonly ModelDescriptor[]
+): ModelDescriptor | undefined {
+  if (!availableModels.length) return undefined;
+  const cleanId = modelId.trim();
+  const cleanProvider = providerId.trim();
+  const { prefix, afterFirst, bareId } = stripModelGroupPrefix(cleanId);
+
+  const pickBest = (pred: (m: ModelDescriptor) => boolean): ModelDescriptor | undefined => {
+    const matches = availableModels.filter(pred);
+    if (matches.length === 0) return undefined;
+    return (
+      matches.find((m) => !m.isRelay && typeof m.reasoning === "boolean" && typeof m.contextWindow === "number") ??
+      matches.find((m) => typeof m.reasoning === "boolean" && typeof m.contextWindow === "number") ??
+      matches.find((m) => !m.isRelay && typeof m.reasoning === "boolean") ??
+      matches.find((m) => typeof m.reasoning === "boolean") ??
+      matches[0]
+    );
+  };
+
+  if (cleanProvider) {
+    const sameExact = pickBest((m) => m.provider === cleanProvider && sameModelToken(m.id, cleanId));
+    if (sameExact) return sameExact;
+    const sameStripped = pickBest(
+      (m) =>
+        m.provider === cleanProvider &&
+        (sameModelToken(m.id, afterFirst) ||
+          sameModelToken(m.id, bareId) ||
+          sameModelToken(stripModelGroupPrefix(m.id).bareId, bareId))
+    );
+    if (sameStripped) return sameStripped;
+  }
+
+  if (prefix) {
+    const prefixedMatch = pickBest(
+      (m) => sameModelToken(m.provider, prefix) && (sameModelToken(m.id, afterFirst) || sameModelToken(m.id, bareId))
+    );
+    if (prefixedMatch) return prefixedMatch;
+  }
+
+  const crossExact = pickBest(
+    (m) => sameModelToken(m.id, cleanId) || sameModelToken(m.id, afterFirst) || sameModelToken(m.id, bareId)
+  );
+  if (crossExact) return crossExact;
+
+  return pickBest((m) => sameModelToken(stripModelGroupPrefix(m.id).bareId, bareId));
+}
+
+/**
+ * 构造导入或手动添加的模型条目：优先从可用内置目录继承 `reasoning` 与 `contextWindow`，未命中时走现代推理模型兜底匹配。
+ */
+export function buildImportedModelEntry(
+  modelId: string,
+  providerId: string,
+  availableModels: readonly ModelDescriptor[]
+): ModelEntryConfig {
+  const cleanId = modelId.trim();
+  const matched = findBuiltinDescriptorMatch(cleanId, providerId, availableModels);
+  const reasoning =
+    typeof matched?.reasoning === "boolean"
+      ? matched.reasoning
+      : REASONING_MODEL_FALLBACK_RE.test(cleanId);
+  const contextWindow =
+    typeof matched?.contextWindow === "number" && matched.contextWindow > 0
+      ? Math.round(matched.contextWindow)
+      : undefined;
+  return {
+    id: cleanId,
+    name: cleanId,
+    reasoning,
+    input: IMAGE_INPUT_FALLBACK_RE.test(cleanId) ? ["text", "image"] : ["text"],
+    ...(contextWindow ? { contextWindow } : {})
+  };
 }
 
 export const ModelsTab: React.FC = () => {
@@ -557,15 +657,11 @@ export const ModelsTab: React.FC = () => {
   const handleImportDiscoveredModels = () => {
     if (!draft || !testResult || testResult.discoveredModels.length === 0) return;
     const existingIds = new Set(draft.models.map((m) => m.id));
+    const available = snapshot?.availableModels ?? [];
     const additions: ModelEntryConfig[] = [];
     for (const id of testResult.discoveredModels) {
       if (!existingIds.has(id)) {
-        additions.push({
-          id,
-          name: id,
-          reasoning: /reason|r1|o1|o3|o4|thinking|sonnet|opus|pro|gpt-5/i.test(id),
-          input: /vision|vl|gpt-4o|gpt-5|claude|gemini/i.test(id) ? ["text", "image"] : ["text"]
-        });
+        additions.push(buildImportedModelEntry(id, draft.id, available));
       }
     }
     if (additions.length === 0) return;
@@ -589,12 +685,7 @@ export const ModelsTab: React.FC = () => {
       ...draft,
       models: [
         ...draft.models,
-        {
-          id: cleanId,
-          name: cleanId,
-          reasoning: true,
-          input: ["text"]
-        }
+        buildImportedModelEntry(cleanId, draft.id, snapshot?.availableModels ?? [])
       ]
     });
     setNewModelId("");

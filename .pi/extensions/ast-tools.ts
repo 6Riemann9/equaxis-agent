@@ -91,7 +91,7 @@ export default function astToolsExtension(pi: ExtensionAPI): void {
     context = ctx;
     services.configure(ctx.cwd);
     services.status.set(ctx, "equaxis-ast", "AST ready");
-    trace("ast_tools_started", { lazy: true });
+    trace("ast_tools_started", { level: "debug", lazy: true });
   });
 
   pi.on("session_shutdown", async () => {

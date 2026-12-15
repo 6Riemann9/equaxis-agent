@@ -4,6 +4,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-w2-regressions-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { buildCodeIndex, deadCodeReport, loadCodeIndex, queryCallees, saveCodeIndex, updateFilesInIndex } from "../src/code-index.mjs";
 import { buildDocIndex, docGraphSearch, loadDocIndex, saveDocIndex, splitDocPages } from "../src/doc-index.mjs";
 import { createGoalStore } from "../src/goal-state.mjs";

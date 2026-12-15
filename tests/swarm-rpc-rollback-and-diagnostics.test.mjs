@@ -5,6 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-swarm-rpc-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { createHubDaemonManager } from "../src/hub-daemon.mjs";
 import { createDaemonLifecycleOps } from "../src/hub-daemon/daemon-lifecycle.mjs";
 import { createDefaultPiRpcSessionBackend } from "../src/hub-daemon/pi-rpc-backend.mjs";
@@ -564,4 +573,127 @@ test("长任务默认 TTFT/Idle 阈值覆盖高上下文深度思考，且 compa
     await new Promise((r) => setTimeout(r, 15));
   }
   assert.equal(abortCount, 1, "auto_retry_end 后静默超时必须恢复触发中止");
+});
+
+test("P0-3: Hub control-plane -> managed-sessions -> pi-rpc-backend propagates EQUAXIS_TRACE_ID/PARENT_SPAN_ID and swarm syncs coordinator cost", async (t) => {
+  const dir = makeTempDir(t, "equaxis-trace-e2e-p03-");
+  const capturedChildEnvs = [];
+  const startedOpts = [];
+
+  const mgr = createHubDaemonManager({
+    stateDir: path.join(dir, "hub-state"),
+    port: 0,
+    sessionBackendFactory: (context) => ({
+      start: async (opts) => {
+        startedOpts.push({ context, opts });
+      },
+      prompt: async () => ({ disposition: "started" }),
+      stop: async () => {},
+      isAlive: () => true,
+      onEvent: () => () => {},
+      onExit: () => () => {}
+    })
+  });
+  const info = await mgr.startDetached({ inProcess: true });
+  const token = mgr.readToken();
+  t.after(async () => {
+    await mgr.stop().catch(() => {});
+  });
+
+  const traceId = "deadbeef01234567deadbeef01234567";
+  const parentSpanId = "cafebabe00112233";
+  const ensureRes = await fetch(`${info.url}/sessions/ensure`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Equaxis-Token": token,
+      "x-equaxis-trace-id": traceId,
+      "x-equaxis-parent-span-id": parentSpanId
+    },
+    body: JSON.stringify({ sessionId: "hub-trace-sess", cwd: dir })
+  });
+  assert.equal(ensureRes.status, 200);
+  const ensureJson = await ensureRes.json();
+  assert.equal(ensureJson.ok, true);
+  assert.equal(startedOpts[0]?.opts?.env?.EQUAXIS_TRACE_ID, traceId);
+  assert.equal(startedOpts[0]?.opts?.env?.EQUAXIS_PARENT_SPAN_ID, parentSpanId);
+
+  // pi-rpc-backend 同步将 traceContext 写入子进程环境
+  const rpcBackend = createDefaultPiRpcSessionBackend({
+    cliPath: path.join(dir, "fake-cli.mjs"),
+    spawnImpl: (_cmd, _args, spawnOpts) => {
+      capturedChildEnvs.push(spawnOpts.env);
+      return createFakeChild((cmd, ch) => {
+        ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} })}\n`);
+      });
+    }
+  });
+  await rpcBackend.start({
+    sessionId: "rpc-trace-1",
+    cwd: dir,
+    traceContext: { traceId, parentSpanId }
+  });
+  await rpcBackend.stop();
+  assert.equal(capturedChildEnvs[0]?.EQUAXIS_TRACE_ID, traceId);
+  assert.equal(capturedChildEnvs[0]?.EQUAXIS_PARENT_SPAN_ID, parentSpanId);
+
+  // swarm-manager 读取 EQUAXIS_PARENT_SPAN_ID 并同步 coordinator 费用（含基线隔离与退出状态）
+  const coordFile = path.join(dir, "coord-session.jsonl");
+  fs.writeFileSync(
+    coordFile,
+    `${JSON.stringify({ type: "message", message: { role: "assistant", usage: { cost: { total: 0.1 } } } })}\n`,
+    "utf8"
+  );
+  const prevTrace = process.env.EQUAXIS_TRACE_ID;
+  const prevParentSpan = process.env.EQUAXIS_PARENT_SPAN_ID;
+  process.env.EQUAXIS_TRACE_ID = traceId;
+  process.env.EQUAXIS_PARENT_SPAN_ID = parentSpanId;
+  t.after(() => {
+    if (prevTrace === undefined) delete process.env.EQUAXIS_TRACE_ID;
+    else process.env.EQUAXIS_TRACE_ID = prevTrace;
+    if (prevParentSpan === undefined) delete process.env.EQUAXIS_PARENT_SPAN_ID;
+    else process.env.EQUAXIS_PARENT_SPAN_ID = prevParentSpan;
+  });
+
+  const workerEnvs = [];
+  const swarmMgr = createSwarmManager({
+    projectRoot: dir,
+    maxCostUsd: 1.0,
+    sessions: {
+      ensureManagedSession: async (p) => {
+        workerEnvs.push(p.env);
+        return { session: { sessionId: p.sessionId } };
+      },
+      promptManagedSession: async () => ({ accepted: true }),
+      stopManagedSession: async () => {},
+      listManagedSessions: () => []
+    }
+  });
+
+  await swarmMgr.add({
+    name: "trace-worker",
+    brief: "inspect",
+    callerSessionId: "coord-sess-1",
+    callerSessionFile: coordFile
+  });
+  assert.equal(workerEnvs[0]?.EQUAXIS_TRACE_ID, traceId);
+  assert.equal(workerEnvs[0]?.EQUAXIS_PARENT_SPAN_ID, parentSpanId);
+
+  // coordinator 启动前 0.1 不误计入，启动后新增 0.25 应同步至 coordinator.costUsd 与 roster.json
+  const { resolveSwarmDir } = await import("../src/swarm/board-store.mjs");
+  const rosterFile = path.join(resolveSwarmDir(dir, "default"), "roster.json");
+  fs.appendFileSync(
+    coordFile,
+    `${JSON.stringify({ type: "message", message: { role: "assistant", usage: { cost: { total: 0.25 } } } })}\n`,
+    "utf8"
+  );
+  const overview = swarmMgr.getOverview("default");
+  const rosterBeforeExit = JSON.parse(fs.readFileSync(rosterFile, "utf8"));
+  assert.equal(rosterBeforeExit.members.coordinator.costUsd, 0.25);
+  assert.equal(rosterBeforeExit.members.coordinator.costBaselineUsd, 0.1);
+  assert.equal(overview.totalCostUsd, 0.25);
+
+  swarmMgr.handleSessionExit("coord-sess-1", { reason: "stopped" });
+  const rosterAfterExit = JSON.parse(fs.readFileSync(rosterFile, "utf8"));
+  assert.equal(rosterAfterExit.members.coordinator.state, "stopped");
 });

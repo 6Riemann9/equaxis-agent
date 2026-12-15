@@ -120,11 +120,13 @@ export function loadPluginsState(options = {}) {
   const enabledCfg = Array.isArray(layers.effective?.extensions?.enabled) ? layers.effective.extensions.enabled : [];
   const disabledCfg = Array.isArray(layers.effective?.extensions?.disabled) ? layers.effective.extensions.disabled : [];
   const selection = profileExtensionSelection(profile, { enabled: enabledCfg, disabled: disabledCfg });
-  const disabledSet = new Set(disabledCfg), projExts = layers.project?.extensions, globExts = layers.global?.extensions;
+  const disabledSet = new Set(Array.isArray(selection?.disabled) ? selection.disabled : disabledCfg);
+  const enabledSet = selection ? new Set(selection.enabled) : null;
+  const projExts = layers.project?.extensions, globExts = layers.global?.extensions;
 
   const plugins = contracts.map((c) => {
     const fatal = c.failureMode === "fatal";
-    const active = fatal || (selection !== null && (selection.enabled.length === 0 || selection.enabled.includes(c.id)) && !disabledSet.has(c.id));
+    const active = fatal || (selection !== null && !disabledSet.has(c.id) && (profile === "full" || enabledSet.has(c.id)));
     const source = (projExts?.enabled?.includes(c.id) || projExts?.disabled?.includes(c.id)) ? "project"
       : (globExts?.enabled?.includes(c.id) || globExts?.disabled?.includes(c.id)) ? "global" : "default";
     return {
@@ -148,7 +150,13 @@ export function togglePluginState(options = {}) {
   writeValidatedEquaxisScope(targetFile, (doc) => {
     const ext = (doc.extensions && typeof doc.extensions === "object" && !Array.isArray(doc.extensions)) ? doc.extensions : {};
     const en = new Set(Array.isArray(ext.enabled) ? ext.enabled : []), dis = new Set(Array.isArray(ext.disabled) ? ext.disabled : []);
-    if (nextEnabled) { dis.delete(pluginId); en.add(pluginId); } else { en.delete(pluginId); dis.add(pluginId); }
+    if (nextEnabled) {
+      dis.delete(pluginId);
+      if (snapshot.profile !== "full") en.add(pluginId);
+    } else {
+      en.delete(pluginId);
+      dis.add(pluginId);
+    }
     ext.enabled = [...en]; ext.disabled = [...dis]; doc.extensions = ext;
   });
   return { ok: true, id: pluginId, enabled: nextEnabled, file: targetFile, state: loadPluginsState(options) };

@@ -855,12 +855,12 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
 
         {/* Jump to Bottom Floating Pill */}
         {!stickToBottom && messages.length > 0 && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center">
+          <div className="pointer-events-none absolute right-5 bottom-2.5 z-20 flex justify-end">
             <button
               type="button"
               onClick={() => void handleJumpToBottom()}
               style={{ boxShadow: "var(--shadow-popover)" }}
-              className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
+              className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)]/92 px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] backdrop-blur-sm hover:border-[var(--accent-primary)]"
             >
               <ArrowDown className="h-3 w-3 text-[var(--accent-primary)]" />
               {translate(locale, "jumpBottom")}

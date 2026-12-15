@@ -9,6 +9,14 @@ import { WebSocket } from "ws";
 import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
 
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-bridge-server-suite-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
+
 const {
   isLoopbackHostHeader,
   isLoopbackOriginAllowed,

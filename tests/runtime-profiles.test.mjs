@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { RUNTIME_PROFILES, isRuntimeProfile, profileExtensionSelection } from "../src/runtime-profiles.mjs";
+import {
+  RUNTIME_PROFILES,
+  isRuntimeProfile,
+  profileExtensionSelection,
+  resolveRequiredExtensionsFromEnv
+} from "../src/runtime-profiles.mjs";
 
 test("profile extension sets keep only raw/minimal/full with full as default", () => {
   // minimal: governance core only (policy/approval/trace/budget live in reliability).
@@ -51,4 +56,33 @@ test("profile sets never include the fatal core extensions twice", () => {
       assert.equal(new Set(selection.enabled).size, selection.enabled.length, profile + " has no duplicate ids");
     }
   }
+});
+
+test("full profile ignores stale extensions.enabled allowlist while preserving disabled", () => {
+  assert.deepEqual(profileExtensionSelection("full", { enabled: ["memory", "browser"] }), { enabled: [] });
+  assert.deepEqual(
+    profileExtensionSelection("full", { enabled: ["memory", "browser"], disabled: ["ast-tools", "memory"] }),
+    { enabled: [], disabled: ["ast-tools", "memory"] }
+  );
+  assert.deepEqual(
+    profileExtensionSelection("minimal", { enabled: ["memory"], disabled: ["harness-panel"] }),
+    { enabled: ["dashboard-command", "memory"], disabled: ["harness-panel"] }
+  );
+});
+
+test("resolveRequiredExtensionsFromEnv parses comma-separated list and forces swarm for Swarm workers", () => {
+  assert.deepEqual(resolveRequiredExtensionsFromEnv({}), []);
+  assert.deepEqual(resolveRequiredExtensionsFromEnv({ EQUAXIS_SWARM_AGENT: "   " }), []);
+  assert.deepEqual(resolveRequiredExtensionsFromEnv({ EQUAXIS_SWARM_AGENT: "ext-swarm-core" }), ["swarm"]);
+  assert.deepEqual(
+    resolveRequiredExtensionsFromEnv({ EQUAXIS_REQUIRED_EXTENSIONS: "memory, , swarm, memory, ast-tools" }),
+    ["memory", "swarm", "ast-tools"]
+  );
+  assert.deepEqual(
+    resolveRequiredExtensionsFromEnv({
+      EQUAXIS_REQUIRED_EXTENSIONS: "memory, code-graph",
+      EQUAXIS_SWARM_AGENT: "worker-1"
+    }),
+    ["memory", "code-graph", "swarm"]
+  );
 });

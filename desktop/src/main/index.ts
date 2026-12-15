@@ -331,6 +331,30 @@ export function registerIpcHandlers(
     const win = resolveSenderWindow(event);
     if (win && !win.isDestroyed?.() && !win.isFocused?.()) win.flashFrame?.(true);
   });
+  const resolveElectronClipboard = () => {
+    const ns = electronNs as unknown as {
+      clipboard?: Electron.Clipboard;
+      default?: { clipboard?: Electron.Clipboard };
+    };
+    return ns.clipboard ?? ns.default?.clipboard ?? null;
+  };
+  handleTrusted("equaxis:clipboardReadText", () => {
+    const nativeClipboard = resolveElectronClipboard();
+    if (!nativeClipboard) {
+      throw new Error("Electron clipboard is unavailable");
+    }
+    return nativeClipboard.readText();
+  });
+  handleTrusted("equaxis:clipboardWriteText", (_event, text: unknown) => {
+    if (typeof text !== "string") {
+      throw new Error("Clipboard text must be a string");
+    }
+    const nativeClipboard = resolveElectronClipboard();
+    if (!nativeClipboard) {
+      throw new Error("Electron clipboard is unavailable");
+    }
+    nativeClipboard.writeText(text);
+  });
   handleTrusted("equaxis:systemReload", async (event, params?: { mode?: SystemReloadMode }) => {
     const rawMode = params?.mode;
     const mode: SystemReloadMode =

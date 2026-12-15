@@ -4,6 +4,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-desktop-smoke-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import {
   cleanupChildProcess,
   isBootstrapJsonResponse,

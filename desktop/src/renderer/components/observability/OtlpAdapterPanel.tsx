@@ -26,6 +26,7 @@ import type {
 import { getDesktopClient } from "../../lib/client";
 import { useT } from "../../lib/i18n";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { useObsT } from "./obs-copy";
 
 export interface OtlpAdapterPanelProps {
@@ -499,29 +500,26 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0 flex-1">
-                    <label
-                      htmlFor="obs-privacy-persist-level-select"
-                      className="block text-[13px] font-medium text-[var(--text-primary)]"
-                    >
+                    <span className="block text-[13px] font-medium text-[var(--text-primary)]">
                       {ot("obs.privacy.persistLevelLabel")}
-                    </label>
+                    </span>
                     <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
                       {ot("obs.privacy.persistLevelDesc")}
                     </p>
                   </div>
-                  <select
-                    id="obs-privacy-persist-level-select"
-                    data-testid="obs-privacy-persist-level"
-                    aria-label={ot("obs.privacy.persistLevelLabel")}
+                  <EquaxisSelect
+                    dataTestId="obs-privacy-persist-level"
+                    ariaLabel={ot("obs.privacy.persistLevelLabel")}
                     value={persistMinLevel}
-                    onChange={(e) => setPersistMinLevel(e.target.value as ObservabilityPersistMinLevel)}
-                    className="h-9 min-w-[260px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-input)] px-3 text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                  >
-                    <option value="info">{ot("obs.privacy.levelInfo")}</option>
-                    <option value="debug">{ot("obs.privacy.levelDebug")}</option>
-                    <option value="warn">{ot("obs.privacy.levelWarn")}</option>
-                    <option value="error">{ot("obs.privacy.levelError")}</option>
-                  </select>
+                    onChange={(next) => setPersistMinLevel(next as ObservabilityPersistMinLevel)}
+                    className="min-w-[260px]"
+                    options={[
+                      { value: "info", label: ot("obs.privacy.levelInfo") },
+                      { value: "debug", label: ot("obs.privacy.levelDebug") },
+                      { value: "warn", label: ot("obs.privacy.levelWarn") },
+                      { value: "error", label: ot("obs.privacy.levelError") }
+                    ]}
+                  />
                 </div>
               </div>
             </div>
@@ -894,21 +892,18 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {traces.length > 0 && (
-              <select
-                aria-label={ot("obs.otlp.selectTraceLabel")}
+              <EquaxisSelect
+                size="sm"
+                mono
+                ariaLabel={ot("obs.otlp.selectTraceLabel")}
                 value={selectedTraceId || traces[0]?.runId || traces[0]?.traceId || ""}
-                onChange={(e) => setSelectedTraceId(e.target.value)}
-                className="h-8.5 max-w-[260px] rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-              >
-                {traces.map((tr) => {
-                  const key = tr.runId ?? tr.traceId;
-                  return (
-                    <option key={key} value={key}>
-                      {tr.objective.slice(0, 32)} ({tr.traceId.slice(0, 8)})
-                    </option>
-                  );
-                })}
-              </select>
+                onChange={(next) => setSelectedTraceId(next)}
+                className="max-w-[260px]"
+                options={traces.map((tr) => ({
+                  value: tr.runId ?? tr.traceId,
+                  label: `${tr.objective.slice(0, 32)} (${tr.traceId.slice(0, 8)})`
+                }))}
+              />
             )}
             <button
               type="button"

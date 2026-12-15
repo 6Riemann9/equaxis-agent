@@ -13,7 +13,9 @@ import { runStartupPreflight } from "../src/startup-preflight.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-test("CLI entry lazy-loads non-hotpath modules and supports fast --version / --help paths", () => {
+test("CLI entry lazy-loads non-hotpath modules and supports fast --version / --help paths", (t) => {
+  const cliSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-cli-entry-"));
+  t.after(() => fs.rmSync(cliSandbox, { recursive: true, force: true }));
   const entryPath = path.join(repoRoot, "scripts", "equaxis.mjs");
   const entrySrc = fs.readFileSync(entryPath, "utf8");
   const lines = entrySrc.split(/\r?\n/);
@@ -45,6 +47,7 @@ test("CLI entry lazy-loads non-hotpath modules and supports fast --version / --h
 
   const verRaw = execFileSync(process.execPath, [entryPath, "--version", "--json"], {
     cwd: repoRoot,
+    env: { ...process.env, EQUAXIS_HOME: path.join(cliSandbox, ".equaxis-home") },
     encoding: "utf8",
     windowsHide: true
   });
@@ -54,7 +57,7 @@ test("CLI entry lazy-loads non-hotpath modules and supports fast --version / --h
 
   const helpText = execFileSync(process.execPath, [entryPath, "--help"], {
     cwd: repoRoot,
-    env: { ...process.env, NO_COLOR: "1" },
+    env: { ...process.env, EQUAXIS_HOME: path.join(cliSandbox, ".equaxis-home"), NO_COLOR: "1" },
     encoding: "utf8",
     windowsHide: true
   });
@@ -63,6 +66,15 @@ test("CLI entry lazy-loads non-hotpath modules and supports fast --version / --h
 });
 
 test("startup-preflight matches doctor prefix checks and loadEquaxisConfigLayers cache invalidates cleanly", (t) => {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-cfg-cache-"));
+  const prevEqxHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(sandbox, ".equaxis-home");
+  t.after(() => {
+    if (prevEqxHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqxHome;
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  });
+
   const preflight = runStartupPreflight({ projectRoot: repoRoot, cwd: repoRoot });
   const doctor = runDoctor({ projectRoot: repoRoot, cwd: repoRoot });
   assert.equal(preflight.checks.length, 7);
@@ -71,9 +83,6 @@ test("startup-preflight matches doctor prefix checks and loadEquaxisConfigLayers
     doctor.checks.slice(0, 7).map((c) => c.id)
   );
   assert.equal(preflight.ok, true);
-
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-cfg-cache-"));
-  t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
   const globalCfgPath = path.join(sandbox, "global-config.json");
   const projectCfgDir = path.join(sandbox, "proj", ".pi");
@@ -109,7 +118,19 @@ test("full profile loads all extensions with lazy defaultActive: false tools and
   } = await import("@earendil-works/pi-coding-agent");
   const { resetTelemetryHubs } = await import("../src/extension-runtime-services.mjs");
 
-  const cfg = loadEquaxisConfigLayers(repoRoot).effective;
+  const agentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-slim-agent-"));
+  const prevEqxHome = process.env.EQUAXIS_HOME;
+  process.env.EQUAXIS_HOME = path.join(agentSandbox, ".equaxis-home");
+  t.after(async () => {
+    await resetTelemetryHubs();
+    if (prevEqxHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEqxHome;
+    fs.rmSync(agentSandbox, { recursive: true, force: true });
+  });
+
+  const cfg = loadEquaxisConfigLayers(repoRoot, {
+    globalConfigPath: path.join(agentSandbox, "global-config.json")
+  }).effective;
   assert.equal(cfg.runtime.profile, "full", "默认 profile 必须为 full");
   const contracts = checkExtensionContracts({
     projectRoot: repoRoot,
@@ -118,12 +139,6 @@ test("full profile loads all extensions with lazy defaultActive: false tools and
   const sel = profileExtensionSelection("full", cfg.extensions);
   const extPaths = extensionPaths(repoRoot, contracts.manifest, sel);
   assert.equal(extPaths.length, contracts.manifest.extensions.length, "full profile 应加载 manifest 全部启用扩展");
-
-  const agentSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-slim-agent-"));
-  t.after(async () => {
-    await resetTelemetryHubs();
-    fs.rmSync(agentSandbox, { recursive: true, force: true });
-  });
 
   const sm = SettingsManager.inMemory({ quietStartup: true }, { projectTrusted: false });
   const services = await createAgentSessionServices({

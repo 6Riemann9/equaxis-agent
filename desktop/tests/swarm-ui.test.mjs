@@ -79,9 +79,10 @@ async function loadCompiledModules() {
               'export { PixelBeeAvatar, getBeeVisualProfile } from "./src/renderer/components/swarm/PixelBeeAvatar.tsx";',
               'export { SwarmHiveGraph } from "./src/renderer/components/swarm/SwarmHiveGraph.tsx";',
               'export { SwarmMessageActionBanner, SwarmWorkerSessionBanner, isSwarmToolName } from "./src/renderer/components/swarm/SwarmLaunchCard.tsx";',
+              'export { SessionSidebar } from "./src/renderer/components/SessionSidebar.tsx";',
               'export { SidebarSwarmBucket } from "./src/renderer/components/sidebar/SidebarSwarmBucket.tsx";',
               'export { SwarmMiniContent } from "./src/renderer/components/mini-rail/SwarmMiniContent.tsx";',
-              'export { parseSwarmWorkerSession, findSessionForSwarmWorker, findReturnMainSession, resolveSessionActiveSwarm, filterSwarmsForSession } from "./src/renderer/lib/swarm-sessions.ts";',
+              'export { parseSwarmWorkerSession, findSessionForSwarmWorker, findReturnMainSession, resolveSessionActiveSwarm, filterSwarmsForSession, collectActiveSwarmInfoBySession } from "./src/renderer/lib/swarm-sessions.ts";',
               'export { buildSidebarProjectGroups } from "./src/renderer/lib/sidebar-projects.ts";',
               'export { computeDropTarget, getZoneLabel } from "./src/renderer/lib/pane-drop-target.ts";',
               'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
@@ -477,13 +478,17 @@ test("SwarmOverviewPane SSR 验证空态、多 Worker 活跃态、消息板与 W
     ]
   );
 
-  // 1. 空态验证
+  // 1. 空态验证（含多右侧分屏窄宽溢出保护）
   const emptyHtml = renderToStaticMarkup(
     React.createElement(SwarmOverviewPane, { overview: null, locale: "zh" })
   );
   assert.match(emptyHtml, /data-testid="swarm-overview-pane"/);
   assert.match(emptyHtml, /data-testid="swarm-empty-state"/);
   assert.match(emptyHtml, /data-testid="swarm-refresh-btn"/);
+  assert.match(emptyHtml, /data-testid="swarm-overview-pane"[^>]*max-w-full[^>]*min-w-0/);
+  assert.match(emptyHtml, /data-testid="swarm-empty-state"[^>]*overflow-hidden/);
+  assert.match(emptyHtml, /data-testid="swarm-refresh-btn"[^>]*max-w-full/);
+  assert.match(emptyHtml, /data-testid="swarm-refresh-btn"[^>]*aria-label=/);
 
   // 2. 多 Worker 活跃态 + 预算熔断 + Diff 抽屉无冲突态
   const activeHtml = renderToStaticMarkup(
@@ -1230,4 +1235,214 @@ test("Swarm 顶栏窄屏防压扁样式、新对话按会话隔离 Swarm 与 loa
   } finally {
     globalThis.window = prevWin;
   }
+});
+
+test("collectActiveSwarmInfoBySession 精确匹配主会话 Swarm 后台活跃态且 SessionSidebar 渲染脉冲圆点与计数徽章", async () => {
+  const sidebarSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "SessionSidebar.tsx"),
+    "utf8"
+  );
+  const sidebarLines = countFileLines(sidebarSrc);
+  assert.ok(sidebarLines < 800, `SessionSidebar.tsx (${sidebarLines}) 必须严格 < 800 行`);
+  assert.ok(sidebarSrc.includes("collectActiveSwarmInfoBySession"));
+  assert.ok(sidebarSrc.includes("session-swarm-badge-"));
+  assert.ok(sidebarSrc.includes("sx.sidebar.swarmRunningTitle"));
+  assert.ok(sidebarSrc.includes("sx.sidebar.swarmWorkingBadge"));
+
+  const { uiMod } = await loadCompiledModules();
+  const { collectActiveSwarmInfoBySession, SessionSidebar, useDesktopStore } = uiMod;
+
+  const projA = path.join(repoRoot, "proj-a");
+  const projB = path.join(repoRoot, "proj-b");
+  const sessions = [
+    {
+      id: "sess-direct-owner-001",
+      path: path.join(projA, "s1.jsonl"),
+      cwd: projA,
+      name: "Refactor auth",
+      firstMessage: "Refactor auth flow",
+      createdAt: "2026-12-14T09:00:00.000Z",
+      updatedAt: "2026-12-14T10:00:00.000Z",
+      messageCount: 4,
+      isRunning: false,
+      permissionMode: "default"
+    },
+    {
+      id: "abcdef123456-suffix",
+      path: path.join(projA, "s2.jsonl"),
+      cwd: projA,
+      name: "Build parser",
+      firstMessage: "Build parser",
+      createdAt: "2026-12-14T08:00:00.000Z",
+      updatedAt: "2026-12-14T09:30:00.000Z",
+      messageCount: 2,
+      isRunning: false,
+      permissionMode: "default"
+    },
+    {
+      id: "sess-worker-001",
+      path: path.join(projB, "w1.jsonl"),
+      cwd: projB,
+      name: 'You are "worker-1" in Equaxis Swarm "default"',
+      firstMessage: 'You are "worker-1" in Equaxis Swarm "default"',
+      createdAt: "2026-12-14T11:00:00.000Z",
+      updatedAt: "2026-12-14T11:30:00.000Z",
+      messageCount: 1,
+      isRunning: true,
+      permissionMode: "default"
+    },
+    {
+      id: "sess-temp-new",
+      path: path.join(projB, "temp.jsonl"),
+      cwd: projB,
+      name: "Session sess-tem",
+      firstMessage: "",
+      createdAt: "2026-12-14T12:00:00.000Z",
+      updatedAt: "2026-12-14T12:00:00.000Z",
+      messageCount: 0,
+      isRunning: false,
+      permissionMode: "default"
+    },
+    {
+      id: "sess-projb-main",
+      path: path.join(projB, "main.jsonl"),
+      cwd: projB,
+      name: "Implement billing API",
+      firstMessage: "Implement billing API",
+      createdAt: "2026-12-14T09:00:00.000Z",
+      updatedAt: "2026-12-14T10:30:00.000Z",
+      messageCount: 6,
+      isRunning: false,
+      permissionMode: "default"
+    }
+  ];
+
+  const swarmsById = {
+    "swarm-explicit": makeSampleSwarm({
+      swarmId: "swarm-explicit",
+      cwd: projA,
+      sessionId: "sess-direct-owner-001",
+      workers: [
+        { name: "w1", state: "working" },
+        { name: "w2", state: "working" },
+        { name: "w3", state: "waiting" },
+        { name: "old", state: "killed" }
+      ]
+    }),
+    "s-abcdef123456": makeSampleSwarm({
+      swarmId: "s-abcdef123456",
+      cwd: projA,
+      sessionId: undefined,
+      workers: [{ name: "w4", state: "working" }]
+    }),
+    "s-idle-only": makeSampleSwarm({
+      swarmId: "s-idle-only",
+      cwd: projA,
+      sessionId: "sess-unused",
+      workers: [{ name: "w5", state: "waiting" }]
+    }),
+    default: makeSampleSwarm({
+      swarmId: "default",
+      cwd: projB,
+      sessionId: undefined,
+      workers: [{ name: "worker-1", state: "working" }]
+    })
+  };
+
+  const activeMap = collectActiveSwarmInfoBySession(swarmsById, sessions);
+  assert.deepEqual(activeMap.get("sess-direct-owner-001"), {
+    swarmId: "swarm-explicit",
+    workingCount: 2,
+    totalWorkers: 3
+  });
+  assert.deepEqual(activeMap.get("abcdef123456-suffix"), {
+    swarmId: "s-abcdef123456",
+    workingCount: 1,
+    totalWorkers: 1
+  });
+  // projB 仅有一个 default Swarm：跳过 worker 与临时标题会话，保守归属普通非临时会话
+  assert.deepEqual(activeMap.get("sess-projb-main"), {
+    swarmId: "default",
+    workingCount: 1,
+    totalWorkers: 1
+  });
+  assert.equal(activeMap.has("sess-worker-001"), false);
+  assert.equal(activeMap.has("sess-temp-new"), false);
+
+  // 若 projB 存在多于一个 Swarm，则停止对 default 做保守猜测
+  const multiSwarmProjB = {
+    ...swarmsById,
+    "s-another-b": makeSampleSwarm({
+      swarmId: "s-another-b",
+      cwd: projB,
+      sessionId: "other-session-id",
+      workers: [{ name: "w-stopped", state: "stopped" }]
+    })
+  };
+  const conservativeMap = collectActiveSwarmInfoBySession(multiSwarmProjB, sessions);
+  assert.equal(conservativeMap.has("sess-projb-main"), false);
+
+  // SessionSidebar SSR：当主会话 !session.isRunning 但后台存在 working worker 时保持脉冲灯 + Swarm · 2 徽章
+  const realDir = fs.mkdtempSync(path.join(cacheDir, "sidebar-proj-"));
+  const activeSession = {
+    id: "sess-sidebar-live",
+    path: path.join(realDir, "main.jsonl"),
+    cwd: realDir,
+    name: "Sidebar Swarm Keepalive",
+    firstMessage: "Run swarm",
+    createdAt: "2026-12-14T10:00:00.000Z",
+    updatedAt: new Date().toISOString(),
+    messageCount: 3,
+    isRunning: false,
+    permissionMode: "default"
+  };
+  useDesktopStore.setState({
+    locale: "zh",
+    cwd: realDir,
+    topMode: "code",
+    sidebarView: "sessions",
+    sessionFilter: "active",
+    sessionGroupBy: "project",
+    registeredProjects: [{ id: "p-live", path: realDir, name: "LiveProj", exists: true, pinned: false, lastOpenedAt: Date.now() }],
+    sessions: [activeSession],
+    activeSessionId: activeSession.id,
+    splitSessionId: null,
+    sessionMeta: {},
+    approvals: [],
+    backgroundTasks: null,
+    paActiveNodeId: "local",
+    paState: null,
+    swarmsById: {
+      "swarm-live": makeSampleSwarm({
+        swarmId: "swarm-live",
+        cwd: realDir,
+        sessionId: activeSession.id,
+        workers: [
+          { name: "w1", state: "working" },
+          { name: "w2", state: "working" },
+          { name: "w3", state: "waiting" }
+        ]
+      })
+    }
+  });
+
+  const liveSidebarHtml = renderToStaticMarkup(React.createElement(SessionSidebar));
+  assert.match(liveSidebarHtml, /data-testid="session-running-dot-sess-sidebar-live"[^>]*title="Swarm 后台运行中（2 工作中）"/);
+  assert.match(liveSidebarHtml, /animate-pulse rounded-full/);
+  assert.match(liveSidebarHtml, /data-testid="session-swarm-badge-sess-sidebar-live"[^>]*>Swarm · 2</);
+
+  // 当所有 worker 转入 waiting（workingCount === 0）且 !session.isRunning 时，不再显示脉冲灯与 Swarm 徽章
+  useDesktopStore.setState({
+    swarmsById: {
+      "swarm-live": makeSampleSwarm({
+        swarmId: "swarm-live",
+        cwd: realDir,
+        sessionId: activeSession.id,
+        workers: [{ name: "w1", state: "waiting" }]
+      })
+    }
+  });
+  const idleSidebarHtml = renderToStaticMarkup(React.createElement(SessionSidebar));
+  assert.doesNotMatch(idleSidebarHtml, /data-testid="session-running-dot-sess-sidebar-live"/);
+  assert.doesNotMatch(idleSidebarHtml, /data-testid="session-swarm-badge-sess-sidebar-live"/);
 });

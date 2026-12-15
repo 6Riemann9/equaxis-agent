@@ -72,6 +72,7 @@ export function createSwarmManager({
   const pendingWakeupRecheck = new Set();
   const activatingDependents = new Set();
   const pendingSpawns = new Map();
+  const syncingCoordinator = new Set();
 
   function ensureWorkerTurnState(sessionId) {
     let state = workerTurnState.get(sessionId);
@@ -162,6 +163,7 @@ export function createSwarmManager({
 
   function getOverview(swarmId = "default") {
     const ctx = getContext(swarmId);
+    syncCoordinatorMetadata(ctx);
     const boardRes = ctx.board.readBoard({ limit: 50 });
     return ctx.store.buildOverview({ headSeq: boardRes.head, recentBoard: boardRes.messages });
   }
@@ -196,7 +198,11 @@ export function createSwarmManager({
   function buildWorkerEnv(ctx, member, traceContext = {}) {
     const traceId = String(traceContext?.traceId ?? process.env.EQUAXIS_TRACE_ID ?? "").trim();
     const parentSpanId = String(
-      traceContext?.spanId ?? traceContext?.parentSpanId ?? process.env.EQUAXIS_SPAN_ID ?? ""
+      traceContext?.spanId ??
+        traceContext?.parentSpanId ??
+        process.env.EQUAXIS_PARENT_SPAN_ID ??
+        process.env.EQUAXIS_SPAN_ID ??
+        ""
     ).trim();
     const cargoTargetDir =
       !process.env.CARGO_TARGET_DIR &&
@@ -211,6 +217,7 @@ export function createSwarmManager({
       EQUAXIS_SWARM_PARENT: member.parent ?? "coordinator",
       EQUAXIS_SWARM_DEPTH: String(member.depth),
       EQUAXIS_SWARM_PROJECT_ROOT: resolvedRoot,
+      EQUAXIS_REQUIRED_EXTENSIONS: "swarm",
       ...(cargoTargetDir ? { CARGO_TARGET_DIR: cargoTargetDir } : {}),
       ...(taskGraphFile ? { EQUAXIS_TASK_GRAPH_FILE: taskGraphFile } : {}),
       ...(hubStateDir ? { EQUAXIS_HUB_STATE_DIR: hubStateDir } : {}),
@@ -221,14 +228,67 @@ export function createSwarmManager({
 
   async function ensureWorkerSession(ctx, member, modelOverride, traceContext) {
     const model = modelOverride ?? member.model;
+    const env = buildWorkerEnv(ctx, member, traceContext);
+    const propagatedTrace =
+      env.EQUAXIS_TRACE_ID || env.EQUAXIS_PARENT_SPAN_ID
+        ? {
+            ...(env.EQUAXIS_TRACE_ID ? { traceId: env.EQUAXIS_TRACE_ID } : {}),
+            ...(env.EQUAXIS_PARENT_SPAN_ID ? { parentSpanId: env.EQUAXIS_PARENT_SPAN_ID } : {})
+          }
+        : undefined;
     return await sessions.ensureManagedSession({
       sessionId: member.sessionId,
       cwd: member.cwd,
       ...(member.sessionFile ? { sessionFile: member.sessionFile } : {}),
       permissionMode: member.permissionMode ?? "default",
       ...(model ? { model } : {}),
-      env: buildWorkerEnv(ctx, member, traceContext)
+      env,
+      ...(propagatedTrace ? { traceContext: propagatedTrace } : {})
     });
+  }
+
+  function syncCoordinatorMetadata(ctx) {
+    if (!ctx || syncingCoordinator.has(ctx.swarmId)) return null;
+    syncingCoordinator.add(ctx.swarmId);
+    try {
+      const coord = ctx.store.getMember("coordinator");
+      if (!coord) return null;
+      const managed = coord.sessionId
+        ? sessions.listManagedSessions({ sessionId: coord.sessionId })[0]
+        : null;
+      let dirty = false;
+      if (managed?.sessionFile && managed.sessionFile !== coord.sessionFile) {
+        coord.sessionFile = managed.sessionFile;
+        const roster = ctx.store.getRoster();
+        roster.coordinatorSessionFile = managed.sessionFile;
+        dirty = true;
+      }
+      if (coord.sessionFile) {
+        const diskCost = readSessionFileCostUsd(coord.sessionFile);
+        if (coord.costBaselineUsd === undefined) {
+          coord.costBaselineUsd = 0;
+          dirty = true;
+        }
+        if (diskCost > 0 && coord.sessionCostUsd !== diskCost) {
+          coord.sessionCostUsd = diskCost;
+          dirty = true;
+        }
+        if (dirty) ctx.store.saveRoster();
+        const swarmCost = Math.max(0, Number((diskCost - (coord.costBaselineUsd ?? 0)).toFixed(6)));
+        if (swarmCost > (coord.costUsd ?? 0)) {
+          recordUsage({
+            swarmId: ctx.swarmId,
+            agent: "coordinator",
+            costUsd: swarmCost - (coord.costUsd ?? 0)
+          });
+        }
+      } else if (dirty) {
+        ctx.store.saveRoster();
+      }
+      return managed ?? null;
+    } finally {
+      syncingCoordinator.delete(ctx.swarmId);
+    }
   }
 
   function syncMemberMetadata(ctx, member) {
@@ -747,6 +807,13 @@ export function createSwarmManager({
         model: parseModelSpec(params.callerModel, modelCatalogLoader()),
         permissionMode: params.callerPermissionMode
       });
+      const coordAfterCtx = ctx.store.getMember("coordinator");
+      if (coordAfterCtx?.sessionFile && coordAfterCtx.costBaselineUsd === undefined) {
+        const preSwarmCost = readSessionFileCostUsd(coordAfterCtx.sessionFile);
+        coordAfterCtx.costBaselineUsd = preSwarmCost;
+        coordAfterCtx.sessionCostUsd = preSwarmCost;
+        ctx.store.saveRoster();
+      }
     } else if (params.maxCostUsd !== undefined && params.maxCostUsd !== null) {
       throw new Error("Permission denied: only coordinator may modify swarm maxCostUsd");
     }
@@ -1351,6 +1418,11 @@ export function createSwarmManager({
       for (const ctx of contexts.values()) {
         const roster = ctx.store.getRoster();
         if (roster.coordinatorSessionId !== sessionId) continue;
+        syncCoordinatorMetadata(ctx);
+        ctx.store.setMemberState("coordinator", "stopped", {
+          stoppedReason: "coordinator_exited",
+          waitSince: null
+        });
         ctx.board.cancelAllWaiters();
         for (const w of ctx.store.listWorkers({ includeKilled: false })) {
           ctx.store.setMemberState(w.name, "stopped", {

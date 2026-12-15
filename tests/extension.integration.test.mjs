@@ -17,12 +17,16 @@ import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-extension-it-")));
 const prevEquaxisHome = process.env.EQUAXIS_HOME;
+const prevDesktopPermMode = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
 process.env.EQUAXIS_HOME = path.join(workspace, ".equaxis-home");
+delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
 
 after(async () => {
   await resetTelemetryHubs();
   if (prevEquaxisHome === undefined) delete process.env.EQUAXIS_HOME;
   else process.env.EQUAXIS_HOME = prevEquaxisHome;
+  if (prevDesktopPermMode === undefined) delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  else process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = prevDesktopPermMode;
   process.chdir(repoRoot);
   fs.rmSync(workspace, { recursive: true, force: true });
 });

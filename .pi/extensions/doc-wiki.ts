@@ -241,6 +241,7 @@ export default function equaxisDocWiki(pi: ExtensionAPI): void {
     config = services.config.wiki as WikiConfig;
     const index = readIndexStatusMeta();
     trace(ctx, "wiki_status", {
+      level: "debug",
       enabled: config.enabled,
       built: index !== null,
       stats: index?.stats ?? null,

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   ModelAssignment,
   ModelApiProtocol,
@@ -56,68 +57,15 @@ interface BuiltinProviderMeta {
 }
 
 const BUILTIN_PROVIDERS: readonly BuiltinProviderMeta[] = [
-  {
-    id: "openai",
-    name: "OpenAI",
-    api: "openai-responses",
-    defaultBaseUrl: "https://api.openai.com/v1",
-    envVarName: "OPENAI_API_KEY"
-  },
-  {
-    id: "anthropic",
-    name: "Anthropic",
-    api: "anthropic-messages",
-    defaultBaseUrl: "https://api.anthropic.com",
-    envVarName: "ANTHROPIC_API_KEY"
-  },
-  {
-    id: "deepseek",
-    name: "DeepSeek",
-    api: "openai-completions",
-    defaultBaseUrl: "https://api.deepseek.com",
-    envVarName: "DEEPSEEK_API_KEY"
-  },
-  {
-    id: "google",
-    name: "Google Gemini",
-    api: "google-generative-ai",
-    defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
-    envVarName: "GEMINI_API_KEY"
-  },
-  {
-    id: "openrouter",
-    name: "OpenRouter",
-    api: "openai-completions",
-    defaultBaseUrl: "https://openrouter.ai/api/v1",
-    envVarName: "OPENROUTER_API_KEY"
-  },
-  {
-    id: "groq",
-    name: "Groq",
-    api: "openai-completions",
-    defaultBaseUrl: "https://api.groq.com/openai/v1",
-    envVarName: "GROQ_API_KEY"
-  },
-  {
-    id: "xai",
-    name: "xAI (Grok)",
-    api: "openai-completions",
-    defaultBaseUrl: "https://api.x.ai/v1",
-    envVarName: "XAI_API_KEY"
-  },
-  {
-    id: "mistral",
-    name: "Mistral",
-    api: "openai-completions",
-    defaultBaseUrl: "https://api.mistral.ai/v1",
-    envVarName: "MISTRAL_API_KEY"
-  },
-  {
-    id: "ollama",
-    name: "Ollama (Local)",
-    api: "openai-completions",
-    defaultBaseUrl: "http://127.0.0.1:11434/v1"
-  }
+  { id: "openai", name: "OpenAI", api: "openai-responses", defaultBaseUrl: "https://api.openai.com/v1", envVarName: "OPENAI_API_KEY" },
+  { id: "anthropic", name: "Anthropic", api: "anthropic-messages", defaultBaseUrl: "https://api.anthropic.com", envVarName: "ANTHROPIC_API_KEY" },
+  { id: "deepseek", name: "DeepSeek", api: "openai-completions", defaultBaseUrl: "https://api.deepseek.com", envVarName: "DEEPSEEK_API_KEY" },
+  { id: "google", name: "Google Gemini", api: "google-generative-ai", defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta", envVarName: "GEMINI_API_KEY" },
+  { id: "openrouter", name: "OpenRouter", api: "openai-completions", defaultBaseUrl: "https://openrouter.ai/api/v1", envVarName: "OPENROUTER_API_KEY" },
+  { id: "groq", name: "Groq", api: "openai-completions", defaultBaseUrl: "https://api.groq.com/openai/v1", envVarName: "GROQ_API_KEY" },
+  { id: "xai", name: "xAI (Grok)", api: "openai-completions", defaultBaseUrl: "https://api.x.ai/v1", envVarName: "XAI_API_KEY" },
+  { id: "mistral", name: "Mistral", api: "openai-completions", defaultBaseUrl: "https://api.mistral.ai/v1", envVarName: "MISTRAL_API_KEY" },
+  { id: "ollama", name: "Ollama (Local)", api: "openai-completions", defaultBaseUrl: "http://127.0.0.1:11434/v1" }
 ];
 
 const BUILTIN_PROVIDER_MAP = new Map<string, BuiltinProviderMeta>(
@@ -149,7 +97,135 @@ interface RawModelsJsonDoc {
   providers: Record<string, Record<string, unknown>>;
 }
 
-type CatalogModelEntry = { name?: string | null; reasoning?: boolean; thinkingLevelMap?: Record<string, string | null>; api?: string };
+type CatalogModelEntry = { name?: string | null; reasoning?: boolean; thinkingLevelMap?: Record<string, string | null>; api?: string; contextWindow?: number };
+const AGGREGATOR_BUILTIN_PROVIDERS = new Set(["openrouter", "vercel-ai-gateway", "cloudflare-ai-gateway", "opencode", "opencode-go", "azure", "qwen-token-plan", "qwen-token-plan-cn", "qwen-token-plan-individual", "qwen-token-plan-individual-cn"]);
+const piaiCatalogCache = new Map<string, Map<string, Map<string, CatalogModelEntry>>>();
+
+function findPiaiProviderDataDir(repoRoot?: string): string | null {
+  const roots: string[] = [];
+  for (let dir = path.dirname(fileURLToPath(import.meta.url)); ; ) {
+    roots.push(dir);
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  if (repoRoot?.trim()) roots.push(path.resolve(repoRoot));
+  roots.push(resolveRepoRoot());
+  const suffixes = [
+    path.join("node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data"),
+    path.join("node_modules", "@earendil-works", "pi-coding-agent", "node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data")
+  ];
+  for (const root of roots) {
+    for (const suffix of suffixes) {
+      const candidate = path.join(root, suffix);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function loadPiaiBuiltinCatalog(repoRoot?: string): Map<string, Map<string, CatalogModelEntry>> {
+  const dataDir = findPiaiProviderDataDir(repoRoot);
+  if (!dataDir) return new Map();
+  const cached = piaiCatalogCache.get(dataDir);
+  if (cached) return cached;
+  const catalog = new Map<string, Map<string, CatalogModelEntry>>();
+  let files: string[];
+  try {
+    files = fs.readdirSync(dataDir).filter((file) => !file.startsWith(".") && file.endsWith(".json"));
+  } catch {
+    // catch-ok: 内置模型目录不可读时回退为空映射
+    return catalog;
+  }
+  for (const file of files) {
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(fs.readFileSync(path.join(dataDir, file), "utf8")) as Record<string, unknown>;
+    } catch {
+      // catch-ok: 单个内置模型目录 JSON 解析失败时跳过，不阻塞其余服务商加载
+      continue;
+    }
+    const models = new Map<string, CatalogModelEntry>();
+    for (const [apiKey, apiEntry] of Object.entries(parsed ?? {})) {
+      if (!apiEntry || typeof apiEntry !== "object" || Array.isArray(apiEntry)) continue;
+      for (const [key, value] of Object.entries(apiEntry as Record<string, unknown>)) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+        const entry = value as Record<string, unknown>;
+        const id = typeof entry.id === "string" ? entry.id.trim() : "";
+        if (!id || (id !== key && !key.endsWith(`:${id}`))) continue;
+        const api = typeof entry.api === "string" && entry.api.trim() ? entry.api.trim() : apiKey;
+        const tlm = extractThinkingLevelMap(entry.thinkingLevelMap);
+        const cw = typeof entry.contextWindow === "number" && entry.contextWindow > 0 ? Math.round(entry.contextWindow) : undefined;
+        models.set(id, {
+          name: typeof entry.name === "string" ? entry.name : null,
+          ...(typeof entry.reasoning === "boolean" ? { reasoning: entry.reasoning } : {}),
+          ...(tlm ? { thinkingLevelMap: tlm } : {}),
+          ...(api ? { api } : {}),
+          ...(cw ? { contextWindow: cw } : {})
+        });
+      }
+    }
+    if (models.size > 0) catalog.set(path.basename(file, ".json"), models);
+  }
+  piaiCatalogCache.set(dataDir, catalog);
+  return catalog;
+}
+
+function mergeBuiltinCatalogs(
+  base: Map<string, Map<string, CatalogModelEntry>>,
+  overlay: Map<string, Map<string, CatalogModelEntry>>
+): Map<string, Map<string, CatalogModelEntry>> {
+  const merged = new Map<string, Map<string, CatalogModelEntry>>();
+  for (const [prov, models] of base) merged.set(prov, new Map(models));
+  for (const [prov, models] of overlay) {
+    const target = merged.get(prov) ?? new Map<string, CatalogModelEntry>();
+    for (const [id, info] of models) {
+      const prev = target.get(id);
+      target.set(id, {
+        ...prev, ...info,
+        name: info.name ?? prev?.name, reasoning: info.reasoning ?? prev?.reasoning,
+        thinkingLevelMap: info.thinkingLevelMap ?? prev?.thinkingLevelMap,
+        api: info.api ?? prev?.api, contextWindow: info.contextWindow ?? prev?.contextWindow
+      });
+    }
+    merged.set(prov, target);
+  }
+  return merged;
+}
+
+function findBuiltinCatalogEntry(
+  catalog: Map<string, Map<string, CatalogModelEntry>>,
+  provider: string,
+  modelId: string
+): CatalogModelEntry | undefined {
+  const direct = catalog.get(provider)?.get(modelId);
+  if (direct) return direct;
+  const firstSlash = modelId.indexOf("/");
+  const prefix = firstSlash > 0 ? modelId.slice(0, firstSlash) : "";
+  const afterFirst = firstSlash >= 0 ? modelId.slice(firstSlash + 1) : "";
+  const bareId = modelId.slice(modelId.lastIndexOf("/") + 1);
+  if (afterFirst || bareId !== modelId) {
+    const sameProv = (afterFirst ? catalog.get(provider)?.get(afterFirst) : undefined) ?? catalog.get(provider)?.get(bareId);
+    if (sameProv) return sameProv;
+    const byPrefix = prefix ? (afterFirst ? catalog.get(prefix)?.get(afterFirst) : undefined) ?? catalog.get(prefix)?.get(bareId) : undefined;
+    if (byPrefix) return byPrefix;
+  }
+  const candidates = [modelId, afterFirst, bareId].filter(Boolean);
+  const directProvs = BUILTIN_PROVIDERS.map((m) => m.id).filter((id) => catalog.has(id) && !AGGREGATOR_BUILTIN_PROVIDERS.has(id));
+  const aggProvs: string[] = [];
+  for (const id of catalog.keys()) {
+    if (!directProvs.includes(id)) (AGGREGATOR_BUILTIN_PROVIDERS.has(id) ? aggProvs : directProvs).push(id);
+  }
+  for (const provId of [...directProvs, ...aggProvs]) {
+    const provModels = catalog.get(provId);
+    if (!provModels) continue;
+    for (const cand of candidates) {
+      const hit = provModels.get(cand);
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
 
 interface ModelSlotsModule {
   loadBuiltinCatalog: () => Map<string, Map<string, CatalogModelEntry>>;
@@ -457,23 +533,30 @@ function sanitizeHeaders(rawHeaders: unknown): Record<string, string> {
   return out;
 }
 
-function parseModelEntriesFromRaw(entry: Record<string, unknown> | undefined): ModelEntryConfig[] {
+function parseModelEntriesFromRaw(
+  entry: Record<string, unknown> | undefined,
+  providerId?: string,
+  builtinCatalog?: Map<string, Map<string, CatalogModelEntry>>
+): ModelEntryConfig[] {
   const modelsRaw = entry?.models;
   if (!Array.isArray(modelsRaw)) return [];
+  const catalog = builtinCatalog ?? (providerId ? loadPiaiBuiltinCatalog() : undefined);
   const list: ModelEntryConfig[] = [];
   for (const item of modelsRaw) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const m = item as Record<string, unknown>;
     const id = typeof m.id === "string" ? m.id.trim() : "";
     if (!id) continue;
+    const builtin = providerId && catalog ? findBuiltinCatalogEntry(catalog, providerId, id) : undefined;
     const inputRaw = Array.isArray(m.input) ? m.input : ["text"];
     const input = inputRaw.filter((x): x is "text" | "image" => x === "text" || x === "image");
+    const reasoning = typeof m.reasoning === "boolean" ? m.reasoning : Boolean(builtin?.reasoning);
+    const contextWindow = typeof m.contextWindow === "number" && m.contextWindow > 0 ? Math.round(m.contextWindow)
+      : typeof builtin?.contextWindow === "number" && builtin.contextWindow > 0 ? Math.round(builtin.contextWindow) : undefined;
     list.push({
-      id,
-      name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : id,
-      reasoning: Boolean(m.reasoning),
+      id, name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : id, reasoning,
       input: input.length > 0 ? input : ["text"],
-      ...(typeof m.contextWindow === "number" && m.contextWindow > 0 ? { contextWindow: Math.round(m.contextWindow) } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
       ...(typeof m.maxTokens === "number" && m.maxTokens > 0 ? { maxTokens: Math.round(m.maxTokens) } : {})
     });
   }
@@ -631,20 +714,34 @@ function extractThinkingLevelMap(raw: unknown): Record<string, string | null> | 
 function buildUserModelDescriptor(
   provider: string,
   raw: unknown,
-  fallbackApi?: string
+  fallbackApi?: string,
+  builtinCatalog?: Map<string, Map<string, CatalogModelEntry>>
 ): ModelDescriptor | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const m = raw as Record<string, unknown>;
   const id = typeof m.id === "string" ? m.id.trim() : "";
   if (!id) return null;
-  const reasoning = typeof m.reasoning === "boolean" ? m.reasoning : false;
-  const thinkingLevelMap = extractThinkingLevelMap(m.thinkingLevelMap);
+  const catalog = builtinCatalog ?? loadPiaiBuiltinCatalog();
+  const builtin = findBuiltinCatalogEntry(catalog, provider, id);
+  const reasoning =
+    typeof m.reasoning === "boolean"
+      ? m.reasoning
+      : typeof builtin?.reasoning === "boolean"
+        ? builtin.reasoning
+        : false;
+  const thinkingLevelMap = extractThinkingLevelMap(m.thinkingLevelMap) ?? builtin?.thinkingLevelMap;
+  const contextWindow =
+    typeof m.contextWindow === "number" && m.contextWindow > 0
+      ? Math.round(m.contextWindow)
+      : typeof builtin?.contextWindow === "number" && builtin.contextWindow > 0
+        ? Math.round(builtin.contextWindow)
+        : undefined;
   const api = typeof m.api === "string" && m.api.trim() ? m.api.trim() : fallbackApi;
   return {
     provider,
     id,
     name: typeof m.name === "string" && m.name.trim() ? m.name.trim() : id,
-    ...(typeof m.contextWindow === "number" && m.contextWindow > 0 ? { contextWindow: Math.round(m.contextWindow) } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
     reasoning,
     thinkingLevels: resolveSupportedThinkingLevels({ reasoning, thinkingLevelMap }),
     ...(api ? { api } : {})
@@ -660,12 +757,13 @@ export function readUserDefinedModels(
 ): ModelDescriptor[] {
   const resolvedHome = resolveEquaxisUserHomeDir(homeDir, env);
   const modelsDoc = readUserModelsDoc(resolveReadableAgentFile("models.json", homeDir, env));
+  const builtinCatalog = loadPiaiBuiltinCatalog();
   let descriptors: ModelDescriptor[] = [];
   for (const [provider, entry] of Object.entries(modelsDoc.providers)) {
     const providerApi = typeof entry?.api === "string" && entry.api.trim() ? entry.api.trim() : undefined;
     if (!Array.isArray(entry?.models)) continue;
     for (const item of entry.models) {
-      const desc = buildUserModelDescriptor(provider, item, providerApi);
+      const desc = buildUserModelDescriptor(provider, item, providerApi, builtinCatalog);
       if (desc) descriptors.push(desc);
     }
   }
@@ -673,7 +771,7 @@ export function readUserDefinedModels(
   if (magpieConfig && magpieConfig.models.length > 0) {
     const magpieDescriptors: ModelDescriptor[] = [];
     for (const item of magpieConfig.models) {
-      const desc = buildUserModelDescriptor(magpieConfig.providerId, item, magpieConfig.api);
+      const desc = buildUserModelDescriptor(magpieConfig.providerId, item, magpieConfig.api, builtinCatalog);
       if (desc) magpieDescriptors.push(desc);
     }
     if (magpieDescriptors.length > 0) {
@@ -751,7 +849,10 @@ export async function getModelsConfigSnapshot(
     importRepoModule<EquaxisConfigModule>("src/equaxis-config.mjs", paths.repoRoot)
   ]);
 
-  const builtinCatalog = slotsMod.loadBuiltinCatalog();
+  const builtinCatalog = mergeBuiltinCatalogs(
+    loadPiaiBuiltinCatalog(paths.repoRoot),
+    slotsMod.loadBuiltinCatalog()
+  );
   const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
   const magpieConfig = readEquaxisMagpieConfig(paths.homeDir, paths.env);
   const endpoints = createModelEndpoints(modelsDoc.providers, magpieConfig);
@@ -809,7 +910,7 @@ export async function getModelsConfigSnapshot(
     const customEntry = modelsDoc.providers[id];
     const cred = resolveProviderCredential(id, authDoc, customEntry, paths.env, paths.safeStorageImpl);
     const builtinModelsMap = builtinCatalog.get(id);
-    const customModels = parseModelEntriesFromRaw(customEntry);
+    const customModels = parseModelEntriesFromRaw(customEntry, id, builtinCatalog);
     const isCustomDefined = Boolean(customEntry);
     const configured = isCustomDefined || cred.hasApiKey;
 
@@ -890,6 +991,9 @@ export async function getModelsConfigSnapshot(
           baseUrl: prov.baseUrl,
           id: modelId,
           name: info?.name || modelId,
+          ...(typeof info?.contextWindow === "number" && info.contextWindow > 0
+            ? { contextWindow: Math.round(info.contextWindow) }
+            : {}),
           ...(typeof info?.reasoning === "boolean" ? { reasoning: info.reasoning } : {}),
           ...(hasCap ? { thinkingLevels: resolveSupportedThinkingLevels(info) } : {}),
           ...(info?.api || prov.api ? { api: info?.api || prov.api } : {})
@@ -899,7 +1003,7 @@ export async function getModelsConfigSnapshot(
     const rawCustomModels = modelsDoc.providers[prov.id]?.models;
     if (Array.isArray(rawCustomModels)) {
       for (const item of rawCustomModels) {
-        const desc = buildUserModelDescriptor(prov.id, item, prov.api);
+        const desc = buildUserModelDescriptor(prov.id, item, prov.api, builtinCatalog);
         if (desc) addDescriptor({ ...desc, baseUrl: prov.baseUrl });
       }
     }

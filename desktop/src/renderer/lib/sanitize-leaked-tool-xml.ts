@@ -227,7 +227,7 @@ function looksLikeToolPayloadBody(inner: string, rawTagName: string): boolean {
         const parsed: unknown = JSON.parse(trimmed);
         if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) return true;
       } catch {
-        // 容错轻微畸形 JSON
+        // catch-ok: 容错轻微畸形 JSON
       }
       if (JSON_START_RE.test(trimmed)) return true;
     } else if (isWrapper && JSON_START_RE.test(trimmed)) {

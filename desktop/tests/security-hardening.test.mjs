@@ -7,6 +7,15 @@ import { pathToFileURL } from "node:url";
 import { build as esbuild } from "esbuild";
 import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-sec-hardening-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 
 const {
   getDesktopWorkspaceTrustStatus
@@ -146,11 +155,36 @@ test("M13-3: 会话权限拦截器仅对可信主源按需授权，拒绝预览�
     assert.equal(checkHandler({}, "media", untrusted, {}), false);
   }
 
-  // 主源 equaxis://app 允许通知；语音关闭时 media 拒绝，开启后放行
+  // 主源 equaxis://app 允许通知与剪贴板读写；语音关闭时 media 拒绝，开启后放行
   assert.equal(ask("equaxis://app/index.html", "notifications"), true);
   assert.equal(ask("equaxis://app/index.html", "clipboard-sanitized-write"), true);
+  assert.equal(ask("equaxis://app/index.html", "clipboard-read"), true);
+  assert.equal(checkHandler({}, "clipboard-read", "equaxis://app/index.html", { isMainFrame: true }), true);
   assert.equal(ask("equaxis://app/index.html", "geolocation"), false);
   assert.equal(ask("equaxis://app/index.html", "media"), false);
+
+  // clipboard-read 必须拒绝预览页、沙箱源、不可信源及子 frame (isMainFrame: false)
+  for (const untrusted of [
+    "http://localhost:3000/",
+    "http://127.0.0.1:8080/preview",
+    "equaxis-sandbox://doc/1",
+    "equaxis-sandbox://doc/index.html",
+    "https://evil.test",
+    "https://example.invalid/"
+  ]) {
+    assert.equal(checkHandler(managed, "clipboard-read", untrusted, { isMainFrame: true, securityOrigin: untrusted }), false);
+    let grantedClipboard = true;
+    reqHandler(managed, "clipboard-read", (val) => {
+      grantedClipboard = val;
+    }, { isMainFrame: true, requestingUrl: untrusted, securityOrigin: untrusted });
+    assert.equal(grantedClipboard, false);
+  }
+  assert.equal(checkHandler(managed, "clipboard-read", "equaxis://app/index.html", { isMainFrame: false }), false);
+  let subFrameClipboard = true;
+  reqHandler(managed, "clipboard-read", (val) => {
+    subFrameClipboard = val;
+  }, { isMainFrame: false, requestingUrl: "equaxis://app/index.html", securityOrigin: "equaxis://app/index.html" });
+  assert.equal(subFrameClipboard, false);
 
   voiceEnabled = true;
   assert.equal(ask("equaxis://app/index.html", "media"), true);
@@ -555,4 +589,124 @@ test("resolveIsTrulyPackaged 精确区分开发品牌化副本与真实生产打
     }),
     true
   );
+});
+
+test("equaxis:clipboardReadText & equaxis:clipboardWriteText enforce trusted IPC sender and string validation", async (t) => {
+  const prevSkip = process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT;
+  const prevElectron = globalThis.__EQUAXIS_TEST_CLIPBOARD_ELECTRON__;
+  process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT = "1";
+
+  let clipboardValue = "initial-clipboard";
+  const handlers = new Map();
+  globalThis.__EQUAXIS_TEST_CLIPBOARD_ELECTRON__ = {
+    ipcMain: {
+      handle(channel, fn) {
+        handlers.set(channel, fn);
+      }
+    },
+    clipboard: {
+      readText() {
+        return clipboardValue;
+      },
+      writeText(text) {
+        clipboardValue = text;
+      }
+    },
+    shell: { openExternal: async () => {}, openPath: async () => "", showItemInFolder: () => {} }
+  };
+
+  const mainStubDir = fs.mkdtempSync(path.join(cacheBase, `equaxis-main-clip-${process.pid}-`));
+  t.after(() => {
+    if (prevSkip === undefined) delete process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT;
+    else process.env.EQUAXIS_MAIN_SKIP_AUTOBOOT = prevSkip;
+    if (prevElectron === undefined) delete globalThis.__EQUAXIS_TEST_CLIPBOARD_ELECTRON__;
+    else globalThis.__EQUAXIS_TEST_CLIPBOARD_ELECTRON__ = prevElectron;
+    fs.rmSync(mainStubDir, { recursive: true, force: true });
+  });
+
+  const mainOut = path.join(mainStubDir, "main-index.mjs");
+  await esbuild({
+    entryPoints: [path.join(desktopRoot, "src", "main", "index.ts")],
+    outfile: mainOut,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    alias: getProtocolEsbuildAlias(repoRoot),
+    external: ["ws", "@earendil-works/*", "fsevents"],
+    plugins: [
+      {
+        name: "mock-electron-clip",
+        setup(pluginBuild) {
+          pluginBuild.onResolve({ filter: /^electron$/ }, () => ({
+            path: "electron",
+            namespace: "mock-electron-clip"
+          }));
+          pluginBuild.onLoad({ filter: /.*/, namespace: "mock-electron-clip" }, () => ({
+            contents: `
+              const target = () => globalThis.__EQUAXIS_TEST_CLIPBOARD_ELECTRON__ || {};
+              const proxyObj = (k) => new Proxy({}, { get: (_t, p) => target()[k]?.[p] });
+              export const app = proxyObj("app");
+              export const BrowserWindow = new Proxy(function() {}, { get: (_t, p) => target().BrowserWindow?.[p] });
+              export const clipboard = proxyObj("clipboard");
+              export const dialog = proxyObj("dialog");
+              export const globalShortcut = proxyObj("globalShortcut");
+              export const ipcMain = proxyObj("ipcMain");
+              export const Menu = proxyObj("Menu");
+              export const nativeImage = proxyObj("nativeImage");
+              export const nativeTheme = proxyObj("nativeTheme");
+              export const Notification = function() {};
+              export const powerSaveBlocker = proxyObj("powerSaveBlocker");
+              export const protocol = proxyObj("protocol");
+              export const session = proxyObj("session");
+              export const shell = proxyObj("shell");
+              export const Tray = function() {};
+            `,
+            loader: "js"
+          }));
+        }
+      }
+    ],
+    logLevel: "silent"
+  });
+
+  const mainMod = await import(pathToFileURL(mainOut).href);
+  const trustedFrame = { url: "equaxis://app/index.html" };
+  const fakeWindow = { isDestroyed: () => false, webContents: { mainFrame: trustedFrame } };
+  const fakeRuntime = {
+    async invokeRpc() {
+      return null;
+    },
+    async settingsGet() {
+      return { cowork: { artifactsDir: "" } };
+    },
+    getAuthorizedWorkspaceRoots() {
+      return [];
+    },
+    defaultCwd: repoRoot
+  };
+  mainMod.registerIpcHandlers(fakeRuntime, () => fakeWindow);
+
+  const readHandler = handlers.get("equaxis:clipboardReadText");
+  const writeHandler = handlers.get("equaxis:clipboardWriteText");
+  assert.equal(typeof readHandler, "function");
+  assert.equal(typeof writeHandler, "function");
+
+  const trustedEvent = { sender: fakeWindow.webContents, senderFrame: trustedFrame };
+  assert.equal(await readHandler(trustedEvent), "initial-clipboard");
+  await writeHandler(trustedEvent, "updated-from-terminal");
+  assert.equal(await readHandler(trustedEvent), "updated-from-terminal");
+
+  await assert.rejects(() => writeHandler(trustedEvent, 12345), /must be a string/);
+  await assert.rejects(() => writeHandler(trustedEvent, null), /must be a string/);
+
+  for (const badEvent of [
+    { sender: fakeWindow.webContents, senderFrame: { url: "http://127.0.0.1:3000/preview" } },
+    { sender: fakeWindow.webContents, senderFrame: { url: "equaxis-sandbox://doc/1" } },
+    { sender: fakeWindow.webContents, senderFrame: { url: "https://evil.test/" } },
+    { sender: fakeWindow.webContents, senderFrame: { url: "equaxis://app/subframe" } }
+  ]) {
+    await assert.rejects(() => readHandler(badEvent), /Untrusted IPC sender blocked/);
+    await assert.rejects(() => writeHandler(badEvent, "hijack"), /Untrusted IPC sender blocked/);
+  }
 });

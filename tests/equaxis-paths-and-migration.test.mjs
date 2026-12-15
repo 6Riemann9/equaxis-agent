@@ -258,6 +258,8 @@ test("desktop WorkspaceAuthManager 激活外部 Git 仓时自动写 .git/info/ex
 });
 
 test("sandbox.ts 工具子进程剥离内部 PI_* 环境变量并映射干净的 EQUAXIS_* 元数据", async (t) => {
+  const { withIsolatedHome } = await import("./helpers/isolated-home.mjs");
+  withIsolatedHome(t, "equaxis-sandbox-env-home-");
   const base = makeTmp(t, "equaxis-sandbox-env-");
   const ws = path.join(base, "ws");
   fs.mkdirSync(path.join(ws, ".equaxis"), { recursive: true });

@@ -1541,7 +1541,7 @@ export async function listObservabilityTraces(
           sources.push(extra);
         }
       } catch {
-        // 单个项目配置或目录不可读时跳过，不阻塞其它项目
+        // catch-ok: 单个项目配置或目录不可读时跳过，不阻塞其它项目
       }
     }
   }
@@ -1663,7 +1663,7 @@ export async function saveTraceRegressionCase(
       if (tr.disabledByPolicy) transcriptDisabledByPolicy = true;
       if (tr.found) sourceTranscript = tr;
     } catch {
-      // 快照读取失败不阻塞回归用例基础元数据保存
+      // catch-ok: 快照读取失败不阻塞回归用例基础元数据保存
     }
   }
   if (!sourceTranscript?.found && !transcriptDisabledByPolicy && sourceTrace) {
@@ -1682,7 +1682,7 @@ export async function saveTraceRegressionCase(
         });
       }
     } catch {
-      // 回落 Payload 失败不阻塞基础元数据保存
+      // catch-ok: 回落 Payload 失败不阻塞基础元数据保存
     }
   }
 
@@ -1854,7 +1854,7 @@ export async function deleteTraceRegressionCase(
       try {
         fs.rmSync(path.join(snapshotsDir, `${sid}.json`), { force: true });
       } catch {
-        // 清理失败不阻断删除流程
+        // catch-ok: 清理失败不阻断删除流程
       }
     }
     return updated;
@@ -3120,7 +3120,7 @@ function findLocalSessionFile(
         }
       }
     } catch {
-      // ignore readdir errors
+      // catch-ok: ignore readdir errors
     }
   }
 
@@ -3134,7 +3134,7 @@ function findLocalSessionFile(
         }
       }
     } catch {
-      // ignore single dir error
+      // catch-ok: ignore single dir error
     }
   }
   return null;
@@ -3230,7 +3230,7 @@ export async function getTraceTranscript(
         ...(projectRaw.memory && typeof projectRaw.memory === "object" ? projectRaw.memory : {})
       };
     } catch {
-      // ignore fallback error
+      // catch-ok: ignore fallback error
     }
   }
 
@@ -3256,7 +3256,7 @@ export async function getTraceTranscript(
           const parsed = JSON.parse(trimmed);
           if (parsed && typeof parsed === "object") entries.push(parsed);
         } catch {
-          // 跳过损坏行
+          // catch-ok: 跳过损坏行
         }
       }
       const extracted = extractTraceTranscriptFromEntries(entries, {
@@ -3268,7 +3268,7 @@ export async function getTraceTranscript(
       });
       if (extracted.found) return extracted;
     } catch {
-      // 回落到 memory transcript
+      // catch-ok: 回落到 memory transcript
     }
   }
 
@@ -3333,7 +3333,7 @@ export async function getTraceTranscript(
                 matched = row;
               }
             } catch {
-              // skip malformed line
+              // catch-ok: skip malformed line
             }
           }
         }
@@ -3373,7 +3373,7 @@ export async function getTraceTranscript(
       };
     }
   } catch {
-    // ignore fallback error
+    // catch-ok: ignore fallback error
   }
 
   return { found: false, sessionId, messages: [], toolIoByCallId: {} };
@@ -4135,7 +4135,7 @@ export async function getTraceLlmPayloads(
         ...(projectRaw.observability && typeof projectRaw.observability === "object" ? projectRaw.observability : {})
       };
     } catch {
-      // ignore fallback error
+      // catch-ok: ignore fallback error
     }
   }
 
@@ -4353,7 +4353,7 @@ function extractToolDedupSignature(toolName: string, rawArgs: string): string {
         }
       }
     } catch {
-      // 非 JSON 入参回落到 canonical
+      // catch-ok: 非 JSON 入参回落到 canonical
     }
   }
   return canonical;
@@ -6006,7 +6006,7 @@ async function runDeepAiTraceDiagnosis(
       try {
         fs.rmSync(tempSessionPath, { force: true });
       } catch {
-        // 清理临时诊断会话失败忽略
+        // catch-ok: 清理临时诊断会话失败忽略
       }
     }
   }

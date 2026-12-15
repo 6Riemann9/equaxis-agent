@@ -167,6 +167,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     const defaultEnvAllowlist = [
       "PI_CODING_AGENT_DIR",
       "EQUAXIS_HOME",
+      "EQUAXIS_E2E_HOME",
       "EQUAXIS_DESKTOP_PERMISSION_MODE",
       "HTTP_PROXY",
       "HTTPS_PROXY",
@@ -189,7 +190,9 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       projectRoot: root,
       traceContext: () => ({
         traceId: svc.telemetry.defaultTraceId,
-        parentSpanId: svc.telemetry.getActiveSpan?.("active-turn")?.spanId,
+        parentSpanId:
+          svc.telemetry.getActiveSpan?.("active-turn")?.spanId ??
+          (process.env.EQUAXIS_PARENT_SPAN_ID?.trim() || undefined),
         sessionId: sessionCtx?.sessionManager?.getSessionId?.()
       }),
       isolation: {
@@ -290,7 +293,10 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       }
     },
     executor: buildExecutor(workspaceRoot, services),
-    trace: (event: string, data: Record<string, unknown>) => services.trace.record(sessionCtx ?? ({} as ExtensionContext), `subagent_${event}`, data)
+    trace: (event: string, data: Record<string, unknown>) => {
+      const normalizedEvent = String(event ?? "").startsWith("subagent_") ? String(event) : `subagent_${event}`;
+      return services.trace.record(sessionCtx ?? ({} as ExtensionContext), normalizedEvent, data);
+    }
   });
 
   function trace(ctx: ExtensionContext, event: string, data: Record<string, unknown> = {}): void {

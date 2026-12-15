@@ -8,6 +8,15 @@ import readline from "node:readline";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-hooks-wire-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import {

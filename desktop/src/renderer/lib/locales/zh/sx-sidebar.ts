@@ -9,6 +9,8 @@ export const zhSxSidebar = {
 
   // SidebarSwarmBucket
   "sx.sidebar.swarmSubChats": "Swarm 子对话",
+  "sx.sidebar.swarmRunningTitle": "Swarm 后台运行中（{count} 工作中）",
+  "sx.sidebar.swarmWorkingBadge": "Swarm · {count}",
 
   // ProjectGroupMenu
   "sx.sidebar.projectMenuAria": "项目操作菜单",

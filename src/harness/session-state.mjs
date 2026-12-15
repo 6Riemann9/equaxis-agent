@@ -271,7 +271,125 @@ export function updateMissionFromPrompt(state, promptText) {
 
 const DEFAULT_SNAPSHOT_CHECKPOINT_KEEP = 100;
 
+export function sanitizeDiagnosticPath(filePath, projectRoot) {
+  const raw = String(filePath ?? "").trim();
+  if (!raw) return "";
+  const root = projectRoot ? path.resolve(String(projectRoot)) : "";
+  if (root) {
+    const rel = path.relative(root, path.resolve(root, raw)).replace(/\\/g, "/");
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      return rel;
+    }
+  }
+  return redactSensitiveValue(path.basename(raw) || raw);
+}
+
+/**
+ * 根据本轮失败/中止信息归纳标准化错误类别。
+ * @param {{ errorMessage?: string, stopReason?: string, outcome?: string, deltaFailed?: number }} [opts]
+ */
+export function classifyTurnErrorClass(opts = {}) {
+  const { errorMessage, stopReason, outcome, deltaFailed = 0 } = opts;
+  const cleanStop = String(stopReason ?? "").trim().toLowerCase();
+  const cleanOutcome = String(outcome ?? "").trim().toLowerCase();
+  const msg = typeof errorMessage === "string" ? errorMessage.trim() : "";
+  if (cleanStop === "aborted" || cleanOutcome === "aborted") return "aborted";
+  if (cleanOutcome === "blocked") return "policy_blocked";
+  if (msg) {
+    if (/timeout|timed?\s*out|etimedout|abort_err/i.test(msg)) return "timeout";
+    if (/econnrefused|enotfound|enetunreach|econnreset|fetch failed|socket|network/i.test(msg)) {
+      return "network_error";
+    }
+    if (/rate\s*limit|429|quota|overloaded|503|502|500|provider|api\s*error/i.test(msg)) {
+      return "provider_error";
+    }
+    if (/eacces|eperm|permission|forbidden|unauthorized|401|403/i.test(msg)) {
+      return "permission_error";
+    }
+    if (cleanOutcome === "failed" || cleanStop === "error") return "runtime_error";
+  }
+  if (cleanStop === "error") return "provider_error";
+  if (cleanOutcome === "failed" || deltaFailed > 0) return "tool_error";
+  return undefined;
+}
+
+function keyStateFingerprint(snapshot) {
+  return JSON.stringify({
+    mode: snapshot.mode,
+    blockedCalls: snapshot.blockedCalls,
+    approvedCalls: snapshot.approvedCalls,
+    failedCalls: snapshot.failedCalls,
+    lastRisk: snapshot.lastRisk,
+    costBrakeTriggered: snapshot.costBrakeTriggered,
+    costBaselineUsd: snapshot.costBaselineUsd,
+    costLimitOverrideUsd: snapshot.costLimitOverrideUsd ?? null,
+    costWarnedThresholds: snapshot.costWarnedThresholds,
+    costBrakeNoticeSent: snapshot.costBrakeNoticeSent,
+    costWarned: snapshot.costWarned,
+    missionObjective: snapshot.mission?.objective ?? "",
+    missionStatus: snapshot.mission?.status ?? "idle",
+    missionLastOutcome: snapshot.mission?.lastOutcome ?? "none"
+  });
+}
+
+/**
+ * 节流 + 关键字段脏值比对控制器：减少逐轮无实质变化的 `equaxis-reliability-state` 冗余落盘。
+ * @param {{ append?: (snapshot: Record<string, any>) => void, throttleTurns?: number }} [opts]
+ */
+export function createStatePersistController(opts = {}) {
+  const { append, throttleTurns = 5 } = opts;
+  const interval = Number.isInteger(throttleTurns) && throttleTurns >= 1 ? throttleTurns : 5;
+  let lastFullJson = "";
+  let lastKeyJson = "";
+  let lastSavedTurn = 0;
+  let dirty = false;
+
+  const maybeSave = (state, { force = false } = {}) => {
+    const snap = persistedHarnessState(state);
+    const fullJson = JSON.stringify(snap);
+    if (fullJson === lastFullJson) {
+      dirty = false;
+      return false;
+    }
+    const keyJson = keyStateFingerprint(snap);
+    const currentTurn = Number(snap.turnCount ?? 0) || 0;
+    const shouldWrite =
+      force ||
+      keyJson !== lastKeyJson ||
+      currentTurn - lastSavedTurn >= interval;
+    if (!shouldWrite) {
+      dirty = true;
+      return false;
+    }
+    append?.(snap);
+    lastFullJson = fullJson;
+    lastKeyJson = keyJson;
+    lastSavedTurn = currentTurn;
+    dirty = false;
+    return true;
+  };
+
+  return {
+    maybeSave,
+    flushIfDirty: (state) => (dirty ? maybeSave(state, { force: true }) : false),
+    reset: (restoredState) => {
+      dirty = false;
+      if (restoredState) {
+        const snap = persistedHarnessState(restoredState);
+        lastFullJson = JSON.stringify(snap);
+        lastKeyJson = keyStateFingerprint(snap);
+        lastSavedTurn = Number(snap.turnCount ?? 0) || 0;
+      } else {
+        lastFullJson = "";
+        lastKeyJson = "";
+        lastSavedTurn = 0;
+      }
+    }
+  };
+}
+
 export function snapshotToolCheckpoint({ event, ctx, state, config, projectRoot, trace }) {
+  let firstTargetPath = "";
   try {
     const { toolName, input = {}, toolCallId } = event;
     if (config.checkpoints?.enabled === false || !(["write","edit","multi_edit"].includes(toolName) ||
@@ -290,6 +408,7 @@ export function snapshotToolCheckpoint({ event, ctx, state, config, projectRoot,
       files.push(abs);
     }
     if (!files.length) return;
+    firstTargetPath = files[0];
     const { traceDir } = config;
     const rawSessionId = ctx.sessionManager?.getSessionId?.();
     const sessionId = typeof rawSessionId === "string" ? rawSessionId.trim() : "";
@@ -318,12 +437,25 @@ export function snapshotToolCheckpoint({ event, ctx, state, config, projectRoot,
       try {
         confirmCheckpointMutation({ projectRoot, traceDir, meta, ...(content !== undefined ?
           { expectedHash: hashText(content), expectedSize: Buffer.byteLength(content) } : {}) });
-      } catch {
-        trace(ctx, "checkpoint_write_unverified", { toolCallId });
+      } catch (err) {
+        trace(ctx, "checkpoint_write_unverified", {
+          toolCallId,
+          error: redactSensitiveValue(err instanceof Error ? err.message : String(err)),
+          path: sanitizeDiagnosticPath(firstTargetPath, projectRoot)
+        });
       }
     };
-  } catch {
-    trace(ctx, "checkpoint_failed", { toolName: event.toolName });
+  } catch (err) {
+    let rawTarget = firstTargetPath;
+    if (!rawTarget && typeof event?.input?.path === "string" && event.input.path.trim()) {
+      rawTarget = path.resolve(ctx?.cwd || projectRoot || process.cwd(), event.input.path);
+    }
+    const safePath = rawTarget ? sanitizeDiagnosticPath(rawTarget, projectRoot) : "";
+    trace(ctx, "checkpoint_failed", {
+      toolName: event?.toolName,
+      error: redactSensitiveValue(err instanceof Error ? err.message : String(err)),
+      ...(safePath ? { path: safePath } : {})
+    });
   }
 }
 

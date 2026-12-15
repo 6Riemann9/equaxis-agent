@@ -4,6 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-desktop-extras-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 
 const {
   listSessionMeta,
@@ -547,6 +556,12 @@ test("readConnectorPolicies and writeConnectorPolicies validate decisions and pe
 });
 
 test("askSideChat mounts provider.ts, discovers isolated magpie.json, and clamps thinking level", async (t) => {
+  const prevPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+  delete process.env.PI_CODING_AGENT_DIR;
+  t.after(() => {
+    if (prevPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevPiAgentDir;
+  });
   const { askSideChat } = await loadMainModule("desktop-extras");
   const { NativeClient } = await loadMainModule("native-client");
   const { EquaxisServices } = await loadMainModule("equaxis-services");

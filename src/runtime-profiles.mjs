@@ -25,13 +25,15 @@ export function isRuntimeProfile(value) {
  * Resolve the extension selection for a runtime profile.
  *
  * Returns:
- *   - null                     for raw (no Equaxis extensions at all)
- *   - { enabled: string[] }    otherwise; empty array means "every manifest
- *                              contract" (full). Fatal contracts are always
- *                              loaded by extensionPaths regardless of the list.
+ *   - null                                      for raw (no Equaxis extensions at all)
+ *   - { enabled: string[], disabled?: string[] } otherwise; empty enabled array means
+ *                                               "every manifest contract" (full). Fatal
+ *                                               contracts and required extensions are
+ *                                               always loaded by extensionPaths regardless.
  *
- * Individual extensions.enabled entries are merged in, and
- * extensions.disabled entries are always removed (explicit wins over profile).
+ * For minimal, extensions.enabled entries are merged in and extensions.disabled entries
+ * are removed. For full, all manifest extensions are loaded except extensions.disabled
+ * (stale extensions.enabled entries never narrow full into an exclusive allowlist).
  */
 export function profileExtensionSelection(profile, selection = {}) {
   if (!isRuntimeProfile(profile)) {
@@ -41,10 +43,30 @@ export function profileExtensionSelection(profile, selection = {}) {
   const definition = RUNTIME_PROFILES[profile];
   const extra = new Set(Array.isArray(selection.enabled) ? selection.enabled : []);
   const excluded = new Set(Array.isArray(selection.disabled) ? selection.disabled : []);
+  const disabled = [...excluded];
   if (definition.extensionIds === null) {
-    return { enabled: [...extra].filter((id) => !excluded.has(id)) };
+    return disabled.length > 0 ? { enabled: [], disabled } : { enabled: [] };
   }
   const enabled = [...new Set([...definition.extensionIds, ...extra])]
     .filter((id) => !excluded.has(id));
-  return { enabled };
+  return disabled.length > 0 ? { enabled, disabled } : { enabled };
+}
+
+/**
+ * Resolve extension IDs that must be force-loaded from environment variables
+ * (e.g. `EQUAXIS_REQUIRED_EXTENSIONS="swarm,..."` and Swarm worker `EQUAXIS_SWARM_AGENT`).
+ */
+export function resolveRequiredExtensionsFromEnv(env = process.env) {
+  const sourceEnv = env && typeof env === "object" ? env : {};
+  const required = new Set();
+  if (typeof sourceEnv.EQUAXIS_REQUIRED_EXTENSIONS === "string") {
+    for (const rawId of sourceEnv.EQUAXIS_REQUIRED_EXTENSIONS.split(",")) {
+      const id = rawId.trim();
+      if (id) required.add(id);
+    }
+  }
+  if (typeof sourceEnv.EQUAXIS_SWARM_AGENT === "string" && sourceEnv.EQUAXIS_SWARM_AGENT.trim()) {
+    required.add("swarm");
+  }
+  return [...required];
 }

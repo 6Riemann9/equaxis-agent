@@ -18,7 +18,9 @@ const actions = {
 
 export function StarterActions({ mode, onChoose }: { mode: "chat" | "code"; onChoose: (prompt: string) => void }) {
   const t = useT(useDesktopStore(s => s.locale));
-  const configured = useDesktopStore(s => Boolean(s.activeModel) && s.models.length > 0);
+  const configured = useDesktopStore((s) =>
+    Boolean(s.activeModel?.id?.trim() || s.projectDefaultModel?.id?.trim() || s.models.length > 0)
+  );
   const openSettings = useDesktopStore(s => s.openSettingsAt);
   if (!configured) {
     return (

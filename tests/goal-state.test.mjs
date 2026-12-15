@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
 import {
   canComplete,
   claimTodoInGoal,
@@ -18,6 +19,14 @@ import {
   spendGoalTokens
 } from "../src/goal-state.mjs";
 import { initialHarnessState, registerHarnessCommands } from "../src/harness/session-state.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-goal-state-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 
 function workspace(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "goal-state-test-"));

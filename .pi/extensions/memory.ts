@@ -478,7 +478,12 @@ export default function equaxisMemory(pi: ExtensionAPI): void {
     memoryPort = buildPort(ctx.cwd);
     const status = memoryPort.status() as Record<string, unknown>;
     services.trace.record(ctx, "memory_status", {
-      backend: status.backend, initialized: status.initialized, totalMemories: status.totalMemories, notesCount: status.notesCount, wikiCount: status.wikiCount
+      level: "debug",
+      backend: status.backend,
+      initialized: status.initialized,
+      totalMemories: status.totalMemories,
+      notesCount: status.notesCount,
+      wikiCount: status.wikiCount
     });
     updateStatus(ctx);
   });

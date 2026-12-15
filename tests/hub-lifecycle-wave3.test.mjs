@@ -5,6 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-hub-w3-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { encodeWorkspaceEvent } from "#protocol/workspace-events";
 import { createWorktree } from "#sandbox/worktree";
 import { createDaemonLifecycleOps } from "../src/hub-daemon/daemon-lifecycle.mjs";

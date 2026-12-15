@@ -3,6 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-sub-int-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { SubagentRuntime } from "../src/subagent-runtime.mjs";
 import { SubagentStateStore } from "../src/subagent-state-store.mjs";
 import { createPiJsonExecutor } from "../src/subagent-executor.mjs";

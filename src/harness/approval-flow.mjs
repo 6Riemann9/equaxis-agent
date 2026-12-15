@@ -60,14 +60,34 @@ function isTimeoutError(err) {
   return name === "TimeoutError" || /timed?\s*out/i.test(msg);
 }
 
-export function recordL1GateDecision({ projectRoot, traceDir, toolCallId, toolName, risk, reason, config }) {
+/**
+ * 记录 L1 自动门控决策日志（支持可选 sessionId/decision/traceId/spanId）。
+ * @param {{ projectRoot: string, traceDir?: string, toolCallId?: string, toolName?: string, risk?: string, reason?: string, config?: any, sessionId?: string, decision?: string, traceId?: string, spanId?: string }} opts
+ */
+export function recordL1GateDecision({
+  projectRoot,
+  traceDir,
+  toolCallId,
+  toolName,
+  risk,
+  reason,
+  config,
+  sessionId,
+  decision,
+  traceId,
+  spanId
+}) {
   try {
     persistL1Decision(projectRoot, traceDir, {
       toolCallId,
       toolName,
       risk,
       reason,
-      ruleVersion: policyRuleVersion(config)
+      ruleVersion: policyRuleVersion(config),
+      ...(sessionId ? { sessionId } : {}),
+      ...(decision ? { decision } : {}),
+      ...(traceId ? { traceId } : {}),
+      ...(spanId ? { spanId } : {})
     });
     return true;
   } catch {
@@ -180,7 +200,19 @@ export async function requestToolApproval({ event, ctx, state, config, projectRo
     trace(ctx, eventName, { ...decision, kind: "approval", target: decision?.target ?? event.toolName, ...(traceId ? { traceId } : {}), spanId: approvalSpanId, ...(parentSpanId ? { parentSpanId } : {}), ...extra });
   };
   const recordBlockedL1 = (reasonText) => {
-    recordL1GateDecision({ projectRoot, traceDir: config.traceDir, toolCallId: event.toolCallId, toolName: event.toolName, risk: classification.risk, reason: reasonText, config });
+    recordL1GateDecision({
+      projectRoot,
+      traceDir: config.traceDir,
+      toolCallId: event.toolCallId,
+      toolName: event.toolName,
+      risk: classification.risk,
+      reason: reasonText,
+      config,
+      sessionId: ctx?.sessionManager?.getSessionId?.(),
+      decision: "block",
+      traceId,
+      spanId: approvalSpanId
+    });
   };
   const rejectBlockedCall = ({ eventName, outcome, reason, blockReason, rephraseFlag = false, extra = {} }) => {
     state.blockedCalls += 1;

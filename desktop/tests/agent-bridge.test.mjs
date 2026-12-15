@@ -8,6 +8,14 @@ import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
 import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 import { trustWorkspace } from "../../src/workspace-trust.mjs";
 
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-agent-bridge-suite-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
+
 const { AgentBridge, mapSessionMessagesToChat, sanitizePromptImages } = await loadMainModule("agent-bridge");
 const { writeConnectorPolicies } = await loadMainModule("desktop-extras");
 const { EquaxisServices } = await loadMainModule("equaxis-services");

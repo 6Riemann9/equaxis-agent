@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { resolveEquaxisHomeDir } from "#protocol/equaxis-paths";
 
 const DEFAULT_WORKSPACE_PLACEHOLDERS = new Set([".equaxis/runtime/telemetry", ".pi/runtime/telemetry"]);
 const DEFAULT_WORKSPACE_FALLBACK = ".equaxis/runtime/telemetry";
@@ -118,13 +118,10 @@ export function resolveTelemetryRoot({
     return path.resolve(resolvedCwd, rawRoot);
   }
 
-  const resolvedHome =
-    (homeDir && String(homeDir).trim()) ||
-    (env?.EQUAXIS_HOME && String(env.EQUAXIS_HOME).trim()) ||
-    os.homedir();
+  const equaxisHome = resolveEquaxisHomeDir(homeDir, env);
   const commonRoot = resolveGitCommonRoot(resolvedCwd, { execFileSyncImpl });
   const slug = projectSlugForRoot(commonRoot);
-  return path.join(resolvedHome, ".equaxis", "projects", slug, "telemetry");
+  return path.join(equaxisHome, "projects", slug, "telemetry");
 }
 
 /**

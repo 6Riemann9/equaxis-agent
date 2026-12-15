@@ -46,7 +46,7 @@ export const HarnessDiagnosticsPanel: React.FC<HarnessDiagnosticsPanelProps> = (
       setCopiedPolicy(true);
       window.setTimeout(() => setCopiedPolicy(false), 1600);
     } catch {
-      // ignore clipboard errors
+      // catch-ok: ignore clipboard errors
     }
   };
 

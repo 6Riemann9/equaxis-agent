@@ -43,6 +43,8 @@ const ELECTRON_LOCAL_CHANNELS = [
   "equaxis:openPath",
   "equaxis:systemFlashAttention",
   "equaxis:systemReload",
+  "equaxis:clipboardReadText",
+  "equaxis:clipboardWriteText",
   "equaxis:registerMcpSandboxDoc"
 ];
 
@@ -72,6 +74,8 @@ const NON_RPC_API_MEMBERS = [
   "getPathForFile",
   "systemFlashAttention",
   "systemReload",
+  "clipboardReadText",
+  "clipboardWriteText",
   "registerMcpSandboxDoc"
 ];
 

@@ -4,6 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
+import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-mcp-policy-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 
 const { isValidConnectorPolicyKey, readConnectorPolicies, writeConnectorPolicies } =
   await loadMainModule("desktop-extras");

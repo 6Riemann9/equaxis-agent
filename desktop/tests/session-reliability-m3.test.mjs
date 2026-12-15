@@ -3,12 +3,20 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test, { after } from "node:test";
+import test, { after, before } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { WebSocket } from "ws";
 import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
+
+let suiteHome;
+before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-sess-rel-m3-home-");
+});
+after(async () => {
+  await suiteHome?.restore();
+});
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");

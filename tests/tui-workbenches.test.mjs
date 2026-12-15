@@ -3,6 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-tui-wb-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { Theme } from "@earendil-works/pi-coding-agent";
 import { visibleTuiWidth } from "../src/tui/equaxis-tui-view.mjs";
 import {

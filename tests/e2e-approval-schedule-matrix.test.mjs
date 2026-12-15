@@ -4,6 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-e2e-approval-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
 import { PERMISSION_MODES, RISK, evaluateDesktopPermissionMode } from "#protocol/permission";
 import { detectCurrentSandbox } from "#sandbox/probe";

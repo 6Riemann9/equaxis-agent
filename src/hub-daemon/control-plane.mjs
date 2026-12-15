@@ -39,6 +39,34 @@ import {
 
 const MAX_EVENTS_QUERY_LIMIT = 1000;
 
+function readTrimmedHeader(headers, key) {
+  const raw = headers?.[key];
+  if (typeof raw === "string" && raw.trim()) return raw.trim();
+  if (Array.isArray(raw) && typeof raw[0] === "string" && raw[0].trim()) return raw[0].trim();
+  return undefined;
+}
+
+function extractRequestTraceContext(headers, body) {
+  const b = body && typeof body === "object" && !Array.isArray(body) ? body : {};
+  const tc = b.traceContext && typeof b.traceContext === "object" && !Array.isArray(b.traceContext) ? b.traceContext : {};
+  const traceId =
+    readTrimmedHeader(headers, "x-equaxis-trace-id") ||
+    (typeof tc.traceId === "string" && tc.traceId.trim()) ||
+    (typeof b.traceId === "string" && b.traceId.trim()) ||
+    undefined;
+  const parentSpanId =
+    readTrimmedHeader(headers, "x-equaxis-parent-span-id") ||
+    (typeof tc.parentSpanId === "string" && tc.parentSpanId.trim()) ||
+    (typeof tc.spanId === "string" && tc.spanId.trim()) ||
+    (typeof b.parentSpanId === "string" && b.parentSpanId.trim()) ||
+    undefined;
+  if (!traceId && !parentSpanId) return undefined;
+  return {
+    ...(traceId ? { traceId } : {}),
+    ...(parentSpanId ? { parentSpanId } : {})
+  };
+}
+
 const KNOWN_ROUTES = new Set([
   "/status",
   "/attach",
@@ -715,26 +743,44 @@ export async function startHubControlPlane(
 
       if (Object.hasOwn(SESSION_POST_HANDLERS, pathname)) {
         const reqClientId = resolveRequestClientId(req.headers, body);
-        const withClientId = reqClientId ? { ...body, clientId: reqClientId } : body;
+        const reqTraceContext = extractRequestTraceContext(req.headers, body);
+        const withClientId =
+          reqClientId || reqTraceContext
+            ? {
+                ...body,
+                ...(reqClientId ? { clientId: reqClientId } : {}),
+                ...(reqTraceContext ? { traceContext: reqTraceContext } : {})
+              }
+            : body;
         sendJsonResponse(res, 200, await SESSION_POST_HANDLERS[pathname](withClientId));
         return;
       }
 
       if (pathname === "/approvals/resolve") {
         const reqClientId = resolveRequestClientId(req.headers, body);
-        const withClientId = reqClientId ? { ...body, clientId: reqClientId } : body;
+        const reqTraceContext = extractRequestTraceContext(req.headers, body);
+        const withClientId =
+          reqClientId || reqTraceContext
+            ? {
+                ...body,
+                ...(reqClientId ? { clientId: reqClientId } : {}),
+                ...(reqTraceContext ? { traceContext: reqTraceContext } : {})
+              }
+            : body;
         sendJsonResponse(res, 200, await sessions.resolveManagedApproval(withClientId));
         return;
       }
 
       if (SWARM_POST_ROUTES.has(pathname)) {
+        const reqTraceContext = extractRequestTraceContext(req.headers, body);
+        const payload = reqTraceContext ? { ...body, traceContext: reqTraceContext } : body;
         const ac = pathname === "/swarms/wait" ? new AbortController() : null;
         if (ac) {
           res.once("close", () => {
             if (!res.writableEnded) ac.abort();
           });
         }
-        sendJsonResponse(res, 200, await swarmRoutes.handlePost(pathname, body, { signal: ac?.signal }));
+        sendJsonResponse(res, 200, await swarmRoutes.handlePost(pathname, payload, { signal: ac?.signal }));
         return;
       }
 
@@ -754,6 +800,7 @@ export async function startHubControlPlane(
     } catch (error) {
       const code = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
       const errCode = typeof error?.code === "string" && error.code ? error.code : undefined;
+      const reqTraceContext = extractRequestTraceContext(req?.headers);
       storage.appendLog(
         "warn",
         "http_request_failed",
@@ -762,6 +809,8 @@ export async function startHubControlPlane(
           path: req?.url ?? "",
           statusCode: code,
           ...(errCode ? { code: errCode } : {}),
+          ...(reqTraceContext?.traceId ? { traceId: reqTraceContext.traceId } : {}),
+          ...(reqTraceContext?.parentSpanId ? { parentSpanId: reqTraceContext.parentSpanId } : {}),
           error: error instanceof Error ? error.message : String(error)
         },
         token

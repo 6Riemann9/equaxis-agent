@@ -21,6 +21,7 @@ import { MemoryAtlasPanel } from "./observability/MemoryAtlasPanel";
 import { useObsT } from "./observability/obs-copy";
 import { OtlpAdapterPanel } from "./observability/OtlpAdapterPanel";
 import { TraceRegressionPanel } from "./observability/TraceRegressionPanel";
+import { EquaxisSelect } from "./ui/EquaxisSelect";
 
 const ALL_PROJECTS_VALUE = "__all__";
 
@@ -257,20 +258,19 @@ export const ObservabilityView: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-2">
               {projectOptions.length >= 1 && (
-                <select
-                  aria-label={ot("obs.projectLabel")}
-                  data-testid="obs-project-select"
+                <EquaxisSelect
+                  size="sm"
+                  mono
+                  ariaLabel={ot("obs.projectLabel")}
+                  dataTestId="obs-project-select"
                   value={isAllProjects ? ALL_PROJECTS_VALUE : targetCwd}
-                  onChange={(e) => setSelectedProjectCwd(e.target.value)}
-                  className="h-8 max-w-[220px] rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 font-mono text-[12px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                >
-                  <option value={ALL_PROJECTS_VALUE}>{ot("obs.allProjects")}</option>
-                  {projectOptions.map((opt) => (
-                    <option key={opt.path} value={opt.path}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(next) => setSelectedProjectCwd(next)}
+                  className="max-w-[220px]"
+                  options={[
+                    { value: ALL_PROJECTS_VALUE, label: ot("obs.allProjects") },
+                    ...projectOptions.map((opt) => ({ value: opt.path, label: opt.label }))
+                  ]}
+                />
               )}
               <button
                 type="button"

@@ -119,14 +119,14 @@ interface RuntimeProfilesModule {
   profileExtensionSelection: (
     profile: string,
     selection?: { enabled?: string[]; disabled?: string[] }
-  ) => { enabled: string[] } | null;
+  ) => { enabled: string[]; disabled?: string[] } | null;
 }
 
 interface ExtensionCompatModule {
   extensionPaths: (
     projectRoot: string,
     manifest: Record<string, any>,
-    selection?: { enabled?: string[]; disabled?: string[] }
+    selection?: { enabled?: string[]; disabled?: string[]; required?: string[] }
   ) => string[];
 }
 
@@ -254,7 +254,7 @@ function countActiveExtensions(
       if (selection === null) return 0;
       return compatMod.extensionPaths(repoRoot, manifest!, {
         enabled: selection.enabled,
-        disabled: Array.isArray(config?.extensions?.disabled) ? config.extensions.disabled : []
+        disabled: selection.disabled ?? (Array.isArray(config?.extensions?.disabled) ? config.extensions.disabled : [])
       }).length;
     } catch {
       // 未知 profile 等情况回退到本地统计逻辑
@@ -268,13 +268,16 @@ function countActiveExtensions(
     const minimalIds = new Set(["harness-panel", "dashboard-command", ...enabled]);
     return all.filter(
       (ext: { id?: string; failureMode?: string }) =>
-        ext?.id && !disabled.has(ext.id) && (minimalIds.has(ext.id) || ext.failureMode === "fatal")
+        ext?.id && (ext.failureMode === "fatal" || (!disabled.has(ext.id) && minimalIds.has(ext.id)))
     ).length;
   }
   if (profile !== "full" && enabled.length > 0) {
     return enabled.filter((id: string) => !disabled.has(id)).length;
   }
-  return all.filter((ext: { id?: string }) => ext?.id && !disabled.has(ext.id)).length;
+  return all.filter(
+    (ext: { id?: string; failureMode?: string }) =>
+      ext?.id && (ext.failureMode === "fatal" || !disabled.has(ext.id))
+  ).length;
 }
 
 /**

@@ -5,6 +5,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { EventEmitter } from "node:events";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-swarm-lifecycle-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { promisify } from "node:util";
 import { decodeWorkspaceEvent } from "#protocol/workspace-events";
 import { diffWorktree, mergeWorktreeBranch } from "#sandbox/worktree";

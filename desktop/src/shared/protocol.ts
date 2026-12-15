@@ -160,4 +160,6 @@ export interface EquaxisDesktopApi extends DesktopRpcApi {
   systemFlashAttention?(): Promise<void>;
   systemReload?(params?: { mode?: SystemReloadMode }): Promise<SystemReloadResult>;
   registerMcpSandboxDoc?(html: string): Promise<string>;
+  clipboardReadText?(): Promise<string>;
+  clipboardWriteText?(text: string): Promise<void>;
 }

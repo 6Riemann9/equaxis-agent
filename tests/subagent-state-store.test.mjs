@@ -3,6 +3,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+let suiteHome;
+test.before(() => {
+  suiteHome = withIsolatedHome(null, "equaxis-sub-store-home-");
+});
+test.after(async () => {
+  await suiteHome?.restore();
+});
 import { resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
 import { SubagentRuntime } from "../src/subagent-runtime.mjs";
 import { SubagentStateStore, attributeFailures } from "../src/subagent-state-store.mjs";

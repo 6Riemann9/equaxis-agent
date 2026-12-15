@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { EquaxisSelect } from "../ui/EquaxisSelect";
 import {
   Activity,
   AlertCircle,
@@ -1752,22 +1753,23 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
                   <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
                     <GitCompare className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                     <span className="text-[var(--text-muted)]">{ot("obs.diff.selectLabel")}</span>
-                    <select
-                      aria-label={ot("obs.diff.selectLabel")}
+                    <EquaxisSelect
+                      size="sm"
+                      mono
+                      ariaLabel={ot("obs.diff.selectLabel")}
                       value={compareTraceId ?? ""}
-                      onChange={(e) => setCompareTraceId(e.target.value || null)}
-                      className="h-7 max-w-xs rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                    >
-                      <option value="">{ot("obs.diff.noneOption")}</option>
-                      {traces
-                        .filter((item) => traceKeyOf(item) !== traceKeyOf(activeTrace))
-                        .map((item) => (
-                          <option key={traceKeyOf(item)} value={traceKeyOf(item)}>
-                            [{ot(`obs.status.${item.status}`)}] {item.objective.slice(0, 36)} (
-                            {item.model || item.traceId.slice(0, 8)})
-                          </option>
-                        ))}
-                    </select>
+                      onChange={(next) => setCompareTraceId(next || null)}
+                      className="max-w-xs"
+                      options={[
+                        { value: "", label: ot("obs.diff.noneOption") },
+                        ...traces
+                          .filter((item) => traceKeyOf(item) !== traceKeyOf(activeTrace))
+                          .map((item) => ({
+                            value: traceKeyOf(item),
+                            label: `[${ot(`obs.status.${item.status}`)}] ${item.objective.slice(0, 36)} (${item.model || item.traceId.slice(0, 8)})`
+                          }))
+                      ]}
+                    />
                     {compareTraceId && (
                       <button
                         type="button"
@@ -1808,35 +1810,39 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
                       <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">
                         {ot("obs.replay.targetModel")}
                       </label>
-                      <select
+                      <EquaxisSelect
+                        size="sm"
+                        mono
+                        ariaLabel={ot("obs.replay.targetModel")}
                         value={replayModelKey}
-                        onChange={(e) => setReplayModelKey(e.target.value)}
-                        className="h-8.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                      >
-                        <option value="">{ot("obs.replay.defaultModelOption")}</option>
-                        {models.map((item) => {
-                          const key = `${item.provider}::${item.id}`;
-                          return (
-                            <option key={key} value={key}>
-                              {item.provider} / {item.id}
-                            </option>
-                          );
-                        })}
-                      </select>
+                        onChange={(next) => setReplayModelKey(next)}
+                        className="w-full"
+                        options={[
+                          { value: "", label: ot("obs.replay.defaultModelOption") },
+                          ...models.map((item) => ({
+                            value: `${item.provider}::${item.id}`,
+                            label: `${item.provider} / ${item.id}`
+                          }))
+                        ]}
+                      />
                     </div>
                     <div>
                       <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">
                         {ot("obs.replay.permissionMode")}
                       </label>
-                      <select
+                      <EquaxisSelect
+                        size="sm"
+                        mono
+                        ariaLabel={ot("obs.replay.permissionMode")}
                         value={replayPermission}
-                        onChange={(e) => setReplayPermission(e.target.value as PermissionMode)}
-                        className="h-8.5 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2.5 font-mono text-[11.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                      >
-                        <option value="plan">plan ({ot("obs.replay.permPlanHint")})</option>
-                        <option value="dontAsk">dontAsk ({ot("obs.replay.permDontAskHint")})</option>
-                        <option value="default">default ({ot("obs.replay.permDefaultHint")})</option>
-                      </select>
+                        onChange={(next) => setReplayPermission(next as PermissionMode)}
+                        className="w-full"
+                        options={[
+                          { value: "plan", label: `plan (${ot("obs.replay.permPlanHint")})` },
+                          { value: "dontAsk", label: `dontAsk (${ot("obs.replay.permDontAskHint")})` },
+                          { value: "default", label: `default (${ot("obs.replay.permDefaultHint")})` }
+                        ]}
+                      />
                     </div>
                   </div>
 
