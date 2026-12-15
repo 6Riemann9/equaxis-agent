@@ -18,18 +18,36 @@ import { editSchedules, readSchedules, scheduleGuard, validateAgentSchedule } fr
 
 const executeFile = promisify(execFile);
 
+function isPersistentWorktreeTask(task) {
+  return Boolean(
+    (task.isolatedWorktree || task.enforceIsolatedWorktree) &&
+      (task.worktreeBranchStrategy === "persistent" || task.persistentWorktree === true)
+  );
+}
+
 function resolveWorktreeBranchName(task) {
   if (!(task.isolatedWorktree || task.enforceIsolatedWorktree)) return null;
-  if (task.worktreeBranchStrategy === "persistent" || task.persistentWorktree === true) {
+  if (isPersistentWorktreeTask(task)) {
     const safeId = String(task.id ?? "task").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 48);
     return `schedule-persistent-${safeId}`;
   }
   return "schedule-" + randomUUID();
 }
 
-async function runTask(task, { signal }) {
+export async function prepareScheduleWorktree(task, options = {}) {
   const branch = resolveWorktreeBranchName(task);
-  const cwd = branch ? await createWorktree(task.cwd, branch, { branch }) : task.cwd;
+  if (!branch) return { cwd: task.cwd, branch: null };
+  const persistent = isPersistentWorktreeTask(task);
+  const cwd = await createWorktree(task.cwd, branch, {
+    ...options,
+    branch,
+    reuseExisting: persistent
+  });
+  return { cwd, branch };
+}
+
+async function runTask(task, { signal }) {
+  const { cwd, branch } = await prepareScheduleWorktree(task);
   const cli = fileURLToPath(new URL("../../scripts/equaxis.mjs", import.meta.url));
   const pending = executeFile(process.execPath, [cli, "--no-banner", "--no-session", "--mode", "json", "--print"], {
     cwd,

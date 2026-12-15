@@ -14,8 +14,20 @@
  * ingest, queried on demand (never injected wholesale).
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+
+const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
+const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function pauseSyncMs(ms) {
+  try {
+    Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
+  } catch {
+    // catch-ok: 环境不支持 Atomics.wait 时退化为无停顿重试
+  }
+}
 
 export const DOC_INDEX_SCHEMA_VERSION = 1;
 
@@ -73,6 +85,7 @@ export function splitDocPages(body, fallbackTitle) {
   let current = null;
   const lines = String(body ?? "").split(/\r?\n/);
   for (const line of lines) {
+    HEADING_RE.lastIndex = 0;
     const heading = HEADING_RE.exec(line);
     if (heading) {
       if (current) pages.push(current);
@@ -253,8 +266,18 @@ export function searchDocIndex(index, query, { limit = 5 } = {}) {
  * @returns {{nodes: Array<{name: string, score: number, depth: number, title: string|null, path: string|null}>, edges: Array<{from: string, to: string, depth: number}>, visited: number}}
  */
 export function docGraphSearch(index, seeds, { maxHops = 2, hopDecay = 0.5, minScore = 0.05, maxNodes = 100 } = {}) {
-  const seedIds = (seeds ?? []).map((seed) => String(seed).trim().toLowerCase()).filter(Boolean);
   const byId = new Set(index.pages.map((page) => page.id));
+  const seedIds = [];
+  const seenSeeds = new Set();
+  for (const rawSeed of seeds ?? []) {
+    const trimmed = String(rawSeed ?? "").trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    const candidate = byId.has(lower) ? lower : slugify(trimmed);
+    if (!byId.has(candidate) || seenSeeds.has(candidate)) continue;
+    seenSeeds.add(candidate);
+    seedIds.push(candidate);
+  }
   const adjacency = new Map();
   for (const edge of index.linkEdges) {
     if (!adjacency.has(edge.from)) adjacency.set(edge.from, []);
@@ -296,10 +319,30 @@ export function docIndexPath(projectRoot, rootDir) {
 
 export function saveDocIndex(index, filePath) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(index), "utf8");
-  fs.renameSync(tmp, filePath);
-  return filePath;
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(index), "utf8");
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      try {
+        fs.renameSync(tmp, filePath);
+        renamed = true;
+        return filePath;
+      } catch (err) {
+        if (!WINDOWS_RETRY_CODES.has(err?.code) || attempt === 5) throw err;
+        pauseSyncMs(attempt * 8);
+      }
+    }
+    return filePath;
+  } finally {
+    if (!renamed) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // catch-ok: 尽力清理残留临时文件，保留原始写入异常
+      }
+    }
+  }
 }
 
 export function loadDocIndex(filePath) {

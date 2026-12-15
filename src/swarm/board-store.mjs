@@ -359,7 +359,7 @@ export function createBoardStore({ projectRoot = process.cwd(), swarmId = "defau
       ? [...new Set(mentions.map((m) => String(m).trim()).filter((m) => m && m !== sender))]
       : extractBoardMentions(body, sender);
     const effectiveKind =
-      kind === "post" && /^\[done\]/i.test(body.replace(/^@(?:[a-z0-9][a-z0-9_-]*)\s+/i, ""))
+      kind === "post" && /^\[done\]/i.test(body.replace(/^(?:@(?:[a-z0-9][a-z0-9_-]*)\s+)+/i, ""))
         ? "done"
         : String(kind || "post");
 

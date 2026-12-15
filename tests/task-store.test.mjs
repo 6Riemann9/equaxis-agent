@@ -28,6 +28,7 @@ import {
   createTaskStore,
   detectBlockedByCycle,
   formatTaskRecitation,
+  reconcileAndValidateTaskGraph,
   taskGraphPath
 } from "../src/task-store.mjs";
 
@@ -417,4 +418,16 @@ test("task-todos.ts 扩展加载、工具集成、session_compact 尾部复诵�
   const afterTreeList = await listDef.execute("tc-5", {}, undefined, undefined, ctx);
   assert.equal(afterTreeList.details.items.length, 0);
   assert.ok(formatTaskRecitation(afterTreeList.details.graph) === "");
+
+  // 6) 全部任务完成或取消后自动清空过时 focus，避免完成态仍残留旧步骤文案
+  const clearedFocus = reconcileAndValidateTaskGraph({
+    sessionId: "sess-done",
+    objective: "Finish all",
+    focus: "第 2 步: 测状态流转与依赖解锁",
+    items: [
+      { id: "d1", title: "Step 1", status: "completed" },
+      { id: "d2", title: "Step 2", status: "cancelled" }
+    ]
+  });
+  assert.equal(clearedFocus.graph.focus, undefined);
 });

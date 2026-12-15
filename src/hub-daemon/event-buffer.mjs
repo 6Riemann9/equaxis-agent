@@ -193,6 +193,8 @@ export function createManagedEventBuffer(
       }
       if (record.type === "session_exit") {
         part.exited = true;
+      } else if (part.exited) {
+        part.exited = false;
       }
       const overwritten = part.ring.push(record);
       if (overwritten) {

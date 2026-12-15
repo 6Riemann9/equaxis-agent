@@ -164,3 +164,51 @@ test("revising a completed acceptance pauses active dependents until reverified"
   store.updateTask({id:"c",blocker:""});
   assert.equal(store.listTasks({readyOnly:true}).counts.ready,2);
 });
+
+test("criteria/files-only tasks without verify can complete and stay completed across reloads while blocker and verify gates stay enforced", (t) => {
+  const { cwd, options } = workspace(t);
+  const store = createTaskStore(options);
+
+  // 复现真实长任务场景：todo_write 提供了 criteria 与 files，但未注册 verify 命令
+  store.writeTodos({
+    objective: "Render short film",
+    items: [
+      { id: "t1", title: "Confirm crate APIs", status: "in_progress", criteria: "API signatures checked", files: ["a.mjs"] },
+      { id: "t2", title: "Visual QA stills", criteria: "Every scene PNG inspected", files: ["b.mjs"], blockedBy: ["t1"] },
+      { id: "t3", title: "Blocked note task", status: "blocked", criteria: "Need asset", blocker: "waiting on user" },
+      { id: "t4", title: "Testable unit", status: "pending", criteria: "Pass a.test.mjs", files: ["a.mjs", "a.test.mjs"], verify: "node --test a.test.mjs" }
+    ]
+  });
+
+  // 未注册 verify 的任务不应在公共投影里误标「待验证」
+  const initialPublic = projectTaskGraph(store.getGraph());
+  assert.doesNotMatch(initialPublic.items[0].evidence ?? "", /待验证/);
+  assert.match(initialPublic.items[0].evidence ?? "", /API signatures checked/);
+  assert.match(initialPublic.items[3].evidence ?? "", /待验证/);
+
+  // 1) 通过 task_update 直接推进并完成 t1，应自动解锁 t2 且 reload 后保持 completed
+  const done1 = store.updateTask({ id: "t1", status: "completed", evidence: "verified APIs" });
+  assert.equal(done1.task.status, "completed");
+  assert.deepEqual(done1.unlockedIds, ["t2"]);
+  const reloaded1 = createTaskStore(options).load();
+  assert.equal(reloaded1.items.find((i) => i.id === "t1")?.status, "completed");
+
+  // 2) 通过 todo_write merge/replace 标记无 verify 的 t2 完成同样成功且持久化
+  store.writeTodos({
+    mode: "merge",
+    items: [{ id: "t2", title: "Visual QA stills", status: "completed", criteria: "All 7 scenes verified" }]
+  });
+  assert.equal(createTaskStore(options).load().items.find((i) => i.id === "t2")?.status, "completed");
+
+  // 3) 负向对照：即使无 verify，存在 blocker 的任务在清除 blocker 前仍不可标 completed
+  assert.throws(() => store.updateTask({ id: "t3", status: "completed" }), /blocker/i);
+  store.updateTask({ id: "t3", blocker: "", status: "completed" });
+  assert.equal(store.getGraph().items.find((i) => i.id === "t3")?.status, "completed");
+
+  // 4) 负向对照：显式注册了 verify 的任务 t4 仍必须真实运行测试通过才能完成，且提供 verify 但漏传 files 时应立即报错而非静默死锁
+  assert.throws(() => store.updateTask({ id: "t4", status: "completed" }), /passing verification run/i);
+  assert.throws(
+    () => store.writeTodos({ mode: "merge", items: [{ id: "t5", title: "Missing files", verify: "node --test a.test.mjs" }] }),
+    /files/i
+  );
+});

@@ -178,6 +178,12 @@ export function createMemberRecord(fields) {
       ? { workerMaxCostUsd: fields.workerMaxCostUsd }
       : {}),
     ...(fields.workerCostBrakeTriggered ? { workerCostBrakeTriggered: true } : {}),
+    ...(typeof fields.baselineCostUsd === "number" && Number.isFinite(fields.baselineCostUsd) && fields.baselineCostUsd > 0
+      ? { baselineCostUsd: Number(fields.baselineCostUsd.toFixed(6)) }
+      : {}),
+    ...(fields.completed ? { completed: true } : {}),
+    ...(Number.isInteger(fields.completedSeq) && fields.completedSeq > 0 ? { completedSeq: fields.completedSeq } : {}),
+    ...(fields.completedAt ? { completedAt: fields.completedAt } : {}),
     role: fields.role ?? "worker",
     parent: fields.parent ?? null,
     depth: fields.depth ?? 1,
@@ -504,6 +510,8 @@ export function createRosterStore({
       ...(w.pendingStart ? { pendingStart: true } : {}),
       ...(typeof w.workerMaxCostUsd === "number" ? { workerMaxCostUsd: w.workerMaxCostUsd } : {}),
       ...(w.workerCostBrakeTriggered ? { workerCostBrakeTriggered: true } : {}),
+      ...(typeof w.baselineCostUsd === "number" && w.baselineCostUsd > 0 ? { baselineCostUsd: w.baselineCostUsd } : {}),
+      ...(w.completed ? { completed: true } : {}),
       role: w.role,
       parent: w.parent,
       depth: w.depth,

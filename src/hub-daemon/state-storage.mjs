@@ -478,9 +478,38 @@ export function createHubStorage({
       acquireLock({ mode: "running", lockToken: daemonLockToken, port });
       return;
     }
-    const current = readJsonSafe(files.lockFile);
-    if (launchToken && current?.lockToken && current.lockToken !== launchToken) {
-      throw createHubError("Hub launch lock ownership mismatch", "EALREADYRUNNING");
+    // 对瞬态读空做短暂重试；若仍无法解析归属则 fail-closed 拒绝覆写，严禁绕过归属校验
+    let current = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (!fs.existsSync(files.lockFile)) {
+        acquireLock({ mode: "running", lockToken: daemonLockToken, port });
+        return;
+      }
+      current = readJsonSafe(files.lockFile);
+      if (current && typeof current === "object") break;
+      if (attempt < 4) pauseSyncMs(20);
+    }
+    if (launchToken) {
+      if (!current || typeof current.lockToken !== "string" || current.lockToken !== launchToken) {
+        throw createHubError("Hub launch lock ownership mismatch", "EALREADYRUNNING");
+      }
+    } else {
+      if (!current) {
+        throw createHubError("Hub launch lock unreadable during handoff", "EALREADYRUNNING");
+      }
+      const holderPid = Number(current.pid ?? 0);
+      if (
+        Number.isInteger(holderPid) &&
+        holderPid > 0 &&
+        holderPid !== process.pid &&
+        isPidAlive(holderPid)
+      ) {
+        throw createHubError(
+          `Hub daemon lock is already held by active PID ${holderPid}`,
+          "EALREADYRUNNING",
+          { pid: holderPid }
+        );
+      }
     }
     const payload = JSON.stringify({
       pid: process.pid,

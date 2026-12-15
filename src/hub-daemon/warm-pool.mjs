@@ -18,6 +18,8 @@ export function createWarmStandbyPool({
   let slot = null;
   let warmingPromise = null;
   let warmingCwd = null;
+  let warmingExecutionEnv = null;
+  let warmingPermissionMode = null;
   let disposed = false;
   let hits = 0;
   let misses = 0;
@@ -53,19 +55,33 @@ export function createWarmStandbyPool({
       slot &&
       isSlotAlive(slot) &&
       normalizeFsPathForCompare(slot.cwd, platform) === normalizeFsPathForCompare(resolvedCwd, platform) &&
-      slot.executionEnv === executionEnv
+      slot.executionEnv === executionEnv &&
+      slot.permissionMode === permissionMode
     ) {
       return true;
     }
 
-    if (warmingPromise) {
+    // 用 while 循环串行化并发 prewarm，防止多个等待方同时穿透并覆写槽位造成子进程泄漏
+    while (warmingPromise) {
       if (
         warmingCwd &&
-        normalizeFsPathForCompare(warmingCwd, platform) === normalizeFsPathForCompare(resolvedCwd, platform)
+        normalizeFsPathForCompare(warmingCwd, platform) === normalizeFsPathForCompare(resolvedCwd, platform) &&
+        warmingExecutionEnv === executionEnv &&
+        warmingPermissionMode === permissionMode
       ) {
         return warmingPromise;
       }
       await warmingPromise.catch(() => false);
+      if (disposed) return false;
+      if (
+        slot &&
+        isSlotAlive(slot) &&
+        normalizeFsPathForCompare(slot.cwd, platform) === normalizeFsPathForCompare(resolvedCwd, platform) &&
+        slot.executionEnv === executionEnv &&
+        slot.permissionMode === permissionMode
+      ) {
+        return true;
+      }
     }
 
     if (slot) {
@@ -75,6 +91,8 @@ export function createWarmStandbyPool({
     }
 
     warmingCwd = resolvedCwd;
+    warmingExecutionEnv = executionEnv;
+    warmingPermissionMode = permissionMode;
     const startedAt = Date.now();
     const task = (async () => {
       let capturedPid = null;
@@ -113,8 +131,14 @@ export function createWarmStandbyPool({
           await stopBackendQuietly(backend);
           return false;
         }
+        if (slot && slot.backend !== backend) {
+          const prev = slot;
+          slot = null;
+          await stopBackendQuietly(prev.backend);
+        }
         const warmDurationMs = Math.max(1, Date.now() - startedAt);
         slot = {
+          sessionId: warmSessionId,
           backend,
           cwd: resolvedCwd,
           permissionMode,
@@ -142,6 +166,8 @@ export function createWarmStandbyPool({
         if (warmingPromise === task) {
           warmingPromise = null;
           warmingCwd = null;
+          warmingExecutionEnv = null;
+          warmingPermissionMode = null;
         }
       }
     })();
@@ -155,6 +181,7 @@ export function createWarmStandbyPool({
    * 涉及特定历史文件、SSH 或自定义 args/env 时安全跳过热池走冷启动。
    */
   const claim = ({
+    sessionId,
     cwd,
     executionEnv = "local",
     sshHost,
@@ -163,7 +190,6 @@ export function createWarmStandbyPool({
     env,
     unsetEnv,
     autoRefill = true,
-    permissionMode = "default",
     model,
     thinkingLevel
   } = {}) => {
@@ -195,13 +221,23 @@ export function createWarmStandbyPool({
       return null;
     }
 
-    const claimed = slot;
+    const claimed = {
+      ...slot,
+      ...(sessionId ? { sessionId } : {})
+    };
     slot = null;
     hits += 1;
 
+    // 自动补热始终使用安全默认 "default" 模式，绝不沿用上一会话的 "zen"/"bypass"
     if (autoRefill && !disposed) {
       queueMicrotask(() => {
-        void prewarm({ cwd: resolvedCwd, permissionMode, executionEnv, model, thinkingLevel });
+        void prewarm({
+          cwd: resolvedCwd,
+          permissionMode: "default",
+          executionEnv,
+          model,
+          thinkingLevel
+        });
       });
     }
     return claimed;

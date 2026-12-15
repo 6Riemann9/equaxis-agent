@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { killProcessTree } from "#sandbox/process-tree";
+import { spawnManaged } from "#sandbox/spawn-managed";
 import {
   createWorktree,
   diffWorktree,
@@ -189,39 +191,182 @@ export async function diffSwarmWorktree({
   return await diffWorktree(resolvedRoot, target, { baseBranch, execImpl });
 }
 
-function runVerifyCommand(cmdSpec, cwd, timeoutMs = 60_000) {
+const MAX_VERIFY_OUTPUT_BYTES = 4 * 1024 * 1024;
+
+/**
+ * 探测 Windows 下可用的 PowerShell 可执行文件：优先 `pwsh`，不可用时回退 `powershell.exe`。
+ */
+export function resolveWindowsVerifyShell({ env = process.env, existsSyncImpl = fs.existsSync } = {}) {
+  const pathRaw = String(env?.PATH ?? env?.Path ?? "");
+  const pathEntries = pathRaw.split(path.win32.delimiter).map((p) => p.trim()).filter(Boolean);
+  for (const dir of pathEntries) {
+    const candidate = path.win32.join(dir, "pwsh.exe");
+    if (existsSyncImpl(candidate)) {
+      return { file: candidate, fallback: "powershell.exe", isPwsh: true };
+    }
+  }
+  const systemRoot = String(env?.SystemRoot ?? env?.SYSTEMROOT ?? env?.windir ?? "").trim();
+  if (systemRoot) {
+    const winPs = path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    if (existsSyncImpl(winPs)) {
+      return { file: winPs, fallback: null, isPwsh: false };
+    }
+  }
+  return { file: "powershell.exe", fallback: null, isPwsh: false };
+}
+
+function executeVerifyTarget(target, label, cwd, timeoutMs, options = {}) {
+  const platform = options.platform ?? process.platform;
+  const spawnFn = options.spawnImpl ?? spawnManaged;
+  const killTreeFn = options.killProcessTreeImpl ?? killProcessTree;
   return new Promise((resolve) => {
-    const isArray = Array.isArray(cmdSpec);
-    const label = isArray ? cmdSpec.join(" ") : String(cmdSpec ?? "").trim();
-    if (!label) {
-      resolve({ command: label, ok: false, exitCode: 1, output: "Empty verify command" });
+    let settled = false;
+    let timedOut = false;
+    let totalBytes = 0;
+    const chunks = [];
+    let timeoutTimer = null;
+    let killFallbackTimer = null;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (killFallbackTimer) clearTimeout(killFallbackTimer);
+      resolve(result);
+    };
+
+    const appendOutput = (chunk) => {
+      const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk ?? "");
+      if (!text || totalBytes >= MAX_VERIFY_OUTPUT_BYTES) return;
+      const remaining = MAX_VERIFY_OUTPUT_BYTES - totalBytes;
+      const piece = text.length > remaining ? text.slice(0, remaining) : text;
+      chunks.push(piece);
+      totalBytes += piece.length;
+    };
+
+    let child;
+    try {
+      child = spawnFn(target.file, target.args, {
+        cwd,
+        env: options.env ?? process.env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        detached: platform !== "win32",
+        processLabel: "swarm-verify"
+      });
+    } catch (err) {
+      finish({
+        command: label,
+        ok: false,
+        exitCode: 1,
+        enoent: err?.code === "ENOENT",
+        output: String(err instanceof Error ? err.message : err)
+      });
       return;
     }
-    const execTarget = isArray
-      ? { file: String(cmdSpec[0]), args: cmdSpec.slice(1).map(String) }
-      : process.platform === "win32"
-        ? { file: "pwsh", args: ["-NoProfile", "-NonInteractive", "-Command", label] }
-        : { file: "/bin/sh", args: ["-lc", label] };
-    execFile(
-      execTarget.file,
-      execTarget.args,
-      { cwd, windowsHide: true, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        const combined = `${String(stdout ?? "")}${stderr ? `\n${String(stderr)}` : ""}`.trim().slice(-2000);
-        if (!err) {
-          resolve({ command: label, ok: true, exitCode: 0, output: combined });
-          return;
+
+    child.stdout?.on("data", appendOutput);
+    child.stderr?.on("data", appendOutput);
+
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        if (child?.pid) {
+          void killTreeFn(child.pid, { platform, signal: "SIGKILL" }).catch(() => null);
+        } else {
+          try {
+            child?.kill?.("SIGKILL");
+          } catch {
+            // catch-ok: 兜底终止无 pid 的 mock 子进程
+          }
         }
-        const exitCode = typeof err.code === "number" ? err.code : Number.isInteger(err.status) ? err.status : 1;
-        resolve({
+        killFallbackTimer = setTimeout(() => {
+          const out = chunks.join("").trim().slice(-2000);
+          finish({
+            command: label,
+            ok: false,
+            exitCode: 124,
+            timedOut: true,
+            output: out || `Verify command timed out after ${timeoutMs}ms`
+          });
+        }, 1500);
+        killFallbackTimer.unref?.();
+      }, timeoutMs);
+      timeoutTimer.unref?.();
+    }
+
+    child.on("error", (err) => {
+      const out = chunks.join("").trim().slice(-2000);
+      finish({
+        command: label,
+        ok: false,
+        exitCode: typeof err?.code === "number" ? err.code : 1,
+        enoent: err?.code === "ENOENT",
+        timedOut,
+        output: out || String(err?.message ?? err)
+      });
+    });
+
+    child.on("close", (code, signal) => {
+      const out = chunks.join("").trim().slice(-2000);
+      if (timedOut) {
+        finish({
           command: label,
           ok: false,
-          exitCode,
-          output: combined || String(err.message ?? err)
+          exitCode: 124,
+          timedOut: true,
+          output: out || `Verify command timed out after ${timeoutMs}ms`
         });
+        return;
       }
-    );
+      if (code === 0 && !signal) {
+        finish({ command: label, ok: true, exitCode: 0, output: out });
+        return;
+      }
+      const exitCode = typeof code === "number" ? code : 1;
+      finish({
+        command: label,
+        ok: false,
+        exitCode,
+        output: out || (signal ? `Terminated by signal ${signal}` : `Exited with code ${exitCode}`)
+      });
+    });
   });
+}
+
+export async function runVerifyCommand(cmdSpec, cwd, timeoutMs = 60_000, options = {}) {
+  const isArray = Array.isArray(cmdSpec);
+  const label = isArray ? cmdSpec.join(" ") : String(cmdSpec ?? "").trim();
+  if (!label) {
+    return { command: label, ok: false, exitCode: 1, output: "Empty verify command" };
+  }
+  const platform = options.platform ?? process.platform;
+  if (isArray) {
+    const res = await executeVerifyTarget(
+      { file: String(cmdSpec[0]), args: cmdSpec.slice(1).map(String) },
+      label,
+      cwd,
+      timeoutMs,
+      options
+    );
+    const { enoent: _enoent, ...clean } = res;
+    return clean;
+  }
+  if (platform === "win32") {
+    const winShell = resolveWindowsVerifyShell({ env: options.env, existsSyncImpl: options.existsSyncImpl });
+    const args = ["-NoProfile", "-NonInteractive", "-Command", label];
+    const first = await executeVerifyTarget({ file: winShell.file, args }, label, cwd, timeoutMs, options);
+    if (first.enoent && winShell.fallback) {
+      const second = await executeVerifyTarget({ file: winShell.fallback, args }, label, cwd, timeoutMs, options);
+      const { enoent: _enoent2, ...clean2 } = second;
+      return clean2;
+    }
+    const { enoent: _enoent1, ...clean1 } = first;
+    return clean1;
+  }
+  const res = await executeVerifyTarget({ file: "/bin/sh", args: ["-lc", label] }, label, cwd, timeoutMs, options);
+  const { enoent: _enoent, ...clean } = res;
+  return clean;
 }
 
 /**

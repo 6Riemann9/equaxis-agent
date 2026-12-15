@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import path from "node:path";
 import { ensureGitInfoExcludeRules } from "#protocol/equaxis-paths";
 import { killProcessTree } from "#sandbox/process-tree";
@@ -92,6 +93,35 @@ export function sanitizeSpawnArgs(rawArgs) {
   if (rawArgs === undefined || rawArgs === null) return undefined;
   const safe = validateSafePiRpcSpawnArgs(rawArgs);
   return safe.length > 0 ? safe : undefined;
+}
+
+const DYNAMIC_RUNTIME_ENV_KEYS = new Set([
+  "EQUAXIS_DESKTOP_PERMISSION_MODE",
+  "EQUAXIS_DESKTOP_EXECUTION_ENV",
+  "EQUAXIS_DESKTOP_SSH_HOST"
+]);
+
+function computeEnvFingerprint(sanitizedEnv) {
+  const entries =
+    sanitizedEnv && typeof sanitizedEnv === "object"
+      ? Object.entries(sanitizedEnv)
+          .filter(([k]) => !DYNAMIC_RUNTIME_ENV_KEYS.has(k.toUpperCase()))
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([k, v]) => [k, v === undefined ? null : v])
+      : [];
+  return crypto.createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
+
+function computeUnsetEnvFingerprint(sanitizedUnsetEnv) {
+  const keys = Array.isArray(sanitizedUnsetEnv)
+    ? [...new Set(sanitizedUnsetEnv.map((k) => k.toUpperCase()))].sort()
+    : [];
+  return crypto.createHash("sha256").update(JSON.stringify(keys)).digest("hex");
+}
+
+function computeArgsFingerprint(sanitizedArgs) {
+  const list = Array.isArray(sanitizedArgs) ? sanitizedArgs : [];
+  return crypto.createHash("sha256").update(JSON.stringify(list)).digest("hex");
 }
 
 /**
@@ -500,6 +530,11 @@ export function createManagedSessionRegistry({
     }
     const sanitizedArgs = sanitizeSpawnArgs(rawParams.args);
     const sanitizedUnsetEnv = sanitizeUnsetEnvKeys(rawParams.unsetEnv);
+    const sanitizedEnv = sanitizeSpawnEnv(rawParams.env);
+    const requestedEnvFingerprint = computeEnvFingerprint(sanitizedEnv);
+    const requestedUnsetEnvFingerprint = computeUnsetEnvFingerprint(sanitizedUnsetEnv);
+    const requestedArgsFingerprint = computeArgsFingerprint(sanitizedArgs);
+    const hasExplicitEnvInput = rawParams.env !== undefined || rawParams.unsetEnv !== undefined;
     assertWriteLock(sessionId, rawParams);
 
     while (startingSessions.has(sessionId)) {
@@ -543,13 +578,22 @@ export function createManagedSessionRegistry({
           normalizeFsPathForCompare(existingSessionFile, platform) ===
             normalizeFsPathForCompare(requestedSessionFile, platform));
 
+      const envMatches =
+        !hasExplicitEnvInput ||
+        (existing?.envFingerprint === requestedEnvFingerprint &&
+          existing?.unsetEnvFingerprint === requestedUnsetEnvFingerprint);
+      const argsMatches =
+        rawParams.args === undefined || existing?.argsFingerprint === requestedArgsFingerprint;
+
       const canReuse =
         existing &&
         isBackendAlive(existing) &&
         normalizeFsPathForCompare(existing.cwd, platform) === normalizeFsPathForCompare(requestedCwd, platform) &&
         existing.executionEnv === executionEnv &&
         (existing.sshHost ?? undefined) === effectiveSshHost &&
-        sessionFileMatches;
+        sessionFileMatches &&
+        envMatches &&
+        argsMatches;
 
       if (canReuse) {
         existing.detached = false;
@@ -667,6 +711,9 @@ export function createManagedSessionRegistry({
         permissionMode,
         executionEnv,
         sshHost: effectiveSshHost,
+        envFingerprint: requestedEnvFingerprint,
+        unsetEnvFingerprint: requestedUnsetEnvFingerprint,
+        argsFingerprint: requestedArgsFingerprint,
         model,
         modelLabel: model ? `${model.provider}/${model.modelId}` : undefined,
         thinkingLevel,
@@ -702,8 +749,8 @@ export function createManagedSessionRegistry({
         isSandboxed
       };
 
-      const sanitizedEnv = sanitizeSpawnEnv(rawParams.env);
       const claimedWarm = warmPool.claim({
+        sessionId,
         cwd: requestedCwd,
         executionEnv,
         sshHost: effectiveSshHost,
@@ -733,34 +780,70 @@ export function createManagedSessionRegistry({
         entry.unsubscribeExit =
           claimedWarm.backend.onExit?.((info) => handleSessionExit(entry, info)) ?? null;
 
-        if (rawParams.permissionMode && permissionMode !== claimedWarm.permissionMode) {
-          const modeResult = await invokeBackendCall(
-            () => claimedWarm.backend.setMode?.(permissionMode),
-            "EMODEFAILED",
-            "Failed to sync permission mode on warm session",
-            token
-          );
-          if (modeResult !== false) entry.permissionMode = permissionMode;
-        }
-        if (
-          model?.provider &&
-          model?.modelId &&
-          (claimedWarm.model?.provider !== model.provider || claimedWarm.model?.modelId !== model.modelId)
-        ) {
-          await invokeBackendCall(
-            () => claimedWarm.backend.setModel?.(model.provider, model.modelId),
-            "EMODELFAILED",
-            "Failed to switch model on warm session",
-            token
-          );
-        }
-        if (thinkingLevel && claimedWarm.thinkingLevel !== thinkingLevel) {
-          await invokeBackendCall(
-            () => claimedWarm.backend.setThinkingLevel?.(thinkingLevel),
-            "ETHINKINGFAILED",
-            "Failed to switch thinking level on warm session",
-            token
-          );
+        try {
+          if (typeof claimedWarm.backend.setSessionId === "function") {
+            await Promise.resolve(claimedWarm.backend.setSessionId(sessionId));
+          } else if (typeof claimedWarm.backend.rebindSessionId === "function") {
+            await Promise.resolve(claimedWarm.backend.rebindSessionId(sessionId));
+          }
+          // 无论调用方是否省略 permissionMode，只要目标模式与预热槽位不一致就必须强制同步，杜绝槽位权限越级
+          if (permissionMode !== claimedWarm.permissionMode) {
+            if (typeof claimedWarm.backend.setMode !== "function") {
+              throw createHubError(
+                "Warm session backend does not support setMode",
+                "EMODEFAILED",
+                { statusCode: 500 }
+              );
+            }
+            const modeResult = await invokeBackendCall(
+              () => claimedWarm.backend.setMode(permissionMode),
+              "EMODEFAILED",
+              "Failed to sync permission mode on warm session",
+              token
+            );
+            if (modeResult === false) {
+              throw createHubError(
+                "Failed to sync permission mode on warm session",
+                "EMODEFAILED",
+                { statusCode: 500 }
+              );
+            }
+            entry.permissionMode = permissionMode;
+          }
+          if (
+            model?.provider &&
+            model?.modelId &&
+            (claimedWarm.model?.provider !== model.provider || claimedWarm.model?.modelId !== model.modelId)
+          ) {
+            await invokeBackendCall(
+              () => claimedWarm.backend.setModel?.(model.provider, model.modelId),
+              "EMODELFAILED",
+              "Failed to switch model on warm session",
+              token
+            );
+          }
+          if (thinkingLevel && claimedWarm.thinkingLevel !== thinkingLevel) {
+            await invokeBackendCall(
+              () => claimedWarm.backend.setThinkingLevel?.(thinkingLevel),
+              "ETHINKINGFAILED",
+              "Failed to switch thinking level on warm session",
+              token
+            );
+          }
+        } catch (err) {
+          entry.unsubscribeEvent?.();
+          entry.unsubscribeExit?.();
+          await Promise.resolve(claimedWarm.backend?.stop?.()).catch(() => null);
+          const failedPid = entry.pid ?? extractBackendPid(claimedWarm.backend);
+          if (failedPid && isPidAlive(failedPid)) {
+            await killProcessTree(failedPid, {
+              platform,
+              signal: "SIGKILL",
+              timeoutMs: 2000
+            }).catch(() => false);
+          }
+          if (failedPid) trackedChildPids.delete(failedPid);
+          throw err;
         }
       } else {
         const backend = sessionBackendFactory

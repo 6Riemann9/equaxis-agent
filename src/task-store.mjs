@@ -17,7 +17,7 @@ import { withFileLeaseSync } from "#protocol/file-lease";
 import { TASK_ITEM_STATUSES, redactWorkspaceText } from "#protocol/workspace-events";
 import { goalStatePath, loadGoalState, saveGoalState } from "./goal-state.mjs";
 import {
-  acceptanceLines, beginTaskTest, finishTaskTest, patchAcceptance, readAcceptanceItems, refreshAcceptance
+  acceptanceLines, beginTaskTest, finishTaskTest, hasVerificationGate, patchAcceptance, readAcceptanceItems, refreshAcceptance
 } from "./task-acceptance.mjs";
 export { projectTaskGraph } from "./task-acceptance.mjs";
 
@@ -193,8 +193,16 @@ export function reconcileAndValidateTaskGraph(graph, options = {}) {
     const owner = typeof rawItem?.owner === "string" ? redactWorkspaceText(rawItem.owner, 64, { singleLine: true }) || undefined : undefined;
     const evidence = typeof rawItem?.evidence === "string" ? redactWorkspaceText(rawItem.evidence, 1024, { singleLine: false }) || undefined : undefined;
     const acceptance = rawItem.acceptance;
-    if (acceptance && status === "completed" && (acceptance.result?.status !== "passed" || acceptance.blocker)) {
-      throw new Error(`Task "${id}" needs a passing verification run on its current files and no blocker.`);
+    if (acceptance && status === "completed") {
+      if (acceptance.blocker) {
+        throw new Error(`Task "${id}" cannot be completed while blocker is set ("${acceptance.blocker}"); clear blocker first.`);
+      }
+      if (hasVerificationGate(acceptance) && acceptance.result?.status !== "passed") {
+        const cwdHint = acceptance.cwd ? ` in cwd "${acceptance.cwd}"` : "";
+        throw new Error(
+          `Task "${id}" needs a passing verification run on its current files and no blocker (run registered verify command \`${acceptance.verify}\`${cwdHint} via bash/powershell).`
+        );
+      }
     }
     items.push({
       id,
@@ -251,8 +259,10 @@ export function reconcileAndValidateTaskGraph(graph, options = {}) {
   const warnings = items.length > MAX_RECOMMENDED_TODOS
     ? [`Checklist currently has ${items.length} items (recommended <= ${MAX_RECOMMENDED_TODOS}); consider merging granular steps to keep focus sharp.`]
     : [];
+  const hasUnfinished = items.some((item) => item.status !== "completed" && item.status !== "cancelled");
   const objective = typeof graph.objective === "string" ? redactWorkspaceText(graph.objective, 512, { singleLine: false }) || undefined : undefined;
-  const focus = typeof graph.focus === "string" ? redactWorkspaceText(graph.focus, 256, { singleLine: true }) || undefined : undefined;
+  const rawFocus = typeof graph.focus === "string" ? redactWorkspaceText(graph.focus, 256, { singleLine: true }) || undefined : undefined;
+  const focus = hasUnfinished ? rawFocus : undefined;
 
   return {
     graph: {
@@ -352,37 +362,44 @@ export function formatTaskRecitation(graph, { maxBytes = 6144 } = {}) {
   return lines.join("\n");
 }
 
+function findExistingGoalFile(projectRoot, goalRootDir, primaryGoalFile) {
+  if (fs.existsSync(primaryGoalFile)) return primaryGoalFile;
+  for (const dir of listProjectRuntimeCandidateDirs(projectRoot, {
+    rawDir: goalRootDir,
+    defaultSubdir: "goals"
+  })) {
+    const candidate = path.join(dir, "goal-state.json");
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 function syncActiveGoalSummary(projectRoot, goalRootDir, graph) {
   try {
     const primaryGoalFile = goalStatePath(projectRoot, goalRootDir);
-    let goalFile = primaryGoalFile;
-    if (!fs.existsSync(goalFile)) {
-      for (const dir of listProjectRuntimeCandidateDirs(projectRoot, {
-        rawDir: goalRootDir,
-        defaultSubdir: "goals"
-      })) {
-        const candidate = path.join(dir, "goal-state.json");
-        if (fs.existsSync(candidate)) {
-          goalFile = candidate;
-          break;
-        }
-      }
+    assertPathInsideProjectOrRuntime(primaryGoalFile, projectRoot, { baseDirForRelative: projectRoot });
+    if (!findExistingGoalFile(projectRoot, goalRootDir, primaryGoalFile)) {
+      return { synced: false, reason: "no_goal_file" };
     }
-    assertPathInsideProjectOrRuntime(goalFile, projectRoot, { baseDirForRelative: projectRoot });
-    if (!fs.existsSync(goalFile)) return { synced: false, reason: "no_goal_file" };
-    const packet = loadGoalState(goalFile);
-    const activeId = packet?.activeGoalId;
-    const goal = activeId ? packet.goals?.[activeId] : null;
-    if (!goal || goal.completedAt) return { synced: false, reason: "no_active_goal" };
+    // 与 createGoalStore 共用同一把 goal-state 锁文件（`${primaryGoalFile}.lock`），防止并发读写互相覆盖
+    return withFileLeaseSync(`${primaryGoalFile}.lock`, () => {
+      const goalFile = findExistingGoalFile(projectRoot, goalRootDir, primaryGoalFile);
+      if (!goalFile) return { synced: false, reason: "no_goal_file" };
+      assertPathInsideProjectOrRuntime(goalFile, projectRoot, { baseDirForRelative: projectRoot });
+      const packet = loadGoalState(goalFile);
+      const activeId = packet?.activeGoalId;
+      const goal = activeId ? packet.goals?.[activeId] : null;
+      if (!goal || goal.completedAt) return { synced: false, reason: "no_active_goal" };
 
-    const { counts } = summarizeTaskGraph(graph);
-    const activeItem = graph.items.find((it) => it.status === "in_progress");
-    const summaryLine = `[tasks] ${counts.completed}/${counts.total} completed${activeItem ? ` · active: ${activeItem.title}` : graph.focus ? ` · focus: ${graph.focus}` : ""}`;
-    goal.taskSummary = { sessionId: graph.sessionId, revision: graph.revision, ...(graph.focus ? { focus: graph.focus } : {}), counts, updatedAt: graph.updatedAt };
-    if (!goal.nextAction || String(goal.nextAction).startsWith("[tasks]")) goal.nextAction = summaryLine;
-    goal.updatedAt = graph.updatedAt;
-    saveGoalState(goalFile, packet);
-    return { synced: true, goalId: activeId };
+      const { counts } = summarizeTaskGraph(graph);
+      const activeItem = graph.items.find((it) => it.status === "in_progress");
+      const summaryLine = `[tasks] ${counts.completed}/${counts.total} completed${activeItem ? ` · active: ${activeItem.title}` : graph.focus ? ` · focus: ${graph.focus}` : ""}`;
+      goal.taskSummary = { sessionId: graph.sessionId, revision: graph.revision, ...(graph.focus ? { focus: graph.focus } : {}), counts, updatedAt: graph.updatedAt };
+      if (!goal.nextAction || String(goal.nextAction).startsWith("[tasks]")) goal.nextAction = summaryLine;
+      goal.updatedAt = graph.updatedAt;
+      saveGoalState(goalFile, packet);
+      return { synced: true, goalId: activeId };
+    });
   } catch (err) {
     return { synced: false, reason: "sync_failed", error: err instanceof Error ? err.message : String(err) };
   }
@@ -435,9 +452,8 @@ export function createTaskStore(options = {}) {
       if (commitOpts.expectedRevision !== undefined && disk.revision !== commitOpts.expectedRevision) {
         throw new Error(`Task graph revision conflict: expected ${commitOpts.expectedRevision}, actual ${disk.revision}`);
       }
-      const baseRevision = Math.max(disk.revision, cached.revision);
       const { graph, unlockedIds, warnings } = reconcileAndValidateTaskGraph(
-        { ...buildDraft(disk), sessionId, revision: baseRevision + 1 },
+        { ...buildDraft(disk), sessionId, revision: disk.revision + 1 },
         { now }
       );
       saveTaskGraph(file, graph);
@@ -454,21 +470,38 @@ export function createTaskStore(options = {}) {
       return cached;
     },
     getGraph() {
-      const disk = loadCurrent();
-      if (disk.revision >= cached.revision) cached = disk;
+      // 无论磁盘 revision 递增、相等还是被外部重置/回退变小，均以磁盘最新状态刷新缓存防粘滞
+      cached = loadCurrent();
       return cached;
     },
     beginTest(event) {
-      if (!cached.items.some(i=>i.acceptance)) return;
-      return beginTaskTest(this.getGraph(),projectRoot,event);
+      const graph = this.getGraph();
+      if (!graph.items.some((i) => i.acceptance)) return;
+      return beginTaskTest(graph, projectRoot, event);
     },
-    finishTest(event,ticket) {
-      if (!ticket && !cached.items.some(i=>i.acceptance?.result?.status==="passed")) return;
-      const disk = readDisk();
-      const current = refreshAcceptance(disk,projectRoot);
-      const next = finishTaskTest(current,projectRoot,event,ticket);
-      if (next === disk) return;
-      return commit(()=>next,{expectedRevision:disk.revision});
+    finishTest(event, ticket) {
+      if (!ticket && !cached.items.some((i) => i.acceptance?.result?.status === "passed")) {
+        const fresh = readDisk();
+        if (!fresh.items.some((i) => i.acceptance?.result?.status === "passed")) return;
+      }
+      // 将读盘、刷新、验证结算与提交收拢在任务图锁内，避免锁外读盘与并发写触发乐观锁崩溃
+      return withFileLeaseSync(leaseFile, () => {
+        const disk = readDisk();
+        const current = refreshAcceptance(disk, projectRoot);
+        const next = finishTaskTest(current, projectRoot, event, ticket);
+        if (next === disk) {
+          cached = disk;
+          return undefined;
+        }
+        const { graph, unlockedIds, warnings } = reconcileAndValidateTaskGraph(
+          { ...next, sessionId, revision: disk.revision + 1 },
+          { now }
+        );
+        saveTaskGraph(file, graph);
+        cached = graph;
+        const goalSync = syncGoal ? syncActiveGoalSummary(projectRoot, goalRootDir, graph) : { synced: false, reason: "disabled" };
+        return { graph, unlockedIds, warnings, goalSync };
+      });
     },
     writeTodos({ objective, focus, items, mode = "merge", expectedRevision } = {}) {
       if (!Array.isArray(items)) throw new Error("todo_write requires an items array");

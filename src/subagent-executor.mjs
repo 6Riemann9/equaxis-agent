@@ -590,15 +590,20 @@ const PI_TOOL_ALIAS = {
       const streamAcc = createPiJsonStreamAccumulator();
       let stderr = "";
       let settled = false;
+      let onAbort = null;
       const done = (error, { kill = true, spill = false } = {}) => {
         if (settled) return;
         settled = true;
+        if (signal && onAbort) {
+          signal.removeEventListener("abort", onAbort);
+          onAbort = null;
+        }
         // Only kill the process tree on error/cancel/timeout paths.
         // On normal exit (code === 0) the child has already terminated and
         // its PID may have been recycled — killing it could hit an unrelated
         // process (Windows taskkill) or process group (POSIX -pid).
         if (kill && child?.pid) {
-          killPromise = killProcessTree(child.pid);
+          killPromise = killProcessTree(child.pid).catch(() => null);
         }
         const parsed = streamAcc.finalize();
         if (spill && (parsed.rawStdout || stderr)) {
@@ -661,9 +666,10 @@ const PI_TOOL_ALIAS = {
           done(new Error("cancelled"), { spill: true });
         } else {
           // 统一经由 done() 触发并记录 killPromise，由 finally 等待进程树彻底退出，避免派生双份未等待的 taskkill
-          signal.addEventListener("abort", () => {
+          onAbort = () => {
             done(new Error("cancelled"), { spill: true });
-          }, { once: true });
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
         }
       }
       });

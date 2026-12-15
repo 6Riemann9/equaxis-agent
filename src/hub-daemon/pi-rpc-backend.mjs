@@ -66,7 +66,10 @@ export function createDefaultPiRpcSessionBackend({
   spawnImpl = spawn,
   isSandboxed = () => false,
   onChildPid = () => {},
-  activeToken = ""
+  activeToken = "",
+  abortTimeoutMs = 8000,
+  maxStdoutLineBytes = 16 * 1024 * 1024,
+  exitDrainTimeoutMs = 30
 } = {}) {
   const eventListeners = new Set();
   const exitListeners = new Set();
@@ -81,9 +84,14 @@ export function createDefaultPiRpcSessionBackend({
   const reviewToolIds = new Set();
 
   let child = null;
+  let childExited = false;
+  let finalizeActiveExit = null;
   let stopping = false;
   let stdoutBuffer = "";
   let stderrBuffer = "";
+  let discardingOversizedLine = false;
+  let discardedOversizedBytes = 0;
+  let activeModeSyncResult = null;
   let reqSeq = 0;
   let sessionId = "";
   let sessionFile;
@@ -100,10 +108,23 @@ export function createDefaultPiRpcSessionBackend({
   let lastPromptParams = null;
   let stallRetryCount = 0;
   let turnHadTools = false;
+  let isCompacting = false;
+  let isAutoRetrying = false;
+  let agentStartCounter = 0;
+  let agentEndCounter = 0;
+  let settledCounter = 0;
+  let awaitingNextTurnStart = false;
+  let lastPromptResponseSettledCounter = null;
+  const effectiveAbortTimeoutMs =
+    typeof abortTimeoutMs === "number" && Number.isFinite(abortTimeoutMs) && abortTimeoutMs > 0
+      ? Math.floor(abortTimeoutMs)
+      : 8000;
   const MAX_STALL_RETRIES_PER_TURN = 2;
 
   const syncWatchdogHold = () => {
-    stallWatchdog?.setHoldCount(activeTools.size + pendingApprovalDialogs.size);
+    stallWatchdog?.setHoldCount(
+      activeTools.size + pendingApprovalDialogs.size + (isCompacting ? 1 : 0) + (isAutoRetrying ? 1 : 0)
+    );
   };
 
   const dispatchListeners = (listeners, label, payload) => {
@@ -177,6 +198,7 @@ export function createDefaultPiRpcSessionBackend({
         timer.unref?.();
       }
       pendingRequests.set(id, {
+        command: command.type,
         resolve: (resp) => {
           clearTimeout(timer);
           resolve(resp);
@@ -201,6 +223,11 @@ export function createDefaultPiRpcSessionBackend({
     const reqId = String(raw.id ?? "");
     const method = String(raw.method ?? "");
 
+    if (method === "setStatus" && raw.statusKey === "equaxis.mode_result") {
+      const modePayload = typeof raw.statusText === "string" ? tryParseRpcJsonLine(raw.statusText) : null;
+      if (modePayload && typeof modePayload.ok === "boolean") activeModeSyncResult = modePayload;
+      return;
+    }
     if (method === "setStatus" && raw.statusKey === "equaxis.event") {
       const parsed = parseEquaxisStatusPayload(raw.statusKey, raw.statusText);
       if (parsed.kind === "clear_approvals") {
@@ -564,6 +591,9 @@ export function createDefaultPiRpcSessionBackend({
     }
 
     if (type === "extension_error") {
+      if (String(raw.extensionPath ?? "") === "command:mode") {
+        activeModeSyncResult = { ok: false, reason: String(raw.error ?? "Permission mode transition rejected") };
+      }
       emit({
         sessionId,
         type: "system_notice",
@@ -574,10 +604,66 @@ export function createDefaultPiRpcSessionBackend({
     }
 
     if (type === "agent_start") {
+      agentStartCounter += 1;
+      awaitingNextTurnStart = false;
       abortRequested = false;
       isRunning = true;
+      isCompacting = false;
+      isAutoRetrying = false;
       stallWatchdog?.startTurn();
+      syncWatchdogHold();
       emit({ sessionId, type: "status", isRunning: true });
+      return;
+    }
+
+    if (type === "compaction_start" || type === "auto_compaction_start") {
+      isCompacting = true;
+      syncWatchdogHold();
+      const reason = typeof raw.reason === "string" && raw.reason.trim()
+        ? raw.reason.trim()
+        : type === "auto_compaction_start" ? "threshold" : undefined;
+      emit({ sessionId, type: "compaction_start", ...(reason ? { reason } : {}) });
+      return;
+    }
+
+    if (type === "compaction_end" || type === "auto_compaction_end") {
+      isCompacting = false;
+      syncWatchdogHold();
+      const reason = typeof raw.reason === "string" && raw.reason.trim()
+        ? raw.reason.trim()
+        : type === "auto_compaction_end" ? "threshold" : undefined;
+      const errorMessage = typeof raw.errorMessage === "string" && raw.errorMessage.trim() ? raw.errorMessage.trim() : undefined;
+      emit({
+        sessionId, type: "compaction_end",
+        ...(reason ? { reason } : {}),
+        ...(typeof raw.aborted === "boolean" ? { aborted: raw.aborted } : {}),
+        ...(typeof raw.willRetry === "boolean" ? { willRetry: raw.willRetry } : {}),
+        ...(errorMessage ? { errorMessage } : {})
+      });
+      return;
+    }
+
+    if (type === "auto_retry_start") {
+      isAutoRetrying = true;
+      syncWatchdogHold();
+      const attempt = Math.max(1, Number(raw.attempt) || 1);
+      const maxAttempts = Math.max(attempt, Number(raw.maxAttempts) || attempt);
+      const delayMs = Math.max(0, Number(raw.delayMs) || 0);
+      const errorMessage = typeof raw.errorMessage === "string" && raw.errorMessage.trim() ? raw.errorMessage.trim() : undefined;
+      emit({ sessionId, type: "auto_retry_start", attempt, maxAttempts, delayMs, ...(errorMessage ? { errorMessage } : {}) });
+      return;
+    }
+
+    if (type === "auto_retry_end") {
+      isAutoRetrying = false;
+      syncWatchdogHold();
+      const attempt = Math.max(0, Number(raw.attempt) || 0);
+      const success = Boolean(raw.success);
+      const rawErr =
+        (typeof raw.errorMessage === "string" && raw.errorMessage.trim()) ||
+        (typeof raw.finalError === "string" && raw.finalError.trim()) ||
+        undefined;
+      emit({ sessionId, type: "auto_retry_end", success, attempt, ...(rawErr ? { errorMessage: rawErr, finalError: rawErr } : {}) });
       return;
     }
 
@@ -602,38 +688,23 @@ export function createDefaultPiRpcSessionBackend({
         const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         currentMessageId = messageId;
         lastAssistantMessageId = messageId;
-        const modelLabel =
-          msg.provider && msg.model ? `${msg.provider}/${msg.model}` : currentModelLabel;
-        currentModelLabel = modelLabel;
-        emit({
-          sessionId,
-          type: "message_start",
-          messageId,
-          ...(modelLabel ? { modelLabel } : {})
-        });
+        currentModelLabel = msg.provider && msg.model ? `${msg.provider}/${msg.model}` : currentModelLabel;
+        emit({ sessionId, type: "message_start", messageId, ...(currentModelLabel ? { modelLabel: currentModelLabel } : {}) });
       }
       return;
     }
 
     if (type === "message_update") {
-      const messageId =
-        currentMessageId ?? `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const messageId = currentMessageId ?? `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       currentMessageId = messageId;
       lastAssistantMessageId = messageId;
       const ev = raw.assistantMessageEvent;
       if (!ev) return;
-      if (
-        ev.type === "text_start" ||
-        ev.type === "thinking_start" ||
-        ev.type === "toolcall_start" ||
-        ev.type === "toolcall_delta" ||
-        ev.type === "toolcall_end"
-      ) {
+      if (ev.type === "text_start" || ev.type === "thinking_start" || ev.type === "toolcall_start" || ev.type === "toolcall_delta" || ev.type === "toolcall_end") {
         stallWatchdog?.noteProgress();
       }
       if ((ev.type === "text_delta" || ev.type === "thinking_delta") && typeof ev.delta === "string") {
         if (ev.delta.length > 0) stallWatchdog?.noteProgress();
-        // A runner path or test can span chunks. Redact the complete message below.
         if (!review.isChecking()) emit({ sessionId, type: ev.type, messageId, delta: ev.delta });
       }
       return;
@@ -642,13 +713,8 @@ export function createDefaultPiRpcSessionBackend({
     if (type === "tool_execution_start") {
       turnHadTools = true;
       stallWatchdog?.noteProgress();
-      const messageId =
-        currentMessageId ??
-        lastAssistantMessageId ??
-        `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      if (!currentMessageId && !lastAssistantMessageId) {
-        currentMessageId = messageId;
-      }
+      const messageId = currentMessageId ?? lastAssistantMessageId ?? `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      if (!currentMessageId && !lastAssistantMessageId) currentMessageId = messageId;
       lastAssistantMessageId = messageId;
       const toolName = String(raw.toolName ?? "tool");
       const isCheck = review.isCheckTool(toolName, raw.args);
@@ -676,16 +742,9 @@ export function createDefaultPiRpcSessionBackend({
     if (type === "tool_execution_update") {
       const toolId = String(raw.toolCallId ?? "");
       if (reviewToolIds.has(toolId)) return;
-      const messageId =
-        toolMessageByCallId.get(toolId) ?? currentMessageId ?? lastAssistantMessageId;
+      const messageId = toolMessageByCallId.get(toolId) ?? currentMessageId ?? lastAssistantMessageId;
       if (!messageId) return;
-      emit({
-        sessionId,
-        type: "tool_update",
-        messageId,
-        toolId,
-        output: formatToolOutput(raw.partialResult)
-      });
+      emit({ sessionId, type: "tool_update", messageId, toolId, output: formatToolOutput(raw.partialResult) });
       return;
     }
 
@@ -693,15 +752,13 @@ export function createDefaultPiRpcSessionBackend({
       const toolId = String(raw.toolCallId ?? "");
       const isCheck = reviewToolIds.delete(toolId);
       const activeTool = activeTools.get(toolId);
-      const messageId =
-        toolMessageByCallId.get(toolId) ?? currentMessageId ?? lastAssistantMessageId;
+      const messageId = toolMessageByCallId.get(toolId) ?? currentMessageId ?? lastAssistantMessageId;
       activeTools.delete(toolId);
       toolMessageByCallId.delete(toolId);
       syncWatchdogHold();
       if (!messageId) return;
       const output = formatToolOutput(raw.result);
-      const resultDetails =
-        !isCheck && raw.result && typeof raw.result === "object" ? raw.result.details : undefined;
+      const resultDetails = !isCheck && raw.result && typeof raw.result === "object" ? raw.result.details : undefined;
       let diffAdded = activeTool?.diffAdded;
       let diffRemoved = activeTool?.diffRemoved;
       if (typeof resultDetails?.diff === "string" && resultDetails.diff.length > 0) {
@@ -710,21 +767,13 @@ export function createDefaultPiRpcSessionBackend({
         diffRemoved = counted.removed;
       }
       const execution = activeTool?.name === "bash" || activeTool?.name === "powershell"
-        ? summarizeShellExecution(resultDetails?.equaxisExecution)
-        : undefined;
-      const askUser =
-        activeTool?.name === "ask_user"
-          ? extractAskUserToolData(activeTool.askUser, resultDetails, output)
-          : undefined;
-      const toolAborted =
-        Boolean(raw.aborted) ||
-        (Boolean(raw.isError) &&
-          (abortRequested || /^\s*(?:Operation|Tool execution|Request)\s+aborted\b/i.test(output)));
+        ? summarizeShellExecution(resultDetails?.equaxisExecution) : undefined;
+      const askUser = activeTool?.name === "ask_user"
+        ? extractAskUserToolData(activeTool.askUser, resultDetails, output) : undefined;
+      const toolAborted = Boolean(raw.aborted) ||
+        (Boolean(raw.isError) && (abortRequested || /^\s*(?:Operation|Tool execution|Request)\s+aborted\b/i.test(output)));
       emit({
-        sessionId,
-        type: "tool_end",
-        messageId,
-        toolId,
+        sessionId, type: "tool_end", messageId, toolId,
         status: toolAborted ? "aborted" : raw.isError ? "error" : "done",
         ...(toolAborted ? { aborted: true } : {}),
         output: isCheck ? "" : output,
@@ -745,44 +794,27 @@ export function createDefaultPiRpcSessionBackend({
         const isAborted = stopReason === "aborted";
         if (review.isChecking()) {
           const blocks = Array.isArray(msg.content) ? msg.content : [];
-          const thinking = review.redactCheckText(blocks
-            .filter(block => block?.type === "thinking" && typeof block.thinking === "string")
-            .map(block => block.thinking).join("\n\n"));
+          const thinking = review.redactCheckText(blocks.filter(b => b?.type === "thinking" && typeof b.thinking === "string").map(b => b.thinking).join("\n\n"));
           const text = review.redactCheckText(extractTextFromContent(msg.content));
           if (thinking) emit({ sessionId, type: "thinking_delta", messageId, delta: thinking });
           if (text) emit({ sessionId, type: "text_delta", messageId, delta: text });
         }
         if (stopReason === "error") {
-          const message = review.redactCheckText(String(msg.errorMessage || "")) || "Model response failed";
-          emit({ sessionId, type: "error", message });
+          emit({ sessionId, type: "error", message: review.redactCheckText(String(msg.errorMessage || "")) || "Model response failed" });
         }
         const rawUsage = msg.usage;
         const inputTokens = Number(rawUsage?.input ?? rawUsage?.inputTokens ?? 0) || 0;
         const outputTokens = Number(rawUsage?.output ?? rawUsage?.outputTokens ?? 0) || 0;
         const cacheReadTokens = Number(rawUsage?.cacheRead ?? rawUsage?.cacheReadTokens ?? 0) || 0;
-        const cacheWriteTokens =
-          Number(rawUsage?.cacheWrite ?? rawUsage?.cacheWriteTokens ?? rawUsage?.cacheCreationTokens ?? 0) || 0;
-        const totalTokens =
-          Number(rawUsage?.totalTokens ?? rawUsage?.total ?? 0) ||
-          inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
+        const cacheWriteTokens = Number(rawUsage?.cacheWrite ?? rawUsage?.cacheWriteTokens ?? rawUsage?.cacheCreationTokens ?? 0) || 0;
+        const totalTokens = Number(rawUsage?.totalTokens ?? rawUsage?.total ?? 0) || inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
         const rawCostTotal = Number(rawUsage?.cost?.total ?? rawUsage?.costUsd);
-        const usage =
-          totalTokens > 0
-            ? {
-                inputTokens,
-                outputTokens,
-                cacheReadTokens,
-                cacheWriteTokens,
-                totalTokens,
-                ...(Number.isFinite(rawCostTotal) && rawCostTotal > 0 ? { costUsd: rawCostTotal } : {})
-              }
-            : undefined;
-        const planPending =
-          permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error" && !isAborted;
+        const usage = totalTokens > 0
+          ? { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, ...(Number.isFinite(rawCostTotal) && rawCostTotal > 0 ? { costUsd: rawCostTotal } : {}) }
+          : undefined;
+        const planPending = permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error" && !isAborted;
         emit({
-          sessionId,
-          type: "message_end",
-          messageId,
+          sessionId, type: "message_end", messageId,
           ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
           ...(isAborted ? { aborted: true } : {}),
           ...(planPending ? { planPending: true } : {}),
@@ -794,15 +826,32 @@ export function createDefaultPiRpcSessionBackend({
     }
 
     if (type === "agent_end") {
-      stallWatchdog?.endTurn();
-      emit({ sessionId, type: "agent_end" });
+      const willRetry = Boolean(raw.willRetry);
+      if (willRetry) {
+        isAutoRetrying = true;
+        syncWatchdogHold();
+      } else {
+        agentEndCounter += 1;
+        isCompacting = false;
+        isAutoRetrying = false;
+        stallWatchdog?.endTurn();
+      }
+      emit({ sessionId, type: "agent_end", willRetry });
       return;
     }
 
     if (type === "agent_settled") {
+      settledCounter += 1;
+      if (awaitingNextTurnStart) {
+        awaitingNextTurnStart = false;
+        return;
+      }
+      isCompacting = false;
+      isAutoRetrying = false;
       stallWatchdog?.endTurn();
       abortRequested = false;
       isRunning = false;
+      currentMessageId = null;
       reviewToolIds.clear();
       activeTools.clear();
       toolMessageByCallId.clear();
@@ -820,33 +869,72 @@ export function createDefaultPiRpcSessionBackend({
     }
   };
 
-  const MAX_RPC_STDOUT_LINE_BYTES = 16 * 1024 * 1024;
+  const effectiveMaxLineBytes =
+    Number.isFinite(maxStdoutLineBytes) && maxStdoutLineBytes > 0 ? Math.floor(maxStdoutLineBytes) : 16 * 1024 * 1024;
+  const effectiveExitDrainMs =
+    Number.isFinite(exitDrainTimeoutMs) && exitDrainTimeoutMs >= 0 ? Math.floor(exitDrainTimeoutMs) : 30;
+  const onOversizedLineDropped = (totalBytes) => {
+    const summary = `Dropped oversized Pi RPC stdout line (${totalBytes} chars > ${effectiveMaxLineBytes})`;
+    console.warn(`[hub-daemon] ${summary}`);
+    emit({ sessionId, type: "system_notice", level: "warn", message: summary });
+    if (pendingRequests.size > 0) rejectAllRequests(new Error(summary));
+    if (activeTools.size > 0) {
+      for (const [toolId, tool] of activeTools.entries()) {
+        emit({
+          sessionId, type: "tool_end",
+          messageId: toolMessageByCallId.get(toolId) ?? currentMessageId ?? lastAssistantMessageId ?? "",
+          toolId, status: "error", output: `${summary} (${tool.name})`
+        });
+      }
+      activeTools.clear();
+      toolMessageByCallId.clear();
+      syncWatchdogHold();
+    }
+  };
+  const processParsedLine = (line) => {
+    const parsed = tryParseRpcJsonLine(line);
+    if (parsed && parsed.type === "response" && parsed.id && pendingRequests.has(parsed.id)) {
+      const pending = pendingRequests.get(parsed.id);
+      pendingRequests.delete(parsed.id);
+      if (parsed.command === "prompt" || pending.command === "prompt") {
+        lastPromptResponseSettledCounter = settledCounter;
+      }
+      pending.resolve(parsed);
+    } else if (parsed) {
+      handleRpcEvent(parsed);
+    }
+  };
   const handleStdoutChunk = (chunk) => {
-    stdoutBuffer += chunk;
+    let input = String(chunk);
+    if (discardingOversizedLine) {
+      const nlIdx = input.indexOf("\n");
+      if (nlIdx === -1) { discardedOversizedBytes += input.length; return; }
+      const total = discardedOversizedBytes + nlIdx + 1;
+      discardingOversizedLine = false;
+      discardedOversizedBytes = 0;
+      onOversizedLineDropped(total);
+      input = input.slice(nlIdx + 1);
+      if (!input) return;
+    }
+    stdoutBuffer += input;
     let searchFrom = 0;
     let nl = stdoutBuffer.indexOf("\n", searchFrom);
     while (nl !== -1) {
-      const line = stdoutBuffer.slice(searchFrom, nl).replace(/\r$/, "").trim();
-      searchFrom = nl + 1;
-      if (line) {
-        const parsed = tryParseRpcJsonLine(line);
-        if (parsed && parsed.type === "response" && parsed.id && pendingRequests.has(parsed.id)) {
-          const pending = pendingRequests.get(parsed.id);
-          pendingRequests.delete(parsed.id);
-          pending.resolve(parsed);
-        } else if (parsed) {
-          handleRpcEvent(parsed);
-        }
+      const lineLen = nl - searchFrom;
+      if (lineLen > effectiveMaxLineBytes) {
+        searchFrom = nl + 1;
+        onOversizedLineDropped(lineLen);
+      } else {
+        const line = stdoutBuffer.slice(searchFrom, nl).replace(/\r$/, "").trim();
+        searchFrom = nl + 1;
+        if (line) processParsedLine(line);
       }
       nl = stdoutBuffer.indexOf("\n", searchFrom);
     }
-    if (searchFrom > 0) {
-      stdoutBuffer = stdoutBuffer.slice(searchFrom);
-    }
-    if (stdoutBuffer.length > MAX_RPC_STDOUT_LINE_BYTES) {
-      console.warn(
-        `[hub-daemon] dropping oversized RPC stdout line (${stdoutBuffer.length} chars > ${MAX_RPC_STDOUT_LINE_BYTES})`
-      );
+    if (searchFrom > 0) stdoutBuffer = stdoutBuffer.slice(searchFrom);
+    if (stdoutBuffer.length > effectiveMaxLineBytes) {
+      discardedOversizedBytes = stdoutBuffer.length;
+      discardingOversizedLine = true;
       stdoutBuffer = "";
     }
   };
@@ -858,6 +946,7 @@ export function createDefaultPiRpcSessionBackend({
     isAlive() {
       return (
         !stopping &&
+        !childExited &&
         Boolean(
           child &&
             child.exitCode === null &&
@@ -894,6 +983,13 @@ export function createDefaultPiRpcSessionBackend({
       lastPromptParams = null;
       stallRetryCount = 0;
       turnHadTools = false;
+      isCompacting = false;
+      isAutoRetrying = false;
+      agentStartCounter = 0;
+      agentEndCounter = 0;
+      settledCounter = 0;
+      awaitingNextTurnStart = false;
+      lastPromptResponseSettledCounter = null;
       const readyTimeoutMs = resolveTimeoutSetting(
         startOpts.readyTimeoutMs,
         "EQUAXIS_PI_RPC_READY_TIMEOUT_MS",
@@ -924,6 +1020,11 @@ export function createDefaultPiRpcSessionBackend({
       });
       stdoutBuffer = "";
       stderrBuffer = "";
+      discardingOversizedLine = false;
+      discardedOversizedBytes = 0;
+      activeModeSyncResult = null;
+      childExited = false;
+      finalizeActiveExit = null;
       review.flush();
       reviewToolIds.clear();
       activeTools.clear();
@@ -964,8 +1065,55 @@ export function createDefaultPiRpcSessionBackend({
       });
 
       let earlyExitError = null;
-      spawned.once("error", (err) => {
+      let stdoutEnded = !spawned.stdout;
+      let stderrEnded = !spawned.stderr;
+      let exitInfo = null;
+      let exitFinalized = false;
+      let exitDrainTimer = null;
+      const finalizeExit = (code, signal) => {
+        if (exitFinalized || child !== spawned) return;
+        exitFinalized = true;
+        if (exitDrainTimer) { clearTimeout(exitDrainTimer); exitDrainTimer = null; }
+        if (!discardingOversizedLine && stdoutBuffer.trim()) handleStdoutChunk("\n");
+        stallWatchdog?.endTurn();
+        const stderrNote = sanitizeDiagnosticSummary(stderrBuffer, { maxLength: 240, activeToken });
+        earlyExitError = new Error(
+          `Pi RPC process exited (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrNote ? `: ${stderrNote}` : ""}`
+        );
+        rejectAllRequests(earlyExitError);
+        clearPendingApprovals();
+        activeTools.clear();
+        toolMessageByCallId.clear();
+        child = null;
+        if (isRunning) {
+          emit({ sessionId, type: "error", message: stderrNote ? `Pi RPC process interrupted: ${stderrNote}` : "Pi RPC process interrupted" });
+          isRunning = false;
+          emit({ sessionId, type: "status", isRunning: false });
+        }
+        emitExit({ code: typeof code === "number" ? code : null, signal: signal ?? null });
+      };
+      finalizeActiveExit = () => {
+        if (exitDrainTimer) { clearTimeout(exitDrainTimer); exitDrainTimer = null; }
+        exitFinalized = true;
+      };
+      spawned.stdout?.once?.("end", () => {
+        stdoutEnded = true;
+        if (exitInfo && stderrEnded) finalizeExit(exitInfo.code, exitInfo.signal);
+      });
+      spawned.stderr?.once?.("end", () => {
+        stderrEnded = true;
+        if (exitInfo && stdoutEnded) finalizeExit(exitInfo.code, exitInfo.signal);
+      });
+      spawned.once("close", (code, signal) => {
         if (child !== spawned) return;
+        childExited = true;
+        finalizeExit(exitInfo ? exitInfo.code : code, exitInfo ? exitInfo.signal : signal);
+      });
+      spawned.once("error", (err) => {
+        if (child !== spawned || exitFinalized) return;
+        childExited = true;
+        exitFinalized = true;
+        if (exitDrainTimer) { clearTimeout(exitDrainTimer); exitDrainTimer = null; }
         stallWatchdog?.endTurn();
         earlyExitError = new Error(`Failed to spawn Pi RPC process: ${err.message}`);
         rejectAllRequests(earlyExitError);
@@ -980,23 +1128,16 @@ export function createDefaultPiRpcSessionBackend({
       });
 
       spawned.once("exit", (code, signal) => {
-        if (child !== spawned) return;
+        if (child !== spawned || exitFinalized) return;
+        childExited = true;
+        exitInfo = { code, signal };
         stallWatchdog?.endTurn();
-        const stderrNote = sanitizeDiagnosticSummary(stderrBuffer, { maxLength: 240, activeToken });
-        earlyExitError = new Error(
-          `Pi RPC process exited (code=${code ?? "null"}, signal=${signal ?? "null"})${stderrNote ? `: ${stderrNote}` : ""}`
-        );
-        rejectAllRequests(earlyExitError);
-        clearPendingApprovals();
-        activeTools.clear();
-        toolMessageByCallId.clear();
-        child = null;
-        if (isRunning) {
-          emit({ sessionId, type: "error", message: "Pi RPC process interrupted" });
-          isRunning = false;
-          emit({ sessionId, type: "status", isRunning: false });
+        if ((stdoutEnded && stderrEnded) || effectiveExitDrainMs === 0) {
+          finalizeExit(code, signal);
+        } else {
+          exitDrainTimer = setTimeout(() => finalizeExit(code, signal), effectiveExitDrainMs);
+          exitDrainTimer.unref?.();
         }
-        emitExit({ code: typeof code === "number" ? code : null, signal: signal ?? null });
       });
 
       let readyState = null;
@@ -1038,6 +1179,16 @@ export function createDefaultPiRpcSessionBackend({
     },
     async stop() {
       stopping = true;
+      childExited = true;
+      finalizeActiveExit?.();
+      finalizeActiveExit = null;
+      discardingOversizedLine = false;
+      discardedOversizedBytes = 0;
+      activeModeSyncResult = null;
+      isCompacting = false;
+      isAutoRetrying = false;
+      awaitingNextTurnStart = false;
+      lastPromptResponseSettledCounter = null;
       stallWatchdog?.endTurn();
       const target = child;
       const targetPid = target?.pid;
@@ -1066,10 +1217,17 @@ export function createDefaultPiRpcSessionBackend({
     },
     async prompt(params) {
       const msgText = String(params?.message ?? "");
+      const isMidRunStreamingPrompt =
+        isRunning &&
+        (params?.streamingBehavior === "steer" || params?.streamingBehavior === "followUp" || !params?.streamingBehavior);
       if (!params?.__stallRetry) {
-        stallRetryCount = 0;
-        turnHadTools = false;
-        lastPromptParams = params && typeof params === "object" ? { ...params } : { message: msgText };
+        if (!isMidRunStreamingPrompt) {
+          stallRetryCount = 0;
+          turnHadTools = false;
+        }
+        if (!isMidRunStreamingPrompt || params?.streamingBehavior !== "followUp") {
+          lastPromptParams = params && typeof params === "object" ? { ...params } : { message: msgText };
+        }
       }
       abortRequested = false;
       if (!permissionModeSynced && permissionMode && !isRunning && !msgText.trimStart().startsWith("/")) {
@@ -1086,48 +1244,140 @@ export function createDefaultPiRpcSessionBackend({
           activeToken
         });
       }
-      const { resp, streamingBehavior } = await sendPromptRpcWithAutoSteer(sendRpc, params, isRunning);
+      lastPromptResponseSettledCounter = null;
+      let startSeqBefore = agentStartCounter;
+      let endSeqBefore = agentEndCounter;
+      let settledSeqBefore = settledCounter;
+      let { resp, streamingBehavior } = await sendPromptRpcWithAutoSteer(sendRpc, params, isRunning);
       if (!resp.success) throw new Error(resp.error || "Pi RPC prompt failed");
-      const disposition = resp.data?.disposition ?? "started";
-      if ((disposition === "started" || Boolean(streamingBehavior)) && !isRunning) {
-        isRunning = true;
-        stallWatchdog?.startTurn();
-        emit({ sessionId, type: "status", isRunning: true });
+      let disposition = resp.data?.disposition ?? "started";
+      if (disposition !== "handled" && (disposition === "started" || Boolean(streamingBehavior))) {
+        let alreadySettled = settledCounter > settledSeqBefore;
+        if (disposition === "queued" && alreadySettled && !isRunning && api.isAlive()) {
+          const stResp = await sendRpc({ type: "get_state" }, 2000).catch(() => null);
+          const st = stResp?.success ? stResp.data : null;
+          if (st && !st.isStreaming && Number(st.pendingMessageCount ?? 0) > 0) {
+            await sendRpc({ type: "clear_queue" }, 1000).catch(() => null);
+            lastPromptResponseSettledCounter = null;
+            startSeqBefore = agentStartCounter;
+            endSeqBefore = agentEndCounter;
+            settledSeqBefore = settledCounter;
+            const retryRes = await sendPromptRpcWithAutoSteer(
+              sendRpc,
+              { ...params, streamingBehavior: undefined },
+              false
+            );
+            if (!retryRes.resp.success) {
+              throw new Error(retryRes.resp.error || "Pi RPC prompt failed");
+            }
+            resp = retryRes.resp;
+            streamingBehavior = retryRes.streamingBehavior;
+            disposition = resp.data?.disposition ?? "started";
+            alreadySettled = settledCounter > settledSeqBefore;
+          }
+        }
+
+        if (disposition !== "handled" && (disposition === "started" || Boolean(streamingBehavior))) {
+          const alreadyStarted = agentStartCounter > startSeqBefore;
+          const alreadyEnded = agentEndCounter > endSeqBefore;
+          const settledAtResponse = lastPromptResponseSettledCounter;
+          const settledBeforeOrAtResponse =
+            (settledAtResponse ?? settledCounter) > settledSeqBefore;
+          const settledAfterResponse =
+            settledAtResponse !== null && settledCounter > settledAtResponse;
+          const priorTurnEndedUnsettled = agentEndCounter > settledSeqBefore;
+          const spuriousPriorSettle =
+            disposition === "started" &&
+            (Boolean(streamingBehavior) || priorTurnEndedUnsettled) &&
+            !alreadyStarted &&
+            settledBeforeOrAtResponse &&
+            !settledAfterResponse;
+          if (
+            (alreadySettled || (alreadyEnded && (alreadyStarted || !streamingBehavior))) &&
+            !spuriousPriorSettle
+          ) {
+            stallWatchdog?.endTurn();
+            if (alreadySettled && !alreadyEnded && !streamingBehavior && !alreadyStarted) {
+              emit({ sessionId, type: "status", isRunning: true });
+              if (!isRunning) {
+                emit({ sessionId, type: "status", isRunning: false });
+              }
+            }
+          } else {
+            if (
+              disposition === "started" &&
+              !alreadyStarted &&
+              priorTurnEndedUnsettled &&
+              !alreadySettled
+            ) {
+              awaitingNextTurnStart = true;
+            }
+            if (!isRunning) {
+              isRunning = true;
+              stallWatchdog?.startTurn();
+              syncWatchdogHold();
+              emit({ sessionId, type: "status", isRunning: true });
+            }
+          }
+        }
       }
       return { disposition };
     },
     async abort() {
       abortRequested = true;
+      isCompacting = false;
+      isAutoRetrying = false;
       stallWatchdog?.endTurn();
       clearPendingApprovals();
-      if (api.isAlive()) {
+      let killedOnTimeout = false;
+      const wasAlive = api.isAlive();
+      if (wasAlive) {
         // Keep the timer ref'd while abort awaits responses so mocked/idle subprocesses
         // cannot exit Node's event loop before the pending Promise settles.
         await sendRpc({ type: "clear_queue" }, 500, { refTimer: true }).catch(() => null);
-        const resp = await sendRpc({ type: "abort" }, 8000, { refTimer: true }).catch(() => null);
+        const resp = await sendRpc({ type: "abort" }, effectiveAbortTimeoutMs, { refTimer: true }).catch(() => null);
         if (resp && resp.success === false) {
+          abortRequested = false;
+          isRunning = false;
+          activeTools.clear();
+          toolMessageByCallId.clear();
+          emit({ sessionId, type: "status", isRunning: false });
           throw new Error(resp.error || "Pi RPC abort failed");
         }
         if (resp === null && api.isAlive()) {
+          killedOnTimeout = true;
           await api.stop().catch(() => false);
         }
+      }
+      if (!wasAlive || killedOnTimeout) {
+        abortRequested = false;
       }
       isRunning = false;
       activeTools.clear();
       toolMessageByCallId.clear();
       emit({ sessionId, type: "status", isRunning: false });
+      if (killedOnTimeout) {
+        emitExit({ code: null, signal: "SIGKILL" });
+      }
     },
     async setMode(mode) {
       if (permissionMode === mode && permissionModeSynced && api.isAlive()) return true;
-      permissionMode = mode;
-      if (!api.isAlive() || isRunning) { permissionModeSynced = false; return false; }
+      if (!api.isAlive() || isRunning) return false;
+      activeModeSyncResult = null;
       try {
-        permissionModeSynced = await syncPermissionModeViaRpc(sendRpc, mode);
-        return permissionModeSynced;
+        const synced = await syncPermissionModeViaRpc(sendRpc, mode);
+        const rejected = activeModeSyncResult && activeModeSyncResult.ok === false;
+        if (synced && !rejected) {
+          permissionMode = mode;
+          permissionModeSynced = true;
+          return true;
+        }
+        return false;
       } catch (err) {
         console.warn("[hub-daemon] setMode RPC sync failed:", err instanceof Error ? err.message : String(err));
-        permissionModeSynced = false;
         return false;
+      } finally {
+        activeModeSyncResult = null;
       }
     },
     async setModel(provider, modelId) {

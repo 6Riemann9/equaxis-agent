@@ -71,6 +71,7 @@ export function createSwarmManager({
   const wakingMembers = new Set();
   const pendingWakeupRecheck = new Set();
   const activatingDependents = new Set();
+  const pendingSpawns = new Map();
 
   function ensureWorkerTurnState(sessionId) {
     let state = workerTurnState.get(sessionId);
@@ -239,8 +240,17 @@ export function createSwarmManager({
       ctx.store.saveRoster();
     }
     const diskCost = readSessionFileCostUsd(live.sessionFile);
-    if (diskCost > (live.costUsd ?? 0)) {
-      recordUsage({ swarmId: ctx.swarmId, agent: live.name, costUsd: diskCost - (live.costUsd ?? 0) });
+    const baselineCost =
+      Number.isFinite(Number(live.baselineCostUsd)) && Number(live.baselineCostUsd) > 0
+        ? Number(live.baselineCostUsd)
+        : 0;
+    const incrementalCost = Math.max(0, Number((diskCost - baselineCost).toFixed(6)));
+    if (incrementalCost > (live.costUsd ?? 0)) {
+      recordUsage({
+        swarmId: ctx.swarmId,
+        agent: live.name,
+        costUsd: Number((incrementalCost - (live.costUsd ?? 0)).toFixed(6))
+      });
     }
     return managed;
   }
@@ -301,6 +311,10 @@ export function createSwarmManager({
     if (ctx.store.getRoster().costBrakeTriggered) {
       throw new Error(`Swarm "${ctx.swarmId}" cost brake active; cannot wake @${member.name}`);
     }
+    const freshEntry = ctx.store.getMember(member.name) ?? member;
+    if (freshEntry.workerCostBrakeTriggered) {
+      throw new Error(`Worker "@${member.name}" cost brake active; cannot wake`);
+    }
     const wakeKey = `${ctx.swarmId}:${member.name}`;
     const queueIntoMember = (targetName, incoming) => {
       const fresh = ctx.store.getMember(targetName);
@@ -337,6 +351,12 @@ export function createSwarmManager({
       }
 
       const freshAfterEnsure = ctx.store.getMember(member.name) ?? member;
+      if (ctx.store.getRoster().costBrakeTriggered) {
+        throw new Error(`Swarm "${ctx.swarmId}" cost brake active; cannot wake @${member.name}`);
+      }
+      if (freshAfterEnsure.workerCostBrakeTriggered) {
+        throw new Error(`Worker "@${member.name}" cost brake active; cannot wake`);
+      }
       const mergedMap = new Map();
       for (const m of freshAfterEnsure.pendingMentions ?? []) mergedMap.set(m.seq, m);
       for (const m of messages) mergedMap.set(m.seq, m);
@@ -347,6 +367,9 @@ export function createSwarmManager({
       const updated = ctx.store.setMemberState(member.name, "working", {
         waitSince: null,
         stoppedReason: null,
+        completed: false,
+        completedSeq: null,
+        completedAt: null,
         lastReadSeq: effectiveHead,
         pendingMentions: []
       });
@@ -365,6 +388,8 @@ export function createSwarmManager({
         if (
           latest &&
           latest.state !== "killed" &&
+          !latest.workerCostBrakeTriggered &&
+          !ctx.store.getRoster().costBrakeTriggered &&
           (latest.pendingMentions?.length ?? 0) > 0 &&
           (latest.state === "waiting" || latest.state === "stopped")
         ) {
@@ -463,6 +488,8 @@ export function createSwarmManager({
         ? await forkSessionImpl(sourceSessionFile, workerCwd, path.join(ctx.store.dir, "sessions"), sessionId)
         : null;
       forkedSessionFile = forked?.sessionFile ?? null;
+      // 记录 Fork 建档时刻的历史费用基线，避免把父会话历史费用重复算入子 Worker 与全局累计
+      const baselineCostUsd = forkedSessionFile ? readSessionFileCostUsd(forkedSessionFile) : 0;
 
       phase = "persist_member";
       const member = ctx.store.upsertMember({
@@ -471,6 +498,7 @@ export function createSwarmManager({
           name: spec.name, role: nextDepth > 1 ? "helper" : "worker", parent: callerAgent, depth: nextDepth,
           group: spec.group, ownedPaths: spec.ownedPaths, dependsOn: spec.dependsOn,
           workerMaxCostUsd: spec.workerMaxCostUsd,
+          baselineCostUsd,
           state: "working", sessionId, sessionFile: forkedSessionFile,
           model: modelSpec ? { provider: modelSpec.provider, modelId: modelSpec.modelId } : null,
           modelLabel: modelSpec?.modelLabel ?? null, workspaceMode, cwd: workerCwd,
@@ -545,9 +573,13 @@ export function createSwarmManager({
 
   function isDependencySatisfied(ctx, depName) {
     const dep = ctx.store.getMember(depName);
-    if (!dep || dep.state === "killed") return true;
-    if (dep.pendingStart) return false;
-    return dep.state === "waiting" || dep.state === "stopped" || dep.worktreeMerged === true;
+    if (!dep || dep.pendingStart) return false;
+    if (dep.state === "working" || dep.state === "killed") return false;
+    if (dep.worktreeMerged === true) return true;
+    if (dep.state === "stopped" && dep.stoppedReason && dep.stoppedReason !== "stopped") {
+      return false;
+    }
+    return dep.completed === true;
   }
 
   function validateDependsOnGraph(ctx, specs) {
@@ -708,15 +740,21 @@ export function createSwarmManager({
     }
     const warnings = conflicts.map(c => "ownership_conflict: " + c.workerA + " " + c.patternA + " / " + c.workerB + " " + c.patternB);
     for (const spec of specs) spec.peers = [...uniquePeers, ...specs].map(({ name, ownedPaths }) => ({ name, ownedPaths }));
-    ctx.store.setCoordinatorContext({
-      sessionId: params.callerSessionId,
-      sessionFile: params.callerSessionFile,
-      model: parseModelSpec(params.callerModel, modelCatalogLoader()),
-      permissionMode: params.callerPermissionMode
-    });
+    if (callerAgent === "coordinator") {
+      ctx.store.setCoordinatorContext({
+        sessionId: params.callerSessionId,
+        sessionFile: params.callerSessionFile,
+        model: parseModelSpec(params.callerModel, modelCatalogLoader()),
+        permissionMode: params.callerPermissionMode
+      });
+    } else if (params.maxCostUsd !== undefined && params.maxCostUsd !== null) {
+      throw new Error("Permission denied: only coordinator may modify swarm maxCostUsd");
+    }
     const roster = ctx.store.getRoster();
     if (roster.costBrakeTriggered) throw new Error(`Swarm "${ctx.swarmId}" cost brake triggered; cannot add workers`);
-    if (typeof params.maxCostUsd === "number" && params.maxCostUsd > 0) ctx.store.setMaxCostUsd(params.maxCostUsd);
+    if (callerAgent === "coordinator" && typeof params.maxCostUsd === "number" && params.maxCostUsd > 0) {
+      ctx.store.setMaxCostUsd(params.maxCostUsd);
+    }
 
     const parentMember = ctx.store.getMember(callerAgent);
     if (!parentMember || parentMember.state === "killed") throw new Error(`Caller "${callerAgent}" is not an active swarm member`);
@@ -726,8 +764,12 @@ export function createSwarmManager({
     const workspaceMode = params.workspace ?? "inherit";
     if (!VALID_WORKSPACES.has(workspaceMode)) throw new Error(`Invalid workspace "${String(workspaceMode)}": expected "inherit" or "worktree"`);
 
-    if (ctx.store.activeWorkerCount() + specs.length > roster.maxWorkers) throw new Error(`Swarm worker limit exceeded (maxWorkers=${roster.maxWorkers})`);
+    const reserved = pendingSpawns.get(ctx.swarmId) ?? new Set();
+    const activeNames = new Set(ctx.store.listWorkers({ includeKilled: false }).map((w) => w.name));
+    const occupiedCount = new Set([...activeNames, ...reserved]).size;
+    if (occupiedCount + specs.length > roster.maxWorkers) throw new Error(`Swarm worker limit exceeded (maxWorkers=${roster.maxWorkers})`);
     for (const spec of specs) {
+      if (reserved.has(spec.name)) throw new Error(`Swarm worker spawn already in progress: "${spec.name}"`);
       const existing = ctx.store.getMember(spec.name);
       if (existing && existing.state !== "killed") throw new Error(`Swarm worker already exists: "${spec.name}" (state=${existing.state})`);
     }
@@ -753,8 +795,13 @@ export function createSwarmManager({
     const traceContext = params.traceContext && typeof params.traceContext === "object" ? params.traceContext : {};
     const addedByName = new Map();
     const rollbackRecords = [];
+    // 在任何 await 前同步预占槽位与所有权，防止并发 swarm add 突破 maxWorkers 或重名竞态
     pendingOwnerships.set(ctx.swarmId, pending);
-    for (const spec of specs) pending.add(spec);
+    pendingSpawns.set(ctx.swarmId, reserved);
+    for (const spec of specs) {
+      pending.add(spec);
+      reserved.add(spec.name);
+    }
     try {
       const batchNames = new Set(specs.map((s) => s.name));
       const immediateSpecs = [];
@@ -838,8 +885,12 @@ export function createSwarmManager({
       }
       throw err;
     } finally {
-      for (const spec of specs) pending.delete(spec);
+      for (const spec of specs) {
+        pending.delete(spec);
+        reserved.delete(spec.name);
+      }
       if (!pending.size) pendingOwnerships.delete(ctx.swarmId);
+      if (!reserved.size) pendingSpawns.delete(ctx.swarmId);
     }
   }
 
@@ -851,9 +902,17 @@ export function createSwarmManager({
     if (senderMember) {
       senderMember.lastPostedSeq = entry.seq;
       senderMember.lastReadSeq = Math.max(senderMember.lastReadSeq ?? 0, entry.seq);
+      if (entry.kind === "done") {
+        senderMember.completed = true;
+        senderMember.completedSeq = entry.seq;
+        senderMember.completedAt = entry.ts;
+      }
       ctx.store.saveRoster();
     }
     emitBoardMsg(ctx, entry);
+    if (entry.kind === "done" && senderMember && senderMember.state !== "working") {
+      void triggerReadyDependentWorkers(ctx);
+    }
 
     const wokeAgents = [];
     const queuedAgents = [];
@@ -864,6 +923,7 @@ export function createSwarmManager({
 
       if (member.pendingStart) continue;
       if (member.state === "working") {
+        if (member.workerCostBrakeTriggered) continue;
         const live = ctx.store.getMember(member.name);
         if (live) {
           live.pendingMentions.push({ seq: entry.seq, agent: entry.agent, kind: entry.kind, text: entry.text, ts: entry.ts });
@@ -1010,6 +1070,9 @@ export function createSwarmManager({
     if (!modelSpec) throw new Error("model is required for swarm model switch");
 
     if (targetName === "coordinator") {
+      if (callerAgent !== "coordinator") {
+        throw new Error("Permission denied: only coordinator may switch coordinator model");
+      }
       const coord = ctx.store.setCoordinatorContext({ model: { provider: modelSpec.provider, modelId: modelSpec.modelId } });
       if (coord.sessionId && sessions.listManagedSessions({ sessionId: coord.sessionId }).length > 0) {
         await sessions.setManagedSessionModel({ sessionId: coord.sessionId, provider: modelSpec.provider, modelId: modelSpec.modelId });
@@ -1038,7 +1101,7 @@ export function createSwarmManager({
 
     if (notify && targetName !== callerAgent) {
       const note = reason ? ` (reason: ${reason})` : "";
-      ctx.store.setMemberState(targetName, "working", { waitSince: null });
+      ctx.store.setMemberState(targetName, "working", { waitSince: null, completed: false, completedSeq: null, completedAt: null });
       beginWorkerTurn(member);
       await sessions.promptManagedSession({
         sessionId: member.sessionId,
@@ -1068,7 +1131,7 @@ export function createSwarmManager({
     if (member.workspaceMode === "worktree" && member.worktreeId) {
       await cleanupSwarmWorktree({ projectRoot: resolvedRoot, worktreeId: member.worktreeId, branch: member.worktreeBranch, deleteBranch: Boolean(force || member.worktreeMerged), execImpl: gitImpl });
     }
-    ctx.store.setMemberState(targetName, "killed", { killedAt: new Date().toISOString(), pendingStart: false, waitSince: null, pendingMentions: [] });
+    ctx.store.setMemberState(targetName, "killed", { killedAt: new Date().toISOString(), pendingStart: false, waitSince: null, pendingMentions: [], completed: false });
     await triggerReadyDependentWorkers(ctx);
     notifyAllIdleWaiters(ctx);
     return { ok: true, killed: true, name: targetName, swarmId: ctx.swarmId, overview: compactOverviewForTool(emitUpdate(ctx)) };
@@ -1185,7 +1248,7 @@ export function createSwarmManager({
       syncMemberMetadata(ctx, member);
       const latest = ctx.store.getMember(ref.name);
       if (!latest || latest.state === "killed" || latest.state === "stopped") return;
-      if ((latest.pendingMentions ?? []).length > 0) {
+      if (!latest.workerCostBrakeTriggered && (latest.pendingMentions ?? []).length > 0) {
         void deliverWakeupToWorker(ctx, latest, [...latest.pendingMentions], ctx.board.getHeadSeq()).catch((err) => {
           console.warn("[swarm] deferred wakeup delivery failed:", err instanceof Error ? err.message : String(err));
         });
@@ -1266,7 +1329,11 @@ export function createSwarmManager({
               : info?.code !== undefined && info?.code !== null
                 ? `exit code ${info.code}`
                 : "exited";
-          ctx.store.setMemberState(member.name, "stopped", { stoppedReason: reason, waitSince: null });
+          ctx.store.setMemberState(member.name, "stopped", {
+            stoppedReason: reason,
+            waitSince: null,
+            ...(wasWorking && info?.reason !== "stopped" ? { completed: false } : {})
+          });
           emitUpdate(ctx);
           if (wasWorking && info?.reason !== "stopped") {
             const parent = member.parent || "coordinator";

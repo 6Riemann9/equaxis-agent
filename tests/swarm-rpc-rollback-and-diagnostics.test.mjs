@@ -486,5 +486,82 @@ test("工具完成后新子回合 (turn_start) 0-token 假死按 ttftTimeoutMs �
   assert.equal(abortCount, 1);
   assert.equal(promptMessages.length, 1, "工具后子回合假死绝不可发送伪造 Continue prompt 污染 JSONL");
   assert.equal(elapsed < 450, true, `应在 ttftTimeoutMs 内中止，而非干等 streamIdleTimeoutMs (elapsed=${elapsed}ms)`);
-  assert.ok(events.some((e) => e.type === "error" && /stream_stalled: 0-token TTFT timeout after tool calls/.test(e.message)));
+  const errIdx = events.findIndex((e) => e.type === "error" && /stream_stalled: 0-token TTFT timeout after tool calls/.test(e.message));
+  const stopIdx = events.findIndex((e) => e.type === "status" && e.isRunning === false);
+  assert.ok(errIdx >= 0 && stopIdx > errIdx, "子回合 TTFT 超时 error 必须严格先于 status:isRunning=false 到达");
+  assert.equal(
+    events.filter((e) => e.type === "status" && e.isRunning === false).length,
+    1,
+    "子回合 TTFT 超时后不得重复发射 status:isRunning=false"
+  );
+});
+
+test("长任务默认 TTFT/Idle 阈值覆盖高上下文深度思考，且 compaction/auto_retry 期间暂停看门狗", async (t) => {
+  const { DEFAULT_TTFT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS } = await import("../src/hub-daemon/rpc-helpers.mjs");
+  assert.ok(DEFAULT_TTFT_TIMEOUT_MS >= 180_000, `expected DEFAULT_TTFT_TIMEOUT_MS >= 180s, got ${DEFAULT_TTFT_TIMEOUT_MS}`);
+  assert.ok(DEFAULT_IDLE_TIMEOUT_MS >= 240_000, `expected DEFAULT_IDLE_TIMEOUT_MS >= 240s, got ${DEFAULT_IDLE_TIMEOUT_MS}`);
+
+  let activeChild = null;
+  let abortCount = 0;
+  const backend = createDefaultPiRpcSessionBackend({
+    cliPath: "mock-compaction-retry-hold-cli.mjs",
+    spawnImpl: () => {
+      activeChild = createFakeChild((cmd, ch) => {
+        if (cmd.type === "get_state") {
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "get_state", success: true, data: {} })}\n`);
+          return;
+        }
+        if (cmd.type === "abort") {
+          abortCount += 1;
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "abort", success: true })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "agent_end" })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "agent_settled" })}\n`);
+          return;
+        }
+        if (cmd.type === "prompt") {
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "agent_start" })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "turn_start" })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "bash", args: { command: "echo ok" } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "tool_execution_end", toolCallId: "tc-1", isError: false, result: { content: [{ type: "text", text: "ok" }] } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "turn_end" })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "turn_start" })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "compaction_start", reason: "threshold" })}\n`);
+          return;
+        }
+        ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} })}\n`);
+      });
+      return activeChild;
+    }
+  });
+  t.after(() => backend.stop().catch(() => null));
+
+  const events = [];
+  backend.onEvent((ev) => events.push(ev));
+
+  await backend.start({
+    sessionId: "sess-hold-compaction-retry",
+    cwd: process.cwd(),
+    ttftTimeoutMs: 60,
+    streamIdleTimeoutMs: 180
+  });
+  await backend.prompt({ message: "long task" });
+
+  // 1) compaction 期间超过 2x ttftTimeoutMs 绝不可触发误杀
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(abortCount, 0, "compaction_start 期间看门狗必须挂起");
+
+  // 2) compaction 结束进入 auto_retry 期间同样挂起
+  activeChild.stdout.write(`${JSON.stringify({ type: "compaction_end", reason: "threshold", aborted: false, willRetry: false })}\n`);
+  activeChild.stdout.write(`${JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 200 })}\n`);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(abortCount, 0, "auto_retry_start 期间看门狗必须挂起");
+
+  // 3) 负向对照：auto_retry 结束后若仍 0-token 静默超过 ttftTimeoutMs，看门狗必须恢复并精准中止
+  activeChild.stdout.write(`${JSON.stringify({ type: "auto_retry_end", success: true, attempt: 1 })}\n`);
+  const deadline = Date.now() + 1500;
+  while (Date.now() < deadline && !events.some((e) => e.type === "error" && /stream_stalled/.test(e.message))) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(abortCount, 1, "auto_retry_end 后静默超时必须恢复触发中止");
 });

@@ -84,7 +84,7 @@ export function runSetup(options = {}) {
   const vendorInstalled =
     fs.existsSync(path.join(vendorRoot, "node_modules")) ||
     (fs.existsSync(path.join(projectRoot, "node_modules", "effect")) &&
-      fs.existsSync(path.join(projectRoot, "node_modules", "firecrawl")));
+      fs.existsSync(path.join(projectRoot, "node_modules", "typebox")));
   const desktopDir = path.join(projectRoot, "desktop");
   const desktopDistBuilt = fs.existsSync(path.join(desktopDir, "dist", "main", "index.mjs"));
   const nativeExe = platform === "win32" ? "equaxis-native.exe" : "equaxis-native";

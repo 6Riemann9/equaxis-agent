@@ -301,6 +301,13 @@ export function parseEquaxisStatusPayload(statusKey, statusText) {
   const structured = parseStructuredStatusApproval(statusText);
   if (structured) return { kind: "approval", structured };
   const wsEvent = decodeWorkspaceEvent(statusKey, statusText);
+  if (wsEvent?.kind === "notification.dispatch" && wsEvent.title && wsEvent.body) {
+    return {
+      kind: "notification_dispatch",
+      title: wsEvent.title,
+      body: wsEvent.body
+    };
+  }
   if (wsEvent?.kind === "todo.snapshot" && wsEvent.graph) {
     return { kind: "todo_updated", graph: wsEvent.graph };
   }
@@ -546,8 +553,8 @@ export async function syncInitialModelAndThinking({
   }
 }
 
-export const DEFAULT_TTFT_TIMEOUT_MS = 90_000;
-export const DEFAULT_IDLE_TIMEOUT_MS = 180_000;
+export const DEFAULT_TTFT_TIMEOUT_MS = 180_000;
+export const DEFAULT_IDLE_TIMEOUT_MS = 240_000;
 
 /**
  * 创建流式 TTFT 首字假死与分块空闲超时看门狗；存在在途工具或等待人工审批时自动挂起计时避免误杀。
@@ -563,6 +570,7 @@ export function createStreamStallWatchdog({
   let holdCount = 0;
   let timer = null;
   let generation = 0;
+  let abortEpoch = 0;
 
   const clearTimer = () => {
     if (timer) {
@@ -615,12 +623,29 @@ export function createStreamStallWatchdog({
       if (holdCount > 0) clearTimer();
       else schedule();
     },
-    endTurn() {
+    markAborted() {
+      abortEpoch += 1;
       generation += 1;
       active = false;
       hasProgress = false;
       holdCount = 0;
       clearTimer();
+    },
+    endTurn(opts = undefined) {
+      if (opts?.aborted === true) {
+        abortEpoch += 1;
+      }
+      generation += 1;
+      active = false;
+      hasProgress = false;
+      holdCount = 0;
+      clearTimer();
+    },
+    getGeneration() {
+      return generation;
+    },
+    getAbortEpoch() {
+      return abortEpoch;
     }
   };
 }
@@ -726,14 +751,35 @@ export function createBackendTurnWatchdog({
   hasTurnTools = () => false,
   getLastPromptParams,
   retryPrompt,
-  onForceIdle
+  onForceIdle,
+  getAbortEpoch,
+  isAborted
 }) {
-  const ttftTimeoutMs = resolveTimeoutSetting(startOpts.ttftTimeoutMs, "EQUAXIS_LLM_TTFT_TIMEOUT_MS", 90_000);
-  const idleTimeoutMs = resolveTimeoutSetting(startOpts.streamIdleTimeoutMs, "EQUAXIS_STREAM_IDLE_TIMEOUT_MS", 180_000);
-  return createStreamStallWatchdog({
+  const ttftTimeoutMs = resolveTimeoutSetting(
+    startOpts.ttftTimeoutMs,
+    "EQUAXIS_LLM_TTFT_TIMEOUT_MS",
+    DEFAULT_TTFT_TIMEOUT_MS
+  );
+  const idleTimeoutMs = resolveTimeoutSetting(
+    startOpts.streamIdleTimeoutMs,
+    "EQUAXIS_STREAM_IDLE_TIMEOUT_MS",
+    DEFAULT_IDLE_TIMEOUT_MS
+  );
+  const watchdog = createStreamStallWatchdog({
     ttftTimeoutMs,
     idleTimeoutMs,
     onTtftStall: async () => {
+      const epochBefore =
+        typeof getAbortEpoch === "function" ? getAbortEpoch() : watchdog.getGeneration();
+      const abortEpochBefore = watchdog.getAbortEpoch();
+      const isCancelled = () =>
+        (typeof isAborted === "function" && Boolean(isAborted())) ||
+        (typeof getAbortEpoch === "function"
+          ? getAbortEpoch() !== epochBefore
+          : watchdog.getGeneration() !== epochBefore) ||
+        watchdog.getAbortEpoch() !== abortEpochBefore;
+      if (isCancelled()) return;
+
       const lastPrompt = getLastPromptParams();
       const isSubTurn = Boolean(hasTurnTools());
       // 工具完成后的子回合（isSubTurn）绝不向持久 JSONL 注入伪造 `"Continue from..."` 用户消息污染上下文
@@ -742,8 +788,10 @@ export function createBackendTurnWatchdog({
         !hasRetried() &&
         Boolean(lastPrompt) &&
         startOpts.autoRetryOnTtftStall !== false;
-      await sendRpc({ type: "abort" }, 3000).catch(() => null);
       if (canRetry) {
+        await sendRpc({ type: "abort" }, 3000).catch(() => null);
+        // await abort 期间若用户主动中止/停机或新回合已接管，严禁复活重发旧 prompt
+        if (isCancelled()) return;
         markRetried();
         onForceIdle({ clearTools: false, emitStatus: false });
         emit({
@@ -753,9 +801,11 @@ export function createBackendTurnWatchdog({
           message: `[stream_stalled] 首字输出超时 (${ttftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
         });
         try {
+          if (isCancelled()) return;
           await retryPrompt({ ...lastPrompt, __stallRetry: true });
           return;
         } catch (retryErr) {
+          if (isCancelled()) return;
           emit({
             sessionId,
             type: "error",
@@ -770,15 +820,29 @@ export function createBackendTurnWatchdog({
             ? `stream_stalled: 0-token TTFT timeout after tool calls (${ttftTimeoutMs}ms)`
             : `stream_stalled: 0-token TTFT timeout (${ttftTimeoutMs}ms)`
         });
+        await sendRpc({ type: "abort" }, 3000).catch(() => null);
+        if (isCancelled()) return;
       }
       onForceIdle({ clearTools: true, emitStatus: true });
     },
     onIdleStall: async () => {
+      const epochBefore =
+        typeof getAbortEpoch === "function" ? getAbortEpoch() : watchdog.getGeneration();
+      const abortEpochBefore = watchdog.getAbortEpoch();
+      const isCancelled = () =>
+        (typeof isAborted === "function" && Boolean(isAborted())) ||
+        (typeof getAbortEpoch === "function"
+          ? getAbortEpoch() !== epochBefore
+          : watchdog.getGeneration() !== epochBefore) ||
+        watchdog.getAbortEpoch() !== abortEpochBefore;
+      if (isCancelled()) return;
       emit({ sessionId, type: "error", message: `stream_stalled: stream idle timeout (${idleTimeoutMs}ms)` });
       await sendRpc({ type: "abort" }, 3000).catch(() => null);
+      if (isCancelled()) return;
       onForceIdle({ clearTools: true, emitStatus: true });
     }
   });
+  return watchdog;
 }
 
 /**

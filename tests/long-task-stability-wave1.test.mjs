@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -5,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { createSandboxSpec } from "#protocol/sandbox-spec";
 import { executeInSandbox } from "#sandbox/executor";
+import { DEFAULT_EQUAXIS_CONFIG, loadEquaxisConfig } from "../src/equaxis-config.mjs";
 import { getSharedStaleEditGuard, resetSharedStaleEditGuards } from "../src/extension-runtime-services.mjs";
 import {
   annotateToolTiming,
@@ -25,7 +27,10 @@ import {
 } from "../src/harness/loop-guard.mjs";
 import { initialHarnessState, persistedHarnessState, restoreHarnessState } from "../src/harness/session-state.mjs";
 import { createManagedEventBuffer } from "../src/hub-daemon/event-buffer.mjs";
+import { createDefaultPiRpcSessionBackend } from "../src/hub-daemon/pi-rpc-backend.mjs";
+import { EQUAXIS_MODE_RESULT_STATUS_KEY, registerPermissionModeCommand } from "../src/harness/permission-cli.mjs";
 import { DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_TTFT_TIMEOUT_MS } from "../src/hub-daemon/rpc-helpers.mjs";
+import { readConfigMaxCostUsd } from "../src/swarm/board-store.mjs";
 
 test("Wave 1: Watchdog default TTFT & idle timeouts accommodate long reasoning and builds", () => {
   assert.ok(DEFAULT_TTFT_TIMEOUT_MS >= 90_000, `expected TTFT >= 90s, got ${DEFAULT_TTFT_TIMEOUT_MS}`);
@@ -342,4 +347,370 @@ test("Wave 1: /equaxis-budget reset records costBaselineUsd and set updates cost
   );
   assert.equal(restored.costBaselineUsd, 2.5);
   assert.equal(restored.costLimitOverrideUsd, 5);
+});
+
+test("Long-task defaults disable Cost Brake by default, ignore stale costBrakeTriggered when disabled, and keep 5m subagent timeout", () => {
+  assert.equal(DEFAULT_EQUAXIS_CONFIG.reliability.costBrake.enabled, false);
+  assert.equal(DEFAULT_EQUAXIS_CONFIG.subagents.budgets.timeoutMs, 300_000);
+
+  const effective = loadEquaxisConfig(process.cwd());
+  assert.equal(effective.reliability.costBrake.enabled, false);
+  assert.equal(effective.subagents.budgets.timeoutMs, 300_000);
+  assert.equal(readConfigMaxCostUsd(process.cwd()), null);
+
+  // 即使历史会话曾锁存 costBrakeTriggered=true 且费用极高，关闭 costBrake 后也不得再拦截高风险工具
+  const state = initialHarnessState("enforce");
+  state.costBrakeTriggered = true;
+  const notices = [];
+  const ctx = {
+    hasUI: true,
+    ui: { notify: (msg) => notices.push(msg) },
+    sessionManager: {
+      getBranch: () => [{ type: "message", message: { role: "assistant", usage: { cost: { total: 999 } } } }]
+    }
+  };
+  const disabledCfg = { costBrake: { enabled: false, maxSessionCostUsd: 2.0, warnAtFraction: 0.8 } };
+  const check = checkCostBrakeBeforeCall({
+    state,
+    config: disabledCfg,
+    ctx,
+    classification: { risk: "high" },
+    effectiveMode: "enforce"
+  });
+  assert.equal(check.blocked, false);
+
+  handleBudgetCommand({
+    args: "",
+    ctx,
+    state,
+    config: disabledCfg,
+    saveState: () => {},
+    trace: () => {}
+  });
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /\(brake disabled\)/);
+  assert.doesNotMatch(notices[0], /brake ACTIVE/);
+});
+
+function createFakeRpcChild(onCommand) {
+  const child = new EventEmitter();
+  child.pid = 999998;
+  child.killed = false;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.stdin = new EventEmitter();
+  child.stdin.writable = true;
+  child.stdin.write = (chunk) => {
+    for (const line of String(chunk).split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      onCommand(JSON.parse(trimmed), child);
+    }
+    return true;
+  };
+  child.stdin.end = () => {};
+  child.stdin.destroy = () => {};
+  child.kill = (sig = "SIGTERM") => {
+    child.killed = true;
+    child.exitCode = 0;
+    queueMicrotask(() => child.emit("exit", null, sig));
+    return true;
+  };
+  return child;
+}
+
+test("Wave 1 (Hub PiRpcBackend): same-chunk agent_settled guard, handled slash command, willRetry/compaction/auto_retry passthrough, and abort failure/timeout cleanup", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-wave1-hub-rpc-"));
+  const fakeCli = path.join(tmpDir, "fake-cli.mjs");
+  fs.writeFileSync(fakeCli, "// fake\n", "utf8");
+
+  try {
+    // 1) 同分片 prompt response + agent_end + agent_settled 不把会话翻回假 running，且 disposition=handled 不置 running
+    let lastChild = null;
+    const events1 = [];
+    const backend1 = createDefaultPiRpcSessionBackend({
+      cliPath: fakeCli,
+      abortTimeoutMs: 60,
+      spawnImpl: () => {
+        lastChild = createFakeRpcChild((cmd, child) => {
+          if (cmd.type === "get_state") {
+            child.stdout.emit(
+              "data",
+              `${JSON.stringify({ id: cmd.id, type: "response", command: "get_state", success: true, data: {} })}\n`
+            );
+            return;
+          }
+          if (cmd.type === "prompt" && cmd.message === "fast-same-chunk") {
+            child.stdout.emit(
+              "data",
+              [
+                JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }),
+                JSON.stringify({ type: "agent_start" }),
+                JSON.stringify({ type: "agent_end", willRetry: false }),
+                JSON.stringify({ type: "agent_settled" })
+              ].join("\n") + "\n"
+            );
+            return;
+          }
+          if (cmd.type === "prompt" && cmd.message === "/status") {
+            child.stdout.emit(
+              "data",
+              `${JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "handled" } })}\n`
+            );
+            return;
+          }
+          if (cmd.type === "prompt" && cmd.message === "retry-and-compact") {
+            child.stdout.emit(
+              "data",
+              `${JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } })}\n`
+            );
+            return;
+          }
+          if (cmd.type === "abort") {
+            child.stdout.emit(
+              "data",
+              `${JSON.stringify({ id: cmd.id, type: "response", command: "abort", success: false, error: "abort rejected" })}\n`
+            );
+          }
+        });
+        return lastChild;
+      }
+    });
+    backend1.onEvent((ev) => events1.push(ev));
+    await backend1.start({ sessionId: "hub-s1", cwd: tmpDir, permissionMode: "default" });
+
+    await backend1.prompt({ message: "fast-same-chunk" });
+    assert.equal((await backend1.getState()).isRunning, false, "same-chunk settled prompt must not stay stuck running");
+    assert.equal(
+      events1.filter((e) => e.type === "status").at(-1)?.isRunning,
+      false,
+      "latest status after same-chunk settled prompt must be false"
+    );
+
+    // 斜杠命令 disposition=handled 即使带 streamingBehavior 也不应置 isRunning=true
+    events1.length = 0;
+    const handledRes = await backend1.prompt({ message: "/status", streamingBehavior: "steer" });
+    assert.equal(handledRes.disposition, "handled");
+    assert.equal((await backend1.getState()).isRunning, false);
+    assert.equal(events1.some((e) => e.type === "status" && e.isRunning === true), false);
+
+    // 2) willRetry: true + compaction_start/end + auto_retry_start/end 透传且不提前 settle
+    events1.length = 0;
+    await backend1.prompt({ message: "retry-and-compact" });
+    lastChild.stdout.emit(
+      "data",
+      [
+        JSON.stringify({ type: "auto_compaction_start", reason: "overflow" }),
+        JSON.stringify({ type: "auto_compaction_end", reason: "overflow", willRetry: true }),
+        JSON.stringify({ type: "agent_end", willRetry: true }),
+        JSON.stringify({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 1200, errorMessage: "HTTP 429" }),
+        JSON.stringify({ type: "auto_retry_end", success: true, attempt: 1 })
+      ].join("\n") + "\n"
+    );
+    assert.equal((await backend1.getState()).isRunning, true, "willRetry: true must keep session running");
+    assert.ok(events1.some((e) => e.type === "compaction_start" && e.reason === "overflow"));
+    assert.ok(events1.some((e) => e.type === "compaction_end" && e.reason === "overflow" && e.willRetry === true));
+    assert.ok(events1.some((e) => e.type === "agent_end" && e.willRetry === true));
+    assert.ok(events1.some((e) => e.type === "auto_retry_start" && e.attempt === 1 && e.maxAttempts === 3 && e.delayMs === 1200));
+    assert.ok(events1.some((e) => e.type === "auto_retry_end" && e.success === true && e.attempt === 1));
+
+    // 3) abort 返回 success: false 时复位 abortRequested 并下发 status(false)
+    await assert.rejects(() => backend1.abort(), /abort rejected/);
+    assert.equal((await backend1.getState()).isRunning, false);
+    assert.equal(events1.filter((e) => e.type === "status").at(-1)?.isRunning, false);
+    // 验证 abortRequested 已复位，后续仍可正常接收事件（不再被误判为中止态）
+    lastChild.stdout.emit("data", `${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n`);
+    await backend1.stop();
+
+    // 4) abort 超时强杀后必须触发 onExit 通知上层清理死会话
+    const exits = [];
+    const backend2 = createDefaultPiRpcSessionBackend({
+      cliPath: fakeCli,
+      abortTimeoutMs: 50,
+      spawnImpl: () =>
+        createFakeRpcChild((cmd, child) => {
+          if (cmd.type === "get_state") {
+            child.stdout.emit(
+              "data",
+              `${JSON.stringify({ id: cmd.id, type: "response", command: "get_state", success: true, data: {} })}\n`
+            );
+            return;
+          }
+          if (cmd.type === "prompt") {
+            child.stdout.emit(
+              "data",
+              `${JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } })}\n`
+            );
+          }
+          // 故意不回复 abort，模拟子进程卡死
+        })
+    });
+    backend2.onExit((info) => exits.push(info));
+    await backend2.start({ sessionId: "hub-s2", cwd: tmpDir, permissionMode: "default" });
+    await backend2.prompt({ message: "hang-on-abort" });
+    await backend2.abort();
+    assert.equal(backend2.isAlive(), false);
+    assert.ok(exits.length >= 1, "abort timeout must notify exit listeners so Hub can clean up dead session");
+    assert.equal(exits[0].signal, "SIGKILL");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Wave 1 #80 (Hub & permission-cli): P0-5 setMode atomicity/policy-reject, P1-3 turnHadTools, P2-2 oversized line discard & exit stdio drain", async () => {
+  // 1) P0-5 permission-cli.mjs: disableZen 拦截时写入 equaxis.mode_result(ok:false)，RPC 模式抛错反馈、TUI 模式保持 warning 不抛错
+  const commands = new Map();
+  let activeMode = "default";
+  const statuses = new Map();
+  const notices = [];
+  registerPermissionModeCommand(
+    { registerCommand: (name, def) => commands.set(name, def) },
+    {
+      getActiveMode: () => activeMode,
+      setActiveMode: (m) => { activeMode = m; },
+      getConfig: () => ({ permissionModeConstraints: { disableZen: true } }),
+      isSandboxed: () => false,
+      trace: () => {},
+      updateStatus: () => {}
+    }
+  );
+  const modeCmd = commands.get("mode");
+  await modeCmd.handler("zen", {
+    hasUI: true,
+    mode: "tui",
+    ui: {
+      setStatus: (k, v) => statuses.set(k, v),
+      notify: (m, l) => notices.push({ m, l })
+    }
+  });
+  assert.equal(activeMode, "default");
+  const tuiStatus = JSON.parse(statuses.get(EQUAXIS_MODE_RESULT_STATUS_KEY));
+  assert.equal(tuiStatus.ok, false);
+  assert.equal(tuiStatus.mode, "default");
+  assert.match(tuiStatus.reason, /disableZen=true/);
+
+  await assert.rejects(
+    () =>
+      modeCmd.handler("zen", {
+        hasUI: true,
+        mode: "rpc",
+        ui: {
+          setStatus: (k, v) => statuses.set(k, v),
+          notify: (m, l) => notices.push({ m, l })
+        }
+      }),
+    /disableZen=true/
+  );
+  assert.equal(activeMode, "default");
+
+  // 2) P0-5 + P2-2: Hub pi-rpc-backend setMode 原子更新、策略拒绝不篡改、超限单行 discard-until-newline、exit 排空末尾 stdout/stderr
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-wave1-p05-p22-"));
+  const fakeCli = path.join(tmpDir, "fake-cli.mjs");
+  fs.writeFileSync(fakeCli, "// fake\n", "utf8");
+  try {
+    let activeChild = null;
+    const events = [];
+    const exits = [];
+    const receivedPrompts = [];
+    const backend = createDefaultPiRpcSessionBackend({
+      cliPath: fakeCli,
+      maxStdoutLineBytes: 256,
+      exitDrainTimeoutMs: 40,
+      spawnImpl: () => {
+        activeChild = createFakeRpcChild((cmd, child) => {
+          if (cmd.type === "get_state") {
+            child.stdout.emit("data", `${JSON.stringify({ id: cmd.id, type: "response", command: "get_state", success: true, data: {} })}\n`);
+            return;
+          }
+          if (cmd.type === "get_commands") {
+            child.stdout.emit("data", `${JSON.stringify({ id: cmd.id, type: "response", command: "get_commands", success: true, data: { commands: [{ name: "mode" }] } })}\n`);
+            return;
+          }
+          if (cmd.type === "prompt") {
+            receivedPrompts.push(cmd.message);
+            if (cmd.message === "/mode zen") {
+              // 模拟策略拒绝：先发 equaxis.mode_result(ok:false)，再返回 handled
+              child.stdout.emit("data", `${JSON.stringify({
+                type: "extension_ui_request",
+                id: "ui-mode-reject",
+                method: "setStatus",
+                statusKey: EQUAXIS_MODE_RESULT_STATUS_KEY,
+                statusText: JSON.stringify({ ok: false, requestedMode: "zen", mode: "default", reason: "disableZen=true" })
+              })}\n`);
+              child.stdout.emit("data", `${JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "handled" } })}\n`);
+              return;
+            }
+            if (cmd.message === "/mode plan") {
+              child.stdout.emit("data", `${JSON.stringify({
+                type: "extension_ui_request",
+                id: "ui-mode-ok",
+                method: "setStatus",
+                statusKey: EQUAXIS_MODE_RESULT_STATUS_KEY,
+                statusText: JSON.stringify({ ok: true, requestedMode: "plan", mode: "plan" })
+              })}\n`);
+              child.stdout.emit("data", `${JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "handled" } })}\n`);
+              return;
+            }
+            if (cmd.message === "start-long") {
+              child.stdout.emit("data", `${JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } })}\n`);
+              child.stdout.emit("data", `${JSON.stringify({ type: "agent_start" })}\n`);
+              child.stdout.emit("data", `${JSON.stringify({ type: "tool_execution_start", toolCallId: "tc-big", toolName: "bash", args: { command: "cat huge" } })}\n`);
+              return;
+            }
+            if (cmd.message === "trigger-oversized") {
+              // 故意不返回正常响应，改为分片输出一条超过 256 字节的行 + 紧随其后的合法行
+              child.stdout.emit("data", `{"type":"response","id":"${cmd.id}","blob":"${"A".repeat(200)}`);
+              child.stdout.emit("data", `${"B".repeat(200)}"}\n${JSON.stringify({ type: "thinking_level_changed", level: "high" })}\n`);
+              return;
+            }
+            child.stdout.emit("data", `${JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } })}\n`);
+          }
+        });
+        return activeChild;
+      }
+    });
+    backend.onEvent((ev) => events.push(ev));
+    backend.onExit((info) => exits.push(info));
+    await backend.start({ sessionId: "hub-p05", cwd: tmpDir, permissionMode: "default" });
+
+    // 空闲期策略拒绝 /mode zen：必须返回 false 且不篡改本地 permissionMode
+    assert.equal(await backend.setMode("zen"), false);
+    assert.equal((await backend.getState()).permissionMode, "default");
+    // 下一次发普通 prompt 不得因上次失败污染而偷偷重试 /mode zen
+    receivedPrompts.length = 0;
+    await backend.prompt({ message: "start-long" });
+    assert.equal(receivedPrompts.includes("/mode zen"), false);
+
+    // 运行中调 setMode("plan")：返回 false 且绝不篡改运行中本地 permissionMode
+    assert.equal(await backend.setMode("plan"), false);
+    assert.equal((await backend.getState()).permissionMode, "default");
+
+    // 超限单行分片丢弃至 \n：fail-fast 拒绝在途 RPC、清理 activeTools、且正确解析换行后的下一条合法事件
+    await assert.rejects(() => backend.prompt({ message: "trigger-oversized", streamingBehavior: "followUp" }), /Dropped oversized/);
+    assert.ok(events.some((e) => e.type === "tool_end" && e.toolId === "tc-big" && e.status === "error"));
+    assert.ok(events.some((e) => e.type === "thinking_level_changed" && e.level === "high"));
+
+    // 结束后切 /mode plan 应成功并更新 permissionMode
+    activeChild.stdout.emit("data", `${JSON.stringify({ type: "agent_end" })}\n${JSON.stringify({ type: "agent_settled" })}\n`);
+    assert.equal(await backend.setMode("plan"), true);
+    assert.equal((await backend.getState()).permissionMode, "plan");
+
+    // exit 事件触发后先立即置 isAlive()=false，同时排空晚到 stderr/stdout 后再发 error + onExit
+    await backend.prompt({ message: "start-long" });
+    events.length = 0;
+    activeChild.emit("exit", 1, null);
+    assert.equal(backend.isAlive(), false, "isAlive() must flip false synchronously on exit");
+    activeChild.stdout.emit("data", `${JSON.stringify({ type: "thinking_level_changed", level: "low" })}\n`);
+    activeChild.stderr.emit("data", "FATAL OOM CRASH TRACE\n");
+    activeChild.stdout.emit("end");
+    activeChild.stderr.emit("end");
+    assert.equal(exits.length, 1);
+    assert.ok(events.some((e) => e.type === "thinking_level_changed" && e.level === "low"), "trailing stdout before stream end must be drained");
+    assert.ok(events.some((e) => e.type === "error" && /FATAL OOM CRASH TRACE/.test(e.message)), "trailing stderr before stream end must be captured");
+    await backend.stop();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -70,6 +70,7 @@ interface SubagentResultSnap {
   id: string;
   label: string;
   status: string;
+  sessionKey?: string;
   error?: string | null;
   result?: unknown;
   evidence?: unknown;
@@ -100,8 +101,26 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   // Used for stateStore, evidence, wisdom, and goal integration — never for
   // locating the bundled Pi CLI (that's packageRoot).
   let workspaceRoot = services.paths.workspace;
-  const resultDelivery = createDeferredResultDelivery();
+  let sessionCounter = 0;
+  let activeSessionKey = "default";
+  const deliveriesBySession = new Map<string, ReturnType<typeof createDeferredResultDelivery>>();
+  const taskSessionScope = new Map<string, string>();
   let sessionCtx: ExtensionContext | null = null;
+
+  function resolveSessionKey(ctx: ExtensionContext | null | undefined): string {
+    const sid = ctx?.sessionManager?.getSessionId?.();
+    if (typeof sid === "string" && sid.trim()) return sid.trim();
+    return activeSessionKey;
+  }
+
+  function getDeliveryForSession(sessionKey: string) {
+    let delivery = deliveriesBySession.get(sessionKey);
+    if (!delivery) {
+      delivery = createDeferredResultDelivery();
+      deliveriesBySession.set(sessionKey, delivery);
+    }
+    return delivery;
+  }
 
   function buildStateStore(root: string, cfg: SubagentEngineConfig | undefined) {
     if (cfg?.persistence?.enabled === false) return null;
@@ -232,13 +251,17 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     categoryRoutes: config?.categoryRoutes,
     stateStore,
     verifyEvidence: config?.evidence?.enabled === false ? null : verifyClaimedEvidence,
-    onTaskComplete: (task: { id: string; label: string; status: string; taskId?: string | null; result?: unknown; error?: string | null; evidence?: unknown; review?: unknown }) => {
+    onTaskComplete: (task: { id: string; label: string; status: string; sessionId?: string | null; taskId?: string | null; result?: unknown; error?: string | null; evidence?: unknown; review?: unknown }) => {
+      const originSessionKey = (typeof task.sessionId === "string" && task.sessionId.trim())
+        || taskSessionScope.get(task.id)
+        || activeSessionKey;
       // Publish settled event for goal-state and task-graph integration.
       try {
         pi.events.emit("subagent:settled", {
           id: task.id,
           label: task.label,
           status: task.status,
+          sessionId: originSessionKey,
           ...(task.taskId ? { taskId: task.taskId } : {}),
           error: task.error ?? null,
           evidence: task.evidence ?? null
@@ -246,19 +269,22 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       } catch {
         // catch-ok: 事件广播失败不得阻断子代理结果收尾
       }
-      // Buffer result for automatic delivery to the main agent (Step 2).
+      // Buffer result scoped to the originating session; never inject into a different active session.
       try {
-        const snap = {
+        const snap: SubagentResultSnap = {
           id: task.id,
           label: task.label,
           status: task.status,
+          sessionKey: originSessionKey,
           error: task.error ?? null,
           result: task.result ?? null,
           evidence: task.evidence ?? null,
           review: task.review ?? null,
         };
-        resultDelivery.defer(snap);
-        if (sessionCtx?.isIdle?.()) flushResults();
+        getDeliveryForSession(originSessionKey).defer(snap);
+        if (originSessionKey === activeSessionKey && sessionCtx?.isIdle?.()) {
+          flushResults(originSessionKey);
+        }
       } catch {
         // catch-ok: 结果投递缓冲异常不得破坏子代理终态结算
       }
@@ -272,7 +298,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   }
 
   /** Deliver a single result to the parent agent as a follow-up message. */
-  function deliverResult(snap: SubagentResultSnap): void {
+  function deliverResult(snap: SubagentResultSnap): boolean {
     try {
       pi.sendMessage(
         {
@@ -283,15 +309,39 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         },
         { deliverAs: "followUp", triggerTurn: true },
       );
-    } catch {
-      // Session may be shutting down — swallow.
+      return true;
+    } catch (err) {
+      trace(sessionCtx ?? ({} as ExtensionContext), "subagent_result_delivery_failed", {
+        id: snap.id,
+        label: snap.label,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return false;
     }
   }
 
-  /** Flush all buffered results to the parent agent. */
-  function flushResults(): void {
-    for (const snap of resultDelivery.drain() as SubagentResultSnap[]) {
-      deliverResult(snap);
+  /** Flush all buffered results scoped to the active session without dropping undelivered items on send error. */
+  function flushResults(targetSessionKey = activeSessionKey): void {
+    if (!sessionCtx || targetSessionKey !== activeSessionKey) return;
+    const delivery = deliveriesBySession.get(targetSessionKey);
+    if (!delivery) return;
+    const items = delivery.drain() as SubagentResultSnap[];
+    for (let i = 0; i < items.length; i += 1) {
+      const snap = items[i];
+      const snapScope = snap.sessionKey ?? targetSessionKey;
+      if (snapScope !== activeSessionKey) {
+        getDeliveryForSession(snapScope).defer(snap);
+        continue;
+      }
+      if (!deliverResult(snap)) {
+        for (let j = i; j < items.length; j += 1) {
+          const remaining = items[j];
+          const remScope = remaining.sessionKey ?? targetSessionKey;
+          getDeliveryForSession(remScope).defer(remaining);
+        }
+        break;
+      }
+      taskSessionScope.delete(snap.id);
     }
   }
 
@@ -301,6 +351,11 @@ export default function subagentEngine(pi: ExtensionAPI): void {
     const previousWorkspace = workspaceRoot;
     services.configure(ctx.cwd);
     sessionCtx = ctx;
+    const rawSid = ctx?.sessionManager?.getSessionId?.();
+    activeSessionKey =
+      typeof rawSid === "string" && rawSid.trim()
+        ? rawSid.trim()
+        : `session-${++sessionCounter}`;
     config = services.config.subagents as SubagentEngineConfig | undefined;
     workspaceRoot = services.paths.workspace;
     const workspaceChanged = path.resolve(previousWorkspace) !== path.resolve(workspaceRoot);
@@ -319,7 +374,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", () => {
-    flushResults();
+    flushResults(activeSessionKey);
   });
 
   pi.on("session_shutdown", async () => {
@@ -343,12 +398,14 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         ]);
       }
     } catch {
-      // best effort
+      // catch-ok: 会话关闭清理在途子代理尽力而为
     } finally {
       if (timer) clearTimeout(timer);
     }
     sessionCtx = null;
-    resultDelivery.clear();
+    for (const delivery of deliveriesBySession.values()) delivery.clear();
+    deliveriesBySession.clear();
+    taskSessionScope.clear();
   });
 
   // --- Tools ---
@@ -390,8 +447,10 @@ export default function subagentEngine(pi: ExtensionAPI): void {
       }))
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const originSessionKey = resolveSessionKey(ctx ?? sessionCtx);
       const routedNodes = params.nodes.map(applyRoleRouting);
-      const spawned = runtime.schedule(routedNodes, { wisdomRoot: workspaceRoot }).map((status) => status!);
+      const spawned = runtime.schedule(routedNodes, { wisdomRoot: workspaceRoot, sessionId: originSessionKey }).map((status) => status!);
+      for (const s of spawned) taskSessionScope.set(s.id, originSessionKey);
       trace(ctx ?? sessionCtx ?? ({} as ExtensionContext), "subagent_schedule", { count: spawned.length });
       return {
         content: [{ type: "text", text: JSON.stringify(spawned, null, 2) }],
@@ -430,11 +489,13 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         role?: string;
         allowedTools?: string[];
       });
+      const originSessionKey = resolveSessionKey(ctx ?? sessionCtx);
       const spawned = runtime.spawn({
         id: params.id,
         label: params.label,
         prompt: routed.prompt,
         dependencies: params.dependsOn,
+        sessionId: originSessionKey,
         role: params.role,
         model: params.model,
         category: params.category,
@@ -447,6 +508,7 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         reviewPrompt: params.reviewPrompt,
         schema: params.schema
       })!;
+      taskSessionScope.set(spawned.id, originSessionKey);
       trace(ctx ?? sessionCtx ?? ({} as ExtensionContext), "subagent_spawn", { id: spawned.id, label: spawned.label, role: params.role, model: params.model, workspace: params.workspace });
       return {
         content: [{ type: "text", text: JSON.stringify(spawned, null, 2) }],
@@ -486,7 +548,15 @@ export default function subagentEngine(pi: ExtensionAPI): void {
         .filter((s) => ["completed", "failed", "cancelled"].includes(String(s.status ?? "")))
         .map((s) => String(s.id));
       if (settledIds.length > 0) {
-        resultDelivery.consume(settledIds);
+        const buckets = new Set<string>([activeSessionKey]);
+        for (const id of settledIds) {
+          const scope = taskSessionScope.get(id);
+          if (scope) buckets.add(scope);
+          taskSessionScope.delete(id);
+        }
+        for (const bucketKey of buckets) {
+          deliveriesBySession.get(bucketKey)?.consume(settledIds);
+        }
       }
       return {
         content: [{ type: "text", text: JSON.stringify(statuses, null, 2) }],

@@ -78,20 +78,34 @@ export async function scheduleGuard(task,{costUsd=0,tokens=0,now=new Date(),home
   let reason, detail="";
   const remaining=task.maxTotalBudgetUsd==null?Infinity:task.maxTotalBudgetUsd-(task.totalCostUsd??0)-costUsd;
   if (task.goalId) {
-    const cfg=loadEquaxisConfig(task.cwd);
-    const file=goalStatePath(task.cwd,cfg.goalState?.rootDir);
-    const state=loadGoalState(file);
-    const goal=state?.goals?.[task.goalId];
-    if (!goal?.quota) {reason="gate_open";detail="Goal unavailable";}
-    else {
-      const at={now:()=>now.toISOString()};
-      if (tokens>0) { spendGoalTokens(goal,tokens,at); saveGoalState(file,state); }
-      const check=shouldRunGoal(goal,at);
-      if (goal.completedAt) reason="goal_completed";
-      else if (!check.eligible) {
-        reason=check.reason;
-        detail=[check.gate,openGates(goal)[0]?.question].filter(Boolean).join(" ");
+    const cfg = loadEquaxisConfig(task.cwd);
+    const file = goalStatePath(task.cwd, cfg.goalState?.rootDir);
+    const leaseFile = `${file}.lock`;
+    const checkGoal = () => {
+      const state = loadGoalState(file);
+      const goal = state?.goals?.[task.goalId];
+      if (!goal?.quota) {
+        reason = "gate_open";
+        detail = "Goal unavailable";
+        return;
       }
+      const at = { now: () => now.toISOString() };
+      if (tokens > 0) {
+        spendGoalTokens(goal, tokens, at);
+        saveGoalState(file, state);
+      }
+      const check = shouldRunGoal(goal, at);
+      if (goal.completedAt) reason = "goal_completed";
+      else if (!check.eligible) {
+        reason = check.reason;
+        detail = [check.gate, openGates(goal)[0]?.question].filter(Boolean).join(" ");
+      }
+    };
+    if (fs.existsSync(file) || fs.existsSync(leaseFile) || fs.existsSync(path.dirname(file))) {
+      await withFileLease(leaseFile, checkGoal, 3000, { staleTtlMs: 30_000 });
+    } else {
+      reason = "gate_open";
+      detail = "Goal unavailable";
     }
   }
   if (remaining<=0 && reason!=="goal_completed") reason="budget_exhausted";

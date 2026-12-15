@@ -42,6 +42,10 @@ function optionalProjectSubdir(value) {
   return parts.join("/");
 }
 
+export function hasVerificationGate(a) {
+  return Boolean(a && typeof a.verify === "string" && a.verify.trim());
+}
+
 function definition(input) {
   if (!Array.isArray(input.files ?? []) || input.files?.length > 24) throw new Error("Expected up to 24 files.");
   if (!Array.isArray(input.ruledOut ?? []) || input.ruledOut?.length > MAX_RULED_OUT) {
@@ -51,10 +55,15 @@ function definition(input) {
     throw new Error("Omit secrets from task notes.");
   }
   const cwd = optionalProjectSubdir(input.cwd);
+  const files = [...new Set((input.files ?? []).map(projectFile))].sort();
+  const verify = exact(input.verify ?? "", 512);
+  if (verify && files.length === 0) {
+    throw new Error('Task verification command ("verify") also requires project-relative "files"; provide "files" or omit "verify".');
+  }
   return {
     criteria: single(input.criteria, 320),
-    files: [...new Set((input.files ?? []).map(projectFile))].sort(),
-    verify: exact(input.verify ?? "", 512),
+    files,
+    verify,
     ...(cwd ? { cwd } : {}),
     ruledOut: [...new Set((input.ruledOut ?? []).map((s) => single(s, 160)).filter(Boolean))].slice(-MAX_RULED_OUT),
     blocker: single(input.blocker, 240)
@@ -63,20 +72,33 @@ function definition(input) {
 
 const scope = (a, title) => hash([title, a.criteria, a.verify, a.cwd ?? "", a.files]);
 
+function parseLeadingCdCommand(command) {
+  if (typeof command !== "string") return null;
+  const scoped = testScope(command);
+  const match = /^cd\s+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;&|]+))\s*&&\s*(.+)$/i.exec(scoped);
+  if (!match) return null;
+  const rawDir = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+  const rest = (match[4] ?? "").trim();
+  if (!rawDir || !rest) return null;
+  return { rawDir, rest };
+}
+
 // 允许无害目录前缀（cd . &&）或匹配声明的 monorepo 子目录 cwd；拒绝未声明的跨目录 cd 或复合 && 串联
-function localCommand(command, declaredCwd = "") {
+function localCommand(command, declaredCwd = "", baseRelCwd = "") {
   if (typeof command !== "string") return false;
   const scoped = testScope(command);
-  const direct = scoped.replace(/^cd +\. +&& */, "");
-  if (declaredCwd) {
-    const cdMatch = /^cd\s+([^\s;&|]+)\s*&&\s*(.+)$/i.exec(scoped);
-    if (cdMatch) {
-      const cdDir = cdMatch[1].replace(/^["']|["']$/g, "").replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
-      if (cdDir !== declaredCwd) return false;
-      return !cdMatch[2].includes("&&");
-    }
+  const cdParsed = parseLeadingCdCommand(scoped);
+  if (cdParsed) {
+    if (cdParsed.rest.includes("&&") || /^cd\s/i.test(cdParsed.rest)) return false;
+    const rawPosix = cdParsed.rawDir.replaceAll("\\", "/");
+    if (path.posix.isAbsolute(rawPosix) || /^[A-Za-z]:/.test(rawPosix)) return false;
+    const joined = baseRelCwd ? path.posix.join(baseRelCwd, rawPosix) : rawPosix;
+    const normalized = path.posix.normalize(joined).replace(/\/+$/, "");
+    if (normalized === ".." || normalized.startsWith("../")) return false;
+    const effectiveDir = normalized === "." ? "" : normalized;
+    return effectiveDir === (declaredCwd ?? "");
   }
-  return !/^cd\s/i.test(direct) && !direct.includes("&&");
+  return !/^cd\s/i.test(scoped) && !scoped.includes("&&");
 }
 
 function mergeRuledOut(previousList, incomingList) {
@@ -99,12 +121,65 @@ export function patchAcceptance(previous, input, oldTitle) {
   );
   const next = definition(merged);
   const same = previous && scope(previous, oldTitle) === scope(next, single(input.title ?? oldTitle, 256));
-  const result = same
-    ? previous.result
-    : {
-        status: !previous || previous.result.status === "untested" ? "untested" : "stale"
-      };
+  const result = !hasVerificationGate(next)
+    ? { status: "untested" }
+    : same
+      ? previous.result
+      : {
+          status: !previous || previous.result.status === "untested" ? "untested" : "stale"
+        };
   return { ...next, result };
+}
+
+function salvageAcceptanceDefinition(raw) {
+  try {
+    return definition(raw ?? {});
+  } catch {
+    // catch-ok: 定义字段部分损坏时逐项抢救，避免清空 verify/files/criteria 导致验收门禁被绕过
+  }
+  const safeFiles = [];
+  if (Array.isArray(raw?.files)) {
+    for (const entry of raw.files) {
+      try {
+        const f = projectFile(entry);
+        if (!safeFiles.includes(f)) safeFiles.push(f);
+        if (safeFiles.length >= 24) break;
+      } catch {
+        // catch-ok: 跳过单条非法路径，保留其余合法关联文件
+      }
+    }
+  }
+  safeFiles.sort();
+  let safeVerify = "";
+  if (typeof raw?.verify === "string" && raw.verify.trim()) {
+    try {
+      safeVerify = exact(raw.verify, 512);
+    } catch {
+      // catch-ok: 退化为单行脱敏文本，仍保留 verify 门禁不丢失
+      safeVerify = single(raw.verify, 512);
+    }
+  }
+  let safeCwd = "";
+  if (typeof raw?.cwd === "string" && raw.cwd.trim()) {
+    try {
+      safeCwd = optionalProjectSubdir(raw.cwd);
+    } catch {
+      // catch-ok: 丢弃非法 cwd，保留其余门禁字段
+    }
+  }
+  const safeCriteria = typeof raw?.criteria === "string" ? single(raw.criteria, 320) : "";
+  const safeBlocker = typeof raw?.blocker === "string" ? single(raw.blocker, 240) : "";
+  const safeRuledOut = Array.isArray(raw?.ruledOut)
+    ? [...new Set(raw.ruledOut.map((s) => single(s, 160)).filter(Boolean))].slice(-MAX_RULED_OUT)
+    : [];
+  return {
+    criteria: safeCriteria,
+    files: safeFiles,
+    verify: safeVerify,
+    ...(safeCwd ? { cwd: safeCwd } : {}),
+    ruledOut: safeRuledOut,
+    blocker: safeBlocker
+  };
 }
 
 // Snapshots can come from an older session, a fork or a partially written
@@ -145,7 +220,7 @@ export function readAcceptanceItems(items) {
       }
       return { ...item, acceptance: { ...definition(a), result } };
     } catch {
-      return { ...item, acceptance: { ...definition({}), result: { status: "inconclusive" } } };
+      return { ...item, acceptance: { ...salvageAcceptanceDefinition(a), result: { status: "inconclusive" } } };
     }
   });
 }
@@ -192,7 +267,7 @@ export function refreshAcceptance(graph, root) {
         dirty = true;
       }
     }
-    if ((next.result?.status !== "passed" || next.blocker) && item.status === "completed") {
+    if (((hasVerificationGate(next) && next.result?.status !== "passed") || next.blocker) && item.status === "completed") {
       reopened.add(item.id);
       dirty = true;
       return { ...item, acceptance: next, status: "pending" };
@@ -256,14 +331,32 @@ function readSpilledOutputSafe(root, spilledPath) {
 export function beginTaskTest(graph, root, event) {
   const { cmd, relCwd, valid } = terminalInfo(event, root);
   if (!valid || !cmd || !event.toolCallId) return;
+  const cdParsed = parseLeadingCdCommand(cmd);
+  let effectiveRelCwd = relCwd;
+  let innerCmd = cmd;
+  if (cdParsed) {
+    const resolvedRoot = path.resolve(root);
+    const baseAbs = path.resolve(resolvedRoot, relCwd || ".");
+    const targetAbs = path.resolve(baseAbs, cdParsed.rawDir);
+    const rel = path.relative(resolvedRoot, targetAbs).replaceAll("\\", "/");
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return;
+    effectiveRelCwd = rel === "." ? "" : rel;
+    innerCmd = cdParsed.rest;
+  }
   const cmdScope = testScope(cmd);
+  const innerScope = testScope(innerCmd);
   const tracked = new Map();
   for (const item of graph.items) {
     const a = item.acceptance;
     if (item.status === "cancelled" || !a?.verify || !a.files?.length || a.files.length > 24) continue;
     const expectedCwd = a.cwd ?? "";
-    if (expectedCwd !== relCwd) continue;
-    if (a.verify !== cmd && testScope(a.verify) !== cmdScope) continue;
+    if (expectedCwd !== effectiveRelCwd) continue;
+    const verifyScope = testScope(a.verify);
+    const matched =
+      a.verify === cmd ||
+      verifyScope === cmdScope ||
+      (cdParsed && (a.verify === innerCmd || verifyScope === innerScope));
+    if (!matched) continue;
     tracked.set(item.id, {
       scope: scope(a, item.title),
       declaredCwd: expectedCwd,
@@ -333,7 +426,7 @@ export function finishTaskTest(graph, root, event, ticket) {
     const t = ticket.tracked.get(item.id);
     const a = item.acceptance;
     if (!t || !a || item.status === "cancelled" || t.scope !== scope(a, item.title)) return item;
-    const isCommandLocal = localCommand(ticket.cmd, t.declaredCwd ?? "");
+    const isCommandLocal = localCommand(ticket.cmd, t.declaredCwd ?? "", ticket.relCwd ?? "");
     const status =
       !parsedTest ||
       parsedTest.incomplete ||
@@ -363,12 +456,15 @@ export function finishTaskTest(graph, root, event, ticket) {
 
 export function acceptanceLines(a) {
   if (!a) return [];
+  const gated = hasVerificationGate(a);
   const status = a.result?.status;
   return [
-    [statusNames[status] ?? "待验证", a.criteria].filter(Boolean).join(" · "),
-    a.result?.changed?.length ? "需复查 " + a.result.changed.join(", ") : "",
-    status === "failed" && a.result?.failedTests?.length ? "失败用例 " + a.result.failedTests.slice(0, 5).join(", ") : "",
-    status !== "passed" && a.result?.failureDigest ? "失败摘要 " + a.result.failureDigest : "",
+    gated
+      ? [statusNames[status] ?? "待验证", a.criteria].filter(Boolean).join(" · ")
+      : (a.criteria || ""),
+    gated && a.result?.changed?.length ? "需复查 " + a.result.changed.join(", ") : "",
+    gated && status === "failed" && a.result?.failedTests?.length ? "失败用例 " + a.result.failedTests.slice(0, 5).join(", ") : "",
+    gated && status !== "passed" && a.result?.failureDigest ? "失败摘要 " + a.result.failureDigest : "",
     a.blocker ? "阻塞 " + a.blocker : "",
     a.verify ? "验证命令 " + (a.cwd ? `[cwd=${a.cwd}] ` : "") + a.verify : "",
     a.files?.length ? "关联文件 " + a.files.join(", ") : "",

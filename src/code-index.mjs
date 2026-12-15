@@ -9,11 +9,23 @@
  * incremental single-file index updates, and cached O(1) lookup tables.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { listCheckpoints } from "#sandbox/workspace-guard";
 import { listProjectRuntimeCandidateDirs, resolveProjectRuntimeDir } from "#protocol/equaxis-paths";
+
+const WINDOWS_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES", "EEXIST"]);
+const SYNC_WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function pauseSyncMs(ms) {
+  try {
+    Atomics.wait(SYNC_WAIT_BUF, 0, 0, ms);
+  } catch {
+    // catch-ok: 环境不支持 Atomics.wait 时退化为无停顿重试
+  }
+}
 
 export const CODE_INDEX_SCHEMA_VERSION = 1;
 
@@ -419,13 +431,18 @@ function extractTsJsFile(projectRoot, filePath, fileRel, text, resolvers) {
   };
   walkModuleLevel(sourceFile, false);
 
+  const importedBindingsRecord = importedBindings.size > 0
+    ? Object.fromEntries(importedBindings.entries())
+    : null;
+
   return {
     fileRecord: {
       path: fileRel,
       imports,
       importsExternal: [...new Set(externalImports)].sort(),
       exports: [],
-      ...(reexports.length > 0 ? { reexports } : {})
+      ...(reexports.length > 0 ? { reexports } : {}),
+      ...(importedBindingsRecord ? { importedBindings: importedBindingsRecord } : {})
     },
     symbols,
     rawCalls,
@@ -799,6 +816,15 @@ export function updateFilesInIndex(index, cwd, changedFiles = [], { now = () => 
   const calls = index.calls.filter((c) => !changedRels.has(c.fromFile));
   const fileMetaMap = new Map();
 
+  // 保留未改动文件已持久化的 importedBindings，防止 resolveCallsInPlace 丢失别名导入调用边
+  for (const unchanged of files) {
+    if (unchanged.importedBindings && typeof unchanged.importedBindings === "object") {
+      fileMetaMap.set(unchanged.path, {
+        importedBindings: new Map(Object.entries(unchanged.importedBindings))
+      });
+    }
+  }
+
   for (const [rel, abs] of absByRel.entries()) {
     if (!isFile(abs)) continue;
     const parsed = parseSingleFile(projectRoot, abs, resolvers);
@@ -1052,8 +1078,11 @@ export function impactClosure(index, seed, { maxDepth = 12 } = {}) {
 export function deadCodeReport(index, { entryRoots = [] } = {}) {
   const lookup = getLookup(index);
   const fileSet = new Set(index.files.map((file) => file.path));
-  const roots = entryRoots.length
-    ? entryRoots.filter((file) => fileSet.has(file))
+  const normalizedEntryRoots = entryRoots
+    .map((file) => String(file ?? "").trim().replaceAll("\\", "/").replace(/^\.\//, ""))
+    .filter(Boolean);
+  const roots = normalizedEntryRoots.length
+    ? [...new Set(normalizedEntryRoots.filter((file) => fileSet.has(file)))]
     : index.files.filter((file) => (lookup.importersByFile.get(file.path)?.length ?? 0) === 0).map((file) => file.path);
 
   const reachable = new Set();
@@ -1081,10 +1110,30 @@ export function deadCodeReport(index, { entryRoots = [] } = {}) {
 
 export function saveCodeIndex(index, filePath) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(index), "utf8");
-  fs.renameSync(tmp, filePath);
-  return filePath;
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(index), "utf8");
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      try {
+        fs.renameSync(tmp, filePath);
+        renamed = true;
+        return filePath;
+      } catch (err) {
+        if (!WINDOWS_RETRY_CODES.has(err?.code) || attempt === 5) throw err;
+        pauseSyncMs(attempt * 8);
+      }
+    }
+    return filePath;
+  } finally {
+    if (!renamed) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // catch-ok: 尽力清理残留临时文件，保留原始写入异常
+      }
+    }
+  }
 }
 
 export function loadCodeIndex(filePath) {

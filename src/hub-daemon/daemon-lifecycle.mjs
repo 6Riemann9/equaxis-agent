@@ -260,13 +260,25 @@ export function createDaemonLifecycleOps({
       );
     } catch (error) {
       if (child?.pid && isPidAlive(child.pid) && !childExited) {
-        await killProcessTree(child.pid, { platform, timeoutMs: 2000 }).catch(() => false);
+        await killProcessTree(child.pid, { platform, signal: "SIGKILL", timeoutMs: 2000 }).catch(() => false);
+        const killWaitDeadline = Date.now() + 500;
+        while (Date.now() < killWaitDeadline && isPidAlive(child.pid)) {
+          await pauseAsyncMs(20);
+        }
       }
       storage.releaseLock(launchToken);
       if (child?.pid && !isPidAlive(child.pid)) {
         const leftoverLock = storage.inspectLock();
         if (leftoverLock.holder?.pid === child.pid && leftoverLock.holder?.lockToken) {
           storage.releaseLock(leftoverLock.holder.lockToken);
+        }
+        const pidOnDisk = readPidFile(files.pidFile);
+        if (pidOnDisk === child.pid) {
+          removeFileBestEffort(files.pidFile);
+        }
+        const stateOnDisk = storage.readStateSafe();
+        if (stateOnDisk?.pid === child.pid) {
+          removeFileBestEffort(files.stateFile);
         }
       }
       throw error;

@@ -56,7 +56,8 @@ export const AMBIGUOUS_RETRY_CODES = new Set([
 // report, never replay (no-replay boundary).
 export const POST_DISPATCH_CODES = new Set([
   "SCHEMA",
-  "SUBAGENT_EXIT"
+  "SUBAGENT_EXIT",
+  "SUBAGENT_MODEL_ERROR"
 ]);
 
 export function classifyRetryFailure(error, { attempt = 0 } = {}) {
@@ -193,6 +194,7 @@ export class SubagentRuntime {
     this.trace = options.trace ?? (() => {});
     this.wisdomPreamble = typeof options.wisdomPreamble === "function" ? options.wisdomPreamble : null;
     this.defaultTimeoutMs = options.defaultTimeoutMs === undefined ? DEFAULT_SUBAGENT_TIMEOUT_MS : options.defaultTimeoutMs;
+    this.defaultReviewTimeoutMs = options.defaultReviewTimeoutMs ?? null;
     this.defaultMaxRetries = options.defaultMaxRetries ?? 1;
     this.stateStore = options.stateStore ?? null;
     this.tasks = new Map();
@@ -213,14 +215,48 @@ export class SubagentRuntime {
     // abort listeners hanging off them) without bound.
     this.terminalRetention = Math.max(1, Number(options.terminalRetention ?? 200));
     this.activeByModel = new Map();
+    this._storeEpoch = 0;
     this.#restoreSnapshots();
+  }
+
+  #notifyComplete(task) {
+    if (!task || task._completeNotified) return;
+    task._completeNotified = true;
+    if (this.onTaskComplete) {
+      try {
+        this.onTaskComplete(task);
+      } catch {
+        // catch-ok: 完成回调/通知属于尽力而为扩展点，绝不阻断任务收尾与队列排空
+      }
+    }
   }
 
   /** 运行期按新工作区重配置状态库、执行器与并发预算。 */
   reconfigure(options = {}) {
     if ("stateStore" in options) {
-      this.stateStore = options.stateStore ?? null;
-      if (this.tasks.size === 0 && this.stateStore) {
+      const nextStore = options.stateStore ?? null;
+      const storeChanged = nextStore !== this.stateStore;
+      if (storeChanged) {
+        this._storeEpoch += 1;
+        // 切工作区时清理旧工作区任务映射与队列，并中止旧在途任务防止污染新状态库
+        for (const prevTask of this.tasks.values()) {
+          if (!["completed", "failed", "cancelled"].includes(prevTask.status)) {
+            if (prevTask.status === "running") {
+              prevTask.controller.abort("workspace switched");
+            } else {
+              prevTask.status = "cancelled";
+              prevTask.completedAt = now();
+              prevTask.error = "workspace switched";
+              prevTask.resolve?.();
+            }
+          }
+        }
+        this.queue = [];
+        this.tasks.clear();
+        this.inboxes.clear();
+      }
+      this.stateStore = nextStore;
+      if ((storeChanged || this.tasks.size === 0) && this.stateStore) {
         this.#restoreSnapshots();
       }
     }
@@ -232,6 +268,7 @@ export class SubagentRuntime {
     }
     if ("defaultTimeoutMs" in options) {
       this.defaultTimeoutMs = options.defaultTimeoutMs === undefined ? DEFAULT_SUBAGENT_TIMEOUT_MS : options.defaultTimeoutMs;
+    this.defaultReviewTimeoutMs = options.defaultReviewTimeoutMs ?? null;
     }
     if (options.defaultMaxRetries !== undefined) {
       this.defaultMaxRetries = options.defaultMaxRetries;
@@ -293,6 +330,9 @@ export class SubagentRuntime {
   }
 
   #record(event, task) {
+    if (task._storeEpoch !== undefined && task._storeEpoch !== this._storeEpoch) {
+      return;
+    }
     try {
       if (event === "failed" || event === "cancelled") {
         if (!task.failurePhase || !task.failureKind) {
@@ -371,8 +411,14 @@ export class SubagentRuntime {
       provider: request.provider ?? null,
       workspace: request.workspace ?? null,
       worktree: null,
+      sessionId: request.sessionId ?? null,
       taskId: request.taskId ?? null,
+      _storeEpoch: this._storeEpoch,
+      _completeNotified: false,
       reviewPrompt: request.reviewPrompt ?? null,
+      reviewTimeoutMs: Number.isFinite(Number(request.reviewTimeoutMs)) && Number(request.reviewTimeoutMs) > 0
+        ? Math.floor(Number(request.reviewTimeoutMs))
+        : null,
       review: null,
       upstreamInjected: false,
       modelKey: request.model ?? this.categoryRoutes[request.category]?.model ?? this.defaultModelKey,
@@ -499,9 +545,11 @@ export class SubagentRuntime {
       task.status = "cancelled";
       task.completedAt = now();
       task.error = String(reason);
-      task.resolve();
       this.trace("subagent_cancelled", { id, traceId: task.traceId, reason: String(reason), queued: wasQueued });
       this.#record("cancelled", task);
+      this.#notifyComplete(task);
+      task.resolve();
+      this.#pruneTerminal();
       this.#drain();
       return this.status(id);
     }
@@ -600,6 +648,7 @@ export class SubagentRuntime {
           timeoutMs: node.timeoutMs,
           maxRetries: node.maxRetries,
           traceId: node.traceId,
+          sessionId: node.sessionId ?? options.sessionId ?? null,
           taskId: node.taskId,
           reviewPrompt: node.reviewPrompt,
           dependencies
@@ -630,36 +679,43 @@ export class SubagentRuntime {
 
   /** Promote blocked tasks whose dependencies have all completed into the queue. */
   #releaseBlocked() {
-    for (const task of this.tasks.values()) {
-      if (task.status !== "blocked") continue;
-      const failedDependency = (task.dependencies ?? []).find((dep) => {
-        const depTask = this.tasks.get(dep);
-        return depTask && ["failed", "cancelled"].includes(depTask.status);
-      });
-      if (failedDependency) {
-        task.status = "failed";
-        task.completedAt = now();
-        task.error = `dependency did not complete: ${failedDependency}`;
-        task.failurePhase = "scheduling";
-        task.failureKind = "dependency";
-        task.resolve();
-        this.trace("subagent_failed", { id: task.id, traceId: task.traceId, error: task.error });
-        this.#record("failed", task);
-        continue;
-      }
-      if (this.#dependenciesSatisfied(task)) {
-        if (!task.upstreamInjected && (task.dependencies?.length ?? 0) > 0) {
-          const depTasks = task.dependencies.map((depId) => this.tasks.get(depId)).filter(Boolean);
-          const upstreamBlock = formatUpstreamResultsBlock(depTasks);
-          if (upstreamBlock) {
-            task.prompt = `${upstreamBlock}\n\n${task.prompt}`;
-          }
-          task.upstreamInjected = true;
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const task of this.tasks.values()) {
+        if (task.status !== "blocked") continue;
+        const failedDependency = (task.dependencies ?? []).find((dep) => {
+          const depTask = this.tasks.get(dep);
+          return depTask && ["failed", "cancelled"].includes(depTask.status);
+        });
+        if (failedDependency) {
+          task.status = "failed";
+          task.completedAt = now();
+          task.error = `dependency did not complete: ${failedDependency}`;
+          task.failurePhase = "scheduling";
+          task.failureKind = "dependency";
+          this.trace("subagent_failed", { id: task.id, traceId: task.traceId, error: task.error });
+          this.#record("failed", task);
+          this.#notifyComplete(task);
+          task.resolve();
+          progressed = true;
+          continue;
         }
-        task.status = "queued";
-        this.queue.push(task);
-        this.trace("subagent_unblocked", { id: task.id, traceId: task.traceId, dependencies: task.dependencies });
-        this.#record("queued", task);
+        if (this.#dependenciesSatisfied(task)) {
+          if (!task.upstreamInjected && (task.dependencies?.length ?? 0) > 0) {
+            const depTasks = task.dependencies.map((depId) => this.tasks.get(depId)).filter(Boolean);
+            const upstreamBlock = formatUpstreamResultsBlock(depTasks);
+            if (upstreamBlock) {
+              task.prompt = `${upstreamBlock}\n\n${task.prompt}`;
+            }
+            task.upstreamInjected = true;
+          }
+          task.status = "queued";
+          this.queue.push(task);
+          this.trace("subagent_unblocked", { id: task.id, traceId: task.traceId, dependencies: task.dependencies });
+          this.#record("queued", task);
+          progressed = true;
+        }
       }
     }
   }
@@ -713,31 +769,40 @@ export class SubagentRuntime {
       schema: null,
       traceId: task.traceId,
       attempt: 1,
-      timeoutMs: Math.max(10000, task.timeoutMs ?? 60000),
+      timeoutMs: task.reviewTimeoutMs ?? this.defaultReviewTimeoutMs ?? Math.max(10000, task.timeoutMs ?? 60000),
       isReview: true
     };
     // The review runs under its own timeout (a hung reviewer must not hold
     // the concurrency slot or block wait() forever) and honors cancellation.
     // The reviewer child is aborted on timeout so it cannot linger as an
     // orphan after the race is lost.
+    if (task.controller.signal.aborted) {
+      throw abortError(task.controller.signal.reason);
+    }
     const reviewController = new AbortController();
     const onParentAbort = () => reviewController.abort(task.controller.signal.reason);
     task.controller.signal.addEventListener("abort", onParentAbort, { once: true });
     const reviewTimeoutMs = reviewTask.timeoutMs;
     let timeoutHandle = null;
+    let reviewSettled = false;
     const timeoutPromise = new Promise((_, reject) => {
       timeoutHandle = setTimeout(() => {
         reviewController.abort("review timed out");
         reject(new Error("review timed out"));
       }, reviewTimeoutMs);
+      timeoutHandle.unref?.();
     });
+    // 预挂空错误处理器防止超时/竞态败方在 race 返回后异步 reject 引发 UnhandledPromiseRejection
+    timeoutPromise.catch(() => {});
+    const reviewExecPromise = Promise.resolve().then(() =>
+      this.executor(reviewTask, { signal: reviewController.signal })
+    );
+    reviewExecPromise.catch(() => {});
     try {
       // 复用当前任务已持有的执行槽位（attempt 已完成，串行进入 review），
       // 避免对同一运行中的子任务重复累加 this.active 并绕过 maxConcurrent。
-      const reviewResult = await Promise.race([
-        this.executor(reviewTask, { signal: reviewController.signal }),
-        timeoutPromise
-      ]);
+      const reviewResult = await Promise.race([reviewExecPromise, timeoutPromise]);
+      reviewSettled = true;
       // Production executor resolves the transport wrapper {ok, output, ...};
       // unwrap the reviewer's stdout (including fenced JSON blocks) before parsing the verdict.
       const payload = reviewResult && typeof reviewResult === "object" && "output" in reviewResult
@@ -746,11 +811,17 @@ export class SubagentRuntime {
       if (task.controller.signal.aborted) throw abortError(task.controller.signal.reason);
       return parseReviewVerdict(payload);
     } catch (error) {
+      if (!reviewController.signal.aborted) {
+        reviewController.abort(error instanceof Error ? error.message : "review failed");
+      }
       if (task.controller.signal.aborted) throw abortError(task.controller.signal.reason);
       return { status: "error", verdict: null, issues: [`review failed: ${String(error?.message ?? error)}`] };
     } finally {
       clearTimeout(timeoutHandle);
       task.controller.signal.removeEventListener("abort", onParentAbort);
+      if (!reviewSettled && !reviewController.signal.aborted) {
+        reviewController.abort("review cleanup");
+      }
     }
   }
 
@@ -836,13 +907,7 @@ export class SubagentRuntime {
       this.#record(task.status, task);
       this.active -= 1;
       this.activeByModel.set(modelKey, Math.max(0, (this.activeByModel.get(modelKey) ?? 1) - 1));
-      if (this.onTaskComplete) {
-        try {
-          this.onTaskComplete(task);
-        } catch {
-          // catch-ok: 完成回调/通知属于尽力而为扩展点，绝不阻断任务收尾与队列排空
-        }
-      }
+      this.#notifyComplete(task);
       task.resolve();
       this.#pruneTerminal();
       this.#drain();

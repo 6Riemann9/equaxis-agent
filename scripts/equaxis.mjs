@@ -692,10 +692,15 @@ const hasExplicitToolsOption = (args) => {
 // 完全移除 runtimeRoot/.pi/settings.json 回退，防止跨工作区启动误继承运行时目录默认模型。
 const { resolveDefaultMainModel } = await import("../src/model-slots.mjs");
 const defaultMain = resolveDefaultMainModel({ cwd: process.cwd(), env: process.env });
+const isResumingSession = ["--continue", "-c", "--resume", "-r", "--session"].some((flag) => hasOption(flag));
+const hasExplicitProvider = hasOption("--provider");
+const hasExplicitModel = hasOption("--model");
 const modelArgs = [];
-if (!hasOption("--provider") && defaultMain?.provider) modelArgs.push("--provider", defaultMain.provider);
-if (!hasOption("--model") && defaultMain?.model) modelArgs.push("--model", defaultMain.model);
-if (!hasOption("--thinking") && defaultMain?.thinkingLevel) modelArgs.push("--thinking", defaultMain.thinkingLevel);
+if (!isResumingSession) {
+  if (!hasExplicitProvider && !hasExplicitModel && defaultMain?.provider) modelArgs.push("--provider", defaultMain.provider);
+  if (!hasExplicitModel && !hasExplicitProvider && defaultMain?.model) modelArgs.push("--model", defaultMain.model);
+  if (!hasOption("--thinking") && defaultMain?.thinkingLevel) modelArgs.push("--thinking", defaultMain.thinkingLevel);
+}
 
 if (
   !hasOption("--model") &&
