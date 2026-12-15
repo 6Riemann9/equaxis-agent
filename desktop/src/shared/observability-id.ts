@@ -1,0 +1,40 @@
+import type { TraceRunSummary } from "./protocol/observability.js";
+
+/**
+ * 返回单次任务运行的权威唯一标识（优先使用稳定 `runId`，兼容早期缺少 `runId` 的裸 `traceId`）。
+ */
+export function traceKeyOf(item: Pick<TraceRunSummary, "runId" | "traceId">): string {
+  return item.runId ?? item.traceId;
+}
+
+/**
+ * 按精确 `runId` 或无歧义裸 `traceId` 安全匹配单次任务运行：
+ * - 含 `@` 锚点或历史 `#N` 序号的标识仅允许精确匹配，绝不再按易随日志轮转漂移的顺序号模糊命中后续轮次；
+ * - 裸 `traceId` 仅在同项目候选池中唯一存在 1 轮时返回，多轮歧义返回 `null`；
+ * - 传入 `preferredProjectCwd` 时严格限制在匹配项目内搜索。
+ */
+export function findTraceRunById(
+  traces: TraceRunSummary[],
+  rawQueryId: string | null | undefined,
+  preferredProjectCwd?: string
+): TraceRunSummary | null {
+  const queryId = String(rawQueryId ?? "").trim();
+  if (!queryId || traces.length === 0) return null;
+
+  const norm = (p?: string): string => (p ? p.replace(/\\/g, "/").toLowerCase() : "");
+  const normPref = norm(preferredProjectCwd);
+
+  const pool = normPref
+    ? traces.filter((item) => !item.projectCwd || norm(item.projectCwd) === normPref)
+    : traces;
+
+  const exactRun = pool.find((item) => traceKeyOf(item) === queryId);
+  if (exactRun) return exactRun;
+
+  if (queryId.includes("@") || queryId.includes("#")) {
+    return null;
+  }
+
+  const sameTraceMatches = pool.filter((item) => item.traceId === queryId);
+  return sameTraceMatches.length === 1 ? (sameTraceMatches[0] ?? null) : null;
+}

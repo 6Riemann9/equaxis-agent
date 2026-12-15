@@ -13,7 +13,7 @@ import { createHarnessRunController, recordL1GateDecision, requestSessionForkApp
 import { annotateToolTiming, evaluateBudgetWatermark, mergeBudgetMessage, applyCostBrakeAtTurnEnd, checkCostBrakeBeforeCall, checkTurnToolLimits, commitHighRiskToolCall, sessionUsageSummary } from "../../src/harness/budget-guard.mjs";
 import { checkRepeatedCallLimit, createLoopGuardState, evaluateConnectorPolicy, evaluateToolResultContractFromEvent, extractMutationTargetPaths, formatValidationFailureTrace, observeToolResultForLoopGuard, resetLoopGuardRun, resetLoopGuardTurn, syncStaleEditAfterToolResult, updateTurnProgress, validateAndTrackRepair, validateStaleEditAfterPolicy } from "../../src/harness/loop-guard.mjs";
 import { buildPlanModeMessage, createPermissionModeController, handlePlanModeAgentEnd, registerPermissionModeCommand, resolveEffectiveShellSandboxed } from "../../src/harness/permission-cli.mjs";
-import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, classifyTurnErrorClass, compactToolInput, createStatePersistController, currentModelFromContext, initialHarnessState, isHarnessMode, persistedHarnessState, registerHarnessCommands, restoreHarnessState, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
+import { STATE_ENTRY, buildEvalSnapshot, capabilityForTool, classifyTurnErrorClass, compactToolInput, createStatePersistController, currentModelFromContext, initialHarnessState, isHarnessMode, persistedHarnessState, reactivateMissionForRun, registerHarnessCommands, restoreHarnessState, settleMissionOnAgentSettled, snapshotToolCheckpoint, updateMissionFromPrompt } from "../../src/harness/session-state.mjs";
 import { buildEquaxisSystemPrompt, compactColdStartSkillsSection, stripPiBranding } from "../../src/harness/system-prompt.mjs";
 import { createHarnessHooksRunner } from "../../src/harness/hooks-bridge.mjs";
 
@@ -96,7 +96,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   });
   pi.on("session_tree", async (_event, ctx) => { state = restoreHarnessState(ctx, config.mode); statePersist.reset(state); agentRunEnded = false; resetLoopGuardRun(loopGuard); trace(ctx, "state_reconstructed", { kind: "lifecycle", source: "session_tree" }); updateStatus(ctx); });
   pi.on("input", async (event, ctx) => { attachSignalWatcher(ctx); if (event.streamingBehavior === "steer") { runCtl.setAbortReason("steer"); recordAbortOnce(ctx, "steer", { inputBehavior: "steer", inputSource: event.source }); } });
-  pi.on("agent_start", async (_event, ctx) => { agentRunEnded = false; resetRun(); resetLoopGuardRun(loopGuard); attachSignalWatcher(ctx); });
+  pi.on("agent_start", async (_event, ctx) => { agentRunEnded = false; resetRun(); resetLoopGuardRun(loopGuard); reactivateMissionForRun(state); attachSignalWatcher(ctx); });
 
   pi.on("before_agent_start", async (event, ctx) => {
     attachSignalWatcher(ctx);
@@ -126,7 +126,7 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
 
   pi.on("turn_start", async (event, ctx) => {
     if (agentRunEnded) { agentRunEnded = false; resetRun(); }
-    attachSignalWatcher(ctx);
+    reactivateMissionForRun(state); attachSignalWatcher(ctx);
     state.turnCount += 1; state.phase = "planning"; state.toolCallsThisTurn = 0; state.highRiskCallsThisTurn = 0;
     state.failedCallsAtTurnStart = state.failedCalls; blockedCallsAtTurnStart = state.blockedCalls;
     state.batchApprovedTurn = false; (state as Record<string, any>).denyRephraseCountThisTurn = 0;
@@ -324,8 +324,8 @@ export default function reliabilityHarness(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", async (event, ctx) => {
-    if (event.aborted) { if (!runCtl.hasRecordedAbort()) recordAbortOnce(ctx, runCtl.getAbortReason() ?? "user_stop", { source: "agent_settled" }); if (state.mission.status === "active" || state.mission.status === "completed") state.mission.status = "aborted"; }
-    statePersist.flushIfDirty(state); agentRunEnded = false; resetRun();
+    if (event.aborted) { if (!runCtl.hasRecordedAbort()) recordAbortOnce(ctx, runCtl.getAbortReason() ?? "user_stop", { source: "agent_settled" }); }
+    settleMissionOnAgentSettled(state, Boolean(event.aborted)); statePersist.flushIfDirty(state); agentRunEnded = false; resetRun();
   });
 
   pi.on("session_shutdown", async (event, ctx) => {

@@ -191,6 +191,17 @@ interface TerminalReplaySnapshotEntry {
 const terminalReplaySnapshots = new Map<string, TerminalReplaySnapshotEntry>();
 
 /**
+ * 仅折叠同一物理行内因 `\x1b[row;1H` 反复重绘导致的重复片段，严格禁止跨越换行或其他行光标定位指令（以免误删其他行文本）。
+ */
+export function collapseSameRowConptyRedraw(raw: string): string {
+  if (!raw) return "";
+  return raw.replace(
+    /\u001b\[(\d+);1[Hf](?:[^\r\n\u001b]|\u001b\[(?:[0-9;]*[mKCDG]|\1(?:;\d+)?[Hf]))*?(?=\u001b\[\1;1[Hf])/g,
+    ""
+  );
+}
+
+/**
  * 清理历史输出回放缓冲中的 ConPTY 噪点：
  * - 移除 OSC（`\x1b]...\x07` / `\x1b]...\x1b\\`）与 DCS/PM/APC 控制串；
  * - 仅将前有实际文本的全屏清屏或行定位（`\x1b[2J`、`\x1b[nE/F`）转为 `\r\n` 换行；不把 PSReadLine 行内定位 `\x1b[row;colH` 膨胀成多行；
@@ -199,11 +210,7 @@ const terminalReplaySnapshots = new Map<string, TerminalReplaySnapshotEntry>();
  */
 export function sanitizeTerminalReplayOutput(raw: string): string {
   if (!raw) return "";
-  // 消除同一物理行内连续出现相同 row 且回到第 1 列的 ConPTY 重绘旧片段，防止命令回显拼接重复
-  const collapsedRowRedraw = raw.replace(
-    /\u001b\[(\d+);1[Hf][^\r\n]*?(?=\u001b\[\1;1[Hf])/g,
-    ""
-  );
+  const collapsedRowRedraw = collapseSameRowConptyRedraw(raw);
   return collapsedRowRedraw
     .replace(/[\u0000\u0002]/g, "")
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\|$)/g, "")
@@ -338,29 +345,30 @@ export function pruneTerminalReplaySnapshots(activeTabIds: Iterable<string>): vo
   }
 }
 
-/** 剥离 ConPTY 在恢复/重绘窗口内发出的清屏序列（`[0-3]?J`）与绝对光标定位（`H/f`），保留 SGR 颜色码与普通文本。 */
+/** 剥离 ConPTY 在恢复/重绘窗口内发出的清屏序列（`[0-3]?J`）、绝对光标定位（`H/f`）、DSR（`[?6n`/`[6n`）与 CPR（`[row;colR`），保留 SGR 颜色码与普通文本。 */
 export function stripConptyReplayClear(text: string): string {
   if (!text) return "";
-  return text.replace(/\u001b\[(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf])/g, "");
+  return text.replace(/\u001b\[(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|\??6n|\d+;\d+R)/g, "");
 }
 
-/** 判断帧文本是否为 ConPTY 恢复/尺寸重绘产生的全屏清屏、绝对定位或大段空行冗余帧（普通输出与 SGR 颜色日志返回 false）。 */
+/** 判断帧文本是否为 ConPTY 恢复/尺寸重绘产生的清屏、绝对定位、DSR/CPR 或大段空行冗余帧（普通输出与 SGR 颜色日志返回 false）。 */
 export function isConptyReplayRedrawFrame(text: string): boolean {
   if (!text) return false;
   return (
-    /\u001b\[(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|\d+[dB])/.test(text) ||
+    /\u001b\[(?:[0-3]?J|(?:\d+(?:;\d+)?)?[Hf]|\d+[dB]|\??6n|\d+;\d+R)/.test(text) ||
     /(?:[ \t]*\r?\n){4,}/.test(text)
   );
 }
 
 /**
- * 过滤恢复保护窗口内的 ConPTY 帧：纯清屏/空行重绘帧返回空串跳过；
- * 若同一帧混入了真实文本或报错，剥离清屏/定位序列并完整保留可读内容。
+ * 过滤恢复保护窗口内的 ConPTY 帧：先消重同 row 重复重绘，纯清屏/DSR/CPR/空行重绘帧返回空串跳过；
+ * 若同一帧混入了真实文本或报错，剥离控制序列并完整保留跨行可读内容。
  */
 export function filterConptyReplayFrame(text: string): string {
   if (!text) return "";
-  if (!isConptyReplayRedrawFrame(text)) return text;
-  const cleaned = stripConptyReplayClear(text);
+  const collapsed = collapseSameRowConptyRedraw(text);
+  if (!isConptyReplayRedrawFrame(collapsed)) return collapsed;
+  const cleaned = stripConptyReplayClear(collapsed);
   const meaningful = sanitizeTerminalReplayOutput(cleaned)
     .replace(/\u001b\[[0-9;]*m/g, "")
     .trim();

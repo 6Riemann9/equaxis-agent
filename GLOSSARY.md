@@ -337,12 +337,12 @@ _Avoid_: 在 Node 主进程引入原生 C++ WebRTC 绑定，或向 WSS 与 WebRT
 _Avoid_: 把完整思维链和工具原始输出塞进 `events.jsonl`
 
 **Observability Center & Trace Regression（观测中心与轨迹回归）**:
-桌面端 `ObservabilityView.tsx` 与 `observability-service.ts` 聚合的 Traces、Span 时间线、OTel/OTLP、Memory 与 Harness 视图，支持按 `runId`（`traceId#N`）拆轮排查、联查对话原文与保存回归用例。
+桌面端 `ObservabilityView.tsx` 与 `observability-service.ts` 聚合的 Traces、Span 时间线、OTel/OTLP、Memory 与 Harness 视图，支持按不可变 `runId`（`${traceId}@${anchor}`，兼容旧版 `traceId#N` 序号展示）拆轮排查、联查对话原文与保存回归用例。
 _Avoid_: 仅凭 `±6s` 时间窗猜测对齐事件与原文，或在 Pi `message_end` 里读 `getLeafId()`（存在 Off-by-One 错位，必须锚定 `turn_end` 原生 `messageEntryId`）
 
 **OTLP Exporter（远端遥测导出器）**:
-`packages/observability/otlp.mjs` 的零第三方依赖 OTLP/HTTP JSON 导出器，默认强制剥离源码正文并执行 `full` 级别脱敏（`stripSourceBodyAndRedact`），默认关闭远端上报。
-_Avoid_: 允许配置 `redactionMode: "disabled"` 绕过外发脱敏
+`packages/observability/otlp.mjs` 的零第三方依赖 OTLP/HTTP JSON 导出器：默认强制剥离源码正文并执行 `full` 级别脱敏（`stripSourceBodyAndRedact`），`enforceOtlpRedactionMode()` 会阻止 `"disabled"` 绕过并强制升级为 `"full"`（显式指定 `"preview"` 时保留预览清洗级别），且对 `span.name` 与 `events[].name` 兜底清洗，默认关闭远端上报。
+_Avoid_: 允许配置 `redactionMode: "disabled"` 绕过外发脱敏，或在默认 OTLP Span 名称中直接拼接未脱敏任务正文
 
 **Doctor Registry（健康探针注册表）**:
 `#observability/doctor` 与 `src/runtime-doctor.mjs` 驱动的自检系统（`equaxis doctor [--json]`），检查 Node 版本（`>= 22.19.0`）、Pi 锁文件对齐、扩展信任、沙箱后端、模型槽位与凭据状态；可选缺失标为 `WARN`，仅阻断项导致失败。

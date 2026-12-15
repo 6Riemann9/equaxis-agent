@@ -561,4 +561,85 @@ test("P0-2: Harness 终态（completed 与 aborted）在 turn_end 节流保存�
   const restoredAborted = restoreHarnessState(abortedCase.ctx, "enforce");
   assert.equal(restoredAborted.mission.status, "aborted", "收尾中止后经 JSON 序列化恢复应保持 aborted");
   await abortedCase.emit("session_shutdown", { reason: "quit" });
+
+  // 场景 D（R4）：429 自动重试（agent.continue 不重走 before_agent_start）后成功，必须从前次 failed 恢复为 completed
+  const retrySuccess = setupHarnessSession("sess-p0-2-retry-ok");
+  await retrySuccess.emit("session_start", { reason: "startup" });
+  await retrySuccess.emit("before_agent_start", { prompt: "触发限流后重试任务", systemPrompt: "" });
+  await retrySuccess.emit("agent_start", {});
+  await retrySuccess.emit("turn_start", { turnIndex: 1 });
+  await retrySuccess.emit("turn_end", { turnIndex: 1, message: { stopReason: "error", errorMessage: "429 rate limit" } });
+  await retrySuccess.emit("agent_end", { messages: [{ stopReason: "error", errorMessage: "429 rate limit" }] });
+  assert.equal(restoreHarnessState(retrySuccess.ctx, "enforce").mission.status, "failed");
+  // 自动重试直接进入 agent_start -> turn_start -> turn_end(stop) -> agent_end -> agent_settled
+  await retrySuccess.emit("agent_start", {});
+  await retrySuccess.emit("turn_start", { turnIndex: 2 });
+  await retrySuccess.emit("turn_end", { turnIndex: 2, message: { stopReason: "stop" } });
+  await retrySuccess.emit("agent_end", { messages: [{ stopReason: "stop" }] });
+  await retrySuccess.emit("agent_settled", { aborted: false });
+  assert.equal(
+    restoreHarnessState(retrySuccess.ctx, "enforce").mission.status,
+    "completed",
+    "429 自动重试最终成功后不得残留上次 failed 终态"
+  );
+  await retrySuccess.emit("session_shutdown", { reason: "quit" });
+
+  // 场景 E（R4）：自动重试耗尽，最终仍为 failed
+  const retryExhausted = setupHarnessSession("sess-p0-2-retry-fail");
+  await retryExhausted.emit("session_start", { reason: "startup" });
+  await retryExhausted.emit("before_agent_start", { prompt: "持续失败直至重试耗尽", systemPrompt: "" });
+  await retryExhausted.emit("agent_start", {});
+  await retryExhausted.emit("turn_start", { turnIndex: 1 });
+  await retryExhausted.emit("turn_end", { turnIndex: 1, message: { stopReason: "error", errorMessage: "503" } });
+  await retryExhausted.emit("agent_end", { messages: [{ stopReason: "error", errorMessage: "503" }] });
+  await retryExhausted.emit("agent_start", {});
+  await retryExhausted.emit("turn_start", { turnIndex: 2 });
+  await retryExhausted.emit("turn_end", { turnIndex: 2, message: { stopReason: "error", errorMessage: "503" } });
+  await retryExhausted.emit("agent_end", { messages: [{ stopReason: "error", errorMessage: "503" }] });
+  await retryExhausted.emit("agent_settled", { aborted: false });
+  assert.equal(restoreHarnessState(retryExhausted.ctx, "enforce").mission.status, "failed");
+  await retryExhausted.emit("session_shutdown", { reason: "quit" });
+
+  // 场景 F（R4）：首次失败后在重试退避等待期间中止，必须收敛为 aborted
+  const abortDuringBackoff = setupHarnessSession("sess-p0-2-retry-abort");
+  await abortDuringBackoff.emit("session_start", { reason: "startup" });
+  await abortDuringBackoff.emit("before_agent_start", { prompt: "退避等待期间被中止", systemPrompt: "" });
+  await abortDuringBackoff.emit("agent_start", {});
+  await abortDuringBackoff.emit("turn_start", { turnIndex: 1 });
+  await abortDuringBackoff.emit("turn_end", { turnIndex: 1, message: { stopReason: "error", errorMessage: "429" } });
+  await abortDuringBackoff.emit("agent_end", { messages: [{ stopReason: "error", errorMessage: "429" }] });
+  await abortDuringBackoff.emit("agent_settled", { aborted: true });
+  assert.equal(restoreHarnessState(abortDuringBackoff.ctx, "enforce").mission.status, "aborted");
+  await abortDuringBackoff.emit("session_shutdown", { reason: "quit" });
+
+  // 场景 G（R4）：agent_before_settle / Compaction 后续跑（跳过 before_agent_start）成功后收敛为 completed
+  const contCase = setupHarnessSession("sess-p0-2-continue");
+  await contCase.emit("session_start", { reason: "startup" });
+  await contCase.emit("before_agent_start", { prompt: "Compaction 与 settle 续跑验证", systemPrompt: "" });
+  await contCase.emit("agent_start", {});
+  await contCase.emit("turn_start", { turnIndex: 1 });
+  await contCase.emit("turn_end", { turnIndex: 1, message: { stopReason: "stop" } });
+  await contCase.emit("agent_end", { messages: [{ stopReason: "stop" }] });
+  await contCase.emit("session_compact", { compactionEntry: { id: "cmp-1" } });
+  await contCase.emit("agent_start", {});
+  await contCase.emit("turn_start", { turnIndex: 2 });
+  await contCase.emit("turn_end", { turnIndex: 2, message: { stopReason: "stop" } });
+  await contCase.emit("agent_end", { messages: [{ stopReason: "stop" }] });
+  await contCase.emit("agent_settled", { aborted: false });
+  assert.equal(restoreHarnessState(contCase.ctx, "enforce").mission.status, "completed");
+  await contCase.emit("session_shutdown", { reason: "quit" });
+
+  // 场景 H（R4）：createStatePersistController 仅精准跳过 Pi 未初始化异常，包含子串的真实异常必须原样上抛
+  const { createStatePersistController, initialHarnessState } = await import("../src/harness/session-state.mjs");
+  const strictController = createStatePersistController({
+    append() {
+      throw new Error("Custom failure wrapping Extension runtime not initialized: disk full");
+    }
+  });
+  const s = initialHarnessState("enforce");
+  s.mission = { objective: "抛出非标准异常", startedAt: "2026-12-15T00:00:00Z", turns: 1, lastOutcome: "ok", status: "completed" };
+  assert.throws(
+    () => strictController.maybeSave(s, { force: true }),
+    /Custom failure wrapping Extension runtime not initialized/
+  );
 });

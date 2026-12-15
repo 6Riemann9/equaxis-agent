@@ -3614,7 +3614,7 @@ test("P0-1: 回归用例索引与快照统一脱敏落盘，且表单回放/保�
     format: "esm",
     target: "es2022",
     tsconfig: path.join(desktopRoot, "tsconfig.json"),
-    external: ["react", "react/*", "lucide-react"],
+    external: ["react", "react/*", "react-dom", "react-dom/*", "lucide-react"],
     logLevel: "silent"
   });
   const helpers = await import(pathToFileURL(path.join(uiTmpDir, "regHelpers.mjs")).href);
@@ -3753,37 +3753,42 @@ test("P1-1: 稳定 runId 锚点在同 traceId 追加新轮次与早期日志轮�
     }
   ];
 
-  // 1) 初始仅有一轮
+  // 1) 运行中先仅有 turn_start(spanId)，再追加 turn_end(messageEntryId)，runId 全程不变（不从 @s: 漂移为 @e:）
+  const inProgressR1 = aggregateTracesFromEvents(round1Events.slice(0, 1));
+  assert.equal(inProgressR1.length, 1);
+  assert.equal(inProgressR1[0].runId, `${traceId}@s:aaaa1111aaaa1111`);
+
   const onlyR1 = aggregateTracesFromEvents(round1Events);
   assert.equal(onlyR1.length, 1);
   const r1Id = onlyR1[0].runId;
-  assert.ok(r1Id && r1Id.includes("@e:entry-msg-r1"));
+  assert.equal(r1Id, inProgressR1[0].runId, "执行中途到达 turn_end.messageEntryId 后 runId 不得漂移");
 
-  // 2) 追加第二轮后，第 1 轮 runId 必须完全保持不变，不能从裸 traceId 漂移为 #1
+  // 2) 追加第二轮后，第 1 轮 runId 必须完全保持不变，且多轮同 traceId 下裸 traceId 因歧义返回 null
   const r1AndR2 = aggregateTracesFromEvents([...round1Events, ...round2Events]);
   assert.equal(r1AndR2.length, 2);
   const foundR1AfterAppend = findTraceRunById(r1AndR2, r1Id);
   assert.equal(foundR1AfterAppend?.objective, "第一轮任务");
   assert.equal(foundR1AfterAppend?.runId, r1Id);
+  assert.equal(findTraceRunById(r1AndR2, traceId), null, "同 traceId 多轮歧义下裸 traceId 必须返回 null");
   const r2Summary = r1AndR2.find((t) => t.objective === "第二轮任务");
   assert.ok(r2Summary?.runId && r2Summary.runId !== r1Id);
   const r2Id = r2Summary.runId;
 
   // 3) 第一轮日志被轮转淘汰，仅剩第二轮和第三轮：
   //    - 第二轮 runId 必须完全不变；
-  //    - 用旧 r1Id 查找必须返回 null，绝不能误命中第二轮！
+  //    - 用旧 r1Id 与持久化历史 #1 查找均必须返回 null，绝不能误命中第二轮！
   const afterRotation = aggregateTracesFromEvents([...round2Events, ...round3Events]);
   assert.equal(afterRotation.length, 2);
   assert.equal(findTraceRunById(afterRotation, r1Id), null, "第 1 轮轮转丢失后，旧 r1Id 绝不能误命中第 2 轮");
-  assert.equal(findTraceRunById(afterRotation, `${traceId}#1`)?.objective, "第二轮任务"); // legacy #1 映射第 1 个剩余多轮展示位，而稳定 runId 不会误撞
+  assert.equal(findTraceRunById(afterRotation, `${traceId}#1`), null, "历史 #1 序号在轮转后绝不能误命中第 2 轮");
   const foundR2AfterRotate = findTraceRunById(afterRotation, r2Id);
   assert.equal(foundR2AfterRotate?.objective, "第二轮任务");
   assert.equal(foundR2AfterRotate?.runId, r2Id);
 
-  // 4) 无 entryId / spanId 的纯合成事件也应凭借内容哈希保持稳定
+  // 4) 无 entryId / spanId 的纯合成事件在追加后续事件前后均应凭借首事件不变量保持稳定
   const anon1 = [
     { timestamp: "2026-12-15T04:00:00Z", event: "input", traceId: "tr-anon", data: { text: "A" } },
-    { timestamp: "2026-12-15T04:00:00.500Z", event: "turn_end", traceId: "tr-anon", data: { mission: { objective: "A" } } },
+    { timestamp: "2026-12-15T04:00:00.500Z", event: "turn_end", traceId: "tr-anon", data: { mission: { objective: "A-updated" } } },
     { timestamp: "2026-12-15T04:00:01Z", event: "agent_settled", traceId: "tr-anon", data: {} }
   ];
   const anon2 = [
@@ -3791,9 +3796,286 @@ test("P1-1: 稳定 runId 锚点在同 traceId 追加新轮次与早期日志轮�
     { timestamp: "2026-12-15T05:00:00.500Z", event: "turn_end", traceId: "tr-anon", data: { mission: { objective: "B" } } },
     { timestamp: "2026-12-15T05:00:01Z", event: "agent_settled", traceId: "tr-anon", data: {} }
   ];
+  const anonPartialId = aggregateTracesFromEvents(anon1.slice(0, 1))[0].runId;
   const anonSingleId = aggregateTracesFromEvents(anon1)[0].runId;
+  assert.equal(anonSingleId, anonPartialId, "仅靠首事件不变量计算的 h: 锚点不随后续事件变化");
   const anonDouble = aggregateTracesFromEvents([...anon1, ...anon2]);
-  assert.equal(findTraceRunById(anonDouble, anonSingleId)?.objective, "A");
+  assert.equal(findTraceRunById(anonDouble, anonSingleId)?.objective, "A-updated");
   const anonRotated = aggregateTracesFromEvents(anon2);
   assert.equal(findTraceRunById(anonRotated, anonSingleId), null);
+});
+
+test("R1+R2+R10: 共享遥测目录保留回归来源项目且读写脱敏历史索引、OTLP 根 Span 固定低基数名、无 Trace 仍渲染重跑表单", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const tmpDir = makeTempDir(t, "eq-obs-recheck-r1r2-");
+  const prevEquaxisHome = process.env.EQUAXIS_HOME;
+  const prevE2eHome = process.env.EQUAXIS_E2E_HOME;
+  process.env.EQUAXIS_HOME = tmpDir;
+  process.env.EQUAXIS_E2E_HOME = tmpDir;
+  t.after(() => {
+    if (prevEquaxisHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevEquaxisHome;
+    if (prevE2eHome === undefined) delete process.env.EQUAXIS_E2E_HOME;
+    else process.env.EQUAXIS_E2E_HOME = prevE2eHome;
+  });
+
+  const projA = path.join(tmpDir, "project-alpha");
+  const projB = path.join(tmpDir, "project-beta");
+  const stateDir = path.join(tmpDir, "state");
+  fs.mkdirSync(projA, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  // 通过真实 Git 主仓 + 关联 Worktree 构造共享默认 project-global 遥测目录的两个独立项目路径
+  execFileSync("git", ["init"], { cwd: projA, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: projA, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: projA, stdio: "ignore" });
+  execFileSync("git", ["commit", "--allow-empty", "-m", "init"], { cwd: projA, stdio: "ignore" });
+  execFileSync("git", ["worktree", "add", projB, "-b", "wt-beta"], { cwd: projA, stdio: "ignore" });
+  t.after(() => {
+    try {
+      execFileSync("git", ["worktree", "remove", "--force", projB], { cwd: projA, stdio: "ignore" });
+    } catch {
+      // ignore worktree cleanup error on temp dir removal
+    }
+  });
+
+  const obsSvc = await loadMainModule("observability-service");
+  const initialSnapA = await obsSvc.listObservabilityTraces(
+    {
+      repoRoot,
+      env: process.env,
+      settingsFile: path.join(stateDir, "desktop-settings.json")
+    },
+    { cwd: projA }
+  );
+  const sharedTelemetryDir = path.dirname(initialSnapA.telemetryFile);
+  fs.mkdirSync(sharedTelemetryDir, { recursive: true });
+
+  const secretKey = ["sk", "proj", "SharedDirLegacySecret987654321"].join("-");
+  const traceId = "de00112233445566778899aabbccddee";
+  const privateObjective = `秘密代号: project-codename-omega-999 ${secretKey}`;
+
+  fs.writeFileSync(
+    path.join(sharedTelemetryDir, "events.jsonl"),
+    [
+      JSON.stringify({
+        timestamp: "2026-12-15T09:00:00.000Z",
+        source: "reliability",
+        event: "turn_start",
+        kind: "lifecycle",
+        level: "info",
+        sessionId: "sess-shared-1",
+        traceId,
+        spanId: "aaaa1111bbbb2222",
+        data: { mission: { objective: privateObjective } }
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-15T09:00:02.000Z",
+        source: "reliability",
+        event: "agent_settled",
+        kind: "lifecycle",
+        level: "info",
+        sessionId: "sess-shared-1",
+        traceId,
+        data: { mission: { objective: privateObjective } }
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  // 在共享目录下写入含历史明文凭据的 trace-regressions.json（归属于 projA）
+  const legacyRegPath = path.join(sharedTelemetryDir, "trace-regressions.json");
+  const legacyContent = JSON.stringify(
+    {
+      version: 1,
+      updatedAt: "2026-12-14T10:00:00.000Z",
+      cases: [
+        {
+          id: "reg-legacy-a",
+          name: `旧用例 ${secretKey}`,
+          sourceTraceId: traceId,
+          projectCwd: projA,
+          prompt: `请执行历史脚本并携带 ${secretKey}`,
+          notes: `旧备注 ${secretKey}`,
+          failureSummary: `鉴权失败 ${secretKey}`,
+          baselineStatus: "error",
+          baselineToolCalls: 1,
+          baselineToolErrors: 1,
+          baselineDurationMs: 100,
+          baselineCostUsd: 0,
+          baselineToolSequence: ["bash"],
+          expectedMaxFailures: 0,
+          createdAt: "2026-12-14T10:00:00.000Z",
+          updatedAt: "2026-12-14T10:00:00.000Z"
+        }
+      ]
+    },
+    null,
+    2
+  );
+  fs.writeFileSync(legacyRegPath, legacyContent, "utf8");
+
+  const capturedPayloads = [];
+  const runtime = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: projB,
+    piAgentHomeDir: tmpDir,
+    settingsFile: path.join(stateDir, "desktop-settings.json"),
+    projectsFile: path.join(stateDir, "projects.json"),
+    uiStateFile: path.join(stateDir, "ui.json"),
+    autoStartCompanionWorker: false,
+    autoStartScheduleRunner: false,
+    otlpFetchImpl: async (_url, init) => {
+      capturedPayloads.push(String(init?.body ?? ""));
+      return { ok: true, status: 200, text: async () => "" };
+    }
+  });
+  t.after(() => runtime.dispose());
+
+  // 注册两个项目（模拟跨项目视角从 B 查询全部项目）
+  const api = runtime.rpcHandlers;
+  // 1) 从 B 只查单项目（allProjects=false）：A 的用例不得串入 B 列表，且磁盘历史文件保持只读零修改
+  const singleProjB = await api.observabilityTracesList({ cwd: projB });
+  assert.equal(singleProjB.regressions.length, 0, "单项目查询 B 时不得混入明确归属 A 的回归用例");
+  assert.equal(fs.readFileSync(legacyRegPath, "utf8"), legacyContent, "只读读取不得改写磁盘历史文件");
+
+  // 2) 从 B 开启 allProjects=true（传入 extraCwds）查询：必须保留 A 的用例且 projectCwd 保持 A，同时内存中已脱敏
+  const crossProjSnap = await obsSvc.listObservabilityTraces(
+    {
+      repoRoot,
+      env: process.env,
+      settingsFile: path.join(stateDir, "desktop-settings.json")
+    },
+    {
+      cwd: projB,
+      allProjects: true,
+      extraCwds: [
+        { cwd: projA, name: "Alpha" },
+        { cwd: projB, name: "Beta" }
+      ]
+    }
+  );
+  assert.equal(crossProjSnap.regressions.length, 1);
+  const loadedLegacyA = crossProjSnap.regressions[0];
+  assert.equal(path.resolve(loadedLegacyA.projectCwd ?? ""), path.resolve(projA), "共享遥测目录不得将 A 用例 projectCwd 覆盖为 B");
+  assert.equal(JSON.stringify(loadedLegacyA).includes("SharedDirLegacySecret987654321"), false, "历史明文用例读取返回前必须脱敏");
+
+  // 3) 用前端目标解析函数从共享遥测快照重跑 A 用例：目标必须仍然锁定 A（不串回 B）
+  await build({
+    entryPoints: {
+      regHelpers: path.join(
+        desktopRoot,
+        "src",
+        "renderer",
+        "components",
+        "observability",
+        "trace-regression-helpers.tsx"
+      ),
+      replayCard: path.join(
+        desktopRoot,
+        "src",
+        "renderer",
+        "components",
+        "observability",
+        "TraceReplayFormCard.tsx"
+      )
+    },
+    outdir: uiTmpDir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    platform: "browser",
+    format: "esm",
+    target: "es2022",
+    tsconfig: path.join(desktopRoot, "tsconfig.json"),
+    external: ["react", "react/*", "react-dom", "react-dom/*", "lucide-react"],
+    logLevel: "silent"
+  });
+  const regHelpers = await import(pathToFileURL(path.join(uiTmpDir, "regHelpers.mjs")).href);
+  const resolvedA = regHelpers.resolveSavedCaseReplayTarget(loadedLegacyA, crossProjSnap.traces, projB);
+  assert.equal(path.resolve(resolvedA.target.cwd), path.resolve(projA), "共享目录下从已保存列表发起重跑必须保持来源项目 A");
+
+  // 4) 从 B 保存一条新用例后：A 的旧记录保留原 projectCwd=A，且磁盘上的旧明文凭据已被清洗
+  await api.observabilityRegressionSave({
+    cwd: projB,
+    traceId,
+    name: "Proj B Case",
+    prompt: "Clean prompt B"
+  });
+  const afterSaveRaw = fs.readFileSync(legacyRegPath, "utf8");
+  assert.equal(afterSaveRaw.includes("SharedDirLegacySecret987654321"), false, "写盘保存时必须同步清洗历史明文索引");
+  const parsedDisk = JSON.parse(afterSaveRaw);
+  const diskCaseA = parsedDisk.cases.find((c) => c.id === "reg-legacy-a");
+  assert.ok(diskCaseA);
+  assert.equal(path.resolve(diskCaseA.projectCwd), path.resolve(projA), "写入 B 新用例不得改写 A 用例的 projectCwd");
+
+  // 5) R2：默认关闭 capturePrompts 时，OTLP preview 与 push 根 Span 使用固定名 equaxis.task，严禁泄漏 objective 与敏感词
+  await api.observabilityOtlpConfigSave({
+    cwd: projB,
+    scope: "project",
+    enabled: true,
+    endpoint: "http://127.0.0.1:4318",
+    serviceName: "equaxis-privacy-r2",
+    capturePrompts: false,
+    captureResponses: false,
+    captureTools: false,
+    captureThinking: false
+  });
+  const r2Preview = await api.observabilityOtlpExport({ cwd: projB, mode: "preview", traceId });
+  assert.equal(r2Preview.ok, true);
+  assert.equal(r2Preview.payloadPreview?.includes("project-codename-omega-999"), false, "OTLP preview 不得经 Span 名称泄漏任务正文");
+  assert.equal(r2Preview.payloadPreview?.includes("SharedDirLegacySecret987654321"), false);
+  const r2PreviewJson = JSON.parse(r2Preview.payloadPreview ?? "{}");
+  const previewRootSpan = r2PreviewJson.resourceSpans?.[0]?.scopeSpans?.[0]?.spans?.find((s) => !s.parentSpanId);
+  assert.equal(previewRootSpan?.name, "equaxis.task");
+
+  const r2Push = await api.observabilityOtlpExport({ cwd: projB, mode: "push", traceId });
+  assert.equal(r2Push.ok, true);
+  assert.equal(capturedPayloads.length, 1);
+  assert.equal(capturedPayloads[0].includes("project-codename-omega-999"), false, "OTLP push 默认不得携带任务摘要原文");
+  assert.equal(capturedPayloads[0].includes("SharedDirLegacySecret987654321"), false);
+  const pushJson = JSON.parse(capturedPayloads[0]);
+  const pushedRoot = pushJson.resourceSpans[0].scopeSpans[0].spans.find((s) => !s.parentSpanId);
+  assert.equal(pushedRoot.name, "equaxis.task");
+
+  // 6) R10：即使没有活跃 Trace（traces: [] / activeTrace: null），TraceReplayFormCard 仍可独立渲染重跑表单与结果
+  const replayCardMod = await import(pathToFileURL(path.join(uiTmpDir, "replayCard.mjs")).href);
+  const emptyTraceReplayHtml = renderToStaticMarkup(
+    React.createElement(replayCardMod.TraceReplayFormCard, {
+      replayOpen: true,
+      replayTarget: resolvedA.target,
+      replayModelKey: "",
+      setReplayModelKey: () => {},
+      replayPermission: "plan",
+      setReplayPermission: () => {},
+      replayPrompt: resolvedA.prompt,
+      setReplayPrompt: () => {},
+      replayError: null,
+      replaying: false,
+      replayResult: {
+        ok: true,
+        sessionId: "sess-r",
+        sessionPath: "sess-r.jsonl",
+        durationMs: 120,
+        costUsd: 0.001,
+        usage: { inputTokens: 10, outputTokens: 20 }
+      },
+      hasActiveTrace: false,
+      models: [],
+      onClose: () => {},
+      onSubmit: () => {},
+      ot: (k) => k,
+      t: (k) => k
+    })
+  );
+  assert.ok(emptyTraceReplayHtml.includes('data-testid="obs-replay-form"'));
+  assert.ok(emptyTraceReplayHtml.includes('data-testid="obs-replay-locked-project"'));
+  assert.ok(emptyTraceReplayHtml.includes('data-testid="obs-standalone-replay-result"'));
+  const panelSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "observability", "TraceRegressionPanel.tsx"),
+    "utf8"
+  );
+  assert.ok(
+    panelSrc.indexOf("<TraceReplayFormCard") < panelSrc.indexOf("{!activeTrace ?"),
+    "TraceReplayFormCard 必须渲染在 !activeTrace 判空分支之前"
+  );
 });

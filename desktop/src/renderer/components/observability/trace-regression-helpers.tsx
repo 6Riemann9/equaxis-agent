@@ -1,52 +1,13 @@
 import React from "react";
 import { AlertTriangle } from "lucide-react";
 import type { TraceAnalysisResult, TraceAnalysisSeverity, TraceDiffSummary, TraceLlmExchange, TraceLlmExchangeOutput, TraceLlmPayloadMessage, TraceLlmSystemPromptRef, TraceRegressionCase, TraceRunStatus, TraceRunSummary, TraceStepItem, TraceTokenUsage, TraceTranscriptTurnOutput } from "@shared/protocol";
+import { findTraceRunById, traceKeyOf } from "@shared/observability-id";
 import type { I18nKey } from "../../lib/locales";
 import type { ObsCopyKey } from "./obs-copy";
 
+export { findTraceRunById, traceKeyOf };
+
 export type TraceFilterKind = "all" | "issues" | "slow";
-
-export function traceKeyOf(item: Pick<TraceRunSummary, "runId" | "traceId">): string {
-  return item.runId ?? item.traceId;
-}
-
-/**
- * 同构匹配单次任务运行（支持稳定 runId、历史 `#N` 及裸 traceId；精确标识不存在时不误命中后续轮次）。
- */
-export function findTraceRunById(
-  traces: TraceRunSummary[],
-  rawQueryId: string | null | undefined,
-  preferredProjectCwd?: string
-): TraceRunSummary | null {
-  const queryId = String(rawQueryId ?? "").trim();
-  if (!queryId || traces.length === 0) return null;
-
-  const norm = (p?: string): string => (p ? p.replace(/\\/g, "/").toLowerCase() : "");
-  const normPref = norm(preferredProjectCwd);
-
-  const searchPool = (pool: TraceRunSummary[]): TraceRunSummary | null => {
-    const exactRun = pool.find((item) => traceKeyOf(item) === queryId);
-    if (exactRun) return exactRun;
-
-    const legacyHash = /^(.+)#(\d+)$/.exec(queryId);
-    if (legacyHash) {
-      const [, baseTraceId, rawIdx] = legacyHash;
-      const idxNum = Number(rawIdx);
-      return pool.find((item) => item.traceId === baseTraceId && item.runIndex === idxNum) ?? null;
-    }
-
-    if (!queryId.includes("@")) {
-      return pool.find((item) => item.traceId === queryId) ?? null;
-    }
-    return null;
-  };
-
-  if (normPref) {
-    const sameProjectPool = traces.filter((item) => !item.projectCwd || norm(item.projectCwd) === normPref);
-    return searchPool(sameProjectPool);
-  }
-  return searchPool(traces);
-}
 
 export function statusTone(status: TraceRunStatus): string {
   switch (status) {
@@ -645,7 +606,7 @@ export function resolveSavedCaseReplayTarget(
   if (matchedTrace) {
     return {
       matchedTrace,
-      target: lockTargetFromTrace(matchedTrace, fallbackCwd),
+      target: lockTargetFromTrace(matchedTrace, item.projectCwd || fallbackCwd),
       prompt: item.prompt
     };
   }

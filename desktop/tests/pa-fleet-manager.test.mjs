@@ -1914,3 +1914,432 @@ test("P1-5: 连接世代保护阻断旧连接晚到 error/close/message 污染�
   assert.equal(afterDisconnectSnap.fleet.lastError, null);
   assert.equal(sockets.length, socketCountBeforeDisconnect, "主动断连后旧连接关闭不得触发重连");
 });
+
+test("R3: Relay A 在途异步命令与快照完成于切到 Relay B 之后时，严禁向 Relay B 串发旧响应或旧快照", async (t) => {
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-r3-"));
+  const workDir = path.join(tmpDir, "work");
+  const paHomeDir = path.join(tmpDir, "pa-home");
+  const piAgentHomeDir = path.join(tmpDir, "pi-home");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(paHomeDir, { recursive: true });
+  fs.mkdirSync(piAgentHomeDir, { recursive: true });
+
+  const sockets = [];
+  class FakeCrossWs extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      sockets.push(this);
+    }
+    emitOpen() {
+      this.readyState = 1;
+      this.dispatchEvent(new Event("open"));
+    }
+    emitJson(obj) {
+      this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(obj) }));
+    }
+    send(data) {
+      this.sent.push(String(data));
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  let releaseSlowModels = null;
+  let modelsStarted = false;
+  let releaseSlowBg = null;
+  let snapshotPhase = "A";
+
+  const manager = new PaFleetManager({
+    repoRoot,
+    paHomeDir,
+    piAgentHomeDir,
+    wsFactory: (url) => new FakeCrossWs(url),
+    host: {
+      defaultCwd: workDir,
+      repoRoot,
+      paHomeDir,
+      piAgentHomeDir,
+      assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || workDir),
+      getAuthorizedWorkspaceRoots: () => [workDir],
+      projectsList: async () => [{ id: "p1", name: "work", path: workDir, exists: true }],
+      sessionsList: async () =>
+        snapshotPhase === "A"
+          ? [{ id: "STALE_A_SESSION", cwd: workDir, title: "STALE_A_SNAPSHOT_MARKER" }]
+          : [{ id: "FRESH_B_SESSION", cwd: workDir, title: "FRESH_B_SNAPSHOT_MARKER" }],
+      sessionsListAll: async () => [],
+      sessionsRead: async () => { throw new Error("unused"); },
+      sessionsReadRange: async () => { throw new Error("unused"); },
+      sessionsCreate: async () => { throw new Error("unused"); },
+      agentSend: async () => ({ accepted: false, disposition: "unused" }),
+      agentAbort: async () => {},
+      agentSetModel: async () => {},
+      agentSetThinkingLevel: async () => {},
+      setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+      modelsList: () =>
+        new Promise((resolve) => {
+          modelsStarted = true;
+          releaseSlowModels = () =>
+            resolve([{ provider: "stale-a", id: "STALE_A_MODEL", name: "Stale A Model" }]);
+        }),
+      approvalsList: async () => [],
+      approvalsResolve: async () => ({ ok: true }),
+      backgroundTasksSnapshot: () => {
+        if (snapshotPhase === "A" && !releaseSlowBg) {
+          return new Promise((resolve) => {
+            releaseSlowBg = () =>
+              resolve({
+                managedByHub: false,
+                sessions: [],
+                pendingApprovals: [],
+                pendingApprovalCount: 0,
+                totalRunning: 0,
+                totalPendingApprovals: 0,
+                latestCursor: 0,
+                updatedAt: new Date().toISOString()
+              });
+          });
+        }
+        return Promise.resolve({
+          managedByHub: false,
+          sessions: [],
+          pendingApprovals: [],
+          pendingApprovalCount: 0,
+          totalRunning: 0,
+          totalPendingApprovals: 0,
+          latestCursor: 0,
+          updatedAt: new Date().toISOString()
+        });
+      },
+      onAgentEvent: () => () => {}
+    }
+  });
+
+  t.after(async () => {
+    await manager.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1) 连上 Relay A 并打开 Node socket
+  await manager.updateConfig({
+    relayUrl: "http://127.0.0.1:19101",
+    token: "tok-r3-relay-alpha-1234",
+    nodeId: "node-r3-alpha",
+    autoConnectNode: true,
+    autoConnectClient: false,
+    reconnect: true
+  });
+  await waitFor(() => sockets.some((s) => s.url.includes("19101")), 1000, "Relay A socket");
+  const nodeWsA = sockets.find((s) => s.url.includes("19101") && s.url.includes("/ws/node"));
+  assert.ok(nodeWsA);
+  nodeWsA.emitOpen();
+  await waitFor(async () => (await manager.getState()).localStatus.nodeConnected, 1000, "Relay A connected");
+
+  // 2) 向 Relay A 下发两个慢异步命令：get_models + get_status(触发 pushSnapshotNow)
+  nodeWsA.emitJson({ type: "cmd_dispatch", cmdId: "cmd-a-models", action: "get_models", payload: {} });
+  nodeWsA.emitJson({ type: "cmd_dispatch", cmdId: "cmd-a-status", action: "get_status", payload: {} });
+  await waitFor(() => modelsStarted && Boolean(releaseSlowBg), 1000, "in-flight commands suspended");
+
+  // 3) 在 Relay A 异步未完成期间切换至 Relay B 并建连
+  snapshotPhase = "B";
+  await manager.updateConfig({
+    relayUrl: "http://127.0.0.1:19102",
+    token: "tok-r3-relay-beta-5678",
+    nodeId: "node-r3-beta",
+    autoConnectNode: true,
+    autoConnectClient: false,
+    reconnect: true
+  });
+  await waitFor(() => sockets.some((s) => s.url.includes("19102")), 1000, "Relay B socket");
+  const nodeWsB = sockets.find((s) => s.url.includes("19102") && s.url.includes("/ws/node"));
+  assert.ok(nodeWsB);
+  nodeWsB.emitOpen();
+  await waitFor(() => nodeWsB.sent.some((raw) => raw.includes("node_snapshot")), 1000, "Relay B initial snapshot");
+
+  // 4) 释放 Relay A 的两个挂起异步请求，确认既不会串发到 B，也不会覆盖 A 的旧凭证写回 B
+  releaseSlowModels?.();
+  releaseSlowBg?.();
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(
+    nodeWsB.sent.some((raw) => raw.includes("cmd-a-models") || raw.includes("cmd-a-status") || raw.includes("STALE_A_")),
+    false,
+    `Relay B 不得收到 Relay A 的在途响应或旧快照: ${nodeWsB.sent.join(" | ")}`
+  );
+  assert.equal(
+    nodeWsA.sent.some((raw) => raw.includes("cmd-a-models") || raw.includes("cmd-a-status")),
+    false,
+    "已切换连接并被关闭/失效的 Relay A 也不应发送过期帧"
+  );
+});
+
+test("R9: updateConfig 并发先发慢调用与后发快调用乱序完成时，最终磁盘与运行态保持后发配置 B", async (t) => {
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-r9-order-"));
+  const workDir = path.join(tmpDir, "work");
+  const paHomeDir = path.join(tmpDir, "pa-home");
+  const piAgentHomeDir = path.join(tmpDir, "pi-home");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(paHomeDir, { recursive: true });
+  fs.mkdirSync(piAgentHomeDir, { recursive: true });
+
+  const sockets = [];
+  class FakeOrderWs extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 0;
+      sockets.push(this);
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  let projectsCallCount = 0;
+  let releaseProjectsA = null;
+  let projectsAEntered = false;
+
+  const manager = new PaFleetManager({
+    repoRoot,
+    paHomeDir,
+    piAgentHomeDir,
+    wsFactory: (url) => new FakeOrderWs(url),
+    host: {
+      defaultCwd: workDir,
+      repoRoot,
+      paHomeDir,
+      piAgentHomeDir,
+      assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || workDir),
+      getAuthorizedWorkspaceRoots: () => [workDir],
+      projectsList: () => {
+        projectsCallCount += 1;
+        if (projectsCallCount === 1) {
+          projectsAEntered = true;
+          return new Promise((resolve) => {
+            releaseProjectsA = () => resolve([{ id: "pa", name: "slowA", path: workDir, exists: true }]);
+          });
+        }
+        return Promise.resolve([{ id: "pb", name: "fastB", path: workDir, exists: true }]);
+      },
+      sessionsList: async () => [],
+      sessionsListAll: async () => [],
+      sessionsRead: async () => { throw new Error("unused"); },
+      sessionsReadRange: async () => { throw new Error("unused"); },
+      sessionsCreate: async () => { throw new Error("unused"); },
+      agentSend: async () => ({ accepted: false, disposition: "unused" }),
+      agentAbort: async () => {},
+      agentSetModel: async () => {},
+      agentSetThinkingLevel: async () => {},
+      setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+      modelsList: async () => [],
+      approvalsList: async () => [],
+      approvalsResolve: async () => ({ ok: true }),
+      backgroundTasksSnapshot: async () => ({
+        managedByHub: false,
+        sessions: [],
+        pendingApprovals: [],
+        pendingApprovalCount: 0,
+        totalRunning: 0,
+        totalPendingApprovals: 0,
+        latestCursor: 0,
+        updatedAt: new Date().toISOString()
+      }),
+      onAgentEvent: () => () => {}
+    }
+  });
+
+  t.after(async () => {
+    await manager.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const slowUpdateA = manager.updateConfig({
+    relayUrl: "http://127.0.0.1:19201",
+    token: "tok-order-alpha-1234",
+    nodeId: "node-order-A",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    reconnect: true
+  });
+  await waitFor(() => projectsAEntered, 1000, "updateConfig A reached async projectsList");
+
+  const fastUpdateB = manager.updateConfig({
+    relayUrl: "http://127.0.0.1:19202",
+    token: "tok-order-beta-5678",
+    nodeId: "node-order-B",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    reconnect: true
+  });
+  await new Promise((r) => setTimeout(r, 15));
+
+  releaseProjectsA?.();
+  await Promise.all([slowUpdateA, fastUpdateB]);
+  await new Promise((r) => setTimeout(r, 30));
+
+  const persisted = JSON.parse(fs.readFileSync(path.join(paHomeDir, ".equaxis", "pa-node.json"), "utf8"));
+  assert.equal(persisted.relayUrl, "http://127.0.0.1:19202");
+  assert.equal(persisted.nodeId, "node-order-B");
+  assert.equal(persisted.token, "tok-order-beta-5678");
+
+  const snap = await manager.getState();
+  assert.equal(snap.config.relayUrl, "http://127.0.0.1:19202");
+  assert.equal(snap.config.nodeId, "node-order-B");
+  assert.equal(sockets.some((s) => s.url.includes("19201")), false, "被覆盖的慢配置 A 不得再起连接");
+  assert.equal(sockets.some((s) => s.url.includes("19202")), true);
+});
+
+test("R9: 同世代旧 Socket 延迟 close 不得破坏当前活跃连接，且主动断连超过 560ms 重连窗口零重连", async (t) => {
+  const { PaFleetManager } = await loadMainModule("pa-fleet-manager");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pa-r9-close-"));
+  const workDir = path.join(tmpDir, "work");
+  const paHomeDir = path.join(tmpDir, "pa-home");
+  const piAgentHomeDir = path.join(tmpDir, "pi-home");
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(paHomeDir, { recursive: true });
+  fs.mkdirSync(piAgentHomeDir, { recursive: true });
+
+  const sockets = [];
+  class FakeGuardWs extends EventTarget {
+    constructor(url) {
+      super();
+      this.url = url;
+      this.readyState = 0;
+      sockets.push(this);
+    }
+    emitOpen() {
+      this.readyState = 1;
+      this.dispatchEvent(new Event("open"));
+    }
+    emitJson(obj) {
+      this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(obj) }));
+    }
+    emitClose(code = 1006, reason = "network lost") {
+      this.readyState = 3;
+      const ev = new Event("close");
+      ev.code = code;
+      ev.reason = reason;
+      this.dispatchEvent(ev);
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const manager = new PaFleetManager({
+    repoRoot,
+    paHomeDir,
+    piAgentHomeDir,
+    wsFactory: (url) => new FakeGuardWs(url),
+    host: {
+      defaultCwd: workDir,
+      repoRoot,
+      paHomeDir,
+      piAgentHomeDir,
+      assertAuthorizedWorkspace: (cwd) => path.resolve(cwd || workDir),
+      getAuthorizedWorkspaceRoots: () => [workDir],
+      projectsList: async () => [{ id: "p1", name: "work", path: workDir, exists: true }],
+      sessionsList: async () => [],
+      sessionsListAll: async () => [],
+      sessionsRead: async () => { throw new Error("unused"); },
+      sessionsReadRange: async () => { throw new Error("unused"); },
+      sessionsCreate: async () => { throw new Error("unused"); },
+      agentSend: async () => ({ accepted: false, disposition: "unused" }),
+      agentAbort: async () => {},
+      agentSetModel: async () => {},
+      agentSetThinkingLevel: async () => {},
+      setPermissionMode: async ({ mode }) => ({ ok: true, mode, requestedMode: mode }),
+      modelsList: async () => [],
+      approvalsList: async () => [],
+      approvalsResolve: async () => ({ ok: true }),
+      backgroundTasksSnapshot: async () => ({
+        managedByHub: false,
+        sessions: [],
+        pendingApprovals: [],
+        pendingApprovalCount: 0,
+        totalRunning: 0,
+        totalPendingApprovals: 0,
+        latestCursor: 0,
+        updatedAt: new Date().toISOString()
+      }),
+      onAgentEvent: () => () => {}
+    }
+  });
+
+  t.after(async () => {
+    await manager.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await manager.updateConfig({
+    relayUrl: "http://127.0.0.1:19301",
+    token: "tok-r9-close-guard-1234",
+    nodeId: "node-r9-guard",
+    autoConnectNode: true,
+    autoConnectClient: true,
+    reconnect: true
+  });
+  await waitFor(() => sockets.length >= 2, 1000, "initial sockets created");
+  const nodeWs1 = sockets.find((s) => s.url.includes("/ws/node"));
+  const clientWs1 = sockets.find((s) => s.url.includes("/ws/client"));
+  assert.ok(nodeWs1 && clientWs1);
+  nodeWs1.emitOpen();
+  clientWs1.emitOpen();
+  clientWs1.emitJson({ type: "fleet_state", nodes: [], offlineQueue: [], pendingPairs: [], devices: [] });
+  await waitFor(async () => {
+    const st = await manager.getState();
+    return st.localStatus.nodeConnected && st.fleet.connected;
+  }, 1000, "initial sockets connected");
+
+  // 1) 同世代自然重连产生 nodeWs2 / clientWs2，随后 nodeWs1 / clientWs1 再次延迟触发 close 也不得伤害 ws2
+  nodeWs1.emitClose(1006, "blip 1");
+  clientWs1.emitClose(1006, "blip 1");
+  await waitFor(
+    () =>
+      sockets.filter((s) => s.url.includes("/ws/node")).length >= 2 &&
+      sockets.filter((s) => s.url.includes("/ws/client")).length >= 2,
+    2500,
+    "same-epoch reconnect sockets created"
+  );
+  const nodeWs2 = sockets.filter((s) => s.url.includes("/ws/node"))[1];
+  const clientWs2 = sockets.filter((s) => s.url.includes("/ws/client"))[1];
+  nodeWs2.emitOpen();
+  clientWs2.emitOpen();
+  clientWs2.emitJson({ type: "fleet_state", nodes: [], offlineQueue: [], pendingPairs: [], devices: [] });
+  await waitFor(async () => {
+    const st = await manager.getState();
+    return st.localStatus.nodeConnected && st.fleet.connected;
+  }, 1000, "reconnect sockets open");
+
+  const countBeforeLateClose = sockets.length;
+  nodeWs1.emitClose(1006, "late duplicate node close");
+  clientWs1.emitClose(1006, "late duplicate client close");
+  await new Promise((r) => setTimeout(r, 40));
+
+  const afterLateClose = await manager.getState();
+  assert.equal(afterLateClose.localStatus.nodeConnected, true, "同世代旧 node socket 延迟关闭不得下线 ws2");
+  assert.equal(afterLateClose.fleet.connected, true, "同世代旧 client socket 延迟关闭不得下线 ws2");
+  assert.equal(afterLateClose.localStatus.nodeLastError, null);
+  assert.equal(afterLateClose.fleet.lastError, null);
+  assert.equal(sockets.length, countBeforeLateClose);
+
+  // 2) 主动断连后覆盖 >500ms 退避重连窗口（等待 560ms），仍零新增连接
+  const countBeforeStop = sockets.length;
+  await manager.disconnectNode({ disableAutoConnect: false });
+  await manager.disconnectFleet({ disableAutoConnect: false });
+  nodeWs2.emitClose(1006, "post-stop late close");
+  clientWs2.emitClose(1006, "post-stop late close");
+  await new Promise((r) => setTimeout(r, 560));
+
+  const afterWindow = await manager.getState();
+  assert.equal(afterWindow.localStatus.nodeConnected, false);
+  assert.equal(afterWindow.fleet.connected, false);
+  assert.equal(sockets.length, countBeforeStop, "主动断连后覆盖 560ms 重连窗口不得再发起连接");
+});

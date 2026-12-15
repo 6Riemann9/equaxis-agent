@@ -828,3 +828,212 @@ test("P1-2: 常驻 Pi RPC 逐轮同步 traceContext、warmPool.claim 热认领�
   assert.equal(lines[1].traceId, traceB);
   assert.equal(lines[1].parentSpanId, spanP2);
 });
+
+test("R6: RPC 命令探测失败可恢复、校验 source=extension 与 disposition=handled、/tmp 路径不跳过且多条排队按 FIFO 保序不串台", async (t) => {
+  const { EventEmitter } = await import("node:events");
+  const { createDefaultPiRpcSessionBackend } = await import("../src/hub-daemon/pi-rpc-backend.mjs");
+  const { syncTraceContextViaRpc, isLeadingSlashCommand } = await import("../src/hub-daemon/rpc-helpers.mjs");
+
+  assert.equal(isLeadingSlashCommand("/help"), true);
+  assert.equal(isLeadingSlashCommand("/equaxis-trace context abc"), true);
+  assert.equal(isLeadingSlashCommand("/tmp/report.txt"), false);
+  assert.equal(isLeadingSlashCommand("/etc/hosts check"), false);
+
+  // 1) syncTraceContextViaRpc: 超时不固化否定缓存；prompt 模板不误判；disposition=started 不确认成功
+  let cmdStep = 0;
+  let promptDisp = "started";
+  const calls = [];
+  const fakeSendRpc = async (payload) => {
+    calls.push(payload);
+    if (payload.type === "get_commands") {
+      cmdStep += 1;
+      if (cmdStep === 1) return null; // 首次超时
+      if (cmdStep === 2) {
+        return {
+          success: true,
+          data: { commands: [{ name: "equaxis-trace", source: "prompt" }] }
+        };
+      }
+      return {
+        success: true,
+        data: { commands: [{ name: "equaxis-trace", source: "extension" }] }
+      };
+    }
+    return { success: true, data: { disposition: promptDisp } };
+  };
+
+  const t1 = "10101010101010101010101010101010";
+  const s1 = "0101010101010101";
+  const probeTimeout = await syncTraceContextViaRpc({
+    sendRpc: fakeSendRpc,
+    traceContext: { traceId: t1, parentSpanId: s1 },
+    supportsTraceCommand: null,
+    syncedTraceKey: ""
+  });
+  assert.equal(probeTimeout.synced, false);
+  assert.equal(probeTimeout.supportsTraceCommand, null, "探测超时不得永久缓存不支持");
+
+  const promptTemplateOnly = await syncTraceContextViaRpc({
+    sendRpc: fakeSendRpc,
+    traceContext: { traceId: t1, parentSpanId: s1 },
+    supportsTraceCommand: probeTimeout.supportsTraceCommand,
+    syncedTraceKey: probeTimeout.traceKey
+  });
+  assert.equal(promptTemplateOnly.synced, false);
+  assert.equal(promptTemplateOnly.supportsTraceCommand, false, "source=prompt 模板不得误判为扩展命令");
+
+  // 重置再探测到 source=extension，但 disposition=started 仍不得误判同步成功
+  const startedOnly = await syncTraceContextViaRpc({
+    sendRpc: fakeSendRpc,
+    traceContext: { traceId: t1, parentSpanId: s1 },
+    supportsTraceCommand: null,
+    syncedTraceKey: ""
+  });
+  assert.equal(startedOnly.synced, false, "disposition=started 时不得认为命令已 handled 生效");
+  assert.equal(startedOnly.traceKey, "");
+
+  promptDisp = "handled";
+  const handledOk = await syncTraceContextViaRpc({
+    sendRpc: fakeSendRpc,
+    traceContext: { traceId: t1, parentSpanId: s1 },
+    supportsTraceCommand: startedOnly.supportsTraceCommand,
+    syncedTraceKey: startedOnly.traceKey
+  });
+  assert.equal(handledOk.synced, true);
+  assert.equal(handledOk.traceKey, `${t1}:${s1}`);
+
+  // 2) PiRpcBackend: 空闲 /tmp/ 路径立即同步、无 traceContext 不继承残留、运行中多条排队 FIFO 消费
+  const tmpDir = makeTempDir(t, "eq-trace-r6-");
+  const fakeCli = path.join(tmpDir, "fake-cli.mjs");
+  fs.writeFileSync(fakeCli, "// fake\n", "utf8");
+  const prompts = [];
+  let activeChild = null;
+  let holdInitialTurn = false;
+
+  const backend = createDefaultPiRpcSessionBackend({
+    cliPath: fakeCli,
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      activeChild = child;
+      child.pid = 888888;
+      child.exitCode = null;
+      child.signalCode = null;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = new EventEmitter();
+      child.stdin.writable = true;
+      child.stdin.write = (chunk) => {
+        for (const line of String(chunk).split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const cmd = JSON.parse(trimmed);
+          const emitStdout = (obj) =>
+            queueMicrotask(() => child.stdout.emit("data", `${JSON.stringify(obj)}\n`));
+          if (cmd.type === "get_state") {
+            emitStdout({ id: cmd.id, type: "response", command: "get_state", success: true, data: {} });
+          } else if (cmd.type === "get_commands") {
+            emitStdout({
+              id: cmd.id,
+              type: "response",
+              command: "get_commands",
+              success: true,
+              data: { commands: [{ name: "equaxis-trace", source: "extension" }] }
+            });
+          } else if (cmd.type === "prompt") {
+            prompts.push(cmd.message);
+            if (cmd.message.startsWith("/equaxis-trace ")) {
+              emitStdout({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "handled" } });
+            } else if (holdInitialTurn) {
+              if (cmd.streamingBehavior) {
+                emitStdout({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "queued" } });
+              } else {
+                emitStdout({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+                queueMicrotask(() => {
+                  child.stdout.emit("data", `${JSON.stringify({ type: "agent_start" })}\n`);
+                  child.stdout.emit("data", `${JSON.stringify({ type: "message_start", message: { role: "user" } })}\n`);
+                });
+              }
+            } else {
+              emitStdout({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+              queueMicrotask(() => {
+                child.stdout.emit("data", `${JSON.stringify({ type: "agent_start" })}\n`);
+                child.stdout.emit("data", `${JSON.stringify({ type: "message_start", message: { role: "user" } })}\n`);
+                child.stdout.emit("data", `${JSON.stringify({ type: "agent_end", messages: [] })}\n`);
+                child.stdout.emit("data", `${JSON.stringify({ type: "agent_settled", aborted: false })}\n`);
+              });
+            }
+          }
+        }
+        return true;
+      };
+      child.stdin.end = () => {};
+      child.stdin.destroy = () => {};
+      child.kill = () => {
+        child.exitCode = 0;
+        queueMicrotask(() => child.emit("exit", 0, null));
+        return true;
+      };
+      return child;
+    }
+  });
+  t.after(() => backend.stop());
+
+  const tP1 = "aaaa1111aaaa1111aaaa1111aaaa1111";
+  const tP2 = "bbbb2222bbbb2222bbbb2222bbbb2222";
+  const tP3 = "cccc3333cccc3333cccc3333cccc3333";
+  const tP4 = "dddd4444dddd4444dddd4444dddd4444";
+
+  await backend.start({ cwd: tmpDir, sessionId: "sess-r6", traceContext: { traceId: tP1, parentSpanId: "1111111111111111" } });
+
+  // 空闲发 /tmp/ 开头的普通路径文本：必须立即同步 P4（不得当作 /command 推迟）
+  await backend.prompt({
+    message: "/tmp/check.log read it",
+    traceContext: { traceId: tP4, parentSpanId: "4444444444444444" }
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(
+    prompts.slice(0, 2),
+    [`/equaxis-trace context ${tP4} 4444444444444444`, "/tmp/check.log read it"],
+    "/tmp/ 路径请求在空闲时必须先于消息同步上下文"
+  );
+
+  // 随后发送不带 traceContext 的普通请求：不得重复/错拿残留
+  const countBeforeUnscoped = prompts.length;
+  await backend.prompt({ message: "plain message without trace" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(prompts.slice(countBeforeUnscoped), ["plain message without trace"]);
+
+  // 运行中先后排队两条 followUp（P2、P3）：必须按 FIFO 在各自 message_start(user) 消费时同步，不互相覆盖
+  holdInitialTurn = true;
+  await backend.prompt({ message: "active turn", traceContext: { traceId: tP1, parentSpanId: "1111111111111111" } });
+  await new Promise((r) => setTimeout(r, 20));
+  await backend.prompt({
+    message: "queued turn 1",
+    streamingBehavior: "followUp",
+    traceContext: { traceId: tP2, parentSpanId: "2222222222222222" }
+  });
+  await backend.prompt({
+    message: "queued turn 2",
+    streamingBehavior: "followUp",
+    traceContext: { traceId: tP3, parentSpanId: "3333333333333333" }
+  });
+  // 入队阶段尚不得提前覆盖正在跑的首轮 P1 上下文
+  assert.equal(
+    prompts.some((m) => m.includes(tP2) || m.includes(tP3)),
+    false,
+    "排队阶段不得提前覆写正在执行的首轮上下文"
+  );
+
+  // 模拟 Pi 依次消费 queued turn 1 -> queued turn 2
+  activeChild.stdout.emit("data", `${JSON.stringify({ type: "message_start", message: { role: "user" } })}\n`);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(prompts.includes(`/equaxis-trace context ${tP2} 2222222222222222`), true);
+  assert.equal(prompts.includes(`/equaxis-trace context ${tP3} 3333333333333333`), false);
+
+  activeChild.stdout.emit("data", `${JSON.stringify({ type: "message_start", message: { role: "user" } })}\n`);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(prompts.includes(`/equaxis-trace context ${tP3} 3333333333333333`), true);
+
+  activeChild.stdout.emit("data", `${JSON.stringify({ type: "agent_end", messages: [] })}\n`);
+  activeChild.stdout.emit("data", `${JSON.stringify({ type: "agent_settled", aborted: false })}\n`);
+});

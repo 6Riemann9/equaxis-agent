@@ -271,6 +271,33 @@ export function updateMissionFromPrompt(state, promptText) {
   }
 }
 
+/**
+ * 再次进入执行轮（自动重试 agent.continue、Compaction 续跑或 settle 前续跑均绕过 before_agent_start）时恢复任务为活跃态。
+ * @param {Record<string, any>} state
+ */
+export function reactivateMissionForRun(state) {
+  if (state?.mission?.objective && state.mission.status !== "active") {
+    state.mission.status = "active";
+  }
+}
+
+/**
+ * 整轮交互最终结算时收口 aborted 状态（覆盖退避重试或拦截期间收到用户中止的场景）。
+ * @param {Record<string, any>} state
+ * @param {boolean} aborted
+ */
+export function settleMissionOnAgentSettled(state, aborted) {
+  if (!aborted || !state?.mission?.objective) return;
+  if (
+    state.mission.status === "active" ||
+    state.mission.status === "completed" ||
+    state.mission.status === "failed" ||
+    state.mission.status === "blocked"
+  ) {
+    state.mission.status = "aborted";
+  }
+}
+
 const DEFAULT_SNAPSHOT_CHECKPOINT_KEEP = 100;
 
 export function sanitizeDiagnosticPath(filePath, projectRoot) {
@@ -334,6 +361,9 @@ function keyStateFingerprint(snapshot) {
   });
 }
 
+const PI_RUNTIME_NOT_INITIALIZED_MSG =
+  "Extension runtime not initialized. Action methods cannot be called during extension loading.";
+
 /**
  * 节流 + 关键字段脏值比对控制器：减少逐轮无实质变化的 `equaxis-reliability-state` 冗余落盘。
  * @param {{ append?: (snapshot: Record<string, any>) => void, throttleTurns?: number }} [opts]
@@ -366,8 +396,8 @@ export function createStatePersistController(opts = {}) {
     try {
       append?.(snap);
     } catch (err) {
-      // 无 session 的离机加载/测试未绑定 ExtensionRunner 时，Pi stub 会抛出未初始化错，安全跳过写入
-      if (err instanceof Error && err.message.includes("Extension runtime not initialized")) {
+      // 无 session 的离机加载/测试未绑定 ExtensionRunner 时，仅放行 Pi 官方未初始化异常精确签名
+      if (err instanceof Error && err.message === PI_RUNTIME_NOT_INITIALIZED_MSG) {
         return false;
       }
       throw err;

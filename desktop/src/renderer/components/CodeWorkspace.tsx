@@ -31,6 +31,7 @@ import {
   getPaneDockSide,
   isSessionPaneId,
   makeSessionPaneId,
+  minAxisPxForSubtree,
   resolveAdaptiveWorkspaceView,
   type DockSide,
   type SplitLayoutNode
@@ -362,7 +363,12 @@ export const CodeWorkspace: React.FC = () => {
       const nextRatio =
         current.kind === "compare"
           ? clampRatio(rawRatio, 0.2, 0.8)
-          : clampSplitRatioForSize(rawRatio, containerAxisPx, minAxisPx, minAxisPx);
+          : clampSplitRatioForSize(
+              rawRatio,
+              containerAxisPx,
+              current.minFirstPx ?? minAxisPx,
+              current.minSecondPx ?? minAxisPx
+            );
 
       const updated: ResizeDragState = {
         ...current,
@@ -633,7 +639,7 @@ export const CodeWorkspace: React.FC = () => {
 
     return (
       <div
-        key={paneId}
+        key={isStackedHost ? `stacked-host:${rawPaneId}` : paneId}
         ref={registerPaneElement(paneId)}
         data-pane-id={paneId}
         data-testid={`pane-wrapper-${paneId}`}
@@ -925,20 +931,72 @@ export const CodeWorkspace: React.FC = () => {
               : ""
           }`}
         >
-          <PaneErrorBoundary
-            paneId={paneId}
-            paneTitle={meta.title}
-            locale={locale}
-            resetKey={`${paneId}:${activeSessionId ?? ""}`}
-          >
-            <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
-          </PaneErrorBoundary>
+          {(() => {
+            const keepTerminalAlive =
+              isStackedHost && adaptiveView.stackedPanes.includes("terminal");
+            if (keepTerminalAlive) {
+              const terminalMeta =
+                paneId === "terminal"
+                  ? meta
+                  : getPaneMeta("terminal", locale, sessions, sessionMeta, activeSessionId);
+              const isTerminalActive = paneId === "terminal";
+              return (
+                <>
+                  <div
+                    key="stacked-terminal-slot"
+                    data-testid={isTerminalActive ? undefined : "stacked-pane-keepalive-terminal"}
+                    aria-hidden={isTerminalActive ? undefined : true}
+                    className={
+                      isTerminalActive
+                        ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+                        : "hidden"
+                    }
+                  >
+                    <PaneErrorBoundary
+                      paneId="terminal"
+                      paneTitle={terminalMeta.title}
+                      locale={locale}
+                      resetKey={`terminal:${activeSessionId ?? ""}`}
+                    >
+                      <Suspense fallback={null}>
+                        <TerminalPane />
+                      </Suspense>
+                    </PaneErrorBoundary>
+                  </div>
+                  {!isTerminalActive && (
+                    <PaneErrorBoundary
+                      paneId={paneId}
+                      paneTitle={meta.title}
+                      locale={locale}
+                      resetKey={`${paneId}:${activeSessionId ?? ""}`}
+                    >
+                      <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
+                    </PaneErrorBoundary>
+                  )}
+                </>
+              );
+            }
+            return (
+              <PaneErrorBoundary
+                paneId={paneId}
+                paneTitle={meta.title}
+                locale={locale}
+                resetKey={`${paneId}:${activeSessionId ?? ""}`}
+              >
+                <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
+              </PaneErrorBoundary>
+            );
+          })()}
         </div>
       </div>
     );
   };
 
-  const renderSplitNode = (node: SplitLayoutNode): React.ReactNode => {
+  const renderSplitNode = (
+    node: SplitLayoutNode,
+    availW = workspaceSize.width,
+    availH = workspaceSize.height
+  ): React.ReactNode => {
     if (node.type === "leaf") {
       return renderLeafPane(node.pane);
     }
@@ -948,6 +1006,22 @@ export const CodeWorkspace: React.FC = () => {
       resizeDrag?.active && resizeDrag.kind === "tree" && resizeDrag.splitId === node.id
     );
     const leftPct = Math.round((isActivelyResizing && resizeDrag ? resizeDrag.currentRatio : node.ratio) * 100);
+    const minFirstPx = minAxisPxForSubtree(node.first, node.direction);
+    const minSecondPx = minAxisPxForSubtree(node.second, node.direction);
+    const axisPx = isHorizontal ? availW : availH;
+    const availAfterGap = Math.max(0, axisPx - 6);
+    const firstChildAxis = availAfterGap * node.ratio;
+    const secondChildAxis = availAfterGap - firstChildAxis;
+    const minRatio =
+      availAfterGap > minFirstPx + minSecondPx
+        ? clampSplitRatioForSize(0.01, axisPx, minFirstPx, minSecondPx)
+        : 0.12;
+    const maxRatio =
+      availAfterGap > minFirstPx + minSecondPx
+        ? clampSplitRatioForSize(0.99, axisPx, minFirstPx, minSecondPx)
+        : 0.88;
+    const minPct = Math.ceil(minRatio * 100);
+    const maxPct = Math.floor(maxRatio * 100);
 
     return (
       <div
@@ -969,13 +1043,26 @@ export const CodeWorkspace: React.FC = () => {
             isActivelyResizing ? "" : "transition-[flex-grow] duration-[240ms] ease-[var(--ease-out-quint)]"
           }`}
         >
-          {renderSplitNode(node.first)}
+          {renderSplitNode(
+            node.first,
+            isHorizontal ? firstChildAxis : availW,
+            isHorizontal ? availH : firstChildAxis
+          )}
         </div>
 
         {/* 卡片间隐形 11px 拖拽热区与柔和 6px 间距，悬停/拖拽高亮强调线，双击归中 50/50 */}
         <div
           {...resizeHandle(isHorizontal ? "vertical" : "horizontal",
-            t("vm.workspace.resizePanels"), leftPct, n => setSplitRatio(node.id, n / 100, true), {
+            t("vm.workspace.resizePanels"), leftPct,
+            (n) =>
+              setSplitRatio(
+                node.id,
+                clampSplitRatioForSize(n / 100, axisPx, minFirstPx, minSecondPx),
+                true
+              ),
+            {
+              min: minPct <= maxPct ? minPct : 12,
+              max: minPct <= maxPct ? maxPct : 88,
               onDragStart: (e, parentEl) => {
                 setDockMenuPane(null);
                 setResizeDrag({
@@ -986,7 +1073,9 @@ export const CodeWorkspace: React.FC = () => {
                   currentRatio: node.ratio,
                   startClientX: e.clientX,
                   startClientY: e.clientY,
-                  active: false
+                  active: false,
+                  minFirstPx,
+                  minSecondPx
                 });
               }
             })}
@@ -1041,7 +1130,11 @@ export const CodeWorkspace: React.FC = () => {
             isActivelyResizing ? "" : "transition-[flex-grow] duration-[240ms] ease-[var(--ease-out-quint)]"
           }`}
         >
-          {renderSplitNode(node.second)}
+          {renderSplitNode(
+            node.second,
+            isHorizontal ? secondChildAxis : availW,
+            isHorizontal ? availH : secondChildAxis
+          )}
         </div>
       </div>
     );

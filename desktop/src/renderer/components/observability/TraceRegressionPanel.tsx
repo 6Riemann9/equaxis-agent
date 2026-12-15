@@ -24,6 +24,7 @@ import {
 } from "./trace-regression-helpers";
 import { TraceAnalysisSection } from "./TraceAnalysisSection";
 import { TracePayloadAndTranscriptSection } from "./TracePayloadAndTranscriptSection";
+import { TraceReplayFormCard } from "./TraceReplayFormCard";
 import { TraceSavedCasesAndBenchSection } from "./TraceSavedCasesAndBenchSection";
 import { TraceStepTimelineSection } from "./TraceStepTimelineSection";
 
@@ -897,7 +898,7 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
 
         <button
           type="button"
-          onClick={() => onOpenOtlpForTrace(activeTrace?.traceId ?? "")}
+          onClick={() => onOpenOtlpForTrace(activeTrace ? traceKeyOf(activeTrace) : "", activeTrace?.projectCwd)}
           className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 text-left transition-colors hover:border-[var(--accent-primary)]/50 hover:bg-[var(--bg-elevated)]"
         >
           <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
@@ -1088,11 +1089,35 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
 
         {/* 右侧 Trace 详情、重跑回归、Diff 与 Span 时间线 */}
         <section className="space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 lg:col-span-8">
+          <TraceReplayFormCard
+            replayOpen={replayOpen}
+            replayTarget={replayTarget}
+            replayModelKey={replayModelKey}
+            setReplayModelKey={setReplayModelKey}
+            replayPermission={replayPermission}
+            setReplayPermission={setReplayPermission}
+            replayPrompt={replayPrompt}
+            setReplayPrompt={setReplayPrompt}
+            replayError={replayError}
+            replaying={replaying}
+            replayResult={replayResult}
+            hasActiveTrace={Boolean(activeTrace)}
+            models={models}
+            onClose={() => {
+              setReplayOpen(false);
+              setReplayTarget(null);
+            }}
+            onSubmit={(e) => void handleRunReplay(e)}
+            ot={ot}
+            t={t}
+          />
           {!activeTrace ? (
-            <div className="flex h-full min-h-[320px] flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] text-center text-[13px] text-[var(--text-muted)]">
-              <Activity className="mb-2.5 h-8 w-8 opacity-50" />
-              <p>{ot("obs.traces.selectHint")}</p>
-            </div>
+            !replayOpen && !replayResult && (
+              <div className="flex h-full min-h-[320px] flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-subtle)] text-center text-[13px] text-[var(--text-muted)]">
+                <Activity className="mb-2.5 h-8 w-8 opacity-50" />
+                <p>{ot("obs.traces.selectHint")}</p>
+              </div>
+            )
           ) : (
             <>
               {/* 顶部摘要与操作按钮 */}
@@ -1215,114 +1240,6 @@ export const TraceRegressionPanel: React.FC<TraceRegressionPanelProps> = ({
                   </div>
                 )}
               </div>
-
-              {/* 切换模型重跑表单 */}
-              {replayOpen && (
-                <form
-                  onSubmit={(e) => void handleRunReplay(e)}
-                  data-testid="obs-replay-form"
-                  className="space-y-3 rounded-xl border border-[var(--accent-primary)]/40 bg-[var(--bg-canvas)] p-4"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
-                      <Play className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
-                      <span>{ot("obs.replay.panelTitle")}</span>
-                      {replayTarget?.label && (
-                        <span
-                          data-testid="obs-replay-locked-project"
-                          title={replayTarget.cwd}
-                          className="max-w-[200px] truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-[var(--text-secondary)]"
-                        >
-                          {replayTarget.label}
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      aria-label={t("common.close")}
-                      onClick={() => {
-                        setReplayOpen(false);
-                        setReplayTarget(null);
-                      }}
-                      className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">
-                        {ot("obs.replay.targetModel")}
-                      </label>
-                      <EquaxisSelect
-                        size="sm"
-                        mono
-                        ariaLabel={ot("obs.replay.targetModel")}
-                        value={replayModelKey}
-                        onChange={(next) => setReplayModelKey(next)}
-                        className="w-full"
-                        options={[
-                          { value: "", label: ot("obs.replay.defaultModelOption") },
-                          ...models.map((item) => ({
-                            value: `${item.provider}::${item.id}`,
-                            label: `${item.provider} / ${item.id}`
-                          }))
-                        ]}
-                      />
-                    </div>
-                    <div>
-                      <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">
-                        {ot("obs.replay.permissionMode")}
-                      </label>
-                      <EquaxisSelect
-                        size="sm"
-                        mono
-                        ariaLabel={ot("obs.replay.permissionMode")}
-                        value={replayPermission}
-                        onChange={(next) => setReplayPermission(next as PermissionMode)}
-                        className="w-full"
-                        options={[
-                          { value: "plan", label: `plan (${ot("obs.replay.permPlanHint")})` },
-                          { value: "dontAsk", label: `dontAsk (${ot("obs.replay.permDontAskHint")})` },
-                          { value: "default", label: `default (${ot("obs.replay.permDefaultHint")})` }
-                        ]}
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">
-                      {ot("obs.replay.promptLabel")}
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={replayPrompt}
-                      onChange={(e) => setReplayPrompt(e.target.value)}
-                      placeholder={ot("obs.replay.promptPlaceholder")}
-                      className="w-full resize-y rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-input)] p-2.5 text-[12.5px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
-                    />
-                  </div>
-
-                  {replayError && (
-                    <div className="rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3 py-2 text-[12px] text-[var(--status-danger)]">
-                      {replayError}
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-[var(--text-muted)]">{ot("obs.replay.safetyHint")}</span>
-                    <button
-                      type="submit"
-                      disabled={replaying || !replayPrompt.trim()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 py-1.5 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                    >
-                      {replaying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-                      <span>{replaying ? ot("obs.replay.runningBtn") : ot("obs.replay.runBtn")}</span>
-                    </button>
-                  </div>
-                </form>
-              )}
 
               {/* 转为回归用例表单 */}
               {saveCaseOpen && (

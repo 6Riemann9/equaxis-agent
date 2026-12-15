@@ -67,7 +67,7 @@
 - **【正确解法】**
   1. 在 `desktop/src/renderer/lib/terminal-helpers.ts` 通过 `classifyTerminalKey` 分平台精确分发：`win32` 下 `Ctrl+C` 有选区走 `"copy"`、无选区 `"passthrough"`（透传 `^C`）；`Ctrl+Shift+C` 无选区返回 `"noop"` 防止误杀；`Ctrl+V` / `Ctrl+Shift+V` / `Shift+Insert` 返回 `"paste"` 并 `ev.preventDefault()`；
   2. 在 `desktop/src/renderer/components/TerminalPane.tsx` 捕获阶段挂载 `handleNativePaste`，配合 `pasteInFlight` 与 `suppressNativePasteUntil`（400ms 抑制窗）彻底杜绝双倍粘贴；
-  3. 引入单调递增的 `TerminalTabItem.outputCursor` 并提升尾缓冲上限至 `MAX_TERMINAL_RECENT_OUTPUT = 12_000`；实时侧经 `filterConptyReplayFrame` 仅剥离纯 DSR/CPR 控制帧而保留夹带报错的混合帧；历史回放前经 `sanitizeTerminalReplayOutput` 统一消重同行 `\r` 覆盖、孤立 `\r` 与同 row 定位重绘，并仅在 `win32` 显式启用 `windowsPty: { backend: "conpty" }`。
+  3. 引入单调递增的 `TerminalTabItem.outputCursor` 并提升尾缓冲上限至 `MAX_TERMINAL_RECENT_OUTPUT = 12_000`；实时侧 `filterConptyReplayFrame` 先执行同行重绘消重再剥离独立 DSR（`ESC[6n` / `ESC[?6n`）与 CPR（`ESC[<r>;<c>R`）控制帧，同时保留夹带真实报错的混合帧；历史回放前经 `sanitizeTerminalReplayOutput` 与 `collapseSameRowConptyRedraw` 统一消重同行 `\r` 覆盖、孤立 `\r` 与同 row 定位重绘（绝不跨行号删除既有输出），并仅在 `win32` 显式启用 `windowsPty: { backend: "conpty" }`。
 - **【对应门禁/测试防线】**
   - [desktop/tests/terminal-win-helpers.test.mjs](../desktop/tests/terminal-win-helpers.test.mjs)
   - [desktop/src/renderer/lib/terminal-helpers.ts](../desktop/src/renderer/lib/terminal-helpers.ts)
@@ -169,7 +169,7 @@
 - **【正确解法】**
   1. 配置变更类 IPC 必须遵循**“落盘即返回、建连后台化”**：`PaFleetManager.updateConfig()` 原子落盘并刷新内存状态（先将 `nodeConnecting` / `clientConnecting` 设为 `true`）后立即返回快照给渲染层（单测硬性要求 `< 1000ms`）；
   2. 将 `startNodeConnection` / `startClientConnection` 放到后台异步启动，通过 `.catch(...)` 捕获失败写入脱敏后的 `lastError` 并调用 `emitStateChanged()` 推送 UI；
-  3. 引入单调递增的 `nodeConnectEpoch` / `clientConnectEpoch` 与当前 socket 句柄比对（`isCurrentSocket`）：不仅覆盖 `disconnectNode` / `disconnectFleet` 与 `await` 前后，还覆盖异步建连、重连定时器以及 `openNodeSocketOp` / `openClientSocketOp` 内全部 `ws.addEventListener("open" | "message" | "error" | "close")` 回调，彻底杜绝过期连接晚到错误、断连重连或脏帧污染当前状态。
+  3. 引入单调递增的 `nodeConnectEpoch` / `clientConnectEpoch`、`configUpdateSeq` 并发乱序保护序号，以及 `NodeSocketTarget`（`{ ws, epoch }`）原始连接绑定：不仅覆盖异步建连、重连定时器与 `openNodeSocketOp` / `openClientSocketOp` 内全部 `ws.addEventListener("open" | "message" | "error" | "close")` 回调（`close` 同时核验 `wasCurrentWs` 与 `isStopped()`），还冻结异步 `handleDownlinkCommand` 与 `pushSnapshotNow` 的节点凭证并在发送前二次核验原 socket 与世代存活，防止过期连接、并发改配或跨 Relay 异步回调污染新连接。
 - **【对应门禁/测试防线】**
   - [desktop/src/main/pa-fleet-manager.ts](../desktop/src/main/pa-fleet-manager.ts) & [desktop/src/main/pa-fleet/socket-connect.ts](../desktop/src/main/pa-fleet/socket-connect.ts)
   - [desktop/tests/pa-fleet-manager.test.mjs](../desktop/tests/pa-fleet-manager.test.mjs)（`PaFleetManager.updateConfig 原子写盘后立即返回...` & `P1-5: 连接世代保护阻断旧连接...`）
@@ -464,9 +464,9 @@
   2. **生命周期重置过早**：`.pi/extensions/reliability-harness.ts` 早期在 `agent_end` 末尾立刻调用了 `resetRun()`，清除了 `runCtl.hasRecordedAbort()` 状态标志；随后 Pi 框架在同一次中止收尾中紧接着触发 `agent_settled({ aborted: true })`，看到 `!runCtl.hasRecordedAbort()` 为真，于是再记录一次 `abort_requested`；
   3. **无条件快照与活引用共享缺陷**：`turn_end` 原本每次无条件 `appendEntry` 导致行数刷屏；引入 `createStatePersistController` 节流后，若 `persistedHarnessState()` 直接返回活引用（如 `mission` 对象）且 `flushIfDirty` 只认布尔 `dirty` 而不重新核对完整持久化 JSON，一旦 `turn_end` 写盘清零 `dirty` 后再改 `mission.status = "completed"/"aborted"`，终态就会丢落盘（且若测试 mock `appendEntry` 只存引用不作 `JSON.parse(JSON.stringify(...))` 会掩盖此缺陷）。
 - **【正确解法】**
-  1. 全链路统一 `traceContext`：HTTP 请求头 `x-equaxis-trace-id` / `x-equaxis-parent-span-id` → 子进程启动环境变量 `EQUAXIS_TRACE_ID` / **`EQUAXIS_PARENT_SPAN_ID`** + 常驻/预热（`warmPool.claim`）Pi RPC 通过白名单 `/equaxis-trace context <traceId> [parentSpanId]` 静默热更新 `TelemetryHub.setTraceContext()`（`ObservabilityHub.setTraceContext` 暴露实时 `defaultTraceId`/`defaultParentSpanId`）；`subagent-engine.ts` 先判定 `startsWith("subagent_")` 再补前缀；
-  2. `reliability-harness.ts` 改用 `agentRunEnded` 标记替代在 `agent_end` 过早调用 `resetRun()`，把 `resetRun()` 推迟到 `agent_settled` 判重之后（或下一轮 `turn_start`/`agent_start` 兜底重置），保证每次中止仅写一条 `abort_requested`；
-  3. 通过 `src/harness/session-state.mjs` 实现：`persistedHarnessState()` 对 `mission` 和 `costWarnedThresholds` 浅拷贝消除活引用共享；扩展启动时 `statePersist.reset(state)` 建立首轮基线；`flushIfDirty()` 在 `agent_end`/`agent_settled`/`session_shutdown` 时重新比较 `JSON.stringify(persistedHarnessState(state)) !== lastFullJson` 确保终态 100% 落盘（测试中 mock `appendEntry` 必须序列化快照验证）；同时 `snapshotToolCheckpoint` `catch` 记录脱敏错误，高噪声启动事件降为 `level: "debug"`，`l1-decisions.jsonl` 接入 `createRotatingJsonlStore`。
+  1. 全链路统一 `traceContext`：HTTP 请求头 `x-equaxis-trace-id` / `x-equaxis-parent-span-id` → 子进程启动环境变量 `EQUAXIS_TRACE_ID` / **`EQUAXIS_PARENT_SPAN_ID`** + 常驻/预热（`warmPool.claim`）Pi RPC 经 `createRpcTraceCoordinator` 维护 FIFO `pendingTraceQueue` 并在 `message_start(role === "user")` 时精准消费 `/equaxis-trace context <traceId> [parentSpanId]` 热更新 `TelemetryHub.setTraceContext()`（`get_commands` 探测失败或超时返回未知态不固化否定缓存，空转/非斜杠路径/abort 安全清队）；`subagent-engine.ts` 先判定 `startsWith("subagent_")` 再补前缀；
+  2. `reliability-harness.ts` 改用 `agentRunEnded` 标记替代在 `agent_end` 过早调用 `resetRun()`，把 `resetRun()` 推迟到 `agent_settled` 判重之后（或下一轮 `turn_start`/`agent_start` 兜底重置），配合 `reactivateMissionForRun` / `settleMissionOnAgentSettled` 使自动重试成功与续跑保持 `completed`、退避中断收敛为 `aborted`，防止重复写入 `abort_requested` 或将重试成功错标 `failed`；
+  3. 通过 `src/harness/session-state.mjs` 实现：`persistedHarnessState()` 对 `mission` 和 `costWarnedThresholds` 浅拷贝消除活引用共享；扩展启动时 `statePersist.reset(state)` 建立首轮基线（未初始化跳过仅严格匹配精确异常消息）；`flushIfDirty()` 在 `agent_end`/`agent_settled`/`session_shutdown` 重新比较 `JSON.stringify(persistedHarnessState(state)) !== lastFullJson` 保障终态落盘（测试中以 `JSON.parse(JSON.stringify(...))` 序列化快照验证）；同时 `snapshotToolCheckpoint` `catch` 记录脱敏错误，高噪声启动事件降为 `level: "debug"`，`l1-decisions.jsonl` 接入 `createRotatingJsonlStore`。
 - **【对应门禁/测试防线】**
   - [.pi/extensions/swarm.ts](../.pi/extensions/swarm.ts) & [src/swarm/swarm-manager.mjs](../src/swarm/swarm-manager.mjs) & [packages/observability/span.mjs](../packages/observability/span.mjs)
   - [src/hub-daemon/control-plane.mjs](../src/hub-daemon/control-plane.mjs) & [src/hub-daemon/pi-rpc-backend.mjs](../src/hub-daemon/pi-rpc-backend.mjs) & [src/hub-daemon/managed-sessions.mjs](../src/hub-daemon/managed-sessions.mjs)

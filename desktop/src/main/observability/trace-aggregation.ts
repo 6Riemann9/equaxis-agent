@@ -22,6 +22,9 @@ import {
   computeSpanDepthMap
 } from "./shared.js";
 
+import { findTraceRunById } from "../../shared/observability-id.js";
+export { findTraceRunById };
+
 // 仅真实的用户新输入 / 新请求视为新一轮对话开始；agent_start 在自动重试或可靠性续跑中会复发，不可作为切分点
 const RUN_START_EVENTS = new Set(["input", "agent_requested"]);
 // 仅 agent_settled 表示整轮对话彻底结束；agent_end 在自动重试（退避重连）或续跑中间也会触发，不可提前截断
@@ -144,41 +147,22 @@ function splitTraceIntoRuns(
 }
 
 function deriveStableRunAnchor(items: Array<{ seq: number; ev: RawTelemetryEvent }>): string {
-  let firstEntryId = "";
   let firstSpanId = "";
   let fallbackSpanId = "";
+  let firstEntryId = "";
   let firstSessionId = "";
   let firstTs = "";
-  let firstObjective = "";
-  const eventNames: string[] = [];
+  let firstEventName = "";
 
   for (const { ev } of items) {
     const data = ev.data && typeof ev.data === "object" ? ev.data : {};
     const evName = String(ev.event ?? "");
-    if (eventNames.length < 3 && evName) eventNames.push(evName);
+    if (!firstEventName && evName) firstEventName = evName;
     if (!firstSessionId && typeof ev.sessionId === "string" && ev.sessionId.trim()) {
       firstSessionId = ev.sessionId.trim();
     }
     if (!firstTs && typeof ev.timestamp === "string" && ev.timestamp.trim()) {
       firstTs = ev.timestamp.trim();
-    }
-    if (!firstObjective) {
-      const mObj = typeof data.mission?.objective === "string" ? data.mission.objective.trim() : "";
-      const prompt =
-        evName === "input" && typeof data.text === "string"
-          ? data.text.trim()
-          : typeof data.prompt === "string"
-            ? data.prompt.trim()
-            : "";
-      firstObjective = mObj || prompt;
-    }
-
-    const candidateEntry =
-      (typeof data.messageEntryId === "string" && data.messageEntryId.trim()) ||
-      (typeof data.compactionEntryId === "string" && data.compactionEntryId.trim()) ||
-      "";
-    if (!firstEntryId && candidateEntry) {
-      firstEntryId = candidateEntry;
     }
 
     const candidateSpan =
@@ -194,57 +178,27 @@ function deriveStableRunAnchor(items: Array<{ seq: number; ev: RawTelemetryEvent
         firstSpanId = candidateSpan;
       }
     }
+
+    const candidateEntry =
+      (typeof data.messageEntryId === "string" && data.messageEntryId.trim()) ||
+      (typeof data.compactionEntryId === "string" && data.compactionEntryId.trim()) ||
+      "";
+    if (!firstEntryId && candidateEntry) {
+      firstEntryId = candidateEntry;
+    }
   }
 
-  if (firstEntryId) return `e:${firstEntryId}`;
+  // 优先采用运行启动即就绪的首个 spanId，避免执行途中到达 turn_end.messageEntryId 时发生锚点漂移
   const chosenSpan = firstSpanId || fallbackSpanId;
   if (chosenSpan) return `s:${chosenSpan}`;
+  if (firstEntryId) return `e:${firstEntryId}`;
 
   const digest = crypto
     .createHash("sha256")
-    .update(`${firstSessionId}\n${firstTs}\n${eventNames.join(",")}\n${firstObjective}`)
+    .update(`${firstSessionId}\n${firstTs}\n${firstEventName}`)
     .digest("hex")
     .slice(0, 8);
   return `h:${digest}`;
-}
-
-/**
- * 按稳定 runId、历史 `#N` 序号或裸 traceId 安全匹配单次任务运行；
- * 当给定具体 runId（含 `@` 或 `#`）而该轮已因轮转移除时返回 null，绝不误命中后续轮次。
- */
-export function findTraceRunById(
-  traces: TraceRunSummary[],
-  rawQueryId: string | null | undefined,
-  preferredProjectCwd?: string
-): TraceRunSummary | null {
-  const queryId = String(rawQueryId ?? "").trim();
-  if (!queryId || traces.length === 0) return null;
-
-  const norm = (p?: string): string => (p ? p.replace(/\\/g, "/").toLowerCase() : "");
-  const normPref = norm(preferredProjectCwd);
-
-  const searchPool = (pool: TraceRunSummary[]): TraceRunSummary | null => {
-    const exactRun = pool.find((item) => (item.runId ?? item.traceId) === queryId);
-    if (exactRun) return exactRun;
-
-    const legacyHash = /^(.+)#(\d+)$/.exec(queryId);
-    if (legacyHash) {
-      const [, baseTraceId, rawIdx] = legacyHash;
-      const idxNum = Number(rawIdx);
-      return pool.find((item) => item.traceId === baseTraceId && item.runIndex === idxNum) ?? null;
-    }
-
-    if (!queryId.includes("@")) {
-      return pool.find((item) => item.traceId === queryId) ?? null;
-    }
-    return null;
-  };
-
-  if (normPref) {
-    const sameProjectPool = traces.filter((item) => !item.projectCwd || norm(item.projectCwd) === normPref);
-    return searchPool(sameProjectPool);
-  }
-  return searchPool(traces);
 }
 
 /**

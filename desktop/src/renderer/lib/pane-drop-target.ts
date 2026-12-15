@@ -12,6 +12,8 @@ export interface ResizeDragState {
   startClientX: number;
   startClientY: number;
   active: boolean;
+  minFirstPx?: number;
+  minSecondPx?: number;
 }
 
 /** 工作区窗格拖拽状态 */

@@ -458,7 +458,7 @@ export function spanToOtlpJson(rawSpan, { redactionMode = "full", contentCapture
     });
     return {
       timeUnixNano: msToUnixNanoString(ev.timestampMs),
-      name: ev.name,
+      name: String(stripSourceBodyAndRedact(ev.name, { mode: effectiveRedactionMode }).value),
       attributes: toOtlpAttributes(safeEvAttrs)
     };
   });
@@ -468,7 +468,7 @@ export function spanToOtlpJson(rawSpan, { redactionMode = "full", contentCapture
     traceId: span.traceId,
     spanId: span.spanId,
     ...(span.parentSpanId ? { parentSpanId: span.parentSpanId } : {}),
-    name: span.name,
+    name: String(stripSourceBodyAndRedact(span.name, { mode: effectiveRedactionMode }).value),
     kind: spanKindNumber(span.kind),
     startTimeUnixNano: msToUnixNanoString(span.startedAtMs),
     endTimeUnixNano: msToUnixNanoString(span.endedAtMs),

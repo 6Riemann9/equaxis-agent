@@ -83,7 +83,7 @@ import {
   sanitizeErrorText,
   scrubValueSecrets
 } from "./pa-fleet/shared.js";
-import { openClientSocketOp, openNodeSocketOp } from "./pa-fleet/socket-connect.js";
+import { type NodeSocketTarget, openClientSocketOp, openNodeSocketOp } from "./pa-fleet/socket-connect.js";
 
 export type { PaFleetManagerOptions, PaFleetRuntimeHost };
 
@@ -166,6 +166,7 @@ export class PaFleetManager {
   private pendingLifecycleSessionId: string | undefined;
   private nodeConnectEpoch = 0;
   private clientConnectEpoch = 0;
+  private configUpdateSeq = 0;
   private disposed = false;
 
   constructor(options: PaFleetManagerOptions) {
@@ -350,7 +351,11 @@ export class PaFleetManager {
   }
 
   async updateConfig(params: PaDesktopConfigUpdateInput): Promise<PaStateSnapshot> {
+    const seq = ++this.configUpdateSeq;
     const { configMod, rawNode } = await this.readFullConfig();
+    if (this.disposed || seq !== this.configUpdateSeq) {
+      return await this.getState();
+    }
     const env = this.buildEffectiveEnv();
 
     const nextRelay =
@@ -373,6 +378,9 @@ export class PaFleetManager {
       Array.isArray(params.projects) && params.projects.length > 0
         ? params.projects
         : await this.collectLocalProjects(configMod, rawNode?.projects ?? []);
+    if (this.disposed || seq !== this.configUpdateSeq) {
+      return await this.getState();
+    }
 
     const nextDeviceId =
       params.deviceId !== undefined && String(params.deviceId).trim() !== ""
@@ -426,6 +434,7 @@ export class PaFleetManager {
           );
         } else {
           await this.disconnectNode({ disableAutoConnect: false });
+          if (this.disposed || seq !== this.configUpdateSeq) return await this.getState();
         }
         if (desktop.autoConnectClient) {
           const clientEpoch = ++this.clientConnectEpoch;
@@ -437,10 +446,13 @@ export class PaFleetManager {
           );
         } else {
           await this.disconnectFleet({ disableAutoConnect: false });
+          if (this.disposed || seq !== this.configUpdateSeq) return await this.getState();
         }
       } else {
         await this.disconnectNode({ disableAutoConnect: false });
+        if (this.disposed || seq !== this.configUpdateSeq) return await this.getState();
         await this.disconnectFleet({ disableAutoConnect: false });
+        if (this.disposed || seq !== this.configUpdateSeq) return await this.getState();
       }
     }
 
@@ -651,8 +663,21 @@ export class PaFleetManager {
     return new WebSocket(url, { handshakeTimeout: CONNECT_WAIT_TIMEOUT_MS });
   }
 
-  private sendNodeFrame(frame: Record<string, unknown>): boolean {
-    if (!this.nodeWs || this.nodeWs.readyState !== WebSocket.OPEN) return false;
+  private sendNodeFrameForSocket(
+    ws: WebSocket | null,
+    epoch: number,
+    frame: Record<string, unknown>
+  ): boolean {
+    if (
+      this.disposed ||
+      this.nodeStopped ||
+      epoch !== this.nodeConnectEpoch ||
+      !ws ||
+      this.nodeWs !== ws ||
+      ws.readyState !== WebSocket.OPEN
+    ) {
+      return false;
+    }
     try {
       const json = JSON.stringify(frame);
       if (
@@ -670,15 +695,23 @@ export class PaFleetManager {
           ok: false,
           error: "Command result exceeded 512 KiB transport limit"
         });
-        this.nodeWs.send(oversized);
+        ws.send(oversized);
         return true;
       }
-      this.nodeWs.send(json);
+      ws.send(json);
       return true;
     } catch {
       // catch-ok: WebSocket send errors are handled by reconnect on close
       return false;
     }
+  }
+
+  private sendNodeFrame(frame: Record<string, unknown>, target?: NodeSocketTarget): boolean {
+    return this.sendNodeFrameForSocket(
+      target?.ws ?? this.nodeWs,
+      target?.epoch ?? this.nodeConnectEpoch,
+      frame
+    );
   }
 
   private sendClientFrame(frame: Record<string, unknown>): boolean {
@@ -744,7 +777,7 @@ export class PaFleetManager {
           nodeId: this.activeNodeId,
           events: scrubbed
         };
-        this.sendNodeFrame(outFrame);
+        this.sendNodeFrameForSocket(this.nodeWs, epoch, outFrame);
         this.rtcBridge.broadcastStreamFrame(outFrame, (payload) => this.emitEvent(payload));
       }
     });
@@ -795,8 +828,8 @@ export class PaFleetManager {
           this.cachedProjectsCount = count;
         },
         isConnected: () => this.nodeConnected,
-        sendNodeFrame: (frame) => this.sendNodeFrame(frame),
-        pushSnapshotNow: (force) => this.pushSnapshotNow(force),
+        sendNodeFrame: (frame, target) => this.sendNodeFrame(frame, target),
+        pushSnapshotNow: (force, target) => this.pushSnapshotNow(force, target),
         emitStateChanged: () => this.emitStateChanged(),
         setLastError: (msg) => {
           this.nodeLastError = msg;
@@ -808,7 +841,7 @@ export class PaFleetManager {
           this.snapshotTimer = snapshotTimer;
           this.nodePingTimer = pingTimer;
         },
-        handleDownlinkCommand: (frame) => this.handleDownlinkCommand(frame),
+        handleDownlinkCommand: (frame, target) => this.handleDownlinkCommand(frame, target),
         emitEvent: (payload) => this.emitEvent(payload),
         handleIncomingRtcSignal: (frame) =>
           this.rtcBridge.handleIncomingSignal(frame, this.activeRtcDirectEnabled, (p) => this.emitEvent(p)),
@@ -1303,12 +1336,43 @@ export class PaFleetManager {
     this.indexSyncDebounceTimer.unref?.();
   }
 
-  private createDownlinkContext(): NodeDownlinkContext {
+  private captureBoundNodeSocket(target?: NodeSocketTarget) {
+    const epoch = target?.epoch ?? this.nodeConnectEpoch;
+    const ws = target?.ws ?? this.nodeWs;
+    if (this.disposed || this.nodeStopped || !ws || this.nodeWs !== ws || epoch !== this.nodeConnectEpoch) {
+      return null;
+    }
+    return {
+      ws,
+      epoch,
+      nodeId: this.activeNodeId,
+      token: this.activeToken,
+      approvalSecret: this.activeApprovalSecret
+    };
+  }
+
+  private isBoundNodeAlive(bound: { ws: WebSocket; epoch: number }): boolean {
+    return (
+      !this.disposed &&
+      !this.nodeStopped &&
+      this.nodeConnected &&
+      bound.epoch === this.nodeConnectEpoch &&
+      this.nodeWs === bound.ws
+    );
+  }
+
+  private createDownlinkContext(bound?: {
+    ws: WebSocket;
+    epoch: number;
+    nodeId: string;
+    token: string;
+    approvalSecret: string;
+  }): NodeDownlinkContext {
     return {
       host: this.host,
-      activeNodeId: this.activeNodeId,
-      activeToken: this.activeToken,
-      activeApprovalSecret: this.activeApprovalSecret,
+      activeNodeId: bound ? bound.nodeId : this.activeNodeId,
+      activeToken: bound ? bound.token : this.activeToken,
+      activeApprovalSecret: bound ? bound.approvalSecret : this.activeApprovalSecret,
       paHomeDir: this.paHomeDir,
       piAgentHomeDir: this.piAgentHomeDir,
       knownSessionIds: this.knownSessionIds,
@@ -1316,28 +1380,40 @@ export class PaFleetManager {
       streamBuffer: this.streamRingBuffer,
       prewarm: this.desktopPrewarm,
       loadProtocolModule: () => this.loadProtocolModule(),
-      sendNodeFrame: (frame) => this.sendNodeFrame(frame),
-      emitEvent: (payload) => this.emitEvent(payload),
-      pushSnapshotNow: (force) => this.pushSnapshotNow(force)
+      sendNodeFrame: (frame) =>
+        bound ? this.sendNodeFrameForSocket(bound.ws, bound.epoch, frame) : this.sendNodeFrame(frame),
+      emitEvent: (payload) => {
+        if (bound && !this.isBoundNodeAlive(bound)) return;
+        this.emitEvent(payload);
+      },
+      pushSnapshotNow: (force) =>
+        this.pushSnapshotNow(force, bound ? { ws: bound.ws, epoch: bound.epoch } : undefined)
     };
   }
 
-  async pushSnapshotNow(force = false): Promise<void> {
-    if (this.disposed || !this.nodeConnected) return;
+  async pushSnapshotNow(force = false, target?: NodeSocketTarget): Promise<void> {
+    const bound = this.captureBoundNodeSocket(target);
+    if (!bound || !this.nodeConnected) return;
     try {
-      const { snapshot, digest } = await buildNodeSnapshotData(this.createDownlinkContext());
+      const { snapshot, digest } = await buildNodeSnapshotData(this.createDownlinkContext(bound));
+      if (!this.isBoundNodeAlive(bound)) return;
       if (force || digest !== this.lastSnapshotDigest) {
         this.lastSnapshotDigest = digest;
         this.lastSnapshotAt = new Date().toISOString();
-        this.sendNodeFrame(snapshot);
+        this.sendNodeFrameForSocket(bound.ws, bound.epoch, snapshot);
       }
     } catch (err) {
-      console.warn("[pa-fleet] pushSnapshot failed:", sanitizeErrorText(err, this.activeToken));
+      console.warn("[pa-fleet] pushSnapshot failed:", sanitizeErrorText(err, bound.token));
     }
   }
 
-  private async handleDownlinkCommand(frame: Record<string, unknown>): Promise<void> {
-    await executeNodeDownlinkCommand(this.createDownlinkContext(), frame);
+  private async handleDownlinkCommand(
+    frame: Record<string, unknown>,
+    target?: NodeSocketTarget
+  ): Promise<void> {
+    const bound = this.captureBoundNodeSocket(target);
+    if (!bound) return;
+    await executeNodeDownlinkCommand(this.createDownlinkContext(bound), frame);
   }
 
   async dispose(): Promise<void> {

@@ -22,6 +22,12 @@ import {
   sanitizeErrorText
 } from "./shared.js";
 
+/** 绑定当前 Node Uplink 连接与世代的发送目标 */
+export interface NodeSocketTarget {
+  ws: WebSocket;
+  epoch: number;
+}
+
 /**
  * Node Uplink WebSocket 建立与事件绑定所需宿主接口。
  */
@@ -43,8 +49,8 @@ export interface NodeSocketHost {
   ): Promise<PaNodeProject[]>;
   setCachedProjectsCount(count: number): void;
   isConnected(): boolean;
-  sendNodeFrame(frame: Record<string, unknown>): boolean;
-  pushSnapshotNow(force?: boolean): Promise<void>;
+  sendNodeFrame(frame: Record<string, unknown>, target?: NodeSocketTarget): boolean;
+  pushSnapshotNow(force?: boolean, target?: NodeSocketTarget): Promise<void>;
   emitStateChanged(): Promise<PaStateSnapshot>;
   setLastError(msg: string): void;
   setConnecting(connecting: boolean): void;
@@ -52,7 +58,10 @@ export interface NodeSocketHost {
     snapshotTimer: ReturnType<typeof setInterval>,
     pingTimer: ReturnType<typeof setInterval>
   ): void;
-  handleDownlinkCommand(frame: Record<string, unknown>): Promise<void>;
+  handleDownlinkCommand(
+    frame: Record<string, unknown>,
+    target?: NodeSocketTarget
+  ): Promise<void>;
   emitEvent(payload: PaEventPayload): void;
   handleIncomingRtcSignal(frame: Record<string, unknown>): void;
   onClose(info: { code?: number; settled: boolean; closeError: string }): void;
@@ -169,6 +178,7 @@ export function openNodeSocketOp(
       return;
     }
     host.setWs(ws);
+    const target: NodeSocketTarget = { ws, epoch };
 
     ws.addEventListener("open", () => {
       if (!isCurrentSocket()) return;
@@ -193,9 +203,10 @@ export function openNodeSocketOp(
               hostname: os.hostname(),
               hubVersion: host.hubVersion,
               projects
-            })
+            }),
+            target
           );
-          return host.pushSnapshotNow(true);
+          return host.pushSnapshotNow(true, target);
         })
         .then(() => {
           if (!isCurrentSocket()) {
@@ -215,12 +226,12 @@ export function openNodeSocketOp(
         });
 
       const snapshotTimer = setInterval(() => {
-        if (isCurrentSocket()) void host.pushSnapshotNow(false);
+        if (isCurrentSocket()) void host.pushSnapshotNow(false, target);
       }, host.snapshotIntervalMs);
       snapshotTimer.unref?.();
 
       const nodePingTimer = setInterval(() => {
-        if (isCurrentSocket()) host.sendNodeFrame({ type: "ping", ts: Date.now() });
+        if (isCurrentSocket()) host.sendNodeFrame({ type: "ping", ts: Date.now() }, target);
       }, PING_INTERVAL_MS);
       nodePingTimer.unref?.();
 
@@ -232,13 +243,13 @@ export function openNodeSocketOp(
       const frame = protocolMod.safeParseJsonFrame(normalizeWsMessageData(evt.data));
       if (!frame) return;
       if (frame.type === "cmd_dispatch") {
-        void host.handleDownlinkCommand(frame);
+        void host.handleDownlinkCommand(frame, target);
       } else if (frame.type === "pair_pending" && frame.request && typeof frame.request === "object") {
         host.emitEvent({ type: "pair_pending", request: frame.request as PaPendingPairRequest });
       } else if (frame.type === "rtc_signal") {
         host.handleIncomingRtcSignal(frame);
       } else if (frame.type === "ping") {
-        host.sendNodeFrame({ type: "pong", ts: frame.ts ?? Date.now() });
+        host.sendNodeFrame({ type: "pong", ts: frame.ts ?? Date.now() }, target);
       }
     });
 
@@ -256,10 +267,11 @@ export function openNodeSocketOp(
     });
 
     ws.addEventListener("close", (evt) => {
-      if (host.getWs() === ws) {
+      const wasCurrentWs = host.getWs() === ws;
+      if (wasCurrentWs) {
         host.setWs(null);
       }
-      if (host.isDisposed() || epoch !== host.getEpoch()) {
+      if (host.isDisposed() || host.isStopped() || epoch !== host.getEpoch() || !wasCurrentWs) {
         settleOk();
         return;
       }
@@ -422,10 +434,11 @@ export function openClientSocketOp(
     });
 
     ws.addEventListener("close", (evt) => {
-      if (host.getWs() === ws) {
+      const wasCurrentWs = host.getWs() === ws;
+      if (wasCurrentWs) {
         host.setWs(null);
       }
-      if (host.isDisposed() || epoch !== host.getEpoch()) {
+      if (host.isDisposed() || host.isStopped() || epoch !== host.getEpoch() || !wasCurrentWs) {
         settleOk();
         return;
       }

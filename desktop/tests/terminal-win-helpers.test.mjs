@@ -560,11 +560,27 @@ test("P1-3: 终端单调游标在缓冲满容后完整追回增量，且 ConPTY 
     clearTerminalReplaySnapshot(`tab-cap-${capCase}`);
   }
 
-  // 2) filterConptyReplayFrame：纯清屏+空行帧丢弃，混合真实报错帧剥离清屏序列后保留正文
+  // 2) filterConptyReplayFrame：纯清屏+空行帧与单独 DSR/CPR 帧丢弃；同 row 重复重绘消重；跨行重绘保留所有真实报错
   assert.equal(filterConptyReplayFrame("\x1b[2J\x1b[1;1H\r\n\r\n\r\n\r\n"), "");
+  assert.equal(filterConptyReplayFrame("\x1b[6n"), "");
+  assert.equal(filterConptyReplayFrame("\x1b[?6n"), "");
+  assert.equal(filterConptyReplayFrame("\x1b[1;1R"), "");
+  assert.equal(filterConptyReplayFrame("\x1b[24;80R"), "");
+  assert.equal(
+    filterConptyReplayFrame("\x1b[13;1HPS C:\\repo> \x1b[13;1HPS C:\\repo> echo ok\r\n"),
+    "PS C:\\repo> echo ok\r\n"
+  );
   assert.equal(
     filterConptyReplayFrame("\x1b[2J\x1b[1;1H\x1b[31mError: EACCES\x1b[0m\r\n"),
     "\x1b[31mError: EACCES\x1b[0m\r\n"
   );
   assert.equal(filterConptyReplayFrame("\x1b[32mnormal line\x1b[0m\r\n"), "\x1b[32mnormal line\x1b[0m\r\n");
+
+  // 3) R7 反例：第1行 -> 第2行报错 -> 回到第1行重绘，不得跨第2行把 Error: EACCES 误删
+  const crossRowRaw = "\x1b[1;1HA \x1b[2;1HError: EACCES \x1b[1;1HB";
+  const crossRowSanitized = sanitizeTerminalReplayOutput(crossRowRaw);
+  assert.ok(crossRowSanitized.includes("Error: EACCES"), `实际输出丢失报错: ${crossRowSanitized}`);
+  assert.ok(crossRowSanitized.includes("B"), `实际输出丢失重绘B: ${crossRowSanitized}`);
+  const crossRowFiltered = filterConptyReplayFrame(crossRowRaw);
+  assert.ok(crossRowFiltered.includes("Error: EACCES"), `实时过滤丢失报错: ${crossRowFiltered}`);
 });

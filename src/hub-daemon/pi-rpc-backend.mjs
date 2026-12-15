@@ -15,6 +15,7 @@ import {
   buildPiRpcSpawnArgs,
   countDiffLines,
   createBackendTurnWatchdog,
+  createRpcTraceCoordinator,
   deriveFallbackSessionSignature,
   destroyStreamSafe,
   extractAskUserSkeleton,
@@ -25,9 +26,9 @@ import {
   findMatchingSessionApprovalRule,
   flushPendingApprovalRuleSyncs,
   formatToolOutput,
-  formatTraceSyncKey,
   isApprovalDialogRequest,
   isAskUserDialogRequest,
+  isLeadingSlashCommand,
   listPendingApprovalsSnapshot,
   parseApprovalMetaFallback,
   parseEquaxisStatusPayload,
@@ -40,7 +41,6 @@ import {
   summarizeToolArgs,
   syncInitialModelAndThinking,
   syncPermissionModeViaRpc,
-  syncTraceContextViaRpc,
   tryParseRpcJsonLine,
   waitForPiRpcReady
 } from "./rpc-helpers.mjs";
@@ -85,9 +85,6 @@ export function createDefaultPiRpcSessionBackend({
   let sessionFile;
   let permissionMode = "default";
   let permissionModeSynced = true;
-  let supportsTraceCommand = null;
-  let syncedTraceKey = "";
-  let pendingTraceContext = null;
   let isRunning = false;
   let currentMessageId = null;
   let lastAssistantMessageId = null;
@@ -209,6 +206,8 @@ export function createDefaultPiRpcSessionBackend({
       }
     });
   };
+
+  const traceCtl = createRpcTraceCoordinator({ getIsAlive: () => api.isAlive(), sendRpc });
 
   const handleExtensionUiRequest = (raw) => {
     const reqId = String(raw.id ?? "");
@@ -631,7 +630,9 @@ export function createDefaultPiRpcSessionBackend({
 
     if (type === "message_start") {
       const msg = raw.message;
-      if (msg?.role === "assistant") {
+      if (msg?.role === "user") {
+        traceCtl.onUserMessageStart();
+      } else if (msg?.role === "assistant") {
         const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         currentMessageId = messageId;
         lastAssistantMessageId = messageId;
@@ -799,6 +800,7 @@ export function createDefaultPiRpcSessionBackend({
       abortRequested = false;
       isRunning = false;
       currentMessageId = null;
+      traceCtl.clearQueue();
       reviewToolIds.clear();
       activeTools.clear();
       toolMessageByCallId.clear();
@@ -990,9 +992,7 @@ export function createDefaultPiRpcSessionBackend({
       if ((tc?.parentSpanId || tc?.spanId) && !String(childEnv.EQUAXIS_PARENT_SPAN_ID ?? "").trim()) {
         childEnv.EQUAXIS_PARENT_SPAN_ID = String(tc.parentSpanId ?? tc.spanId).trim();
       }
-      syncedTraceKey = formatTraceSyncKey(tc);
-      supportsTraceCommand = null;
-      pendingTraceContext = null;
+      traceCtl.resetOnStart(tc);
 
       const spawned = spawnImpl(process.execPath, args, {
         cwd: resolvedCwd,
@@ -1157,9 +1157,7 @@ export function createDefaultPiRpcSessionBackend({
       toolMessageByCallId.clear();
       sessionApprovalRules.length = 0;
       pendingApprovalRuleSyncCommands.length = 0;
-      supportsTraceCommand = null;
-      syncedTraceKey = "";
-      pendingTraceContext = null;
+      traceCtl.resetAll();
       isRunning = false;
 
       destroyStreamSafe(target?.stdin);
@@ -1190,12 +1188,13 @@ export function createDefaultPiRpcSessionBackend({
         }
       }
       abortRequested = false;
-      if (!permissionModeSynced && permissionMode && !isRunning && !msgText.trimStart().startsWith("/")) {
+      const isSlashCmd = isLeadingSlashCommand(msgText);
+      if (!permissionModeSynced && permissionMode && !isRunning && !isSlashCmd) {
         await api.setMode(permissionMode).catch((err) => {
           console.warn("[hub-daemon] deferred setMode sync warning:", err instanceof Error ? err.message : String(err));
         });
       }
-      if (pendingApprovalRuleSyncCommands.length > 0 && !isRunning && !msgText.trimStart().startsWith("/")) {
+      if (pendingApprovalRuleSyncCommands.length > 0 && !isRunning && !isSlashCmd) {
         await flushPendingApprovalRuleSyncs({
           pendingCommands: pendingApprovalRuleSyncCommands,
           sendRpc,
@@ -1204,22 +1203,26 @@ export function createDefaultPiRpcSessionBackend({
           activeToken
         });
       }
-      const nextTrace = params?.traceContext ?? pendingTraceContext;
-      if (nextTrace?.traceId) {
-        if (!isRunning && !msgText.trimStart().startsWith("/")) {
-          pendingTraceContext = null;
-          await api.setTraceContext(nextTrace);
-        } else {
-          pendingTraceContext = nextTrace;
-        }
-      }
+      const explicitTrace = params?.traceContext?.traceId ? params.traceContext : null;
+      const tracePrep = await traceCtl.preparePrompt({ isRunning, isSlashCmd, explicitTrace });
       lastPromptResponseSettledCounter = null;
       let startSeqBefore = agentStartCounter;
       let endSeqBefore = agentEndCounter;
       let settledSeqBefore = settledCounter;
-      let { resp, streamingBehavior } = await sendPromptRpcWithAutoSteer(sendRpc, params, isRunning);
-      if (!resp.success) throw new Error(resp.error || "Pi RPC prompt failed");
+      let promptResult;
+      try {
+        promptResult = await sendPromptRpcWithAutoSteer(sendRpc, params, isRunning);
+      } catch (err) {
+        traceCtl.rollbackPromptStart(tracePrep);
+        throw err;
+      }
+      let { resp, streamingBehavior } = promptResult;
+      if (!resp.success) {
+        traceCtl.rollbackPromptStart(tracePrep);
+        throw new Error(resp.error || "Pi RPC prompt failed");
+      }
       let disposition = resp.data?.disposition ?? "started";
+      traceCtl.completePromptDisposition(tracePrep, disposition);
       if (disposition !== "handled" && (disposition === "started" || Boolean(streamingBehavior))) {
         let alreadySettled = settledCounter > settledSeqBefore;
         if (disposition === "queued" && alreadySettled && !isRunning && api.isAlive()) {
@@ -1227,6 +1230,7 @@ export function createDefaultPiRpcSessionBackend({
           const st = stResp?.success ? stResp.data : null;
           if (st && !st.isStreaming && Number(st.pendingMessageCount ?? 0) > 0) {
             await sendRpc({ type: "clear_queue" }, 1000).catch(() => null);
+            await traceCtl.prepareStaleQueueRetry(tracePrep);
             lastPromptResponseSettledCounter = null;
             startSeqBefore = agentStartCounter;
             endSeqBefore = agentEndCounter;
@@ -1237,6 +1241,7 @@ export function createDefaultPiRpcSessionBackend({
               false
             );
             if (!retryRes.resp.success) {
+              traceCtl.rollbackRetryStart();
               throw new Error(retryRes.resp.error || "Pi RPC prompt failed");
             }
             resp = retryRes.resp;
@@ -1304,6 +1309,7 @@ export function createDefaultPiRpcSessionBackend({
         // Keep the timer ref'd while abort awaits responses so mocked/idle subprocesses
         // cannot exit Node's event loop before the pending Promise settles.
         await sendRpc({ type: "clear_queue" }, 500, { refTimer: true }).catch(() => null);
+        traceCtl.clearQueue();
         const resp = await sendRpc({ type: "abort" }, effectiveAbortTimeoutMs, { refTimer: true }).catch(() => null);
         if (resp && resp.success === false) {
           abortRequested = false;
@@ -1330,12 +1336,7 @@ export function createDefaultPiRpcSessionBackend({
       }
     },
     async setTraceContext(traceContext) {
-      if (!traceContext?.traceId) return false;
-      if (!api.isAlive() || isRunning) { pendingTraceContext = traceContext; return false; }
-      const res = await syncTraceContextViaRpc({ sendRpc, traceContext, supportsTraceCommand, syncedTraceKey });
-      supportsTraceCommand = res.supportsTraceCommand;
-      syncedTraceKey = res.traceKey;
-      return res.synced;
+      return await traceCtl.setTraceContext(traceContext, isRunning);
     },
     async setMode(mode) {
       if (permissionMode === mode && permissionModeSynced && api.isAlive()) return true;

@@ -62,6 +62,44 @@ import { aggregateTracesFromEvents, computeTraceDiff, findTraceRunById } from ".
 import { getTraceTranscript } from "./transcript.js";
 import { buildTranscriptFromLlmPayloads, getTraceLlmPayloads } from "./llm-payloads.js";
 
+function normalizeCompareCwd(cwdPath: string): string {
+  const resolved = path.resolve(cwdPath).replace(/\\/g, "/");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function sanitizeRegressionCaseRecord(
+  item: TraceRegressionCase,
+  redactText: (raw: string) => string,
+  fallbackProjectCwd?: string
+): TraceRegressionCase {
+  const {
+    notes: rawNotes,
+    failureSummary: rawFailure,
+    baselineUserPrompt: rawBasePrompt,
+    baselineFinalReply: rawBaseReply,
+    projectCwd: rawCwd,
+    ...rest
+  } = item;
+  const explicitCwd = typeof rawCwd === "string" && rawCwd.trim() ? rawCwd.trim() : undefined;
+  const effectiveCwd = explicitCwd ?? fallbackProjectCwd;
+  const safeName = redactText(item.name ?? "").trim().slice(0, 120) || "redacted-case";
+  const safePrompt = redactText(item.prompt ?? "").slice(0, 8000);
+  const safeNotes = rawNotes?.trim() ? redactText(rawNotes.trim()).slice(0, 1000) : undefined;
+  const safeFailure = rawFailure ? redactText(rawFailure) : undefined;
+  const safeBasePrompt = rawBasePrompt ? clipPreviewText(redactText(rawBasePrompt), 480) : undefined;
+  const safeBaseReply = rawBaseReply ? clipPreviewText(redactText(rawBaseReply), 480) : undefined;
+  return {
+    ...rest,
+    name: safeName,
+    prompt: safePrompt,
+    ...(effectiveCwd ? { projectCwd: effectiveCwd } : {}),
+    ...(safeFailure ? { failureSummary: safeFailure } : {}),
+    ...(safeNotes ? { notes: safeNotes } : {}),
+    ...(safeBasePrompt ? { baselineUserPrompt: safeBasePrompt } : {}),
+    ...(safeBaseReply ? { baselineFinalReply: safeBaseReply } : {})
+  };
+}
+
 function buildSpansFromTraceRun(
   run: TraceRunSummary,
   obsMod: ObservabilityPkgModule,
@@ -100,7 +138,7 @@ function buildSpansFromTraceRun(
     {
       traceId: validTraceId,
       spanId: rootSpanId,
-      name: `equaxis.task:${run.objective.slice(0, 64)}`,
+      name: "equaxis.task",
       kind: "SERVER",
       source: "observability-center",
       sessionId: run.sessionId ?? "",
@@ -313,6 +351,12 @@ export async function listObservabilityTraces(
   let totalSizeBytes = 0;
   let anyExists = false;
 
+  const redactIndexText = (rawText: string): string => {
+    if (!rawText) return "";
+    return String(obsMod.redactWithStats(rawText, { mode: "full" }).value);
+  };
+  const targetCwdNorm = normalizeCompareCwd(resolvedCwd);
+
   for (const src of sources) {
     if (src.telemetrySnap.exists) anyExists = true;
     totalSizeBytes += src.telemetrySnap.sizeBytes;
@@ -327,9 +371,13 @@ export async function listObservabilityTraces(
 
     const regFile = path.join(src.telemetrySnap.dir, REGRESSIONS_FILE_NAME);
     for (const reg of readRegressionsFileSafe(regFile)) {
+      const explicitCwd = typeof reg.projectCwd === "string" && reg.projectCwd.trim() ? reg.projectCwd.trim() : "";
+      if (!params.allProjects && explicitCwd && normalizeCompareCwd(explicitCwd) !== targetCwdNorm) {
+        continue;
+      }
       if (seenRegIds.has(reg.id)) continue;
       seenRegIds.add(reg.id);
-      regressions.push({ ...reg, projectCwd: src.cwd });
+      regressions.push(sanitizeRegressionCaseRecord(reg, redactIndexText, src.cwd));
     }
   }
 
@@ -590,9 +638,13 @@ export async function saveTraceRegressionCase(
       updatedAt: now
     };
 
-    const updated = [nextCase, ...existing.filter((item) => item.id !== nextCase.id)].slice(0, MAX_REGRESSION_CASES);
+    const cleanedExisting = existing
+      .filter((item) => item.id !== nextCase.id)
+      .map((item) => sanitizeRegressionCaseRecord(item, redactIndexText));
+    const updated = [nextCase, ...cleanedExisting].slice(0, MAX_REGRESSION_CASES);
     atomicWriteJsonFile(regressionsFile, { version: 1, updatedAt: now, cases: updated });
-    return updated;
+    const targetCwdNorm = normalizeCompareCwd(resolvedCwd);
+    return updated.filter((item) => !item.projectCwd || normalizeCompareCwd(item.projectCwd) === targetCwdNorm);
   });
 }
 
@@ -606,7 +658,15 @@ export async function deleteTraceRegressionCase(
   const id = String(params.id ?? "").trim();
   if (!id) throw new Error("Regression case id is required");
 
-  const snapshot = await listObservabilityTraces(ctx, { cwd: params.cwd });
+  const resolvedCwd = path.resolve(params.cwd);
+  const [snapshot, obsMod] = await Promise.all([
+    listObservabilityTraces(ctx, { cwd: resolvedCwd }),
+    importRepoModule<ObservabilityPkgModule>("packages/observability/index.mjs", ctx.repoRoot)
+  ]);
+  const redactIndexText = (rawText: string): string => {
+    if (!rawText) return "";
+    return String(obsMod.redactWithStats(rawText, { mode: "full" }).value);
+  };
   const regressionsDir = path.dirname(snapshot.telemetryFile);
   const regressionsFile = path.join(regressionsDir, REGRESSIONS_FILE_NAME);
   if (!fs.existsSync(regressionsFile)) return [];
@@ -614,7 +674,9 @@ export async function deleteTraceRegressionCase(
   return await withFileLease(`${regressionsFile}.lock`, async () => {
     const existing = readRegressionsFileSafe(regressionsFile);
     const removedCases = existing.filter((item) => item.id === id);
-    const updated = existing.filter((item) => item.id !== id);
+    const updated = existing
+      .filter((item) => item.id !== id)
+      .map((item) => sanitizeRegressionCaseRecord(item, redactIndexText));
     atomicWriteJsonFile(regressionsFile, { version: 1, updatedAt: new Date().toISOString(), cases: updated });
 
     const snapshotsDir = path.join(regressionsDir, EVAL_SNAPSHOTS_DIR_NAME);
@@ -1303,7 +1365,7 @@ export async function replayTraceTask(
     sessionId: session.id,
     sessionPath: session.path,
     ...(input.baselineTraceId ? { baselineTraceId: input.baselineTraceId } : {}),
-    ...(newTrace ? { newTraceId: newTrace.traceId } : {}),
+    ...(newTrace ? { newTraceId: newTrace.runId ?? newTrace.traceId } : {}),
     durationMs,
     costUsd: Number(Math.max(costUsd, newTrace?.costUsd ?? 0).toFixed(6)),
     usage: {

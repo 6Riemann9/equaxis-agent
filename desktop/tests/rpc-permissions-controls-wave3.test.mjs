@@ -69,7 +69,27 @@ const [
 
 function makeTempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 40 }));
+  t.after(async () => {
+    for (let i = 0; i < 25; i++) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+        return;
+      } catch (err) {
+        if (err?.code !== "EPERM" && err?.code !== "EBUSY") {
+          throw err;
+        }
+        if (i === 24) {
+          try {
+            fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+          } catch {
+            // catch-ok: Windows 并发测试下已终止孙进程的临时目录句柄释放偶发延迟
+          }
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+    }
+  });
   return dir;
 }
 

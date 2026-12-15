@@ -37,8 +37,18 @@ export function formatTraceSyncKey(traceContext) {
 }
 
 /**
+ * 仅把严格形态的 `/command` 视作斜杠命令，避免 `/tmp/foo.txt`、`/etc/hosts` 等路径文本被误判跳过同步。
+ */
+export function isLeadingSlashCommand(text) {
+  const trimmed = String(text ?? "").trimStart();
+  if (!trimmed.startsWith("/")) return false;
+  const firstToken = trimmed.slice(1).split(/\s/, 1)[0] ?? "";
+  return Boolean(firstToken) && !firstToken.includes("/");
+}
+
+/**
  * 通过 Pi RPC 的 `get_commands` + `/equaxis-trace context <traceId> [parentSpanId]`
- * 将本轮追踪上下文热同步到常驻或预热的子进程中（仅支持该命令且上下文变化时下发）。
+ * 将本轮追踪上下文热同步到常驻或预热的子进程中（仅支持扩展级命令且处置为 handled 时确认成功）。
  */
 export async function syncTraceContextViaRpc({
   sendRpc,
@@ -59,12 +69,21 @@ export async function syncTraceContextViaRpc({
   let supported = supportsTraceCommand;
   if (supported === null) {
     const cmdsResp = await sendRpc({ type: "get_commands" }, 3000).catch(() => null);
+    if (!cmdsResp?.success) {
+      // 超时或探测失败不固化否定缓存，允许下次请求恢复重新探测
+      return { synced: false, supportsTraceCommand: null, traceKey: syncedTraceKey };
+    }
     const rawCommands = Array.isArray(cmdsResp?.data?.commands)
       ? cmdsResp.data.commands
       : Array.isArray(cmdsResp?.data)
         ? cmdsResp.data
         : [];
-    supported = rawCommands.some((c) => String(c?.name ?? "").replace(/^\//, "") === "equaxis-trace");
+    supported = rawCommands.some((c) => {
+      const name = String(c?.name ?? "").replace(/^\//, "");
+      if (name !== "equaxis-trace") return false;
+      if (c?.source !== undefined && String(c.source) !== "extension") return false;
+      return true;
+    });
   }
   if (!supported) {
     return { synced: false, supportsTraceCommand: false, traceKey: syncedTraceKey };
@@ -74,11 +93,124 @@ export async function syncTraceContextViaRpc({
     ? `/equaxis-trace context ${traceId} ${parentSpanId}`
     : `/equaxis-trace context ${traceId}`;
   const resp = await sendRpc({ type: "prompt", message: cmd }, 5000).catch(() => null);
-  const ok = Boolean(resp?.success);
+  const disposition = resp?.data?.disposition;
+  const ok = Boolean(resp?.success) && (disposition === undefined || disposition === "handled");
   return {
     synced: ok,
     supportsTraceCommand: true,
     traceKey: ok ? nextKey : syncedTraceKey
+  };
+}
+
+/**
+ * 协调单个 Pi RPC 会话在空闲/运行中/排队消费时的 FIFO Trace 上下文同步状态机。
+ */
+export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 64 }) {
+  let supportsTraceCommand = null;
+  let syncedTraceKey = "";
+  const pendingTraceQueue = [];
+  let unconsumedInitialUserMsgs = 0;
+
+  const syncImmediate = async (traceContext) => {
+    if (!getIsAlive() || !traceContext?.traceId) return false;
+    const res = await syncTraceContextViaRpc({
+      sendRpc,
+      traceContext,
+      supportsTraceCommand,
+      syncedTraceKey
+    });
+    supportsTraceCommand = res.supportsTraceCommand;
+    syncedTraceKey = res.traceKey;
+    return res.synced;
+  };
+
+  const dropToken = (token) => {
+    if (!token) return;
+    const idx = pendingTraceQueue.indexOf(token);
+    if (idx !== -1) pendingTraceQueue.splice(idx, 1);
+  };
+
+  const enqueueTrace = (traceContext) => {
+    const token = { traceContext: traceContext?.traceId ? traceContext : null };
+    if (pendingTraceQueue.length >= maxQueueSize) pendingTraceQueue.shift();
+    pendingTraceQueue.push(token);
+    return token;
+  };
+
+  return {
+    resetOnStart(initialTraceContext) {
+      syncedTraceKey = formatTraceSyncKey(initialTraceContext);
+      supportsTraceCommand = null;
+      pendingTraceQueue.length = 0;
+      unconsumedInitialUserMsgs = 0;
+    },
+    resetAll() {
+      supportsTraceCommand = null;
+      syncedTraceKey = "";
+      pendingTraceQueue.length = 0;
+      unconsumedInitialUserMsgs = 0;
+    },
+    clearQueue() {
+      pendingTraceQueue.length = 0;
+      unconsumedInitialUserMsgs = 0;
+    },
+    onUserMessageStart() {
+      if (unconsumedInitialUserMsgs > 0) {
+        unconsumedInitialUserMsgs -= 1;
+        return;
+      }
+      if (pendingTraceQueue.length > 0) {
+        const queued = pendingTraceQueue.shift();
+        if (queued?.traceContext) {
+          void syncImmediate(queued.traceContext).catch(() => false);
+        }
+      }
+    },
+    async preparePrompt({ isRunning, isSlashCmd, explicitTrace }) {
+      const state = { queuedToken: null, countedInitialUser: false, explicitTrace };
+      if (!isRunning && !isSlashCmd) {
+        pendingTraceQueue.length = 0;
+        if (explicitTrace) await syncImmediate(explicitTrace);
+        unconsumedInitialUserMsgs += 1;
+        state.countedInitialUser = true;
+      } else if (!isSlashCmd && isRunning) {
+        state.queuedToken = enqueueTrace(explicitTrace);
+      }
+      return state;
+    },
+    rollbackPromptStart(prep) {
+      dropToken(prep.queuedToken);
+      if (prep.countedInitialUser && unconsumedInitialUserMsgs > 0) {
+        unconsumedInitialUserMsgs -= 1;
+      }
+    },
+    completePromptDisposition(prep, disposition) {
+      if (disposition === "handled") {
+        this.rollbackPromptStart(prep);
+      } else if (disposition === "started" && prep.queuedToken) {
+        dropToken(prep.queuedToken);
+        if (prep.explicitTrace) {
+          void syncImmediate(prep.explicitTrace).catch(() => false);
+        }
+      }
+    },
+    async prepareStaleQueueRetry(prep) {
+      dropToken(prep.queuedToken);
+      pendingTraceQueue.length = 0;
+      if (prep.explicitTrace) await syncImmediate(prep.explicitTrace);
+      unconsumedInitialUserMsgs += 1;
+    },
+    rollbackRetryStart() {
+      if (unconsumedInitialUserMsgs > 0) unconsumedInitialUserMsgs -= 1;
+    },
+    async setTraceContext(traceContext, isRunning) {
+      if (!traceContext?.traceId || !getIsAlive()) return false;
+      if (isRunning) {
+        enqueueTrace(traceContext);
+        return false;
+      }
+      return await syncImmediate(traceContext);
+    }
   };
 }
 

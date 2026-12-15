@@ -478,15 +478,21 @@ test("createOtlpHttpExporter enforces redaction even when redactionMode=disabled
   exporter.enqueueSpan({
     traceId: "c".repeat(32),
     spanId: "d".repeat(16),
-    name: "redaction-enforced-span",
+    name: `task ${secret}`,
     statusMessage: `failed with ${secret}`,
+    events: [{ timestampMs: Date.now(), name: `event ${secret}`, attributes: {} }],
     attributes: { apiKey: secret }
   });
   const res = await exporter.flush();
   assert.equal(res.ok, true);
   assert.equal(sentBodies.length, 1);
   assert.doesNotMatch(sentBodies[0], /otlp_never_disable_redaction_8888/);
-  assert.match(sentBodies[0], /\[REDACTED\]/);
+  const parsedBody = JSON.parse(sentBodies[0]);
+  const exportedSpan = parsedBody.resourceSpans[0].scopeSpans[0].spans[0];
+  assert.match(exportedSpan.name, /\[REDACTED\]/);
+  assert.doesNotMatch(exportedSpan.name, /otlp_never_disable_redaction_8888/);
+  assert.match(exportedSpan.events[0].name, /\[REDACTED\]/);
+  assert.doesNotMatch(exportedSpan.events[0].name, /otlp_never_disable_redaction_8888/);
 });
 
 test("harness-panel subscribes to shared TelemetryHub, keeps input metadata-only, and links chat/tool spans under turn span", async (t) => {
