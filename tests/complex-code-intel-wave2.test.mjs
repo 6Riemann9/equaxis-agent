@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { withIsolatedHome } from "./helpers/isolated-home.mjs";
 
 let suiteHome;
@@ -120,12 +121,23 @@ test("Wave 2: CodeGraph fixes isIndexFresh default now, indexes non-src + aliase
 });
 
 test("Wave 2: LSP canonicalFileUri fixes Windows drive/encoding mismatch, batch sync pushes all files before collecting, and unavailable cache expires by TTL", async (t) => {
-  // 1) Windows URI 盘符大小写和 %3A 规范化
+  // 1) Windows URI 盘符大小写和 %3A 规范化，以及 ~/%7E、空格/%20、非 ASCII 与畸形百分号回退
   assert.equal(canonicalFileUri("file:///D:/proj/a.ts"), "file:///d:/proj/a.ts");
   assert.equal(canonicalFileUri("file:///d%3A/proj/a.ts"), "file:///d:/proj/a.ts");
   assert.equal(canonicalFileUri("file:///D%3a/proj/a.ts"), "file:///d:/proj/a.ts");
+  const winRawPath = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\lsp pool\\app.ts";
+  const winEncodedUri = "file:///C:/Users/RUNNER%7E1/AppData/Local/Temp/lsp%20pool/app.ts";
+  assert.equal(canonicalFileUri(winRawPath), canonicalFileUri(winEncodedUri));
+  assert.equal(canonicalFileUri(winRawPath), "file:///c:/Users/RUNNER~1/AppData/Local/Temp/lsp pool/app.ts");
+  if (process.platform === "win32") {
+    assert.equal(canonicalFileUri(pathToFileURL(winRawPath).href), canonicalFileUri(winRawPath));
+  }
+  const winUnicodeRaw = "C:\\Users\\测试 目录\\app~1.ts";
+  const winUnicodeUri = "file:///C:/Users/%E6%B5%8B%E8%AF%95%20%E7%9B%AE%E5%BD%95/app%7E1.ts";
+  assert.equal(canonicalFileUri(winUnicodeRaw), canonicalFileUri(winUnicodeUri));
+  assert.equal(canonicalFileUri("file:///D:/proj/%ZZ.ts"), "file:///d:/proj/%ZZ.ts");
 
-  // 2) LspClient 在服务端返回编码盘符 URI 时仍能准确命中诊断
+  // 2) LspClient 在服务端返回编码盘符/8.3 URI 时仍能准确命中诊断
   const mem = createMemoryLspTransport({});
   const client = new LspClient(mem.client, { rootUri: "file:///D:/proj" });
   mem.server.send({
@@ -133,9 +145,17 @@ test("Wave 2: LSP canonicalFileUri fixes Windows drive/encoding mismatch, batch 
     method: "textDocument/publishDiagnostics",
     params: { uri: "file:///d%3A/proj/a.ts", diagnostics: [{ severity: 1, message: "Type mismatch" }] }
   });
+  mem.server.send({
+    jsonrpc: "2.0",
+    method: "textDocument/publishDiagnostics",
+    params: { uri: winEncodedUri, diagnostics: [{ severity: 1, message: "8.3 space mismatch fixed" }] }
+  });
   const got = client.getDiagnostics("file:///D:/proj/a.ts");
   assert.equal(got.length, 1);
   assert.equal(got[0].message, "Type mismatch");
+  const gotWin = client.getDiagnostics(winRawPath);
+  assert.equal(gotWin.length, 1);
+  assert.equal(gotWin[0].message, "8.3 space mismatch fixed");
 
   // 3) 两阶段批量同步：先收到全部文件 didChange+didSave 后再发出诊断，不产生串行竞态
   const root = mkTempDir(t, "eq-wave2-lsp-");

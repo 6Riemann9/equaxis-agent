@@ -15,8 +15,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(desktopRoot, "..");
 
+const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(cacheBaseDir, { recursive: true });
 const tmpBuildDir = fs.mkdtempSync(
-  path.join(os.tmpdir(), `equaxis-teleport-service-test-${process.pid}-`)
+  path.join(cacheBaseDir, `equaxis-teleport-service-test-${process.pid}-`)
 );
 process.on("exit", () => {
   try {

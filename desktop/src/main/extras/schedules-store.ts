@@ -28,10 +28,19 @@ function withScheduleWriteLock<T>(schedulesFile: string, fn: () => Promise<T>): 
   return next;
 }
 
+function canonicalComparePath(p: string): string {
+  const resolved = path.resolve(p);
+  let real = resolved;
+  try {
+    real = fs.realpathSync.native(resolved);
+  } catch {
+    // catch-ok: 目标目录尚不存在时回落 path.resolve 结果参与路径比对
+  }
+  return process.platform === "win32" ? real.toLowerCase() : real;
+}
+
 function sameResolvedPath(left: string, right: string): boolean {
-  const a = path.resolve(left);
-  const b = path.resolve(right);
-  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  return canonicalComparePath(left) === canonicalComparePath(right);
 }
 
 export interface ScheduleOverrideEntry {

@@ -433,7 +433,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     if (submittingRef.current && !snap.isQueueEligible) return;
     if (mode === "code" && !snap.liveSessionId) {
       const state = useDesktopStore.getState();
-      if (!createSidebarWorkspaceFilter(state.registeredProjects)(state.cwd)) {
+      if (!createSidebarWorkspaceFilter(state.registeredProjects, state.worktrees)(state.cwd)) {
         state.setProjectModalOpen(true);
         return;
       }
