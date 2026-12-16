@@ -748,10 +748,6 @@ export function decodeBase64ToUint8Array(base64: string): Uint8Array {
   return bytes;
 }
 
-export function decodeBase64ToUtf8(base64: string): string {
-  return new TextDecoder().decode(decodeBase64ToUint8Array(base64));
-}
-
 const windowPrimaryByApi = new WeakMap<object, boolean>();
 
 function hasWindowScopeLaunchParams(search?: string): boolean {

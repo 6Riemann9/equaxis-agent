@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef } from "react";
+import { useMemo, useRef } from "react";
 import type React from "react";
 
 export interface ImeKeyEventLike {
@@ -191,23 +191,4 @@ export function isImeEventActive(
 ): boolean {
   if (isImeComposingKeyEvent(event)) return true;
   return lastCompositionEndAt > 0 && now - lastCompositionEndAt < IME_COMPOSITION_GRACE_MS;
-}
-
-/**
- * 轻量 `onCompositionEnd` 宽限守卫 Hook：配合列表检索框、快捷表单等不需要完整 Esc-Blur 状态的控件使用。
- */
-export function useImeCompositionGuard() {
-  const lastCompositionEndRef = useRef(0);
-
-  const onCompositionEnd = useCallback(() => {
-    lastCompositionEndRef.current = Date.now();
-  }, []);
-
-  const isComposingOrGrace = useCallback(
-    (event: ImeKeyEventLike | null | undefined): boolean =>
-      isImeEventActive(event, lastCompositionEndRef.current),
-    []
-  );
-
-  return { onCompositionEnd, isComposingOrGrace };
 }

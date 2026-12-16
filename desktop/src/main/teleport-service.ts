@@ -310,14 +310,6 @@ export function validateTeleportTarget(rawTarget: unknown, label: string = "targ
   }
 }
 
-export function validateTeleportExpectedSeq(rawExpectedSeq: unknown): number | undefined {
-  try {
-    return teleportProtocol.validateExpectedSeq(rawExpectedSeq);
-  } catch (error) {
-    throw mapTeleportError(error);
-  }
-}
-
 /**
  * 脱敏潜在明文凭据，杜绝密钥或 Token 落盘或出现在命令文本中。
  */

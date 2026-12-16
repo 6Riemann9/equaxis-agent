@@ -208,17 +208,6 @@ export function resolveRealOrResolved(targetPath: string): string {
   }
 }
 
-export function isSameOrInsidePathNormalized(
-  rootDir: string,
-  candidatePath: string
-): boolean {
-  const normRoot = normalizePathForCompare(resolveRealOrResolved(rootDir));
-  const normCandidate = normalizePathForCompare(resolveRealOrResolved(candidatePath));
-  const rel = path.relative(normRoot, normCandidate);
-  if (rel === "") return true;
-  return !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
 export function getPiSessionsRootDir(piUserHomeDir?: string): string {
   return resolveRealOrResolved(path.join(resolvePiAgentDir(piUserHomeDir), "sessions"));
 }
@@ -562,13 +551,6 @@ export function removeProjectsFromRegistry(
     writeProjectRegistry(next, projectsFile);
   }
   return { removedPaths, projects: sortProjects(next) };
-}
-
-export function removeProjectFromRegistry(
-  projectPath: string,
-  projectsFile: string = defaultProjectsFilePath()
-): StoredProjectRecord[] {
-  return removeProjectsFromRegistry({ projectPath }, projectsFile).projects;
 }
 
 /**

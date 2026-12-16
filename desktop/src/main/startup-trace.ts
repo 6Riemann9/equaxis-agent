@@ -238,11 +238,3 @@ export function markStartupStage(
 ): boolean {
   return defaultStartupTracer.mark(stage, options);
 }
-
-export function getStartupTraceSnapshot(): StartupTraceSnapshot {
-  return defaultStartupTracer.snapshot();
-}
-
-export function resetStartupTraceForTests(): void {
-  defaultStartupTracer.reset();
-}

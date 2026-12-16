@@ -5,17 +5,6 @@ import path from "node:path";
  * Electron 主进程窗口壳层与远程通知编码辅助函数，保持 main/index.ts 精简可读。
  */
 
-export interface TitleBarOverlayColors {
-  color: string;
-  symbolColor: string;
-}
-
-export function resolveTitleBarOverlayColors(isDark: boolean): TitleBarOverlayColors {
-  return isDark
-    ? { color: "#141722", symbolColor: "#ECE9E2" }
-    : { color: "#F6F5F0", symbolColor: "#222731" };
-}
-
 /**
  * 托盘点击切换规则：仅当窗口可见且当前处于聚焦状态时才隐藏；
  * 若窗口在后台未聚焦或被最小化，点击托盘始终恢复显示并前置聚焦。
