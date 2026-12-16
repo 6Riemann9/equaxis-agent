@@ -941,3 +941,39 @@ test("removing a project hides its history even when pinned, nested, active or r
   }
   assert.equal(sessions.length,7);
 });
+
+test("createSidebarWorkspaceFilter recognizes linked sibling worktrees of registered projects while rejecting unowned repos", async () => {
+  const { sidebarProjects: lib } = await loadLibModules();
+  const mainRepo = makeProject({ id: "p-main", path: "D:/work/repo" });
+  const siblingWt = "D:/work/repo-wt-feat-e2e-wt-exit";
+  const unrelatedWt = "D:/other/external-wt-branch";
+
+  const ownedFilter = lib.createSidebarWorkspaceFilter(
+    [mainRepo],
+    [
+      { path: "D:/work/repo", branch: "main", head: "aaa", isMain: true, dirty: false },
+      { path: siblingWt, branch: "feat/e2e-wt-exit", head: "bbb", isMain: false, dirty: false }
+    ]
+  );
+  assert.equal(ownedFilter("D:/work/repo"), true);
+  assert.equal(ownedFilter(siblingWt), true);
+  assert.equal(ownedFilter(unrelatedWt), false);
+
+  // When main worktree does NOT belong to any registered project, sibling worktrees are still rejected
+  const foreignFilter = lib.createSidebarWorkspaceFilter(
+    [mainRepo],
+    [
+      { path: "D:/other/external", branch: "main", head: "ccc", isMain: true, dirty: false },
+      { path: unrelatedWt, branch: "feat/x", head: "ddd", isMain: false, dirty: false }
+    ]
+  );
+  assert.equal(foreignFilter(unrelatedWt), false);
+  assert.equal(foreignFilter("D:/other/external"), false);
+
+  // Empty/non-main-only worktree list does not authorize unrelated workspace
+  const noMainFilter = lib.createSidebarWorkspaceFilter(
+    [mainRepo],
+    [{ path: siblingWt, branch: "feat/e2e-wt-exit", head: "bbb", isMain: false, dirty: false }]
+  );
+  assert.equal(noMainFilter(siblingWt), false);
+});

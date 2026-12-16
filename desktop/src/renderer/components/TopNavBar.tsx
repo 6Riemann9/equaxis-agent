@@ -95,6 +95,7 @@ export const TopNavBar: React.FC = () => {
   const permissionNotice = useDesktopStore((s) => s.permissionNotice);
   const cwd = useDesktopStore((s) => s.cwd);
   const registeredProjects = useDesktopStore((s) => s.registeredProjects);
+  const worktrees = useDesktopStore((s) => s.worktrees);
   const gitBranch = useDesktopStore((s) => s.gitStatus?.branch ?? "");
   const harnessSnapshot = useDesktopStore((s) => s.harnessSnapshot);
 
@@ -229,8 +230,8 @@ export const TopNavBar: React.FC = () => {
   }, [registeredProjects]);
 
   const projectCwd = useMemo(
-    () => createSidebarWorkspaceFilter(registeredProjects)(cwd) ? cwd : "",
-    [cwd, registeredProjects]
+    () => createSidebarWorkspaceFilter(registeredProjects, worktrees)(cwd) ? cwd : "",
+    [cwd, registeredProjects, worktrees]
   );
   const currentProjectLabel = useMemo(() => {
     if (projectCwd) {

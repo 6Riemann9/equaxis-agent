@@ -1,5 +1,6 @@
 import type {
   DesktopSessionInfo,
+  GitWorktreeInfo,
   RegisteredProjectItem,
   SessionMetaOverride
 } from "@shared/protocol";
@@ -285,19 +286,36 @@ export function listSidebarSessions(
   sessions: readonly DesktopSessionInfo[],
   meta: Record<string, SessionMetaOverride>,
   mode: SessionMode,
-  registeredProjects: readonly RegisteredProjectItem[]
+  registeredProjects: readonly RegisteredProjectItem[],
+  worktrees: readonly Pick<GitWorktreeInfo, "path" | "isMain">[] = []
 ) {
   const candidates = filterSessionsByMode(sessions, meta, mode);
   if (mode === "chat") return candidates;
-  const isVisible = createSidebarWorkspaceFilter(registeredProjects);
+  const isVisible = createSidebarWorkspaceFilter(registeredProjects, worktrees);
   return candidates.filter(session => isVisible(session.cwd));
 }
 
-export function createSidebarWorkspaceFilter(registeredProjects: readonly RegisteredProjectItem[] = []) {
+export function createSidebarWorkspaceFilter(
+  registeredProjects: readonly RegisteredProjectItem[] = [],
+  worktrees: readonly Pick<GitWorktreeInfo, "path" | "isMain">[] = []
+) {
   const roots = new Set(registeredProjects
     .filter(project => project.exists && !isInternalWorktreePath(project.path) &&
       !isInternalCompanionWorkspacePath(project.path))
     .map(project => normalizeProjectPathKey(project.path)).filter(Boolean));
+  if (worktrees.length > 0 && roots.size > 0) {
+    const mainWorktreeRegistered = worktrees.some((wt) => {
+      if (!wt?.isMain) return false;
+      const key = normalizeProjectPathKey(wt.path);
+      return Boolean(key && roots.has(key));
+    });
+    if (mainWorktreeRegistered) {
+      for (const wt of worktrees) {
+        const wtKey = normalizeProjectPathKey(wt?.path ?? "");
+        if (wtKey) roots.add(wtKey);
+      }
+    }
+  }
   const keys = [...roots].sort((a, b) => b.length - a.length);
   return (cwd: string) => {
     const key = normalizeProjectPathKey(cwd);
