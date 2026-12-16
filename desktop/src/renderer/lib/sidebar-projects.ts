@@ -299,10 +299,26 @@ export function createSidebarWorkspaceFilter(
   registeredProjects: readonly RegisteredProjectItem[] = [],
   worktrees: readonly Pick<GitWorktreeInfo, "path" | "isMain">[] = []
 ) {
-  const roots = new Set(registeredProjects
-    .filter(project => project.exists && !isInternalWorktreePath(project.path) &&
-      !isInternalCompanionWorkspacePath(project.path))
-    .map(project => normalizeProjectPathKey(project.path)).filter(Boolean));
+  const roots = new Set<string>();
+  for (const project of registeredProjects) {
+    if (
+      !project.exists ||
+      isInternalWorktreePath(project.path) ||
+      isInternalCompanionWorkspacePath(project.path)
+    ) {
+      continue;
+    }
+    const key = normalizeProjectPathKey(project.path);
+    if (key) roots.add(key);
+    if (
+      project.canonicalPath &&
+      !isInternalWorktreePath(project.canonicalPath) &&
+      !isInternalCompanionWorkspacePath(project.canonicalPath)
+    ) {
+      const canonKey = normalizeProjectPathKey(project.canonicalPath);
+      if (canonKey) roots.add(canonKey);
+    }
+  }
   if (worktrees.length > 0 && roots.size > 0) {
     const mainWorktreeRegistered = worktrees.some((wt) => {
       if (!wt?.isMain) return false;
@@ -672,6 +688,7 @@ export function buildSidebarProjectGroups(
 
   const activeNormKey = normalizeProjectPathKey(activeCwd);
   const groupByNormPath = new Map<string, SidebarProjectGroup>();
+  const aliasGroupByNormPath = new Map<string, SidebarProjectGroup>();
 
   // 1. 收集所有有效已注册项目（自动过滤已失效项目并按规范化路径去重）
   for (const project of registeredProjects) {
@@ -680,24 +697,37 @@ export function buildSidebarProjectGroups(
     if (!normPath || isInternalWorktreePath(normPath) || isInternalCompanionWorkspacePath(normPath)) {
       continue;
     }
+    const canonNorm =
+      project.canonicalPath &&
+      !isInternalWorktreePath(project.canonicalPath) &&
+      !isInternalCompanionWorkspacePath(project.canonicalPath)
+        ? normalizeProjectPathKey(project.canonicalPath)
+        : "";
+    const matchesActive = Boolean(
+      activeNormKey && (normPath === activeNormKey || (canonNorm && canonNorm === activeNormKey))
+    );
 
     const existing = groupByNormPath.get(normPath);
     if (existing) {
       existing.pinned = existing.pinned || Boolean(project.pinned);
+      existing.isActiveProject = existing.isActiveProject || matchesActive;
       if (project.lastOpenedAt > existing.lastOpenedAt) {
         existing.lastOpenedAt = project.lastOpenedAt;
+      }
+      if (canonNorm && canonNorm !== normPath && !aliasGroupByNormPath.has(canonNorm)) {
+        aliasGroupByNormPath.set(canonNorm, existing);
       }
       continue;
     }
 
     const label = project.name?.trim() || extractBasename(project.path);
-    groupByNormPath.set(normPath, {
+    const group: SidebarProjectGroup = {
       key: project.id || normPath,
       kind: "project",
       label,
       path: project.path,
       exists: true,
-      isActiveProject: Boolean(activeNormKey && normPath === activeNormKey),
+      isActiveProject: matchesActive,
       pinned: Boolean(project.pinned),
       lastOpenedAt:
         typeof project.lastOpenedAt === "number" && Number.isFinite(project.lastOpenedAt)
@@ -709,23 +739,27 @@ export function buildSidebarProjectGroups(
       swarmItems: [],
       swarmRunningCount: 0,
       registeredProject: project
-    });
+    };
+    groupByNormPath.set(normPath, group);
+    if (canonNorm && canonNorm !== normPath && !aliasGroupByNormPath.has(canonNorm)) {
+      aliasGroupByNormPath.set(canonNorm, group);
+    }
   }
 
+  const allProjectKeysDesc = Array.from(
+    new Set([...groupByNormPath.keys(), ...aliasGroupByNormPath.keys()])
+  ).sort((a, b) => b.length - a.length);
+
   // 2. 切换到历史会话不会把移除的目录重新加为项目。内部工作树标记所属项目。
-  if (activeNormKey && !groupByNormPath.has(activeNormKey)) {
-    const keys = [...groupByNormPath.keys()].sort((a, b) => b.length - a.length);
-    const parent = findLongestPrefixProjectKey(activeNormKey, keys);
+  if (activeNormKey && !groupByNormPath.has(activeNormKey) && !aliasGroupByNormPath.has(activeNormKey)) {
+    const parent = findLongestPrefixProjectKey(activeNormKey, allProjectKeysDesc);
     if (parent && isInternalProjectSubPath(parent, activeNormKey)) {
-      const group = groupByNormPath.get(parent);
+      const group = groupByNormPath.get(parent) ?? aliasGroupByNormPath.get(parent);
       if (group) group.isActiveProject = true;
     }
   }
 
   // 3. 归并每条会话：精确匹配 -> Worktree/子目录最长前缀匹配 -> 未归属分组
-  const sortedProjectKeysDesc = Array.from(groupByNormPath.keys()).sort(
-    (a, b) => b.length - a.length
-  );
   const unassignedItems: DesktopSessionInfo[] = [];
   const unassignedSwarmItems: DesktopSessionInfo[] = [];
 
@@ -741,15 +775,17 @@ export function buildSidebarProjectGroups(
     };
 
     const sessionNorm = normalizeProjectPathKey(session.cwd);
-    const exactGroup = sessionNorm ? groupByNormPath.get(sessionNorm) : undefined;
+    const exactGroup = sessionNorm
+      ? groupByNormPath.get(sessionNorm) ?? aliasGroupByNormPath.get(sessionNorm)
+      : undefined;
     if (exactGroup) {
       pushIntoGroup(exactGroup);
       continue;
     }
 
-    const prefixKey = findLongestPrefixProjectKey(sessionNorm, sortedProjectKeysDesc);
+    const prefixKey = findLongestPrefixProjectKey(sessionNorm, allProjectKeysDesc);
     if (prefixKey) {
-      const parentGroup = groupByNormPath.get(prefixKey);
+      const parentGroup = groupByNormPath.get(prefixKey) ?? aliasGroupByNormPath.get(prefixKey);
       if (parentGroup) {
         pushIntoGroup(parentGroup);
         continue;

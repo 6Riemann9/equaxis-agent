@@ -235,7 +235,11 @@ export const TopNavBar: React.FC = () => {
   );
   const currentProjectLabel = useMemo(() => {
     if (projectCwd) {
-      const matched = registeredProjects.find((p) => isSameProjectPath(p.path, projectCwd));
+      const matched = registeredProjects.find(
+        (p) =>
+          isSameProjectPath(p.path, projectCwd) ||
+          Boolean(p.canonicalPath && isSameProjectPath(p.canonicalPath, projectCwd))
+      );
       if (matched?.name?.trim()) return matched.name.trim();
       const base = extractProjectBasename(projectCwd);
       if (base) return base;

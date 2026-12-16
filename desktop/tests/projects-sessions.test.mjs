@@ -17,6 +17,7 @@ test.after(async () => {
 const {
   assertValidSessionFilePath,
   deleteSessionFileSafe,
+  enrichRegisteredProjects,
   getPiEncodedSessionDir,
   isInternalWorktreePath,
   isRootFilesystemPath,
@@ -760,4 +761,32 @@ test("DesktopRuntime 未显式传入 defaultCwd 时自动优先回落到 desktop
   const rtEmpty = fx.createRuntime({ defaultCwd: undefined });
   assert.equal(path.resolve(rtEmpty.defaultCwd), path.resolve(repoRoot));
   await rtEmpty.dispose();
+});
+
+test("enrichRegisteredProjects 仅为路径别名（symlink/junction/短路径）填充 canonicalPath 并合并会话计数", (t) => {
+  const fx = makeWorkspaceFixtures(t);
+  const realDir = path.join(fx.root, "real-project");
+  const aliasDir = path.join(fx.root, "alias-project");
+  fs.mkdirSync(realDir, { recursive: true });
+  fs.symlinkSync(realDir, aliasDir, process.platform === "win32" ? "junction" : "dir");
+
+  const canonicalReal = fs.realpathSync.native(realDir);
+  const enriched = enrichRegisteredProjects(
+    [
+      { id: "normal", name: "normal", path: fx.projectA, pinned: false, addedAt: 1, lastOpenedAt: 2 },
+      { id: "alias", name: "alias", path: aliasDir, pinned: false, addedAt: 1, lastOpenedAt: 3 }
+    ],
+    [
+      { id: "s1", path: "s1.jsonl", cwd: aliasDir, name: "S1", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", messageCount: 1, firstMessage: "a", isRunning: false },
+      { id: "s2", path: "s2.jsonl", cwd: canonicalReal, name: "S2", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z", messageCount: 1, firstMessage: "b", isRunning: false }
+    ]
+  );
+
+  const normalItem = enriched.find((item) => item.id === "normal");
+  const aliasItem = enriched.find((item) => item.id === "alias");
+  assert.ok(normalItem);
+  assert.equal("canonicalPath" in normalItem, false);
+  assert.ok(aliasItem);
+  assert.equal(aliasItem.canonicalPath, canonicalReal);
+  assert.equal(aliasItem.sessionCount, 2);
 });
