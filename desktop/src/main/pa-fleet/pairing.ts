@@ -320,6 +320,7 @@ export async function executeNodePairClaim(params: {
   rawNode: PaRawNodeConfig | null;
   env: NodeJS.ProcessEnv;
   collectProjects: (extra: unknown[]) => Promise<PaNodeProject[]>;
+  canCommitConfig?: () => boolean;
   pairCode: string;
   relayUrl?: string;
   deviceName?: string;
@@ -367,6 +368,9 @@ export async function executeNodePairClaim(params: {
     .then(async (res) => {
       if (!res.approved || !res.deviceToken) return res;
       const projects = await params.collectProjects(params.rawNode?.projects ?? []);
+      if (params.canCommitConfig && !params.canCommitConfig()) {
+        return { ...res, approved: false, error: "Stale pairing approval discarded" };
+      }
       const finalId = res.deviceId || deviceId;
       const saved = params.configMod.writePaNodeConfig(
         {
@@ -401,7 +405,9 @@ export async function executeNodePairClaim(params: {
   }
 
   void waitTask.catch((err) => {
-    params.onBackgroundError(sanitizeErrorText(err));
+    params.onBackgroundError(
+      sanitizeErrorText(err, [params.rawNode?.token ?? "", params.rawNode?.approvalSecret ?? ""])
+    );
   });
   return {
     ok: true,
