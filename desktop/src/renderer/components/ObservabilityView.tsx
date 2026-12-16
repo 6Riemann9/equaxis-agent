@@ -25,6 +25,14 @@ import { EquaxisSelect } from "./ui/EquaxisSelect";
 
 const ALL_PROJECTS_VALUE = "__all__";
 
+function sameObsCwd(a?: string, b?: string): boolean {
+  if (!a || !b) return false;
+  return (
+    a.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() ===
+    b.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+  );
+}
+
 /**
  * 独立「观测与记忆」中心视图：位于左侧栏「任务中心 / 定时任务」正下方，
  * 统一整合 Trace 回归中心、OTel/OTLP 适配、项目/跨项目记忆图谱与 Harness 诊断。
@@ -87,26 +95,40 @@ export const ObservabilityView: React.FC = () => {
     return out;
   }, [cwd, registeredProjects, selectedProjectCwd]);
 
-  const [tracesData, setTracesData] = useState<ObservabilityTracesResult | null>(null);
+  const [tracesBundle, setTracesBundle] = useState<{
+    data: ObservabilityTracesResult;
+    targetCwd: string;
+    isAllProjects: boolean;
+  } | null>(null);
   const [loadingTraces, setLoadingTraces] = useState(false);
   const [tracesError, setTracesError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [otlpTraceId, setOtlpTraceId] = useState<string>("");
 
+  const tracesData =
+    tracesBundle &&
+    tracesBundle.isAllProjects === isAllProjects &&
+    sameObsCwd(tracesBundle.targetCwd, targetCwd) &&
+    sameObsCwd(tracesBundle.data.cwd, targetCwd)
+      ? tracesBundle.data
+      : null;
+
   const loadTraces = useCallback(async () => {
     if (!targetCwd) return;
+    const reqCwd = targetCwd;
+    const reqAllProjects = isAllProjects;
     const reqSeq = ++tracesReqSeqRef.current;
     setLoadingTraces(true);
     setTracesError(null);
     try {
       const res = await getDesktopClient().observabilityTracesList({
-        cwd: targetCwd,
+        cwd: reqCwd,
         limit: 0,
         includeArchives: true,
-        ...(isAllProjects ? { allProjects: true } : {})
+        ...(reqAllProjects ? { allProjects: true } : {})
       });
       if (tracesReqSeqRef.current !== reqSeq) return;
-      setTracesData(res);
+      setTracesBundle({ data: res, targetCwd: reqCwd, isAllProjects: reqAllProjects });
     } catch (err) {
       if (tracesReqSeqRef.current !== reqSeq) return;
       setTracesError(err instanceof Error ? err.message : String(err));
@@ -157,10 +179,13 @@ export const ObservabilityView: React.FC = () => {
     : storeMemoryGraph;
 
   useEffect(() => {
+    tracesReqSeqRef.current += 1;
+    setTracesBundle(null);
+    setTracesError(null);
     if (!targetCwd) return;
     void loadGovernance();
     void loadTraces();
-  }, [targetCwd, loadGovernance, loadTraces]);
+  }, [targetCwd, isAllProjects, loadGovernance, loadTraces]);
 
   const handleRefresh = async () => {
     if (!targetCwd || refreshing) return;
