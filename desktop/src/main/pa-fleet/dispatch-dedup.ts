@@ -181,6 +181,7 @@ export class SessionStreamRingBuffer {
   private readonly maxEventsPerSession: number;
   private readonly maxSessions: number;
   private readonly sessions = new Map<string, SessionRingEntry>();
+  private identityKey = "";
 
   constructor(opts?: { maxEventsPerSession?: number; maxSessions?: number }) {
     this.maxEventsPerSession = Math.max(
@@ -188,6 +189,21 @@ export class SessionStreamRingBuffer {
       Number(opts?.maxEventsPerSession ?? DEFAULT_MAX_EVENTS_PER_SESSION)
     );
     this.maxSessions = Math.max(8, Number(opts?.maxSessions ?? DEFAULT_MAX_STREAM_SESSIONS));
+  }
+
+  /** 绑定当前连接身份键；当节点或中继身份变化时立即清空旧恢复缓存 */
+  bindIdentity(key: string): void {
+    const normalized = String(key ?? "");
+    if (this.identityKey !== normalized) {
+      this.identityKey = normalized;
+      this.sessions.clear();
+    }
+  }
+
+  /** 清空全部会话流式恢复缓存 */
+  clear(): void {
+    this.sessions.clear();
+    this.identityKey = "";
   }
 
   private getOrCreateEntry(sessionId: string): SessionRingEntry {
