@@ -1,4 +1,5 @@
 mod checkpoint_engine;
+mod content_search;
 mod fs_engine;
 mod git_diff_parser;
 mod git_engine;
@@ -6,10 +7,12 @@ mod path_guard;
 mod pty_engine;
 mod windows_sandbox;
 
+use content_search::{CancelGuard, CancelRegistry};
 use pty_engine::{PtyEvent, PtyEventSink, PtyManager};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex};
 use windows_sandbox::{SandboxEvent, SandboxEventSink, SandboxManager};
 
@@ -144,11 +147,13 @@ fn to_json<T: Serialize>(value: T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|e| format!("Serialization error: {}", e))
 }
 
-fn dispatch_request(
+fn dispatch_request_with_cancel(
     method: &str,
     params: Value,
     pty: &PtyManager,
     sandbox: &SandboxManager,
+    cancel_registry: &CancelRegistry,
+    cancel_flag: Option<Arc<AtomicBool>>,
 ) -> Result<Value, String> {
     match method {
         "health.ping" => Ok(serde_json::json!({
@@ -156,8 +161,30 @@ fn dispatch_request(
             "engine": "rust",
             "version": env!("CARGO_PKG_VERSION"),
         })),
+        "rpc.cancel" => to_json(content_search::rpc_cancel(
+            cancel_registry,
+            decode_params(params)?,
+        )),
         "fs.tree" => to_json(fs_engine::fs_tree(decode_params(params)?)?),
         "fs.search" => to_json(fs_engine::fs_search(decode_params(params)?)?),
+        "fs.grep" => {
+            let parsed = decode_params::<content_search::FsGrepParams>(params)?;
+            let (flag, _guard) = if cancel_flag.is_some() {
+                (cancel_flag, None)
+            } else {
+                cancel_registry.register(parsed.cancel_id.as_deref())
+            };
+            to_json(content_search::fs_grep_with_cancel(parsed, flag)?)
+        }
+        "fs.grepBatch" => {
+            let parsed = decode_params::<content_search::FsGrepBatchParams>(params)?;
+            let (flag, _guard) = if cancel_flag.is_some() {
+                (cancel_flag, None)
+            } else {
+                cancel_registry.register(parsed.cancel_id.as_deref())
+            };
+            to_json(content_search::fs_grep_batch_with_cancel(parsed, flag)?)
+        }
         "fs.read" => to_json(fs_engine::fs_read(decode_params(params)?)?),
         "fs.write" => to_json(fs_engine::fs_write(decode_params(params)?)?),
         "git.status" => to_json(git_engine::git_status(decode_params(params)?)?),
@@ -190,6 +217,23 @@ fn dispatch_request(
     }
 }
 
+#[cfg(test)]
+fn dispatch_request(
+    method: &str,
+    params: Value,
+    pty: &PtyManager,
+    sandbox: &SandboxManager,
+) -> Result<Value, String> {
+    dispatch_request_with_cancel(
+        method,
+        params,
+        pty,
+        sandbox,
+        &CancelRegistry::default(),
+        None,
+    )
+}
+
 fn respond_with_result(writer: &RpcWriter, id: Value, res: Result<Value, String>) {
     match res {
         Ok(result) => writer.send_response(RpcResponse {
@@ -214,7 +258,7 @@ const MALFORMED_LINE_PREVIEW_CHARS: usize = 160;
 fn is_fast_path_method(method: &str) -> bool {
     matches!(
         method,
-        "health.ping" | "pty.write" | "pty.resize" | "sandbox.kill"
+        "health.ping" | "rpc.cancel" | "pty.write" | "pty.resize" | "sandbox.kill"
     )
 }
 
@@ -244,6 +288,7 @@ fn run_ndjson_loop<R: BufRead>(
     job_tx: &mpsc::SyncSender<RpcJob>,
     pty: &PtyManager,
     sandbox: &SandboxManager,
+    cancel_registry: &CancelRegistry,
 ) {
     let mut raw_buf = Vec::<u8>::with_capacity(1024);
 
@@ -303,18 +348,36 @@ fn run_ndjson_loop<R: BufRead>(
         };
 
         // 仅将无阻塞/需要严格串行保序的快路径保留在主循环：
-        // health.ping、无阻塞有界入队的 pty.write、连续 pty.resize（避免线程池乱序）、以及立即杀作业的 sandbox.kill；
+        // health.ping、rpc.cancel、无阻塞有界入队的 pty.write、连续 pty.resize（避免线程池乱序）、以及立即杀作业的 sandbox.kill；
         // 其余阻塞/重负载 RPC 全部进入有界线程池，既防止死锁也避免无上限创建线程。
         if is_fast_path_method(req.method.as_str()) {
-            let res = dispatch_request(&req.method, req.params, pty, sandbox);
+            let res = dispatch_request_with_cancel(
+                &req.method,
+                req.params,
+                pty,
+                sandbox,
+                cancel_registry,
+                None,
+            );
             respond_with_result(writer, req.id, res);
             continue;
         }
+
+        // 在主循环入队前立即预注册 cancelId，消除快路径 rpc.cancel 早于 Worker 取队时的竞态
+        let (cancel_flag, _cancel_guard) =
+            if matches!(req.method.as_str(), "fs.grep" | "fs.grepBatch") {
+                let cancel_id = req.params.get("cancelId").and_then(|v| v.as_str());
+                cancel_registry.register(cancel_id)
+            } else {
+                (None, None)
+            };
 
         match job_tx.try_send(RpcJob {
             id: req.id,
             method: req.method,
             params: req.params,
+            cancel_flag,
+            _cancel_guard,
         }) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(job)) => {
@@ -339,12 +402,15 @@ struct RpcJob {
     id: Value,
     method: String,
     params: Value,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    _cancel_guard: Option<CancelGuard>,
 }
 
 fn spawn_rpc_worker_pool(
     writer: RpcWriter,
     pty: Arc<PtyManager>,
     sandbox: Arc<SandboxManager>,
+    cancel_registry: CancelRegistry,
 ) -> (mpsc::SyncSender<RpcJob>, Vec<std::thread::JoinHandle<()>>) {
     let (tx, rx) = mpsc::sync_channel::<RpcJob>(MAX_RPC_QUEUE);
     let shared_rx = Arc::new(Mutex::new(rx));
@@ -355,6 +421,7 @@ fn spawn_rpc_worker_pool(
         let writer_clone = writer.clone();
         let pty_clone = Arc::clone(&pty);
         let sandbox_clone = Arc::clone(&sandbox);
+        let cancel_clone = cancel_registry.clone();
         if let Ok(handle) = std::thread::Builder::new()
             .name(format!("rpc-worker-{}", idx))
             .spawn(move || loop {
@@ -367,7 +434,14 @@ fn spawn_rpc_worker_pool(
                         Err(_) => break,
                     }
                 };
-                let res = dispatch_request(&job.method, job.params, &pty_clone, &sandbox_clone);
+                let res = dispatch_request_with_cancel(
+                    &job.method,
+                    job.params,
+                    &pty_clone,
+                    &sandbox_clone,
+                    &cancel_clone,
+                    job.cancel_flag,
+                );
                 respond_with_result(&writer_clone, job.id, res);
             })
         {
@@ -420,12 +494,17 @@ fn main() {
     });
     let sandbox = Arc::new(SandboxManager::new(sbx_sink));
 
-    let (job_tx, workers) =
-        spawn_rpc_worker_pool(writer.clone(), Arc::clone(&pty), Arc::clone(&sandbox));
+    let cancel_registry = CancelRegistry::default();
+    let (job_tx, workers) = spawn_rpc_worker_pool(
+        writer.clone(),
+        Arc::clone(&pty),
+        Arc::clone(&sandbox),
+        cancel_registry.clone(),
+    );
 
     let stdin = io::stdin();
     let reader = BufReader::new(stdin.lock());
-    run_ndjson_loop(reader, &writer, &job_tx, &pty, &sandbox);
+    run_ndjson_loop(reader, &writer, &job_tx, &pty, &sandbox, &cancel_registry);
 
     // 父进程关闭 stdin 时先终止在途 PTY 与沙箱作业，再退出并等待有限线程池排空。
     pty.kill_all();
@@ -687,10 +766,13 @@ mod tests {
     #[test]
     fn fast_path_includes_pty_resize_and_loop_tolerates_eintr_and_malformed_lines() {
         assert!(is_fast_path_method("health.ping"));
+        assert!(is_fast_path_method("rpc.cancel"));
         assert!(is_fast_path_method("pty.write"));
         assert!(is_fast_path_method("pty.resize"));
         assert!(is_fast_path_method("sandbox.kill"));
         assert!(!is_fast_path_method("fs.search"));
+        assert!(!is_fast_path_method("fs.grep"));
+        assert!(!is_fast_path_method("fs.grepBatch"));
 
         let long_text = "x".repeat(200);
         let preview = truncate_log_preview(&long_text, 32);
@@ -733,6 +815,7 @@ mod tests {
         let writer = RpcWriter::from_writer(SharedBuf(Arc::clone(&out_bytes)));
         let pty = test_pty();
         let sbx = test_sandbox();
+        let reg = CancelRegistry::default();
         let (job_tx, _rx) = mpsc::sync_channel::<RpcJob>(8);
 
         let reader = BufReader::new(ScriptedReader {
@@ -745,7 +828,7 @@ mod tests {
             ]),
         });
 
-        run_ndjson_loop(reader, &writer, &job_tx, &pty, &sbx);
+        run_ndjson_loop(reader, &writer, &job_tx, &pty, &sbx, &reg);
 
         let output = String::from_utf8(out_bytes.lock().unwrap().clone()).unwrap();
         let lines: Vec<Value> = output
@@ -767,7 +850,102 @@ mod tests {
                 Step::Bytes(b"{\"id\":99,\"method\":\"health.ping\"}\n"),
             ]),
         });
-        run_ndjson_loop(err_reader, &writer_err, &job_tx, &pty, &sbx);
+        run_ndjson_loop(err_reader, &writer_err, &job_tx, &pty, &sbx, &reg);
         assert!(out_err.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn grep_rpc_routes_and_preregisters_cancel_before_worker_dequeues() {
+        let pty = test_pty();
+        let sbx = test_sandbox();
+
+        // 参数校验
+        let bad_grep = dispatch_request("fs.grep", serde_json::json!({}), &pty, &sbx).unwrap_err();
+        assert!(bad_grep.contains("Invalid params"));
+        let bad_batch =
+            dispatch_request("fs.grepBatch", serde_json::json!({}), &pty, &sbx).unwrap_err();
+        assert!(bad_batch.contains("Invalid params"));
+        let bad_cancel =
+            dispatch_request("rpc.cancel", serde_json::json!({}), &pty, &sbx).unwrap_err();
+        assert!(bad_cancel.contains("Invalid params"));
+
+        let tmp = std::env::temp_dir().join(format!("equaxis-main-grep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("sample.ts"),
+            "export const alpha = 1;\nexport const beta = alpha;\n",
+        )
+        .unwrap();
+        let cwd = tmp.to_string_lossy().into_owned();
+
+        let single = dispatch_request(
+            "fs.grep",
+            serde_json::json!({ "root": cwd, "pattern": "alpha", "literal": true }),
+            &pty,
+            &sbx,
+        )
+        .expect("fs.grep ok");
+        assert_eq!(single["ok"], Value::Bool(true));
+        assert_eq!(single["matchCount"], Value::from(2));
+        assert_eq!(single["engine"], Value::String("rust-native".to_string()));
+
+        // 验证排队期间主循环预注册 cancelId：入队 fs.grepBatch 后立即跟入快路径 rpc.cancel，Worker 尚未取队即已标记取消
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let out_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = RpcWriter::from_writer(SharedBuf(Arc::clone(&out_bytes)));
+        let reg = CancelRegistry::default();
+        let (job_tx, job_rx) = mpsc::sync_channel::<RpcJob>(8);
+
+        let batch_req = serde_json::json!({
+            "id": 101,
+            "method": "fs.grepBatch",
+            "params": {
+                "root": cwd,
+                "cancelId": "race-cancel-1",
+                "queries": [{ "id": "q1", "pattern": "alpha", "literal": true }]
+            }
+        });
+        let cancel_req = serde_json::json!({
+            "id": 102,
+            "method": "rpc.cancel",
+            "params": { "cancelId": "race-cancel-1" }
+        });
+        let payload = format!("{}\n{}\n", batch_req, cancel_req);
+        let reader = BufReader::new(std::io::Cursor::new(payload.into_bytes()));
+        run_ndjson_loop(reader, &writer, &job_tx, &pty, &sbx, &reg);
+
+        // 快路径 rpc.cancel 必须已立刻返回 cancelled=true
+        let fast_out = String::from_utf8(out_bytes.lock().unwrap().clone()).unwrap();
+        let fast_resp: Value = serde_json::from_str(fast_out.trim()).unwrap();
+        assert_eq!(fast_resp["id"], Value::from(102));
+        assert_eq!(fast_resp["ok"], Value::Bool(true));
+        assert_eq!(fast_resp["result"]["cancelled"], Value::Bool(true));
+
+        // 随后消费队列里的 job 101，必须立刻看到预置的取消信号并收敛为 cancelled=true
+        let queued_job = job_rx.recv().expect("queued batch job");
+        let job_res = dispatch_request_with_cancel(
+            &queued_job.method,
+            queued_job.params,
+            &pty,
+            &sbx,
+            &reg,
+            queued_job.cancel_flag,
+        )
+        .expect("cancelled job returns structured result");
+        assert_eq!(job_res["cancelled"], Value::Bool(true));
+        assert_eq!(job_res["results"][0]["ok"], Value::Bool(false));
+        assert_eq!(job_res["results"][0]["cancelled"], Value::Bool(true));
+        drop(queued_job._cancel_guard);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
