@@ -549,11 +549,28 @@ test("陪伴 · mascot settings, persistence and session reactions", async ({}, 
     await expect(sprite).toHaveAttribute("data-pose", "wave");
 
     const workbench = await electronApp.browserWindow(page);
+    let usedHideFallback = false;
     await workbench.evaluate((w) => w.minimize());
-    await expect.poll(() => workbench.evaluate((w) => w.isMinimized())).toBe(true);
+    try {
+      await expect
+        .poll(() => workbench.evaluate((w) => w.isMinimized()), { timeout: 2_500 })
+        .toBe(true);
+    } catch (err) {
+      if (process.platform !== "linux") throw err;
+      // Xvfb 无窗口管理器会忽略 X11 minimize，此时改测隐藏与右键唤醒恢复可见
+      usedHideFallback = true;
+      await workbench.evaluate((w) => w.hide());
+      await expect
+        .poll(() => workbench.evaluate((w) => w.isVisible()), { timeout: 5_000 })
+        .toBe(false);
+    }
     await expect.poll(async () => (await bounds())?.visible).toBe(true);
     await pet.mouse.click(104, 94, { button: "right" });
-    await expect.poll(() => workbench.evaluate((w) => w.isMinimized())).toBe(false);
+    if (usedHideFallback) {
+      await expect.poll(() => workbench.evaluate((w) => w.isVisible())).toBe(true);
+    } else {
+      await expect.poll(() => workbench.evaluate((w) => w.isMinimized())).toBe(false);
+    }
     await expect(dialog).toBeVisible();
     await expect(page.getByTestId("settings-tab-mascot")).toHaveAttribute("aria-current", "page");
     await expect.poll(() => dialog.locator("img").evaluateAll((items: HTMLImageElement[]) =>

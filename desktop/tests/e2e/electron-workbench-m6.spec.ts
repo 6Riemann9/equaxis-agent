@@ -193,7 +193,7 @@ test.describe("Equaxis Desktop M6 工作台交互与治理回归 E2E", () => {
       const { window, e2eHomeDir, pageErrors } = ctx;
 
       await openSettingsTab(window, "models");
-      await expect(window.getByTestId("model-slot-row-main")).toBeVisible({ timeout: 10_000 });
+      await expect(window.getByTestId("models-add-provider-btn")).toBeVisible({ timeout: 10_000 });
 
       await window.getByTestId("models-add-provider-btn").click();
       await window.getByRole("button", { name: /OpenAI 兼容中转站|OpenAI/i }).first().click();
