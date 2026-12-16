@@ -115,7 +115,7 @@ function compactToolInput(event, redact = false) {
 
 function capabilityForTool(toolName) {
   const name = String(toolName ?? "").toLowerCase();
-  if (["read", "grep", "find", "ls"].includes(name)) return "workspace-read";
+  if (["read", "grep", "grep_batch", "find", "ls"].includes(name)) return "workspace-read";
   if (["write", "edit"].includes(name)) return "workspace-write";
   if (name === "bash") return "shell-exec";
   if (name.startsWith("web_") || ["search", "crawl", "scrape"].includes(name)) return "web";

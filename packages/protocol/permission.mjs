@@ -133,7 +133,7 @@ export const ISOLATED_SANDBOX_BACKENDS = Object.freeze([
 ]);
 
 export const PLAN_READ_ONLY_TOOLS = new Set([
-  "read", "grep", "find", "ls", "checkpoint_diff", "ast_inspect", "tool_search", "tool_schedule",
+  "read", "grep", "grep_batch", "find", "ls", "checkpoint_diff", "ast_inspect", "tool_search", "tool_schedule",
   "settings_panel", "web_search", "advisor_consult", "web_crawl", "search", "crawl", "scrape",
   "code_graph_query", "wiki_search", "wiki_graph", "goal_status",
   "todo_write", "task_update", "task_list", "lsp_query", "read_board", "swarm_wait",

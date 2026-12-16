@@ -116,7 +116,7 @@ Manifest `schemaVersion: 1`, `manifestVersion: 1`, `piRange: ">=0.83.0 <0.84.0 |
 | `web-crawler` | `web-crawler.ts` | `degrade` | `web_search`, `web_crawl` | `/web-search`, `/web-fetch` |
 | `browser` | `browser.ts` | `degrade` | `browser_action` | `/browser` |
 | `tool-catalog` | `tool-catalog.ts` | `degrade` | `tool_search` | — |
-| `tool-scheduler` | `tool-scheduler.ts` | `degrade` | `tool_schedule` | — |
+| `tool-scheduler` | `tool-scheduler.ts` | `degrade` | `tool_schedule`, `grep_batch` | — |
 | `protocol-tools` | `protocol-tools.ts` | `degrade` | `advisor_consult`, `lsp_probe`, `dap_probe` | — |
 | `ask-user` | `vendor/my-pi-setup/extensions/ask-user` | `degrade` | `ask_user` | — |
 | `subagent-engine` | `subagent-engine.ts` | `degrade` | `subagent_schedule`, `subagent_spawn`, `subagent_wait`, `subagent_list`, `subagent_cancel`, `subagent_message`, `subagent_messages`, `subagent_check` | — |

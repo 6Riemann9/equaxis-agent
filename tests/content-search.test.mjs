@@ -1,0 +1,543 @@
+import test, { after } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
+import {
+  ResidentNativeSearchClient,
+  disposeResidentSearchClient,
+  executeContentSearchBatch,
+  resolveRgBinary
+} from "../src/content-search.mjs";
+import { resolveNativeAccelerator } from "#sandbox/native-accelerator";
+import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
+import { RISK, classifyToolCall, validateToolInput } from "../src/policy.mjs";
+import { withIsolatedHome } from "./helpers/isolated-home.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const REAL_RG_PATH = resolveRgBinary({ repoRoot: REPO_ROOT });
+const NATIVE_INFO = resolveNativeAccelerator({ repoRoot: REPO_ROOT });
+
+// 清理桌面权限环境变量，避免宿主机配置反向篡改测试断言，结束时精准还原
+const PREV_DESKTOP_PERM_MODE = process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+
+after(async () => {
+  await disposeResidentSearchClient();
+  await resetTelemetryHubs();
+  if (PREV_DESKTOP_PERM_MODE === undefined) {
+    delete process.env.EQUAXIS_DESKTOP_PERMISSION_MODE;
+  } else {
+    process.env.EQUAXIS_DESKTOP_PERMISSION_MODE = PREV_DESKTOP_PERM_MODE;
+  }
+});
+
+function createTempWorkspace(t, prefix = "equaxis-cs-ws-") {
+  const outer = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  const ws = path.join(outer, "workspace");
+  const outside = path.join(outer, "outside");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  t.after(async () => {
+    await disposeResidentSearchClient();
+    await resetTelemetryHubs();
+    fs.rmSync(outer, { recursive: true, force: true });
+  });
+  return { outer, ws, outside };
+}
+
+function writeFiles(rootDir, entries) {
+  for (const [rel, content] of Object.entries(entries)) {
+    const abs = path.join(rootDir, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content, "utf8");
+  }
+}
+
+function makeExtensionCtx(cwd, sessionId = "cs-it-session") {
+  const notifications = [];
+  return {
+    cwd,
+    hasUI: true,
+    sessionManager: {
+      getSessionId: () => sessionId,
+      getBranch: () => []
+    },
+    notifications,
+    ui: {
+      notify: (message) => notifications.push(message),
+      setStatus: () => {},
+      select: async () => "Approve this call",
+      confirm: async () => true
+    }
+  };
+}
+
+function collectJsonlFiles(dirPath) {
+  const found = [];
+  if (!fs.existsSync(dirPath)) return found;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const abs = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) found.push(...collectJsonlFiles(abs));
+    else if (entry.name.endsWith(".jsonl")) found.push(abs);
+  }
+  return found;
+}
+
+test("equaxis-native 与 real rg 可用并作为真实运行态基线", () => {
+  assert.equal(NATIVE_INFO.available, true, `expected equaxis-native binary at repo release path, got ${JSON.stringify(NATIVE_INFO)}`);
+  assert.ok(REAL_RG_PATH, "expected real rg binary for cross-engine parity verification");
+});
+
+test("Native 与 real rg 在单查、6词批量、gitignore、Unicode、Windows路径及正反glob上精确一致", async (t) => {
+  withIsolatedHome(t, "equaxis-cs-parity-");
+  const { ws } = createTempWorkspace(t);
+  writeFiles(ws, {
+    ".git/HEAD": "ref: refs/heads/main\n",
+    ".gitignore": "ignored_dir/\n*.tmp.log\n",
+    "ignored_dir/skip.mjs": "const alphaToken = 'SHOULD_NOT_APPEAR';\n",
+    "noise.tmp.log": "alphaToken in ignored tmp log\n",
+    "src/alpha.mjs": [
+      "export function executeToolPlan(ctx) {",
+      "  // 中文注释：核心规划器 executeToolPlan 调度入口",
+      "  return betaSignal(ctx);",
+      "}"
+    ].join("\n"),
+    "src/nested/beta.ts": [
+      "export const chineseMarker = 'ハジミ测试标识符_αβγ';",
+      "export function betaSignal() { return 'gammaWave'; }",
+      "export const deltaHook = 'deltaHook_v1';"
+    ].join("\n"),
+    "src/nested/other.mjs": [
+      "const epsilonKey = 'epsilonKey_ready';",
+      "const zetaFlow = 'zetaFlow_ok';",
+      "const gammaCheck = 'gammaWave_only_in_mjs';"
+    ].join("\n"),
+    "notes/guide.md": "gammaWave also appears in docs\n"
+  });
+
+  const queries = [
+    { id: "q-alpha", pattern: "executeToolPlan" },
+    { id: "q-unicode", pattern: "ハジミ测试标识符_αβγ", literal: true },
+    { id: "q-win-rel", pattern: "betaSignal", path: "src\\nested" },
+    { id: "q-glob", pattern: "gammaWave", glob: "!*.md" },
+    { id: "q-single-file", pattern: "epsilonKey_ready", path: "src\\nested\\other.mjs", literal: true },
+    { id: "q-ci", pattern: "deltahoOK_v1", ignoreCase: true }
+  ];
+
+  const [nativeRes, rgRes] = await Promise.all([
+    executeContentSearchBatch({ cwd: ws, engine: "native", queries }, { repoRoot: REPO_ROOT }),
+    executeContentSearchBatch({ cwd: ws, engine: "rg", queries }, { repoRoot: REPO_ROOT, rgPath: REAL_RG_PATH })
+  ]);
+
+  assert.equal(nativeRes.engine, "rust-native");
+  assert.equal(rgRes.engine, "rg");
+  assert.equal(nativeRes.summary.succeededCount, 6);
+  assert.equal(rgRes.summary.succeededCount, 6);
+
+  for (let i = 0; i < queries.length; i += 1) {
+    const nItem = nativeRes.results[i];
+    const rItem = rgRes.results[i];
+    assert.equal(nItem.ok, true, `native query ${queries[i].id} failed: ${nItem.error}`);
+    assert.equal(rItem.ok, true, `rg query ${queries[i].id} failed: ${rItem.error}`);
+    assert.equal(nItem.matchCount, rItem.matchCount, `matchCount mismatch on ${queries[i].id}`);
+    assert.deepEqual(
+      nItem.matches.map(({ file, line, text, isMatch }) => ({ file, line, text, isMatch })),
+      rItem.matches.map(({ file, line, text, isMatch }) => ({ file, line, text, isMatch })),
+      `matches mismatch on ${queries[i].id}`
+    );
+  }
+
+  // 验证单查也能准确命中且 .gitignore 生效
+  const singleOnly = await executeContentSearchBatch(
+    { cwd: ws, engine: "native", queries: [{ id: "single", pattern: "alphaToken" }] },
+    { repoRoot: REPO_ROOT }
+  );
+  assert.equal(singleOnly.results[0].matchCount, 0);
+});
+
+test("同一行命中重叠模式时 Native 与 rg 均完整保留各自归属，绝不互相吞并", async (t) => {
+  withIsolatedHome(t, "equaxis-cs-overlap-");
+  const { ws } = createTempWorkspace(t);
+  writeFiles(ws, {
+    "src/plan.mjs": [
+      "const res = executeToolPlan(input);",
+      "const onlySub = ToolPlan(other);",
+      "const both = `${executeToolPlan.name}:${ToolPlan.name}`;"
+    ].join("\n")
+  });
+
+  const queries = [
+    { id: "outer", pattern: "executeToolPlan", literal: true },
+    { id: "inner", pattern: "ToolPlan", literal: true }
+  ];
+
+  const [nativeRes, rgRes] = await Promise.all([
+    executeContentSearchBatch({ cwd: ws, engine: "native", queries }, { repoRoot: REPO_ROOT }),
+    executeContentSearchBatch({ cwd: ws, engine: "rg", queries }, { repoRoot: REPO_ROOT, rgPath: REAL_RG_PATH })
+  ]);
+
+  assert.equal(nativeRes.results[0].matchCount, 2);
+  assert.equal(nativeRes.results[1].matchCount, 3);
+  assert.deepEqual(
+    nativeRes.results.map((r) => r.matches),
+    rgRes.results.map((r) => r.matches)
+  );
+});
+
+test("常驻 Native 进程在原地修改、临时文件原子 rename 替换、删除与新增后立即反映最新磁盘内容", async (t) => {
+  withIsolatedHome(t, "equaxis-cs-fresh-");
+  const { ws } = createTempWorkspace(t);
+  const client = new ResidentNativeSearchClient({ repoRoot: REPO_ROOT });
+  t.after(async () => {
+    await client.dispose();
+  });
+
+  const targetFile = path.join(ws, "live.mjs");
+  const extraFile = path.join(ws, "added.mjs");
+  fs.writeFileSync(targetFile, "const state = 'STAGE_ONE_MARKER';\n", "utf8");
+
+  const r1 = await client.request("fs.grep", { root: ws, pattern: "STAGE_ONE_MARKER", literal: true });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.matchCount, 1);
+  const firstPid = client.pid;
+  assert.ok(Number.isInteger(firstPid) && firstPid > 0);
+
+  // 原地覆盖修改
+  fs.writeFileSync(targetFile, "const state = 'STAGE_TWO_MARKER';\n", "utf8");
+  const r2 = await client.request("fs.grepBatch", {
+    root: ws,
+    queries: [
+      { id: "old", pattern: "STAGE_ONE_MARKER", literal: true },
+      { id: "new", pattern: "STAGE_TWO_MARKER", literal: true }
+    ]
+  });
+  assert.equal(r2.results[0].matchCount, 0, "stale hit after direct overwrite");
+  assert.equal(r2.results[1].matchCount, 1);
+  assert.equal(client.pid, firstPid, "resident child PID must be reused");
+
+  // 临时文件 + renameSync 原子替换
+  const tmpSwap = path.join(ws, ".live.mjs.swap");
+  fs.writeFileSync(tmpSwap, "const state = 'STAGE_THREE_ATOMIC';\n", "utf8");
+  fs.renameSync(tmpSwap, targetFile);
+  fs.writeFileSync(extraFile, "const created = 'STAGE_THREE_ATOMIC';\n", "utf8");
+  const r3 = await client.request("fs.grepBatch", {
+    root: ws,
+    queries: [
+      { id: "stale2", pattern: "STAGE_TWO_MARKER", literal: true },
+      { id: "atomic", pattern: "STAGE_THREE_ATOMIC", literal: true }
+    ]
+  });
+  assert.equal(r3.results[0].matchCount, 0);
+  assert.equal(r3.results[1].matchCount, 2);
+
+  // 删除文件后立刻消失
+  fs.unlinkSync(targetFile);
+  fs.unlinkSync(extraFile);
+  const r4 = await client.request("fs.grep", { root: ws, pattern: "STAGE_THREE_ATOMIC", literal: true });
+  assert.equal(r4.matchCount, 0);
+  assert.equal(client.pid, firstPid);
+});
+
+test("protectPaths、.env.example 白名单模板、宿主机凭据屏蔽与符号链接越界防护（Native 与 rg 同步生效）", async (t) => {
+  withIsolatedHome(t, "equaxis-cs-sec-");
+  const { ws, outside } = createTempWorkspace(t);
+  writeFiles(ws, {
+    ".env": "SECRET_VAL=LEAKED_ENV_999\n",
+    ".env.custom": "SECRET_VAL=LEAKED_ENV_CUSTOM_999\n",
+    ".env.example": "EXAMPLE_VAL=SAFE_TEMPLATE_999\n",
+    "certs/server.pem": "-----BEGIN PRIVATE KEY-----\nLEAKED_PEM_999\n",
+    "src/app.mjs": "export const appMarker = 'SAFE_APP_999';\n"
+  });
+  writeFiles(outside, {
+    "secret.txt": "OUTSIDE_SECRET_MARKER_9911\n"
+  });
+
+  // 创建指向工作区外目录的 symlink/junction（Windows 非管理员支持 junction）
+  const escapeLink = path.join(ws, "escaped-link");
+  let linkCreated = false;
+  try {
+    fs.symlinkSync(outside, escapeLink, process.platform === "win32" ? "junction" : "dir");
+    linkCreated = true;
+  } catch {
+    // catch-ok: 若受限环境不允许任何链接创建则保留显式 .. 越界验证
+  }
+
+  const protectPaths = [".env", "*.pem"];
+  const broadQueries = [
+    { id: "leak-scan", pattern: "_999", literal: true },
+    ...(linkCreated ? [{ id: "outside-scan", pattern: "OUTSIDE_SECRET_MARKER_9911", literal: true }] : []),
+    { id: "tpl-explicit", pattern: "SAFE_TEMPLATE_999", path: ".env.example", literal: true }
+  ];
+
+  const [nativeRes, rgRes] = await Promise.all([
+    executeContentSearchBatch({ cwd: ws, engine: "native", protectPaths, queries: broadQueries }, { repoRoot: REPO_ROOT }),
+    executeContentSearchBatch({ cwd: ws, engine: "rg", protectPaths, queries: broadQueries }, { repoRoot: REPO_ROOT, rgPath: REAL_RG_PATH })
+  ]);
+
+  for (const res of [nativeRes, rgRes]) {
+    const broadFiles = res.results[0].matches.map((m) => m.file).sort();
+    assert.deepEqual(broadFiles, [".env.example", "src/app.mjs"], `protected secrets leaked in ${res.engine}: ${JSON.stringify(broadFiles)}`);
+    if (linkCreated) {
+      assert.equal(res.results[1].matchCount, 0, `symlink/junction outside workspace leaked in ${res.engine}`);
+    }
+    const tplItem = res.results[res.results.length - 1];
+    assert.equal(tplItem.ok, true);
+    assert.equal(tplItem.matchCount, 1);
+    assert.equal(tplItem.matches[0].file, ".env.example");
+  }
+
+  // 显式探测 .env / ~/.ssh / ../outside / escaped-link 必须全部在进入底层前被拦截
+  const maliciousQueries = [
+    { id: "direct-env", pattern: "SECRET", path: ".env" },
+    { id: "ssh-home", pattern: "BEGIN", path: "~/.ssh/id_rsa" },
+    { id: "parent-escape", pattern: "OUTSIDE", path: "../outside" },
+    ...(linkCreated ? [{ id: "link-escape", pattern: "OUTSIDE", path: "escaped-link" }] : [])
+  ];
+  const blockedRes = await executeContentSearchBatch(
+    { cwd: ws, engine: "native", protectPaths, queries: maliciousQueries },
+    { repoRoot: REPO_ROOT }
+  );
+  assert.equal(blockedRes.summary.blockedCount, maliciousQueries.length);
+  for (const item of blockedRes.results) {
+    assert.equal(item.ok, false);
+    assert.equal(item.blocked, true);
+  }
+});
+
+test("局部失败隔离：单批混入有效查询、非法正则与越界路径时有效查询仍正常返回", async (t) => {
+  withIsolatedHome(t, "equaxis-cs-partial-");
+  const { ws } = createTempWorkspace(t);
+  writeFiles(ws, {
+    "a.mjs": "export const tokenA = 'VALID_PARTIAL_HIT';\n"
+  });
+
+  const queries = [
+    { id: "ok1", pattern: "VALID_PARTIAL_HIT", literal: true },
+    { id: "bad-re", pattern: "[unclosed_regex" },
+    { id: "bad-path", pattern: "foo", path: "../outside" },
+    { id: "ok2", pattern: "tokenA", literal: true }
+  ];
+
+  for (const [engine, extraOpts] of [
+    ["native", { repoRoot: REPO_ROOT }],
+    ["rg", { repoRoot: REPO_ROOT, rgPath: REAL_RG_PATH }]
+  ]) {
+    const res = await executeContentSearchBatch({ cwd: ws, engine, queries }, extraOpts);
+    assert.equal(res.results[0].ok, true, `${engine} ok1 failed`);
+    assert.equal(res.results[0].matchCount, 1);
+    assert.equal(res.results[1].ok, false, `${engine} invalid regex should fail`);
+    assert.equal(res.results[2].ok, false);
+    assert.equal(res.results[2].blocked, true);
+    assert.equal(res.results[3].ok, true, `${engine} ok2 failed`);
+    assert.equal(res.results[3].matchCount, 1);
+    assert.equal(res.summary.succeededCount, 2);
+    assert.equal(res.summary.blockedCount, 1);
+    assert.equal(res.summary.failedCount, 1);
+  }
+});
+
+test("真实 AbortSignal 协作取消保留常驻 Native 进程 PID，后续查询立即复用", async (t) => {
+  withIsolatedHome(t, "equaxis-cs-cancel-");
+  const { ws } = createTempWorkspace(t);
+
+  // 构建多目录中型测试语料以便在途发起真实 rpc.cancel 帧
+  const chunkLine = "alpha_beta_gamma_1234567890_SEARCH_PAYLOAD_LINE\n".repeat(40);
+  for (let i = 0; i < 400; i += 1) {
+    const sub = path.join(ws, `bucket_${i % 10}`);
+    fs.mkdirSync(sub, { recursive: true });
+    fs.writeFileSync(path.join(sub, `file_${i}.txt`), `${chunkLine}UNIQUE_AFTER_CANCEL_${String(i).padStart(3, "0")}\n`, "utf8");
+  }
+
+  const client = new ResidentNativeSearchClient({ repoRoot: REPO_ROOT });
+  t.after(async () => {
+    await client.dispose();
+  });
+
+  // 预热拿到常驻进程 PID
+  const warm = await client.request("fs.grep", { root: ws, pattern: "UNIQUE_AFTER_CANCEL_007", literal: true });
+  assert.equal(warm.ok, true);
+  assert.equal(warm.matchCount, 1);
+  const pidBefore = client.pid;
+  assert.ok(pidBefore > 0);
+
+  // 预取消信号应直接退出且不杀子进程
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const preRes = await client.request("fs.grep", { root: ws, pattern: "SEARCH_PAYLOAD" }, { signal: preAborted.signal });
+  assert.equal(preRes.cancelled, true);
+  assert.equal(client.isRunning(), true);
+  assert.equal(client.pid, pidBefore);
+
+  // 在途取消多个正则批量查询：触发真实 rpc.cancel
+  const liveAc = new AbortController();
+  const inflightPromise = client.request(
+    "fs.grepBatch",
+    {
+      root: ws,
+      queries: Array.from({ length: 12 }, (_, idx) => ({
+        id: `c-${idx}`,
+        pattern: `[a-z]+_beta_[a-z]+_${12345 + idx}?.*`
+      }))
+    },
+    { signal: liveAc.signal }
+  );
+  liveAc.abort();
+  const cancelRes = await inflightPromise;
+  // rpc.cancel 若在 Worker 遍历期间生效则整体 cancelled=true；无论时序快慢常驻进程不得死亡
+  assert.equal(client.isRunning(), true, "rpc.cancel must keep resident equaxis-native process alive");
+  assert.equal(client.pid, pidBefore, "resident process PID must stay unchanged after cancel");
+  assert.ok(cancelRes.cancelled === true || cancelRes.ok === true);
+
+  // 取消后同一 PID 上再次正常检索，必须精准命中最新内容
+  const afterRes = await client.request("fs.grep", { root: ws, pattern: "UNIQUE_AFTER_CANCEL_399", literal: true });
+  assert.equal(afterRes.ok, true);
+  assert.equal(afterRes.matchCount, 1);
+  assert.equal(client.pid, pidBefore);
+});
+
+test("常驻进程异常崩溃时严格执行 No-Replay：直接拒绝在途请求，绝不自动重放", async (t) => {
+  withIsolatedHome(t, "equaxis-cs-crash-");
+  const { ws } = createTempWorkspace(t);
+  for (let i = 0; i < 60; i += 1) {
+    fs.writeFileSync(path.join(ws, `f_${i}.txt`), "payload ".repeat(200) + `\nMARKER_${i}\n`, "utf8");
+  }
+
+  let spawnCount = 0;
+  const origClient = new ResidentNativeSearchClient({ repoRoot: REPO_ROOT });
+  const origEnsureStarted = origClient.ensureStarted.bind(origClient);
+  origClient.ensureStarted = () => {
+    const prevPid = origClient.pid;
+    const child = origEnsureStarted();
+    if (child.pid && child.pid !== prevPid) spawnCount += 1;
+    return child;
+  };
+  t.after(async () => {
+    await origClient.dispose();
+  });
+
+  const warm = await origClient.request("fs.grep", { root: ws, pattern: "MARKER_10", literal: true });
+  assert.equal(warm.ok, true);
+  assert.equal(spawnCount, 1);
+  const pidToKill = origClient.pid;
+
+  const inflight = origClient.request("fs.grepBatch", {
+    root: ws,
+    queries: Array.from({ length: 10 }, (_, idx) => ({ id: `k${idx}`, pattern: `MARKER_\\d+${idx % 3}` }))
+  });
+  // 强杀子进程模拟 OOM / 外部崩溃
+  process.kill(pidToKill);
+
+  await assert.rejects(
+    inflight,
+    (err) => err && (err.code === "NATIVE_EXITED" || /exited|dispose|Failed to write/i.test(String(err.message)))
+  );
+  assert.equal(spawnCount, 1, "No-Replay must never respawn and replay crashed in-flight requests");
+});
+
+test("真实扩展加载链路：reliability-harness 与 tool-scheduler 协同治理 grep_batch 并写入脱敏遥测", async (t) => {
+  const iso = withIsolatedHome(t, "equaxis-cs-ext-");
+  const { ws } = createTempWorkspace(t);
+  writeFiles(ws, {
+    ".env": "API_KEY=SHOULD_NOT_BE_IN_TELEMETRY_SECRET\n",
+    "src/service.mjs": "export function launchSearchService() { return 'SEARCH_EXT_LIVE_HIT'; }\n"
+  });
+
+  const prevCwd = process.cwd();
+  process.chdir(ws);
+  try {
+    // 按 contracts.json / 目录真实通过 Pi 扩展加载器装配全套扩展
+    const loaded = await discoverAndLoadExtensions(
+      [path.join(REPO_ROOT, ".pi", "extensions")],
+      ws,
+      path.join(REPO_ROOT, ".pi", "agent")
+    );
+    assert.deepEqual(loaded.errors, []);
+
+    const harness = loaded.extensions.find((ext) => path.basename(ext.path) === "reliability-harness.ts");
+    const scheduler = loaded.extensions.find((ext) => path.basename(ext.path) === "tool-scheduler.ts");
+    assert.ok(harness, "reliability-harness.ts must load");
+    assert.ok(scheduler, "tool-scheduler.ts must load");
+
+    const toolCall = harness.handlers.get("tool_call")?.[0];
+    assert.ok(toolCall, "reliability-harness must expose tool_call handler");
+    const grepBatchTool = scheduler.tools.get("grep_batch");
+    assert.ok(grepBatchTool, "tool-scheduler must register grep_batch");
+    assert.equal(grepBatchTool.definition.defaultActive, false);
+
+    const ctx = makeExtensionCtx(ws);
+
+    // 1. 畸形输入（空 queries）与受保护路径/凭据路径必须在 harness tool_call 阶段被拦
+    assert.deepEqual(
+      validateToolInput("grep_batch", { queries: [] })?.code,
+      "INVALID_ARGUMENT"
+    );
+    const blockedEnv = await toolCall(
+      { toolCallId: "tc-env", toolName: "grep_batch", input: { queries: [{ pattern: "API_KEY", path: ".env" }] } },
+      ctx
+    );
+    assert.equal(blockedEnv?.block, true);
+
+    const blockedSsh = await toolCall(
+      { toolCallId: "tc-ssh", toolName: "grep_batch", input: { queries: [{ pattern: "KEY", path: "~/.ssh/id_rsa" }] } },
+      ctx
+    );
+    assert.equal(blockedSsh?.block, true);
+
+    const blockedOutside = await toolCall(
+      { toolCallId: "tc-out", toolName: "grep_batch", input: { queries: [{ pattern: "x", path: "../outside" }] } },
+      ctx
+    );
+    assert.equal(blockedOutside?.block, true);
+
+    const secretArg = classifyToolCall("grep_batch", { queries: [{ pattern: "tok", path: "src", api_key: "secret_token_abcdef12345" }] }, { protectPaths: [".env"] }, ws);
+    assert.equal(secretArg.risk, RISK.BLOCKED);
+
+    // 2. 合法批量搜索穿过 tool_call 并执行 grep_batch（使用正则探针确保不回显环境变量值原文）
+    const validInput = {
+      queries: [
+        { id: "hit", pattern: "SEARCH_EXT_LIVE_HIT", literal: true },
+        { id: "env-leak", pattern: "SHOULD_NOT_BE_IN_TELEMETRY_[A-Z]+" }
+      ]
+    };
+    const allowedVerdict = await toolCall({ toolCallId: "tc-ok", toolName: "grep_batch", input: validInput }, ctx);
+    assert.equal(allowedVerdict, undefined);
+
+    const execRes = await grepBatchTool.definition.execute("tc-ok", validInput, undefined, undefined, ctx);
+    assert.equal(execRes.details.ok, true);
+    assert.equal(execRes.details.results[0].matchCount, 1);
+    assert.equal(execRes.details.results[1].matchCount, 0, ".env must stay excluded by default reliability config");
+    assert.match(execRes.content[0].text, /SEARCH_EXT_LIVE_HIT/);
+    assert.doesNotMatch(execRes.content[0].text, /SHOULD_NOT_BE_IN_TELEMETRY_SECRET/);
+
+    // 3. 验证遥测 sink 与落盘 events.jsonl 仅记元数据，不泄露命中行正文与密钥
+    const sink = getExtensionTelemetrySink("tool-scheduler", ws);
+    assert.ok(sink, "tool-scheduler telemetry sink must exist");
+    const records = sink.query();
+    const batchEvent = records.find((r) => r.event === "content_search_batch");
+    assert.ok(batchEvent, "content_search_batch telemetry event must be recorded");
+    assert.equal(batchEvent.data.queryCount, 2);
+    assert.equal(batchEvent.data.totalMatches, 1);
+    assert.equal(JSON.stringify(records).includes("SEARCH_EXT_LIVE_HIT"), false, "telemetry must not store matched source lines");
+    assert.equal(JSON.stringify(records).includes("SHOULD_NOT_BE_IN_TELEMETRY_SECRET"), false, "telemetry must not leak secrets");
+
+    await resetTelemetryHubs();
+    const jsonlFiles = collectJsonlFiles(path.join(iso.homeDir, ".equaxis", "projects"));
+    for (const jf of jsonlFiles) {
+      const raw = fs.readFileSync(jf, "utf8");
+      assert.equal(raw.includes("SEARCH_EXT_LIVE_HIT"), false);
+      assert.equal(raw.includes("SHOULD_NOT_BE_IN_TELEMETRY_SECRET"), false);
+    }
+
+    // 4. 触发 session_shutdown 确认释放常驻子进程
+    for (const handler of scheduler.handlers.get("session_shutdown") ?? []) {
+      await handler({}, ctx);
+    }
+  } finally {
+    process.chdir(prevCwd);
+    await disposeResidentSearchClient();
+    await resetTelemetryHubs();
+  }
+});

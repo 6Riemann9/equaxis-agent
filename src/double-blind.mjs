@@ -41,7 +41,7 @@ export function blindPackets(run, cwd = process.cwd()) {
   const sources = [];
   if (last >= 0) {
     for (const r of run.records) {
-      if (!["read","ls","grep","find"].includes(r.tool)) break;
+      if (!["read","ls","grep","grep_batch","find"].includes(r.tool)) break;
       if (r.tool === "read" && !r.error && sources.length < 4) {
         sources.push({path:String(r.args.path ?? "").slice(0,240), text:r.out.slice(0,3000)});
       }

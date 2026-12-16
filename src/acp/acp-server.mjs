@@ -150,7 +150,7 @@ function inferToolKind(toolName) {
   const name = String(toolName ?? "").toLowerCase();
   if (name === "read" || name === "ls" || name === "view") return "read";
   if (name === "write" || name === "edit" || name === "ast_rename") return "edit";
-  if (name === "grep" || name === "find" || name === "search" || name === "tool_search") return "search";
+  if (name === "grep" || name === "grep_batch" || name === "find" || name === "search" || name === "tool_search") return "search";
   if (name === "bash" || name === "powershell" || name === "exec") return "execute";
   if (name.includes("crawl") || name.includes("fetch") || name.includes("web")) return "fetch";
   return "other";

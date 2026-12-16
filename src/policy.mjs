@@ -510,6 +510,54 @@ function classifyReadInspectionTool(ruleId, input, cwd, { checkPatternAsPath = f
   return { risk: RISK.LOW, reason: "read-only workspace inspection", approval: false, ruleId };
 }
 
+function classifyBatchReadInspectionTool(ruleId, input, config, cwd) {
+  const protectPaths = Array.isArray(config?.protectPaths) ? config.protectPaths : [];
+  const rawQueries = Array.isArray(input?.queries) ? input.queries : [];
+  const checkCand = (raw) => {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    if (raw.includes("\0")) {
+      return { risk: RISK.BLOCKED, reason: "invalid NUL byte in search path", approval: false, ruleId: "fs.protected_path" };
+    }
+    const credHit = inspectHostCredentialPath(raw, cwd);
+    if (credHit) return credentialBlockVerdict(credHit);
+    const cleaned = raw.replace(/^!+/, "");
+    if (cleaned && !/(?:^|[\\/])[^\\/]*\.env\.(?:example|sample|template)$/i.test(cleaned)) {
+      const protHit = matchesProtectedPath(cleaned, protectPaths);
+      if (protHit) {
+        return {
+          risk: RISK.BLOCKED,
+          reason: `protected path matched: ${protHit}`,
+          approval: false,
+          ruleId: "fs.protected_path",
+          allowHint: "Search an unprotected workspace path instead."
+        };
+      }
+    }
+    return null;
+  };
+  for (const cand of [input?.path, input?.dir, input?.glob]) {
+    const blocked = checkCand(cand);
+    if (blocked) return blocked;
+  }
+  for (const q of rawQueries) {
+    if (!q || typeof q !== "object") continue;
+    for (const cand of [q.path, q.file_path, q.dir, q.glob]) {
+      const blocked = checkCand(cand);
+      if (blocked) return blocked;
+    }
+    if (typeof q.path === "string" && q.path.trim() && isOutsideWorkspace(q.path, cwd)) {
+      return {
+        risk: RISK.BLOCKED,
+        reason: `batch grep path escapes workspace: ${q.path}`,
+        approval: false,
+        ruleId: "fs.outside_workspace",
+        allowHint: "Keep batch grep paths inside the workspace root."
+      };
+    }
+  }
+  return { risk: RISK.LOW, reason: "read-only workspace inspection", approval: false, ruleId };
+}
+
 function classifyFileMutation(input, config, cwd) {
   const targetPath = String(input?.path ?? "");
   const credHit = inspectHostCredentialPath(targetPath, cwd);
@@ -652,6 +700,7 @@ export const TOOL_CLASSIFIER_REGISTRY = new Map([
   ["pwsh", (input, config, cwd) => classifyRegisteredShellCall("powershell", input, config, cwd)],
   ["read", (input, _config, cwd) => classifyReadInspectionTool("fs.read", input, cwd)],
   ["grep", (input, _config, cwd) => classifyReadInspectionTool("fs.grep", input, cwd)],
+  ["grep_batch", (input, config, cwd) => classifyBatchReadInspectionTool("fs.grep_batch", input, config, cwd)],
   ["find", (input, _config, cwd) => classifyReadInspectionTool("fs.find", input, cwd, { checkPatternAsPath: true })],
   ["ls", (input, _config, cwd) => classifyReadInspectionTool("fs.ls", input, cwd)],
   ["ast_inspect", (input, _config, cwd) => classifyReadInspectionTool("ast.inspect", input, cwd)],

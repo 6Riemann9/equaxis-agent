@@ -56,7 +56,7 @@ const INSPECTION_TOOLS = new Set(["settings_panel", "web_crawl", "web_search"]);
 const INSPECTION_BYTE_MULTIPLIER = 2;
 const INSPECTION_LINE_MULTIPLIER = 3;
 // 上游 Pi 内置的 bash/powershell/read 始终携带 structuredContent，不能因此跳过溢写保护
-const TEXT_PRIMARY_TOOLS = new Set(["bash", "powershell", "read", "grep", "find", "ls"]);
+const TEXT_PRIMARY_TOOLS = new Set(["bash", "powershell", "read", "grep", "grep_batch", "find", "ls"]);
 const SAFE_COMPACT_COOLDOWN_MS = 60_000;
 const COMPACT_DIRECTIVE_CUSTOM_TYPE = "equaxis-compaction-directives";
 
