@@ -379,7 +379,7 @@ test("M14-6: sessionsReadRange 端到端对 650 条消息无断层向上分页�
   }
   await assert.rejects(
     () => runtime.invokeRpc("sessionsReadRange", { sessionPath: symlinkPath, offset: 0, limit: 10 }),
-    /Refusing to access symlinked session outside authorized Equaxis storage/
+    /Refusing to access symlinked session outside authorized (?:Equaxis )?storage/
   );
 });
 

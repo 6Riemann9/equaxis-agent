@@ -305,11 +305,20 @@ export function listCheckpoints({ projectRoot, traceDir = ".equaxis/runtime", li
 // 只有工作区之外、属于本项目的用户隔离目录可出具删除凭据。旧工作区快照仍可用于恢复备份。
 function isIsolatedCheckpoint(root, chkDir, base = defaultCheckpointBase(root)) {
   if (snapshotPathKey(path.dirname(chkDir)) !== snapshotPathKey(base)) return false;
+  // 拒绝 chkDir 本身为 symlink/junction，同时允许 base 祖先链包含 8.3 短路径或平台符号链接（如 macOS /var -> /private/var）
+  const chkStat = fs.lstatSync(chkDir, { throwIfNoEntry: false });
+  if (!chkStat || !chkStat.isDirectory() || chkStat.isSymbolicLink()) return false;
+  const realBase = fs.realpathSync.native(base);
   const realDir = fs.realpathSync.native(chkDir);
   const rel = path.relative(fs.realpathSync.native(root), realDir);
   if (!path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep)) return false;
-  const metaStat = fs.lstatSync(path.join(chkDir, "meta.json"));
-  return snapshotPathKey(realDir) === snapshotPathKey(chkDir) && metaStat.isFile() && metaStat.nlink === 1;
+  const metaStat = fs.lstatSync(path.join(chkDir, "meta.json"), { throwIfNoEntry: false });
+  if (!metaStat) return false;
+  return (
+    snapshotPathKey(realDir) === snapshotPathKey(path.join(realBase, path.basename(chkDir))) &&
+    metaStat.isFile() &&
+    metaStat.nlink === 1
+  );
 }
 
 function fileIdentity(stat) {

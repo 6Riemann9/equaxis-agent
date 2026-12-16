@@ -9,14 +9,14 @@ import { assertSafePathSegments, isSameOrInside, resolveSafeRealPath } from "#pr
 // A repository's own .git file is not proof of membership in an approved worktree.
 // Only follow a linked worktree with a matching backlink in the common repository.
 export function resolveMemoryProjectRoot(cwd) {
-  const physical = fs.realpathSync(cwd);
+  const physical = fs.realpathSync.native(cwd);
   const git = resolveGitDirectoriesPure(physical);
   if (!git) return physical;
   const root = resolveProjectCanonicalRoot(physical);
-  const repo = fs.realpathSync(git.repoRoot);
+  const repo = fs.realpathSync.native(git.repoRoot);
   if (path.relative(repo,root)==="") return root;
   try {
-    const admin = fs.realpathSync(git.gitDir);
+    const admin = fs.realpathSync.native(git.gitDir);
     if (path.relative(path.join(root,".git","worktrees"),path.dirname(admin))!=="") return repo;
     const link = fs.readFileSync(path.join(admin,"gitdir"),"utf8").trim();
     if (path.relative(path.resolve(admin,link),path.join(repo,".git"))==="") return root;

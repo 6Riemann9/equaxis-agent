@@ -10,7 +10,11 @@ import { getProtocolEsbuildAlias } from "../scripts/protocol-alias.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(desktopRoot, "..");
-const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-voice-layout-test-"));
+const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(cacheBaseDir, { recursive: true });
+const tmpOutDir = fs.mkdtempSync(
+  path.join(cacheBaseDir, `equaxis-voice-layout-test-${process.pid}-`)
+);
 
 let compiledPromise = null;
 

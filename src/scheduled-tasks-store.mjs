@@ -43,9 +43,21 @@ export function validateAgentSchedule(input) {
   }
 }
 
+function canonicalPath(p, { lowercaseWin32 = false } = {}) {
+  const resolved = path.resolve(p);
+  let real = resolved;
+  try {
+    real = fs.realpathSync.native(resolved);
+  } catch {
+    // catch-ok: 目标路径不存在或无法解析真实路径时回退词法路径
+  }
+  return lowercaseWin32 && process.platform === "win32" ? real.toLowerCase() : real;
+}
+
 export async function manageSchedule({projectRoot,home=resolveEquaxisHomeDir(),approved=false},input) {
-  const cwd=fs.realpathSync(projectRoot);
-  const owned=t=>typeof t.cwd==="string" && path.resolve(t.cwd)===cwd;
+  const cwd=canonicalPath(projectRoot);
+  const cwdKey=canonicalPath(cwd,{lowercaseWin32:true});
+  const owned=t=>typeof t.cwd==="string" && canonicalPath(t.cwd,{lowercaseWin32:true})===cwdKey;
   if (input.action==="list") return readSchedules(home).tasks.filter(owned).map(({prompt,...task})=>task);
   if (approved!==true) throw new Error("A fresh approval is required for every schedule mutation");
   return editSchedules(home,tasks=>{

@@ -52,7 +52,6 @@ async function confirmUntrustedWorkspaceWithTimeout(ctx, title, message, { signa
       dialogController.abort(`workspace trust confirm timed out after ${effectiveTimeoutMs}ms`);
       onDialogRace();
     }, effectiveTimeoutMs);
-    timer.unref?.();
   });
 
   const confirmPromise = Promise.resolve()

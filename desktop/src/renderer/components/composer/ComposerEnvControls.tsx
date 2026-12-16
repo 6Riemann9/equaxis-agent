@@ -473,6 +473,7 @@ export const ComposerEnvBar: React.FC<{
   const locale = useDesktopStore((s) => s.locale);
   const cwd = useDesktopStore((s) => s.cwd);
   const registeredProjects = useDesktopStore((s) => s.registeredProjects);
+  const worktrees = useDesktopStore((s) => s.worktrees);
   const hasSession = useDesktopStore((s) => Boolean(s.activeSessionId));
   const gitStatus = useDesktopStore((s) => s.gitStatus);
   const executionEnv = useDesktopStore((s) => s.executionEnv);
@@ -480,7 +481,7 @@ export const ComposerEnvBar: React.FC<{
   const t = useT(locale);
 
   if (!showEnvBar) return <div />;
-  if (!hasSession && !createSidebarWorkspaceFilter(registeredProjects)(cwd)) {
+  if (!hasSession && !createSidebarWorkspaceFilter(registeredProjects, worktrees)(cwd)) {
     return (
       <button type="button" data-testid="composer-select-project"
         onClick={() => useDesktopStore.getState().setProjectModalOpen(true)}

@@ -51,9 +51,11 @@ async function removeDirWithRetry(dirPath, options = {}) {
   }
 }
 
-// 严禁修改 desktop/tests/load-main.mjs：文件内自用 esbuild 独立编译目标主进程模块至 os.tmpdir() 加载
+// 严禁修改 desktop/tests/load-main.mjs：文件内自用 esbuild 独立编译目标主进程模块至 node_modules/.cache 加载
+const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(cacheBaseDir, { recursive: true });
 const tmpBuildDir = fs.mkdtempSync(
-  path.join(os.tmpdir(), `equaxis-approval-sched-e2e-build-${process.pid}-`)
+  path.join(cacheBaseDir, `equaxis-approval-sched-e2e-build-${process.pid}-`)
 );
 
 after(async () => {

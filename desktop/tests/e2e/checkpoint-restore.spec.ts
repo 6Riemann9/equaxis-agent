@@ -173,7 +173,7 @@ async function launchIsolatedDesktop(
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-pw-checkpoint-"));
   const repoDir = path.join(tempDir, "repo");
   const e2eHomeDir = path.join(tempDir, "home");
-  const piAgentDir = path.join(e2eHomeDir, ".pi", "agent");
+  const piAgentDir = path.join(e2eHomeDir, ".equaxis", "agent");
   fs.mkdirSync(piAgentDir, { recursive: true });
   initTempGitRepo(repoDir);
 
@@ -200,6 +200,7 @@ async function launchIsolatedDesktop(
     EQUAXIS_E2E_AGENT_CLI: mockAgentCliPath,
     EQUAXIS_E2E_DISABLE_TRAY: "1",
     EQUAXIS_HOME: e2eHomeDir,
+    EQUAXIS_AGENT_DIR: piAgentDir,
     PI_CODING_AGENT_DIR: piAgentDir
   });
 

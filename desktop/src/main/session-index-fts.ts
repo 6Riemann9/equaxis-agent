@@ -289,7 +289,6 @@ export function querySqliteSessionsFts<TRecord>(
       SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
       FROM fts_hits
       JOIN session_index s ON s.rowid = fts_hits.rowid
-      ORDER BY fts_hits.fts_rank ASC, s.modified_ms DESC
     `
     : `
       SELECT s.id, s.path, s.cwd, s.name, s.first_message, s.message_count, s.created_at, s.modified_at, s.file_size_bytes, s.mtime_ms, s.search_text
