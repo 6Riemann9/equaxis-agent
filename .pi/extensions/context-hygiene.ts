@@ -148,7 +148,7 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
           ? "Use code_graph_query and ast_inspect to locate references."
           : 'Locate references via tool_search("code_graph_query ast_inspect").';
       }
-      if (toolName === "grep" && overflow) {
+      if ((toolName === "grep" || toolName === "grep_batch") && overflow) {
         const files = new Set(lines.map(line => line.match(/^(.+?\.[cm]?[jt]sx?)(?=[:\-]\d+)/i)?.[1]).filter(Boolean));
         if (files.size >= 3) hint = 'Try code_graph_query(kind="impact") or preview ast_rename(scope="workspace").';
       }
@@ -196,14 +196,16 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
       }
     }
 
-    const { preview } = buildSpilledPreview(extracted.text, absPath, relPath, headLines, tailLines, toolName);
+    const { preview, previewBytes, indexEntries } = buildSpilledPreview(extracted.text, absPath, relPath, headLines, tailLines, toolName);
     const traceCtx = ctx ?? context;
     if (traceCtx) {
       services.trace.record(traceCtx, "tool_output_spilled", {
         toolName,
         toolCallId: event.toolCallId,
         bytes: totalBytes,
+        previewBytes,
         lines: lines.length,
+        indexEntries,
         relPath
       });
     }
