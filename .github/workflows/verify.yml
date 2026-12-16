@@ -319,6 +319,12 @@ jobs:
           EQUAXIS_REQUIRE_NATIVE_SANDBOX: "1"
         run: node --test --test-name-pattern="Windows live native" tests/sandbox-kernel.test.mjs
 
+      - name: Live native content search test
+        env:
+          EQUAXIS_HUB_PORT: "0"
+          EQUAXIS_REQUIRE_NATIVE_SEARCH: "1"
+        run: node --test tests/content-search.test.mjs
+
       - name: Install desktop dependencies
         run: npm --prefix desktop ci --prefer-offline --no-audit --no-fund
 

@@ -96,7 +96,7 @@ pub fn rpc_cancel(registry: &CancelRegistry, params: RpcCancelParams) -> RpcCanc
 pub(super) enum PatternMatcher {
     LiteralExact {
         needle: Vec<u8>,
-        finder: Finder<'static>,
+        finder: Box<Finder<'static>>,
     },
     LiteralAsciiCase {
         ac: AhoCorasick,
@@ -111,7 +111,7 @@ impl PatternMatcher {
         }
         if literal && !ignore_case {
             let needle = pattern.as_bytes().to_vec();
-            let finder = Finder::new(&needle).into_owned();
+            let finder = Box::new(Finder::new(&needle).into_owned());
             return Ok(Self::LiteralExact { needle, finder });
         }
         if literal && ignore_case && pattern.is_ascii() {
