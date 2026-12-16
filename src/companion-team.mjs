@@ -226,22 +226,3 @@ export function validateHire({ name, persona, teammates }) {
     persona: cleanPersona.slice(0, MAX_PERSONA_CHARS)
   };
 }
-
-/**
- * The handoff a hired teammate receives: who hired it, why, and what the team
- * already knows. Without this the new teammate starts with only its persona.
- */
-export function buildHireBrief({ from, reason, result, artifacts = null, task = null }) {
-  return {
-    from: from?.name ?? String(from),
-    fromTaskId: task?.id ?? null,
-    instruction: `hired by @${from?.name ?? from}: ${String(reason ?? "").slice(0, 400)}`,
-    summary: String(result ?? "").slice(0, 4000),
-    artifacts: artifacts
-      ? { added: artifacts.added ?? [], modified: artifacts.modified ?? [], deleted: artifacts.deleted ?? [] }
-      : null,
-    depth: 1,
-    hired: true,
-    at: new Date().toISOString()
-  };
-}

@@ -103,12 +103,6 @@ export class SubagentStateStore {
   }
 }
 
-export function describeSubagentPersistence(config) {
-  const persistence = config?.subagents?.persistence;
-  if (!persistence?.enabled) return { enabled: false, detail: "disabled" };
-  return { enabled: true, detail: `snapshotDir=${persistence.rootDir}/snapshots` };
-}
-
 /**
  * MARC v1 (arXiv 2608.13476) stage-level failure attribution over persisted
  * subagent events. Input rows are state-store entries ({ event, task });

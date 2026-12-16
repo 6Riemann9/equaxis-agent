@@ -2,10 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   assertPathInsideProjectOrRuntime,
-  listProjectRuntimeCandidateDirs,
-  resolveProjectRuntimeDir
+  listProjectRuntimeCandidateDirs
 } from "#protocol/equaxis-paths";
-import { assertSafePathSegments } from "#protocol/path-safety";
 import { ShadowCheckpointError } from "#sandbox/shadow-checkpoint";
 import { assertPathInside, assertSafeCheckpointId, checkpointEntries, listCheckpoints, restoreCheckpoint } from "#sandbox/workspace-guard";
 
@@ -210,24 +208,6 @@ export function diffBuffersSimple(relPath, beforeBuf, afterBuf) {
   }
   const patch = formatUnifiedPatch(relPath, Boolean(beforeBuf), Boolean(afterBuf), ops, 3);
   return { file: { path: relPath, status, added, removed, binary: false }, patch };
-}
-
-/** 计算 workspace-guard 降级快照目录与 meta.json 路径。 */
-export function getFallbackMetaPath(cwd, id, traceDir = DEFAULT_TRACE_DIR) {
-  const safeId = assertSafeCheckpointId(id);
-  const resolvedRoot = path.resolve(cwd ?? process.cwd());
-  if (typeof traceDir === "string" && traceDir.trim()) {
-    assertSafePathSegments(traceDir, { allowEmpty: false, allowAbsolute: true });
-  }
-  const targetBase = resolveProjectRuntimeDir(resolvedRoot, {
-    rawDir: traceDir,
-    defaultSubdir: "checkpoints"
-  });
-  const { absPath: baseDir } = assertPathInsideProjectOrRuntime(targetBase, resolvedRoot, {
-    baseDirForRelative: resolvedRoot
-  });
-  const { absPath: chkDir } = assertPathInside(safeId, baseDir);
-  return { chkDir, metaPath: path.join(chkDir, "meta.json") };
 }
 
 /** 判断指定 ID 是否存在对应的 workspace-guard 降级快照（兼容工作区遗留目录）。 */

@@ -192,25 +192,6 @@ export function padDisplay(text, targetWidth, align = "left") {
   return align === "right" ? `${" ".repeat(gap)}${str}` : `${str}${" ".repeat(gap)}`;
 }
 
-export function truncateDisplay(text, maxWidth) {
-  const str = String(text ?? "");
-  if (maxWidth <= 0) return "";
-  if (visibleLength(str) <= maxWidth) return str;
-  const plain = stripAnsi(str);
-  const ellipsis = maxWidth >= 3 ? "..." : "";
-  const limit = maxWidth - ellipsis.length;
-  let acc = "";
-  let w = 0;
-  for (const ch of plain) {
-    const cp = ch.codePointAt(0) ?? 0;
-    const cw = isZeroWidthCodePoint(cp) ? 0 : isDoubleWidthCodePoint(cp) ? 2 : 1;
-    if (w + cw > limit) break;
-    acc += ch;
-    w += cw;
-  }
-  return `${acc}${ellipsis}`;
-}
-
 /** 构造与当前终端能力绑定的 Twilight Ink 着色器与字符集。 */
 export function createTerminalStyle(caps = detectTerminalCapabilities()) {
   const colorMode = caps.color;

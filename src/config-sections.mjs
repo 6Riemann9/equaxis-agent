@@ -712,24 +712,6 @@ export function resolveSectionKeyPath(section, meta) {
   return meta.key.includes(".") || !section?.id ? meta.key : `${section.id}.${meta.key}`;
 }
 
-/** 展平分组字段并追加层对象中尚未在元数据声明的未记录键。 */
-export function sectionKeyRows(sectionId, layerObject) {
-  const section = sectionMetadataById(sectionId);
-  const known = new Set((section?.keys ?? []).map((entry) => entry.key));
-  const rows = [...(section?.keys ?? [])];
-
-  if (layerObject && typeof layerObject === "object") {
-    for (const key of Object.keys(layerObject)) {
-      if (!known.has(key)) {
-        const val = layerObject[key];
-        const inferredType = Array.isArray(val) ? "array" : typeof val === "boolean" ? "boolean" : typeof val === "number" ? "number" : "string";
-        rows.push(field(key, key, inferredType, "配置层中存在的自定义字段。", [key]));
-      }
-    }
-  }
-  return rows;
-}
-
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -876,9 +858,4 @@ export function matchSettingsSections(sections, query) {
     return partialBuckets.map(({ section, keys }) => ({ section, keys }));
   }
   return [];
-}
-
-/** 匹配单个设置分组下的条目（与 `matchSettingsSections` 共用同一评分逻辑）。 */
-export function matchSettingsEntries(section, query) {
-  return matchSettingsSections([section], query)[0]?.keys ?? [];
 }
