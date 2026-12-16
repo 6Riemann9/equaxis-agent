@@ -5497,7 +5497,7 @@ test("R10 畸形字段容错、真实 SSR 渲染与 React 19 Hooks 状态迁移�
   assert.equal(otlpSaveCalls.length, 0, "B 配置未就绪时触发表单提交绝不能把 A 的配置写入 B");
   const htmlWhileLoadingB = renderToStaticMarkup(f08Runner.tree());
   assert.equal(htmlWhileLoadingB.includes("x-alpha-secret"), false, "切至 B 时不得保留 A 的 Header 键名");
-  assert.equal(htmlWhileLoadingB.includes("https://a.collector.example"), false, "切至 B 时不得保留 A 的 Endpoint");
+  assert.equal(htmlWhileLoadingB.includes("a.collector.example"), false, "切至 B 时不得保留 A 的 Endpoint");
 
   // 验证即使传入 A 的 traces，在 B 下也被过滤掉（F08-B）
   assert.equal(
