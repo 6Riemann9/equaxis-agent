@@ -290,9 +290,7 @@ function executeVerifyTarget(target, label, cwd, timeoutMs, options = {}) {
             output: out || `Verify command timed out after ${timeoutMs}ms`
           });
         }, 1500);
-        killFallbackTimer.unref?.();
       }, timeoutMs);
-      timeoutTimer.unref?.();
     }
 
     child.on("error", (err) => {

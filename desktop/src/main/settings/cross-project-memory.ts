@@ -62,11 +62,33 @@ export async function updateCrossProjectMemorySettings(ctx:SettingsOpsContext,ch
       const input=change.project;
       if(!path.isAbsolute(input) || typeof change.authorized!=="boolean")throw new Error("Expected a project directory");
       if(change.authorized && !fs.statSync(input).isDirectory())throw new Error("Project must be a directory");
-      const root=change.authorized?memory.resolveMemoryProjectRoot(input):path.resolve(input);
-      if(path.parse(root).root===root)throw new Error("A drive root cannot be authorized");
-      const index=projects.findIndex(p=>path.relative(p,root)==="");
-      if(change.authorized && index<0)projects.push(root);
-      if(!change.authorized && index>=0)projects.splice(index,1);
+      const rawResolved=path.resolve(input);
+      let root:string;
+      if(change.authorized){
+        root=memory.resolveMemoryProjectRoot(input);
+      }else{
+        // 撤销授权时与授权期对齐真实根路径，同时兼容匹配未规范化历史条目
+        try{
+          root=memory.resolveMemoryProjectRoot(input);
+        }catch{
+          root=rawResolved;
+        }
+      }
+      if(path.parse(root).root===root || path.parse(rawResolved).root===rawResolved)throw new Error("A drive root cannot be authorized");
+      const matchesPath=(existing:string,candidate:string)=>{
+        const left=path.resolve(existing);
+        const right=path.resolve(candidate);
+        return path.relative(left,right)==="" || (process.platform==="win32" && left.toLowerCase()===right.toLowerCase());
+      };
+      if(change.authorized){
+        if(!projects.some(p=>matchesPath(p,root)))projects.push(root);
+      }else{
+        for(let i=projects.length-1;i>=0;i--){
+          if(matchesPath(projects[i],root) || matchesPath(projects[i],rawResolved)){
+            projects.splice(i,1);
+          }
+        }
+      }
     }
     raw.memory??={};
     raw.memory.crossProject={...raw.memory.crossProject,enabled:change.enabled??cfg.enabled,authorizedProjects:projects};

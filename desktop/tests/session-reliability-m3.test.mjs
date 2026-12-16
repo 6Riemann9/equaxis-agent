@@ -656,6 +656,149 @@ rl.on("line", (line) => {
   assert.match(rows[2].hooksContent, /"h1"/);
 });
 
+test("D3 回归: steer 响应与 agent_end 同 chunk 先到达而 agent_settled 跨 chunk 延迟到达时，不得误吞 agent_settled 导致状态悬挂", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-m3-d3-split-"));
+  const workDir = path.join(tempDir, "workspace");
+  const piDir = path.join(workDir, ".pi");
+  const policiesFile = path.join(tempDir, "connector-policies.json");
+  fs.mkdirSync(piDir, { recursive: true });
+  fs.writeFileSync(policiesFile, "{}", "utf8");
+
+  const mockCliPath = path.join(tempDir, "mock-d3-split-cli.mjs");
+  const promptLogPath = path.join(workDir, "prompt-log.jsonl");
+  fs.writeFileSync(
+    mockCliPath,
+    `
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const logFile = path.join(process.cwd(), "prompt-log.jsonl");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("close", () => process.exit(0));
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const cmd = JSON.parse(line);
+  if (cmd.type === "prompt") {
+    const msg = String(cmd.message ?? "");
+    const hooksContent = fs.existsSync(path.join(process.cwd(), ".pi", "hooks.json"))
+      ? fs.readFileSync(path.join(process.cwd(), ".pi", "hooks.json"), "utf8")
+      : "";
+    fs.appendFileSync(
+      logFile,
+      JSON.stringify({ pid: process.pid, message: msg, streamingBehavior: cmd.streamingBehavior ?? null, hooksContent }) + "\\n",
+      "utf8"
+    );
+    if (msg.includes("STAY_RUNNING")) {
+      process.stdout.write(
+        JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n" +
+        JSON.stringify({ type: "agent_start" }) + "\\n"
+      );
+      return;
+    }
+    if (msg.includes("STEER_AND_FINISH")) {
+      // 将 response(prompt) 与 agent_end 合并到同一 chunk，延迟发送 agent_settled 稳定复现跨 chunk 竞态
+      process.stdout.write(
+        JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n" +
+        JSON.stringify({ type: "agent_end" }) + "\\n"
+      );
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ type: "agent_settled" }) + "\\n");
+      }, 40);
+      return;
+    }
+    process.stdout.write(
+      JSON.stringify({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } }) + "\\n" +
+      JSON.stringify({ type: "agent_end" }) + "\\n" +
+      JSON.stringify({ type: "agent_settled" }) + "\\n"
+    );
+    return;
+  }
+  process.stdout.write(JSON.stringify({ id: cmd.id, type: "response", command: cmd.type, success: true, data: {} }) + "\\n");
+});
+    `.trim(),
+    "utf8"
+  );
+
+  const nativeClient = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: path.join(os.tmpdir(), "nonexistent-native.exe")
+  });
+  const services = new EquaxisServices({ repoRoot });
+  const bridge = new AgentBridge({
+    repoRoot,
+    nativeClient,
+    services,
+    connectorPoliciesFile: policiesFile,
+    mcpServersFile: path.join(tempDir, "mcp-servers.json"),
+    hooksGlobalFile: path.join(tempDir, "hooks.json"),
+    userSkillsDir: path.join(tempDir, "skills"),
+    cliPath: mockCliPath
+  });
+
+  t.after(async () => {
+    await bridge.dispose();
+    await nativeClient.dispose();
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+
+  const events = [];
+  const off = bridge.onAgentEvent((ev) => events.push(ev));
+  t.after(off);
+
+  const created = await bridge.sessionsCreate({ cwd: workDir, permissionMode: "default" });
+  await bridge.agentSend({
+    sessionId: created.session.id,
+    cwd: workDir,
+    sessionFile: created.session.path,
+    message: "STAY_RUNNING turn 1",
+    permissionMode: "default"
+  });
+  await waitForCondition(() =>
+    events.some((e) => e.sessionId === created.session.id && e.type === "status" && e.isRunning === true)
+  );
+
+  fs.writeFileSync(path.join(piDir, "hooks.json"), JSON.stringify({ version: 1, hooks: [{ id: "h-split" }] }), "utf8");
+  await bridge.agentSend({
+    sessionId: created.session.id,
+    cwd: workDir,
+    sessionFile: created.session.path,
+    message: "STEER_AND_FINISH",
+    permissionMode: "default"
+  });
+
+  const turnEnded = await waitForCondition(() =>
+    events.some((e) => e.sessionId === created.session.id && e.type === "status" && e.isRunning === false)
+  );
+  assert.ok(turnEnded, "delayed agent_settled after chunk-split steer response+agent_end must settle turn 1");
+
+  await bridge.agentSend({
+    sessionId: created.session.id,
+    cwd: workDir,
+    sessionFile: created.session.path,
+    message: "FRESH_TURN_AFTER_RESTART",
+    permissionMode: "default"
+  });
+
+  const rows = await waitForCondition(() => {
+    if (!fs.existsSync(promptLogPath)) return null;
+    const list = fs
+      .readFileSync(promptLogPath, "utf8")
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    return list.length >= 3 ? list : null;
+  });
+  assert.ok(rows);
+  assert.equal(rows[0].pid, rows[1].pid);
+  assert.equal(rows[1].streamingBehavior, "steer");
+  assert.notEqual(rows[2].pid, rows[0].pid, "pendingRestart runtime must tear down and restart after delayed settle");
+  assert.match(rows[2].hooksContent, /"h-split"/);
+});
+
 test("D6: bridge-server emits agent.cursor_gap after WS backpressure drops frames and buffer recovers", async (t) => {
   withIsolatedHome(t, "equaxis-m3-d6-bs-");
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-m3-d6-bs-"));

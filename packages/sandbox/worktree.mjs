@@ -248,10 +248,12 @@ async function appendExcludeRulesToWorktreeGit(execImpl, targetWorktree, relDirs
     const existingLines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
     const additions = [];
     for (const rel of relDirs) {
-      const rule = `${rel.replace(/\/+$/, "")}/`;
-      if (!existingLines.has(rule) && !existingLines.has(rel)) {
-        additions.push(rule);
-        existingLines.add(rule);
+      // POSIX 上 symlink（mode 120000）不会被末尾带 / 的 git ignore 规则匹配，必须写入无斜杠规则
+      const cleanRel = String(rel ?? "").replaceAll("\\", "/").replace(/\/+$/, "");
+      if (!cleanRel) continue;
+      if (!existingLines.has(cleanRel) && !existingLines.has(`/${cleanRel}`)) {
+        additions.push(cleanRel);
+        existingLines.add(cleanRel);
       }
     }
     if (additions.length === 0) return;

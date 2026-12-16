@@ -86,7 +86,7 @@ function prependRecentWorkspace(state: DesktopStoreState, cwd: string): string[]
   return [
     cwd,
     ...state.recentWorkspaces.filter((p) => normalizeClientPath(p) !== normalizeClientPath(cwd))
-  ].filter(createSidebarWorkspaceFilter(state.registeredProjects)).slice(0, 8);
+  ].filter(createSidebarWorkspaceFilter(state.registeredProjects, state.worktrees)).slice(0, 8);
 }
 
 function resolveDefaultPermMode(
@@ -1015,7 +1015,10 @@ export function createSessionCrudActions(deps: {
       const cwd = opts?.cwd?.trim() || get().cwd;
       // A closed project's directory can still be open in an editor or a history view.
       // Ask before creating a new session that would be invisible in the sidebar.
-      if (targetMode === "code" && (!cwd || !createSidebarWorkspaceFilter(get().registeredProjects)(cwd))) {
+      if (
+        targetMode === "code" &&
+        (!cwd || !createSidebarWorkspaceFilter(get().registeredProjects, get().worktrees)(cwd))
+      ) {
         get().setProjectModalOpen(true);
         return null;
       }

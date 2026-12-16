@@ -515,3 +515,63 @@ test("Wave 4: persistent worktree reuse, ephemeral worktree cleanup, stale lease
     stuckRelease();
   }
 });
+
+test("symlinked workspace cwd matches canonical realpath task.cwd in listScheduledTasks and tick", async (t) => {
+  const { DesktopScheduleRunner, cleanup } = await loadScheduleRunner();
+  t.after(cleanup);
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-sched-sym-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+
+  const realWorkspace = path.join(tempDir, "real-ws");
+  const aliasWorkspace = path.join(tempDir, "alias-ws");
+  fs.mkdirSync(realWorkspace, { recursive: true });
+
+  try {
+    fs.symlinkSync(realWorkspace, aliasWorkspace, process.platform === "win32" ? "junction" : "dir");
+  } catch {
+    // 非管理员环境无法创建目录 symlink/junction 时跳过符号链接子断言
+    return;
+  }
+
+  const { manageSchedule, schedulesPath } = await import("../../src/scheduled-tasks-store.mjs");
+  fs.writeFileSync(
+    path.join(tempDir, "desktop-settings.json"),
+    JSON.stringify({ notifications: { enabled: false } }),
+    "utf8"
+  );
+
+  // manageSchedule 内部对 task.cwd 写入 fs.realpathSync(realWorkspace)
+  const { id } = await manageSchedule(
+    { home: tempDir, projectRoot: realWorkspace, approved: true },
+    {
+      action: "create",
+      name: "symlink-cwd-task",
+      prompt: "Run via alias",
+      schedule: "every 5m",
+      maxBudgetUsd: 1,
+      maxTotalBudgetUsd: 1
+    }
+  );
+
+  const services = new EquaxisServices({ repoRoot });
+  const schedFile = schedulesPath(tempDir);
+  const listed = await listScheduledTasks({ cwd: aliasWorkspace }, services, schedFile);
+  assert.equal(listed.some((item) => item.id === id), true, "listScheduledTasks must match symlinked cwd against realpath task.cwd");
+
+  const ran = [];
+  const runner = new DesktopScheduleRunner({
+    services,
+    schedulesFile: schedFile,
+    historyFile: path.join(tempDir, "history.json"),
+    getWorkspaces: () => [aliasWorkspace],
+    executor: async ({ runCwd }) => {
+      ran.push(runCwd);
+      return { costUsd: 0.01 };
+    }
+  });
+
+  const executed = await runner.tick(new Date());
+  assert.equal(executed.some((item) => item.id === id), true, "tickLocked must execute realpath task when workspace is registered via symlink");
+  assert.equal(ran.length, 1);
+});

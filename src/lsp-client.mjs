@@ -12,10 +12,19 @@ function fileUri(filePath) {
   return pathToFileURL(path.resolve(raw)).href;
 }
 
+function safeDecodeUriComponent(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    // catch-ok: 畸形百分号转义回退原始字符串，避免规范化阶段抛异常
+    return value;
+  }
+}
+
 /**
  * 规范化文件 URI 作为内存查找键：
- * 解码 %3A 等盘符编码并统一 Windows 盘符大小写（如 file:///D:/a.ts 与 file:///d%3A/a.ts -> file:///d:/a.ts），
- * 根治 Windows 下 LSP 服务端返回 URI 与本地路径不匹配导致诊断丢弃/超时的问题。
+ * 对 file:// URI（含 POSIX/UNC/Windows 盘符）与原始文件路径统一执行安全解码、斜杠规范化与 Windows 盘符小写，
+ * 根治 ~/%7E、空格/%20、非 ASCII 字符及盘符大小写编码不一致导致诊断丢失的问题。
  */
 export function canonicalFileUri(pathOrUri) {
   const raw = String(pathOrUri ?? "").trim();
@@ -23,18 +32,24 @@ export function canonicalFileUri(pathOrUri) {
   let uri = raw;
   if (/^file:\/\//i.test(raw)) {
     try {
-      // 跨平台安全解码：仅在当前平台合法时走 fileURLToPath，否则直接做 URL 规范化
-      if (/^file:\/\/\/[A-Za-z](?:%3[Aa]|:)\//.test(raw)) {
-        const decoded = decodeURIComponent(raw).replaceAll("\\", "/");
-        uri = decoded.replace(/^file:\/\/\/([A-Za-z]):\//i, (_, drive) => `file:///${drive.toLowerCase()}:/`);
+      // 跨平台安全解码：Windows 盘符 URI 直接规范化，其余在当前平台合法时走 fileURLToPath + path.resolve
+      if (/^file:\/\/\/[A-Za-z](?:%3[Aa]|:)[\\/]/.test(raw)) {
+        uri = safeDecodeUriComponent(raw).replaceAll("\\", "/");
       } else {
-        uri = pathToFileURL(path.resolve(fileURLToPath(raw))).href;
+        uri = safeDecodeUriComponent(pathToFileURL(path.resolve(fileURLToPath(raw))).href);
       }
     } catch {
-      uri = raw;
+      // catch-ok: 跨平台 URI（如 POSIX 下解析 Windows/UNC URI）回退安全解码规范化
+      uri = safeDecodeUriComponent(raw).replaceAll("\\", "/");
     }
+  } else if (/^[A-Za-z]:[\\/]/.test(raw)) {
+    const normalized = path.win32.normalize(raw).replaceAll("\\", "/");
+    uri = `file:///${normalized}`;
+  } else if (/^\\\\[^\\]+\\[^\\]+/.test(raw)) {
+    const normalized = path.win32.normalize(raw).replaceAll("\\", "/").replace(/^\/+/, "");
+    uri = `file://${normalized}`;
   } else {
-    uri = pathToFileURL(path.resolve(raw)).href;
+    uri = safeDecodeUriComponent(pathToFileURL(path.resolve(raw)).href);
   }
   return uri.replace(/^file:\/\/\/([A-Za-z])(?:%3[Aa]|:)\//i, (_, drive) => `file:///${drive.toLowerCase()}:/`);
 }

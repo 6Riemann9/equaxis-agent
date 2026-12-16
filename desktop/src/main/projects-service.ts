@@ -595,10 +595,13 @@ export function enrichRegisteredProjects(
       exists &&
       (fs.existsSync(path.join(rec.path, ".equaxis", "settings.json")) ||
         fs.existsSync(path.join(rec.path, ".pi", "settings.json")));
-    const sessionCount = countByPath.get(normalizePathForCompare(rec.path)) ?? 0;
+    const resolvedCanonical = exists ? resolveRealOrResolved(rec.path) : undefined;
+    const canonicalPath = resolvedCanonical && normalizePathForCompare(resolvedCanonical) !== normalizePathForCompare(rec.path) ? resolvedCanonical : undefined;
+    const sessionCount = (countByPath.get(normalizePathForCompare(rec.path)) ?? 0) + (canonicalPath ? countByPath.get(normalizePathForCompare(canonicalPath)) ?? 0 : 0);
 
     return {
       ...rec,
+      ...(canonicalPath ? { canonicalPath } : {}),
       exists,
       hasEquaxisConfig,
       hasPiSettings,

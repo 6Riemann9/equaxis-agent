@@ -320,7 +320,7 @@ export function pickSelectOptionForDecision(options, decision) {
  * 通过底层 Pi RPC 的 `get_commands` + `prompt("/mode <mode>")` 同步运行时权限模式。
  */
 export async function syncPermissionModeViaRpc(sendRpc, mode) {
-  const cmdsResp = await sendRpc({ type: "get_commands" }, 3000).catch((err) => {
+  const cmdsResp = await sendRpc({ type: "get_commands" }, 3000, { refTimer: true }).catch((err) => {
     console.warn("[hub-daemon] get_commands failed during setMode:", err instanceof Error ? err.message : String(err));
     return null;
   });
@@ -331,7 +331,7 @@ export async function syncPermissionModeViaRpc(sendRpc, mode) {
       : [];
   const hasModeCmd = rawCommands.some((c) => String(c?.name ?? "").replace(/^\//, "") === "mode");
   if (!hasModeCmd) return false;
-  const resp = await sendRpc({ type: "prompt", message: `/mode ${mode}` }, 5000);
+  const resp = await sendRpc({ type: "prompt", message: `/mode ${mode}` }, 5000, { refTimer: true });
   return Boolean(resp?.success);
 }
 

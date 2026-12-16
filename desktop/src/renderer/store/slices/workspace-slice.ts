@@ -188,7 +188,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             editorLoadError: null
           }),
       recentWorkspaces: [trimmed, ...prevRecent]
-        .filter(createSidebarWorkspaceFilter(prevState.registeredProjects)).slice(0, 8)
+        .filter(createSidebarWorkspaceFilter(prevState.registeredProjects, prevState.worktrees)).slice(0, 8)
     });
     persistLastSessionState({
       cwd: trimmed,
@@ -302,7 +302,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
 
           // 过滤属于当前工作区（精确匹配或子目录 Worktree）的未归档主会话，排除 Swarm 与 Companion 队友内部会话
           const latestMetaMap = get().sessionMeta;
-          const isVisible = createSidebarWorkspaceFilter(get().registeredProjects);
+          const isVisible = createSidebarWorkspaceFilter(get().registeredProjects, get().worktrees);
           const workspaceSessions = allSessions.filter(
             (s) =>
               isVisible(s.cwd) &&

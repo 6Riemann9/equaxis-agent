@@ -941,7 +941,7 @@ test("PA v2 端到端：多客户端单播隔离、list_sessions/history、get_d
     thinkingLevel: "high"
   });
   assert.equal(dispRes.ok, true);
-  assert.equal(dispRes.data.sessionFile, histFile);
+  assert.equal(fs.realpathSync.native(dispRes.data.sessionFile), fs.realpathSync.native(histFile));
 
   const modeRes = await sendA("set_mode", { sessionId: dispRes.data.sessionId, permissionMode: "acceptEdits" });
   assert.equal(modeRes.ok, true);

@@ -133,7 +133,8 @@ function makeProject(overrides = {}) {
     exists: overrides.exists ?? true,
     hasEquaxisConfig: overrides.hasEquaxisConfig ?? false,
     hasPiSettings: overrides.hasPiSettings ?? false,
-    sessionCount: overrides.sessionCount ?? 0
+    sessionCount: overrides.sessionCount ?? 0,
+    ...(overrides.canonicalPath ? { canonicalPath: overrides.canonicalPath } : {})
   };
 }
 
@@ -940,4 +941,78 @@ test("removing a project hides its history even when pinned, nested, active or r
     assert.deepEqual(groups.flatMap(g=>g.items.map(x=>x.id)).sort(), ["actual","internal","scratch"]);
   }
   assert.equal(sessions.length,7);
+});
+
+test("createSidebarWorkspaceFilter recognizes linked sibling worktrees of registered projects while rejecting unowned repos", async () => {
+  const { sidebarProjects: lib } = await loadLibModules();
+  const mainRepo = makeProject({ id: "p-main", path: "D:/work/repo" });
+  const siblingWt = "D:/work/repo-wt-feat-e2e-wt-exit";
+  const unrelatedWt = "D:/other/external-wt-branch";
+
+  const ownedFilter = lib.createSidebarWorkspaceFilter(
+    [mainRepo],
+    [
+      { path: "D:/work/repo", branch: "main", head: "aaa", isMain: true, dirty: false },
+      { path: siblingWt, branch: "feat/e2e-wt-exit", head: "bbb", isMain: false, dirty: false }
+    ]
+  );
+  assert.equal(ownedFilter("D:/work/repo"), true);
+  assert.equal(ownedFilter(siblingWt), true);
+  assert.equal(ownedFilter(unrelatedWt), false);
+
+  // When main worktree does NOT belong to any registered project, sibling worktrees are still rejected
+  const foreignFilter = lib.createSidebarWorkspaceFilter(
+    [mainRepo],
+    [
+      { path: "D:/other/external", branch: "main", head: "ccc", isMain: true, dirty: false },
+      { path: unrelatedWt, branch: "feat/x", head: "ddd", isMain: false, dirty: false }
+    ]
+  );
+  assert.equal(foreignFilter(unrelatedWt), false);
+  assert.equal(foreignFilter("D:/other/external"), false);
+
+  // Empty/non-main-only worktree list does not authorize unrelated workspace
+  const noMainFilter = lib.createSidebarWorkspaceFilter(
+    [mainRepo],
+    [{ path: siblingWt, branch: "feat/e2e-wt-exit", head: "bbb", isMain: false, dirty: false }]
+  );
+  assert.equal(noMainFilter(siblingWt), false);
+});
+
+test("canonicalPath lets Windows 8.3 short project paths match canonical worktrees and group main sessions", async () => {
+  const { sidebarProjects: lib } = await loadLibModules();
+  const shortRepo = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\t\\repo";
+  const canonRepo = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\t\\repo";
+  const siblingWt = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\t\\repo-wt-feat";
+  const project = makeProject({ id: "p-83", name: "repo", path: shortRepo, canonicalPath: canonRepo });
+  const worktrees = [
+    { path: canonRepo, branch: "main", head: "aaa", isMain: true, dirty: false },
+    { path: siblingWt, branch: "feat/x", head: "bbb", isMain: false, dirty: false }
+  ];
+
+  const filter = lib.createSidebarWorkspaceFilter([project], worktrees);
+  assert.equal(filter(shortRepo), true);
+  assert.equal(filter(canonRepo), true);
+  assert.equal(filter(siblingWt), true);
+
+  const sessions = [
+    makeSession({ id: "s-short", cwd: shortRepo }),
+    makeSession({ id: "s-canon", cwd: canonRepo }),
+    makeSession({ id: "s-wt", cwd: siblingWt }),
+    makeSession({ id: "s-foreign", cwd: "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\t\\other" })
+  ];
+  const visible = lib.listSidebarSessions(sessions, {}, "code", [project], worktrees);
+  assert.deepEqual(visible.map((s) => s.id), ["s-short", "s-canon", "s-wt"]);
+
+  const grouped = lib.buildSidebarProjectGroups({
+    registeredProjects: [project],
+    sessions: visible,
+    activeCwd: canonRepo,
+    sessionGroupBy: "project",
+    isZh: false
+  });
+  const projGroup = grouped.find((g) => g.key === "p-83");
+  assert.ok(projGroup);
+  assert.equal(projGroup.isActiveProject, true);
+  assert.deepEqual(projGroup.items.map((s) => s.id).sort(), ["s-canon", "s-short"]);
 });

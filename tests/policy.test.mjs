@@ -700,7 +700,7 @@ test("P0-10: Windows MSYS /<drive>/... paths block host credentials without fals
       `${msysHome}/.config/gcloud/credentials.db`,
       `${msysHome}/.config/gh/hosts.yml`,
       `${msysHome}/.ssh/id_rsa`,
-      `${msysHome}/../${path.basename(winHome)}/.npmrc`
+      `${msysHome}/../${path.win32.basename(winHome)}/.npmrc`
     ];
 
     for (const credPath of msysCredentialTargets) {

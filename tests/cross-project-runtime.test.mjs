@@ -57,9 +57,9 @@ test("only a real linked worktree shares the main repository's authorization",t=
   git("init");
   git("-c","user.name=Equaxis","-c","user.email=test@example.invalid","commit","--allow-empty","-m","initial");
   git("worktree","add","--detach",linked);
-  assert.equal(resolveMemoryProjectRoot(linked),fs.realpathSync(main));
+  assert.equal(resolveMemoryProjectRoot(linked),fs.realpathSync.native(main));
   fs.writeFileSync(path.join(other,".git"),fs.readFileSync(path.join(linked,".git")));
-  assert.equal(resolveMemoryProjectRoot(other),fs.realpathSync(other));
+  assert.equal(resolveMemoryProjectRoot(other),fs.realpathSync.native(other));
   fs.writeFileSync(path.join(other,".git"),"gitdir: "+path.join(main,".git")+"\n");
-  assert.equal(resolveMemoryProjectRoot(other),fs.realpathSync(other));
+  assert.equal(resolveMemoryProjectRoot(other),fs.realpathSync.native(other));
 });

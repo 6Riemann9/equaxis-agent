@@ -100,6 +100,8 @@ function history(opts) {
         } catch {
           continue; // catch-ok: protected files are never included in a bulk report.
         }
+      } else if (relPath !== filter) {
+        safeMutationTarget(projectRoot, relPath, protectPaths);
       }
       if (!byFile.has(key)) byFile.set(key, { relPath, rows: [] });
       byFile.get(key).rows.push({ meta, entry, post });
@@ -188,36 +190,39 @@ export function diffSessionCheckpoint(opts) {
 }
 
 function planSingleUndo({ projectRoot, traceDir, sessionId, protectPaths, targetOpt, checkpointId, file, allHistory, platform = process.platform }) {
-  const { absPath, relPath } = safeMutationTarget(projectRoot, file, protectPaths);
+  const { relPath } = safeMutationTarget(projectRoot, file, protectPaths);
   const historyBucket = allHistory.get(relPathKey(relPath, platform));
   const rows = historyBucket?.rows;
   const target = rows && select(rows, checkpointId, targetOpt !== "session_baseline");
   if (!target) return { ok: false, code: "NOT_MODIFIED_IN_SESSION", path: relPath };
+  // 大小写不敏感平台（如传入 platform: "win32"）在区分大小写宿主机上必须使用历史记录中的规范路径落盘与校验
+  const canonicalRel = historyBucket.relPath;
+  const { absPath: canonicalAbs } = safeMutationTarget(projectRoot, canonicalRel, protectPaths);
   const latest = rows[0];
   const expectedAfterHash = latest.post.deleted ? null : latest.post.afterHash;
   const matches = () => {
-    safeMutationTarget(projectRoot, relPath, protectPaths);
+    safeMutationTarget(projectRoot, canonicalRel, protectPaths);
     if (expectedAfterHash === null) {
-      return !fs.existsSync(absPath);
+      return !fs.existsSync(canonicalAbs);
     }
     return (
-      fs.existsSync(absPath) &&
-      hashFileBytes(absPath) === expectedAfterHash &&
-      (target.entry.existed || verifyCheckpointIdentity(projectRoot, latest.meta, relPath))
+      fs.existsSync(canonicalAbs) &&
+      hashFileBytes(canonicalAbs) === expectedAfterHash &&
+      (target.entry.existed || verifyCheckpointIdentity(projectRoot, latest.meta, canonicalRel))
     );
   };
   if (interrupted(rows, target) || !matches()) {
-    return { ok: false, code: "USER_MODIFICATION_CONFLICT", path: relPath };
+    return { ok: false, code: "USER_MODIFICATION_CONFLICT", path: canonicalRel };
   }
   const bytes = readIsolatedBackup(projectRoot, target.meta, target.entry, traceDir);
   const action = bytes ? "restore" : "delete";
   const hash = hashText(
-    JSON.stringify([sessionId, target.meta.id, relPath, action, expectedAfterHash, target.entry.beforeHash ?? null])
+    JSON.stringify([sessionId, target.meta.id, canonicalRel, action, expectedAfterHash, target.entry.beforeHash ?? null])
   );
   return {
     ok: true,
-    absPath,
-    relPath,
+    absPath: canonicalAbs,
+    relPath: canonicalRel,
     rows,
     target,
     latest,

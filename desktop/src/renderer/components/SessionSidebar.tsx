@@ -68,6 +68,7 @@ export const SessionSidebar: React.FC = () => {
   const brandTheme = useDesktopStore((s) => s.brandTheme);
   const sessions = useDesktopStore((s) => s.sessions);
   const registeredProjects = useDesktopStore((s) => s.registeredProjects);
+  const worktrees = useDesktopStore((s) => s.worktrees);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const splitSessionId = useDesktopStore((s) => s.splitSessionId);
   const sessionMeta = useDesktopStore((s) => s.sessionMeta);
@@ -189,8 +190,8 @@ export const SessionSidebar: React.FC = () => {
 
   // 按当前模式与归档状态过滤并排序后的基础会话列表（搜索词交给 buildSidebarProjectGroups 统一匹配）
   const modeFiltered = useMemo(
-    () => listSidebarSessions(sessions, sessionMeta, topMode, registeredProjects),
-    [sessions, sessionMeta, topMode, registeredProjects]
+    () => listSidebarSessions(sessions, sessionMeta, topMode, registeredProjects, worktrees),
+    [sessions, sessionMeta, topMode, registeredProjects, worktrees]
   );
   const filteredSessions = useMemo(() => {
     const list = modeFiltered.filter((s) =>

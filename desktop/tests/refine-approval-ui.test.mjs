@@ -58,3 +58,63 @@ test("real desktop RPC reviews proposals, preserves global settings, audits and 
   assert.deepEqual((await api.crossProjectMemoryUpdate({project:cwd,authorized:false})).entries,[]);
   await assert.rejects(api.crossProjectMemoryForget({id:entry.id}));
 });
+
+test("cross-project-memory revokes symlinked/aliased project paths and rejects drive root on revoke", async (t) => {
+  const cwd = temp(t);
+  const state = path.join(cwd, ".equaxis");
+  fs.mkdirSync(state, { recursive: true });
+  const realProject = path.join(cwd, "real-project");
+  fs.mkdirSync(realProject, { recursive: true });
+  const linkProject = path.join(cwd, "alias-project");
+
+  const runtime = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: cwd,
+    piAgentHomeDir: cwd,
+    settingsFile: path.join(state, "desktop-settings.json"),
+    projectsFile: path.join(state, "projects.json"),
+    uiStateFile: path.join(state, "ui.json"),
+    autoStartCompanionWorker: false,
+    autoStartScheduleRunner: false
+  });
+  t.after(() => runtime.dispose());
+  const api = runtime.rpcHandlers;
+
+  await assert.rejects(
+    api.crossProjectMemoryUpdate({ project: path.parse(cwd).root, authorized: false }),
+    /drive root/i
+  );
+
+  try {
+    fs.symlinkSync(realProject, linkProject, process.platform === "win32" ? "junction" : "dir");
+  } catch {
+    // 非管理员环境无法创建目录 symlink/junction 时跳过符号链接子断言
+    return;
+  }
+
+  // 通过别名路径授权后存储规范 realpath，再用同一别名路径撤权必须能命中删除
+  const authViaLink = await api.crossProjectMemoryUpdate({
+    enabled: true,
+    project: linkProject,
+    authorized: true
+  });
+  assert.equal(authViaLink.authorizedProjects.length, 1);
+  assert.equal(
+    path.relative(authViaLink.authorizedProjects[0], fs.realpathSync.native(realProject)),
+    ""
+  );
+
+  const revokeViaLink = await api.crossProjectMemoryUpdate({
+    project: linkProject,
+    authorized: false
+  });
+  assert.deepEqual(revokeViaLink.authorizedProjects, []);
+
+  // 通过真实路径授权，再用别名路径撤权也必须删除
+  await api.crossProjectMemoryUpdate({ project: realProject, authorized: true });
+  const revokeAliasAfterReal = await api.crossProjectMemoryUpdate({
+    project: linkProject,
+    authorized: false
+  });
+  assert.deepEqual(revokeAliasAfterReal.authorizedProjects, []);
+});

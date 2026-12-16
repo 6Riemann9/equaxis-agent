@@ -187,7 +187,6 @@ async function runOne(task, executor, options) {
     const timeout = options.timeoutMs > 0
       ? setTimeout(() => controller.abort(`task timeout after ${options.timeoutMs}ms`), options.timeoutMs)
       : undefined;
-    timeout?.unref?.();
     options.controllers.add(controller);
 
     const isReadOnly = resolveTaskReadOnly(task);
