@@ -27,6 +27,7 @@ import {
   MAX_TRANSCRIPT_ARGS_CHARS,
   clipTranscriptText
 } from "./shared.js";
+import { verifyProjectTraceAuxiliaryAccess } from "./ownership.js";
 
 function extractMessageContentParts(content: unknown): {
   text: string;
@@ -719,6 +720,28 @@ export async function getTraceTranscript(
     };
   }
 
+  let auxAccess: ReturnType<typeof verifyProjectTraceAuxiliaryAccess> | null = null;
+  try {
+    obsModRef = await importRepoModule<ObservabilityPkgModule>("packages/observability/index.mjs", ctx.repoRoot);
+    auxAccess = verifyProjectTraceAuxiliaryAccess({
+      cwd: resolvedCwd,
+      obsCfg: effectiveObsCfg,
+      memCfg: effectiveMemCfg,
+      obsMod: obsModRef,
+      env,
+      sessionId
+    });
+    const sessState = auxAccess.sessionMap.get(sessionId);
+    if (
+      sessState &&
+      (sessState.status === "conflict" || sessState.cwdNorm !== auxAccess.targetCwdNorm)
+    ) {
+      return { found: false, sessionId, messages: [], toolIoByCallId: {} };
+    }
+  } catch {
+    // catch-ok: fallback check continues safely if obsMod fails to load
+  }
+
   const sessionFile = findLocalSessionFile(resolvedCwd, sessionId, ctx.piAgentHomeDir, env);
   if (sessionFile && fs.existsSync(sessionFile)) {
     try {
@@ -749,19 +772,28 @@ export async function getTraceTranscript(
 
   // 次级回落：项目记忆目录 memory/transcripts/<sessionId>.jsonl 及 .jsonl.1 归档
   try {
-    obsModRef = await importRepoModule<ObservabilityPkgModule>("packages/observability/index.mjs", ctx.repoRoot);
-    const snap = obsModRef.openProjectTelemetryReadOnly({
-      cwd: resolvedCwd,
-      storage: effectiveObsCfg.storage,
-      rootDir: effectiveObsCfg.rootDir,
-      env,
-      limit: 1
-    });
+    if (!obsModRef) {
+      obsModRef = await importRepoModule<ObservabilityPkgModule>("packages/observability/index.mjs", ctx.repoRoot);
+    }
+    if (!auxAccess) {
+      auxAccess = verifyProjectTraceAuxiliaryAccess({
+        cwd: resolvedCwd,
+        obsCfg: effectiveObsCfg,
+        memCfg: effectiveMemCfg,
+        obsMod: obsModRef,
+        env,
+        sessionId
+      });
+    }
+    if (!auxAccess.allowed) {
+      return { found: false, sessionId, messages: [], toolIoByCallId: {} };
+    }
+    const snapDir = auxAccess.telemetryDir;
     const candidateDirs = listMemoryTranscriptCandidateDirs(
       resolvedCwd,
       effectiveObsCfg,
       effectiveMemCfg,
-      snap.dir
+      snapDir
     );
     const sanitizedId = sanitizeMemoryTranscriptSessionId(sessionId);
     const idCandidates = sanitizedId !== sessionId ? [sessionId, sanitizedId] : [sessionId];

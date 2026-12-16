@@ -33,6 +33,7 @@ import {
   MAX_TRANSCRIPT_ARGS_CHARS,
   clipTranscriptText
 } from "./shared.js";
+import { verifyProjectTraceAuxiliaryAccess } from "./ownership.js";
 
 function sanitizePayloadTraceId(rawTraceId: string): string {
   return String(rawTraceId ?? "")
@@ -805,13 +806,24 @@ export async function getTraceLlmPayloads(
   }
 
   const obsMod = await importRepoModule<ObservabilityPkgModule>("packages/observability/index.mjs", ctx.repoRoot);
-  const telemetrySnap = obsMod.openProjectTelemetryReadOnly({
+  const access = verifyProjectTraceAuxiliaryAccess({
     cwd: resolvedCwd,
-    storage: effectiveObsCfg.storage,
-    rootDir: effectiveObsCfg.rootDir,
+    obsCfg: effectiveObsCfg,
+    obsMod,
     env,
-    limit: 1
+    traceId: lookupTraceId,
+    sessionId
   });
+  if (!access.allowed) {
+    return {
+      found: false,
+      traceId: rawTraceId,
+      systemPrompts: {},
+      exchanges: []
+    };
+  }
+
+  const targetDir = access.telemetryDir;
 
   let allSystemPrompts: Record<string, TraceLlmSystemPromptRef> = {};
   let rawExchanges: TraceLlmExchange[] = [];
@@ -819,7 +831,7 @@ export async function getTraceLlmPayloads(
 
   if (typeof obsMod.readTraceLlmPayloads === "function") {
     const coreResult = obsMod.readTraceLlmPayloads({
-      dir: telemetrySnap.dir,
+      dir: targetDir,
       traceId: lookupTraceId,
       ...(sessionId ? { sessionId } : {})
     });
@@ -835,10 +847,18 @@ export async function getTraceLlmPayloads(
       }
     }
   } else {
-    const fallbackResult = readTraceLlmPayloadsFallback(telemetrySnap.dir, lookupTraceId, sessionId);
+    const fallbackResult = readTraceLlmPayloadsFallback(targetDir, lookupTraceId, sessionId);
     rawMode = fallbackResult.mode;
     allSystemPrompts = fallbackResult.systemPrompts;
     rawExchanges = fallbackResult.exchanges;
+  }
+
+  if (access.isSharedDir && !sessionId && rawExchanges.length > 0) {
+    rawExchanges = rawExchanges.filter((ex) => {
+      if (!ex.sessionId) return true;
+      const sessState = access.sessionMap.get(ex.sessionId);
+      return Boolean(sessState && sessState.status === "unique" && sessState.cwdNorm === access.targetCwdNorm);
+    });
   }
 
   if (rawExchanges.length === 0) {
