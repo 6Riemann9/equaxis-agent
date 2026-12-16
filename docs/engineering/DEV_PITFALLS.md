@@ -356,14 +356,14 @@
 6. **首事件锚点指纹固定 & Pi 1.8.0 排队 Trace 缓存失效路由**：`deriveStableRunAnchor` 仅读物理首事件 `items[0]`，非 `h:` 锚点主 `runId` 固定附加首事件 6 位内容指纹 `~<6hex>`（防止碰撞轮次被日志轮转淘汰后后续轮次接管其主锚点），并将历史无指纹 `@s:`/`@e:` 与 `h:` 轮次首个执行 `spanId` 写入 `legacyRunIds`；截断 `MAX_TRACES_RETURNED` 前记录 `hasSiblingRuns`，在 `desktop/src/shared/observability-id.ts` 中禁止 `#N`、未知 `@` 与带兄弟轮次的裸 `traceId` 误命中；Hub 侧 `src/hub-daemon/rpc-trace-coordinator.mjs`（严格要求 `source === "extension"` 与 `disposition === "handled"`）与 `src/harness/trace-router.mjs` 统一空文本 SHA-256 摘要匹配，且在远端排队/消费后通过 `remoteTraceDirty` 失效本地同步缓存，确保后续空闲请求重发 `/equaxis-trace context` 或 `/equaxis-trace clear`（已在受控 LLM 流的真实 `@earendil-works/pi-agent-core` `runAgentLoop` 多轮测试验证）。
 7. **终端 ConPTY 跨行状态机、分屏 586px 临界锁定与 PA 重连世代/互斥隔离（本地单测验证，真机待签收）**：终端回放与实时过滤通过单调 `outputCursor`、`collapseSameRowConptyRedraw`、线性状态机 `markCrossRowCursorJumps`（换行递增物理行号不清空、覆盖 `H/f/d`、`[23]J` 及含缺省 1 参数的垂直相对移动 `A/B/E/F`）与 `applyCursorJumpLineBoundaries`（清理前置 `\r` 防跨行擦错与粘连），以上均基于本机单元测试与构造帧验证，尚未在真实 ConPTY 会话下全量录制签收；分屏 `clampSplitRatioForSize` 与 `computeSplitAriaBounds` 在 586px 临界区及折叠视角锁定等比（`59..59`）且保留 1190/920 全展开断言；`PaFleetManager`（`pa-fleet/pairing.ts`、`config-helpers.ts`）以不可变 `NodeSocketTarget` 绑定 `(ws, epoch, nodeId)`、`scheduleNodeReconnect`/`scheduleClientReconnect` 递进新世代并 `rtcBridge.closeAll("reconnecting")` 清场、冻结下行命令快照回调防跨 Socket 触发、并将 `autoStartIfConfigured`/`pairClaim`/`disconnectNode`/`disconnectFleet` 纳入 `nodeOpSeq`/`clientOpSeq` 互斥；真实公网 Relay 与 Android 真机压测仍属待签收项。
 
-### 待修复未决 Bug（2026-12-16 第五轮 Codex 复核清单，基线 `a629242`）
+### 已结案归档：2026-12-16 第五轮 Codex 复核清单（F01–F10）
 
-在 `a629242` 已并入 `main` 且全仓静态门禁/2,133 项非跳过测试通过的前提下，第五轮只读 Codex 复核（`8.2 / 10`，Request Changes）定位了 **F01–F10** 待修复缺口，详细复现与修改方案已归档于 [PENDING_BUGS_20261216.md](PENDING_BUGS_20261216.md)：
+基线 `a629242` 下第五轮只读 Codex 复核定位的 **F01–F10** 缺陷及跨平台 CI 修复已于 2026-12-16 全部完成并合入 `main`，原清单已归档至 [PENDING_BUGS_20261216.md](../history/PENDING_BUGS_20261216.md)：
 
-- **P0-A 观测数据隔离（F01 / F02 / F03）**：共享目录 `sessionCwdMap` 仅首写不标冲突且未过滤回落聚合可使 B 将 A 混合运行存为 `"ok"` 基线；纯归档目录 `limit=1` 受 `exists` 阻断；共享快照读取借索引补齐、重复 ID 删除按 `id` 扫掉异项目；`getTraceLlmPayloads` 与 `transcript.ts` 回落未接入同源校验（且 `traces-and-otlp.ts` 已达 1,485 行须拆分 `ownership.ts` + `regression-store.ts`）。
-- **P0-B / P1-D PA 凭据与持久化竞态（F04 / F05，含新增退化）**：`scheduleClientReconnect` 拆分回退 `relayUrl` 与 `token` 可把旧 Token 发往新 Relay，部分 `close` 错误未全链路脱敏；`streamRingBuffer.stampEvent` 先入库后脱敏且换身份未清场；`updateConfig` 提前固化 `allowNodeAutoPatch`/`allowClientAutoPatch` 覆盖用户主动断连（且 `pa-fleet-manager.test.mjs` 曾误删 `stAfterE` 断言）；`pairing.ts` 审批写盘早于序号校验。
-- **P1 运行态与前端边界（F06 / F07 / F08 / F09）**：首事件同字段但 `mission.objective` 不同时碰撞轮转仍可接管旧书签，`h:` 别名遗漏执行 span，跨来源各自 500 截断导致全局 `hasSiblingRuns` 漏标；Hub `/equaxis-trace queue` 远端生效但回执丢包未置脏；OTLP 切换项目未等新配置完成可误保存 A 配置并混用旧 Trace，Replay 未重置 `replayPermission`；ConPTY 混合纯 SGR 或前导换行接 `\x1b[1;1H\r` 仍抹除前一行报错。
-- **F10 测试假绿 & P2**：PA 须补充 `abort_session` 挂起切连接快照变异验证；OTLP React 测试 mock 须改用 `globalEditable`/`projectEditable` 并断言无初始化错误；清理残留 3 处静态源码断言；修正 `computeSplitAriaBounds` 在 588px/600px 的取整不一致及 `shared.ts` 24 字段/非法状态回落与文档口径。
+- **PR `#236`（`66803c9`）**：观测数据同源校验、`traces-and-otlp.ts` 拆分与核心隔离修复（F01 / F02 / F03 / F06 / F08）。
+- **PR `#237`（`86fa651`）**：PA 凭据原子重连、全链路脱敏与持久化竞态修复（F04 / F05 / F10 PA 项）。
+- **PR `#238`（`9ce1f9b`）**：Hub trace 队列、ConPTY 抹行及前端可访问性/测试假绿修复（F07 / F09 / F10）。
+- **PR `#239`（`c5bcb5c`）**：核心与桌面端全矩阵跨平台 CI 修复收口（`main` CI 全绿）。
 
 ---
 

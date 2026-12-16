@@ -16,6 +16,7 @@
 | `ARCHITECTURE_REDUCTION_DIRECTIVE.md` | 运行面精简与移除重型 Python / 旧 Web 桥接层的架构减法指令 | `a1a67ae` (`2026-12-07`) | `git show a1a67ae~1:ARCHITECTURE_REDUCTION_DIRECTIVE.md` |
 | `ARCHITECTURE_REDUCTION_REPORT.md` | 架构减法实施后的代码行数、模块合并与冗余剥离核验报告 | `a1a67ae` (`2026-12-07`) | `git show a1a67ae~1:ARCHITECTURE_REDUCTION_REPORT.md` |
 | `EQUAXIS_OPTIMIZATION_PLAN.md` | 多阶段性能优化与延迟/缓存优化计划（已转化为各微内核基准与 `eval-benchmark.mjs`） | `a1a67ae` (`2026-12-07`) | `git show a1a67ae~1:EQUAXIS_OPTIMIZATION_PLAN.md` |
+| `PENDING_BUGS_20261216.md` | 第五轮只读 Codex 复核清单（基线 `a629242` 下的 F01–F10；已通过 PR `#236`–`#239` 于 `2026-12-16` 全部修复合入 `main`） | 归档保留（原位于 `docs/engineering/`） | 查看当前归档正文 [PENDING_BUGS_20261216.md](PENDING_BUGS_20261216.md) |
 
 同步在 `a1a67ae` 中被整合入新体系的历史文档还包括 `FILE_ARCHITECTURE.md`、`SECURITY_AUDIT_REPORT.md`、`UNIFIED_RUNTIME.md` 与 `CHAPTER_7_MODEL_POST_TRAINING_STUDY_GUIDE.md`（学习笔记，非工程文档）。
 

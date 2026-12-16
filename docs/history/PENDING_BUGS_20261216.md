@@ -1,5 +1,8 @@
 # Equaxis Agent 待修复缺陷与验收清单（2026-12-16）
 
+> [!NOTE]
+> **归档结案说明（2026-12-16）**：本文档记录的第五轮只读 Codex 复核清单（**F01–F10**）及跨平台 CI 修复已于 2026-12-16 通过 PR `#236`（`66803c9`）、`#237`（`86fa651`）、`#238`（`9ce1f9b`）和 `#239`（`c5bcb5c`）全部修复并合入 `main`。本文档已从 `docs/engineering/PENDING_BUGS_20261216.md` 归档至 `docs/history/PENDING_BUGS_20261216.md`，仅作历史审计溯源保留。
+
 > **当前基线提交**：`a629242`（已强制同步覆盖至 `main` / `origin/main`）  
 > **审计依据**：第五轮只读 Codex 复核报告（综合评分 **8.2 / 10**，结论 **🔴 Request Changes**）  
 > **门禁状态**：在 `a629242` 基线上，全仓静态门禁 `npm run check`（10 项全绿）、`typecheck`、`lint`、`desktop build` 与全量非跳过测试（`Root 1,382 + Desktop 751 = 2,133 pass, 0 fail, 6 platform/Docker skipped`）均通过，宿主机 `C:\Users\32032\.equaxis\projects` 维持 3 目录无泄漏；`.pi/extensions/reliability-harness.ts` 保持 **347 行**（`<= 350` 上限）。
