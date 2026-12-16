@@ -20,11 +20,6 @@ export function getSupportedImageMime(filePath: string): string | null {
   return IMAGE_MIME_BY_EXT.get(ext) ?? null;
 }
 
-/** 判断文件路径是否为支持图片 Diff 预览的图片格式 */
-export function isSupportedImageDiffPath(filePath: string): boolean {
-  return getSupportedImageMime(filePath) !== null;
-}
-
 function validateRepoRelativeImagePath(cwd: string, rawPath: string): { relPath: string; realPath: string; mimeType: string | null } {
   const checked = assertPathInsideBase(rawPath, cwd, {
     allowAbsolute: false,

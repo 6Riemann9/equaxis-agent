@@ -243,20 +243,6 @@ export const NerdHooksBoltIcon: React.FC<IconSvgProps> = ({ className }) => (
   </SvgFrame>
 );
 
-export const NerdSkillBookIcon: React.FC<IconSvgProps> = ({ className }) => (
-  <SvgFrame className={className}>
-    <path d="M3 3.25h4a2 2 0 0 1 1 .3 2 2 0 0 1 1-.3h4v9H9a2 2 0 0 0-1 .3 2 2 0 0 0-1-.3H3Z" />
-    <path d="M8 3.55v9" />
-  </SvgFrame>
-);
-
-export const NerdModelChipIcon: React.FC<IconSvgProps> = ({ className }) => (
-  <SvgFrame className={className}>
-    <rect x="4.5" y="4.5" width="7" height="7" rx="1.2" />
-    <path d="M6.5 2.25v2.25M9.5 2.25v2.25M6.5 11.5v2.25M9.5 11.5v2.25M2.25 6.5h2.25M2.25 9.5h2.25M11.5 6.5h2.25M11.5 9.5h2.25" />
-  </SvgFrame>
-);
-
 export const NerdInspectorLayersIcon: React.FC<IconSvgProps> = ({ className }) => (
   <SvgFrame className={className}>
     <path d="m8 2.5 5.5 2.9L8 8.3 2.5 5.4Z" />

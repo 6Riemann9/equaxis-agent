@@ -179,10 +179,6 @@ export class MultiRepoWorkspaceGroup {
   }
 }
 
-export function defineMultiRepoWorkspaceGroup(config) {
-  return new MultiRepoWorkspaceGroup(config);
-}
-
 /**
  * 为跨仓库项目组的每个仓库在隔离目录下创建独立 Git 分支（`equaxis/multirepo-<planId>-<repoId>`）与 Worktree。
  * 任一仓库建树失败时自动回滚清理已创建的 Worktree 与分支，绝不遗留半成品。
