@@ -1,0 +1,919 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import { pathToFileURL, fileURLToPath } from "node:url";
+import { resolveNativeAccelerator } from "#sandbox/native-accelerator";
+import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
+import { assertPathInsideBase } from "#protocol/path-safety";
+import { inspectHostCredentialPath, isOutsideWorkspace, matchesProtectedPath } from "./policy.mjs";
+
+const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DEFAULT_LIMIT = 100;
+const DEFAULT_MAX_BYTES = 50 * 1024;
+const DEFAULT_MAX_LINE_CHARS = 500;
+const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 25_000;
+const CANCEL_GRACE_MS = 350;
+const MAX_BATCH_QUERIES = 20;
+const MAX_RG_GROUP_CONCURRENCY = 4;
+
+const ENV_TEMPLATE_RE = /(?:^|[\\/])[^\\/]*\.env\.(?:example|sample|template)$/i;
+
+function normalizeSlashes(value) {
+  return String(value ?? "").replaceAll("\\", "/");
+}
+
+function escapeRegExp(raw) {
+  return String(raw).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function truncateLineText(line, maxChars = DEFAULT_MAX_LINE_CHARS) {
+  const str = String(line ?? "").replace(/\r?\n?$/, "");
+  if (str.length <= maxChars) return { text: str, truncated: false };
+  return { text: `${str.slice(0, maxChars)}... [truncated]`, truncated: true };
+}
+
+function compileJsMatchPredicate(pattern, { literal = false, ignoreCase = false } = {}) {
+  const flags = ignoreCase ? "i" : "";
+  if (literal) {
+    if (!ignoreCase) return (line) => line.includes(pattern);
+    const re = new RegExp(escapeRegExp(pattern), flags);
+    return (line) => re.test(line);
+  }
+  try {
+    const re = new RegExp(pattern, `${flags}u`);
+    return (line) => re.test(line);
+  } catch {
+    // catch-ok: 当模式含 Rust 正则特有语法时回退普通 JS 正则，若仍不兼容返回 null 拆回单条 rg
+    try {
+      const re = new RegExp(pattern, flags);
+      return (line) => re.test(line);
+    } catch {
+      // catch-ok: 非标准 JS 正则语法将拆为独立单查询 rg 执行以保证 100% 语法兼容性
+      return null;
+    }
+  }
+}
+
+/**
+ * 解析系统中可用的 ripgrep (`rg`) 可执行文件路径（纯只读/零网络探测，避免隔离测试误触发下载）。
+ */
+export function resolveRgBinary({ rgPath, env = process.env, repoRoot = DEFAULT_REPO_ROOT } = {}) {
+  const explicit = rgPath?.trim() || env?.EQUAXIS_RG_BIN?.trim();
+  if (explicit) {
+    return fs.existsSync(explicit) ? explicit : null;
+  }
+
+  const exeName = process.platform === "win32" ? "rg.exe" : "rg";
+  const agentDirs = [
+    env?.EQUAXIS_AGENT_DIR,
+    env?.PI_CODING_AGENT_DIR,
+    env?.EQUAXIS_HOME ? path.join(env.EQUAXIS_HOME, "agent") : null,
+    path.join(os.homedir(), ".equaxis", "agent"),
+    path.join(os.homedir(), ".pi", "agent")
+  ].filter(Boolean);
+
+  for (const dir of agentDirs) {
+    const cand = path.join(String(dir), "bin", exeName);
+    if (fs.existsSync(cand)) return cand;
+  }
+
+  try {
+    execFileSync(exeName, ["--version"], { stdio: "ignore", windowsHide: true, shell: false, timeout: 3000 });
+    return exeName;
+  } catch {
+    // catch-ok: PATH 中未直接暴露 rg，尝试本地 tools 目录无网探测
+  }
+
+  const fallbackBin = path.join(repoRoot, "node_modules", ".bin", exeName);
+  return fs.existsSync(fallbackBin) ? fallbackBin : null;
+}
+
+/**
+ * 异步尝试（含必要时通过 Pi tools-manager）解析 `rg` 路径；离线模式下绝不联网。
+ */
+export async function ensureRgBinary(options = {}) {
+  const local = resolveRgBinary(options);
+  if (local) return local;
+  if (options.offline === true || process.env.PI_OFFLINE === "1") return null;
+  const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
+  const mgrPath = path.join(repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "utils", "tools-manager.js");
+  if (!fs.existsSync(mgrPath)) return null;
+  try {
+    const mod = await import(pathToFileURL(mgrPath).href);
+    const resolved = await mod.ensureTool?.("rg");
+    return resolved || null;
+  } catch {
+    // catch-ok: Pi tools-manager 不可用或离线时安全返回 null
+    return null;
+  }
+}
+
+/**
+ * 检查相对路径是否命中受保护路径（放行 `.env.example/.sample/.template` 模板文件）。
+ */
+function isProtectedRelPath(relPath, protectPaths = []) {
+  if (!Array.isArray(protectPaths) || protectPaths.length === 0) return false;
+  const normalized = normalizeSlashes(relPath).replace(/^\.\//, "");
+  if (!normalized || ENV_TEMPLATE_RE.test(normalized)) return false;
+  return Boolean(matchesProtectedPath(normalized, protectPaths));
+}
+
+/**
+ * 将工作区 `protectPaths` 转为 `rg --glob` 负向排除规则（严禁加入正向 glob 以免触发 rg 白名单模式）。
+ */
+export function buildProtectExcludeGlobs(protectPaths = []) {
+  const globs = [];
+  if (!Array.isArray(protectPaths)) return globs;
+  const seen = new Set();
+  for (const raw of protectPaths) {
+    const clean = normalizeSlashes(String(raw ?? "").trim()).replace(/^\.\//, "");
+    if (!clean) continue;
+    const add = (g) => {
+      if (!seen.has(g)) {
+        seen.add(g);
+        globs.push(g);
+      }
+    };
+    if (clean === ".env") {
+      for (const envGlob of [
+        "!**/.env",
+        "!**/.env.local",
+        "!**/.env.production",
+        "!**/.env.development",
+        "!**/.env.staging",
+        "!**/.env.test",
+        "!**/.env.secret",
+        "!**/.env.prod",
+        "!**/.env.dev",
+        "!**/.env.*.local"
+      ]) {
+        add(envGlob);
+      }
+      continue;
+    }
+    if (clean.startsWith("*.")) {
+      add(`!**/${clean}`);
+      continue;
+    }
+    add(`!**/${clean}`);
+    add(`!**/${clean}/**`);
+  }
+  return globs;
+}
+
+function safeResolveSearchTarget(rootDir, rawTargetPath) {
+  try {
+    const resolved = assertPathInsideBase(rawTargetPath, rootDir);
+    return { ok: true, ...resolved };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * 逐项校验批量搜索查询是否符合宿主机凭据防护、受保护路径与工作区隔离策略。
+ */
+export function validateBatchQueryGovernance(query, { cwd, protectPaths = [] } = {}) {
+  if (!query || typeof query !== "object") {
+    return { allowed: false, ruleId: "search.invalid_query", reason: "Query entry must be an object" };
+  }
+  const pattern = String(query.pattern ?? "");
+  if (!pattern || pattern.includes("\0")) {
+    return { allowed: false, ruleId: "search.invalid_pattern", reason: "Search pattern must be a non-empty valid string" };
+  }
+
+  const candidates = [
+    { field: "path", val: query.path },
+    { field: "glob", val: query.glob }
+  ];
+  for (const { field, val } of candidates) {
+    if (val === undefined || val === null) continue;
+    const str = String(val);
+    if (str.includes("\0")) {
+      return { allowed: false, ruleId: "search.null_byte", reason: `Invalid NUL byte in ${field}` };
+    }
+    if (!str.trim()) continue;
+    const credHit = inspectHostCredentialPath(str, cwd);
+    if (credHit) {
+      return {
+        allowed: false,
+        ruleId: "policy.credential_path_blocked",
+        reason: `Host credential path access blocked: ${credHit.pattern}`
+      };
+    }
+    const cleanCheck = str.replace(/^!+/, "");
+    if (cleanCheck && !ENV_TEMPLATE_RE.test(cleanCheck)) {
+      const protHit = matchesProtectedPath(cleanCheck, protectPaths);
+      if (protHit) {
+        return {
+          allowed: false,
+          ruleId: "fs.protected_path",
+          reason: `Protected path access denied: ${protHit}`
+        };
+      }
+    }
+  }
+
+  if (typeof query.path === "string" && query.path.trim()) {
+    const rawPath = query.path.trim();
+    const safeCheck = safeResolveSearchTarget(cwd, rawPath);
+    if (!safeCheck.ok || isOutsideWorkspace(rawPath, cwd)) {
+      return {
+        allowed: false,
+        ruleId: "fs.outside_workspace",
+        reason: safeCheck.reason || `Search path escapes workspace root: ${rawPath}`
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+
+function toRelativeTargetForNative(rootDir, rawTargetPath) {
+  if (typeof rawTargetPath !== "string" || !rawTargetPath.trim() || rawTargetPath.trim() === ".") {
+    return undefined;
+  }
+  const resolved = safeResolveSearchTarget(rootDir, rawTargetPath.trim());
+  if (!resolved.ok) {
+    throw new Error(resolved.reason || `Target path escapes root: ${rawTargetPath}`);
+  }
+  return resolved.relPath === "." ? "." : resolved.relPath;
+}
+
+/**
+ * 常驻 `equaxis-native` 搜索客户端：复用单一 NDJSON-RPC 子进程，支持 `rpc.cancel` 与严格 No-Replay。
+ */
+export class ResidentNativeSearchClient {
+  constructor(options = {}) {
+    this.repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
+    this.explicitBinaryPath = options.binaryPath ?? options.explicitPath;
+    this.idleTimeoutMs = Number.isFinite(options.idleTimeoutMs) ? Number(options.idleTimeoutMs) : DEFAULT_IDLE_TIMEOUT_MS;
+    this.requestTimeoutMs = Number.isFinite(options.requestTimeoutMs)
+      ? Math.max(50, Number(options.requestTimeoutMs))
+      : DEFAULT_REQUEST_TIMEOUT_MS;
+    this.spawnImpl = options.spawnImpl;
+    this.child = null;
+    this.rl = null;
+    this.nextId = 1;
+    this.pending = new Map();
+    this.idleTimer = null;
+    this.disposed = false;
+  }
+
+  get pid() {
+    return this.child?.pid ?? null;
+  }
+
+  isRunning() {
+    return Boolean(this.child && this.child.exitCode === null && !this.child.killed);
+  }
+
+  clearIdleTimer() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  scheduleIdleShutdown() {
+    this.clearIdleTimer();
+    if (this.idleTimeoutMs <= 0 || this.pending.size > 0 || !this.isRunning()) return;
+    this.idleTimer = setTimeout(() => {
+      if (this.pending.size === 0) {
+        void this.stopChild();
+      }
+    }, this.idleTimeoutMs);
+    this.idleTimer.unref?.();
+  }
+
+  rejectAllPending(err) {
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      entry.cleanup();
+      entry.reject(err);
+    }
+  }
+
+  async stopChild() {
+    this.clearIdleTimer();
+    const proc = this.child;
+    const rl = this.rl;
+    this.child = null;
+    this.rl = null;
+    if (rl) {
+      try {
+        rl.close();
+      } catch {
+        // catch-ok: 关闭已销毁子进程的 stdout readline 忽略流关闭错误
+      }
+    }
+    if (proc?.pid && proc.exitCode === null) {
+      await killProcessTree(proc.pid);
+    }
+  }
+
+  ensureStarted() {
+    if (this.disposed) {
+      throw new Error("ResidentNativeSearchClient has been disposed");
+    }
+    if (this.isRunning()) return this.child;
+
+    const resolution = resolveNativeAccelerator({
+      repoRoot: this.repoRoot,
+      explicitPath: this.explicitBinaryPath
+    });
+    if (!resolution.available || !resolution.binaryPath) {
+      const err = new Error("equaxis-native binary is unavailable");
+      err.code = "NATIVE_UNAVAILABLE";
+      throw err;
+    }
+
+    const child = spawnTracked({
+      command: resolution.binaryPath,
+      args: ["--stdio"],
+      options: { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, shell: false },
+      label: "equaxis-native-search",
+      ...(this.spawnImpl ? { spawnImpl: this.spawnImpl } : {})
+    });
+    this.child = child;
+
+    const rl = createInterface({ input: child.stdout });
+    this.rl = rl;
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        // catch-ok: 忽略非 JSON 诊断行，避免损坏常驻通道
+        return;
+      }
+      const entry = this.pending.get(msg?.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+      entry.cleanup();
+      this.scheduleIdleShutdown();
+      if (msg.ok) entry.resolve(msg.result);
+      else entry.reject(new Error(String(msg.error || `Native RPC failed (${entry.method})`)));
+    });
+
+    let stderrTail = "";
+    child.stderr?.on("data", (chunk) => {
+      if (stderrTail.length < 2048) stderrTail += String(chunk);
+    });
+
+    const handleExit = (errOrReason) => {
+      if (this.child !== child) return;
+      this.clearIdleTimer();
+      this.child = null;
+      if (this.rl === rl) {
+        try {
+          rl.close();
+        } catch {
+          // catch-ok: 进程退出收尾忽略 readline 关闭异常
+        }
+        this.rl = null;
+      }
+      const detail = stderrTail.trim() ? `: ${stderrTail.trim()}` : "";
+      const err = new Error(`equaxis-native exited (${errOrReason})${detail}`);
+      err.code = "NATIVE_EXITED";
+      // 严格 No-Replay：拒绝在途全部请求，绝不自动重放
+      this.rejectAllPending(err);
+    };
+
+    child.once("error", (err) => handleExit(err?.message ?? "spawn error"));
+    child.once("exit", (code, sig) => handleExit(`code=${code ?? "null"}, signal=${sig ?? "null"}`));
+    return child;
+  }
+
+  sendRawFrame(payload) {
+    if (!this.isRunning() || !this.child?.stdin?.writable) return false;
+    try {
+      this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+      return true;
+    } catch {
+      // catch-ok: stdin 写入失败将由进程退出监听器拒绝在途请求
+      return false;
+    }
+  }
+
+  async request(method, params, { signal, timeoutMs } = {}) {
+    if (signal?.aborted) {
+      return { ok: false, cancelled: true, error: "Search cancelled", results: [], matches: [] };
+    }
+    const child = this.ensureStarted();
+    this.clearIdleTimer();
+    const id = `cs-${this.nextId++}`;
+    const cancelId =
+      method === "fs.grep" || method === "fs.grepBatch"
+        ? params?.cancelId || `cancel-${id}`
+        : undefined;
+    const wireParams = cancelId ? { ...params, cancelId } : params;
+    const effectiveTimeout = Number.isFinite(timeoutMs) ? Number(timeoutMs) : this.requestTimeoutMs;
+
+    return await new Promise((resolve, reject) => {
+      let settled = false;
+      let abortGraceTimer = null;
+      // 在途超时计时器严禁 .unref()，避免 Node 22.19 事件循环提前排空
+      const timer = effectiveTimeout > 0
+        ? setTimeout(() => {
+            if (cancelId) {
+              this.sendRawFrame({ id: `to-${id}`, method: "rpc.cancel", params: { cancelId } });
+            }
+            this.pending.delete(id);
+            cleanup();
+            this.scheduleIdleShutdown();
+            reject(new Error(`Native search "${method}" timed out after ${effectiveTimeout}ms`));
+          }, effectiveTimeout)
+        : null;
+
+      const onAbort = () => {
+        if (settled) return;
+        if (cancelId) {
+          this.sendRawFrame({ id: `cancel-${id}`, method: "rpc.cancel", params: { cancelId } });
+        }
+        abortGraceTimer = setTimeout(() => {
+          if (settled) return;
+          this.pending.delete(id);
+          cleanup();
+          this.scheduleIdleShutdown();
+          resolve({ ok: false, cancelled: true, error: "Search cancelled", results: [], matches: [] });
+        }, CANCEL_GRACE_MS);
+      };
+
+      const cleanup = () => {
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (abortGraceTimer) clearTimeout(abortGraceTimer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, { method, resolve, reject, cleanup });
+
+      if (!child.stdin?.writable || !this.sendRawFrame({ id, method, params: wireParams })) {
+        this.pending.delete(id);
+        cleanup();
+        this.scheduleIdleShutdown();
+        reject(new Error(`Failed to write "${method}" frame to equaxis-native`));
+      }
+    });
+  }
+
+  async dispose() {
+    this.disposed = true;
+    const err = new Error("ResidentNativeSearchClient disposed");
+    err.code = "DISPOSED";
+    this.rejectAllPending(err);
+    await this.stopChild();
+  }
+}
+
+let sharedClient = null;
+
+export function getSharedResidentSearchClient(options = {}) {
+  if (!sharedClient || sharedClient.disposed) {
+    sharedClient = new ResidentNativeSearchClient(options);
+  }
+  return sharedClient;
+}
+
+export async function disposeResidentSearchClient() {
+  if (sharedClient) {
+    const target = sharedClient;
+    sharedClient = null;
+    await target.dispose();
+  }
+}
+
+function finalizeRgMatchedLines(rawLines, query) {
+  const limit = Math.max(1, Math.floor(query.limit ?? DEFAULT_LIMIT));
+  const maxBytes = Math.max(512, Math.floor(query.maxBytes ?? DEFAULT_MAX_BYTES));
+  const maxLineChars = Math.max(40, Math.floor(query.maxLineChars ?? DEFAULT_MAX_LINE_CHARS));
+  const context = Math.max(0, Math.floor(query.context ?? 0));
+
+  const matches = [];
+  const matchedFiles = new Set();
+  let matchCount = 0;
+  let limitHit = false;
+  let matchLimitReached = false;
+  let lastFile = "";
+  let trailingEnd = 0;
+  let outputBytes = 0;
+  let byteTruncated = false;
+  let linesTruncated = false;
+
+  const sorted = [...rawLines].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) || a.line - b.line);
+  for (const hit of sorted) {
+    const emitAsMatch = !limitHit ? hit.isMatch : false;
+    const inWindow = !limitHit || (hit.file === lastFile && hit.line <= trailingEnd);
+    if (inWindow) {
+      const { text, truncated } = truncateLineText(hit.text, maxLineChars);
+      const lineBytes = Buffer.byteLength(`${hit.file}:${hit.line}: ${text}\n`, "utf8");
+      if (matches.length > 0 && outputBytes + lineBytes > maxBytes) {
+        byteTruncated = true;
+        break;
+      }
+      outputBytes += lineBytes;
+      if (truncated) linesTruncated = true;
+      if (emitAsMatch) {
+        matchCount += 1;
+        matchedFiles.add(hit.file);
+      }
+      matches.push({ file: hit.file, line: hit.line, text, isMatch: emitAsMatch });
+    }
+    if (!limitHit) {
+      if (hit.isMatch && matchCount >= limit) {
+        limitHit = true;
+        lastFile = hit.file;
+        trailingEnd = hit.line + context;
+      }
+      continue;
+    }
+    if (hit.isMatch) matchLimitReached = true;
+    if (matchLimitReached && !(inWindow && hit.line < trailingEnd)) break;
+  }
+
+  return {
+    id: query.id,
+    ok: true,
+    matches,
+    matchCount,
+    filesMatched: matchedFiles.size,
+    filesScanned: 0,
+    truncated: byteTruncated || matchLimitReached,
+    matchLimitReached,
+    linesTruncated,
+    cancelled: false
+  };
+}
+
+function decodeRgTextField(field) {
+  if (typeof field?.text === "string") return field.text;
+  if (typeof field?.bytes === "string") return Buffer.from(field.bytes, "base64").toString("utf8");
+  return "";
+}
+
+async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = [], signal = undefined) {
+  const start = performance.now();
+  if (signal?.aborted) {
+    return group.items.map((item) => ({ id: item.id, ok: false, cancelled: true, error: "Search cancelled", matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, elapsedMs: 0 }));
+  }
+
+  const targetAbs = group.targetAbs;
+  const isDir = group.isDir;
+  const opts = group.opts;
+  const args = ["--no-config", "--json", "--line-number", "--color=never"];
+  if (opts.hidden !== false) args.push("--hidden");
+  if (opts.respectGitignore === false) args.push("--no-ignore");
+  if (opts.ignoreCase) args.push("--ignore-case");
+  if (opts.literal) args.push("--fixed-strings");
+  if (opts.context > 0) args.push("--context", String(opts.context));
+  if (opts.glob) args.push("--glob", opts.glob.replace(/^(!?)(?:\.\/)+/, "$1"));
+  if (isDir) {
+    args.push("--glob", "!.git", "--glob", "!.git/**");
+    for (const pg of protectGlobs) args.push("--glob", pg);
+  }
+  for (const item of group.items) args.push("-e", item.pattern);
+  args.push("--", isDir ? "." : targetAbs);
+
+  const buckets = new Map(group.items.map((item) => [item.id, []]));
+  const rawEvents = [];
+
+  return await new Promise((resolve) => {
+    let settled = false;
+    let aborted = false;
+    let stderr = "";
+    const child = spawnTracked({
+      command: rgBin,
+      args,
+      options: { cwd: isDir ? targetAbs : path.dirname(targetAbs), stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false },
+      label: "equaxis-rg-batch"
+    });
+    const rl = createInterface({ input: child.stdout });
+    const cleanup = () => {
+      try {
+        rl.close();
+      } catch {
+        // catch-ok: rg 输出流结束时安全关闭 readline
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      aborted = true;
+      if (child?.pid && child.exitCode === null) {
+        void killProcessTree(child.pid).catch(() => {
+          // catch-ok: 中止 rg 进程树失败不影响向上收敛取消态
+        });
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    child.stderr?.on("data", (c) => {
+      if (stderr.length < 4096) stderr += String(c);
+    });
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      let ev;
+      try {
+        ev = JSON.parse(line);
+      } catch {
+        // catch-ok: 忽略非 JSON 行
+        return;
+      }
+      if (ev.type !== "match" && ev.type !== "context") return;
+      const rawPath = decodeRgTextField(ev.data?.path);
+      const lineNum = ev.data?.line_number;
+      if (!rawPath || typeof lineNum !== "number") return;
+      const file = isDir
+        ? normalizeSlashes(path.relative(targetAbs, path.resolve(targetAbs, rawPath)))
+        : path.basename(targetAbs);
+      if (isDir && isProtectedRelPath(file, protectPaths)) return;
+      const text = decodeRgTextField(ev.data?.lines).replace(/\r?\n?$/, "");
+      rawEvents.push({ file, line: lineNum, text, isMatch: ev.type === "match" });
+    });
+
+    const finish = (items) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(items);
+    };
+
+    child.once("error", (err) => {
+      finish(group.items.map((item) => ({ id: item.id, ok: false, error: `Failed to run rg: ${err.message}`, matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, cancelled: false, elapsedMs: 0 })));
+    });
+    child.once("close", (code) => {
+      const elapsedMs = Number((performance.now() - start).toFixed(2));
+      if (aborted) {
+        finish(group.items.map((item) => ({ id: item.id, ok: false, cancelled: true, error: "Search cancelled", matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, elapsedMs })));
+        return;
+      }
+      if (code !== 0 && code !== 1) {
+        // 局部失败隔离：合并组中包含非标准正则导致 rg 整体报错时，拆分为单查询逐条执行以免连坐有效查询
+        if (group.items.length > 1) {
+          void Promise.all(
+            group.items.map((item) =>
+              runRgGroup({ targetAbs, isDir, opts, items: [item] }, rgBin, rootDir, protectGlobs, protectPaths, signal)
+            )
+          ).then((chunks) => finish(chunks.flat()));
+          return;
+        }
+        const msg = stderr.trim() || `ripgrep exited with code ${code}`;
+        finish(group.items.map((item) => ({ id: item.id, ok: false, error: msg, matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, cancelled: false, elapsedMs })));
+        return;
+      }
+      if (group.items.length === 1) {
+        const only = group.items[0];
+        finish([{ ...finalizeRgMatchedLines(rawEvents, only.raw), elapsedMs }]);
+        return;
+      }
+      // 重叠模式保留各自归属：按每个子查询独立 matcher 对命中的行精确分发
+      for (const ev of rawEvents) {
+        if (!ev.isMatch) continue;
+        for (const item of group.items) {
+          if (item.matcher(ev.text)) buckets.get(item.id).push({ file: ev.file, line: ev.line, text: ev.text, isMatch: true });
+        }
+      }
+      finish(group.items.map((item) => ({ ...finalizeRgMatchedLines(buckets.get(item.id), item.raw), elapsedMs })));
+    });
+  });
+}
+
+/**
+ * 单进程多 `-e` `rg` 对照/降级批量检索实现（不同范围/选项分桶受控并发，重叠模式独立归属）。
+ */
+export async function runSingleProcessRgBatch(params, options = {}) {
+  const start = performance.now();
+  const cwd = path.resolve(params?.root ?? params?.cwd ?? process.cwd());
+  const queries = Array.isArray(params?.queries) ? params.queries : [];
+  const rgBin = await ensureRgBinary(options);
+  if (!rgBin) {
+    throw new Error("ripgrep (rg) binary is not available");
+  }
+  const protectPaths = options.protectPaths ?? params?.protectPaths ?? [];
+  const protectGlobs = buildProtectExcludeGlobs(protectPaths);
+  const ordered = new Array(queries.length);
+  const groups = new Map();
+
+  for (let i = 0; i < queries.length; i += 1) {
+    const q = queries[i];
+    const qId = String(q.id || `q${i + 1}`);
+    const pattern = String(q.pattern ?? "");
+    if (!pattern) {
+      ordered[i] = { id: qId, ok: false, error: "Pattern must not be empty", matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, cancelled: false, elapsedMs: 0 };
+      continue;
+    }
+    const relOrSub = typeof q.path === "string" && q.path.trim() ? q.path.trim() : ".";
+    const resolvedTarget = safeResolveSearchTarget(cwd, relOrSub);
+    if (!resolvedTarget.ok || !fs.existsSync(resolvedTarget.realPath)) {
+      ordered[i] = { id: qId, ok: false, error: resolvedTarget.reason || `Path not found: ${relOrSub}`, matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, cancelled: false, elapsedMs: 0 };
+      continue;
+    }
+    const isDir = fs.statSync(resolvedTarget.realPath).isDirectory();
+    const ignoreCase = Boolean(q.ignoreCase);
+    const literal = Boolean(q.literal);
+    const context = Math.max(0, Math.min(20, Math.floor(q.context ?? 0)));
+    const respectGitignore = q.respectGitignore !== false;
+    const hidden = q.hidden !== false;
+    const glob = typeof q.glob === "string" && q.glob.trim() ? q.glob.trim() : "";
+    const matcher = compileJsMatchPredicate(pattern, { literal, ignoreCase });
+    const canCombine = Boolean(matcher) && context === 0;
+    const groupKey = canCombine
+      ? JSON.stringify([resolvedTarget.realPath, isDir, glob, ignoreCase, literal, respectGitignore, hidden])
+      : `solo:${i}:${Date.now()}`;
+    if (!groups.has(groupKey)) {
+      groups.set(groupKey, { targetAbs: resolvedTarget.realPath, isDir, opts: { glob, ignoreCase, literal, context, respectGitignore, hidden }, items: [] });
+    }
+    groups.get(groupKey).items.push({ index: i, id: qId, pattern, matcher, raw: q });
+  }
+
+  const groupList = [...groups.values()];
+  let cursor = 0;
+  async function worker() {
+    while (cursor < groupList.length) {
+      const grp = groupList[cursor++];
+      const resItems = await runRgGroup(grp, rgBin, cwd, protectGlobs, protectPaths, options.signal);
+      grp.items.forEach((item, idx) => {
+        ordered[item.index] = resItems[idx];
+      });
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(MAX_RG_GROUP_CONCURRENCY, Math.max(1, groupList.length)) }, worker));
+
+  const elapsedMs = Number((performance.now() - start).toFixed(2));
+  return {
+    results: ordered,
+    filesScanned: 0,
+    cancelled: Boolean(options.signal?.aborted || ordered.some((r) => r?.cancelled)),
+    elapsedMs,
+    engine: "rg"
+  };
+}
+
+/**
+ * 统一受控批量内容检索入口（逐项策略校验 + 常驻 Rust Native / 单进程多 -e rg）。
+ */
+export async function executeContentSearchBatch(params = {}, options = {}) {
+  const start = performance.now();
+  const cwd = path.resolve(params.cwd ?? params.root ?? process.cwd());
+  const queries = Array.isArray(params.queries) ? params.queries : [];
+  if (queries.length === 0 || queries.length > MAX_BATCH_QUERIES) {
+    throw new Error(`queries must contain between 1 and ${MAX_BATCH_QUERIES} items`);
+  }
+
+  const protectPaths = Array.isArray(params.protectPaths) ? params.protectPaths : [];
+  const requestedEngine = params.engine ?? "auto";
+  if (!["auto", "native", "rg"].includes(requestedEngine)) {
+    throw new Error(`Unsupported search engine: ${String(requestedEngine)}`);
+  }
+
+  let effectiveEngine = requestedEngine;
+  if (requestedEngine === "auto") {
+    const res = resolveNativeAccelerator(options.nativeOptions ?? { repoRoot: options.repoRoot ?? DEFAULT_REPO_ROOT });
+    effectiveEngine = res.available ? "native" : "rg";
+  } else if (requestedEngine === "native") {
+    const res = resolveNativeAccelerator(options.nativeOptions ?? { repoRoot: options.repoRoot ?? DEFAULT_REPO_ROOT });
+    if (!res.available && !options.client) {
+      const err = new Error("equaxis-native binary is unavailable for engine=\"native\"");
+      err.code = "NATIVE_UNAVAILABLE";
+      throw err;
+    }
+  }
+
+  const ordered = new Array(queries.length);
+  const allowedQueries = [];
+  for (let i = 0; i < queries.length; i += 1) {
+    const rawQ = queries[i] ?? {};
+    const id = String(rawQ.id || `q${i + 1}`);
+    const gov = validateBatchQueryGovernance(rawQ, { cwd, protectPaths });
+    if (!gov.allowed) {
+      ordered[i] = {
+        id,
+        ok: false,
+        blocked: true,
+        ruleId: gov.ruleId,
+        error: gov.reason,
+        matches: [],
+        matchCount: 0,
+        filesMatched: 0,
+        filesScanned: 0,
+        truncated: false,
+        matchLimitReached: false,
+        linesTruncated: false,
+        cancelled: false,
+        elapsedMs: 0
+      };
+      continue;
+    }
+    allowedQueries.push({ originalIndex: i, id, rawQ });
+  }
+
+  let filesScanned = 0;
+  let cancelled = Boolean(options.signal?.aborted);
+  if (allowedQueries.length > 0 && !cancelled) {
+    if (effectiveEngine === "native") {
+      const client = options.client ?? getSharedResidentSearchClient({ repoRoot: options.repoRoot ?? DEFAULT_REPO_ROOT, ...(options.nativeOptions ?? {}) });
+      const wireQueries = allowedQueries.map(({ id, rawQ }) => {
+        const relPath = toRelativeTargetForNative(cwd, rawQ.path);
+        return {
+          id,
+          pattern: String(rawQ.pattern),
+          ...(relPath !== undefined ? { path: relPath } : {}),
+          ...(rawQ.glob !== undefined ? { glob: rawQ.glob } : {}),
+          ...(rawQ.ignoreCase !== undefined ? { ignoreCase: Boolean(rawQ.ignoreCase) } : {}),
+          ...(rawQ.literal !== undefined ? { literal: Boolean(rawQ.literal) } : {}),
+          ...(rawQ.context !== undefined ? { context: rawQ.context } : {}),
+          ...(rawQ.limit !== undefined ? { limit: rawQ.limit } : {}),
+          ...(rawQ.maxBytes !== undefined ? { maxBytes: rawQ.maxBytes } : {}),
+          ...(protectPaths.length > 0 ? { excludePaths: protectPaths } : {}),
+          ...(rawQ.respectGitignore !== undefined ? { respectGitignore: Boolean(rawQ.respectGitignore) } : {}),
+          ...(rawQ.hidden !== undefined ? { hidden: Boolean(rawQ.hidden) } : {})
+        };
+      });
+      const nativeRes = await client.request("fs.grepBatch", { root: cwd, queries: wireQueries }, { signal: options.signal, timeoutMs: options.timeoutMs });
+      filesScanned = Number(nativeRes?.filesScanned ?? 0);
+      cancelled = Boolean(nativeRes?.cancelled);
+      const nativeItems = Array.isArray(nativeRes?.results) ? nativeRes.results : [];
+      allowedQueries.forEach((entry, idx) => {
+        ordered[entry.originalIndex] = nativeItems[idx] ?? { id: entry.id, ok: false, error: "Search cancelled or incomplete", matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, cancelled };
+      });
+    } else {
+      const rgRes = await runSingleProcessRgBatch(
+        { root: cwd, queries: allowedQueries.map(({ id, rawQ }) => ({ ...rawQ, id })) },
+        { rgPath: options.rgPath, protectPaths, signal: options.signal, offline: options.offline }
+      );
+      cancelled = Boolean(rgRes?.cancelled);
+      allowedQueries.forEach((entry, idx) => {
+        ordered[entry.originalIndex] = rgRes.results[idx];
+      });
+    }
+  }
+
+  for (let i = 0; i < queries.length; i += 1) {
+    if (!ordered[i]) {
+      const id = String(queries[i]?.id || `q${i + 1}`);
+      ordered[i] = { id, ok: false, cancelled: true, error: "Search cancelled", matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, elapsedMs: 0 };
+    }
+  }
+
+  const response = {
+    ok: !cancelled,
+    engine: effectiveEngine === "native" ? "rust-native" : "rg",
+    cwd,
+    results: ordered,
+    summary: {
+      queryCount: queries.length,
+      succeededCount: ordered.filter((r) => r.ok).length,
+      failedCount: ordered.filter((r) => !r.ok && !r.blocked && !r.cancelled).length,
+      blockedCount: ordered.filter((r) => r.blocked).length,
+      cancelledCount: ordered.filter((r) => r.cancelled).length,
+      totalMatches: ordered.reduce((acc, r) => acc + (r.matchCount ?? 0), 0),
+      filesScanned,
+      outputBytes: 0,
+      elapsedMs: Number((performance.now() - start).toFixed(2))
+    }
+  };
+  const formatted = formatBatchSearchOutput(response, queries);
+  response.summary.outputBytes = Buffer.byteLength(formatted, "utf8");
+  return { ...response, text: formatted };
+}
+
+/**
+ * 格式化批量内容检索结果为带分节头的清晰文本，方便模型定位及 Context Hygiene 建索引。
+ */
+export function formatBatchSearchOutput(batchResult, rawQueries = []) {
+  const sections = [];
+  for (let i = 0; i < batchResult.results.length; i += 1) {
+    const item = batchResult.results[i];
+    const pattern = rawQueries[i]?.pattern ?? "";
+    const statusLabel = item.blocked
+      ? "BLOCKED"
+      : item.cancelled
+        ? "CANCELLED"
+        : !item.ok
+          ? "ERROR"
+          : item.matchCount === 0
+            ? "0 matches"
+            : `${item.matchCount} matches in ${item.filesMatched} files${item.truncated ? ", truncated" : ""}`;
+    const header = `=== [${item.id}] ${JSON.stringify(pattern)} (${statusLabel}) ===`;
+    if (!item.ok) {
+      sections.push(`${header}\n${item.error || "Search failed"}`);
+      continue;
+    }
+    if (item.matches.length === 0) {
+      sections.push(`${header}\nNo matches found`);
+      continue;
+    }
+    const lines = item.matches.map((m) => (m.isMatch ? `${m.file}:${m.line}: ${m.text}` : `${m.file}-${m.line}- ${m.text}`));
+    const notes = [];
+    if (item.matchLimitReached) notes.push("[match limit reached]");
+    if (item.linesTruncated) notes.push("[some long lines truncated]");
+    sections.push(`${header}\n${lines.join("\n")}${notes.length ? `\n${notes.join(" ")}` : ""}`);
+  }
+  const s = batchResult.summary;
+  sections.push(`[grep_batch engine=${batchResult.engine} queries=${s.queryCount} ok=${s.succeededCount} blocked=${s.blockedCount} failed=${s.failedCount} elapsed=${s.elapsedMs}ms]`);
+  return sections.join("\n\n");
+}

@@ -149,6 +149,47 @@ export function validateToolInput(toolName, input) {
     if (typeof input.host !== "string" || !input.host.trim()) return { code: "MISSING_ARGUMENT", field: "host", message: "host is required for DAP attach", retryable: true };
     if (!Number.isInteger(input.port) || input.port < 1 || input.port > 65535) return { code: "INVALID_ARGUMENT", field: "port", message: "port must be an integer between 1 and 65535", retryable: true };
   }
+  if (toolName === "grep_batch") {
+    if (!Array.isArray(input.queries) || input.queries.length === 0 || input.queries.length > 20) {
+      return {
+        code: "INVALID_ARGUMENT",
+        field: "queries",
+        message: "queries must be an array of 1 to 20 search items",
+        retryable: true
+      };
+    }
+    if (typeof input.glob === "string" && input.glob.includes("\0")) {
+      return { code: "INVALID_PATH", field: "glob", message: "glob must not contain null bytes", retryable: false };
+    }
+    for (const q of input.queries) {
+      if (!q || typeof q !== "object" || Array.isArray(q)) {
+        return {
+          code: "INVALID_ARGUMENT",
+          field: "queries",
+          message: "each queries item must be an object",
+          retryable: true
+        };
+      }
+      if (typeof q.pattern !== "string" || q.pattern.length === 0 || q.pattern.includes("\0")) {
+        return {
+          code: "INVALID_ARGUMENT",
+          field: "queries",
+          message: "each query pattern must be a non-empty string without null bytes",
+          retryable: true
+        };
+      }
+      for (const field of ["path", "file_path", "dir", "glob"]) {
+        if (typeof q[field] === "string" && q[field].includes("\0")) {
+          return {
+            code: "INVALID_PATH",
+            field: "queries",
+            message: "search path/glob must not contain null bytes",
+            retryable: false
+          };
+        }
+      }
+    }
+  }
   return null;
 }
 

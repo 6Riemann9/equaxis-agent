@@ -11,6 +11,10 @@ export const MAX_PREVIEW_LINE_CHARS = 512;
 const ANSI_ESCAPE_RE = /\u001B\[[0-9;?]*[ -/]*[@-~]/g;
 const SHELL_ERROR_LINE_RE =
   /(?:\b(?:FAIL(?:ED)?|AssertionError|TypeError|SyntaxError|ReferenceError|RangeError|ERR!|Traceback|panic:)\b|\bError:|error\[E\d+\]|\bTS\d{4}:|Command exited with code [1-9]|^✖\s|^--- FAIL:|^E\s{3,}|^test\s+\S+\s+\.\.\.\s+FAILED\b|^thread\s+'.*'\s+panicked|^\s*\d+:\d+\s+error\b|^[#ℹ]\s*(?:fail|cancelled)\s+[1-9]|\b(?:Expected|Received):)/i;
+const SHELL_INDEX_EXTRA_RE =
+  /(?:\b(?:exit(?:ed)?(?:\s+with)?\s+code|Process completed with exit code)\s+\d+\b|\b(?:ERROR|FATAL|not ok\s+\d+)\b|error\s+TS\d+|^(?:===\s+.+\s+===|#{1,3}\s+\S.*))/i;
+const GREP_LINE_RE = /^([A-Za-z]:[^:]+|[^:\s][^:]*?):(\d+):/;
+const MAX_SECTION_INDEX_ITEMS = 12;
 const MAX_ERROR_HIGHLIGHT_HEAD = 24;
 const MAX_ERROR_HIGHLIGHT_TAIL = 24;
 const MAX_ERROR_HIGHLIGHT_LINES = MAX_ERROR_HIGHLIGHT_HEAD + MAX_ERROR_HIGHLIGHT_TAIL;
@@ -154,15 +158,32 @@ export function extractShellErrorHighlights(lines, originalLines, startIdx, endI
   return clipLongLines(sorted.map((idx) => `L${originalLines[idx] + 1}: ${lines[idx]}`));
 }
 
-function summarizeSearchDistribution(lines, toolName) {
-  if (toolName !== "grep" && toolName !== "find") return [];
-  const counts = new Map();
-  for (const raw of lines) {
-    const line = raw.trim();
+function clipIndexSnippet(line, maxChars = 110) {
+  const clean = stripAnsiAndProgress(line).replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars - 3)}...`;
+}
+
+function capIndexEntries(entries, maxItems = MAX_SECTION_INDEX_ITEMS) {
+  if (entries.length <= maxItems) return entries;
+  const headCount = Math.max(1, maxItems - 4);
+  const tailCount = maxItems - headCount;
+  return [...entries.slice(0, headCount), ...entries.slice(-tailCount)];
+}
+
+/** 汇总 grep / grep_batch / find 的命中文件或目录分布，并附带 1-based 原文首尾行号范围。 */
+export function summarizeSearchDistribution(lines, originalLines, toolName) {
+  if (toolName !== "grep" && toolName !== "grep_batch" && toolName !== "find") return [];
+  const stats = new Map();
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
     if (!line) continue;
     let bucket = "";
-    if (toolName === "grep") {
-      const m = line.match(/^([^:\s][^:]*?):\d+:/);
+    if (toolName === "grep" || toolName === "grep_batch") {
+      if ((line.startsWith("=== [") && line.endsWith("===")) || line.startsWith("[grep_batch ") || line === "No matches found") {
+        continue;
+      }
+      const m = line.match(GREP_LINE_RE);
       bucket = m ? m[1] : "";
     } else {
       const normalized = line.replaceAll("\\", "/").replace(/^\.\//, "");
@@ -170,16 +191,95 @@ function summarizeSearchDistribution(lines, toolName) {
       bucket = parts.length > 1 ? `${parts[0]}/${parts[1]}` : parts[0] ?? "";
     }
     if (!bucket) continue;
-    counts.set(bucket, (counts.get(bucket) ?? 0) + 1);
+    const origLine = (Array.isArray(originalLines) ? originalLines[i] ?? i : i) + 1;
+    const prev = stats.get(bucket);
+    if (!prev) {
+      stats.set(bucket, { count: 1, minLine: origLine, maxLine: origLine });
+    } else {
+      prev.count += 1;
+      if (origLine < prev.minLine) prev.minLine = origLine;
+      if (origLine > prev.maxLine) prev.maxLine = origLine;
+    }
   }
-  if (counts.size < 2) return [];
-  return [...counts.entries()]
-    .sort((a, b) => b[1] - a[1])
+  if (stats.size < 2) return [];
+  return [...stats.entries()]
+    .sort((a, b) => b[1].count - a[1].count || a[1].minLine - b[1].minLine)
     .slice(0, 8)
-    .map(([key, count]) => `  - ${key}: ${count} 条`);
+    .map(([key, stat]) => {
+      const range = stat.minLine === stat.maxLine ? `L${stat.minLine}` : `L${stat.minLine}–L${stat.maxLine}`;
+      return `  - ${key}: ${stat.count} 条 (${range})`;
+    });
+}
+
+/**
+ * 为被截断的长输出生成基于原文 1-based 行号的节区与错误可定位索引（最多 12 条）。
+ */
+export function buildSpilledSectionIndex(rawLines, toolName, omitStartLine = 1, omitEndLine = 0) {
+  if (!Array.isArray(rawLines) || rawLines.length === 0) return [];
+  const anchors = [];
+
+  if (toolName === "grep_batch") {
+    const headerIndices = [];
+    for (let i = 0; i < rawLines.length; i += 1) {
+      if (/^===\s+\[[^\]]+\]\s+.+?\s+===$/.test(rawLines[i].trim())) {
+        headerIndices.push(i);
+      }
+    }
+    for (let k = 0; k < headerIndices.length; k += 1) {
+      const start0 = headerIndices[k];
+      let end0 = k + 1 < headerIndices.length ? headerIndices[k + 1] - 1 : rawLines.length - 1;
+      while (end0 > start0 && (!rawLines[end0].trim() || rawLines[end0].trim().startsWith("[grep_batch "))) {
+        end0 -= 1;
+      }
+      const start1 = start0 + 1;
+      const end1 = end0 + 1;
+      const label = start1 === end1 ? `L${start1}` : `L${start1}–L${end1}`;
+      anchors.push(`  - ${label}: ${clipIndexSnippet(rawLines[start0])}`);
+    }
+    return capIndexEntries(anchors);
+  }
+
+  const seenLines = new Set();
+  const pushAnchor = (lineNum1, rawLine) => {
+    if (seenLines.has(lineNum1)) return;
+    const snippet = clipIndexSnippet(rawLine);
+    if (!snippet) return;
+    seenLines.add(lineNum1);
+    anchors.push({ line: lineNum1, formatted: `  - L${lineNum1}: ${snippet}` });
+  };
+
+  const scanStart0 = Math.max(0, omitStartLine - 1);
+  const scanEnd0 = omitEndLine >= omitStartLine ? Math.min(rawLines.length - 1, omitEndLine - 1) : -1;
+
+  if (toolName === "bash" || toolName === "powershell") {
+    for (let i = scanStart0; i <= scanEnd0; i += 1) {
+      const clean = stripAnsiAndProgress(rawLines[i]);
+      if (SHELL_ERROR_LINE_RE.test(clean) || SHELL_INDEX_EXTRA_RE.test(clean)) {
+        pushAnchor(i + 1, clean);
+      }
+    }
+    const tailExitStart0 = Math.max(0, rawLines.length - 20);
+    for (let i = tailExitStart0; i < rawLines.length; i += 1) {
+      const clean = stripAnsiAndProgress(rawLines[i]);
+      if (/\b(?:exit(?:ed)?(?:\s+with)?\s+code|Process completed with exit code)\s+\d+\b/i.test(clean)) {
+        pushAnchor(i + 1, clean);
+      }
+    }
+  } else {
+    for (let i = scanStart0; i <= scanEnd0; i += 1) {
+      const clean = stripAnsiAndProgress(rawLines[i]).trim();
+      if (/^(?:#{1,3}\s+\S.*|===\s+.+\s+===)$/.test(clean)) {
+        pushAnchor(i + 1, clean);
+      }
+    }
+  }
+
+  anchors.sort((a, b) => a.line - b.line);
+  return capIndexEntries(anchors).map((entry) => entry.formatted);
 }
 
 export function buildSpilledPreview(text, absPath, relPath, headCount, tailCount, toolName) {
+  const startedAt = performance.now();
   const totalBytes = Buffer.byteLength(text, "utf8");
   const rawLines = text.split(/\r?\n/);
   const totalLines = rawLines.length;
@@ -205,6 +305,8 @@ export function buildSpilledPreview(text, absPath, relPath, headCount, tailCount
     headLines = clipLongLines(cleanedLines.slice(0, splitHead));
     tailLines = splitTail > 0 ? clipLongLines(cleanedLines.slice(cleanTotalLines - splitTail)) : [];
     omittedLines = Math.max(0, cleanTotalLines - splitHead - splitTail);
+    middleStart = splitHead;
+    middleEnd = cleanTotalLines - splitTail;
   }
 
   const hintPath = absPath.replaceAll("\\", "/");
@@ -220,7 +322,10 @@ export function buildSpilledPreview(text, absPath, relPath, headCount, tailCount
 
   const isShellTool = toolName === "bash" || toolName === "powershell";
   const errorHighlights = isShellTool ? extractShellErrorHighlights(cleanedLines, originalLines, middleStart, middleEnd) : [];
-  const searchSummary = summarizeSearchDistribution(cleanedLines, toolName);
+  const searchSummary = summarizeSearchDistribution(cleanedLines, originalLines, toolName);
+  const omitStartLine = omittedLines > 0 && middleStart < originalLines.length ? originalLines[middleStart] + 1 : 1;
+  const omitEndLine = omittedLines > 0 && middleEnd > middleStart && middleEnd - 1 < originalLines.length ? originalLines[middleEnd - 1] + 1 : 0;
+  const sectionIndex = buildSpilledSectionIndex(rawLines, toolName, omitStartLine, omitEndLine);
 
   const notice =
     `${HYGIENE_MARKER} 工具输出超限（共 ${totalLines} 行 / ${totalBytes} 字节，已省略中间 ${omittedLines} 行），完整原文已转储至:\n` +
@@ -233,14 +338,22 @@ export function buildSpilledPreview(text, absPath, relPath, headCount, tailCount
   if (searchSummary.length > 0) {
     sections.push(`--- [命中分布 Top-${searchSummary.length}] ---\n${searchSummary.join("\n")}`);
   }
+  if (sectionIndex.length > 0) {
+    sections.push(`--- [可定位索引（用于按行回读原文，共 ${sectionIndex.length} 项）] ---\n${sectionIndex.join("\n")}`);
+  }
   sections.push(notice);
   if (tailLines.length > 0) {
     sections.push(tailLines.join("\n"));
   }
+  const preview = sections.join("\n\n");
   return {
-    preview: sections.join("\n\n"),
+    preview,
     totalBytes,
-    totalLines
+    totalLines,
+    previewBytes: Buffer.byteLength(preview, "utf8"),
+    indexEntries: sectionIndex.length,
+    errorHighlightCount: errorHighlights.length,
+    elapsedMs: Number((performance.now() - startedAt).toFixed(2))
   };
 }
 

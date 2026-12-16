@@ -22,6 +22,7 @@ const DEFAULT_TOOLS = [
   { name: "edit", namespace: "workspace", connector: "filesystem", summary: "Apply a targeted edit to a workspace file.", keywords: ["edit", "patch", "modify", "修改", "编辑"] },
   { name: "multi_edit", namespace: "workspace", connector: "filesystem", summary: "Atomically apply multiple non-overlapping targeted edits to workspace files.", keywords: ["multi_edit", "edit", "patch", "atomic", "批量编辑", "原子修改"] },
   { name: "grep", namespace: "workspace", connector: "filesystem", summary: "Search workspace file contents with literal or regex patterns.", keywords: ["grep", "search", "regex", "ripgrep", "文本搜索", "代码查找"] },
+  { name: "grep_batch", namespace: "workspace", connector: "filesystem", summary: "Run multiple governed read-only content grep queries across the workspace in one pass.", keywords: ["grep_batch", "batch", "grep", "search", "multi", "批量搜索", "多关键词", "代码检索"] },
   { name: "find", namespace: "workspace", connector: "filesystem", summary: "Find workspace files matching glob patterns.", keywords: ["find", "glob", "files", "path", "文件查找"] },
   { name: "ls", namespace: "workspace", connector: "filesystem", summary: "List files and directories inside the current workspace.", keywords: ["ls", "list", "directory", "folder", "目录列表"] },
   { name: "bash", namespace: "execution", connector: "shell", summary: "Run a shell command in the current workspace.", keywords: ["shell", "command", "terminal", "命令", "执行"] },

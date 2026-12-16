@@ -7,7 +7,7 @@ import { parseShellAst } from "./shell-ast/parser.mjs";
 // Only project the current request. Branches, resumed sessions and parallel tool calls
 // are reconstructed from Pi's messages, without a second mutable history.
 const SHELL = new Set(["bash", "powershell"]);
-const LOOKUP = new Set(["read", "grep", "find", "ls"]);
+const LOOKUP = new Set(["read", "grep", "grep_batch", "find", "ls"]);
 const CHANGE = new Set(["write", "edit", "multi_edit", "apply_patch", "ast_rename", "checkpoint_undo"]);
 const HISTORY = /\bgit\s+(?:log|show|tag|branch|blame|reflog|fsck|rev-list|count-objects|merge-base)\b/;
 const HISTORY_REQUEST = /\b(?:bisect|blame|commit history|search history|git (?:log|show|reflog|rev-list|fsck|branch))\b|提交历史|追溯|二分查找|查.{0,5}历史/i;

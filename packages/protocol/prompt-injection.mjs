@@ -27,7 +27,7 @@ const DEFAULT_MAX_SCAN_LENGTH = 200_000;
  */
 const TRUSTED_LOCAL_TOOLS = new Set([
   "read", "write", "edit", "multi_edit", "apply_patch",
-  "checkpoint_diff", "checkpoint_undo", "grep", "find", "ls",
+  "checkpoint_diff", "checkpoint_undo", "grep", "grep_batch", "find", "ls",
   "bash", "powershell", "ast_inspect", "ast_rename", "lsp_query",
   "code_graph_query", "code_graph_rebuild", "wiki_search", "wiki_graph", "wiki_ingest",
   "todo_write", "task_update", "task_list", "goal_status", "goal_manage",

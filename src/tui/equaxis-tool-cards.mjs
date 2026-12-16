@@ -17,6 +17,7 @@ export const EQUAXIS_STYLED_TOOLS = new Set([
   "write",
   "multi_edit",
   "grep",
+  "grep_batch",
   "find",
   "ls",
   "todo_write",
@@ -75,6 +76,13 @@ function summarizeToolArgs(toolName, args = {}, cwd = "") {
       const pat = safe.pattern ? `/${safe.pattern}/` : "";
       const target = safe.path ? ` in ${shortPath(safe.path, cwd)}` : "";
       return `${pat}${target}`;
+    }
+    case "grep_batch": {
+      const count = Array.isArray(safe.queries) ? safe.queries.length : 0;
+      const preview = Array.isArray(safe.queries)
+        ? safe.queries.slice(0, 3).map((q) => q?.pattern).filter(Boolean).join(", ")
+        : "";
+      return count > 0 ? `${count} queries${preview ? ` (${truncateAnsiWidth(preview, 44)})` : ""}` : "批量内容搜索";
     }
     case "find":
     case "ls": {
@@ -256,7 +264,7 @@ function formatResultBodyLines({
     return out;
   }
 
-  if (toolName === "grep" || toolName === "find" || toolName === "ls") {
+  if (toolName === "grep" || toolName === "grep_batch" || toolName === "find" || toolName === "ls") {
     if (isError) return [t.fg("error", output.split(/\r?\n/)[0] || "检索失败")];
     const lines = output ? output.split(/\r?\n/).filter((l) => l.trim().length > 0) : [];
     if (lines.length === 0) return [t.fg("dim", "无匹配结果")];

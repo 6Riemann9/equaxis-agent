@@ -6,7 +6,7 @@ import { evaluateResultContract } from "../tool-contract.mjs";
 import { registerRepairAttempt, validationFeedback } from "../tool-repair.mjs";
 
 const WRITE_SYNC_TOOLS = new Set(["read", "write", "edit", "multi_edit", "apply_patch", "ast_rename", "checkpoint_undo"]);
-const READ_ONLY_LOOP_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const READ_ONLY_LOOP_TOOLS = new Set(["read", "grep", "grep_batch", "find", "ls"]);
 const POLLING_LOOP_TOOLS = new Set([
   "subagent_check",
   "subagent_wait",
