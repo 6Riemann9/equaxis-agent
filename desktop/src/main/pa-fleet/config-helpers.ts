@@ -22,8 +22,61 @@ import {
   maskToken,
   normalizeRelayHttpUrl,
   quoteCliArg,
-  readRegisteredProjectsCached
+  readRegisteredProjectsCached,
+  scrubValueSecrets
 } from "./shared.js";
+
+/**
+ * 原子选择重连凭证：仅当最新配置同时包含非空 relayUrl 与 token 时整体切换，
+ * 任一字段缺失则整组回退至 fallback，严禁混用新中继地址与旧令牌。
+ */
+export function selectReconnectCredentials<T extends { relayUrl: string; token: string }>(
+  latest: T | null | undefined,
+  fallback: T
+): T {
+  if (
+    latest &&
+    typeof latest.relayUrl === "string" &&
+    latest.relayUrl.trim() !== "" &&
+    typeof latest.token === "string" &&
+    latest.token.trim() !== ""
+  ) {
+    return latest;
+  }
+  return fallback;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * 清洗错误文本中的单条或多条敏感凭据（兼容单字符串或可含空值的数组），
+ * 先对非空凭据做单趟最长优先替换，再经通用密钥脱敏规则兜底。
+ */
+export function sanitizeErrorText(
+  err: unknown,
+  secrets: string | ReadonlyArray<string | null | undefined> = ""
+): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "Unknown error");
+  const list = Array.isArray(secrets) ? secrets : [secrets];
+  const normalized = Array.from(
+    new Set(
+      list
+        .filter((item): item is string => typeof item === "string" && item.trim() !== "")
+        .flatMap((item) => {
+          const trimmed = item.trim();
+          return trimmed === item ? [item] : [item, trimmed];
+        })
+    )
+  ).sort((a, b) => b.length - a.length);
+  let preScrubbed = raw;
+  if (normalized.length > 0) {
+    const re = new RegExp(normalized.map(escapeRegExp).join("|"), "g");
+    preScrubbed = preScrubbed.replace(re, "[REDACTED:pa_token]");
+  }
+  return String(scrubValueSecrets(preScrubbed, normalized, 0, false)).slice(0, 600);
+}
 
 /** 解析桌面端 pa-desktop.json 文件路径 */
 export function resolvePaDesktopFile(
@@ -216,8 +269,8 @@ export async function persistPaConfigUpdateHelper(params: {
   configMod: PaRelayConfigModule;
   env: NodeJS.ProcessEnv;
   input: PaDesktopConfigUpdateInput;
-  allowNodeAutoPatch: boolean;
-  allowClientAutoPatch: boolean;
+  canPatchNodeAuto: () => boolean;
+  canPatchClientAuto: () => boolean;
   shouldAbort: () => boolean;
 }): Promise<{
   aborted: boolean;
@@ -253,6 +306,9 @@ export async function persistPaConfigUpdateHelper(params: {
     input.deviceId !== undefined && String(input.deviceId).trim() !== ""
       ? String(input.deviceId).trim()
       : (rawNode?.deviceId ?? "");
+  if (params.shouldAbort()) {
+    return { aborted: true };
+  }
   const saved = configMod.writePaNodeConfig(
     {
       nodeId: nextNodeId,
@@ -265,19 +321,25 @@ export async function persistPaConfigUpdateHelper(params: {
     },
     env
   );
+  if (params.shouldAbort()) {
+    return { aborted: true };
+  }
   const desktopPatch: Partial<
     Pick<PaDesktopSettingsFile, "autoConnectNode" | "autoConnectClient" | "rtcDirectEnabled">
   > = {};
-  if (input.autoConnectNode !== undefined && params.allowNodeAutoPatch) {
+  if (input.autoConnectNode !== undefined && params.canPatchNodeAuto()) {
     desktopPatch.autoConnectNode = Boolean(input.autoConnectNode);
   }
-  if (input.autoConnectClient !== undefined && params.allowClientAutoPatch) {
+  if (input.autoConnectClient !== undefined && params.canPatchClientAuto()) {
     desktopPatch.autoConnectClient = Boolean(input.autoConnectClient);
   }
   if (input.rtcDirectEnabled !== undefined) {
     desktopPatch.rtcDirectEnabled = Boolean(input.rtcDirectEnabled);
   }
-  const desktop = writePaDesktopSettingsFile(configMod, env, desktopPatch);
+  const desktop =
+    Object.keys(desktopPatch).length > 0
+      ? writePaDesktopSettingsFile(configMod, env, desktopPatch)
+      : readPaDesktopSettingsFile(configMod, env);
   return { aborted: false, saved, desktop };
 }
 

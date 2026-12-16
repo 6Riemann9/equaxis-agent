@@ -12,14 +12,14 @@ import type {
   PaStreamEvent,
   PaTurnBoundEvent
 } from "../../shared/protocol.js";
+import { sanitizeErrorText } from "./config-helpers.js";
 import {
   CONNECT_WAIT_TIMEOUT_MS,
   PING_INTERVAL_MS,
   type PaRawNodeConfig,
   type PaRelayConfigModule,
   type PaRelayProtocolModule,
-  normalizeWsMessageData,
-  sanitizeErrorText
+  normalizeWsMessageData
 } from "./shared.js";
 
 /** 绑定当前 Node Uplink 连接与不可变身份的冻结快照 */
@@ -108,12 +108,16 @@ function safeCloseStaleWs(ws: WebSocket, reason: string): void {
   }
 }
 
-function extractWsErrorMessage(evt: unknown, token: string, fallback: string): string {
+function extractWsErrorMessage(
+  evt: unknown,
+  secrets: string | ReadonlyArray<string | null | undefined>,
+  fallback: string
+): string {
   const errEvt = evt as { message?: string; error?: unknown } | undefined;
   const raw =
     errEvt?.message ||
-    (errEvt?.error !== undefined ? sanitizeErrorText(errEvt.error, token) : fallback);
-  return sanitizeErrorText(raw, token);
+    (errEvt?.error !== undefined ? sanitizeErrorText(errEvt.error, secrets) : fallback);
+  return sanitizeErrorText(raw, secrets);
 }
 
 /**
@@ -169,7 +173,7 @@ export function openNodeSocketOp(
         settleOk();
         return;
       }
-      const error = new Error(sanitizeErrorText(err, config.token));
+      const error = new Error(sanitizeErrorText(err, [config.token, config.approvalSecret]));
       host.setConnectingFailure(error.message);
       host.scheduleReconnect();
       settleErr(error);
@@ -232,7 +236,7 @@ export function openNodeSocketOp(
             settleOk();
             return;
           }
-          host.setLastError(sanitizeErrorText(err, config.token));
+          host.setLastError(sanitizeErrorText(err, [config.token, config.approvalSecret]));
           settleOk();
         });
 
@@ -269,7 +273,11 @@ export function openNodeSocketOp(
         settleOk();
         return;
       }
-      const errMsg = extractWsErrorMessage(evt, config.token, "Node Uplink WebSocket error");
+      const errMsg = extractWsErrorMessage(
+        evt,
+        [config.token, config.approvalSecret],
+        "Node Uplink WebSocket error"
+      );
       host.setLastError(errMsg);
       if (!settled) {
         host.setConnecting(false);
@@ -288,7 +296,10 @@ export function openNodeSocketOp(
       }
       const closeEvt = evt as { reason?: string; code?: number } | undefined;
       const reason = closeEvt?.reason || `code ${closeEvt?.code ?? 1006}`;
-      const closeError = `Node Uplink closed (${reason})`;
+      const closeError = sanitizeErrorText(`Node Uplink closed (${reason})`, [
+        config.token,
+        config.approvalSecret
+      ]);
       host.onClose({
         code: closeEvt?.code,
         settled,
@@ -358,7 +369,7 @@ export function openClientSocketOp(
         settleOk();
         return;
       }
-      const error = new Error(sanitizeErrorText(err, token));
+      const error = new Error(sanitizeErrorText(err, [token]));
       host.setConnectingFailure(error.message);
       host.scheduleReconnect();
       settleErr(error);
@@ -436,7 +447,7 @@ export function openClientSocketOp(
         settleOk();
         return;
       }
-      const errMsg = extractWsErrorMessage(evt, token, "PA Fleet Client WebSocket error");
+      const errMsg = extractWsErrorMessage(evt, [token], "PA Fleet Client WebSocket error");
       host.setLastError(errMsg);
       if (!settled) {
         host.setConnecting(false);
@@ -455,7 +466,7 @@ export function openClientSocketOp(
       }
       const closeEvt = evt as { reason?: string; code?: number } | undefined;
       const reason = closeEvt?.reason || `code ${closeEvt?.code ?? 1006}`;
-      const closeError = `PA Fleet client closed (${reason})`;
+      const closeError = sanitizeErrorText(`PA Fleet client closed (${reason})`, [token]);
       host.onClose({
         code: closeEvt?.code,
         settled,

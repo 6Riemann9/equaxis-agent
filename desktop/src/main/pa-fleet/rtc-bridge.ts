@@ -211,6 +211,18 @@ export class PaRtcBridge {
     }
 
     const sendDirect = (outFrame: Record<string, unknown>): boolean => {
+      // 异步下行命令执行期间若 RTC 会话已关闭/重建或所属 Relay 世代已变更，严禁回发旧帧
+      const current = this.sessions.get(connGen);
+      if (current !== session || session.peerDeviceId !== peerDeviceId) {
+        return false;
+      }
+      if (
+        expected &&
+        ((session.relayEpoch !== undefined && session.relayEpoch !== expected.relayEpoch) ||
+          (session.nodeId !== undefined && session.nodeId !== expected.nodeId))
+      ) {
+        return false;
+      }
       emitEvent({
         type: "rtc_outbound_frame",
         connGen,

@@ -24,6 +24,8 @@ import {
   persistPaConfigUpdateHelper,
   readFullPaConfigHelper,
   readPaDesktopSettingsFile,
+  sanitizeErrorText,
+  selectReconnectCredentials,
   writePaDesktopSettingsFile
 } from "./pa-fleet/config-helpers.js";
 import { DesktopPrewarmManager } from "./pa-fleet/desktop-prewarm.js";
@@ -79,13 +81,12 @@ import {
   buildEffectivePaEnv,
   closeWsSafely,
   normalizeRelayHttpUrl,
-  sanitizeErrorText,
   scrubValueSecrets,
   sendNodeWsJsonFrame
 } from "./pa-fleet/shared.js";
 import { type NodeSocketTarget, openClientSocketOp, openNodeSocketOp } from "./pa-fleet/socket-connect.js";
 
-export { PaRtcBridge };
+export { PaRtcBridge, SessionStreamRingBuffer, sanitizeErrorText, selectReconnectCredentials };
 export type { PaFleetManagerOptions, PaFleetRuntimeHost };
 
 /**
@@ -215,7 +216,10 @@ export class PaFleetManager {
       try {
         listener(payload);
       } catch (err) {
-        console.warn("[pa-fleet] event listener failed:", sanitizeErrorText(err, this.activeToken));
+        console.warn(
+          "[pa-fleet] event listener failed:",
+          sanitizeErrorText(err, [this.activeToken, this.activeApprovalSecret])
+        );
       }
     }
   }
@@ -363,7 +367,7 @@ export class PaFleetManager {
           "node",
           nodeEpoch,
           () => this.startNodeConnection(latestNode, nodeEpoch),
-          latestNode.token
+          [latestNode.token, latestNode.approvalSecret]
         );
       }
       if (myClientOp === this.clientOpSeq && latestDesktop.autoConnectClient) {
@@ -372,11 +376,14 @@ export class PaFleetManager {
           "client",
           clientEpoch,
           () => this.startClientConnection(latestNode.relayUrl, latestNode.token, clientEpoch),
-          latestNode.token
+          [latestNode.token, latestNode.approvalSecret]
         );
       }
     } catch (err) {
-      console.warn("[pa-fleet] autoStart skipped:", sanitizeErrorText(err, this.activeToken));
+      console.warn(
+        "[pa-fleet] autoStart skipped:",
+        sanitizeErrorText(err, [this.activeToken, this.activeApprovalSecret])
+      );
     }
   }
 
@@ -392,8 +399,8 @@ export class PaFleetManager {
       configMod,
       env,
       input: params,
-      allowNodeAutoPatch: myNodeOp === this.nodeOpSeq,
-      allowClientAutoPatch: myClientOp === this.clientOpSeq,
+      canPatchNodeAuto: () => myNodeOp === this.nodeOpSeq,
+      canPatchClientAuto: () => myClientOp === this.clientOpSeq,
       shouldAbort: () => this.disposed || seq !== this.configUpdateSeq
     });
     if (persisted.aborted || !persisted.saved || !persisted.desktop) return await this.getState();
@@ -416,7 +423,12 @@ export class PaFleetManager {
       if (myNodeOp === this.nodeOpSeq) {
         if (hasCreds && desktop.autoConnectNode) {
           const nodeEpoch = ++this.nodeConnectEpoch;
-          this.launchBgConnect("node", nodeEpoch, () => this.startNodeConnection(saved.config, nodeEpoch), saved.config.token);
+          this.launchBgConnect(
+            "node",
+            nodeEpoch,
+            () => this.startNodeConnection(saved.config, nodeEpoch),
+            [saved.config.token, saved.config.approvalSecret]
+          );
         } else {
           await this.disconnectNode({ disableAutoConnect: false });
           if (this.disposed || seq !== this.configUpdateSeq) return await this.getState();
@@ -429,7 +441,7 @@ export class PaFleetManager {
             "client",
             clientEpoch,
             () => this.startClientConnection(saved.config.relayUrl, saved.config.token, clientEpoch),
-            saved.config.token
+            [saved.config.token, saved.config.approvalSecret]
           );
         } else {
           await this.disconnectFleet({ disableAutoConnect: false });
@@ -444,7 +456,7 @@ export class PaFleetManager {
     role: "node" | "client",
     epoch: number,
     runner: () => Promise<void>,
-    token: string
+    secrets: string | ReadonlyArray<string | null | undefined>
   ): void {
     if (role === "node") {
       this.nodeStopped = false;
@@ -466,14 +478,19 @@ export class PaFleetManager {
     }
     void runner().catch((err) => {
       if (this.disposed) return;
+      const secretList = [
+        ...(Array.isArray(secrets) ? secrets : [secrets]),
+        this.activeToken,
+        this.activeApprovalSecret
+      ];
       if (role === "node") {
         if (epoch !== this.nodeConnectEpoch || this.nodeStopped) return;
         this.nodeConnecting = false;
-        this.nodeLastError = sanitizeErrorText(err, token);
+        this.nodeLastError = sanitizeErrorText(err, secretList);
       } else {
         if (epoch !== this.clientConnectEpoch || this.clientStopped) return;
         this.clientConnecting = false;
-        this.clientLastError = sanitizeErrorText(err, token);
+        this.clientLastError = sanitizeErrorText(err, secretList);
         this.fleetState = {
           ...this.fleetState,
           connecting: false,
@@ -570,6 +587,7 @@ export class PaFleetManager {
         this.writePaDesktopSettings(configMod, { autoConnectNode: false });
       }
     }
+    this.streamRingBuffer.clear();
     this.desktopPrewarm.clear();
     this.rtcBridge.closeAll("node_disconnected", (p) => this.emitEvent(p));
     return await this.emitStateChanged({ allowStaleProjects: true });
@@ -721,6 +739,9 @@ export class PaFleetManager {
     this.activeToken = config.token;
     this.activeDeviceId = config.deviceId || config.nodeId;
     this.activeApprovalSecret = config.approvalSecret || "";
+    this.streamRingBuffer.bindIdentity(
+      `${config.relayUrl}\0${config.nodeId}\0${config.deviceId || config.nodeId}`
+    );
 
     this.coalescer = protocolMod.createEventCoalescer({
       flushMs: this.coalesceMs,
@@ -863,14 +884,22 @@ export class PaFleetManager {
     this.nodeReconnectTimer = setTimeout(() => {
       this.nodeReconnectTimer = null;
       if (this.disposed || this.nodeStopped || epoch !== this.nodeConnectEpoch) return;
-      const latest = configMod.readPaNodeConfig(this.buildEffectiveEnv()) ?? config;
-      if (!latest.relayUrl || !latest.token) return;
+      const latest = configMod.readPaNodeConfig(this.buildEffectiveEnv());
+      const nextCreds = selectReconnectCredentials(latest, config);
+      if (!nextCreds.relayUrl?.trim() || !nextCreds.token?.trim()) return;
       // 自动重连必须递增世代、清场旧 Relay RTC 会话并重建绑定新世代的 coalescer
       const nextEpoch = ++this.nodeConnectEpoch;
       this.rtcBridge.closeAll("reconnecting", (p) => this.emitEvent(p));
-      void this.startNodeConnection(latest, nextEpoch).catch((err) => {
+      void this.startNodeConnection(nextCreds, nextEpoch).catch((err) => {
         if (nextEpoch !== this.nodeConnectEpoch || this.nodeStopped || this.disposed) return;
-        this.nodeLastError = sanitizeErrorText(err, latest.token);
+        this.nodeLastError = sanitizeErrorText(err, [
+          config.token,
+          config.approvalSecret,
+          nextCreds.token,
+          nextCreds.approvalSecret,
+          this.activeToken,
+          this.activeApprovalSecret
+        ]);
         void this.emitStateChanged();
       });
     }, delay);
@@ -981,20 +1010,30 @@ export class PaFleetManager {
       this.clientReconnectTimer = null;
       if (this.disposed || this.clientStopped || epoch !== this.clientConnectEpoch) return;
       const nextEpoch = ++this.clientConnectEpoch;
-      let activeLatestToken = token;
+      let nextTokenCandidate = token;
+      let nextApprovalCandidate: string | undefined;
       void this.loadConfigModule()
         .then((configMod) => {
           if (this.disposed || this.clientStopped || nextEpoch !== this.clientConnectEpoch) return;
           const latest = configMod.readPaNodeConfig(this.buildEffectiveEnv());
-          const nextRelay = latest?.relayUrl?.trim() ? latest.relayUrl : relayUrl;
-          const nextToken = latest?.token?.trim() ? latest.token : token;
-          activeLatestToken = nextToken;
-          if (!nextRelay || !nextToken) return;
-          return this.startClientConnection(nextRelay, nextToken, nextEpoch);
+          nextApprovalCandidate = latest?.approvalSecret;
+          const nextCreds = selectReconnectCredentials<{ relayUrl: string; token: string }>(
+            latest,
+            { relayUrl, token }
+          );
+          nextTokenCandidate = nextCreds.token;
+          if (!nextCreds.relayUrl?.trim() || !nextCreds.token?.trim()) return;
+          return this.startClientConnection(nextCreds.relayUrl, nextCreds.token, nextEpoch);
         })
         .catch((err) => {
           if (nextEpoch !== this.clientConnectEpoch || this.clientStopped || this.disposed) return;
-          this.clientLastError = sanitizeErrorText(err, [token, activeLatestToken]);
+          this.clientLastError = sanitizeErrorText(err, [
+            token,
+            nextTokenCandidate,
+            nextApprovalCandidate,
+            this.activeToken,
+            this.activeApprovalSecret
+          ]);
           void this.emitStateChanged();
         });
     }, delay);
@@ -1069,6 +1108,7 @@ export class PaFleetManager {
   }
 
   async pairClaim(params: { pairCode: string; relayUrl?: string; deviceName?: string; waitForApproval?: boolean; timeoutMs?: number }) {
+    const myConfigSeq = ++this.configUpdateSeq;
     const myNodeOp = ++this.nodeOpSeq;
     const myClientOp = ++this.clientOpSeq;
     const { configMod, rawNode } = await this.readFullConfig();
@@ -1078,10 +1118,12 @@ export class PaFleetManager {
       rawNode,
       env: this.buildEffectiveEnv(),
       collectProjects: (extra) => this.collectLocalProjects(configMod, extra),
+      canCommitConfig: () =>
+        !this.disposed && myNodeOp === this.nodeOpSeq && myConfigSeq === this.configUpdateSeq,
       ...params,
       controllers: this.pairClaimControllers,
       onApproved: async (saved) => {
-        if (this.disposed) return;
+        if (this.disposed || myConfigSeq !== this.configUpdateSeq) return;
         const patch: Partial<Pick<PaDesktopSettingsFile, "autoConnectNode" | "autoConnectClient">> = {};
         if (myNodeOp === this.nodeOpSeq) patch.autoConnectNode = true;
         if (myClientOp === this.clientOpSeq) patch.autoConnectClient = true;
@@ -1089,19 +1131,36 @@ export class PaFleetManager {
         if (myNodeOp === this.nodeOpSeq) {
           const nodeEpoch = ++this.nodeConnectEpoch;
           await this.startNodeConnection(saved, nodeEpoch).catch((err) => {
-            if (nodeEpoch === this.nodeConnectEpoch && !this.nodeStopped) this.nodeLastError = sanitizeErrorText(err, [saved.token, saved.approvalSecret ?? ""]);
+            if (nodeEpoch === this.nodeConnectEpoch && !this.nodeStopped) {
+              this.nodeLastError = sanitizeErrorText(err, [
+                saved.token,
+                saved.approvalSecret,
+                this.activeToken,
+                this.activeApprovalSecret
+              ]);
+            }
           });
         }
         if (!this.disposed && myClientOp === this.clientOpSeq) {
           const clientEpoch = ++this.clientConnectEpoch;
           await this.startClientConnection(saved.relayUrl, saved.token, clientEpoch).catch((err) => {
-            if (clientEpoch === this.clientConnectEpoch && !this.clientStopped) this.clientLastError = sanitizeErrorText(err, saved.token);
+            if (clientEpoch === this.clientConnectEpoch && !this.clientStopped) {
+              this.clientLastError = sanitizeErrorText(err, [
+                saved.token,
+                saved.approvalSecret,
+                this.activeToken,
+                this.activeApprovalSecret
+              ]);
+            }
           });
         }
         if (!this.disposed) await this.emitStateChanged();
       },
       onBackgroundError: (errorMsg) => {
-        this.nodeLastError = errorMsg;
+        this.nodeLastError = sanitizeErrorText(errorMsg, [
+          this.activeToken,
+          this.activeApprovalSecret
+        ]);
         void this.emitStateChanged();
       }
     });
@@ -1158,15 +1217,15 @@ export class PaFleetManager {
 
     const boundTarget = this.activeNodeTarget;
     if (this.nodeConnected && this.coalescer && boundTarget) {
-      const stamped = this.streamRingBuffer.stampEvent(
-        sessionId,
-        event as unknown as Record<string, unknown>
-      );
-      const scrubbed = scrubValueSecrets(stamped, [
+      // 先脱敏再写入流式恢复环形缓冲，保证 resume_session 补帧永不回放原始令牌
+      const scrubbed = scrubValueSecrets(event, [
         boundTarget.token,
-        boundTarget.approvalSecret
+        boundTarget.approvalSecret,
+        this.activeToken,
+        this.activeApprovalSecret
       ]) as Record<string, unknown>;
-      this.coalescer.push(scrubbed);
+      const stamped = this.streamRingBuffer.stampEvent(sessionId, scrubbed);
+      this.coalescer.push(stamped);
       if (
         event.type === "status" ||
         event.type === "approval_requested" ||
@@ -1290,7 +1349,15 @@ export class PaFleetManager {
         this.sendNodeFrameForSocket(bound.ws, bound.epoch, snapshot);
       }
     } catch (err) {
-      console.warn("[pa-fleet] pushSnapshot failed:", sanitizeErrorText(err, bound.token));
+      console.warn(
+        "[pa-fleet] pushSnapshot failed:",
+        sanitizeErrorText(err, [
+          bound.token,
+          bound.approvalSecret,
+          this.activeToken,
+          this.activeApprovalSecret
+        ])
+      );
     }
   }
 
@@ -1325,6 +1392,7 @@ export class PaFleetManager {
       this.offlineWaiters.delete(waiter);
       waiter.resolve();
     }
+    this.streamRingBuffer.clear();
     this.desktopPrewarm.dispose();
     this.rtcBridge.closeAll("disposed", (p) => this.emitEvent(p));
     await this.disconnectNode({ disableAutoConnect: false }).catch(() => {
