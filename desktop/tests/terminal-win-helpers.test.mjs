@@ -439,7 +439,9 @@ test("TerminalPane dual-path clipboard helpers prioritize Electron IPC and fall 
     external: ["react", "react/*", "react-dom", "react-dom/*", "lucide-react", "zustand", "zustand/*"],
     logLevel: "silent"
   });
-  const { readTerminalClipboardText, writeTerminalClipboardText } = await import(pathToFileURL(outFile).href);
+  const { TerminalPane, readTerminalClipboardText, writeTerminalClipboardText } = await import(
+    pathToFileURL(outFile).href
+  );
 
   const prevNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   t.after(() => {
@@ -519,25 +521,42 @@ test("TerminalPane dual-path clipboard helpers prioritize Electron IPC and fall 
   assert.equal(await readTerminalClipboardText({}), "");
   assert.equal(await writeTerminalClipboardText("no-api", {}), false);
 
-  // 4. 源码结构核验：双路闭环、原生 paste 防重入、右键上下文菜单项与 1.5s 复制提示均已接入
-  const paneSrc = fs.readFileSync(
-    path.join(desktopRoot, "src", "renderer", "components", "TerminalPane.tsx"),
-    "utf8"
+  // 4. 运行期快捷键分类与平台提示文案契约校验（替代静态源码字符串扫描）
+  assert.equal(typeof TerminalPane, "function");
+  assert.deepEqual(getTerminalShortcutLabels("win32"), { copy: "Ctrl+C", paste: "Ctrl+V" });
+  assert.deepEqual(getTerminalShortcutLabels("darwin"), { copy: "⌘+C", paste: "⌘+V" });
+  assert.deepEqual(getTerminalShortcutLabels("linux"), { copy: "Ctrl+Shift+C", paste: "Ctrl+Shift+V" });
+  assert.equal(resolveTerminalPlatform("win32"), "win32");
+  assert.equal(resolveTerminalPlatform("darwin"), "darwin");
+  assert.equal(resolveTerminalPlatform("linux"), "linux");
+  assert.equal(
+    classifyTerminalKey({ key: "c", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, type: "keydown" }, true, "win32"),
+    "copy"
   );
-  for (const marker of [
-    "terminal-context-menu",
-    "terminal-ctx-copy",
-    "terminal-ctx-paste",
-    "terminal-ctx-select-all",
-    "terminal-ctx-clear",
-    "terminal-ctx-send-to-chat",
-    "terminal-copied-badge",
-    "classifyTerminalKey",
-    "handleNativePaste",
-    "suppressNativePasteUntil"
-  ]) {
-    assert.ok(paneSrc.includes(marker), `TerminalPane.tsx 应包含 ${marker}`);
-  }
+  assert.equal(
+    classifyTerminalKey({ key: "c", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, type: "keydown" }, false, "win32"),
+    "passthrough"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "v", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, type: "keydown" }, false, "win32"),
+    "paste"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "v", ctrlKey: false, shiftKey: false, altKey: false, metaKey: true, type: "keydown" }, false, "darwin"),
+    "paste"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "C", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, true, "linux"),
+    "copy"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "C", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, false, "win32"),
+    "noop"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "c", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, type: "keyup" }, true, "win32"),
+    "passthrough"
+  );
 });
 
 test("P1-3: 终端单调游标在缓冲满容后完整追回增量，且 ConPTY 保护窗口保留混合错误帧、丢弃纯清屏帧", () => {
@@ -630,4 +649,45 @@ test("Step5 P1-F: 跨行 H/f 物理行边界防止孤立 \\r 跨行擦错、不�
     assert.equal(stripConptyReplayClear(rawInput), expected, `stripClear 失败: ${JSON.stringify(rawInput)}`);
     assert.equal(filterConptyReplayFrame(rawInput), expected, `filterFrame 失败: ${JSON.stringify(rawInput)}`);
   }
+});
+
+test("Step6 F09: ConPTY \\r 后紧跟纯 SGR 控制码与前导 \\n 后绝对定位均完整保留 Error 文本", () => {
+  // 反例 1：\r 后紧跟纯 SGR \x1b[0m 后跨行回跳，不得抹除前序 Error: EACCES
+  const sgrCounterexample = "\x1b[2;1HError: EACCES\r\x1b[0m\x1b[1;1H\rPrompt";
+  const sanitizedSgr = sanitizeTerminalReplayOutput(sgrCounterexample);
+  const filteredSgr = filterConptyReplayFrame(sgrCounterexample);
+  const strippedSgr = stripConptyReplayClear(sgrCounterexample);
+  assert.equal(sanitizedSgr, "Error: EACCES\x1b[0m\r\nPrompt");
+  assert.equal(filteredSgr, "Error: EACCES\x1b[0m\r\nPrompt");
+  assert.equal(strippedSgr, "Error: EACCES\x1b[0m\r\nPrompt");
+  assert.ok(sanitizedSgr.includes("Error: EACCES") && sanitizedSgr.includes("Prompt"));
+  assert.ok(filteredSgr.includes("Error: EACCES") && filteredSgr.includes("Prompt"));
+
+  // 反例 2：前导 \n 后紧接 Error 再回到第 1 行重绘，不得吞掉 Error
+  const leadingNewlineCounterexample = "\nError\x1b[1;1H\rPrompt";
+  const sanitizedLeadingNl = sanitizeTerminalReplayOutput(leadingNewlineCounterexample);
+  const filteredLeadingNl = filterConptyReplayFrame(leadingNewlineCounterexample);
+  const strippedLeadingNl = stripConptyReplayClear(leadingNewlineCounterexample);
+  assert.equal(sanitizedLeadingNl, "\nError\r\nPrompt");
+  assert.equal(filteredLeadingNl, "\nError\r\nPrompt");
+  assert.equal(strippedLeadingNl, "\nError\r\nPrompt");
+  assert.ok(sanitizedLeadingNl.includes("Error") && sanitizedLeadingNl.includes("Prompt"));
+  assert.ok(filteredLeadingNl.includes("Error") && filteredLeadingNl.includes("Prompt"));
+
+  // 同行可见文本覆写 vs 纯 SGR 样式保留、行首纯 SGR 不插空行
+  assert.equal(
+    sanitizeTerminalReplayOutput("\x1b[2;1H\x1b[31mold\r\x1b[32mnew\r\x1b[0m\x1b[1;1H\rPrompt"),
+    "\x1b[32mnew\x1b[0m\r\nPrompt"
+  );
+  assert.equal(
+    filterConptyReplayFrame("\x1b[2;1H\x1b[31mold\r\x1b[32mnew\r\x1b[0m\x1b[1;1H\rPrompt"),
+    "\x1b[32mnew\x1b[0m\r\nPrompt"
+  );
+  assert.equal(
+    sanitizeTerminalReplayOutput("\x1b[31mold\r\x1b[32mnew\r\x1b[0m\r\nPrompt"),
+    "\x1b[32mnew\x1b[0m\r\nPrompt"
+  );
+  assert.equal(sanitizeTerminalReplayOutput("Error\r\x1b[0m\r\nNext"), "Error\x1b[0m\r\nNext");
+  assert.equal(sanitizeTerminalReplayOutput("\n\x1b[31mError\x1b[1;1H\rPrompt"), "\n\x1b[31mError\r\nPrompt");
+  assert.equal(sanitizeTerminalReplayOutput("\x1b[2;1H\r\x1b[0m\x1b[1;1H\rPrompt"), "\x1b[0mPrompt");
 });

@@ -106,6 +106,7 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
   let syncedTraceKey = "";
   let remoteTraceDirty = false;
   let remoteQueuedCount = 0;
+  let remoteQueueUncertain = false;
   let unconsumedInitialUserMsgs = 0;
 
   const ensureSupported = async () => {
@@ -142,15 +143,30 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
   };
 
   const sendQueueClear = async () => {
-    if (remoteQueuedCount <= 0) return false;
+    if (remoteQueuedCount <= 0 && !remoteQueueUncertain) return false;
     if (!getIsAlive()) {
       remoteQueuedCount = 0;
+      remoteQueueUncertain = false;
       return false;
     }
     if (!(await ensureSupported())) return false;
     const ok = await sendTraceSlashCommand(sendRpc, "/equaxis-trace clear-queue");
-    if (ok) remoteQueuedCount = 0;
+    if (ok) {
+      remoteQueuedCount = 0;
+      remoteQueueUncertain = false;
+    }
     return ok;
+  };
+
+  const syncIdleTrace = async (traceContext) => {
+    if (remoteQueuedCount > 0 || remoteQueueUncertain) {
+      await sendQueueClear();
+    }
+    if (formatTraceSyncKey(traceContext)) {
+      await syncImmediate(traceContext);
+    } else if (syncedTraceKey || remoteTraceDirty) {
+      await clearImmediate();
+    }
   };
 
   const enqueueRemote = async ({ behavior, msgHash, traceContext }) => {
@@ -162,19 +178,28 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
         ? String(traceContext.parentSpanId ?? traceContext.spanId).trim().toLowerCase()
         : "";
     const tracePart = traceId ? (parentSpanId ? `${traceId} ${parentSpanId}` : traceId) : "none";
-    const ok = await sendTraceSlashCommand(sendRpc, `/equaxis-trace queue ${behavior} ${msgHash} ${tracePart}`);
-    if (!ok) return null;
-    if (remoteQueuedCount < cap) remoteQueuedCount += 1;
-    // 只要向远端注册过排队切换，后续空闲分支必须重新校准或 clear，不得沿用排队前的本地缓存 key
+    // 只要派出有远端副作用的 queue 命令，不论回执是否超时都必须置脏；若回执失败则标记远端队列待核销
     remoteTraceDirty = true;
+    const ok = await sendTraceSlashCommand(sendRpc, `/equaxis-trace queue ${behavior} ${msgHash} ${tracePart}`);
+    if (!ok) {
+      remoteQueueUncertain = true;
+      return null;
+    }
+    if (remoteQueuedCount < cap) remoteQueuedCount += 1;
     return { behavior, msgHash };
   };
 
   const dropRemote = async (queued) => {
     if (!queued || !getIsAlive()) return false;
     if (!(await ensureSupported())) return false;
+    // 只要派出 drop 命令无论回执是否成功都置脏，回执失败时标记远端队列待核销
+    remoteTraceDirty = true;
     const ok = await sendTraceSlashCommand(sendRpc, `/equaxis-trace drop ${queued.behavior} ${queued.msgHash}`);
-    if (ok && remoteQueuedCount > 0) remoteQueuedCount -= 1;
+    if (ok) {
+      if (remoteQueuedCount > 0) remoteQueuedCount -= 1;
+    } else {
+      remoteQueueUncertain = true;
+    }
     return ok;
   };
 
@@ -184,6 +209,7 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
       supportsTraceCommand = null;
       remoteTraceDirty = false;
       remoteQueuedCount = 0;
+      remoteQueueUncertain = false;
       unconsumedInitialUserMsgs = 0;
     },
     resetAll() {
@@ -191,11 +217,12 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
       syncedTraceKey = "";
       remoteTraceDirty = false;
       remoteQueuedCount = 0;
+      remoteQueueUncertain = false;
       unconsumedInitialUserMsgs = 0;
     },
     clearQueue() {
       unconsumedInitialUserMsgs = 0;
-      if (remoteQueuedCount > 0) {
+      if (remoteQueuedCount > 0 || remoteQueueUncertain) {
         void sendQueueClear().catch(() => false);
       }
     },
@@ -212,12 +239,7 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
     async preparePrompt({ isRunning, isSlashCmd, explicitTrace, message = "", streamingBehavior }) {
       const state = { remoteQueued: null, countedInitialUser: false, explicitTrace };
       if (!isRunning && !isSlashCmd) {
-        if (remoteQueuedCount > 0) await sendQueueClear();
-        if (explicitTrace) {
-          await syncImmediate(explicitTrace);
-        } else if (syncedTraceKey || remoteTraceDirty) {
-          await clearImmediate();
-        }
+        await syncIdleTrace(explicitTrace);
         unconsumedInitialUserMsgs += 1;
         state.countedInitialUser = true;
       } else if (!isSlashCmd && isRunning) {
@@ -249,12 +271,7 @@ export function createRpcTraceCoordinator({ getIsAlive, sendRpc, maxQueueSize = 
     },
     async prepareStaleQueueRetry(prep) {
       if (prep) prep.remoteQueued = null;
-      await sendQueueClear();
-      if (prep?.explicitTrace) {
-        await syncImmediate(prep.explicitTrace);
-      } else if (syncedTraceKey || remoteTraceDirty) {
-        await clearImmediate();
-      }
+      await syncIdleTrace(prep?.explicitTrace);
       unconsumedInitialUserMsgs += 1;
     },
     rollbackRetryStart() {
