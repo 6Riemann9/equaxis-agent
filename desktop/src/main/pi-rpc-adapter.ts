@@ -200,6 +200,7 @@ export class PiRpcAdapter implements AgentBackend {
   }
 
   private lastPromptResponseSettledCounter: number | null = null;
+  private lastPromptResponseEndCounter: number | null = null;
   private promptDispatchTail: Promise<void> = Promise.resolve();
   private activeModeSyncResult: { ok: boolean; mode?: string; reason?: string } | null = null;
   private pendingQueuedRecovery: {
@@ -216,6 +217,7 @@ export class PiRpcAdapter implements AgentBackend {
     const onRpcResponse = (resp: { command?: string }) => {
       if (resp?.command === "prompt") {
         this.lastPromptResponseSettledCounter = this.streamState.settledCounter;
+        this.lastPromptResponseEndCounter = this.streamState.agentEndCounter ?? 0;
       }
     };
     return {
@@ -985,6 +987,7 @@ export class PiRpcAdapter implements AgentBackend {
     }
 
     this.lastPromptResponseSettledCounter = null;
+    this.lastPromptResponseEndCounter = null;
     let startSeqBefore = this.streamState.agentStartCounter;
     let endSeqBefore = this.streamState.agentEndCounter ?? 0;
     let settledSeqBefore = this.streamState.settledCounter;
@@ -1020,6 +1023,7 @@ export class PiRpcAdapter implements AgentBackend {
                 preservedFollowUps = [...preservedFollowUps, ...rescuedFollowUps];
               }
               this.lastPromptResponseSettledCounter = null;
+              this.lastPromptResponseEndCounter = null;
               startSeqBefore = this.streamState.agentStartCounter;
               endSeqBefore = this.streamState.agentEndCounter ?? 0;
               settledSeqBefore = this.streamState.settledCounter;
@@ -1045,12 +1049,19 @@ export class PiRpcAdapter implements AgentBackend {
         const alreadyStarted = this.streamState.agentStartCounter > startSeqBefore;
         const alreadyEnded = (this.streamState.agentEndCounter ?? 0) > endSeqBefore;
         const settledAtResponse = this.lastPromptResponseSettledCounter;
+        const endAtResponse = this.lastPromptResponseEndCounter;
         const settledBeforeOrAtResponse =
           (settledAtResponse ?? this.streamState.settledCounter) > settledSeqBefore;
         const settledAfterResponse =
           settledAtResponse !== null && this.streamState.settledCounter > settledAtResponse;
+        // 仅在 response(prompt) 之前已存在未结算的 agent_end 才判定为前序遗留回合；
+        // 本次 steer 响应后同步跟出的 agent_end 不得误触发 awaitingNextTurnStart 吞掉后续 agent_settled
+        const endedAfterResponse =
+          endAtResponse !== null
+            ? (this.streamState.agentEndCounter ?? 0) > endAtResponse
+            : alreadyEnded && endSeqBefore <= settledSeqBefore;
         const priorTurnEndedUnsettled =
-          (this.streamState.agentEndCounter ?? 0) > settledSeqBefore;
+          (endAtResponse ?? endSeqBefore) > settledSeqBefore;
         const spuriousPriorSettle =
           disposition === "started" &&
           (Boolean(effectiveBehavior) || priorTurnEndedUnsettled) &&
@@ -1058,7 +1069,8 @@ export class PiRpcAdapter implements AgentBackend {
           settledBeforeOrAtResponse &&
           !settledAfterResponse;
         if (
-          (alreadySettled || (alreadyEnded && (alreadyStarted || !effectiveBehavior))) &&
+          (alreadySettled ||
+            (alreadyEnded && (alreadyStarted || !effectiveBehavior || endedAfterResponse))) &&
           !spuriousPriorSettle
         ) {
           this.stallWatchdog.endTurn();
