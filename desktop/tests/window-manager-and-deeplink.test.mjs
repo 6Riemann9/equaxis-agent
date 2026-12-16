@@ -13,10 +13,12 @@ const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DESKTOP_ROOT = path.resolve(TESTS_DIR, "..");
 const REPO_ROOT = path.resolve(DESKTOP_ROOT, "..");
 
+const cacheBaseDir = path.join(DESKTOP_ROOT, "node_modules", ".cache");
 const tempBundleDirs = [];
 
 async function loadTsModule(relPathFromDesktop, extraExternal = []) {
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-m17-test-"));
+  fs.mkdirSync(cacheBaseDir, { recursive: true });
+  const outDir = fs.mkdtempSync(path.join(cacheBaseDir, `equaxis-m17-test-${process.pid}-`));
   tempBundleDirs.push(outDir);
   const outFile = path.join(outDir, `${path.basename(relPathFromDesktop, path.extname(relPathFromDesktop))}.mjs`);
   await esbuild.build({
