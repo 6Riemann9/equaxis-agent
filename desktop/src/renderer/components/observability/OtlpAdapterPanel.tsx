@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -29,6 +29,14 @@ import { useDesktopStore } from "../../store/useDesktopStore";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { useObsT } from "./obs-copy";
 
+function sameCwd(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  return (
+    a.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() ===
+    b.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+  );
+}
+
 export interface OtlpAdapterPanelProps {
   cwd: string;
   traces: TraceRunSummary[];
@@ -47,6 +55,7 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
   const ot = useObsT(locale);
 
   const [snapshot, setSnapshot] = useState<OtlpConfigSnapshot | null>(null);
+  const [loadedCwd, setLoadedCwd] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -98,6 +107,29 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
     loadConfigReqSeqRef.current += 1;
     saveConfigReqSeqRef.current += 1;
     exportReqSeqRef.current += 1;
+    setSnapshot(null);
+    setLoadedCwd("");
+    setLoading(Boolean(cwd));
+    setLocalContentLink(true);
+    setCaptureLocalLlmIo("redacted");
+    setPersistMinLevel("info");
+    setCapturePrompts(false);
+    setCaptureResponses(false);
+    setCaptureTools(false);
+    setCaptureThinking(false);
+    setMaxContentBytes("16384");
+    setEnabled(false);
+    setEndpoint("");
+    setTracesEndpoint("");
+    setServiceName("equaxis-agent");
+    setFlushIntervalMs("5000");
+    setMaxBatchSize("32");
+    setTimeoutMs("5000");
+    setExistingHeaderKeys([]);
+    setRemovedHeaderKeys([]);
+    setPendingHeaders([]);
+    setNewHeaderKey("");
+    setNewHeaderValue("");
     setSelectedTraceId(initialTraceIdRef.current ?? "");
     setExportResult(null);
     setExportBusyMode(null);
@@ -129,7 +161,12 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
   }, []);
 
   const loadConfig = useCallback(async () => {
-    if (!cwd) return;
+    if (!cwd) {
+      setSnapshot(null);
+      setLoadedCwd("");
+      setLoading(false);
+      return;
+    }
     const reqCwd = cwd;
     const reqSeq = ++loadConfigReqSeqRef.current;
     setLoading(true);
@@ -138,9 +175,12 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
       const snap = await getDesktopClient().observabilityOtlpConfigGet({ cwd: reqCwd });
       if (activeCwdRef.current !== reqCwd || loadConfigReqSeqRef.current !== reqSeq) return;
       setSnapshot(snap);
+      setLoadedCwd(reqCwd);
       hydrateEditable(snap, scope);
     } catch (err) {
       if (activeCwdRef.current !== reqCwd || loadConfigReqSeqRef.current !== reqSeq) return;
+      setSnapshot(null);
+      setLoadedCwd("");
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (activeCwdRef.current === reqCwd && loadConfigReqSeqRef.current === reqSeq) {
@@ -152,6 +192,32 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
   useEffect(() => {
     void loadConfig();
   }, [loadConfig]);
+
+  const configReady = Boolean(cwd && snapshot && loadedCwd === cwd && !loading);
+
+  const scopedTraces = useMemo(
+    () =>
+      cwd
+        ? traces.filter((tr) => !tr.projectCwd || sameCwd(tr.projectCwd, cwd))
+        : [],
+    [cwd, traces]
+  );
+
+  const effectiveSelectedTraceId = useMemo(() => {
+    if (!cwd) return "";
+    const candidate = selectedTraceId.trim();
+    if (candidate) {
+      if (traces.length > 0) {
+        const inScoped = scopedTraces.some(
+          (tr) => tr.runId === candidate || tr.traceId === candidate
+        );
+        if (inScoped) return candidate;
+        return scopedTraces[0]?.runId || scopedTraces[0]?.traceId || "";
+      }
+      return candidate;
+    }
+    return scopedTraces[0]?.runId || scopedTraces[0]?.traceId || "";
+  }, [cwd, scopedTraces, selectedTraceId, traces]);
 
   const handleScopeChange = (nextScope: "global" | "project") => {
     setScope(nextScope);
@@ -171,7 +237,7 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!cwd || saving) return;
+    if (!cwd || saving || !configReady) return;
     const reqCwd = cwd;
     const reqSeq = ++saveConfigReqSeqRef.current;
     setSaving(true);
@@ -209,7 +275,10 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
       });
       if (activeCwdRef.current !== reqCwd || saveConfigReqSeqRef.current !== reqSeq) return;
       setSnapshot(updated);
+      setLoadedCwd(reqCwd);
       hydrateEditable(updated, scope);
+      setNewHeaderKey("");
+      setNewHeaderValue("");
       setSavedBanner(true);
       onConfigSaved?.();
     } catch (err) {
@@ -229,7 +298,7 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
     setExportBusyMode(mode);
     setError(null);
     try {
-      const targetTraceId = selectedTraceId || traces[0]?.runId || traces[0]?.traceId || undefined;
+      const targetTraceId = effectiveSelectedTraceId || undefined;
       const res = await getDesktopClient().observabilityOtlpExport({
         cwd: reqCwd,
         mode,
@@ -912,7 +981,7 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
               <button
                 type="submit"
                 data-testid="obs-otlp-save-btn"
-                disabled={saving}
+                disabled={saving || !configReady}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-50"
               >
                 {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
@@ -933,15 +1002,15 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
             <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">{ot("obs.otlp.toolsDesc")}</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {traces.length > 0 && (
+            {scopedTraces.length > 0 && (
               <EquaxisSelect
                 size="sm"
                 mono
                 ariaLabel={ot("obs.otlp.selectTraceLabel")}
-                value={selectedTraceId || traces[0]?.runId || traces[0]?.traceId || ""}
+                value={effectiveSelectedTraceId}
                 onChange={(next) => setSelectedTraceId(next)}
                 className="max-w-[260px]"
-                options={traces.map((tr) => ({
+                options={scopedTraces.map((tr) => ({
                   value: tr.runId ?? tr.traceId,
                   label: `${tr.objective.slice(0, 32)} (${tr.traceId.slice(0, 8)})`
                 }))}

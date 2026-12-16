@@ -680,6 +680,10 @@ export function resolveCaseOwnerCwd(
   return undefined;
 }
 
+/**
+ * 按 24 个显式白名单字段清洗回归用例索引记录：强制脱敏文本字段，
+ * 过滤非法非字符串/非数值属性，并将非法 baselineStatus 安全回落为 "error"。
+ */
 export function sanitizeRegressionCaseRecord(
   item: TraceRegressionCase | Record<string, unknown>,
   redactText: (raw: string) => string
@@ -711,7 +715,7 @@ export function sanitizeRegressionCaseRecord(
   const baselineStatus: TraceRunStatus =
     typeof raw.baselineStatus === "string" && VALID_TRACE_RUN_STATUSES.has(raw.baselineStatus as TraceRunStatus)
       ? (raw.baselineStatus as TraceRunStatus)
-      : "ok";
+      : "error";
   const baselineModelRaw = optTrimStr(raw.baselineModel);
   const baselineModel = baselineModelRaw ? redactText(baselineModelRaw).trim() : undefined;
   const sourceSessionId = optTrimStr(raw.sourceSessionId);

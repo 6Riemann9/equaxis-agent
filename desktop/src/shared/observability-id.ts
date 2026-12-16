@@ -28,11 +28,20 @@ export function findTraceRunById(
     ? traces.filter((item) => !item.projectCwd || norm(item.projectCwd) === normPref)
     : traces;
 
-  const exactMatches = pool.filter(
-    (item) => traceKeyOf(item) === queryId || item.legacyRunIds?.includes(queryId)
-  );
-  if (exactMatches.length === 1) return exactMatches[0] ?? null;
-  if (exactMatches.length > 1) return null;
+  const exactPrimary = pool.filter((item) => traceKeyOf(item) === queryId);
+  if (exactPrimary.length === 1) return exactPrimary[0] ?? null;
+  if (exactPrimary.length > 1) return null;
+
+  const isUnfingerprintedSpanBookmark = /@s:[^~]+$/.test(queryId);
+  const exactLegacy = pool.filter((item) => {
+    if (!item.legacyRunIds?.includes(queryId)) return false;
+    if (isUnfingerprintedSpanBookmark && (item.hasSiblingRuns || item.runIndex !== undefined)) {
+      return false;
+    }
+    return true;
+  });
+  if (exactLegacy.length === 1) return exactLegacy[0] ?? null;
+  if (exactLegacy.length > 1) return null;
 
   const atEntryIdx = queryId.indexOf("@e:");
   if (atEntryIdx > 0) {

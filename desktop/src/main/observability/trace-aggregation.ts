@@ -18,9 +18,12 @@ import {
   maxUsage,
   parseTimestampMs,
   extractModelMeta,
+  extractEventProjectCwd,
   buildCompactDataPreview,
-  computeSpanDepthMap
+  computeSpanDepthMap,
+  normalizeCompareCwd
 } from "./shared.js";
+import { buildAnonTraceOwnershipMap, buildSessionOwnershipMap } from "./ownership.js";
 
 import { findTraceRunById } from "../../shared/observability-id.js";
 export { findTraceRunById };
@@ -146,17 +149,6 @@ function splitTraceIntoRuns(
   return runs;
 }
 
-function extractEventProjectCwd(ev: RawTelemetryEvent | undefined): string | undefined {
-  if (!ev || typeof ev !== "object") return undefined;
-  const data = ev.data && typeof ev.data === "object" ? ev.data : {};
-  for (const candidate of [ev.cwd, data.cwd, data.projectCwd, data.workspaceCwd]) {
-    if (typeof candidate === "string" && candidate.trim()) {
-      return candidate.trim();
-    }
-  }
-  return undefined;
-}
-
 function deriveStableRunAnchor(items: Array<{ seq: number; ev: RawTelemetryEvent }>): string {
   const first = items[0]?.ev;
   if (!first || typeof first !== "object") return "h:empty";
@@ -211,12 +203,56 @@ function deriveRunCollisionHash(
   return crypto.createHash("sha256").update(sig).digest("hex").slice(0, 6);
 }
 
+function deriveFullRunContentHash(
+  items: Array<{ seq: number; ev: RawTelemetryEvent }>,
+  disambigSalt = 0
+): string {
+  const parts: string[] = [];
+  for (const { ev } of items) {
+    const d = ev?.data && typeof ev.data === "object" ? ev.data : {};
+    const mission = d.mission && typeof d.mission === "object" ? d.mission : {};
+    const modelMeta = extractModelMeta(d);
+    parts.push(
+      [
+        typeof ev?.timestamp === "string" ? ev.timestamp.trim() : "",
+        String(ev?.event ?? ""),
+        String(ev?.kind ?? ""),
+        String(ev?.status ?? ""),
+        typeof ev?.sessionId === "string" ? ev.sessionId.trim() : "",
+        typeof ev?.spanId === "string" ? ev.spanId.trim() : "",
+        typeof ev?.parentSpanId === "string" ? ev.parentSpanId.trim() : "",
+        typeof d.messageEntryId === "string" ? d.messageEntryId.trim() : "",
+        typeof d.compactionEntryId === "string" ? d.compactionEntryId.trim() : "",
+        typeof d.text === "string" ? d.text.trim() : "",
+        typeof d.prompt === "string" ? d.prompt.trim() : "",
+        typeof d.objective === "string" ? d.objective.trim() : "",
+        typeof mission.objective === "string" ? mission.objective.trim() : "",
+        typeof mission.status === "string" ? mission.status.trim() : "",
+        typeof d.toolName === "string" ? d.toolName.trim() : "",
+        typeof d.toolCallId === "string" ? d.toolCallId.trim() : "",
+        typeof d.reason === "string" ? d.reason.trim() : "",
+        typeof d.error === "string" ? d.error.trim() : "",
+        typeof d.message === "string" ? d.message.trim() : "",
+        typeof d.turnIndex === "number" ? String(d.turnIndex) : "",
+        modelMeta.provider ?? "",
+        modelMeta.model ?? ""
+      ].join("\u0000")
+    );
+  }
+  if (disambigSalt > 0) parts.push(`salt:${disambigSalt}`);
+  return crypto.createHash("sha256").update(parts.join("\n")).digest("hex").slice(0, 6);
+}
+
 /**
  * 纯函数将 JSONL 遥测事件聚合为按「单次任务执行」切分的历史摘要、逐步时间线与工具执行路径。
  */
-export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): TraceRunSummary[] {
+export function aggregateTracesFromEvents(
+  events: RawTelemetryEvent[] = [],
+  opts?: { maxReturned?: number }
+): TraceRunSummary[] {
   const buckets = new Map<string, Array<{ seq: number; ev: RawTelemetryEvent }>>();
-  const sessionCwdBySessionId = new Map<string, string>();
+  const sessionOwnershipMap = buildSessionOwnershipMap(events);
+  const anonTraceOwnershipMap = buildAnonTraceOwnershipMap(events);
   let seq = 0;
 
   for (const raw of events) {
@@ -224,10 +260,6 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
     if (!raw || typeof raw !== "object") continue;
     const traceId = typeof raw.traceId === "string" ? raw.traceId.trim() : "";
     const sessionId = typeof raw.sessionId === "string" ? raw.sessionId.trim() : "";
-    const evCwd = extractEventProjectCwd(raw);
-    if (sessionId && evCwd && !sessionCwdBySessionId.has(sessionId)) {
-      sessionCwdBySessionId.set(sessionId, evCwd);
-    }
     const key = traceId || (sessionId ? `session:${sessionId}` : "");
     if (!key) continue;
     let list = buckets.get(key);
@@ -243,53 +275,107 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
 
   for (const [traceId, allItems] of buckets.entries()) {
     const runGroups = splitTraceIntoRuns(allItems);
-    const usedRunIds = new Set<string>();
-    const traceSummaries: TraceRunSummary[] = [];
-
-    for (let runIdx = 0; runIdx < runGroups.length; runIdx += 1) {
-      const items = runGroups[runIdx];
+    const groupMeta = runGroups.map((items) => {
       const baseAnchor = deriveStableRunAnchor(items);
       const baseRunId = `${traceId}@${baseAnchor}`;
-      const fp = deriveRunCollisionHash(items, 0);
-      // 非 h: 锚点统一绑定首事件 6 位内容指纹，杜绝碰撞前序轮次被日志轮转淘汰后后续轮次接管其主锚点
-      let runId = baseAnchor.startsWith("h:") ? baseRunId : `${baseRunId}~${fp}`;
-      if (usedRunIds.has(runId)) {
+      const firstFp = deriveRunCollisionHash(items, 0);
+      return {
+        items,
+        baseAnchor,
+        baseRunId,
+        firstFp,
+        firstKey: `${baseAnchor}\n${firstFp}`
+      };
+    });
+    const firstKeyCounts = new Map<string, number>();
+    const baseAnchorCounts = new Map<string, number>();
+    for (const gm of groupMeta) {
+      firstKeyCounts.set(gm.firstKey, (firstKeyCounts.get(gm.firstKey) ?? 0) + 1);
+      baseAnchorCounts.set(gm.baseAnchor, (baseAnchorCounts.get(gm.baseAnchor) ?? 0) + 1);
+    }
+
+    const usedRunIds = new Set<string>();
+    const traceSummaries: TraceRunSummary[] = [];
+    const baseAnchorByRunId = new Map<string, string>();
+
+    for (let runIdx = 0; runIdx < groupMeta.length; runIdx += 1) {
+      const gm = groupMeta[runIdx];
+      const { items, baseAnchor, baseRunId, firstFp, firstKey } = gm;
+      const isFirstFpCollision = (firstKeyCounts.get(firstKey) ?? 0) > 1;
+      const isBaseAnchorCollision = (baseAnchorCounts.get(baseAnchor) ?? 0) > 1;
+
+      let runId: string;
+      if (isFirstFpCollision) {
+        // 首事件指纹发生碰撞的轮次组改用整轮内容摘要 ~c:<6hex>，且绝不输出共享兼容别名
         let salt = 0;
-        let candidateId = `${baseRunId}~${deriveRunCollisionHash(items, salt)}`;
-        while (usedRunIds.has(candidateId)) {
+        runId = `${baseRunId}~c:${deriveFullRunContentHash(items, salt)}`;
+        while (usedRunIds.has(runId)) {
           salt += 1;
-          candidateId = `${baseRunId}~${deriveRunCollisionHash(items, salt)}`;
+          runId = `${baseRunId}~c:${deriveFullRunContentHash(items, salt)}`;
         }
-        runId = candidateId;
+      } else {
+        // 非 h: 锚点统一绑定首事件 6 位内容指纹，杜绝碰撞前序轮次被日志轮转淘汰后后续轮次接管其主锚点
+        runId = baseAnchor.startsWith("h:") ? baseRunId : `${baseRunId}~${firstFp}`;
+        if (usedRunIds.has(runId)) {
+          let salt = 0;
+          let candidateId = `${baseRunId}~${deriveRunCollisionHash(items, salt)}`;
+          while (usedRunIds.has(candidateId)) {
+            salt += 1;
+            candidateId = `${baseRunId}~${deriveRunCollisionHash(items, salt)}`;
+          }
+          runId = candidateId;
+        }
       }
       usedRunIds.add(runId);
+      baseAnchorByRunId.set(runId, baseAnchor);
 
       const rawEvents = items.map((entry) => entry.ev);
       const depthBySpan = computeSpanDepthMap(rawEvents);
-      let firstExecSpanId = "";
+      let firstAnySpanId = "";
+      let firstExecutionSpanId = "";
       for (const rawEv of rawEvents) {
         const d = rawEv?.data && typeof rawEv.data === "object" ? rawEv.data : {};
+        const evName = String(rawEv?.event ?? "");
         const sid =
           (typeof rawEv?.spanId === "string" && rawEv.spanId.trim()) ||
           (typeof d.spanId === "string" && d.spanId.trim()) ||
           "";
-        if (sid) {
-          firstExecSpanId = sid;
-          break;
+        if (!sid) continue;
+        if (!firstAnySpanId) firstAnySpanId = sid;
+        if (
+          !firstExecutionSpanId &&
+          (RUN_EXECUTION_EVENTS.has(evName) || evName === "agent_start" || evName === "agent_end")
+        ) {
+          firstExecutionSpanId = sid;
         }
+        if (firstAnySpanId && firstExecutionSpanId) break;
       }
       const legacySet = new Set<string>();
-      if (!baseAnchor.startsWith("h:") && baseRunId !== runId) {
-        legacySet.add(baseRunId);
-      }
-      if (baseAnchor.startsWith("h:") && firstExecSpanId) {
-        const lateSpanAlias = `${traceId}@s:${firstExecSpanId}`;
-        if (lateSpanAlias !== runId) legacySet.add(lateSpanAlias);
+      if (!isFirstFpCollision) {
+        if (!baseAnchor.startsWith("h:") && !isBaseAnchorCollision && baseRunId !== runId) {
+          legacySet.add(baseRunId);
+        }
+        const fullRunHashAlias = `${baseRunId}~c:${deriveFullRunContentHash(items, 0)}`;
+        if (fullRunHashAlias !== runId) {
+          legacySet.add(fullRunHashAlias);
+        }
+        if (baseAnchor.startsWith("h:")) {
+          if (firstAnySpanId) {
+            const anySpanAlias = `${traceId}@s:${firstAnySpanId}`;
+            if (anySpanAlias !== runId) legacySet.add(anySpanAlias);
+          }
+          if (firstExecutionSpanId) {
+            const execSpanAlias = `${traceId}@s:${firstExecutionSpanId}`;
+            if (execSpanAlias !== runId) legacySet.add(execSpanAlias);
+          }
+        }
       }
       const legacyRunIds = legacySet.size > 0 ? [...legacySet] : undefined;
 
       let sessionId: string | undefined;
       let runProjectCwd: string | undefined;
+      let hasConflictingSession = false;
+      const distinctRunCwdNorms = new Set<string>();
       let objective = "";
       let provider: string | undefined;
       let model: string | undefined;
@@ -369,12 +455,17 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
             endedAt = ts;
           }
         }
-        if (!sessionId && typeof ev.sessionId === "string" && ev.sessionId.trim()) {
-          sessionId = ev.sessionId.trim();
+        const evSid = typeof ev.sessionId === "string" ? ev.sessionId.trim() : "";
+        if (evSid) {
+          if (!sessionId) sessionId = evSid;
+          if (sessionOwnershipMap.get(evSid)?.status === "conflict") {
+            hasConflictingSession = true;
+          }
         }
-        if (!runProjectCwd) {
-          const evCwd = extractEventProjectCwd(ev);
-          if (evCwd) runProjectCwd = evCwd;
+        const evCwd = extractEventProjectCwd(ev);
+        if (evCwd) {
+          distinctRunCwdNorms.add(normalizeCompareCwd(evCwd));
+          if (!runProjectCwd) runProjectCwd = evCwd;
         }
         const modelMeta = extractModelMeta(data);
         if (modelMeta.provider) provider = modelMeta.provider;
@@ -702,8 +793,18 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
 
       if (!hasMeaningfulActivity) continue;
 
-      if (!runProjectCwd && sessionId) {
-        runProjectCwd = sessionCwdBySessionId.get(sessionId);
+      const sessState = sessionId ? sessionOwnershipMap.get(sessionId) : undefined;
+      const anonState = !sessionId ? anonTraceOwnershipMap.get(traceId) : undefined;
+      if (
+        hasConflictingSession ||
+        distinctRunCwdNorms.size > 1 ||
+        sessState?.status === "conflict" ||
+        anonState?.status === "conflict"
+      ) {
+        runProjectCwd = undefined;
+      } else if (!runProjectCwd) {
+        if (sessState?.status === "unique") runProjectCwd = sessState.cwd;
+        else if (anonState?.status === "unique") runProjectCwd = anonState.cwd;
       }
 
       traceSummaries.push({
@@ -738,6 +839,37 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
         steps: steps.slice(-MAX_STEPS_PER_TRACE)
       });
     }
+    // 清理同 traceId 内重复出现或与其他轮次主锚点冲突的模糊别名
+    const primaryRunIds = new Set(
+      traceSummaries.map((s) => s.runId).filter((id): id is string => Boolean(id))
+    );
+    const aliasCounts = new Map<string, number>();
+    const spanIdClaimCount = new Map<string, number>();
+    for (const s of traceSummaries) {
+      const ba = s.runId ? baseAnchorByRunId.get(s.runId) : undefined;
+      if (ba?.startsWith("s:")) {
+        const baseAlias = `${traceId}@${ba}`;
+        spanIdClaimCount.set(baseAlias, (spanIdClaimCount.get(baseAlias) ?? 0) + 1);
+      }
+      for (const alias of s.legacyRunIds ?? []) {
+        aliasCounts.set(alias, (aliasCounts.get(alias) ?? 0) + 1);
+        if (/@s:[^~]+$/.test(alias) && !ba?.startsWith("s:")) {
+          spanIdClaimCount.set(alias, (spanIdClaimCount.get(alias) ?? 0) + 1);
+        }
+      }
+    }
+    for (const s of traceSummaries) {
+      if (!s.legacyRunIds) continue;
+      const filtered = s.legacyRunIds.filter((alias) => {
+        if (primaryRunIds.has(alias)) return false;
+        if ((aliasCounts.get(alias) ?? 0) > 1) return false;
+        if (/@s:[^~]+$/.test(alias) && (spanIdClaimCount.get(alias) ?? 0) > 1) return false;
+        return true;
+      });
+      if (filtered.length > 0) s.legacyRunIds = filtered;
+      else delete s.legacyRunIds;
+    }
+
     if (traceSummaries.length > 1) {
       for (let i = 0; i < traceSummaries.length; i += 1) {
         traceSummaries[i]!.runIndex = i + 1;
@@ -748,7 +880,13 @@ export function aggregateTracesFromEvents(events: RawTelemetryEvent[] = []): Tra
   }
 
   summaries.sort((a, b) => parseTimestampMs(b.endedAt) - parseTimestampMs(a.endedAt));
-  return summaries.slice(0, MAX_TRACES_RETURNED);
+  const limit =
+    opts?.maxReturned === Number.POSITIVE_INFINITY
+      ? Number.POSITIVE_INFINITY
+      : typeof opts?.maxReturned === "number" && opts.maxReturned >= 0
+        ? Math.floor(opts.maxReturned)
+        : MAX_TRACES_RETURNED;
+  return Number.isFinite(limit) ? summaries.slice(0, limit) : summaries;
 }
 
 /**
