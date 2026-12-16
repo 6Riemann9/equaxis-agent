@@ -190,10 +190,19 @@ class BudgetExceededError extends Error {
   }
 }
 
+function canonicalComparePath(p: string): string {
+  const resolved = path.resolve(p);
+  let real = resolved;
+  try {
+    real = fs.realpathSync.native(resolved);
+  } catch {
+    // catch-ok: 目标目录尚不存在时回落 path.resolve 结果参与路径比对
+  }
+  return process.platform === "win32" ? real.toLowerCase() : real;
+}
+
 function sameResolvedPath(left: string, right: string): boolean {
-  const a = path.resolve(left);
-  const b = path.resolve(right);
-  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  return canonicalComparePath(left) === canonicalComparePath(right);
 }
 
 function deriveDefaultHistoryFile(schedulesFile?: string): string {
@@ -848,17 +857,20 @@ export class DesktopScheduleRunner {
   }
 
   private async tickLocked(now: Date): Promise<ScheduledTaskItem[]> {
-    const workspaceSet = new Set<string>();
+    const workspaceByCanonical = new Map<string, string>();
     for (const ws of this.getWorkspaces()) {
       if (ws && ws.trim()) {
-        workspaceSet.add(path.resolve(ws));
+        const key = canonicalComparePath(ws);
+        if (!workspaceByCanonical.has(key)) {
+          workspaceByCanonical.set(key, path.resolve(ws));
+        }
       }
     }
 
     const seenTaskIds = new Set<string>();
     const dueTasks: ScheduledTaskItem[] = [];
 
-    for (const cwd of workspaceSet) {
+    for (const cwd of workspaceByCanonical.values()) {
       let tasks: ScheduledTaskItem[] = [];
       try {
         tasks = await listScheduledTasks({ cwd }, this.services, this.schedulesFile);

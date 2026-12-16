@@ -14,6 +14,7 @@ export interface RegisteredProjectItem {
   id: string;
   name: string;
   path: string;
+  canonicalPath?: string;
   pinned: boolean;
   lastOpenedAt: number;
   addedAt: number;

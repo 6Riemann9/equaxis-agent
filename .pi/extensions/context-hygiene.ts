@@ -549,7 +549,6 @@ export default function contextHygieneExtension(pi: ExtensionAPI, options: Conte
       timedOut = true;
       controller.abort();
     }, reviewTimeoutMs);
-    timer.unref?.();
     try {
       const recordDiscarded = (reviews: unknown) => services.trace.record(ctx, "repair_review_requested", {
         phase: "equaxis-review-incomplete", reviews

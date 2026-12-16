@@ -40,6 +40,19 @@ test("agent schedules require approval, cadence and both limits, survive updates
   assert.equal((await manageSchedule(base,{action:"resume",id:task.id})).enabled,true);
   await manageSchedule(base,{action:"delete",id:task.id});
   assert.equal((await manageSchedule(base,{action:"list"})).length,0);
+
+  // 别名/符号链接路径指向同一工作区时应归属一致
+  const aliasRoot=path.join(temp(t),"alias-project");
+  let linkedAlias=false;
+  try{fs.symlinkSync(projectRoot,aliasRoot,process.platform==="win32"?"junction":"dir");linkedAlias=true;}catch{/* catch-ok: 无 symlink 权限时跳过别名分支 */}
+  if(linkedAlias){
+    const viaReal=await manageSchedule(base,create);
+    assert.equal(viaReal.cwd,fs.realpathSync.native(projectRoot));
+    const listedViaAlias=await manageSchedule({...base,projectRoot:aliasRoot},{action:"list"});
+    assert.equal(listedViaAlias.length,1);
+    assert.equal(listedViaAlias[0].id,viaReal.id);
+    await manageSchedule({...base,projectRoot:aliasRoot},{action:"delete",id:viaReal.id});
+  }
 });
 test("notification deduplication, quiet window, injection rejection and audit",async t=>{
   const opts={projectRoot:temp(t),home:temp(t),localOnly:true};

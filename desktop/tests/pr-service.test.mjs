@@ -11,7 +11,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(desktopRoot, "..");
 
-const tmpBuildDir = fs.mkdtempSync(path.join(os.tmpdir(), `equaxis-pr-service-test-${process.pid}-`));
+const cacheBaseDir = path.join(desktopRoot, "node_modules", ".cache");
+fs.mkdirSync(cacheBaseDir, { recursive: true });
+const tmpBuildDir = fs.mkdtempSync(
+  path.join(cacheBaseDir, `equaxis-pr-service-test-${process.pid}-`)
+);
 process.on("exit", () => {
   try {
     fs.rmSync(tmpBuildDir, { recursive: true, force: true });

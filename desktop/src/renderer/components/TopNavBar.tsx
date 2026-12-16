@@ -95,6 +95,7 @@ export const TopNavBar: React.FC = () => {
   const permissionNotice = useDesktopStore((s) => s.permissionNotice);
   const cwd = useDesktopStore((s) => s.cwd);
   const registeredProjects = useDesktopStore((s) => s.registeredProjects);
+  const worktrees = useDesktopStore((s) => s.worktrees);
   const gitBranch = useDesktopStore((s) => s.gitStatus?.branch ?? "");
   const harnessSnapshot = useDesktopStore((s) => s.harnessSnapshot);
 
@@ -229,12 +230,16 @@ export const TopNavBar: React.FC = () => {
   }, [registeredProjects]);
 
   const projectCwd = useMemo(
-    () => createSidebarWorkspaceFilter(registeredProjects)(cwd) ? cwd : "",
-    [cwd, registeredProjects]
+    () => createSidebarWorkspaceFilter(registeredProjects, worktrees)(cwd) ? cwd : "",
+    [cwd, registeredProjects, worktrees]
   );
   const currentProjectLabel = useMemo(() => {
     if (projectCwd) {
-      const matched = registeredProjects.find((p) => isSameProjectPath(p.path, projectCwd));
+      const matched = registeredProjects.find(
+        (p) =>
+          isSameProjectPath(p.path, projectCwd) ||
+          Boolean(p.canonicalPath && isSameProjectPath(p.canonicalPath, projectCwd))
+      );
       if (matched?.name?.trim()) return matched.name.trim();
       const base = extractProjectBasename(projectCwd);
       if (base) return base;

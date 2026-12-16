@@ -292,11 +292,24 @@ test("Wave 5B-1: Worktree 依赖目录共享链接、先预检后 autoCommit 防
 
   const wtDeps = await createWorktree(repo, "deps-worker", { branch: "swarm/w5/deps-worker" });
   assert.equal(fs.existsSync(path.join(wtDeps, "node_modules", "fake-pkg", "index.mjs")), true);
+  const excludeRel = (await git(wtDeps, ["rev-parse", "--git-path", "info/exclude"])).stdout.trim();
+  const excludeAbs = path.isAbsolute(excludeRel) ? excludeRel : path.resolve(wtDeps, excludeRel);
+  const excludeLines = fs.readFileSync(excludeAbs, "utf8").split(/\r?\n/).map((l) => l.trim());
+  assert.equal(excludeLines.includes("node_modules"), true, "exclude must contain un-slashed node_modules rule for POSIX symlinks");
+  assert.equal((await git(wtDeps, ["status", "--porcelain"])).stdout.trim(), "");
   const dirtyAfterCreate = await inspectWorktreeDirty(wtDeps);
   assert.equal(dirtyAfterCreate.dirty, false, "linked node_modules must be excluded from git status");
 
-  // 卸载 worktree 绝不能删除主仓真实 node_modules
+  // 即使历史 exclude 中已存在带斜杠的 node_modules/，仍必须补写无斜杠 node_modules 以忽略 POSIX symlink
   await removeWorktree(repo, "deps-worker", { branch: "swarm/w5/deps-worker" });
+  fs.writeFileSync(excludeAbs, "node_modules/\n", "utf8");
+  const wtDepsSlash = await createWorktree(repo, "deps-worker-slash", { branch: "swarm/w5/deps-worker-slash" });
+  const updatedLines = fs.readFileSync(excludeAbs, "utf8").split(/\r?\n/).map((l) => l.trim());
+  assert.equal(updatedLines.includes("node_modules"), true, "must append un-slashed node_modules even when node_modules/ already exists");
+  assert.equal((await git(wtDepsSlash, ["status", "--porcelain"])).stdout.trim(), "");
+  await removeWorktree(repo, "deps-worker-slash", { branch: "swarm/w5/deps-worker-slash" });
+
+  // 卸载 worktree 绝不能删除主仓真实 node_modules
   assert.equal(fs.existsSync(path.join(repo, "node_modules", "fake-pkg", "index.mjs")), true);
 
   // 冲突场景：mergeWorktreeBranch(autoCommit=true) 预检失败后绝不能在 Worker 分支留下垃圾提交

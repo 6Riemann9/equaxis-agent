@@ -180,6 +180,22 @@ async function createSessionFromSidebar(window: Page): Promise<string> {
   return createdTestId.replace(/^session-row-/, "");
 }
 
+async function clickSessionRowUntilActive(window: Page, sessionId: string): Promise<void> {
+  const row = window.getByTestId(`session-row-${sessionId}`);
+  await expect
+    .poll(
+      async () => {
+        const cls = (await row.getAttribute("class").catch(() => "")) ?? "";
+        if (/eq-active-anchor/.test(cls)) return true;
+        await row.click({ timeout: 2_000 }).catch(() => undefined);
+        const updatedCls = (await row.getAttribute("class").catch(() => "")) ?? "";
+        return /eq-active-anchor/.test(updatedCls);
+      },
+      { timeout: 10_000 }
+    )
+    .toBe(true);
+}
+
 test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
   test("① 断流恢复：进入流式中间态后中止停止，UI 恢复可交互并可继续发送消息", async () => {
     const ctx = await launchIsolatedDesktop();
@@ -291,19 +307,13 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       const sessionA = await createSessionFromSidebar(window);
       const sessionB = await createSessionFromSidebar(window);
 
-      await window.getByTestId(`session-row-${sessionA}`).click();
-      await expect(window.getByTestId(`session-row-${sessionA}`)).toHaveClass(/eq-active-anchor/, {
-        timeout: 10_000
-      });
+      await clickSessionRowUntilActive(window, sessionA);
 
       await window.getByTestId("composer-textarea").fill("[E2E:SLOW_REPLY:ALPHA:700]");
       await window.getByTestId("composer-send-btn").click();
       await expect(window.locator("main")).toContainText("ALPHA:开始", { timeout: 15_000 });
 
-      await window.getByTestId(`session-row-${sessionB}`).click();
-      await expect(window.getByTestId(`session-row-${sessionB}`)).toHaveClass(/eq-active-anchor/, {
-        timeout: 10_000
-      });
+      await clickSessionRowUntilActive(window, sessionB);
       await expect(window.getByTestId("composer-send-btn")).toBeVisible({ timeout: 10_000 });
 
       await window.getByTestId("composer-textarea").fill("[E2E:SLOW_REPLY:BETA:150]");
@@ -316,10 +326,7 @@ test.describe("Equaxis Desktop M5 稳定性与交互场景 E2E", () => {
       await pageDelay(750);
       await expect(window.locator("main")).not.toContainText("ALPHA");
 
-      await window.getByTestId(`session-row-${sessionA}`).click();
-      await expect(window.getByTestId(`session-row-${sessionA}`)).toHaveClass(/eq-active-anchor/, {
-        timeout: 10_000
-      });
+      await clickSessionRowUntilActive(window, sessionA);
       await expect(window.locator("main")).toContainText("ALPHA:开始", { timeout: 15_000 });
       await expect(window.locator("main")).toContainText("ALPHA:完成", { timeout: 15_000 });
       await expect(window.locator("main")).not.toContainText("BETA:完成");

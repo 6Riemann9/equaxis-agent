@@ -676,6 +676,12 @@ test("pi-rpc-backend 模拟子进程事件流、RPC 往返、扩展通知与审�
           child.stdout.write(`${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "endTurn" } })}\n`);
           child.stdout.write(`${JSON.stringify({ type: "agent_end" })}\n`);
           child.stdout.write(`${JSON.stringify({ type: "agent_settled" })}\n`);
+        } else if (cmd.type === "get_commands") {
+          child.stdout.write(
+            `${JSON.stringify({ type: "response", id: cmd.id, success: true, data: { commands: [{ name: "mode" }] } })}\n`
+          );
+        } else if (cmd.type === "clear_queue") {
+          child.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, success: true, data: {} })}\n`);
         } else if (cmd.type === "abort") {
           child.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, success: true })}\n`);
         }
@@ -755,13 +761,15 @@ test("pi-rpc-backend 模拟子进程事件流、RPC 往返、扩展通知与审�
   assert.equal(compactRes.summary, "ok");
   const st = await backend.getState();
   assert.equal(st.sessionId, "s1");
-  await backend.setMode("auto");
+  assert.equal(await backend.setMode("auto"), true);
   await backend.abort();
 
   activeChild.emit("exit", 0, null);
   assert.equal(backend.isAlive(), false);
   await backend.stop();
-  assert.ok(stdinCommands.length > 0);
+  assert.ok(stdinCommands.some((c) => c.type === "get_commands"));
+  assert.ok(stdinCommands.some((c) => c.type === "prompt" && c.message === "/mode auto"));
+  assert.ok(stdinCommands.some((c) => c.type === "clear_queue"));
 });
 
 test("session-approvals、managed-sessions 与 swarm-routes 全流程集成", async (t) => {

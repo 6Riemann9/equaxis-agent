@@ -524,7 +524,6 @@ export class SubagentRuntime {
         }
         if (hasTimeout) {
           timer = setTimeout(() => finish(resolve, { timedOut: true }), Math.max(1, Number(rawTimeout)));
-          timer.unref?.();
         }
       });
       const snap = this.status(id);
@@ -790,7 +789,6 @@ export class SubagentRuntime {
         reviewController.abort("review timed out");
         reject(new Error("review timed out"));
       }, reviewTimeoutMs);
-      timeoutHandle.unref?.();
     });
     // 预挂空错误处理器防止超时/竞态败方在 race 返回后异步 reject 引发 UnhandledPromiseRejection
     timeoutPromise.catch(() => {});

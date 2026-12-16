@@ -156,3 +156,77 @@ test("旧记录没有写入证明时保留同名目录，空文件也能安全�
   const id = await writeTool(cwd, "blank", "");
   assert.deepEqual((await restoreTurnCheckpoint({ cwd, id }, runtime)).deletedFiles, ["blank"]);
 });
+
+function createDirSymlinkOrJunction(target, linkPath) {
+  try {
+    fs.symlinkSync(target, linkPath, "dir");
+    return true;
+  } catch (err) {
+    if (process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES")) {
+      try {
+        fs.symlinkSync(target, linkPath, "junction");
+        return true;
+      } catch (jErr) {
+        if (jErr?.code === "EPERM" || jErr?.code === "EACCES") return false;
+        throw jErr;
+      }
+    }
+    if (err?.code === "EPERM" || err?.code === "EACCES") return false;
+    throw err;
+  }
+}
+
+test("isIsolatedCheckpoint 允许 base 祖先目录含符号链接/别名，但严格拒绝 symlink 检查点目录本身", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-chk-symlink-"));
+  const realHome = path.join(base, "real-home");
+  const linkHome = path.join(base, "link-home");
+  const cwd = path.join(base, "workspace");
+  fs.mkdirSync(realHome, { recursive: true });
+  fs.mkdirSync(cwd, { recursive: true });
+  const prevHome = process.env.EQUAXIS_HOME;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.EQUAXIS_HOME;
+    else process.env.EQUAXIS_HOME = prevHome;
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+
+  if (!createDirSymlinkOrJunction(realHome, linkHome)) {
+    t.skip("当前环境无权限创建符号链接或 junction");
+    return;
+  }
+  process.env.EQUAXIS_HOME = linkHome;
+
+  // 1) base 祖先目录含符号链接/junction 时，真实检查点目录应通过隔离校验并可授权删除新建文件
+  const okId = await writeTool(cwd, "under-link.txt", "agent");
+  const okPreview = await restoreTurnCheckpoint({ cwd, id: okId, dryRun: true }, runtime);
+  assert.deepEqual(okPreview.deletedFiles, ["under-link.txt"]);
+  const okRestore = await restoreTurnCheckpoint({ cwd, id: okId, dryRun: false }, runtime);
+  assert.deepEqual(okRestore.deletedFiles, ["under-link.txt"]);
+  assert.equal(fs.existsSync(path.join(cwd, "under-link.txt")), false);
+
+  // 2) 检查点目录 chkDir 本身为符号链接/junction（即使指向 base 内部且凭据合法）也必须 fail-closed 拒绝删除
+  const symId = await writeTool(cwd, "sym-chk-target.txt", "agent");
+  const globalDir = resolveProjectRuntimeDir(cwd, { defaultSubdir: "checkpoints" });
+  const origChkDir = path.join(globalDir, symId);
+  const relocatedInsideDir = path.join(globalDir, "relocated-chk");
+  fs.renameSync(origChkDir, relocatedInsideDir);
+  if (!createDirSymlinkOrJunction(relocatedInsideDir, origChkDir)) {
+    t.skip("当前环境无权限创建符号链接检查点目录");
+    return;
+  }
+  for (const dryRun of [true, false]) {
+    const res = await restoreTurnCheckpoint({ cwd, id: symId, dryRun }, runtime);
+    assert.deepEqual(res.deletedFiles, []);
+    assert.deepEqual(res.retainedFiles, ["sym-chk-target.txt"]);
+    assert.equal(fs.existsSync(path.join(cwd, "sym-chk-target.txt")), true);
+  }
+
+  // 3) 指向 base 外部的检查点目录符号链接同样被路径牢笼拦截
+  fs.rmSync(origChkDir, { recursive: true, force: true });
+  const externalDir = path.join(base, "external-chk");
+  fs.renameSync(relocatedInsideDir, externalDir);
+  if (createDirSymlinkOrJunction(externalDir, origChkDir)) {
+    await assert.rejects(restoreTurnCheckpoint({ cwd, id: symId, dryRun: true }, runtime), /Symlink escapes sandbox root/);
+    assert.equal(fs.existsSync(path.join(cwd, "sym-chk-target.txt")), true);
+  }
+});
