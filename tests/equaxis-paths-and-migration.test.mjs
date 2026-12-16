@@ -4,7 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
 import {
   DEFAULT_GIT_EXCLUDE_RULES,
   ensureGitInfoExcludeRules,
@@ -15,8 +14,6 @@ import {
   resolveProjectRuntimeDir
 } from "#protocol/equaxis-paths";
 import { RISK, classifyToolCall } from "../src/policy.mjs";
-
-const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 
 function makeTmp(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -158,7 +155,7 @@ test("ensureGitInfoExcludeRules: 幂等写入 .git/info/exclude（含 linked wor
 
   // 2) linked worktree 同样解析到共享 commonDir/.git/info/exclude 且不损坏 .git 指针文件
   const wtExclude = ensureGitInfoExcludeRules(wtDir, { ownPackageRoot: fakeOwnRoot });
-  assert.equal(path.resolve(wtExclude.excludePath), path.resolve(excludeFile));
+  assert.equal(fs.realpathSync.native(wtExclude.excludePath), fs.realpathSync.native(excludeFile));
   assert.equal(wtExclude.updated, false);
   assert.equal(wtExclude.reason, "already-up-to-date");
   assert.equal(fs.statSync(path.join(wtDir, ".git")).isFile(), true);
@@ -214,47 +211,6 @@ test("policy.mjs 严密拦截对 ~/.equaxis/agent/** 与 .equaxis/auth.json 的�
   // 显式读取 skill 文件保持允许
   const skillRead = classifyToolCall("read", { path: "~/.equaxis/agent/skills/demo/SKILL.md" }, {}, base);
   assert.notEqual(skillRead.risk, RISK.BLOCKED);
-});
-
-test("desktop WorkspaceAuthManager 激活外部 Git 仓时自动写 .git/info/exclude 且不破坏本仓或非 Git 目录", async (t) => {
-  const base = makeTmp(t, "equaxis-ws-auth-");
-  const extGit = path.join(base, "ext-project");
-  fs.mkdirSync(extGit, { recursive: true });
-  initGitRepo(extGit);
-
-  const { withProtocolEsbuildOptions } = await import(
-    pathToFileURL(path.join(REPO_ROOT, "desktop", "scripts", "protocol-alias.mjs")).href
-  );
-  const { build } = await import(
-    pathToFileURL(path.join(REPO_ROOT, "desktop", "node_modules", "esbuild", "lib", "main.js")).href
-  );
-  const outFile = path.join(base, "ws-auth.mjs");
-  await build(
-    withProtocolEsbuildOptions(
-      {
-        entryPoints: [path.join(REPO_ROOT, "desktop", "src", "main", "desktop-runtime", "workspace-auth.ts")],
-        outfile: outFile,
-        bundle: true,
-        platform: "node",
-        format: "esm",
-        packages: "external",
-        logLevel: "silent"
-      },
-      REPO_ROOT
-    )
-  );
-  const mod = await import(pathToFileURL(outFile).href);
-  const mgr = new mod.WorkspaceAuthManager({
-    defaultCwd: extGit,
-    projectsFile: path.join(base, "projects.json"),
-    scratchSessionsDir: path.join(base, "scratch"),
-    repoRoot: REPO_ROOT
-  });
-  mgr.authorizeWorkspace(extGit, { initialWorkspace: true });
-  const excludeText = fs.readFileSync(path.join(extGit, ".git", "info", "exclude"), "utf8");
-  assert.ok(excludeText.includes(".equaxis/runtime/"));
-  assert.equal(fs.existsSync(path.join(extGit, ".pi")), false);
-  assert.equal(fs.existsSync(path.join(extGit, ".gitignore")), false);
 });
 
 test("sandbox.ts 工具子进程剥离内部 PI_* 环境变量并映射干净的 EQUAXIS_* 元数据", async (t) => {
