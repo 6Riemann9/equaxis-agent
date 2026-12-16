@@ -1,5 +1,7 @@
 # Equaxis 全栈测试与验收执行手册
 
+> 维护期从 [全量测试目录](FULL_TEST_CATALOG.md) 开始，用 [执行表](TEST_RUN_TEMPLATE.csv) 逐项登记。本手册保留原有 `AT-*` 操作步骤。历史数量按候选提交实际收集的用例复核。模拟 Agent、协议替身及离线基准通过，只能签收各自覆盖的部分。模型、工具副作用和安装包须另附实测证据。
+
 > **适用基线**：`equaxis-agent` `v1.5.0`（含 M14 会话引擎、M15a CLI/TUI 2.0 与冷启动优化、M15b–M19 全量路线图特性 `33de08e`，以及当前工作树 Abort/Steer 恢复、Swarm 自动发现与只读隔离、UI/文件双轨审批队列、3 档 Profile 收敛默认 `full` 与原生 `web_search` 增强）  
 > **适用对象**：测试负责人、研发自测、发版签收人员  
 > **关联文档**：[ARCHITECTURE.md](../ARCHITECTURE.md) · [CLI_REFERENCE.md](../CLI_REFERENCE.md) · [DESKTOP_GUIDE.md](../DESKTOP_GUIDE.md) · [WINDOWS_REGRESSION_MATRIX.md](../WINDOWS_REGRESSION_MATRIX.md) · [RELEASE_ENGINEERING.md](../RELEASE_ENGINEERING.md) · [POLICY.md](../POLICY.md) · [SANDBOX.md](../SANDBOX.md) · [MEMORY.md](../MEMORY.md) · [SWARM_AND_TODOS.md](../SWARM_AND_TODOS.md) · [COMPANION.md](../COMPANION.md) · [HOOKS_AND_MCP.md](../HOOKS_AND_MCP.md) · [SELF_HOSTED_HUB.md](../SELF_HOSTED_HUB.md)
@@ -40,7 +42,7 @@
 | **代码覆盖率棘轮** | 300 源文件 LCOV 统计（基线总行 `80.7%`、分支 `70.29%`、函数 `79.92%`） | `npm run test:coverage` | 相对 [coverage-baseline.json](../../scripts/coverage-baseline.json) 下跌 `<= 1.0%` |
 | **桌面端单元测试** | 86 个 `.test.mjs` 文件（[desktop/tests/](../../desktop/tests)） | `npm --prefix desktop test` | 0 fail |
 | **桌面打包布局与冒烟** | `app.asar` / `asarUnpacked` / `native` / `runtime` 暂存校验与 HTTP/WS Bridge 进程零泄漏冒烟 | `node desktop/scripts/verify-packaged-layout.mjs --stage-check` & `npm run smoke:desktop` | 布局完整通过；退出后子孙 PID 零残留 |
-| **Playwright Electron E2E** | 7 个 `.spec.ts` 文件，27 条真实 Electron 窗口端到端用例（[desktop/tests/e2e/](../../desktop/tests/e2e)） | `npm --prefix desktop run test:e2e` | 全部通过，无超时锁死 |
+| **Playwright Electron E2E** | [真实 Electron 窗口与受控 Agent](../../desktop/tests/e2e/) | `npm --prefix desktop run test:e2e` | 按收集清单核对通过、跳过与重试，另验真实模型 |
 | **Companion 后端冒烟** | Companion 执行后端探测与冒烟 | `npm run companion:backends` | 退出码 `0` |
 
 ### 1.3 缺陷定级与验收准出标准（Exit Criteria）
@@ -183,7 +185,7 @@ npm run test:coverage
 | `mcp-tool-policy-matrix` | 19 | `19 / 0 / 0` | MCP 工具 4 层优先级与多格式工具名归一化裁决 |
 | `schedule-approval-safety` | 57 | `57 / 0 / 0` | 定时任务与审批规则高风险拦截准确性 |
 
-4. **代码覆盖率棘轮（`npm run test:coverage`）**：对照 [coverage-baseline.json](../../scripts/coverage-baseline.json)（300 文件，总体行覆盖 `80.7%`、分支 `70.29%`、函数 `79.92%`），任何模块或总行覆盖率下跌超过 `1.0` 个百分点即判定失败。
+4. **代码覆盖率棘轮**。`npm run test:coverage` 对照 [coverage-baseline.json](../../scripts/coverage-baseline.json)，默认总体行覆盖率下跌超过 `1.0` 个百分点才触发[阻断](../../scripts/check-coverage.mjs)。另查各模块变化及未纳入统计的端。
 
 ### Phase C：Rust 原生核心编译与 Windows 内核沙箱实测
 
@@ -229,16 +231,16 @@ npm run smoke:desktop
 
 开发版可在启动前显式设置 `EQUAXIS_DEV_UI_INSPECT=1`。仅在隔离的 QA 环境使用。主进程在 Electron 的 `userData` 目录创建 `dev-ui-inspect-<pid>.json`，记录本地 `origin` 与一次性 `token`。本机客户端通过 `X-Equaxis-Dev-Inspect-Token` 请求头访问 `GET /__dev-ui/snapshot` 或 `GET /__dev-ui/screenshot`。每次认证后重新读取文件，勿在日志或报告中记录令牌。退出时清理文件。打包版禁用此入口，渲染进程没有对应的 IPC。未标记的普通聊天内容可能出现在截图中，分享前仍需人工核查。
 
-### Phase E：Playwright 真实 Electron E2E 回归（7 套件 / 27 用例）
+### Phase E：Playwright 真实 Electron 窗口回归
 
 ```powershell
 $env:EQUAXIS_HUB_PORT = "0"
 npm --prefix desktop run test:e2e
 ```
 
-全部 7 个 E2E spec 文件及对应验证场景清单如下（核对运行报告中 27 条均通过）：
+用 `npm --prefix desktop run test:e2e -- --list` 核对候选提交的收集清单。下表仅列出部分场景。使用模拟 Agent 的场景要按 [全量测试目录](FULL_TEST_CATALOG.md) 另验模型行为。
 
-| Spec 文件 | 用例数 | 覆盖的端到端真实 Electron 路径 |
+| Spec 文件 | 下列场景数 | 覆盖的端到端真实 Electron 路径 |
 |---|---|---|
 | [electron-6-paths.spec.ts](../../desktop/tests/e2e/electron-6-paths.spec.ts) | 6 | ① 新建会话并发送流式回复；② 结构化高风险审批拒绝与批准闭环；③ Worktree 退出向导弹出与清理；④ Teleport 接力生成与释放；⑤ Hooks 保存落盘 `hooks.json` 并触发写 `hooks-log.jsonl`；⑥ 语音按钮无 STT 友好降级提示 |
 | [electron-resilience-m5.spec.ts](../../desktop/tests/e2e/electron-resilience-m5.spec.ts) | 7 | ① 断流中止恢复继续发消息；② 后端 exit code 17 崩溃错误可见与自动拉起恢复；③ abort 失败仍解锁 UI；④ 快切会话 A/B 流式隔离不串台；⑤ 中途切权限模式即时生效；⑥ IME 组合输入回车防误发；⑦ `app.quit()` 后子进程零残留 |
@@ -302,7 +304,7 @@ node scripts/generate-sbom.mjs --out-dir "$env:TEMP\equaxis-sbom-qa" --verify
 | 用例 ID | 级别 | 测试项 | 前置条件 | 操作步骤 | 预期结果（验收通过标准） | 关联自动化测试 |
 |---|---|---|---|---|---|---|
 | `AT-DESK-01` | P0 | Chat / Cowork / Code 三视图与 5 套布局预设 | 启动 Equaxis Desktop，打开 `$testRepo` | 1. 切换顶部 Chat / Cowork / Code 三模态<br>2. 打开布局预设分别切换 `focus-chat`（聚焦对话）、`code-review`（双栏代码审查）、`fullstack-workbench`（三栏全栈工作台）、`preview-debug`（预览+终端调试）、`editor-assistant`（代码编辑+对话）<br>3. 开启 Split 双栏并列查看两个会话 | 1. 三视图界面面板按职责精准切换，无闪烁白屏<br>2. 5 套预设布局生效且支持按项目默认绑定记忆<br>3. Split 双栏两侧对话互不串流 | [desktop/tests/e2e/electron-workbench-m6.spec.ts](../../desktop/tests/e2e/electron-workbench-m6.spec.ts) |
-| `AT-DESK-02` | P0 | 流式对话、Shiki 高亮、路径胶囊、灯箱与 IME 防误发 | 进入 Chat 视图并关联可用模型/Mock | 1. 启用中文输入法，在 Composer 输入拼音处于 `composition` 选词态时按下 `Enter`，再确认上屏后按 `Enter` 发送<br>2. 观察流式回复、多语言代码块高亮、消息内文件路径胶囊点击与图片点击<br>3. 粘贴图片/文件作为附件发送 | 1. IME 选词期间按 `Enter` **绝对不会误发**；`compositionend` 后按 `Enter` 才正常发送<br>2. 代码块由纯 JS Shiki 正确高亮且有复制按钮<br>3. 点击路径胶囊默认联动打开预览/文件视图；点击图片打开全屏缩放灯箱 | [desktop/tests/e2e/electron-resilience-m5.spec.ts](../../desktop/tests/e2e/electron-resilience-m5.spec.ts)<br>[desktop/tests/shiki-highlight.test.mjs](../../desktop/tests/shiki-highlight.test.mjs)<br>[desktop/tests/chat-file-links.test.mjs](../../desktop/tests/chat-file-links.test.mjs) |
+| `AT-DESK-02` | P0 | 流式对话、Shiki 高亮、路径胶囊、灯箱与 IME 防误发 | 进入 Chat 视图并关联真实可用模型，模拟回复只验渲染 | 1. 启用中文输入法，在 Composer 输入拼音处于 `composition` 选词态时按下 `Enter`，再确认上屏后按 `Enter` 发送<br>2. 观察流式回复、多语言代码块高亮、消息内文件路径胶囊点击与图片点击<br>3. 粘贴图片/文件作为附件发送 | 1. IME 选词期间按 `Enter` **绝对不会误发**；`compositionend` 后按 `Enter` 才正常发送<br>2. 代码块由纯 JS Shiki 正确高亮且有复制按钮<br>3. 点击路径胶囊默认联动打开预览/文件视图；点击图片打开全屏缩放灯箱 | [desktop/tests/e2e/electron-resilience-m5.spec.ts](../../desktop/tests/e2e/electron-resilience-m5.spec.ts)<br>[desktop/tests/shiki-highlight.test.mjs](../../desktop/tests/shiki-highlight.test.mjs)<br>[desktop/tests/chat-file-links.test.mjs](../../desktop/tests/chat-file-links.test.mjs) |
 | `AT-DESK-03` | P0 | 侧栏多项目、中文/空格路径与移出列表 | 准备含中文与空格的测试目录（如 `C:\Users\中文 用户\My Workspace`） | 1. 在桌面端添加该中文/空格项目路径并新建会话<br>2. 在 Code 视图浏览文件树、编辑一个文件并保存，检查 Git 状态<br>3. 右键将某非活跃测试项目从列表移除 | 1. 路径扫描、文件读写、Git diff/status 全程无 `U+FFFD` 乱码或转义异常<br>2. 移出项目后侧栏即时更新，**不删除磁盘物理源码目录** | [desktop/tests/multi-project-sessions.test.mjs](../../desktop/tests/multi-project-sessions.test.mjs)<br>[desktop/tests/sidebar-multi-project-ui.test.mjs](../../desktop/tests/sidebar-multi-project-ui.test.mjs) |
 | `AT-DESK-04` | P1 | 命令面板、快捷键速查与无障碍焦点陷阱 | 打开桌面工作台主窗口 | 1. 按 `Mod+K` 打开 `CommandPalette`，搜索工作区文件、斜杠命令（`>`）和历史会话<br>2. 按 `Mod+/` 打开 `ShortcutCheatsheetModal`，检索快捷键并点击跳转到设置快捷键页修改 `toggleSideChat`<br>3. 在弹窗内连续按 `Tab` / `Shift+Tab` 后按 `Esc` | 1. 命令面板命中准确且支持直接跳转/切换<br>2. `Tab`/`Shift+Tab` 严格锁定在弹窗内部闭环循环（不逃逸到底层页面）<br>3. `Esc` 关闭后焦点准确归还给触发前的元素 | [desktop/tests/e2e/electron-a11y-focus-trap.spec.ts](../../desktop/tests/e2e/electron-a11y-focus-trap.spec.ts)<br>[desktop/tests/use-focus-trap.test.mjs](../../desktop/tests/use-focus-trap.test.mjs) |
 | `AT-DESK-05` | P1 | 3 套品牌主题与中/英 i18n 即时切换 | 打开 设置中心 -> 外观 | 1. 切换明暗模式（跟随系统/浅色/深色）与 3 套品牌主题：`obsidian`（暮墨温玉）、`celadon`（汝窑瓷青）、`atelier`（宣纸墨石）<br>2. 切换语言 `简体中文` <-> `English` | 主题 CSS 变量与字体排版即时生效无刷新白屏；界面文案与托盘/菜单同步中英切换，无未翻译的裸 Key | [desktop/tests/e2e/electron-workbench-m6.spec.ts](../../desktop/tests/e2e/electron-workbench-m6.spec.ts)<br>[desktop/tests/i18n-parity.test.mjs](../../desktop/tests/i18n-parity.test.mjs) |
@@ -351,7 +353,7 @@ node scripts/generate-sbom.mjs --out-dir "$env:TEMP\equaxis-sbom-qa" --verify
 | 用例 ID | 级别 | 测试项 | 前置条件 | 操作步骤 | 预期结果（验收通过标准） | 关联自动化测试 |
 |---|---|---|---|---|---|---|
 | `AT-GOV-01` | P0 | 工作区信任门禁（`WorkspaceTrustModal`） | 准备一个从未在 Equaxis 打开过的新目录且含 `.equaxis/` 或 `.pi/` 扩展/配置 | 在桌面端或 CLI 首次打开该未信任目录 | 弹出工作区信任确认弹窗；在用户明确授权信任前，**禁止自动加载目录内的不可信脚本、Hooks 与高危扩展** | [desktop/tests/security-hardening.test.mjs](../../desktop/tests/security-hardening.test.mjs)<br>[tests/workspace-trust.test.mjs](../../tests/workspace-trust.test.mjs) |
-| `AT-GOV-02` | P0 | 6 档权限模式切换与双端语义一致 | 会话已打开 `$testRepo` | 依次切换 `default` -> `acceptEdits` -> `plan` -> `auto` -> `dontAsk` -> `bypass`，并在每种模式下让模型尝试读文件、改源码、执行 `rm`/`curl` 等命令 | 1. `default`：写文件与高危命令均弹窗审批<br>2. `acceptEdits`：自动放行工作区内文件编辑，高危 Shell 仍需审批<br>3. `plan`：禁止一切写文件与写命令工具调用<br>4. `auto` / `dontAsk` / `bypass`：按规则自动裁决或拒绝未授权高危项；运行中途切换模式对下一工具调用立即生效 | [desktop/tests/permission-modes.test.mjs](../../desktop/tests/permission-modes.test.mjs)<br>[tests/permission-matrix-windows.test.mjs](../../tests/permission-matrix-windows.test.mjs) |
+| `AT-GOV-02` | P0 | 7 档权限模式切换与双端语义一致 | 会话已打开 `$testRepo` | 在一次性环境按 [AUTH-02](FULL_TEST_CATALOG.md) 遍历 `default`、`acceptEdits`、`plan`、`auto`、`dontAsk`、`bypass`、`zen`，切模式后核对下一条真实工具请求 | 对照权限决策、审批事件和磁盘副作用。`plan` 不写入，`auto` 不自动放行高危操作，`dontAsk` 不挂起，`bypass` 仅限隔离环境，`zen` 需显式确认且不跨重启延续 | [desktop/tests/permission-modes.test.mjs](../../desktop/tests/permission-modes.test.mjs)<br>[tests/permission-matrix-windows.test.mjs](../../tests/permission-matrix-windows.test.mjs) |
 | `AT-GOV-03` | P0 | Shell AST 分类器防绕过拦截 | `default` 或 `plan` 模式 | 诱导模型尝试以下绕过写法：`ls && echo hi > evil.txt`、`echo a >| b`、`$(whoami)`、`powershell -EncodedCommand ...`、`iex (...)`、无空格重定向 | AST 分析器识别所有重定向、命令替换与编码绕过，fail-closed 归为高危写入或拦截（在 `plan` 模式下直接阻断） | [tests/shell-ast-policy.test.mjs](../../tests/shell-ast-policy.test.mjs)<br>[tests/policy-shell-write.test.mjs](../../tests/policy-shell-write.test.mjs) |
 | `AT-GOV-04` | P0 | 结构化 HITL 审批闭环与文件/UI 双轨队列 | `default` 模式，触发高风险 Shell 工具 | 1. 第一次触发高危工具时点击「拒绝」<br>2. 第二次触发时点击「允许（单次）」或「本会话允许」<br>3. 在 CLI/Hub 工作者持有 `ctx.hasUI` 且通过桌面侧边栏写入运行态文件审批决策时观察唤醒 | 1. 拒绝后工具不执行且模型收到明确拒绝反馈<br>2. 允许后仅单次执行（若未选会话级则下次重问）<br>3. `ctx.hasUI` 与文件审批队列并发竞速，桌面侧边栏写入决策后立即唤醒阻塞中的 Worker（工作树专项修复项） | [desktop/tests/e2e/electron-6-paths.spec.ts](../../desktop/tests/e2e/electron-6-paths.spec.ts)<br>[tests/swarm-auto-and-discovery.test.mjs](../../tests/swarm-auto-and-discovery.test.mjs) |
 | `AT-GOV-05` | P1 | 回合预算熔断与死循环检测（Budget / Loop Guard） | 调低测试会话的 `maxToolCallsPerTurn`（如设为 3）或构建重复失败调用场景 | 让模型连续循环调用同一失败工具或触发超限工具次数 | 到达上限或连续相同工具失败循环时触发熔断护栏，终止无限消耗并给出可读阻断提示 | [tests/e2e-workflow.test.mjs](../../tests/e2e-workflow.test.mjs) |
@@ -436,9 +438,9 @@ node scripts/generate-sbom.mjs --out-dir "$env:TEMP\equaxis-sbom-qa" --verify
 
 | 用例 ID | 级别 | 测试项 | 前置条件 | 操作步骤 | 预期结果（验收通过标准） | 关联自动化测试 |
 |---|---|---|---|---|---|---|
-| `AT-MOD-01` | P0 | 5 组模型槽位多端同步与连通性探测 | 在桌面设置中心或 CLI `equaxis model` 操作 | 1. 分别配置 `main`、`dream`、`advisor`、`planner`、`worker` 模型槽位，点击「测试连通性」<br>2. 在桌面端修改默认模型后，在 CLI 运行 `node scripts/equaxis.mjs model list --json` 核对 | 5 组槽位全链路持久化一致；连通性探测展示准确耗时与报错；CLI 与桌面端读取结果完全对齐 | [desktop/tests/model-sync.test.mjs](../../desktop/tests/model-sync.test.mjs)<br>[tests/model-slots.test.mjs](../../tests/model-slots.test.mjs) |
+| `AT-MOD-01` | P0 | 7 个模型槽位解析与连通性探测 | 在桌面设置中心或 CLI `equaxis model` 操作 | 1. 分别配置 `main`、`dream`、`advisor`、`planner`、`worker`、`critic`、`challenge`，在提供探测入口处验证连通性<br>2. 在桌面端修改默认模型后，在 CLI 运行 `node scripts/equaxis.mjs model list --json` 核对 | 核对七个槽位的实际解析与回退。探测记录耗时与报错，真实角色请求按 [LIVE-10](FULL_TEST_CATALOG.md) 独立复核 | [desktop/tests/model-sync.test.mjs](../../desktop/tests/model-sync.test.mjs)<br>[tests/model-slots.test.mjs](../../tests/model-slots.test.mjs) |
 | `AT-MOD-02` | P0 | Electron `safeStorage` 加密凭据保险库 | 在桌面设置录入一条新 Provider API Key | 1. 保存 Key 后重启应用并验证对话依然可用<br>2. 检查 `~/.equaxis/agent/auth.json` 与桌面配置文件磁盘明文内容 | 磁盘文件内仅保存 `${EQUAXIS_VAULT_KEY_*}` 占位符，**严禁出现明文 API Key**；运行期由主进程 `safeStorage` 解密注入 | [desktop/tests/security-hardening.test.mjs](../../desktop/tests/security-hardening.test.mjs) |
-| `AT-MOD-03` | P1 | M17 多模型并发对比与 Eval Bench 面板 | 配置至少 2 个模型（或 Mock 端点），打开 `ModelEvalWorkbench` | 1. 输入测试 Prompt 并勾选 2+ 个模型发起 `modelsCompare`（其中可故意设 1 个故障模型测容错）<br>2. 切换到 Eval Bench 标签查看 `evalBenchSnapshot` | 1. 真并发执行，故障模型独立报错不拖垮其他模型；结果展示 TTFT、`totalMs`、`outputTokens`、`estimatedUsd`、两两 Jaccard 重叠度与 `firstDiffSnippet`<br>2. Eval Bench 面板与 CLI 8 套件基线数据一致 | [desktop/tests/swarm-task-tree-and-eval.test.mjs](../../desktop/tests/swarm-task-tree-and-eval.test.mjs) |
+| `AT-MOD-03` | P1 | M17 多模型并发对比与 Eval Bench 面板 | 配置至少 2 个真实模型，受控故障另测，打开 `ModelEvalWorkbench` | 1. 输入测试 Prompt 并勾选 2+ 个模型发起 `modelsCompare`（其中可故意设 1 个故障模型测容错）<br>2. 切换到 Eval Bench 标签查看 `evalBenchSnapshot` | 1. 真并发执行，故障模型独立报错不拖垮其他模型；结果展示 TTFT、`totalMs`、`outputTokens`、`estimatedUsd`、两两 Jaccard 重叠度与 `firstDiffSnippet`<br>2. Eval Bench 面板与 CLI 8 套件基线数据一致 | [desktop/tests/swarm-task-tree-and-eval.test.mjs](../../desktop/tests/swarm-task-tree-and-eval.test.mjs) |
 | `AT-MOD-04` | P0 | M18-5 离线与低带宽模式（`system.networkProfile`） | 同时配置了云端模型与本地 Ollama/LMStudio/vLLM 模型 | 1. 在桌面顶部/设置切换 `networkProfile`：`online` -> `low-bandwidth` -> `offline`<br>2. 观察 `NetworkProfileBadge` 徽章、Composer 可选模型列表、自动更新与远程 MCP 探针 | 1. `offline` 下自动更新与远程探测零超时直接短路返回跳过状态，避免干等超时<br>2. Composer 自动过滤云端模型仅保留本地模型；`low-bandwidth` 正确放大后台轮询间隔 | [desktop/tests/m18-ssh-workspace-and-offline.test.mjs](../../desktop/tests/m18-ssh-workspace-and-offline.test.mjs) |
 | `AT-MOD-05` | P2 | M19-6 自适应路由器推荐与分布对照 | 准备多条历史任务遥测记录 | 运行自适应路由推荐（按 `modelSlot`、`language`、`taskKind`）并对比 `suggest` 与 `auto` 模式结果及策略热点审计 | 输出明确推荐模型/槽位、分布对比摘要及高频拦截热点，无越权修改配置 | [tests/m19-routing-otlp-and-policy-pack.test.mjs](../../tests/m19-routing-otlp-and-policy-pack.test.mjs) |
 | `AT-MOD-06` | P1 | M19-7 扩展 OTLP 上报与脱敏零源码泄漏 | 在本地启动一个 HTTP Mock Collector 监听测试端口 | 配置 OTLP 导出端点并触发一轮带文件编辑与凭据样本的对话，检查 Collector 收到的 JSON 载荷 | Collector 收到嵌套 Traces、Metrics 与 Audit Logs 结构；所有源码正文键（`source`/`content` 等多行代码）与凭据 100% 剥离脱敏 | [tests/m19-routing-otlp-and-policy-pack.test.mjs](../../tests/m19-routing-otlp-and-policy-pack.test.mjs)<br>[tests/observability-kernel.test.mjs](../../tests/observability-kernel.test.mjs) |
@@ -518,7 +520,7 @@ node scripts/generate-sbom.mjs --out-dir "$env:TEMP\equaxis-sbom-qa" --verify
 [阶段 2: 全量自动化回归] (约 10~20 分钟)
   └─> npm test + npm run test:protocols + npm run eval:bench -- --baseline --json
   └─> cargo test + npm --prefix desktop test + npm run desktop:build + npm run smoke:desktop
-  └─> npm --prefix desktop run test:e2e (Playwright 7 套件 / 27 用例)
+  └─> npm --prefix desktop run test:e2e (真实窗口，另验真模型)
         │
 [阶段 3: 核心主路径 & Delta 真机手工验收]
   └─> 执行第 4 章全部 P0 用例（重点：AT-REL-*, AT-SWM-*, AT-GOV-*, AT-SBX-*, AT-SESS-*, AT-DESK-*）
@@ -554,7 +556,8 @@ node scripts/generate-sbom.mjs --out-dir "$env:TEMP\equaxis-sbom-qa" --verify
 | Rust Native 单测 & 沙箱实测 | `cargo test` & `Windows live native` | `[ ] Pass  [ ] Fail` | |
 | Desktop 单测（86 文件）& 构建 | `npm --prefix desktop test` & `npm run desktop:build` | `[ ] Pass  [ ] Fail`（数量：`___ / ___`） | |
 | 打包态校验 & 无泄漏冒烟 | `verify-packaged-layout.mjs --stage-check` & `npm run smoke:desktop` | `[ ] Pass  [ ] Fail` | |
-| Playwright Electron E2E（27 用例） | `npm --prefix desktop run test:e2e` | `[ ] Pass  [ ] Fail`（数量：`___ / 27`） | |
+| Playwright Electron 窗口 | `npm --prefix desktop run test:e2e` | 通过 / 收集 / 跳过 / 重试 | |
+| 真实模型与实际工具 | [全量测试目录](FULL_TEST_CATALOG.md) 的 LIVE、RUN 和 UX 用例 | 按入口、模型和上游记录分列 | |
 | Delta 增量专项单测（3 个新文件） | `abort-and-steer-recovery` + `swarm-auto-and-discovery` + `swarm-cwd-and-readonly` | `[ ] Pass  [ ] Fail` | |
 | 代码覆盖率棘轮 & SBOM/审计 | `npm run test:coverage` & `audit` & `generate-sbom` | `[ ] Pass  [ ] Fail` | |
 

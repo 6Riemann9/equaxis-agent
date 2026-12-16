@@ -1,6 +1,6 @@
 # Equaxis 文档索引
 
-本目录按用途将 `equaxis-agent` 的 43 份文档分为 **根目录稳定入口** 与 **6 个专题子目录**。涉及用户手册与代码/测试硬引用的 21 份文档保留在 `docs/` 根目录，其余工程规范、决策记录、PA 远控、验收评测、路线图与历史归档按目录分放。
+本目录按用途将 `equaxis-agent` 文档分为 **根目录稳定入口** 与 **6 个专题子目录**。用户手册与代码或测试直接引用的文档保留在 `docs/` 根目录，其余工程规范、决策记录、PA 远控、验收评测、路线图与历史归档按目录分放。
 
 > 仓库根入口：[README.md](../README.md) · [README.zh-CN.md](../README.zh-CN.md) · [AGENTS.md](../AGENTS.md) · [GLOSSARY.md](../GLOSSARY.md) · [CONTRIBUTING.md](../CONTRIBUTING.md) · [CHANGELOG.md](../CHANGELOG.md)
 
@@ -73,6 +73,8 @@
 
 | 文档 | 内容 |
 |---|---|
+| [verification/FULL_TEST_CATALOG.md](verification/FULL_TEST_CATALOG.md) | 维护期全量测试入口，含真实模型、工具副作用、前端体验、跨端故障与发行验收 |
+| [verification/TEST_RUN_TEMPLATE.csv](verification/TEST_RUN_TEMPLATE.csv) | 按用例复制填写的执行表，记录环境、重试、实际结果和证据 |
 | [verification/ACCEPTANCE_TEST_PLAN.md](verification/ACCEPTANCE_TEST_PLAN.md) | 全栈测试门禁、自动化套件与发版验收执行手册 |
 | [verification/REPAIR_REVIEW.md](verification/REPAIR_REVIEW.md) | 修复任务双模型独立审查、角色分工、动态规则与双盲检查 |
 | [verification/TASK_ACCEPTANCE.md](verification/TASK_ACCEPTANCE.md) | 长任务结构化验收清单、依赖暂停与文件变更失效重测 |
