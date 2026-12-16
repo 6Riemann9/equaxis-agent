@@ -112,18 +112,18 @@ export function clampSplitRatioForSize(
   return clampRatio(rawRatio, minR, maxR);
 }
 
-/** 计算分割线 aria-valuemin / aria-valuemax 百分比边界，当最小最大区间收敛于同一位置时返回等比锁定值 */
+/** 统一基于 Math.round 与 [0, 100] 钳制计算分割线 aria-valuemin / aria-valuemax 百分比边界，确保与 aria-valuenow 单调一致 */
 export function computeSplitAriaBounds(
   minRatio: number,
   maxRatio: number
 ): { min: number; max: number } {
-  const minPct = Math.ceil(minRatio * 100);
-  const maxPct = Math.floor(maxRatio * 100);
-  if (minPct <= maxPct) {
-    return { min: minPct, max: maxPct };
-  }
-  const lockedPct = Math.round(((minRatio + maxRatio) / 2) * 100);
-  return { min: lockedPct, max: lockedPct };
+  const safeMin = typeof minRatio === "number" && Number.isFinite(minRatio) ? minRatio : 0.12;
+  const safeMax = typeof maxRatio === "number" && Number.isFinite(maxRatio) ? maxRatio : 0.88;
+  const low = Math.min(safeMin, safeMax);
+  const high = Math.max(safeMin, safeMax);
+  const minPct = Math.max(0, Math.min(100, Math.round(low * 100)));
+  const maxPct = Math.max(minPct, Math.min(100, Math.round(high * 100)));
+  return { min: minPct, max: maxPct };
 }
 
 function countLeaves(node: SplitLayoutNode): number {

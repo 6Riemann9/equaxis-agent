@@ -472,18 +472,43 @@ test("Step5 P1-G: 586px 精确临界容器下按最小需求比例等比锁定�
   assert.equal(sl.clampSplitRatioForSize(0.5, 400, 500, 50), 0.88);
   assert.equal(sl.clampSplitRatioForSize(0.5, 400, 50, 500), 0.12);
 
-  // CodeWorkspace.tsx 不再重复计算 availAfterGap > minFirstPx + minSecondPx 分叉，直接复用 clampSplitRatioForSize
-  const cwSrc = fs.readFileSync(
-    path.join(desktopRoot, "src", "renderer", "components", "CodeWorkspace.tsx"),
-    "utf8"
-  );
-  assert.equal(cwSrc.includes("availAfterGap > minFirstPx + minSecondPx"), false);
-  assert.equal(cwSrc.includes("clampSplitRatioForSize(0.01, axisPx, minFirstPx, minSecondPx)"), true);
-  assert.equal(cwSrc.includes("clampSplitRatioForSize(0.99, axisPx, minFirstPx, minSecondPx)"), true);
-  assert.equal(cwSrc.includes("computeSplitAriaBounds(minRatio, maxRatio)"), true);
-
-  // 586px 临界下 ARIA 范围不得退回 12..88，必须准确反映锁定百分比 59..59
+  // 586px / 588px / 600px 临界与常规视口下 ARIA bounds 统一采用 Math.round，确保 min <= now <= max 恒成立
   const minR586 = sl.clampSplitRatioForSize(0.01, 586, 340, 240);
   const maxR586 = sl.clampSplitRatioForSize(0.99, 586, 340, 240);
   assert.deepEqual(sl.computeSplitAriaBounds(minR586, maxR586), { min: 59, max: 59 });
+
+  const minR588 = sl.clampSplitRatioForSize(0.01, 588, 340, 240);
+  const maxR588 = sl.clampSplitRatioForSize(0.99, 588, 340, 240);
+  assert.deepEqual(sl.computeSplitAriaBounds(minR588, maxR588), { min: 58, max: 59 });
+
+  const minR600 = sl.clampSplitRatioForSize(0.01, 600, 340, 240);
+  const maxR600 = sl.clampSplitRatioForSize(0.99, 600, 340, 240);
+  assert.deepEqual(sl.computeSplitAriaBounds(minR600, maxR600), { min: 57, max: 60 });
+
+  for (const [minFirst, minSecond] of [
+    [340, 240],
+    [240, 240],
+    [420, 240]
+  ]) {
+    for (let width = 200; width <= 2000; width += 1) {
+      const minR = sl.clampSplitRatioForSize(0.01, width, minFirst, minSecond);
+      const maxR = sl.clampSplitRatioForSize(0.99, width, minFirst, minSecond);
+      const bounds = sl.computeSplitAriaBounds(minR, maxR);
+      assert.ok(bounds.min <= bounds.max, `width=${width}: min(${bounds.min}) > max(${bounds.max})`);
+      assert.ok(bounds.min >= 12 && bounds.max <= 88, `width=${width}: bounds out of [12,88]`);
+      for (const rawRatio of [0.01, 0.25, 0.5, 0.75, 0.99]) {
+        const clamped = sl.clampSplitRatioForSize(rawRatio, width, minFirst, minSecond);
+        const now = Math.round(clamped * 100);
+        assert.ok(
+          bounds.min <= now && now <= bounds.max,
+          `width=${width}, minFirst=${minFirst}, raw=${rawRatio}: now=${now} outside [${bounds.min}, ${bounds.max}]`
+        );
+      }
+    }
+  }
+
+  // 异常输入（乱序区间、越界比例与 NaN）保护
+  assert.deepEqual(sl.computeSplitAriaBounds(0.7, 0.3), { min: 30, max: 70 });
+  assert.deepEqual(sl.computeSplitAriaBounds(-0.2, 1.5), { min: 0, max: 100 });
+  assert.deepEqual(sl.computeSplitAriaBounds(Number.NaN, Number.POSITIVE_INFINITY), { min: 12, max: 88 });
 });

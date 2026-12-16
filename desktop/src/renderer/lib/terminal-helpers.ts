@@ -235,7 +235,8 @@ function markCrossRowCursorJumps(input: string): string {
     if (newline !== undefined) {
       if (currentRow !== null) {
         currentRow += 1;
-      } else if (lineHasVisibleContent) {
+      } else {
+        // 即使前导换行前无可见内容，也说明后续输出已不在初始行，防止后续 H/f/d 跳过跨行边界
         crossedNewline = true;
       }
       lineHasVisibleContent = false;
@@ -298,17 +299,71 @@ function markCrossRowCursorJumps(input: string): string {
   return out;
 }
 
+function hasVisibleTerminalText(segment: string): boolean {
+  if (!segment) return false;
+  const plain = segment
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\|$)/g, "")
+    .replace(/\u009d[^\u0007\u001b\u009c]*(?:\u0007|\u001b\\|\u009c|$)/g, "")
+    .replace(/\u001b[PX^_][^\u0007\u001b]*(?:\u0007|\u001b\\|$)/g, "")
+    .replace(/\u001b[()*+][0-9A-Za-z]/g, "")
+    .replace(/(?:\u001b\[|\u009b)[0-9;?<>!=]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b[@-Z\\-_=>78c]/g, "")
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+  return plain.length > 0;
+}
+
+function mergeCarriageReturnSegments(physicalLine: string): string {
+  if (!physicalLine.includes("\r")) return physicalLine;
+  const segments = physicalLine.split("\r");
+  let current = segments[0] ?? "";
+  for (let i = 1; i < segments.length; i += 1) {
+    const seg = segments[i] ?? "";
+    if (hasVisibleTerminalText(seg)) {
+      current = seg;
+    } else if (seg) {
+      current += seg;
+    }
+  }
+  return current;
+}
+
 /**
- * 在不跨越 `\u0002` 物理行边界的前提下处理孤立 `\r` 覆写（并清理跨行哨兵紧邻的前置 `\r`），
- * 再将有效 `\u0002` 行跳转收敛为 `\r\n`。
+ * 按物理行与 `\r` 分段状态机收敛跨行边界：
+ * - `\r` 分片仅在剥离 ANSI CSI/SGR 控制码后仍含可见字符时覆写当前物理行，纯 SGR/控制码只追加样式不抹除前文；
+ * - `\u0002` 仅在当前物理行已有可见正文时换出 `\r\n`，避免行首纯控制码后产生多余空行。
  */
 function applyCursorJumpLineBoundaries(text: string): string {
-  return text
-    .replace(/(?:[^\r\n\u0002]*\r(?!\n))+(?=[^\r\n\u0002])/g, "")
-    .replace(/\r+(?=\u0002)/g, "")
-    .replace(/(\r?\n|^)((?:\u001b\[[0-9;]*m)*)\u0002+/g, "$1$2")
-    .replace(/([^\r\n])\u0002+/g, "$1\r\n")
-    .replace(/\u0002+/g, "");
+  if (!text) return "";
+  const boundaryRe = /(\r?\n|\u0002+)/g;
+  let out = "";
+  let pendingLine = "";
+  let lastIndex = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = boundaryRe.exec(text)) !== null) {
+    const rawChunk = text.slice(lastIndex, m.index);
+    lastIndex = boundaryRe.lastIndex;
+    if (rawChunk) {
+      pendingLine += mergeCarriageReturnSegments(rawChunk);
+    }
+
+    const boundary = m[1] ?? "";
+    if (boundary.charCodeAt(0) === 0x02) {
+      if (hasVisibleTerminalText(pendingLine)) {
+        out += `${pendingLine}\r\n`;
+        pendingLine = "";
+      }
+    } else {
+      out += `${pendingLine}${boundary}`;
+      pendingLine = "";
+    }
+  }
+
+  const tail = text.slice(lastIndex);
+  if (tail) {
+    pendingLine += mergeCarriageReturnSegments(tail);
+  }
+  return out + pendingLine;
 }
 
 /**
