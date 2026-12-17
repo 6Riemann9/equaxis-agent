@@ -128,6 +128,7 @@ class PaController extends ChangeNotifier {
   bool _isSyncing = false;
   int _seqCounter = 0;
   int _navGen = 0;
+  int _authGen = 0;
 
   PaFleetState _fleet = const PaFleetState();
   final Map<String, String> _projByNode = {};
@@ -171,6 +172,8 @@ class PaController extends ChangeNotifier {
   PaRtcChannel get rtcChannel => _rtcChannel;
   bool get isSyncing => _isSyncing;
   String get activeNodeId => _activeNodeId;
+  int get authGen => _authGen;
+  String get currentDraftContextKey => _draftContextKey();
   String get permissionMode => _permissionMode;
   String get selectedModelKey => _selectedModelKey;
   String get searchQuery => _searchQuery;
@@ -370,15 +373,26 @@ class PaController extends ChangeNotifier {
 
   String get currentDraftText => _drafts[_draftContextKey()] ?? '';
 
-  Future<void> saveCurrentDraft(String text) async {
-    final k = _draftContextKey();
+  Future<void> saveDraftForKey(
+    String contextKey,
+    String text, {
+    int? expectedAuthGen,
+  }) async {
+    if (_disposed || contextKey.isEmpty) return;
+    if (expectedAuthGen != null && expectedAuthGen != _authGen) return;
     if (text.trim().isEmpty) {
-      _drafts.remove(k);
+      _drafts.remove(contextKey);
     } else {
-      _drafts[k] = text;
+      _drafts[contextKey] = text;
     }
     await store.saveDrafts(_drafts);
   }
+
+  Future<void> saveCurrentDraft(String text) => saveDraftForKey(
+        _draftContextKey(),
+        text,
+        expectedAuthGen: _authGen,
+      );
 
   void _onRtcChanged() {
     setTransportBadge(_rtcChannel.badgeLabel);
@@ -553,6 +567,7 @@ class PaController extends ChangeNotifier {
   }
 
   Future<void> logout() async {
+    _authGen += 1;
     _pairPollTimer?.cancel();
     _pendingPair = null;
     _token = '';
@@ -674,6 +689,10 @@ class PaController extends ChangeNotifier {
     final text = rawPrompt.trim();
     if (text.isEmpty || _activeNodeId.isEmpty) return false;
 
+    final myAuthGen = _authGen;
+    final myNavGen = _navGen;
+    final originDraftKey = _draftContextKey();
+    final submittedTrimmed = text;
     final nodeId = _activeNodeId;
     final cwd = currentCwd;
     final prevSid = activeSessionId;
@@ -707,16 +726,19 @@ class PaController extends ChangeNotifier {
 
     _outbox.add(outboxItem);
     final persisted = await store.saveOutbox(_outbox);
-    if (!persisted && transport.currentStatus.phase != PaConnectionPhase.open) {
-      _outbox.removeLast();
-      _showNotice('待发记录保存失败且当前离线，已保留编辑框文字');
+    if (_disposed || _authGen != myAuthGen) return false;
+    if (!persisted) {
+      _outbox.removeWhere((x) => x.cmdId == cmdId);
+      _showNotice('待发记录保存失败，已保留编辑框文字');
       return false;
     }
 
-    _drafts.remove(_draftContextKey());
-    await store.saveDrafts(_drafts);
+    if (_drafts[originDraftKey]?.trim() == submittedTrimmed) {
+      _drafts.remove(originDraftKey);
+      await store.saveDrafts(_drafts);
+      if (_disposed || _authGen != myAuthGen) return false;
+    }
 
-    final myNavGen = _navGen;
     if (prevSid.isNotEmpty) {
       _ensureThread(nodeId, prevSid).messages.add(uMsg);
       _persistTailCache();
