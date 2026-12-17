@@ -105,8 +105,13 @@ export function writeApprovalRequest(projectRoot, traceDir, request) {
   const requestsDir = path.join(root, "requests");
   const filePath = approvalRequestPath(root, request.requestId);
   const risk = typeof request.risk === "string" && request.risk.trim() ? request.risk.trim() : undefined;
+  const sessionId =
+    typeof request.sessionId === "string" && request.sessionId.trim()
+      ? request.sessionId.trim()
+      : undefined;
   const payload = JSON.stringify({
     requestId: request.requestId,
+    ...(sessionId ? { sessionId } : {}),
     ...(typeof request.toolCallId === "string" && request.toolCallId ? { toolCallId: request.toolCallId } : {}),
     toolName: request.toolName,
     summary: request.summary ?? "",

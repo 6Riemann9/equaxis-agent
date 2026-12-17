@@ -526,6 +526,7 @@ export function createSessionAgentActions(deps: {
         targetSessionId?: string;
         expectedCwd?: string;
         onSessionResolved?: (sessionId: string) => void;
+        onDisposition?: (disposition: string) => void;
       }
     ): Promise<boolean> => {
       streamBuffer.flushPendingDeltas();
@@ -592,10 +593,12 @@ export function createSessionAgentActions(deps: {
             (abortEpochBySession.get(sessionId) ?? 0) !== abortEpochBeforeWindow ||
             inFlightAborts.has(sessionId) || pendingGuardedAborts.has(sessionId)
           ) {
+            opts?.onDisposition?.("aborted");
             return false;
           }
         }
         if ((abortEpochBySession.get(sessionId) ?? 0) !== abortEpochBeforeWindow) {
+          opts?.onDisposition?.("aborted");
           return false;
         }
         manuallyAbortedSessions.delete(sessionId);
@@ -716,7 +719,10 @@ export function createSessionAgentActions(deps: {
         };
 
         const rollbackWithNotice = (reasonText: string, prefix: "sys" | "err") => {
-          get().setQueueHold(sessionId!, "failed");
+          const nextHold = /workspace_unavailable|Workspace directory does not exist/i.test(reasonText)
+            ? "unavailable"
+            : "failed";
+          get().setQueueHold(sessionId!, nextHold);
           const safeReason = sanitizeUserFacingError(reasonText);
           setSessionLastSendError(toComposerUiKey(sessionId), safeReason);
           const noticeMsg: ChatMessage = {
@@ -848,6 +854,7 @@ export function createSessionAgentActions(deps: {
             result.disposition === "aborted" ||
             (abortEpochBySession.get(sessionId!) ?? 0) !== abortEpochBeforeWindow
           ) {
+            opts?.onDisposition?.(result.disposition === "aborted" ? "aborted" : "aborted_started");
             lastEventAtBySession.delete(sessionId!);
             withLoadedTts(({ desktopTtsPlayer }) =>
               desktopTtsPlayer.clearStreamBuffers(sessionId!)

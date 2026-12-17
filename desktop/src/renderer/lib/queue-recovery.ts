@@ -23,9 +23,19 @@ function sessionDirectory({ id, path }: Owner) {
   return match && match[2] === id ? match[1] : null;
 }
 
-export function restoreQueue(session: Owner, data: WindowQueueSnapshot) {
-  if (data.id !== session.id || data.cwd !== session.cwd) return null;
-  if (data.path === session.path) return data.items;
+export function restoreQueueWithCwdMatch(session: Owner, data: WindowQueueSnapshot) {
+  if (data.id !== session.id) return null;
+  if (data.path === session.path) {
+    return { items: data.items, moved: data.cwd !== session.cwd };
+  }
   const dir = sessionDirectory(data);
-  return dir && dir === sessionDirectory(session) ? data.items : null;
+  if (dir && dir === sessionDirectory(session)) {
+    return { items: data.items, moved: data.cwd !== session.cwd };
+  }
+  return null;
+}
+
+export function restoreQueue(session: Owner, data: WindowQueueSnapshot) {
+  const matched = restoreQueueWithCwdMatch(session, data);
+  return matched && !matched.moved ? matched.items : null;
 }

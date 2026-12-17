@@ -196,7 +196,7 @@ export class PiRpcAdapter implements AgentBackend {
     this.defaultTtftTimeoutMs = options.ttftTimeoutMs;
     this.defaultStreamIdleTimeoutMs = options.streamIdleTimeoutMs;
     this.defaultDedupWindowMs = options.promptDedupWindowMs;
-    this.autoRetryOnTtftStallDefault = options.autoRetryOnTtftStall !== false;
+    this.autoRetryOnTtftStallDefault = options.autoRetryOnTtftStall === true;
   }
 
   private lastPromptResponseSettledCounter: number | null = null;
@@ -388,7 +388,7 @@ export class PiRpcAdapter implements AgentBackend {
         sessionId: this.sessionId,
         type: "system_notice",
         level: "warn",
-        message: `[stream_stalled] 首字输出超时 (${this.activeTtftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
+        message: `[stream_stalled] 首字输出超时 (${this.activeTtftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试（第 ${this.stallRetryCount}/2 次）`
       });
       if (this.stopping || this.abortEpoch !== abortEpochBefore || this.rpc !== rpc) {
         return;
@@ -403,9 +403,9 @@ export class PiRpcAdapter implements AgentBackend {
     } else {
       const reason = waitingTtft
         ? isSubTurn
-          ? `stream_stalled: 0-token TTFT timeout after tool calls (${this.activeTtftTimeoutMs}ms)`
-          : `stream_stalled: 0-token TTFT timeout (${this.activeTtftTimeoutMs}ms)`
-        : `stream_stalled: stream idle timeout (${this.activeStreamIdleTimeoutMs}ms)`;
+          ? `stream_stalled: 0-token TTFT timeout after tool calls (${this.activeTtftTimeoutMs}ms) — 未自动重发，请核对上下文后通过消息气泡操作条点击「重试」或「编辑后重发」。`
+          : `stream_stalled: 0-token TTFT timeout (${this.activeTtftTimeoutMs}ms) — 请求是否已受理不确定，未自动重发；请核对上下文后通过消息气泡操作条点击「重试」或「编辑后重发」。`
+        : `stream_stalled: stream idle timeout (${this.activeStreamIdleTimeoutMs}ms) — 响应流中断，未自动重发；请核对已有输出后通过消息气泡操作条点击「重试」或「编辑后重发」。`;
       this.emit({ sessionId: this.sessionId, type: "error", message: reason });
       let abortErr: unknown = null;
       try {

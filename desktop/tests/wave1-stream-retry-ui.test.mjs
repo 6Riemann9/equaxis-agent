@@ -1272,6 +1272,7 @@ test("Wave 1 #80 (Desktop): P0-5 setMode 原子性、P1-3 handleStreamStall/turn
       repoRoot,
       ttftTimeoutMs: 40,
       streamIdleTimeoutMs: 500,
+      autoRetryOnTtftStall: true,
       loadPiModule: async () => ({ RpcClient: function () { return rpc; } })
     });
     adapter.onEvent((e) => events.push(e));

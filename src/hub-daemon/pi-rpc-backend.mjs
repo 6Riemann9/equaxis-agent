@@ -760,9 +760,14 @@ export function createDefaultPiRpcSessionBackend({
         const usage = totalTokens > 0
           ? { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens, ...(Number.isFinite(rawCostTotal) && rawCostTotal > 0 ? { costUsd: rawCostTotal } : {}) }
           : undefined;
+        const provider = typeof msg.provider === "string" ? msg.provider.trim() : "";
+        const model = typeof msg.model === "string" ? msg.model.trim() : "";
+        const modelLabel = provider && model ? `${provider}/${model}` : undefined;
+        if (modelLabel) currentModelLabel = modelLabel;
         const planPending = permissionMode === "plan" && stopReason !== "toolUse" && stopReason !== "error" && !isAborted;
         emit({
           sessionId, type: "message_end", messageId,
+          ...(modelLabel ? { modelLabel } : {}),
           ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
           ...(isAborted ? { aborted: true } : {}),
           ...(planPending ? { planPending: true } : {}),

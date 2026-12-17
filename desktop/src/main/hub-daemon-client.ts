@@ -1112,7 +1112,7 @@ export class HubDaemonBackend implements AgentBackend {
         if (ev.type === "status") {
           this.isRunning = Boolean(ev.isRunning);
         } else if (
-          ev.type === "message_start" &&
+          (ev.type === "message_start" || ev.type === "message_end") &&
           typeof ev.modelLabel === "string" &&
           ev.modelLabel.trim()
         ) {

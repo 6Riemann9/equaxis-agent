@@ -59,7 +59,7 @@ export const DEFAULT_CLIENT_SETTINGS: DesktopSettings = {
     transcriptWidth: "narrow",
     defaultTranscriptView: "normal",
     midTurnSendMode: "queue",
-    recoverTextQueueOnReload: false,
+    recoverTextQueueOnReload: true,
     defaultPermissionMode: "default",
     allowBypassInSandbox: false,
     parallelWorkflows: false,

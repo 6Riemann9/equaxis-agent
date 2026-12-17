@@ -151,7 +151,61 @@ setTimeout(() => {
   assert.equal(warnNotice.message.includes("No project session found"), false);
 });
 
-test("BUG-026 & BUG-024: PiRpcAdapter 主进程短窗去重、TTFT 0-token 假死重连及工具暂停保护", async (t) => {
+test("BUG-026 & BUG-024: PiRpcAdapter 默认不自动重发在途假死，显式开启 autoRetryOnTtftStall 时才重试并显示序号", async (t) => {
+  // 0) 默认行为：0-token TTFT 假死时绝不自动重发，发出清晰 error 与手动重试指引
+  {
+    const defaultPrompts = [];
+    const defaultEvents = [];
+    const defaultProc = new EventEmitter();
+    defaultProc.pid = 88887;
+    defaultProc.stdin = { writable: true, destroyed: false, write() {}, destroy() {} };
+    let defaultEmit = null;
+
+    const defaultAdapter = new PiRpcAdapter({
+      repoRoot,
+      ttftTimeoutMs: 45,
+      streamIdleTimeoutMs: 180,
+      loadPiModule: async () => ({
+        RpcClient: class {
+          process = defaultProc;
+          onEvent(cb) {
+            defaultEmit = cb;
+            return () => { defaultEmit = null; };
+          }
+          getStderr() { return ""; }
+          async start() {}
+          async stop() {}
+          async getState() { return {}; }
+          async prompt(msg) {
+            defaultPrompts.push(msg);
+            queueMicrotask(() => {
+              defaultEmit?.({ type: "agent_start" });
+              defaultEmit?.({ type: "message_start", message: { role: "assistant" } });
+            });
+            return "started";
+          }
+          async abort() {
+            defaultEmit?.({ type: "agent_end" });
+            defaultEmit?.({ type: "agent_settled" });
+          }
+        }
+      })
+    });
+    defaultAdapter.onEvent((e) => defaultEvents.push(e));
+    t.after(() => defaultAdapter.stop());
+    await defaultAdapter.start({ sessionId: "default-no-retry", cwd: process.cwd() });
+    await defaultAdapter.prompt({ message: "hello" });
+
+    const errDeadline = Date.now() + 2000;
+    while (Date.now() < errDeadline && !defaultEvents.some((e) => e.type === "error" && /stream_stalled/.test(e.message))) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(defaultPrompts.length, 1, "默认情况下 TTFT 假死绝不可自动重发");
+    assert.ok(
+      defaultEvents.some((e) => e.type === "error" && /stream_stalled: 0-token TTFT timeout/.test(e.message) && /重试|编辑后重发/.test(e.message))
+    );
+  }
+
   const promptCalls = [];
   let emitFn = null;
   const proc = new EventEmitter();
@@ -163,6 +217,7 @@ test("BUG-026 & BUG-024: PiRpcAdapter 主进程短窗去重、TTFT 0-token 假�
     ttftTimeoutMs: 50,
     streamIdleTimeoutMs: 120,
     promptDedupWindowMs: 500,
+    autoRetryOnTtftStall: true,
     loadPiModule: async () => ({
       RpcClient: class {
         process = proc;
@@ -203,13 +258,13 @@ test("BUG-026 & BUG-024: PiRpcAdapter 主进程短窗去重、TTFT 0-token 假�
   assert.equal(dup.disposition, "deduplicated");
   assert.equal(promptCalls.length, 1);
 
-  // 2) 第 1 次 0-token TTFT 假死触发中止并自动重试
+  // 2) 第 1 次 0-token TTFT 假死触发中止并自动重试（带 1/2 序号）
   const deadline = Date.now() + 2000;
   while (Date.now() < deadline && !events.some((e) => e.type === "text_delta" && e.delta === "recovered")) {
     await new Promise((r) => setTimeout(r, 15));
   }
   assert.equal(promptCalls.length, 2);
-  assert.ok(events.some((e) => e.type === "system_notice" && /stream_stalled/.test(e.message)));
+  assert.ok(events.some((e) => e.type === "system_notice" && /stream_stalled/.test(e.message) && /1\/2/.test(e.message)));
 
   // 3) 工具执行期间暂停 idle 超时，工具结束并静默超过 idleTimeoutMs 后触发 stream_stalled 错误且解锁状态
   await new Promise((r) => setTimeout(r, 160));

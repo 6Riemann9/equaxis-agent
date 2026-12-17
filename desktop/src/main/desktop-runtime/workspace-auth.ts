@@ -20,6 +20,7 @@ export class WorkspaceAuthManager {
   readonly recentWorkspaces: string[] = [];
   readonly authorizedWorkspaces = new Set<string>();
   readonly registeredWorkspaceRoots = new Set<string>();
+  private readonly unavailableRegisteredRoots = new Set<string>();
   private readonly coreAuthorizedRoots = new Set<string>();
   private readonly projectAuthorizedRoots = new Set<string>();
   private readonly coworkAuthorizedRoots = new Set<string>();
@@ -121,14 +122,31 @@ export class WorkspaceAuthManager {
     return resolved;
   }
 
+  private removeUnavailableRoots(targetKeys: Set<string>): void {
+    for (const entry of [...this.unavailableRegisteredRoots]) {
+      if (targetKeys.has(normalizePathForCompare(entry))) {
+        this.unavailableRegisteredRoots.delete(entry);
+      }
+    }
+  }
+
   restoreSavedProjectsOnStartup(): void {
     const saved = readProjectRegistry(this.projectsFile);
     for (const project of saved) {
-      if (!isExistingDirectory(project.path) || isRootFilesystemPath(project.path)) {
+      if (isRootFilesystemPath(project.path)) {
         continue;
       }
       const resolved = path.resolve(project.path);
       const canonical = this.resolveCanonicalOrAbs(resolved);
+      if (!isExistingDirectory(project.path)) {
+        // 目录已删除或卸载时记录到不可用已注册工作区，避免启动恢复静音丢弃后派发误报未授权
+        this.unavailableRegisteredRoots.add(resolved);
+        this.unavailableRegisteredRoots.add(canonical);
+        continue;
+      }
+      this.removeUnavailableRoots(
+        new Set([normalizePathForCompare(resolved), normalizePathForCompare(canonical)])
+      );
       this.projectAuthorizedRoots.add(resolved);
       this.projectAuthorizedRoots.add(canonical);
       this.registeredWorkspaceRoots.add(resolved);
@@ -160,6 +178,9 @@ export class WorkspaceAuthManager {
     ) {
       return null;
     }
+    this.removeUnavailableRoots(
+      new Set([normalizePathForCompare(resolved), normalizePathForCompare(canonical)])
+    );
     this.projectAuthorizedRoots.add(resolved);
     this.projectAuthorizedRoots.add(canonical);
     this.rebuildAuthorizedWorkspaces();
@@ -207,6 +228,7 @@ export class WorkspaceAuthManager {
         this.registeredWorkspaceRoots.delete(entry);
       }
     }
+    this.removeUnavailableRoots(removedKeys);
     for (let i = this.recentWorkspaces.length - 1; i >= 0; i -= 1) {
       if (removedKeys.has(normalizePathForCompare(this.recentWorkspaces[i]))) {
         this.recentWorkspaces.splice(i, 1);
@@ -247,7 +269,10 @@ export class WorkspaceAuthManager {
     return [...this.authorizedWorkspaces];
   }
 
-  private matchAuthorizedCanonical(candidatePath: string): { resolved: string; canonical: string } | null {
+  private matchPathAgainstRoots(
+    candidatePath: string,
+    roots: Iterable<string>
+  ): { resolved: string; canonical: string } | null {
     const raw = typeof candidatePath === "string" ? candidatePath.trim() : "";
     if (!raw || raw.includes("\0")) return null;
     const resolved = path.resolve(raw);
@@ -255,7 +280,7 @@ export class WorkspaceAuthManager {
     if (isRootFilesystemPath(canonical) || path.dirname(canonical) === canonical) {
       return null;
     }
-    for (const root of this.authorizedWorkspaces) {
+    for (const root of roots) {
       const rootCanonical = this.resolveCanonicalOrAbs(root);
       if (isRootFilesystemPath(rootCanonical) || path.dirname(rootCanonical) === rootCanonical) {
         continue;
@@ -266,6 +291,16 @@ export class WorkspaceAuthManager {
       }
     }
     return null;
+  }
+
+  private matchAuthorizedCanonical(candidatePath: string): { resolved: string; canonical: string } | null {
+    return this.matchPathAgainstRoots(candidatePath, this.authorizedWorkspaces);
+  }
+
+  private matchUnavailableRegisteredCanonical(
+    candidatePath: string
+  ): { resolved: string; canonical: string } | null {
+    return this.matchPathAgainstRoots(candidatePath, this.unavailableRegisteredRoots);
   }
 
   private isSensitiveExternalPath(canonicalPath: string): boolean {
@@ -489,6 +524,12 @@ export class WorkspaceAuthManager {
     const matched = this.matchAuthorizedCanonical(raw);
     if (matched) {
       return matched.resolved;
+    }
+    const unavailable = this.matchUnavailableRegisteredCanonical(raw);
+    if (unavailable) {
+      throw new Error(
+        `workspace_unavailable: Workspace directory does not exist or is unavailable: ${unavailable.resolved}`
+      );
     }
     throw new Error(
       `Unauthorized workspace ${label}: ${raw} (must belong to defaultCwd or an explicitly switched workspace)`

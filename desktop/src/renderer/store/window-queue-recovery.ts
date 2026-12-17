@@ -2,7 +2,8 @@ import type { StoreApi } from "zustand";
 import type { DesktopStoreState } from "./slices/types";
 import type { QueueOwner, StoredQueue } from "../../shared/pending-queues";
 import type { DesktopRpcApi } from "../../shared/rpc/registry";
-import { parseQueueSnapshots, queueSnapshot, restoreQueue } from "../lib/queue-recovery";
+import { isWorkspaceKnownUnavailable, queueMatchesProject } from "../lib/prompt-queue";
+import { parseQueueSnapshots, queueSnapshot, restoreQueueWithCwdMatch } from "../lib/queue-recovery";
 
 type Store = Pick<StoreApi<DesktopStoreState>, "getState" | "subscribe" | "setState">;
 type Client = Pick<DesktopRpcApi, "sessionPendingQueuesGet" | "sessionPendingQueuesSave">;
@@ -60,6 +61,10 @@ export function installWindowQueueRecovery(store: Store, client: () => Client) {
     const epoch = generation;
     const items = store.getState().queuedPromptsBySession[id];
     if (items?.length && !owner) return;
+    if (items?.length && owner && !queueMatchesProject(items, owner.cwd)) {
+      // 目录发生变更且用户尚未重绑前保留原磁盘队列快照，防止误覆盖或清空待恢复队列
+      return;
+    }
     const snapshot = owner && items?.length ? queueSnapshot(owner, items) : null;
     const write = (writes.get(id) ?? Promise.resolve(true)).then(async () => {
       if (epoch !== generation) return !store.getState().queueRecoveryEnabled;
@@ -104,8 +109,20 @@ export function installWindowQueueRecovery(store: Store, client: () => Client) {
     const imported: QueueOwner[] = [];
     let changed = false;
     for (const session of state.sessions) {
+      const unavailableCwd = isWorkspaceKnownUnavailable(state.registeredProjects, session.cwd);
       const row = pending.get(session.id);
-      if (!row) continue;
+      if (!row) {
+        if (queues[session.id]?.length) {
+          if (unavailableCwd && holds[session.id] !== "unavailable") {
+            holds[session.id] = "unavailable";
+            changed = true;
+          } else if (!unavailableCwd && holds[session.id] === "unavailable") {
+            holds[session.id] = queueMatchesProject(queues[session.id], session.cwd) ? "restored" : "moved";
+            changed = true;
+          }
+        }
+        continue;
+      }
       if (row.expiresAt <= Date.now()) {
         pending.delete(session.id);
         continue;
@@ -121,20 +138,23 @@ export function installWindowQueueRecovery(store: Store, client: () => Client) {
       // A disk entry cannot follow a session into a different JSONL file.
       // Only the legacy single-window snapshot may have a provisional timestamp.
       if (row.revision && session.path !== row.snapshot.path) continue;
-      const items = restoreQueue(session, row.snapshot);
-      if (!items) {
-        if (session.cwd === row.snapshot.cwd && session.path === row.snapshot.path) {
-          pending.delete(session.id);
-          if (row.revision && !revisions.has(session.id)) revisions.set(session.id, row.revision);
-        }
+      const restored = restoreQueueWithCwdMatch(session, row.snapshot);
+      if (!restored) {
         continue;
       }
       pending.delete(session.id);
       if (row.revision) revisions.set(session.id, row.revision);
-      else imported.push(session);
-      queues[session.id] = items.map(item => ({ ...item, ownerCwd: session.cwd }));
-      holds[session.id] = "restored";
-      statuses[session.id] = row.revision ? "saved" : "saving";
+      else if (!restored.moved) imported.push(session);
+      queues[session.id] = restored.items.map(item => ({
+        ...item,
+        ownerCwd: restored.moved ? row.snapshot.cwd : session.cwd
+      }));
+      holds[session.id] = unavailableCwd
+        ? "unavailable"
+        : restored.moved
+          ? "moved"
+          : "restored";
+      statuses[session.id] = row.revision ? "saved" : restored.moved ? "skipped" : "saving";
       changed = true;
     }
     if (changed) {
@@ -197,7 +217,8 @@ export function installWindowQueueRecovery(store: Store, client: () => Client) {
     }
     if (!enabled || !ready) return;
     const sessionsChanged = state.sessions !== prev.sessions;
-    if (state.queuedPromptsBySession === prev.queuedPromptsBySession && !sessionsChanged) return;
+    const projectsChanged = state.registeredProjects !== prev.registeredProjects;
+    if (state.queuedPromptsBySession === prev.queuedPromptsBySession && !sessionsChanged && !projectsChanged) return;
     const ids = new Set([...Object.keys(prev.queuedPromptsBySession), ...Object.keys(state.queuedPromptsBySession)]);
     for (const id of ids) {
       const owner = state.sessions.find(s => s.id === id);
@@ -205,7 +226,9 @@ export function installWindowQueueRecovery(store: Store, client: () => Client) {
       if (state.queuedPromptsBySession[id] !== prev.queuedPromptsBySession[id] ||
           (owner && (owner.cwd !== old?.cwd || owner.path !== old?.path))) save(id, owner);
     }
-    if (sessionsChanged && pending.size) restoreAvailable();
+    if ((sessionsChanged || projectsChanged) && (pending.size || Object.keys(state.queuedPromptsBySession).length)) {
+      restoreAvailable();
+    }
   }
 
   controllers.set(store.getState, {

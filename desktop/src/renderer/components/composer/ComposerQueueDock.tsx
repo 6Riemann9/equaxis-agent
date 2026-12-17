@@ -19,6 +19,7 @@ export interface ComposerQueueDockProps extends Partial<{ isZh: boolean }> {
   hold?: QueueHold;
   recovery?: "saved" | "saving" | "skipped" | "saveFailed";
   targetCwd?: string;
+  targetCwdAvailable?: boolean;
   onRebind?: () => Promise<boolean>;
   onDiscard?: () => void;
   isAborting?: boolean;
@@ -52,6 +53,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
   hold,
   recovery,
   targetCwd,
+  targetCwdAvailable,
   onRebind,
   onDiscard,
   isAborting,
@@ -132,6 +134,15 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
     }
   };
 
+  const hasCwdMismatch = Boolean(
+    targetCwd && items.some((item) => Boolean(item.ownerCwd) && item.ownerCwd !== targetCwd)
+  );
+  const canRebindTargetCwd = Boolean(targetCwd) && (targetCwdAvailable ?? hold !== "unavailable");
+  const showRecoveryActions =
+    hold === "moved" ||
+    hold === "unavailable" ||
+    (hold === "restored" && (hasCwdMismatch || targetCwdAvailable === false));
+
   return (
     <div
       data-testid="composer-queue-dock"
@@ -150,26 +161,28 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
             {" · "}{t(`queue.${recovery}`)}
           </span>}
         </div>
-        {hold === "moved" && (
+        {showRecoveryActions && (
           <div className="order-last flex basis-full flex-wrap items-center gap-2">
             <span className="min-w-0 flex-1 truncate" title={targetCwd}>{targetCwd}</span>
-            <button type="button" data-testid="queue-rebind" disabled={binding || !targetCwd || !onRebind || !!editingId || isAborting || approvalPending}
-              className="min-h-7 rounded-md bg-[var(--accent-soft)] px-2 text-[var(--accent-primary)] disabled:opacity-50"
-              onClick={async () => {
-                if (!onRebind) return;
-                setBindError(false);
-                setBinding(true);
-                try { setBindError(!await onRebind()); }
-                catch { setBindError(true); }
-                finally { setBinding(false); }
-              }}>{t("queue.rebind")}</button>
+            {canRebindTargetCwd && (
+              <button type="button" data-testid="queue-rebind" disabled={binding || !targetCwd || !onRebind || !!editingId || isAborting || approvalPending}
+                className="min-h-7 rounded-md bg-[var(--accent-soft)] px-2 text-[var(--accent-primary)] disabled:opacity-50"
+                onClick={async () => {
+                  if (!onRebind) return;
+                  setBindError(false);
+                  setBinding(true);
+                  try { setBindError(!await onRebind()); }
+                  catch { setBindError(true); }
+                  finally { setBinding(false); }
+                }}>{t("queue.rebind")}</button>
+            )}
             <button type="button" data-testid="queue-discard" disabled={binding || !onDiscard}
               className="min-h-7 rounded-md px-2 text-[var(--status-danger)] hover:bg-[var(--bg-hover)]"
               onClick={onDiscard}>{t("queue.discardAll")}</button>
             {bindError && <span role="alert" className="basis-full text-[var(--status-danger)]">{t("queue.rebindFailed")}</span>}
           </div>
         )}
-        {hold !== "moved" && onHold && (
+        {!showRecoveryActions && onHold && (
           <button
             type="button"
             data-testid="queue-toggle-pause"
@@ -303,7 +316,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                     <button
                       type="button"
                       data-testid={`queue-steer-btn-${item.id}`}
-                      disabled={Boolean(editingId || isAborting || approvalPending || hold === "moved")}
+                      disabled={Boolean(editingId || isAborting || approvalPending || showRecoveryActions)}
                       onClick={() => onSteer(item.id)}
                       title={isRunning ? t("queue.steerTitle") : t("queue.sendTitle")}
                       className="inline-flex h-7 items-center gap-1 rounded-md disabled:opacity-45 bg-[var(--accent-soft)] px-2 text-[11px] font-medium text-[var(--accent-primary)] transition-colors hover:bg-[var(--accent-primary)]/20"

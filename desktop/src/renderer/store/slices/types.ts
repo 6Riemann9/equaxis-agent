@@ -474,6 +474,7 @@ export interface SessionSlice {
       targetSessionId?: string;
       expectedCwd?: string;
       onSessionResolved?: (sessionId: string) => void;
+      onDisposition?: (disposition: string) => void;
     }
   ) => Promise<boolean | void>;
   enqueuePrompt: (

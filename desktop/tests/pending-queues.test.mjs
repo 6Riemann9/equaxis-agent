@@ -61,8 +61,10 @@ function fixture(t) {
 
 const settled = () => new Promise(resolve => setImmediate(resolve));
 
-test("queue storage is opt-in, expires rows and never stores attachments or recognizable credentials", async t => {
+test("queue recovery defaults to true, enforces opt-out, expires rows and never stores attachments or credentials", async t => {
   const { file, enable, save, snapshot, runtime } = fixture(t);
+  assert.equal((await runtime.settingsGet()).code.recoverTextQueueOnReload, true);
+  await enable(false);
   assert.throws(() => save(snapshot()), /disabled/);
   assert.equal(fs.existsSync(file), false);
   await enable(true);
@@ -100,7 +102,7 @@ test("stale writers cannot bring back a consumed item or overwrite an unrelated 
   assert.deepEqual((await runtime.sessionPendingQueuesGet()).map(r => r.snapshot.id), ["s2"]);
 });
 
-test("cold recovery waits for exact ownership, pauses and confirms removal before dispatch", async t => {
+test("cold recovery mounts moved cwd as hold='moved', ignores different JSONL, pauses and confirms removal before dispatch", async t => {
   const { owner, file, openWindow, enable } = fixture(t);
   await enable(true);
   const first = openWindow({ ...owner, isRunning: true });
@@ -109,16 +111,25 @@ test("cold recovery waits for exact ownership, pauses and confirms removal befor
   first.getState().enqueuePrompt({ text: "two" });
   await settled();
   assert.equal(first.getState().queueRecoveryStatus.s1, "saved");
+  const diffPath = openWindow({ ...owner, path: "another.jsonl" });
+  await settled();
+  assert.deepEqual(diffPath.getState().queuedPromptsBySession, {});
   const sent = [];
-  const second = openWindow({ ...owner, cwd: owner.cwd + "-other" }, text => {
+  const moved = openWindow({ ...owner, cwd: owner.cwd + "-other" }, text => {
     sent.push([text, JSON.parse(fs.readFileSync(file, "utf8")).rows[0].snapshot.items.map(i => i.text)]);
     return true;
   });
   await settled();
-  assert.deepEqual(second.getState().queuedPromptsBySession, {});
-  second.setState({ sessions: [{ ...owner, path: "another.jsonl" }] });
-  assert.deepEqual(second.getState().queuedPromptsBySession, {});
-  second.setState({ sessions: [owner] });
+  assert.deepEqual(moved.getState().queuedPromptsBySession.s1.map(i => i.text), ["one", "two"]);
+  assert.equal(moved.getState().queueHolds.s1, "moved");
+  assert.equal(await moved.getState().flushNextQueuedPrompt("s1"), false);
+  assert.equal(await moved.getState().steerQueuedPrompt("s1", "item-s1"), false);
+  assert.deepEqual(sent, []);
+  const second = openWindow(owner, text => {
+    sent.push([text, JSON.parse(fs.readFileSync(file, "utf8")).rows[0].snapshot.items.map(i => i.text)]);
+    return true;
+  });
+  await settled();
   assert.equal(second.getState().queueHolds.s1, "restored");
   assert.equal(await second.getState().flushNextQueuedPrompt("s1"), false);
   assert.deepEqual(sent, []);
@@ -358,10 +369,106 @@ test("UX-03 (#244): recovered plain slash command queue item rebuilds command in
     }
   );
   await settled();
-  w2.getState().setQueueHold(owner.id, null);
+  await w2.getState().setQueueHold(owner.id, null);
   await settled();
   assert.equal(sentPayloads.length, 1);
   assert.equal(sentPayloads[0].text, "/learn RECOVERED_ACTION");
   assert.match(sentPayloads[0].promptPrefix ?? "", /<equaxis_command_instruction>/);
   assert.ok(sentPayloads[0].promptPrefix.includes("RECOVERED_ACTION"));
+});
+
+test("M20: unavailable workspace rejects dispatch with workspace_unavailable, holds queue as 'unavailable' and allows discard", async t => {
+  const { root, owner, save, snapshot, enable, openWindow } = fixture(t);
+  await enable(true);
+  save(snapshot("queued while offline"));
+
+  // 1) 渲染器侧若项目已标记为 exists: false，恢复队列进入 hold='unavailable'，禁止续发/插队/重绑但允许丢弃
+  const unavailableWindow = openWindow(owner);
+  unavailableWindow.setState({
+    registeredProjects: [{ path: owner.cwd, name: "Missing", exists: false, lastOpenedAt: "", pinned: false, isDefault: false, hasEquaxisConfig: false, hasPiSettings: false }]
+  });
+  await settled();
+  assert.equal(unavailableWindow.getState().queueHolds[owner.id], "unavailable");
+  assert.equal(await unavailableWindow.getState().flushNextQueuedPrompt(owner.id), false);
+  assert.equal(await unavailableWindow.getState().steerQueuedPrompt(owner.id, "item-s1"), false);
+  assert.equal(await unavailableWindow.getState().rebindQueuedPromptsToCwd(owner.id, owner.cwd), false);
+  unavailableWindow.getState().setQueueHold(owner.id, null);
+  assert.equal(unavailableWindow.getState().queueHolds[owner.id], "unavailable");
+  assert.equal(unavailableWindow.getState().queuedPromptsBySession[owner.id]?.length, 1);
+
+  // 若目录恢复存在并刷新项目列表，hold 自动脱离 unavailable（保留人工确认态）
+  unavailableWindow.setState({
+    registeredProjects: [{ path: owner.cwd, name: "Restored", exists: true, lastOpenedAt: "", pinned: false, isDefault: false, hasEquaxisConfig: false, hasPiSettings: false }]
+  });
+  await settled();
+  assert.equal(unavailableWindow.getState().queueHolds[owner.id], "restored");
+
+  // 丢弃后彻底清除磁盘队列
+  unavailableWindow.getState().discardQueuedPrompts(owner.id);
+  await settled();
+  assert.equal(unavailableWindow.getState().queuedPromptsBySession[owner.id], undefined);
+
+  // 2) 主进程侧：已注册工作区目录在启动前被删 -> agentSend 返回 workspace_unavailable；运行时被删 -> promptOperation 返回 workspace_unavailable
+  const missingProj = path.join(root, "deleted-proj");
+  const runtimeDir = path.join(root, "runtime-del");
+  const projRegistryFile = path.join(runtimeDir, "projects.json");
+  const settingsFile2 = path.join(runtimeDir, "desktop-settings.json");
+  fs.mkdirSync(missingProj, { recursive: true });
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.writeFileSync(
+    projRegistryFile,
+    JSON.stringify({ version: 1, projects: [{ path: missingProj, name: "deleted-proj", lastOpenedAt: new Date().toISOString() }] }),
+    "utf8"
+  );
+  fs.rmSync(missingProj, { recursive: true, force: true });
+
+  const rt2 = new DesktopRuntime({
+    repoRoot,
+    defaultCwd: root,
+    piAgentHomeDir: runtimeDir,
+    settingsFile: settingsFile2,
+    uiStateFile: path.join(runtimeDir, "ui.json"),
+    projectsFile: projRegistryFile,
+    scratchSessionsDir: path.join(runtimeDir, "scratch"),
+    autoStartCompanionWorker: false,
+    autoStartScheduleRunner: false
+  });
+  t.after(() => rt2.dispose());
+
+  await assert.rejects(
+    () =>
+      rt2.invokeRpc("agentSend", {
+        sessionId: "s-missing",
+        cwd: missingProj,
+        message: "should fail as unavailable",
+        permissionMode: "default"
+      }),
+    /workspace_unavailable/
+  );
+  assert.equal(
+    await rt2.invokeRpc("sessionPendingQueueCanRebind", {
+      id: "s-missing",
+      cwd: missingProj,
+      path: path.join(missingProj, "s.jsonl")
+    }),
+    false
+  );
+
+  // 运行时已授权工作区被删除后再发送，同样抛出 workspace_unavailable
+  const deletedAtRuntime = path.join(root, "ephemeral-proj");
+  fs.mkdirSync(deletedAtRuntime, { recursive: true });
+  rt2.switchWorkspace({ cwd: deletedAtRuntime });
+  const { session: ephSess } = await rt2.sessionsCreate({ cwd: deletedAtRuntime, permissionMode: "default" });
+  fs.rmSync(deletedAtRuntime, { recursive: true, force: true });
+  await assert.rejects(
+    () =>
+      rt2.invokeRpc("agentSend", {
+        sessionId: ephSess.id,
+        cwd: deletedAtRuntime,
+        sessionFile: ephSess.path,
+        message: "deleted at runtime",
+        permissionMode: "default"
+      }),
+    /workspace_unavailable/
+  );
 });

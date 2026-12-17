@@ -22,14 +22,48 @@ export interface QueuedPromptItem {
 
 export type QueuedPromptMap = Record<string, QueuedPromptItem[]>;
 export type QueueEditDraftMap = Record<string, Record<string, string>>;
-export type QueueHold = "manual" | "editing" | "failed" | "stopped" | "denied" | "restored" | "interrupted" | "moved";
+export type QueueHold =
+  | "manual"
+  | "editing"
+  | "failed"
+  | "stopped"
+  | "denied"
+  | "restored"
+  | "interrupted"
+  | "moved"
+  | "unavailable";
+
+export function isWorkspaceUnavailableMessage(message?: string | null): boolean {
+  return Boolean(message && /workspace_unavailable|Workspace directory does not exist/i.test(message));
+}
+
+function normalizeQueuePath(rawPath?: string | null): string {
+  if (typeof rawPath !== "string") return "";
+  const trimmed = rawPath.trim().replace(/\\/g, "/");
+  if (!trimmed) return "";
+  const noTrailing = trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
+  return /^[a-z]:/i.test(noTrailing) ? noTrailing.toLowerCase() : noTrailing;
+}
+
+export function isWorkspaceKnownUnavailable(
+  registeredProjects: ReadonlyArray<{ path?: string; exists?: boolean }> | undefined,
+  cwd?: string | null
+): boolean {
+  const key = normalizeQueuePath(cwd);
+  if (!key || !registeredProjects?.length) return false;
+  return registeredProjects.some(
+    (proj) => proj.exists === false && normalizeQueuePath(proj.path) === key
+  );
+}
 
 export function queueMatchesProject(items: readonly QueuedPromptItem[], cwd?: string) {
   return items.every(item => Boolean(cwd) && item.ownerCwd === cwd);
 }
 
 export function queueHoldForEvent(event: AgentStreamEvent): QueueHold | null {
-  if (event.type === "error") return "failed";
+  if (event.type === "error") {
+    return isWorkspaceUnavailableMessage(event.message) ? "unavailable" : "failed";
+  }
   if (event.type === "message_end" && event.aborted) return "stopped";
   if (event.type === "approval_resolved" &&
       (event.decision === "deny" || (event.outcome && event.outcome !== "approved"))) return "denied";

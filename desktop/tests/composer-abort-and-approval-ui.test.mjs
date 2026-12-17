@@ -72,6 +72,8 @@ async function loadRendererBundle() {
             'export { AgentActivityBar } from "./src/renderer/components/AgentActivityBar.tsx";',
             'export { ChatModeView, ChatMessageItem } from "./src/renderer/components/ChatModeView.tsx";',
             'export { MessageRow } from "./src/renderer/components/ChatThreadPane.tsx";',
+            'export { executeComposerSubmit } from "./src/renderer/components/composer/composer-submit.ts";',
+            'export { ComposerQueueDock } from "./src/renderer/components/composer/ComposerQueueDock.tsx";',
             'export { groupMessagesIntoTurnItems, buildMessageIndexToDisplayIndex, isBookkeepingOnlyMessage, isSubstantiveAnswerText, extractThinkingPreview, isShortCompactThinking } from "./src/renderer/lib/chat-turn-groups.ts";'
           ].join("\n"),
           resolveDir: desktopRoot,
@@ -1477,5 +1479,290 @@ test("SharedThinkingFold 与 AssistantTurnWorkFold：紧凑摘要预览、短思
     assert.equal(workHtml.includes(">思考过程<"), false, "紧凑过程折叠条不应出现空洞的「思考过程」标题");
   } finally {
     useDesktopStore.setState({ locale: prevLocale });
+  }
+});
+
+test("M20: message_end 更新 modelLabel 与 activeModel，stopReason=error 提供可执行重试提示", async () => {
+  const { useDesktopStore, reduceAgentEvent } = await loadRendererBundle();
+  const { handlePiRpcEvent } = await loadPiRpcHandler();
+
+  const emitted = [];
+  const ctx = {
+    sessionId: "s-model-end",
+    cwd: "D:\\proj",
+    explicitRepoRoot: undefined,
+    permissionMode: "default",
+    stagedStructuredEvents: [],
+    activeTools: new Map(),
+    toolMessageByCallId: new Map(),
+    streamState: {
+      isRunning: false,
+      currentMessageId: null,
+      lastAssistantMessageId: null,
+      currentModelLabel: "router/auto",
+      agentStartCounter: 0,
+      settledCounter: 0
+    },
+    emit: (ev) => emitted.push(ev),
+    respondDialog: () => {}
+  };
+
+  handlePiRpcEvent(ctx, { type: "agent_start" });
+  handlePiRpcEvent(ctx, {
+    type: "message_start",
+    message: { role: "assistant", provider: "router", model: "auto" }
+  });
+  handlePiRpcEvent(ctx, {
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta: "真实路由回复" }
+  });
+  handlePiRpcEvent(ctx, {
+    type: "message_end",
+    message: {
+      role: "assistant",
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      stopReason: "stop",
+      usage: { input: 10, output: 20, totalTokens: 30 }
+    }
+  });
+
+  const msgEndEv = emitted.find((e) => e.type === "message_end");
+  assert.equal(msgEndEv?.modelLabel, "anthropic/claude-sonnet-4-6");
+  assert.equal(ctx.streamState.currentModelLabel, "anthropic/claude-sonnet-4-6");
+
+  let state = {
+    ...useDesktopStore.getInitialState(),
+    activeSessionId: "s-model-end",
+    activeModel: { provider: "router", id: "auto" },
+    sessions: [{ id: "s-model-end", cwd: "D:\\proj", path: "D:\\proj\\s.jsonl", isRunning: true, messageCount: 0, createdAt: "", updatedAt: "" }],
+    messagesBySession: { "s-model-end": [] },
+    sessionAccessOrder: ["s-model-end"],
+    messageWindowBySession: {}
+  };
+  for (const ev of emitted) {
+    state = { ...state, ...reduceAgentEvent(state, ev) };
+  }
+  const msg = state.messagesBySession["s-model-end"][0];
+  assert.equal(msg.modelLabel, "anthropic/claude-sonnet-4-6");
+  assert.deepEqual(state.activeModel, { provider: "anthropic", id: "claude-sonnet-4-6" });
+
+  // stopReason=error 提供气泡操作指引，同时保留凭据错误标记与 retry cancelled
+  emitted.length = 0;
+  handlePiRpcEvent(ctx, { type: "message_start", message: { role: "assistant" } });
+  handlePiRpcEvent(ctx, {
+    type: "message_end",
+    message: { role: "assistant", stopReason: "error", errorMessage: "upstream 503 timeout" }
+  });
+  const normalErr = emitted.find((e) => e.type === "error");
+  assert.match(normalErr?.message ?? "", /upstream 503 timeout/);
+  assert.match(normalErr?.message ?? "", /重试|编辑后重发/);
+
+  emitted.length = 0;
+  handlePiRpcEvent(ctx, { type: "message_start", message: { role: "assistant" } });
+  handlePiRpcEvent(ctx, {
+    type: "message_end",
+    message: { role: "assistant", stopReason: "error", errorMessage: "401 unauthorized" }
+  });
+  assert.match(emitted.find((e) => e.type === "error")?.message ?? "", /^\[MODEL_AUTH_REJECTED\]/);
+
+  emitted.length = 0;
+  handlePiRpcEvent(ctx, { type: "message_start", message: { role: "assistant" } });
+  handlePiRpcEvent(ctx, {
+    type: "message_end",
+    message: { role: "assistant", stopReason: "error", errorMessage: "retry cancelled" }
+  });
+  assert.equal(emitted.find((e) => e.type === "error")?.message, "retry cancelled");
+});
+
+test("M20: 冷启动取消 (disposition=aborted) 不误报 sendFailed 且绝不覆盖新草稿；ComposerQueueDock 按目录可用性展示按钮", async () => {
+  const { useDesktopStore, executeComposerSubmit, ComposerQueueDock } = await loadRendererBundle();
+  const prevWindow = globalThis.window;
+
+  let resolveSend = null;
+  let sendMode = "abort";
+  const mockApi = {
+    isElectron: true,
+    platform: "win32",
+    agentSend: () =>
+      new Promise((resolve, reject) => {
+        resolveSend = () => {
+          if (sendMode === "abort") resolve({ accepted: true, disposition: "aborted" });
+          else reject(new Error("real transport error"));
+        };
+      }),
+    approvalsList: async () => [],
+    sessionApprovalRulesList: async () => []
+  };
+  globalThis.window = { equaxis: mockApi, location: { search: "" } };
+
+  const baseState = useDesktopStore.getInitialState();
+  try {
+    useDesktopStore.setState({
+      ...baseState,
+      cwd: "D:\\proj",
+      activeSessionId: "s-cold-abort",
+      activeSessionPath: "D:\\proj\\s.jsonl",
+      sessions: [
+        {
+          id: "s-cold-abort",
+          cwd: "D:\\proj",
+          path: "D:\\proj\\s.jsonl",
+          name: "Cold",
+          isRunning: false,
+          messageCount: 0,
+          createdAt: "",
+          updatedAt: ""
+        }
+      ],
+      messagesBySession: { "s-cold-abort": [] },
+      streamingSessionIds: []
+    });
+
+    // 1) 冷启动取消期间用户已输入新草稿 -> 不弹 sendFailed、不覆盖新草稿、撤回乐观用户气泡
+    let draft = "first cold prompt";
+    let attachments = [];
+    let submitError = "stale-error";
+    const submitPromise = executeComposerSubmit({
+      mode: "code",
+      locale: "zh",
+      activeSessionId: "s-cold-abort",
+      activeMessagesCount: 0,
+      composerDraft: draft,
+      attachments,
+      reviewCommentsCount: 0,
+      readComposerDraft: () => draft,
+      readAttachments: () => attachments,
+      setComposerDraft: (v) => { draft = v; },
+      setAttachments: (u) => { attachments = typeof u === "function" ? u(attachments) : u; },
+      setAttachmentErrors: () => {},
+      setSubmitError: (err) => { submitError = err; },
+      closeMenus: () => {},
+      sendPrompt: useDesktopStore.getState().sendPrompt,
+      compactSession: async () => true,
+      setPermissionMode: async () => {},
+      readPermissionNotice: () => useDesktopStore.getState().permissionNotice
+    });
+    assert.equal(draft, "");
+    assert.equal(submitError, null);
+    draft = "new draft typed during cold start";
+    resolveSend();
+    const okAborted = await submitPromise;
+    assert.equal(okAborted, false);
+    assert.equal(submitError, null, "冷启动主动中止不得弹出 sendFailed 错误横幅");
+    assert.equal(draft, "new draft typed during cold start", "已有新草稿时绝不得覆写或拼接旧文本");
+    assert.equal(useDesktopStore.getState().messagesBySession["s-cold-abort"].length, 0);
+
+    // 2) 真实发送失败仍报错并保留/回滚草稿
+    sendMode = "error";
+    draft = "will fail";
+    submitError = null;
+    const failPromise = executeComposerSubmit({
+      mode: "code",
+      locale: "zh",
+      activeSessionId: "s-cold-abort",
+      activeMessagesCount: 0,
+      composerDraft: draft,
+      attachments: [],
+      reviewCommentsCount: 0,
+      readComposerDraft: () => draft,
+      readAttachments: () => [],
+      setComposerDraft: (v) => { draft = v; },
+      setAttachments: () => {},
+      setAttachmentErrors: () => {},
+      setSubmitError: (err) => { submitError = err; },
+      closeMenus: () => {},
+      sendPrompt: useDesktopStore.getState().sendPrompt,
+      compactSession: async () => true,
+      setPermissionMode: async () => {},
+      readPermissionNotice: () => useDesktopStore.getState().permissionNotice
+    });
+    resolveSend();
+    const okFailed = await failPromise;
+    assert.equal(okFailed, false);
+    assert.match(submitError ?? "", /real transport error/);
+    assert.equal(draft, "will fail");
+
+    // 3) ComposerQueueDock 操作入口：moved/available 展示 rebind+discard；unavailable 或目标目录不可用仅展示 discard
+    const qItems = [{ id: "q1", sessionId: "s-cold-abort", ownerCwd: "D:\\old", text: "wait", createdAt: 1 }];
+    const movedAvailHtml = renderToStaticMarkup(
+      React.createElement(ComposerQueueDock, {
+        sessionId: "s-cold-abort",
+        items: qItems,
+        isRunning: false,
+        hold: "moved",
+        targetCwd: "D:\\new",
+        targetCwdAvailable: true,
+        locale: "zh",
+        onRebind: async () => true,
+        onDiscard: () => {},
+        onSteer: () => {},
+        onUpdate: () => {},
+        onRemove: () => {}
+      })
+    );
+    assert.ok(movedAvailHtml.includes('data-testid="queue-rebind"'));
+    assert.ok(movedAvailHtml.includes('data-testid="queue-discard"'));
+
+    const unavailableHtml = renderToStaticMarkup(
+      React.createElement(ComposerQueueDock, {
+        sessionId: "s-cold-abort",
+        items: qItems,
+        isRunning: false,
+        hold: "unavailable",
+        targetCwd: "D:\\deleted",
+        targetCwdAvailable: false,
+        locale: "zh",
+        onRebind: async () => false,
+        onDiscard: () => {},
+        onSteer: () => {},
+        onUpdate: () => {},
+        onRemove: () => {}
+      })
+    );
+    assert.equal(unavailableHtml.includes('data-testid="queue-rebind"'), false);
+    assert.ok(unavailableHtml.includes('data-testid="queue-discard"'));
+    assert.ok(unavailableHtml.includes("工作区目录已移除或不可用"));
+
+    const restoredMismatchAvailHtml = renderToStaticMarkup(
+      React.createElement(ComposerQueueDock, {
+        sessionId: "s-cold-abort",
+        items: qItems,
+        isRunning: false,
+        hold: "restored",
+        targetCwd: "D:\\new",
+        targetCwdAvailable: true,
+        locale: "zh",
+        onRebind: async () => true,
+        onDiscard: () => {},
+        onSteer: () => {},
+        onUpdate: () => {},
+        onRemove: () => {}
+      })
+    );
+    assert.ok(restoredMismatchAvailHtml.includes('data-testid="queue-rebind"'));
+    assert.ok(restoredMismatchAvailHtml.includes('data-testid="queue-discard"'));
+
+    const movedMissingTargetHtml = renderToStaticMarkup(
+      React.createElement(ComposerQueueDock, {
+        sessionId: "s-cold-abort",
+        items: qItems,
+        isRunning: false,
+        hold: "moved",
+        targetCwd: "D:\\missing-new",
+        targetCwdAvailable: false,
+        locale: "zh",
+        onRebind: async () => false,
+        onDiscard: () => {},
+        onSteer: () => {},
+        onUpdate: () => {},
+        onRemove: () => {}
+      })
+    );
+    assert.equal(movedMissingTargetHtml.includes('data-testid="queue-rebind"'), false);
+    assert.ok(movedMissingTargetHtml.includes('data-testid="queue-discard"'));
+  } finally {
+    useDesktopStore.setState(baseState);
+    globalThis.window = prevWindow;
   }
 });

@@ -346,7 +346,8 @@ test("BUG-011 & BUG-024: pi-rpc-backend 发出 aborted 独立中止态与 0-toke
     cwd: process.cwd(),
     permissionMode: "plan",
     ttftTimeoutMs: 60,
-    streamIdleTimeoutMs: 180
+    streamIdleTimeoutMs: 180,
+    autoRetryOnTtftStall: true
   });
 
   await backend.prompt({ message: "hi" });
@@ -696,4 +697,58 @@ test("P0-3: Hub control-plane -> managed-sessions -> pi-rpc-backend propagates E
   swarmMgr.handleSessionExit("coord-sess-1", { reason: "stopped" });
   const rosterAfterExit = JSON.parse(fs.readFileSync(rosterFile, "utf8"));
   assert.equal(rosterAfterExit.members.coordinator.state, "stopped");
+});
+
+test("M20: Hub pi-rpc-backend 默认不自动重发 TTFT stall，且 message_end 携带 modelLabel", async (t) => {
+  let promptAttempt = 0;
+  let activeChild = null;
+  const backend = createDefaultPiRpcSessionBackend({
+    cliPath: "mock-hub-m20-cli.mjs",
+    spawnImpl: () => {
+      activeChild = createFakeChild((cmd, ch) => {
+        if (cmd.type === "get_state" || cmd.type === "abort") {
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} })}\n`);
+          return;
+        }
+        if (cmd.type === "prompt") {
+          promptAttempt += 1;
+          ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: "prompt", success: true, data: { disposition: "started" } })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "agent_start" })}\n`);
+          ch.stdout.write(`${JSON.stringify({ type: "message_start", message: { role: "assistant", provider: "router", model: "auto" } })}\n`);
+          if (cmd.message === "route-me") {
+            ch.stdout.write(`${JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "routed" } })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "message_end", message: { role: "assistant", provider: "openai", model: "gpt-5.4", stopReason: "stop" } })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "agent_end" })}\n`);
+            ch.stdout.write(`${JSON.stringify({ type: "agent_settled" })}\n`);
+          }
+          return;
+        }
+        ch.stdout.write(`${JSON.stringify({ type: "response", id: cmd.id, command: cmd.type, success: true, data: {} })}\n`);
+      });
+      return activeChild;
+    }
+  });
+  t.after(() => backend.stop().catch(() => null));
+
+  const events = [];
+  backend.onEvent((ev) => events.push(ev));
+  await backend.start({
+    sessionId: "sess-hub-m20",
+    cwd: process.cwd(),
+    permissionMode: "default",
+    ttftTimeoutMs: 55,
+    streamIdleTimeoutMs: 180
+  });
+
+  await backend.prompt({ message: "route-me" });
+  const routedEnd = events.find((e) => e.type === "message_end");
+  assert.equal(routedEnd?.modelLabel, "openai/gpt-5.4");
+
+  await backend.prompt({ message: "stall-default" });
+  const deadline = Date.now() + 1500;
+  while (Date.now() < deadline && !events.some((e) => e.type === "error" && /stream_stalled/.test(e.message))) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(promptAttempt, 2, "默认配置下 Hub 对 stall-default 绝不自动重发");
+  assert.ok(events.some((e) => e.type === "error" && /stream_stalled: 0-token TTFT timeout/.test(e.message) && /重试|编辑后重发/.test(e.message)));
 });

@@ -104,13 +104,14 @@ export function collectOpenVisibleCwds(
 }
 
 /**
- * 根据审批条目所属 sessionId 过滤仅属于目标会话/可见分屏会话或全局未绑定会话的审批条。
+ * 根据审批条目所属 sessionId 过滤仅属于目标会话/可见分屏会话的审批条目；
+ * 无归属（sessionId 为空）审批不得在同项目多会话间串扰。
  */
 export function filterApprovalsForSession(
   approvals: readonly ApprovalItem[],
   targetSessionOrIds: string | readonly string[] | null | undefined,
   approvalSessionMap?: ReadonlyMap<string, string>,
-  fallbackActiveSessionId?: string | null
+  _fallbackActiveSessionId?: string | null
 ): ApprovalItem[] {
   const list =
     typeof targetSessionOrIds === "string"
@@ -121,10 +122,12 @@ export function filterApprovalsForSession(
   const allowed = new Set(list.filter(Boolean));
   if (allowed.size === 0) return [];
   return approvals.filter((item) => {
+    const rawOwner = (item as { sessionId?: string }).sessionId;
     const owner =
-      (item as { sessionId?: string }).sessionId ?? approvalSessionMap?.get(item.id);
-    if (owner) return allowed.has(owner);
-    return !fallbackActiveSessionId || allowed.has(fallbackActiveSessionId);
+      (typeof rawOwner === "string" && rawOwner.trim()) ||
+      approvalSessionMap?.get(item.id)?.trim() ||
+      "";
+    return Boolean(owner && allowed.has(owner));
   });
 }
 

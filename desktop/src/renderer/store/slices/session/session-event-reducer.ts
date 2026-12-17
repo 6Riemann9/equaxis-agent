@@ -433,6 +433,13 @@ export function reduceAgentEvent(
           break;
         }
       }
+      if (!isAbortedWindow && event.modelLabel) {
+        nextActiveModel = resolveSyncedActiveModel(
+          state.activeModel,
+          sessionId === state.activeSessionId,
+          event.modelLabel
+        );
+      }
       nextMessages = prevMessages.map((m) => {
         if (m.id !== event.messageId) return m;
         const settledTools =
@@ -453,6 +460,7 @@ export function reduceAgentEvent(
           : undefined;
         return {
           ...m,
+          ...(event.modelLabel ? { modelLabel: event.modelLabel } : {}),
           streaming: msgAborted ? false : Boolean(event.expectingTools),
           ...(settledTools ? { tools: settledTools } : {}),
           planPending: msgAborted ? false : (event.planPending ?? m.planPending),

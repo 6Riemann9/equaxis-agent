@@ -6,6 +6,8 @@ import {
   createQueuedPromptItem,
   hasActiveQueueEdit,
   hasQueuedPromptExtras,
+  isWorkspaceKnownUnavailable,
+  isWorkspaceUnavailableMessage,
   moveQueuedPrompt,
   queueMatchesProject,
   prependQueuedPrompt,
@@ -97,6 +99,10 @@ export function createPromptQueueActions(
     explicit: boolean
   ): Promise<boolean> => {
     let ok = false;
+    let unavailableWorkspace = isWorkspaceKnownUnavailable(
+      get().registeredProjects,
+      item.ownerCwd ?? get().sessions.find(s => s.id === sessionId)?.cwd
+    );
     try {
       const barrier = queueWriteBarrier(get, sessionId);
       if (barrier && !await barrier) throw new Error("Queue removal could not be confirmed");
@@ -105,6 +111,10 @@ export function createPromptQueueActions(
       const owner = current.sessions.find(s => s.id === sessionId);
       const remote = current.backgroundTasks?.sessions?.find(s => s.sessionId === sessionId);
       const busy = isSessionBusy(sessionId);
+      if (isWorkspaceKnownUnavailable(current.registeredProjects, owner?.cwd ?? item.ownerCwd)) {
+        unavailableWorkspace = true;
+        throw new Error("workspace_unavailable");
+      }
       if (!owner || owner.cwd !== item.ownerCwd || (remote?.cwd && remote.cwd !== owner.cwd) ||
           hasPendingApproval(sessionId) || remote?.pendingApprovalCount || isSessionAborting(sessionId) ||
           (!explicit && (busy || remote?.isRunning || current.backgroundTasksStale ||
@@ -127,14 +137,23 @@ export function createPromptQueueActions(
           ...(busy ? { streamingBehavior: "steer" as const } : {})
         })
       );
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && isWorkspaceUnavailableMessage(err.message)) {
+        unavailableWorkspace = true;
+      }
       ok = false;
     }
     if (!ok) {
       set((state) => state.sessions.some(s => s.id === sessionId) ? {
         queuedPromptsBySession: prependQueuedPrompt(state.queuedPromptsBySession, sessionId, item),
-        queueHolds: { ...state.queueHolds, [sessionId]: isSessionAborting(sessionId) ? "stopped" :
-          state.queueHolds[sessionId] ?? "failed" }
+        queueHolds: {
+          ...state.queueHolds,
+          [sessionId]: isSessionAborting(sessionId)
+            ? "stopped"
+            : unavailableWorkspace
+              ? "unavailable"
+              : state.queueHolds[sessionId] ?? "failed"
+        }
       } : state);
     }
     return ok;
@@ -152,6 +171,10 @@ export function createPromptQueueActions(
     const remote = state.backgroundTasks?.sessions?.find(s => s.sessionId === sessionId);
     const cwd = state.sessions.find(s => s.id === sessionId)?.cwd;
     const items = state.queuedPromptsBySession[sessionId] ?? [];
+    if (isWorkspaceKnownUnavailable(state.registeredProjects, cwd) || state.queueHolds[sessionId] === "unavailable") {
+      if (state.queueHolds[sessionId] !== "unavailable") state.setQueueHold(sessionId, "unavailable");
+      return false;
+    }
     if (state.queueHolds[sessionId] === "moved" || !queueMatchesProject(items, cwd) || (remote?.cwd && remote.cwd !== cwd)) {
       if (state.queueHolds[sessionId] !== "moved") state.setQueueHold(sessionId, "moved");
       return false;
@@ -172,7 +195,15 @@ export function createPromptQueueActions(
   return {
     setQueueHold: (sessionId, reason) => {
       if (!get().queuedPromptsBySession[sessionId]?.length) return;
-      if (get().queueHolds[sessionId] === "moved") return;
+      const currentHold = get().queueHolds[sessionId];
+      if (reason !== "unavailable" && (currentHold === "moved" || currentHold === "unavailable")) {
+        if (currentHold === "unavailable" && reason === null) {
+          const ownerCwd = get().sessions.find(s => s.id === sessionId)?.cwd;
+          if (!ownerCwd || isWorkspaceKnownUnavailable(get().registeredProjects, ownerCwd)) return;
+        } else {
+          return;
+        }
+      }
       if (
         !reason &&
         (isSessionAborting(sessionId) ||
@@ -311,7 +342,16 @@ export function createPromptQueueActions(
     rebindQueuedPromptsToCwd: async (sessionId, nextCwd) => {
       const owner = get().sessions.find(s => s.id === sessionId);
       const items = get().queuedPromptsBySession[sessionId];
-      if (!owner || !nextCwd || owner.cwd !== nextCwd || !items?.length || !canDispatch(sessionId)) return false;
+      if (
+        !owner ||
+        !nextCwd ||
+        owner.cwd !== nextCwd ||
+        !items?.length ||
+        !canDispatch(sessionId) ||
+        isWorkspaceKnownUnavailable(get().registeredProjects, nextCwd)
+      ) {
+        return false;
+      }
       try {
         if (!await getDesktopClient().sessionPendingQueueCanRebind({ id: sessionId, cwd: nextCwd, path: owner.path })) return false;
       } catch {

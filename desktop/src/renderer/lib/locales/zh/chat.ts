@@ -97,6 +97,7 @@ export const zhChat = {
   "queue.attachmentsSuffix": "{count} 个附件",
   "queue.commentsSuffix": "{count} 条批注",
   "queue.hold.moved": "工作目录已变化，队列已暂停。请核对目标目录，重新绑定后仍需手动继续。",
+  "queue.hold.unavailable": "工作区目录已移除或不可用，队列已暂停。请恢复目录或丢弃队列。",
   "queue.rebind": "绑定到当前目录",
   "queue.discardAll": "丢弃全部",
   "queue.rebindFailed": "无法绑定。请确认目录可访问、会话仍在该目录中，并处理待审批请求。",

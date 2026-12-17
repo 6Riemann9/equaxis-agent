@@ -380,6 +380,12 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
         streamState.currentMessageId ?? streamState.lastAssistantMessageId ?? `msg_${Date.now()}`;
       const stopReason = String(msg.stopReason ?? "");
       const isAborted = stopReason === "aborted";
+      const provider = typeof msg.provider === "string" ? msg.provider.trim() : "";
+      const model = typeof msg.model === "string" ? msg.model.trim() : "";
+      const modelLabel = provider && model ? `${provider}/${model}` : undefined;
+      if (modelLabel) {
+        streamState.currentModelLabel = modelLabel;
+      }
       const review = streamState.review;
       if (review?.isChecking()) {
         const thinking = review.redactCheckText(extractThinkingFromContent(msg.content));
@@ -390,10 +396,16 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
       if (stopReason === "error") {
         const rawError = String(msg.errorMessage || "Model response failed");
         const errMsg = review?.redactCheckText(rawError) ?? rawError;
+        let formattedMessage = errMsg;
+        if (isCredentialErrorText(errMsg)) {
+          formattedMessage = formatCredentialHint(errMsg);
+        } else if (!/^retry cancelled$/i.test(errMsg.trim())) {
+          formattedMessage = `${errMsg} — 请先核对上下文与模型输出状态，再通过消息气泡操作条点击「重试」或「编辑后重发」。`;
+        }
         ctx.emit({
           sessionId,
           type: "error",
-          message: isCredentialErrorText(errMsg) ? formatCredentialHint(errMsg) : errMsg
+          message: formattedMessage
         });
       }
       const rawUsage = msg.usage as Record<string, any> | undefined;
@@ -426,6 +438,7 @@ export function handlePiRpcEvent(ctx: PiRpcEventHandlerContext, raw: Record<stri
         sessionId,
         type: "message_end",
         messageId,
+        ...(modelLabel ? { modelLabel } : {}),
         ...(stopReason === "toolUse" ? { expectingTools: true } : {}),
         ...(planPending ? { planPending: true } : {}),
         ...(isAborted ? { aborted: true } : {}),

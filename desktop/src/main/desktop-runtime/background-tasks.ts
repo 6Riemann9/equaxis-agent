@@ -191,12 +191,16 @@ export async function backgroundTasksSnapshotOperation(
       const key = approvalKey(targetCwd, item.id);
       if (!item.id || seenQueueApprovals.has(key)) continue;
       seenQueueApprovals.add(key);
-      const owner = item.sessionId && sessions.find(
-        (s) => s.sessionId === item.sessionId && isSameFsPath(s.cwd, targetCwd)
-      );
+      const originalSessionId =
+        typeof item.sessionId === "string" ? item.sessionId.trim() : "";
+      const owner =
+        originalSessionId &&
+        sessions.find(
+          (s) => s.sessionId === originalSessionId && isSameFsPath(s.cwd, targetCwd)
+        );
       const queuedItem: BackgroundApprovalItem = {
         ...item,
-        sessionId: owner ? owner.sessionId : "",
+        sessionId: owner ? owner.sessionId : originalSessionId,
         cwd: targetCwd,
         source: hasCompanionDir ? "companion" : "queue"
       };

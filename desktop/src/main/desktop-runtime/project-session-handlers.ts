@@ -323,7 +323,13 @@ export async function sessionsSearchOperation(
 }
 
 export async function canRebindQueue(ctx: ProjectSessionHandlerContext, owner: QueueOwner) {
-  const cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(owner.cwd);
+  let cwd: string;
+  try {
+    cwd = ctx.workspaceAuth.assertAuthorizedWorkspace(owner.cwd);
+  } catch {
+    // catch-ok: 未授权或目标工作区不可用时，不允许自动重绑待发队列
+    return false;
+  }
   if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return false;
   const sessions = await ctx.agentBridge.sessionsList({ cwd, includeBranch: false });
   return sessions.some(s => s.id === owner.id && s.path === owner.path && s.cwd === owner.cwd);

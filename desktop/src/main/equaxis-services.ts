@@ -97,6 +97,7 @@ interface ApprovalQueueModule {
     traceDir?: string
   ) => Array<{
     requestId: string;
+    sessionId?: string;
     toolCallId?: string;
     toolName: string;
     summary?: string;
@@ -684,8 +685,13 @@ export class EquaxisServices {
     return pending.map((item) => {
       const normalizedRisk = typeof item.risk === "string" ? item.risk.trim().toLowerCase() : "";
       const risk = VALID_APPROVAL_RISKS.has(normalizedRisk) ? normalizedRisk : "high";
+      const sessionId =
+        typeof item.sessionId === "string" && item.sessionId.trim()
+          ? item.sessionId.trim()
+          : undefined;
       return {
         id: item.requestId,
+        ...(sessionId ? { sessionId } : {}),
         ...(item.toolCallId ? { toolCallId: item.toolCallId } : {}),
         toolName: item.toolName,
         summary: item.summary ?? "",
