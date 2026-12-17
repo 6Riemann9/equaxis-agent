@@ -3,7 +3,8 @@
   "version": "1.5.0",
   "private": true,
   "description": "High-performance Equaxis Desktop workbench powered by Electron, Vite/React 19, Rust native engine, and Equaxis Pi runtime.",
-  "author": "Equaxis Contributors",
+  "author": "Equaxis Contributors <6Riemann9@users.noreply.github.com>",
+  "homepage": "https://github.com/6Riemann9/equaxis-agent",
   "license": "MIT",
   "type": "module",
   "main": "dist/main/index.mjs",
@@ -165,6 +166,12 @@
       "category": "Development",
       "icon": "build/icon.png",
       "artifactName": "Equaxis-Desktop-${version}-linux-${arch}.${ext}"
+    },
+    "deb": {
+      "packageName": "equaxis-desktop"
+    },
+    "rpm": {
+      "packageName": "equaxis-desktop"
     }
   },
   "dependencies": {

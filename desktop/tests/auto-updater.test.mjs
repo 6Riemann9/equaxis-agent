@@ -607,6 +607,23 @@ test("verify-release-signing.mjs 静态配置门禁与发布产物/SHA256SUMS �
   badWinScriptPkg.scripts["dist:win:x64"] = "electron-builder --win --x64 --publish never";
   assert.throws(() => verifyDesktopBuildConfig(badWinScriptPkg), /package-arch\.mjs/);
 
+  const badAuthorEmailPkg = structuredClone(desktopPkg);
+  badAuthorEmailPkg.author = "Equaxis Contributors";
+  if (badAuthorEmailPkg.build.linux) {
+    delete badAuthorEmailPkg.build.linux.maintainer;
+  }
+  assert.throws(() => verifyDesktopBuildConfig(badAuthorEmailPkg), /author|maintainer/);
+
+  const missingDebPkgName = structuredClone(desktopPkg);
+  if (missingDebPkgName.build.deb) {
+    delete missingDebPkgName.build.deb.packageName;
+  }
+  assert.throws(() => verifyDesktopBuildConfig(missingDebPkgName), /deb\.packageName/);
+
+  const badRpmPkgName = structuredClone(desktopPkg);
+  badRpmPkgName.build.rpm = { ...(badRpmPkgName.build.rpm || {}), packageName: "Equaxis Desktop" };
+  assert.throws(() => verifyDesktopBuildConfig(badRpmPkgName), /rpm\.packageName/);
+
   // 2.5 package-arch.mjs 单架构裁剪校验（互不污染且只包含对应架构）
   const winX64Config = buildSingleArchElectronConfig(desktopPkg, { platform: "win", arch: "x64" });
   const winArm64Config = buildSingleArchElectronConfig(desktopPkg, { platform: "win", arch: "arm64" });
