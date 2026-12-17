@@ -60,7 +60,7 @@ function pctOf(hit, found) {
  * 将磁盘上的 `SF:` 路径规范化为相对仓库根目录的 POSIX 路径。
  */
 export function normalizeSourceFilePath(rawSf, baseDirOrRepoRoot, repoRoot = baseDirOrRepoRoot) {
-  const cleaned = String(rawSf ?? "").trim();
+  const cleaned = String(rawSf ?? "").trim().replace(/\\/g, "/");
   if (!cleaned) return "";
   const absTarget = path.isAbsolute(cleaned) ? cleaned : path.resolve(baseDirOrRepoRoot, cleaned);
   return path.relative(repoRoot, absTarget).replace(/\\/g, "/");

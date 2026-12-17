@@ -91,6 +91,11 @@ test("createPiBashOperations 在 os-sandbox (scrub:true) 与 host (scrub:false) 
     OPENAI_API_KEY: "sk-must-not-leak-in-sandbox"
   };
 
+  const extraReadOnlyPaths =
+    process.platform === "linux"
+      ? Array.from(new Set([process.execPath, fs.realpathSync(process.execPath)]))
+      : [];
+
   for (const [tier, scrub] of [["host", false], ["os-sandbox", true]]) {
     const sbx = createSandboxSession({ baseEnv });
     t.after(async () => {
@@ -104,7 +109,7 @@ test("createPiBashOperations 在 os-sandbox (scrub:true) 与 host (scrub:false) 
         cwd,
         projectRoot: ws,
         writablePaths: [cwd],
-        readOnlyPaths: [ws],
+        readOnlyPaths: [ws, ...extraReadOnlyPaths],
         protectedPaths: [".env"],
         network: "full",
         allowedHosts: [],

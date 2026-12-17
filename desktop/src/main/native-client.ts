@@ -1,32 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type {
-  FileReadResult,
-  FileSearchResult,
-  FileTreeNode,
-  FileWriteResult,
-  GitDiffResult,
-  GitStatusResult,
-  GitWorktreeCreateResult,
-  GitWorktreeInfo,
-  NativeHealthResult,
-  PtyDataEvent,
-  PtyExitEvent,
-  PtySpawnResult
-} from "../shared/protocol.js";
-import type {
-  ShadowCheckpointDiffResult,
-  ShadowCheckpointListResult,
-  ShadowCheckpointRestoreResult,
-  ShadowCheckpointSnapshotResult
-} from "../shared/rpc/domains/git.js";
+import type { FileReadResult, FileSearchResult, FileTreeNode, FileWriteResult, GitDiffResult, GitStatusResult, GitWorktreeCreateResult, GitWorktreeInfo, NativeHealthResult, PtyDataEvent, PtyExitEvent, PtySpawnResult } from "../shared/protocol.js";
+import type { ShadowCheckpointDiffResult, ShadowCheckpointListResult, ShadowCheckpointRestoreResult, ShadowCheckpointSnapshotResult } from "../shared/rpc/domains/git.js";
 import { importRepoModule, killProcessTreeSafe, resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
 
-const FALLBACK_INTERNAL_PI_TOOL_ENV_MAP: ReadonlyArray<readonly [string, string | null]> = [
-  ["PI_CODING_AGENT", null],
+const FALLBACK_PI_ENV_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["PI_CODING_AGENT_DIR", "EQUAXIS_AGENT_DIR"],
-  ["PI_CODING_AGENT_SESSION_DIR", null],
   ["PI_SESSION_FILE", "EQUAXIS_SESSION_FILE"],
   ["PI_SESSION_ID", "EQUAXIS_SESSION_ID"],
   ["PI_PROVIDER", "EQUAXIS_PROVIDER"],
@@ -35,40 +15,24 @@ const FALLBACK_INTERNAL_PI_TOOL_ENV_MAP: ReadonlyArray<readonly [string, string 
 ];
 
 function sanitizeNativeChildEnvFallback(rawEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(rawEnv)) {
-    if (value !== undefined) out[key] = value;
-  }
-  const findKeyCI = (upperName: string) =>
-    Object.keys(out).find((k) => k.toUpperCase() === upperName) ?? null;
-
-  for (const [legacyKey, equaxisKey] of FALLBACK_INTERNAL_PI_TOOL_ENV_MAP) {
-    const matchedKey = findKeyCI(legacyKey);
-    const val = matchedKey ? out[matchedKey] : undefined;
-    if (equaxisKey && typeof val === "string" && val.trim()) {
-      const targetKey = findKeyCI(equaxisKey);
-      const existingVal = targetKey ? out[targetKey] : undefined;
-      if (typeof existingVal !== "string" || !existingVal.trim()) {
-        out[targetKey ?? equaxisKey] = val;
-      }
+  const out: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(rawEnv).filter(([, v]) => v !== undefined));
+  const findKeyCI = (upper: string) => Object.keys(out).find((k) => k.toUpperCase() === upper);
+  for (const [legacyKey, equaxisKey] of FALLBACK_PI_ENV_PAIRS) {
+    const srcKey = findKeyCI(legacyKey);
+    const val = srcKey ? out[srcKey] : undefined;
+    if (typeof val === "string" && val.trim()) {
+      const dstKey = findKeyCI(equaxisKey);
+      if (typeof (dstKey ? out[dstKey] : undefined) !== "string" || !out[dstKey!]?.trim()) out[dstKey ?? equaxisKey] = val;
     }
   }
-  for (const key of Object.keys(out)) {
-    if (key.toUpperCase().startsWith("PI_")) {
-      delete out[key];
-    }
-  }
+  for (const key of Object.keys(out)) if (key.toUpperCase().startsWith("PI_")) delete out[key];
   return out;
 }
 
 async function sanitizeNativeChildEnv(rawEnv: NodeJS.ProcessEnv, repoRoot: string): Promise<NodeJS.ProcessEnv> {
   try {
-    const mod = await importRepoModule<{
-      sanitizeToolSubprocessEnv?: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
-    }>("packages/sandbox/index.mjs", repoRoot);
-    if (typeof mod?.sanitizeToolSubprocessEnv === "function") {
-      return mod.sanitizeToolSubprocessEnv(rawEnv);
-    }
+    const mod = await importRepoModule<{ sanitizeToolSubprocessEnv?: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv }>("packages/sandbox/index.mjs", repoRoot);
+    if (typeof mod?.sanitizeToolSubprocessEnv === "function") return mod.sanitizeToolSubprocessEnv(rawEnv);
   } catch {
     // catch-ok: 测试临时根目录缺少 packages/sandbox 时回退至等义 PI_* 映射与剥离规则
   }
