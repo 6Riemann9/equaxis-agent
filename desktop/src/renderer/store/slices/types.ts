@@ -471,6 +471,7 @@ export interface SessionSlice {
       streamingBehavior?: "steer" | "followUp";
       targetSessionId?: string;
       expectedCwd?: string;
+      onSessionResolved?: (sessionId: string) => void;
     }
   ) => Promise<boolean | void>;
   enqueuePrompt: (

@@ -21,6 +21,7 @@ import { useDayPeriod } from "../lib/useDayPeriod";
 import { createFallbackGreetingSeed, pickSessionWelcomeGreeting } from "../lib/welcome-copy";
 import { findReturnMainSession, isSwarmWorkerSession, parseSwarmWorkerSession } from "../lib/swarm-sessions";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
+import { runInlineMessageEditSubmit } from "../store/slices/session-helpers";
 import { AgentActivityBar } from "./AgentActivityBar";
 import { ChatApprovalsBar } from "./ChatApprovalsBar";
 import { ChatFileResolveContext, ChatMarkdownContent } from "./ChatMarkdownContent";
@@ -425,6 +426,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [submittingEdit, setSubmittingEdit] = useState(false);
   const submittingEditRef = useRef(false);
+  const editOpSeqRef = useRef(0);
   const generatedScopeId = useId();
   const contextMenu = useChatContextMenu(scrollParentRef);
   const pinnedMessageSet = useMemo(
@@ -613,12 +615,23 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
   const handleSubmitEdit = useCallback(
     (nextText: string, msgId?: string) => {
       if (!targetSessionId || !msgId || submittingEditRef.current) return;
+      const originSessionId = targetSessionId;
+      const opSeq = ++editOpSeqRef.current;
       submittingEditRef.current = true;
       setSubmittingEdit(true);
-      void rewindAndResendMessage(targetSessionId, msgId, nextText).finally(() => {
-        submittingEditRef.current = false;
-        setSubmittingEdit(false);
-        setEditingMessageId(null);
+      void runInlineMessageEditSubmit({
+        sessionId: originSessionId,
+        messageId: msgId,
+        nextText,
+        rewindAndResendMessage,
+        getMessagesForSession: (sid) => useDesktopStore.getState().messagesBySession[sid],
+        setEditingMessageId,
+        onSettled: () => {
+          if (editOpSeqRef.current === opSeq) {
+            submittingEditRef.current = false;
+            setSubmittingEdit(false);
+          }
+        }
       });
     },
     [targetSessionId, rewindAndResendMessage]

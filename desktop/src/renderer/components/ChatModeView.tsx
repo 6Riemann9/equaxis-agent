@@ -39,6 +39,7 @@ import {
 import { useDayPeriod } from "../lib/useDayPeriod";
 import { createFallbackGreetingSeed, getWelcomePlaceholder, pickSessionWelcomeGreeting } from "../lib/welcome-copy";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
+import { runInlineMessageEditSubmit } from "../store/slices/session-helpers";
 import { AgentActivityBar } from "./AgentActivityBar";
 import { collectPanes } from "../lib/split-layout";
 import { filterApprovalsForSession } from "../store/slices/session-helpers";
@@ -675,14 +676,22 @@ export const ChatModeView: React.FC = () => {
   const handleSubmitEdit = useCallback(
     (nextText: string, msgId?: string) => {
       if (!activeSessionId || !msgId || submittingEditRef.current) return;
+      const originSessionId = activeSessionId;
       const opSeq = ++editOpSeqRef.current;
       submittingEditRef.current = true;
       setSubmittingEdit(true);
-      void rewindAndResendMessage(activeSessionId, msgId, nextText).finally(() => {
-        if (editOpSeqRef.current === opSeq) {
-          submittingEditRef.current = false;
-          setSubmittingEdit(false);
-          setEditingMessageId(null);
+      void runInlineMessageEditSubmit({
+        sessionId: originSessionId,
+        messageId: msgId,
+        nextText,
+        rewindAndResendMessage,
+        getMessagesForSession: (sid) => useDesktopStore.getState().messagesBySession[sid],
+        setEditingMessageId,
+        onSettled: () => {
+          if (editOpSeqRef.current === opSeq) {
+            submittingEditRef.current = false;
+            setSubmittingEdit(false);
+          }
         }
       });
     },

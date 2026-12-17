@@ -278,3 +278,90 @@ test("P1-32: restoreAvailable skip does not leave stale pending entry deadlockin
   assert.deepEqual(movedSent, ["send-on-different-path"]);
   assert.equal((await runtime.sessionPendingQueuesGet())[0]?.snapshot.items[0]?.text, "other-path-item");
 });
+
+test("UX-03 (#244): edit stripping/rebuilding command prefix syncs pending-queues persistence and dispatches rebuilt payload after restart", async t => {
+  const { root, owner, file, enable, openWindow } = fixture(t);
+  await enable(true);
+
+  const first = openWindow({ ...owner, isRunning: true });
+  await settled();
+  // 1) 初始带 promptPrefix 的斜杠命令被磁盘快照跳过
+  const item = first.getState().enqueuePrompt({
+    text: "/learn OLD_ACTION",
+    promptPrefix: "<equaxis_command_instruction>\nOLD_ACTION\n</equaxis_command_instruction>"
+  });
+  await settled();
+  assert.equal(first.getState().queueRecoveryStatus[owner.id], "skipped");
+  assert.equal(fs.existsSync(file), false);
+
+  // 2) 删除命令改成纯问题后应同步清理 promptPrefix 并落盘；重启新窗口可恢复
+  first.getState().updateQueuedPrompt(owner.id, item.id, "NEW_QUESTION");
+  await settled();
+  assert.equal(first.getState().queueRecoveryStatus[owner.id], "saved");
+  assert.equal(first.getState().queuedPromptsBySession[owner.id][0].promptPrefix, undefined);
+
+  const sentPayloads = [];
+  const restarted = openWindow(
+    { ...owner, isRunning: false },
+    (text, _comments, opts) => {
+      sentPayloads.push({ text, promptPrefix: opts?.promptPrefix });
+      return true;
+    }
+  );
+  await settled();
+  assert.deepEqual(restarted.getState().queuedPromptsBySession[owner.id].map(x => x.text), ["NEW_QUESTION"]);
+  restarted.getState().setQueueHold(owner.id, null);
+  await settled();
+  await settled();
+  assert.equal(sentPayloads.length, 1);
+  assert.equal(sentPayloads[0].text, "NEW_QUESTION");
+  assert.equal(sentPayloads[0].promptPrefix, undefined);
+
+  // 3) 把纯文本项改编辑为带命令前缀的项时，queueSnapshot 返回 null 并从磁盘清除旧记录；随后插队发出重建后的载荷
+  const owner2 = { id: "s2", cwd: root, path: path.join(root, "s2.jsonl") };
+  const second = openWindow(
+    { ...owner2, isRunning: true },
+    (text, _comments, opts) => {
+      sentPayloads.push({ text, promptPrefix: opts?.promptPrefix });
+      return true;
+    }
+  );
+  await settled();
+  const item2 = second.getState().enqueuePrompt({ text: "plain follow up" });
+  await settled();
+  assert.equal(second.getState().queueRecoveryStatus[owner2.id], "saved");
+  second.getState().updateQueuedPrompt(owner2.id, item2.id, "/learn EDITED_ACTION");
+  await settled();
+  assert.equal(second.getState().queueRecoveryStatus[owner2.id], "skipped");
+
+  await second.getState().steerQueuedPrompt(owner2.id, item2.id);
+  assert.equal(sentPayloads.length, 2);
+  assert.match(sentPayloads[1].promptPrefix ?? "", /<equaxis_command_instruction>/);
+  assert.ok(sentPayloads[1].promptPrefix.includes("EDITED_ACTION"));
+});
+
+test("UX-03 (#244): recovered plain slash command queue item rebuilds command instruction on auto-dispatch", async t => {
+  const { owner, openWindow, enable } = fixture(t);
+  await enable(true);
+  const w1 = openWindow({ ...owner, isRunning: true }, () => assert.fail("unexpected send"));
+  await settled();
+  w1.getState().enqueuePrompt({ text: "/learn RECOVERED_ACTION" });
+  await settled();
+  assert.equal(w1.getState().queueRecoveryStatus[owner.id], "saved");
+
+  const sentPayloads = [];
+  const w2 = openWindow(
+    { ...owner, isRunning: false },
+    (text, _comments, opts) => {
+      sentPayloads.push({ text, promptPrefix: opts?.promptPrefix });
+      return true;
+    }
+  );
+  await settled();
+  w2.getState().setQueueHold(owner.id, null);
+  await settled();
+  assert.equal(sentPayloads.length, 1);
+  assert.equal(sentPayloads[0].text, "/learn RECOVERED_ACTION");
+  assert.match(sentPayloads[0].promptPrefix ?? "", /<equaxis_command_instruction>/);
+  assert.ok(sentPayloads[0].promptPrefix.includes("RECOVERED_ACTION"));
+});

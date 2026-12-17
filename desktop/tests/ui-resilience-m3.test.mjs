@@ -111,6 +111,10 @@ async function loadUiBundle() {
           contents: [
             'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
             'export { ComposerBox, executeComposerSubmit } from "./src/renderer/components/ComposerBox.tsx";',
+            'export { runInlineMessageEditSubmit } from "./src/renderer/store/slices/session-helpers.ts";',
+            'export { submitComposerFromBox, applyComposerAttachmentResult, readSessionAttachments, readSessionDraft } from "./src/renderer/components/composer/composer-submit.ts";',
+            'export { getComposerUiEntry, setComposerAttachmentErrors, setComposerSubmitError, isComposerSubmitting, resetAllComposerUiState } from "./src/renderer/lib/composer-ui-state.ts";',
+            'export { readBrowserFilesToAttachments, ingestDroppedDataTransfer, appendFolderAttachments } from "./src/renderer/lib/composer-attachments.ts";',
             'export { ComposerQueueDock } from "./src/renderer/components/composer/ComposerQueueDock.tsx";',
             'export { MidTurnSendModeSetting } from "./src/renderer/components/settings/MidTurnSendModeSetting.tsx";',
             'export { ChangesPane } from "./src/renderer/components/ChangesPane.tsx";',
@@ -1558,5 +1562,908 @@ test("D8: Store initDesktop 失败重置 initializedOnce 并记录 bootstrapErro
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
+  }
+});
+
+// =====================================================================
+// UX-01 & UX-02 (#244): 会话归属、失败恢复、慢文件读取与跨会话隔离
+// =====================================================================
+test("UX-01 (#244): 异步提交失败/拒绝精确恢复到原会话并保留新输入；提交中与报错不跨会话阻塞或泄漏，删除后不留僵尸键", async () => {
+  const {
+    useDesktopStore,
+    ComposerBox,
+    submitComposerFromBox,
+    getComposerUiEntry,
+    isComposerSubmitting,
+    resetAllComposerUiState
+  } = await loadUiBundle();
+
+  resetAllComposerUiState();
+  const prevState = useDesktopStore.getState();
+  const prevWindow = globalThis.window;
+
+  const attA = { id: "att-a", kind: "file", name: "a.txt", mimeType: "text/plain", size: 4, content: "AAA" };
+  const attB = { id: "att-b", kind: "file", name: "b.txt", mimeType: "text/plain", size: 4, content: "BBB" };
+
+  let resolveSendA = null;
+  let resolvePerm = null;
+  const sendCalls = [];
+  const createCalls = [];
+  let failCreate = false;
+  let createdSeq = 0;
+
+  const mockWindow = {
+    equaxis: {
+      agentSend: (payload) => {
+        sendCalls.push(payload);
+        if (payload.sessionId === "s-a" && !resolveSendA) {
+          return new Promise((resolve) => {
+            resolveSendA = resolve;
+          });
+        }
+        if (payload.sessionId === "s-plan-a") {
+          return Promise.resolve({ accepted: false, disposition: "plan rejected A" });
+        }
+        if (payload.sessionId?.startsWith("s-created-")) {
+          return Promise.resolve({ accepted: false, disposition: "created send rejected" });
+        }
+        return Promise.resolve({ accepted: false, disposition: "rejected " + payload.sessionId });
+      },
+      sessionsRead: async ({ sessionPath }) => ({
+        session: {
+          id: sessionPath.includes("s-b") ? "s-b" : "s-a",
+          path: sessionPath,
+          cwd: repoRoot,
+          name: sessionPath.includes("s-b") ? "Session B" : "Session A",
+          createdAt: "2026-12-17T00:00:00.000Z",
+          updatedAt: "2026-12-17T00:00:00.000Z",
+          messageCount: 1,
+          permissionMode: "default"
+        },
+        messages: [{ id: "m1", role: "user", text: "init", timestamp: 1 }]
+      }),
+      sessionsDelete: async ({ sessionIds }) => ({ deletedIds: sessionIds, errors: [] }),
+      sessionsCreate: async ({ cwd }) => {
+        createCalls.push(cwd);
+        if (failCreate) throw new Error("create boom");
+        createdSeq += 1;
+        const id = `s-created-${createdSeq}`;
+        return {
+          session: {
+            id,
+            path: `${id}.jsonl`,
+            cwd,
+            name: id,
+            createdAt: "2026-12-17T00:00:00.000Z",
+            updatedAt: "2026-12-17T00:00:00.000Z",
+            messageCount: 0,
+            permissionMode: "default"
+          },
+          messages: []
+        };
+      },
+      setPermissionMode: () =>
+        new Promise((resolve) => {
+          resolvePerm = resolve;
+        }),
+      approvalsList: async () => [],
+      projectsList: async () => [{ path: repoRoot, name: "repo", exists: true }],
+      sessionMetaList: async () => ({}),
+      sessionMetaSet: async () => ({})
+    }
+  };
+  globalThis.window = mockWindow;
+
+  const sA = {
+    id: "s-a", path: "s-a.jsonl", cwd: repoRoot, name: "Session A",
+    createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: false, messageCount: 1, permissionMode: "default"
+  };
+  const sB = {
+    id: "s-b", path: "s-b.jsonl", cwd: repoRoot, name: "Session B",
+    createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: false, messageCount: 1, permissionMode: "default"
+  };
+
+  try {
+    // 1. A 带附件提交 -> 切到已有草稿与附件的 B -> A 在途期间不阻塞 B，A 拒绝后精确回到 A（且保留 B、保留 A 新输入）
+    useDesktopStore.setState({
+      locale: "zh",
+      cwd: repoRoot,
+      topMode: "code",
+      registeredProjects: [{ path: repoRoot, name: "repo", exists: true }],
+      sessions: [sA, sB],
+      activeSessionId: "s-a",
+      activeSessionPath: sA.path,
+      activeSessionCwd: sA.cwd,
+      composerDraft: "msg A",
+      composerAttachments: [attA],
+      composerDraftsBySession: { "s-a": "msg A", "s-b": "draft B" },
+      composerAttachmentsBySession: { "s-a": [attA], "s-b": [attB] },
+      messagesBySession: { "s-a": [{ id: "ma", role: "user", text: "init", timestamp: 1 }], "s-b": [] },
+      reviewComments: [],
+      permissionNotice: null
+    });
+
+    const pA = submitComposerFromBox({
+      mode: "code",
+      locale: "zh",
+      fallbackSessionId: "s-a",
+      fallbackMidTurnSendMode: "queue",
+      fallbackMessagesCount: 1,
+      forceSteer: false,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      closeMenus: () => {}
+    });
+
+    // 等待 agentSend 启动
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(isComposerSubmitting("s-a"), true);
+    assert.equal(isComposerSubmitting("s-b"), false);
+
+    // 切到 B 并核对 B 可独立输入与提交（不阻塞）
+    await useDesktopStore.getState().selectSession(sB);
+    assert.equal(useDesktopStore.getState().activeSessionId, "s-b");
+    assert.equal(useDesktopStore.getState().composerDraft, "draft B");
+    assert.deepEqual(useDesktopStore.getState().composerAttachments.map((a) => a.id), ["att-b"]);
+    const htmlB = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.equal(htmlB.includes('data-testid="composer-submit-error"'), false);
+
+    // 模拟在 A 被异步拒绝前，A 后台又写入了增量输入（或先前切回时追加输入）
+    useDesktopStore.getState().setComposerDraft("extra A", "s-a");
+
+    resolveSendA({ accepted: false, disposition: "policy denied A" });
+    await pA;
+
+    const stAfter = useDesktopStore.getState();
+    // B 完全不受污染
+    assert.equal(stAfter.activeSessionId, "s-b");
+    assert.equal(stAfter.composerDraft, "draft B");
+    assert.equal(stAfter.composerDraftsBySession["s-b"], "draft B");
+    assert.deepEqual(stAfter.composerAttachments.map((a) => a.id), ["att-b"]);
+    assert.equal(stAfter.permissionNotice, null, "A 的失败不得覆盖激活会话 B 的 permissionNotice");
+    assert.equal(getComposerUiEntry("s-b").submitError, null);
+
+    // A 精确恢复原文+新输入+原附件+独立报错，且切回 A 后 ComposerBox 可见报错
+    assert.equal(stAfter.composerDraftsBySession["s-a"], "msg A\nextra A");
+    assert.deepEqual(stAfter.composerAttachmentsBySession["s-a"].map((a) => a.id), ["att-a"]);
+    assert.equal(getComposerUiEntry("s-a").submitError, "policy denied A");
+    await useDesktopStore.getState().selectSession(sA);
+    const htmlA = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.ok(htmlA.includes("policy denied A"));
+
+    // 2. 删除异步提交中的会话 A，不留僵尸键；若移除的是激活会话则主草稿清空
+    resolveSendA = null;
+    useDesktopStore.setState({
+      activeSessionId: "s-a",
+      composerDraft: "will delete",
+      composerAttachments: [attA],
+      composerDraftsBySession: { "s-a": "will delete", "s-b": "draft B" },
+      composerAttachmentsBySession: { "s-a": [attA], "s-b": [attB] }
+    });
+    const pDelete = submitComposerFromBox({
+      mode: "code",
+      locale: "zh",
+      fallbackSessionId: "s-a",
+      fallbackMidTurnSendMode: "queue",
+      fallbackMessagesCount: 1,
+      forceSteer: false,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      closeMenus: () => {}
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    await useDesktopStore.getState().deleteSession("s-a");
+    assert.equal(useDesktopStore.getState().composerDraft, "");
+    assert.equal(useDesktopStore.getState().composerAttachments.length, 0);
+    resolveSendA({ accepted: false, disposition: "deleted A error" });
+    await pDelete;
+    assert.equal(Object.hasOwn(useDesktopStore.getState().composerDraftsBySession, "s-a"), false);
+    assert.equal(Object.hasOwn(useDesktopStore.getState().composerAttachmentsBySession, "s-a"), false);
+    assert.equal(getComposerUiEntry("s-a").submitError, null);
+
+    // 3. 欢迎页（null）createSession 失败期间切到 B -> B 无污染
+    failCreate = true;
+    useDesktopStore.setState({
+      sessions: [sB],
+      activeSessionId: null,
+      activeSessionPath: null,
+      composerDraft: "welcome draft",
+      composerAttachments: [attA],
+      composerDraftsBySession: { "s-b": "draft B" },
+      composerAttachmentsBySession: { "s-b": [attB] },
+      permissionNotice: null
+    });
+    // 切换 B 在 createSession await 期间发生（先直接同步切到 B 测 catch 后防护）
+    const origCreate = mockWindow.equaxis.sessionsCreate;
+    mockWindow.equaxis.sessionsCreate = async () => {
+      await useDesktopStore.getState().selectSession(sB);
+      throw new Error("create boom");
+    };
+    await submitComposerFromBox({
+      mode: "code",
+      locale: "zh",
+      fallbackSessionId: null,
+      fallbackMidTurnSendMode: "queue",
+      fallbackMessagesCount: 0,
+      forceSteer: false,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      closeMenus: () => {}
+    });
+    assert.equal(useDesktopStore.getState().activeSessionId, "s-b");
+    assert.equal(useDesktopStore.getState().composerDraft, "draft B");
+    assert.deepEqual(useDesktopStore.getState().composerAttachments.map((a) => a.id), ["att-b"]);
+    assert.equal(getComposerUiEntry("s-b").submitError, null);
+    assert.equal(useDesktopStore.getState().permissionNotice, null);
+
+    // 4. 欢迎页 createSession 成功建出 S1 但随后 agentSend 拒绝 -> 恢复到 S1，不污染 B
+    failCreate = false;
+    mockWindow.equaxis.sessionsCreate = origCreate;
+    useDesktopStore.setState({
+      sessions: [sB],
+      activeSessionId: null,
+      activeSessionPath: null,
+      composerDraft: "new welcome task",
+      composerAttachments: [attA],
+      composerDraftsBySession: { "s-b": "draft B" },
+      composerAttachmentsBySession: { "s-b": [attB] },
+      permissionNotice: null
+    });
+    await submitComposerFromBox({
+      mode: "code",
+      locale: "zh",
+      fallbackSessionId: null,
+      fallbackMidTurnSendMode: "queue",
+      fallbackMessagesCount: 0,
+      forceSteer: false,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      closeMenus: () => {}
+    });
+    assert.equal(useDesktopStore.getState().activeSessionId, "s-created-1");
+    assert.equal(useDesktopStore.getState().composerDraft, "new welcome task");
+    assert.deepEqual(useDesktopStore.getState().composerAttachments.map((a) => a.id), ["att-a"]);
+    assert.equal(useDesktopStore.getState().composerDraftsBySession["s-b"], "draft B");
+
+    // 5. /plan + body 在 A 提交、setPermissionMode 异步期间切到 B -> 发送仍归属 A 且绝不清空或发往 B
+    const sPlanA = { ...sA, id: "s-plan-a", path: "s-plan-a.jsonl" };
+    useDesktopStore.setState({
+      sessions: [sPlanA, sB],
+      activeSessionId: "s-plan-a",
+      activeSessionPath: sPlanA.path,
+      composerDraft: "/plan analyze carefully",
+      composerAttachments: [],
+      composerDraftsBySession: { "s-plan-a": "/plan analyze carefully", "s-b": "draft B" },
+      composerAttachmentsBySession: { "s-plan-a": [], "s-b": [attB] },
+      permissionMode: "default",
+      permissionNotice: null
+    });
+    const sendLenBeforePlan = sendCalls.length;
+    const pPlan = submitComposerFromBox({
+      mode: "code",
+      locale: "zh",
+      fallbackSessionId: "s-plan-a",
+      fallbackMidTurnSendMode: "queue",
+      fallbackMessagesCount: 1,
+      forceSteer: false,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      closeMenus: () => {}
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    await useDesktopStore.getState().selectSession(sB);
+    resolvePerm({ ok: true, mode: "plan" });
+    await pPlan;
+    assert.equal(sendCalls.length, sendLenBeforePlan + 1);
+    assert.equal(sendCalls[sendLenBeforePlan].sessionId, "s-plan-a");
+    assert.equal(useDesktopStore.getState().activeSessionId, "s-b");
+    assert.equal(useDesktopStore.getState().composerDraft, "draft B");
+    assert.equal(useDesktopStore.getState().composerDraftsBySession["s-plan-a"], "/plan analyze carefully");
+  } finally {
+    resetAllComposerUiState();
+    globalThis.window = prevWindow;
+    useDesktopStore.setState({
+      locale: prevState.locale,
+      cwd: prevState.cwd,
+      registeredProjects: prevState.registeredProjects,
+      sessions: prevState.sessions,
+      activeSessionId: prevState.activeSessionId,
+      activeSessionPath: prevState.activeSessionPath,
+      activeSessionCwd: prevState.activeSessionCwd,
+      composerDraft: prevState.composerDraft,
+      composerAttachments: prevState.composerAttachments,
+      composerDraftsBySession: prevState.composerDraftsBySession,
+      composerAttachmentsBySession: prevState.composerAttachmentsBySession,
+      messagesBySession: prevState.messagesBySession,
+      permissionMode: prevState.permissionMode,
+      permissionNotice: prevState.permissionNotice
+    });
+  }
+});
+
+test("UX-02 (#244): 慢文件读取/拖放/目录添加完成后切到他会话不串入附件、不覆盖错误、不抢焦点，原会话已删则丢弃", async () => {
+  const {
+    useDesktopStore,
+    ComposerBox,
+    applyComposerAttachmentResult,
+    readSessionAttachments,
+    readBrowserFilesToAttachments,
+    getComposerUiEntry,
+    setComposerAttachmentErrors,
+    resetAllComposerUiState
+  } = await loadUiBundle();
+
+  resetAllComposerUiState();
+  const prevState = useDesktopStore.getState();
+  const prevWindow = globalThis.window;
+
+  let focusCalls = 0;
+  let scheduledRaf = null;
+  globalThis.window = {
+    equaxis: {
+      sessionsDelete: async ({ sessionIds }) => ({ deletedIds: sessionIds, errors: [] }),
+      projectsList: async () => [{ path: repoRoot, name: "repo", exists: true }],
+      approvalsList: async () => []
+    },
+    requestAnimationFrame: (cb) => {
+      scheduledRaf = cb;
+      cb();
+      return 1;
+    }
+  };
+
+  const sA = {
+    id: "att-sa", path: "att-sa.jsonl", cwd: repoRoot, name: "A",
+    createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: false, messageCount: 0, permissionMode: "default"
+  };
+  const sB = {
+    id: "att-sb", path: "att-sb.jsonl", cwd: repoRoot, name: "B",
+    createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: false, messageCount: 0, permissionMode: "default"
+  };
+
+  try {
+    useDesktopStore.setState({
+      locale: "zh",
+      sessions: [sA, sB],
+      activeSessionId: "att-sa",
+      composerAttachments: [],
+      composerAttachmentsBySession: { "att-sa": [], "att-sb": [] }
+    });
+    setComposerAttachmentErrors("att-sb", ["existing B attach error"]);
+
+    // 模拟在 A 投放文件并开始异步读取（包含一个可读文本文件与一个超限/错误文件触发 errors）
+    const slowFile = {
+      name: "slow.txt",
+      type: "text/plain",
+      size: 12,
+      text: async () => {
+        // 读取期间用户切到 B
+        useDesktopStore.setState({
+          activeSessionId: "att-sb",
+          composerAttachments: useDesktopStore.getState().composerAttachmentsBySession["att-sb"] ?? []
+        });
+        return "slow content";
+      }
+    };
+    const badFile = new File(["x"], "huge.bin", { type: "application/octet-stream" });
+    Object.defineProperty(badFile, "size", { value: 30 * 1024 * 1024 });
+
+    const res = await readBrowserFilesToAttachments(
+      [slowFile, badFile],
+      readSessionAttachments(useDesktopStore.getState(), "att-sa"),
+      "zh"
+    );
+    applyComposerAttachmentResult({
+      res,
+      originId: "att-sa",
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      focusTextarea: () => {
+        focusCalls += 1;
+      }
+    });
+
+    const st = useDesktopStore.getState();
+    assert.equal(st.activeSessionId, "att-sb");
+    assert.equal(st.composerAttachments.length, 0, "B 不得收到 A 的延迟附件");
+    assert.equal((st.composerAttachmentsBySession["att-sb"] ?? []).length, 0);
+    assert.deepEqual(
+      getComposerUiEntry("att-sb").attachmentErrors,
+      ["existing B attach error"],
+      "A 的附件报错不得覆盖 B 原有报错"
+    );
+    assert.equal(focusCalls, 0, "切到 B 后不得触发抢焦点");
+    assert.equal(scheduledRaf, null);
+
+    // 验证 A 收到了附件和 A 自己的报错，切回 A 正确渲染
+    assert.equal(st.composerAttachmentsBySession["att-sa"].length, 1);
+    assert.equal(st.composerAttachmentsBySession["att-sa"][0].name, "slow.txt");
+    assert.equal(getComposerUiEntry("att-sa").attachmentErrors.length, 1);
+    useDesktopStore.setState({
+      activeSessionId: "att-sa",
+      composerAttachments: st.composerAttachmentsBySession["att-sa"]
+    });
+    const htmlBackA = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.ok(htmlBackA.includes("slow.txt"));
+    assert.ok(htmlBackA.includes("huge.bin"));
+
+    // 原会话 A 在读取完成前已关闭/删除：不得残留僵尸键
+    await useDesktopStore.getState().deleteSession("att-sa");
+    assert.equal(useDesktopStore.getState().composerAttachments.length, 0);
+    applyComposerAttachmentResult({
+      res: {
+        added: [{ id: "att-late", kind: "file", name: "late.txt", mimeType: "text/plain", size: 4, content: "late" }],
+        errors: ["late error"]
+      },
+      originId: "att-sa",
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      focusTextarea: () => {
+        focusCalls += 1;
+      }
+    });
+    assert.equal(Object.hasOwn(useDesktopStore.getState().composerAttachmentsBySession, "att-sa"), false);
+    assert.equal(useDesktopStore.getState().composerAttachments.length, 0);
+    assert.equal(focusCalls, 0);
+  } finally {
+    resetAllComposerUiState();
+    globalThis.window = prevWindow;
+    useDesktopStore.setState({
+      locale: prevState.locale,
+      sessions: prevState.sessions,
+      activeSessionId: prevState.activeSessionId,
+      composerAttachments: prevState.composerAttachments,
+      composerAttachmentsBySession: prevState.composerAttachmentsBySession
+    });
+  }
+});
+
+// =====================================================================
+// UX-03 ~ UX-06 (#244): 队列/历史编辑重建指令、首条 /compact 防清空、拒发改稿保护
+// =====================================================================
+test("UX-03 (#244): 排队 /learn 编辑为普通问题/其他命令后插队与自动出队均按最终文本重建指令并保留附件", async () => {
+  const {
+    useDesktopStore,
+    ComposerQueueDock,
+    executeComposerSubmit
+  } = await loadUiBundle();
+
+  const prevState = useDesktopStore.getState();
+  const prevWindow = globalThis.window;
+  const sentCalls = [];
+  globalThis.window = {
+    equaxis: {
+      agentSend: async (payload) => {
+        sentCalls.push(payload);
+        return { accepted: true, disposition: "started" };
+      }
+    }
+  };
+
+  const session = {
+    id: "ux03-s1",
+    path: "ux03-s1.jsonl",
+    cwd: repoRoot,
+    name: "UX03",
+    createdAt: "2026-12-17T00:00:00.000Z",
+    updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: true,
+    messageCount: 1,
+    permissionMode: "default"
+  };
+
+  try {
+    useDesktopStore.setState({
+      locale: "zh",
+      cwd: repoRoot,
+      sessions: [session],
+      activeSessionId: session.id,
+      streamingSessionIds: [session.id],
+      queuedPromptsBySession: {},
+      queueHolds: {},
+      approvals: [],
+      backgroundTasks: null,
+      backgroundTasksStale: false,
+      queueRecoveryEnabled: null,
+      queueRecoveryFailed: false,
+      reviewComments: [],
+      settings: { ...prevState.settings, code: { ...prevState.settings.code, midTurnSendMode: "queue" } }
+    });
+
+    // 1. 携带图片+文本附件入队 /learn OLD_ACTION，生成完整 promptPrefix
+    await executeComposerSubmit({
+      mode: "code",
+      locale: "zh",
+      isRunning: true,
+      midTurnSendMode: "queue",
+      activeSessionId: session.id,
+      activeMessagesCount: 1,
+      composerDraft: "/learn OLD_ACTION",
+      attachments: [
+        { id: "f1", kind: "file", name: "note.txt", mimeType: "text/plain", size: 5, content: "NOTES" },
+        { id: "img1", kind: "image", name: "p.png", mimeType: "image/png", size: 4, data: "QUJD", previewUrl: "data:image/png;base64,QUJD" }
+      ],
+      reviewCommentsCount: 0,
+      setComposerDraft: () => {},
+      setAttachments: () => {},
+      setAttachmentErrors: () => {},
+      setSubmitError: () => {},
+      closeMenus: () => {},
+      sendPrompt: useDesktopStore.getState().sendPrompt,
+      enqueuePrompt: useDesktopStore.getState().enqueuePrompt,
+      compactSession: useDesktopStore.getState().compactSession,
+      setPermissionMode: useDesktopStore.getState().setPermissionMode
+    });
+
+    const qItem = useDesktopStore.getState().queuedPromptsBySession[session.id][0];
+    assert.ok(qItem.promptPrefix.includes("<equaxis_command_instruction>"));
+    assert.ok(qItem.promptPrefix.includes("OLD_ACTION"));
+    assert.ok(qItem.promptPrefix.includes('<attached_file name="note.txt"'));
+
+    // 渲染态校验（image 附件计入 extras，/learn 被改为普通问题）
+    const dockHtml = renderToStaticMarkup(
+      React.createElement(ComposerQueueDock, {
+        sessionId: session.id,
+        items: [qItem],
+        isRunning: true,
+        locale: "zh",
+        onSteer: () => {},
+        onUpdate: () => {},
+        onRemove: () => {}
+      })
+    );
+    assert.ok(dockHtml.includes(`data-testid="composer-queue-item-${qItem.id}"`));
+    assert.ok(dockHtml.includes("附件"));
+
+    useDesktopStore.getState().updateQueuedPrompt(session.id, qItem.id, "NEW_QUESTION");
+    const edited = useDesktopStore.getState().queuedPromptsBySession[session.id][0];
+    assert.equal(edited.text, "NEW_QUESTION");
+    assert.equal(edited.promptPrefix.includes("OLD_ACTION"), false);
+    assert.equal(edited.promptPrefix.includes("<equaxis_command_instruction>"), false);
+    assert.ok(edited.promptPrefix.includes('<attached_file name="note.txt"'));
+
+    // 2. 插队 steer 发送 -> 请求不得含旧命令模板或 OLD_ACTION，但必须保留附件与图片
+    const steerOk = await useDesktopStore.getState().steerQueuedPrompt(session.id, qItem.id);
+    assert.equal(steerOk, true);
+    assert.equal(sentCalls[0].message.includes("OLD_ACTION"), false);
+    assert.equal(sentCalls[0].message.includes("<equaxis_command_instruction>"), false);
+    assert.ok(sentCalls[0].message.includes("NEW_QUESTION"));
+    assert.ok(sentCalls[0].message.includes('<attached_file name="note.txt"'));
+    assert.equal(sentCalls[0].images?.[0]?.data, "QUJD");
+
+    // 3. 排队 /learn OLD_2 后改为 /grill-me NEW_TOPIC，回合结束后自动出队应发新命令
+    const q2 = useDesktopStore.getState().enqueuePrompt({
+      text: "/learn OLD_2",
+      promptPrefix: "<equaxis_command_instruction>\nOLD_2\n</equaxis_command_instruction>"
+    });
+    useDesktopStore.getState().updateQueuedPrompt(session.id, q2.id, "/grill-me NEW_TOPIC");
+    useDesktopStore.getState().handleAgentEvent({ type: "agent_end", sessionId: session.id });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(sentCalls.length, 2);
+    assert.equal(sentCalls[1].message.includes("OLD_2"), false);
+    assert.ok(sentCalls[1].message.includes("NEW_TOPIC"));
+    assert.ok(sentCalls[1].message.includes("<equaxis_command_instruction>"));
+  } finally {
+    globalThis.window = prevWindow;
+    useDesktopStore.setState({
+      locale: prevState.locale,
+      cwd: prevState.cwd,
+      sessions: prevState.sessions,
+      activeSessionId: prevState.activeSessionId,
+      streamingSessionIds: prevState.streamingSessionIds,
+      queuedPromptsBySession: prevState.queuedPromptsBySession,
+      queueHolds: prevState.queueHolds,
+      approvals: prevState.approvals,
+      backgroundTasks: prevState.backgroundTasks,
+      backgroundTasksStale: prevState.backgroundTasksStale,
+      queueRecoveryEnabled: prevState.queueRecoveryEnabled,
+      queueRecoveryFailed: prevState.queueRecoveryFailed,
+      settings: prevState.settings
+    });
+  }
+});
+
+test("UX-04, UX-05 & UX-06 (#244): 历史编辑重建指令、首条 /compact 不清空会话、拒发/失败/超时保留改稿", async () => {
+  const {
+    useDesktopStore,
+    runInlineMessageEditSubmit
+  } = await loadUiBundle();
+
+  const prevState = useDesktopStore.getState();
+  const prevWindow = globalThis.window;
+
+  const sentCalls = [];
+  const rewindCalls = [];
+  const abortCalls = [];
+  const compactCalls = [];
+  const permCalls = [];
+  let rejectSendDisposition = null;
+  let rewindThrow = false;
+  let fullHistoryFromDisk = null;
+
+  globalThis.window = {
+    equaxis: {
+      agentAbort: async (p) => {
+        abortCalls.push(p);
+      },
+      sessionsRead: async ({ sessionPath }) => ({
+        session: {
+          id: "ux04-s1", path: sessionPath, cwd: repoRoot, name: "UX04",
+          createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+          messageCount: (fullHistoryFromDisk ?? []).length, permissionMode: "default"
+        },
+        messages: fullHistoryFromDisk ?? []
+      }),
+      sessionRewind: async (params) => {
+        rewindCalls.push(params);
+        if (rewindThrow) throw new Error("rewind io failed");
+        const cur = fullHistoryFromDisk ?? useDesktopStore.getState().messagesBySession[params.sessionId] ?? [];
+        const kept = params.targetMessageId
+          ? cur.slice(0, cur.findIndex((m) => m.entryId === params.targetMessageId) + 1)
+          : [];
+        return {
+          detail: {
+            session: {
+              id: params.sessionId, path: "ux04-s1.jsonl", cwd: repoRoot, name: "UX04",
+              createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+              messageCount: kept.length, permissionMode: "default"
+            },
+            messages: kept
+          }
+        };
+      },
+      agentCompact: async (p) => {
+        compactCalls.push(p);
+        return { ok: true };
+      },
+      setPermissionMode: async ({ mode }) => {
+        permCalls.push(mode);
+        return { ok: true, mode };
+      },
+      agentSend: async (p) => {
+        sentCalls.push(p);
+        if (rejectSendDisposition) {
+          const msg = rejectSendDisposition;
+          rejectSendDisposition = null;
+          return { accepted: false, disposition: msg };
+        }
+        return { accepted: true, disposition: "started" };
+      }
+    }
+  };
+
+  const session = {
+    id: "ux04-s1", path: "ux04-s1.jsonl", cwd: repoRoot, name: "UX04",
+    createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: false, messageCount: 2, permissionMode: "default"
+  };
+  const learnCmdPrefix = "<equaxis_command_instruction>\nlearn template\n\nOLD_PARAM\n</equaxis_command_instruction>";
+  const fileAttachPrefix = '<attached_file name="demo.ts" path="demo.ts" reference="local_path" />';
+
+  try {
+    // -------- UX-05: 首条消息改为 /compact（含运行中、/learn 首条、带前置瞬态 system 提示） --------
+    const learnUser1 = {
+      id: "u1", entryId: "e-u1", role: "user", text: "/learn foo",
+      promptPrefix: learnCmdPrefix, timestamp: 100
+    };
+    const asst1 = { id: "a1", entryId: "e-a1", role: "assistant", text: "ans 1", timestamp: 200 };
+    const sysLocalNotice = { id: "sys-local", role: "system", text: "transient notice", timestamp: 50 };
+
+    for (const msgs of [
+      [{ id: "u1", entryId: "e-u1", role: "user", text: "hello", timestamp: 100 }, asst1],
+      [learnUser1, asst1],
+      [sysLocalNotice, { id: "u1", entryId: "e-u1", role: "user", text: "hello", timestamp: 100 }, asst1]
+    ]) {
+      const runningSess = { ...session, isRunning: true };
+      useDesktopStore.setState({
+        locale: "zh",
+        cwd: repoRoot,
+        sessions: [runningSess],
+        activeSessionId: session.id,
+        streamingSessionIds: [session.id],
+        messagesBySession: { [session.id]: msgs },
+        messageWindowBySession: { [session.id]: { hasMoreBefore: false, hasMoreAfter: false } },
+        permissionNotice: null
+      });
+      const ok = await useDesktopStore.getState().rewindAndResendMessage(session.id, "u1", "/compact");
+      assert.equal(ok, false);
+      assert.equal(abortCalls.length, 0, "空历史 /compact 拦截不应提前中止运行中回合");
+      assert.equal(rewindCalls.length, 0, "空历史 /compact 不得调用 sessionRewind");
+      assert.equal(compactCalls.length, 0);
+      assert.equal(useDesktopStore.getState().messagesBySession[session.id].length, msgs.length);
+      assert.match(useDesktopStore.getState().permissionNotice ?? "", /暂无消息记录/);
+    }
+
+    // 对照：第二条消息或分页前置确有历史时，/compact 正常回退并执行压缩
+    const u2 = { id: "u2", entryId: "e-u2", role: "user", text: "second", timestamp: 300 };
+    const a2 = { id: "a2", entryId: "e-a2", role: "assistant", text: "ans 2", timestamp: 400 };
+    fullHistoryFromDisk = [learnUser1, asst1, u2, a2];
+    useDesktopStore.setState({
+      sessions: [session],
+      streamingSessionIds: [],
+      messagesBySession: { [session.id]: [u2, a2] },
+      messageWindowBySession: { [session.id]: { hasMoreBefore: true, hasMoreAfter: false } },
+      permissionNotice: null
+    });
+    const pagedCompactOk = await useDesktopStore.getState().rewindAndResendMessage(session.id, "u2", "/compact");
+    assert.equal(pagedCompactOk, true);
+    assert.equal(rewindCalls.length, 1);
+    assert.equal(rewindCalls[0].targetMessageId, "e-a1");
+    assert.equal(compactCalls.length, 1);
+    assert.equal(useDesktopStore.getState().messagesBySession[session.id].length, 2);
+
+    // 即使标记 hasMoreBefore=true 但磁盘全量确无前置消息时，sessionsRead 核对后仍拦截在 sessionRewind 之前
+    fullHistoryFromDisk = [learnUser1, asst1];
+    useDesktopStore.setState({
+      sessions: [session],
+      messagesBySession: { [session.id]: [learnUser1, asst1] },
+      messageWindowBySession: { [session.id]: { hasMoreBefore: true, hasMoreAfter: false } },
+      permissionNotice: null
+    });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u1", "/compact"), false);
+    assert.equal(rewindCalls.length, 1);
+    assert.match(useDesktopStore.getState().permissionNotice ?? "", /暂无消息记录/);
+
+    // -------- UX-04: 编辑历史 /learn 的 5 种场景与空校验 --------
+    rewindCalls.length = 0;
+    sentCalls.length = 0;
+    permCalls.length = 0;
+    const baseMsgs = () => [
+      { id: "u-pre", entryId: "e-pre", role: "user", text: "pre", timestamp: 10 },
+      { id: "a-pre", entryId: "e-apre", role: "assistant", text: "a-pre", timestamp: 20 },
+      {
+        id: "u-learn", entryId: "e-learn", role: "user", text: "/learn OLD_PARAM",
+        promptPrefix: `${learnCmdPrefix}\n\n${fileAttachPrefix}`,
+        attachments: [{ kind: "file", name: "demo.ts", path: "demo.ts", referenceOnly: true }],
+        timestamp: 30
+      }
+    ];
+    fullHistoryFromDisk = baseMsgs();
+    useDesktopStore.setState({
+      sessions: [session],
+      messagesBySession: { [session.id]: baseMsgs() },
+      messageWindowBySession: { [session.id]: { hasMoreBefore: false, hasMoreAfter: false } }
+    });
+
+    // 无附件 /learn 改空应被拒
+    const emptyOnlyMsgs = [
+      { id: "u-plain-learn", entryId: "e-pl", role: "user", text: "/learn ONLY", promptPrefix: learnCmdPrefix, timestamp: 30 }
+    ];
+    useDesktopStore.setState({ messagesBySession: { [session.id]: emptyOnlyMsgs } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-plain-learn", "   "), false);
+    assert.equal(rewindCalls.length, 0);
+
+    // 1) 删除命令 -> 清除旧命令块，保留文件附件
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-learn", "PLAIN_QUESTION"), true);
+    useDesktopStore.getState().handleAgentEvent({ sessionId: session.id, type: "status", isRunning: false });
+    assert.equal(sentCalls[0].message.includes("OLD_PARAM"), false);
+    assert.equal(sentCalls[0].message.includes("<equaxis_command_instruction>"), false);
+    assert.ok(sentCalls[0].message.includes("PLAIN_QUESTION"));
+    assert.ok(sentCalls[0].message.includes(fileAttachPrefix));
+
+    // 2) 换无前缀命令 /plan -> 清除旧 /learn 并切 plan
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-learn", "/plan NEW_PLAN"), true);
+    useDesktopStore.getState().handleAgentEvent({ sessionId: session.id, type: "status", isRunning: false });
+    assert.deepEqual(permCalls, ["plan"]);
+    assert.equal(sentCalls[1].message.includes("OLD_PARAM"), false);
+    assert.equal(sentCalls[1].message.includes("<equaxis_command_instruction>"), false);
+    assert.ok(sentCalls[1].message.includes("/plan NEW_PLAN"));
+
+    // 3) 换为 /grill-me NEW_TOPIC -> 新命令块替换旧块
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-learn", "/grill-me NEW_TOPIC"), true);
+    useDesktopStore.getState().handleAgentEvent({ sessionId: session.id, type: "status", isRunning: false });
+    assert.equal(sentCalls[2].message.includes("OLD_PARAM"), false);
+    assert.ok(sentCalls[2].message.includes("NEW_TOPIC"));
+    assert.ok(sentCalls[2].message.includes("<equaxis_command_instruction>"));
+
+    // 4) 只改参数 /learn UPDATED_PARAM
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-learn", "/learn UPDATED_PARAM"), true);
+    useDesktopStore.getState().handleAgentEvent({ sessionId: session.id, type: "status", isRunning: false });
+    assert.equal(sentCalls[3].message.includes("OLD_PARAM"), false);
+    assert.ok(sentCalls[3].message.includes("UPDATED_PARAM"));
+
+    // 5) 原样重试
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-learn", "/learn OLD_PARAM"), true);
+    useDesktopStore.getState().handleAgentEvent({ sessionId: session.id, type: "status", isRunning: false });
+    assert.ok(sentCalls[4].message.includes("OLD_PARAM"));
+    assert.ok(sentCalls[4].message.includes("<equaxis_command_instruction>"));
+
+    // -------- UX-06: 被拒绝 / 失败 / 超时时保留改稿和恢复入口且绝不自动重发 --------
+    // 6a) 消息仍在时（如首条 /compact 拦截或 rewind 抛出） -> 保持 editingMessageId 不关闭
+    let editingId = "u1";
+    let settledCount = 0;
+    useDesktopStore.setState({
+      messagesBySession: { [session.id]: [{ id: "u1", entryId: "e-u1", role: "user", text: "hi", timestamp: 1 }] }
+    });
+    const rejectedBeforeRewind = await runInlineMessageEditSubmit({
+      sessionId: session.id,
+      messageId: "u1",
+      nextText: "/compact",
+      rewindAndResendMessage: useDesktopStore.getState().rewindAndResendMessage,
+      getMessagesForSession: (sid) => useDesktopStore.getState().messagesBySession[sid],
+      setEditingMessageId: (upd) => { editingId = upd(editingId); },
+      onSettled: () => { settledCount += 1; }
+    });
+    assert.equal(rejectedBeforeRewind, false);
+    assert.equal(settledCount, 1);
+    assert.equal(editingId, "u1", "拦截返回 false 且消息未删除时不得关闭行内编辑器");
+
+    const thrownRes = await runInlineMessageEditSubmit({
+      sessionId: session.id,
+      messageId: "u1",
+      nextText: "timeout draft",
+      rewindAndResendMessage: async () => { throw new Error("timeout"); },
+      getMessagesForSession: (sid) => useDesktopStore.getState().messagesBySession[sid],
+      setEditingMessageId: (upd) => { editingId = upd(editingId); },
+      onSettled: () => { settledCount += 1; }
+    });
+    assert.equal(thrownRes, false);
+    assert.equal(settledCount, 2);
+    assert.equal(editingId, "u1", "异常/超时且消息仍在时不得关闭行内编辑器");
+
+    // 6a-2) sessionRewind 自身抛错（未回滚） -> 真实 rewindAndResendMessage 返回 false 且保留编辑框
+    rewindThrow = true;
+    editingId = "u-learn";
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    const rewindFailRes = await runInlineMessageEditSubmit({
+      sessionId: session.id,
+      messageId: "u-learn",
+      nextText: "DRAFT_BEFORE_REWIND_FAIL",
+      rewindAndResendMessage: useDesktopStore.getState().rewindAndResendMessage,
+      getMessagesForSession: (sid) => useDesktopStore.getState().messagesBySession[sid],
+      setEditingMessageId: (upd) => { editingId = upd(editingId); },
+      onSettled: () => { settledCount += 1; }
+    });
+    rewindThrow = false;
+    assert.equal(rewindFailRes, false);
+    assert.equal(editingId, "u-learn");
+
+    // 6b) sessionRewind 成功删掉消息后，agentSend 被 policy 拒绝 -> 改稿回填到底部草稿框，不得自动重发
+    const sentBeforeDeny = sentCalls.length;
+    editingId = "u-learn";
+    rejectSendDisposition = "denied after rewind";
+    useDesktopStore.setState({
+      composerDraft: "",
+      composerDraftsBySession: {},
+      messagesBySession: { [session.id]: baseMsgs() }
+    });
+    const deniedAfterRewind = await runInlineMessageEditSubmit({
+      sessionId: session.id,
+      messageId: "u-learn",
+      nextText: "REVISED_MUST_SURVIVE",
+      rewindAndResendMessage: useDesktopStore.getState().rewindAndResendMessage,
+      getMessagesForSession: (sid) => useDesktopStore.getState().messagesBySession[sid],
+      setEditingMessageId: (upd) => { editingId = upd(editingId); },
+      onSettled: () => { settledCount += 1; }
+    });
+    assert.equal(deniedAfterRewind, false);
+    assert.equal(sentCalls.length, sentBeforeDeny + 1, "不得自动重发");
+    assert.equal(editingId, null, "气泡已回退移除时清理悬空编辑态并退回到底部草稿");
+    assert.equal(useDesktopStore.getState().composerDraft, "REVISED_MUST_SURVIVE");
+    assert.equal(useDesktopStore.getState().composerDraftsBySession[session.id], "REVISED_MUST_SURVIVE");
+  } finally {
+    globalThis.window = prevWindow;
+    useDesktopStore.setState({
+      locale: prevState.locale,
+      cwd: prevState.cwd,
+      sessions: prevState.sessions,
+      activeSessionId: prevState.activeSessionId,
+      streamingSessionIds: prevState.streamingSessionIds,
+      messagesBySession: prevState.messagesBySession,
+      messageWindowBySession: prevState.messageWindowBySession,
+      composerDraft: prevState.composerDraft,
+      composerDraftsBySession: prevState.composerDraftsBySession,
+      permissionMode: prevState.permissionMode,
+      permissionNotice: prevState.permissionNotice
+    });
   }
 });

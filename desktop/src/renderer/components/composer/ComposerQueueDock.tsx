@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronUp, CornerUpLeft, ListOrdered, Pause, Pencil, Play, Trash2, X } from "lucide-react";
 import { useT, type Locale, type TranslatorFn } from "../../lib/i18n";
-import type { QueuedPromptItem, QueueHold } from "../../lib/prompt-queue";
+import { hasQueuedPromptExtras, type QueuedPromptItem, type QueueHold } from "../../lib/prompt-queue";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 
 function resolveQueueLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {
@@ -94,10 +94,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
 
   const commitEdit = (item: QueuedPromptItem) => {
     const trimmed = editDraft.trim();
-    const hasExtras = Boolean(
-      item.reviewComments?.length || item.images?.length || item.displayAttachments?.length || item.promptPrefix
-    );
-    if (!trimmed && !hasExtras) return;
+    if (!trimmed && !hasQueuedPromptExtras(item)) return;
     onUpdate(item.id, trimmed);
     setEditingId(null);
     setEditDraft("");
@@ -158,7 +155,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
         {items.map((item, idx) => {
           const isEditing = editingId === item.id;
           const extras = summarizeItemExtras(item, t);
-          const hasExtras = Boolean(extras || item.promptPrefix);
+          const hasExtras = hasQueuedPromptExtras(item);
           const canSaveEdit = Boolean(editDraft.trim() || hasExtras);
           const previewText = item.text.trim() || t("queue.attachmentsOnly");
 

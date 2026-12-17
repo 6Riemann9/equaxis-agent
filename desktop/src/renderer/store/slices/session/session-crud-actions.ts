@@ -6,7 +6,9 @@ import type {
   TopNavMode
 } from "@shared/protocol";
 import { clearSessionTransientActivity } from "../../../lib/agent-activity";
+import { clearComposerUiState, getSessionLastSendError } from "../../../lib/composer-ui-state";
 import { getDesktopClient, syncDesktopWindowScope } from "../../../lib/client";
+import { createTranslator } from "../../../lib/i18n";
 import { resolveEffectiveProjectDefault } from "../../../lib/model-identity";
 import {
   resolveEffectiveDefaultPermissionMode,
@@ -31,19 +33,23 @@ import {
 import { isSwarmWorkerSession, parseSwarmWorkerSession, resolveSwarmCwd } from "../../../lib/swarm-sessions";
 import { createSidebarWorkspaceFilter, isInternalCompanionWorkspacePath } from "../../../lib/sidebar-projects";
 import { parseCompositeSlashCommands } from "../../../lib/slash-commands";
+import { sanitizeUserFacingError } from "../../../lib/sanitize-notice";
 import { removeSessionAccess, touchSessionAccess } from "../../session-retention";
 import { persistLastSessionState } from "../last-session-state";
 import { persistPaneLayout } from "../layout-slice";
 import { commitSessionCacheUpdate, removeStreamingId } from "../session-cache-helpers";
 import {
+  buildRewindEffectivePrefix,
   collectOpenVisibleSessionIds,
   emptyWorkspaceScopedCaches,
   extractReplayPayloadFromMessage,
   fetchVisibleApprovals,
   filterApprovalsForSession,
+  findPrevPersistedMessage,
+  hasNonCommandMessageExtras,
   mergeServerSessionsWithLocal,
   resolvePersistedMessageIndex,
-  stripCommandInstructionBlocks
+  restoreDraftAfterFailedRewind
 } from "../session-helpers";
 import {
   normalizeClientPath,
@@ -1151,6 +1157,7 @@ export function createSessionCrudActions(deps: {
       storeEpochs.sessionsRefresh += 1;
       streamBuffer.clearSessionPendingDeltas(sessionId);
       clearSessionTransientActivity(sessionId);
+      clearComposerUiState(sessionId);
       lastEventAtBySession.delete(sessionId);
       explicitSessionPermissionModes.delete(sessionId);
       manuallyAbortedSessions.delete(sessionId);
@@ -1158,18 +1165,11 @@ export function createSessionCrudActions(deps: {
       removeLocalSessionMode(sessionId);
       const wasActiveBeforeDelete = get().activeSessionId === sessionId;
       set((state) => {
-        const nextMeta = { ...state.sessionMeta };
-        delete nextMeta[sessionId];
-        const nextMessages = { ...state.messagesBySession };
-        delete nextMessages[sessionId];
-        const nextWindow = { ...(state.messageWindowBySession ?? {}) };
-        delete nextWindow[sessionId];
-        const nextDrafts = { ...state.composerDraftsBySession };
-        delete nextDrafts[sessionId];
-        const nextAttachments = { ...state.composerAttachmentsBySession };
-        delete nextAttachments[sessionId];
-        const nextTaskGraphs = { ...state.taskGraphsBySession };
-        delete nextTaskGraphs[sessionId];
+        const omit = <T,>(rec: Record<string, T> | undefined) => {
+          const next = { ...(rec ?? {}) };
+          delete next[sessionId];
+          return next;
+        };
         const isRemovingActive = state.activeSessionId === sessionId;
         const leafPane = makeSessionPaneId(sessionId);
         let nextPaneLayout = state.paneLayout;
@@ -1183,12 +1183,12 @@ export function createSessionCrudActions(deps: {
         }
         return {
           sessions: state.sessions.filter((s) => s.id !== sessionId),
-          sessionMeta: nextMeta,
-          messagesBySession: nextMessages,
-          messageWindowBySession: nextWindow,
-          composerDraftsBySession: nextDrafts,
-          composerAttachmentsBySession: nextAttachments,
-          taskGraphsBySession: nextTaskGraphs,
+          sessionMeta: omit(state.sessionMeta),
+          messagesBySession: omit(state.messagesBySession),
+          messageWindowBySession: omit(state.messageWindowBySession),
+          composerDraftsBySession: omit(state.composerDraftsBySession),
+          composerAttachmentsBySession: omit(state.composerAttachmentsBySession),
+          taskGraphsBySession: omit(state.taskGraphsBySession),
           queuedPromptsBySession: clearSessionQueueFromMap(state.queuedPromptsBySession, sessionId),
           queueHolds: clearQueueHold(state.queueHolds, sessionId),
           sessionAccessOrder: removeSessionAccess(state.sessionAccessOrder, sessionId),
@@ -1196,7 +1196,7 @@ export function createSessionCrudActions(deps: {
           activeSessionId: isRemovingActive ? null : state.activeSessionId,
           activeSessionPath: isRemovingActive ? null : state.activeSessionPath,
           activeSessionCwd: isRemovingActive ? state.cwd : state.activeSessionCwd,
-          ...(isRemovingActive ? { activeSwarmId: null, selectedWorkerDiff: null } : {}),
+          ...(isRemovingActive ? { composerDraft: "", composerAttachments: [], activeSwarmId: null, selectedWorkerDiff: null } : {}),
           lastActiveSessionByMode: {
             chat: state.lastActiveSessionByMode.chat === sessionId ? null : state.lastActiveSessionByMode.chat,
             code: state.lastActiveSessionByMode.code === sessionId ? null : state.lastActiveSessionByMode.code
@@ -1322,21 +1322,26 @@ export function createSessionCrudActions(deps: {
         streamBuffer.flushPendingDeltas();
         const api = getDesktopClient();
         const initialState = get();
+        const parsed = parseCompositeSlashCommands(trimmedNext, initialState.locale);
         const session = initialState.sessions.find((s) => s.id === sessionId);
         let msgs: ChatMessage[] = initialState.messagesBySession[sessionId] ?? [];
         const localIdx = msgs.findIndex((m) => m.id === messageId || m.entryId === messageId);
         const localTarget = localIdx >= 0 ? msgs[localIdx] : undefined;
-
-        const hasLocalAttachments = Boolean(
-          localTarget?.attachments?.length ||
-            localTarget?.images?.length ||
-            localTarget?.reviewComments?.length ||
-            localTarget?.promptPrefix
-        );
-        if (!trimmedNext && localTarget && !hasLocalAttachments) {
+        const hasLocalAttachments = hasNonCommandMessageExtras(localTarget);
+        if (!trimmedNext && localTarget && !hasLocalAttachments) return false;
+        if (!trimmedNext && !localTarget && (!session?.path || typeof api.sessionsRead !== "function")) {
           return false;
         }
-        if (!trimmedNext && !localTarget && (!session?.path || typeof api.sessionsRead !== "function")) {
+        let hasUnloadedBefore = Boolean(initialState.messageWindowBySession?.[sessionId]?.hasMoreBefore);
+        const localPrevPersisted =
+          localIdx >= 0 ? findPrevPersistedMessage(msgs, localIdx) : undefined;
+        const notifyEmptyCompact = () => {
+          if (get().activeSessionId === sessionId) {
+            set({ permissionNotice: createTranslator(get().locale)("ccs.composer.compactEmptySession") });
+          }
+        };
+        if (localTarget && parsed.isCompactOnly && !hasLocalAttachments && !hasUnloadedBefore && !localPrevPersisted) {
+          notifyEmptyCompact();
           return false;
         }
 
@@ -1350,12 +1355,12 @@ export function createSessionCrudActions(deps: {
         }
 
         let targetIdx = localIdx;
-        // 当前回合刚发送完的消息在内存中可能尚未带 entryId，先重读会话并用位置/倒序规则对齐真实节点 ID
-        if (
-          (!localTarget || !localTarget.entryId) &&
-          session?.path &&
-          typeof api.sessionsRead === "function"
-        ) {
+        // 当前回合刚发送完或窗口未全量加载的消息先重读会话并用位置/倒序规则对齐真实节点 ID
+        const needFullRead =
+          !localTarget ||
+          !localTarget.entryId ||
+          (parsed.isCompactOnly && !hasLocalAttachments && hasUnloadedBefore && !localPrevPersisted);
+        if (needFullRead && session?.path && typeof api.sessionsRead === "function") {
           try {
             const refreshed = await api.sessionsRead({
               sessionPath: session.path,
@@ -1363,15 +1368,9 @@ export function createSessionCrudActions(deps: {
             });
             if (refreshed.messages.length > 0) {
               const hasMoreAfter = Boolean(get().messageWindowBySession?.[sessionId]?.hasMoreAfter);
-              const matchedIdx = resolvePersistedMessageIndex(
-                refreshed.messages,
-                msgs,
-                localIdx,
-                messageId,
-                hasMoreAfter
-              );
+              targetIdx = resolvePersistedMessageIndex(refreshed.messages, msgs, localIdx, messageId, hasMoreAfter);
               msgs = refreshed.messages;
-              targetIdx = matchedIdx;
+              hasUnloadedBefore = false;
             }
           } catch {
             // catch-ok: 回滚重读失败时退回内存列表按时间戳定位
@@ -1380,103 +1379,87 @@ export function createSessionCrudActions(deps: {
 
         const targetMsg = targetIdx >= 0 ? msgs[targetIdx] : localTarget;
         if (!targetMsg) return false;
-
         const replayPayload = extractReplayPayloadFromMessage(targetMsg, localTarget);
-        const hasReplayExtras = Boolean(
-          replayPayload.images?.length ||
-            replayPayload.attachments?.length ||
-            replayPayload.reviewComments?.length ||
-            replayPayload.promptPrefix
-        );
+        const hasReplayExtras = hasNonCommandMessageExtras(replayPayload);
         if (!trimmedNext && !hasReplayExtras) return false;
-
-        let prevPersisted: ChatMessage | undefined;
-        for (let i = Math.max(0, targetIdx) - 1; i >= 0; i -= 1) {
-          const cand = msgs[i];
-          if (cand && (cand.entryId || cand.role !== "system")) {
-            prevPersisted = cand;
-            break;
-          }
+        const prevPersisted = findPrevPersistedMessage(msgs, Math.max(0, targetIdx));
+        if (parsed.isCompactOnly && !hasReplayExtras && !prevPersisted && !hasUnloadedBefore) {
+          notifyEmptyCompact();
+          return false;
         }
 
-        const rewindRes = await api.sessionRewind({
-          sessionId,
-          ...(session?.path ? { sessionPath: session.path } : {}),
-          ...(session?.cwd ? { cwd: session.cwd } : {}),
-          ...(prevPersisted?.entryId
-            ? { targetMessageId: prevPersisted.entryId }
-            : { beforeTimestampMs: Math.max(0, targetMsg.timestamp - 1) })
-        });
-
-        if (rewindRes?.detail) {
-          set((s) => {
-            const nextSessions = s.sessions.map((item) =>
-              item.id === sessionId
-                ? {
-                    ...item,
-                    messageCount: rewindRes.detail.session.messageCount,
-                    updatedAt: rewindRes.detail.session.updatedAt
-                  }
-                : item
-            );
-            const cache = commitSessionCacheUpdate({
-              state: s,
-              sessionId,
-              messages: rewindRes.detail.messages,
-              preserveNonEmptyMemory: false,
-              windowMode: "replace",
-              touch: true,
-              prune: true,
-              sessions: nextSessions
-            });
-            return {
-              sessions: nextSessions,
-              messagesBySession: cache.messagesBySession,
-              sessionAccessOrder: cache.sessionAccessOrder,
-              messageWindowBySession: cache.messageWindowBySession
-            };
+        let rewound = false;
+        try {
+          const rewindRes = await api.sessionRewind({
+            sessionId,
+            ...(session?.path ? { sessionPath: session.path } : {}),
+            ...(session?.cwd ? { cwd: session.cwd } : {}),
+            ...(prevPersisted?.entryId
+              ? { targetMessageId: prevPersisted.entryId }
+              : { beforeTimestampMs: Math.max(0, targetMsg.timestamp - 1) })
           });
-        }
-
-        const parsed = parseCompositeSlashCommands(trimmedNext, get().locale);
-        if (parsed.isCompactOnly && !hasReplayExtras) {
-          const keptCount = rewindRes?.detail?.messages?.length ?? msgs.slice(0, Math.max(0, targetIdx)).length;
-          if (keptCount === 0) return false;
-          const compactRes = await get().compactSession(sessionId);
-          return compactRes !== false;
-        }
-        if (parsed.switchToPlan) {
-          await get().setPermissionMode("plan");
-          if (get().permissionNotice) return false;
-          if (parsed.switchPlanOnly && !hasReplayExtras) {
-            return true;
+          if (rewindRes?.detail) {
+            rewound = true;
+            set((s) => {
+              const nextSessions = s.sessions.map((item) =>
+                item.id === sessionId
+                  ? { ...item, messageCount: rewindRes.detail.session.messageCount, updatedAt: rewindRes.detail.session.updatedAt }
+                  : item
+              );
+              const cache = commitSessionCacheUpdate({
+                state: s, sessionId, messages: rewindRes.detail.messages,
+                preserveNonEmptyMemory: false, windowMode: "replace", touch: true, prune: true, sessions: nextSessions
+              });
+              return {
+                sessions: nextSessions,
+                messagesBySession: cache.messagesBySession,
+                sessionAccessOrder: cache.sessionAccessOrder,
+                messageWindowBySession: cache.messageWindowBySession
+              };
+            });
           }
-        }
-        if (parsed.openSwarm) {
-          get().setTopMode("code");
-          get().openPane("swarm");
-          void get().loadSwarmsList?.(resolveSwarmCwd(get()));
-          if (parsed.openSwarmOnly && !hasReplayExtras) {
-            return true;
+
+          if (parsed.isCompactOnly && !hasReplayExtras) {
+            const keptCount = rewindRes?.detail?.messages?.length ?? msgs.slice(0, Math.max(0, targetIdx)).length;
+            if (keptCount === 0) {
+              notifyEmptyCompact();
+              return false;
+            }
+            const compactOk = (await get().compactSession(sessionId)) !== false;
+            if (!compactOk && rewound) restoreDraftAfterFailedRewind(get, sessionId, messageId, trimmedNext);
+            return compactOk;
           }
+          if (parsed.switchToPlan) {
+            await get().setPermissionMode("plan");
+            const planNotice = getSessionLastSendError(sessionId) ?? (get().activeSessionId === sessionId ? get().permissionNotice : null);
+            if (planNotice) {
+              if (rewound) restoreDraftAfterFailedRewind(get, sessionId, messageId, trimmedNext);
+              return false;
+            }
+            if (parsed.switchPlanOnly && !hasReplayExtras) return true;
+          }
+          if (parsed.openSwarm) {
+            get().setTopMode("code");
+            get().openPane("swarm");
+            void get().loadSwarmsList?.(resolveSwarmCwd(get()));
+            if (parsed.openSwarmOnly && !hasReplayExtras) return true;
+          }
+
+          const effectivePromptPrefix = buildRewindEffectivePrefix(parsed.promptPrefix, replayPayload.promptPrefix);
+          const finalText = parsed.displayText || trimmedNext;
+          const sentOk = (await get().sendPrompt(finalText, replayPayload.reviewComments ?? [], {
+            targetSessionId: sessionId,
+            ...(replayPayload.images ? { images: replayPayload.images } : {}),
+            ...(replayPayload.attachments ? { displayAttachments: replayPayload.attachments } : {}),
+            ...(effectivePromptPrefix ? { promptPrefix: effectivePromptPrefix } : {})
+          })) !== false;
+          if (!sentOk && rewound) restoreDraftAfterFailedRewind(get, sessionId, messageId, trimmedNext);
+          return sentOk;
+        } catch (err) {
+          if (get().activeSessionId === sessionId) set({ permissionNotice: sanitizeUserFacingError(err) });
+          if (rewound) restoreDraftAfterFailedRewind(get, sessionId, messageId, trimmedNext);
+          return false;
         }
-
-        const baseReplayPrefix =
-          parsed.promptPrefix && replayPayload.promptPrefix
-            ? stripCommandInstructionBlocks(replayPayload.promptPrefix)
-            : replayPayload.promptPrefix;
-        const effectivePromptPrefix = [parsed.promptPrefix, baseReplayPrefix]
-          .filter(Boolean)
-          .join("\n\n");
-        const finalText = parsed.displayText || trimmedNext;
-
-        const sent = await get().sendPrompt(finalText, replayPayload.reviewComments ?? [], {
-          targetSessionId: sessionId,
-          ...(replayPayload.images ? { images: replayPayload.images } : {}),
-          ...(replayPayload.attachments ? { displayAttachments: replayPayload.attachments } : {}),
-          ...(effectivePromptPrefix ? { promptPrefix: effectivePromptPrefix } : {})
-        });
-        return sent !== false;
       } finally {
         inFlightRewinds.delete(sessionId);
       }

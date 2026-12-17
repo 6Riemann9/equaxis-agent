@@ -60,9 +60,10 @@ export const ComposerPlusButton: React.FC<ComposerPlusButtonProps> = ({ isOpen, 
 
 export interface ComposerPlusMenuProps {
   isOpen: boolean;
+  sessionId?: string | null;
   onClose: () => void;
   onPickFiles: () => void;
-  onAddFolderPath: (rawPath: string) => void;
+  onAddFolderPath: (rawPath: string, targetSessionId?: string | null) => void;
   onTriggerSlash: () => void;
   onToggle?: () => void;
 }
@@ -70,6 +71,7 @@ export interface ComposerPlusMenuProps {
 /** 左侧 [+] 多功能菜单弹层（渲染在 overflow-hidden 输入卡片外部，确保主菜单与 Connectors 二级菜单完整可见） */
 export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
   isOpen,
+  sessionId,
   onClose,
   onPickFiles,
   onAddFolderPath,
@@ -80,6 +82,8 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
   const recentWorkspaces = useDesktopStore((s) => s.recentWorkspaces);
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
   const t = useT(locale);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
 
   const menuRef = useRef<HTMLDivElement>(null);
   const connectorButtonRef = useRef<HTMLButtonElement>(null);
@@ -183,24 +187,39 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
     };
   }, [isOpen, connectorsSubmenuOpen, cwd]);
 
-  const submitFolderPath = (rawPath: string) => {
+  const submitFolderPath = (rawPath: string, targetSessionId?: string | null) => {
     if (!rawPath.trim()) return;
-    onAddFolderPath(rawPath);
+    onAddFolderPath(rawPath, targetSessionId);
     setFolderPathDraft("");
     setFolderInputOpen(false);
-    onClose();
+    const currentSessionId =
+      sessionIdRef.current !== undefined
+        ? sessionIdRef.current
+        : useDesktopStore.getState().activeSessionId;
+    if (targetSessionId === undefined || targetSessionId === currentSessionId) {
+      onClose();
+    }
   };
 
   const handleAddFolderAction = async () => {
+    const originSessionId =
+      sessionIdRef.current !== undefined
+        ? sessionIdRef.current
+        : useDesktopStore.getState().activeSessionId;
     try {
       const picked = await getDesktopClient().pickDirectory();
       if (picked) {
-        submitFolderPath(picked);
+        submitFolderPath(picked, originSessionId);
         return;
       }
     } catch {
       // 忽略选择器错误并回退为内联路径输入
     }
+    const currentSessionId =
+      sessionIdRef.current !== undefined
+        ? sessionIdRef.current
+        : useDesktopStore.getState().activeSessionId;
+    if (originSessionId !== currentSessionId) return;
     clearConnectorsTimers();
     setConnectorsSubmenuOpen(false);
     setFolderInputOpen(true);

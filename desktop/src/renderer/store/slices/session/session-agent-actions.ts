@@ -9,6 +9,11 @@ import {
   clearSessionTransientActivity,
   setSessionTransientActivity
 } from "../../../lib/agent-activity";
+import {
+  NEW_COMPOSER_SESSION_KEY,
+  setSessionLastSendError,
+  toComposerUiKey
+} from "../../../lib/composer-ui-state";
 import { clearQueueHold, queueHoldForEvent } from "../../../lib/prompt-queue";
 import { getDesktopClient } from "../../../lib/client";
 import { translate } from "../../../lib/i18n";
@@ -392,9 +397,13 @@ export function createSessionAgentActions(deps: {
       const { bootstrap, cwd, activeSessionId, locale } = get();
       const targetSessionId = activeSessionId;
       const targetCwd = cwd;
+      const targetKey = toComposerUiKey(targetSessionId);
+      setSessionLastSendError(targetKey, null);
       const sandboxed = Boolean(bootstrap?.sandboxed);
       if (mode === "bypass" && !sandboxed) {
-        set({ permissionNotice: translate(locale, "sandboxOnlyBypass") });
+        const reason = translate(locale, "sandboxOnlyBypass");
+        setSessionLastSendError(targetKey, reason);
+        set({ permissionNotice: reason });
         return;
       }
 
@@ -408,11 +417,13 @@ export function createSessionAgentActions(deps: {
         const stillSameTarget =
           get().activeSessionId === targetSessionId && get().cwd === targetCwd;
         if (!check.ok) {
+          const reason = check.reason
+            ? sanitizeUserFacingError(check.reason)
+            : translate(locale, "sandboxOnlyBypass");
+          setSessionLastSendError(targetKey, reason);
           if (stillSameTarget) {
             set({
-              permissionNotice: check.reason
-                ? sanitizeUserFacingError(check.reason)
-                : translate(locale, "sandboxOnlyBypass")
+              permissionNotice: reason
             });
           }
           return;
@@ -421,6 +432,7 @@ export function createSessionAgentActions(deps: {
           if (opts?.markExplicit !== false) explicitSessionPermissionModes.set(targetSessionId, check.mode);
           else explicitSessionPermissionModes.delete(targetSessionId);
         }
+        setSessionLastSendError(targetKey, null);
         set((state) => ({
           ...(stillSameTarget ? { permissionMode: check.mode, permissionNotice: null } : {}),
           sessions: state.sessions.map((s) =>
@@ -428,8 +440,10 @@ export function createSessionAgentActions(deps: {
           )
         }));
       } catch (err) {
+        const reason = sanitizeUserFacingError(err);
+        setSessionLastSendError(targetKey, reason);
         if (get().activeSessionId === targetSessionId && get().cwd === targetCwd) {
-          set({ permissionNotice: sanitizeUserFacingError(err) });
+          set({ permissionNotice: reason });
         }
       }
     },
@@ -509,6 +523,7 @@ export function createSessionAgentActions(deps: {
         streamingBehavior?: "steer" | "followUp";
         targetSessionId?: string;
         expectedCwd?: string;
+        onSessionResolved?: (sessionId: string) => void;
       }
     ): Promise<boolean> => {
       streamBuffer.flushPendingDeltas();
@@ -528,19 +543,30 @@ export function createSessionAgentActions(deps: {
       inFlightSends.add(sendLockKey);
       try {
         const api = getDesktopClient();
+        const isTargetActive =
+          !opts?.targetSessionId || opts.targetSessionId === get().activeSessionId;
         let sessionId = opts?.targetSessionId ?? get().activeSessionId;
-        let sessionPath = opts?.targetSessionId
-          ? (get().sessions.find((s) => s.id === opts.targetSessionId)?.path ?? null)
-          : get().activeSessionPath;
+        let sessionPath = isTargetActive
+          ? get().activeSessionPath
+          : (get().sessions.find((s) => s.id === opts?.targetSessionId)?.path ?? null);
+
+        setSessionLastSendError(toComposerUiKey(sessionId), null);
 
         if (!sessionId) {
+          const startedOnEmpty = get().activeSessionId === null;
           try {
             const created = await get().createSession({ fromComposer: true });
             if (!created) return false;
             sessionId = created.id;
             sessionPath = created.path;
+            opts?.onSessionResolved?.(created.id);
+            setSessionLastSendError(toComposerUiKey(sessionId), null);
           } catch (err) {
-            set({ permissionNotice: sanitizeUserFacingError(err) });
+            const reason = sanitizeUserFacingError(err);
+            setSessionLastSendError(NEW_COMPOSER_SESSION_KEY, reason);
+            if (startedOnEmpty && get().activeSessionId === null) {
+              set({ permissionNotice: reason });
+            }
             return false;
           }
         }
@@ -580,12 +606,19 @@ export function createSessionAgentActions(deps: {
           : opts?.streamingBehavior ?? (wasRunning ? "steer" : undefined);
         // A background queue may outlive its project tab. Never borrow a
         // different session's working directory or permission mode.
-        if (opts?.targetSessionId && !activeSessionRecord?.cwd) return false;
+        const isStillActiveBeforeSend =
+          !opts?.targetSessionId || opts.targetSessionId === get().activeSessionId;
+        if (opts?.targetSessionId && !isStillActiveBeforeSend && !activeSessionRecord?.cwd) {
+          return false;
+        }
         if (opts?.expectedCwd && opts.expectedCwd !== activeSessionRecord?.cwd) return false;
-        const cwd = activeSessionRecord?.cwd || get().activeSessionCwd || get().cwd;
-        const permissionMode = opts?.targetSessionId
-          ? activeSessionRecord?.permissionMode ?? "default"
-          : get().permissionMode;
+        const cwd =
+          activeSessionRecord?.cwd ||
+          (isStillActiveBeforeSend ? get().activeSessionCwd : "") ||
+          get().cwd;
+        const permissionMode = isStillActiveBeforeSend
+          ? get().permissionMode
+          : activeSessionRecord?.permissionMode ?? "default";
         const displayText =
           trimmed ||
           (hasAttachments
@@ -647,6 +680,7 @@ export function createSessionAgentActions(deps: {
         const rollbackWithNotice = (reasonText: string, prefix: "sys" | "err") => {
           get().setQueueHold(sessionId!, "failed");
           const safeReason = sanitizeUserFacingError(reasonText);
+          setSessionLastSendError(toComposerUiKey(sessionId), safeReason);
           const noticeMsg: ChatMessage = {
             id: makeLocalId(prefix),
             role: "system",
@@ -694,7 +728,7 @@ export function createSessionAgentActions(deps: {
               ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {}),
               streamingSessionIds: nextStreamingIds,
               sessions: nextSessions,
-              permissionNotice: safeReason,
+              ...(state.activeSessionId === sessionId ? { permissionNotice: safeReason } : {}),
               ...(!overrideComments && commentsToSend.length > 0
                 ? { reviewComments: mergeReviewComments(commentsToSend, state.reviewComments) }
                 : {})
@@ -975,11 +1009,16 @@ export function createSessionAgentActions(deps: {
         });
         return false;
       }
+      setSessionLastSendError(toComposerUiKey(sessionId), null);
       try {
         await getDesktopClient().agentCompact({ sessionId });
         return true;
       } catch (err) {
-        set({ permissionNotice: sanitizeUserFacingError(err) });
+        const reason = sanitizeUserFacingError(err);
+        setSessionLastSendError(toComposerUiKey(sessionId), reason);
+        if (get().activeSessionId === sessionId) {
+          set({ permissionNotice: reason });
+        }
         return false;
       }
     }) as unknown as SessionSlice["compactSession"],

@@ -6,6 +6,7 @@ import {
   moveQueuedPrompt,
   queueMatchesProject,
   prependQueuedPrompt,
+  rebuildQueuedPromptPrefix,
   removeQueuedPromptFromMap,
   takeQueuedPromptFromMap,
   updateQueuedPromptInMap,
@@ -100,13 +101,18 @@ export function createPromptQueueActions(
             manuallyAbortedSessions.has(sessionId) || current.queueHolds[sessionId]))) {
         throw new Error("Queue dispatch was interrupted");
       }
+      const effectivePrefix = rebuildQueuedPromptPrefix(
+        item.text,
+        item.promptPrefix,
+        current.locale ?? "zh"
+      );
       ok = Boolean(
         await get().sendPrompt(item.text, item.reviewComments ?? [], {
           targetSessionId: sessionId,
           expectedCwd: item.ownerCwd,
           images: item.images,
           displayAttachments: item.displayAttachments,
-          promptPrefix: item.promptPrefix,
+          promptPrefix: effectivePrefix,
           ...(busy ? { streamingBehavior: "steer" as const } : {})
         })
       );
@@ -192,7 +198,8 @@ export function createPromptQueueActions(
           state.queuedPromptsBySession,
           sessionId,
           itemId,
-          text
+          text,
+          state.locale ?? "zh"
         )
       }));
     },
