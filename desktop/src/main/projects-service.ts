@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { redactSecretText } from "#protocol/secrets";
 import type {
   DesktopSessionInfo, ExternalEditPolicy, GlobalSessionEntry, ModelDescriptor, PermissionMode,
   ProjectConfigData, ProjectConfigPatch, ProjectEnvEntry, RegisteredProjectItem,
@@ -336,7 +337,13 @@ export function readProjectRegistry(
   projectsFile: string = defaultProjectsFilePath()
 ): StoredProjectRecord[] {
   const parsed = readJsonObjectSafe(projectsFile);
-  if (!parsed.exists || parsed.error) return [];
+  if (parsed.error) {
+    console.warn(
+      `[Equaxis Projects] unreadable or corrupt project registry at ${projectsFile}: ${redactSecretText(parsed.error, { mode: "full" })}`
+    );
+    return [];
+  }
+  if (!parsed.exists) return [];
   const rawList = Array.isArray(parsed.data.projects) ? parsed.data.projects : [];
   const byKey = new Map<string, StoredProjectRecord>();
   const now = Date.now();

@@ -545,7 +545,9 @@ export function updateDesktopSettings(
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
     throw new Error("Settings patch must be a JSON object");
   }
-  const current = readDesktopSettings(filePath);
+  const defaults = createDefaultDesktopSettings();
+  const parsed = readJsonObjectSafe(filePath, { backupCorrupt: true });
+  const current = sanitizeSettingsWithBase(parsed, defaults, false);
   const next = sanitizeSettingsWithBase(patch as Record<string, unknown>, current, true);
   atomicWriteJsonFile(filePath, next);
   return next;

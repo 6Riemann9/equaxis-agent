@@ -32,4 +32,4 @@ Milestone numbers describe the planned sequence. [Issue #232](https://github.com
 | [M22 · 后台任务与审批](https://github.com/6Riemann9/equaxis-agent/milestone/11) | 批准定时计划、查看剩余预算，随时停止任务或拒绝变更提案。 | 分别测试正常完成、主动取消、拒绝审批和预算耗尽。重启后核对执行次数、通知和实际写入。 |
 | [M23 · 上下文与记忆](https://github.com/6Riemann9/equaxis-agent/milestone/12) | 压缩后保留关键决策，查看记忆来源，按项目授权或撤销共享。 | 修改来源文件，检查旧经验是否标记为可能失效。撤销授权后，再次搜索不得返回该项目的内容。 |
 
-里程碑编号表示计划顺序。优先级、依赖关系和验收证据统一记在 [#232](https://github.com/6Riemann9/equaxis-agent/issues/232)。参与开发时，请从对应里程碑选择开放任务，并参考[贡献指南](CONTRIBUTING.md)和[验收计划](docs/ACCEPTANCE_TEST_PLAN.md)。
+里程碑编号表示计划顺序。优先级、依赖关系和验收证据统一记在 [#232](https://github.com/6Riemann9/equaxis-agent/issues/232)。参与开发时，请从对应里程碑选择开放任务，并参考[贡献指南](CONTRIBUTING.md)和[验收计划](docs/verification/ACCEPTANCE_TEST_PLAN.md)。

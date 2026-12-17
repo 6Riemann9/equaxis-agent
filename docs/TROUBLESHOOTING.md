@@ -18,7 +18,7 @@
 | `denied` 审批被拒绝 | 查看拒绝原因和待发消息的前置条件。恢复队列不会追认已经拒绝的操作。 |
 | 暂存失败 | 复制未发出的消息，关闭其他编辑该会话的窗口，重新加载核对。未能确认从磁盘移除消息时，发送会暂停。 |
 
-若配置无法解析，按报错文件检查 `~/.equaxis/agent/models.json`、`~/.equaxis/agent/settings.json` 或 `~/.equaxis/desktop-settings.json`。队列文件为 `~/.equaxis/desktop-pending-queues.json`。请先退出所有窗口，保留原件，再用本地 JSON 编辑器定位语法问题。队列文件损坏时可将其改名移出原位置，重启后手动核对需要补发的文字。诊断反馈只提供文件名和错误位置，避免上传会话正文、配置或密钥。
+若配置无法解析，按报错日志中的完整路径检查 `~/.equaxis/config.json`、项目 `.equaxis/equaxis.json`、`~/.equaxis/agent/models.json`、`~/.equaxis/agent/auth.json`、`~/.equaxis/agent/settings.json`、`~/.equaxis/desktop-settings.json` 或 `~/.equaxis/desktop-projects.json`（更新桌面设置时若检测到损坏的 `desktop-settings.json`，会先将其同目录备份为 `desktop-settings.json.corrupt-<timestamp>` 避免丢失）。队列文件为 `~/.equaxis/desktop-pending-queues.json`。请先退出所有窗口，保留原件，再用本地 JSON 编辑器定位语法问题。队列文件损坏时可将其改名移出原位置，重启后手动核对需要补发的文字。诊断反馈只提供文件名和错误位置，避免上传会话正文、配置或密钥。
 
 ## 一、第一步：生成自检与脱敏诊断包
 
@@ -43,7 +43,7 @@
 - **现象**：切换模型报错或 `equaxis doctor` 显示 Provider 未就绪。
 - **排查点**：
   1. 运行 `equaxis model list` 查看 `main` 与各功能槽位当前解析到的模型及凭据来源；
-  2. 核对优先级链：环境变量（`OPENAI_API_KEY` 等）-> `$EQUAXIS_AGENT_DIR/auth.json` / `$PI_CODING_AGENT_DIR/auth.json`（默认 `~/.equaxis/agent/auth.json`，兼容迁移 `~/.pi/agent/auth.json`）-> 项目级 `.equaxis/auth.json` / `.pi/auth.json`；
+  2. 核对凭据查找顺序：环境变量（`OPENAI_API_KEY` 等）-> 项目级 `.equaxis/auth.json`（兼容 `.pi/auth.json`）-> `$EQUAXIS_AGENT_DIR/auth.json`（优先于 `$PI_CODING_AGENT_DIR/auth.json`，默认 `~/.equaxis/agent/auth.json`；未设置自定义目录时兼容 `~/.pi/agent/auth.json`）-> `~/.equaxis/magpie.json`（或 `$EQUAXIS_MAGPIE_CONFIG`）；
   3. 若在 **Equaxis Desktop** 保存过密钥，检查 `auth.json` 中是否写入了 `storage: "equaxis-safe-storage"` 与 `${EQUAXIS_VAULT_KEY_<PROVIDER>}` 占位符——桌面主进程会在内存中将其展开注入子进程；直接在纯外部终端运行 CLI 时请确保通过 `/login` 或环境变量提供明文可用凭据；
   4. 确认自定义网关声明已正确放置在 `~/.equaxis/agent/models.json` 或 `.equaxis/models.json`（见 [PROVIDER.md](PROVIDER.md)）。
 

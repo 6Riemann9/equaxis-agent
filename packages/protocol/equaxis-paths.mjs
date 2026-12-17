@@ -115,13 +115,41 @@ export function resolveUserHomeDir(
   return os.homedir();
 }
 
-function expandLeadingTilde(rawPath, homeDir) {
+/**
+ * 将以 `~`、`~/` 或 `~\` 开头的路径展开到指定的用户主目录。
+ * @param {string | undefined | null} rawPath
+ * @param {string} homeDir
+ * @returns {string}
+ */
+export function expandLeadingTilde(rawPath, homeDir) {
   const trimmed = String(rawPath ?? "").trim();
   if (trimmed === "~") return homeDir;
   if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
     return path.join(homeDir, trimmed.slice(2));
   }
   return trimmed;
+}
+
+/**
+ * 解析显式环境变量指定的 Agent 配置目录（`EQUAXIS_AGENT_DIR` 优先于 `PI_CODING_AGENT_DIR`），
+ * 自动展开前导 `~`；未设定时返回空字符串。
+ * @param {NodeJS.ProcessEnv | Record<string, string | undefined>} [env]
+ * @param {string} [homeDir]
+ * @param {string} [platform]
+ * @returns {string}
+ */
+export function resolveExplicitAgentDir(
+  env = process.env,
+  homeDir,
+  platform = process.platform
+) {
+  const explicit =
+    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
+    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
+    "";
+  if (!explicit) return "";
+  const baseHome = resolveUserHomeDir(homeDir, env, platform);
+  return path.resolve(expandLeadingTilde(explicit, baseHome));
 }
 
 /** 返回 Equaxis 全局状态根目录（默认 `<home>/.equaxis`）。 */
@@ -144,25 +172,19 @@ export function resolveLegacyPiAgentDir(
 
 /**
  * 解析 Equaxis Agent 配置目录（默认 `<home>/.equaxis/agent`）。
- * 传入显式 `homeDir` 时固定落在该主目录下的 `.equaxis/agent`；
- * 未传入时优先尊崇 `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR`。
+ * 显式 `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR` 优先于默认路径（即使调用方传入了 `homeDir`）；
+ * 未设定时固定落在该主目录下的 `.equaxis/agent`。
  */
 export function resolveEquaxisAgentDir(
   homeDir,
   env = process.env,
   platform = process.platform
 ) {
-  const baseHome = resolveUserHomeDir(homeDir, env, platform);
-  if (typeof homeDir === "string" && homeDir.trim()) {
-    return path.join(baseHome, EQUAXIS_HOME_DIR_NAME, "agent");
-  }
-  const explicitAgentDir =
-    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
-    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
-    "";
+  const explicitAgentDir = resolveExplicitAgentDir(env, homeDir, platform);
   if (explicitAgentDir) {
-    return path.resolve(expandLeadingTilde(explicitAgentDir, baseHome));
+    return explicitAgentDir;
   }
+  const baseHome = resolveUserHomeDir(homeDir, env, platform);
   return path.join(baseHome, EQUAXIS_HOME_DIR_NAME, "agent");
 }
 
@@ -177,12 +199,48 @@ export function defaultUserSkillsDir(
 
 function copyMissingFile(src, dst, stats) {
   if (fs.lstatSync(dst, { throwIfNoEntry: false })) return;
+  const srcStat = fs.lstatSync(src);
+  if (!srcStat.isFile()) return;
+  const dstDir = path.dirname(dst);
+  fs.mkdirSync(dstDir, { recursive: true, mode: 0o700 });
+  const mode = (srcStat.mode & 0o777) || 0o600;
+  const tmp = path.join(dstDir, `.tmp-${process.pid}-${crypto.randomUUID()}`);
+  let srcFd = -1;
+  let dstFd = -1;
   try {
-    fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+    dstFd = fs.openSync(tmp, "wx", mode);
+    srcFd = fs.openSync(src, "r");
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(srcFd, buf, 0, buf.length, null)) > 0) {
+      let offset = 0;
+      while (offset < bytesRead) {
+        offset += fs.writeSync(dstFd, buf, offset, bytesRead - offset);
+      }
+    }
+    fs.closeSync(srcFd);
+    srcFd = -1;
+    fs.closeSync(dstFd);
+    dstFd = -1;
+    if (fs.lstatSync(dst, { throwIfNoEntry: false })) return;
+    fs.renameSync(tmp, dst);
     stats.copiedFiles++;
-  } catch (error) {
-    // Another client can complete the same migration during startup.
-    if (error.code !== "EEXIST") throw error;
+  } finally {
+    if (srcFd !== -1) {
+      try {
+        fs.closeSync(srcFd);
+      } catch {
+        // catch-ok: 清理阶段关闭已打开源文件句柄失败不影响异常传播
+      }
+    }
+    if (dstFd !== -1) {
+      try {
+        fs.closeSync(dstFd);
+      } catch {
+        // catch-ok: 清理阶段关闭临时文件句柄失败不影响临时文件删除
+      }
+    }
+    fs.rmSync(tmp, { force: true });
   }
 }
 
@@ -206,8 +264,9 @@ function copyTreeNoClobber(srcDir, dstDir, stats) {
 }
 
 /**
- * 幂等、非破坏性地将旧 `<home>/.pi/agent` 凭据、模型配置与会话记录镜像迁移至 `<home>/.equaxis/agent`。
- * - 绝不删除旧 `~/.pi/agent` 源数据；
+ * 幂等、非破坏性地将旧 `<home>/.pi/agent` 凭据、模型配置、会话记录，以及旧版用户技能（`<home>/.pi/agent/skills`、`<home>/.pi/skills`）
+ * 与桌面端项目注册表（`desktop-projects.json`）镜像迁移至 `<home>/.equaxis/` 对应标准路径。
+ * - 绝不删除旧 `~/.pi` 源数据；
  * - 绝不覆盖目标目录中已存在的文件；
  * - 若目标 `agentDir` 被环境变量显式重定向至非默认位置（例如测试隔离目录），自动跳过迁移。
  */
@@ -218,14 +277,26 @@ export function migrateLegacyPiAgentDirIfNeeded({
   force = false
 } = {}) {
   const userHome = resolveUserHomeDir(homeDir, env, platform);
-  const defaultTargetDir = path.join(userHome, EQUAXIS_HOME_DIR_NAME, "agent");
+  const equaxisHomeDir = resolveEquaxisHomeDir(homeDir, env, platform);
+  const defaultTargetDir = path.join(equaxisHomeDir, "agent");
   const effectiveTargetDir = resolveEquaxisAgentDir(homeDir, env, platform);
   const legacyDir = path.join(userHome, LEGACY_PI_DIR_NAME, "agent");
+  const legacySkillsDir = path.join(userHome, LEGACY_PI_DIR_NAME, "skills");
+  const legacyAgentSkillsDir = path.join(legacyDir, "skills");
+  const userSkillsTargetDir = defaultUserSkillsDir(homeDir, env, platform);
+  const legacyAgentProjectsFile = path.join(legacyDir, "desktop-projects.json");
+  const equaxisAgentProjectsFile = path.join(defaultTargetDir, "desktop-projects.json");
+  const targetProjectsFile = path.join(equaxisHomeDir, "desktop-projects.json");
 
   if (!sameFsPath(effectiveTargetDir, defaultTargetDir, platform)) {
     return { migrated: false, reason: "custom-agent-dir", targetDir: effectiveTargetDir, legacyDir };
   }
-  if (!fs.existsSync(legacyDir)) {
+  const hasLegacyAgent = fs.existsSync(legacyDir);
+  const hasLegacySkills = fs.existsSync(legacySkillsDir);
+  const hasPendingEquaxisAgentProjects =
+    Boolean(fs.lstatSync(equaxisAgentProjectsFile, { throwIfNoEntry: false })?.isFile()) &&
+    !fs.lstatSync(targetProjectsFile, { throwIfNoEntry: false });
+  if (!hasLegacyAgent && !hasLegacySkills && !hasPendingEquaxisAgentProjects) {
     return { migrated: false, reason: "no-legacy-dir", targetDir: effectiveTargetDir, legacyDir };
   }
 
@@ -244,13 +315,25 @@ export function migrateLegacyPiAgentDirIfNeeded({
       }
     }
     fs.mkdirSync(effectiveTargetDir, { recursive: true, mode: 0o700 });
-    for (const fileName of DEFAULT_AGENT_COPY_FILES) {
-      const src = path.join(legacyDir, fileName);
-      const dst = path.join(effectiveTargetDir, fileName);
-      if (fs.lstatSync(src, { throwIfNoEntry: false })?.isFile()) copyMissingFile(src, dst, stats);
+    if (hasLegacyAgent) {
+      for (const fileName of DEFAULT_AGENT_COPY_FILES) {
+        const src = path.join(legacyDir, fileName);
+        const dst = path.join(effectiveTargetDir, fileName);
+        if (fs.lstatSync(src, { throwIfNoEntry: false })?.isFile()) copyMissingFile(src, dst, stats);
+      }
+      for (const dirName of DEFAULT_AGENT_COPY_DIRS) {
+        copyTreeNoClobber(path.join(legacyDir, dirName), path.join(effectiveTargetDir, dirName), stats);
+      }
     }
-    for (const dirName of DEFAULT_AGENT_COPY_DIRS) {
-      copyTreeNoClobber(path.join(legacyDir, dirName), path.join(effectiveTargetDir, dirName), stats);
+    // 将旧版用户技能（~/.pi/agent/skills 与 ~/.pi/skills）同步迁移至 ~/.equaxis/skills（不覆写已有文件）
+    copyTreeNoClobber(legacyAgentSkillsDir, userSkillsTargetDir, stats);
+    copyTreeNoClobber(legacySkillsDir, userSkillsTargetDir, stats);
+    // 将旧版项目注册表无覆盖迁移至 ~/.equaxis/desktop-projects.json
+    if (fs.lstatSync(equaxisAgentProjectsFile, { throwIfNoEntry: false })?.isFile()) {
+      copyMissingFile(equaxisAgentProjectsFile, targetProjectsFile, stats);
+    }
+    if (fs.lstatSync(legacyAgentProjectsFile, { throwIfNoEntry: false })?.isFile()) {
+      copyMissingFile(legacyAgentProjectsFile, targetProjectsFile, stats);
     }
     const markerPayload = JSON.stringify(
       {

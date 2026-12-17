@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { resolveExplicitAgentDir } from "#protocol/equaxis-paths";
 import type { ModelDescriptor } from "../shared/protocol.js";
 import {
   clampThinkingLevelForModel,
@@ -51,12 +52,9 @@ export function resolveUserSettingsFilePath(
   homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
-  const customAgentDir =
-    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
-    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
-    "";
+  const customAgentDir = resolveExplicitAgentDir(env, homeDir);
   if (customAgentDir) {
-    return path.join(path.resolve(customAgentDir), "settings.json");
+    return path.join(customAgentDir, "settings.json");
   }
   const resolvedHome = resolveEquaxisUserHomeDir(homeDir, env);
   const primary = path.join(resolvedHome, ".equaxis", "agent", "settings.json");
@@ -97,10 +95,7 @@ export function resolveEquaxisMagpieConfigPath(
   const resolvedHome = resolveEquaxisUserHomeDir(homeDir, env);
   const defaultAgentDir = path.join(resolvedHome, ".equaxis", "agent");
   const legacyAgentDir = path.join(resolvedHome, ".pi", "agent");
-  const customAgentDir =
-    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
-    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
-    "";
+  const customAgentDir = resolveExplicitAgentDir(env, homeDir);
   if (
     customAgentDir &&
     !sameFsPath(customAgentDir, defaultAgentDir) &&
@@ -208,14 +203,14 @@ export function readDefaultMainModel(
 }
 
 /**
- * 读取 `PI_CODING_AGENT_DIR` 目录下自定义服务商 ID 集合，供隔离环境校验项目覆盖模型时使用。
+ * 读取 `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR` 目录下自定义服务商 ID 集合，供隔离环境校验项目覆盖模型时使用。
  */
-export function readEnvAgentDirProviderIds(): Set<string> {
+export function readEnvAgentDirProviderIds(env: NodeJS.ProcessEnv = process.env): Set<string> {
   const providers = new Set<string>();
-  const customAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
+  const customAgentDir = resolveExplicitAgentDir(env);
   if (!customAgentDir) return providers;
   for (const fileName of ["models.json", "models-store.json"]) {
-    const parsed = readJsonObjectSafe(path.join(path.resolve(customAgentDir), fileName));
+    const parsed = readJsonObjectSafe(path.join(customAgentDir, fileName));
     if (!parsed.exists || parsed.error) continue;
     const rawProviders =
       parsed.data.providers &&
@@ -254,9 +249,9 @@ export async function assertResolvableProjectProvider(params: {
       params.repoRoot
     );
     const builtinCatalog = slotsMod.loadBuiltinCatalog();
-    const customAgentDir = process.env.PI_CODING_AGENT_DIR?.trim();
+    const customAgentDir = resolveExplicitAgentDir(process.env);
     if (customAgentDir) {
-      const envProviders = readEnvAgentDirProviderIds();
+      const envProviders = readEnvAgentDirProviderIds(process.env);
       hasCatalog = builtinCatalog.size > 0 || envProviders.size > 0;
       inCatalog = builtinCatalog.has(params.provider) || envProviders.has(params.provider);
     } else {
@@ -381,8 +376,9 @@ export async function resolvePiEphemeralCliConfig(params: {
   } else {
     const envHome = process.env.EQUAXIS_HOME?.trim() || process.env.EQUAXIS_E2E_HOME?.trim();
     if (envHome) envOverrides.EQUAXIS_HOME = path.resolve(envHome);
-    if (process.env.PI_CODING_AGENT_DIR?.trim()) {
-      envOverrides.PI_CODING_AGENT_DIR = path.resolve(process.env.PI_CODING_AGENT_DIR.trim());
+    const explicitAgentDir = resolveExplicitAgentDir(process.env);
+    if (explicitAgentDir) {
+      envOverrides.PI_CODING_AGENT_DIR = explicitAgentDir;
     }
   }
 

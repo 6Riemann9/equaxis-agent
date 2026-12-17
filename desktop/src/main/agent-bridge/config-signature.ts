@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { resolveExplicitAgentDir } from "#protocol/equaxis-paths";
 import type { DesktopSettings, ExecutionEnv } from "../../shared/protocol.js";
 import { isSameFsPath } from "../../shared/path-utils.js";
 import { readConnectorPolicies } from "../desktop-extras.js";
@@ -235,12 +236,8 @@ export function computeRuntimeConfigSignature(params: {
     appendConfigFileToHash(hash, "direct_pi_auth", path.join(directPiHome, "auth.json"));
     appendConfigFileToHash(hash, "direct_pi_models", path.join(directPiHome, "models.json"));
   }
-  const envAgentDir =
-    typeof process.env.PI_CODING_AGENT_DIR === "string"
-      ? process.env.PI_CODING_AGENT_DIR.trim()
-      : "";
-  if (envAgentDir && !isSameFsPath(envAgentDir, resolvedAgentDir)) {
-    const resolvedEnvAgentDir = path.resolve(envAgentDir);
+  const resolvedEnvAgentDir = resolveExplicitAgentDir(process.env, params.piAgentHomeDir);
+  if (resolvedEnvAgentDir && !isSameFsPath(resolvedEnvAgentDir, resolvedAgentDir)) {
     appendConfigFileToHash(hash, "env_pi_auth", path.join(resolvedEnvAgentDir, "auth.json"));
     appendConfigFileToHash(hash, "env_pi_models", path.join(resolvedEnvAgentDir, "models.json"));
   }

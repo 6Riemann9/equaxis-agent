@@ -4,8 +4,8 @@
  */
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { resolveExplicitAgentDir, resolveUserHomeDir } from "#protocol/equaxis-paths";
 
 export function sameFsPath(a, b) {
   const pa = path.resolve(a);
@@ -35,41 +35,23 @@ export function readPiSettingsSafe(filePath, forUpdate = false) {
 }
 
 export function resolveEffectiveHome(homeDir, env = process.env) {
-  if (typeof homeDir === "string" && homeDir.trim()) {
-    const resolved = path.resolve(homeDir.trim());
-    const parentBase = path.basename(path.dirname(resolved)).toLowerCase();
-    if (
-      path.basename(resolved).toLowerCase() === "agent" &&
-      (parentBase === ".pi" || parentBase === ".equaxis")
-    ) {
-      return path.dirname(path.dirname(resolved));
-    }
-    return resolved;
-  }
-  const envHome =
-    (typeof env?.EQUAXIS_HOME === "string" && env.EQUAXIS_HOME.trim()) ||
-    (typeof env?.EQUAXIS_E2E_HOME === "string" && env.EQUAXIS_E2E_HOME.trim()) ||
-    "";
-  return envHome ? path.resolve(envHome) : os.homedir();
+  return resolveUserHomeDir(homeDir, env);
 }
 
 export function resolveEffectiveAgentDir(homeDir, env = process.env) {
   if (typeof homeDir === "string" && homeDir.trim()) {
     return path.join(resolveEffectiveHome(homeDir, env), ".equaxis", "agent");
   }
-  const customAgentDir =
-    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
-    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
-    "";
+  const customAgentDir = resolveExplicitAgentDir(env);
   if (customAgentDir) {
-    return path.resolve(customAgentDir);
+    return customAgentDir;
   }
   return path.join(resolveEffectiveHome(undefined, env), ".equaxis", "agent");
 }
 
 /**
  * 解析 Equaxis 独立 Magpie 配置文件路径（默认 `<homeDir>/.equaxis/magpie.json`）。
- * 若 `PI_CODING_AGENT_DIR` 指向非默认的隔离目录且未显式设置 `EQUAXIS_MAGPIE_CONFIG`，返回 `null` 以防单测或隔离运行态串读宿主配置。
+ * 若 `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR` 指向非默认的隔离目录且未显式设置 `EQUAXIS_MAGPIE_CONFIG`，返回 `null` 以防单测或隔离运行态串读宿主配置。
  */
 export function resolveEquaxisMagpieConfigPath(homeDir, env = process.env) {
   const override = typeof env?.EQUAXIS_MAGPIE_CONFIG === "string" ? env.EQUAXIS_MAGPIE_CONFIG.trim() : "";
@@ -79,10 +61,7 @@ export function resolveEquaxisMagpieConfigPath(homeDir, env = process.env) {
   const resolvedHome = resolveEffectiveHome(homeDir, env);
   const defaultAgentDir = path.join(resolvedHome, ".equaxis", "agent");
   const legacyDefaultAgentDir = path.join(resolvedHome, ".pi", "agent");
-  const customAgentDir =
-    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
-    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
-    "";
+  const customAgentDir = resolveExplicitAgentDir(env, homeDir);
   if (
     customAgentDir &&
     !sameFsPath(customAgentDir, defaultAgentDir) &&

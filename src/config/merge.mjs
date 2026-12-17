@@ -323,7 +323,7 @@ export function mergeConfig(base, custom, configPath = UNIFIED_CONFIG_FILE) {
     observability: {
       persistMinLevel: "info",
       localContentLink: true,
-      captureLocalLlmIo: "redacted",
+      captureLocalLlmIo: "off",
       maxPayloadDirBytes: 100 * 1024 * 1024,
       maxPayloadFiles: 200,
       ...base.observability,

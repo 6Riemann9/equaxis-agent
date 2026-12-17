@@ -777,17 +777,38 @@ export async function bootstrapElectronApp(): Promise<void> {
   installStartupWarningFilter({ tracer: defaultStartupTracer });
   markStartupStage("processStart");
   const e2eConfig = resolveE2eIsolationConfig();
-  if (!process.env.PI_CODING_AGENT_DIR?.trim()) {
-    process.env.PI_CODING_AGENT_DIR = resolvePiAgentDir(e2eConfig.runtimeOptions.piAgentHomeDir);
+  const rawEqAgentDir = process.env.EQUAXIS_AGENT_DIR?.trim() ?? "";
+  const rawPiAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() ?? "";
+  if (
+    rawEqAgentDir ||
+    !rawPiAgentDir ||
+    rawPiAgentDir === "~" ||
+    rawPiAgentDir.startsWith("~/") ||
+    rawPiAgentDir.startsWith("~\\")
+  ) {
+    process.env.PI_CODING_AGENT_DIR = resolvePiAgentDir(
+      rawEqAgentDir ? undefined : e2eConfig.runtimeOptions.piAgentHomeDir
+    );
   }
   try {
     const pathsMod = await importRepoModule<{
-      migrateLegacyPiAgentDirIfNeeded?: (opts?: { homeDir?: string; env?: NodeJS.ProcessEnv }) => unknown;
+      migrateLegacyPiAgentDirIfNeeded?: (opts?: { homeDir?: string; env?: NodeJS.ProcessEnv }) => {
+        migrated?: boolean;
+        reason?: string;
+        error?: string;
+        targetDir?: string;
+        legacyDir?: string;
+      };
     }>("packages/protocol/equaxis-paths.mjs", e2eConfig.runtimeOptions.repoRoot ?? resolveRepoRoot());
-    pathsMod.migrateLegacyPiAgentDirIfNeeded?.({
+    const migrationResult = pathsMod.migrateLegacyPiAgentDirIfNeeded?.({
       homeDir: e2eConfig.runtimeOptions.piAgentHomeDir,
       env: process.env
     });
+    if (migrationResult?.reason === "error") {
+      console.warn(
+        `[Equaxis Main] agentDir migration failed (${sanitizeProcessErrorText(migrationResult.legacyDir ?? "", 180)} -> ${sanitizeProcessErrorText(migrationResult.targetDir ?? "", 180)}): ${sanitizeProcessErrorText(migrationResult.error ?? "unknown error", 220)}`
+      );
+    }
   } catch (err) {
     console.warn(`[Equaxis Main] agentDir migration skipped: ${sanitizeProcessErrorText(err, 220)}`);
   }

@@ -50,7 +50,7 @@ function makeOtlpConfigSnapshotMock(cwdVal, opts = {}) {
     headerKeys: [],
     localContentLink: true,
     persistMinLevel: "info",
-    captureLocalLlmIo: "redacted",
+    captureLocalLlmIo: "off",
     capturePrompts: false,
     captureResponses: false,
     captureTools: false,
@@ -2595,9 +2595,9 @@ test("observabilityTracePayloads 读取去重、多轮时间窗切片、策略�
 
   // 5) captureLocalLlmIo 三档读写、非法值拒绝、省略保留原值，以及 localContentLink=false 拦截
   const initialCfg = await api.observabilityOtlpConfigGet({ cwd });
-  assert.equal(initialCfg.captureLocalLlmIo, "redacted");
-  assert.equal(initialCfg.globalEditable.captureLocalLlmIo, "redacted");
-  assert.equal(initialCfg.projectEditable.captureLocalLlmIo, "redacted");
+  assert.equal(initialCfg.captureLocalLlmIo, "off");
+  assert.equal(initialCfg.globalEditable.captureLocalLlmIo, "off");
+  assert.equal(initialCfg.projectEditable.captureLocalLlmIo, "off");
 
   await assert.rejects(() =>
     api.observabilityOtlpConfigSave({

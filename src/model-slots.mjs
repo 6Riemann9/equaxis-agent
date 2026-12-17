@@ -26,9 +26,9 @@
 
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveExplicitAgentDir } from "#protocol/equaxis-paths";
 import { setAtPath } from "./config-sections.mjs";
 import {
   DEFAULT_EQUAXIS_CONFIG,
@@ -40,6 +40,7 @@ import {
   collectReadableAgentDirs,
   readEquaxisMagpieConfig,
   readPiSettingsSafe,
+  resolveEffectiveHome,
   resolveEquaxisMagpieConfigPath
 } from "./model-slots-paths.mjs";
 
@@ -341,17 +342,17 @@ function hasCompleteMainModel(settings) {
 
 /**
  * 解析用户级 Equaxis Agent settings.json 路径：
- * 优先尊重环境变量 EQUAXIS_AGENT_DIR / PI_CODING_AGENT_DIR，否则回落到 <homeDir>/.equaxis/agent/settings.json。
+ * 优先尊重环境变量 EQUAXIS_AGENT_DIR / PI_CODING_AGENT_DIR（支持前导 ~ 展开），否则回落到 <homeDir>/.equaxis/agent/settings.json。
+ * @param {string} [homeDir]
+ * @param {NodeJS.ProcessEnv | Record<string, string | undefined>} [env]
+ * @returns {string}
  */
-export function resolveUserPiSettingsPath(homeDir = os.homedir(), env = process.env) {
-  const customAgentDir =
-    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
-    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
-    "";
+export function resolveUserPiSettingsPath(homeDir, env = process.env) {
+  const resolvedHome = resolveEffectiveHome(homeDir, env);
+  const customAgentDir = resolveExplicitAgentDir(env, resolvedHome);
   if (customAgentDir) {
-    return path.join(path.resolve(customAgentDir), "settings.json");
+    return path.join(customAgentDir, "settings.json");
   }
-  const resolvedHome = path.resolve(homeDir || os.homedir());
   return path.join(resolvedHome, ".equaxis", "agent", "settings.json");
 }
 
@@ -388,8 +389,9 @@ export function readDynamicReviewRule(routes, role) {
 /**
  * 按「项目 `<cwd>/.pi/settings.json` 优先、激活态 `~/.equaxis/magpie.json` 次之、用户级 Pi `settings.json` 兜底」解析主默认模型。
  * 仅当服务商与模型 ID 均非空时命中；绝不回退读取 runtimeRoot/.pi/settings.json。
+ * @param {{ cwd?: string; homeDir?: string; env?: NodeJS.ProcessEnv | Record<string, string | undefined> }} [options]
  */
-export function resolveDefaultMainModel({ cwd, homeDir = os.homedir(), env = process.env } = {}) {
+export function resolveDefaultMainModel({ cwd, homeDir, env = process.env } = {}) {
   if (typeof cwd === "string" && cwd.trim()) {
     const resolvedCwd = path.resolve(cwd);
     for (const relDir of [".equaxis", ".pi"]) {
@@ -427,12 +429,9 @@ export function resolveDefaultMainModel({ cwd, homeDir = os.homedir(), env = pro
   }
 
   const primaryUserFile = resolveUserPiSettingsPath(homeDir, env);
-  const customAgentEnv =
-    (typeof env?.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
-    (typeof env?.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
-    "";
+  const customAgentEnv = resolveExplicitAgentDir(env, homeDir);
   const legacyUserFile = !customAgentEnv
-    ? path.join(path.resolve(homeDir || os.homedir()), ".pi", "agent", "settings.json")
+    ? path.join(resolveEffectiveHome(homeDir, env), ".pi", "agent", "settings.json")
     : null;
   for (const userFile of legacyUserFile ? [primaryUserFile, legacyUserFile] : [primaryUserFile]) {
     const parsedUser = readPiSettingsSafe(userFile);
@@ -463,11 +462,12 @@ export function resolveDefaultMainModel({ cwd, homeDir = os.homedir(), env = pro
  * `effective` is loadEquaxisConfigLayers(cwd).effective; `piSettings` is an
  * optional parsed settings object. When `cwd`/`homeDir`/`env` is provided (or
  * `piSettings` is omitted), main slot resolves project-first with user-level fallback.
+ * @param {{ effective?: Record<string, any>; piSettings?: Record<string, any>; cwd?: string; homeDir?: string; env?: NodeJS.ProcessEnv | Record<string, string | undefined>; catalog?: Map<string, Map<string, any>> }} [options]
  */
 export function listModelSlots({ effective, piSettings, cwd, homeDir, env, catalog } = {}) {
   const builtinCatalog = loadBuiltinCatalog();
-  const resolvedHome = homeDir ?? os.homedir();
   const resolvedEnv = env ?? process.env;
+  const resolvedHome = resolveEffectiveHome(homeDir, resolvedEnv);
   const resolvedCatalog = catalog ?? loadModelCatalog(resolvedHome, resolvedEnv);
   const builtinAvailable = builtinCatalog.size > 0;
 
@@ -483,7 +483,7 @@ export function listModelSlots({ effective, piSettings, cwd, homeDir, env, catal
   if (hasScopeContext && !hasExplicitMainInArg) {
     const mainDefault = resolveDefaultMainModel({
       cwd,
-      homeDir: resolvedHome,
+      homeDir,
       env: resolvedEnv
     });
     if (mainDefault) {
@@ -563,7 +563,7 @@ export function applyModelSlot({
   clear = false,
   cwd,
   layers,
-  homeDir = os.homedir(),
+  homeDir,
   env = process.env,
   scope,
   runtimeModel,
@@ -578,12 +578,13 @@ export function applyModelSlot({
     throw new Error("A review rule must be a separate personal review slot update.");
   }
 
+  const resolvedHome = resolveEffectiveHome(homeDir, env);
   const builtinCatalog = loadBuiltinCatalog();
-  const catalog = loadModelCatalog(homeDir, env);
-  // 若通过 PI_CODING_AGENT_DIR 指定了隔离 agent 目录，将其中自定义服务商目录并入当前目录而不覆盖 homeDir 显式项
-  const customAgentDir = typeof env?.PI_CODING_AGENT_DIR === "string" ? env.PI_CODING_AGENT_DIR.trim() : "";
+  const catalog = loadModelCatalog(resolvedHome, env);
+  // 若通过 EQUAXIS_AGENT_DIR / PI_CODING_AGENT_DIR 指定了隔离 agent 目录，将其中自定义服务商目录并入当前目录而不覆盖 homeDir 显式项
+  const customAgentDir = resolveExplicitAgentDir(env, resolvedHome);
   if (customAgentDir) {
-    for (const [provName, provModels] of loadUserCatalogFromAgentDir(path.resolve(customAgentDir))) {
+    for (const [provName, provModels] of loadUserCatalogFromAgentDir(customAgentDir)) {
       if (!catalog.has(provName)) {
         catalog.set(provName, provModels);
       } else {

@@ -28,6 +28,7 @@ import { resolveRuntimeRoot } from "../src/runtime-root.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { ensureGitInfoExcludeRules, findEquaxisProjectRoot, migrateLegacyPiAgentDirIfNeeded } = await import("#protocol/equaxis-paths");
+const { redactSecretText } = await import("#protocol/secrets");
 const KNOWN_SUBCOMMAND_SET = new Set(KNOWN_SUBCOMMANDS);
 const FLAGS_WITH_VALUE = new Set(["-p", "--prompt", "--mode", "--provider", "--model", "--thinking"]);
 
@@ -69,10 +70,15 @@ function getPiEntry() {
 }
 
 const cliArgs = process.argv.slice(2);
-if (!String(process.env.PI_CODING_AGENT_DIR ?? "").trim()) {
+const rawPiDir = String(process.env.PI_CODING_AGENT_DIR ?? "").trim();
+if (String(process.env.EQUAXIS_AGENT_DIR ?? "").trim() || !rawPiDir || /^~(?:$|[\\/])/.test(rawPiDir)) {
   process.env.PI_CODING_AGENT_DIR = resolveCliPiAgentDir(process.env);
 }
-migrateLegacyPiAgentDirIfNeeded({ env: process.env });
+const migrationResult = migrateLegacyPiAgentDirIfNeeded({ env: process.env });
+if (migrationResult?.reason === "error") {
+  const r = (v) => redactSecretText(String(v ?? ""), { mode: "full" });
+  console.warn(`[equaxis] legacy agent dir migration failed (${r(migrationResult.legacyDir)} -> ${r(migrationResult.targetDir)}): ${r(migrationResult.error ?? "unknown error")}`);
+}
 
 function parseProfileCliOption(args) {
   let cliProfile;

@@ -12,10 +12,12 @@ import {
   detectCliProviderCredentials,
   inspectCliSubcommandArgv,
   levenshteinDistance,
+  loadCliModelCatalog,
   resolveCliPiAgentDir,
   suggestSimilarSubcommand,
   translateEquaxisPromptArgs
 } from "../src/cli-subcommands.mjs";
+import { runDoctor } from "../src/runtime-doctor.mjs";
 import { runProductizationCommand } from "../src/productization.mjs";
 import { loadBuiltinCatalog } from "../src/model-slots.mjs";
 import { trustWorkspace } from "../src/workspace-trust.mjs";
@@ -553,4 +555,119 @@ test("I4/I10: README、docs/PROVIDER.md 与 CHANGELOG.md 语义准确且无冗�
   assert.match(changelog, /^## \[0\.6\.0\]/m);
   assert.match(changelog, /^## \[0\.5\.0\]/m);
   assert.equal(/^## \[Unreleased\]/m.test(changelog), false, "CHANGELOG.md must not retain redundant ## [Unreleased] headings");
+});
+
+test("显式 EQUAXIS_AGENT_DIR 不串读宿主目录，且损坏 JSON 配置文件输出脱敏路径告警", (t) => {
+  const sandbox = makeTempDir(t, "equaxis-isolated-cli-");
+  const hostHome = path.join(sandbox, "host-home");
+  const eqAgentDir = path.join(sandbox, "isolated-eq-agent");
+  const piAgentDir = path.join(sandbox, "ignored-pi-agent");
+  const workspace = path.join(sandbox, "ws");
+
+  fs.mkdirSync(path.join(hostHome, ".equaxis", "agent"), { recursive: true });
+  fs.mkdirSync(path.join(hostHome, ".pi", "agent"), { recursive: true });
+  fs.mkdirSync(eqAgentDir, { recursive: true });
+  fs.mkdirSync(piAgentDir, { recursive: true });
+  fs.mkdirSync(path.join(workspace, ".equaxis"), { recursive: true });
+  fs.writeFileSync(path.join(workspace, ".equaxis", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }), "utf8");
+
+  // 宿主目录同时存在 auth.json、models.json 与 magpie.json
+  fs.writeFileSync(
+    path.join(hostHome, ".equaxis", "agent", "auth.json"),
+    JSON.stringify({ anthropic: { type: "api_key", key: "sk-ant-host-leak-guard" } }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(hostHome, ".pi", "agent", "auth.json"),
+    JSON.stringify({ openai: { type: "api_key", key: "sk-openai-host-leak-guard" } }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(hostHome, ".equaxis", "agent", "models.json"),
+    JSON.stringify({
+      providers: {
+        "host-only-gw": { api: "openai-completions", baseUrl: "http://127.0.0.1:4901/v1", models: [{ id: "host-m1" }] }
+      }
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(hostHome, ".equaxis", "magpie.json"),
+    JSON.stringify({
+      defaultProvider: "magpie",
+      defaultModel: "host/magpie-model",
+      baseUrl: "http://127.0.0.1:4902/v1",
+      apiKey: "sk-host-magpie-secret",
+      models: [{ id: "host/magpie-model" }]
+    }),
+    "utf8"
+  );
+  // PI_CODING_AGENT_DIR 内也放有凭据，验证 EQUAXIS_AGENT_DIR 优先级更高且不会读取 PI_CODING_AGENT_DIR
+  fs.writeFileSync(
+    path.join(piAgentDir, "auth.json"),
+    JSON.stringify({ deepseek: { type: "api_key", key: "sk-pi-dir-ignored" } }),
+    "utf8"
+  );
+
+  const isolatedEnv = cleanProviderEnv({
+    HOME: hostHome,
+    USERPROFILE: hostHome,
+    EQUAXIS_HOME: hostHome,
+    EQUAXIS_AGENT_DIR: eqAgentDir,
+    PI_CODING_AGENT_DIR: piAgentDir
+  });
+
+  // 1) resolveCliPiAgentDir 优先 EQUAXIS_AGENT_DIR
+  assert.equal(path.resolve(resolveCliPiAgentDir(isolatedEnv)), path.resolve(eqAgentDir));
+
+  // 2) 空 EQUAXIS_AGENT_DIR 不串读宿主 auth.json / models.json / magpie.json / PI_CODING_AGENT_DIR
+  assert.equal(checkProviderCredentials("anthropic", { cwd: workspace, projectRoot: workspace, env: isolatedEnv }).ok, false);
+  assert.equal(checkProviderCredentials("openai", { cwd: workspace, projectRoot: workspace, env: isolatedEnv }).ok, false);
+  assert.equal(checkProviderCredentials("deepseek", { cwd: workspace, projectRoot: workspace, env: isolatedEnv }).ok, false);
+  assert.equal(checkProviderCredentials("magpie", { cwd: workspace, projectRoot: workspace, env: isolatedEnv }).ok, false);
+  assert.equal(detectCliProviderCredentials({ cwd: workspace, projectRoot: workspace, env: isolatedEnv }).ok, false);
+
+  const isolatedCatalog = loadCliModelCatalog({ env: isolatedEnv });
+  assert.equal(isolatedCatalog.has("host-only-gw"), false, "显式 EQUAXIS_AGENT_DIR 不得合并宿主 models.json");
+  assert.equal(isolatedCatalog.has("magpie"), false, "显式 EQUAXIS_AGENT_DIR 不得合并宿主 magpie.json");
+
+  const docClean = runDoctor({
+    projectRoot: workspace,
+    cwd: workspace,
+    env: isolatedEnv,
+    userExtensionsDir: path.join(sandbox, "empty-ext")
+  });
+  const credCheck = docClean.checks.find((c) => c.id === "provider-credentials");
+  assert.ok(credCheck);
+  assert.match(credCheck.detail, /none detected locally/);
+
+  // 3) 损坏 auth.json 时记录含完整文件路径且脱敏密钥的告警
+  const corruptAuthPath = path.join(eqAgentDir, "auth.json");
+  const secretSnippet = "sk-proj-corrupt_secret_never_leak_99887766";
+  fs.writeFileSync(corruptAuthPath, `{"openai":{"key":"${secretSnippet}"`, "utf8");
+
+  const capturedWarns = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => capturedWarns.push(args.map((a) => String(a)).join(" "));
+  let docCorrupt;
+  try {
+    checkProviderCredentials("openai", { cwd: workspace, projectRoot: workspace, env: isolatedEnv });
+    docCorrupt = runDoctor({
+      projectRoot: workspace,
+      cwd: workspace,
+      env: isolatedEnv,
+      userExtensionsDir: path.join(sandbox, "empty-ext")
+    });
+  } finally {
+    console.warn = origWarn;
+  }
+
+  assert.ok(
+    capturedWarns.some((line) => line.includes(corruptAuthPath)),
+    `expected corrupt JSON warning with path ${corruptAuthPath}, got: ${JSON.stringify(capturedWarns)}`
+  );
+  assert.equal(capturedWarns.join("\n").includes(secretSnippet), false);
+  const corruptCredCheck = docCorrupt.checks.find((c) => c.id === "provider-credentials");
+  assert.equal(corruptCredCheck?.warning, true);
+  assert.ok(corruptCredCheck?.detail.includes(corruptAuthPath));
 });

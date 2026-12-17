@@ -13,6 +13,8 @@ import { detectCurrentSandbox } from "#sandbox/probe";
 import { describeProcessCleanup } from "#sandbox/process-tree";
 import { resolveNativeAccelerator } from "#sandbox/native-accelerator";
 import { resolveDefaultPowerShell } from "#sandbox/windows-shell-hints";
+import { resolveExplicitAgentDir } from "#protocol/equaxis-paths";
+import { redactSecretText } from "#protocol/secrets";
 import { checkExtensionContracts } from "./extension-compat.mjs";
 import { hasCredentials } from "./model-slots.mjs";
 import { resolveCliHomeDir } from "./cli-subcommands.mjs";
@@ -30,12 +32,15 @@ const ENV_PROVIDER_KEYS = [
 ];
 
 function piAuthRoots(env = process.env) {
-  const roots = [];
-  if (env.EQUAXIS_AGENT_DIR?.trim()) roots.push(env.EQUAXIS_AGENT_DIR.trim());
-  if (env.PI_CODING_AGENT_DIR?.trim()) roots.push(env.PI_CODING_AGENT_DIR.trim());
+  const explicitAgentDir = resolveExplicitAgentDir(env);
+  if (explicitAgentDir) {
+    return [explicitAgentDir];
+  }
   const home = resolveCliHomeDir(env);
-  roots.push(path.join(home, ".equaxis", "agent"));
-  roots.push(path.join(home, ".pi", "agent"));
+  const roots = [
+    path.join(home, ".equaxis", "agent"),
+    path.join(home, ".pi", "agent")
+  ];
   const seen = new Set();
   return roots.filter((root) => {
     let key = root;
@@ -51,52 +56,64 @@ function piAuthRoots(env = process.env) {
 }
 
 function detectLocalCredentialSource(projectRoot, cwd, env = process.env, unifiedConfig = null) {
+  const warnings = [];
   for (const keyName of ENV_PROVIDER_KEYS) {
-    if (String(env[keyName] ?? "").trim()) return keyName;
+    if (String(env[keyName] ?? "").trim()) {
+      return { source: keyName, warnings };
+    }
   }
 
   const defaultProvider = unifiedConfig?.providers?.default;
   if (defaultProvider && String(unifiedConfig?.providers?.[defaultProvider]?.apiKey ?? "").trim()) {
-    return `equaxis.json (providers.${defaultProvider}.apiKey)`;
+    return { source: `equaxis.json (providers.${defaultProvider}.apiKey)`, warnings };
   }
 
   const keyFile = [cwd, projectRoot]
     .map((root) => path.join(root, ".equaxis", "credentials", "openai.key"))
     .find((candidate) => fs.existsSync(candidate) && fs.statSync(candidate).size > 0);
-  if (keyFile) return path.basename(keyFile);
+  if (keyFile) return { source: path.basename(keyFile), warnings };
 
   const homeDir = resolveCliHomeDir(env);
+  const explicitAgentDir = resolveExplicitAgentDir(env);
   if (defaultProvider) {
-    const slotCred = hasCredentials(defaultProvider, homeDir);
-    if (slotCred.ok) return `${defaultProvider} (${slotCred.source})`;
+    const slotCred = hasCredentials(defaultProvider, explicitAgentDir ? undefined : homeDir, env);
+    if (slotCred.ok) return { source: `${defaultProvider} (${slotCred.source})`, warnings };
   }
 
   for (const root of piAuthRoots(env)) {
+    const authFile = path.join(root, "auth.json");
     try {
-      const auth = JSON.parse(fs.readFileSync(path.join(root, "auth.json"), "utf8"));
+      const auth = JSON.parse(fs.readFileSync(authFile, "utf8").replace(/^\uFEFF/, ""));
       for (const [provider, entry] of Object.entries(auth ?? {})) {
         if (entry && typeof entry === "object" && String(entry.key ?? entry.token ?? "").trim()) {
-          return `${provider} (auth.json)`;
+          return { source: `${provider} (auth.json)`, warnings };
         }
       }
-    } catch {
-      // catch-ok: 缺少或无法解析 auth.json 时继续探测其他本地凭证来源
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        const msg = redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" });
+        warnings.push(`${authFile}: ${msg}`);
+      }
     }
+    const modelsFile = path.join(root, "models.json");
     try {
-      const models = JSON.parse(fs.readFileSync(path.join(root, "models.json"), "utf8"));
+      const models = JSON.parse(fs.readFileSync(modelsFile, "utf8").replace(/^\uFEFF/, ""));
       for (const [provider, def] of Object.entries(models?.providers ?? {})) {
         const key = String(def?.apiKey ?? "").trim();
         const loopback = /^https?:\/\/(?:127\.\d+\.\d+\.\d+|localhost|\[?::1\]?)(?::\d+)?\b/i.test(
           String(def?.baseUrl ?? "")
         );
-        if (key || loopback) return `${provider} (models.json)`;
+        if (key || loopback) return { source: `${provider} (models.json)`, warnings };
       }
-    } catch {
-      // catch-ok: 缺少或无法解析 models.json 时继续诊断流程
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        const msg = redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" });
+        warnings.push(`${modelsFile}: ${msg}`);
+      }
     }
   }
 
-  return null;
+  return { source: null, warnings };
 }
 
 function buildContext(options = {}) {
@@ -294,13 +311,17 @@ export function createEquaxisDoctorRegistry(options = {}) {
     "provider-credentials",
     "Provider credentials",
     (c) => {
-      const source = detectLocalCredentialSource(c.projectRoot, c.cwd, c.env, c.unifiedConfig);
+      const { source, warnings } = detectLocalCredentialSource(c.projectRoot, c.cwd, c.env, c.unifiedConfig);
+      const warnSuffix = warnings.length > 0 ? ` (warn: ${warnings.join("; ")})` : "";
+      if (warnings.length > 0) {
+        console.warn(`[doctor] unreadable credential config: ${warnings.join("; ")}`);
+      }
       return {
         ok: true,
-        warning: !source,
+        warning: !source || warnings.length > 0,
         detail: source
-          ? `available via ${source}`
-          : "none detected locally (set API key env var or run /login)"
+          ? `available via ${source}${warnSuffix}`
+          : `none detected locally (set API key env var or run /login)${warnSuffix}`
       };
     },
     "credentials"

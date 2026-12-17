@@ -38,7 +38,7 @@ function makeTmpDir(t, prefix) {
 }
 
 test("config defaults, merge, and validation for captureLocalLlmIo, maxPayloadDirBytes, and maxPayloadFiles", (t) => {
-  assert.equal(DEFAULT_EQUAXIS_CONFIG.observability.captureLocalLlmIo, "redacted");
+  assert.equal(DEFAULT_EQUAXIS_CONFIG.observability.captureLocalLlmIo, "off");
   assert.equal(DEFAULT_EQUAXIS_CONFIG.observability.maxPayloadDirBytes, 100 * 1024 * 1024);
   assert.equal(DEFAULT_EQUAXIS_CONFIG.observability.maxPayloadFiles, 200);
 
@@ -83,8 +83,35 @@ test("config defaults, merge, and validation for captureLocalLlmIo, maxPayloadDi
   assert.equal(normalizeLocalLlmIoMode("off"), "off");
   assert.equal(normalizeLocalLlmIoMode(" RAW "), "raw");
   assert.equal(normalizeLocalLlmIoMode("Redacted"), "redacted");
-  assert.equal(normalizeLocalLlmIoMode("invalid"), "redacted");
-  assert.equal(normalizeLocalLlmIoMode(undefined), "redacted");
+  assert.equal(normalizeLocalLlmIoMode("invalid"), "off");
+  assert.equal(normalizeLocalLlmIoMode(undefined), "off");
+
+  // 默认未配置 captureLocalLlmIo 时默认关闭且不落盘 payloads/
+  const defaultWs = makeTmpDir(t, "equaxis-llm-io-default-off-");
+  const defaultHome = makeTmpDir(t, "equaxis-llm-io-default-home-");
+  fs.mkdirSync(path.join(defaultWs, ".equaxis"), { recursive: true });
+  fs.writeFileSync(
+    path.join(defaultWs, ".equaxis", "equaxis.json"),
+    JSON.stringify({ schemaVersion: 1, observability: { storage: "workspace" } }),
+    "utf8"
+  );
+  const defaultCfg = loadEquaxisConfig(defaultWs);
+  assert.equal(defaultCfg.observability.captureLocalLlmIo, "off");
+  const defaultSvc = createExtensionRuntimeServices({
+    cwd: defaultWs,
+    extensionId: "default-off-check",
+    homeDir: defaultHome
+  });
+  t.after(async () => {
+    await defaultSvc.dispose();
+  });
+  assert.equal(defaultSvc.llmPayloads.mode, "off");
+  const defaultSkip = defaultSvc.llmPayloads.recordRequest({
+    traceId: "d".repeat(32),
+    payload: { messages: [{ role: "user", content: "should not persist" }] }
+  });
+  assert.equal(defaultSkip.skipped, true);
+  assert.equal(fs.existsSync(path.join(defaultWs, ".equaxis", "runtime", "telemetry", "payloads")), false);
 });
 
 test("normalizeProviderRequestPayload unifies OpenAI Chat/DeepSeek, OpenAI Responses, Anthropic Messages, and Google Gemini", () => {
