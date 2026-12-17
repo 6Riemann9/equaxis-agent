@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -121,38 +120,117 @@ function hasBinaryNullByte(filePath, probeBytes = 8192) {
   }
 }
 
-/**
- * 解析系统中可用的 ripgrep (`rg`) 可执行文件路径（纯只读/零网络探测，避免隔离测试误触发下载）。
- */
-export function resolveRgBinary({ rgPath, env = process.env, repoRoot = DEFAULT_REPO_ROOT } = {}) {
-  const explicit = rgPath?.trim() || env?.EQUAXIS_RG_BIN?.trim();
-  if (explicit) {
-    return fs.existsSync(explicit) ? explicit : null;
+function isRunnableFile(filePath, platform = process.platform) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    // catch-ok: 路径不可访问或无执行权限时视为不可用候选
+    return false;
+  }
+}
+
+function resolveExecutableOnPath(commandName, env = process.env, platform = process.platform) {
+  const rawName = String(commandName ?? "").trim();
+  if (!rawName || rawName.includes("/") || rawName.includes("\\")) return null;
+  const pathEnv = env?.PATH ?? env?.Path ?? "";
+  if (!pathEnv) return null;
+
+  const hasExt = Boolean(path.extname(rawName));
+  let candidates;
+  if (platform === "win32") {
+    if (hasExt) {
+      candidates = [rawName];
+    } else {
+      const rawPathext = String(env?.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+        .split(";")
+        .map((ext) => ext.trim())
+        .filter(Boolean);
+      const exts = [".EXE", ...rawPathext.filter((ext) => ext.toUpperCase() !== ".EXE")];
+      candidates = [...exts.map((ext) => `${rawName}${ext}`), rawName];
+    }
+  } else {
+    candidates = [rawName];
   }
 
-  const exeName = process.platform === "win32" ? "rg.exe" : "rg";
+  for (const rawDir of String(pathEnv).split(path.delimiter)) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
+    if (!dir) continue;
+    for (const fileName of candidates) {
+      const cand = path.join(dir, fileName);
+      if (isRunnableFile(cand, platform)) {
+        return path.resolve(cand);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 解析系统中可用的 ripgrep (`rg`) 可执行文件详情（返回绝对路径与来源模式，纯只读/零网络）。
+ */
+export function resolveRgBinaryInfo({
+  rgPath,
+  env = process.env,
+  repoRoot = DEFAULT_REPO_ROOT,
+  platform = process.platform
+} = {}) {
+  const explicit = rgPath?.trim() || env?.EQUAXIS_RG_BIN?.trim();
+  if (explicit) {
+    const hasSep = explicit.includes("/") || explicit.includes("\\");
+    if (isRunnableFile(explicit, platform)) {
+      return { binaryPath: path.resolve(explicit), mode: "explicit" };
+    }
+    if (!hasSep) {
+      const viaPath = resolveExecutableOnPath(explicit, env, platform);
+      if (viaPath) {
+        return { binaryPath: viaPath, mode: "explicit-path" };
+      }
+    }
+    return { binaryPath: null, mode: "missing", missingTarget: explicit };
+  }
+
+  const exeName = platform === "win32" ? "rg.exe" : "rg";
+  const hasCustomEnv = Boolean(env && env !== process.env);
+  const homeDir = hasCustomEnv
+    ? (platform === "win32" ? (env.USERPROFILE || env.HOME || null) : (env.HOME || env.USERPROFILE || null))
+    : os.homedir();
   const agentDirs = [
     env?.EQUAXIS_AGENT_DIR,
     env?.PI_CODING_AGENT_DIR,
     env?.EQUAXIS_HOME ? path.join(env.EQUAXIS_HOME, "agent") : null,
-    path.join(os.homedir(), ".equaxis", "agent"),
-    path.join(os.homedir(), ".pi", "agent")
+    homeDir ? path.join(homeDir, ".equaxis", "agent") : null,
+    homeDir ? path.join(homeDir, ".pi", "agent") : null
   ].filter(Boolean);
 
   for (const dir of agentDirs) {
     const cand = path.join(String(dir), "bin", exeName);
-    if (fs.existsSync(cand)) return cand;
+    if (isRunnableFile(cand, platform)) {
+      return { binaryPath: path.resolve(cand), mode: "agent-bin" };
+    }
   }
 
-  try {
-    execFileSync(exeName, ["--version"], { stdio: "ignore", windowsHide: true, shell: false, timeout: 3000 });
-    return exeName;
-  } catch {
-    // catch-ok: PATH 中未直接暴露 rg，尝试本地 tools 目录无网探测
+  const onPath = resolveExecutableOnPath(exeName, env, platform) || resolveExecutableOnPath("rg", env, platform);
+  if (onPath) {
+    return { binaryPath: onPath, mode: "path" };
   }
 
   const fallbackBin = path.join(repoRoot, "node_modules", ".bin", exeName);
-  return fs.existsSync(fallbackBin) ? fallbackBin : null;
+  if (isRunnableFile(fallbackBin, platform)) {
+    return { binaryPath: path.resolve(fallbackBin), mode: "node-modules" };
+  }
+  return { binaryPath: null, mode: "missing" };
+}
+
+/**
+ * 解析系统中可用的 ripgrep (`rg`) 可执行文件路径（纯只读/零网络探测，避免隔离测试误触发下载）。
+ */
+export function resolveRgBinary(options = {}) {
+  return resolveRgBinaryInfo(options).binaryPath;
 }
 
 /**
@@ -161,14 +239,16 @@ export function resolveRgBinary({ rgPath, env = process.env, repoRoot = DEFAULT_
 export async function ensureRgBinary(options = {}) {
   const local = resolveRgBinary(options);
   if (local) return local;
-  if (options.offline === true || process.env.PI_OFFLINE === "1") return null;
+  const offlineEnv = (options.env ?? process.env)?.PI_OFFLINE === "1";
+  if (options.offline === true || offlineEnv) return null;
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
   const mgrPath = path.join(repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "utils", "tools-manager.js");
   if (!fs.existsSync(mgrPath)) return null;
   try {
     const mod = await import(pathToFileURL(mgrPath).href);
     const resolved = await mod.ensureTool?.("rg");
-    return resolved || null;
+    if (!resolved) return null;
+    return resolveRgBinary({ ...options, rgPath: resolved }) || resolved;
   } catch {
     // catch-ok: Pi tools-manager 不可用或离线时安全返回 null
     return null;
@@ -621,7 +701,7 @@ function decodeRgTextField(field) {
   return "";
 }
 
-async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = [], signal = undefined) {
+async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = [], signal = undefined, spawnImpl = undefined) {
   const start = performance.now();
   if (signal?.aborted) {
     return group.items.map((item) => ({ id: item.id, ok: false, cancelled: true, error: "Search cancelled", matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, elapsedMs: 0 }));
@@ -657,7 +737,8 @@ async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = []
       command: rgBin,
       args,
       options: { cwd: isDir ? targetAbs : path.dirname(targetAbs), stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false },
-      label: "equaxis-rg-batch"
+      label: "equaxis-rg-batch",
+      ...(spawnImpl ? { spawnImpl } : {})
     });
     const rl = createInterface({ input: child.stdout });
     const cleanup = () => {
@@ -725,7 +806,7 @@ async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = []
         if (group.items.length > 1) {
           void Promise.all(
             group.items.map((item) =>
-              runRgGroup({ targetAbs, isDir, opts, items: [item] }, rgBin, rootDir, protectGlobs, protectPaths, signal)
+              runRgGroup({ targetAbs, isDir, opts, items: [item] }, rgBin, rootDir, protectGlobs, protectPaths, signal, spawnImpl)
             )
           ).then((chunks) => finish(chunks.flat()));
           return;
@@ -815,7 +896,7 @@ export async function runSingleProcessRgBatch(params, options = {}) {
   async function worker() {
     while (cursor < groupList.length) {
       const grp = groupList[cursor++];
-      const resItems = await runRgGroup(grp, rgBin, cwd, protectGlobs, protectPaths, options.signal);
+      const resItems = await runRgGroup(grp, rgBin, cwd, protectGlobs, protectPaths, options.signal, options.spawnImpl);
       grp.items.forEach((item, idx) => {
         ordered[item.index] = resItems[idx];
       });
@@ -926,7 +1007,7 @@ export async function executeContentSearchBatch(params = {}, options = {}) {
     } else {
       const rgRes = await runSingleProcessRgBatch(
         { root: cwd, queries: allowedQueries.map(({ id, rawQ }) => ({ ...rawQ, id })) },
-        { rgPath: options.rgPath, protectPaths, signal: options.signal, offline: options.offline }
+        { rgPath: options.rgPath, protectPaths, signal: options.signal, offline: options.offline, ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}) }
       );
       cancelled = Boolean(rgRes?.cancelled);
       allowedQueries.forEach((entry, idx) => {
