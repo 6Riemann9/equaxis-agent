@@ -11,10 +11,15 @@ import {
   type ComposerAttachment, type ComposerCommandAttachment, type ComposerMentionAttachment
 } from "../lib/composer-attachments";
 import { useT } from "../lib/i18n";
-import { createSidebarWorkspaceFilter } from "../lib/sidebar-projects";
-import { resolveSwarmCwd } from "../lib/swarm-sessions";
 import { isImeComposingKeyEvent, useImeSafeEnter } from "../lib/useImeSafeEnter";
 import { hasVisibleBlockingOverlay } from "../lib/useFocusTrap";
+import {
+  isComposerTargetStillActive,
+  setComposerAttachmentErrors,
+  setComposerSubmitError,
+  toComposerUiKey,
+  useComposerUiState
+} from "../lib/composer-ui-state";
 import type { SessionSlice } from "../store/slices/types";
 import { getTranscriptWidthClass, useDesktopStore } from "../store/useDesktopStore";
 import { ComposerAttachmentStrip, MessageAttachmentsList, extractFolderDisplayName } from "./composer/ComposerAttachments";
@@ -28,7 +33,13 @@ import { ComposerPlusButton, ComposerPlusMenu } from "./composer/ComposerPlusMen
 import { queueMatchesProject } from "../lib/prompt-queue";
 import { ComposerQueueDock } from "./composer/ComposerQueueDock";
 import { ComposerSlashMenu, filterSlashCommands, getBuiltinSlashCommands, mergeSlashCommands } from "./composer/ComposerSlashMenu";
-import { executeComposerSubmit, resolveComposerLiveSubmit, type ComposerSubmitDeps } from "./composer/composer-submit";
+import {
+  applyComposerAttachmentResult,
+  executeComposerSubmit,
+  readSessionAttachments,
+  submitComposerFromBox,
+  type ComposerSubmitDeps
+} from "./composer/composer-submit";
 import { ComposerInlineTokens, matchQuickInlineToken } from "./composer/SlashCommandPill";
 import { ComposerTtsButton, ComposerVoiceButton, ComposerVoiceErrorBanner, useVoiceDictation } from "./composer/ComposerVoiceControls";
 
@@ -85,16 +96,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
   const setComposerDraft = useDesktopStore((s) => s.setComposerDraft);
   const setAttachments = useDesktopStore((s) => s.setComposerAttachments);
-  const sendPrompt = useDesktopStore((s) => s.sendPrompt);
-  const enqueuePrompt = useDesktopStore((s) => s.enqueuePrompt);
   const updateQueuedPrompt = useDesktopStore((s) => s.updateQueuedPrompt);
   const removeQueuedPrompt = useDesktopStore((s) => s.removeQueuedPrompt);
   const steerQueuedPrompt = useDesktopStore((s) => s.steerQueuedPrompt);
   const abortAgent = useDesktopStore((s) => s.abortAgent);
-  const compactSession = useDesktopStore((s) => s.compactSession);
-  const setPermissionMode = useDesktopStore((s) => s.setPermissionMode);
-  const openSideChatWithQuote = useDesktopStore((s) => s.openSideChatWithQuote);
-  const askSideChat = useDesktopStore((s) => s.askSideChat);
   const clearPermissionNotice = useDesktopStore((s) => s.clearPermissionNotice);
   const removeReviewComment = useDesktopStore((s) => s.removeReviewComment);
   const clearReviewComments = useDesktopStore((s) => s.clearReviewComments);
@@ -106,6 +111,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const dragDepthRef = useRef(0);
 
   const effectiveSessionId = sessionIdProp ?? activeSessionId;
+  const livePropSessionIdRef = useRef(sessionIdProp);
+  livePropSessionIdRef.current = sessionIdProp;
+  const pendingFilePickSessionIdRef = useRef<string | null | undefined>(undefined);
+  const composerUiKey = toComposerUiKey(effectiveSessionId);
   const isExternalSession = Boolean(sessionIdProp && sessionIdProp !== activeSessionId);
   useQuickEntryFocus(textareaRef, !isExternalSession);
   const autoFocusedKeyRef = useRef<string | null>(null);
@@ -163,11 +172,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const isZenActive = activePermissionMode === "zen";
 
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
-  const [attachmentErrors, setAttachmentErrors] = useState<string[]>([]);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
+  const { submitError, attachmentErrors, submitting } = useComposerUiState(composerUiKey);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
-  const submittingRef = useRef(false);
   const isAborting = useIsSessionAborting(effectiveSessionId);
   const hold = useDesktopStore(s => effectiveSessionId ? s.queueHolds[effectiveSessionId] : undefined);
   const setQueueHold = useDesktopStore(s => s.setQueueHold);
@@ -230,12 +236,13 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
         if (isExternalSession && !containerRef.current.contains(document.activeElement)) return;
         e.preventDefault();
         setOpenMenu(null);
+        pendingFilePickSessionIdRef.current = effectiveSessionId;
         fileInputRef.current?.click();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [settingsOpen, commandPaletteOpen, isExternalSession]);
+  }, [settingsOpen, commandPaletteOpen, isExternalSession, effectiveSessionId]);
 
   // 输入框内容变更时自适应高度（空草稿短路锁定 32px，避免窄分屏长 placeholder 折行撑高 20px）
   useEffect(() => {
@@ -377,34 +384,43 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     });
   };
 
-  const readLiveAttachments = () => {
-    const st = useDesktopStore.getState();
-    return targetDraftSessionArg ? st.composerAttachmentsBySession?.[targetDraftSessionArg] ?? EMPTY_ATTACHMENTS : st.composerAttachments;
-  };
+  const applyAttachmentResult = (
+    res: { added: ComposerAttachment[]; errors: string[] },
+    originId: string | null
+  ) =>
+    applyComposerAttachmentResult({
+      res,
+      originId,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => livePropSessionIdRef.current,
+      focusTextarea: () => textareaRef.current?.focus()
+    });
 
-  const applyAttachmentResult = (res: { added: ComposerAttachment[]; errors: string[] }) => {
-    if (res.added.length > 0) {
-      updateAttachments((prev) => {
-        const ids = new Set(prev.map((a) => a.id));
-        return [...prev, ...res.added.filter((a) => !ids.has(a.id))];
-      });
-    }
-    setAttachmentErrors(res.errors.length > 0 ? res.errors : []);
-    window.requestAnimationFrame(() => textareaRef.current?.focus());
-  };
-
-  const ingestFiles = async (fileList: File[]) => {
+  const ingestFiles = async (fileList: File[], explicitOriginId?: string | null) => {
     if (fileList.length === 0) return;
+    const originId = explicitOriginId !== undefined ? explicitOriginId : effectiveSessionId;
     const client = getDesktopClient();
-    applyAttachmentResult(await readBrowserFilesToAttachments(fileList, readLiveAttachments(), locale, {
-      resolveFilePath: (file) => client.getPathForFile?.(file) ?? null
-    }));
+    const res = await readBrowserFilesToAttachments(
+      fileList,
+      readSessionAttachments(useDesktopStore.getState(), originId),
+      locale,
+      { resolveFilePath: (file) => client.getPathForFile?.(file) ?? null }
+    );
+    applyAttachmentResult(res, originId);
   };
 
-  const addFolderByPath = (rawPath: string) => {
-    const res = appendFolderAttachments(readLiveAttachments(), [rawPath], locale, extractFolderDisplayName);
-    setOpenMenu(null);
-    applyAttachmentResult(res);
+  const addFolderByPath = (rawPath: string, explicitSessionId?: string | null) => {
+    const originId = explicitSessionId !== undefined ? explicitSessionId : effectiveSessionId;
+    const res = appendFolderAttachments(
+      readSessionAttachments(useDesktopStore.getState(), originId),
+      [rawPath],
+      locale,
+      extractFolderDisplayName
+    );
+    if (isComposerTargetStillActive(useDesktopStore.getState(), originId, livePropSessionIdRef.current)) {
+      setOpenMenu(null);
+    }
+    applyAttachmentResult(res, originId);
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -422,50 +438,14 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     }
   };
 
-  const handleSubmit = async (forceSteer = false) => {
-    const snap = resolveComposerLiveSubmit(() => useDesktopStore.getState(), {
-      sessionIdProp,
-      fallbackSessionId: activeSessionId,
-      fallbackMidTurnSendMode: midTurnSendMode,
-      fallbackMessagesCount: activeMessages.length,
-      forceSteer
+  const handleSubmit = (forceSteer = false) =>
+    submitComposerFromBox({
+      mode, locale, sessionIdProp, fallbackSessionId: activeSessionId,
+      fallbackMidTurnSendMode: midTurnSendMode, fallbackMessagesCount: activeMessages.length,
+      forceSteer, getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => livePropSessionIdRef.current,
+      closeMenus: closeAllMenus, onSubmitted
     });
-    if (submittingRef.current && !snap.isQueueEligible) return;
-    if (mode === "code" && !snap.liveSessionId) {
-      const state = useDesktopStore.getState();
-      if (!createSidebarWorkspaceFilter(state.registeredProjects, state.worktrees)(state.cwd)) {
-        state.setProjectModalOpen(true);
-        return;
-      }
-    }
-    if (!snap.isQueueEligible) {
-      submittingRef.current = true;
-      setSubmitting(true);
-    }
-    try {
-      await executeComposerSubmit({
-        mode, locale, isRunning: snap.liveIsRunning, midTurnSendMode: snap.liveMidTurnMode, forceSteer,
-        activeSessionId: snap.liveSessionId, targetSessionId: snap.liveTargetArg,
-        activeMessagesCount: snap.liveMessagesCount,
-        composerDraft: snap.readLiveDraft(), attachments: snap.readLiveAtts(),
-        reviewCommentsCount: snap.liveState.reviewComments.length, reviewComments: snap.liveState.reviewComments,
-        readComposerDraft: snap.readLiveDraft, readAttachments: snap.readLiveAtts,
-        setComposerDraft: (val) => setComposerDraft(val, snap.liveTargetArg),
-        setAttachments: (upd) => setAttachments(upd, snap.liveTargetArg),
-        setAttachmentErrors, setSubmitError, closeMenus: closeAllMenus,
-        sendPrompt, enqueuePrompt, compactSession, setPermissionMode,
-        openSideChatWithQuote, askSideChat,
-        openSwarmPane: () => { const st = useDesktopStore.getState(); st.setTopMode("code"); st.openPane("swarm"); void st.loadSwarmsList(resolveSwarmCwd(st)); },
-        readPermissionNotice: () => useDesktopStore.getState().permissionNotice,
-        onSubmitted
-      });
-    } finally {
-      if (!snap.isQueueEligible) {
-        submittingRef.current = false;
-        setSubmitting(false);
-      }
-    }
-  };
 
   const composerIme = useImeSafeEnter<HTMLTextAreaElement>({
     allowShiftEnter: true,
@@ -586,11 +566,17 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     const hasFiles = (e.dataTransfer?.files?.length ?? 0) > 0 || Array.from(e.dataTransfer?.items ?? []).some((i) => i.kind === "file");
     if (!hasFiles) return;
     e.preventDefault();
+    const originId = effectiveSessionId;
     const client = getDesktopClient();
-    void ingestDroppedDataTransfer(e.dataTransfer, readLiveAttachments(), locale, {
-      resolveFilePath: (f) => client.getPathForFile?.(f) ?? null,
-      resolveFolderName: extractFolderDisplayName
-    }).then(applyAttachmentResult);
+    void ingestDroppedDataTransfer(
+      e.dataTransfer,
+      readSessionAttachments(useDesktopStore.getState(), originId),
+      locale,
+      {
+        resolveFilePath: (f) => client.getPathForFile?.(f) ?? null,
+        resolveFolderName: extractFolderDisplayName
+      }
+    ).then((res) => applyAttachmentResult(res, originId));
   };
 
   return (
@@ -598,11 +584,13 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       <input ref={fileInputRef} type="file" multiple className="hidden" onChange={(e) => {
         const selected = Array.from(e.target.files ?? []);
         e.target.value = "";
-        void ingestFiles(selected);
+        const pickedForSession = pendingFilePickSessionIdRef.current;
+        pendingFilePickSessionIdRef.current = undefined;
+        void ingestFiles(selected, pickedForSession);
       }} />
 
       <ComposerAlertBanner kind="permission" message={permissionNotice} onDismiss={clearPermissionNotice} />
-      <ComposerAlertBanner kind="submit" message={submitError === permissionNotice ? null : submitError} onDismiss={() => setSubmitError(null)} />
+      <ComposerAlertBanner kind="submit" message={submitError === permissionNotice ? null : submitError} onDismiss={() => setComposerSubmitError(composerUiKey, null)} />
 
       <ComposerQueueDock
         key={effectiveSessionId} hold={queueMatchesProject(activeQueue, activeSession?.cwd) ? hold : "moved"}
@@ -669,7 +657,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 value={composerDraft}
                 onChange={(e) => {
                   const val = e.target.value;
-                  if (submitError) setSubmitError(null);
+                  if (submitError) setComposerSubmitError(composerUiKey, null);
                   const quickToken = matchQuickInlineToken(val, allCommands);
                   if (quickToken) {
                     updateAttachments((prev) =>
@@ -757,7 +745,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
           </div>
         </div>
 
-        <ComposerPlusMenu isOpen={openMenu === "plus"} onClose={() => setOpenMenu(null)} onPickFiles={() => fileInputRef.current?.click()} onAddFolderPath={addFolderByPath} onTriggerSlash={triggerInsertSlash} />
+        <ComposerPlusMenu isOpen={openMenu === "plus"} sessionId={effectiveSessionId} onClose={() => setOpenMenu(null)} onPickFiles={() => { pendingFilePickSessionIdRef.current = effectiveSessionId; fileInputRef.current?.click(); }} onAddFolderPath={addFolderByPath} onTriggerSlash={triggerInsertSlash} />
         <ComposerEnvPopovers showEnvBar={showEnvBar} activeMenu={activeEnvMenu} onClose={() => setOpenMenu(null)} />
         <ComposerModelMenu open={openMenu === "model"} onClose={() => setOpenMenu(null)} />
         <ComposerPermissionMenu open={openMenu === "perm"} onClose={() => setOpenMenu(null)} />
@@ -766,7 +754,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
 
       <ComposerVoiceErrorBanner voiceError={voice.voiceError} locale={locale} onOpenSettings={voice.openVoiceSettings} onDismiss={voice.clearVoiceError} />
 
-      <ComposerAlertBanner kind="attachment" message={attachmentErrors[0]} onDismiss={() => setAttachmentErrors([])} />
+      <ComposerAlertBanner kind="attachment" message={attachmentErrors[0]} onDismiss={() => setComposerAttachmentErrors(composerUiKey, [])} />
 
       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 px-1 text-[12px]">
         <ComposerEnvBar showEnvBar={showEnvBar} onToggleMenu={(menu) => setOpenMenu(openMenu === menu ? null : menu)} />

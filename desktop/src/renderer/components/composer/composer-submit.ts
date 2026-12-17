@@ -1,8 +1,23 @@
-import type { InlineReviewComment, MidTurnSendMode } from "@shared/protocol";
+import type { InlineReviewComment, MidTurnSendMode, PermissionMode } from "@shared/protocol";
 import type { ComposerAttachment } from "../../lib/composer-attachments";
 import { extractPromptImages, formatAttachmentPromptPrefix, toChatMessageAttachments } from "../../lib/composer-attachments";
+import {
+  clearComposerUiState,
+  getSessionLastSendError,
+  isComposerSubmitting,
+  isComposerTargetAlive,
+  isComposerTargetStillActive,
+  NEW_COMPOSER_SESSION_KEY,
+  setComposerAttachmentErrors,
+  setComposerSubmitError,
+  setComposerSubmitting,
+  setSessionLastSendError,
+  toComposerUiKey
+} from "../../lib/composer-ui-state";
 import { createTranslator, type Locale } from "../../lib/i18n";
 import type { DesktopStoreState, SessionSlice } from "../../store/slices/types";
+import { createSidebarWorkspaceFilter } from "../../lib/sidebar-projects";
+import { resolveSwarmCwd } from "../../lib/swarm-sessions";
 import { parseCompositeSlashCommands } from "./ComposerSlashMenu";
 
 export interface ComposerSubmitDeps extends Partial<{ isZh: boolean }> {
@@ -31,12 +46,225 @@ export interface ComposerSubmitDeps extends Partial<{ isZh: boolean }> {
   openSideChatWithQuote?: SessionSlice["openSideChatWithQuote"];
   askSideChat?: SessionSlice["askSideChat"];
   readPermissionNotice?: () => string | null;
+  onSessionResolved?: (sessionId: string) => void;
+  isTargetAlive?: () => boolean;
   onSubmitted?: () => void;
   readComposerDraft?: () => string;
   readAttachments?: () => ComposerAttachment[];
 }
 
 const EMPTY_LIVE_ATTACHMENTS: ComposerAttachment[] = [];
+
+/** 按精确归属会话动态读取草稿（不因当前激活会话切换而错读他处） */
+export function readSessionDraft(
+  state: Pick<DesktopStoreState, "activeSessionId" | "composerDraft" | "composerDraftsBySession">,
+  targetSessionId: string | null
+): string {
+  if (!targetSessionId) {
+    return state.activeSessionId === null ? state.composerDraft : "";
+  }
+  return state.activeSessionId === targetSessionId
+    ? state.composerDraft
+    : state.composerDraftsBySession?.[targetSessionId] ?? "";
+}
+
+/** 按精确归属会话动态读取附件列表（不因当前激活会话切换而错读他处） */
+export function readSessionAttachments(
+  state: Pick<
+    DesktopStoreState,
+    "activeSessionId" | "composerAttachments" | "composerAttachmentsBySession"
+  >,
+  targetSessionId: string | null
+): ComposerAttachment[] {
+  if (!targetSessionId) {
+    return state.activeSessionId === null ? state.composerAttachments : EMPTY_LIVE_ATTACHMENTS;
+  }
+  return state.activeSessionId === targetSessionId
+    ? state.composerAttachments
+    : state.composerAttachmentsBySession?.[targetSessionId] ?? EMPTY_LIVE_ATTACHMENTS;
+}
+
+/** 去重追加附件条目 */
+export function mergeUniqueAttachments(
+  prev: readonly ComposerAttachment[],
+  added: readonly ComposerAttachment[]
+): ComposerAttachment[] {
+  const ids = new Set(prev.map((a) => a.id));
+  return [...prev, ...added.filter((a) => !ids.has(a.id))];
+}
+
+/** 构造绑定初始目标会话的异步提交回调，确保切换或删除会话后不会污染新会话 */
+export function createBoundComposerSubmitCallbacks(params: {
+  initialSessionId: string | null;
+  getLiveState: () => DesktopStoreState;
+  getCurrentPropSessionId: () => string | undefined;
+  closeMenus: () => void;
+  onSubmitted?: () => void;
+}) {
+  let originId: string | null = params.initialSessionId;
+  const isAlive = () => isComposerTargetAlive(params.getLiveState(), originId);
+  const isStillActive = () =>
+    isComposerTargetStillActive(params.getLiveState(), originId, params.getCurrentPropSessionId());
+  return {
+    isTargetAlive: isAlive,
+    onSessionResolved: (resolvedId: string) => {
+      if (!resolvedId) return;
+      if (originId === null && resolvedId !== originId) {
+        const prevError = getSessionLastSendError(NEW_COMPOSER_SESSION_KEY);
+        const wasSubmitting = isComposerSubmitting(NEW_COMPOSER_SESSION_KEY);
+        clearComposerUiState(NEW_COMPOSER_SESSION_KEY);
+        if (prevError) setSessionLastSendError(resolvedId, prevError);
+        if (wasSubmitting) setComposerSubmitting(resolvedId, true);
+      }
+      originId = resolvedId;
+    },
+    clearSubmitState: () => {
+      setComposerSubmitting(params.initialSessionId, false);
+      if (originId !== params.initialSessionId) {
+        setComposerSubmitting(originId, false);
+      }
+    },
+    readComposerDraft: () => readSessionDraft(params.getLiveState(), originId),
+    readAttachments: () => readSessionAttachments(params.getLiveState(), originId),
+    setComposerDraft: (val: string) => {
+      const st = params.getLiveState();
+      if (!isComposerTargetAlive(st, originId)) return;
+      st.setComposerDraft(val, originId ?? undefined);
+    },
+    setAttachments: (
+      upd: ComposerAttachment[] | ((prev: ComposerAttachment[]) => ComposerAttachment[])
+    ) => {
+      const st = params.getLiveState();
+      if (!isComposerTargetAlive(st, originId)) return;
+      st.setComposerAttachments(upd, originId ?? undefined);
+    },
+    setAttachmentErrors: (errors: string[]) => {
+      if (!isAlive()) return;
+      setComposerAttachmentErrors(originId, errors);
+    },
+    setSubmitError: (error: string | null) => {
+      if (!isAlive()) return;
+      setComposerSubmitError(originId, error);
+    },
+    closeMenus: () => {
+      if (isStillActive()) params.closeMenus();
+    },
+    onSubmitted: () => {
+      if (isStillActive()) params.onSubmitted?.();
+    },
+    setPermissionMode: (mode: PermissionMode) => params.getLiveState().setPermissionMode(mode),
+    readPermissionNotice: () => {
+      const st = params.getLiveState();
+      return (
+        getSessionLastSendError(originId) ??
+        (st.activeSessionId === originId ? st.permissionNotice : null)
+      );
+    },
+    isStillActive
+  };
+}
+
+/** 将异步读取或选择的附件结果安全写回原所属会话，禁止跨会话写入或抢焦点 */
+export function applyComposerAttachmentResult(params: {
+  res: { added: ComposerAttachment[]; errors: string[] };
+  originId: string | null;
+  getLiveState: () => DesktopStoreState;
+  getCurrentPropSessionId: () => string | undefined;
+  focusTextarea: () => void;
+}) {
+  const st = params.getLiveState();
+  if (!isComposerTargetAlive(st, params.originId)) return;
+  if (params.res.added.length > 0) {
+    st.setComposerAttachments(
+      (prev) => mergeUniqueAttachments(prev, params.res.added),
+      params.originId ?? undefined
+    );
+  }
+  setComposerAttachmentErrors(params.originId, params.res.errors.length > 0 ? params.res.errors : []);
+  if (isComposerTargetStillActive(st, params.originId, params.getCurrentPropSessionId())) {
+    const schedule =
+      typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame.bind(window)
+        : (cb: () => void) => setTimeout(cb, 0);
+    schedule(() => {
+      if (isComposerTargetStillActive(params.getLiveState(), params.originId, params.getCurrentPropSessionId())) {
+        params.focusTextarea();
+      }
+    });
+  }
+}
+
+/** 从 ComposerBox 触发的完整提交入口：先锁定原会话与实时草稿再运行异步提交 */
+export async function submitComposerFromBox(params: {
+  mode: "code" | "chat";
+  locale: Locale;
+  sessionIdProp?: string;
+  fallbackSessionId: string | null;
+  fallbackMidTurnSendMode: MidTurnSendMode;
+  fallbackMessagesCount: number;
+  forceSteer: boolean;
+  getLiveState: () => DesktopStoreState;
+  getCurrentPropSessionId: () => string | undefined;
+  closeMenus: () => void;
+  onSubmitted?: () => void;
+}): Promise<void> {
+  const snap = resolveComposerLiveSubmit(params.getLiveState, {
+    sessionIdProp: params.sessionIdProp,
+    fallbackSessionId: params.fallbackSessionId,
+    fallbackMidTurnSendMode: params.fallbackMidTurnSendMode,
+    fallbackMessagesCount: params.fallbackMessagesCount,
+    forceSteer: params.forceSteer
+  });
+  const submitUiKey = toComposerUiKey(snap.liveSessionId);
+  if (isComposerSubmitting(submitUiKey) && !snap.isQueueEligible) return;
+  if (params.mode === "code" && !snap.liveSessionId) {
+    const state = params.getLiveState();
+    if (!createSidebarWorkspaceFilter(state.registeredProjects, state.worktrees)(state.cwd)) {
+      state.setProjectModalOpen(true);
+      return;
+    }
+  }
+  const bound = createBoundComposerSubmitCallbacks({
+    initialSessionId: snap.liveSessionId,
+    getLiveState: params.getLiveState,
+    getCurrentPropSessionId: params.getCurrentPropSessionId,
+    closeMenus: params.closeMenus,
+    onSubmitted: params.onSubmitted
+  });
+  const liveState = params.getLiveState();
+  if (!snap.isQueueEligible) setComposerSubmitting(submitUiKey, true);
+  try {
+    await executeComposerSubmit({
+      mode: params.mode,
+      locale: params.locale,
+      isRunning: snap.liveIsRunning,
+      midTurnSendMode: snap.liveMidTurnMode,
+      forceSteer: params.forceSteer,
+      activeSessionId: snap.liveSessionId,
+      targetSessionId: snap.liveTargetArg,
+      activeMessagesCount: snap.liveMessagesCount,
+      composerDraft: snap.readLiveDraft(),
+      attachments: snap.readLiveAtts(),
+      reviewCommentsCount: snap.liveState.reviewComments.length,
+      reviewComments: snap.liveState.reviewComments,
+      ...bound,
+      sendPrompt: liveState.sendPrompt,
+      enqueuePrompt: liveState.enqueuePrompt,
+      compactSession: liveState.compactSession,
+      openSideChatWithQuote: liveState.openSideChatWithQuote,
+      askSideChat: liveState.askSideChat,
+      openSwarmPane: () => {
+        if (!bound.isStillActive()) return;
+        const st = params.getLiveState();
+        st.setTopMode("code");
+        st.openPane("swarm");
+        void st.loadSwarmsList(resolveSwarmCwd(st));
+      }
+    });
+  } finally {
+    if (!snap.isQueueEligible) bound.clearSubmitState();
+  }
+}
 
 /** 实时读取 Store 最新会话运行态与草稿/附件快照，避免冷启动异步阻塞并发排队 */
 export function resolveComposerLiveSubmit(
@@ -74,20 +302,9 @@ export function resolveComposerLiveSubmit(
   const isQueueEligible = Boolean(
     liveIsRunning && liveMidTurnMode === "queue" && !opts.forceSteer && liveSessionId
   );
-  const liveIsExternal = Boolean(opts.sessionIdProp && opts.sessionIdProp !== liveState.activeSessionId);
-  const liveTargetArg = liveIsExternal ? liveSessionId ?? undefined : undefined;
-  const readLiveDraft = () => {
-    const st = getLiveState();
-    return liveIsExternal && liveSessionId
-      ? st.composerDraftsBySession?.[liveSessionId] ?? ""
-      : st.composerDraft;
-  };
-  const readLiveAtts = () => {
-    const st = getLiveState();
-    return liveIsExternal && liveSessionId
-      ? st.composerAttachmentsBySession?.[liveSessionId] ?? EMPTY_LIVE_ATTACHMENTS
-      : st.composerAttachments;
-  };
+  const liveTargetArg = liveSessionId ?? undefined;
+  const readLiveDraft = () => readSessionDraft(getLiveState(), liveSessionId);
+  const readLiveAtts = () => readSessionAttachments(getLiveState(), liveSessionId);
   const liveMessagesCount =
     (liveSessionId ? liveState.messagesBySession[liveSessionId]?.length : undefined) ??
     opts.fallbackMessagesCount;
@@ -153,6 +370,7 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
 
   try {
     deps.setSubmitError(null);
+    setSessionLastSendError(deps.targetSessionId ?? deps.activeSessionId, null);
     const clearOptimistically = (clearAttachments = false): void => {
       deps.setComposerDraft("");
       if (clearAttachments) {
@@ -231,6 +449,9 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
       } catch (err) {
         return failAndRestore(toErrorMessage(err, String(err)), hasInlineTokens);
       }
+      if (deps.isTargetAlive && !deps.isTargetAlive()) {
+        return false;
+      }
     }
 
     if (parsed.openSwarm) {
@@ -274,7 +495,8 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
         displayAttachments: displayAttachments.length > 0 ? displayAttachments : undefined,
         promptPrefix: promptPrefix || undefined,
         streamingBehavior: deps.isRunning ? "steer" : undefined,
-        ...(deps.targetSessionId ? { targetSessionId: deps.targetSessionId } : {})
+        ...(deps.targetSessionId ? { targetSessionId: deps.targetSessionId } : {}),
+        ...(deps.onSessionResolved ? { onSessionResolved: deps.onSessionResolved } : {})
       });
       return result === false
         ? failAndRestore(deps.readPermissionNotice?.() || sendFallback, true)

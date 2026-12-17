@@ -111,6 +111,9 @@ async function loadUiBundle() {
           contents: [
             'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
             'export { ComposerBox, executeComposerSubmit } from "./src/renderer/components/ComposerBox.tsx";',
+            'export { submitComposerFromBox, applyComposerAttachmentResult, readSessionAttachments, readSessionDraft } from "./src/renderer/components/composer/composer-submit.ts";',
+            'export { getComposerUiEntry, setComposerAttachmentErrors, setComposerSubmitError, isComposerSubmitting, resetAllComposerUiState } from "./src/renderer/lib/composer-ui-state.ts";',
+            'export { readBrowserFilesToAttachments, ingestDroppedDataTransfer, appendFolderAttachments } from "./src/renderer/lib/composer-attachments.ts";',
             'export { ComposerQueueDock } from "./src/renderer/components/composer/ComposerQueueDock.tsx";',
             'export { MidTurnSendModeSetting } from "./src/renderer/components/settings/MidTurnSendModeSetting.tsx";',
             'export { ChangesPane } from "./src/renderer/components/ChangesPane.tsx";',
@@ -1558,5 +1561,462 @@ test("D8: Store initDesktop 失败重置 initializedOnce 并记录 bootstrapErro
   } finally {
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
+  }
+});
+
+// =====================================================================
+// UX-01 & UX-02 (#244): 会话归属、失败恢复、慢文件读取与跨会话隔离
+// =====================================================================
+test("UX-01 (#244): 异步提交失败/拒绝精确恢复到原会话并保留新输入；提交中与报错不跨会话阻塞或泄漏，删除后不留僵尸键", async () => {
+  const {
+    useDesktopStore,
+    ComposerBox,
+    submitComposerFromBox,
+    getComposerUiEntry,
+    isComposerSubmitting,
+    resetAllComposerUiState
+  } = await loadUiBundle();
+
+  resetAllComposerUiState();
+  const prevState = useDesktopStore.getState();
+  const prevWindow = globalThis.window;
+
+  const attA = { id: "att-a", kind: "file", name: "a.txt", mimeType: "text/plain", size: 4, content: "AAA" };
+  const attB = { id: "att-b", kind: "file", name: "b.txt", mimeType: "text/plain", size: 4, content: "BBB" };
+
+  let resolveSendA = null;
+  let resolvePerm = null;
+  const sendCalls = [];
+  const createCalls = [];
+  let failCreate = false;
+  let createdSeq = 0;
+
+  const mockWindow = {
+    equaxis: {
+      agentSend: (payload) => {
+        sendCalls.push(payload);
+        if (payload.sessionId === "s-a" && !resolveSendA) {
+          return new Promise((resolve) => {
+            resolveSendA = resolve;
+          });
+        }
+        if (payload.sessionId === "s-plan-a") {
+          return Promise.resolve({ accepted: false, disposition: "plan rejected A" });
+        }
+        if (payload.sessionId?.startsWith("s-created-")) {
+          return Promise.resolve({ accepted: false, disposition: "created send rejected" });
+        }
+        return Promise.resolve({ accepted: false, disposition: "rejected " + payload.sessionId });
+      },
+      sessionsRead: async ({ sessionPath }) => ({
+        session: {
+          id: sessionPath.includes("s-b") ? "s-b" : "s-a",
+          path: sessionPath,
+          cwd: repoRoot,
+          name: sessionPath.includes("s-b") ? "Session B" : "Session A",
+          createdAt: "2026-12-17T00:00:00.000Z",
+          updatedAt: "2026-12-17T00:00:00.000Z",
+          messageCount: 1,
+          permissionMode: "default"
+        },
+        messages: [{ id: "m1", role: "user", text: "init", timestamp: 1 }]
+      }),
+      sessionsDelete: async ({ sessionIds }) => ({ deletedIds: sessionIds, errors: [] }),
+      sessionsCreate: async ({ cwd }) => {
+        createCalls.push(cwd);
+        if (failCreate) throw new Error("create boom");
+        createdSeq += 1;
+        const id = `s-created-${createdSeq}`;
+        return {
+          session: {
+            id,
+            path: `${id}.jsonl`,
+            cwd,
+            name: id,
+            createdAt: "2026-12-17T00:00:00.000Z",
+            updatedAt: "2026-12-17T00:00:00.000Z",
+            messageCount: 0,
+            permissionMode: "default"
+          },
+          messages: []
+        };
+      },
+      setPermissionMode: () =>
+        new Promise((resolve) => {
+          resolvePerm = resolve;
+        }),
+      approvalsList: async () => [],
+      projectsList: async () => [{ path: repoRoot, name: "repo", exists: true }],
+      sessionMetaList: async () => ({}),
+      sessionMetaSet: async () => ({})
+    }
+  };
+  globalThis.window = mockWindow;
+
+  const sA = {
+    id: "s-a", path: "s-a.jsonl", cwd: repoRoot, name: "Session A",
+    createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: false, messageCount: 1, permissionMode: "default"
+  };
+  const sB = {
+    id: "s-b", path: "s-b.jsonl", cwd: repoRoot, name: "Session B",
+    createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: false, messageCount: 1, permissionMode: "default"
+  };
+
+  try {
+    // 1. A 带附件提交 -> 切到已有草稿与附件的 B -> A 在途期间不阻塞 B，A 拒绝后精确回到 A（且保留 B、保留 A 新输入）
+    useDesktopStore.setState({
+      locale: "zh",
+      cwd: repoRoot,
+      topMode: "code",
+      registeredProjects: [{ path: repoRoot, name: "repo", exists: true }],
+      sessions: [sA, sB],
+      activeSessionId: "s-a",
+      activeSessionPath: sA.path,
+      activeSessionCwd: sA.cwd,
+      composerDraft: "msg A",
+      composerAttachments: [attA],
+      composerDraftsBySession: { "s-a": "msg A", "s-b": "draft B" },
+      composerAttachmentsBySession: { "s-a": [attA], "s-b": [attB] },
+      messagesBySession: { "s-a": [{ id: "ma", role: "user", text: "init", timestamp: 1 }], "s-b": [] },
+      reviewComments: [],
+      permissionNotice: null
+    });
+
+    const pA = submitComposerFromBox({
+      mode: "code",
+      locale: "zh",
+      fallbackSessionId: "s-a",
+      fallbackMidTurnSendMode: "queue",
+      fallbackMessagesCount: 1,
+      forceSteer: false,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      closeMenus: () => {}
+    });
+
+    // 等待 agentSend 启动
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(isComposerSubmitting("s-a"), true);
+    assert.equal(isComposerSubmitting("s-b"), false);
+
+    // 切到 B 并核对 B 可独立输入与提交（不阻塞）
+    await useDesktopStore.getState().selectSession(sB);
+    assert.equal(useDesktopStore.getState().activeSessionId, "s-b");
+    assert.equal(useDesktopStore.getState().composerDraft, "draft B");
+    assert.deepEqual(useDesktopStore.getState().composerAttachments.map((a) => a.id), ["att-b"]);
+    const htmlB = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.equal(htmlB.includes('data-testid="composer-submit-error"'), false);
+
+    // 模拟在 A 被异步拒绝前，A 后台又写入了增量输入（或先前切回时追加输入）
+    useDesktopStore.getState().setComposerDraft("extra A", "s-a");
+
+    resolveSendA({ accepted: false, disposition: "policy denied A" });
+    await pA;
+
+    const stAfter = useDesktopStore.getState();
+    // B 完全不受污染
+    assert.equal(stAfter.activeSessionId, "s-b");
+    assert.equal(stAfter.composerDraft, "draft B");
+    assert.equal(stAfter.composerDraftsBySession["s-b"], "draft B");
+    assert.deepEqual(stAfter.composerAttachments.map((a) => a.id), ["att-b"]);
+    assert.equal(stAfter.permissionNotice, null, "A 的失败不得覆盖激活会话 B 的 permissionNotice");
+    assert.equal(getComposerUiEntry("s-b").submitError, null);
+
+    // A 精确恢复原文+新输入+原附件+独立报错，且切回 A 后 ComposerBox 可见报错
+    assert.equal(stAfter.composerDraftsBySession["s-a"], "msg A\nextra A");
+    assert.deepEqual(stAfter.composerAttachmentsBySession["s-a"].map((a) => a.id), ["att-a"]);
+    assert.equal(getComposerUiEntry("s-a").submitError, "policy denied A");
+    await useDesktopStore.getState().selectSession(sA);
+    const htmlA = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.ok(htmlA.includes("policy denied A"));
+
+    // 2. 删除异步提交中的会话 A，不留僵尸键；若移除的是激活会话则主草稿清空
+    resolveSendA = null;
+    useDesktopStore.setState({
+      activeSessionId: "s-a",
+      composerDraft: "will delete",
+      composerAttachments: [attA],
+      composerDraftsBySession: { "s-a": "will delete", "s-b": "draft B" },
+      composerAttachmentsBySession: { "s-a": [attA], "s-b": [attB] }
+    });
+    const pDelete = submitComposerFromBox({
+      mode: "code",
+      locale: "zh",
+      fallbackSessionId: "s-a",
+      fallbackMidTurnSendMode: "queue",
+      fallbackMessagesCount: 1,
+      forceSteer: false,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      closeMenus: () => {}
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    await useDesktopStore.getState().deleteSession("s-a");
+    assert.equal(useDesktopStore.getState().composerDraft, "");
+    assert.equal(useDesktopStore.getState().composerAttachments.length, 0);
+    resolveSendA({ accepted: false, disposition: "deleted A error" });
+    await pDelete;
+    assert.equal(Object.hasOwn(useDesktopStore.getState().composerDraftsBySession, "s-a"), false);
+    assert.equal(Object.hasOwn(useDesktopStore.getState().composerAttachmentsBySession, "s-a"), false);
+    assert.equal(getComposerUiEntry("s-a").submitError, null);
+
+    // 3. 欢迎页（null）createSession 失败期间切到 B -> B 无污染
+    failCreate = true;
+    useDesktopStore.setState({
+      sessions: [sB],
+      activeSessionId: null,
+      activeSessionPath: null,
+      composerDraft: "welcome draft",
+      composerAttachments: [attA],
+      composerDraftsBySession: { "s-b": "draft B" },
+      composerAttachmentsBySession: { "s-b": [attB] },
+      permissionNotice: null
+    });
+    // 切换 B 在 createSession await 期间发生（先直接同步切到 B 测 catch 后防护）
+    const origCreate = mockWindow.equaxis.sessionsCreate;
+    mockWindow.equaxis.sessionsCreate = async () => {
+      await useDesktopStore.getState().selectSession(sB);
+      throw new Error("create boom");
+    };
+    await submitComposerFromBox({
+      mode: "code",
+      locale: "zh",
+      fallbackSessionId: null,
+      fallbackMidTurnSendMode: "queue",
+      fallbackMessagesCount: 0,
+      forceSteer: false,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      closeMenus: () => {}
+    });
+    assert.equal(useDesktopStore.getState().activeSessionId, "s-b");
+    assert.equal(useDesktopStore.getState().composerDraft, "draft B");
+    assert.deepEqual(useDesktopStore.getState().composerAttachments.map((a) => a.id), ["att-b"]);
+    assert.equal(getComposerUiEntry("s-b").submitError, null);
+    assert.equal(useDesktopStore.getState().permissionNotice, null);
+
+    // 4. 欢迎页 createSession 成功建出 S1 但随后 agentSend 拒绝 -> 恢复到 S1，不污染 B
+    failCreate = false;
+    mockWindow.equaxis.sessionsCreate = origCreate;
+    useDesktopStore.setState({
+      sessions: [sB],
+      activeSessionId: null,
+      activeSessionPath: null,
+      composerDraft: "new welcome task",
+      composerAttachments: [attA],
+      composerDraftsBySession: { "s-b": "draft B" },
+      composerAttachmentsBySession: { "s-b": [attB] },
+      permissionNotice: null
+    });
+    await submitComposerFromBox({
+      mode: "code",
+      locale: "zh",
+      fallbackSessionId: null,
+      fallbackMidTurnSendMode: "queue",
+      fallbackMessagesCount: 0,
+      forceSteer: false,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      closeMenus: () => {}
+    });
+    assert.equal(useDesktopStore.getState().activeSessionId, "s-created-1");
+    assert.equal(useDesktopStore.getState().composerDraft, "new welcome task");
+    assert.deepEqual(useDesktopStore.getState().composerAttachments.map((a) => a.id), ["att-a"]);
+    assert.equal(useDesktopStore.getState().composerDraftsBySession["s-b"], "draft B");
+
+    // 5. /plan + body 在 A 提交、setPermissionMode 异步期间切到 B -> 发送仍归属 A 且绝不清空或发往 B
+    const sPlanA = { ...sA, id: "s-plan-a", path: "s-plan-a.jsonl" };
+    useDesktopStore.setState({
+      sessions: [sPlanA, sB],
+      activeSessionId: "s-plan-a",
+      activeSessionPath: sPlanA.path,
+      composerDraft: "/plan analyze carefully",
+      composerAttachments: [],
+      composerDraftsBySession: { "s-plan-a": "/plan analyze carefully", "s-b": "draft B" },
+      composerAttachmentsBySession: { "s-plan-a": [], "s-b": [attB] },
+      permissionMode: "default",
+      permissionNotice: null
+    });
+    const sendLenBeforePlan = sendCalls.length;
+    const pPlan = submitComposerFromBox({
+      mode: "code",
+      locale: "zh",
+      fallbackSessionId: "s-plan-a",
+      fallbackMidTurnSendMode: "queue",
+      fallbackMessagesCount: 1,
+      forceSteer: false,
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      closeMenus: () => {}
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    await useDesktopStore.getState().selectSession(sB);
+    resolvePerm({ ok: true, mode: "plan" });
+    await pPlan;
+    assert.equal(sendCalls.length, sendLenBeforePlan + 1);
+    assert.equal(sendCalls[sendLenBeforePlan].sessionId, "s-plan-a");
+    assert.equal(useDesktopStore.getState().activeSessionId, "s-b");
+    assert.equal(useDesktopStore.getState().composerDraft, "draft B");
+    assert.equal(useDesktopStore.getState().composerDraftsBySession["s-plan-a"], "/plan analyze carefully");
+  } finally {
+    resetAllComposerUiState();
+    globalThis.window = prevWindow;
+    useDesktopStore.setState({
+      locale: prevState.locale,
+      cwd: prevState.cwd,
+      registeredProjects: prevState.registeredProjects,
+      sessions: prevState.sessions,
+      activeSessionId: prevState.activeSessionId,
+      activeSessionPath: prevState.activeSessionPath,
+      activeSessionCwd: prevState.activeSessionCwd,
+      composerDraft: prevState.composerDraft,
+      composerAttachments: prevState.composerAttachments,
+      composerDraftsBySession: prevState.composerDraftsBySession,
+      composerAttachmentsBySession: prevState.composerAttachmentsBySession,
+      messagesBySession: prevState.messagesBySession,
+      permissionMode: prevState.permissionMode,
+      permissionNotice: prevState.permissionNotice
+    });
+  }
+});
+
+test("UX-02 (#244): 慢文件读取/拖放/目录添加完成后切到他会话不串入附件、不覆盖错误、不抢焦点，原会话已删则丢弃", async () => {
+  const {
+    useDesktopStore,
+    ComposerBox,
+    applyComposerAttachmentResult,
+    readSessionAttachments,
+    readBrowserFilesToAttachments,
+    getComposerUiEntry,
+    setComposerAttachmentErrors,
+    resetAllComposerUiState
+  } = await loadUiBundle();
+
+  resetAllComposerUiState();
+  const prevState = useDesktopStore.getState();
+  const prevWindow = globalThis.window;
+
+  let focusCalls = 0;
+  let scheduledRaf = null;
+  globalThis.window = {
+    equaxis: {
+      sessionsDelete: async ({ sessionIds }) => ({ deletedIds: sessionIds, errors: [] }),
+      projectsList: async () => [{ path: repoRoot, name: "repo", exists: true }],
+      approvalsList: async () => []
+    },
+    requestAnimationFrame: (cb) => {
+      scheduledRaf = cb;
+      cb();
+      return 1;
+    }
+  };
+
+  const sA = {
+    id: "att-sa", path: "att-sa.jsonl", cwd: repoRoot, name: "A",
+    createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: false, messageCount: 0, permissionMode: "default"
+  };
+  const sB = {
+    id: "att-sb", path: "att-sb.jsonl", cwd: repoRoot, name: "B",
+    createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: false, messageCount: 0, permissionMode: "default"
+  };
+
+  try {
+    useDesktopStore.setState({
+      locale: "zh",
+      sessions: [sA, sB],
+      activeSessionId: "att-sa",
+      composerAttachments: [],
+      composerAttachmentsBySession: { "att-sa": [], "att-sb": [] }
+    });
+    setComposerAttachmentErrors("att-sb", ["existing B attach error"]);
+
+    // 模拟在 A 投放文件并开始异步读取（包含一个可读文本文件与一个超限/错误文件触发 errors）
+    const slowFile = {
+      name: "slow.txt",
+      type: "text/plain",
+      size: 12,
+      text: async () => {
+        // 读取期间用户切到 B
+        useDesktopStore.setState({
+          activeSessionId: "att-sb",
+          composerAttachments: useDesktopStore.getState().composerAttachmentsBySession["att-sb"] ?? []
+        });
+        return "slow content";
+      }
+    };
+    const badFile = new File(["x"], "huge.bin", { type: "application/octet-stream" });
+    Object.defineProperty(badFile, "size", { value: 30 * 1024 * 1024 });
+
+    const res = await readBrowserFilesToAttachments(
+      [slowFile, badFile],
+      readSessionAttachments(useDesktopStore.getState(), "att-sa"),
+      "zh"
+    );
+    applyComposerAttachmentResult({
+      res,
+      originId: "att-sa",
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      focusTextarea: () => {
+        focusCalls += 1;
+      }
+    });
+
+    const st = useDesktopStore.getState();
+    assert.equal(st.activeSessionId, "att-sb");
+    assert.equal(st.composerAttachments.length, 0, "B 不得收到 A 的延迟附件");
+    assert.equal((st.composerAttachmentsBySession["att-sb"] ?? []).length, 0);
+    assert.deepEqual(
+      getComposerUiEntry("att-sb").attachmentErrors,
+      ["existing B attach error"],
+      "A 的附件报错不得覆盖 B 原有报错"
+    );
+    assert.equal(focusCalls, 0, "切到 B 后不得触发抢焦点");
+    assert.equal(scheduledRaf, null);
+
+    // 验证 A 收到了附件和 A 自己的报错，切回 A 正确渲染
+    assert.equal(st.composerAttachmentsBySession["att-sa"].length, 1);
+    assert.equal(st.composerAttachmentsBySession["att-sa"][0].name, "slow.txt");
+    assert.equal(getComposerUiEntry("att-sa").attachmentErrors.length, 1);
+    useDesktopStore.setState({
+      activeSessionId: "att-sa",
+      composerAttachments: st.composerAttachmentsBySession["att-sa"]
+    });
+    const htmlBackA = renderToStaticMarkup(React.createElement(ComposerBox, {}));
+    assert.ok(htmlBackA.includes("slow.txt"));
+    assert.ok(htmlBackA.includes("huge.bin"));
+
+    // 原会话 A 在读取完成前已关闭/删除：不得残留僵尸键
+    await useDesktopStore.getState().deleteSession("att-sa");
+    assert.equal(useDesktopStore.getState().composerAttachments.length, 0);
+    applyComposerAttachmentResult({
+      res: {
+        added: [{ id: "att-late", kind: "file", name: "late.txt", mimeType: "text/plain", size: 4, content: "late" }],
+        errors: ["late error"]
+      },
+      originId: "att-sa",
+      getLiveState: () => useDesktopStore.getState(),
+      getCurrentPropSessionId: () => undefined,
+      focusTextarea: () => {
+        focusCalls += 1;
+      }
+    });
+    assert.equal(Object.hasOwn(useDesktopStore.getState().composerAttachmentsBySession, "att-sa"), false);
+    assert.equal(useDesktopStore.getState().composerAttachments.length, 0);
+    assert.equal(focusCalls, 0);
+  } finally {
+    resetAllComposerUiState();
+    globalThis.window = prevWindow;
+    useDesktopStore.setState({
+      locale: prevState.locale,
+      sessions: prevState.sessions,
+      activeSessionId: prevState.activeSessionId,
+      composerAttachments: prevState.composerAttachments,
+      composerAttachmentsBySession: prevState.composerAttachmentsBySession
+    });
   }
 });

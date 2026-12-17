@@ -6,6 +6,7 @@ import type {
   TopNavMode
 } from "@shared/protocol";
 import { clearSessionTransientActivity } from "../../../lib/agent-activity";
+import { clearComposerUiState } from "../../../lib/composer-ui-state";
 import { getDesktopClient, syncDesktopWindowScope } from "../../../lib/client";
 import { resolveEffectiveProjectDefault } from "../../../lib/model-identity";
 import {
@@ -1151,6 +1152,7 @@ export function createSessionCrudActions(deps: {
       storeEpochs.sessionsRefresh += 1;
       streamBuffer.clearSessionPendingDeltas(sessionId);
       clearSessionTransientActivity(sessionId);
+      clearComposerUiState(sessionId);
       lastEventAtBySession.delete(sessionId);
       explicitSessionPermissionModes.delete(sessionId);
       manuallyAbortedSessions.delete(sessionId);
@@ -1158,18 +1160,11 @@ export function createSessionCrudActions(deps: {
       removeLocalSessionMode(sessionId);
       const wasActiveBeforeDelete = get().activeSessionId === sessionId;
       set((state) => {
-        const nextMeta = { ...state.sessionMeta };
-        delete nextMeta[sessionId];
-        const nextMessages = { ...state.messagesBySession };
-        delete nextMessages[sessionId];
-        const nextWindow = { ...(state.messageWindowBySession ?? {}) };
-        delete nextWindow[sessionId];
-        const nextDrafts = { ...state.composerDraftsBySession };
-        delete nextDrafts[sessionId];
-        const nextAttachments = { ...state.composerAttachmentsBySession };
-        delete nextAttachments[sessionId];
-        const nextTaskGraphs = { ...state.taskGraphsBySession };
-        delete nextTaskGraphs[sessionId];
+        const omit = <T,>(rec: Record<string, T> | undefined) => {
+          const next = { ...(rec ?? {}) };
+          delete next[sessionId];
+          return next;
+        };
         const isRemovingActive = state.activeSessionId === sessionId;
         const leafPane = makeSessionPaneId(sessionId);
         let nextPaneLayout = state.paneLayout;
@@ -1183,12 +1178,12 @@ export function createSessionCrudActions(deps: {
         }
         return {
           sessions: state.sessions.filter((s) => s.id !== sessionId),
-          sessionMeta: nextMeta,
-          messagesBySession: nextMessages,
-          messageWindowBySession: nextWindow,
-          composerDraftsBySession: nextDrafts,
-          composerAttachmentsBySession: nextAttachments,
-          taskGraphsBySession: nextTaskGraphs,
+          sessionMeta: omit(state.sessionMeta),
+          messagesBySession: omit(state.messagesBySession),
+          messageWindowBySession: omit(state.messageWindowBySession),
+          composerDraftsBySession: omit(state.composerDraftsBySession),
+          composerAttachmentsBySession: omit(state.composerAttachmentsBySession),
+          taskGraphsBySession: omit(state.taskGraphsBySession),
           queuedPromptsBySession: clearSessionQueueFromMap(state.queuedPromptsBySession, sessionId),
           queueHolds: clearQueueHold(state.queueHolds, sessionId),
           sessionAccessOrder: removeSessionAccess(state.sessionAccessOrder, sessionId),
@@ -1196,7 +1191,7 @@ export function createSessionCrudActions(deps: {
           activeSessionId: isRemovingActive ? null : state.activeSessionId,
           activeSessionPath: isRemovingActive ? null : state.activeSessionPath,
           activeSessionCwd: isRemovingActive ? state.cwd : state.activeSessionCwd,
-          ...(isRemovingActive ? { activeSwarmId: null, selectedWorkerDiff: null } : {}),
+          ...(isRemovingActive ? { composerDraft: "", composerAttachments: [], activeSwarmId: null, selectedWorkerDiff: null } : {}),
           lastActiveSessionByMode: {
             chat: state.lastActiveSessionByMode.chat === sessionId ? null : state.lastActiveSessionByMode.chat,
             code: state.lastActiveSessionByMode.code === sessionId ? null : state.lastActiveSessionByMode.code

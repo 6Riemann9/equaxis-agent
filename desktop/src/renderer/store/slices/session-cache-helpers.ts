@@ -1,6 +1,7 @@
 import type { ChatMessage, DesktopSessionInfo, SessionTaskGraph } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import type { ComposerAttachment } from "../../lib/composer-attachments";
+import { clearComposerUiState } from "../../lib/composer-ui-state";
 import { collectOpenSessionIds } from "../../lib/split-layout";
 import {
   computeTrimmedWindowMeta,
@@ -169,6 +170,9 @@ export function commitBufferedDeltaBatch(
   const nextGraphs = pruned.extraCaches?.taskGraphsBySession as
     | Record<string, SessionTaskGraph>
     | undefined;
+  for (const evictedId of pruned.evictedSessionIds) {
+    clearComposerUiState(evictedId);
+  }
 
   return {
     messagesBySession: pruned.messagesBySession,
@@ -313,6 +317,9 @@ export function commitSessionCacheUpdate(params: {
   const nextGraphs = pruned.extraCaches?.taskGraphsBySession as
     | Record<string, SessionTaskGraph>
     | undefined;
+  for (const evictedId of pruned.evictedSessionIds) {
+    clearComposerUiState(evictedId);
+  }
 
   return {
     messagesBySession: pruned.messagesBySession,
