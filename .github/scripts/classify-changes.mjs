@@ -8,6 +8,7 @@ const ALL_RUN = Object.freeze({
   run_core: true,
   run_native: true,
   run_desktop: true,
+  run_pa: true,
   native_changed: true
 });
 
@@ -17,6 +18,38 @@ const DOCS_ONLY_PATTERNS = [
   /^assets\//,
   /^(?:\.gitignore|\.gitattributes|LICENSE(?:\.[A-Za-z0-9_-]+)?)$/
 ];
+
+const PA_PATH_PREFIXES = [
+  "mobile/",
+  "relay/",
+  "src/pa-relay/",
+  "desktop/src/shared/protocol/",
+  "desktop/src/pa-web/",
+  "desktop/src/main/pa-fleet/",
+  "packages/protocol/"
+];
+
+const PA_EXACT_PATHS = new Set([
+  "desktop/src/shared/protocol/pa.ts",
+  "desktop/src/shared/protocol.ts",
+  "desktop/src/main/pa-fleet-manager.ts",
+  ".github/workflows/verify.yml",
+  ".github/scripts/classify-changes.mjs"
+]);
+
+/**
+ * 判断路径是否涉及 PA / Relay / Mobile / 共享协议或 verify 分流配置变更。
+ */
+export function isPaOrSharedProtocolPath(filePath) {
+  const normalized = String(filePath ?? "")
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\.\//, "");
+  if (!normalized || normalized.endsWith("/")) return false;
+  if (PA_EXACT_PATHS.has(normalized)) return true;
+  if (PA_PATH_PREFIXES.some((prefix) => normalized.startsWith(prefix))) return true;
+  return /^(?:desktop\/)?tests\/pa-.*\.test\.mjs$/.test(normalized);
+}
 
 /**
  * 判断单个文件路径是否属于纯文档/静态资产范围（严格 fail-closed）。
@@ -53,6 +86,7 @@ export function classifyChangedPaths(files, { eventName } = {}) {
       run_core: false,
       run_native: false,
       run_desktop: false,
+      run_pa: false,
       native_changed: false
     };
   }
@@ -61,12 +95,14 @@ export function classifyChangedPaths(files, { eventName } = {}) {
   const workflowChanged = normalized.some(
     (file) => file.startsWith(".github/workflows/") || file.startsWith(".github/scripts/")
   );
+  const paChanged = normalized.some(isPaOrSharedProtocolPath);
 
   return {
     docs_only: false,
     run_core: true,
     run_native: true,
     run_desktop: true,
+    run_pa: paChanged,
     native_changed: nativeChanged || workflowChanged
   };
 }

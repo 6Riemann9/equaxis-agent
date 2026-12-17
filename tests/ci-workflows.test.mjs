@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { classifyChangedPaths, isDocOrAssetPath } from "../.github/scripts/classify-changes.mjs";
+import {
+  classifyChangedPaths,
+  isDocOrAssetPath,
+  isPaOrSharedProtocolPath
+} from "../.github/scripts/classify-changes.mjs";
 import {
   evaluateSigningGate,
   isStableReleaseTag,
@@ -439,7 +444,8 @@ test("all GitHub Actions uses references are pinned to 40-char commit SHAs with 
     ["docker/setup-buildx-action", "8d2750c68a42422c14e847fe6c8ac0403b4cbd6f"],
     ["docker/login-action", "c94ce9fb468520275223c153574b00df6fe4bcc9"],
     ["docker/metadata-action", "c299e40c65443455700f0fdfc63efafe5b349051"],
-    ["docker/build-push-action", "10e90e3645eae34f1e60eeb005ba3a3d33f178e8"]
+    ["docker/build-push-action", "10e90e3645eae34f1e60eeb005ba3a3d33f178e8"],
+    ["subosito/flutter-action", "65e5822761c45b7f5db6a348c78e39e77e3ff2dc"]
   ]);
 
   const workflows = loadAllWorkflows();
@@ -465,19 +471,37 @@ test("all GitHub Actions uses references are pinned to 40-char commit SHAs with 
   }
 });
 
-test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, eval-benchmark upload, and verify-summary", () => {
+test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, pa-relay, mobile-flutter, eval-benchmark upload, and verify-summary", () => {
   const { "verify.yml": verify } = loadAllWorkflows();
-  assert.deepEqual(Object.keys(verify.jobs), ["changes", "actionlint", "core", "native", "desktop", "verify-summary"]);
+  assert.deepEqual(Object.keys(verify.jobs), [
+    "changes",
+    "actionlint",
+    "core",
+    "native",
+    "desktop",
+    "pa-relay",
+    "mobile-flutter",
+    "verify-summary"
+  ]);
 
-  const { changes, actionlint, core, native: nativeJob, desktop, "verify-summary": summary } = verify.jobs;
+  const {
+    changes,
+    actionlint,
+    core,
+    native: nativeJob,
+    desktop,
+    "pa-relay": paRelay,
+    "mobile-flutter": mobileFlutter,
+    "verify-summary": summary
+  } = verify.jobs;
 
-  // 1. changes 前置检测（fetch-depth: 0 + 原生 git diff 分流脚本 + 5 路输出）
+  // 1. changes 前置检测（fetch-depth: 0 + 原生 git diff 分流脚本 + 6 路输出）
   assert.deepEqual(changes.needs, []);
   assert.equal(changes.runsOn, "ubuntu-latest");
   assert.equal(changes.timeoutMinutes, 5);
   assert.deepEqual(
     Object.keys(changes.outputs).sort(),
-    ["docs_only", "native_changed", "run_core", "run_desktop", "run_native"]
+    ["docs_only", "native_changed", "run_core", "run_desktop", "run_native", "run_pa"]
   );
   const changesCheckout = changes.steps.find((s) => (s.uses ?? "").startsWith("actions/checkout@"));
   assert.equal(changesCheckout?.with["fetch-depth"], "0");
@@ -501,7 +525,15 @@ test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, eval-
   assert.equal(nativeJob.if, "needs.changes.outputs.run_native == 'true' || needs.changes.outputs.run_desktop == 'true'");
   assert.deepEqual(desktop.needs, ["changes", "native"]);
   assert.equal(desktop.if, "needs.changes.outputs.run_desktop == 'true' && needs.native.result == 'success'");
-  assert.deepEqual(summary.needs, ["changes", "actionlint", "core", "native", "desktop"]);
+  assert.deepEqual(paRelay.needs, ["changes"]);
+  assert.equal(paRelay.if, "needs.changes.outputs.run_pa == 'true'");
+  assert.equal(paRelay.runsOn, "ubuntu-latest");
+  assert.equal(paRelay.timeoutMinutes, 10);
+  assert.deepEqual(mobileFlutter.needs, ["changes"]);
+  assert.equal(mobileFlutter.if, "needs.changes.outputs.run_pa == 'true'");
+  assert.equal(mobileFlutter.runsOn, "ubuntu-latest");
+  assert.equal(mobileFlutter.timeoutMinutes, 15);
+  assert.deepEqual(summary.needs, ["changes", "actionlint", "core", "native", "desktop", "pa-relay", "mobile-flutter"]);
   assert.equal(summary.if, "always()");
   assert.equal(summary.runsOn, "ubuntu-latest");
   assert.equal(summary.timeoutMinutes, 5);
@@ -660,6 +692,58 @@ test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, eval-
   assert.ok(playwrightUpload && (playwrightUpload.if ?? "").includes("failure()"));
   assert.equal(playwrightUpload.with["if-no-files-found"], "ignore");
 
+  // 5.5 pa-relay: 干净环境安装 Worker 依赖、在安装 root 依赖前执行 Relay 类型检查并运行 PA 协议与中继测试
+  const paRelaySetupNode = paRelay.steps.find((s) => (s.uses ?? "").startsWith("actions/setup-node@"));
+  assert.ok(paRelaySetupNode, "verify.yml pa-relay must set up Node.js");
+  assert.equal(paRelaySetupNode.with["node-version"], "24");
+  assert.equal(paRelaySetupNode.with.cache, "npm");
+  assert.ok((paRelaySetupNode.with["cache-dependency-path"] ?? "").includes("package-lock.json"));
+  assert.ok((paRelaySetupNode.with["cache-dependency-path"] ?? "").includes("relay/package-lock.json"));
+
+  const relayCiIdx = paRelay.steps.findIndex((s) =>
+    (s.run ?? "").includes("npm --prefix relay ci --prefer-offline --no-audit --no-fund")
+  );
+  const relayTypecheckIdx = paRelay.steps.findIndex((s) =>
+    (s.run ?? "").includes("npm --prefix relay run typecheck")
+  );
+  const rootCiIdx = paRelay.steps.findIndex((s) =>
+    (s.run ?? "").trim() === "npm ci --prefer-offline --no-audit --no-fund"
+  );
+  const paTestIdx = paRelay.steps.findIndex((s) =>
+    (s.run ?? "").includes("node --test tests/pa-pairing-and-protocol-v1.test.mjs tests/pa-relay-and-warm-pool.test.mjs")
+  );
+  assert.ok(relayCiIdx !== -1, "verify.yml pa-relay must install relay with npm ci");
+  assert.ok(relayTypecheckIdx > relayCiIdx, "verify.yml pa-relay must run relay typecheck after relay npm ci");
+  assert.ok(
+    rootCiIdx > relayTypecheckIdx,
+    "verify.yml pa-relay must run relay typecheck before installing root node_modules to verify isolated environment"
+  );
+  assert.ok(paTestIdx > rootCiIdx, "verify.yml pa-relay must run PA & Relay tests after root npm ci");
+  assert.equal(paRelay.steps[paTestIdx].env.EQUAXIS_HUB_PORT, "0");
+
+  // 5.6 mobile-flutter: 使用 SHA 固定 flutter-action，在 mobile/ 执行 lockfile 校验、analyze 与 test
+  const flutterSetup = mobileFlutter.steps.find((s) => (s.uses ?? "").startsWith("subosito/flutter-action@"));
+  assert.ok(flutterSetup, "verify.yml mobile-flutter must use subosito/flutter-action");
+  assert.equal(flutterSetup.with.channel, "stable");
+  assert.equal(flutterSetup.with["flutter-version"], "3.50.1");
+  assert.equal(flutterSetup.with.cache, "true");
+
+  const flutterPubGetIdx = mobileFlutter.steps.findIndex((s) =>
+    (s.run ?? "").includes("flutter pub get --enforce-lockfile")
+  );
+  const flutterAnalyzeIdx = mobileFlutter.steps.findIndex((s) =>
+    (s.run ?? "").includes("flutter analyze --no-pub")
+  );
+  const flutterTestIdx = mobileFlutter.steps.findIndex((s) =>
+    (s.run ?? "").includes("flutter test --no-pub")
+  );
+  assert.ok(flutterPubGetIdx !== -1, "verify.yml mobile-flutter must run flutter pub get");
+  assert.ok(flutterAnalyzeIdx > flutterPubGetIdx, "verify.yml mobile-flutter must run flutter analyze after pub get");
+  assert.ok(flutterTestIdx > flutterAnalyzeIdx, "verify.yml mobile-flutter must run flutter test after analyze");
+  for (const idx of [flutterPubGetIdx, flutterAnalyzeIdx, flutterTestIdx]) {
+    assert.equal(mobileFlutter.steps[idx]["working-directory"], "mobile");
+  }
+
   // 6. verify-summary: 核对 changes 与 actionlint 成功且 RUN_* 与实际 *_RESULT 严格配对
   const summaryStep = summary.steps.find((s) => (s.run ?? "").includes("CHANGES_RESULT"));
   assert.ok(summaryStep, "verify-summary must validate changes and upstream job results");
@@ -671,20 +755,36 @@ test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, eval-
   assert.equal(summaryStep.env.NATIVE_RESULT, "${{ needs.native.result }}");
   assert.equal(summaryStep.env.RUN_DESKTOP, "${{ needs.changes.outputs.run_desktop }}");
   assert.equal(summaryStep.env.DESKTOP_RESULT, "${{ needs.desktop.result }}");
+  assert.equal(summaryStep.env.RUN_PA, "${{ needs.changes.outputs.run_pa }}");
+  assert.equal(summaryStep.env.PA_RELAY_RESULT, "${{ needs.pa-relay.result }}");
+  assert.equal(summaryStep.env.MOBILE_FLUTTER_RESULT, "${{ needs.mobile-flutter.result }}");
+  assert.ok(summaryStep.run.includes('check_job "pa-relay" "${RUN_PA}" "${PA_RELAY_RESULT}"'));
+  assert.ok(summaryStep.run.includes('check_job "mobile-flutter" "${RUN_PA}" "${MOBILE_FLUTTER_RESULT}"'));
 });
 
-test("classify-changes handles docs-only, mixed desktop/assets, native, workflow, and fail-closed fallbacks", () => {
-  // 纯文档与静态资产（PR 与 push main 均跳过重构建）
+test("classify-changes handles docs-only, mixed desktop/assets, native, workflow, PA/Relay/Mobile/shared-protocol, and fail-closed fallbacks", (t) => {
+  // 纯文档与静态资产（PR 与 push main 均跳过重构建，含 docs/pa/** 与 docs/engineering/**）
   for (const eventName of ["pull_request", "push"]) {
     assert.deepEqual(
-      classifyChangedPaths(["README.md", "README.zh-CN.md", "assets/equaxis-logo-dark.svg", "docs/guide.md"], {
-        eventName
-      }),
+      classifyChangedPaths(
+        [
+          "README.md",
+          "README.zh-CN.md",
+          "assets/equaxis-logo-dark.svg",
+          "docs/guide.md",
+          "docs/pa/PA_MOBILE_DEVELOPMENT.md",
+          "docs/engineering/PROTOCOLS_MAP.md"
+        ],
+        {
+          eventName
+        }
+      ),
       {
         docs_only: true,
         run_core: false,
         run_native: false,
         run_desktop: false,
+        run_pa: false,
         native_changed: false
       }
     );
@@ -700,6 +800,7 @@ test("classify-changes handles docs-only, mixed desktop/assets, native, workflow
     run_core: true,
     run_native: true,
     run_desktop: true,
+    run_pa: false,
     native_changed: false
   });
   assert.deepEqual(classifyChangedPaths([".pi/skills/demo.md"], { eventName: "pull_request" }), {
@@ -707,10 +808,11 @@ test("classify-changes handles docs-only, mixed desktop/assets, native, workflow
     run_core: true,
     run_native: true,
     run_desktop: true,
+    run_pa: false,
     native_changed: false
   });
 
-  // 类似 PR #31：仅改 desktop/ + assets/ + README，需跑 core/native/desktop 但 native_changed=false（可复用缓存）
+  // 类似 PR #31：仅改 desktop/ + assets/ + README，需跑 core/native/desktop 但 native_changed=false、run_pa=false
   assert.deepEqual(
     classifyChangedPaths(
       ["README.md", "assets/equaxis-logo-dark.svg", "desktop/src/renderer/components/EquaxisMark.tsx"],
@@ -721,11 +823,12 @@ test("classify-changes handles docs-only, mixed desktop/assets, native, workflow
       run_core: true,
       run_native: true,
       run_desktop: true,
+      run_pa: false,
       native_changed: false
     }
   );
 
-  // 改动 Rust native 源码：native_changed=true（强制编译与测试）
+  // 改动 Rust native 源码：native_changed=true（强制编译与测试），run_pa=false
   assert.deepEqual(
     classifyChangedPaths(["crates/equaxis-native/src/git_engine.rs"], { eventName: "pull_request" }),
     {
@@ -733,19 +836,72 @@ test("classify-changes handles docs-only, mixed desktop/assets, native, workflow
       run_core: true,
       run_native: true,
       run_desktop: true,
+      run_pa: false,
       native_changed: true
     }
   );
 
-  // 改动 CI workflow/scripts：native_changed=true（强制完整验证流水线与编译路径）
+  // 改动 verify.yml 或 classify-changes.mjs：native_changed=true 且 run_pa=true（全量流水线与 PA/Flutter 复验）
+  for (const ciFile of [".github/workflows/verify.yml", ".github/scripts/classify-changes.mjs"]) {
+    assert.deepEqual(classifyChangedPaths([ciFile], { eventName: "pull_request" }), {
+      docs_only: false,
+      run_core: true,
+      run_native: true,
+      run_desktop: true,
+      run_pa: true,
+      native_changed: true
+    });
+  }
+
+  // 改动其他非 PA 工作流文件（如 pr.yml）：native_changed=true 但 run_pa=false
+  assert.deepEqual(classifyChangedPaths([".github/workflows/pr.yml"], { eventName: "pull_request" }), {
+    docs_only: false,
+    run_core: true,
+    run_native: true,
+    run_desktop: true,
+    run_pa: false,
+    native_changed: true
+  });
+
+  // PA / Relay / Mobile / 共享协议变更：触发 run_pa=true（含 Windows 反斜杠与 ./ 前缀路径归一化）
+  const paTriggerCases = [
+    "mobile/lib/models/pa_protocol.dart",
+    "mobile/pubspec.yaml",
+    "relay/src/index.ts",
+    "relay/package-lock.json",
+    "src/pa-relay/protocol.mjs",
+    "desktop/src/shared/protocol/pa.ts",
+    "desktop/src/pa-web/pa-relay-client.ts",
+    "desktop/src/main/pa-fleet/node-downlink.ts",
+    "desktop/src/main/pa-fleet-manager.ts",
+    "packages/protocol/permission.mjs",
+    "tests/pa-pairing-and-protocol-v1.test.mjs",
+    "./relay\\src\\pairing.ts"
+  ];
+  for (const triggerPath of paTriggerCases) {
+    assert.equal(isPaOrSharedProtocolPath(triggerPath), true, `${triggerPath} must trigger run_pa`);
+    assert.deepEqual(classifyChangedPaths([triggerPath], { eventName: "pull_request" }), {
+      docs_only: false,
+      run_core: true,
+      run_native: true,
+      run_desktop: true,
+      run_pa: true,
+      native_changed: false
+    });
+  }
+
+  // 混合文档与共享协议变更：docs_only=false 且 run_pa=true
   assert.deepEqual(
-    classifyChangedPaths([".github/workflows/verify.yml"], { eventName: "pull_request" }),
+    classifyChangedPaths(["docs/pa/PA_MOBILE_DEVELOPMENT.md", "packages/protocol/secrets.mjs"], {
+      eventName: "push"
+    }),
     {
       docs_only: false,
       run_core: true,
       run_native: true,
       run_desktop: true,
-      native_changed: true
+      run_pa: true,
+      native_changed: false
     }
   );
 
@@ -760,9 +916,54 @@ test("classify-changes handles docs-only, mixed desktop/assets, native, workflow
       run_core: true,
       run_native: true,
       run_desktop: true,
+      run_pa: true,
       native_changed: true
     });
   }
+
+  // CLI 真实输出到 GITHUB_OUTPUT（workflow_dispatch 必须写入 run_pa=true）
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-classify-cli-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const outputPath = path.join(tmpDir, "github-output.txt");
+  execFileSync(process.execPath, [path.join(repoRoot, ".github", "scripts", "classify-changes.mjs")], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      GITHUB_EVENT_NAME: "workflow_dispatch",
+      GITHUB_OUTPUT: outputPath
+    },
+    encoding: "utf8"
+  });
+  const ghOut = fs.readFileSync(outputPath, "utf8");
+  assert.match(ghOut, /^docs_only=false$/m);
+  assert.match(ghOut, /^run_pa=true$/m);
+  assert.match(ghOut, /^native_changed=true$/m);
+});
+
+test("relay/package-lock.json and mobile/pubspec.lock lock Worker and Flutter dependencies", () => {
+  const relayPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "relay", "package.json"), "utf8"));
+  const relayLockPath = path.join(repoRoot, "relay", "package-lock.json");
+  assert.equal(fs.existsSync(relayLockPath), true, "relay/package-lock.json must exist for npm ci");
+  const relayLock = JSON.parse(fs.readFileSync(relayLockPath, "utf8"));
+  assert.equal(relayLock.lockfileVersion, 3);
+  assert.equal(relayLock.name, relayPkg.name);
+  assert.equal(typeof relayPkg.scripts?.typecheck, "string");
+  assert.ok(relayPkg.scripts.typecheck.includes("tsc --noEmit"));
+  assert.equal(fs.existsSync(path.join(repoRoot, "relay", "tsconfig.json")), true);
+
+  for (const dep of ["@cloudflare/workers-types", "typescript", "wrangler"]) {
+    assert.ok(relayLock.packages?.[`node_modules/${dep}`]?.version, `relay/package-lock.json missing ${dep}`);
+    assert.ok(relayLock.packages?.[`node_modules/${dep}`]?.integrity, `relay/package-lock.json missing integrity for ${dep}`);
+  }
+  for (const workerdPlat of ["linux-64", "linux-arm64", "windows-64", "darwin-64", "darwin-arm64"]) {
+    assert.ok(
+      relayLock.packages?.[`node_modules/@cloudflare/workerd-${workerdPlat}`],
+      `relay/package-lock.json missing optional workerd platform binary ${workerdPlat}`
+    );
+  }
+
+  assert.equal(fs.existsSync(path.join(repoRoot, "mobile", "pubspec.yaml")), true);
+  assert.equal(fs.existsSync(path.join(repoRoot, "mobile", "pubspec.lock")), true);
 });
 
 test("pr.yml configures concurrency cancellation and 5-minute timeout", () => {

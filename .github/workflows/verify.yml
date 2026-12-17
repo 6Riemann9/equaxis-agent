@@ -23,6 +23,7 @@ jobs:
       run_core: ${{ steps.classify.outputs.run_core }}
       run_native: ${{ steps.classify.outputs.run_native }}
       run_desktop: ${{ steps.classify.outputs.run_desktop }}
+      run_pa: ${{ steps.classify.outputs.run_pa }}
       native_changed: ${{ steps.classify.outputs.native_changed }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -383,9 +384,67 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  pa-relay:
+    name: Verify PA & Relay
+    needs: [changes]
+    if: needs.changes.outputs.run_pa == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            relay/package-lock.json
+
+      - name: Install Relay Worker dependencies
+        run: npm --prefix relay ci --prefer-offline --no-audit --no-fund
+
+      - name: Relay Worker type check
+        run: npm --prefix relay run typecheck
+
+      - name: Install root Node dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: PA & Relay protocol tests
+        env:
+          EQUAXIS_HUB_PORT: "0"
+        run: node --test tests/pa-pairing-and-protocol-v1.test.mjs tests/pa-relay-and-warm-pool.test.mjs
+
+  mobile-flutter:
+    name: Verify Mobile (Flutter)
+    needs: [changes]
+    if: needs.changes.outputs.run_pa == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          flutter-version: "3.50.1"
+          cache: true
+
+      - name: Install Flutter dependencies
+        working-directory: mobile
+        run: flutter pub get --enforce-lockfile
+
+      - name: Analyze Flutter project
+        working-directory: mobile
+        run: flutter analyze --no-pub
+
+      - name: Run Flutter tests
+        working-directory: mobile
+        run: flutter test --no-pub
+
   verify-summary:
     name: Verify All
-    needs: [changes, actionlint, core, native, desktop]
+    needs: [changes, actionlint, core, native, desktop, pa-relay, mobile-flutter]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -402,8 +461,11 @@ jobs:
           NATIVE_RESULT: ${{ needs.native.result }}
           RUN_DESKTOP: ${{ needs.changes.outputs.run_desktop }}
           DESKTOP_RESULT: ${{ needs.desktop.result }}
+          RUN_PA: ${{ needs.changes.outputs.run_pa }}
+          PA_RELAY_RESULT: ${{ needs.pa-relay.result }}
+          MOBILE_FLUTTER_RESULT: ${{ needs.mobile-flutter.result }}
         run: |
-          echo "docs_only=${DOCS_ONLY} changes=${CHANGES_RESULT} actionlint=${ACTIONLINT_RESULT} core=${CORE_RESULT}(run=${RUN_CORE}) native=${NATIVE_RESULT}(run=${RUN_NATIVE}) desktop=${DESKTOP_RESULT}(run=${RUN_DESKTOP})"
+          echo "docs_only=${DOCS_ONLY} changes=${CHANGES_RESULT} actionlint=${ACTIONLINT_RESULT} core=${CORE_RESULT}(run=${RUN_CORE}) native=${NATIVE_RESULT}(run=${RUN_NATIVE}) desktop=${DESKTOP_RESULT}(run=${RUN_DESKTOP}) pa-relay=${PA_RELAY_RESULT}(run=${RUN_PA}) mobile-flutter=${MOBILE_FLUTTER_RESULT}(run=${RUN_PA})"
           if [ "${CHANGES_RESULT}" != "success" ]; then
             echo "ERROR: changes detection failed (${CHANGES_RESULT})" >&2
             exit 1
@@ -431,3 +493,5 @@ jobs:
           check_job "core" "${RUN_CORE}" "${CORE_RESULT}"
           check_job "native" "${RUN_NATIVE}" "${NATIVE_RESULT}"
           check_job "desktop" "${RUN_DESKTOP}" "${DESKTOP_RESULT}"
+          check_job "pa-relay" "${RUN_PA}" "${PA_RELAY_RESULT}"
+          check_job "mobile-flutter" "${RUN_PA}" "${MOBILE_FLUTTER_RESULT}"
