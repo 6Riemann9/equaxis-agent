@@ -885,7 +885,7 @@ export function createBackendTurnWatchdog({
         !isSubTurn &&
         !hasRetried() &&
         Boolean(lastPrompt) &&
-        startOpts.autoRetryOnTtftStall !== false;
+        startOpts.autoRetryOnTtftStall === true;
       if (canRetry) {
         await sendRpc({ type: "abort" }, 3000).catch(() => null);
         // await abort 期间若用户主动中止/停机或新回合已接管，严禁复活重发旧 prompt
@@ -896,7 +896,7 @@ export function createBackendTurnWatchdog({
           sessionId,
           type: "system_notice",
           level: "warn",
-          message: `[stream_stalled] 首字输出超时 (${ttftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试一次`
+          message: `[stream_stalled] 首字输出超时 (${ttftTimeoutMs}ms 内未收到有效 token)，正在中止并自动重试`
         });
         try {
           if (isCancelled()) return;
@@ -915,8 +915,8 @@ export function createBackendTurnWatchdog({
           sessionId,
           type: "error",
           message: isSubTurn
-            ? `stream_stalled: 0-token TTFT timeout after tool calls (${ttftTimeoutMs}ms)`
-            : `stream_stalled: 0-token TTFT timeout (${ttftTimeoutMs}ms)`
+            ? `stream_stalled: 0-token TTFT timeout after tool calls (${ttftTimeoutMs}ms) — 未自动重发，请核对上下文后通过消息气泡操作条点击「重试」或「编辑后重发」。`
+            : `stream_stalled: 0-token TTFT timeout (${ttftTimeoutMs}ms) — 请求是否已受理不确定，未自动重发；请核对上下文后通过消息气泡操作条点击「重试」或「编辑后重发」。`
         });
         await sendRpc({ type: "abort" }, 3000).catch(() => null);
         if (isCancelled()) return;
@@ -934,7 +934,11 @@ export function createBackendTurnWatchdog({
           : watchdog.getGeneration() !== epochBefore) ||
         watchdog.getAbortEpoch() !== abortEpochBefore;
       if (isCancelled()) return;
-      emit({ sessionId, type: "error", message: `stream_stalled: stream idle timeout (${idleTimeoutMs}ms)` });
+      emit({
+        sessionId,
+        type: "error",
+        message: `stream_stalled: stream idle timeout (${idleTimeoutMs}ms) — 响应流中断，未自动重发；请核对已有输出后通过消息气泡操作条点击「重试」或「编辑后重发」。`
+      });
       await sendRpc({ type: "abort" }, 3000).catch(() => null);
       if (isCancelled()) return;
       onForceIdle({ clearTools: true, emitStatus: true });

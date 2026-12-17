@@ -162,7 +162,7 @@ export function createDefaultDesktopSettings(): DesktopSettings {
       transcriptWidth: "narrow",
       defaultTranscriptView: "normal",
       midTurnSendMode: "queue",
-      recoverTextQueueOnReload: false,
+      recoverTextQueueOnReload: true,
       defaultPermissionMode: "default",
       allowBypassInSandbox: false,
       parallelWorkflows: false,

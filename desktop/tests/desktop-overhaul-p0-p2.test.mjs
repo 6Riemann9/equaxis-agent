@@ -365,7 +365,7 @@ test("session-helpers: 工作区瞬态缓存清空、4 秒系统消息去重与�
   const filtered = webMod.filterApprovalsForSession(approvals, "s-a");
   assert.deepEqual(
     filtered.map((a) => a.id),
-    ["a1", "a3"]
+    ["a1"]
   );
   assert.deepEqual(webMod.filterApprovalsForSession(approvals, null), []);
 });

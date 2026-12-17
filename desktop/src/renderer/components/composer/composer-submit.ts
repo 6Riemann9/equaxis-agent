@@ -505,6 +505,7 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
 
     // 乐观立即清空输入框与附件后再发起异步 RPC，避免冷启动卡顿期文本滞留诱发重复发送
     clearOptimistically(true);
+    let sendDisposition: string | undefined;
     try {
       const result = await deps.sendPrompt(finalText, deps.mode === "chat" ? [] : undefined, {
         images: promptImages.length > 0 ? promptImages : undefined,
@@ -512,11 +513,27 @@ export async function executeComposerSubmit(deps: ComposerSubmitDeps): Promise<b
         promptPrefix: promptPrefix || undefined,
         streamingBehavior: deps.isRunning ? "steer" : undefined,
         ...(deps.targetSessionId ? { targetSessionId: deps.targetSessionId } : {}),
-        ...(deps.onSessionResolved ? { onSessionResolved: deps.onSessionResolved } : {})
+        ...(deps.onSessionResolved ? { onSessionResolved: deps.onSessionResolved } : {}),
+        onDisposition: (disposition) => {
+          sendDisposition = disposition;
+        }
       });
-      return result === false
-        ? failAndRestore(deps.readPermissionNotice?.() || sendFallback, true)
-        : finishSuccess(true, true);
+      if (result === false) {
+        if (sendDisposition === "aborted" || sendDisposition === "aborted_started") {
+          // 主动中止：不弹 sendFailed 错误横幅；若用户已输入新草稿或添加附件则绝不覆盖
+          if (sendDisposition === "aborted") {
+            const currentDraft = deps.readComposerDraft?.() ?? "";
+            const currentAttachments = deps.readAttachments?.() ?? [];
+            if (!currentDraft.trim() && currentAttachments.length === 0) {
+              deps.setComposerDraft(prevDraft);
+              deps.setAttachments(prevAttachments);
+            }
+          }
+          return false;
+        }
+        return failAndRestore(deps.readPermissionNotice?.() || sendFallback, true);
+      }
+      return finishSuccess(true, true);
     } catch (err) {
       return failAndRestore(toErrorMessage(err, sendFallback), true);
     }

@@ -503,7 +503,7 @@ async function createRuntimeInternal(
       if (!ev.willRetry && runtime.isRunning) {
         settleRuntimeRun();
       }
-    } else if (ev.type === "message_start" && ev.modelLabel) {
+    } else if ((ev.type === "message_start" || ev.type === "message_end") && ev.modelLabel) {
       runtime.currentModelLabel = ev.modelLabel;
     } else if (ev.type === "thinking_level_changed" && typeof ev.level === "string" && ev.level.trim()) {
       const actualLevel = ev.level.trim();

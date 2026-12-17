@@ -103,6 +103,7 @@ export const enChat = {
   "queue.attachmentsSuffix": "{count} file(s)",
   "queue.commentsSuffix": "{count} comment(s)",
   "queue.hold.moved": "The working directory changed. Check the destination before rebinding. The queue will stay paused.",
+  "queue.hold.unavailable": "The workspace folder is missing or unavailable. Queue paused until restored or discarded.",
   "queue.rebind": "Bind to current folder",
   "queue.discardAll": "Discard all",
   "queue.rebindFailed": "Check that the folder is accessible, the session belongs to it and all approvals are resolved.",

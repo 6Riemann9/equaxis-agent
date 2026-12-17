@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { readApprovalDecision, writeApprovalRequest } from "../../src/approval-queue.mjs";
-import { loadMainModule, repoRoot } from "./load-main.mjs";
+import { build } from "esbuild";
+import { desktopRoot, loadMainModule, repoRoot } from "./load-main.mjs";
 import { withIsolatedHome } from "../../tests/helpers/isolated-home.mjs";
 
 let suiteHome;
@@ -76,4 +77,60 @@ test("resolving one structured request leaves other requests with the same tool 
   }));
   assert.equal(removeStagedStructuredEvent(staged, "first", "same-call"), 1);
   assert.equal(staged[0].event.approvalId, "second");
+});
+
+test("M20: file queue retains original sessionId across restart and filterApprovalsForSession isolates unowned items", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-apr-session-keep-"));
+  const cwd = path.join(root, "project");
+  fs.mkdirSync(cwd, { recursive: true });
+  const runtime = new DesktopRuntime({
+    defaultCwd: cwd,
+    repoRoot,
+    piAgentHomeDir: root,
+    settingsFile: path.join(root, "settings.json"),
+    autoStartScheduleRunner: false
+  });
+  t.after(async () => {
+    await runtime.dispose();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  // 1) 重启恢复时无活跃 runtime 的文件队列审批保留原 sessionId，不再抹为 ""
+  writeApprovalRequest(cwd, ".equaxis/runtime", {
+    requestId: "apr-restored-owner",
+    sessionId: "sess-before-restart",
+    toolCallId: "tc-restored",
+    toolName: "bash",
+    summary: "ls",
+    risk: "medium"
+  });
+  const snap = await runtime.invokeRpc("backgroundTasksSnapshot", { cwd });
+  const restored = snap.pendingApprovals.find((item) => item.id === "apr-restored-owner");
+  assert.equal(restored?.sessionId, "sess-before-restart");
+
+  // 2) filterApprovalsForSession：无 owner（sessionId 为空/缺失）审批绝不在同项目多会话间串扰
+  const bundle = await build({
+    stdin: {
+      contents: 'export { filterApprovalsForSession } from "./src/renderer/store/slices/session-helpers";',
+      resolveDir: desktopRoot
+    },
+    tsconfig: path.join(desktopRoot, "tsconfig.json"),
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    write: false
+  });
+  const { filterApprovalsForSession } = await import(
+    "data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].contents).toString("base64")
+  );
+  const items = [
+    { id: "ap-s1", sessionId: "s-1", toolName: "bash", summary: "s1", risk: "medium", createdAt: "", status: "pending" },
+    { id: "ap-s2", sessionId: "s-2", toolName: "bash", summary: "s2", risk: "medium", createdAt: "", status: "pending" },
+    { id: "ap-orphan-empty", sessionId: "", toolName: "write", summary: "orphan1", risk: "high", createdAt: "", status: "pending" },
+    { id: "ap-orphan-none", toolName: "write", summary: "orphan2", risk: "high", createdAt: "", status: "pending" }
+  ];
+  assert.deepEqual(filterApprovalsForSession(items, "s-1", undefined, "s-1").map((a) => a.id), ["ap-s1"]);
+  assert.deepEqual(filterApprovalsForSession(items, "s-2", undefined, "s-2").map((a) => a.id), ["ap-s2"]);
+  const mapped = new Map([["ap-orphan-empty", "s-2"]]);
+  assert.deepEqual(filterApprovalsForSession(items, "s-2", mapped, "s-2").map((a) => a.id), ["ap-s2", "ap-orphan-empty"]);
 });

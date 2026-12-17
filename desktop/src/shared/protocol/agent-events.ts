@@ -32,6 +32,7 @@ export type AgentStreamEvent =
       sessionId: string;
       type: "message_end";
       messageId: string;
+      modelLabel?: string;
       planPending?: boolean;
       expectingTools?: boolean;
       aborted?: boolean;

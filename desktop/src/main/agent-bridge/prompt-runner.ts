@@ -26,6 +26,7 @@ import {
   validateSshHost
 } from "./config-signature.js";
 import { sanitizePromptImages } from "./message-mapper.js";
+import { isExistingDirectory } from "../pi-rpc-transport.js";
 import {
   ensureRuntimeOperation,
   schedulePendingRestartTeardown,
@@ -165,6 +166,13 @@ export async function agentSendOperation(
     params.sshHost !== undefined
       ? validateSshHost(params.sshHost)
       : ctx.sessionSshHosts.get(params.sessionId);
+
+  const resolvedCwd = path.resolve(params.cwd);
+  if (executionEnv !== "ssh" && !isExistingDirectory(resolvedCwd)) {
+    throw new Error(
+      `workspace_unavailable: Workspace directory does not exist or is unavailable: ${resolvedCwd}`
+    );
+  }
 
   const prevSessionModel = ctx.sessionModels.get(params.sessionId);
   const {
@@ -488,7 +496,7 @@ export async function agentSendOperation(
           throw retryErr;
         }
       } else if (!activeRuntime.backend.isAlive()) {
-        // 若插队打断超时回收了卡死子进程，透明重建运行态并重发一次
+        // 进程中断/回收后仅恢复可用后台运行态，严禁自动重发在途状态不确定的 prompt
         if (inFlightIncremented) {
           activeRuntime.inFlightPrompts = Math.max(0, activeRuntime.inFlightPrompts - 1);
           inFlightIncremented = false;
@@ -502,16 +510,9 @@ export async function agentSendOperation(
           restoreSelection();
           return { accepted: true, disposition: "aborted" };
         }
-        activeRuntime.preparingPrompts += 1;
-        preparingTarget = activeRuntime;
-        activeRuntime.lastActiveAtMs = coordinatorCtx.nowMs();
-        activeRuntime.inFlightPrompts += 1;
-        inFlightIncremented = true;
-        streamingBehavior = undefined;
-        result = await activeRuntime.backend.prompt({
-          message: outgoing,
-          images: rpcImages.length > 0 ? rpcImages : undefined
-        });
+        throw new Error(
+          `发送期间后台进程已中断或回收（${msg}），请求是否已发出不确定；已重置会话进程为可用状态，为避免重复派单或重复扣费未自动重发，请检查上下文后再决定是否手动重试。`
+        );
       } else {
         throw firstErr;
       }

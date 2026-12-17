@@ -549,7 +549,7 @@ test("governance-slice 与 ChangesDiffHelpers 渲染层状态同步、审批规�
     harnessSnapshot: async () => ({ status: "ok" }),
     memoryStats: async () => ({ nodes: 2 }),
     memoryGraph: async () => ({ nodes: [], edges: [] }),
-    approvalsList: async () => [{ id: "ap-1", toolName: "bash", summary: "ls", risk: "medium", status: "pending", createdAt: new Date().toISOString() }],
+    approvalsList: async () => [{ id: "ap-1", sessionId: "s-1", toolName: "bash", summary: "ls", risk: "medium", status: "pending", createdAt: new Date().toISOString() }],
     approvalsResolve: async (p) => {
       mockApiCalls.push(["approvalsResolve", p]);
       return { ok: true };

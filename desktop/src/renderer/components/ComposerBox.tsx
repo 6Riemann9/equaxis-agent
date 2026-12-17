@@ -30,7 +30,7 @@ import { ComposerModelButton, ComposerModelMenu } from "./composer/ComposerModel
 import { ComposerPermissionButton, ComposerPermissionMenu } from "./composer/ComposerPermissionMenu";
 import { ComposerAlertBanner } from "./composer/ComposerAlertBanner";
 import { ComposerPlusButton, ComposerPlusMenu } from "./composer/ComposerPlusMenu";
-import { queueMatchesProject } from "../lib/prompt-queue";
+import { isWorkspaceKnownUnavailable, queueMatchesProject, type QueueHold } from "../lib/prompt-queue";
 import { ComposerQueueDock } from "./composer/ComposerQueueDock";
 import { ComposerSlashMenu, filterSlashCommands, getBuiltinSlashCommands, mergeSlashCommands } from "./composer/ComposerSlashMenu";
 import {
@@ -578,8 +578,21 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       <ComposerAlertBanner kind="submit" message={submitError === permissionNotice ? null : submitError} onDismiss={() => setComposerSubmitError(composerUiKey, null)} />
 
       <ComposerQueueDock
-        key={effectiveSessionId} hold={queueMatchesProject(activeQueue, activeSession?.cwd) ? hold : "moved"}
+        key={effectiveSessionId}
+        hold={(() => {
+          const targetUnavailable = Boolean(
+            activeSession?.cwd &&
+              isWorkspaceKnownUnavailable(useDesktopStore.getState().registeredProjects, activeSession.cwd)
+          );
+          if (hold === "unavailable" || targetUnavailable) return "unavailable" satisfies QueueHold;
+          return queueMatchesProject(activeQueue, activeSession?.cwd) ? hold : "moved";
+        })()}
         isAborting={isAborting} approvalPending={approvalPending} recovery={recovery} targetCwd={activeSession?.cwd}
+        targetCwdAvailable={Boolean(
+          activeSession?.cwd &&
+            !isWorkspaceKnownUnavailable(useDesktopStore.getState().registeredProjects, activeSession.cwd) &&
+            hold !== "unavailable"
+        )}
         onRebind={() => activeSession ? useDesktopStore.getState().rebindQueuedPromptsToCwd(activeSession.id, activeSession.cwd) : Promise.resolve(false)}
         onDiscard={() => effectiveSessionId && useDesktopStore.getState().discardQueuedPrompts(effectiveSessionId)}
         onHold={(reason) => effectiveSessionId && setQueueHold(effectiveSessionId, reason)}

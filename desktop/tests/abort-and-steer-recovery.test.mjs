@@ -601,7 +601,7 @@ rl.on("line", (line) => {
     assert.equal(steerPrompts[1].streamingBehavior, null);
   }
 
-  // 3c: 插队打断时的 abort 超时 → 透明回收并重建一次运行态后送达插队消息
+  // 3c: 插队打断时的 abort 超时 → 重建进程恢复可用态，但严禁自动重发在途状态不确定的插队消息
   {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-steer-timeout-"));
     const workDir = path.join(tempDir, "repo");
@@ -701,20 +701,38 @@ rl.on("line", (line) => {
     });
     await waitForCondition(() => events.some((e) => e.type === "tool_start" && e.tool?.id === "tc-hung"));
 
-    const steerRes = await bridge.agentSend({
+    await assert.rejects(
+      () =>
+        bridge.agentSend({
+          sessionId: created.session.id,
+          cwd: workDir,
+          sessionFile: created.session.path,
+          message: "steer timeout recover",
+          streamingBehavior: "steer",
+          permissionMode: "auto"
+        }),
+      /未自动重发|请求是否已发出不确定|检查上下文/
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      events.some((e) => e.type === "text_delta" && e.delta.includes("steered-recycled-ok")),
+      false,
+      "中断重启后绝不能自动重发在途状态不确定的消息"
+    );
+
+    const manualRetryRes = await bridge.agentSend({
       sessionId: created.session.id,
       cwd: workDir,
       sessionFile: created.session.path,
-      message: "steer timeout recover",
-      streamingBehavior: "steer",
+      message: "manual retry after recycle",
       permissionMode: "auto"
     });
-    assert.equal(steerRes.accepted, true);
+    assert.equal(manualRetryRes.accepted, true);
 
     const got = await waitForCondition(() =>
       events.some((e) => e.type === "text_delta" && e.delta.includes("steered-recycled-ok"))
     );
-    assert.ok(got, "插队打断超时时必须透明重建进程并送达插队消息");
+    assert.ok(got, "进程重建恢复可用态后，用户手动重试必须可以正常发出并收到回复");
   }
 });
 
