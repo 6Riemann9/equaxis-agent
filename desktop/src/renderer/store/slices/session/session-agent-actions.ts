@@ -23,8 +23,10 @@ import { playNotificationSound } from "../../../lib/sound";
 import {
   addStreamingId,
   commitSessionCacheUpdate,
+  pickPrunedExtraCaches,
   removeStreamingId
 } from "../session-cache-helpers";
+import { syncSessionReviewComments } from "./review-comments-actions";
 import {
   appendDeduplicatedSystemMessage,
   fetchVisibleApprovals,
@@ -528,7 +530,13 @@ export function createSessionAgentActions(deps: {
     ): Promise<boolean> => {
       streamBuffer.flushPendingDeltas();
       const trimmed = text.trim();
-      const commentsToSend = overrideComments ?? get().reviewComments;
+      const initialTargetId = opts?.targetSessionId ?? get().activeSessionId;
+      const isInitialTargetActive =
+        !opts?.targetSessionId || opts.targetSessionId === get().activeSessionId;
+      const initialPendingComments = isInitialTargetActive
+        ? get().reviewComments
+        : get().reviewCommentsBySession?.[initialTargetId!] ?? [];
+      const commentsToSend = overrideComments ?? initialPendingComments;
       const promptImages = opts?.images?.length ? opts.images : undefined;
       const displayAttachments = opts?.displayAttachments?.length
         ? opts.displayAttachments
@@ -666,16 +674,46 @@ export function createSessionAgentActions(deps: {
             streamingSessionIds: nextStreamingIds,
             sessions: nextSessions
           });
+          const nextReviewCommentsBySession = !overrideComments
+            ? syncSessionReviewComments(
+                cache.reviewCommentsBySession ?? state.reviewCommentsBySession,
+                sessionId,
+                []
+              )
+            : cache.reviewCommentsBySession;
           return {
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
             messageWindowBySession: cache.messageWindowBySession,
+            ...pickPrunedExtraCaches(cache),
+            ...(nextReviewCommentsBySession
+              ? { reviewCommentsBySession: nextReviewCommentsBySession }
+              : {}),
             streamingSessionIds: nextStreamingIds,
             sessions: nextSessions,
-            reviewComments: overrideComments ? state.reviewComments : []
+            ...(!overrideComments && state.activeSessionId === sessionId
+              ? { reviewComments: [] }
+              : {})
           };
         });
         watchdog.syncStreamingWatchdog();
+
+        const buildRollbackReviewCommentsPatch = (
+          state: SessionSlice,
+          cacheReviewCommentsBySession: Record<string, InlineReviewComment[]> | undefined
+        ): Partial<Pick<SessionSlice, "reviewComments" | "reviewCommentsBySession">> => {
+          if (overrideComments || commentsToSend.length === 0) return {};
+          const baseBySession = cacheReviewCommentsBySession ?? state.reviewCommentsBySession;
+          const isStillActive = state.activeSessionId === sessionId;
+          const existingForTarget = isStillActive
+            ? state.reviewComments
+            : baseBySession?.[sessionId!] ?? [];
+          const merged = mergeReviewComments(commentsToSend, existingForTarget);
+          return {
+            ...(isStillActive ? { reviewComments: merged } : {}),
+            reviewCommentsBySession: syncSessionReviewComments(baseBySession, sessionId, merged)
+          };
+        };
 
         const rollbackWithNotice = (reasonText: string, prefix: "sys" | "err") => {
           get().setQueueHold(sessionId!, "failed");
@@ -719,19 +757,11 @@ export function createSessionAgentActions(deps: {
               messagesBySession: cache.messagesBySession,
               sessionAccessOrder: cache.sessionAccessOrder,
               messageWindowBySession: cache.messageWindowBySession,
-              ...(cache.composerDraftsBySession
-                ? { composerDraftsBySession: cache.composerDraftsBySession }
-                : {}),
-              ...(cache.composerAttachmentsBySession
-                ? { composerAttachmentsBySession: cache.composerAttachmentsBySession }
-                : {}),
-              ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {}),
+              ...pickPrunedExtraCaches(cache),
               streamingSessionIds: nextStreamingIds,
               sessions: nextSessions,
               ...(state.activeSessionId === sessionId ? { permissionNotice: safeReason } : {}),
-              ...(!overrideComments && commentsToSend.length > 0
-                ? { reviewComments: mergeReviewComments(commentsToSend, state.reviewComments) }
-                : {})
+              ...buildRollbackReviewCommentsPatch(state, cache.reviewCommentsBySession)
             };
           });
           watchdog.syncStreamingWatchdog();
@@ -805,20 +835,10 @@ export function createSessionAgentActions(deps: {
                 messagesBySession: cache.messagesBySession,
                 sessionAccessOrder: cache.sessionAccessOrder,
                 messageWindowBySession: cache.messageWindowBySession,
-                ...(cache.composerDraftsBySession
-                  ? { composerDraftsBySession: cache.composerDraftsBySession }
-                  : {}),
-                ...(cache.composerAttachmentsBySession
-                  ? { composerAttachmentsBySession: cache.composerAttachmentsBySession }
-                  : {}),
-                ...(cache.taskGraphsBySession
-                  ? { taskGraphsBySession: cache.taskGraphsBySession }
-                  : {}),
+                ...pickPrunedExtraCaches(cache),
                 streamingSessionIds: nextStreamingIds,
                 sessions: nextSessions,
-                ...(!overrideComments && commentsToSend.length > 0
-                  ? { reviewComments: mergeReviewComments(commentsToSend, state.reviewComments) }
-                  : {})
+                ...buildRollbackReviewCommentsPatch(state, cache.reviewCommentsBySession)
               };
             });
             watchdog.syncStreamingWatchdog();
@@ -866,7 +886,8 @@ export function createSessionAgentActions(deps: {
                 streamingSessionIds: nextStreamingIds,
                 messagesBySession: cache.messagesBySession,
                 sessionAccessOrder: cache.sessionAccessOrder,
-                messageWindowBySession: cache.messageWindowBySession
+                messageWindowBySession: cache.messageWindowBySession,
+                ...pickPrunedExtraCaches(cache)
               };
             });
             watchdog.syncStreamingWatchdog();
@@ -949,7 +970,8 @@ export function createSessionAgentActions(deps: {
             approvals: nextApprovals,
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
-            messageWindowBySession: cache.messageWindowBySession
+            messageWindowBySession: cache.messageWindowBySession,
+            ...pickPrunedExtraCaches(cache)
           };
         });
         watchdog.syncStreamingWatchdog();

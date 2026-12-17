@@ -23,6 +23,7 @@ import {
   pickStartupWorkspaceSession
 } from "./last-session-state";
 import { emptyWorkspaceScopedCaches, mergeServerSessionsWithLocal } from "./session-helpers";
+import { syncSessionReviewComments } from "./session/review-comments-actions";
 import {
   isSameOrSubClientPath,
   makeLocalId,
@@ -175,6 +176,11 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
                 ...prevState.composerAttachmentsBySession,
                 [prevState.activeSessionId]: prevState.composerAttachments
               },
+              reviewCommentsBySession: syncSessionReviewComments(
+                prevState.reviewCommentsBySession,
+                prevState.activeSessionId,
+                prevState.reviewComments
+              ),
               composerDraft: "",
               composerAttachments: []
             } : {}),
@@ -331,11 +337,27 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             if (targetSession) {
               await get().selectSession(targetSession, { keepWorkspace: true });
             } else if (currentActive !== null) {
-              set({
+              set((state) => ({
                 activeSessionId: null,
                 activeSessionPath: null,
-                activeSessionCwd: cwd
-              });
+                activeSessionCwd: cwd,
+                composerDraft: "",
+                composerAttachments: [],
+                reviewComments: [],
+                composerDraftsBySession: {
+                  ...state.composerDraftsBySession,
+                  [currentActive]: state.composerDraft
+                },
+                composerAttachmentsBySession: {
+                  ...state.composerAttachmentsBySession,
+                  [currentActive]: state.composerAttachments
+                },
+                reviewCommentsBySession: syncSessionReviewComments(
+                  state.reviewCommentsBySession,
+                  currentActive,
+                  state.reviewComments
+                )
+              }));
             }
           } else if (
             get().topMode === "chat" &&

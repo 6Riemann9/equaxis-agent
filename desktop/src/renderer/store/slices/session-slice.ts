@@ -267,6 +267,8 @@ export const createSessionSlice: DesktopSliceCreator<SessionSlice> = (set, get) 
     permissionMode: "default",
     permissionNotice: null,
     reviewComments: [],
+    reviewCommentsBySession: {},
+    queueEditDraftsBySession: {},
     composerDraft: "",
     composerAttachments: [],
     composerDraftsBySession: {},

@@ -21,6 +21,7 @@ import {
   addStreamingId,
   commitBufferedDeltaBatch,
   commitSessionCacheUpdate,
+  pickPrunedExtraCaches,
   removeStreamingId,
   type BufferedDeltaOp
 } from "../session-cache-helpers";
@@ -689,13 +690,7 @@ export function reduceAgentEvent(
     messagesBySession: cache.messagesBySession,
     sessionAccessOrder: cache.sessionAccessOrder,
     messageWindowBySession: cache.messageWindowBySession,
-    ...(cache.composerDraftsBySession
-      ? { composerDraftsBySession: cache.composerDraftsBySession }
-      : {}),
-    ...(cache.composerAttachmentsBySession
-      ? { composerAttachmentsBySession: cache.composerAttachmentsBySession }
-      : {}),
-    ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {}),
+    ...pickPrunedExtraCaches(cache),
     streamingSessionIds: nextStreamingIds,
     sessions: nextSessions,
     ...(nextApprovals !== state.approvals ? { approvals: nextApprovals } : {}),

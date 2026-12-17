@@ -3,6 +3,7 @@ import { Check, ChevronDown, ChevronUp, CornerUpLeft, ListOrdered, Pause, Pencil
 import { useT, type Locale, type TranslatorFn } from "../../lib/i18n";
 import { hasQueuedPromptExtras, type QueuedPromptItem, type QueueHold } from "../../lib/prompt-queue";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
+import { useDesktopStore } from "../../store/useDesktopStore";
 
 function resolveQueueLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {
   if (locale) return locale;
@@ -28,6 +29,10 @@ export interface ComposerQueueDockProps extends Partial<{ isZh: boolean }> {
   onSteer: (itemId: string) => void;
   onUpdate: (itemId: string, text: string) => void;
   onRemove: (itemId: string) => void;
+  editDrafts?: Record<string, string>;
+  onEditStart?: (itemId: string, initialText: string) => void;
+  onEditChange?: (itemId: string, text: string) => void;
+  onEditCancel?: (itemId: string) => void;
 }
 
 function summarizeItemExtras(item: QueuedPromptItem, t: TranslatorFn): string | null {
@@ -57,21 +62,39 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
   locale,
   onSteer,
   onUpdate,
-  onRemove
+  onRemove,
+  editDrafts,
+  onEditStart,
+  onEditChange,
+  onEditCancel
 }) => {
   const t = useT(resolveQueueLocale(locale, isZh));
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [editDraft, setEditDraft] = useState("");
+  const storeQueueEditDrafts = useDesktopStore((s) =>
+    sessionId ? s?.queueEditDraftsBySession?.[sessionId] : undefined
+  );
+  const setStoreQueueEditDraft = useDesktopStore((s) => s?.setQueueEditDraft);
+  const clearStoreQueueEditDraft = useDesktopStore((s) => s?.clearQueueEditDraft);
   const [binding, setBinding] = useState(false);
   const [bindError, setBindError] = useState(false);
   const editInputRef = useRef<HTMLTextAreaElement>(null);
 
+  const activeDraftMap = editDrafts ?? storeQueueEditDrafts;
+  const editingItem = activeDraftMap
+    ? items.find((item) => Object.prototype.hasOwnProperty.call(activeDraftMap, item.id))
+    : undefined;
+  const editingId = editingItem?.id ?? null;
+  const editDraft = editingId && activeDraftMap ? activeDraftMap[editingId] ?? "" : "";
+
   useEffect(() => {
-    if (editingId && !items.some((item) => item.id === editingId)) {
-      setEditingId(null);
-      setEditDraft("");
+    if (!sessionId || !activeDraftMap) return;
+    const itemIds = new Set(items.map((item) => item.id));
+    for (const draftItemId of Object.keys(activeDraftMap)) {
+      if (!itemIds.has(draftItemId)) {
+        if (onEditCancel) onEditCancel(draftItemId);
+        else clearStoreQueueEditDraft?.(sessionId, draftItemId);
+      }
     }
-  }, [editingId, items]);
+  }, [sessionId, items, activeDraftMap, onEditCancel, clearStoreQueueEditDraft]);
 
   useEffect(() => {
     if (editingId) {
@@ -83,21 +106,30 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
 
   const beginEdit = (item: QueuedPromptItem) => {
     if (!hold) onHold?.("editing");
-    setEditingId(item.id);
-    setEditDraft(item.text);
+    if (onEditStart) {
+      onEditStart(item.id, item.text);
+    } else {
+      setStoreQueueEditDraft?.(sessionId, item.id, item.text);
+    }
   };
 
-  const cancelEdit = () => {
-    setEditingId(null);
-    setEditDraft("");
+  const cancelEdit = (itemId: string) => {
+    if (onEditCancel) {
+      onEditCancel(itemId);
+    } else {
+      clearStoreQueueEditDraft?.(sessionId, itemId);
+    }
   };
 
   const commitEdit = (item: QueuedPromptItem) => {
     const trimmed = editDraft.trim();
     if (!trimmed && !hasQueuedPromptExtras(item)) return;
     onUpdate(item.id, trimmed);
-    setEditingId(null);
-    setEditDraft("");
+    if (onEditCancel) {
+      onEditCancel(item.id);
+    } else {
+      clearStoreQueueEditDraft?.(sessionId, item.id);
+    }
   };
 
   return (
@@ -151,7 +183,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
         )}
       </div>
 
-      <ul className="max-h-[min(32vh,240px)] divide-y divide-[var(--border-subtle)]/60 overflow-y-auto overscroll-contain">
+      <ul className="max-h-[min(17vh,168px)] divide-y divide-[var(--border-subtle)]/60 overflow-y-auto overscroll-contain">
         {items.map((item, idx) => {
           const isEditing = editingId === item.id;
           const extras = summarizeItemExtras(item, t);
@@ -177,7 +209,11 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                     data-testid={`queue-edit-input-${item.id}`}
                     rows={2}
                     value={editDraft}
-                    onChange={(e) => setEditDraft(e.target.value)}
+                    onChange={(e) => {
+                      const nextValue = e.target.value;
+                      if (onEditChange) onEditChange(item.id, nextValue);
+                      else setStoreQueueEditDraft?.(sessionId, item.id, nextValue);
+                    }}
                     onKeyDown={(e) => {
                       if (isImeComposingKeyEvent(e)) return;
                       if (e.key === "Enter" && !e.shiftKey) {
@@ -185,7 +221,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                         commitEdit(item);
                       } else if (e.key === "Escape") {
                         e.preventDefault();
-                        cancelEdit();
+                        cancelEdit(item.id);
                       }
                     }}
                     className="min-h-[44px] w-full flex-1 resize-y rounded-lg border border-[var(--border-focus)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[12px] leading-relaxed text-[var(--text-primary)] outline-none"
@@ -204,7 +240,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                     <button
                       type="button"
                       data-testid={`queue-edit-cancel-btn-${item.id}`}
-                      onClick={cancelEdit}
+                      onClick={() => cancelEdit(item.id)}
                       className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
                       <X className="h-3 w-3" />
@@ -253,7 +289,11 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                     <button
                       type="button"
                       data-testid={`queue-cancel-btn-${item.id}`}
-                      onClick={() => onRemove(item.id)}
+                      onClick={() => {
+                        onRemove(item.id);
+                        if (onEditCancel) onEditCancel(item.id);
+                        else clearStoreQueueEditDraft?.(sessionId, item.id);
+                      }}
                       title={t("queue.cancelTitle")}
                       className="inline-flex h-7 items-center gap-1 rounded-md disabled:opacity-45 border border-[var(--border-subtle)]/80 bg-[var(--bg-elevated)]/70 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                     >

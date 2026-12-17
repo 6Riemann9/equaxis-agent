@@ -21,6 +21,7 @@ export interface QueuedPromptItem {
 }
 
 export type QueuedPromptMap = Record<string, QueuedPromptItem[]>;
+export type QueueEditDraftMap = Record<string, Record<string, string>>;
 export type QueueHold = "manual" | "editing" | "failed" | "stopped" | "denied" | "restored" | "interrupted" | "moved";
 
 export function queueMatchesProject(items: readonly QueuedPromptItem[], cwd?: string) {
@@ -190,4 +191,61 @@ export function clearSessionQueueFromMap(map: QueuedPromptMap, sessionId: string
   const nextMap = { ...map };
   delete nextMap[sessionId];
   return nextMap;
+}
+
+/** 写入指定会话中某条排队消息的未保存行内编辑草稿（按 (sessionId, itemId) 隔离存储） */
+export function setQueueEditDraftInMap(
+  map: QueueEditDraftMap | undefined,
+  sessionId: string,
+  itemId: string,
+  draft: string
+): QueueEditDraftMap {
+  const base = map ?? {};
+  if (!sessionId || !itemId) return base;
+  const prevSession = base[sessionId];
+  if (prevSession && prevSession[itemId] === draft) return base;
+  return {
+    ...base,
+    [sessionId]: { ...(prevSession ?? {}), [itemId]: draft }
+  };
+}
+
+/** 清理指定会话（或指定条目）的排队编辑草稿，并在空表时移除会话键 */
+export function clearQueueEditDraftInMap(
+  map: QueueEditDraftMap | undefined,
+  sessionId: string,
+  itemId?: string
+): QueueEditDraftMap {
+  const base = map ?? {};
+  if (!sessionId || !(sessionId in base)) return base;
+  if (!itemId) {
+    const next = { ...base };
+    delete next[sessionId];
+    return next;
+  }
+  const prevSession = base[sessionId];
+  if (!prevSession || !(itemId in prevSession)) return base;
+  const nextSession = { ...prevSession };
+  delete nextSession[itemId];
+  const next = { ...base };
+  if (Object.keys(nextSession).length === 0) {
+    delete next[sessionId];
+  } else {
+    next[sessionId] = nextSession;
+  }
+  return next;
+}
+
+/** 判断指定会话当前是否存在对应现存队列项的未保存编辑草稿 */
+export function hasActiveQueueEdit(
+  queueMap: QueuedPromptMap | undefined,
+  draftMap: QueueEditDraftMap | undefined,
+  sessionId: string
+): boolean {
+  if (!sessionId) return false;
+  const drafts = draftMap?.[sessionId];
+  if (!drafts) return false;
+  const items = queueMap?.[sessionId];
+  if (!items?.length) return false;
+  return items.some((item) => Object.prototype.hasOwnProperty.call(drafts, item.id));
 }

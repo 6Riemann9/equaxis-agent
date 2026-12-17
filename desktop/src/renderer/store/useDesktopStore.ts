@@ -28,7 +28,7 @@ import {
   THEME_STORAGE_KEY
 } from "./slices/layout-slice";
 import { createPaSlice } from "./slices/pa-slice";
-import { addStreamingId, removeStreamingId } from "./slices/session-cache-helpers";
+import { addStreamingId, pickPrunedExtraCaches, removeStreamingId } from "./slices/session-cache-helpers";
 import { createSessionSlice, commitSessionCacheUpdate } from "./slices/session-slice";
 import {
   mergeDiskHistoryWithStreamingTail,
@@ -248,7 +248,8 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
                         streamingSessionIds: nextStreamingIds,
                         messagesBySession: cache.messagesBySession,
                         sessionAccessOrder: cache.sessionAccessOrder,
-                        messageWindowBySession: cache.messageWindowBySession
+                        messageWindowBySession: cache.messageWindowBySession,
+                        ...pickPrunedExtraCaches(cache)
                       };
                     });
                   })

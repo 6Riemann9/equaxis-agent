@@ -100,7 +100,7 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
   return (
     <div
       data-testid="inline-approvals-bar"
-      className={`shrink-0 space-y-2 border-t px-4 py-2.5 ${
+      className={`max-h-[min(22vh,220px)] shrink-0 space-y-2 overflow-y-auto overscroll-contain border-t px-4 py-2.5 ${
         hasSecurityBanner
           ? "border-[var(--status-warn)]/35 bg-[var(--status-warn-soft)]"
           : "border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60"

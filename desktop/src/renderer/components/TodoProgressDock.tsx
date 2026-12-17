@@ -193,7 +193,7 @@ export const TodoProgressDock: React.FC<TodoProgressDockProps> = ({
               <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">r{graph.revision}</span>
             </div>
           )}
-          <ul className="max-h-56 space-y-1.5 overflow-y-auto pr-0.5">
+          <ul className="max-h-[min(16vh,224px)] space-y-1.5 overflow-y-auto overscroll-contain pr-0.5">
             {graph.items.map((item) => {
               const meta = STATUS_META_MAP[item.status] ?? STATUS_META_MAP.pending;
               const isMuted = item.status === "completed" || item.status === "cancelled";
