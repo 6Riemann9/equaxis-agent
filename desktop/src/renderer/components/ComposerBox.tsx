@@ -40,6 +40,14 @@ import {
   submitComposerFromBox,
   type ComposerSubmitDeps
 } from "./composer/composer-submit";
+import {
+  applyComposerClipboardPaste,
+  applyTextareaRangeEdit,
+  buildProgrammaticEditGuards,
+  computeMentionInsertResult,
+  computeTriggerSpliceResult,
+  dispatchComposerKeyDown
+} from "./composer/composer-input-helpers";
 import { ComposerInlineTokens, matchQuickInlineToken } from "./composer/SlashCommandPill";
 import { ComposerTtsButton, ComposerVoiceButton, ComposerVoiceErrorBanner, useVoiceDictation } from "./composer/ComposerVoiceControls";
 
@@ -111,6 +119,10 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
+  const composingRef = useRef(false);
+  const lastCompositionEndAtRef = useRef(0);
+  const suppressQuickTokenRef = useRef(false);
+  const suppressTriggerDetectRef = useRef(false);
 
   const effectiveSessionId = sessionIdProp ?? activeSessionId;
   const livePropSessionIdRef = useRef(sessionIdProp);
@@ -368,16 +380,25 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     end: number,
     updater: (prev: ComposerAttachment[]) => ComposerAttachment[]
   ) => {
-    const before = composerDraft.slice(0, start).replace(/[ \t]+$/, "");
-    const after = composerDraft.slice(end).replace(/^[ \t]+/, "");
+    const edit = computeTriggerSpliceResult(composerDraft, start, end);
     updateAttachments(updater);
-    updateDraft(before && after ? `${before} ${after}` : `${before}${after}`);
-    window.requestAnimationFrame(() => textareaRef.current?.focus());
+    applyTextareaRangeEdit(textareaRef.current, edit, {
+      updateDraft,
+      ...buildProgrammaticEditGuards(suppressQuickTokenRef, suppressTriggerDetectRef)
+    });
   };
 
   const applyAtMatch = (relPath: string) => {
+    const el = textareaRef.current;
+    const edit = computeMentionInsertResult({
+      draft: composerDraft, triggerStart: atState.start, triggerEnd: atState.end, relPath,
+      selectionStart: el?.selectionStart ?? null, selectionEnd: el?.selectionEnd ?? null
+    });
     setAtState((prev) => ({ ...prev, open: false, loading: false }));
-    spliceTriggerRange(atState.start, atState.end, (prev) => appendMentionAttachment(prev, relPath));
+    applyTextareaRangeEdit(el, edit, {
+      updateDraft,
+      ...buildProgrammaticEditGuards(suppressQuickTokenRef, suppressTriggerDetectRef)
+    });
   };
 
   const applySlashCommand = (cmdName: string) => {
@@ -440,18 +461,19 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const pastedImages: File[] = [];
-    for (const item of items) {
-      if (item.kind === "file" && isSupportedImageMime(item.type)) {
-        const f = item.getAsFile();
-        if (f) pastedImages.push(f);
-      }
-    }
-    if (pastedImages.length > 0) {
-      e.preventDefault();
-      void ingestFiles(pastedImages);
-    }
+    applyComposerClipboardPaste({
+      clipboardData: e.clipboardData,
+      preventDefault: () => e.preventDefault(),
+      isSupportedImage: isSupportedImageMime,
+      ingestFiles: (files) => {
+        void ingestFiles(files);
+      },
+      el: textareaRef.current ?? e.currentTarget,
+      draft: composerDraft,
+      updateDraft,
+      detectTriggers,
+      suppressQuickTokenRef
+    });
   };
 
   const handleSubmit = (forceSteer = false) =>
@@ -470,88 +492,32 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     }
   });
 
-  const handlePopupKeyDown = <T,>(
-    e: React.KeyboardEvent<HTMLTextAreaElement>,
-    items: readonly T[],
-    selectedIdx: number,
-    setSelectedIdx: (updater: (prevIdx: number) => number) => void,
-    onSelect: (item: T) => void,
-    onClose: () => void,
-    blockEmptyEnter = false
-  ): boolean => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-      return true;
-    }
-    if ((e.key === "Enter" || e.key === "Tab") && items.length === 0) {
-      if (!blockEmptyEnter) return false;
-      e.preventDefault();
-      return true;
-    }
-    if (items.length === 0) return false;
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault();
-      const delta = e.key === "ArrowDown" ? 1 : -1;
-      setSelectedIdx((idx) => (idx + delta + items.length) % items.length);
-      return true;
-    }
-    if (e.key === "Enter" || e.key === "Tab") {
-      e.preventDefault();
-      const chosen = items[selectedIdx];
-      if (chosen) onSelect(chosen);
-      return true;
-    }
-    return false;
-  };
-
   const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (isImeComposingKeyEvent(e)) return;
-
-    if (
-      atState.open &&
-      handlePopupKeyDown(
-        e,
-        atState.matches,
-        atState.selectedIdx,
-        (fn) => setAtState((prev) => ({ ...prev, selectedIdx: fn(prev.selectedIdx) })),
-        (item) => applyAtMatch(item.relPath),
-        () => setAtState((prev) => ({ ...prev, open: false, loading: false })),
-        atState.loading
-      )
-    ) {
-      return;
-    }
-
-    if (
-      slashState.open &&
-      handlePopupKeyDown(
-        e,
-        filteredCommands,
-        slashState.selectedIdx,
-        (fn) => setSlashState((prev) => ({ ...prev, selectedIdx: fn(prev.selectedIdx) })),
-        (item) => applySlashCommand(item.name),
-        () => setSlashState((prev) => ({ ...prev, open: false }))
-      )
-    ) {
-      return;
-    }
-
-    if (
-      e.key === "Backspace" &&
-      !slashState.open &&
-      !atState.open &&
-      inlineTokens.length > 0 &&
-      e.currentTarget.selectionStart === 0 &&
-      e.currentTarget.selectionEnd === 0
-    ) {
-      e.preventDefault();
-      updateAttachments((prev) => removeLastInlineTokenAttachment(prev));
-      return;
-    }
-
-    composerIme.handleKeyDown(e);
+    dispatchComposerKeyDown({
+      event: e,
+      isComposing: composingRef.current,
+      lastCompositionEndAt: lastCompositionEndAtRef.current,
+      atMenu: {
+        open: atState.open,
+        items: atState.matches,
+        selectedIdx: atState.selectedIdx,
+        blockEmptyEnter: atState.loading,
+        setSelectedIdx: (fn) => setAtState((prev) => ({ ...prev, selectedIdx: fn(prev.selectedIdx) })),
+        onSelect: (item) => applyAtMatch(item.relPath),
+        onClose: () => setAtState((prev) => ({ ...prev, open: false, loading: false }))
+      },
+      slashMenu: {
+        open: slashState.open,
+        items: filteredCommands,
+        selectedIdx: slashState.selectedIdx,
+        setSelectedIdx: (fn) => setSlashState((prev) => ({ ...prev, selectedIdx: fn(prev.selectedIdx) })),
+        onSelect: (item) => applySlashCommand(item.name),
+        onClose: () => setSlashState((prev) => ({ ...prev, open: false }))
+      },
+      inlineTokensCount: inlineTokens.length,
+      onRemoveLastInlineToken: () => updateAttachments((prev) => removeLastInlineTokenAttachment(prev)),
+      onImeKeyDown: (ev) => composerIme.handleKeyDown(ev as React.KeyboardEvent<HTMLTextAreaElement>)
+    });
   };
 
   const activeModelObj = models.find(
@@ -679,20 +645,34 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 onChange={(e) => {
                   const val = e.target.value;
                   if (submitError) setComposerSubmitError(composerUiKey, null);
-                  const quickToken = matchQuickInlineToken(val, allCommands);
-                  if (quickToken) {
-                    updateAttachments((prev) =>
-                      quickToken.kind === "command"
-                        ? appendCommandAttachment(prev, quickToken.value)
-                        : appendMentionAttachment(prev, quickToken.value)
-                    );
-                    updateDraft("");
-                    setSlashState((prev) => ({ ...prev, open: false }));
-                    setAtState((prev) => ({ ...prev, open: false }));
-                    return;
+                  if (!suppressQuickTokenRef.current) {
+                    const quickToken = matchQuickInlineToken(val, allCommands);
+                    if (quickToken) {
+                      updateAttachments((prev) =>
+                        quickToken.kind === "command"
+                          ? appendCommandAttachment(prev, quickToken.value)
+                          : appendMentionAttachment(prev, quickToken.value)
+                      );
+                      updateDraft("");
+                      setSlashState((prev) => ({ ...prev, open: false }));
+                      setAtState((prev) => ({ ...prev, open: false }));
+                      return;
+                    }
                   }
                   updateDraft(val);
-                  detectTriggers(val, e.target.selectionStart ?? val.length);
+                  if (!suppressTriggerDetectRef.current) {
+                    detectTriggers(val, e.target.selectionStart ?? val.length);
+                  }
+                }}
+                onCompositionStart={() => {
+                  composingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  composingRef.current = false;
+                  lastCompositionEndAtRef.current = Date.now();
+                  if (!suppressTriggerDetectRef.current) {
+                    detectTriggers(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length);
+                  }
                 }}
                 onFocus={() => setOpenMenu(null)}
                 onKeyDown={handleComposerKeyDown}

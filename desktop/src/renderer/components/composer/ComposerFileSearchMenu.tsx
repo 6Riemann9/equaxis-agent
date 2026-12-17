@@ -62,6 +62,7 @@ export const ComposerFileSearchMenu: React.FC<ComposerFileSearchMenuProps> = ({
               }}
               type="button"
               data-selected={idx === selectedIdx ? "true" : undefined}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => onSelectMatch(m.relPath)}
               className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left font-mono text-[11.5px] transition-colors ${
                 idx === selectedIdx

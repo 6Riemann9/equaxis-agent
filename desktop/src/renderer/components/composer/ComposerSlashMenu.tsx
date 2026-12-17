@@ -266,6 +266,7 @@ export const ComposerSlashMenu: React.FC<ComposerSlashMenuProps> = ({
               }}
               type="button"
               data-selected={idx === selectedIdx ? "true" : undefined}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => onSelectCommand(cmd.name)}
               className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
                 idx === selectedIdx
