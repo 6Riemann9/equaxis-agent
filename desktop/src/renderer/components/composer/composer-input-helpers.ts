@@ -1,4 +1,4 @@
-import { isImeEventActive, type ImeKeyEventLike } from "../../lib/useImeSafeEnter";
+import { isImeComposingKeyEvent, type ImeKeyEventLike } from "../../lib/useImeSafeEnter";
 
 export interface ComposerKeyEventLike extends ImeKeyEventLike {
   selectionStart?: number | null;
@@ -32,20 +32,17 @@ export type ComposerKeyDownAction =
 
 /**
  * 统一处理 `@` / `/` 补全浮层开启时的键盘交互：
- * - 优先识别 IME 组合输入与上屏宽限期，避免中文选词回车误选候选或误提交；
+ * - 优先识别 IME 组合输入态，避免中文选词回车误选候选或误提交；
  * - Shift+Enter 始终保留换行语义并关闭候选菜单，不触发候选确认也不阻断原生换行；
  * - Tab / Enter（无修饰键）确认当前高亮候选且不冒泡到发送链路。
  */
 export function handleComposerPopupKeyDown<T>(
   e: ComposerKeyEventLike,
   menu: ComposerPopupMenuInput<T>,
-  options?: { isComposing?: boolean; lastCompositionEndAt?: number; now?: number }
+  options?: { isComposing?: boolean }
 ): "handled" | "shift-enter" | "unhandled" {
   if (!menu.open) return "unhandled";
-  if (
-    options?.isComposing ||
-    isImeEventActive(e, options?.lastCompositionEndAt ?? 0, options?.now)
-  ) {
+  if (options?.isComposing || isImeComposingKeyEvent(e)) {
     return "unhandled";
   }
 
@@ -98,8 +95,6 @@ export function handleComposerPopupKeyDown<T>(
 export function dispatchComposerKeyDown(params: {
   event: ComposerKeyEventLike;
   isComposing?: boolean;
-  lastCompositionEndAt?: number;
-  now?: number;
   atMenu?: ComposerPopupMenuInput<any>;
   slashMenu?: ComposerPopupMenuInput<any>;
   inlineTokensCount?: number;
@@ -109,8 +104,6 @@ export function dispatchComposerKeyDown(params: {
   const {
     event: e,
     isComposing = false,
-    lastCompositionEndAt = 0,
-    now,
     atMenu,
     slashMenu,
     inlineTokensCount = 0,
@@ -118,16 +111,14 @@ export function dispatchComposerKeyDown(params: {
     onImeKeyDown
   } = params;
 
-  if (isComposing || isImeEventActive(e, lastCompositionEndAt, now)) {
+  if (isComposing || isImeComposingKeyEvent(e)) {
     return "ime-ignored";
   }
 
   for (const menu of [atMenu, slashMenu]) {
     if (!menu?.open) continue;
     const outcome = handleComposerPopupKeyDown(e, menu, {
-      isComposing,
-      lastCompositionEndAt,
-      now
+      isComposing
     });
     if (outcome === "shift-enter") {
       return "shift-enter-newline";

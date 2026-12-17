@@ -120,7 +120,6 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const composingRef = useRef(false);
-  const lastCompositionEndAtRef = useRef(0);
   const suppressQuickTokenRef = useRef(false);
   const suppressTriggerDetectRef = useRef(false);
 
@@ -496,7 +495,6 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     dispatchComposerKeyDown({
       event: e,
       isComposing: composingRef.current,
-      lastCompositionEndAt: lastCompositionEndAtRef.current,
       atMenu: {
         open: atState.open,
         items: atState.matches,
@@ -669,7 +667,6 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                 }}
                 onCompositionEnd={(e) => {
                   composingRef.current = false;
-                  lastCompositionEndAtRef.current = Date.now();
                   if (!suppressTriggerDetectRef.current) {
                     detectTriggers(e.currentTarget.value, e.currentTarget.selectionStart ?? e.currentTarget.value.length);
                   }

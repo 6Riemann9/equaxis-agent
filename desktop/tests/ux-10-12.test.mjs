@@ -30,7 +30,7 @@ async function loadBundle() {
         stdin: {
           contents: [
             'export * from "./src/renderer/components/composer/composer-input-helpers.ts";',
-            'export { createImeSafeEnterHandlers, IME_COMPOSITION_GRACE_MS } from "./src/renderer/lib/useImeSafeEnter.ts";',
+            'export { createImeSafeEnterHandlers } from "./src/renderer/lib/useImeSafeEnter.ts";',
             'export { isSupportedImageMime } from "./src/renderer/lib/composer-attachments.ts";',
             'export { matchQuickInlineToken } from "./src/renderer/components/composer/SlashCommandPill.tsx";',
             'export { UserMessageContent } from "./src/renderer/components/chat/UserMessageContent.tsx";',
@@ -179,8 +179,6 @@ test("UX-10 (#244): Shift+Enter inserts newline with @ or / menu open; Enter/Tab
     const action = m.dispatchComposerKeyDown({
       event: wrapped.event,
       isComposing: false,
-      lastCompositionEndAt: 0,
-      now: 10_000,
       atMenu: {
         open: atOpen,
         items: atOpen ? [{ relPath: "src/App.tsx" }, { relPath: "src/app-init.ts" }] : [],
@@ -298,7 +296,7 @@ test("UX-10 (#244): Shift+Enter inserts newline with @ or / menu open; Enter/Tab
   assert.deepEqual(slashPicked, ["plan"]);
   assert.equal(submitCount, 0);
 
-  // 5) 中文输入法组合态（isComposing / keyCode:229 / Process）与上屏宽限期内 Enter 不误选也不提交
+  // 5) 中文输入法组合态（isComposing ref / event.isComposing / keyCode:229 / Process）下 Enter 不误选也不提交
   atOpen = true;
   const imeComposing = runDispatch({ key: "Enter", isComposing: true });
   assert.equal(imeComposing.action, "ime-ignored");
@@ -306,32 +304,27 @@ test("UX-10 (#244): Shift+Enter inserts newline with @ or / menu open; Enter/Tab
   assert.equal(atPicked.length, 1);
   assert.equal(submitCount, 0);
 
+  const imeRefComposing = runDispatch({ key: "Enter" }, { isComposing: true });
+  assert.equal(imeRefComposing.action, "ime-ignored");
+  assert.equal(imeRefComposing.wasPrevented(), false);
+  assert.equal(submitCount, 0);
+
   const ime229 = runDispatch({ key: "Enter", keyCode: 229 });
   assert.equal(ime229.action, "ime-ignored");
   assert.equal(submitCount, 0);
 
-  atOpen = false;
-  const imeGrace = runDispatch(
-    { key: "Enter" },
-    { lastCompositionEndAt: 9_970, now: 10_000 }
-  );
-  assert.equal(imeGrace.action, "ime-ignored");
-  assert.equal(imeGrace.wasPrevented(), false);
+  const imeProcess = runDispatch({ key: "Enter", key: "Process" });
+  assert.equal(imeProcess.action, "ime-ignored");
   assert.equal(submitCount, 0);
 
-  // 6) 普通文本在宽限期外：Shift+Enter 换行不发；纯 Enter 正常提交 1 次
-  const plainShift = runDispatch(
-    { key: "Enter", shiftKey: true },
-    { lastCompositionEndAt: 9_800, now: 10_000 }
-  );
+  // 6) compositionend 结束后（isComposing: false）：Shift+Enter 换行不发；纯 Enter 立即正常提交 1 次
+  atOpen = false;
+  const plainShift = runDispatch({ key: "Enter", shiftKey: true }, { isComposing: false });
   assert.equal(plainShift.action, "shift-enter-newline");
   assert.equal(plainShift.wasPrevented(), false);
   assert.equal(submitCount, 0);
 
-  const plainEnter = runDispatch(
-    { key: "Enter" },
-    { lastCompositionEndAt: 9_800, now: 10_000 }
-  );
+  const plainEnter = runDispatch({ key: "Enter" }, { isComposing: false });
   assert.equal(plainEnter.action, "ime-enter");
   assert.equal(plainEnter.wasPrevented(), true);
   assert.equal(submitCount, 1);
