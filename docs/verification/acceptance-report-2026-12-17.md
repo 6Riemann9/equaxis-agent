@@ -185,3 +185,36 @@
 - **尚未完成实机验证的范围**：
   - 本次 3 项代码修复后，**未**重新全量运行全部 `207` 个根仓测试文件（前序基线 `1420` tests）、桌面全量构建/单测/Playwright E2E（791 tests / 28 E2E）、Rust/Relay/Flutter 构建测试，也未重跑 Phase 4A/4B 30 轮 Magpie 长任务对照；
   - Electron 桌面端内真实 `safeStorage` 加密写入、桌面 UI 手工交互与设置面板、独立安装包分发制品（`D`）、LSP 手工改名/查定义与 DAP 手工断点继续/主动中断交互、以及 Docker/SSH/Android 真机场景本轮均未进行实机操作验证。
+
+---
+
+## 7. 桌面端 43 条 P0 真实模拟点击验收记录（2026-12-17）
+
+在隔离临时目录（`EQUAXIS_E2E_HOME` 零污染宿主机 `~/.equaxis`）下，使用 Playwright 驱动真实 `Equaxis Desktop` Electron 窗口（默认无 Mock 后端，真模型批次固定连本地 Magpie `tokenhub-deepexios/DeepSeek-V4.1-Flash`，仅 `F` 故障注入用例采用受控可丢弃测试子进程或本地透明断网代理），分 4 批完整实测全部 **43 条** 桌面端 P0 用例（采集 60 张过程截图，实测后无残留 Electron/子进程）。
+
+### 7.1 43 条桌面 P0 分批实测结果（`42` PASS / `1` FAIL）
+
+| 批次与性质 | 覆盖用例（共 43 条） | 通过 | 失败 | 关键实证摘要 |
+|---|---|---:|---:|---|
+| **Batch 1：零费用核心桌面 UI + 真实后端（12 条）** | `AT-DESK-01`, `AT-DESK-03`, `AT-DESK-06`, `AT-DESK-08`, `AT-SESS-01`, `AT-SESS-03`, `AT-SESS-04`, `DATA-02`, `AT-SESS-07`, `AT-GOV-01`, `AT-ECO-03`, `UX-05` | 11 | 1 | `AT-DESK-03`（中文+空格目录 UI 建项目/移出零删改）、`AT-DESK-06`（`Ctrl+\`` ConPTY 实跑零乱码）、`AT-DESK-08`（多窗口草稿隔离）、`AT-SESS-01`（FTS5 中英检索）、`AT-SESS-03`（460 条三页无断层分页）、`AT-SESS-04` + `DATA-02`（含暂存/未暂存/未跟踪/PNG 复合工作区预览/取消/仅代码/同步回滚逐文件 SHA-256 精确对齐 + `.bak`）、`AT-SESS-07`（HTML 与 5 条目 PKZIP 诊断包零哨兵泄漏）、`AT-GOV-01`（未信任 `hooks.json` 弹窗受限/重启重弹/信任持久化）、`AT-ECO-03`（MCP Apps v2 合法/伪造 Nonce 与 CSP `connect-src` 拦截）、`UX-05`（首条改 `/compact` 画面与磁盘零损）均通过；**`AT-DESK-01` 失败**（5 套布局预设与 Chat/Code 切换通过，但产品当前 `COWORK_ENABLED=false` 无 Cowork 第三视图） |
+| **Batch 2：零费用故障注入（9 条）** | `UX-01`, `UX-02`, `RUN-02`, `AT-REL-03`, `RUN-06`, `AT-REL-07`, `DATA-01`, `AUTH-03`, `AT-MOD-04` | 9 | 0 | `UX-01`/`UX-02`（跨会话附件/草稿零串台）、`RUN-06`/`AT-REL-07`（崩溃报错可见与自动恢复，B 会话零污染）、`DATA-01`（240 条末尾半条截断 JSONL 容错与冷重启一致）、`AUTH-03`（审批切会话隔离与同 ID 重复批准返回 `{ok:false}` 防重放）、`AT-MOD-04`（`low-bandwidth`/`offline` 徽章与离线横幅、过滤云端及云中继 `magpie`、保留 `Ollama`、更新检查 6ms 短路）、**`RUN-02` 与 `AT-REL-03`**（复核确认前端 28ms 乐观解锁，即便 200ms 后立刻发新消息，后端仍在 10s 超时预算后经 `taskkill /T /F` 彻底强杀旧卡死进程 `PID=39668 -> alive=false` 并拉起新进程 `PID=47428` 在 `10,643ms` 完成回复）均通过 |
+| **Batch 3：真模型基础对话、权限与审批（10 条）** | `LIVE-01`, `LIVE-02`, `LIVE-05`, `LIVE-06`, `LIVE-07`, `AT-DESK-02`, `AT-GOV-02`, `AT-GOV-04`, `AUTH-01`, `AUTH-02` | 10 | 0 | `LIVE-01`（Chat 切非默认 `DeepSeek-V4.1-Flash` 回显挑战码 + JSONL 匹配 + 用量页 `5574` tok）、`AT-DESK-02`（IME 选词态 Enter 零误发 + PNG 附件 + Shiki 高亮）、`LIVE-05`（CLI 与 Desktop Code 动态换 UUID 真实读取零改文件）、`LIVE-06`（含未跟踪 `mine.txt` 修复 `sum.cjs` 红转绿 + 3 组反例全过）、`LIVE-07`（Plan 拦截 vs `acceptEdits` 逐字节写入 `receipt.txt`）、`LIVE-02`/`AT-GOV-04`（高危审批挂起排队、拒绝零写入、批准精确写入 `HITL_APPROVED_OK`）、`AUTH-01`（未信任/授信/同名不同路径兄弟目录隔离/撤销重启重弹）、`AUTH-02`/`AT-GOV-02`（宿主机隐藏并 RPC 阻断 Bypass、`dontAsk` 秒拒不挂起、`Zen` 弹窗确认且冷重启回落「询问权限」）全过 |
+| **Batch 4：真模型中止、插队、分叉、冲突、Swarm 与断网（12 条）** | `UX-03`, `UX-04`, `RUN-01`, `AT-REL-01`, `AT-REL-02`, `RUN-05`, `AT-REL-04`, `AT-REL-05`, `DATA-03`, `AUTH-04`, `AT-SWM-04`, `RUN-03` | 12 | 0 | `RUN-01`/`AT-REL-01`/`AT-REL-02`（长流式点击停止 `39ms` 解锁并立刻发新问回复）、`RUN-05`/`AT-REL-04`/`AT-REL-05`（4s 真实工具阻塞期点「插队」Steer 成功交付）、`UX-03`（队列 `/learn` 点「修改」自动暂停防偷发，改稿点「继续发送」出队回复且零旧动作泄漏）、`UX-04`（编辑历史 `/learn` 去命令重建分支）、`DATA-03`（点分叉按钮分叉出 B 继承祖先且零串入 A 标记，压缩重启后 A 仍可读）、`AUTH-04`（外部并发修改同一行后 `edit` 未静默覆盖用户新内容）、`AT-SWM-04`（真实 git worktree diff 与合并至主工作区落盘）、`RUN-03`（本地透明代理在首批 3 chunks 后强断 TCP，恢复后新回合正常）全过 |
+
+### 7.2 本轮真实点击核查结论与轻度观察
+
+1. **产品/文档偏差（`AT-DESK-01`）**：产品当前 `COWORK_ENABLED=false`，界面仅提供「对话 / 代码」双视图，不含手册要求的 Cowork 第三视图（5 套布局预设本身均正常）。
+2. **两项复核后确认正常的设计机制**：
+   - `RUN-02` / `AT-REL-03`：初测误报系测试脚本在停止后 `500ms`（10s `DEFAULT_ABORT_TIMEOUT_MS` 超时前）提前采样所致；专项竞态复测实证 10s 超时后旧 PID 被 `taskkill /T /F` 彻底强杀回收且自动重建新 PID 完成后续消息。
+   - `AT-MOD-04`：`offline` 下过滤 `magpie` 系 `desktop/src/shared/network-profile.ts` 刻意安全策略（`magpie` 属回环云中继 relay，真离线无法连公网云上游），内置本地模型 `Ollama` 正常保留。
+3. **一项轻度 UX 观察**：`AT-DESK-03` 新建空项目后由外部进程新写入的文件不会自动刷新显示在右侧 Files 面板，需手动点击面板刷新图标。
+
+### 7.3 最新全量台账统计（211 用例）
+
+| 状态 | 前轮统计 | 本轮实测后 | 变动说明 |
+|---|---:|---:|---|
+| `PASS` | 7 | **49** | 新增 42 条桌面 P0 真实模拟点击通过 |
+| `FAIL` | 1 | **2** | 既有 `BASE-04`（`mascot` E2E）+ 本轮 `AT-DESK-01`（产品当前 `COWORK_ENABLED=false` 无 Cowork 第三视图） |
+| `BLOCKED` | 3 | **3** | Docker daemon 与跨平台容器对端不可用（`BASE-10`、`AT-SBX-07`、`AT-OPS-07`） |
+| `NOT_RUN` | 200 | **157** | 剩余 34 条桌面 P1 + 2 条桌面 P2、12 条 `E+D`（需独立安装包/硬件）、109 条非桌面端用例；另 `LIVE-05` 的 TUI 终端交互子项未含在本桌面点击批内 |
+| **合计** | **211** | **211** | 同步更新至 [acceptance-run-2026-12-17.csv](./acceptance-run-2026-12-17.csv) |
