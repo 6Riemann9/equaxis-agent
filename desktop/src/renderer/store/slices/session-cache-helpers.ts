@@ -1,4 +1,9 @@
-import type { ChatMessage, DesktopSessionInfo, SessionTaskGraph } from "@shared/protocol";
+import type {
+  ChatMessage,
+  DesktopSessionInfo,
+  InlineReviewComment,
+  SessionTaskGraph
+} from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import type { ComposerAttachment } from "../../lib/composer-attachments";
 import { clearComposerUiState } from "../../lib/composer-ui-state";
@@ -15,6 +20,7 @@ import {
   type SessionMessageWindowMeta
 } from "../session-retention";
 import type { DesktopSliceCreator, DesktopStoreState, SessionSlice } from "./types";
+import { syncSessionReviewComments } from "./session/review-comments-actions";
 
 type SliceSet = Parameters<DesktopSliceCreator<SessionSlice>>[0];
 type SliceGet = Parameters<DesktopSliceCreator<SessionSlice>>[1];
@@ -144,6 +150,12 @@ export function commitBufferedDeltaBatch(
   if (state.composerAttachmentsBySession) {
     extraCachesInput.composerAttachmentsBySession = state.composerAttachmentsBySession;
   }
+  if (state.reviewCommentsBySession) {
+    extraCachesInput.reviewCommentsBySession = state.reviewCommentsBySession;
+  }
+  if (state.queueEditDraftsBySession) {
+    extraCachesInput.queueEditDraftsBySession = state.queueEditDraftsBySession;
+  }
   if (state.taskGraphsBySession) {
     extraCachesInput.taskGraphsBySession = state.taskGraphsBySession;
   }
@@ -167,6 +179,12 @@ export function commitBufferedDeltaBatch(
   const nextAtts = pruned.extraCaches?.composerAttachmentsBySession as
     | Record<string, ComposerAttachment[]>
     | undefined;
+  const nextReviewComments = pruned.extraCaches?.reviewCommentsBySession as
+    | Record<string, InlineReviewComment[]>
+    | undefined;
+  const nextQueueEditDrafts = pruned.extraCaches?.queueEditDraftsBySession as
+    | Record<string, Record<string, string>>
+    | undefined;
   const nextGraphs = pruned.extraCaches?.taskGraphsBySession as
     | Record<string, SessionTaskGraph>
     | undefined;
@@ -188,6 +206,12 @@ export function commitBufferedDeltaBatch(
     ...(nextAtts && nextAtts !== state.composerAttachmentsBySession
       ? { composerAttachmentsBySession: nextAtts }
       : {}),
+    ...(nextReviewComments && nextReviewComments !== state.reviewCommentsBySession
+      ? { reviewCommentsBySession: nextReviewComments }
+      : {}),
+    ...(nextQueueEditDrafts && nextQueueEditDrafts !== state.queueEditDraftsBySession
+      ? { queueEditDraftsBySession: nextQueueEditDrafts }
+      : {}),
     ...(nextGraphs && nextGraphs !== state.taskGraphsBySession
       ? { taskGraphsBySession: nextGraphs }
       : {})
@@ -201,7 +225,93 @@ export interface CommittedSessionCacheResult {
   messageWindowBySession: Record<string, SessionMessageWindowMeta>;
   composerDraftsBySession?: Record<string, string>;
   composerAttachmentsBySession?: Record<string, ComposerAttachment[]>;
+  reviewCommentsBySession?: Record<string, InlineReviewComment[]>;
+  queueEditDraftsBySession?: Record<string, Record<string, string>>;
   taskGraphsBySession?: Record<string, SessionTaskGraph>;
+}
+
+/** 提取 commitSessionCacheUpdate 中因 LRU 淘汰而发生变化的所有派生缓存字段 */
+export function pickPrunedExtraCaches(
+  cache: CommittedSessionCacheResult
+): Partial<
+  Pick<
+    CommittedSessionCacheResult,
+    | "composerDraftsBySession"
+    | "composerAttachmentsBySession"
+    | "reviewCommentsBySession"
+    | "queueEditDraftsBySession"
+    | "taskGraphsBySession"
+  >
+> {
+  return {
+    ...(cache.composerDraftsBySession ? { composerDraftsBySession: cache.composerDraftsBySession } : {}),
+    ...(cache.composerAttachmentsBySession
+      ? { composerAttachmentsBySession: cache.composerAttachmentsBySession }
+      : {}),
+    ...(cache.reviewCommentsBySession
+      ? { reviewCommentsBySession: cache.reviewCommentsBySession }
+      : {}),
+    ...(cache.queueEditDraftsBySession
+      ? { queueEditDraftsBySession: cache.queueEditDraftsBySession }
+      : {}),
+    ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {})
+  };
+}
+
+/** 切换或新建激活会话前暂存旧会话输入/附件/评注并执行缓存淘汰，再恢复目标会话对应状态 */
+export function commitSessionSwitchWithComposerCaches(params: {
+  state: DesktopStoreState;
+  targetSessionId: string;
+  messages?: ChatMessage[];
+  windowMode?: "replace" | "append";
+  splitSessionId?: string | null;
+  sessions?: DesktopSessionInfo[];
+}) {
+  const { state, targetSessionId } = params;
+  const nextDrafts = { ...state.composerDraftsBySession };
+  const nextAtts = { ...state.composerAttachmentsBySession };
+  let nextReviewComments = state.reviewCommentsBySession ?? {};
+  if (state.activeSessionId && state.activeSessionId !== targetSessionId) {
+    nextDrafts[state.activeSessionId] = state.composerDraft;
+    nextAtts[state.activeSessionId] = state.composerAttachments;
+    nextReviewComments = syncSessionReviewComments(
+      nextReviewComments,
+      state.activeSessionId,
+      state.reviewComments
+    );
+  }
+  const cache = commitSessionCacheUpdate({
+    state: {
+      ...state,
+      composerDraftsBySession: nextDrafts,
+      composerAttachmentsBySession: nextAtts,
+      reviewCommentsBySession: nextReviewComments
+    },
+    sessionId: targetSessionId,
+    ...(params.messages !== undefined ? { messages: params.messages } : {}),
+    ...(params.windowMode !== undefined ? { windowMode: params.windowMode } : {}),
+    touch: true,
+    prune: true,
+    activeSessionId: targetSessionId,
+    ...(params.splitSessionId !== undefined ? { splitSessionId: params.splitSessionId } : {}),
+    ...(params.sessions !== undefined ? { sessions: params.sessions } : {})
+  });
+  const resolvedDrafts = cache.composerDraftsBySession ?? nextDrafts;
+  const resolvedAtts = cache.composerAttachmentsBySession ?? nextAtts;
+  const resolvedReviewComments = cache.reviewCommentsBySession ?? nextReviewComments;
+  return {
+    composerDraft: resolvedDrafts[targetSessionId] ?? "",
+    composerAttachments: resolvedAtts[targetSessionId] ?? [],
+    reviewComments: resolvedReviewComments[targetSessionId] ?? [],
+    composerDraftsBySession: resolvedDrafts,
+    composerAttachmentsBySession: resolvedAtts,
+    reviewCommentsBySession: resolvedReviewComments,
+    ...(cache.queueEditDraftsBySession ? { queueEditDraftsBySession: cache.queueEditDraftsBySession } : {}),
+    ...(cache.taskGraphsBySession ? { taskGraphsBySession: cache.taskGraphsBySession } : {}),
+    messagesBySession: cache.messagesBySession,
+    sessionAccessOrder: cache.sessionAccessOrder,
+    messageWindowBySession: cache.messageWindowBySession
+  };
 }
 
 /** 提交会话消息更新并执行 LRU 访问更新、滑动窗口元信息更新与缓存裁剪 */
@@ -287,6 +397,12 @@ export function commitSessionCacheUpdate(params: {
   if (params.state.composerAttachmentsBySession) {
     extraCachesInput.composerAttachmentsBySession = params.state.composerAttachmentsBySession;
   }
+  if (params.state.reviewCommentsBySession) {
+    extraCachesInput.reviewCommentsBySession = params.state.reviewCommentsBySession;
+  }
+  if (params.state.queueEditDraftsBySession) {
+    extraCachesInput.queueEditDraftsBySession = params.state.queueEditDraftsBySession;
+  }
   if (params.state.taskGraphsBySession) {
     extraCachesInput.taskGraphsBySession = params.state.taskGraphsBySession;
   }
@@ -314,6 +430,12 @@ export function commitSessionCacheUpdate(params: {
   const nextAtts = pruned.extraCaches?.composerAttachmentsBySession as
     | Record<string, ComposerAttachment[]>
     | undefined;
+  const nextReviewComments = pruned.extraCaches?.reviewCommentsBySession as
+    | Record<string, InlineReviewComment[]>
+    | undefined;
+  const nextQueueEditDrafts = pruned.extraCaches?.queueEditDraftsBySession as
+    | Record<string, Record<string, string>>
+    | undefined;
   const nextGraphs = pruned.extraCaches?.taskGraphsBySession as
     | Record<string, SessionTaskGraph>
     | undefined;
@@ -333,6 +455,12 @@ export function commitSessionCacheUpdate(params: {
       : {}),
     ...(nextAtts && nextAtts !== params.state.composerAttachmentsBySession
       ? { composerAttachmentsBySession: nextAtts }
+      : {}),
+    ...(nextReviewComments && nextReviewComments !== params.state.reviewCommentsBySession
+      ? { reviewCommentsBySession: nextReviewComments }
+      : {}),
+    ...(nextQueueEditDrafts && nextQueueEditDrafts !== params.state.queueEditDraftsBySession
+      ? { queueEditDraftsBySession: nextQueueEditDrafts }
       : {}),
     ...(nextGraphs && nextGraphs !== params.state.taskGraphsBySession
       ? { taskGraphsBySession: nextGraphs }
@@ -475,7 +603,8 @@ export function createSessionWindowActions(
           return {
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
-            messageWindowBySession: cache.messageWindowBySession
+            messageWindowBySession: cache.messageWindowBySession,
+            ...pickPrunedExtraCaches(cache)
           };
         });
         return result;
@@ -567,7 +696,8 @@ export function createSessionWindowActions(
               return {
                 messagesBySession: cache.messagesBySession,
                 sessionAccessOrder: cache.sessionAccessOrder,
-                messageWindowBySession: cache.messageWindowBySession
+                messageWindowBySession: cache.messageWindowBySession,
+                ...pickPrunedExtraCaches(cache)
               };
             });
             return;
@@ -592,7 +722,8 @@ export function createSessionWindowActions(
             return {
               messagesBySession: cache.messagesBySession,
               sessionAccessOrder: cache.sessionAccessOrder,
-              messageWindowBySession: cache.messageWindowBySession
+              messageWindowBySession: cache.messageWindowBySession,
+              ...pickPrunedExtraCaches(cache)
             };
           });
         }

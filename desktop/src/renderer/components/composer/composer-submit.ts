@@ -54,6 +54,20 @@ export interface ComposerSubmitDeps extends Partial<{ isZh: boolean }> {
 }
 
 const EMPTY_LIVE_ATTACHMENTS: ComposerAttachment[] = [];
+const EMPTY_LIVE_REVIEW_COMMENTS: InlineReviewComment[] = [];
+
+/** 按精确归属会话动态读取行内代码评审批注（避免分屏或并发切换跨会话读取） */
+export function readSessionReviewComments(
+  state: Pick<DesktopStoreState, "activeSessionId" | "reviewComments" | "reviewCommentsBySession">,
+  targetSessionId: string | null
+): InlineReviewComment[] {
+  if (!targetSessionId) {
+    return state.activeSessionId === null ? state.reviewComments : EMPTY_LIVE_REVIEW_COMMENTS;
+  }
+  return state.activeSessionId === targetSessionId
+    ? state.reviewComments
+    : state.reviewCommentsBySession?.[targetSessionId] ?? EMPTY_LIVE_REVIEW_COMMENTS;
+}
 
 /** 按精确归属会话动态读取草稿（不因当前激活会话切换而错读他处） */
 export function readSessionDraft(
@@ -231,6 +245,7 @@ export async function submitComposerFromBox(params: {
     closeMenus: params.closeMenus,
     onSubmitted: params.onSubmitted
   });
+  const liveComments = readSessionReviewComments(snap.liveState, snap.liveSessionId);
   const liveState = params.getLiveState();
   if (!snap.isQueueEligible) setComposerSubmitting(submitUiKey, true);
   try {
@@ -245,8 +260,8 @@ export async function submitComposerFromBox(params: {
       activeMessagesCount: snap.liveMessagesCount,
       composerDraft: snap.readLiveDraft(),
       attachments: snap.readLiveAtts(),
-      reviewCommentsCount: snap.liveState.reviewComments.length,
-      reviewComments: snap.liveState.reviewComments,
+      reviewCommentsCount: liveComments.length,
+      reviewComments: liveComments,
       ...bound,
       sendPrompt: liveState.sendPrompt,
       enqueuePrompt: liveState.enqueuePrompt,
@@ -280,6 +295,7 @@ export function resolveComposerLiveSubmit(
     | "composerAttachmentsBySession"
     | "messagesBySession"
     | "reviewComments"
+    | "reviewCommentsBySession"
   >,
   opts: {
     sessionIdProp?: string;

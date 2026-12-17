@@ -1,17 +1,22 @@
 import {
   appendQueuedPrompt,
+  clearQueueEditDraftInMap,
   clearQueueHold,
   clearSessionQueueFromMap,
   createQueuedPromptItem,
+  hasActiveQueueEdit,
+  hasQueuedPromptExtras,
   moveQueuedPrompt,
   queueMatchesProject,
   prependQueuedPrompt,
   rebuildQueuedPromptPrefix,
   removeQueuedPromptFromMap,
+  setQueueEditDraftInMap,
   takeQueuedPromptFromMap,
   updateQueuedPromptInMap,
   type QueuedPromptItem
 } from "../../lib/prompt-queue";
+import { syncSessionReviewComments } from "./session/review-comments-actions";
 import { isSessionAborting } from "../../lib/abort-state";
 import { getDesktopClient } from "../../lib/client";
 import { queueWriteBarrier } from "../window-queue-recovery";
@@ -24,6 +29,8 @@ export type PromptQueueActions = Pick<
   SessionSlice,
   | "enqueuePrompt"
   | "updateQueuedPrompt"
+  | "setQueueEditDraft"
+  | "clearQueueEditDraft"
   | "setQueueHold"
   | "moveQueuedPrompt"
   | "removeQueuedPrompt"
@@ -73,10 +80,13 @@ export function createPromptQueueActions(
     set((state) => {
       const res = takeQueuedPromptFromMap(state.queuedPromptsBySession, sessionId, itemId);
       taken = res.item;
-      return taken ? {
+      if (!taken) return state;
+      const nextDrafts = clearQueueEditDraftInMap(state.queueEditDraftsBySession, sessionId, taken.id);
+      return {
         queuedPromptsBySession: res.nextMap,
-        queueHolds: res.nextMap[sessionId] ? state.queueHolds : clearQueueHold(state.queueHolds, sessionId)
-      } : state;
+        queueHolds: res.nextMap[sessionId] ? state.queueHolds : clearQueueHold(state.queueHolds, sessionId),
+        ...(nextDrafts !== state.queueEditDraftsBySession ? { queueEditDraftsBySession: nextDrafts } : {})
+      };
     });
     return taken;
   };
@@ -98,7 +108,8 @@ export function createPromptQueueActions(
       if (!owner || owner.cwd !== item.ownerCwd || (remote?.cwd && remote.cwd !== owner.cwd) ||
           hasPendingApproval(sessionId) || remote?.pendingApprovalCount || isSessionAborting(sessionId) ||
           (!explicit && (busy || remote?.isRunning || current.backgroundTasksStale ||
-            manuallyAbortedSessions.has(sessionId) || current.queueHolds[sessionId]))) {
+            manuallyAbortedSessions.has(sessionId) || current.queueHolds[sessionId] ||
+            hasActiveQueueEdit(current.queuedPromptsBySession, current.queueEditDraftsBySession, sessionId)))) {
         throw new Error("Queue dispatch was interrupted");
       }
       const effectivePrefix = rebuildQueuedPromptPrefix(
@@ -146,7 +157,8 @@ export function createPromptQueueActions(
       return false;
     }
     if (!itemId && (busy || remote?.isRunning || remote?.pendingApprovalCount || state.backgroundTasksStale ||
-        manuallyAbortedSessions.has(sessionId) || state.queueHolds?.[sessionId])) return false;
+        manuallyAbortedSessions.has(sessionId) || state.queueHolds?.[sessionId] ||
+        hasActiveQueueEdit(state.queuedPromptsBySession, state.queueEditDraftsBySession, sessionId))) return false;
     flushingQueueSessions.add(sessionId);
     try {
       const item = popQueuedItem(sessionId, itemId);
@@ -161,7 +173,13 @@ export function createPromptQueueActions(
     setQueueHold: (sessionId, reason) => {
       if (!get().queuedPromptsBySession[sessionId]?.length) return;
       if (get().queueHolds[sessionId] === "moved") return;
-      if (!reason && isSessionAborting(sessionId)) return;
+      if (
+        !reason &&
+        (isSessionAborting(sessionId) ||
+          hasActiveQueueEdit(get().queuedPromptsBySession, get().queueEditDraftsBySession, sessionId))
+      ) {
+        return;
+      }
       set(state => ({ queueHolds: reason ? { ...state.queueHolds, [sessionId]: reason }
         : clearQueueHold(state.queueHolds, sessionId) }));
       if (!reason) {
@@ -178,11 +196,24 @@ export function createPromptQueueActions(
       const ownerCwd = get().sessions.find(s => s.id === sid)?.cwd;
       if (!ownerCwd || !queueMatchesProject(get().queuedPromptsBySession[sid] ?? [], ownerCwd)) return null;
       const item = createQueuedPromptItem({ ...params, sessionId: sid, ownerCwd });
-      set((state) => ({
-        queuedPromptsBySession: appendQueuedPrompt(state.queuedPromptsBySession, sid, item),
-        ...(manuallyAbortedSessions.has(sid) ? { queueHolds: { ...state.queueHolds, [sid]: "stopped" as const } } : {}),
-        ...(params.reviewComments?.length ? { reviewComments: [] } : {})
-      }));
+      set((state) => {
+        const shouldClearComments = Boolean(params.reviewComments?.length);
+        const nextCommentsBySession = shouldClearComments
+          ? syncSessionReviewComments(state.reviewCommentsBySession, sid, [])
+          : state.reviewCommentsBySession;
+        return {
+          queuedPromptsBySession: appendQueuedPrompt(state.queuedPromptsBySession, sid, item),
+          ...(manuallyAbortedSessions.has(sid) ? { queueHolds: { ...state.queueHolds, [sid]: "stopped" as const } } : {}),
+          ...(shouldClearComments
+            ? {
+                ...(state.activeSessionId === sid ? { reviewComments: [] } : {}),
+                ...(nextCommentsBySession !== state.reviewCommentsBySession
+                  ? { reviewCommentsBySession: nextCommentsBySession }
+                  : {})
+              }
+            : {})
+        };
+      });
       // 若恰好在回合收尾临界帧入队导致会话已空闲且无挂起审批，微任务兜底立即出队防永久滞留
       if (!isSessionBusy(sid) && !hasPendingApproval(sid) && !manuallyAbortedSessions.has(sid)) {
         queueMicrotask(() => {
@@ -193,30 +224,88 @@ export function createPromptQueueActions(
     },
 
     updateQueuedPrompt: (sessionId, itemId, text) => {
-      set((state) => ({
-        queuedPromptsBySession: updateQueuedPromptInMap(
+      set((state) => {
+        const nextQueueMap = updateQueuedPromptInMap(
           state.queuedPromptsBySession,
           sessionId,
           itemId,
           text,
           state.locale ?? "zh"
-        )
-      }));
+        );
+        const existingItem = state.queuedPromptsBySession[sessionId]?.find((it) => it.id === itemId);
+        const canClearDraft =
+          nextQueueMap !== state.queuedPromptsBySession ||
+          Boolean(text.trim() || (existingItem && hasQueuedPromptExtras(existingItem)));
+        const nextDrafts = canClearDraft
+          ? clearQueueEditDraftInMap(state.queueEditDraftsBySession, sessionId, itemId)
+          : state.queueEditDraftsBySession;
+        return {
+          queuedPromptsBySession: nextQueueMap,
+          ...(nextDrafts !== state.queueEditDraftsBySession
+            ? { queueEditDraftsBySession: nextDrafts }
+            : {})
+        };
+      });
+    },
+
+    setQueueEditDraft: (sessionId, itemId, draft) => {
+      if (!sessionId || !itemId) return;
+      set((state) => {
+        const nextDrafts = setQueueEditDraftInMap(
+          state.queueEditDraftsBySession,
+          sessionId,
+          itemId,
+          draft
+        );
+        const hasItem = Boolean(
+          state.queuedPromptsBySession[sessionId]?.some((it) => it.id === itemId)
+        );
+        const shouldHold = hasItem && !state.queueHolds[sessionId];
+        if (nextDrafts === state.queueEditDraftsBySession && !shouldHold) {
+          return state;
+        }
+        return {
+          queueEditDraftsBySession: nextDrafts,
+          ...(shouldHold ? { queueHolds: { ...state.queueHolds, [sessionId]: "editing" as const } } : {})
+        };
+      });
+    },
+
+    clearQueueEditDraft: (sessionId, itemId) => {
+      if (!sessionId) return;
+      set((state) => {
+        const nextDrafts = clearQueueEditDraftInMap(state.queueEditDraftsBySession, sessionId, itemId);
+        return nextDrafts === state.queueEditDraftsBySession
+          ? state
+          : { queueEditDraftsBySession: nextDrafts };
+      });
     },
 
     removeQueuedPrompt: (sessionId, itemId) => {
       set(state => {
         const next = removeQueuedPromptFromMap(state.queuedPromptsBySession, sessionId, itemId);
-        return { queuedPromptsBySession: next,
-          queueHolds: next[sessionId] ? state.queueHolds : clearQueueHold(state.queueHolds, sessionId) };
+        const nextDrafts = clearQueueEditDraftInMap(state.queueEditDraftsBySession, sessionId, itemId);
+        return {
+          queuedPromptsBySession: next,
+          queueHolds: next[sessionId] ? state.queueHolds : clearQueueHold(state.queueHolds, sessionId),
+          ...(nextDrafts !== state.queueEditDraftsBySession
+            ? { queueEditDraftsBySession: nextDrafts }
+            : {})
+        };
       });
     },
 
     discardQueuedPrompts: (sessionId) => {
-      set(state => ({
-        queuedPromptsBySession: clearSessionQueueFromMap(state.queuedPromptsBySession, sessionId),
-        queueHolds: clearQueueHold(state.queueHolds, sessionId)
-      }));
+      set(state => {
+        const nextDrafts = clearQueueEditDraftInMap(state.queueEditDraftsBySession, sessionId);
+        return {
+          queuedPromptsBySession: clearSessionQueueFromMap(state.queuedPromptsBySession, sessionId),
+          queueHolds: clearQueueHold(state.queueHolds, sessionId),
+          ...(nextDrafts !== state.queueEditDraftsBySession
+            ? { queueEditDraftsBySession: nextDrafts }
+            : {})
+        };
+      });
     },
 
     rebindQueuedPromptsToCwd: async (sessionId, nextCwd) => {

@@ -394,6 +394,8 @@ export interface SessionSlice {
   permissionMode: PermissionMode;
   permissionNotice: string | null;
   reviewComments: InlineReviewComment[];
+  reviewCommentsBySession: Record<string, InlineReviewComment[]>;
+  queueEditDraftsBySession: Record<string, Record<string, string>>;
   composerDraft: string;
   composerAttachments: ComposerAttachment[];
   composerDraftsBySession: Record<string, string>;
@@ -478,6 +480,8 @@ export interface SessionSlice {
     params: Omit<QueuedPromptItem, "id" | "createdAt" | "sessionId"> & { sessionId?: string }
   ) => QueuedPromptItem | null;
   updateQueuedPrompt: (sessionId: string, itemId: string, text: string) => void;
+  setQueueEditDraft: (sessionId: string, itemId: string, draft: string) => void;
+  clearQueueEditDraft: (sessionId: string, itemId?: string) => void;
   removeQueuedPrompt: (sessionId: string, itemId: string) => void;
   discardQueuedPrompts: (sessionId: string) => void;
   rebindQueuedPromptsToCwd: (sessionId: string, nextCwd: string) => Promise<boolean>;
@@ -507,9 +511,9 @@ export interface SessionSlice {
   rewindAndResendMessage: (sessionId: string, messageId: string, nextText: string) => Promise<boolean>;
   togglePinMessage: (sessionId: string, messageId: string) => Promise<void>;
 
-  addReviewComment: (comment: Omit<InlineReviewComment, "id" | "createdAt">) => void;
-  removeReviewComment: (id: string) => void;
-  clearReviewComments: () => void;
+  addReviewComment: (comment: Omit<InlineReviewComment, "id" | "createdAt">, sessionId?: string) => void;
+  removeReviewComment: (id: string, sessionId?: string) => void;
+  clearReviewComments: (sessionId?: string) => void;
 }
 
 /** 系统设置、模型、项目、审批、记忆图谱、治理快照、调度任务与 Companion Slice */

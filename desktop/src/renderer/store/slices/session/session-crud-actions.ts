@@ -37,7 +37,13 @@ import { sanitizeUserFacingError } from "../../../lib/sanitize-notice";
 import { removeSessionAccess, touchSessionAccess } from "../../session-retention";
 import { persistLastSessionState } from "../last-session-state";
 import { persistPaneLayout } from "../layout-slice";
-import { commitSessionCacheUpdate, removeStreamingId } from "../session-cache-helpers";
+import {
+  commitSessionCacheUpdate,
+  commitSessionSwitchWithComposerCaches,
+  pickPrunedExtraCaches,
+  removeStreamingId
+} from "../session-cache-helpers";
+import { syncSessionReviewComments } from "./review-comments-actions";
 import {
   buildRewindEffectivePrefix,
   collectOpenVisibleSessionIds,
@@ -244,7 +250,8 @@ export function createSessionCrudActions(deps: {
       return {
         messagesBySession: cache.messagesBySession,
         sessionAccessOrder: cache.sessionAccessOrder,
-        messageWindowBySession: cache.messageWindowBySession
+        messageWindowBySession: cache.messageWindowBySession,
+        ...pickPrunedExtraCaches(cache)
       };
     });
   };
@@ -263,31 +270,19 @@ export function createSessionCrudActions(deps: {
         detail.session,
         ...state.sessions.filter((s) => s.id !== detail.session.id)
       ];
-      const cache = commitSessionCacheUpdate({
+      const switched = commitSessionSwitchWithComposerCaches({
         state,
-        sessionId: detail.session.id,
+        targetSessionId: detail.session.id,
         messages: detail.messages,
         windowMode: "replace",
-        touch: true,
-        prune: true,
-        activeSessionId: detail.session.id,
         sessions: nextSessions
       });
-      const nextDrafts = { ...state.composerDraftsBySession };
-      const nextAtts = { ...state.composerAttachmentsBySession };
-      if (state.activeSessionId && state.activeSessionId !== detail.session.id) {
-        nextDrafts[state.activeSessionId] = state.composerDraft;
-        nextAtts[state.activeSessionId] = state.composerAttachments;
-      }
       return {
         sessions: nextSessions,
         activeSessionId: detail.session.id,
         activeSessionPath: detail.session.path,
         activeSessionCwd: detail.session.cwd || state.cwd,
-        composerDraft: nextDrafts[detail.session.id] ?? "",
-        composerAttachments: nextAtts[detail.session.id] ?? [],
-        composerDraftsBySession: nextDrafts,
-        composerAttachmentsBySession: nextAtts,
+        ...switched,
         activeSwarmId: null,
         selectedWorkerDiff: null,
         permissionNotice: null,
@@ -304,9 +299,6 @@ export function createSessionCrudActions(deps: {
             mode: resolvedMode
           }
         },
-        messagesBySession: cache.messagesBySession,
-        sessionAccessOrder: cache.sessionAccessOrder,
-        messageWindowBySession: cache.messageWindowBySession,
         activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
         thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
         permissionMode: detail.session.permissionMode ?? state.permissionMode,
@@ -549,7 +541,8 @@ export function createSessionCrudActions(deps: {
               chatMaximizedPane: null,
               messagesBySession: cache.messagesBySession,
               sessionAccessOrder: cache.sessionAccessOrder,
-              messageWindowBySession: cache.messageWindowBySession
+              messageWindowBySession: cache.messageWindowBySession,
+              ...pickPrunedExtraCaches(cache)
             };
           }
 
@@ -577,7 +570,8 @@ export function createSessionCrudActions(deps: {
             maximizedPane: null,
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
-            messageWindowBySession: cache.messageWindowBySession
+            messageWindowBySession: cache.messageWindowBySession,
+            ...pickPrunedExtraCaches(cache)
           };
         });
 
@@ -645,12 +639,9 @@ export function createSessionCrudActions(deps: {
           liveSessionMode ?? session.permissionMode,
           effectiveDefault
         );
-        const cache = commitSessionCacheUpdate({
+        const switched = commitSessionSwitchWithComposerCaches({
           state,
-          sessionId: session.id,
-          touch: true,
-          prune: true,
-          activeSessionId: session.id,
+          targetSessionId: session.id,
           splitSessionId: nextSplit
         });
         const visibleIdsAfter = collectOpenVisibleSessionIds({
@@ -659,21 +650,12 @@ export function createSessionCrudActions(deps: {
           paneLayout: nextPaneLayout,
           chatPaneLayout: nextChatPaneLayout
         });
-        const nextDrafts = { ...state.composerDraftsBySession };
-        const nextAtts = { ...state.composerAttachmentsBySession };
-        if (state.activeSessionId && state.activeSessionId !== session.id) {
-          nextDrafts[state.activeSessionId] = state.composerDraft;
-          nextAtts[state.activeSessionId] = state.composerAttachments;
-        }
         return {
           topMode: targetMode,
           activeSessionId: session.id,
           activeSessionPath: session.path,
           activeSessionCwd: session.cwd || state.cwd,
-          composerDraft: nextDrafts[session.id] ?? "",
-          composerAttachments: nextAtts[session.id] ?? [],
-          composerDraftsBySession: nextDrafts,
-          composerAttachmentsBySession: nextAtts,
+          ...switched,
           activeSwarmId: workerMeta ? workerMeta.swarmId : null,
           selectedWorkerDiff: null,
           permissionNotice: null,
@@ -694,10 +676,7 @@ export function createSessionCrudActions(deps: {
           },
           permissionMode: optimisticPermissionMode,
           executionEnv: meta?.env ?? "local",
-          selectedSshHost: meta?.sshHost ?? null,
-          messagesBySession: cache.messagesBySession,
-          sessionAccessOrder: cache.sessionAccessOrder,
-          messageWindowBySession: cache.messageWindowBySession
+          selectedSshHost: meta?.sshHost ?? null
         };
       });
       syncDesktopWindowScope(api, { sessionId: session.id, projectRoot: session.cwd || get().cwd });
@@ -721,6 +700,7 @@ export function createSessionCrudActions(deps: {
         set((state) => ({
           cwd: targetCwd,
           ...emptyWorkspaceScopedCaches(),
+          reviewComments: state.reviewCommentsBySession?.[session.id] ?? [],
           recentWorkspaces: prependRecentWorkspace(state, targetCwd)
         }));
 
@@ -782,6 +762,7 @@ export function createSessionCrudActions(deps: {
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
             messageWindowBySession: cache.messageWindowBySession,
+            ...pickPrunedExtraCaches(cache),
             activeModel: detail.model ?? state.projectDefaultModel ?? state.activeModel,
             thinkingLevel: detail.thinkingLevel ?? state.thinkingLevel,
             permissionMode: resolvedDetailPermMode
@@ -846,7 +827,8 @@ export function createSessionCrudActions(deps: {
             chatMaximizedPane: null,
             messagesBySession: cache.messagesBySession,
             sessionAccessOrder: cache.sessionAccessOrder,
-            messageWindowBySession: cache.messageWindowBySession
+            messageWindowBySession: cache.messageWindowBySession,
+            ...pickPrunedExtraCaches(cache)
           };
         }
 
@@ -857,7 +839,7 @@ export function createSessionCrudActions(deps: {
         if (nextLayout !== state.paneLayout) {
           persistPaneLayout(nextLayout);
         }
-        const cache = commitSessionCacheUpdate({
+        const cache2 = commitSessionCacheUpdate({
           state,
           sessionId: splitTarget.id,
           touch: true,
@@ -871,9 +853,10 @@ export function createSessionCrudActions(deps: {
           paneLayout: nextLayout,
           openPanes: collectPanes(nextLayout),
           maximizedPane: null,
-          messagesBySession: cache.messagesBySession,
-          sessionAccessOrder: cache.sessionAccessOrder,
-          messageWindowBySession: cache.messageWindowBySession
+          messagesBySession: cache2.messagesBySession,
+          sessionAccessOrder: cache2.sessionAccessOrder,
+          messageWindowBySession: cache2.messageWindowBySession,
+          ...pickPrunedExtraCaches(cache2)
         };
       });
 
@@ -1072,6 +1055,15 @@ export function createSessionCrudActions(deps: {
         set((state) => ({
           cwd,
           ...emptyWorkspaceScopedCaches(),
+          ...(state.activeSessionId
+            ? {
+                reviewCommentsBySession: syncSessionReviewComments(
+                  state.reviewCommentsBySession,
+                  state.activeSessionId,
+                  state.reviewComments
+                )
+              }
+            : {}),
           recentWorkspaces: prependRecentWorkspace(state, cwd)
         }));
         if (typeof api.switchWorkspace === "function") {
@@ -1188,6 +1180,8 @@ export function createSessionCrudActions(deps: {
           messageWindowBySession: omit(state.messageWindowBySession),
           composerDraftsBySession: omit(state.composerDraftsBySession),
           composerAttachmentsBySession: omit(state.composerAttachmentsBySession),
+          reviewCommentsBySession: omit(state.reviewCommentsBySession),
+          queueEditDraftsBySession: omit(state.queueEditDraftsBySession),
           taskGraphsBySession: omit(state.taskGraphsBySession),
           queuedPromptsBySession: clearSessionQueueFromMap(state.queuedPromptsBySession, sessionId),
           queueHolds: clearQueueHold(state.queueHolds, sessionId),
@@ -1196,7 +1190,15 @@ export function createSessionCrudActions(deps: {
           activeSessionId: isRemovingActive ? null : state.activeSessionId,
           activeSessionPath: isRemovingActive ? null : state.activeSessionPath,
           activeSessionCwd: isRemovingActive ? state.cwd : state.activeSessionCwd,
-          ...(isRemovingActive ? { composerDraft: "", composerAttachments: [], activeSwarmId: null, selectedWorkerDiff: null } : {}),
+          ...(isRemovingActive
+            ? {
+                composerDraft: "",
+                composerAttachments: [],
+                reviewComments: [],
+                activeSwarmId: null,
+                selectedWorkerDiff: null
+              }
+            : {}),
           lastActiveSessionByMode: {
             chat: state.lastActiveSessionByMode.chat === sessionId ? null : state.lastActiveSessionByMode.chat,
             code: state.lastActiveSessionByMode.code === sessionId ? null : state.lastActiveSessionByMode.code
@@ -1414,7 +1416,8 @@ export function createSessionCrudActions(deps: {
                 sessions: nextSessions,
                 messagesBySession: cache.messagesBySession,
                 sessionAccessOrder: cache.sessionAccessOrder,
-                messageWindowBySession: cache.messageWindowBySession
+                messageWindowBySession: cache.messageWindowBySession,
+                ...pickPrunedExtraCaches(cache)
               };
             });
           }

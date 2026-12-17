@@ -53,6 +53,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
 }) => {
   const locale = useDesktopStore((s) => s.locale);
   const cwd = useDesktopStore((s) => s.cwd);
+  const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const gitStatus = useDesktopStore((s) => s.gitStatus);
   const gitDiff = useDesktopStore((s) => s.gitDiff);
   const reviewComments = useDesktopStore((s) => s.reviewComments);
@@ -207,6 +208,11 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
 
   const activeFilePath = selectedFilePath ?? processedFiles[0]?.path ?? null;
 
+  useEffect(() => {
+    setDraft(null);
+    setCommentBody("");
+  }, [activeSessionId]);
+
   const openDraftForLine = (filePath: string, side: "old" | "new", lineNum: number | null, content: string) => {
     if (lineNum === null) return;
     setDraft({ filePath, side, line: lineNum, codeSnippet: content });
@@ -216,7 +222,10 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   const submitDraft = (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft || !commentBody.trim()) return;
-    addReviewComment({ filePath: draft.filePath, side: draft.side, line: draft.line, body: commentBody.trim(), codeSnippet: draft.codeSnippet });
+    addReviewComment(
+      { filePath: draft.filePath, side: draft.side, line: draft.line, body: commentBody.trim(), codeSnippet: draft.codeSnippet },
+      activeSessionId ?? undefined
+    );
     setDraft(null);
     setCommentBody("");
   };
@@ -326,7 +335,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
       onCommentBodyChange={setCommentBody}
       onCancelDraft={() => setDraft(null)}
       onSubmitDraft={submitDraft}
-      onRemoveComment={removeReviewComment}
+      onRemoveComment={(id) => removeReviewComment(id, activeSessionId ?? undefined)}
     />
   );
 
@@ -762,7 +771,13 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
           </span>
           <button
             type="button"
-            onClick={() => void sendPrompt(t("ccs.changes.reviewPrompt"))}
+            onClick={() =>
+              void sendPrompt(
+                t("ccs.changes.reviewPrompt"),
+                undefined,
+                activeSessionId ? { targetSessionId: activeSessionId } : undefined
+              )
+            }
             className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
           >
             <Send className="h-3 w-3" />

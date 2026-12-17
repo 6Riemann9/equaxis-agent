@@ -1121,7 +1121,7 @@ export const ChatModeView: React.FC = () => {
                 outerProgrammaticRef.current = false;
               }}
               onContextMenu={contextMenu.handleContextMenu}
-              className="flex-1 overflow-y-auto px-6 [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]"
+              className="min-h-0 flex-1 overflow-y-auto px-6 [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]"
             >
         <LoadOlderMessagesBanner
           windowMeta={windowMeta}
@@ -1235,7 +1235,7 @@ export const ChatModeView: React.FC = () => {
         onRevokeSessionRule={revokeSessionApprovalRule}
       />
 
-      <div className="shrink-0 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)] to-transparent px-6 pt-2 pb-5">
+      <div className="shrink-0 bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)] to-transparent px-6 pt-2 pb-3">
         <TodoProgressDock sessionId={activeSessionId} widthClass={widthClass} className="mb-2" />
         {composerNode}
       </div>

@@ -15,7 +15,7 @@ import type {
 import { getDesktopClient } from "../../lib/client";
 import { shouldAutoCollapseDiffFile } from "../../lib/diff-limits";
 import { translate, type Locale } from "../../lib/i18n";
-import { commitSessionCacheUpdate } from "../../store/slices/session-cache-helpers";
+import { commitSessionCacheUpdate, pickPrunedExtraCaches } from "../../store/slices/session-cache-helpers";
 import { useDesktopStore } from "../../store/useDesktopStore";
 
 /** 回滚模式：仅回滚工作区代码，或代码与对话历史同步回滚 */
@@ -96,6 +96,7 @@ export function applySessionRewindResultToStore(
         messagesBySession: cache.messagesBySession,
         sessionAccessOrder: cache.sessionAccessOrder,
         messageWindowBySession: cache.messageWindowBySession,
+        ...pickPrunedExtraCaches(cache),
         sessions: nextSessions
       };
     });
@@ -119,7 +120,8 @@ export function applySessionRewindResultToStore(
       return {
         messagesBySession: cache.messagesBySession,
         sessionAccessOrder: cache.sessionAccessOrder,
-        messageWindowBySession: cache.messageWindowBySession
+        messageWindowBySession: cache.messageWindowBySession,
+        ...pickPrunedExtraCaches(cache)
       };
     });
   }

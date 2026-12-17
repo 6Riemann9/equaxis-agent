@@ -8,7 +8,7 @@ import type {
 } from "@shared/protocol";
 import { getDesktopClient } from "../../lib/client";
 import { sanitizeUserFacingError } from "../../lib/sanitize-notice";
-import { commitSessionCacheUpdate } from "./session-cache-helpers";
+import { commitSessionCacheUpdate, pickPrunedExtraCaches } from "./session-cache-helpers";
 import { paLoadRemoteFilesOp, paOpenRemoteFileOp } from "./pa-remote-files-ops";
 import {
   APPROVAL_RESOLUTION_TTL_MS,
@@ -101,16 +101,22 @@ export function scheduleLocalSessionsRefresh(
             latest.streamingSessionIds.includes(detail.session.id) ||
             existing.some((m) => m.streaming);
           if (!isStreaming) {
-            set((state) =>
-              commitSessionCacheUpdate({
+            set((state) => {
+              const cache = commitSessionCacheUpdate({
                 state,
                 sessionId: detail.session.id,
                 messages: detail.messages,
                 preserveNonEmptyMemory: true,
                 touch: true,
                 prune: true
-              })
-            );
+              });
+              return {
+                messagesBySession: cache.messagesBySession,
+                sessionAccessOrder: cache.sessionAccessOrder,
+                messageWindowBySession: cache.messageWindowBySession,
+                ...pickPrunedExtraCaches(cache)
+              };
+            });
             return;
           }
           if (reason === "pa_dispatch") {
@@ -140,15 +146,21 @@ export function scheduleLocalSessionsRefresh(
                 );
                 if (insertIdx >= 0) nextMsgs.splice(insertIdx, 0, lastPersistedUser);
                 else nextMsgs.push(lastPersistedUser);
-                set((state) =>
-                  commitSessionCacheUpdate({
+                set((state) => {
+                  const cache = commitSessionCacheUpdate({
                     state,
                     sessionId: detail.session.id,
                     messages: nextMsgs,
                     touch: true,
                     prune: true
-                  })
-                );
+                  });
+                  return {
+                    messagesBySession: cache.messagesBySession,
+                    sessionAccessOrder: cache.sessionAccessOrder,
+                    messageWindowBySession: cache.messageWindowBySession,
+                    ...pickPrunedExtraCaches(cache)
+                  };
+                });
               }
             }
           }

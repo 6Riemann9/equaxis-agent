@@ -1,7 +1,7 @@
 import { StarterActions } from "./composer/StarterActions";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CornerDownLeft, ListPlus, Square } from "lucide-react";
-import { COWORK_ENABLED, type FileSearchMatch, type MidTurnSendMode } from "@shared/protocol";
+import { COWORK_ENABLED, type FileSearchMatch, type InlineReviewComment, type MidTurnSendMode } from "@shared/protocol";
 import { useIsSessionAborting } from "../lib/abort-state";
 import { useQuickEntryFocus } from "../hooks/useQuickEntryFocus";
 import { getDesktopClient } from "../lib/client";
@@ -47,6 +47,7 @@ export { MessageAttachmentsList };
 export { executeComposerSubmit, type ComposerSubmitDeps };
 
 const EMPTY_ATTACHMENTS: ComposerAttachment[] = [];
+const EMPTY_REVIEW_COMMENTS: InlineReviewComment[] = [];
 
 export interface ComposerBoxProps {
   sessionId?: string;
@@ -82,6 +83,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
   const slashCommands = useDesktopStore((s) => s.slashCommands);
   const permissionNotice = useDesktopStore((s) => s.permissionNotice);
   const reviewComments = useDesktopStore((s) => s.reviewComments);
+  const reviewCommentsBySession = useDesktopStore((s) => s.reviewCommentsBySession);
   const storeComposerDraft = useDesktopStore((s) => s.composerDraft);
   const storeAttachments = useDesktopStore((s) => s.composerAttachments);
   const composerDraftsBySession = useDesktopStore((s) => s.composerDraftsBySession);
@@ -244,8 +246,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [settingsOpen, commandPaletteOpen, isExternalSession, effectiveSessionId]);
 
-  // 输入框内容变更时自适应高度（空草稿短路锁定 32px，避免窄分屏长 placeholder 折行撑高 20px）
-  useEffect(() => {
+  // 输入框内容变更时自适应高度（空草稿短路锁定 32px，随视口高度按比例收紧上限以免小窗顶飞底部控件）
+  const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     if (!composerDraft) {
@@ -253,9 +255,23 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
       return;
     }
     el.style.height = "auto";
-    const nextHeight = Math.min(Math.max(el.scrollHeight, 32), 200);
+    const viewportCap =
+      typeof window !== "undefined" && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+        ? Math.min(200, Math.max(84, Math.floor(window.innerHeight * 0.16)))
+        : 200;
+    const nextHeight = Math.min(Math.max(el.scrollHeight, 32), viewportCap);
     el.style.height = `${nextHeight}px`;
   }, [composerDraft, textareaRef]);
+
+  useEffect(() => {
+    syncTextareaHeight();
+  }, [syncTextareaHeight]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.addEventListener("resize", syncTextareaHeight);
+    return () => window.removeEventListener("resize", syncTextareaHeight);
+  }, [syncTextareaHeight]);
 
   const allCommands = useMemo(
     () => mergeSlashCommands(getBuiltinSlashCommands(locale), slashCommands),
@@ -553,7 +569,12 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
     [activeMessages, settings.profile.globalInstructions, settings.cowork.globalInstructions, composerDraft, attachments, activeModelObj?.contextWindow]
   );
 
-  const activeComments = mode === "chat" ? [] : reviewComments;
+  const activeComments =
+    mode === "chat"
+      ? EMPTY_REVIEW_COMMENTS
+      : isExternalSession && effectiveSessionId
+        ? reviewCommentsBySession?.[effectiveSessionId] ?? EMPTY_REVIEW_COMMENTS
+        : reviewComments;
   const canSubmit = Boolean(
     composerDraft.trim() || activeComments.length > 0 || attachments.length > 0
   );
@@ -633,8 +654,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
             activeComments={activeComments}
             locale={locale}
             onRemoveAttachment={(id) => updateAttachments((prev) => prev.filter((item) => item.id !== id))}
-            onRemoveReviewComment={removeReviewComment}
-            onClearReviewComments={clearReviewComments}
+            onRemoveReviewComment={(id) => removeReviewComment(id, targetDraftSessionArg)}
+            onClearReviewComments={() => clearReviewComments(targetDraftSessionArg)}
           />
 
           <div className="flex items-end gap-1.5 px-2 py-1.5">
@@ -643,7 +664,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
               onToggle={() => setOpenMenu(openMenu === "plus" ? null : "plus")}
             />
 
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            <div className="flex max-h-[min(19vh,220px)] min-w-0 flex-1 flex-wrap items-center gap-1.5 overflow-y-auto overscroll-contain">
               <ComposerInlineTokens
                 tokens={inlineTokens}
                 locale={locale}
@@ -685,8 +706,8 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                     : t("composerPlaceholder"))
                 }
                 style={inlineTokens.length > 0 ? { minWidth: "120px" } : undefined}
-                className={`max-h-[200px] min-h-[32px] min-w-0 flex-1 resize-none bg-transparent py-1 text-[13.5px] leading-[22px] text-[var(--text-primary)] placeholder:truncate placeholder:text-[var(--text-muted)] outline-none ${
-                  composerDraft ? "" : "overflow-hidden"
+                className={`max-h-[min(16vh,200px)] min-h-[32px] min-w-0 flex-1 resize-none bg-transparent py-1 text-[13.5px] leading-[22px] text-[var(--text-primary)] placeholder:truncate placeholder:text-[var(--text-muted)] outline-none ${
+                  composerDraft ? "overflow-y-auto" : "overflow-hidden"
                 }`}
               />
             </div>
