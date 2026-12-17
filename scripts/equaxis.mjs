@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 
-import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -20,7 +19,9 @@ import {
   checkExtensionContracts,
   extensionPaths,
   formatExtensionContractReport,
-  readInstalledPiVersion
+  readInstalledPiVersion,
+  resolveInvocationRoot,
+  resolvePiEntry
 } from "../src/extension-compat.mjs";
 import { detectTerminalCapabilities, renderCallout, renderErrorBox } from "../src/cli-terminal.mjs";
 import { resolveRuntimeRoot } from "../src/runtime-root.mjs";
@@ -59,15 +60,11 @@ function readPackageVersion() {
 }
 
 const projectRoot = findProjectRoot(process.cwd());
-let cachedPiEntry = null;
+const invocationRoot = resolveInvocationRoot();
+let cachedPiEntry;
 function getPiEntry() {
-  if (cachedPiEntry) return cachedPiEntry;
-  try {
-    cachedPiEntry = createRequire(import.meta.url).resolve("@earendil-works/pi-coding-agent/dist/cli.js");
-  } catch {
-    // catch-ok: 若模块解析受限，回退至本地 node_modules 目录路径并由 doctor 检查其存在性。
-    cachedPiEntry = path.join(packageRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
-  }
+  if (cachedPiEntry !== undefined) return cachedPiEntry;
+  cachedPiEntry = resolvePiEntry({ runtimeRoot: computeRuntimeRoot(), packageRoot, invocationRoot }) ?? "";
   return cachedPiEntry;
 }
 
@@ -200,7 +197,7 @@ if (metaCommand?.kind === "version") {
   process.stdout.write(
     renderCliVersion({
       version: readPackageVersion(),
-      runtimeVersion: readInstalledPiVersion(computeRuntimeRoot()),
+      runtimeVersion: readInstalledPiVersion(computeRuntimeRoot(), { packageRoot, invocationRoot }) ?? null,
       nodeVersion: process.versions.node,
       json: metaCommand.json,
       caps
@@ -265,7 +262,8 @@ async function buildDoctorReportNow() {
     runtimeRoot: computeRuntimeRoot(),
     cwd: process.cwd(),
     env: process.env,
-    piEntry: getPiEntry(),
+    invocationRoot,
+    piEntry: getPiEntry() || undefined,
     unifiedConfig
   });
   return applyEffectiveProfileToDoctorReport(rawReport, runtimeProfile, profileSource, unifiedConfig);
@@ -585,7 +583,7 @@ try {
       projectRoot,
       runtimeRoot: computeRuntimeRoot(),
       runtimeProfile,
-      piEntry: getPiEntry(),
+      piEntry: getPiEntry() || undefined,
       cliPath: fileURLToPath(import.meta.url),
       cliArgs: acpCli.passthroughArgs
     });
@@ -614,9 +612,9 @@ try {
 }
 
 const runtimeRoot = computeRuntimeRoot();
-const piEntry = getPiEntry();
+const piEntry = getPiEntry() || undefined;
 const { runStartupPreflight } = await import("../src/startup-preflight.mjs");
-const startup = runStartupPreflight({ projectRoot, runtimeRoot, cwd: process.cwd(), env: process.env, piEntry, unifiedConfig });
+const startup = runStartupPreflight({ projectRoot, runtimeRoot, cwd: process.cwd(), env: process.env, invocationRoot, piEntry, unifiedConfig });
 if (!startup.ok) {
   await writeFormatted(cliArgsWithoutProfile.includes("--json"), await buildDoctorReportNow(), "formatPrettyDoctorReport", { stream: process.stderr, streamCaps: errCaps });
   process.exit(1);
@@ -624,6 +622,8 @@ if (!startup.ok) {
 
 const extensionContracts = startup.extensionContracts ?? checkExtensionContracts({
   projectRoot: runtimeRoot,
+  packageRoot,
+  invocationRoot,
   manifestPath: path.resolve(runtimeRoot, unifiedConfig.extensions.manifest)
 });
 if (!extensionContracts.ok) {
@@ -771,7 +771,11 @@ if (!isStructuredLaunch) {
   titlePreloadArgs = ["--import", pathToFileURL(path.join(packageRoot, "src", "tui", "equaxis-title-preload.mjs")).href];
 }
 
-const resolvedPiEntry = process.env.EQUAXIS_PI_ENTRY?.trim() || piEntry;
+const resolvedPiEntry = process.env.EQUAXIS_PI_ENTRY?.trim() || piEntry || "";
+if (!resolvedPiEntry) {
+  process.stderr.write(`${renderErrorBox("Failed to start Equaxis", "Missing @earendil-works/pi-coding-agent CLI entry.", ["equaxis doctor"], errCaps)}\n`);
+  process.exit(1);
+}
 if (!cliArgsWithoutProfile.includes("--pi-help") && !cliArgsWithoutProfile.includes("--list-models")) {
   ensureGitInfoExcludeRules(process.cwd(), { ownPackageRoot: packageRoot });
   ensureGitInfoExcludeRules(projectRoot, { ownPackageRoot: packageRoot });

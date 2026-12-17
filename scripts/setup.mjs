@@ -14,6 +14,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSyncManaged } from "#sandbox/spawn-managed";
 import { loadEquaxisConfig } from "../src/equaxis-config.mjs";
+import { resolvePiEntry, resolvePiPackage } from "../src/extension-compat.mjs";
 import { formatDoctorReport, runDoctor } from "../src/runtime-doctor.mjs";
 
 const defaultProjectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -77,14 +78,12 @@ export function runSetup(options = {}) {
     }
   };
 
-  const hasNodeModules = fs.existsSync(
-    path.join(projectRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js")
-  );
+  const hasNodeModules = Boolean(resolvePiEntry({ runtimeRoot: projectRoot, packageRoot: projectRoot }));
   const vendorRoot = path.join(projectRoot, ".pi", "extensions", "vendor", "my-pi-setup");
   const vendorInstalled =
     fs.existsSync(path.join(vendorRoot, "node_modules")) ||
-    (fs.existsSync(path.join(projectRoot, "node_modules", "effect")) &&
-      fs.existsSync(path.join(projectRoot, "node_modules", "typebox")));
+    (Boolean(resolvePiPackage("effect", [projectRoot])) &&
+      Boolean(resolvePiPackage("typebox", [projectRoot])));
   const desktopDir = path.join(projectRoot, "desktop");
   const desktopDistBuilt = fs.existsSync(path.join(desktopDir, "dist", "main", "index.mjs"));
   const nativeExe = platform === "win32" ? "equaxis-native.exe" : "equaxis-native";

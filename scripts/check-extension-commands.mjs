@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
+import { PI_CORE_PACKAGE, resolvePiPackage } from "../src/extension-compat.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PI_PKG_REL = path.join("node_modules", "@earendil-works", "pi-coding-agent");
@@ -47,6 +48,13 @@ function normalizePosix(relPath) {
 }
 
 function resolvePiDistBase(repoRoot) {
+  const resolvedPkg = resolvePiPackage(PI_CORE_PACKAGE, [repoRoot, DEFAULT_ROOT]);
+  if (resolvedPkg) {
+    const distDir = path.join(resolvedPkg.packageDir, "dist");
+    if (fs.existsSync(path.join(distDir, "core", "slash-commands.js"))) {
+      return distDir;
+    }
+  }
   const candidates = [
     path.join(path.resolve(repoRoot), PI_PKG_REL, "dist"),
     path.join(DEFAULT_ROOT, PI_PKG_REL, "dist")

@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { loadEquaxisConfig } from "./equaxis-config.mjs";
-import { checkExtensionContracts, readInstalledPiVersion } from "./extension-compat.mjs";
+import { checkExtensionContracts, inspectPiInstallation } from "./extension-compat.mjs";
 import { isRuntimeProfile, profileExtensionSelection } from "./runtime-profiles.mjs";
 import { ownPackageRoot, resolveRuntimeRoot } from "./runtime-root.mjs";
 
@@ -22,10 +22,16 @@ export function buildPreflightContext(options = {}) {
     ? path.resolve(options.runtimeRoot)
     : resolveRuntimeRoot(projectRoot, packageRoot);
   const nodeVersion = options.nodeVersion ?? process.versions.node;
-  const piVersion =
-    options.piVersion ??
-    readInstalledPiVersion(runtimeRoot) ??
-    readInstalledPiVersion(packageRoot);
+  const piResolution = inspectPiInstallation({
+    runtimeRoot,
+    packageRoot,
+    invocationRoot: options.invocationRoot,
+    allowPackageFallback: options.allowPackageFallback,
+    piEntry: options.piEntry,
+    piVersion: options.piVersion,
+    expectedVersion: options.expectedPiVersion
+  });
+  const piVersion = options.piVersion ?? piResolution.piVersion ?? undefined;
 
   return {
     projectRoot,
@@ -33,9 +39,14 @@ export function buildPreflightContext(options = {}) {
     env,
     packageRoot,
     runtimeRoot,
+    invocationRoot: options.invocationRoot,
+    allowPackageFallback: options.allowPackageFallback,
     nodeVersion,
     piVersion,
+    piVersionOverride: options.piVersion,
     piEntryOverride: options.piEntry,
+    expectedPiVersion: options.expectedPiVersion,
+    piResolution,
     preloadedUnifiedConfig: options.unifiedConfig ?? null,
     unifiedConfig: null,
     extensionContracts: null
@@ -137,6 +148,8 @@ export function createPreflightProbes() {
         const manifestRel = c.unifiedConfig.extensions?.manifest ?? ".pi/extensions/contracts.json";
         const report = checkExtensionContracts({
           projectRoot: c.runtimeRoot,
+          packageRoot: c.packageRoot,
+          invocationRoot: c.invocationRoot,
           manifestPath: path.resolve(c.runtimeRoot, manifestRel),
           piVersion: c.piVersion
         });
@@ -145,7 +158,11 @@ export function createPreflightProbes() {
         const detail = report.ok
           ? `Runtime ${report.piVersion ?? "unknown"}; ${report.contracts.length} contracts${warnings ? `; ${warnings} warnings` : ""}`
           : report.errors.map((e) => e.message).join("; ");
-        return { ok: report.ok, detail };
+        return {
+          ok: report.ok,
+          ...(report.ok && warnings > 0 ? { warning: true } : {}),
+          detail
+        };
       }
     },
     {
@@ -153,21 +170,33 @@ export function createPreflightProbes() {
       name: "Core runtime dependency",
       category: "runtime",
       checkFn(c) {
-        const piEntry =
-          c.piEntryOverride ??
-          path.join(c.runtimeRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
-        const fallbackEntry = path.join(
-          c.packageRoot,
-          "node_modules",
-          "@earendil-works",
-          "pi-coding-agent",
-          "dist",
-          "cli.js"
-        );
-        const present = Boolean(c.piVersion) && (fs.existsSync(piEntry) || fs.existsSync(fallbackEntry));
+        const resolution = inspectPiInstallation({
+          runtimeRoot: c.runtimeRoot,
+          packageRoot: c.packageRoot,
+          invocationRoot: c.invocationRoot,
+          allowPackageFallback: c.allowPackageFallback,
+          piEntry: c.piEntryOverride,
+          piVersion: c.piVersionOverride,
+          expectedVersion: c.expectedPiVersion,
+          manifestPiRange: c.extensionContracts?.manifest?.piRange
+        });
+        c.piResolution = resolution;
+        if (!resolution.ok) {
+          return {
+            ok: false,
+            detail: resolution.errors.join("; ") || "run npm install"
+          };
+        }
+        if (resolution.warning) {
+          return {
+            ok: true,
+            warning: true,
+            detail: `installed (${resolution.piVersion}; ${resolution.warnings.join("; ")})`
+          };
+        }
         return {
-          ok: present,
-          detail: present ? `installed (${c.piVersion})` : "run npm install"
+          ok: true,
+          detail: `installed (${resolution.piVersion})`
         };
       }
     }
@@ -182,6 +211,7 @@ function normalizeCheckOutcome(probe, raw) {
       name: String(raw.name ?? probe.name),
       status: ok,
       ok,
+      ...(raw.warning === true ? { warning: true } : {}),
       detail: String(raw.detail ?? (ok ? "ok" : "failed")),
       category: String(raw.category ?? probe.category)
     };

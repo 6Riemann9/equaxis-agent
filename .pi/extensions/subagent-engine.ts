@@ -11,6 +11,7 @@ import { SubagentStateStore } from "../../src/subagent-state-store.mjs";
 import { buildRolePrompt, roleTools } from "../../src/role-templates.mjs";
 import { createDeferredResultDelivery } from "../../src/deferred-result-delivery.mjs";
 import { readDesktopPermissionMode } from "../../src/harness/permission-cli.mjs";
+import { resolvePiEntry } from "../../src/extension-compat.mjs";
 
 interface SubagentEngineConfig {
   enabled: boolean;
@@ -54,7 +55,7 @@ const resultSchemaParameter = Type.Optional(Type.Object({}, {
 
 // packageRoot: resolves the bundled Pi CLI entry point (always from this file's location).
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const defaultPiEntry = path.join(
+const fallbackPiEntry = path.join(
   packageRoot,
   "node_modules",
   "@earendil-works",
@@ -62,6 +63,7 @@ const defaultPiEntry = path.join(
   "dist",
   "cli.js"
 );
+const defaultPiEntry = resolvePiEntry({ packageRoot }) ?? fallbackPiEntry;
 
 // Content truncation limit matching vendored subagent extension.
 const RESULT_OUTPUT_MAX_BYTES = 24000;
