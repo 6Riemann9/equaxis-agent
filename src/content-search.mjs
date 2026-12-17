@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,60 +34,203 @@ function truncateLineText(line, maxChars = DEFAULT_MAX_LINE_CHARS) {
   return { text: `${str.slice(0, maxChars)}... [truncated]`, truncated: true };
 }
 
-function compileJsMatchPredicate(pattern, { literal = false, ignoreCase = false } = {}) {
-  const flags = ignoreCase ? "i" : "";
-  if (literal) {
-    if (!ignoreCase) return (line) => line.includes(pattern);
-    const re = new RegExp(escapeRegExp(pattern), flags);
-    return (line) => re.test(line);
-  }
-  try {
-    const re = new RegExp(pattern, `${flags}u`);
-    return (line) => re.test(line);
-  } catch {
-    // catch-ok: 当模式含 Rust 正则特有语法时回退普通 JS 正则，若仍不兼容返回 null 拆回单条 rg
-    try {
-      const re = new RegExp(pattern, flags);
-      return (line) => re.test(line);
-    } catch {
-      // catch-ok: 非标准 JS 正则语法将拆为独立单查询 rg 执行以保证 100% 语法兼容性
-      return null;
+const RUST_SAFE_PUNCT_ESCAPES = new Set([
+  "\\", ".", "+", "*", "?", "(", ")", "[", "]", "{", "}", "^", "$", "|", "-", "/"
+]);
+
+function isJsRegexEquivalentToRust(pattern, { ignoreCase = false } = {}) {
+  if (/[\r\n]/.test(pattern)) return false;
+  if (ignoreCase && /[^\x00-\x7f]/.test(pattern)) return false;
+  if (pattern.includes("(?") || pattern.includes("[:")) return false;
+
+  let inClass = false;
+  let classStartIdx = -1;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === "\\") {
+      if (i + 1 >= pattern.length) return false;
+      const esc = pattern[i + 1];
+      if (!RUST_SAFE_PUNCT_ESCAPES.has(esc)) return false;
+      i += 1;
+      continue;
+    }
+    if (!inClass) {
+      if (ch === "[") {
+        inClass = true;
+        classStartIdx = i;
+      }
+      continue;
+    }
+    // 字符类内若出现嵌套 `[` 或 Rust 集合操作符 `&&`/`--`/`~~`，语义与 JS 不同
+    if (ch === "[") return false;
+    const isLeadingClose =
+      i === classStartIdx + 1 || (i === classStartIdx + 2 && pattern[classStartIdx + 1] === "^");
+    if (ch === "]" && !isLeadingClose) {
+      inClass = false;
+      classStartIdx = -1;
+      continue;
+    }
+    const next = pattern[i + 1];
+    if ((ch === "&" && next === "&") || (ch === "-" && next === "-") || (ch === "~" && next === "~")) {
+      return false;
     }
   }
+  return true;
+}
+
+function compileJsMatchPredicate(pattern, { literal = false, ignoreCase = false } = {}) {
+  if (literal) {
+    if (/[\r\n]/.test(pattern)) return null;
+    if (!ignoreCase) return (line) => line.includes(pattern);
+    if (/[^\x00-\x7f]/.test(pattern)) return null;
+    const re = new RegExp(escapeRegExp(pattern), "iu");
+    return (line) => re.test(line);
+  }
+  if (!isJsRegexEquivalentToRust(pattern, { ignoreCase })) {
+    return null;
+  }
+  const flags = ignoreCase ? "iu" : "u";
+  try {
+    const re = new RegExp(pattern, flags);
+    return (line) => re.test(line);
+  } catch {
+    // catch-ok: 非标准 JS 正则语法将拆为独立单查询 rg 执行以保证 100% 语法兼容性
+    return null;
+  }
+}
+
+function hasBinaryNullByte(filePath, probeBytes = 8192) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(probeBytes);
+    const bytesRead = fs.readSync(fd, buf, 0, probeBytes, 0);
+    return buf.subarray(0, bytesRead).includes(0);
+  } catch {
+    // catch-ok: 无法探针读取的文件交由 rg 自行判定或报错
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // catch-ok: 忽略探测句柄关闭错误
+      }
+    }
+  }
+}
+
+function isRunnableFile(filePath, platform = process.platform) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    // catch-ok: 路径不可访问或无执行权限时视为不可用候选
+    return false;
+  }
+}
+
+function resolveExecutableOnPath(commandName, env = process.env, platform = process.platform) {
+  const rawName = String(commandName ?? "").trim();
+  if (!rawName || rawName.includes("/") || rawName.includes("\\")) return null;
+  const pathEnv = env?.PATH ?? env?.Path ?? "";
+  if (!pathEnv) return null;
+
+  const hasExt = Boolean(path.extname(rawName));
+  let candidates;
+  if (platform === "win32") {
+    if (hasExt) {
+      candidates = [rawName];
+    } else {
+      const rawPathext = String(env?.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+        .split(";")
+        .map((ext) => ext.trim())
+        .filter(Boolean);
+      const exts = [".EXE", ...rawPathext.filter((ext) => ext.toUpperCase() !== ".EXE")];
+      candidates = [...exts.map((ext) => `${rawName}${ext}`), rawName];
+    }
+  } else {
+    candidates = [rawName];
+  }
+
+  for (const rawDir of String(pathEnv).split(path.delimiter)) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, "$1");
+    if (!dir) continue;
+    for (const fileName of candidates) {
+      const cand = path.join(dir, fileName);
+      if (isRunnableFile(cand, platform)) {
+        return path.resolve(cand);
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 解析系统中可用的 ripgrep (`rg`) 可执行文件详情（返回绝对路径与来源模式，纯只读/零网络）。
+ */
+export function resolveRgBinaryInfo({
+  rgPath,
+  env = process.env,
+  repoRoot = DEFAULT_REPO_ROOT,
+  platform = process.platform
+} = {}) {
+  const explicit = rgPath?.trim() || env?.EQUAXIS_RG_BIN?.trim();
+  if (explicit) {
+    const hasSep = explicit.includes("/") || explicit.includes("\\");
+    if (isRunnableFile(explicit, platform)) {
+      return { binaryPath: path.resolve(explicit), mode: "explicit" };
+    }
+    if (!hasSep) {
+      const viaPath = resolveExecutableOnPath(explicit, env, platform);
+      if (viaPath) {
+        return { binaryPath: viaPath, mode: "explicit-path" };
+      }
+    }
+    return { binaryPath: null, mode: "missing", missingTarget: explicit };
+  }
+
+  const exeName = platform === "win32" ? "rg.exe" : "rg";
+  const hasCustomEnv = Boolean(env && env !== process.env);
+  const homeDir = hasCustomEnv
+    ? (platform === "win32" ? (env.USERPROFILE || env.HOME || null) : (env.HOME || env.USERPROFILE || null))
+    : os.homedir();
+  const agentDirs = [
+    env?.EQUAXIS_AGENT_DIR,
+    env?.PI_CODING_AGENT_DIR,
+    env?.EQUAXIS_HOME ? path.join(env.EQUAXIS_HOME, "agent") : null,
+    homeDir ? path.join(homeDir, ".equaxis", "agent") : null,
+    homeDir ? path.join(homeDir, ".pi", "agent") : null
+  ].filter(Boolean);
+
+  for (const dir of agentDirs) {
+    const cand = path.join(String(dir), "bin", exeName);
+    if (isRunnableFile(cand, platform)) {
+      return { binaryPath: path.resolve(cand), mode: "agent-bin" };
+    }
+  }
+
+  const onPath = resolveExecutableOnPath(exeName, env, platform) || resolveExecutableOnPath("rg", env, platform);
+  if (onPath) {
+    return { binaryPath: onPath, mode: "path" };
+  }
+
+  const fallbackBin = path.join(repoRoot, "node_modules", ".bin", exeName);
+  if (isRunnableFile(fallbackBin, platform)) {
+    return { binaryPath: path.resolve(fallbackBin), mode: "node-modules" };
+  }
+  return { binaryPath: null, mode: "missing" };
 }
 
 /**
  * 解析系统中可用的 ripgrep (`rg`) 可执行文件路径（纯只读/零网络探测，避免隔离测试误触发下载）。
  */
-export function resolveRgBinary({ rgPath, env = process.env, repoRoot = DEFAULT_REPO_ROOT } = {}) {
-  const explicit = rgPath?.trim() || env?.EQUAXIS_RG_BIN?.trim();
-  if (explicit) {
-    return fs.existsSync(explicit) ? explicit : null;
-  }
-
-  const exeName = process.platform === "win32" ? "rg.exe" : "rg";
-  const agentDirs = [
-    env?.EQUAXIS_AGENT_DIR,
-    env?.PI_CODING_AGENT_DIR,
-    env?.EQUAXIS_HOME ? path.join(env.EQUAXIS_HOME, "agent") : null,
-    path.join(os.homedir(), ".equaxis", "agent"),
-    path.join(os.homedir(), ".pi", "agent")
-  ].filter(Boolean);
-
-  for (const dir of agentDirs) {
-    const cand = path.join(String(dir), "bin", exeName);
-    if (fs.existsSync(cand)) return cand;
-  }
-
-  try {
-    execFileSync(exeName, ["--version"], { stdio: "ignore", windowsHide: true, shell: false, timeout: 3000 });
-    return exeName;
-  } catch {
-    // catch-ok: PATH 中未直接暴露 rg，尝试本地 tools 目录无网探测
-  }
-
-  const fallbackBin = path.join(repoRoot, "node_modules", ".bin", exeName);
-  return fs.existsSync(fallbackBin) ? fallbackBin : null;
+export function resolveRgBinary(options = {}) {
+  return resolveRgBinaryInfo(options).binaryPath;
 }
 
 /**
@@ -97,14 +239,16 @@ export function resolveRgBinary({ rgPath, env = process.env, repoRoot = DEFAULT_
 export async function ensureRgBinary(options = {}) {
   const local = resolveRgBinary(options);
   if (local) return local;
-  if (options.offline === true || process.env.PI_OFFLINE === "1") return null;
+  const offlineEnv = (options.env ?? process.env)?.PI_OFFLINE === "1";
+  if (options.offline === true || offlineEnv) return null;
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
   const mgrPath = path.join(repoRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "utils", "tools-manager.js");
   if (!fs.existsSync(mgrPath)) return null;
   try {
     const mod = await import(pathToFileURL(mgrPath).href);
     const resolved = await mod.ensureTool?.("rg");
-    return resolved || null;
+    if (!resolved) return null;
+    return resolveRgBinary({ ...options, rgPath: resolved }) || resolved;
   } catch {
     // catch-ok: Pi tools-manager 不可用或离线时安全返回 null
     return null;
@@ -489,7 +633,7 @@ export async function disposeResidentSearchClient() {
   }
 }
 
-function finalizeRgMatchedLines(rawLines, query) {
+function finalizeRgMatchedLines(rawLines, query, resolvedId = query.id) {
   const limit = Math.max(1, Math.floor(query.limit ?? DEFAULT_LIMIT));
   const maxBytes = Math.max(512, Math.floor(query.maxBytes ?? DEFAULT_MAX_BYTES));
   const maxLineChars = Math.max(40, Math.floor(query.maxLineChars ?? DEFAULT_MAX_LINE_CHARS));
@@ -538,7 +682,7 @@ function finalizeRgMatchedLines(rawLines, query) {
   }
 
   return {
-    id: query.id,
+    id: resolvedId ?? "q1",
     ok: true,
     matches,
     matchCount,
@@ -557,7 +701,7 @@ function decodeRgTextField(field) {
   return "";
 }
 
-async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = [], signal = undefined) {
+async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = [], signal = undefined, spawnImpl = undefined) {
   const start = performance.now();
   if (signal?.aborted) {
     return group.items.map((item) => ({ id: item.id, ok: false, cancelled: true, error: "Search cancelled", matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, elapsedMs: 0 }));
@@ -566,9 +710,10 @@ async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = []
   const targetAbs = group.targetAbs;
   const isDir = group.isDir;
   const opts = group.opts;
-  const args = ["--no-config", "--json", "--line-number", "--color=never"];
+  const args = ["--no-config", "--json", "--line-number", "--color=never", "--crlf"];
   if (opts.hidden !== false) args.push("--hidden");
   if (opts.respectGitignore === false) args.push("--no-ignore");
+  else args.push("--no-require-git");
   if (opts.ignoreCase) args.push("--ignore-case");
   if (opts.literal) args.push("--fixed-strings");
   if (opts.context > 0) args.push("--context", String(opts.context));
@@ -580,8 +725,9 @@ async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = []
   for (const item of group.items) args.push("-e", item.pattern);
   args.push("--", isDir ? "." : targetAbs);
 
-  const buckets = new Map(group.items.map((item) => [item.id, []]));
+  const buckets = group.items.map(() => []);
   const rawEvents = [];
+  const skipExplicitBinary = !isDir && hasBinaryNullByte(targetAbs);
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -591,7 +737,8 @@ async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = []
       command: rgBin,
       args,
       options: { cwd: isDir ? targetAbs : path.dirname(targetAbs), stdio: ["ignore", "pipe", "pipe"], windowsHide: true, shell: false },
-      label: "equaxis-rg-batch"
+      label: "equaxis-rg-batch",
+      ...(spawnImpl ? { spawnImpl } : {})
     });
     const rl = createInterface({ input: child.stdout });
     const cleanup = () => {
@@ -627,10 +774,13 @@ async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = []
       const rawPath = decodeRgTextField(ev.data?.path);
       const lineNum = ev.data?.line_number;
       if (!rawPath || typeof lineNum !== "number") return;
+      const resolvedAbs = isDir ? path.resolve(targetAbs, rawPath) : targetAbs;
       const file = isDir
-        ? normalizeSlashes(path.relative(targetAbs, path.resolve(targetAbs, rawPath)))
+        ? normalizeSlashes(path.relative(targetAbs, resolvedAbs))
         : path.basename(targetAbs);
-      if (isDir && isProtectedRelPath(file, protectPaths)) return;
+      const relFromRoot = normalizeSlashes(path.relative(rootDir, resolvedAbs));
+      if (isProtectedRelPath(relFromRoot, protectPaths)) return;
+      if (skipExplicitBinary) return;
       const text = decodeRgTextField(ev.data?.lines).replace(/\r?\n?$/, "");
       rawEvents.push({ file, line: lineNum, text, isMatch: ev.type === "match" });
     });
@@ -656,7 +806,7 @@ async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = []
         if (group.items.length > 1) {
           void Promise.all(
             group.items.map((item) =>
-              runRgGroup({ targetAbs, isDir, opts, items: [item] }, rgBin, rootDir, protectGlobs, protectPaths, signal)
+              runRgGroup({ targetAbs, isDir, opts, items: [item] }, rgBin, rootDir, protectGlobs, protectPaths, signal, spawnImpl)
             )
           ).then((chunks) => finish(chunks.flat()));
           return;
@@ -667,23 +817,27 @@ async function runRgGroup(group, rgBin, rootDir, protectGlobs, protectPaths = []
       }
       if (group.items.length === 1) {
         const only = group.items[0];
-        finish([{ ...finalizeRgMatchedLines(rawEvents, only.raw), elapsedMs }]);
+        finish([{ ...finalizeRgMatchedLines(rawEvents, only.raw, only.id), elapsedMs }]);
         return;
       }
-      // 重叠模式保留各自归属：按每个子查询独立 matcher 对命中的行精确分发
+      // 重叠模式与重复 ID 均按组内位置下标精确归属：严禁以 id 建桶以免同 ID 相互污染
       for (const ev of rawEvents) {
         if (!ev.isMatch) continue;
-        for (const item of group.items) {
-          if (item.matcher(ev.text)) buckets.get(item.id).push({ file: ev.file, line: ev.line, text: ev.text, isMatch: true });
+        for (let idx = 0; idx < group.items.length; idx += 1) {
+          const item = group.items[idx];
+          if (item.matcher(ev.text)) buckets[idx].push({ file: ev.file, line: ev.line, text: ev.text, isMatch: true });
         }
       }
-      finish(group.items.map((item) => ({ ...finalizeRgMatchedLines(buckets.get(item.id), item.raw), elapsedMs })));
+      finish(group.items.map((item, idx) => ({ ...finalizeRgMatchedLines(buckets[idx], item.raw, item.id), elapsedMs })));
     });
   });
 }
 
 /**
- * 单进程多 `-e` `rg` 对照/降级批量检索实现（不同范围/选项分桶受控并发，重叠模式独立归属）。
+ * 单进程多 `-e` `rg` 对照/降级批量检索实现：
+ * - 不同范围/选项按组受控并发；
+ * - 重复 `id` 允许存在并按输入下标（`index`）独立归属；
+ * - 显式单文件 `path` 优先于 `glob`（遵循 ripgrep CLI 契约，无效 `glob` 仍报错，`protectPaths` 仍强拦截）。
  */
 export async function runSingleProcessRgBatch(params, options = {}) {
   const start = performance.now();
@@ -713,6 +867,13 @@ export async function runSingleProcessRgBatch(params, options = {}) {
       continue;
     }
     const isDir = fs.statSync(resolvedTarget.realPath).isDirectory();
+    if (!isDir) {
+      const relFromRoot = normalizeSlashes(path.relative(cwd, resolvedTarget.realPath));
+      if (isProtectedRelPath(relFromRoot, protectPaths)) {
+        ordered[i] = { id: qId, ok: false, error: `Path excluded by protectPaths: '${relOrSub}'`, matches: [], matchCount: 0, filesMatched: 0, filesScanned: 0, truncated: false, matchLimitReached: false, linesTruncated: false, cancelled: false, elapsedMs: 0 };
+        continue;
+      }
+    }
     const ignoreCase = Boolean(q.ignoreCase);
     const literal = Boolean(q.literal);
     const context = Math.max(0, Math.min(20, Math.floor(q.context ?? 0)));
@@ -723,7 +884,7 @@ export async function runSingleProcessRgBatch(params, options = {}) {
     const canCombine = Boolean(matcher) && context === 0;
     const groupKey = canCombine
       ? JSON.stringify([resolvedTarget.realPath, isDir, glob, ignoreCase, literal, respectGitignore, hidden])
-      : `solo:${i}:${Date.now()}`;
+      : `solo:${i}`;
     if (!groups.has(groupKey)) {
       groups.set(groupKey, { targetAbs: resolvedTarget.realPath, isDir, opts: { glob, ignoreCase, literal, context, respectGitignore, hidden }, items: [] });
     }
@@ -735,7 +896,7 @@ export async function runSingleProcessRgBatch(params, options = {}) {
   async function worker() {
     while (cursor < groupList.length) {
       const grp = groupList[cursor++];
-      const resItems = await runRgGroup(grp, rgBin, cwd, protectGlobs, protectPaths, options.signal);
+      const resItems = await runRgGroup(grp, rgBin, cwd, protectGlobs, protectPaths, options.signal, options.spawnImpl);
       grp.items.forEach((item, idx) => {
         ordered[item.index] = resItems[idx];
       });
@@ -755,6 +916,9 @@ export async function runSingleProcessRgBatch(params, options = {}) {
 
 /**
  * 统一受控批量内容检索入口（逐项策略校验 + 常驻 Rust Native / 单进程多 -e rg）。
+ * 契约：
+ * - 重复 `id` 允许存在，按查询输入位置顺序独立归属、互不串桶；
+ * - 显式指定单文件 `path` 优先于 `glob`（无效 `glob` 仍报错），`protectPaths` 与工作区边界始终优先拦截。
  */
 export async function executeContentSearchBatch(params = {}, options = {}) {
   const start = performance.now();
@@ -843,7 +1007,7 @@ export async function executeContentSearchBatch(params = {}, options = {}) {
     } else {
       const rgRes = await runSingleProcessRgBatch(
         { root: cwd, queries: allowedQueries.map(({ id, rawQ }) => ({ ...rawQ, id })) },
-        { rgPath: options.rgPath, protectPaths, signal: options.signal, offline: options.offline }
+        { rgPath: options.rgPath, protectPaths, signal: options.signal, offline: options.offline, ...(options.spawnImpl ? { spawnImpl: options.spawnImpl } : {}) }
       );
       cancelled = Boolean(rgRes?.cancelled);
       allowedQueries.forEach((entry, idx) => {
@@ -861,6 +1025,7 @@ export async function executeContentSearchBatch(params = {}, options = {}) {
 
   const response = {
     ok: !cancelled,
+    cancelled: Boolean(cancelled),
     engine: effectiveEngine === "native" ? "rust-native" : "rg",
     cwd,
     results: ordered,
