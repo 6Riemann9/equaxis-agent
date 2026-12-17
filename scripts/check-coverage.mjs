@@ -15,6 +15,37 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_REPO_ROOT = path.resolve(__dirname, "..");
 export const DEFAULT_BASELINE_REL = path.join("scripts", "coverage-baseline.json");
 export const DEFAULT_MAX_DROP_PCT = 1.0;
+export const ISOLATED_DESKTOP_TESTS = new Set(["m14-wave2-search-worker.test.mjs"]);
+
+export const FOCUS_MODULE_SPECS = Object.freeze([
+  {
+    name: "browser-runtime",
+    label: "src/browser-runtime(.mjs + submodules)",
+    match: (f) => f === "src/browser-runtime.mjs" || f.startsWith("src/browser-runtime/")
+  },
+  {
+    name: "web-crawler",
+    label: "src/web-crawler(.mjs + submodules)",
+    match: (f) => f === "src/web-crawler.mjs" || f.startsWith("src/web-crawler/")
+  },
+  {
+    name: "policy",
+    label: "src/policy(.mjs + submodules)",
+    match: (f) => f === "src/policy.mjs" || f.startsWith("src/policy/")
+  },
+  {
+    name: "sandbox",
+    label: "packages/sandbox + .pi/extensions/sandbox.ts",
+    match: (f) => f.startsWith("packages/sandbox/") || f === ".pi/extensions/sandbox.ts"
+  },
+  {
+    name: "desktop",
+    label: "desktop/**",
+    match: (f) => f.startsWith("desktop/")
+  }
+]);
+
+const LCOV_DA_CACHE = new WeakMap();
 
 function round2(n) {
   return Math.round(n * 100) / 100;
@@ -28,14 +59,11 @@ function pctOf(hit, found) {
 /**
  * 将磁盘上的 `SF:` 路径规范化为相对仓库根目录的 POSIX 路径。
  */
-export function normalizeSourceFilePath(rawSf, repoRoot) {
+export function normalizeSourceFilePath(rawSf, baseDirOrRepoRoot, repoRoot = baseDirOrRepoRoot) {
   const cleaned = String(rawSf ?? "").trim();
   if (!cleaned) return "";
-  if (path.isAbsolute(cleaned)) {
-    const rel = path.relative(repoRoot, cleaned);
-    return rel.replace(/\\/g, "/");
-  }
-  return cleaned.replace(/\\/g, "/").replace(/^\.\//, "");
+  const absTarget = path.isAbsolute(cleaned) ? cleaned : path.resolve(baseDirOrRepoRoot, cleaned);
+  return path.relative(repoRoot, absTarget).replace(/\\/g, "/");
 }
 
 /**
@@ -82,30 +110,31 @@ export function resolveModuleGroup(normRelPath) {
 }
 
 /**
- * 解析 LCOV 文本产出文件级统计明细。
+ * 解析 LCOV 文本产出文件级统计明细（支持多域相对基址归并到同一 repoRoot）。
  */
-export function parseLcov(lcovText, repoRoot = DEFAULT_REPO_ROOT) {
+export function parseLcov(lcovText, baseDir = DEFAULT_REPO_ROOT, repoRoot = baseDir) {
   const files = new Map();
   let current = null;
+  let currentDa = null;
 
   const commitCurrent = () => {
     if (!current) return;
     if (!isTrackableSourceFile(current.file)) {
       current = null;
+      currentDa = null;
       return;
     }
     const prev = files.get(current.file);
     if (!prev) {
+      if (currentDa && currentDa.size > 0) {
+        LCOV_DA_CACHE.set(current, currentDa);
+      }
       files.set(current.file, current);
     } else {
-      prev.linesFound = Math.max(prev.linesFound, current.linesFound);
-      prev.linesHit = Math.max(prev.linesHit, current.linesHit);
-      prev.branchesFound = Math.max(prev.branchesFound, current.branchesFound);
-      prev.branchesHit = Math.max(prev.branchesHit, current.branchesHit);
-      prev.functionsFound = Math.max(prev.functionsFound, current.functionsFound);
-      prev.functionsHit = Math.max(prev.functionsHit, current.functionsHit);
+      mergeIntoFileRecord(prev, current, currentDa);
     }
     current = null;
+    currentDa = null;
   };
 
   for (const rawLine of String(lcovText ?? "").split(/\r?\n/)) {
@@ -113,7 +142,7 @@ export function parseLcov(lcovText, repoRoot = DEFAULT_REPO_ROOT) {
     if (!line) continue;
     if (line.startsWith("SF:")) {
       commitCurrent();
-      const norm = normalizeSourceFilePath(line.slice(3), repoRoot);
+      const norm = normalizeSourceFilePath(line.slice(3), baseDir, repoRoot);
       current = {
         file: norm,
         module: resolveModuleGroup(norm),
@@ -124,6 +153,7 @@ export function parseLcov(lcovText, repoRoot = DEFAULT_REPO_ROOT) {
         functionsFound: 0,
         functionsHit: 0
       };
+      currentDa = new Map();
       continue;
     }
     if (line === "end_of_record") {
@@ -134,7 +164,19 @@ export function parseLcov(lcovText, repoRoot = DEFAULT_REPO_ROOT) {
     const colon = line.indexOf(":");
     if (colon === -1) continue;
     const key = line.slice(0, colon);
-    const val = Number.parseInt(line.slice(colon + 1), 10);
+    const payload = line.slice(colon + 1);
+    if (key === "DA") {
+      const comma = payload.indexOf(",");
+      if (comma !== -1) {
+        const lineNo = Number.parseInt(payload.slice(0, comma), 10);
+        const hits = Number.parseInt(payload.slice(comma + 1), 10);
+        if (Number.isFinite(lineNo) && Number.isFinite(hits)) {
+          currentDa.set(lineNo, Math.max(0, (currentDa.get(lineNo) ?? 0) + hits));
+        }
+      }
+      continue;
+    }
+    const val = Number.parseInt(payload, 10);
     if (!Number.isFinite(val)) continue;
     switch (key) {
       case "LF":
@@ -164,6 +206,48 @@ export function parseLcov(lcovText, repoRoot = DEFAULT_REPO_ROOT) {
   return [...files.values()].sort((a, b) => a.file.localeCompare(b.file));
 }
 
+function mergeIntoFileRecord(target, incoming, incomingDa = LCOV_DA_CACHE.get(incoming)) {
+  const prevDa = LCOV_DA_CACHE.get(target);
+  if (prevDa && prevDa.size > 0 && incomingDa && incomingDa.size > 0) {
+    for (const [lineNo, hits] of incomingDa.entries()) {
+      prevDa.set(lineNo, (prevDa.get(lineNo) ?? 0) + hits);
+    }
+    let hitLines = 0;
+    for (const hits of prevDa.values()) {
+      if (hits > 0) hitLines += 1;
+    }
+    target.linesFound = Math.max(target.linesFound, incoming.linesFound, prevDa.size);
+    target.linesHit = Math.min(target.linesFound, Math.max(hitLines, target.linesHit, incoming.linesHit));
+  } else {
+    target.linesFound = Math.max(target.linesFound, incoming.linesFound);
+    target.linesHit = Math.min(target.linesFound, Math.max(target.linesHit, incoming.linesHit));
+  }
+  target.branchesFound = Math.max(target.branchesFound, incoming.branchesFound);
+  target.branchesHit = Math.min(target.branchesFound, Math.max(target.branchesHit, incoming.branchesHit));
+  target.functionsFound = Math.max(target.functionsFound, incoming.functionsFound);
+  target.functionsHit = Math.min(target.functionsFound, Math.max(target.functionsHit, incoming.functionsHit));
+}
+
+export function mergeCoverageRecords(recordLists) {
+  const merged = new Map();
+  for (const list of recordLists) {
+    for (const rec of list ?? []) {
+      const existing = merged.get(rec.file);
+      const da = LCOV_DA_CACHE.get(rec);
+      if (!existing) {
+        const clone = { ...rec };
+        if (da && da.size > 0) {
+          LCOV_DA_CACHE.set(clone, new Map(da));
+        }
+        merged.set(clone.file, clone);
+      } else {
+        mergeIntoFileRecord(existing, rec, da);
+      }
+    }
+  }
+  return [...merged.values()].sort((a, b) => a.file.localeCompare(b.file));
+}
+
 function buildStatBucket(acc) {
   return {
     linesFound: acc.linesFound,
@@ -178,8 +262,41 @@ function buildStatBucket(acc) {
   };
 }
 
+function buildFocusModulesSummary(fileRecords) {
+  const focusModules = {};
+  for (const spec of FOCUS_MODULE_SPECS) {
+    const acc = {
+      files: 0,
+      linesFound: 0,
+      linesHit: 0,
+      branchesFound: 0,
+      branchesHit: 0,
+      functionsFound: 0,
+      functionsHit: 0
+    };
+    for (const rec of fileRecords) {
+      if (!spec.match(rec.file)) continue;
+      acc.files += 1;
+      acc.linesFound += rec.linesFound;
+      acc.linesHit += rec.linesHit;
+      acc.branchesFound += rec.branchesFound;
+      acc.branchesHit += rec.branchesHit;
+      acc.functionsFound += rec.functionsFound;
+      acc.functionsHit += rec.functionsHit;
+    }
+    if (acc.files > 0) {
+      focusModules[spec.name] = {
+        files: acc.files,
+        label: spec.label,
+        ...buildStatBucket(acc)
+      };
+    }
+  }
+  return focusModules;
+}
+
 /**
- * 汇总总体与分模块覆盖率 JSON。
+ * 汇总总体、分模块与核心域模块家族覆盖率 JSON。
  */
 export function summarizeCoverage(fileRecords) {
   const totalAcc = {
@@ -234,7 +351,8 @@ export function summarizeCoverage(fileRecords) {
   return {
     fileCount: fileRecords.length,
     overall: buildStatBucket(totalAcc),
-    modules
+    modules,
+    focusModules: buildFocusModulesSummary(fileRecords)
   };
 }
 
@@ -298,25 +416,179 @@ export function compareCoverageAgainstBaseline(summary, baseline, maxDropPct = D
   };
 }
 
-function discoverTestFiles(repoRoot) {
-  const testsDir = path.join(repoRoot, "tests");
-  if (!fs.existsSync(testsDir)) return [];
+function listTestFilesInDir(absDir, relPrefix) {
+  if (!fs.existsSync(absDir)) return [];
   return fs
-    .readdirSync(testsDir, { withFileTypes: true })
+    .readdirSync(absDir, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith(".test.mjs"))
-    .map((entry) => path.join("tests", entry.name))
-    .sort();
+    .map((entry) => path.posix.join(relPrefix, entry.name))
+    .sort((a, b) => a.localeCompare(b));
+}
+
+function desktopDepsRequireNodeModules(repoRoot) {
+  const pkgPath = path.join(repoRoot, "desktop", "package.json");
+  if (!fs.existsSync(pkgPath)) return false;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    const deps = Object.keys(pkg.dependencies ?? {}).length + Object.keys(pkg.devDependencies ?? {}).length;
+    return deps > 0;
+  } catch {
+    // catch-ok: 读取异常时保守假定需要 desktop/node_modules
+    return true;
+  }
 }
 
 /**
- * 通过受控子进程执行 `node --test --experimental-test-coverage` 并采集 LCOV 数据。
+ * 发现仓库中各 Node 测试域（根仓 `tests/` 与桌面端 `desktop/tests/`）。
  */
-export function collectRepoCoverageLcov({ repoRoot = DEFAULT_REPO_ROOT, lcovOutPath } = {}) {
-  const testFiles = discoverTestFiles(repoRoot);
-  if (testFiles.length === 0) {
-    throw new Error(`No *.test.mjs files found under ${path.join(repoRoot, "tests")}`);
+export function discoverTestDomains(repoRoot = DEFAULT_REPO_ROOT) {
+  const domains = [];
+  const rootFiles = listTestFilesInDir(path.join(repoRoot, "tests"), "tests");
+  domains.push({
+    id: "root",
+    label: "Root Node tests (tests/*.test.mjs)",
+    cwdRel: ".",
+    testDirRel: "tests",
+    testCount: rootFiles.length,
+    files: rootFiles,
+    isolatedFiles: [],
+    ready: rootFiles.length > 0,
+    reason: rootFiles.length > 0 ? null : "No *.test.mjs files under tests/",
+    commandHint: "npm test"
+  });
+
+  const desktopTestsDir = path.join(repoRoot, "desktop", "tests");
+  if (fs.existsSync(desktopTestsDir)) {
+    const allDesktop = listTestFilesInDir(desktopTestsDir, "tests");
+    const standardFiles = [];
+    const isolatedFiles = [];
+    for (const rel of allDesktop) {
+      const base = path.posix.basename(rel);
+      if (ISOLATED_DESKTOP_TESTS.has(base)) {
+        isolatedFiles.push(rel);
+      } else {
+        standardFiles.push(rel);
+      }
+    }
+    const needsModules = desktopDepsRequireNodeModules(repoRoot);
+    const hasDesktopModules = fs.existsSync(path.join(repoRoot, "desktop", "node_modules"));
+    const ready = allDesktop.length > 0 && (!needsModules || hasDesktopModules);
+    domains.push({
+      id: "desktop",
+      label: "Desktop main/script Node tests (desktop/tests/*.test.mjs)",
+      cwdRel: "desktop",
+      testDirRel: "desktop/tests",
+      testCount: allDesktop.length,
+      files: standardFiles,
+      isolatedFiles,
+      ready,
+      reason:
+        allDesktop.length === 0
+          ? "No *.test.mjs files under desktop/tests/"
+          : !ready
+            ? "desktop/node_modules missing"
+            : "Note: esbuild-cached desktop/src/main/*.ts without inline sourcemaps is excluded from V8 LCOV",
+      commandHint: "npm --prefix desktop test"
+    });
   }
 
+  return domains;
+}
+
+/**
+ * 发现并返回仓库覆盖率边界与非 Node LCOV 验证域清单。
+ */
+export function inspectCoverageScope(repoRoot = DEFAULT_REPO_ROOT) {
+  const instrumentedDomains = discoverTestDomains(repoRoot).map((d) => ({
+    id: d.id,
+    label: d.label,
+    testDir: d.testDirRel,
+    testCount: d.testCount,
+    isolatedTestCount: d.isolatedFiles.length,
+    ready: d.ready,
+    note: d.reason,
+    commandHint: d.commandHint
+  }));
+
+  const nonLcovCandidates = [
+    {
+      id: "vendor/my-pi-setup",
+      existsRel: path.join(".pi", "extensions", "vendor", "my-pi-setup", "test"),
+      scopePath: ".pi/extensions/vendor/my-pi-setup/",
+      reason: "Standalone vendored package tests",
+      commandHint: "npm --prefix .pi/extensions/vendor/my-pi-setup test"
+    },
+    {
+      id: "desktop-main-ts",
+      existsRel: path.join("desktop", "src", "main"),
+      scopePath: "desktop/src/main/*.ts",
+      reason: "Compiled by desktop/tests/load-main.mjs via esbuild into node_modules/.cache without sourcemaps",
+      commandHint: "npm --prefix desktop test && npm --prefix desktop run typecheck"
+    },
+    {
+      id: "desktop-renderer",
+      existsRel: path.join("desktop", "src", "renderer"),
+      scopePath: "desktop/src/renderer/**/*.{ts,tsx}",
+      reason: "Electron React renderer UI (browser/DOM runtime)",
+      commandHint: "npm --prefix desktop run typecheck && npm --prefix desktop run build"
+    },
+    {
+      id: "rust-native",
+      existsRel: path.join("crates", "equaxis-native", "src"),
+      scopePath: "crates/equaxis-native/src/**/*.rs",
+      reason: "Rust native engine",
+      commandHint: "cargo test --manifest-path crates/equaxis-native/Cargo.toml"
+    },
+    {
+      id: "cloudflare-relay",
+      existsRel: path.join("relay", "src"),
+      scopePath: "relay/src/**/*.ts",
+      reason: "Cloudflare Worker / Durable Object (local Node relay tests cover src/pa-relay/local-relay.mjs)",
+      commandHint: "npm --prefix relay run typecheck"
+    },
+    {
+      id: "flutter-mobile",
+      existsRel: path.join("mobile", "lib"),
+      scopePath: "mobile/{lib,test}/**/*.dart",
+      reason: "Flutter Android/Dart client",
+      commandHint: "flutter analyze && flutter test"
+    }
+  ];
+
+  const nonLcovDomains = nonLcovCandidates
+    .filter((entry) => fs.existsSync(path.join(repoRoot, entry.existsRel)))
+    .map(({ id, scopePath, reason, commandHint }) => ({ id, scopePath, reason, commandHint }));
+
+  return {
+    instrumentedDomains,
+    nonLcovDomains
+  };
+}
+
+export function discoverTestFiles(repoRoot = DEFAULT_REPO_ROOT, options = {}) {
+  const domainFilter = options?.domain ?? "root";
+  const discovered = discoverTestDomains(repoRoot);
+  if (domainFilter === "all") {
+    const out = [];
+    for (const d of discovered) {
+      const prefix = d.cwdRel === "." ? "" : `${d.cwdRel}/`;
+      for (const f of [...d.files, ...d.isolatedFiles]) {
+        out.push(path.join(...`${prefix}${f}`.split("/")));
+      }
+    }
+    return out;
+  }
+  const match = discovered.find((d) => d.id === domainFilter);
+  if (!match) return [];
+  const all = [...match.files, ...match.isolatedFiles];
+  if (options?.relativeToDomain) {
+    return all;
+  }
+  const prefix = match.cwdRel === "." ? "" : `${match.cwdRel}/`;
+  return all.map((f) => path.join(...`${prefix}${f}`.split("/")));
+}
+
+function runCoverageBatch({ cwd, testFiles, label }) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-cov-"));
   const lcovDest = path.join(tmpDir, "coverage.lcov");
 
@@ -344,7 +616,7 @@ export function collectRepoCoverageLcov({ repoRoot = DEFAULT_REPO_ROOT, lcovOutP
         ...testFiles
       ],
       {
-        cwd: repoRoot,
+        cwd,
         env: childEnv,
         encoding: "utf8",
         windowsHide: true,
@@ -359,20 +631,14 @@ export function collectRepoCoverageLcov({ repoRoot = DEFAULT_REPO_ROOT, lcovOutP
     if (res.status !== 0) {
       const tail = `${res.stdout ?? ""}\n${res.stderr ?? ""}`.trim().slice(-2500);
       throw new Error(
-        `Test subprocess failed with exit code ${res.status ?? "null"}:\n${tail}`
+        `[${label}] Test subprocess failed with exit code ${res.status ?? "null"}:\n${tail}`
       );
     }
     if (!fs.existsSync(lcovDest)) {
-      throw new Error(`Expected LCOV report was not produced at ${lcovDest}`);
+      throw new Error(`[${label}] Expected LCOV report was not produced at ${lcovDest}`);
     }
 
-    const lcovText = fs.readFileSync(lcovDest, "utf8");
-    if (lcovOutPath) {
-      const absOut = path.resolve(lcovOutPath);
-      fs.mkdirSync(path.dirname(absOut), { recursive: true });
-      fs.writeFileSync(absOut, lcovText, "utf8");
-    }
-    return lcovText;
+    return fs.readFileSync(lcovDest, "utf8");
   } finally {
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -380,6 +646,95 @@ export function collectRepoCoverageLcov({ repoRoot = DEFAULT_REPO_ROOT, lcovOutP
       // catch-ok: 临时 LCOV 目录清理失败不覆盖覆盖率门禁主结果
     }
   }
+}
+
+function collectSingleDomainCoverage({ repoRoot, domain }) {
+  const domainCwd = path.resolve(repoRoot, domain.cwdRel);
+  const batches = [];
+  if (domain.files.length > 0) batches.push(domain.files);
+  for (const iso of domain.isolatedFiles) {
+    batches.push([iso]);
+  }
+  const lcovTexts = [];
+  const parsedLists = [];
+  for (let idx = 0; idx < batches.length; idx += 1) {
+    const label = batches.length > 1 ? `${domain.id}#${idx + 1}` : domain.id;
+    const rawLcov = runCoverageBatch({ cwd: domainCwd, testFiles: batches[idx], label });
+    lcovTexts.push(rawLcov);
+    parsedLists.push(parseLcov(rawLcov, domainCwd, repoRoot));
+  }
+  return {
+    lcovText: lcovTexts.join("\n"),
+    records: mergeCoverageRecords(parsedLists)
+  };
+}
+
+/**
+ * 采集多个指定域的 LCOV 并合并为统一文件级覆盖率记录及按域摘要。
+ */
+export function collectMultiDomainCoverage({
+  repoRoot = DEFAULT_REPO_ROOT,
+  domains = ["root"],
+  lcovOutPath
+} = {}) {
+  const discovered = discoverTestDomains(repoRoot);
+  const byId = new Map(discovered.map((d) => [d.id, d]));
+  const selectedDomains = [];
+  for (const id of domains) {
+    const entry = byId.get(id);
+    if (!entry) {
+      throw new Error(`Requested coverage domain "${id}" not found under ${repoRoot}`);
+    }
+    if (!entry.ready) {
+      throw new Error(`Coverage domain "${id}" is not ready: ${entry.reason ?? "unavailable"}`);
+    }
+    selectedDomains.push(entry);
+  }
+  if (selectedDomains.length === 0) {
+    throw new Error(`No coverage domains selected under ${repoRoot}`);
+  }
+
+  const allLcovChunks = [];
+  const allRecordLists = [];
+  const byDomain = {};
+
+  for (const domain of selectedDomains) {
+    const { lcovText, records } = collectSingleDomainCoverage({ repoRoot, domain });
+    allLcovChunks.push(lcovText);
+    allRecordLists.push(records);
+    const domainSummary = summarizeCoverage(records);
+    byDomain[domain.id] = {
+      testCount: domain.testCount,
+      fileCount: domainSummary.fileCount,
+      overall: domainSummary.overall,
+      focusModules: domainSummary.focusModules
+    };
+  }
+
+  const combinedLcov = allLcovChunks.join("\n");
+  if (lcovOutPath) {
+    const absOut = path.resolve(lcovOutPath);
+    fs.mkdirSync(path.dirname(absOut), { recursive: true });
+    fs.writeFileSync(absOut, combinedLcov, "utf8");
+  }
+
+  return {
+    domainsExecuted: selectedDomains.map((d) => d.id),
+    byDomain,
+    records: mergeCoverageRecords(allRecordLists),
+    combinedLcov
+  };
+}
+
+/**
+ * 通过受控子进程执行 `node --test --experimental-test-coverage` 并采集 LCOV 数据。
+ */
+export function collectRepoCoverageLcov({
+  repoRoot = DEFAULT_REPO_ROOT,
+  lcovOutPath,
+  domains = ["root"]
+} = {}) {
+  return collectMultiDomainCoverage({ repoRoot, domains, lcovOutPath }).combinedLcov;
 }
 
 export function formatComparisonTable(comparison, summary) {
@@ -418,7 +773,64 @@ export function formatComparisonTable(comparison, summary) {
       `  ${row.module.padEnd(22)} | ${bStr}   | ${cStr}   | ${dStr.padEnd(7)} | ${brStr}  | ${fnStr}`
     );
   }
+  const focusEntries = Object.entries(summary?.focusModules ?? {});
+  if (focusEntries.length > 0) {
+    lines.push("");
+    lines.push("  focus-family           | files | line    | branch  | func    | scope");
+    lines.push("  -----------------------|-------|---------|---------|---------|------------------------------");
+    for (const [name, mod] of focusEntries) {
+      lines.push(
+        `  ${name.padEnd(22)} | ${String(mod.files).padStart(5)} | ${mod.linePct.toFixed(2).padStart(6)}% | ${mod.branchPct.toFixed(1).padStart(6)}% | ${mod.functionPct.toFixed(1).padStart(6)}% | ${mod.label}`
+      );
+    }
+  }
+  const byDomainEntries = Object.entries(summary?.byDomain ?? {});
+  if (byDomainEntries.length > 0) {
+    lines.push("");
+    lines.push("  domain-executed        | tests | files   | line    | branch  | func");
+    lines.push("  -----------------------|-------|---------|---------|---------|--------");
+    for (const [domainId, dom] of byDomainEntries) {
+      lines.push(
+        `  ${domainId.padEnd(22)} | ${String(dom.testCount).padStart(5)} | ${String(dom.fileCount).padStart(7)} | ${dom.overall.linePct.toFixed(2).padStart(6)}% | ${dom.overall.branchPct.toFixed(1).padStart(6)}% | ${dom.overall.functionPct.toFixed(1).padStart(5)}%`
+      );
+    }
+  }
+  if (summary?.scope) {
+    lines.push("");
+    lines.push(...formatScopeLines(summary.scope));
+  }
   return lines.join("\n");
+}
+
+function formatScopeLines(scope) {
+  const lines = ["[check-coverage] Scope inventory:"];
+  for (const d of scope.instrumentedDomains ?? []) {
+    const iso = d.isolatedTestCount > 0 ? ` (isolated=${d.isolatedTestCount})` : "";
+    const status = d.ready ? "ready" : "not-ready";
+    const note = d.note ? ` - ${d.note}` : "";
+    lines.push(`  [node-domain] ${d.id}: tests=${d.testCount}${iso}, status=${status}, cmd="${d.commandHint}"${note}`);
+  }
+  for (const ext of scope.nonLcovDomains ?? []) {
+    lines.push(`  [non-lcov]    ${ext.id}: ${ext.scopePath} (${ext.reason}; run "${ext.commandHint}")`);
+  }
+  return lines;
+}
+
+export function parseDomainSpec(rawSpec, availableDomainIds = ["root", "desktop"]) {
+  const raw = String(rawSpec ?? "").trim().toLowerCase();
+  if (!raw || raw === "root") return ["root"];
+  if (raw === "all") return [...availableDomainIds];
+  const parts = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return ["root"];
+  for (const part of parts) {
+    if (part !== "root" && part !== "desktop") {
+      throw new Error(`Unsupported coverage domain "${part}" (expected root, desktop, or all)`);
+    }
+  }
+  return [...new Set(parts)];
 }
 
 export function parseCliArgs(argv) {
@@ -427,7 +839,9 @@ export function parseCliArgs(argv) {
     baselinePath: path.join(DEFAULT_REPO_ROOT, DEFAULT_BASELINE_REL),
     lcovOutPath: null,
     updateBaseline: false,
-    json: false
+    json: false,
+    domainSpec: "root",
+    scopeOnly: false
   };
   let explicitBaseline = false;
 
@@ -437,6 +851,16 @@ export function parseCliArgs(argv) {
       opts.json = true;
     } else if (arg === "--update-baseline") {
       opts.updateBaseline = true;
+    } else if (arg === "--include-desktop") {
+      opts.domainSpec = "all";
+    } else if (arg === "--scope-only") {
+      opts.scopeOnly = true;
+    } else if ((arg === "--domain" || arg === "--domains") && argv[i + 1]) {
+      opts.domainSpec = argv[++i];
+    } else if (arg.startsWith("--domain=")) {
+      opts.domainSpec = arg.slice("--domain=".length);
+    } else if (arg.startsWith("--domains=")) {
+      opts.domainSpec = arg.slice("--domains=".length);
     } else if (arg === "--baseline" && argv[i + 1]) {
       opts.baselinePath = argv[++i];
       explicitBaseline = true;
@@ -456,6 +880,9 @@ export function parseCliArgs(argv) {
     }
   }
 
+  const discoveredIds = discoverTestDomains(opts.root).map((d) => d.id);
+  opts.domains = parseDomainSpec(opts.domainSpec, discoveredIds.length > 0 ? discoveredIds : ["root"]);
+
   if (!explicitBaseline) {
     opts.baselinePath = path.join(opts.root, DEFAULT_BASELINE_REL);
   } else {
@@ -465,12 +892,28 @@ export function parseCliArgs(argv) {
 }
 
 export function runCoverageGate(opts) {
-  const lcovText = collectRepoCoverageLcov({
+  const scope = inspectCoverageScope(opts.root);
+  if (opts.scopeOnly) {
+    return {
+      ok: true,
+      mode: "scope-only",
+      domainsSelected: opts.domains ?? ["root"],
+      scope
+    };
+  }
+
+  const domainsToRun = opts.domains ?? ["root"];
+  const collected = collectMultiDomainCoverage({
     repoRoot: opts.root,
+    domains: domainsToRun,
     lcovOutPath: opts.lcovOutPath
   });
-  const records = parseLcov(lcovText, opts.root);
-  const summary = summarizeCoverage(records);
+  const summary = {
+    ...summarizeCoverage(collected.records),
+    domainsExecuted: collected.domainsExecuted,
+    byDomain: collected.byDomain,
+    scope
+  };
 
   if (opts.updateBaseline) {
     const baselinePayload = {
@@ -489,6 +932,7 @@ export function runCoverageGate(opts) {
       ok: true,
       updated: true,
       baselinePath: opts.baselinePath,
+      domainsExecuted: collected.domainsExecuted,
       summary,
       comparison
     };
@@ -509,6 +953,7 @@ export function runCoverageGate(opts) {
     ok: comparison.passed,
     updated: false,
     baselinePath: opts.baselinePath,
+    domainsExecuted: collected.domainsExecuted,
     summary,
     comparison
   };
@@ -527,6 +972,8 @@ if (isEntrypoint()) {
     const result = runCoverageGate(opts);
     if (jsonMode) {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else if (result.mode === "scope-only") {
+      process.stdout.write(`${formatScopeLines(result.scope).join("\n")}\n`);
     } else {
       if (result.updated) {
         process.stdout.write(`[check-coverage] Updated baseline: ${result.baselinePath}\n`);

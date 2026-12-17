@@ -70,7 +70,11 @@ Equaxis 把所有运行态与用户级数据收敛到用户主目录 `~/.equaxis
 
 ## 三、核心环境变量分组目录
 
-> 规则：工具子进程（`bash` / `powershell` / 原生 PTY）会自动清洗上游 `PI_*` 变量并映射到 `EQUAXIS_*`，且 Hooks 子进程会剥离宿主机高敏 API Key / Token。
+> **工具/适配器子进程环境变量统一约定（单一事实源 `#sandbox`）**：
+> - 所有工具执行器与非 Agent 子进程入口（`bash` / `powershell` 沙箱与宿主通道、Hooks、`browser-runtime` 托管 Chromium、`protocol-transport` / LSP / AST 工具、`desktop` `NativeClient` 与 Rust 原生 PTY）统一经过 `sanitizeToolSubprocessEnv` / `buildToolSubprocessEnv`（Rust `pty_engine` 同步执行同构映射与剥离）：
+>   1. 按大小写无关原则将 `INTERNAL_PI_TOOL_ENV_MAP`（`PI_CODING_AGENT_DIR` → `EQUAXIS_AGENT_DIR`、`PI_SESSION_FILE` → `EQUAXIS_SESSION_FILE`、`PI_SESSION_ID` → `EQUAXIS_SESSION_ID`、`PI_PROVIDER` → `EQUAXIS_PROVIDER`、`PI_MODEL` → `EQUAXIS_MODEL`、`PI_REASONING_LEVEL` → `EQUAXIS_REASONING_LEVEL`）映射为对应 `EQUAXIS_*` 元数据（不覆盖显式非空值），且无论 `sandbox.enabled` 为 `true` 或 `false` 均保留上述非高敏上下文键；
+>   2. 大小写无关剥离全部 `PI_*` 变量（含未列举与混合大小写键，绝不误删 `PIP_*` 等非 `PI_` 前缀变量），绝不修改主进程 `process.env`；
+>   3. Hooks、`os-sandbox` 与托管 Chromium（`scrubSecrets: true`）同时剥离宿主机高敏 API Key / Token / Vault 凭据；而 Agent/Pi 运行时派生（如 `subagent-executor`、`companion-worker`）保留 `PI_CODING_AGENT_DIR` 等 Pi 运行态变量。
 
 ### 1. 目录与隔离覆写（测试与多实例最易撞车）
 - `EQUAXIS_HOME`：覆写用户主目录（影响 `~/.equaxis/` 全部路径解析；优先级高于 `HOME`/`USERPROFILE`）。

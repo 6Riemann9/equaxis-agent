@@ -13,7 +13,7 @@ import {
   buildContainerInvocation,
   buildLinuxBwrapInvocation,
   buildMacosSeatbeltInvocation,
-  buildSanitizedEnv,
+  buildToolSubprocessEnv,
   buildWindowsRestrictedInvocation,
   resolveNetworkIsolationMetadata
 } from "./os-backends.mjs";
@@ -149,7 +149,7 @@ function buildAbortedSandboxResult(spec, effectiveTier = spec.tier, extra = {}) 
 }
 
 function buildHostFallbackEnv(baseEnv, spec, proxyPort) {
-  const env = buildSanitizedEnv(baseEnv, spec.envPolicy);
+  const env = buildToolSubprocessEnv(baseEnv, spec.envPolicy);
   if (proxyPort && (spec.network === "allowlist" || spec.network === "loopback" || spec.network === "full")) {
     Object.assign(
       env,
@@ -324,7 +324,7 @@ function buildInvocationForTier(tier, probe, spec, command, args, options) {
         invocation: {
           command,
           args: [...args],
-          env: buildSanitizedEnv(baseEnv, spec.envPolicy)
+          env: buildToolSubprocessEnv(baseEnv, spec.envPolicy)
         }
       };
     }

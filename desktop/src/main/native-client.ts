@@ -21,7 +21,59 @@ import type {
   ShadowCheckpointRestoreResult,
   ShadowCheckpointSnapshotResult
 } from "../shared/rpc/domains/git.js";
-import { killProcessTreeSafe, resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
+import { importRepoModule, killProcessTreeSafe, resolveDesktopRoot, resolveRepoRoot } from "./paths.js";
+
+const FALLBACK_INTERNAL_PI_TOOL_ENV_MAP: ReadonlyArray<readonly [string, string | null]> = [
+  ["PI_CODING_AGENT", null],
+  ["PI_CODING_AGENT_DIR", "EQUAXIS_AGENT_DIR"],
+  ["PI_CODING_AGENT_SESSION_DIR", null],
+  ["PI_SESSION_FILE", "EQUAXIS_SESSION_FILE"],
+  ["PI_SESSION_ID", "EQUAXIS_SESSION_ID"],
+  ["PI_PROVIDER", "EQUAXIS_PROVIDER"],
+  ["PI_MODEL", "EQUAXIS_MODEL"],
+  ["PI_REASONING_LEVEL", "EQUAXIS_REASONING_LEVEL"]
+];
+
+function sanitizeNativeChildEnvFallback(rawEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(rawEnv)) {
+    if (value !== undefined) out[key] = value;
+  }
+  const findKeyCI = (upperName: string) =>
+    Object.keys(out).find((k) => k.toUpperCase() === upperName) ?? null;
+
+  for (const [legacyKey, equaxisKey] of FALLBACK_INTERNAL_PI_TOOL_ENV_MAP) {
+    const matchedKey = findKeyCI(legacyKey);
+    const val = matchedKey ? out[matchedKey] : undefined;
+    if (equaxisKey && typeof val === "string" && val.trim()) {
+      const targetKey = findKeyCI(equaxisKey);
+      const existingVal = targetKey ? out[targetKey] : undefined;
+      if (typeof existingVal !== "string" || !existingVal.trim()) {
+        out[targetKey ?? equaxisKey] = val;
+      }
+    }
+  }
+  for (const key of Object.keys(out)) {
+    if (key.toUpperCase().startsWith("PI_")) {
+      delete out[key];
+    }
+  }
+  return out;
+}
+
+async function sanitizeNativeChildEnv(rawEnv: NodeJS.ProcessEnv, repoRoot: string): Promise<NodeJS.ProcessEnv> {
+  try {
+    const mod = await importRepoModule<{
+      sanitizeToolSubprocessEnv?: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv;
+    }>("packages/sandbox/index.mjs", repoRoot);
+    if (typeof mod?.sanitizeToolSubprocessEnv === "function") {
+      return mod.sanitizeToolSubprocessEnv(rawEnv);
+    }
+  } catch {
+    // catch-ok: 测试临时根目录缺少 packages/sandbox 时回退至等义 PI_* 映射与剥离规则
+  }
+  return sanitizeNativeChildEnvFallback(rawEnv);
+}
 
 export interface NativeClientOptions {
   desktopRoot?: string;
@@ -430,12 +482,7 @@ export class NativeClient {
       this.suppressedMalformedStdoutCount = 0;
       this.activeBinaryPath = binaryPath;
 
-      const nativeEnv: NodeJS.ProcessEnv = { ...process.env };
-      delete nativeEnv.PI_CODING_AGENT;
-      delete nativeEnv.PI_CODING_AGENT_DIR;
-      delete nativeEnv.PI_CODING_AGENT_SESSION_DIR;
-      delete nativeEnv.PI_SESSION_FILE;
-      delete nativeEnv.PI_SESSION_ID;
+      const nativeEnv = await sanitizeNativeChildEnv(process.env, this.repoRoot);
       const child = this.spawnImpl(binaryPath, [], {
         cwd: this.desktopRoot,
         env: nativeEnv,

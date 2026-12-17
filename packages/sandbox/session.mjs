@@ -8,7 +8,7 @@ import {
   parseHostPort,
   startUnixSocketProxyBridge
 } from "./network-proxy.mjs";
-import { buildLinuxBwrapInvocation } from "./os-backends.mjs";
+import { buildLinuxBwrapInvocation, sanitizeToolSubprocessEnv } from "./os-backends.mjs";
 import { probeKernelNetworkAllowlist, probeSandboxEnvironments } from "./probe.mjs";
 import { killProcessTree, spawnTracked } from "./process-tree.mjs";
 import { createManagedStreamDecoder } from "./spawn-managed.mjs";
@@ -766,7 +766,7 @@ export function createSandboxSession(options = {}) {
           ? { ...baseSpec, timeoutMs, outputIdleTimeoutMs: 0 }
           : baseSpec;
 
-        const mergedEnv = { ...effectiveBaseEnv, ...(env ?? {}) };
+        const mergedEnv = sanitizeToolSubprocessEnv({ ...effectiveBaseEnv, ...(env ?? {}) });
         let runCommand;
         let runArgs;
         let rawCommand = false;

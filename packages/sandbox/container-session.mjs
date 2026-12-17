@@ -3,10 +3,11 @@ import fs from "node:fs";
 import { buildProxyEnv } from "./network-proxy.mjs";
 import {
   assertSafeContainerMounts,
-  buildSanitizedEnv,
+  buildToolSubprocessEnv,
   createContainerPathMapper,
   resolveNetworkIsolationMetadata,
-  resolveProtectedTargets
+  resolveProtectedTargets,
+  sanitizeToolSubprocessEnv
 } from "./os-backends.mjs";
 import { killProcessTree, spawnTracked } from "./process-tree.mjs";
 import { createManagedStreamDecoder } from "./spawn-managed.mjs";
@@ -155,9 +156,9 @@ export function createContainerSession({
 
   async function exec(command, args = [], { cwd, env, timeoutMs = 60_000, signal, onData, baseEnv = process.env } = {}) {
     const id = await ensureStarted();
-    const cleanEnv = buildSanitizedEnv(baseEnv, spec.envPolicy);
+    const cleanEnv = buildToolSubprocessEnv(baseEnv, spec.envPolicy);
     if (env && typeof env === "object") {
-      Object.assign(cleanEnv, env);
+      Object.assign(cleanEnv, sanitizeToolSubprocessEnv(env));
     }
     if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback" || spec.network === "full")) {
       Object.assign(

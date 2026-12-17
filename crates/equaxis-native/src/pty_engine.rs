@@ -644,6 +644,7 @@ impl PtyManager {
 
         let mut cmd = CommandBuilder::new(&shell);
         cmd.cwd(&spawn_cwd);
+        apply_sanitized_pty_env(&mut cmd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
@@ -918,6 +919,60 @@ impl PtyManager {
         for (_, session) in drained {
             session.terminate_processes();
         }
+    }
+}
+
+const INTERNAL_PI_TOOL_ENV_MAP: &[(&str, Option<&str>)] = &[
+    ("PI_CODING_AGENT", None),
+    ("PI_CODING_AGENT_DIR", Some("EQUAXIS_AGENT_DIR")),
+    ("PI_CODING_AGENT_SESSION_DIR", None),
+    ("PI_SESSION_FILE", Some("EQUAXIS_SESSION_FILE")),
+    ("PI_SESSION_ID", Some("EQUAXIS_SESSION_ID")),
+    ("PI_PROVIDER", Some("EQUAXIS_PROVIDER")),
+    ("PI_MODEL", Some("EQUAXIS_MODEL")),
+    ("PI_REASONING_LEVEL", Some("EQUAXIS_REASONING_LEVEL")),
+];
+
+fn plan_sanitized_pty_env_overrides(vars: &[(String, String)]) -> (Vec<String>, Vec<(String, String)>) {
+    let mut remove_keys = Vec::new();
+    let mut set_pairs = Vec::new();
+
+    for &(legacy_key, equaxis_opt) in INTERNAL_PI_TOOL_ENV_MAP {
+        let Some(equaxis_key) = equaxis_opt else {
+            continue;
+        };
+        let source_val = vars
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(legacy_key))
+            .map(|(_, v)| v)
+            .filter(|v| !v.trim().is_empty());
+        let has_existing_target = vars
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(equaxis_key) && !v.trim().is_empty());
+        if let Some(val) = source_val {
+            if !has_existing_target {
+                set_pairs.push((equaxis_key.to_string(), val.clone()));
+            }
+        }
+    }
+
+    for (key, _) in vars {
+        if key.to_ascii_uppercase().starts_with("PI_") {
+            remove_keys.push(key.clone());
+        }
+    }
+
+    (remove_keys, set_pairs)
+}
+
+fn apply_sanitized_pty_env(cmd: &mut CommandBuilder) {
+    let vars: Vec<(String, String)> = std::env::vars().collect();
+    let (remove_keys, set_pairs) = plan_sanitized_pty_env_overrides(&vars);
+    for key in remove_keys {
+        cmd.env_remove(&key);
+    }
+    for (key, val) in set_pairs {
+        cmd.env(&key, &val);
     }
 }
 
@@ -1347,5 +1402,152 @@ mod tests {
             "grandchild pid {} survived PtyManager::kill() despite Job Object",
             grandchild_pid
         );
+    }
+
+    #[test]
+    fn pty_env_sanitization_maps_known_pi_vars_and_strips_all_pi_prefix_case_insensitively() {
+        let input = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("PIP_INDEX_URL".to_string(), "https://pypi.org/simple".to_string()),
+            ("pi_coding_agent_dir".to_string(), "C:/custom/agent".to_string()),
+            ("PI_SESSION_ID".to_string(), "pi-sess-9".to_string()),
+            ("EQUAXIS_SESSION_ID".to_string(), "explicit-eq-sess".to_string()),
+            ("PI_OFFLINE".to_string(), "1".to_string()),
+            ("Pi_Custom_Extra".to_string(), "leak".to_string()),
+        ];
+
+        let (remove_keys, set_pairs) = plan_sanitized_pty_env_overrides(&input);
+        assert!(remove_keys.iter().any(|k| k == "pi_coding_agent_dir"));
+        assert!(remove_keys.iter().any(|k| k == "PI_SESSION_ID"));
+        assert!(remove_keys.iter().any(|k| k == "PI_OFFLINE"));
+        assert!(remove_keys.iter().any(|k| k == "Pi_Custom_Extra"));
+        assert!(!remove_keys.iter().any(|k| k == "PIP_INDEX_URL"));
+
+        assert_eq!(
+            set_pairs,
+            vec![("EQUAXIS_AGENT_DIR".to_string(), "C:/custom/agent".to_string())]
+        );
+    }
+
+    #[test]
+    fn pty_spawn_strips_pi_vars_and_exposes_equaxis_metadata_in_shell() {
+        let temp_dir = std::env::temp_dir().join(format!("equaxis-pty-env-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        struct EnvGuard {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(old) => unsafe { std::env::set_var(k, old) },
+                        None => unsafe { std::env::remove_var(k) },
+                    }
+                }
+            }
+        }
+        let keys = [
+            "PI_CODING_AGENT_DIR",
+            "PI_SESSION_ID",
+            "PI_TEST_INTERNAL_SECRET",
+            "EQUAXIS_AGENT_DIR",
+            "EQUAXIS_SESSION_ID",
+        ];
+        let guard = EnvGuard {
+            saved: keys.iter().map(|&k| (k, std::env::var(k).ok())).collect(),
+        };
+        unsafe {
+            std::env::set_var("PI_CODING_AGENT_DIR", "C:/isolated/equaxis-agent");
+            std::env::set_var("PI_SESSION_ID", "pty-sess-42");
+            std::env::set_var("PI_TEST_INTERNAL_SECRET", "must-strip");
+            std::env::remove_var("EQUAXIS_AGENT_DIR");
+            std::env::remove_var("EQUAXIS_SESSION_ID");
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let manager = PtyManager::new(Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }));
+
+        #[cfg(windows)]
+        let shell = Some("cmd.exe".to_string());
+        #[cfg(not(windows))]
+        let shell = Some("/bin/sh".to_string());
+
+        let spawned = manager
+            .spawn(PtySpawnParams {
+                cwd: temp_dir.to_string_lossy().into_owned(),
+                cols: 120,
+                rows: 30,
+                shell,
+            })
+            .expect("spawn pty shell");
+
+        #[cfg(windows)]
+        let check_cmd = "echo PI_SID=[%PI_SESSION_ID%] PI_SEC=[%PI_TEST_INTERNAL_SECRET%] EQ_ID=[%EQUAXIS_SESSION_ID%] EQ_DIR=[%EQUAXIS_AGENT_DIR%]\r\nexit\r\n";
+        #[cfg(not(windows))]
+        let check_cmd = "printf 'PI=%s|%s|%s|%s\\n' \"${PI_SESSION_ID:-}\" \"${PI_TEST_INTERNAL_SECRET:-}\" \"${EQUAXIS_SESSION_ID:-}\" \"${EQUAXIS_AGENT_DIR:-}\"\nexit\n";
+
+        manager
+            .write(PtyWriteParams {
+                id: spawned.id.clone(),
+                data_base64: STANDARD.encode(check_cmd.as_bytes()),
+            })
+            .expect("write env check command");
+
+        let mut collected = Vec::new();
+        let mut exited = false;
+        let mut replied_dsr = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !exited {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(PtyEvent::Data(ev)) if ev.id == spawned.id => {
+                    if let Ok(bytes) = STANDARD.decode(ev.data_base64.as_bytes()) {
+                        collected.extend_from_slice(&bytes);
+                        if !replied_dsr && collected.windows(4).any(|w| w == b"\x1b[6n") {
+                            replied_dsr = true;
+                            let _ = manager.write(PtyWriteParams {
+                                id: spawned.id.clone(),
+                                data_base64: STANDARD.encode(b"\x1b[1;1R"),
+                            });
+                        }
+                    }
+                }
+                Ok(PtyEvent::Exit(ev)) if ev.id == spawned.id => {
+                    exited = true;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        let output = String::from_utf8_lossy(&collected).into_owned();
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        #[cfg(windows)]
+        {
+            // cmd.exe 中未定义的 %VAR% 保留字面量，已定义变量才会展开为值
+            assert!(
+                !output.contains("PI_SID=[pty-sess-42]") && !output.contains("must-strip"),
+                "expected PI_* stripped in Windows PTY child, got: {:?}",
+                output
+            );
+            assert!(
+                output.contains("PI_SID=[%PI_SESSION_ID%] PI_SEC=[%PI_TEST_INTERNAL_SECRET%] EQ_ID=[pty-sess-42] EQ_DIR=[C:/isolated/equaxis-agent]"),
+                "expected EQUAXIS_* mapped and PI_* unexpanded in Windows PTY child, got: {:?}",
+                output
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(
+                output.contains("PI=||pty-sess-42|C:/isolated/equaxis-agent"),
+                "expected sanitized PTY env on POSIX, got: {:?}",
+                output
+            );
+        }
     }
 }
