@@ -203,6 +203,33 @@ class _ChatScreenState extends State<ChatScreen> {
                       style: TextStyle(fontSize: 12, color: p.textStrong),
                     ),
                   ),
+                if (c.hasRecoverableUnsent)
+                  Container(
+                    key: const Key('recoverable_unsent_banner'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    color: p.warn.withValues(alpha: 0.14),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '发现当前设备之前有 ${c.recoverableUnsentCount} 条未发草稿/待发消息',
+                            style: TextStyle(fontSize: 12, color: p.textStrong),
+                          ),
+                        ),
+                        TextButton(
+                          key: const Key('recover_unsent_btn'),
+                          onPressed: () => unawaited(c.restoreRecoverableUnsent()),
+                          child: const Text('恢复'),
+                        ),
+                        TextButton(
+                          key: const Key('discard_unsent_btn'),
+                          onPressed: () => unawaited(c.discardRecoverableUnsent()),
+                          child: const Text('忽略'),
+                        ),
+                      ],
+                    ),
+                  ),
                 if (approvals.isNotEmpty)
                   ConstrainedBox(
                     constraints: const BoxConstraints(maxHeight: 240),
@@ -540,7 +567,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _buildApprovalCard(PaController c, PaApprovalItem a, EquaxisPalette p) {
     final busy = c.isApprovalBusy(a.id);
-    final nodeId = c.currentNode?.nodeId ?? c.activeNodeId;
+    final nodeId = a.nodeId.isNotEmpty ? a.nodeId : (c.currentNode?.nodeId ?? c.activeNodeId);
     if (a.isAskUser) {
       final askCtrl = _askInputs.putIfAbsent(a.id, () => TextEditingController());
       return Container(
