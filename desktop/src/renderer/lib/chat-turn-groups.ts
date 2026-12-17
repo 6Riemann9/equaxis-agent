@@ -459,3 +459,63 @@ export function buildMessageIndexToDisplayIndex(
   });
   return map;
 }
+
+/** 提取助手展示项的原始 `modelLabel`，非助手项返回 `undefined` */
+export function getDisplayItemModelLabel(item?: ChatDisplayItem | null): string | undefined {
+  if (!item) return undefined;
+  if (item.kind === "assistant_turn") {
+    return (
+      item.group.lastMessage.modelLabel ||
+      item.group.messages.find((m) => Boolean(m.modelLabel))?.modelLabel ||
+      undefined
+    );
+  }
+  if (item.message.role === "assistant") {
+    return item.message.modelLabel || undefined;
+  }
+  return undefined;
+}
+
+/** 向前查找最近一条助手展示项的 `modelLabel`，用于连续同模型回复的头部降噪 */
+export function findPreviousAssistantModelLabel(
+  items: readonly ChatDisplayItem[],
+  index: number
+): string | undefined {
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const candidate = items[i];
+    if (!candidate) continue;
+    if (candidate.kind === "assistant_turn" || candidate.message.role === "assistant") {
+      return getDisplayItemModelLabel(candidate);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 判断助手回合是否属于已完成、无工具调用、仅含纯思考文本的轻量回合：
+ * 满足条件且折叠态时可将折叠开关内联至消息头同一行，避免短回复被独立“已运行 < 1 秒”行撑开。
+ */
+export function isCompactInlineThinkingTurn(
+  group: AssistantTurnGroup,
+  options?: { verbosity?: string; defaultView?: string; hasProcessFindHit?: boolean }
+): boolean {
+  if (!group.hasProcess || group.isActive || !group.finalMessage) return false;
+  if (group.hasPendingApproval || options?.hasProcessFindHit) return false;
+  if (group.toolCount > 0) return false;
+  if (
+    options?.verbosity === "verbose" ||
+    options?.defaultView === "verbose" ||
+    options?.defaultView === "thinking"
+  ) {
+    return false;
+  }
+  return (
+    group.processSteps.length > 0 &&
+    group.processSteps.every(
+      (step) =>
+        Boolean(step.thinking && step.thinking.trim().length > 0) &&
+        !(step.tools && step.tools.length > 0) &&
+        !(step.text && step.text.trim().length > 0)
+    )
+  );
+}

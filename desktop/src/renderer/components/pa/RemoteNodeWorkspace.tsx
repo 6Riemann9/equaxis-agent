@@ -40,6 +40,7 @@ import {
   SharedThinkingFold,
   SharedToolCard
 } from "../chat/ChatMessageShared";
+import { UserMessageContent } from "../chat/UserMessageContent";
 import { EquaxisSelect } from "../ui/EquaxisSelect";
 import { RemoteFilesDrawer } from "./RemoteFilesDrawer";
 
@@ -697,10 +698,14 @@ export const RemoteNodeWorkspace: React.FC<RemoteNodeWorkspaceProps> = ({
                         className={`mx-auto flex w-full ${widthClass} flex-col items-end`}
                       >
                         <div
-                          className="max-w-[82%] rounded-2xl bg-[var(--bg-surface)]/92 px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)] whitespace-pre-wrap"
+                          className="max-w-[82%] rounded-2xl border border-[var(--border-user-bubble)] bg-[var(--bg-user-bubble)] px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)]"
                           style={{ fontFamily: "var(--font-response)" }}
                         >
-                          {msg.text}
+                          <UserMessageContent
+                            text={msg.text}
+                            locale={locale}
+                            attachmentsSlot={null}
+                          />
                         </div>
                         <span className="mt-1 px-1 text-[10.5px] text-[var(--text-muted)]">
                           {formatMessageTime(msg.timestamp)}

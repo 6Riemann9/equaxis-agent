@@ -572,12 +572,10 @@ test("M14-6 UI: ChatThreadPane 与 ChatModeView 顶部分页哨兵 SSR 渲染验
   assert.ok(chatModeHtml.includes('data-testid="load-older-messages-btn"'));
   assert.ok(chatModeHtml.includes("顶部还有 250 条"));
 
-  // 验证 plan / zen / bypass 模式下 ChatThreadPane 顶部常驻状态横幅与一键退出按钮（含中英文词条及窄视口可辨识性）
+  // 验证 plan / bypass 模式下 ChatThreadPane 顶部常驻状态横幅与一键退出按钮（含中英文词条），zen 与 default 模式不显示顶部告警横幅
   for (const [mode, loc, expectedTitle, expectedExit] of [
     ["plan", "zh", "只读规划护栏已开启", "退出规划"],
-    ["zen", "zh", "Zen 全放行模式已开启", "退出 Zen"],
     ["bypass", "zh", "沙箱免审批已开启", "退出 Bypass"],
-    ["zen", "en", "Zen Mode Active", "Exit Zen"],
     ["bypass", "en", "Sandbox Bypass Active", "Exit Bypass"]
   ]) {
     useDesktopStore.setState({ locale: loc, permissionMode: mode });
@@ -588,7 +586,13 @@ test("M14-6 UI: ChatThreadPane 与 ChatModeView 顶部分页哨兵 SSR 渲染验
     assert.ok(bannerHtml.includes(expectedTitle), `${mode}/${loc} 应渲染横幅标题`);
     assert.ok(bannerHtml.includes(expectedExit), `${mode}/${loc} 应渲染退出按钮文案`);
   }
-  useDesktopStore.setState({ locale: "zh", permissionMode: "default" });
-  const defaultHtml = renderToStaticMarkup(React.createElement(ChatThreadPane));
-  assert.equal(defaultHtml.includes('data-testid="permission-mode-banner"'), false);
+  for (const [mode, loc] of [
+    ["zen", "zh"],
+    ["zen", "en"],
+    ["default", "zh"]
+  ]) {
+    useDesktopStore.setState({ locale: loc, permissionMode: mode });
+    const hiddenHtml = renderToStaticMarkup(React.createElement(ChatThreadPane));
+    assert.equal(hiddenHtml.includes('data-testid="permission-mode-banner"'), false, `${mode}/${loc} 不应渲染顶部告警横幅`);
+  }
 });

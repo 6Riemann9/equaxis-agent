@@ -36,9 +36,9 @@ const BRAND_THEME_CHOICES: ReadonlyArray<{
   en: string;
   swatch: string;
 }> = [
-  { id: "obsidian", zh: "暮墨", en: "Ink", swatch: "#7DCFB6" },
-  { id: "celadon", zh: "瓷青", en: "Celadon", swatch: "#2E6485" },
-  { id: "atelier", zh: "宣纸", en: "Atelier", swatch: "#A8411D" }
+  { id: "obsidian", zh: "暮墨", en: "Ink", swatch: "#7BD1BE" },
+  { id: "celadon", zh: "瓷青", en: "Celadon", swatch: "#286383" },
+  { id: "atelier", zh: "宣纸", en: "Atelier", swatch: "#9D4219" }
 ];
 
 const WORKSPACE_ROUTES: ReadonlyArray<{

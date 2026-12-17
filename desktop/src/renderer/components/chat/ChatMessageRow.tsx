@@ -1,6 +1,6 @@
 import React from "react";
 import { VerificationCard } from "./VerificationCard";
-import { AlertCircle, Pin } from "lucide-react";
+import { AlertCircle } from "lucide-react";
 import type { ChatMessage, DefaultTranscriptView, VerbosityMode } from "@shared/protocol";
 import { formatApprovalSystemNoticeText } from "../../lib/approval-display";
 import type { ChatFindSection } from "../../lib/chat-find";
@@ -9,19 +9,23 @@ import { translate, useT } from "../../lib/i18n";
 import { sanitizeAssistantTurnTexts } from "../../lib/sanitize-leaked-tool-xml";
 import { useDesktopStore } from "../../store/useDesktopStore";
 import { ChatMarkdownContent } from "../ChatMarkdownContent";
-import { EquaxisMark } from "../EquaxisMark";
 import { NerdFileIcon } from "../NerdIcons";
 import { PlanConfirmationCard } from "../PlanConfirmationCard";
 import { isSwarmToolName, SwarmMessageActionBanner } from "../swarm/SwarmLaunchCard";
 import { UserAvatar } from "../UserAvatar";
 import { AskUserSummaryCard } from "./AskUserSummaryCard";
-import { AssistantTurnWorkFold } from "./AssistantTurnWorkFold";
+import { AssistantMessageHeader } from "./AssistantMessageHeader";
+import {
+  AssistantTurnWorkFold,
+  CompactInlineThinkingToggle,
+  useAssistantTurnFoldState
+} from "./AssistantTurnWorkFold";
 import {
   AssistantMessageActionBar,
   UserMessageActionBar,
   UserMessageInlineEditor
 } from "./ChatMessageActionBar";
-import { CopyMessageButton, HighlightedText } from "./ChatMessageShared";
+import { HighlightedText } from "./ChatMessageShared";
 import { getCleanUserMessageText, UserMessageContent } from "./UserMessageContent";
 
 export interface ChatMessageRowProps {
@@ -40,6 +44,8 @@ export interface ChatMessageRowProps {
   onExecuteSwarm: () => void;
   onRefinePlan: () => void;
   isPinned?: boolean;
+  isLatest?: boolean;
+  sameModelAsPrevious?: boolean;
   isSessionRunning?: boolean;
   isReadOnly?: boolean;
   isEditing?: boolean;
@@ -138,7 +144,7 @@ export const SystemAndUserMessageRow: React.FC<{
           />
         ) : (
           <div
-            className={`max-w-[85%] rounded-2xl bg-[var(--bg-surface)]/92 px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)] ${
+            className={`max-w-[85%] rounded-2xl border border-[var(--border-user-bubble)] bg-[var(--bg-user-bubble)] px-4 py-2.5 text-[length:var(--font-transcript-size)] leading-[1.68] text-[var(--text-primary)] ${
               isActiveFindMatch ? "ring-1 ring-[var(--accent-primary)]/60" : ""
             }`}
             style={{ fontFamily: "var(--font-response)" }}
@@ -197,6 +203,8 @@ export const AssistantTurnMessageRow: React.FC<{
   activeHitMessageId: string | null;
   activeFindSection: ChatFindSection | null;
   isPinned: boolean;
+  isLatest?: boolean;
+  sameModelAsPrevious?: boolean;
   isSessionRunning: boolean;
   isReadOnly: boolean;
   submittingEdit?: boolean;
@@ -216,6 +224,8 @@ export const AssistantTurnMessageRow: React.FC<{
   activeHitMessageId,
   activeFindSection,
   isPinned,
+  isLatest = false,
+  sameModelAsPrevious = false,
   isSessionRunning,
   isReadOnly,
   submittingEdit = false,
@@ -241,61 +251,45 @@ export const AssistantTurnMessageRow: React.FC<{
     allTools.length === 0 &&
     turnGroup.messages.some((m) => Boolean((m.thinking ?? "").trim()));
   const turnAborted = !turnGroup.isActive && Boolean(headerMsg.aborted);
+  const activeLabel = hasRunningTool
+    ? t("ccs.chat.runningTool")
+    : hasThinkingOnly
+      ? t("ccs.chat.thinkingLabel")
+      : t("ccs.chat.generatingLabel");
+  const foldState = useAssistantTurnFoldState({
+    group: turnGroup,
+    verbosity,
+    defaultView,
+    highlightQuery
+  });
 
   return (
     <div
       data-find-active={isActiveFindMatch ? "true" : undefined}
       data-chat-message-root="true"
-      className={`group mx-auto w-full ${widthClass} py-3.5 ${
+      className={`group mx-auto w-full ${widthClass} py-2.5 ${
         isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/40" : ""
       }`}
     >
-      <div className="mb-2.5 flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
-        <div className="flex items-center gap-2">
-          <EquaxisMark className="h-4.5 w-4.5 shrink-0" thinking={turnGroup.isActive} />
-          <span className="font-semibold text-[var(--text-primary)]">Equaxis</span>
-          {displayModelLabel && (
-            <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-              · {displayModelLabel}
-            </span>
-          )}
-          {isPinned && (
-            <span className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
-              <Pin className="h-2.5 w-2.5" />
-              {t("ccs.chat.pinnedBadge")}
-            </span>
-          )}
-          {turnAborted && (
-            <span
-              data-testid="assistant-aborted-badge"
-              className="rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]"
-            >
-              {translate(locale, "messageAborted")}
-            </span>
-          )}
-          {turnGroup.isActive && (
-            <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--status-ok)]">
-              <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-              {hasRunningTool
-                ? t("ccs.chat.runningTool")
-                : hasThinkingOnly
-                  ? t("ccs.chat.thinkingLabel")
-                  : t("ccs.chat.generatingLabel")}
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2">
-          <CopyMessageButton text={copyText} locale={locale} />
-          <span className="tabular-nums font-mono text-[10px]">
-            {new Date(headerMsg.timestamp).toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit"
-            })}
-          </span>
-        </div>
-      </div>
+      <AssistantMessageHeader
+        locale={locale}
+        timestamp={headerMsg.timestamp}
+        modelLabel={displayModelLabel}
+        sameModelAsPrevious={sameModelAsPrevious}
+        isPinned={isPinned}
+        isAborted={turnAborted}
+        isActive={turnGroup.isActive}
+        activeLabel={activeLabel}
+        inlineFoldSlot={
+          foldState.showInlineToggle ? (
+            <CompactInlineThinkingToggle
+              group={turnGroup}
+              locale={locale}
+              onExpand={() => foldState.setExpanded(true)}
+            />
+          ) : undefined
+        }
+      />
 
       <AssistantTurnWorkFold
         group={turnGroup}
@@ -305,6 +299,9 @@ export const AssistantTurnMessageRow: React.FC<{
         highlightQuery={highlightQuery}
         activeHitMessageId={activeHitMessageId}
         activeFindSection={activeFindSection}
+        expanded={foldState.expanded}
+        onToggleExpanded={foldState.toggleExpanded}
+        hideWhenCollapsed={foldState.canInlineInHeader}
       />
 
       <AskUserSummaryCard items={askUserItems} locale={locale} />
@@ -343,6 +340,7 @@ export const AssistantTurnMessageRow: React.FC<{
             copyText={copyText}
             locale={locale}
             pinned={isPinned}
+            isLatest={isLatest}
             usage={turnUsage}
             disabledActions={isReadOnly || isSessionRunning || submittingEdit}
             onFork={onFork ? () => onFork(headerMsg.entryId ?? headerMsg.id) : undefined}

@@ -22,9 +22,9 @@ const ACCENT_PRESETS: Array<{
   swatch?: string;
 }> = [
   { id: "teal", titleKey: "prefs.accent.tealFull", shortKey: "prefs.accent.tealShort" },
-  { id: "cobalt", titleKey: "prefs.accent.cobalt", shortKey: "prefs.accent.cobalt", swatch: "#3B82F6" },
-  { id: "emerald", titleKey: "prefs.accent.emerald", shortKey: "prefs.accent.emerald", swatch: "#10B981" },
-  { id: "amber", titleKey: "prefs.accent.amber", shortKey: "prefs.accent.amber", swatch: "#F59E0B" }
+  { id: "cobalt", titleKey: "prefs.accent.cobalt", shortKey: "prefs.accent.cobalt", swatch: "#4B82C8" },
+  { id: "emerald", titleKey: "prefs.accent.emerald", shortKey: "prefs.accent.emerald", swatch: "#2A986E" },
+  { id: "amber", titleKey: "prefs.accent.amber", shortKey: "prefs.accent.amber", swatch: "#C88435" }
 ];
 
 function subscribeZoom(refresh: () => void) {

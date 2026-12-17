@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, Flame, Lock, Pin, ShieldAlert, X } from "lucide-react";
+import { ArrowDown, Lock, ShieldAlert, X } from "lucide-react";
 import { wrapPromptInstruction } from "@shared/prompt-instruction";
 import { resolveSessionDisplayTitle } from "@shared/session-naming";
 import { useIsSessionAborting } from "../lib/abort-state";
@@ -9,6 +9,8 @@ import { findMatchesInMessages } from "../lib/chat-find";
 import {
   buildMessageIndexToDisplayIndex,
   extractCompletedAskUserItems,
+  findPreviousAssistantModelLabel,
+  getDisplayItemModelLabel,
   groupMessagesIntoTurnItems
 } from "../lib/chat-turn-groups";
 import { translate, useT } from "../lib/i18n";
@@ -34,13 +36,13 @@ import { ChatContextMenu, ChatHistory, useChatContextMenu } from "./chat/ChatCon
 import { buildDefaultChatFileMenuActions } from "./chat/ChatFileContextMenu";
 import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
 import { AssistantMessageActionBar } from "./chat/ChatMessageActionBar";
+import { AssistantMessageHeader } from "./chat/AssistantMessageHeader";
 import {
   AssistantTurnMessageRow,
   SystemAndUserMessageRow,
   type ChatMessageRowProps
 } from "./chat/ChatMessageRow";
 import {
-  CopyMessageButton,
   SharedThinkingFold,
   SharedToolCard
 } from "./chat/ChatMessageShared";
@@ -82,6 +84,8 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
   onExecuteSwarm,
   onRefinePlan,
   isPinned = false,
+  isLatest = false,
+  sameModelAsPrevious = false,
   isSessionRunning = false,
   isReadOnly = false,
   isEditing = false,
@@ -131,6 +135,8 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
         activeHitMessageId={activeHitMessageId}
         activeFindSection={activeFindSection}
         isPinned={isPinned}
+        isLatest={isLatest}
+        sameModelAsPrevious={sameModelAsPrevious}
         isSessionRunning={isSessionRunning}
         isReadOnly={isReadOnly}
         submittingEdit={submittingEdit}
@@ -157,63 +163,33 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
     .filter(Boolean)
     .join(t("ccs.chat.summaryCollapsedJoin"));
 
+  const singleActiveLabel = message.tools?.some((tool) => tool.status === "running")
+    ? t("ccs.chat.runningTool")
+    : displayText.trim().length > 0
+      ? t("ccs.chat.generatingLabel")
+      : (message.thinking ?? "").trim().length > 0 && toolCount === 0
+        ? t("ccs.chat.thinkingLabel")
+        : t("ccs.chat.generatingLabel");
+
   return (
     <div
       data-find-active={isActiveFindMatch ? "true" : undefined}
       data-chat-message-root="true"
-      className={`group mx-auto w-full ${widthClass} py-3.5 ${
+      className={`group mx-auto w-full ${widthClass} py-2.5 ${
         isActiveFindMatch ? "rounded-xl ring-1 ring-[var(--accent-primary)]/40" : ""
       }`}
     >
       {/* 无外框直接排印在画布上的助手回复流 */}
-      <div className="mb-2.5 flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
-        <div className="flex items-center gap-2">
-          <EquaxisMark className="h-4.5 w-4.5 shrink-0" thinking={Boolean(message.streaming)} />
-          <span className="font-semibold text-[var(--text-primary)]">Equaxis</span>
-          {message.modelLabel && (
-            <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
-              · {message.modelLabel}
-            </span>
-          )}
-          {isPinned && (
-            <span className="inline-flex items-center gap-1 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
-              <Pin className="h-2.5 w-2.5" />
-              {t("ccs.chat.pinnedBadge")}
-            </span>
-          )}
-          {!message.streaming && message.aborted && (
-            <span
-              data-testid="assistant-aborted-badge"
-              className="rounded-md border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--status-warn)]"
-            >
-              {translate(locale, "messageAborted")}
-            </span>
-          )}
-          {message.streaming && (
-            <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-[var(--status-ok)]">
-              <span className="animate-equaxis-pulse h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-              {message.tools?.some((tool) => tool.status === "running")
-                ? t("ccs.chat.runningTool")
-                : displayText.trim().length > 0
-                  ? t("ccs.chat.generatingLabel")
-                  : (message.thinking ?? "").trim().length > 0 && toolCount === 0
-                    ? t("ccs.chat.thinkingLabel")
-                    : t("ccs.chat.generatingLabel")}
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2">
-          <CopyMessageButton text={displayText} locale={locale} />
-          <span className="tabular-nums font-mono text-[10px]">
-            {new Date(message.timestamp).toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit"
-            })}
-          </span>
-        </div>
-      </div>
+      <AssistantMessageHeader
+        locale={locale}
+        timestamp={message.timestamp}
+        modelLabel={message.modelLabel}
+        sameModelAsPrevious={sameModelAsPrevious}
+        isPinned={isPinned}
+        isAborted={!message.streaming && Boolean(message.aborted)}
+        isActive={Boolean(message.streaming)}
+        activeLabel={singleActiveLabel}
+      />
 
       {collapseDetails && (hasThinking || toolCount > 0) ? (
         <>
@@ -316,6 +292,7 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
           copyText={displayText}
           locale={locale}
           pinned={isPinned}
+          isLatest={isLatest}
           disabledActions={isReadOnly || isSessionRunning}
           onFork={onFork ? () => onFork(message.entryId ?? message.id) : undefined}
           onTogglePin={onTogglePin ? () => onTogglePin(message.id) : undefined}
@@ -731,10 +708,9 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
         />
       )}
 
-      {/* 权限护栏 / 高风险模式常驻提示条（plan / zen / bypass 窄视口同样保持可见退出按钮） */}
-      {!isSplitCompare && (permissionMode === "plan" || permissionMode === "zen" || permissionMode === "bypass") && (() => {
+      {/* 权限护栏常驻提示条（plan / bypass 窄视口同样保持可见退出按钮；zen 不展示顶部告警横幅） */}
+      {!isSplitCompare && (permissionMode === "plan" || permissionMode === "bypass") && (() => {
         const isPlan = permissionMode === "plan";
-        const isZen = permissionMode === "zen";
         const barTone = isPlan
           ? "border-[var(--status-warn)]/30 bg-[var(--status-warn-soft)]"
           : "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)]";
@@ -742,21 +718,9 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
         const btnBorder = isPlan
           ? "border-[var(--status-warn)]/40"
           : "border-[var(--status-danger)]/45";
-        const bannerTitle = isPlan
-          ? t("planBannerTitle")
-          : isZen
-            ? t("zenBannerTitle")
-            : t("bypassBannerTitle");
-        const bannerDesc = isPlan
-          ? t("planBannerDesc")
-          : isZen
-            ? t("zenBannerDesc")
-            : t("bypassBannerDesc");
-        const exitLabel = isPlan
-          ? t("ccs.chat.exitPlan")
-          : isZen
-            ? t("ccs.chat.exitZen")
-            : t("ccs.chat.exitBypass");
+        const bannerTitle = isPlan ? t("planBannerTitle") : t("bypassBannerTitle");
+        const bannerDesc = isPlan ? t("planBannerDesc") : t("bypassBannerDesc");
+        const exitLabel = isPlan ? t("ccs.chat.exitPlan") : t("ccs.chat.exitBypass");
         return (
           <div
             data-testid="permission-mode-banner"
@@ -766,8 +730,6 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
             <div className={`flex min-w-0 flex-1 items-center gap-2 ${textTone}`}>
               {isPlan ? (
                 <Lock className="h-3.5 w-3.5 shrink-0" />
-              ) : isZen ? (
-                <Flame className="h-3.5 w-3.5 shrink-0" />
               ) : (
                 <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
               )}
@@ -854,6 +816,14 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                       ? item.group.memberMessageIds.includes(find.activeHit.messageId)
                       : find.activeHit.messageId === item.message.id)
                 );
+                const currentModelLabel = getDisplayItemModelLabel(item);
+                const prevModelLabel = currentModelLabel
+                  ? findPreviousAssistantModelLabel(displayItems, vRow.index)
+                  : undefined;
+                const sameModelAsPrevious = Boolean(
+                  currentModelLabel && prevModelLabel && currentModelLabel === prevModelLabel
+                );
+                const isLatest = vRow.index === displayItems.length - 1;
                 return (
                   <div
                     key={item.id}
@@ -883,6 +853,8 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
                       onExecuteSwarm={handleExecuteSwarm}
                       onRefinePlan={handleRefinePlan}
                       isPinned={pinnedMessageSet.has(turnGroup ? turnGroup.id : rowMsg.id)}
+                      isLatest={isLatest}
+                      sameModelAsPrevious={sameModelAsPrevious}
                       isSessionRunning={Boolean(targetSession?.isRunning)}
                       isReadOnly={false}
                       isEditing={editingMessageId === rowMsg.id}
@@ -905,7 +877,7 @@ export const ChatThreadPane: React.FC<ChatThreadPaneProps> = ({
 
         {/* Jump to Bottom Floating Pill */}
         {!stickToBottom && messages.length > 0 && (
-          <div className="pointer-events-none absolute right-5 bottom-2.5 z-20 flex justify-end">
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
             <button
               type="button"
               onClick={() => void handleJumpToBottom()}
