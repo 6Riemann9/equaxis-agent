@@ -51,7 +51,8 @@ async function loadCompiledModules() {
         stdin: {
           contents: [
             'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
-            'export { ComposerModelButton, ComposerModelMenu } from "./src/renderer/components/composer/ComposerModelControls.tsx";'
+            'export { ComposerModelButton, ComposerModelMenu } from "./src/renderer/components/composer/ComposerModelControls.tsx";',
+            'export { preloadProviderIcons } from "./src/renderer/components/ProviderIcon.tsx";'
           ].join("\n"),
           resolveDir: desktopRoot,
           loader: "ts"
@@ -148,7 +149,8 @@ test("syncProjectDefaultModel 同步更新 projectDefaultModel、activeModel 并
 test("ComposerModelButton 与 ComposerModelMenu 正确渲染自定义及内置模型的服务商图标与默认标识", async () => {
   const { storeMod, controlsMod } = await loadCompiledModules();
   const { useDesktopStore } = storeMod;
-  const { ComposerModelButton, ComposerModelMenu } = controlsMod;
+  const { ComposerModelButton, ComposerModelMenu, preloadProviderIcons } = controlsMod;
+  await preloadProviderIcons();
 
   // 1. 验证自定义网关模型（如 magpie/auto/deepseek-v4.1-flash）即使不在列表中也能兜底显示且展示「默认」胶囊
   useDesktopStore.setState({
@@ -165,7 +167,9 @@ test("ComposerModelButton 与 ComposerModelMenu 正确渲染自定义及内置�
   assert.ok(btnHtml.includes('data-testid="composer-model-btn"'));
   assert.ok(btnHtml.includes("auto/deepseek-v4.1-flash · magpie"));
   assert.ok(btnHtml.includes('data-vendor-kind="deepseek"'));
-  assert.ok(btnHtml.includes("<svg"));
+  assert.ok(btnHtml.includes('data-icon-key="deepseek"'));
+  assert.ok(btnHtml.includes("<img"));
+  assert.ok(btnHtml.includes("data:image/svg+xml;charset=utf-8,"));
 
   const menuHtml = renderToStaticMarkup(
     React.createElement(ComposerModelMenu, { open: true, onClose: () => {} })
@@ -197,6 +201,8 @@ test("ComposerModelButton 与 ComposerModelMenu 正确渲染自定义及内置�
     React.createElement(ComposerModelButton, { onToggle: () => {} })
   );
   assert.ok(deepseekBtnHtml.includes('data-testid="composer-model-btn"'));
-  assert.ok(deepseekBtnHtml.includes("<svg"));
+  assert.ok(deepseekBtnHtml.includes('data-icon-key="deepseek"'));
+  assert.ok(deepseekBtnHtml.includes("<img"));
+  assert.ok(deepseekBtnHtml.includes("data:image/svg+xml;charset=utf-8,"));
   assert.ok(deepseekBtnHtml.includes("DeepSeek Chat"));
 });

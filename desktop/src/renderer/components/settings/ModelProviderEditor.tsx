@@ -560,6 +560,16 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
                       }`}
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-2">
+                        <ProviderIcon
+                          providerId={draft.id || m.provider}
+                          name={draft.name}
+                          api={m.api ?? draft.api}
+                          baseUrl={m.baseUrl ?? draft.baseUrl}
+                          modelId={m.id}
+                          modelName={m.name}
+                          size="sm"
+                          showBadgeFrame
+                        />
                         <span
                           title={displayTitle}
                           className="truncate font-medium text-[var(--text-primary)]"
@@ -655,54 +665,67 @@ export const ModelProviderEditor: React.FC<ModelProviderEditorProps> = ({
                   key={m.id}
                   className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px]"
                 >
-                  <div className="min-w-0 flex-1">
-                    <div
-                      title={m.id}
-                      className="truncate font-mono font-medium text-[var(--text-primary)]"
-                    >
-                      {m.id}
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
-                      <label className="inline-flex items-center gap-1">
-                        <span>Ctx</span>
-                        <input
-                          type="number"
-                          min={1}
-                          value={m.contextWindow ?? ""}
-                          onChange={(e) => {
-                            const raw = e.target.value.trim();
-                            const val = raw ? Number(raw) : undefined;
-                            const next = [...draft.models];
-                            next[idx] = {
-                              ...m,
-                              contextWindow: val && val > 0 ? Math.round(val) : undefined
-                            };
-                            onDraftChange({ ...draft, models: next });
-                          }}
-                          placeholder="128000"
-                          className="tabular-nums h-5 w-18 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-1 font-mono text-[10px] text-[var(--text-primary)] outline-none"
-                        />
-                      </label>
-                      <label className="inline-flex items-center gap-1">
-                        <span>Max</span>
-                        <input
-                          type="number"
-                          min={1}
-                          value={m.maxTokens ?? ""}
-                          onChange={(e) => {
-                            const raw = e.target.value.trim();
-                            const val = raw ? Number(raw) : undefined;
-                            const next = [...draft.models];
-                            next[idx] = {
-                              ...m,
-                              maxTokens: val && val > 0 ? Math.round(val) : undefined
-                            };
-                            onDraftChange({ ...draft, models: next });
-                          }}
-                          placeholder="16384"
-                          className="tabular-nums h-5 w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-1 font-mono text-[10px] text-[var(--text-primary)] outline-none"
-                        />
-                      </label>
+                  <div className="flex min-w-0 flex-1 items-start gap-2">
+                    <ProviderIcon
+                      providerId={draft.id || "custom"}
+                      name={draft.name}
+                      api={draft.api}
+                      baseUrl={draft.baseUrl}
+                      modelId={m.id}
+                      modelName={m.name}
+                      size="sm"
+                      showBadgeFrame
+                      className="mt-0.5"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div
+                        title={m.id}
+                        className="truncate font-mono font-medium text-[var(--text-primary)]"
+                      >
+                        {m.id}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
+                        <label className="inline-flex items-center gap-1">
+                          <span>Ctx</span>
+                          <input
+                            type="number"
+                            min={1}
+                            value={m.contextWindow ?? ""}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              const val = raw ? Number(raw) : undefined;
+                              const next = [...draft.models];
+                              next[idx] = {
+                                ...m,
+                                contextWindow: val && val > 0 ? Math.round(val) : undefined
+                              };
+                              onDraftChange({ ...draft, models: next });
+                            }}
+                            placeholder="128000"
+                            className="tabular-nums h-5 w-18 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-1 font-mono text-[10px] text-[var(--text-primary)] outline-none"
+                          />
+                        </label>
+                        <label className="inline-flex items-center gap-1">
+                          <span>Max</span>
+                          <input
+                            type="number"
+                            min={1}
+                            value={m.maxTokens ?? ""}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              const val = raw ? Number(raw) : undefined;
+                              const next = [...draft.models];
+                              next[idx] = {
+                                ...m,
+                                maxTokens: val && val > 0 ? Math.round(val) : undefined
+                              };
+                              onDraftChange({ ...draft, models: next });
+                            }}
+                            placeholder="16384"
+                            className="tabular-nums h-5 w-16 rounded border border-[var(--border-subtle)] bg-[var(--bg-input)] px-1 font-mono text-[10px] text-[var(--text-primary)] outline-none"
+                          />
+                        </label>
+                      </div>
                     </div>
                   </div>
 

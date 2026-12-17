@@ -61,6 +61,7 @@ async function loadTestModules() {
             "composer",
             "ComposerModelControls.tsx"
           ),
+          providerIcon: path.join(desktopRoot, "src", "renderer", "components", "ProviderIcon.tsx"),
           storeStub: storeStubPath
         },
         outdir: tmpDir,
@@ -88,12 +89,18 @@ async function loadTestModules() {
         logLevel: "silent"
       });
 
-      const [thinkingMod, controlsMod, stubMod] = await Promise.all([
+      const [thinkingMod, controlsMod, providerIconMod, stubMod] = await Promise.all([
         import(pathToFileURL(path.join(tmpDir, "thinkingLevels.mjs")).href),
         import(pathToFileURL(path.join(tmpDir, "composerModelControls.mjs")).href),
+        import(pathToFileURL(path.join(tmpDir, "providerIcon.mjs")).href),
         import(pathToFileURL(path.join(tmpDir, "storeStub.mjs")).href)
       ]);
-      return { thinkingMod, controlsMod, mockStoreState: stubMod.mockStoreState };
+      return {
+        thinkingMod,
+        controlsMod,
+        preloadProviderIcons: providerIconMod.preloadProviderIcons,
+        mockStoreState: stubMod.mockStoreState
+      };
     })();
   }
   return await bundlePromise;
@@ -187,8 +194,9 @@ test("resolveSupportedThinkingLevels 与 clampThinkingLevelForModel 准确映射
 });
 
 test("ComposerModelMenu 渲染按模型动态滑块、标准档位与真实厂商图标", async () => {
-  const { controlsMod, mockStoreState } = await loadTestModules();
+  const { controlsMod, preloadProviderIcons, mockStoreState } = await loadTestModules();
   const { ComposerModelMenu, ComposerModelButton } = controlsMod;
+  await preloadProviderIcons();
 
   const glmModel = {
     provider: "magpie",
@@ -222,8 +230,8 @@ test("ComposerModelMenu 渲染按模型动态滑块、标准档位与真实厂�
   };
   const nonReasoningAuto = {
     provider: "magpie",
-    id: "tokenhub-deepexios/Auto",
-    name: "Auto · 公司",
+    id: "upstream-a/Auto",
+    name: "Auto · upstream-a",
     reasoning: false,
     thinkingLevels: ["off"]
   };
@@ -257,10 +265,15 @@ test("ComposerModelMenu 渲染按模型动态滑块、标准档位与真实厂�
   assert.ok(htmlGlm.includes('data-vendor-kind="moonshot"'));
   assert.ok(htmlGlm.includes('data-vendor-kind="anthropic"'));
   assert.ok(htmlGlm.includes('data-vendor-kind="router"'));
+  assert.ok(htmlGlm.includes('data-icon-key="chatglm"'));
+  assert.ok(htmlGlm.includes('data-icon-key="deepseek"'));
+  assert.ok(htmlGlm.includes('data-icon-key="kimi"'));
+  assert.ok(htmlGlm.includes('data-icon-key="claude"'));
+  assert.ok(htmlGlm.includes('data-icon-key="router"'));
   assert.equal(htmlGlm.includes(">MA<"), false);
 
   // 非推理模型显示不可调节提示而非滑块
-  mockStoreState.activeModel = { provider: "magpie", id: "tokenhub-deepexios/Auto" };
+  mockStoreState.activeModel = { provider: "magpie", id: "upstream-a/Auto" };
   const htmlNonReasoning = renderToStaticMarkup(
     React.createElement(ComposerModelMenu, { open: true, onClose: () => {} })
   );

@@ -74,6 +74,7 @@ async function loadUiModule() {
             'export { ModelProviderEditor } from "./src/renderer/components/settings/ModelProviderEditor.tsx";',
             'export { ModelsTab, buildImportedModelEntry } from "./src/renderer/components/settings/ModelsTab.tsx";',
             'export { ReviewRoutingEditor } from "./src/renderer/components/settings/ReviewRoutingEditor.tsx";',
+            'export { preloadProviderIcons } from "./src/renderer/components/ProviderIcon.tsx";',
             'export { createTranslator } from "./src/renderer/lib/i18n.ts";',
             'export { SettingSection, SettingRow, SegmentedControl } from "./src/renderer/components/settings/SettingsPrimitives.tsx";'
           ].join("\n"),
@@ -122,13 +123,14 @@ test("optional routing requires an explicit choice and fixed roles cannot activa
 });
 
 test("ModelProviderEditor SSR 渲染极端长模型目录、长默认模型徽章、长 Header 与超长探测 URL", async () => {
-  const { ModelProviderEditor } = await loadUiModule();
+  const { ModelProviderEditor, preloadProviderIcons } = await loadUiModule();
+  await preloadProviderIcons();
 
   const longDefaultModel = "Qwen4-35B-A3B-Uncensored-Extreme-Long-NVFP4-Quantized";
   const catalogModels = Array.from({ length: 50 }, (_, i) => ({
     provider: "magpie",
-    id: `tokenhub-deepexios/DeepSeek-V4.1-Flash-Long-Enterprise-Gateway-Alias-${i + 1}`,
-    name: `TokenHub Enterprise DeepSeek V4.1 Flash Alias #${i + 1}`,
+    id: `upstream-a/DeepSeek-V4.1-Flash-Long-Enterprise-Gateway-Alias-${i + 1}`,
+    name: `Gateway Enterprise DeepSeek V4.1 Flash Alias #${i + 1}`,
     reasoning: true,
     input: ["text", "image"],
     contextWindow: 128000
@@ -229,6 +231,9 @@ test("ModelProviderEditor SSR 渲染极端长模型目录、长默认模型徽�
   assert.ok(!html.includes('data-testid="catalog-model-row-' + catalogModels[49].id + '"'));
   assert.ok(html.includes("X-Very-Long-Enterprise-Tenant-Routing-Header"));
   assert.ok(html.includes("gateway.internal.example.com"));
+  assert.ok(html.includes('data-icon-key="qwen"'));
+  assert.ok(html.includes('data-icon-key="deepseek"'));
+  assert.ok(html.includes("data:image/svg+xml;charset=utf-8,"));
 
   // 未设默认服务商且 draft 为非默认时应展示「设为默认」按钮
   const nonDefaultHtml = renderToStaticMarkup(
