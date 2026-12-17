@@ -1,6 +1,6 @@
 # Equaxis 升级与配置迁移指南
 
-**适用版本**：Equaxis `1.5.0` · Pi 内核 `1.8.0` · 配置 Schema `v1`
+**适用版本**：源码基线 `1.5.0`（npm 已发布 `0.3.6` / GitHub 预发布 `v1.0.0-rc.1`） · Pi 内核 `1.8.0` · 配置 Schema `v1`
 
 > 关联文档：[INSTALL.md](INSTALL.md) · [CONFIG_REFERENCE.md](CONFIG_REFERENCE.md) · [EXTENSION_COMPATIBILITY.md](EXTENSION_COMPATIBILITY.md) · [RELEASE_ENGINEERING.md](RELEASE_ENGINEERING.md)
 
@@ -55,6 +55,8 @@ equaxis config view --json
 ## 二、CLI 升级与上游 Pi 内核对齐
 
 ### 1. 全局 npm 用户升级
+
+> 渠道提示：npm 注册表当前最新已发布版本为 **`0.3.6`**（`1.5.0` 将随 `v1.5.0` 正式发布标签同步推至 npm）；如需升级至仓库主干 `1.5.0`，请从源码构建或参见 [INSTALL.md](INSTALL.md)。
 
 ```bash
 npm install -g equaxis-agent@latest

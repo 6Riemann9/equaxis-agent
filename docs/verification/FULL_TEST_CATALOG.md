@@ -297,7 +297,7 @@ M5 需要为本轮显式设置模型 ID。检查真实工具调用和返回结�
 
 ### PA Relay、PA Web、Flutter 与 Desktop Bridge
 
-先跑 G9、G10，再用独立测试 Relay、两台桌面节点、两个测试身份、真实浏览器和 Android 真机。参照 [PA 历史验收](../pa/PA_ACCEPTANCE_REPORT.md) 和 [协议表](../engineering/PROTOCOLS_MAP.md)，每次重新核实传输层，不能把老报告直接沿用到新制品。
+先跑 G9、G10，再用独立测试 Relay、两台桌面节点、两个测试身份、真实浏览器和 Android 真机。参照 [PA 历史验收](../pa/PA_ACCEPTANCE_REPORT.md)（含 §3.1 WSS / WebRTC / Relay 实测边界：Dart 单测使用 `FakePaTransportClient` 与 `_FakeRtcAdapter`、`mobile/` 暂未集成 `flutter_webrtc` 而默认 `NoopPaRtcPeerAdapter`、`relay/src/index.ts` 仅本地 `typecheck`，自动化测试针对 `src/pa-relay/local-relay.mjs`）和 [协议表](../engineering/PROTOCOLS_MAP.md)，每次重新核实传输层，不能把老报告直接沿用到新制品。
 
 | ID | 级别 | 最低环境 | 入口 | 操作与故障 | 通过判据与证据 |
 |---|---|---|---|---|---|

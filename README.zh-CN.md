@@ -102,10 +102,18 @@ Equaxis 解决的不是“再写一个对话套壳”，而是把具备完整工
 
 ### 1. npm 全局安装与启动
 
-需 **Node.js >= 22.19.0**（见 `package.json#engines`）。
+> **分发渠道与版本对照**：
+>
+> | 分发渠道 | 当前版本 | 涵盖范围与说明 |
+> |---|---|---|
+> | **源码仓库主干（`main`）** | **`1.5.0`** | 仓库清单（`package.json`、`desktop/package.json`、`crates/equaxis-native/Cargo.toml`）对齐的完整开发与测试基线 |
+> | **npm 公开注册表（`equaxis-agent`）** | **`0.3.6`** | `v1.5.0` 正式 Tag 发布前，npm 注册表当前已发布的全局 CLI 版本 |
+> | **GitHub 公开预发布（Releases）** | **`v1.0.0-rc.1`** | [GitHub Releases](https://github.com/6Riemann9/equaxis-agent/releases) 当前公开的桌面端预发布制品（未签名 `-rc` 包；`Equaxis-Desktop-1.5.0-*` 产物将在正式打标 `v1.5.0` 后产出） |
+
+需 **Node.js >= 22.19.0**（见 `package.json#engines`）。如需立即运行 `1.5.0` 完整功能与桌面端，请使用下方 **2. 从源码构建**。
 
 ```powershell
-# 全局安装
+# 全局安装（当前 npm 公开版本为 0.3.6）
 npm install -g equaxis-agent
 
 # 配置模型凭据（或在 TUI 内执行 /login，与桌面端共享 ~/.equaxis/agent/auth.json）
@@ -143,7 +151,7 @@ equaxis --profile full                 # 以全量扩展档位启动
 npm run desktop:build                  # 编译 crates/equaxis-native (release) 并构建 Electron/Vite 产物
 npm run desktop                        # 启动 Equaxis Desktop 工作台
 
-# 预编译 GitHub Releases 安装包校验（SHA-256 + SLSA 来源证明）：
+# 预编译 GitHub Releases 安装包校验（对应 v1.5.0 正式发布流水线；当前公开预发布版本为 v1.0.0-rc.1）：
 # sha256sum --ignore-missing -c SHA256SUMS.txt
 # gh attestation verify ./Equaxis-Desktop-1.5.0-win-x64-setup.exe --repo 6Riemann9/equaxis-agent
 ```
@@ -229,6 +237,7 @@ docker compose -f deploy/docker-compose.yml up -d --build   # 或通过非 root 
 | `npm run test:protocols` | MCP / ACP / LSP / DAP 协议适配器验证套件 |
 | `npm run smoke:desktop` | Desktop Bridge 与 `equaxis-native` 端到端冒烟验证及子孙进程零泄漏断言 |
 | `npm --prefix desktop run test:e2e` | Playwright 真实 Electron 7 大稳定性恢复测试（`desktop/tests/e2e/electron-resilience-m5.spec.ts`） |
+| PA 移动端 / WebRTC / Relay 测试边界 | Mobile `flutter test` 基于内存桩 `FakePaTransportClient`（非真实 TLS `wss://`）与 `_FakeRtcAdapter` 运行，`mobile/pubspec.yaml` 未集成 `flutter_webrtc` 且默认使用 `NoopPaRtcPeerAdapter`；桌面端 `PaRtcBridge` / `pa-rtc-host.ts` 仅验证模拟 IPC 信令；Node 集成测试连接环回 `src/pa-relay/local-relay.mjs`（`ws://127.0.0.1`），Cloudflare Worker（`relay/src/index.ts`）本地仅通过 `npm --prefix relay run typecheck` 检查（详见 [PA 验收报告](docs/pa/PA_ACCEPTANCE_REPORT.md)） |
 | `npm --prefix desktop run test:magpie` | 先构建桌面端，再手动运行。通过本机 Magpie 发起一次随机码校验和一次短对话，服务商可能计费。 |
 | `npm --prefix desktop run test:magpie -- --queue` | 使用支持工具调用的 Magpie 模型，在临时项目拒绝写入、调整两条消息的顺序并重载窗口。手动恢复队列后核对会话日志中的两次回复。会产生真实请求，服务商可能计费。 |
 | `npm --prefix desktop run test:magpie:restart` | 把 `EQUAXIS_LIVE_MODEL` 设为第二个 Magpie 模型。通过 CLI 和无窗口桌面端发起真实请求，重启桥接服务和浏览器后确认队列保持暂停，切换模型并手动恢复，核对只发送一次。服务商可能计费。 |

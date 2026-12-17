@@ -48,6 +48,14 @@
 2. **审批与路径**：WebRTC DataChannel 在 [PaRtcBridge](../../desktop/src/main/pa-fleet/rtc-bridge.ts) 及 [PaRtcChannel](../../mobile/lib/transport/rtc_channel.dart) 中均禁止 `resolve_approval` / `approve_action` 直连执行，强制保留 HMAC-WSS 校验链路。
 3. **本机生产配置未受污染**：全流程测试均在独立临时目录隔离运行，未修改用户本机 `~/.equaxis/pa-node.json` 或线上 Cloudflare Worker Secret。
 
+### 3.1 实际测试覆盖与边界说明（WSS / WebRTC / PA Relay）
+
+| 通道 / 组件 | 当前自动化测试覆盖范围（已验证） | 未覆盖边界 / 降级占位实现（待真机或线上实测） |
+|---|---|---|
+| **Mobile WSS（Flutter 端）** | `mobile/test/*.dart`（`pa_protocol_and_controller_test.dart`、`pa_regression_test.dart`、`widget_test.dart`）使用内存模拟传输 `FakePaTransportClient` 验证 `PaController`、协议编解码、草稿/待发隔离与重连状态机；真实环回 `ws://127.0.0.1` 配对/派单/恢复/HMAC 审批已在 Node 集成测试（`tests/pa-pairing-and-protocol-v1.test.mjs`、`tests/pa-relay-and-warm-pool.test.mjs`、`desktop/tests/pa-fleet-manager.test.mjs`）中通过 `startLocalPaRelay` 验证 | `DefaultPaTransportClient` 在真实 Android 设备经外网 TLS `wss://` 的建连、Wi-Fi/蜂窝切换、杀进程恢复与后台保活**尚未**纳入自动化覆盖 |
+| **WebRTC 适配器（Desktop / PWA / Mobile）** | 桌面端 `PaRtcBridge`（`desktop/src/main/pa-fleet/rtc-bridge.ts`）与渲染层 `pa-rtc-host.ts` 经模拟 IPC 帧与本地中继 `rtc_signal` 验证 `connGen` 校验、只读白名单、审批强制禁直连、`2.5s` 超时回退及序号去重；Mobile `mobile/test/rtc_channel_test.dart` 使用 `_FakeRtcAdapter` 验证 `PaRtcChannel` 协议门控 | `mobile/pubspec.yaml` **未引入** `flutter_webrtc` 依赖，生产入口默认装配 `NoopPaRtcPeerAdapter`（始终静默回退 WSS 中继）；跨 NAT 真实 STUN/ICE 打洞与 DataChannel 实网吞吐**尚未**实测 |
+| **PA Relay（云端 Worker vs 本地环回）** | 本地 Node 环回中继 `src/pa-relay/local-relay.mjs`（`startLocalPaRelay`）已由 Node 端到端测试实跑配对、6 位码限制、设备吊销、派单去重、离线回执与 PWA `/sw.js` | Cloudflare Worker / SQLite Durable Objects 边缘入口（`relay/src/index.ts`）在本地仅执行 `npm --prefix relay run typecheck` 静态类型检查，**未**针对真实 Cloudflare Worker / Durable Objects 运行时执行端到端集成测试 |
+
 ---
 
 ## 4. 待真机与线上补充验证项

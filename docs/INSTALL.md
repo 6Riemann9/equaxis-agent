@@ -1,8 +1,14 @@
 # Equaxis 安装与完整性校验指南
 
-**适用版本**：Equaxis `1.5.0` · npm 包 `equaxis-agent` · Pi 内核 `1.8.0` · 运行时要求 `Node.js >= 22.19.0`
+**适用版本**：源码仓库 `1.5.0` · npm 已发布 CLI `0.3.6` · GitHub 公开预发布 `v1.0.0-rc.1` · Pi 内核 `1.8.0` · 运行时要求 `Node.js >= 22.19.0`
 
 > 关联文档：[QUICKSTART.md](QUICKSTART.md) · [DESKTOP_GUIDE.md](DESKTOP_GUIDE.md) · [RELEASE_ENGINEERING.md](RELEASE_ENGINEERING.md) · [UPGRADING.md](UPGRADING.md)
+
+| 分发渠道 | 当前版本 | 适用人群与说明 |
+| --- | --- | --- |
+| **源码仓库（`main`）** | **`1.5.0`** | 根仓 `package.json`、`desktop/package.json` 与 `crates/equaxis-native/Cargo.toml` 同步版本，含全部最新 CLI / Desktop / Rust Native 源码 |
+| **npm 公开注册表** | **`0.3.6`** | `npm install -g equaxis-agent` 当前实际拉取的已发布 CLI 版本（待 `v1.5.0` 正式 Tag 发布时由 `release.yml` 同步推新） |
+| **GitHub Releases 预发布** | **`v1.0.0-rc.1`** | 当前公开可见的桌面端预发布构建（unsigned `-rc` 产物；下方 `1.5.0` 文件名与签名为 `v1.5.0` 正式发布后的模板） |
 
 Equaxis 以纯 Node.js（ESM）为主体，提供 **CLI / TUI 2.0**、**Electron Desktop 工作台**（含可选 Rust 原生沙箱与向量辅助底座 `equaxis-native`）以及 **自托管 Hub Daemon** 三种形态。
 
@@ -19,10 +25,10 @@ Equaxis 以纯 Node.js（ESM）为主体，提供 **CLI / TUI 2.0**、**Electron
 
 ---
 
-## 2. 方式一：通过 npm 全局安装 CLI（推荐开发与终端用户）
+## 2. 方式一：通过 npm 全局安装 CLI（当前已发布 `0.3.6`）
 
 ```bash
-# 全局安装命令行入口 equaxis
+# 全局安装命令行入口 equaxis（当前 npm 注册表版本为 0.3.6；需 1.5.0 请见第 4 节从源码构建）
 npm install -g equaxis-agent
 
 # 检查运行环境、Pi 契约与沙箱可用性
@@ -35,7 +41,7 @@ equaxis doctor
 
 ## 3. 方式二：下载预编译 Equaxis Desktop 安装包
 
-前往仓库 [GitHub Releases](https://github.com/6Riemann9/equaxis-agent/releases) 下载对应平台安装产物：
+前往仓库 [GitHub Releases](https://github.com/6Riemann9/equaxis-agent/releases) 下载对应平台安装产物（当前公开预发布为 **`v1.0.0-rc.1`** 无证书签名预演产物；下表展示 `v1.5.0` 正式发布流水线的产物命名规范）：
 
 | 平台与架构 | 安装产物示例 | 自动更新元数据 |
 | --- | --- | --- |
