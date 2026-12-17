@@ -111,6 +111,7 @@ async function loadUiBundle() {
           contents: [
             'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";',
             'export { ComposerBox, executeComposerSubmit } from "./src/renderer/components/ComposerBox.tsx";',
+            'export { runInlineMessageEditSubmit } from "./src/renderer/store/slices/session-helpers.ts";',
             'export { submitComposerFromBox, applyComposerAttachmentResult, readSessionAttachments, readSessionDraft } from "./src/renderer/components/composer/composer-submit.ts";',
             'export { getComposerUiEntry, setComposerAttachmentErrors, setComposerSubmitError, isComposerSubmitting, resetAllComposerUiState } from "./src/renderer/lib/composer-ui-state.ts";',
             'export { readBrowserFilesToAttachments, ingestDroppedDataTransfer, appendFolderAttachments } from "./src/renderer/lib/composer-attachments.ts";',
@@ -2017,6 +2018,452 @@ test("UX-02 (#244): 慢文件读取/拖放/目录添加完成后切到他会话�
       activeSessionId: prevState.activeSessionId,
       composerAttachments: prevState.composerAttachments,
       composerAttachmentsBySession: prevState.composerAttachmentsBySession
+    });
+  }
+});
+
+// =====================================================================
+// UX-03 ~ UX-06 (#244): 队列/历史编辑重建指令、首条 /compact 防清空、拒发改稿保护
+// =====================================================================
+test("UX-03 (#244): 排队 /learn 编辑为普通问题/其他命令后插队与自动出队均按最终文本重建指令并保留附件", async () => {
+  const {
+    useDesktopStore,
+    ComposerQueueDock,
+    executeComposerSubmit
+  } = await loadUiBundle();
+
+  const prevState = useDesktopStore.getState();
+  const prevWindow = globalThis.window;
+  const sentCalls = [];
+  globalThis.window = {
+    equaxis: {
+      agentSend: async (payload) => {
+        sentCalls.push(payload);
+        return { accepted: true, disposition: "started" };
+      }
+    }
+  };
+
+  const session = {
+    id: "ux03-s1",
+    path: "ux03-s1.jsonl",
+    cwd: repoRoot,
+    name: "UX03",
+    createdAt: "2026-12-17T00:00:00.000Z",
+    updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: true,
+    messageCount: 1,
+    permissionMode: "default"
+  };
+
+  try {
+    useDesktopStore.setState({
+      locale: "zh",
+      cwd: repoRoot,
+      sessions: [session],
+      activeSessionId: session.id,
+      streamingSessionIds: [session.id],
+      queuedPromptsBySession: {},
+      queueHolds: {},
+      approvals: [],
+      backgroundTasks: null,
+      backgroundTasksStale: false,
+      queueRecoveryEnabled: null,
+      queueRecoveryFailed: false,
+      reviewComments: [],
+      settings: { ...prevState.settings, code: { ...prevState.settings.code, midTurnSendMode: "queue" } }
+    });
+
+    // 1. 携带图片+文本附件入队 /learn OLD_ACTION，生成完整 promptPrefix
+    await executeComposerSubmit({
+      mode: "code",
+      locale: "zh",
+      isRunning: true,
+      midTurnSendMode: "queue",
+      activeSessionId: session.id,
+      activeMessagesCount: 1,
+      composerDraft: "/learn OLD_ACTION",
+      attachments: [
+        { id: "f1", kind: "file", name: "note.txt", mimeType: "text/plain", size: 5, content: "NOTES" },
+        { id: "img1", kind: "image", name: "p.png", mimeType: "image/png", size: 4, data: "QUJD", previewUrl: "data:image/png;base64,QUJD" }
+      ],
+      reviewCommentsCount: 0,
+      setComposerDraft: () => {},
+      setAttachments: () => {},
+      setAttachmentErrors: () => {},
+      setSubmitError: () => {},
+      closeMenus: () => {},
+      sendPrompt: useDesktopStore.getState().sendPrompt,
+      enqueuePrompt: useDesktopStore.getState().enqueuePrompt,
+      compactSession: useDesktopStore.getState().compactSession,
+      setPermissionMode: useDesktopStore.getState().setPermissionMode
+    });
+
+    const qItem = useDesktopStore.getState().queuedPromptsBySession[session.id][0];
+    assert.ok(qItem.promptPrefix.includes("<equaxis_command_instruction>"));
+    assert.ok(qItem.promptPrefix.includes("OLD_ACTION"));
+    assert.ok(qItem.promptPrefix.includes('<attached_file name="note.txt"'));
+
+    // 渲染态校验（image 附件计入 extras，/learn 被改为普通问题）
+    const dockHtml = renderToStaticMarkup(
+      React.createElement(ComposerQueueDock, {
+        sessionId: session.id,
+        items: [qItem],
+        isRunning: true,
+        locale: "zh",
+        onSteer: () => {},
+        onUpdate: () => {},
+        onRemove: () => {}
+      })
+    );
+    assert.ok(dockHtml.includes(`data-testid="composer-queue-item-${qItem.id}"`));
+    assert.ok(dockHtml.includes("附件"));
+
+    useDesktopStore.getState().updateQueuedPrompt(session.id, qItem.id, "NEW_QUESTION");
+    const edited = useDesktopStore.getState().queuedPromptsBySession[session.id][0];
+    assert.equal(edited.text, "NEW_QUESTION");
+    assert.equal(edited.promptPrefix.includes("OLD_ACTION"), false);
+    assert.equal(edited.promptPrefix.includes("<equaxis_command_instruction>"), false);
+    assert.ok(edited.promptPrefix.includes('<attached_file name="note.txt"'));
+
+    // 2. 插队 steer 发送 -> 请求不得含旧命令模板或 OLD_ACTION，但必须保留附件与图片
+    const steerOk = await useDesktopStore.getState().steerQueuedPrompt(session.id, qItem.id);
+    assert.equal(steerOk, true);
+    assert.equal(sentCalls[0].message.includes("OLD_ACTION"), false);
+    assert.equal(sentCalls[0].message.includes("<equaxis_command_instruction>"), false);
+    assert.ok(sentCalls[0].message.includes("NEW_QUESTION"));
+    assert.ok(sentCalls[0].message.includes('<attached_file name="note.txt"'));
+    assert.equal(sentCalls[0].images?.[0]?.data, "QUJD");
+
+    // 3. 排队 /learn OLD_2 后改为 /grill-me NEW_TOPIC，回合结束后自动出队应发新命令
+    const q2 = useDesktopStore.getState().enqueuePrompt({
+      text: "/learn OLD_2",
+      promptPrefix: "<equaxis_command_instruction>\nOLD_2\n</equaxis_command_instruction>"
+    });
+    useDesktopStore.getState().updateQueuedPrompt(session.id, q2.id, "/grill-me NEW_TOPIC");
+    useDesktopStore.getState().handleAgentEvent({ type: "agent_end", sessionId: session.id });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(sentCalls.length, 2);
+    assert.equal(sentCalls[1].message.includes("OLD_2"), false);
+    assert.ok(sentCalls[1].message.includes("NEW_TOPIC"));
+    assert.ok(sentCalls[1].message.includes("<equaxis_command_instruction>"));
+  } finally {
+    globalThis.window = prevWindow;
+    useDesktopStore.setState({
+      locale: prevState.locale,
+      cwd: prevState.cwd,
+      sessions: prevState.sessions,
+      activeSessionId: prevState.activeSessionId,
+      streamingSessionIds: prevState.streamingSessionIds,
+      queuedPromptsBySession: prevState.queuedPromptsBySession,
+      queueHolds: prevState.queueHolds,
+      approvals: prevState.approvals,
+      backgroundTasks: prevState.backgroundTasks,
+      backgroundTasksStale: prevState.backgroundTasksStale,
+      queueRecoveryEnabled: prevState.queueRecoveryEnabled,
+      queueRecoveryFailed: prevState.queueRecoveryFailed,
+      settings: prevState.settings
+    });
+  }
+});
+
+test("UX-04, UX-05 & UX-06 (#244): 历史编辑重建指令、首条 /compact 不清空会话、拒发/失败/超时保留改稿", async () => {
+  const {
+    useDesktopStore,
+    runInlineMessageEditSubmit
+  } = await loadUiBundle();
+
+  const prevState = useDesktopStore.getState();
+  const prevWindow = globalThis.window;
+
+  const sentCalls = [];
+  const rewindCalls = [];
+  const abortCalls = [];
+  const compactCalls = [];
+  const permCalls = [];
+  let rejectSendDisposition = null;
+  let rewindThrow = false;
+  let fullHistoryFromDisk = null;
+
+  globalThis.window = {
+    equaxis: {
+      agentAbort: async (p) => {
+        abortCalls.push(p);
+      },
+      sessionsRead: async ({ sessionPath }) => ({
+        session: {
+          id: "ux04-s1", path: sessionPath, cwd: repoRoot, name: "UX04",
+          createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+          messageCount: (fullHistoryFromDisk ?? []).length, permissionMode: "default"
+        },
+        messages: fullHistoryFromDisk ?? []
+      }),
+      sessionRewind: async (params) => {
+        rewindCalls.push(params);
+        if (rewindThrow) throw new Error("rewind io failed");
+        const cur = fullHistoryFromDisk ?? useDesktopStore.getState().messagesBySession[params.sessionId] ?? [];
+        const kept = params.targetMessageId
+          ? cur.slice(0, cur.findIndex((m) => m.entryId === params.targetMessageId) + 1)
+          : [];
+        return {
+          detail: {
+            session: {
+              id: params.sessionId, path: "ux04-s1.jsonl", cwd: repoRoot, name: "UX04",
+              createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+              messageCount: kept.length, permissionMode: "default"
+            },
+            messages: kept
+          }
+        };
+      },
+      agentCompact: async (p) => {
+        compactCalls.push(p);
+        return { ok: true };
+      },
+      setPermissionMode: async ({ mode }) => {
+        permCalls.push(mode);
+        return { ok: true, mode };
+      },
+      agentSend: async (p) => {
+        sentCalls.push(p);
+        if (rejectSendDisposition) {
+          const msg = rejectSendDisposition;
+          rejectSendDisposition = null;
+          return { accepted: false, disposition: msg };
+        }
+        return { accepted: true, disposition: "started" };
+      }
+    }
+  };
+
+  const session = {
+    id: "ux04-s1", path: "ux04-s1.jsonl", cwd: repoRoot, name: "UX04",
+    createdAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z",
+    isRunning: false, messageCount: 2, permissionMode: "default"
+  };
+  const learnCmdPrefix = "<equaxis_command_instruction>\nlearn template\n\nOLD_PARAM\n</equaxis_command_instruction>";
+  const fileAttachPrefix = '<attached_file name="demo.ts" path="demo.ts" reference="local_path" />';
+
+  try {
+    // -------- UX-05: 首条消息改为 /compact（含运行中、/learn 首条、带前置瞬态 system 提示） --------
+    const learnUser1 = {
+      id: "u1", entryId: "e-u1", role: "user", text: "/learn foo",
+      promptPrefix: learnCmdPrefix, timestamp: 100
+    };
+    const asst1 = { id: "a1", entryId: "e-a1", role: "assistant", text: "ans 1", timestamp: 200 };
+    const sysLocalNotice = { id: "sys-local", role: "system", text: "transient notice", timestamp: 50 };
+
+    for (const msgs of [
+      [{ id: "u1", entryId: "e-u1", role: "user", text: "hello", timestamp: 100 }, asst1],
+      [learnUser1, asst1],
+      [sysLocalNotice, { id: "u1", entryId: "e-u1", role: "user", text: "hello", timestamp: 100 }, asst1]
+    ]) {
+      const runningSess = { ...session, isRunning: true };
+      useDesktopStore.setState({
+        locale: "zh",
+        cwd: repoRoot,
+        sessions: [runningSess],
+        activeSessionId: session.id,
+        streamingSessionIds: [session.id],
+        messagesBySession: { [session.id]: msgs },
+        messageWindowBySession: { [session.id]: { hasMoreBefore: false, hasMoreAfter: false } },
+        permissionNotice: null
+      });
+      const ok = await useDesktopStore.getState().rewindAndResendMessage(session.id, "u1", "/compact");
+      assert.equal(ok, false);
+      assert.equal(abortCalls.length, 0, "空历史 /compact 拦截不应提前中止运行中回合");
+      assert.equal(rewindCalls.length, 0, "空历史 /compact 不得调用 sessionRewind");
+      assert.equal(compactCalls.length, 0);
+      assert.equal(useDesktopStore.getState().messagesBySession[session.id].length, msgs.length);
+      assert.match(useDesktopStore.getState().permissionNotice ?? "", /暂无消息记录/);
+    }
+
+    // 对照：第二条消息或分页前置确有历史时，/compact 正常回退并执行压缩
+    const u2 = { id: "u2", entryId: "e-u2", role: "user", text: "second", timestamp: 300 };
+    const a2 = { id: "a2", entryId: "e-a2", role: "assistant", text: "ans 2", timestamp: 400 };
+    fullHistoryFromDisk = [learnUser1, asst1, u2, a2];
+    useDesktopStore.setState({
+      sessions: [session],
+      streamingSessionIds: [],
+      messagesBySession: { [session.id]: [u2, a2] },
+      messageWindowBySession: { [session.id]: { hasMoreBefore: true, hasMoreAfter: false } },
+      permissionNotice: null
+    });
+    const pagedCompactOk = await useDesktopStore.getState().rewindAndResendMessage(session.id, "u2", "/compact");
+    assert.equal(pagedCompactOk, true);
+    assert.equal(rewindCalls.length, 1);
+    assert.equal(rewindCalls[0].targetMessageId, "e-a1");
+    assert.equal(compactCalls.length, 1);
+    assert.equal(useDesktopStore.getState().messagesBySession[session.id].length, 2);
+
+    // 即使标记 hasMoreBefore=true 但磁盘全量确无前置消息时，sessionsRead 核对后仍拦截在 sessionRewind 之前
+    fullHistoryFromDisk = [learnUser1, asst1];
+    useDesktopStore.setState({
+      sessions: [session],
+      messagesBySession: { [session.id]: [learnUser1, asst1] },
+      messageWindowBySession: { [session.id]: { hasMoreBefore: true, hasMoreAfter: false } },
+      permissionNotice: null
+    });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u1", "/compact"), false);
+    assert.equal(rewindCalls.length, 1);
+    assert.match(useDesktopStore.getState().permissionNotice ?? "", /暂无消息记录/);
+
+    // -------- UX-04: 编辑历史 /learn 的 5 种场景与空校验 --------
+    rewindCalls.length = 0;
+    sentCalls.length = 0;
+    permCalls.length = 0;
+    const baseMsgs = () => [
+      { id: "u-pre", entryId: "e-pre", role: "user", text: "pre", timestamp: 10 },
+      { id: "a-pre", entryId: "e-apre", role: "assistant", text: "a-pre", timestamp: 20 },
+      {
+        id: "u-learn", entryId: "e-learn", role: "user", text: "/learn OLD_PARAM",
+        promptPrefix: `${learnCmdPrefix}\n\n${fileAttachPrefix}`,
+        attachments: [{ kind: "file", name: "demo.ts", path: "demo.ts", referenceOnly: true }],
+        timestamp: 30
+      }
+    ];
+    fullHistoryFromDisk = baseMsgs();
+    useDesktopStore.setState({
+      sessions: [session],
+      messagesBySession: { [session.id]: baseMsgs() },
+      messageWindowBySession: { [session.id]: { hasMoreBefore: false, hasMoreAfter: false } }
+    });
+
+    // 无附件 /learn 改空应被拒
+    const emptyOnlyMsgs = [
+      { id: "u-plain-learn", entryId: "e-pl", role: "user", text: "/learn ONLY", promptPrefix: learnCmdPrefix, timestamp: 30 }
+    ];
+    useDesktopStore.setState({ messagesBySession: { [session.id]: emptyOnlyMsgs } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-plain-learn", "   "), false);
+    assert.equal(rewindCalls.length, 0);
+
+    // 1) 删除命令 -> 清除旧命令块，保留文件附件
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-learn", "PLAIN_QUESTION"), true);
+    useDesktopStore.getState().handleAgentEvent({ sessionId: session.id, type: "status", isRunning: false });
+    assert.equal(sentCalls[0].message.includes("OLD_PARAM"), false);
+    assert.equal(sentCalls[0].message.includes("<equaxis_command_instruction>"), false);
+    assert.ok(sentCalls[0].message.includes("PLAIN_QUESTION"));
+    assert.ok(sentCalls[0].message.includes(fileAttachPrefix));
+
+    // 2) 换无前缀命令 /plan -> 清除旧 /learn 并切 plan
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-learn", "/plan NEW_PLAN"), true);
+    useDesktopStore.getState().handleAgentEvent({ sessionId: session.id, type: "status", isRunning: false });
+    assert.deepEqual(permCalls, ["plan"]);
+    assert.equal(sentCalls[1].message.includes("OLD_PARAM"), false);
+    assert.equal(sentCalls[1].message.includes("<equaxis_command_instruction>"), false);
+    assert.ok(sentCalls[1].message.includes("/plan NEW_PLAN"));
+
+    // 3) 换为 /grill-me NEW_TOPIC -> 新命令块替换旧块
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-learn", "/grill-me NEW_TOPIC"), true);
+    useDesktopStore.getState().handleAgentEvent({ sessionId: session.id, type: "status", isRunning: false });
+    assert.equal(sentCalls[2].message.includes("OLD_PARAM"), false);
+    assert.ok(sentCalls[2].message.includes("NEW_TOPIC"));
+    assert.ok(sentCalls[2].message.includes("<equaxis_command_instruction>"));
+
+    // 4) 只改参数 /learn UPDATED_PARAM
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-learn", "/learn UPDATED_PARAM"), true);
+    useDesktopStore.getState().handleAgentEvent({ sessionId: session.id, type: "status", isRunning: false });
+    assert.equal(sentCalls[3].message.includes("OLD_PARAM"), false);
+    assert.ok(sentCalls[3].message.includes("UPDATED_PARAM"));
+
+    // 5) 原样重试
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    assert.equal(await useDesktopStore.getState().rewindAndResendMessage(session.id, "u-learn", "/learn OLD_PARAM"), true);
+    useDesktopStore.getState().handleAgentEvent({ sessionId: session.id, type: "status", isRunning: false });
+    assert.ok(sentCalls[4].message.includes("OLD_PARAM"));
+    assert.ok(sentCalls[4].message.includes("<equaxis_command_instruction>"));
+
+    // -------- UX-06: 被拒绝 / 失败 / 超时时保留改稿和恢复入口且绝不自动重发 --------
+    // 6a) 消息仍在时（如首条 /compact 拦截或 rewind 抛出） -> 保持 editingMessageId 不关闭
+    let editingId = "u1";
+    let settledCount = 0;
+    useDesktopStore.setState({
+      messagesBySession: { [session.id]: [{ id: "u1", entryId: "e-u1", role: "user", text: "hi", timestamp: 1 }] }
+    });
+    const rejectedBeforeRewind = await runInlineMessageEditSubmit({
+      sessionId: session.id,
+      messageId: "u1",
+      nextText: "/compact",
+      rewindAndResendMessage: useDesktopStore.getState().rewindAndResendMessage,
+      getMessagesForSession: (sid) => useDesktopStore.getState().messagesBySession[sid],
+      setEditingMessageId: (upd) => { editingId = upd(editingId); },
+      onSettled: () => { settledCount += 1; }
+    });
+    assert.equal(rejectedBeforeRewind, false);
+    assert.equal(settledCount, 1);
+    assert.equal(editingId, "u1", "拦截返回 false 且消息未删除时不得关闭行内编辑器");
+
+    const thrownRes = await runInlineMessageEditSubmit({
+      sessionId: session.id,
+      messageId: "u1",
+      nextText: "timeout draft",
+      rewindAndResendMessage: async () => { throw new Error("timeout"); },
+      getMessagesForSession: (sid) => useDesktopStore.getState().messagesBySession[sid],
+      setEditingMessageId: (upd) => { editingId = upd(editingId); },
+      onSettled: () => { settledCount += 1; }
+    });
+    assert.equal(thrownRes, false);
+    assert.equal(settledCount, 2);
+    assert.equal(editingId, "u1", "异常/超时且消息仍在时不得关闭行内编辑器");
+
+    // 6a-2) sessionRewind 自身抛错（未回滚） -> 真实 rewindAndResendMessage 返回 false 且保留编辑框
+    rewindThrow = true;
+    editingId = "u-learn";
+    useDesktopStore.setState({ messagesBySession: { [session.id]: baseMsgs() } });
+    const rewindFailRes = await runInlineMessageEditSubmit({
+      sessionId: session.id,
+      messageId: "u-learn",
+      nextText: "DRAFT_BEFORE_REWIND_FAIL",
+      rewindAndResendMessage: useDesktopStore.getState().rewindAndResendMessage,
+      getMessagesForSession: (sid) => useDesktopStore.getState().messagesBySession[sid],
+      setEditingMessageId: (upd) => { editingId = upd(editingId); },
+      onSettled: () => { settledCount += 1; }
+    });
+    rewindThrow = false;
+    assert.equal(rewindFailRes, false);
+    assert.equal(editingId, "u-learn");
+
+    // 6b) sessionRewind 成功删掉消息后，agentSend 被 policy 拒绝 -> 改稿回填到底部草稿框，不得自动重发
+    const sentBeforeDeny = sentCalls.length;
+    editingId = "u-learn";
+    rejectSendDisposition = "denied after rewind";
+    useDesktopStore.setState({
+      composerDraft: "",
+      composerDraftsBySession: {},
+      messagesBySession: { [session.id]: baseMsgs() }
+    });
+    const deniedAfterRewind = await runInlineMessageEditSubmit({
+      sessionId: session.id,
+      messageId: "u-learn",
+      nextText: "REVISED_MUST_SURVIVE",
+      rewindAndResendMessage: useDesktopStore.getState().rewindAndResendMessage,
+      getMessagesForSession: (sid) => useDesktopStore.getState().messagesBySession[sid],
+      setEditingMessageId: (upd) => { editingId = upd(editingId); },
+      onSettled: () => { settledCount += 1; }
+    });
+    assert.equal(deniedAfterRewind, false);
+    assert.equal(sentCalls.length, sentBeforeDeny + 1, "不得自动重发");
+    assert.equal(editingId, null, "气泡已回退移除时清理悬空编辑态并退回到底部草稿");
+    assert.equal(useDesktopStore.getState().composerDraft, "REVISED_MUST_SURVIVE");
+    assert.equal(useDesktopStore.getState().composerDraftsBySession[session.id], "REVISED_MUST_SURVIVE");
+  } finally {
+    globalThis.window = prevWindow;
+    useDesktopStore.setState({
+      locale: prevState.locale,
+      cwd: prevState.cwd,
+      sessions: prevState.sessions,
+      activeSessionId: prevState.activeSessionId,
+      streamingSessionIds: prevState.streamingSessionIds,
+      messagesBySession: prevState.messagesBySession,
+      messageWindowBySession: prevState.messageWindowBySession,
+      composerDraft: prevState.composerDraft,
+      composerDraftsBySession: prevState.composerDraftsBySession,
+      permissionMode: prevState.permissionMode,
+      permissionNotice: prevState.permissionNotice
     });
   }
 });

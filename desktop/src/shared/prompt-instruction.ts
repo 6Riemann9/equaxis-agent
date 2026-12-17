@@ -59,6 +59,13 @@ export function wrapPromptInstruction(instruction: string): string {
   return `<equaxis_command_instruction>\n${trimmed}\n</equaxis_command_instruction>`;
 }
 
+/** 从前导指令前缀中剥离旧的斜杠命令控制块，保留附件、引用等用户内容前缀 */
+export function stripCommandInstructionBlocks(rawPrefix: string): string {
+  return rawPrefix
+    .replace(/<equaxis_command_instruction\b[^>]*>[\s\S]*?<\/equaxis_command_instruction>[ \t]*(?:\r?\n)*/gi, "")
+    .trim();
+}
+
 /**
  * 将选区引用文本序列化为可持久化识别与复原的 `<equaxis_quote>` 结构块。
  */

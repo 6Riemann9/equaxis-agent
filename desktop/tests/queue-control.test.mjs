@@ -66,3 +66,52 @@ test("materialized JSONL can change its initial timestamp but not session identi
     assert.equal(lib.restoreQueue({ ...to, path }, snapshot), null);
   }
 });
+
+test("UX-03 (#244): updateQueuedPromptInMap 与 rebuildQueuedPromptPrefix 清理/重建命令指令并保留附件", async () => {
+  const lib = await loadRendererLibModule("queue-recovery");
+  const attachPrefix = '<equaxis_quote>\nquoted\n</equaxis_quote>\n\n<attached_file name="a.ts" path="a.ts" reference="local_path" />';
+  const oldCmdPrefix = '<equaxis_command_instruction>\nlearn template\n\nOLD_ACTION\n</equaxis_command_instruction>';
+
+  const plainLearn = make("/learn OLD_ACTION", {
+    ownerCwd: session.cwd,
+    promptPrefix: oldCmdPrefix
+  });
+  const attachedLearn = make("/learn OLD_ACTION", {
+    ownerCwd: session.cwd,
+    promptPrefix: `${oldCmdPrefix}\n\n${attachPrefix}`,
+    images: [{ type: "image", data: "QUJD", mimeType: "image/png" }]
+  });
+
+  // 1. 纯命令项清空为空白应被拒绝，防止产生带旧指令的空项
+  const clearedMap = q.updateQueuedPromptInMap({ s1: [plainLearn] }, "s1", plainLearn.id, "   ", "zh");
+  assert.equal(clearedMap.s1[0].text, "/learn OLD_ACTION");
+  assert.equal(q.hasQueuedPromptExtras(plainLearn), false);
+  assert.equal(q.hasQueuedPromptExtras(attachedLearn), true);
+
+  // 2. 删除命令 -> 清除旧命令块，保留附件与图片，无附件项恢复为可落盘快照
+  const deletedCmdPlain = q.updateQueuedPromptInMap({ s1: [plainLearn] }, "s1", plainLearn.id, "NEW_QUESTION", "zh");
+  assert.equal(deletedCmdPlain.s1[0].text, "NEW_QUESTION");
+  assert.equal(deletedCmdPlain.s1[0].promptPrefix, undefined);
+  assert.equal("promptPrefix" in deletedCmdPlain.s1[0], false);
+  assert.ok(lib.queueSnapshot(session, deletedCmdPlain.s1), "去掉命令前缀后的纯文本队列项应允许持久化");
+
+  const deletedCmdAtt = q.updateQueuedPromptInMap({ s1: [attachedLearn] }, "s1", attachedLearn.id, "NEW_QUESTION", "zh");
+  assert.equal(deletedCmdAtt.s1[0].text, "NEW_QUESTION");
+  assert.equal(deletedCmdAtt.s1[0].promptPrefix, attachPrefix);
+  assert.equal(deletedCmdAtt.s1[0].images?.length, 1);
+
+  // 3. 改换无前缀命令 /plan -> 旧 /learn 被清除且保留附件
+  const swappedPlan = q.updateQueuedPromptInMap({ s1: [attachedLearn] }, "s1", attachedLearn.id, "/plan CHECK_IT", "zh");
+  assert.equal(swappedPlan.s1[0].promptPrefix, attachPrefix);
+
+  // 4. 改换参数或换为 /grill-me -> 命令指令同步重建并剔除 OLD_ACTION
+  const updatedLearn = q.updateQueuedPromptInMap({ s1: [attachedLearn] }, "s1", attachedLearn.id, "/learn NEW_ACTION", "zh");
+  assert.ok(updatedLearn.s1[0].promptPrefix.includes("NEW_ACTION"));
+  assert.equal(updatedLearn.s1[0].promptPrefix.includes("OLD_ACTION"), false);
+  assert.ok(updatedLearn.s1[0].promptPrefix.includes(attachPrefix));
+
+  const swappedGrill = q.updateQueuedPromptInMap({ s1: [plainLearn] }, "s1", plainLearn.id, "/grill-me ARCH_TOPIC", "zh");
+  assert.ok(swappedGrill.s1[0].promptPrefix.includes("ARCH_TOPIC"));
+  assert.equal(swappedGrill.s1[0].promptPrefix.includes("OLD_ACTION"), false);
+  assert.equal(lib.queueSnapshot(session, swappedGrill.s1), null, "含新命令指令的项不应存入纯文本恢复文件");
+});

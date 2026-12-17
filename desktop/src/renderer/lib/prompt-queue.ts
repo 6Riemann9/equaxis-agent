@@ -4,6 +4,9 @@ import type {
   InlineReviewComment,
   PromptImageAttachment
 } from "@shared/protocol";
+import { stripCommandInstructionBlocks } from "@shared/prompt-instruction";
+import type { Locale } from "./i18n";
+import { parseCompositeSlashCommands } from "./slash-commands";
 
 export interface QueuedPromptItem {
   id: string;
@@ -82,12 +85,42 @@ export function prependQueuedPrompt(
   return { ...map, [sessionId]: [item, ...current] };
 }
 
-/** 行内更新指定排队消息的文本；若文本为空且无附件/评审评论则保持原样 */
+/** 检查排队消息除斜杠命令指令块之外是否仍携带真实附加内容 */
+export function hasQueuedPromptExtras(
+  item: Pick<
+    QueuedPromptItem,
+    "reviewComments" | "images" | "displayAttachments" | "promptPrefix"
+  >
+): boolean {
+  const nonCommandPrefix = item.promptPrefix
+    ? stripCommandInstructionBlocks(item.promptPrefix)
+    : "";
+  return Boolean(
+    item.reviewComments?.length ||
+      item.images?.length ||
+      item.displayAttachments?.length ||
+      nonCommandPrefix
+  );
+}
+
+/** 剥离旧斜杠命令指令块后，按最终文本重新构建命令指令并保留引用/附件前缀 */
+export function rebuildQueuedPromptPrefix(
+  text: string,
+  rawPrefix: string | undefined,
+  locale: Locale = "zh"
+): string | undefined {
+  const parsed = parseCompositeSlashCommands(text.trim(), locale);
+  const nonCommandPrefix = rawPrefix ? stripCommandInstructionBlocks(rawPrefix) : "";
+  return [parsed.promptPrefix, nonCommandPrefix].filter(Boolean).join("\n\n") || undefined;
+}
+
+/** 行内更新指定排队消息的文本并重建命令指令；若文本为空且无附件/评审评论则保持原样 */
 export function updateQueuedPromptInMap(
   map: QueuedPromptMap,
   sessionId: string,
   itemId: string,
-  nextText: string
+  nextText: string,
+  locale: Locale = "zh"
 ): QueuedPromptMap {
   const current = map[sessionId];
   if (!current?.length) return map;
@@ -95,12 +128,20 @@ export function updateQueuedPromptInMap(
   let changed = false;
   const updated = current.map((item) => {
     if (item.id !== itemId) return item;
-    const hasExtras = Boolean(
-      item.reviewComments?.length || item.images?.length || item.displayAttachments?.length || item.promptPrefix
-    );
-    if (!trimmed && !hasExtras) return item;
+    if (!trimmed && !hasQueuedPromptExtras(item)) return item;
     changed = true;
-    return { ...item, text: trimmed };
+    const parsed = parseCompositeSlashCommands(trimmed, locale);
+    const nextPrefix = rebuildQueuedPromptPrefix(trimmed, item.promptPrefix, locale);
+    const nextItem: QueuedPromptItem = {
+      ...item,
+      text: parsed.displayText || trimmed
+    };
+    if (nextPrefix) {
+      nextItem.promptPrefix = nextPrefix;
+    } else {
+      delete nextItem.promptPrefix;
+    }
+    return nextItem;
   });
   return changed ? { ...map, [sessionId]: updated } : map;
 }

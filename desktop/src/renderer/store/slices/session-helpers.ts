@@ -7,10 +7,12 @@ import type {
   InlineReviewComment,
   PromptImageAttachment
 } from "@shared/protocol";
-import { serializeQuotePromptBlock } from "@shared/prompt-instruction";
+import type { DesktopStoreState } from "./types";
+import { serializeQuotePromptBlock, stripCommandInstructionBlocks } from "@shared/prompt-instruction";
 import { isPlaceholderSessionName } from "@shared/session-naming";
 import { collectOpenSessionIds, type SplitLayoutNode } from "../../lib/split-layout";
-import type { DesktopStoreState } from "./types";
+
+export { stripCommandInstructionBlocks };
 
 /**
  * 切换不同项目工作区时立即清理的旧工作区瞬态缓存，防止上一个项目的编辑草稿、Git 差异、文件树与审批残留到新项目。
@@ -311,10 +313,114 @@ export function extractReplayPayloadFromMessage(
   };
 }
 
-export function stripCommandInstructionBlocks(rawPrefix: string): string {
-  return rawPrefix
-    .replace(/<equaxis_command_instruction\b[^>]*>[\s\S]*?<\/equaxis_command_instruction>[ \t]*(?:\r?\n)*/gi, "")
-    .trim();
+/** 判断消息或重放载荷是否携带非斜杠命令类的实质性附加内容（附件、图片、批注或非命令指令前缀） */
+export function hasNonCommandMessageExtras(
+  item?: {
+    attachments?: readonly unknown[];
+    displayAttachments?: readonly unknown[];
+    images?: readonly unknown[];
+    reviewComments?: readonly unknown[];
+    promptPrefix?: string;
+  } | null
+): boolean {
+  if (!item) return false;
+  const strippedPrefix = item.promptPrefix ? stripCommandInstructionBlocks(item.promptPrefix) : "";
+  return Boolean(
+    item.attachments?.length ||
+      item.displayAttachments?.length ||
+      item.images?.length ||
+      item.reviewComments?.length ||
+      strippedPrefix
+  );
+}
+
+/** 从指定索引向前查找最近一条已持久化的前置消息（忽略纯本地瞬态 system 提示） */
+export function findPrevPersistedMessage(
+  msgs: readonly ChatMessage[],
+  beforeIdx: number
+): ChatMessage | undefined {
+  for (let i = Math.min(beforeIdx, msgs.length) - 1; i >= 0; i -= 1) {
+    const cand = msgs[i];
+    if (cand && (cand.entryId || cand.role !== "system")) {
+      return cand;
+    }
+  }
+  return undefined;
+}
+
+/** 无条件剥离旧斜杠命令块后，再与本次新解析的命令块拼接 */
+export function buildRewindEffectivePrefix(
+  parsedPrefix: string | undefined,
+  rawReplayPrefix: string | undefined
+): string {
+  const baseReplayPrefix = rawReplayPrefix ? stripCommandInstructionBlocks(rawReplayPrefix) : "";
+  return [parsedPrefix, baseReplayPrefix].filter(Boolean).join("\n\n");
+}
+
+/** 回溯截断已生效但重发/压缩失败时，将改稿安全回填至原会话草稿（绝不串写或自动重发） */
+export function restoreDraftAfterFailedRewind(
+  get: () => Pick<
+    DesktopStoreState,
+    | "activeSessionId"
+    | "sessions"
+    | "messagesBySession"
+    | "composerDraft"
+    | "composerDraftsBySession"
+    | "setComposerDraft"
+  >,
+  sessionId: string,
+  messageId: string,
+  trimmedNext: string
+): void {
+  if (!trimmedNext) return;
+  const st = get();
+  const isAlive = st.activeSessionId === sessionId || st.sessions.some((s) => s.id === sessionId);
+  if (!isAlive) return;
+  const stillHasMsg = (st.messagesBySession[sessionId] ?? []).some(
+    (m) => m.id === messageId || m.entryId === messageId
+  );
+  if (stillHasMsg) return;
+  const currentDraft =
+    st.activeSessionId === sessionId
+      ? st.composerDraft
+      : st.composerDraftsBySession?.[sessionId] ?? "";
+  const merged =
+    currentDraft.trim().length > 0 && currentDraft.trim() !== trimmedNext
+      ? `${trimmedNext}\n${currentDraft}`
+      : trimmedNext;
+  st.setComposerDraft(merged, sessionId);
+}
+
+/** 统一封装历史消息行内编辑提交：失败/拒绝/超时且消息仍存在时保留编辑器与改稿 */
+export async function runInlineMessageEditSubmit(params: {
+  sessionId: string;
+  messageId: string;
+  nextText: string;
+  rewindAndResendMessage: (sessionId: string, messageId: string, nextText: string) => Promise<boolean>;
+  getMessagesForSession: (sessionId: string) => readonly ChatMessage[] | undefined;
+  setEditingMessageId: (updater: (cur: string | null) => string | null) => void;
+  onSettled: () => void;
+}): Promise<boolean> {
+  let ok = false;
+  try {
+    ok = Boolean(
+      await params.rewindAndResendMessage(params.sessionId, params.messageId, params.nextText)
+    );
+  } catch {
+    // catch-ok: 回溯重发拒绝或异常时保留行内编辑器与改稿，禁止吞报错或自动重发
+    ok = false;
+  } finally {
+    params.onSettled();
+  }
+  const msgStillExists = Boolean(
+    params.getMessagesForSession(params.sessionId)?.some(
+      (m) => m.id === params.messageId || m.entryId === params.messageId
+    )
+  );
+  if (ok || !msgStillExists) {
+    params.setEditingMessageId((cur) => (cur === params.messageId ? null : cur));
+  }
+  return ok;
 }
 
 /**
