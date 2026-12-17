@@ -386,14 +386,20 @@ const MARKDOWN_ONLY_IMAGE_RE = /^!\[[^\]]*\]\([^)]+\)$/;
 const STANDALONE_IMAGE_URL_RE =
   /^(?:data:image\/|blob:|https?:\/\/\S+\.(?:png|jpe?g|gif|webp|bmp|svg)(?:\?\S*)?)$/i;
 
+const BASIC_HTML_ENTITIES: Record<string, string> = {
+  "&nbsp;": " ",
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+};
+
 function decodeBasicHtmlEntities(input: string): string {
-  return input
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'");
+  return input.replace(
+    /&(?:nbsp|amp|lt|gt|quot|#39);/gi,
+    (entity) => BASIC_HTML_ENTITIES[entity.toLowerCase()] ?? entity
+  );
 }
 
 function extractImageAttrValuesFromHtml(html: string): Set<string> {

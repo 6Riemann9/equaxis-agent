@@ -222,10 +222,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   const submitDraft = (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft || !commentBody.trim()) return;
-    addReviewComment(
-      { filePath: draft.filePath, side: draft.side, line: draft.line, body: commentBody.trim(), codeSnippet: draft.codeSnippet },
-      activeSessionId ?? undefined
-    );
+    addReviewComment({ filePath: draft.filePath, side: draft.side, line: draft.line, body: commentBody.trim(), codeSnippet: draft.codeSnippet }, activeSessionId ?? undefined);
     setDraft(null);
     setCommentBody("");
   };
@@ -771,13 +768,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
           </span>
           <button
             type="button"
-            onClick={() =>
-              void sendPrompt(
-                t("ccs.changes.reviewPrompt"),
-                undefined,
-                activeSessionId ? { targetSessionId: activeSessionId } : undefined
-              )
-            }
+            onClick={() => void sendPrompt(t("ccs.changes.reviewPrompt"), undefined, activeSessionId ? { targetSessionId: activeSessionId } : undefined)}
             className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2.5 py-1 text-[10.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)]"
           >
             <Send className="h-3 w-3" />
