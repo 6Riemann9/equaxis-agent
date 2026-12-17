@@ -5,13 +5,15 @@ import path from "node:path";
 import { createNotifier } from "../../src/companion-notify.mjs";
 import { createDefaultContextEnricher, parsePiJsonReply, parsePiUsage, runCompanionWorker } from "../../src/companion-runtime.mjs";
 import { loadEquaxisConfigLayers } from "../../src/equaxis-config.mjs";
+import { resolvePiEntry } from "../../src/extension-compat.mjs";
 import { teammateModelArgs } from "../../src/model-slots.mjs";
+import { ownPackageRoot } from "../../src/runtime-root.mjs";
 import { createPiJsonExecutor } from "../../src/subagent-executor.mjs";
 import { BACKEND_ORDER, createBackendSpawnWrapper, formatBackendChoice, resolveBackend } from "./backends.mjs";
 
 function defaultPiEntry(runtimeRoot) {
-  const local = path.join(runtimeRoot, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "cli.js");
-  if (fs.existsSync(local)) return local;
+  const resolved = resolvePiEntry({ runtimeRoot, packageRoot: ownPackageRoot(import.meta.url) });
+  if (resolved) return resolved;
   const bundled = path.join(runtimeRoot, "pi-versions", "v130", "package", "dist", "cli.js");
   if (fs.existsSync(bundled)) return bundled;
   throw new Error("companion: cannot locate a Pi entry (expected node_modules/@earendil-works/pi-coding-agent/dist/cli.js)");

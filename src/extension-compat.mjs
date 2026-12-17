@@ -6,6 +6,13 @@ const CONTRACT_FILE = path.join(".pi", "extensions", "contracts.json");
 const FAILURE_MODES = new Set(["fatal", "degrade"]);
 const RUNTIME_SERVICES = new Set(["config", "diagnostics", "trace", "status"]);
 
+export const PI_CORE_PACKAGE = "@earendil-works/pi-coding-agent";
+export const PI_COMPANION_PACKAGES = Object.freeze([
+  "@earendil-works/pi-coding-agent",
+  "@earendil-works/pi-ai",
+  "@earendil-works/pi-tui"
+]);
+
 function parseVersion(value) {
   const match = String(value ?? "").trim().match(VERSION_PATTERN);
   if (!match) return undefined;
@@ -238,18 +245,306 @@ export function validateExtensionManifest(manifest, options = {}) {
   };
 }
 
-export function readInstalledPiVersion(projectRoot) {
-  const packagePath = path.join(projectRoot, "node_modules", "@earendil-works", "pi-coding-agent", "package.json");
-  try {
-    return JSON.parse(fs.readFileSync(packagePath, "utf8")).version;
-  } catch {
-    return undefined;
+function dedupeSearchRoots(roots = []) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of roots) {
+    if (!raw) continue;
+    const resolved = path.resolve(String(raw));
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(resolved);
   }
+  return out;
+}
+
+function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, ""));
+  } catch {
+    // catch-ok: package.json 缺失或解析失败时返回 null，由上层 Pi 解析检查统一报错
+    return null;
+  }
+}
+
+/**
+ * 若当前 CLI 是通过 `node_modules/.bin/*` 或 `node_modules/<pkg>/...` 符号链接路径启动，
+ * 提取其所属宿主项目的根路径作为兜底探测起点。
+ * @param {string | undefined} [argv1]
+ * @returns {string | undefined}
+ */
+export function resolveInvocationRoot(argv1 = process.argv[1]) {
+  if (typeof argv1 !== "string" || !argv1.trim()) return undefined;
+  const resolved = path.resolve(argv1);
+  const parts = resolved.split(path.sep);
+  const nmIdx = parts.lastIndexOf("node_modules");
+  if (nmIdx <= 0) return undefined;
+  const joined = parts.slice(0, nmIdx).join(path.sep);
+  if (!joined) return path.parse(resolved).root;
+  if (/^[A-Za-z]:$/.test(joined)) return `${joined}${path.sep}`;
+  return joined;
+}
+
+/**
+ * 按 Node.js `node_modules` 向上逐级解析规则定位指定包目录及其 `package.json`。
+ * 兼容嵌套安装（`<root>/node_modules/...`）与项目顶层提升安装（`<project>/node_modules/...`）。
+ * @param {string} pkgName
+ * @param {string | string[]} [searchRoots]
+ */
+export function resolvePiPackage(pkgName, searchRoots = []) {
+  const roots = dedupeSearchRoots(Array.isArray(searchRoots) ? searchRoots : [searchRoots]);
+  const segments = String(pkgName ?? "").split("/").filter(Boolean);
+  if (!segments.length) return null;
+
+  for (const root of roots) {
+    let dir = root;
+    while (true) {
+      if (path.basename(dir).toLowerCase() !== "node_modules") {
+        const candidateDir = path.join(dir, "node_modules", ...segments);
+        const pkgJsonPath = path.join(candidateDir, "package.json");
+        if (fs.existsSync(pkgJsonPath)) {
+          const packageJson = readJsonSafe(pkgJsonPath);
+          const rawVer = packageJson?.version;
+          const version = typeof rawVer === "string" && rawVer.trim() ? rawVer.trim() : null;
+          return {
+            name: pkgName,
+            packageDir: candidateDir,
+            packageJsonPath: pkgJsonPath,
+            packageJson,
+            version,
+            searchRoot: root
+          };
+        }
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return null;
+}
+
+function resolveCodingAgentEntryPath(pkg) {
+  if (!pkg?.packageDir) return null;
+  const distCli = path.join(pkg.packageDir, "dist", "cli.js");
+  if (fs.existsSync(distCli)) return distCli;
+
+  const binField = pkg.packageJson?.bin;
+  const binRel =
+    typeof binField === "string"
+      ? binField
+      : binField && typeof binField === "object"
+        ? typeof binField.pi === "string"
+          ? binField.pi
+          : Object.values(binField).find((v) => typeof v === "string")
+        : null;
+  if (binRel && isSafeEntry(binRel)) {
+    const binAbs = path.resolve(pkg.packageDir, binRel);
+    const rel = path.relative(pkg.packageDir, binAbs);
+    if (!rel.startsWith("..") && !path.isAbsolute(rel) && fs.existsSync(binAbs)) {
+      return binAbs;
+    }
+  }
+  return null;
+}
+
+/**
+ * 统一解析 `@earendil-works/pi-coding-agent` CLI 入口文件路径。
+ * @param {{ runtimeRoot?: string; projectRoot?: string; packageRoot?: string; invocationRoot?: string; codingAgentPackage?: ReturnType<typeof resolvePiPackage> }} [options]
+ * @returns {string | null}
+ */
+export function resolvePiEntry(options = {}) {
+  const pkg =
+    options.codingAgentPackage ??
+    resolvePiPackage(PI_CORE_PACKAGE, [
+      options.runtimeRoot,
+      options.projectRoot,
+      options.packageRoot,
+      options.invocationRoot
+    ]);
+  return resolveCodingAgentEntryPath(pkg);
+}
+
+function readDeclaredPiSpecs(searchRoots = []) {
+  for (const root of dedupeSearchRoots(searchRoots)) {
+    const pkgJson = readJsonSafe(path.join(root, "package.json"));
+    if (!pkgJson || typeof pkgJson !== "object") continue;
+    const codingAgentSpec =
+      pkgJson.dependencies?.[PI_CORE_PACKAGE] ??
+      pkgJson.devDependencies?.[PI_CORE_PACKAGE] ??
+      pkgJson.peerDependencies?.[PI_CORE_PACKAGE] ??
+      null;
+    if (typeof codingAgentSpec !== "string" || !codingAgentSpec.trim()) continue;
+    const aiSpec = pkgJson.dependencies?.["@earendil-works/pi-ai"] ?? pkgJson.devDependencies?.["@earendil-works/pi-ai"] ?? null;
+    const tuiSpec = pkgJson.dependencies?.["@earendil-works/pi-tui"] ?? pkgJson.devDependencies?.["@earendil-works/pi-tui"] ?? null;
+    return {
+      sourceRoot: root,
+      codingAgentSpec: codingAgentSpec.trim(),
+      aiSpec: typeof aiSpec === "string" && aiSpec.trim() ? aiSpec.trim() : null,
+      tuiSpec: typeof tuiSpec === "string" && tuiSpec.trim() ? tuiSpec.trim() : null
+    };
+  }
+  return { sourceRoot: null, codingAgentSpec: null, aiSpec: null, tuiSpec: null };
+}
+
+/**
+ * 统一诊断 Pi 三件套（`pi-coding-agent`、`pi-ai`、`pi-tui`）的安装布局、入口与版本一致性。
+ * @param {Record<string, any>} [options]
+ */
+export function inspectPiInstallation(options = {}) {
+  const primaryRoots = dedupeSearchRoots([options.runtimeRoot, options.projectRoot]);
+  const allowPackageFallback = options.allowPackageFallback !== false;
+  const allSearchRoots = allowPackageFallback
+    ? dedupeSearchRoots([...primaryRoots, options.packageRoot, options.invocationRoot])
+    : primaryRoots.length > 0
+      ? primaryRoots
+      : dedupeSearchRoots([options.packageRoot]);
+
+  const declared = readDeclaredPiSpecs(allSearchRoots);
+  const expectedVersion =
+    (typeof options.expectedVersion === "string" && options.expectedVersion.trim()
+      ? options.expectedVersion.trim()
+      : null) ??
+    (declared.codingAgentSpec && parseVersion(declared.codingAgentSpec) ? declared.codingAgentSpec : null);
+
+  const codingAgent = resolvePiPackage(PI_CORE_PACKAGE, allSearchRoots);
+  const companionSearchRoots = codingAgent?.packageDir
+    ? dedupeSearchRoots([codingAgent.searchRoot, codingAgent.packageDir])
+    : allSearchRoots;
+  const piAi = resolvePiPackage("@earendil-works/pi-ai", companionSearchRoots);
+  const piTui = resolvePiPackage("@earendil-works/pi-tui", companionSearchRoots);
+
+  const hasEntryOverride = typeof options.piEntry === "string" && options.piEntry.trim().length > 0;
+  const entryPath = hasEntryOverride
+    ? path.resolve(options.piEntry.trim())
+    : resolvePiEntry({ codingAgentPackage: codingAgent });
+  const entryExists = Boolean(entryPath) && fs.existsSync(entryPath);
+
+  const hasVersionOverride = options.piVersion !== undefined && options.piVersion !== null;
+  const piVersion = hasVersionOverride
+    ? String(options.piVersion).trim() || null
+    : codingAgent?.version ?? null;
+
+  const errors = [];
+  const warnings = [];
+  const aiExpected = codingAgent?.packageJson?.dependencies?.["@earendil-works/pi-ai"] ?? declared.aiSpec ?? null;
+  const tuiExpected = codingAgent?.packageJson?.dependencies?.["@earendil-works/pi-tui"] ?? declared.tuiSpec ?? null;
+
+  if (!codingAgent && !hasVersionOverride) {
+    errors.push(
+      `missing ${PI_CORE_PACKAGE}${expectedVersion ? ` (expected ${expectedVersion})` : ""}; run npm install`
+    );
+  } else {
+    if (!piVersion || !parseVersion(piVersion)) {
+      errors.push(`invalid ${PI_CORE_PACKAGE} version: ${String(piVersion ?? "missing")}`);
+    }
+    if (!entryExists) {
+      errors.push(`missing ${PI_CORE_PACKAGE} CLI entry (expected dist/cli.js); run npm install`);
+    }
+  }
+
+  if (codingAgent && !hasVersionOverride) {
+    if (aiExpected && !piAi) {
+      errors.push(`missing @earendil-works/pi-ai (expected ${aiExpected}); run npm install`);
+    }
+    if (tuiExpected && !piTui) {
+      errors.push(`missing @earendil-works/pi-tui (expected ${tuiExpected}); run npm install`);
+    }
+  }
+
+  if (piVersion && parseVersion(piVersion)) {
+    if (codingAgent && !hasVersionOverride) {
+      for (const [pkgName, pkgObj, depSpec] of [
+        ["@earendil-works/pi-ai", piAi, aiExpected],
+        ["@earendil-works/pi-tui", piTui, tuiExpected]
+      ]) {
+        if (!pkgObj) continue;
+        if (!pkgObj.version || !parseVersion(pkgObj.version)) {
+          errors.push(`invalid ${pkgName} version: ${String(pkgObj.version ?? "missing")}`);
+          continue;
+        }
+        const targetVer = depSpec && parseVersion(depSpec) ? depSpec : piVersion;
+        if (pkgObj.version !== piVersion || pkgObj.version !== targetVer) {
+          errors.push(
+            `version mismatch: ${pkgName}@${pkgObj.version} does not match ${PI_CORE_PACKAGE}@${piVersion}${
+              expectedVersion ? ` (expected ${expectedVersion})` : ""
+            }`
+          );
+        }
+      }
+    }
+
+    const manifestPiRange =
+      typeof options.manifestPiRange === "string" && options.manifestPiRange.trim()
+        ? options.manifestPiRange.trim()
+        : null;
+    if (manifestPiRange && !satisfiesVersion(piVersion, manifestPiRange)) {
+      errors.push(
+        `version mismatch: ${PI_CORE_PACKAGE}@${piVersion} does not satisfy ${manifestPiRange}${
+          expectedVersion ? ` (expected ${expectedVersion})` : ""
+        }`
+      );
+    } else if (expectedVersion && parseVersion(expectedVersion) && piVersion !== expectedVersion) {
+      warnings.push(`installed ${piVersion}; expected ${expectedVersion} per package.json`);
+    }
+  }
+
+  const ok = errors.length === 0;
+  return {
+    ok,
+    warning: ok && warnings.length > 0,
+    piVersion,
+    expectedVersion,
+    entryPath: entryExists ? entryPath : null,
+    requestedEntryPath: entryPath,
+    searchRoots: allSearchRoots,
+    packages: {
+      [PI_CORE_PACKAGE]: codingAgent
+        ? { name: PI_CORE_PACKAGE, version: codingAgent.version, packageDir: codingAgent.packageDir, expectedVersion }
+        : null,
+      "@earendil-works/pi-ai": piAi
+        ? {
+            name: "@earendil-works/pi-ai",
+            version: piAi.version,
+            packageDir: piAi.packageDir,
+            expectedVersion: aiExpected ?? expectedVersion
+          }
+        : null,
+      "@earendil-works/pi-tui": piTui
+        ? {
+            name: "@earendil-works/pi-tui",
+            version: piTui.version,
+            packageDir: piTui.packageDir,
+            expectedVersion: tuiExpected ?? expectedVersion
+          }
+        : null
+    },
+    errors,
+    warnings
+  };
+}
+
+export function readInstalledPiVersion(projectRoot, options = {}) {
+  const pkg = resolvePiPackage(PI_CORE_PACKAGE, [
+    projectRoot,
+    options.runtimeRoot,
+    options.packageRoot,
+    options.invocationRoot
+  ]);
+  return pkg?.version ?? undefined;
 }
 
 export function checkExtensionContracts(options = {}) {
   const projectRoot = path.resolve(options.projectRoot ?? process.cwd());
   const manifestPath = options.manifestPath ?? path.join(projectRoot, CONTRACT_FILE);
+  const piVersion =
+    options.piVersion ??
+    readInstalledPiVersion(projectRoot, {
+      runtimeRoot: options.runtimeRoot,
+      packageRoot: options.packageRoot,
+      invocationRoot: options.invocationRoot
+    });
   let manifest;
   try {
     manifest = loadExtensionContractManifest(projectRoot, manifestPath);
@@ -261,10 +556,9 @@ export function checkExtensionContracts(options = {}) {
       graph: {},
       contracts: [],
       manifest: undefined,
-      piVersion: options.piVersion ?? readInstalledPiVersion(projectRoot)
+      piVersion
     };
   }
-  const piVersion = options.piVersion ?? readInstalledPiVersion(projectRoot);
   const report = validateExtensionManifest(manifest, { projectRoot, piVersion });
   if (!piVersion) {
     report.ok = false;
