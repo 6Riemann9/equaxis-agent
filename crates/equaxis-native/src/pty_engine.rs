@@ -933,7 +933,9 @@ const INTERNAL_PI_TOOL_ENV_MAP: &[(&str, Option<&str>)] = &[
     ("PI_REASONING_LEVEL", Some("EQUAXIS_REASONING_LEVEL")),
 ];
 
-fn plan_sanitized_pty_env_overrides(vars: &[(String, String)]) -> (Vec<String>, Vec<(String, String)>) {
+fn plan_sanitized_pty_env_overrides(
+    vars: &[(String, String)],
+) -> (Vec<String>, Vec<(String, String)>) {
     let mut remove_keys = Vec::new();
     let mut set_pairs = Vec::new();
 
@@ -1408,10 +1410,19 @@ mod tests {
     fn pty_env_sanitization_maps_known_pi_vars_and_strips_all_pi_prefix_case_insensitively() {
         let input = vec![
             ("PATH".to_string(), "/usr/bin".to_string()),
-            ("PIP_INDEX_URL".to_string(), "https://pypi.org/simple".to_string()),
-            ("pi_coding_agent_dir".to_string(), "C:/custom/agent".to_string()),
+            (
+                "PIP_INDEX_URL".to_string(),
+                "https://pypi.org/simple".to_string(),
+            ),
+            (
+                "pi_coding_agent_dir".to_string(),
+                "C:/custom/agent".to_string(),
+            ),
             ("PI_SESSION_ID".to_string(), "pi-sess-9".to_string()),
-            ("EQUAXIS_SESSION_ID".to_string(), "explicit-eq-sess".to_string()),
+            (
+                "EQUAXIS_SESSION_ID".to_string(),
+                "explicit-eq-sess".to_string(),
+            ),
             ("PI_OFFLINE".to_string(), "1".to_string()),
             ("Pi_Custom_Extra".to_string(), "leak".to_string()),
         ];
@@ -1425,7 +1436,10 @@ mod tests {
 
         assert_eq!(
             set_pairs,
-            vec![("EQUAXIS_AGENT_DIR".to_string(), "C:/custom/agent".to_string())]
+            vec![(
+                "EQUAXIS_AGENT_DIR".to_string(),
+                "C:/custom/agent".to_string()
+            )]
         );
     }
 
