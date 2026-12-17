@@ -431,7 +431,7 @@ export async function getOtlpConfigSnapshot(
     telemetryFile: telemetrySnap.filePath,
     localContentLink: typeof obsCfg.localContentLink === "boolean" ? obsCfg.localContentLink : true,
     persistMinLevel: normalizePersistMinLevel(obsCfg.persistMinLevel, "info"),
-    captureLocalLlmIo: normalizeLocalLlmIoMode(obsCfg.captureLocalLlmIo, "redacted"),
+    captureLocalLlmIo: normalizeLocalLlmIoMode(obsCfg.captureLocalLlmIo, "off"),
     capturePrompts: contentCapture.capturePrompts,
     captureResponses: contentCapture.captureResponses,
     captureTools: contentCapture.captureTools,

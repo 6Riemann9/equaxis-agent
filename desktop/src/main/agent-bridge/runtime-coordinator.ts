@@ -76,9 +76,15 @@ export function buildBackendEnv(params: EnsureRuntimeParams): Record<string, str
   const rawAllowedProviders = params.allowedVaultProviders ? [...params.allowedVaultProviders] : undefined;
   const allowedProviders =
     rawAllowedProviders && rawAllowedProviders.length > 0 ? rawAllowedProviders : undefined;
+  const rawPiAgentDir = process.env.PI_CODING_AGENT_DIR?.trim() ?? "";
   const backendEnv: Record<string, string | undefined> = {
     ...process.env,
-    ...(params.piAgentHomeDir?.trim() || !process.env.PI_CODING_AGENT_DIR?.trim()
+    ...(params.piAgentHomeDir?.trim() ||
+    process.env.EQUAXIS_AGENT_DIR?.trim() ||
+    !rawPiAgentDir ||
+    rawPiAgentDir === "~" ||
+    rawPiAgentDir.startsWith("~/") ||
+    rawPiAgentDir.startsWith("~\\")
       ? { PI_CODING_AGENT_DIR: resolvedAgentDir }
       : {}),
     ...buildDecryptedVaultEnv(

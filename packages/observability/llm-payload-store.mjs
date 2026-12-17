@@ -23,10 +23,10 @@ const REQUEST_PARAM_KEYS = [
   "response_format", "responseMimeType", "service_tier", "store", "truncation", "candidateCount"
 ];
 
-/** 归一化本机模型输入输出采集模式，仅允许 "off" | "redacted" | "raw"，其余回落为默认 "redacted"。 */
+/** 归一化本机模型输入输出采集模式，仅允许 "off" | "redacted" | "raw"，其余回落为默认 "off"。 */
 export function normalizeLocalLlmIoMode(raw) {
   const candidate = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  return candidate === "off" || candidate === "redacted" || candidate === "raw" ? candidate : "redacted";
+  return candidate === "off" || candidate === "redacted" || candidate === "raw" ? candidate : "off";
 }
 
 const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -681,7 +681,7 @@ function redactNormalizedMessage(msg, mode) {
  */
 export function createLlmPayloadStore({
   dir,
-  mode = "redacted",
+  mode = "off",
   maxDirBytes = DEFAULT_MAX_DIR_BYTES,
   maxFileBytes,
   maxFiles = DEFAULT_MAX_FILES,

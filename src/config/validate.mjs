@@ -423,7 +423,7 @@ export function validateEquaxisConfig(config, configPath = UNIFIED_CONFIG_FILE) 
       throw configError(configPath, "observability.captureLocalLlmIo", "must be off, redacted, or raw");
     }
   } else if (!Object.isFrozen(config.observability)) {
-    config.observability.captureLocalLlmIo = "redacted";
+    config.observability.captureLocalLlmIo = "off";
   }
   if (config.observability.maxPayloadDirBytes !== undefined) {
     assertInteger(

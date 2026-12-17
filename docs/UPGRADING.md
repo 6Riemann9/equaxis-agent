@@ -15,20 +15,20 @@
 | 启动前 | 第一次启动 | 第二次启动后检查 |
 | --- | --- | --- |
 | 全新安装 | 按需创建 `~/.equaxis/agent`，配置模型或登录 | 配置仍可读取，无需旧版迁移标记 |
-| 只有旧目录 | 复制已有的配置、凭据、会话和技能，保留旧目录 | 查看新目录中的 `.equaxis-migrated.json`，确认会话未重复出现 |
-| 两个目录并存 | 仅补齐缺失文件，同路径的新文件优先 | 在模型设置和历史会话里核对自己的改动仍保留 |
+| 只有旧目录 | 复制已有的配置、凭据、会话至 `~/.equaxis/agent`，将旧用户技能（`~/.pi/agent/skills`、`~/.pi/skills`）迁至 `~/.equaxis/skills`，并将项目注册表（`desktop-projects.json`）无覆盖迁至 `~/.equaxis/desktop-projects.json`，保留旧目录 | 查看新目录中的 `.equaxis-migrated.json`，确认会话、技能与项目列表未重复或遗漏 |
+| 两个目录并存 | 仅补齐缺失文件，同路径的新文件优先 | 在模型设置、技能面板、项目列表和历史会话里核对自己的改动仍保留 |
 
-显式指定自定义 `EQUAXIS_AGENT_DIR` 或 `PI_CODING_AGENT_DIR` 时，先检查实际配置目录。默认迁移不会写入第三方自定义目录。可运行 `equaxis --doctor` 核对凭据来源。
+显式指定自定义 `EQUAXIS_AGENT_DIR` 或 `PI_CODING_AGENT_DIR`（`EQUAXIS_AGENT_DIR` 优先）时，先检查实际配置目录。默认迁移不会写入第三方自定义目录。可运行 `equaxis --doctor` 核对凭据来源。
 
-如果迁移中断，先修复目录权限、同名文件占位或空间不足，再重启。缺少完成标记或标记损坏时会重试。已有有效标记但需要补回遗漏文件时，退出所有客户端，把新目录下的 `.equaxis-migrated.json` 改名备份，再启动一次。重试只补缺失文件。需要恢复旧配置时，先把当前目录改名留存，再把升级前的备份复制回原位置。
+如果迁移中断，先修复目录权限、同名文件占位或空间不足，再重启；迁移失败时系统会输出含源/目标路径和错误摘要的脱敏告警，且缺少完成标记或标记损坏时会自动重试。已有有效标记但需要补回遗漏文件时，退出所有客户端，把新目录下的 `.equaxis-migrated.json` 改名备份，再启动一次。重试只补缺失文件。需要恢复旧配置时，先把当前目录改名留存，再把升级前的备份复制回原位置。
 
 ### 待发队列
 
-在设置里搜索“重启后恢复纯文本队列”可开启本机暂存，默认关闭。桌面端使用 `~/.equaxis/desktop-pending-queues.json`，保存纯文本最多 24 小时。含附件、批注、额外指令或检测到凭据的队列只保留在内存中。请等到“已保存在本机”再退出。重启后核对工作目录和消息内容，点击“继续发送”。关闭此选项会清除已保存的队列。
+桌面端默认开启重启后恢复纯文本队列（`recoverTextQueueOnReload: true`），在设置里搜索“重启后恢复纯文本队列”可按需开关本机暂存。桌面端使用 `~/.equaxis/desktop-pending-queues.json`，保存纯文本最多 24 小时。含附件、批注、额外指令或检测到凭据的队列只保留在内存中。请等到“已保存在本机”再退出。重启后核对工作目录和消息内容，点击“继续发送”。关闭此选项会清除已保存的队列。
 
 ## 一、配置 Schema 迁移（`equaxis config migrate`）
 
-在早先架构收敛阶段（参见 [history/README.md](history/README.md)），Equaxis 移除了重型 Python 记忆桥接层及零散旧配置入口，统一以项目级 **`.equaxis/equaxis.json`**（Schema `v1`，向下兼容 `.pi/equaxis.json`）及用户级 **`~/.equaxis/equaxis.json`** 作为分层配置规范：
+在早先架构收敛阶段（参见 [history/README.md](history/README.md)），Equaxis 移除了重型 Python 记忆桥接层及零散旧配置入口，统一以项目级 **`.equaxis/equaxis.json`**（Schema `v1`，向下兼容 `.pi/equaxis.json`）及用户级 **`~/.equaxis/config.json`** 作为分层配置规范：
 
 - 遗留旧版 `.pi/reliability.json`、`.pi/memory.json` 与早期的 Python 桥接字段均已废弃，迁移后统一归并至 `.equaxis/equaxis.json`。
 - 内置迁移引擎 [src/config-migration.mjs](../src/config-migration.mjs) 会自动执行以下清理与转换：
@@ -94,4 +94,4 @@ npm run verify
 ## 三、Equaxis Desktop 桌面端升级
 
 - **在线差分增量更新**：桌面端内置更新器读取 `latest*.yml` 与 `.blockmap` 实施轻量差分更新，Windows 启用 Authenticode 发布主体签名校验（`verifyUpdateCodeSignature: true`），且内置防降级保护，拒绝回退至低于当前版本的包体。
-- **手动覆盖安装升级**：从 GitHub Releases 下载新版本安装器后，按 [INSTALL.md](INSTALL.md) 核验 `SHA256SUMS.txt` 与 `gh attestation verify` 后覆盖安装；用户级 `~/.equaxis/agent/auth.json`（首次升级自动无损迁移历史 `~/.pi/agent/`）、`~/.equaxis/equaxis.json` 与桌面安全存储凭据库跨版本自动保留。
+- **手动覆盖安装升级**：从 GitHub Releases 下载新版本安装器后，按 [INSTALL.md](INSTALL.md) 核验 `SHA256SUMS.txt` 与 `gh attestation verify` 后覆盖安装；用户级 `~/.equaxis/agent/auth.json`（首次升级自动无损迁移历史 `~/.pi/agent/`、用户技能 `~/.equaxis/skills` 与 `~/.equaxis/desktop-projects.json`）、`~/.equaxis/config.json` 与桌面安全存储凭据库跨版本自动保留。

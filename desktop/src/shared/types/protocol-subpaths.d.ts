@@ -545,4 +545,10 @@ declare module "#protocol/file-lease" {
   export function acquireFileLease(file:string): (()=>void) | null;
   export function withFileLease<T>(file:string, fn:()=>Promise<T>): Promise<T>;
 }
-declare module "#protocol/equaxis-paths" { export function resolveEquaxisHomeDir(): string; }
+declare module "#protocol/equaxis-paths" {
+  export function expandLeadingTilde(rawPath: string | undefined | null, homeDir: string): string;
+  export function resolveUserHomeDir(homeDir?: string, env?: NodeJS.ProcessEnv, platform?: string): string;
+  export function resolveExplicitAgentDir(env?: NodeJS.ProcessEnv, homeDir?: string, platform?: string): string;
+  export function resolveEquaxisHomeDir(homeDir?: string, env?: NodeJS.ProcessEnv, platform?: string): string;
+  export function resolveEquaxisAgentDir(homeDir?: string, env?: NodeJS.ProcessEnv, platform?: string): string;
+}

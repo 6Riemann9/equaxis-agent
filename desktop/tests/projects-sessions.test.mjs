@@ -790,3 +790,21 @@ test("enrichRegisteredProjects 仅为路径别名（symlink/junction/短路径�
   assert.equal(aliasItem.canonicalPath, canonicalReal);
   assert.equal(aliasItem.sessionCount, 2);
 });
+
+test("readProjectRegistry 在 desktop-projects.json 损坏时返回空列表并输出含完整路径的脱敏告警", (t) => {
+  const fx = makeWorkspaceFixtures(t);
+  fs.writeFileSync(fx.projectsFile, '{"version":1,"projects":[', "utf8");
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.map((a) => String(a)).join(" "));
+  try {
+    const items = readProjectRegistry(fx.projectsFile);
+    assert.deepEqual(items, []);
+    assert.ok(
+      warnings.some((w) => w.includes(fx.projectsFile)),
+      `expected warning containing ${fx.projectsFile}, got ${JSON.stringify(warnings)}`
+    );
+  } finally {
+    console.warn = origWarn;
+  }
+});

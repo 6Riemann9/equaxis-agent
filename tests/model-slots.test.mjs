@@ -535,3 +535,122 @@ test("scripts/equaxis.mjs CLI model 命令默认写用户级 settings.json 且�
   assert.equal(mainSlot?.configured, true);
   assert.equal(mainSlot?.resolved, "magpie/upstream-a/Kimi-K3");
 });
+
+test("EQUAXIS_AGENT_DIR 优先于 PI_CODING_AGENT_DIR、展开前导 ~，且仅设 EQUAXIS_HOME 时可读取 sibling magpie.json", (t) => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const cliPath = path.join(repoRoot, "scripts", "equaxis.mjs");
+  const sandbox = tmpDir();
+  const eqHome = path.join(sandbox, "eq-home");
+  const hostHome = path.join(sandbox, "host-home");
+  const eqAgentDir = path.join(sandbox, "eq-agent");
+  const piAgentDir = path.join(sandbox, "pi-agent");
+  const workspace = path.join(sandbox, "ws");
+  const mockPi = path.join(sandbox, "mock-pi.mjs");
+  const capturedArgsFile = path.join(sandbox, "captured-args.json");
+
+  fs.mkdirSync(path.join(eqHome, ".equaxis", "agent"), { recursive: true });
+  fs.mkdirSync(path.join(hostHome, ".equaxis", "agent"), { recursive: true });
+  fs.mkdirSync(eqAgentDir, { recursive: true });
+  fs.mkdirSync(piAgentDir, { recursive: true });
+  fs.mkdirSync(path.join(workspace, ".equaxis"), { recursive: true });
+  t.after(() => fs.rmSync(sandbox, { recursive: true, force: true }));
+
+  fs.writeFileSync(path.join(workspace, ".equaxis", "equaxis.json"), JSON.stringify({ schemaVersion: 1 }), "utf8");
+  fs.writeFileSync(
+    path.join(eqHome, ".equaxis", "magpie.json"),
+    JSON.stringify({
+      defaultProvider: "magpie",
+      defaultModel: "auto/eq-home-model",
+      baseUrl: "http://127.0.0.1:4123/v1",
+      apiKey: "sk-eq-home-magpie-test",
+      models: [{ id: "auto/eq-home-model" }]
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(eqAgentDir, "settings.json"),
+    JSON.stringify({ defaultProvider: "eq-prov", defaultModel: "eq-model-1" }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(eqAgentDir, "models.json"),
+    JSON.stringify({
+      providers: {
+        "eq-only-gw": { api: "openai-completions", baseUrl: "http://127.0.0.1:4124/v1", models: [{ id: "m-eq" }] }
+      }
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(piAgentDir, "settings.json"),
+    JSON.stringify({ defaultProvider: "pi-prov", defaultModel: "pi-model-9" }),
+    "utf8"
+  );
+
+  // 1) EQUAXIS_AGENT_DIR 优先于 PI_CODING_AGENT_DIR，且支持前导 ~ 与 env.HOME 回退
+  assert.equal(
+    path.resolve(resolveUserPiSettingsPath(undefined, { EQUAXIS_AGENT_DIR: eqAgentDir, PI_CODING_AGENT_DIR: piAgentDir })),
+    path.resolve(path.join(eqAgentDir, "settings.json"))
+  );
+  assert.equal(
+    path.resolve(resolveUserPiSettingsPath(undefined, { EQUAXIS_AGENT_DIR: "~/tilde-agent", PI_CODING_AGENT_DIR: piAgentDir, HOME: eqHome, USERPROFILE: eqHome })),
+    path.resolve(path.join(eqHome, "tilde-agent", "settings.json"))
+  );
+  assert.equal(
+    path.resolve(resolveUserPiSettingsPath(undefined, { HOME: hostHome, USERPROFILE: "" })),
+    path.resolve(path.join(hostHome, ".equaxis", "agent", "settings.json"))
+  );
+
+  // 2) resolveDefaultMainModel 在双 env 并存时命中 EQUAXIS_AGENT_DIR
+  const resolvedDual = resolveDefaultMainModel({
+    cwd: workspace,
+    env: { EQUAXIS_AGENT_DIR: eqAgentDir, PI_CODING_AGENT_DIR: piAgentDir }
+  });
+  assert.equal(resolvedDual?.provider, "eq-prov");
+  assert.equal(resolvedDual?.model, "eq-model-1");
+
+  // 3) applyModelSlot 在双 env 并存时合并 EQUAXIS_AGENT_DIR 自定义服务商目录
+  const layers = loadEquaxisConfigLayers(workspace);
+  const applied = applyModelSlot({
+    slotId: "main",
+    provider: "eq-only-gw",
+    model: "m-eq",
+    cwd: workspace,
+    layers,
+    homeDir: hostHome,
+    env: { EQUAXIS_AGENT_DIR: eqAgentDir, PI_CODING_AGENT_DIR: piAgentDir }
+  });
+  assert.equal(applied.provider, "eq-only-gw");
+  assert.equal(path.resolve(applied.file), path.resolve(path.join(eqAgentDir, "settings.json")));
+
+  // 4) 仅设 EQUAXIS_HOME（不设 HOME/USERPROFILE 与 PI_CODING_AGENT_DIR）时，resolveDefaultMainModel 与 scripts/equaxis.mjs L696 均能读取 <EQUAXIS_HOME>/.equaxis/magpie.json
+  const eqOnlyDefault = resolveDefaultMainModel({
+    cwd: workspace,
+    env: { EQUAXIS_HOME: eqHome }
+  });
+  assert.equal(eqOnlyDefault?.provider, "magpie");
+  assert.equal(eqOnlyDefault?.model, "auto/eq-home-model");
+  assert.equal(eqOnlyDefault?.scope, "magpie");
+
+  fs.writeFileSync(
+    mockPi,
+    `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(capturedArgsFile)}, JSON.stringify({ argv: process.argv.slice(2), piDir: process.env.PI_CODING_AGENT_DIR }), "utf8");\n`,
+    "utf8"
+  );
+  const cleanEnv = { ...process.env, EQUAXIS_HOME: eqHome, EQUAXIS_PI_ENTRY: mockPi, ELECTRON_RUN_AS_NODE: "1", NO_COLOR: "1" };
+  delete cleanEnv.EQUAXIS_AGENT_DIR;
+  delete cleanEnv.PI_CODING_AGENT_DIR;
+  delete cleanEnv.EQUAXIS_E2E_HOME;
+  execFileSync(process.execPath, [cliPath, "--mode", "json"], {
+    cwd: workspace,
+    env: cleanEnv,
+    encoding: "utf8",
+    windowsHide: true
+  });
+  const captured = JSON.parse(fs.readFileSync(capturedArgsFile, "utf8"));
+  assert.equal(path.resolve(captured.piDir), path.resolve(path.join(eqHome, ".equaxis", "agent")));
+  const provIdx = captured.argv.indexOf("--provider");
+  const modIdx = captured.argv.indexOf("--model");
+  assert.equal(provIdx !== -1 ? captured.argv[provIdx + 1] : null, "magpie");
+  assert.equal(modIdx !== -1 ? captured.argv[modIdx + 1] : null, "auto/eq-home-model");
+});

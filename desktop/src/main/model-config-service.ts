@@ -28,6 +28,7 @@ import {
   resolveUserSettingsFilePath
 } from "./project-model-guard.js";
 import {
+  readJsonObjectStatus,
   resolveDesktopProjectConfigReadPath,
   resolveEquaxisUserHomeDir,
   resolvePiAgentDir,
@@ -302,21 +303,12 @@ function resolvePaths(cwd: string | undefined, options: ModelConfigServiceOption
 }
 
 function readJsonObjectSafe(filePath: string, forUpdate = false): Record<string, unknown> | null {
-  try {
-    if (!filePath) return null;
-    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    if (forUpdate) throw new Error("Expected a JSON object");
-  } catch (error) {
-    if (forUpdate && (error as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw new Error("Unable to update " + filePath + ". Check JSON format and read permissions.");
-    }
-    return null;
+  if (!filePath) return null;
+  const status = readJsonObjectStatus(filePath, { silent: forUpdate, logPrefix: "[Equaxis Models]" });
+  if (forUpdate && status.exists && !status.data) {
+    throw new Error("Unable to update " + filePath + ". Check JSON format and read permissions.");
   }
-  return null;
+  return status.data;
 }
 
 function readUserModelsDoc(modelsJsonPath: string, forUpdate = false): RawModelsJsonDoc {
@@ -853,8 +845,8 @@ export async function getModelsConfigSnapshot(
     loadPiaiBuiltinCatalog(paths.repoRoot),
     slotsMod.loadBuiltinCatalog()
   );
-  const modelsDoc = readUserModelsDoc(paths.modelsJsonPath);
-  const magpieConfig = readEquaxisMagpieConfig(paths.homeDir, paths.env);
+  const modelsDoc = readUserModelsDoc(resolveReadableAgentFile("models.json", options.homeDir, paths.env));
+  const magpieConfig = readEquaxisMagpieConfig(options.homeDir ? paths.homeDir : undefined, paths.env);
   const endpoints = createModelEndpoints(modelsDoc.providers, magpieConfig);
   if (magpieConfig && endpoints.registered && PROVIDER_ID_RE.test(magpieConfig.providerId)) {
     const existingMagpie = modelsDoc.providers[magpieConfig.providerId];
@@ -867,7 +859,7 @@ export async function getModelsConfigSnapshot(
       models: magpieConfig.models.length ? magpieConfig.models : existingMagpie?.models
     };
   }
-  const authDoc = readAuthDoc(paths.authJsonPath);
+  const authDoc = readAuthDoc(resolveReadableAgentFile("auth.json", options.homeDir, paths.env));
   // 同时读取项目级、独立 ~/.equaxis/magpie.json 与用户级 settings.json，按「项目显式配置优先、Magpie 次之、用户级兜底」保证变更后快照立即可见
   const projectPiSettings = readJsonObjectSafe(paths.projectSettingsPath) ?? {};
   const equaxisMagpieSettings: Record<string, unknown> =
@@ -1013,9 +1005,9 @@ export async function getModelsConfigSnapshot(
     effective: layers.effective ?? {},
     piSettings,
     cwd: path.resolve(cwd),
-    homeDir: paths.homeDir,
+    homeDir: options.homeDir,
     env: paths.env,
-    catalog: slotsMod.loadModelCatalog(paths.homeDir, paths.env)
+    catalog: slotsMod.loadModelCatalog(options.homeDir, paths.env)
   });
 
   const slots: ModelSlotSummary[] = rawSlots.map((slot) => ({

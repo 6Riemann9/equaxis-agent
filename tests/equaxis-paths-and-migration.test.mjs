@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   DEFAULT_GIT_EXCLUDE_RULES,
+  defaultUserSkillsDir,
   ensureGitInfoExcludeRules,
   migrateLegacyPiAgentDirIfNeeded,
   projectSlugForRoot,
@@ -13,6 +14,7 @@ import {
   resolveProjectCanonicalRoot,
   resolveProjectRuntimeDir
 } from "#protocol/equaxis-paths";
+import { fileURLToPath } from "node:url";
 import { RISK, classifyToolCall } from "../src/policy.mjs";
 
 function makeTmp(t, prefix) {
@@ -109,10 +111,175 @@ test("migrateLegacyPiAgentDirIfNeeded: 非破坏性、不覆盖新文件、幂�
   assert.equal(second.migrated, false);
   assert.equal(second.reason, "already-migrated");
 
-  // 显式指定自定义目录时自动跳过
+  // 显式指定自定义目录时自动跳过（含同时传入 homeDir 时也必须尊重显式 agentDir 并跳过默认迁移）
   const skipped = migrateLegacyPiAgentDirIfNeeded({ env: { EQUAXIS_AGENT_DIR: path.join(base, "custom-agent") } });
   assert.equal(skipped.migrated, false);
   assert.equal(skipped.reason, "custom-agent-dir");
+
+  const homeWithLegacy = path.join(base, "home-redirected");
+  fs.mkdirSync(path.join(homeWithLegacy, ".pi", "agent"), { recursive: true });
+  fs.writeFileSync(path.join(homeWithLegacy, ".pi", "agent", "settings.json"), '{"theme":"old"}', "utf8");
+  const customEq = path.join(base, "eq-explicit-agent");
+  const customPi = path.join(base, "pi-fallback-agent");
+  const dualResolved = resolveEquaxisAgentDir(homeWithLegacy, {
+    EQUAXIS_AGENT_DIR: customEq,
+    PI_CODING_AGENT_DIR: customPi
+  });
+  assert.equal(path.resolve(dualResolved), path.resolve(customEq));
+  const tildeResolved = resolveEquaxisAgentDir(homeWithLegacy, {
+    EQUAXIS_AGENT_DIR: "~/tilde-eq-agent",
+    PI_CODING_AGENT_DIR: "~/tilde-pi-agent"
+  });
+  assert.equal(path.resolve(tildeResolved), path.resolve(path.join(homeWithLegacy, "tilde-eq-agent")));
+
+  const skippedWithHome = migrateLegacyPiAgentDirIfNeeded({
+    homeDir: homeWithLegacy,
+    env: { EQUAXIS_AGENT_DIR: customEq, PI_CODING_AGENT_DIR: customPi }
+  });
+  assert.equal(skippedWithHome.migrated, false);
+  assert.equal(skippedWithHome.reason, "custom-agent-dir");
+  assert.equal(path.resolve(skippedWithHome.targetDir), path.resolve(customEq));
+  assert.equal(fs.existsSync(path.join(homeWithLegacy, ".equaxis", "agent", "settings.json")), false);
+});
+
+test("migrateLegacyPiAgentDirIfNeeded: 原子复制防半截残缺文件、skills 迁至 ~/.equaxis/skills 及 desktop-projects.json 无覆盖迁移", (t) => {
+  const base = makeTmp(t, "equaxis-m20-migrate-");
+  const homeDir = path.join(base, "home");
+  const legacyAgent = path.join(homeDir, ".pi", "agent");
+  const legacyRootSkills = path.join(homeDir, ".pi", "skills");
+  const targetAgent = path.join(homeDir, ".equaxis", "agent");
+  const targetSkills = defaultUserSkillsDir(homeDir, {});
+  const targetProjects = path.join(homeDir, ".equaxis", "desktop-projects.json");
+
+  fs.mkdirSync(path.join(legacyAgent, "skills", "from-agent"), { recursive: true });
+  fs.mkdirSync(path.join(legacyAgent, "skills", "shared"), { recursive: true });
+  fs.mkdirSync(path.join(legacyRootSkills, "from-root"), { recursive: true });
+  fs.mkdirSync(path.join(legacyRootSkills, "shared"), { recursive: true });
+  fs.writeFileSync(path.join(legacyAgent, "auth.json"), '{"openai":{"type":"api_key","key":"sk-atomic"}}', "utf8");
+  fs.writeFileSync(path.join(legacyAgent, "skills", "from-agent", "SKILL.md"), "# from agent\n", "utf8");
+  fs.writeFileSync(path.join(legacyAgent, "skills", "shared", "SKILL.md"), "# from agent shared\n", "utf8");
+  fs.writeFileSync(path.join(legacyRootSkills, "from-root", "SKILL.md"), "# from root\n", "utf8");
+  fs.writeFileSync(path.join(legacyRootSkills, "shared", "SKILL.md"), "# from root shared\n", "utf8");
+  fs.writeFileSync(
+    path.join(legacyAgent, "desktop-projects.json"),
+    JSON.stringify({ version: 1, projects: [{ id: "p1", name: "Proj1", path: base }] }),
+    "utf8"
+  );
+
+  // 目标 skills 已有同名文件时不得覆写
+  fs.mkdirSync(path.join(targetSkills, "shared"), { recursive: true });
+  fs.writeFileSync(path.join(targetSkills, "shared", "SKILL.md"), "# existing new\n", "utf8");
+
+  // 1) 模拟写盘中途发生磁盘错误：目标文件不得留下半截残缺内容，且同目录 .tmp-* 临时文件必须被清理
+  const origWriteSync = fs.writeSync;
+  let injectedCrash = false;
+  fs.writeSync = (...args) => {
+    if (!injectedCrash) {
+      injectedCrash = true;
+      throw Object.assign(new Error("ENOSPC simulated write failure"), { code: "ENOSPC" });
+    }
+    return origWriteSync.apply(fs, args);
+  };
+  let failedRes;
+  try {
+    failedRes = migrateLegacyPiAgentDirIfNeeded({ homeDir, env: {} });
+  } finally {
+    fs.writeSync = origWriteSync;
+  }
+  assert.equal(failedRes.migrated, false);
+  assert.equal(failedRes.reason, "error");
+  assert.equal(fs.existsSync(path.join(targetAgent, "auth.json")), false, "中断不得留下半截目标文件");
+  assert.equal(
+    fs.readdirSync(targetAgent).some((name) => name.includes(".tmp-")),
+    false,
+    "中断异常后必须清理临时文件"
+  );
+
+  // 2) 重试后完整迁移：agent 文件、skills 到 ~/.equaxis/skills（no-clobber）与 desktop-projects.json 到 ~/.equaxis/desktop-projects.json
+  const retryRes = migrateLegacyPiAgentDirIfNeeded({ homeDir, env: {} });
+  assert.equal(retryRes.migrated, true);
+  assert.equal(
+    JSON.parse(fs.readFileSync(path.join(targetAgent, "auth.json"), "utf8")).openai.key,
+    "sk-atomic"
+  );
+  assert.equal(fs.readFileSync(path.join(targetSkills, "from-agent", "SKILL.md"), "utf8"), "# from agent\n");
+  assert.equal(fs.readFileSync(path.join(targetSkills, "from-root", "SKILL.md"), "utf8"), "# from root\n");
+  assert.equal(fs.readFileSync(path.join(targetSkills, "shared", "SKILL.md"), "utf8"), "# existing new\n");
+  assert.equal(
+    JSON.parse(fs.readFileSync(targetProjects, "utf8")).projects[0].name,
+    "Proj1"
+  );
+
+  // 3) 仅存在 ~/.equaxis/agent/desktop-projects.json 时也能无覆盖迁移到 ~/.equaxis/desktop-projects.json
+  const eqOnlyHome = path.join(base, "eq-only-home");
+  fs.mkdirSync(path.join(eqOnlyHome, ".equaxis", "agent"), { recursive: true });
+  fs.writeFileSync(
+    path.join(eqOnlyHome, ".equaxis", "agent", "desktop-projects.json"),
+    JSON.stringify({ version: 1, projects: [{ id: "p2", name: "EqOnly", path: base }] }),
+    "utf8"
+  );
+  const eqOnlyRes = migrateLegacyPiAgentDirIfNeeded({ homeDir: eqOnlyHome, env: {} });
+  assert.equal(eqOnlyRes.migrated, true);
+  assert.equal(
+    JSON.parse(fs.readFileSync(path.join(eqOnlyHome, ".equaxis", "desktop-projects.json"), "utf8")).projects[0].name,
+    "EqOnly"
+  );
+});
+
+test("scripts/equaxis.mjs 优先 EQUAXIS_AGENT_DIR 并在迁移失败时向 stderr 输出含路径的脱敏警告", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const cliPath = path.join(repoRoot, "scripts", "equaxis.mjs");
+  const base = makeTmp(t, "equaxis-cli-env-prio-");
+  const eqAgentDir = path.join(base, "eq-agent");
+  const piAgentDir = path.join(base, "pi-agent");
+  const failHome = path.join(base, "fail-home");
+  fs.mkdirSync(eqAgentDir, { recursive: true });
+  fs.mkdirSync(piAgentDir, { recursive: true });
+  fs.mkdirSync(path.join(failHome, ".pi", "agent", "sessions"), { recursive: true });
+  fs.writeFileSync(path.join(failHome, ".pi", "agent", "sessions", "s1.jsonl"), "{}\n", "utf8");
+  fs.mkdirSync(path.join(failHome, ".equaxis", "agent"), { recursive: true });
+  // 同名文件阻塞 sessions 目录迁移，触发 reason === "error"
+  fs.writeFileSync(path.join(failHome, ".equaxis", "agent", "sessions"), "blocker", "utf8");
+
+  const prioRes = spawnSync(process.execPath, [cliPath, "status", "--json"], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      HOME: base,
+      USERPROFILE: base,
+      EQUAXIS_HOME: base,
+      EQUAXIS_AGENT_DIR: eqAgentDir,
+      PI_CODING_AGENT_DIR: piAgentDir,
+      NO_COLOR: "1"
+    },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.equal(prioRes.status, 0, `status failed: ${prioRes.stderr}`);
+  const statusJson = JSON.parse(prioRes.stdout);
+  assert.equal(path.resolve(statusJson.agentDir), path.resolve(eqAgentDir));
+
+  const errRes = spawnSync(process.execPath, [cliPath, "status", "--json"], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      HOME: failHome,
+      USERPROFILE: failHome,
+      EQUAXIS_HOME: failHome,
+      EQUAXIS_AGENT_DIR: "",
+      PI_CODING_AGENT_DIR: "",
+      NO_COLOR: "1"
+    },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.equal(errRes.status, 0, `status with migration warn should still succeed: ${errRes.stderr}`);
+  assert.match(errRes.stderr, /legacy agent dir migration failed/);
+  assert.ok(errRes.stderr.includes(".pi"), "stderr warning must mention source path");
+  assert.ok(errRes.stderr.includes(".equaxis"), "stderr warning must mention target path");
+  // stdout 仍保持纯 JSON
+  assert.doesNotThrow(() => JSON.parse(errRes.stdout));
 });
 
 test("ensureGitInfoExcludeRules: 幂等写入 .git/info/exclude（含 linked worktree），零篡改 .gitignore，且遵守跳过边界", (t) => {

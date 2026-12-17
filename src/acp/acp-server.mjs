@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { isSameOrInside, assertSafePathSegments, resolveSafeRealPath } from "#protocol/path-safety";
 import { ensureGitInfoExcludeRules, migrateLegacyPiAgentDirIfNeeded, resolveEquaxisAgentDir } from "#protocol/equaxis-paths";
 import { PERMISSION_MODES, isValidPermissionMode } from "#protocol/permission";
+import { redactSecretText } from "#protocol/secrets";
 import { killProcessTree } from "#sandbox/process-tree";
 
 export const ACP_PROTOCOL_VERSION = 1;
@@ -242,9 +243,12 @@ function createDefaultPiRunner(options = {}) {
       args.push("--profile", runtimeProfile);
     }
 
-    const agentDir = String(process.env.PI_CODING_AGENT_DIR ?? "").trim() || resolveEquaxisAgentDir(undefined, process.env);
-    if (!String(process.env.PI_CODING_AGENT_DIR ?? "").trim()) {
-      migrateLegacyPiAgentDirIfNeeded({ env: process.env });
+    const agentDir = resolveEquaxisAgentDir(undefined, process.env);
+    const migration = migrateLegacyPiAgentDirIfNeeded({ env: process.env });
+    if (migration?.reason === "error") {
+      process.stderr.write(
+        `[equaxis-acp] agentDir migration failed (${redactSecretText(String(migration.legacyDir ?? ""), { mode: "full" })} -> ${redactSecretText(String(migration.targetDir ?? ""), { mode: "full" })}): ${redactSecretText(String(migration.error ?? "unknown error"), { mode: "full" })}\n`
+      );
     }
     const rpc = new RpcClient({
       ...(cliPath ? { cliPath } : {}),

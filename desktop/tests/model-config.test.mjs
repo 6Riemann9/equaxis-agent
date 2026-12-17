@@ -1012,3 +1012,88 @@ test("B-P1-2: testModelProviderConnection 防止跨源复用密钥、阻断 meta
   assert.equal(redirectProbe.statusCode, 302);
   assert.match(redirectProbe.message, /redirect blocked/i);
 });
+
+test("EQUAXIS_AGENT_DIR 优先于 PI_CODING_AGENT_DIR、展开前导 ~、不串读宿主，且损坏模型配置输出含路径警告", async (t) => {
+  const { root, homeDir, cwd, settingsFile } = makeFixtureDirs(t);
+  const eqAgentDir = path.join(homeDir, "eq-tilde-agent");
+  const piAgentDir = path.join(root, "ignored-pi-agent");
+  fs.mkdirSync(path.join(homeDir, ".pi", "agent"), { recursive: true });
+  fs.mkdirSync(eqAgentDir, { recursive: true });
+  fs.mkdirSync(piAgentDir, { recursive: true });
+
+  // 宿主 ~/.pi/agent 放置未迁移的 provider，验证显式 EQUAXIS_AGENT_DIR 时不串读
+  fs.writeFileSync(
+    path.join(homeDir, ".pi", "agent", "models.json"),
+    JSON.stringify({
+      providers: {
+        "host-legacy-gw": { api: "openai-completions", baseUrl: "http://127.0.0.1:4801/v1", models: [{ id: "legacy-m1" }] }
+      }
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(piAgentDir, "models.json"),
+    JSON.stringify({
+      providers: {
+        "ignored-pi-gw": { api: "openai-completions", baseUrl: "http://127.0.0.1:4802/v1", models: [{ id: "pi-m1" }] }
+      }
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(eqAgentDir, "models.json"),
+    JSON.stringify({
+      providers: {
+        "eq-tilde-gw": { api: "openai-completions", baseUrl: "http://127.0.0.1:4803/v1", models: [{ id: "eq-m1" }] }
+      }
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(eqAgentDir, "settings.json"),
+    JSON.stringify({ defaultProvider: "eq-tilde-gw", defaultModel: "eq-m1" }),
+    "utf8"
+  );
+
+  const envDual = {
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    EQUAXIS_AGENT_DIR: "~/eq-tilde-agent",
+    PI_CODING_AGENT_DIR: piAgentDir
+  };
+  const snap = await getModelsConfigSnapshot(cwd, {
+    env: envDual,
+    repoRoot,
+    settingsFile,
+    safeStorageImpl: null
+  });
+  assert.equal(snap.providers.some((p) => p.id === "eq-tilde-gw" && p.configured), true);
+  assert.equal(snap.providers.some((p) => p.id === "host-legacy-gw" && p.configured), false);
+  assert.equal(snap.providers.some((p) => p.id === "ignored-pi-gw" && p.configured), false);
+  assert.equal(snap.slots.find((s) => s.slot === "main")?.resolved, "eq-tilde-gw/eq-m1");
+
+  // 损坏 auth.json 与 settings.json 时输出含完整路径的脱敏警告
+  const corruptAuth = path.join(eqAgentDir, "auth.json");
+  const corruptSettings = path.join(eqAgentDir, "settings.json");
+  const secretStr = "sk-proj-modelsnap_corrupt_secret_1122";
+  fs.writeFileSync(corruptAuth, `{"bad":"${secretStr}"`, "utf8");
+  fs.writeFileSync(corruptSettings, `{"defaultProvider":`, "utf8");
+
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.map((a) => String(a)).join(" "));
+  try {
+    await getModelsConfigSnapshot(cwd, {
+      env: envDual,
+      repoRoot,
+      settingsFile,
+      safeStorageImpl: null
+    });
+  } finally {
+    console.warn = origWarn;
+  }
+  const joined = warnings.join("\n");
+  assert.ok(joined.includes(corruptAuth), `expected warning with ${corruptAuth}, got ${joined}`);
+  assert.ok(joined.includes(corruptSettings), `expected warning with ${corruptSettings}, got ${joined}`);
+  assert.equal(joined.includes(secretStr), false);
+});

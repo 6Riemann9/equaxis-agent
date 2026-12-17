@@ -518,8 +518,21 @@ export function buildPiRpcChildEnv(startOpts = {}, permissionMode = "default") {
   childEnv.ELECTRON_RUN_AS_NODE = "1";
   childEnv.EQUAXIS_DESKTOP_PERMISSION_MODE = permissionMode;
   childEnv.EQUAXIS_DESKTOP_EXECUTION_ENV = executionEnv;
-  if (!String(childEnv.PI_CODING_AGENT_DIR ?? "").trim()) {
-    migrateLegacyPiAgentDirIfNeeded({ env: childEnv });
+  const rawEqAgentDir = String(childEnv.EQUAXIS_AGENT_DIR ?? "").trim();
+  const rawPiAgentDir = String(childEnv.PI_CODING_AGENT_DIR ?? "").trim();
+  if (
+    rawEqAgentDir ||
+    !rawPiAgentDir ||
+    rawPiAgentDir === "~" ||
+    rawPiAgentDir.startsWith("~/") ||
+    rawPiAgentDir.startsWith("~\\")
+  ) {
+    const migration = migrateLegacyPiAgentDirIfNeeded({ env: childEnv });
+    if (migration?.reason === "error") {
+      console.warn(
+        `[hub-daemon] agentDir migration failed (${sanitizeDiagnosticSummary(migration.legacyDir ?? "")} -> ${sanitizeDiagnosticSummary(migration.targetDir ?? "")}): ${sanitizeDiagnosticSummary(migration.error ?? "unknown error")}`
+      );
+    }
     childEnv.PI_CODING_AGENT_DIR = resolveEquaxisAgentDir(undefined, childEnv);
   }
   if (executionEnv === "ssh" && startOpts.sshHost) {

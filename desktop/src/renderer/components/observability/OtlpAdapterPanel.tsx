@@ -61,7 +61,7 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
 
   const [scope, setScope] = useState<"global" | "project">("global");
   const [localContentLink, setLocalContentLink] = useState(true);
-  const [captureLocalLlmIo, setCaptureLocalLlmIo] = useState<LocalLlmIoMode>("redacted");
+  const [captureLocalLlmIo, setCaptureLocalLlmIo] = useState<LocalLlmIoMode>("off");
   const [persistMinLevel, setPersistMinLevel] = useState<ObservabilityPersistMinLevel>("info");
   const [capturePrompts, setCapturePrompts] = useState(false);
   const [captureResponses, setCaptureResponses] = useState(false);
@@ -111,7 +111,7 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
     setLoadedCwd("");
     setLoading(Boolean(cwd));
     setLocalContentLink(true);
-    setCaptureLocalLlmIo("redacted");
+    setCaptureLocalLlmIo("off");
     setPersistMinLevel("info");
     setCapturePrompts(false);
     setCaptureResponses(false);
@@ -141,7 +141,7 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
   const hydrateEditable = useCallback((snap: OtlpConfigSnapshot, targetScope: "global" | "project") => {
     const src = targetScope === "project" ? snap.projectEditable : snap.globalEditable;
     setLocalContentLink(src.localContentLink ?? true);
-    setCaptureLocalLlmIo(src.captureLocalLlmIo ?? "redacted");
+    setCaptureLocalLlmIo(src.captureLocalLlmIo ?? "off");
     setPersistMinLevel(src.persistMinLevel ?? "info");
     setCapturePrompts(Boolean(src.capturePrompts));
     setCaptureResponses(Boolean(src.captureResponses));
@@ -530,17 +530,17 @@ export const OtlpAdapterPanel: React.FC<OtlpAdapterPanelProps> = ({
                   {(
                     [
                       {
-                        value: "redacted" as const,
-                        title: ot("obs.privacy.llmIoRedactedTitle"),
-                        desc: ot("obs.privacy.llmIoRedactedDesc"),
-                        badge: ot("obs.privacy.llmIoRecommendedBadge"),
-                        tone: "ok" as const
-                      },
-                      {
                         value: "off" as const,
                         title: ot("obs.privacy.llmIoOffTitle"),
                         desc: ot("obs.privacy.llmIoOffDesc"),
                         badge: ot("obs.privacy.llmIoOffBadge"),
+                        tone: "ok" as const
+                      },
+                      {
+                        value: "redacted" as const,
+                        title: ot("obs.privacy.llmIoRedactedTitle"),
+                        desc: ot("obs.privacy.llmIoRedactedDesc"),
+                        badge: ot("obs.privacy.llmIoRecommendedBadge"),
                         tone: "muted" as const
                       },
                       {

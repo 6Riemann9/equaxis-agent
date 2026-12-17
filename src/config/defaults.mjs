@@ -269,7 +269,7 @@ export const DEFAULT_EQUAXIS_CONFIG = Object.freeze({
     persist: true,
     persistMinLevel: "info",
     localContentLink: true,
-    captureLocalLlmIo: "redacted",
+    captureLocalLlmIo: "off",
     maxPayloadDirBytes: 100 * 1024 * 1024,
     maxPayloadFiles: 200,
     redactionMode: "full",

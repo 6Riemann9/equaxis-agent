@@ -477,7 +477,7 @@ export function normalizePersistMinLevel(
 
 export function normalizeLocalLlmIoMode(
   raw: unknown,
-  fallback: LocalLlmIoMode = "redacted"
+  fallback: LocalLlmIoMode = "off"
 ): LocalLlmIoMode {
   if (typeof raw === "string") {
     const lower = raw.trim().toLowerCase() as LocalLlmIoMode;
@@ -595,7 +595,7 @@ export function extractEditableOtlp(
     ),
     captureLocalLlmIo: normalizeLocalLlmIoMode(
       obs.captureLocalLlmIo,
-      normalizeLocalLlmIoMode(defObs.captureLocalLlmIo, "redacted")
+      normalizeLocalLlmIoMode(defObs.captureLocalLlmIo, "off")
     ),
     capturePrompts: Boolean(otlp.capturePrompts ?? def.capturePrompts ?? false),
     captureResponses: Boolean(otlp.captureResponses ?? def.captureResponses ?? false),

@@ -371,7 +371,7 @@ Equaxis resolves unified configuration (`schemaVersion: 1`) from lowest to highe
 | `observability.otlp.maxContentBytes` | integer | `16384` | — |
 | `observability.persistMinLevel` | string | `"info"` | — |
 | `observability.localContentLink` | boolean | `true` | — |
-| `observability.captureLocalLlmIo` | string | `"redacted"` | — |
+| `observability.captureLocalLlmIo` | string | `"off"` | — |
 | `observability.maxPayloadDirBytes` | integer | `104857600` | — |
 | `observability.maxPayloadFiles` | integer | `200` | — |
 

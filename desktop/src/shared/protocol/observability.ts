@@ -256,7 +256,7 @@ export interface OtlpConfigSaveInput {
   localContentLink?: boolean;
   /** 本机遥测采集粒度（默认 "info"） */
   persistMinLevel?: ObservabilityPersistMinLevel;
-  /** 本机每轮模型完整输入输出采集模式（默认 "redacted"，仅写本机不外发） */
+  /** 本机每轮模型完整输入输出采集模式（默认 "off"，仅写本机不外发） */
   captureLocalLlmIo?: LocalLlmIoMode;
   /** OTLP 远端导出四维独立开关（默认全 false） */
   capturePrompts?: boolean;

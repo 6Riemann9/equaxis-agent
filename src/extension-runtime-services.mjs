@@ -123,7 +123,7 @@ function buildOptionsFingerprint(config, options = {}) {
       storage: obs.storage ?? "project-global",
       rootDir: obs.rootDir ?? "",
       redactionMode: obs.redactionMode ?? "full",
-      captureLocalLlmIo: obs.captureLocalLlmIo ?? "redacted",
+      captureLocalLlmIo: obs.captureLocalLlmIo ?? "off",
       maxPayloadDirBytes: obs.maxPayloadDirBytes ?? null,
       maxPayloadFiles: obs.maxPayloadFiles ?? null,
       maxBufferEvents: obs.maxBufferEvents ?? null,
@@ -267,7 +267,7 @@ function buildHubForWorkspace(cwd, config, options = {}) {
     options.captureLocalLlmIo ??
       env?.EQUAXIS_TELEMETRY_CAPTURE_LOCAL_LLM_IO ??
       obs.captureLocalLlmIo ??
-      "redacted"
+      "off"
   );
   const llmPayloadStore = createLlmPayloadStore({
     dir: telemetryDir,

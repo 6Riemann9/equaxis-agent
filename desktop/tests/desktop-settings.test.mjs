@@ -862,3 +862,40 @@ test("full 模式下开关扩展仅维护 disabled 列表，不污染 enabled �
   assert.deepEqual(persisted.extensions.disabled, []);
   assert.equal(persisted.extensions.enabled.includes("browser"), false);
 });
+
+test("readDesktopSettings 与 updateDesktopSettings 对损坏 desktop-settings.json 输出含路径脱敏警告并先备份原文件防覆盖丢失", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-corrupt-settings-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const settingsFile = path.join(tempDir, "desktop-settings.json");
+  const secretToken = "sk-proj-corrupt_settings_secret_55667788";
+  const corruptRaw = `{"appearance":{"theme":"light"},"leak":"${secretToken}"`;
+  fs.writeFileSync(settingsFile, corruptRaw, "utf8");
+
+  const warnings = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.map((a) => String(a)).join(" "));
+  try {
+    const fallback = readDesktopSettings(settingsFile);
+    assert.equal(fallback.appearance.theme, "dark");
+    assert.equal(fs.readFileSync(settingsFile, "utf8"), corruptRaw, "只读读取不得覆写原损坏文件");
+    assert.ok(
+      warnings.some((w) => w.includes(settingsFile)),
+      `expected read warning containing ${settingsFile}, got: ${JSON.stringify(warnings)}`
+    );
+    assert.equal(warnings.join("\n").includes(secretToken), false, "警告不得泄露任何密钥片段");
+
+    warnings.length = 0;
+    const updated = updateDesktopSettings({ appearance: { theme: "light" } }, settingsFile);
+    assert.equal(updated.appearance.theme, "light");
+    const backups = fs.readdirSync(tempDir).filter((name) => name.startsWith("desktop-settings.json.corrupt-"));
+    assert.equal(backups.length, 1, "updateDesktopSettings 写入前必须备份原损坏文件");
+    assert.equal(fs.readFileSync(path.join(tempDir, backups[0]), "utf8"), corruptRaw, "备份必须完整保留原损坏文件内容");
+    assert.ok(
+      warnings.some((w) => w.includes(settingsFile) && w.includes(backups[0])),
+      `expected backup warning with both paths, got: ${JSON.stringify(warnings)}`
+    );
+  } finally {
+    console.warn = origWarn;
+  }
+});

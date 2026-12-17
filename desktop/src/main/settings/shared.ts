@@ -1,34 +1,19 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { resolveExplicitAgentDir, resolveUserHomeDir } from "#protocol/equaxis-paths";
+import { redactSecretText } from "#protocol/secrets";
 import { isSameFsPath, normalizeFsPath } from "../../shared/path-utils.js";
 
 /**
- * 解析用户隔离主目录根路径（显式传入 > `EQUAXIS_HOME` > `EQUAXIS_E2E_HOME` > `os.homedir()`）。
+ * 解析用户隔离主目录根路径（显式传入 > `EQUAXIS_HOME` > `EQUAXIS_E2E_HOME` > `HOME` / `USERPROFILE` > `os.homedir()`）。
  * 若历史调用误传了 `<home>/.pi/agent` 或 `<home>/.equaxis/agent`，会自动归一化回 `<home>` 根避免双层嵌套。
  */
 export function resolveEquaxisUserHomeDir(
   homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
-  const raw = typeof homeDir === "string" ? homeDir.trim() : "";
-  if (raw) {
-    const resolved = path.resolve(raw);
-    const parentBase = path.basename(path.dirname(resolved)).toLowerCase();
-    if (
-      path.basename(resolved).toLowerCase() === "agent" &&
-      (parentBase === ".pi" || parentBase === ".equaxis")
-    ) {
-      return path.dirname(path.dirname(resolved));
-    }
-    return resolved;
-  }
-  const envHome =
-    (typeof env.EQUAXIS_HOME === "string" && env.EQUAXIS_HOME.trim()) ||
-    (typeof env.EQUAXIS_E2E_HOME === "string" && env.EQUAXIS_E2E_HOME.trim()) ||
-    "";
-  return envHome ? path.resolve(envHome) : os.homedir();
+  return resolveUserHomeDir(homeDir, env);
 }
 
 export function encodeSessionDirName(cwd: string): string {
@@ -37,7 +22,7 @@ export function encodeSessionDirName(cwd: string): string {
 }
 
 /**
- * 解析 Equaxis Agent 配置目录（`<home>/.equaxis/agent`；未显式传入 `homeDir` 时优先尊崇 `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR`）。
+ * 解析 Equaxis Agent 配置目录（`<home>/.equaxis/agent`；未显式传入 `homeDir` 时优先尊崇 `EQUAXIS_AGENT_DIR` > `PI_CODING_AGENT_DIR` 并展开前导 `~`）。
  */
 export function resolvePiAgentDir(
   homeDir?: string,
@@ -46,12 +31,9 @@ export function resolvePiAgentDir(
   if (typeof homeDir === "string" && homeDir.trim()) {
     return path.join(resolveEquaxisUserHomeDir(homeDir, env), ".equaxis", "agent");
   }
-  const customAgentDir =
-    (typeof env.EQUAXIS_AGENT_DIR === "string" && env.EQUAXIS_AGENT_DIR.trim()) ||
-    (typeof env.PI_CODING_AGENT_DIR === "string" && env.PI_CODING_AGENT_DIR.trim()) ||
-    "";
+  const customAgentDir = resolveExplicitAgentDir(env);
   if (customAgentDir) {
-    return path.resolve(customAgentDir);
+    return customAgentDir;
   }
   return path.join(resolveEquaxisUserHomeDir(undefined, env), ".equaxis", "agent");
 }
@@ -268,18 +250,77 @@ export function defaultBrowserProfileDir(): string {
   return path.join(defaultEquaxisHomeDir(), "browser-profile");
 }
 
-/** 安全读取 JSON 对象文件，缺失、损坏或非对象结构时返回 `null`。 */
-export function readJsonObjectSafe(filePath: string): Record<string, unknown> | null {
+export interface ReadJsonObjectStatus {
+  exists: boolean;
+  data: Record<string, unknown> | null;
+  error?: string;
+  backupPath?: string;
+}
+
+function tryBackupCorruptJsonFile(filePath: string, logPrefix: string): string | undefined {
+  if (!fs.lstatSync(filePath, { throwIfNoEntry: false })?.isFile()) return undefined;
+  const stamp = Date.now();
+  let candidate = `${filePath}.corrupt-${stamp}`;
+  if (fs.existsSync(candidate)) {
+    candidate = `${filePath}.corrupt-${stamp}-${crypto.randomUUID().slice(0, 6)}`;
+  }
   try {
-    const raw = fs.readFileSync(filePath, "utf8");
+    fs.copyFileSync(filePath, candidate, fs.constants.COPYFILE_EXCL);
+    return candidate;
+  } catch (backupErr) {
+    const backupMsg = redactSecretText(
+      backupErr instanceof Error ? backupErr.message : String(backupErr),
+      { mode: "full" }
+    );
+    console.warn(`${logPrefix} failed to backup corrupt file ${filePath}: ${backupMsg}`);
+    throw backupErr;
+  }
+}
+
+/** 读取并校验 JSON 对象文件，返回可检视的读取/损坏状态；存在且损坏时输出含文件路径的脱敏警告。 */
+export function readJsonObjectStatus(
+  filePath: string,
+  options: { backupCorrupt?: boolean; silent?: boolean; logPrefix?: string } = {}
+): ReadJsonObjectStatus {
+  const logPrefix = options.logPrefix ?? "[Equaxis Settings]";
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { exists: false, data: null };
+  }
+  try {
+    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+      return { exists: true, data: parsed as Record<string, unknown> };
     }
-    return null;
-  } catch {
-    return null;
+    const reason = `${path.basename(filePath)} must be a JSON object`;
+    const backupPath = options.backupCorrupt ? tryBackupCorruptJsonFile(filePath, logPrefix) : undefined;
+    if (!options.silent) {
+      console.warn(
+        `${logPrefix} invalid JSON object at ${filePath}: ${reason}${backupPath ? ` (backed up to ${backupPath})` : ""}`
+      );
+    }
+    return { exists: true, data: null, error: reason, ...(backupPath ? { backupPath } : {}) };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { exists: false, data: null };
+    }
+    const detail = redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" });
+    const backupPath = options.backupCorrupt ? tryBackupCorruptJsonFile(filePath, logPrefix) : undefined;
+    if (!options.silent) {
+      console.warn(
+        `${logPrefix} unreadable or corrupt JSON at ${filePath}: ${detail}${backupPath ? ` (backed up to ${backupPath})` : ""}`
+      );
+    }
+    return { exists: true, data: null, error: detail, ...(backupPath ? { backupPath } : {}) };
   }
+}
+
+/** 安全读取 JSON 对象文件，缺失、损坏或非对象结构时返回 `null`（损坏时自动记录含文件路径的脱敏告警）。 */
+export function readJsonObjectSafe(
+  filePath: string,
+  options?: { backupCorrupt?: boolean; silent?: boolean; logPrefix?: string }
+): Record<string, unknown> | null {
+  return readJsonObjectStatus(filePath, options).data;
 }
 
 /** 限制字符串最大长度，非字符串返回兜底值。 */
