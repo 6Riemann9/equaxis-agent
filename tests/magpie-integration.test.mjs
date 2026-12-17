@@ -43,7 +43,7 @@ test("equaxis Magpie plugin exports valid metadata and converts connect() models
   };
   const models = [
     {
-      id: "bulong/DeepSeek-V4.1-Flash",
+      id: "upstream-a/DeepSeek-V4.1-Flash",
       name: "DeepSeek V4.1 Flash",
       context: 1048576,
       output: 384000,
@@ -57,7 +57,7 @@ test("equaxis Magpie plugin exports valid metadata and converts connect() models
       }
     },
     {
-      id: "mizurisu/claude-opus-5-5",
+      id: "upstream-b/claude-opus-5-5",
       name: "Claude Opus 5.5",
       context: 200000,
       output: 64000,
@@ -84,7 +84,7 @@ test("equaxis Magpie plugin exports valid metadata and converts connect() models
   assert.equal(out.models.length, 3);
 
   const deepseek = out.models[0];
-  assert.equal(deepseek.id, "bulong/DeepSeek-V4.1-Flash");
+  assert.equal(deepseek.id, "upstream-a/DeepSeek-V4.1-Flash");
   assert.deepEqual(deepseek.input, ["text", "image"]);
   assert.equal(deepseek.reasoning, true);
   assert.equal(deepseek.contextWindow, 1048576);
@@ -149,26 +149,26 @@ test("Equaxis model resolution isolates ~/.equaxis/magpie.json, respects priorit
   });
   writeJson(path.join(home, ".equaxis", "magpie.json"), {
     defaultProvider: "magpie",
-    defaultModel: "bulong/DeepSeek-V4.1-Flash",
+    defaultModel: "upstream-a/DeepSeek-V4.1-Flash",
     baseUrl: "http://127.0.0.1:3425/v1",
     apiKey: "magpie-equaxis",
     api: "openai-completions",
     models: [
-      { id: "bulong/DeepSeek-V4.1-Flash", name: "DeepSeek V4.1 Flash", reasoning: true },
-      { id: "mizurisu/claude-opus-5-5", name: "Claude Opus 5.5", api: "anthropic-messages" }
+      { id: "upstream-a/DeepSeek-V4.1-Flash", name: "DeepSeek V4.1 Flash", reasoning: true },
+      { id: "upstream-b/claude-opus-5-5", name: "Claude Opus 5.5", api: "anthropic-messages" }
     ]
   });
 
   // 1. 激活态下优先采用 ~/.equaxis/magpie.json（高于 ~/.pi/agent/settings.json），并覆盖同 provider 目录
   const resolvedMagpie = resolveDefaultMainModel({ cwd: project, homeDir: home, env: {} });
   assert.equal(resolvedMagpie?.provider, "magpie");
-  assert.equal(resolvedMagpie?.model, "bulong/DeepSeek-V4.1-Flash");
+  assert.equal(resolvedMagpie?.model, "upstream-a/DeepSeek-V4.1-Flash");
   assert.equal(resolvedMagpie?.scope, "magpie");
 
   const catalog = loadUserCatalog(home, {});
   assert.deepEqual([...catalog.get("magpie").keys()], [
-    "bulong/DeepSeek-V4.1-Flash",
-    "mizurisu/claude-opus-5-5"
+    "upstream-a/DeepSeek-V4.1-Flash",
+    "upstream-b/claude-opus-5-5"
   ]);
   assert.deepEqual(hasCredentials("magpie", home, {}), {
     ok: true,

@@ -632,7 +632,7 @@ test("extractTraceTranscriptFromEntries 精确提取对应轮次的用户输入�
       timestamp: "2026-12-14T06:44:42.000Z",
       message: {
         role: "assistant",
-        provider: "deepworks",
+        provider: "upstream-a",
         model: "DeepSeek-V4",
         content: [
           { type: "thinking", thinking: "先联网搜索 NVDA 股价" },
@@ -659,7 +659,7 @@ test("extractTraceTranscriptFromEntries 精确提取对应轮次的用户输入�
       timestamp: "2026-12-14T06:44:50.000Z",
       message: {
         role: "assistant",
-        provider: "deepworks",
+        provider: "upstream-a",
         model: "DeepSeek-V4",
         content: [{ type: "text", text: "英伟达当前报价 127.53 美元。" }]
       }

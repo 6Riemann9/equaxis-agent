@@ -649,7 +649,7 @@ test("readUserDefinedModels 从 models.json 正确解析 thinkingLevelMap 与 ap
               }
             },
             {
-              id: "mizurisu/claude-opus-5",
+              id: "upstream-b/claude-opus-5",
               name: "Claude Opus 5",
               api: "anthropic-messages",
               reasoning: true,
@@ -664,7 +664,7 @@ test("readUserDefinedModels 从 models.json 正确解析 thinkingLevelMap 与 ap
               }
             },
             {
-              id: "tokenhub-deepexios/Auto",
+              id: "upstream-a/Auto",
               name: "Auto",
               reasoning: false
             }
@@ -677,8 +677,8 @@ test("readUserDefinedModels 从 models.json 正确解析 thinkingLevelMap 与 ap
 
   const models = readUserDefinedModels(homeDir);
   const glm = models.find((m) => m.id === "auto/glm-5.3");
-  const claude = models.find((m) => m.id === "mizurisu/claude-opus-5");
-  const auto = models.find((m) => m.id === "tokenhub-deepexios/Auto");
+  const claude = models.find((m) => m.id === "upstream-b/claude-opus-5");
+  const auto = models.find((m) => m.id === "upstream-a/Auto");
 
   assert.deepEqual(glm?.thinkingLevels, ["low", "high", "max"]);
   assert.equal(glm?.api, "openai-completions");

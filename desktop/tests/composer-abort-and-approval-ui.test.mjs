@@ -862,7 +862,7 @@ test("AssistantTurnWorkFold：多步过程出答案后自动融合折叠为「�
       }
     ],
     timestamp: 10_000,
-    modelLabel: "deepworks/DeepSeek-V4.1-Flash"
+    modelLabel: "upstream-a/DeepSeek-V4.1-Flash"
   };
   const a2 = {
     id: "a-step-2",

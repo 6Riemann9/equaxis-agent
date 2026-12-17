@@ -46,7 +46,7 @@ function fixtureHome() {
         magpie: {
           api: "openai-completions",
           baseUrl: "http://127.0.0.1:3425/v1",
-          models: [{ id: "deepworks/DeepSeek-V4-Flash" }, { id: "deepworks/Kimi-K3" }]
+          models: [{ id: "upstream-a/DeepSeek-V4-Flash" }, { id: "upstream-a/Kimi-K3" }]
         }
       }
     }, null, 2),
@@ -78,9 +78,9 @@ function fixtureProject(dream = { provider: "deepseek", model: "deepseek-flash" 
 test("user catalog: merges models.json (providers wrapper) and models-store.json (direct)", () => {
   const catalog = loadUserCatalog(fixtureHome());
   assert.equal(catalog.size, 2);
-  assert.deepEqual([...catalog.get("magpie").keys()], ["deepworks/DeepSeek-V4-Flash", "deepworks/Kimi-K3"]);
+  assert.deepEqual([...catalog.get("magpie").keys()], ["upstream-a/DeepSeek-V4-Flash", "upstream-a/Kimi-K3"]);
   assert.deepEqual([...catalog.get("opencode-go").keys()], ["beam-free"]);
-  assert.equal(catalog.get("magpie").get("deepworks/Kimi-K3").name, null);
+  assert.equal(catalog.get("magpie").get("upstream-a/Kimi-K3").name, null);
 });
 
 test("user catalog: missing files yield an empty catalog, never a throw", () => {
@@ -110,7 +110,7 @@ test("full catalog: user providers overlay the bundled ones", () => {
 
 test("validateModelRef: known pair ok; wrong model under known provider rejected with the list", () => {
   const catalog = loadModelCatalog(fixtureHome());
-  assert.deepEqual(validateModelRef(catalog, "magpie", "deepworks/DeepSeek-V4-Flash"), { ok: true, known: true });
+  assert.deepEqual(validateModelRef(catalog, "magpie", "upstream-a/DeepSeek-V4-Flash"), { ok: true, known: true });
 
   const wrong = validateModelRef(catalog, "magpie", "deepseek-v4-flash");
   assert.equal(wrong.ok, false);
@@ -188,11 +188,11 @@ test("applyModelSlot: set + unset round-trip writes the project layer and valida
 
   // Setting the correct pair replaces the previous one.
   const projectConfigPath = path.join(root, ".equaxis", "equaxis.json");
-  const set = applyModelSlot({ slotId: "dream", provider: "magpie", model: "deepworks/DeepSeek-V4-Flash", cwd: root, layers, homeDir: home });
+  const set = applyModelSlot({ slotId: "dream", provider: "magpie", model: "upstream-a/DeepSeek-V4-Flash", cwd: root, layers, homeDir: home });
   assert.equal(path.resolve(set.file), projectConfigPath);
   const after = JSON.parse(fs.readFileSync(projectConfigPath, "utf8"));
   assert.equal(after.memory.dream.provider, "magpie");
-  assert.equal(after.memory.dream.model, "deepworks/DeepSeek-V4-Flash");
+  assert.equal(after.memory.dream.model, "upstream-a/DeepSeek-V4-Flash");
 
   // A typo'd model under a known provider is rejected before any write.
   assert.throws(
@@ -200,7 +200,7 @@ test("applyModelSlot: set + unset round-trip writes the project layer and valida
     /no model "nope"/
   );
   const unchanged = JSON.parse(fs.readFileSync(projectConfigPath, "utf8"));
-  assert.equal(unchanged.memory.dream.model, "deepworks/DeepSeek-V4-Flash");
+  assert.equal(unchanged.memory.dream.model, "upstream-a/DeepSeek-V4-Flash");
 
   // Unset clears both keys (falls back to the session model at use time).
   applyModelSlot({ slotId: "dream", clear: true, cwd: root, layers, homeDir: home });
@@ -217,20 +217,20 @@ test("applyModelSlot: set + unset round-trip writes the project layer and valida
     applyModelSlot({
       slotId,
       provider: "magpie",
-      model: "deepworks/Kimi-K3",
+      model: "upstream-a/Kimi-K3",
       cwd: root,
       layers: freshLayers,
       homeDir: home
     });
     const saved = JSON.parse(fs.readFileSync(projectConfigPath, "utf8"));
     assert.equal(saved[section][sub].provider, "magpie");
-    assert.equal(saved[section][sub].model, "deepworks/Kimi-K3");
+    assert.equal(saved[section][sub].model, "upstream-a/Kimi-K3");
 
     const loaded = loadEquaxisConfigLayers(root);
     const slotRow = listModelSlots({ effective: loaded.effective, piSettings: {}, catalog: loadModelCatalog(home) })
       .find((s) => s.slot === slotId);
     assert.equal(slotRow?.configured, true);
-    assert.equal(slotRow?.resolved, "magpie/deepworks/Kimi-K3");
+    assert.equal(slotRow?.resolved, "magpie/upstream-a/Kimi-K3");
 
     applyModelSlot({ slotId, clear: true, cwd: root, layers: loaded, homeDir: home });
     const afterClear = JSON.parse(fs.readFileSync(projectConfigPath, "utf8"));
@@ -256,7 +256,7 @@ test("applyModelSlot: main 默认写入用户级 settings.json（不污染项目
   const userRes = applyModelSlot({
     slotId: "main",
     provider: "magpie",
-    model: "deepworks/Kimi-K3",
+    model: "upstream-a/Kimi-K3",
     cwd: root,
     layers,
     homeDir: home,
@@ -267,7 +267,7 @@ test("applyModelSlot: main 默认写入用户级 settings.json（不污染项目
   assert.equal(path.resolve(userRes.file), path.resolve(userSettingsPath));
   const userSettings = JSON.parse(fs.readFileSync(userSettingsPath, "utf8"));
   assert.equal(userSettings.defaultProvider, "magpie");
-  assert.equal(userSettings.defaultModel, "deepworks/Kimi-K3");
+  assert.equal(userSettings.defaultModel, "upstream-a/Kimi-K3");
 
   // 项目 .pi/settings.json 必须保持原样干净
   const untouchedProject = JSON.parse(fs.readFileSync(projectSettingsPath, "utf8"));
@@ -293,7 +293,7 @@ test("applyModelSlot: main 默认写入用户级 settings.json（不污染项目
   const projRes = applyModelSlot({
     slotId: "main",
     provider: "magpie",
-    model: "deepworks/Kimi-K3",
+    model: "upstream-a/Kimi-K3",
     cwd: root,
     layers,
     homeDir: home,
@@ -304,12 +304,12 @@ test("applyModelSlot: main 默认写入用户级 settings.json（不污染项目
   assert.equal(path.resolve(projRes.file), path.resolve(projectSettingsPath));
   const projSettings = JSON.parse(fs.readFileSync(projectSettingsPath, "utf8"));
   assert.equal(projSettings.defaultProvider, "magpie");
-  assert.equal(projSettings.defaultModel, "deepworks/Kimi-K3");
+  assert.equal(projSettings.defaultModel, "upstream-a/Kimi-K3");
   assert.equal(projSettings.defaultThinkingLevel, "off");
 
   // scope: "project" 缺少 cwd 时抛错
   assert.throws(
-    () => applyModelSlot({ slotId: "main", provider: "magpie", model: "deepworks/Kimi-K3", homeDir: home, env: {}, scope: "project" }),
+    () => applyModelSlot({ slotId: "main", provider: "magpie", model: "upstream-a/Kimi-K3", homeDir: home, env: {}, scope: "project" }),
     /cwd is required/i
   );
 
@@ -362,23 +362,23 @@ test("resolveUserPiSettingsPath 与 resolveDefaultMainModel 按项目→用户�
   const legacyUserSettingsPath = path.join(home, ".pi", "agent", "settings.json");
   fs.writeFileSync(
     legacyUserSettingsPath,
-    JSON.stringify({ defaultProvider: "magpie", defaultModel: "deepworks/Kimi-K3", defaultThinkingLevel: "low" }),
+    JSON.stringify({ defaultProvider: "magpie", defaultModel: "upstream-a/Kimi-K3", defaultThinkingLevel: "low" }),
     "utf8"
   );
-  assert.equal(resolveDefaultMainModel({ cwd: root, homeDir: home, env: {} })?.model, "deepworks/Kimi-K3");
+  assert.equal(resolveDefaultMainModel({ cwd: root, homeDir: home, env: {} })?.model, "upstream-a/Kimi-K3");
 
   // 3. 用户级 ~/.equaxis/agent/settings.json 优先于遗留 ~/.pi/agent/settings.json
   const userSettingsPath = path.join(home, ".equaxis", "agent", "settings.json");
   fs.mkdirSync(path.dirname(userSettingsPath), { recursive: true });
   fs.writeFileSync(
     userSettingsPath,
-    JSON.stringify({ defaultProvider: "magpie", defaultModel: "deepworks/DeepSeek-V4-Flash", defaultThinkingLevel: "medium" }),
+    JSON.stringify({ defaultProvider: "magpie", defaultModel: "upstream-a/DeepSeek-V4-Flash", defaultThinkingLevel: "medium" }),
     "utf8"
   );
   const userResolved = resolveDefaultMainModel({ cwd: root, homeDir: home, env: {} });
   assert.deepEqual(userResolved, {
     provider: "magpie",
-    model: "deepworks/DeepSeek-V4-Flash",
+    model: "upstream-a/DeepSeek-V4-Flash",
     thinkingLevel: "medium",
     scope: "user",
     file: path.resolve(userSettingsPath)
@@ -394,7 +394,7 @@ test("resolveUserPiSettingsPath 与 resolveDefaultMainModel 按项目→用户�
     env: {},
     catalog: loadModelCatalog(home)
   });
-  assert.equal(mergedSlots.find((s) => s.slot === "main")?.resolved, "magpie/deepworks/DeepSeek-V4-Flash");
+  assert.equal(mergedSlots.find((s) => s.slot === "main")?.resolved, "magpie/upstream-a/DeepSeek-V4-Flash");
 
   // 5. 项目显式覆盖时命中 project 作用域并高于用户级
   fs.writeFileSync(
@@ -415,7 +415,7 @@ test("resolveUserPiSettingsPath 与 resolveDefaultMainModel 按项目→用户�
   fs.mkdirSync(customAgentDir, { recursive: true });
   fs.writeFileSync(
     path.join(customAgentDir, "settings.json"),
-    JSON.stringify({ defaultProvider: "magpie", defaultModel: "deepworks/Kimi-K3" }),
+    JSON.stringify({ defaultProvider: "magpie", defaultModel: "upstream-a/Kimi-K3" }),
     "utf8"
   );
   const freshProject = tmpDir();
@@ -426,7 +426,7 @@ test("resolveUserPiSettingsPath 与 resolveDefaultMainModel 按项目→用户�
     env: { PI_CODING_AGENT_DIR: customAgentDir }
   });
   assert.equal(envResolved?.scope, "user");
-  assert.equal(envResolved?.model, "deepworks/Kimi-K3");
+  assert.equal(envResolved?.model, "upstream-a/Kimi-K3");
   assert.equal(path.resolve(envResolved?.file ?? ""), path.resolve(path.join(customAgentDir, "settings.json")));
 });
 
@@ -465,7 +465,7 @@ test("describeProviderModels: rows sorted by id with names; unknown provider is 
   const catalog = loadUserCatalog(fixtureHome());
   const rows = describeProviderModels(catalog, "magpie");
   assert.equal(rows.length, 2);
-  assert.deepEqual(rows.map((r) => r.id), ["deepworks/DeepSeek-V4-Flash", "deepworks/Kimi-K3"]);
+  assert.deepEqual(rows.map((r) => r.id), ["upstream-a/DeepSeek-V4-Flash", "upstream-a/Kimi-K3"]);
   assert.ok(rows.every((r) => r.name === null));
   assert.equal(describeProviderModels(catalog, "nope"), null);
 
@@ -499,7 +499,7 @@ test("scripts/equaxis.mjs CLI model 命令默认写用户级 settings.json 且�
         magpie: {
           api: "openai-completions",
           baseUrl: "http://127.0.0.1:3425/v1",
-          models: [{ id: "deepworks/Kimi-K3" }]
+          models: [{ id: "upstream-a/Kimi-K3" }]
         }
       }
     }),
@@ -517,7 +517,7 @@ test("scripts/equaxis.mjs CLI model 命令默认写用户级 settings.json 且�
 
   const setStdout = execFileSync(
     process.execPath,
-    [cliPath, "model", "main", "magpie", "deepworks/Kimi-K3", "--json"],
+    [cliPath, "model", "main", "magpie", "upstream-a/Kimi-K3", "--json"],
     { cwd: workspace, env, encoding: "utf8", windowsHide: true }
   );
   const setResult = JSON.parse(setStdout);
@@ -533,5 +533,5 @@ test("scripts/equaxis.mjs CLI model 命令默认写用户级 settings.json 且�
   const slots = JSON.parse(listStdout);
   const mainSlot = slots.find((s) => s.slot === "main");
   assert.equal(mainSlot?.configured, true);
-  assert.equal(mainSlot?.resolved, "magpie/deepworks/Kimi-K3");
+  assert.equal(mainSlot?.resolved, "magpie/upstream-a/Kimi-K3");
 });

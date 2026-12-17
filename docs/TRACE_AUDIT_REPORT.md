@@ -89,7 +89,7 @@
 | 主力模型分布 Top 5 (按消息/切换计数) | `openai-inprior/gpt-5.5` (1,530) · `deepseek/deepseek-v4-flash` (1,069) · `magpie/deepseek/deepseek-flash` (444) · `magpie/auto/deepseek-v4.1-flash` (218) · `openai-inprior/gpt-5.6-sol` (200) | — |
 
 **Assistant 侧异常 Top 分布（共 107 次非正常结束，已脱敏）**：
-1. **API Key 鉴权脚本解析失败**：17 次（`xindu` 14 次、`openai-inprior` 3 次，外部脚本返回错误导致鉴权失败）
+1. **API Key 鉴权脚本解析失败**：17 次（自定义上游 A 14 次、`openai-inprior` 3 次，外部脚本返回错误导致鉴权失败）
 2. **本地端口连接被拒**：12 次（`Connection error.: connect ECONNREFUSED 127.0.0.1:3425`）
 3. **上游网关 502/503 错误**：26 次（含 `Upstream access forbidden` 10 次、`Upstream request failed` 8 次、OpenResty 502 HTML 3 次、503 `upstream failed` 3 次、502 `upstream failed` 2 次）
 4. **用户/框架中断与超时**：18 次（`Operation aborted` 12 次、`Aborted after 1 retry attempt` 2 次、`This operation was aborted` 2 次、`stream_timeout` 2 次）+ `Request timed out` 3 次 + `terminated` 2 次

@@ -152,8 +152,8 @@ test("m11 cancel: cancelling a pending task finalizes immediately", () => {
 
 const STREAM = [
   { type: "session", id: "s1" },
-  { type: "turn_end", message: { role: "assistant", provider: "magpie", model: "deepworks/DeepSeek-V4-Flash", usage: { input: 1000, output: 100, cacheRead: 10, cacheWrite: 0, totalTokens: 1110, cost: { total: 0.001 } } } },
-  { type: "turn_end", message: { role: "assistant", provider: "magpie", model: "deepworks/DeepSeek-V4-Flash", usage: { input: 2000, output: 200, cacheRead: 0, cacheWrite: 5, totalTokens: 2205, cost: { total: 0.002 } } } },
+  { type: "turn_end", message: { role: "assistant", provider: "magpie", model: "upstream-a/DeepSeek-V4-Flash", usage: { input: 1000, output: 100, cacheRead: 10, cacheWrite: 0, totalTokens: 1110, cost: { total: 0.001 } } } },
+  { type: "turn_end", message: { role: "assistant", provider: "magpie", model: "upstream-a/DeepSeek-V4-Flash", usage: { input: 2000, output: 200, cacheRead: 0, cacheWrite: 5, totalTokens: 2205, cost: { total: 0.002 } } } },
   { type: "agent_end", messages: [] }
 ].map((event) => JSON.stringify(event)).join("\n");
 
@@ -167,7 +167,7 @@ test("m11 usage: parsePiUsage sums provider-reported tokens and cost across turn
   assert.equal(usage.totalTokens, 3315);
   assert.equal(usage.costUsd, 0.003);
   assert.equal(usage.provider, "magpie");
-  assert.equal(usage.model, "deepworks/DeepSeek-V4-Flash");
+  assert.equal(usage.model, "upstream-a/DeepSeek-V4-Flash");
 });
 
 test("m11 usage: a stream without usage events reports null, not zero", () => {

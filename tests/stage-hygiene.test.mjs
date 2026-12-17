@@ -73,7 +73,7 @@ test("assertCleanBundledPiSettings 拦截包含 defaultProvider 或 defaultModel
 
   const withModel = createTempRepo(t, {
     ...CLEAN_SETTINGS,
-    defaultModel: "deepworks/Kimi-K3"
+    defaultModel: "upstream-a/Kimi-K3"
   });
   assert.throws(
     () => assertCleanBundledPiSettings(withModel),
