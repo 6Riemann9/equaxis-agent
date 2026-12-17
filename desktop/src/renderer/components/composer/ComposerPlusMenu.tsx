@@ -213,7 +213,7 @@ export const ComposerPlusMenu: React.FC<ComposerPlusMenuProps> = ({
         return;
       }
     } catch {
-      // 忽略选择器错误并回退为内联路径输入
+      // catch-ok: 忽略目录选择器取消或异常，回退为内联路径输入
     }
     const currentSessionId =
       sessionIdRef.current !== undefined

@@ -1,8 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { resolveProtocolCommand } from "./protocol-transport.mjs";
 import { toolDescriptor, wrapToolExecution } from "./tool-contract.mjs";
 
 function asArray(value) {
@@ -21,27 +21,19 @@ function detectLsp(adapter = {}, options = {}) {
     return { kind: "lsp", available: false, status: "skipped", reason: `entry not found: ${args[0]}`, command: commandLabel(command, args) };
   }
   const spawnSyncImpl = options.spawnSyncImpl ?? spawnSync;
-  let executable = command;
-  let probeArgs = command === "node" && args[0] ? [args[0], "--version"] : ["--version"];
-  // Resolve the installed server independently of Windows .cmd shims. A health
-  // check must not start an interactive --stdio session or load workspace code.
-  if (command === "typescript-language-server" && spawnSyncImpl === spawnSync) {
-    try {
-      const pkg = createRequire(import.meta.url).resolve("typescript-language-server/package.json");
-      const cli = path.join(path.dirname(pkg), "lib", "cli.mjs");
-      if (fs.existsSync(cli)) {
-        executable = process.execPath;
-        probeArgs = [cli, "--version"];
-      }
-    } catch {
-      // catch-ok: a global installation may still be on PATH
-    }
-  }
-  const probe = spawnSyncImpl(executable, probeArgs, {
+  const probeArgs = command === "node" && args[0] ? [args[0], "--version"] : ["--version"];
+  const baseEnv = options.env ?? process.env;
+  // 统一委托 resolveProtocolCommand 解析本地 ts-lsp 入口与 Windows .cmd/.bat shim
+  const invocation =
+    spawnSyncImpl === spawnSync
+      ? resolveProtocolCommand(command, probeArgs, { env: baseEnv })
+      : { command, args: probeArgs, envPatch: {}, windowsVerbatimArguments: false };
+  const probe = spawnSyncImpl(invocation.command, invocation.args, {
     cwd: options.cwd,
-    env: executable === process.execPath ? { ...(options.env ?? process.env), ELECTRON_RUN_AS_NODE: "1" } : options.env ?? process.env,
+    env: { ...baseEnv, ...invocation.envPatch },
     encoding: "utf8",
     windowsHide: true,
+    ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     timeout: 10_000
   });
   const output = String(probe.stdout ?? probe.stderr ?? probe.error?.message ?? "").trim();

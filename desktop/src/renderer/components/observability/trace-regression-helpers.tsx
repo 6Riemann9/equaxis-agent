@@ -634,3 +634,140 @@ export function resolveSavedCaseReplayTarget(
 
 export type ExchangeByStepMap = Map<string, { exchange: TraceLlmExchange; callIndex: number }>;
 export type TurnOutputByStepMap = Map<string, TraceTranscriptTurnOutput>;
+
+/** 从转录 turnOutputs 构建按步骤 ID 索引的助手轮次输出映射 */
+export function buildTurnOutputByStepId(
+  activeTrace: TraceRunSummary | null,
+  transcript: { found?: boolean; turnOutputs?: TraceTranscriptTurnOutput[] } | null
+): TurnOutputByStepMap {
+  const map: TurnOutputByStepMap = new Map();
+  if (!activeTrace || !transcript?.found || !transcript.turnOutputs?.length) {
+    return map;
+  }
+  const turnOutputs = transcript.turnOutputs;
+  const byEntryId = new Map<string, TraceTranscriptTurnOutput>();
+  const byIndex = new Map<number, TraceTranscriptTurnOutput>();
+  for (const item of turnOutputs) {
+    if (item.entryId) byEntryId.set(item.entryId, item);
+    byIndex.set(item.turnIndex, item);
+  }
+
+  let turnEndSeq = 0;
+  let providerRespSeq = 0;
+  for (const step of activeTrace.steps) {
+    if (step.event === "turn_end") {
+      const matched =
+        (step.messageEntryId ? byEntryId.get(step.messageEntryId) : undefined) ??
+        (typeof step.turnIndex === "number" ? byIndex.get(step.turnIndex) : undefined) ??
+        turnOutputs[turnEndSeq];
+      if (matched) map.set(step.id, matched);
+      turnEndSeq += 1;
+    } else if (
+      step.event === "provider_response" ||
+      step.event === "after_provider_response" ||
+      step.event === "llm_response"
+    ) {
+      const matched =
+        (step.messageEntryId ? byEntryId.get(step.messageEntryId) : undefined) ??
+        (typeof step.turnIndex === "number" ? byIndex.get(step.turnIndex) : undefined) ??
+        turnOutputs[providerRespSeq];
+      if (matched) map.set(step.id, matched);
+      providerRespSeq += 1;
+    }
+  }
+  return map;
+}
+
+/** 汇总当前轨迹的模型请求/系统提示/脱敏计数快照 */
+export function buildPayloadSummary(payloads: {
+  found?: boolean;
+  mode?: string;
+  exchanges?: TraceLlmExchange[];
+  systemPrompts?: Record<string, TraceLlmSystemPromptRef>;
+} | null): PayloadSummaryData {
+  const exchanges = payloads?.found ? payloads.exchanges ?? [] : [];
+  const effectiveMode: "raw" | "redacted" =
+    payloads?.mode === "raw" || exchanges.some((ex) => ex.mode === "raw") ? "raw" : "redacted";
+  let totalRedacted = 0;
+  const usageCountBySha = new Map<string, number>();
+  const orderedShas: string[] = [];
+  for (const ex of exchanges) {
+    if (typeof ex.redactedCount === "number" && ex.redactedCount > 0) {
+      totalRedacted += ex.redactedCount;
+    }
+    if (ex.systemPromptSha) {
+      if (!usageCountBySha.has(ex.systemPromptSha)) {
+        orderedShas.push(ex.systemPromptSha);
+      }
+      usageCountBySha.set(ex.systemPromptSha, (usageCountBySha.get(ex.systemPromptSha) ?? 0) + 1);
+    }
+  }
+  const sysMap = payloads?.systemPrompts ?? {};
+  for (const key of Object.keys(sysMap)) {
+    const ref = sysMap[key];
+    if (ref && typeof ref.redactedCount === "number" && ref.redactedCount > 0) {
+      totalRedacted += ref.redactedCount;
+    }
+    if (!usageCountBySha.has(key)) orderedShas.push(key);
+  }
+  const systemPromptEntries: Array<{ ref: TraceLlmSystemPromptRef; usageCount: number }> = [];
+  for (const sha of orderedShas) {
+    const ref = sysMap[sha];
+    if (!ref) continue;
+    systemPromptEntries.push({ ref, usageCount: usageCountBySha.get(sha) ?? 0 });
+  }
+  return { exchanges, effectiveMode, totalRedacted, systemPromptEntries };
+}
+
+/** 从 LLM 交互载荷列表构建按步骤 ID 索引的交互详情映射 */
+export function buildExchangeByStepId(
+  activeTrace: TraceRunSummary | null,
+  payloads: { found?: boolean; exchanges?: TraceLlmExchange[] } | null
+): ExchangeByStepMap {
+  const map: ExchangeByStepMap = new Map();
+  if (!activeTrace || !payloads?.found || !payloads.exchanges || payloads.exchanges.length === 0) {
+    return map;
+  }
+  const byRecordId = new Map<string, { exchange: TraceLlmExchange; callIndex: number }>();
+  const bySpanId = new Map<string, { exchange: TraceLlmExchange; callIndex: number }>();
+  const byTurnIndex = new Map<number, { exchange: TraceLlmExchange; callIndex: number }>();
+  payloads.exchanges.forEach((exchange, callIndex) => {
+    const entry = { exchange, callIndex };
+    if (exchange.recordId) byRecordId.set(exchange.recordId, entry);
+    if (exchange.spanId && !bySpanId.has(exchange.spanId)) bySpanId.set(exchange.spanId, entry);
+    if (typeof exchange.turnIndex === "number" && !byTurnIndex.has(exchange.turnIndex)) {
+      byTurnIndex.set(exchange.turnIndex, entry);
+    }
+  });
+
+  let turnEndSeq = 0;
+  let providerRespSeq = 0;
+  for (const step of activeTrace.steps) {
+    if (step.event === "turn_end") {
+      const matched =
+        (step.llmPayloadRecordId ? byRecordId.get(step.llmPayloadRecordId) : undefined) ??
+        (step.spanId ? bySpanId.get(step.spanId) : undefined) ??
+        (typeof step.turnIndex === "number" ? byTurnIndex.get(step.turnIndex) : undefined) ??
+        (payloads.exchanges[turnEndSeq]
+          ? { exchange: payloads.exchanges[turnEndSeq], callIndex: turnEndSeq }
+          : undefined);
+      if (matched) map.set(step.id, matched);
+      turnEndSeq += 1;
+    } else if (
+      step.event === "provider_response" ||
+      step.event === "after_provider_response" ||
+      step.event === "llm_response"
+    ) {
+      const matched =
+        (step.llmPayloadRecordId ? byRecordId.get(step.llmPayloadRecordId) : undefined) ??
+        (step.spanId ? bySpanId.get(step.spanId) : undefined) ??
+        (typeof step.turnIndex === "number" ? byTurnIndex.get(step.turnIndex) : undefined) ??
+        (payloads.exchanges[providerRespSeq]
+          ? { exchange: payloads.exchanges[providerRespSeq], callIndex: providerRespSeq }
+          : undefined);
+      if (matched) map.set(step.id, matched);
+      providerRespSeq += 1;
+    }
+  }
+  return map;
+}

@@ -715,7 +715,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
         return true;
       }
     } catch {
-      // 剪贴板权限受限时静默降级为展示命令文本供手动复制
+      // catch-ok: 剪贴板权限受限时静默降级为展示命令文本供手动复制
     }
     return false;
   }, []);

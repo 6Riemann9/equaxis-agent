@@ -288,7 +288,7 @@ function resolveDeterministicTimestamp(repoRoot, explicitTimestamp) {
       const ms = Date.parse(iso);
       if (Number.isFinite(ms)) return new Date(ms).toISOString();
     } catch {
-      // 无可用 git 历史时回退固定 UTC 纪元时间
+      // catch-ok: 无可用 git 历史时回退固定 UTC 纪元时间
     }
   }
   return "1970-01-01T00:00:00.000Z";

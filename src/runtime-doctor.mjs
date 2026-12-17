@@ -15,6 +15,7 @@ import { resolveNativeAccelerator } from "#sandbox/native-accelerator";
 import { resolveDefaultPowerShell } from "#sandbox/windows-shell-hints";
 import { resolveExplicitAgentDir } from "#protocol/equaxis-paths";
 import { redactSecretText } from "#protocol/secrets";
+import { inspectAuthEntry } from "#protocol/auth-entry";
 import { checkExtensionContracts } from "./extension-compat.mjs";
 import { hasCredentials } from "./model-slots.mjs";
 import { resolveCliHomeDir } from "./cli-subcommands.mjs";
@@ -57,27 +58,35 @@ function piAuthRoots(env = process.env) {
 
 function detectLocalCredentialSource(projectRoot, cwd, env = process.env, unifiedConfig = null) {
   const warnings = [];
+  const lockedProviders = [];
   for (const keyName of ENV_PROVIDER_KEYS) {
     if (String(env[keyName] ?? "").trim()) {
-      return { source: keyName, warnings };
+      return { source: keyName, warnings, lockedProviders };
     }
   }
 
+  const addLocked = (provider) => {
+    if (provider && !lockedProviders.includes(provider)) {
+      lockedProviders.push(provider);
+    }
+  };
+
   const defaultProvider = unifiedConfig?.providers?.default;
   if (defaultProvider && String(unifiedConfig?.providers?.[defaultProvider]?.apiKey ?? "").trim()) {
-    return { source: `equaxis.json (providers.${defaultProvider}.apiKey)`, warnings };
+    return { source: `equaxis.json (providers.${defaultProvider}.apiKey)`, warnings, lockedProviders };
   }
 
   const keyFile = [cwd, projectRoot]
     .map((root) => path.join(root, ".equaxis", "credentials", "openai.key"))
     .find((candidate) => fs.existsSync(candidate) && fs.statSync(candidate).size > 0);
-  if (keyFile) return { source: path.basename(keyFile), warnings };
+  if (keyFile) return { source: path.basename(keyFile), warnings, lockedProviders };
 
   const homeDir = resolveCliHomeDir(env);
   const explicitAgentDir = resolveExplicitAgentDir(env);
   if (defaultProvider) {
     const slotCred = hasCredentials(defaultProvider, explicitAgentDir ? undefined : homeDir, env);
-    if (slotCred.ok) return { source: `${defaultProvider} (${slotCred.source})`, warnings };
+    if (slotCred.ok) return { source: `${defaultProvider} (${slotCred.source})`, warnings, lockedProviders };
+    if (slotCred.locked) addLocked(defaultProvider);
   }
 
   for (const root of piAuthRoots(env)) {
@@ -85,9 +94,11 @@ function detectLocalCredentialSource(projectRoot, cwd, env = process.env, unifie
     try {
       const auth = JSON.parse(fs.readFileSync(authFile, "utf8").replace(/^\uFEFF/, ""));
       for (const [provider, entry] of Object.entries(auth ?? {})) {
-        if (entry && typeof entry === "object" && String(entry.key ?? entry.token ?? "").trim()) {
-          return { source: `${provider} (auth.json)`, warnings };
+        const inspected = inspectAuthEntry(entry, env);
+        if (inspected.usable) {
+          return { source: `${provider} (auth.json)`, warnings, lockedProviders };
         }
+        if (inspected.locked) addLocked(provider);
       }
     } catch (err) {
       if (err?.code !== "ENOENT") {
@@ -103,7 +114,7 @@ function detectLocalCredentialSource(projectRoot, cwd, env = process.env, unifie
         const loopback = /^https?:\/\/(?:127\.\d+\.\d+\.\d+|localhost|\[?::1\]?)(?::\d+)?\b/i.test(
           String(def?.baseUrl ?? "")
         );
-        if (key || loopback) return { source: `${provider} (models.json)`, warnings };
+        if (key || loopback) return { source: `${provider} (models.json)`, warnings, lockedProviders };
       }
     } catch (err) {
       if (err?.code !== "ENOENT") {
@@ -113,7 +124,7 @@ function detectLocalCredentialSource(projectRoot, cwd, env = process.env, unifie
     }
   }
 
-  return { source: null, warnings };
+  return { source: null, warnings, lockedProviders };
 }
 
 function buildContext(options = {}) {
@@ -311,17 +322,26 @@ export function createEquaxisDoctorRegistry(options = {}) {
     "provider-credentials",
     "Provider credentials",
     (c) => {
-      const { source, warnings } = detectLocalCredentialSource(c.projectRoot, c.cwd, c.env, c.unifiedConfig);
+      const { source, warnings = [], lockedProviders = [] } = detectLocalCredentialSource(
+        c.projectRoot,
+        c.cwd,
+        c.env,
+        c.unifiedConfig
+      );
       const warnSuffix = warnings.length > 0 ? ` (warn: ${warnings.join("; ")})` : "";
+      const lockedNote = lockedProviders.length > 0
+        ? `${lockedProviders.join(", ")} locked by Desktop safeStorage (not readable by standalone CLI; set provider API key env var or run in Equaxis Desktop)`
+        : "";
       if (warnings.length > 0) {
         console.warn(`[doctor] unreadable credential config: ${warnings.join("; ")}`);
       }
+      const detailBase = source
+        ? `available via ${source}${lockedNote ? `; ${lockedNote}` : ""}`
+        : lockedNote || "none detected locally (set API key env var or run /login)";
       return {
         ok: true,
-        warning: !source || warnings.length > 0,
-        detail: source
-          ? `available via ${source}${warnSuffix}`
-          : `none detected locally (set API key env var or run /login)${warnSuffix}`
+        warning: !source || warnings.length > 0 || lockedProviders.length > 0,
+        detail: `${detailBase}${warnSuffix}`
       };
     },
     "credentials"

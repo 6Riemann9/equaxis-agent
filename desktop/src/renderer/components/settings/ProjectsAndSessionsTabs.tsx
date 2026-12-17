@@ -104,7 +104,7 @@ async function triggerStoreSessionsRefresh(): Promise<void> {
       await state.refreshSessions();
     }
   } catch {
-    // 忽略后台刷新瞬态异常，避免阻断设置页反馈
+    // catch-ok: 忽略后台会话刷新瞬态异常，避免阻断设置页交互
   }
 }
 

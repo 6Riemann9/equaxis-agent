@@ -177,7 +177,7 @@ export function resolveWorkAreaForBounds(
       return normalizeWorkArea(primary.workArea);
     }
   } catch {
-    // 无图形显示环境或屏幕枚举失败时安全回退
+    // catch-ok: 无图形显示环境或屏幕枚举失败时安全回退默认工作区区域
   }
   return { ...FALLBACK_WORK_AREA };
 }
@@ -265,7 +265,7 @@ export function saveWindowBoundsState(stateFile: string, state: WindowBoundsStat
       try {
         if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
       } catch {
-        // 清理临时文件失败安全忽略
+        // catch-ok: 原子替换回退后清理临时文件失败不影响后续写盘
       }
       fs.writeFileSync(stateFile, serialized, "utf8");
     }

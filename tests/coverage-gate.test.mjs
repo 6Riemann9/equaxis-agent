@@ -394,3 +394,45 @@ test("多域覆盖率发现、跨域 LCOV DA 合并、focusModules 汇总及 CLI
   assert.deepEqual(apiMulti.domainsExecuted, ["root", "desktop"]);
   assert.ok(apiMulti.records.some((r) => r.file === "desktop/scripts/helper.mjs"));
 });
+
+test("focusModules 统计 extensions 并在 --update-baseline 持久化 domainsExecuted 与 focusModules", (t) => {
+  const tempRepo = createTempCovRepo();
+  t.after(() => fs.rmSync(tempRepo, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(tempRepo, ".pi", "extensions"), { recursive: true });
+  fs.writeFileSync(
+    path.join(tempRepo, ".pi", "extensions", "sample.mjs"),
+    [
+      "export function extInit(flag) {",
+      "  if (flag) return 'on';",
+      "  return 'off';",
+      "}"
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tempRepo, "tests", "ext.test.mjs"),
+    [
+      'import assert from "node:assert/strict";',
+      'import test from "node:test";',
+      'import { extInit } from "../.pi/extensions/sample.mjs";',
+      'test("extInit", () => {',
+      "  assert.equal(extInit(true), 'on');",
+      "});"
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const baselineFile = path.join(tempRepo, "ext-baseline.json");
+  const res = runGateCli(["--root", tempRepo, "--baseline", baselineFile, "--update-baseline", "--json"]);
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  const parsed = JSON.parse(res.stdout);
+  assert.equal(parsed.ok, true);
+  assert.ok(parsed.summary.focusModules.extensions, "focusModules.extensions 必须统计 .pi/extensions/**");
+  assert.equal(parsed.summary.focusModules.extensions.files, 1);
+
+  const written = JSON.parse(fs.readFileSync(baselineFile, "utf8"));
+  assert.deepEqual(written.domainsExecuted, ["root"]);
+  assert.ok(written.focusModules.extensions);
+  assert.equal(written.focusModules.extensions.files, 1);
+});

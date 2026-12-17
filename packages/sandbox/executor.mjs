@@ -703,7 +703,7 @@ export async function executeInSandbox(
       try {
         fs.rmSync(ownedTempDir, { recursive: true, force: true });
       } catch {
-        // ignore temp cleanup errors
+        // catch-ok: 临时沙箱工作目录清理失败不影响主执行结果返回
       }
     }
     if (ownedProxy) {

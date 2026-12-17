@@ -29,6 +29,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveExplicitAgentDir } from "#protocol/equaxis-paths";
+import { inspectAuthEntry } from "#protocol/auth-entry";
 import { setAtPath } from "./config-sections.mjs";
 import {
   DEFAULT_EQUAXIS_CONFIG,
@@ -272,10 +273,17 @@ export function hasCredentials(provider, homeDir, env = process.env) {
   if (magpie && provider === magpie.providerId) return { ok: true, source: "equaxis/magpie.json" };
   const { agentDir, hasFallback, legacyDir } = collectReadableAgentDirs(homeDir, env);
   const dirs = hasFallback ? [agentDir, legacyDir] : [agentDir];
+  let lockedInfo = null;
   for (const dir of dirs) {
     try {
       const auth = JSON.parse(fs.readFileSync(path.join(dir, "auth.json"), "utf8"));
-      if (auth && typeof auth === "object" && provider in auth) return { ok: true, source: "auth.json" };
+      if (auth && typeof auth === "object" && Object.hasOwn(auth, provider)) {
+        const inspected = inspectAuthEntry(auth[provider], env);
+        if (inspected.usable) return { ok: true, source: "auth.json" };
+        if (inspected.locked && !lockedInfo) {
+          lockedInfo = { envVar: inspected.envVar };
+        }
+      }
     } catch {
       // catch-ok: 无 auth 文件或 JSON 不可解析时继续探测后续目录
     }
@@ -283,10 +291,19 @@ export function hasCredentials(provider, homeDir, env = process.env) {
   for (const dir of dirs) {
     try {
       const entry = JSON.parse(fs.readFileSync(path.join(dir, "models.json"), "utf8"))?.providers?.[provider];
-      if (entry && typeof entry.apiKey === "string" && entry.apiKey) return { ok: true, source: "models.json" };
+      if (entry && typeof entry.apiKey === "string" && entry.apiKey.trim()) return { ok: true, source: "models.json" };
     } catch {
       // catch-ok: 无 models 文件或 JSON 不可解析时继续探测后续目录
     }
+  }
+  if (lockedInfo) {
+    return {
+      ok: false,
+      source: null,
+      locked: true,
+      reason: "desktop-vault-locked",
+      ...(lockedInfo.envVar ? { envVar: lockedInfo.envVar } : {})
+    };
   }
   return { ok: false, source: null };
 }

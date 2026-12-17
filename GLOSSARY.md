@@ -41,7 +41,7 @@ _Avoid_: `core/`、`common/`、`shared/`（特指桌面端 `desktop/src/shared/`
 _Avoid_: `standard`（已于 PR `#198` 废弃收敛）、Mode（易与权限模式混淆）
 
 **Extension Contract（扩展契约注册表）**:
-`.pi/extensions/contracts.json` 清单文件（当前共 37 项），声明每个扩展的 `id`、`entry`、`piRange`、`failureMode`（`fatal` 仅 2 项：`provider` 与 `reliability`；其余 35 项为 `degrade`）、`services`、`requires`、`provides` 与 `promptImpact`。未登记的扩展不会加载。
+`.pi/extensions/contracts.json` 清单文件（当前共 31 项），声明每个扩展的 `id`、`entry`、`piRange`、`failureMode`（`fatal` 仅 2 项：`provider` 与 `reliability`；其余 29 项为 `degrade`）、`services`、`requires`、`provides` 与 `promptImpact`。未登记的扩展不会加载。
 _Avoid_: Plugin Manifest（与外部插件市场清单区分）
 
 **Equaxis Home（`~/.equaxis`）**:

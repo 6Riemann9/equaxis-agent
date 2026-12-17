@@ -104,7 +104,7 @@ function resolveAcrossAllowedRoots(targetPath, cwd, allowedRoots = []) {
       try {
         return assertPathInside(candidateAbs, effectiveRoot);
       } catch {
-        // continue searching allowedRoots
+        // catch-ok: 当前根目录未命中时继续探测其余授权根目录
       }
     }
     throw primaryErr;

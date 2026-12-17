@@ -120,7 +120,7 @@ export function parseSkillFile(content, filePath = "") {
     try {
       const parsed = JSON.parse(meta.mcp);
       if (Array.isArray(parsed)) mcpServers = parsed.filter(isValidMcpDeclaration);
-    } catch { /* keep empty */ }
+    } catch { /* catch-ok: 技能前置声明中的非 JSON 数组字段按空 MCP 列表忽略 */ }
   }
   return {
     name: meta.name || path.basename(path.dirname(filePath)) || "untitled",
@@ -157,7 +157,7 @@ export function loadSkillsFromDirectory(dir, options = {}) {
         try {
           skills.push(parseSkillFile(readFile(full), full));
         } catch {
-          // Skip a malformed/unreadable skill rather than failing the load.
+          // catch-ok: 跳过格式损坏或不可读的单个技能文件以免影响全局装载
         }
       }
     }

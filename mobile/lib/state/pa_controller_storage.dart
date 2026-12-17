@@ -1,0 +1,480 @@
+part of 'pa_controller.dart';
+
+/// 本地存储、草稿保存与跨账号/跨设备未发送存档恢复
+extension PaControllerStorage on PaController {
+  String _draftContextKey() {
+    final sid = activeSessionId.isEmpty ? '__new__' : activeSessionId;
+    return '$_activeNodeId:${currentCwd.toLowerCase()}:$sid';
+  }
+
+  String get currentDraftText => _drafts[_draftContextKey()] ?? '';
+
+  Future<bool> _persistOutbox() async {
+    try {
+      return await store.saveOutbox(_outbox);
+    } catch (_) {
+      // 存储层异常时返回 false，避免后台同步产生未捕获异步异常
+      return false;
+    }
+  }
+
+  Future<bool> _persistDrafts() async {
+    try {
+      return await store.saveDrafts(_drafts);
+    } catch (_) {
+      // 草稿持久化异常时保留内存状态，避免打断输入与派单
+      return false;
+    }
+  }
+
+  Future<void> _preserveDraftIfAbsent(
+    String contextKey,
+    String text, {
+    required int expectedAuthGen,
+  }) async {
+    if (_disposed || _authGen != expectedAuthGen || contextKey.isEmpty || text.isEmpty) {
+      return;
+    }
+    if ((_drafts[contextKey] ?? '').trim().isNotEmpty) return;
+    _drafts[contextKey] = text;
+    await _persistDrafts();
+  }
+
+  Future<void> saveDraftForKey(
+    String contextKey,
+    String text, {
+    int? expectedAuthGen,
+  }) async {
+    if (_disposed || contextKey.isEmpty) return;
+    if (expectedAuthGen != null && expectedAuthGen != _authGen) return;
+    if (text.trim().isEmpty) {
+      _drafts.remove(contextKey);
+    } else {
+      _drafts[contextKey] = text;
+    }
+    await _persistDrafts();
+  }
+
+  Future<void> saveCurrentDraft(String text) => saveDraftForKey(
+        _draftContextKey(),
+        text,
+        expectedAuthGen: _authGen,
+      );
+
+  Future<void> setRtcEnabled(bool enabled) async {
+    _rtcChannel.setEnabled(enabled);
+    await store.saveRtcEnabled(enabled);
+    _safeNotify();
+  }
+
+  void _restoreFromLocal() {
+    _themeMode = store.themeMode;
+    _rtcChannel.setEnabled(store.rtcEnabled);
+    final savedRelay = store.relayUrl;
+    if (savedRelay.isNotEmpty) _relayUrl = savedRelay;
+    _token = store.token;
+    _deviceId = store.getOrCreateDeviceId();
+    _activeNodeId = store.lastNodeId;
+    _projByNode.addAll(store.projByNode);
+    _sessionByNode.addAll(store.sessionByNode);
+    _drafts.addAll(store.drafts);
+    _outbox.addAll(store.loadOutbox());
+
+    // 恢复最近会话尾部缓存，确保弱网或冷启即时可见
+    final tails = store.loadTailCache();
+    tails.forEach((key, msgs) {
+      final sep = key.indexOf(':');
+      if (sep <= 0) return;
+      final nId = key.substring(0, sep);
+      final sId = key.substring(sep + 1);
+      final th = _ensureThread(nId, sId);
+      th.messages.addAll(msgs);
+    });
+
+    // 恢复未完成的派单气泡与会话关联（断网或进程重启仍显示状态与重试入口）
+    for (final ob in _outbox) {
+      if (ob.sessionId.isEmpty && ob.prompt.isNotEmpty) {
+        _draftTurns.add(
+          PaDraftTurn(
+            cmdId: ob.cmdId,
+            nodeId: ob.nodeId,
+            cwd: ob.cwd,
+            userMsg: PaChatMessage(
+              id: ob.userMsgId.isNotEmpty ? ob.userMsgId : 'u_${ob.cmdId}',
+              role: 'user',
+              text: ob.prompt,
+              cmdId: ob.cmdId,
+              timestamp: ob.createdAt,
+            ),
+            navGen: _navGen,
+            stage: ob.stage,
+            error: ob.error,
+          ),
+        );
+      } else if (ob.sessionId.isNotEmpty && ob.prompt.isNotEmpty) {
+        final th = _ensureThread(ob.nodeId, ob.sessionId);
+        if (th.cwd.isEmpty && ob.cwd.isNotEmpty) th.cwd = ob.cwd;
+        if (th.sessionFile.isEmpty && ob.sessionFile.isNotEmpty) th.sessionFile = ob.sessionFile;
+        if (th.messages.isEmpty) {
+          th.messages.add(
+            PaChatMessage(
+              id: ob.userMsgId.isNotEmpty ? ob.userMsgId : 'u_${ob.cmdId}',
+              role: 'user',
+              text: ob.prompt,
+              cmdId: ob.cmdId,
+              timestamp: ob.createdAt,
+            ),
+          );
+          if (ob.stage == 'failed' && ob.error.isNotEmpty) {
+            th.messages.add(
+              PaChatMessage(
+                id: 'err_${ob.cmdId}',
+                role: 'system',
+                text: '[派单失败] ${ob.error}',
+                isError: true,
+                retryCmdId: ob.cmdId,
+                timestamp: ob.createdAt + 1,
+              ),
+            );
+          } else if (ob.stage == 'unknown') {
+            th.messages.add(
+              PaChatMessage(
+                id: 'unk_${ob.cmdId}',
+                role: 'system',
+                text: '状态不明：对端未找到该任务记录，请核对后决定是否手动重试',
+                isError: false,
+                retryCmdId: ob.cmdId,
+                timestamp: ob.createdAt + 1,
+              ),
+            );
+          }
+        }
+      }
+    }
+
+    if (_token.isNotEmpty) {
+      _isSyncing = true;
+      unawaited(connect());
+    }
+  }
+
+  Future<void> _archiveCurrentUnsent() async {
+    if (_relayUrl.isEmpty) return;
+    final cleanDrafts = <String, String>{};
+    _drafts.forEach((k, v) {
+      if (k.isNotEmpty && v.trim().isNotEmpty) {
+        cleanDrafts[k] = v;
+      }
+    });
+    final copyOutbox = _outbox
+        .map((e) => PaOutboxItem.fromJson(e.toJson()))
+        .toList();
+    if (cleanDrafts.isEmpty && copyOutbox.isEmpty) return;
+
+    final nodes = <String>{
+      ..._fleet.nodes.map((n) => n.nodeId).where((id) => id.isNotEmpty),
+      ..._projByNode.keys.where((id) => id.isNotEmpty),
+      ..._sessionByNode.keys.where((id) => id.isNotEmpty),
+      ...copyOutbox.map((o) => o.nodeId).where((id) => id.isNotEmpty),
+    };
+    for (final key in cleanDrafts.keys) {
+      final sep = key.indexOf(':');
+      if (sep > 0) nodes.add(key.substring(0, sep));
+    }
+
+    final existing = store.loadUnsentArchive();
+    existing.add(
+      PaUnsentArchiveEntry(
+        relayUrl: _relayUrl,
+        tokenFingerprint: tokenFingerprint(_token),
+        nodeIds: nodes.toList(),
+        drafts: cleanDrafts,
+        outbox: copyOutbox,
+        savedAt: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+    await store.saveUnsentArchive(existing);
+  }
+
+  Future<void> _resetAccountState({
+    required bool clearPersistedAccount,
+    required bool archiveUnsent,
+    String authError = '',
+  }) {
+    final pendingOps = <Future<void>>[];
+    if (archiveUnsent) {
+      pendingOps.add(_archiveCurrentUnsent());
+    }
+    _authGen += 1;
+    _navGen += 1;
+    _pairGen += 1;
+    _pairPollTimer?.cancel();
+    _pairPollTimer = null;
+    _pairPollInFlight = false;
+    _noticeTimer?.cancel();
+    _noticeTimer = null;
+    _cancelAllStatusPolls(resetAttempts: true);
+    _manualStatusChecks.clear();
+    for (final p in _pendingCmds.values) {
+      p.timer?.cancel();
+    }
+    _pendingCmds.clear();
+    _pendingPair = null;
+    _token = '';
+    _activeNodeId = '';
+    _manualOfflineNodeId = '';
+    _permissionMode = 'default';
+    _selectedModelKey = '';
+    _searchQuery = '';
+    _noticeText = '';
+    _noticeIsError = false;
+    _authError = authError;
+    _isSyncing = false;
+    _fleet = const PaFleetState();
+    _projByNode.clear();
+    _sessionByNode.clear();
+    _drafts.clear();
+    _outbox.clear();
+    _draftTurns.clear();
+    _threads.clear();
+    _preBindBuffer.clear();
+    _sessionsByNode.clear();
+    _modelsByNode.clear();
+    _syncedNodes.clear();
+    _busyApprovalIds.clear();
+    _resolvedApprovalAt.clear();
+    _liveApprovals.clear();
+    _diffOverview = const PaDiffOverview(ok: true, cwd: '', branch: '', files: []);
+    _diffPatches.clear();
+    _selectedDiffPath = '';
+    _diffLoading = false;
+    _issuedTicket = null;
+    _devices = const [];
+    _pendingPairs = const [];
+    _loadingDevices = false;
+    _archiveCheckedForSession = false;
+    _recoverableDrafts = {};
+    _recoverableOutbox = [];
+    _recoverableRelayUrl = '';
+    _recoverableNodeIds = {};
+    _rtcChannel.reset();
+    if (clearPersistedAccount) {
+      pendingOps.add(store.clearAccountData());
+    }
+    if (pendingOps.isEmpty) return Future<void>.value();
+    return Future.wait(pendingOps);
+  }
+
+  Future<void> _restoreSameTokenArchive() async {
+    final fp = tokenFingerprint(_token);
+    if (_relayUrl.isEmpty || fp.isEmpty) return;
+    final archive = store.loadUnsentArchive();
+    final remaining = <PaUnsentArchiveEntry>[];
+    var changed = false;
+    for (final entry in archive) {
+      if (entry.relayUrl == _relayUrl && entry.tokenFingerprint == fp) {
+        final overflow = _mergeRecoveredItems(
+          entry.drafts,
+          entry.outbox,
+          maxOutboxCap: PaLocalStore.maxOutboxItems,
+        );
+        if (overflow.isNotEmpty) {
+          remaining.add(
+            PaUnsentArchiveEntry(
+              relayUrl: entry.relayUrl,
+              tokenFingerprint: entry.tokenFingerprint,
+              nodeIds: entry.nodeIds,
+              drafts: const {},
+              outbox: overflow,
+              savedAt: entry.savedAt,
+            ),
+          );
+        }
+        changed = true;
+      } else {
+        remaining.add(entry);
+      }
+    }
+    if (!changed) return;
+    await Future.wait([
+      _persistDrafts(),
+      _persistOutbox(),
+      store.saveUnsentArchive(remaining),
+    ]);
+  }
+
+  List<PaOutboxItem> _mergeRecoveredItems(
+    Map<String, String> draftsToMerge,
+    List<PaOutboxItem> outboxToMerge, {
+    int? maxOutboxCap,
+  }) {
+    draftsToMerge.forEach((k, v) {
+      if (!_drafts.containsKey(k) && v.trim().isNotEmpty) {
+        _drafts[k] = v;
+      }
+    });
+    final existingIds = _outbox.map((e) => e.cmdId).toSet();
+    final overflow = <PaOutboxItem>[];
+    for (final item in outboxToMerge) {
+      if (existingIds.contains(item.cmdId)) continue;
+      if (maxOutboxCap != null && _outbox.length >= maxOutboxCap) {
+        overflow.add(PaOutboxItem.fromJson(item.toJson()));
+        continue;
+      }
+      final copy = PaOutboxItem.fromJson(item.toJson());
+      _outbox.add(copy);
+      existingIds.add(copy.cmdId);
+      if (copy.sessionId.isEmpty && copy.prompt.isNotEmpty) {
+        _draftTurns.add(
+          PaDraftTurn(
+            cmdId: copy.cmdId,
+            nodeId: copy.nodeId,
+            cwd: copy.cwd,
+            userMsg: PaChatMessage(
+              id: copy.userMsgId.isNotEmpty ? copy.userMsgId : 'u_${copy.cmdId}',
+              role: 'user',
+              text: copy.prompt,
+              cmdId: copy.cmdId,
+              timestamp: copy.createdAt,
+            ),
+            navGen: _navGen,
+            stage: copy.stage,
+            error: copy.error,
+          ),
+        );
+      }
+    }
+    return overflow;
+  }
+
+  void _detectRecoverableArchiveForFleet() {
+    if (_archiveCheckedForSession || _relayUrl.isEmpty || _fleet.nodes.isEmpty) return;
+    final fleetNodeIds = _fleet.nodes.map((n) => n.nodeId).where((id) => id.isNotEmpty).toSet();
+    if (fleetNodeIds.isEmpty) return;
+    _archiveCheckedForSession = true;
+
+    final archive = store.loadUnsentArchive();
+    final matchedDrafts = <String, String>{};
+    final matchedOutbox = <PaOutboxItem>[];
+    final seenCmds = _outbox.map((e) => e.cmdId).toSet();
+
+    for (final entry in archive) {
+      if (entry.relayUrl != _relayUrl) continue;
+      if (!entry.nodeIds.any(fleetNodeIds.contains)) continue;
+      entry.drafts.forEach((k, v) {
+        final sep = k.indexOf(':');
+        final nodePrefix = sep > 0 ? k.substring(0, sep) : '';
+        if (nodePrefix.isNotEmpty && fleetNodeIds.contains(nodePrefix) && !_drafts.containsKey(k)) {
+          matchedDrafts[k] = v;
+        }
+      });
+      for (final ob in entry.outbox) {
+        if (fleetNodeIds.contains(ob.nodeId) && !seenCmds.contains(ob.cmdId)) {
+          matchedOutbox.add(PaOutboxItem.fromJson(ob.toJson()));
+          seenCmds.add(ob.cmdId);
+        }
+      }
+    }
+
+    if (matchedDrafts.isNotEmpty || matchedOutbox.isNotEmpty) {
+      _recoverableDrafts = matchedDrafts;
+      _recoverableOutbox = matchedOutbox;
+      _recoverableRelayUrl = _relayUrl;
+      _recoverableNodeIds = fleetNodeIds;
+    }
+  }
+
+  Future<void> _consumeRecoverableFromArchive({Set<String> keepOutboxIds = const {}}) async {
+    if (_recoverableRelayUrl.isEmpty || _recoverableNodeIds.isEmpty) return;
+    final archive = store.loadUnsentArchive();
+    final updated = <PaUnsentArchiveEntry>[];
+    for (final entry in archive) {
+      if (entry.relayUrl != _recoverableRelayUrl ||
+          !entry.nodeIds.any(_recoverableNodeIds.contains)) {
+        updated.add(entry);
+        continue;
+      }
+      final leftDrafts = Map<String, String>.from(entry.drafts)
+        ..removeWhere((k, _) {
+          final sep = k.indexOf(':');
+          final n = sep > 0 ? k.substring(0, sep) : '';
+          return _recoverableNodeIds.contains(n);
+        });
+      final leftOutbox = entry.outbox
+          .where((ob) => !_recoverableNodeIds.contains(ob.nodeId) || keepOutboxIds.contains(ob.cmdId))
+          .toList();
+      if (leftDrafts.isNotEmpty || leftOutbox.isNotEmpty) {
+        final keptNodes = <String>{
+          ...entry.nodeIds.where((n) => !_recoverableNodeIds.contains(n)),
+          ...leftOutbox.map((o) => o.nodeId).where((n) => n.isNotEmpty),
+        };
+        updated.add(
+          PaUnsentArchiveEntry(
+            relayUrl: entry.relayUrl,
+            tokenFingerprint: entry.tokenFingerprint,
+            nodeIds: keptNodes.toList(),
+            drafts: leftDrafts,
+            outbox: leftOutbox,
+            savedAt: entry.savedAt,
+          ),
+        );
+      }
+    }
+    if (keepOutboxIds.isEmpty) {
+      _recoverableDrafts = {};
+      _recoverableOutbox = [];
+      _recoverableRelayUrl = '';
+      _recoverableNodeIds = {};
+    }
+    await store.saveUnsentArchive(updated);
+  }
+
+  Future<void> restoreRecoverableUnsent() async {
+    if (!hasRecoverableUnsent || _disposed) return;
+    final myAuthGen = _authGen;
+    final beforeOutboxLen = _outbox.length;
+    final beforeDraftKeys = _drafts.keys.toSet();
+    final overflow = _mergeRecoveredItems(
+      _recoverableDrafts,
+      _recoverableOutbox,
+      maxOutboxCap: PaLocalStore.maxOutboxItems,
+    );
+    final draftsOk = await _persistDrafts();
+    final outboxOk = await _persistOutbox();
+    if (_disposed || _authGen != myAuthGen) return;
+    if (!draftsOk || !outboxOk) {
+      if (_outbox.length > beforeOutboxLen) {
+        final addedIds = _outbox.sublist(beforeOutboxLen).map((e) => e.cmdId).toSet();
+        _outbox.removeRange(beforeOutboxLen, _outbox.length);
+        _draftTurns.removeWhere((t) => addedIds.contains(t.cmdId));
+      }
+      _drafts.removeWhere((k, _) => !beforeDraftKeys.contains(k));
+      _showNotice('恢复未发送内容失败，请检查本地存储后重试', isError: true);
+      _safeNotify();
+      return;
+    }
+    if (overflow.isEmpty) {
+      await _consumeRecoverableFromArchive();
+      if (_disposed || _authGen != myAuthGen) return;
+      _showNotice('已恢复未发送内容');
+    } else {
+      await _consumeRecoverableFromArchive(
+        keepOutboxIds: overflow.map((e) => e.cmdId).toSet(),
+      );
+      if (_disposed || _authGen != myAuthGen) return;
+      _recoverableDrafts = {};
+      _recoverableOutbox = overflow;
+      _showNotice(
+        '待发队列已达上限（${PaLocalStore.maxOutboxItems} 条），部分未发消息仍保留在待恢复列表',
+        isError: true,
+      );
+    }
+    _safeNotify();
+  }
+
+  Future<void> discardRecoverableUnsent() async {
+    if (!hasRecoverableUnsent || _disposed) return;
+    await _consumeRecoverableFromArchive();
+    _safeNotify();
+  }
+}

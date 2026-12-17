@@ -131,7 +131,7 @@ export function resolveDesktopTarget({
         overrideRoot = path.dirname(overrideDir);
       }
     } catch {
-      // No global config or unreadable
+      // catch-ok: 全局配置文件缺失或不可读时继续探测其余候选目录
     }
   }
 
@@ -678,7 +678,7 @@ export async function main(argv = process.argv.slice(2)) {
             try {
               ws.close();
             } catch {
-              // ignore
+              // catch-ok: 冒烟超时强制关闭 WebSocket 时连接句柄可能已断开
             }
             resolve(false);
           }, 5000);

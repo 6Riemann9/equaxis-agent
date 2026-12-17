@@ -237,7 +237,7 @@ function invokeSandboxRpc({
       try {
         child.stdin?.end();
       } catch {
-        // ignore
+        // catch-ok: 沙箱子进程退出或收敛阶段 stdin 句柄可能已关闭
       }
       if (err && child?.pid && child.exitCode === null) {
         void killProcessTree(child.pid).catch(() => {});
@@ -299,7 +299,7 @@ function invokeSandboxRpc({
             const raw = Buffer.from(String(msg.payload.dataBase64 || ""), "base64");
             if (raw.length > 0) onData(raw);
           } catch {
-            // ignore decode failure
+            // catch-ok: 安全跳过沙箱流式数据事件中受损的 base64 负载
           }
           continue;
         }

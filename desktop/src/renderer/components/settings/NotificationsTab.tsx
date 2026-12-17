@@ -158,7 +158,7 @@ export const NotificationsTab: React.FC = () => {
           });
           webBannerSent = true;
         } catch {
-          // ignore
+          // catch-ok: 浏览器桌面 Notification 权限受限或不支持时跳过网页端测试横幅
         }
       }
     }

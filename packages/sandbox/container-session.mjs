@@ -123,7 +123,7 @@ export function createContainerSession({
           }
         }
       } catch {
-        // ignore stat errors
+        // catch-ok: 探测受保护路径 stat 失败时跳过该只读挂载项
       }
     }
 
@@ -301,7 +301,7 @@ export function createContainerSession({
     try {
       await runCli(["rm", "-f", id], 8000);
     } catch {
-      // ignore already removed container
+      // catch-ok: 容器已提前移除或停止时安全忽略清理报错
     }
   }
 

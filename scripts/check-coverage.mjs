@@ -39,6 +39,11 @@ export const FOCUS_MODULE_SPECS = Object.freeze([
     match: (f) => f.startsWith("packages/sandbox/") || f === ".pi/extensions/sandbox.ts"
   },
   {
+    name: "extensions",
+    label: ".pi/extensions/**",
+    match: (f) => f.startsWith(".pi/extensions/")
+  },
+  {
     name: "desktop",
     label: "desktop/**",
     match: (f) => f.startsWith("desktop/")
@@ -487,7 +492,7 @@ export function discoverTestDomains(repoRoot = DEFAULT_REPO_ROOT) {
           ? "No *.test.mjs files under desktop/tests/"
           : !ready
             ? "desktop/node_modules missing"
-            : "Note: esbuild-cached desktop/src/main/*.ts without inline sourcemaps is excluded from V8 LCOV",
+            : "Note: desktop/src/main/*.ts compiled by load-main.mjs and inline esbuild into node_modules/.cache is excluded from V8 LCOV (Node built-in LCOV does not remap bundled inline sourcemaps back to .ts/.tsx)",
       commandHint: "npm --prefix desktop test"
     });
   }
@@ -522,7 +527,8 @@ export function inspectCoverageScope(repoRoot = DEFAULT_REPO_ROOT) {
       id: "desktop-main-ts",
       existsRel: path.join("desktop", "src", "main"),
       scopePath: "desktop/src/main/*.ts",
-      reason: "Compiled by desktop/tests/load-main.mjs via esbuild into node_modules/.cache without sourcemaps",
+      reason:
+        "Compiled by desktop/tests/load-main.mjs and per-test inline esbuild into node_modules/.cache (Node built-in V8 LCOV does not remap bundled inline sourcemaps back to .ts/.tsx)",
       commandHint: "npm --prefix desktop test && npm --prefix desktop run typecheck"
     },
     {
@@ -921,9 +927,11 @@ export function runCoverageGate(opts) {
       updatedAt: new Date().toISOString(),
       nodeVersion: process.version,
       maxDropPct: DEFAULT_MAX_DROP_PCT,
+      domainsExecuted: collected.domainsExecuted,
       fileCount: summary.fileCount,
       overall: summary.overall,
-      modules: summary.modules
+      modules: summary.modules,
+      focusModules: summary.focusModules
     };
     fs.mkdirSync(path.dirname(opts.baselinePath), { recursive: true });
     fs.writeFileSync(opts.baselinePath, `${JSON.stringify(baselinePayload, null, 2)}\n`, "utf8");

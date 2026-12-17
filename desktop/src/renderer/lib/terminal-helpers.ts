@@ -700,6 +700,6 @@ export function writeTerminalPrefs(
       })
     );
   } catch {
-    // ignore storage quota errors
+    // catch-ok: 忽略 localStorage 终端偏好写入配额或隐私模式异常
   }
 }

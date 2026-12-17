@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { withFileLease } from "#protocol/file-lease";
+import { redactSecretText } from "#protocol/secrets";
 import type {
   TraceRegressionCase,
   TraceRegressionSaveInput,
@@ -133,8 +134,11 @@ export async function saveTraceRegressionCase(
       });
       if (tr.disabledByPolicy) transcriptDisabledByPolicy = true;
       if (tr.found) sourceTranscript = tr;
-    } catch {
-      // catch-ok: 快照读取失败不阻塞回归用例基础元数据保存
+    } catch (err) {
+      // 快照读取失败不阻塞回归用例基础元数据保存，记录脱敏告警便于排查
+      console.warn(
+        `[Equaxis TraceRegression] failed to read source trace transcript (${sourceTrace.traceId}): ${redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" })}`
+      );
     }
   }
   if (!sourceTranscript?.found && !transcriptDisabledByPolicy && sourceTrace) {
@@ -152,8 +156,11 @@ export async function saveTraceRegressionCase(
           objective: sourceTrace.objective
         });
       }
-    } catch {
-      // catch-ok: 回落 Payload 失败不阻塞基础元数据保存
+    } catch (err) {
+      // 回落 Payload 失败不阻塞基础元数据保存，记录脱敏告警便于排查
+      console.warn(
+        `[Equaxis TraceRegression] failed to build transcript from LLM payloads (${sourceTrace.traceId}): ${redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" })}`
+      );
     }
   }
 
@@ -421,8 +428,11 @@ export async function deleteTraceRegressionCase(
     for (const sid of snapshotIds) {
       try {
         fs.rmSync(path.join(snapshotsDir, `${sid}.json`), { force: true });
-      } catch {
-        // catch-ok: 清理失败不阻断删除流程
+      } catch (err) {
+        // 清理失败不阻断删除流程，记录脱敏告警便于排查孤儿快照
+        console.warn(
+          `[Equaxis TraceRegression] failed to remove snapshot (${sid}): ${redactSecretText(err instanceof Error ? err.message : String(err), { mode: "full" })}`
+        );
       }
     }
     return filterOwnedRegressionCases(updated, regressionsDir, isSharedDir, targetCwdNorm);

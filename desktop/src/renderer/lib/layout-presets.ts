@@ -426,7 +426,7 @@ export function writeLayoutPresetsToStorage(state: DesktopLayoutPresetsSettings)
       JSON.stringify(normalizeLayoutPresetsState(state))
     );
   } catch {
-    // 忽略存储配额等异常
+    // catch-ok: 忽略无痕模式或 localStorage 存储配额异常
   }
 }
 

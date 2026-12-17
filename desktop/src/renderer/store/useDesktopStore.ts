@@ -319,7 +319,7 @@ export const useDesktopStore = create<DesktopStoreState>()((set, get, store) => 
             localStorage.setItem(BRAND_THEME_STORAGE_KEY, resolved.brandTheme);
             localStorage.setItem(LOCALE_STORAGE_KEY, serverSettings.appearance.locale);
           } catch {
-            // 忽略本地存储异常
+            // catch-ok: 忽略无痕模式或 localStorage 主题与语言缓存写入异常
           }
           set({
             settings: serverSettings,

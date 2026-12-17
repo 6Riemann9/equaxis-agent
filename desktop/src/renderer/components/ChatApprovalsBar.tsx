@@ -89,6 +89,15 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
     }
   };
 
+  const handleRevokeSessionRule = (params?: { id?: string }) => {
+    void onRevokeSessionRule(params).catch((err) => {
+      console.warn(
+        "[ChatApprovalsBar] Failed to revoke session approval rule:",
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+  };
+
   const askUserItems = approvals.filter(
     (item) => item.interactionKind === "ask_user" || item.toolName === "ask_user"
   );
@@ -243,7 +252,7 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
                   type="button"
                   aria-label={t("ccs.approvals.revokeRule")}
                   title={t("ccs.approvals.revokeRule")}
-                  onClick={() => void onRevokeSessionRule({ id: rule.id })}
+                  onClick={() => handleRevokeSessionRule({ id: rule.id })}
                   className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
                 >
                   <X className="h-2.5 w-2.5" />
@@ -253,7 +262,7 @@ export const ChatApprovalsBar: React.FC<ChatApprovalsBarProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => void onRevokeSessionRule({})}
+            onClick={() => handleRevokeSessionRule({})}
             className="text-[10.5px] text-[var(--text-muted)] hover:text-[var(--status-danger)]"
           >
             {t("ccs.approvals.clearAll")}

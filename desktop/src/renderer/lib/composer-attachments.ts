@@ -649,7 +649,7 @@ function getLocalFilePath(
         return resolved.trim();
       }
     } catch {
-      // 忽略路径解析异常，继续尝试 legacy File.path
+      // catch-ok: preload 路径解析异常时继续尝试读取 legacy File.path
     }
   }
   const legacyPath = (file as File & { path?: unknown }).path;

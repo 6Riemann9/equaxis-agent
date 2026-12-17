@@ -99,7 +99,9 @@ export function formatPrettyStatusReport(payload, { caps = detectTerminalCapabil
   const cred = payload?.credCheck;
   const credText = cred?.ok
     ? `${s.success(g.ok)} available (${cred.source})`
-    : `${s.warning(g.warn)} no local API key / OAuth token detected`;
+    : cred?.locked
+      ? `${s.warning(g.warn)} ${cred.provider ? `${cred.provider} ` : ""}locked by Desktop safeStorage (not readable by standalone CLI; set API key env var or run in Equaxis Desktop)`
+      : `${s.warning(g.warn)} no local API key / OAuth token detected`;
 
   const lines = [
     "",
@@ -172,7 +174,9 @@ export function formatPrettyModelList(
       const cred = slot.provider ? credsByProvider.get(slot.provider) : null;
       statusBadge = cred?.ok
         ? `${s.success(g.ok)} ready (${cred.source})`
-        : `${s.warning(g.warn)} key not found`;
+        : cred?.locked
+          ? `${s.warning(g.warn)} locked (Desktop safeStorage — set env var or run in Desktop)`
+          : `${s.warning(g.warn)} key not found`;
     }
     lines.push(`  ${s.accent(padDisplay(slot.slot, 10))} ${padDisplay(modelText, 40)} ${statusBadge}`);
     const fallbackText = rule ? "otherwise follows the active session" :
@@ -191,7 +195,9 @@ export function formatPrettyModelCatalog(providers = [], { caps = detectTerminal
   for (const p of providers) {
     const cred = p.creds?.ok
       ? `${s.success(g.ok)} ${p.creds.source}`
-      : s.dim("no local key");
+      : p.creds?.locked
+        ? `${s.warning(g.warn)} locked (Desktop safeStorage)`
+        : s.dim("no local key");
     lines.push(`  ${s.text(padDisplay(p.name, 26))} ${s.muted(padDisplay(`${p.count} models`, 12, "right"))}  ${cred}`);
   }
   lines.push(
@@ -208,7 +214,9 @@ export function formatPrettyProviderModels(providerName, creds, models = [], { c
   const g = s.glyphs;
   const credStatus = creds?.ok
     ? `${s.success(g.ok)} key via ${creds.source}`
-    : `${s.warning(g.warn)} no local key`;
+    : creds?.locked
+      ? `${s.warning(g.warn)} locked by Desktop safeStorage (set API key env var or run in Equaxis Desktop)`
+      : `${s.warning(g.warn)} no local key`;
   const lines = [
     "",
     renderSectionHeader(providerName, { caps, subtitle: `${models.length} models` }),
@@ -271,4 +279,28 @@ export function formatPrettyConfigView({ effective, paths, schemaVersion }, { ca
     ""
   ];
   return lines.join("\n");
+}
+
+/**
+ * 渲染未检测到可用凭据（区分 Desktop `safeStorage` 锁定与未配置密钥）的 CLI 提示文案。
+ */
+export function formatMissingCredentialNotice(credCheck, { isTTY = false, isStructuredLaunch = false, caps = detectTerminalCapabilities() } = {}) {
+  if (credCheck?.locked) {
+    const provider = credCheck.provider || "provider";
+    const envHint = credCheck.envHint || `${String(provider).toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`;
+    if (isTTY && !isStructuredLaunch) {
+      return renderCallout({
+        tone: "warning",
+        title: `Provider "${provider}" key is locked by Desktop safeStorage`,
+        lines: ["Encrypted credentials saved by Equaxis Desktop cannot be decrypted by the standalone CLI."],
+        nextSteps: [`Set ${envHint} in your environment`, "Or launch from Equaxis Desktop", "equaxis model catalog"],
+        caps
+      });
+    }
+    return `Equaxis: provider "${provider}" credentials in auth.json are locked by Desktop safeStorage and unreadable in standalone CLI — set ${envHint} or run from Equaxis Desktop.`;
+  }
+  if (isTTY && !isStructuredLaunch) {
+    return renderCallout({ tone: "warning", title: "No provider key found", lines: ["Run /login inside Equaxis or configure an API key before sending prompts."], nextSteps: ["equaxis model catalog", "/login"], caps });
+  }
+  return "Equaxis: no provider key found — run /login inside the agent (or the Models picker in Equaxis Desktop) to pick a provider.";
 }

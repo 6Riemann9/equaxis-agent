@@ -21,8 +21,8 @@
 | **桌面端工作台** | `@equaxis/desktop` `1.5.0`（Electron `^45.6.1` + React `^19.1.0` + Vite `^6.2.0` + Zustand `^5.0.0`） | [desktop/package.json](../../desktop/package.json) |
 | **Rust 原生辅助引擎** | `equaxis-native` `1.5.0`（stdio NDJSON-RPC，24 workers / 256 queue + 快路径） | [crates/equaxis-native/Cargo.toml](../../crates/equaxis-native/Cargo.toml) |
 | **四包无环微内核** | `#protocol`（零内依）、`#sandbox`、`#memory`、`#observability`（单向仅依 `#protocol`） | [scripts/check-arch-deps.mjs](../../scripts/check-arch-deps.mjs) |
-| **Runtime Profiles** | `raw`（0 扩展）/ `minimal`（4 项）/ `full`（默认生产模式，加载 35 项契约扩展，低频/专科工具 `defaultActive: false` 按需激活；旧配置 `standard` 自动迁移为 `full`） | [src/runtime-profiles.mjs](../../src/runtime-profiles.mjs) |
-| **扩展契约注册表** | 35 个契约扩展（`2` 个 `fatal` 核心 + `33` 个 `degrade` 可选扩展） | [.pi/extensions/contracts.json](../../.pi/extensions/contracts.json) |
+| **Runtime Profiles** | `raw`（0 扩展）/ `minimal`（4 项）/ `full`（默认生产模式，加载 31 项契约扩展，低频/专科工具 `defaultActive: false` 按需激活；旧配置 `standard` 自动迁移为 `full`） | [src/runtime-profiles.mjs](../../src/runtime-profiles.mjs) |
+| **扩展契约注册表** | 31 个契约扩展（`2` 个 `fatal` 核心 + `29` 个 `degrade` 可选扩展） | [.pi/extensions/contracts.json](../../.pi/extensions/contracts.json) |
 | **桌面单源强类型 RPC** | 13 个领域（`browser`/`fs`/`git`/`governance`/`models`/`preview`/`projects`/`pty`/`session`/`settings`/`swarm`/`system`/`tasks`） | [desktop/src/shared/rpc/registry.ts](../../desktop/src/shared/rpc/registry.ts) |
 | **核心治理与配置文件** | 分层配置 `.equaxis/equaxis.json`（兼容 `.pi/equaxis.json`）+ JSON Schema `.pi/equaxis.schema.json` + 默认树 | [src/config/defaults.mjs](../../src/config/defaults.mjs) |
 
@@ -34,13 +34,13 @@
 |---|---|---|---|
 | **静态与工程棘轮门禁** | 10 项全仓门禁（TS 双配置、AST 依赖环、`spawn` 卫生、Pi `1.8.0` 锁文件、空 `catch`、大文件行数、命令冲突、i18n 棘轮、icon a11y、文档防漂移） | `npm run check` | 退出码 `0`，全部 10 项 0 违规 |
 | **Desktop 静态校验** | ESLint + jsx-a11y + TypeScript 严格类型校验 | `npm --prefix desktop run lint && npm --prefix desktop run typecheck` | 0 error |
-| **Rust 代码质量与单测** | `cargo fmt`、`cargo clippy -D warnings`、`cargo test`（含 `checkpoint_engine` / `fs_engine` / `git_engine` / `main` / `path_guard` / `pty_engine` / `windows_sandbox` 共 43+ 项 Rust 测试） | `cargo test --manifest-path crates/equaxis-native/Cargo.toml` | 0 warning，全部通过 |
-| **主仓 Node 自动化套件** | 157 个 `.test.mjs` 文件（[tests/](../../tests)） | `npm test` | 0 fail（Windows 下仅 Linux 专项如 `bwrap` / `wake-linux` 允许 skip） |
+| **Rust 代码质量与单测** | `cargo fmt`、`cargo clippy -D warnings`、`cargo test`（含 `checkpoint_engine` / `content_search` / `fs_engine` / `git_diff_parser` / `git_engine` / `main` / `path_guard` / `pty_engine` / `windows_sandbox`，Windows 实测 65 项 Rust 测试） | `cargo test --manifest-path crates/equaxis-native/Cargo.toml` | 0 warning，全部通过 |
+| **主仓 Node 自动化套件** | 207 个 `.test.mjs` 文件（[tests/](../../tests)） | `npm test` | 0 fail（Windows 下仅 Linux 专项如 `bwrap` / `wake-linux` 允许 skip） |
 | **Vendored 扩展测试** | `.pi/extensions/vendor/my-pi-setup` 内扩展测试 | `npm --prefix .pi/extensions/vendor/my-pi-setup test` | 全部通过 |
 | **协议适配器回归** | `lsp-client`（8）、`dap-client`（11）、`ast-tools`（11）、`extension.integration`（8） | `npm run test:protocols` | 全部通过（无意外 skipped） |
 | **离线 Eval Benchmark** | 8 大套件 / 40 项校验 / 189 细分样本（含定量基线对比） | `npm run eval:bench -- --baseline --json` | `score = 1`，`FP = 0`，`FN = 0`，无基线倒退 |
-| **代码覆盖率棘轮** | 300 源文件 LCOV 统计（基线总行 `80.7%`、分支 `70.29%`、函数 `79.92%`） | `npm run test:coverage` | 相对 [coverage-baseline.json](../../scripts/coverage-baseline.json) 下跌 `<= 1.0%` |
-| **桌面端单元测试** | 86 个 `.test.mjs` 文件（[desktop/tests/](../../desktop/tests)） | `npm --prefix desktop test` | 0 fail |
+| **代码覆盖率棘轮** | `root` 域 341 源文件 LCOV 统计（基线总行 `85.78%`、分支 `71.85%`、函数 `84.57%`；另可通过 `npm run test:coverage:all` 采集 `root + desktop` 双域 347 归并文件：行 `84.83%`、分支 `71.96%`、函数 `83.71%`） | `npm run test:coverage` | 相对 [coverage-baseline.json](../../scripts/coverage-baseline.json) 下跌 `<= 1.0%` |
+| **桌面端单元测试** | 130 个 `.test.mjs` 文件（[desktop/tests/](../../desktop/tests)） | `npm --prefix desktop test` | 0 fail |
 | **桌面打包布局与冒烟** | `app.asar` / `asarUnpacked` / `native` / `runtime` 暂存校验与 HTTP/WS Bridge 进程零泄漏冒烟 | `node desktop/scripts/verify-packaged-layout.mjs --stage-check` & `npm run smoke:desktop` | 布局完整通过；退出后子孙 PID 零残留 |
 | **Playwright Electron E2E** | [真实 Electron 窗口与受控 Agent](../../desktop/tests/e2e/) | `npm --prefix desktop run test:e2e` | 按收集清单核对通过、跳过与重试，另验真实模型 |
 | **Companion 后端冒烟** | Companion 执行后端探测与冒烟 | `npm run companion:backends` | 退出码 `0` |
@@ -170,7 +170,7 @@ npm run eval:bench -- --baseline --json
 npm run test:coverage
 ```
 
-1. **主仓单测（`npm test`）**：覆盖 `tests/` 下 **157 个** 测试文件。在 Windows 上除少数依赖 Linux 内核工具（`bwrap` / `systemd` 等）的用例显式 `skipped` 外，其余应 `0 fail`。
+1. **主仓单测（`npm test`）**：覆盖 `tests/` 下 **207 个** 测试文件。在 Windows 上除少数依赖 Linux 内核工具（`bwrap` / `systemd` 等）的用例显式 `skipped` 外，其余应 `0 fail`。
 2. **协议回归（`npm run test:protocols`）**：运行 `lsp-client`（8 项）、`dap-client`（11 项）、`ast-tools`（11 项）、`extension.integration`（8 项）。若需验证真实外部 LSP/DAP 进程交互，在配置好对应语言服务器与 `debugpy` 后加跑 `npm run test:protocols:live`。
 3. **离线 Eval Benchmark 定量基线对照（`npm run eval:bench -- --baseline --json`）**：必须与 [eval-baseline.json](../../scripts/eval-baseline.json) 逐项对齐，预期总分 `score = 1`（`8/8` 套件，`40/40` 检查项），**0 倒退**：
 
@@ -211,7 +211,7 @@ npm run smoke:desktop
 ```
 
 预期：
-- `desktop` 下 **86 个** 单元测试文件全部通过，无超时或泄漏。
+- `desktop` 下 **130 个** 单元测试文件全部通过，无超时或泄漏。
 - `desktop:build` 成功编译 `equaxis-native`（release）、main/preload（esbuild）与 renderer（Vite），且不触发包体积预算告警（渲染主包 gzip `<= 250 KiB`，`SettingsModal` 原始 `<= 120 KiB`，chunk 数量 `<= 80`，不含 `onig.wasm`）。
 - `verify-packaged-layout.mjs --stage-check` 在临时目录暂存并校验 `app.asar` / `app.asar.unpacked` / `native` / `runtime` 布局通过，且不在 `desktop/build-resources/` 留下脏文件。
 - `smoke:desktop` 完成 HTTP/WS Bridge、`equaxis-native` 通信并验证所有派生的子孙 PID 彻底退出无残留。
@@ -277,7 +277,7 @@ node scripts/generate-sbom.mjs --out-dir "$env:TEMP\equaxis-sbom-qa" --verify
 | `AT-CLI-01` | P0 | CLI 一键安装体检与 JSON 输出 | Node `>= 22.19.0`，已安装依赖 | 执行 `node scripts/equaxis.mjs doctor` 与 `node scripts/equaxis.mjs doctor --json`；再执行 `node scripts/equaxis.mjs status --json` | `doctor` 逐项输出工具链、扩展契约、沙箱与凭据状态；`--json` 输出合法 JSON 无 ANSI 乱码；`status` 返回运行态摘要与默认模型状态 | [tests/cli-subcommands-and-update.test.mjs](../../tests/cli-subcommands-and-update.test.mjs) |
 | `AT-CLI-02` | P0 | 14 个无 `--` 本地子命令与拼写拦截 | 在仓库根目录打开终端 | 1. 依次运行 `equaxis help`、`equaxis help model`、`equaxis config view`、`equaxis protocols verify`、`equaxis resources read equaxis://health`、`equaxis versions list`<br>2. 运行单 token 错拼：`node scripts/equaxis.mjs doctr` 与 `node scripts/equaxis.mjs modle` | 1. 所有本地子命令均在本地处理、**不向大模型发请求**且退出码 `0`<br>2. 错拼单 token（编辑距离 `<= 2`）被拦截，退出码 `2`，提示 `did you mean ...?` 及 `--prompt` 用法 | [tests/cli-subcommands-and-update.test.mjs](../../tests/cli-subcommands-and-update.test.mjs) |
 | `AT-CLI-03` | P0 | `EQUAXIS_AGENT_DIR` / `PI_CODING_AGENT_DIR` 跨端凭据对齐 | 已通过桌面端或 `/login` 配置任一模型 Key（位于 `~/.equaxis/agent/auth.json`） | 1. 不设置环境变量时运行 `node scripts/equaxis.mjs doctor --json`<br>2. 将临时目录设给 `$env:EQUAXIS_AGENT_DIR`（或 `$env:PI_CODING_AGENT_DIR`）放入隔离 `auth.json` 再运行 `model list --json` | 未设置时默认读取 `~/.equaxis/agent/`；设置后一致读取新目录；有有效凭据时不会误报 `"no provider key found"`；项目 `.equaxis/auth.json`（兼容 `.pi/auth.json`）可覆盖全局 | [tests/model-slots.test.mjs](../../tests/model-slots.test.mjs) |
-| `AT-CLI-04` | P0 | 3 档 Runtime Profile、旧配置兼容迁移与按需工具激活 | 分别不传参数、设环境变量、命令行传参及构造旧配置 `"profile": "standard"` | 1. 默认运行 `node scripts/equaxis.mjs doctor --json`<br>2. 设 `$env:EQUAXIS_PROFILE="minimal"` 运行 `doctor --json`<br>3. 带 `--profile full` 与 `--profile=raw` 覆盖运行<br>4. 测试旧配置 `"runtime": { "profile": "standard" }` 合并加载，再传非法值 `--profile invalid_name` | 1. 优先级严格为 `--profile` > `EQUAXIS_PROFILE` > `.equaxis/equaxis.json`（兼容 `.pi/equaxis.json`）<br>2. `raw` 加载 0 个扩展；`minimal` 仅含 `fatal`（`provider`/`reliability`）+ `harness-panel`/`dashboard-command`；`full`（默认）加载全部 35 项且低频工具按 `defaultActive: false` 经 `tool_search` 懒激活<br>3. 旧配置 `"standard"` 经 [src/config/merge.mjs](../../src/config/merge.mjs) 自动迁移为 `"full"`；非法值 fail-closed 非零退出 | [tests/runtime-profiles.test.mjs](../../tests/runtime-profiles.test.mjs)<br>[tests/tool-catalog.test.mjs](../../tests/tool-catalog.test.mjs) |
+| `AT-CLI-04` | P0 | 3 档 Runtime Profile、旧配置兼容迁移与按需工具激活 | 分别不传参数、设环境变量、命令行传参及构造旧配置 `"profile": "standard"` | 1. 默认运行 `node scripts/equaxis.mjs doctor --json`<br>2. 设 `$env:EQUAXIS_PROFILE="minimal"` 运行 `doctor --json`<br>3. 带 `--profile full` 与 `--profile=raw` 覆盖运行<br>4. 测试旧配置 `"runtime": { "profile": "standard" }` 合并加载，再传非法值 `--profile invalid_name` | 1. 优先级严格为 `--profile` > `EQUAXIS_PROFILE` > `.equaxis/equaxis.json`（兼容 `.pi/equaxis.json`）<br>2. `raw` 加载 0 个扩展；`minimal` 仅含 `fatal`（`provider`/`reliability`）+ `harness-panel`/`dashboard-command`；`full`（默认）加载全部 31 项且低频工具按 `defaultActive: false` 经 `tool_search` 懒激活<br>3. 旧配置 `"standard"` 经 [src/config/merge.mjs](../../src/config/merge.mjs) 自动迁移为 `"full"`；非法值 fail-closed 非零退出 | [tests/runtime-profiles.test.mjs](../../tests/runtime-profiles.test.mjs)<br>[tests/tool-catalog.test.mjs](../../tests/tool-catalog.test.mjs) |
 | `AT-CLI-05` | P1 | `fatal` 扩展故障阻断 vs `degrade` 优雅降级 | 复制一份临时扩展注册表或配置禁用某扩展 | 1. 在配置中尝试禁用一个 `degrade` 扩展（如 `browser`）并启动<br>2. 模拟破坏 `fatal` 扩展（`provider` 或 `reliability`）入口后启动 | 1. `degrade` 扩展失效仅记录降级状态，主会话正常可用<br>2. `fatal` 扩展失效时启动器显式报错阻断运行，绝不静默以无治理裸机启动 | [tests/extension-compat.test.mjs](../../tests/extension-compat.test.mjs) |
 | `AT-CLI-06` | P1 | 扩展脚手架 `ext init \| validate \| pack` 闭环 | 准备临时目录 `$env:TEMP\qa-ext` | 1. `node scripts/equaxis.mjs ext init qa-tool --dir "$env:TEMP\qa-ext"`<br>2. `node scripts/equaxis.mjs ext validate "$env:TEMP\qa-ext\qa-tool.ts" --json`<br>3. 在扩展内故意加入超 800 行代码或冲突命令名再执行 `validate`<br>4. 修复后执行 `ext pack` | 1. 生成 `.ts`、`.contract.json`、`.test.mjs` 三件套<br>2. 合规包 `validate` 通过；超 800 行、AST 危险权限越界或命令冲突 fail-closed 报错<br>3. `pack` 生成确定性 `.equaxis-ext.json.gz` 与 SHA-256 摘要 | [tests/cli-ext-toolchain.test.mjs](../../tests/cli-ext-toolchain.test.mjs) |
 | `AT-CLI-07` | P2 | `--mode json / print` 非交互输出 | 已配置可用模型或模拟桩 | 运行 `node scripts/equaxis.mjs --no-banner --mode json -p "只回复 OK"` | `--no-banner` 无 ASCII 启动画；`--mode json` 按行输出结构化事件流且正常退出码 `0` | [tests/cli-slimming.test.mjs](../../tests/cli-slimming.test.mjs) |
@@ -550,11 +550,11 @@ node scripts/generate-sbom.mjs --out-dir "$env:TEMP\equaxis-sbom-qa" --verify
 |---|---|---|---|
 | 静态门禁（10 项棘轮） | `npm run check` | `[ ] Pass  [ ] Fail` | |
 | Desktop Lint & Typecheck | `npm --prefix desktop run lint && npm --prefix desktop run typecheck` | `[ ] Pass  [ ] Fail` | |
-| 主仓单元测试（157 文件） | `npm test` | `[ ] Pass  [ ] Fail`（数量：`___ / ___`） | |
+| 主仓单元测试（207 文件） | `npm test` | `[ ] Pass  [ ] Fail`（数量：`___ / ___`） | |
 | Vendored 扩展测试 | `npm --prefix .pi/extensions/vendor/my-pi-setup test` | `[ ] Pass  [ ] Fail` | |
 | 协议回归 & Eval Baseline | `npm run test:protocols` & `npm run eval:bench -- --baseline --json` | `[ ] Pass  [ ] Fail`（Eval score：`____`） | |
 | Rust Native 单测 & 沙箱实测 | `cargo test` & `Windows live native` | `[ ] Pass  [ ] Fail` | |
-| Desktop 单测（86 文件）& 构建 | `npm --prefix desktop test` & `npm run desktop:build` | `[ ] Pass  [ ] Fail`（数量：`___ / ___`） | |
+| Desktop 单测（130 文件）& 构建 | `npm --prefix desktop test` & `npm run desktop:build` | `[ ] Pass  [ ] Fail`（数量：`___ / ___`） | |
 | 打包态校验 & 无泄漏冒烟 | `verify-packaged-layout.mjs --stage-check` & `npm run smoke:desktop` | `[ ] Pass  [ ] Fail` | |
 | Playwright Electron 窗口 | `npm --prefix desktop run test:e2e` | 通过 / 收集 / 跳过 / 重试 | |
 | 真实模型与实际工具 | [全量测试目录](FULL_TEST_CATALOG.md) 的 LIVE、RUN 和 UX 用例 | 按入口、模型和上游记录分列 | |

@@ -65,12 +65,17 @@ export class LspClient {
     this.pending = new Map();
     this.diagnostics = new Map();
     this.capabilities = null;
+    this.closed = false;
+    this.closeError = null;
     this.transport.onMessage?.((message) => this.handleMessage(message));
-    this.transport.onClose?.(() => {
+    this.transport.onClose?.((reason) => {
       this.closed = true;
+      const suffix = reason instanceof Error && reason.message ? `: ${reason.message}` : "";
+      const closeErr = new Error(`LSP transport closed${suffix}`);
+      this.closeError = closeErr;
       for (const {timer, reject} of this.pending.values()) {
         clearTimeout(timer);
-        reject(new Error("LSP transport closed"));
+        reject(closeErr);
       }
       this.pending.clear();
     });
@@ -81,7 +86,7 @@ export class LspClient {
   }
 
   request(method, params = {}) {
-    if (this.closed) return Promise.reject(new Error("LSP transport closed"));
+    if (this.closed) return Promise.reject(this.closeError ?? new Error("LSP transport closed"));
     const id = this.nextId++;
     const payload = { jsonrpc: "2.0", id, method, params };
     const promise = new Promise((resolve, reject) => {

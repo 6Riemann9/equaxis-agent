@@ -257,8 +257,11 @@ function countActiveExtensions(
         enabled: selection.enabled,
         disabled: selection.disabled ?? (Array.isArray(config?.extensions?.disabled) ? config.extensions.disabled : [])
       }).length;
-    } catch {
-      // 未知 profile 等情况回退到本地统计逻辑
+    } catch (err) {
+      // 未知 profile 等情况回退到本地统计逻辑，输出异常类型便于排障
+      console.warn(
+        `[Equaxis Services] profile extension count fallback (${profile}): ${err instanceof Error ? err.name : "Error"}`
+      );
     }
   }
 

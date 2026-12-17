@@ -476,6 +476,9 @@ export class PiRpcAdapter implements AgentBackend {
     if (!pending || !rpc || typeof rpc.getState !== "function") return;
     this.queuedRecoveryInFlight = true;
     const epochBefore = this.abortEpoch;
+    let preservedFollowUps: string[] = [];
+    let dispatchedPrimary = false;
+    let requeuedFollowUps = false;
     try {
       const st = await rpc.getState().catch(() => null);
       if (
@@ -494,7 +497,7 @@ export class PiRpcAdapter implements AgentBackend {
       this.pendingQueuedRecovery = null;
       const cleared =
         typeof rpc.clearQueue === "function" ? await rpc.clearQueue().catch(() => null) : null;
-      const preservedFollowUps = this.extractPreservedFollowUps(
+      preservedFollowUps = this.extractPreservedFollowUps(
         cleared,
         pending.behavior === "followUp" ? pending.params.message : undefined
       );
@@ -503,11 +506,40 @@ export class PiRpcAdapter implements AgentBackend {
         { ...pending.params, streamingBehavior: undefined },
         true
       );
+      dispatchedPrimary = true;
       if (preservedFollowUps.length > 0) {
+        requeuedFollowUps = true;
         await this.requeuePreservedFollowUps(rpc, preservedFollowUps);
       }
-    } catch {
-      // catch-ok: 滞留队列异步补发失败时保持空闲态，避免未捕获异常
+    } catch (err) {
+      const redacted = fallbackRedactText(
+        err instanceof Error ? err.message : String(err),
+        200,
+        true
+      );
+      console.warn(`[pi-rpc-adapter] recoverStrandedQueuedPromptIfNeeded failed: ${redacted}`);
+      const sameLifecycle =
+        !this.stopping && this.abortEpoch === epochBefore && this.rpc === rpc;
+      if (!dispatchedPrimary && sameLifecycle && !this.pendingQueuedRecovery) {
+        this.pendingQueuedRecovery = pending;
+      }
+      if (
+        !requeuedFollowUps &&
+        preservedFollowUps.length > 0 &&
+        sameLifecycle &&
+        this.isAlive()
+      ) {
+        requeuedFollowUps = true;
+        await this.requeuePreservedFollowUps(rpc, preservedFollowUps);
+      }
+      if (sameLifecycle) {
+        this.emit({
+          sessionId: this.sessionId,
+          type: "system_notice",
+          level: "warn",
+          message: `Queued prompt recovery failed: ${redacted}`
+        });
+      }
     } finally {
       this.queuedRecoveryInFlight = false;
     }

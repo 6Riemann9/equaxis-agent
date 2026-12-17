@@ -144,7 +144,7 @@ function invokeRustRpcOnce(binaryPath, method, params, { spawnImpl = spawn, time
             return;
           }
         } catch {
-          // ignore non-json line
+          // catch-ok: 忽略原生加速器 stdout 中的非 JSON 行输出
         }
       }
     });

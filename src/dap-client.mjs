@@ -80,7 +80,20 @@ export class DapClient {
     this.variableCache = new Map();
     this.breakpoints = new Map();
     this.lastEvaluation = null;
+    this.closed = false;
+    this.closeError = null;
     this.transport.onMessage?.((message) => this.handleMessage(message));
+    this.transport.onClose?.((reason) => {
+      this.closed = true;
+      const suffix = reason instanceof Error && reason.message ? `: ${reason.message}` : "";
+      const closeErr = new Error(`DAP transport closed${suffix}`);
+      this.closeError = closeErr;
+      for (const { timer, reject } of this.pending.values()) {
+        clearTimeout(timer);
+        reject(closeErr);
+      }
+      this.pending.clear();
+    });
   }
 
   send(payload) {
@@ -88,6 +101,9 @@ export class DapClient {
   }
 
   request(command, args = {}) {
+    if (this.closed) {
+      return Promise.reject(this.closeError ?? new Error("DAP transport closed"));
+    }
     const seq = this.seq++;
     const payload = { seq, type: "request", command, arguments: args };
     const promise = new Promise((resolve, reject) => {

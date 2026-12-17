@@ -722,7 +722,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
           }));
         }
       } catch {
-        // 忽略后台预览刷新失败
+        // catch-ok: 编辑器磁盘保存已成功，后台预览刷新失败不回滚主操作
       }
     }
   },

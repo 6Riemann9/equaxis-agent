@@ -1,0 +1,338 @@
+part of 'pa_controller.dart';
+
+/// 认证连接、设备配对、节点/项目/会话导航与模式切换
+extension PaControllerAuthNav on PaController {
+  Future<void> connect() async {
+    if (_token.isEmpty || _relayUrl.isEmpty) return;
+    _isSyncing = true;
+    _safeNotify();
+    await transport.connect(relayUrl: _relayUrl, token: _token);
+  }
+
+  Future<void> connectManual({required String relayUrl, required String token}) async {
+    final cleanRelay = relayUrl.trim().isEmpty ? _relayUrl : relayUrl.trim();
+    final cleanToken = token.trim();
+    if (cleanToken.isEmpty) {
+      _authError = '请输入有效的 PA Token';
+      _safeNotify();
+      return;
+    }
+    final normalizedRelay = PaLocalStore.normalizeRelayUrl(cleanRelay);
+    if (normalizedRelay.isEmpty) {
+      _authError = '请输入有效的 Relay 地址 (http/https)';
+      _safeNotify();
+      return;
+    }
+    final isSwitch = normalizedRelay != _relayUrl || cleanToken != _token;
+    if (isSwitch) {
+      await _resetAccountState(
+        clearPersistedAccount: true,
+        archiveUnsent: _token.isNotEmpty,
+      );
+    }
+    final myAuthGen = _authGen;
+    _authError = '';
+    _relayUrl = normalizedRelay;
+    _token = cleanToken;
+    var savedCreds = false;
+    try {
+      final relayOk = await store.saveRelayUrl(_relayUrl);
+      final tokenOk = await store.saveToken(_token);
+      savedCreds = relayOk && tokenOk;
+    } catch (_) {
+      savedCreds = false;
+    }
+    if (_disposed || _authGen != myAuthGen) return;
+    if (!savedCreds) {
+      _token = '';
+      _authError = '本地凭据保存失败，请检查存储空间或权限后重试';
+      _safeNotify();
+      return;
+    }
+    await _restoreSameTokenArchive();
+    if (_disposed || _authGen != myAuthGen) return;
+    await connect();
+  }
+
+  Future<void> claimPairing({
+    String? relayOverride,
+    String? pairId,
+    String? pairCode,
+    String? deviceName,
+  }) async {
+    final targetRelay = DefaultPaTransportClient.normalizeRelayBase(
+      (relayOverride != null && relayOverride.trim().isNotEmpty) ? relayOverride : _relayUrl,
+    );
+    if (targetRelay.isEmpty) {
+      _authError = '请先填写 Relay 地址';
+      _safeNotify();
+      return;
+    }
+    _pairPollTimer?.cancel();
+    _pairPollTimer = null;
+    _pairPollInFlight = false;
+    _pairGen += 1;
+    final myPairGen = _pairGen;
+    final myAuthGen = _authGen;
+    _authError = '';
+    try {
+      final res = await transport.claimPair(
+        relayUrl: targetRelay,
+        deviceId: _deviceId,
+        deviceName: (deviceName != null && deviceName.trim().isNotEmpty)
+            ? deviceName.trim()
+            : 'Android App',
+        pairId: pairId,
+        pairCode: pairCode,
+      );
+      if (_disposed || _pairGen != myPairGen || _authGen != myAuthGen) return;
+      _relayUrl = targetRelay;
+      await store.saveRelayUrl(_relayUrl);
+      if (_disposed || _pairGen != myPairGen || _authGen != myAuthGen) return;
+      _pendingPair = (
+        pairId: res.pairId,
+        verifyCode: res.verifyCode,
+        relayUrl: targetRelay,
+        statusText: '请在已授权电脑确认本次接入…',
+      );
+      _safeNotify();
+      _startPairPoll(targetRelay, res.pairId, myPairGen);
+    } catch (err) {
+      if (_disposed || _pairGen != myPairGen || _authGen != myAuthGen) return;
+      _pendingPair = null;
+      _authError = err.toString().replaceFirst('Bad state: ', '');
+      _safeNotify();
+    }
+  }
+
+  void _startPairPoll(String targetRelay, String pairId, int pairGen) {
+    _pairPollTimer?.cancel();
+    _pairPollTimer = Timer.periodic(const Duration(milliseconds: 1500), (_) async {
+      if (_disposed ||
+          _pairPollInFlight ||
+          _pairGen != pairGen ||
+          _pendingPair == null ||
+          _pendingPair!.pairId != pairId) {
+        if (_disposed || _pairGen != pairGen || _pendingPair == null || _pendingPair!.pairId != pairId) {
+          _pairPollTimer?.cancel();
+        }
+        return;
+      }
+      _pairPollInFlight = true;
+      try {
+        final st = await transport.readPairStatus(
+          relayUrl: targetRelay,
+          pairId: pairId,
+          deviceId: _deviceId,
+        );
+        if (_disposed || _pairGen != pairGen || _pendingPair?.pairId != pairId) return;
+        if (st.status == 'approved' && st.deviceToken != null && st.deviceToken!.isNotEmpty) {
+          _pairPollTimer?.cancel();
+          _pairPollTimer = null;
+          final hadToken = _token.isNotEmpty;
+          await _resetAccountState(clearPersistedAccount: true, archiveUnsent: hadToken);
+          final myAuthGen = _authGen;
+          _relayUrl = targetRelay;
+          _token = st.deviceToken!;
+          _authError = '';
+          var savedCreds = false;
+          try {
+            final relayOk = await store.saveRelayUrl(_relayUrl);
+            final tokenOk = await store.saveToken(_token);
+            savedCreds = relayOk && tokenOk;
+          } catch (_) {
+            savedCreds = false;
+          }
+          if (_disposed || _authGen != myAuthGen) return;
+          if (!savedCreds) {
+            _token = '';
+            _authError = '本地凭据保存失败，请检查存储空间或权限后重试';
+            _safeNotify();
+            return;
+          }
+          _showNotice('配对成功，正在连接舰队');
+          await connect();
+        } else if (st.status == 'rejected' || st.status == 'expired') {
+          _pairPollTimer?.cancel();
+          _pairPollTimer = null;
+          _pendingPair = null;
+          _authError = st.status == 'rejected' ? '电脑已拒绝本次配对请求' : '配对码已过期，请重新生成';
+          _safeNotify();
+        }
+      } catch (err) {
+        if (_disposed || _pairGen != pairGen || _pendingPair?.pairId != pairId) return;
+        if (err.toString().contains('pair_not_found')) {
+          _pairPollTimer?.cancel();
+          _pairPollTimer = null;
+          _pendingPair = null;
+          _authError = '配对票据已失效，请重试';
+          _safeNotify();
+        }
+      } finally {
+        _pairPollInFlight = false;
+      }
+    });
+  }
+
+  void cancelPendingPair() {
+    _pairGen += 1;
+    _pairPollTimer?.cancel();
+    _pairPollTimer = null;
+    _pairPollInFlight = false;
+    _pendingPair = null;
+    _safeNotify();
+  }
+
+  Future<void> logout() async {
+    final resetFuture = _resetAccountState(
+      clearPersistedAccount: true,
+      archiveUnsent: true,
+    );
+    await Future.wait([transport.disconnect(), resetFuture]);
+    _safeNotify();
+  }
+
+  Future<void> setThemeMode(EquaxisThemeMode mode) async {
+    _themeMode = mode;
+    await store.saveThemeMode(mode);
+    _safeNotify();
+  }
+
+  void setAppForeground(bool visible) {
+    transport.setForeground(visible);
+    if (visible && isAuthenticated) {
+      if (_activeNodeId.isNotEmpty) {
+        _syncNode(_activeNodeId, forceResume: true);
+      }
+      if (transport.currentStatus.phase == PaConnectionPhase.open) {
+        _reconcileOutbox();
+      }
+    }
+  }
+
+  Future<void> selectNode(String nodeId) async {
+    final myAuthGen = _authGen;
+    _navGen += 1;
+    final myNavGen = _navGen;
+    _activeNodeId = nodeId;
+    PaNodeInfo? target;
+    for (final n in _fleet.nodes) {
+      if (n.nodeId == nodeId) target = n;
+    }
+    _manualOfflineNodeId = (target != null && !target.online) ? nodeId : '';
+    _diffOverview = PaDiffOverview(ok: true, cwd: currentCwd, branch: '', files: const []);
+    _diffPatches.clear();
+    _selectedDiffPath = '';
+    _diffLoading = false;
+    _permissionMode = 'default';
+    _selectedModelKey = '';
+    _safeNotify();
+    await store.saveLastNodeId(nodeId);
+    if (_disposed || _authGen != myAuthGen || _navGen != myNavGen) return;
+    if (target?.online == true) _syncNode(nodeId, forceResume: true);
+  }
+
+  Future<void> selectProject(String cwd) async {
+    if (_activeNodeId.isEmpty) return;
+    final myAuthGen = _authGen;
+    _navGen += 1;
+    final myNavGen = _navGen;
+    final nodeId = _activeNodeId;
+    _projByNode[nodeId] = cwd;
+    _sessionByNode.remove(nodeId);
+    _sessionsByNode.remove(nodeId);
+    _diffOverview = PaDiffOverview(ok: true, cwd: cwd, branch: '', files: const []);
+    _diffPatches.clear();
+    _selectedDiffPath = '';
+    _diffLoading = false;
+    _permissionMode = 'default';
+    _selectedModelKey = '';
+    _safeNotify();
+    await store.saveProjByNode(_projByNode);
+    if (_disposed || _authGen != myAuthGen || _navGen != myNavGen) return;
+    await store.saveSessionByNode(_sessionByNode);
+    if (_disposed || _authGen != myAuthGen || _navGen != myNavGen) return;
+    _sendCommand('prewarm', {'cwd': cwd});
+    _syncNode(nodeId);
+  }
+
+  void startNewSession() {
+    if (_activeNodeId.isEmpty) return;
+    _navGen += 1;
+    _sessionByNode.remove(_activeNodeId);
+    _permissionMode = 'default';
+    _selectedModelKey = '';
+    unawaited(store.saveSessionByNode(_sessionByNode));
+    _safeNotify();
+  }
+
+  Future<void> selectSession(PaSessionSummary session) async {
+    if (_activeNodeId.isEmpty) return;
+    final myAuthGen = _authGen;
+    _navGen += 1;
+    final myNavGen = _navGen;
+    final nodeId = _activeNodeId;
+    _sessionByNode[nodeId] = session.sessionId;
+    final th = _ensureThread(nodeId, session.sessionId);
+    th.sessionFile = session.sessionFile;
+    th.cwd = session.cwd;
+    th.loadingHistory = true;
+    final prevCwd = _projByNode[nodeId] ?? '';
+    if (session.cwd.isNotEmpty) {
+      _projByNode[nodeId] = session.cwd;
+    }
+    _safeNotify();
+    if (session.cwd.isNotEmpty && session.cwd != prevCwd) {
+      await store.saveProjByNode(_projByNode);
+      if (_disposed || _authGen != myAuthGen || _navGen != myNavGen) return;
+    }
+    await store.saveSessionByNode(_sessionByNode);
+    if (_disposed || _authGen != myAuthGen || _navGen != myNavGen) return;
+    _sendCommand(
+      'get_session_history',
+      {
+        'sessionId': session.sessionId,
+        if (session.sessionFile.isNotEmpty) 'sessionFile': session.sessionFile,
+        'limit': 40,
+      },
+      sessionId: session.sessionId,
+    );
+  }
+
+  void setSearchQuery(String query) {
+    _searchQuery = query;
+    _safeNotify();
+  }
+
+  void setPermissionMode(String nextMode) {
+    _permissionMode = nextMode;
+    if (activeSessionId.isNotEmpty) {
+      _sendCommand('set_mode', {'sessionId': activeSessionId, 'permissionMode': nextMode});
+    }
+    _safeNotify();
+  }
+
+  void setSelectedModel(String modelKey) {
+    _selectedModelKey = modelKey;
+    if (activeSessionId.isNotEmpty && modelKey.contains('::')) {
+      final idx = modelKey.indexOf('::');
+      _sendCommand('set_model', {
+        'sessionId': activeSessionId,
+        'provider': modelKey.substring(0, idx),
+        'modelId': modelKey.substring(idx + 2),
+      });
+    }
+    _safeNotify();
+  }
+
+  void triggerPrewarm() {
+    if (currentCwd.isEmpty) return;
+    _sendCommand('prewarm', {'cwd': currentCwd});
+  }
+
+  void abortActiveSession() {
+    if (activeSessionId.isEmpty) return;
+    _sendCommand('abort_session', {'sessionId': activeSessionId});
+    _showNotice('已发送中止指令');
+  }
+}

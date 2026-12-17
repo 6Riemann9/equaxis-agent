@@ -33,7 +33,9 @@ test("desktop/package.json 与 playwright.config.ts 正确配置 Electron E2E �
 
 test("desktop/src/main/index.ts 仅在未打包态提供 E2E 隔离环境变量覆盖", () => {
   const mainIndex = readUtf8("desktop/src/main/index.ts");
-  assert.match(mainIndex, /resolveIsTrulyPackaged\s*\(\s*\{[\s\S]*?appIsPackaged:/);
+  const ipcHandlers = readUtf8("desktop/src/main/ipc-handlers.ts");
+  assert.match(ipcHandlers, /resolveIsTrulyPackaged\s*\(\s*\{[\s\S]*?appIsPackaged:/);
+  assert.match(mainIndex, /isTrulyPackagedApp[\s\S]*?from\s+["']\.\/ipc-handlers\.js["']/);
   assert.match(
     mainIndex,
     /function\s+resolveE2eIsolationConfig[\s\S]*?if\s*\(\s*isTrulyPackagedApp\(\)\s*\)/

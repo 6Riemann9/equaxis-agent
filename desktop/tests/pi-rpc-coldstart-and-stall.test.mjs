@@ -450,3 +450,269 @@ test("PiRpcAdapter 在 compaction_start 与 auto_retry_start 期间暂停 TTFT �
   }
   assert.equal(abortCalls, 1, "auto_retry_end 后若仍 0-token 静默应恢复触发中止");
 });
+
+test("P1-2 (场景 1): recoverStrandedQueuedPromptIfNeeded 补发失败后脱敏日志、发 system_notice、精准重入 followUp 并恢复 pendingQueuedRecovery", async (t) => {
+  const origWarn = console.warn;
+  const warnLogs = [];
+  console.warn = (...args) => {
+    warnLogs.push(args.map((a) => String(a)).join(" "));
+  };
+
+  let emitFn = null;
+  let recoveryAttempt = 0;
+  let clearQueueCalls = 0;
+  const followUpRequeues = [];
+  const recoveryDispatches = [];
+  const proc = {
+    pid: 9994,
+    exitCode: null,
+    signalCode: null,
+    stdin: {
+      writable: true,
+      destroyed: false,
+      write() {},
+      destroy() {
+        this.destroyed = true;
+        this.writable = false;
+      }
+    }
+  };
+
+  const adapter = new PiRpcAdapter({
+    repoRoot,
+    ttftTimeoutMs: 5000,
+    streamIdleTimeoutMs: 5000,
+    loadPiModule: async () => ({
+      RpcClient: class {
+        process = proc;
+        onEvent(cb) {
+          emitFn = cb;
+          return () => {
+            emitFn = null;
+          };
+        }
+        getStderr() {
+          return "";
+        }
+        async start() {}
+        async stop() {}
+        async getState() {
+          return { isStreaming: false, pendingMessageCount: 1 };
+        }
+        async clearQueue() {
+          clearQueueCalls += 1;
+          if (clearQueueCalls === 1) {
+            return { followUp: ["pending queued prompt", "later-follow-up"] };
+          }
+          return { followUp: ["pending queued prompt"] };
+        }
+        async prompt(message, _images, streamingBehavior) {
+          if (message === "initial turn") {
+            emitFn?.({ type: "agent_start" });
+            return "started";
+          }
+          if (message === "pending queued prompt" && streamingBehavior === "followUp") {
+            return "queued";
+          }
+          if (streamingBehavior === "followUp") {
+            followUpRequeues.push(message);
+            return "queued";
+          }
+          if (message === "pending queued prompt" && streamingBehavior === undefined) {
+            recoveryAttempt += 1;
+            if (recoveryAttempt === 1) {
+              throw new Error("Prompt dispatch boom sk-leak-9876543210");
+            }
+            recoveryDispatches.push(message);
+            queueMicrotask(() => {
+              emitFn?.({ type: "agent_start" });
+              emitFn?.({ type: "agent_end" });
+              emitFn?.({ type: "agent_settled" });
+            });
+            return "started";
+          }
+          return "started";
+        }
+        async abort() {}
+      }
+    })
+  });
+
+  const events = [];
+  adapter.onEvent((e) => events.push(e));
+  t.after(async () => {
+    console.warn = origWarn;
+    await adapter.stop();
+  });
+
+  await adapter.start({ sessionId: "recover-p1-2-s1", cwd: process.cwd() });
+  await adapter.prompt({ message: "initial turn" });
+  const queuedRes = await adapter.prompt({
+    message: "pending queued prompt",
+    streamingBehavior: "followUp"
+  });
+  assert.equal(queuedRes.disposition, "queued");
+
+  // 触发首次 agent_settled：触发补发但因 rpc.prompt 抛错进入 catch
+  emitFn?.({ type: "agent_end" });
+  emitFn?.({ type: "agent_settled" });
+
+  const deadline1 = Date.now() + 2000;
+  while (
+    Date.now() < deadline1 &&
+    (!events.some((e) => e.type === "system_notice") || followUpRequeues.length < 1)
+  ) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(recoveryAttempt, 1);
+  assert.ok(
+    warnLogs.some((line) => line.includes("recoverStrandedQueuedPromptIfNeeded failed")),
+    "补发失败必须记录 console.warn"
+  );
+  assert.equal(
+    warnLogs.some((line) => line.includes("sk-leak-9876543210")),
+    false,
+    "warn 日志必须经过脱敏"
+  );
+  const notice = events.find((e) => e.type === "system_notice");
+  assert.ok(notice, "补发失败必须向渲染层发出 system_notice");
+  assert.equal(notice.level, "warn");
+  assert.match(notice.message, /^Queued prompt recovery failed:/);
+  assert.equal(notice.message.includes("sk-leak-9876543210"), false);
+  assert.deepEqual(followUpRequeues, ["later-follow-up"]);
+
+  // 再次触发 agent_settled：验证 pendingQueuedRecovery 已真正恢复且不会重复重入 later-follow-up
+  emitFn?.({ type: "agent_settled" });
+  const deadline2 = Date.now() + 2000;
+  while (Date.now() < deadline2 && recoveryDispatches.length < 1) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.deepEqual(recoveryDispatches, ["pending queued prompt"]);
+  assert.deepEqual(followUpRequeues, ["later-follow-up"]);
+});
+
+test("P1-2 (场景 2): recoverStrandedQueuedPromptIfNeeded 补发期间若 abort() 推进世代，catch 阶段不得恢复任务或重入 followUp", async (t) => {
+  const origWarn = console.warn;
+  const warnLogs = [];
+  console.warn = (...args) => {
+    warnLogs.push(args.map((a) => String(a)).join(" "));
+  };
+
+  let emitFn = null;
+  let recoveryPromptCalls = 0;
+  const followUpRequeues = [];
+  let notifyInFlight = null;
+  let rejectInFlight = null;
+  const proc = {
+    pid: 9995,
+    exitCode: null,
+    signalCode: null,
+    stdin: {
+      writable: true,
+      destroyed: false,
+      write() {},
+      destroy() {
+        this.destroyed = true;
+        this.writable = false;
+      }
+    }
+  };
+
+  const adapter = new PiRpcAdapter({
+    repoRoot,
+    ttftTimeoutMs: 5000,
+    streamIdleTimeoutMs: 5000,
+    loadPiModule: async () => ({
+      RpcClient: class {
+        process = proc;
+        onEvent(cb) {
+          emitFn = cb;
+          return () => {
+            emitFn = null;
+          };
+        }
+        getStderr() {
+          return "";
+        }
+        async start() {}
+        async stop() {}
+        async getState() {
+          return { isStreaming: false, pendingMessageCount: 1 };
+        }
+        async clearQueue() {
+          return { followUp: ["pending abort prompt", "stranded-follow-up"] };
+        }
+        async prompt(message, _images, streamingBehavior) {
+          if (message === "initial abort turn") {
+            emitFn?.({ type: "agent_start" });
+            return "started";
+          }
+          if (message === "pending abort prompt" && streamingBehavior === "followUp") {
+            return "queued";
+          }
+          if (streamingBehavior === "followUp") {
+            followUpRequeues.push(message);
+            return "queued";
+          }
+          if (message === "pending abort prompt" && streamingBehavior === undefined) {
+            recoveryPromptCalls += 1;
+            return await new Promise((_resolve, reject) => {
+              rejectInFlight = reject;
+              notifyInFlight?.();
+            });
+          }
+          return "started";
+        }
+        async abort() {
+          emitFn?.({ type: "agent_end" });
+          emitFn?.({ type: "agent_settled" });
+        }
+      }
+    })
+  });
+
+  const events = [];
+  adapter.onEvent((e) => events.push(e));
+  t.after(async () => {
+    console.warn = origWarn;
+    await adapter.stop();
+  });
+
+  await adapter.start({ sessionId: "recover-p1-2-s2", cwd: process.cwd() });
+  await adapter.prompt({ message: "initial abort turn" });
+  await adapter.prompt({ message: "pending abort prompt", streamingBehavior: "followUp" });
+
+  const waitForInFlight = new Promise((resolve) => {
+    notifyInFlight = resolve;
+  });
+  emitFn?.({ type: "agent_end" });
+  emitFn?.({ type: "agent_settled" });
+  await waitForInFlight;
+
+  // 在补发 promise 尚未结束前发起 abort() 推进 abortEpoch，随后让挂起请求带着含密钥错误失败
+  const abortPromise = adapter.abort();
+  rejectInFlight?.(new Error("aborted race error sk-abort-race-123456"));
+  await abortPromise;
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 再触发一次 agent_settled，确认没有复活旧代 pendingQueuedRecovery
+  emitFn?.({ type: "agent_settled" });
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(recoveryPromptCalls, 1, "过时世代被 abort 后不得复活并重发旧请求");
+  assert.deepEqual(followUpRequeues, []);
+  assert.equal(
+    events.some((e) => e.type === "system_notice" && /Queued prompt recovery failed/.test(e.message)),
+    false,
+    "过时世代不应误发恢复失败 system_notice"
+  );
+  assert.ok(warnLogs.some((line) => line.includes("recoverStrandedQueuedPromptIfNeeded failed")));
+  assert.equal(
+    warnLogs.some((line) => line.includes("sk-abort-race-123456")),
+    false
+  );
+});
