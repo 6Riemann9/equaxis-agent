@@ -82,10 +82,14 @@ String stageDisplayLabel(String stage) {
       return '电脑已接收';
     case 'preparing_runtime':
       return '正在准备运行时…';
+    case 'running':
+      return '正在执行…';
     case 'queued':
       return '已加入离线队列';
     case 'bound':
       return '已绑定会话';
+    case 'unknown':
+      return '状态不明';
     case 'failed':
       return '发送失败';
     default:
@@ -100,6 +104,13 @@ class PaController extends ChangeNotifier {
     required this.transport,
     PaRtcChannel? rtcChannel,
     this.commandTimeout = const Duration(seconds: 25),
+    this.statusPollDelays = const [
+      Duration(seconds: 2),
+      Duration(seconds: 4),
+      Duration(seconds: 8),
+      Duration(seconds: 15),
+      Duration(seconds: 30),
+    ],
   }) : _rtcChannel = rtcChannel ?? PaRtcChannel() {
     _frameSub = transport.frames.listen(_handleFrame);
     _statusSub = transport.statusStream.listen(_handleTransportStatus);
@@ -111,6 +122,7 @@ class PaController extends ChangeNotifier {
   final PaTransportClient transport;
   final PaRtcChannel _rtcChannel;
   final Duration commandTimeout;
+  final List<Duration> statusPollDelays;
 
   late final StreamSubscription<Map<String, dynamic>> _frameSub;
   late final StreamSubscription<PaTransportStatus> _statusSub;
@@ -149,7 +161,19 @@ class PaController extends ChangeNotifier {
   final Map<String, List<PaStreamEvent>> _preBindBuffer = {};
   final Map<String, List<PaSessionSummary>> _sessionsByNode = {};
   final Map<String, ({List<PaModelDescriptor> models, String defaultKey})> _modelsByNode = {};
+  static const _reconcilableStages = <String>{
+    'sending',
+    'queued',
+    'received',
+    'preparing_runtime',
+    'running',
+    'bound',
+  };
+
   final Map<String, _PendingCommand> _pendingCmds = {};
+  final Map<String, Timer> _statusPollTimers = {};
+  final Map<String, int> _statusPollAttempts = {};
+  final Set<String> _manualStatusChecks = {};
   final Set<String> _syncedNodes = {};
   final Set<String> _busyApprovalIds = {};
   final Map<String, int> _resolvedApprovalAt = {};
@@ -255,7 +279,18 @@ class PaController extends ChangeNotifier {
       final list = <PaChatMessage>[];
       for (final dt in activeDraftTurns) {
         list.add(dt.userMsg);
-        if (dt.error.isNotEmpty) {
+        if (dt.stage == 'unknown') {
+          list.add(
+            PaChatMessage(
+              id: 'unk_${dt.cmdId}',
+              role: 'system',
+              text: '状态不明：对端未找到该任务记录，请核对后决定是否手动重试',
+              isError: false,
+              retryCmdId: dt.cmdId,
+              timestamp: dt.userMsg.timestamp + 1,
+            ),
+          );
+        } else if (dt.error.isNotEmpty) {
           list.add(
             PaChatMessage(
               id: 'err_${dt.cmdId}',
@@ -284,7 +319,7 @@ class PaController extends ChangeNotifier {
 
   bool get isActiveSessionRunning {
     if (activeThread?.isRunning == true) return true;
-    if (activeDraftTurns.any((t) => t.stage != 'failed')) return true;
+    if (activeDraftTurns.any((t) => t.stage != 'failed' && t.stage != 'unknown')) return true;
     final sid = activeSessionId;
     final node = currentNode;
     if (sid.isNotEmpty && node != null) {
@@ -537,6 +572,8 @@ class PaController extends ChangeNotifier {
     _pairPollInFlight = false;
     _noticeTimer?.cancel();
     _noticeTimer = null;
+    _cancelAllStatusPolls(resetAttempts: true);
+    _manualStatusChecks.clear();
     for (final p in _pendingCmds.values) {
       p.timer?.cancel();
     }
@@ -907,8 +944,13 @@ class PaController extends ChangeNotifier {
 
   void setAppForeground(bool visible) {
     transport.setForeground(visible);
-    if (visible && isAuthenticated && _activeNodeId.isNotEmpty) {
-      _syncNode(_activeNodeId, forceResume: true);
+    if (visible && isAuthenticated) {
+      if (_activeNodeId.isNotEmpty) {
+        _syncNode(_activeNodeId, forceResume: true);
+      }
+      if (transport.currentStatus.phase == PaConnectionPhase.open) {
+        _reconcileOutbox();
+      }
     }
   }
 
@@ -1127,6 +1169,10 @@ class PaController extends ChangeNotifier {
   void retryOutboxCommand(String cmdId) {
     final ob = findOutbox(cmdId);
     if (ob == null) return;
+    _pendingCmds.remove(cmdId)?.timer?.cancel();
+    _cancelStatusPoll(cmdId);
+    _statusPollAttempts.remove(cmdId);
+    _manualStatusChecks.remove(cmdId);
     ob.stage = 'sending';
     ob.error = '';
     unawaited(store.saveOutbox(_outbox));
@@ -1139,7 +1185,7 @@ class PaController extends ChangeNotifier {
         dt.error = '';
       }
     }
-    if (matchedDraft == null && ob.sessionId.isNotEmpty) {
+    if (ob.sessionId.isNotEmpty) {
       _ensureThread(ob.nodeId, ob.sessionId)
           .messages
           .removeWhere((m) => m.retryCmdId == cmdId);
@@ -1170,7 +1216,186 @@ class PaController extends ChangeNotifier {
   }
 
   void checkDispatchStatus(String cmdId) {
-    _sendCommand('dispatch_status', {'cmdId': cmdId}, checkCmdId: cmdId);
+    final ob = findOutbox(cmdId);
+    final targetNodeId = (ob != null && ob.nodeId.isNotEmpty) ? ob.nodeId : _activeNodeId;
+    if (targetNodeId.isEmpty) return;
+    _cancelStatusPoll(cmdId);
+    _statusPollAttempts.remove(cmdId);
+    _manualStatusChecks.add(cmdId);
+    _sendRawCommand(
+      cmdId: _nextCmdId(),
+      action: 'dispatch_status',
+      nodeId: targetNodeId,
+      payload: {'cmdId': cmdId},
+      sessionId: ob?.sessionId ?? '',
+      cwd: ob?.cwd ?? currentCwd,
+      navGen: _navGen,
+      checkCmdId: cmdId,
+    );
+  }
+
+  void _cancelStatusPoll(String cmdId) {
+    _statusPollTimers.remove(cmdId)?.cancel();
+  }
+
+  void _cancelAllStatusPolls({bool resetAttempts = false}) {
+    for (final t in _statusPollTimers.values) {
+      t.cancel();
+    }
+    _statusPollTimers.clear();
+    if (resetAttempts) {
+      _statusPollAttempts.clear();
+    }
+  }
+
+  bool _isNodeOnlineForReconcile(String nodeId) {
+    if (nodeId.isEmpty) return false;
+    for (final n in _fleet.nodes) {
+      if (n.nodeId == nodeId) return n.online;
+    }
+    return false;
+  }
+
+  bool _hasInFlightStatusCheck(String cmdId) {
+    if (_statusPollTimers.containsKey(cmdId)) return true;
+    for (final p in _pendingCmds.values) {
+      if (p.action == 'dispatch_status' && p.checkCmdId == cmdId) return true;
+    }
+    return false;
+  }
+
+  void _reconcileOutbox({Set<String>? nodeIds}) {
+    if (_disposed || !isAuthenticated || transport.currentStatus.phase != PaConnectionPhase.open) {
+      return;
+    }
+    for (final ob in List<PaOutboxItem>.from(_outbox)) {
+      if (nodeIds != null && !nodeIds.contains(ob.nodeId)) continue;
+      if (!_reconcilableStages.contains(ob.stage)) continue;
+      if (!_isNodeOnlineForReconcile(ob.nodeId)) continue;
+      if (_hasInFlightStatusCheck(ob.cmdId)) continue;
+      _sendRawCommand(
+        cmdId: _nextCmdId(),
+        action: 'dispatch_status',
+        nodeId: ob.nodeId,
+        payload: {'cmdId': ob.cmdId},
+        sessionId: ob.sessionId,
+        cwd: ob.cwd,
+        navGen: _navGen,
+        checkCmdId: ob.cmdId,
+      );
+    }
+  }
+
+  void _scheduleStatusPoll(String checkId, String targetNodeId) {
+    _cancelStatusPoll(checkId);
+    if (_disposed || !isAuthenticated || statusPollDelays.isEmpty) return;
+    final ob = findOutbox(checkId);
+    if (ob == null || !_reconcilableStages.contains(ob.stage)) return;
+    final attempt = _statusPollAttempts[checkId] ?? 0;
+    if (attempt >= statusPollDelays.length) return;
+    final myAuthGen = _authGen;
+    _statusPollTimers[checkId] = Timer(statusPollDelays[attempt], () {
+      _statusPollTimers.remove(checkId);
+      if (_disposed || _authGen != myAuthGen || !isAuthenticated) return;
+      if (transport.currentStatus.phase != PaConnectionPhase.open) return;
+      final currentOb = findOutbox(checkId);
+      if (currentOb == null || !_reconcilableStages.contains(currentOb.stage)) return;
+      final nodeId = currentOb.nodeId.isNotEmpty ? currentOb.nodeId : targetNodeId;
+      if (!_isNodeOnlineForReconcile(nodeId)) return;
+      _statusPollAttempts[checkId] = attempt + 1;
+      _sendRawCommand(
+        cmdId: _nextCmdId(),
+        action: 'dispatch_status',
+        nodeId: nodeId,
+        payload: {'cmdId': checkId},
+        sessionId: currentOb.sessionId,
+        cwd: currentOb.cwd,
+        navGen: _navGen,
+        checkCmdId: checkId,
+      );
+    });
+  }
+
+  ({PaThreadState thread, PaDraftTurn? draft, PaOutboxItem? outbox}) _bindOutboxToSession({
+    required String cmdId,
+    required String nodeId,
+    required String sessionId,
+    String turnId = '',
+    String sessionFile = '',
+    String cwd = '',
+    String stage = 'bound',
+    bool removeFromOutbox = false,
+  }) {
+    final ob = findOutbox(cmdId);
+    if (ob != null) {
+      if (removeFromOutbox) {
+        _outbox.removeWhere((x) => x.cmdId == cmdId);
+      } else {
+        ob.sessionId = sessionId;
+        if (turnId.isNotEmpty) ob.turnId = turnId;
+        ob.stage = stage;
+        ob.error = '';
+      }
+      unawaited(store.saveOutbox(_outbox));
+    }
+
+    PaDraftTurn? dt;
+    final dtIdx = _draftTurns.indexWhere((t) => t.cmdId == cmdId);
+    if (dtIdx >= 0) {
+      dt = _draftTurns.removeAt(dtIdx);
+    }
+
+    final th = _ensureThread(nodeId, sessionId);
+    th.messages.removeWhere((m) => m.retryCmdId == cmdId);
+    if (sessionFile.isNotEmpty) th.sessionFile = sessionFile;
+    if (cwd.isNotEmpty) th.cwd = cwd;
+
+    final uMsg = dt?.userMsg ??
+        _pendingCmds[cmdId]?.userMsg ??
+        (ob != null
+            ? PaChatMessage(
+                id: ob.userMsgId,
+                role: 'user',
+                text: ob.prompt,
+                timestamp: ob.createdAt,
+                cmdId: ob.cmdId,
+              )
+            : null);
+    if (uMsg != null && !th.messages.any((m) => m.id == uMsg.id)) {
+      final insertIdx =
+          th.messages.indexWhere((m) => m.role == 'assistant' && m.timestamp >= uMsg.timestamp - 2000);
+      if (insertIdx >= 0) {
+        th.messages.insert(insertIdx, uMsg);
+      } else {
+        th.messages.add(uMsg);
+      }
+      _persistTailCache();
+    }
+
+    if (turnId.isNotEmpty) {
+      final buffered = _preBindBuffer.remove(turnId);
+      if (buffered != null) {
+        for (final ev in buffered) {
+          onNodeEvent(
+            nodeId,
+            PaStreamEvent.fromJson({...ev.raw, 'sessionId': sessionId}),
+          );
+        }
+      }
+    }
+
+    final stayOnDraft = dt != null
+        ? (dt.navGen == _navGen && dt.cwd.toLowerCase() == currentCwd.toLowerCase())
+        : (activeSessionId.isEmpty &&
+            ob != null &&
+            ob.nodeId == nodeId &&
+            ob.cwd.toLowerCase() == currentCwd.toLowerCase());
+    if (stayOnDraft && nodeId == _activeNodeId) {
+      _sessionByNode[nodeId] = sessionId;
+      unawaited(store.saveSessionByNode(_sessionByNode));
+    }
+
+    return (thread: th, draft: dt, outbox: ob);
   }
 
   void resolveApproval({
@@ -1198,6 +1423,24 @@ class PaController extends ChangeNotifier {
 
   void dropOfflineItem(String id) {
     transport.sendFrame({'type': 'drop_offline_item', 'id': id});
+    _pendingCmds.remove(id)?.timer?.cancel();
+    _cancelStatusPoll(id);
+    _statusPollAttempts.remove(id);
+    _manualStatusChecks.remove(id);
+    final ob = findOutbox(id);
+    if (ob != null && ob.sessionId.isNotEmpty) {
+      _ensureThread(ob.nodeId, ob.sessionId)
+          .messages
+          .removeWhere((m) => m.retryCmdId == id);
+    }
+    _outbox.removeWhere((x) => x.cmdId == id);
+    _draftTurns.removeWhere((t) => t.cmdId == id);
+    _fleet = PaFleetState(
+      nodes: _fleet.nodes,
+      offlineQueue: _fleet.offlineQueue.where((q) => q.id != id).toList(),
+    );
+    unawaited(store.saveOutbox(_outbox));
+    _safeNotify();
   }
 
   void loadDiff() {
@@ -1404,17 +1647,21 @@ class PaController extends ChangeNotifier {
       unawaited(transport.disconnect());
     } else if (st.phase == PaConnectionPhase.open) {
       _syncedNodes.clear();
+      _cancelAllStatusPolls(resetAttempts: true);
+      _pendingCmds.removeWhere((_, p) {
+        if (p.action == 'dispatch_status') {
+          p.timer?.cancel();
+          return true;
+        }
+        return false;
+      });
       if (_activeNodeId.isNotEmpty) {
         final node = currentNode;
         if (node?.online == true) {
           _syncNode(_activeNodeId, forceResume: true);
         }
       }
-      for (final ob in _outbox) {
-        if (ob.stage == 'sending' && ob.nodeId == _activeNodeId) {
-          _sendCommand('dispatch_status', {'cmdId': ob.cmdId}, checkCmdId: ob.cmdId);
-        }
-      }
+      _reconcileOutbox();
     }
     _safeNotify();
   }
@@ -1459,6 +1706,7 @@ class PaController extends ChangeNotifier {
     if (_disposed || !isAuthenticated) return;
     final type = frame['type']?.toString() ?? '';
     if (type == 'fleet_state') {
+      final prevOnline = _fleet.nodes.where((n) => n.online).map((n) => n.nodeId).toSet();
       _isSyncing = false;
       _fleet = PaFleetState.fromJson(frame);
       _pickActiveNode();
@@ -1487,6 +1735,11 @@ class PaController extends ChangeNotifier {
       final node = currentNode;
       if (node != null && node.online && !_syncedNodes.contains(node.nodeId)) {
         _syncNode(node.nodeId, forceResume: true);
+      }
+      final newlyOnline =
+          _fleet.nodes.where((n) => n.online && !prevOnline.contains(n.nodeId)).map((n) => n.nodeId).toSet();
+      if (newlyOnline.isNotEmpty) {
+        _reconcileOutbox(nodeIds: newlyOnline);
       }
       _safeNotify();
       return;
@@ -1619,61 +1872,15 @@ class PaController extends ChangeNotifier {
     if (sid.isEmpty || nodeId.isEmpty) return;
 
     _pendingCmds[cmdId]?.timer?.cancel();
-    final ob = findOutbox(cmdId);
-    if (ob != null) {
-      ob.sessionId = sid;
-      ob.turnId = turnId;
-      ob.stage = 'bound';
-      ob.error = '';
-      unawaited(store.saveOutbox(_outbox));
-    }
-
-    PaDraftTurn? dt;
-    final dtIdx = _draftTurns.indexWhere((t) => t.cmdId == cmdId);
-    if (dtIdx >= 0) {
-      dt = _draftTurns.removeAt(dtIdx);
-    }
-
-    final th = _ensureThread(nodeId, sid);
-    final sFile = frame['sessionFile']?.toString() ?? '';
-    final cwd = frame['cwd']?.toString() ?? '';
-    if (sFile.isNotEmpty) th.sessionFile = sFile;
-    if (cwd.isNotEmpty) th.cwd = cwd;
-
-    final uMsg = dt?.userMsg ?? _pendingCmds[cmdId]?.userMsg;
-    if (uMsg != null && !th.messages.any((m) => m.id == uMsg.id)) {
-      final insertIdx =
-          th.messages.indexWhere((m) => m.role == 'assistant' && m.timestamp >= uMsg.timestamp - 2000);
-      if (insertIdx >= 0) {
-        th.messages.insert(insertIdx, uMsg);
-      } else {
-        th.messages.add(uMsg);
-      }
-      _persistTailCache();
-    }
-
-    if (turnId.isNotEmpty) {
-      final buffered = _preBindBuffer.remove(turnId);
-      if (buffered != null) {
-        for (final ev in buffered) {
-          onNodeEvent(
-            nodeId,
-            PaStreamEvent.fromJson({...ev.raw, 'sessionId': sid}),
-          );
-        }
-      }
-    }
-
-    final stayOnDraft = dt != null
-        ? (dt.navGen == _navGen && dt.cwd.toLowerCase() == currentCwd.toLowerCase())
-        : (activeSessionId.isEmpty &&
-            ob != null &&
-            ob.nodeId == nodeId &&
-            ob.cwd.toLowerCase() == currentCwd.toLowerCase());
-    if (stayOnDraft && nodeId == _activeNodeId) {
-      _sessionByNode[nodeId] = sid;
-      unawaited(store.saveSessionByNode(_sessionByNode));
-    }
+    _bindOutboxToSession(
+      cmdId: cmdId,
+      nodeId: nodeId,
+      sessionId: sid,
+      turnId: turnId,
+      sessionFile: frame['sessionFile']?.toString() ?? '',
+      cwd: frame['cwd']?.toString() ?? '',
+      stage: 'bound',
+    );
     if (cmdId.isNotEmpty && _pendingCmds.containsKey(cmdId)) {
       _pendingCmds[cmdId]!.boundShown = true;
     }
@@ -1681,6 +1888,9 @@ class PaController extends ChangeNotifier {
   }
 
   void _onDispatchError(String nodeId, String cmdId, String prevSid, String error) {
+    _cancelStatusPoll(cmdId);
+    _statusPollAttempts.remove(cmdId);
+    _manualStatusChecks.remove(cmdId);
     final ob = findOutbox(cmdId);
     if (ob != null) {
       ob.stage = 'failed';
@@ -1805,30 +2015,189 @@ class PaController extends ChangeNotifier {
     }
 
     if (action == 'dispatch_status') {
-      final checkId = data['cmdId']?.toString() ?? req?.checkCmdId ?? '';
-      if (checkId.isEmpty) return;
-      final st = data['status']?.toString() ?? 'unknown';
-      if (st == 'completed') {
-        _outbox.removeWhere((x) => x.cmdId == checkId);
-        unawaited(store.saveOutbox(_outbox));
-        _draftTurns.removeWhere((t) => t.cmdId == checkId);
-        _showNotice('核对结果：任务已完成');
-      } else if (st == 'failed') {
-        _onDispatchError(
-          nodeId,
-          checkId,
-          req?.sessionId ?? '',
-          data['error']?.toString() ?? '对端执行失败',
-        );
-      } else if (st == 'running' || st == 'preparing_runtime' || st == 'received') {
-        final ob = findOutbox(checkId);
-        if (ob != null) {
-          ob.stage = st;
-          unawaited(store.saveOutbox(_outbox));
+      if (cmdId.isNotEmpty && req == null) return;
+      String firstNonEmpty(List<dynamic> candidates) {
+        for (final c in candidates) {
+          final s = c?.toString().trim() ?? '';
+          if (s.isNotEmpty) return s;
         }
-        _showNotice('核对结果：${stageDisplayLabel(st)}');
+        return '';
+      }
+
+      final resultMap = data['result'] is Map
+          ? (data['result'] as Map).map((k, v) => MapEntry(k.toString(), v))
+          : const <String, dynamic>{};
+      final checkId = firstNonEmpty([data['cmdId'], req?.checkCmdId]);
+      if (checkId.isEmpty) return;
+      final isManual = _manualStatusChecks.remove(checkId);
+      if (!ok) {
+        final err = frame['error']?.toString() ?? '';
+        if (isManual) {
+          _showNotice(err.isNotEmpty ? '核对失败：$err' : '核对失败，请稍后重试');
+        }
+        _safeNotify();
+        return;
+      }
+
+      final st = data['status']?.toString() ?? 'unknown';
+      final ob = findOutbox(checkId);
+      final targetNodeId = (ob != null && ob.nodeId.isNotEmpty) ? ob.nodeId : nodeId;
+      final sid = firstNonEmpty([data['sessionId'], resultMap['sessionId'], ob?.sessionId, req?.sessionId]);
+      final turnId = firstNonEmpty([data['turnId'], ob?.turnId]);
+      final sFile = firstNonEmpty([data['sessionFile'], resultMap['sessionFile'], ob?.sessionFile]);
+      final cwd = firstNonEmpty([data['cwd'], resultMap['cwd'], ob?.cwd]);
+
+      if (st == 'completed') {
+        _cancelStatusPoll(checkId);
+        _statusPollAttempts.remove(checkId);
+        if (sid.isNotEmpty) {
+          final bound = _bindOutboxToSession(
+            cmdId: checkId,
+            nodeId: targetNodeId,
+            sessionId: sid,
+            turnId: turnId,
+            sessionFile: sFile,
+            cwd: cwd,
+            removeFromOutbox: true,
+          );
+          bound.thread.isRunning = false;
+          bound.thread.loadingHistory = true;
+          _sendRawCommand(
+            cmdId: _nextCmdId(),
+            action: 'get_session_history',
+            nodeId: targetNodeId,
+            sessionId: sid,
+            cwd: cwd,
+            navGen: _navGen,
+            payload: {
+              'sessionId': sid,
+              if (bound.thread.sessionFile.isNotEmpty) 'sessionFile': bound.thread.sessionFile,
+              'limit': 40,
+            },
+          );
+        } else {
+          _outbox.removeWhere((x) => x.cmdId == checkId);
+          unawaited(store.saveOutbox(_outbox));
+          _draftTurns.removeWhere((t) => t.cmdId == checkId);
+        }
+        if (isManual) {
+          _showNotice('核对结果：任务已完成');
+        }
+      } else if (st == 'failed') {
+        final failedErr = firstNonEmpty([data['error'], resultMap['error']]);
+        _onDispatchError(
+          targetNodeId,
+          checkId,
+          sid,
+          failedErr.isNotEmpty ? failedErr : '对端执行失败',
+        );
+        return;
+      } else if (st == 'running' ||
+          st == 'preparing_runtime' ||
+          st == 'received' ||
+          st == 'queued' ||
+          st == 'bound') {
+        if (sid.isNotEmpty) {
+          final bound = _bindOutboxToSession(
+            cmdId: checkId,
+            nodeId: targetNodeId,
+            sessionId: sid,
+            turnId: turnId,
+            sessionFile: sFile,
+            cwd: cwd,
+            stage: st,
+          );
+          if (st == 'running' || st == 'bound') {
+            bound.thread.isRunning = true;
+          }
+          if (!bound.thread.loadedOnce && !bound.thread.loadingHistory) {
+            bound.thread.loadingHistory = true;
+            _sendRawCommand(
+              cmdId: _nextCmdId(),
+              action: 'get_session_history',
+              nodeId: targetNodeId,
+              sessionId: sid,
+              cwd: cwd,
+              navGen: _navGen,
+              payload: {
+                'sessionId': sid,
+                if (bound.thread.sessionFile.isNotEmpty) 'sessionFile': bound.thread.sessionFile,
+                'limit': 40,
+              },
+            );
+          }
+        } else {
+          if (ob != null) {
+            ob.stage = st;
+            ob.error = '';
+            unawaited(store.saveOutbox(_outbox));
+          }
+          for (final dt in _draftTurns) {
+            if (dt.cmdId == checkId && dt.stage != 'bound') {
+              dt.stage = st;
+              dt.error = '';
+            }
+          }
+        }
+        _scheduleStatusPoll(checkId, targetNodeId);
+        if (isManual) {
+          _showNotice('核对结果：${stageDisplayLabel(st)}');
+        }
       } else {
-        _showNotice('核对结果：未找到记录，可点击重试');
+        _cancelStatusPoll(checkId);
+        _statusPollAttempts.remove(checkId);
+        final inOfflineQueue = _fleet.offlineQueue.any(
+          (q) => q.id == checkId && (q.nodeId.isEmpty || targetNodeId.isEmpty || q.nodeId == targetNodeId),
+        );
+        if (inOfflineQueue) {
+          if (ob != null) {
+            ob.stage = 'queued';
+            ob.error = '';
+            unawaited(store.saveOutbox(_outbox));
+          }
+          for (final dt in _draftTurns) {
+            if (dt.cmdId == checkId) {
+              dt.stage = 'queued';
+              dt.error = '';
+            }
+          }
+          _scheduleStatusPoll(checkId, targetNodeId);
+          if (isManual) {
+            _showNotice('核对结果：仍在离线队列等待节点接收');
+          }
+        } else {
+          if (ob != null) {
+            ob.stage = 'unknown';
+            ob.error = '对端未找到该任务记录';
+            unawaited(store.saveOutbox(_outbox));
+          }
+          PaDraftTurn? draft;
+          for (final dt in _draftTurns) {
+            if (dt.cmdId == checkId) {
+              draft = dt;
+              dt.stage = 'unknown';
+              dt.error = '';
+            }
+          }
+          if (draft == null && sid.isNotEmpty) {
+            final th = _ensureThread(targetNodeId, sid);
+            if (!th.messages.any((m) => m.id == 'unk_$checkId')) {
+              th.messages.add(
+                PaChatMessage(
+                  id: 'unk_$checkId',
+                  role: 'system',
+                  text: '状态不明：对端未找到该任务记录，请核对后决定是否手动重试',
+                  isError: false,
+                  retryCmdId: checkId,
+                  timestamp: DateTime.now().millisecondsSinceEpoch,
+                ),
+              );
+            }
+          }
+          if (isManual) {
+            _showNotice('核对结果：未找到记录，可点击重试');
+          }
+        }
       }
       _safeNotify();
       return;
@@ -1895,6 +2264,9 @@ class PaController extends ChangeNotifier {
       }
       final sid = data['sessionId']?.toString() ?? '';
       if (ok && sid.isNotEmpty) {
+        _cancelStatusPoll(cmdId);
+        _statusPollAttempts.remove(cmdId);
+        _manualStatusChecks.remove(cmdId);
         _draftTurns.removeWhere((t) => t.cmdId == cmdId);
         _outbox.removeWhere((x) => x.cmdId == cmdId);
         unawaited(store.saveOutbox(_outbox));
@@ -2127,8 +2499,30 @@ class PaController extends ChangeNotifier {
         _persistTailCache();
         return;
       case 'agent_end':
+        th.isRunning = false;
         for (final m in th.messages) {
           m.streaming = false;
+        }
+        if (ev.sessionId.isNotEmpty) {
+          final doneIds = _outbox
+              .where(
+                (x) =>
+                    x.nodeId == nodeId &&
+                    x.sessionId == ev.sessionId &&
+                    (x.stage == 'bound' || x.stage == 'running'),
+              )
+              .map((x) => x.cmdId)
+              .toSet();
+          if (doneIds.isNotEmpty) {
+            for (final id in doneIds) {
+              _cancelStatusPoll(id);
+              _statusPollAttempts.remove(id);
+              _manualStatusChecks.remove(id);
+            }
+            _outbox.removeWhere((x) => doneIds.contains(x.cmdId));
+            _draftTurns.removeWhere((t) => doneIds.contains(t.cmdId));
+            unawaited(store.saveOutbox(_outbox));
+          }
         }
         _persistTailCache();
         return;
@@ -2199,6 +2593,8 @@ class PaController extends ChangeNotifier {
     _disposed = true;
     _pairPollTimer?.cancel();
     _noticeTimer?.cancel();
+    _cancelAllStatusPolls(resetAttempts: true);
+    _manualStatusChecks.clear();
     for (final p in _pendingCmds.values) {
       p.timer?.cancel();
     }

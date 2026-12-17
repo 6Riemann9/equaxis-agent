@@ -384,19 +384,19 @@ class _ChatScreenState extends State<ChatScreen> {
                         stageDisplayLabel(ob.stage),
                         style: TextStyle(
                           fontSize: 11,
-                          color: ob.stage == 'failed' ? p.danger : p.textMuted,
+                          color: ob.stage == 'failed'
+                              ? p.danger
+                              : (ob.stage == 'unknown' ? p.warn : p.textMuted),
                         ),
                       ),
-                      if (ob.stage == 'sending' || ob.stage == 'failed') ...[
-                        const SizedBox(width: 6),
-                        GestureDetector(
-                          onTap: () => c.checkDispatchStatus(ob.cmdId),
-                          child: Text(
-                            '核对',
-                            style: TextStyle(fontSize: 11, color: p.accent, fontWeight: FontWeight.w600),
-                          ),
+                      const SizedBox(width: 6),
+                      GestureDetector(
+                        onTap: () => c.checkDispatchStatus(ob.cmdId),
+                        child: Text(
+                          '核对',
+                          style: TextStyle(fontSize: 11, color: p.accent, fontWeight: FontWeight.w600),
                         ),
-                      ],
+                      ),
                     ],
                   ),
                 ),

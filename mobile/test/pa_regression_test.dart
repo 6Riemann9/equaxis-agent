@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:equaxis_mobile/main.dart';
+import 'package:equaxis_mobile/models/pa_protocol.dart';
 import 'package:equaxis_mobile/state/pa_controller.dart';
 import 'package:equaxis_mobile/storage/local_store.dart';
 import 'package:equaxis_mobile/transport/pa_transport.dart';
@@ -492,6 +493,544 @@ void main() {
       ctrl.cancelPendingPair();
       expect(ctrl.pendingPair, isNull);
       expect(ctrl.isAuthenticated, isFalse);
+    });
+  });
+
+  group('#243-05 断线重连后 dispatch_status 状态核对与收敛', () {
+    test('重连后对非终态 outbox（含非当前节点）按原 nodeId 对账；节点维持 online 不重复查；不重查 failed/unknown', () async {
+      final kv = MemoryKvBackend();
+      final store = PaLocalStore(kv);
+      await store.saveRelayUrl('https://relay.local');
+      await store.saveToken('eqdv_reconcile_multi');
+      await store.saveLastNodeId('win-1');
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await store.saveOutbox([
+        PaOutboxItem(
+          cmdId: 'cmd_q',
+          nodeId: 'win-1',
+          cwd: 'C:/work/projA',
+          sessionId: '',
+          sessionFile: '',
+          prompt: 'q',
+          permissionMode: 'default',
+          userMsgId: 'u_q',
+          createdAt: now - 6000,
+          stage: 'queued',
+        ),
+        PaOutboxItem(
+          cmdId: 'cmd_r',
+          nodeId: 'win-1',
+          cwd: 'C:/work/projA',
+          sessionId: '',
+          sessionFile: '',
+          prompt: 'r',
+          permissionMode: 'default',
+          userMsgId: 'u_r',
+          createdAt: now - 5000,
+          stage: 'received',
+        ),
+        PaOutboxItem(
+          cmdId: 'cmd_p',
+          nodeId: 'win-2',
+          cwd: 'D:/repo',
+          sessionId: '',
+          sessionFile: '',
+          prompt: 'p',
+          permissionMode: 'default',
+          userMsgId: 'u_p',
+          createdAt: now - 4000,
+          stage: 'preparing_runtime',
+        ),
+        PaOutboxItem(
+          cmdId: 'cmd_run',
+          nodeId: 'win-2',
+          cwd: 'D:/repo',
+          sessionId: '',
+          sessionFile: '',
+          prompt: 'run',
+          permissionMode: 'default',
+          userMsgId: 'u_run',
+          createdAt: now - 3000,
+          stage: 'running',
+        ),
+        PaOutboxItem(
+          cmdId: 'cmd_b',
+          nodeId: 'win-1',
+          cwd: 'C:/work/projA',
+          sessionId: 'sess_b',
+          sessionFile: '',
+          prompt: 'b',
+          permissionMode: 'default',
+          userMsgId: 'u_b',
+          createdAt: now - 2000,
+          stage: 'bound',
+        ),
+        PaOutboxItem(
+          cmdId: 'cmd_f',
+          nodeId: 'win-1',
+          cwd: 'C:/work/projA',
+          sessionId: '',
+          sessionFile: '',
+          prompt: 'f',
+          permissionMode: 'default',
+          userMsgId: 'u_f',
+          createdAt: now - 1000,
+          stage: 'failed',
+        ),
+        PaOutboxItem(
+          cmdId: 'cmd_u',
+          nodeId: 'win-1',
+          cwd: 'C:/work/projA',
+          sessionId: '',
+          sessionFile: '',
+          prompt: 'u',
+          permissionMode: 'default',
+          userMsgId: 'u_u',
+          createdAt: now,
+          stage: 'unknown',
+        ),
+      ]);
+
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      Map<String, dynamic> twoOnlineNodesFleet() => {
+            'type': 'fleet_state',
+            'nodes': [
+              {
+                'nodeId': 'win-1',
+                'name': '主机1',
+                'platform': 'win32',
+                'online': true,
+                'projects': [
+                  {'name': 'projA', 'path': 'C:/work/projA'},
+                ],
+              },
+              {
+                'nodeId': 'win-2',
+                'name': '主机2',
+                'platform': 'win32',
+                'online': true,
+                'projects': [
+                  {'name': 'repo', 'path': 'D:/repo'},
+                ],
+              },
+            ],
+            'offlineQueue': [],
+          };
+
+      transport.emitFrame(twoOnlineNodesFleet());
+      await pumpEventQueue();
+
+      final checks = transport.sentFrames.where((f) => f['action'] == 'dispatch_status').toList();
+      final byCmd = {for (final c in checks) c['payload']['cmdId']: c['nodeId']};
+      expect(byCmd['cmd_q'], 'win-1');
+      expect(byCmd['cmd_r'], 'win-1');
+      expect(byCmd['cmd_p'], 'win-2');
+      expect(byCmd['cmd_run'], 'win-2');
+      expect(byCmd['cmd_b'], 'win-1');
+      expect(byCmd.containsKey('cmd_f'), isFalse);
+      expect(byCmd.containsKey('cmd_u'), isFalse);
+
+      // 节点保持 online:true -> true 收到普通 fleet_state 心跳广播时不重复发送 dispatch_status
+      transport.sentFrames.clear();
+      transport.emitFrame(twoOnlineNodesFleet());
+      await pumpEventQueue();
+      expect(transport.sentFrames.where((f) => f['action'] == 'dispatch_status'), isEmpty);
+
+      // 再次断线重连仍会发起新一轮 dispatch_status 对账
+      transport.sentFrames.clear();
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.closed));
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.open));
+      await pumpEventQueue();
+      final checks2 = transport.sentFrames.where((f) => f['action'] == 'dispatch_status').toList();
+      expect(checks2.length, 5);
+    });
+
+    test('ok:false 不覆写为 unknown；running 退避轮询直至 completed（含嵌套 result）绑定会话并拉取历史', () async {
+      final kv = MemoryKvBackend();
+      final store = PaLocalStore(kv);
+      await store.saveRelayUrl('https://relay.local');
+      await store.saveToken('eqdv_poll_complete');
+
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(
+        store: store,
+        transport: transport,
+        statusPollDelays: const [
+          Duration(milliseconds: 15),
+          Duration(milliseconds: 15),
+        ],
+      );
+      addTearDown(ctrl.dispose);
+
+      emitTwoProjectFleet(transport);
+      await pumpEventQueue();
+      await ctrl.dispatchPrompt('build feature X');
+
+      final sentDispatch = transport.sentFrames.lastWhere((f) => f['action'] == 'dispatch_task');
+      final promptCmdId = sentDispatch['cmdId'] as String;
+      transport.emitFrame({
+        'type': 'dispatch_ack',
+        'cmdId': promptCmdId,
+        'nodeId': 'win-1',
+        'stage': 'received',
+      });
+      await pumpEventQueue();
+      expect(ctrl.outbox.first.stage, 'received');
+
+      // 断线再重连 -> 自动发 dispatch_status
+      transport.sentFrames.clear();
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.closed));
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.open));
+      await pumpEventQueue();
+
+      final check1 = transport.sentFrames.lastWhere((f) => f['action'] == 'dispatch_status');
+      // 模拟 RPC 临时失败 ok:false -> 必须保留 received，不能误标为 unknown
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': check1['cmdId'],
+        'action': 'dispatch_status',
+        'nodeId': 'win-1',
+        'ok': false,
+        'error': 'gateway busy',
+      });
+      await pumpEventQueue();
+      expect(ctrl.outbox.first.stage, 'received');
+
+      // 再次重连后返回 running (已绑定 sessionId)
+      transport.sentFrames.clear();
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.closed));
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.open));
+      await pumpEventQueue();
+      final check2 = transport.sentFrames.lastWhere((f) => f['action'] == 'dispatch_status');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': check2['cmdId'],
+        'action': 'dispatch_status',
+        'nodeId': 'win-1',
+        'ok': true,
+        'data': {
+          'cmdId': promptCmdId,
+          'status': 'running',
+          'sessionId': 'sess_recovered',
+          'cwd': 'C:/work/projA',
+        },
+      });
+      await pumpEventQueue();
+      expect(ctrl.outbox.first.stage, 'running');
+      expect(ctrl.activeSessionId, 'sess_recovered');
+      expect(ctrl.isActiveSessionRunning, isTrue);
+      expect(
+        transport.sentFrames.any(
+          (f) => f['action'] == 'get_session_history' && f['payload']?['sessionId'] == 'sess_recovered',
+        ),
+        isTrue,
+      );
+
+      // 等待首次退避轮询发出第 3 次 dispatch_status -> 返回 completed (sessionFile/cwd 嵌套在 result)
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      final check3 = transport.sentFrames.lastWhere(
+        (f) => f['action'] == 'dispatch_status' && f['cmdId'] != check2['cmdId'],
+      );
+      transport.sentFrames.clear();
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': check3['cmdId'],
+        'action': 'dispatch_status',
+        'nodeId': 'win-1',
+        'ok': true,
+        'data': {
+          'cmdId': promptCmdId,
+          'status': 'completed',
+          'sessionId': 'sess_recovered',
+          'result': {
+            'ok': true,
+            'sessionId': 'sess_recovered',
+            'sessionFile': '/tmp/recovered.jsonl',
+            'cwd': 'C:/work/projA',
+          },
+        },
+      });
+      await pumpEventQueue();
+      expect(ctrl.outbox, isEmpty);
+      expect(ctrl.isActiveSessionRunning, isFalse);
+      final histCmd = transport.sentFrames.lastWhere(
+        (f) => f['action'] == 'get_session_history' && f['payload']?['sessionId'] == 'sess_recovered',
+      );
+      expect(histCmd['payload']?['sessionFile'], '/tmp/recovered.jsonl');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': histCmd['cmdId'],
+        'action': 'get_session_history',
+        'nodeId': 'win-1',
+        'ok': true,
+        'data': {
+          'sessionId': 'sess_recovered',
+          'cwd': 'C:/work/projA',
+          'messages': [
+            {'id': 'u_hist', 'role': 'user', 'text': 'build feature X', 'timestamp': 1000},
+            {'id': 'a_hist', 'role': 'assistant', 'text': 'feature X done', 'timestamp': 1010},
+          ],
+          'total': 2,
+        },
+      });
+      await pumpEventQueue();
+      expect(ctrl.visibleMessages.any((m) => m.text == 'feature X done'), isTrue);
+    });
+
+    test('退避轮询有界收敛；offlineQueue/unknown/failed/离线节点/dropOfflineItem/agent_end 全路径正确', () async {
+      final kv = MemoryKvBackend();
+      final store = PaLocalStore(kv);
+      await store.saveRelayUrl('https://relay.local');
+      await store.saveToken('eqdv_reconcile_edge');
+
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(
+        store: store,
+        transport: transport,
+        statusPollDelays: const [
+          Duration(milliseconds: 12),
+          Duration(milliseconds: 12),
+        ],
+      );
+      addTearDown(ctrl.dispose);
+
+      // 1) 节点离线时重连不查 dispatch_status，节点上线 fleet_state 到来后立刻查，且退避次数严格受限 (1 初始 + 2 退避 = 3)
+      await store.saveLastNodeId('win-1');
+      emitTwoProjectFleet(transport);
+      await pumpEventQueue();
+      await ctrl.dispatchPrompt('bounded poll');
+      final cmdBounded =
+          transport.sentFrames.lastWhere((f) => f['action'] == 'dispatch_task')['cmdId'] as String;
+
+      transport.emitFrame({
+        'type': 'fleet_state',
+        'nodes': [
+          {
+            'nodeId': 'win-1',
+            'name': '主机1',
+            'platform': 'win32',
+            'online': false,
+            'projects': [
+              {'name': 'projA', 'path': 'C:/work/projA'},
+            ],
+          },
+        ],
+        'offlineQueue': [],
+      });
+      await pumpEventQueue();
+      transport.sentFrames.clear();
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.closed));
+      transport.emitStatus(const PaTransportStatus(phase: PaConnectionPhase.open));
+      await pumpEventQueue();
+      expect(transport.sentFrames.where((f) => f['action'] == 'dispatch_status'), isEmpty);
+
+      emitTwoProjectFleet(transport);
+      await pumpEventQueue();
+      final replied = <String>{};
+      for (var i = 0; i < 4; i++) {
+        for (final f in List<Map<String, dynamic>>.from(transport.sentFrames)) {
+          final rpcId = f['cmdId']?.toString() ?? '';
+          if (f['action'] == 'dispatch_status' &&
+              f['payload']?['cmdId'] == cmdBounded &&
+              replied.add(rpcId)) {
+            transport.emitFrame({
+              'type': 'cmd_result',
+              'cmdId': rpcId,
+              'action': 'dispatch_status',
+              'nodeId': 'win-1',
+              'ok': true,
+              'data': {'cmdId': cmdBounded, 'status': 'received'},
+            });
+          }
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 16));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      final boundedCount = transport.sentFrames
+          .where((f) => f['action'] == 'dispatch_status' && f['payload']?['cmdId'] == cmdBounded)
+          .length;
+      expect(boundedCount, 3);
+
+      // 2) unknown 若仍在对应节点的 offlineQueue 中则保持 queued；dropOfflineItem 同步清本地 outbox/draft
+      ctrl.checkDispatchStatus(cmdBounded);
+      final checkInQueue = transport.sentFrames.lastWhere((f) => f['action'] == 'dispatch_status');
+      transport.emitFrame({
+        'type': 'fleet_state',
+        'nodes': [
+          {
+            'nodeId': 'win-1',
+            'name': '主机1',
+            'platform': 'win32',
+            'online': true,
+            'projects': [
+              {'name': 'projA', 'path': 'C:/work/projA'},
+            ],
+          },
+        ],
+        'offlineQueue': [
+          {
+            'id': cmdBounded,
+            'nodeId': 'win-1',
+            'action': 'dispatch_task',
+            'status': 'queued',
+            'payload': {'prompt': 'bounded poll'},
+            'queuedAt': '2026-01-01T00:00:00Z',
+          }
+        ],
+      });
+      await pumpEventQueue();
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': checkInQueue['cmdId'],
+        'action': 'dispatch_status',
+        'nodeId': 'win-1',
+        'ok': true,
+        'data': {'cmdId': cmdBounded, 'status': 'unknown'},
+      });
+      await pumpEventQueue();
+      expect(ctrl.findOutbox(cmdBounded)?.stage, 'queued');
+
+      ctrl.dropOfflineItem(cmdBounded);
+      expect(transport.sentFrames.any((f) => f['type'] == 'drop_offline_item' && f['id'] == cmdBounded), isTrue);
+      expect(ctrl.findOutbox(cmdBounded), isNull);
+
+      // 3) 不在 offlineQueue 的 unknown 转为状态不明、不自动重发、isActiveSessionRunning=false
+      transport.sentFrames.clear();
+      await ctrl.dispatchPrompt('lost turn');
+      final cmdLost =
+          transport.sentFrames.lastWhere((f) => f['action'] == 'dispatch_task')['cmdId'] as String;
+      transport.sentFrames.clear();
+      ctrl.checkDispatchStatus(cmdLost);
+      final checkLost = transport.sentFrames.lastWhere((f) => f['action'] == 'dispatch_status');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': checkLost['cmdId'],
+        'action': 'dispatch_status',
+        'nodeId': 'win-1',
+        'ok': true,
+        'data': {'cmdId': cmdLost, 'status': 'unknown'},
+      });
+      await pumpEventQueue();
+      expect(ctrl.findOutbox(cmdLost)?.stage, 'unknown');
+      expect(ctrl.isActiveSessionRunning, isFalse);
+      expect(ctrl.visibleMessages.any((m) => m.text.contains('状态不明') && m.retryCmdId == cmdLost), isTrue);
+      expect(transport.sentFrames.where((f) => f['action'] == 'dispatch_task'), isEmpty);
+
+      // 4) failed 携带 sessionId；重新核对转 running 会清理旧 retryCmdId 横幅，随后 agent_end 清理 outbox
+      await ctrl.dispatchPrompt('fail turn');
+      final cmdFail =
+          transport.sentFrames.lastWhere((f) => f['action'] == 'dispatch_task')['cmdId'] as String;
+      transport.emitFrame({
+        'type': 'turn_bound',
+        'cmdId': cmdFail,
+        'nodeId': 'win-1',
+        'sessionId': 'sess_fail',
+        'cwd': 'C:/work/projA',
+      });
+      await pumpEventQueue();
+      ctrl.checkDispatchStatus(cmdFail);
+      final checkFail = transport.sentFrames.lastWhere((f) => f['action'] == 'dispatch_status');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': checkFail['cmdId'],
+        'action': 'dispatch_status',
+        'nodeId': 'win-1',
+        'ok': true,
+        'data': {'cmdId': cmdFail, 'status': 'failed', 'error': 'upstream error'},
+      });
+      await pumpEventQueue();
+      expect(ctrl.findOutbox(cmdFail)?.stage, 'failed');
+      expect(
+        ctrl.visibleMessages.any((m) => m.text.contains('upstream error') && m.retryCmdId == cmdFail),
+        isTrue,
+      );
+
+      ctrl.onNodeEvent(
+        'win-1',
+        PaStreamEvent.fromJson({'type': 'agent_end', 'sessionId': 'sess_fail'}),
+      );
+      expect(ctrl.findOutbox(cmdFail), isNotNull);
+
+      ctrl.checkDispatchStatus(cmdFail);
+      final checkRunAgain = transport.sentFrames.lastWhere((f) => f['action'] == 'dispatch_status');
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': checkRunAgain['cmdId'],
+        'action': 'dispatch_status',
+        'nodeId': 'win-1',
+        'ok': true,
+        'data': {'cmdId': cmdFail, 'status': 'running', 'sessionId': 'sess_fail'},
+      });
+      await pumpEventQueue();
+      expect(ctrl.findOutbox(cmdFail)?.stage, 'running');
+      expect(ctrl.visibleMessages.any((m) => m.retryCmdId == cmdFail), isFalse);
+
+      ctrl.onNodeEvent(
+        'win-1',
+        PaStreamEvent.fromJson({'type': 'agent_end', 'sessionId': 'sess_fail'}),
+      );
+      expect(ctrl.findOutbox(cmdFail), isNull);
+    });
+
+    testWidgets('ChatScreen 在 received 与 unknown 状态展示 核对 按钮与非报错提示及手动重试', (tester) async {
+      tester.view.physicalSize = const Size(390, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final kv = MemoryKvBackend();
+      final store = PaLocalStore(kv);
+      await store.saveRelayUrl('https://relay.local');
+      await store.saveToken('eqdv_widget_05');
+
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      emitTwoProjectFleet(transport);
+      await tester.pump();
+
+      await tester.pumpWidget(EquaxisMobileApp(controller: ctrl));
+      await tester.pump();
+
+      await tester.enterText(find.byKey(const Key('chat_prompt_input')), 'check status ui');
+      await tester.tap(find.byKey(const Key('chat_send_btn')));
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final sent = transport.sentFrames.lastWhere((f) => f['action'] == 'dispatch_task');
+      final cmdId = sent['cmdId'] as String;
+      transport.emitFrame({
+        'type': 'dispatch_ack',
+        'cmdId': cmdId,
+        'nodeId': 'win-1',
+        'stage': 'received',
+      });
+      await tester.pump();
+
+      expect(find.text('电脑已接收'), findsAtLeastNWidgets(1));
+      expect(find.text('核对'), findsOneWidget);
+
+      await tester.tap(find.text('核对'));
+      await tester.pump();
+
+      final checkFrame = transport.sentFrames.lastWhere(
+        (f) => f['action'] == 'dispatch_status' && f['payload']?['cmdId'] == cmdId,
+      );
+      transport.emitFrame({
+        'type': 'cmd_result',
+        'cmdId': checkFrame['cmdId'],
+        'action': 'dispatch_status',
+        'nodeId': 'win-1',
+        'ok': true,
+        'data': {'cmdId': cmdId, 'status': 'unknown'},
+      });
+      await tester.pump();
+
+      expect(find.text('状态不明'), findsOneWidget);
+      expect(find.textContaining('[派单失败]'), findsNothing);
+      expect(find.text('重试'), findsOneWidget);
     });
   });
 }
