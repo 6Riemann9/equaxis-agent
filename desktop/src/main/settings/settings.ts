@@ -24,7 +24,7 @@ import type {
   WindowCloseBehavior,
   WorktreeLocationOption
 } from "../../shared/protocol.js";
-import { isDesktopFontChoice } from "../../shared/fonts.js";
+import { isDesktopFontChoice, isFontFamily } from "../../shared/fonts.js";
 import { DEFAULT_MASCOT, mergeMascotSettings } from "../../shared/mascot.js";
 import {
   ALL_WORKBENCH_SHORTCUT_ACTIONS,
@@ -279,7 +279,10 @@ function sanitizeCodeSection(rawCode: unknown, out: DesktopSettings["code"]): bo
   if (!c) return false;
   if (isEnumValue(VALID_LIGHT_CODE_THEMES, c.lightCodeTheme)) out.lightCodeTheme = c.lightCodeTheme;
   if (isEnumValue(VALID_DARK_CODE_THEMES, c.darkCodeTheme)) out.darkCodeTheme = c.darkCodeTheme;
-  if (typeof c.codeFont === "string") out.codeFont = c.codeFont.trim().slice(0, 120);
+  if (typeof c.codeFont === "string") {
+    const font = c.codeFont.trim();
+    if (!font || isFontFamily(font)) out.codeFont = font;
+  }
   if (typeof c.codeFontSize === "number" && Number.isFinite(c.codeFontSize)) {
     out.codeFontSize = Math.max(11, Math.min(18, Math.round(c.codeFontSize)));
   }

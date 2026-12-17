@@ -1088,3 +1088,171 @@ test("W10: 开发守护重启策略、失效 Dev URL 自动降级 equaxis:// 兜
   assert.equal(loadedUrls[2], "http://127.0.0.1:5173/?session=sess-fb-1");
   assert.equal(loadedUrls[3], "equaxis://app/index.html?session=sess-fb-1");
 });
+
+test("W11: QuickEntryBinding 与 EQUAXIS_E2E_DISABLE_TRAY 解耦，独立受 EQUAXIS_E2E_DISABLE_QUICK_ENTRY 控制", async (t) => {
+  const tmpHome = createTempDir(t, "equaxis-qe-decouple-");
+  const e2eHome = path.join(tmpHome, "e2e-home");
+  const userDataDir = path.join(e2eHome, "electron-user-data");
+  fs.mkdirSync(userDataDir, { recursive: true });
+
+  const prevElectronGlobal = globalThis[ELECTRON_GLOBAL_KEY];
+  t.after(() => {
+    globalThis[ELECTRON_GLOBAL_KEY] = prevElectronGlobal;
+  });
+
+  async function runQuickEntryProbe(envOverrides, registerConflict = false) {
+    isolateEnv(t, {
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      EQUAXIS_HOME: e2eHome,
+      EQUAXIS_E2E_HOME: e2eHome,
+      PI_CODING_AGENT_DIR: undefined,
+      EQUAXIS_HUB_PORT: "0",
+      EQUAXIS_MAIN_SKIP_AUTOBOOT: "1",
+      ...envOverrides
+    });
+
+    const appEmitter = new EventEmitter();
+    const handlers = new Map();
+    const registeredShortcuts = new Set();
+    const windows = [];
+    const trays = [];
+
+    class FakeWin extends EventEmitter {
+      constructor(opts) {
+        super();
+        this.opts = opts;
+        this.visible = Boolean(opts?.show);
+        this.bounds = { x: 0, y: 0, width: 1280, height: 800 };
+        this.webContents = {
+          mainFrame: { url: "equaxis://app/index.html" },
+          setWindowOpenHandler() {},
+          send() {},
+          focus() {},
+          isDestroyed: () => false
+        };
+        windows.push(this);
+      }
+      isDestroyed() { return false; }
+      isVisible() { return this.visible; }
+      isFocused() { return false; }
+      isMinimized() { return false; }
+      isMaximized() { return false; }
+      getBounds() { return { ...this.bounds }; }
+      getNormalBounds() { return { ...this.bounds }; }
+      setBounds(next) { this.bounds = { ...next }; }
+      setMinimumSize() {}
+      show() { this.visible = true; }
+      showInactive() { this.visible = true; }
+      hide() { this.visible = false; }
+      focus() {}
+      moveTop() {}
+      setAlwaysOnTop() {}
+      restore() {}
+      maximize() {}
+      unmaximize() {}
+      setIcon() {}
+      setBackgroundColor() {}
+      setTitleBarOverlay() {}
+      setAppDetails() {}
+      flashFrame() {}
+      async loadURL() {}
+    }
+    class FakeTray extends EventEmitter {
+      constructor() { super(); trays.push(this); }
+      setToolTip() {}
+      setContextMenu() {}
+      destroy() {}
+    }
+    class FakeNotification extends EventEmitter { show() {} }
+    FakeNotification.isSupported = () => false;
+
+    const mockScreen = new EventEmitter();
+    mockScreen.getPrimaryDisplay = () => ({ workArea: { x: 0, y: 0, width: 1280, height: 800 } });
+    mockScreen.getDisplayMatching = () => ({ workArea: { x: 0, y: 0, width: 1280, height: 800 } });
+
+    const mockApp = Object.assign(appEmitter, {
+      isPackaged: false,
+      requestSingleInstanceLock: () => true,
+      setAppUserModelId() {},
+      setPath() {},
+      getPath: () => userDataDir,
+      getLoginItemSettings: () => ({ wasOpenedAsHidden: false }),
+      setLoginItemSettings() {},
+      whenReady: async () => {},
+      quit() {
+        const ev = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        mockApp.emit("before-quit", ev);
+      },
+      exit() {}
+    });
+
+    globalThis[ELECTRON_GLOBAL_KEY] = {
+      app: mockApp,
+      BrowserWindow: FakeWin,
+      dialog: { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) },
+      globalShortcut: {
+        register: (key) => {
+          if (registerConflict || registeredShortcuts.has(key)) return false;
+          registeredShortcuts.add(key);
+          return true;
+        },
+        unregister: (key) => { registeredShortcuts.delete(key); },
+        unregisterAll: () => { registeredShortcuts.clear(); },
+        isRegistered: (key) => registeredShortcuts.has(key)
+      },
+      ipcMain: {
+        handle: (channel, fn) => handlers.set(channel, fn)
+      },
+      Menu: { buildFromTemplate: (tpl) => tpl },
+      nativeImage: createDefaultNativeImageStub(),
+      nativeTheme: { shouldUseDarkColors: true },
+      Notification: FakeNotification,
+      powerSaveBlocker: { start: () => 1, isStarted: () => false, stop() {} },
+      protocol: { handle() {}, registerSchemesAsPrivileged() {} },
+      screen: mockScreen,
+      session: { defaultSession: { setProxy: async () => {} } },
+      shell: { openExternal: async () => {}, openPath: async () => "", showItemInFolder() {} },
+      Tray: FakeTray
+    };
+
+    await bootstrapElectronApp();
+    const win = windows[0];
+    assert.ok(win, "应创建托管主窗口");
+    const statusHandler = handlers.get("equaxis:quickEntryStatus");
+    const status = await statusHandler({
+      sender: win.webContents,
+      senderFrame: win.webContents.mainFrame
+    });
+    const ev = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+    mockApp.emit("before-quit", ev);
+    const deadline = Date.now() + 1000;
+    while (registeredShortcuts.size > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    return { status, traysCreated: trays.length, registeredShortcuts: [...registeredShortcuts] };
+  }
+
+  // 1) disableTray=1 但未设置 EQUAXIS_E2E_DISABLE_QUICK_ENTRY -> Tray 关闭但 QuickEntry 正常注册且返回 active
+  const resActive = await runQuickEntryProbe({
+    EQUAXIS_E2E_DISABLE_TRAY: "1",
+    EQUAXIS_E2E_DISABLE_QUICK_ENTRY: undefined
+  });
+  assert.equal(resActive.traysCreated, 0);
+  assert.equal(resActive.status.state, "active");
+
+  // 2) 热键被其他进程占用时诚实返回 unavailable 而非崩溃或伪报 unsupported
+  const resConflict = await runQuickEntryProbe(
+    { EQUAXIS_E2E_DISABLE_TRAY: "1", EQUAXIS_E2E_DISABLE_QUICK_ENTRY: undefined },
+    true
+  );
+  assert.equal(resConflict.traysCreated, 0);
+  assert.equal(resConflict.status.state, "unavailable");
+
+  // 3) 显式设置 EQUAXIS_E2E_DISABLE_QUICK_ENTRY=1 -> 仅此时关闭 QuickEntry 并返回 unsupported
+  const resDisabled = await runQuickEntryProbe({
+    EQUAXIS_E2E_DISABLE_TRAY: "0",
+    EQUAXIS_E2E_DISABLE_QUICK_ENTRY: "1"
+  });
+  assert.equal(resDisabled.status.state, "unsupported");
+});

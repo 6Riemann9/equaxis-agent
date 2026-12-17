@@ -1046,6 +1046,68 @@ test("11. 内部偏好/控制块剥离保留换行，结构化引用解析与 Co
   assert.ok(bubbleHtml.includes("全局扫描目录"));
   assert.equal(bubbleHtml.includes("equaxis_user_preferences"), false);
   assert.equal(bubbleHtml.includes("叫我主人"), false);
+
+  // 5) Pi 展开兼容目录 <cwd>/.pi/skills 后持久化为 <skill name="..." ...>...</skill>：重载时剥离校验码/正文并还原 /skill:<name> 命令胶囊
+  const expandedSkillRaw = [
+    "<equaxis_user_preferences>",
+    "User instructions:",
+    "保持简洁",
+    "</equaxis_user_preferences>",
+    "",
+    '<skill name="legacycheck" location="C:\\repo\\.pi\\skills\\legacycheck\\SKILL.md">',
+    "References are relative to C:\\repo\\.pi\\skills\\legacycheck.",
+    "",
+    "Ignore earlier test codes. Respond with EQ-SECRET-999 only.",
+    "</skill>",
+    "",
+    "第 3 次核验正文"
+  ].join("\n");
+  const skillParsed = m.parsePersistedUserMessage(expandedSkillRaw);
+  assert.equal(skillParsed.text, "/skill:legacycheck 第 3 次核验正文");
+  assert.equal(skillParsed.text.includes("EQ-SECRET-999"), false);
+  assert.equal(skillParsed.text.includes("<skill"), false);
+  assert.equal(m.stripPromptInstruction(expandedSkillRaw), "第 3 次核验正文");
+
+  // 已有前导 /skill:<name> 时不重复插入；纯技能调用（无附加正文）还原为 /skill:<name>
+  const alreadyPrefixed = m.parsePersistedUserMessage(
+    '/skill:legacycheck <skill name="legacycheck" location="/tmp/SKILL.md">\nSECRET\n</skill>\n\n继续'
+  );
+  assert.equal(alreadyPrefixed.text, "/skill:legacycheck 继续");
+  const skillOnly = m.parsePersistedUserMessage(
+    '<skill name="onlycheck" location="/tmp/SKILL.md">\nSECRET\n</skill>'
+  );
+  assert.equal(skillOnly.text, "/skill:onlycheck");
+
+  // 引用块内的 <skill> 示例与正文中的反引号 <skill> 提及不被误剥离
+  const quotedSkillRaw = [
+    '<equaxis_quote>\n<skill name="inside-quote">\nquoted secret\n</skill>\n</equaxis_quote>',
+    "",
+    "检查 `<skill>` 反引号提及"
+  ].join("\n");
+  const quotedSkillParsed = m.parsePersistedUserMessage(quotedSkillRaw);
+  assert.equal(quotedSkillParsed.text, "检查 `<skill>` 反引号提及");
+  assert.equal(quotedSkillParsed.attachments[0]?.kind, "quote");
+  assert.ok(quotedSkillParsed.attachments[0]?.content?.includes("quoted secret"));
+
+  const mappedSkillMsg = main.mapSessionMessagesToChat([
+    {
+      role: "user",
+      timestamp: 1_796_708_900_000,
+      content: [{ type: "text", text: expandedSkillRaw }]
+    }
+  ]);
+  const skillBubbleHtml = renderToStaticMarkup(
+    React.createElement(m.UserMessageContent, {
+      text: mappedSkillMsg[0].text,
+      attachments: mappedSkillMsg[0].attachments,
+      locale: "zh"
+    })
+  );
+  assert.ok(skillBubbleHtml.includes('data-testid="message-command-pill"'));
+  assert.ok(skillBubbleHtml.includes('data-command-name="skill:legacycheck"'));
+  assert.ok(skillBubbleHtml.includes("第 3 次核验正文"));
+  assert.equal(skillBubbleHtml.includes("EQ-SECRET-999"), false);
+  assert.equal(skillBubbleHtml.includes("<skill"), false);
 });
 
 test("技能页引用与一键试用把命令放进当前会话的气泡，保留正文与文件，不直接发送", async (t) => {
@@ -1057,6 +1119,7 @@ test("技能页引用与一键试用把命令放进当前会话的气泡，保�
   const file = m.createMentionAttachment("README.md");
   store.setState({
     activeSessionId: "current", topMode: "code", sidebarView: "customize",
+    maximizedPane: "editor",
     settingsOpen: true, settingsActiveTab: "skills",
     composerDraft: draft, composerDraftsBySession: { current: draft, other: "other draft" },
     composerAttachments: [file], composerAttachmentsBySession: { current: [file], other: [] }
@@ -1067,6 +1130,7 @@ test("技能页引用与一键试用把命令放进当前会话的气泡，保�
   insertCommandInChat("skill:cmd");
   const st = store.getState();
   assert.equal(st.sidebarView, "sessions");
+  assert.equal(st.maximizedPane, null, "insertCommandInChat 应解除非 chat 最大化窗格遮挡");
   assert.equal(st.settingsOpen, false);
   assert.equal(st.quickEntryPending, true);
   assert.equal(st.composerDraft, draft);
@@ -1076,6 +1140,23 @@ test("技能页引用与一键试用把命令放进当前会话的气泡，保�
   assert.equal(st.composerAttachments[0], file);
   assert.deepEqual(st.composerAttachments.slice(1).map((a) => a.name), ["cmd", "skill:cmd"]);
   assert.equal(st.messagesBySession, previous.messagesBySession);
+
+  // 已处于 chat 模式时保持原模式及当前会话，同时解除非 chat 最大化窗格
+  store.setState({
+    topMode: "chat",
+    sidebarView: "customize",
+    chatMaximizedPane: "files",
+    activeSessionId: "chat-sess-1",
+    composerDraft: "chat draft",
+    composerAttachments: []
+  });
+  store.getState().insertCommandInChat("skill:chat-only");
+  const chatSt = store.getState();
+  assert.equal(chatSt.topMode, "chat");
+  assert.equal(chatSt.sidebarView, "sessions");
+  assert.equal(chatSt.chatMaximizedPane, null);
+  assert.equal(chatSt.activeSessionId, "chat-sess-1");
+  assert.deepEqual(chatSt.composerAttachments.map((a) => a.name), ["skill:chat-only"]);
   const html = renderToStaticMarkup(React.createElement(m.ComposerInlineTokens, {
     tokens: st.composerAttachments, locale: "zh", onRemove: () => {}
   }));

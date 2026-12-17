@@ -372,7 +372,12 @@ function createStoreMockHarness(initial = {}) {
       calls.projectsList += 1;
       return registeredProjects;
     },
-    projectsRemove: async ({ projectPath }) => {
+    projectsRemove: async ({ projectPath, pruneMissing } = {}) => {
+      if (pruneMissing) {
+        calls.projectsRemove.push("__pruneMissing__");
+        registeredProjects = registeredProjects.filter((p) => p.exists !== false);
+        return registeredProjects;
+      }
       calls.projectsRemove.push(projectPath);
       const norm = (v) => v.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
       registeredProjects = registeredProjects.filter((p) => norm(p.path) !== norm(projectPath));
@@ -929,6 +934,44 @@ test("f) reassignSession、createUnassignedSession、ws-reconnected 与 removePr
       false
     );
     assert.equal(state.recentWorkspaces[0], "D:\\work\\proj-b");
+
+    // 6. pruneMissingProjects 同步清理失效的 recentWorkspaces
+    useDesktopStore.setState({
+      recentWorkspaces: ["D:\\work\\proj-b", "D:\\work\\gone", "D:\\work\\gone\\.worktrees\\feat"]
+    });
+    await useDesktopStore.getState().pruneMissingProjects();
+    state = useDesktopStore.getState();
+    assert.deepEqual(state.recentWorkspaces, ["D:\\work\\proj-b"]);
+
+    // 7. archiveSession 归档当前活跃会话时，同步置空 activeSessionId 与 activeSessionPath
+    useDesktopStore.setState({
+      activeSessionId: "sB-1",
+      activeSessionPath: sB1.path,
+      activeSessionCwd: "D:\\work\\proj-b"
+    });
+    await useDesktopStore.getState().archiveSession("sB-1", true);
+    state = useDesktopStore.getState();
+    assert.equal(state.activeSessionId, null);
+    assert.equal(state.activeSessionPath, null);
+
+    // 8. removeProject 移出最后一个有效项目时，清空 activeSessionId / activeSessionPath 并重置当前工作区路径状态
+    useDesktopStore.setState({
+      cwd: "D:\\work\\proj-b",
+      activeSessionId: "s-scratch-1",
+      activeSessionPath: sScratch.path,
+      activeSessionCwd: "D:\\work\\proj-b",
+      fileTree: [{ name: "README.md", path: "README.md", isDir: false }],
+      recentWorkspaces: ["D:\\work\\proj-b"]
+    });
+    await useDesktopStore.getState().removeProject("D:\\work\\proj-b");
+    state = useDesktopStore.getState();
+    assert.deepEqual(state.registeredProjects, []);
+    assert.equal(state.cwd, "");
+    assert.equal(state.activeSessionId, null);
+    assert.equal(state.activeSessionPath, null);
+    assert.equal(state.activeSessionCwd, "");
+    assert.deepEqual(state.fileTree, []);
+    assert.deepEqual(state.recentWorkspaces, []);
   } finally {
     globalThis.window = prevWindow;
   }

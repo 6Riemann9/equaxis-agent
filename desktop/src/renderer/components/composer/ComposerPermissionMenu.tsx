@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -62,6 +62,9 @@ export function ModeIcon({
   }
 }
 
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 /** 权限模式选择弹层 */
 export const ComposerPermissionMenu: React.FC<{
   open: boolean;
@@ -77,8 +80,8 @@ export const ComposerPermissionMenu: React.FC<{
   const sandboxed = Boolean(bootstrap?.sandboxed);
   const [zenConfirmOpen, setZenConfirmOpen] = useState(false);
   const [advancedOverride, setAdvancedOverride] = useState<boolean | null>(null);
-
-  if (!open && !zenConfirmOpen) return null;
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [menuBounds, setMenuBounds] = useState<{ maxHeight?: number; placeBelow?: boolean }>({});
 
   const { primary, advanced, isCurrentAdvanced } = partitionDesktopPermissionModes({
     modes: PERMISSION_MODES,
@@ -86,6 +89,44 @@ export const ComposerPermissionMenu: React.FC<{
     currentMode: permissionMode
   });
   const advancedOpen = advancedOverride ?? isCurrentAdvanced;
+
+  useIsomorphicLayoutEffect(() => {
+    if (!open) {
+      setMenuBounds({});
+      return;
+    }
+    const updateBounds = () => {
+      const el = menuRef.current;
+      const anchor = el?.parentElement;
+      if (!el || !anchor) return;
+      const anchorRect = anchor.getBoundingClientRect();
+      let clipTop = 8;
+      let clipBottom = window.innerHeight - 8;
+      let ancestor = anchor.parentElement;
+      while (ancestor) {
+        const style = window.getComputedStyle(ancestor);
+        if (/(hidden|auto|scroll|clip)/.test(`${style.overflow} ${style.overflowY}`)) {
+          const rect = ancestor.getBoundingClientRect();
+          clipTop = Math.max(clipTop, rect.top + 8);
+          clipBottom = Math.min(clipBottom, rect.bottom - 8);
+        }
+        ancestor = ancestor.parentElement;
+      }
+      const spaceAbove = Math.max(88, Math.floor(anchorRect.top - clipTop));
+      const spaceBelow = Math.max(88, Math.floor(clipBottom - anchorRect.bottom - 8));
+      const placeBelow = spaceAbove < 120 && spaceBelow > spaceAbove + 36;
+      const available = placeBelow ? spaceBelow : spaceAbove;
+      setMenuBounds({
+        placeBelow,
+        maxHeight: Math.min(384, available)
+      });
+    };
+    updateBounds();
+    window.addEventListener("resize", updateBounds);
+    return () => window.removeEventListener("resize", updateBounds);
+  }, [open, advancedOpen]);
+
+  if (!open && !zenConfirmOpen) return null;
 
   const closeMenu = () => {
     setAdvancedOverride(null);
@@ -168,9 +209,15 @@ export const ComposerPermissionMenu: React.FC<{
     <>
       {open && (
         <div
+          ref={menuRef}
           data-testid="composer-perm-menu"
-          className="eq-modal-enter absolute bottom-full right-0 z-50 mb-2 w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2"
-          style={{ boxShadow: "var(--shadow-popover)" }}
+          className={`eq-modal-enter absolute right-0 z-50 w-[340px] max-w-[calc(100vw-2rem)] max-h-[min(24rem,calc(100vh-8rem))] overflow-y-auto overscroll-contain rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2 ${
+            menuBounds.placeBelow ? "top-full mt-2" : "bottom-full mb-2"
+          }`}
+          style={{
+            boxShadow: "var(--shadow-popover)",
+            ...(menuBounds.maxHeight ? { maxHeight: `${menuBounds.maxHeight}px` } : {})
+          }}
         >
           <div className="mb-1.5 flex items-center justify-between px-2 py-1">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">

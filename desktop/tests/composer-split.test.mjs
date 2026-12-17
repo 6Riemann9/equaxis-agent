@@ -479,6 +479,8 @@ test("拆分后的 ComposerBox、MessageAttachmentsList 与子组件辅助函数
     assert.ok(sandboxAcceptHtml.includes("高级 / 自动化模式 (3)"));
     assert.ok(sandboxAcceptHtml.includes("接受编辑"));
     assert.ok(sandboxAcceptHtml.includes(">Bypass<"));
+    assert.ok(sandboxAcceptHtml.includes("max-h-[min(24rem,calc(100vh-8rem))]"));
+    assert.ok(sandboxAcceptHtml.includes("overflow-y-auto"));
   } finally {
     delete globalThis.__EQUAXIS_PERM_TEST_STATE__;
   }

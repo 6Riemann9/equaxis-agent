@@ -21,6 +21,10 @@ export const zhChat = {
 
   planBannerTitle: "只读规划护栏已开启（Plan Mode）",
   planBannerDesc: "已拦截所有写入、文件编辑与变更性命令；Agent 仅可执行只读探索并生成方案。",
+  zenBannerTitle: "Zen 全放行模式已开启（高风险）",
+  zenBannerDesc: "已跳过审批、路径保护与安全护栏；建议仅在受控任务中使用并及时退出。",
+  bypassBannerTitle: "沙箱免审批已开启（Bypass）",
+  bypassBannerDesc: "当前隔离沙箱内已免除逐项审批提示；如需恢复默认拦截可随时退出。",
   planConfirmTitle: "执行计划已生成，等待确认",
   planConfirmDesc: "你可以授权按受控自治模式（Auto）一次性执行，或切回默认逐项审批模式逐步放行。",
   planExecAuto: "按 Auto 模式执行",

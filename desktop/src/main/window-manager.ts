@@ -22,6 +22,7 @@ import {
   extractAgentEventScope,
   extractPreviewEventScope,
   extractPtyEventScope,
+  isE2eBackgroundMode,
   matchesWindowScope,
   normalizeScopeProjectRoot,
   resolveBoundsFileForWindow,
@@ -37,6 +38,7 @@ export {
   extractAgentEventScope,
   extractPreviewEventScope,
   extractPtyEventScope,
+  isE2eBackgroundMode,
   matchesWindowScope,
   normalizeScopeProjectRoot,
   resolveBoundsFileForWindow,
@@ -148,6 +150,7 @@ export function registerWebContentsContextMenu(
 export interface WindowManagerOptions {
   getUserDataDir: () => string | null;
   isE2e?: boolean;
+  isBackgroundE2e?: boolean;
   constraints?: Partial<WindowBoundsConstraints>;
   getScreenApi: () => ScreenLike | null;
   shouldCloseToTray: () => boolean;
@@ -223,9 +226,13 @@ export class WindowManager {
     return allocated;
   }
 
+  private isBackgroundMode(): boolean {
+    return this.options.isBackgroundE2e ?? isE2eBackgroundMode(Boolean(this.options.isE2e));
+  }
+
   private revealWindow(record: ManagedWindowRecord): void {
     if (record.win.isDestroyed?.()) return;
-    bringManagedWindowToFront(record.win, Boolean(this.options.isE2e));
+    bringManagedWindowToFront(record.win, Boolean(this.options.isE2e), this.isBackgroundMode());
     if (record.pendingMaximizeOnShow && !record.win.isDestroyed?.()) {
       record.pendingMaximizeOnShow = false;
       record.win.maximize?.();
@@ -251,7 +258,13 @@ export class WindowManager {
       this.constraints
     );
     const startHidden = Boolean(opts.startHidden);
-    const win = this.options.createBrowserWindow(this.options.buildWindowOptions(initialBounds));
+    const rawWinOptions = this.options.buildWindowOptions(initialBounds);
+    // 后台 E2E 创建窗口时强制初始隐藏，随后通过 revealWindow -> showInactive 保持可交互且不抢系统前台焦点
+    const winOptions =
+      this.isBackgroundMode() && rawWinOptions.show !== false
+        ? { ...rawWinOptions, show: false }
+        : rawWinOptions;
+    const win = this.options.createBrowserWindow(winOptions);
 
     const record: ManagedWindowRecord = {
       windowId: opts.windowId,
@@ -356,7 +369,7 @@ export class WindowManager {
     if (existing) {
       const record = this.windows.get(this.primaryWindowId ?? "primary");
       if (record) this.revealWindow(record);
-      else bringManagedWindowToFront(existing, Boolean(this.options.isE2e));
+      else bringManagedWindowToFront(existing, Boolean(this.options.isE2e), this.isBackgroundMode());
       return existing;
     }
     return await this.createPrimaryWindow({ startHidden: false });

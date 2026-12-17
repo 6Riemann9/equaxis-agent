@@ -692,3 +692,111 @@ test("[P0-06] diagnosticsExportBundle rejects unauthorized outputDir and reads @
   const okZip = readZipEntriesViaZlib(fs.readFileSync(okRes.filePath));
   assert.equal(JSON.parse(okZip.get("version-info.json")).piVersion, expectedPiPkg.version);
 });
+
+test("EQUAXIS_E2E_BACKGROUND=1 uses showInactive without stealing foreground focus while preserving focusable DOM", async (t) => {
+  const { WindowManager, bringManagedWindowToFront, isE2eBackgroundMode } =
+    await loadTsModule("src/main/window-manager.ts");
+
+  const prevBg = process.env.EQUAXIS_E2E_BACKGROUND;
+  process.env.EQUAXIS_E2E_BACKGROUND = "1";
+  t.after(() => {
+    if (prevBg === undefined) delete process.env.EQUAXIS_E2E_BACKGROUND;
+    else process.env.EQUAXIS_E2E_BACKGROUND = prevBg;
+  });
+
+  // 生产环境 (isE2e=false) 绝不启用后台无焦点模式
+  assert.equal(isE2eBackgroundMode(false), false);
+  assert.equal(isE2eBackgroundMode(true), true);
+
+  const makeSpyWin = () => ({
+    destroyed: false,
+    visible: false,
+    minimized: false,
+    showCalls: 0,
+    showInactiveCalls: 0,
+    moveTopCalls: 0,
+    focusCalls: 0,
+    alwaysOnTopCalls: 0,
+    restoreCalls: 0,
+    isDestroyed() { return this.destroyed; },
+    isVisible() { return this.visible; },
+    isMinimized() { return this.minimized; },
+    isFocused() { return false; },
+    show() { this.visible = true; this.showCalls += 1; },
+    showInactive() { this.visible = true; this.showInactiveCalls += 1; },
+    moveTop() { this.moveTopCalls += 1; },
+    focus() { this.focusCalls += 1; },
+    setAlwaysOnTop() { this.alwaysOnTopCalls += 1; },
+    restore() { this.minimized = false; this.restoreCalls += 1; }
+  });
+
+  const bgWin = makeSpyWin();
+  bringManagedWindowToFront(bgWin, true);
+  assert.equal(bgWin.visible, true);
+  assert.equal(bgWin.showInactiveCalls, 1);
+  assert.equal(bgWin.showCalls, 0);
+  assert.equal(bgWin.moveTopCalls, 0);
+  assert.equal(bgWin.focusCalls, 0);
+  assert.equal(bgWin.alwaysOnTopCalls, 0);
+
+  const prodWin = makeSpyWin();
+  bringManagedWindowToFront(prodWin, false);
+  assert.equal(prodWin.showInactiveCalls, 0);
+  assert.equal(prodWin.showCalls, 1);
+  assert.equal(prodWin.moveTopCalls, 1);
+  assert.equal(prodWin.focusCalls, 1);
+
+  const ud = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-wm-bg-"));
+  tempBundleDirs.push(ud);
+  const { FakeWindow, created } = createFakeBrowserWindowFactory();
+  class BgFakeWindow extends FakeWindow {
+    constructor(opts) {
+      super(opts);
+      this.showCalls = 0;
+      this.showInactiveCalls = 0;
+      this.moveTopCalls = 0;
+      this.alwaysOnTopCalls = 0;
+    }
+    show() {
+      this.showCalls += 1;
+      super.show();
+    }
+    showInactive() {
+      this.showInactiveCalls += 1;
+      this.visible = true;
+    }
+    moveTop() {
+      this.moveTopCalls += 1;
+    }
+    setAlwaysOnTop() {
+      this.alwaysOnTopCalls += 1;
+    }
+  }
+
+  const wmBg = new WindowManager({
+    getUserDataDir: () => ud,
+    isE2e: true,
+    getScreenApi: () => null,
+    shouldCloseToTray: () => false,
+    // 刻意传入 show: true 测试 createManagedWindow 在后台模式下强行压制激活创建
+    buildWindowOptions: (bounds) => ({ ...bounds, show: true }),
+    createBrowserWindow: (opts) => new BgFakeWindow(opts),
+    getEntryTarget: () => ({ entryUrl: "http://127.0.0.1:4173/index.html" })
+  });
+
+  await wmBg.createPrimaryWindow({ startHidden: false });
+  await wmBg.showOrCreatePrimaryWindow();
+  await wmBg.openSessionWindow({ sessionId: "sess-bg-1" });
+
+  assert.equal(created.length, 2);
+  for (const w of created) {
+    assert.equal(w.options.show, false, "后台 E2E 创建 BrowserWindow 时必须强制 show: false");
+    assert.notEqual(w.options.focusable, false, "不能禁用 focusable，以免破坏 Playwright 页面内焦点与键盘事件");
+    assert.ok(w.showInactiveCalls >= 1);
+    assert.equal(w.showCalls, 0);
+    assert.equal(w.moveTopCalls, 0);
+    assert.equal(w.focusCount, 0);
+    assert.equal(w.alwaysOnTopCalls, 0);
+  }
+  wmBg.dispose();
+});

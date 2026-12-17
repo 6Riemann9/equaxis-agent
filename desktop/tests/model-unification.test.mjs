@@ -164,20 +164,22 @@ test("buildPiRpcCliArgs 透传模型与思考等级、默认激活检索工具�
     "--thinking",
     "xhigh",
     "--tools",
-    "+grep,+find,+ls"
+    "+grep,+find,+ls",
+    "--no-skills"
   ]);
 
   const deduped = buildPiRpcCliArgs({
     sessionId: "sess-cli-2",
     cwd: desktopRoot,
     permissionMode: "default",
-    args: ["--provider", "custom", "--model", "custom/m1", "--thinking", "low", "--tools", "read,bash"],
+    args: ["--provider", "custom", "--model", "custom/m1", "--thinking", "low", "--tools", "read,bash", "--no-skills"],
     model: { provider: "magpie", modelId: "auto/glm-5.3-flash" },
     thinkingLevel: "xhigh"
   });
   assert.equal(deduped.filter((item) => item === "--provider").length, 1);
   assert.equal(deduped.filter((item) => item === "--thinking").length, 1);
   assert.equal(deduped.filter((item) => item === "--tools").length, 1);
+  assert.equal(deduped.filter((item) => item === "--no-skills").length, 1);
   assert.equal(deduped[deduped.indexOf("--provider") + 1], "custom");
   assert.equal(deduped[deduped.indexOf("--tools") + 1], "read,bash");
 });

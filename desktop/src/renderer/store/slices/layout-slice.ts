@@ -396,9 +396,20 @@ export const createLayoutSlice: DesktopSliceCreator<LayoutSlice> = (set, get) =>
     },
     insertCommandInChat: (name) => {
       // Resolve the destination session before reading its draft attachments.
-      get().setTopMode("code");
-      get().openPane("chat");
+      const before = get();
+      if (before.topMode === "chat") {
+        before.setSidebarView("sessions");
+        if (before.chatMaximizedPane && before.chatMaximizedPane !== "chat") {
+          before.setChatMaximizedPane(null);
+        }
+      } else {
+        before.setTopMode("code");
+        before.openPane("chat");
+      }
       const state = get();
+      if (state.maximizedPane && state.maximizedPane !== "chat") {
+        state.setMaximizedPane(null);
+      }
       const next = appendCommandAttachment(state.composerAttachments, name);
       if (next !== state.composerAttachments) {
         state.setComposerAttachments(next);

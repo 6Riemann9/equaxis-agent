@@ -976,7 +976,11 @@ export async function bootstrapElectronApp(): Promise<void> {
   });
 
   const dispatchAppAction = async (action: DesktopAppAction): Promise<void> => { await windowManager.dispatchAppAction(action); };
-  const quickEntry = e2eConfig.disableTray ? undefined : new QuickEntryBinding(globalShortcut, () => {
+  const disableQuickEntry =
+    !isPackaged &&
+    (process.env.EQUAXIS_E2E_DISABLE_QUICK_ENTRY === "1" ||
+      process.env.EQUAXIS_E2E_DISABLE_QUICK_ENTRY === "true");
+  const quickEntry = disableQuickEntry ? undefined : new QuickEntryBinding(globalShortcut, () => {
     void dispatchAppAction({ type: "quick_entry" }).catch((err) => {
       console.warn(`[Equaxis Main] Quick Entry failed: ${sanitizeProcessErrorText(err, 280)}`);
     });

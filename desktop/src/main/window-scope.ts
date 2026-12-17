@@ -106,9 +106,34 @@ export function matchesWindowScope(record: WindowScopeTarget, scope?: WindowEmit
   return record.isPrimary;
 }
 
-export function bringManagedWindowToFront(win: BrowserWindow | null | undefined, isE2e = false): void {
+/**
+ * 判定是否启用无焦点后台 E2E 模式（仅在 `isE2e` 为真且设置 `EQUAXIS_E2E_BACKGROUND=1/true` 时启用）。
+ */
+export function isE2eBackgroundMode(
+  isE2e = false,
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  if (!isE2e) return false;
+  const raw = env?.EQUAXIS_E2E_BACKGROUND?.trim().toLowerCase();
+  return raw === "1" || raw === "true";
+}
+
+export function bringManagedWindowToFront(
+  win: BrowserWindow | null | undefined,
+  isE2e = false,
+  background = isE2eBackgroundMode(isE2e)
+): void {
   if (!win || win.isDestroyed?.()) return;
   try {
+    if (background) {
+      // 后台 E2E 模式仅非激活显示，避免调用 restore/moveTop/focus/setAlwaysOnTop 抢夺前台焦点
+      if (typeof win.showInactive === "function") {
+        win.showInactive();
+      } else {
+        win.show?.();
+      }
+      return;
+    }
     if (win.isMinimized?.()) win.restore?.();
     win.show?.();
     win.moveTop?.();
