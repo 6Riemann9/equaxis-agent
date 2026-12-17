@@ -489,7 +489,14 @@ jobs:
           else
             echo "[signing-audit] Linux AppImage/deb/rpm installers rely on SHA-256 / SHA-512 release manifest verification."
           fi
-          npm --prefix desktop run ${{ matrix.distScript }}
+          set -o pipefail
+          PACK_LOG="$(mktemp)"
+          trap 'rm -f "$PACK_LOG"' EXIT
+          if ! npm --prefix desktop run ${{ matrix.distScript }} 2>&1 | tee "$PACK_LOG"; then
+            TAIL_MSG="$(tail -n 25 "$PACK_LOG" | grep -Ev '(CSC_LINK|PASSWORD|API_KEY|SECRET|TOKEN)=' | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}' || true)"
+            echo "::error title=Desktop packaging failed (${{ matrix.os }}/${{ matrix.targetArch }})::${TAIL_MSG}"
+            exit 1
+          fi
 
       - name: Verify Windows installer Authenticode signature
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') && runner.os == 'Windows' }}

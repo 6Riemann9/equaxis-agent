@@ -653,6 +653,36 @@ export function verifyDesktopBuildConfig(
     errors.push('build.linux.artifactName 必须包含 "-linux-${arch}.${ext}"');
   }
 
+  const fpmTargets = ["deb", "rpm"].filter((t) => linuxTargets.some((entry) => entry.target === t));
+  if (fpmTargets.length > 0) {
+    const authorField = desktopPkg?.author;
+    const hasAuthorEmail =
+      (typeof authorField === "string" && /<[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+>/.test(authorField)) ||
+      (authorField &&
+        typeof authorField === "object" &&
+        typeof authorField.email === "string" &&
+        /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(authorField.email.trim()));
+    const hasLinuxMaintainer =
+      typeof build.linux?.maintainer === "string" && build.linux.maintainer.trim().length > 0;
+    const allFpmTargetsHaveMaintainer = fpmTargets.every(
+      (t) => typeof build[t]?.maintainer === "string" && build[t].maintainer.trim().length > 0
+    );
+    if (!hasAuthorEmail && !hasLinuxMaintainer && !allFpmTargetsHaveMaintainer) {
+      errors.push("build.linux 构建 deb/rpm 时必须配置含邮箱的 author 或 linux.maintainer");
+    }
+
+    if (typeof desktopPkg?.name === "string" && desktopPkg.name.startsWith("@")) {
+      for (const fpmTarget of fpmTargets) {
+        const pkgName = typeof build[fpmTarget]?.packageName === "string" ? build[fpmTarget].packageName.trim() : "";
+        if (!/^[a-z0-9][a-z0-9+.-]+$/.test(pkgName)) {
+          errors.push(
+            `scoped 包名 (${desktopPkg.name}) 构建 Linux 安装包时必须配置合法的 build.${fpmTarget}.packageName`
+          );
+        }
+      }
+    }
+  }
+
   // 3.5 Windows / Linux 单架构脚本隔离检查
   for (const scriptKey of ["dist:win:x64", "dist:win:arm64", "dist:linux:x64", "dist:linux:arm64"]) {
     const scriptCmd = desktopPkg?.scripts?.[scriptKey];
