@@ -606,11 +606,12 @@ test("陪伴 · mascot settings, persistence and session reactions", async ({}, 
     await expect(pet.locator("body")).toHaveClass(/hovering/);
     // Flush one main-process roundtrip so setIgnoreMouseEvents(false) lands before pointerdown on Windows.
     await bounds();
+    const dragDir = beforeTalk.x > 60 ? -1 : 1;
     await pet.mouse.down();
-    await pet.mouse.move(startX - 24, startY, { steps: 16 });
+    await pet.mouse.move(startX + dragDir * 24, startY, { steps: 16 });
     await pet.mouse.up();
     await expect(bubble).toBeVisible();
-    await expect.poll(async () => (await bounds())!.x).toBeLessThan(beforeTalk.x - 10);
+    await expect.poll(async () => ((await bounds())!.x - beforeTalk.x) * dragDir).toBeGreaterThan(10);
     await expect.poll(async () => Math.abs((await bounds())!.width - beforeTalk.width)).toBeLessThanOrEqual(1);
     await select("off");
     await expect(preview).toBeDisabled();
