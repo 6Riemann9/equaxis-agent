@@ -234,12 +234,19 @@ fn collect_file_hits_for_query(
         return None;
     }
 
+    // Single file can contribute at most `limit` matches, up to `context` matches inside trailing
+    // context, plus 1 overflow match to prove `match_limit_reached`.
+    let per_file_cap = query
+        .limit
+        .saturating_add(query.context)
+        .saturating_add(1)
+        .min(cap_remaining);
     let mut matched_indices: Vec<usize> = Vec::new();
     for (idx, raw_line) in raw_lines[..line_count].iter().enumerate() {
         let clean = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if query.matcher.matches_line(clean) {
             matched_indices.push(idx);
-            if matched_indices.len() >= cap_remaining {
+            if matched_indices.len() >= per_file_cap {
                 break;
             }
         }
@@ -405,21 +412,15 @@ fn execute_scan_group(
     }
 
     if !group_key.is_dir {
-        let overrides = build_overrides(canon_root, group_key.glob.as_deref())?;
         let file_name = group_key
             .target_path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let glob_allows = overrides.as_ref().is_none_or(|ov| {
-            let m = ov.matched(&group_key.target_path, false);
-            if ov.num_whitelists() > 0 {
-                m.is_whitelist()
-            } else {
-                !m.is_ignore()
-            }
-        });
-        let file_buf = if glob_allows && !is_user_cancelled() {
+        // Explicit single-file `path` takes precedence over `glob` filtering (matching ripgrep CLI
+        // and explicit-file `.gitignore`/`hidden` semantics). Glob syntax was validated in
+        // `prepare_single_query`, and `exclude_paths` / `protectPaths` remain enforced there.
+        let file_buf = if !is_user_cancelled() {
             read_text_file_if_searchable(&group_key.target_path)
         } else {
             None
@@ -436,7 +437,7 @@ fn execute_scan_group(
                     if let Some(hits) =
                         collect_file_hits_for_query(buf, q, MAX_RAW_MATCHES_PER_QUERY)
                     {
-                        col.raw_match_count += hits.len();
+                        col.raw_match_count += hits.iter().filter(|h| h.is_match).count();
                         col.files.push((file_name.clone(), hits));
                     }
                 }
@@ -565,7 +566,7 @@ fn execute_scan_group(
                     continue;
                 }
                 if let Some(hits) = collect_file_hits_for_query(&buf, query, remaining) {
-                    col.raw_match_count += hits.len();
+                    col.raw_match_count += hits.iter().filter(|h| h.is_match).count();
                     col.files.push((rel_path.clone(), hits));
                 }
             }
@@ -687,7 +688,11 @@ pub fn fs_grep_with_cancel(
     let group_key = ScanGroupKey {
         target_path: prepared.target_path.clone(),
         is_dir: prepared.is_dir,
-        glob: prepared.glob.clone(),
+        glob: if prepared.is_dir {
+            prepared.glob.clone()
+        } else {
+            None
+        },
         respect_gitignore: prepared.respect_gitignore,
         hidden: prepared.hidden,
         exclude_paths: prepared.exclude_paths.clone(),
@@ -742,7 +747,7 @@ pub fn fs_grep_batch_with_cancel(
         let key = ScanGroupKey {
             target_path: p.target_path.clone(),
             is_dir: p.is_dir,
-            glob: p.glob.clone(),
+            glob: if p.is_dir { p.glob.clone() } else { None },
             respect_gitignore: p.respect_gitignore,
             hidden: p.hidden,
             exclude_paths: p.exclude_paths.clone(),
@@ -906,6 +911,8 @@ mod tests {
             .collect();
         assert_eq!(files, vec![".env.example", "src/a.ts"]);
 
+        // Explicit file target takes precedence over `glob` (matching ripgrep CLI),
+        // while directory targets still filter via `glob` and invalid globs still error.
         let single_whitelist = fs_grep(
             &reg,
             FsGrepParams {
@@ -920,8 +927,8 @@ mod tests {
                 cancel_id: None,
             },
         )
-        .expect("single file whitelist ok");
-        assert_eq!(single_whitelist.match_count, 0);
+        .expect("single file whitelist precedence ok");
+        assert_eq!(single_whitelist.match_count, 1);
 
         let single_neg = fs_grep(
             &reg,
@@ -937,8 +944,41 @@ mod tests {
                 cancel_id: None,
             },
         )
-        .expect("single file negate ok");
-        assert_eq!(single_neg.match_count, 0);
+        .expect("single file negate precedence ok");
+        assert_eq!(single_neg.match_count, 1);
+
+        let dir_glob_filtered = fs_grep(
+            &reg,
+            FsGrepParams {
+                root: root.to_string_lossy().into_owned(),
+                pattern: "ExecuteToolPlan".to_string(),
+                opts: SearchQueryOptions {
+                    path: Some("src".to_string()),
+                    glob: Some("*.ts".to_string()),
+                    literal: Some(true),
+                    ..Default::default()
+                },
+                cancel_id: None,
+            },
+        )
+        .expect("dir glob filter ok");
+        assert_eq!(dir_glob_filtered.match_count, 0);
+
+        let invalid_glob_on_file = fs_grep(
+            &reg,
+            FsGrepParams {
+                root: root.to_string_lossy().into_owned(),
+                pattern: "ExecuteToolPlan".to_string(),
+                opts: SearchQueryOptions {
+                    path: Some("src/b.js".to_string()),
+                    glob: Some("[unclosed".to_string()),
+                    literal: Some(true),
+                    ..Default::default()
+                },
+                cancel_id: None,
+            },
+        );
+        assert!(invalid_glob_on_file.is_err());
 
         fs::write(
             root.join("src").join("crlf.txt"),
@@ -1146,5 +1186,151 @@ mod tests {
             assert_eq!(res.match_count, 1);
             assert_eq!(res.matches[0].file, "local.txt");
         }
+    }
+
+    #[test]
+    fn fs_grep_batch_aligns_unicode_word_regex_duplicate_ids_and_explicit_file_precedence() {
+        let guard = TempDirGuard::new("equaxis-grep-243-06");
+        let root = &guard.path;
+        fs::write(root.join("demo.txt"), "alpha\nbeta\n中文\n").unwrap();
+        fs::write(root.join(".env"), "alpha=secret\n").unwrap();
+
+        let reg = CancelRegistry::default();
+        let batch = fs_grep_batch(
+            &reg,
+            FsGrepBatchParams {
+                root: root.to_string_lossy().into_owned(),
+                cancel_id: None,
+                queries: vec![
+                    FsGrepBatchQuery {
+                        id: "word".to_string(),
+                        pattern: r"^\w+$".to_string(),
+                        opts: SearchQueryOptions {
+                            exclude_paths: Some(vec![".env".to_string()]),
+                            ..Default::default()
+                        },
+                    },
+                    FsGrepBatchQuery {
+                        id: "alpha".to_string(),
+                        pattern: "alpha".to_string(),
+                        opts: SearchQueryOptions {
+                            exclude_paths: Some(vec![".env".to_string()]),
+                            ..Default::default()
+                        },
+                    },
+                    FsGrepBatchQuery {
+                        id: "dup".to_string(),
+                        pattern: "alpha".to_string(),
+                        opts: SearchQueryOptions {
+                            exclude_paths: Some(vec![".env".to_string()]),
+                            ..Default::default()
+                        },
+                    },
+                    FsGrepBatchQuery {
+                        id: "dup".to_string(),
+                        pattern: "beta".to_string(),
+                        opts: SearchQueryOptions {
+                            exclude_paths: Some(vec![".env".to_string()]),
+                            ..Default::default()
+                        },
+                    },
+                    FsGrepBatchQuery {
+                        id: "explicit-glob".to_string(),
+                        pattern: "alpha".to_string(),
+                        opts: SearchQueryOptions {
+                            path: Some("demo.txt".to_string()),
+                            glob: Some("*.js".to_string()),
+                            ..Default::default()
+                        },
+                    },
+                    FsGrepBatchQuery {
+                        id: "protected-env".to_string(),
+                        pattern: "alpha".to_string(),
+                        opts: SearchQueryOptions {
+                            path: Some(".env".to_string()),
+                            exclude_paths: Some(vec![".env".to_string()]),
+                            ..Default::default()
+                        },
+                    },
+                ],
+            },
+        )
+        .expect("batch ok");
+
+        assert_eq!(
+            batch.results[0]
+                .matches
+                .iter()
+                .map(|m| m.line)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            batch.results[1]
+                .matches
+                .iter()
+                .map(|m| m.line)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(batch.results[2].id, "dup");
+        assert_eq!(
+            batch.results[2]
+                .matches
+                .iter()
+                .map(|m| m.line)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(batch.results[3].id, "dup");
+        assert_eq!(
+            batch.results[3]
+                .matches
+                .iter()
+                .map(|m| m.line)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert_eq!(
+            batch.results[4]
+                .matches
+                .iter()
+                .map(|m| m.line)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(!batch.results[5].ok);
+    }
+
+    #[test]
+    fn high_hit_volume_single_file_and_context_preserve_limit_and_truncation_flags() {
+        let guard = TempDirGuard::new("equaxis-grep-high-vol");
+        let root = &guard.path;
+        let big_content = "hit_line_payload\n".repeat(25_000);
+        fs::write(root.join("z_heavy.txt"), &big_content).unwrap();
+        fs::write(root.join("a_first.txt"), "hit_line_payload\n").unwrap();
+
+        let reg = CancelRegistry::default();
+        let res = fs_grep(
+            &reg,
+            FsGrepParams {
+                root: root.to_string_lossy().into_owned(),
+                pattern: "hit_line_payload".to_string(),
+                opts: SearchQueryOptions {
+                    literal: Some(true),
+                    limit: Some(150),
+                    context: Some(2),
+                    ..Default::default()
+                },
+                cancel_id: None,
+            },
+        )
+        .expect("high volume grep ok");
+
+        assert!(res.ok);
+        assert_eq!(res.match_count, 150);
+        assert!(res.match_limit_reached);
+        assert!(res.truncated);
+        assert_eq!(res.matches[0].file, "a_first.txt");
     }
 }

@@ -14,6 +14,7 @@ import {
   validateBatchQueryGovernance
 } from "../src/content-search.mjs";
 import { resolveNativeAccelerator } from "#sandbox/native-accelerator";
+import { registeredChildren } from "#sandbox/process-tree";
 import { getExtensionTelemetrySink, resetTelemetryHubs } from "../src/extension-runtime-services.mjs";
 import { RISK, classifyToolCall, validateToolInput } from "../src/policy.mjs";
 import { withIsolatedHome } from "./helpers/isolated-home.mjs";
@@ -671,5 +672,183 @@ test(
       await disposeResidentSearchClient();
       await resetTelemetryHubs();
     }
+  }
+);
+
+test(
+  "#243-06 (BASE-05/BASE-06): 合并正则 ^\\w+$+alpha、重复 query ID 与显式单文件+glob 优先级在 Native 与 rg 间完全一致",
+  { skip: SKIP_ANY_ENGINE },
+  async (t) => {
+    withIsolatedHome(t, "equaxis-cs-243-06-");
+    const { ws } = createTempWorkspace(t);
+    writeFiles(ws, {
+      "demo.txt": "alpha\nbeta\n中文\n",
+      "demo_crlf.txt": "alpha\r\nbeta\r\n中文\r\n",
+      ".env": "alpha=SHOULD_STAY_BLOCKED\n"
+    });
+
+    const runs = availableSearchRuns();
+    assert.ok(runs.length > 0);
+
+    // 1. BASE-05: 单查 ^\w+$ 与合并 (^\w+$ + alpha) 在 LF 与 CRLF 下均返回 1, 2, 3 与 1
+    const singleWordQueries = [{ id: "word-only", pattern: "^\\w+$", path: "demo.txt" }];
+    const mergedQueries = [
+      { id: "word", pattern: "^\\w+$", path: "demo.txt" },
+      { id: "alpha", pattern: "alpha", path: "demo.txt" },
+      { id: "word-crlf", pattern: "^\\w+$", path: "demo_crlf.txt" },
+      { id: "alpha-crlf", pattern: "alpha", path: "demo_crlf.txt" }
+    ];
+
+    // 2. BASE-06: 重复 query ID（显式同名 + 缺省 q2 撞名）必须按输入下标独立归属
+    const dupIdQueries = [
+      { id: "dup", pattern: "alpha", path: "demo.txt" },
+      { id: "dup", pattern: "beta", path: "demo.txt" },
+      { id: "q4", pattern: "alpha", path: "demo.txt" },
+      { pattern: "中文", path: "demo.txt" }
+    ];
+
+    // 3. BASE-06: 显式单文件 path 优先于 glob；目录搜索仍受 glob 过滤；非法 glob 报错；protectPaths 仍拦截
+    const precedenceQueries = [
+      { id: "explicit-pos-glob", pattern: "alpha", path: "demo.txt", glob: "*.js" },
+      { id: "explicit-neg-glob", pattern: "alpha", path: "demo.txt", glob: "!*.txt" },
+      { id: "dir-glob-filtered", pattern: "alpha", path: ".", glob: "*.js" },
+      { id: "explicit-bad-glob", pattern: "alpha", path: "demo.txt", glob: "[unclosed" },
+      { id: "explicit-protected", pattern: "alpha", path: ".env", glob: "*.txt" }
+    ];
+
+    const resultsByEngine = [];
+    for (const r of runs) {
+      const singleWord = await executeContentSearchBatch(
+        { cwd: ws, engine: r.engine, queries: singleWordQueries },
+        r.opts
+      );
+      const merged = await executeContentSearchBatch(
+        { cwd: ws, engine: r.engine, queries: mergedQueries },
+        r.opts
+      );
+      const dupIds = await executeContentSearchBatch(
+        { cwd: ws, engine: r.engine, queries: dupIdQueries },
+        r.opts
+      );
+      const precedence = await executeContentSearchBatch(
+        { cwd: ws, engine: r.engine, protectPaths: [".env"], queries: precedenceQueries },
+        r.opts
+      );
+
+      assert.deepEqual(singleWord.results[0].matches.map((m) => m.line), [1, 2, 3]);
+      assert.deepEqual(merged.results[0].matches.map((m) => m.line), [1, 2, 3]);
+      assert.deepEqual(merged.results[1].matches.map((m) => m.line), [1]);
+      assert.deepEqual(merged.results[2].matches.map((m) => m.line), [1, 2, 3]);
+      assert.deepEqual(merged.results[3].matches.map((m) => m.line), [1]);
+
+      assert.equal(dupIds.results[0].id, "dup");
+      assert.deepEqual(dupIds.results[0].matches.map((m) => ({ line: m.line, text: m.text })), [{ line: 1, text: "alpha" }]);
+      assert.equal(dupIds.results[1].id, "dup");
+      assert.deepEqual(dupIds.results[1].matches.map((m) => ({ line: m.line, text: m.text })), [{ line: 2, text: "beta" }]);
+      assert.equal(dupIds.results[2].id, "q4");
+      assert.deepEqual(dupIds.results[2].matches.map((m) => m.line), [1]);
+      assert.equal(dupIds.results[3].id, "q4");
+      assert.deepEqual(dupIds.results[3].matches.map((m) => m.line), [3]);
+
+      assert.deepEqual(precedence.results[0].matches.map((m) => m.line), [1]);
+      assert.deepEqual(precedence.results[1].matches.map((m) => m.line), [1]);
+      assert.equal(precedence.results[2].matchCount, 0);
+      assert.equal(precedence.results[3].ok, false);
+      assert.equal(precedence.results[4].ok, false);
+      assert.equal(precedence.results[4].blocked, true);
+
+      resultsByEngine.push({ singleWord, merged, dupIds, precedence });
+    }
+
+    if (resultsByEngine.length === 2) {
+      const [nat, rg] = resultsByEngine;
+      for (const key of ["singleWord", "merged", "dupIds"]) {
+        assert.deepEqual(
+          nat[key].results.map((x) => ({ id: x.id, ok: x.ok, matchCount: x.matchCount, matches: x.matches })),
+          rg[key].results.map((x) => ({ id: x.id, ok: x.ok, matchCount: x.matchCount, matches: x.matches })),
+          `native vs rg parity mismatch in ${key}`
+        );
+      }
+      assert.deepEqual(
+        nat.precedence.results.slice(0, 3).map((x) => ({ id: x.id, ok: x.ok, matchCount: x.matchCount, matches: x.matches })),
+        rg.precedence.results.slice(0, 3).map((x) => ({ id: x.id, ok: x.ok, matchCount: x.matchCount, matches: x.matches }))
+      );
+    }
+  }
+);
+
+test(
+  "#243-06 (BASE-09): 大量命中截断、显式二进制跳过、无.git的.gitignore、超长行、中文路径与取消回收子进程",
+  { skip: SKIP_ANY_ENGINE },
+  async (t) => {
+    withIsolatedHome(t, "equaxis-cs-base09-");
+    const { ws } = createTempWorkspace(t);
+
+    const longSuffix = "X".repeat(700);
+    const heavyLines = Array.from({ length: 240 }, (_, i) => `HIT_VOL_TOKEN row_${i}`).join("\n") + "\n";
+    writeFiles(ws, {
+      // 故意不建 .git 目录，验证 --no-require-git 与 require_git(false) 一致
+      ".gitignore": "ignored_sub/\n",
+      "ignored_sub/skip.txt": "HIT_VOL_TOKEN\nCHINESE_PATH_HIT\n",
+      "a_heavy.txt": heavyLines,
+      "b_heavy.txt": heavyLines,
+      "long.txt": `LONG_LINE_TOKEN_${longSuffix}\n`,
+      "目录 空格/中文文件.txt": "第一行\r\nCHINESE_PATH_HIT_锚点\r\n"
+    });
+    fs.writeFileSync(path.join(ws, "bin.dat"), Buffer.from("HIT_VOL_TOKEN\0binary_payload\n", "utf8"));
+
+    const queries = [
+      { id: "vol", pattern: "HIT_VOL_TOKEN", literal: true, limit: 120 },
+      { id: "long", pattern: "LONG_LINE_TOKEN_", literal: true },
+      { id: "zh-path", pattern: "CHINESE_PATH_HIT_锚点$", path: path.join("目录 空格", "中文文件.txt") },
+      { id: "bin-explicit", pattern: "HIT_VOL_TOKEN", path: "bin.dat", literal: true }
+    ];
+
+    const runs = availableSearchRuns();
+    const outputs = [];
+    for (const r of runs) {
+      const res = await executeContentSearchBatch({ cwd: ws, engine: r.engine, queries }, r.opts);
+      assert.equal(res.results[0].matchCount, 120);
+      assert.equal(res.results[0].matchLimitReached, true);
+      assert.equal(res.results[0].truncated, true);
+      assert.equal(res.results[0].matches.some((m) => m.file.includes("ignored_sub") || m.file === "bin.dat"), false);
+      // 验证不丢行不重行：a_heavy.txt 排在 b_heavy.txt 前，恰好行 1..120
+      assert.deepEqual(
+        res.results[0].matches.map((m) => `${m.file}:${m.line}`),
+        Array.from({ length: 120 }, (_, i) => `a_heavy.txt:${i + 1}`)
+      );
+
+      assert.equal(res.results[1].matchCount, 1);
+      assert.equal(res.results[1].linesTruncated, true);
+      assert.match(res.results[1].matches[0].text, /\.\.\. \[truncated\]$/);
+
+      assert.equal(res.results[2].matchCount, 1);
+      assert.equal(res.results[2].matches[0].file, "中文文件.txt");
+      assert.equal(res.results[2].matches[0].line, 2);
+
+      assert.equal(res.results[3].matchCount, 0);
+      outputs.push(res);
+
+      // 中途取消并确认子进程登记表清空
+      const ac = new AbortController();
+      const pending = executeContentSearchBatch(
+        { cwd: ws, engine: r.engine, queries: [{ id: "abort-q", pattern: "HIT_VOL_TOKEN", literal: true }] },
+        { ...r.opts, signal: ac.signal }
+      );
+      ac.abort();
+      const cancelledRes = await pending;
+      assert.ok(cancelledRes.cancelled === true || cancelledRes.ok === true);
+    }
+
+    if (outputs.length === 2) {
+      assert.deepEqual(
+        outputs[0].results.map((r) => ({ id: r.id, matchCount: r.matchCount, matchLimitReached: r.matchLimitReached, linesTruncated: r.linesTruncated, matches: r.matches })),
+        outputs[1].results.map((r) => ({ id: r.id, matchCount: r.matchCount, matchLimitReached: r.matchLimitReached, linesTruncated: r.linesTruncated, matches: r.matches }))
+      );
+    }
+
+    await disposeResidentSearchClient();
+    const leftoverSearchChildren = registeredChildren().filter((c) => c.label.includes("search") || c.label.includes("rg"));
+    assert.deepEqual(leftoverSearchChildren, []);
   }
 );

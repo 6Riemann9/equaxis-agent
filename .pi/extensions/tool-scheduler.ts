@@ -18,10 +18,21 @@ const TASK = Type.Object({
 });
 
 const BATCH_QUERY = Type.Object({
-  id: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
+  id: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: 80,
+      description: "Optional query label (duplicate IDs are permitted and attributed independently in order)"
+    })
+  ),
   pattern: Type.String({ minLength: 1, description: "Search pattern (regex or literal string)" }),
-  path: Type.Optional(Type.String({ description: "Workspace-relative directory or file to search" })),
-  glob: Type.Optional(Type.String({ description: "Optional glob filter relative to search path" })),
+  path: Type.Optional(
+    Type.String({
+      description:
+        "Workspace-relative directory or file to search (explicit file takes precedence over glob; protectPaths still enforced)"
+    })
+  ),
+  glob: Type.Optional(Type.String({ description: "Optional glob filter for directory searches relative to search path" })),
   ignoreCase: Type.Optional(Type.Boolean()),
   literal: Type.Optional(Type.Boolean()),
   context: Type.Optional(Type.Integer({ minimum: 0, maximum: 20 })),
