@@ -582,8 +582,13 @@ test("陪伴 · mascot settings, persistence and session reactions", async ({}, 
     const spriteBefore = (await sprite.boundingBox())!;
     await preview.click();
     await expect(bubble).toHaveAttribute("data-kind", "preview");
+    const side = await pet.locator("body").getAttribute("data-side");
+    expect(side === "above" || side === "below").toBe(true);
     const withTalk = (await bounds())!;
-    expect(Math.abs(withTalk.y + withTalk.height - beforeTalk.y - beforeTalk.height)).toBeLessThanOrEqual(1);
+    const anchoredDrift = side === "below"
+      ? Math.abs(withTalk.y - beforeTalk.y)
+      : Math.abs(withTalk.y + withTalk.height - beforeTalk.y - beforeTalk.height);
+    expect(anchoredDrift).toBeLessThanOrEqual(1);
     const spriteAfter = (await sprite.boundingBox())!;
     expect(spriteAfter.height).toBeCloseTo(spriteBefore.height, 2);
     expect(spriteAfter.width).toBeCloseTo(spriteBefore.width, 2);
