@@ -23,6 +23,10 @@ export const enChat = {
 
   planBannerTitle: "Plan Mode Guardrail Active (Read-Only)",
   planBannerDesc: "All file writes and mutating shell commands are blocked; agent can only inspect and propose a plan.",
+  zenBannerTitle: "Zen Mode Active (Unrestricted)",
+  zenBannerDesc: "All approval prompts, path guards, and safety checks are bypassed; exit when finished.",
+  bypassBannerTitle: "Sandbox Bypass Active",
+  bypassBannerDesc: "Actions run without per-step prompts inside the isolated sandbox; exit anytime to restore asks.",
   planConfirmTitle: "Execution Plan Ready for Confirmation",
   planConfirmDesc: "Proceed autonomously under deterministic Auto guardrails, or step through with manual approvals.",
   planExecAuto: "Execute with Auto",

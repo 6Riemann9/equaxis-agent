@@ -105,6 +105,8 @@ export const enProjects = {
   "sessionsGov.targetProjectAria": "Target project",
   "sessionsGov.reassignBtn": "Move",
   "sessionsGov.open": "Open",
+  "sessionsGov.restoreProject": "Restore to sidebar",
+  "sessionsGov.projectRestored": "Restored {target} to sidebar projects",
   "sessionsGov.restore": "Restore",
   "sessionsGov.archive": "Archive",
   "sessionsGov.confirmDeleteOne": "Confirm",

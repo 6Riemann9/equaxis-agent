@@ -968,6 +968,10 @@ export function createSessionCrudActions(deps: {
           const shouldClearChatMax =
             nextArchived && (state.chatMaximizedPane === leafPane || (isArchivingActive && state.chatMaximizedPane === "chat"));
           return {
+            ...(nextArchived && isArchivingActive ? { activeSessionId: null, activeSessionPath: null } : {}),
+            ...(nextArchived && state.lastActiveSessionByMode[archivedMode] === sessionId
+              ? { lastActiveSessionByMode: { ...state.lastActiveSessionByMode, [archivedMode]: null } }
+              : {}),
             splitSessionId:
               nextArchived && state.splitSessionId === sessionId ? null : state.splitSessionId,
             ...(shouldClearMax ? { maximizedPane: null } : {}),

@@ -704,3 +704,82 @@ test("BUG-005: SessionSidebar 与 TopNavBar 默认以 initialMode=\"open\" 打�
   assert.match(topNavSrc, /<ProjectCreateModal\b[\s\S]*?\binitialMode="open"/);
   assert.equal(/<ProjectCreateModal\b[\s\S]*?\binitialMode="create"/.test(topNavSrc), false);
 });
+
+test("M20: SessionsGovernanceTab 为已移出但磁盘存在的历史项目会话展示重新加入侧栏按钮", async (t) => {
+  const sharedOut = path.join(tempDir, "sessions-gov-with-store.mjs");
+  await build({
+    stdin: {
+      contents: [
+        'export { SessionsGovernanceTab, canRestoreProjectForSession } from "./src/renderer/components/settings/ProjectsAndSessionsTabs.tsx";',
+        'export { useDesktopStore } from "./src/renderer/store/useDesktopStore.ts";'
+      ].join("\n"),
+      resolveDir: desktopRoot,
+      loader: "ts"
+    },
+    outfile: sharedOut,
+    bundle: true,
+    splitting: false,
+    platform: "browser",
+    format: "esm",
+    target: "es2022",
+    tsconfig: path.join(desktopRoot, "tsconfig.json"),
+    external: ["react", "react/*", "react-dom", "react-dom/*", "lucide-react", "zustand", "zustand/*"],
+    logLevel: "silent"
+  });
+  const { SessionsGovernanceTab, canRestoreProjectForSession, useDesktopStore: sharedStore } =
+    await import(pathToFileURL(sharedOut).href);
+  const prevState = sharedStore.getState();
+  t.after(() => sharedStore.setState(prevState, true));
+  const registered = [
+    { id: "p-reg", name: "RegProj", path: "D:\\work\\reg", exists: true, pinned: false, lastOpenedAt: 1, addedAt: 1, hasEquaxisConfig: false, hasPiSettings: false, sessionCount: 1 }
+  ];
+  sharedStore.setState({ locale: "zh", registeredProjects: registered });
+
+  const tabsSrc = fs.readFileSync(
+    path.join(desktopRoot, "src", "renderer", "components", "settings", "ProjectsAndSessionsTabs.tsx"),
+    "utf8"
+  );
+  assert.ok(tabsSrc.includes("sessionsGov.restoreProject"));
+  assert.ok(tabsSrc.includes("gov-restore-project-"));
+
+  // 仅未关联注册项目、非临时会话且磁盘目录仍存在时允许「重新加入侧栏」
+  assert.equal(
+    canRestoreProjectForSession(
+      { isScratchSession: false, cwdExists: true, cwd: "D:\\work\\removed-exists" },
+      registered
+    ),
+    true
+  );
+  assert.equal(
+    canRestoreProjectForSession(
+      { isScratchSession: true, cwdExists: true, cwd: "C:\\Users\\demo\\.equaxis\\scratch-sessions" },
+      registered
+    ),
+    false
+  );
+  assert.equal(
+    canRestoreProjectForSession(
+      { isScratchSession: false, cwdExists: false, cwd: "D:\\work\\gone" },
+      registered
+    ),
+    false
+  );
+  assert.equal(
+    canRestoreProjectForSession(
+      { isScratchSession: false, cwdExists: true, cwd: "d:/work/reg/", registeredProjectName: "RegProj" },
+      registered
+    ),
+    false
+  );
+  // 即使 entry 缓存尚未刷新但 store.registeredProjects 已加入该项目，也不重复显示加入按钮
+  assert.equal(
+    canRestoreProjectForSession(
+      { isScratchSession: false, cwdExists: true, cwd: "d:/work/reg/" },
+      registered
+    ),
+    false
+  );
+
+  const html = renderToStaticMarkup(React.createElement(SessionsGovernanceTab));
+  assert.ok(html.includes('data-testid="sessions-governance-panel"'));
+});

@@ -113,6 +113,30 @@ test("Appearance persists local font families independently and rejects malforme
     assert.equal(readDesktopSettings(file).appearance.interfaceFont, preset);
     assert.equal(readDesktopSettings(file).appearance.responseFont, preset);
   }
+
+  // codeFont 校验复用 isFontFamily：非法 CSS 注入被拦截，磁盘损坏回退 ""，有效字体与清空 "" 正常落盘
+  const corruptCodeFile = path.join(dir, "corrupt-code-font.json");
+  fs.writeFileSync(
+    corruptCodeFile,
+    JSON.stringify({ code: { codeFont: 'JetBrains";color:red' } }),
+    "utf8"
+  );
+  assert.equal(readDesktopSettings(corruptCodeFile).code.codeFont, "");
+
+  updateDesktopSettings({ code: { codeFont: "  JetBrains Mono  " } }, file);
+  assert.equal(readDesktopSettings(file).code.codeFont, "JetBrains Mono");
+  for (const badCodeFont of [
+    "@SimSun",
+    "bad\nname",
+    'foo", "bar',
+    "url; color: red",
+    "x".repeat(121)
+  ]) {
+    const afterBadCode = updateDesktopSettings({ code: { codeFont: badCodeFont } }, file);
+    assert.equal(afterBadCode.code.codeFont, "JetBrains Mono");
+  }
+  const resetCode = updateDesktopSettings({ code: { codeFont: "   " } }, file);
+  assert.equal(resetCode.code.codeFont, "");
 });
 
 test("getPrivacyOverview strips credentials from endpoint URL and never exposes API keys", async (t) => {

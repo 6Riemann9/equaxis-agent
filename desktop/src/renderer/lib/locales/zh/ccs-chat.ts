@@ -26,6 +26,8 @@ export const zhCcsChat = {
   "ccs.chat.thinkingChars": "{count} 字",
   "ccs.chat.streamingThinking": "正在组织回复…",
   "ccs.chat.exitPlan": "退出规划",
+  "ccs.chat.exitZen": "退出 Zen",
+  "ccs.chat.exitBypass": "退出 Bypass",
   "ccs.chat.summaryCollapsedThinking": "推理过程",
   "ccs.chat.summaryCollapsedTools": "{count} 个工具调用",
   "ccs.chat.summaryCollapsedPrefix": "精简视图：已折叠 {parts}",

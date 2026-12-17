@@ -8,7 +8,9 @@ import type { ChatMessageAttachment } from "./protocol.js";
  */
 
 const EQUAXIS_PAIRED_CONTROL_BLOCK_RE =
-  /<(equaxis_[a-z0-9_]+)\b[^>]*>[\s\S]*?<\/\1>[ \t]*(?:\r?\n)*/gi;
+  /<(equaxis_[a-z0-9_]+)\b[^>]*>[\s\S]*?<\/\1>[ \t]*(?:\r?\n)*|<skill\b[^>]*\bname\s*=\s*(?:"[^"]*"|'[^']*')[^>]*>[\s\S]*?<\/skill>[ \t]*(?:\r?\n)*/gi;
+const SKILL_PAIRED_CONTROL_BLOCK_RE =
+  /<skill\b([^>]*)>[\s\S]*?<\/skill>[ \t]*(?:\r?\n)*/gi;
 const EQUAXIS_QUOTE_BLOCK_RE =
   /<equaxis_quote>([\s\S]*?)<\/equaxis_quote>[ \t]*(?:\r?\n)*/gi;
 const ATTACHED_FOLDER_RE =
@@ -17,7 +19,9 @@ const ATTACHED_FILE_SELF_CLOSING_RE =
   /<attached_file\s+([^>]*?)\s*\/>[ \t]*(?:\r?\n)*/gi;
 const ATTACHED_FILE_PAIRED_RE =
   /<attached_file\s+([^>]*)>[\s\S]*?<\/attached_file>[ \t]*(?:\r?\n)*/gi;
-const XML_ATTR_RE = /([a-zA-Z_][\w-]*)="([^"]*)"/g;
+const XML_ATTR_RE = /([a-zA-Z_][\w-]*)=(?:"([^"]*)"|'([^']*)')/g;
+const LEADING_SLASH_COMMAND_RE = /^\/([a-zA-Z][a-zA-Z0-9_.:-]*)(?=\s|$)\s*/;
+const VALID_SKILL_NAME_RE = /^[a-zA-Z0-9_.:-]+$/;
 
 function unescapeXmlAttr(value: string): string {
   return value
@@ -32,7 +36,7 @@ function parseXmlAttrs(rawAttrs: string): Record<string, string> {
   XML_ATTR_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = XML_ATTR_RE.exec(rawAttrs)) !== null) {
-    attrs[match[1]] = unescapeXmlAttr(match[2]);
+    attrs[match[1]] = unescapeXmlAttr(match[2] ?? match[3] ?? "");
   }
   return attrs;
 }
@@ -82,21 +86,21 @@ export function serializeQuotePromptBlock(content: string): string {
  */
 export function stripPromptInstruction(text: string): string {
   if (!text) return "";
-  if (!/<equaxis_[a-z0-9_]+\b/i.test(text)) return text;
+  if (!/<(?:equaxis_[a-z0-9_]+|skill)\b/i.test(text)) return text;
 
   let current = text;
-  let strippedBlock = false;
+  let strippedEquaxisBlock = false;
   while (true) {
     EQUAXIS_PAIRED_CONTROL_BLOCK_RE.lastIndex = 0;
-    const next = current.replace(EQUAXIS_PAIRED_CONTROL_BLOCK_RE, () => {
-      strippedBlock = true;
+    const next = current.replace(EQUAXIS_PAIRED_CONTROL_BLOCK_RE, (_full, equaxisTag?: string) => {
+      if (equaxisTag) strippedEquaxisBlock = true;
       return "";
     });
     if (next === current) break;
     current = next;
   }
 
-  if (strippedBlock) {
+  if (strippedEquaxisBlock) {
     current = current.replace(/^\s*User request:[ \t]*(?:\r?\n)*/i, "");
   }
 
@@ -132,6 +136,18 @@ export function parsePersistedUserMessage(rawText: string): {
         name: buildQuoteSummaryTitle(content),
         content
       });
+    }
+    return "";
+  });
+
+  // 剥离 Pi 展开的 <skill name="..." ...>...</skill> 块，并在未先解析出 /skill:<name> 时还原前导命令胶囊
+  const extractedSkillNames: string[] = [];
+  working = working.replace(SKILL_PAIRED_CONTROL_BLOCK_RE, (full, rawAttrs: string) => {
+    const attrs = parseXmlAttrs(String(rawAttrs ?? ""));
+    const skillName = attrs.name?.trim();
+    if (!skillName) return full;
+    if (VALID_SKILL_NAME_RE.test(skillName)) {
+      extractedSkillNames.push(skillName);
     }
     return "";
   });
@@ -174,6 +190,32 @@ export function parsePersistedUserMessage(rawText: string): {
   });
 
   const cleanedText = stripPromptInstruction(working);
+  if (extractedSkillNames.length > 0) {
+    const existingLower = new Set<string>();
+    let scan = cleanedText.trimStart();
+    while (scan) {
+      const match = LEADING_SLASH_COMMAND_RE.exec(scan);
+      if (!match) break;
+      existingLower.add(match[1].toLowerCase());
+      scan = scan.slice(match[0].length);
+    }
+    const restoredTokens: string[] = [];
+    for (const skillName of extractedSkillNames) {
+      const cmdName = skillName.toLowerCase().startsWith("skill:")
+        ? skillName
+        : `skill:${skillName}`;
+      const lower = cmdName.toLowerCase();
+      if (existingLower.has(lower)) continue;
+      existingLower.add(lower);
+      restoredTokens.push(`/${cmdName}`);
+    }
+    if (restoredTokens.length > 0) {
+      return {
+        text: cleanedText ? `${restoredTokens.join(" ")} ${cleanedText}` : restoredTokens.join(" "),
+        attachments
+      };
+    }
+  }
   return {
     text: cleanedText,
     attachments

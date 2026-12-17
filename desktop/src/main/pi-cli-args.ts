@@ -23,9 +23,42 @@ function hasExplicitToolsFlag(args: readonly string[]): boolean {
 }
 
 /**
+ * 检测参数列表在 `--` 位置分隔符之前是否已显式传入技能选择或禁用标志。
+ */
+function hasExplicitSkillsFlag(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (
+      arg === "--skill" ||
+      arg.startsWith("--skill=") ||
+      arg === "--skills" ||
+      arg.startsWith("--skills=") ||
+      arg === "--no-skills" ||
+      arg === "-ns"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 在 `--` 位置分隔符之前追加指定参数。
+ */
+function appendBeforePositionalSeparator(args: string[], ...flags: string[]): void {
+  const dashIndex = args.indexOf("--");
+  if (dashIndex !== -1) {
+    args.splice(dashIndex, 0, ...flags);
+  } else {
+    args.push(...flags);
+  }
+}
+
+/**
  * 组装 Pi CLI 进程启动参数。
  * 当会话已显式指定模型或思考等级时直接在命令行透传，避免启动时先加载全局默认模型后再二次切换；
- * 当未显式传入 `--tools` 时，默认追加 `--tools +grep,+find,+ls` 以激活 Pi 原生检索铁三角。
+ * 当未显式传入 `--tools` 时，默认追加 `--tools +grep,+find,+ls` 以激活 Pi 原生检索铁三角；
+ * 当未显式传入 `--skill`/`--skills`/`--no-skills` 时，默认追加 `--no-skills` 禁止 Pi 原生模板替换，交由 Equaxis 技能扩展统一调度。
  */
 export function buildPiRpcCliArgs(options: AgentBackendStartOptions): string[] {
   const args: string[] = ["--no-banner"];
@@ -58,12 +91,11 @@ export function buildPiRpcCliArgs(options: AgentBackendStartOptions): string[] {
   }
 
   if (!hasExplicitToolsFlag(args)) {
-    const dashIndex = args.indexOf("--");
-    if (dashIndex !== -1) {
-      args.splice(dashIndex, 0, "--tools", "+grep,+find,+ls");
-    } else {
-      args.push("--tools", "+grep,+find,+ls");
-    }
+    appendBeforePositionalSeparator(args, "--tools", "+grep,+find,+ls");
+  }
+
+  if (!hasExplicitSkillsFlag(args)) {
+    appendBeforePositionalSeparator(args, "--no-skills");
   }
 
   return args;

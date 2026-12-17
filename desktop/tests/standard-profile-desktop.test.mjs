@@ -37,26 +37,36 @@ async function loadDesktopTsModule(t, relPath) {
 }
 
 test("desktop extensions scope & config-signature & UI 去档位化", async (t) => {
-  // 1) buildPiRpcCliArgs 默认附加 --tools +grep,+find,+ls，显式覆盖尊重参数
+  // 1) buildPiRpcCliArgs 默认附加 --tools +grep,+find,+ls 与 --no-skills，显式覆盖尊重参数
   const { buildPiRpcCliArgs } = await loadDesktopTsModule(t, "desktop/src/main/pi-cli-args.ts");
   const argsDefault = buildPiRpcCliArgs({ sessionId: "s1", cwd: repoRoot });
   const defIdx = argsDefault.indexOf("--tools");
   assert.notEqual(defIdx, -1);
   assert.equal(argsDefault[defIdx + 1], "+grep,+find,+ls");
+  assert.ok(argsDefault.includes("--no-skills"));
 
   const argsCustom = buildPiRpcCliArgs({
     sessionId: "s2",
     cwd: repoRoot,
-    args: ["--tools", "read,grep"]
+    args: ["--tools", "read,grep", "--skill", "/tmp/my-skill"]
   });
   assert.equal(argsCustom.filter((x) => x === "--tools").length, 1);
+  assert.equal(argsCustom.includes("--no-skills"), false);
+
+  const argsCustomPlural = buildPiRpcCliArgs({
+    sessionId: "s2b",
+    cwd: repoRoot,
+    args: ["--skills", "/tmp/skills"]
+  });
+  assert.equal(argsCustomPlural.includes("--no-skills"), false);
 
   const argsAfterDash = buildPiRpcCliArgs({
     sessionId: "s3",
     cwd: repoRoot,
-    args: ["--", "--tools", "bash"]
+    args: ["--", "--tools", "bash", "--skills", "ignored"]
   });
   assert.ok(argsAfterDash.slice(0, argsAfterDash.indexOf("--")).includes("+grep,+find,+ls"));
+  assert.ok(argsAfterDash.slice(0, argsAfterDash.indexOf("--")).includes("--no-skills"));
 
   // 2) updateExtensionsOrProfile 修复 .pi/equaxis.json 静默覆盖全局设置
   const [svcMod, settingsMod, sigMod] = await Promise.all([

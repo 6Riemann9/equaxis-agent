@@ -401,10 +401,21 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
   removeProject: async (projectPath) => {
     const prevProjects = get().registeredProjects;
     const targetNorm = normalizeClientPath(projectPath);
+    const targetPrefix = targetNorm ? (targetNorm.endsWith("/") ? targetNorm : `${targetNorm}/`) : "";
+    const matchesTargetOrSub = (candidate?: string | null): boolean => {
+      const norm = normalizeClientPath(candidate ?? "");
+      return Boolean(targetNorm && norm && (norm === targetNorm || norm.startsWith(targetPrefix)));
+    };
     const removedIndex = prevProjects.findIndex(
       (p) => normalizeClientPath(p.path) === targetNorm
     );
     const registeredProjects = await getDesktopClient().projectsRemove({ projectPath });
+    const nextProject = registeredProjects.find((p) => p.exists);
+    const isRemovingCurrentCwd = matchesTargetOrSub(get().cwd);
+    const activeSession = get().sessions?.find((s) => s.id === get().activeSessionId);
+    const activeBelongsToRemoved =
+      matchesTargetOrSub(get().activeSessionCwd) || matchesTargetOrSub(activeSession?.cwd);
+
     set((state) => {
       const stillSelected =
         state.settingsSelectedProject &&
@@ -415,34 +426,76 @@ export const createGovernanceSlice: DesktopSliceCreator<GovernanceSlice> = (set,
         removedIndex >= 0
           ? Math.min(removedIndex, Math.max(0, registeredProjects.length - 1))
           : 0;
+      const shouldClearLastProject = !nextProject && (isRemovingCurrentCwd || activeBelongsToRemoved);
       return {
         registeredProjects,
-        recentWorkspaces: state.recentWorkspaces.filter(
-          (p) => normalizeClientPath(p) !== targetNorm
-        ),
+        recentWorkspaces: state.recentWorkspaces.filter((p) => !matchesTargetOrSub(p)),
         settingsSelectedProject: stillSelected
           ? state.settingsSelectedProject
-          : registeredProjects[fallbackIdx]?.path ?? null
+          : registeredProjects[fallbackIdx]?.path ?? null,
+        ...(shouldClearLastProject
+          ? {
+              cwd: "",
+              activeSessionId: null,
+              activeSessionPath: null,
+              activeSessionCwd: "",
+              fileTree: [],
+              gitStatus: null,
+              gitDiff: null,
+              worktrees: [],
+              previewFile: null,
+              activeEditorPath: null,
+              activeEditorAbsPath: null,
+              projectDefaultModel: null,
+              projectDefaultPermissionMode: null
+            }
+          : {})
       };
     });
 
-    // 若移除的是当前活跃项目，自动平滑切换至第一个仍存在的已注册项目
-    if (normalizeClientPath(get().cwd) === targetNorm) {
-      const nextProject = registeredProjects.find((p) => p.exists);
+    // 若移除的是当前活跃项目，自动平滑切换至第一个仍存在的已注册项目；若已无剩余项目则递增世代阻断滞留刷新
+    if (isRemovingCurrentCwd) {
       if (nextProject) {
         await get().switchWorkspace(nextProject.path);
+      } else {
+        storeEpochs.workspace += 1;
+        storeEpochs.gitRefresh += 1;
+        storeEpochs.fileTreeRefresh += 1;
+        storeEpochs.governanceRefresh += 1;
+        storeEpochs.sessionSelect += 1;
       }
     }
   },
 
   pruneMissingProjects: async () => {
+    const prevProjects = get().registeredProjects;
     const registeredProjects = await getDesktopClient().projectsRemove({ pruneMissing: true });
+    const remainingNorms = new Set(
+      registeredProjects.filter((p) => p.exists !== false).map((p) => normalizeClientPath(p.path)).filter(Boolean)
+    );
+    const prunedNorms = new Set(
+      prevProjects
+        .map((p) => normalizeClientPath(p.path))
+        .filter((norm) => Boolean(norm) && !remainingNorms.has(norm))
+    );
+    const belongsToRemaining = (candidate: string): boolean => {
+      const norm = normalizeClientPath(candidate);
+      if (!norm || prunedNorms.has(norm) || remainingNorms.size === 0) return false;
+      if (remainingNorms.has(norm)) return true;
+      for (const root of remainingNorms) {
+        if (norm.startsWith(root.endsWith("/") ? root : `${root}/`)) return true;
+      }
+      return false;
+    };
     set((state) => {
       const stillSelected =
         state.settingsSelectedProject &&
-        registeredProjects.some((p) => p.path === state.settingsSelectedProject);
+        registeredProjects.some(
+          (p) => normalizeClientPath(p.path) === normalizeClientPath(state.settingsSelectedProject!)
+        );
       return {
         registeredProjects,
+        recentWorkspaces: state.recentWorkspaces.filter(belongsToRemaining),
         settingsSelectedProject: stillSelected
           ? state.settingsSelectedProject
           : registeredProjects[0]?.path ?? null

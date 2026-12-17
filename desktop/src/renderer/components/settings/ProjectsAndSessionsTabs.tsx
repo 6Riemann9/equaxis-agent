@@ -801,6 +801,19 @@ export const ProjectDetailTab: React.FC = () => {
   );
 };
 
+export function canRestoreProjectForSession(
+  entry: Pick<GlobalSessionEntry, "isScratchSession" | "cwdExists" | "cwd" | "registeredProjectName">,
+  registeredProjects: ReadonlyArray<{ path: string }>
+): boolean {
+  return (
+    !entry.isScratchSession &&
+    entry.cwdExists &&
+    Boolean(entry.cwd?.trim()) &&
+    !entry.registeredProjectName &&
+    !registeredProjects.some((p) => isSameWorkspacePath(p.path, entry.cwd))
+  );
+}
+
 export const SessionsGovernanceTab: React.FC = () => {
   const t = useT();
   const registeredProjects = useDesktopStore((s) => s.registeredProjects);
@@ -809,6 +822,7 @@ export const SessionsGovernanceTab: React.FC = () => {
   const deleteSession = useDesktopStore((s) => s.deleteSession);
   const reassignSession = useDesktopStore((s) => s.reassignSession);
   const createUnassignedSession = useDesktopStore((s) => s.createUnassignedSession);
+  const addProject = useDesktopStore((s) => s.addProject);
   const refreshProjects = useDesktopStore((s) => s.refreshProjects);
   const setOpen = useDesktopStore((s) => s.setSettingsOpen);
 
@@ -912,6 +926,19 @@ export const SessionsGovernanceTab: React.FC = () => {
       keepWorkspace: entry.isScratchSession || !entry.cwdExists
     });
     setOpen(false);
+  };
+
+  const handleRestoreProject = async (entry: GlobalSessionEntry) => {
+    const targetPath = entry.cwd?.trim();
+    if (!targetPath || busyId) return;
+    setBusyId(entry.id); setError(null); setNotice(null);
+    try {
+      const project = await addProject(targetPath);
+      await Promise.all([loadAll(), refreshProjects(), triggerStoreSessionsRefresh()]);
+      setNotice(t("sessionsGov.projectRestored", { target: project?.name || targetPath }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally { setBusyId(null); }
   };
 
   const handleCreateUnassigned = async () => {
@@ -1213,6 +1240,7 @@ export const SessionsGovernanceTab: React.FC = () => {
               availableTargetProjects[0]?.path ??
               "";
             const targetValue = reassignTargets[entry.id] || targetDefault;
+            const canRestoreProject = canRestoreProjectForSession(entry, registeredProjects);
 
             return (
               <div
@@ -1312,76 +1340,46 @@ export const SessionsGovernanceTab: React.FC = () => {
 
                   {/* Row action buttons */}
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => void handleOpenSession(entry)}
-                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                      <span>{t("sessionsGov.open")}</span>
+                    {canRestoreProject && (
+                      <button type="button" data-testid={`gov-restore-project-${entry.id}`}
+                        disabled={busyId === entry.id || busyId === "__batch__"}
+                        onClick={() => void handleRestoreProject(entry)}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--accent-primary)]/45 bg-[var(--accent-soft)]/50 px-2 text-[11px] font-medium text-[var(--accent-primary)] hover:border-[var(--accent-primary)] disabled:opacity-45">
+                        <FolderPlus className="h-3 w-3" /><span>{t("sessionsGov.restoreProject")}</span>
+                      </button>
+                    )}
+                    <button type="button" onClick={() => void handleOpenSession(entry)}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--accent-primary)]">
+                      <ExternalLink className="h-3 w-3" /><span>{t("sessionsGov.open")}</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={busyId === entry.id}
-                      onClick={() => void handleExport(entry, "markdown")}
-                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    >
-                      <Download className="h-3 w-3" />
-                      <span>MD</span>
+                    <button type="button" disabled={busyId === entry.id} onClick={() => void handleExport(entry, "markdown")}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                      <Download className="h-3 w-3" /><span>MD</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={busyId === entry.id}
-                      onClick={() => void handleExport(entry, "json")}
-                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    >
-                      <Download className="h-3 w-3" />
-                      <span>JSON</span>
+                    <button type="button" disabled={busyId === entry.id} onClick={() => void handleExport(entry, "json")}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+                      <Download className="h-3 w-3" /><span>JSON</span>
                     </button>
-                    <button
-                      type="button"
-                      disabled={busyId === entry.id || busyId === "__batch__"}
+                    <button type="button" disabled={busyId === entry.id || busyId === "__batch__"}
                       onClick={() => void handleArchiveOne(entry)}
-                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45"
-                    >
-                      {entry.archived ? (
-                        <>
-                          <ArchiveRestore className="h-3 w-3" />
-                          <span>{t("sessionsGov.restore")}</span>
-                        </>
-                      ) : (
-                        <>
-                          <Archive className="h-3 w-3" />
-                          <span>{t("sessionsGov.archive")}</span>
-                        </>
-                      )}
+                      className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45">
+                      {entry.archived ? (<><ArchiveRestore className="h-3 w-3" /><span>{t("sessionsGov.restore")}</span></>) : (<><Archive className="h-3 w-3" /><span>{t("sessionsGov.archive")}</span></>)}
                     </button>
                     {confirmDeleteId === entry.id ? (
                       <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          disabled={busyId === entry.id}
-                          onClick={() => void handleDeleteOne(entry.id)}
-                          className="h-7 rounded-md bg-[var(--status-danger)] px-2 text-[11px] font-semibold text-white"
-                        >
+                        <button type="button" disabled={busyId === entry.id} onClick={() => void handleDeleteOne(entry.id)}
+                          className="h-7 rounded-md bg-[var(--status-danger)] px-2 text-[11px] font-semibold text-white">
                           {t("sessionsGov.confirmDeleteOne")}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="h-7 rounded-md border border-[var(--border-subtle)] px-2 text-[11px] text-[var(--text-secondary)]"
-                        >
+                        <button type="button" onClick={() => setConfirmDeleteId(null)}
+                          className="h-7 rounded-md border border-[var(--border-subtle)] px-2 text-[11px] text-[var(--text-secondary)]">
                           {t("sessionsGov.cancel")}
                         </button>
                       </div>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(entry.id)}
-                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--status-danger)] hover:border-[var(--status-danger)]/40"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                        <span>{t("sessionsGov.delete")}</span>
+                      <button type="button" onClick={() => setConfirmDeleteId(entry.id)}
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--status-danger)] hover:border-[var(--status-danger)]/40">
+                        <Trash2 className="h-3 w-3" /><span>{t("sessionsGov.delete")}</span>
                       </button>
                     )}
                   </div>

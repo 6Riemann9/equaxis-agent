@@ -103,6 +103,8 @@ export const zhProjects = {
   "sessionsGov.targetProjectAria": "归属目标项目",
   "sessionsGov.reassignBtn": "归属到此项目",
   "sessionsGov.open": "打开",
+  "sessionsGov.restoreProject": "重新加入侧栏",
+  "sessionsGov.projectRestored": "已将 {target} 重新加入侧栏项目",
   "sessionsGov.restore": "恢复",
   "sessionsGov.archive": "归档",
   "sessionsGov.confirmDeleteOne": "确认删除",

@@ -28,6 +28,8 @@ export const enCcsChat = {
   "ccs.chat.thinkingChars": "{count} chars",
   "ccs.chat.streamingThinking": "Thinking…",
   "ccs.chat.exitPlan": "Exit Plan",
+  "ccs.chat.exitZen": "Exit Zen",
+  "ccs.chat.exitBypass": "Exit Bypass",
   "ccs.chat.summaryCollapsedThinking": "thinking",
   "ccs.chat.summaryCollapsedTools": "{count} tool calls",
   "ccs.chat.summaryCollapsedPrefix": "Summary: collapsed {parts}",
