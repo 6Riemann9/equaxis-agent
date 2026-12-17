@@ -1,4 +1,5 @@
 import net from "node:net";
+import { sanitizeToolSubprocessEnv } from "#sandbox/os-backends";
 import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
 
 function parseHeaders(text) {
@@ -96,7 +97,7 @@ export function spawnProtocolProcess(command, args = [], options = {}) {
     args,
     options: {
       cwd: options.cwd,
-      env: options.env ?? process.env,
+      env: sanitizeToolSubprocessEnv(options.env ?? process.env),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: options.windowsHide ?? true,
       shell: false,

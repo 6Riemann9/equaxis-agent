@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { sanitizeToolSubprocessEnv } from "#sandbox/os-backends";
 import { killProcessTree, spawnTracked } from "#sandbox/process-tree";
 import { resolveWindowsCmdInvocation } from "#sandbox/spawn-managed";
 import { canonicalFileUri, LspClient } from "./lsp-client.mjs";
@@ -78,18 +79,27 @@ function resolveDefaultServerSpec(language, workspaceRoot) {
     }
     for (const cliPath of cliCandidates) {
       if (fs.existsSync(cliPath)) {
-        return { command: process.execPath, args: [cliPath, "--stdio"], env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } };
+        return {
+          command: process.execPath,
+          args: [cliPath, "--stdio"],
+          env: sanitizeToolSubprocessEnv({ ...process.env, ELECTRON_RUN_AS_NODE: "1" })
+        };
       }
     }
   }
 
   const found = findExecutableOnPath(spec.command, workspaceRoot);
-  return found ? { command: found, args: [...spec.args], env: { ...process.env } } : null;
+  return found ? { command: found, args: [...spec.args], env: sanitizeToolSubprocessEnv(process.env) } : null;
 }
 
 /** 创建基于 stdio 的 JSON-RPC 传输适配器（按 UTF-8 字节长度解析 Content-Length 帧）。 */
 function createStdioTransport(serverSpec, { workspaceRoot, language, onClose, spawnImpl }) {
-  const rawOptions = { cwd: workspaceRoot, env: serverSpec.env ?? process.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true };
+  const rawOptions = {
+    cwd: workspaceRoot,
+    env: sanitizeToolSubprocessEnv(serverSpec.env ?? process.env),
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true
+  };
   const invocation = process.platform === "win32" && /\.(cmd|bat)$/i.test(serverSpec.command)
     ? resolveWindowsCmdInvocation(serverSpec.command, serverSpec.args ?? [], rawOptions)
     : { command: serverSpec.command, args: serverSpec.args ?? [], options: rawOptions };
@@ -191,7 +201,7 @@ export function createLspSessionPool(options = {}) {
         return {
           command: protocolCfg.command.trim(),
           args: Array.isArray(protocolCfg.args) ? protocolCfg.args.map(String) : [],
-          env: { ...process.env }
+          env: sanitizeToolSubprocessEnv(process.env)
         };
       }
       return resolveDefaultServerSpec(language, workspaceRoot);

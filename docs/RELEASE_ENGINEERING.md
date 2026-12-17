@@ -279,3 +279,32 @@ npm view equaxis-agent@1.5.0 dist.attestations --json
 
 > [!NOTE]
 > `publish-npm` 默认使用 npm OIDC Trusted Publishing（由 GitHub Actions `id-token: write` 自动换取短期凭据），也可在配置仓库 Secret `NPM_TOKEN` 后兼容执行；两种路径均强制附带 `--provenance` 生成构建来源证明。
+
+---
+
+## 九、依赖安全审计、分发范围与兼容边界
+
+为避免将研发/打包工具链告警与最终用户安装产物的真实运行时暴露面混淆，Equaxis 将依赖审计按**实际分发载体**分层核验（由 [`.github/workflows/security.yml`](../.github/workflows/security.yml) 定期执行高危阻断审计，本地发版核对同步覆盖全量严重度）：
+
+### 1. 分发载体与运行时依赖边界
+
+| 审计作用域 | 实际分发产物 / 运行时 | `audit` 全量 / `--omit=dev` 结果 | 处置结论与约束原因 |
+|---|---|---|---|
+| **根仓 `equaxis-agent`**（`package.json` / `package-lock.json`） | npm tarball（`npm pack --dry-run`: 1,085 文件，仅静态源码与 `.pi/extensions/`，不含 `node_modules/`）及安装时生产依赖；亦作为 Desktop `extraResources/runtime` 的 `npm ci --omit=dev` 依赖树 | 全量 **3**（1 low, 2 moderate, 0 high, 0 critical）；`--omit=dev` 同为 **3**（157 prod + 2 dev） | **暂不强制改写上游精确锁**：`minimatch@11.0.9`（`GHSA-3924-r96c-gp9w`, low）与 `semver@7.8.5`（`GHSA-rfgr-cjwv-66j6`, moderate, range ReDoS）均由 `@earendil-works/pi-coding-agent@1.8.0` 上游精确固定；`npm audit fix --force` 会回退至 `1.7.0`，违反 `check-pi-versions.mjs --strict-lockfile`（强制 `1.8.0`）。待上游 Pi 新版升级后通过 `bump-pi` 协同消解；当前运行时不将未校验远端网络输入直接传入 `semver.Range` |
+| **桌面端 `@equaxis/desktop`**（`desktop/package.json` / `desktop/package-lock.json`） | Electron `app.asar` 仅打入编译产物 `dist/**/*` 与 `package.json`（见 `desktop/scripts/stage-package.mjs`），不包含 `desktop/node_modules` 中的构建工具 | 全量 **12**（12 moderate, 0 high, 0 critical）；**`--omit=dev` 为 0 漏洞**（129 生产依赖全绿） | **仅研发/打包期依赖，不入终包**：12 条告警全部来自 `devDependencies` 中的 `electron-builder@^26.18.1` 构建链（`app-builder-lib`、`@electron/asar`、`@electron/universal`、`dmg-builder`、`electron-winstaller`、`glob`、`minimatch`、`rimraf`、`semver@7.7.4`、`temp`）；`npm audit fix --force` 会降级至 `electron-builder@25.1.0` 并破坏 Electron 45 / Universal 构建，故禁止降级 |
+| **桌面原生引擎 `equaxis-native`**（`crates/equaxis-native/Cargo.lock`） | 5 路矩阵编译的独立二进制 `equaxis-native(.exe)` | `Cargo.lock` 锁定 64 个 crate（由 `security.yml` 执行 `cargo audit` 与 `cargo deny`） | 本地无 `cargo-audit`/`cargo-deny` 二进制时由 CI `security.yml` 强制门禁；打包布局通过 `verify-packaged-layout.mjs --skip-dist` 与 `verify-release-signing.mjs --mode static` 校核 |
+| **内置上游参考目录 `.pi/extensions/vendor/my-pi-setup/`** | 仅作为参考扩展源码随根仓保存，运行时由根仓 `node_modules`（Pi `1.8.0`）托管执行 | 独立 `package-lock.json` 含 19 条历史锁定告警（含 2 critical, 11 high） | 该子目录自带锁文件**不参与**根仓 `npm ci`、`extraResources/runtime` 安装或 Electron `app.asar` 打包；运行兼容扩展时实际解析根仓 `@earendil-works/pi-coding-agent@1.8.0` |
+
+### 2. CycloneDX 1.5 SBOM 成分范围校核
+
+- **`equaxis-agent-<version>.cdx.json`（`--target npm`）**：覆盖根 `package-lock.json` 共 **157** 组件（其中 `155` 运行时/生产组件，`2` 研发工具组件如 `typescript`、`typescript-language-server` 已通过属性 `equaxis:npm:dev=true` 显式标出）。
+- **`equaxis-desktop-<version>.cdx.json`（`--target desktop`）**：聚合 **880** 组件（`816` npm + `64` Cargo；含 `npm-runtime` 纯生产树与 `cargo-lock` 共 `344` 运行时组件，以及 `536` 标记为 `equaxis:npm:dev=true` 的桌面端构建/测试工具依赖，确保审计工具与合规检查可按 `equaxis:npm:dev` 与 `equaxis:origin` 精确剔除构建期噪音）。
+- 本地发版前核验命令：
+
+```bash
+npm audit --omit=dev --audit-level=high
+npm --prefix desktop audit --omit=dev
+node scripts/generate-sbom.mjs --target all --out-dir release-assets --json
+node desktop/scripts/verify-packaged-layout.mjs --skip-dist
+node desktop/scripts/verify-release-signing.mjs --mode static --tag v1.5.0
+```

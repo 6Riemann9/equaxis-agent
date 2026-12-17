@@ -158,6 +158,27 @@ test("generate-sbom.mjs deterministically generates valid CycloneDX 1.5 npm and 
     "desktop SBOM must preserve multi-version Cargo crates without bom-ref collision"
   );
 
+  // 分发边界校核：desktop SBOM 标记 devDependencies (equaxis:npm:dev=true)，同时保留纯生产 npm-runtime 依赖树
+  const desktopBuilderComp = desktopBom.components.find((c) => c.name === "electron-builder");
+  assert.ok(desktopBuilderComp, "desktop SBOM should record build tooling with dev marker");
+  assert.equal(
+    desktopBuilderComp.properties?.some((p) => p.name === "equaxis:npm:dev" && p.value === "true"),
+    true,
+    "electron-builder must be tagged with equaxis:npm:dev=true"
+  );
+  const piRuntimeComp = desktopBom.components.find((c) => c.name === "@earendil-works/pi-coding-agent");
+  assert.ok(piRuntimeComp, "desktop SBOM must include bundled @earendil-works/pi-coding-agent");
+  assert.equal(
+    piRuntimeComp.properties?.some((p) => p.name === "equaxis:origin" && p.value.includes("npm-runtime")),
+    true,
+    "runtime agent dependency must carry npm-runtime origin"
+  );
+  assert.equal(
+    piRuntimeComp.properties?.some((p) => p.name === "equaxis:npm:dev"),
+    false,
+    "runtime agent dependency must not be marked dev-only"
+  );
+
   // --verify CLI 对合法 SBOM 返回 OK
   for (const file of [npmFileA, desktopFileA]) {
     const verifyStdout = execFileSync(

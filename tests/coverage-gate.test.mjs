@@ -6,10 +6,16 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  collectMultiDomainCoverage,
   compareCoverageAgainstBaseline,
+  discoverTestDomains,
+  discoverTestFiles,
   formatComparisonTable,
+  inspectCoverageScope,
   isTrackableSourceFile,
+  mergeCoverageRecords,
   parseCliArgs,
+  parseDomainSpec,
   parseLcov,
   resolveModuleGroup,
   summarizeCoverage
@@ -231,4 +237,160 @@ test("check-coverage CLI 子进程：--update-baseline、--lcov-out、正常放�
   const missingRes = runGateCli(["--root", tempRepo, "--baseline", path.join(tempRepo, "missing.json")]);
   assert.notEqual(missingRes.status, 0);
   assert.match(missingRes.stderr, /Coverage baseline not found/);
+});
+
+test("多域覆盖率发现、跨域 LCOV DA 合并、focusModules 汇总及 CLI --domain all/--scope-only 真实子进程集成", (t) => {
+  const tempRepo = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-cov-domains-"));
+  t.after(() => fs.rmSync(tempRepo, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(tempRepo, "src", "browser-runtime"), { recursive: true });
+  fs.mkdirSync(path.join(tempRepo, "src", "web-crawler"), { recursive: true });
+  fs.mkdirSync(path.join(tempRepo, "src", "policy"), { recursive: true });
+  fs.mkdirSync(path.join(tempRepo, "tests"), { recursive: true });
+  fs.mkdirSync(path.join(tempRepo, "desktop", "tests"), { recursive: true });
+  fs.mkdirSync(path.join(tempRepo, "desktop", "scripts"), { recursive: true });
+  fs.mkdirSync(path.join(tempRepo, "crates", "equaxis-native", "src"), { recursive: true });
+  fs.mkdirSync(path.join(tempRepo, "relay", "src"), { recursive: true });
+  fs.mkdirSync(path.join(tempRepo, "mobile", "lib"), { recursive: true });
+
+  fs.writeFileSync(
+    path.join(tempRepo, "src", "browser-runtime.mjs"),
+    [
+      "export function fromRoot() { return 1; }",
+      "export function fromDesktop() { return 2; }",
+      "export function untouched() { return 3; }"
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tempRepo, "src", "browser-runtime", "policy.mjs"),
+    "export function checkUrl(u) { return Boolean(u); }\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tempRepo, "src", "web-crawler.mjs"),
+    "export function crawlOne() { return true; }\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tempRepo, "src", "policy.mjs"),
+    "export function classifyOp() { return 'LOW'; }\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tempRepo, "desktop", "scripts", "helper.mjs"),
+    "export function deskHelper(x) { return x * 2; }\n",
+    "utf8"
+  );
+  fs.writeFileSync(path.join(tempRepo, "crates", "equaxis-native", "src", "lib.rs"), "// rust\n", "utf8");
+  fs.writeFileSync(path.join(tempRepo, "relay", "src", "index.ts"), "export {};\n", "utf8");
+  fs.writeFileSync(path.join(tempRepo, "mobile", "lib", "main.dart"), "void main() {}\n", "utf8");
+
+  fs.writeFileSync(
+    path.join(tempRepo, "tests", "root-domain.test.mjs"),
+    [
+      'import assert from "node:assert/strict";',
+      'import test from "node:test";',
+      'import { fromRoot } from "../src/browser-runtime.mjs";',
+      'import { checkUrl } from "../src/browser-runtime/policy.mjs";',
+      'import { crawlOne } from "../src/web-crawler.mjs";',
+      'test("root domain", () => {',
+      "  assert.equal(fromRoot(), 1);",
+      '  assert.equal(checkUrl("https://example.com"), true);',
+      "  assert.equal(crawlOne(), true);",
+      "});"
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tempRepo, "desktop", "tests", "desktop-domain.test.mjs"),
+    [
+      'import assert from "node:assert/strict";',
+      'import test from "node:test";',
+      'import { fromDesktop } from "../../src/browser-runtime.mjs";',
+      'import { classifyOp } from "../../src/policy.mjs";',
+      'import { deskHelper } from "../scripts/helper.mjs";',
+      'test("desktop domain", () => {',
+      "  assert.equal(fromDesktop(), 2);",
+      "  assert.equal(classifyOp(), 'LOW');",
+      "  assert.equal(deskHelper(4), 8);",
+      "});"
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(tempRepo, "desktop", "tests", "m14-wave2-search-worker.test.mjs"),
+    [
+      'import assert from "node:assert/strict";',
+      'import test from "node:test";',
+      'test("isolated bench test runs in separate batch", () => { assert.equal(1, 1); });'
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  // 1. API 级发现与边界检查
+  const domains = discoverTestDomains(tempRepo);
+  assert.deepEqual(domains.map((d) => d.id), ["root", "desktop"]);
+  assert.equal(domains[0].testCount, 1);
+  assert.equal(domains[1].testCount, 2);
+  assert.deepEqual(domains[1].isolatedFiles, ["tests/m14-wave2-search-worker.test.mjs"]);
+  assert.deepEqual(discoverTestFiles(tempRepo, { domain: "root" }), [path.join("tests", "root-domain.test.mjs")]);
+  assert.equal(discoverTestFiles(tempRepo, { domain: "all" }).length, 3);
+  assert.deepEqual(parseDomainSpec("all", ["root", "desktop"]), ["root", "desktop"]);
+
+  const scope = inspectCoverageScope(tempRepo);
+  assert.deepEqual(scope.nonLcovDomains.map((d) => d.id), ["rust-native", "cloudflare-relay", "flutter-mobile"]);
+
+  // 2. DA 行级跨批合并验证（第 1 批命中第 1 行，第 2 批命中第 2 行，合并后 2/3 行命中）
+  const r1 = parseLcov("SF:src/browser-runtime.mjs\nDA:1,1\nDA:2,0\nDA:3,0\nLF:3\nLH:1\nend_of_record\n", tempRepo);
+  const r2 = parseLcov("SF:..\\src\\browser-runtime.mjs\nDA:1,0\nDA:2,1\nDA:3,0\nLF:3\nLH:1\nend_of_record\n", path.join(tempRepo, "desktop"), tempRepo);
+  const merged = mergeCoverageRecords([r1, r2]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].file, "src/browser-runtime.mjs");
+  assert.equal(merged[0].linesHit, 2);
+
+  // 3. CLI --scope-only --json 验证
+  const scopeRes = runGateCli(["--root", tempRepo, "--scope-only", "--json"]);
+  assert.equal(scopeRes.status, 0, scopeRes.stderr || scopeRes.stdout);
+  const scopeJson = JSON.parse(scopeRes.stdout);
+  assert.equal(scopeJson.ok, true);
+  assert.equal(scopeJson.mode, "scope-only");
+  assert.equal(scopeJson.scope.instrumentedDomains.find((d) => d.id === "desktop").testCount, 2);
+
+  // 4. 真实子进程运行 --domain all --update-baseline --json，采集 root + desktop + isolated 批次
+  const baselineFile = path.join(tempRepo, "multi-baseline.json");
+  const multiRes = runGateCli([
+    "--root",
+    tempRepo,
+    "--baseline",
+    baselineFile,
+    "--domain",
+    "all",
+    "--update-baseline",
+    "--json"
+  ]);
+  assert.equal(multiRes.status, 0, multiRes.stderr || multiRes.stdout);
+  const multiJson = JSON.parse(multiRes.stdout);
+  assert.deepEqual(multiJson.domainsExecuted, ["root", "desktop"]);
+  assert.equal(multiJson.summary.byDomain.root.testCount, 1);
+  assert.equal(multiJson.summary.byDomain.desktop.testCount, 2);
+  assert.ok(multiJson.summary.modules.desktop, "desktop domain LCOV must include desktop/scripts/helper.mjs");
+  assert.ok(multiJson.summary.focusModules["browser-runtime"]);
+  assert.equal(multiJson.summary.focusModules["browser-runtime"].files, 2);
+  assert.ok(multiJson.summary.focusModules["web-crawler"]);
+  assert.ok(multiJson.summary.focusModules.policy);
+
+  // 5. 人类可读对照表输出校验
+  const tableRes = runGateCli(["--root", tempRepo, "--baseline", baselineFile, "--include-desktop"]);
+  assert.equal(tableRes.status, 0, tableRes.stderr || tableRes.stdout);
+  assert.match(tableRes.stdout, /focus-family/);
+  assert.match(tableRes.stdout, /browser-runtime/);
+  assert.match(tableRes.stdout, /domain-executed/);
+  assert.match(tableRes.stdout, /\[node-domain\] desktop:/);
+  assert.match(tableRes.stdout, /\[non-lcov\]\s+rust-native:/);
+
+  // 6. 验证 collectMultiDomainCoverage 返回结构完整
+  const apiMulti = collectMultiDomainCoverage({ repoRoot: tempRepo, domains: ["root", "desktop"] });
+  assert.deepEqual(apiMulti.domainsExecuted, ["root", "desktop"]);
+  assert.ok(apiMulti.records.some((r) => r.file === "desktop/scripts/helper.mjs"));
 });

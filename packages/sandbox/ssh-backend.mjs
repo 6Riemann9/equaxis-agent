@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseSshConfigContent, shellQuotePosix, validateSshTarget } from "#protocol/ssh-core";
-import { buildSanitizedEnv } from "./os-backends.mjs";
+import { buildToolSubprocessEnv } from "./os-backends.mjs";
 
 export { parseSshConfigContent, shellQuotePosix, validateSshTarget };
 
@@ -142,7 +142,7 @@ export function buildSshInvocation(
   const remoteCwd = ssh.remoteCwd || "";
 
   // 只向远端安全导出允许的环境变量，不把宿主机 API key 带到远端
-  const cleanExtra = buildSanitizedEnv({}, {
+  const cleanExtra = buildToolSubprocessEnv({}, {
     scrub: true,
     allowlist: spec.envPolicy?.allowlist ?? [],
     extra: spec.envPolicy?.extra ?? {},

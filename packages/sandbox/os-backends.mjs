@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { SENSITIVE_KEY_RE } from "#protocol/secrets";
 import { buildProxyEnv } from "./network-proxy.mjs";
 
 const DEFAULT_SAFE_ENV_KEYS = new Set([
@@ -26,8 +27,98 @@ const DEFAULT_SAFE_ENV_KEYS = new Set([
   "NODE_ENV"
 ]);
 
+/**
+ * 统一工具/扩展子进程环境变量映射表：
+ * 剥离上游内部 `PI_*` 变量，并将非敏感运行上下文映射为对应的 `EQUAXIS_*` 元数据。
+ */
+export const INTERNAL_PI_TOOL_ENV_MAP = Object.freeze([
+  Object.freeze(["PI_CODING_AGENT", null]),
+  Object.freeze(["PI_CODING_AGENT_DIR", "EQUAXIS_AGENT_DIR"]),
+  Object.freeze(["PI_CODING_AGENT_SESSION_DIR", null]),
+  Object.freeze(["PI_SESSION_FILE", "EQUAXIS_SESSION_FILE"]),
+  Object.freeze(["PI_SESSION_ID", "EQUAXIS_SESSION_ID"]),
+  Object.freeze(["PI_PROVIDER", "EQUAXIS_PROVIDER"]),
+  Object.freeze(["PI_MODEL", "EQUAXIS_MODEL"]),
+  Object.freeze(["PI_REASONING_LEVEL", "EQUAXIS_REASONING_LEVEL"])
+]);
+
+/**
+ * 允许在工具沙箱（`scrub: true`）中透传的非高敏 Equaxis 上下文元数据键。
+ */
+export const SAFE_EQUAXIS_TOOL_CONTEXT_KEYS = Object.freeze([
+  "EQUAXIS_AGENT_DIR",
+  "EQUAXIS_SESSION_FILE",
+  "EQUAXIS_SESSION_ID",
+  "EQUAXIS_PROVIDER",
+  "EQUAXIS_MODEL",
+  "EQUAXIS_REASONING_LEVEL"
+]);
+
 const SECRET_KEY_RE =
   /(?:api[-_]?key|secret|token|password|passwd|credential|private[-_]?key|equaxis_vault_key_|aws_|anthropic|openai|deepseek|gemini)/i;
+
+function isInternalPiEnvKey(key) {
+  return typeof key === "string" && key.toUpperCase().startsWith("PI_");
+}
+
+function isToolSecretEnvKey(key) {
+  return typeof key === "string" && (SECRET_KEY_RE.test(key) || SENSITIVE_KEY_RE.test(key));
+}
+
+function findEnvKeyCaseInsensitive(envObj, upperTargetKey) {
+  for (const key of Object.keys(envObj)) {
+    if (key.toUpperCase() === upperTargetKey) return key;
+  }
+  return null;
+}
+
+/**
+ * 统一清洗工具/适配器/Native PTY 等子进程环境变量（绝不修改入参或 `process.env`）：
+ * 1. 按大小写无关方式将 `INTERNAL_PI_TOOL_ENV_MAP` 中的运行态元数据映射为 `EQUAXIS_*`（不覆盖显式非空值）；
+ * 2. 清除全部 `PI_*`（含未知与混合大小写键），防止上游 Pi 运行时上下文泄露进工具子进程；
+ * 3. 可选 `scrubSecrets: true` 剥离宿主机高敏凭据（如托管 Chromium 启动路径）。
+ *
+ * @param {Record<string, string | undefined>} [rawEnv]
+ * @param {{ preservePiEnv?: boolean; scrubSecrets?: boolean }} [options]
+ * @returns {Record<string, string>}
+ */
+export function sanitizeToolSubprocessEnv(rawEnv = process.env, options = {}) {
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const [key, value] of Object.entries(rawEnv ?? {})) {
+    if (value === undefined) continue;
+    out[key] = String(value);
+  }
+
+  if (options?.preservePiEnv !== true) {
+    for (const [legacyKey, equaxisKey] of INTERNAL_PI_TOOL_ENV_MAP) {
+      const matchedKey = findEnvKeyCaseInsensitive(out, legacyKey);
+      const val = matchedKey ? out[matchedKey] : undefined;
+      if (equaxisKey && typeof val === "string" && val.trim()) {
+        const existingTargetKey = findEnvKeyCaseInsensitive(out, equaxisKey);
+        const existingVal = existingTargetKey ? out[existingTargetKey] : undefined;
+        if (typeof existingVal !== "string" || !existingVal.trim()) {
+          out[existingTargetKey ?? equaxisKey] = val;
+        }
+      }
+    }
+    for (const key of Object.keys(out)) {
+      if (isInternalPiEnvKey(key)) {
+        delete out[key];
+      }
+    }
+  }
+
+  if (options?.scrubSecrets === true) {
+    for (const key of Object.keys(out)) {
+      if (isToolSecretEnvKey(key)) {
+        delete out[key];
+      }
+    }
+  }
+
+  return out;
+}
 
 const WINDOWS_DRIVE_POSIX_RE = /^[A-Za-z]:\//;
 const CONTAINER_WORKSPACE_ROOT = "/workspace";
@@ -392,6 +483,7 @@ export function assertSafeContainerMounts(spec) {
 export function buildSanitizedEnv(baseEnv = process.env, envPolicy = {}, isolatedTempDir = null) {
   const scrub = envPolicy?.scrub !== false;
   const allowlist = new Set(Array.isArray(envPolicy?.allowlist) ? envPolicy.allowlist : []);
+  /** @type {Record<string, string>} */
   const out = {};
 
   for (const [key, value] of Object.entries(baseEnv ?? {})) {
@@ -419,6 +511,14 @@ export function buildSanitizedEnv(baseEnv = process.env, envPolicy = {}, isolate
     }
   }
 
+  if (envPolicy?.stripPiEnv === true) {
+    for (const key of Object.keys(out)) {
+      if (isInternalPiEnvKey(key)) {
+        delete out[key];
+      }
+    }
+  }
+
   if (isolatedTempDir) {
     out.TMPDIR = isolatedTempDir;
     out.TEMP = isolatedTempDir;
@@ -426,6 +526,43 @@ export function buildSanitizedEnv(baseEnv = process.env, envPolicy = {}, isolate
   }
 
   return out;
+}
+
+/**
+ * 为工具/沙箱/Hooks 等非 Agent 运行时子进程构造统一环境变量：
+ * 先执行 `PI_* -> EQUAXIS_*` 映射并剥离全部 `PI_*`，再按 `envPolicy` 裁剪与防泄漏，
+ * 同时保留非高敏 `EQUAXIS_*` 上下文元数据以确保 `sandbox.enabled` 开关一致。
+ *
+ * @param {Record<string, string | undefined>} [baseEnv]
+ * @param {{ scrub?: boolean; allowlist?: string[]; extra?: Record<string, string | undefined>; allowSecretExtra?: boolean; stripPiEnv?: boolean; scrubContext?: boolean }} [envPolicy]
+ * @param {string | null} [isolatedTempDir]
+ * @returns {Record<string, string>}
+ */
+export function buildToolSubprocessEnv(baseEnv = process.env, envPolicy = {}, isolatedTempDir = null) {
+  const stripPiEnv = envPolicy?.stripPiEnv !== false;
+  const sanitizedBase = sanitizeToolSubprocessEnv(baseEnv, {
+    preservePiEnv: !stripPiEnv
+  });
+  const sanitizedExtra =
+    envPolicy?.extra && typeof envPolicy.extra === "object"
+      ? sanitizeToolSubprocessEnv(envPolicy.extra, { preservePiEnv: !stripPiEnv })
+      : envPolicy?.extra;
+  const baseAllowlist = Array.isArray(envPolicy?.allowlist) ? envPolicy.allowlist : [];
+  const allowlist =
+    envPolicy?.scrubContext === true
+      ? baseAllowlist
+      : [...new Set([...baseAllowlist, ...SAFE_EQUAXIS_TOOL_CONTEXT_KEYS])];
+
+  return buildSanitizedEnv(
+    sanitizedBase,
+    {
+      ...envPolicy,
+      allowlist,
+      ...(sanitizedExtra !== undefined ? { extra: sanitizedExtra } : {}),
+      stripPiEnv
+    },
+    isolatedTempDir
+  );
 }
 
 /**
@@ -567,7 +704,7 @@ export function buildLinuxBwrapInvocation(spec, command, args = [], options = {}
       ? Number(options.proxyPort)
       : null;
 
-  const env = buildSanitizedEnv(options.baseEnv ?? process.env, spec.envPolicy);
+  const env = buildToolSubprocessEnv(options.baseEnv ?? process.env, spec.envPolicy);
   if (!useKernelProxyBridge && validProxyPort && (isNetFilterPolicy || spec.network === "full")) {
     Object.assign(
       env,
@@ -674,7 +811,7 @@ export function buildMacosSeatbeltInvocation(spec, command, args = [], options =
       ? Number(options.proxyPort)
       : null;
   const profile = buildMacosSeatbeltProfile(spec, { ...options, proxyPort: validProxyPort });
-  const env = buildSanitizedEnv(options.baseEnv ?? process.env, spec.envPolicy);
+  const env = buildToolSubprocessEnv(options.baseEnv ?? process.env, spec.envPolicy);
   if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback" || spec.network === "full")) {
     Object.assign(
       env,
@@ -705,7 +842,7 @@ export function buildWindowsRestrictedInvocation(spec, command, args = [], optio
   );
   const effectiveEngine =
     options.engine ?? (windowsNetworkIsolated && spec?.network === "none" ? "windows-appcontainer" : "win-restricted");
-  const env = buildSanitizedEnv(
+  const env = buildToolSubprocessEnv(
     options.baseEnv ?? process.env,
     spec.envPolicy,
     options.isolatedTempDir ?? null
@@ -777,7 +914,7 @@ export function buildContainerInvocation(spec, command, args = [], options = {})
       : null;
   const allowHostGateway = cCfg.allowHostGateway !== false && options.allowHostGateway !== false;
 
-  const env = buildSanitizedEnv(options.baseEnv ?? process.env, spec.envPolicy);
+  const env = buildToolSubprocessEnv(options.baseEnv ?? process.env, spec.envPolicy);
   if (spec.network === "none") {
     runArgs.push("--network=none");
   } else if (validProxyPort && (spec.network === "allowlist" || spec.network === "loopback" || spec.network === "full")) {

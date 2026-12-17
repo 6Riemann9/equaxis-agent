@@ -237,7 +237,8 @@ export function createSandboxSpec(input = {}) {
     scrub: envPolicyRaw.scrub !== false,
     allowlist: normalizeStringList(envPolicyRaw.allowlist),
     extra: envPolicyRaw.extra && typeof envPolicyRaw.extra === "object" ? { ...envPolicyRaw.extra } : {},
-    allowSecretExtra: envPolicyRaw.allowSecretExtra === true
+    allowSecretExtra: envPolicyRaw.allowSecretExtra === true,
+    ...(typeof envPolicyRaw.stripPiEnv === "boolean" ? { stripPiEnv: envPolicyRaw.stripPiEnv } : {})
   };
 
   const worktreeRaw = input.worktree && typeof input.worktree === "object" ? input.worktree : null;

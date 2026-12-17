@@ -181,6 +181,85 @@ rl.on("line", (line) => {
   assert.equal(exits[0].code, 1);
 });
 
+test("NativeClient strips all PI_* vars case-insensitively and maps EQUAXIS_* metadata for child process", async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-native-env-"));
+  const mockScript = path.join(tempDir, "mock-native-env.mjs");
+  const envOutPath = path.join(tempDir, "captured-env.json");
+  fs.writeFileSync(
+    mockScript,
+    `
+import fs from "node:fs";
+import readline from "node:readline";
+fs.writeFileSync(${JSON.stringify(envOutPath)}, JSON.stringify({
+  piKeys: Object.keys(process.env).filter((k) => k.toUpperCase().startsWith("PI_")),
+  pipKeep: process.env.PIP_INDEX_URL ?? null,
+  agentDir: process.env.EQUAXIS_AGENT_DIR ?? null,
+  sessionId: process.env.EQUAXIS_SESSION_ID ?? null
+}), "utf8");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "health.ping") {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { version: "1.5.0" } }) + "\\n");
+  } else if (req.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { ok: true } }) + "\\n");
+    process.exit(0);
+  }
+});
+    `.trim(),
+    "utf8"
+  );
+
+  const dummyBin = path.join(tempDir, "mock-env.bin");
+  fs.writeFileSync(dummyBin, "mock", "utf8");
+
+  const injected = {
+    PI_CODING_AGENT_DIR: path.join(tempDir, "custom-agent"),
+    PI_SESSION_ID: "native-sess-7",
+    PI_OFFLINE: "1",
+    Pi_Mixed_Case: "secret-leak",
+    PIP_INDEX_URL: "https://pypi.org/simple"
+  };
+  const saved = new Map();
+  for (const [k, v] of Object.entries(injected)) {
+    saved.set(k, process.env[k]);
+    process.env[k] = v;
+  }
+  const prevEqAgent = process.env.EQUAXIS_AGENT_DIR;
+  const prevEqSession = process.env.EQUAXIS_SESSION_ID;
+  delete process.env.EQUAXIS_AGENT_DIR;
+  delete process.env.EQUAXIS_SESSION_ID;
+
+  const client = new NativeClient({
+    desktopRoot,
+    repoRoot,
+    binaryPath: dummyBin,
+    spawnImpl: (_cmd, _args, opts) => spawn(process.execPath, [mockScript], opts)
+  });
+
+  t.after(async () => {
+    await client.dispose();
+    for (const [k, v] of saved.entries()) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    if (prevEqAgent === undefined) delete process.env.EQUAXIS_AGENT_DIR;
+    else process.env.EQUAXIS_AGENT_DIR = prevEqAgent;
+    if (prevEqSession === undefined) delete process.env.EQUAXIS_SESSION_ID;
+    else process.env.EQUAXIS_SESSION_ID = prevEqSession;
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const health = await client.health();
+  assert.equal(health.ok, true);
+  const captured = JSON.parse(fs.readFileSync(envOutPath, "utf8"));
+  assert.deepEqual(captured.piKeys, []);
+  assert.equal(captured.pipKeep, "https://pypi.org/simple");
+  assert.equal(captured.agentDir, injected.PI_CODING_AGENT_DIR);
+  assert.equal(captured.sessionId, "native-sess-7");
+});
+
 const realResolution = resolveNativeBinaryPath(desktopRoot, undefined, repoRoot);
 
 test(

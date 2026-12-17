@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { sanitizeToolSubprocessEnv } from "#sandbox/os-backends";
 import { spawnSyncManaged } from "#sandbox/spawn-managed";
 import { assertPathInside, hashText, renameSyncWithRetry } from "#sandbox/workspace-guard";
 
@@ -53,7 +54,7 @@ function loadCompilerOptions(cwd, targetFile) {
 function defaultRunCommand(command, args, options) {
   return spawnSyncManaged(command, args, {
     cwd: options?.cwd,
-    env: options?.env,
+    env: sanitizeToolSubprocessEnv(options?.env ?? process.env),
     encoding: "utf8",
     windowsHide: true,
     timeout: 60_000,

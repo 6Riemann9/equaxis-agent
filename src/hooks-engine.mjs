@@ -24,7 +24,7 @@ import {
   validateHooksConfig
 } from "#protocol/hooks-schema";
 import { SENSITIVE_KEY_RE, containsSecretText, redactSecretText } from "#protocol/secrets";
-import { buildSanitizedEnv } from "#sandbox/os-backends";
+import { buildToolSubprocessEnv } from "#sandbox/os-backends";
 import { killProcessTree, unregisterChild } from "#sandbox/process-tree";
 import { spawnManaged } from "#sandbox/spawn-managed";
 
@@ -208,6 +208,7 @@ export function saveHooksConfig(cwd, config, options = {}) {
 function buildHookChildEnv({ baseEnv, envAllowlist, cwd, event, rule, runId, context }) {
   const safeAllowlist = (Array.isArray(envAllowlist) ? envAllowlist : []).filter((key) => {
     if (typeof key !== "string" || !key.trim()) return false;
+    if (key.toUpperCase().startsWith("PI_")) return false;
     return !SENSITIVE_KEY_RE.test(key) && !ENV_SECRET_KEY_RE.test(key);
   });
 
@@ -230,7 +231,7 @@ function buildHookChildEnv({ baseEnv, envAllowlist, cwd, event, rule, runId, con
     extra.EQUAXIS_HOOK_TRACE_ID = redactSecretText(context.traceId.trim());
   }
 
-  const sanitized = buildSanitizedEnv(baseEnv, {
+  const sanitized = buildToolSubprocessEnv(baseEnv, {
     scrub: true,
     allowlist: safeAllowlist,
     extra

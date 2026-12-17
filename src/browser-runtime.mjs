@@ -2,6 +2,7 @@ import { spawn as nodeSpawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { sanitizeToolSubprocessEnv } from "#sandbox/os-backends";
 
 const MAX_NETWORK_BY_ID = 500;
 import {
@@ -369,6 +370,7 @@ export class BrowserController {
 
     const args = buildManagedLaunchArgs(this.config, this.proxyConfig, userDataDir);
     const child = this.spawnImpl(execPath, args, {
+      env: sanitizeToolSubprocessEnv(this.env ?? process.env, { scrubSecrets: true }),
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: Boolean(this.config.headless)
     });

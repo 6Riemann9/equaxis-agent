@@ -102,10 +102,18 @@ Override per launch with `--profile <name>` or `EQUAXIS_PROFILE=<name>`:
 
 ### 1. CLI Installation & First Run
 
-Requires **Node.js >= 22.19.0** (`package.json#engines`).
+> **Distribution Channels & Current Versions**:
+>
+> | Channel | Current Version | What You Get & Notes |
+> |---|---|---|
+> | **Source Repository (`main`)** | **`1.5.0`** | Full source tree (`package.json`, `desktop/package.json`, `crates/equaxis-native/Cargo.toml`) — latest CLI, Desktop, Rust Native, Swarm & PA Relay/Mobile source |
+> | **Published npm (`equaxis-agent`)** | **`0.3.6`** | Current published npm global CLI package (`npm install -g equaxis-agent`) prior to stable `v1.5.0` tag publish |
+> | **GitHub Public Pre-release** | **`v1.0.0-rc.1`** | Current public pre-release Desktop assets on [GitHub Releases](https://github.com/6Riemann9/equaxis-agent/releases) (unsigned `-rc` build; `Equaxis-Desktop-1.5.0-*` artifacts apply once `v1.5.0` is tagged) |
+
+Requires **Node.js >= 22.19.0** (`package.json#engines`). To run the current `1.5.0` workspace directly, follow **§2 From Source** below.
 
 ```powershell
-# Install globally from npm
+# Install globally from npm (currently published package: 0.3.6)
 npm install -g equaxis-agent
 
 # Configure a provider credential (or run `/login` inside TUI — shared via ~/.equaxis/agent/auth.json)
@@ -143,7 +151,7 @@ equaxis --profile full                 # Launch with full extension suite
 npm run desktop:build                  # Compiles crates/equaxis-native (release) + builds Electron/Vite
 npm run desktop                        # Launches Equaxis Desktop workbench
 
-# Prebuilt GitHub Release installer verification (SHA-256 + SLSA provenance):
+# Prebuilt GitHub Release installer verification (SHA-256 + SLSA provenance, for tagged v1.5.0 releases; current public pre-release is v1.0.0-rc.1):
 # sha256sum --ignore-missing -c SHA256SUMS.txt
 # gh attestation verify ./Equaxis-Desktop-1.5.0-win-x64-setup.exe --repo 6Riemann9/equaxis-agent
 ```
@@ -229,6 +237,7 @@ docker compose -f deploy/docker-compose.yml up -d --build   # Or run via hardene
 | `npm run test:protocols` | MCP / ACP / LSP / DAP protocol adapter verification suite |
 | `npm run smoke:desktop` | End-to-end Desktop bridge + `equaxis-native` smoke check with zero descendant process leak assertions |
 | `npm --prefix desktop run test:e2e` | Playwright real Electron resilience scenarios (`desktop/tests/e2e/electron-resilience-m5.spec.ts`) |
+| PA Mobile / WebRTC / Relay boundaries | Mobile `flutter test` validates `PaController` / UI against `FakePaTransportClient` (not live TLS `wss://`) and `PaRtcChannel` against `_FakeRtcAdapter` while `mobile/pubspec.yaml` bundles no `flutter_webrtc` and defaults to `NoopPaRtcPeerAdapter`; Desktop `PaRtcBridge` / `pa-rtc-host.ts` is tested with simulated IPC; live Node relay tests target `src/pa-relay/local-relay.mjs` (`ws://127.0.0.1`), whereas Cloudflare Worker `relay/src/index.ts` is verified locally by `npm --prefix relay run typecheck` only (see [PA Acceptance Report](docs/pa/PA_ACCEPTANCE_REPORT.md)) |
 | `npm --prefix desktop run test:magpie` | Opt-in live Electron test through local Magpie. Build the desktop first. This sends a verification code and a short chat request in a temporary workspace. Charges may apply. |
 | `npm --prefix desktop run test:magpie -- --queue` | Billable live queue check with a tool-capable model. It denies a write in a temporary project, reloads the window, resumes two reordered messages and verifies both real replies in session logs. |
 | `npm --prefix desktop run test:magpie:restart` | Opt-in, billable CLI and headless desktop check. Set `EQUAXIS_LIVE_MODEL` to a second Magpie model. Restarts the bridge and browser, checks that the queue stays paused, switches models and verifies a single delivery. |

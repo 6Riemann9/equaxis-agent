@@ -13,7 +13,7 @@
 | Android | 复用桌面远控入口和现有协议 | 建议用 Flutter 在 `mobile/` 实现独立应用。交付可安装的 Android 测试包、构建说明、自动化测试和真机验收记录。聊天、导航、输入区由 App 本地渲染 |
 | 现有 PA 网页 | 原网址、配对、节点切换、历史会话、审批、模型、Diff 和离线列表 | 在原页面增加草稿、可恢复发送、缓存、首字直显和重连。保留已有网址、书签、主屏入口和桌面二维码，不搭建第二个网站 |
 | Equaxis Desktop | 桌面会话、项目授权、模型、工具、审批和 PA 节点 | 负责执行。提前准备当前项目、签收命令、记录进度、提供断线补发，向客户端暴露真实的连接与预热状态 |
-| CLI 与中继 | CLI 上行、本地中继、Cloudflare Worker 和 Durable Objects | 两种中继共享消息语义，保持 CLI 兼容。复用现有免费资源，增加可靠投递、能力协商和可选直连信令 |
+| CLI 与中继 | CLI 上行、本地中继、Cloudflare Worker 和 Durable Objects | 两种中继共享消息语义，保持 CLI 兼容。当前自动化中继/配对集成测试针对本地 Node 环回 `src/pa-relay/local-relay.mjs` 执行，Cloudflare Worker (`relay/src/index.ts`) 本地仅做 `typecheck`；移动端 `mobile/pubspec.yaml` 暂未引入 `flutter_webrtc`（默认 `NoopPaRtcPeerAdapter` 走 WSS 中继），详细实测边界见 [PA 验收报告](./PA_ACCEPTANCE_REPORT.md) §3.1 |
 | 范围边界 | 电脑在线时执行本机任务 | 本版不做 iOS、云端代跑、付费 TURN、购买云主机或强制用户安装组网工具。电脑关机时只能保留待办 |
 
 **第一条验收路径**　电脑开启远控 → Android 扫码配对 → 手机切到蜂窝网 → 打开最近会话并输入中文 → 发送 → 电脑请求审批 → 手机上确认 → 锁屏再返回 → 在现有网页打开同一会话。三个界面最终应指向同一项目、同一轮任务和同一审批结果。
@@ -211,6 +211,6 @@ npm --prefix desktop run typecheck
 npm --prefix relay run typecheck
 ```
 
-Android 工程建立后，在其目录执行 `flutter analyze`、`flutter test` 和 `flutter build apk --debug`。调试包用于功能联调，性能数据以真机性能分析构建或发布构建为准。网页沿用仓库无头浏览器测试方式，先用本地中继和固定速率的模拟节点验证乱序与断线，再用真实模型验证完整体验。
+Android 工程在 `mobile/` 目录执行 `flutter analyze`、`flutter test` 和 `flutter build apk --debug`（当前 Dart 单测基于 `FakePaTransportClient` 与 `_FakeRtcAdapter`，尚未覆盖真机 TLS `wss://` 与真实 `flutter_webrtc` 插件；详见证据与能力边界对照见 [PA_ACCEPTANCE_REPORT.md](./PA_ACCEPTANCE_REPORT.md) §3.1）。调试包用于功能联调，性能数据以真机性能分析构建或发布构建为准。网页沿用仓库无头浏览器测试方式，先用本地中继和固定速率的模拟节点验证乱序与断线，再用真实模型验证完整体验。
 
 最终提交一份验收记录，写明构建版本、设备、网络、运营商、是否代理、连接路径、命中情况、模型及上下文长度。公司电脑分别配异地 Wi-Fi 和蜂窝网手机，白天与晚高峰各验证。关键场景建议每组至少 100 次无副作用回显，真实模型单独列样本量和消耗。附三端截图、分段延迟、断线恢复结果、免费额度使用情况与未通过项。
