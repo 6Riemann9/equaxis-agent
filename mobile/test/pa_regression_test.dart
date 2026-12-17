@@ -1,12 +1,44 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:equaxis_mobile/main.dart';
 import 'package:equaxis_mobile/models/pa_protocol.dart';
 import 'package:equaxis_mobile/state/pa_controller.dart';
 import 'package:equaxis_mobile/storage/local_store.dart';
+import 'package:equaxis_mobile/theme/equaxis_theme.dart';
 import 'package:equaxis_mobile/transport/pa_transport.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'pa_protocol_and_controller_test.dart';
+
+class ThrowingStorageKvBackend extends MemoryKvBackend {
+  bool throwOnOutboxWrite = false;
+  bool failOnTokenWrite = false;
+
+  @override
+  Future<bool> setString(String key, String value) async {
+    if (key == 'eq.pa.outbox' && throwOnOutboxWrite) {
+      throw StateError('disk full on outbox write');
+    }
+    if (key == 'eq.pa.token' && failOnTokenWrite) {
+      return false;
+    }
+    return super.setString(key, value);
+  }
+}
+
+class ThrowingSaveOutboxStore extends PaLocalStore {
+  ThrowingSaveOutboxStore(super.kv);
+  bool shouldThrowOnSaveOutbox = false;
+
+  @override
+  Future<bool> saveOutbox(List<PaOutboxItem> items) async {
+    if (shouldThrowOnSaveOutbox) {
+      throw StateError('simulated store saveOutbox exception');
+    }
+    return super.saveOutbox(items);
+  }
+}
 
 class QueuedOutboxKvBackend extends MemoryKvBackend {
   final List<Completer<bool>> _gateQueue = [];
@@ -1031,6 +1063,384 @@ void main() {
       expect(find.text('状态不明'), findsOneWidget);
       expect(find.textContaining('[派单失败]'), findsNothing);
       expect(find.text('重试'), findsOneWidget);
+    });
+  });
+
+  group('#243-08 凭据恢复、损坏降级与 30 条待发队列容量边界防护', () {
+    test('SharedPreferences 实装凭据迁移、损坏键值类型/JSON 降级且不丢失有效凭据', () async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      SharedPreferences.setMockInitialValues({
+        'eq.pa.relay': '  wss://relay-legacy.example.com/  ',
+        'eq.pa.token': '  eqdv_persist_1  ',
+        'eq.pa.devId': 'and_keep_dev_1',
+        'eq.pa.node': 'win-1',
+        'eq.pa.theme': 42,
+        'eq.pa.projByNode': '{broken-json',
+        'eq.pa.sessionByNode': '[1, 2, 3]',
+        'eq.pa.drafts': jsonEncode({
+          '': 'ignore empty key',
+          'win-1:c:/bad:__new__': {'nested': 1},
+          'win-1:c:/ok:__new__': 'keep draft',
+        }),
+        'eq.pa.outbox': jsonEncode([
+          'corrupt_element',
+          123,
+          {'cmdId': ''},
+          {
+            'cmdId': 'ob_keep',
+            'nodeId': 'win-1',
+            'cwd': 'C:/ok',
+            'sessionId': '',
+            'sessionFile': '',
+            'prompt': 'recover me',
+            'permissionMode': 'default',
+            'userMsgId': 'u_keep',
+            'stage': 'queued',
+            'createdAt': now,
+          },
+          {
+            'cmdId': 'ob_keep',
+            'nodeId': 'win-1',
+            'cwd': 'C:/ok',
+            'sessionId': '',
+            'sessionFile': '',
+            'prompt': 'duplicate cmdId ignored',
+            'permissionMode': 'default',
+            'userMsgId': 'u_dup',
+            'stage': 'queued',
+            'createdAt': now,
+          },
+        ]),
+        'eq.pa.tailCache': '{corrupt_tail',
+        'eq.pa.unsentArchive': '{corrupt_archive',
+      });
+
+      final store = await PaLocalStore.createFromPrefs();
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      expect(ctrl.isAuthenticated, isTrue);
+      expect(ctrl.token, 'eqdv_persist_1');
+      expect(ctrl.relayUrl, 'https://relay-legacy.example.com');
+      expect(ctrl.deviceId, 'and_keep_dev_1');
+      expect(ctrl.activeNodeId, 'win-1');
+      expect(ctrl.themeMode, EquaxisThemeMode.obsidian);
+      expect(store.projByNode, isEmpty);
+      expect(store.sessionByNode, isEmpty);
+      expect(store.drafts, {'win-1:c:/ok:__new__': 'keep draft'});
+      expect(ctrl.outbox.length, 1);
+      expect(ctrl.outbox.first.cmdId, 'ob_keep');
+      expect(ctrl.outbox.first.prompt, 'recover me');
+
+      // 损坏的 relayUrl 不得阻断或抹除有效 token；写入 token 失败时拒绝进入假登录态
+      final kv = ThrowingStorageKvBackend();
+      await kv.setString('eq.pa.relay', 'not a valid url');
+      await kv.setString('eq.pa.token', 'eqdv_survive');
+      await kv.setString('eq.pa.devId', 'and_survive');
+      final storeCorruptRelay = PaLocalStore(kv);
+      final transport2 = FakePaTransportClient();
+      final ctrl2 = PaController(store: storeCorruptRelay, transport: transport2);
+      addTearDown(ctrl2.dispose);
+
+      expect(ctrl2.isAuthenticated, isTrue);
+      expect(ctrl2.token, 'eqdv_survive');
+      expect(ctrl2.deviceId, 'and_survive');
+      expect(ctrl2.relayUrl, kDefaultPaRelayUrl);
+
+      kv.failOnTokenWrite = true;
+      await ctrl2.connectManual(relayUrl: 'https://relay.local', token: 'eqdv_new_fail');
+      expect(ctrl2.isAuthenticated, isFalse);
+      expect(ctrl2.authError, isNotEmpty);
+    });
+
+    test('local_store.saveOutbox 30 条边界非破坏性持久化，拒绝第 31 条而不静默淘汰最老条目', () async {
+      final store = PaLocalStore(MemoryKvBackend());
+      final now = DateTime.now().millisecondsSinceEpoch;
+      List<PaOutboxItem> makeItems(int count) => List.generate(
+            count,
+            (i) => PaOutboxItem(
+              cmdId: 'cmd_${i + 1}',
+              nodeId: 'win-1',
+              cwd: 'C:/work/projA',
+              sessionId: '',
+              sessionFile: '',
+              prompt: 'prompt ${i + 1}',
+              permissionMode: 'default',
+              userMsgId: 'u_${i + 1}',
+              stage: 'queued',
+              createdAt: now + i,
+            ),
+          );
+
+      final items30 = makeItems(PaLocalStore.maxOutboxItems);
+      expect(await store.saveOutbox(items30), isTrue);
+      final loaded30 = store.loadOutbox();
+      expect(loaded30.length, PaLocalStore.maxOutboxItems);
+      expect(loaded30.first.cmdId, 'cmd_1');
+      expect(loaded30.last.cmdId, 'cmd_30');
+
+      final items31 = makeItems(PaLocalStore.maxOutboxItems + 1);
+      expect(await store.saveOutbox(items31), isFalse);
+      final loadedAfterReject = store.loadOutbox();
+      expect(loadedAfterReject.length, PaLocalStore.maxOutboxItems);
+      expect(loadedAfterReject.first.cmdId, 'cmd_1');
+      expect(loadedAfterReject.last.cmdId, 'cmd_30');
+    });
+
+    test('30 条 outbox + 凭据跨进程重启恢复，第 31 条在 dispatchPrompt 被拒绝且保留草稿，删除 1 条后可继续发送', () async {
+      SharedPreferences.setMockInitialValues({});
+      final store1 = await PaLocalStore.createFromPrefs();
+      final transport1 = FakePaTransportClient();
+      final ctrl1 = PaController(store: store1, transport: transport1);
+
+      await ctrl1.connectManual(relayUrl: 'https://relay.local', token: 'eqdv_restart_30');
+      emitTwoProjectFleet(transport1);
+      await pumpEventQueue();
+      await ctrl1.selectProject('C:/work/projA');
+
+      for (var i = 1; i <= PaLocalStore.maxOutboxItems; i++) {
+        final ok = await ctrl1.dispatchPrompt('task ${i.toString().padLeft(2, '0')}');
+        expect(ok, isTrue, reason: '第 $i 条应成功入队');
+      }
+      await ctrl1.saveCurrentDraft('draft 31 must survive');
+      final savedDevId = ctrl1.deviceId;
+      ctrl1.dispose();
+
+      // 模拟进程中断后重启：重新构建 store 与 PaController
+      final store2 = await PaLocalStore.createFromPrefs();
+      final transport2 = FakePaTransportClient();
+      final ctrl2 = PaController(store: store2, transport: transport2);
+      addTearDown(ctrl2.dispose);
+
+      expect(ctrl2.isAuthenticated, isTrue);
+      expect(ctrl2.relayUrl, 'https://relay.local');
+      expect(ctrl2.token, 'eqdv_restart_30');
+      expect(ctrl2.deviceId, savedDevId);
+      expect(ctrl2.activeNodeId, 'win-1');
+      expect(ctrl2.currentCwd, 'C:/work/projA');
+      expect(ctrl2.outbox.length, PaLocalStore.maxOutboxItems);
+      expect(ctrl2.outbox.first.prompt, 'task 01');
+      expect(ctrl2.outbox.last.prompt, 'task 30');
+      expect(ctrl2.isOutboxFull, isTrue);
+      expect(ctrl2.currentDraftText, 'draft 31 must survive');
+
+      emitTwoProjectFleet(transport2);
+      await pumpEventQueue();
+      transport2.sentFrames.clear();
+
+      // 尝试派发第 31 条 -> 拒绝、不淘汰 task 01、保留草稿、显示引导提示
+      final ok31 = await ctrl2.dispatchPrompt('draft 31 must survive');
+      expect(ok31, isFalse);
+      expect(ctrl2.outbox.length, PaLocalStore.maxOutboxItems);
+      expect(ctrl2.outbox.first.prompt, 'task 01');
+      expect(store2.loadOutbox().length, PaLocalStore.maxOutboxItems);
+      expect(store2.loadOutbox().first.prompt, 'task 01');
+      expect(ctrl2.currentDraftText, 'draft 31 must survive');
+      expect(ctrl2.noticeIsError, isTrue);
+      expect(ctrl2.noticeText, contains('30'));
+      expect(transport2.sentFrames.where((f) => f['action'] == 'dispatch_task'), isEmpty);
+
+      // 在无预存草稿的项目 B 直接触发第 31 条派单 -> 同样拒绝且落盘保留用户输入为草稿
+      await ctrl2.selectProject('C:/work/projB');
+      expect(await ctrl2.dispatchPrompt('unsaved 31st prompt'), isFalse);
+      expect(ctrl2.currentDraftText, 'unsaved 31st prompt');
+      expect(store2.drafts[ctrl2.currentDraftContextKey], 'unsaved 31st prompt');
+
+      // 切回项目 A 并删除最老 1 条后，可继续发送第 31 条
+      await ctrl2.selectProject('C:/work/projA');
+      ctrl2.dropOfflineItem(ctrl2.outbox.first.cmdId);
+      expect(ctrl2.outbox.length, PaLocalStore.maxOutboxItems - 1);
+      expect(ctrl2.isOutboxFull, isFalse);
+
+      expect(await ctrl2.dispatchPrompt('draft 31 must survive'), isTrue);
+      expect(ctrl2.outbox.length, PaLocalStore.maxOutboxItems);
+      expect(ctrl2.outbox.last.prompt, 'draft 31 must survive');
+      expect(ctrl2.currentDraftText, '');
+    });
+
+    test('saveOutbox 返回 false 与抛出异常时安全回滚、不崩溃、保留草稿并提示错误', () async {
+      // 1) 存储后端写入抛异常
+      final kv = ThrowingStorageKvBackend();
+      final store1 = PaLocalStore(kv);
+      await store1.saveRelayUrl('https://relay.local');
+      await store1.saveToken('eqdv_kv_throw');
+      final transport1 = FakePaTransportClient();
+      final ctrl1 = PaController(store: store1, transport: transport1);
+      addTearDown(ctrl1.dispose);
+
+      emitTwoProjectFleet(transport1);
+      await pumpEventQueue();
+      await ctrl1.saveCurrentDraft('kv throw draft');
+
+      kv.throwOnOutboxWrite = true;
+      expect(await ctrl1.dispatchPrompt('kv throw draft'), isFalse);
+      expect(ctrl1.outbox, isEmpty);
+      expect(ctrl1.currentDraftText, 'kv throw draft');
+      expect(ctrl1.noticeIsError, isTrue);
+      expect(ctrl1.noticeText, isNotEmpty);
+
+      // 2) store.saveOutbox 直接抛异常（含 retry / drop 后台持久化也不应触发未捕获异常）
+      final store2 = ThrowingSaveOutboxStore(MemoryKvBackend());
+      await store2.saveRelayUrl('https://relay.local');
+      await store2.saveToken('eqdv_store_throw');
+      final transport2 = FakePaTransportClient();
+      final ctrl2 = PaController(store: store2, transport: transport2);
+      addTearDown(ctrl2.dispose);
+
+      emitTwoProjectFleet(transport2);
+      await pumpEventQueue();
+      await ctrl2.saveCurrentDraft('store throw draft');
+
+      store2.shouldThrowOnSaveOutbox = true;
+      expect(await ctrl2.dispatchPrompt('store throw draft'), isFalse);
+      expect(ctrl2.outbox, isEmpty);
+      expect(ctrl2.currentDraftText, 'store throw draft');
+      expect(ctrl2.noticeIsError, isTrue);
+      expect(ctrl2.noticeText, isNotEmpty);
+
+      store2.shouldThrowOnSaveOutbox = false;
+      expect(await ctrl2.dispatchPrompt('seed item'), isTrue);
+      final seededId = ctrl2.outbox.first.cmdId;
+      store2.shouldThrowOnSaveOutbox = true;
+      ctrl2.retryOutboxCommand(seededId);
+      ctrl2.dropOfflineItem(seededId);
+      await pumpEventQueue();
+      expect(ctrl2.outbox, isEmpty);
+    });
+
+    testWidgets('ChatScreen 达 30 条待发上限发送被拒时保留输入框文字、持久化草稿、显示错误提示并可在抽屉清理', (tester) async {
+      tester.view.physicalSize = const Size(390, 820);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final kv = MemoryKvBackend();
+      final store = PaLocalStore(kv);
+      await store.saveRelayUrl('https://relay.local');
+      await store.saveToken('eqdv_widget_08');
+      await store.saveLastNodeId('win-1');
+
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await store.saveOutbox(
+        List.generate(
+          PaLocalStore.maxOutboxItems,
+          (i) => PaOutboxItem(
+            cmdId: 'ob_${i + 1}',
+            nodeId: 'win-1',
+            cwd: 'C:/work/projA',
+            sessionId: '',
+            sessionFile: '',
+            prompt: 'item ${(i + 1).toString().padLeft(2, '0')}',
+            permissionMode: 'default',
+            userMsgId: 'u_${i + 1}',
+            stage: 'queued',
+            createdAt: now + i,
+          ),
+        ),
+      );
+
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      emitTwoProjectFleet(transport);
+      await tester.pump();
+
+      await tester.pumpWidget(EquaxisMobileApp(controller: ctrl));
+      await tester.pump();
+
+      await tester.enterText(find.byKey(const Key('chat_prompt_input')), 'ui 31st prompt');
+      await tester.tap(find.byKey(const Key('chat_send_btn')));
+      await tester.pump();
+
+      final field = tester.widget<TextField>(find.byKey(const Key('chat_prompt_input')));
+      expect(field.controller?.text, 'ui 31st prompt');
+      expect(ctrl.currentDraftText, 'ui 31st prompt');
+      expect(store.drafts[ctrl.currentDraftContextKey], 'ui 31st prompt');
+      expect(ctrl.outbox.length, PaLocalStore.maxOutboxItems);
+      expect(ctrl.outbox.first.prompt, 'item 01');
+      expect(find.byKey(const Key('chat_notice_banner')), findsOneWidget);
+      expect(find.textContaining('30'), findsAtLeastNWidgets(1));
+
+      await tester.tap(find.byTooltip('Open navigation menu'));
+      await tester.pumpAndSettle();
+      expect(find.text('本地待发队列 (30/30)'), findsOneWidget);
+    });
+
+    test('已绑定会话的失败 outbox 在 tailCache 损坏后重启仍可显示与重试；restoreRecoverableUnsent 严守 30 条上限不丢失溢出项', () async {
+      final kv = MemoryKvBackend();
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await kv.setString('eq.pa.relay', 'https://relay.local');
+      await kv.setString('eq.pa.token', 'eqdv_bound_restore');
+      await kv.setString('eq.pa.node', 'win-1');
+      await kv.setString('eq.pa.projByNode', jsonEncode({'win-1': 'C:/work/projA'}));
+      await kv.setString('eq.pa.sessionByNode', jsonEncode({'win-1': 'sess_exist'}));
+      await kv.setString('eq.pa.tailCache', '{broken_tail_cache');
+      await kv.setString(
+        'eq.pa.outbox',
+        jsonEncode([
+          PaOutboxItem(
+            cmdId: 'ob_bound_fail',
+            nodeId: 'win-1',
+            cwd: 'C:/work/projA',
+            sessionId: 'sess_exist',
+            sessionFile: '',
+            prompt: 'retry inside existing session',
+            permissionMode: 'default',
+            userMsgId: 'u_bound_fail',
+            stage: 'failed',
+            error: 'socket closed',
+            createdAt: now,
+          ).toJson(),
+        ]),
+      );
+
+      final store = PaLocalStore(kv);
+      final transport = FakePaTransportClient();
+      final ctrl = PaController(store: store, transport: transport);
+      addTearDown(ctrl.dispose);
+
+      expect(ctrl.activeSessionId, 'sess_exist');
+      expect(ctrl.visibleMessages.any((m) => m.role == 'user' && m.text == 'retry inside existing session'), isTrue);
+      expect(ctrl.visibleMessages.any((m) => m.retryCmdId == 'ob_bound_fail' && m.text.contains('socket closed')), isTrue);
+
+      // 归档 5 条，当前重配对后再新增 27 条 -> 恢复时仅合并 3 条填满 30，剩余 2 条保留待恢复而非丢弃
+      for (var i = 1; i <= 4; i++) {
+        await ctrl.dispatchPrompt('extra $i');
+      }
+      expect(ctrl.outbox.length, 5);
+      // 触发 1008 撤销归档当前 5 条
+      transport.emitStatus(
+        const PaTransportStatus(phase: PaConnectionPhase.closed, revoked: true, closeCode: 1008, error: 'revoked'),
+      );
+      await pumpEventQueue();
+      expect(ctrl.isAuthenticated, isFalse);
+
+      // 新 token 重配对后先发送 27 条
+      await ctrl.connectManual(relayUrl: 'https://relay.local', token: 'eqdv_repaired_cap');
+      emitTwoProjectFleet(transport, nodeId: 'win-1');
+      await pumpEventQueue();
+      await ctrl.selectProject('C:/work/projA');
+      for (var i = 1; i <= 27; i++) {
+        expect(await ctrl.dispatchPrompt('new $i'), isTrue);
+      }
+      expect(ctrl.outbox.length, 27);
+      expect(ctrl.hasRecoverableUnsent, isTrue);
+      expect(ctrl.recoverableUnsentCount, 5);
+
+      await ctrl.restoreRecoverableUnsent();
+      expect(ctrl.outbox.length, PaLocalStore.maxOutboxItems);
+      expect(ctrl.noticeIsError, isTrue);
+      expect(ctrl.hasRecoverableUnsent, isTrue);
+      expect(ctrl.recoverableUnsentCount, 2);
+
+      // 删除 2 条后再恢复剩余 2 条
+      ctrl.dropOfflineItem(ctrl.outbox.first.cmdId);
+      ctrl.dropOfflineItem(ctrl.outbox.first.cmdId);
+      expect(ctrl.outbox.length, 28);
+      await ctrl.restoreRecoverableUnsent();
+      expect(ctrl.outbox.length, PaLocalStore.maxOutboxItems);
+      expect(ctrl.hasRecoverableUnsent, isFalse);
     });
   });
 }

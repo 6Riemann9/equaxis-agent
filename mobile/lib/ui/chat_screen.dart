@@ -89,20 +89,31 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _sendPrompt() async {
     if (_sending) return;
-    final text = _promptCtrl.text.trim();
+    final rawText = _promptCtrl.text;
+    final text = rawText.trim();
     if (text.isEmpty) return;
     final originKey = widget.controller.currentDraftContextKey;
+    final originAuthGen = widget.controller.authGen;
     _draftDebounce?.cancel();
     _sending = true;
     try {
       final accepted = await widget.controller.dispatchPrompt(text);
       if (!mounted) return;
-      if (accepted &&
-          widget.controller.currentDraftContextKey == originKey &&
-          _promptCtrl.text.trim() == text) {
-        _promptCtrl.clear();
-        setState(() => _followBottom = true);
-        WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+      if (accepted) {
+        if (widget.controller.currentDraftContextKey == originKey &&
+            _promptCtrl.text.trim() == text) {
+          _promptCtrl.clear();
+          setState(() => _followBottom = true);
+          WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+        }
+      } else if (widget.controller.currentDraftContextKey == originKey &&
+          widget.controller.authGen == originAuthGen &&
+          _promptCtrl.text == rawText) {
+        await widget.controller.saveDraftForKey(
+          originKey,
+          rawText,
+          expectedAuthGen: originAuthGen,
+        );
       }
     } finally {
       _sending = false;
@@ -195,12 +206,16 @@ class _ChatScreenState extends State<ChatScreen> {
               children: [
                 if (c.noticeText.isNotEmpty)
                   Container(
+                    key: const Key('chat_notice_banner'),
                     width: double.infinity,
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    color: p.accent.withValues(alpha: 0.14),
+                    color: (c.noticeIsError ? p.danger : p.accent).withValues(alpha: 0.14),
                     child: Text(
                       c.noticeText,
-                      style: TextStyle(fontSize: 12, color: p.textStrong),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: c.noticeIsError ? p.danger : p.textStrong,
+                      ),
                     ),
                   ),
                 if (c.hasRecoverableUnsent)
@@ -433,6 +448,12 @@ class _ChatScreenState extends State<ChatScreen> {
               FilledButton.tonal(
                 onPressed: () => c.retryOutboxCommand(m.retryCmdId),
                 child: const Text('重试'),
+              ),
+              IconButton(
+                tooltip: '删除待办',
+                visualDensity: VisualDensity.compact,
+                icon: Icon(Icons.delete_outline, size: 18, color: p.textMuted),
+                onPressed: () => c.dropOfflineItem(m.retryCmdId),
               ),
             ],
           ],
@@ -937,6 +958,45 @@ class _ChatScreenState extends State<ChatScreen> {
                   if (context.mounted) Navigator.pop(context);
                 },
               ),
+            if (c.outbox.isNotEmpty) ...[
+              const Divider(),
+              Text(
+                '本地待发队列 (${c.outbox.length}/${c.maxOutboxItems})',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: c.isOutboxFull ? p.danger : p.warn,
+                ),
+              ),
+              for (final ob in c.outbox)
+                ListTile(
+                  dense: true,
+                  title: Text(ob.prompt, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(
+                    stageDisplayLabel(ob.stage),
+                    maxLines: 1,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: ob.stage == 'failed' ? p.danger : p.textMuted,
+                    ),
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (ob.stage == 'failed' || ob.stage == 'unknown')
+                        IconButton(
+                          tooltip: '重试待发',
+                          icon: const Icon(Icons.replay, size: 18),
+                          onPressed: () => c.retryOutboxCommand(ob.cmdId),
+                        ),
+                      IconButton(
+                        tooltip: '删除待办',
+                        icon: const Icon(Icons.delete_outline, size: 18),
+                        onPressed: () => c.dropOfflineItem(ob.cmdId),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
             if (c.fleet.offlineQueue.isNotEmpty) ...[
               const Divider(),
               Text('离线待办队列 (${c.fleet.offlineQueue.length})',

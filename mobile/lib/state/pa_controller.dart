@@ -137,6 +137,7 @@ class PaController extends ChangeNotifier {
   String _selectedModelKey = '';
   String _searchQuery = '';
   String _noticeText = '';
+  bool _noticeIsError = false;
   String _authError = '';
   String _transportBadge = '中继';
   bool _isSyncing = false;
@@ -211,9 +212,12 @@ class PaController extends ChangeNotifier {
   String get selectedModelKey => _selectedModelKey;
   String get searchQuery => _searchQuery;
   String get noticeText => _noticeText;
+  bool get noticeIsError => _noticeIsError;
   String get authError => _authError;
   PaFleetState get fleet => _fleet;
   List<PaOutboxItem> get outbox => List.unmodifiable(_outbox);
+  int get maxOutboxItems => PaLocalStore.maxOutboxItems;
+  bool get isOutboxFull => _outbox.length >= PaLocalStore.maxOutboxItems;
   ({String pairId, String verifyCode, String relayUrl, String statusText})? get pendingPair =>
       _pendingPair;
   PaPairingTicket? get issuedTicket => _issuedTicket;
@@ -433,6 +437,37 @@ class PaController extends ChangeNotifier {
 
   String get currentDraftText => _drafts[_draftContextKey()] ?? '';
 
+  Future<bool> _persistOutbox() async {
+    try {
+      return await store.saveOutbox(_outbox);
+    } catch (_) {
+      // 存储层异常时返回 false，避免后台同步产生未捕获异步异常
+      return false;
+    }
+  }
+
+  Future<bool> _persistDrafts() async {
+    try {
+      return await store.saveDrafts(_drafts);
+    } catch (_) {
+      // 草稿持久化异常时保留内存状态，避免打断输入与派单
+      return false;
+    }
+  }
+
+  Future<void> _preserveDraftIfAbsent(
+    String contextKey,
+    String text, {
+    required int expectedAuthGen,
+  }) async {
+    if (_disposed || _authGen != expectedAuthGen || contextKey.isEmpty || text.isEmpty) {
+      return;
+    }
+    if ((_drafts[contextKey] ?? '').trim().isNotEmpty) return;
+    _drafts[contextKey] = text;
+    await _persistDrafts();
+  }
+
   Future<void> saveDraftForKey(
     String contextKey,
     String text, {
@@ -445,7 +480,7 @@ class PaController extends ChangeNotifier {
     } else {
       _drafts[contextKey] = text;
     }
-    await store.saveDrafts(_drafts);
+    await _persistDrafts();
   }
 
   Future<void> saveCurrentDraft(String text) => saveDraftForKey(
@@ -488,7 +523,7 @@ class PaController extends ChangeNotifier {
       th.messages.addAll(msgs);
     });
 
-    // 恢复未完成的新会话派单气泡（断网重启仍显示状态与重试入口）
+    // 恢复未完成的派单气泡与会话关联（断网或进程重启仍显示状态与重试入口）
     for (final ob in _outbox) {
       if (ob.sessionId.isEmpty && ob.prompt.isNotEmpty) {
         _draftTurns.add(
@@ -508,6 +543,44 @@ class PaController extends ChangeNotifier {
             error: ob.error,
           ),
         );
+      } else if (ob.sessionId.isNotEmpty && ob.prompt.isNotEmpty) {
+        final th = _ensureThread(ob.nodeId, ob.sessionId);
+        if (th.cwd.isEmpty && ob.cwd.isNotEmpty) th.cwd = ob.cwd;
+        if (th.sessionFile.isEmpty && ob.sessionFile.isNotEmpty) th.sessionFile = ob.sessionFile;
+        if (th.messages.isEmpty) {
+          th.messages.add(
+            PaChatMessage(
+              id: ob.userMsgId.isNotEmpty ? ob.userMsgId : 'u_${ob.cmdId}',
+              role: 'user',
+              text: ob.prompt,
+              cmdId: ob.cmdId,
+              timestamp: ob.createdAt,
+            ),
+          );
+          if (ob.stage == 'failed' && ob.error.isNotEmpty) {
+            th.messages.add(
+              PaChatMessage(
+                id: 'err_${ob.cmdId}',
+                role: 'system',
+                text: '[派单失败] ${ob.error}',
+                isError: true,
+                retryCmdId: ob.cmdId,
+                timestamp: ob.createdAt + 1,
+              ),
+            );
+          } else if (ob.stage == 'unknown') {
+            th.messages.add(
+              PaChatMessage(
+                id: 'unk_${ob.cmdId}',
+                role: 'system',
+                text: '状态不明：对端未找到该任务记录，请核对后决定是否手动重试',
+                isError: false,
+                retryCmdId: ob.cmdId,
+                timestamp: ob.createdAt + 1,
+              ),
+            );
+          }
+        }
       }
     }
 
@@ -586,6 +659,7 @@ class PaController extends ChangeNotifier {
     _selectedModelKey = '';
     _searchQuery = '';
     _noticeText = '';
+    _noticeIsError = false;
     _authError = authError;
     _isSyncing = false;
     _fleet = const PaFleetState();
@@ -631,7 +705,23 @@ class PaController extends ChangeNotifier {
     var changed = false;
     for (final entry in archive) {
       if (entry.relayUrl == _relayUrl && entry.tokenFingerprint == fp) {
-        _mergeRecoveredItems(entry.drafts, entry.outbox);
+        final overflow = _mergeRecoveredItems(
+          entry.drafts,
+          entry.outbox,
+          maxOutboxCap: PaLocalStore.maxOutboxItems,
+        );
+        if (overflow.isNotEmpty) {
+          remaining.add(
+            PaUnsentArchiveEntry(
+              relayUrl: entry.relayUrl,
+              tokenFingerprint: entry.tokenFingerprint,
+              nodeIds: entry.nodeIds,
+              drafts: const {},
+              outbox: overflow,
+              savedAt: entry.savedAt,
+            ),
+          );
+        }
         changed = true;
       } else {
         remaining.add(entry);
@@ -639,24 +729,30 @@ class PaController extends ChangeNotifier {
     }
     if (!changed) return;
     await Future.wait([
-      store.saveDrafts(_drafts),
-      store.saveOutbox(_outbox),
+      _persistDrafts(),
+      _persistOutbox(),
       store.saveUnsentArchive(remaining),
     ]);
   }
 
-  void _mergeRecoveredItems(
+  List<PaOutboxItem> _mergeRecoveredItems(
     Map<String, String> draftsToMerge,
-    List<PaOutboxItem> outboxToMerge,
-  ) {
+    List<PaOutboxItem> outboxToMerge, {
+    int? maxOutboxCap,
+  }) {
     draftsToMerge.forEach((k, v) {
       if (!_drafts.containsKey(k) && v.trim().isNotEmpty) {
         _drafts[k] = v;
       }
     });
     final existingIds = _outbox.map((e) => e.cmdId).toSet();
+    final overflow = <PaOutboxItem>[];
     for (final item in outboxToMerge) {
       if (existingIds.contains(item.cmdId)) continue;
+      if (maxOutboxCap != null && _outbox.length >= maxOutboxCap) {
+        overflow.add(PaOutboxItem.fromJson(item.toJson()));
+        continue;
+      }
       final copy = PaOutboxItem.fromJson(item.toJson());
       _outbox.add(copy);
       existingIds.add(copy.cmdId);
@@ -680,6 +776,7 @@ class PaController extends ChangeNotifier {
         );
       }
     }
+    return overflow;
   }
 
   void _detectRecoverableArchiveForFleet() {
@@ -719,7 +816,7 @@ class PaController extends ChangeNotifier {
     }
   }
 
-  Future<void> _consumeRecoverableFromArchive() async {
+  Future<void> _consumeRecoverableFromArchive({Set<String> keepOutboxIds = const {}}) async {
     if (_recoverableRelayUrl.isEmpty || _recoverableNodeIds.isEmpty) return;
     final archive = store.loadUnsentArchive();
     final updated = <PaUnsentArchiveEntry>[];
@@ -736,14 +833,18 @@ class PaController extends ChangeNotifier {
           return _recoverableNodeIds.contains(n);
         });
       final leftOutbox = entry.outbox
-          .where((ob) => !_recoverableNodeIds.contains(ob.nodeId))
+          .where((ob) => !_recoverableNodeIds.contains(ob.nodeId) || keepOutboxIds.contains(ob.cmdId))
           .toList();
       if (leftDrafts.isNotEmpty || leftOutbox.isNotEmpty) {
+        final keptNodes = <String>{
+          ...entry.nodeIds.where((n) => !_recoverableNodeIds.contains(n)),
+          ...leftOutbox.map((o) => o.nodeId).where((n) => n.isNotEmpty),
+        };
         updated.add(
           PaUnsentArchiveEntry(
             relayUrl: entry.relayUrl,
             tokenFingerprint: entry.tokenFingerprint,
-            nodeIds: entry.nodeIds.where((n) => !_recoverableNodeIds.contains(n)).toList(),
+            nodeIds: keptNodes.toList(),
             drafts: leftDrafts,
             outbox: leftOutbox,
             savedAt: entry.savedAt,
@@ -751,21 +852,55 @@ class PaController extends ChangeNotifier {
         );
       }
     }
-    _recoverableDrafts = {};
-    _recoverableOutbox = [];
-    _recoverableRelayUrl = '';
-    _recoverableNodeIds = {};
+    if (keepOutboxIds.isEmpty) {
+      _recoverableDrafts = {};
+      _recoverableOutbox = [];
+      _recoverableRelayUrl = '';
+      _recoverableNodeIds = {};
+    }
     await store.saveUnsentArchive(updated);
   }
 
   Future<void> restoreRecoverableUnsent() async {
     if (!hasRecoverableUnsent || _disposed) return;
     final myAuthGen = _authGen;
-    _mergeRecoveredItems(_recoverableDrafts, _recoverableOutbox);
-    await _consumeRecoverableFromArchive();
+    final beforeOutboxLen = _outbox.length;
+    final beforeDraftKeys = _drafts.keys.toSet();
+    final overflow = _mergeRecoveredItems(
+      _recoverableDrafts,
+      _recoverableOutbox,
+      maxOutboxCap: PaLocalStore.maxOutboxItems,
+    );
+    final draftsOk = await _persistDrafts();
+    final outboxOk = await _persistOutbox();
     if (_disposed || _authGen != myAuthGen) return;
-    await Future.wait([store.saveDrafts(_drafts), store.saveOutbox(_outbox)]);
-    _showNotice('已恢复未发送内容');
+    if (!draftsOk || !outboxOk) {
+      if (_outbox.length > beforeOutboxLen) {
+        final addedIds = _outbox.sublist(beforeOutboxLen).map((e) => e.cmdId).toSet();
+        _outbox.removeRange(beforeOutboxLen, _outbox.length);
+        _draftTurns.removeWhere((t) => addedIds.contains(t.cmdId));
+      }
+      _drafts.removeWhere((k, _) => !beforeDraftKeys.contains(k));
+      _showNotice('恢复未发送内容失败，请检查本地存储后重试', isError: true);
+      _safeNotify();
+      return;
+    }
+    if (overflow.isEmpty) {
+      await _consumeRecoverableFromArchive();
+      if (_disposed || _authGen != myAuthGen) return;
+      _showNotice('已恢复未发送内容');
+    } else {
+      await _consumeRecoverableFromArchive(
+        keepOutboxIds: overflow.map((e) => e.cmdId).toSet(),
+      );
+      if (_disposed || _authGen != myAuthGen) return;
+      _recoverableDrafts = {};
+      _recoverableOutbox = overflow;
+      _showNotice(
+        '待发队列已达上限（${PaLocalStore.maxOutboxItems} 条），部分未发消息仍保留在待恢复列表',
+        isError: true,
+      );
+    }
     _safeNotify();
   }
 
@@ -790,7 +925,12 @@ class PaController extends ChangeNotifier {
       _safeNotify();
       return;
     }
-    final normalizedRelay = DefaultPaTransportClient.normalizeRelayBase(cleanRelay);
+    final normalizedRelay = PaLocalStore.normalizeRelayUrl(cleanRelay);
+    if (normalizedRelay.isEmpty) {
+      _authError = '请输入有效的 Relay 地址 (http/https)';
+      _safeNotify();
+      return;
+    }
     final isSwitch = normalizedRelay != _relayUrl || cleanToken != _token;
     if (isSwitch) {
       await _resetAccountState(
@@ -802,9 +942,21 @@ class PaController extends ChangeNotifier {
     _authError = '';
     _relayUrl = normalizedRelay;
     _token = cleanToken;
-    await store.saveRelayUrl(_relayUrl);
-    await store.saveToken(_token);
+    var savedCreds = false;
+    try {
+      final relayOk = await store.saveRelayUrl(_relayUrl);
+      final tokenOk = await store.saveToken(_token);
+      savedCreds = relayOk && tokenOk;
+    } catch (_) {
+      savedCreds = false;
+    }
     if (_disposed || _authGen != myAuthGen) return;
+    if (!savedCreds) {
+      _token = '';
+      _authError = '本地凭据保存失败，请检查存储空间或权限后重试';
+      _safeNotify();
+      return;
+    }
     await _restoreSameTokenArchive();
     if (_disposed || _authGen != myAuthGen) return;
     await connect();
@@ -891,9 +1043,21 @@ class PaController extends ChangeNotifier {
           _relayUrl = targetRelay;
           _token = st.deviceToken!;
           _authError = '';
-          await store.saveRelayUrl(_relayUrl);
-          await store.saveToken(_token);
+          var savedCreds = false;
+          try {
+            final relayOk = await store.saveRelayUrl(_relayUrl);
+            final tokenOk = await store.saveToken(_token);
+            savedCreds = relayOk && tokenOk;
+          } catch (_) {
+            savedCreds = false;
+          }
           if (_disposed || _authGen != myAuthGen) return;
+          if (!savedCreds) {
+            _token = '';
+            _authError = '本地凭据保存失败，请检查存储空间或权限后重试';
+            _safeNotify();
+            return;
+          }
           _showNotice('配对成功，正在连接舰队');
           await connect();
         } else if (st.status == 'rejected' || st.status == 'expired') {
@@ -1088,6 +1252,16 @@ class PaController extends ChangeNotifier {
     final myNavGen = _navGen;
     final originDraftKey = _draftContextKey();
     final submittedTrimmed = text;
+
+    if (_outbox.length >= PaLocalStore.maxOutboxItems) {
+      await _preserveDraftIfAbsent(originDraftKey, text, expectedAuthGen: myAuthGen);
+      _showNotice(
+        '待发队列已达上限（${PaLocalStore.maxOutboxItems} 条），已保留输入内容；请等待任务完成、或点击重试/删除待办后再发送',
+        isError: true,
+      );
+      return false;
+    }
+
     final nodeId = _activeNodeId;
     final cwd = currentCwd;
     final prevSid = activeSessionId;
@@ -1120,17 +1294,33 @@ class PaController extends ChangeNotifier {
     );
 
     _outbox.add(outboxItem);
-    final persisted = await store.saveOutbox(_outbox);
-    if (_disposed || _authGen != myAuthGen) return false;
+    var persisted = false;
+    var threw = false;
+    try {
+      persisted = await store.saveOutbox(_outbox);
+    } catch (_) {
+      persisted = false;
+      threw = true;
+    }
+    if (_disposed || _authGen != myAuthGen) {
+      _outbox.removeWhere((x) => x.cmdId == cmdId);
+      return false;
+    }
     if (!persisted) {
       _outbox.removeWhere((x) => x.cmdId == cmdId);
-      _showNotice('待发记录保存失败，已保留编辑框文字');
+      await _preserveDraftIfAbsent(originDraftKey, text, expectedAuthGen: myAuthGen);
+      _showNotice(
+        threw
+            ? '待发队列写入异常，已保留输入内容；请检查存储空间或清理待办后重试'
+            : '待发记录保存失败，已保留编辑框文字；请重试或清理待发队列',
+        isError: true,
+      );
       return false;
     }
 
     if (_drafts[originDraftKey]?.trim() == submittedTrimmed) {
       _drafts.remove(originDraftKey);
-      await store.saveDrafts(_drafts);
+      await _persistDrafts();
       if (_disposed || _authGen != myAuthGen) return false;
     }
 
@@ -1175,7 +1365,7 @@ class PaController extends ChangeNotifier {
     _manualStatusChecks.remove(cmdId);
     ob.stage = 'sending';
     ob.error = '';
-    unawaited(store.saveOutbox(_outbox));
+    unawaited(_persistOutbox());
 
     PaDraftTurn? matchedDraft;
     for (final dt in _draftTurns) {
@@ -1336,7 +1526,7 @@ class PaController extends ChangeNotifier {
         ob.stage = stage;
         ob.error = '';
       }
-      unawaited(store.saveOutbox(_outbox));
+      unawaited(_persistOutbox());
     }
 
     PaDraftTurn? dt;
@@ -1439,7 +1629,7 @@ class PaController extends ChangeNotifier {
       nodes: _fleet.nodes,
       offlineQueue: _fleet.offlineQueue.where((q) => q.id != id).toList(),
     );
-    unawaited(store.saveOutbox(_outbox));
+    unawaited(_persistOutbox());
     _safeNotify();
   }
 
@@ -1853,7 +2043,7 @@ class PaController extends ChangeNotifier {
     if (ob != null && _shouldAdvanceStage(ob.stage, stage)) {
       ob.stage = stage;
       ob.error = '';
-      unawaited(store.saveOutbox(_outbox));
+      unawaited(_persistOutbox());
     }
     for (final dt in _draftTurns) {
       if (dt.cmdId == cmdId && dt.stage != 'bound' && _shouldAdvanceStage(dt.stage, stage)) {
@@ -1895,7 +2085,7 @@ class PaController extends ChangeNotifier {
     if (ob != null) {
       ob.stage = 'failed';
       ob.error = error;
-      unawaited(store.saveOutbox(_outbox));
+      unawaited(_persistOutbox());
     }
     PaDraftTurn? draft;
     for (final dt in _draftTurns) {
@@ -1920,7 +2110,7 @@ class PaController extends ChangeNotifier {
         );
       }
     }
-    _showNotice('派单失败: $error');
+    _showNotice('派单失败: $error', isError: true);
     _safeNotify();
   }
 
@@ -2077,7 +2267,7 @@ class PaController extends ChangeNotifier {
           );
         } else {
           _outbox.removeWhere((x) => x.cmdId == checkId);
-          unawaited(store.saveOutbox(_outbox));
+          unawaited(_persistOutbox());
           _draftTurns.removeWhere((t) => t.cmdId == checkId);
         }
         if (isManual) {
@@ -2130,7 +2320,7 @@ class PaController extends ChangeNotifier {
           if (ob != null) {
             ob.stage = st;
             ob.error = '';
-            unawaited(store.saveOutbox(_outbox));
+            unawaited(_persistOutbox());
           }
           for (final dt in _draftTurns) {
             if (dt.cmdId == checkId && dt.stage != 'bound') {
@@ -2153,7 +2343,7 @@ class PaController extends ChangeNotifier {
           if (ob != null) {
             ob.stage = 'queued';
             ob.error = '';
-            unawaited(store.saveOutbox(_outbox));
+            unawaited(_persistOutbox());
           }
           for (final dt in _draftTurns) {
             if (dt.cmdId == checkId) {
@@ -2169,7 +2359,7 @@ class PaController extends ChangeNotifier {
           if (ob != null) {
             ob.stage = 'unknown';
             ob.error = '对端未找到该任务记录';
-            unawaited(store.saveOutbox(_outbox));
+            unawaited(_persistOutbox());
           }
           PaDraftTurn? draft;
           for (final dt in _draftTurns) {
@@ -2253,7 +2443,7 @@ class PaController extends ChangeNotifier {
         final ob = findOutbox(cmdId);
         if (ob != null) {
           ob.stage = 'queued';
-          unawaited(store.saveOutbox(_outbox));
+          unawaited(_persistOutbox());
         }
         for (final dt in _draftTurns) {
           if (dt.cmdId == cmdId) dt.stage = 'queued';
@@ -2269,7 +2459,7 @@ class PaController extends ChangeNotifier {
         _manualStatusChecks.remove(cmdId);
         _draftTurns.removeWhere((t) => t.cmdId == cmdId);
         _outbox.removeWhere((x) => x.cmdId == cmdId);
-        unawaited(store.saveOutbox(_outbox));
+        unawaited(_persistOutbox());
 
         final th = _ensureThread(nodeId, sid);
         final sf = data['sessionFile']?.toString() ?? '';
@@ -2521,7 +2711,7 @@ class PaController extends ChangeNotifier {
             }
             _outbox.removeWhere((x) => doneIds.contains(x.cmdId));
             _draftTurns.removeWhere((t) => doneIds.contains(t.cmdId));
-            unawaited(store.saveOutbox(_outbox));
+            unawaited(_persistOutbox());
           }
         }
         _persistTailCache();
@@ -2574,11 +2764,13 @@ class PaController extends ChangeNotifier {
     unawaited(store.saveTailCache(cache));
   }
 
-  void _showNotice(String text) {
+  void _showNotice(String text, {bool isError = false}) {
     _noticeText = text;
+    _noticeIsError = isError;
     _noticeTimer?.cancel();
     _noticeTimer = Timer(const Duration(seconds: 3), () {
       _noticeText = '';
+      _noticeIsError = false;
       _safeNotify();
     });
     _safeNotify();
