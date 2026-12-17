@@ -219,6 +219,20 @@ class PaRtcChannel extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 登出、吊销或身份切换时彻底重置通道代际、游标与当前目标节点
+  void reset() {
+    _timeoutTimer?.cancel();
+    _timeoutTimer = null;
+    _genSeq += 1;
+    _activeConnGen = '';
+    _activeNodeId = '';
+    _targetDeviceId = '';
+    _seqCursor.clear();
+    _state = PaRtcState.idle;
+    unawaited(_adapter.close());
+    notifyListeners();
+  }
+
   @override
   void dispose() {
     _timeoutTimer?.cancel();

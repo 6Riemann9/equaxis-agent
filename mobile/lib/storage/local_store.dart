@@ -58,6 +58,7 @@ class PaLocalStore {
   static const _kOutbox = 'eq.pa.outbox';
   static const _kTailCache = 'eq.pa.tailCache';
   static const _kRtcEnabled = 'eq.pa.rtc';
+  static const _kUnsentArchive = 'eq.pa.unsentArchive';
 
   final PaKvBackend _kv;
 
@@ -176,5 +177,125 @@ class PaLocalStore {
       trimmed[k] = slice.map((m) => m.toJson()).toList();
     }
     return _kv.setString(_kTailCache, jsonEncode(trimmed));
+  }
+
+  /// 清空当前登录账号的运行时持久化键值（保留主题、RTC 开关、设备 ID 与隔离的未发内容归档）
+  Future<void> clearAccountData() async {
+    await Future.wait([
+      _kv.remove(_kToken),
+      _kv.remove(_kNode),
+      _kv.remove(_kProjByNode),
+      _kv.remove(_kSessionByNode),
+      _kv.remove(_kDrafts),
+      _kv.remove(_kOutbox),
+      _kv.remove(_kTailCache),
+    ]);
+  }
+
+  List<PaUnsentArchiveEntry> loadUnsentArchive() {
+    final raw = _kv.getString(_kUnsentArchive);
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        final cutoff = DateTime.now().millisecondsSinceEpoch - 24 * 3600 * 1000;
+        return decoded
+            .whereType<Map>()
+            .map((e) => PaUnsentArchiveEntry.fromJson(e.map((k, v) => MapEntry(k.toString(), v))))
+            .where(
+              (entry) =>
+                  entry.relayUrl.isNotEmpty &&
+                  entry.savedAt >= cutoff &&
+                  (entry.drafts.isNotEmpty || entry.outbox.isNotEmpty),
+            )
+            .toList();
+      }
+    } catch (_) {
+      // 损坏的归档 JSON 回退空列表
+    }
+    return [];
+  }
+
+  Future<bool> saveUnsentArchive(List<PaUnsentArchiveEntry> entries) {
+    final valid = entries
+        .where((e) => e.relayUrl.isNotEmpty && (e.drafts.isNotEmpty || e.outbox.isNotEmpty))
+        .toList();
+    if (valid.isEmpty) {
+      return _kv.remove(_kUnsentArchive);
+    }
+    final capped = valid.length > 5 ? valid.sublist(valid.length - 5) : valid;
+    return _kv.setString(_kUnsentArchive, jsonEncode(capped.map((e) => e.toJson()).toList()));
+  }
+}
+
+/// 生成不含明文凭据的 16 位十六进制指纹（双 32-bit FNV-1a）
+String tokenFingerprint(String token) {
+  final clean = token.trim();
+  if (clean.isEmpty) return '';
+  var h1 = 0x811c9dc5;
+  var h2 = 0x9e3779b9;
+  for (final unit in clean.codeUnits) {
+    h1 = ((h1 ^ unit) * 0x01000193) & 0xffffffff;
+    h2 = ((h2 ^ (unit + 17)) * 0x01000193) & 0xffffffff;
+  }
+  return '${h1.toRadixString(16).padLeft(8, '0')}${h2.toRadixString(16).padLeft(8, '0')}';
+}
+
+class PaUnsentArchiveEntry {
+  const PaUnsentArchiveEntry({
+    required this.relayUrl,
+    required this.tokenFingerprint,
+    required this.nodeIds,
+    required this.drafts,
+    required this.outbox,
+    required this.savedAt,
+  });
+
+  final String relayUrl;
+  final String tokenFingerprint;
+  final List<String> nodeIds;
+  final Map<String, String> drafts;
+  final List<PaOutboxItem> outbox;
+  final int savedAt;
+
+  Map<String, dynamic> toJson() => {
+        'relayUrl': relayUrl,
+        'tokenFingerprint': tokenFingerprint,
+        'nodeIds': nodeIds,
+        'drafts': drafts,
+        'outbox': outbox.map((e) => e.toJson()).toList(),
+        'savedAt': savedAt,
+      };
+
+  factory PaUnsentArchiveEntry.fromJson(Map<String, dynamic> json) {
+    final draftsRaw = json['drafts'];
+    final drafts = <String, String>{};
+    if (draftsRaw is Map) {
+      draftsRaw.forEach((k, v) {
+        if (k != null && v != null && v.toString().isNotEmpty) {
+          drafts[k.toString()] = v.toString();
+        }
+      });
+    }
+    final outboxRaw = json['outbox'];
+    final outbox = outboxRaw is List
+        ? outboxRaw
+            .whereType<Map>()
+            .map((e) => PaOutboxItem.fromJson(e.map((k, v) => MapEntry(k.toString(), v))))
+            .where((item) => item.cmdId.isNotEmpty)
+            .toList()
+        : <PaOutboxItem>[];
+    final nodesRaw = json['nodeIds'];
+    final nodeIds = nodesRaw is List
+        ? nodesRaw.map((e) => e?.toString() ?? '').where((s) => s.isNotEmpty).toList()
+        : <String>[];
+    return PaUnsentArchiveEntry(
+      relayUrl: json['relayUrl']?.toString() ?? '',
+      tokenFingerprint: json['tokenFingerprint']?.toString() ?? '',
+      nodeIds: nodeIds,
+      drafts: drafts,
+      outbox: outbox,
+      savedAt: int.tryParse(json['savedAt']?.toString() ?? '0') ?? 0,
+    );
   }
 }

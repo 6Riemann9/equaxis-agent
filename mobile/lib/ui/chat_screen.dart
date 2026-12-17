@@ -24,11 +24,14 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Timer? _draftDebounce;
   bool _followBottom = true;
+  bool _sending = false;
   int _lastMsgCount = 0;
+  String _lastDraftKey = '';
 
   @override
   void initState() {
     super.initState();
+    _lastDraftKey = widget.controller.currentDraftContextKey;
     _promptCtrl.text = widget.controller.currentDraftText;
     _scrollCtrl.addListener(_handleScroll);
     widget.controller.addListener(_onControllerUpdated);
@@ -58,6 +61,11 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _onControllerUpdated() {
+    final nextDraftKey = widget.controller.currentDraftContextKey;
+    if (nextDraftKey != _lastDraftKey) {
+      _lastDraftKey = nextDraftKey;
+      _syncDraftBoxFromController();
+    }
     final msgs = widget.controller.visibleMessages;
     if (msgs.length != _lastMsgCount) {
       _lastMsgCount = msgs.length;
@@ -80,16 +88,24 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _sendPrompt() async {
+    if (_sending) return;
     final text = _promptCtrl.text.trim();
     if (text.isEmpty) return;
+    final originKey = widget.controller.currentDraftContextKey;
     _draftDebounce?.cancel();
-    final accepted = await widget.controller.dispatchPrompt(text);
-    if (accepted) {
-      _promptCtrl.clear();
-      if (mounted) {
+    _sending = true;
+    try {
+      final accepted = await widget.controller.dispatchPrompt(text);
+      if (!mounted) return;
+      if (accepted &&
+          widget.controller.currentDraftContextKey == originKey &&
+          _promptCtrl.text.trim() == text) {
+        _promptCtrl.clear();
         setState(() => _followBottom = true);
+        WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
       }
-      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToBottom());
+    } finally {
+      _sending = false;
     }
   }
 
@@ -162,8 +178,11 @@ class _ChatScreenState extends State<ChatScreen> {
                 tooltip: '新对话',
                 icon: const Icon(Icons.add, size: 22),
                 onPressed: () async {
+                  _draftDebounce?.cancel();
                   await c.saveCurrentDraft(_promptCtrl.text);
                   c.startNewSession();
+                  if (!mounted) return;
+                  _lastDraftKey = c.currentDraftContextKey;
                   _syncDraftBoxFromController();
                 },
               ),
@@ -182,6 +201,33 @@ class _ChatScreenState extends State<ChatScreen> {
                     child: Text(
                       c.noticeText,
                       style: TextStyle(fontSize: 12, color: p.textStrong),
+                    ),
+                  ),
+                if (c.hasRecoverableUnsent)
+                  Container(
+                    key: const Key('recoverable_unsent_banner'),
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    color: p.warn.withValues(alpha: 0.14),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '发现当前设备之前有 ${c.recoverableUnsentCount} 条未发草稿/待发消息',
+                            style: TextStyle(fontSize: 12, color: p.textStrong),
+                          ),
+                        ),
+                        TextButton(
+                          key: const Key('recover_unsent_btn'),
+                          onPressed: () => unawaited(c.restoreRecoverableUnsent()),
+                          child: const Text('恢复'),
+                        ),
+                        TextButton(
+                          key: const Key('discard_unsent_btn'),
+                          onPressed: () => unawaited(c.discardRecoverableUnsent()),
+                          child: const Text('忽略'),
+                        ),
+                      ],
                     ),
                   ),
                 if (approvals.isNotEmpty)
@@ -338,19 +384,19 @@ class _ChatScreenState extends State<ChatScreen> {
                         stageDisplayLabel(ob.stage),
                         style: TextStyle(
                           fontSize: 11,
-                          color: ob.stage == 'failed' ? p.danger : p.textMuted,
+                          color: ob.stage == 'failed'
+                              ? p.danger
+                              : (ob.stage == 'unknown' ? p.warn : p.textMuted),
                         ),
                       ),
-                      if (ob.stage == 'sending' || ob.stage == 'failed') ...[
-                        const SizedBox(width: 6),
-                        GestureDetector(
-                          onTap: () => c.checkDispatchStatus(ob.cmdId),
-                          child: Text(
-                            '核对',
-                            style: TextStyle(fontSize: 11, color: p.accent, fontWeight: FontWeight.w600),
-                          ),
+                      const SizedBox(width: 6),
+                      GestureDetector(
+                        onTap: () => c.checkDispatchStatus(ob.cmdId),
+                        child: Text(
+                          '核对',
+                          style: TextStyle(fontSize: 11, color: p.accent, fontWeight: FontWeight.w600),
                         ),
-                      ],
+                      ),
                     ],
                   ),
                 ),
@@ -521,7 +567,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Widget _buildApprovalCard(PaController c, PaApprovalItem a, EquaxisPalette p) {
     final busy = c.isApprovalBusy(a.id);
-    final nodeId = c.currentNode?.nodeId ?? c.activeNodeId;
+    final nodeId = a.nodeId.isNotEmpty ? a.nodeId : (c.currentNode?.nodeId ?? c.activeNodeId);
     if (a.isAskUser) {
       final askCtrl = _askInputs.putIfAbsent(a.id, () => TextEditingController());
       return Container(
@@ -681,8 +727,10 @@ class _ChatScreenState extends State<ChatScreen> {
                   maxLines: 5,
                   onChanged: (v) {
                     _draftDebounce?.cancel();
+                    final key = c.currentDraftContextKey;
+                    final ag = c.authGen;
                     _draftDebounce = Timer(const Duration(milliseconds: 220), () {
-                      c.saveCurrentDraft(v);
+                      unawaited(c.saveDraftForKey(key, v, expectedAuthGen: ag));
                     });
                   },
                   decoration: InputDecoration(
@@ -836,8 +884,11 @@ class _ChatScreenState extends State<ChatScreen> {
                   style: const TextStyle(fontSize: 11),
                 ),
                 onTap: () async {
+                  _draftDebounce?.cancel();
                   await c.saveCurrentDraft(_promptCtrl.text);
                   await c.selectNode(n.nodeId);
+                  if (!mounted) return;
+                  _lastDraftKey = c.currentDraftContextKey;
                   _syncDraftBoxFromController();
                   if (context.mounted) Navigator.pop(context);
                 },
@@ -853,7 +904,11 @@ class _ChatScreenState extends State<ChatScreen> {
                     .toList(),
                 onChanged: (val) async {
                   if (val != null) {
+                    _draftDebounce?.cancel();
+                    await c.saveCurrentDraft(_promptCtrl.text);
                     await c.selectProject(val);
+                    if (!mounted) return;
+                    _lastDraftKey = c.currentDraftContextKey;
                     _syncDraftBoxFromController();
                   }
                 },
@@ -873,8 +928,11 @@ class _ChatScreenState extends State<ChatScreen> {
                 title: Text(s.title, maxLines: 1, overflow: TextOverflow.ellipsis),
                 subtitle: Text('${_basename(s.cwd)} · ${s.status}', maxLines: 1),
                 onTap: () async {
+                  _draftDebounce?.cancel();
                   await c.saveCurrentDraft(_promptCtrl.text);
                   await c.selectSession(s);
+                  if (!mounted) return;
+                  _lastDraftKey = c.currentDraftContextKey;
                   _syncDraftBoxFromController();
                   if (context.mounted) Navigator.pop(context);
                 },

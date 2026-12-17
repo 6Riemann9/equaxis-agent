@@ -103,6 +103,7 @@ class PaApprovalItem {
     required this.toolName,
     required this.risk,
     required this.summary,
+    this.nodeId = '',
     this.reason = '',
     this.interactionKind = '',
     this.options = const [],
@@ -115,6 +116,7 @@ class PaApprovalItem {
   final String toolName;
   final String risk;
   final String summary;
+  final String nodeId;
   final String reason;
   final String interactionKind;
   final List<String> options;
@@ -123,12 +125,17 @@ class PaApprovalItem {
 
   bool get isAskUser => interactionKind == 'ask_user' || toolName == 'ask_user';
 
-  factory PaApprovalItem.fromJson(Map<String, dynamic> json) => PaApprovalItem(
+  factory PaApprovalItem.fromJson(
+    Map<String, dynamic> json, {
+    String fallbackNodeId = '',
+  }) =>
+      PaApprovalItem(
         id: _str(json['id']),
         sessionId: _str(json['sessionId']),
         toolName: _str(json['toolName'], 'tool'),
         risk: _str(json['risk'], 'medium'),
         summary: _str(json['summary']),
+        nodeId: _str(json['nodeId'], fallbackNodeId),
         reason: _str(json['reason']),
         interactionKind: _str(json['interactionKind']),
         options: _list(json['options']).map((e) => _str(e)).toList(),
@@ -168,17 +175,19 @@ class PaNodeInfo {
 
   factory PaNodeInfo.fromJson(Map<String, dynamic> json) {
     final wpRaw = _map(json['warmPool']);
+    final nodeId = _str(json['nodeId']);
     return PaNodeInfo(
-      nodeId: _str(json['nodeId']),
-      name: _str(json['name'], _str(json['nodeId'])),
+      nodeId: nodeId,
+      name: _str(json['name'], nodeId),
       platform: _str(json['platform']),
       online: _bool(json['online']),
       runningCount: _int(json['runningCount']),
       pendingApprovalCount: _int(json['pendingApprovalCount']),
       projects: _list(json['projects']).map((e) => PaNodeProject.fromJson(_map(e))).toList(),
       sessions: _list(json['sessions']).map((e) => PaNodeSessionSnapshot.fromJson(_map(e))).toList(),
-      pendingApprovals:
-          _list(json['pendingApprovals']).map((e) => PaApprovalItem.fromJson(_map(e))).toList(),
+      pendingApprovals: _list(json['pendingApprovals'])
+          .map((e) => PaApprovalItem.fromJson(_map(e), fallbackNodeId: nodeId))
+          .toList(),
       warmPool: PaWarmPoolStatus.fromJson(wpRaw),
       capabilities: _list(json['capabilities']).map((e) => _str(e)).toList(),
     );
