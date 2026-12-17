@@ -593,10 +593,16 @@ test("陪伴 · mascot settings, persistence and session reactions", async ({}, 
     await expectSize(208);
     await preview.click();
     await expect(bubble).toBeVisible();
+    await expect.poll(async () => Math.abs((await bounds())!.height - withTalk.height)).toBeLessThanOrEqual(1);
     const { x, y, width, height } = (await sprite.boundingBox())!;
-    await pet.mouse.move(x + width / 2, y + height * 0.45);
+    const startX = Math.round(x + width / 2);
+    const startY = Math.round(y + height * 0.45);
+    await pet.mouse.move(startX, startY);
+    await expect(pet.locator("body")).toHaveClass(/hovering/);
+    // Flush one main-process roundtrip so setIgnoreMouseEvents(false) lands before pointerdown on Windows.
+    await bounds();
     await pet.mouse.down();
-    await pet.mouse.move(x + width / 2 - 24, y + height * 0.45, { steps: 8 });
+    await pet.mouse.move(startX - 24, startY, { steps: 16 });
     await pet.mouse.up();
     await expect(bubble).toBeVisible();
     await expect.poll(async () => (await bounds())!.x).toBeLessThan(beforeTalk.x - 10);

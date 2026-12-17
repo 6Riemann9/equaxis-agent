@@ -133,6 +133,7 @@ window.addEventListener("DOMContentLoaded", () => {
   });
   window.addEventListener("pointermove", (event) => {
     if (!press || press.id !== event.pointerId) return;
+    if (press.dragging && (event.buttons & 1) === 0) return;
     if (!press.dragging) {
       if (Math.hypot(event.screenX - press.x, event.screenY - press.y) < 4) return;
       press.dragging = true;
@@ -150,7 +151,20 @@ window.addEventListener("DOMContentLoaded", () => {
   }
   window.addEventListener("pointerup", release);
   window.addEventListener("pointercancel", release);
-  window.addEventListener("lostpointercapture", release);
+  window.addEventListener("lostpointercapture", (event) => {
+    if (!press || event.pointerId !== press.id) return;
+    // Collapsing the speech bubble on "start" calls win.setBounds, which can make
+    // Windows/Chromium drop pointer capture mid-drag even while the button stays held.
+    if (press.dragging) {
+      try {
+        document.body.setPointerCapture(event.pointerId);
+        return;
+      } catch {
+        // catch-ok: fall back to releasing drag if the pointer is no longer active
+      }
+    }
+    release(event);
+  });
   window.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     if (!press && hit(event)) send("settings");
