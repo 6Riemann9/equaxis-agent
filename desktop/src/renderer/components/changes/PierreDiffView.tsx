@@ -1,13 +1,20 @@
 /**
- * 基于 `@pierre/diffs` 的变更 Hunk 渲染组件与有界 Web Worker 池提供者。
- * - 客户端使用 `@pierre/diffs` 原生 Shadow DOM 渲染 + 词级差异高亮 + 纯 JS 正则 Shiki + 有界 1–2 Web Worker 池；
- * - 完整承接行号槽 `+` 新建批注、行内评论渲染、Unified/Split 与折行切换、三套品牌主题对齐；
- * - SSR 阶段安全渲染轻量静态视图，无 Worker / DOM 依赖且保持全部测试契约。
+ * 基于 `@pierre/diffs` 的高性能变更 Hunk 渲染组件与有界 Web Worker 池提供者。
+ *
+ * 性能优化设计：
+ * 1. 模块级稳定 Worker 池配置 + `React.memo`，防止父组件重渲染导致 Worker 池抖动；
+ * 2. 视口懒挂载（`IntersectionObserver`, 320px 预加载缓冲带）：打开多文件大 Diff 时首帧仅挂载屏幕内 Hunk，
+ *    视口外仅占预估高度，消除一次性创建数十个 Shadow DOM 引发的掉帧；
+ * 3. `FileDiffMetadata` 内容签名有界 LRU 缓存 + `diffOptions` / `EMPTY_ANNOTATIONS` 引用稳定化 + `React.memo`，
+ *    彻底杜绝无关交互触发全量 Shadow DOM 重建与 Worker 重复分词；
+ * 4. 长行分词与词级 diff 上限保护（`tokenizeMaxLineLength: 300`, `maxLineDiffLength: 300`），防止 lockfile/压缩行卡顿；
+ * 5. SSR 阶段安全渲染轻量静态视图，无 Worker / DOM 依赖。
  */
 
-import React, { useCallback, useMemo } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Plus } from "lucide-react";
 import { FileDiff, WorkerPoolContextProvider } from "@pierre/diffs/react";
+import type { DiffLineAnnotation, FileDiffMetadata } from "@pierre/diffs";
 import type { BrandThemeId, GitDiffFile, InlineReviewComment } from "@shared/protocol";
 import {
   buildSplitRows,
@@ -26,57 +33,105 @@ import { ensureEquaxisPierreThemesRegistered, resolveEquaxisPierreTheme } from "
 
 const IS_BROWSER = typeof window !== "undefined";
 const CAN_USE_WORKER = IS_BROWSER && typeof Worker !== "undefined";
+const MAX_LINE_HIGHLIGHT_LEN = 300;
+const EMPTY_ANNOTATIONS: DiffLineAnnotation<PierreCommentAnnotationMeta>[] = [];
 
-const PierreDiffWorkerPoolInner: React.FC<{
-  brandTheme: BrandThemeId;
-  children: React.ReactNode;
-}> = ({ brandTheme, children }) => {
-  ensureEquaxisPierreThemesRegistered();
-  const themeInfo = resolveEquaxisPierreTheme(brandTheme);
-  const poolSize = resolvePierreWorkerPoolSize(
-    typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 2
-  );
+// 有界 LRU 缓存 FileDiffMetadata，避免每次父组件重渲染重复 parsePatchFiles
+const MAX_META_CACHE = 256;
+const metadataCache = new Map<string, FileDiffMetadata | null>();
 
-  const poolOptions = useMemo(
-    () => ({
+function computeHunkContentSignature(
+  filePath: string,
+  fileStatus: GitDiffFile["status"],
+  hunk: ProcessedDiffHunk
+): string {
+  const len = hunk.lines.length;
+  const first = len > 0 ? hunk.lines[0].content.slice(0, 48) : "";
+  const last = len > 1 ? hunk.lines[len - 1].content.slice(0, 48) : "";
+  const mid = len > 2 ? hunk.lines[len >> 1].content.slice(0, 48) : "";
+  return `${filePath}|${fileStatus}|${hunk.rawHunkIndex}|${hunk.oldStart}:${hunk.newStart}|${len}|${first}|${mid}|${last}`;
+}
+
+function getCachedPierreMetadata(
+  filePath: string,
+  fileStatus: GitDiffFile["status"],
+  hunk: ProcessedDiffHunk
+): FileDiffMetadata | null {
+  const key = computeHunkContentSignature(filePath, fileStatus, hunk);
+  if (metadataCache.has(key)) {
+    return metadataCache.get(key) ?? null;
+  }
+  const meta = buildPierreHunkMetadata(filePath, hunk, fileStatus);
+  if (metadataCache.size >= MAX_META_CACHE) {
+    const oldestKey = metadataCache.keys().next().value;
+    if (oldestKey !== undefined) metadataCache.delete(oldestKey);
+  }
+  metadataCache.set(key, meta);
+  return meta;
+}
+
+let workerErrorLogged = false;
+const SHARED_WORKER_POOL_OPTIONS = CAN_USE_WORKER
+  ? {
       workerFactory: () =>
         new Worker(new URL("./pierre-diff.worker.ts", import.meta.url), {
           type: "module"
         }),
-      poolSize,
+      poolSize: resolvePierreWorkerPoolSize(
+        typeof navigator !== "undefined" ? navigator.hardwareConcurrency : 2
+      ),
       onWorkerError: (event: ErrorEvent | Event) => {
         event.preventDefault?.();
+        if (!workerErrorLogged) {
+          workerErrorLogged = true;
+          console.warn("[PierreDiff] Worker failed to start; falling back to main thread", event);
+        }
       }
-    }),
-    [poolSize]
-  );
+    }
+  : null;
+
+const PierreDiffWorkerPoolInner: React.FC<{
+  brandTheme: BrandThemeId;
+  children: React.ReactNode;
+}> = React.memo(({ brandTheme, children }) => {
+  ensureEquaxisPierreThemesRegistered();
+  const themeInfo = useMemo(() => resolveEquaxisPierreTheme(brandTheme), [brandTheme]);
 
   const highlighterOptions = useMemo(
     () => ({
       theme: themeInfo.themeName,
       preferredHighlighter: "shiki-js" as const,
-      lineDiffType: "word-alt" as const
+      lineDiffType: "word-alt" as const,
+      tokenizeMaxLineLength: MAX_LINE_HIGHLIGHT_LEN,
+      maxLineDiffLength: MAX_LINE_HIGHLIGHT_LEN
     }),
     [themeInfo.themeName]
   );
 
+  if (!SHARED_WORKER_POOL_OPTIONS) {
+    return <>{children}</>;
+  }
+
   return (
-    <WorkerPoolContextProvider poolOptions={poolOptions} highlighterOptions={highlighterOptions}>
+    <WorkerPoolContextProvider
+      poolOptions={SHARED_WORKER_POOL_OPTIONS}
+      highlighterOptions={highlighterOptions}
+    >
       {children}
     </WorkerPoolContextProvider>
   );
-};
+});
 
 /** 为 ChangesPane 提供有界 1–2 线程的 @pierre/diffs 高亮 Worker 池（纯 JS 正则引擎，零 WASM）。 */
 export const PierreDiffPoolProvider: React.FC<{
   brandTheme: BrandThemeId;
   children: React.ReactNode;
-}> = ({ brandTheme, children }) => {
+}> = React.memo(({ brandTheme, children }) => {
   if (!CAN_USE_WORKER) {
     return <>{children}</>;
   }
   return <PierreDiffWorkerPoolInner brandTheme={brandTheme}>{children}</PierreDiffWorkerPoolInner>;
-};
+});
 
 export interface PierreHunkDiffViewProps {
   filePath: string;
@@ -97,8 +152,7 @@ export interface PierreHunkDiffViewProps {
   renderCommentBoxes: (filePath: string, side: "old" | "new", line: number | null) => React.ReactNode;
 }
 
-/** 渲染单个 Diff Hunk：客户端使用 `@pierre/diffs` `<FileDiff>`，SSR 阶段使用语义静态回退。 */
-export const PierreHunkDiffView: React.FC<PierreHunkDiffViewProps> = ({
+const PierreHunkDiffViewImpl: React.FC<PierreHunkDiffViewProps> = ({
   filePath,
   fileStatus,
   hunk,
@@ -111,27 +165,53 @@ export const PierreHunkDiffView: React.FC<PierreHunkDiffViewProps> = ({
   onOpenDraftForLine,
   renderCommentBoxes
 }) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [enteredViewport, setEnteredViewport] = useState(!IS_BROWSER);
+
+  // 视口懒挂载：仅当 Hunk 进入可视区域上下 320px 缓冲带时才创建 Shadow DOM 与提交高亮任务
+  useEffect(() => {
+    if (!IS_BROWSER || enteredViewport) return;
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setEnteredViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            setEnteredViewport(true);
+            observer.disconnect();
+            break;
+          }
+        }
+      },
+      { rootMargin: "320px 0px" }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [enteredViewport]);
+
+  const latestRef = useRef({ filePath, hunk, onOpenDraftForLine, renderCommentBoxes });
+  latestRef.current = { filePath, hunk, onOpenDraftForLine, renderCommentBoxes };
+
+  const hunkSig = computeHunkContentSignature(filePath, fileStatus, hunk);
   const fileDiff = useMemo(
-    () => buildPierreHunkMetadata(filePath, hunk, fileStatus),
-    [filePath, hunk, fileStatus]
+    () => (enteredViewport ? getCachedPierreMetadata(filePath, fileStatus, hunk) : null),
+    // hunkSig 精确代表内容，避免父组件重建 hunk 对象导致重复 parsePatchFiles
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [enteredViewport, hunkSig]
   );
 
-  const annotations = useMemo(
-    () => collectHunkAnnotations(filePath, hunk, reviewComments, draft),
-    [filePath, hunk, reviewComments, draft]
-  );
-
-  const handleOpenBySideAndLine = useCallback(
-    (annotationSide: "deletions" | "additions", lineNumber: number) => {
-      const side: "old" | "new" = annotationSide === "deletions" ? "old" : "new";
-      const snippet = findHunkLineContent(hunk, side, lineNumber);
-      onOpenDraftForLine(filePath, side, lineNumber, snippet);
-    },
-    [filePath, hunk, onOpenDraftForLine]
-  );
+  const annotations = useMemo(() => {
+    const collected = collectHunkAnnotations(filePath, hunk, reviewComments, draft);
+    return collected.length === 0 ? EMPTY_ANNOTATIONS : collected;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hunkSig, reviewComments, draft]);
 
   const themeInfo = useMemo(() => resolveEquaxisPierreTheme(brandTheme), [brandTheme]);
 
+  // diffOptions 引用严格稳定：仅在布局模式、折行或品牌主题切换时变更
   const diffOptions = useMemo(
     () => ({
       diffStyle: layoutMode,
@@ -143,18 +223,26 @@ export const PierreHunkDiffView: React.FC<PierreHunkDiffViewProps> = ({
       hunkSeparators: "simple" as const,
       lineDiffType: "word-alt" as const,
       preferredHighlighter: "shiki-js" as const,
+      tokenizeMaxLineLength: MAX_LINE_HIGHLIGHT_LEN,
+      maxLineDiffLength: MAX_LINE_HIGHLIGHT_LEN,
       enableGutterUtility: true,
       onGutterUtilityClick: (range: { start: number; side?: "deletions" | "additions" }) => {
-        handleOpenBySideAndLine(range.side ?? "additions", range.start);
+        const cur = latestRef.current;
+        const side: "old" | "new" = range.side === "deletions" ? "old" : "new";
+        const snippet = findHunkLineContent(cur.hunk, side, range.start);
+        cur.onOpenDraftForLine(cur.filePath, side, range.start, snippet);
       },
       onLineNumberClick: (props: { lineNumber: number; annotationSide: "deletions" | "additions" }) => {
-        handleOpenBySideAndLine(props.annotationSide, props.lineNumber);
+        const cur = latestRef.current;
+        const side: "old" | "new" = props.annotationSide === "deletions" ? "old" : "new";
+        const snippet = findHunkLineContent(cur.hunk, side, props.lineNumber);
+        cur.onOpenDraftForLine(cur.filePath, side, props.lineNumber, snippet);
       }
     }),
-    [layoutMode, wordWrap, themeInfo, handleOpenBySideAndLine]
+    [layoutMode, wordWrap, themeInfo]
   );
 
-  if (!IS_BROWSER || !fileDiff) {
+  if (!IS_BROWSER) {
     // SSR / 无 DOM 环境下安全渲染轻量静态 Diff 与内联批注，保持与客户端一致的测试契约
     if (layoutMode === "unified") {
       return (
@@ -239,10 +327,27 @@ export const PierreHunkDiffView: React.FC<PierreHunkDiffViewProps> = ({
     );
   }
 
+  if (!enteredViewport || !fileDiff) {
+    const estHeightPx = Math.max(24, hunk.lines.length * 20);
+    return (
+      <div
+        ref={containerRef}
+        data-testid="pierre-diff-placeholder"
+        style={{ minHeight: `${estHeightPx}px`, contain: "layout style" }}
+        className="w-full bg-[var(--bg-canvas)]"
+      />
+    );
+  }
+
   ensureEquaxisPierreThemesRegistered();
 
   return (
-    <div data-testid="pierre-diff-hunk" className="w-full overflow-hidden">
+    <div
+      ref={containerRef}
+      data-testid="pierre-diff-hunk"
+      style={{ contain: "layout style" }}
+      className="w-full overflow-hidden"
+    >
       <FileDiff<PierreCommentAnnotationMeta>
         fileDiff={fileDiff}
         options={diffOptions}
@@ -252,7 +357,7 @@ export const PierreHunkDiffView: React.FC<PierreHunkDiffViewProps> = ({
           if (!meta) return null;
           return (
             <div className="font-sans">
-              {renderCommentBoxes(filePath, meta.side, meta.line)}
+              {latestRef.current.renderCommentBoxes(latestRef.current.filePath, meta.side, meta.line)}
             </div>
           );
         }}
@@ -260,3 +365,46 @@ export const PierreHunkDiffView: React.FC<PierreHunkDiffViewProps> = ({
     </div>
   );
 };
+
+function hasMatchingFileComment(
+  comments: readonly InlineReviewComment[],
+  filePath: string
+): boolean {
+  for (const c of comments) {
+    if (c.filePath === filePath) return true;
+  }
+  return false;
+}
+
+/** 渲染单个 Diff Hunk：通过精确 memo 比较隔离无关状态重渲染，保证大 Diff 滚动不掉帧。 */
+export const PierreHunkDiffView = React.memo(PierreHunkDiffViewImpl, (prev, next) => {
+  if (
+    prev.filePath !== next.filePath ||
+    prev.fileStatus !== next.fileStatus ||
+    prev.layoutMode !== next.layoutMode ||
+    prev.wordWrap !== next.wordWrap ||
+    prev.brandTheme !== next.brandTheme
+  ) {
+    return false;
+  }
+  if (
+    computeHunkContentSignature(prev.filePath, prev.fileStatus, prev.hunk) !==
+    computeHunkContentSignature(next.filePath, next.fileStatus, next.hunk)
+  ) {
+    return false;
+  }
+  const prevDraftHits = prev.draft?.filePath === prev.filePath;
+  const nextDraftHits = next.draft?.filePath === next.filePath;
+  if (prevDraftHits || nextDraftHits) {
+    return false;
+  }
+  if (prev.reviewComments !== next.reviewComments) {
+    if (
+      hasMatchingFileComment(prev.reviewComments, prev.filePath) ||
+      hasMatchingFileComment(next.reviewComments, next.filePath)
+    ) {
+      return false;
+    }
+  }
+  return true;
+});

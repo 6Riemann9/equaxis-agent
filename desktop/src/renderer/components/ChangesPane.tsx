@@ -845,6 +845,11 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
                   ref={(el) => {
                     fileSectionRefs.current[file.path] = el;
                   }}
+                  style={
+                    isCollapsed
+                      ? undefined
+                      : { contentVisibility: "auto", containIntrinsicSize: "auto 200px" }
+                  }
                   className="border-b border-[var(--border-subtle)]"
                 >
                   {/* Per-file Collapsible Header */}
