@@ -1,6 +1,7 @@
 import { estimatedCost } from "../../lib/usage-format";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, GitFork, Info, Pencil, Pin, RotateCcw, Send, Square, Volume2, X } from "lucide-react";
+import { Check, Pencil, Pin, RotateCcw, Send, Square, Volume2, X } from "lucide-react";
+import { EqIcon } from "../EquaxisIcons";
 import { formatCompactMessageDate } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
 import { formatReadableModelLabel } from "../../lib/model-identity";
@@ -94,7 +95,7 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
             title={t("ccs.chat.forkFromHere")}
             className={btnCls}
           >
-            <GitFork className="h-3.5 w-3.5" />
+            <EqIcon name="fork" size={14} className="h-3.5 w-3.5" />
           </button>
         )}
         {onRetry && (
@@ -134,7 +135,7 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
           {copied ? (
             <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
           ) : (
-            <Copy className="h-3.5 w-3.5" />
+            <EqIcon name="copy" size={14} className="h-3.5 w-3.5" />
           )}
         </button>
       </div>
@@ -296,7 +297,7 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           {copied ? (
             <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
           ) : (
-            <Copy className="h-3.5 w-3.5" />
+            <EqIcon name="copy" size={14} className="h-3.5 w-3.5" />
           )}
         </button>
       )}
@@ -336,7 +337,7 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           title={t("ccs.chat.forkFromHere")}
           className={btnCls}
         >
-          <GitFork className="h-3.5 w-3.5" />
+          <EqIcon name="fork" size={14} className="h-3.5 w-3.5" />
         </button>
       )}
       {onTogglePin && (
@@ -400,7 +401,7 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
             aria-label={metaTooltip}
             className="inline-flex h-6 w-6 cursor-default items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            <Info className="h-3.5 w-3.5" />
+            <EqIcon name="info" size={14} className="h-3.5 w-3.5" />
           </span>
         );
       })()}

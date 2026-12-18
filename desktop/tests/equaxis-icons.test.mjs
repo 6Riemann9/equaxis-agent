@@ -139,6 +139,21 @@ test("EquaxisIcons exports 28 unique icons, unified EqIcon, and 9 compact 16x16 
   assert.match(miniSrc, /WorkspacePaneIcon/);
   assert.doesNotMatch(miniSrc, /NerdCodeWorkspaceIcon/);
 
+  // 14px Diff 减号锁定 y=12（12×14/16=10.5 半像素中心），16px 保持 y=11.5 不变
+  const diff14 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: "diff", size: 14 }));
+  const diff16 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: "diff", size: 16 }));
+  assert.match(diff14, /y1="12"[^>]*y2="12"/);
+  assert.match(diff16, /y1="11\.5"[^>]*y2="11\.5"/);
+
+  // Swarm 双层语义：功能导航（WorkspacePaneIcon / CodeWorkspace）使用三联蜂巢，Agent 协作保留 PixelBeeAvatar
+  const paneIconSrc = fs.readFileSync(path.join(ICONS_DIR, "WorkspacePaneIcon.tsx"), "utf8");
+  assert.doesNotMatch(paneIconSrc, /<PixelBeeAvatar|from\s+["'][^"']*PixelBeeAvatar["']/);
+  assert.match(paneIconSrc, /case "swarm":/);
+  const codeWsSrc = fs.readFileSync(path.resolve(ICONS_DIR, "../CodeWorkspace.tsx"), "utf8");
+  assert.doesNotMatch(codeWsSrc, /<PixelBeeAvatar|from\s+["'][^"']*PixelBeeAvatar["']/);
+  const bucketSrc = fs.readFileSync(path.resolve(ICONS_DIR, "../sidebar/SidebarSwarmBucket.tsx"), "utf8");
+  assert.match(bucketSrc, /<PixelBeeAvatar/);
+
   const src = fs.readFileSync(path.join(ICONS_DIR, "EquaxisIcons.tsx"), "utf8");
   assert.doesNotMatch(src, /#10B981/i);
 });

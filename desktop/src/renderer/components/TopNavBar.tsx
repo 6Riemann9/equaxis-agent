@@ -2,8 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
   MessageSquare,
-  Search,
-  Settings,
   X
 } from "lucide-react";
 import type {
@@ -20,6 +18,7 @@ import { BrandAppMenu } from "./BrandAppMenu";
 import { AppReloadButton } from "./AppReloadButton";
 import { NetworkProfileBadge } from "./NetworkProfileBadge";
 import { SandboxTrustBadge } from "./SandboxTrustBadge";
+import { EqIcon } from "./EquaxisIcons";
 import { SidebarToggleIcon } from "./icons/ChromeMotionIcons";
 import { NerdChevronIcon, NerdPlainFolderIcon, NerdGitPrIcon } from "./NerdChromeIcons";
 import { ProjectCreateModal } from "./LazyProjectCreateModal";
@@ -607,7 +606,7 @@ export const TopNavBar: React.FC = () => {
           aria-label={t("searchFilesCommands")}
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96]"
         >
-          <Search className="h-3.5 w-3.5" />
+          <EqIcon name="search" size={14} className="h-3.5 w-3.5" />
         </button>
 
         <button
@@ -621,7 +620,7 @@ export const TopNavBar: React.FC = () => {
           aria-label={t("openSettings")}
           className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96]"
         >
-          <Settings className="h-3.5 w-3.5" />
+          <EqIcon name="settings" size={14} className="h-3.5 w-3.5" />
         </button>
       </div>
 

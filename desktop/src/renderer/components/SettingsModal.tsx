@@ -1,9 +1,7 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDownToLine, ArrowRight, Bell, BookOpen, Cpu, Folder, FolderOpen, Gauge,
-  Globe, HardDrive, History, Keyboard, Mic, Monitor, Plug, Pin, Plus, Puzzle, Search, Server,
-  Settings, ShieldCheck, Smartphone, Sparkles, SquareCode, SquareTerminal, Sun, Users, Workflow, X,
-  type LucideIcon
+  ArrowRight, BookOpen, Globe, Plug, Pin, Plus, Puzzle, Server,
+  Smartphone, Users, Workflow, X, type LucideIcon
 } from "lucide-react";
 import { COWORK_ENABLED } from "@shared/protocol";
 import { translate, useT, type I18nKey } from "../lib/i18n";
@@ -13,6 +11,7 @@ import { useFocusTrap } from "../lib/useFocusTrap";
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { EquaxisMark } from "./EquaxisMark";
+import { EqIcon, type EquaxisIconName } from "./EquaxisIcons";
 const BrowserTab = React.lazy(() =>
   import("./settings/BrowserTab").then((m) => ({ default: m.BrowserTab }))
 );
@@ -121,7 +120,16 @@ export type SettingsTabId =
 interface NavItem {
   id: SettingsTabId;
   labelKey: Extract<I18nKey, `settingsTab${string}`>;
-  icon: LucideIcon;
+  icon?: LucideIcon;
+  eqIcon?: EquaxisIconName;
+}
+
+function renderSettingsNavIcon(item: NavItem, active: boolean, className: string) {
+  if (item.eqIcon) {
+    return <EqIcon name={item.eqIcon} size={18} active={active} className={className} />;
+  }
+  const Icon = item.icon;
+  return Icon ? <Icon aria-hidden="true" size={18} strokeWidth={1.65} className={className} /> : null;
 }
 
 const navRow = "flex min-h-[34px] w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[14px] md:px-3 leading-5 text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] aria-[current=page]:bg-[var(--bg-active)] aria-[current=page]:font-medium focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent-primary)]";
@@ -226,29 +234,29 @@ const navGroups: { groupKey: I18nKey; items: NavItem[] }[] = [
   {
     groupKey: "sx.settings.groupPersonal",
     items: [
-      { id: "general", labelKey: "settingsTabGeneral", icon: Settings },
-      { id: "appearance", labelKey: "settingsTabAppearance", icon: Sun },
-      { id: "mascot", labelKey: "settingsTabMascot", icon: Sparkles },
-      { id: "notifications", labelKey: "settingsTabNotifications", icon: Bell },
-      { id: "voice", labelKey: "settingsTabVoice", icon: Mic },
-      { id: "shortcuts", labelKey: "settingsTabShortcuts", icon: Keyboard },
-      { id: "system", labelKey: "settingsTabSystem", icon: Monitor }
+      { id: "general", labelKey: "settingsTabGeneral", eqIcon: "settings" },
+      { id: "appearance", labelKey: "settingsTabAppearance", eqIcon: "sun" },
+      { id: "mascot", labelKey: "settingsTabMascot", eqIcon: "sparkles" },
+      { id: "notifications", labelKey: "settingsTabNotifications", eqIcon: "bell" },
+      { id: "voice", labelKey: "settingsTabVoice", eqIcon: "mic" },
+      { id: "shortcuts", labelKey: "settingsTabShortcuts", eqIcon: "keyboard" },
+      { id: "system", labelKey: "settingsTabSystem", eqIcon: "monitor" }
     ]
   },
   {
     groupKey: "sx.settings.groupConnect",
     items: [
-      { id: "models", labelKey: "settingsTabModels", icon: Cpu },
-      { id: "usage", labelKey: "settingsTabUsage", icon: Gauge }
+      { id: "models", labelKey: "settingsTabModels", eqIcon: "cpu" },
+      { id: "usage", labelKey: "settingsTabUsage", eqIcon: "gauge" }
     ]
   },
   {
     groupKey: "sx.settings.groupData",
     items: [
-      { id: "privacy", labelKey: "settingsTabPrivacy", icon: ShieldCheck },
-      { id: "unassigned", labelKey: "settingsTabUnassigned", icon: History },
-      { id: "storage", labelKey: "settingsTabStorage", icon: HardDrive },
-      { id: "import-export", labelKey: "settingsTabImportExport", icon: ArrowDownToLine }
+      { id: "privacy", labelKey: "settingsTabPrivacy", eqIcon: "sandbox" },
+      { id: "unassigned", labelKey: "settingsTabUnassigned", eqIcon: "history" },
+      { id: "storage", labelKey: "settingsTabStorage", eqIcon: "hard-drive" },
+      { id: "import-export", labelKey: "settingsTabImportExport", eqIcon: "download" }
     ]
   },
   {
@@ -266,11 +274,11 @@ const navGroups: { groupKey: I18nKey; items: NavItem[] }[] = [
   {
     groupKey: "sx.settings.groupSystem",
     items: [
-      { id: "code", labelKey: "settingsTabCode", icon: SquareCode },
+      { id: "code", labelKey: "settingsTabCode", eqIcon: "code" },
       { id: "hooks", labelKey: "settingsTabHooks", icon: Workflow },
       { id: "ssh", labelKey: "settingsTabSsh", icon: Server },
       { id: "remote-control", labelKey: "settingsTabRemoteControl", icon: Smartphone },
-      { id: "developer", labelKey: "settingsTabDeveloper", icon: SquareTerminal }
+      { id: "developer", labelKey: "settingsTabDeveloper", eqIcon: "terminal" }
     ]
   }
 ];
@@ -278,7 +286,7 @@ const navById = new Map<string, NavItem>();
 for (const group of navGroups) {
   for (const item of group.items) navById.set(item.id, item);
 }
-navById.set("projects", { id: "projects", labelKey: "settingsTabProjects", icon: FolderOpen });
+navById.set("projects", { id: "projects", labelKey: "settingsTabProjects", eqIcon: "files" });
 
 const settingsSearchEntries = SETTINGS_SEARCH_INDEX.flatMap((entry) => {
   const nav = navById.get(entry.tab);
@@ -503,7 +511,7 @@ export const SettingsModal: React.FC = () => {
             {/* Search Box */}
             <div className="px-3 pb-2">
               <div className="relative">
-                <Search className="pointer-events-none absolute top-2.5 left-2.5 h-4 w-4 text-[var(--text-muted)]" />
+                <EqIcon name="search" size={16} className="pointer-events-none absolute top-2.5 left-2.5 h-4 w-4 text-[var(--text-muted)]" />
                 <input
                   ref={searchRef}
                   aria-keyshortcuts="Control+F Meta+F"
@@ -564,8 +572,7 @@ export const SettingsModal: React.FC = () => {
                         className={navRow}
                       >
                         <span className="flex min-w-0 items-center gap-2 md:gap-3">
-                          <item.icon aria-hidden="true" size={18} strokeWidth={1.9}
-                            className={active ? "shrink-0 text-[var(--accent-primary)]" : "shrink-0"} />
+                          {renderSettingsNavIcon(item, active, active ? "shrink-0 text-[var(--accent-primary)]" : "shrink-0")}
                           <span className="min-w-0 break-words">{t(item.labelKey)}</span>
                         </span>
                         {hits > 0 && (
@@ -626,7 +633,7 @@ export const SettingsModal: React.FC = () => {
                       }}
                       className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--text-primary)] disabled:opacity-45"
                     >
-                      <FolderOpen size={16} className="shrink-0 text-[var(--accent-primary)]" />
+                      <EqIcon name="files" size={16} active className="shrink-0" />
                       <span>{t("sx.settings.browseExistingFolder")}</span>
                     </button>
 
@@ -689,7 +696,7 @@ export const SettingsModal: React.FC = () => {
                     className={navRow}
                   >
                     <span className="flex min-w-0 items-center gap-2 md:gap-3">
-                      <Folder aria-hidden="true" size={18} strokeWidth={1.9} className="shrink-0" />
+                      <EqIcon name="files" size={18} className="shrink-0" />
                       <span className="truncate">{t("sx.settings.noProjectsYet")}</span>
                     </span>
                   </button>
@@ -703,7 +710,6 @@ export const SettingsModal: React.FC = () => {
                             normalizeProjectPathKey(proj.path)
                       );
                     const hits = matchCountByTab.projects ?? 0;
-                    const ProjectIcon = isSelected ? FolderOpen : Folder;
                     return (
                       <button
                         key={proj.id}
@@ -719,8 +725,7 @@ export const SettingsModal: React.FC = () => {
                         className={navRow}
                       >
                         <span className="flex min-w-0 items-center gap-2 md:gap-3">
-                          <ProjectIcon aria-hidden="true" size={18} strokeWidth={1.9}
-                            className={isSelected ? "shrink-0 text-[var(--accent-primary)]" : "shrink-0"} />
+                          <EqIcon name="files" size={18} active={isSelected} className="shrink-0" />
                           <span className="truncate">{proj.name}</span>
                         </span>
                         <span className="flex shrink-0 items-center gap-1">
@@ -805,7 +810,7 @@ export const SettingsModal: React.FC = () => {
                           onClick={() => selectMatch(m)}
                           className="flex items-center justify-between gap-2 scroll-mt-20 rounded-lg bg-[var(--bg-canvas)]/70 data-[highlighted=true]:bg-[var(--accent-soft)] data-[highlighted=true]:ring-[var(--accent-primary)] px-3 py-2 text-left text-[13px] ring-1 ring-[var(--border-subtle)]/70 transition-colors hover:bg-[var(--bg-active)] hover:ring-[var(--accent-primary)]/50"
                         >
-                          <m.nav.icon aria-hidden="true" size={18} strokeWidth={1.9} className="shrink-0 text-[var(--text-secondary)]" />
+                          {renderSettingsNavIcon(m.nav, false, "shrink-0 text-[var(--text-secondary)]")}
                           <div className="min-w-0 flex-1">
                             <div className="break-words font-medium text-[var(--text-primary)]">
                               {t(m.titleKey)}

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown,
-  Keyboard, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings,
+  ListFilter, MoreHorizontal, Pin, Plus,
   SplitSquareHorizontal, X
 } from "lucide-react";
 import { COWORK_ENABLED, type DesktopSessionInfo, type GitWorktreeInfo } from "@shared/protocol";
@@ -18,7 +18,7 @@ import { useSpringIndicator } from "../lib/spring";
 import type { WorktreeExitAction } from "../lib/worktree-exit";
 import { useDesktopStore } from "../store/useDesktopStore";
 import { NerdCoworkMeshIcon } from "./NerdChromeIcons";
-import { EqChatIcon, EqCodeIcon, EqCustomizeIcon, EqNewProjectIcon, EqObservabilityIcon, EqTasksIcon } from "./EquaxisIcons";
+import { EqChatIcon, EqCodeIcon, EqCustomizeIcon, EqIcon, EqNewProjectIcon, EqObservabilityIcon, EqTasksIcon } from "./EquaxisIcons";
 import { clampPopoverPosition } from "./sidebar/menu-position";
 
 const loadPaChrome = () => import("./pa/lazy-chrome");
@@ -576,7 +576,7 @@ export const SessionSidebar: React.FC = () => {
       {showSearch && (
         <div className="border-b border-[var(--border-subtle)] px-2.5 py-1.5">
           <div className="relative flex items-center">
-            <Search className="pointer-events-none absolute left-2 h-3 w-3 text-[var(--text-muted)]" />
+            <EqIcon name="search" size={12} className="pointer-events-none absolute left-2 h-3 w-3 text-[var(--text-muted)]" />
             <input
               value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("filterSessionsPlaceholder")} ref={sessionSearchRef} aria-label={t("filterSessionsPlaceholder")}
               onKeyDown={(e) => {
@@ -605,7 +605,7 @@ export const SessionSidebar: React.FC = () => {
           )}
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
-          <button type="button" data-testid="sidebar-search-toggle-btn" aria-pressed={showSearch} aria-label={t("a11y.searchSessionsProjects")} title={t("a11y.searchSessionsProjects")} onClick={toggleSearch} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${showSearch || query.trim() ? "bg-[var(--bg-elevated)] text-[var(--accent-primary)]" : `text-[var(--text-muted)] ${HOVER_TEXT_CLS}`}`}><Search className="h-3.5 w-3.5" /></button>
+          <button type="button" data-testid="sidebar-search-toggle-btn" aria-pressed={showSearch} aria-label={t("a11y.searchSessionsProjects")} title={t("a11y.searchSessionsProjects")} onClick={toggleSearch} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${showSearch || query.trim() ? "bg-[var(--bg-elevated)] text-[var(--accent-primary)]" : `text-[var(--text-muted)] ${HOVER_TEXT_CLS}`}`}><EqIcon name="search" size={14} className="h-3.5 w-3.5" /></button>
           <button type="button" data-testid="session-view-menu-btn" aria-haspopup="menu" aria-expanded={activeMenu?.kind === "view"} aria-label={t("a11y.viewFilterOptions")} title={t("a11y.viewFilterOptions")} onClick={(e) => setActiveMenu(activeMenu?.kind === "view" ? null : { kind: "view", ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 232, 316, true) })} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${activeMenu?.kind === "view" || sessionFilter === "archived" || (!isChatMode && sessionGroupBy !== "project") ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]" : `text-[var(--text-muted)] ${HOVER_TEXT_CLS}`}`}><ListFilter className="h-3.5 w-3.5" /></button>
           <button type="button" data-testid="session-quick-new-btn" disabled={creating} aria-label={t("newSession")} title={t("newSession")} onClick={() => void handleNewSession()} className={`flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] ${HOVER_TEXT_CLS} disabled:opacity-50`}><Plus className="h-3.5 w-3.5" /></button>
         </div>
@@ -780,8 +780,8 @@ export const SessionSidebar: React.FC = () => {
 
       {/* 底部全局设置与快捷键速查入口 */}
       <div className="flex items-center gap-1 border-t border-[var(--border-subtle)] p-2">
-        <button type="button" onClick={() => getStore().setSettingsOpen(true)} className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 text-[14px] text-[var(--text-primary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.985]"><Settings className="h-4 w-4" /><span className="truncate">{t("settingsLabel")}</span></button>
-        <button type="button" data-testid="sidebar-shortcuts-btn" onClick={() => getStore().setShortcutCheatsheetOpen(true)} title={t("sx.sidebar.keyboardShortcuts")} aria-label={t("sx.sidebar.keyboardShortcuts")} className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] ${HOVER_TEXT_CLS}`}><Keyboard className="h-4 w-4" /></button>
+        <button type="button" onClick={() => getStore().setSettingsOpen(true)} className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 text-[14px] text-[var(--text-primary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.985]"><EqIcon name="settings" size={16} className="h-4 w-4" /><span className="truncate">{t("settingsLabel")}</span></button>
+        <button type="button" data-testid="sidebar-shortcuts-btn" onClick={() => getStore().setShortcutCheatsheetOpen(true)} title={t("sx.sidebar.keyboardShortcuts")} aria-label={t("sx.sidebar.keyboardShortcuts")} className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] ${HOVER_TEXT_CLS}`}><EqIcon name="keyboard" size={16} className="h-4 w-4" /></button>
       </div>
       {worktreeExitPrompt && (
         <React.Suspense fallback={null}><WorktreeExitModal open action={worktreeExitPrompt.action} session={worktreeExitPrompt.session} worktree={worktreeExitPrompt.worktree} worktrees={worktreeExitPrompt.worktrees} onRemoveWorktree={async (wt, force) => (await loadSessionMenus()).removeSessionWorktree(worktreeExitPrompt.session.cwd, wt, worktreeExitPrompt.worktrees, force)} onClose={() => setWorktreeExitPrompt(null)} /></React.Suspense>
