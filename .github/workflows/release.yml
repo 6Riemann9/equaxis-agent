@@ -46,7 +46,7 @@ jobs:
           python-version: "3.12"
 
       - name: Cache pip packages
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-pip-debugpy-${{ hashFiles('.github/workflows/release.yml') }}
@@ -138,7 +138,7 @@ jobs:
           node scripts/generate-sbom.mjs --verify "release-assets/equaxis-agent-${VERSION}.cdx.json" --target npm
           ls -lh release-assets
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: release-npm-tarball
           path: |
@@ -257,7 +257,7 @@ jobs:
           console.log(`Staged ${dst} (${fs.statSync(dst).size} bytes)`);
           EOF
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           name: ${{ matrix.asset }}
@@ -361,7 +361,7 @@ jobs:
             package-lock.json
             desktop/package-lock.json
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           name: ${{ matrix.nativeAsset }}
@@ -396,7 +396,7 @@ jobs:
 
       - name: Cache Electron & electron-builder
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: |
             ${{ matrix.electronCache }}
@@ -624,7 +624,7 @@ jobs:
           node scripts/generate-sbom.mjs --verify "desktop/release/equaxis-desktop-${VERSION}.cdx.json" --target desktop
           ls -lh desktop/release/*.cdx.json
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: ${{ !(inputs.skip_macos && matrix.os == 'macos-latest') }}
         with:
           name: ${{ matrix.artifactName }}
@@ -648,7 +648,7 @@ jobs:
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           path: release-artifacts-raw
 
@@ -901,7 +901,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: release-npm-tarball
           path: release-assets
@@ -978,7 +978,7 @@ jobs:
           node scripts/generate-sbom.mjs --target npm --out-dir release-assets
           node scripts/generate-sbom.mjs --verify "release-assets/equaxis-agent-${VERSION}.cdx.json" --target npm
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: release-docker-hub-sbom
           path: release-assets/*.cdx.json

@@ -34,8 +34,43 @@ function readRendererSource(relPath) {
   return fs.readFileSync(path.join(rendererRoot, relPath), "utf8");
 }
 
-// Always measure the working tree. dist may belong to a previous build.
+// Always measure the working tree by default. CI may set EQUAXIS_BUNDLE_DIST_DIR
+// within the same job right after `npm run build` to reuse the fresh dist/renderer
+// without paying for a second Vite build.
+function resolveExistingRendererDistDir() {
+  const raw = process.env.EQUAXIS_BUNDLE_DIST_DIR?.trim();
+  if (!raw) return null;
+  const resolved = path.resolve(process.cwd(), raw);
+  let stat;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    // catch-ok: fail-closed with an explicit error when EQUAXIS_BUNDLE_DIST_DIR is missing
+    throw new Error(
+      `EQUAXIS_BUNDLE_DIST_DIR 指向的目录不存在: raw=${JSON.stringify(raw)}, cwd=${process.cwd()}, resolved=${resolved}`
+    );
+  }
+  if (!stat.isDirectory()) {
+    throw new Error(
+      `EQUAXIS_BUNDLE_DIST_DIR 必须是目录: raw=${JSON.stringify(raw)}, resolved=${resolved}`
+    );
+  }
+  const indexHtmlPath = path.join(resolved, "index.html");
+  if (!fs.existsSync(indexHtmlPath) || !fs.statSync(indexHtmlPath).isFile()) {
+    throw new Error(`EQUAXIS_BUNDLE_DIST_DIR 缺少 index.html: resolved=${resolved}`);
+  }
+  const assetsDirPath = path.join(resolved, "assets");
+  if (!fs.existsSync(assetsDirPath) || !fs.statSync(assetsDirPath).isDirectory()) {
+    throw new Error(`EQUAXIS_BUNDLE_DIST_DIR 缺少 assets/ 目录: resolved=${resolved}`);
+  }
+  return resolved;
+}
+
 async function buildRenderer() {
+  const existingDir = resolveExistingRendererDistDir();
+  if (existingDir) {
+    return existingDir;
+  }
   const tempOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-renderer-bundle-test-"));
   tempBuildDirs.push(tempOutDir);
   await viteBuild({
@@ -239,7 +274,10 @@ test("产物门禁：主包 gzip < 250KB、SettingsModal < 120KB、无 shiki-was
   }
 
   // Compare both synchronous dictionaries, down to key order and placeholders.
-  const sourceLocales = path.join(builtDir, "source-locales.mjs");
+  // Emit the temporary bundle outside builtDir so a reused EQUAXIS_BUNDLE_DIST_DIR stays read-only.
+  const localesScratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "equaxis-renderer-locales-test-"));
+  tempBuildDirs.push(localesScratchDir);
+  const sourceLocales = path.join(localesScratchDir, "source-locales.mjs");
   await esbuild({
     entryPoints: [path.join(rendererRoot, "lib", "locales", "index.ts")],
     outfile: sourceLocales,

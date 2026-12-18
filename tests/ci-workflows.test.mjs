@@ -245,6 +245,7 @@ function parseWorkflowYaml(text, fileName) {
           outputs: {},
           matrixOs: [],
           matrixLanguage: [],
+          matrixLanguageRaw: "",
           matrixInclude: [],
           steps: []
         };
@@ -302,6 +303,7 @@ function parseWorkflowYaml(text, fileName) {
     }
 
     if (indent === 8 && trimmed.startsWith("language:")) {
+      currentJob.matrixLanguageRaw = cleanScalar(trimmed.slice(9));
       const arr = parseInlineArray(trimmed.slice(9));
       if (arr) currentJob.matrixLanguage = arr;
       continue;
@@ -345,6 +347,24 @@ function loadAllWorkflows() {
   );
 }
 
+function resolveBashBinary() {
+  if (process.platform !== "win32") return "bash";
+  try {
+    const gitOut = execFileSync("where.exe", ["git"], { encoding: "utf8", windowsHide: true });
+    for (const line of gitOut
+      .split(/\r?\n/)
+      .map((item) => item.trim())
+      .filter(Boolean)) {
+      const candidate = path.resolve(path.dirname(line), "..", "bin", "bash.exe");
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  } catch {
+    // catch-ok: fall back to standard Git Bash installation path on Windows
+  }
+  const fallback = "C:\\Program Files\\Git\\bin\\bash.exe";
+  return fs.existsSync(fallback) ? fallback : null;
+}
+
 test("all GitHub workflows declare bounded timeout-minutes, minimal top-level permissions, and concurrency", () => {
   const workflows = loadAllWorkflows();
   assert.deepEqual(Object.keys(workflows), [
@@ -378,6 +398,11 @@ test("all GitHub workflows declare bounded timeout-minutes, minimal top-level pe
         (job.if ?? "").includes("secrets."),
         false,
         `${fileName}:${job.id} job.if must not reference secrets context directly (actionlint)`
+      );
+      assert.equal(
+        (job.if ?? "").includes("matrix."),
+        false,
+        `${fileName}:${job.id} job.if must not reference matrix context before matrix expansion (actionlint)`
       );
       for (const step of job.steps) {
         assert.equal(
@@ -429,16 +454,16 @@ test("all GitHub Actions uses references are pinned to 40-char commit SHAs with 
     ["actions/checkout", "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09"],
     ["actions/setup-node", "a0853c24544627f65ddf259abe73b1d18a591444"],
     ["actions/setup-python", "ece7cb06caefa5fff74198d8649806c4678c61a1"],
-    ["actions/cache", "0057852bfaa89a56745cba8c7296529d2fc39830"],
-    ["actions/upload-artifact", "ea165f8d65b6e75b540449e92b4886f43607fa02"],
-    ["actions/download-artifact", "d3f86a106a0bac45b974a628896c90dbdf5c8093"],
+    ["actions/cache", "caa296126883cff596d87d8935842f9db880ef25"],
+    ["actions/upload-artifact", "b7c566a772e6b6bfb58ed0dc250532a479d7789f"],
+    ["actions/download-artifact", "37930b1c2abaa49bbe596cd826c3c89aef350131"],
     ["actions/attest-build-provenance", "e8998f949152b193b063cb0ec769d69d929409be"],
     ["Swatinem/rust-cache", "d1527c8f67ef9af357290475d4af4b0fab8f12e0"],
     ["amannn/action-semantic-pull-request", "48f256284bd46cdaab1048c3721360e808335d50"],
-    ["actions/dependency-review-action", "2031cfc080254a8a887f58cffee85186f0e49e48"],
-    ["github/codeql-action/init", "74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6"],
-    ["github/codeql-action/analyze", "74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6"],
-    ["actions/create-github-app-token", "fee1f7d63c2ff003460e3d139729b119787bc349"],
+    ["actions/dependency-review-action", "bbc44d14a204704ccc493733616cd1e93a0321ec"],
+    ["github/codeql-action/init", "536ab0cf61cdc964bbc218ac93b5274e7c297b2c"],
+    ["github/codeql-action/analyze", "536ab0cf61cdc964bbc218ac93b5274e7c297b2c"],
+    ["actions/create-github-app-token", "acaece7d8da19e4b5d04e168913c70a76932682e"],
     ["taiki-e/install-action", "ba5e746c23a7afe3397118297613968c6e2d46e6"],
     ["docker/setup-qemu-action", "c7c53464625b32c7a7e944ae62b3e17d2b600130"],
     ["docker/setup-buildx-action", "8d2750c68a42422c14e847fe6c8ac0403b4cbd6f"],
@@ -471,38 +496,56 @@ test("all GitHub Actions uses references are pinned to 40-char commit SHAs with 
   }
 });
 
-test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, pa-relay, mobile-flutter, eval-benchmark upload, and verify-summary", () => {
+test("verify.yml configures actionlint, static-check, Linux/Windows core & inline-native desktop, decoupled pa-relay/mobile-flutter, macos-verify, and fail-closed verify-summary", (t) => {
   const { "verify.yml": verify } = loadAllWorkflows();
+  assert.match(verify.raw, /schedule:\r?\n\s+-\s+cron:\s*["']0 2 \* \* \*["']/);
+  assert.equal(/^\s+paths(?:-ignore)?:/m.test(verify.raw.split(/^jobs:/m)[0]), false, "verify.yml must never add on.paths or paths-ignore");
+  assert.equal(
+    verify.concurrency.group,
+    "verify-v2-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}"
+  );
+  assert.equal(verify.concurrency["cancel-in-progress"], "true");
+
   assert.deepEqual(Object.keys(verify.jobs), [
     "changes",
     "actionlint",
+    "static-check",
     "core",
-    "native",
     "desktop",
     "pa-relay",
     "mobile-flutter",
+    "macos-verify",
     "verify-summary"
   ]);
 
   const {
     changes,
     actionlint,
+    "static-check": staticCheck,
     core,
-    native: nativeJob,
     desktop,
     "pa-relay": paRelay,
     "mobile-flutter": mobileFlutter,
+    "macos-verify": macosVerify,
     "verify-summary": summary
   } = verify.jobs;
 
-  // 1. changes 前置检测（fetch-depth: 0 + 原生 git diff 分流脚本 + 6 路输出）
+  // 1. changes 前置检测（fetch-depth: 0 + 原生 git diff 分流脚本 + 10 路 verify 输出）
   assert.deepEqual(changes.needs, []);
   assert.equal(changes.runsOn, "ubuntu-latest");
   assert.equal(changes.timeoutMinutes, 5);
-  assert.deepEqual(
-    Object.keys(changes.outputs).sort(),
-    ["docs_only", "native_changed", "run_core", "run_desktop", "run_native", "run_pa"]
-  );
+  assert.deepEqual(Object.keys(changes.outputs).sort(), [
+    "docs_only",
+    "native_changed",
+    "renderer_only",
+    "run_check",
+    "run_core",
+    "run_desktop",
+    "run_mobile",
+    "run_native",
+    "run_native_live",
+    "run_pa"
+  ]);
   const changesCheckout = changes.steps.find((s) => (s.uses ?? "").startsWith("actions/checkout@"));
   assert.equal(changesCheckout?.with["fetch-depth"], "0");
   const classifyStep = changes.steps.find((s) => (s.run ?? "").includes("node .github/scripts/classify-changes.mjs"));
@@ -510,45 +553,103 @@ test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, pa-re
   assert.equal(classifyStep.env.PR_BASE_SHA, "${{ github.event.pull_request.base.sha }}");
   assert.equal(classifyStep.env.PUSH_BEFORE_SHA, "${{ github.event.before }}");
 
-  // 1.5 actionlint 静态校验作业
+  // 1.5 actionlint 静态校验作业（无条件并行）
   assert.deepEqual(actionlint.needs, []);
+  assert.equal(actionlint.if, "");
   assert.equal(actionlint.runsOn, "ubuntu-latest");
   assert.equal(actionlint.timeoutMinutes, 5);
   const actionlintRunStep = actionlint.steps.find((s) => (s.run ?? "").includes("actionlint"));
   assert.ok(actionlintRunStep, "verify.yml actionlint must install with checksum verification and run actionlint");
   assert.ok(actionlintRunStep.run.includes("sha256sum -c"), "verify.yml actionlint download must verify SHA256 checksum");
 
-  // 2. 拓扑依赖与条件门槛
+  // 2. 拓扑依赖、条件门槛与矩阵维度
+  assert.deepEqual(staticCheck.needs, ["changes"]);
+  assert.equal(staticCheck.if, "needs.changes.outputs.run_check == 'true'");
+  assert.equal(staticCheck.runsOn, "ubuntu-latest");
+  assert.equal(staticCheck.timeoutMinutes, 10);
+
   assert.deepEqual(core.needs, ["changes"]);
   assert.equal(core.if, "needs.changes.outputs.run_core == 'true'");
-  assert.deepEqual(nativeJob.needs, ["changes"]);
-  assert.equal(nativeJob.if, "needs.changes.outputs.run_native == 'true' || needs.changes.outputs.run_desktop == 'true'");
-  assert.deepEqual(desktop.needs, ["changes", "native"]);
-  assert.equal(desktop.if, "needs.changes.outputs.run_desktop == 'true' && needs.native.result == 'success'");
+  assert.deepEqual(core.matrixOs, ["ubuntu-latest", "windows-latest"]);
+  assert.equal(core.timeoutMinutes, 15);
+  assert.ok(
+    core.matrixInclude.some((item) => item.os === "ubuntu-latest" && item["node-version"] === "22.19.0"),
+    "verify.yml core must retain ubuntu-latest Node 22.19.0 compatibility leg"
+  );
+
+  assert.deepEqual(desktop.needs, ["changes"]);
+  assert.equal(desktop.if, "needs.changes.outputs.run_desktop == 'true'");
+  assert.deepEqual(desktop.matrixOs, ["ubuntu-latest", "windows-latest"]);
+  assert.equal(desktop.timeoutMinutes, 30);
+
   assert.deepEqual(paRelay.needs, ["changes"]);
   assert.equal(paRelay.if, "needs.changes.outputs.run_pa == 'true'");
   assert.equal(paRelay.runsOn, "ubuntu-latest");
   assert.equal(paRelay.timeoutMinutes, 10);
+
   assert.deepEqual(mobileFlutter.needs, ["changes"]);
-  assert.equal(mobileFlutter.if, "needs.changes.outputs.run_pa == 'true'");
+  assert.equal(mobileFlutter.if, "needs.changes.outputs.run_mobile == 'true'");
   assert.equal(mobileFlutter.runsOn, "ubuntu-latest");
   assert.equal(mobileFlutter.timeoutMinutes, 15);
-  assert.deepEqual(summary.needs, ["changes", "actionlint", "core", "native", "desktop", "pa-relay", "mobile-flutter"]);
+
+  assert.deepEqual(macosVerify.needs, ["changes"]);
+  assert.equal(
+    macosVerify.if,
+    "github.event_name != 'pull_request' && (needs.changes.outputs.run_core == 'true' || needs.changes.outputs.run_desktop == 'true' || needs.changes.outputs.run_native == 'true')"
+  );
+  assert.equal(macosVerify.runsOn, "macos-latest");
+  assert.equal(macosVerify.timeoutMinutes, 45);
+
+  assert.equal(summary.name, "Verify All");
+  assert.deepEqual(summary.needs, [
+    "changes",
+    "actionlint",
+    "static-check",
+    "core",
+    "desktop",
+    "pa-relay",
+    "mobile-flutter",
+    "macos-verify"
+  ]);
   assert.equal(summary.if, "always()");
   assert.equal(summary.runsOn, "ubuntu-latest");
   assert.equal(summary.timeoutMinutes, 5);
 
-  assert.deepEqual(core.matrixOs, ["ubuntu-latest", "windows-latest", "macos-latest"]);
-  assert.deepEqual(nativeJob.matrixOs, ["ubuntu-latest", "windows-latest", "macos-latest"]);
-  assert.deepEqual(desktop.matrixOs, ["ubuntu-latest", "windows-latest", "macos-latest"]);
-  assert.equal(core.timeoutMinutes, 15);
-  assert.equal(nativeJob.timeoutMinutes, 20);
-  assert.equal(desktop.timeoutMinutes, 20);
+  // 2.5 static-check: 无 Python/debugpy，承载 npm run check / 100755 / npm pack 及 run_core=false 时的 5 项轻量根仓契约测试
+  assert.equal(
+    staticCheck.steps.some((s) => (s.uses ?? "").startsWith("actions/setup-python@")),
+    false,
+    "verify.yml static-check must not install Python/debugpy"
+  );
+  const gitModeStep = staticCheck.steps.find((s) => (s.run ?? "").includes("git ls-files --stage scripts/equaxis.mjs"));
+  assert.ok(gitModeStep && gitModeStep.run.includes("100755"));
+  assert.ok(staticCheck.steps.some((s) => (s.run ?? "").includes("npm run check")));
+  assert.ok(staticCheck.steps.some((s) => (s.run ?? "").includes("npm pack --dry-run --json")));
+  assert.equal(
+    staticCheck.steps.some((s) => (s.run ?? "").includes("node scripts/check-file-size.mjs")),
+    false,
+    "verify.yml static-check must not duplicate check-file-size.mjs outside npm run check"
+  );
+  const rootContractStep = staticCheck.steps.find(
+    (s) => (s.run ?? "").includes("tests/preview-inspect.test.mjs")
+  );
+  assert.ok(rootContractStep, "verify.yml static-check must run 5 root contract tests when core is skipped");
+  assert.equal(rootContractStep.if, "needs.changes.outputs.run_core == 'false'");
+  assert.equal(rootContractStep.env.EQUAXIS_HUB_PORT, "0");
+  for (const testFile of [
+    "tests/preview-inspect.test.mjs",
+    "tests/e2e-workflow.test.mjs",
+    "tests/error-visibility-lint.test.mjs",
+    "tests/ci-workflows.test.mjs",
+    "tests/file-size-gate.test.mjs"
+  ]) {
+    assert.ok(rootContractStep.run.includes(testFile), `static-check contract test step missing ${testFile}`);
+  }
 
-  // 3. core: debugpy-site 缓存 + PYTHONPATH 验证、全平台门禁与 eval-benchmark 产物上传
-  const coreGitModeStep = core.steps.find((s) => (s.run ?? "").includes("git ls-files --stage scripts/equaxis.mjs"));
-  assert.ok(coreGitModeStep && coreGitModeStep.run.includes("100755"));
-  assert.equal(coreGitModeStep.if, "runner.os == 'Linux'");
+  // 3. core: debugpy-site 缓存含 runner.arch、不含已迁至 static-check 的步骤
+  assert.equal(core.steps.some((s) => (s.run ?? "").includes("npm run check")), false);
+  assert.equal(core.steps.some((s) => (s.run ?? "").includes("git ls-files --stage scripts/equaxis.mjs")), false);
+  assert.equal(core.steps.some((s) => (s.run ?? "").includes("npm pack --dry-run --json")), false);
 
   const coreSetupPython = core.steps.find((s) => (s.uses ?? "").startsWith("actions/setup-python@"));
   assert.ok(coreSetupPython, "verify.yml core must set up Python");
@@ -559,7 +660,7 @@ test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, pa-re
   );
   assert.ok(debugpyCache, "verify.yml core must cache ~/.equaxis-ci/debugpy-site");
   assert.equal(debugpyCache.with.path, "~/.equaxis-ci/debugpy-site");
-  assert.ok((debugpyCache.with.key ?? "").includes("debugpy-site"));
+  assert.equal(debugpyCache.with.key, "${{ runner.os }}-${{ runner.arch }}-py312-debugpy-site-v1");
 
   const installDebugpy = core.steps.find((s) => (s.run ?? "").includes("pip install") && (s.run ?? "").includes("debugpy"));
   assert.ok(installDebugpy, "verify.yml core must install debugpy into debugpy-site on cache miss");
@@ -570,16 +671,8 @@ test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, pa-re
   assert.ok(verifyDebugpy.run.includes("GITHUB_ENV"));
   assert.ok(verifyDebugpy.run.includes("PYTHONPATH"));
 
-  const packStep = core.steps.find((s) => (s.run ?? "").includes("npm pack --dry-run --json"));
-  assert.ok(packStep, "verify.yml core must include npm pack hygiene check");
-  assert.equal(packStep.if, "runner.os == 'Linux'");
-
-  const duplicateFileSizeStep = core.steps.find((s) => (s.run ?? "").includes("node scripts/check-file-size.mjs"));
-  assert.equal(duplicateFileSizeStep, undefined, "verify.yml core must not duplicate check-file-size.mjs outside npm run check");
-
   for (const allOsCmd of [
     "npm ci --prefer-offline --no-audit --no-fund",
-    "npm run check",
     "npm test",
     "npm --prefix .pi/extensions/vendor/my-pi-setup test",
     "npm run eval:bench -- --baseline --json",
@@ -587,7 +680,7 @@ test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, pa-re
   ]) {
     const step = core.steps.find((s) => (s.run ?? "").includes(allOsCmd));
     assert.ok(step, `verify.yml core missing command: ${allOsCmd}`);
-    assert.equal(step.if, undefined, `verify.yml core step '${allOsCmd}' must run on Linux, Windows, and macOS`);
+    assert.equal(step.if, undefined, `verify.yml core step '${allOsCmd}' must run on all core matrix entries`);
   }
 
   const evalUpload = core.steps.find(
@@ -597,92 +690,107 @@ test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, pa-re
   assert.ok((evalUpload.with.name ?? "").includes("${{ matrix.os }}") && (evalUpload.with.name ?? "").includes("${{ matrix.node-version }}"));
   assert.ok((evalUpload.with.path ?? "").includes("eval-benchmark.json"));
 
-  // 4. native: 精确二进制缓存、fmt + clippy 门禁、条件执行 rust-cache/cargo、恢复与上传
-  const nativeBinCache = nativeJob.steps.find(
+  // 4. desktop: 内联 native 二进制缓存（含 runner.arch、rustc 版本与 rust-toolchain.toml，无 restore-keys）、无 download-artifact、先 build 后 test
+  assert.equal(
+    desktop.steps.some((s) => (s.uses ?? "").startsWith("actions/download-artifact@")),
+    false,
+    "verify.yml desktop must inline native cache/build without cross-OS download-artifact barrier"
+  );
+  const rustcVerStep = desktop.steps.find((s) => s.id === "rustc-ver");
+  assert.ok(rustcVerStep && rustcVerStep.shell === "bash" && rustcVerStep.run.includes("rustc -V"));
+  assert.equal(rustcVerStep.run.includes("sha256sum"), false, "rustc-ver step must not depend on sha256sum");
+
+  const nativeBinCache = desktop.steps.find(
     (s) => (s.uses ?? "").startsWith("actions/cache@") && (s.with.path ?? "").includes("native-bin")
   );
-  assert.ok(nativeBinCache, "verify.yml native must cache ~/.equaxis-ci/native-bin");
+  assert.ok(nativeBinCache, "verify.yml desktop must cache ~/.equaxis-ci/native-bin");
+  assert.equal(nativeBinCache.id, "native-bin-cache");
   assert.equal(nativeBinCache.with.path, "~/.equaxis-ci/native-bin");
-  assert.ok((nativeBinCache.with.key ?? "").includes("hashFiles('crates/equaxis-native/**')"));
+  assert.equal(
+    nativeBinCache.with.key,
+    "equaxis-native-bin-${{ runner.os }}-${{ runner.arch }}-${{ steps.rustc-ver.outputs.version }}-${{ hashFiles('crates/equaxis-native/**', 'rust-toolchain.toml') }}"
+  );
   assert.equal(nativeBinCache.with["restore-keys"], undefined, "native binary cache must not use restore-keys");
 
-  const nativeRustCache = nativeJob.steps.find((s) => (s.uses ?? "").startsWith("Swatinem/rust-cache@"));
-  assert.ok(nativeRustCache, "verify.yml native must use Swatinem/rust-cache");
+  const nativeRustCache = desktop.steps.find((s) => (s.uses ?? "").startsWith("Swatinem/rust-cache@"));
+  assert.ok(nativeRustCache, "verify.yml desktop must use Swatinem/rust-cache");
   assert.ok((nativeRustCache.if ?? "").includes("native-bin-cache.outputs.cache-hit != 'true'"));
   assert.ok((nativeRustCache.if ?? "").includes("needs.changes.outputs.native_changed == 'true'"));
 
-  const nativeLintIdx = nativeJob.steps.findIndex(
+  const nativeLintIdx = desktop.steps.findIndex(
     (s) =>
       (s.run ?? "").includes("cargo fmt --manifest-path crates/equaxis-native/Cargo.toml -- --check") &&
       (s.run ?? "").includes("cargo clippy --manifest-path crates/equaxis-native/Cargo.toml --all-targets -- -D warnings")
   );
-  const nativeBuildIdx = nativeJob.steps.findIndex((s) =>
+  const nativeTestIdx = desktop.steps.findIndex((s) =>
+    (s.run ?? "").includes("cargo test --manifest-path crates/equaxis-native/Cargo.toml")
+  );
+  const nativeBuildIdx = desktop.steps.findIndex((s) =>
     (s.run ?? "").includes("cargo build --release --manifest-path crates/equaxis-native/Cargo.toml")
   );
-  assert.ok(nativeLintIdx !== -1, "verify.yml native must run cargo fmt --check and cargo clippy -D warnings");
-  assert.ok(nativeBuildIdx !== -1 && nativeLintIdx < nativeBuildIdx, "native fmt/clippy must run before cargo test/build");
+  assert.ok(nativeLintIdx !== -1 && nativeTestIdx !== -1 && nativeBuildIdx !== -1);
+  assert.ok(nativeLintIdx < nativeTestIdx && nativeTestIdx < nativeBuildIdx, "native fmt/clippy -> test -> build order required");
+  assert.equal(desktop.steps[nativeLintIdx].if, "needs.changes.outputs.native_changed == 'true'");
+  assert.equal(desktop.steps[nativeTestIdx].if, "needs.changes.outputs.native_changed == 'true'");
+  assert.equal(
+    desktop.steps[nativeBuildIdx].if,
+    "steps.native-bin-cache.outputs.cache-hit != 'true' || needs.changes.outputs.native_changed == 'true'"
+  );
+  for (const idx of [nativeLintIdx, nativeTestIdx, nativeBuildIdx]) {
+    assert.equal(
+      desktop.steps[idx].shell,
+      undefined,
+      "cargo steps must keep default shell so Windows PATH keeps System32 before Git usr/bin"
+    );
+  }
 
-  const nativeBuild = nativeJob.steps[nativeBuildIdx];
-  assert.ok(nativeBuild && nativeBuild.run.includes("cargo test --manifest-path crates/equaxis-native/Cargo.toml"));
-  assert.equal(nativeBuild.shell, undefined, "cargo test must run in runner default shell so Windows PATH keeps System32 before Git usr/bin");
-  assert.ok((nativeBuild.if ?? "").includes("native-bin-cache.outputs.cache-hit != 'true'"));
-  assert.ok((nativeBuild.if ?? "").includes("needs.changes.outputs.native_changed == 'true'"));
+  const nativeSave = desktop.steps.find((s) => (s.name ?? "").includes("Save compiled native binary"));
+  assert.ok(nativeSave && nativeSave.run.includes(".equaxis-ci/native-bin"));
+  assert.equal(nativeSave.if, desktop.steps[nativeBuildIdx].if);
 
-  const nativeSave = nativeJob.steps.find((s) => (s.name ?? "").includes("Save compiled native binary"));
-  assert.ok(nativeSave && nativeSave.run.includes(".equaxis-ci/native-bin"), "verify.yml native must save binary to cache");
-  assert.equal(nativeSave.if, nativeBuild.if);
-
-  const nativeRestore = nativeJob.steps.find((s) => (s.name ?? "").includes("Restore cached native binary"));
-  assert.ok(nativeRestore, "verify.yml native must restore cached binary on cache hit");
+  const nativeRestore = desktop.steps.find((s) => (s.name ?? "").includes("Restore cached native binary"));
+  assert.ok(nativeRestore && nativeRestore.run.includes("chmod +x"));
   assert.ok((nativeRestore.if ?? "").includes("native-bin-cache.outputs.cache-hit == 'true'"));
   assert.ok((nativeRestore.if ?? "").includes("needs.changes.outputs.native_changed != 'true'"));
 
-  const nativeUpload = nativeJob.steps.find((s) => (s.uses ?? "").startsWith("actions/upload-artifact@"));
-  assert.ok(nativeUpload, "verify.yml native must upload binary artifact");
-  assert.equal(nativeUpload.with["retention-days"], "1");
-  assert.equal(nativeUpload.with.name, "equaxis-native-${{ matrix.os }}");
-
-  // 5. desktop: 3 平台全量 lint/typecheck/test/build/smoke、macOS Electron 缓存、失败 E2E 产物上传
-  const desktopDownload = desktop.steps.find((s) => (s.uses ?? "").startsWith("actions/download-artifact@"));
-  assert.ok(desktopDownload, "verify.yml desktop must download native binary artifact");
-  assert.equal(desktopDownload.with.name, nativeUpload.with.name, "desktop artifact download name must match native upload name");
-  assert.equal(desktopDownload.with.path, "crates/equaxis-native/target/release");
-
-  const chmodStep = desktop.steps.find((s) => (s.run ?? "").includes("chmod +x crates/equaxis-native/target/release/equaxis-native"));
-  assert.ok(chmodStep && (chmodStep.if ?? "").includes("Windows"), "desktop must chmod +x native binary on non-Windows");
-
+  const electronVerStep = desktop.steps.find((s) => s.id === "electron-ver");
+  assert.ok(electronVerStep && electronVerStep.run.includes("desktop/package-lock.json") && electronVerStep.run.includes("node_modules/electron"));
   const electronCache = desktop.steps.find(
     (s) => (s.uses ?? "").startsWith("actions/cache@") && (s.with.path ?? "").toLowerCase().includes("electron")
   );
   assert.ok(electronCache, "verify.yml desktop must cache Electron download directory");
-  assert.ok(electronCache.with.path.includes("~/.cache/electron"));
-  assert.ok(electronCache.with.path.includes("~/Library/Caches/electron"));
-  assert.ok(electronCache.with.path.includes("AppData/Local/electron/Cache"));
-
-  const desktopLint = desktop.steps.find((s) => (s.run ?? "").includes("npm --prefix desktop run lint"));
-  assert.ok(desktopLint, "verify.yml desktop must include ESLint lint step");
-  assert.equal(desktopLint.if, undefined, "verify.yml desktop lint must run on Linux, Windows, and macOS");
-
-  const desktopTypecheck = desktop.steps.find((s) => (s.run ?? "").includes("npm --prefix desktop run typecheck"));
-  assert.ok(desktopTypecheck, "verify.yml desktop must include typecheck");
-  assert.equal(desktopTypecheck.if, undefined, "verify.yml desktop typecheck must run on Linux, Windows, and macOS");
-
-  const desktopAllRuns = desktop.steps.map((s) => s.run ?? "").join("\n");
-  for (const requiredCmd of [
-    "npm ci --prefer-offline --no-audit --no-fund",
-    'node --test --test-name-pattern="Windows live native" tests/sandbox-kernel.test.mjs',
-    "npm --prefix desktop ci --prefer-offline --no-audit --no-fund",
-    "npm --prefix desktop test",
-    "npm --prefix desktop run build",
-    "npm run smoke:desktop"
-  ]) {
-    assert.ok(desktopAllRuns.includes(requiredCmd), `verify.yml desktop missing command: ${requiredCmd}`);
-  }
+  assert.equal(electronCache.with.key, "${{ runner.os }}-${{ runner.arch }}-electron-v${{ steps.electron-ver.outputs.version }}");
+  assert.equal(electronCache.with["restore-keys"], undefined, "Electron cache must not use restore-keys");
 
   const winNativeStep = desktop.steps.find((s) => (s.run ?? "").includes("tests/sandbox-kernel.test.mjs"));
   assert.ok(winNativeStep, "verify.yml desktop must run Windows live native sandbox test");
-  assert.equal(winNativeStep.if, "runner.os == 'Windows'");
+  assert.equal(winNativeStep.if, "runner.os == 'Windows' && needs.changes.outputs.run_native_live == 'true'");
   assert.equal(winNativeStep.env.EQUAXIS_REQUIRE_NATIVE_SANDBOX, "1");
+
+  const contentSearchStep = desktop.steps.find((s) => (s.run ?? "").includes("tests/content-search.test.mjs"));
+  assert.ok(contentSearchStep);
+  assert.equal(contentSearchStep.if, "needs.changes.outputs.run_native_live == 'true'");
+  assert.equal(contentSearchStep.env.EQUAXIS_REQUIRE_NATIVE_SEARCH, "1");
+
+  const desktopLint = desktop.steps.find((s) => (s.run ?? "").includes("npm --prefix desktop run lint"));
+  assert.ok(desktopLint && desktopLint.if === "runner.os == 'Linux'", "verify.yml desktop lint runs on Linux only");
+  const desktopTypecheck = desktop.steps.find((s) => (s.run ?? "").includes("npm --prefix desktop run typecheck"));
+  assert.ok(desktopTypecheck && desktopTypecheck.if === "runner.os == 'Linux'", "verify.yml desktop typecheck runs on Linux only");
+
+  const desktopBuildIdx = desktop.steps.findIndex((s) => (s.run ?? "").trim() === "npm --prefix desktop run build");
+  const desktopTestIdx = desktop.steps.findIndex((s) => (s.run ?? "").trim() === "npm --prefix desktop test");
+  assert.ok(desktopBuildIdx !== -1 && desktopTestIdx !== -1 && desktopBuildIdx < desktopTestIdx, "Desktop build must precede Desktop test suite");
+  assert.equal(desktop.steps[desktopTestIdx].env.EQUAXIS_BUNDLE_DIST_DIR, "dist/renderer");
+  assert.equal(desktop.steps[desktopTestIdx].env.EQUAXIS_HUB_PORT, "0");
+
+  const paWebBuild = desktop.steps.find((s) => (s.run ?? "").includes("npm --prefix desktop run build:pa-web"));
+  assert.ok(paWebBuild && paWebBuild.if === "runner.os == 'Linux' && needs.changes.outputs.run_pa == 'true'");
+
+  const packagedSmoke = desktop.steps.find((s) => (s.run ?? "").includes("verify-packaged-layout.mjs --stage-check"));
+  assert.ok(packagedSmoke && packagedSmoke.if === "runner.os == 'Windows' && needs.changes.outputs.run_native_live == 'true'");
+
+  const desktopSmoke = desktop.steps.find((s) => (s.run ?? "").trim() === "npm run smoke:desktop");
+  assert.ok(desktopSmoke && desktopSmoke.if === undefined, "Desktop smoke suite must always run (including renderer_only)");
 
   const playwrightLocate = desktop.steps.find((s) => (s.run ?? "").includes("equaxis-playwright-e2e-results"));
   const playwrightUpload = desktop.steps.find(
@@ -692,7 +800,7 @@ test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, pa-re
   assert.ok(playwrightUpload && (playwrightUpload.if ?? "").includes("failure()"));
   assert.equal(playwrightUpload.with["if-no-files-found"], "ignore");
 
-  // 5.5 pa-relay: 干净环境安装 Worker 依赖、在安装 root 依赖前执行 Relay 类型检查并运行 PA 协议与中继测试
+  // 5. pa-relay: 干净环境安装 Worker 依赖、在安装 root 依赖前执行 Relay 类型检查并运行 PA 协议与中继测试
   const paRelaySetupNode = paRelay.steps.find((s) => (s.uses ?? "").startsWith("actions/setup-node@"));
   assert.ok(paRelaySetupNode, "verify.yml pa-relay must set up Node.js");
   assert.equal(paRelaySetupNode.with["node-version"], "24");
@@ -712,58 +820,200 @@ test("verify.yml configures actionlint, 3-OS core/native/desktop matrices, pa-re
   const paTestIdx = paRelay.steps.findIndex((s) =>
     (s.run ?? "").includes("node --test tests/pa-pairing-and-protocol-v1.test.mjs tests/pa-relay-and-warm-pool.test.mjs")
   );
-  assert.ok(relayCiIdx !== -1, "verify.yml pa-relay must install relay with npm ci");
-  assert.ok(relayTypecheckIdx > relayCiIdx, "verify.yml pa-relay must run relay typecheck after relay npm ci");
-  assert.ok(
-    rootCiIdx > relayTypecheckIdx,
-    "verify.yml pa-relay must run relay typecheck before installing root node_modules to verify isolated environment"
-  );
-  assert.ok(paTestIdx > rootCiIdx, "verify.yml pa-relay must run PA & Relay tests after root npm ci");
+  assert.ok(relayCiIdx !== -1 && relayTypecheckIdx > relayCiIdx && rootCiIdx > relayTypecheckIdx && paTestIdx > rootCiIdx);
   assert.equal(paRelay.steps[paTestIdx].env.EQUAXIS_HUB_PORT, "0");
 
-  // 5.6 mobile-flutter: 使用 SHA 固定 flutter-action，在 mobile/ 执行 lockfile 校验、analyze 与 test
+  // 5.5 mobile-flutter: 使用 SHA 固定 flutter-action，由 run_mobile 独立触发
   const flutterSetup = mobileFlutter.steps.find((s) => (s.uses ?? "").startsWith("subosito/flutter-action@"));
   assert.ok(flutterSetup, "verify.yml mobile-flutter must use subosito/flutter-action");
   assert.equal(flutterSetup.with.channel, "stable");
   assert.equal(flutterSetup.with["flutter-version"], "3.50.1");
   assert.equal(flutterSetup.with.cache, "true");
-
-  const flutterPubGetIdx = mobileFlutter.steps.findIndex((s) =>
-    (s.run ?? "").includes("flutter pub get --enforce-lockfile")
-  );
-  const flutterAnalyzeIdx = mobileFlutter.steps.findIndex((s) =>
-    (s.run ?? "").includes("flutter analyze --no-pub")
-  );
-  const flutterTestIdx = mobileFlutter.steps.findIndex((s) =>
-    (s.run ?? "").includes("flutter test --no-pub")
-  );
-  assert.ok(flutterPubGetIdx !== -1, "verify.yml mobile-flutter must run flutter pub get");
-  assert.ok(flutterAnalyzeIdx > flutterPubGetIdx, "verify.yml mobile-flutter must run flutter analyze after pub get");
-  assert.ok(flutterTestIdx > flutterAnalyzeIdx, "verify.yml mobile-flutter must run flutter test after analyze");
+  const flutterPubGetIdx = mobileFlutter.steps.findIndex((s) => (s.run ?? "").includes("flutter pub get --enforce-lockfile"));
+  const flutterAnalyzeIdx = mobileFlutter.steps.findIndex((s) => (s.run ?? "").includes("flutter analyze --no-pub"));
+  const flutterTestIdx = mobileFlutter.steps.findIndex((s) => (s.run ?? "").includes("flutter test --no-pub"));
+  assert.ok(flutterPubGetIdx !== -1 && flutterAnalyzeIdx > flutterPubGetIdx && flutterTestIdx > flutterAnalyzeIdx);
   for (const idx of [flutterPubGetIdx, flutterAnalyzeIdx, flutterTestIdx]) {
     assert.equal(mobileFlutter.steps[idx]["working-directory"], "mobile");
   }
 
-  // 6. verify-summary: 核对 changes 与 actionlint 成功且 RUN_* 与实际 *_RESULT 严格配对
+  // 5.6 macos-verify: 单机顺序执行 core（按 run_core）与内联 native+desktop（按 run_desktop || run_native）
+  const macCoreTest = macosVerify.steps.find((s) => (s.run ?? "").trim() === "npm test");
+  assert.ok(macCoreTest && macCoreTest.if === "needs.changes.outputs.run_core == 'true'");
+  const macEvalUpload = macosVerify.steps.find((s) => (s.uses ?? "").startsWith("actions/upload-artifact@"));
+  assert.equal(macEvalUpload?.with.name, "eval-benchmark-macos-latest-node-24");
+  const macNativeCache = macosVerify.steps.find((s) => s.id === "native-bin-cache");
+  assert.ok(macNativeCache && macNativeCache.with["restore-keys"] === undefined);
+  assert.equal(macNativeCache.with.key, nativeBinCache.with.key);
+  for (const cargoStep of macosVerify.steps.filter((s) => (s.run ?? "").includes("cargo "))) {
+    assert.equal(cargoStep.shell, undefined, "macos-verify cargo steps must keep default shell");
+  }
+  const macElectronCache = macosVerify.steps.find(
+    (s) => (s.uses ?? "").startsWith("actions/cache@") && (s.with.path ?? "").toLowerCase().includes("electron")
+  );
+  assert.ok(macElectronCache && macElectronCache.with["restore-keys"] === undefined);
+  assert.equal(macElectronCache.with.key, electronCache.with.key);
+  const macBuildIdx = macosVerify.steps.findIndex((s) => (s.run ?? "").trim() === "npm --prefix desktop run build");
+  const macTestIdx = macosVerify.steps.findIndex((s) => (s.run ?? "").trim() === "npm --prefix desktop test");
+  assert.ok(macBuildIdx !== -1 && macTestIdx !== -1 && macBuildIdx < macTestIdx);
+  assert.equal(macosVerify.steps[macTestIdx].env.EQUAXIS_BUNDLE_DIST_DIR, "dist/renderer");
+  assert.ok(macosVerify.steps.some((s) => (s.run ?? "").trim() === "npm run smoke:desktop"));
+
+  // 6. verify-summary: 反向 fail-closed 检查、expected_run 严格同构与实跑 bash 行为验证
   const summaryStep = summary.steps.find((s) => (s.run ?? "").includes("CHANGES_RESULT"));
   assert.ok(summaryStep, "verify-summary must validate changes and upstream job results");
+  assert.equal(summaryStep.env.EVENT_NAME, "${{ github.event_name }}");
   assert.equal(summaryStep.env.CHANGES_RESULT, "${{ needs.changes.result }}");
   assert.equal(summaryStep.env.ACTIONLINT_RESULT, "${{ needs.actionlint.result }}");
+  assert.equal(summaryStep.env.RUN_CHECK, "${{ needs.changes.outputs.run_check }}");
+  assert.equal(summaryStep.env.STATIC_CHECK_RESULT, "${{ needs.static-check.result }}");
   assert.equal(summaryStep.env.RUN_CORE, "${{ needs.changes.outputs.run_core }}");
   assert.equal(summaryStep.env.CORE_RESULT, "${{ needs.core.result }}");
   assert.equal(summaryStep.env.RUN_NATIVE, "${{ needs.changes.outputs.run_native }}");
-  assert.equal(summaryStep.env.NATIVE_RESULT, "${{ needs.native.result }}");
   assert.equal(summaryStep.env.RUN_DESKTOP, "${{ needs.changes.outputs.run_desktop }}");
   assert.equal(summaryStep.env.DESKTOP_RESULT, "${{ needs.desktop.result }}");
   assert.equal(summaryStep.env.RUN_PA, "${{ needs.changes.outputs.run_pa }}");
   assert.equal(summaryStep.env.PA_RELAY_RESULT, "${{ needs.pa-relay.result }}");
+  assert.equal(summaryStep.env.RUN_MOBILE, "${{ needs.changes.outputs.run_mobile }}");
   assert.equal(summaryStep.env.MOBILE_FLUTTER_RESULT, "${{ needs.mobile-flutter.result }}");
+  assert.equal(summaryStep.env.MACOS_VERIFY_RESULT, "${{ needs.macos-verify.result }}");
+  assert.ok(summaryStep.run.includes('if [ "${expected_run}" = "false" ]; then'));
+  assert.ok(summaryStep.run.includes('check_job "static-check" "${RUN_CHECK}" "${STATIC_CHECK_RESULT}"'));
+  assert.ok(summaryStep.run.includes('check_job "core" "${RUN_CORE}" "${CORE_RESULT}"'));
+  assert.ok(summaryStep.run.includes('check_job "desktop" "${RUN_DESKTOP}" "${DESKTOP_RESULT}"'));
   assert.ok(summaryStep.run.includes('check_job "pa-relay" "${RUN_PA}" "${PA_RELAY_RESULT}"'));
-  assert.ok(summaryStep.run.includes('check_job "mobile-flutter" "${RUN_PA}" "${MOBILE_FLUTTER_RESULT}"'));
+  assert.ok(summaryStep.run.includes('check_job "mobile-flutter" "${RUN_MOBILE}" "${MOBILE_FLUTTER_RESULT}"'));
+  assert.ok(summaryStep.run.includes('check_job "macos-verify" "${RUN_MACOS}" "${MACOS_VERIFY_RESULT}"'));
+  assert.ok(summaryStep.run.includes("GITHUB_STEP_SUMMARY"));
+
+  const bashBin = resolveBashBinary();
+  if (bashBin) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-verify-summary-"));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const runSummary = (overrides) => {
+      const summaryFile = path.join(tmpDir, `summary-${Math.random().toString(16).slice(2)}.md`);
+      const env = {
+        PATH: process.env.PATH ?? "",
+        EVENT_NAME: "pull_request",
+        DOCS_ONLY: "false",
+        CHANGES_RESULT: "success",
+        ACTIONLINT_RESULT: "success",
+        RUN_CHECK: "true",
+        STATIC_CHECK_RESULT: "success",
+        RUN_CORE: "true",
+        CORE_RESULT: "success",
+        RUN_NATIVE: "false",
+        RUN_DESKTOP: "true",
+        DESKTOP_RESULT: "success",
+        RUN_PA: "false",
+        PA_RELAY_RESULT: "skipped",
+        RUN_MOBILE: "false",
+        MOBILE_FLUTTER_RESULT: "skipped",
+        MACOS_VERIFY_RESULT: "skipped",
+        GITHUB_STEP_SUMMARY: summaryFile,
+        ...overrides
+      };
+      try {
+        execFileSync(bashBin, ["-c", summaryStep.run], { env, encoding: "utf8", stdio: "pipe", windowsHide: true });
+        return { ok: true, summaryText: fs.existsSync(summaryFile) ? fs.readFileSync(summaryFile, "utf8") : "" };
+      } catch (error) {
+        return {
+          ok: false,
+          status: error?.status,
+          stderr: String(error?.stderr ?? "")
+        };
+      }
+    };
+
+    const prOk = runSummary({});
+    assert.equal(prOk.ok, true, "PR with macOS skipped must succeed");
+    assert.match(prOk.summaryText, /macos-verify/);
+
+    const prDocs = runSummary({
+      DOCS_ONLY: "true",
+      RUN_CHECK: "false",
+      STATIC_CHECK_RESULT: "skipped",
+      RUN_CORE: "false",
+      CORE_RESULT: "skipped",
+      RUN_DESKTOP: "false",
+      DESKTOP_RESULT: "skipped"
+    });
+    assert.equal(prDocs.ok, true);
+    assert.equal(prDocs.summaryText, "", "docs-only PR must not emit macOS deferral notice");
+
+    const emptyExpected = runSummary({ RUN_CORE: "", CORE_RESULT: "skipped" });
+    assert.equal(emptyExpected.ok, false, "empty expected_run must fail-closed when job skipped");
+
+    const unknownExpected = runSummary({ RUN_PA: "maybe", PA_RELAY_RESULT: "skipped" });
+    assert.equal(unknownExpected.ok, false, "unknown expected_run must fail-closed when job skipped");
+
+    const pushMissingMac = runSummary({ EVENT_NAME: "push", MACOS_VERIFY_RESULT: "skipped" });
+    assert.equal(pushMissingMac.ok, false, "push with core/desktop/native must require macos-verify success");
+
+    const pushWithMac = runSummary({ EVENT_NAME: "push", MACOS_VERIFY_RESULT: "success" });
+    assert.equal(pushWithMac.ok, true);
+    assert.equal(pushWithMac.summaryText, "");
+
+    const pushDocs = runSummary({
+      EVENT_NAME: "push",
+      DOCS_ONLY: "true",
+      RUN_CHECK: "false",
+      STATIC_CHECK_RESULT: "skipped",
+      RUN_CORE: "false",
+      CORE_RESULT: "skipped",
+      RUN_DESKTOP: "false",
+      DESKTOP_RESULT: "skipped",
+      MACOS_VERIFY_RESULT: "skipped"
+    });
+    assert.equal(pushDocs.ok, true);
+
+    const pushAmbiguousMac = runSummary({
+      EVENT_NAME: "push",
+      RUN_CORE: "false",
+      CORE_RESULT: "skipped",
+      RUN_DESKTOP: "false",
+      DESKTOP_RESULT: "skipped",
+      RUN_NATIVE: "",
+      MACOS_VERIFY_RESULT: "skipped"
+    });
+    assert.equal(pushAmbiguousMac.ok, false, "push with empty RUN_NATIVE and skipped macos-verify must fail-closed");
+
+    const skippedFailed = runSummary({ RUN_MOBILE: "false", MOBILE_FLUTTER_RESULT: "failure" });
+    assert.equal(skippedFailed.ok, false, "expected-skipped job that failed must fail verify-summary");
+  }
 });
 
-test("classify-changes handles docs-only, mixed desktop/assets, native, workflow, PA/Relay/Mobile/shared-protocol, and fail-closed fallbacks", (t) => {
-  // 纯文档与静态资产（PR 与 push main 均跳过重构建，含 docs/pa/** 与 docs/engineering/**）
+test("classify-changes handles 12-flag routing matrix, rename bypass, and fail-closed fallbacks", (t) => {
+  const flags = (overrides = {}) => ({
+    docs_only: false,
+    run_check: false,
+    run_core: false,
+    run_native: false,
+    native_changed: false,
+    run_desktop: false,
+    run_native_live: false,
+    renderer_only: false,
+    run_pa: false,
+    run_mobile: false,
+    run_codeql_js: false,
+    run_codeql_rust: false,
+    ...overrides
+  });
+  const ALL_RUN = flags({
+    run_check: true,
+    run_core: true,
+    run_native: true,
+    native_changed: true,
+    run_desktop: true,
+    run_native_live: true,
+    run_pa: true,
+    run_mobile: true,
+    run_codeql_js: true,
+    run_codeql_rust: true
+  });
+  const DOCS_ONLY = flags({ docs_only: true });
+
+  // 1. 纯文档与静态资产（含 .gitignore / LICENSE*，不含 CHANGELOG.md / .gitattributes）
   for (const eventName of ["pull_request", "push"]) {
     assert.deepEqual(
       classifyChangedPaths(
@@ -773,171 +1023,397 @@ test("classify-changes handles docs-only, mixed desktop/assets, native, workflow
           "assets/equaxis-logo-dark.svg",
           "docs/guide.md",
           "docs/pa/PA_MOBILE_DEVELOPMENT.md",
-          "docs/engineering/PROTOCOLS_MAP.md"
+          "docs/engineering/PROTOCOLS_MAP.md",
+          ".gitignore",
+          "LICENSE",
+          "LICENSE.md"
         ],
-        {
-          eventName
-        }
+        { eventName }
       ),
-      {
-        docs_only: true,
-        run_core: false,
-        run_native: false,
-        run_desktop: false,
-        run_pa: false,
-        native_changed: false
-      }
+      DOCS_ONLY
     );
   }
-
-  // .pi/** 与 CHANGELOG.md 等不可跳过 CI（fail-closed）
+  assert.equal(isDocOrAssetPath(".gitattributes"), false);
   assert.equal(isDocOrAssetPath("CHANGELOG.md"), false);
   assert.equal(isDocOrAssetPath("./CHANGELOG.md"), false);
   assert.equal(isDocOrAssetPath(".pi/skills/demo.md"), false);
   assert.equal(isDocOrAssetPath("desktop/README.md"), false);
-  assert.deepEqual(classifyChangedPaths(["CHANGELOG.md"], { eventName: "pull_request" }), {
-    docs_only: false,
-    run_core: true,
-    run_native: true,
-    run_desktop: true,
-    run_pa: false,
-    native_changed: false
-  });
-  assert.deepEqual(classifyChangedPaths([".pi/skills/demo.md"], { eventName: "pull_request" }), {
-    docs_only: false,
-    run_core: true,
-    run_native: true,
-    run_desktop: true,
-    run_pa: false,
-    native_changed: false
-  });
+  assert.equal(isDocOrAssetPath("docs/../src/a.mjs"), false);
+  assert.equal(isDocOrAssetPath(null), false);
 
-  // 类似 PR #31：仅改 desktop/ + assets/ + README，需跑 core/native/desktop 但 native_changed=false、run_pa=false
-  assert.deepEqual(
-    classifyChangedPaths(
+  // 2. 精确 12 标志分流矩阵
+  const matrixCases = [
+    [
+      ["desktop/src/renderer/App.tsx"],
+      flags({ run_check: true, run_desktop: true, renderer_only: true, run_codeql_js: true })
+    ],
+    [
       ["README.md", "assets/equaxis-logo-dark.svg", "desktop/src/renderer/components/EquaxisMark.tsx"],
-      { eventName: "pull_request" }
-    ),
-    {
-      docs_only: false,
-      run_core: true,
-      run_native: true,
-      run_desktop: true,
-      run_pa: false,
-      native_changed: false
-    }
-  );
+      flags({ run_check: true, run_desktop: true, renderer_only: true, run_codeql_js: true })
+    ],
+    [
+      ["desktop/src/pa-web/pa-relay-client.ts"],
+      flags({ run_check: true, run_desktop: true, run_native_live: true, run_pa: true, run_codeql_js: true })
+    ],
+    [
+      ["desktop/src/main/index.ts"],
+      flags({ run_check: true, run_desktop: true, run_native_live: true, run_codeql_js: true })
+    ],
+    [
+      ["desktop/src/preload/index.ts"],
+      flags({ run_check: true, run_desktop: true, run_native_live: true, run_codeql_js: true })
+    ],
+    [
+      ["desktop/tests/bundle-size.test.mjs"],
+      flags({ run_check: true, run_desktop: true, run_native_live: true, run_codeql_js: true })
+    ],
+    [
+      ["desktop/src/main/pa-fleet/node-downlink.ts"],
+      flags({ run_check: true, run_desktop: true, run_native_live: true, run_pa: true, run_codeql_js: true })
+    ],
+    [
+      ["desktop/src/main/pa-fleet-manager.ts"],
+      flags({ run_check: true, run_desktop: true, run_native_live: true, run_pa: true, run_codeql_js: true })
+    ],
+    [
+      ["desktop/tests/pa-fleet-manager.test.mjs"],
+      flags({ run_check: true, run_desktop: true, run_native_live: true, run_pa: true, run_codeql_js: true })
+    ],
+    [
+      ["desktop/src/shared/fonts.ts"],
+      flags({ run_check: true, run_core: true, run_desktop: true, run_native_live: true, run_codeql_js: true })
+    ],
+    [
+      ["desktop/src/shared/protocol.ts"],
+      flags({
+        run_check: true,
+        run_core: true,
+        run_desktop: true,
+        run_native_live: true,
+        run_pa: true,
+        run_mobile: true,
+        run_codeql_js: true
+      })
+    ],
+    [
+      ["desktop/src/shared/protocol/pa.ts"],
+      flags({
+        run_check: true,
+        run_core: true,
+        run_desktop: true,
+        run_native_live: true,
+        run_pa: true,
+        run_mobile: true,
+        run_codeql_js: true
+      })
+    ],
+    ...[
+      "desktop/package.json",
+      "desktop/package-lock.json",
+      "desktop/scripts/build.mjs",
+      "desktop/build/icon.png",
+      "desktop/vite.config.ts",
+      "desktop/tsconfig.json",
+      "desktop/index.html",
+      "desktop/eslint.config.mjs",
+      "desktop/playwright.config.ts"
+    ].map((file) => [
+      [file],
+      flags({ run_check: true, run_core: true, run_desktop: true, run_native_live: true, run_codeql_js: true })
+    ]),
+    [
+      ["desktop/vite.pa-web.config.ts"],
+      flags({ run_check: true, run_core: true, run_desktop: true, run_native_live: true, run_pa: true, run_codeql_js: true })
+    ],
+    [
+      ["src/runtime-profiles.mjs"],
+      flags({ run_check: true, run_core: true, run_desktop: true, run_native_live: true, run_codeql_js: true })
+    ],
+    [
+      ["src/pa-relay/uplink.mjs"],
+      flags({ run_check: true, run_core: true, run_desktop: true, run_native_live: true, run_pa: true, run_codeql_js: true })
+    ],
+    [
+      ["src/pa-relay/protocol.mjs"],
+      flags({
+        run_check: true,
+        run_core: true,
+        run_desktop: true,
+        run_native_live: true,
+        run_pa: true,
+        run_mobile: true,
+        run_codeql_js: true
+      })
+    ],
+    [
+      ["packages/memory/dreamer.mjs"],
+      flags({ run_check: true, run_core: true, run_desktop: true, run_native_live: true, run_codeql_js: true })
+    ],
+    [
+      ["packages/protocol/permission.mjs"],
+      flags({
+        run_check: true,
+        run_core: true,
+        run_desktop: true,
+        run_native_live: true,
+        run_pa: true,
+        run_mobile: true,
+        run_codeql_js: true
+      })
+    ],
+    [
+      ["crates/equaxis-native/src/git_engine.rs"],
+      flags({
+        run_check: true,
+        run_native: true,
+        native_changed: true,
+        run_desktop: true,
+        run_native_live: true,
+        run_codeql_rust: true
+      })
+    ],
+    ...[
+      "crates/equaxis-native/Cargo.toml",
+      "crates/equaxis-native/Cargo.lock",
+      "crates/equaxis-native/deny.toml",
+      "crates/equaxis-native/build.rs",
+      "rust-toolchain.toml"
+    ].map((file) => [
+      [file],
+      flags({
+        run_check: true,
+        run_core: true,
+        run_native: true,
+        native_changed: true,
+        run_desktop: true,
+        run_native_live: true,
+        run_codeql_rust: true
+      })
+    ]),
+    [["mobile/lib/models/pa_protocol.dart"], flags({ run_check: true, run_mobile: true })],
+    [["mobile/pubspec.yaml"], flags({ run_check: true, run_mobile: true })],
+    [["relay/src/index.ts"], flags({ run_check: true, run_pa: true, run_codeql_js: true })],
+    [["./relay\\src\\pairing.ts"], flags({ run_check: true, run_pa: true, run_codeql_js: true })],
+    [["relay/package.json"], flags({ run_check: true, run_pa: true, run_codeql_js: true })],
+    [["relay/package-lock.json"], flags({ run_check: true, run_pa: true, run_codeql_js: true })],
+    [["relay/tsconfig.json"], flags({ run_check: true, run_pa: true, run_codeql_js: true })],
+    [["relay/README.md"], flags({ run_check: true, run_pa: true })],
+    [["relay/wrangler.jsonc"], flags({ run_check: true, run_pa: true })],
+    // 混合路径逻辑或合并 + renderer_only 收缩
+    [
+      ["desktop/src/renderer/App.tsx", "desktop/src/main/index.ts"],
+      flags({ run_check: true, run_desktop: true, run_native_live: true, run_codeql_js: true })
+    ],
+    [
+      ["desktop/src/renderer/App.tsx", "mobile/lib/main.dart"],
+      flags({ run_check: true, run_desktop: true, run_mobile: true, run_codeql_js: true })
+    ],
+    [
+      ["crates/equaxis-native/src/lib.rs", "relay/README.md"],
+      flags({
+        run_check: true,
+        run_native: true,
+        native_changed: true,
+        run_desktop: true,
+        run_native_live: true,
+        run_pa: true,
+        run_codeql_rust: true
+      })
+    ],
+    [
+      ["docs/pa/PA_MOBILE_DEVELOPMENT.md", "packages/protocol/secrets.mjs"],
+      flags({
+        run_check: true,
+        run_core: true,
+        run_desktop: true,
+        run_native_live: true,
+        run_pa: true,
+        run_mobile: true,
+        run_codeql_js: true
+      })
+    ]
+  ];
 
-  // 改动 Rust native 源码：native_changed=true（强制编译与测试），run_pa=false
-  assert.deepEqual(
-    classifyChangedPaths(["crates/equaxis-native/src/git_engine.rs"], { eventName: "pull_request" }),
-    {
-      docs_only: false,
-      run_core: true,
-      run_native: true,
-      run_desktop: true,
-      run_pa: false,
-      native_changed: true
+  for (const [paths, expected] of matrixCases) {
+    const actual = classifyChangedPaths(paths, { eventName: "pull_request" });
+    assert.deepEqual(actual, expected, `mismatch for ${JSON.stringify(paths)}`);
+    if (actual.run_native || actual.native_changed) {
+      assert.equal(actual.run_desktop, true, `native flag requires run_desktop for ${JSON.stringify(paths)}`);
     }
-  );
-
-  // 改动 verify.yml 或 classify-changes.mjs：native_changed=true 且 run_pa=true（全量流水线与 PA/Flutter 复验）
-  for (const ciFile of [".github/workflows/verify.yml", ".github/scripts/classify-changes.mjs"]) {
-    assert.deepEqual(classifyChangedPaths([ciFile], { eventName: "pull_request" }), {
-      docs_only: false,
-      run_core: true,
-      run_native: true,
-      run_desktop: true,
-      run_pa: true,
-      native_changed: true
-    });
   }
 
-  // 改动其他非 PA 工作流文件（如 pr.yml）：native_changed=true 但 run_pa=false
-  assert.deepEqual(classifyChangedPaths([".github/workflows/pr.yml"], { eventName: "pull_request" }), {
-    docs_only: false,
-    run_core: true,
-    run_native: true,
-    run_desktop: true,
-    run_pa: false,
-    native_changed: true
-  });
-
-  // PA / Relay / Mobile / 共享协议变更：触发 run_pa=true（含 Windows 反斜杠与 ./ 前缀路径归一化）
-  const paTriggerCases = [
-    "mobile/lib/models/pa_protocol.dart",
-    "mobile/pubspec.yaml",
+  // 3. isPaOrSharedProtocolPath 与 run_pa/mobile 解耦
+  assert.equal(isPaOrSharedProtocolPath("mobile/pubspec.yaml"), false);
+  for (const paPath of [
     "relay/src/index.ts",
-    "relay/package-lock.json",
+    "./relay\\src\\pairing.ts",
     "src/pa-relay/protocol.mjs",
     "desktop/src/shared/protocol/pa.ts",
+    "desktop/src/shared/protocol.ts",
     "desktop/src/pa-web/pa-relay-client.ts",
     "desktop/src/main/pa-fleet/node-downlink.ts",
     "desktop/src/main/pa-fleet-manager.ts",
     "packages/protocol/permission.mjs",
+    "desktop/tests/pa-fleet-manager.test.mjs",
     "tests/pa-pairing-and-protocol-v1.test.mjs",
-    "./relay\\src\\pairing.ts"
-  ];
-  for (const triggerPath of paTriggerCases) {
-    assert.equal(isPaOrSharedProtocolPath(triggerPath), true, `${triggerPath} must trigger run_pa`);
-    assert.deepEqual(classifyChangedPaths([triggerPath], { eventName: "pull_request" }), {
-      docs_only: false,
-      run_core: true,
-      run_native: true,
-      run_desktop: true,
-      run_pa: true,
-      native_changed: false
-    });
+    ".github/workflows/verify.yml",
+    ".github/scripts/classify-changes.mjs"
+  ]) {
+    assert.equal(isPaOrSharedProtocolPath(paPath), true, `${paPath} must be treated as PA/shared-protocol`);
   }
 
-  // 混合文档与共享协议变更：docs_only=false 且 run_pa=true
-  assert.deepEqual(
-    classifyChangedPaths(["docs/pa/PA_MOBILE_DEVELOPMENT.md", "packages/protocol/secrets.mjs"], {
-      eventName: "push"
-    }),
-    {
-      docs_only: false,
-      run_core: true,
-      run_native: true,
-      run_desktop: true,
-      run_pa: true,
-      native_changed: false
-    }
-  );
-
-  // workflow_dispatch 与空列表/null 均 fail-closed 全量执行
+  // 4. 严格 fail-closed 兜底（未知路径、配置根文件、.github/**、.pi/**、scripts/**、tests/**、.gitattributes、CHANGELOG.md、异常输入、schedule/workflow_dispatch）
+  for (const failClosedPath of [
+    ".gitattributes",
+    "CHANGELOG.md",
+    ".github/workflows/verify.yml",
+    ".github/workflows/pr.yml",
+    ".github/workflows/codeql.yml",
+    ".github/scripts/classify-changes.mjs",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    ".nvmrc",
+    ".pi/skills/demo.md",
+    "scripts/check-types.mjs",
+    "tests/ci-workflows.test.mjs",
+    "tests/pa-pairing-and-protocol-v1.test.mjs",
+    "desktop/README.md",
+    "desktop/public/logo.png",
+    "deploy/Dockerfile.hub",
+    "unknown-top-level/file.txt",
+    "docs/../src/a.mjs",
+    "src/"
+  ]) {
+    assert.deepEqual(
+      classifyChangedPaths([failClosedPath], { eventName: "pull_request" }),
+      ALL_RUN,
+      `${failClosedPath} must fail-closed to ALL_RUN`
+    );
+  }
   for (const args of [
+    [["README.md", "unknown.txt"], { eventName: "pull_request" }],
+    [["desktop/src/renderer/App.tsx", ".gitattributes"], { eventName: "pull_request" }],
+    [["README.md", null], { eventName: "pull_request" }],
+    [[123], { eventName: "pull_request" }],
+    [["README.md", ""], { eventName: "pull_request" }],
     [["README.md"], { eventName: "workflow_dispatch" }],
+    [["README.md"], { eventName: "schedule" }],
     [[], { eventName: "pull_request" }],
     [null, { eventName: "push" }]
   ]) {
-    assert.deepEqual(classifyChangedPaths(args[0], args[1]), {
-      docs_only: false,
-      run_core: true,
-      run_native: true,
-      run_desktop: true,
-      run_pa: true,
-      native_changed: true
-    });
+    assert.deepEqual(classifyChangedPaths(args[0], args[1]), ALL_RUN, `must fail-closed for ${JSON.stringify(args)}`);
   }
 
-  // CLI 真实输出到 GITHUB_OUTPUT（workflow_dispatch 必须写入 run_pa=true）
+  // 5. CLI 真实输出到 GITHUB_OUTPUT（校验全部 12 个键）
+  const scriptPath = path.join(repoRoot, ".github", "scripts", "classify-changes.mjs");
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-classify-cli-"));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
-  const outputPath = path.join(tmpDir, "github-output.txt");
-  execFileSync(process.execPath, [path.join(repoRoot, ".github", "scripts", "classify-changes.mjs")], {
-    cwd: repoRoot,
+  const parseOutputs = (raw) =>
+    Object.fromEntries(
+      raw
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => line.split("="))
+    );
+  for (const eventName of ["workflow_dispatch", "schedule"]) {
+    const outputPath = path.join(tmpDir, `gh-out-${eventName}.txt`);
+    execFileSync(process.execPath, [scriptPath], {
+      cwd: repoRoot,
+      env: { ...process.env, GITHUB_EVENT_NAME: eventName, GITHUB_OUTPUT: outputPath },
+      encoding: "utf8",
+      windowsHide: true
+    });
+    const parsed = parseOutputs(fs.readFileSync(outputPath, "utf8"));
+    assert.deepEqual(Object.keys(parsed).sort(), Object.keys(ALL_RUN).sort());
+    for (const [k, v] of Object.entries(ALL_RUN)) {
+      assert.equal(parsed[k], v ? "true" : "false", `${eventName} ${k}`);
+    }
+  }
+
+  // 6. 真实 git 重命名绕过回归（src/a.mjs -> docs/a.md 100% 相似度不得误判 docs_only）
+  const gitRepo = path.join(tmpDir, "rename-repo");
+  fs.mkdirSync(path.join(gitRepo, "src"), { recursive: true });
+  fs.mkdirSync(path.join(gitRepo, "docs"), { recursive: true });
+  const git = (args) =>
+    execFileSync("git", args, {
+      cwd: gitRepo,
+      encoding: "utf8",
+      windowsHide: true,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "ci-test",
+        GIT_AUTHOR_EMAIL: "ci-test@example.com",
+        GIT_COMMITTER_NAME: "ci-test",
+        GIT_COMMITTER_EMAIL: "ci-test@example.com"
+      }
+    }).trim();
+  git(["init", "-b", "main"]);
+  git(["config", "diff.renames", "true"]);
+  fs.writeFileSync(path.join(gitRepo, "src", "a.mjs"), "export const sentinel = 'rename-bypass-test';\n", "utf8");
+  git(["add", "."]);
+  git(["commit", "-m", "init"]);
+  const baseSha = git(["rev-parse", "HEAD"]);
+
+  git(["checkout", "-b", "feat-rename"]);
+  git(["mv", "src/a.mjs", "docs/a.md"]);
+  git(["commit", "-m", "rename src to docs"]);
+  const headSha = git(["rev-parse", "HEAD"]);
+
+  // push 分支 (before..head)
+  const pushOut = path.join(tmpDir, "rename-push.txt");
+  execFileSync(process.execPath, [scriptPath], {
+    cwd: gitRepo,
     env: {
       ...process.env,
-      GITHUB_EVENT_NAME: "workflow_dispatch",
-      GITHUB_OUTPUT: outputPath
+      GITHUB_EVENT_NAME: "push",
+      PUSH_BEFORE_SHA: baseSha,
+      GITHUB_SHA: headSha,
+      GITHUB_OUTPUT: pushOut
     },
-    encoding: "utf8"
+    encoding: "utf8",
+    windowsHide: true
   });
-  const ghOut = fs.readFileSync(outputPath, "utf8");
-  assert.match(ghOut, /^docs_only=false$/m);
-  assert.match(ghOut, /^run_pa=true$/m);
-  assert.match(ghOut, /^native_changed=true$/m);
+  const pushFlags = parseOutputs(fs.readFileSync(pushOut, "utf8"));
+  assert.equal(pushFlags.docs_only, "false", "push rename src->docs must not bypass docs_only");
+  assert.equal(pushFlags.run_core, "true");
+  assert.equal(pushFlags.run_codeql_js, "true");
+
+  // pull_request 无 merge commit (PR_BASE_SHA...HEAD)
+  const prOut = path.join(tmpDir, "rename-pr.txt");
+  execFileSync(process.execPath, [scriptPath], {
+    cwd: gitRepo,
+    env: {
+      ...process.env,
+      GITHUB_EVENT_NAME: "pull_request",
+      PR_BASE_SHA: baseSha,
+      GITHUB_OUTPUT: prOut
+    },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  const prFlags = parseOutputs(fs.readFileSync(prOut, "utf8"));
+  assert.equal(prFlags.docs_only, "false", "PR rename src->docs must not bypass docs_only");
+  assert.equal(prFlags.run_core, "true");
+
+  // pull_request 合成 merge commit (HEAD^1 HEAD)
+  git(["checkout", "main"]);
+  git(["merge", "--no-ff", "feat-rename", "-m", "merge feat-rename"]);
+  const prMergeOut = path.join(tmpDir, "rename-pr-merge.txt");
+  execFileSync(process.execPath, [scriptPath], {
+    cwd: gitRepo,
+    env: {
+      ...process.env,
+      GITHUB_EVENT_NAME: "pull_request",
+      GITHUB_OUTPUT: prMergeOut
+    },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  const prMergeFlags = parseOutputs(fs.readFileSync(prMergeOut, "utf8"));
+  assert.equal(prMergeFlags.docs_only, "false", "PR merge-commit rename src->docs must not bypass docs_only");
+  assert.equal(prMergeFlags.run_core, "true");
 });
 
 test("relay/package-lock.json and mobile/pubspec.lock lock Worker and Flutter dependencies", () => {
@@ -1454,15 +1930,20 @@ test("repository manifests stay version-aligned and scripts/equaxis.mjs retains 
 
 test("verify.yml delegates file size warning gate to npm run check and check-file-size.mjs supports --json and --strict", () => {
   const { "verify.yml": verify } = loadAllWorkflows();
-  const { core } = verify.jobs;
+  const { "static-check": staticCheck, core } = verify.jobs;
 
-  const checkStep = core.steps.find((s) => (s.run ?? "").includes("npm run check"));
-  assert.ok(checkStep, "verify.yml core must run npm run check");
-  assert.equal(checkStep.if, undefined, "verify.yml npm run check must run on all OSes");
+  const checkStep = staticCheck.steps.find((s) => (s.run ?? "").includes("npm run check"));
+  assert.ok(checkStep, "verify.yml static-check must run npm run check");
+  assert.equal(checkStep.if, undefined, "verify.yml static-check npm run check must run unconditionally in static-check");
   assert.equal(
-    core.steps.some((s) => (s.run ?? "").includes("node scripts/check-file-size.mjs")),
+    core.steps.some((s) => (s.run ?? "").includes("npm run check")),
     false,
-    "verify.yml core must not keep a duplicate check-file-size.mjs step"
+    "verify.yml core must not duplicate npm run check after extraction to static-check"
+  );
+  assert.equal(
+    staticCheck.steps.some((s) => (s.run ?? "").includes("node scripts/check-file-size.mjs")),
+    false,
+    "verify.yml static-check must not keep a duplicate check-file-size.mjs step"
   );
 
   const scriptPath = path.join(repoRoot, "scripts", "check-file-size.mjs");
@@ -1524,32 +2005,78 @@ test("security.yml configures PR dependency review and scheduled dual-side npm/c
 
   assert.equal(auditDeny.if, "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'");
   assert.equal(auditDeny.runsOn, "ubuntu-latest");
+  const auditSetupNode = auditDeny.steps.find((s) => (s.uses ?? "").startsWith("actions/setup-node@"));
+  assert.ok(auditSetupNode, "security.yml audit-and-deny must set up Node.js");
+  assert.equal(auditSetupNode.with.cache, undefined, "security.yml audit-and-deny must not configure unused cache: npm");
+  assert.equal(auditSetupNode.with["cache-dependency-path"], undefined);
   const auditRuns = auditDeny.steps.map((s) => s.run ?? "").join("\n");
   assert.ok(auditRuns.includes("npm audit --audit-level=high"));
   assert.ok(auditRuns.includes("npm --prefix desktop audit --audit-level=high"));
+  assert.ok(auditRuns.includes("npm --prefix relay audit --audit-level=high"));
   const installStep = auditDeny.steps.find((s) => (s.uses ?? "").startsWith("taiki-e/install-action@"));
   assert.ok(installStep, "security.yml audit-and-deny must install cargo-audit and cargo-deny");
   assert.ok((installStep.with.tool ?? "").includes("cargo-audit"));
   assert.ok((installStep.with.tool ?? "").includes("cargo-deny"));
   assert.ok(auditRuns.includes("cargo audit -f crates/equaxis-native/Cargo.lock"));
-  assert.ok(auditRuns.includes("cargo deny --manifest-path crates/equaxis-native/Cargo.toml check licenses bans"));
+  assert.ok(auditRuns.includes("cargo deny --manifest-path crates/equaxis-native/Cargo.toml check licenses bans sources"));
 });
 
-test("codeql.yml configures JS/TS & Rust matrix, least-privilege permissions, and explicit cargo check", () => {
+test("dependabot.yml covers root, desktop, relay npm, mobile pub, cargo, and github-actions with open-pull-requests-limit 0", () => {
+  const raw = fs.readFileSync(path.join(repoRoot, ".github", "dependabot.yml"), "utf8");
+  assert.match(raw, /^version:\s*2/m);
+  const blocks = raw
+    .split(/\r?\n(?=\s*-\s+package-ecosystem:)/)
+    .filter((chunk) => /^\s*-\s+package-ecosystem:/.test(chunk));
+  assert.equal(blocks.length, 6, `expected 6 dependabot update entries (got ${blocks.length})`);
+  const entries = blocks.map((block) => ({
+    ecosystem: /package-ecosystem:\s*["']([^"']+)["']/.exec(block)?.[1] ?? "",
+    directory: /directory:\s*["']([^"']+)["']/.exec(block)?.[1] ?? "",
+    interval: /interval:\s*["']([^"']+)["']/.exec(block)?.[1] ?? "",
+    limit: /open-pull-requests-limit:\s*(\d+)/.exec(block)?.[1] ?? ""
+  }));
+  for (const entry of entries) {
+    assert.equal(entry.interval, "weekly", `dependabot ${entry.ecosystem}:${entry.directory} must be weekly`);
+    assert.equal(entry.limit, "0", `dependabot ${entry.ecosystem}:${entry.directory} must set open-pull-requests-limit: 0`);
+  }
+  assert.deepEqual(
+    entries.map((e) => `${e.ecosystem}:${e.directory}`).sort(),
+    ["cargo:/crates/equaxis-native", "github-actions:/", "npm:/", "npm:/desktop", "npm:/relay", "pub:/mobile"]
+  );
+});
+
+test("codeql.yml configures read-only changes routing, JS/TS & Rust dynamic matrix, least-privilege permissions, and explicit cargo check", (t) => {
   const { "codeql.yml": codeql } = loadAllWorkflows();
   assert.deepEqual(codeql.permissions, { contents: "read" });
   assert.match(codeql.raw, /branches:\s*\[main,\s*master\]/);
   assert.match(codeql.raw, /schedule:/);
   assert.match(codeql.raw, /workflow_dispatch:/);
+  assert.deepEqual(Object.keys(codeql.jobs), ["changes", "analyze"]);
 
-  const { analyze } = codeql.jobs;
-  assert.ok(analyze, "codeql.yml must define analyze job");
+  const { changes, analyze } = codeql.jobs;
+  assert.deepEqual(changes.permissions, { contents: "read" });
+  assert.equal(changes.permissions["security-events"], undefined, "codeql changes job must remain read-only");
+  assert.equal(changes.runsOn, "ubuntu-latest");
+  assert.equal(changes.timeoutMinutes, 5);
+  assert.deepEqual(Object.keys(changes.outputs).sort(), ["languages", "run_codeql_js", "run_codeql_rust"]);
+  const changesCheckout = changes.steps.find((s) => (s.uses ?? "").startsWith("actions/checkout@"));
+  assert.equal(changesCheckout?.with["fetch-depth"], "0");
+  const classifyStep = changes.steps.find((s) => (s.run ?? "").includes("node .github/scripts/classify-changes.mjs"));
+  assert.ok(classifyStep);
+  assert.equal(classifyStep.env.PR_BASE_SHA, "${{ github.event.pull_request.base.sha }}");
+  assert.equal(classifyStep.env.PUSH_BEFORE_SHA, "${{ github.event.before }}");
+
+  assert.deepEqual(analyze.needs, ["changes"]);
+  assert.equal(analyze.if.includes("matrix."), false, "codeql analyze job.if must not reference matrix context");
+  assert.equal(
+    analyze.if,
+    "github.event_name != 'pull_request' || needs.changes.outputs.run_codeql_js != 'false' || needs.changes.outputs.run_codeql_rust != 'false'"
+  );
   assert.deepEqual(analyze.permissions, {
     actions: "read",
     contents: "read",
     "security-events": "write"
   });
-  assert.deepEqual(analyze.matrixLanguage, ["javascript-typescript", "rust"]);
+  assert.equal(analyze.matrixLanguageRaw, "${{ fromJSON(needs.changes.outputs.languages) }}");
 
   const initIdx = analyze.steps.findIndex((s) => (s.uses ?? "").startsWith("github/codeql-action/init@"));
   const rustBuildIdx = analyze.steps.findIndex(
@@ -1566,6 +2093,40 @@ test("codeql.yml configures JS/TS & Rust matrix, least-privilege permissions, an
     false,
     "codeql.yml must not rely on autobuild when root has no Cargo.toml"
   );
+
+  const langStep = changes.steps.find((s) => s.id === "languages");
+  assert.ok(langStep && langStep.shell === "bash");
+  const bashBin = resolveBashBinary();
+  if (bashBin) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eq-codeql-lang-"));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const evalLangs = (eventName, runJs, runRust) => {
+      const outFile = path.join(tmpDir, `out-${Math.random().toString(16).slice(2)}.txt`);
+      execFileSync(bashBin, ["-c", langStep.run], {
+        env: {
+          PATH: process.env.PATH ?? "",
+          EVENT_NAME: eventName,
+          RUN_JS: runJs,
+          RUN_RUST: runRust,
+          GITHUB_OUTPUT: outFile
+        },
+        encoding: "utf8",
+        windowsHide: true
+      });
+      const line = fs.readFileSync(outFile, "utf8").trim();
+      assert.ok(line.startsWith("languages="));
+      return JSON.parse(line.slice("languages=".length));
+    };
+    assert.deepEqual(evalLangs("push", "false", "false"), ["javascript-typescript", "rust"]);
+    assert.deepEqual(evalLangs("schedule", "false", "false"), ["javascript-typescript", "rust"]);
+    assert.deepEqual(evalLangs("pull_request", "true", "false"), ["javascript-typescript"]);
+    assert.deepEqual(evalLangs("pull_request", "false", "true"), ["rust"]);
+    assert.deepEqual(evalLangs("pull_request", "true", "true"), ["javascript-typescript", "rust"]);
+    assert.deepEqual(evalLangs("pull_request", "false", "false"), []);
+    assert.deepEqual(evalLangs("pull_request", "", "false"), ["javascript-typescript"]);
+    assert.deepEqual(evalLangs("pull_request", "false", ""), ["rust"]);
+    assert.deepEqual(evalLangs("pull_request", "", ""), ["javascript-typescript", "rust"]);
+  }
 });
 
 test("bump-pi.yml hardens token resolution, prevents input injection, avoids continue-on-error, and stages docs/contracts", () => {

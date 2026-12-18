@@ -17,8 +17,53 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run_codeql_js: ${{ steps.classify.outputs.run_codeql_js }}
+      run_codeql_rust: ${{ steps.classify.outputs.run_codeql_rust }}
+      languages: ${{ steps.languages.outputs.languages }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: classify
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: node .github/scripts/classify-changes.mjs
+
+      - name: Compute CodeQL language matrix
+        id: languages
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_JS: ${{ steps.classify.outputs.run_codeql_js }}
+          RUN_RUST: ${{ steps.classify.outputs.run_codeql_rust }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo 'languages=["javascript-typescript","rust"]' >> "${GITHUB_OUTPUT}"
+          elif [ "${RUN_JS}" != "false" ] && [ "${RUN_RUST}" != "false" ]; then
+            echo 'languages=["javascript-typescript","rust"]' >> "${GITHUB_OUTPUT}"
+          elif [ "${RUN_JS}" != "false" ]; then
+            echo 'languages=["javascript-typescript"]' >> "${GITHUB_OUTPUT}"
+          elif [ "${RUN_RUST}" != "false" ]; then
+            echo 'languages=["rust"]' >> "${GITHUB_OUTPUT}"
+          else
+            echo 'languages=[]' >> "${GITHUB_OUTPUT}"
+          fi
+
   analyze:
     name: Analyze (${{ matrix.language }})
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.run_codeql_js != 'false' || needs.changes.outputs.run_codeql_rust != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -28,12 +73,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [javascript-typescript, rust]
+        language: ${{ fromJSON(needs.changes.outputs.languages) }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
 
@@ -42,6 +87,6 @@ jobs:
         run: cargo check --manifest-path crates/equaxis-native/Cargo.toml
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:${{ matrix.language }}"
