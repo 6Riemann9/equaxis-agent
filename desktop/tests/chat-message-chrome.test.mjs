@@ -282,17 +282,19 @@ test("MessageRow 与 ChatMessageItem：头部去重、可读短名、轻思考�
     );
 
     for (const html of [threadHtml, chatHtml]) {
-      // 可读模型短名 + 完整原始路由放在 title
-      assert.ok(html.includes(">DeepSeek V4.1 Flash<"));
-      assert.ok(html.includes('title="magpie/auto/deepseek-v4.1-flash"'));
-      assert.equal(html.includes("· magpie/auto/deepseek-v4.1-flash"), false);
+      // 模型名、路由、token、缓存、费用与时间统一收拢到底栏信息图标提示中，头部仅保留折叠开关
+      const infoHtml =
+        html.match(/<span[^>]*data-testid="assistant-msg-meta-info"[^>]*>[\s\S]*?<\/span>/)?.[0] ??
+        "";
+      assert.ok(infoHtml.includes("DeepSeek V4.1 Flash"));
+      assert.ok(infoHtml.includes("magpie/auto/deepseek-v4.1-flash"));
+      assert.ok(infoHtml.includes("5.9k tok"));
+      assert.ok(infoHtml.includes("cache_read 4,500 (79%)"));
+      assert.ok(infoHtml.includes("$0.002427"));
+      assert.ok(html.includes('data-testid="assistant-reply-collapse-btn"'));
       // 头部不再重复渲染复制按钮（仅保留底部 assistant-msg-copy-btn）
       assert.equal(html.split('data-testid="assistant-msg-copy-btn"').length - 1, 1);
       assert.equal(html.includes(">复制<"), false);
-      // 头部统一显示 HH:mm（不带秒数），底栏不再重复相对时间
-      assert.ok(html.includes('data-testid="assistant-msg-timestamp"'));
-      assert.ok(html.includes(">09:05<"));
-      assert.equal(html.includes("09:05:42</span"), false);
       // 轻思考折叠开关内联进头部，不渲染独立 assistant-work-fold 容器，保留右向箭头
       assert.ok(html.includes('data-testid="assistant-work-fold-toggle"'));
       assert.equal(html.includes('data-testid="assistant-work-fold"'), false);
@@ -300,26 +302,7 @@ test("MessageRow 与 ChatMessageItem：头部去重、可读短名、轻思考�
         html.match(/data-testid="assistant-work-fold-toggle"[\s\S]*?<\/button>/)?.[0] ?? "";
       assert.ok(toggleHtml.includes("-rotate-90"));
       assert.ok(toggleHtml.includes("思考过程"));
-      // usage-pill 仅显露紧凑 token 数，cache 命中率与精确费用收进 title
-      const pillHtml =
-        html.match(/<span[^>]*data-testid="assistant-msg-usage-pill"[^>]*>[\s\S]*?<\/span>/)?.[0] ??
-        "";
-      assert.ok(pillHtml.includes(">5.9k tok<"));
-      assert.equal(pillHtml.includes("cache</span>"), false);
-      assert.equal(pillHtml.includes("$0.002427</span>"), false);
-      assert.ok(pillHtml.includes("cache_read 4,500 (79%)"));
-      assert.ok(pillHtml.includes("$0.002427"));
     }
-
-    // 首条/切模型时模型名常驻；连续同模型时默认 opacity-0 直到 hover
-    const firstModelSpan =
-      threadHtml.match(/<span[^>]*data-testid="assistant-msg-model-label"[^>]*>/)?.[0] ?? "";
-    const sameModelSpan =
-      chatHtml.match(/<span[^>]*data-testid="assistant-msg-model-label"[^>]*>/)?.[0] ?? "";
-    assert.ok(firstModelSpan.includes("opacity-100"));
-    assert.ok(firstModelSpan.includes("transition-[color,opacity]"));
-    assert.ok(sameModelSpan.includes("opacity-0"));
-    assert.ok(sameModelSpan.includes("group-hover:opacity-100"));
 
     // 底栏可见度：历史 opacity-0，最新 opacity-85，pinned opacity-100
     const historyBar =
@@ -394,9 +377,11 @@ test("MessageRow 与 ChatMessageItem：头部去重、可读短名、轻思考�
       })
     );
     for (const html of [singleThreadHtml, singleChatHtml]) {
-      assert.ok(html.includes(">DeepSeek V4.1 Flash<"));
+      const infoHtml =
+        html.match(/<span[^>]*data-testid="assistant-msg-meta-info"[^>]*>[\s\S]*?<\/span>/)?.[0] ??
+        "";
+      assert.ok(infoHtml.includes("DeepSeek V4.1 Flash"));
       assert.equal(html.includes(">复制<"), false);
-      assert.ok(html.includes(">09:05<"));
     }
 
     // 搜索命中轻思考正文时应自动退出内联态并展开完整工作面板

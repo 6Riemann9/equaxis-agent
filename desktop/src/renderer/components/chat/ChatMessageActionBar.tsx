@@ -1,6 +1,6 @@
 import { estimatedCost } from "../../lib/usage-format";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, GitFork, Pencil, Pin, RotateCcw, Send, Square, Volume2, X } from "lucide-react";
+import { Check, Copy, GitFork, Info, Pencil, Pin, RotateCcw, Send, Square, Volume2, X } from "lucide-react";
 import { formatCompactMessageDate } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
 import { formatReadableModelLabel } from "../../lib/model-identity";
@@ -250,7 +250,6 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
   copyText,
   locale,
   modelLabel,
-  sameModelAsPrevious = false,
   pinned = false,
   isLatest = false,
   disabledActions = false,
@@ -353,72 +352,58 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           <Pin className="h-3.5 w-3.5" />
         </button>
       )}
-      {usage && Number(usage.totalTokens) > 0 && (() => {
-        const inputTok = Math.max(0, Number(usage.inputTokens) || 0);
-        const outputTok = Math.max(0, Number(usage.outputTokens) || 0);
-        const cacheReadTok = Math.max(0, Number(usage.cacheReadTokens) || 0);
-        const cacheWriteTok = Math.max(0, Number(usage.cacheWriteTokens) || 0);
-        const totalTok = Math.max(0, Number(usage.totalTokens) || 0);
-        const denom = inputTok + cacheReadTok + cacheWriteTok;
-        const hitPct =
-          denom > 0 && (cacheReadTok > 0 || cacheWriteTok > 0)
-            ? Math.round((cacheReadTok / denom) * 100)
-            : null;
-        const cacheReadLabel =
-          cacheReadTok > 0
-            ? `cache_read ${cacheReadTok.toLocaleString()}${hitPct !== null ? ` (${hitPct}%)` : ""}`
-            : "";
-        const tooltip = [
-          `in ${inputTok.toLocaleString()}`,
-          `out ${outputTok.toLocaleString()}`,
-          cacheReadLabel,
-          cacheWriteTok > 0 ? `cache_write ${cacheWriteTok.toLocaleString()}` : "",
-          hitPct !== null && cacheReadTok === 0 ? `cache ${hitPct}%` : "",
-          typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd) && usage.costUsd > 0
-            ? t("sx.models.estimatedCost", { cost: estimatedCost(usage.costUsd) })
-            : ""
-        ]
-          .filter(Boolean)
-          .join(" · ");
+      {(() => {
+        const hasUsage = Boolean(usage && Number(usage.totalTokens) > 0);
+        const infoParts: string[] = [];
+        if (readableModel) {
+          infoParts.push(rawModel && rawModel !== readableModel ? `${readableModel} (${rawModel})` : readableModel);
+        }
+        if (hasUsage && usage) {
+          const inputTok = Math.max(0, Number(usage.inputTokens) || 0);
+          const outputTok = Math.max(0, Number(usage.outputTokens) || 0);
+          const cacheReadTok = Math.max(0, Number(usage.cacheReadTokens) || 0);
+          const cacheWriteTok = Math.max(0, Number(usage.cacheWriteTokens) || 0);
+          const totalTok = Math.max(0, Number(usage.totalTokens) || 0);
+          const denom = inputTok + cacheReadTok + cacheWriteTok;
+          const hitPct =
+            denom > 0 && (cacheReadTok > 0 || cacheWriteTok > 0)
+              ? Math.round((cacheReadTok / denom) * 100)
+              : null;
+          const cacheReadLabel =
+            cacheReadTok > 0
+              ? `cache_read ${cacheReadTok.toLocaleString()}${hitPct !== null ? ` (${hitPct}%)` : ""}`
+              : "";
+          const usageDetail = [
+            `${formatCompactTokens(totalTok)} tok`,
+            `in ${inputTok.toLocaleString()}`,
+            `out ${outputTok.toLocaleString()}`,
+            cacheReadLabel,
+            cacheWriteTok > 0 ? `cache_write ${cacheWriteTok.toLocaleString()}` : "",
+            hitPct !== null && cacheReadTok === 0 ? `cache ${hitPct}%` : "",
+            typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd) && usage.costUsd > 0
+              ? t("sx.models.estimatedCost", { cost: estimatedCost(usage.costUsd) })
+              : ""
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          infoParts.push(usageDetail);
+        }
+        if (fullTime || compactTime) {
+          infoParts.push(fullTime || compactTime);
+        }
+        const metaTooltip = infoParts.join("\n");
+        if (!metaTooltip) return null;
         return (
           <span
-            data-testid="assistant-msg-usage-pill"
-            title={tooltip}
-            className="ml-1.5 inline-flex cursor-default items-center text-[11px] tabular-nums text-[var(--text-muted)] transition-colors hover:text-[var(--text-secondary)]"
+            data-testid="assistant-msg-meta-info"
+            title={metaTooltip}
+            aria-label={metaTooltip}
+            className="inline-flex h-6 w-6 cursor-default items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            {formatCompactTokens(totalTok)} tok
+            <Info className="h-3.5 w-3.5" />
           </span>
         );
       })()}
-      {(readableModel || compactTime) && (
-        <span className="ml-2 inline-flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
-          {readableModel && (
-            <span
-              data-testid="assistant-msg-model-label"
-              title={rawModel || readableModel}
-              className={`max-w-[260px] truncate transition-[color,opacity] duration-150 group-hover:text-[var(--text-secondary)] ${
-                sameModelAsPrevious
-                  ? "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
-                  : "opacity-100"
-              }`}
-            >
-              {readableModel}
-            </span>
-          )}
-          {readableModel && compactTime && (
-            <span aria-hidden="true" className="opacity-45">·</span>
-          )}
-          {compactTime && (
-            <span
-              data-testid="assistant-msg-timestamp"
-              title={fullTime || undefined}
-              className="shrink-0 tabular-nums transition-colors duration-150 group-hover:text-[var(--text-secondary)]"
-            >
-              {compactTime}
-            </span>
-          )}
-        </span>
-      )}
     </div>
   );
 };
