@@ -1,5 +1,6 @@
 mod checkpoint_engine;
 mod content_search;
+mod fs_conflict;
 mod fs_engine;
 mod git_diff_parser;
 mod git_engine;

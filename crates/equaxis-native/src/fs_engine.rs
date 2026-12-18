@@ -1,4 +1,5 @@
 use crate::checkpoint_engine::sha256_hex;
+use crate::fs_conflict;
 use crate::path_guard;
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
@@ -652,32 +653,14 @@ pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
         ));
     }
 
-    let expected_hash = match params.expected_hash.as_deref() {
-        Some(raw) => {
-            let normalized = raw.trim().to_ascii_lowercase();
-            if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!(
-                    "Invalid expectedHash for '{}': expected 64-char SHA-256 hex digest",
-                    params.rel_path
-                ));
-            }
-            Some(normalized)
-        }
-        None => None,
-    };
+    let expected_hash =
+        fs_conflict::parse_expected_hash(params.expected_hash.as_deref(), &params.rel_path)?;
 
     let clean_rel = path_guard::validate_non_empty_rel_path(&params.rel_path)?;
     let prechecked = path_guard::resolve_sandboxed(&canon_root, &params.rel_path)?;
 
     // 若调用方要求乐观锁校验，必须在创建缺失父目录前先确认目标仍存在，避免误建空目录
-    if let Some(ref expected) = expected_hash {
-        if fs::symlink_metadata(&prechecked).is_err() {
-            return Err(format!(
-                "FS_CONFLICT: File '{}' no longer exists on disk (expected {})",
-                params.rel_path, expected
-            ));
-        }
-    }
+    fs_conflict::ensure_target_exists(&prechecked, &params.rel_path, expected_hash.as_deref())?;
 
     let file_name = clean_rel
         .file_name()
@@ -767,27 +750,12 @@ pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
         (target_path.clone(), false)
     };
 
-    if let Some(ref expected) = expected_hash {
-        if !existed {
-            return Err(format!(
-                "FS_CONFLICT: File '{}' no longer exists on disk (expected {})",
-                params.rel_path, expected
-            ));
-        }
-        let existing_bytes = fs::read(&write_dest).map_err(|e| {
-            format!(
-                "Failed to read existing file '{}' for conflict check: {}",
-                params.rel_path, e
-            )
-        })?;
-        let actual = sha256_hex(&existing_bytes);
-        if actual != *expected {
-            return Err(format!(
-                "FS_CONFLICT: File '{}' was modified on disk (expected {}, actual {})",
-                params.rel_path, expected, actual
-            ));
-        }
-    }
+    fs_conflict::verify_expected_hash(
+        &write_dest,
+        existed,
+        &params.rel_path,
+        expected_hash.as_deref(),
+    )?;
 
     let content_bytes = params.content.as_bytes();
     fs::write(&write_dest, content_bytes)
@@ -1105,7 +1073,10 @@ mod tests {
             .expect_err("malformed expectedHash must fail");
             assert!(err.contains("Invalid expectedHash"), "got: {}", err);
         }
-        assert_eq!(fs::read(root.join("doc.txt")).unwrap(), b"line1\r\nline2\r\n");
+        assert_eq!(
+            fs::read(root.join("doc.txt")).unwrap(),
+            b"line1\r\nline2\r\n"
+        );
 
         // 匹配（含大写 hex 与 CRLF -> LF）写入成功并返回新 hash
         let write_ok = fs_write(FsWriteParams {
@@ -1130,8 +1101,15 @@ mod tests {
             expected_hash: Some(updated_hash.clone()),
         })
         .expect_err("stale expectedHash must fail with FS_CONFLICT");
-        assert!(conflict_err.contains("FS_CONFLICT"), "got: {}", conflict_err);
-        assert_eq!(fs::read_to_string(root.join("doc.txt")).unwrap(), "agent change\n");
+        assert!(
+            conflict_err.contains("FS_CONFLICT"),
+            "got: {}",
+            conflict_err
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("doc.txt")).unwrap(),
+            "agent change\n"
+        );
 
         // 目标文件被删除或位于不存在的子目录时，带 expectedHash 必须报 FS_CONFLICT 且不创建空目录
         let missing_err = fs_write(FsWriteParams {
