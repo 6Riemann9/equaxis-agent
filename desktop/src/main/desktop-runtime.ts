@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import type * as P from "../shared/protocol.js";
 import { isDesktopRpcMethod, type DesktopRpcApi, type DesktopRpcMethod } from "../shared/rpc/registry.js";
 import * as evalOps from "./desktop-runtime/eval-ops.js";
@@ -9,6 +7,7 @@ import { BrowserManager } from "./browser-manager.js";
 import { CompanionWorkerManager } from "./companion-worker-manager.js";
 import * as backgroundOps from "./desktop-runtime/background-tasks.js";
 import * as checkpointOps from "./desktop-runtime/checkpoint-ops.js";
+import * as externalIdeOps from "./desktop-runtime/external-ide-ops.js";
 import * as fsReadOps from "./desktop-runtime/fs-read-ops.js";
 import * as marketplaceOps from "./desktop-runtime/marketplace-ops.js";
 import { AgentNotificationDispatcher } from "./desktop-runtime/notification-helpers.js";
@@ -25,8 +24,6 @@ import { DesktopUpdateController, readDesktopPackageVersion } from "./desktop-ru
 import { WorkspaceAuthManager } from "./desktop-runtime/workspace-auth.js";
 import * as workspaceOps from "./desktop-runtime/workspace-ops.js";
 import { EquaxisServices } from "./equaxis-services.js";
-import { defaultEquaxisHomeDir } from "./desktop-settings.js";
-import { detectExternalIdes, isPathWithinAnyRoot, launchExternalIde } from "./external-ide.js";
 import { readGitImageDiff } from "./git-image-diff.js";
 import { readEvalBenchSnapshot, type EvalBenchLiveRunner, type ModelCompareRunner } from "./model-eval-service.js";
 import * as observabilityOps from "./desktop-runtime/observability-ops.js";
@@ -750,50 +747,8 @@ export class DesktopRuntime implements DesktopRpcApi {
   workspaceTrustStatus = async (params?: { cwd?: string }): Promise<P.WorkspaceTrustStatus> => getDesktopWorkspaceTrustStatus(params?.cwd ? this.workspaceAuth.assertAuthorizedWorkspace(params.cwd) : this.workspaceAuth.getActiveWorkspaceCwd(), { settingsFile: this.paths.settingsFile });
   workspaceTrustSet = async (params: { cwd: string; trusted: boolean }): Promise<P.WorkspaceTrustStatus> => setDesktopWorkspaceTrust(this.workspaceAuth.assertAuthorizedWorkspace(params.cwd), Boolean(params.trusted), { settingsFile: this.paths.settingsFile });
   systemDiagnostics = async (): Promise<P.SystemDiagnosticsSnapshot> => ({ startupTrace: this.startupTracer.snapshot(), platform: process.platform, nodeVersion: process.version, electronVersion: process.versions.electron ?? null, uptimeMs: Math.round(process.uptime() * 1000) });
-  systemListExternalIdes = async (params?: P.SystemListExternalIdesParams): Promise<P.SystemListExternalIdesResult> => {
-    const settings = await this.settingsGet();
-    const preferredIde = settings.code.preferredExternalIde ?? "auto";
-    const customIdeCommand = settings.code.customExternalIdeCommand ?? "";
-    const ides = detectExternalIdes({
-      customCommand: customIdeCommand,
-      forceRefresh: Boolean(params?.forceRefresh)
-    });
-    return { ides, preferredIde, customIdeCommand, platform: process.platform };
-  };
-  systemOpenInIde = async (params: P.SystemOpenInIdeParams): Promise<P.SystemOpenInIdeResult> => {
-    const raw = typeof params?.path === "string" ? params.path.trim() : "";
-    if (!raw || raw.includes("\0")) {
-      throw new Error("Target path is required");
-    }
-    const baseCwd = this.workspaceAuth.getActiveWorkspaceCwd() || this.defaultCwd;
-    const resolvedTarget = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseCwd, raw);
-    const settings = await this.settingsGet();
-    const allowedRoots = [
-      defaultEquaxisHomeDir(),
-      this.defaultCwd,
-      settings.cowork.artifactsDir,
-      ...this.getAuthorizedWorkspaceRoots()
-    ]
-      .filter(Boolean)
-      .map((root) => this.workspaceAuth.resolveCanonicalOrAbs(root));
-    const realTarget = this.workspaceAuth.resolveCanonicalOrAbs(resolvedTarget);
-    if (!isPathWithinAnyRoot(allowedRoots, realTarget) && !this.isAuthorizedReadPath(realTarget)) {
-      throw new Error(`Refusing to open path outside authorized Equaxis directories: ${raw}`);
-    }
-    if (!fs.existsSync(realTarget)) {
-      throw new Error(`Target path does not exist: ${raw}`);
-    }
-    const stat = fs.statSync(realTarget);
-    return await launchExternalIde({
-      targetPath: realTarget,
-      isDirectory: stat.isDirectory(),
-      line: params.line,
-      column: params.column,
-      ideId: params.ideId,
-      preferredIde: settings.code.preferredExternalIde ?? "auto",
-      customCommand: settings.code.customExternalIdeCommand ?? ""
-    });
-  };
+  systemListExternalIdes = (params?: P.SystemListExternalIdesParams): Promise<P.SystemListExternalIdesResult> => externalIdeOps.listExternalIdesOperation({ getSettings: () => this.settingsGet() }, params);
+  systemOpenInIde = (params: P.SystemOpenInIdeParams): Promise<P.SystemOpenInIdeResult> => externalIdeOps.openInExternalIdeOperation({ getSettings: () => this.settingsGet(), defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth, getAuthorizedWorkspaceRoots: () => this.getAuthorizedWorkspaceRoots(), isAuthorizedReadPath: (p) => this.isAuthorizedReadPath(p) }, params);
   startupMarkRendererFirstPaint = async (_params?: { paintedAtMs?: number }): Promise<{ recorded: boolean; startupTrace: P.StartupTraceSnapshot }> => ({ recorded: this.startupTracer.mark("rendererFirstPaint"), startupTrace: this.startupTracer.snapshot() });
   diagnosticsExportBundle = (params?: P.DiagnosticBundleExportInput): Promise<P.DiagnosticBundleExportResult> => settingsOps.diagnosticsExportBundleOperation(this.contexts.getSettingsOpsContext(), params, { desktopRoot: this.desktopRoot, startupTrace: this.startupTracer.snapshot() });
 
@@ -814,9 +769,7 @@ export class DesktopRuntime implements DesktopRpcApi {
   browserScreenshot = (params?: { fullPage?: boolean }): Promise<P.BrowserScreenshotResult> => this.browserManager.screenshot(Boolean(params?.fullPage));
   browserClearProfile = (): Promise<{ cleared: boolean; profileDir: string }> => this.browserManager.clearProfile();
 
-  private getTasksOpsContext(): tasksOps.TasksOpsContext {
-    return { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth };
-  }
+  private getTasksOpsContext = (): tasksOps.TasksOpsContext => ({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth });
 
   tasksGet = (params: Parameters<DesktopRpcApi["tasksGet"]>[0]) => tasksOps.tasksGetOperation(this.getTasksOpsContext(), params);
   tasksUpdate = (params: Parameters<DesktopRpcApi["tasksUpdate"]>[0]) => tasksOps.tasksUpdateOperation(this.getTasksOpsContext(), params);
@@ -826,17 +779,13 @@ export class DesktopRuntime implements DesktopRpcApi {
   marketplaceInstall = (params: Parameters<DesktopRpcApi["marketplaceInstall"]>[0]) => marketplaceOps.marketplaceInstallOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
   marketplaceRollback = (params: Parameters<DesktopRpcApi["marketplaceRollback"]>[0]) => marketplaceOps.marketplaceRollbackOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
 
-  private getCheckpointOpsContext(): checkpointOps.CheckpointOpsContext {
-    return { repoRoot: this.repoRoot, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth };
-  }
+  private getCheckpointOpsContext = (): checkpointOps.CheckpointOpsContext => ({ repoRoot: this.repoRoot, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth });
 
   checkpointList = (params: Parameters<DesktopRpcApi["checkpointList"]>[0]) => checkpointOps.checkpointListOperation(this.getCheckpointOpsContext(), params);
   checkpointDiff = (params: Parameters<DesktopRpcApi["checkpointDiff"]>[0]) => checkpointOps.checkpointDiffOperation(this.getCheckpointOpsContext(), params);
   checkpointRestore = (params: Parameters<DesktopRpcApi["checkpointRestore"]>[0]) => checkpointOps.checkpointRestoreOperation(this.getCheckpointOpsContext(), params);
 
-  private getSwarmOpsContext(): swarmOps.SwarmOpsContext {
-    return { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth, clientPool: this.swarmClientPool };
-  }
+  private getSwarmOpsContext = (): swarmOps.SwarmOpsContext => ({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth, clientPool: this.swarmClientPool });
 
   swarmList = (params?: Parameters<DesktopRpcApi["swarmList"]>[0]) => swarmOps.swarmListOperation(this.getSwarmOpsContext(), params);
   swarmOverview = (params: Parameters<DesktopRpcApi["swarmOverview"]>[0]) => swarmOps.swarmOverviewOperation(this.getSwarmOpsContext(), params);
