@@ -121,11 +121,11 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
     icon: React.ReactNode;
     shortcut?: string;
   }> = [
-    { id: "chat", label: t("vm.pane.chat"), icon: <EqChatIcon active={openPanes.includes("chat")} className="h-3.5 w-3.5" /> },
-    { id: "diff", label: t("vm.pane.diff"), icon: <EqDiffIcon active={openPanes.includes("diff")} className="h-3.5 w-3.5" /> },
-    { id: "files", label: t("vm.pane.files"), icon: <EqFilesIcon active={openPanes.includes("files")} className="h-3.5 w-3.5" /> },
-    { id: "terminal", label: t("vm.pane.terminal"), icon: <EqTerminalIcon active={openPanes.includes("terminal")} className="h-3.5 w-3.5" />, shortcut: terminalShortcut },
-    { id: "preview", label: t("vm.pane.preview"), icon: <EqPreviewIcon active={openPanes.includes("preview")} className="h-3.5 w-3.5" /> },
+    { id: "chat", label: t("vm.pane.chat"), icon: <EqChatIcon active={openPanes.includes("chat")} weight="medium" className="h-3.5 w-3.5" /> },
+    { id: "diff", label: t("vm.pane.diff"), icon: <EqDiffIcon active={openPanes.includes("diff")} weight="medium" className="h-3.5 w-3.5" /> },
+    { id: "files", label: t("vm.pane.files"), icon: <EqFilesIcon active={openPanes.includes("files")} weight="medium" className="h-3.5 w-3.5" /> },
+    { id: "terminal", label: t("vm.pane.terminal"), icon: <EqTerminalIcon active={openPanes.includes("terminal")} optical="compact" weight="medium" className="h-3.5 w-3.5" />, shortcut: terminalShortcut },
+    { id: "preview", label: t("vm.pane.preview"), icon: <EqPreviewIcon active={openPanes.includes("preview")} optical="compact" weight="medium" className="h-3.5 w-3.5" /> },
     { id: "sidechat", label: t("vm.pane.sidechat"), icon: <StickyNote className="h-3.5 w-3.5" />, shortcut: sideChatShortcut },
     { id: "inspector", label: t("vm.pane.inspector"), icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5" /> },
     {

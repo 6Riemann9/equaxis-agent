@@ -97,29 +97,29 @@ function getPaneMeta(
     const title = s ? resolveSessionDisplayTitle(s, sessionMeta[s.id]?.customName) : tileSessionId.slice(0, 8);
     return {
       title,
-      icon: <EqChatIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
+      icon: <EqChatIcon active weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
     };
   }
   switch (pane) {
     case "diff":
       return {
         title: t("vm.pane.diff"),
-        icon: <EqDiffIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
+        icon: <EqDiffIcon active weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
       };
     case "files":
       return {
         title: t("vm.pane.files"),
-        icon: <EqFilesIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
+        icon: <EqFilesIcon active weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
       };
     case "terminal":
       return {
         title: t("vm.pane.terminal"),
-        icon: <EqTerminalIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
+        icon: <EqTerminalIcon active optical="compact" weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
       };
     case "preview":
       return {
         title: t("vm.pane.preview"),
-        icon: <EqPreviewIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
+        icon: <EqPreviewIcon active optical="compact" weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
       };
     case "sidechat":
       return {
@@ -143,7 +143,7 @@ function getPaneMeta(
         title: activeSession
           ? resolveSessionDisplayTitle(activeSession, sessionMeta[activeSession.id]?.customName)
           : t("vm.pane.chat"),
-        icon: <EqChatIcon active className="h-3.5 w-3.5 text-[var(--text-primary)]" />
+        icon: <EqChatIcon active weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
       };
     }
   }
