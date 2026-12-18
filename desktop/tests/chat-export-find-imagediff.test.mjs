@@ -98,7 +98,7 @@ async function loadUiModules() {
             namespace: "portal-passthrough"
           }));
           buildApi.onLoad({ filter: /.*/, namespace: "portal-passthrough" }, () => ({
-            contents: "export function createPortal(node) { return node; }",
+            contents: "export function createPortal(node) { return node; } export function flushSync(fn) { return fn(); }",
             loader: "js"
           }));
         }

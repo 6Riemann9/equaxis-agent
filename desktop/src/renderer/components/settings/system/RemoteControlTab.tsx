@@ -1,11 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { EqIcon } from "../../EquaxisIcons";
 import {
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
-  Eye,
-  EyeOff,
   KeyRound,
   Laptop,
   QrCode,
@@ -779,7 +778,7 @@ export const RemoteControlTab: React.FC = () => {
                           aria-label={showToken ? t("a11y.hideToken") : t("a11y.showToken")}
                           className="absolute right-1.5 flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                         >
-                          {showToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                          {showToken ? <EqIcon name="eye-off" size={14} className="h-3.5 w-3.5" /> : <EqIcon name="eye" size={14} className="h-3.5 w-3.5" />}
                         </button>
                       </div>
                       {hasStoredToken && (

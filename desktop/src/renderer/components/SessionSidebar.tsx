@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, AlertCircle, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, ListChecks,
-  FolderPlus, Keyboard, ListFilter, MoreHorizontal, Pin, Plus, Search, Settings, SlidersHorizontal,
-  SplitSquareHorizontal, X
+  AlertCircle, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown,
+  ListFilter, Pin, Plus, X
 } from "lucide-react";
 import { COWORK_ENABLED, type DesktopSessionInfo, type GitWorktreeInfo } from "@shared/protocol";
 import { resolveSessionDisplayTitle } from "@shared/session-naming";
@@ -17,7 +16,8 @@ import { buildSidebarProjectGroups, listSidebarSessions, formatCompactRelativeAg
 import { useSpringIndicator } from "../lib/spring";
 import type { WorktreeExitAction } from "../lib/worktree-exit";
 import { useDesktopStore } from "../store/useDesktopStore";
-import { NerdChatStreamIcon, NerdCodeWorkspaceIcon, NerdCoworkMeshIcon } from "./NerdChromeIcons";
+import { NerdCoworkMeshIcon } from "./NerdChromeIcons";
+import { EqChatIcon, EqCodeIcon, EqCustomizeIcon, EqIcon, EqNewProjectIcon, EqObservabilityIcon, EqTasksIcon } from "./EquaxisIcons";
 import { clampPopoverPosition } from "./sidebar/menu-position";
 
 const loadPaChrome = () => import("./pa/lazy-chrome");
@@ -250,6 +250,16 @@ export const SessionSidebar: React.FC = () => {
   );
 
   const projectGroupCount = useMemo(() => projectGroups.filter((g) => g.kind === "project").length, [projectGroups]);
+  const activeProjectGroupKey = useMemo(() => projectGroups.find((g) => g.kind === "project" && g.isActiveProject)?.key ?? "", [projectGroups]);
+  const prevActiveProjectKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeProjectGroupKey) return;
+    const prevKey = prevActiveProjectKeyRef.current;
+    prevActiveProjectKeyRef.current = activeProjectGroupKey;
+    if (prevKey !== null && prevKey !== activeProjectGroupKey) {
+      setCollapsedGroups((prev) => (prev[activeProjectGroupKey] ? { ...prev, [activeProjectGroupKey]: false } : prev));
+    }
+  }, [activeProjectGroupKey]);
   const recentTotalCount = pinnedSessions.length + (projectGroups[0]?.totalCount ?? 0);
   const collapsibleGroupKeys = useMemo(() => {
     const keys = projectGroups.map((g) => g.key);
@@ -436,7 +446,7 @@ export const SessionSidebar: React.FC = () => {
               <span data-testid={`session-project-pill-${session.id}`} title={session.cwd || projectPill} className={`max-w-[56px] shrink-0 truncate rounded bg-[var(--bg-canvas)]/80 px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] ${HIDE_ROW_META_CLS}`}>{projectPill}</span>
             )}
             {isExiting && <span className="mr-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">{t("sx.sidebar.deleting")}</span>}
-            {isSplit && <SplitSquareHorizontal className="h-3 w-3 text-[var(--status-warn)]" />}
+            {isSplit && <EqIcon name="split-horizontal" size={12} className="h-3 w-3 text-[var(--status-warn)]" />}
             {swarmInfo && !hasRowMenuOpen && (
               <span data-testid={`session-swarm-badge-${session.id}`} title={swarmTitle} className={`${TABULAR_MONO_CLS} rounded bg-[var(--accent-soft)] px-1 py-0.5 font-medium text-[var(--accent-primary)] ${HIDE_ROW_META_CLS}`}>{t("sx.sidebar.swarmWorkingBadge", { count: swarmInfo.workingCount })}</span>
             )}
@@ -466,7 +476,7 @@ export const SessionSidebar: React.FC = () => {
                 type="button" data-session-more-trigger="true" aria-haspopup="menu" aria-expanded={isRowMenuOpen} data-testid={`session-more-btn-${session.id}`} aria-label={t("a11y.moreActions")} title={t("a11y.moreActions")}
                 onClick={(e) => { e.stopPropagation(); setActiveMenu(isRowMenuOpen ? null : { kind: "row", session, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 196, 300, true) }); }}
                 className={`flex h-5.5 w-5.5 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] ${isRowMenuOpen ? "bg-[var(--bg-surface)] text-[var(--text-primary)]" : "text-[var(--text-muted)]"}`}
-              ><MoreHorizontal className="h-3.5 w-3.5" /></button>
+              ><EqIcon name="more-horizontal" size={14} className="h-3.5 w-3.5" /></button>
             </div>
           </div>
         )}
@@ -480,7 +490,7 @@ export const SessionSidebar: React.FC = () => {
       <div className="border-b border-[var(--border-subtle)] px-2.5 pt-2.5 pb-2">
         <div ref={modeBarRef} role="tablist" aria-label={t("sx.sidebar.workspaceModeAria")} className="relative grid grid-cols-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-[3px]">
           <div ref={modePillRef} aria-hidden="true" className="eq-spring-pill pointer-events-none absolute top-[3px] bottom-[3px] left-0 rounded-md opacity-0 transition-opacity duration-150" />
-          {([{ id: "chat" as const, labelKey: "navChat" as const, icon: NerdChatStreamIcon }, { id: "code" as const, labelKey: "navCode" as const, icon: NerdCodeWorkspaceIcon }] as const).map(({ id, labelKey, icon: Icon }) => {
+          {([{ id: "chat" as const, labelKey: "navChat" as const, icon: EqChatIcon }, { id: "code" as const, labelKey: "navCode" as const, icon: EqCodeIcon }] as const).map(({ id, labelKey, icon: Icon }) => {
             const active = sidebarView === "sessions" && topMode === id;
             return (
               <button
@@ -488,7 +498,7 @@ export const SessionSidebar: React.FC = () => {
                 onClick={() => getStore().setTopMode(id)}
                 className={`relative z-10 flex h-7 items-center justify-center gap-1.5 rounded-md text-[13px] font-medium transition-colors active:scale-[0.96] ${active ? "font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"}`}
               >
-                <Icon className={`h-4 w-4 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-primary)]"}`} />
+                <Icon size={16} active={active} className={`h-4 w-4 ${active ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}`} />
                 <span>{t(labelKey)}</span>
               </button>
             );
@@ -517,8 +527,8 @@ export const SessionSidebar: React.FC = () => {
             )}
           </button>
           {!isChatMode && (
-            <button type="button" data-testid="sidebar-new-project-btn" title={t("sx.sidebar.newOrOpenProject")} aria-label={t("sx.sidebar.newOrOpenProject")} onClick={() => setProjectModalOpen(true)} className={`flex h-9 w-9 shrink-0 items-center justify-center ${SURFACE_BTN_CLS} text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent-primary)] active:scale-[0.96]`}>
-              <FolderPlus className="h-4 w-4" />
+            <button type="button" data-testid="sidebar-new-project-btn" title={t("sx.sidebar.newOrOpenProject")} aria-label={t("sx.sidebar.newOrOpenProject")} onClick={() => setProjectModalOpen(true)} className={`flex h-9 w-9 shrink-0 items-center justify-center ${SURFACE_BTN_CLS} text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] active:scale-[0.96]`}>
+              <EqNewProjectIcon size={16} className="h-4 w-4" />
             </button>
           )}
         </div>
@@ -528,15 +538,15 @@ export const SessionSidebar: React.FC = () => {
             ...(COWORK_ENABLED
               ? [{ id: "cowork" as const, labelKey: "navCowork" as const, icon: NerdCoworkMeshIcon, count: securityApprovals.length, warn: true }]
               : []),
-            { id: "scheduled" as const, labelKey: "vm.center.title" as const, icon: ListChecks, count: pendingApprovalSessionIds.size || runningSessionIds.size, warn: pendingApprovalSessionIds.size > 0 },
-            { id: "observability" as const, labelKey: "navObservability" as const, icon: Activity, count: 0, warn: false },
-            { id: "customize" as const, labelKey: "navCustomize" as const, icon: SlidersHorizontal, count: 0, warn: false }
+            { id: "scheduled" as const, labelKey: "vm.center.title" as const, icon: EqTasksIcon, count: pendingApprovalSessionIds.size || runningSessionIds.size, warn: pendingApprovalSessionIds.size > 0 },
+            { id: "observability" as const, labelKey: "navObservability" as const, icon: EqObservabilityIcon, count: 0, warn: false },
+            { id: "customize" as const, labelKey: "navCustomize" as const, icon: EqCustomizeIcon, count: 0, warn: false }
           ].map(({ id, labelKey, icon: Icon, count, warn }) => {
             const active = sidebarView === id;
             return (
               <button key={id} type="button" data-testid={`sidebar-nav-${id}`} onClick={() => getStore().setSidebarView(active ? "sessions" : id, "sessions")} className={`flex h-9 w-full items-center justify-between rounded-md px-2.5 text-[14px] transition-all active:scale-[0.985] ${active ? ACTIVE_ROW_CLS : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}>
                 <span className="flex items-center gap-2">
-                  <Icon className={`h-4 w-4 ${active ? "text-[var(--accent-primary)]" : "text-[var(--text-primary)]"}`} />
+                  <Icon size={16} active={active} className={`h-4 w-4 ${active ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}`} />
                   <span>{t(labelKey)}</span>
                 </span>
                 {count > 0 && <span className={`tabular-nums rounded-full px-1.5 py-0.5 font-mono text-[10px] ${warn ? "bg-[var(--status-warn-soft)] font-medium text-[var(--status-warn)]" : "bg-[var(--bg-surface)] text-[var(--text-muted)]"}`}>{count}</span>}
@@ -565,7 +575,7 @@ export const SessionSidebar: React.FC = () => {
       {showSearch && (
         <div className="border-b border-[var(--border-subtle)] px-2.5 py-1.5">
           <div className="relative flex items-center">
-            <Search className="pointer-events-none absolute left-2 h-3 w-3 text-[var(--text-muted)]" />
+            <EqIcon name="search" size={12} className="pointer-events-none absolute left-2 h-3 w-3 text-[var(--text-muted)]" />
             <input
               value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t("filterSessionsPlaceholder")} ref={sessionSearchRef} aria-label={t("filterSessionsPlaceholder")}
               onKeyDown={(e) => {
@@ -594,7 +604,7 @@ export const SessionSidebar: React.FC = () => {
           )}
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
-          <button type="button" data-testid="sidebar-search-toggle-btn" aria-pressed={showSearch} aria-label={t("a11y.searchSessionsProjects")} title={t("a11y.searchSessionsProjects")} onClick={toggleSearch} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${showSearch || query.trim() ? "bg-[var(--bg-elevated)] text-[var(--accent-primary)]" : `text-[var(--text-muted)] ${HOVER_TEXT_CLS}`}`}><Search className="h-3.5 w-3.5" /></button>
+          <button type="button" data-testid="sidebar-search-toggle-btn" aria-pressed={showSearch} aria-label={t("a11y.searchSessionsProjects")} title={t("a11y.searchSessionsProjects")} onClick={toggleSearch} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${showSearch || query.trim() ? "bg-[var(--bg-elevated)] text-[var(--accent-primary)]" : `text-[var(--text-muted)] ${HOVER_TEXT_CLS}`}`}><EqIcon name="search" size={14} className="h-3.5 w-3.5" /></button>
           <button type="button" data-testid="session-view-menu-btn" aria-haspopup="menu" aria-expanded={activeMenu?.kind === "view"} aria-label={t("a11y.viewFilterOptions")} title={t("a11y.viewFilterOptions")} onClick={(e) => setActiveMenu(activeMenu?.kind === "view" ? null : { kind: "view", ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 232, 316, true) })} className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${activeMenu?.kind === "view" || sessionFilter === "archived" || (!isChatMode && sessionGroupBy !== "project") ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]" : `text-[var(--text-muted)] ${HOVER_TEXT_CLS}`}`}><ListFilter className="h-3.5 w-3.5" /></button>
           <button type="button" data-testid="session-quick-new-btn" disabled={creating} aria-label={t("newSession")} title={t("newSession")} onClick={() => void handleNewSession()} className={`flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] ${HOVER_TEXT_CLS} disabled:opacity-50`}><Plus className="h-3.5 w-3.5" /></button>
         </div>
@@ -617,7 +627,7 @@ export const SessionSidebar: React.FC = () => {
               {!isChatMode && !query && !registeredProjects.length && (
                 <button type="button" data-testid="sidebar-open-first-project" onClick={() => setProjectModalOpen(true)}
                   className={`mx-auto flex items-center gap-1.5 ${SURFACE_BTN_CLS} px-3 py-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]`}>
-                  <FolderPlus className="h-3.5 w-3.5" />
+                  <EqNewProjectIcon size={14} active className="h-3.5 w-3.5" />
                   {t("sx.sidebar.newOrOpenProject")}
                 </button>
               )}
@@ -705,7 +715,7 @@ export const SessionSidebar: React.FC = () => {
                             {isProject ? (
                               <div className={`flex items-center gap-0.5 transition-opacity ${group.isActiveProject || isProjMenuOpen ? "opacity-100" : "opacity-60 group-hover/proj:opacity-100 group-focus-within/proj:opacity-100"}`}>
                                 <button type="button" data-testid={`project-new-session-btn-${group.key}`} disabled={creating} aria-label={t("a11y.newSessionInProject")} title={t("a11y.newSessionInProject")} onClick={(e) => { e.stopPropagation(); void handleNewSession(group.path); }} className={`${SMALL_ICON_BTN_CLS} disabled:opacity-45`}><Plus className="h-3 w-3" /></button>
-                                <button type="button" data-project-more-trigger="true" aria-haspopup="menu" aria-expanded={isProjMenuOpen} data-testid={`project-more-btn-${group.key}`} aria-label={t("a11y.projectActions")} title={t("a11y.projectActions")} onClick={(e) => { e.stopPropagation(); setActiveMenu(isProjMenuOpen ? null : { kind: "project", group, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 212, 260, true) }); }} className={SMALL_ICON_BTN_CLS}><MoreHorizontal className="h-3 w-3" /></button>
+                                <button type="button" data-project-more-trigger="true" aria-haspopup="menu" aria-expanded={isProjMenuOpen} data-testid={`project-more-btn-${group.key}`} aria-label={t("a11y.projectActions")} title={t("a11y.projectActions")} onClick={(e) => { e.stopPropagation(); setActiveMenu(isProjMenuOpen ? null : { kind: "project", group, ...clampPopoverPosition(e.currentTarget.getBoundingClientRect(), 212, 260, true) }); }} className={SMALL_ICON_BTN_CLS}><EqIcon name="more-horizontal" size={12} className="h-3 w-3" /></button>
                               </div>
                             ) : isUnassigned ? (
                               <button type="button" data-testid="unassigned-new-session-btn" disabled={creating} aria-label={t("a11y.newScratchSession")} title={t("a11y.newScratchSession")} onClick={(e) => { e.stopPropagation(); void handleCreateUnassignedSession(); }} className={`${SMALL_ICON_BTN_CLS} opacity-65 transition-opacity group-hover/proj:opacity-100 disabled:opacity-45`}><Plus className="h-3 w-3" /></button>
@@ -769,8 +779,8 @@ export const SessionSidebar: React.FC = () => {
 
       {/* 底部全局设置与快捷键速查入口 */}
       <div className="flex items-center gap-1 border-t border-[var(--border-subtle)] p-2">
-        <button type="button" onClick={() => getStore().setSettingsOpen(true)} className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 text-[14px] text-[var(--text-primary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.985]"><Settings className="h-4 w-4" /><span className="truncate">{t("settingsLabel")}</span></button>
-        <button type="button" data-testid="sidebar-shortcuts-btn" onClick={() => getStore().setShortcutCheatsheetOpen(true)} title={t("sx.sidebar.keyboardShortcuts")} aria-label={t("sx.sidebar.keyboardShortcuts")} className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] ${HOVER_TEXT_CLS}`}><Keyboard className="h-4 w-4" /></button>
+        <button type="button" onClick={() => getStore().setSettingsOpen(true)} className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 text-[14px] text-[var(--text-primary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.985]"><EqIcon name="settings" size={16} className="h-4 w-4" /><span className="truncate">{t("settingsLabel")}</span></button>
+        <button type="button" data-testid="sidebar-shortcuts-btn" onClick={() => getStore().setShortcutCheatsheetOpen(true)} title={t("sx.sidebar.keyboardShortcuts")} aria-label={t("sx.sidebar.keyboardShortcuts")} className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] ${HOVER_TEXT_CLS}`}><EqIcon name="keyboard" size={16} className="h-4 w-4" /></button>
       </div>
       {worktreeExitPrompt && (
         <React.Suspense fallback={null}><WorktreeExitModal open action={worktreeExitPrompt.action} session={worktreeExitPrompt.session} worktree={worktreeExitPrompt.worktree} worktrees={worktreeExitPrompt.worktrees} onRemoveWorktree={async (wt, force) => (await loadSessionMenus()).removeSessionWorktree(worktreeExitPrompt.session.cwd, wt, worktreeExitPrompt.worktrees, force)} onClose={() => setWorktreeExitPrompt(null)} /></React.Suspense>

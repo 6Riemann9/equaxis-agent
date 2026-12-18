@@ -1,3 +1,5 @@
+use crate::checkpoint_engine::sha256_hex;
+use crate::fs_conflict;
 use crate::path_guard;
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use serde::{Deserialize, Serialize};
@@ -83,6 +85,8 @@ pub struct FileReadResult {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,6 +95,8 @@ pub struct FsWriteParams {
     pub root: String,
     pub rel_path: String,
     pub content: String,
+    #[serde(default)]
+    pub expected_hash: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
@@ -99,6 +105,8 @@ pub struct FileWriteResult {
     pub ok: bool,
     pub rel_path: String,
     pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
 }
 
 fn should_skip_entry(entry: &DirEntry) -> bool {
@@ -574,6 +582,7 @@ pub fn fs_read(params: FsReadParams) -> Result<FileReadResult, String> {
             lines: 0,
             truncated,
             binary: Some(true),
+            content_hash: None,
         });
     }
 
@@ -592,6 +601,7 @@ pub fn fs_read(params: FsReadParams) -> Result<FileReadResult, String> {
                     lines: 0,
                     truncated,
                     binary: Some(true),
+                    content_hash: None,
                 });
             }
         }
@@ -605,6 +615,7 @@ pub fn fs_read(params: FsReadParams) -> Result<FileReadResult, String> {
             lines: 0,
             truncated,
             binary: Some(true),
+            content_hash: None,
         });
     }
 
@@ -612,6 +623,11 @@ pub fn fs_read(params: FsReadParams) -> Result<FileReadResult, String> {
         0
     } else {
         valid_text.lines().count()
+    };
+    let content_hash = if truncated {
+        None
+    } else {
+        Some(sha256_hex(&buf))
     };
 
     Ok(FileReadResult {
@@ -621,6 +637,7 @@ pub fn fs_read(params: FsReadParams) -> Result<FileReadResult, String> {
         lines,
         truncated,
         binary: Some(false),
+        content_hash,
     })
 }
 
@@ -636,8 +653,14 @@ pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
         ));
     }
 
+    let expected_hash =
+        fs_conflict::parse_expected_hash(params.expected_hash.as_deref(), &params.rel_path)?;
+
     let clean_rel = path_guard::validate_non_empty_rel_path(&params.rel_path)?;
-    let _prechecked = path_guard::resolve_sandboxed(&canon_root, &params.rel_path)?;
+    let prechecked = path_guard::resolve_sandboxed(&canon_root, &params.rel_path)?;
+
+    // 若调用方要求乐观锁校验，必须在创建缺失父目录前先确认目标仍存在，避免误建空目录
+    fs_conflict::ensure_target_exists(&prechecked, &params.rel_path, expected_hash.as_deref())?;
 
     let file_name = clean_rel
         .file_name()
@@ -703,7 +726,7 @@ pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
     }
 
     let target_path = current_dir.join(file_name);
-    let write_dest = if fs::symlink_metadata(&target_path).is_ok() {
+    let (write_dest, existed) = if fs::symlink_metadata(&target_path).is_ok() {
         let canon_target = path_guard::canonical_path(&target_path).map_err(|_| {
             format!(
                 "Sandbox violation: '{}' is a broken or unreadable symlink",
@@ -722,10 +745,17 @@ pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
                 params.rel_path
             ));
         }
-        canon_target
+        (canon_target, true)
     } else {
-        target_path.clone()
+        (target_path.clone(), false)
     };
+
+    fs_conflict::verify_expected_hash(
+        &write_dest,
+        existed,
+        &params.rel_path,
+        expected_hash.as_deref(),
+    )?;
 
     let content_bytes = params.content.as_bytes();
     fs::write(&write_dest, content_bytes)
@@ -748,6 +778,7 @@ pub fn fs_write(params: FsWriteParams) -> Result<FileWriteResult, String> {
         ok: true,
         rel_path,
         bytes: content_bytes.len() as u64,
+        content_hash: Some(sha256_hex(content_bytes)),
     })
 }
 
@@ -901,6 +932,7 @@ mod tests {
             root: root.to_string_lossy().into_owned(),
             rel_path: "hello.txt".to_string(),
             content: "你好世界".to_string(),
+            expected_hash: None,
         })
         .expect("normal write ok");
         assert!(res1.ok);
@@ -916,6 +948,7 @@ mod tests {
             root: root.to_string_lossy().into_owned(),
             rel_path: "hello.txt".to_string(),
             content: "updated".to_string(),
+            expected_hash: None,
         })
         .expect("overwrite ok");
         assert_eq!(res_overwrite.bytes, 7);
@@ -929,6 +962,7 @@ mod tests {
             root: root.to_string_lossy().into_owned(),
             rel_path: "nested/deep/dir/note.md".to_string(),
             content: "# Title\nBody\n".to_string(),
+            expected_hash: None,
         })
         .expect("nested subdir write ok");
         assert!(res2.ok);
@@ -955,6 +989,7 @@ mod tests {
                     root: root.to_string_lossy().into_owned(),
                     rel_path: bad_rel.to_string(),
                     content: "blocked".to_string(),
+                    expected_hash: None,
                 })
                 .is_err(),
                 "expected '{}' to be rejected",
@@ -979,9 +1014,112 @@ mod tests {
                 root: root.to_string_lossy().into_owned(),
                 rel_path: "link_out/sub/pwn.txt".to_string(),
                 content: "escape".to_string(),
+                expected_hash: None,
             });
             assert!(escaped_res.is_err(), "symlink directory escape must fail");
             assert!(!outside_dir.join("sub").join("pwn.txt").exists());
         }
+    }
+
+    #[test]
+    fn fs_write_enforces_expected_hash_optimistic_concurrency() {
+        let guard = TempDirGuard::new("equaxis-fs-cas");
+        let root = &guard.path;
+        let root_str = root.to_string_lossy().into_owned();
+
+        // CRLF 原始字节写入与读取：未截断文本应返回 content_hash，截断与二进制文件必须省略
+        fs::write(root.join("doc.txt"), b"line1\r\nline2\r\n").unwrap();
+        fs::write(root.join("bin.dat"), b"\x00\x01\x02").unwrap();
+
+        let full_read = fs_read(FsReadParams {
+            root: root_str.clone(),
+            rel_path: "doc.txt".to_string(),
+            max_bytes: None,
+        })
+        .expect("full read ok");
+        assert!(!full_read.truncated);
+        let initial_hash = full_read
+            .content_hash
+            .clone()
+            .expect("full text read must include content_hash");
+        assert_eq!(initial_hash, sha256_hex(b"line1\r\nline2\r\n"));
+
+        let trunc_read = fs_read(FsReadParams {
+            root: root_str.clone(),
+            rel_path: "doc.txt".to_string(),
+            max_bytes: Some(5),
+        })
+        .expect("truncated read ok");
+        assert!(trunc_read.truncated);
+        assert_eq!(trunc_read.content_hash, None);
+
+        let bin_read = fs_read(FsReadParams {
+            root: root_str.clone(),
+            rel_path: "bin.dat".to_string(),
+            max_bytes: None,
+        })
+        .expect("binary read ok");
+        assert_eq!(bin_read.binary, Some(true));
+        assert_eq!(bin_read.content_hash, None);
+
+        // 非法 expectedHash 拒绝且不改写磁盘
+        for bad_hash in ["", "   ", "abc123", &"z".repeat(64)] {
+            let err = fs_write(FsWriteParams {
+                root: root_str.clone(),
+                rel_path: "doc.txt".to_string(),
+                content: "corrupted".to_string(),
+                expected_hash: Some(bad_hash.to_string()),
+            })
+            .expect_err("malformed expectedHash must fail");
+            assert!(err.contains("Invalid expectedHash"), "got: {}", err);
+        }
+        assert_eq!(
+            fs::read(root.join("doc.txt")).unwrap(),
+            b"line1\r\nline2\r\n"
+        );
+
+        // 匹配（含大写 hex 与 CRLF -> LF）写入成功并返回新 hash
+        let write_ok = fs_write(FsWriteParams {
+            root: root_str.clone(),
+            rel_path: "doc.txt".to_string(),
+            content: "line1\nedited\n".to_string(),
+            expected_hash: Some(initial_hash.to_ascii_uppercase()),
+        })
+        .expect("matching expectedHash must succeed");
+        let updated_hash = write_ok
+            .content_hash
+            .expect("write result must include content_hash");
+        assert_eq!(updated_hash, sha256_hex(b"line1\nedited\n"));
+        assert_ne!(updated_hash, initial_hash);
+
+        // 模拟外部修改：再用旧 hash 写入必须返回 FS_CONFLICT 且保留外部改动
+        fs::write(root.join("doc.txt"), b"agent change\n").unwrap();
+        let conflict_err = fs_write(FsWriteParams {
+            root: root_str.clone(),
+            rel_path: "doc.txt".to_string(),
+            content: "stale human edit\n".to_string(),
+            expected_hash: Some(updated_hash.clone()),
+        })
+        .expect_err("stale expectedHash must fail with FS_CONFLICT");
+        assert!(
+            conflict_err.contains("FS_CONFLICT"),
+            "got: {}",
+            conflict_err
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("doc.txt")).unwrap(),
+            "agent change\n"
+        );
+
+        // 目标文件被删除或位于不存在的子目录时，带 expectedHash 必须报 FS_CONFLICT 且不创建空目录
+        let missing_err = fs_write(FsWriteParams {
+            root: root_str.clone(),
+            rel_path: "ghost_dir/removed.txt".to_string(),
+            content: "should not exist".to_string(),
+            expected_hash: Some(updated_hash),
+        })
+        .expect_err("missing file with expectedHash must fail with FS_CONFLICT");
+        assert!(missing_err.contains("FS_CONFLICT"), "got: {}", missing_err);
+        assert!(!root.join("ghost_dir").exists());
     }
 }

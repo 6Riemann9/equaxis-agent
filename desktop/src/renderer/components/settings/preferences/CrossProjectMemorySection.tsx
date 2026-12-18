@@ -282,7 +282,7 @@ export function CrossProjectMemorySection() {
                               <button
                                 type="button"
                                 disabled={busy}
-                                className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-lg bg-[var(--status-danger)] px-3 py-1.5 text-[13px] font-medium text-white hover:opacity-90 disabled:opacity-40"
+                                className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-lg bg-[var(--status-danger)] px-3 py-1.5 text-[13px] font-medium text-[var(--status-danger-ink)] hover:opacity-90 disabled:opacity-40"
                                 onClick={() => void handleConfirmForget(row.id)}
                               >
                                 {t("sx.review.confirm")}

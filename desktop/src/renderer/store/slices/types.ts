@@ -306,6 +306,8 @@ export interface WorkspaceSlice {
   activeEditorJumpEpoch: number;
   editorDrafts: Record<string, string>;
   editorDirty: Record<string, boolean>;
+  editorBaseHashes: Record<string, string>;
+  editorConflicts: Record<string, boolean>;
   editorSaving: boolean;
   editorLoadError: string | null;
   editorLoadErrorKind: "not_found" | "unauthorized" | "generic" | null;
@@ -327,9 +329,12 @@ export interface WorkspaceSlice {
   refreshGit: (targetCwd?: string) => Promise<void>;
   refreshFileTree: (targetCwd?: string) => Promise<void>;
   openFilePreview: (relPath: string) => Promise<void>;
-  openFileEditor: (relPath: string, opts?: { absPath?: string; line?: number }) => Promise<void>;
+  openFileEditor: (
+    relPath: string,
+    opts?: { absPath?: string; line?: number; discardDirty?: boolean }
+  ) => Promise<void>;
   setEditorDraft: (relPath: string, content: string) => void;
-  saveFileEditor: (relPath: string) => Promise<boolean>;
+  saveFileEditor: (relPath: string, opts?: { force?: boolean }) => Promise<boolean>;
   discardGitFile: (filePath: string) => Promise<void>;
   discardGitHunk: (params: {
     filePath: string;
@@ -357,8 +362,14 @@ export interface WorkspaceSlice {
   closeTerminalTab: (tabId: string) => Promise<void>;
   restartTerminalTab?: (tabId: string) => Promise<void>;
   setActiveTerminalTab: (tabId: string) => void;
-  setTerminalTabPty: (tabId: string, ptyId: string, title?: string) => void;
+  setTerminalTabPty: (
+    tabId: string,
+    ptyId: string,
+    title?: string,
+    expectedRestartEpoch?: number
+  ) => boolean;
   markTerminalTabExited: (ptyId: string, code: number | null) => void;
+  markTerminalTabFailed: (tabId: string) => void;
   appendTerminalOutput: (ptyId: string, chunk: string) => void;
   runCommandInTerminal: (command: string) => void;
   consumePendingTerminalCommand: () => string | null;

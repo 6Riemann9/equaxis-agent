@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
+import { EqIcon } from "../EquaxisIcons";
 import type { ChatMessage } from "@shared/protocol";
 import {
   findMatchesInMessages,
@@ -59,7 +59,7 @@ export const ChatFindBar: React.FC<ChatFindBarProps> = ({
       style={{ boxShadow: "var(--shadow-popover)" }}
       className="eq-modal-enter absolute right-4 top-3 z-30 flex w-[min(360px,calc(100%-2rem))] items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-2.5 py-1.5 backdrop-blur-md"
     >
-      <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+      <EqIcon name="search" size={14} className="h-3.5 w-3.5 text-[var(--text-muted)]" />
       <input
         ref={inputRef}
         type="text"
@@ -79,13 +79,13 @@ export const ChatFindBar: React.FC<ChatFindBarProps> = ({
         {countLabel}
       </span>
       <button type="button" data-testid="chat-find-prev-btn" disabled={totalHits === 0} onClick={onPrev} aria-label={t("chatTools.findPrev")} title={t("chatTools.findPrev")} className={navBtnCls}>
-        <ChevronUp className="h-3.5 w-3.5" />
+        <EqIcon name="chevron-up" size={14} className="h-3.5 w-3.5" />
       </button>
       <button type="button" data-testid="chat-find-next-btn" disabled={totalHits === 0} onClick={onNext} aria-label={t("chatTools.findNext")} title={t("chatTools.findNext")} className={navBtnCls}>
-        <ChevronDown className="h-3.5 w-3.5" />
+        <EqIcon name="chevron-down" size={14} className="h-3.5 w-3.5" />
       </button>
       <button type="button" data-testid="chat-find-close-btn" onClick={onClose} aria-label={t("chatTools.findClose")} title={t("chatTools.findClose")} className={navBtnCls}>
-        <X className="h-3.5 w-3.5" />
+        <EqIcon name="x" size={14} className="h-3.5 w-3.5" />
       </button>
     </div>
   );

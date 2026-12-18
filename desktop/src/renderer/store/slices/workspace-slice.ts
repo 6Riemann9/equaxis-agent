@@ -53,6 +53,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     {
       editorDrafts: Record<string, string>;
       editorDirty: Record<string, boolean>;
+      editorBaseHashes: Record<string, string>;
+      editorConflicts: Record<string, boolean>;
       activeEditorPath: string | null;
     }
   >();
@@ -74,6 +76,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
   activeEditorJumpEpoch: 0,
   editorDrafts: {},
   editorDirty: {},
+  editorBaseHashes: {},
+  editorConflicts: {},
   editorSaving: false,
   editorLoadError: null,
   editorLoadErrorKind: null,
@@ -101,12 +105,15 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const prevNorm = normalizeClientPath(prevState.cwd);
     const nextNorm = normalizeClientPath(trimmed);
     const isProjectChanged = nextNorm !== prevNorm;
+    const preserveChatSession = prevState.topMode === "chat";
     if (isProjectChanged && prevNorm) {
       const hasDirtyDrafts = Object.values(prevState.editorDirty).some(Boolean);
       if (hasDirtyDrafts) {
         savedEditorByWorkspace.set(prevNorm, {
           editorDrafts: { ...prevState.editorDrafts },
           editorDirty: { ...prevState.editorDirty },
+          editorBaseHashes: { ...prevState.editorBaseHashes },
+          editorConflicts: { ...prevState.editorConflicts },
           activeEditorPath: prevState.activeEditorPath
         });
       } else {
@@ -148,6 +155,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
               ? {
                   editorDrafts: restoredEditor.editorDrafts,
                   editorDirty: restoredEditor.editorDirty,
+                  editorBaseHashes: restoredEditor.editorBaseHashes,
+                  editorConflicts: restoredEditor.editorConflicts,
                   activeEditorPath: restoredEditor.activeEditorPath
                 }
               : {}),
@@ -167,7 +176,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
                       : prevState.splitSessionId
                 }
               : {}),
-            ...(prevState.activeSessionId ? {
+            ...(!preserveChatSession && prevState.activeSessionId ? {
               composerDraftsBySession: {
                 ...prevState.composerDraftsBySession,
                 [prevState.activeSessionId]: prevState.composerDraft
@@ -184,9 +193,13 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
               composerDraft: "",
               composerAttachments: []
             } : {}),
-            activeSessionId: null,
-            activeSessionPath: null,
-            activeSessionCwd: trimmed
+            ...(!preserveChatSession
+              ? {
+                  activeSessionId: null,
+                  activeSessionPath: null,
+                  activeSessionCwd: trimmed
+                }
+              : {})
           }
         : {
             previewFile: null,
@@ -198,7 +211,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     });
     persistLastSessionState({
       cwd: trimmed,
-      ...(isProjectChanged ? { activeSessionId: null } : {})
+      ...(isProjectChanged && !preserveChatSession ? { activeSessionId: null } : {})
     });
 
     if (restoredEditor?.activeEditorPath) {
@@ -221,7 +234,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       getDesktopClient()
         .projectConfigGet({ projectPath: trimmed })
         .catch(() => null),
-      get().refreshModels()
+      get().refreshModels(),
+      get().refreshProjects()
     ]);
     if (storeEpochs.workspace !== epoch) return;
 
@@ -245,7 +259,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       if (storeEpochs.workspace !== epoch) return;
     }
 
-    await Promise.all([get().refreshWorkspace(trimmed, { keepDraft }), get().refreshProjects()]);
+    await get().refreshWorkspace(trimmed, { keepDraft });
   },
 
   pickWorkspaceDirectory: async () => {
@@ -264,8 +278,9 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const api = getDesktopClient();
 
     set({ treeLoading: true });
+    const gitRefreshPromise = get().refreshGit(cwd);
     await Promise.all([
-      get().refreshGit(cwd),
+      gitRefreshPromise,
       get().refreshFileTree(cwd),
       api
         .sessionsList()
@@ -299,21 +314,38 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             }
           }
 
+          // 等待 git worktrees 刷新完成，避免 switchWorkspace 清空 worktrees 后的竞态误过滤
+          await gitRefreshPromise;
           if (
             storeEpochs.workspace !== epoch ||
+            storeEpochs.sessionsRefresh !== sessionsEpoch ||
             normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
           ) {
             return;
           }
 
-          // 过滤属于当前工作区（精确匹配或子目录 Worktree）的未归档主会话，排除 Swarm 与 Companion 队友内部会话
+          // 过滤属于当前工作区（精确匹配、canonicalPath 别名或子目录 Worktree）的未归档主会话，排除 Swarm 与 Companion 队友内部会话
           const latestMetaMap = get().sessionMeta;
-          const isVisible = createSidebarWorkspaceFilter(get().registeredProjects, get().worktrees);
+          const registeredProjects = get().registeredProjects;
+          const isVisible = createSidebarWorkspaceFilter(registeredProjects, get().worktrees);
+          const normCwd = normalizeClientPath(cwd);
+          const matchedProject = registeredProjects.find(
+            (p) =>
+              normalizeClientPath(p.path) === normCwd ||
+              (p.canonicalPath ? normalizeClientPath(p.canonicalPath) === normCwd : false)
+          );
+          const matchesTargetWorkspace = (sessionCwd: string): boolean =>
+            isSameOrSubClientPath(cwd, sessionCwd) ||
+            Boolean(matchedProject?.path && isSameOrSubClientPath(matchedProject.path, sessionCwd)) ||
+            Boolean(
+              matchedProject?.canonicalPath &&
+                isSameOrSubClientPath(matchedProject.canonicalPath, sessionCwd)
+            );
           const workspaceSessions = allSessions.filter(
             (s) =>
               isVisible(s.cwd) &&
               resolveSessionMode(s.id, latestMetaMap) === "code" &&
-              isSameOrSubClientPath(cwd, s.cwd) &&
+              matchesTargetWorkspace(s.cwd) &&
               !latestMetaMap[s.id]?.archived &&
               !isSwarmWorkerSession(s) &&
               !isInternalCompanionWorkspacePath(s.cwd)
@@ -323,7 +355,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             ? allSessions.find((s) => s.id === currentActive)
             : undefined;
           const activeValidInWorkspace = Boolean(
-            currentActiveSession && isSameOrSubClientPath(cwd, currentActiveSession.cwd)
+            currentActiveSession && matchesTargetWorkspace(currentActiveSession.cwd)
           );
 
           if (get().topMode !== "chat" && !activeValidInWorkspace && !options?.keepDraft) {
@@ -511,7 +543,23 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
         return;
       }
       set((state) => {
-        const keepDirty = Boolean(state.editorDirty[previewFile.relPath]);
+        const keepDirty = !opts?.discardDirty && Boolean(state.editorDirty[previewFile.relPath]);
+        if (keepDirty) {
+          return {
+            previewFile,
+            previewFileLoading: false,
+            editorLoadError: null,
+            editorLoadErrorKind: null,
+            activeEditorPath: previewFile.relPath,
+            activeEditorAbsPath: previewFile.absPath || explicitAbs || null,
+            editorDrafts: state.editorDrafts
+          };
+        }
+        const nextHashes = { ...state.editorBaseHashes };
+        if (previewFile.contentHash) nextHashes[previewFile.relPath] = previewFile.contentHash;
+        else delete nextHashes[previewFile.relPath];
+        const nextConflicts = { ...state.editorConflicts };
+        delete nextConflicts[previewFile.relPath];
         return {
           previewFile,
           previewFileLoading: false,
@@ -519,12 +567,16 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
           editorLoadErrorKind: null,
           activeEditorPath: previewFile.relPath,
           activeEditorAbsPath: previewFile.absPath || explicitAbs || null,
-          editorDrafts: keepDirty
-            ? state.editorDrafts
-            : {
-                ...state.editorDrafts,
-                [previewFile.relPath]: previewFile.content
-              }
+          editorDrafts: {
+            ...state.editorDrafts,
+            [previewFile.relPath]: previewFile.content
+          },
+          editorDirty: {
+            ...state.editorDirty,
+            [previewFile.relPath]: false
+          },
+          editorBaseHashes: nextHashes,
+          editorConflicts: nextConflicts
         };
       });
     } catch (err) {
@@ -563,19 +615,26 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     }));
   },
 
-  saveFileEditor: async (relPath) => {
+  saveFileEditor: async (relPath, opts) => {
     const cwd = get().cwd;
+    if (get().editorSaving) return false;
     const preview = get().previewFile;
     if (preview && preview.relPath === relPath && preview.readOnlyExternal) {
       return false;
     }
     const content = get().editorDrafts[relPath];
     if (!cwd || !relPath || typeof content !== "string") return false;
+    const expectedHash = opts?.force ? undefined : get().editorBaseHashes[relPath];
     const wEpoch = storeEpochs.workspace;
     const api = getDesktopClient();
     set({ editorSaving: true });
     try {
-      await api.fsWrite({ root: cwd, relPath, content });
+      const writeRes = await api.fsWrite({
+        root: cwd,
+        relPath,
+        content,
+        ...(expectedHash ? { expectedHash } : {})
+      });
       if (
         storeEpochs.workspace !== wEpoch ||
         normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
@@ -585,8 +644,16 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       }
       set((state) => {
         const unchangedDuringWrite = state.editorDrafts[relPath] === content;
+        const nextHashes = { ...state.editorBaseHashes };
+        if (writeRes?.contentHash) {
+          nextHashes[relPath] = writeRes.contentHash;
+        }
+        const nextConflicts = { ...state.editorConflicts };
+        delete nextConflicts[relPath];
         return {
           editorSaving: false,
+          editorBaseHashes: nextHashes,
+          editorConflicts: nextConflicts,
           editorDirty: unchangedDuringWrite
             ? {
                 ...state.editorDirty,
@@ -595,7 +662,11 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             : state.editorDirty,
           previewFile:
             state.previewFile && state.previewFile.relPath === relPath
-              ? { ...state.previewFile, content }
+              ? {
+                  ...state.previewFile,
+                  content,
+                  ...(writeRes?.contentHash ? { contentHash: writeRes.contentHash } : {})
+                }
               : state.previewFile
         };
       });
@@ -603,10 +674,15 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       return true;
     } catch (err) {
       if (storeEpochs.workspace === wEpoch) {
-        set({
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const isConflict = /FS_CONFLICT/i.test(rawMsg);
+        set((state) => ({
           editorSaving: false,
-          permissionNotice: err instanceof Error ? err.message : String(err)
-        });
+          permissionNotice: rawMsg,
+          ...(isConflict
+            ? { editorConflicts: { ...state.editorConflicts, [relPath]: true } }
+            : {})
+        }));
       } else {
         set({ editorSaving: false });
       }
@@ -631,16 +707,26 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     set((state) => {
       const nextDrafts = { ...state.editorDrafts };
       const nextDirty = { ...state.editorDirty };
+      const nextHashes = { ...state.editorBaseHashes };
+      const nextConflicts = { ...state.editorConflicts };
       for (const k of Object.keys(nextDrafts)) {
         if (k.replace(/\\/g, "/") === normTarget) delete nextDrafts[k];
       }
       for (const k of Object.keys(nextDirty)) {
         if (k.replace(/\\/g, "/") === normTarget) delete nextDirty[k];
       }
+      for (const k of Object.keys(nextHashes)) {
+        if (k.replace(/\\/g, "/") === normTarget) delete nextHashes[k];
+      }
+      for (const k of Object.keys(nextConflicts)) {
+        if (k.replace(/\\/g, "/") === normTarget) delete nextConflicts[k];
+      }
       const previewMatches = state.previewFile?.relPath.replace(/\\/g, "/") === normTarget;
       return {
         editorDrafts: nextDrafts,
         editorDirty: nextDirty,
+        editorBaseHashes: nextHashes,
+        editorConflicts: nextConflicts,
         ...(previewMatches ? { previewFile: null } : {})
       };
     });
@@ -661,16 +747,26 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
           storeEpochs.workspace === wEpoch &&
           normalizeClientPath(get().cwd) === normalizeClientPath(cwd)
         ) {
-          set((state) => ({
-            previewFile: refreshed,
-            editorLoadError: null,
-            editorDrafts: state.editorDirty[refreshed.relPath]
-              ? state.editorDrafts
-              : {
-                  ...state.editorDrafts,
-                  [refreshed.relPath]: refreshed.content
-                }
-          }));
+          set((state) => {
+            if (state.editorDirty[refreshed.relPath]) {
+              return { previewFile: refreshed, editorLoadError: null };
+            }
+            const nextHashes = { ...state.editorBaseHashes };
+            if (refreshed.contentHash) nextHashes[refreshed.relPath] = refreshed.contentHash;
+            else delete nextHashes[refreshed.relPath];
+            const nextConflicts = { ...state.editorConflicts };
+            delete nextConflicts[refreshed.relPath];
+            return {
+              previewFile: refreshed,
+              editorLoadError: null,
+              editorBaseHashes: nextHashes,
+              editorConflicts: nextConflicts,
+              editorDrafts: {
+                ...state.editorDrafts,
+                [refreshed.relPath]: refreshed.content
+              }
+            };
+          });
         }
       } catch {
         // 文件为未跟踪新文件，丢弃后磁盘已不存在，清空激活编辑器路径避免渲染幽灵空内容
@@ -711,15 +807,25 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       try {
         const refreshed = await api.fsRead({ root: cwd, relPath: activePath, maxBytes: 512 * 1024 });
         if (get().cwd === cwd) {
-          set((state) => ({
-            previewFile: refreshed,
-            editorDrafts: state.editorDirty[refreshed.relPath]
-              ? state.editorDrafts
-              : {
-                  ...state.editorDrafts,
-                  [refreshed.relPath]: refreshed.content
-                }
-          }));
+          set((state) => {
+            if (state.editorDirty[refreshed.relPath]) {
+              return { previewFile: refreshed };
+            }
+            const nextHashes = { ...state.editorBaseHashes };
+            if (refreshed.contentHash) nextHashes[refreshed.relPath] = refreshed.contentHash;
+            else delete nextHashes[refreshed.relPath];
+            const nextConflicts = { ...state.editorConflicts };
+            delete nextConflicts[refreshed.relPath];
+            return {
+              previewFile: refreshed,
+              editorBaseHashes: nextHashes,
+              editorConflicts: nextConflicts,
+              editorDrafts: {
+                ...state.editorDrafts,
+                [refreshed.relPath]: refreshed.content
+              }
+            };
+          });
         }
       } catch {
         // catch-ok: 编辑器磁盘保存已成功，后台预览刷新失败不回滚主操作
@@ -928,22 +1034,41 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
 
   setActiveTerminalTab: (activeTerminalTabId) => set({ activeTerminalTabId }),
 
-  setTerminalTabPty: (tabId, ptyId, title) => {
-    if (pendingClosedTerminalIds.delete(tabId) || !get().terminalTabs.some((t) => t.id === tabId)) {
+  setTerminalTabPty: (tabId, ptyId, title, expectedRestartEpoch) => {
+    const existing = get().terminalTabs.find((t) => t.id === tabId);
+    const epochMismatch =
+      expectedRestartEpoch !== undefined &&
+      existing !== undefined &&
+      (existing.restartEpoch ?? 0) !== expectedRestartEpoch;
+    if (pendingClosedTerminalIds.delete(tabId) || !existing || epochMismatch) {
       void getDesktopClient().ptyKill?.({ id: ptyId }).catch(() => undefined);
-      return;
+      return false;
     }
     set((state) => ({
       terminalTabs: state.terminalTabs.map((t) =>
         t.id === tabId ? { ...t, ptyId, title: title ?? t.title, status: "ready" } : t
       )
     }));
+    return true;
   },
 
   markTerminalTabExited: (ptyId, exitCode) => {
+    set((state) => {
+      if (!state.terminalTabs.some((t) => t.ptyId === ptyId && (t.status !== "exited" || t.exitCode !== exitCode))) {
+        return state;
+      }
+      return {
+        terminalTabs: state.terminalTabs.map((t) =>
+          t.ptyId === ptyId ? { ...t, status: "exited", exitCode } : t
+        )
+      };
+    });
+  },
+
+  markTerminalTabFailed: (tabId) => {
     set((state) => ({
       terminalTabs: state.terminalTabs.map((t) =>
-        t.ptyId === ptyId ? { ...t, status: "exited", exitCode } : t
+        t.id === tabId && !t.ptyId ? { ...t, status: "exited", exitCode: null } : t
       )
     }));
   },

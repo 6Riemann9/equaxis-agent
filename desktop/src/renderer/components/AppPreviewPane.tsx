@@ -1,9 +1,10 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertCircle, ChevronDown, CornerDownLeft, ExternalLink, Globe, Play,
-  RefreshCw, Send, ShieldCheck, Sparkles, Square, X
+  AlertCircle, ChevronDown, CornerDownLeft, Globe, Play,
+  Send, ShieldCheck, Sparkles, Square, X
 } from "lucide-react";
 import { getDesktopClient } from "../lib/client";
+import { EqIcon } from "./EquaxisIcons";
 import { useT } from "../lib/i18n";
 import { normalizeMcpAppResource, type McpAppResourceInput } from "../lib/mcp-apps";
 import { useDesktopStore } from "../store/useDesktopStore";
@@ -488,7 +489,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                   aria-label={t("preview.openExternally")}
                   className="shrink-0 rounded p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
-                  <ExternalLink className="h-3 w-3" />
+                  <EqIcon name="external-link" size={12} className="h-3 w-3" />
                 </button>
               ) : null}
             </form>
@@ -529,7 +530,7 @@ export const AppPreviewPane: React.FC<AppPreviewPaneProps> = ({ compact = false,
                 aria-label={t("preview.reloadViewTitle")}
                 className="flex h-7 w-7 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] transition hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-40"
               >
-                <RefreshCw className="h-3.5 w-3.5" />
+                <EqIcon name="refresh-cw" size={14} className="h-3.5 w-3.5" />
               </button>
 
               <button

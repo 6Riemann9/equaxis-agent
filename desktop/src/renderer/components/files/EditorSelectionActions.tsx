@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
-import { AtSign, Copy, ExternalLink, FolderOpen, MessageSquarePlus, Quote } from "lucide-react";
+import { AtSign, Code2, Copy, ExternalLink, FolderOpen, MessageSquarePlus, Quote } from "lucide-react";
 import type { FileTreeNode } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
@@ -239,6 +239,8 @@ export interface EditorContextMenuProps {
   onInsertFileMention: () => void;
   onCopyFilePath: () => void;
   onRevealInFolder?: () => void;
+  onOpenInExternalIde?: () => void;
+  externalIdeLabel?: string | null;
   onOpenSystemDefault?: () => void;
 }
 
@@ -261,6 +263,8 @@ export const EditorContextMenu: React.FC<EditorContextMenuProps> = ({
   onInsertFileMention,
   onCopyFilePath,
   onRevealInFolder,
+  onOpenInExternalIde,
+  externalIdeLabel,
   onOpenSystemDefault
 }) => {
   const t = useT(locale);
@@ -444,6 +448,28 @@ export const EditorContextMenu: React.FC<EditorContextMenuProps> = ({
           <span className="flex items-center gap-2">
             <FolderOpen className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
             <span>{t("ccs.files.revealInFolder")}</span>
+          </span>
+        </button>
+      )}
+
+      {canElectronOpen && onOpenInExternalIde && (
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="files-ctx-open-ide"
+          onClick={() => {
+            onOpenInExternalIde();
+            onClose();
+          }}
+          className={itemCls}
+        >
+          <span className="flex items-center gap-2">
+            <Code2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <span>
+              {externalIdeLabel
+                ? t("ccs.files.openInIdeNamed", { ide: externalIdeLabel })
+                : t("ccs.chat.fileCtxOpenInIde")}
+            </span>
           </span>
         </button>
       )}

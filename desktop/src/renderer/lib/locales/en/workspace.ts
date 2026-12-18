@@ -134,6 +134,7 @@ export const enWorkspace = {
   "brandMenu.zoomOut": "Zoom Out",
   "brandMenu.zoomReset": "Actual Size",
   "brandMenu.openProjectFolder": "Open Project Folder",
+  "brandMenu.openProjectInIde": "Open Project in External IDE",
   "brandMenu.shortcuts": "Keyboard Shortcuts",
   "brandMenu.settings": "Settings…",
   "brandMenu.checkingUpdates": "Checking…",

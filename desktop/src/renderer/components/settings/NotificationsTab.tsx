@@ -1,10 +1,9 @@
 import React, { useEffect, useState } from "react";
+import { EqIcon } from "../EquaxisIcons";
 import {
   AlertTriangle,
   Bell,
   CheckCircle2,
-  Eye,
-  EyeOff,
   Loader2,
   Play,
   Send,
@@ -569,9 +568,9 @@ export const NotificationsTab: React.FC = () => {
                   className="absolute top-1 right-2 rounded p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                 >
                   {showTelegramToken ? (
-                    <EyeOff className="h-3.5 w-3.5" />
+                    <EqIcon name="eye-off" size={14} className="h-3.5 w-3.5" />
                   ) : (
-                    <Eye className="h-3.5 w-3.5" />
+                    <EqIcon name="eye" size={14} className="h-3.5 w-3.5" />
                   )}
                 </button>
               </div>

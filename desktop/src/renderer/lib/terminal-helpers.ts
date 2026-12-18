@@ -44,7 +44,7 @@ export interface TerminalKeyEventLike {
   type?: string;
 }
 
-export type TerminalKeyAction = "copy" | "paste" | "passthrough" | "noop";
+export type TerminalKeyAction = "copy" | "paste" | "search" | "passthrough" | "noop";
 export type WindowsTerminalKeyAction = TerminalKeyAction;
 export type TerminalPlatform = "win32" | "darwin" | "linux" | (string & {});
 
@@ -134,6 +134,54 @@ export function getXtermTheme(brandTheme: BrandThemeId) {
   if (brandTheme === "celadon") return CELADON_XTERM_THEME;
   if (brandTheme === "atelier") return ATELIER_XTERM_THEME;
   return OBSIDIAN_XTERM_THEME;
+}
+
+/** 返回与三套品牌主题对齐的 xterm SearchAddon 高亮配色（必须为 #RRGGBB 格式）。 */
+export function getXtermSearchDecorations(brandTheme: BrandThemeId) {
+  if (brandTheme === "celadon") {
+    return {
+      matchBackground: "#D9E8F2",
+      matchBorder: "#7FA6BE",
+      matchOverviewRuler: "#7FA6BE",
+      activeMatchBackground: "#286383",
+      activeMatchBorder: "#1D516E",
+      activeMatchColorOverviewRuler: "#286383"
+    };
+  }
+  if (brandTheme === "atelier") {
+    return {
+      matchBackground: "#F2DFD5",
+      matchBorder: "#C98A70",
+      matchOverviewRuler: "#C98A70",
+      activeMatchBackground: "#9D4219",
+      activeMatchBorder: "#7E2F14",
+      activeMatchColorOverviewRuler: "#9D4219"
+    };
+  }
+  return {
+    matchBackground: "#2C4740",
+    matchBorder: "#518577",
+    matchOverviewRuler: "#518577",
+    activeMatchBackground: "#7BD1BE",
+    activeMatchBorder: "#93DDCC",
+    activeMatchColorOverviewRuler: "#7BD1BE"
+  };
+}
+
+/** 校验终端内点击的外部链接：仅放行不含内嵌凭据的 http/https URL。 */
+export function sanitizeTerminalExternalUrl(rawUrl: string): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch {
+    // catch-ok: 非法终端 URL 文本直接拒绝，避免触发异常跳转
+    return null;
+  }
 }
 
 /** 结合客户端接口与浏览器 User-Agent 解析当前运行平台标识。 */
@@ -599,6 +647,7 @@ export function classifyTerminalKey(
     if (input.metaKey && !input.ctrlKey && !input.altKey && !input.shiftKey) {
       if (key === "c") return hasSelection ? "copy" : "noop";
       if (key === "v") return "paste";
+      if (key === "f") return "search";
     }
     return "passthrough";
   }
@@ -619,6 +668,10 @@ export function classifyTerminalKey(
 
   if (!input.ctrlKey) {
     return "passthrough";
+  }
+
+  if (input.shiftKey && key === "f") {
+    return "search";
   }
 
   if (resolved === "win32") {
@@ -702,4 +755,94 @@ export function writeTerminalPrefs(
   } catch {
     // catch-ok: 忽略 localStorage 终端偏好写入配额或隐私模式异常
   }
+}
+
+export type BufferedEarlyPtyEvent =
+  | { kind: "data"; dataBase64: string }
+  | { kind: "exit"; code: number | null };
+
+interface EarlyPtyBucket {
+  createdAt: number;
+  bytes: number;
+  events: BufferedEarlyPtyEvent[];
+}
+
+const EARLY_PTY_MAX_FRAMES_PER_ID = 64;
+const EARLY_PTY_MAX_BYTES_PER_ID = 256 * 1024;
+const EARLY_PTY_TTL_MS = 5_000;
+const earlyPtyEvents = new Map<string, EarlyPtyBucket>();
+
+/** 清理超过 TTL 的未认领早到 PTY 事件，防止内存泄漏。 */
+export function pruneEarlyPtyEvents(now = Date.now()): void {
+  for (const [id, bucket] of earlyPtyEvents.entries()) {
+    if (now - bucket.createdAt > EARLY_PTY_TTL_MS) {
+      earlyPtyEvents.delete(id);
+    }
+  }
+}
+
+/**
+ * 在 `ptySpawn` 响应尚未回到渲染层前，暂存提前到达的 `pty.data`（含 ConPTY `\x1b[6n` DSR 探针）
+ * 与 `pty.exit`，消除 Electron IPC 微任务与 HTTP Bridge WS/HTTP 乱序丢帧。
+ */
+export function bufferEarlyPtyEvent(
+  ptyId: string,
+  event: BufferedEarlyPtyEvent,
+  now = Date.now()
+): void {
+  if (!ptyId) return;
+  pruneEarlyPtyEvents(now);
+  let bucket = earlyPtyEvents.get(ptyId);
+  if (!bucket) {
+    bucket = { createdAt: now, bytes: 0, events: [] };
+    earlyPtyEvents.set(ptyId, bucket);
+  }
+  if (event.kind === "exit") {
+    if (!bucket.events.some((item) => item.kind === "exit")) {
+      bucket.events.push(event);
+    }
+    return;
+  }
+  if (
+    bucket.events.length >= EARLY_PTY_MAX_FRAMES_PER_ID ||
+    bucket.bytes + event.dataBase64.length > EARLY_PTY_MAX_BYTES_PER_ID
+  ) {
+    return;
+  }
+  bucket.bytes += event.dataBase64.length;
+  bucket.events.push(event);
+}
+
+/** 取出并移除指定 PTY 的全部早到事件（按到达顺序）。 */
+export function drainEarlyPtyEvents(ptyId: string): BufferedEarlyPtyEvent[] {
+  const bucket = earlyPtyEvents.get(ptyId);
+  if (!bucket) return [];
+  earlyPtyEvents.delete(ptyId);
+  return bucket.events;
+}
+
+/** 丢弃指定 PTY 的早到事件（例如已关闭/已重启的过期 spawn）。 */
+export function discardEarlyPtyEvents(ptyId: string): void {
+  earlyPtyEvents.delete(ptyId);
+}
+
+const mountedPtyConsumers = new Map<string, number>();
+
+/** 登记当前已有挂载中的终端视图消费该 PTY 的输出与退出事件（引用计数防重叠卸载误清）。 */
+export function registerMountedPtyConsumer(ptyId: string | null | undefined): () => void {
+  if (!ptyId) return () => {};
+  mountedPtyConsumers.set(ptyId, (mountedPtyConsumers.get(ptyId) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (mountedPtyConsumers.get(ptyId) ?? 1) - 1;
+    if (next <= 0) mountedPtyConsumers.delete(ptyId);
+    else mountedPtyConsumers.set(ptyId, next);
+  };
+}
+
+/** 判断指定 PTY 当前是否正由已挂载的 `TerminalSurface` / `TerminalCompactPreview` 消费。 */
+export function hasMountedPtyConsumer(ptyId: string): boolean {
+  return (mountedPtyConsumers.get(ptyId) ?? 0) > 0;
 }

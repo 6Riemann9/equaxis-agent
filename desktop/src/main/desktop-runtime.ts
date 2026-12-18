@@ -7,6 +7,7 @@ import { BrowserManager } from "./browser-manager.js";
 import { CompanionWorkerManager } from "./companion-worker-manager.js";
 import * as backgroundOps from "./desktop-runtime/background-tasks.js";
 import * as checkpointOps from "./desktop-runtime/checkpoint-ops.js";
+import * as externalIdeOps from "./desktop-runtime/external-ide-ops.js";
 import * as fsReadOps from "./desktop-runtime/fs-read-ops.js";
 import * as marketplaceOps from "./desktop-runtime/marketplace-ops.js";
 import { AgentNotificationDispatcher } from "./desktop-runtime/notification-helpers.js";
@@ -271,7 +272,7 @@ export class DesktopRuntime implements DesktopRpcApi {
     return fsReadOps.authorizeReadOnlyTarget(this.workspaceAuth, params?.targetPath ?? "");
   }
 
-  async fsWrite(params: { root: string; relPath: string; content: string }): Promise<P.FileWriteResult> {
+  async fsWrite(params: { root: string; relPath: string; content: string; expectedHash?: string }): Promise<P.FileWriteResult> {
     return await this.nativeClient.fsWrite({ ...params, root: this.assertAuthorizedWorkspace(params.root, "root") });
   }
 
@@ -746,6 +747,8 @@ export class DesktopRuntime implements DesktopRpcApi {
   workspaceTrustStatus = async (params?: { cwd?: string }): Promise<P.WorkspaceTrustStatus> => getDesktopWorkspaceTrustStatus(params?.cwd ? this.workspaceAuth.assertAuthorizedWorkspace(params.cwd) : this.workspaceAuth.getActiveWorkspaceCwd(), { settingsFile: this.paths.settingsFile });
   workspaceTrustSet = async (params: { cwd: string; trusted: boolean }): Promise<P.WorkspaceTrustStatus> => setDesktopWorkspaceTrust(this.workspaceAuth.assertAuthorizedWorkspace(params.cwd), Boolean(params.trusted), { settingsFile: this.paths.settingsFile });
   systemDiagnostics = async (): Promise<P.SystemDiagnosticsSnapshot> => ({ startupTrace: this.startupTracer.snapshot(), platform: process.platform, nodeVersion: process.version, electronVersion: process.versions.electron ?? null, uptimeMs: Math.round(process.uptime() * 1000) });
+  systemListExternalIdes = (params?: P.SystemListExternalIdesParams): Promise<P.SystemListExternalIdesResult> => externalIdeOps.listExternalIdesOperation({ getSettings: () => this.settingsGet() }, params);
+  systemOpenInIde = (params: P.SystemOpenInIdeParams): Promise<P.SystemOpenInIdeResult> => externalIdeOps.openInExternalIdeOperation({ getSettings: () => this.settingsGet(), defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth, getAuthorizedWorkspaceRoots: () => this.getAuthorizedWorkspaceRoots(), isAuthorizedReadPath: (p) => this.isAuthorizedReadPath(p) }, params);
   startupMarkRendererFirstPaint = async (_params?: { paintedAtMs?: number }): Promise<{ recorded: boolean; startupTrace: P.StartupTraceSnapshot }> => ({ recorded: this.startupTracer.mark("rendererFirstPaint"), startupTrace: this.startupTracer.snapshot() });
   diagnosticsExportBundle = (params?: P.DiagnosticBundleExportInput): Promise<P.DiagnosticBundleExportResult> => settingsOps.diagnosticsExportBundleOperation(this.contexts.getSettingsOpsContext(), params, { desktopRoot: this.desktopRoot, startupTrace: this.startupTracer.snapshot() });
 
@@ -766,9 +769,7 @@ export class DesktopRuntime implements DesktopRpcApi {
   browserScreenshot = (params?: { fullPage?: boolean }): Promise<P.BrowserScreenshotResult> => this.browserManager.screenshot(Boolean(params?.fullPage));
   browserClearProfile = (): Promise<{ cleared: boolean; profileDir: string }> => this.browserManager.clearProfile();
 
-  private getTasksOpsContext(): tasksOps.TasksOpsContext {
-    return { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth };
-  }
+  private getTasksOpsContext = (): tasksOps.TasksOpsContext => ({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth });
 
   tasksGet = (params: Parameters<DesktopRpcApi["tasksGet"]>[0]) => tasksOps.tasksGetOperation(this.getTasksOpsContext(), params);
   tasksUpdate = (params: Parameters<DesktopRpcApi["tasksUpdate"]>[0]) => tasksOps.tasksUpdateOperation(this.getTasksOpsContext(), params);
@@ -778,17 +779,13 @@ export class DesktopRuntime implements DesktopRpcApi {
   marketplaceInstall = (params: Parameters<DesktopRpcApi["marketplaceInstall"]>[0]) => marketplaceOps.marketplaceInstallOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
   marketplaceRollback = (params: Parameters<DesktopRpcApi["marketplaceRollback"]>[0]) => marketplaceOps.marketplaceRollbackOperation({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, workspaceAuth: this.workspaceAuth }, params);
 
-  private getCheckpointOpsContext(): checkpointOps.CheckpointOpsContext {
-    return { repoRoot: this.repoRoot, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth };
-  }
+  private getCheckpointOpsContext = (): checkpointOps.CheckpointOpsContext => ({ repoRoot: this.repoRoot, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth });
 
   checkpointList = (params: Parameters<DesktopRpcApi["checkpointList"]>[0]) => checkpointOps.checkpointListOperation(this.getCheckpointOpsContext(), params);
   checkpointDiff = (params: Parameters<DesktopRpcApi["checkpointDiff"]>[0]) => checkpointOps.checkpointDiffOperation(this.getCheckpointOpsContext(), params);
   checkpointRestore = (params: Parameters<DesktopRpcApi["checkpointRestore"]>[0]) => checkpointOps.checkpointRestoreOperation(this.getCheckpointOpsContext(), params);
 
-  private getSwarmOpsContext(): swarmOps.SwarmOpsContext {
-    return { repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth, clientPool: this.swarmClientPool };
-  }
+  private getSwarmOpsContext = (): swarmOps.SwarmOpsContext => ({ repoRoot: this.repoRoot, defaultCwd: this.defaultCwd, nativeClient: this.nativeClient, workspaceAuth: this.workspaceAuth, clientPool: this.swarmClientPool });
 
   swarmList = (params?: Parameters<DesktopRpcApi["swarmList"]>[0]) => swarmOps.swarmListOperation(this.getSwarmOpsContext(), params);
   swarmOverview = (params: Parameters<DesktopRpcApi["swarmOverview"]>[0]) => swarmOps.swarmOverviewOperation(this.getSwarmOpsContext(), params);

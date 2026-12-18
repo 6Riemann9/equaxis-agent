@@ -1,5 +1,6 @@
 import React from "react";
-import { FileText, Folder, Paperclip, Quote, X } from "lucide-react";
+import { Folder, Paperclip, Quote, X } from "lucide-react";
+import { EqIcon } from "../EquaxisIcons";
 import type { ChatMessageAttachment, InlineReviewComment } from "@shared/protocol";
 import { type ComposerAttachment, formatByteSize } from "../../lib/composer-attachments";
 import { type Locale, useT } from "../../lib/i18n";
@@ -158,7 +159,7 @@ export const ComposerAttachmentStrip: React.FC<ComposerAttachmentStripProps> = (
             className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
             style={{ maxWidth: "min(100%, 240px)" }}
           >
-            <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+            <EqIcon name="file-text" size={14} className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
             <span className="truncate font-medium">{att.name}</span>
             <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
               {formatByteSize(att.size)}
@@ -247,7 +248,7 @@ export const MessageAttachmentsList: React.FC<{
             {att.referenceOnly ? (
               <Paperclip className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
             ) : (
-              <FileText className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
+              <EqIcon name="file-text" size={12} className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />
             )}
             <span className="truncate font-mono">{att.name}</span>
             {att.size !== undefined && (

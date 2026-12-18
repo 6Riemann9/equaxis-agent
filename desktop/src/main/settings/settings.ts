@@ -8,6 +8,7 @@ import type {
   DefaultTranscriptView,
   DesktopSettings,
   DesktopSettingsPatch,
+  ExternalIdePreference,
   InactiveArchivePolicy,
   MidTurnSendMode,
   MotionPreference,
@@ -85,6 +86,21 @@ const VALID_OUTPUT_STYLES = new Set<OutputStyleOption>([
   "concise",
   "detailed",
   "technical"
+]);
+const VALID_EXTERNAL_IDE_PREFS = new Set<ExternalIdePreference>([
+  "auto",
+  "vscode",
+  "vscode-insiders",
+  "cursor",
+  "windsurf",
+  "antigravity",
+  "zed",
+  "trae",
+  "webstorm",
+  "terminal",
+  "git-bash",
+  "wsl",
+  "custom"
 ]);
 const VALID_PERMISSION_MODES = new Set<PermissionMode>([
   "default",
@@ -176,7 +192,9 @@ export function createDefaultDesktopSettings(): DesktopSettings {
       autoSwitchModels: true,
       fallbackProvider: "",
       fallbackModel: "",
-      outputStyle: "default"
+      outputStyle: "default",
+      preferredExternalIde: "auto",
+      customExternalIdeCommand: ""
     },
     cowork: {
       artifactsDir: defaultCoworkArtifactsDir(),
@@ -320,6 +338,16 @@ function sanitizeCodeSection(rawCode: unknown, out: DesktopSettings["code"]): bo
     out.fallbackModel = c.fallbackModel.trim().slice(0, 120);
   }
   if (isEnumValue(VALID_OUTPUT_STYLES, c.outputStyle)) out.outputStyle = c.outputStyle;
+  if (isEnumValue(VALID_EXTERNAL_IDE_PREFS, c.preferredExternalIde)) {
+    out.preferredExternalIde = c.preferredExternalIde;
+  }
+  if (
+    typeof c.customExternalIdeCommand === "string" &&
+    !c.customExternalIdeCommand.includes("\0") &&
+    !/[\r\n]/.test(c.customExternalIdeCommand)
+  ) {
+    out.customExternalIdeCommand = c.customExternalIdeCommand.trim().slice(0, 512);
+  }
   return "notifyAttention" in c;
 }
 

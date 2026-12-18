@@ -154,6 +154,8 @@ export function createDesktopRpcHandlers(
     backgroundApprovalResolve: (params) => runtime.backgroundApprovalResolve(params),
     agentEventsDelta: (params) => runtime.agentEventsDelta(params),
     systemDiagnostics: () => runtime.systemDiagnostics(),
+    systemListExternalIdes: (params) => runtime.systemListExternalIdes(params),
+    systemOpenInIde: (params) => runtime.systemOpenInIde(params),
     diagnosticsExportBundle: (params) => runtime.diagnosticsExportBundle(params),
     startupMarkRendererFirstPaint: (params) => runtime.startupMarkRendererFirstPaint(params),
     browserStatus: () => runtime.browserStatus(),

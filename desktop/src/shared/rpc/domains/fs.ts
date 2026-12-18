@@ -29,7 +29,7 @@ export interface FsRpcSchema {
     result: FileReadResult;
   };
   fsWrite: {
-    params: { root: string; relPath: string; content: string };
+    params: { root: string; relPath: string; content: string; expectedHash?: string };
     result: FileWriteResult;
   };
   fsAuthorizeReadOnly: {

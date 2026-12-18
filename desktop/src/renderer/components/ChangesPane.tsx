@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { EqIcon } from "./EquaxisIcons";
 import {
   Check,
   CheckCircle2,
@@ -9,8 +10,6 @@ import {
   FilePenLine,
   ListTree,
   MoreHorizontal,
-  Plus,
-  RefreshCw,
   RotateCcw,
   Search,
   Send,
@@ -26,16 +25,19 @@ import {
   shouldAutoCollapseDiffFile
 } from "../lib/diff-limits";
 import { getDesktopClient } from "../lib/client";
+import { ExternalIdeOpenButton } from "./ui/ExternalIdeOpenButton";
+import { usePaneHeaderSlot } from "./workspace/PaneHeaderSlotContext";
 import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import {
   applySessionRewindResultToStore,
-  buildSplitRows,
   collectInitialCollapsedFiles,
+  collectUntrackedPathSet,
   filterProcessedDiffFiles,
   formatFileListPosLabel,
   refreshPreviewFileAfterRestore,
   resolveEffectiveFileListPosition,
+  resolveFirstDiffFileLine,
   type ActiveDraft,
   type CheckpointCapableApi,
   type DiffLayoutMode,
@@ -44,6 +46,7 @@ import {
 } from "./changes/ChangesDiffHelpers";
 import { ChangesInlineComments } from "./changes/ChangesInlineComments";
 import { ImageDiffViewer, isImageDiffFilePath } from "./changes/ImageDiffViewer";
+import { PierreDiffPoolProvider, PierreHunkDiffView } from "./changes/PierreDiffView";
 import { CheckpointTimelineBar } from "./CheckpointTimelineBar";
 import { ImageLightbox } from "./ImageLightbox";
 import { NerdChevronIcon, NerdFileIcon } from "./NerdIcons";
@@ -52,6 +55,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   initialLayoutMode = "unified"
 }) => {
   const locale = useDesktopStore((s) => s.locale);
+  const brandTheme = useDesktopStore((s) => s.brandTheme);
   const cwd = useDesktopStore((s) => s.cwd);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const gitStatus = useDesktopStore((s) => s.gitStatus);
@@ -67,11 +71,13 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
   const sendPrompt = useDesktopStore((s) => s.sendPrompt);
 
   const t = useT(locale);
+  const headerSlot = usePaneHeaderSlot();
   const [layoutMode, setLayoutMode] = useState<DiffLayoutMode>(initialLayoutMode);
   const [filesOverride, setFilesOverride] = useState<boolean | null>(null);
   const [fileListPos, setFileListPos] = useState<FileListPosition>("auto");
   const [wordWrap, setWordWrap] = useState(false);
   const [hideWhitespace, setHideWhitespace] = useState(false);
+  const [includeUntracked, setIncludeUntracked] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
@@ -152,7 +158,31 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
     };
   }, [menuOpen]);
 
-  const rawFiles = useMemo(() => gitDiff?.files ?? [], [gitDiff]);
+  const allDiffFiles = useMemo(() => gitDiff?.files ?? [], [gitDiff]);
+  const untrackedPaths = useMemo(() => collectUntrackedPathSet(gitStatus), [gitStatus]);
+  const untrackedCount = useMemo(
+    () => allDiffFiles.filter((file) => untrackedPaths.has(file.path.replace(/\\/g, "/"))).length,
+    [allDiffFiles, untrackedPaths]
+  );
+  const rawFiles = useMemo(
+    () =>
+      includeUntracked || untrackedCount === 0
+        ? allDiffFiles
+        : allDiffFiles.filter((file) => !untrackedPaths.has(file.path.replace(/\\/g, "/"))),
+    [allDiffFiles, includeUntracked, untrackedCount, untrackedPaths]
+  );
+  const visibleTotals = useMemo(
+    () =>
+      rawFiles.reduce(
+        (acc, file) => {
+          acc.added += file.added;
+          acc.removed += file.removed;
+          return acc;
+        },
+        { added: 0, removed: 0 }
+      ),
+    [rawFiles]
+  );
 
   useEffect(() => {
     setConfirmDiscardHunkKey(null);
@@ -340,7 +370,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
     const isNonRepo = gitStatus !== null && !gitStatus.isRepo;
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2.5 bg-[var(--bg-canvas)] p-6 text-center">
-        <RefreshCw className={`h-6 w-6 text-[var(--accent-primary)]/85 ${refreshing ? "animate-spin" : ""}`} />
+        <EqIcon name="refresh-cw" size={24} className={`h-6 w-6 text-[var(--accent-primary)]/85 ${refreshing ? "animate-spin" : ""}`} />
         <p className="text-[12.5px] font-medium text-[var(--text-secondary)]">
           {isNonRepo
             ? t("ccs.changes.notGitRepo")
@@ -446,10 +476,8 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
     </aside>
   ) : null;
 
-  return (
-    <div ref={rootRef} className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      {/* Compact Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 py-1.5">
+  const toolbarInner = (
+    <>
         <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
@@ -471,9 +499,24 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
             </span>
           )}
           <span className="tabular-nums font-mono text-[11px]">
-            <span className="text-[var(--diff-add-text)]">+{gitDiff?.added ?? 0}</span>{" "}
-            <span className="text-[var(--diff-del-text)]">-{gitDiff?.removed ?? 0}</span>
+            <span className="text-[var(--diff-add-text)]">+{visibleTotals.added}</span>{" "}
+            <span className="text-[var(--diff-del-text)]">-{visibleTotals.removed}</span>
           </span>
+          {untrackedCount > 0 && (
+            <button
+              type="button"
+              data-testid="changes-toggle-untracked-btn"
+              onClick={() => setIncludeUntracked((v) => !v)}
+              title={t("ccs.changes.includeUntrackedTitle")}
+              className={`inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-[10.5px] transition-colors ${
+                includeUntracked
+                  ? "bg-[var(--bg-active)] font-medium text-[var(--accent-primary)]"
+                  : "border border-[var(--border-subtle)] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <span>{t("ccs.changes.includeUntracked", { count: untrackedCount })}</span>
+            </button>
+          )}
         </div>
 
         <div ref={menuRef} className="relative flex shrink-0 items-center gap-1">
@@ -718,7 +761,9 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
                 className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <span>{t("ccs.changes.refreshDiff")}</span>
-                <RefreshCw
+                <EqIcon
+                  name="refresh-cw"
+                  size={14}
                   className={`h-3.5 w-3.5 text-[var(--text-muted)] ${refreshing ? "animate-spin" : ""}`}
                 />
               </button>
@@ -727,7 +772,19 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
             return typeof document !== "undefined" ? createPortal(menuNode, document.body) : menuNode;
           })()}
         </div>
-      </div>
+    </>
+  );
+
+  return (
+    <PierreDiffPoolProvider brandTheme={brandTheme}>
+    <div ref={rootRef} className="flex h-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {headerSlot ? (
+        createPortal(toolbarInner, headerSlot)
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2.5 py-1.5">
+          {toolbarInner}
+        </div>
+      )}
 
       {/* 影子快照回滚时间线 */}
       <CheckpointTimelineBar
@@ -815,7 +872,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
                 onClick={() => void handleRefresh()}
                 className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
               >
-                <RefreshCw className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
+                <EqIcon name="refresh-cw" size={12} className={`h-3 w-3 ${refreshing ? "animate-spin" : ""}`} />
                 <span>{t("ccs.changes.refreshChanges")}</span>
               </button>
             </div>
@@ -842,6 +899,11 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
                   ref={(el) => {
                     fileSectionRefs.current[file.path] = el;
                   }}
+                  style={
+                    isCollapsed
+                      ? undefined
+                      : { contentVisibility: "auto", containIntrinsicSize: "auto 200px" }
+                  }
                   className="border-b border-[var(--border-subtle)]"
                 >
                   {/* Per-file Collapsible Header */}
@@ -876,15 +938,17 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
                         <span className="text-[var(--diff-del-text)]">-{file.removed}</span>
                       </span>
                       {file.status !== "deleted" && (
-                        <button
-                          type="button"
-                          onClick={() => void openFileEditor(file.path)}
-                          aria-label={t("a11y.openInEditor")}
-                          title={t("a11y.openInEditor")}
-                          className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          <FilePenLine className="h-3 w-3" />
-                        </button>
+                        <>
+                          <button type="button" onClick={() => void openFileEditor(file.path)} aria-label={t("a11y.openInEditor")} title={t("a11y.openInEditor")} className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"><FilePenLine className="h-3 w-3" /></button>
+                          <ExternalIdeOpenButton
+                            locale={locale}
+                            variant="icon"
+                            targetPath={file.path}
+                            getLine={() => resolveFirstDiffFileLine(file)}
+                            testId={`diff-open-external-ide-${file.path}`}
+                            ariaLabel={t("a11y.openInExternalIde")}
+                          />
+                        </>
                       )}
                     </div>
                   </div>
@@ -903,7 +967,7 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
                       </div>
                     ) : (
                       <>
-                        {limitedResult.hunks.map((hunk, hIdx) => {
+                        {limitedResult.hunks.map((hunk) => {
                         const hunkKey = `${file.path}::${hunk.rawHunkIndex}`;
                         const isConfirmingHunk = confirmDiscardHunkKey === hunkKey;
                         const isDiscardingHunk = discardingHunkKey === hunkKey;
@@ -950,163 +1014,19 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
                             )}
                           </div>
 
-                          {layoutMode === "unified" ? (
-                            <div className={!wordWrap ? "overflow-x-auto" : ""}>
-                              <div className={!wordWrap ? "w-max min-w-full" : ""}>
-                              {hunk.lines.map((line, lIdx) => {
-                                const side: "old" | "new" = line.type === "del" ? "old" : "new";
-                                const targetLine = side === "old" ? line.oldLine : line.newLine;
-                                const rowBg =
-                                  line.type === "add"
-                                    ? "bg-[var(--diff-add-bg)]"
-                                    : line.type === "del"
-                                      ? "bg-[var(--diff-del-bg)]"
-                                      : "";
-                                const sign =
-                                  line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
-                                const signColor =
-                                  line.type === "add"
-                                    ? "text-[var(--diff-add-text)]"
-                                    : line.type === "del"
-                                      ? "text-[var(--diff-del-text)]"
-                                      : "text-[var(--text-muted)]";
-
-                                return (
-                                  <React.Fragment key={`${hIdx}-${lIdx}`}>
-                                    <div
-                                      className={`group flex items-stretch hover:brightness-105 ${rowBg}`}
-                                    >
-                                      <span className="tabular-nums w-10 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 text-right text-[10.5px] text-[var(--text-muted)]">
-                                        {line.oldLine ?? ""}
-                                      </span>
-                                      <span className="tabular-nums w-10 shrink-0 select-none border-r border-[var(--border-subtle)] px-1.5 text-right text-[10.5px] text-[var(--text-muted)]">
-                                        {line.newLine ?? ""}
-                                      </span>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          openDraftForLine(file.path, side, targetLine, line.content)
-                                        }
-                                        aria-label={t("diffAddComment")}
-                                        title={t("diffAddComment")}
-                                        className="flex w-6 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 transition-opacity hover:bg-[var(--accent-soft)] group-hover:opacity-100"
-                                      >
-                                        <Plus className="h-3 w-3" />
-                                      </button>
-                                      <span
-                                        className={`w-4 shrink-0 select-none text-center ${signColor}`}
-                                      >
-                                        {sign}
-                                      </span>
-                                      <pre
-                                        className={`m-0 min-w-0 flex-1 pr-3 text-[var(--text-primary)] ${
-                                          wordWrap
-                                            ? "whitespace-pre-wrap break-words"
-                                            : "whitespace-pre"
-                                        }`}
-                                      >
-                                        {line.content}
-                                      </pre>
-                                    </div>
-                                    <div className="sticky left-0 max-w-full">
-                                      {renderCommentBoxes(file.path, side, targetLine)}
-                                    </div>
-                                  </React.Fragment>
-                                );
-                              })}
-                              </div>
-                            </div>
-                          ) : (
-                            <div>
-                              {buildSplitRows(hunk.lines).map((row, rIdx) => (
-                                <React.Fragment key={`${hIdx}-split-${rIdx}`}>
-                                  <div className="grid grid-cols-2 divide-x divide-[var(--border-subtle)]">
-                                    <div
-                                      className={`group flex min-w-0 items-stretch ${
-                                        row.left?.type === "del" ? "bg-[var(--diff-del-bg)]" : ""
-                                      }`}
-                                    >
-                                      <span className="tabular-nums w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1 text-right text-[10px] text-[var(--text-muted)]">
-                                        {row.left?.oldLine ?? ""}
-                                      </span>
-                                      {row.left ? (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            openDraftForLine(
-                                              file.path,
-                                              "old",
-                                              row.left?.oldLine ?? null,
-                                              row.left?.content ?? ""
-                                            )
-                                          }
-                                          aria-label={t("diffAddComment")}
-                                          title={t("diffAddComment")}
-                                          className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
-                                        >
-                                          <Plus className="h-3 w-3" />
-                                        </button>
-                                      ) : (
-                                        <span className="w-5 shrink-0" />
-                                      )}
-                                      <pre
-                                        className={`m-0 min-w-0 flex-1 pr-2 text-[var(--text-primary)] ${
-                                          wordWrap
-                                            ? "whitespace-pre-wrap break-words"
-                                            : "overflow-x-auto whitespace-pre [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                                        }`}
-                                      >
-                                        {row.left?.content ?? ""}
-                                      </pre>
-                                    </div>
-
-                                    <div
-                                      className={`group flex min-w-0 items-stretch ${
-                                        row.right?.type === "add" ? "bg-[var(--diff-add-bg)]" : ""
-                                      }`}
-                                    >
-                                      <span className="tabular-nums w-9 shrink-0 select-none border-r border-[var(--border-subtle)] px-1 text-right text-[10px] text-[var(--text-muted)]">
-                                        {row.right?.newLine ?? ""}
-                                      </span>
-                                      {row.right ? (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            openDraftForLine(
-                                              file.path,
-                                              "new",
-                                              row.right?.newLine ?? null,
-                                              row.right?.content ?? ""
-                                            )
-                                          }
-                                          aria-label={t("diffAddComment")}
-                                          title={t("diffAddComment")}
-                                          className="flex w-5 shrink-0 items-center justify-center text-[var(--accent-primary)] opacity-0 group-hover:opacity-100"
-                                        >
-                                          <Plus className="h-3 w-3" />
-                                        </button>
-                                      ) : (
-                                        <span className="w-5 shrink-0" />
-                                      )}
-                                      <pre
-                                        className={`m-0 min-w-0 flex-1 pr-2 text-[var(--text-primary)] ${
-                                          wordWrap
-                                            ? "whitespace-pre-wrap break-words"
-                                            : "overflow-x-auto whitespace-pre [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                                        }`}
-                                      >
-                                        {row.right?.content ?? ""}
-                                      </pre>
-                                    </div>
-                                  </div>
-                                  {row.left &&
-                                    renderCommentBoxes(file.path, "old", row.left.oldLine)}
-                                  {row.right &&
-                                    renderCommentBoxes(file.path, "new", row.right.newLine)}
-                                </React.Fragment>
-                              ))}
-                            </div>
-                          )}
+                          <PierreHunkDiffView
+                            filePath={file.path}
+                            fileStatus={file.status}
+                            hunk={hunk}
+                            layoutMode={layoutMode}
+                            wordWrap={wordWrap}
+                            brandTheme={brandTheme}
+                            reviewComments={reviewComments}
+                            draft={draft}
+                            addCommentLabel={t("diffAddComment")}
+                            onOpenDraftForLine={openDraftForLine}
+                            renderCommentBoxes={renderCommentBoxes}
+                          />
                         </div>
                         );
                         })}
@@ -1150,5 +1070,6 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
         onClose={() => setLightboxImage(null)}
       />
     </div>
+    </PierreDiffPoolProvider>
   );
 };

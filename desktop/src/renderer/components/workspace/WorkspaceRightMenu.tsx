@@ -1,19 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Bookmark, Check, LayoutTemplate, Pencil, Plus, RotateCcw, StickyNote, Trash2 } from "lucide-react";
+import { Bookmark, LayoutTemplate } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { BUILTIN_LAYOUT_PRESETS, getPresetPaneSummary, normalizeProjectPathKey } from "../../lib/layout-presets";
 import { createTranslator, selectByLocale, useT, type Locale } from "../../lib/i18n";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
-import {
-  NerdChatStreamIcon,
-  NerdCodeWorkspaceIcon,
-  NerdGitDiffIcon,
-  NerdInspectorLayersIcon,
-  NerdPreviewGlobeIcon,
-  NerdTerminalIcon
-} from "../NerdIcons";
-import { PixelBeeAvatar } from "../swarm/PixelBeeAvatar";
+import { EqIcon } from "../EquaxisIcons";
+import { RightPanesToggleIcon } from "../icons/ChromeMotionIcons";
+import { WorkspacePaneIcon } from "../icons/WorkspacePaneIcon";
 
 export interface WorkspaceRightMenuProps {
   cwd: string;
@@ -120,17 +114,17 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
     icon: React.ReactNode;
     shortcut?: string;
   }> = [
-    { id: "chat", label: t("vm.pane.chat"), icon: <NerdChatStreamIcon className="h-3.5 w-3.5" /> },
-    { id: "diff", label: t("vm.pane.diff"), icon: <NerdGitDiffIcon className="h-3.5 w-3.5" /> },
-    { id: "files", label: t("vm.pane.files"), icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5" /> },
-    { id: "terminal", label: t("vm.pane.terminal"), icon: <NerdTerminalIcon className="h-3.5 w-3.5" />, shortcut: terminalShortcut },
-    { id: "preview", label: t("vm.pane.preview"), icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5" /> },
-    { id: "sidechat", label: t("vm.pane.sidechat"), icon: <StickyNote className="h-3.5 w-3.5" />, shortcut: sideChatShortcut },
-    { id: "inspector", label: t("vm.pane.inspector"), icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5" /> },
+    { id: "chat", label: t("vm.pane.chat"), icon: <WorkspacePaneIcon pane="chat" size={14} active={openPanes.includes("chat")} className="h-3.5 w-3.5" /> },
+    { id: "diff", label: t("vm.pane.diff"), icon: <WorkspacePaneIcon pane="diff" size={14} active={openPanes.includes("diff")} className="h-3.5 w-3.5" /> },
+    { id: "files", label: t("vm.pane.files"), icon: <WorkspacePaneIcon pane="files" size={14} active={openPanes.includes("files")} className="h-3.5 w-3.5" /> },
+    { id: "terminal", label: t("vm.pane.terminal"), icon: <WorkspacePaneIcon pane="terminal" size={14} active={openPanes.includes("terminal")} className="h-3.5 w-3.5" />, shortcut: terminalShortcut },
+    { id: "preview", label: t("vm.pane.preview"), icon: <WorkspacePaneIcon pane="preview" size={14} active={openPanes.includes("preview")} className="h-3.5 w-3.5" /> },
+    { id: "sidechat", label: t("vm.pane.sidechat"), icon: <WorkspacePaneIcon pane="sidechat" size={14} active={openPanes.includes("sidechat")} className="h-3.5 w-3.5" />, shortcut: sideChatShortcut },
+    { id: "inspector", label: t("vm.pane.inspector"), icon: <WorkspacePaneIcon pane="inspector" size={14} active={openPanes.includes("inspector")} className="h-3.5 w-3.5" /> },
     {
       id: "swarm",
       label: t("vm.pane.swarm"),
-      icon: <PixelBeeAvatar name="coordinator" state={swarmWorkingCount > 0 ? "active" : "waiting"} size={14} />
+      icon: <WorkspacePaneIcon pane="swarm" size={14} active={openPanes.includes("swarm")} className="h-3.5 w-3.5" />
     }
   ];
 
@@ -152,33 +146,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
             : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         }`}
       >
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="h-3.5 w-3.5">
-          <rect width="18" height="18" x="3" y="3" rx="2" />
-          <rect
-            x="15"
-            y="4"
-            width="5"
-            height="16"
-            rx="1"
-            fill="currentColor"
-            stroke="none"
-            className="transition-[transform,opacity] duration-[220ms] ease-[var(--ease-out-quint)]"
-            style={{
-              transformOrigin: "20px 12px",
-              transform: rightPanelActive ? "scaleX(1)" : "scaleX(0)",
-              opacity: rightPanelActive ? 0.22 : 0
-            }}
-          />
-          <line
-            x1="15"
-            y1="3"
-            x2="15"
-            y2="21"
-            data-testid="panes-icon-divider"
-            className="transition-transform duration-[220ms] ease-[var(--ease-out-quint)]"
-            style={{ transform: rightPanelActive ? "translateX(0px)" : "translateX(2.5px)" }}
-          />
-        </svg>
+        <RightPanesToggleIcon active={rightPanelActive} className="h-3.5 w-3.5" />
         <span
           className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)] transition-[transform,opacity] duration-[200ms] ease-[var(--ease-out-quint)] ${
             hasSecondaryOpen ? "scale-100 opacity-100" : "scale-0 opacity-0"
@@ -279,7 +247,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                       {item.shortcut && !isMinimized && (
                         <span className="font-mono text-[10px] text-[var(--text-muted)]">{item.shortcut}</span>
                       )}
-                      {active && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />}
+                      {active && <EqIcon name="check" size={14} className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />}
                     </span>
                   </button>
                 );
@@ -298,7 +266,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-all duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.98]"
                 >
-                  <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <EqIcon name="rotate-ccw" size={14} className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <span>{t("vm.rightMenu.resetSplit")}</span>
                 </button>
               </div>
@@ -333,7 +301,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                 disabled={!newPresetName.trim()}
                 className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
               >
-                <Plus className="h-3 w-3" />
+                <EqIcon name="plus" size={12} className="h-3 w-3" />
                 <span>{t("vm.rightMenu.save")}</span>
               </button>
             </form>
@@ -393,7 +361,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                             <span className="rounded bg-[var(--bg-canvas)] px-1 py-0.2 text-[9.5px] text-[var(--text-muted)]">
                               {preset.builtin ? t("vm.rightMenu.builtin") : t("vm.rightMenu.custom")}
                             </span>
-                            {isActive && <Check className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />}
+                            {isActive && <EqIcon name="check" size={12} className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />}
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
                             {panes.join(" · ")}
@@ -424,7 +392,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                                 title={t("a11y.rename")}
                                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)]"
                               >
-                                <Pencil className="h-3 w-3" />
+                                <EqIcon name="pencil" size={12} className="h-3 w-3" />
                               </button>
                               <button
                                 type="button"
@@ -433,7 +401,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                                 title={t("a11y.delete")}
                                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                               >
-                                <Trash2 className="h-3 w-3" />
+                                <EqIcon name="trash" size={12} className="h-3 w-3" />
                               </button>
                             </>
                           )}
@@ -455,7 +423,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                 }}
                 className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <RotateCcw className="h-3 w-3" />
+                <EqIcon name="rotate-ccw" size={12} className="h-3 w-3" />
                 <span>{t("vm.rightMenu.resetProjectLayout")}</span>
               </button>
               {boundPresetId && (

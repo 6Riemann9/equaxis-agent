@@ -552,3 +552,10 @@ declare module "#protocol/equaxis-paths" {
   export function resolveEquaxisHomeDir(homeDir?: string, env?: NodeJS.ProcessEnv, platform?: string): string;
   export function resolveEquaxisAgentDir(homeDir?: string, env?: NodeJS.ProcessEnv, platform?: string): string;
 }
+declare module "#sandbox/spawn-managed" {
+  export function spawnManaged(
+    command: string,
+    args?: readonly string[],
+    options?: Record<string, unknown>
+  ): import("node:child_process").ChildProcess;
+}

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Loader2, Mic, MicOff, Square, Volume2, VolumeX, X } from "lucide-react";
+import { Loader2 } from "lucide-react";
+import { EqIcon } from "../EquaxisIcons";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../../lib/client";
 import { useT, type Locale } from "../../lib/i18n";
@@ -375,11 +376,11 @@ export const ComposerVoiceButton: React.FC<{
         <Loader2 className="h-3.5 w-3.5 animate-spin" />
       ) : voiceState === "listening" ? (
         <>
-          <MicOff className="h-3.5 w-3.5" />
+          <EqIcon name="mic-off" size={14} className="h-3.5 w-3.5" />
           <span className="absolute top-1 right-1 h-1.5 w-1.5 animate-ping rounded-full bg-[var(--status-danger)]" />
         </>
       ) : (
-        <Mic className="h-3.5 w-3.5" />
+        <EqIcon name="mic" size={14} className="h-3.5 w-3.5" />
       )}
     </button>
   );
@@ -436,13 +437,13 @@ export const ComposerTtsButton: React.FC<
     >
       {isActive ? (
         <>
-          <Square className="h-3 w-3 fill-current" />
+          <EqIcon name="stop" size={12} className="h-3 w-3" />
           <span className="absolute top-1 right-1 h-1.5 w-1.5 animate-ping rounded-full bg-[var(--accent-primary)]" />
         </>
       ) : tts.autoRead ? (
-        <Volume2 className="h-3.5 w-3.5" />
+        <EqIcon name="volume" size={14} className="h-3.5 w-3.5" />
       ) : (
-        <VolumeX className="h-3.5 w-3.5" />
+        <EqIcon name="volume-x" size={14} className="h-3.5 w-3.5" />
       )}
     </button>
   );
@@ -469,7 +470,7 @@ export const ComposerVoiceErrorBanner: React.FC<{
           {t("ccs.voice.settingsBtn")}
         </button>
         <button type="button" onClick={onDismiss} aria-label={t("a11y.dismissError")} className="rounded p-0.5 hover:opacity-100">
-          <X className="h-3 w-3" />
+          <EqIcon name="x" size={12} className="h-3 w-3" />
         </button>
       </div>
     </div>

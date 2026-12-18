@@ -36,11 +36,14 @@ export function getProtocolEsbuildAlias(repoRoot = DEFAULT_REPO_ROOT) {
       ? path.resolve(repoRoot)
       : DEFAULT_REPO_ROOT;
   const protocolDir = path.join(resolvedRoot, "packages", "protocol");
+  const sandboxDir = path.join(resolvedRoot, "packages", "sandbox");
 
   const aliasMap = {};
   for (const [specifier, fileName] of Object.entries(PROTOCOL_SUBPATH_FILES)) {
     aliasMap[specifier] = path.join(protocolDir, fileName);
   }
+  aliasMap["#sandbox/spawn-managed"] = path.join(sandboxDir, "spawn-managed.mjs");
+  aliasMap["#sandbox/process-tree"] = path.join(sandboxDir, "process-tree.mjs");
   return aliasMap;
 }
 

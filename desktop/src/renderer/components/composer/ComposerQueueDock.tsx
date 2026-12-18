@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronUp, CornerUpLeft, ListOrdered, Pause, Pencil, Play, Trash2, X } from "lucide-react";
+import { CornerUpLeft, ListOrdered, Pause } from "lucide-react";
 import { useT, type Locale, type TranslatorFn } from "../../lib/i18n";
 import { hasQueuedPromptExtras, type QueuedPromptItem, type QueueHold } from "../../lib/prompt-queue";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 import { useDesktopStore } from "../../store/useDesktopStore";
+import { EqIcon } from "../EquaxisIcons";
 
 function resolveQueueLocale(locale?: Locale, legacyIsZh?: boolean): Locale | undefined {
   if (locale) return locale;
@@ -190,7 +191,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
             onClick={() => onHold(hold ? null : "manual")}
             className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/20 disabled:opacity-50"
           >
-            {hold ? <Play size={13} /> : <Pause size={13} />}
+            {hold ? <EqIcon name="play" size={13} className="h-[13px] w-[13px]" /> : <Pause size={13} />}
             {t(hold ? "queue.resume" : "queue.pause")}
           </button>
         )}
@@ -247,7 +248,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                       onClick={() => commitEdit(item)}
                       className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                     >
-                      <Check className="h-3 w-3" />
+                      <EqIcon name="check" size={12} className="h-3 w-3" />
                       <span>{t("queue.save")}</span>
                     </button>
                     <button
@@ -256,7 +257,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                       onClick={() => cancelEdit(item.id)}
                       className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
-                      <X className="h-3 w-3" />
+                      <EqIcon name="x" size={12} className="h-3 w-3" />
                       <span>{t("queue.discard")}</span>
                     </button>
                   </div>
@@ -284,7 +285,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                           className="inline-flex size-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-30"
                           onClick={() => onMove(item.id, direction)}
                         >
-                          {up ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                          {up ? <EqIcon name="chevron-up" size={14} className="h-3.5 w-3.5" /> : <EqIcon name="chevron-down" size={14} className="h-3.5 w-3.5" />}
                         </button>
                       );
                     })}
@@ -296,7 +297,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                       title={t("queue.editTitle")}
                       className="inline-flex h-7 items-center gap-1 rounded-md disabled:opacity-45 border border-[var(--border-subtle)]/80 bg-[var(--bg-elevated)]/70 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     >
-                      <Pencil className="h-3 w-3" />
+                      <EqIcon name="pencil" size={12} className="h-3 w-3" />
                       <span>{t("queue.edit")}</span>
                     </button>
                     <button
@@ -310,7 +311,7 @@ export const ComposerQueueDock: React.FC<ComposerQueueDockProps> = ({
                       title={t("queue.cancelTitle")}
                       className="inline-flex h-7 items-center gap-1 rounded-md disabled:opacity-45 border border-[var(--border-subtle)]/80 bg-[var(--bg-elevated)]/70 px-2 text-[11px] text-[var(--text-secondary)] transition-colors hover:border-[var(--status-danger)]/40 hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
                     >
-                      <Trash2 className="h-3 w-3" />
+                      <EqIcon name="x" size={12} className="h-3 w-3" />
                       <span>{t("queue.cancel")}</span>
                     </button>
                     <button

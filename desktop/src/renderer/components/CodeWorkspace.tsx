@@ -1,17 +1,15 @@
 import { resizeHandle } from "../lib/resize-handle";
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { EqIcon } from "./EquaxisIcons";
 import {
   ArrowLeftRight,
   Columns2,
   GripVertical,
-  Maximize2,
-  Minimize2,
-  MoreHorizontal,
+  LayoutGrid,
   PictureInPicture2,
   RotateCcw,
   ShieldAlert,
-  StickyNote,
   X
 } from "lucide-react";
 import type { DesktopSessionInfo, SessionMetaOverride, WorkspacePaneId } from "@shared/protocol";
@@ -34,7 +32,6 @@ import {
   makeSessionPaneId,
   minAxisPxForSubtree,
   resolveAdaptiveWorkspaceView,
-  type DockSide,
   type SplitLayoutNode
 } from "../lib/split-layout";
 import { useFocusTrap } from "../lib/useFocusTrap";
@@ -42,17 +39,12 @@ import { isAskUserApprovalItem } from "../lib/approval-display";
 import { createTranslator, useT } from "../lib/i18n";
 import { resolveSessionActiveSwarm } from "../lib/swarm-sessions";
 import { useDesktopStore, type SecondaryPaneId } from "../store/useDesktopStore";
-import { ChatThreadPane } from "./ChatThreadPane";
+import { ChatThreadPaneSlot } from "./chat/ChatThreadEmptyPane";
+import { summarizeTrackedDiff } from "./changes/ChangesDiffHelpers";
+import { PaneHeaderSlotContext } from "./workspace/PaneHeaderSlotContext";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
-import {
-  NerdChatStreamIcon,
-  NerdCodeWorkspaceIcon,
-  NerdGitDiffIcon,
-  NerdInspectorLayersIcon,
-  NerdPreviewGlobeIcon,
-  NerdTerminalIcon
-} from "./NerdIcons";
-import { PixelBeeAvatar } from "./swarm/PixelBeeAvatar";
+import { DockPositionIcon } from "./icons/ChromeMotionIcons";
+import { WorkspacePaneIcon } from "./icons/WorkspacePaneIcon";
 import { WorkspaceRightMenu } from "./workspace/WorkspaceRightMenu";
 
 // 重型工作区子面板按需懒加载，避免在仅开启对话主面板时提前加载终端、预览与编辑器依赖
@@ -81,84 +73,36 @@ const TerminalPane = React.lazy(() =>
   import("./TerminalPane").then((m) => ({ default: m.TerminalPane }))
 );
 
-const DockPositionIcon: React.FC<{ side: DockSide }> = ({ side }) => {
-  const fillProps =
-    side === "left"
-      ? { x: 3.5, y: 3.5, width: 6.5, height: 8 }
-      : side === "right"
-        ? { x: 10, y: 3.5, width: 6.5, height: 8 }
-        : side === "top"
-          ? { x: 3.5, y: 3.5, width: 13, height: 4 }
-          : { x: 3.5, y: 7.5, width: 13, height: 4 };
-
-  return (
-    <svg width="20" height="15" viewBox="0 0 20 15" fill="none" aria-hidden="true">
-      <rect
-        x="1.5"
-        y="1.5"
-        width="17"
-        height="12"
-        rx="2.5"
-        stroke="currentColor"
-        strokeWidth="1.5"
-      />
-      <rect {...fillProps} rx="1" fill="currentColor" />
-    </svg>
-  );
-};
-
 function getPaneMeta(
   pane: WorkspacePaneId,
   locale: "zh" | "en",
   sessions: readonly DesktopSessionInfo[] = [],
   sessionMeta: Record<string, SessionMetaOverride> = {},
-  activeSessionId: string | null = null
+  activeSessionId: string | null = null,
+  active = true
 ): { title: string; icon: React.ReactNode } {
   const t = createTranslator(locale);
   const tileSessionId = extractSessionPaneId(pane);
+  const iconCls = active ? "h-3.5 w-3.5 text-[var(--text-primary)]" : "h-3.5 w-3.5";
   if (tileSessionId) {
     const s = sessions.find((item) => item.id === tileSessionId);
     const title = s ? resolveSessionDisplayTitle(s, sessionMeta[s.id]?.customName) : tileSessionId.slice(0, 8);
     return {
       title,
-      icon: <NerdChatStreamIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+      icon: <WorkspacePaneIcon pane="chat" size={14} active={active} className={iconCls} />
     };
   }
   switch (pane) {
     case "diff":
-      return {
-        title: t("vm.pane.diff"),
-        icon: <NerdGitDiffIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
     case "files":
-      return {
-        title: t("vm.pane.files"),
-        icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
     case "terminal":
-      return {
-        title: t("vm.pane.terminal"),
-        icon: <NerdTerminalIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
     case "preview":
-      return {
-        title: t("vm.pane.preview"),
-        icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
     case "sidechat":
-      return {
-        title: t("vm.pane.sidechat"),
-        icon: <StickyNote className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
     case "inspector":
-      return {
-        title: t("vm.pane.inspector"),
-        icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
     case "swarm":
       return {
-        title: t("vm.pane.swarm"),
-        icon: <PixelBeeAvatar name="coordinator" size={14} />
+        title: t(`vm.pane.${pane}`),
+        icon: <WorkspacePaneIcon pane={pane} size={14} active={active} className={iconCls} />
       };
     case "chat":
     default: {
@@ -167,7 +111,7 @@ function getPaneMeta(
         title: activeSession
           ? resolveSessionDisplayTitle(activeSession, sessionMeta[activeSession.id]?.customName)
           : t("vm.pane.chat"),
-        icon: <NerdChatStreamIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+        icon: <WorkspacePaneIcon pane="chat" size={14} active={active} className={iconCls} />
       };
     }
   }
@@ -213,6 +157,25 @@ export const CodeWorkspace: React.FC = () => {
 
   const [dockMenuPane, setDockMenuPane] = useState<WorkspacePaneId | null>(null);
   const [dockDialogPos, setDockDialogPos] = useState<{ top: number; left: number } | null>(null);
+  const [paneHeaderSlots, setPaneHeaderSlots] = useState<
+    Partial<Record<WorkspacePaneId, HTMLDivElement | null>>
+  >({});
+  const paneHeaderSlotRefs = useRef<Partial<Record<WorkspacePaneId, HTMLDivElement | null>>>({});
+  const paneHeaderSlotCallbacksRef = useRef<
+    Map<WorkspacePaneId, (el: HTMLDivElement | null) => void>
+  >(new Map());
+  const registerPaneHeaderSlot = useCallback((paneId: WorkspacePaneId) => {
+    let cb = paneHeaderSlotCallbacksRef.current.get(paneId);
+    if (!cb) {
+      cb = (el: HTMLDivElement | null) => {
+        if (paneHeaderSlotRefs.current[paneId] === el) return;
+        paneHeaderSlotRefs.current[paneId] = el;
+        setPaneHeaderSlots((prev) => (prev[paneId] === el ? prev : { ...prev, [paneId]: el }));
+      };
+      paneHeaderSlotCallbacksRef.current.set(paneId, cb);
+    }
+    return cb;
+  }, []);
   const [resizeDrag, setResizeDrag] = useState<ResizeDragState | null>(null);
   const [paneDrag, setPaneDrag] = useState<PaneDragState | null>(null);
   const [workspaceSize, setWorkspaceSize] = useState<{ width: number; height: number }>({
@@ -483,9 +446,14 @@ export const CodeWorkspace: React.FC = () => {
     ? gitStatus.branch || "HEAD"
     : activeSession?.branch ?? "";
 
-  const addedCount = gitDiff?.added ?? gitStatus?.added ?? 0;
-  const removedCount = gitDiff?.removed ?? gitStatus?.removed ?? 0;
-  const hasDiffChanges = addedCount > 0 || removedCount > 0 || (gitDiff?.files?.length ?? 0) > 0;
+  const trackedDiffSummary = useMemo(
+    () => summarizeTrackedDiff(gitDiff, gitStatus),
+    [gitDiff, gitStatus]
+  );
+  const addedCount = trackedDiffSummary.added;
+  const removedCount = trackedDiffSummary.removed;
+  const hasDiffChanges =
+    addedCount > 0 || removedCount > 0 || trackedDiffSummary.trackedFilesCount > 0;
 
   const hasSecondaryOpen = openPanes.some((p) => p !== "chat") || minimizedPanes.length > 0;
   const isMultiPane = openPanes.length > 1;
@@ -494,7 +462,7 @@ export const CodeWorkspace: React.FC = () => {
     const tileSessionId = extractSessionPaneId(pane);
     if (tileSessionId) {
       return (
-        <ChatThreadPane
+        <ChatThreadPaneSlot
           sessionId={tileSessionId}
           isWorkspaceTile
           findScopeId={`code-tile:${pane}`}
@@ -507,9 +475,9 @@ export const CodeWorkspace: React.FC = () => {
         if (splitSessionId && !openPanes.includes(makeSessionPaneId(splitSessionId))) {
           const isVerticalSplit = splitCompareSide === "top" || splitCompareSide === "bottom";
           const compareFirst = splitCompareSide === "left" || splitCompareSide === "top";
-          const activePaneNode = <ChatThreadPane findScopeId="code-primary" isPrimaryFindPane />;
+          const activePaneNode = <ChatThreadPaneSlot findScopeId="code-primary" isPrimaryFindPane />;
           const comparePaneNode = (
-            <ChatThreadPane
+            <ChatThreadPaneSlot
               sessionId={splitSessionId}
               isSplitCompare
               findScopeId={`code-split:${splitSessionId}`}
@@ -604,7 +572,7 @@ export const CodeWorkspace: React.FC = () => {
             </div>
           );
         }
-        return <ChatThreadPane isWorkspaceTile={isMultiPane} findScopeId="code-primary" isPrimaryFindPane />;
+        return <ChatThreadPaneSlot isWorkspaceTile={isMultiPane} findScopeId="code-primary" isPrimaryFindPane />;
       case "diff":
         return <ChangesPane />;
       case "files":
@@ -680,21 +648,26 @@ export const CodeWorkspace: React.FC = () => {
                 active: false
               });
             }}
-            className={`relative flex h-[34px] shrink-0 items-center justify-between gap-2 px-2.5 select-none ${
+            className={`@container relative flex h-[34px] shrink-0 items-center justify-between gap-1.5 overflow-hidden px-2 select-none ${
               isCardShell
                 ? "bg-transparent"
                 : "border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]"
             } ${isMax ? "" : "cursor-grab active:cursor-grabbing"}`}
           >
-            <div className="flex min-w-0 items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1.5">
               {!isMax && <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />}
               {meta.icon}
-              <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+              <span className="hidden truncate text-[12px] font-medium text-[var(--text-primary)] @[440px]:inline">
                 {meta.title}
               </span>
             </div>
 
-            <div className="relative flex shrink-0 items-center gap-0.5">
+            <div
+              ref={registerPaneHeaderSlot(paneId)}
+              className="flex min-w-0 flex-1 items-center justify-between gap-1.5 overflow-hidden"
+            />
+
+            <div className="relative flex shrink-0 items-center gap-0.5 border-l border-[var(--border-subtle)]/70 pl-1">
               {(isMultiPane || isMax) && (
                 <div className="relative">
                   <button
@@ -720,7 +693,7 @@ export const CodeWorkspace: React.FC = () => {
                         : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     }`}
                   >
-                    <MoreHorizontal className="h-3.5 w-3.5" />
+                    <LayoutGrid className="h-3.5 w-3.5" />
                   </button>
 
                   {isDockMenuOpen && (() => {
@@ -795,7 +768,7 @@ export const CodeWorkspace: React.FC = () => {
                             }}
                             className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                           >
-                            {isMax ? <Minimize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" /> : <Maximize2 className="h-3.5 w-3.5 text-[var(--text-muted)]" />}
+                            {isMax ? <EqIcon name="minimize-2" size={14} className="h-3.5 w-3.5 text-[var(--text-muted)]" /> : <EqIcon name="maximize-2" size={14} className="h-3.5 w-3.5 text-[var(--text-muted)]" />}
                             <span>{isMax ? t("vm.workspace.restore") : t("vm.workspace.maximize")}</span>
                           </button>
 
@@ -861,7 +834,7 @@ export const CodeWorkspace: React.FC = () => {
                   title={t("a11y.restorePane")}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
-                  <Minimize2 className="h-3.5 w-3.5" />
+                  <EqIcon name="minimize-2" size={14} className="h-3.5 w-3.5" />
                 </button>
               )}
 
@@ -888,8 +861,8 @@ export const CodeWorkspace: React.FC = () => {
             className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2 py-1"
           >
             {adaptiveView.stackedPanes.map((sp) => {
-              const spMeta = getPaneMeta(sp, locale, sessions, sessionMeta, activeSessionId);
               const isSelected = sp === paneId;
+              const spMeta = getPaneMeta(sp, locale, sessions, sessionMeta, activeSessionId, isSelected);
               return (
                 <div
                   key={sp}
@@ -939,7 +912,7 @@ export const CodeWorkspace: React.FC = () => {
               const terminalMeta =
                 paneId === "terminal"
                   ? meta
-                  : getPaneMeta("terminal", locale, sessions, sessionMeta, activeSessionId);
+                  : getPaneMeta("terminal", locale, sessions, sessionMeta, activeSessionId, false);
               const isTerminalActive = paneId === "terminal";
               return (
                 <>
@@ -965,27 +938,31 @@ export const CodeWorkspace: React.FC = () => {
                     </PaneErrorBoundary>
                   </div>
                   {!isTerminalActive && (
-                    <PaneErrorBoundary
-                      paneId={paneId}
-                      paneTitle={meta.title}
-                      locale={locale}
-                      resetKey={`${paneId}:${activeSessionId ?? ""}`}
-                    >
-                      <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
-                    </PaneErrorBoundary>
+                    <PaneHeaderSlotContext.Provider value={paneHeaderSlots[paneId] ?? null}>
+                      <PaneErrorBoundary
+                        paneId={paneId}
+                        paneTitle={meta.title}
+                        locale={locale}
+                        resetKey={`${paneId}:${activeSessionId ?? ""}`}
+                      >
+                        <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
+                      </PaneErrorBoundary>
+                    </PaneHeaderSlotContext.Provider>
                   )}
                 </>
               );
             }
             return (
-              <PaneErrorBoundary
-                paneId={paneId}
-                paneTitle={meta.title}
-                locale={locale}
-                resetKey={`${paneId}:${activeSessionId ?? ""}`}
-              >
-                <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
-              </PaneErrorBoundary>
+              <PaneHeaderSlotContext.Provider value={paneHeaderSlots[paneId] ?? null}>
+                <PaneErrorBoundary
+                  paneId={paneId}
+                  paneTitle={meta.title}
+                  locale={locale}
+                  resetKey={`${paneId}:${activeSessionId ?? ""}`}
+                >
+                  <Suspense fallback={null}>{renderPaneContent(paneId)}</Suspense>
+                </PaneErrorBoundary>
+              </PaneHeaderSlotContext.Provider>
             );
           })()}
         </div>
@@ -1233,19 +1210,6 @@ export const CodeWorkspace: React.FC = () => {
               <span className="tabular-nums">{t("vm.workspace.pendingApprovalsBadge", { count: securityApprovals.length })}</span>
             </button>
           )}
-          {hasDiffChanges && (
-            <button
-              type="button"
-              onClick={() => togglePane("diff")}
-              title={t("vm.workspace.viewChangesDiffTitle")}
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 font-mono text-[11.5px] tabular-nums transition-all duration-150 active:scale-[0.95] ${
-                openPanes.includes("diff") ? "bg-[var(--bg-active)]" : "hover:bg-[var(--bg-hover)]"
-              }`}
-            >
-              <span className="text-[var(--diff-add-text)]">+{addedCount}</span>
-              <span className="text-[var(--diff-del-text)]">-{removedCount}</span>
-            </button>
-          )}
 
           {(swarmTotalCount > 0 || openPanes.includes("swarm")) && (
             <button
@@ -1259,7 +1223,7 @@ export const CodeWorkspace: React.FC = () => {
                   : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
-              <PixelBeeAvatar name="coordinator" state={swarmWorkingCount > 0 ? "active" : "waiting"} size={14} />
+              <WorkspacePaneIcon pane="swarm" size={14} active={openPanes.includes("swarm")} className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Swarm</span>
               {swarmTotalCount > 0 && (
                 <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] tabular-nums text-[var(--accent-primary)]">

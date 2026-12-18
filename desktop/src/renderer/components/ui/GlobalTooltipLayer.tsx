@@ -105,6 +105,19 @@ function findTooltipTarget(
   return null;
 }
 
+function isClickTriggerTarget(el: Element): boolean {
+  return el.getAttribute("data-tooltip-trigger") === "click";
+}
+
+/** 仅对显式声明 `data-tooltip-trigger="click"` 的目标同步 DOM `aria-expanded`，避免与 React props 漂移。 */
+function syncAriaExpanded(el: Element, expanded: boolean): void {
+  if (!isClickTriggerTarget(el) || !el.isConnected) return;
+  const next = expanded ? "true" : "false";
+  if (el.getAttribute("aria-expanded") !== next) {
+    el.setAttribute("aria-expanded", next);
+  }
+}
+
 function matchesFocusVisible(el: Element): boolean {
   try {
     return typeof el.matches === "function" ? el.matches(":focus-visible") : true;
@@ -129,7 +142,8 @@ interface ActiveTipView {
  *   离开、点击、滚动或失焦时自动无损还原，且不覆写 React 期间写入的新值；
  * - 支持热启动连续扫视延迟（300ms / 60ms）、自动上下翻转与视口边界钳制；
  * - 通过 `createPortal` 渲染至 `document.body`，不受祖先 `overflow: hidden` 裁切；
- * - 需保留原生提示的个别节点可添加 `data-native-title="true"`。
+ * - 需保留原生提示的个别节点可添加 `data-native-title="true"`；
+ * - 需支持点击 / `Enter` / `Space` 主动切换浮层的按钮可添加 `data-tooltip-trigger="click"`（同步维护 `aria-expanded`）。
  */
 export const GlobalTooltipLayer: React.FC = () => {
   const [tip, setTip] = useState<ActiveTipView | null>(null);
@@ -137,7 +151,7 @@ export const GlobalTooltipLayer: React.FC = () => {
   const stashedRef = useRef<WeakMap<Element, string>>(new WeakMap());
   const activeTargetRef = useRef<Element | null>(null);
   const activeModeRef = useRef<"idle" | "pending" | "visible" | "suppressed">("idle");
-  const triggerKindRef = useRef<"pointer" | "focus" | null>(null);
+  const triggerKindRef = useRef<"pointer" | "focus" | "click" | null>(null);
   const timerRef = useRef<number | null>(null);
   const observerRef = useRef<MutationObserver | null>(null);
   const mutatingSelfRef = useRef(false);
@@ -183,6 +197,7 @@ export const GlobalTooltipLayer: React.FC = () => {
       triggerKindRef.current = null;
       if (prev) {
         restoreTitle(prev);
+        syncAriaExpanded(prev, false);
       }
       if (isVisibleRef.current) {
         isVisibleRef.current = false;
@@ -198,16 +213,45 @@ export const GlobalTooltipLayer: React.FC = () => {
   /** 点击后立即隐藏浮层，但继续抑制当前元素的原生 title 直至指针离开，避免原地晃动弹出系统框 */
   const suppressUntilLeave = useCallback(() => {
     clearTimer();
-    if (!activeTargetRef.current) return;
+    const current = activeTargetRef.current;
+    if (!current) return;
     activeModeRef.current = "suppressed";
+    syncAriaExpanded(current, false);
     if (isVisibleRef.current) {
       isVisibleRef.current = false;
       setTip(null);
     }
   }, [clearTimer]);
 
+  const commitVisible = useCallback(
+    (el: Element) => {
+      if (activeTargetRef.current !== el || !el.isConnected) {
+        if (activeModeRef.current !== "suppressed") releaseActive(false);
+        return;
+      }
+      const currentText = stashedRef.current.get(el) ?? "";
+      if (!currentText.trim()) {
+        releaseActive(false);
+        return;
+      }
+      activeModeRef.current = "visible";
+      isVisibleRef.current = true;
+      syncAriaExpanded(el, true);
+      setTip({
+        id: nextIdRef.current++,
+        text: currentText,
+        target: el,
+        left: -9999,
+        top: -9999,
+        placement: "top",
+        measured: false
+      });
+    },
+    [releaseActive]
+  );
+
   const engageTarget = useCallback(
-    (el: Element, kind: "pointer" | "focus") => {
+    (el: Element, kind: "pointer" | "focus" | "click") => {
       if (activeTargetRef.current === el) return;
       releaseActive(true);
 
@@ -253,9 +297,13 @@ export const GlobalTooltipLayer: React.FC = () => {
         observerRef.current = observer;
       }
 
+      if (kind === "click") {
+        commitVisible(el);
+        return;
+      }
+
       const now = Date.now();
       const delay = now - lastClosedAtRef.current <= SKIP_DELAY_MS ? WARM_DELAY_MS : OPEN_DELAY_MS;
-      const viewId = nextIdRef.current++;
 
       timerRef.current = window.setTimeout(() => {
         timerRef.current = null;
@@ -267,25 +315,10 @@ export const GlobalTooltipLayer: React.FC = () => {
           if (activeModeRef.current !== "suppressed") releaseActive(false);
           return;
         }
-        const currentText = stashedRef.current.get(el) ?? "";
-        if (!currentText.trim()) {
-          releaseActive(false);
-          return;
-        }
-        activeModeRef.current = "visible";
-        isVisibleRef.current = true;
-        setTip({
-          id: viewId,
-          text: currentText,
-          target: el,
-          left: -9999,
-          top: -9999,
-          placement: "top",
-          measured: false
-        });
+        commitVisible(el);
       }, delay);
     },
-    [releaseActive]
+    [commitVisible, releaseActive]
   );
 
   useEffect(() => {
@@ -303,18 +336,59 @@ export const GlobalTooltipLayer: React.FC = () => {
 
     const handlePointerOut = (e: PointerEvent) => {
       const current = activeTargetRef.current;
-      if (!current || triggerKindRef.current !== "pointer") return;
-      if (e.relatedTarget instanceof Node && current.contains(e.relatedTarget)) return;
-      releaseActive(true);
+      if (!current) return;
+      if (triggerKindRef.current !== "pointer" && activeModeRef.current !== "suppressed") return;
+      if (typeof Node !== "undefined" && e.relatedTarget instanceof Node && current.contains(e.relatedTarget)) {
+        return;
+      }
+      releaseActive(activeModeRef.current !== "suppressed");
     };
 
-    const handlePointerDown = () => {
-      if (!activeTargetRef.current) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const current = activeTargetRef.current;
+      if (!current) return;
+      const isNonPrimaryButton = typeof e.button === "number" && e.button !== 0;
+      const pressedTarget = findTooltipTarget(e.target, current, stashedRef.current);
+      if (!isNonPrimaryButton && pressedTarget === current && isClickTriggerTarget(current)) {
+        // 取消按住期间尚未到期的 hover/focus 延迟定时器，避免松手触发 click 时意外先弹后关
+        if (activeModeRef.current === "pending") {
+          clearTimer();
+        }
+        return;
+      }
       if (triggerKindRef.current === "pointer") {
         suppressUntilLeave();
       } else {
         releaseActive(false);
       }
+    };
+
+    const handleClick = (e: MouseEvent) => {
+      const current = activeTargetRef.current;
+      const found = findTooltipTarget(e.target, current, stashedRef.current);
+      if (!found || !isClickTriggerTarget(found)) return;
+
+      if (current === found && activeModeRef.current === "visible") {
+        const pointerType = (e as PointerEvent).pointerType;
+        const keepSuppressed = pointerType
+          ? pointerType === "mouse" || pointerType === "pen"
+          : e.detail > 0;
+        if (keepSuppressed) {
+          suppressUntilLeave();
+        } else {
+          releaseActive(false);
+        }
+        return;
+      }
+
+      if (current === found) {
+        clearTimer();
+        triggerKindRef.current = "click";
+        commitVisible(found);
+        return;
+      }
+
+      engageTarget(found, "click");
     };
 
     const handleFocusIn = (e: FocusEvent) => {
@@ -326,8 +400,11 @@ export const GlobalTooltipLayer: React.FC = () => {
 
     const handleFocusOut = (e: FocusEvent) => {
       const current = activeTargetRef.current;
-      if (!current || triggerKindRef.current !== "focus") return;
-      if (e.relatedTarget instanceof Node && current.contains(e.relatedTarget)) return;
+      if (!current) return;
+      if (triggerKindRef.current !== "focus" && triggerKindRef.current !== "click") return;
+      if (typeof Node !== "undefined" && e.relatedTarget instanceof Node && current.contains(e.relatedTarget)) {
+        return;
+      }
       releaseActive(false);
     };
 
@@ -349,6 +426,7 @@ export const GlobalTooltipLayer: React.FC = () => {
     document.addEventListener("pointerover", handlePointerOver, true);
     document.addEventListener("pointerout", handlePointerOut, true);
     document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("click", handleClick, true);
     document.addEventListener("focusin", handleFocusIn, true);
     document.addEventListener("focusout", handleFocusOut, true);
     document.addEventListener("keydown", handleKeyDown, true);
@@ -362,6 +440,7 @@ export const GlobalTooltipLayer: React.FC = () => {
       document.removeEventListener("pointerover", handlePointerOver, true);
       document.removeEventListener("pointerout", handlePointerOut, true);
       document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("click", handleClick, true);
       document.removeEventListener("focusin", handleFocusIn, true);
       document.removeEventListener("focusout", handleFocusOut, true);
       document.removeEventListener("keydown", handleKeyDown, true);
@@ -372,7 +451,7 @@ export const GlobalTooltipLayer: React.FC = () => {
       window.removeEventListener("blur", handleDismiss);
       releaseActive(false);
     };
-  }, [engageTarget, releaseActive, suppressUntilLeave]);
+  }, [clearTimer, commitVisible, engageTarget, releaseActive, suppressUntilLeave]);
 
   useLayoutEffect(() => {
     if (!tip) return;

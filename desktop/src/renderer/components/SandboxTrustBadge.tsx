@@ -1,5 +1,6 @@
 import React from "react";
-import { Shield, ShieldAlert, ShieldCheck } from "lucide-react";
+import { ShieldAlert } from "lucide-react";
+import { EqSandboxIcon } from "./EquaxisIcons";
 import type { SandboxCapabilityProfile } from "@shared/protocol";
 import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
@@ -59,10 +60,8 @@ export const SandboxTrustBadge: React.FC = () => {
     >
       {isZen ? (
         <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-      ) : profile.kernelIsolated ? (
-        <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
       ) : (
-        <Shield className="h-3.5 w-3.5 shrink-0" />
+        <EqSandboxIcon size={14} weight={profile.kernelIsolated ? "semibold" : "medium"} className="h-3.5 w-3.5 shrink-0" />
       )}
       <span>{label}</span>
     </button>

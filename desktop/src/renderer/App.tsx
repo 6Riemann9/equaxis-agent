@@ -16,6 +16,7 @@ import {
 import { isSwarmWorkerSession } from "./lib/swarm-sessions";
 import { hasVisibleBlockingOverlay } from "./lib/useFocusTrap";
 import { resetAppZoom, restoreSavedAppZoom, zoomInApp, zoomOutApp } from "./lib/window-zoom";
+import { CommandPalette } from "./components/CommandPalette";
 import { TopNavBar } from "./components/TopNavBar";
 import { GlobalTooltipLayer } from "./components/ui/GlobalTooltipLayer";
 import { useWindowBootstrap } from "./hooks/useWindowBootstrap";
@@ -54,9 +55,6 @@ const ShortcutCheatsheetModal = React.lazy(() =>
   loadAppOverlays().then((m) => ({
     default: m.ShortcutCheatsheetModal
   }))
-);
-const CommandPalette = React.lazy(() =>
-  loadAppOverlays().then((m) => ({ default: m.CommandPalette }))
 );
 const WorkspaceTrustModal = React.lazy(() =>
   loadAppOverlays().then((m) => ({ default: m.WorkspaceTrustModal }))
@@ -130,9 +128,10 @@ export const App: React.FC = () => {
     restoreSavedAppZoom();
   }, []);
 
-  // 首帧渲染就绪后在浏览器空闲期轻量预取 SettingsModal 外壳 chunk，降低首次打开设置的冷启动延迟
+  // 首帧渲染就绪后延迟安排浏览器空闲期预取 SettingsModal 外壳，避免在 FCP 前抢占冷启动请求
   useEffect(() => {
     if (typeof window === "undefined") return;
+    const SETTINGS_PREFETCH_DELAY_MS = 2000;
     let cancelled = false;
     let idleHandle: number | null = null;
     let idleTimeoutHandle: number | null = null;
@@ -146,6 +145,14 @@ export const App: React.FC = () => {
         // catch-ok: 空闲预取 SettingsModal 失败时忽略，实际打开时仍会按需重新加载
       });
     };
+    const enqueueIdlePrefetch = () => {
+      if (cancelled) return;
+      if (typeof win.requestIdleCallback === "function") {
+        idleHandle = win.requestIdleCallback(prefetchSettingsModal, { timeout: 2500 });
+      } else {
+        prefetchSettingsModal();
+      }
+    };
     const scheduleIdlePrefetch = () => {
       if (cancelled) return;
       const api = getDesktopClient();
@@ -154,11 +161,7 @@ export const App: React.FC = () => {
           // catch-ok: 首帧性能埋点上报失败时不影响渲染主流程
         });
       }
-      if (typeof win.requestIdleCallback === "function") {
-        idleHandle = win.requestIdleCallback(prefetchSettingsModal, { timeout: 2500 });
-      } else {
-        idleTimeoutHandle = window.setTimeout(prefetchSettingsModal, 1200);
-      }
+      idleTimeoutHandle = window.setTimeout(enqueueIdlePrefetch, SETTINGS_PREFETCH_DELAY_MS);
     };
     let rafHandle: number | null = null;
     let rafFallbackTimeout: number | null = null;
@@ -636,8 +639,11 @@ export const App: React.FC = () => {
         {draggingSidebar && <div className="fixed inset-0 z-40 cursor-col-resize" />}
       </div>
 
+      {/* 命令面板与全局提示层置于 Suspense 外并直接导入，确保 Ctrl+K 同步聚焦（不漏字到聊天草稿）且首帧首次悬停即响应 */}
+      {commandPaletteOpen ? <CommandPalette /> : null}
+      <GlobalTooltipLayer />
+
       <Suspense fallback={null}>
-        {commandPaletteOpen ? <CommandPalette /> : null}
         {shortcutCheatsheetOpen ? <ShortcutCheatsheetModal /> : null}
         {settingsOpen ? <SettingsModal /> : null}
         {trustPromptStatus ? (
@@ -672,7 +678,6 @@ export const App: React.FC = () => {
           />
         ) : null}
       </Suspense>
-      <GlobalTooltipLayer />
     </div>
   );
 };

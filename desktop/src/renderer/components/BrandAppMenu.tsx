@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Code2,
   Command,
   ExternalLink,
   FolderOpen,
@@ -16,6 +17,7 @@ import {
 import { COWORK_ENABLED, type BrandThemeId } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { getDesktopClient } from "../lib/client";
+import { openTargetInExternalIde } from "../lib/external-ide";
 import { selectByLocale, useT } from "../lib/i18n";
 import {
   formatZoomPercent,
@@ -398,6 +400,24 @@ export const BrandAppMenu: React.FC<{ defaultOpen?: boolean }> = ({ defaultOpen 
               <FolderOpen className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
               <span className="truncate">
                 {t("brandMenu.openProjectFolder")}
+              </span>
+            </button>
+          )}
+
+          {cwd && api.isElectron && typeof api.systemOpenInIde === "function" && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="brand-menu-open-ide"
+              onClick={() => {
+                void openTargetInExternalIde({ path: cwd });
+                setOpen(false);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]"
+            >
+              <Code2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <span className="truncate">
+                {t("brandMenu.openProjectInIde")}
               </span>
             </button>
           )}

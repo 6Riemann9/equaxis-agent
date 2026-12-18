@@ -8,6 +8,7 @@ import type {
   UpdateCheckResult
 } from "../shared/protocol.js";
 import { encodeRfc2047Header } from "./window-shell-helpers.js";
+import { compareSemVer, parseStrictSemVer } from "./updater/semver.js";
 
 export type NotificationTestTarget = "all" | "native" | "webhook" | "ntfy" | "telegram";
 
@@ -339,21 +340,23 @@ export async function testDesktopNotification(
   );
 }
 
-function parseSemverTuple(raw: string): [number, number, number] | null {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(raw.trim());
-  if (!m) return null;
-  return [Number(m[1]), Number(m[2]), Number(m[3])];
+function tryParseSemver(raw: string) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().replace(/^V(?=\d)/, "v");
+  if (!trimmed) return null;
+  try {
+    return parseStrictSemVer(trimmed);
+  } catch {
+    // catch-ok: 非法 SemVer 字符串按非新版本处理，避免更新检查抛错中断
+    return null;
+  }
 }
 
 export function isNewerSemver(candidate: string, current: string): boolean {
-  const a = parseSemverTuple(candidate);
-  const b = parseSemverTuple(current);
+  const a = tryParseSemver(candidate);
+  const b = tryParseSemver(current);
   if (!a || !b) return false;
-  for (let i = 0; i < 3; i += 1) {
-    if (a[i] > b[i]) return true;
-    if (a[i] < b[i]) return false;
-  }
-  return false;
+  return compareSemVer(a, b) > 0;
 }
 
 /**

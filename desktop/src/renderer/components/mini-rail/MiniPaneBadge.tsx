@@ -1,55 +1,25 @@
 import React from "react";
-import { StickyNote, Users } from "lucide-react";
 import { createTranslator, useT, type Locale } from "../../lib/i18n";
 import { pickPreviewDevScripts, splitPathDisplay, type MiniPaneId } from "../../lib/mini-pane-layout";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
-import {
-  NerdCodeWorkspaceIcon,
-  NerdGitDiffIcon,
-  NerdInspectorLayersIcon,
-  NerdPreviewGlobeIcon,
-  NerdTerminalIcon
-} from "../NerdIcons";
+import { WorkspacePaneIcon } from "../icons/WorkspacePaneIcon";
+
+const MINI_PANE_TITLE_KEYS = {
+  diff: "vm.pane.diff",
+  files: "vm.pane.files",
+  terminal: "vm.pane.terminal",
+  preview: "vm.pane.preview",
+  sidechat: "vm.pane.sidechat",
+  inspector: "vm.pane.inspector",
+  swarm: "vm.pane.swarm"
+} as const satisfies Record<MiniPaneId, string>;
 
 export function getMiniPaneMeta(pane: MiniPaneId, locale: Locale): { title: string; icon: React.ReactNode } {
   const t = createTranslator(locale);
-  switch (pane) {
-    case "diff":
-      return {
-        title: t("vm.pane.diff"),
-        icon: <NerdGitDiffIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
-    case "files":
-      return {
-        title: t("vm.pane.files"),
-        icon: <NerdCodeWorkspaceIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
-    case "terminal":
-      return {
-        title: t("vm.pane.terminal"),
-        icon: <NerdTerminalIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
-    case "preview":
-      return {
-        title: t("vm.pane.preview"),
-        icon: <NerdPreviewGlobeIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
-    case "sidechat":
-      return {
-        title: t("vm.pane.sidechat"),
-        icon: <StickyNote className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
-    case "inspector":
-      return {
-        title: t("vm.pane.inspector"),
-        icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
-    case "swarm":
-      return {
-        title: t("vm.pane.swarm"),
-        icon: <Users className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
-  }
+  return {
+    title: t(MINI_PANE_TITLE_KEYS[pane]),
+    icon: <WorkspacePaneIcon pane={pane} size={14} active className="h-3.5 w-3.5" />
+  };
 }
 
 export const MiniPaneBadge: React.FC<{

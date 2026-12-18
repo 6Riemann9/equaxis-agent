@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, Search, Star, WifiOff } from "lucide-react";
+import { Star, WifiOff } from "lucide-react";
+import { EqIcon } from "../EquaxisIcons";
 import {
   ALL_THINKING_LEVELS,
   THINKING_LEVEL_META,
@@ -332,12 +333,12 @@ export const ComposerModelMenu: React.FC<{
             <span className="shrink-0">{!backup ? t("sx.models.noBackupMatch") :
               usingBackup ? t("sx.models.usingBackup") : t("sx.models.useBackup")}</span>
             {backup && <span className="truncate text-[var(--text-primary)]">{modelDisplayName(backup)} · {backup.provider}</span>}
-            {!usingBackup && <ChevronRight className="h-3 w-3 shrink-0" />}
+            {!usingBackup && <EqIcon name="chevron-right" size={12} className="h-3 w-3 shrink-0" />}
           </button>
         )}
         {displayModels.length > 8 && (
           <div className="relative mb-1.5">
-            <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--text-muted)]" />
+            <EqIcon name="search" size={12} className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--text-muted)]" />
             <input
               type="text"
               ref={searchInput}
@@ -440,7 +441,7 @@ export const ComposerModelMenu: React.FC<{
                       </div>
                     </div>
                     {selected && (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                      <EqIcon name="check" size={14} className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
                     )}
                   </button>
                   <button
@@ -467,7 +468,7 @@ export const ComposerModelMenu: React.FC<{
             className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <span>{t("ccs.composer.manageModels")}</span>
-            <ChevronRight className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <EqIcon name="chevron-right" size={14} className="h-3.5 w-3.5 text-[var(--text-muted)]" />
           </button>
         </div>
       </div>

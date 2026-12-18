@@ -211,7 +211,7 @@ export const CompanionTeamCard: React.FC<CompanionTeamCardProps> = ({
                   type="button"
                   disabled={workerBusy}
                   onClick={() => void handleStopWorker()}
-                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2.5 text-[11.5px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)] hover:text-white disabled:opacity-50"
+                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2.5 text-[11.5px] font-medium text-[var(--status-danger)] transition-colors hover:bg-[var(--status-danger)] hover:text-[var(--status-danger-ink)] disabled:opacity-50"
                 >
                   {workerBusy ? (
                     <Loader2 className="h-3 w-3 animate-spin" />

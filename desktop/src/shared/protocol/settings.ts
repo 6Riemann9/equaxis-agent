@@ -138,6 +138,56 @@ export type MidTurnSendMode = "queue" | "steer";
 export type InactiveArchivePolicy = "never" | "7d" | "14d" | "30d";
 export type WorktreeLocationOption = "inside-project" | "global-equaxis";
 export type OutputStyleOption = "default" | "concise" | "detailed" | "technical";
+export type ExternalIdeId =
+  | "vscode"
+  | "vscode-insiders"
+  | "cursor"
+  | "windsurf"
+  | "antigravity"
+  | "zed"
+  | "trae"
+  | "webstorm"
+  | "terminal"
+  | "git-bash"
+  | "wsl"
+  | "custom";
+export type ExternalIdePreference = "auto" | ExternalIdeId;
+
+export interface DetectedExternalIde {
+  id: ExternalIdeId;
+  label: string;
+  command: string;
+  available: boolean;
+  supportsLineJump: boolean;
+}
+
+export interface SystemListExternalIdesParams {
+  forceRefresh?: boolean;
+}
+
+export interface SystemListExternalIdesResult {
+  ides: DetectedExternalIde[];
+  preferredIde: ExternalIdePreference;
+  customIdeCommand: string;
+  platform: string;
+}
+
+export interface SystemOpenInIdeParams {
+  path: string;
+  line?: number;
+  column?: number;
+  ideId?: ExternalIdeId;
+}
+
+export interface SystemOpenInIdeResult {
+  ok: boolean;
+  ideId: ExternalIdeId;
+  ideLabel: string;
+  command: string;
+  targetPath: string;
+  line?: number;
+  column?: number;
+}
 
 export interface DesktopProfileSettings {
   displayName: string;
@@ -186,6 +236,8 @@ export interface DesktopCodeSettings {
   fallbackProvider?: string;
   fallbackModel?: string;
   outputStyle: OutputStyleOption;
+  preferredExternalIde?: ExternalIdePreference;
+  customExternalIdeCommand?: string;
 }
 
 export interface DesktopCoworkSettings {

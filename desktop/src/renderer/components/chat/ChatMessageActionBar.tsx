@@ -1,8 +1,9 @@
 import { estimatedCost } from "../../lib/usage-format";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, GitFork, Pencil, Pin, RotateCcw, Send, Square, Volume2, X } from "lucide-react";
+import { EqIcon } from "../EquaxisIcons";
 import { formatCompactMessageDate } from "../../lib/chat-interactions";
 import { type Locale, useT } from "../../lib/i18n";
+import { formatReadableModelLabel } from "../../lib/model-identity";
 import { desktopTtsPlayer, useTtsPlayerSnapshot } from "../../lib/tts-player";
 import { normalizeTtsSettings } from "../../lib/tts-text-splitter";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
@@ -45,6 +46,12 @@ export interface UserMessageActionBarProps {
   onEdit?: () => void;
 }
 
+const ACTION_BTN_BASE =
+  "flex h-6 w-6 items-center justify-center rounded-md transition-colors disabled:pointer-events-none disabled:opacity-35";
+const ACTION_BTN_IDLE = `${ACTION_BTN_BASE} text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]`;
+const ACTION_BTN_ACTIVE = `${ACTION_BTN_BASE} bg-[var(--accent-soft)] text-[var(--accent-primary)] hover:bg-[var(--accent-soft)]`;
+const ACTION_BTN_SUCCESS = `${ACTION_BTN_BASE} text-[var(--status-ok)] hover:bg-[var(--bg-hover)]`;
+
 /**
  * 用户消息气泡下方操作条（日期/时间、分叉、退回重试、编辑重发、复制）。
  */
@@ -61,9 +68,6 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
   const { copied, triggerCopy } = useCopyWithFeedback(copyText);
   const compactTime = formatCompactMessageDate(timestamp, locale);
   const fullTime = timestamp > 0 ? new Date(timestamp).toLocaleString() : "";
-
-  const btnCls =
-    "flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-35";
 
   return (
     <div
@@ -91,9 +95,9 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
             onClick={onFork}
             aria-label={t("ccs.chat.forkFromHere")}
             title={t("ccs.chat.forkFromHere")}
-            className={btnCls}
+            className={ACTION_BTN_IDLE}
           >
-            <GitFork className="h-3.5 w-3.5" />
+            <EqIcon name="fork" size={14} className="h-3.5 w-3.5" />
           </button>
         )}
         {onRetry && (
@@ -104,9 +108,9 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
             onClick={onRetry}
             aria-label={t("ccs.chat.rewindAndRetry")}
             title={t("ccs.chat.rewindAndRetry")}
-            className={btnCls}
+            className={ACTION_BTN_IDLE}
           >
-            <RotateCcw className="h-3.5 w-3.5" />
+            <EqIcon name="rotate-ccw" size={14} className="h-3.5 w-3.5" />
           </button>
         )}
         {onEdit && (
@@ -117,9 +121,9 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
             onClick={onEdit}
             aria-label={t("ccs.chat.editAndResend")}
             title={t("ccs.chat.editAndResend")}
-            className={btnCls}
+            className={ACTION_BTN_IDLE}
           >
-            <Pencil className="h-3.5 w-3.5" />
+            <EqIcon name="pencil" size={14} className="h-3.5 w-3.5" />
           </button>
         )}
         <button
@@ -128,12 +132,12 @@ export const UserMessageActionBar: React.FC<UserMessageActionBarProps> = ({
           onClick={triggerCopy}
           aria-label={copied ? t("ccs.chat.copied") : t("ccs.chat.copyUserMessage")}
           title={copied ? t("ccs.chat.copied") : t("ccs.chat.copyUserMessage")}
-          className={btnCls}
+          className={copied ? ACTION_BTN_SUCCESS : ACTION_BTN_IDLE}
         >
           {copied ? (
-            <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+            <EqIcon name="check" size={14} className="h-3.5 w-3.5" />
           ) : (
-            <Copy className="h-3.5 w-3.5" />
+            <EqIcon name="copy" size={14} className="h-3.5 w-3.5" />
           )}
         </button>
       </div>
@@ -202,7 +206,7 @@ export const UserMessageInlineEditor: React.FC<UserMessageInlineEditorProps> = (
           onClick={onCancel}
           className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         >
-          <X className="h-3 w-3" />
+          <EqIcon name="x" size={12} className="h-3 w-3" />
           <span>{t("ccs.chat.cancelEdit")}</span>
         </button>
         <button
@@ -211,7 +215,7 @@ export const UserMessageInlineEditor: React.FC<UserMessageInlineEditorProps> = (
           onClick={() => onSubmit(draft.trim())}
           className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:opacity-40"
         >
-          <Send className="h-3 w-3" />
+          <EqIcon name="send" size={12} className="h-3 w-3" />
           <span>{t("ccs.chat.saveAndSend")}</span>
         </button>
       </div>
@@ -223,6 +227,8 @@ export interface AssistantMessageActionBarProps {
   timestamp: number;
   copyText: string;
   locale: Locale;
+  modelLabel?: string | null;
+  sameModelAsPrevious?: boolean;
   pinned?: boolean;
   isLatest?: boolean;
   disabledActions?: boolean;
@@ -246,6 +252,7 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
   timestamp,
   copyText,
   locale,
+  modelLabel,
   pinned = false,
   isLatest = false,
   disabledActions = false,
@@ -254,6 +261,11 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
   onTogglePin
 }) => {
   const t = useT(locale);
+  const models = useDesktopStore((s) => s.models);
+  const readableModel = formatReadableModelLabel(modelLabel, models);
+  const rawModel = typeof modelLabel === "string" ? modelLabel.trim() : "";
+  const compactTime = formatCompactMessageDate(timestamp, locale);
+  const fullTime = Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp).toLocaleString() : "";
   const { copied, triggerCopy } = useCopyWithFeedback(copyText);
   const rawTts = useDesktopStore((s) => s.settings.tts);
   const ttsSettings = useMemo(() => normalizeTtsSettings(rawTts), [rawTts]);
@@ -261,8 +273,6 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
   const speechId = `msg:${timestamp}:${copyText.slice(0, 32)}`;
   const isSpeakingThis = ttsSnap.status !== "idle" && ttsSnap.activeSpeechId === speechId;
 
-  const btnCls =
-    "flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:pointer-events-none disabled:opacity-35";
   const visibilityCls =
     pinned || isSpeakingThis || copied
       ? "opacity-100"
@@ -282,12 +292,12 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           onClick={triggerCopy}
           aria-label={copied ? t("ccs.chat.copied") : t("ccs.chat.copyResponse")}
           title={copied ? t("ccs.chat.copied") : t("ccs.chat.copyResponse")}
-          className={btnCls}
+          className={copied ? ACTION_BTN_SUCCESS : ACTION_BTN_IDLE}
         >
           {copied ? (
-            <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+            <EqIcon name="check" size={14} className="h-3.5 w-3.5" />
           ) : (
-            <Copy className="h-3.5 w-3.5" />
+            <EqIcon name="copy" size={14} className="h-3.5 w-3.5" />
           )}
         </button>
       )}
@@ -308,12 +318,12 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           }}
           aria-label={isSpeakingThis ? t("ccs.chat.stopSpeaking") : t("ccs.chat.speakResponse")}
           title={isSpeakingThis ? t("ccs.chat.stopSpeaking") : t("ccs.chat.speakResponse")}
-          className={`${btnCls} ${isSpeakingThis ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]" : ""}`}
+          className={isSpeakingThis ? ACTION_BTN_ACTIVE : ACTION_BTN_IDLE}
         >
           {isSpeakingThis ? (
-            <Square className="h-3 w-3 fill-current" />
+            <EqIcon name="stop" size={12} className="h-3 w-3" />
           ) : (
-            <Volume2 className="h-3.5 w-3.5" />
+            <EqIcon name="volume" size={14} className="h-3.5 w-3.5" />
           )}
         </button>
       )}
@@ -325,9 +335,9 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           onClick={onFork}
           aria-label={t("ccs.chat.forkFromHere")}
           title={t("ccs.chat.forkFromHere")}
-          className={btnCls}
+          className={ACTION_BTN_IDLE}
         >
-          <GitFork className="h-3.5 w-3.5" />
+          <EqIcon name="fork" size={14} className="h-3.5 w-3.5" />
         </button>
       )}
       {onTogglePin && (
@@ -338,46 +348,63 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           onClick={onTogglePin}
           aria-label={pinned ? t("ccs.chat.unpinMessage") : t("ccs.chat.pinMessage")}
           title={pinned ? t("ccs.chat.unpinMessage") : t("ccs.chat.pinMessage")}
-          className={`${btnCls} ${pinned ? "bg-[var(--accent-soft)] text-[var(--accent-primary)]" : ""}`}
+          className={pinned ? ACTION_BTN_ACTIVE : ACTION_BTN_IDLE}
         >
-          <Pin className="h-3.5 w-3.5" />
+          <EqIcon name="pin" size={14} active={pinned} className="h-3.5 w-3.5" />
         </button>
       )}
-      {usage && Number(usage.totalTokens) > 0 && (() => {
-        const inputTok = Math.max(0, Number(usage.inputTokens) || 0);
-        const outputTok = Math.max(0, Number(usage.outputTokens) || 0);
-        const cacheReadTok = Math.max(0, Number(usage.cacheReadTokens) || 0);
-        const cacheWriteTok = Math.max(0, Number(usage.cacheWriteTokens) || 0);
-        const totalTok = Math.max(0, Number(usage.totalTokens) || 0);
-        const denom = inputTok + cacheReadTok + cacheWriteTok;
-        const hitPct =
-          denom > 0 && (cacheReadTok > 0 || cacheWriteTok > 0)
-            ? Math.round((cacheReadTok / denom) * 100)
-            : null;
-        const cacheReadLabel =
-          cacheReadTok > 0
-            ? `cache_read ${cacheReadTok.toLocaleString()}${hitPct !== null ? ` (${hitPct}%)` : ""}`
-            : "";
-        const tooltip = [
-          `in ${inputTok.toLocaleString()}`,
-          `out ${outputTok.toLocaleString()}`,
-          cacheReadLabel,
-          cacheWriteTok > 0 ? `cache_write ${cacheWriteTok.toLocaleString()}` : "",
-          hitPct !== null && cacheReadTok === 0 ? `cache ${hitPct}%` : "",
-          typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd) && usage.costUsd > 0
-            ? t("sx.models.estimatedCost", { cost: estimatedCost(usage.costUsd) })
-            : ""
-        ]
-          .filter(Boolean)
-          .join(" · ");
+      {(() => {
+        const hasUsage = Boolean(usage && Number(usage.totalTokens) > 0);
+        const infoParts: string[] = [];
+        if (readableModel) {
+          infoParts.push(rawModel && rawModel !== readableModel ? `${readableModel} (${rawModel})` : readableModel);
+        }
+        if (hasUsage && usage) {
+          const inputTok = Math.max(0, Number(usage.inputTokens) || 0);
+          const outputTok = Math.max(0, Number(usage.outputTokens) || 0);
+          const cacheReadTok = Math.max(0, Number(usage.cacheReadTokens) || 0);
+          const cacheWriteTok = Math.max(0, Number(usage.cacheWriteTokens) || 0);
+          const totalTok = Math.max(0, Number(usage.totalTokens) || 0);
+          const denom = inputTok + cacheReadTok + cacheWriteTok;
+          const hitPct =
+            denom > 0 && (cacheReadTok > 0 || cacheWriteTok > 0)
+              ? Math.round((cacheReadTok / denom) * 100)
+              : null;
+          const cacheReadLabel =
+            cacheReadTok > 0
+              ? `cache_read ${cacheReadTok.toLocaleString()}${hitPct !== null ? ` (${hitPct}%)` : ""}`
+              : "";
+          const usageDetail = [
+            `${formatCompactTokens(totalTok)} tok`,
+            `in ${inputTok.toLocaleString()}`,
+            `out ${outputTok.toLocaleString()}`,
+            cacheReadLabel,
+            cacheWriteTok > 0 ? `cache_write ${cacheWriteTok.toLocaleString()}` : "",
+            hitPct !== null && cacheReadTok === 0 ? `cache ${hitPct}%` : "",
+            typeof usage.costUsd === "number" && Number.isFinite(usage.costUsd) && usage.costUsd > 0
+              ? t("sx.models.estimatedCost", { cost: estimatedCost(usage.costUsd) })
+              : ""
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          infoParts.push(usageDetail);
+        }
+        if (fullTime || compactTime) {
+          infoParts.push(fullTime || compactTime);
+        }
+        const metaTooltip = infoParts.join("\n");
+        if (!metaTooltip) return null;
         return (
-          <span
-            data-testid="assistant-msg-usage-pill"
-            title={tooltip}
-            className="ml-1.5 inline-flex cursor-default items-center text-[11px] tabular-nums text-[var(--text-muted)] transition-colors hover:text-[var(--text-secondary)]"
+          <button
+            type="button"
+            data-testid="assistant-msg-meta-info"
+            data-tooltip-trigger="click"
+            title={metaTooltip}
+            aria-label={metaTooltip}
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)] focus-visible:text-[var(--text-primary)]"
           >
-            {formatCompactTokens(totalTok)} tok
-          </span>
+            <EqIcon name="info" size={14} className="h-3.5 w-3.5" />
+          </button>
         );
       })()}
     </div>

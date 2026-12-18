@@ -36,7 +36,7 @@ import { ChatContextMenu, ChatHistory, useChatContextMenu } from "./chat/ChatCon
 import { buildDefaultChatFileMenuActions } from "./chat/ChatFileContextMenu";
 import { ChatFindBar, useChatFindController } from "./chat/ChatFindBar";
 import { AssistantMessageActionBar } from "./chat/ChatMessageActionBar";
-import { AssistantMessageHeader } from "./chat/AssistantMessageHeader";
+import { AssistantCollapsedPreview, AssistantMessageHeader } from "./chat/AssistantMessageHeader";
 import {
   AssistantTurnMessageRow,
   SystemAndUserMessageRow,
@@ -100,6 +100,7 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
   const locale = useDesktopStore((s) => s.locale);
   const t = useT(locale);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const [replyCollapsed, setReplyCollapsed] = useState(false);
 
   if (message.role === "system" || message.role === "user") {
     return (
@@ -170,6 +171,8 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
       : (message.thinking ?? "").trim().length > 0 && toolCount === 0
         ? t("ccs.chat.thinkingLabel")
         : t("ccs.chat.generatingLabel");
+  const canCollapseReply = !message.streaming && (displayText.trim().length > 0 || toolCount > 0 || hasThinking);
+  const isReplyCollapsed = canCollapseReply && replyCollapsed && !(highlightQuery.trim() && isActiveFindMatch);
 
   return (
     <div
@@ -189,7 +192,14 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
         isAborted={!message.streaming && Boolean(message.aborted)}
         isActive={Boolean(message.streaming)}
         activeLabel={singleActiveLabel}
+        collapsed={isReplyCollapsed}
+        onToggleCollapse={canCollapseReply ? () => setReplyCollapsed((v) => !v) : undefined}
       />
+
+      {isReplyCollapsed ? (
+        <AssistantCollapsedPreview text={displayText} onExpand={() => setReplyCollapsed(false)} />
+      ) : (
+        <>
 
       {collapseDetails && (hasThinking || toolCount > 0) ? (
         <>
@@ -291,12 +301,16 @@ export const MessageRow: React.FC<ChatMessageRowProps> = React.memo(({
           timestamp={message.timestamp}
           copyText={displayText}
           locale={locale}
+          modelLabel={message.modelLabel}
+          sameModelAsPrevious={sameModelAsPrevious}
           pinned={isPinned}
           isLatest={isLatest}
           disabledActions={isReadOnly || isSessionRunning}
           onFork={onFork ? () => onFork(message.entryId ?? message.id) : undefined}
           onTogglePin={onTogglePin ? () => onTogglePin(message.id) : undefined}
         />
+      )}
+        </>
       )}
       <span className="hidden" aria-hidden="true" data-message-copy-value={displayText} />
     </div>

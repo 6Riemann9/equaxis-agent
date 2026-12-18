@@ -1,14 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import {
-  FolderOpen,
-  Pencil,
-  Pin,
-  PinOff,
-  Plus,
-  SlidersHorizontal,
-  Trash2
-} from "lucide-react";
+import { EqIcon } from "../EquaxisIcons";
 import type { SidebarProjectGroup } from "../../lib/sidebar-projects";
 import { useT, type Locale } from "../../lib/i18n";
 
@@ -100,7 +92,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
           }}
           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
         >
-          <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+          <EqIcon name="folder-open" size={14} className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
           <span>{t("sx.sidebar.setActiveProject")}</span>
         </button>
       )}
@@ -117,7 +109,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
         }}
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
       >
-        <Plus className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+        <EqIcon name="plus" size={14} className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
         <span>{t("sx.sidebar.newSessionHere")}</span>
       </button>
 
@@ -133,7 +125,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
         }}
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
       >
-        <Pencil className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+        <EqIcon name="pencil" size={14} className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
         <span>{t("sx.sidebar.renameProject")}</span>
       </button>
 
@@ -151,12 +143,12 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
       >
         {group.pinned ? (
           <>
-            <PinOff className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            <EqIcon name="pin-off" size={14} className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
             <span>{t("sx.sidebar.unpinProject")}</span>
           </>
         ) : (
           <>
-            <Pin className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+            <EqIcon name="pin" size={14} className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
             <span>{t("sx.sidebar.pinProject")}</span>
           </>
         )}
@@ -174,7 +166,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
         }}
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
       >
-        <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+        <EqIcon name="customize" size={14} className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
         <span>{t("sx.sidebar.projectSettings")}</span>
       </button>
 
@@ -196,7 +188,7 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
                 onRemoveProject(group.path);
                 onClose?.();
               }}
-              className="flex-1 rounded-md bg-[var(--status-danger)] px-2 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+              className="flex-1 rounded-md bg-[var(--accent-primary)] px-2 py-1 text-[11px] font-semibold text-[var(--accent-ink)] hover:opacity-90 disabled:opacity-50"
             >
               {t("sx.sidebar.confirmRemoveProject")}
             </button>
@@ -216,9 +208,9 @@ export const ProjectGroupMenu: React.FC<ProjectGroupMenuProps> = ({
           data-testid="project-menu-remove-btn"
           disabled={!hasProjectPath}
           onClick={() => setConfirmRemove(true)}
-          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)] disabled:cursor-not-allowed disabled:opacity-50"
+          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
         >
-          <Trash2 className="h-3.5 w-3.5" />
+          <EqIcon name="folder-minus" size={14} className="h-3.5 w-3.5" />
           <span>{t("sx.sidebar.removeFromList")}</span>
         </button>
       )}

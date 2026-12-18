@@ -273,13 +273,18 @@ test.describe("Equaxis Desktop M6 工作台交互与治理回归 E2E", () => {
         .getByTestId("files-preview-mode-toggle")
         .getByRole("button", { name: /源码|Source/i })
         .click();
-      const editorTextarea = window.locator("textarea.equaxis-editor-code");
-      await expect(editorTextarea).toBeVisible({ timeout: 10_000 });
-      await expect(editorTextarea).toHaveValue(/# Equaxis E2E Workspace/, { timeout: 10_000 });
+      const editorContent = window.locator('[data-testid="files-cm6-editor"] .cm-content');
+      await expect(editorContent).toBeVisible({ timeout: 10_000 });
+      await expect(editorContent).toContainText("# Equaxis E2E Workspace", { timeout: 10_000 });
 
-      await editorTextarea.fill("# Equaxis E2E Workspace\n\n// Updated in FilesEditorPane\n");
+      await editorContent.click();
+      await window.keyboard.press(process.platform === "darwin" ? "Meta+a" : "Control+a");
+      await window.keyboard.insertText("# Equaxis E2E Workspace\n\n// Updated in FilesEditorPane\n");
       await expect(window.getByText(/未保存|Unsaved/)).toBeVisible({ timeout: 5_000 });
-      await window.locator('button[title="Ctrl+S"]').click();
+      await window
+        .getByTestId("pane-wrapper-files")
+        .getByRole("button", { name: /^保存$|^Save$/i })
+        .click();
       await expect(window.getByText(/已保存|Saved/)).toBeVisible({ timeout: 10_000 });
       await expect
         .poll(() => fs.readFileSync(path.join(repoDir, "README.md"), "utf8"), { timeout: 10_000 })
@@ -291,7 +296,9 @@ test.describe("Equaxis Desktop M6 工作台交互与治理回归 E2E", () => {
       await expect(window.getByTestId("checkpoint-timeline-bar")).toBeVisible({ timeout: 10_000 });
       await window.getByTestId("checkpoint-refresh-btn").click();
       await expect(window.getByTestId("changes-more-menu-btn")).toBeVisible({ timeout: 10_000 });
-      await expect(window.getByText("README.md").first()).toBeVisible({ timeout: 10_000 });
+      await expect(
+        window.getByTestId("pane-wrapper-diff").getByText("README.md").first()
+      ).toBeVisible({ timeout: 10_000 });
 
       // 收起 Files 与 Diff 面板以释放足够宽度，再打开 Terminal 面板验证 PTY 与选项菜单
       await window.getByTestId("workspace-panes-menu-btn").click();

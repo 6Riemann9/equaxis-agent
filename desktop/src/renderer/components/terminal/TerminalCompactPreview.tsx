@@ -8,7 +8,10 @@ import { Plus, Send } from "lucide-react";
 import { decodeBase64ToUint8Array, encodeUtf8ToBase64, getDesktopClient } from "../../lib/client";
 import { useT, type Locale } from "../../lib/i18n";
 import { useImeSafeEnter } from "../../lib/useImeSafeEnter";
-import { sanitizeTerminalReplayOutput } from "../../lib/terminal-helpers";
+import {
+  registerMountedPtyConsumer,
+  sanitizeTerminalReplayOutput
+} from "../../lib/terminal-helpers";
 import { useDesktopStore, type TerminalTabItem } from "../../store/useDesktopStore";
 
 export interface TerminalCompactPreviewProps {
@@ -38,6 +41,15 @@ export const TerminalCompactPreview: React.FC<TerminalCompactPreviewProps> = ({
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   const [cmdDraft, setCmdDraft] = useState("");
+
+  const compactPtyKey = tabs.map((item) => item.ptyId ?? "").join("|");
+  useEffect(() => {
+    const releases = tabs.map((item) => registerMountedPtyConsumer(item.ptyId));
+    return () => {
+      for (const release of releases) release();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compactPtyKey]);
 
   // 最小化期间轻量保活 PTY 输出订阅，避免恢复分屏后丢失历史输出
   useEffect(() => {

@@ -1,6 +1,7 @@
 import React from "react";
 import {
   AtSign,
+  Code2,
   Copy,
   ExternalLink,
   Eye,
@@ -9,6 +10,7 @@ import {
 } from "lucide-react";
 import { appendMentionAttachment } from "../../lib/composer-attachments";
 import { getDesktopClient } from "../../lib/client";
+import { openTargetInExternalIde } from "../../lib/external-ide";
 import { useT, type Locale } from "../../lib/i18n";
 import { sanitizeUserFacingError } from "../../lib/sanitize-notice";
 import { useDesktopStore } from "../../store/useDesktopStore";
@@ -26,6 +28,7 @@ export interface ChatFileContextMenuActions {
   onPreviewInPane: (target: ChatContextMenuFileTarget) => void;
   onOpenAppPreview?: (target: ChatContextMenuFileTarget) => void;
   onRevealInFolder?: (target: ChatContextMenuFileTarget) => void;
+  onOpenInIde?: (target: ChatContextMenuFileTarget) => void;
   onOpenSystemDefault?: (target: ChatContextMenuFileTarget) => void;
   onInsertMention: (target: ChatContextMenuFileTarget) => void;
   onCopyPath: (text: string) => void;
@@ -54,6 +57,11 @@ export function buildDefaultChatFileMenuActions(
       void api.openPath(target.absPath, { mode: "reveal" }).catch((err) => {
         useDesktopStore.setState({ permissionNotice: sanitizeUserFacingError(err) });
       });
+    },
+    onOpenInIde: (target) => {
+      const targetPath = target.absPath || target.relPath;
+      if (!targetPath) return;
+      void openTargetInExternalIde({ path: targetPath, line: target.line });
     },
     onOpenSystemDefault: (target) => {
       const api = getDesktopClient();
@@ -173,6 +181,24 @@ export const ChatFileContextMenu: React.FC<{
           <span className="flex items-center gap-2">
             <FolderOpen className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
             <span>{t("ccs.chat.fileCtxRevealInFolder")}</span>
+          </span>
+        </button>
+      )}
+
+      {canUseElectronOpen && actions.onOpenInIde && (
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="chat-file-ctx-open-ide"
+          onClick={() => {
+            actions.onOpenInIde!(target);
+            onClose();
+          }}
+          className={itemCls}
+        >
+          <span className="flex items-center gap-2">
+            <Code2 className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <span>{t("ccs.chat.fileCtxOpenInIde")}</span>
           </span>
         </button>
       )}

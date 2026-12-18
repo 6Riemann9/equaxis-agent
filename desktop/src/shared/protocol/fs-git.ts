@@ -37,12 +37,16 @@ export interface FileReadResult {
   resolvedRoot?: string;
   absPath?: string;
   readOnlyExternal?: boolean;
+  /** 未截断文本文件的原始字节 SHA-256（小写 64 位 hex），用于 fsWrite 乐观锁防覆盖 */
+  contentHash?: string;
 }
 
 export interface FileWriteResult {
   ok: boolean;
   relPath: string;
   bytes: number;
+  /** 写入完成后文件内容的 SHA-256（小写 64 位 hex） */
+  contentHash?: string;
 }
 
 export interface GitFileChange {

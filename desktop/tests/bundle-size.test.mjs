@@ -95,8 +95,7 @@ test("Vite manualChunks 与 SettingsModal 按 Tab 精细懒加载、空闲预取
     "CustomizeView",
     "ScheduledTasksView",
     "SettingsModal",
-    "ShortcutCheatsheetModal",
-    "CommandPalette"
+    "ShortcutCheatsheetModal"
   ]) {
     assert.equal(
       new RegExp(`^\\s*import\\s+\\{[^}]*\\b${lazyView}\\b`, "m").test(appSrc),
@@ -109,6 +108,9 @@ test("Vite manualChunks 与 SettingsModal 按 Tab 精细懒加载、空闲预取
       `App.tsx 必须使用 React.lazy 懒加载 ${lazyView}`
     );
   }
+  // CommandPalette 与 GlobalTooltipLayer 必须静态直导并置于 Suspense 外，避免 Ctrl+K 异步挂起把快输字符写入聊天草稿及首帧首次悬停丢失提示层
+  assert.match(appSrc, /^\s*import\s+\{[^}]*\bCommandPalette\b[^}]*\}\s+from\s+["']\.\/components\/CommandPalette["']/m);
+  assert.match(appSrc, /^\s*import\s+\{[^}]*\bGlobalTooltipLayer\b[^}]*\}\s+from\s+["']\.\/components\/ui\/GlobalTooltipLayer["']/m);
   assert.match(appSrc, /requestIdleCallback/);
   assert.match(appSrc, /import\(\s*["']\.\/components\/SettingsModal["']\s*\)/);
   assert.match(appSrc, /<Suspense\b/);

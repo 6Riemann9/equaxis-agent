@@ -1,4 +1,4 @@
-import { resolve, dirname } from "node:path";
+import { resolve, dirname, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { defineConfig, type Plugin } from "vite";
@@ -122,11 +122,307 @@ function compressCppGrammars(): Plugin {
   };
 }
 
+/**
+ * 约束 @pierre/diffs 仅使用纯 JS 正则 Shiki 引擎（shiki-js）与精选语言子集：
+ * - 阻断对 WASM Oniguruma 引擎的任何静态/动态打包，保证产物零 WASM；
+ * - 主线程将 @pierre/diffs 的全量语言表重定向至精选语言子集（复用既有 Shiki 分包），
+ *   Worker 线程直接桩化为空表（语言统一由主线程预解析后通过 resolvedLanguages 传入）；
+ * - 将未使用的外部主题目录桩化为空表，仅使用 Equaxis 注册的三套品牌主题。
+ */
+function pierreJsEngineOnly(opts: { isWorker?: boolean } = {}): Plugin {
+  const BLOCKED_ONIG_ID = "\0equaxis-blocked-onig-engine";
+  const EMPTY_THEMES_ID = "\0equaxis-pierre-empty-themes";
+  const EMPTY_LANGS_ID = "\0equaxis-pierre-empty-langs";
+  const BLOCKED_HIGHLIGHTS_ID = "\0equaxis-blocked-pierre-highlights";
+  const pierreLangsPath = resolve(__dirname, "src/renderer/lib/pierre-shiki-langs.ts");
+
+  return {
+    name: opts.isWorker ? "equaxis-pierre-js-only-worker" : "equaxis-pierre-js-only",
+    enforce: "pre",
+    resolveId(source, importer) {
+      if (source === "shiki/wasm" || source === "shiki/engine/oniguruma") {
+        return BLOCKED_ONIG_ID;
+      }
+      if (source === "@pierre/highlights" || source.startsWith("@pierre/highlights/")) {
+        return BLOCKED_HIGHLIGHTS_ID;
+      }
+      const normImporter = importer ? importer.replace(/\\/g, "/") : "";
+      const fromPierre = normImporter.includes("/node_modules/@pierre/");
+      if (fromPierre && source === "shiki/langs") {
+        return opts.isWorker ? EMPTY_LANGS_ID : pierreLangsPath;
+      }
+      if (
+        fromPierre &&
+        (source === "@pierre/theming/themes" || source === "shiki/themes")
+      ) {
+        return EMPTY_THEMES_ID;
+      }
+      return null;
+    },
+    load(id) {
+      if (id === BLOCKED_ONIG_ID) {
+        return `
+          export function createOnigurumaEngine() {
+            throw new Error("Oniguruma WASM engine is disabled in Equaxis Desktop; use shiki-js");
+          }
+          export default {};
+        `;
+      }
+      if (id === BLOCKED_HIGHLIGHTS_ID) {
+        return `
+          export class LiveTokenizer {}
+          export function codeToTokens() {
+            throw new Error("Highlights backend is disabled in Equaxis Desktop; use shiki-js");
+          }
+          export function isSupportedLanguage() { return false; }
+          export function registerLanguages() {}
+          export const themes = {};
+          export default {};
+        `;
+      }
+      if (id === EMPTY_THEMES_ID) {
+        return `export const themes = {}; export const bundledThemes = {}; export default {};`;
+      }
+      if (id === EMPTY_LANGS_ID) {
+        return `export const bundledLanguages = {}; export default {};`;
+      }
+      return null;
+    }
+  };
+}
+
+const LUCIDE_BARREL_SUFFIX = "/node_modules/lucide-react/dist/esm/lucide-react.js";
+const LUCIDE_ICONS_INDEX_SUFFIX = "/node_modules/lucide-react/dist/esm/icons/index.js";
+const LUCIDE_ICONS_DIR = "/node_modules/lucide-react/dist/esm/icons/";
+
+interface EstreeNameLike {
+  type?: string;
+  name?: string;
+  value?: unknown;
+}
+
+interface EstreeModuleStmt {
+  type?: string;
+  source?: { value?: unknown } | null;
+  specifiers?: Array<{
+    type?: string;
+    imported?: EstreeNameLike | null;
+    exported?: EstreeNameLike | null;
+    local?: EstreeNameLike | null;
+  }>;
+}
+
+function readAstName(node: EstreeNameLike | null | undefined): string | null {
+  if (!node) return null;
+  if (node.type === "Identifier" && typeof node.name === "string") return node.name;
+  if (node.type === "Literal" && typeof node.value === "string") return node.value;
+  return null;
+}
+
+function isLucideBarrelSpecifier(specifier: unknown): boolean {
+  return (
+    specifier === "lucide-react" ||
+    specifier === "lucide-react/dist/esm/lucide-react.js" ||
+    specifier === "lucide-react/dist/esm/lucide-react"
+  );
+}
+
+/**
+ * 基于 Rollup 解析后的模块 AST 追踪首屏入口静态可达的 lucide-react 图标子集：
+ * - 首屏必需的少量图标与轻量运行时（createLucideIcon 等）归入 vendor（不新增 chunk 计数、无循环依赖）；
+ * - 其余仅被懒加载视图/设置页使用的图标归入独立惰性 chunk `vendor-icons`，避免被首屏 modulepreload；
+ * - 若遇到命名空间导入、导出 `icons` 全表或无法识别的 barrel 导出，则保守回退为全部归入 `vendor-icons`。
+ */
+function createLucideIconSplitter() {
+  let barrelId: string | null = null;
+  const barrelExports = new Map<string, string>();
+  const moduleLucideImports = new Map<string, Set<string> | "ALL">();
+  const eagerLucideIds = new Set<string>();
+  let allEager = false;
+  let computed = false;
+
+  const plugin: Plugin = {
+    name: "equaxis-lucide-icon-split",
+    apply: (config, env) => env.command === "build" && !config.build?.watch,
+    buildStart() {
+      barrelId = null;
+      barrelExports.clear();
+      moduleLucideImports.clear();
+      eagerLucideIds.clear();
+      allEager = false;
+      computed = false;
+    },
+    moduleParsed(info) {
+      const normalized = info.id.split("?", 1)[0].replace(/\\/g, "/");
+      const body = (info.ast as { body?: EstreeModuleStmt[] } | null | undefined)?.body;
+      if (normalized.endsWith(LUCIDE_BARREL_SUFFIX)) {
+        barrelId = info.id;
+        barrelExports.clear();
+        if (!body) return;
+        for (const stmt of body) {
+          if (stmt.type === "ExportAllDeclaration") {
+            allEager = true;
+            return;
+          }
+          if (stmt.type === "ExportNamedDeclaration" && typeof stmt.source?.value === "string") {
+            for (const spec of stmt.specifiers ?? []) {
+              const exported = readAstName(spec.exported);
+              if (exported) barrelExports.set(exported, stmt.source.value);
+            }
+          }
+        }
+        return;
+      }
+
+      if (normalized.includes("/node_modules/lucide-react/")) return;
+      moduleLucideImports.delete(info.id);
+      if (!body) return;
+
+      for (const stmt of body) {
+        if (!isLucideBarrelSpecifier(stmt.source?.value)) continue;
+        if (stmt.type === "ImportDeclaration") {
+          for (const spec of stmt.specifiers ?? []) {
+            const imported = readAstName(spec.imported);
+            if (
+              spec.type === "ImportNamespaceSpecifier" ||
+              spec.type === "ImportDefaultSpecifier" ||
+              imported === "icons"
+            ) {
+              moduleLucideImports.set(info.id, "ALL");
+              return;
+            }
+            if (imported) {
+              let set = moduleLucideImports.get(info.id);
+              if (set === "ALL") return;
+              if (!set) {
+                set = new Set();
+                moduleLucideImports.set(info.id, set);
+              }
+              set.add(imported);
+            }
+          }
+        } else if (stmt.type === "ExportAllDeclaration") {
+          moduleLucideImports.set(info.id, "ALL");
+          return;
+        } else if (stmt.type === "ExportNamedDeclaration") {
+          for (const spec of stmt.specifiers ?? []) {
+            const local = readAstName(spec.local);
+            if (local === "icons") {
+              moduleLucideImports.set(info.id, "ALL");
+              return;
+            }
+            if (local) {
+              let set = moduleLucideImports.get(info.id);
+              if (set === "ALL") return;
+              if (!set) {
+                set = new Set();
+                moduleLucideImports.set(info.id, set);
+              }
+              set.add(local);
+            }
+          }
+        }
+      }
+    },
+    buildEnd() {
+      const visited = new Set<string>();
+      const queue: string[] = [];
+      for (const id of this.getModuleIds()) {
+        if (this.getModuleInfo(id)?.isEntry) queue.push(id);
+      }
+
+      const eagerNames = new Set<string>();
+      while (queue.length > 0 && !allEager) {
+        const current = queue.shift()!;
+        if (visited.has(current) || current === barrelId) continue;
+        visited.add(current);
+
+        const normalized = current.split("?", 1)[0].replace(/\\/g, "/");
+        if (normalized.endsWith(LUCIDE_ICONS_INDEX_SUFFIX)) {
+          allEager = true;
+          break;
+        }
+        if (normalized.includes(LUCIDE_ICONS_DIR)) {
+          eagerLucideIds.add(normalized);
+          continue;
+        }
+
+        const imports = moduleLucideImports.get(current);
+        if (imports === "ALL") {
+          allEager = true;
+          break;
+        }
+        if (imports) {
+          for (const name of imports) eagerNames.add(name);
+        }
+
+        const info = this.getModuleInfo(current);
+        if (!info) continue;
+        for (const next of info.importedIds) {
+          if (next !== barrelId && !visited.has(next)) queue.push(next);
+        }
+      }
+
+      if (!allEager && eagerNames.size > 0) {
+        if (!barrelId || barrelExports.size === 0) {
+          allEager = true;
+        } else {
+          const barrelDir = posix.dirname(barrelId.split("?", 1)[0].replace(/\\/g, "/"));
+          for (const name of eagerNames) {
+            const rel = barrelExports.get(name);
+            if (!rel) {
+              allEager = true;
+              break;
+            }
+            eagerLucideIds.add(posix.normalize(posix.join(barrelDir, rel)));
+          }
+        }
+      }
+      computed = true;
+    }
+  };
+
+  function classify(normalized: string): string | undefined {
+    if (allEager || !computed || eagerLucideIds.size === 0) {
+      return "vendor-icons";
+    }
+    const clean = normalized.split("?", 1)[0];
+    if (clean.endsWith(LUCIDE_BARREL_SUFFIX) || clean.endsWith(LUCIDE_ICONS_INDEX_SUFFIX)) {
+      return undefined;
+    }
+    if (!clean.includes(LUCIDE_ICONS_DIR) || eagerLucideIds.has(clean)) {
+      return "vendor";
+    }
+    return "vendor-icons";
+  }
+
+  return { plugin, classify };
+}
+
+const lucideIconSplitter = createLucideIconSplitter();
+
 /** 将第三方重型依赖与 Vite 运行时辅助模块稳定拆分至独立 chunk，压降首屏入口体积 */
 function resolveManualChunk(id: string): string | undefined {
   const normalized = id.replace(/\\/g, "/");
   if (normalized.endsWith(".css")) {
     return undefined;
+  }
+
+  // 合并 @pierre/diffs 的虚拟阻断桩与精简语言入口，避免产生 < 3 KB 的碎片 chunk
+  if (
+    normalized.includes("equaxis-blocked-") ||
+    normalized.includes("equaxis-pierre-empty-") ||
+    normalized.includes("/src/renderer/lib/pierre-shiki-langs.ts")
+  ) {
+    return "vendor-pierre-diffs";
+  }
+
+  // tts-text-splitter 与 tts-player 均为零 store 依赖且始终成对导入，合并减少一次请求与一个碎片 chunk
+  if (
+    normalized.endsWith("/src/renderer/lib/tts-player.ts") ||
+    normalized.endsWith("/src/renderer/lib/tts-text-splitter.ts")
+  ) {
+    return "tts-player";
   }
 
   // Keep built-in synchronous translations cacheable across UI-only changes.
@@ -145,6 +441,16 @@ function resolveManualChunk(id: string): string | undefined {
     return undefined;
   }
 
+  // @pierre/diffs 差异对比引擎（随 ChangesPane 按需加载，剔除未用后端后单包 < 450 KB）
+  if (
+    normalized.includes("/node_modules/@pierre/") ||
+    normalized.includes("/node_modules/diff/") ||
+    normalized.includes("/node_modules/lru_map/") ||
+    normalized.includes("/node_modules/hast-util-to-html/")
+  ) {
+    return "vendor-pierre-diffs";
+  }
+
   // Shiki 语法高亮：主题合并至惰性 shiki-themes，常用小语种合并至 shiki-langs-extra，保留核心与大型语言按需拆包
   if (
     normalized.includes("/node_modules/@shikijs/themes/") ||
@@ -152,8 +458,14 @@ function resolveManualChunk(id: string): string | undefined {
   ) {
     return "shiki-themes";
   }
-  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:json|toml|yaml|diff|rust|sql|bash|powershell|java|go|css)\.mjs$/.test(normalized)) {
+  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:json|toml|yaml|diff|rust|sql|bash|powershell|java|go|css|html|markdown|python)\.mjs$/.test(normalized)) {
     return "shiki-langs-extra";
+  }
+  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:javascript|typescript)\.mjs$/.test(normalized)) {
+    return "shiki-langs-js";
+  }
+  if (/\/node_modules\/(?:@shikijs\/langs|shiki\/dist\/langs)\/(?:jsx|tsx)\.mjs$/.test(normalized)) {
+    return "shiki-langs-jsx";
   }
   if (
     normalized.includes("/node_modules/@shikijs/langs/") ||
@@ -174,9 +486,34 @@ function resolveManualChunk(id: string): string | undefined {
     return "vendor-xterm";
   }
 
-  // 图标库单独分包
+  // CodeMirror 6 源码编辑器（随 FilesEditorPane 按需加载：核心与两档语言解析器拆包，单包均 < 500 KB）
+  if (
+    /\/node_modules\/(?:@codemirror\/lang-(?:javascript|json|css|html|markdown|xml)|@lezer\/(?:javascript|json|css|html|markdown|xml))\//.test(
+      normalized
+    )
+  ) {
+    return "cm6-langs-web";
+  }
+  if (
+    /\/node_modules\/(?:@codemirror\/lang-(?:python|rust|cpp|java|go|sql|yaml)|@lezer\/(?:python|rust|cpp|java|go|yaml))\//.test(
+      normalized
+    )
+  ) {
+    return "cm6-langs-sys";
+  }
+  if (
+    normalized.includes("/node_modules/@codemirror/") ||
+    normalized.includes("/node_modules/@lezer/") ||
+    normalized.includes("/node_modules/style-mod/") ||
+    normalized.includes("/node_modules/w3c-keyname/") ||
+    normalized.includes("/node_modules/crelt/")
+  ) {
+    return "vendor-cm6";
+  }
+
+  // 图标库按首屏静态可达性分包：仅首屏必需的 lucide-react 图标与运行时归入 vendor，其余保留为惰性 vendor-icons
   if (normalized.includes("/node_modules/lucide-react/")) {
-    return "vendor-icons";
+    return lucideIconSplitter.classify(normalized);
   }
 
   // Markdown 与 GFM 解析栈单独分包
@@ -188,9 +525,9 @@ function resolveManualChunk(id: string): string | undefined {
     return "vendor-markdown";
   }
 
-  // 核心运行时依赖（react / react-dom / zustand / @tanstack/react-virtual）
+  // 核心运行时依赖（react / react-dom / zustand）；@tanstack/react-virtual 仅由惰性聊天视图使用，不强制打入首屏 vendor
   if (
-    /\/node_modules\/(react|react-dom|scheduler|zustand|use-sync-external-store|@tanstack\/react-virtual|@tanstack\/virtual-core)\//.test(
+    /\/node_modules\/(react|react-dom|scheduler|zustand|use-sync-external-store)\//.test(
       normalized
     )
   ) {
@@ -202,7 +539,23 @@ function resolveManualChunk(id: string): string | undefined {
 
 export default defineConfig({
   base: "./",
-  plugins: [react(), tailwindcss(), compactTranslations(), compressCppGrammars()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    pierreJsEngineOnly(),
+    compactTranslations(),
+    compressCppGrammars(),
+    lucideIconSplitter.plugin
+  ],
+  worker: {
+    format: "es",
+    plugins: () => [pierreJsEngineOnly({ isWorker: true })],
+    rollupOptions: {
+      output: {
+        inlineDynamicImports: true
+      }
+    }
+  },
   resolve: {
     alias: {
       "#protocol/schedule-spec": resolve(__dirname, "../packages/protocol/schedule-spec.mjs"),
@@ -230,7 +583,8 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: resolveManualChunk
+        manualChunks: resolveManualChunk,
+        experimentalMinChunkSize: 4_000
       }
     }
   }

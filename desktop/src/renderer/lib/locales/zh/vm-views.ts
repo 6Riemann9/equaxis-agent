@@ -271,6 +271,9 @@ export const zhVmViews = {
   "vm.terminal.clear": "清屏",
   "vm.terminal.sendToChat": "发送到对话",
   "vm.terminal.copied": "已复制",
+  "vm.terminal.findOpenLabel": "终端内搜索",
+  "vm.terminal.findPlaceholder": "在终端输出中搜索...",
+  "vm.terminal.findCaseSensitive": "区分大小写",
 
   // WorkspaceRightMenu
   "vm.rightMenu.menuAria": "工作区面板与布局",
