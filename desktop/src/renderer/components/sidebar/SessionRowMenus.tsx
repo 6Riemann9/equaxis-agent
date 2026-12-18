@@ -5,20 +5,15 @@ import {
   ArchiveRestore,
   ArrowLeftRight,
   Bot,
-  Check,
   ChevronRight,
-  Copy,
   FolderInput,
   FolderOpen,
   Lock,
   Monitor,
-  Pencil,
-  Pin,
   RefreshCw,
   Smartphone,
   SplitSquareHorizontal,
-  Unlock,
-  X
+  Unlock
 } from "lucide-react";
 import {
   COWORK_ENABLED,
@@ -168,7 +163,7 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
           }`}
         >
           <span>{opt.label}</span>
-          {currentId === opt.id && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+          {currentId === opt.id && <EqIcon name="check" size={14} className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
         </button>
       ))}
     </div>
@@ -314,7 +309,7 @@ export const SessionViewMenu: React.FC<SessionViewMenuProps> = ({
           >
             <span>{t("sx.sidebar.viewShowSearchBar")}</span>
             {showSearch && (
-              <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <EqIcon name="check" size={14} className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
             )}
           </button>
 
@@ -444,7 +439,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
         }}
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
-        <Pencil className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+        <EqIcon name="pencil" size={14} className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
         <span>{t("sx.sidebar.rowRename")}</span>
       </button>
 
@@ -456,7 +451,7 @@ export const SessionRowActionMenu: React.FC<SessionRowActionMenuProps> = ({
         }}
         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
       >
-        <Pin className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+        <EqIcon name="pin" size={14} className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
         <span>
           {isPinned
             ? t("unpinSession")
@@ -884,7 +879,7 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
             aria-label={t("sx.sidebar.teleportCloseAria")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
-            <X className="h-3.5 w-3.5" />
+            <EqIcon name="x" size={14} className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
@@ -1004,12 +999,12 @@ export const SessionTeleportPopover: React.FC<SessionTeleportPopoverProps> = ({
             >
               {teleportCopied ? (
                 <>
-                  <Check className="h-3 w-3 text-[var(--status-ok)]" />
+                  <EqIcon name="check" size={12} className="h-3 w-3 text-[var(--status-ok)]" />
                   <span>{t("sx.sidebar.teleportCopied")}</span>
                 </>
               ) : (
                 <>
-                  <Copy className="h-3 w-3" />
+                  <EqIcon name="copy" size={12} className="h-3 w-3" />
                   <span>{t("sx.sidebar.teleportCopy")}</span>
                 </>
               )}

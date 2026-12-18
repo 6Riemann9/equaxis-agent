@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Bookmark, Check, LayoutTemplate, Pencil, Plus, RotateCcw } from "lucide-react";
+import { Bookmark, LayoutTemplate } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { BUILTIN_LAYOUT_PRESETS, getPresetPaneSummary, normalizeProjectPathKey } from "../../lib/layout-presets";
@@ -247,7 +247,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                       {item.shortcut && !isMinimized && (
                         <span className="font-mono text-[10px] text-[var(--text-muted)]">{item.shortcut}</span>
                       )}
-                      {active && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />}
+                      {active && <EqIcon name="check" size={14} className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />}
                     </span>
                   </button>
                 );
@@ -266,7 +266,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-all duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.98]"
                 >
-                  <RotateCcw className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                  <EqIcon name="rotate-ccw" size={14} className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                   <span>{t("vm.rightMenu.resetSplit")}</span>
                 </button>
               </div>
@@ -301,7 +301,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                 disabled={!newPresetName.trim()}
                 className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-[var(--accent-primary)] px-2 text-[11px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:opacity-45"
               >
-                <Plus className="h-3 w-3" />
+                <EqIcon name="plus" size={12} className="h-3 w-3" />
                 <span>{t("vm.rightMenu.save")}</span>
               </button>
             </form>
@@ -361,7 +361,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                             <span className="rounded bg-[var(--bg-canvas)] px-1 py-0.2 text-[9.5px] text-[var(--text-muted)]">
                               {preset.builtin ? t("vm.rightMenu.builtin") : t("vm.rightMenu.custom")}
                             </span>
-                            {isActive && <Check className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />}
+                            {isActive && <EqIcon name="check" size={12} className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />}
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[10px] text-[var(--text-muted)]">
                             {panes.join(" · ")}
@@ -392,7 +392,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                                 title={t("a11y.rename")}
                                 className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)]"
                               >
-                                <Pencil className="h-3 w-3" />
+                                <EqIcon name="pencil" size={12} className="h-3 w-3" />
                               </button>
                               <button
                                 type="button"
@@ -423,7 +423,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
                 }}
                 className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <RotateCcw className="h-3 w-3" />
+                <EqIcon name="rotate-ccw" size={12} className="h-3 w-3" />
                 <span>{t("vm.rightMenu.resetProjectLayout")}</span>
               </button>
               {boundPresetId && (
