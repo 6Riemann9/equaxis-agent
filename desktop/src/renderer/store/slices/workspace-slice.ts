@@ -105,6 +105,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const prevNorm = normalizeClientPath(prevState.cwd);
     const nextNorm = normalizeClientPath(trimmed);
     const isProjectChanged = nextNorm !== prevNorm;
+    const preserveChatSession = prevState.topMode === "chat";
     if (isProjectChanged && prevNorm) {
       const hasDirtyDrafts = Object.values(prevState.editorDirty).some(Boolean);
       if (hasDirtyDrafts) {
@@ -175,7 +176,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
                       : prevState.splitSessionId
                 }
               : {}),
-            ...(prevState.activeSessionId ? {
+            ...(!preserveChatSession && prevState.activeSessionId ? {
               composerDraftsBySession: {
                 ...prevState.composerDraftsBySession,
                 [prevState.activeSessionId]: prevState.composerDraft
@@ -192,9 +193,13 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
               composerDraft: "",
               composerAttachments: []
             } : {}),
-            activeSessionId: null,
-            activeSessionPath: null,
-            activeSessionCwd: trimmed
+            ...(!preserveChatSession
+              ? {
+                  activeSessionId: null,
+                  activeSessionPath: null,
+                  activeSessionCwd: trimmed
+                }
+              : {})
           }
         : {
             previewFile: null,
@@ -206,7 +211,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     });
     persistLastSessionState({
       cwd: trimmed,
-      ...(isProjectChanged ? { activeSessionId: null } : {})
+      ...(isProjectChanged && !preserveChatSession ? { activeSessionId: null } : {})
     });
 
     if (restoredEditor?.activeEditorPath) {
@@ -229,7 +234,8 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       getDesktopClient()
         .projectConfigGet({ projectPath: trimmed })
         .catch(() => null),
-      get().refreshModels()
+      get().refreshModels(),
+      get().refreshProjects()
     ]);
     if (storeEpochs.workspace !== epoch) return;
 
@@ -253,7 +259,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
       if (storeEpochs.workspace !== epoch) return;
     }
 
-    await Promise.all([get().refreshWorkspace(trimmed, { keepDraft }), get().refreshProjects()]);
+    await get().refreshWorkspace(trimmed, { keepDraft });
   },
 
   pickWorkspaceDirectory: async () => {
@@ -272,8 +278,9 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
     const api = getDesktopClient();
 
     set({ treeLoading: true });
+    const gitRefreshPromise = get().refreshGit(cwd);
     await Promise.all([
-      get().refreshGit(cwd),
+      gitRefreshPromise,
       get().refreshFileTree(cwd),
       api
         .sessionsList()
@@ -307,21 +314,38 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             }
           }
 
+          // 等待 git worktrees 刷新完成，避免 switchWorkspace 清空 worktrees 后的竞态误过滤
+          await gitRefreshPromise;
           if (
             storeEpochs.workspace !== epoch ||
+            storeEpochs.sessionsRefresh !== sessionsEpoch ||
             normalizeClientPath(get().cwd) !== normalizeClientPath(cwd)
           ) {
             return;
           }
 
-          // 过滤属于当前工作区（精确匹配或子目录 Worktree）的未归档主会话，排除 Swarm 与 Companion 队友内部会话
+          // 过滤属于当前工作区（精确匹配、canonicalPath 别名或子目录 Worktree）的未归档主会话，排除 Swarm 与 Companion 队友内部会话
           const latestMetaMap = get().sessionMeta;
-          const isVisible = createSidebarWorkspaceFilter(get().registeredProjects, get().worktrees);
+          const registeredProjects = get().registeredProjects;
+          const isVisible = createSidebarWorkspaceFilter(registeredProjects, get().worktrees);
+          const normCwd = normalizeClientPath(cwd);
+          const matchedProject = registeredProjects.find(
+            (p) =>
+              normalizeClientPath(p.path) === normCwd ||
+              (p.canonicalPath ? normalizeClientPath(p.canonicalPath) === normCwd : false)
+          );
+          const matchesTargetWorkspace = (sessionCwd: string): boolean =>
+            isSameOrSubClientPath(cwd, sessionCwd) ||
+            Boolean(matchedProject?.path && isSameOrSubClientPath(matchedProject.path, sessionCwd)) ||
+            Boolean(
+              matchedProject?.canonicalPath &&
+                isSameOrSubClientPath(matchedProject.canonicalPath, sessionCwd)
+            );
           const workspaceSessions = allSessions.filter(
             (s) =>
               isVisible(s.cwd) &&
               resolveSessionMode(s.id, latestMetaMap) === "code" &&
-              isSameOrSubClientPath(cwd, s.cwd) &&
+              matchesTargetWorkspace(s.cwd) &&
               !latestMetaMap[s.id]?.archived &&
               !isSwarmWorkerSession(s) &&
               !isInternalCompanionWorkspacePath(s.cwd)
@@ -331,7 +355,7 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
             ? allSessions.find((s) => s.id === currentActive)
             : undefined;
           const activeValidInWorkspace = Boolean(
-            currentActiveSession && isSameOrSubClientPath(cwd, currentActiveSession.cwd)
+            currentActiveSession && matchesTargetWorkspace(currentActiveSession.cwd)
           );
 
           if (get().topMode !== "chat" && !activeValidInWorkspace && !options?.keepDraft) {

@@ -250,6 +250,21 @@ export const SessionSidebar: React.FC = () => {
   );
 
   const projectGroupCount = useMemo(() => projectGroups.filter((g) => g.kind === "project").length, [projectGroups]);
+  const activeProjectGroupKey = useMemo(
+    () => projectGroups.find((g) => g.kind === "project" && g.isActiveProject)?.key ?? "",
+    [projectGroups]
+  );
+  const prevActiveProjectKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeProjectGroupKey) return;
+    const prevKey = prevActiveProjectKeyRef.current;
+    prevActiveProjectKeyRef.current = activeProjectGroupKey;
+    if (prevKey !== null && prevKey !== activeProjectGroupKey) {
+      setCollapsedGroups((prev) =>
+        prev[activeProjectGroupKey] ? { ...prev, [activeProjectGroupKey]: false } : prev
+      );
+    }
+  }, [activeProjectGroupKey]);
   const recentTotalCount = pinnedSessions.length + (projectGroups[0]?.totalCount ?? 0);
   const collapsibleGroupKeys = useMemo(() => {
     const keys = projectGroups.map((g) => g.key);
