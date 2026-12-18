@@ -34,7 +34,6 @@ import {
   makeSessionPaneId,
   minAxisPxForSubtree,
   resolveAdaptiveWorkspaceView,
-  type DockSide,
   type SplitLayoutNode
 } from "../lib/split-layout";
 import { useFocusTrap } from "../lib/useFocusTrap";
@@ -46,6 +45,7 @@ import { ChatThreadPane } from "./ChatThreadPane";
 import { summarizeTrackedDiff } from "./changes/ChangesDiffHelpers";
 import { PaneHeaderSlotContext } from "./workspace/PaneHeaderSlotContext";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
+import { DockPositionIcon } from "./icons/ChromeMotionIcons";
 import {
   EqChatIcon,
   EqDiffIcon,
@@ -82,32 +82,6 @@ const SwarmOverviewPane = React.lazy(() =>
 const TerminalPane = React.lazy(() =>
   import("./TerminalPane").then((m) => ({ default: m.TerminalPane }))
 );
-
-const DockPositionIcon: React.FC<{ side: DockSide }> = ({ side }) => {
-  const fillProps =
-    side === "left"
-      ? { x: 3.5, y: 3.5, width: 6.5, height: 8 }
-      : side === "right"
-        ? { x: 10, y: 3.5, width: 6.5, height: 8 }
-        : side === "top"
-          ? { x: 3.5, y: 3.5, width: 13, height: 4 }
-          : { x: 3.5, y: 7.5, width: 13, height: 4 };
-
-  return (
-    <svg width="20" height="15" viewBox="0 0 20 15" fill="none" aria-hidden="true">
-      <rect
-        x="1.5"
-        y="1.5"
-        width="17"
-        height="12"
-        rx="2.5"
-        stroke="currentColor"
-        strokeWidth="1.5"
-      />
-      <rect {...fillProps} rx="1" fill="currentColor" />
-    </svg>
-  );
-};
 
 function getPaneMeta(
   pane: WorkspacePaneId,

@@ -5,6 +5,7 @@ import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { BUILTIN_LAYOUT_PRESETS, getPresetPaneSummary, normalizeProjectPathKey } from "../../lib/layout-presets";
 import { createTranslator, selectByLocale, useT, type Locale } from "../../lib/i18n";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
+import { RightPanesToggleIcon } from "../icons/ChromeMotionIcons";
 import {
   EqChatIcon,
   EqDiffIcon,
@@ -152,33 +153,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
             : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
         }`}
       >
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="h-3.5 w-3.5">
-          <rect width="18" height="18" x="3" y="3" rx="2" />
-          <rect
-            x="15"
-            y="4"
-            width="5"
-            height="16"
-            rx="1"
-            fill="currentColor"
-            stroke="none"
-            className="transition-[transform,opacity] duration-[220ms] ease-[var(--ease-out-quint)]"
-            style={{
-              transformOrigin: "20px 12px",
-              transform: rightPanelActive ? "scaleX(1)" : "scaleX(0)",
-              opacity: rightPanelActive ? 0.22 : 0
-            }}
-          />
-          <line
-            x1="15"
-            y1="3"
-            x2="15"
-            y2="21"
-            data-testid="panes-icon-divider"
-            className="transition-transform duration-[220ms] ease-[var(--ease-out-quint)]"
-            style={{ transform: rightPanelActive ? "translateX(0px)" : "translateX(2.5px)" }}
-          />
-        </svg>
+        <RightPanesToggleIcon active={rightPanelActive} className="h-3.5 w-3.5" />
         <span
           className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)] transition-[transform,opacity] duration-[200ms] ease-[var(--ease-out-quint)] ${
             hasSecondaryOpen ? "scale-100 opacity-100" : "scale-0 opacity-0"

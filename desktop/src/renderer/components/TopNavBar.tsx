@@ -20,6 +20,7 @@ import { BrandAppMenu } from "./BrandAppMenu";
 import { AppReloadButton } from "./AppReloadButton";
 import { NetworkProfileBadge } from "./NetworkProfileBadge";
 import { SandboxTrustBadge } from "./SandboxTrustBadge";
+import { SidebarToggleIcon } from "./icons/ChromeMotionIcons";
 import { NerdChevronIcon, NerdPlainFolderIcon, NerdGitPrIcon } from "./NerdChromeIcons";
 import { ProjectCreateModal } from "./LazyProjectCreateModal";
 const TopNavNodeSwitcher = React.lazy(() =>
@@ -410,44 +411,7 @@ export const TopNavBar: React.FC = () => {
               : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           }`}
         >
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-            className="h-4 w-4"
-          >
-            <rect width="18" height="18" x="3" y="3" rx="2" />
-            <rect
-              x="4"
-              y="4"
-              width="5"
-              height="16"
-              rx="1"
-              fill="currentColor"
-              stroke="none"
-              className="transition-[transform,opacity] duration-[220ms] ease-[var(--ease-out-quint)]"
-              style={{
-                transformOrigin: "4px 12px",
-                transform: sidebarOpen ? "scaleX(1)" : "scaleX(0)",
-                opacity: sidebarOpen ? 0.22 : 0
-              }}
-            />
-            <line
-              x1="9"
-              y1="3"
-              x2="9"
-              y2="21"
-              data-testid="sidebar-icon-divider"
-              className="transition-transform duration-[220ms] ease-[var(--ease-out-quint)]"
-              style={{
-                transform: sidebarOpen ? "translateX(0px)" : "translateX(-2.5px)"
-              }}
-            />
-          </svg>
+          <SidebarToggleIcon open={sidebarOpen} className="h-4 w-4" />
         </button>
 
         <div className="flex shrink-0 items-center gap-0.5">
