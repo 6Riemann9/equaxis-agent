@@ -111,6 +111,7 @@ export const FilesEditorPane: React.FC = () => {
   const previewFileLoading = useDesktopStore((s) => s.previewFileLoading);
   const editorDrafts = useDesktopStore((s) => s.editorDrafts);
   const editorDirty = useDesktopStore((s) => s.editorDirty);
+  const editorConflicts = useDesktopStore((s) => s.editorConflicts);
   const editorSaving = useDesktopStore((s) => s.editorSaving);
   const editorLoadError = useDesktopStore((s) => s.editorLoadError);
   const editorLoadErrorKind = useDesktopStore((s) => s.editorLoadErrorKind);
@@ -247,6 +248,7 @@ export const FilesEditorPane: React.FC = () => {
       : "";
 
   const isDirty = Boolean(currentRelPath && editorDirty[currentRelPath]);
+  const hasConflict = Boolean(currentRelPath && editorConflicts?.[currentRelPath]);
   const isBinary = Boolean(previewFile && previewFile.relPath === currentRelPath && previewFile.binary);
   const isTruncated = Boolean(
     previewFile && previewFile.relPath === currentRelPath && previewFile.truncated
@@ -420,9 +422,9 @@ export const FilesEditorPane: React.FC = () => {
     };
   }, [menuOpen]);
 
-  // 自动保存防抖（开启 Auto save 时生效）
+  // 自动保存防抖（开启 Auto save 且未发生磁盘冲突时生效，避免冲突后每 800ms 死循环重试）
   useEffect(() => {
-    if (!autoSave || !currentRelPath || !isDirty || isReadOnlyFile || editorSaving) {
+    if (!autoSave || !currentRelPath || !isDirty || isReadOnlyFile || editorSaving || hasConflict) {
       return;
     }
     const timer = window.setTimeout(() => {
@@ -437,7 +439,7 @@ export const FilesEditorPane: React.FC = () => {
       });
     }, 800);
     return () => window.clearTimeout(timer);
-  }, [autoSave, currentDraft, currentRelPath, editorSaving, isDirty, isReadOnlyFile, saveFileEditor]);
+  }, [autoSave, currentDraft, currentRelPath, editorSaving, hasConflict, isDirty, isReadOnlyFile, saveFileEditor]);
 
   const handleSave = async () => {
     if (!currentRelPath || isReadOnlyFile || editorSaving) return;
@@ -1127,6 +1129,45 @@ export const FilesEditorPane: React.FC = () => {
             </div>
           ) : (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              {hasConflict && currentRelPath && (
+                <div
+                  role="alert"
+                  data-testid="files-save-conflict-banner"
+                  className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--status-warn)]/40 bg-[var(--status-warn)]/12 px-3 py-1.5 text-[11px]"
+                >
+                  <div className="flex min-w-0 items-center gap-1.5 text-[var(--text-primary)]">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]" />
+                    <span>{t("ccs.files.conflictBanner")}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="files-conflict-reload-btn"
+                      onClick={() =>
+                        void openFileEditor(currentRelPath, {
+                          ...(activeEditorAbsPath ? { absPath: activeEditorAbsPath } : {}),
+                          discardDirty: true
+                        })
+                      }
+                      className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>{t("ccs.files.conflictReload")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="files-conflict-overwrite-btn"
+                      disabled={editorSaving}
+                      onClick={() => void saveFileEditor(currentRelPath, { force: true })}
+                      className="inline-flex h-6 items-center gap-1 rounded border border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] px-2 text-[10.5px] font-medium text-[var(--status-danger)] hover:bg-[var(--status-danger)]/20 disabled:opacity-40"
+                    >
+                      <Save className="h-3 w-3" />
+                      <span>{t("ccs.files.conflictOverwrite")}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {isReadOnlyExternal && (
                 <div
                   data-testid="files-external-readonly-banner"

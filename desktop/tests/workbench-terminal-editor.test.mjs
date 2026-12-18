@@ -293,6 +293,114 @@ test("FilesEditorPane 在读取失败时不渲染空白 textarea，且 TerminalP
   assert.match(termSrc, /tab\.restartEpoch \?\? 0/);
 });
 
+test("FilesEditor 乐观锁冲突标记、跨项目保留基线哈希、强制覆盖与 discardDirty 重载", async () => {
+  const { createLayoutSlice, createWorkspaceSlice, useDesktopStore, FilesEditorPane } = await loadModules();
+  const origWindow = globalThis.window;
+  let diskContent = "init";
+  let diskHash = "a".repeat(64);
+  const writeCalls = [];
+  globalThis.window = {
+    equaxis: {
+      fsRead: async ({ relPath }) => ({
+        relPath,
+        absPath: `D:\\proj\\cas\\${relPath}`,
+        content: diskContent,
+        contentHash: diskHash,
+        bytes: diskContent.length,
+        lines: 1,
+        truncated: false,
+        binary: false
+      }),
+      fsWrite: async (params) => {
+        writeCalls.push(params);
+        if (params.expectedHash && params.expectedHash !== diskHash) {
+          throw new Error(`FS_CONFLICT: File '${params.relPath}' was modified on disk`);
+        }
+        diskContent = params.content;
+        diskHash = params.content === "mine" ? "c".repeat(64) : "d".repeat(64);
+        return { ok: true, relPath: params.relPath, bytes: params.content.length, contentHash: diskHash };
+      },
+      gitStatus: async () => null,
+      gitDiff: async () => null,
+      gitWorktrees: async () => [],
+      fsTree: async () => [],
+      sessionsList: async () => [],
+      commandsList: async () => [],
+      previewState: async () => null,
+      projectConfigGet: async () => null,
+      modelsList: async () => [],
+      projectsList: async () => [],
+      tasksList: async () => []
+    }
+  };
+  try {
+    const store = createStore((set, get, api) => ({
+      ...createLayoutSlice(set, get, api),
+      ...createWorkspaceSlice(set, get, api),
+      settings: { code: { defaultPermissionMode: "default" }, shortcuts: {} },
+      refreshModels: async () => {},
+      refreshProjects: async () => {},
+      refreshScheduled: async () => {},
+      refreshGovernance: async () => {},
+      setPermissionMode: async () => {}
+    }));
+    store.setState({ cwd: "D:\\proj\\cas", topMode: "code" });
+
+    await store.getState().openFileEditor("app.ts");
+    assert.equal(store.getState().editorBaseHashes["app.ts"], "a".repeat(64));
+    store.getState().setEditorDraft("app.ts", "mine");
+
+    // 切走再切回，基线哈希必须随脏草稿保留，避免切回后丢失冲突保护
+    await store.getState().switchWorkspace("D:\\proj\\other");
+    await store.getState().switchWorkspace("D:\\proj\\cas");
+    assert.equal(store.getState().editorBaseHashes["app.ts"], "a".repeat(64));
+
+    // 模拟外部 Agent 修改磁盘
+    diskContent = "agent-edit";
+    diskHash = "b".repeat(64);
+    const saved = await store.getState().saveFileEditor("app.ts");
+    assert.equal(saved, false);
+    assert.equal(store.getState().editorConflicts["app.ts"], true);
+    assert.equal(store.getState().editorDirty["app.ts"], true);
+    assert.equal(diskContent, "agent-edit");
+
+    // 冲突横幅在 FilesEditorPane SSR 中正确渲染
+    useDesktopStore.setState({
+      locale: "zh",
+      activeEditorPath: "app.ts",
+      previewFile: { relPath: "app.ts", content: "init", bytes: 4, lines: 1, truncated: false, binary: false },
+      previewFileLoading: false,
+      editorLoadError: null,
+      editorDrafts: { "app.ts": "mine" },
+      editorDirty: { "app.ts": true },
+      editorConflicts: { "app.ts": true }
+    });
+    const conflictHtml = renderToStaticMarkup(React.createElement(FilesEditorPane));
+    assert.ok(conflictHtml.includes('data-testid="files-save-conflict-banner"'));
+    assert.ok(conflictHtml.includes('data-testid="files-conflict-reload-btn"'));
+    assert.ok(conflictHtml.includes('data-testid="files-conflict-overwrite-btn"'));
+
+    // 强制覆盖保存会省略 expectedHash、清除冲突并更新基线哈希
+    const forced = await store.getState().saveFileEditor("app.ts", { force: true });
+    assert.equal(forced, true);
+    assert.equal(writeCalls[writeCalls.length - 1].expectedHash, undefined);
+    assert.equal(store.getState().editorConflicts["app.ts"], undefined);
+    assert.equal(store.getState().editorBaseHashes["app.ts"], "c".repeat(64));
+    assert.equal(diskContent, "mine");
+
+    // 再次脏编辑后通过 discardDirty 重载，放弃本地草稿并同步新基线
+    store.getState().setEditorDraft("app.ts", "discard-me");
+    diskContent = "fresh-disk";
+    diskHash = "e".repeat(64);
+    await store.getState().openFileEditor("app.ts", { discardDirty: true });
+    assert.equal(store.getState().editorDrafts["app.ts"], "fresh-disk");
+    assert.equal(store.getState().editorDirty["app.ts"], false);
+    assert.equal(store.getState().editorBaseHashes["app.ts"], "e".repeat(64));
+  } finally {
+    globalThis.window = origWindow;
+  }
+});
+
 test("PR-5 主题对比度、Cowork Doctor 失败态与 TopNavBar PR 竞态保护验证", async () => {
   const { NetworkProfileBadgeView, PaneErrorBoundary, CoworkModeView, useDesktopStore } = await loadModules();
 

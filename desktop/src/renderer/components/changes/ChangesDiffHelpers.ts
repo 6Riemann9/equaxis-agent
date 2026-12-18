@@ -177,12 +177,22 @@ export async function refreshPreviewFileAfterRestore(targetCwd?: string): Promis
     const refreshed = await getDesktopClient().fsRead({ root: cwd, relPath, maxBytes: 512 * 1024 });
     const latest = useDesktopStore.getState();
     if (latest.cwd !== cwd || latest.previewFile?.relPath !== relPath) return;
-    useDesktopStore.setState((cur) => ({
-      previewFile: refreshed,
-      editorDrafts: cur.editorDirty[refreshed.relPath]
-        ? cur.editorDrafts
-        : { ...cur.editorDrafts, [refreshed.relPath]: refreshed.content }
-    }));
+    useDesktopStore.setState((cur) => {
+      if (cur.editorDirty[refreshed.relPath]) {
+        return { previewFile: refreshed };
+      }
+      const nextHashes = { ...(cur.editorBaseHashes ?? {}) };
+      if (refreshed.contentHash) nextHashes[refreshed.relPath] = refreshed.contentHash;
+      else delete nextHashes[refreshed.relPath];
+      const nextConflicts = { ...(cur.editorConflicts ?? {}) };
+      delete nextConflicts[refreshed.relPath];
+      return {
+        previewFile: refreshed,
+        editorDrafts: { ...cur.editorDrafts, [refreshed.relPath]: refreshed.content },
+        editorBaseHashes: nextHashes,
+        editorConflicts: nextConflicts
+      };
+    });
   } catch {
     // catch-ok: 回滚后预览文件可能已被删除或暂不可读，静默忽略以避免阻断回滚收尾流程
   }

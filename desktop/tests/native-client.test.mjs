@@ -306,6 +306,42 @@ test(
       relPath: "nested/sub/note.txt"
     });
     assert.equal(readBack.content, content);
+    assert.match(writeRes.contentHash ?? "", /^[0-9a-f]{64}$/);
+    assert.equal(readBack.contentHash, writeRes.contentHash);
+
+    // 真实 equaxis-native.exe 乐观锁：匹配通过、外部修改冲突拒绝、缺失文件拒绝
+    const updatedRes = await client.fsWrite({
+      root: sandboxRoot,
+      relPath: "nested/sub/note.txt",
+      content: "v2\n",
+      expectedHash: readBack.contentHash
+    });
+    assert.match(updatedRes.contentHash ?? "", /^[0-9a-f]{64}$/);
+    assert.notEqual(updatedRes.contentHash, readBack.contentHash);
+
+    await assert.rejects(
+      () =>
+        client.fsWrite({
+          root: sandboxRoot,
+          relPath: "nested/sub/note.txt",
+          content: "stale overwrite\n",
+          expectedHash: readBack.contentHash
+        }),
+      /FS_CONFLICT/
+    );
+    assert.equal(fs.readFileSync(path.join(sandboxRoot, "nested/sub/note.txt"), "utf8"), "v2\n");
+
+    await assert.rejects(
+      () =>
+        client.fsWrite({
+          root: sandboxRoot,
+          relPath: "missing-dir/deleted.txt",
+          content: "ghost",
+          expectedHash: updatedRes.contentHash
+        }),
+      /FS_CONFLICT/
+    );
+    assert.equal(fs.existsSync(path.join(sandboxRoot, "missing-dir")), false);
 
     await assert.rejects(
       () =>

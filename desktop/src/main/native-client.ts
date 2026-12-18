@@ -618,7 +618,7 @@ export class NativeClient {
     return await this.request<FileReadResult>("fs.read", params);
   }
 
-  async fsWrite(params: { root: string; relPath: string; content: string }): Promise<FileWriteResult> {
+  async fsWrite(params: { root: string; relPath: string; content: string; expectedHash?: string }): Promise<FileWriteResult> {
     return await this.request<FileWriteResult>("fs.write", params);
   }
 
