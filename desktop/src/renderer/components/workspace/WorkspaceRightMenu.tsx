@@ -123,7 +123,7 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
     {
       id: "swarm",
       label: t("vm.pane.swarm"),
-      icon: <WorkspacePaneIcon pane="swarm" size={14} swarmState={swarmWorkingCount > 0 ? "active" : "waiting"} />
+      icon: <WorkspacePaneIcon pane="swarm" size={14} active={openPanes.includes("swarm")} className="h-3.5 w-3.5" />
     }
   ];
 

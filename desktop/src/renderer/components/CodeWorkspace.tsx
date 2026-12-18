@@ -46,7 +46,6 @@ import { PaneHeaderSlotContext } from "./workspace/PaneHeaderSlotContext";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
 import { DockPositionIcon } from "./icons/ChromeMotionIcons";
 import { WorkspacePaneIcon } from "./icons/WorkspacePaneIcon";
-import { PixelBeeAvatar } from "./swarm/PixelBeeAvatar";
 import { WorkspaceRightMenu } from "./workspace/WorkspaceRightMenu";
 
 // 重型工作区子面板按需懒加载，避免在仅开启对话主面板时提前加载终端、预览与编辑器依赖
@@ -1225,7 +1224,7 @@ export const CodeWorkspace: React.FC = () => {
                   : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               }`}
             >
-              <PixelBeeAvatar name="coordinator" state={swarmWorkingCount > 0 ? "active" : "waiting"} size={14} />
+              <WorkspacePaneIcon pane="swarm" size={14} active={openPanes.includes("swarm")} className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Swarm</span>
               {swarmTotalCount > 0 && (
                 <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] tabular-nums text-[var(--accent-primary)]">

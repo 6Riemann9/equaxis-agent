@@ -178,13 +178,15 @@ export const EqDiffIcon: React.FC<EquaxisIconProps> = (props) => {
   const { weight, optical } = usePreset(props);
   if (optical === "compact") {
     const mc = resolveCompactStrokeMetrics(weight);
+    // 16px 下 y=11.5 对齐第 11 行中心；14px 下 12.0×14/16=10.5 对齐第 10 行中心，消除发灰
+    const minusY = typeof props.size === "number" && props.size <= 14 ? 12.0 : 11.5;
     return (
       <EqSvg className={props.className} size={props.size} active={props.active} strokeWidth={mc.v} viewBox="0 0 16 16">
         <path d={EQ_COMPACT_PATHS.fileDiff} fill={wash(props.active)} />
         <path d={EQ_COMPACT_PATHS.fileDiffFold} strokeWidth={mc.h} />
         <line x1="7.5" y1="5.0" x2="7.5" y2="10.0" />
         <line x1="5.0" y1="7.5" x2="10.0" y2="7.5" strokeWidth={mc.h} />
-        <line x1="5.0" y1="11.5" x2="10.0" y2="11.5" strokeWidth={mc.h} />
+        <line x1="5.0" y1={minusY} x2="10.0" y2={minusY} strokeWidth={mc.h} />
       </EqSvg>
     );
   }
