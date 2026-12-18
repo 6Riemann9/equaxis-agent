@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type * as P from "../shared/protocol.js";
 import { isDesktopRpcMethod, type DesktopRpcApi, type DesktopRpcMethod } from "../shared/rpc/registry.js";
 import * as evalOps from "./desktop-runtime/eval-ops.js";
@@ -23,6 +25,8 @@ import { DesktopUpdateController, readDesktopPackageVersion } from "./desktop-ru
 import { WorkspaceAuthManager } from "./desktop-runtime/workspace-auth.js";
 import * as workspaceOps from "./desktop-runtime/workspace-ops.js";
 import { EquaxisServices } from "./equaxis-services.js";
+import { defaultEquaxisHomeDir } from "./desktop-settings.js";
+import { detectExternalIdes, isPathWithinAnyRoot, launchExternalIde } from "./external-ide.js";
 import { readGitImageDiff } from "./git-image-diff.js";
 import { readEvalBenchSnapshot, type EvalBenchLiveRunner, type ModelCompareRunner } from "./model-eval-service.js";
 import * as observabilityOps from "./desktop-runtime/observability-ops.js";
@@ -746,6 +750,50 @@ export class DesktopRuntime implements DesktopRpcApi {
   workspaceTrustStatus = async (params?: { cwd?: string }): Promise<P.WorkspaceTrustStatus> => getDesktopWorkspaceTrustStatus(params?.cwd ? this.workspaceAuth.assertAuthorizedWorkspace(params.cwd) : this.workspaceAuth.getActiveWorkspaceCwd(), { settingsFile: this.paths.settingsFile });
   workspaceTrustSet = async (params: { cwd: string; trusted: boolean }): Promise<P.WorkspaceTrustStatus> => setDesktopWorkspaceTrust(this.workspaceAuth.assertAuthorizedWorkspace(params.cwd), Boolean(params.trusted), { settingsFile: this.paths.settingsFile });
   systemDiagnostics = async (): Promise<P.SystemDiagnosticsSnapshot> => ({ startupTrace: this.startupTracer.snapshot(), platform: process.platform, nodeVersion: process.version, electronVersion: process.versions.electron ?? null, uptimeMs: Math.round(process.uptime() * 1000) });
+  systemListExternalIdes = async (params?: P.SystemListExternalIdesParams): Promise<P.SystemListExternalIdesResult> => {
+    const settings = await this.settingsGet();
+    const preferredIde = settings.code.preferredExternalIde ?? "auto";
+    const customIdeCommand = settings.code.customExternalIdeCommand ?? "";
+    const ides = detectExternalIdes({
+      customCommand: customIdeCommand,
+      forceRefresh: Boolean(params?.forceRefresh)
+    });
+    return { ides, preferredIde, customIdeCommand, platform: process.platform };
+  };
+  systemOpenInIde = async (params: P.SystemOpenInIdeParams): Promise<P.SystemOpenInIdeResult> => {
+    const raw = typeof params?.path === "string" ? params.path.trim() : "";
+    if (!raw || raw.includes("\0")) {
+      throw new Error("Target path is required");
+    }
+    const baseCwd = this.workspaceAuth.getActiveWorkspaceCwd() || this.defaultCwd;
+    const resolvedTarget = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseCwd, raw);
+    const settings = await this.settingsGet();
+    const allowedRoots = [
+      defaultEquaxisHomeDir(),
+      this.defaultCwd,
+      settings.cowork.artifactsDir,
+      ...this.getAuthorizedWorkspaceRoots()
+    ]
+      .filter(Boolean)
+      .map((root) => this.workspaceAuth.resolveCanonicalOrAbs(root));
+    const realTarget = this.workspaceAuth.resolveCanonicalOrAbs(resolvedTarget);
+    if (!isPathWithinAnyRoot(allowedRoots, realTarget) && !this.isAuthorizedReadPath(realTarget)) {
+      throw new Error(`Refusing to open path outside authorized Equaxis directories: ${raw}`);
+    }
+    if (!fs.existsSync(realTarget)) {
+      throw new Error(`Target path does not exist: ${raw}`);
+    }
+    const stat = fs.statSync(realTarget);
+    return await launchExternalIde({
+      targetPath: realTarget,
+      isDirectory: stat.isDirectory(),
+      line: params.line,
+      column: params.column,
+      ideId: params.ideId,
+      preferredIde: settings.code.preferredExternalIde ?? "auto",
+      customCommand: settings.code.customExternalIdeCommand ?? ""
+    });
+  };
   startupMarkRendererFirstPaint = async (_params?: { paintedAtMs?: number }): Promise<{ recorded: boolean; startupTrace: P.StartupTraceSnapshot }> => ({ recorded: this.startupTracer.mark("rendererFirstPaint"), startupTrace: this.startupTracer.snapshot() });
   diagnosticsExportBundle = (params?: P.DiagnosticBundleExportInput): Promise<P.DiagnosticBundleExportResult> => settingsOps.diagnosticsExportBundleOperation(this.contexts.getSettingsOpsContext(), params, { desktopRoot: this.desktopRoot, startupTrace: this.startupTracer.snapshot() });
 

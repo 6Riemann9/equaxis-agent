@@ -6,6 +6,7 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Copy,
+  ExternalLink,
   FilePenLine,
   ListTree,
   MoreHorizontal,
@@ -26,6 +27,7 @@ import {
   shouldAutoCollapseDiffFile
 } from "../lib/diff-limits";
 import { getDesktopClient } from "../lib/client";
+import { canOpenInExternalIde, openTargetInExternalIde } from "../lib/external-ide";
 import { useT } from "../lib/i18n";
 import { useDesktopStore } from "../store/useDesktopStore";
 import {
@@ -36,6 +38,7 @@ import {
   formatFileListPosLabel,
   refreshPreviewFileAfterRestore,
   resolveEffectiveFileListPosition,
+  resolveFirstDiffFileLine,
   type ActiveDraft,
   type CheckpointCapableApi,
   type DiffLayoutMode,
@@ -876,15 +879,12 @@ export const ChangesPane: React.FC<{ initialLayoutMode?: DiffLayoutMode }> = ({
                         <span className="text-[var(--diff-del-text)]">-{file.removed}</span>
                       </span>
                       {file.status !== "deleted" && (
-                        <button
-                          type="button"
-                          onClick={() => void openFileEditor(file.path)}
-                          aria-label={t("a11y.openInEditor")}
-                          title={t("a11y.openInEditor")}
-                          className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                        >
-                          <FilePenLine className="h-3 w-3" />
-                        </button>
+                        <>
+                          <button type="button" onClick={() => void openFileEditor(file.path)} aria-label={t("a11y.openInEditor")} title={t("a11y.openInEditor")} className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"><FilePenLine className="h-3 w-3" /></button>
+                          {canOpenInExternalIde() && (
+                            <button type="button" data-testid={`diff-open-external-ide-${file.path}`} onClick={() => void openTargetInExternalIde({ path: file.path, line: resolveFirstDiffFileLine(file) })} aria-label={t("a11y.openInExternalIde")} title={t("a11y.openInExternalIde")} className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"><ExternalLink className="h-3 w-3" /></button>
+                          )}
+                        </>
                       )}
                     </div>
                   </div>

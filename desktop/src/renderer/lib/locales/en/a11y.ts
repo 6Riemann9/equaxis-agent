@@ -10,6 +10,7 @@ export const enA11y = {
   "a11y.clearFilter": "Clear filter",
   "a11y.dismissError": "Dismiss error",
   "a11y.openInEditor": "Open in editor",
+  "a11y.openInExternalIde": "Open in external IDE",
   "a11y.revokeSessionRule": "Revoke rule",
   "a11y.openFileInFiles": "Open {path} in Files",
   "a11y.refreshCheckpoints": "Refresh checkpoints",

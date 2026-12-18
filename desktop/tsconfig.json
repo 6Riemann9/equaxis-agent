@@ -16,6 +16,7 @@
     "baseUrl": ".",
     "paths": {
       "#protocol/*": ["../packages/protocol/*.mjs"],
+      "#sandbox/*": ["../packages/sandbox/*.mjs"],
       "@/*": ["src/renderer/*"],
       "@shared/*": ["src/shared/*"]
     }

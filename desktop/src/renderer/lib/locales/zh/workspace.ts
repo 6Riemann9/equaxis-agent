@@ -132,6 +132,7 @@ export const zhWorkspace = {
   "brandMenu.zoomOut": "缩小",
   "brandMenu.zoomReset": "实际大小",
   "brandMenu.openProjectFolder": "在文件管理器中打开项目",
+  "brandMenu.openProjectInIde": "在外部 IDE 中打开项目",
   "brandMenu.shortcuts": "快捷键速查",
   "brandMenu.settings": "偏好设置…",
   "brandMenu.checkingUpdates": "正在检查更新…",

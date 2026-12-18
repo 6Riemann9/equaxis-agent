@@ -77,6 +77,7 @@ export const zhCcsChat = {
   "ccs.chat.fileCtxPreviewInPane": "在右侧检视台预览",
   "ccs.chat.fileCtxOpenAppPreview": "在应用预览面板打开",
   "ccs.chat.fileCtxRevealInFolder": "在文件夹中显示",
+  "ccs.chat.fileCtxOpenInIde": "在外部 IDE 中打开",
   "ccs.chat.fileCtxOpenSystemDefault": "使用系统默认程序打开",
   "ccs.chat.fileCtxInsertMention": "作为 @引用 填入输入框",
   "ccs.chat.fileCtxCopyAbsPath": "复制绝对路径",
@@ -238,6 +239,11 @@ export const zhCcsChat = {
   "ccs.files.treeLocateExternal": "定位到 {name}",
   "ccs.files.treeBackWorkspace": "返回工作区",
   "ccs.files.treeZenFullTip": "Zen 模式：可浏览任意目录与全部文件",
+  "ccs.files.openInIde": "外部 IDE",
+  "ccs.files.openInIdeNamed": "在 {ide} 中打开",
+  "ccs.files.openInIdeTitle": "在外部 IDE 中打开当前文件（自动定位行号）",
+  "ccs.files.externalIdePref": "首选外部 IDE",
+  "ccs.files.externalIdeAuto": "自动探测",
 
   // MiniPaneRail & mini-rail/*
   "ccs.mini.sideChatIntro": "独立瞬时便签，不污染主会话：",

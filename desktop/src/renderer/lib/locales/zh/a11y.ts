@@ -8,6 +8,7 @@ export const zhA11y = {
   "a11y.clearFilter": "清空搜索",
   "a11y.dismissError": "关闭错误提示",
   "a11y.openInEditor": "在编辑器中打开",
+  "a11y.openInExternalIde": "在外部 IDE 中打开",
   "a11y.revokeSessionRule": "撤销该会话放行规则",
   "a11y.openFileInFiles": "在 Files 编辑器中打开 {path}",
   "a11y.refreshCheckpoints": "刷新影子快照",

@@ -79,6 +79,7 @@ export const enCcsChat = {
   "ccs.chat.fileCtxPreviewInPane": "Preview in right Files pane",
   "ccs.chat.fileCtxOpenAppPreview": "Open in Preview pane",
   "ccs.chat.fileCtxRevealInFolder": "Show in Folder",
+  "ccs.chat.fileCtxOpenInIde": "Open in External IDE",
   "ccs.chat.fileCtxOpenSystemDefault": "Open with Default App",
   "ccs.chat.fileCtxInsertMention": "Insert as @mention",
   "ccs.chat.fileCtxCopyAbsPath": "Copy Absolute Path",
@@ -240,6 +241,11 @@ export const enCcsChat = {
   "ccs.files.treeLocateExternal": "Browse {name}",
   "ccs.files.treeBackWorkspace": "Workspace",
   "ccs.files.treeZenFullTip": "Zen Mode: browse any folder & all files",
+  "ccs.files.openInIde": "External IDE",
+  "ccs.files.openInIdeNamed": "Open in {ide}",
+  "ccs.files.openInIdeTitle": "Open current file in external IDE at cursor line",
+  "ccs.files.externalIdePref": "External IDE",
+  "ccs.files.externalIdeAuto": "Auto-detect",
 
   // MiniPaneRail & mini-rail/*
   "ccs.mini.sideChatIntro": "Isolated scratchpad (ephemeral):",

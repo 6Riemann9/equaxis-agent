@@ -19,6 +19,12 @@ import type { FileTreeNode } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { isHtmlFilePath, joinWorkspaceAbsPath } from "../lib/chat-file-links";
 import { getDesktopClient } from "../lib/client";
+import {
+  canOpenInExternalIde,
+  cyclePreferredExternalIde,
+  openTargetInExternalIde,
+  useExternalIdes
+} from "../lib/external-ide";
 import { appendMentionAttachment, appendQuoteAttachment } from "../lib/composer-attachments";
 import { useT } from "../lib/i18n";
 import {
@@ -127,6 +133,13 @@ export const FilesEditorPane: React.FC = () => {
   const openSettingsAt = useDesktopStore((s) => s.openSettingsAt);
 
   const t = useT(locale);
+  const externalIdeSupported = canOpenInExternalIde();
+  const {
+    ides: detectedIdes,
+    activeIde,
+    preferredIde,
+    setPreferredIde
+  } = useExternalIdes(externalIdeSupported);
   const initialPrefs = useMemo(() => readFilesEditorPrefs(), []);
   const [treeFilter, setTreeFilter] = useState("");
   const [showFileTree, setShowFileTree] = useState(initialPrefs.showFileTree);
@@ -471,6 +484,19 @@ export const FilesEditorPane: React.FC = () => {
     const target = currentAbsPath || currentRelPath;
     if (!target) return;
     void getDesktopClient().openPath?.(target, { mode: "open" })?.catch(() => undefined);
+  };
+
+  const handleOpenInExternalIde = (explicitLine?: number) => {
+    const target = currentAbsPath || currentRelPath;
+    if (!target) return;
+    let line = explicitLine ?? editorSelection?.startLine ?? activeEditorTargetLine ?? undefined;
+    if (!line && editorRef.current) {
+      const start = editorRef.current.selectionStart ?? 0;
+      if (start > 0) {
+        line = currentDraft.slice(0, start).split("\n").length;
+      }
+    }
+    void openTargetInExternalIde({ path: target, line });
   };
 
   const handleOneClickAuthorizeAndOpen = async () => {
@@ -839,6 +865,23 @@ export const FilesEditorPane: React.FC = () => {
                 </button>
               )}
 
+              {externalIdeSupported && (currentAbsPath || currentRelPath) && (
+                <button
+                  type="button"
+                  data-testid="files-open-external-ide-btn"
+                  onClick={() => handleOpenInExternalIde()}
+                  title={
+                    activeIde
+                      ? t("ccs.files.openInIdeNamed", { ide: activeIde.label })
+                      : t("ccs.files.openInIdeTitle")
+                  }
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <ExternalLink className="h-3 w-3 text-[var(--accent-primary)]" />
+                  <span>{activeIde ? activeIde.label : t("ccs.files.openInIde")}</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => void handleSave()}
@@ -1026,6 +1069,28 @@ export const FilesEditorPane: React.FC = () => {
                 </span>
               </button>
 
+              {externalIdeSupported && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="files-menu-external-ide-pref"
+                  onClick={() => {
+                    const next = cyclePreferredExternalIde(detectedIdes, preferredIde);
+                    void setPreferredIde(next);
+                  }}
+                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <span>{t("ccs.files.externalIdePref")}</span>
+                  <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                    {preferredIde === "auto"
+                      ? activeIde
+                        ? `${t("ccs.files.externalIdeAuto")} (${activeIde.label})`
+                        : t("ccs.files.externalIdeAuto")
+                      : activeIde?.label ?? preferredIde}
+                  </span>
+                </button>
+              )}
+
               <div className="my-1 border-t border-[var(--border-subtle)]" />
 
               <button
@@ -1195,6 +1260,20 @@ export const FilesEditorPane: React.FC = () => {
                       <FolderOpen className="h-3 w-3" />
                       <span>{t("ccs.files.revealInFolder")}</span>
                     </button>
+                    {externalIdeSupported && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenInExternalIde()}
+                        className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        <Code2 className="h-3 w-3 text-[var(--accent-primary)]" />
+                        <span>
+                          {activeIde
+                            ? t("ccs.files.openInIdeNamed", { ide: activeIde.label })
+                            : t("ccs.files.openInIde")}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleOpenSystemDefault}
@@ -1389,6 +1468,12 @@ export const FilesEditorPane: React.FC = () => {
           }}
           onCopyFilePath={() => copyToClipboard(currentAbsPath || currentRelPath)}
           onRevealInFolder={currentAbsPath ? handleRevealInFolder : undefined}
+          onOpenInExternalIde={
+            externalIdeSupported && (currentAbsPath || currentRelPath)
+              ? () => handleOpenInExternalIde()
+              : undefined
+          }
+          externalIdeLabel={activeIde?.label ?? null}
           onOpenSystemDefault={currentAbsPath ? handleOpenSystemDefault : undefined}
         />
       )}

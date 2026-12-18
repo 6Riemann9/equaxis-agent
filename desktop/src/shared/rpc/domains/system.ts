@@ -15,6 +15,10 @@ import type {
   SshWorkspaceStatus,
   StartupTraceSnapshot,
   SystemDiagnosticsSnapshot,
+  SystemListExternalIdesParams,
+  SystemListExternalIdesResult,
+  SystemOpenInIdeParams,
+  SystemOpenInIdeResult,
   UpdateCheckResult,
   UpdateDownloadResult,
   UpdateInstallResult,
@@ -42,6 +46,8 @@ export const SYSTEM_RPC_METHODS = [
   "backgroundApprovalResolve",
   "agentEventsDelta",
   "systemDiagnostics",
+  "systemListExternalIdes",
+  "systemOpenInIde",
   "startupMarkRendererFirstPaint",
   "diagnosticsExportBundle"
 ] as const;
@@ -148,6 +154,14 @@ export interface SystemRpcSchema {
   systemDiagnostics: {
     params: void;
     result: SystemDiagnosticsSnapshot;
+  };
+  systemListExternalIdes: {
+    params?: SystemListExternalIdesParams;
+    result: SystemListExternalIdesResult;
+  };
+  systemOpenInIde: {
+    params: SystemOpenInIdeParams;
+    result: SystemOpenInIdeResult;
   };
   startupMarkRendererFirstPaint: {
     params?: {

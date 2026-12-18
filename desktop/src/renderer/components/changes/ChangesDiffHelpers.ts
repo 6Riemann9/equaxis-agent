@@ -367,3 +367,10 @@ export function formatFileListPosLabel(fileListPos: FileListPosition, isZh: bool
   if (fileListPos === "left") return translate(locale, "vm.diffHelper.posLeft");
   return translate(locale, "vm.diffHelper.posRight");
 }
+
+/** 提取 Diff 文件中首个新增行或首个 Hunk 起始行，用于外部 IDE 精准跳转 */
+export function resolveFirstDiffFileLine(file: Pick<GitDiffFile, "hunks">): number | undefined {
+  const firstHunk = file.hunks?.[0];
+  if (!firstHunk) return undefined;
+  return firstHunk.lines.find((line) => line.type === "add" && line.newLine)?.newLine ?? firstHunk.newStart ?? undefined;
+}
