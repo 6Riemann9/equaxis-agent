@@ -1,15 +1,42 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Zap } from "lucide-react";
+import { File, Image, Zap } from "lucide-react";
 import { EqIcon, type EquaxisIconName } from "./EquaxisIcons";
 import { COWORK_ENABLED, type FileSearchMatch, type SessionSearchHit } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { redactSessionPreview, resolveSessionDisplayTitle } from "@shared/session-naming";
 import { getDesktopClient } from "../lib/client";
 import { translate } from "../lib/i18n";
+import { resolveFileIconMeta } from "../lib/nerd-icon-map";
 import { useFocusTrap } from "../lib/useFocusTrap";
 import { isImeComposingKeyEvent } from "../lib/useImeSafeEnter";
 import { resetAppZoom, zoomInApp, zoomOutApp } from "../lib/window-zoom";
 import { useDesktopStore } from "../store/useDesktopStore";
+
+export type PaletteFileIconKind = "file-code" | "file-text" | "image" | "file";
+
+const EXTRA_IMAGE_EXT_RE = /\.(?:gif|bmp|avif)$/i;
+const TEXT_EXT_RE = /\.(?:txt|text|rst|adoc|log|csv|tsv|markdown)$/i;
+const DOC_BASENAME_RE = /^(?:readme|license|changelog|notice|authors)(?:\.[^.]+)?$/i;
+const EXTRA_CODE_EXT_RE = /\.(?:go|java|kt|kts|c|cc|cpp|cxx|h|hpp|cs|rb|php|swift|scala|lua|zig|vue|svelte|astro|graphql|gql|proto|xml)$/i;
+
+/** 复用 resolveFileIconMeta 将命令面板文件结果归类为代码 / 文档 / 图片 / 通用文件四档图标 */
+export function resolvePaletteFileIconKind(relPath: string): PaletteFileIconKind {
+  const clean = relPath.replace(/\\/g, "/").trim();
+  const base = (clean.split("/").pop() ?? clean).toLowerCase();
+  const { kind } = resolveFileIconMeta(clean);
+  if (kind === "image" || EXTRA_IMAGE_EXT_RE.test(base)) return "image";
+  if (kind === "markdown" || TEXT_EXT_RE.test(base) || DOC_BASENAME_RE.test(base)) return "file-text";
+  if (kind !== "file" || EXTRA_CODE_EXT_RE.test(base)) return "file-code";
+  return "file";
+}
+
+function renderPaletteFileIcon(relPath: string, selected: boolean): React.ReactNode {
+  const cls = `h-3.5 w-3.5 shrink-0 ${selected ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"}`;
+  const kind = resolvePaletteFileIconKind(relPath);
+  if (kind === "file-code" || kind === "file-text") return <EqIcon name={kind} size={14} className={cls} />;
+  if (kind === "image") return <Image className={cls} aria-hidden="true" />;
+  return <File className={cls} aria-hidden="true" />;
+}
 
 interface PaletteCommand {
   id: string;
@@ -603,13 +630,7 @@ export const CommandPalette: React.FC = () => {
                     }`}
                   >
                     <span className="flex items-center gap-2 truncate">
-                      <EqIcon
-                        name="file-code"
-                        size={14}
-                        className={`h-3.5 w-3.5 shrink-0 ${
-                          selected ? "text-[var(--accent-primary)]" : "text-[var(--text-muted)]"
-                        }`}
-                      />
+                      {renderPaletteFileIcon(m.relPath, selected)}
                       <span className="truncate">{m.relPath}</span>
                     </span>
                     <span className="tabular-nums shrink-0 text-[10px] text-[var(--text-muted)]">

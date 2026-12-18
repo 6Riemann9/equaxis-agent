@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle, ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown,
-  ListFilter, Pin, Plus,
-  SplitSquareHorizontal, X
+  ListFilter, Pin, Plus, X
 } from "lucide-react";
 import { COWORK_ENABLED, type DesktopSessionInfo, type GitWorktreeInfo } from "@shared/protocol";
 import { resolveSessionDisplayTitle } from "@shared/session-naming";
@@ -447,7 +446,7 @@ export const SessionSidebar: React.FC = () => {
               <span data-testid={`session-project-pill-${session.id}`} title={session.cwd || projectPill} className={`max-w-[56px] shrink-0 truncate rounded bg-[var(--bg-canvas)]/80 px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] ${HIDE_ROW_META_CLS}`}>{projectPill}</span>
             )}
             {isExiting && <span className="mr-1 rounded bg-[var(--status-danger-soft)] px-1 py-0.5 text-[10px] font-medium text-[var(--status-danger)]">{t("sx.sidebar.deleting")}</span>}
-            {isSplit && <SplitSquareHorizontal className="h-3 w-3 text-[var(--status-warn)]" />}
+            {isSplit && <EqIcon name="split-horizontal" size={12} className="h-3 w-3 text-[var(--status-warn)]" />}
             {swarmInfo && !hasRowMenuOpen && (
               <span data-testid={`session-swarm-badge-${session.id}`} title={swarmTitle} className={`${TABULAR_MONO_CLS} rounded bg-[var(--accent-soft)] px-1 py-0.5 font-medium text-[var(--accent-primary)] ${HIDE_ROW_META_CLS}`}>{t("sx.sidebar.swarmWorkingBadge", { count: swarmInfo.workingCount })}</span>
             )}

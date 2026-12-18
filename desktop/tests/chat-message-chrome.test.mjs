@@ -68,7 +68,7 @@ async function loadBundle() {
             'export { AssistantMessageActionBar, UserMessageActionBar } from "./src/renderer/components/chat/ChatMessageActionBar.tsx";',
             'export { MessageRow } from "./src/renderer/components/ChatThreadPane.tsx";',
             'export { ChatMessageItem } from "./src/renderer/components/ChatModeView.tsx";',
-            'export { CommandPalette } from "./src/renderer/components/CommandPalette.tsx";',
+            'export { CommandPalette, resolvePaletteFileIconKind } from "./src/renderer/components/CommandPalette.tsx";',
             'export { ChatFindBar } from "./src/renderer/components/chat/ChatFindBar.tsx";',
             'export { TerminalSearchBar } from "./src/renderer/components/terminal/TerminalSearchBar.tsx";',
             'export { GlobalTooltipLayer, computeTooltipPosition, parseTooltipContent } from "./src/renderer/components/ui/GlobalTooltipLayer.tsx";',
@@ -512,7 +512,7 @@ test("三主题双标色板在 globals.css / xterm / BRAND_THEME_META 间保持�
 });
 
 test("CommandPalette：语义 EqIcon 映射且仅选中项高亮", async () => {
-  const { CommandPalette, useDesktopStore } = await loadBundle();
+  const { CommandPalette, resolvePaletteFileIconKind, useDesktopStore } = await loadBundle();
   const prevState = useDesktopStore.getState();
   useDesktopStore.setState({ commandPaletteOpen: true, locale: "zh", cwd: "" });
 
@@ -559,10 +559,15 @@ test("CommandPalette：语义 EqIcon 映射且仅选中项高亮", async () => {
   );
   assert.equal(/\bCommand\b/.test(src.split("\n")[1] ?? ""), false, "应移除未使用的 Command import");
   assert.ok(src.includes("icon: EquaxisIconName;"));
-  assert.match(
-    src,
-    /<EqIcon[\s\S]*?name="file-code"[\s\S]*?selected \? "text-\[var\(--accent-primary\)\]" : "text-\[var\(--text-muted\)\]"/
-  );
+  assert.match(src, /renderPaletteFileIcon\(m\.relPath, selected\)/);
+  assert.equal(resolvePaletteFileIconKind("src/App.tsx"), "file-code");
+  assert.equal(resolvePaletteFileIconKind("crates/main.rs"), "file-code");
+  assert.equal(resolvePaletteFileIconKind("cmd/server.go"), "file-code");
+  assert.equal(resolvePaletteFileIconKind("README.md"), "file-text");
+  assert.equal(resolvePaletteFileIconKind("notes.txt"), "file-text");
+  assert.equal(resolvePaletteFileIconKind("assets/logo.png"), "image");
+  assert.equal(resolvePaletteFileIconKind("icons/mark.svg"), "image");
+  assert.equal(resolvePaletteFileIconKind("dump/data.bin"), "file");
   assert.match(
     src,
     /data-testid="palette-session-hit"[\s\S]*?<EqIcon[\s\S]*?name="chat"[\s\S]*?active=\{selected\}[\s\S]*?selected \? "h-3\.5 w-3\.5 shrink-0" : "h-3\.5 w-3\.5 shrink-0 text-\[var\(--text-muted\)\]"/
