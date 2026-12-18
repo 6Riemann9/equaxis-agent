@@ -61,7 +61,7 @@ export const SandboxTrustBadge: React.FC = () => {
       {isZen ? (
         <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
       ) : (
-        <EqSandboxIcon weight={profile.kernelIsolated ? "semibold" : "medium"} className="h-3.5 w-3.5 shrink-0" />
+        <EqSandboxIcon size={14} weight={profile.kernelIsolated ? "semibold" : "medium"} className="h-3.5 w-3.5 shrink-0" />
       )}
       <span>{label}</span>
     </button>

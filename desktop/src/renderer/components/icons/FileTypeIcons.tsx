@@ -5,17 +5,11 @@ import {
   resolveToolIconKind,
   type NerdFileIconKind
 } from "../../lib/nerd-icon-map";
-import {
-  EqChatIcon,
-  EqCodeIcon,
-  EqDiffIcon,
-  EqPreviewIcon,
-  EqSandboxIcon,
-  EqTerminalIcon
-} from "./EquaxisIcons";
+import { EqIcon } from "./EquaxisIcons";
 
 export interface IconSvgProps {
   className?: string;
+  size?: number;
 }
 
 export const SvgFrame: React.FC<{
@@ -105,24 +99,32 @@ export const NerdCoworkMeshIcon: React.FC<IconSvgProps> = ({ className }) => (
   </SvgFrame>
 );
 
-// 与 EquaxisIcons 同语义的旧别名直接桥接至统一双色锚点图标，彻底消除全应用双版本视觉分裂
-export const NerdChatStreamIcon: React.FC<IconSvgProps> = ({ className }) => (
-  <EqChatIcon className={className} />
+function inferLegacyIconSize(className?: string): number {
+  if (!className) return 14;
+  if (/\b[hw]-3\b(?!\.)/.test(className)) return 12;
+  if (/\b[hw]-3\.5\b/.test(className)) return 14;
+  if (/\b[hw]-4\b(?!\.)/.test(className)) return 16;
+  return 16;
+}
+
+// 与 EquaxisIcons 同语义的旧别名统一桥接至 <EqIcon />，按尺寸自动匹配 compact 光学档与字重
+export const NerdChatStreamIcon: React.FC<IconSvgProps> = ({ className, size }) => (
+  <EqIcon name="chat" size={size ?? inferLegacyIconSize(className)} className={className} />
 );
-export const NerdCodeWorkspaceIcon: React.FC<IconSvgProps> = ({ className }) => (
-  <EqCodeIcon className={className} />
+export const NerdCodeWorkspaceIcon: React.FC<IconSvgProps> = ({ className, size }) => (
+  <EqIcon name="code" size={size ?? inferLegacyIconSize(className)} className={className} />
 );
-export const NerdTerminalIcon: React.FC<IconSvgProps> = ({ className }) => (
-  <EqTerminalIcon className={className} />
+export const NerdTerminalIcon: React.FC<IconSvgProps> = ({ className, size }) => (
+  <EqIcon name="terminal" size={size ?? inferLegacyIconSize(className)} className={className} />
 );
-export const NerdGitDiffIcon: React.FC<IconSvgProps> = ({ className }) => (
-  <EqDiffIcon className={className} />
+export const NerdGitDiffIcon: React.FC<IconSvgProps> = ({ className, size }) => (
+  <EqIcon name="diff" size={size ?? inferLegacyIconSize(className)} className={className} />
 );
-export const NerdPreviewGlobeIcon: React.FC<IconSvgProps> = ({ className }) => (
-  <EqPreviewIcon className={className} />
+export const NerdPreviewGlobeIcon: React.FC<IconSvgProps> = ({ className, size }) => (
+  <EqIcon name="preview" size={size ?? inferLegacyIconSize(className)} className={className} />
 );
-export const NerdSandboxShieldIcon: React.FC<IconSvgProps> = ({ className }) => (
-  <EqSandboxIcon className={className} />
+export const NerdSandboxShieldIcon: React.FC<IconSvgProps> = ({ className, size }) => (
+  <EqIcon name="sandbox" size={size ?? inferLegacyIconSize(className)} className={className} />
 );
 
 function renderFileGlyph(kind: NerdFileIconKind) {

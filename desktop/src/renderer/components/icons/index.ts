@@ -9,10 +9,13 @@
  */
 export * from "./EquaxisMark";
 export * from "./EquaxisIcons";
+export * from "./WorkspacePaneIcon";
 export {
+  COMPACT_WEIGHT_SCALE,
   EQUAXIS_WEIGHT_SCALE,
   type EquaxisStrokeMetrics,
   resolveCompactStrokeMetrics,
+  resolveIconPresentation,
   resolveStrokeMetrics
 } from "./geometry";
 export * from "./FileTypeIcons";

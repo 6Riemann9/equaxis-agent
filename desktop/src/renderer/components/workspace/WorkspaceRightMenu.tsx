@@ -1,20 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Bookmark, Check, LayoutTemplate, Pencil, Plus, RotateCcw, StickyNote, Trash2 } from "lucide-react";
+import { Bookmark, Check, LayoutTemplate, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
 import type { WorkspacePaneId } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { BUILTIN_LAYOUT_PRESETS, getPresetPaneSummary, normalizeProjectPathKey } from "../../lib/layout-presets";
 import { createTranslator, selectByLocale, useT, type Locale } from "../../lib/i18n";
 import { useDesktopStore, type SecondaryPaneId } from "../../store/useDesktopStore";
 import { RightPanesToggleIcon } from "../icons/ChromeMotionIcons";
-import {
-  EqChatIcon,
-  EqDiffIcon,
-  EqFilesIcon,
-  EqPreviewIcon,
-  EqTerminalIcon
-} from "../EquaxisIcons";
-import { NerdInspectorLayersIcon } from "../NerdIcons";
-import { PixelBeeAvatar } from "../swarm/PixelBeeAvatar";
+import { WorkspacePaneIcon } from "../icons/WorkspacePaneIcon";
 
 export interface WorkspaceRightMenuProps {
   cwd: string;
@@ -121,17 +113,17 @@ export const WorkspaceRightMenu: React.FC<WorkspaceRightMenuProps> = ({
     icon: React.ReactNode;
     shortcut?: string;
   }> = [
-    { id: "chat", label: t("vm.pane.chat"), icon: <EqChatIcon active={openPanes.includes("chat")} weight="medium" className="h-3.5 w-3.5" /> },
-    { id: "diff", label: t("vm.pane.diff"), icon: <EqDiffIcon active={openPanes.includes("diff")} weight="medium" className="h-3.5 w-3.5" /> },
-    { id: "files", label: t("vm.pane.files"), icon: <EqFilesIcon active={openPanes.includes("files")} weight="medium" className="h-3.5 w-3.5" /> },
-    { id: "terminal", label: t("vm.pane.terminal"), icon: <EqTerminalIcon active={openPanes.includes("terminal")} optical="compact" weight="medium" className="h-3.5 w-3.5" />, shortcut: terminalShortcut },
-    { id: "preview", label: t("vm.pane.preview"), icon: <EqPreviewIcon active={openPanes.includes("preview")} optical="compact" weight="medium" className="h-3.5 w-3.5" /> },
-    { id: "sidechat", label: t("vm.pane.sidechat"), icon: <StickyNote className="h-3.5 w-3.5" />, shortcut: sideChatShortcut },
-    { id: "inspector", label: t("vm.pane.inspector"), icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5" /> },
+    { id: "chat", label: t("vm.pane.chat"), icon: <WorkspacePaneIcon pane="chat" size={14} active={openPanes.includes("chat")} className="h-3.5 w-3.5" /> },
+    { id: "diff", label: t("vm.pane.diff"), icon: <WorkspacePaneIcon pane="diff" size={14} active={openPanes.includes("diff")} className="h-3.5 w-3.5" /> },
+    { id: "files", label: t("vm.pane.files"), icon: <WorkspacePaneIcon pane="files" size={14} active={openPanes.includes("files")} className="h-3.5 w-3.5" /> },
+    { id: "terminal", label: t("vm.pane.terminal"), icon: <WorkspacePaneIcon pane="terminal" size={14} active={openPanes.includes("terminal")} className="h-3.5 w-3.5" />, shortcut: terminalShortcut },
+    { id: "preview", label: t("vm.pane.preview"), icon: <WorkspacePaneIcon pane="preview" size={14} active={openPanes.includes("preview")} className="h-3.5 w-3.5" /> },
+    { id: "sidechat", label: t("vm.pane.sidechat"), icon: <WorkspacePaneIcon pane="sidechat" size={14} active={openPanes.includes("sidechat")} className="h-3.5 w-3.5" />, shortcut: sideChatShortcut },
+    { id: "inspector", label: t("vm.pane.inspector"), icon: <WorkspacePaneIcon pane="inspector" size={14} active={openPanes.includes("inspector")} className="h-3.5 w-3.5" /> },
     {
       id: "swarm",
       label: t("vm.pane.swarm"),
-      icon: <PixelBeeAvatar name="coordinator" state={swarmWorkingCount > 0 ? "active" : "waiting"} size={14} />
+      icon: <WorkspacePaneIcon pane="swarm" size={14} swarmState={swarmWorkingCount > 0 ? "active" : "waiting"} />
     }
   ];
 

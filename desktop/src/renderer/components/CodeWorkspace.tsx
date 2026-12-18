@@ -11,7 +11,6 @@ import {
   PictureInPicture2,
   RotateCcw,
   ShieldAlert,
-  StickyNote,
   X
 } from "lucide-react";
 import type { DesktopSessionInfo, SessionMetaOverride, WorkspacePaneId } from "@shared/protocol";
@@ -46,14 +45,7 @@ import { summarizeTrackedDiff } from "./changes/ChangesDiffHelpers";
 import { PaneHeaderSlotContext } from "./workspace/PaneHeaderSlotContext";
 import { PaneErrorBoundary } from "./ui/PaneErrorBoundary";
 import { DockPositionIcon } from "./icons/ChromeMotionIcons";
-import {
-  EqChatIcon,
-  EqDiffIcon,
-  EqFilesIcon,
-  EqPreviewIcon,
-  EqTerminalIcon
-} from "./EquaxisIcons";
-import { NerdInspectorLayersIcon } from "./NerdIcons";
+import { WorkspacePaneIcon } from "./icons/WorkspacePaneIcon";
 import { PixelBeeAvatar } from "./swarm/PixelBeeAvatar";
 import { WorkspaceRightMenu } from "./workspace/WorkspaceRightMenu";
 
@@ -88,53 +80,31 @@ function getPaneMeta(
   locale: "zh" | "en",
   sessions: readonly DesktopSessionInfo[] = [],
   sessionMeta: Record<string, SessionMetaOverride> = {},
-  activeSessionId: string | null = null
+  activeSessionId: string | null = null,
+  active = true
 ): { title: string; icon: React.ReactNode } {
   const t = createTranslator(locale);
   const tileSessionId = extractSessionPaneId(pane);
+  const iconCls = active ? "h-3.5 w-3.5 text-[var(--text-primary)]" : "h-3.5 w-3.5";
   if (tileSessionId) {
     const s = sessions.find((item) => item.id === tileSessionId);
     const title = s ? resolveSessionDisplayTitle(s, sessionMeta[s.id]?.customName) : tileSessionId.slice(0, 8);
     return {
       title,
-      icon: <EqChatIcon active weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
+      icon: <WorkspacePaneIcon pane="chat" size={14} active={active} className={iconCls} />
     };
   }
   switch (pane) {
     case "diff":
-      return {
-        title: t("vm.pane.diff"),
-        icon: <EqDiffIcon active weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
-      };
     case "files":
-      return {
-        title: t("vm.pane.files"),
-        icon: <EqFilesIcon active weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
-      };
     case "terminal":
-      return {
-        title: t("vm.pane.terminal"),
-        icon: <EqTerminalIcon active optical="compact" weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
-      };
     case "preview":
-      return {
-        title: t("vm.pane.preview"),
-        icon: <EqPreviewIcon active optical="compact" weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
-      };
     case "sidechat":
-      return {
-        title: t("vm.pane.sidechat"),
-        icon: <StickyNote className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
     case "inspector":
-      return {
-        title: t("vm.pane.inspector"),
-        icon: <NerdInspectorLayersIcon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-      };
     case "swarm":
       return {
-        title: t("vm.pane.swarm"),
-        icon: <PixelBeeAvatar name="coordinator" size={14} />
+        title: t(`vm.pane.${pane}`),
+        icon: <WorkspacePaneIcon pane={pane} size={14} active={active} className={iconCls} />
       };
     case "chat":
     default: {
@@ -143,7 +113,7 @@ function getPaneMeta(
         title: activeSession
           ? resolveSessionDisplayTitle(activeSession, sessionMeta[activeSession.id]?.customName)
           : t("vm.pane.chat"),
-        icon: <EqChatIcon active weight="medium" className="h-3.5 w-3.5 text-[var(--text-primary)]" />
+        icon: <WorkspacePaneIcon pane="chat" size={14} active={active} className={iconCls} />
       };
     }
   }
@@ -893,8 +863,8 @@ export const CodeWorkspace: React.FC = () => {
             className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-2 py-1"
           >
             {adaptiveView.stackedPanes.map((sp) => {
-              const spMeta = getPaneMeta(sp, locale, sessions, sessionMeta, activeSessionId);
               const isSelected = sp === paneId;
+              const spMeta = getPaneMeta(sp, locale, sessions, sessionMeta, activeSessionId, isSelected);
               return (
                 <div
                   key={sp}
@@ -944,7 +914,7 @@ export const CodeWorkspace: React.FC = () => {
               const terminalMeta =
                 paneId === "terminal"
                   ? meta
-                  : getPaneMeta("terminal", locale, sessions, sessionMeta, activeSessionId);
+                  : getPaneMeta("terminal", locale, sessions, sessionMeta, activeSessionId, false);
               const isTerminalActive = paneId === "terminal";
               return (
                 <>

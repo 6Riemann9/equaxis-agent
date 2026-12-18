@@ -49,6 +49,11 @@ test("solveExactG2Corner satisfies exact G2 curvature κ(0)=0 and κ(1)=1/r", ()
   assert.ok(open.startsWith("M 11.8 20 "), open);
   assert.ok(open.endsWith("L 22 11.2"), open);
   assert.ok(!open.endsWith("Z"));
+
+  // 右上 45° 折角文档路径必须是闭合路径且包含折角斜边
+  const doc = geometry.g2FileDocPath(4.2, 2.4, 15.6, 19.2, 2.4, 5.0, 0.6);
+  assert.ok(doc.startsWith("M 14.8 2.4 L 19.8 7.4 "), doc);
+  assert.ok(doc.endsWith(" Z"));
 });
 
 test("stroke metrics cover all 6 weights and compact clamps horizontal >= 1px when v >= 1", () => {
@@ -70,10 +75,14 @@ test("stroke metrics cover all 6 weights and compact clamps horizontal >= 1px wh
     prevC = mc.v;
   }
   assert.equal(geometry.resolveStrokeMetrics().v, 1.5);
-  assert.equal(geometry.resolveCompactStrokeMetrics().v, 1.15);
+  assert.equal(geometry.resolveCompactStrokeMetrics().v, 1.08);
+  assert.deepEqual(geometry.resolveIconPresentation(14), { optical: "compact", weight: "medium" });
+  assert.deepEqual(geometry.resolveIconPresentation(16), { optical: "compact", weight: "regular" });
+  assert.deepEqual(geometry.resolveIconPresentation(24), { optical: "standard", weight: "regular" });
+  assert.deepEqual(geometry.resolveIconPresentation(14, "bold", "standard"), { optical: "standard", weight: "bold" });
 });
 
-test("EquaxisIcons exports 28 unique icons with flat-cut butt caps, theme tokens, and 7 compact glyphs", () => {
+test("EquaxisIcons exports 28 unique icons, unified EqIcon, and 9 compact 16x16 glyphs", () => {
   const list = icons.EQUAXIS_ICON_LIST;
   assert.equal(list.length, 28);
   assert.equal(new Set(list.map((m) => m.id)).size, 28);
@@ -112,7 +121,23 @@ test("EquaxisIcons exports 28 unique icons with flat-cut butt caps, theme tokens
       assert.match(compactSvg, /viewBox="0 0 24 24"/, `${meta.name} non-compact viewBox`);
     }
   }
-  assert.deepEqual(compactIds.sort(), ["cpu", "hard-drive", "history", "keyboard", "preview", "tasks", "terminal"]);
+  assert.deepEqual(
+    compactIds.sort(),
+    ["cpu", "diff", "hard-drive", "history", "keyboard", "preview", "swarm", "tasks", "terminal"]
+  );
+
+  // 统一 <EqIcon /> 按 size=14 自动启用 compact + medium，size=16 自动启用 compact + regular
+  const term14 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: "terminal", size: 14 }));
+  assert.match(term14, /viewBox="0 0 16 16"/);
+  assert.match(term14, /stroke-width="1\.25"/);
+  const tasks16 = renderToStaticMarkup(React.createElement(icons.EqIcon, { name: "tasks", size: 16 }));
+  assert.match(tasks16, /viewBox="0 0 16 16"/);
+  assert.match(tasks16, /stroke-width="1\.08"/);
+
+  // 确认工作区与最小化面板共用 WorkspacePaneIcon，不再出现 files 映射为 code 的漂移
+  const miniSrc = fs.readFileSync(path.resolve(ICONS_DIR, "../mini-rail/MiniPaneBadge.tsx"), "utf8");
+  assert.match(miniSrc, /WorkspacePaneIcon/);
+  assert.doesNotMatch(miniSrc, /NerdCodeWorkspaceIcon/);
 
   const src = fs.readFileSync(path.join(ICONS_DIR, "EquaxisIcons.tsx"), "utf8");
   assert.doesNotMatch(src, /#10B981/i);

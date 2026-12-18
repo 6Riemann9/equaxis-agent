@@ -499,7 +499,7 @@ export const SessionSidebar: React.FC = () => {
                 onClick={() => getStore().setTopMode(id)}
                 className={`relative z-10 flex h-7 items-center justify-center gap-1.5 rounded-md text-[13px] font-medium transition-colors active:scale-[0.96] ${active ? "font-semibold text-[var(--text-primary)]" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"}`}
               >
-                <Icon active={active} className={`h-4 w-4 ${active ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}`} />
+                <Icon size={16} active={active} className={`h-4 w-4 ${active ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}`} />
                 <span>{t(labelKey)}</span>
               </button>
             );
@@ -529,7 +529,7 @@ export const SessionSidebar: React.FC = () => {
           </button>
           {!isChatMode && (
             <button type="button" data-testid="sidebar-new-project-btn" title={t("sx.sidebar.newOrOpenProject")} aria-label={t("sx.sidebar.newOrOpenProject")} onClick={() => setProjectModalOpen(true)} className={`flex h-9 w-9 shrink-0 items-center justify-center ${SURFACE_BTN_CLS} text-[var(--text-secondary)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] active:scale-[0.96]`}>
-              <EqNewProjectIcon className="h-4 w-4" />
+              <EqNewProjectIcon size={16} className="h-4 w-4" />
             </button>
           )}
         </div>
@@ -547,7 +547,7 @@ export const SessionSidebar: React.FC = () => {
             return (
               <button key={id} type="button" data-testid={`sidebar-nav-${id}`} onClick={() => getStore().setSidebarView(active ? "sessions" : id, "sessions")} className={`flex h-9 w-full items-center justify-between rounded-md px-2.5 text-[14px] transition-all active:scale-[0.985] ${active ? ACTIVE_ROW_CLS : "text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"}`}>
                 <span className="flex items-center gap-2">
-                  <Icon active={active} className={`h-4 w-4 ${active ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}`} />
+                  <Icon size={16} active={active} className={`h-4 w-4 ${active ? "text-[var(--text-primary)]" : "text-[var(--text-secondary)]"}`} />
                   <span>{t(labelKey)}</span>
                 </span>
                 {count > 0 && <span className={`tabular-nums rounded-full px-1.5 py-0.5 font-mono text-[10px] ${warn ? "bg-[var(--status-warn-soft)] font-medium text-[var(--status-warn)]" : "bg-[var(--bg-surface)] text-[var(--text-muted)]"}`}>{count}</span>}
@@ -628,7 +628,7 @@ export const SessionSidebar: React.FC = () => {
               {!isChatMode && !query && !registeredProjects.length && (
                 <button type="button" data-testid="sidebar-open-first-project" onClick={() => setProjectModalOpen(true)}
                   className={`mx-auto flex items-center gap-1.5 ${SURFACE_BTN_CLS} px-3 py-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-hover)]`}>
-                  <EqNewProjectIcon active className="h-3.5 w-3.5" />
+                  <EqNewProjectIcon size={14} active className="h-3.5 w-3.5" />
                   {t("sx.sidebar.newOrOpenProject")}
                 </button>
               )}
