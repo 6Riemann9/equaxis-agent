@@ -69,7 +69,7 @@ async function loadM14Wave1Modules() {
             namespace: "xterm-ssr-stub"
           }));
           buildApi.onLoad({ filter: /.*/, namespace: "xterm-ssr-stub" }, () => ({
-            contents: "export class Terminal {} export class FitAddon {} export class WebglAddon {}",
+            contents: "export class Terminal {} export class FitAddon {} export class WebglAddon {} export class SearchAddon {} export class WebLinksAddon {}",
             loader: "js"
           }));
         }

@@ -1,81 +1,41 @@
 import React, { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
+import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
-import {
-  Check, ChevronRight, ClipboardPaste, Copy, Eraser, MoreHorizontal, Plus, RotateCcw, Send, TextSelect, X
-} from "lucide-react";
-import type { EquaxisDesktopApi } from "@shared/protocol";
+import { Check, Eraser, MoreHorizontal, Plus, Search, Send } from "lucide-react";
 import { clampFloatingPosition } from "../lib/chat-interactions";
 import { decodeBase64ToUint8Array, encodeUtf8ToBase64, getDesktopClient } from "../lib/client";
 import { selectByLocale, useT } from "../lib/i18n";
 // 紧凑 preview 的快捷命令框通过 TerminalCompactPreview 复用 useImeSafeEnter 输入法防误发守卫
 import { useMenuNavigation } from "../lib/useMenuNavigation";
 import {
-  TERMINAL_SHELL_OPTIONS, classifyTerminalKey, clearSyncedPtySize, clearTerminalReplaySnapshot,
-  extractTerminalBufferSnapshot, formatTerminalReplayForWrite, getTerminalShortcutLabels, getXtermTheme,
-  hasTerminalReplaySnapshot, filterConptyReplayFrame, pruneTerminalReplaySnapshots, readTerminalPrefs, readTerminalReplaySnapshot,
-  recordSyncedPtySize, resolveTerminalPlatform, sanitizeTerminalReplayOutput, saveTerminalReplaySnapshot,
-  syncPtySizeIfNeeded, writeTerminalPrefs, type TerminalPrefs, type TerminalShellId
+  TERMINAL_SHELL_OPTIONS, bufferEarlyPtyEvent, classifyTerminalKey, clearSyncedPtySize,
+  clearTerminalReplaySnapshot, drainEarlyPtyEvents, extractTerminalBufferSnapshot,
+  filterConptyReplayFrame, formatTerminalReplayForWrite, getTerminalShortcutLabels,
+  getXtermSearchDecorations, getXtermTheme, hasTerminalReplaySnapshot, pruneTerminalReplaySnapshots,
+  readTerminalPrefs, readTerminalReplaySnapshot, recordSyncedPtySize, registerMountedPtyConsumer,
+  resolveTerminalPlatform, sanitizeTerminalExternalUrl, sanitizeTerminalReplayOutput,
+  saveTerminalReplaySnapshot, syncPtySizeIfNeeded, writeTerminalPrefs,
+  type TerminalPrefs, type TerminalShellId
 } from "../lib/terminal-helpers";
 import { buildCodeFontStack, useDesktopStore, type TerminalTabItem } from "../store/useDesktopStore";
 import { TerminalCompactPreview } from "./terminal/TerminalCompactPreview";
+import { readTerminalClipboardText, writeTerminalClipboardText } from "./terminal/terminal-clipboard";
+import { ensureBackgroundPtyListener } from "./terminal/terminal-bg-listener";
+import { TerminalContextMenu } from "./terminal/TerminalContextMenu";
+import { TerminalOptionsMenu } from "./terminal/TerminalOptionsMenu";
+import { TerminalSearchBar } from "./terminal/TerminalSearchBar";
+import { TerminalTabStrip } from "./terminal/TerminalTabStrip";
 import { EquaxisSelect } from "./ui/EquaxisSelect";
 
 export type { TerminalPrefs };
+export { readTerminalClipboardText, writeTerminalClipboardText };
 
-// 防止跨组件切换或 StrictMode 重复创建 PTY
+// 防止跨组件切换或 StrictMode 重复创建 PTY；WeakSet 避免多标签并发 spawn 时重复暂存同一早到事件对象
 const pendingPtySpawns = new Set<string>();
-
-/**
- * 优先通过受信任 Electron IPC / Bridge 通道读取剪贴板文本，失败或不可用时回退浏览器 Clipboard API。
- */
-export async function readTerminalClipboardText(
-  api: Pick<EquaxisDesktopApi, "clipboardReadText"> = getDesktopClient()
-): Promise<string> {
-  try {
-    if (typeof api.clipboardReadText === "function") {
-      const text = await api.clipboardReadText();
-      if (typeof text === "string") return text;
-    }
-  } catch {
-    // catch-ok: Electron 主进程或 Bridge 剪贴板读取失败时回退至浏览器 Clipboard API
-  }
-  try {
-    if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
-      return await navigator.clipboard.readText();
-    }
-  } catch {
-    // catch-ok: 浏览器环境剪贴板读取被拒或无焦点时返回空字符串，避免阻断终端交互
-  }
-  return "";
-}
-
-/** 优先通过受信任 Electron IPC / Bridge 通道写入剪贴板文本，失败或不可用时回退浏览器 Clipboard API。 */
-export async function writeTerminalClipboardText(
-  text: string,
-  api: Pick<EquaxisDesktopApi, "clipboardWriteText"> = getDesktopClient()
-): Promise<boolean> {
-  if (!text) return false;
-  if (typeof api.clipboardWriteText === "function") {
-    try {
-      await api.clipboardWriteText(text);
-      return true;
-    } catch {
-      // catch-ok: Electron 主进程或 Bridge 剪贴板写入失败时回退至浏览器 Clipboard API
-    }
-  }
-  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // catch-ok: 浏览器环境剪贴板写入被拒时静默降级，避免中断终端操作
-    }
-  }
-  return false;
-}
+const seenEarlyPtyEventObjects = new WeakSet<object>();
 
 interface TerminalSurfaceHandlers {
   clear: () => void;
@@ -83,6 +43,9 @@ interface TerminalSurfaceHandlers {
   copySelection: (overrideText?: string) => Promise<boolean>;
   paste: () => Promise<void>;
   focus: () => void;
+  findNext: (query: string, opts?: { caseSensitive?: boolean; incremental?: boolean }) => void;
+  findPrevious: (query: string, opts?: { caseSensitive?: boolean }) => void;
+  clearSearch: () => void;
 }
 
 interface TerminalContextMenuOpenPayload {
@@ -108,8 +71,11 @@ interface TerminalSurfaceProps {
   compact?: boolean;
   prefs: TerminalPrefs;
   registerSurfaceHandlers: (tabId: string, handlers: TerminalSurfaceHandlers) => void;
+  unregisterSurfaceHandlers: (tabId: string, handlers: TerminalSurfaceHandlers) => void;
   onCopied: () => void;
   onOpenContextMenu: (payload: TerminalContextMenuOpenPayload) => void;
+  onOpenSearch: () => void;
+  onSearchResultsChange: (tabId: string, result: { resultIndex: number; resultCount: number }) => void;
 }
 
 const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
@@ -119,31 +85,44 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   compact = false,
   prefs,
   registerSurfaceHandlers,
+  unregisterSurfaceHandlers,
   onCopied,
-  onOpenContextMenu
+  onOpenContextMenu,
+  onOpenSearch,
+  onSearchResultsChange
 }) => {
   const brandTheme = useDesktopStore((s) => s.brandTheme);
   const codeFont = useDesktopStore((s) => s.settings.code.codeFont);
   const codeFontSize = useDesktopStore((s) => s.settings.code.codeFontSize);
   const setTerminalTabPty = useDesktopStore((s) => s.setTerminalTabPty);
   const markTerminalTabExited = useDesktopStore((s) => s.markTerminalTabExited);
+  const markTerminalTabFailed = useDesktopStore((s) => s.markTerminalTabFailed);
   const appendTerminalOutput = useDesktopStore((s) => s.appendTerminalOutput);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const ptyIdRef = useRef<string | null>(tab.ptyId);
+  const brandThemeRef = useRef(brandTheme);
+  brandThemeRef.current = brandTheme;
   const prefsRef = useRef<TerminalPrefs>(prefs);
   prefsRef.current = prefs;
   const registerSurfaceHandlersRef = useRef(registerSurfaceHandlers);
   registerSurfaceHandlersRef.current = registerSurfaceHandlers;
+  const unregisterSurfaceHandlersRef = useRef(unregisterSurfaceHandlers);
+  unregisterSurfaceHandlersRef.current = unregisterSurfaceHandlers;
   const onCopiedRef = useRef(onCopied);
   onCopiedRef.current = onCopied;
   const onOpenContextMenuRef = useRef(onOpenContextMenu);
   onOpenContextMenuRef.current = onOpenContextMenu;
+  const onOpenSearchRef = useRef(onOpenSearch);
+  onOpenSearchRef.current = onOpenSearch;
+  const onSearchResultsChangeRef = useRef(onSearchResultsChange);
+  onSearchResultsChangeRef.current = onSearchResultsChange;
 
   useEffect(() => {
     ptyIdRef.current = tab.ptyId;
+    return registerMountedPtyConsumer(tab.ptyId);
   }, [tab.ptyId]);
 
   const effectiveFontSize = compact
@@ -170,8 +149,23 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       ...(isWindows ? { windowsPty: { backend: "conpty" } } : {})
     });
     const fitAddon = new FitAddon();
+    const searchAddon = new SearchAddon({ highlightLimit: 1000 });
+    const webLinksAddon = new WebLinksAddon((event, uri) => {
+      if (event.button !== 0 || term.hasSelection()) return;
+      const safeUrl = sanitizeTerminalExternalUrl(uri);
+      if (safeUrl && typeof api.openExternal === "function") {
+        void api.openExternal(safeUrl).catch(() => {
+          // catch-ok: 外部浏览器打开终端链接失败时不中断终端交互
+        });
+      }
+    });
     term.loadAddon(fitAddon);
+    term.loadAddon(searchAddon);
+    term.loadAddon(webLinksAddon);
     term.open(el);
+    const searchResultsDisposable = searchAddon.onDidChangeResults?.((res) => {
+      onSearchResultsChangeRef.current(tab.id, res);
+    });
 
     let disposed = false;
     let pasteInFlight = false;
@@ -181,11 +175,9 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       const selected = overrideText !== undefined ? overrideText : term.getSelection();
       if (!selected) return false;
       const ok = await writeTerminalClipboardText(selected, api);
-      if (!disposed) {
+      if (!disposed && ok) {
         term.clearSelection();
-        if (ok) {
-          onCopiedRef.current();
-        }
+        onCopiedRef.current();
       }
       return ok;
     };
@@ -310,15 +302,37 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       }, 280);
     };
 
-    termRef.current = term;
-    fitRef.current = fitAddon;
-    registerSurfaceHandlersRef.current(tab.id, {
+    const buildSearchOpts = (caseSensitive?: boolean, incremental?: boolean) => ({
+      caseSensitive: Boolean(caseSensitive),
+      ...(incremental ? { incremental: true } : {}),
+      decorations: getXtermSearchDecorations(brandThemeRef.current)
+    });
+    const surfaceHandlers: TerminalSurfaceHandlers = {
       clear: clearTerminalAndCache,
       selectAll: () => term.selectAll(),
       copySelection: copySelectionToClipboard,
       paste: pasteFromClipboard,
-      focus: () => term.focus()
-    });
+      focus: () => term.focus(),
+      findNext: (query, opts) => {
+        if (!query) {
+          searchAddon.clearDecorations?.();
+          onSearchResultsChangeRef.current(tab.id, { resultIndex: -1, resultCount: 0 });
+          return;
+        }
+        searchAddon.findNext(query, buildSearchOpts(opts?.caseSensitive, opts?.incremental));
+      },
+      findPrevious: (query, opts) => {
+        if (!query) return;
+        searchAddon.findPrevious(query, buildSearchOpts(opts?.caseSensitive));
+      },
+      clearSearch: () => {
+        searchAddon.clearDecorations?.();
+        onSearchResultsChangeRef.current(tab.id, { resultIndex: -1, resultCount: 0 });
+      }
+    };
+    termRef.current = term;
+    fitRef.current = fitAddon;
+    registerSurfaceHandlersRef.current(tab.id, surfaceHandlers);
 
     term.attachCustomKeyEventHandler((ev) => {
       const action = classifyTerminalKey(
@@ -352,45 +366,72 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
         }
         return false;
       }
+      if (action === "search") {
+        ev.preventDefault();
+        if (!ev.repeat) {
+          onOpenSearchRef.current();
+        }
+        return false;
+      }
       return true;
     });
 
-    const unsubData = api.onPtyData((ev) => {
-      if (disposed || ev.id !== ptyIdRef.current) return;
+    const handlePtyData = (ev: { id: string; dataBase64: string }) => {
       try {
         const bytes = decodeBase64ToUint8Array(ev.dataBase64);
         const rawText = textDecoder.decode(bytes, { stream: true });
-        let writePayload: string | Uint8Array = bytes;
-        let effectiveText = rawText;
-        if (Date.now() < suppressReplayClearUntil) {
-          effectiveText = filterConptyReplayFrame(rawText);
-          if (!effectiveText) return;
-          if (effectiveText !== rawText) writePayload = effectiveText;
-        }
-        term.write(writePayload);
-        if (effectiveText) {
-          pendingPtyId = ev.id;
-          pendingOutput += effectiveText;
-          if (outputFlushTimer === null) {
-            outputFlushTimer = window.setTimeout(flushPendingOutput, 48);
-          }
+        const effectiveText =
+          Date.now() < suppressReplayClearUntil ? filterConptyReplayFrame(rawText) : rawText;
+        if (!effectiveText) return;
+        // 始终写入增量解码后的字符串，避免在过滤保护窗口内外混用 Uint8Array 与 string 导致多字节 UTF-8 错位
+        term.write(effectiveText);
+        pendingPtyId = ev.id;
+        pendingOutput += effectiveText;
+        if (outputFlushTimer === null) {
+          outputFlushTimer = window.setTimeout(flushPendingOutput, 48);
         }
       } catch {
         // catch-ok: 安全跳过实时终端输出流中受损的 base64 帧
       }
-    });
+    };
 
-    const unsubExit = api.onPtyExit((ev) => {
-      if (disposed || ev.id !== ptyIdRef.current) return;
+    const handlePtyExit = (ev: { id: string; code: number | null }) => {
       clearSyncedPtySize(ev.id);
       const tail = textDecoder.decode();
       if (tail) {
+        term.write(tail);
         pendingPtyId = ev.id;
         pendingOutput += tail;
       }
       flushPendingOutput();
       markTerminalTabExited(ev.id, ev.code);
       term.writeln(`\r\n[process exited with code ${ev.code ?? "null"}]`);
+    };
+
+    const shouldBufferEarly = (ev: { id: string }) =>
+      !ptyIdRef.current &&
+      pendingPtySpawns.has(tab.id) &&
+      !seenEarlyPtyEventObjects.has(ev) &&
+      !useDesktopStore.getState().terminalTabs.some((item) => item.ptyId === ev.id);
+
+    const unsubData = api.onPtyData((ev) => {
+      if (disposed) return;
+      if (ev.id === ptyIdRef.current) {
+        handlePtyData(ev);
+      } else if (shouldBufferEarly(ev)) {
+        seenEarlyPtyEventObjects.add(ev);
+        bufferEarlyPtyEvent(ev.id, { kind: "data", dataBase64: ev.dataBase64 });
+      }
+    });
+
+    const unsubExit = api.onPtyExit((ev) => {
+      if (disposed) return;
+      if (ev.id === ptyIdRef.current) {
+        handlePtyExit(ev);
+      } else if (shouldBufferEarly(ev)) {
+        seenEarlyPtyEventObjects.add(ev);
+        bufferEarlyPtyEvent(ev.id, { kind: "exit", code: ev.code });
+      }
     });
 
     const inputDisposable = term.onData((data) => {
@@ -425,7 +466,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     });
 
     const safeFit = () => {
-      if (disposed) return;
+      if (disposed || el.clientWidth < 16 || el.clientHeight < 16) return;
       try {
         fitAddon.fit();
       } catch {
@@ -460,7 +501,10 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       });
     }
 
-    window.requestAnimationFrame(() => {
+    let releaseSpawnConsumer = () => {};
+    let spawnRafId: number | null = window.requestAnimationFrame(() => {
+      spawnRafId = null;
+      if (disposed) return;
       safeFit();
       term.scrollToBottom();
       const liveTab =
@@ -478,6 +522,7 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       }
 
       pendingPtySpawns.add(tab.id);
+      const spawnEpoch = liveTab.restartEpoch ?? 0;
       const cols = Math.max(40, term.cols || 80);
       const rows = Math.max(12, term.rows || 24);
       const preferredShell = prefsRef.current.defaultShell.trim();
@@ -485,16 +530,52 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
         .ptySpawn({ cwd: liveTab.cwd, cols, rows, ...(preferredShell ? { shell: preferredShell } : {}) })
         .then((res) => {
           pendingPtySpawns.delete(tab.id);
+          const earlyEvents = drainEarlyPtyEvents(res.id);
           const shellBase = res.shell.split(/[/\\]/).pop() || "shell";
-          setTerminalTabPty(tab.id, res.id, shellBase);
-          if (disposed) return;
+          const bound = setTerminalTabPty(tab.id, res.id, shellBase, spawnEpoch);
+          if (!bound) return;
+          if (disposed) {
+            const earlyDecoder = new TextDecoder("utf-8", { fatal: false });
+            for (const item of earlyEvents) {
+              if (item.kind === "data") {
+                const chunk = sanitizeTerminalReplayOutput(
+                  earlyDecoder.decode(decodeBase64ToUint8Array(item.dataBase64), { stream: true })
+                );
+                if (chunk) appendTerminalOutput(res.id, chunk);
+              } else {
+                const tail = sanitizeTerminalReplayOutput(earlyDecoder.decode());
+                if (tail) appendTerminalOutput(res.id, tail);
+                clearSyncedPtySize(res.id);
+                markTerminalTabExited(res.id, item.code);
+              }
+            }
+            return;
+          }
           ptyIdRef.current = res.id;
+          releaseSpawnConsumer();
+          releaseSpawnConsumer = registerMountedPtyConsumer(res.id);
+          recordSyncedPtySize(res.id, cols, rows);
+          for (const item of earlyEvents) {
+            if (item.kind === "data") {
+              handlePtyData({ id: res.id, dataBase64: item.dataBase64 });
+            } else {
+              handlePtyExit({ id: res.id, code: item.code });
+            }
+          }
           safeFit();
-          recordSyncedPtySize(res.id, term.cols, term.rows);
-          void api.ptyResize({ id: res.id, cols: term.cols, rows: term.rows }).catch(() => undefined);
+          syncPtySizeIfNeeded(
+            res.id,
+            Math.max(40, term.cols || cols),
+            Math.max(10, term.rows || rows),
+            (payload) => api.ptyResize(payload)
+          );
         })
         .catch((err) => {
           pendingPtySpawns.delete(tab.id);
+          const currentTab = useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id);
+          if (currentTab && (currentTab.restartEpoch ?? 0) === spawnEpoch) {
+            markTerminalTabFailed(tab.id);
+          }
           if (!disposed) {
             term.writeln(
               `\r\n[PTY spawn failed: ${err instanceof Error ? err.message : String(err)}]`
@@ -510,17 +591,24 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
 
     return () => {
       disposed = true;
+      if (spawnRafId !== null) {
+        window.cancelAnimationFrame(spawnRafId);
+        spawnRafId = null;
+      }
+      releaseSpawnConsumer();
       if (ptyResizeTimer !== null) {
         window.clearTimeout(ptyResizeTimer);
         ptyResizeTimer = null;
       }
       flushPendingOutput();
       ro.disconnect();
+      searchResultsDisposable?.dispose();
       inputDisposable.dispose();
       selectionDisposable.dispose();
       resizeDisposable.dispose();
       unsubData();
       unsubExit();
+      unregisterSurfaceHandlersRef.current(tab.id, surfaceHandlers);
       // 不在这里 kill PTY，保证缩小化悬浮与分屏布局调整时保留终端会话；仅关闭标签/窗口时由 store 销毁
       if (!compact) {
         const liveSnapTab = useDesktopStore.getState().terminalTabs.find((item) => item.id === tab.id);
@@ -557,7 +645,8 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
     if (!term) return;
     term.options.fontSize = effectiveFontSize;
     term.options.fontFamily = buildCodeFontStack(codeFont);
-    if (active && paneVisible) {
+    const el = containerRef.current;
+    if (active && paneVisible && el && el.clientWidth >= 16 && el.clientHeight >= 16) {
       try {
         fitRef.current?.fit();
       } catch {
@@ -568,22 +657,25 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
 
   // Refit & focus when tab becomes visible
   useEffect(() => {
-    if (active && paneVisible) {
-      window.requestAnimationFrame(() => {
-        try {
+    if (!active || !paneVisible) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const el = containerRef.current;
+      try {
+        if (el && el.clientWidth >= 16 && el.clientHeight >= 16) {
           fitRef.current?.fit();
-          termRef.current?.scrollToBottom();
-          if (!compact) {
-            termRef.current?.focus();
-          }
-        } catch {
-          // catch-ok: 切回显示焦点或滚动到底部时元素可能正处于卸载过渡态
         }
-      });
-    }
+        termRef.current?.scrollToBottom();
+        if (!compact) {
+          termRef.current?.focus();
+        }
+      } catch {
+        // catch-ok: 切回显示焦点或滚动到底部时元素可能正处于卸载过渡态
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
   }, [active, paneVisible, compact]);
 
-  // 发送从对话代码块「运行」触发的待执行终端命令
+  // 发送从对话代码块「运行」触发的待执行终端命令（在定时器回调内再消费，避免等待期间卸载丢失命令）
   const pendingTerminalCommand = useDesktopStore((s) => s.pendingTerminalCommand);
   const consumePendingTerminalCommand = useDesktopStore((s) => s.consumePendingTerminalCommand);
   useEffect(() => {
@@ -591,9 +683,9 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       return;
     }
     const ptyId = tab.ptyId;
-    const cmd = consumePendingTerminalCommand();
-    if (!cmd) return;
     const timer = window.setTimeout(() => {
+      const cmd = consumePendingTerminalCommand();
+      if (!cmd) return;
       void getDesktopClient()
         .ptyWrite({
           id: ptyId,
@@ -640,22 +732,72 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
   const [subMenu, setSubMenu] = useState<"cursor" | "scrollback" | null>(null);
   const [contextMenu, setContextMenu] = useState<TerminalContextMenuState | null>(null);
   const [copiedFeedback, setCopiedFeedback] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchResults, setSearchResults] = useState<{ resultIndex: number; resultCount: number }>({
+    resultIndex: -1,
+    resultCount: 0
+  });
   const menuRef = useRef<HTMLDivElement>(null);
   const menuPopoverRef = useRef<HTMLDivElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   const copiedTimerRef = useRef<number | null>(null);
   const surfaceHandlersRef = useRef<Record<string, TerminalSurfaceHandlers>>({});
 
   const t = useT(locale);
   const activeTab = terminalTabs.find((t) => t.id === activeTerminalTabId) ?? terminalTabs[0] ?? null;
+  const activeTabId = activeTab?.id ?? null;
   const paneVisible = compact
     ? minimizedPanes.includes("terminal")
     : openPanes.includes("terminal") && (!maximizedPane || maximizedPane === "terminal");
 
   const closeContextMenu = React.useCallback(() => {
     setContextMenu(null);
+  }, []);
+
+  const openSearchBar = React.useCallback(() => {
+    setContextMenu(null);
+    setMenuOpen(false);
+    setSearchOpen(true);
+    if (typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      });
+    }
+  }, []);
+
+  const closeSearchBar = React.useCallback(() => {
+    setSearchOpen(false);
+    setSearchQuery("");
+    setSearchResults({ resultIndex: -1, resultCount: 0 });
+    for (const handlers of Object.values(surfaceHandlersRef.current)) {
+      handlers.clearSearch();
+    }
+    if (activeTabId) {
+      surfaceHandlersRef.current[activeTabId]?.focus();
+    }
+  }, [activeTabId]);
+
+  const handleSearchResultsChange = React.useCallback(
+    (tabId: string, result: { resultIndex: number; resultCount: number }) => {
+      if (tabId === activeTabId) setSearchResults(result);
+    },
+    [activeTabId]
+  );
+
+  const registerSurface = React.useCallback((id: string, handlers: TerminalSurfaceHandlers) => {
+    surfaceHandlersRef.current[id] = handlers;
+  }, []);
+
+  const unregisterSurface = React.useCallback((id: string, handlers: TerminalSurfaceHandlers) => {
+    if (surfaceHandlersRef.current[id] === handlers) {
+      delete surfaceHandlersRef.current[id];
+    }
   }, []);
 
   const triggerCopiedFeedback = React.useCallback(() => {
@@ -687,6 +829,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
       hasSelection: payload.hasSelection,
       selectedText: payload.selectedText
     });
+  }, []);
+
+  useEffect(() => {
+    ensureBackgroundPtyListener(getDesktopClient());
   }, []);
 
   useEffect(() => {
@@ -745,16 +891,29 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
     const viewport = viewportRef.current;
     if (!viewport) return;
     const onMouseDown = (e: MouseEvent) => {
-      if (e.button !== 0 || !activeTerminalTabId) return;
+      if (e.button !== 0 || !activeTabId) return;
       const target = e.target as HTMLElement | null;
-      if (target?.closest("button")) return;
-      surfaceHandlersRef.current[activeTerminalTabId]?.focus();
+      if (target?.closest("button, input, textarea, [role='search']")) return;
+      surfaceHandlersRef.current[activeTabId]?.focus();
     };
     viewport.addEventListener("mousedown", onMouseDown);
     return () => {
       viewport.removeEventListener("mousedown", onMouseDown);
     };
-  }, [activeTerminalTabId]);
+  }, [activeTabId]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    if (!activeTabId || !searchQuery) {
+      setSearchResults({ resultIndex: -1, resultCount: 0 });
+      if (activeTabId) surfaceHandlersRef.current[activeTabId]?.clearSearch();
+      return;
+    }
+    surfaceHandlersRef.current[activeTabId]?.findNext(searchQuery, {
+      caseSensitive: searchCaseSensitive,
+      incremental: true
+    });
+  }, [searchOpen, searchQuery, searchCaseSensitive, activeTabId]);
 
   useEffect(() => {
     if (!menuOpen) {
@@ -838,72 +997,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
     <div className="@container flex h-full min-w-0 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Sub-toolbar: Tabs, Actions & Terminal More Menu */}
       <div className="flex h-9 min-w-0 shrink-0 items-center justify-between gap-1 overflow-hidden border-b border-[var(--border-subtle)] bg-[var(--bg-chrome)]/60 px-1.5 @[460px]:gap-2 @[460px]:px-2.5">
-        <div className="flex min-w-[116px] flex-1 items-center gap-1 overflow-hidden">
-          <div
-            data-testid="terminal-tab-list"
-            className={`flex flex-initial items-center gap-1 overflow-x-auto ${
-              terminalTabs.length > 0 ? "min-w-[88px]" : "min-w-0"
-            }`}
-          >
-            {terminalTabs.map((tab) => {
-              const active = tab.id === activeTerminalTabId;
-              return (
-                <div
-                  key={tab.id}
-                  className={`group flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2 text-[11px] transition-colors ${
-                    active
-                      ? "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                      : "border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setActiveTerminalTab(tab.id)}
-                    className="flex items-center gap-1.5"
-                  >
-                    <span
-                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                        tab.status === "ready"
-                          ? "bg-[var(--status-ok)]"
-                          : tab.status === "exited"
-                            ? "bg-[var(--status-danger)]"
-                            : "animate-pulse bg-[var(--status-warn)]"
-                      }`}
-                    />
-                    <span className="font-mono">{tab.title}</span>
-                  </button>
-                  {tab.status === "exited" && restartTerminalTab && (
-                    <button
-                      type="button"
-                      onClick={() => void restartTerminalTab(tab.id)}
-                      aria-label={t("a11y.restartTerminal")}
-                      title={t("a11y.restartTerminal")}
-                      className="rounded p-0.5 text-[var(--status-warn)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
-                    ><RotateCcw className="h-2.5 w-2.5" /></button>
-                  )}
-                  <button
-                    type="button"
-                    aria-label={t("a11y.closeTerminalTab")}
-                    onClick={() => void closeTerminalTab(tab.id)}
-                    className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--status-danger)]"
-                  >
-                    <X className="h-2.5 w-2.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => addTerminalTab(cwd)}
-            aria-label={t("terminalNewTab")}
-            title={t("terminalNewTab")}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-          >
-            <Plus className="h-3 w-3" />
-          </button>
-        </div>
+        <TerminalTabStrip
+          tabs={terminalTabs}
+          activeTabId={activeTabId}
+          locale={locale}
+          canRestart={Boolean(restartTerminalTab)}
+          onSelect={setActiveTerminalTab}
+          onRestart={(id) => void restartTerminalTab?.(id)}
+          onClose={(id) => void closeTerminalTab(id)}
+          onAdd={() => addTerminalTab(cwd)}
+        />
 
         <div ref={menuRef} className="relative flex shrink-0 items-center gap-1">
           {copiedFeedback && (
@@ -940,6 +1043,23 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
             onChange={(nextShell) => updatePrefs({ defaultShell: nextShell })}
             className="h-6! max-w-[84px]! px-1.5 text-[10.5px] @[480px]:max-w-[116px]! @[480px]:px-2 @[640px]:max-w-[144px]!"
           />
+
+          <button
+            type="button"
+            data-testid="terminal-search-toggle-btn"
+            onClick={() => (searchOpen ? closeSearchBar() : openSearchBar())}
+            disabled={!activeTab}
+            aria-label={t("a11y.terminalSearch")}
+            aria-pressed={searchOpen}
+            title={t("a11y.terminalSearch")}
+            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] transition-colors disabled:opacity-40 ${
+              searchOpen
+                ? "bg-[var(--bg-active)] text-[var(--accent-primary)]"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            }`}
+          >
+            <Search className="h-3 w-3 shrink-0" />
+          </button>
 
           <button
             type="button"
@@ -998,131 +1118,48 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
             <MoreHorizontal className="h-3.5 w-3.5" />
           </button>
 
-          {menuOpen && (() => {
-            const menuNode = (
-            <div
-              ref={menuPopoverRef}
-              role="menu"
-              aria-label={t("vm.terminal.optionsAria")}
-              className={
-                menuPos && typeof document !== "undefined"
-                  ? "fixed z-[60] max-h-[calc(100vh-24px)] w-56 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
-                  : "absolute right-0 top-full z-[60] mt-1.5 max-h-[calc(100vh-80px)] w-56 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5"
-              }
-              style={
-                menuPos && typeof document !== "undefined"
-                  ? { top: menuPos.top, left: menuPos.left, boxShadow: "var(--shadow-popover)" }
-                  : { boxShadow: "var(--shadow-popover)" }
-              }
-            >
-              {/* Cursor style */}
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => setSubMenu(subMenu === "cursor" ? null : "cursor")}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("vm.terminal.cursorStyle")}</span>
-                <span className="flex items-center gap-1 font-mono text-[11px] capitalize text-[var(--text-muted)]">
-                  {prefs.cursorStyle}
-                  <ChevronRight
-                    className={`h-3 w-3 transition-transform ${subMenu === "cursor" ? "rotate-90" : ""}`}
-                  />
-                </span>
-              </button>
-
-              {subMenu === "cursor" && (
-                <div className="mx-1 mb-1 grid grid-cols-3 gap-1 rounded-lg bg-[var(--bg-canvas)] p-1">
-                  {(["block", "bar", "underline"] as const).map((styleOpt) => (
-                    <button
-                      key={styleOpt}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={prefs.cursorStyle === styleOpt}
-                      onClick={() => updatePrefs({ cursorStyle: styleOpt })}
-                      className={`rounded-md py-1 text-center font-mono text-[11px] capitalize transition-colors ${
-                        prefs.cursorStyle === styleOpt
-                          ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-primary)]"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                      }`}
-                    >
-                      {styleOpt}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {/* Blink cursor */}
-              <button
-                type="button"
-                role="menuitemcheckbox"
-                aria-checked={prefs.cursorBlink}
-                onClick={() => updatePrefs({ cursorBlink: !prefs.cursorBlink })}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("vm.terminal.blinkCursor")}</span>
-                {prefs.cursorBlink && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
-              </button>
-
-              {/* Copy on select */}
-              <button
-                type="button"
-                role="menuitemcheckbox"
-                aria-checked={prefs.copyOnSelect}
-                onClick={() => updatePrefs({ copyOnSelect: !prefs.copyOnSelect })}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("vm.terminal.copyOnSelect")}</span>
-                {prefs.copyOnSelect && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
-              </button>
-
-              {/* Scrollback */}
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => setSubMenu(subMenu === "scrollback" ? null : "scrollback")}
-                className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <span>{t("vm.terminal.scrollback")}</span>
-                <span className="flex items-center gap-1 font-mono text-[11px] text-[var(--text-muted)]">
-                  {prefs.scrollback.toLocaleString()} {t("vm.terminal.linesUnit")}
-                  <ChevronRight
-                    className={`h-3 w-3 transition-transform ${
-                      subMenu === "scrollback" ? "rotate-90" : ""
-                    }`}
-                  />
-                </span>
-              </button>
-
-              {subMenu === "scrollback" && (
-                <div className="mx-1 mt-0.5 grid grid-cols-2 gap-1 rounded-lg bg-[var(--bg-canvas)] p-1">
-                  {([1000, 4000, 10000, 25000] as const).map((lines) => (
-                    <button
-                      key={lines}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={prefs.scrollback === lines}
-                      onClick={() => updatePrefs({ scrollback: lines })}
-                      className={`rounded-md py-1 text-center font-mono text-[11px] transition-colors ${
-                        prefs.scrollback === lines
-                          ? "bg-[var(--accent-soft)] font-medium text-[var(--accent-primary)]"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
-                      }`}
-                    >
-                      {lines.toLocaleString()}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-            );
-            return typeof document !== "undefined" ? createPortal(menuNode, document.body) : menuNode;
-          })()}
+          {menuOpen && (
+            <TerminalOptionsMenu
+              menuPopoverRef={menuPopoverRef}
+              menuPos={menuPos}
+              prefs={prefs}
+              subMenu={subMenu}
+              locale={locale}
+              onToggleSubMenu={setSubMenu}
+              onUpdatePrefs={updatePrefs}
+            />
+          )}
         </div>
       </div>
 
       {/* Terminal Viewport */}
-      <div ref={viewportRef} className="min-h-0 flex-1 bg-[var(--bg-canvas)] p-1.5">
+      <div ref={viewportRef} className="relative min-h-0 flex-1 bg-[var(--bg-canvas)] p-1.5">
+        <TerminalSearchBar
+          open={searchOpen && Boolean(activeTab)}
+          query={searchQuery}
+          caseSensitive={searchCaseSensitive}
+          resultIndex={searchResults.resultIndex}
+          resultCount={searchResults.resultCount}
+          inputRef={searchInputRef}
+          locale={locale}
+          onQueryChange={setSearchQuery}
+          onToggleCaseSensitive={() => setSearchCaseSensitive((v) => !v)}
+          onPrev={() => {
+            if (activeTabId && searchQuery) {
+              surfaceHandlersRef.current[activeTabId]?.findPrevious(searchQuery, {
+                caseSensitive: searchCaseSensitive
+              });
+            }
+          }}
+          onNext={() => {
+            if (activeTabId && searchQuery) {
+              surfaceHandlersRef.current[activeTabId]?.findNext(searchQuery, {
+                caseSensitive: searchCaseSensitive
+              });
+            }
+          }}
+          onClose={closeSearchBar}
+        />
         {terminalTabs.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-[12px] text-[var(--text-muted)]">
             <p>{t("terminalNoTabs")}</p>
@@ -1140,14 +1177,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
             <TerminalSurface
               key={tab.id}
               tab={tab}
-              active={tab.id === activeTerminalTabId}
+              active={tab.id === activeTabId}
               paneVisible={paneVisible}
               prefs={prefs}
-              registerSurfaceHandlers={(id, handlers) => {
-                surfaceHandlersRef.current[id] = handlers;
-              }}
+              registerSurfaceHandlers={registerSurface}
+              unregisterSurfaceHandlers={unregisterSurface}
               onCopied={triggerCopiedFeedback}
               onOpenContextMenu={openSurfaceContextMenu}
+              onOpenSearch={openSearchBar}
+              onSearchResultsChange={handleSearchResultsChange}
             />
           ))
         )}
@@ -1155,35 +1193,22 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
 
       {contextMenu && (() => {
         const targetTab = terminalTabs.find((item) => item.id === contextMenu.tabId) ?? activeTab;
-        const canSendOutput = Boolean(targetTab && targetTab.recentOutput.trim());
-        const menuItemCls =
-          "flex w-full items-center justify-between gap-4 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] disabled:pointer-events-none disabled:opacity-40";
-        const kbdCls =
-          "rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]";
         const focusTargetTerminal = () => {
           surfaceHandlersRef.current[contextMenu.tabId]?.focus();
           if (typeof window !== "undefined") {
             window.requestAnimationFrame(() => surfaceHandlersRef.current[contextMenu.tabId]?.focus());
           }
         };
-        const entries: Array<{
-          id: string;
-          testId: string;
-          label: string;
-          icon: React.ReactNode;
-          shortcut?: string;
-          disabled?: boolean;
-          dividerBefore?: boolean;
-          onSelect: () => void;
-        }> = [
-          {
-            id: "copy",
-            testId: "terminal-ctx-copy",
-            label: t("vm.terminal.copy"),
-            icon: <Copy className="h-3.5 w-3.5 text-[var(--accent-primary)]" />,
-            shortcut: shortcutLabels.copy,
-            disabled: !contextMenu.hasSelection,
-            onSelect: () => {
+        return (
+          <TerminalContextMenu
+            menuRef={contextMenuRef}
+            left={contextMenu.left}
+            top={contextMenu.top}
+            hasSelection={contextMenu.hasSelection}
+            canSendOutput={Boolean(targetTab && targetTab.recentOutput.trim())}
+            shortcutLabels={shortcutLabels}
+            locale={locale}
+            onCopy={() => {
               const handlers = surfaceHandlersRef.current[contextMenu.tabId];
               const selectedText = contextMenu.selectedText;
               setContextMenu(null);
@@ -1192,98 +1217,31 @@ export const TerminalPane: React.FC<TerminalPaneProps> = ({ compact = false, onR
                 else if (await writeTerminalClipboardText(selectedText, getDesktopClient())) triggerCopiedFeedback();
                 focusTargetTerminal();
               })();
-            }
-          },
-          {
-            id: "paste",
-            testId: "terminal-ctx-paste",
-            label: t("vm.terminal.paste"),
-            icon: <ClipboardPaste className="h-3.5 w-3.5 text-[var(--accent-primary)]" />,
-            shortcut: shortcutLabels.paste,
-            onSelect: () => {
+            }}
+            onPaste={() => {
               const handlers = surfaceHandlersRef.current[contextMenu.tabId];
               setContextMenu(null);
               focusTargetTerminal();
               if (handlers) void handlers.paste().finally(focusTargetTerminal);
-            }
-          },
-          {
-            id: "select-all",
-            testId: "terminal-ctx-select-all",
-            label: t("vm.terminal.selectAll"),
-            icon: <TextSelect className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
-            dividerBefore: true,
-            onSelect: () => {
+            }}
+            onSelectAll={() => {
               const handlers = surfaceHandlersRef.current[contextMenu.tabId];
               setContextMenu(null);
               handlers?.selectAll();
               focusTargetTerminal();
-            }
-          },
-          {
-            id: "clear",
-            testId: "terminal-ctx-clear",
-            label: t("vm.terminal.clear"),
-            icon: <Eraser className="h-3.5 w-3.5 text-[var(--text-secondary)]" />,
-            onSelect: () => {
+            }}
+            onClear={() => {
               const handlers = surfaceHandlersRef.current[contextMenu.tabId];
               setContextMenu(null);
               handlers?.clear();
               focusTargetTerminal();
-            }
-          },
-          {
-            id: "send-to-chat",
-            testId: "terminal-ctx-send-to-chat",
-            label: t("vm.terminal.sendToChat"),
-            icon: <Send className="h-3.5 w-3.5 text-[var(--accent-primary)]" />,
-            disabled: !canSendOutput,
-            dividerBefore: true,
-            onSelect: () => {
+            }}
+            onSendToChat={() => {
               setContextMenu(null);
               handleSendOutputToAgent(targetTab);
-            }
-          }
-        ];
-        const ctxMenuNode = (
-          <div
-            ref={contextMenuRef}
-            role="menu"
-            aria-label={t("vm.terminal.contextMenuAria")}
-            data-testid="terminal-context-menu"
-            style={{
-              position: "fixed",
-              left: `${contextMenu.left}px`,
-              top: `${contextMenu.top}px`,
-              zIndex: 1200,
-              boxShadow: "var(--shadow-popover)"
             }}
-            className="w-56 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-elevated)] p-1.5 text-[var(--text-primary)]"
-          >
-            {entries.map((entry) => (
-              <React.Fragment key={entry.id}>
-                {entry.dividerBefore && <div className="my-1 border-t border-[var(--border-subtle)]" />}
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-testid={entry.testId}
-                  disabled={entry.disabled}
-                  onClick={entry.onSelect}
-                  className={menuItemCls}
-                >
-                  <span className="flex items-center gap-2">
-                    {entry.icon}
-                    <span>{entry.label}</span>
-                  </span>
-                  {entry.shortcut && <span className={kbdCls}>{entry.shortcut}</span>}
-                </button>
-              </React.Fragment>
-            ))}
-          </div>
+          />
         );
-        return typeof document !== "undefined" && document.body
-          ? createPortal(ctxMenuNode, document.body)
-          : ctxMenuNode;
       })()}
     </div>
   );

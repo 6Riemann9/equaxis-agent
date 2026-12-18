@@ -79,6 +79,7 @@ export const enA11y = {
   "a11y.restartTerminal": "Restart terminal",
   "a11y.closeTerminalTab": "Close terminal tab",
   "a11y.terminalOptions": "Terminal options",
+  "a11y.terminalSearch": "Find in terminal",
   "a11y.workspacePanesPresets": "Workspace panes & layout presets",
   "a11y.unbindPreset": "Unbind",
   "a11y.bindPreset": "Bind project",

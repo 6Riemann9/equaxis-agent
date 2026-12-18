@@ -767,12 +767,20 @@ impl PtyManager {
                 }
 
                 drop(session_waiter);
-                if let Ok(mut guard) = sessions_waiter.lock() {
-                    guard.remove(&id_waiter);
-                }
+                // 在释放 sessions 互斥锁后再 drop Arc<PtySession>，避免 Windows ClosePseudoConsole 阻塞其它 PTY 的快路径读写
+                let removed = sessions_waiter
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.remove(&id_waiter));
+                drop(removed);
                 let _ = exit_tx.send(code);
             })
-            .map_err(|e| format!("Failed to spawn PTY waiter thread: {}", e))?;
+            .map_err(|e| {
+                let removed = self.sessions.lock().ok().and_then(|mut g| g.remove(&id));
+                drop(removed);
+                session.terminate_processes();
+                format!("Failed to spawn PTY waiter thread: {}", e)
+            })?;
 
         // 读线程：将 PTY 输出分片编码为 base64 `pty.data` 事件，EOF 后发送 `pty.exit`
         let sink_reader = Arc::clone(&self.sink);
@@ -806,7 +814,12 @@ impl PtyManager {
                     code,
                 }));
             })
-            .map_err(|e| format!("Failed to spawn PTY reader thread: {}", e))?;
+            .map_err(|e| {
+                let removed = self.sessions.lock().ok().and_then(|mut g| g.remove(&id));
+                drop(removed);
+                session.terminate_processes();
+                format!("Failed to spawn PTY reader thread: {}", e)
+            })?;
 
         Ok(PtySpawnResult {
             id,

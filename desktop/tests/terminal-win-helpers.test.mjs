@@ -12,21 +12,29 @@ const {
   DEFAULT_TERMINAL_PREFS,
   TERMINAL_PREFS_KEY,
   TERMINAL_SHELL_OPTIONS,
+  bufferEarlyPtyEvent,
   classifyTerminalKey,
   classifyWindowsTerminalKey,
   clearSyncedPtySize,
   clearTerminalReplaySnapshot,
+  discardEarlyPtyEvents,
+  drainEarlyPtyEvents,
   extractTerminalBufferSnapshot,
   filterConptyReplayFrame,
   formatTerminalReplayForWrite,
   getTerminalShortcutLabels,
+  getXtermSearchDecorations,
+  hasMountedPtyConsumer,
   hasTerminalReplaySnapshot,
   isConptyReplayRedrawFrame,
   normalizeTerminalShell,
+  pruneEarlyPtyEvents,
   pruneTerminalReplaySnapshots,
   readTerminalPrefs,
   readTerminalReplaySnapshot,
+  registerMountedPtyConsumer,
   resolveTerminalPlatform,
+  sanitizeTerminalExternalUrl,
   sanitizeTerminalReplayOutput,
   saveTerminalReplaySnapshot,
   stripConptyReplayClear,
@@ -422,6 +430,8 @@ test("TerminalPane dual-path clipboard helpers prioritize Electron IPC and fall 
           export class Terminal {}
           export class FitAddon {}
           export class WebglAddon {}
+          export class SearchAddon {}
+          export class WebLinksAddon {}
         `,
         loader: "js"
       }));
@@ -690,4 +700,78 @@ test("Step6 F09: ConPTY \\r 后紧跟纯 SGR 控制码与前导 \\n 后绝对定
   assert.equal(sanitizeTerminalReplayOutput("Error\r\x1b[0m\r\nNext"), "Error\x1b[0m\r\nNext");
   assert.equal(sanitizeTerminalReplayOutput("\n\x1b[31mError\x1b[1;1H\rPrompt"), "\n\x1b[31mError\r\nPrompt");
   assert.equal(sanitizeTerminalReplayOutput("\x1b[2;1H\r\x1b[0m\x1b[1;1H\rPrompt"), "\x1b[0mPrompt");
+});
+
+test("terminal search shortcut, URL sanitizer, early PTY event buffer and mounted consumer refcount", () => {
+  // 搜索快捷键：macOS Cmd+F、Win/Linux Ctrl+Shift+F；普通 Ctrl+F 透传给 shell/vim
+  assert.equal(
+    classifyTerminalKey({ key: "f", ctrlKey: false, shiftKey: false, altKey: false, metaKey: true, type: "keydown" }, false, "darwin"),
+    "search"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "F", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, false, "win32"),
+    "search"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "f", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, type: "keydown" }, false, "linux"),
+    "search"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "f", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, type: "keydown" }, false, "win32"),
+    "passthrough"
+  );
+  assert.equal(
+    classifyTerminalKey({ key: "f", ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, type: "keydown" }, false, "linux"),
+    "passthrough"
+  );
+
+  // 搜索高亮配色必须为 #RRGGBB
+  for (const theme of ["obsidian", "celadon", "atelier"]) {
+    const deco = getXtermSearchDecorations(theme);
+    assert.match(deco.matchBackground, /^#[0-9A-Fa-f]{6}$/);
+    assert.match(deco.activeMatchBackground, /^#[0-9A-Fa-f]{6}$/);
+  }
+  assert.equal(getXtermSearchDecorations("atelier").activeMatchBackground, "#9D4219");
+
+  // 终端外链校验仅放行无内嵌凭据的 http/https
+  assert.equal(sanitizeTerminalExternalUrl("https://example.com/a?b=1"), "https://example.com/a?b=1");
+  assert.equal(sanitizeTerminalExternalUrl("http://localhost:3000/"), "http://localhost:3000/");
+  assert.equal(sanitizeTerminalExternalUrl("javascript:alert(1)"), null);
+  assert.equal(sanitizeTerminalExternalUrl("file:///C:/Windows/win.ini"), null);
+  assert.equal(sanitizeTerminalExternalUrl("https://user:pass@example.com/"), null);
+  assert.equal(sanitizeTerminalExternalUrl("not a url"), null);
+
+  // 早到 PTY 事件缓冲：保序、exit 去重、上限与 TTL 清理
+  bufferEarlyPtyEvent("pty-early-1", { kind: "data", dataBase64: "G1s2bg==" }, 1000);
+  bufferEarlyPtyEvent("pty-early-1", { kind: "exit", code: 0 }, 1001);
+  bufferEarlyPtyEvent("pty-early-1", { kind: "exit", code: 1 }, 1002);
+  assert.deepEqual(drainEarlyPtyEvents("pty-early-1"), [
+    { kind: "data", dataBase64: "G1s2bg==" },
+    { kind: "exit", code: 0 }
+  ]);
+  assert.deepEqual(drainEarlyPtyEvents("pty-early-1"), []);
+
+  bufferEarlyPtyEvent("pty-early-ttl", { kind: "data", dataBase64: "AA==" }, 1000);
+  pruneEarlyPtyEvents(7000);
+  assert.deepEqual(drainEarlyPtyEvents("pty-early-ttl"), []);
+
+  bufferEarlyPtyEvent("pty-early-drop", { kind: "data", dataBase64: "AA==" }, 1000);
+  discardEarlyPtyEvents("pty-early-drop");
+  assert.deepEqual(drainEarlyPtyEvents("pty-early-drop"), []);
+
+  for (let i = 0; i < 80; i += 1) {
+    bufferEarlyPtyEvent("pty-early-cap", { kind: "data", dataBase64: "AA==" }, 1000);
+  }
+  assert.equal(drainEarlyPtyEvents("pty-early-cap").length, 64);
+
+  // 挂载消费者引用计数：多次释放幂等、重叠挂载不误清
+  assert.equal(hasMountedPtyConsumer("pty-c1"), false);
+  const rel1 = registerMountedPtyConsumer("pty-c1");
+  const rel2 = registerMountedPtyConsumer("pty-c1");
+  assert.equal(hasMountedPtyConsumer("pty-c1"), true);
+  rel1();
+  rel1();
+  assert.equal(hasMountedPtyConsumer("pty-c1"), true);
+  rel2();
+  assert.equal(hasMountedPtyConsumer("pty-c1"), false);
 });

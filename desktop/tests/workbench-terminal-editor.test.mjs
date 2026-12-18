@@ -130,7 +130,7 @@ test("Terminal: restartTerminalTab 递增 restartEpoch、runCommandInTerminal �
 
     // 2. 绑定 PTY 后退出并重启，restartEpoch 递增、ptyKill 被调用且状态复位为 connecting
     const tabId = store.getState().terminalTabs[0].id;
-    store.getState().setTerminalTabPty(tabId, "pty-1", "pwsh");
+    assert.equal(store.getState().setTerminalTabPty(tabId, "pty-1", "pwsh", 0), true);
     store.getState().markTerminalTabExited("pty-1", 0);
     assert.equal(store.getState().terminalTabs[0].status, "exited");
 
@@ -139,6 +139,16 @@ test("Terminal: restartTerminalTab 递增 restartEpoch、runCommandInTerminal �
     assert.equal(store.getState().terminalTabs[0].status, "connecting");
     assert.equal(store.getState().terminalTabs[0].ptyId, null);
     assert.equal(store.getState().terminalTabs[0].restartEpoch, 1);
+
+    // 2b. 旧 restartEpoch 的迟到 spawn 必须被拒绝并立即回收，避免绑定过期 PTY
+    assert.equal(store.getState().setTerminalTabPty(tabId, "pty-stale", "pwsh", 0), false);
+    assert.deepEqual(killed, ["pty-1", "pty-stale"]);
+    assert.equal(store.getState().terminalTabs[0].ptyId, null);
+
+    // 2c. spawn 失败后必须退出 connecting 闪烁态进入 exited，以便展示重启按钮
+    store.getState().markTerminalTabFailed(tabId);
+    assert.equal(store.getState().terminalTabs[0].status, "exited");
+    assert.equal(store.getState().terminalTabs[0].exitCode, null);
 
     // 3. 最小化后新建/关闭最后一个 tab 必须同步清理 minimizedPanes
     store.getState().minimizePane("terminal");

@@ -362,8 +362,14 @@ export interface WorkspaceSlice {
   closeTerminalTab: (tabId: string) => Promise<void>;
   restartTerminalTab?: (tabId: string) => Promise<void>;
   setActiveTerminalTab: (tabId: string) => void;
-  setTerminalTabPty: (tabId: string, ptyId: string, title?: string) => void;
+  setTerminalTabPty: (
+    tabId: string,
+    ptyId: string,
+    title?: string,
+    expectedRestartEpoch?: number
+  ) => boolean;
   markTerminalTabExited: (ptyId: string, code: number | null) => void;
+  markTerminalTabFailed: (tabId: string) => void;
   appendTerminalOutput: (ptyId: string, chunk: string) => void;
   runCommandInTerminal: (command: string) => void;
   consumePendingTerminalCommand: () => string | null;

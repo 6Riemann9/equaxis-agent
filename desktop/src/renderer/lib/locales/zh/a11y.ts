@@ -77,6 +77,7 @@ export const zhA11y = {
   "a11y.restartTerminal": "重启终端",
   "a11y.closeTerminalTab": "关闭终端标签",
   "a11y.terminalOptions": "终端选项",
+  "a11y.terminalSearch": "搜索终端输出",
   "a11y.workspacePanesPresets": "工作区面板与布局预设",
   "a11y.unbindPreset": "取消绑定该项目默认预设",
   "a11y.bindPreset": "设为项目默认",

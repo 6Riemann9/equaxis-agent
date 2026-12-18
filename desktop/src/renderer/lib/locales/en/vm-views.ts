@@ -273,6 +273,9 @@ export const enVmViews = {
   "vm.terminal.clear": "Clear",
   "vm.terminal.sendToChat": "Send to Chat",
   "vm.terminal.copied": "Copied",
+  "vm.terminal.findOpenLabel": "Find in terminal",
+  "vm.terminal.findPlaceholder": "Find in terminal...",
+  "vm.terminal.findCaseSensitive": "Match case",
 
   // WorkspaceRightMenu
   "vm.rightMenu.menuAria": "Workspace panes & presets",

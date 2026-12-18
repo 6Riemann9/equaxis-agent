@@ -1010,22 +1010,41 @@ export const createWorkspaceSlice: DesktopSliceCreator<WorkspaceSlice> = (set, g
 
   setActiveTerminalTab: (activeTerminalTabId) => set({ activeTerminalTabId }),
 
-  setTerminalTabPty: (tabId, ptyId, title) => {
-    if (pendingClosedTerminalIds.delete(tabId) || !get().terminalTabs.some((t) => t.id === tabId)) {
+  setTerminalTabPty: (tabId, ptyId, title, expectedRestartEpoch) => {
+    const existing = get().terminalTabs.find((t) => t.id === tabId);
+    const epochMismatch =
+      expectedRestartEpoch !== undefined &&
+      existing !== undefined &&
+      (existing.restartEpoch ?? 0) !== expectedRestartEpoch;
+    if (pendingClosedTerminalIds.delete(tabId) || !existing || epochMismatch) {
       void getDesktopClient().ptyKill?.({ id: ptyId }).catch(() => undefined);
-      return;
+      return false;
     }
     set((state) => ({
       terminalTabs: state.terminalTabs.map((t) =>
         t.id === tabId ? { ...t, ptyId, title: title ?? t.title, status: "ready" } : t
       )
     }));
+    return true;
   },
 
   markTerminalTabExited: (ptyId, exitCode) => {
+    set((state) => {
+      if (!state.terminalTabs.some((t) => t.ptyId === ptyId && (t.status !== "exited" || t.exitCode !== exitCode))) {
+        return state;
+      }
+      return {
+        terminalTabs: state.terminalTabs.map((t) =>
+          t.ptyId === ptyId ? { ...t, status: "exited", exitCode } : t
+        )
+      };
+    });
+  },
+
+  markTerminalTabFailed: (tabId) => {
     set((state) => ({
       terminalTabs: state.terminalTabs.map((t) =>
-        t.ptyId === ptyId ? { ...t, status: "exited", exitCode } : t
+        t.id === tabId && !t.ptyId ? { ...t, status: "exited", exitCode: null } : t
       )
     }));
   },
