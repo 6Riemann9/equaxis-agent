@@ -1,8 +1,5 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
-import {
-  ArrowRight, BookOpen, Globe, Plug, Pin, Plus, Puzzle, Server,
-  Smartphone, Users, Workflow, X, type LucideIcon
-} from "lucide-react";
+import { ArrowRight, Pin, Plus, Users, X, type LucideIcon } from "lucide-react";
 import { COWORK_ENABLED } from "@shared/protocol";
 import { translate, useT, type I18nKey } from "../lib/i18n";
 import { normalizeProjectPathKey } from "../lib/layout-presets";
@@ -265,19 +262,19 @@ const navGroups: { groupKey: I18nKey; items: NavItem[] }[] = [
       ...(COWORK_ENABLED
         ? [{ id: "cowork" as const, labelKey: "settingsTabCowork" as const, icon: Users }]
         : []),
-      { id: "browser", labelKey: "settingsTabBrowser", icon: Globe },
-      { id: "skills", labelKey: "settingsTabSkills", icon: BookOpen },
-      { id: "connectors", labelKey: "settingsTabConnectors", icon: Plug },
-      { id: "plugins", labelKey: "settingsTabPlugins", icon: Puzzle }
+      { id: "browser", labelKey: "settingsTabBrowser", eqIcon: "globe" },
+      { id: "skills", labelKey: "settingsTabSkills", eqIcon: "book-open" },
+      { id: "connectors", labelKey: "settingsTabConnectors", eqIcon: "plug" },
+      { id: "plugins", labelKey: "settingsTabPlugins", eqIcon: "puzzle" }
     ]
   },
   {
     groupKey: "sx.settings.groupSystem",
     items: [
       { id: "code", labelKey: "settingsTabCode", eqIcon: "code" },
-      { id: "hooks", labelKey: "settingsTabHooks", icon: Workflow },
-      { id: "ssh", labelKey: "settingsTabSsh", icon: Server },
-      { id: "remote-control", labelKey: "settingsTabRemoteControl", icon: Smartphone },
+      { id: "hooks", labelKey: "settingsTabHooks", eqIcon: "workflow" },
+      { id: "ssh", labelKey: "settingsTabSsh", eqIcon: "server" },
+      { id: "remote-control", labelKey: "settingsTabRemoteControl", eqIcon: "smartphone" },
       { id: "developer", labelKey: "settingsTabDeveloper", eqIcon: "terminal" }
     ]
   }

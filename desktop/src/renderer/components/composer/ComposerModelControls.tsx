@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronRight, Search, Star, WifiOff } from "lucide-react";
+import { ChevronRight, Star, WifiOff } from "lucide-react";
+import { EqIcon } from "../EquaxisIcons";
 import {
   ALL_THINKING_LEVELS,
   THINKING_LEVEL_META,
@@ -337,7 +338,7 @@ export const ComposerModelMenu: React.FC<{
         )}
         {displayModels.length > 8 && (
           <div className="relative mb-1.5">
-            <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--text-muted)]" />
+            <EqIcon name="search" size={12} className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--text-muted)]" />
             <input
               type="text"
               ref={searchInput}
@@ -440,7 +441,7 @@ export const ComposerModelMenu: React.FC<{
                       </div>
                     </div>
                     {selected && (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                      <EqIcon name="check" size={14} className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
                     )}
                   </button>
                   <button

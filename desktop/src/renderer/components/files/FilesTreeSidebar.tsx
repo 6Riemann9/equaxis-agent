@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, Eye, RefreshCw, Search } from "lucide-react";
+import { ArrowUp, Eye, RefreshCw } from "lucide-react";
+import { EqIcon } from "../EquaxisIcons";
 import type { FileTreeNode } from "@shared/protocol";
 import { type Locale, useT } from "../../lib/i18n";
 import { NerdChevronIcon, NerdFileIcon, NerdFolderIcon } from "../NerdIcons";
@@ -275,7 +276,7 @@ export const FilesTreeSidebar: React.FC<FilesTreeSidebarProps> = ({
 
       <div className="border-b border-[var(--border-subtle)] px-2 py-1.5">
         <div className="flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-input)] px-2 py-1">
-          <Search className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+          <EqIcon name="search" size={12} className="h-3 w-3 text-[var(--text-muted)]" />
           <input
             value={treeFilter}
             onChange={(e) => onTreeFilterChange(e.target.value)}

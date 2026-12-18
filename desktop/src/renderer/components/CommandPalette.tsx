@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Command, FileCode2, History, MessageSquare, Search, Zap } from "lucide-react";
+import { Command, FileCode2, Zap } from "lucide-react";
+import { EqIcon } from "./EquaxisIcons";
 import { COWORK_ENABLED, type FileSearchMatch, type SessionSearchHit } from "@shared/protocol";
 import { formatShortcutForDisplay } from "@shared/shortcuts";
 import { redactSessionPreview, resolveSessionDisplayTitle } from "@shared/session-naming";
@@ -428,9 +429,9 @@ export const CommandPalette: React.FC = () => {
       >
         <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3">
           {isSessionMode ? (
-            <History className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
+            <EqIcon name="history" size={16} className="h-4 w-4 text-[var(--accent-primary)]" />
           ) : (
-            <Search className="h-4 w-4 shrink-0 text-[var(--accent-primary)]" />
+            <EqIcon name="search" size={16} className="h-4 w-4 text-[var(--accent-primary)]" />
           )}
           <input
             ref={inputRef}
@@ -528,7 +529,7 @@ export const CommandPalette: React.FC = () => {
                   >
                     <div className="flex items-center justify-between gap-2 text-[12px]">
                       <span className="flex min-w-0 items-center gap-2 font-medium text-[var(--text-primary)]">
-                        <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
+                        <EqIcon name="chat" size={14} active={selected} className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                         <span className="truncate">{resolveSessionDisplayTitle(s, s.customName)}</span>
                       </span>
                       <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)]">

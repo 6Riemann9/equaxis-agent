@@ -1,5 +1,6 @@
 import React from "react";
-import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
+import { ChevronDown, ChevronUp, X } from "lucide-react";
+import { EqIcon } from "../EquaxisIcons";
 import { useT, type Locale } from "../../lib/i18n";
 import { isImeComposingKeyEvent } from "../../lib/useImeSafeEnter";
 
@@ -57,7 +58,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       style={{ boxShadow: "var(--shadow-popover)" }}
       className="absolute right-2.5 top-2 z-20 flex w-[min(320px,calc(100%-1.25rem))] items-center gap-1 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-2 py-1 backdrop-blur-md"
     >
-      <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+      <EqIcon name="search" size={14} className="h-3.5 w-3.5 text-[var(--text-muted)]" />
       <input
         ref={inputRef}
         type="text"

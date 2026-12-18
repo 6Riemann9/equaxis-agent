@@ -1,6 +1,7 @@
 import { StarterActions } from "./composer/StarterActions";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CornerDownLeft, ListPlus, Square } from "lucide-react";
+import { CornerDownLeft, ListPlus } from "lucide-react";
+import { EqIcon } from "./EquaxisIcons";
 import { COWORK_ENABLED, type FileSearchMatch, type InlineReviewComment, type MidTurnSendMode } from "@shared/protocol";
 import { useIsSessionAborting } from "../lib/abort-state";
 import { useQuickEntryFocus } from "../hooks/useQuickEntryFocus";
@@ -737,7 +738,7 @@ export const ComposerBox: React.FC<ComposerBoxProps> = ({
                   aria-label={isAborting ? t("activity.stopping") : t("stop")}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-primary)] text-[var(--accent-ink)] transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-55"
                 >
-                  <Square className="h-3.5 w-3.5 fill-current" />
+                  <EqIcon name="stop" size={14} className="h-3.5 w-3.5" />
                 </button>
               </div>
             ) : (

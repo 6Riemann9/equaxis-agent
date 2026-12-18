@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Check, Copy, Play } from "lucide-react";
+import { Play } from "lucide-react";
+import { EqIcon } from "./EquaxisIcons";
 import { isRunnableShellCodeBlock } from "../lib/chat-interactions";
 import { highlightCodeToHtml, highlightCodeToHtmlSync } from "../lib/shiki";
 import { splitTextByFindQuery } from "../lib/chat-find";
@@ -109,7 +110,7 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
               className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--accent-primary)]"
             >
               {sentRun ? (
-                <Check className="h-3 w-3 text-[var(--status-ok)]" />
+                <EqIcon name="check" size={12} className="h-3 w-3 text-[var(--status-ok)]" />
               ) : (
                 <Play className="h-3 w-3" />
               )}
@@ -122,12 +123,12 @@ const CodeBlockComponent: React.FC<CodeBlockProps> = ({
           >
             {copied ? (
               <>
-                <Check className="h-3 w-3 text-[var(--status-ok)]" />
+                <EqIcon name="check" size={12} className="h-3 w-3 text-[var(--status-ok)]" />
                 <span className="text-[var(--status-ok)]">{translate(locale, "copied")}</span>
               </>
             ) : (
               <>
-                <Copy className="h-3 w-3" />
+                <EqIcon name="copy" size={12} className="h-3 w-3" />
                 <span>{translate(locale, "copyCode")}</span>
               </>
             )}
