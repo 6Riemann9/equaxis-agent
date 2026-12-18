@@ -69,6 +69,8 @@ async function loadBundle() {
             'export { MessageRow } from "./src/renderer/components/ChatThreadPane.tsx";',
             'export { ChatMessageItem } from "./src/renderer/components/ChatModeView.tsx";',
             'export { CommandPalette } from "./src/renderer/components/CommandPalette.tsx";',
+            'export { ChatFindBar } from "./src/renderer/components/chat/ChatFindBar.tsx";',
+            'export { TerminalSearchBar } from "./src/renderer/components/terminal/TerminalSearchBar.tsx";',
             'export { GlobalTooltipLayer, computeTooltipPosition, parseTooltipContent } from "./src/renderer/components/ui/GlobalTooltipLayer.tsx";',
             'export { getXtermTheme } from "./src/renderer/lib/terminal-helpers.ts";',
             'export { BRAND_THEME_META } from "./src/renderer/lib/spring.ts";'
@@ -289,6 +291,8 @@ test("MessageRow 与 ChatMessageItem：头部去重、可读短名、轻思考�
           /<button[^>]*data-testid="assistant-msg-meta-info"[^>]*>[\s\S]*?<\/button>/
         )?.[0] ?? "";
       assert.ok(infoHtml.includes('type="button"'));
+      assert.ok(infoHtml.includes('data-tooltip-trigger="click"'));
+      assert.ok(infoHtml.includes("cursor-pointer"));
       assert.ok(infoHtml.includes("title="));
       assert.ok(infoHtml.includes("aria-label="));
       assert.ok(infoHtml.includes("focus-visible:ring-1"));
@@ -550,4 +554,532 @@ test("CommandPalette：语义 EqIcon 映射且仅选中项高亮", async () => {
   const iconCount = (src.match(/\bicon:\s*"[a-z-]+"(?:\s+as const)?,/g) ?? []).length;
   assert.equal(iconCount, idCount, "每条 PaletteCommand 都应声明语义 icon");
   assert.ok(src.split("\n").length < 800, "CommandPalette.tsx 应远低于 800 行");
+});
+
+function findReactNode(node, pred) {
+  if (!node || typeof node !== "object") return null;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const hit = findReactNode(item, pred);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (pred(node)) return node;
+  if (node.children) {
+    const hit = findReactNode(node.children, pred);
+    if (hit) return hit;
+  }
+  if (node.props && "children" in node.props) return findReactNode(node.props.children, pred);
+  return null;
+}
+
+function collectText(node) {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (!node || typeof node !== "object") return "";
+  if (Array.isArray(node)) return node.map(collectText).join("");
+  if (node.children) return collectText(node.children);
+  if (node.props && "children" in node.props) return collectText(node.props.children);
+  return "";
+}
+
+function mountHookComponent(Component, { onRender } = {}) {
+  const internals = React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  assert.ok(internals, "需要 React 19 client internals 以驱动 hook 挂载");
+  const hooks = [];
+  let hookIdx = 0;
+  let dirty = false;
+  const pendingEffects = [];
+  let lastTree = null;
+  let lastProps = {};
+  const depsChanged = (a, b) => !a || !b || a.length !== b.length || a.some((v, i) => !Object.is(v, b[i]));
+  const dispatcher = {
+    useState(init) {
+      const i = hookIdx++;
+      if (!(i in hooks)) hooks[i] = typeof init === "function" ? init() : init;
+      return [hooks[i], (updater) => {
+        const next = typeof updater === "function" ? updater(hooks[i]) : updater;
+        if (!Object.is(next, hooks[i])) {
+          hooks[i] = next;
+          dirty = true;
+        }
+      }];
+    },
+    useRef(init) {
+      const i = hookIdx++;
+      if (!(i in hooks)) hooks[i] = { current: init };
+      return hooks[i];
+    },
+    useMemo(fn, deps) {
+      const i = hookIdx++;
+      const prev = hooks[i];
+      if (!prev || depsChanged(prev.deps, deps)) hooks[i] = { deps, val: fn() };
+      return hooks[i].val;
+    },
+    useCallback(fn, deps) { return this.useMemo(() => fn, deps); },
+    useEffect(cb, deps) {
+      const i = hookIdx++;
+      const prev = hooks[i];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        hooks[i] = { deps, cleanup: prev?.cleanup };
+        pendingEffects.push({ index: i, cb, deps });
+      }
+    },
+    useLayoutEffect(cb, deps) { this.useEffect(cb, deps); },
+    useSyncExternalStore(_sub, getSnap) { return getSnap(); },
+    useDebugValue() {}
+  };
+  const settle = (nextProps = lastProps) => {
+    lastProps = nextProps;
+    const prevH = internals.H;
+    internals.H = dispatcher;
+    try {
+      let guard = 0;
+      do {
+        dirty = false;
+        hookIdx = 0;
+        lastTree = Component(lastProps);
+        onRender?.(lastTree);
+        for (const fx of pendingEffects.splice(0)) {
+          if (typeof hooks[fx.index]?.cleanup === "function") hooks[fx.index].cleanup();
+          hooks[fx.index] = { deps: fx.deps, cleanup: fx.cb() };
+        }
+        guard += 1;
+      } while (dirty && guard < 10);
+    } finally {
+      internals.H = prevH;
+    }
+    return lastTree;
+  };
+  const unmount = () => {
+    for (const h of hooks) {
+      if (typeof h?.cleanup === "function") h.cleanup();
+    }
+  };
+  return { settle, unmount, getTree: () => lastTree };
+}
+
+test("TerminalSearchBar：无匹配与空查询禁用上下导航且不误触发 Enter/Shift+Enter", async () => {
+  const { TerminalSearchBar, ChatFindBar } = await loadBundle();
+  const baseRef = { current: null };
+
+  const extractBtn = (html, testId) =>
+    html.match(new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>[\\s\\S]*?<\\/button>`))?.[0] ?? "";
+
+  // 1) 空查询禁用上一条/下一条
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(TerminalSearchBar, {
+      open: true,
+      query: "",
+      caseSensitive: false,
+      resultIndex: -1,
+      resultCount: 0,
+      inputRef: baseRef,
+      locale: "zh",
+      onQueryChange: noop,
+      onToggleCaseSensitive: noop,
+      onPrev: noop,
+      onNext: noop,
+      onClose: noop
+    })
+  );
+  assert.match(extractBtn(emptyHtml, "terminal-search-prev-btn"), /\bdisabled=""/);
+  assert.match(extractBtn(emptyHtml, "terminal-search-next-btn"), /\bdisabled=""/);
+
+  // 2) 有查询但 resultCount === 0 时显示无匹配且与 ChatFindBar 一致禁用上下按钮
+  const noMatchHtml = renderToStaticMarkup(
+    React.createElement(TerminalSearchBar, {
+      open: true,
+      query: "missing-token",
+      caseSensitive: false,
+      resultIndex: -1,
+      resultCount: 0,
+      inputRef: baseRef,
+      locale: "zh",
+      onQueryChange: noop,
+      onToggleCaseSensitive: noop,
+      onPrev: noop,
+      onNext: noop,
+      onClose: noop
+    })
+  );
+  const chatNoMatchHtml = renderToStaticMarkup(
+    React.createElement(ChatFindBar, {
+      open: true,
+      query: "missing-token",
+      currentIndex: 0,
+      totalHits: 0,
+      locale: "zh",
+      onQueryChange: noop,
+      onPrev: noop,
+      onNext: noop,
+      onClose: noop
+    })
+  );
+  assert.ok(noMatchHtml.includes("无匹配"));
+  assert.match(extractBtn(noMatchHtml, "terminal-search-prev-btn"), /\bdisabled=""/);
+  assert.match(extractBtn(noMatchHtml, "terminal-search-next-btn"), /\bdisabled=""/);
+  assert.match(extractBtn(chatNoMatchHtml, "chat-find-prev-btn"), /\bdisabled=""/);
+  assert.match(extractBtn(chatNoMatchHtml, "chat-find-next-btn"), /\bdisabled=""/);
+
+  // 3) 有匹配时启用上下按钮
+  const hitHtml = renderToStaticMarkup(
+    React.createElement(TerminalSearchBar, {
+      open: true,
+      query: "ok",
+      caseSensitive: false,
+      resultIndex: 1,
+      resultCount: 3,
+      inputRef: baseRef,
+      locale: "zh",
+      onQueryChange: noop,
+      onToggleCaseSensitive: noop,
+      onPrev: noop,
+      onNext: noop,
+      onClose: noop
+    })
+  );
+  assert.ok(hitHtml.includes("2 / 3"));
+  assert.doesNotMatch(extractBtn(hitHtml, "terminal-search-prev-btn"), /\sdisabled(?:=""|[\s>])/);
+  assert.doesNotMatch(extractBtn(hitHtml, "terminal-search-next-btn"), /\sdisabled(?:=""|[\s>])/);
+
+  // 4) 键盘 Enter / Shift+Enter 行为：无匹配或空查询不调用 onNext / onPrev
+  const invokeKey = (props, keyEvent) => {
+    const mounted = mountHookComponent(TerminalSearchBar);
+    try {
+      const tree = mounted.settle({
+        open: true,
+        caseSensitive: false,
+        inputRef: baseRef,
+        locale: "zh",
+        onQueryChange: noop,
+        onToggleCaseSensitive: noop,
+        onPrev: noop,
+        onNext: noop,
+        onClose: noop,
+        ...props
+      });
+      const input = findReactNode(tree, (n) => n.props?.["data-testid"] === "terminal-search-input");
+      assert.ok(input);
+      let prevented = false;
+      let stopped = false;
+      input.props.onKeyDown({
+        key: "Enter",
+        shiftKey: false,
+        nativeEvent: { isComposing: false },
+        preventDefault: () => { prevented = true; },
+        stopPropagation: () => { stopped = true; },
+        ...keyEvent
+      });
+      return { prevented, stopped };
+    } finally {
+      mounted.unmount();
+    }
+  };
+
+  let prevCalls = 0;
+  let nextCalls = 0;
+  let closeCalls = 0;
+  const zeroHandlers = {
+    onPrev: () => { prevCalls += 1; },
+    onNext: () => { nextCalls += 1; },
+    onClose: () => { closeCalls += 1; }
+  };
+  assert.equal(invokeKey({ query: "missing", resultIndex: -1, resultCount: 0, ...zeroHandlers }, { key: "Enter" }).prevented, true);
+  assert.equal(invokeKey({ query: "missing", resultIndex: -1, resultCount: 0, ...zeroHandlers }, { key: "Enter", shiftKey: true }).prevented, true);
+  assert.equal(invokeKey({ query: "", resultIndex: -1, resultCount: 0, ...zeroHandlers }, { key: "Enter" }).prevented, true);
+  assert.equal(prevCalls, 0);
+  assert.equal(nextCalls, 0);
+
+  // 有匹配时 Enter -> onNext，Shift+Enter -> onPrev，IME 组合态忽略，Escape -> onClose
+  invokeKey({ query: "ok", resultIndex: 0, resultCount: 2, ...zeroHandlers }, { key: "Enter" });
+  invokeKey({ query: "ok", resultIndex: 0, resultCount: 2, ...zeroHandlers }, { key: "Enter", shiftKey: true });
+  invokeKey({ query: "ok", resultIndex: 0, resultCount: 2, ...zeroHandlers }, { key: "Enter", nativeEvent: { isComposing: true } });
+  const esc = invokeKey({ query: "ok", resultIndex: 0, resultCount: 2, ...zeroHandlers }, { key: "Escape" });
+  assert.equal(nextCalls, 1);
+  assert.equal(prevCalls, 1);
+  assert.equal(closeCalls, 1);
+  assert.equal(esc.prevented, true);
+  assert.equal(esc.stopped, true);
+});
+
+test("GlobalTooltipLayer：data-tooltip-trigger=\"click\" 切换、Escape 重开与普通按钮回归", async () => {
+  const { GlobalTooltipLayer } = await loadBundle();
+
+  class FakeNode {
+    constructor(tagName = "DIV", attrs = {}, rect = { left: 100, top: 120, right: 124, bottom: 144, width: 24, height: 24 }) {
+      this.nodeType = 1;
+      this.tagName = tagName;
+      this.attrs = new Map(Object.entries(attrs));
+      this.parentElement = null;
+      this.children = [];
+      this.isConnected = true;
+      this.focusVisible = false;
+      this.rect = rect;
+    }
+    appendChild(child) {
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    contains(other) {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement ?? null;
+      }
+      return false;
+    }
+    hasAttribute(name) { return this.attrs.has(name); }
+    getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null; }
+    setAttribute(name, value) { this.attrs.set(name, String(value)); }
+    removeAttribute(name) { this.attrs.delete(name); }
+    matches(sel) {
+      if (sel === ":focus-visible") return this.focusVisible;
+      return false;
+    }
+    getBoundingClientRect() { return this.rect; }
+  }
+
+  const createEmitter = () => {
+    const map = new Map();
+    return {
+      addEventListener(type, fn, opts) {
+        const capture = typeof opts === "boolean" ? opts : Boolean(opts?.capture);
+        const list = map.get(type) ?? [];
+        list.push({ fn, capture });
+        map.set(type, list);
+      },
+      removeEventListener(type, fn, opts) {
+        const capture = typeof opts === "boolean" ? opts : Boolean(opts?.capture);
+        const list = map.get(type);
+        if (!list) return;
+        const idx = list.findIndex((item) => item.fn === fn && item.capture === capture);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      emit(type, event = {}) {
+        for (const item of [...(map.get(type) ?? [])]) {
+          item.fn({ type, ...event });
+        }
+      },
+      totalListeners() {
+        let count = 0;
+        for (const list of map.values()) count += list.length;
+        return count;
+      }
+    };
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const docEmitter = createEmitter();
+  const winEmitter = createEmitter();
+  const fakeBody = new FakeNode("BODY", {}, { left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 });
+  const fakeDoc = {
+    body: fakeBody,
+    hidden: false,
+    addEventListener: docEmitter.addEventListener,
+    removeEventListener: docEmitter.removeEventListener
+  };
+  const fakeWin = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener: winEmitter.addEventListener,
+    removeEventListener: winEmitter.removeEventListener,
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, delay });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    }
+  };
+  const flushTimers = () => {
+    for (const [id, entry] of [...timers.entries()]) {
+      timers.delete(id);
+      entry.fn();
+    }
+  };
+
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    Node: globalThis.Node,
+    MutationObserver: globalThis.MutationObserver
+  };
+  globalThis.window = fakeWin;
+  globalThis.document = fakeDoc;
+  globalThis.Node = FakeNode;
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+
+  let activeTipRef = null;
+  const fakeTipEl = new FakeNode("DIV", {}, { left: 0, top: 0, right: 160, bottom: 28, width: 160, height: 28 });
+  const { settle, unmount, getTree } = mountHookComponent(GlobalTooltipLayer, {
+    onRender(tree) {
+      const tipNode = findReactNode(tree, (n) => n.props?.role === "tooltip");
+      const nextRef = tipNode?.props?.ref ?? tipNode?.ref ?? null;
+      if (activeTipRef && activeTipRef !== nextRef) activeTipRef.current = null;
+      activeTipRef = nextRef;
+      if (activeTipRef) activeTipRef.current = fakeTipEl;
+    }
+  });
+  const getTipNode = () => findReactNode(getTree(), (n) => n.props?.role === "tooltip");
+
+  try {
+    settle();
+    const infoBtn = new FakeNode("BUTTON", {
+      "data-testid": "assistant-msg-meta-info",
+      "data-tooltip-trigger": "click",
+      title: "DeepSeek V4.1\n5.9k tok"
+    });
+    const infoIcon = new FakeNode("SVG");
+    infoBtn.appendChild(infoIcon);
+    const infoBtnB = new FakeNode("BUTTON", {
+      "data-tooltip-trigger": "click",
+      title: "第二条信息"
+    });
+    const plainBtn = new FakeNode("BUTTON", { title: "复制回复" });
+    const outside = new FakeNode("DIV");
+    fakeBody.appendChild(infoBtn);
+    fakeBody.appendChild(infoBtnB);
+    fakeBody.appendChild(plainBtn);
+    fakeBody.appendChild(outside);
+
+    // 1) pointerover 进入 pending -> pointerdown 不 suppress 且取消挂起 timer -> click 立即打开
+    docEmitter.emit("pointerover", { target: infoIcon, pointerType: "mouse" });
+    settle();
+    assert.equal(getTipNode(), null);
+    assert.equal(timers.size, 1);
+
+    docEmitter.emit("pointerdown", { target: infoIcon, pointerType: "mouse", button: 0 });
+    flushTimers();
+    settle();
+    assert.equal(getTipNode(), null, "pointerdown 后按住期间不应因延迟定时器抢先弹出");
+
+    docEmitter.emit("click", { target: infoIcon, detail: 1, pointerType: "mouse" });
+    settle();
+    const openedTip = getTipNode();
+    assert.ok(openedTip);
+    assert.equal(openedTip.props.style.visibility, "visible");
+    assert.ok(collectText(openedTip).includes("DeepSeek V4.1"));
+    assert.equal(infoBtn.getAttribute("aria-expanded"), "true");
+    assert.equal(infoBtn.getAttribute("title"), null);
+
+    // 2) click 打开后指针移出到空白处仍保持可见
+    docEmitter.emit("pointerout", { target: infoBtn, relatedTarget: outside });
+    settle();
+    assert.ok(getTipNode());
+
+    // 3) 再次鼠标 click 切换关闭并抑制原地原生 title/闪回；原地第 3 次 click 立即重开；关闭后移出还原 title
+    docEmitter.emit("pointerdown", { target: infoBtn, pointerType: "mouse", button: 0 });
+    docEmitter.emit("click", { target: infoBtn, detail: 1, pointerType: "mouse" });
+    settle();
+    assert.equal(getTipNode(), null);
+    assert.equal(infoBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(infoBtn.getAttribute("title"), null);
+
+    docEmitter.emit("pointerover", { target: infoIcon, pointerType: "mouse" });
+    flushTimers();
+    settle();
+    assert.equal(getTipNode(), null, "鼠标原地晃动不应把刚点击关闭的浮层重新弹出");
+
+    docEmitter.emit("pointerdown", { target: infoBtn, pointerType: "mouse", button: 0 });
+    docEmitter.emit("click", { target: infoBtn, detail: 1, pointerType: "mouse" });
+    settle();
+    assert.ok(getTipNode(), "suppressed 状态下再次点击应立即重开");
+
+    docEmitter.emit("pointerdown", { target: infoBtn, pointerType: "mouse", button: 0 });
+    docEmitter.emit("click", { target: infoBtn, detail: 1, pointerType: "mouse" });
+    docEmitter.emit("pointerout", { target: infoBtn, relatedTarget: outside });
+    settle();
+    assert.equal(infoBtn.getAttribute("title"), "DeepSeek V4.1\n5.9k tok");
+
+    // 4) Tab focus-visible 延迟显示 -> Escape 关闭 -> 保持焦点 Enter/Space (click detail=0) 立即重开 -> 再次 click 关闭
+    infoBtn.focusVisible = true;
+    docEmitter.emit("focusin", { target: infoBtn });
+    settle();
+    assert.equal(getTipNode(), null);
+    flushTimers();
+    settle();
+    assert.ok(getTipNode());
+    assert.equal(infoBtn.getAttribute("aria-expanded"), "true");
+
+    docEmitter.emit("keydown", { key: "Escape" });
+    settle();
+    assert.equal(getTipNode(), null);
+    assert.equal(infoBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(infoBtn.getAttribute("title"), "DeepSeek V4.1\n5.9k tok");
+
+    docEmitter.emit("click", { target: infoBtn, detail: 0, pointerType: "" });
+    settle();
+    assert.ok(getTipNode(), "Escape 关闭后保持焦点再次 click 应立即重开");
+    assert.equal(infoBtn.getAttribute("aria-expanded"), "true");
+
+    docEmitter.emit("click", { target: infoBtn, detail: 0, pointerType: "" });
+    settle();
+    assert.equal(getTipNode(), null);
+    assert.equal(infoBtn.getAttribute("title"), "DeepSeek V4.1\n5.9k tok");
+
+    // 5) 外部 pointerdown、focusout、以及切换到另一个 click 目标均正确关闭并还原 title
+    docEmitter.emit("click", { target: infoBtn, detail: 0 });
+    settle();
+    assert.ok(getTipNode());
+    docEmitter.emit("pointerdown", { target: outside, button: 0 });
+    settle();
+    assert.equal(getTipNode(), null);
+    assert.equal(infoBtn.getAttribute("title"), "DeepSeek V4.1\n5.9k tok");
+
+    docEmitter.emit("click", { target: infoBtn, detail: 0 });
+    settle();
+    assert.ok(getTipNode());
+    docEmitter.emit("focusout", { target: infoBtn, relatedTarget: outside });
+    settle();
+    assert.equal(getTipNode(), null);
+    assert.equal(infoBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(infoBtn.getAttribute("title"), "DeepSeek V4.1\n5.9k tok");
+
+    docEmitter.emit("click", { target: infoBtn, detail: 0 });
+    settle();
+    docEmitter.emit("pointerdown", { target: infoBtnB, button: 0 });
+    docEmitter.emit("click", { target: infoBtnB, detail: 1, pointerType: "mouse" });
+    settle();
+    assert.equal(infoBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(infoBtn.getAttribute("title"), "DeepSeek V4.1\n5.9k tok");
+    assert.ok(collectText(getTipNode()).includes("第二条信息"));
+    assert.equal(infoBtnB.getAttribute("aria-expanded"), "true");
+    docEmitter.emit("pointerdown", { target: outside, button: 0 });
+    settle();
+
+    // 6) 普通未声明 data-tooltip-trigger 的按钮保持既有行为且不写入 aria-expanded
+    docEmitter.emit("click", { target: plainBtn, detail: 1, pointerType: "mouse" });
+    settle();
+    assert.equal(getTipNode(), null);
+    assert.equal(plainBtn.getAttribute("aria-expanded"), null);
+
+    docEmitter.emit("pointerover", { target: plainBtn, pointerType: "mouse" });
+    flushTimers();
+    settle();
+    assert.ok(getTipNode());
+    assert.equal(plainBtn.getAttribute("aria-expanded"), null);
+
+    docEmitter.emit("pointerdown", { target: plainBtn, pointerType: "mouse", button: 0 });
+    docEmitter.emit("click", { target: plainBtn, detail: 1, pointerType: "mouse" });
+    settle();
+    assert.equal(getTipNode(), null);
+    assert.equal(plainBtn.getAttribute("title"), null);
+    docEmitter.emit("pointerout", { target: plainBtn, relatedTarget: outside });
+    settle();
+    assert.equal(plainBtn.getAttribute("title"), "复制回复");
+
+    unmount();
+    assert.equal(docEmitter.totalListeners(), 0);
+    assert.equal(winEmitter.totalListeners(), 0);
+  } finally {
+    unmount();
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    globalThis.Node = prevGlobals.Node;
+    globalThis.MutationObserver = prevGlobals.MutationObserver;
+  }
 });

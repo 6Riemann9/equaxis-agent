@@ -72,6 +72,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
             onClose();
           } else if (e.key === "Enter") {
             e.preventDefault();
+            if (!hasQuery || resultCount === 0) return;
             if (e.shiftKey) onPrev();
             else onNext();
           }
@@ -108,7 +109,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       <button
         type="button"
         data-testid="terminal-search-prev-btn"
-        disabled={!hasQuery}
+        disabled={!hasQuery || resultCount === 0}
         onClick={onPrev}
         aria-label={t("chatTools.findPrev")}
         title={t("chatTools.findPrev")}
@@ -119,7 +120,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       <button
         type="button"
         data-testid="terminal-search-next-btn"
-        disabled={!hasQuery}
+        disabled={!hasQuery || resultCount === 0}
         onClick={onNext}
         aria-label={t("chatTools.findNext")}
         title={t("chatTools.findNext")}

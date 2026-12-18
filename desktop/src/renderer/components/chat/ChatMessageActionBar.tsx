@@ -398,9 +398,10 @@ export const AssistantMessageActionBar: React.FC<AssistantMessageActionBarProps>
           <button
             type="button"
             data-testid="assistant-msg-meta-info"
+            data-tooltip-trigger="click"
             title={metaTooltip}
             aria-label={metaTooltip}
-            className="inline-flex h-6 w-6 cursor-default items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)] focus-visible:text-[var(--text-primary)]"
+            className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-focus)] focus-visible:text-[var(--text-primary)]"
           >
             <EqIcon name="info" size={14} className="h-3.5 w-3.5" />
           </button>
